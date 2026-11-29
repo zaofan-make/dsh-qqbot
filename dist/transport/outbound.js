@@ -74,7 +74,7 @@ const ADAPTIVE_MAX_PASSIVE = 5;
 /** 适配主动: 「最近收到消息」判据(距上次入站活动 N ms 内才算; 过期旧 msg_id 不再被动引用, 防引用失效丢消息) */
 const ADAPTIVE_RECENT_MS = 5 * 60_000;
 /**
- * ★ 2026-11-24（社区补丁 Bemly/dsh-plug 指出，已吸收）：出站扩展的 caps 原来只有 `{ source, ...outboundExtCaps(_record, this.manager as never) }`，
+ * ★ 2026-11-24（社区补丁 Bemly/dsh-plug 指出，已吸收）：出站扩展的 caps 原来只有 `this.outboundHookFor(_record, source)`，
  *   `ctx.appendWake` 从来没实现 —— 扩展 `annihilate()` 掉正文后**没有任何办法告知模型**，
  *   消息静默蒸发、turn/end 还报 completed（anti-similar-style 这类查重扩展因此形同虚设）。
  *
@@ -313,6 +313,29 @@ class OutboundRouter {
      *
      * 三处出站（send / noteGenerated / OutboundBuffer）都走它，避免口径分叉。
      */
+    /**
+     * 组装出站扩展的 extHook。
+     *
+     * ★ 2026-11-29：**把回合内定位补上**。之前只有 `source`，于是扩展拿到的
+     *   `turnId` 恒空串、`chunkIndex` 恒 0、`isLastChunk` 恒 true（默认值），
+     *   想"按块归组 / 只在最后一块动手"的扩展全都做不了（文档却写着可以用）。
+     *
+     *   - `turnId`：用 sessionKey（与 turnEnd 那条路径保持一致，两边能对上）
+     *   - `chunkIndex`：本回合已生成的块数 - 1（`noteGenerated` 在发送之前记账，
+     *     所以 count 已经含了当前这块）
+     *   - `isLastChunk`：**这里不给**。普通块在发送那一刻无法知道后面还有没有，
+     *     硬给只会误导；"回合最后一刻"统一由 `phase==='turnEnd'` 表达。
+     */
+    outboundHookFor(record, source) {
+        const st = this.turnBlocks.get(record.sessionKey);
+        const chunkIndex = st ? Math.max(0, st.count - 1) : 0;
+        return {
+            source,
+            turnId: record.sessionKey,
+            chunkIndex,
+            ...outboundExtCaps(record, this.manager),
+        };
+    }
     processOutboundText(text) {
         const withFaces = this.config.stripFacePlaceholder === true
             ? text // 明确要洗 → 不转表情，交给 strip 删
@@ -360,7 +383,8 @@ class OutboundRouter {
         void (async () => {
             try {
                 const { runOutboundTurnEnd } = await import('../features/ext-outbound.js');
-                await runOutboundTurnEnd(st.last, {
+                const caps = outboundExtCaps(record, this.manager);
+                const result = await runOutboundTurnEnd(st.last, {
                     target: this.resolveTarget(record),
                     sender: this.bot,
                     logger: this.logger,
@@ -368,8 +392,28 @@ class OutboundRouter {
                     source: 'assistant/message',
                     // ★ 2026-11-24（子代理审查 C1）：turnEnd 也要能 appendWake/appendSilent/api ——
                     //   否则扩展在 turnEnd 里写 ctx.appendWake 会 TypeError，连熔断 5 次整个扩展被停用。
-                    ...outboundExtCaps(record, this.manager),
+                    ...caps,
                 });
+                // ★★ 2026-11-29：**turnEnd 的返回值原来被直接丢掉**（裸 await）——
+                //   于是扩展在那里调 `ctx.rewrite()` 会拿到 `true`、以为改成功了，实际**没有任何人消费**。
+                //   这比"不支持改写"更坏：是**静默假装成功**。
+                //
+                //   现在：只要扩展改了正文（且没被杀），就**走正常正文管道发出去** ——
+                //   分块、`[MEDIA:image|…]` 解析、引用短号、passive 配额全都在那条管道里，
+                //   扩展不用自己拼（它拼不出这些）。
+                //
+                //   为什么不让扩展自己用 `ctx.send()`：那是降级通道，不分块、不认 `[MEDIA:]`，
+                //   长文会被 QQ 拒、图片会把路径当文字发出去。
+                if (result && !result.killed
+                    && typeof result.text === 'string'
+                    && result.text.trim()
+                    && result.text !== st.last) {
+                    const { sendRichOutbound } = await import('./outbound-buffer.js');
+                    await sendRichOutbound(this.bot, this.resolveTarget(record), result.text, this.config.textChunkLimit, this.config.cwd, (m) => this.logger.error(m), () => this.resolveTarget(record), undefined, undefined, this.refLookupFor(record), this.onSendErrorFor(record), 
+                    // ⚠️ **必须关掉出站链**：否则同一个扩展又会看到这条、再攒一次 ⇒ 死循环。
+                    { source: 'assistant/message', enabled: false });
+                    this.logger.info(`im-qqbot: [turn-end] 扩展在回合结束时改写了正文（${result.text.length} 字），已按正常管道发出`);
+                }
             }
             catch (err) {
                 this.logger.warn(`im-qqbot: 回合结束钩子失败(不影响任何发送): ${err instanceof Error ? err.message : String(err)}`);
@@ -567,7 +611,9 @@ class OutboundRouter {
             (t) => this.processOutboundText(t), 
             // ★ CodeRabbit #87：回退路径也要带出站扩展能力（appendWake/appendSilent/apiCall），
             //   否则流式降级后扩展 annihilate() 掉正文依然没法通知模型
-            { ...outboundExtCaps(record, this.manager) });
+            // ★ 2026-11-29：这里构造缓冲时还不知道具体事件类型，统一按 assistant/message 标
+            //   （这条路只服务正文；工具结果/回合报错走的是 send()，那边有自己的 source）
+            this.outboundHookFor(record, 'assistant/message'));
             this.buffers.set(sessionId, buffer);
         }
         buffer.append(event.text);
@@ -922,7 +968,7 @@ class OutboundRouter {
                     if (!t.trim())
                         return;
                     if (t.indexOf('qqbot-media://') < 0) {
-                        await sendRichOutbound(this.bot, _record.replyTarget, t, this.config.textChunkLimit, this.config.cwd, (m) => this.logger.error(m), () => this.resolveTarget(_record), this.chunkTargetFn(_record), undefined, this.refLookupFor(_record), this.onSendErrorFor(_record), { source, ...outboundExtCaps(_record, this.manager) });
+                        await sendRichOutbound(this.bot, _record.replyTarget, t, this.config.textChunkLimit, this.config.cwd, (m) => this.logger.error(m), () => this.resolveTarget(_record), this.chunkTargetFn(_record), undefined, this.refLookupFor(_record), this.onSendErrorFor(_record), this.outboundHookFor(_record, source));
                         return;
                     }
                     try {
@@ -932,7 +978,7 @@ class OutboundRouter {
                         this.logger.error('im-qqbot: markdown(含图) 失败，回落普通文本: ' + (err instanceof Error ? err.message : String(err)));
                         // 2026-10-30/31：回落时绝不把 qqbot-media 引用或原始 markdown 当文本发出去 ——
                         //   本地图 → [MEDIA:image|路径]；qqbot-media/http 图 → [图片：说明]。
-                        await sendRichOutbound(this.bot, _record.replyTarget, stripMarkdownImagesForPlainText(localMarkdownImagesToMediaMarkers(t)), this.config.textChunkLimit, this.config.cwd, (m) => this.logger.error(m), () => this.resolveTarget(_record), this.chunkTargetFn(_record), undefined, this.refLookupFor(_record), this.onSendErrorFor(_record), { source, ...outboundExtCaps(_record, this.manager) });
+                        await sendRichOutbound(this.bot, _record.replyTarget, stripMarkdownImagesForPlainText(localMarkdownImagesToMediaMarkers(t)), this.config.textChunkLimit, this.config.cwd, (m) => this.logger.error(m), () => this.resolveTarget(_record), this.chunkTargetFn(_record), undefined, this.refLookupFor(_record), this.onSendErrorFor(_record), this.outboundHookFor(_record, source));
                     }
                 };
                 let _mediaBuf = [];
@@ -962,7 +1008,7 @@ class OutboundRouter {
                             .map((s) => `[MEDIA:${String(s.kind ?? 'image')}|${String(s.source ?? '')}]`)
                             .join('');
                         pending = [];
-                        await sendRichOutbound(this.bot, _record.replyTarget, mediaOnly, this.config.textChunkLimit, this.config.cwd, (m) => this.logger.error(m), () => this.resolveTarget(_record), this.chunkTargetFn(_record), undefined, this.refLookupFor(_record), this.onSendErrorFor(_record), { source, ...outboundExtCaps(_record, this.manager) });
+                        await sendRichOutbound(this.bot, _record.replyTarget, mediaOnly, this.config.textChunkLimit, this.config.cwd, (m) => this.logger.error(m), () => this.resolveTarget(_record), this.chunkTargetFn(_record), undefined, this.refLookupFor(_record), this.onSendErrorFor(_record), this.outboundHookFor(_record, source));
                     };
                     for (const seg of buf) {
                         if (!isRaw(seg)) {
@@ -992,7 +1038,7 @@ class OutboundRouter {
                 await _flushMedia();
                 return;
             }
-            await sendRichOutbound(this.bot, _record.replyTarget, outText, this.config.textChunkLimit, this.config.cwd, (m) => this.logger.error(m), () => this.resolveTarget(_record), this.chunkTargetFn(_record), undefined, this.refLookupFor(_record), this.onSendErrorFor(_record), { source, ...outboundExtCaps(_record, this.manager) });
+            await sendRichOutbound(this.bot, _record.replyTarget, outText, this.config.textChunkLimit, this.config.cwd, (m) => this.logger.error(m), () => this.resolveTarget(_record), this.chunkTargetFn(_record), undefined, this.refLookupFor(_record), this.onSendErrorFor(_record), this.outboundHookFor(_record, source));
         }
         catch (err) {
             this.logger.error(`im-qqbot: ${tag} failed: ${err instanceof Error ? err.message : String(err)}`);

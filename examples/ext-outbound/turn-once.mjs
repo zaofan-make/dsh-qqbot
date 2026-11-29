@@ -1,0 +1,189 @@
+/**
+ * turn-once.mjs —— **一回合只发一条**（把中间正文块全部抑制，回合结束时一次发出）
+ *
+ * ## 它解决什么
+ *
+ * 模型在"正文 → 工具 → 正文"这种多段回合里，会把**入站渲染产物**（`[昵称 #短号]: "…"` 记录行、
+ * 宿主注入的时间采样块、`<system-reminder>` 之类）当成"接下来该写的正文"续写出去。
+ * 这些泄漏几乎总出现在**中间块**的尾部。
+ *
+ * 本扩展的做法很粗暴但有效：**中间块一条都不发**，等回合真正结束，把攒下来的完整内容
+ * 一次发出去。泄漏点自然消失，因为那些块压根没出去。
+ *
+ * ## 前提（重要）
+ *
+ * 1. **需要插件 ≥ 1.13.39**：这一版才让 `turnEnd` 的 `ctx.rewrite()` 真正生效
+ *    （旧版里它返回 `true` 但结果没人消费，属于静默假装成功）。
+ * 2. **强烈建议关掉流式**（`streaming: false`）：私聊被动回复 + 流式成功时，
+ *    正文走的是 `session.update()`，**根本不进出站扩展链**，本扩展看不到。
+ * 3. **passive 出站模式下可能漏一条**：中间块虽然被 `annihilate` 了，但
+ *    `noteGenerated` 在发送之前就记了账，`st.count > 5` 时 `maybeResendLastBlock`
+ *    会绕过扩展链直接补发最后一块。用 adaptive（默认）或主动模式没有这个问题。
+ *
+ * ## 代价
+ *
+ * **没有流式输出了** —— 用户要等整个回合结束才看到回复。这是拿体验换格式稳定，
+ * 建议只在"模型容易漏格式"的场景（flash 级模型、长回合）下开启。
+ *
+ * ## 设置面板
+ *
+ * 文件前 4KB 内声明 `qqbotSettingsPage`，面板会据此生成表单
+ * （`settings-host.js` 只读每个扩展文件的前 4096 字节，放后面就认不出）。
+ */
+
+// ⚠️ 必须放在文件前 4KB 内（面板只读前 4096 字节）
+export const qqbotSettingsPage = {
+  title: '一回合只发一条 · 设置',
+  desc:
+    '开启后，本回合中途产生的正文块都不单独发出，等回合结束时把完整内容一次性发出去。' +
+    '能有效挡住"模型把入站渲染产物当正文续写"这类泄漏（假对话行、时间采样块、system-reminder 残片），' +
+    '代价是**没有流式输出**，要等回合结束才看到回复。',
+  schema: [
+    {
+      key: 'enabled',
+      type: 'bool',
+      label: '启用（一回合只发一条）',
+      default: false,
+      hint: '关着的时候本扩展完全不介入，行为和平时一样。',
+    },
+    {
+      key: 'separator',
+      type: 'select',
+      label: '块之间怎么拼',
+      default: '原样拼接',
+      options: ['原样拼接', '空一行', '分隔线'],
+      hint: '原样拼接=直接连起来（模型输出本来就有分段）；空一行=块之间加 \\n\\n；分隔线=加一条 ---。',
+    },
+    {
+      key: 'keepAliveMs',
+      type: 'number',
+      label: '暂存保留上限（毫秒）',
+      default: 180000,
+      hint: '回合异常中断没走到 turnEnd 时，超过这个时间自动丢弃，防止串到下一回合。默认 180 秒。',
+    },
+    {
+      key: 'debug',
+      type: 'bool',
+      label: '打诊断日志',
+      default: false,
+      hint: '开启后每次拦截/合并都会写一行日志，排查时用。',
+    },
+  ],
+};
+
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+/** 扩展文件名（不含扩展名）——与面板侧 extConfigPathOf 的规则一致 */
+const EXT_ID = 'turn-once';
+
+/** 内存暂存：turnId → { parts: string[], at: number } */
+const pending = new Map();
+
+/** 读自己的设置（值落在 {dataRoot}/.qqbot-extensions/.state/ext-config/turn-once.json） */
+function readSettings(ctx) {
+  const fallback = {
+    enabled: false,
+    separator: '原样拼接',
+    keepAliveMs: 180000,
+    debug: false,
+  };
+  try {
+    const root = String(ctx?.dataRoot ?? '');
+    if (!root) return fallback;
+    const p = join(root, '.qqbot-extensions', '.state', 'ext-config', `${EXT_ID}.json`);
+    if (!existsSync(p)) return fallback;
+    const raw = JSON.parse(readFileSync(p, 'utf8'));
+    if (!raw || typeof raw !== 'object') return fallback;
+    return {
+      enabled: raw.enabled === true,
+      separator: typeof raw.separator === 'string' ? raw.separator : fallback.separator,
+      keepAliveMs: Number.isFinite(Number(raw.keepAliveMs)) ? Math.max(5000, Number(raw.keepAliveMs)) : fallback.keepAliveMs,
+      debug: raw.debug === true,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+/**
+ * 归组键。
+ *
+ * 优先 `ctx.turnId`（插件 1.13.39 起普通块也会给，值是 sessionKey，与 turnEnd 一致）。
+ * 回落 `ctx.target.targetId` —— ⚠️ 注意**不是 `peerId`**：`OutboundCtx.target` 的类型
+ * 声明是错的（写着 `peerId`，运行时给的是 `ReplyTarget.targetId`，`peerId` 恒 undefined）。
+ * 两个都拿不到就返回空串 ⇒ 本扩展直接放行，绝不硬凑。
+ */
+function keyOf(ctx) {
+  const turnId = String(ctx?.turnId ?? '');
+  if (turnId) return turnId;
+  const t = ctx?.target;
+  const targetId = String((t && (t.targetId || t.peerId)) || '');
+  return targetId ? `peer:${targetId}` : '';
+}
+
+/** 清掉过期的暂存（回合异常中断没走到 turnEnd 时兜底） */
+function sweep(keepAliveMs) {
+  if (!Number.isFinite(keepAliveMs) || keepAliveMs <= 0) return;
+  const now = Date.now();
+  for (const [k, v] of pending) {
+    if (now - v.at > keepAliveMs) pending.delete(k);
+  }
+}
+
+function joinParts(parts, separator) {
+  if (separator === '空一行') return parts.join('\n\n');
+  if (separator === '分隔线') return parts.join('\n\n---\n\n');
+  return parts.join('');
+}
+
+export default async function onOutbound(ctx, next) {
+  const cfg = readSettings(ctx);
+  if (!cfg.enabled) return next();
+
+  sweep(cfg.keepAliveMs);
+
+  const key = keyOf(ctx);
+  if (!key) return next(); // 归不了组就别乱来
+
+  const log = (msg) => {
+    if (cfg.debug) {
+      try { ctx.note(`[turn-once] ${msg}`); } catch { /* note 永不抛，这里再兜一层 */ }
+    }
+  };
+
+  // ── 回合结束：把攒的拼起来，交给内核按正常正文管道发出 ──
+  if (ctx.phase === 'turnEnd') {
+    const rec = pending.get(key);
+    pending.delete(key);
+    if (!rec || rec.parts.length === 0) {
+      log(`turnEnd 时没有暂存内容（key=${key}）`);
+      return next(); // 没攒到东西 ⇒ 保持内核原行为（它会拿 ctx.text 作罢）
+    }
+    const full = joinParts(rec.parts, cfg.separator).trim();
+    if (!full) return next();
+    // ★ 这一步依赖插件 1.13.39+：内核会消费 turnEnd 的返回值，走 sendRichOutbound
+    //   （分块 / [MEDIA:] / 引用短号 / passive 配额都在那条管道里）。
+    ctx.rewrite(full);
+    log(`turnEnd 合并 ${rec.parts.length} 块 → ${full.length} 字`);
+    return next();
+  }
+
+  // ── 普通块：攒起来，不发 ──
+  // 只处理正文；工具结果、回合报错、媒体都不要拦（它们不是"模型续写的废话"，
+  // 拦了会让用户看不到报错/工具输出）。
+  if (ctx.source !== 'assistant/message') return next();
+  if (ctx.kind && ctx.kind !== 'text' && ctx.kind !== 'markdown') return next();
+
+  const text = String(ctx.text ?? '');
+  if (!text.trim()) return next(); // 空块直接放行（内核本来也会跳）
+
+  const rec = pending.get(key) ?? { parts: [], at: Date.now() };
+  rec.parts.push(text);
+  rec.at = Date.now();
+  pending.set(key, rec);
+
+  ctx.annihilate('turn-once: 等回合结束一起发');
+  log(`暂存第 ${rec.parts.length} 块（key=${key}, ${text.length} 字）`);
+  return next();
+}

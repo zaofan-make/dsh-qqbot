@@ -130,6 +130,59 @@ describe('发送入口的来源透传', () => {
     ]);
   });
 
+  it('★ 扩展在 turnEnd 里 rewrite 了正文 ⇒ 走正常管道真发出去（旧版静默丢弃）', async () => {
+    // 2026-11-29：`runOutboundTurnEnd` 的返回值原来被裸 await 丢掉，
+    // 扩展在那里 `ctx.rewrite()` 会拿到 true 却**没有任何人消费** —— 静默假装成功。
+    // 现在只要改了正文（且没 killed），内核就按 `sendRichOutbound` 发（分块/[MEDIA:]/短号全在）。
+    const dir = join(root, '.qqbot-extensions/outbound');
+    writeFileSync(
+      join(dir, 'turn-rewrite.mjs'),
+      [
+        'export default (ctx, next) => {',
+        "  if (ctx.phase === 'turnEnd') ctx.rewrite('扩展拼好的完整正文');",
+        '  return next();',
+        '};',
+      ].join('\n'),
+    );
+    expect((await loadOutboundExtensions({ dataRoot: root, logger })).total).toBe(2);
+
+    const h = setup();
+    h.reply('第一块');
+    await settle();
+    h.reply('第二块');
+    await settle();
+    (h.bot.sendMarkdown as unknown as { mockClear: () => void }).mockClear();
+
+    h.emit('turn/end', {});
+    await settle();
+
+    expect(h.bot.sendMarkdown).toHaveBeenCalledWith(expect.anything(), '扩展拼好的完整正文');
+  });
+
+  it('★ turnEnd 里 kill 掉的接正文不再发（改写无效）', async () => {
+    const dir = join(root, '.qqbot-extensions/outbound');
+    writeFileSync(
+      join(dir, 'turn-kill.mjs'),
+      [
+        'export default (ctx, next) => {',
+        "  if (ctx.phase === 'turnEnd') { ctx.rewrite('不该发出去'); ctx.annihilate('test'); }",
+        '  return next();',
+        '};',
+      ].join('\n'),
+    );
+    await loadOutboundExtensions({ dataRoot: root, logger });
+
+    const h = setup();
+    h.reply('唯一一块');
+    await settle();
+    (h.bot.sendMarkdown as unknown as { mockClear: () => void }).mockClear();
+
+    h.emit('turn/end', {});
+    await settle();
+
+    expect(h.bot.sendMarkdown).not.toHaveBeenCalled();
+  });
+
   it('旧发送调用没有来源时使用 unknown', async () => {
     const h = setup();
     await sendRichOutbound(h.bot, h.record.replyTarget, '**旧调用**', 4500, undefined);
