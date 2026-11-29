@@ -102,15 +102,19 @@ describe('sanitizeRouteAsync — 拿不到能力时一律不传（fail-safe）',
     expect((await r.sanitizeRouteAsync(route('high'))).effort).toBeUndefined();
   });
 
-  it('resolveModelInfo 抛错 ⇒ 按"不支持"处理，不传档位', async () => {
+  it('★ resolveModelInfo 抛错 ⇒ **保留**原档位（未知 ≠ 不支持）', async () => {
+    // 2026-11-29 修正：原来这里是"一律丢掉"，但主人指出 opencode 本来就支持 max ——
+    // 把"未知"当"不支持"会误杀合法档位，等于把用户配好的功能弄坏。
+    // 现在只有宿主**明确**说没有 reasoning 能力时才清（见下一条）。
     const r = mkResolver(() => { throw new Error('boom'); });
-    expect((await r.sanitizeRouteAsync(route('medium'))).effort).toBeUndefined();
+    expect((await r.sanitizeRouteAsync(route('medium'))).effort).toBe('medium');
+    expect((await r.sanitizeRouteAsync(route())).effort).toBeUndefined();
   });
 
-  it('宿主没有 resolveModelInfo ⇒ 不传档位，也不抛', async () => {
+  it('★ 宿主没有 resolveModelInfo ⇒ 也**保留**原档位（老宿主/未知，不误杀）', async () => {
     const ctx = { get: () => ({ /* 老宿主：没有 resolveModelInfo */ }) };
     const r = new ModelResolver(ctx as never, { dataRoot } as never, undefined);
-    expect((await r.sanitizeRouteAsync(route('high'))).effort).toBeUndefined();
+    expect((await r.sanitizeRouteAsync(route('high'))).effort).toBe('high');
   });
 
   it('efforts 是空数组 ⇒ 不传', async () => {
@@ -232,7 +236,9 @@ describe('能力缓存 — 去重与 TTL', () => {
     expect(first.effort).toBeUndefined();
     // ★ 关键断言：早退也必须把去重表清干净（泄漏时这里会残留一条）
     expect(anyR.capsInflight.size).toBe(0);
-    expect(anyR.modelCaps.get('p/m')?.levels).toEqual([]);
+    // 早退分支记的是 `null`（**未知**），不是 `[]`（确定不支持）——
+    // 这个区别决定了 `withEffort` 是"保留原档位"还是"清掉"，别写混。
+    expect(anyR.modelCaps.get('p/m')?.levels).toBeNull();
 
     // ② 强制过期（模拟 TTL 到期 / 宿主配置恢复）
     anyR.modelCaps.get('p/m')!.at = 0;

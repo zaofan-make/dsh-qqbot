@@ -303,7 +303,7 @@ export class ModelResolver {
    */
   async getEffortsFor(provider: string, model: string): Promise<string[]> {
     try { await this.loadEffortCaps(provider, model); } catch { /* 按空处理 */ }
-    return this.modelCaps.get(`${provider}/${model}`)?.levels ?? [];
+    return this.modelCaps.get(`${provider}/${model}`)?.levels ?? [];   // null（未知）也归为空 —— 卡片宁可不列
   }
 
   /**
@@ -332,19 +332,24 @@ export class ModelResolver {
     const fresh = !!rec && Date.now() - rec.at < ModelResolver.CAPS_TTL_MS;
 
     if (!fresh) {
-      // ① 还不知道 / 已过期：拉一次（去重），本回合先不传。
-      //    过期但旧值还在时**不沿用** —— 宿主可能刚改过能力声明（CodeRabbit 2026-11-29），
-      //    沿用旧值就可能又把它不认的档位塞回去。
-      //    `effortCleared` 让 `applyModelRoute` 知道这是"明确清空"，不是"没指定"。
+      // ① 还不知道 / 已过期：拉一次（去重）。
+      //    ⚠️ **保留原档位，不补也不清**（2026-11-29 修正）：
+      //      "不知道"≠"不支持"。像 opencode 那种**确实支持 max/low** 的模型，
+      //      若因为一次查询失败就把用户的档位丢掉，等于把功能弄坏了。
+      //      真正的清理留给"确定不支持"那条分支（`levels.length === 0`）。
       void this.loadEffortCaps(route.provider, route.model);
-      return route.effort ? { ...route, effort: undefined, effortCleared: true } : route;
+      return route;
     }
     const caps = rec!.levels;
+    if (caps === null) {
+      // 拿不到能力信息（宿主没有 resolveModelInfo / 查询抛错）⇒ **同样不动原档位**。
+      //   这是"未知"，不是"不支持"。
+      return route;
+    }
     if (caps.length === 0) {
-      // 该模型不支持思考（或拿不到能力信息）⇒ **无条件清掉**（CodeRabbit 2026-11-29 · Major）。
-      //   原来只在 `route.effort` 存在时才置 `effortCleared`，于是"路由本身没带档位"时原样返回
-      //   ⇒ `applyModelRoute` 会**沿用宿主当前的**（比如 medium）并写回去 ⇒
-      //   `/bot-model <不支持思考的模型>` 之后每次请求都因那个档位失败。
+      // **确定**该模型不支持思考 ⇒ 无条件清掉（CodeRabbit 2026-11-29 · Major）。
+      //   注意只有走到这里才是"确定" —— `levels === []` 代表 `resolveModelInfo` 明确说
+      //   这个模型没有 reasoning 能力（比如没配思考档位的火山豆包）。
       return { ...route, effort: undefined, effortCleared: true };
     }
     if (!route.effort) {
@@ -362,7 +367,7 @@ export class ModelResolver {
   private static readonly CAPS_TTL_MS = 5 * 60_000;
 
   /** `provider/model` → 支持的档位 id + 拉取时间（由 `resolveModelInfo` 填充）。 */
-  private modelCaps = new Map<string, { levels: string[]; at: number }>();
+  private modelCaps = new Map<string, { levels: string[] | null; at: number }>();
   /** 正在拉的 key → Promise（去重，防同一模型并发多次请求）。 */
   private capsInflight = new Map<string, Promise<void>>();
 
@@ -402,22 +407,29 @@ export class ModelResolver {
         | { resolveModelInfo?: (p: string, m: string) => Promise<unknown> }
         | undefined;
       if (!llm || typeof llm.resolveModelInfo !== 'function') {
-        this.modelCaps.set(key, { levels: [], at: Date.now() });
-        this.logger?.debug?.('[effort] 宿主没有 resolveModelInfo ⇒ 一律不传思考档位');
+        // 宿主没有这个接口 ⇒ **未知**（不是"不支持"）⇒ 别动用户原来的档位
+        this.modelCaps.set(key, { levels: null, at: Date.now() });
+        this.logger?.debug?.('[effort] 宿主没有 resolveModelInfo ⇒ 能力未知，保留原档位');
         return;
       }
       const info = await llm.resolveModelInfo(provider, model);
-      const efforts = (info as { reasoning?: { efforts?: Array<{ id?: unknown }> } } | undefined)
-        ?.reasoning?.efforts;
-      const ids = Array.isArray(efforts)
-        ? efforts.map((e) => String(e?.id ?? '')).filter(Boolean)
+      const reasoning = (info as { reasoning?: { efforts?: Array<{ id?: unknown }> } } | undefined)?.reasoning;
+      if (!reasoning) {
+        // 宿主**明确**说这个模型没有 reasoning 能力（没配思考档位，如火山豆包）
+        // ⇒ 这才是"确定不支持"，记空数组，`withEffort` 据此清档。
+        this.modelCaps.set(key, { levels: [], at: Date.now() });
+        this.logger?.debug?.(`[effort] ${key} 宿主返回无 reasoning ⇒ 确定不支持思考`);
+        return;
+      }
+      const ids = Array.isArray(reasoning.efforts)
+        ? reasoning.efforts.map((e) => String(e?.id ?? '')).filter(Boolean)
         : [];
       this.modelCaps.set(key, { levels: ids, at: Date.now() });
       this.logger?.debug?.(`[effort] ${key} 支持的档位: ${JSON.stringify(ids)}`);
     } catch {
-      // 拿不到：记空 + 时间戳（TTL 到期自动重试），比"猜一个可能错的"安全
-      this.modelCaps.set(key, { levels: [], at: Date.now() });
-      this.logger?.debug?.(`[effort] ${key} 能力查询失败，按"不支持档位"处理（TTL 后会重试）`);
+      // 查询失败 ⇒ **未知**（不是"不支持"）⇒ 保留原档位，TTL 后重试
+      this.modelCaps.set(key, { levels: null, at: Date.now() });
+      this.logger?.debug?.(`[effort] ${key} 能力查询失败 ⇒ 未知，保留原档位（TTL 后重试）`);
     }
   }
 
