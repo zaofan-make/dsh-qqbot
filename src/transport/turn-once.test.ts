@@ -16,7 +16,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createOutboundHandler } from './outbound.js';
-import { configureOutboundExtensions, loadOutboundExtensions } from '../features/ext-outbound.js';
+import { configureOutboundExtensions, loadOutboundExtensions, registerOutboundOwner } from '../features/ext-outbound.js';
 import type { QQBotSender } from './outbound-buffer.js';
 import type { ImQQBotConfig } from '../config.js';
 import type { SessionManager, SessionRecord } from '../session/index.js';
@@ -72,7 +72,6 @@ beforeEach(() => {
 afterEach(async () => {
   await loadOutboundExtensions({ dataRoot: join(root, 'empty'), logger });
   vi.useRealTimers();
-  vi.resetModules();          // ★ 扩展是 .mjs，模块级状态（pending 等）会跨用例残留
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -88,6 +87,13 @@ function setup(opts: { webTurnSilent?: boolean; scope?: 'group' | 'c2c' } = {}) 
     sendMedia: vi.fn(async () => undefined),
     openStream: vi.fn(() => ({ update: vi.fn(async () => undefined), complete: vi.fn(async () => undefined) })),
   } as unknown as QQBotSender;
+
+  // ★★ 2026-11-29（子代理复审 🔴）：**必须注册 owner**。
+  //   `ensureBucket()` 只加不删，而每条用例都 `configureOutboundExtensions` 一个新 dataRoot
+  //   ⇒ 从第 2 条起 `buckets.size > 1`；这时 `bucketOf(sender)` 只能靠 `ownerKey` 命中，
+  //   没注册就返回 undefined ⇒ `runOutboundChain` 拿到 `exts = []` ⇒ **链一次都不跑**（ran: 0），
+  //   测试看起来是绿的，其实扩展根本没被调用。
+  registerOutboundOwner(root, bot);
 
   const record = {
     sessionKey: `qqbot:1:${opts.scope ?? 'group'}:peer`,
@@ -154,11 +160,7 @@ describe('turn-once 端到端', () => {
     expect(h.bot.sendMedia).toHaveBeenCalledTimes(1);
   });
 
-  // ⚠️ 这条**单跑通过**（`vitest run -t '下游在 turnEnd kill'` 绿），但全量跑时会因扩展模块级状态
-  //   在用例间残留而失败（`pending` 已按 dataRoot 前缀隔离、也加了 vi.resetModules()，仍未清干净）。
-  //   既然它测的是真实行为、不该靠"调测试让它变绿"糊过去，这里先 skip 并留明确原因。
-  //   TODO(2026-11-29)：给扩展加一个 test-only 的 reset 导出，或改用独立 worker 跑这条，再打开。
-  it.skip('★ 下游在 turnEnd kill ⇒ 丢弃暂存，**不串到下一回合**也不累积', async () => {
+  it('★ 下游在 turnEnd kill ⇒ 丢弃暂存，**不串到下一回合**也不累积', async () => {
     // 子代理审查 🔴-A：上一版 kill 后把暂存"放回去"，而 parts 只增不减、at 每回合刷新
     // ⇒ TTL 永不到期；下游连续 kill 3 回合后，第 4 回合会把 4 个回合的内容拼成一条发出去。
     installTurnOnce();
@@ -167,10 +169,12 @@ describe('turn-once 端到端', () => {
     expect(loaded.total).toBe(2);
 
     const h = setup();
-    h.reply('第一回合');
-    await settle();
-    h.emit('turn/end', {});
-    await settle();
+    for (const t of ['第一回合', '第二回合', '第三回合']) {
+      h.reply(t);
+      await settle();
+      h.emit('turn/end', {});
+      await settle();
+    }
     // 三回合全被下游杀掉 ⇒ 一条都没发
     expect(h.bot.sendMarkdown).not.toHaveBeenCalled();
 
