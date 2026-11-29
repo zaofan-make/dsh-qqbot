@@ -287,9 +287,16 @@ export class ModelSwitcherController {
   ): Promise<string> {
     const pending = pendingEffort.get(`${scope}:${peerId}`);
     if (!pending) return '没有待选强度的模型，先发 /model 选一个';
+    // ★ 2026-11-29：**按这个模型真实支持的档位列**，别再拿全局兜底糊上去。
+    //   原来调 `listReasoningEfforts()` → `llm.reasoningEfforts?.()`，而那个方法在宿主门面里
+    //   **不存在**（0 命中）⇒ 永远回落 ['off','low','high','max'] ⇒ **不管什么模型卡片都列这四档**。
+    //   用户实测：火山豆包压根没配思考档位，卡片照样列。
     let efforts: string[] = [];
-    try { efforts = await this.manager.listReasoningEfforts(); } catch { /* ignore */ }
-    if (!efforts.length) efforts = ['off', 'low', 'high', 'max'];
+    try { efforts = await this.manager.listModelEfforts(pending.provider, pending.model); } catch { /* ignore */ }
+    if (!efforts.length) {
+      pendingEffort.delete(`${scope}:${peerId}`);
+      return `ℹ️ **${pending.name}** 没有可选的思考档位（这个模型不支持思考，或拿不到它的能力信息）\n模型已按默认方式使用，不需要再选档位。`;
+    }
     const mk = (label: string, data: string, style: number) => ({
       id: data,
       render_data: { label: label.slice(0, 24), visited_label: label.slice(0, 24), style },
@@ -361,9 +368,10 @@ export class ModelSwitcherController {
 思考强度：模型默认档`);
           return true;
         }
+        // ⚠️ 必须和 `sendEffortCard` 用**同一份列表**（同一个模型的真实档位），
+        //   否则按钮下标对不上 —— 原来一个按模型、一个按全局兜底，列表长度一变就错位。
         let efforts: string[] = [];
-        try { efforts = await this.manager.listReasoningEfforts(); } catch { /* ignore */ }
-        if (!efforts.length) efforts = ['off', 'low', 'high', 'max'];
+        try { efforts = await this.manager.listModelEfforts(pending.provider, pending.model); } catch { /* ignore */ }
         const effort = efforts[effPick.idx];
         if (!effort) {
           await this.sender.sendMarkdown(target, '这个档位已不在列表里了，重新发 /model 刷一下~');

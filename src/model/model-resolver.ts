@@ -292,6 +292,21 @@ export class ModelResolver {
    *      `does not support reasoning effort "medium"` 会永远跟着用户）。
    */
   /**
+   * 拿「这个模型真实支持的思考档位」（供 `/bot-model` 的强度卡片用）。
+   *
+   * ⚠️ 为什么不能用 `llm.reasoningEfforts()`：宿主门面里**没有这个方法**（0 命中），
+   *   调用永远失败并被回落成硬编码的 `['off','low','high','max']` ——
+   *   于是**不管什么模型，卡片都列这四档**。用户实测：火山豆包压根没配思考档位，
+   *   卡片照样给他列 off/low/high/max，选了才发现"没有这回事"。
+   *
+   * 返回 `[]` = 该模型不支持思考（或拿不到能力信息）⇒ 调用方**应该不列档位**，别拿兜底糊上去。
+   */
+  async getEffortsFor(provider: string, model: string): Promise<string[]> {
+    try { await this.loadEffortCaps(provider, model); } catch { /* 按空处理 */ }
+    return this.modelCaps.get(`${provider}/${model}`)?.levels ?? [];
+  }
+
+  /**
    * **写路径**用的清洗：先 `await` 一次能力缓存，再按它校验 / 补档。
    *
    * ⚠️ 为什么写路径也要（CodeRabbit 2026-11-29 · 严重）：

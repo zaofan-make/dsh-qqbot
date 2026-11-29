@@ -144,6 +144,25 @@ describe('sanitizeRouteAsync — 拿不到能力时一律不传（fail-safe）',
   });
 });
 
+describe('getEffortsFor — 给卡片列"这个模型真实支持的档位"', () => {
+  it('模型支持 off/low/high/max ⇒ 原样返回', async () => {
+    const r = mkResolver(() => supports('off', 'low', 'high', 'max'));
+    expect(await r.getEffortsFor('prov', 'mod')).toEqual(['off', 'low', 'high', 'max']);
+  });
+
+  it('★ 模型没配思考档位 ⇒ 返回**空数组**（卡片该因此不列选项，而不是回落到全局四档）', async () => {
+    // 用户实测：火山豆包没配思考档位，卡片照样给他列 off/low/high/max ——
+    // 因为旧实现调 `llm.reasoningEfforts()`（宿主门面里不存在），永远回落成硬编码列表。
+    const r = mkResolver(() => ({}));
+    expect(await r.getEffortsFor('prov', 'mod')).toEqual([]);
+  });
+
+  it('拿不到能力（抛错）⇒ 也是空数组，不猜', async () => {
+    const r = mkResolver(() => { throw new Error('boom'); });
+    expect(await r.getEffortsFor('prov', 'mod')).toEqual([]);
+  });
+});
+
 describe('setOverride — 运行时标记不落盘', () => {
   it('★ effortCleared 不能写进 model-prefs（否则重启后该会话永久无档位）', () => {
     // 2026-11-29 自检发现：`effortCleared` 是"宿主此刻不认这个档位"的**运行时判断**，
