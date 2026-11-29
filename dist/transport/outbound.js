@@ -74,7 +74,7 @@ const ADAPTIVE_MAX_PASSIVE = 5;
 /** 适配主动: 「最近收到消息」判据(距上次入站活动 N ms 内才算; 过期旧 msg_id 不再被动引用, 防引用失效丢消息) */
 const ADAPTIVE_RECENT_MS = 5 * 60_000;
 /**
- * ★ 2026-11-24（社区补丁 Bemly/dsh-plug 指出，已吸收）：出站扩展的 caps 原来只有 `this.outboundHookFor(_record, source)`，
+ * ★ 2026-11-24（社区补丁 Bemly/dsh-plug 指出，已吸收）：出站扩展的 caps 原来只有 `{ source, ...outboundExtCaps(_record, this.manager as never) }`，
  *   `ctx.appendWake` 从来没实现 —— 扩展 `annihilate()` 掉正文后**没有任何办法告知模型**，
  *   消息静默蒸发、turn/end 还报 completed（anti-similar-style 这类查重扩展因此形同虚设）。
  *
@@ -304,16 +304,6 @@ class OutboundRouter {
      *  (在这里表现为 sendMarkdown 抛错), await 就炸 → 记账中断(实测 count 停在第 4 条, 补发永不触发)。
      *  按 msgId 分组: 同一 msgId 才算同一批被动回复配额, msgId 变化(群友中途发言)即重新计数。 */
     /**
-     * 出站正文统一处理（2026-11-19）：**先彩蛋，再清洗**。
-     *
-     * 顺序不能反：
-     *   1. 先 `replaceFacePlaceholders` —— 不洗表情时，把 `【表情: 狂笑】` 换成**真的 QQ 表情**（彩蛋）；
-     *   2. 再 `stripOutboundArtifacts` —— 换完之后 `【表情:XX】` 已经不存在了，
-     *      它那个 strip 分支自然不匹配 ⇒ **不需要加新配置、也不会互相打架**。
-     *
-     * 三处出站（send / noteGenerated / OutboundBuffer）都走它，避免口径分叉。
-     */
-    /**
      * 组装出站扩展的 extHook。
      *
      * ★ 2026-11-29：**把回合内定位补上**。之前只有 `source`，于是扩展拿到的
@@ -338,12 +328,24 @@ class OutboundRouter {
             source,
             turnId: record.sessionKey,
             chunkIndex,
-            // ★ 2026-11-29（端到端测试抓到）：**必须给 dataRoot** ——
-            //   扩展的 `readSettings()` 是拿 `ctx.dataRoot` 拼 `.qqbot-extensions/.state/ext-config/<id>.json` 的，
-            //   不给就是空串 ⇒ 读不到配置 ⇒ 永远用它内部的 fallback（`enabled:false`）⇒ **设置面板形同虚设**。
+            outboundMode: String(this.config.outboundMode ?? ''),
+            // ⚠️ **不要在这里塞 `dataRoot`**（2026-11-29 子代理复审撤销的误判）：
+            //   `ctx.dataRoot` 的权威来源是**桶**（`runOutboundChain` 合并 `bucket.cfg.dataRoot`），
+            //   而调用方的 opts 在合并里**排在最后**、会把桶值覆盖掉。类型 `OutboundExtHook`
+            //   也故意不含它 —— 谁塞谁编译报错。
             ...outboundExtCaps(record, this.manager),
         };
     }
+    /**
+     * 出站正文统一处理（2026-11-19）：**先彩蛋，再清洗**。
+     *
+     * 顺序不能反：
+     *   1. 先 `replaceFacePlaceholders` —— 不洗表情时，把 `【表情: 狂笑】` 换成**真的 QQ 表情**（彩蛋）；
+     *   2. 再 `stripOutboundArtifacts` —— 换完之后 `【表情:XX】` 已经不存在了，
+     *      它那个 strip 分支自然不匹配 ⇒ **不需要加新配置、也不会互相打架**。
+     *
+     * 三处出站（send / noteGenerated / OutboundBuffer）都走它，避免口径分叉。
+     */
     processOutboundText(text) {
         const withFaces = this.config.stripFacePlaceholder === true
             ? text // 明确要洗 → 不转表情，交给 strip 删
@@ -401,6 +403,7 @@ class OutboundRouter {
                     sender: this.bot,
                     logger: this.logger,
                     turnId: sessionKey,
+                    outboundMode: String(this.config.outboundMode ?? ''),
                     source: 'assistant/message',
                     // ★ 2026-11-24（子代理审查 C1）：turnEnd 也要能 appendWake/appendSilent/api ——
                     //   否则扩展在 turnEnd 里写 ctx.appendWake 会 TypeError，连熔断 5 次整个扩展被停用。

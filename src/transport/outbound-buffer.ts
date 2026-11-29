@@ -109,6 +109,47 @@ export function hasLatexFormula(text: string): boolean {
   return LATEX_RE.test(text);
 }
 
+/**
+ * 出站扩展的 hook 参数。
+ *
+ * ★ 2026-11-29：从 `sendRichOutbound` 的内联匿名类型抽出来（子代理复审 🟡-7）。
+ *   原来 `outbound.ts` 的 `outboundHookFor()` 返回 `Record<string, unknown>`，
+ *   对目标结构**零编译期约束** —— 把 `turnId` 拼成 `turnid`、或者用 `sessionId` 顶替
+ *   都能编译通过，运行期扩展拿到空串，正好重演本 PR 要修的那类 bug。
+ *
+ * ⚠️ **故意不包含 `dataRoot`**：它的权威来源是"桶"（`runOutboundChain` 会合并
+ *   `bucket.cfg.dataRoot`），而调用方传的 `opts` 在合并里**排在最后**、会覆盖桶值。
+ *   谁要是往这里塞 `dataRoot`，就会把桶给的值盖掉 ⇒ 扩展的配置/`ctx.store` 落到
+ *   与"装载位置"不一致的目录。**这里不含它，正是为了让那种写法编译报错。**
+ */
+export interface OutboundExtHook {
+  enabled?: boolean;
+  /** 本回合 id（同一回合的所有正文块共享） */
+  turnId?: string;
+  /** 本回合内第几个正文块（从 0 起）。⚠️ 按 msgId 分组计数，群友插话会重置，见 outbound.ts 注释 */
+  chunkIndex?: number;
+  /** 是否本回合最后一个正文块（默认 **false**；回合真正结束用 `phase === 'turnEnd'` 判断更准） */
+  isLastChunk?: boolean;
+  /** 这条出站是什么（默认 text） */
+  kind?: 'text' | 'markdown' | 'media' | 'card' | 'forward' | 'other';
+  /** 产生本条消息的宿主事件（默认 unknown） */
+  source?: OutboundCtx['source'];
+  /** 当前出站模式（passive 下"回合末汇总"类扩展应退让） */
+  outboundMode?: string;
+  /** 主人 openid 白名单 */
+  owners?: string[];
+  /** 插件自己的 cordis Context（扩展的 kernel） */
+  kernel?: unknown;
+  /** 带 token 的官方 API 调用 */
+  apiCall?: unknown;
+  /** 插件 logger */
+  logger?: unknown;
+  // ★ 2026-11-24（子代理审查 M7）：出站扩展的这三个能力以前靠「多塞几个键」侥幸透传，
+  //   类型层没声明 —— 任何一次"显式挑字段"的重构都会让它们静默失效，且编译期零提示。
+  appendWake?: (text: string) => unknown;
+  appendSilent?: (text: string) => unknown;
+}
+
 export async function sendRichOutbound(
   bot: QQBotSender,
   target: ReplyTarget,
@@ -142,33 +183,7 @@ export async function sendRichOutbound(
    * 缺省（不传）也**照跑链** —— 扩展可能只想按文本/会话判断；`enabled:false` 才是显式关闭
    * （给内部回环调用用，避免"自己发的又被自己拦"）。
    */
-  extHook?: {
-    enabled?: boolean;
-    /** 本回合 id（同一回合的所有正文块共享） */
-    turnId?: string;
-    /** 本回合内第几个正文块（从 0 起） */
-    chunkIndex?: number;
-    /** 是否本回合最后一个正文块（示范"按正文配表情包"就看它） */
-    isLastChunk?: boolean;
-    /** 这条出站是什么（默认 text） */
-    kind?: 'text' | 'markdown' | 'media' | 'card' | 'forward' | 'other';
-    /** 产生本条消息的宿主事件（默认 unknown） */
-    source?: OutboundCtx['source'];
-    /** 数据根（扩展的 store 用它） */
-    dataRoot?: string;
-    /** 主人 openid 白名单 */
-    owners?: string[];
-    /** 插件自己的 cordis Context（扩展的 kernel） */
-    kernel?: unknown;
-    /** 带 token 的官方 API 调用 */
-    apiCall?: unknown;
-    /** 插件 logger */
-    logger?: unknown;
-    // ★ 2026-11-24（子代理审查 M7）：出站扩展的这三个能力以前靠「多塞几个键」侥幸透传，
-    //   类型层没声明 —— 任何一次"显式挑字段"的重构都会让它们静默失效，且编译期零提示。
-    appendWake?: (text: string) => unknown;
-    appendSilent?: (text: string) => unknown;
-  },
+extHook?: OutboundExtHook,
 ): Promise<void> {
   let peers = outboundSends.get(bot);
   if (!peers) {

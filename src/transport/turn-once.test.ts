@@ -10,6 +10,17 @@
  * 另外还有一条**判别性**用例（QQ 回合 + webTurnSilent ⇒ 改写要发）：
  * 之前那条 web 静默用例在旧实现下也能过（两种算法取值相同），等于只测了半边；
  * 这条靠 `lastInboundAt === turnStartAt` 精确区分"清理前算"和"清理后重算"。
+ *
+ * ## ⚠️ 测试隔离约定（别动，动之前先读这段）
+ *
+ * 这里的隔离靠**两条**，不是靠 `vi.resetModules()`：
+ *   1. 每条用例 `beforeEach` 新建独立 `dataRoot`；
+ *   2. `setup()` 里 `registerOutboundOwner(root, bot)` —— 让 `bucketOf(sender)` 靠 ownerKey 命中。
+ *
+ * **为什么不能加回 `vi.resetModules()`**：它会把"顶层静态 import 的实例"和"测试体里
+ * 动态 import 的实例"分裂成两份，桶 / ownerKey 各看各的 ⇒ `runOutboundChain` 拿到空扩展列表
+ * （`{ ran: 0 }`）**静默直通**。那时所有断言都"绿"，但扩展一次都没被调用 —— 
+ * 2026-11-29 就是被这个坑骗过一轮：4 条用例里只有 1 条真在测。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -81,7 +92,7 @@ async function settle() {
   await vi.dynamicImportSettled();
 }
 
-function setup(opts: { webTurnSilent?: boolean; scope?: 'group' | 'c2c' } = {}) {
+function setup(opts: { webTurnSilent?: boolean; scope?: 'group' | 'c2c'; outboundMode?: string } = {}) {
   const bot = {
     sendMarkdown: vi.fn(async () => undefined),
     sendMedia: vi.fn(async () => undefined),
@@ -106,7 +117,7 @@ function setup(opts: { webTurnSilent?: boolean; scope?: 'group' | 'c2c' } = {}) 
     dataRoot: root,
     streaming: false,
     textChunkLimit: 4500,
-    outboundMode: 'detail',
+    outboundMode: opts.outboundMode ?? 'detail',
     showToolResults: true,
     webTurnSilent: opts.webTurnSilent === true,
   } as ImQQBotConfig;
@@ -194,6 +205,19 @@ describe('turn-once 端到端', () => {
     expect(sent).not.toContain('第一回合');
     expect(sent).not.toContain('第二回合');
     expect(sent).not.toContain('第三回合');
+  });
+
+  it('★ passive 模式下主动退让：中间块照发，不拦（否则会与 passive 收尾重复发）', async () => {
+    // passive 收尾是 sendMarkdown 直发、绕过扩展链 ⇒ 本扩展拦不住它，硬拦会让用户看到重复。
+    installTurnOnce();
+    await loadOutboundExtensions({ dataRoot: root, logger });
+
+    const h = setup({ outboundMode: 'passive' });
+    h.reply('第一块');
+    await settle();
+
+    // 退让 ⇒ 中间块走正常路径发出（没有被 annihilate）
+    expect(h.bot.sendMarkdown).toHaveBeenCalled();
   });
 
   it('★★ 判别性：QQ 回合 + webTurnSilent ⇒ turnEnd 改写**必须发出去**', async () => {

@@ -717,10 +717,21 @@ export async function onSent(result) { /* 可选：发送回执 */ }
 | `segments` | 解析后的媒体段（`parseOutbound` 结果，拿不到时是空数组） |
 | `target` | `{ scope?, peerId?, msgId? }`，**这条出站**的回复目标 |
 | `phase` | `'send'`（正文发送前）或 `'turnEnd'`（回合结束，可做配图） |
-| `turnId` / `chunkIndex` / `isLastChunk` | 同回合分块信息（`isLastChunk` 用来做"只配一次图"） |
+| `turnId` / `chunkIndex` | 同回合分块信息。`turnId` = sessionKey（含 appId，多实例天然隔离）；`chunkIndex` **按 msgId 分组计数**，群友中途插话会从 0 重来 ⇒ 它只是"这一批里的第几块" |
+| `isLastChunk` | **默认 `false`**（v1.13.39 起改的，之前默认 `true` ⇒ 每个中间块都自称"最后一块"）。**别用它判断回合结束** —— 普通块在发送那一刻根本不知道后面还有没有；用 `phase === 'turnEnd'` |
+| `killed` / `reason` | **只读**。`killed` = 本条是否已被（自己或下游扩展）消灭；在 `await next()` **之后**读它，就能知道下游干了什么。`reason` 是消灭原因（未消灭时空串） |
+| `outboundMode` | 当前出站模式（`adaptive`/`detail`/`passive`/`silent`/`nothink`）。**passive 模式下别做"攒到回合末一次发"**，见下方 ⚠️ |
 | `sender` / `dataRoot` / `owners` / `kernel` / `logger` / `apiCall` | 基础设施 |
 
 **动作**：`rewrite(text)` / `transform(fn)` / `annihilate(reason)` / `background(task)` / `send(text, opts)` / `sendMedia(input)` / `note(msg)`
+
+> **`turnEnd` 相位的 `rewrite()` 会真的发出去**（v1.13.39 起）：内核会消费 `turnEnd` 的返回值，
+> 按**正常正文管道**发出（分块、`[MEDIA:]` 解析、引用短号、passive 配额都在那条管道里）。
+> 之前它是"静默假装成功"——返回 `true` 但没人消费。`transform()` 在 `turnEnd` 仍被拒（能返回多条，另有语义），
+> 要用就整条 `rewrite`。
+
+> ⚠️ **passive 模式与"回合末汇总"类扩展不兼容**：passive 收尾（正文块 > 5 时补发最后一块）是 `sendMarkdown` 直发、
+> **绕过扩展链**的，所以它会把扩展攒下的最后一块单独再发一遍。这类扩展在 `passive` 下应当 `return next()` 并 warn 一次。
 
 ### 6.3 九个能力（v1.13.25 起全部可用）
 

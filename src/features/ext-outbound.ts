@@ -92,6 +92,8 @@ export interface OutboundCtx {
   source: 'assistant/message' | 'tool/call' | 'tool/result' | 'turn/end' | 'unknown';
   /** 回复目标（被动回复优先靠它自带的 msgId） */
   target: { scope?: string; peerId?: string; msgId?: string } | null;
+  /** ★ 2026-11-29：当前出站模式。**`passive` 下"回合末汇总"类扩展应主动退让**（见 RunOutboundOptions 注释） */
+  outboundMode: string;
   /** 本回合 id（同一回合的所有正文块共享；没有回合概念时是空串） */
   turnId: string;
   /** 本回合内的第几个正文块（从 0 起） */
@@ -103,7 +105,9 @@ export interface OutboundCtx {
    *
    * 在 `await next()` **之后**读它，就能知道"下游扩展有没有把这条杀掉"。
    * 典型场景：一个扩展先 `rewrite()` 了新内容、又把原内容从自己的缓存里删了，
-   * 结果被下游 `annihilate` ⇒ 内容两头落空；有了它就能把缓存放回去。
+   * 结果被下游 `annihilate`。**知道它之后该怎么办，由扩展自己决定** —— 注意"放回去"是个坑：
+   * 暂存若在 kill 后放回，而它只增不减、时间戳又被新块刷新，就会**跨回合累积**（实测会越滚越长）。
+   * 实务上建议直接丢弃：下游说别发，那就别发。
    */
   readonly killed: boolean;
   /** 被消灭的原因（未消灭时是空串） */
@@ -277,6 +281,14 @@ export interface RunOutboundOptions {
   logger?: Logger;
   /** ★ 2026-10-16：'send'（正文发送前，默认）或 'turnEnd'（回合结束，可做配图） */
   phase?: 'send' | 'turnEnd';
+  /**
+   * ★ 2026-11-29：当前出站模式（adaptive / detail / passive / silent / nothink）。
+   *
+   * 为什么扩展需要它：**passive 收尾**（正文块 > 5 时补发最后一块）是 `sendMarkdown` 直发、
+   * **绕过出站扩展链**的。所以"攒到回合末一次发"这类扩展在 passive 下会把内容发两遍 ——
+   * 而那是静默发生的，用户只会看到重复。给扩展一个判据，让它自己主动退让。
+   */
+  outboundMode?: string;
   /**
    * ★ 2026-11-24（社区补丁指出）：挂载点喂进来的"唤醒模型"能力 ——
    *   扩展 `annihilate()` 掉正文后，靠它告诉模型"这条被拦了，重写一版"。
@@ -769,6 +781,7 @@ export function makeOutboundCtx(
     kind: opts.kind ?? 'text',
     source: opts.source ?? 'unknown',
     target: t,
+    outboundMode: String(opts.outboundMode ?? ''),
     turnId: String(opts.turnId ?? ''),
     chunkIndex: Number(opts.chunkIndex ?? 0),
     // ★ 2026-11-29（子代理审查 🟡-5）：默认值改成 false。

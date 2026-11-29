@@ -85,6 +85,9 @@ const EXT_ID = 'turn-once';
 /** 内存暂存：turnId → { parts: string[], at: number } */
 const pending = new Map();
 
+/** passive 提示只打一次（每进程） */
+let warnedPassive = false;
+
 /** 读自己的设置（值落在 {dataRoot}/.qqbot-extensions/.state/ext-config/turn-once.json） */
 function readSettings(ctx) {
   const fallback = {
@@ -158,6 +161,19 @@ function joinParts(parts, separator) {
 
 export default async function onOutbound(ctx, next) {
   const cfg = readSettings(ctx);
+
+  // ★★ 2026-11-29（子代理复审 🟡-10）：**passive 模式必须主动退让**。
+  //   passive 收尾（正文块 > 5 时补发最后一块）是 `sendMarkdown` 直发、**绕过出站扩展链**的，
+  //   本扩展拦不住它 ⇒ 会把攒下的最后一块再单独发一遍（用户看到重复，且静默无报错）。
+  //   与其让人开了设置却踩坑，不如直接跳过并说清楚。
+  if (String(ctx.outboundMode || '') === 'passive') {
+    if (!warnedPassive) {
+      warnedPassive = true;
+      try { ctx.note('[turn-once] 当前是 passive 出站模式，回合末汇总会和 passive 收尾重复发，已跳过。建议改用 adaptive（默认）或 silent。'); } catch { /* note 永不抛 */ }
+      try { ctx.logger?.warn?.('[turn-once] passive 模式不支持回合末汇总，已跳过（passive 收尾绕过扩展链，会导致重复发）；建议 outboundMode 改成 adaptive'); } catch { /* logger 可能没有 */ }
+    }
+    return next();
+  }
   if (!cfg.enabled) return next();
 
   sweep(cfg.keepAliveMs);

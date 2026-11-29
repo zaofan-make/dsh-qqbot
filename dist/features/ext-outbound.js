@@ -500,6 +500,7 @@ export function makeOutboundCtx(initialText, opts = {}, state = { text: initialT
         kind: opts.kind ?? 'text',
         source: opts.source ?? 'unknown',
         target: t,
+        outboundMode: String(opts.outboundMode ?? ''),
         turnId: String(opts.turnId ?? ''),
         chunkIndex: Number(opts.chunkIndex ?? 0),
         // ★ 2026-11-29（子代理审查 🟡-5）：默认值改成 false。
