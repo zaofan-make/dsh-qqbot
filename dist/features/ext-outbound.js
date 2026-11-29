@@ -500,9 +500,18 @@ export function makeOutboundCtx(initialText, opts = {}, state = { text: initialT
         kind: opts.kind ?? 'text',
         source: opts.source ?? 'unknown',
         target: t,
+        outboundMode: String(opts.outboundMode ?? ''),
         turnId: String(opts.turnId ?? ''),
         chunkIndex: Number(opts.chunkIndex ?? 0),
-        isLastChunk: opts.isLastChunk !== false,
+        // ★ 2026-11-29（子代理审查 🟡-5）：默认值改成 false。
+        //   原来是 `!== false` ⇒ 不传就算 true ⇒ **每个中间块都自称"最后一块"**，
+        //   想"只在最后一块动手"的扩展会被反向误导（比不给更糟）。
+        //   真正的"最后一块"由 `phase === 'turnEnd'` 表达；turnEnd 那条路径已显式传 true。
+        isLastChunk: opts.isLastChunk === true,
+        // ★ 只读 getter：扩展在 `await next()` 之后读它，可知下游有没有把这条杀掉
+        get killed() { return state.killed; },
+        /** ★ 2026-11-29：被消灭的原因（未消灭时是空串）。与 `killed` 配套，别再读不存在的 `ctx.reason`。 */
+        get reason() { return state.reason; },
         phase: opts.phase === 'turnEnd' ? 'turnEnd' : 'send',
         sender: opts.sender ?? null,
         dataRoot: String(opts.dataRoot ?? ''),
@@ -638,6 +647,9 @@ export function makeOutboundCtx(initialText, opts = {}, state = { text: initialT
                 return false;
             state.text = String(newText ?? '');
             self.text = state.text;
+            // ★ 2026-11-29（CodeRabbit Major）：标记「主动改写」。调用方不能用「文本变没变」判断
+            //   是否要提交 —— 单块回合里扩展 rewrite 的内容和原文一模一样，那种判断会把整条回复吞掉。
+            state.rewritten = true;
             return true;
         },
         transform(fn) {
@@ -823,7 +835,7 @@ export async function runOutboundChain(text, opts = {}) {
                 }
             }
         }
-        return { text: state.text, killed: state.killed, reason: state.reason, ran, ...(messages ? { messages } : {}) };
+        return { text: state.text, killed: state.killed, reason: state.reason, ran, ...(state.rewritten ? { rewritten: true } : {}), ...(messages ? { messages } : {}) };
     }
     finally {
         active -= 1;

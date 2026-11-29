@@ -92,12 +92,26 @@ export interface OutboundCtx {
   source: 'assistant/message' | 'tool/call' | 'tool/result' | 'turn/end' | 'unknown';
   /** 回复目标（被动回复优先靠它自带的 msgId） */
   target: { scope?: string; peerId?: string; msgId?: string } | null;
+  /** ★ 2026-11-29：当前出站模式。**`passive` 下"回合末汇总"类扩展应主动退让**（见 RunOutboundOptions 注释） */
+  outboundMode: string;
   /** 本回合 id（同一回合的所有正文块共享；没有回合概念时是空串） */
   turnId: string;
   /** 本回合内的第几个正文块（从 0 起） */
   chunkIndex: number;
   /** **是否本回合最后一个正文块** —— 示范（按正文配表情包）就看它，避免每块都配一张 */
   isLastChunk: boolean;
+  /**
+   * ★ 2026-11-29：**本条出站是否已被消灭**（只读）。
+   *
+   * 在 `await next()` **之后**读它，就能知道"下游扩展有没有把这条杀掉"。
+   * 典型场景：一个扩展先 `rewrite()` 了新内容、又把原内容从自己的缓存里删了，
+   * 结果被下游 `annihilate`。**知道它之后该怎么办，由扩展自己决定** —— 注意"放回去"是个坑：
+   * 暂存若在 kill 后放回，而它只增不减、时间戳又被新块刷新，就会**跨回合累积**（实测会越滚越长）。
+   * 实务上建议直接丢弃：下游说别发，那就别发。
+   */
+  readonly killed: boolean;
+  /** 被消灭的原因（未消灭时是空串） */
+  readonly reason: string;
   /** 当前发送器（发媒体/文本用） */
   sender: unknown;
   /** 数据根 */
@@ -267,6 +281,14 @@ export interface RunOutboundOptions {
   logger?: Logger;
   /** ★ 2026-10-16：'send'（正文发送前，默认）或 'turnEnd'（回合结束，可做配图） */
   phase?: 'send' | 'turnEnd';
+  /**
+   * ★ 2026-11-29：当前出站模式（adaptive / detail / passive / silent / nothink）。
+   *
+   * 为什么扩展需要它：**passive 收尾**（正文块 > 5 时补发最后一块）是 `sendMarkdown` 直发、
+   * **绕过出站扩展链**的。所以"攒到回合末一次发"这类扩展在 passive 下会把内容发两遍 ——
+   * 而那是静默发生的，用户只会看到重复。给扩展一个判据，让它自己主动退让。
+   */
+  outboundMode?: string;
   /**
    * ★ 2026-11-24（社区补丁指出）：挂载点喂进来的"唤醒模型"能力 ——
    *   扩展 `annihilate()` 掉正文后，靠它告诉模型"这条被拦了，重写一版"。
@@ -609,6 +631,9 @@ interface OutboundChainState {
   text: string;
   killed: boolean;
   reason: string;
+  /** ★ 2026-11-29：扩展**主动改写**过正文（用于 turnEnd 判断"要不要提交"）。
+   *  不能用"文本变没变"判断 —— 单块回合里内容本来就没变，但扩展确实要求发回来。 */
+  rewritten?: boolean;
   transforms?: Array<{ fn: OutboundTransform; extension?: OutboundExtension }>;
   extension?: OutboundExtension;
 }
@@ -756,9 +781,18 @@ export function makeOutboundCtx(
     kind: opts.kind ?? 'text',
     source: opts.source ?? 'unknown',
     target: t,
+    outboundMode: String(opts.outboundMode ?? ''),
     turnId: String(opts.turnId ?? ''),
     chunkIndex: Number(opts.chunkIndex ?? 0),
-    isLastChunk: opts.isLastChunk !== false,
+    // ★ 2026-11-29（子代理审查 🟡-5）：默认值改成 false。
+    //   原来是 `!== false` ⇒ 不传就算 true ⇒ **每个中间块都自称"最后一块"**，
+    //   想"只在最后一块动手"的扩展会被反向误导（比不给更糟）。
+    //   真正的"最后一块"由 `phase === 'turnEnd'` 表达；turnEnd 那条路径已显式传 true。
+    isLastChunk: opts.isLastChunk === true,
+    // ★ 只读 getter：扩展在 `await next()` 之后读它，可知下游有没有把这条杀掉
+    get killed() { return state.killed; },
+    /** ★ 2026-11-29：被消灭的原因（未消灭时是空串）。与 `killed` 配套，别再读不存在的 `ctx.reason`。 */
+    get reason() { return state.reason; },
     phase: opts.phase === 'turnEnd' ? 'turnEnd' : 'send',
     sender: opts.sender ?? null,
     dataRoot: String(opts.dataRoot ?? ''),
@@ -886,6 +920,9 @@ export function makeOutboundCtx(
       if (state.killed) return false;
       state.text = String(newText ?? '');
       self.text = state.text;
+      // ★ 2026-11-29（CodeRabbit Major）：标记「主动改写」。调用方不能用「文本变没变」判断
+      //   是否要提交 —— 单块回合里扩展 rewrite 的内容和原文一模一样，那种判断会把整条回复吞掉。
+      state.rewritten = true;
       return true;
     },
     transform(fn): boolean {
@@ -956,6 +993,13 @@ export function makeOutboundCtx(
 export interface OutboundRunResult {
   /** 最终要发的正文（可能被扩展改写） */
   text: string;
+  /**
+   * ★ 2026-11-29：扩展**主动调过** `ctx.rewrite()`。
+   *
+   * 判断"这次改写要不要真的发出去"请看它，**别看 text 有没有变** ——
+   * 单块回合里扩展 rewrite 的内容与原文相同，用"变了才发"会把整条回复吞掉。
+   */
+  rewritten?: boolean;
   /** 变换后的消息（省略时沿用 text） */
   messages?: OutboundMessage[];
   /** 是否被消灭（调用方应**跳过发送**） */
@@ -1074,7 +1118,7 @@ export async function runOutboundChain(text: string, opts: RunOutboundOptions = 
         }
       }
     }
-    return { text: state.text, killed: state.killed, reason: state.reason, ran, ...(messages ? { messages } : {}) };
+    return { text: state.text, killed: state.killed, reason: state.reason, ran, ...(state.rewritten ? { rewritten: true } : {}), ...(messages ? { messages } : {}) };
   } finally {
     active -= 1;
   }

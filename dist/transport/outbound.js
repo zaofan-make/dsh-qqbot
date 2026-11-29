@@ -304,6 +304,39 @@ class OutboundRouter {
      *  (在这里表现为 sendMarkdown 抛错), await 就炸 → 记账中断(实测 count 停在第 4 条, 补发永不触发)。
      *  按 msgId 分组: 同一 msgId 才算同一批被动回复配额, msgId 变化(群友中途发言)即重新计数。 */
     /**
+     * 组装出站扩展的 extHook。
+     *
+     * ★ 2026-11-29：**把回合内定位补上**。之前只有 `source`，于是扩展拿到的
+     *   `turnId` 恒空串、`chunkIndex` 恒 0、`isLastChunk` 恒 true（默认值），
+     *   想"按块归组 / 只在最后一块动手"的扩展全都做不了（文档却写着可以用）。
+     *
+     *   - `turnId`：用 sessionKey（与 turnEnd 那条路径保持一致，两边能对上）
+     *   - `chunkIndex`：本回合已生成的块数 - 1（`noteGenerated` 在发送之前记账，
+     *     所以 count 已经含了当前这块）
+     *     ⚠️ **已知局限**（CodeRabbit 2026-11-29）：`turnBlocks` 是按 **msgId** 分组的 ——
+     *     群友中途插话会让 msgId 变，于是下一块又从 0 开始计数。所以它只是
+     *     "这一批消息里的第几块"，**不等于"本回合第几块"**。目前没有消费者依赖精确值；
+     *     要做真正的回合内计数得单独维护一个 per-turn 计数器（不能复用 msgId 这套，
+     *     那套的重置语义是 passive 配额要用的）。
+     *   - `isLastChunk`：**这里不给**。普通块在发送那一刻无法知道后面还有没有，
+     *     硬给只会误导；"回合最后一刻"统一由 `phase==='turnEnd'` 表达。
+     */
+    outboundHookFor(record, source) {
+        const st = this.turnBlocks.get(record.sessionKey);
+        const chunkIndex = st ? Math.max(0, st.count - 1) : 0;
+        return {
+            source,
+            turnId: record.sessionKey,
+            chunkIndex,
+            outboundMode: String(this.config.outboundMode ?? ''),
+            // ⚠️ **不要在这里塞 `dataRoot`**（2026-11-29 子代理复审撤销的误判）：
+            //   `ctx.dataRoot` 的权威来源是**桶**（`runOutboundChain` 合并 `bucket.cfg.dataRoot`），
+            //   而调用方的 opts 在合并里**排在最后**、会把桶值覆盖掉。类型 `OutboundExtHook`
+            //   也故意不含它 —— 谁塞谁编译报错。
+            ...outboundExtCaps(record, this.manager),
+        };
+    }
+    /**
      * 出站正文统一处理（2026-11-19）：**先彩蛋，再清洗**。
      *
      * 顺序不能反：
@@ -348,7 +381,11 @@ class OutboundRouter {
      *   (2026-09-10 主人指出原按"回合总块数"判定会白白重复推一条)。
      *   注: adaptive 模式本身「第 6 条起自动转主动」= 主人说的 B 方案, 已内建, 故此处只处理 passive。
      */
-    maybeResendLastBlock(sessionKey, record, st) {
+    maybeResendLastBlock(sessionKey, record, st, 
+    /** ★ 2026-11-29（CodeRabbit Major）：本回合是否该被 webTurnSilent 静默。
+     *  **必须由调用方在清理 turnOrigin 之前算好传进来** —— 轮末提交是异步的，
+     *  等跑到这里时那些标记早就被清了，现场重算必然得出"QQ 活跃"的错误结论。 */
+    webSilent = false) {
         if (!st)
             return;
         // ══ ★★ 2026-10-16 主人定：**回合结束钩子**（出站扩展的配图挂这里）★★ ══
@@ -360,16 +397,51 @@ class OutboundRouter {
         void (async () => {
             try {
                 const { runOutboundTurnEnd } = await import('../features/ext-outbound.js');
-                await runOutboundTurnEnd(st.last, {
+                const caps = outboundExtCaps(record, this.manager);
+                const result = await runOutboundTurnEnd(st.last, {
                     target: this.resolveTarget(record),
                     sender: this.bot,
                     logger: this.logger,
                     turnId: sessionKey,
+                    outboundMode: String(this.config.outboundMode ?? ''),
                     source: 'assistant/message',
                     // ★ 2026-11-24（子代理审查 C1）：turnEnd 也要能 appendWake/appendSilent/api ——
                     //   否则扩展在 turnEnd 里写 ctx.appendWake 会 TypeError，连熔断 5 次整个扩展被停用。
-                    ...outboundExtCaps(record, this.manager),
+                    ...caps,
                 });
+                // ★★ 2026-11-29：**turnEnd 的返回值原来被直接丢掉**（裸 await）——
+                //   于是扩展在那里调 `ctx.rewrite()` 会拿到 `true`、以为改成功了，实际**没有任何人消费**。
+                //   这比"不支持改写"更坏：是**静默假装成功**。
+                //
+                //   现在：只要扩展改了正文（且没被杀），就**走正常正文管道发出去** ——
+                //   分块、`[MEDIA:image|…]` 解析、引用短号、passive 配额全都在那条管道里，
+                //   扩展不用自己拼（它拼不出这些）。
+                //
+                //   为什么不让扩展自己用 `ctx.send()`：那是降级通道，不分块、不认 `[MEDIA:]`，
+                //   长文会被 QQ 拒、图片会把路径当文字发出去。
+                // ★ 2026-11-29（子代理审查 🔴-1）：**`send()` 对带媒体的块有静默豁免**
+                //   （web 静默只挡纯文本，图片/文件/语音照发）。turnEnd 提交原来没有这条豁免，
+                //   于是「web 静默回合 + 正文带 [MEDIA:]」时：send() 放行 → 扩展收走 →
+                //   turnEnd 因 webSilent 不发 ⇒ **那张图永久丢失**（实测 sendMedia 从 1 次变 0 次）。
+                const _commitText = result && typeof result.text === 'string' ? result.text : '';
+                const _commitHasMedia = _commitText ? containsMedia(normalizeMediaMarkers(_commitText)) : false;
+                if ((!webSilent || _commitHasMedia) // 媒体豁免，与 send() 对齐
+                    && result && !result.killed
+                    && typeof result.text === 'string'
+                    && result.text.trim()
+                    && result.rewritten === true // ★ 用「扩展主动改写」标记，不看文本变没变
+                ) {
+                    const { sendRichOutbound } = await import('./outbound-buffer.js');
+                    await sendRichOutbound(this.bot, this.resolveTarget(record), result.text, this.config.textChunkLimit, this.config.cwd, (m) => this.logger.error(m), () => this.resolveTarget(record), undefined, undefined, this.refLookupFor(record), this.onSendErrorFor(record), 
+                    // ⚠️ **必须关掉出站链**：否则同一个扩展又会看到这条、再攒一次 ⇒ 死循环。
+                    { source: 'assistant/message', enabled: false });
+                    this.logger.info(`im-qqbot: [turn-end] 扩展在回合结束时改写了正文（${result.text.length} 字），已按正常管道发出`);
+                }
+                else if (result && result.killed) {
+                    // ★ 2026-11-29（子代理审查 🔴-2）：扩展在 turnEnd 提交了内容、但被**下游扩展**
+                    //   杀掉了。这时那边可能已经把暂存删了 ⇒ 整回合一个字都不出。至少留痕，不静默。
+                    this.logger.warn(`im-qqbot: [turn-end] 扩展提交的正文被下游扩展消灭（reason=${result.reason}），本回合可能没有任何输出`);
+                }
             }
             catch (err) {
                 this.logger.warn(`im-qqbot: 回合结束钩子失败(不影响任何发送): ${err instanceof Error ? err.message : String(err)}`);
@@ -567,7 +639,9 @@ class OutboundRouter {
             (t) => this.processOutboundText(t), 
             // ★ CodeRabbit #87：回退路径也要带出站扩展能力（appendWake/appendSilent/apiCall），
             //   否则流式降级后扩展 annihilate() 掉正文依然没法通知模型
-            { ...outboundExtCaps(record, this.manager) });
+            // ★ 2026-11-29：这里构造缓冲时还不知道具体事件类型，统一按 assistant/message 标
+            //   （这条路只服务正文；工具结果/回合报错走的是 send()，那边有自己的 source）
+            this.outboundHookFor(record, 'assistant/message'));
             this.buffers.set(sessionId, buffer);
         }
         buffer.append(event.text);
@@ -702,6 +776,13 @@ class OutboundRouter {
         catch { /* 扩展抛错不影响出站 */ }
         // 闸门静默标记只在**本回合内**有效，清在最后（下面还要用它判断"这个回合本就不该出声"）
         const silenced = this.gateSilenced.has(_record.sessionKey);
+        // ★ 2026-11-29（CodeRabbit Major）：**必须在清掉 turnOrigin / interjectLifted 之前**算好。
+        //   轮末提交是异步的（`Promise.allSettled(...).then(...)`），而清理在同一个函数末尾 ——
+        //   跑到提交时这些标记已经是 undefined/false ⇒ 重新判断必然得出"本回合 QQ 活跃"的错误结论，
+        //   于是 webTurnSilent 本该静默的正文会被发到 QQ 群里。
+        const webSilentThisTurn = this.config.webTurnSilent === true && !(_record.turnOrigin === 'qq'
+            || _record.interjectLifted === true
+            || (typeof _record.turnStartAt === 'number' && (_record.lastInboundAt ?? 0) > _record.turnStartAt));
         // 详细主动: 回合结束前把聚合中的工具调用提示发出去 —— 但静默回合不发
         if (!silenced)
             this.flushToolNotices(_record.sessionKey);
@@ -723,7 +804,7 @@ class OutboundRouter {
         const turnBlocks = this.turnBlocks.get(_record.sessionKey);
         this.turnBlocks.delete(_record.sessionKey);
         const pending = this.pendingSends.get(_record.sessionKey);
-        void Promise.allSettled(pending ? [...pending] : []).then(() => this.maybeResendLastBlock(_record.sessionKey, _record, turnBlocks));
+        void Promise.allSettled(pending ? [...pending] : []).then(() => this.maybeResendLastBlock(_record.sessionKey, _record, turnBlocks, webSilentThisTurn));
         const failure = extractTurnError(event.reason);
         // 闸门静默导致的"取消"不是故障 —— 这个回合本来就不该出声（2026-09-14 主人要求）
         if (failure !== undefined && !SILENT_TURN_ERROR_CODES.has(failure.code) && !silenced) {
@@ -922,7 +1003,7 @@ class OutboundRouter {
                     if (!t.trim())
                         return;
                     if (t.indexOf('qqbot-media://') < 0) {
-                        await sendRichOutbound(this.bot, _record.replyTarget, t, this.config.textChunkLimit, this.config.cwd, (m) => this.logger.error(m), () => this.resolveTarget(_record), this.chunkTargetFn(_record), undefined, this.refLookupFor(_record), this.onSendErrorFor(_record), { source, ...outboundExtCaps(_record, this.manager) });
+                        await sendRichOutbound(this.bot, _record.replyTarget, t, this.config.textChunkLimit, this.config.cwd, (m) => this.logger.error(m), () => this.resolveTarget(_record), this.chunkTargetFn(_record), undefined, this.refLookupFor(_record), this.onSendErrorFor(_record), this.outboundHookFor(_record, source));
                         return;
                     }
                     try {
@@ -932,7 +1013,7 @@ class OutboundRouter {
                         this.logger.error('im-qqbot: markdown(含图) 失败，回落普通文本: ' + (err instanceof Error ? err.message : String(err)));
                         // 2026-10-30/31：回落时绝不把 qqbot-media 引用或原始 markdown 当文本发出去 ——
                         //   本地图 → [MEDIA:image|路径]；qqbot-media/http 图 → [图片：说明]。
-                        await sendRichOutbound(this.bot, _record.replyTarget, stripMarkdownImagesForPlainText(localMarkdownImagesToMediaMarkers(t)), this.config.textChunkLimit, this.config.cwd, (m) => this.logger.error(m), () => this.resolveTarget(_record), this.chunkTargetFn(_record), undefined, this.refLookupFor(_record), this.onSendErrorFor(_record), { source, ...outboundExtCaps(_record, this.manager) });
+                        await sendRichOutbound(this.bot, _record.replyTarget, stripMarkdownImagesForPlainText(localMarkdownImagesToMediaMarkers(t)), this.config.textChunkLimit, this.config.cwd, (m) => this.logger.error(m), () => this.resolveTarget(_record), this.chunkTargetFn(_record), undefined, this.refLookupFor(_record), this.onSendErrorFor(_record), this.outboundHookFor(_record, source));
                     }
                 };
                 let _mediaBuf = [];
@@ -962,7 +1043,7 @@ class OutboundRouter {
                             .map((s) => `[MEDIA:${String(s.kind ?? 'image')}|${String(s.source ?? '')}]`)
                             .join('');
                         pending = [];
-                        await sendRichOutbound(this.bot, _record.replyTarget, mediaOnly, this.config.textChunkLimit, this.config.cwd, (m) => this.logger.error(m), () => this.resolveTarget(_record), this.chunkTargetFn(_record), undefined, this.refLookupFor(_record), this.onSendErrorFor(_record), { source, ...outboundExtCaps(_record, this.manager) });
+                        await sendRichOutbound(this.bot, _record.replyTarget, mediaOnly, this.config.textChunkLimit, this.config.cwd, (m) => this.logger.error(m), () => this.resolveTarget(_record), this.chunkTargetFn(_record), undefined, this.refLookupFor(_record), this.onSendErrorFor(_record), this.outboundHookFor(_record, source));
                     };
                     for (const seg of buf) {
                         if (!isRaw(seg)) {
@@ -992,7 +1073,7 @@ class OutboundRouter {
                 await _flushMedia();
                 return;
             }
-            await sendRichOutbound(this.bot, _record.replyTarget, outText, this.config.textChunkLimit, this.config.cwd, (m) => this.logger.error(m), () => this.resolveTarget(_record), this.chunkTargetFn(_record), undefined, this.refLookupFor(_record), this.onSendErrorFor(_record), { source, ...outboundExtCaps(_record, this.manager) });
+            await sendRichOutbound(this.bot, _record.replyTarget, outText, this.config.textChunkLimit, this.config.cwd, (m) => this.logger.error(m), () => this.resolveTarget(_record), this.chunkTargetFn(_record), undefined, this.refLookupFor(_record), this.onSendErrorFor(_record), this.outboundHookFor(_record, source));
         }
         catch (err) {
             this.logger.error(`im-qqbot: ${tag} failed: ${err instanceof Error ? err.message : String(err)}`);

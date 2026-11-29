@@ -717,10 +717,43 @@ export async function onSent(result) { /* 可选：发送回执 */ }
 | `segments` | 解析后的媒体段（`parseOutbound` 结果，拿不到时是空数组） |
 | `target` | `{ scope?, peerId?, msgId? }`，**这条出站**的回复目标 |
 | `phase` | `'send'`（正文发送前）或 `'turnEnd'`（回合结束，可做配图） |
-| `turnId` / `chunkIndex` / `isLastChunk` | 同回合分块信息（`isLastChunk` 用来做"只配一次图"） |
+| `turnId` / `chunkIndex` | 同回合分块信息。`turnId` = sessionKey（含 appId，多实例天然隔离）；`chunkIndex` **按 msgId 分组计数**，群友中途插话会从 0 重来 ⇒ 它只是"这一批里的第几块" |
+| `isLastChunk` | **默认 `false`**（v1.13.39 起改的，之前默认 `true` ⇒ 每个中间块都自称"最后一块"）。**别用它判断回合结束** —— 普通块在发送那一刻根本不知道后面还有没有；用 `phase === 'turnEnd'` |
+| `killed` / `reason` | **只读**。`killed` = 本条是否已被（自己或下游扩展）消灭；在 `await next()` **之后**读它，就能知道下游干了什么。`reason` 是消灭原因（未消灭时空串） |
+| `outboundMode` | 当前出站模式（`adaptive`/`detail`/`passive`/`silent`/`nothink`）。**passive 模式下别做"攒到回合末一次发"**，见下方 ⚠️ |
 | `sender` / `dataRoot` / `owners` / `kernel` / `logger` / `apiCall` | 基础设施 |
 
 **动作**：`rewrite(text)` / `transform(fn)` / `annihilate(reason)` / `background(task)` / `send(text, opts)` / `sendMedia(input)` / `note(msg)`
+
+> **`turnEnd` 相位的 `rewrite()` 会真的发出去**（v1.13.39 起）：内核会消费 `turnEnd` 的返回值，
+> 按**正常正文管道**发出（分块、`[MEDIA:]` 解析、引用短号、passive 配额都在那条管道里）。
+> 之前它是"静默假装成功"——返回 `true` 但没人消费。`transform()` 在 `turnEnd` 仍被拒（能返回多条，另有语义），
+> 要用就整条 `rewrite`。
+
+> ⚠️ **passive 模式与"回合末汇总"类扩展不兼容**：passive 收尾（正文块 > 5 时补发最后一块）是 `sendMarkdown` 直发、
+> **绕过扩展链**的，所以它会把扩展攒下的最后一块单独再发一遍。这类扩展在 `passive` 下应当 `return next()` 并 warn 一次。
+
+#### ⚠️ 作者须知：**每条"新机制"都要配一条反向断言**
+
+2026-11-29 那一版出站改动里，同一个错误出现了**三次**，每次的症状都是「代码看着在、实际没执行」：
+
+| 症状 | 表面看 | 真相 |
+|---|---|---|
+| 扩展读不到自己的配置 | `ctx.dataRoot` 有类型、有赋值 | 我以为要自己塞，其实**桶已经供了**；自塞反而会覆盖桶值 |
+| 端到端测试全绿 | 4 条用例都过了 | `runOutboundChain` 返回 `{ ran: 0 }`，**扩展一次都没被调用**（桶查不到 ⇒ 空扩展列表 ⇒ 静默直通） |
+| 扩展的 `warn` 打不出来 | `ctx.logger.warn(...)` 写得漂漂亮亮 | 传参时留下一个**值为 `undefined` 的 logger 键**，把桶里的 logger 覆盖成 `undefined` ⇒ `merged.logger ?? noop` |
+
+共同点：**都有类型、有调用、有日志语句，但没有任何东西证明它真的被执行到。**
+
+所以做这类改动（透传字段 / 加日志 / 加开关 / 加钩子）时，请配一条**反向断言**：
+
+1. 把这个字段**故意抹成空**（传 `undefined`、注释掉、改成 `false`），跑测试；
+2. 测试**必须变红**。不变红 = 你那条测试没在测它；
+3. 恢复，确认变绿。
+
+判断"某个钩子生效了没有"，也别看代码里有没有调用 —— 看**它的输出能不能被观测到**。
+`ctx.logger.warn` 就是最典型的例子：调用写得再漂亮，实际打在 noop 上，你什么也不会知道。
+`logger.warn`
 
 ### 6.3 九个能力（v1.13.25 起全部可用）
 
