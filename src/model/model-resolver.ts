@@ -299,6 +299,11 @@ export class ModelResolver {
   }
 
   private withEffort(route: ModelRoute): ModelRoute {
+    // 「明确清空过」的路由：**读回来也保持无档位**，别再按缺档规则补回去
+    // （CodeRabbit 2026-11-29）。否则"用户/清洗决定了不设档位"这件事会在每次
+    // `getEffectiveRoute` 时被推翻一次，而且返回对象会同时带 `effortCleared` 和新 effort，语义自相矛盾。
+    if (route.effortCleared && !route.effort) return route;
+
     const key = `${route.provider}/${route.model}`;
     const rec = this.modelCaps.get(key);
     const fresh = !!rec && Date.now() - rec.at < ModelResolver.CAPS_TTL_MS;
@@ -313,8 +318,11 @@ export class ModelResolver {
     }
     const caps = rec!.levels;
     if (caps.length === 0) {
-      // 该模型不支持思考（或拿不到能力信息）⇒ 任何档位都不传
-      return route.effort ? { ...route, effort: undefined, effortCleared: true } : route;
+      // 该模型不支持思考（或拿不到能力信息）⇒ **无条件清掉**（CodeRabbit 2026-11-29 · Major）。
+      //   原来只在 `route.effort` 存在时才置 `effortCleared`，于是"路由本身没带档位"时原样返回
+      //   ⇒ `applyModelRoute` 会**沿用宿主当前的**（比如 medium）并写回去 ⇒
+      //   `/bot-model <不支持思考的模型>` 之后每次请求都因那个档位失败。
+      return { ...route, effort: undefined, effortCleared: true };
     }
     if (!route.effort) {
       // ② 缺档：挑一个它支持的。**优先 medium，其次 low**（low 比 high 便宜，

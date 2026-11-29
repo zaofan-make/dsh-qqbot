@@ -107,6 +107,26 @@ describe('sanitizeRouteAsync — 拿不到能力时一律不传（fail-safe）',
     const r = mkResolver(() => ({ reasoning: { efforts: [{ id: 'low' }, { id: '' }, { id: null }, {}] } }));
     expect((await r.sanitizeRouteAsync(route())).effort).toBe('low');
   });
+
+  it('★ 能力为空时**即使路由没带档位**也要给清空标记（否则宿主的旧档位会被沿用写回）', async () => {
+    // CodeRabbit 2026-11-29 · Major：原来只在 `route.effort` 存在时才置 effortCleared，
+    // 于是"路由本身没带档位"原样返回 ⇒ applyModelRoute 沿用宿主当前的 medium 并写回去 ⇒
+    // `/bot-model <不支持思考的模型>` 之后每次请求都因那个档位失败。
+    const r = mkResolver(() => ({}));
+    const out = await r.sanitizeRouteAsync(route());          // ← 没有 effort
+    expect(out.effort).toBeUndefined();
+    expect(out.effortCleared).toBe(true);
+  });
+
+  it('★ 已标「明确清空」的路由读回来不会被补档（否则"清空"每次读都被推翻一次）', async () => {
+    // CodeRabbit 2026-11-29 · Minor：getEffectiveRoute 会对存下来的 override 调 withEffort，
+    // 若 effortCleared 的路由被缺档分支补上一个档，就出现"同时带 effortCleared 和新 effort"的自相矛盾，
+    // 而且每次读都补一次（读不写回）。
+    const r = mkResolver(() => supports('off', 'low', 'high'));
+    const cleared: ModelRoute = { provider: 'prov', model: 'mod', effortCleared: true };
+    const out = await r.sanitizeRouteAsync(cleared);
+    expect(out.effort).toBeUndefined();                       // 没被补成 low
+  });
 });
 
 describe('能力缓存 — 去重与 TTL', () => {
