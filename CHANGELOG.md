@@ -1,3 +1,55 @@
+## 1.13.39 (2026-11-29)
+
+### 出站扩展：turnEnd 的改写真正生效 + 回合内定位 + 「回合末汇总发送」扩展示范
+
+为 issue #101 那类「模型把入站渲染产物当正文续写」问题提供一条**前置能力**（注意：本版**不修** #101）。
+
+**内核**
+
+- **`turnEnd` 的 `ctx.rewrite()` 真正生效**：原来 `outbound.ts` 里 `await runOutboundTurnEnd(...)` 是裸 await，
+  返回值被丢弃 —— 扩展在那里 `ctx.rewrite()` 会拿到 `true`、以为改成功了，实际**没有任何人消费**。
+  这比"不支持改写"更坏，是**静默假装成功**。现在只要扩展主动改写过（`result.rewritten`）且没被 kill，
+  就按**正常正文管道**发出（分块 / `[MEDIA:]` 解析 / 引用短号 / passive 配额都在那条管道里）。
+  ⚠️ 判据用「主动改写标记」而不是「文本变没变」—— 单块回合里扩展 rewrite 的内容与原文相同，
+  用"变了才发"会把整条回复吞掉。
+- **补回合内定位**：新增 `outboundHookFor()`，统一给 `turnId`（= sessionKey，含 appId ⇒ 多实例天然隔离）、
+  `chunkIndex`、`outboundMode`。
+- **`isLastChunk` 默认值 `!== false` → `=== true`**：原来每个中间块都自称"最后一块"，
+  想按它判断的扩展会被**反向**误导。真正的"回合最后一刻"由 `phase === 'turnEnd'` 表达。
+  ⚠️ **这是对外契约变更**：仓库自带的 `sticker-semantic.mjs` 行为会从"每块都配一张"变成"只在回合末配一张"（其实更对）。
+- **`OutboundExtHook` 具名类型**（替掉 `Record<string, unknown>`）：原来自定义 hook 对目标结构零编译期约束，
+  把 `turnId` 拼错都能编译通过。新类型**故意不含 `dataRoot`** —— 它的权威来源是桶，
+  调用方 opts 会覆盖桶值，类型里没有它就等于上了编译期护栏。
+- **修 `ctx.logger` 在 send 阶段是 noop 的老 bug**：`outbound-buffer.ts` 传的是 `logger: (extHook?.logger ?? undefined)`，
+  **键存在、值是 undefined**，而 `runOutboundChain` 的合并里 opts 排在最后 ⇒ 把桶里的 logger 覆盖成 undefined
+  ⇒ `merged.logger ?? noop`。所以扩展在 **send 阶段**的 `ctx.logger.warn` / `ctx.note` **全部静默**，
+  只有 turnEnd 那条路是好的。这个 bug 存在已久，本版顺带修掉。
+- **`ctx` 新增只读 `killed` / `reason`**：在 `await next()` 之后读它，就能知道下游扩展有没有把这条杀掉。
+
+**新增扩展 `examples/ext-outbound/turn-once.mjs`**
+
+回合内中间正文块全部 `annihilate`，回合末合并成一条 `rewrite` 回去。带设置面板（默认关闭）。
+
+⚠️ 它**只延迟合并、不过滤内容**：混进正文的假对话行不会因此被删掉，只是不再单独作为一条消息出现。
+所以它**不是** issue #101 的修复。另有两个硬限制写进了扩展文档：
+- 需要**关掉流式**（私聊流式成功时正文根本不进扩展链，那是被 `outbound-source.test.ts` 固化的契约）
+- **`passive` 模式主动退让**（passive 收尾是 `sendMarkdown` 直发、绕链，硬拦会重复发最后一块）
+
+**测试**
+
+- 新增 `src/transport/turn-once.test.ts`（**6 条端到端，真加载扩展文件**）：中间块不发 / 媒体块不被收走 /
+  下游 kill 不串回合 / QQ 回合 + webTurnSilent 判别性 / passive 退让 / 未启用不 warn。
+- `outbound-source.test.ts` 新增 2 条：turnEnd rewrite 真发出、turnEnd kill 不发。
+- **5 条变异全部各自验红**（no-op / M-media / M-late / M-kill / M-logger）。
+
+**文档**
+
+`docs/extension-contract.md` §6.2 补 `isLastChunk` 默认 false、`killed`/`reason`、`outboundMode`，
+并新增**作者须知**：这类改动（透传字段 / 加日志 / 加开关）一律配**反向断言**（故意抹空 → 测试必须红），
+因为本版里同一个错误出现了三次 —— `dataRoot`、链没跑（`ran: 0` 假绿）、`ctx.logger` 打到 noop，
+共同点都是「有类型、有调用、有日志语句，但没有任何东西证明它真的被执行到」。
+
+---
 ## 1.13.38 (2026-11-29)
 
 ### 修正 1.13.37 的过头回退：思考档位改成「按该模型真实支持的挑 / 不支持的丢掉」
