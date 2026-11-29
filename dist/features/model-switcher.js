@@ -220,20 +220,44 @@ export class ModelSwitcherController {
     }
     /**
      * 发「思考强度」卡片（第二步）。
-     * 档位来自宿主 `llm.reasoningEfforts()`，拿不到就 off/low/high/max。
+     *
+     * 档位来自 `listModelEfforts(provider, model)` → `llm.resolveModelInfo()` →
+     * `reasoning.efforts[].id`，即**这个模型真实支持的档位**。
+     * ⚠️ 不要退回 `listReasoningEfforts()` —— 它问的 `llm.reasoningEfforts()` 在宿主门面里
+     * **不存在**（0 命中），永远回落硬编码的 `['off','low','high','max']`，
+     * 于是"不管什么模型都列这四档"（用户实测：火山豆包没配档位也照样列）。
+     * 拿不到能力信息时**不列任何档位**，直接告诉用户这个模型没有可选档 —— 别拿兜底糊上去。
+     *
      * 另给一个「默认(跳过)」——注意：默认 ≠ 关闭思考。
      */
     async sendEffortCard(target, scope, peerId) {
         const pending = pendingEffort.get(`${scope}:${peerId}`);
         if (!pending)
             return '没有待选强度的模型，先发 /model 选一个';
+        // ★ 2026-11-29：**按这个模型真实支持的档位列**，别再拿全局兜底糊上去。
+        //   原来调 `listReasoningEfforts()` → `llm.reasoningEfforts?.()`，而那个方法在宿主门面里
+        //   **不存在**（0 命中）⇒ 永远回落 ['off','low','high','max'] ⇒ **不管什么模型卡片都列这四档**。
+        //   用户实测：火山豆包压根没配思考档位，卡片照样列。
         let efforts = [];
         try {
-            efforts = await this.manager.listReasoningEfforts();
+            efforts = await this.manager.listModelEfforts(pending.provider, pending.model);
         }
         catch { /* ignore */ }
-        if (!efforts.length)
-            efforts = ['off', 'low', 'high', 'max'];
+        if (!efforts.length) {
+            // ★ 该模型没有可选档位 ⇒ **直接切换模型**，不再走"选档"这一步。
+            //   ⚠️ 2026-11-29 修：原来这里只 `return `ℹ️ 没有可选的思考档位…`` 就结束了，
+            //   模型压根没切 —— 用户实测「选了火山豆包，没弹卡片，但也没切换模型」。
+            //   没有档位可选 ≠ 不能切模型，这是两件事。
+            pendingEffort.delete(`${scope}:${peerId}`);
+            const applied = await this.manager.setModelOverride(scope, peerId, {
+                provider: pending.provider,
+                model: pending.model,
+            });
+            const line = applied.effort
+                ? `思考强度：${applied.effort}`
+                : '思考强度：（该模型没有可选的档位，未设置）';
+            return `✅ 模型已切换: ${pending.name}\n${line}\n立即生效，对话上下文保留。`;
+        }
         const mk = (label, data, style) => ({
             id: data,
             render_data: { label: label.slice(0, 24), visited_label: label.slice(0, 24), style },
@@ -299,23 +323,38 @@ export class ModelSwitcherController {
 思考强度：模型默认档`);
                     return true;
                 }
+                // ⚠️ 必须和 `sendEffortCard` 用**同一份列表**（同一个模型的真实档位），
+                //   否则按钮下标对不上 —— 原来一个按模型、一个按全局兜底，列表长度一变就错位。
                 let efforts = [];
                 try {
-                    efforts = await this.manager.listReasoningEfforts();
+                    efforts = await this.manager.listModelEfforts(pending.provider, pending.model);
                 }
                 catch { /* ignore */ }
-                if (!efforts.length)
-                    efforts = ['off', 'low', 'high', 'max'];
                 const effort = efforts[effPick.idx];
                 if (!effort) {
-                    await this.sender.sendMarkdown(target, '这个档位已不在列表里了，重新发 /model 刷一下~');
+                    // 列表变了（能力被重新拉取 / 配置改过）⇒ 照样把模型切过去，
+                    // 别让用户卡在"点了一下什么也没发生"。档位交给下一次重新评估。
+                    pendingEffort.delete(`${scope}:${peerId}`);
+                    const appliedFallback = await this.manager.setModelOverride(scope, peerId, {
+                        provider: pending.provider,
+                        model: pending.model,
+                    });
+                    const line = appliedFallback.effort
+                        ? `思考强度：${appliedFallback.effort}`
+                        : '思考强度：（该模型没有可选的档位，未设置）';
+                    await this.sender.sendMarkdown(target, `✅ 模型已切换: ${pending.name}\n${line}\n（你点的那个档位已不在列表里了）`);
                     return true;
                 }
-                await this.manager.setModelOverride(scope, peerId, { provider: pending.provider, model: pending.model, effort });
+                // ★ 2026-11-29：回执要**如实** —— 这张卡片列的是全量兜底档位
+                //   （`listReasoningEfforts()` 问的 `llm.reasoningEfforts()` 在宿主门面里不存在），
+                //   用户完全可能点到一个该模型不支持的档；`setModelOverride` 会把它清掉，
+                //   这时候再回「思考强度：xxx / 已生效」就是假回执。
+                const applied = await this.manager.setModelOverride(scope, peerId, { provider: pending.provider, model: pending.model, effort });
                 pendingEffort.delete(`${scope}:${peerId}`);
-                await this.sender.sendMarkdown(target, `✅ 模型已切换: ${pending.name}
-思考强度：${effort}
-立即生效，对话上下文保留。`);
+                const effortLine = applied.effort
+                    ? `思考强度：${applied.effort}\n立即生效，对话上下文保留。`
+                    : `思考强度：（该模型不支持 "${effort}"，已不设档位）\n立即生效，对话上下文保留。`;
+                await this.sender.sendMarkdown(target, `✅ 模型已切换: ${pending.name}\n${effortLine}`);
                 return true;
             }
             catch (err) {

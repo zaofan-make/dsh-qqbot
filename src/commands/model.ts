@@ -66,29 +66,69 @@ export function modelCommand({ manager, config }: CommandDeps): SlashCommand {
         return { kind: 'noop' as const };
       }
 
-      // 解析 provider/model 格式
-      let provider: string;
-      let model: string;
+      // ★ 2026-11-29（CodeRabbit）：**先按整串匹配模型，再考虑拆思考档位**。
+      //
+      //   两版都踩过：
+      //   ① 最早直接按 '/' 切整串 ⇒ `/bot-model opencode/xxx medium` 得到 `model = "xxx medium"`（带空格）
+      //      ⇒ 校验必然对不上 ⇒ 明明有这个模型却报"没有这个模型"。带档位的用法从来没走通过。
+      //   ② 改成"无条件把末段当档位"又撞另一个坑：模型 **name 可以带空格**（比如 `Example Model`），
+      //      于是 `/bot-model p/Example Model` 会被拆成 `p/Example` + 档位 `Model` ⇒ 同样误报不存在。
+      //
+      //   正确顺序：**整串先试**；整串对不上、且末段不像路径时，再试"末段当档位"。
+      const available = await manager.listAvailableModels();
+      const fullArg = args.trim();
 
-      if (args.includes('/')) {
-        const parts = args.split('/');
-        provider = parts[0] ?? '';
-        model = parts.slice(1).join('/');
-      } else {
-        // 仅指定 model 名，provider 从当前路由继承
-        const current = manager.getEffectiveModel(scope, peerId);
-        provider = current?.provider ?? 'deepseek-official';
-        model = args;
+      /**
+       * 解析 + 匹配。**即使没命中也会给出解析出的 provider/model** ——
+       * 因为"参数格式无效"和"模型未命中"是两件事：
+       *   · 前者 (`/bot-model` 后面啥都没有) 该回用法；
+       *   · 后者 (`p/missing`) 该进"没有这个模型 + 你是不是想用 + 选择卡片"那条恢复流程。
+       * （CodeRabbit 2026-11-29：上一版把两者混成 `?? ''`，于是 `p/missing` 直接掉进用法提示，
+       *   错误的提示方式 + 丢掉了恢复入口。）
+       */
+      const resolveArg = (raw: string) => {
+        const s = raw.trim();
+        if (!s) return undefined;
+        if (s.includes('/')) {
+          const p = s.split('/');
+          const provider0 = p[0] ?? '';
+          const model0 = p.slice(1).join('/');
+          if (!provider0 || !model0) return undefined;
+          const h = available.find((m) => m.provider === provider0 && (m.id === model0 || m.name === model0));
+          return { provider: provider0, model: model0, hit: h };
+        }
+        // 只给模型名：provider 从当前路由继承
+        const cur = manager.getEffectiveModel(scope, peerId);
+        const provider0 = cur?.provider ?? 'deepseek-official';
+        const h = available.find((m) => m.provider === provider0 && (m.id === s || m.name === s));
+        return { provider: provider0, model: s, hit: h };
+      };
+
+      // ① 整串优先（模型名带空格时，这是唯一能命中的路径）
+      let parsed = resolveArg(fullArg);
+      let explicitEffort = '';
+      // ② 整串没命中 ⇒ 再看末段能不能当思考档位（**只有拆完能命中才采用**，
+      //    否则 `p/Example Model` 这种打错时会误报成 `p/Example`）
+      if (!parsed?.hit) {
+        const parts3 = fullArg.split(/\s+/);
+        const maybe = parts3.length >= 2 ? (parts3[parts3.length - 1] ?? '') : '';
+        if (maybe && maybe.indexOf('/') < 0) {
+          const h2 = resolveArg(parts3.slice(0, -1).join(' '));
+          if (h2?.hit) { parsed = h2; explicitEffort = maybe; }
+        }
       }
 
+      const provider = parsed?.provider ?? '';
+      const model = parsed?.model ?? '';
+      const hit = parsed?.hit;
+
+      // 格式都不成立（比如只发了个 `/bot-model`）⇒ 用法提示
       if (!provider || !model) {
         return '用法: /bot-model provider/model\n示例: /bot-model deepseek-official/deepseek-flash';
       }
 
       // ★ 2026-10-30 修（主人原话：「参数不对，指的是没有对应的模型，以前没输入错误参数也能换模型，
-      //   但实际上 api 报错」）—— 现在**先校验模型是否存在**，对不上就发选择卡片，别再假装切换成功。
-      const available = await manager.listAvailableModels();
-      const hit = available.find((m) => m.provider === provider && (m.id === model || m.name === model));
+      //   但实际上 api 报错」）—— **校验模型是否存在**，对不上就发选择卡片，别再假装切换成功。
       if (!hit) {
         const ns = String((config as { settingsNs?: string }).settingsNs ?? '').trim() || 'im-qqbot';
         const near = available
@@ -105,12 +145,16 @@ export function modelCommand({ manager, config }: CommandDeps): SlashCommand {
         return `⚠️ 没有这个模型: ${provider}/${model}${tip}\n${cardMsg || '可用 /bot-model 不带参数查看全部可选模型'}`;
       }
 
-        // 第三段参数 = 思考强度（可选）：/bot-model provider/model low
-        const parts3 = args.trim().split(/\s+/);
-        const explicitEffort = parts3.length >= 2 ? parts3[parts3.length - 1] : '';
-        if (explicitEffort && explicitEffort.indexOf('/') < 0) {
-          await manager.setModelOverride(scope, peerId, { provider, model: hit.id, effort: explicitEffort });
-          return '✅ 模型已切换: ' + provider + '/' + model + '\n思考强度: ' + explicitEffort + '\n立即生效，对话上下文保留。';
+        // 思考强度已在上面（校验模型之前）拆出来了
+        if (explicitEffort) {
+          // ★ 2026-11-29：回执必须**如实** —— setModelOverride 会按宿主真实能力清洗档位，
+          //   原来这里无条件回 "思考强度: xxx / 已生效"，可那句档位可能已经被丢掉了
+          //   （模型不支持），用户按假回执去排查只会更困惑。
+          const applied = await manager.setModelOverride(scope, peerId, { provider, model: hit.id, effort: explicitEffort });
+          const effortLine = applied.effort
+            ? '思考强度: ' + applied.effort
+            : '思考强度: （该模型不支持 "' + explicitEffort + '"，已不设档位）';
+          return '✅ 模型已切换: ' + provider + '/' + model + '\n' + effortLine + '\n立即生效，对话上下文保留。';
         }
         // ★ 2026-11-08：手动指定也走「两步」——先弹思考强度卡再落定
         const nsEff = String((config as { settingsNs?: string }).settingsNs ?? '').trim() || 'im-qqbot';

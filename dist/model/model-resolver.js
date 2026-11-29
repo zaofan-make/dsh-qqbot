@@ -78,7 +78,15 @@ export class ModelResolver {
      * (2026-09-11: key 从 peer 级改为 sessionKey@sessionId, 模型偏好跟随会话)
      */
     setOverride(sessionKey, sessionId, route) {
-        this.prefs.setOverride(this.overrideKey(sessionKey, sessionId), route);
+        // ⚠️ **`effortCleared` 不能落盘**（2026-11-29 自检发现）。
+        //   它是"宿主此刻不认这个档位"的**运行时判断结果**，不是用户的意图。
+        //   一旦写进 model-prefs.json，重启后 `getEffectiveRoute` 读回来带着它，
+        //   `withEffort` 开头那条 `if (route.effortCleared && !route.effort) return route`
+        //   会让这个会话**永久无档位** —— 哪怕后来换了支持思考的模型、或宿主能力声明变了，也回不来。
+        //   剥掉它之后，磁盘上只有 `{ provider, model, effort? }`，每次读都重新按当前能力评估。
+        const { effortCleared: _drop, ...persisted } = route;
+        void _drop;
+        this.prefs.setOverride(this.overrideKey(sessionKey, sessionId), persisted);
     }
     /**
      * 清除会话级模型偏好并持久化
@@ -243,24 +251,167 @@ export class ModelResolver {
     }
     // ── 私有方法 ──
     /**
-     * 路由缺思考强度时 —— **原样返回，不补任何默认档**。
+     * 思考强度的**校验与挑选**（缺档补、已存档但模型不认的丢掉）。
      *
-     * ⚠️⚠️ 2026-11-28 紧急回退（主人实测报错）：
-     *   `本轮运行失败  provider "opencode" model "deepseek-v4.1-flash" does not support reasoning effort "medium"`
+     * 数据源：宿主门面的 `llm.resolveModelInfo(provider, model)` → `info.reasoning.efforts[].id`。
+     * ⚠️ **不是** `listModels()` —— 门面的 `listModels` 会重建白名单对象（只留
+     * `provider/id/name/inputModalities/badge…`），`reasoningEfforts` 那类字段到不了我们手里。
+     * 这条坑踩过一整版（1.13.38 第一稿：改了等于没改）。
      *
-     * 上一版（外部贡献 #96）在这里硬编码补 `'medium'`，问题是：
-     *   ① **不同 provider/模型支持的档位不一样**，一个全局常量必然踩雷；
-     *   ② 它自己的 fallback 档位列表是 `['off','low','high','max']`（deepseek 适配器），
-     *      **里面根本没有 medium** —— 自相矛盾；
-     *   ③ 宿主根本没提供"某模型支持哪些档"的查询（`llm.reasoningEfforts()` 是全局的），
-     *      所以**没法安全地猜**。
-     *
-     * 现在的取舍：**宁可让宿主按自己的默认走（thinking 可能 disabled），
-     * 也不要塞一个它会直接报错的值** —— 前者是行为偏差，后者是整轮跑不起来。
-     * 需要思考档位的人在模型路由里显式写 `effort`（面板 / 命令都能设），那条路径不受影响。
+     * 三种情况：
+     *   ① **还不知道**（缓存空）⇒ 触发一次异步拉取，**本回合不传 effort**（宁可没档位，也别报错）；
+     *   ② **知道**、路由没带档 ⇒ 按该模型支持的挑（medium → low → high → max → 任一非 off）；
+     *   ③ **知道**、路由带了档但该模型不支持 ⇒ **丢掉**（1.13.36 写进 model-prefs 的
+     *      `effort:'medium'` 就是靠这一条止血的；不校验的话那句
+     *      `does not support reasoning effort "medium"` 会永远跟着用户）。
      */
+    /**
+     * 拿「这个模型真实支持的思考档位」（供 `/bot-model` 的强度卡片用）。
+     *
+     * ⚠️ 为什么不能用 `llm.reasoningEfforts()`：宿主门面里**没有这个方法**（0 命中），
+     *   调用永远失败并被回落成硬编码的 `['off','low','high','max']` ——
+     *   于是**不管什么模型，卡片都列这四档**。用户实测：火山豆包压根没配思考档位，
+     *   卡片照样给他列 off/low/high/max，选了才发现"没有这回事"。
+     *
+     * 返回 `[]` = 该模型不支持思考（或拿不到能力信息）⇒ 调用方**应该不列档位**，别拿兜底糊上去。
+     */
+    async getEffortsFor(provider, model) {
+        try {
+            await this.loadEffortCaps(provider, model);
+        }
+        catch { /* 按空处理 */ }
+        return this.modelCaps.get(`${provider}/${model}`)?.levels ?? []; // null（未知）也归为空 —— 卡片宁可不列
+    }
+    /**
+     * **写路径**用的清洗：先 `await` 一次能力缓存，再按它校验 / 补档。
+     *
+     * ⚠️ 为什么写路径也要（CodeRabbit 2026-11-29 · 严重）：
+     *   `/bot-model provider/model medium` 这类**用户显式指定**的档位，原来直接落进
+     *   `setOverride` / `applyModelRoute` / `forkCurrentSession`，**绕过了所有校验** ⇒
+     *   一句不支持的档位就能把宿主喂坏（`does not support reasoning effort "medium"` 原样复现）。
+     *   读路径（`getEffectiveRoute`）早就过 `withEffort` 了，写路径没有 —— 这个不对称最要命，
+     *   因为"用户手打"恰恰是最常见的入口。
+     */
+    async sanitizeRouteAsync(route) {
+        try {
+            await this.loadEffortCaps(route.provider, route.model);
+        }
+        catch { /* 拿不到按空处理 */ }
+        return this.withEffort(route);
+    }
     withEffort(route) {
-        return route;
+        // 「明确清空过」的路由：**读回来也保持无档位**，别再按缺档规则补回去
+        // （CodeRabbit 2026-11-29）。否则"用户/清洗决定了不设档位"这件事会在每次
+        // `getEffectiveRoute` 时被推翻一次，而且返回对象会同时带 `effortCleared` 和新 effort，语义自相矛盾。
+        if (route.effortCleared && !route.effort)
+            return route;
+        const key = `${route.provider}/${route.model}`;
+        const rec = this.modelCaps.get(key);
+        const fresh = !!rec && Date.now() - rec.at < ModelResolver.CAPS_TTL_MS;
+        if (!fresh) {
+            // ① 还不知道 / 已过期：拉一次（去重）。
+            //    ⚠️ **保留原档位，不补也不清**（2026-11-29 修正）：
+            //      "不知道"≠"不支持"。像 opencode 那种**确实支持 max/low** 的模型，
+            //      若因为一次查询失败就把用户的档位丢掉，等于把功能弄坏了。
+            //      真正的清理留给"确定不支持"那条分支（`levels.length === 0`）。
+            void this.loadEffortCaps(route.provider, route.model);
+            return route;
+        }
+        const caps = rec.levels;
+        if (caps === null) {
+            // 拿不到能力信息（宿主没有 resolveModelInfo / 查询抛错）⇒ **同样不动原档位**。
+            //   这是"未知"，不是"不支持"。
+            return route;
+        }
+        if (caps.length === 0) {
+            // **确定**该模型不支持思考 ⇒ 无条件清掉（CodeRabbit 2026-11-29 · Major）。
+            //   注意只有走到这里才是"确定" —— `levels === []` 代表 `resolveModelInfo` 明确说
+            //   这个模型没有 reasoning 能力（比如没配思考档位的火山豆包）。
+            return { ...route, effort: undefined, effortCleared: true };
+        }
+        if (!route.effort) {
+            // ② 缺档：挑一个它支持的。**优先 medium，其次 low**（low 比 high 便宜，
+            //    用户的意图是"让它思考"，不是"让它最贵"）
+            const picked = ['medium', 'low', 'high', 'max'].find((x) => caps.includes(x))
+                ?? caps.find((x) => x !== 'off');
+            return picked ? { ...route, effort: picked } : route;
+        }
+        // ③ 已存档位：不支持就丢掉（**并且要让宿主也丢掉**）
+        return caps.includes(route.effort) ? route : { ...route, effort: undefined, effortCleared: true };
+    }
+    /** 思考档位缓存的存活时间 —— 过期后重拉（宿主能力声明可能在运行期变，CodeRabbit 2026-11-29）。 */
+    static CAPS_TTL_MS = 5 * 60_000;
+    /** `provider/model` → 支持的档位 id + 拉取时间（由 `resolveModelInfo` 填充）。 */
+    modelCaps = new Map();
+    /** 正在拉的 key → Promise（去重，防同一模型并发多次请求）。 */
+    capsInflight = new Map();
+    /**
+     * 拉一次某模型支持的思考档位。
+     *
+     * ⚠️ 三个细节都是踩出来的：
+     *   ① **整条记录替换**（不是"有就跳过"）—— 宿主后来把某模型改成"不支持思考"时，
+     *      旧档位必须被覆盖掉，否则会继续按老能力补档；
+     *   ② **失败也记时间戳**（`levels: []`）—— TTL 到期自动重试，不会"一次失败永久卡死"，
+     *      也不会在失败瞬间被热路径反复重拉；
+     *   ③ **`capsInflight` 的清理必须挂在外面**（见下面注释），否则早退分支会让它永久泄漏。
+     */
+    loadEffortCaps(provider, model) {
+        const key = `${provider}/${model}`;
+        const rec = this.modelCaps.get(key);
+        if (rec && Date.now() - rec.at < ModelResolver.CAPS_TTL_MS)
+            return Promise.resolve();
+        const inflight = this.capsInflight.get(key);
+        if (inflight)
+            return inflight;
+        // ⚠️ **不要在 async IIFE 内部写 `finally { delete }`**（CodeRabbit 2026-11-29 · 严重）：
+        //   若 body 在第一个 `await` 之前就返回（比如宿主没有 resolveModelInfo 那条早退），
+        //   `finally` 会先于下面的 `set` 执行 ⇒ delete 是空操作 ⇒ 然后才 set 一个**早已 resolve 的 promise**
+        //   ⇒ 它永久占着 `capsInflight`，此后该模型**再也不会重拉**（TTL 等于失效），
+        //   而且 `modelCaps` 里那条记录永不刷新 ⇒ 该模型整个进程生命周期内一律不传档位，且**无任何日志**。
+        //   用 `.finally()` 挂在外面：回调是微任务，一定在 `set` 之后执行。
+        const task = this.doLoadCaps(key, provider, model).finally(() => {
+            if (this.capsInflight.get(key) === task)
+                this.capsInflight.delete(key);
+        });
+        this.capsInflight.set(key, task);
+        return task;
+    }
+    async doLoadCaps(key, provider, model) {
+        try {
+            const llm = this.getService('llm');
+            if (!llm || typeof llm.resolveModelInfo !== 'function') {
+                // 宿主没有这个接口 ⇒ **未知**（不是"不支持"）⇒ 别动用户原来的档位
+                this.modelCaps.set(key, { levels: null, at: Date.now() });
+                this.logger?.debug?.('[effort] 宿主没有 resolveModelInfo ⇒ 能力未知，保留原档位');
+                return;
+            }
+            const info = await llm.resolveModelInfo(provider, model);
+            // ★ 开一条 **info**（不是 debug）的可观测日志：每个模型第一次拉取时打一行，
+            //   把宿主返回的**原始内容**抄出来。这样"卡片为什么列了这几档"能一眼对账 ——
+            //   是宿主真这么说的，还是我们自己编的（模式 F：验收标准要可观测）。
+            try {
+                this.logger?.info?.(`[effort] ${key} 宿主 resolveModelInfo 原始返回: ${JSON.stringify(info)?.slice(0, 400)}`);
+            }
+            catch { /* 日志失败不影响主流程 */ }
+            const reasoning = info?.reasoning;
+            if (!reasoning) {
+                // 宿主**明确**说这个模型没有 reasoning 能力（没配思考档位，如火山豆包）
+                // ⇒ 这才是"确定不支持"，记空数组，`withEffort` 据此清档。
+                this.modelCaps.set(key, { levels: [], at: Date.now() });
+                this.logger?.debug?.(`[effort] ${key} 宿主返回无 reasoning ⇒ 确定不支持思考`);
+                return;
+            }
+            const ids = Array.isArray(reasoning.efforts)
+                ? reasoning.efforts.map((e) => String(e?.id ?? '')).filter(Boolean)
+                : [];
+            this.modelCaps.set(key, { levels: ids, at: Date.now() });
+            this.logger?.debug?.(`[effort] ${key} 支持的档位: ${JSON.stringify(ids)}`);
+        }
+        catch {
+            // 查询失败 ⇒ **未知**（不是"不支持"）⇒ 保留原档位，TTL 后重试
+            this.modelCaps.set(key, { levels: null, at: Date.now() });
+            this.logger?.debug?.(`[effort] ${key} 能力查询失败 ⇒ 未知，保留原档位（TTL 后重试）`);
+        }
     }
     /** 2026-09-11: 模型偏好绑定会话 —— key = sessionKey@sessionId; 无 sessionId 时回退 peer 级(旧数据/单会话) */
     overrideKey(sessionKey, sessionId) {

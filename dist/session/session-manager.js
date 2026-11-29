@@ -206,6 +206,28 @@ export class SessionManager {
      * 优先问宿主 `llm.reasoningEfforts?.()`；拿不到就给常见几档（deepseek 适配器是 off/low/high/max）。
      * ⚠️ 只是"可选项"，真正支不支持由 provider/模型自己决定 —— 传错档位适配器会报错，所以尽量用宿主给的。
      */
+    /**
+     * **某个模型**真实支持的思考档位（给 `/bot-model` 的强度卡片用）。
+     *
+     * 走 `resolveModelInfo` —— 宿主门面里**没有** `llm.reasoningEfforts()`（0 命中），
+     * 所以旧实现永远回落成硬编码的 `['off','low','high','max']`，于是**不管什么模型卡片都列这四档**
+     * （用户实测：火山豆包没配思考档位，卡片照样给他列）。
+     *
+     * @returns 空数组 = 该模型不支持思考 / 拿不到能力信息 ⇒ **调用方不要列档位**
+     */
+    async listModelEfforts(provider, model) {
+        try {
+            return await this.modelResolver.getEffortsFor(provider, model);
+        }
+        catch {
+            return [];
+        }
+    }
+    /**
+     * 全局兜底档位（旧接口，仍是卡片以外几处的默认值）。
+     *
+     * ⚠️ 别拿它去给"某个模型"列选项 —— 它不知道模型是谁。要列某模型的档位用 `listModelEfforts`。
+     */
     async listReasoningEfforts() {
         try {
             const llm = this.ctx.get('llm');
@@ -255,15 +277,23 @@ export class SessionManager {
      * ⚠️ 2026-09-11 主人定: 模型偏好改为绑定会话(sessionId)——override 存到 fork 后的
      *    新会话 id, 使新会话/新档不再继承 peer 级旧偏好(修复"新建会话默认火山")。
      */
-    async setModelOverride(scope, peerId, route) {
+    async setModelOverride(scope, peerId, inputRoute) {
         const key = this.sessionKey(scope, peerId);
+        // ★ 2026-11-29（CodeRabbit 严重）：**写路径也必须清洗档位**。
+        //   原来只有读路径（`getEffectiveRoute`）过 `withEffort`；而 `/bot-model provider/model medium`
+        //   这类**用户显式指定**的 route 直接落进 `setOverride` / `applyModelRoute` / `forkCurrentSession`，
+        //   绕过了所有校验 ⇒ 一句不支持的档位就能把宿主喂坏：
+        //      本轮运行失败  provider "opencode" model "…" does not support reasoning effort "medium"
+        //   而这个不对称最要命的地方是："用户手打"恰恰是最常见的入口。
+        //   返回清洗后的 route，好让命令层回执如实（别报"已生效"其实是丢掉了）。
+        const route = await this.modelResolver.sanitizeRouteAsync(inputRoute);
         const record = this.sessions.get(key);
         if (!record) {
             // 无活跃会话：挂到当前/派生 sessionId(下次 create/resume 会命中)
             const sid = this.currentSessionId(key);
             this.modelResolver.setOverride(key, sid, route);
             this.logger.info(`model pref saved (no active session): key=${key} sid=${sid} → ${route.provider}/${route.model}`);
-            return;
+            return route;
         }
         // ★ 2026-11-08：**同模型同强度 → 什么都不用做**（原来会白 fork 一个新会话）。
         //   仅"思考强度"变化也不 fork —— 强度是随请求下发的，改活动 agent 的选择即可。
@@ -272,7 +302,7 @@ export class SessionManager {
             const sameEffort = (cur.effort ?? '') === (route.effort ?? '');
             if (sameEffort) {
                 this.logger.info(`model pref unchanged: key=${key} → ${route.provider}/${route.model}${route.effort ? ` effort=${route.effort}` : ''}`);
-                return;
+                return route;
             }
             try {
                 this.applyModelRoute(record.agent, route, 'effort-only');
@@ -280,13 +310,14 @@ export class SessionManager {
             catch { /* fail-soft：拿不到 agent 就走下面的 fork */ }
             this.modelResolver.setOverride(key, record.sessionId, route);
             this.logger.info(`model effort updated (no fork): key=${key} effort=${route.effort}`);
-            return;
+            return route;
         }
         // fork 旧会话历史作为 seed → 子会话保留上下文继续聊(换模型不丢记忆)
         await this.forkCurrentSession(key, record, route, true);
         // fork 后 record.sessionId = childId；override 挂到新会话(会话级绑定)
         this.modelResolver.setOverride(key, record.sessionId, route);
         this.logger.info(`model pref saved (forked): key=${key} sid=${record.sessionId} → ${route.provider}/${route.model}`);
+        return route;
     }
     /**
      * 开新会话(2026-09-08 修 /bot-new 假实现; 同日加 preset 切换):
@@ -1200,18 +1231,24 @@ export class SessionManager {
                 // ★ 2026-11-08 修：这里原来只看 provider/model —— 同模型只改**思考强度**时直接 return，
                 //   强度根本没写进宿主 ⇒ 下一轮 adoptHostModel 又按宿主的旧强度把偏好改回去（主人实测：切 high 又变回 low）。
                 // ★ 2026-11-28（紧急修）：缺档时**沿用宿主当前的**，不硬补 —— 补一个不支持的档 = 整轮跑不起来。
-                const effectiveEffort = route.effort ?? cur?.reasoningEffort;
-                const sameEffort = (cur?.reasoningEffort ?? '') === (effectiveEffort ?? '');
+                // ★ 2026-11-29（CodeRabbit Minor）：但"**明确清空**"必须能真的清掉宿主的旧档位。
+                //   原来 `effectiveEffort = route.effort ?? cur?.reasoningEffort` 会把宿主当前值捞回来，
+                //   再叠上 `select` 的"相同即 no-op" ⇒ 宿主里存着个不支持的档位就永久清不掉。
+                //   现在按三种情形分开：
+                //     · 带了档         ⇒ 用它；
+                //     · effortCleared  ⇒ **delete**（属于"清洗掉了"，不是"没指定"）；
+                //     · 两者都没有     ⇒ 沿用 cur（未指定档位的普通切模型，别把用户设的档位洗掉）。
+                const next = { ...(cur ?? {}), provider: route.provider, model: route.model };
+                if (route.effort)
+                    next.reasoningEffort = route.effort;
+                else if (route.effortCleared)
+                    delete next.reasoningEffort;
+                else if (cur?.reasoningEffort)
+                    next.reasoningEffort = cur.reasoningEffort;
+                const sameEffort = (cur?.reasoningEffort ?? '') === (String(next.reasoningEffort ?? ''));
                 if (cur?.provider === route.provider && cur?.model === route.model && sameEffort)
                     return;
-                // 保留宿主可能存在的其它字段（reasoningEffort 等），只换 provider/model
-                // 2026-11-08：模型路由里带思考强度就一起写进去（宿主 ModelSelection 支持 reasoningEffort）
-                m.select({
-                    ...(cur ?? {}),
-                    provider: route.provider,
-                    model: route.model,
-                    ...(effectiveEffort ? { reasoningEffort: effectiveEffort } : {}),
-                });
+                m.select(next);
                 this.logger.info(`getOrCreate: ${label} 模型覆盖(agent.model.select) ${cur?.provider ?? '?'}/${cur?.model ?? '?'} -> ${route.provider}/${route.model}`);
                 return;
             }

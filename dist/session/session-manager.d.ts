@@ -72,6 +72,21 @@ export declare class SessionManager {
      * 优先问宿主 `llm.reasoningEfforts?.()`；拿不到就给常见几档（deepseek 适配器是 off/low/high/max）。
      * ⚠️ 只是"可选项"，真正支不支持由 provider/模型自己决定 —— 传错档位适配器会报错，所以尽量用宿主给的。
      */
+    /**
+     * **某个模型**真实支持的思考档位（给 `/bot-model` 的强度卡片用）。
+     *
+     * 走 `resolveModelInfo` —— 宿主门面里**没有** `llm.reasoningEfforts()`（0 命中），
+     * 所以旧实现永远回落成硬编码的 `['off','low','high','max']`，于是**不管什么模型卡片都列这四档**
+     * （用户实测：火山豆包没配思考档位，卡片照样给他列）。
+     *
+     * @returns 空数组 = 该模型不支持思考 / 拿不到能力信息 ⇒ **调用方不要列档位**
+     */
+    listModelEfforts(provider: string, model: string): Promise<string[]>;
+    /**
+     * 全局兜底档位（旧接口，仍是卡片以外几处的默认值）。
+     *
+     * ⚠️ 别拿它去给"某个模型"列选项 —— 它不知道模型是谁。要列某模型的档位用 `listModelEfforts`。
+     */
     listReasoningEfforts(): Promise<string[]>;
     getEffectiveModel(scope: ChatScope, peerId: string): ModelRoute | undefined;
     /**
@@ -79,7 +94,7 @@ export declare class SessionManager {
      * ⚠️ 2026-09-11 主人定: 模型偏好改为绑定会话(sessionId)——override 存到 fork 后的
      *    新会话 id, 使新会话/新档不再继承 peer 级旧偏好(修复"新建会话默认火山")。
      */
-    setModelOverride(scope: ChatScope, peerId: string, route: ModelRoute): Promise<void>;
+    setModelOverride(scope: ChatScope, peerId: string, inputRoute: ModelRoute): Promise<ModelRoute>;
     /**
      * 开新会话(2026-09-08 修 /bot-new 假实现; 同日加 preset 切换):
      * 当前会话 fork 成 childId(旧会话存档为 parent, 磁盘记录仍在可回看),

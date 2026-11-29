@@ -78,7 +78,14 @@ export declare class ModelSwitcherController {
     }): Promise<string>;
     /**
      * 发「思考强度」卡片（第二步）。
-     * 档位来自宿主 `llm.reasoningEfforts()`，拿不到就 off/low/high/max。
+     *
+     * 档位来自 `listModelEfforts(provider, model)` → `llm.resolveModelInfo()` →
+     * `reasoning.efforts[].id`，即**这个模型真实支持的档位**。
+     * ⚠️ 不要退回 `listReasoningEfforts()` —— 它问的 `llm.reasoningEfforts()` 在宿主门面里
+     * **不存在**（0 命中），永远回落硬编码的 `['off','low','high','max']`，
+     * 于是"不管什么模型都列这四档"（用户实测：火山豆包没配档位也照样列）。
+     * 拿不到能力信息时**不列任何档位**，直接告诉用户这个模型没有可选档 —— 别拿兜底糊上去。
+     *
      * 另给一个「默认(跳过)」——注意：默认 ≠ 关闭思考。
      */
     sendEffortCard(target: Parameters<QQBotSender['sendMarkdownWithKeyboard']>[0], scope: 'group' | 'c2c', peerId: string): Promise<string>;

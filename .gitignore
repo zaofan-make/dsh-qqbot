@@ -18,3 +18,9 @@ install-local.ps1
 
 # 本地临时/测试产物
 .tmp/
+
+# 运行时数据目录（2026-11-29：测试里 new ModelResolver(ctx, {}) 曾把
+# model-prefs.json 写进工作区并被 git add -A 带进提交。虽然是假数据，
+# 但污染仓库 + 测试互相影响。测试已改成用临时 dataRoot，这里再加一道闸）
+dshqqbot/.qqbot/
+**/.qqbot/model-prefs.json
