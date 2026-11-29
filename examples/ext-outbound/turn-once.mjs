@@ -236,15 +236,15 @@ export default async function onOutbound(ctx, next) {
   const text = String(ctx.text ?? '');
   if (!text.trim()) return next(); // 空块直接放行（内核本来也会跳）
 
-  // ★★ 2026-11-29（子代理审查 🔴-1）：**带媒体标记的块绝对不要拦**。
-  //   `send()` 对媒体有静默豁免（web 静默只挡纯文本，图片照发），所以这种块会进到扩展链来；
-  //   我们把它收走 → turnEnd 合并时它混在正文里 → 一旦那条路被静默/被杀，**图就永久丢失**。
-  //   ⚠️ 不能靠 `ctx.kind` 判断：内核没传 `kind`，它恒为 'text'，所以这里自己看标记。
-  //   宁可少拦一块，也不能吞掉用户的图。
-  if (/\[MEDIA:|\[图片:|!\[/.test(text)) {
-    log(`跳过含媒体的块（${text.length} 字），不拦`);
-    return next();
-  }
+  // ★★ 2026-11-29（主人实测指出）：**含媒体标记的块也要拦**。
+  //
+  //   之前这里有一条 "if (/\[MEDIA:|\[图片:|!\[/.test(text)) return next();" —— 为了防
+  //   "web 静默回合里图被吞"，代价是**含图的那块会独立发出去**，把合并效果打断（主人实测：
+  //   "如果你正文有发表情包标签的话，好像会回退成分条发送"）。
+  //
+  //   其实不必：`sendRichOutbound` 本来就认 `[MEDIA:image|…]`，合并后的完整正文照样能解析，
+  //   图会在**正确的位置**发出去。而"web 静默时别吞图"这件事，内核已经用媒体豁免兜住了
+  //   （`(!webSilent || _commitHasMedia)`）—— 扩展这边不该再为它牺牲合并。
 
   const rec = pending.get(key) ?? { parts: [], at: Date.now() };
   rec.parts.push(text);

@@ -152,9 +152,12 @@ describe('turn-once 端到端', () => {
     expect(String(sent)).toContain('第二块');
   });
 
-  it('★ web 静默回合里带 [MEDIA:] 的块不能被收走（否则图永久丢失）', async () => {
-    // 子代理审查 🔴-1 的防线：send() 对媒体有静默豁免 ⇒ 这类块会进链；
-    // 扩展若按 source/kind 收走、turnEnd 又因 webSilent 不发 ⇒ 图没了。
+  it('★ web 静默回合 + 带 [MEDIA:] ⇒ 图不丢：合并后由媒体豁免发出去', async () => {
+    // 2026-11-29（主人实测指出）：**含媒体标记的块也要拦**，否则含图那块会独立发出、把合并打断。
+    // 之所以现在敢拦：`sendRichOutbound` 本来就认 `[MEDIA:]`，合并后照样解析；
+    // 而"web 静默时别吞图"由内核的媒体豁免 `(!webSilent || _commitHasMedia)` 兜住。
+    //
+    // 这条同时守住两件事：① 合并不断（媒体块也进 parts）② 图真的发出去（没被静默吞掉）。
     installTurnOnce();
     await loadOutboundExtensions({ dataRoot: root, logger });
 
@@ -162,12 +165,16 @@ describe('turn-once 端到端', () => {
     const rec = h.record as unknown as { turnOrigin?: string; turnStartAt?: number; lastInboundAt?: number };
     rec.turnOrigin = undefined;              // web 回合
     rec.turnStartAt = 1_000_000;
-    rec.lastInboundAt = 0;                   // 期间 QQ 无动静
+    rec.lastInboundAt = 0;                   // 期间 QQ 无动静 ⇒ 纯文本会被静默
 
     h.reply('[MEDIA:image|https://example.com/a.png]');
     await settle();
+    // 被拦下来了（不再即时发，否则合并断掉）
+    expect(h.bot.sendMedia).not.toHaveBeenCalled();
 
-    // 扩展跳过了它 ⇒ 内核照常发（媒体的静默豁免生效）
+    h.emit('turn/end', {});
+    await settle();
+    // 回合末合并 ⇒ 内含媒体标记 ⇒ 媒体豁免生效 ⇒ 图照发
     expect(h.bot.sendMedia).toHaveBeenCalledTimes(1);
   });
 
