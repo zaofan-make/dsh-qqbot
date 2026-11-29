@@ -54,58 +54,35 @@ export async function computeRelevance(opts) {
         if (!qv || qv.length === 0)
             return undefined;
         const out = {};
-        // ① 她上一条发言
+        // ① 她上一条发言（**带向量缓存**）：同一条回复的向量算一次就够 ——
+        //    她通常在几分钟内不会改口，而入站消息是一条接一条来的，不缓存等于每条都重算同一句。
         const last = lastBotReplyOf(opts.gid);
         if (last?.text) {
-            const v = await embedder.embedPassages([last.text]);
-            if (v?.[0])
-                out.relReply = round3(cosine(qv, v[0]));
-        }
-        // ② 群里最近 5 条(带缓存: 同一条消息不重复嵌)
-        const recent = (opts.history ?? [])
-            .map((h) => ({ id: String(h.messageId || ''), text: String(h.content || '').trim() }))
-            .filter((h) => h.text)
-            .slice(-5);
-        if (recent.length > 0) {
-            const miss = [];
-            for (const h of recent) {
-                const key = `${opts.gid}|${h.id || h.text.slice(0, 40)}`;
-                if (!embCache.has(key))
-                    miss.push(h.text);
-            }
-            if (miss.length > 0) {
-                const vecs = await embedder.embedPassages(miss);
-                if (vecs) {
-                    let mi = 0;
-                    for (const h of recent) {
-                        const key = `${opts.gid}|${h.id || h.text.slice(0, 40)}`;
-                        if (embCache.has(key))
-                            continue;
-                        const v = vecs[mi];
-                        mi += 1;
-                        if (v) {
-                            embCache.set(key, v);
-                            if (embCache.size > EMB_CACHE_MAX) {
-                                const first = embCache.keys().next().value;
-                                if (first)
-                                    embCache.delete(first);
-                            }
-                        }
+            const key = `${opts.gid}|botlast|${last.text.slice(0, 40)}`;
+            let v = embCache.get(key);
+            if (!v) {
+                const vs = await embedder.embedPassages([last.text]);
+                v = vs?.[0];
+                if (v) {
+                    embCache.set(key, v);
+                    if (embCache.size > EMB_CACHE_MAX) {
+                        const first = embCache.keys().next().value;
+                        if (first)
+                            embCache.delete(first);
                     }
                 }
             }
-            let best = -1;
-            for (const h of recent) {
-                const v = embCache.get(`${opts.gid}|${h.id || h.text.slice(0, 40)}`);
-                if (!v)
-                    continue;
-                const c = cosine(qv, v);
-                if (c > best)
-                    best = c;
-            }
-            if (best >= 0)
-                out.relHist = round3(best);
+            if (v)
+                out.relReply = round3(cosine(qv, v));
         }
+        // ② ~~群里最近 5 条~~ —— **2026-11-29 砍掉**。
+        //
+        //   原因：`relHist` 的**唯一消费者是 value-scores.jsonl 的日志**（inbound.ts:955），
+        //   以及 `final` 里一个加权项 —— 而那个 `final` 的注释自己写着「暂不生效」。
+        //   为了一个没人看的数，每条入站消息要多跑**最多 5 次 embedding**（还是 await 阻塞在关键路径上）。
+        //
+        //   保留 `RelResult.relHist` 字段（调用方仍可读，值恒为 undefined），避免改签名波及别处。
+        //   真要用它时再算，别提前付这份 CPU。
         return out;
     }
     catch (err) {
