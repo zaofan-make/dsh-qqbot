@@ -5129,3 +5129,73 @@ issue 作者以前用日志证明「32 个工具全部注册」，现在能用�
 - **dist 与 src 必须同 commit**：本仓库 dist 入库且 npm `files` 依赖它，漏了就是"从 git 装的人拿到旧代码"。
 
 ---
+
+## §37 出站扩展的七个坑：`annihilate` 会断链、机制空转三连、假绿、以及"合并"与"按钮"怎么共存（2026-11-29，PR #102 / 市场 #24）
+
+这一版做了「回合末汇总发送」（`turn-once`）+ 给内核补 `turnEnd` 的改写能力。子代理审了**五轮**，
+每一轮拦下的都不是"逻辑写错"，而是**"东西看起来在、实际没跑"**。记下来。
+
+### 1. `annihilate` 会**终止整条链**——顺带解释了"开了合并按钮就没了"
+
+`ext-outbound.ts` 里 `if (state.killed) return;`。所以 `annihilate` 不是"这条不发"，
+而是"**后面的扩展再也看不到这条**"。
+
+`turn-once`（`t`）排在 `whale-emotion-buttons`（`w`）前面 ⇒ 前者在 `phase='send'` 杀掉每块 ⇒
+后者**一次都没被调用** ⇒ 按钮消失，**零报错**。
+
+**修法**：让按钮扩展也支持 `turnEnd` —— 那时 `ctx.text` 正好是合并后的整段，挂完按钮 `rewrite('')`
+让内核别重复发。**这就是"两个扩展抢同一条出站"的标准解法。**
+
+### 2. 机制空转三连（同一个错误，三种外衣）
+
+| 症状 | 表面看 | 真相 |
+|---|---|---|
+| 扩展读不到配置 | `ctx.dataRoot` 有类型、有赋值 | 我以为得自己塞，其实**桶已经供了**；自塞还会覆盖桶值 |
+| 端到端测试全绿 | 4 条用例都过 | `runOutboundChain` 返回 `{ ran: 0 }`，**扩展一次没被调用**（桶查不到 ⇒ 空扩展列表 ⇒ 静默直通） |
+| 扩展 `warn` 打不出来 | `ctx.logger.warn(...)` 写得漂漂亮亮 | 传参时留了个**值为 `undefined` 的 logger 键**，把桶里的 logger 覆盖成 undefined ⇒ `merged.logger ?? noop` |
+
+共同点：**都有类型、有调用、有日志语句，但没有任何东西证明它真的被执行到。**
+
+### 3. 假绿：测试"绿"不等于"被测的东西在跑"
+
+`turn-once.test.ts` 整文件跑时 `ran: 0`，4 条里只有第 1 条真在测。原因是四个因素叠加：
+
+1. `ensureBucket()` **只加不删**，每用例新 `dataRoot` ⇒ `buckets.size > 1`；
+2. `setup()` 少了 `registerOutboundOwner(root, bot)` ⇒ `bucketOf(sender)` 命中不了 ownerKey；
+3. 链拿到空扩展列表 ⇒ **静默直通**；
+4. `vi.resetModules()` 把静态/动态 import 分裂成两个模块实例，桶/ownerKey 各看各的。
+
+**约定写在 `turn-once.test.ts` 文件头了**：隔离靠"独立 dataRoot + `registerOutboundOwner`"，
+**不要加回 `vi.resetModules()`** —— 否则又是一次假绿。
+
+### 4. 媒体块与合并：别用"跳过"换取安全
+
+我一开始加 `if (/\[MEDIA:/) return next()`，怕"web 静默回合把图吞了"。结果**含图的那块独立发出去，合并当场断掉**
+（主人实测："正文有表情包标签的话，好像会回退成分条发送"）。
+
+其实 `sendRichOutbound` 本来就认 `[MEDIA:]`，合并后照样解析；而"web 静默别吞图"由内核的媒体豁免
+`(!webSilent || _commitHasMedia)` 兜住。**扩展不该为它牺牲合并。**
+
+### 5. `turnEnd` 的返回值曾经是黑洞
+
+`await runOutboundTurnEnd(...)` 原来是裸 await ⇒ 扩展在那里 `ctx.rewrite()` 会拿到 `true`，
+以为成功了，**实际没有任何人消费**。这比"不支持改写"更坏：**静默假装成功**。
+
+现在消费它，但判据必须是**显式标记**（`result.rewritten`）而不是"文本变没变" ——
+单块回合里扩展 rewrite 的内容与原文相同，用"变了才发"会把整条回复吞掉（这是 CodeRabbit 抓到的 Major）。
+
+### 6. `ctx.logger` 在 send 阶段是 noop（老 bug，被这轮顺手撞出来）
+
+见 §2 第三行。影响面比想象大：**所有扩展在 send 阶段的 `ctx.logger.warn` / `ctx.note` 全是静默的**，
+只有 `turnEnd` 那条路正常（它显式传了 logger）。所以以后遇到"扩展日志看不到"，
+先怀疑这条，别先怀疑自己的代码。
+
+### 7. 教训：这类改动一律配**反向断言**
+
+本轮同一个错误出现三次，所以这条已经写进 `docs/extension-contract.md` 的**作者须知**：
+
+> 透传字段 / 加日志 / 加开关 / 加钩子时，把这个字段**故意抹成空**，跑测试，**必须变红**。
+> 不变红 = 你那条测试没在测它。
+> 判断钩子生效没有，别看代码里有没有调用，看**输出能不能被观测到**。
+
+本轮 5 条变异全部各自验红：no-op / M-media / M-late / M-kill / M-logger。
