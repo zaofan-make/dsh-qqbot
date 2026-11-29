@@ -40,6 +40,8 @@ export interface OutboundCtx {
      * 结果被下游 `annihilate` ⇒ 内容两头落空；有了它就能把缓存放回去。
      */
     readonly killed: boolean;
+    /** 被消灭的原因（未消灭时是空串） */
+    readonly reason: string;
     /** 当前发送器（发媒体/文本用） */
     sender: unknown;
     /** 数据根 */

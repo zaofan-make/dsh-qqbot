@@ -106,6 +106,8 @@ export interface OutboundCtx {
    * 结果被下游 `annihilate` ⇒ 内容两头落空；有了它就能把缓存放回去。
    */
   readonly killed: boolean;
+  /** 被消灭的原因（未消灭时是空串） */
+  readonly reason: string;
   /** 当前发送器（发媒体/文本用） */
   sender: unknown;
   /** 数据根 */
@@ -776,6 +778,8 @@ export function makeOutboundCtx(
     isLastChunk: opts.isLastChunk === true,
     // ★ 只读 getter：扩展在 `await next()` 之后读它，可知下游有没有把这条杀掉
     get killed() { return state.killed; },
+    /** ★ 2026-11-29：被消灭的原因（未消灭时是空串）。与 `killed` 配套，别再读不存在的 `ctx.reason`。 */
+    get reason() { return state.reason; },
     phase: opts.phase === 'turnEnd' ? 'turnEnd' : 'send',
     sender: opts.sender ?? null,
     dataRoot: String(opts.dataRoot ?? ''),

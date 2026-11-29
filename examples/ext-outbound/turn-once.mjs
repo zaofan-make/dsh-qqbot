@@ -129,7 +129,16 @@ function readSettings(ctx) {
  * 少一个功能，总比把别人的话拼到你脸上好。
  */
 function keyOf(ctx) {
-  return String(ctx?.turnId ?? '');
+  const turnId = String(ctx?.turnId ?? '');
+  if (!turnId) return '';
+  // ★ 2026-11-29：**key 里必须带 dataRoot**。
+  //   `pending` 是模块级 Map；同进程里只要扩展文件路径相同，就是**同一个模块实例**
+  //   （ESM 按 URL 缓存）⇒ 两个不同 dataRoot 的实例会共用同一份 pending。
+  //   turnId（sessionKey）虽然含 appId，但不同 dataRoot 完全可能是**同一套 appId + peerId**
+  //   （比如两台号多开、或者测试用不同的临时目录），那样照样会串。
+  //   加上 dataRoot 前缀，隔离就是结构性的，不依赖"路径不同"这种巧合。
+  const root = String(ctx?.dataRoot ?? '');
+  return `${root}::${turnId}`;
 }
 
 /** 清掉过期的暂存（回合异常中断没走到 turnEnd 时兜底） */
@@ -185,10 +194,14 @@ export default async function onOutbound(ctx, next) {
     //   合并后的这条又被下游杀掉 ⇒ **整回合一个字都不出**，而且旧版这里不报错、不告警。
     await next();
     if (ctx.killed) {
-      pending.set(key, rec); // 放回去：下一回合还能用，或交给超时清理
-      try {
-        ctx.note(`[turn-once] 合并后的正文被下游扩展消灭（reason=${ctx.reason || '?'}），已把 ${rec.parts.length} 块暂存放回`);
-      } catch { /* note 永不抛 */ }
+      // ★★ 2026-11-29（子代理复审 🔴-A）：**下游明确否决 ⇒ 直接丢弃，不要放回去**。
+      //   上一版是 `pending.set(key, rec)` 放回 —— 实测更糟：`parts` 只增不减、
+      //   而每回合新块都会刷新 `rec.at` ⇒ `keepAliveMs` 永远不到期。下游连续 kill 3 回合后，
+      //   第 4 回合用户会收到 `第1回合\n\n第2回合\n\n第3回合\n\n第4回合` —— 
+      //   把"一次静默丢失"换成了"跨回合错乱 + 无界增长"，还把下游**明确否决过的内容**偷偷补发。
+      //   语义上就该这样：下游说别发，那就别发。内核那边已经 warn 留痕了。
+      pending.delete(key);
+      log(`合并后的正文被下游扩展消灭，已丢弃 ${rec.parts.length} 块暂存`);
     } else {
       pending.delete(key);
     }

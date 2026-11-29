@@ -338,6 +338,15 @@ class OutboundRouter {
             source,
             turnId: record.sessionKey,
             chunkIndex,
+            // ★ 2026-11-29（端到端测试抓到）：**必须给 dataRoot** ——
+            //   扩展的 `readSettings()` 是拿 `ctx.dataRoot` 拼 `.qqbot-extensions/.state/ext-config/<id>.json` 的，
+            //   不给就是空串 ⇒ 读不到配置 ⇒ 永远用它内部的 fallback（`enabled:false`）⇒ **设置面板形同虚设**。
+            dataRoot: (() => { try {
+                return dataRootOf(this.config);
+            }
+            catch {
+                return '';
+            } })(),
             ...outboundExtCaps(record, this.manager),
         };
     }
@@ -398,6 +407,12 @@ class OutboundRouter {
                     sender: this.bot,
                     logger: this.logger,
                     turnId: sessionKey,
+                    dataRoot: (() => { try {
+                        return dataRootOf(this.config);
+                    }
+                    catch {
+                        return '';
+                    } })(),
                     source: 'assistant/message',
                     // ★ 2026-11-24（子代理审查 C1）：turnEnd 也要能 appendWake/appendSilent/api ——
                     //   否则扩展在 turnEnd 里写 ctx.appendWake 会 TypeError，连熔断 5 次整个扩展被停用。

@@ -509,6 +509,8 @@ export function makeOutboundCtx(initialText, opts = {}, state = { text: initialT
         isLastChunk: opts.isLastChunk === true,
         // ★ 只读 getter：扩展在 `await next()` 之后读它，可知下游有没有把这条杀掉
         get killed() { return state.killed; },
+        /** ★ 2026-11-29：被消灭的原因（未消灭时是空串）。与 `killed` 配套，别再读不存在的 `ctx.reason`。 */
+        get reason() { return state.reason; },
         phase: opts.phase === 'turnEnd' ? 'turnEnd' : 'send',
         sender: opts.sender ?? null,
         dataRoot: String(opts.dataRoot ?? ''),
