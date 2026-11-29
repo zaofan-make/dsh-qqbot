@@ -369,11 +369,16 @@ export class ModelSwitcherController {
           await this.sender.sendMarkdown(target, '这个档位已不在列表里了，重新发 /model 刷一下~');
           return true;
         }
-        await this.manager.setModelOverride(scope, peerId, { provider: pending.provider, model: pending.model, effort });
+        // ★ 2026-11-29：回执要**如实** —— 这张卡片列的是全量兜底档位
+        //   （`listReasoningEfforts()` 问的 `llm.reasoningEfforts()` 在宿主门面里不存在），
+        //   用户完全可能点到一个该模型不支持的档；`setModelOverride` 会把它清掉，
+        //   这时候再回「思考强度：xxx / 已生效」就是假回执。
+        const applied = await this.manager.setModelOverride(scope, peerId, { provider: pending.provider, model: pending.model, effort });
         pendingEffort.delete(`${scope}:${peerId}`);
-        await this.sender.sendMarkdown(target, `✅ 模型已切换: ${pending.name}
-思考强度：${effort}
-立即生效，对话上下文保留。`);
+        const effortLine = applied.effort
+          ? `思考强度：${applied.effort}\n立即生效，对话上下文保留。`
+          : `思考强度：（该模型不支持 "${effort}"，已不设档位）\n立即生效，对话上下文保留。`;
+        await this.sender.sendMarkdown(target, `✅ 模型已切换: ${pending.name}\n${effortLine}`);
         return true;
       } catch (err) {
         this.logger.warn?.(`[model-switcher] 强度回调异常: ${err instanceof Error ? err.message : String(err)}`);
