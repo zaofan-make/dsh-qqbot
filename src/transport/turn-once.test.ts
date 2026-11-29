@@ -239,7 +239,6 @@ describe('turn-once 端到端', () => {
     expect((logger.warn as unknown as { mock: { calls: unknown[][] } }).mock.calls.flat().join(" ")).not.toContain('passive')
   });
 
-
   it('★★ 判别性：QQ 回合 + webTurnSilent ⇒ turnEnd 改写**必须发出去**', async () => {
     // 这条专门区分"清理前算 webSilent" vs "清理后现场重算"：
     //   生产里 QQ 回合同一毫秒写 lastInboundAt 和 turnStartAt（inbound.ts 先 :1110 后 :1121，中间无 await）
