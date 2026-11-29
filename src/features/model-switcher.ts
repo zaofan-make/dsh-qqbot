@@ -301,8 +301,19 @@ export class ModelSwitcherController {
     let efforts: string[] = [];
     try { efforts = await this.manager.listModelEfforts(pending.provider, pending.model); } catch { /* ignore */ }
     if (!efforts.length) {
+      // ★ 该模型没有可选档位 ⇒ **直接切换模型**，不再走"选档"这一步。
+      //   ⚠️ 2026-11-29 修：原来这里只 `return `ℹ️ 没有可选的思考档位…`` 就结束了，
+      //   模型压根没切 —— 用户实测「选了火山豆包，没弹卡片，但也没切换模型」。
+      //   没有档位可选 ≠ 不能切模型，这是两件事。
       pendingEffort.delete(`${scope}:${peerId}`);
-      return `ℹ️ **${pending.name}** 没有可选的思考档位（这个模型不支持思考，或拿不到它的能力信息）\n模型已按默认方式使用，不需要再选档位。`;
+      const applied = await this.manager.setModelOverride(scope, peerId, {
+        provider: pending.provider,
+        model: pending.model,
+      });
+      const line = applied.effort
+        ? `思考强度：${applied.effort}`
+        : '思考强度：（该模型没有可选的档位，未设置）';
+      return `✅ 模型已切换: ${pending.name}\n${line}\n立即生效，对话上下文保留。`;
     }
     const mk = (label: string, data: string, style: number) => ({
       id: data,
@@ -381,7 +392,17 @@ export class ModelSwitcherController {
         try { efforts = await this.manager.listModelEfforts(pending.provider, pending.model); } catch { /* ignore */ }
         const effort = efforts[effPick.idx];
         if (!effort) {
-          await this.sender.sendMarkdown(target, '这个档位已不在列表里了，重新发 /model 刷一下~');
+          // 列表变了（能力被重新拉取 / 配置改过）⇒ 照样把模型切过去，
+          // 别让用户卡在"点了一下什么也没发生"。档位交给下一次重新评估。
+          pendingEffort.delete(`${scope}:${peerId}`);
+          const appliedFallback = await this.manager.setModelOverride(scope, peerId, {
+            provider: pending.provider,
+            model: pending.model,
+          });
+          const line = appliedFallback.effort
+            ? `思考强度：${appliedFallback.effort}`
+            : '思考强度：（该模型没有可选的档位，未设置）';
+          await this.sender.sendMarkdown(target, `✅ 模型已切换: ${pending.name}\n${line}\n（你点的那个档位已不在列表里了）`);
           return true;
         }
         // ★ 2026-11-29：回执要**如实** —— 这张卡片列的是全量兜底档位

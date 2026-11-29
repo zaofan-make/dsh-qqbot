@@ -413,6 +413,12 @@ export class ModelResolver {
         return;
       }
       const info = await llm.resolveModelInfo(provider, model);
+      // ★ 开一条 **info**（不是 debug）的可观测日志：每个模型第一次拉取时打一行，
+      //   把宿主返回的**原始内容**抄出来。这样"卡片为什么列了这几档"能一眼对账 ——
+      //   是宿主真这么说的，还是我们自己编的（模式 F：验收标准要可观测）。
+      try {
+        this.logger?.info?.(`[effort] ${key} 宿主 resolveModelInfo 原始返回: ${JSON.stringify(info)?.slice(0, 400)}`);
+      } catch { /* 日志失败不影响主流程 */ }
       const reasoning = (info as { reasoning?: { efforts?: Array<{ id?: unknown }> } } | undefined)?.reasoning;
       if (!reasoning) {
         // 宿主**明确**说这个模型没有 reasoning 能力（没配思考档位，如火山豆包）
