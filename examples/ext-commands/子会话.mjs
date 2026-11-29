@@ -299,11 +299,27 @@ async function optionsOfRaw(ctx, step, st) {
       return out;
     }
     if (step === 'effort') {
-      // dsh 的推理等级：从模型定义里问；问不到就给常见几档
-      const m = svc(ctx, 'llm');
-      const vals = (await m?.reasoningEfforts?.()) ?? null;
-      const arr = Array.isArray(vals) && vals.length ? vals : ['low', 'medium', 'high'];
-      return arr.map((v) => ({ value: String(v), label: String(v) }));
+      // ⚠️ 2026-11-29：**别用 llm.reasoningEfforts()** —— 宿主门面里没有这个方法
+      //   （dsh-llm 的 lib 里 0 命中），原来那句永远回落写死的 ['low','medium','high']，
+      //   等于给用户看假档位、还选了一个大概率不被支持的档。
+      //   而且那个写死列表跟插件 /bot-model 卡片用的 ['off','low','high','max'] 都不一致 ——
+      //   同一个概念两处独立求值，是这一轮踩过的坑之一。
+      //
+      //   正解：问**已选的这个模型**支持哪些：resolveModelInfo(provider, model)
+      //   → reasoning.efforts[].id。effort 这一步排在 model 之后，所以拿得到。
+      const llm = svc(ctx, 'llm');
+      let arr = [];
+      const pickedModel = String(st.picked.model?.value ?? '');
+      if (llm && typeof llm.resolveModelInfo === 'function' && pickedModel.includes('/')) {
+        const cut = pickedModel.indexOf('/');
+        try {
+          const info = await llm.resolveModelInfo(pickedModel.slice(0, cut), pickedModel.slice(cut + 1));
+          const efforts = info && info.reasoning && info.reasoning.efforts;
+          if (Array.isArray(efforts)) arr = efforts.map((e) => String((e && e.id) || '')).filter(Boolean);
+        } catch { /* 拿不到就当没有 */ }
+      }
+      // 没有可选档位 ⇒ 返回空数组（卡片上只剩「跳过」），绝不给假选项
+      return arr.map((v) => ({ value: v, label: v }));
     }
     if (step === 'mode') {
       return [
@@ -470,7 +486,7 @@ async function advance(ctx, st) {
 
 // ── 参数解析（除名字外，任意顺序自动匹配）────────────────────────
 const MODE_RE = /^(?:[123]|[一二三](?:档)?|mode[123]?)$/i;
-const EFFORT_SET = new Set(['low', 'medium', 'high', 'minimal', 'none', '低', '中', '高']);
+const EFFORT_SET = new Set(['off', 'low', 'medium', 'high', 'xhigh', 'max', 'minimal', 'none', '低', '中', '高']);
 
 async function parseArgs(ctx, tokens) {
   const rest = tokens.slice();
