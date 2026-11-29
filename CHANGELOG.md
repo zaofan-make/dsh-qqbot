@@ -32,6 +32,13 @@
 `sanitizeRouteAsync`（先 `await` 一次能力缓存再判定），拿到的必然是宿主自己声明支持的档位；
 命令回执也按实际结果说话（不再无条件回「思考强度: xxx / 已生效」）。
 
+两个配套细节：
+
+- 路由上新增了一个**运行时**标记 `effortCleared`（「这次明确不要档位」），
+  让 `applyModelRoute` 能区分"清洗成空"和"没指定"，从而真的把宿主里的旧档位 `delete` 掉；
+- **这个标记不落盘** —— 它只是"宿主此刻不认这个档位"的判断结果，写进 `model-prefs.json`
+  会让该会话在重启后**永久无档位**（换了支持思考的模型也回不来）。存盘只保留 `{ provider, model, effort? }`。
+
 ### ⚠️ 这版**没**解决的两件事（别当成修完了）
 
 1. **宿主已经攥在手里的旧档位清不掉。** `applyModelRoute` 里 `route.effort ?? cur?.reasoningEffort`

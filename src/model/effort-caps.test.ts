@@ -14,9 +14,24 @@
  *   · 已存的档位如果模型不认，必须丢掉（这是 1.13.36 写进用户 prefs 的存量止血点）；
  *   · 拿不到能力信息时，**一个档位都不许传**（宁可没思考，也不能整轮失败）。
  */
-import { describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { ModelResolver } from './model-resolver.js';
 import type { ModelRoute } from './types.js';
+
+/**
+ * 测试用的临时 dataRoot。
+ *
+ * ⚠️ 2026-11-29 自检发现：原来这里传 `{} as never`，而 `dataRootOf()` 在 config 没有 `dataRoot`
+ * 时会退化成 `{cwd}/dshqqbot` ⇒ `PrefsStore` 把 `model-prefs.json` **写进了仓库工作区**
+ * （`git add -A` 时被当成新文件提交了）。虽然是假数据，但污染仓库、也会让测试互相影响。
+ * 现在固定写临时目录，跑完删掉。
+ */
+let dataRoot = '';
+beforeAll(() => { dataRoot = mkdtempSync(join(tmpdir(), 'qbeff-')); });
+afterAll(() => { if (dataRoot) rmSync(dataRoot, { recursive: true, force: true }); });
 
 /** 假 llm 服务：按 provider/model 给出 `reasoning.efforts`，并记录调用次数。 */
 function mkResolver(info: (p: string, m: string) => unknown, calls?: { n: number }) {
@@ -27,7 +42,7 @@ function mkResolver(info: (p: string, m: string) => unknown, calls?: { n: number
     },
   };
   const ctx = { get: (k: string) => (k === 'llm' ? llm : undefined) };
-  return new ModelResolver(ctx as never, {} as never, undefined);
+  return new ModelResolver(ctx as never, { dataRoot } as never, undefined);
 }
 
 /** 宿主 `resolveModelInfo` 的典型形状：`reasoning.efforts[].id`。 */
@@ -94,7 +109,7 @@ describe('sanitizeRouteAsync — 拿不到能力时一律不传（fail-safe）',
 
   it('宿主没有 resolveModelInfo ⇒ 不传档位，也不抛', async () => {
     const ctx = { get: () => ({ /* 老宿主：没有 resolveModelInfo */ }) };
-    const r = new ModelResolver(ctx as never, {} as never, undefined);
+    const r = new ModelResolver(ctx as never, { dataRoot } as never, undefined);
     expect((await r.sanitizeRouteAsync(route('high'))).effort).toBeUndefined();
   });
 
@@ -129,6 +144,36 @@ describe('sanitizeRouteAsync — 拿不到能力时一律不传（fail-safe）',
   });
 });
 
+describe('setOverride — 运行时标记不落盘', () => {
+  it('★ effortCleared 不能写进 model-prefs（否则重启后该会话永久无档位）', () => {
+    // 2026-11-29 自检发现：`effortCleared` 是"宿主此刻不认这个档位"的**运行时判断**，
+    // 不是用户意图。一旦落盘，重启后 getEffectiveRoute 读回来带着它，
+    // withEffort 开头那条短路 `if (route.effortCleared && !route.effort) return route`
+    // 就再也不评估了 —— 换了支持思考的模型、或宿主能力声明变了，都回不来。
+    const r = mkResolver(() => supports('off', 'low'));
+    const anyR = r as unknown as { prefs: { getOverride(k: string): Record<string, unknown> | undefined } };
+
+    r.setOverride('qqbot:1:group:AAA', 'sess-1', {
+      provider: 'prov', model: 'mod', effort: undefined, effortCleared: true,
+    });
+
+    const stored = anyR.prefs.getOverride('qqbot:1:group:AAA@sess-1');
+    expect(stored).toBeDefined();
+    expect(stored!.effortCleared).toBeUndefined();   // ← 关键断言
+    expect(stored!.provider).toBe('prov');
+    expect(stored!.model).toBe('mod');
+  });
+
+  it('正常档位照旧落盘（别把 effort 也一起剥了）', () => {
+    const r = mkResolver(() => supports('off', 'low', 'high'));
+    const anyR = r as unknown as { prefs: { getOverride(k: string): Record<string, unknown> | undefined } };
+    r.setOverride('k', 'sid', { provider: 'p', model: 'm', effort: 'low' });
+    const stored = anyR.prefs.getOverride('k@sid');
+    expect(stored!.effort).toBe('low');
+    expect(stored!.effortCleared).toBeUndefined();
+  });
+});
+
 describe('能力缓存 — 去重与 TTL', () => {
   it('同一 provider/model 连续调用只拉一次（写路径会被高频调用）', async () => {
     const calls = { n: 0 };
@@ -157,7 +202,7 @@ describe('能力缓存 — 去重与 TTL', () => {
     //    等确认去重表是干净的之后，再补上方法并强制过期，验证"真的重查了"。
     const svc: { resolveModelInfo?: (p: string, m: string) => Promise<unknown> } = {};
     const ctx = { get: (k: string) => (k === 'llm' ? svc : undefined) };
-    const r = new ModelResolver(ctx as never, {} as never, undefined);
+    const r = new ModelResolver(ctx as never, { dataRoot } as never, undefined);
     const anyR = r as unknown as {
       modelCaps: Map<string, { levels: string[]; at: number }>;
       capsInflight: Map<string, Promise<void>>;

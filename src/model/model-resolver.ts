@@ -84,7 +84,15 @@ export class ModelResolver {
    * (2026-09-11: key 从 peer 级改为 sessionKey@sessionId, 模型偏好跟随会话)
    */
   setOverride(sessionKey: string, sessionId: string | undefined, route: ModelRoute): void {
-    this.prefs.setOverride(this.overrideKey(sessionKey, sessionId), route);
+    // ⚠️ **`effortCleared` 不能落盘**（2026-11-29 自检发现）。
+    //   它是"宿主此刻不认这个档位"的**运行时判断结果**，不是用户的意图。
+    //   一旦写进 model-prefs.json，重启后 `getEffectiveRoute` 读回来带着它，
+    //   `withEffort` 开头那条 `if (route.effortCleared && !route.effort) return route`
+    //   会让这个会话**永久无档位** —— 哪怕后来换了支持思考的模型、或宿主能力声明变了，也回不来。
+    //   剥掉它之后，磁盘上只有 `{ provider, model, effort? }`，每次读都重新按当前能力评估。
+    const { effortCleared: _drop, ...persisted } = route;
+    void _drop;
+    this.prefs.setOverride(this.overrideKey(sessionKey, sessionId), persisted as ModelRoute);
   }
 
   /**
