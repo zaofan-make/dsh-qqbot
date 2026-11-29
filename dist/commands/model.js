@@ -65,8 +65,15 @@ export function modelCommand({ manager, config }) {
             //   正确顺序：**整串先试**；整串对不上、且末段不像路径时，再试"末段当档位"。
             const available = await manager.listAvailableModels();
             const fullArg = args.trim();
-            /** 拿一串原始参数去模型目录里找（支持 `provider/id`、`provider/name`、纯 id / name）。 */
-            const findHit = (raw) => {
+            /**
+             * 解析 + 匹配。**即使没命中也会给出解析出的 provider/model** ——
+             * 因为"参数格式无效"和"模型未命中"是两件事：
+             *   · 前者 (`/bot-model` 后面啥都没有) 该回用法；
+             *   · 后者 (`p/missing`) 该进"没有这个模型 + 你是不是想用 + 选择卡片"那条恢复流程。
+             * （CodeRabbit 2026-11-29：上一版把两者混成 `?? ''`，于是 `p/missing` 直接掉进用法提示，
+             *   错误的提示方式 + 丢掉了恢复入口。）
+             */
+            const resolveArg = (raw) => {
                 const s = raw.trim();
                 if (!s)
                     return undefined;
@@ -77,32 +84,34 @@ export function modelCommand({ manager, config }) {
                     if (!provider0 || !model0)
                         return undefined;
                     const h = available.find((m) => m.provider === provider0 && (m.id === model0 || m.name === model0));
-                    return h ? { provider: provider0, model: model0, hit: h } : undefined;
+                    return { provider: provider0, model: model0, hit: h };
                 }
                 // 只给模型名：provider 从当前路由继承
                 const cur = manager.getEffectiveModel(scope, peerId);
                 const provider0 = cur?.provider ?? 'deepseek-official';
                 const h = available.find((m) => m.provider === provider0 && (m.id === s || m.name === s));
-                return h ? { provider: provider0, model: s, hit: h } : undefined;
+                return { provider: provider0, model: s, hit: h };
             };
             // ① 整串优先（模型名带空格时，这是唯一能命中的路径）
-            let picked = findHit(fullArg);
+            let parsed = resolveArg(fullArg);
             let explicitEffort = '';
-            // ② 整串不行 ⇒ 看末段能不能当思考档位
-            if (!picked) {
+            // ② 整串没命中 ⇒ 再看末段能不能当思考档位（**只有拆完能命中才采用**，
+            //    否则 `p/Example Model` 这种打错时会误报成 `p/Example`）
+            if (!parsed?.hit) {
                 const parts3 = fullArg.split(/\s+/);
                 const maybe = parts3.length >= 2 ? (parts3[parts3.length - 1] ?? '') : '';
                 if (maybe && maybe.indexOf('/') < 0) {
-                    const h2 = findHit(parts3.slice(0, -1).join(' '));
-                    if (h2) {
-                        picked = h2;
+                    const h2 = resolveArg(parts3.slice(0, -1).join(' '));
+                    if (h2?.hit) {
+                        parsed = h2;
                         explicitEffort = maybe;
                     }
                 }
             }
-            const provider = picked?.provider ?? '';
-            const model = picked?.model ?? '';
-            const hit = picked?.hit;
+            const provider = parsed?.provider ?? '';
+            const model = parsed?.model ?? '';
+            const hit = parsed?.hit;
+            // 格式都不成立（比如只发了个 `/bot-model`）⇒ 用法提示
             if (!provider || !model) {
                 return '用法: /bot-model provider/model\n示例: /bot-model deepseek-official/deepseek-flash';
             }
