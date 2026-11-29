@@ -218,7 +218,27 @@ describe('turn-once 端到端', () => {
 
     // 退让 ⇒ 中间块走正常路径发出（没有被 annihilate）
     expect(h.bot.sendMarkdown).toHaveBeenCalled();
+
+    // ★ 2026-11-29（子代理复审 🔴）：`ctx.logger` 曾经在 send 阶段是 **noop** ——
+    //   `outbound-buffer.ts` 传了个"值为 undefined 的 logger 键"，把桶里的 logger 覆盖掉了。
+    //   那条 fix 之后这个断言才有意义：它同时是"logger 透传没坏"的回归防线。
+    expect((logger.warn as unknown as { mock: { calls: unknown[][] } }).mock.calls.flat().join(" ")).toContain('passive')
   });
+
+  it('★ 未启用 + passive ⇒ 不 warn（别让没开功能的人收到噪音）', async () => {
+    // passive 判定必须放在 cfg.enabled 之后：默认 enabled=false，
+    // 放前面会让**所有 passive 用户**收到"你开的那个功能不支持"——而他根本没开。
+    installTurnOnce(false);   // ← 显式关闭
+    await loadOutboundExtensions({ dataRoot: root, logger });
+    vi.clearAllMocks();
+
+    const h = setup({ outboundMode: 'passive' });
+    h.reply('第一块');
+    await settle();
+
+    expect((logger.warn as unknown as { mock: { calls: unknown[][] } }).mock.calls.flat().join(" ")).not.toContain('passive')
+  });
+
 
   it('★★ 判别性：QQ 回合 + webTurnSilent ⇒ turnEnd 改写**必须发出去**', async () => {
     // 这条专门区分"清理前算 webSilent" vs "清理后现场重算"：

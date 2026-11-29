@@ -94,7 +94,7 @@ export interface OutboundExtHook {
     /** 带 token 的官方 API 调用 */
     apiCall?: unknown;
     /** 插件 logger */
-    logger?: unknown;
+    logger?: Logger;
     appendWake?: (text: string) => unknown;
     appendSilent?: (text: string) => unknown;
 }

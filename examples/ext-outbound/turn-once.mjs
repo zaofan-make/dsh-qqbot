@@ -161,6 +161,10 @@ function joinParts(parts, separator) {
 
 export default async function onOutbound(ctx, next) {
   const cfg = readSettings(ctx);
+  if (!cfg.enabled) return next();
+
+  // ⚠️ 这段必须放在 enabled 判断**之后**：否则没启用的人（默认就是关的）也会收到警告，
+  //   内容还是误导的（"你开的那个功能不支持"——可他根本没开）。
 
   // ★★ 2026-11-29（子代理复审 🟡-10）：**passive 模式必须主动退让**。
   //   passive 收尾（正文块 > 5 时补发最后一块）是 `sendMarkdown` 直发、**绕过出站扩展链**的，
@@ -174,7 +178,6 @@ export default async function onOutbound(ctx, next) {
     }
     return next();
   }
-  if (!cfg.enabled) return next();
 
   sweep(cfg.keepAliveMs);
 

@@ -8,7 +8,7 @@ import type { SessionManager, SessionRecord } from '../session/index.js';
 import type { ImQQBotConfig } from '../config.js';
 import type { ChatScope, Logger, ReplyTarget } from '../types.js';
 import { resolve as resolvePath } from 'node:path';
-import { OutboundBuffer, sendRichOutbound, type QQBotSender, OutboundExtHook } from './outbound-buffer.js';
+import { OutboundBuffer, sendRichOutbound, type QQBotSender, type OutboundExtHook } from './outbound-buffer.js';
 import { containsMedia, normalizeMediaMarkers, parseOutbound, collectRecallIndices, resolveSource } from './rich-media.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { resolveMsgIndex } from './msg-index.js';

@@ -115,7 +115,13 @@ async function sendRichOutboundNow(bot, target, text, limit, cwd, logError, reso
                 ...(extHook ?? {}),
                 target,
                 sender: bot,
-                logger: (extHook?.logger ?? undefined),
+                // ★★ 2026-11-29（子代理复审 🔴）：**不能写 `logger: extHook?.logger ?? undefined`**。
+                //   那会留下一个**值为 undefined 的 logger 键**，而 runOutboundChain 的合并是
+                //   `{ ...(bucket.cfg.logger ? { logger } : {}), ...opts }` —— opts 排在最后，
+                //   这个 undefined 键会把桶里的 logger **覆盖成 undefined** ⇒ `merged.logger ?? noop`
+                //   ⇒ 扩展在 send 阶段拿到的 `ctx.logger` 是空实现，**所有 ctx.logger.warn / ctx.note 全部静默**。
+                //   （只有 turnEnd 那条路是好的，因为它显式传了 logger。）
+                ...(extHook?.logger ? { logger: extHook.logger } : {}),
             });
             const r = await Promise.race([
                 chain,

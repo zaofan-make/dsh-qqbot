@@ -143,7 +143,7 @@ export interface OutboundExtHook {
   /** 带 token 的官方 API 调用 */
   apiCall?: unknown;
   /** 插件 logger */
-  logger?: unknown;
+  logger?: Logger;
   // ★ 2026-11-24（子代理审查 M7）：出站扩展的这三个能力以前靠「多塞几个键」侥幸透传，
   //   类型层没声明 —— 任何一次"显式挑字段"的重构都会让它们静默失效，且编译期零提示。
   appendWake?: (text: string) => unknown;
@@ -250,7 +250,13 @@ async function sendRichOutboundNow(
         ...(extHook ?? {}),
         target,
         sender: bot,
-        logger: (extHook?.logger ?? undefined) as never,
+        // ★★ 2026-11-29（子代理复审 🔴）：**不能写 `logger: extHook?.logger ?? undefined`**。
+    //   那会留下一个**值为 undefined 的 logger 键**，而 runOutboundChain 的合并是
+    //   `{ ...(bucket.cfg.logger ? { logger } : {}), ...opts }` —— opts 排在最后，
+    //   这个 undefined 键会把桶里的 logger **覆盖成 undefined** ⇒ `merged.logger ?? noop`
+    //   ⇒ 扩展在 send 阶段拿到的 `ctx.logger` 是空实现，**所有 ctx.logger.warn / ctx.note 全部静默**。
+    //   （只有 turnEnd 那条路是好的，因为它显式传了 logger。）
+    ...(extHook?.logger ? { logger: extHook.logger as never } : {}),
       });
       const r = await Promise.race([
         chain,
