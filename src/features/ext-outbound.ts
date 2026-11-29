@@ -609,6 +609,9 @@ interface OutboundChainState {
   text: string;
   killed: boolean;
   reason: string;
+  /** ★ 2026-11-29：扩展**主动改写**过正文（用于 turnEnd 判断"要不要提交"）。
+   *  不能用"文本变没变"判断 —— 单块回合里内容本来就没变，但扩展确实要求发回来。 */
+  rewritten?: boolean;
   transforms?: Array<{ fn: OutboundTransform; extension?: OutboundExtension }>;
   extension?: OutboundExtension;
 }
@@ -886,6 +889,9 @@ export function makeOutboundCtx(
       if (state.killed) return false;
       state.text = String(newText ?? '');
       self.text = state.text;
+      // ★ 2026-11-29（CodeRabbit Major）：标记「主动改写」。调用方不能用「文本变没变」判断
+      //   是否要提交 —— 单块回合里扩展 rewrite 的内容和原文一模一样，那种判断会把整条回复吞掉。
+      state.rewritten = true;
       return true;
     },
     transform(fn): boolean {
@@ -956,6 +962,13 @@ export function makeOutboundCtx(
 export interface OutboundRunResult {
   /** 最终要发的正文（可能被扩展改写） */
   text: string;
+  /**
+   * ★ 2026-11-29：扩展**主动调过** `ctx.rewrite()`。
+   *
+   * 判断"这次改写要不要真的发出去"请看它，**别看 text 有没有变** ——
+   * 单块回合里扩展 rewrite 的内容与原文相同，用"变了才发"会把整条回复吞掉。
+   */
+  rewritten?: boolean;
   /** 变换后的消息（省略时沿用 text） */
   messages?: OutboundMessage[];
   /** 是否被消灭（调用方应**跳过发送**） */
@@ -1074,7 +1087,7 @@ export async function runOutboundChain(text: string, opts: RunOutboundOptions = 
         }
       }
     }
-    return { text: state.text, killed: state.killed, reason: state.reason, ran, ...(messages ? { messages } : {}) };
+    return { text: state.text, killed: state.killed, reason: state.reason, ran, ...(state.rewritten ? { rewritten: true } : {}), ...(messages ? { messages } : {}) };
   } finally {
     active -= 1;
   }

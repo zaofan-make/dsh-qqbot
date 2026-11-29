@@ -638,6 +638,9 @@ export function makeOutboundCtx(initialText, opts = {}, state = { text: initialT
                 return false;
             state.text = String(newText ?? '');
             self.text = state.text;
+            // ★ 2026-11-29（CodeRabbit Major）：标记「主动改写」。调用方不能用「文本变没变」判断
+            //   是否要提交 —— 单块回合里扩展 rewrite 的内容和原文一模一样，那种判断会把整条回复吞掉。
+            state.rewritten = true;
             return true;
         },
         transform(fn) {
@@ -823,7 +826,7 @@ export async function runOutboundChain(text, opts = {}) {
                 }
             }
         }
-        return { text: state.text, killed: state.killed, reason: state.reason, ran, ...(messages ? { messages } : {}) };
+        return { text: state.text, killed: state.killed, reason: state.reason, ran, ...(state.rewritten ? { rewritten: true } : {}), ...(messages ? { messages } : {}) };
     }
     finally {
         active -= 1;

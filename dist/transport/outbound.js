@@ -323,6 +323,11 @@ class OutboundRouter {
      *   - `turnId`：用 sessionKey（与 turnEnd 那条路径保持一致，两边能对上）
      *   - `chunkIndex`：本回合已生成的块数 - 1（`noteGenerated` 在发送之前记账，
      *     所以 count 已经含了当前这块）
+     *     ⚠️ **已知局限**（CodeRabbit 2026-11-29）：`turnBlocks` 是按 **msgId** 分组的 ——
+     *     群友中途插话会让 msgId 变，于是下一块又从 0 开始计数。所以它只是
+     *     "这一批消息里的第几块"，**不等于"本回合第几块"**。目前没有消费者依赖精确值；
+     *     要做真正的回合内计数得单独维护一个 per-turn 计数器（不能复用 msgId 这套，
+     *     那套的重置语义是 passive 配额要用的）。
      *   - `isLastChunk`：**这里不给**。普通块在发送那一刻无法知道后面还有没有，
      *     硬给只会误导；"回合最后一刻"统一由 `phase==='turnEnd'` 表达。
      */
@@ -371,7 +376,11 @@ class OutboundRouter {
      *   (2026-09-10 主人指出原按"回合总块数"判定会白白重复推一条)。
      *   注: adaptive 模式本身「第 6 条起自动转主动」= 主人说的 B 方案, 已内建, 故此处只处理 passive。
      */
-    maybeResendLastBlock(sessionKey, record, st) {
+    maybeResendLastBlock(sessionKey, record, st, 
+    /** ★ 2026-11-29（CodeRabbit Major）：本回合是否该被 webTurnSilent 静默。
+     *  **必须由调用方在清理 turnOrigin 之前算好传进来** —— 轮末提交是异步的，
+     *  等跑到这里时那些标记早就被清了，现场重算必然得出"QQ 活跃"的错误结论。 */
+    webSilent = false) {
         if (!st)
             return;
         // ══ ★★ 2026-10-16 主人定：**回合结束钩子**（出站扩展的配图挂这里）★★ ══
@@ -404,10 +413,12 @@ class OutboundRouter {
                 //
                 //   为什么不让扩展自己用 `ctx.send()`：那是降级通道，不分块、不认 `[MEDIA:]`，
                 //   长文会被 QQ 拒、图片会把路径当文字发出去。
-                if (result && !result.killed
+                if (!webSilent
+                    && result && !result.killed
                     && typeof result.text === 'string'
                     && result.text.trim()
-                    && result.text !== st.last) {
+                    && result.rewritten === true // ★ 用「扩展主动改写」标记，不看文本变没变
+                ) {
                     const { sendRichOutbound } = await import('./outbound-buffer.js');
                     await sendRichOutbound(this.bot, this.resolveTarget(record), result.text, this.config.textChunkLimit, this.config.cwd, (m) => this.logger.error(m), () => this.resolveTarget(record), undefined, undefined, this.refLookupFor(record), this.onSendErrorFor(record), 
                     // ⚠️ **必须关掉出站链**：否则同一个扩展又会看到这条、再攒一次 ⇒ 死循环。
@@ -748,6 +759,13 @@ class OutboundRouter {
         catch { /* 扩展抛错不影响出站 */ }
         // 闸门静默标记只在**本回合内**有效，清在最后（下面还要用它判断"这个回合本就不该出声"）
         const silenced = this.gateSilenced.has(_record.sessionKey);
+        // ★ 2026-11-29（CodeRabbit Major）：**必须在清掉 turnOrigin / interjectLifted 之前**算好。
+        //   轮末提交是异步的（`Promise.allSettled(...).then(...)`），而清理在同一个函数末尾 ——
+        //   跑到提交时这些标记已经是 undefined/false ⇒ 重新判断必然得出"本回合 QQ 活跃"的错误结论，
+        //   于是 webTurnSilent 本该静默的正文会被发到 QQ 群里。
+        const webSilentThisTurn = this.config.webTurnSilent === true && !(_record.turnOrigin === 'qq'
+            || _record.interjectLifted === true
+            || (typeof _record.turnStartAt === 'number' && (_record.lastInboundAt ?? 0) > _record.turnStartAt));
         // 详细主动: 回合结束前把聚合中的工具调用提示发出去 —— 但静默回合不发
         if (!silenced)
             this.flushToolNotices(_record.sessionKey);
@@ -769,7 +787,7 @@ class OutboundRouter {
         const turnBlocks = this.turnBlocks.get(_record.sessionKey);
         this.turnBlocks.delete(_record.sessionKey);
         const pending = this.pendingSends.get(_record.sessionKey);
-        void Promise.allSettled(pending ? [...pending] : []).then(() => this.maybeResendLastBlock(_record.sessionKey, _record, turnBlocks));
+        void Promise.allSettled(pending ? [...pending] : []).then(() => this.maybeResendLastBlock(_record.sessionKey, _record, turnBlocks, webSilentThisTurn));
         const failure = extractTurnError(event.reason);
         // 闸门静默导致的"取消"不是故障 —— 这个回合本来就不该出声（2026-09-14 主人要求）
         if (failure !== undefined && !SILENT_TURN_ERROR_CODES.has(failure.code) && !silenced) {
