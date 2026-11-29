@@ -107,19 +107,24 @@ function readSettings(ctx) {
 }
 
 /**
- * 归组键。
+ * 归组键 —— **必须做到「多实例 / 多会话」都不串**。
  *
- * 优先 `ctx.turnId`（插件 1.13.39 起普通块也会给，值是 sessionKey，与 turnEnd 一致）。
- * 回落 `ctx.target.targetId` —— ⚠️ 注意**不是 `peerId`**：`OutboundCtx.target` 的类型
- * 声明是错的（写着 `peerId`，运行时给的是 `ReplyTarget.targetId`，`peerId` 恒 undefined）。
- * 两个都拿不到就返回空串 ⇒ 本扩展直接放行，绝不硬凑。
+ * 用它：`ctx.turnId`（插件 1.13.39 起普通块也会给），值就是 `sessionKey`，
+ * 形如 `qqbot:<appId>:<scope>:<peerId>`：
+ *   - 含 **appId** ⇒ 同一个群里两个 bot 实例也分得开
+ *   - 含 **scope + peerId** ⇒ 同实例的不同群/私聊也分得开
+ * 而 `pending` 是**模块级 Map，同一进程里多个实例共用一份**，所以键必须自带实例标识。
+ *
+ * ⚠️⚠️ **不要再回落到 `ctx.target.targetId`**（这里曾经这么写过，是个串台 bug）：
+ *   `targetId` 是群 openid，**不含 appId** ⇒ 同一个群里 A、B 两个实例拿到的 `targetId`
+ *   完全一样 ⇒ A 攒的正文会被拼进 B 的回复里。这种错**静默发生、测试全绿、只有真机上
+ *   两个实例恰好同群才暴露** —— 典型的"分桶键不唯一"。
+ *
+ * 拿不到 `turnId` 就返回空串 ⇒ 本扩展**直接放行、不工作**（fail-closed）：
+ * 少一个功能，总比把别人的话拼到你脸上好。
  */
 function keyOf(ctx) {
-  const turnId = String(ctx?.turnId ?? '');
-  if (turnId) return turnId;
-  const t = ctx?.target;
-  const targetId = String((t && (t.targetId || t.peerId)) || '');
-  return targetId ? `peer:${targetId}` : '';
+  return String(ctx?.turnId ?? '');
 }
 
 /** 清掉过期的暂存（回合异常中断没走到 turnEnd 时兜底） */
