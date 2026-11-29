@@ -502,7 +502,13 @@ export function makeOutboundCtx(initialText, opts = {}, state = { text: initialT
         target: t,
         turnId: String(opts.turnId ?? ''),
         chunkIndex: Number(opts.chunkIndex ?? 0),
-        isLastChunk: opts.isLastChunk !== false,
+        // ★ 2026-11-29（子代理审查 🟡-5）：默认值改成 false。
+        //   原来是 `!== false` ⇒ 不传就算 true ⇒ **每个中间块都自称"最后一块"**，
+        //   想"只在最后一块动手"的扩展会被反向误导（比不给更糟）。
+        //   真正的"最后一块"由 `phase === 'turnEnd'` 表达；turnEnd 那条路径已显式传 true。
+        isLastChunk: opts.isLastChunk === true,
+        // ★ 只读 getter：扩展在 `await next()` 之后读它，可知下游有没有把这条杀掉
+        get killed() { return state.killed; },
         phase: opts.phase === 'turnEnd' ? 'turnEnd' : 'send',
         sender: opts.sender ?? null,
         dataRoot: String(opts.dataRoot ?? ''),

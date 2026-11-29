@@ -471,8 +471,14 @@ class OutboundRouter {
         //
         //   为什么不让扩展自己用 `ctx.send()`：那是降级通道，不分块、不认 `[MEDIA:]`，
         //   长文会被 QQ 拒、图片会把路径当文字发出去。
+        // ★ 2026-11-29（子代理审查 🔴-1）：**`send()` 对带媒体的块有静默豁免**
+        //   （web 静默只挡纯文本，图片/文件/语音照发）。turnEnd 提交原来没有这条豁免，
+        //   于是「web 静默回合 + 正文带 [MEDIA:]」时：send() 放行 → 扩展收走 →
+        //   turnEnd 因 webSilent 不发 ⇒ **那张图永久丢失**（实测 sendMedia 从 1 次变 0 次）。
+        const _commitText = result && typeof result.text === 'string' ? result.text : '';
+        const _commitHasMedia = _commitText ? containsMedia(normalizeMediaMarkers(_commitText)) : false;
         if (
-          !webSilent
+          (!webSilent || _commitHasMedia)   // 媒体豁免，与 send() 对齐
           && result && !result.killed
           && typeof result.text === 'string'
           && result.text.trim()
@@ -495,6 +501,10 @@ class OutboundRouter {
             { source: 'assistant/message', enabled: false },
           );
           this.logger.info(`im-qqbot: [turn-end] 扩展在回合结束时改写了正文（${result.text.length} 字），已按正常管道发出`);
+        } else if (result && result.killed) {
+          // ★ 2026-11-29（子代理审查 🔴-2）：扩展在 turnEnd 提交了内容、但被**下游扩展**
+          //   杀掉了。这时那边可能已经把暂存删了 ⇒ 整回合一个字都不出。至少留痕，不静默。
+          this.logger.warn(`im-qqbot: [turn-end] 扩展提交的正文被下游扩展消灭（reason=${result.reason}），本回合可能没有任何输出`);
         }
       } catch (err) {
         this.logger.warn(

@@ -55,7 +55,7 @@ export const qqbotSettingsPage = {
       key: 'separator',
       type: 'select',
       label: '块之间怎么拼',
-      default: '原样拼接',
+      default: '空一行',
       options: ['原样拼接', '空一行', '分隔线'],
       hint: '原样拼接=直接连起来（模型输出本来就有分段）；空一行=块之间加 \\n\\n；分隔线=加一条 ---。',
     },
@@ -89,7 +89,7 @@ const pending = new Map();
 function readSettings(ctx) {
   const fallback = {
     enabled: false,
-    separator: '原样拼接',
+    separator: '空一行',
     keepAliveMs: 180000,
     debug: false,
   };
@@ -165,19 +165,35 @@ export default async function onOutbound(ctx, next) {
   // ── 回合结束：把攒的拼起来，交给内核按正常正文管道发出 ──
   if (ctx.phase === 'turnEnd') {
     const rec = pending.get(key);
-    pending.delete(key);
     if (!rec || rec.parts.length === 0) {
       log(`turnEnd 时没有暂存内容（key=${key}）`);
-      return next(); // 没攒到东西 ⇒ 保持内核原行为（它会拿 ctx.text 作罢）
+      return next(); // 没攒到东西 ⇒ 保持内核原行为
     }
     const full = joinParts(rec.parts, cfg.separator).trim();
-    if (!full) return next();
+    if (!full) {
+      pending.delete(key);
+      return next();
+    }
     // ★ 这一步依赖插件 1.13.39+：内核会消费 turnEnd 的返回值，走 sendRichOutbound
     //   （分块 / [MEDIA:] / 引用短号 / passive 配额都在那条管道里）。
     ctx.rewrite(full);
     log(`turnEnd 合并 ${rec.parts.length} 块 → ${full.length} 字`);
-    return next();
-  }
+
+    // ★★ 2026-11-29（子代理审查 🔴-2）：**先别删缓存，等 next() 跑完再决**。
+    //   下游扩展可能在这条上调 annihilate（典型：`anti-similar-style` 那种「太像上一条就撤掉」的查重）。
+    //   要是我们提前把缓存删了，内容就**两头落空**：中间块被我们自己 annihilate 过、
+    //   合并后的这条又被下游杀掉 ⇒ **整回合一个字都不出**，而且旧版这里不报错、不告警。
+    await next();
+    if (ctx.killed) {
+      pending.set(key, rec); // 放回去：下一回合还能用，或交给超时清理
+      try {
+        ctx.note(`[turn-once] 合并后的正文被下游扩展消灭（reason=${ctx.reason || '?'}），已把 ${rec.parts.length} 块暂存放回`);
+      } catch { /* note 永不抛 */ }
+    } else {
+      pending.delete(key);
+    }
+    return;
+}
 
   // ── 普通块：攒起来，不发 ──
   // 只处理正文；工具结果、回合报错、媒体都不要拦（它们不是"模型续写的废话"，
@@ -187,6 +203,16 @@ export default async function onOutbound(ctx, next) {
 
   const text = String(ctx.text ?? '');
   if (!text.trim()) return next(); // 空块直接放行（内核本来也会跳）
+
+  // ★★ 2026-11-29（子代理审查 🔴-1）：**带媒体标记的块绝对不要拦**。
+  //   `send()` 对媒体有静默豁免（web 静默只挡纯文本，图片照发），所以这种块会进到扩展链来；
+  //   我们把它收走 → turnEnd 合并时它混在正文里 → 一旦那条路被静默/被杀，**图就永久丢失**。
+  //   ⚠️ 不能靠 `ctx.kind` 判断：内核没传 `kind`，它恒为 'text'，所以这里自己看标记。
+  //   宁可少拦一块，也不能吞掉用户的图。
+  if (/\[MEDIA:|\[图片:|!\[/.test(text)) {
+    log(`跳过含媒体的块（${text.length} 字），不拦`);
+    return next();
+  }
 
   const rec = pending.get(key) ?? { parts: [], at: Date.now() };
   rec.parts.push(text);

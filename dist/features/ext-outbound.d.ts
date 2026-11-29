@@ -32,6 +32,14 @@ export interface OutboundCtx {
     chunkIndex: number;
     /** **是否本回合最后一个正文块** —— 示范（按正文配表情包）就看它，避免每块都配一张 */
     isLastChunk: boolean;
+    /**
+     * ★ 2026-11-29：**本条出站是否已被消灭**（只读）。
+     *
+     * 在 `await next()` **之后**读它，就能知道"下游扩展有没有把这条杀掉"。
+     * 典型场景：一个扩展先 `rewrite()` 了新内容、又把原内容从自己的缓存里删了，
+     * 结果被下游 `annihilate` ⇒ 内容两头落空；有了它就能把缓存放回去。
+     */
+    readonly killed: boolean;
     /** 当前发送器（发媒体/文本用） */
     sender: unknown;
     /** 数据根 */

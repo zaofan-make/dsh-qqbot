@@ -98,6 +98,14 @@ export interface OutboundCtx {
   chunkIndex: number;
   /** **是否本回合最后一个正文块** —— 示范（按正文配表情包）就看它，避免每块都配一张 */
   isLastChunk: boolean;
+  /**
+   * ★ 2026-11-29：**本条出站是否已被消灭**（只读）。
+   *
+   * 在 `await next()` **之后**读它，就能知道"下游扩展有没有把这条杀掉"。
+   * 典型场景：一个扩展先 `rewrite()` 了新内容、又把原内容从自己的缓存里删了，
+   * 结果被下游 `annihilate` ⇒ 内容两头落空；有了它就能把缓存放回去。
+   */
+  readonly killed: boolean;
   /** 当前发送器（发媒体/文本用） */
   sender: unknown;
   /** 数据根 */
@@ -761,7 +769,13 @@ export function makeOutboundCtx(
     target: t,
     turnId: String(opts.turnId ?? ''),
     chunkIndex: Number(opts.chunkIndex ?? 0),
-    isLastChunk: opts.isLastChunk !== false,
+    // ★ 2026-11-29（子代理审查 🟡-5）：默认值改成 false。
+    //   原来是 `!== false` ⇒ 不传就算 true ⇒ **每个中间块都自称"最后一块"**，
+    //   想"只在最后一块动手"的扩展会被反向误导（比不给更糟）。
+    //   真正的"最后一块"由 `phase === 'turnEnd'` 表达；turnEnd 那条路径已显式传 true。
+    isLastChunk: opts.isLastChunk === true,
+    // ★ 只读 getter：扩展在 `await next()` 之后读它，可知下游有没有把这条杀掉
+    get killed() { return state.killed; },
     phase: opts.phase === 'turnEnd' ? 'turnEnd' : 'send',
     sender: opts.sender ?? null,
     dataRoot: String(opts.dataRoot ?? ''),
