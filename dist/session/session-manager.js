@@ -1209,18 +1209,24 @@ export class SessionManager {
                 // ★ 2026-11-08 修：这里原来只看 provider/model —— 同模型只改**思考强度**时直接 return，
                 //   强度根本没写进宿主 ⇒ 下一轮 adoptHostModel 又按宿主的旧强度把偏好改回去（主人实测：切 high 又变回 low）。
                 // ★ 2026-11-28（紧急修）：缺档时**沿用宿主当前的**，不硬补 —— 补一个不支持的档 = 整轮跑不起来。
-                const effectiveEffort = route.effort ?? cur?.reasoningEffort;
-                const sameEffort = (cur?.reasoningEffort ?? '') === (effectiveEffort ?? '');
+                // ★ 2026-11-29（CodeRabbit Minor）：但"**明确清空**"必须能真的清掉宿主的旧档位。
+                //   原来 `effectiveEffort = route.effort ?? cur?.reasoningEffort` 会把宿主当前值捞回来，
+                //   再叠上 `select` 的"相同即 no-op" ⇒ 宿主里存着个不支持的档位就永久清不掉。
+                //   现在按三种情形分开：
+                //     · 带了档         ⇒ 用它；
+                //     · effortCleared  ⇒ **delete**（属于"清洗掉了"，不是"没指定"）；
+                //     · 两者都没有     ⇒ 沿用 cur（未指定档位的普通切模型，别把用户设的档位洗掉）。
+                const next = { ...(cur ?? {}), provider: route.provider, model: route.model };
+                if (route.effort)
+                    next.reasoningEffort = route.effort;
+                else if (route.effortCleared)
+                    delete next.reasoningEffort;
+                else if (cur?.reasoningEffort)
+                    next.reasoningEffort = cur.reasoningEffort;
+                const sameEffort = (cur?.reasoningEffort ?? '') === (String(next.reasoningEffort ?? ''));
                 if (cur?.provider === route.provider && cur?.model === route.model && sameEffort)
                     return;
-                // 保留宿主可能存在的其它字段（reasoningEffort 等），只换 provider/model
-                // 2026-11-08：模型路由里带思考强度就一起写进去（宿主 ModelSelection 支持 reasoningEffort）
-                m.select({
-                    ...(cur ?? {}),
-                    provider: route.provider,
-                    model: route.model,
-                    ...(effectiveEffort ? { reasoningEffort: effectiveEffort } : {}),
-                });
+                m.select(next);
                 this.logger.info(`getOrCreate: ${label} 模型覆盖(agent.model.select) ${cur?.provider ?? '?'}/${cur?.model ?? '?'} -> ${route.provider}/${route.model}`);
                 return;
             }

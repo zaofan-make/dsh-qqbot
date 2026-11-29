@@ -282,13 +282,14 @@ export class ModelResolver {
             // ① 还不知道 / 已过期：拉一次（去重），本回合先不传。
             //    过期但旧值还在时**不沿用** —— 宿主可能刚改过能力声明（CodeRabbit 2026-11-29），
             //    沿用旧值就可能又把它不认的档位塞回去。
+            //    `effortCleared` 让 `applyModelRoute` 知道这是"明确清空"，不是"没指定"。
             void this.loadEffortCaps(route.provider, route.model);
-            return route.effort ? { ...route, effort: undefined } : route;
+            return route.effort ? { ...route, effort: undefined, effortCleared: true } : route;
         }
         const caps = rec.levels;
         if (caps.length === 0) {
             // 该模型不支持思考（或拿不到能力信息）⇒ 任何档位都不传
-            return route.effort ? { ...route, effort: undefined } : route;
+            return route.effort ? { ...route, effort: undefined, effortCleared: true } : route;
         }
         if (!route.effort) {
             // ② 缺档：挑一个它支持的。**优先 medium，其次 low**（low 比 high 便宜，
@@ -297,8 +298,8 @@ export class ModelResolver {
                 ?? caps.find((x) => x !== 'off');
             return picked ? { ...route, effort: picked } : route;
         }
-        // ③ 已存档位：不支持就丢掉
-        return caps.includes(route.effort) ? route : { ...route, effort: undefined };
+        // ③ 已存档位：不支持就丢掉（**并且要让宿主也丢掉**）
+        return caps.includes(route.effort) ? route : { ...route, effort: undefined, effortCleared: true };
     }
     /** 思考档位缓存的存活时间 —— 过期后重拉（宿主能力声明可能在运行期变，CodeRabbit 2026-11-29）。 */
     static CAPS_TTL_MS = 5 * 60_000;

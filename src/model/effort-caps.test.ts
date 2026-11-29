@@ -127,36 +127,36 @@ describe('能力缓存 — 去重与 TTL', () => {
     expect(calls.n).toBe(2);
   });
 
-  it('★ 早退路径不能污染去重表：连续两次都该真的去拉（capsInflight 泄漏回归）', async () => {
-    // 这是 CodeRabbit 2026-11-29 抓的那个洞：`.finally{delete}` 写在 async IIFE 内部时，
-    // 早退分支会在 `set` 之前执行 delete ⇒ 留下一个早已 resolve 的 promise 永久占位
-    // ⇒ 之后每次都在 `inflight` 上早退，**永远不再拉**（TTL 形同虚设）。
-    // 判据：连续两次拿到的都必须是"新拉到的东西"。
-    let n = 0;
-    const llm = {
-      resolveModelInfo: async () => {
-        n += 1;
-        // 第一次说支持 low，第二次说支持 high —— 若缓存被永久占位，第二次读到的还是 low
-        return n === 1 ? supports('off', 'low') : supports('off', 'high');
-      },
-    };
-    const ctx = { get: (k: string) => (k === 'llm' ? llm : undefined) };
+  it('★ 早退路径不能污染去重表：首次没方法 → 过期 → 补上方法后必须能重查（capsInflight 泄漏回归）', async () => {
+    // 这是 CodeRabbit 两次都盯着的那个洞，判据要**真的走进早退分支**才有意义：
+    //   `.finally{delete}` 若写在 async IIFE 内部，而 body 在第一个 `await` 之前就返回
+    //   （宿主没有 resolveModelInfo 那条早退），delete 会先于 set 执行 ⇒ 留下一个早已 resolve 的
+    //   promise 永久占着去重表 ⇒ 之后每次都在 inflight 上早退，**永远不再拉**（TTL 形同虚设）。
+    //
+    // ⚠️ 所以这里**一开始不提供** `resolveModelInfo`（否则一定会 await，走不到那条分支），
+    //    等确认去重表是干净的之后，再补上方法并强制过期，验证"真的重查了"。
+    const svc: { resolveModelInfo?: (p: string, m: string) => Promise<unknown> } = {};
+    const ctx = { get: (k: string) => (k === 'llm' ? svc : undefined) };
     const r = new ModelResolver(ctx as never, {} as never, undefined);
+    const anyR = r as unknown as {
+      modelCaps: Map<string, { levels: string[]; at: number }>;
+      capsInflight: Map<string, Promise<void>>;
+    };
 
+    // ① 第一次：没有这个方法 ⇒ 走早退分支
     const first = await r.sanitizeRouteAsync({ provider: 'p', model: 'm' });
-    expect(first.effort).toBe('low');
+    expect(first.effort).toBeUndefined();
+    // ★ 关键断言：早退也必须把去重表清干净（泄漏时这里会残留一条）
+    expect(anyR.capsInflight.size).toBe(0);
+    expect(anyR.modelCaps.get('p/m')?.levels).toEqual([]);
 
-    // 手动让缓存过期（TTL 5 分钟），模拟"过一会儿配置被改过"
-    const anyR = r as unknown as { modelCaps: Map<string, { levels: string[]; at: number }> };
-    const rec = anyR.modelCaps.get('p/m');
-    expect(rec).toBeDefined();
-    rec!.at = 0;                       // 强制过期
-    // 同时确认去重表是干净的（泄漏时这里会残留一条）
-    const inflight = (r as unknown as { capsInflight: Map<string, Promise<void>> }).capsInflight;
-    expect(inflight.size).toBe(0);
+    // ② 强制过期（模拟 TTL 到期 / 宿主配置恢复）
+    anyR.modelCaps.get('p/m')!.at = 0;
 
+    // ③ 补上方法：必须能真的重新查、拿到档位
+    svc.resolveModelInfo = async () => supports('off', 'high');
     const second = await r.sanitizeRouteAsync({ provider: 'p', model: 'm' });
-    expect(n).toBe(2);                 // 真的重拉了
-    expect(second.effort).toBe('high'); // 拿到了新能力
+    expect(second.effort).toBe('high');
+    expect(anyR.capsInflight.size).toBe(0);
   });
 });

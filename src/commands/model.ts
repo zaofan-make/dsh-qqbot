@@ -66,19 +66,28 @@ export function modelCommand({ manager, config }: CommandDeps): SlashCommand {
         return { kind: 'noop' as const };
       }
 
+      // ★ 2026-11-29（CodeRabbit Major）：**先拆出思考档位，再校验模型**。
+      //   原来直接把整串按 '/' 切，于是 `/bot-model opencode/xxx medium` 会得到
+      //   `model = "xxx medium"`（带空格）⇒ 校验必然对不上 ⇒ 明明有这个模型却报"没有这个模型"。
+      //   而档位解析原来写在校验**之后**，等于这条路从来没走通过。
+      const parts3 = args.trim().split(/\s+/);
+      const explicitEffort = parts3.length >= 2 ? parts3[parts3.length - 1] : '';
+      const hasEffort = !!explicitEffort && explicitEffort.indexOf('/') < 0;
+      const routeArg = hasEffort ? parts3.slice(0, -1).join(' ') : args.trim();
+
       // 解析 provider/model 格式
       let provider: string;
       let model: string;
 
-      if (args.includes('/')) {
-        const parts = args.split('/');
+      if (routeArg.includes('/')) {
+        const parts = routeArg.split('/');
         provider = parts[0] ?? '';
         model = parts.slice(1).join('/');
       } else {
         // 仅指定 model 名，provider 从当前路由继承
         const current = manager.getEffectiveModel(scope, peerId);
         provider = current?.provider ?? 'deepseek-official';
-        model = args;
+        model = routeArg;
       }
 
       if (!provider || !model) {
@@ -105,10 +114,8 @@ export function modelCommand({ manager, config }: CommandDeps): SlashCommand {
         return `⚠️ 没有这个模型: ${provider}/${model}${tip}\n${cardMsg || '可用 /bot-model 不带参数查看全部可选模型'}`;
       }
 
-        // 第三段参数 = 思考强度（可选）：/bot-model provider/model low
-        const parts3 = args.trim().split(/\s+/);
-        const explicitEffort = parts3.length >= 2 ? parts3[parts3.length - 1] : '';
-        if (explicitEffort && explicitEffort.indexOf('/') < 0) {
+        // 思考强度已在上面（校验模型之前）拆出来了，直接用 `hasEffort` / `explicitEffort`
+        if (hasEffort) {
           // ★ 2026-11-29：回执必须**如实** —— setModelOverride 会按宿主真实能力清洗档位，
           //   原来这里无条件回 "思考强度: xxx / 已生效"，可那句档位可能已经被丢掉了
           //   （模型不支持），用户按假回执去排查只会更困惑。
