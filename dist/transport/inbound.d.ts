@@ -1,3 +1,4 @@
+import { type WakeOrigin } from '../features/ext-inbound.js';
 import type { SessionManager } from '../session/index.js';
 import type { ImQQBotConfig } from '../config.js';
 import type { Logger } from '../types.js';
@@ -43,6 +44,23 @@ export interface ResolvedQuote {
  * @returns 要注入的时间行（形如 `[2026-10-01 周四 20:47]`），本次不需注入时返回 null
  */
 export declare function groupTimeHead(cache: Map<string, string>, scope: string, peerId: string, now?: Date): string | null;
+/**
+ * 这次唤醒是**谁发起的**（`WakeContext.origin` 的来源）。
+ *
+ * 判据（2026-11-30，审查 A4 抓出的真 bug：不加这个，定时任务会按路人的聊天被降权）：
+ *   · `features/scheduler.ts` 伪造入站时带 `qqInboundForceWakeReason: 'scheduled-task'` ⇒ `scheduled`；
+ *   · 插件自己合成的消息**没有真实 message_id**（scheduler / `debounce.injectSynthetic` 都是 `''`）⇒ `synthetic`；
+ *   · 其余 = 真人 QQ 消息 ⇒ `message`。
+ *
+ * 为什么先认 reason 再认 message_id：`scheduled` 也满足"没有 message_id"，
+ * 顺序反过来就永远判不出定时任务。
+ *
+ * ★ 导出**只为测试**（2026-11-30 审查 B3：这个判据 0 覆盖，判错了没人知道）。
+ *   不属于对外 API，别在别处 import 它。
+ */
+export declare function wakeOriginOf(msg: {
+    messageId?: string;
+}, mwState: Record<string, unknown> | undefined): WakeOrigin;
 /**
  * 处理 QQ 入站消息（已经过 SDK 中间件链）
  */

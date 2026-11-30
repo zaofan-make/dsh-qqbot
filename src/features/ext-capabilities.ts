@@ -38,7 +38,7 @@
  * `clickCount` / `reloadSelf` 等**卡片专属**成员，给工具/命令用只会让作者困惑。
  * 这里只做「三套共有」的那一层，实现上仍是同一批底层原语（sender / session / token）。
  */
-import { getPrevSegment, type SegmentSnapshot } from './segment-ledger.js';
+import { getPrevSegment, peekPendingSegment, type SegmentItem, type SegmentSnapshot } from './segment-ledger.js';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { registerExtToolCard } from './ext-tool-cards.js';
 import { dirname, join } from 'node:path';
@@ -240,6 +240,30 @@ export interface ExtInboundCaps {
   /** 禁言：成功返回名单条目（{id,until,reason,by}；until=0 表示永久），失败返回 false（原因见审计） */
   muteUser(opts?: { id?: string; minutes?: number; reason?: string; by?: string }): unknown;
   unmuteUser(opts?: { id?: string }): boolean;
+  /**
+   * **切当前会话的权限档**（2026-11-30 新增；与 `/perm` 命令同款底层）。
+   *
+   * 用途：扩展在**唤醒前那一刻**按"谁在说话"决定这一回合的权限 —— 主人在场就给全权，
+   * 只有陌生人在场就收窄成只读。这就是"AI 自己决定这次该有多少权限"的入口。
+   *
+   * 档名（宿主的 `dsh-permission-presets` 提供，没装配就拿不到）：
+   *   · `read-only`（只读）
+   *   · `workspace-write`（工作区写）
+   *   · `danger-full-access`（全权 / 不审批）
+   *
+   * ⚠️ 三条纪律：
+   *   ① **只影响本会话**（scope+peerId 由挂载点绑定，扩展拿不到别人的会话坐标）；
+   *   ② 切换**即时生效**，但**仅对下一次唤醒有效语义** —— 已经在跑的回合不会中途变权限；
+   *   ③ 失败返回 `{ ok:false, msg }`（人话），**扩展应当"失败就放行"**，别因为切不动就把消息丢了。
+   *
+   * @example
+   * ```js
+   * const seg = ctx.prevSegment?.();
+   * if (seg?.hasOwner) await ctx.switchPermissionPreset('danger-full-access');
+   * else await ctx.switchPermissionPreset('read-only');
+   * ```
+   */
+  switchPermissionPreset(preset: string): Promise<{ ok: boolean; msg: string }>;
   /** 查禁言：null = 没被禁言；否则返回名单条目（过期项惰性清理） */
   isMuted(id?: string): unknown;
   mutedUsers(): unknown[];
@@ -316,6 +340,27 @@ export interface ExtCapabilities {
    * ```
    */
   prevSegment(): SegmentSnapshot | undefined;
+
+  /**
+   * **当前正在累积、还没唤醒的那段**（2026-11-30 新增）。
+   *
+   * 和 `prevSegment()` 的区别只有一个，但很关键：
+   *   · `prevSegment()` = **上一次**唤醒时定格的那段（已经清空、之后不变）；
+   *   · `pendingSegment()` = **现在这一刻**已经进来、但还没唤醒的那段（会被下一条继续长大）。
+   *
+   * 为什么需要它：入站扩展跑在"**唤醒之前**"。这时你想判"这一回合要给多大权限、
+   * 该不该接话"，看的是**马上要唤醒的这段**，而它还没定格 —— 用 `prevSegment()`
+   * 会拿到上一回合的段，**永远滞后一拍**。
+   *
+   * ⚠️ 两点时序事实（别踩）：
+   *   ① 早挂点 `onInbound` 里，**当前这条已经记进段里了**（`noteSegmentItem` 在
+   *      第 3.93 步、早于 3.95 的早挂点）；
+   *   ② 段是"上次唤醒以来"累积的，**debounce 攒的一批全在里面** —— 所以它天然就是
+   *      主人说的"上段消息"，不需要自己再拼。
+   *
+   * 返回 `undefined` = 这段时间没有任何消息（或拿不到会话坐标）。`items` 是**副本**。
+   */
+  pendingSegment(): { items: SegmentItem[]; ownerCount: number; total: number } | undefined;
 
   at(id: string): string;
   text(s: string): Promise<boolean>;
@@ -550,6 +595,24 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
         return snap;
       } catch (err) {
         noteDeliver('prevSegment', false, err);
+        return undefined;
+      }
+    },
+    // ★ 2026-11-30：**正在累积、还没唤醒**的那段。
+    //   和 prevSegment 的差别只有一个但很关键：prevSegment 是"上一次唤醒定格的"，滞后一拍；
+    //   这个才是"马上要唤醒的这段"—— 入站扩展判"这一回合给多大权限/该不该接话"要靠它。
+    pendingSegment: () => {
+      try {
+        const sc = String(deps.scope ?? '');
+        const pid = String(deps.peerId ?? '');
+        if (!sc || !pid) {
+          noteDeliver('pendingSegment', false, new Error(`缺少会话坐标 scope=${sc || '(空)'} peerId=${pid || '(空)'}`));
+          return undefined;
+        }
+        // 还没消息 = 预期情况（本会话这一段刚被唤醒清空过），保持静默
+        return peekPendingSegment(`${sc}:${pid}`);
+      } catch (err) {
+        noteDeliver('pendingSegment', false, err);
         return undefined;
       }
     },

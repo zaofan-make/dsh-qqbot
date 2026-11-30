@@ -1383,6 +1383,18 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             catch (err) {
                 logger.warn?.(`[ext-inbound] 清理入站扩展异常(已忽略): ${err instanceof Error ? err.message : String(err)}`);
             }
+            // ★ 2026-11-30：**按 appId 摘掉唤醒前运行器**（审查 B4/B6）。
+            //   ⚠️ 独立 try：上面那段抛错也必须执行到这里（不摘的话闭包会一直持着旧 inboundExts + 旧 logger）。
+            //   `disposeInboundExtensions` 按 dataRoot 分桶，拿不到 appId；运行器按 appId 分桶，所以由这里补。
+            //   ⚠️ 已知边界：同一个 appId 起两个实例时，卸载其中一个会把另一个的 onWake 一起摘掉
+            //      （appId 相同就分不开）；真要同号多开，重启另一个实例即可恢复。
+            try {
+                const inbound = await import('../features/ext-inbound.js');
+                inbound.clearInboundWakeRunner(config.appId);
+            }
+            catch (err) {
+                logger.warn?.(`[ext-inbound] 摘除 onWake 运行器异常(已忽略): ${err instanceof Error ? err.message : String(err)}`);
+            }
             await manager.disposeAll();
             bot.stop();
         };

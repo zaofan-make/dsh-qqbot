@@ -384,6 +384,24 @@ const seg = env.prevSegment?.();   // 没有快照时 undefined
 
 > ⚠️ 用它做判据时**按上一节的原则**：在 `run()` 里判、返回拒绝，别拿去当 `enabled`。
 
+### `env.pendingSegment()` —— 正在累积、**还没唤醒**的那段（2026-11-30 新增）
+
+和 `prevSegment()` 只差一个词，但差别很关键：
+
+| | `prevSegment()` | `pendingSegment()` |
+|---|---|---|
+| 是哪一段 | **上一次**唤醒时定格的那段（已清空、之后不变） | **现在这一刻**已进来、还没唤醒的那段（还会继续长） |
+| 用在 | 回看"上一回合发生了什么" | 判断"**马上要唤醒的这一回合**该怎么对待" |
+| 返回 | `SegmentSnapshot`（`undefined` = 还没唤醒过） | `{ items, ownerCount, total }`（`undefined` = 这段时间没消息） |
+
+**为什么需要它**：入站扩展跑在"**唤醒之前**"。想按"这段里谁在说话"决定这一回合的策略
+（比如权限档、要不要接话），看的是**马上要唤醒的这段**，而它此刻还没定格 ——
+用 `prevSegment()` 会拿到上一回合的段，**永远滞后一拍**。
+（`onWake` 里不用自己查：`wake.segment` 就是刚定格的这段。）
+
+两条时序事实：① 早挂点 `onInbound` 里**当前这条已经记进段里了**；② debounce 攒的一批
+**全在里面**，所以它天然就是"上段消息"，不用自己再拼。
+
 ### 多实例：`env.api` 会串台，发消息优先 `env.card`（2026-11-17 实测）
 
 **症状**：卡片发不出去，报 `11255「请求的资源不存在(用户/群已注销)」`，但 group openid 明明是对的。
@@ -600,18 +618,65 @@ await env.agent.inject(myMessage);   // 或 caps.appendWake / 宿主 API
 
 ## 3. 入站操控：`caps.inbound`（只有入站扩展有）
 
-入站扩展的两个挂点，**链上位置决定你能做什么** —— 这是最重要的一张表：
+入站扩展的**三个**挂点，**链上位置决定你能做什么** —— 这是最重要的一张表：
 
-| | 早（`onInbound`） | 晚（`onDecide` / `export default`） |
-|---|---|---|
-| 链上位置 | 引用解析**之后**、**记群历史之前** | @门控**之后** |
-| 读得到 | `ctx.message` / `ctx.state.quote` / `ctx.platform.mentioned` | 以上全部 **+ `ctx.state.mention`**（门控判定结果） |
-| `annihilate` 消灭 | ✅ 真消灭（不进历史/不进上下文/不占冷却） | ❌ 会被拒绝 + 告警（历史已记） |
-| `rewrite` 改写 | ✅ **连群历史一起改** | ⚠️ 只改后续上下文，历史已是原文 |
-| `forceWake` 强制入站 | ✅ | ✅ |
-| `decide` 覆盖 @ 判定 | ❌（判定还没写出来） | ✅ |
-| `silentInto` 静默进上下文 | ✅ | ✅ |
-| 禁言 / kv | ✅ | ✅ |
+| | 早（`onInbound`） | 晚（`onDecide` / `export default`） | 唤醒前（`onWake`） |
+|---|---|---|---|
+| 链上位置 | 引用解析**之后**、**记群历史之前** | @门控**之后** | **这段已定格**、`followup()` 之前 |
+| 触发时机 | 每条消息进站 | 每条消息进站 | **只在这一条真会叫醒她时**（一次） |
+| 读得到 | `ctx.message` / `ctx.state.quote` / `ctx.platform.mentioned` | 以上全部 **+ `ctx.state.mention`**（门控判定结果） | **这一段**的完整判据：`wake.segment` / `wake.isOwner` / `wake.owners` |
+| `annihilate` 消灭 | ✅ 真消灭（不进历史/不进上下文/不占冷却） | ❌ 会被拒绝 + 告警（历史已记） | —（没有这个动作） |
+| `rewrite` 改写 | ✅ **连群历史一起改** | ⚠️ 只改后续上下文，历史已是原文 | — |
+| `forceWake` 强制入站 | ✅ | ✅ | — |
+| `decide` 覆盖 @ 判定 | ❌（判定还没写出来） | ✅ | — |
+| `silentInto` 静默进上下文 | ✅ | ✅ | — |
+| 切权限档 `switchPermissionPreset` | ✅ | ✅ | ✅（坐标已绑定） |
+| 禁言 / kv | ✅ | ✅ | 只有 logger |
+
+**为什么需要第三个挂点**：前两个都站在「**这条会不会唤醒她**」这个终局**之前** ——
+门控、debounce、60s 冷却、价值评分、nothink 都还没跑完。想按"这一段里谁在说话"决定
+**这一回合给多大权限**，只有 `onWake` 站在那一刻（`captureSegment()` 之后、`agent.followup()` 之前）。
+
+⚠️ **它是"QQ 入站唤醒链"上的那一刻，不是"所有唤醒"的那一刻**（2026-11-30 审查 B10 指出，别过度理解）：
+插件里还有几条**不经过 `handleInbound`** 的 `agent.followup` —— `caps.wakeTo`、`group-hub` 的
+群发唤醒、`qq-user-questions` 的问答回灌、`session-manager` 的定时/被动唤醒。
+这些路径**不会**触发 `onWake`。将来若要让它们也支持，得各自接一次。
+
+```js
+// {数据根}/.qqbot-extensions/inbound/my-wake.mjs
+export async function onWake(wake) {
+  // ⚠️ 先看来源：只有 'message' 的段才是"本回合现场"
+  if (wake.origin !== 'message') return;
+  const seg = wake.segment;                       // ★ 这一段（已定格，含触发唤醒那条）
+  if (seg.items.some((it) => wake.owners.includes(it.s))) {
+    await wake.switchPermissionPreset('danger-full-access');
+  } else {
+    await wake.switchPermissionPreset('read-only');
+  }
+}
+```
+
+`wake` 上有：`segment`（`items[] / hasOwner / ownerCount / total / wokeBy / wokeByOwner`）、
+**`origin`（`'message' | 'scheduled' | 'synthetic'`）**、`scope` / `peerId` / `messageId` /
+`senderId` / `isOwner` / `owners` / `path` / `dataRoot` /
+`currentPermissionPreset()` / `switchPermissionPreset(name)` / `logger`。
+
+**`origin` 为什么必须有**（2026-11-30 审查 A4/A5 抓到的真 bug）：`captureSegment()` 定格的是
+**当前 pending 段**，而定时任务（`features/scheduler.ts`）和插件合成消息（`debounce.injectSynthetic`）
+**也走 `handleInbound`** —— 那一段里可能全是**从来没叫醒过她的群友闲聊**。
+不看来源就当判据，定时任务会被按路人的话降权（要写文件时直接失败）。
+判据顺序：`qqInboundForceWakeReason === 'scheduled-task'` → `scheduled`；
+**没有真实 `message_id`** → `synthetic`；其余 → `message`。
+
+⚠️ 三条纪律（插件侧已强制）：**整批共享 1.5 秒预算**（超时跳过，绝不拖慢回合）、
+**异常只告警**（不影响唤醒）、**回合中插话不触发**（那走 `agent.inject`，不是新回合）。
+超时之后那个扩展**仍在后台跑**，所以给它的是**"过期即拒"**的 `switchPermissionPreset`
+—— 不许它在回合已经开始之后才把权限切下来（那切的是下一回合的合同）。
+
+⚠️ **传进来的 `wake` 是 `Object.freeze` 过的**（同一个 wake 会传给多个扩展，防互相改）：
+给它赋值（`wake.peerId = …`）在 ESM 严格模式下会抛 `TypeError: Cannot add property …, object is not extensible`
+⇒ **你的 onWake 直接失败**。要带状态就用自己的局部变量，别改 wake。
+完整的可调示例见 `examples/ext-inbound/wake-permission.mjs`（自带防抖/已是这档不重切）。
 
 动作清单：
 
@@ -622,6 +687,9 @@ ctx.caps.inbound.forceWake({reason})       // 跳过 @门控 / 价值评分 / �
                                            //   ⚠️ 只是"必进"，不代表她一定会说话
 ctx.caps.inbound.decide({mention:'ignore'|'force', reason})   // 覆盖 @ 判定
 ctx.caps.inbound.silentInto(text?)         // 内容进 AI 上下文、不唤醒（走宿主 agent.inject）
+ctx.caps.inbound.switchPermissionPreset(name)  // ★ 2026-11-30 切本会话权限档（与 /perm 同底层）
+                                           //   档名：read-only / workspace-write / danger-full-access
+                                           //   失败返回 {ok:false,msg}，**不抛**；坐标由插件绑定
 ctx.caps.inbound.muteUser/unmuteUser/isMuted/mutedUsers       // 用户维禁言（带期限、持久化）
 ctx.caps.inbound.message.{text,sender,senderName,scope,groupId,isOwner,mentions,quoted,platform}
 ctx.caps.inbound.kv.get/set                // 该扩展自己的持久化

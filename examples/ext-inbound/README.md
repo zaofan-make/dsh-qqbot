@@ -2,13 +2,13 @@
 
 > 这一套扩展能**影响每一条入站消息的命运**：让它别进来、把它的文本换掉、让它一定要叫醒她、或者反过来"这条不算 @ 她"。
 > v1.9.0+。
-> **这一套里"会自动铺到你目录"的只有 `no-wake-on-child-quote.mjs` 一个**（插件首次启动铺一份，只补不存在、绝不覆盖你改过的）。
+> **这一套里"会自动铺到你目录"的只有两个**：`no-wake-on-child-quote.mjs` 和 `wake-permission.mjs`（插件首次启动铺一份，只补不存在、绝不覆盖你改过的）。
 > 其余示例（尤其 `class-advisor.mjs` —— 它会**真删消息、真封人**）**不自动铺**，想看想用自己拷过去。
 > 理由：示例是给人**看和抄**的，不该在你没读过它之前就自己跑起来。
 
 ---
 
-## 一、两个挂点：链上位置决定你能做什么
+## 一、三个挂点：链上位置决定你能做什么
 
 ```
 … → messageFilter → accessPolicy → quoteRef
@@ -16,17 +16,21 @@
    → 引用图预取 → 群历史缓冲（store）→ 表情包/台账
    → mentionGate（@ 门控）
    → ★② 晚挂点 onDecide / export default ★
-   → contentSanitizer → debounce（延迟聚合）→ 命令 → 群冷却 → 并发合并 → envelope → AI
+   → contentSanitizer → debounce（延迟聚合）→ 命令 → 群冷却 → 并发合并 → envelope
+   → 价值评分 → 【这里才决定唤醒】→ captureSegment（定格这一段）
+   → ★③ 唤醒前挂点 onWake ★            ← 这段已定格、AI 回合还没启动
+   → agent.followup()  → AI 开始跑
 ```
 
-| | **① 早：`onInbound`** | **② 晚：`onDecide` / `export default`** |
-|---|---|---|
-| 链上位置 | `quoteRef` 之后、**记群历史之前** | `mentionGate` 之后、`contentSanitizer` 之前 |
-| 读得到 | `ctx.message` / `ctx.state.quote` / `ctx.platform.mentioned` | 上面全部 **＋ `ctx.state.mention`**（@ 判定） |
-| 做得了 | **消灭**、**改写**、**强制入站**、查/写禁言名单 | **覆盖 @ 判定**、改写、强制入站、查/写禁言名单 |
-| 做不到 | `ctx.decide`（`ctx.state.mention` 还没写出来，调了会被拒 + 告警） | `ctx.annihilate`（群历史已经记过了，调了会被拒 + 告警） |
+| | **① 早：`onInbound`** | **② 晚：`onDecide` / `export default`** | **③ 唤醒前：`onWake`** |
+|---|---|---|---|
+| 链上位置 | `quoteRef` 之后、**记群历史之前** | `mentionGate` 之后、`contentSanitizer` 之前 | `captureSegment` 之后、`followup` 之前 |
+| 跑几次 | 每条消息一次 | 每条消息一次 | **真会唤醒那一次**（一次） |
+| 读得到 | `ctx.message` / `ctx.state.quote` / `ctx.platform.mentioned` | 上面全部 **＋ `ctx.state.mention`**（@ 判定） | **这一段的真数据**：`wake.segment` / `wake.isOwner` / `wake.owners` |
+| 做得了 | **消灭**、**改写**、**强制入站**、查/写禁言名单 | **覆盖 @ 判定**、改写、强制入站、查/写禁言名单 | **切权限档**（`wake.switchPermissionPreset`） |
+| 做不到 | `ctx.decide`（`ctx.state.mention` 还没写出来，调了会被拒 + 告警） | `ctx.annihilate`（群历史已经记过了，调了会被拒 + 告警） | 消灭/改写/@ 判定（消息早进站了，改不动了） |
 
-一个文件可以**同时导出两个挂点**（互不影响）；只导出 `export default` 就是最早那份契约，**语义等同 `onDecide`**，老扩展不用改。
+一个文件可以**同时导出多个挂点**（互不影响）；只导出 `export default` 就是最早那份契约，**语义等同 `onDecide`**，老扩展不用改。
 
 ```js
 // {数据根}/.qqbot-extensions/inbound/my-rule.mjs
@@ -35,6 +39,9 @@ export async function onInbound(ctx, next) {   // ① 早
 }
 export default async function onDecide(ctx, next) {   // ② 晚（= 原来的写法）
   return next();
+}
+export async function onWake(wake) {           // ③ 唤醒前（★ 不吃 next，签名不同）
+  // wake.segment 就是刚定格的那一段；在这里决定"这一回合给多大权限"
 }
 export function dispose() { /* 可选：插件卸载/重建网关时清理 */ }
 ```
@@ -46,10 +53,57 @@ export default async (ctx, next) => next();          // 裸函数默认导出（
 export async function onDecide(ctx, next) { … }      // 具名晚挂点
 export async function onInbound(ctx, next) { … }     // 具名早挂点
 export const onInbound = async (ctx, next) => next();// 箭头式也行
-export default { name: 'x', onInbound, onDecide, dispose() {} };   // 对象默认导出
+export default { name: 'x', onInbound, onDecide, onWake, dispose() {} };   // 对象默认导出
 ```
 
 > ⚠️ 一个扩展文件里，晚挂点只认一个：**具名 `onDecide` ＞ 裸函数 `export default` ＞ 对象里的 `onDecide`/`middleware` ＞ 具名 `middleware`**。
+
+### ③ `onWake` 为什么必须单独一个挂点（2026-11-30 新增）
+
+前两个挂点都站在「**这条消息到底会不会唤醒她**」这个终局**之前**：早挂点连 @ 门控都没过，
+晚挂点只过了 @ 门控，后面还有 debounce、60s 冷却、价值评分、nothink 模式。
+所以它们**没法回答**这种问题：
+
+> 「这一回合开始前，这一段消息里主人/白名单说过话吗？据此该给多大的权限？」
+
+拿一条**不会唤醒她**的路人消息就去把权限放成全权，等于被白嫖；反过来按"还没定的结果"
+收窄权限，又会把她自己关在门外。`onWake` 是唯一同时满足「这段已定格」+「回合还没启动」的位置。
+
+它拿到的东西（**全是真数据，不用猜**）：
+
+```js
+export async function onWake(wake) {
+  wake.segment.items       // [{ id, s(发送者), n(昵称), t(毫秒), k, x, me(她自己发的) }]
+  wake.segment.hasOwner    // 这一段里主人说过话吗（整段统计，不受窗口影响）
+  wake.segment.ownerCount  // 主人说了几条
+  wake.isOwner             // 触发唤醒那条是不是主人发的
+  wake.owners              // 主人白名单 openid
+  wake.origin              // ★ 'message'(真人) | 'scheduled'(定时任务) | 'synthetic'(插件合成)
+  wake.scope / wake.peerId // 'group' | 'c2c' / 群或用户 openid
+  wake.path                // 'followup'（正常回合）| 'nothink-followup'（nothink 兜底）
+  wake.dataRoot            // 数据根（读自己的设置）
+  wake.currentPermissionPreset()          // 当前档名（避免反复切同一档）
+  await wake.switchPermissionPreset(name) // read-only / workspace-write / danger-full-access
+  wake.logger
+}
+```
+
+⚠️ **`origin` 必须先判**（2026-11-30 审查抓出的真 bug）：`captureSegment()` 定格的是
+**当前这一段**，而定时任务（`features/scheduler.ts`）和插件合成消息（`debounce.injectSynthetic`）
+**也走 `handleInbound`** —— 那一段里可能全是**从来没叫醒过她的群友闲聊**。
+不看来源就当判据，定时任务会被按路人的话降权（它要写文件时直接失败）。
+
+三条纪律（插件侧已强制，写错也兜得住）：
+* **整批共享 1.5 秒预算**：超了就跳过剩下的扩展 —— 这是**阻塞在唤醒前**的路径，宁可少做一件事也不能让回合干等；
+* **异常只告警**：某个 `onWake` 抛错/卡住，**不影响唤醒本身**，也不影响后面的扩展；
+* **超时后它的迟到动作作废**：`Promise.race` 只是不再等，扩展仍在后台跑，所以给它的
+  `switchPermissionPreset` 是"过期即拒"版本 —— 不许回合都开始了才把权限切下来；
+* **`wake` 是冻结的**：同一个 wake 会传给多个扩展，所以 `Object.freeze` 过。给它赋值
+  （`wake.peerId = …`）在 ESM 严格模式下会抛 `TypeError: … object is not extensible`
+  ⇒ **你的 onWake 直接失败**。要带状态用自己的局部变量；
+* **回合中插话不触发**：那条消息走 `agent.inject` 进当前回合，不是新回合。
+
+完整可调示例：`wake-permission.mjs`（15 项面板设置：来源/时间窗/条数窗/判据/豁免/私聊专用档…）。
 
 ## 二、为什么"改写 / 消灭"必须写在**早挂点**（这是最容易踩的一处）
 
@@ -200,11 +254,13 @@ export default { name: 'x', onInbound, onDecide, dispose() {} };   // 对象默�
 
 | 文件 | 会自动铺到你的目录吗 | 演示什么 |
 |---|---|---|
-| `no-wake-on-child-quote.mjs` | ✅ **会**（只铺这一个） | **两个挂点同时演示**。晚挂点：引用"子会话转发"的消息不算 @（`ctx.decide`）。早挂点：只读观测 + 两个默认关闭的开关（改写转发头 / 消灭纯转发空壳） |
+| `no-wake-on-child-quote.mjs` | ✅ **会** | **两个挂点同时演示**。晚挂点：引用"子会话转发"的消息不算 @（`ctx.decide`）。早挂点：只读观测 + 两个默认关闭的开关（改写转发头 / 消灭纯转发空壳） |
 | `class-advisor.mjs` | ❌ **不会**，要自己拷 | **辅导员**：① 按发送者禁言（名单+时长，含主人 `/禁言` `/解禁` 指令）② 敏感词/手机号改写 ③ 求助关键词强制到场（**写在黑名单之前**）④ 广告/刷屏直接消灭。**默认 `DRY_RUN = true` 只观察不动手**，看完日志再改 |
+| `wake-permission.mjs` | ✅ **会**（面板第一项默认关着） | **唤醒前切权限档**（第三挂点 `onWake`）：按"这一段里主人/白名单说过话吗"决定这一回合切到全权还是只读。**14 项面板设置**（作用范围/豁免会话/时间窗/条数窗/判据/三档映射/私聊专用档/防抖间隔）。**默认关着** |
 
 > 为什么 `class-advisor` 不自动铺：它会**真删消息、真封人**。插件不该替用户决定"我的群要不要开这套规则"，
 > 更不该在用户数据目录里凭空多出一个会写状态的文件。想看、想用，自己拷过去（记得先留 `DRY_RUN = true`）。
+> `wake-permission` 同理：它会**改会话权限档**，虽然默认关着，也不替你铺。
 
 ## 八、`hooks/`、`tools/` 与它的区别
 

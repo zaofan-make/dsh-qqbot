@@ -659,6 +659,34 @@ function sessionIdOf(ctx, s) {
         return '';
     }
 }
+/**
+ * 切当前会话的权限档（2026-11-30）。
+ *
+ * 为什么单独抽出来：它同时出现在**两处**契约里 ——
+ *   ① `inboundCapsOf()` 的 `ExtInboundCaps.switchPermissionPreset`（统一能力包 `ctx.caps.inbound.*`）；
+ *   ② `decorate()` 平铺的 `ctx.switchPermissionPreset`（入站扩展最顺手的写法，和其他动作一致）。
+ * 两处各写一份迟早漂移，所以这里一份实现、两处引用。
+ *
+ * 纪律：**任何失败都返回 `{ ok:false, msg }`，绝不抛** —— 扩展的用法是
+ * "切不动就算了，消息照常放行"，不能因为切权限失败把入站流程打断。
+ */
+function switchPermissionPresetOf(s) {
+    return async (preset) => {
+        const fn = s.env.switchPermissionPreset;
+        if (typeof fn !== 'function') {
+            return { ok: false, msg: '宿主未提供 permissionPresets（需装配 dsh-permission-presets）' };
+        }
+        const name = String(preset ?? '').trim();
+        if (!name)
+            return { ok: false, msg: '档名为空' };
+        try {
+            return await fn(name);
+        }
+        catch (e) {
+            return { ok: false, msg: '切换失败: ' + String(e instanceof Error ? e.message : e) };
+        }
+    };
+}
 export function inboundCapsOf(ctx, s) {
     return {
         annihilate: (o) => annihilate(ctx, s, o),
@@ -670,6 +698,8 @@ export function inboundCapsOf(ctx, s) {
         get sessionId() { return sessionIdOf(ctx, s); },
         muteUser: (o) => muteUser(ctx, s, o),
         unmuteUser: (o) => unmuteUser(ctx, s, o),
+        // ★ 2026-11-30：切当前会话权限档（与 /perm 同款底层）
+        switchPermissionPreset: (preset) => switchPermissionPresetOf(s)(preset),
         isMuted: (id) => isMuted(ctx, s, id),
         mutedUsers: () => mutedUsers(ctx, s),
         message: {
@@ -707,6 +737,10 @@ function decorate(ctx, s) {
     def(c, 'unmuteUser', { value: (opts) => unmuteUser(ctx, s, opts) });
     def(c, 'isMuted', { value: (id) => isMuted(ctx, s, id) });
     def(c, 'mutedUsers', { value: () => mutedUsers(ctx, s) });
+    // ★ 2026-11-30：切当前会话的权限档（`read-only` / `workspace-write` / `danger-full-access`）。
+    //   用途是"唤醒前那一刻按谁在说话决定权限"：主人在场 → 全权；只有陌生人在场 → 收窄。
+    //   失败**不抛**，返回 `{ ok:false, msg }`；扩展应当"切不动就放行"。
+    def(c, 'switchPermissionPreset', { value: switchPermissionPresetOf(s) });
     // ── 通用取值（读的时候现算，不缓存快照）──
     // text：读 = 当前文本；写 = 直接改 ctx.message.content（等价于 unsafely 改写，审计请用 rewrite）
     def(c, 'text', {

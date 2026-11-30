@@ -167,6 +167,16 @@ function pickFn(...cands) {
     }
     return undefined;
 }
+/** 整批 onWake 的默认预算（ms）—— 这是**阻塞在唤醒前**的路径，宁可跳过也不能拖慢回合 */
+export const DEFAULT_WAKE_TIMEOUT_MS = 1500;
+/** 挑第一个是函数的候选当 onWake（放宽签名：不是 middleware，不吃 next） */
+function pickWakeFn(...cands) {
+    for (const c of cands) {
+        if (typeof c === 'function')
+            return c;
+    }
+    return undefined;
+}
 /** 只导出早挂点时的占位晚挂点（直接放行；也保证 `middleware` 字段永远是函数） */
 const passThrough = async (_ctx, next) => { await next(); };
 /**
@@ -189,11 +199,14 @@ function normalizeInbound(mod, file, abs, logger) {
         const name = String(dfltObj?.name ?? raw?.name ?? '').trim() || file.replace(/\.(mjs?|cjs)$/i, '');
         // 早挂点：具名导出优先，其次对象默认导出上的属性
         const onInbound = pickFn(raw?.onInbound, dfltObj?.onInbound);
+        // 唤醒前挂点：具名导出优先，其次对象默认导出上的属性（不吃 next，签名与另外两个不同）
+        const onWake = pickWakeFn(raw?.onWake, dfltObj?.onWake);
         // 晚挂点
         const middleware = pickFn(raw?.onDecide, typeof dflt === 'function' ? dflt : undefined, dfltObj?.onDecide, dfltObj?.middleware, raw?.middleware);
-        if (!middleware && !onInbound) {
+        if (!middleware && !onInbound && !onWake) {
             logger.warn(`[ext-inbound] ${file}: 没找到中间件 —— 需 \`export default async (ctx, next) => {…}\`、` +
-                '`export async function onDecide(…)` 或 `export async function onInbound(…)`，已跳过');
+                '`export async function onDecide(…)`、`export async function onInbound(…)` ' +
+                '或 `export async function onWake(wake)`，已跳过');
             return null;
         }
         // 只导出早挂点时补一个直通的晚挂点（引擎两处都跑，行为等价"没有晚挂点"）
@@ -202,6 +215,7 @@ function normalizeInbound(mod, file, abs, logger) {
             file, path: abs, name,
             middleware: middleware ?? passThrough,
             ...(onInbound ? { onInbound } : {}),
+            ...(onWake ? { onWake } : {}),
             ...(dispose ? { dispose } : {}),
         };
     }
@@ -295,6 +309,8 @@ function runEnvOf(opts, logger) {
         ...(opts?.apiCall !== undefined ? { apiCall: opts.apiCall } : {}),
         ...(opts?.kernel !== undefined ? { kernel: opts.kernel } : {}),
         ...(opts?.resolveAgent ? { resolveAgent: opts.resolveAgent } : {}),
+        // ★ 2026-11-30：切权限档（同上面 `!== undefined` 判据，函数不能被布尔化吃掉）
+        ...(opts?.switchPermissionPreset !== undefined ? { switchPermissionPreset: opts.switchPermissionPreset } : {}),
     };
 }
 /** 记一次"该扩展参与了这条消息"，返回熔断原因（有的话由调用方告警） */
@@ -501,6 +517,137 @@ export async function runInboundExtensions(exts, ctx, finalNext, logger, opts) {
  */
 export function composeInboundExtensions(exts, logger, opts) {
     return async (ctx, next) => { await runInboundExtensions(exts, ctx, next, logger, opts); };
+}
+/**
+ * 给一个扩展包一份**过期后失效**的 wake。
+ *
+ * 只 gate 有外部副作用的 `switchPermissionPreset` —— `Promise.race` 只是**不再等**，
+ * 那个 promise 还在后台跑。扩展若在超时之后才 `switchPermissionPreset()`，
+ * 权限会在**回合已经开始之后**才落地：切的是下一回合的合同，而用户以为这一回合就生效了。
+ * （2026-11-30 审查指出；除非显式注入时钟，否则单测很难覆盖到，所以这里靠代码讲清楚。）
+ *
+ * 顺手 `Object.freeze`：同一个 wake 会传给多个扩展，防某个扩展改了字段影响后面的。
+ */
+function guardedWakeOf(wake, state) {
+    const guarded = {
+        ...wake,
+        switchPermissionPreset: async (preset) => {
+            if (state.expired)
+                return { ok: false, msg: 'onWake 已超时，本次切换已作废（不许迟到生效）' };
+            try {
+                return await wake.switchPermissionPreset(preset);
+            }
+            catch (e) {
+                return { ok: false, msg: '切换异常: ' + (e instanceof Error ? e.message : String(e)) };
+            }
+        },
+    };
+    try {
+        Object.freeze(guarded);
+    }
+    catch { /* 老运行时没有 freeze 也不影响 */ }
+    return guarded;
+}
+/**
+ * 跑一遍**唤醒前**挂点（`onWake`，第三阶段）。
+ *
+ * 调用点只有一个：`transport/inbound.ts` 在 `captureSegment()` 之后、`agent.followup()` 之前
+ * （含 nothink 兜底那条 followup；**回合中 inject 那条不跑**，那不是新回合）。
+ *
+ * 纪律（每条都有代价，别改）：
+ *   · **串行**（不是一个接一个跑就失去"最后说话者覆盖前一个"的语义 —— 切权限档正靠这个）；
+ *   · **整批共享一个预算** {@link DEFAULT_WAKE_TIMEOUT_MS}，超了就跳过剩下的，**绝不拖慢回合**；
+ *   · 单个扩展抛错/超时**只告警**，不影响唤醒本身，也不影响后面的扩展；
+ *   · 超时之后那个扩展**仍在后台跑**，所以给它的 wake 包了"过期即拒"（见 {@link guardedWakeOf}）。
+ */
+export async function runWakeExtensions(exts, wake, logger, opts) {
+    const out = { ran: 0, failed: [], timedOut: false };
+    const hooks = exts.filter((e) => typeof e.onWake === 'function');
+    if (hooks.length === 0)
+        return out;
+    const budget = Math.max(0, Number(opts?.timeoutMs ?? DEFAULT_WAKE_TIMEOUT_MS));
+    const start = Date.now();
+    for (const ext of hooks) {
+        const left = budget - (Date.now() - start);
+        if (left <= 0) {
+            out.timedOut = true;
+            // ★ 跳过数要减掉**已失败**的（ran 只数成功的；不减的话日志会把失败的那几个也算成"被跳过"）
+            const skipped = hooks.length - out.ran - out.failed.length;
+            logger.warn?.(`[ext-inbound] onWake 预算 ${budget}ms 用尽，跳过剩余 ${skipped} 个扩展（回合照常开始）`);
+            break;
+        }
+        const per = { expired: false };
+        let timer;
+        try {
+            await Promise.race([
+                Promise.resolve(ext.onWake(guardedWakeOf(wake, per))),
+                new Promise((_resolve, reject) => {
+                    timer = setTimeout(() => {
+                        per.expired = true; // ★ 先置位再 reject：让它的迟到动作立即作废
+                        reject(new Error(`onWake 超过 ${left}ms`));
+                    }, left);
+                    // 不让一个告警计时器把进程吊着（Node 才有 unref，浏览器/测试环境没有）
+                    timer.unref?.();
+                }),
+            ]);
+            out.ran += 1;
+        }
+        catch (err) {
+            per.expired = true; // 超时/异常：拦住它之后可能还有的异步尾巴
+            const msg = err instanceof Error ? err.message : String(err);
+            out.failed.push({ file: ext.file, error: msg });
+            logger.warn?.(`[ext-inbound] ${ext.file} 的 onWake 失败(已忽略, 回合照常开始): ${msg}`);
+        }
+        finally {
+            if (timer)
+                clearTimeout(timer);
+        }
+    }
+    return out;
+}
+/**
+ * 唤醒前运行器登记表（`appId` → 运行器）。
+ *
+ * 为什么要这一层：`onWake` 的调用点在 **transport 层**（`inbound.ts` 的 `handleInbound`），
+ * 那里没有"当前生效的扩展列表"（列表在 `gateway/middleware-setup.ts` 的 `inboundExts` 里，
+ * 按实例各一份）。照出站 `configureOutboundExtensions` 的老办法：启动时登记，调用时查表。
+ * 键用 appId ⇒ 同进程多机器人不会串台（A 的钩子不会被 B 的消息触发）。
+ */
+const wakeRunnerByApp = new Map();
+/** 登记/摘除本实例的唤醒前运行器（`fn` 省略 = 摘除） */
+export function configureInboundWakeRunner(appId, fn) {
+    const k = String(appId ?? '');
+    if (!k)
+        return;
+    if (typeof fn === 'function')
+        wakeRunnerByApp.set(k, fn);
+    else
+        wakeRunnerByApp.delete(k);
+}
+/**
+ * 按 appId 摘掉运行器（卸载 / 网关重建时用）。
+ *
+ * 为什么单独一个函数：`disposeInboundExtensions(logger, dataRoot)` 是**按 dataRoot 分桶**的，
+ * 拿不到 appId —— 而这里按 appId 分桶。硬塞进去会把同进程**另一个实例**的运行器一起摘掉。
+ * 所以由挂载点（它手上同时有 config.appId）在卸载时显式调一次。
+ *
+ * 不摘的后果：运行器闭包一直持着**旧的** `inboundExts` 数组与旧 logger。
+ * 同 appId 重建会覆盖（无害），但"卸载后不再重建"的场景就永久残留一份死引用。
+ */
+export function clearInboundWakeRunner(appId) {
+    wakeRunnerByApp.delete(String(appId ?? ''));
+}
+/** 按 appId 跑一遍登记的 onWake 扩展；没登记（=没装扩展点/已卸载）直接返回空结果 */
+export async function runWakeHooks(appId, wake) {
+    const fn = wakeRunnerByApp.get(String(appId ?? ''));
+    if (!fn)
+        return { ran: 0, failed: [], timedOut: false };
+    try {
+        return await fn(wake);
+    }
+    catch (err) {
+        return { ran: 0, failed: [{ file: '(wake-runner)', error: err instanceof Error ? err.message : String(err) }], timedOut: false };
+    }
 }
 /**
  * 只把 ctx 的动作 API 提前挂上（不跑任何扩展）。

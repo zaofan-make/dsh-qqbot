@@ -317,6 +317,31 @@ let lastCtx = null;
 const fallbackByOwner = new WeakMap();
 /** 拒发告警节流：第一次必打，之后每 200 次打一次 */
 let rejectedNoTarget = 0;
+/**
+ * `isLastChunk` 契约告警（2026-11-30）：整个进程只打一次。
+ *
+ * 为什么加：`transport/outbound.ts:outboundHookFor()` 不传该字段，
+ *   而 `makeOutboundCtx()` 在 1.13.29 之后把它算成 `false`
+ *   ⇒ 扩展里 `if (ctx.isLastChunk === false) return` 会**每条都在第一步退出**，
+ *   表现为「扩展明明装载成功却从不生效」，且**没有任何日志**。
+ *   这里补一次 warn，让「契约失真」在日志里可见，而不是靠人肉排查。
+ *
+ * 不改语义（仍返回 false）：给普通块硬判 true 同样是错的（无法预知后面还有没有）。
+ */
+let isLastChunkWarned = false;
+function warnIsLastChunkMissingOnce(logger) {
+    if (isLastChunkWarned)
+        return;
+    isLastChunkWarned = true;
+    try {
+        logger.warn?.('[ext-outbound] isLastChunk 为 false：普通发送路径不提供该字段（设计如此）。'
+            + "扩展请改用 ctx.phase === 'turnEnd' 判断回合最后一次，"
+            + '否则 if (ctx.isLastChunk === false) return 会让扩展永不生效。');
+    }
+    catch {
+        /* 日志失败不影响出站 */
+    }
+}
 /** 由 bootstrap 按配置设置（每个实例各自一份，互不影响） */
 export function setOutboundLastCtxFallback(owner, v) {
     if (owner && typeof owner === 'object')
@@ -507,7 +532,22 @@ export function makeOutboundCtx(initialText, opts = {}, state = { text: initialT
         //   原来是 `!== false` ⇒ 不传就算 true ⇒ **每个中间块都自称"最后一块"**，
         //   想"只在最后一块动手"的扩展会被反向误导（比不给更糟）。
         //   真正的"最后一块"由 `phase === 'turnEnd'` 表达；turnEnd 那条路径已显式传 true。
-        isLastChunk: opts.isLastChunk === true,
+        // ⚠️ 2026-11-30：`opts.isLastChunk === true` 会让**普通发送路径**恒为 false
+        //   （`transport/outbound.ts` 的 `outboundHookFor()` 不传该字段）。
+        //   这里补一条**可观测性**：如果是 send 阶段却拿到 false，说明调用方没传 ——
+        //   扩展若拿它当开关就会静默空转，所以留一条一次性告警，别让契约失真变成哑巴坑。
+        isLastChunk: (() => {
+            if (opts.isLastChunk === true)
+                return true;
+            // ⚠️ 2026-11-30（CodeRabbit #103）：**必须用 `opts.logger`，不能用本地 `logger`**。
+            //   本地那个是 `merged.logger ?? noop` —— 直接调 `makeOutboundCtx()` 且没传 logger 时它是空实现，
+            //   而 `warnIsLastChunkMissingOnce` 一进去就把 `isLastChunkWarned` 置 true ⇒
+            //   **告警被 noop 静默吞掉，之后经 runOutboundChain 的普通发送（有真 logger）也再也不打**。
+            //   只在真有 logger 时才消耗那一次机会。
+            if (opts.phase !== 'turnEnd' && opts.logger)
+                warnIsLastChunkMissingOnce(opts.logger);
+            return false;
+        })(),
         // ★ 只读 getter：扩展在 `await next()` 之后读它，可知下游有没有把这条杀掉
         get killed() { return state.killed; },
         /** ★ 2026-11-29：被消灭的原因（未消灭时是空串）。与 `killed` 配套，别再读不存在的 `ctx.reason`。 */

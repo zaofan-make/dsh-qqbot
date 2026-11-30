@@ -13,12 +13,13 @@ import { loadExtensionCommands } from '../features/extension-store.js';
 import { registerExtCommandReloader, registerExtInboundReloader } from '../features/ext-reload.js';
 // ★ 2026-10-16 出站扩展（第六套扩展点）：配置 + 首次装载 + 给其他扩展用的"出站操控器"
 import { configureOutboundExtensions, installOutboundApi, reloadOutboundExtensions } from '../features/ext-outbound.js';
-import { loadInboundExtensions, runEarlyInboundExtensions, runInboundExtensions, } from '../features/ext-inbound.js';
+import { configureInboundWakeRunner, loadInboundExtensions, runEarlyInboundExtensions, runInboundExtensions, runWakeExtensions, } from '../features/ext-inbound.js';
 import { makeExtCaps } from '../features/ext-capabilities.js';
 import { stickerActivityRecorder } from '../features/sticker-gate.js';
 import { chatLedgerRecorder } from '../features/chat-ledger.js';
 import { debounceLayer, injectSynthetic } from './debounce.js';
 import { faceTagResolver } from '../features/face-tags.js';
+import { peerOfMessage } from '../shared/peer-key.js';
 export async function setupMiddlewares(bot, config, manager, logger, 
 /** ★ 插件的 cordis ctx —— 传给自定义命令当"内核句柄"（env.ctx），见 ext-capabilities.ts */
 pluginCtx) {
@@ -210,17 +211,37 @@ pluginCtx) {
         kernel: pluginCtx,
         // 「这条消息所属会话的宿主 agent」：与命令层 / commands/inject.ts **同一口径**
         // （会话 id 由 scope + peerId 确定性派生 ⇒ "这条消息将去哪" 与 "解析到的 agent" 必然是同一个）
+        // ⚠️ 2026-11-30（审查 B2）：这里的坐标推导**必须**和上面的 switchPermissionPreset 用同一份实现，
+        //    否则同一条消息在同一个 extRunOpts 里会算出两个 peerId（`??` vs `||` 在"空串"上分叉）。
         resolveAgent: (c) => {
             try {
-                const mc = c.message;
-                const isG = mc?.kind === 'group';
-                const pid = String((isG ? mc?.groupOpenid : mc?.senderId) ?? '');
-                if (!pid)
+                const { scope, peerId } = peerOfMessage(c.message);
+                if (!peerId)
                     return undefined;
-                return manager.findByPeer((isG ? 'group' : 'c2c'), pid)?.agent;
+                return manager.findByPeer(scope, peerId)?.agent;
             }
             catch {
                 return undefined;
+            }
+        },
+        // ★ 2026-11-30：**切当前会话的权限档**（入站扩展在"唤醒前那一刻"按谁在说话决定权限）。
+        //   与 commands/permission.ts 的 /perm 同一条底层（SessionManager.switchPermissionPreset）；
+        //   scope/peerId 在闭包里从**这条消息**推出来绑定 —— 扩展拿不到别人的会话坐标。
+        //   任何环节失败都返回 `{ ok:false, msg }`（不抛），扩展应当"切不动就放行"。
+        switchPermissionPreset: async (preset) => {
+            try {
+                // ★ 坐标推导用共享实现（shared/peer-key.ts）——与 transport 侧同一份算法，
+                //   别在这里手抄（审查 B7：群聊缺 groupOpenid 时会与另一处算出不同 key）。
+                const { scope, peerId } = peerOfMessage(ctx?.message);
+                if (!peerId)
+                    return { ok: false, msg: '拿不到会话坐标（这条消息没有 groupOpenid/senderId）' };
+                const sw = manager.switchPermissionPreset;
+                if (typeof sw !== 'function')
+                    return { ok: false, msg: 'manager 没有 switchPermissionPreset' };
+                return await sw.call(manager, scope, peerId, String(preset ?? ''));
+            }
+            catch (e) {
+                return { ok: false, msg: '切换异常: ' + (e instanceof Error ? e.message : String(e)) };
             }
         },
     });
@@ -237,6 +258,12 @@ pluginCtx) {
         const r = await reloadInboundExtensions();
         return { count: r.total, names: r.extensions.map((e) => e.name) };
     });
+    // ★ 2026-11-30：**唤醒前挂点**（`onWake` / `phase='wakeStart'`）的运行器登记。
+    //   调用点在 transport 层（inbound.ts 的 captureSegment→followup 之间），那里拿不到
+    //   本实例的 inboundExts，所以照出站的老办法登记；键用 appId ⇒ 多机器人不串台。
+    //   ⚠️ `inboundExts` 是**可变数组 + 代理语义**：热重载只换内容不换引用，所以闭包里捕它
+    //     就能跟着热更新走，别把数组快照进闭包。
+    configureInboundWakeRunner(config.appId, (wake) => runWakeExtensions(inboundExts, wake, logger));
     // ── 出站扩展（第六套扩展点，2026-10-16 主人定）──────────────────────────────
     //   `{dataRoot}/.qqbot-extensions/outbound/*.mjs` 由 transport/outbound-buffer 的
     //   `sendRichOutbound` 在**发送前**调 `runOutboundChain` 生效（改正文 / 消灭这条 / 补发媒体）。

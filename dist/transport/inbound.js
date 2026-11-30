@@ -1,4 +1,7 @@
 import { captureSegment } from '../features/segment-ledger.js';
+// ★ 2026-11-30：唤醒前挂点（`onWake` / phase='wakeStart'）—— 与出站 `turnEnd` 对称的第三阶段
+import { runWakeHooks } from '../features/ext-inbound.js';
+import { peerOfMessage } from '../shared/peer-key.js';
 import { exportLinksForMessage, extractUrls } from '../features/msg-history.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { createHash } from 'node:crypto';
@@ -58,6 +61,104 @@ export function groupTimeHead(cache, scope, peerId, now = new Date()) {
 }
 // ── 主处理函数 ──
 /**
+ * 这次唤醒是**谁发起的**（`WakeContext.origin` 的来源）。
+ *
+ * 判据（2026-11-30，审查 A4 抓出的真 bug：不加这个，定时任务会按路人的聊天被降权）：
+ *   · `features/scheduler.ts` 伪造入站时带 `qqInboundForceWakeReason: 'scheduled-task'` ⇒ `scheduled`；
+ *   · 插件自己合成的消息**没有真实 message_id**（scheduler / `debounce.injectSynthetic` 都是 `''`）⇒ `synthetic`；
+ *   · 其余 = 真人 QQ 消息 ⇒ `message`。
+ *
+ * 为什么先认 reason 再认 message_id：`scheduled` 也满足"没有 message_id"，
+ * 顺序反过来就永远判不出定时任务。
+ *
+ * ★ 导出**只为测试**（2026-11-30 审查 B3：这个判据 0 覆盖，判错了没人知道）。
+ *   不属于对外 API，别在别处 import 它。
+ */
+export function wakeOriginOf(msg, mwState) {
+    try {
+        const reason = String(mwState?.qqInboundForceWakeReason ?? '');
+        if (reason === 'scheduled-task')
+            return 'scheduled';
+        if (!String(msg?.messageId ?? ''))
+            return 'synthetic';
+        return 'message';
+    }
+    catch {
+        return 'message';
+    }
+}
+/**
+ * ★ 2026-11-30：**唤醒前那一刻**（入站扩展的第三阶段 `onWake` / `phase='wakeStart'`）。
+ *
+ * 与出站 `phase: 'turnEnd'` 完全对称：那一侧是"回合已经结束"，这一侧是"回合还没开始"。
+ *
+ * 为什么只能在这里：入站扩展原有的两个挂点（早 `onInbound` / 晚 `onDecide`）都在
+ * **"是否唤醒"这个终局之前** —— 门控、debounce、60s 冷却、价值评分、nothink 全都没跑完，
+ * 它们根本无从知道"这条会不会真的叫醒她"。本函数调用的位置是唯一同时满足
+ * 「这段消息已定格」+「agent 还没启动」的点，即 `captureSegment()` 之后、`followup()` 之前。
+ *
+ * 三条纪律：
+ *   · **绝不拖慢回合**：整批 onWake 共享 1.5s 预算（`DEFAULT_WAKE_TIMEOUT_MS`）；
+ *   · **绝不影响唤醒**：任何异常都只告警（这里是最后一道 catch）；
+ *   · **回合中插话不跑**：那条走 `agent.inject`，不是新回合，调用点压根不会到这儿。
+ */
+async function callWakeHooks(args) {
+    try {
+        const { manager, config, logger, seg, scope, peerId } = args;
+        const r = await runWakeHooks(config.appId, {
+            dataRoot: dataRootOf(config),
+            segment: seg,
+            scope,
+            peerId,
+            messageId: String(args.msg.messageId ?? ''),
+            senderId: String(args.msg.senderId ?? ''),
+            isOwner: args.isOwner,
+            owners: Array.isArray(config.groupAdmin?.owners) ? config.groupAdmin.owners.map(String) : [],
+            path: args.path,
+            origin: args.origin,
+            /** 当前档名（拿不到 = 空串）：扩展可用它跳过"已经是这档"的重复切换 */
+            currentPermissionPreset: () => {
+                try {
+                    return String(manager.currentPermissionPreset(scope, peerId) ?? '');
+                }
+                catch {
+                    return '';
+                }
+            },
+            // 与 /perm 同一条底层；坐标在这里已经知道，扩展只管传档名
+            switchPermissionPreset: async (preset) => {
+                try {
+                    const sw = manager.switchPermissionPreset;
+                    if (typeof sw !== 'function')
+                        return { ok: false, msg: 'manager 没有 switchPermissionPreset' };
+                    return await sw.call(manager, scope, peerId, String(preset ?? ''));
+                }
+                catch (e) {
+                    return { ok: false, msg: '切换异常: ' + (e instanceof Error ? e.message : String(e)) };
+                }
+            },
+            logger,
+        });
+        // ★ 失败/超时走 **warn**（2026-11-30 审查 B2）：debug 默认关着 ⇒ 运行器炸了等于静默失效，
+        //   正好踩 §37 那条「机制空转」。成功的正常路径才用 debug（不刷屏）。
+        if (r.failed.length > 0 || r.timedOut) {
+            logger.warn?.(`[ext-inbound] onWake 有 ${r.failed.length} 个失败${r.timedOut ? '，且预算耗尽' : ''}`
+                + `（成功 ${r.ran} 个）path=${args.path} key=${scope}:${peerId}`
+                + (r.failed.length ? ` 明细: ${r.failed.map((f) => `${f.file}: ${f.error}`).join(' | ')}` : ''));
+        }
+        else if (r.ran > 0) {
+            logger.debug?.(`[ext-inbound] onWake 跑了 ${r.ran} 个 path=${args.path} origin=${args.origin} key=${scope}:${peerId}`);
+        }
+    }
+    catch (e) {
+        // 最后一道兜底：onWake 的调度坏了，唤醒本身必须照常
+        try {
+            args.logger.warn?.(`[ext-inbound] onWake 调度失败(已忽略, 回合照常开始): ${e instanceof Error ? e.message : String(e)}`);
+        }
+        catch { /* ignore */ }
+    }
+}
+/**
  * 处理 QQ 入站消息（已经过 SDK 中间件链）
  */
 export async function handleInbound(rawMsg, manager, config, logger, state) {
@@ -87,8 +188,11 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
         }
     }
     catch { /* 取名失败不影响主流程 */ }
-    const scope = msg.kind === 'group' ? 'group' : 'c2c';
-    const peerId = scope === 'group' ? (msg.groupOpenid ?? msg.senderId) : msg.senderId;
+    // 会话坐标：走统一实现（shared/peer-key.ts）——与 gateway 侧同一份算法。
+    // ⚠️ 这里原来的写法是 `msg.groupOpenid ?? msg.senderId`：`??` 只兜 null/undefined，
+    //    **群聊 groupOpenid 是空串时会算出 peerId=''**（会话建不出来）。`peerOfMessage` 用 `||`
+    //    连空串一起兜住 —— 2026-11-30 审查 B7 指出两处算不一致时顺手统一的。
+    const { scope, peerId } = peerOfMessage(msg);
     // ── 分段台账（2026-11-17）──
     //   记录已搬到 middleware/attribution.ts（**防抖聚合之前**的逐条位置）——
     //   放这里会漏掉被聚合的前几条（CodeRabbit Major）。
@@ -1026,14 +1130,19 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
             return;
         }
         // 唤醒 = 这一段结束：先定格快照（含本条）再清空（主人定：唤醒即清空）
+        let segNothink;
         try {
-            captureSegment(segKey, {
+            segNothink = captureSegment(segKey, {
                 wokeById: String(msg.messageId ?? ''),
                 wokeSenderId: String(msg.senderId ?? ''),
                 ownerOpenid: segOwnerOpenid,
             });
         }
         catch { /* ignore */ }
+        // ★ 2026-11-30：唤醒前那一刻（onWake / phase='wakeStart'）—— 必须早于 followup
+        if (segNothink) {
+            await callWakeHooks({ manager, config, logger, seg: segNothink, scope, peerId, msg, isOwner: !!segOwnerOpenid, path: 'nothink-followup', origin: wakeOriginOf(msg, mwState) });
+        }
         record.agent.followup(message);
         logger.debug(`→ followup sent(nothink 兜底): key=${scope}:${peerId}`);
         return;
@@ -1084,14 +1193,19 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
         return;
     }
     // 唤醒 = 这一段结束：先定格快照（含本条）再清空（主人定：唤醒即清空）
+    let segMain;
     try {
-        captureSegment(segKey, {
+        segMain = captureSegment(segKey, {
             wokeById: String(msg.messageId ?? ''),
             wokeSenderId: String(msg.senderId ?? ''),
             ownerOpenid: segOwnerOpenid,
         });
     }
     catch { /* ignore */ }
+    // ★ 2026-11-30：唤醒前那一刻（onWake / phase='wakeStart'）—— 必须早于 followup
+    if (segMain) {
+        await callWakeHooks({ manager, config, logger, seg: segMain, scope, peerId, msg, isOwner: !!segOwnerOpenid, path: 'followup', origin: wakeOriginOf(msg, mwState) });
+    }
     record.agent.followup(message);
     logger.debug(`→ followup sent: key=${scope}:${peerId}`);
     // 群消息回复后清空历史缓存（避免下次 @ 时重复组包，对齐 openclaw-qqbot dispatch）

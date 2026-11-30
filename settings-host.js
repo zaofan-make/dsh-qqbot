@@ -6176,22 +6176,171 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
    *       再用 new Function 求值（只执行这个字面量，不跑模块其余部分）。
    *       求值失败一律返回 null，绝不抛。
    */
-  function parseSettingsPageFromSource(absFile) {
-    let src = '';
-    try { src = readFileSync(absFile, 'utf8'); } catch { return null; }
+  /**
+   * 扫出源码里所有**非代码区间** `[start, end)` —— 注释 + 字符串/模板字面量。
+   *
+   * 为什么需要（2026-11-30）：面板找 `qqbotSettingsPage` 是靠正则匹配"声明串"的，
+   * 而**注释和字符串里也可能出现同样的字**（最自然的写法就是文档里举个例），
+   * 于是"定位到哪个"成了问题。这个函数给出"哪些位置不是真代码"，定位时排除掉。
+   *
+   * ## 设计取舍（很重要，别"顺手加强"）
+   *
+   * **注释只在行首认**（允许前面有空格/制表符）。原因：
+   *   · 行内 `/*` 可能是**正则字面量**的一部分（比如想匹配"斜杠加星号"的那个正则），
+   *     误认它会让"未闭合注释"一路吃到文件尾 ⇒ **真实代码整段被排除** ⇒ 设置页凭空消失
+   *     （2026-11-30 真踩到，旧版正常、新版 null）。
+   *   · 反过来，"行内块注释漏认"的代价只是**退回加固前的行为**，不会更糟。
+   *   ⇒ 通则是：**注释扫描宁可漏认，不可误认** —— 漏认=少一层保护，误认=把代码吃掉。
+   *
+   * ⚠️ 本段注释里**故意不写字面量**：正则里含"星号 + 斜杠"会提前闭合本注释
+   *    （2026-11-30 就因为这个，`node --check` 直接报语法错 —— 同一类错误的第 4 次）。
+   *
+   * ## 性能（现实足够，极端会慢）
+   *
+   * `hitOf()` 是线性 `find`、`softs.includes` 也是线性 ⇒ 整体 O(匹配数 × 区间数)。
+   * 实测（2026-11-30）：100 条字符串假声明 1ms / 500 条 9ms / 2000 条 **155ms**。
+   * 现实扩展里 `qqbotSettingsPage` 只出现 1~3 次、区间 <100 个 ⇒ **1ms 级**，无需优化。
+   *
+   * ## 已知边界（低概率，未修，遇到再处理）
+   *
+   *   · **正则字面量里的引号**（形如"匹配单引号"的正则）：那个引号会被当字符串开头，
+   *     导致后面的引号配对错乱、注释漏认 ⇒ 这种情况下"注释里的假声明"可能重新生效。
+   *     修它需要完整 JS 词法分析（得先认出正则），收益 << 风险。
+   *   · **模板字符串里的嵌套**（模板里再套模板）：第二个反引号会提前结束区间，后半段漏认。
+   */
+  function scanNonCodeRanges(src) {
+    const ranges = [];
+    /** 这个位置往前（跳过空格/制表符）是不是行首 */
+    const atLineStart = (p) => {
+      let j = p - 1;
+      while (j >= 0 && (src[j] === ' ' || src[j] === '\t')) j -= 1;
+      return j < 0 || src[j] === '\n' || src[j] === '\r';
+    };
+    let i = 0;
+    let inStr = '';
+    let strStart = -1;
+    let inLine = false;
+    let lineStart = -1;
+    let inBlock = false;
+    let blockStart = -1;
+    while (i < src.length) {
+      const ch = src[i];
+      const nxt = src[i + 1];
+      if (inLine) {
+        if (ch === '\n') { ranges.push({ s: lineStart, e: i, k: 'comment' }); inLine = false; }
+        i += 1; continue;
+      }
+      if (inBlock) {
+        if (ch === '*' && nxt === '/') { ranges.push({ s: blockStart, e: i + 2, k: 'comment' }); inBlock = false; i += 2; continue; }
+        i += 1; continue;
+      }
+      if (inStr) {
+        if (ch === '\\') { i += 2; continue; }
+        if (ch === inStr) { ranges.push({ s: strStart, e: i + 1, k: 'string' }); inStr = ''; strStart = -1; }
+        i += 1; continue;
+      }
+      // ★ 注释**只在行首**认（见上面"设计取舍"）
+      if (ch === '/' && nxt === '/' && atLineStart(i)) { inLine = true; lineStart = i; i += 2; continue; }
+      if (ch === '/' && nxt === '*' && atLineStart(i)) { inBlock = true; blockStart = i; i += 2; continue; }
+      if (ch === '"' || ch === "'" || ch === '`') { inStr = ch; strStart = i; i += 1; continue; }
+      i += 1;
+    }
+    // 未闭合（坏文件）⇒ 一律吃到文件尾，定位逻辑不会崩
+    if (inLine) ranges.push({ s: lineStart, e: src.length, k: 'comment' });
+    if (inBlock && blockStart >= 0) ranges.push({ s: blockStart, e: src.length, k: 'comment' });
+    if (inStr && strStart >= 0) ranges.push({ s: strStart, e: src.length, k: 'string' });
+    return ranges;
+  }
 
-    // 找起点的几种写法：export const / const + 后续 export
-    const patterns = [
-      /export\s+(?:const|let|var)\s+qqbotSettingsPage\s*=\s*/,
-      /(?:const|let|var)\s+qqbotSettingsPage\s*=\s*/,
-    ];
+  function parseSettingsPageFromSource(absFile, onMiss) {
+    let src = '';
+    try { src = readFileSync(absFile, 'utf8'); } catch (e) {
+      onMiss?.(`读取失败: ${(e && e.message) || e}`);
+      return null;
+    }
+
+    // 找起点：**行首锚定** + 失败继续找下一个（2026-11-30 修，两个真事故）
+    //
+    // 旧写法是 `re.exec(src)` 只取**第一个匹配**，然后 `if (src[start] !== '{') return null`。
+    // 于是只要有人在**注释/文档**里写一句 `export const qqbotSettingsPage = {...}`（最自然的写法，
+    // README 就这么教），解析器就先命中注释里那行：
+    //   · 注释里那行后面是反引号 ⇒ `src[start] !== '{'` ⇒ 直接放弃 ⇒ **设置页凭空消失**；
+    //   · 注释里那行恰好是 `= { title, desc, schema: [...] }` 这种示意写法 ⇒ 括号配对围住它
+    //     ⇒ `new Function` 求值抛 `Unexpected token ']'` ⇒ 同样消失。
+    // 两个事故都是本轮真踩到的（turn-once 是主人正在用的扩展！）。
+    //
+    // 找起点：**宽松正则 + 排除非代码区间 + 值必须是对象字面量**（2026-11-30，第四版）
+    //
+    // 演进（每版都是被真事故推着改的，别退回去）：
+    //   v1 `re.exec(src)` 只取第一个匹配、`src[start] !== '{'` 就放弃
+    //      ⇒ 注释里写一句声明串就让设置页**凭空消失**（turn-once 是主人正在用的扩展）
+    //   v2 加行首锚 `^[ \t]*` + `m`
+    //      ⇒ 挡住了注释里的匹配，但 **`/* 说明 *\/ export const …` 同行排版直接 null**（回归）
+    //   v3 加"注释区间排除"（只记注释）
+    //      ⇒ 正则字面量 `= /\/*/` 里的 `/*` 被当注释开头 ⇒ 未闭合吃到底 ⇒ **整份文件失效**（回归）
+    //   v4 **注释只在行首认** + 字符串区间一起记 + 去掉行首锚
+    //      ⇒ 不误认代码（正则、行内 `/*`）、也不漏挡注释/字符串里的假声明
+    //   v5（当前）字符串区间**软跳过** —— 见下
     let start = -1;
-    for (const re of patterns) {
-      const m = re.exec(src);
-      if (m) { start = m.index + m[0].length; break; }
+    {
+      const nonCode = scanNonCodeRanges(src);
+      const hitOf = (pos) => nonCode.find((r) => pos >= r.s && pos < r.e);
+      const patterns = [
+        /export\s+(?:const|let|var)\s+qqbotSettingsPage\s*=\s*/g,
+        /(?:const|let|var)\s+qqbotSettingsPage\s*=\s*/g,
+      ];
+      /** 落在「字符串区间」里的候选：可能是正则里的引号把区间划错了，先都记着兜底 */
+      const softs = [];
+      // 诊断计数**按位置去重**（两个 pattern 会命中同一处，否则日志里的数字会翻倍、徒增困惑）
+      const skippedCommentAt = new Set();
+      const skippedStringAt = new Set();
+      const notObjectAt = new Set();
+      for (const re of patterns) {
+        let m;
+        while ((m = re.exec(src)) !== null) {
+          const r1 = hitOf(m.index);
+          // ① 注释里的声明**一定是假的** ⇒ 硬跳过
+          if (r1 && r1.k === 'comment') { skippedCommentAt.add(m.index); continue; }
+          // ② 值必须是**对象字面量**：跳过 `=` 后面的空白再看
+          let p = m.index + m[0].length;
+          while (p < src.length) {
+            const c = src[p];
+            if (c === ' ' || c === '\t' || c === '\n' || c === '\r') { p += 1; continue; }
+            break;
+          }
+          if (src[p] !== '{') { notObjectAt.add(m.index); continue; }
+          const r2 = hitOf(p);
+          if (r2 && r2.k === 'comment') { skippedCommentAt.add(m.index); continue; }
+          // ③ 字符串区间里 ⇒ **软跳过**：正则字面量的引号（`/['"]/`）会把区间划错，
+          //    而"有人真把声明写进字符串字面量"的概率低得多。
+          //    所以先记为兜底候选，等不到干净候选再用它（v5 修：曾因此整份 null）。
+          if ((r1 && r1.k === 'string') || (r2 && r2.k === 'string')) {
+            skippedStringAt.add(m.index);
+            if (!softs.includes(p)) softs.push(p);   // ★ 去重（两个 pattern 会命中同一处）
+            continue;
+          }
+          start = p;
+          break;
+        }
+        if (start >= 0) break;
+      }
+      // 兜底：**只在唯一软候选时采用**（v6 修，2026-11-30）。
+      //   多个候选都被判成"在字符串区间里" ⇒ 说明扫描器对引号的判断**不可信**
+      //   ⇒ 宁可 null（用户看到"没有设置页"）也**不能给出假的那份** ——
+      //     假表单比 null 糟：用户会去填，存进 json 而扩展读的是真配置，数据对不上还察觉不到。
+      if (start < 0 && softs.length === 1) start = softs[0];
+      if (start < 0 && onMiss) {
+        // ★ 留痕（2026-11-30 审查 B2）：原来只 `return null`，面板那句"文件里没有 qqbotSettingsPage"
+        //   对"被注释/字符串区间排除"这种情况**完全误导**，排查得从头走一遍。
+        //   这里把真实原因回传给调用方（它写进 `qqbot-extpanel-diag.log`）。
+        // ⚠️ 数字是「**被跳过的正则匹配次数**」，不是"声明处数"：
+        //    两个 pattern（`export const …` 与 `const …`）会命中同一处声明各一次。
+        //    这么写免得看日志的人以为"注释里有 2 份声明"。
+        onMiss(`没找到可用声明（注释里跳过 ${skippedCommentAt.size} 次匹配，字符串区间里跳过 ${skippedStringAt.size} 次，`
+          + `值不是对象字面量 ${notObjectAt.size} 次；同一处声明会被两个正则各计一次）`);
+      }
     }
     if (start < 0) return null;
-    if (src[start] !== '{') return null;
 
     // 括号配对（跳过字符串/模板/注释里的括号）
     let depth = 0;
@@ -6222,17 +6371,24 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
       }
       i++;
     }
-    if (end < 0) return null;
+    if (end < 0) {
+      onMiss?.('括号不配对（声明可能跨了几百行，或语法有误）');
+      return null;
+    }
 
     const literal = src.slice(start, end);
     let page = null;
     try {
       // 只求值这个对象字面量；扩展本来就允许执行任意代码（handler），这里不引入新风险
       page = new Function('return (' + literal + ')')();
-    } catch {
+    } catch (e) {
+      onMiss?.(`求值失败: ${(e && e.message) || e}`);
       return null;
     }
-    if (!page || typeof page !== 'object') return null;
+    if (!page || typeof page !== 'object') {
+      onMiss?.('求值结果不是对象');
+      return null;
+    }
     return {
       title: String(page.title || ''),
       desc: String(page.desc || ''),
@@ -6251,8 +6407,9 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
     };
     // ① 先走源码解析（最稳，不依赖宿主 import 行为）
     try {
-      const parsed = parseSettingsPageFromSource(absFile);
-      diag('source-parse ' + (parsed ? ('ok schemaLen=' + parsed.schema.length) : 'miss'));
+      let missWhy = '';
+      const parsed = parseSettingsPageFromSource(absFile, (why) => { missWhy = why; });
+      diag('source-parse ' + (parsed ? ('ok schemaLen=' + parsed.schema.length) : ('miss: ' + missWhy)));
       if (parsed && parsed.schema.length > 0) return parsed;
     } catch (e) {
       diag('source-parse ERROR ' + String((e && e.message) || e));
