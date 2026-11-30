@@ -833,7 +833,12 @@ export function makeOutboundCtx(
     //   扩展若拿它当开关就会静默空转，所以留一条一次性告警，别让契约失真变成哑巴坑。
     isLastChunk: (() => {
       if (opts.isLastChunk === true) return true;
-      if (opts.phase !== 'turnEnd') warnIsLastChunkMissingOnce(logger);
+      // ⚠️ 2026-11-30（CodeRabbit #103）：**必须用 `opts.logger`，不能用本地 `logger`**。
+      //   本地那个是 `merged.logger ?? noop` —— 直接调 `makeOutboundCtx()` 且没传 logger 时它是空实现，
+      //   而 `warnIsLastChunkMissingOnce` 一进去就把 `isLastChunkWarned` 置 true ⇒
+      //   **告警被 noop 静默吞掉，之后经 runOutboundChain 的普通发送（有真 logger）也再也不打**。
+      //   只在真有 logger 时才消耗那一次机会。
+      if (opts.phase !== 'turnEnd' && opts.logger) warnIsLastChunkMissingOnce(opts.logger as { warn?: (m: string) => void });
       return false;
     })(),
     // ★ 只读 getter：扩展在 `await next()` 之后读它，可知下游有没有把这条杀掉

@@ -1,3 +1,40 @@
+## 1.13.40 (2026-11-30)
+
+### 合并社区 PR #103（@Bnnforce）+ 补 CodeRabbit 那条告警会丢的漏洞
+
+**① `/api/qqbot-settings/_debug` 必然 500（真 bug）**
+
+路由形参写的是 `_req`，函数体里却读 `req` ⇒ 每次请求抛 `ReferenceError`，被 `route()` 的 try/catch 兜成
+`{"error":"req is not defined"}` + 500。这个端点的定位恰恰是「远程访问被 403 时看这里」，
+坏了等于把排障路自己断掉。形参改回 `req`（一行）。
+
+**② `isLastChunk` 契约失真，扩展静默空转**
+
+`transport/outbound.ts` 的 `outboundHookFor()` 不传这个字段，而 1.13.29 起 `makeOutboundCtx()`
+按 `opts.isLastChunk === true` 算 ⇒ **普通发送路径恒为 `false`**。
+
+于是任何写 `if (ctx.isLastChunk === false) return next()` 的扩展，**每条消息都在第一步退出**：
+装载日志正常、却从不生效、**没有任何 warn**。社区报告里一个真实扩展（气泡拆分）整条链路因此失效。
+
+本版**不改语义**（给普通块硬判 `true` 同样是错的——确实无法预知后面还有没有），只补可观测性：
+
+- send 阶段拿到 `false` 时打**一次性 warn**，指向正确判据 `phase === 'turnEnd'`
+- 修正 `OutboundCtx.isLastChunk` 的类型注释（原文写「示范就看它」，与文档相反，正是误导来源）
+
+**③ 补 CodeRabbit 抓到的那条：告警会被 noop logger 静默吞掉**
+
+`makeOutboundCtx()` 在没传 `opts.logger` 时用空操作 logger，而 `warnIsLastChunkMissingOnce()`
+**一进去就把 `isLastChunkWarned` 置 true** ⇒ 这次告警打在 noop 上，之后经 `runOutboundChain`
+的普通发送（有真 logger）也**再也不打**。
+
+改成只在 `opts.logger` 存在时才消耗那一次机会。
+
+### 测试
+
+`src/settings-host-routes.test.ts` 新增回归：`GET /api/qqbot-settings/_debug` 返回 200 且带
+`hostHeader` / `hostTrusted`（只断言「不因缺参而 500」，不绑环境相关的具体值）。
+
+---
 ## 1.13.39 (2026-11-29)
 
 ### 出站扩展：turnEnd 的改写真正生效 + 回合内定位 + 「回合末汇总发送」扩展示范
