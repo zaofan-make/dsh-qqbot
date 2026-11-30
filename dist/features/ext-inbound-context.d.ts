@@ -99,6 +99,19 @@ export interface ExtRunEnv {
     apiCall?: unknown;
     /** 插件自己的 cordis Context —— 统一能力包里的 `kernel`（"遥控器"） */
     kernel?: unknown;
+    /**
+     * ★ 2026-11-30：**切当前会话的权限档**（与 `/perm` 同一条底层调用）。
+     *
+     * 挂载点（gateway/middleware-setup.ts）用 `manager.switchPermissionPreset(scope, peerId, name)`
+     * 实现它 —— scope/peerId 由挂载点从**这条消息**推出来并在闭包里绑定，扩展只管传档名。
+     * 档名走宿主的 `dsh-permission-presets`：`read-only` / `workspace-write` / `danger-full-access`。
+     *
+     * 拿不到（没装配 permissionPresets / 解析不出会话坐标）⇒ 返回 `{ ok:false, msg }`，不抛。
+     */
+    switchPermissionPreset?: (preset: string) => Promise<{
+        ok: boolean;
+        msg: string;
+    }>;
 }
 /** `silentInto` 的结果码（审计的 `result` 与 `ctx.extState.silentInto` 共用这一套词） */
 export type SilentIntoResult = 

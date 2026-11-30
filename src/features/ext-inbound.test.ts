@@ -1087,6 +1087,9 @@ describe('入站扩展·审计（audit.jsonl）', () => {
     expect(raw.join('\n')).not.toContain('x'.repeat(200));      // 整条 500 字没被塞进去
   });
 
+  // ⚠️ 这条要灌 2200 次**同步**审计写盘（约 660KB），实测慢机器上要 5~6 秒 ——
+  //    默认 5s 超时会在正常机器上偶发飘红（2026-11-30 实测 5.19s/5.78s）。
+  //    它测的是轮转逻辑，不是性能，所以给足余量。
   it('审计文件有轮转上限（超过 512KB 就改名成 .1，不无限涨）', async () => {
     const exts = [asBoth('big.mjs', async (c, n) => {
       X(c).rewrite({ text: 'y'.repeat(100), reason: 'z'.repeat(200) });
@@ -1100,7 +1103,7 @@ describe('入站扩展·审计（audit.jsonl）', () => {
     await runFullChain(exts, groupMsg());
     const rotated = join(dirname(extStatePath(dataRoot, 'big.mjs')), 'audit.jsonl.1');
     expect(() => readFileSync(rotated, 'utf8')).not.toThrow();   // 旧账被挪到 .1
-  });
+  }, 30_000);
 });
 
 // ══════════════════════════════════════════════════════════════

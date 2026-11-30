@@ -106,10 +106,17 @@ export declare function captureSegment(sessionKey: unknown, opts?: {
  *   "唤醒时定格、之后不变" 这条契约实际是假的。
  */
 export declare function getPrevSegment(sessionKey: unknown): SegmentSnapshot | undefined;
-/** 当前累积但还没唤醒的那段（调试/诊断用） */
+/**
+ * 当前累积但还没唤醒的那段（调试/诊断用）。
+ *
+ * ★ 2026-11-30：也用于**唤醒前**的决策（入站扩展的 `ctx.pendingSegment()`）——
+ *   那时这段还没定格成快照，`getPrevSegment()` 拿到的是**上一次**唤醒那段（滞后一拍）。
+ *   返回可写副本，别把内部数组交出去。
+ */
 export declare function peekPendingSegment(sessionKey: unknown): {
     items: SegmentItem[];
     ownerCount: number;
+    total: number;
 } | undefined;
 /** 清掉某会话的台账（会话销毁 / 重置时用） */
 export declare function clearSegment(sessionKey: unknown): void;

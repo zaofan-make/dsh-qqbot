@@ -38,7 +38,7 @@
  * `clickCount` / `reloadSelf` 等**卡片专属**成员，给工具/命令用只会让作者困惑。
  * 这里只做「三套共有」的那一层，实现上仍是同一批底层原语（sender / session / token）。
  */
-import { getPrevSegment } from './segment-ledger.js';
+import { getPrevSegment, peekPendingSegment } from './segment-ledger.js';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { registerExtToolCard } from './ext-tool-cards.js';
 import { dirname, join } from 'node:path';
@@ -164,6 +164,25 @@ export function makeExtCaps(deps) {
             }
             catch (err) {
                 noteDeliver('prevSegment', false, err);
+                return undefined;
+            }
+        },
+        // ★ 2026-11-30：**正在累积、还没唤醒**的那段。
+        //   和 prevSegment 的差别只有一个但很关键：prevSegment 是"上一次唤醒定格的"，滞后一拍；
+        //   这个才是"马上要唤醒的这段"—— 入站扩展判"这一回合给多大权限/该不该接话"要靠它。
+        pendingSegment: () => {
+            try {
+                const sc = String(deps.scope ?? '');
+                const pid = String(deps.peerId ?? '');
+                if (!sc || !pid) {
+                    noteDeliver('pendingSegment', false, new Error(`缺少会话坐标 scope=${sc || '(空)'} peerId=${pid || '(空)'}`));
+                    return undefined;
+                }
+                // 还没消息 = 预期情况（本会话这一段刚被唤醒清空过），保持静默
+                return peekPendingSegment(`${sc}:${pid}`);
+            }
+            catch (err) {
+                noteDeliver('pendingSegment', false, err);
                 return undefined;
             }
         },

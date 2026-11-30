@@ -32,7 +32,20 @@ export interface OutboundCtx {
     turnId: string;
     /** 本回合内的第几个正文块（从 0 起） */
     chunkIndex: number;
-    /** **是否本回合最后一个正文块** —— 示范（按正文配表情包）就看它，避免每块都配一张 */
+    /**
+     * **是否本回合最后一个正文块**。
+     *
+     * ⚠️ 2026-11-30 契约修正：**不要用它做「只在最后一块动手」的开关** —— 该值恒为 `false`。
+     *
+     * 背景：`transport/outbound.ts` 的 `outboundHookFor()` **不传**这个字段
+     * （那里也写着「普通块在发送那一刻无法知道后面还有没有，硬给只会误导」），
+     * 而 `makeOutboundCtx()` 从 1.13.29 起把它改成了 `opts.isLastChunk === true`
+     * ⇒ 不传就是 `false`。于是任何 `if (ctx.isLastChunk === false) return next()` 的扩展
+     * **永远在第一条就退出**（实测：一个真实扩展因此整条链路失效）。
+     *
+     * 想做「回合最后一次」请判 `ctx.phase === 'turnEnd'`（那条路径显式传 `isLastChunk: true`）。
+     * 本字段保留只为兼容 turnEnd 路径的旧写法。
+     */
     isLastChunk: boolean;
     /**
      * ★ 2026-11-29：**本条出站是否已被消灭**（只读）。
