@@ -75,4 +75,17 @@ describe('QQBot settings host routes', () => {
     expect(await request('GET', '/api/qqbot-settings/presets/files?id=missing')).toMatchObject({ status: 404 });
     expect(await request('GET', '/api/qqbot-settings/presets/file?id=missing&name=agent.cordis.yml')).toMatchObject({ status: 400 });
   });
+
+  /**
+   * 2026-11-30 回归：`/_debug` 曾把处理器形参写成 `(_req, res)`，
+   * 函数体里却读 `req.headers` / `req.url` ⇒ **必然 ReferenceError ⇒ 500**。
+   * 而它恰恰是「远程访问被 403 时该看哪里」的诊断入口，坏了等于自断排障路。
+   * 这条断言只关心「不因缺参而 500」，不关心具体字段值。
+   */
+  it('serves the debug endpoint without a missing-parameter crash', async () => {
+    const res = await request('GET', '/api/qqbot-settings/_debug');
+    expect(res.status).toBe(200);
+    expect(res.body).toHaveProperty('hostHeader');
+    expect(res.body).toHaveProperty('hostTrusted');
+  });
 });
