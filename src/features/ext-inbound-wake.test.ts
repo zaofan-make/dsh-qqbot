@@ -91,18 +91,26 @@ function wakeExt(file: string, onWake: (w: WakeContext) => unknown): InboundExte
 let root = '';
 let dataRoot = '';
 
+/**
+ * 实例身份（`configureInboundWakeRunner` / `runWakeHooks` 的 key）。
+ * 2026-11-30 起用**对象**而不是 appId —— 同一个 appId 起两个实例时 appId 不唯一，
+ * 后登记的会覆盖前一个（CodeRabbit #104 的 Major）。
+ */
+const OWNER_A = { name: 'instance-A' };
+const OWNER_B = { name: 'instance-B' };
+
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'dsh-ext-wake-'));
   dataRoot = join(root, 'data');
   __resetInboundExtensionsForTest();
-  configureInboundWakeRunner('APP-A', undefined);
-  configureInboundWakeRunner('APP-B', undefined);
+  configureInboundWakeRunner(OWNER_A, undefined);
+  configureInboundWakeRunner(OWNER_B, undefined);
 });
 
 afterEach(() => {
   __resetInboundExtensionsForTest();
-  configureInboundWakeRunner('APP-A', undefined);
-  configureInboundWakeRunner('APP-B', undefined);
+  configureInboundWakeRunner(OWNER_A, undefined);
+  configureInboundWakeRunner(OWNER_B, undefined);
   clearSegment('group:G1');
   clearSegment('c2c:U1');
   try { rmSync(root, { recursive: true, force: true }); } catch { /* Windows 偶发占用 */ }
@@ -201,6 +209,42 @@ describe('runWakeExtensions', () => {
     expect(lines.some((l) => l.includes('预算'))).toBe(true);
   });
 
+  it('★#10 钩子**成功返回**后，它注册的迟到切换也必须作废', async () => {
+    // CodeRabbit #104：原来只在超时/异常时置 expired。钩子若注册了延迟回调并保留 wake，
+    // 那个回调会在 agent.followup() 之后才切权限 —— 切的是下一回合的合同。
+    const { logger } = makeLogger();
+    const late: string[] = [];
+    const exts = [wakeExt('late-timer.mjs', (w) => {
+      setTimeout(() => {
+        void w.switchPermissionPreset('danger-full-access').then((r) => late.push(String(r?.ok)));
+      }, 30);
+      // 同步返回（不算超时）
+    })];
+
+    const r = await runWakeExtensions(exts, wakeOf({
+      logger,
+      switchPermissionPreset: async () => ({ ok: true, msg: 'ok' }),
+    }), logger);
+    expect(r.ran).toBe(1);                       // 钩子本身是成功的
+
+    await new Promise((res) => setTimeout(res, 90));
+    expect(late).toEqual(['false']);             // ★ 但它的迟到切换被拒（抹掉 finally 里那行会变成 ['true']）
+  });
+
+  it('★#9 预算从"钩子开始前"计时（同步阶段不能白吃预算后又多等一整轮）', async () => {
+    const { logger } = makeLogger();
+    const exts = [wakeExt('sync-busy.mjs', () => {
+      const t = Date.now();
+      while (Date.now() - t < 120) { /* 同步忙 120ms */ }
+      return new Promise(() => { /* 之后永不 resolve */ });
+    })];
+    const started = Date.now();
+    await runWakeExtensions(exts, wakeOf({ logger }), logger, { timeoutMs: 80 });
+    const cost = Date.now() - started;
+    // 旧实现：120(同步) + 80(计时器晚装) ≈ 200ms+；新实现：计时器与同步阶段重叠 ⇒ 应 < 200ms
+    expect(cost).toBeLessThan(400);              // 宽松上界（机器慢也不误伤），只防"翻倍"那种实现
+  });
+
   it('一个 onWake 都没有 ⇒ 零成本空转（不抛、不告警）', async () => {
     const { logger, lines } = makeLogger();
     const r = await runWakeExtensions([], wakeOf(), logger);
@@ -252,34 +296,53 @@ describe('runWakeExtensions', () => {
 // ══════════════════════════════════════════════════════════════
 
 describe('runWakeHooks / configureInboundWakeRunner', () => {
-  it('★ 按 appId 分桶：A 登记的运行器不会被 B 触发', async () => {
+  it('★ 按实例对象分桶：A 登记的运行器不会被 B 触发', async () => {
     const hitA: string[] = [];
     const hitB: string[] = [];
-    configureInboundWakeRunner('APP-A', async (w) => {
-      const r = await runWakeExtensions([wakeExt('a.mjs', () => { hitA.push(w.peerId); })], w.logger);
-      return r;
-    });
-    configureInboundWakeRunner('APP-B', async (w) => {
-      const r = await runWakeExtensions([wakeExt('b.mjs', () => { hitB.push(w.peerId); })], w.logger);
-      return r;
-    });
+    // ⚠️ 扩展回调用**它自己的参数**（`(x) =>`）—— 2026-11-30 CodeRabbit 指出：
+    //    原来写成 `() => hitA.push(w.peerId)` 用的是**外层闭包**的 w，
+    //    所以把 `runWakeExtensions(exts, w.logger)` 的参数传错也测不出来（假绿）。
+    configureInboundWakeRunner(OWNER_A, async (w) =>
+      runWakeExtensions([wakeExt('a.mjs', (x) => { hitA.push(x.peerId); })], w, w.logger));
+    configureInboundWakeRunner(OWNER_B, async (w) =>
+      runWakeExtensions([wakeExt('b.mjs', (x) => { hitB.push(x.peerId); })], w, w.logger));
 
-    await runWakeHooks('APP-A', wakeOf({ peerId: 'G-A' }));
+    await runWakeHooks(OWNER_A, wakeOf({ peerId: 'G-A' }));
     expect(hitA).toEqual(['G-A']);
     expect(hitB).toHaveLength(0);      // ★ 反向断言：B 一点都没被碰
 
-    await runWakeHooks('APP-B', wakeOf({ peerId: 'G-B' }));
+    await runWakeHooks(OWNER_B, wakeOf({ peerId: 'G-B' }));
     expect(hitB).toEqual(['G-B']);
     expect(hitA).toEqual(['G-A']);
   });
 
-  it('没登记的 appId ⇒ 直通（不抛），运行器抛错也吞成 failed', async () => {
+  it('★ Major 回归：**同一个 appId** 的两个实例互不覆盖（旧版用 appId 做键会串）', async () => {
+    // 两个实例 appId 相同、config 对象不同 —— 这是"同号多开"的真实形状
+    const inst1 = { appId: 'SAME-APP', tag: '1' };
+    const inst2 = { appId: 'SAME-APP', tag: '2' };
+    const hits: string[] = [];
+    configureInboundWakeRunner(inst1, async (w) =>
+      runWakeExtensions([wakeExt('one.mjs', () => { hits.push('inst1'); })], w, w.logger));
+    configureInboundWakeRunner(inst2, async (w) =>
+      runWakeExtensions([wakeExt('two.mjs', () => { hits.push('inst2'); })], w, w.logger));
+
+    await runWakeHooks(inst1, wakeOf({ peerId: 'P1' }));
+    await runWakeHooks(inst2, wakeOf({ peerId: 'P2' }));
+    expect(hits).toEqual(['inst1', 'inst2']);   // ★ 各自跑各自的（旧版会变成 ['inst2','inst2']）
+
+    // 卸载 inst1 不能影响 inst2（旧版会一起摘掉）
+    clearInboundWakeRunner(inst1);
+    await runWakeHooks(inst2, wakeOf({ peerId: 'P3' }));
+    expect(hits).toEqual(['inst1', 'inst2', 'inst2']);
+  });
+
+  it('没登记的实例 ⇒ 直通（不抛），运行器抛错也吞成 failed', async () => {
     const { logger } = makeLogger();
-    const none = await runWakeHooks('APP-NEVER', wakeOf({ logger }));
+    const none = await runWakeHooks({ appId: 'APP-NEVER' }, wakeOf({ logger }));
     expect(none.ran).toBe(0);
 
-    configureInboundWakeRunner('APP-A', async () => { throw new Error('runner-boom'); });
-    const boom = await runWakeHooks('APP-A', wakeOf({ logger }));
+    configureInboundWakeRunner(OWNER_A, async () => { throw new Error('runner-boom'); });
+    const boom = await runWakeHooks(OWNER_A, wakeOf({ logger }));
     expect(boom.ran).toBe(0);
     expect(boom.failed[0]!.error).toContain('runner-boom');
   });
@@ -287,14 +350,14 @@ describe('runWakeHooks / configureInboundWakeRunner', () => {
   it('★B4 clearInboundWakeRunner 摘掉后不再触发（卸载不残留死引用）', async () => {
     const { logger } = makeLogger();
     let hit = 0;
-    configureInboundWakeRunner('APP-X', async (w) =>
-      runWakeExtensions([wakeExt('x.mjs', () => { hit += 1; })], w.logger));
+    configureInboundWakeRunner(OWNER_A, async (w) =>
+      runWakeExtensions([wakeExt('x.mjs', () => { hit += 1; })], w, w.logger));
 
-    await runWakeHooks('APP-X', wakeOf({ logger }));
+    await runWakeHooks(OWNER_A, wakeOf({ logger }));
     expect(hit).toBe(1);
 
-    clearInboundWakeRunner('APP-X');
-    await runWakeHooks('APP-X', wakeOf({ logger }));
+    clearInboundWakeRunner(OWNER_A);
+    await runWakeHooks(OWNER_A, wakeOf({ logger }));
     expect(hit).toBe(1);          // ★ 摘掉之后一次都不该再跑
   });
 });

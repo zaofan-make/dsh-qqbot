@@ -464,8 +464,14 @@ export async function loadInboundExtensions(opts: LoadInboundOptions): Promise<I
       //   两个目录下的同名扩展（各自 pack 里的 breaker.mjs）原本共享一份熔断计数：
       //   A 被熔断会连带停掉 B 的消灭/静默能力，诊断里还看不出是谁。
       resetBreaker(ext.path || ext.file);
-      // 身份 = 中间件函数引用（同一模块重复装载时是同一个引用 → 不会重复 dispose）
-      { const km = knownOf(dataRoot); if (!km.has(ext.middleware)) km.set(ext.middleware, ext); }
+      // 身份 = **模块绝对路径**（2026-11-30 CodeRabbit #104 Minor 修：原来用中间件函数引用）
+      //
+      // 为什么不能再用函数引用：只导出 `onWake`（或只导出 `onInbound`）的扩展，
+      // 其 `middleware` 都指向**同一个** `passThrough` 占位函数 ⇒ Map 里只记得下第一个，
+      // 第二个的 `dispose()` 永远不会被调用（它注册的计时器/监听器留在进程里）。
+      // 用路径是稳定的：同一模块重复装载（热重载生成新模块对象）仍是同一个 key ⇒ 仍然去重，
+      // 且不同文件天然不同。
+      { const km = knownOf(dataRoot); const key = ext.path || ext.file; if (!km.has(key)) km.set(key, ext); }
     } catch (err) {
       result.skipped += 1;
       logger.warn(`[ext-inbound] ✗ ${f} 装载失败(已跳过, 不影响其它入站扩展): ${err instanceof Error ? err.message : String(err)}`);
@@ -742,6 +748,14 @@ export interface WakeRunResult {
 function guardedWakeOf(wake: WakeContext, state: { expired: boolean }): WakeContext {
   const guarded: WakeContext = {
     ...wake,
+    // ★ `segment` 必须给每个钩子**一份独立深拷贝**（2026-11-30 CodeRabbit #104 Minor）：
+    //   `captureSegment()` 只 `Object.freeze(snap.items)`（冻结**数组**，不冻结元素），
+    //   而同一批钩子共享同一个 snap ⇒ 第一个钩子改 `items[0].s` 会让后面的读到改后的值，
+    //   等于"一个扩展能改写别人的判据"。深拷贝后各看各的。
+    segment: {
+      ...wake.segment,
+      items: Array.isArray(wake.segment?.items) ? wake.segment.items.map((it) => ({ ...it })) : [],
+    },
     switchPermissionPreset: async (preset: string) => {
       if (state.expired) return { ok: false, msg: 'onWake 已超时，本次切换已作废（不许迟到生效）' };
       try { return await wake.switchPermissionPreset(preset); }
@@ -787,17 +801,21 @@ export async function runWakeExtensions(
     const per = { expired: false };
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await Promise.race([
-        Promise.resolve(ext.onWake!(guardedWakeOf(wake, per))),
-        new Promise<void>((_resolve, reject) => {
-          timer = setTimeout(() => {
-            per.expired = true;          // ★ 先置位再 reject：让它的迟到动作立即作废
-            reject(new Error(`onWake 超过 ${left}ms`));
-          }, left);
-          // 不让一个告警计时器把进程吊着（Node 才有 unref，浏览器/测试环境没有）
-          (timer as unknown as { unref?: () => void }).unref?.();
-        }),
-      ]);
+      // ★ 计时器必须**先装**再调钩子（2026-11-30 CodeRabbit #104 Minor）：
+      //   原来把 `ext.onWake(...)` 直接写在 Promise.race 的第一个元素里 —— 数组元素**按顺序求值**，
+      //   所以钩子先同步跑完才轮到装计时器。钩子若同步忙 1000ms 再返回未完成 promise，
+      //   实际等待会变成 1000 + 1500 = 2500ms，而不是约定的 1500ms。
+      const timeoutP = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          per.expired = true;          // ★ 先置位再 reject：让它的迟到动作立即作废
+          reject(new Error(`onWake 超过 ${left}ms`));
+        }, left);
+        // 不让一个告警计时器把进程吊着（Node 才有 unref，浏览器/测试环境没有）
+        (timer as unknown as { unref?: () => void }).unref?.();
+      });
+      // 钩子放进微任务：保证计时器已装好之后再调用
+      const hookP = Promise.resolve().then(() => ext.onWake!(guardedWakeOf(wake, per)));
+      await Promise.race([hookP, timeoutP]);
       out.ran += 1;
     } catch (err) {
       per.expired = true;               // 超时/异常：拦住它之后可能还有的异步尾巴
@@ -806,49 +824,72 @@ export async function runWakeExtensions(
       logger.warn?.(`[ext-inbound] ${ext.file} 的 onWake 失败(已忽略, 回合照常开始): ${msg}`);
     } finally {
       if (timer) clearTimeout(timer);
+      // ★ **成功也要失效**（2026-11-30 CodeRabbit #104 Minor）：
+      //   钩子返回后再注册的延迟回调（`setTimeout(() => switchPermissionPreset(...))`）
+      //   会在 agent.followup() 之后才切权限 —— 那切的是下一回合的合同。
+      //   钩子执行期间**正常 await** 的切换不受影响（那时 expired 还是 false）。
+      per.expired = true;
     }
   }
   return out;
 }
 
 /**
- * 唤醒前运行器登记表（`appId` → 运行器）。
+ * 唤醒前运行器登记表：**实例对象 → 运行器**（`WeakMap`，2026-11-30 第三版）。
  *
- * 为什么要这一层：`onWake` 的调用点在 **transport 层**（`inbound.ts` 的 `handleInbound`），
- * 那里没有"当前生效的扩展列表"（列表在 `gateway/middleware-setup.ts` 的 `inboundExts` 里，
- * 按实例各一份）。照出站 `configureOutboundExtensions` 的老办法：启动时登记，调用时查表。
- * 键用 appId ⇒ 同进程多机器人不会串台（A 的钩子不会被 B 的消息触发）。
+ * ## 演进（每一版都因为"身份键不唯一"被打回来）
+ *
+ * | 版本 | 键 | 问题 |
+ * |---|---|---|
+ * | v1 | `appId`（字符串） | **同一个 appId 起两个实例时互相覆盖**：A 的消息会跑 B 的扩展列表；卸载一个会把另一个的运行器一起摘掉 |
+ * | v2 | `appId` + 引用计数 | 只解决"摘错"，没解决"覆盖"（CodeRabbit #104 指出） |
+ * | **v3（当前）** | **`config` 对象本身**（`WeakMap`） | 每个实例一份 `config` ⇒ 天然唯一；且不持有强引用（实例销毁即可回收） |
+ *
+ * ## 三条纪律
+ *
+ * ① **登记点与查询点必须是同一个对象引用**。两边都传 `config`（`bootstrap` 为每个实例只建一份）；
+ *    绝不能一边传 `config`、一边传 `{ appId }` 之类的字面量 —— 那会永远 miss。
+ * ② `WeakMap` **不可枚举** ⇒ 不能用来做诊断列表；统计请用独立的计数器（见 `wakeRunnerCount()`）。
+ * ③ 卸载时用 `registerDispose` 那个 `config` 引用调 `clearInboundWakeRunner(config)`，
+ *    只摘自己那一份。
  */
-const wakeRunnerByApp = new Map<string, (wake: WakeContext) => Promise<WakeRunResult>>();
+const wakeRunnerByOwner = new WeakMap<object, (wake: WakeContext) => Promise<WakeRunResult>>();
+
+/** 当前登记了几个运行器（`WeakMap` 不可枚举，只能靠计数；仅诊断用） */
+let wakeRunnerCount = 0;
 
 /** 登记/摘除本实例的唤醒前运行器（`fn` 省略 = 摘除） */
 export function configureInboundWakeRunner(
-  appId: string,
+  owner: object,
   fn?: (wake: WakeContext) => Promise<WakeRunResult>,
 ): void {
-  const k = String(appId ?? '');
-  if (!k) return;
-  if (typeof fn === 'function') wakeRunnerByApp.set(k, fn);
-  else wakeRunnerByApp.delete(k);
+  if (!owner || typeof owner !== 'object') return;   // 拿不到实例身份就 fail-closed（不登记）
+  if (typeof fn === 'function') {
+    if (!wakeRunnerByOwner.has(owner)) wakeRunnerCount += 1;
+    wakeRunnerByOwner.set(owner, fn);
+  } else if (wakeRunnerByOwner.delete(owner)) {
+    wakeRunnerCount = Math.max(0, wakeRunnerCount - 1);
+  }
 }
 
 /**
- * 按 appId 摘掉运行器（卸载 / 网关重建时用）。
+ * 按实例摘掉运行器（卸载 / 网关重建时用）。
  *
- * 为什么单独一个函数：`disposeInboundExtensions(logger, dataRoot)` 是**按 dataRoot 分桶**的，
- * 拿不到 appId —— 而这里按 appId 分桶。硬塞进去会把同进程**另一个实例**的运行器一起摘掉。
- * 所以由挂载点（它手上同时有 config.appId）在卸载时显式调一次。
- *
- * 不摘的后果：运行器闭包一直持着**旧的** `inboundExts` 数组与旧 logger。
- * 同 appId 重建会覆盖（无害），但"卸载后不再重建"的场景就永久残留一份死引用。
+ * 保留成独立函数而不是"`configureInboundWakeRunner(owner)`"：
+ * 调用点写成带名的调用更不容易传错参数（这个坑本轮已经踩过一次）。
  */
-export function clearInboundWakeRunner(appId: string): void {
-  wakeRunnerByApp.delete(String(appId ?? ''));
+export function clearInboundWakeRunner(owner: object): void {
+  configureInboundWakeRunner(owner);
 }
 
-/** 按 appId 跑一遍登记的 onWake 扩展；没登记（=没装扩展点/已卸载）直接返回空结果 */
-export async function runWakeHooks(appId: string, wake: WakeContext): Promise<WakeRunResult> {
-  const fn = wakeRunnerByApp.get(String(appId ?? ''));
+/** 诊断：当前登记了几个（`WeakMap` 查不了长度，只能给计数） */
+export function wakeRunnerCountOf(): number {
+  return wakeRunnerCount;
+}
+
+/** 按**实例对象**跑一遍登记的 onWake 扩展；没登记（=没装扩展点/已卸载）直接返回空结果 */
+export async function runWakeHooks(owner: object, wake: WakeContext): Promise<WakeRunResult> {
+  const fn = owner && typeof owner === 'object' ? wakeRunnerByOwner.get(owner) : undefined;
   if (!fn) return { ran: 0, failed: [], timedOut: false };
   try {
     return await fn(wake);

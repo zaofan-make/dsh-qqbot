@@ -263,7 +263,7 @@ pluginCtx) {
     //   本实例的 inboundExts，所以照出站的老办法登记；键用 appId ⇒ 多机器人不串台。
     //   ⚠️ `inboundExts` 是**可变数组 + 代理语义**：热重载只换内容不换引用，所以闭包里捕它
     //     就能跟着热更新走，别把数组快照进闭包。
-    configureInboundWakeRunner(config.appId, (wake) => runWakeExtensions(inboundExts, wake, logger));
+    configureInboundWakeRunner(config, (wake) => runWakeExtensions(inboundExts, wake, logger));
     // ── 出站扩展（第六套扩展点，2026-10-16 主人定）──────────────────────────────
     //   `{dataRoot}/.qqbot-extensions/outbound/*.mjs` 由 transport/outbound-buffer 的
     //   `sendRichOutbound` 在**发送前**调 `runOutboundChain` 生效（改正文 / 消灭这条 / 补发媒体）。

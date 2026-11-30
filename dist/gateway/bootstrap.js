@@ -1390,7 +1390,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             //      （appId 相同就分不开）；真要同号多开，重启另一个实例即可恢复。
             try {
                 const inbound = await import('../features/ext-inbound.js');
-                inbound.clearInboundWakeRunner(config.appId);
+                inbound.clearInboundWakeRunner(config);
             }
             catch (err) {
                 logger.warn?.(`[ext-inbound] 摘除 onWake 运行器异常(已忽略): ${err instanceof Error ? err.message : String(err)}`);

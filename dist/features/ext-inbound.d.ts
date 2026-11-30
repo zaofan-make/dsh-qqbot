@@ -219,20 +219,18 @@ export declare function runWakeExtensions(exts: InboundExtension[], wake: WakeCo
     timeoutMs?: number;
 }): Promise<WakeRunResult>;
 /** 登记/摘除本实例的唤醒前运行器（`fn` 省略 = 摘除） */
-export declare function configureInboundWakeRunner(appId: string, fn?: (wake: WakeContext) => Promise<WakeRunResult>): void;
+export declare function configureInboundWakeRunner(owner: object, fn?: (wake: WakeContext) => Promise<WakeRunResult>): void;
 /**
- * 按 appId 摘掉运行器（卸载 / 网关重建时用）。
+ * 按实例摘掉运行器（卸载 / 网关重建时用）。
  *
- * 为什么单独一个函数：`disposeInboundExtensions(logger, dataRoot)` 是**按 dataRoot 分桶**的，
- * 拿不到 appId —— 而这里按 appId 分桶。硬塞进去会把同进程**另一个实例**的运行器一起摘掉。
- * 所以由挂载点（它手上同时有 config.appId）在卸载时显式调一次。
- *
- * 不摘的后果：运行器闭包一直持着**旧的** `inboundExts` 数组与旧 logger。
- * 同 appId 重建会覆盖（无害），但"卸载后不再重建"的场景就永久残留一份死引用。
+ * 保留成独立函数而不是"`configureInboundWakeRunner(owner)`"：
+ * 调用点写成带名的调用更不容易传错参数（这个坑本轮已经踩过一次）。
  */
-export declare function clearInboundWakeRunner(appId: string): void;
-/** 按 appId 跑一遍登记的 onWake 扩展；没登记（=没装扩展点/已卸载）直接返回空结果 */
-export declare function runWakeHooks(appId: string, wake: WakeContext): Promise<WakeRunResult>;
+export declare function clearInboundWakeRunner(owner: object): void;
+/** 诊断：当前登记了几个（`WeakMap` 查不了长度，只能给计数） */
+export declare function wakeRunnerCountOf(): number;
+/** 按**实例对象**跑一遍登记的 onWake 扩展；没登记（=没装扩展点/已卸载）直接返回空结果 */
+export declare function runWakeHooks(owner: object, wake: WakeContext): Promise<WakeRunResult>;
 /**
  * 只把 ctx 的动作 API 提前挂上（不跑任何扩展）。
  * 正常使用不必调 —— 两个运行器都会自动挂；需要它的场景是调用方自己写了

@@ -258,9 +258,17 @@ export interface ExtInboundCaps {
    *
    * @example
    * ```js
-   * const seg = ctx.prevSegment?.();
-   * if (seg?.hasOwner) await ctx.switchPermissionPreset('danger-full-access');
-   * else await ctx.switchPermissionPreset('read-only');
+   * // ✅ 推荐：在「唤醒前」挂点里用 wake.segment（刚定格的那段，不会滞后）
+   * export async function onWake(wake) {
+   *   const ownerSpoke = wake.segment.items.some((it) => wake.owners.includes(it.s));
+   *   await wake.switchPermissionPreset(ownerSpoke ? 'danger-full-access' : 'read-only');
+   * }
+   *
+   * // ⚠️ 在早/晚挂点（onInbound / onDecide）里**别用** `ctx.prevSegment()` ——
+   * //   那是**上一次**唤醒的快照，会滞后一拍（上一段有主人、这一段的只有群友时，仍会放权）。
+   * //   要按"马上要唤醒的这段"判，用 `ctx.pendingSegment()`：
+   * const seg = ctx.pendingSegment?.();
+   * if (seg && seg.ownerCount > 0) await ctx.switchPermissionPreset('danger-full-access');
    * ```
    */
   switchPermissionPreset(preset: string): Promise<{ ok: boolean; msg: string }>;

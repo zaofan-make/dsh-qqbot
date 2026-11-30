@@ -5529,13 +5529,17 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
       let st = null;
       try { st = statSync(full); } catch { continue; }
       if (!st.isFile()) continue;
-      // 读文件头，看有没有声明「设置页」（约定：文件里出现 qqbotSettingsPage 或 export const settingsPage）
+      // 读文件，看有没有声明「设置页」（约定：文件里出现 qqbotSettingsPage 或 export const settingsPage）
+      // ★ 2026-11-30 去掉 `.slice(0, 4096)`（CodeRabbit #104）：`readFileSync` 本来就已读全文，
+      //   截断只是让"声明写在文件后半"的扩展在**列表里不显示 ⚙ 按钮**，而点进去（读全文）其实是有的
+      //   —— 两处口径不一致，比"多一次正则匹配"糟得多。
+      //   代价：正则可能在**注释**里命中 ⇒ 列表显示有设置页、点开却为空（fail-open 方向，可接受）。
       let hasSettings = false;
       let title = '';
       try {
-        const head = readFileSync(full, 'utf8').slice(0, 4096);
-        hasSettings = /qqbotSettingsPage|export\s+const\s+settingsPage/.test(head);
-        const m = /qqbotSettingsPage[\s\S]{0,200}?title\s*:\s*['"]([^'"]+)['"]/.exec(head);
+        const text = readFileSync(full, 'utf8');
+        hasSettings = /qqbotSettingsPage|export\s+const\s+settingsPage/.test(text);
+        const m = /qqbotSettingsPage[\s\S]{0,200}?title\s*:\s*['"]([^'"]+)['"]/.exec(text);
         if (m) title = m[1];
       } catch { /* 读不了就当没有 */ }
       out.push({
@@ -6203,9 +6207,6 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
    *
    * ## 已知边界（低概率，未修，遇到再处理）
    *
-   *   · **正则字面量里的引号**（形如"匹配单引号"的正则）：那个引号会被当字符串开头，
-   *     导致后面的引号配对错乱、注释漏认 ⇒ 这种情况下"注释里的假声明"可能重新生效。
-   *     修它需要完整 JS 词法分析（得先认出正则），收益 << 风险。
    *   · **模板字符串里的嵌套**（模板里再套模板）：第二个反引号会提前结束区间，后半段漏认。
    */
   function scanNonCodeRanges(src) {
@@ -6215,6 +6216,31 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
       let j = p - 1;
       while (j >= 0 && (src[j] === ' ' || src[j] === '\t')) j -= 1;
       return j < 0 || src[j] === '\n' || src[j] === '\r';
+    };
+    /**
+     * 这个位置的 `/` 是**正则字面量开头**吗？（2026-11-30 CodeRabbit #104 Major 修）
+     *
+     * 为什么要认：`const re = /['"]/g;` 里那个引号曾被当成字符串开头，导致引号一路错乱、
+     * 把**真声明**划进"字符串区间" ⇒ 设置页消失（旧版能解析，所以是回归）。
+     *
+     * 用经典启发式（与大多数 JS 高亮器同款）——看前一个**非空白**字符：
+     *   · `( , = : [ ! & | ? { } ;` 之一，或行首 ⇒ 只能是正则（这些位置除法不成立）
+     *   · 关键字 `return/typeof/case/in/of/new/delete/void/do/else/yield/await` 之后 ⇒ 正则
+     *   · 标识符/数字/`)`/`]` 之后 ⇒ **除法**（不是正则）
+     */
+    const isRegexStart = (p) => {
+      let j = p - 1;
+      while (j >= 0 && (src[j] === ' ' || src[j] === '\t')) j -= 1;
+      if (j < 0) return true;
+      const c = src[j];
+      if (c === '\n' || c === '\r') return true;
+      if ('(,=:[!&|?{};+-*%~^<>'.includes(c)) return true;
+      // 往回看一个标识符：是关键字 ⇒ 正则；是变量名 ⇒ 除法
+      let k = j;
+      while (k >= 0 && /[A-Za-z0-9_$]/.test(src[k])) k -= 1;
+      const word = src.slice(k + 1, j + 1);
+      if (!word) return false;                       // 前一个是 `)` `]` 数字等 ⇒ 除法
+      return /^(?:return|typeof|case|in|of|new|delete|void|do|else|yield|await)$/.test(word);
     };
     let i = 0;
     let inStr = '';
@@ -6239,9 +6265,34 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
         if (ch === inStr) { ranges.push({ s: strStart, e: i + 1, k: 'string' }); inStr = ''; strStart = -1; }
         i += 1; continue;
       }
-      // ★ 注释**只在行首**认（见上面"设计取舍"）
-      if (ch === '/' && nxt === '/' && atLineStart(i)) { inLine = true; lineStart = i; i += 2; continue; }
-      if (ch === '/' && nxt === '*' && atLineStart(i)) { inBlock = true; blockStart = i; i += 2; continue; }
+      // ★ 注释：`//` 与 `/*` 这两个序列在 JS 里是**确定的注释起点**（正则里出现它们必须转义成
+      //    `\/\*` / `\/\/`，那时序列是 `\`+`*` 而不是 `/`+`*`）⇒ **不需要"只在行首认"**。
+      //    2026-11-30 第五版：去掉行首限制后，行内块注释（`const x = 1; /* … */`）也能被正确识别，
+      //    顺带修掉"行内注释里的假声明会劫持"那条已知边界。
+      if (ch === '/' && (nxt === '/' || nxt === '*')) {
+        if (nxt === '/') { inLine = true; lineStart = i; i += 2; continue; }
+        inBlock = true; blockStart = i; i += 2; continue;
+      }
+      // ★ 正则字面量：`/` 不是注释起点时，按上下文判是正则还是除法（见 isRegexStart）
+      if (ch === '/' && isRegexStart(i)) {
+        let j = i + 1;
+        let inClass = false;
+        let closed = false;
+        while (j < src.length) {
+          const c = src[j];
+          if (c === '\\') { j += 2; continue; }
+          if (c === '\n' || c === '\r') break;        // 正则不跨行 ⇒ 没闭合，当除法处理
+          if (c === '[') { inClass = true; j += 1; continue; }
+          if (c === ']' && inClass) { inClass = false; j += 1; continue; }
+          if (c === '/' && !inClass) { closed = true; break; }
+          j += 1;
+        }
+        if (closed) {
+          ranges.push({ s: i, e: j + 1, k: 'regex' });
+          i = j + 1;
+          continue;
+        }
+      }
       if (ch === '"' || ch === "'" || ch === '`') { inStr = ch; strStart = i; i += 1; continue; }
       i += 1;
     }
@@ -6299,8 +6350,10 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
         let m;
         while ((m = re.exec(src)) !== null) {
           const r1 = hitOf(m.index);
-          // ① 注释里的声明**一定是假的** ⇒ 硬跳过
-          if (r1 && r1.k === 'comment') { skippedCommentAt.add(m.index); continue; }
+          // ① 注释里 / 正则字面量里的声明**一定是假的** ⇒ 硬跳过
+          //    （正则是 2026-11-30 CodeRabbit #104 补的：`const re = /['"]/` 里的引号
+          //      曾让真声明被划进"字符串区间"，旧版能解析 ⇒ 回归）
+          if (r1 && (r1.k === 'comment' || r1.k === 'regex')) { skippedCommentAt.add(m.index); continue; }
           // ② 值必须是**对象字面量**：跳过 `=` 后面的空白再看
           let p = m.index + m[0].length;
           while (p < src.length) {

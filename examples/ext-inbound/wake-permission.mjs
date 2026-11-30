@@ -1,6 +1,5 @@
-// 面板解析方式（实测 2026-11-30）：读**整个文件** → 定位顶层那个 `qqbotSettingsPage` 声明后面的
-// **对象字面量** → 括号配对（跳过字符串/注释）→ `new Function` 求值。
-// ⇒ 不是"只读前 4KB"（那个说法在别处流传过，是错的），紧凑排版只是习惯，加字段不会被截断。
+// 面板两处都读**全文**（1.13.41 起）：列表发现（有没有 ⚙ 按钮、标题）曾经只读前 4KB，
+// 声明写在文件后半就不显示；打开设置页一直是全文。⇒ 声明位置随意（顶层即可）。
 // ⚠️ 别在注释里照抄声明那一行（带 `= {` 的）：老版本解析器只取第一个正则匹配，会先命中注释，
 //    求值炸掉 ⇒ 这个扩展的 15 项设置**全都调不出来**（2026-11-30 真踩到）。
 export const qqbotSettingsPage = {
@@ -12,7 +11,7 @@ export const qqbotSettingsPage = {
     { key: 'excludeList', type: 'list', label: '豁免会话（一行一个 openid）', default: [], hint: '写群或用户 openid；命中的会话永远不切。' },
     { key: 'maxGapMinutes', type: 'number', label: '时间窗（分钟）', default: 10, hint: '只统计最近这么多分钟内的消息；0=不限。' },
     { key: 'maxItems', type: 'number', label: '条数窗（最近几条）', default: 30, hint: '先按时间筛，再取最近 N 条。' },
-    { key: 'whoCounts', type: 'select', label: '谁算「在场」', default: 'ownerOrWhitelist', options: [{ value: 'ownerOrWhitelist', label: '主人或白名单' }, { value: 'ownerOnly', label: '只看主人（不含额外白名单）' }, { value: 'triggerOwner', label: '只看叫醒她那条' }, { value: 'anyone', label: '任何人都算' }], hint: '「叫醒她那条」是 0/1 判定，会忽略条数阈值；「任何人都算」时"只有别人"那一档永远用不上。' },
+    { key: 'whoCounts', type: 'select', label: '谁算「在场」', default: 'ownerOrWhitelist', options: [{ value: 'ownerOrWhitelist', label: '主人或白名单' }, { value: 'ownerOnly', label: '只看主人（不含额外白名单）' }, { value: 'triggerOwner', label: '只看叫醒她那条' }, { value: 'anyone', label: '任何人都算（仍受条数阈值）' }], hint: '「叫醒她那条」是 0/1 判定，会忽略条数阈值；「任何人都算」仍要满足下面的条数阈值，必要时才会落到"只有别人"那一档。' },
     { key: 'minSpeakerCount', type: 'number', label: '「在场」至少要几条', default: 1, hint: '防"只冒个泡就算在场"，2=至少两条。' },
     { key: 'extraWhitelist', type: 'list', label: '额外白名单 openid（一行一个）', default: [], hint: '与主人同等对待；留空=只认插件主人白名单。' },
     { key: 'presetWhenOwner', type: 'select', label: '在场 → 切到', default: 'danger-full-access', options: ['不变', 'read-only', 'workspace-write', 'danger-full-access'], hint: '默认全权：主人在场不该被卡。' },
@@ -284,9 +283,11 @@ export async function onWake(wake) {
     try { cur = String(wake.currentPermissionPreset?.() ?? ''); } catch { /* 拿不到就算了 */ }
 
     // ⑨ 已经是这档就别动（省一次 svc.set，也免得日志刷屏）
+    //   ⚠️ **不更新 `lastSwitchAt`**（2026-11-30 CodeRabbit #104 Minor）：
+    //   这里并没有真的切档，若顺手把时间刷新了，会把后面那次**真实**的降权挡在冷却窗口外
+    //   （例：0s 切全权 → 20s 又判成全权（没切）→ 35s 请求只读，却因 20s 那次刷新而"看起来只过了 15s"被拒）。
     const key = `${String(wake.dataRoot ?? '')}::${wake.scope}:${String(wake.peerId ?? '')}`;
     if (cur && cur === target) {
-      lastSwitchAt.set(key, now);
       if (cfg.debug) say(wake, `不切：已经是 ${target}（${why}）`);
       return;
     }

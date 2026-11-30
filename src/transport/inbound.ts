@@ -223,7 +223,7 @@ async function callWakeHooks(args: {
 }): Promise<void> {
   try {
     const { manager, config, logger, seg, scope, peerId } = args;
-    const r = await runWakeHooks(config.appId, {
+    const r = await runWakeHooks(config, {
       dataRoot: dataRootOf(config),
       segment: seg,
       scope,
