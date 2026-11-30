@@ -665,7 +665,7 @@ export function apply(ctx) {
     );
   } catch { /* 诊断失败不影响装载 */ }
   // ── 临时诊断(排查"设置读取失败"): settings 服务可用性 + 已注册命名空间 ──
-  route(ctx, 'GET', '/api/qqbot-settings/_debug', async (_req, res) => {
+  route(ctx, 'GET', '/api/qqbot-settings/_debug', async (req, res) => {
     try {
       const hasSettings = !!ctx.settings;
       let nss = [];

@@ -98,7 +98,20 @@ export interface OutboundCtx {
   turnId: string;
   /** 本回合内的第几个正文块（从 0 起） */
   chunkIndex: number;
-  /** **是否本回合最后一个正文块** —— 示范（按正文配表情包）就看它，避免每块都配一张 */
+  /**
+   * **是否本回合最后一个正文块**。
+   *
+   * ⚠️ 2026-11-30 契约修正：**不要用它做「只在最后一块动手」的开关** —— 该值恒为 `false`。
+   *
+   * 背景：`transport/outbound.ts` 的 `outboundHookFor()` **不传**这个字段
+   * （那里也写着「普通块在发送那一刻无法知道后面还有没有，硬给只会误导」），
+   * 而 `makeOutboundCtx()` 从 1.13.29 起把它改成了 `opts.isLastChunk === true`
+   * ⇒ 不传就是 `false`。于是任何 `if (ctx.isLastChunk === false) return next()` 的扩展
+   * **永远在第一条就退出**（实测：一个真实扩展因此整条链路失效）。
+   *
+   * 想做「回合最后一次」请判 `ctx.phase === 'turnEnd'`（那条路径显式传 `isLastChunk: true`）。
+   * 本字段保留只为兼容 turnEnd 路径的旧写法。
+   */
   isLastChunk: boolean;
   /**
    * ★ 2026-11-29：**本条出站是否已被消灭**（只读）。
@@ -590,6 +603,32 @@ const fallbackByOwner = new WeakMap<object, boolean>();
 /** 拒发告警节流：第一次必打，之后每 200 次打一次 */
 let rejectedNoTarget = 0;
 
+/**
+ * `isLastChunk` 契约告警（2026-11-30）：整个进程只打一次。
+ *
+ * 为什么加：`transport/outbound.ts:outboundHookFor()` 不传该字段，
+ *   而 `makeOutboundCtx()` 在 1.13.29 之后把它算成 `false`
+ *   ⇒ 扩展里 `if (ctx.isLastChunk === false) return` 会**每条都在第一步退出**，
+ *   表现为「扩展明明装载成功却从不生效」，且**没有任何日志**。
+ *   这里补一次 warn，让「契约失真」在日志里可见，而不是靠人肉排查。
+ *
+ * 不改语义（仍返回 false）：给普通块硬判 true 同样是错的（无法预知后面还有没有）。
+ */
+let isLastChunkWarned = false;
+function warnIsLastChunkMissingOnce(logger: { warn?: (m: string) => void }): void {
+  if (isLastChunkWarned) return;
+  isLastChunkWarned = true;
+  try {
+    logger.warn?.(
+      '[ext-outbound] isLastChunk 为 false：普通发送路径不提供该字段（设计如此）。'
+      + "扩展请改用 ctx.phase === 'turnEnd' 判断回合最后一次，"
+      + '否则 if (ctx.isLastChunk === false) return 会让扩展永不生效。',
+    );
+  } catch {
+    /* 日志失败不影响出站 */
+  }
+}
+
 /** 由 bootstrap 按配置设置（每个实例各自一份，互不影响） */
 export function setOutboundLastCtxFallback(owner: unknown, v: boolean): void {
   if (owner && typeof owner === 'object') fallbackByOwner.set(owner as object, v === true);
@@ -788,7 +827,15 @@ export function makeOutboundCtx(
     //   原来是 `!== false` ⇒ 不传就算 true ⇒ **每个中间块都自称"最后一块"**，
     //   想"只在最后一块动手"的扩展会被反向误导（比不给更糟）。
     //   真正的"最后一块"由 `phase === 'turnEnd'` 表达；turnEnd 那条路径已显式传 true。
-    isLastChunk: opts.isLastChunk === true,
+    // ⚠️ 2026-11-30：`opts.isLastChunk === true` 会让**普通发送路径**恒为 false
+    //   （`transport/outbound.ts` 的 `outboundHookFor()` 不传该字段）。
+    //   这里补一条**可观测性**：如果是 send 阶段却拿到 false，说明调用方没传 ——
+    //   扩展若拿它当开关就会静默空转，所以留一条一次性告警，别让契约失真变成哑巴坑。
+    isLastChunk: (() => {
+      if (opts.isLastChunk === true) return true;
+      if (opts.phase !== 'turnEnd') warnIsLastChunkMissingOnce(logger);
+      return false;
+    })(),
     // ★ 只读 getter：扩展在 `await next()` 之后读它，可知下游有没有把这条杀掉
     get killed() { return state.killed; },
     /** ★ 2026-11-29：被消灭的原因（未消灭时是空串）。与 `killed` 配套，别再读不存在的 `ctx.reason`。 */
