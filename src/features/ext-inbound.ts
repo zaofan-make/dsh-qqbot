@@ -464,14 +464,21 @@ export async function loadInboundExtensions(opts: LoadInboundOptions): Promise<I
       //   两个目录下的同名扩展（各自 pack 里的 breaker.mjs）原本共享一份熔断计数：
       //   A 被熔断会连带停掉 B 的消灭/静默能力，诊断里还看不出是谁。
       resetBreaker(ext.path || ext.file);
-      // 身份 = **模块绝对路径**（2026-11-30 CodeRabbit #104 Minor 修：原来用中间件函数引用）
+      // 身份 = **模块绝对路径 + 文件版本**（2026-11-30 CodeRabbit #104 两轮修）
       //
-      // 为什么不能再用函数引用：只导出 `onWake`（或只导出 `onInbound`）的扩展，
+      // 为什么不能再用中间件函数引用：只导出 `onWake`（或只导出 `onInbound`）的扩展，
       // 其 `middleware` 都指向**同一个** `passThrough` 占位函数 ⇒ Map 里只记得下第一个，
       // 第二个的 `dispose()` 永远不会被调用（它注册的计时器/监听器留在进程里）。
-      // 用路径是稳定的：同一模块重复装载（热重载生成新模块对象）仍是同一个 key ⇒ 仍然去重，
-      // 且不同文件天然不同。
-      { const km = knownOf(dataRoot); const key = ext.path || ext.file; if (!km.has(key)) km.set(key, ext); }
+      //
+      // 为什么还要带 `?v=mtime`：只按路径的话，**热重载后新版本**的登记会被
+      // `if (!km.has(key))` 跳过（同路径的旧版本已占位）⇒ 新版 `dispose()` 永远不被调用。
+      // 与 loader 里动态 import 的 URL 用同一套版本号（`fileVersion`），语义一致。
+      // （与基线一致：重载时**不**立刻释放旧版本，旧版本的 dispose 仍会在卸载时执行。）
+      {
+        const km = knownOf(dataRoot);
+        const key = `${ext.path || ext.file}?v=${fileVersion(abs)}`;
+        if (!km.has(key)) km.set(key, ext);
+      }
     } catch (err) {
       result.skipped += 1;
       logger.warn(`[ext-inbound] ✗ ${f} 装载失败(已跳过, 不影响其它入站扩展): ${err instanceof Error ? err.message : String(err)}`);
