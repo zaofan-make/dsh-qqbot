@@ -20,6 +20,144 @@ import { chatLedgerRecorder } from '../features/chat-ledger.js';
 import { debounceLayer, injectSynthetic } from './debounce.js';
 import { faceTagResolver } from '../features/face-tags.js';
 import { peerOfMessage } from '../shared/peer-key.js';
+/**
+ * 算「本会话此刻还有没有活」（给 `onWake` 的扩展用，决定要不要切权限）。
+ *
+ * ## 三条来源（按"炸得多硬"排序）
+ *
+ * | # | 来源 | 服务 | 切 sandbox 模式时的后果 |
+ * |---|---|---|---|
+ * | ① | 持久终端（pty） | `ctx.terminals.hasOwnerActivity(agent)` | **同步抛错**：`cannot change sandbox mode … while persistent terminal sessions are open` |
+ * | ② | 后台任务 | `ctx.jobs.list()` 里 `status === 'running'` | ptc-runtime 的 `processes.register` 回调 → `controller.abort('sandbox mode changed')` |
+ * | ③ | 子代理 | `ctx.subagents.listChildren(sid)` 里 `activity === 'running'` | 同上（子代理常常就是跑在同一个 runtime 上） |
+ *
+ * ## 两条纪律
+ *
+ * ① **绝不抛**：这是阻塞在唤醒前的路径，查不到就当"不忙"（fail-open）——
+ *    宿主没装那些服务时，也就没有那些守卫会因为切模式而炸。
+ * ② **单条失败不影响其余**：三个来源各自 try，一个服务报错不该让整批判定失效。
+ */
+/**
+ * "查活跃工作"失败只警告一次（每个来源一条）。
+ *
+ * ## 为什么要区分「服务没装」和「方法名不对」（2026-12-01 审查 B1）
+ *
+ * 两者后果完全相反：
+ * - **服务没装** = 正常降级（宿主没那个守卫，也不会因为切模式炸）→ 静默合理
+ * - **服务在、但方法名/签名不对** = **我们的 bug** → 必须喊出来
+ *
+ * 而这轮就是被这个混同坑了：`typeof sub?.listChildren !== 'function'` 看着很稳，
+ * 实际 `listChildren` 根本不是服务的公开方法 ⇒ 静默恒 0 ⇒ **"安全阀已启用"的假象**。
+ */
+const busyWarned = new Set();
+function warnOnceBusy(tag, logger, err) {
+    if (busyWarned.has(tag))
+        return;
+    busyWarned.add(tag);
+    const detail = err === undefined
+        ? '服务在但接口不符（方法名/签名对不对？）'
+        : err instanceof Error ? err.message : String(err);
+    logger.warn?.(`[ext-inbound] 查活跃工作「${tag}」拿不到(按不忙处理，只提醒一次): ${detail}`);
+}
+export async function computeWakeBusy(pluginCtx, manager, scope, peerId, logger) {
+    const out = { pty: false, jobs: 0, children: 0, reason: '' };
+    try {
+        const ctx = pluginCtx;
+        if (typeof ctx?.get !== 'function')
+            return out;
+        // agent 拿不到 ⇒ 什么都查不了（findByPeer 是公开方法，比直接摸 sessions 表稳）
+        const agent = manager.findByPeer(scope, peerId)?.agent;
+        if (!agent)
+            return out;
+        // ① pty —— 最硬的一条（会同步抛错，不是 abort）
+        //    `hasOwnerActivity(owner)` 内部是 `record.owner === owner`（**对象引用比对**），
+        //    所以必须传 agent 对象本身。⚠️ 已知边界：agent 被 fork/重建（切模型等）后，
+        //    findByPeer 拿到的是新对象 ⇒ 查不到旧 pty ⇒ 判"不忙"（fail-open 方向，安全）。
+        try {
+            const terminals = ctx.get('terminals');
+            if (terminals === undefined) {
+                // 服务没装 ⇒ 正常降级，**静默**（宿主没这个守卫，也不会因为切模式炸）
+            }
+            else if (typeof terminals.hasOwnerActivity === 'function') {
+                out.pty = Boolean(terminals.hasOwnerActivity(agent));
+            }
+            else {
+                // 服务在、但方法不见了 ⇒ 是我们的 bug，必须喊
+                warnOnceBusy('terminals', logger);
+            }
+        }
+        catch (err) {
+            warnOnceBusy('terminals-throw', logger, err);
+        }
+        // ② 后台任务（含 run_in_background 的 workflow —— 主人那次就是它被 abort）
+        //
+        // ★★ 2026-12-01 审查修正（A2，**这条不修等于整个安全阀白做**）：
+        //   `jobs.list()` **必须传 caller**，否则宿主的过滤是反的：
+        //     list(caller) { return [...].filter(j => j.owner === undefined || j.owner.id === caller) }
+        //   不传 ⇒ caller=undefined ⇒ 本会话自己的 job（owner 是 agent 对象）**全被排除**，
+        //   反而把"无主 job"当成我的 ⇒ busy.jobs 恒 0，主人那个 workflow 照样漏判。
+        //   宿主自己的用法（`tool-jobs`）：`ctx.jobs.list(exec.agent?.id)` —— **要 agent.id，不是 session.id**。
+        //   状态要数 `running` **和 `stopping`**：stopping = 正在 kill 还没结束，那时切模式一样被 abort。
+        try {
+            const jobs = ctx.get('jobs');
+            if (jobs === undefined) {
+                // 服务没装 ⇒ 静默降级
+            }
+            else if (typeof jobs.list === 'function') {
+                const agentId = agent.id;
+                out.jobs = jobs.list(agentId)
+                    .filter((j) => {
+                    const s = String(j?.status ?? '');
+                    return s === 'running' || s === 'stopping';
+                })
+                    .length;
+            }
+            else {
+                warnOnceBusy('jobs', logger);
+            }
+        }
+        catch (err) {
+            warnOnceBusy('jobs-throw', logger, err);
+        }
+        // ③ 子代理（只数直接/间接子级里 running 的）
+        //
+        // ★★ 2026-12-01 审查修正（A3）：`SubagentRuntime` 上**没有 `listChildren`** ——
+        //   那个名字是模块内函数（第一参是 ctx）。服务上真正可调的是
+        //   `listDescendants(rootSessionId, signal)`，返回 [{kind:'child'|'diagnostic', activity, …}]。
+        //   ⚠️ 这里要 **session.id**（不是 agent.id）—— 与上面 jobs 的入参正好相反，别混。
+        try {
+            const sub = ctx.get('subagents');
+            const sid = agent.session?.id;
+            if (sub === undefined) {
+                // 服务没装 ⇒ 静默降级
+            }
+            else if (typeof sub.listDescendants !== 'function') {
+                warnOnceBusy('subagents', logger);
+            }
+            else if (typeof sid === 'string' && sid) {
+                const rows = await sub.listDescendants(sid, undefined);
+                out.children = rows.filter((r) => String(r?.kind ?? '') === 'child' && String(r?.activity ?? '') === 'running').length;
+            }
+        }
+        catch (err) {
+            warnOnceBusy('subagents-throw', logger, err);
+        }
+    }
+    catch (err) {
+        // 兜底：绝不因为"查忙不忙"把唤醒搞挂
+        logger.warn?.(`[ext-inbound] 查活跃工作时失败(按不忙处理): ${err instanceof Error ? err.message : String(err)}`);
+        return out;
+    }
+    const bits = [];
+    if (out.pty)
+        bits.push('pty');
+    if (out.jobs > 0)
+        bits.push(`${out.jobs} jobs`);
+    if (out.children > 0)
+        bits.push(`${out.children} children`);
+    out.reason = bits.join(' + ');
+    return out;
+}
 export async function setupMiddlewares(bot, config, manager, logger, 
 /** ★ 插件的 cordis ctx —— 传给自定义命令当"内核句柄"（env.ctx），见 ext-capabilities.ts */
 pluginCtx) {
@@ -260,10 +398,20 @@ pluginCtx) {
     });
     // ★ 2026-11-30：**唤醒前挂点**（`onWake` / `phase='wakeStart'`）的运行器登记。
     //   调用点在 transport 层（inbound.ts 的 captureSegment→followup 之间），那里拿不到
-    //   本实例的 inboundExts，所以照出站的老办法登记；键用 appId ⇒ 多机器人不串台。
+    //   本实例的 inboundExts，所以照出站的老办法登记；键用实例对象 ⇒ 多机器人不串台。
     //   ⚠️ `inboundExts` 是**可变数组 + 代理语义**：热重载只换内容不换引用，所以闭包里捕它
     //     就能跟着热更新走，别把数组快照进闭包。
-    configureInboundWakeRunner(config, (wake) => runWakeExtensions(inboundExts, wake, logger));
+    //
+    // ★ 2026-12-01（主人实测后追加）：**切权限前先看本会话有没有活**。
+    //   起因：主人观察到 `workflow execution failed (abort): sandbox mode changed` ——
+    //   切权限在 DSH 底层 = 追加 `sandbox/mode` 事件，而 ptc-runtime 会**当场 abort 正在跑的程序**
+    //   （源码注释原话：Session mode changes cancel admitted calls … as well as active programs），
+    //   terminal-bash 在有活跃 pty 时更是**直接抛错**。
+    //   所以这里在调扩展之前把"忙不忙"算好塞进 wake，扩展据此决定切不切。
+    configureInboundWakeRunner(config, async (wake) => {
+        const busy = await computeWakeBusy(pluginCtx, manager, wake.scope, wake.peerId, logger);
+        return runWakeExtensions(inboundExts, { ...wake, busy }, logger);
+    });
     // ── 出站扩展（第六套扩展点，2026-10-16 主人定）──────────────────────────────
     //   `{dataRoot}/.qqbot-extensions/outbound/*.mjs` 由 transport/outbound-buffer 的
     //   `sendRichOutbound` 在**发送前**调 `runOutboundChain` 生效（改正文 / 消灭这条 / 补发媒体）。
