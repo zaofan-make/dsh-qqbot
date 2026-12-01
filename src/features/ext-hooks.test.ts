@@ -10,7 +10,7 @@
  *  ⑥ dispose：registerDispose 与导出 dispose() 都被调用、逆序执行、单个抛错不阻断整体。
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Logger } from '../types.js';
@@ -311,5 +311,41 @@ describe('启动钩子 · 网关重建后的第二轮（回归）', () => {
     // ★ 关键断言：这一轮刚登记的清理**不能**被立刻执行
     expect(g.__rebuildCleaned).toBe(1);
     expect(startupHooksDisposeCount()).toBe(1);
+  });
+});
+
+describe('启动钩子：env 契约', () => {
+  it('env.kernel 与 env.ctx / env.caps.kernel 是同一个对象', async () => {
+    // ★ 2026-12-01 回归：HookEnv 的 ctx 注释一直写着「等于 makeExtCaps().kernel」，
+    //   但 env 对象上没有 kernel 字段 ⇒ 照注释写 env.kernel 的钩子拿到 undefined，
+    //   且完全静默（钩子正常装载、正常返回，只是核心能力从没跑过）。
+    //   典型受害：
+    //     const llm = env.kernel?.get?.('llm');   // 恒 undefined
+    //     if (!llm) return { skipped: 'no-llm' }; // 永远走这条
+    //   本用例锁住「三者必须同源」，防止再次退化。
+    const probe = join(root, 'probe-result.json');
+    writeHook('probe.mjs', [
+      'export async function run(env) {',
+      '  const fs = await import("node:fs");',
+      '  fs.writeFileSync(' + JSON.stringify(probe) + ', JSON.stringify({',
+      '    hasKernel: "kernel" in env,',
+      '    kernelIsCtx: env.kernel === env.ctx,',
+      '    kernelIsCapsKernel: env.kernel === env.caps.kernel,',
+      '    typeofKernel: typeof env.kernel,',
+      '  }));',
+      '}',
+    ].join('\n'));
+
+    const { logger } = makeLogger();
+    // 传一个可辨识的 ctx，确保 caps.kernel 也是它
+    const ctx = { marker: 'kernel-alias-test' };
+    const r = await runStartupHooks({ dataRoot, logger, ctx });
+    expect(r.ok).toBe(1);
+
+    const got = JSON.parse(readFileSync(probe, 'utf8'));
+    expect(got.hasKernel).toBe(true);
+    expect(got.typeofKernel).toBe('object');
+    expect(got.kernelIsCtx).toBe(true);
+    expect(got.kernelIsCapsKernel).toBe(true);
   });
 });
