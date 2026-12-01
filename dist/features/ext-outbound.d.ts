@@ -313,6 +313,17 @@ interface OutboundChainState {
     /** ★ 2026-11-29：扩展**主动改写**过正文（用于 turnEnd 判断"要不要提交"）。
      *  不能用"文本变没变"判断 —— 单块回合里内容本来就没变，但扩展确实要求发回来。 */
     rewritten?: boolean;
+    /**
+     * ★ 2026-12-01（CodeRabbit + 子代理独立指出同一个 Major）：**真正改写正文的那个扩展名**。
+     *
+     * 为什么要它：transport/outbound.ts 在 turnEnd 提交后要重发这趟结果，重发时必须
+     * 「跳过刚刚改写的那一个扩展」—— 否则它会在 send 阶段把这趟正文**再收走一次**
+     * （任何"回合末汇总"类扩展都会中招），整回合一个字都不出，且全程零日志。
+     *
+     * 以前那里写死 turn-once 字面量，只覆盖了内置示例；用户自己写的 collect 一样会中招，
+     * 扩展一改名还会静默失效。现在由链自己记：谁改的就跳谁。
+     */
+    rewrittenBy?: string;
     transforms?: Array<{
         fn: OutboundTransform;
         extension?: OutboundExtension;
@@ -334,6 +345,8 @@ export interface OutboundRunResult {
      * 单块回合里扩展 rewrite 的内容与原文相同，用"变了才发"会把整条回复吞掉。
      */
     rewritten?: boolean;
+    /** 真正改写正文的扩展名（见 OutboundChainState.rewrittenBy）：调用方据此"跳过它自己"避免二次收走 */
+    rewrittenBy?: string;
     /** 变换后的消息（省略时沿用 text） */
     messages?: OutboundMessage[];
     /** 是否被消灭（调用方应**跳过发送**） */

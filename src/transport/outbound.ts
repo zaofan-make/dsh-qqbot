@@ -491,6 +491,19 @@ class OutboundRouter {
           && result.rewritten === true   // ★ 用「扩展主动改写」标记，不看文本变没变
         ) {
           const { sendRichOutbound } = await import('./outbound-buffer.js');
+          // ★ 2026-12-01（CodeRabbit + 子代理独立指出）：**跳过"刚刚改写的那个扩展"本身**，
+          //   而不是写死 `'turn-once'`、更不是 `enabled: false`（那会把整条链关掉）。
+          //   `result.rewrittenBy` 是链用 AsyncLocalStorage 记下来的"是谁调的 rewrite()"。
+          const by = typeof result.rewrittenBy === 'string' && result.rewrittenBy
+            ? result.rewrittenBy
+            : 'turn-once';
+          if (!result.rewrittenBy) {
+            // 兜底路径：链没报出改写者（老内核/异常）。留痕，别让"自定义汇总扩展被二次收走"变成哑bug。
+            this.logger.warn?.(
+              '[turn-end] 链没报出改写者（result.rewrittenBy 为空），退回按名跳过 turn-once；'
+              + '若你用的是自定义汇总扩展，请确认它调的是 ctx.rewrite()',
+            );
+          }
           await sendRichOutbound(
             this.bot,
             this.resolveTarget(record),
@@ -503,16 +516,11 @@ class OutboundRouter {
             undefined,
             this.refLookupFor(record),
             this.onSendErrorFor(record),
-            // ★★ 2026-12-01（主人实测："开了 turn-once 之后所有正文标记都失效"）：
-            //   **不能再用 `enabled: false`** —— 那是把整条出站链关掉，
-            //   于是 `phase === 'send'` 那批扩展（TTS 摘 `[语音合成]`、情绪按钮发卡）全都不跑，
-            //   标记就原样发到群里了。
-            //
-            //   真正要防的只是"**制造这次重发的那个扩展自己**再看见这条"（否则死循环）：
-            //   turn-once 在 send 阶段把中间块 annihilate 掉，重发时若它又跑一次会把整段再攒一遍。
-            //   ⇒ 这里按名字跳过它，其余扩展照常跑。
-            //   名单可以并列多个（将来若有别的"回合末汇总"类扩展）。
-            { source: 'assistant/message', skipExtensions: ['turn-once'] },
+            //   ★ 用 `result.rewrittenBy`（链自己记的"是谁改的"），**不要写死扩展名** ——
+            //     CodeRabbit 与子代理独立指出：写死 `'turn-once'` 只覆盖了内置示例，
+            //     用户自己写的"回合末汇总"类扩展（collect 之类）一样会中招，而且扩展一改名就静默失效。
+            //     `'turn-once'` 只作为极端兜底（链没记到名字时）。
+            { source: 'assistant/message', skipExtensions: [by] },
           );
           this.logger.info(`im-qqbot: [turn-end] 扩展在回合结束时改写了正文（${result.text.length} 字），已按正常管道发出`);
         } else if (result && result.killed) {

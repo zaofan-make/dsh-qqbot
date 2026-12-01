@@ -100,4 +100,20 @@ describe('runOutboundChain · skipExtensions', () => {
     const hits = await run({});
     expect(hits.length).toBe(2);
   });
+
+  it('★★ 扩展**没导出 name** 时按文件名回退，名单仍命中（真机 turn-once 就是这种）', async () => {
+    // ⚠️ 这条是防回归的关键：真机 `turn-once.mjs` 并**没有** `export const name`，
+    //    名字来自 `normalizeOutbound` 的 `file.replace(/\.[^.]+$/, '')`。
+    //    前面几条用例都显式导出了 name，恰好绕开了这条唯一真机路径。
+    const dir = join(root, '.qqbot-extensions/outbound');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, 'turn-once.mjs'),
+      'export default (ctx, next) => { globalThis[Symbol.for("qqbot.test.skip-ext")].push("turn-once"); return next(); };',
+    );
+    await loadOutboundExtensions({ dataRoot: root, logger });
+
+    expect(await run({ skipExtensions: ['turn-once'] })).toEqual([]);   // 按文件名也能跳过
+    expect(await run({})).toEqual(['turn-once']);                        // 不传就照跑
+  });
 });

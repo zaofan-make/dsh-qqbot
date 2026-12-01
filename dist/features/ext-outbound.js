@@ -690,6 +690,8 @@ export function makeOutboundCtx(initialText, opts = {}, state = { text: initialT
             // ★ 2026-11-29（CodeRabbit Major）：标记「主动改写」。调用方不能用「文本变没变」判断
             //   是否要提交 —— 单块回合里扩展 rewrite 的内容和原文一模一样，那种判断会把整条回复吞掉。
             state.rewritten = true;
+            // 记下"是谁改的"（ALS 里就是当前扩展；不在扩展里时是空串，就保留上一个记到的）
+            state.rewrittenBy = currentExtName() || state.rewrittenBy;
             return true;
         },
         transform(fn) {
@@ -880,7 +882,7 @@ export async function runOutboundChain(text, opts = {}) {
                 }
             }
         }
-        return { text: state.text, killed: state.killed, reason: state.reason, ran, ...(state.rewritten ? { rewritten: true } : {}), ...(messages ? { messages } : {}) };
+        return { text: state.text, killed: state.killed, reason: state.reason, ran, ...(state.rewritten ? { rewritten: true } : {}), ...(state.rewrittenBy ? { rewrittenBy: state.rewrittenBy } : {}), ...(messages ? { messages } : {}) };
     }
     finally {
         active -= 1;
