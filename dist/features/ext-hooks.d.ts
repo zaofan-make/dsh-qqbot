@@ -58,6 +58,23 @@ export interface RunStartupHooksOptions {
 export interface HookEnv {
     /** 插件自己的 cordis Context（等于 `makeExtCaps().kernel`） */
     ctx: unknown;
+    /**
+     * `ctx` 的**别名**（与 `ctx` / `caps.kernel` 是同一个对象）。
+     *
+     * ★ 2026-12-01 新增（契约补齐）：
+     *   上面的 `ctx` 注释一直写着「等于 `makeExtCaps().kernel`」，但 env 对象上
+     *   **并没有** `kernel` 字段 —— 照着注释写 `env.kernel` 的钩子拿到的是 `undefined`，
+     *   且**完全静默**（钩子正常装载、正常返回，只是核心能力从没跑过）。
+     *
+     *   典型受害者是「钩子里取 LLM」：
+     *   ```js
+     *   const llm = env.kernel?.get?.('llm');   // 恒 undefined
+     *   if (!llm) return { skipped: 'no-llm' }; // 永远走这条
+     *   ```
+     *
+     *   补这个字段是**纯新增**，不影响任何现有钩子；写 `env.ctx` 的照样能用。
+     */
+    kernel: unknown;
     /** 插件 logger —— 建议日志前缀写 `[ext-hook:<文件名>]` */
     logger: Logger;
     /** 数据根（= `{dataRoot}`，钩子目录的父目录） */

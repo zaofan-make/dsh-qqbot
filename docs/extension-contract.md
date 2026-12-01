@@ -272,7 +272,7 @@ handler 返回 `{ok:false,...}` 会原样透传，其它值包成 `{ok:true, dat
 | **宿主配置** | `env.config.appId` / `env.config.appSecret` / `env.config.owners` | 给「想自己换 token 调接口」或「自己判主人」的扩展用。⚠️ 命令侧 `ctx.config` **同时**还包含该扩展自己的设置项（面板里填的值），两者合并 |
 | **本会话 id** | `env.peerSessionId` | 本 QQ 会话对应的 **DSH 会话 id**（= `session/event` 里那个 `session.id`）。⚠️ **不是 `agent.id`** —— 跨会话回灌/引用回流判"父会话"用的正是它。v1.10.0 起提供；命令与按钮回调侧都能拿到（回调侧字面同值，直接读即可） |
 | 日志 | `env.log(...)` | 落插件 logger |
-| 内核句柄 | `env.kernel`（工具侧也叫 `env.ctx`） | **全权限"遥控器"**：`ctx.get('服务名')` / `ctx.on(...)` / `ctx.webServer.register(...)`。⚠️ 形状跟随 dsh 版本；`register` 返回的 disposer 要自己收尾 |
+| 内核句柄 | `env.kernel`（工具侧也叫 `env.ctx`） | **全权限"遥控器"**：`ctx.get('服务名')` / `ctx.on(...)` / `ctx.webServer.register(...)`。⚠️ 形状跟随 dsh 版本；`register` 返回的 disposer 要自己收尾。<br>**`env.kernel` / `env.ctx` / `env.caps.kernel` 是同一个对象**（1.13.43 起三个都保证存在；此前 `env.kernel` 只是文档写着、实际是 `undefined` —— 见 §变更记录） |
 | 宿主自重启 | `await env.restart()` | 复用内置 `/bot-restart`（自动识别启动命令、强补 `--no-open`）。默认**仅主人**可触发；要放开写 `env.restart({ requireOwner: false })` |
 | 回调按钮卡 | `env.registerInteractionCard({cardId, buttonIds, expireAt})` | 发**带回调按钮**的卡片必须先登记，否则点了没人认 |
 
@@ -1030,6 +1030,15 @@ table.cards = table.cards.filter(c => !(c.toolName === TOOL && c.cardId === card
 
 `caps.kernel` 就是插件自己的 cordis Context。拿到它，能力包做不到的事就能做了：
 
+> ⚠️ **四个入口，同一个对象**（1.13.43 起全部保证存在）：
+> 命令侧 `env.ctx` / `ctx.caps.kernel`，钩子侧 `env.kernel` / `env.ctx` / `env.caps.kernel` —— 都是它。
+>
+> 历史坑（值得记）：**钩子的 `HookEnv` 类型注释一直写「`ctx` 等于 `makeExtCaps().kernel`」，
+> 但 env 上根本没有 `kernel` 字段** ⇒ 照文档写 `env.kernel.get('llm')` 的钩子拿到 `undefined`，
+> 于是 `if (!llm) return { skipped: 'no-llm' }` 永远命中、**功能静默永不生效**（装载正常、无 error、
+> 只是从没跑过）。社区报了一个多月才定位。现在补了别名 + 回归测试（`ext-hooks.test.ts` 断言三者同一）。
+> ⇒ **类型注释里写"等于 X"，就必须真的有那个字段**；否则文档就是一个会静默失效的陷阱。
+
 ```js
 const ctx = env.caps.kernel;
 ctx.get('sessions')                        // 读/建会话
@@ -1215,6 +1224,7 @@ LLM 该主动调用才做事        → tools/
 
 ## 10. 变更记录（契约相关）
 
+- **2026-12-01**：**钩子 `env.kernel` 补齐**（社区 PR #105）—— `HookEnv` 的类型注释一直写着「`ctx` 等于 `caps.kernel`」，但 env 上从来没有 `kernel` 字段，于是照文档写 `env.kernel.get('llm')` 的钩子恒为 `undefined`、功能静默永不生效（装载正常、无 error、只是从没跑过）。现在补上别名 + 回归测试，并在 §8.2 澄清**四个入口（`env.ctx` / `env.kernel` / `env.caps.kernel` / `ctx.caps.kernel`）是同一个对象**。教训：**类型注释里写"等于 X"，就必须真的有那个字段**。
 - **2026-11-24**：新增 §8 **底层通道**（封装之外还能怎么走）—— 每条都标了**生产环境正在跑的真实例子**：`caps.kernel`（子会话.mjs）、`caps.registerRoute`（demo-store.mjs）、`caps.api`（按钮测试.mjs）、直接 fetch（翻译.mjs）、globalThis 符号槽（report-relay.mjs）、落盘台账（引用字段.mjs）、**hook 主动发消息用 caps.api 而不是 caps.text**（proactive-companion）。
 - **2026-11-24**：新增 §6 **出站扩展**（第六套）—— 九个能力（appendWake/appendSilent/api/emit/markdown/image/media/identity/store）全部补齐并写进契约；含 store 的按扩展分文件/原子写/坏文件保护、三条路径（send / turnEnd / onSent）、onSent 回执语义。
 - **2026-11-24**：新增 §7 **按钮交互 onInteraction** —— 真机实测补登：扩展命令与工具走同一条回调路径；回调 ctx 是**能力包平铺**（无 caps 键）；点击者身份在 **ctx.performer**（不是 ctx.actor，后者是 null）；按钮 data 必须 `ext:<工具名>:<卡id>:<按钮id>` 恰好 3 段且按钮 id 不能带冒号；键盘 5 行×5 列硬上限；必须 registerInteractionCard 才会派发；删卡表 = 消灭回调。

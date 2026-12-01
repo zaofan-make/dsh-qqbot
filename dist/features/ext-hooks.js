@@ -214,6 +214,9 @@ export async function runStartupHooks(opts) {
             });
             const env = {
                 ctx: opts.ctx,
+                // 与类型注释对齐：env.kernel === env.ctx === caps.kernel
+                // （此前只有 ctx，导致照注释写 env.kernel 的钩子静默失效）
+                kernel: opts.ctx,
                 logger,
                 dataRoot,
                 config: opts.config,

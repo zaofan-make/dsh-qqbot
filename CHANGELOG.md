@@ -1,3 +1,34 @@
+## 1.13.43 (2026-12-01)
+
+### 修一个「文档说能用、实际是 undefined」的坑：钩子的 `env.kernel`
+
+钩子的类型注释一直写着「`ctx` 就是插件自己的 cordis Context（= `caps.kernel`）」，
+但 env 对象上**从来没有** `kernel` 字段 —— 只有 `ctx` 和 `caps.kernel` 是真的。
+
+后果很典型：照文档写
+
+```js
+const llm = env.kernel?.get?.('llm');
+if (!llm) return { skipped: 'no-llm' };   // ← 永远走这条
+```
+
+钩子装载正常、返回正常、日志里没有 error，**只是核心能力从没跑过一次**。
+社区那位踩了一个多月，`no-llm` 日志刷了几百条才定位（感谢 @Bnnforce，PR #105）。
+
+现在 `env.kernel === env.ctx === env.caps.kernel`，并加了回归测试断言三者指向同一个对象。
+
+### 契约文档同步（`docs/extension-contract.md`）
+
+- §8.2 明确写了「四个入口是同一个对象」：命令侧 `env.ctx` / `ctx.caps.kernel`，钩子侧 `env.kernel` / `env.ctx` / `env.caps.kernel`
+- 把这次的教训写进文档：**类型注释里写"等于 X"，就必须真的有那个字段** ——
+  否则文档本身就是一个会静默失效的陷阱
+- 变更记录追加 2026-12-01 条目
+
+### 测试
+
+`ext-hooks.test.ts` 新增回归：`kernel` 存在、类型为 `object`、与 `ctx` / `caps.kernel` 同一。
+
+---
 ## 1.13.42 (2026-11-30)
 
 > ⚠️ 1.13.41 是本节内容**审查前**的版本（npm 上也发过一版）；1.13.42 是走完 CodeRabbit 两轮审查、`appId` 多实例键与解析器都修到位的版本。两者功能一致，1.13.42 多两处修复（见下），**请用 1.13.42**。
