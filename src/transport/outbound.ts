@@ -525,7 +525,21 @@ class OutboundRouter {
             //     CodeRabbit 与子代理独立指出：写死 `'turn-once'` 只覆盖了内置示例，
             //     用户自己写的"回合末汇总"类扩展（collect 之类）一样会中招，而且扩展一改名就静默失效。
             //     `'turn-once'` 只作为极端兜底（链没记到名字时）。
-            { source: 'assistant/message', skipExtensions: by },
+            //
+            // ★ 2026-12-01（CodeRabbit #118 Major）：**得把 turnEnd 那趟的上下文一起带上**。
+            //   这一版之前去掉了 `enabled: false`，等于让 send 阶段的扩展**重新**在这条重发上跑一遍；
+            //   但只传 `{source, skipExtensions}` 的话，扩展拿到的 `appendWake` / `appendSilent` /
+            //   `apiCall` / `turnId` / `outboundMode` 全是 undefined ——
+            //   · 扩展若在 annihilate 之后调 `ctx.appendWake()` 会**直接失败**，而且这条路不给模型任何提示；
+            //   · 情绪按钮的 `turnKeyOf` 会退化成 `::<targetId>`、`apiCall` 缺失让它少一条发送通道。
+            //   同函数的 turnEnd 调用本来就显式传了这些，这里照抄即可。
+            {
+              ...caps,
+              source: 'assistant/message',
+              turnId: sessionKey,
+              outboundMode: String(this.config.outboundMode ?? ''),
+              skipExtensions: by,
+            },
           );
           this.logger.info(`im-qqbot: [turn-end] 扩展在回合结束时改写了正文（${result.text.length} 字），已按正常管道发出`);
         } else if (result && result.killed) {
