@@ -432,9 +432,48 @@ class OutboundRouter {
                     && result.rewritten === true // ★ 用「扩展主动改写」标记，不看文本变没变
                 ) {
                     const { sendRichOutbound } = await import('./outbound-buffer.js');
+                    // ★ 2026-12-01（CodeRabbit + 子代理独立指出）：**跳过"刚刚改写的那个扩展"本身**，
+                    //   而不是写死 `'turn-once'`、更不是 `enabled: false`（那会把整条链关掉）。
+                    //   `result.rewrittenBy` 是链用 AsyncLocalStorage 记下来的"是谁调的 rewrite()"。
+                    // ★ 跳过**所有**改写过它的扩展（数组），不是只跳"第一个"。
+                    //   反例（子代理读真机扩展后指出）：report-relay.mjs 按文件名排在 turn-once.mjs 前面，
+                    //   它任何 phase 都会 rewrite() ⇒ "第一个改写者"是 report-relay，而真正会在重发趟
+                    //   把正文再收走的**是后面的 turn-once** ⇒ 跳错人 = 本回合一个字都不出。
+                    const byArr = Array.isArray(result.rewrittenBy) ? result.rewrittenBy : [];
+                    // ★★ 2026-12-01（子代理复核 A 档）：**turn-once 恒进名单**，不管它是不是这一趟的改写者。
+                    //   触发场景（窄但致命）：本回合正文块被 turn-once 放行（source/kind 不匹配）、
+                    //   turnEnd 由别的扩展改写后提交 ⇒ `rewrittenBy` 里没有 turn-once ⇒ 重发趟没跳过它；
+                    //   而这次 `turnId` 有值了（上一版没带，它 `keyOf` 返回空串就 fail-closed 放行 ——
+                    //   那是个"偶然的保险"，被这次补 caps 拆掉了）⇒ 它会把重发正文 push 进 pending 并 annihilate
+                    //   ⇒ **本条发不出去，而且这段内容会拼进下一回合**（越滚越长）。
+                    //   跳过一个本轮没改写的 turn-once 是无害的：它永远不希望"自己回合末的产物再被自己收一遍"。
+                    const by = Array.from(new Set([...(byArr.length > 0 ? byArr : []), "turn-once"]));
+                    if (byArr.length === 0) {
+                        // 兜底：真实成因通常是 **rewrite() 发生在扩展执行上下文之外**
+                        // （扩展丢进自己的 setTimeout / 未包 ALS 的第三方回调 / 裸用 makeOutboundCtx），
+                        // 不是"没调 ctx.rewrite()"。此时防重入降级为只防内置 turn-once。
+                        this.logger.warn?.(" [turn-end] 取不到改写者名字（rewrite 不在扩展执行上下文里？）；"
+                            + "本回合的防重入降级为只防内置 turn-once —— 自定义汇总扩展可能被二次收走，请检查它 rewrite 的调用位置");
+                    }
                     await sendRichOutbound(this.bot, this.resolveTarget(record), result.text, this.config.textChunkLimit, this.config.cwd, (m) => this.logger.error(m), () => this.resolveTarget(record), undefined, undefined, this.refLookupFor(record), this.onSendErrorFor(record), 
-                    // ⚠️ **必须关掉出站链**：否则同一个扩展又会看到这条、再攒一次 ⇒ 死循环。
-                    { source: 'assistant/message', enabled: false });
+                    // ★★ 2026-12-01 这一处被三轮审查打回来过，三条都记在这里：
+                    //
+                    //   ① 不能用 `enabled: false`（旧写法）：那是关掉**整条链**，
+                    //      于是 send 阶段的扩展（TTS 摘 `[语音合成]`、情绪按钮发卡）全不跑，标记原样发出去。
+                    //   ② 不能写死 `['turn-once']`：只覆盖内置示例，用户自写的"回合末汇总"扩展
+                    //      （collect 之类）会被二次收走 ⇒ 整回合无输出且零日志。改用链记的 `rewrittenBy`（数组）。
+                    //   ③ **turn-once 必须恒在名单里**（见上面 `by` 的注释）：这次补 `turnId` 之前，
+                    //      它拿到空串会 fail-closed 放行 —— 那是"偶然的保险"，不是设计。
+                    //
+                    //   复用 `outboundHookFor()` 而不是手写字面量：它已带 source/turnId/outboundMode/chunkIndex
+                    //   + caps（appendWake/appendSilent/apiCall）。手写的话，内核以后给 hook 加字段这里又会漏。
+                    //   turnEnd 之后 `turnBlocks` 已被 delete，chunkIndex 从传进来的 `st` 补回来。
+                    {
+                        ...this.outboundHookFor(record, "assistant/message"),
+                        ...(st ? { chunkIndex: Math.max(0, st.count - 1) } : {}),
+                        reattach: true,
+                        skipExtensions: by,
+                    });
                     this.logger.info(`im-qqbot: [turn-end] 扩展在回合结束时改写了正文（${result.text.length} 字），已按正常管道发出`);
                 }
                 else if (result && result.killed) {

@@ -124,6 +124,20 @@ export function hasLatexFormula(text: string): boolean {
  */
 export interface OutboundExtHook {
   enabled?: boolean;
+  /**
+   * ★ 2026-12-01：按**扩展名**跳过（`enabled:false` 是整条链关掉，粒度太粗）。
+   *
+   * 用途：turnEnd 提交时要防死循环（制造重发的那个扩展不能再看见自己），
+   * 但**不能**因此把 `phase='send'` 那批扩展（TTS 摘标记、情绪按钮发卡）也一起关掉。
+   * 详见 `RunOutboundOptions.skipExtensions`。
+   */
+  skipExtensions?: readonly string[];
+  /**
+   * ★ 2026-12-01：本次是"回合末改写结果的代发"。
+   * 收集型扩展（缓存 + annihilate）见到它必须 eturn next() 主动退让，
+   * 见 `OutboundCtx.reattach` 与 `docs/extension-contract.md`。
+   */
+  reattach?: boolean;
   /** 本回合 id（同一回合的所有正文块共享） */
   turnId?: string;
   /** 本回合内第几个正文块（从 0 起）。⚠️ 按 msgId 分组计数，群友插话会重置，见 outbound.ts 注释 */
@@ -276,7 +290,7 @@ async function sendRichOutboundNow(
         void (async () => {
           try {
             const m = await import('../features/ext-outbound.js');
-            await m.notifyOutboundSent({ ok: false, text, target, error: r.reason || 'killed', failedBlocks: 0, killed: true }, bot);
+            await m.notifyOutboundSent({ ok: false, text, target, error: r.reason || 'killed', failedBlocks: 0, killed: true, skipped: extHook?.skipExtensions }, bot, extHook?.skipExtensions);
           } catch { /* ignore */ }
         })();
         return;
@@ -418,7 +432,8 @@ async function sendRichOutboundNow(
         ...(sentStat.lastError ? { error: sentStat.lastError } : {}),
         failedBlocks: sentStat.failed,
         killed: false,
-      }, bot);
+        skipped: extHook?.skipExtensions,
+      }, bot, extHook?.skipExtensions);
     } catch { /* ignore */ }
   })();
 }

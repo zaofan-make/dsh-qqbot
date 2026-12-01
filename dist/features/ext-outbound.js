@@ -260,14 +260,31 @@ function withTimeoutSingle(p, ms) {
         p.then((v) => { clearTimeout(t); resolve(v); }, (e) => { clearTimeout(t); reject(e); });
     });
 }
-export async function notifyOutboundSent(result, owner) {
+export async function notifyOutboundSent(result, owner, 
+/**
+ * ★ 2026-12-01（子代理 B3）：本次被 `skipExtensions` 跳过的扩展名 —— 它们**不该收 onSent 回执**。
+ *
+ * 语义上 skipExtensions 等价于"当作没装"，但回执原来仍会发给它们：
+ * turn-once 那种扩展收到"这条发出去了"会以为自己的合并生效了，而实际上它这趟根本没跑。
+ * 当前内置 turn-once 没实现 onSent 所以无实害，但契约不该自相矛盾。
+ */
+skip) {
     const exts = bucketOf(owner)?.loaded ?? [];
     if (exts.length === 0)
         return;
     // ★★ 2026-11-14 修（审查发现）：注释一直写着「单次超时保护」，实现却只有 try/catch，
     //   而且是**串行 await** —— 一个扩展卡住（比如在 onSent 里做了网络请求）会拖住后面所有扩展，
     //   还会拖住调用方（发送完成后的收尾）。改成**并行 + 单个超时**：互不拖累。
-    await Promise.allSettled(exts.filter((e) => typeof e.onSent === 'function').map(async (ext) => {
+    // ★ 2026-12-01（子代理 B2）：两个来源**合并去重**，而不是"第三参优先" ——
+    //   优先级写法下，将来某个调用点传了空数组 []、却只把名单写进 result.skipped，
+    //   就会**静默不过滤**（空数组是最容易手滑传的值）。合并后两条路都算数。
+    const skipSet = new Set([
+        ...(Array.isArray(skip) ? skip : []),
+        ...(Array.isArray(result.skipped) ? result.skipped : []),
+    ].map((x) => String(x)));
+    await Promise.allSettled(exts
+        .filter((e) => !skipSet.has(String(e.name ?? '')) && typeof e.onSent === 'function')
+        .map(async (ext) => {
         try {
             // ★ 2026-11-24（子代理复核 Major）：这里**必须**包 ALS —— 发送完成后链早已退出，
             //   不包的话 `ctx.store` 会落进 shared 文件（实测两个扩展互相覆盖）。
@@ -553,6 +570,7 @@ export function makeOutboundCtx(initialText, opts = {}, state = { text: initialT
         /** ★ 2026-11-29：被消灭的原因（未消灭时是空串）。与 `killed` 配套，别再读不存在的 `ctx.reason`。 */
         get reason() { return state.reason; },
         phase: opts.phase === 'turnEnd' ? 'turnEnd' : 'send',
+        reattach: opts.reattach === true,
         sender: opts.sender ?? null,
         dataRoot: String(opts.dataRoot ?? ''),
         owners: Array.isArray(opts.owners) ? opts.owners.map(String) : [],
@@ -690,6 +708,17 @@ export function makeOutboundCtx(initialText, opts = {}, state = { text: initialT
             // ★ 2026-11-29（CodeRabbit Major）：标记「主动改写」。调用方不能用「文本变没变」判断
             //   是否要提交 —— 单块回合里扩展 rewrite 的内容和原文一模一样，那种判断会把整条回复吞掉。
             state.rewritten = true;
+            // 记下"是谁改的"（ALS 里就是当前扩展；不在扩展里时是空串，就保留上一个记到的）
+            // ★ 记"所有改写过它的扩展"（数组，不是单值）：重发时要**全部跳过**。
+            //   只记第一个是错的 —— 实机 report-relay.mjs 排在 turn-once.mjs 前面、
+            //   它任何 phase 都会 rewrite()，于是"第一个"是 report-relay；
+            //   而真正会在重发趟把正文再收走的是**后面的 turn-once** ⇒ 跳错人 = 整回合无输出。
+            const _by = currentExtName();
+            if (_by) {
+                state.rewrittenBy = state.rewrittenBy ?? [];
+                if (!state.rewrittenBy.includes(_by))
+                    state.rewrittenBy.push(_by);
+            }
             return true;
         },
         transform(fn) {
@@ -791,6 +820,8 @@ export async function runOutboundChain(text, opts = {}) {
     try {
         let i = 0;
         let ran = 0;
+        // ★ 2026-12-01：本次要跳过的扩展名（见 RunOutboundOptions.skipExtensions）
+        const skipSet = new Set((Array.isArray(merged.skipExtensions) ? merged.skipExtensions : []).map((x) => String(x)));
         const next = async () => {
             if (state.killed)
                 return; // 消灭后链停
@@ -799,6 +830,9 @@ export async function runOutboundChain(text, opts = {}) {
             const ext = exts[i++];
             if (!ext)
                 return; // 开了 noUncheckedIndexedAccess ⇒ 索引取出来可能是 undefined
+            // 名单里的扩展直通（不调用、不计 ran、不碰熔断）
+            if (skipSet.has(String(ext.name ?? '')))
+                return next();
             ran += 1;
             if ((breaker.get(ext.name) ?? 0) >= BREAKER_LIMIT)
                 return next(); // 已停用 ⇒ 跳过
@@ -875,7 +909,7 @@ export async function runOutboundChain(text, opts = {}) {
                 }
             }
         }
-        return { text: state.text, killed: state.killed, reason: state.reason, ran, ...(state.rewritten ? { rewritten: true } : {}), ...(messages ? { messages } : {}) };
+        return { text: state.text, killed: state.killed, reason: state.reason, ran, ...(state.rewritten ? { rewritten: true } : {}), ...(state.rewrittenBy && state.rewrittenBy.length > 0 ? { rewrittenBy: state.rewrittenBy } : {}), ...(messages ? { messages } : {}) };
     }
     finally {
         active -= 1;

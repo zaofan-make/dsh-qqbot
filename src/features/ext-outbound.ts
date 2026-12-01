@@ -171,6 +171,33 @@ export interface OutboundCtx {
    *                   **是这一回合权威的最后一块正文**，且正文早发完了，配图随便慢。
    */
   phase: 'send' | 'turnEnd';
+  /**
+   * ★★ 2026-12-01（CodeRabbit #118 Major）：**这是"回合末改写结果的代发"，不是新的正文块**。
+   *
+   * ## 收集型扩展必须据此退让
+   *
+   * `turnEnd` 里某扩展 `rewrite()` 出完整正文后，内核会把它**重新走一遍出站链**发出去
+   * （这样 `[MEDIA:]`、分块、引用短号才正常）。这一趟 `reattach === true`。
+   *
+   * 为什么必须有这个标记：光靠"跳过刚改写过的那个扩展"挡不住**多个收集型扩展**。
+   * 实机反例（CodeRabbit 构造并验证）：
+   *   · `collect-a` 在 send 阶段缓存 + `annihilate()` ⇒ **链终止，`collect-b` 根本没跑**；
+   *   · turnEnd 时只有 `collect-a` 有缓存、只有它 `rewrite()` ⇒ `rewrittenBy = ['collect-a']`；
+   *   · 重发那趟跳过了 `collect-a`，但 `collect-b` **是第一次见到正文** ⇒ 它又缓存 + 消灭
+   *     ⇒ 用户收不到本回合正文，缓存还会带进下一回合。
+   *
+   * ## 怎么用（契约，`docs/extension-contract.md` 有同款说明）
+   *
+   * 如果你的扩展属于"**把正文收走、等回合末再补发**"那一类（缓存 + `annihilate`），
+   * 在 `send` 分支开头加一行：
+   *
+   * ```js
+   * if (ctx.reattach) return next();   // 这是别人回合末的产物，别再收一遍
+   * ```
+   *
+   * 只做"改写/发媒体"的扩展（TTS 摘标记、情绪按钮发卡）**不用管它**，照常处理即可。
+   */
+  reattach?: boolean;
   background(task: () => unknown): void;
   /** 额外发一条媒体（**先被动后主动**）；返回是否成功 */
   sendMedia(input: { path?: string; url?: string; text?: string }): Promise<boolean>;
@@ -229,6 +256,15 @@ export interface OutboundSentResult {
   error?: string;
   /** 发失败的块数 */
   failedBlocks: number;
+  /**
+   * ★ 2026-12-01（子代理 B2）：本次被 `skipExtensions` 跳过的扩展名。
+   *
+   * 放进 result 而不是只靠 `notifyOutboundSent` 的第三个形参：
+   * 它现在有两处调用点，但将来任何新路径（第三方、内部重构）直接调它都会
+   * **静默退回"不过滤"**（`Array.isArray(skip) ? skip : []` 是 fail-open）。
+   * 放在结果对象里 ——「谁发起的就由谁带上」，调用点漏传也不会错。
+   */
+  skipped?: readonly string[];
   /** 被杀（扩展 annihilate）时为 true，此时 ok=false */
   killed: boolean;
 }
@@ -279,6 +315,19 @@ export interface LoadOutboundOptions {
 
 /** 跑链的入参（除正文外都可缺，缺了对应能力降级） */
 export interface RunOutboundOptions {
+  /** ★ 2026-12-01：本次是"回合末改写结果的代发"（见 OutboundCtx.reattach） */
+  reattach?: boolean;
+  /**
+   * ★ 2026-12-01：按**扩展名**跳过（不是整条链关掉）。
+   *
+   * 起因：`transport/outbound.ts` 在「turnEnd 提交」时传 `enabled: false` 防死循环
+   * （turn-once 那种扩展不能再看见自己刚重发的正文），但那会把**整条链**关掉 ——
+   * 于是 `phase='send'` 那批扩展（TTS 摘标记、情绪按钮发卡）全部不跑，
+   * 表现就是「开了 turn-once 之后 `[语音合成]` 原样发出去」。
+   *
+   * 现在改成只跳过**制造这次重发的那一个扩展**，其余照跑。
+   */
+  skipExtensions?: readonly string[];
   dataRoot?: string;
   owners?: string[];
   sender?: unknown;
@@ -538,23 +587,43 @@ function withTimeoutSingle<T>(p: Promise<T>, ms: number): Promise<T> {
   });
 }
 
-export async function notifyOutboundSent(result: OutboundSentResult, owner?: unknown): Promise<void> {
+export async function notifyOutboundSent(
+  result: OutboundSentResult,
+  owner?: unknown,
+  /**
+   * ★ 2026-12-01（子代理 B3）：本次被 `skipExtensions` 跳过的扩展名 —— 它们**不该收 onSent 回执**。
+   *
+   * 语义上 skipExtensions 等价于"当作没装"，但回执原来仍会发给它们：
+   * turn-once 那种扩展收到"这条发出去了"会以为自己的合并生效了，而实际上它这趟根本没跑。
+   * 当前内置 turn-once 没实现 onSent 所以无实害，但契约不该自相矛盾。
+   */
+  skip?: readonly string[],
+): Promise<void> {
   const exts = bucketOf(owner)?.loaded ?? [];
   if (exts.length === 0) return;
   // ★★ 2026-11-14 修（审查发现）：注释一直写着「单次超时保护」，实现却只有 try/catch，
   //   而且是**串行 await** —— 一个扩展卡住（比如在 onSent 里做了网络请求）会拖住后面所有扩展，
   //   还会拖住调用方（发送完成后的收尾）。改成**并行 + 单个超时**：互不拖累。
+  // ★ 2026-12-01（子代理 B2）：两个来源**合并去重**，而不是"第三参优先" ——
+  //   优先级写法下，将来某个调用点传了空数组 []、却只把名单写进 result.skipped，
+  //   就会**静默不过滤**（空数组是最容易手滑传的值）。合并后两条路都算数。
+  const skipSet = new Set([
+    ...(Array.isArray(skip) ? skip : []),
+    ...(Array.isArray(result.skipped) ? result.skipped : []),
+  ].map((x) => String(x)));
   await Promise.allSettled(
-    exts.filter((e) => typeof e.onSent === 'function').map(async (ext) => {
-      try {
-        // ★ 2026-11-24（子代理复核 Major）：这里**必须**包 ALS —— 发送完成后链早已退出，
-        //   不包的话 `ctx.store` 会落进 shared 文件（实测两个扩展互相覆盖）。
-        await withTimeoutSingle(
-          extAls.run(ext, () => Promise.resolve(ext.onSent!(result))),
-          NOTIFY_TIMEOUT_MS,
-        );
-      } catch { /* 扩展自己炸了/超时，不影响别人，也不影响发送结果 */ }
-    }),
+    exts
+      .filter((e) => !skipSet.has(String(e.name ?? '')) && typeof e.onSent === 'function')
+      .map(async (ext) => {
+        try {
+          // ★ 2026-11-24（子代理复核 Major）：这里**必须**包 ALS —— 发送完成后链早已退出，
+          //   不包的话 `ctx.store` 会落进 shared 文件（实测两个扩展互相覆盖）。
+          await withTimeoutSingle(
+            extAls.run(ext, () => Promise.resolve(ext.onSent!(result))),
+            NOTIFY_TIMEOUT_MS,
+          );
+        } catch { /* 扩展自己炸了/超时，不影响别人，也不影响发送结果 */ }
+      }),
   );
 }
 
@@ -673,6 +742,17 @@ interface OutboundChainState {
   /** ★ 2026-11-29：扩展**主动改写**过正文（用于 turnEnd 判断"要不要提交"）。
    *  不能用"文本变没变"判断 —— 单块回合里内容本来就没变，但扩展确实要求发回来。 */
   rewritten?: boolean;
+  /**
+   * ★ 2026-12-01（CodeRabbit + 子代理独立指出同一个 Major）：**真正改写正文的那个扩展名**。
+   *
+   * 为什么要它：transport/outbound.ts 在 turnEnd 提交后要重发这趟结果，重发时必须
+   * 「跳过刚刚改写的那一个扩展」—— 否则它会在 send 阶段把这趟正文**再收走一次**
+   * （任何"回合末汇总"类扩展都会中招），整回合一个字都不出，且全程零日志。
+   *
+   * 以前那里写死 turn-once 字面量，只覆盖了内置示例；用户自己写的 collect 一样会中招，
+   * 扩展一改名还会静默失效。现在由链自己记：谁改的就跳谁。
+   */
+  rewrittenBy?: string[];
   transforms?: Array<{ fn: OutboundTransform; extension?: OutboundExtension }>;
   extension?: OutboundExtension;
 }
@@ -846,6 +926,7 @@ export function makeOutboundCtx(
     /** ★ 2026-11-29：被消灭的原因（未消灭时是空串）。与 `killed` 配套，别再读不存在的 `ctx.reason`。 */
     get reason() { return state.reason; },
     phase: opts.phase === 'turnEnd' ? 'turnEnd' : 'send',
+    reattach: opts.reattach === true,
     sender: opts.sender ?? null,
     dataRoot: String(opts.dataRoot ?? ''),
     owners: Array.isArray(opts.owners) ? opts.owners.map(String) : [],
@@ -975,6 +1056,17 @@ export function makeOutboundCtx(
       // ★ 2026-11-29（CodeRabbit Major）：标记「主动改写」。调用方不能用「文本变没变」判断
       //   是否要提交 —— 单块回合里扩展 rewrite 的内容和原文一模一样，那种判断会把整条回复吞掉。
       state.rewritten = true;
+
+      // 记下"是谁改的"（ALS 里就是当前扩展；不在扩展里时是空串，就保留上一个记到的）
+      // ★ 记"所有改写过它的扩展"（数组，不是单值）：重发时要**全部跳过**。
+      //   只记第一个是错的 —— 实机 report-relay.mjs 排在 turn-once.mjs 前面、
+      //   它任何 phase 都会 rewrite()，于是"第一个"是 report-relay；
+      //   而真正会在重发趟把正文再收走的是**后面的 turn-once** ⇒ 跳错人 = 整回合无输出。
+      const _by = currentExtName();
+      if (_by) {
+        state.rewrittenBy = state.rewrittenBy ?? [];
+        if (!state.rewrittenBy.includes(_by)) state.rewrittenBy.push(_by);
+      }
       return true;
     },
     transform(fn): boolean {
@@ -1052,6 +1144,8 @@ export interface OutboundRunResult {
    * 单块回合里扩展 rewrite 的内容与原文相同，用"变了才发"会把整条回复吞掉。
    */
   rewritten?: boolean;
+  /** 真正改写正文的扩展名（见 OutboundChainState.rewrittenBy）：调用方据此"跳过它自己"避免二次收走 */
+  rewrittenBy?: string[];
   /** 变换后的消息（省略时沿用 text） */
   messages?: OutboundMessage[];
   /** 是否被消灭（调用方应**跳过发送**） */
@@ -1096,11 +1190,17 @@ export async function runOutboundChain(text: string, opts: RunOutboundOptions = 
   try {
     let i = 0;
     let ran = 0;
+    // ★ 2026-12-01：本次要跳过的扩展名（见 RunOutboundOptions.skipExtensions）
+    const skipSet = new Set(
+      (Array.isArray(merged.skipExtensions) ? merged.skipExtensions : []).map((x) => String(x)),
+    );
     const next = async (): Promise<void> => {
       if (state.killed) return; // 消灭后链停
       if (i >= exts.length) return;
       const ext = exts[i++];
       if (!ext) return; // 开了 noUncheckedIndexedAccess ⇒ 索引取出来可能是 undefined
+      // 名单里的扩展直通（不调用、不计 ran、不碰熔断）
+      if (skipSet.has(String(ext.name ?? ''))) return next();
       ran += 1;
       if ((breaker.get(ext.name) ?? 0) >= BREAKER_LIMIT) return next(); // 已停用 ⇒ 跳过
       // 幂等：同一层重复调用 next 只算第一次
@@ -1170,7 +1270,7 @@ export async function runOutboundChain(text: string, opts: RunOutboundOptions = 
         }
       }
     }
-    return { text: state.text, killed: state.killed, reason: state.reason, ran, ...(state.rewritten ? { rewritten: true } : {}), ...(messages ? { messages } : {}) };
+    return { text: state.text, killed: state.killed, reason: state.reason, ran, ...(state.rewritten ? { rewritten: true } : {}), ...(state.rewrittenBy && state.rewrittenBy.length > 0 ? { rewrittenBy: state.rewrittenBy } : {}), ...(messages ? { messages } : {}) };
   } finally {
     active -= 1;
   }
