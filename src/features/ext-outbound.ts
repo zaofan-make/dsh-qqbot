@@ -694,7 +694,7 @@ interface OutboundChainState {
    * 以前那里写死 turn-once 字面量，只覆盖了内置示例；用户自己写的 collect 一样会中招，
    * 扩展一改名还会静默失效。现在由链自己记：谁改的就跳谁。
    */
-  rewrittenBy?: string;
+  rewrittenBy?: string[];
   transforms?: Array<{ fn: OutboundTransform; extension?: OutboundExtension }>;
   extension?: OutboundExtension;
 }
@@ -999,7 +999,15 @@ export function makeOutboundCtx(
       state.rewritten = true;
 
       // 记下"是谁改的"（ALS 里就是当前扩展；不在扩展里时是空串，就保留上一个记到的）
-      state.rewrittenBy = currentExtName() || state.rewrittenBy;
+      // ★ 记"所有改写过它的扩展"（数组，不是单值）：重发时要**全部跳过**。
+      //   只记第一个是错的 —— 实机 report-relay.mjs 排在 turn-once.mjs 前面、
+      //   它任何 phase 都会 rewrite()，于是"第一个"是 report-relay；
+      //   而真正会在重发趟把正文再收走的是**后面的 turn-once** ⇒ 跳错人 = 整回合无输出。
+      const _by = currentExtName();
+      if (_by) {
+        state.rewrittenBy = state.rewrittenBy ?? [];
+        if (!state.rewrittenBy.includes(_by)) state.rewrittenBy.push(_by);
+      }
       return true;
     },
     transform(fn): boolean {
@@ -1078,7 +1086,7 @@ export interface OutboundRunResult {
    */
   rewritten?: boolean;
   /** 真正改写正文的扩展名（见 OutboundChainState.rewrittenBy）：调用方据此"跳过它自己"避免二次收走 */
-  rewrittenBy?: string;
+  rewrittenBy?: string[];
   /** 变换后的消息（省略时沿用 text） */
   messages?: OutboundMessage[];
   /** 是否被消灭（调用方应**跳过发送**） */
@@ -1203,7 +1211,7 @@ export async function runOutboundChain(text: string, opts: RunOutboundOptions = 
         }
       }
     }
-    return { text: state.text, killed: state.killed, reason: state.reason, ran, ...(state.rewritten ? { rewritten: true } : {}), ...(state.rewrittenBy ? { rewrittenBy: state.rewrittenBy } : {}), ...(messages ? { messages } : {}) };
+    return { text: state.text, killed: state.killed, reason: state.reason, ran, ...(state.rewritten ? { rewritten: true } : {}), ...(state.rewrittenBy && state.rewrittenBy.length > 0 ? { rewrittenBy: state.rewrittenBy } : {}), ...(messages ? { messages } : {}) };
   } finally {
     active -= 1;
   }

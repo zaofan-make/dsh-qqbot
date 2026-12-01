@@ -116,4 +116,46 @@ describe('runOutboundChain · skipExtensions', () => {
     expect(await run({ skipExtensions: ['turn-once'] })).toEqual([]);   // 按文件名也能跳过
     expect(await run({})).toEqual(['turn-once']);                        // 不传就照跑
   });
+
+  it('★★ 两个扩展先后 rewrite ⇒ rewrittenBy 必须是**含两者的数组**（子代理 A 档防回归）', async () => {
+    // 反例背景：真机 report-relay.mjs 按文件名排在 turn-once.mjs 前面、且任何 phase 都会 rewrite()。
+    // 如果 rewrittenBy 只记"第一个"（旧实现用 `||`），提交时就会跳 report-relay、
+    // 而把**真正会二次收走正文的 turn-once** 放过去 ⇒ 整回合无输出。
+    const dir = join(root, '.qqbot-extensions/outbound');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, 'a-first.mjs'),
+      'export const name = "first";\n'
+      + 'export default (ctx, next) => { ctx.rewrite("A 改的"); return next(); };',
+    );
+    writeFileSync(
+      join(dir, 'b-second.mjs'),
+      'export const name = "second";\n'
+      + 'export default (ctx, next) => { ctx.rewrite("B 改的"); return next(); };',
+    );
+    await loadOutboundExtensions({ dataRoot: root, logger });
+
+    const sender = {};
+    registerOutboundOwner(root, sender);
+    const result = await runOutboundChain('原文', { source: 'assistant/message', sender, logger });
+    expect(result.rewritten).toBe(true);
+    expect(result.text).toBe('B 改的');
+    // ★ 两个都要在（顺序按执行顺序），这样提交时能把它们**全部跳过**
+    expect(result.rewrittenBy).toEqual(['first', 'second']);
+  });
+
+  it('★ rewrittenBy 为空时不给该字段（调用方走兜底，不该拿到空数组）', async () => {
+    const dir = join(root, '.qqbot-extensions/outbound');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, 'noop.mjs'),
+      'export const name = "noop";\nexport default (ctx, next) => next();',
+    );
+    await loadOutboundExtensions({ dataRoot: root, logger });
+    const sender = {};
+    registerOutboundOwner(root, sender);
+    const r = await runOutboundChain('原文', { source: 'assistant/message', sender, logger });
+    expect(r.rewritten).toBeUndefined();
+    expect(r.rewrittenBy).toBeUndefined();
+  });
 });

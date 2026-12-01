@@ -435,20 +435,25 @@ class OutboundRouter {
                     // ★ 2026-12-01（CodeRabbit + 子代理独立指出）：**跳过"刚刚改写的那个扩展"本身**，
                     //   而不是写死 `'turn-once'`、更不是 `enabled: false`（那会把整条链关掉）。
                     //   `result.rewrittenBy` 是链用 AsyncLocalStorage 记下来的"是谁调的 rewrite()"。
-                    const by = typeof result.rewrittenBy === 'string' && result.rewrittenBy
-                        ? result.rewrittenBy
-                        : 'turn-once';
-                    if (!result.rewrittenBy) {
-                        // 兜底路径：链没报出改写者（老内核/异常）。留痕，别让"自定义汇总扩展被二次收走"变成哑bug。
-                        this.logger.warn?.('[turn-end] 链没报出改写者（result.rewrittenBy 为空），退回按名跳过 turn-once；'
-                            + '若你用的是自定义汇总扩展，请确认它调的是 ctx.rewrite()');
+                    // ★ 跳过**所有**改写过它的扩展（数组），不是只跳"第一个"。
+                    //   反例（子代理读真机扩展后指出）：report-relay.mjs 按文件名排在 turn-once.mjs 前面，
+                    //   它任何 phase 都会 rewrite() ⇒ "第一个改写者"是 report-relay，而真正会在重发趟
+                    //   把正文再收走的**是后面的 turn-once** ⇒ 跳错人 = 本回合一个字都不出。
+                    const byArr = Array.isArray(result.rewrittenBy) ? result.rewrittenBy : [];
+                    const by = byArr.length > 0 ? byArr : ["turn-once"];
+                    if (byArr.length === 0) {
+                        // 兜底：真实成因通常是 **rewrite() 发生在扩展执行上下文之外**
+                        // （扩展丢进自己的 setTimeout / 未包 ALS 的第三方回调 / 裸用 makeOutboundCtx），
+                        // 不是"没调 ctx.rewrite()"。此时防重入降级为只防内置 turn-once。
+                        this.logger.warn?.(" [turn-end] 取不到改写者名字（rewrite 不在扩展执行上下文里？）；"
+                            + "本回合的防重入降级为只防内置 turn-once —— 自定义汇总扩展可能被二次收走，请检查它 rewrite 的调用位置");
                     }
                     await sendRichOutbound(this.bot, this.resolveTarget(record), result.text, this.config.textChunkLimit, this.config.cwd, (m) => this.logger.error(m), () => this.resolveTarget(record), undefined, undefined, this.refLookupFor(record), this.onSendErrorFor(record), 
                     //   ★ 用 `result.rewrittenBy`（链自己记的"是谁改的"），**不要写死扩展名** ——
                     //     CodeRabbit 与子代理独立指出：写死 `'turn-once'` 只覆盖了内置示例，
                     //     用户自己写的"回合末汇总"类扩展（collect 之类）一样会中招，而且扩展一改名就静默失效。
                     //     `'turn-once'` 只作为极端兜底（链没记到名字时）。
-                    { source: 'assistant/message', skipExtensions: [by] });
+                    { source: 'assistant/message', skipExtensions: by });
                     this.logger.info(`im-qqbot: [turn-end] 扩展在回合结束时改写了正文（${result.text.length} 字），已按正常管道发出`);
                 }
                 else if (result && result.killed) {

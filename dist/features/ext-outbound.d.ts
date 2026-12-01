@@ -323,7 +323,7 @@ interface OutboundChainState {
      * 以前那里写死 turn-once 字面量，只覆盖了内置示例；用户自己写的 collect 一样会中招，
      * 扩展一改名还会静默失效。现在由链自己记：谁改的就跳谁。
      */
-    rewrittenBy?: string;
+    rewrittenBy?: string[];
     transforms?: Array<{
         fn: OutboundTransform;
         extension?: OutboundExtension;
@@ -346,7 +346,7 @@ export interface OutboundRunResult {
      */
     rewritten?: boolean;
     /** 真正改写正文的扩展名（见 OutboundChainState.rewrittenBy）：调用方据此"跳过它自己"避免二次收走 */
-    rewrittenBy?: string;
+    rewrittenBy?: string[];
     /** 变换后的消息（省略时沿用 text） */
     messages?: OutboundMessage[];
     /** 是否被消灭（调用方应**跳过发送**） */

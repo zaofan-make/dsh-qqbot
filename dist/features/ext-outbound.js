@@ -691,7 +691,16 @@ export function makeOutboundCtx(initialText, opts = {}, state = { text: initialT
             //   是否要提交 —— 单块回合里扩展 rewrite 的内容和原文一模一样，那种判断会把整条回复吞掉。
             state.rewritten = true;
             // 记下"是谁改的"（ALS 里就是当前扩展；不在扩展里时是空串，就保留上一个记到的）
-            state.rewrittenBy = currentExtName() || state.rewrittenBy;
+            // ★ 记"所有改写过它的扩展"（数组，不是单值）：重发时要**全部跳过**。
+            //   只记第一个是错的 —— 实机 report-relay.mjs 排在 turn-once.mjs 前面、
+            //   它任何 phase 都会 rewrite()，于是"第一个"是 report-relay；
+            //   而真正会在重发趟把正文再收走的是**后面的 turn-once** ⇒ 跳错人 = 整回合无输出。
+            const _by = currentExtName();
+            if (_by) {
+                state.rewrittenBy = state.rewrittenBy ?? [];
+                if (!state.rewrittenBy.includes(_by))
+                    state.rewrittenBy.push(_by);
+            }
             return true;
         },
         transform(fn) {
@@ -882,7 +891,7 @@ export async function runOutboundChain(text, opts = {}) {
                 }
             }
         }
-        return { text: state.text, killed: state.killed, reason: state.reason, ran, ...(state.rewritten ? { rewritten: true } : {}), ...(state.rewrittenBy ? { rewrittenBy: state.rewrittenBy } : {}), ...(messages ? { messages } : {}) };
+        return { text: state.text, killed: state.killed, reason: state.reason, ran, ...(state.rewritten ? { rewritten: true } : {}), ...(state.rewrittenBy && state.rewrittenBy.length > 0 ? { rewrittenBy: state.rewrittenBy } : {}), ...(messages ? { messages } : {}) };
     }
     finally {
         active -= 1;
