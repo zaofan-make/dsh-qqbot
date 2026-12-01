@@ -12,6 +12,8 @@ import type { QQBot } from '@tencent-connect/qqbot-nodejs';
 import type { ImQQBotConfig } from '../config.js';
 import type { SessionManager } from '../session/index.js';
 import type { Logger } from '../types.js';
+import { type WakeBusy } from '../features/ext-inbound.js';
+export declare function computeWakeBusy(pluginCtx: unknown, manager: SessionManager, scope: 'group' | 'c2c', peerId: string, logger: Logger): Promise<WakeBusy>;
 export declare function setupMiddlewares(bot: QQBot, config: ImQQBotConfig, manager: SessionManager, logger: Logger, 
 /** ★ 插件的 cordis ctx —— 传给自定义命令当"内核句柄"（env.ctx），见 ext-capabilities.ts */
 pluginCtx?: unknown): Promise<void>;

@@ -20,6 +20,7 @@ export const qqbotSettingsPage = {
     { key: 'syntheticPreset', type: 'select', label: '定时任务/插件合成唤醒 → 切到', default: '不变', options: ['不变', '跟随规则', 'read-only', 'workspace-write', 'danger-full-access'], hint: '这类唤醒的"这一段"里可能混着从没叫醒过她的群友闲聊，默认不拿它当判据。⚠️ 私聊里会先走下面的「私聊专用档」。' },
     { key: 'c2cPreset', type: 'select', label: '私聊专用档（覆盖上面）', default: '跟随规则', options: ['跟随规则', '不变', 'read-only', 'workspace-write', 'danger-full-access'], hint: '私聊里优先于上面的来源/判据（含"定时任务"那一档）。' },
     { key: 'minSwitchIntervalSec', type: 'number', label: '同会话最短切换间隔（秒）', default: 30, hint: '防抖动；升级（放宽权限）不受此限，永远立即生效。0=不限。' },
+    { key: 'skipWhenBusy', type: 'bool', label: '★ 有活就不切（强烈建议开）', default: true, hint: '本会话还开着终端 / 有后台任务在跑 / 有子代理在跑时，本轮不切，但会**欠着**等它们结束再补。关掉的风险：切权限会让正在跑的 workflow 被 abort（日志里是 "sandbox mode changed"），或者在有终端时直接抛错。' },
     { key: 'debug', type: 'bool', label: '打诊断日志', default: false, hint: '每次决策写一行判据与结果。' },
   ],
 };
@@ -106,6 +107,34 @@ const RANK = { 'read-only': 1, 'workspace-write': 2, 'danger-full-access': 3 };
 /** 同一会话上次切换时刻：key = `${dataRoot}::${scope}:${peerId}`（多实例/多群不串） */
 const lastSwitchAt = new Map();
 
+/**
+ * **欠账表**：因为本会话还有活（pty / 后台任务 / 子代理）而被推迟的切换。
+ *
+ * 为什么不直接丢掉这次切换：主人的诉求是"能切，但别把正在跑的东西打断"，
+ * 丢掉就等于"她忙的时候权限永远不更新"，那主人设的全权/只读就时灵时不灵。
+ * 所以推迟到下一回合，等 `wake.busy` 空了再补 —— 效果是"晚一拍但一定切"。
+ *
+ * value 是**目标档名**（不是时间戳）；key 与 `lastSwitchAt` 同构。
+ */
+const pendingPreset = new Map();
+
+/** 欠账超过这么久还没机会补，就放弃（防止某个会话的终端一直开着 → 账永远挂着） */
+const PENDING_TTL_MS = 30 * 60 * 1000;
+
+/** 带时间戳的欠账：`Map<key, { preset, at }>` 用的包装（对外仍暴露 pendingPreset 语义） */
+function setPending(key, preset) { pendingPreset.set(key, { preset: String(preset), at: Date.now() }); }
+
+/** 取欠账（过期自动清掉；返回档名或空串） */
+function getPending(key) {
+  const v = pendingPreset.get(key);
+  if (!v) return '';
+  if (typeof v === 'object' && v !== null) {
+    if (Date.now() - Number(v.at ?? 0) > PENDING_TTL_MS) { pendingPreset.delete(key); return ''; }
+    return String(v.preset ?? '');
+  }
+  return String(v);   // 兼容早期直接存字符串
+}
+
 /** 归一档名：'不变'/空/非法 → ''（= 不切） */
 function normPreset(v) {
   const s = String(v ?? '').trim();
@@ -129,6 +158,7 @@ function readSettings(wake) {
     syntheticPreset: KEEP,
     c2cPreset: FOLLOW,
     minSwitchIntervalSec: 30,
+    skipWhenBusy: true,
     debug: false,
   };
   try {
@@ -156,6 +186,8 @@ function readSettings(wake) {
       syntheticPreset: str(raw.syntheticPreset, fallback.syntheticPreset),
       c2cPreset: str(raw.c2cPreset, fallback.c2cPreset),
       minSwitchIntervalSec: num(raw.minSwitchIntervalSec, fallback.minSwitchIntervalSec, 0),
+      // 缺省 true（安全优先）：只有明确写 false 才关；字符串 'false' 也算关（面板可能存成字符串）
+      skipWhenBusy: raw.skipWhenBusy !== false && raw.skipWhenBusy !== 'false',
       debug: raw.debug === true,
     };
   } catch {
@@ -272,27 +304,103 @@ export async function onWake(wake) {
     if (!cfg.enabled) return;
 
     const now = Date.now();
+    // ── 会话 key（提前算：欠账表 / 防抖表都用它）─────────────────────────────
+    const key = `${String(wake.dataRoot ?? '')}::${wake.scope}:${String(wake.peerId ?? '')}`;
+
+    // ── ⑧ 本会话还有没有活（2026-12-01，主人实测后加）────────────────────────
+    //   切权限在 DSH 底层 = 追加 `sandbox/mode` 事件，两处消费者会当场炸：
+    //     · ptc-runtime：abort 正在跑的程序（workflow 死法就是 "sandbox mode changed"）
+    //     · terminal-bash：本会话有活跃 pty 时**直接抛错**
+    //   而且 apply() 是「先写 permission/preset、再 setSandboxMode」，后者抛错会留下
+    //   **半切换状态**（记录说只读、实际还是全权）——比不切更糟。
+    //   ⇒ 有活就**不切**，但把想要的档**欠着**，下一回合没活了再补。
+    const busy = wake.busy && typeof wake.busy === 'object' ? wake.busy : null;
+    const isBusy = Boolean(busy && (busy.pty === true || Number(busy.jobs) > 0 || Number(busy.children) > 0));
+    const busyText = busy?.reason ? String(busy.reason) : (busy?.pty ? 'pty' : '');
+
+    // ── ⑨ **先算本轮判据**（2026-12-01 审查 A1 修正：必须在还账之前！）──
+    //   为什么：欠账是**上一回合**的结论。若拿它直接切，就会出现"判据早变了、还照旧账切"：
+    //     · 上回合只有路人 + 有活 → 欠 read-only
+    //     · 本回合主人在场 + 不忙 → 本该切 full-access，却补了 read-only ⇒ 主人被降权
+    //     · 反过来更糟：上回合主人在场 → 欠 full-access；本回合**只有路人** ⇒ 路人拿到全权
+    //   ⇒ 判据变了就**丢旧账**，一切按本回合走。
     const { target, why } = decide(cfg, wake, now);
+
+    // ── ⑩ 还欠账（上一轮因为忙被推迟的那次切换）──────────────────────────────
+    const owed = getPending(key);
+    if (owed) {
+      // ⚠️ 这里也要服从 skipWhenBusy（2026-12-01 CodeRabbit #117 指出）：
+      //   原来无条件 `isBusy → return`，导致「先欠了账、之后用户关掉开关」再也恢复不了 ——
+      //   只要会话一直忙，就永远走不到下面那个 `cfg.skipWhenBusy !== false` 的检查。
+      if (isBusy && cfg.skipWhenBusy !== false) {
+        if (cfg.debug) say(wake, `欠账继续挂着 → ${owed}（还忙：${busyText}）`);
+        return;
+      }
+      if (!target || owed !== target) {
+        // ★ 判据变了（或本回合压根不该切）⇒ 旧账作废，不 return，继续按本轮判据往下走
+        pendingPreset.delete(key);
+        say(
+          wake,
+          `欠账作废：上轮想要 ${owed}，本轮判据变成 ${target || '不切'}`
+          + `｜会话=${wake.scope}:${String(wake.peerId ?? '').slice(0, 12)}`,
+        );
+      } else {
+        // 本轮判据仍要这一档 ⇒ 补切（等价于"本轮该切"，只是延后了）
+        // ⚠️ 补切是**防抖豁免**的：它走本分支、不经过下面的 ⑬ 防抖。
+        //    可接受的理由：① 判据已经过 decide() 校验（不是无脑补）；
+        //    ② 补切成功会立刻刷新 lastSwitchAt，等于把这一轮算成"刚切过"。
+        let cur0 = '';
+        try { cur0 = String(wake.currentPermissionPreset?.() ?? ''); } catch { /* ignore */ }
+        if (cur0 && cur0 === owed) {
+          pendingPreset.delete(key);   // 已经意外是这档了，清账即可
+          return;
+        }
+        const r0 = await wake.switchPermissionPreset(owed);
+        if (r0 && r0.ok === true) {
+          pendingPreset.delete(key);
+          lastSwitchAt.set(key, now);
+          say(wake, `补切（上次因为有活在跑而推迟）→ ${owed}｜会话=${wake.scope}:${String(wake.peerId ?? '').slice(0, 12)}`);
+        } else {
+          // 还失败就继续欠着（比如又开了终端），下次再来
+          if (cfg.debug) say(wake, `补切失败，继续挂着 → ${owed}｜原因：${r0?.msg ?? '未知'}`);
+        }
+        return;
+      }
+    }
+
     if (!target) {
       if (cfg.debug) say(wake, `不切：${why} ｜${wake.scope}:${String(wake.peerId ?? '').slice(0, 12)}`);
       return;
     }
 
-    // ⑧ 当前档（拿不到 = 空串）。**必须在防抖之前取** —— 升级判定要用它。
+    // ⑩ 当前档（拿不到 = 空串）。**必须在防抖之前取** —— 升级判定要用它。
     let cur = '';
     try { cur = String(wake.currentPermissionPreset?.() ?? ''); } catch { /* 拿不到就算了 */ }
 
-    // ⑨ 已经是这档就别动（省一次 svc.set，也免得日志刷屏）
+    // ⑪ 已经是这档就别动（省一次 svc.set，也免得日志刷屏）
     //   ⚠️ **不更新 `lastSwitchAt`**（2026-11-30 CodeRabbit #104 Minor）：
     //   这里并没有真的切档，若顺手把时间刷新了，会把后面那次**真实**的降权挡在冷却窗口外
     //   （例：0s 切全权 → 20s 又判成全权（没切）→ 35s 请求只读，却因 20s 那次刷新而"看起来只过了 15s"被拒）。
-    const key = `${String(wake.dataRoot ?? '')}::${wake.scope}:${String(wake.peerId ?? '')}`;
     if (cur && cur === target) {
       if (cfg.debug) say(wake, `不切：已经是 ${target}（${why}）`);
       return;
     }
 
-    // ⑩ 防抖：**只拦降权/横向，绝不拦升级**
+    // ⑫ ★ 有活 ⇒ 不切，记欠账（2026-12-01）
+    //   放在「已是这档」和防抖**之后**：那两个是"本来就不该切"，不必欠账；
+    //   这里是"该切但现在不能切"，才需要欠着。
+    if (isBusy && cfg.skipWhenBusy !== false) {
+      setPending(key, target);
+      say(
+        wake,
+        `有活在跑（${busyText || '忙'}），本轮不切，已欠着 → ${target}`
+        + `｜会话=${wake.scope}:${String(wake.peerId ?? '').slice(0, 12)}`
+        + (cur ? ` 原档=${cur}` : ''),
+      );
+      return;
+    }
+
+    // ⑬ 防抖：**只拦降权/横向，绝不拦升级**
     //    2026-11-30 审查 A3：原来是无条件拦 ⇒ 「路人叫她 → 只读」之后 30 秒内主人再叫她，
     //    会被她自己刚设的防抖挡在只读门外，而且**不重试**（下一回合才可能切）。
     //    放宽权限永远该立即生效 —— 这是安全阀的方向：往宽走不设障，往窄走才防抖。
@@ -304,7 +412,7 @@ export async function onWake(wake) {
       return;
     }
 
-    // ⑪ 切
+    // ⑭ 切
     const r = await wake.switchPermissionPreset(target);
     const ok = r && r.ok === true;
     if (ok) lastSwitchAt.set(key, now);

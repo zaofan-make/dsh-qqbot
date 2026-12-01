@@ -142,6 +142,27 @@ export interface WakeContext {
      * 拿它当判据会把定时任务按路人的话降权（2026-11-30 审查实测）。
      */
     origin: WakeOrigin;
+    /**
+     * ★ **本会话此刻还有没有活**（2026-12-01，主人实测后要求）。
+     *
+     * ## 为什么必须有它
+     *
+     * 切权限档在 DSH 底层 = 往会话追加 `sandbox/mode` 事件，而**有两处消费者会当场炸**：
+     *
+     * | 消费者 | 触发条件 | 后果 |
+     * |---|---|---|
+     * | `dsh-ptc-runtime-node` | sandbox 模式一变 | **abort 正在跑的 PTC 程序**（`workflow` 就是这么死的：`workflow execution failed (abort): sandbox mode changed`） |
+     * | `dsh-terminal-bash` | 本会话有活跃 pty | **同步抛错**：`cannot change sandbox mode … while persistent terminal sessions are open` |
+     *
+     * 而且 `permissionPresets.apply()` 是**先 append `permission/preset`、再 setSandboxMode** ——
+     * 一旦后者抛错，就会出现「会话记录说是 read-only，sandbox 实际还是全权」的**半切换状态**（比不切更糟，且看不出来）。
+     *
+     * ⇒ 扩展想切权限，**先看这里**：任何一项非零/非假就本轮别切。
+     *
+     * 查不到（服务没装 / 拿不到 agent）时**全部为 0/false** —— 那是 fail-open：
+     * 既然宿主没装那些服务，也就没有那些守卫会因为切模式而炸。
+     */
+    busy?: WakeBusy;
     /** 当前会话的权限档名（拿不到 = 空串）。用它避免"已经是这档还反复切" */
     currentPermissionPreset(): string;
     /** 切当前会话权限档（`read-only` / `workspace-write` / `danger-full-access`）；失败返回 `{ok:false,msg}` 不抛 */
@@ -150,6 +171,17 @@ export interface WakeContext {
         msg: string;
     }>;
     logger: Logger;
+}
+/** 本会话的"活跃工作"快照（见 {@link WakeContext.busy}） */
+export interface WakeBusy {
+    /** 有活跃的**持久终端**（pty）—— 切 sandbox 模式会**同步抛错**，这是最硬的一条 */
+    pty: boolean;
+    /** 有几个 `status === 'running'` 的后台任务（含 `run_in_background` 的 workflow）—— 切模式会被 abort */
+    jobs: number;
+    /** 有几个 `activity === 'running'` 的子代理 —— 同上（它们可能挂在同一个 runtime 上） */
+    children: number;
+    /** 一句话说明（给日志用，如 `pty+2jobs`）；全空则空串 */
+    reason: string;
 }
 /** `onWake` 的签名（同步/异步都行，返回值丢弃） */
 export type WakeHook = (wake: WakeContext) => unknown;
