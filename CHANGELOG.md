@@ -1,3 +1,76 @@
+## 1.13.44 (2026-12-01)
+
+### 一句话：她切权限之前，会先看一眼**自己手上还有没有活**
+
+上一版（1.13.41）给了 `wake-permission` 一个能力：按「这段消息里谁在场」自动切权限档。
+**但它有个真实故障** —— 主人实测撞上：
+
+```
+workflow find-ldepth-password [status: failed, workflow execution failed (abort): sandbox mode changed]
+```
+
+场景：群里让她查资料 → 她起了个**后台 workflow** 派子代理去翻帖 → 这期间有人说话把她唤醒了
+→ 按判据切了权限档 → **正在跑的 workflow 当场被 abort**。
+
+### 为什么会这样（查了两处宿主源码）
+
+切权限档在底层不是"改个配置"，而是往会话追加一条 `sandbox/mode` 事件，而**有两个消费者会当场炸**：
+
+| 消费者 | 触发条件 | 后果 |
+|---|---|---|
+| `dsh-ptc-runtime-node` | sandbox 模式一变 | **abort 正在跑的程序**（`workflow` 就是这么死的） |
+| `dsh-terminal-bash` | 本会话有活跃**持久终端**（pty） | **同步抛错**：`cannot change sandbox mode … while persistent terminal sessions are open` |
+
+而且 `permissionPresets.apply()` 是**先写 `permission/preset`、再改 sandbox** ——
+后者抛错会留下**半切换状态**（会话记录说"只读"、sandbox 实际还是全权），比不切更糟，而且看不出来。
+
+### 现在怎么做的
+
+**切之前先查三件事**（任何一件成立，本轮就不切）：
+
+1. 本会话有活跃 **pty** ← 会直接抛错，最硬的一条
+2. 有 `running` / `stopping` 的**后台任务**（含 `run_in_background` 的 workflow）← 会被 abort
+3. 有 `running` 的**子代理**
+
+**但不丢这次切换**：改成**欠账** —— 记下目标档，下一回合没活了再补。
+效果是"**晚一拍，但一定切**"，而不是"她忙的时候权限永远不更新"。
+
+欠账还有两条纪律：
+
+- **判据变了就作废**：欠账是上一回合的结论。上回合主人在场（欠了全权）、本回合只剩路人，
+  绝不能把全权补给路人 —— 所以每次先按**本轮**判据重算，变了就丢旧账
+- **30 分钟还没机会就放弃**（防某个会话的终端一直开着，把账挂到天荒地老）
+
+面板新增开关「**★ 有活就不切（强烈建议开）**」，默认开。关掉它就是旧行为（会打断正在跑的东西）。
+
+### 这一版修掉的三个 Major（都是审查抓的，都会**静默**出错）
+
+| | 问题 | 后果 |
+|---|---|---|
+| A2 | `jobs.list()` 少传 caller | 宿主按 `owner===undefined \|\| owner.id===caller` 过滤 ⇒ **自己的 job 全被排除**，`busy.jobs` 恒 0 ⇒ **安全阀在最关键场景失效**，日志还显示"已启用" |
+| A3 | 用了 `subagents.listChildren`（服务上没这个方法） | `typeof !== 'function'` 静默跳过 ⇒ `busy.children` 恒 0 |
+| A1 | 欠账用**上一回合**判据 | 上回合主人在场欠全权、本回合只有路人 ⇒ **路人拿到全权**（新引入的安全问题） |
+
+外加 CodeRabbit 抓到的一条：**关了开关也恢复不了**（欠账分支无条件 `isBusy → return`，
+只要会话一直忙就永远走不到开关检查）。
+
+**教训（比 bug 本身值得记）**：三个来源都写了 `try/catch + typeof`，**看起来很稳** ——
+但 `typeof sub?.listChildren !== 'function'` 这种写法**把"方法名写错"和"服务没装"混成了一件事**，
+而后果完全相反（前者是 bug，后者是正常降级）。
+现在分开处理：**服务没装 → 静默；服务在但接口不符 → warnOnce 喊出来**。
+
+### 测试
+
+新增 **18 条**：
+- `src/gateway/wake-busy.test.ts`（9）—— 锁接口名：`jobs.list` 必须收到 `agent.id`（不是 session.id，
+  也不是不传）、`running`+`stopping` 都算、`listDescendants` 只数 `kind==='child' && activity==='running'`、
+  服务全缺 → 全 0 **且不告警**、方法不对 → **必须告警**
+- `src/features/wake-permission-safety.test.ts`（9）—— 锁两个安全场景：
+  「**欠账不能给不在场的人升权**」「判据变了旧账作废」，以及有活不切 / 欠账补切 / 关开关恢复 / pty 也算忙
+
+全量 691 条 / 688 通过，3 条为环境基线噪声（`ext-reload`×2 / `outbound-transform`×1 / 2 个 suite 缺包）。
+
+---
 ## 1.13.43 (2026-12-01)
 
 ### 修一个「文档说能用、实际是 undefined」的坑：钩子的 `env.kernel`
