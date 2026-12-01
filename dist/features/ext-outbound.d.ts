@@ -217,6 +217,17 @@ export interface LoadOutboundOptions {
 }
 /** 跑链的入参（除正文外都可缺，缺了对应能力降级） */
 export interface RunOutboundOptions {
+    /**
+     * ★ 2026-12-01：按**扩展名**跳过（不是整条链关掉）。
+     *
+     * 起因：`transport/outbound.ts` 在「turnEnd 提交」时传 `enabled: false` 防死循环
+     * （turn-once 那种扩展不能再看见自己刚重发的正文），但那会把**整条链**关掉 ——
+     * 于是 `phase='send'` 那批扩展（TTS 摘标记、情绪按钮发卡）全部不跑，
+     * 表现就是「开了 turn-once 之后 `[语音合成]` 原样发出去」。
+     *
+     * 现在改成只跳过**制造这次重发的那一个扩展**，其余照跑。
+     */
+    skipExtensions?: readonly string[];
     dataRoot?: string;
     owners?: string[];
     sender?: unknown;

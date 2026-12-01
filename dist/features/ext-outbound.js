@@ -791,6 +791,8 @@ export async function runOutboundChain(text, opts = {}) {
     try {
         let i = 0;
         let ran = 0;
+        // ★ 2026-12-01：本次要跳过的扩展名（见 RunOutboundOptions.skipExtensions）
+        const skipSet = new Set((Array.isArray(merged.skipExtensions) ? merged.skipExtensions : []).map((x) => String(x)));
         const next = async () => {
             if (state.killed)
                 return; // 消灭后链停
@@ -799,6 +801,9 @@ export async function runOutboundChain(text, opts = {}) {
             const ext = exts[i++];
             if (!ext)
                 return; // 开了 noUncheckedIndexedAccess ⇒ 索引取出来可能是 undefined
+            // 名单里的扩展直通（不调用、不计 ran、不碰熔断）
+            if (skipSet.has(String(ext.name ?? '')))
+                return next();
             ran += 1;
             if ((breaker.get(ext.name) ?? 0) >= BREAKER_LIMIT)
                 return next(); // 已停用 ⇒ 跳过

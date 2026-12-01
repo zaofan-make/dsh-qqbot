@@ -433,8 +433,16 @@ class OutboundRouter {
                 ) {
                     const { sendRichOutbound } = await import('./outbound-buffer.js');
                     await sendRichOutbound(this.bot, this.resolveTarget(record), result.text, this.config.textChunkLimit, this.config.cwd, (m) => this.logger.error(m), () => this.resolveTarget(record), undefined, undefined, this.refLookupFor(record), this.onSendErrorFor(record), 
-                    // ⚠️ **必须关掉出站链**：否则同一个扩展又会看到这条、再攒一次 ⇒ 死循环。
-                    { source: 'assistant/message', enabled: false });
+                    // ★★ 2026-12-01（主人实测："开了 turn-once 之后所有正文标记都失效"）：
+                    //   **不能再用 `enabled: false`** —— 那是把整条出站链关掉，
+                    //   于是 `phase === 'send'` 那批扩展（TTS 摘 `[语音合成]`、情绪按钮发卡）全都不跑，
+                    //   标记就原样发到群里了。
+                    //
+                    //   真正要防的只是"**制造这次重发的那个扩展自己**再看见这条"（否则死循环）：
+                    //   turn-once 在 send 阶段把中间块 annihilate 掉，重发时若它又跑一次会把整段再攒一遍。
+                    //   ⇒ 这里按名字跳过它，其余扩展照常跑。
+                    //   名单可以并列多个（将来若有别的"回合末汇总"类扩展）。
+                    { source: 'assistant/message', skipExtensions: ['turn-once'] });
                     this.logger.info(`im-qqbot: [turn-end] 扩展在回合结束时改写了正文（${result.text.length} 字），已按正常管道发出`);
                 }
                 else if (result && result.killed) {

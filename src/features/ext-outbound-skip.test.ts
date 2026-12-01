@@ -1,0 +1,103 @@
+/**
+ * `skipExtensions` —— turnEnd 提交时"按扩展名跳过"的回归测试（2026-12-01）。
+ *
+ * ## 为什么需要这个选项（别改回 `enabled: false`）
+ *
+ * `transport/outbound.ts` 在「turnEnd 提交」时要防死循环：制造这次重发的扩展（`turn-once`）
+ * 不能再看见自己刚发的那条，否则它会把整段再攒一遍。
+ *
+ * 原来的写法是 `{ enabled: false }` —— **把整条出站链关掉**。副作用：
+ * `phase === 'send'` 那批扩展（TTS 摘 `[语音合成]`、情绪按钮发卡）全部不跑，
+ * 于是**开了 turn-once 之后所有正文标记都原样发到群里**（主人实测）。
+ *
+ * 现在只跳过**那一个**扩展，其余照跑。
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  configureOutboundExtensions,
+  loadOutboundExtensions,
+  registerOutboundOwner,
+  runOutboundChain,
+} from './ext-outbound.js';
+import type { Logger } from '../types.js';
+
+const logger: Logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+const probeKey = Symbol.for('qqbot.test.skip-ext');
+
+let root = '';
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'outbound-skip-'));
+  configureOutboundExtensions({ dataRoot: root, logger });
+});
+
+afterEach(async () => {
+  await loadOutboundExtensions({ dataRoot: join(root, 'empty'), logger });
+  Reflect.deleteProperty(globalThis, probeKey as never);
+  rmSync(root, { recursive: true, force: true });
+});
+
+/** 造两个扩展：名字分别是 turn-once / tts，各自把名字推进探针数组 */
+function writeTwo(): void {
+  const dir = join(root, '.qqbot-extensions/outbound');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(dir, 'a-turn-once.mjs'),
+    'export const name = "turn-once";\n'
+    + 'export default (ctx, next) => { globalThis[Symbol.for("qqbot.test.skip-ext")].push("turn-once"); return next(); };',
+  );
+  writeFileSync(
+    join(dir, 'b-tts.mjs'),
+    'export const name = "tts";\n'
+    + 'export default (ctx, next) => { globalThis[Symbol.for("qqbot.test.skip-ext")].push("tts"); return next(); };',
+  );
+}
+
+async function run(opts: Record<string, unknown> = {}): Promise<string[]> {
+  const hits: string[] = [];
+  Reflect.set(globalThis, probeKey as never, (n: string) => hits.push(n));
+  // 探针要能被 mjs 里的 push 调用 —— 这里换成数组本身
+  Reflect.set(globalThis, probeKey as never, hits);
+  const sender = {};
+  registerOutboundOwner(root, sender);
+  await runOutboundChain('正文', { source: 'assistant/message', sender, logger, ...opts });
+  return hits;
+}
+
+describe('runOutboundChain · skipExtensions', () => {
+  it('★ 默认不跳过：两个扩展都跑', async () => {
+    writeTwo();
+    await loadOutboundExtensions({ dataRoot: root, logger });
+    expect(await run()).toEqual(['turn-once', 'tts']);
+  });
+
+  it('★★ 跳过 turn-once 时，tts 必须照跑（否则开了 turn-once 标记全失效）', async () => {
+    writeTwo();
+    await loadOutboundExtensions({ dataRoot: root, logger });
+    const hits = await run({ skipExtensions: ['turn-once'] });
+    expect(hits).toEqual(['tts']);            // ← 只跳过名单里那个
+    expect(hits).not.toContain('turn-once');
+  });
+
+  it('名单可以并列多个', async () => {
+    writeTwo();
+    await loadOutboundExtensions({ dataRoot: root, logger });
+    expect(await run({ skipExtensions: ['turn-once', 'tts'] })).toEqual([]);
+  });
+
+  it('名单里的名字不存在 ⇒ 不影响任何扩展', async () => {
+    writeTwo();
+    await loadOutboundExtensions({ dataRoot: root, logger });
+    expect(await run({ skipExtensions: ['不存在的扩展'] })).toEqual(['turn-once', 'tts']);
+  });
+
+  it('不传 skipExtensions ⇒ 与旧行为一致（不跳过任何东西）', async () => {
+    writeTwo();
+    await loadOutboundExtensions({ dataRoot: root, logger });
+    const hits = await run({});
+    expect(hits.length).toBe(2);
+  });
+});
