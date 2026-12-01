@@ -284,7 +284,7 @@ async function sendRichOutboundNow(
         void (async () => {
           try {
             const m = await import('../features/ext-outbound.js');
-            await m.notifyOutboundSent({ ok: false, text, target, error: r.reason || 'killed', failedBlocks: 0, killed: true }, bot);
+            await m.notifyOutboundSent({ ok: false, text, target, error: r.reason || 'killed', failedBlocks: 0, killed: true }, bot, extHook?.skipExtensions);
           } catch { /* ignore */ }
         })();
         return;
@@ -426,7 +426,7 @@ async function sendRichOutboundNow(
         ...(sentStat.lastError ? { error: sentStat.lastError } : {}),
         failedBlocks: sentStat.failed,
         killed: false,
-      }, bot);
+      }, bot, extHook?.skipExtensions);
     } catch { /* ignore */ }
   })();
 }

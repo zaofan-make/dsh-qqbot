@@ -260,14 +260,25 @@ function withTimeoutSingle(p, ms) {
         p.then((v) => { clearTimeout(t); resolve(v); }, (e) => { clearTimeout(t); reject(e); });
     });
 }
-export async function notifyOutboundSent(result, owner) {
+export async function notifyOutboundSent(result, owner, 
+/**
+ * ★ 2026-12-01（子代理 B3）：本次被 `skipExtensions` 跳过的扩展名 —— 它们**不该收 onSent 回执**。
+ *
+ * 语义上 skipExtensions 等价于"当作没装"，但回执原来仍会发给它们：
+ * turn-once 那种扩展收到"这条发出去了"会以为自己的合并生效了，而实际上它这趟根本没跑。
+ * 当前内置 turn-once 没实现 onSent 所以无实害，但契约不该自相矛盾。
+ */
+skip) {
     const exts = bucketOf(owner)?.loaded ?? [];
     if (exts.length === 0)
         return;
     // ★★ 2026-11-14 修（审查发现）：注释一直写着「单次超时保护」，实现却只有 try/catch，
     //   而且是**串行 await** —— 一个扩展卡住（比如在 onSent 里做了网络请求）会拖住后面所有扩展，
     //   还会拖住调用方（发送完成后的收尾）。改成**并行 + 单个超时**：互不拖累。
-    await Promise.allSettled(exts.filter((e) => typeof e.onSent === 'function').map(async (ext) => {
+    const skipSet = new Set((Array.isArray(skip) ? skip : []).map((x) => String(x)));
+    await Promise.allSettled(exts
+        .filter((e) => !skipSet.has(String(e.name ?? '')) && typeof e.onSent === 'function')
+        .map(async (ext) => {
         try {
             // ★ 2026-11-24（子代理复核 Major）：这里**必须**包 ALS —— 发送完成后链早已退出，
             //   不包的话 `ctx.store` 会落进 shared 文件（实测两个扩展互相覆盖）。

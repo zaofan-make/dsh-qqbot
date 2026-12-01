@@ -292,7 +292,15 @@ export declare function reloadOutboundExtensions(dataRoot?: string): Promise<Out
  * 重新调用 = 热重载（`loaded` 整体替换）。
  */
 export declare function loadOutboundExtensions(opts: LoadOutboundOptions): Promise<OutboundLoadResult>;
-export declare function notifyOutboundSent(result: OutboundSentResult, owner?: unknown): Promise<void>;
+export declare function notifyOutboundSent(result: OutboundSentResult, owner?: unknown, 
+/**
+ * ★ 2026-12-01（子代理 B3）：本次被 `skipExtensions` 跳过的扩展名 —— 它们**不该收 onSent 回执**。
+ *
+ * 语义上 skipExtensions 等价于"当作没装"，但回执原来仍会发给它们：
+ * turn-once 那种扩展收到"这条发出去了"会以为自己的合并生效了，而实际上它这趟根本没跑。
+ * 当前内置 turn-once 没实现 onSent 所以无实害，但契约不该自相矛盾。
+ */
+skip?: readonly string[]): Promise<void>;
 export declare function listOutboundExtensions(): OutboundExtension[];
 /** 改文件 + tools_reload = 复位通道 */
 export declare function resetOutboundBreaker(name?: string): void;
