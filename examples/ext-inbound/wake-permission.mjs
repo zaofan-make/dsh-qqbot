@@ -329,7 +329,10 @@ export async function onWake(wake) {
     // ── ⑩ 还欠账（上一轮因为忙被推迟的那次切换）──────────────────────────────
     const owed = getPending(key);
     if (owed) {
-      if (isBusy) {
+      // ⚠️ 这里也要服从 skipWhenBusy（2026-12-01 CodeRabbit #117 指出）：
+      //   原来无条件 `isBusy → return`，导致「先欠了账、之后用户关掉开关」再也恢复不了 ——
+      //   只要会话一直忙，就永远走不到下面那个 `cfg.skipWhenBusy !== false` 的检查。
+      if (isBusy && cfg.skipWhenBusy !== false) {
         if (cfg.debug) say(wake, `欠账继续挂着 → ${owed}（还忙：${busyText}）`);
         return;
       }

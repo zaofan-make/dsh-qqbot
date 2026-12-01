@@ -168,4 +168,20 @@ describe('wake-permission · busy 安全阀', () => {
     }));
     expect(switches).toEqual([]);
   });
+
+  it('★ 先欠了账、之后关掉 skipWhenBusy ⇒ 该切还是得切（CodeRabbit #117）', async () => {
+    const ext = await freshExt();
+    // 回合 1：默认开关开着 + 有活 ⇒ 只记账、不切
+    const s1: string[] = [];
+    await ext.onWake(wakeOf({ speakers: [OTHER], preset: 'workspace-write', busy: BUSY_JOBS, switches: s1 }));
+    expect(s1).toEqual([]);
+
+    // 用户改配置关掉开关
+    writeCfg({ skipWhenBusy: false });
+
+    // 回合 2：**仍然忙**，但开关关了 ⇒ 欠账分支不能再用 isBusy 挡住，必须切
+    const s2: string[] = [];
+    await ext.onWake(wakeOf({ speakers: [OTHER], preset: 'workspace-write', busy: BUSY_JOBS, switches: s2 }));
+    expect(s2).toEqual(['read-only']);   // 旧实现这里是 []（永远卡在欠账分支）
+  });
 });
