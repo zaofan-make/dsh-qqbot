@@ -83,6 +83,13 @@ export interface OutboundExtHook {
      * 详见 `RunOutboundOptions.skipExtensions`。
      */
     skipExtensions?: readonly string[];
+    /**
+     * ★ 2026-12-01：本次是"回合末改写结果的代发"。
+     * 收集型扩展（缓存 + annihilate）见到它必须
+  eturn next() 主动退让，
+     * 见 `OutboundCtx.reattach` 与 `docs/extension-contract.md`。
+     */
+    reattach?: boolean;
     /** 本回合 id（同一回合的所有正文块共享） */
     turnId?: string;
     /** 本回合内第几个正文块（从 0 起）。⚠️ 按 msgId 分组计数，群友插话会重置，见 outbound.ts 注释 */

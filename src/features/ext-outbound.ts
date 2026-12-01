@@ -171,6 +171,33 @@ export interface OutboundCtx {
    *                   **是这一回合权威的最后一块正文**，且正文早发完了，配图随便慢。
    */
   phase: 'send' | 'turnEnd';
+  /**
+   * ★★ 2026-12-01（CodeRabbit #118 Major）：**这是"回合末改写结果的代发"，不是新的正文块**。
+   *
+   * ## 收集型扩展必须据此退让
+   *
+   * `turnEnd` 里某扩展 `rewrite()` 出完整正文后，内核会把它**重新走一遍出站链**发出去
+   * （这样 `[MEDIA:]`、分块、引用短号才正常）。这一趟 `reattach === true`。
+   *
+   * 为什么必须有这个标记：光靠"跳过刚改写过的那个扩展"挡不住**多个收集型扩展**。
+   * 实机反例（CodeRabbit 构造并验证）：
+   *   · `collect-a` 在 send 阶段缓存 + `annihilate()` ⇒ **链终止，`collect-b` 根本没跑**；
+   *   · turnEnd 时只有 `collect-a` 有缓存、只有它 `rewrite()` ⇒ `rewrittenBy = ['collect-a']`；
+   *   · 重发那趟跳过了 `collect-a`，但 `collect-b` **是第一次见到正文** ⇒ 它又缓存 + 消灭
+   *     ⇒ 用户收不到本回合正文，缓存还会带进下一回合。
+   *
+   * ## 怎么用（契约，`docs/extension-contract.md` 有同款说明）
+   *
+   * 如果你的扩展属于"**把正文收走、等回合末再补发**"那一类（缓存 + `annihilate`），
+   * 在 `send` 分支开头加一行：
+   *
+   * ```js
+   * if (ctx.reattach) return next();   // 这是别人回合末的产物，别再收一遍
+   * ```
+   *
+   * 只做"改写/发媒体"的扩展（TTS 摘标记、情绪按钮发卡）**不用管它**，照常处理即可。
+   */
+  reattach?: boolean;
   background(task: () => unknown): void;
   /** 额外发一条媒体（**先被动后主动**）；返回是否成功 */
   sendMedia(input: { path?: string; url?: string; text?: string }): Promise<boolean>;
@@ -288,6 +315,8 @@ export interface LoadOutboundOptions {
 
 /** 跑链的入参（除正文外都可缺，缺了对应能力降级） */
 export interface RunOutboundOptions {
+  /** ★ 2026-12-01：本次是"回合末改写结果的代发"（见 OutboundCtx.reattach） */
+  reattach?: boolean;
   /**
    * ★ 2026-12-01：按**扩展名**跳过（不是整条链关掉）。
    *
@@ -575,9 +604,13 @@ export async function notifyOutboundSent(
   // ★★ 2026-11-14 修（审查发现）：注释一直写着「单次超时保护」，实现却只有 try/catch，
   //   而且是**串行 await** —— 一个扩展卡住（比如在 onSent 里做了网络请求）会拖住后面所有扩展，
   //   还会拖住调用方（发送完成后的收尾）。改成**并行 + 单个超时**：互不拖累。
-  // 两个来源：显式第三参（兼容老调用点）优先，其次 result.skipped（新写法，调用点漏传也不会错）
-  const skipList = Array.isArray(skip) ? skip : (Array.isArray(result.skipped) ? result.skipped : []);
-  const skipSet = new Set(skipList.map((x) => String(x)));
+  // ★ 2026-12-01（子代理 B2）：两个来源**合并去重**，而不是"第三参优先" ——
+  //   优先级写法下，将来某个调用点传了空数组 []、却只把名单写进 result.skipped，
+  //   就会**静默不过滤**（空数组是最容易手滑传的值）。合并后两条路都算数。
+  const skipSet = new Set([
+    ...(Array.isArray(skip) ? skip : []),
+    ...(Array.isArray(result.skipped) ? result.skipped : []),
+  ].map((x) => String(x)));
   await Promise.allSettled(
     exts
       .filter((e) => !skipSet.has(String(e.name ?? '')) && typeof e.onSent === 'function')
@@ -893,6 +926,7 @@ export function makeOutboundCtx(
     /** ★ 2026-11-29：被消灭的原因（未消灭时是空串）。与 `killed` 配套，别再读不存在的 `ctx.reason`。 */
     get reason() { return state.reason; },
     phase: opts.phase === 'turnEnd' ? 'turnEnd' : 'send',
+    reattach: opts.reattach === true,
     sender: opts.sender ?? null,
     dataRoot: String(opts.dataRoot ?? ''),
     owners: Array.isArray(opts.owners) ? opts.owners.map(String) : [],

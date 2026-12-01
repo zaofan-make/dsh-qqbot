@@ -159,3 +159,66 @@ describe('runOutboundChain · skipExtensions', () => {
     expect(r.rewrittenBy).toBeUndefined();
   });
 });
+
+// ══════════════════════════════════════════════════════════════
+// reattach：回合末"代发"的显式契约（CodeRabbit #118）
+// ══════════════════════════════════════════════════════════════
+
+describe('runOutboundChain · reattach（收集型扩展的退让契约）', () => {
+  it('★ reattach 透传到 ctx：代发趟为 true，普通发送为 false', async () => {
+    const dir = join(root, '.qqbot-extensions/outbound');
+    mkdirSync(dir, { recursive: true });
+    // 探针扩展：把每次看到的 ctx.reattach 记进全局数组
+    writeFileSync(
+      join(dir, 'probe.mjs'),
+      'export const name = "probe";\n'
+      + 'export default (ctx, next) => { globalThis[Symbol.for("qqbot.test.skip-ext")].push(ctx.reattach === true); return next(); };',
+    );
+    await loadOutboundExtensions({ dataRoot: root, logger });
+    const seen: boolean[] = [];
+    Reflect.set(globalThis, probeKey as never, seen);
+    const sender = {};
+    registerOutboundOwner(root, sender);
+
+    await runOutboundChain('正文', { source: 'assistant/message', sender, logger, reattach: true });
+    await runOutboundChain('正文', { source: 'assistant/message', sender, logger });
+    expect(seen).toEqual([true, false]);
+  });
+
+  it('★★ 双收集扩展场景：遵守契约的那个在代发趟必须放行（否则正文被二次收走）', async () => {
+    // 模拟 CodeRabbit 构造的实机场景：
+    //   collect-a 在 send 阶段缓存 + annihilate ⇒ 链终止，collect-b 压根没跑；
+    //   turnEnd 只有 collect-a 改写 ⇒ rewrittenBy = ['collect-a']；
+    //   代发趟若 collect-b 不退让，它会**第一次**见到正文并再收走 ⇒ 用户收不到本回合正文。
+    // 本用例验证契约本身：遵守 `if (ctx.reattach) return next()` 的扩展在代发趟不会吞正文。
+    const dir = join(root, '.qqbot-extensions/outbound');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, 'collect.mjs'),
+      'export const name = "collect-b";\n'
+      + 'export default async (ctx, next) => {\n'
+      + '  if (ctx.reattach) return next();          // ★ 契约：代发趟放行\n'
+      + '  ctx.annihilate("collect-b 收走了");\n'
+      + '};',
+    );
+    writeFileSync(
+      join(dir, 'tts.mjs'),
+      'export const name = "tts";\n'
+      + 'export default (ctx, next) => { ctx.rewrite(ctx.text + " [tts已处理]"); return next(); };',
+    );
+    await loadOutboundExtensions({ dataRoot: root, logger });
+    const sender = {};
+    registerOutboundOwner(root, sender);
+
+    // 普通发送：collect-b 会吞掉
+    const normal = await runOutboundChain('原始正文', { source: 'assistant/message', sender, logger });
+    expect(normal.killed).toBe(true);
+
+    // 代发趟：collect-b 退让 ⇒ 正文活下来，且 tts 那种"发送型"扩展照常处理
+    const resent = await runOutboundChain('原始正文', {
+      source: 'assistant/message', sender, logger, reattach: true,
+    });
+    expect(resent.killed).toBe(false);
+    expect(resent.text).toBe('原始正文 [tts已处理]');
+  });
+});

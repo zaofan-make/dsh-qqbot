@@ -471,6 +471,7 @@ class OutboundRouter {
                     {
                         ...this.outboundHookFor(record, "assistant/message"),
                         ...(st ? { chunkIndex: Math.max(0, st.count - 1) } : {}),
+                        reattach: true,
                         skipExtensions: by,
                     });
                     this.logger.info(`im-qqbot: [turn-end] 扩展在回合结束时改写了正文（${result.text.length} 字），已按正常管道发出`);

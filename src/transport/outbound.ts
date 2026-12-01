@@ -543,6 +543,7 @@ const by = Array.from(new Set([...(byArr.length > 0 ? byArr : []), "turn-once"])
             {
               ...this.outboundHookFor(record, "assistant/message"),
               ...(st ? { chunkIndex: Math.max(0, st.count - 1) } : {}),
+              reattach: true,
               skipExtensions: by,
             },
           );

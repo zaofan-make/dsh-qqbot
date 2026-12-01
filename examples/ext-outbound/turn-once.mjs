@@ -196,6 +196,16 @@ export default async function onOutbound(ctx, next) {
     }
   };
 
+  // ★★ 2026-12-01（CodeRabbit #118）：**收集型扩展的代发退让契约**。
+  //   内核在 turnEnd 把扩展 rewrite 出的正文**重新走一遍出站链**发出去（分块/[MEDIA:]/引用都在那条管道里），
+  //   那一趟 `ctx.reattach === true`。本扩展属于"缓存 + annihilate"的收集型，
+  //   如果不退让，就会把**别人回合末的产物**再收走一次 ⇒ 用户收不到本回合正文。
+  //   （光靠内核的 skipExtensions 挡不住：多个收集型扩展里，第一个 annihilate 后链就终止，
+  //     第二个压根没跑过、也就没进过 rewrittenBy，重发那趟它才是第一次见到正文。）
+  if (ctx.reattach) {
+    log('reattach 代发，收集型放行');
+    return next();
+  }
   // ── 回合结束：把攒的拼起来，交给内核按正常正文管道发出 ──
   if (ctx.phase === 'turnEnd') {
     const rec = pending.get(key);

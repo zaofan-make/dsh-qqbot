@@ -103,6 +103,33 @@ export interface OutboundCtx {
      *                   **是这一回合权威的最后一块正文**，且正文早发完了，配图随便慢。
      */
     phase: 'send' | 'turnEnd';
+    /**
+     * ★★ 2026-12-01（CodeRabbit #118 Major）：**这是"回合末改写结果的代发"，不是新的正文块**。
+     *
+     * ## 收集型扩展必须据此退让
+     *
+     * `turnEnd` 里某扩展 `rewrite()` 出完整正文后，内核会把它**重新走一遍出站链**发出去
+     * （这样 `[MEDIA:]`、分块、引用短号才正常）。这一趟 `reattach === true`。
+     *
+     * 为什么必须有这个标记：光靠"跳过刚改写过的那个扩展"挡不住**多个收集型扩展**。
+     * 实机反例（CodeRabbit 构造并验证）：
+     *   · `collect-a` 在 send 阶段缓存 + `annihilate()` ⇒ **链终止，`collect-b` 根本没跑**；
+     *   · turnEnd 时只有 `collect-a` 有缓存、只有它 `rewrite()` ⇒ `rewrittenBy = ['collect-a']`；
+     *   · 重发那趟跳过了 `collect-a`，但 `collect-b` **是第一次见到正文** ⇒ 它又缓存 + 消灭
+     *     ⇒ 用户收不到本回合正文，缓存还会带进下一回合。
+     *
+     * ## 怎么用（契约，`docs/extension-contract.md` 有同款说明）
+     *
+     * 如果你的扩展属于"**把正文收走、等回合末再补发**"那一类（缓存 + `annihilate`），
+     * 在 `send` 分支开头加一行：
+     *
+     * ```js
+     * if (ctx.reattach) return next();   // 这是别人回合末的产物，别再收一遍
+     * ```
+     *
+     * 只做"改写/发媒体"的扩展（TTS 摘标记、情绪按钮发卡）**不用管它**，照常处理即可。
+     */
+    reattach?: boolean;
     background(task: () => unknown): void;
     /** 额外发一条媒体（**先被动后主动**）；返回是否成功 */
     sendMedia(input: {
@@ -226,6 +253,8 @@ export interface LoadOutboundOptions {
 }
 /** 跑链的入参（除正文外都可缺，缺了对应能力降级） */
 export interface RunOutboundOptions {
+    /** ★ 2026-12-01：本次是"回合末改写结果的代发"（见 OutboundCtx.reattach） */
+    reattach?: boolean;
     /**
      * ★ 2026-12-01：按**扩展名**跳过（不是整条链关掉）。
      *

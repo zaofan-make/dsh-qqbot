@@ -275,9 +275,13 @@ skip) {
     // ★★ 2026-11-14 修（审查发现）：注释一直写着「单次超时保护」，实现却只有 try/catch，
     //   而且是**串行 await** —— 一个扩展卡住（比如在 onSent 里做了网络请求）会拖住后面所有扩展，
     //   还会拖住调用方（发送完成后的收尾）。改成**并行 + 单个超时**：互不拖累。
-    // 两个来源：显式第三参（兼容老调用点）优先，其次 result.skipped（新写法，调用点漏传也不会错）
-    const skipList = Array.isArray(skip) ? skip : (Array.isArray(result.skipped) ? result.skipped : []);
-    const skipSet = new Set(skipList.map((x) => String(x)));
+    // ★ 2026-12-01（子代理 B2）：两个来源**合并去重**，而不是"第三参优先" ——
+    //   优先级写法下，将来某个调用点传了空数组 []、却只把名单写进 result.skipped，
+    //   就会**静默不过滤**（空数组是最容易手滑传的值）。合并后两条路都算数。
+    const skipSet = new Set([
+        ...(Array.isArray(skip) ? skip : []),
+        ...(Array.isArray(result.skipped) ? result.skipped : []),
+    ].map((x) => String(x)));
     await Promise.allSettled(exts
         .filter((e) => !skipSet.has(String(e.name ?? '')) && typeof e.onSent === 'function')
         .map(async (ext) => {
@@ -566,6 +570,7 @@ export function makeOutboundCtx(initialText, opts = {}, state = { text: initialT
         /** ★ 2026-11-29：被消灭的原因（未消灭时是空串）。与 `killed` 配套，别再读不存在的 `ctx.reason`。 */
         get reason() { return state.reason; },
         phase: opts.phase === 'turnEnd' ? 'turnEnd' : 'send',
+        reattach: opts.reattach === true,
         sender: opts.sender ?? null,
         dataRoot: String(opts.dataRoot ?? ''),
         owners: Array.isArray(opts.owners) ? opts.owners.map(String) : [],
