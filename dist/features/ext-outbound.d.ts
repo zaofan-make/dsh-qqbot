@@ -171,6 +171,15 @@ export interface OutboundSentResult {
     error?: string;
     /** 发失败的块数 */
     failedBlocks: number;
+    /**
+     * ★ 2026-12-01（子代理 B2）：本次被 `skipExtensions` 跳过的扩展名。
+     *
+     * 放进 result 而不是只靠 `notifyOutboundSent` 的第三个形参：
+     * 它现在有两处调用点，但将来任何新路径（第三方、内部重构）直接调它都会
+     * **静默退回"不过滤"**（`Array.isArray(skip) ? skip : []` 是 fail-open）。
+     * 放在结果对象里 ——「谁发起的就由谁带上」，调用点漏传也不会错。
+     */
+    skipped?: readonly string[];
     /** 被杀（扩展 annihilate）时为 true，此时 ok=false */
     killed: boolean;
 }

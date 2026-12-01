@@ -229,6 +229,15 @@ export interface OutboundSentResult {
   error?: string;
   /** 发失败的块数 */
   failedBlocks: number;
+  /**
+   * ★ 2026-12-01（子代理 B2）：本次被 `skipExtensions` 跳过的扩展名。
+   *
+   * 放进 result 而不是只靠 `notifyOutboundSent` 的第三个形参：
+   * 它现在有两处调用点，但将来任何新路径（第三方、内部重构）直接调它都会
+   * **静默退回"不过滤"**（`Array.isArray(skip) ? skip : []` 是 fail-open）。
+   * 放在结果对象里 ——「谁发起的就由谁带上」，调用点漏传也不会错。
+   */
+  skipped?: readonly string[];
   /** 被杀（扩展 annihilate）时为 true，此时 ok=false */
   killed: boolean;
 }
@@ -566,7 +575,9 @@ export async function notifyOutboundSent(
   // ★★ 2026-11-14 修（审查发现）：注释一直写着「单次超时保护」，实现却只有 try/catch，
   //   而且是**串行 await** —— 一个扩展卡住（比如在 onSent 里做了网络请求）会拖住后面所有扩展，
   //   还会拖住调用方（发送完成后的收尾）。改成**并行 + 单个超时**：互不拖累。
-  const skipSet = new Set((Array.isArray(skip) ? skip : []).map((x) => String(x)));
+  // 两个来源：显式第三参（兼容老调用点）优先，其次 result.skipped（新写法，调用点漏传也不会错）
+  const skipList = Array.isArray(skip) ? skip : (Array.isArray(result.skipped) ? result.skipped : []);
+  const skipSet = new Set(skipList.map((x) => String(x)));
   await Promise.allSettled(
     exts
       .filter((e) => !skipSet.has(String(e.name ?? '')) && typeof e.onSent === 'function')
