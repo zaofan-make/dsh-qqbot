@@ -499,7 +499,14 @@ class OutboundRouter {
           //   它任何 phase 都会 rewrite() ⇒ "第一个改写者"是 report-relay，而真正会在重发趟
           //   把正文再收走的**是后面的 turn-once** ⇒ 跳错人 = 本回合一个字都不出。
           const byArr = Array.isArray(result.rewrittenBy) ? result.rewrittenBy : [];
-          const by = byArr.length > 0 ? byArr : ["turn-once"];
+          // ★★ 2026-12-01（子代理复核 A 档）：**turn-once 恒进名单**，不管它是不是这一趟的改写者。
+//   触发场景（窄但致命）：本回合正文块被 turn-once 放行（source/kind 不匹配）、
+//   turnEnd 由别的扩展改写后提交 ⇒ `rewrittenBy` 里没有 turn-once ⇒ 重发趟没跳过它；
+//   而这次 `turnId` 有值了（上一版没带，它 `keyOf` 返回空串就 fail-closed 放行 ——
+//   那是个"偶然的保险"，被这次补 caps 拆掉了）⇒ 它会把重发正文 push 进 pending 并 annihilate
+//   ⇒ **本条发不出去，而且这段内容会拼进下一回合**（越滚越长）。
+//   跳过一个本轮没改写的 turn-once 是无害的：它永远不希望"自己回合末的产物再被自己收一遍"。
+const by = Array.from(new Set([...(byArr.length > 0 ? byArr : []), "turn-once"]));
           if (byArr.length === 0) {
             // 兜底：真实成因通常是 **rewrite() 发生在扩展执行上下文之外**
             // （扩展丢进自己的 setTimeout / 未包 ALS 的第三方回调 / 裸用 makeOutboundCtx），
@@ -521,23 +528,21 @@ class OutboundRouter {
             undefined,
             this.refLookupFor(record),
             this.onSendErrorFor(record),
-            //   ★ 用 `result.rewrittenBy`（链自己记的"是谁改的"），**不要写死扩展名** ——
-            //     CodeRabbit 与子代理独立指出：写死 `'turn-once'` 只覆盖了内置示例，
-            //     用户自己写的"回合末汇总"类扩展（collect 之类）一样会中招，而且扩展一改名就静默失效。
-            //     `'turn-once'` 只作为极端兜底（链没记到名字时）。
+            // ★★ 2026-12-01 这一处被三轮审查打回来过，三条都记在这里：
             //
-            // ★ 2026-12-01（CodeRabbit #118 Major）：**得把 turnEnd 那趟的上下文一起带上**。
-            //   这一版之前去掉了 `enabled: false`，等于让 send 阶段的扩展**重新**在这条重发上跑一遍；
-            //   但只传 `{source, skipExtensions}` 的话，扩展拿到的 `appendWake` / `appendSilent` /
-            //   `apiCall` / `turnId` / `outboundMode` 全是 undefined ——
-            //   · 扩展若在 annihilate 之后调 `ctx.appendWake()` 会**直接失败**，而且这条路不给模型任何提示；
-            //   · 情绪按钮的 `turnKeyOf` 会退化成 `::<targetId>`、`apiCall` 缺失让它少一条发送通道。
-            //   同函数的 turnEnd 调用本来就显式传了这些，这里照抄即可。
+            //   ① 不能用 `enabled: false`（旧写法）：那是关掉**整条链**，
+            //      于是 send 阶段的扩展（TTS 摘 `[语音合成]`、情绪按钮发卡）全不跑，标记原样发出去。
+            //   ② 不能写死 `['turn-once']`：只覆盖内置示例，用户自写的"回合末汇总"扩展
+            //      （collect 之类）会被二次收走 ⇒ 整回合无输出且零日志。改用链记的 `rewrittenBy`（数组）。
+            //   ③ **turn-once 必须恒在名单里**（见上面 `by` 的注释）：这次补 `turnId` 之前，
+            //      它拿到空串会 fail-closed 放行 —— 那是"偶然的保险"，不是设计。
+            //
+            //   复用 `outboundHookFor()` 而不是手写字面量：它已带 source/turnId/outboundMode/chunkIndex
+            //   + caps（appendWake/appendSilent/apiCall）。手写的话，内核以后给 hook 加字段这里又会漏。
+            //   turnEnd 之后 `turnBlocks` 已被 delete，chunkIndex 从传进来的 `st` 补回来。
             {
-              ...caps,
-              source: 'assistant/message',
-              turnId: sessionKey,
-              outboundMode: String(this.config.outboundMode ?? ''),
+              ...this.outboundHookFor(record, "assistant/message"),
+              ...(st ? { chunkIndex: Math.max(0, st.count - 1) } : {}),
               skipExtensions: by,
             },
           );
