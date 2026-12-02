@@ -32,7 +32,7 @@ Error: 禁止写入插件数据目录（dataRoot）：D:\...\dshqqbot\xxx.txt。
   报错里让人改写成带盘符的绝对路径
 - **读一律放行**（沙箱本来就不限读）
 - 状态 `{数据根}/.qqbot-extensions/.state/data-root-guard.json`，诊断 `…-diag.log`
-  （只在保护开启时写，超过 512 KB 轮转成 `.1`）
+  （启动时写 2 行；工具调用中只在拦截时写；超过 512 KB 轮转成 `.1`）
 
 ---
 

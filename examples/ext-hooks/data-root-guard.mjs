@@ -100,7 +100,10 @@ function realAncestor(abs) {
   let cur = norm(abs)
   if (!cur) return ''
   const tail = []
-  for (let i = 0; i < 64; i += 1) {
+  // 不设迭代上限：每轮都往上一层，`parent === cur`（到根）自然终止。
+  // 设上限反而给了绕过口子 —— 尾部不存在层级特别深时上限先到，函数退回**词法形态**，
+  // 而 rootReal 是真实路径形态，两边不同维度 ⇒ isInside 判区外 ⇒ 放行。
+  for (;;) {
     try {
       const real = realpathSync.native ? realpathSync.native(cur) : realpathSync(cur)
       return tail.length ? join(real, ...tail.reverse()) : norm(real)

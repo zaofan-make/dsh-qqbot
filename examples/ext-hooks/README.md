@@ -104,7 +104,7 @@ ctx.on('tools/pre-execute', async (exec, next) => {
 | 大小写 | 只在 Windows / macOS 上归一（Linux 区分大小写，无条件小写会把不同目录误判成同一个） |
 | 无盘符的根相对路径 | Windows 上 `\work\x` / `/work/x` → **直接拒绝**：`isAbsolute()` 按**进程盘符**解析，宿主写工具可能按**会话盘符**解析，不知道就不猜 |
 | 状态文件 | `{数据根}/.qqbot-extensions/.state/data-root-guard.json` |
-| 诊断日志 | `{数据根}/.qqbot-extensions/.state/data-root-guard-diag.log`（只在保护开启时写，超 512 KB 轮转成 `.1`） |
+| 诊断日志 | `{数据根}/.qqbot-extensions/.state/data-root-guard-diag.log`（启动时写 2 行；工具调用中仅在拦截时写；超 512 KB 轮转成 `.1`） |
 
 > ⚠️ 老写法 `ctx.sessionProjections.stateOf(session, 'workingDirectory')` **在宿主里已 `@deprecated` 并移除**
 > —— 调它只会拿到 `undefined`，然后静默回落 `header.cwd`，等于把漏洞留在原地。别抄那个。
