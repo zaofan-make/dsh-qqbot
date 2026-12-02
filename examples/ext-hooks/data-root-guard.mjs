@@ -73,7 +73,11 @@ const WRITE_TOOLS = new Set([
 function norm(p) {
   let s = String(p ?? '').trim()
   if (!s) return ''
-  s = s.replace(/[\\/]+/g, sep)
+  // ⚠️ Windows 上 `\` 与 `/` 都是分隔符；POSIX 上 `\` 只是**普通字符**
+  //    （`a\b.txt` 是一个合法文件名）—— 无条件按分隔符拆会把两个不同文件误判成同一个。
+  s = process.platform === 'win32'
+    ? s.replace(/[\\/]+/g, sep)
+    : s.replace(/\/+/g, sep)
   // 盘根形态（`C:\`）归一后会是 `C:`，补回来，否则下面的前缀比较会丢边界
   if (/^[a-zA-Z]:$/.test(s)) s += sep
   s = s.replace(new RegExp(`\\${sep}+$`), '')
