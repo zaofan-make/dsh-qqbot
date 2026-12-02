@@ -342,6 +342,28 @@ describe('data-root-guard：真实路径（符号链接 / junction）', () => {
   });
 });
 
+describe('data-root-guard：Windows 根相对路径（无盘符）', () => {
+  it('`\\work\\x` / `/work/x` → 拒绝（不猜是哪个盘，进程盘符与会话盘符可能不同）', async () => {
+    if (!IS_WIN) return;
+    setProtect(true);
+    const { handler } = await mount(join(dataRoot, 'sub'));
+    for (const p of ['\\work\\x.txt', '/work/x.txt']) {
+      const r = await run(handler, 'write', { file_path: p });
+      expect(r.passed, p).toBe(false);
+      expect(r.decision.kind).toBe('deny');
+      expect(r.decision.reason).toContain('缺少盘符');
+    }
+  });
+
+  it('UNC 路径（`\\\\server\\share`）不算根相对，照常判', async () => {
+    if (!IS_WIN) return;
+    setProtect(true);
+    const { handler } = await mount();
+    const r = await run(handler, 'write', { file_path: '\\\\server\\share\\x.txt' });
+    expect(r.passed).toBe(true); // 区外
+  });
+});
+
 describe('data-root-guard：大小写', () => {
   it('大小写不敏感的平台：大小写变体同样拦', async () => {
     if (!IS_WIN) return; // Linux 上两个目录确实不同，不该拦

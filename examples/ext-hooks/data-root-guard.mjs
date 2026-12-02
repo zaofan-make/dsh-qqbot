@@ -111,6 +111,23 @@ function realAncestor(abs) {
   return norm(abs)
 }
 
+/**
+ * Windows 的「根相对路径」：`\work\x`（单斜杠开头、不是 UNC）。
+ *
+ * `path.isAbsolute('\\work\\x')` 在 Windows 上返回 **true**，于是会被当成绝对路径直接比 ——
+ * 可 Node 解析它时补的是**进程当前盘符**，不是会话所在盘符。会话在 `D:\work`、进程在 `C:`
+ * 时，守卫看的是 `C:\work\x`（区外 ⇒ 放行），而宿主写工具若按会话目录补盘符，
+ * 落点就是 `D:\work\x`（区内）—— 等于漏。
+ *
+ * 怎么处理：**直接拒绝**。两个理由：
+ *  ① 这类路径在模型输出里几乎不出现，拒绝几乎不误伤；
+ *  ② 「谁补盘符」取决于宿主写工具的实现（进程盘符 vs 会话盘符），我们没法确知 ——
+ *     既然不知道，就不猜（猜错的那一边是 fail-open）。
+ */
+function isRootedNoDrive(p) {
+  return process.platform === 'win32' && /^[\\/](?![\\/])/.test(String(p ?? ''))
+}
+
 /** abs 是否在 root 之内（含 root 本身）。分隔符边界比较，避免 /work 误匹配 /work-other */
 function isInside(root, abs) {
   const r = foldCase(norm(root))
@@ -268,6 +285,19 @@ export default async function dataRootGuard(env) {
       if (!raw) continue
 
       let abs
+      if (isRootedNoDrive(raw)) {
+        // Windows 根相对路径（`\work\x`）：`isAbsolute` 说它是绝对路径、补的是**进程**盘符，
+        // 而宿主写工具可能补的是**会话**盘符 —— 两者不同就会漏。不猜，直接拒绝。
+        diag(`BLOCK ${name} → 根相对路径无盘符: ${raw}`)
+        try {
+          logger?.warn?.(`[data-root-guard] 拒绝无盘符的根相对路径: ${raw}`)
+        } catch { /* ignore */ }
+        return {
+          kind: 'deny',
+          reason: `路径「${raw}」缺少盘符（以分隔符开头），无法确定它落在哪个盘。`
+            + `请改写成带盘符的绝对路径（如 D:\\…）或写相对路径。`,
+        }
+      }
       if (isAbsolute(raw)) {
         abs = raw
       } else if (cwd) {

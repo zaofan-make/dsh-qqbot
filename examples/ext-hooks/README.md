@@ -102,6 +102,7 @@ ctx.on('tools/pre-execute', async (exec, next) => {
 | 判定基准目录 | **宿主 `workingDirectory` 服务的 `get(session)`**（读已提交的有效目录，无 FS I/O）。**拿不到就不猜** —— 相对路径直接拒绝，绝不回落 `header.cwd`（那是 `cd` 之后**又会失效**的方向） |
 | 链接绕过 | 两侧路径都先还原成**真实路径**（最近已存在祖先 `realpath` + 剩余尾部拼回）再比较 |
 | 大小写 | 只在 Windows / macOS 上归一（Linux 区分大小写，无条件小写会把不同目录误判成同一个） |
+| 无盘符的根相对路径 | Windows 上 `\work\x` / `/work/x` → **直接拒绝**：`isAbsolute()` 按**进程盘符**解析，宿主写工具可能按**会话盘符**解析，不知道就不猜 |
 | 状态文件 | `{数据根}/.qqbot-extensions/.state/data-root-guard.json` |
 | 诊断日志 | `{数据根}/.qqbot-extensions/.state/data-root-guard-diag.log`（只在保护开启时写，超 512 KB 轮转成 `.1`） |
 
