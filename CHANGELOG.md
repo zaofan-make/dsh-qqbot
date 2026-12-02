@@ -1,3 +1,115 @@
+## 1.13.46 (2026-12-02)
+
+### 一句话：给「插件数据根」加一道锁 —— AI 能读，不能写
+
+数据根（`dshqqbot/`）默认就建在**工作区里**。而宿主的 `workspace-write` 沙箱只认"工作区"这一层边界，
+**没有子目录排除机制** —— 于是 AI 一句 `write("dshqqbot/...")` 就能把插件自己的配置、扩展、表情包写坏。
+沙箱这条路堵不上，就在工具层堵。
+
+---
+
+### ① 新增示例钩子 `examples/ext-hooks/data-root-guard.mjs`
+
+监听 `tools/pre-execute`（**瀑布流**），写类工具的目标路径落在数据根里就 `deny`：
+
+```
+Error: 禁止写入插件数据目录（dataRoot）：D:\...\dshqqbot\xxx.txt。该目录存着本插件自己的
+配置、扩展、表情包与日志，写入会把它弄坏。要改文件请写到工作区的其它位置。
+```
+
+- 拦：`write` / `edit` / `str_replace_editor` / `notebook_edit` / `multi_edit`（取 `file_path` / `path`），
+  外加 `apply_patch` —— 它的目标路径**从补丁文本里抠**（`*** Update File:` / `*** Add File:` /
+  `*** Delete File:` / `*** Move to:`），抠不出文件头就放行（见下面「拦不住的」）
+- 判定基准 = **实际工作目录**（宿主 `workingDirectory` 服务的 `get(session)`，读已提交的有效目录）。
+  **拿不到就不猜**：相对路径一律拒绝 —— 绝不回落 `header.cwd`，那是 `cd` 之后**又会失效**的方向
+- 两侧路径都先还原成**真实路径**（最近已存在祖先 `realpath` + 剩余尾部拼回）再比 ——
+  否则工作区里事先存在一个指向数据根的符号链接 / 目录联接时，走链接写就漏了
+- 大小写**只在 Windows / macOS 上归一**（Linux 上区分大小写，无条件 `toLowerCase`
+  会把两个不同目录误判成同一个，进而误拦）
+- Windows 上**没有盘符的根相对路径**（`\work\x`、`/work/x`）→ **直接拒绝**：
+  `isAbsolute()` 说它是绝对路径并按**进程盘符**解析，而宿主写工具可能是按**会话盘符**
+  解析的 —— 两者不同就会漏。不知道谁补盘符就不猜（猜错那边是 fail-open），
+  报错里让人改写成带盘符的绝对路径
+- **读一律放行**（沙箱本来就不限读）
+- 状态 `{数据根}/.qqbot-extensions/.state/data-root-guard.json`，诊断 `…-diag.log`
+  （启动时写 2 行；工具调用中只在拦截时写；超过 512 KB 轮转成 `.1`）
+
+---
+
+### ② `wake-permission.mjs` 档位支持 `+protect` 后缀
+
+宿主只有三档，不能新增。于是做成"**同一个真实档位 + 后缀**"：
+下拉里出现 `workspace-write+protect` / `danger-full-access+protect` 这类选项，切档时分解后缀 →
+切到真实档位 → 同时写 `{"protect":true}` 给上面的钩子。**不配就没有，默认 `false` 完全不咬人。**
+
+实测（小号 = 非主人身份说话，那档配了 `+protect`）：
+
+| 动作 | 结果 |
+|---|---|
+| 写 `dshqqbot/test.txt` | ❌ 拦住 |
+| 读 `dshqqbot/.state/*.json` | ✅ 放行 |
+| 写工作区其它位置 | ✅ 放行 |
+
+---
+
+### ③ 三个会**静默失败**的坑（写拦截类钩子的必看）
+
+做完才发现，这个功能前三次"没生效"全是因为下面三条，而且**一条报错都没有**：
+
+1. **`tools/pre-execute` 是 waterfall** —— 处理器不 `return {kind:'deny',…}` 而是 `return;`，
+   就等于"我不表态" → 直接放行。必须显式返回决策对象。
+2. **入参字段是 `exec.arguments`** —— 写成 `exec.args` 恒 `undefined`，永远取不到路径，
+   钩子加载正常、日志正常、就是永远不拦。
+3. **基准目录必须用"实际 cwd"** —— `session.header.cwd` 是**权限边界**（`cd` 不改它），
+   而相对路径是按**实际工作目录**解析的。只认前者的话，用户 `cd` 到数据根再写相对路径就能逃逸（fail-open）。
+
+---
+
+### ④ 老实说明：拦不住的 / 会放行的
+
+**这个钩子只管"工具调用"这条路，不是 OS 级隔离。** 下面这些它确实管不到：
+
+| 情况 | 为什么 |
+|---|---|
+| **shell 命令**（`pwsh` 里 `Set-Content …`） | 只挂结构化写工具；shell 里干了什么它看不见 |
+| **先写脚本再执行**（写 `tmp.mjs` 再 `node tmp.mjs`） | 工作区本身可写，脚本的运行时 IO 没法静态分析 |
+| **补丁格式变体**（`apply_patch` 认不出 `*** … File:` 头） | 抠不出目标路径 ⇒ 只能放行，不误伤正常补丁 |
+| **状态文件缺失 / 损坏 / 写不进去** | 一律按「**不保护**」处理 —— 只影响"少保护"，不会误伤正常写入。切档时写入失败会**发消息告警**（`⚠ 保护标记写入失败…`），不会静默 |
+| **工具本身不带路径参数** | 例如只给 `content` 不给 `file_path`，没有可判的目标 |
+
+要更狠只能上 ACL / 独立低权限账户 / 容器。
+
+---
+
+### ⚠️ 升级必读：`wake-permission.mjs` 要**手动拷**
+
+自动铺设示例的纪律是「**只补不存在的文件**」，你目录里已有同名文件就不覆盖
+（怕冲掉你改过的东西）。所以：
+
+- **`hooks/data-root-guard.mjs`** 是**全新文件名** → 升级后自动铺进去，`protect:false` 不咬人；
+- **`inbound/wake-permission.mjs`** 你早装过（1.13.45 及以前就在白名单）→ **保持你那份旧版**，
+  想用 `+protect` 档位请手动拷：
+
+```powershell
+# ① 先按自己的实际情况改这两行
+$plug = "$env:APPDATA\npm\node_modules\@zaofan\dsh-qqbot"   # 插件安装目录（npm 全局装的就在这里）
+$root = "D:\你的工作区\dshqqbot"                             # 数据根 = .qqbot-extensions 的父目录
+
+# ② 备份你在用的那份（没装过就跳过）
+$dst = Join-Path $root '.qqbot-extensions\inbound\wake-permission.mjs'
+if (Test-Path $dst) { Copy-Item $dst "$dst.bak-$(Get-Date -Format yyyyMMdd-HHmmss)" }
+
+# ③ 从示例目录拷新版过去（目录不存在会先建）
+New-Item -ItemType Directory -Force (Split-Path $dst) | Out-Null
+Copy-Item (Join-Path $plug 'examples\ext-inbound\wake-permission.mjs') $dst -Force
+
+# ④ 让插件重新扫描扩展：在群里发 /tools-reload
+```
+
+不拷也不会坏 —— 只是面板里没有 `+protect` 那几个选项。
+
+---
+
 ## 1.13.45 (2026-12-01)
 
 ### 一句话：修好两个「出站链路」的真实故障，外加一条新的扩展契约

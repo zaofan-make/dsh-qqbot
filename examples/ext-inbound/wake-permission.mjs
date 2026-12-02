@@ -14,9 +14,15 @@ export const qqbotSettingsPage = {
     { key: 'whoCounts', type: 'select', label: '谁算「在场」', default: 'ownerOrWhitelist', options: [{ value: 'ownerOrWhitelist', label: '主人或白名单' }, { value: 'ownerOnly', label: '只看主人（不含额外白名单）' }, { value: 'triggerOwner', label: '只看叫醒她那条' }, { value: 'anyone', label: '任何人都算（仍受条数阈值）' }], hint: '「叫醒她那条」是 0/1 判定，会忽略条数阈值；「任何人都算」仍要满足下面的条数阈值，必要时才会落到"只有别人"那一档。' },
     { key: 'minSpeakerCount', type: 'number', label: '「在场」至少要几条', default: 1, hint: '防"只冒个泡就算在场"，2=至少两条。' },
     { key: 'extraWhitelist', type: 'list', label: '额外白名单 openid（一行一个）', default: [], hint: '与主人同等对待；留空=只认插件主人白名单。' },
-    { key: 'presetWhenOwner', type: 'select', label: '在场 → 切到', default: 'danger-full-access', options: ['不变', 'read-only', 'workspace-write', 'danger-full-access'], hint: '默认全权：主人在场不该被卡。' },
-    { key: 'presetWhenOthers', type: 'select', label: '只有别人 → 切到', default: 'read-only', options: ['不变', 'read-only', 'workspace-write', 'danger-full-access'], hint: '默认收窄成只读。收窄后群友单独叫她干活会失败，不想这样改成「不变」。' },
-    { key: 'presetWhenEmpty', type: 'select', label: '窗口内没人说话 → 切到', default: '不变', options: ['不变', 'read-only', 'workspace-write', 'danger-full-access'], hint: '默认不变=沿用上一次的档。' },
+    { key: 'presetWhenOwner', type: 'select', label: '在场 → 切到', default: 'danger-full-access', options: ['不变', { value: 'read-only', label: 'read-only' }, { value: 'workspace-write', label: 'workspace-write' }, { value: 'danger-full-access', label: 'danger-full-access' },   { value: 'read-only+protect', label: '只读（禁改 dataroot）' },
+  { value: 'workspace-write+protect', label: '工作区（禁改 dataroot）' },
+  { value: 'danger-full-access+protect', label: '全权限（禁改 dataroot）' },], hint: '默认全权：主人在场不该被卡。' },
+    { key: 'presetWhenOthers', type: 'select', label: '只有别人 → 切到', default: 'read-only', options: ['不变', { value: 'read-only', label: 'read-only' }, { value: 'workspace-write', label: 'workspace-write' }, { value: 'danger-full-access', label: 'danger-full-access' },   { value: 'read-only+protect', label: '只读（禁改 dataroot）' },
+  { value: 'workspace-write+protect', label: '工作区（禁改 dataroot）' },
+  { value: 'danger-full-access+protect', label: '全权限（禁改 dataroot）' },], hint: '默认收窄成只读。收窄后群友单独叫她干活会失败，不想这样改成「不变」。' },
+    { key: 'presetWhenEmpty', type: 'select', label: '窗口内没人说话 → 切到', default: '不变', options: ['不变', { value: 'read-only', label: 'read-only' }, { value: 'workspace-write', label: 'workspace-write' }, { value: 'danger-full-access', label: 'danger-full-access' },   { value: 'read-only+protect', label: '只读（禁改 dataroot）' },
+  { value: 'workspace-write+protect', label: '工作区（禁改 dataroot）' },
+  { value: 'danger-full-access+protect', label: '全权限（禁改 dataroot）' },], hint: '默认不变=沿用上一次的档。' },
     { key: 'syntheticPreset', type: 'select', label: '定时任务/插件合成唤醒 → 切到', default: '不变', options: ['不变', '跟随规则', 'read-only', 'workspace-write', 'danger-full-access'], hint: '这类唤醒的"这一段"里可能混着从没叫醒过她的群友闲聊，默认不拿它当判据。⚠️ 私聊里会先走下面的「私聊专用档」。' },
     { key: 'c2cPreset', type: 'select', label: '私聊专用档（覆盖上面）', default: '跟随规则', options: ['跟随规则', '不变', 'read-only', 'workspace-write', 'danger-full-access'], hint: '私聊里优先于上面的来源/判据（含"定时任务"那一档）。' },
     { key: 'minSwitchIntervalSec', type: 'number', label: '同会话最短切换间隔（秒）', default: 30, hint: '防抖动；升级（放宽权限）不受此限，永远立即生效。0=不限。' },
@@ -76,7 +82,7 @@ export const qqbotSettingsPage = {
  *   ② **只影响下一次唤醒**：已在跑的回合不会中途变权限（有意的 —— 不许半路改合同）。
  */
 
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 /** 日志展示名 */
@@ -96,13 +102,87 @@ const KEEP = '不变';
 const FOLLOW = '跟随规则';
 
 /** 允许的档名（填错就当"不变"，别拿错名字去调 svc.set） */
-const PRESETS = new Set(['read-only', 'workspace-write', 'danger-full-access']);
+
+/**
+ * 带保护后缀的档位（2026-12-02）：**切到的是同一个真实档位**，区别只在
+ * 切完会写一个标记文件，让 `hooks/data-root-guard.mjs` 开始拦「写 dataRoot」。
+ *
+ * 为什么用后缀而不是两套独立档位：宿主沙箱只有三档（`SandboxMode`），第四档切不出来。
+ * 显示名和值都带后缀（面板的 select 存字符串），切档前用 `splitProtect()` 拆开。
+ */
+const PROTECT_SUFFIX = '+protect'
+
+/** 拆出「真实档位」和「是否要保护」 */
+function splitProtect(v) {
+  const raw = String(v ?? '').trim()
+  if (raw.endsWith(PROTECT_SUFFIX)) {
+    return { preset: raw.slice(0, -PROTECT_SUFFIX.length), protect: true }
+  }
+  return { preset: raw, protect: false }
+}
+
+/** 读当前保护状态（切档防抖要用：档名相同但保护开关不同，仍算"需要切"） */
+function readGuardProtect(wake) {
+  try {
+    const root = String(wake?.dataRoot ?? '')
+    if (!root) return false
+    const p = join(root, '.qqbot-extensions', '.state', 'data-root-guard.json')
+    if (!existsSync(p)) return false
+    const raw = JSON.parse(readFileSync(p, 'utf8'))
+    return raw && raw.protect === true
+  } catch { return false }
+}
+
+/**
+ * 保护开关落盘：{dataRoot}/.qqbot-extensions/.state/data-root-guard.json（hook 读它）
+ *
+ * @returns {boolean} 是否真的写成功。**调用方必须检查** —— 写不进去时 hook 读到的还是旧值
+ *   （多半是 `protect:false`），用户以为「禁改数据根」开了，实际没开。
+ */
+function writeGuardState(wake, protect, preset) {
+  try {
+    const root = String(wake?.dataRoot ?? '')
+    if (!root) return false
+    const dir = join(root, '.qqbot-extensions', '.state')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(
+      join(dir, 'data-root-guard.json'),
+      JSON.stringify({ protect: protect === true, preset: String(preset ?? ''), at: Date.now() }),
+      'utf8',
+    )
+    return true
+  } catch { return false /* 写不进去也不能影响切档，由调用方告警 */ }
+}
+
+/**
+ * 落盘保护标记，失败时**一定要出声**（2026-12-02 审查）：
+ * 切档成功了但标记没落盘 ⇒ 这一档次秒起就"看起来有保护、实际没有"，静默吞掉等于骗主人。
+ */
+function syncGuardState(wake, protect, preset, target) {
+  const ok = writeGuardState(wake, protect, preset)
+  if (!ok) {
+    try { wake?.logger?.warn?.(`[wake-permission] 保护标记写入失败：${target ?? preset}（开关=${protect}）`); } catch { /* ignore */ }
+    say(wake, `⚠ 保护标记写入失败，「禁改数据根」这一档可能不生效 → ${target ?? preset}`);
+  }
+  return ok
+}
+
+/** 允许的档名（含 +protect 变体；填错就当"不变"，别拿错名字去调 svc.set） */
+const BASE_PRESETS = ['read-only', 'workspace-write', 'danger-full-access'];
+const PRESETS = new Set([
+  ...BASE_PRESETS,
+  ...BASE_PRESETS.map((p) => p + '+protect'),
+]);
 
 /**
  * 档位宽松度（越大越宽）—— 用于"**升级不受防抖限制**"。
  * `read-only < workspace-write < danger-full-access`；`不变`不在表里（=不切）。
  */
-const RANK = { 'read-only': 1, 'workspace-write': 2, 'danger-full-access': 3 };
+const RANK = {
+  'read-only': 1, 'workspace-write': 2, 'danger-full-access': 3,
+  // 带后缀的按**基础档**排名（保护只加限制、不改变宽松度）
+  'read-only+protect': 1, 'workspace-write+protect': 2, 'danger-full-access+protect': 3,
+};
 
 /** 同一会话上次切换时刻：key = `${dataRoot}::${scope}:${peerId}`（多实例/多群不串） */
 const lastSwitchAt = new Map();
@@ -349,13 +429,17 @@ export async function onWake(wake) {
         // ⚠️ 补切是**防抖豁免**的：它走本分支、不经过下面的 ⑬ 防抖。
         //    可接受的理由：① 判据已经过 decide() 校验（不是无脑补）；
         //    ② 补切成功会立刻刷新 lastSwitchAt，等于把这一轮算成"刚切过"。
+        const _sp0 = splitProtect(owed);
         let cur0 = '';
         try { cur0 = String(wake.currentPermissionPreset?.() ?? ''); } catch { /* ignore */ }
-        if (cur0 && cur0 === owed) {
+        // ⚠️ 比较要「档位 + 保护开关」两项：带后缀的目标名永远不等于裸档名，
+        //    只比档名会让"已经是这档"永远判不出来，白白再切一次（2026-12-02 审查）。
+        if (cur0 && cur0 === _sp0.preset && readGuardProtect(wake) === _sp0.protect) {
           pendingPreset.delete(key);   // 已经意外是这档了，清账即可
           return;
         }
-        const r0 = await wake.switchPermissionPreset(owed);
+        const r0 = await wake.switchPermissionPreset(_sp0.preset);
+        if (r0 && r0.ok === true) syncGuardState(wake, _sp0.protect, _sp0.preset, owed);
         if (r0 && r0.ok === true) {
           pendingPreset.delete(key);
           lastSwitchAt.set(key, now);
@@ -381,7 +465,11 @@ export async function onWake(wake) {
     //   ⚠️ **不更新 `lastSwitchAt`**（2026-11-30 CodeRabbit #104 Minor）：
     //   这里并没有真的切档，若顺手把时间刷新了，会把后面那次**真实**的降权挡在冷却窗口外
     //   （例：0s 切全权 → 20s 又判成全权（没切）→ 35s 请求只读，却因 20s 那次刷新而"看起来只过了 15s"被拒）。
-    if (cur && cur === target) {
+    const _want = splitProtect(target)
+    const _wantProtect = _want.protect
+    const curGuardProtect = readGuardProtect(wake)
+    // 档名相同 **且** 保护状态相同才算"已经是这档"；只差保护开关也要继续往下走（去写标记）
+    if (cur && cur === _want.preset && curGuardProtect === _wantProtect) {
       if (cfg.debug) say(wake, `不切：已经是 ${target}（${why}）`);
       return;
     }
@@ -407,13 +495,28 @@ export async function onWake(wake) {
     const gapMs = cfg.minSwitchIntervalSec > 0 ? cfg.minSwitchIntervalSec * 1000 : 0;
     const last = lastSwitchAt.get(key) ?? 0;
     const isUpgrade = !cur || (RANK[target] ?? 0) > (RANK[cur] ?? 0);
+    // 保护开关是否要变（双向）。⚠️ `+protect` 与它的基础档 RANK 相同 ⇒ 单改保护开关
+    // 永远不算"升级"，会被防抖挡掉。挡掉本身没错（收窄该防抖），但**必须记账**：
+    // 光 return 会让「刚配好禁改 dataRoot」在这一回合静默失效（2026-12-02 审查）。
+    const protectChanged = curGuardProtect !== _wantProtect;
     if (gapMs > 0 && last && now - last < gapMs && !isUpgrade) {
+      if (protectChanged) {
+        setPending(key, target);
+        say(
+          wake,
+          `距上次切换仅 ${Math.round((now - last) / 1000)}s（下限 ${cfg.minSwitchIntervalSec}s），`
+          + `保护开关变化已记账，下一回合补 → ${target}`,
+        );
+        return;
+      }
       if (cfg.debug) say(wake, `不切：距上次切换仅 ${Math.round((now - last) / 1000)}s（下限 ${cfg.minSwitchIntervalSec}s，且本次不是升级）`);
       return;
     }
 
     // ⑭ 切
-    const r = await wake.switchPermissionPreset(target);
+    const _sp = _want
+    const r = await wake.switchPermissionPreset(_sp.preset);
+    if (r && r.ok === true) syncGuardState(wake, _sp.protect, _sp.preset, target);
     const ok = r && r.ok === true;
     if (ok) lastSwitchAt.set(key, now);
     say(

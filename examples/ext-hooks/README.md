@@ -80,6 +80,46 @@ export default async (env) => {};                 // ③ 裸函数默认导出�
 把统计结果落盘；收尾同时用了 `env.registerDispose(fn)` 与模块级 `dispose(env)` 两条通路
 （还有 `run`/`dispose` 竞态的 `cancelled` 兜底写法，可以直接抄）。
 
+### `data-root-guard.mjs` — 让 AI「能读 dataRoot、不能写 dataRoot」（安全阀）
+
+**问题**：工作区里如果放着数据根（`dshqqbot/` 默认就建在工作区里），那 `workspace-write` 沙箱
+是**拦不住**写数据根的 —— 沙箱只认"工作区"这一层边界，没有子目录排除机制。AI 一句
+`write("\u6570\u636e\u6839/xxx.txt")` 就能把插件自己的配置/扩展/表情包写坏。
+
+**做法**：钩子监听 `tools/pre-execute`（瀑布流），凡是**写类工具**的目标路径落在数据根里，直接
+`deny` 并给出人话原因。**读一律放行**（沙箱本来就不限读）。
+
+```js
+ctx.on('tools/pre-execute', async (exec, next) => {
+  // exec.arguments.file_path / exec.arguments.path ...
+  return { kind: 'deny', reason: '禁止写入插件数据目录…' };
+});
+```
+
+| 项 | 值 |
+|---|---|
+| 拦截的工具 | `write` / `edit` / `str_replace_editor` / `notebook_edit` / `multi_edit`（取 `file_path` / `path`）；`apply_patch` **从补丁文本的文件头抠**（`*** Update/Add/Delete File:`、`*** Move to:`），抠不出就放行 |
+| 判定基准目录 | **宿主 `workingDirectory` 服务的 `get(session)`**（读已提交的有效目录，无 FS I/O）。**拿不到就不猜** —— 相对路径直接拒绝，绝不回落 `header.cwd`（那是 `cd` 之后**又会失效**的方向） |
+| 链接绕过 | 两侧路径都先还原成**真实路径**（最近已存在祖先 `realpath` + 剩余尾部拼回）再比较 |
+| 大小写 | 只在 Windows / macOS 上归一（Linux 区分大小写，无条件小写会把不同目录误判成同一个） |
+| 无盘符的根相对路径 | Windows 上 `\work\x` / `/work/x` → **直接拒绝**：`isAbsolute()` 按**进程盘符**解析，宿主写工具可能按**会话盘符**解析，不知道就不猜 |
+| 状态文件 | `{数据根}/.qqbot-extensions/.state/data-root-guard.json` |
+| 诊断日志 | `{数据根}/.qqbot-extensions/.state/data-root-guard-diag.log`（启动时写 2 行；工具调用中仅在拦截时写；超 512 KB 轮转成 `.1`） |
+
+> ⚠️ 老写法 `ctx.sessionProjections.stateOf(session, 'workingDirectory')` **在宿主里已 `@deprecated` 并移除**
+> —— 调它只会拿到 `undefined`，然后静默回落 `header.cwd`，等于把漏洞留在原地。别抄那个。
+
+**它自己不会开**：钩子只负责"拦"，开不开由 `inbound/wake-permission.mjs` 的档位决定 ——
+把某个身份档配成带 `+protect` 后缀的（如 `workspace-write+protect`），切到那一档时它才会写
+`{"protect":true}`；**默认 `protect:false`，装上完全不咬人**。
+
+> ⚠️ **拦不住的**（诚实说明）：① **shell 命令**（`pwsh` / `bash` 里 `Set-Content …`）；
+> ② "先写个脚本再执行"；③ 补丁格式变体（`apply_patch` 抠不出 `*** … File:` 头时就放行）；
+> ④ **状态文件缺失 / 损坏 / 写不进去 ⇒ 按「不保护」放行** —— 只影响"少保护"，不会误伤正常写入
+> （切档时写失败会发消息告警，不静默）。
+>
+> 这个钩子管的是**首层工具调用**这条路，不是 OS 级隔离。要更狠只能上 ACL / 低权限账户 / 容器。
+
 ## 怎么确认跑起来了
 
 启动后在插件日志里找这几行（`{名字}` 是 `name` 导出，不写就是文件名）：
