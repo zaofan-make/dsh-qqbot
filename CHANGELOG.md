@@ -1,3 +1,87 @@
+## 1.13.46 (2026-12-02)
+
+### 一句话：给「插件数据根」加一道锁 —— AI 能读，不能写
+
+数据根（`dshqqbot/`）默认就建在**工作区里**。而宿主的 `workspace-write` 沙箱只认"工作区"这一层边界，
+**没有子目录排除机制** —— 于是 AI 一句 `write("dshqqbot/...")` 就能把插件自己的配置、扩展、表情包写坏。
+沙箱这条路堵不上，就在工具层堵。
+
+---
+
+### ① 新增示例钩子 `examples/ext-hooks/data-root-guard.mjs`
+
+监听 `tools/pre-execute`（**瀑布流**），写类工具的目标路径落在数据根里就 `deny`：
+
+```
+Error: 禁止写入插件数据目录（dataRoot）：D:\...\dshqqbot\xxx.txt。该目录存着本插件自己的
+配置、扩展、表情包与日志，写入会把它弄坏。要改文件请写到工作区的其它位置。
+```
+
+- 拦：`write` / `edit` / `str_replace_editor` / `apply_patch` / `notebook_edit` / `multi_edit`
+- 判定基准 = **实际 cwd**（`workingDirectory` 投影，取不到回落 `header.cwd`）
+- **读一律放行**（沙箱本来就不限读）
+- 状态 `{数据根}/.qqbot-extensions/.state/data-root-guard.json`，诊断 `…-diag.log`
+
+---
+
+### ② `wake-permission.mjs` 档位支持 `+protect` 后缀
+
+宿主只有三档，不能新增。于是做成"**同一个真实档位 + 后缀**"：
+下拉里出现 `workspace-write+protect` / `danger-full-access+protect` 这类选项，切档时分解后缀 →
+切到真实档位 → 同时写 `{"protect":true}` 给上面的钩子。**不配就没有，默认 `false` 完全不咬人。**
+
+实测（小号 = 非主人身份说话，那档配了 `+protect`）：
+
+| 动作 | 结果 |
+|---|---|
+| 写 `dshqqbot/test.txt` | ❌ 拦住 |
+| 读 `dshqqbot/.state/*.json` | ✅ 放行 |
+| 写工作区其它位置 | ✅ 放行 |
+
+---
+
+### ③ 三个会**静默失败**的坑（写拦截类钩子的必看）
+
+做完才发现，这个功能前三次"没生效"全是因为下面三条，而且**一条报错都没有**：
+
+1. **`tools/pre-execute` 是 waterfall** —— 处理器不 `return {kind:'deny',…}` 而是 `return;`，
+   就等于"我不表态" → 直接放行。必须显式返回决策对象。
+2. **入参字段是 `exec.arguments`** —— 写成 `exec.args` 恒 `undefined`，永远取不到路径，
+   钩子加载正常、日志正常、就是永远不拦。
+3. **基准目录必须用"实际 cwd"** —— `session.header.cwd` 是**权限边界**（`cd` 不改它），
+   而相对路径是按**实际工作目录**解析的。只认前者的话，用户 `cd` 到数据根再写相对路径就能逃逸（fail-open）。
+
+---
+
+### ④ 老实说明：拦不住的
+
+- **shell 命令**（`pwsh` / `bash` 里 `Set-Content …`）—— 结构化工具之外的路不管；
+- "先写个脚本再执行"；构建工具内部副作用。
+
+这个钩子管的是**工具调用**这条路，不是 OS 级隔离。要更狠只能上权限档/容器。
+
+---
+
+### ⚠️ 升级必读：`wake-permission.mjs` 要**手动拷**
+
+自动铺设示例的纪律是「**只补不存在的文件**」，你目录里已有同名文件就不覆盖
+（怕冲掉你改过的东西）。所以：
+
+- **`hooks/data-root-guard.mjs`** 是**全新文件名** → 升级后自动铺进去，`protect:false` 不咬人；
+- **`inbound/wake-permission.mjs`** 你早装过（1.13.45 及以前就在白名单）→ **保持你那份旧版**，
+  想用 `+protect` 档位请手动拷：
+
+```powershell
+# 先备份你在用的那份！
+Copy-Item "$env:APPDATA\npm\node_modules\dsh-qqbot\.qqbot-extensions\..." -Destination ...
+# 从示例目录拷新版
+copy "<插件安装目录>\examples\ext-inbound\wake-permission.mjs" "<数据根>\.qqbot-extensions\inbound\"
+```
+
+不拷也不会坏 —— 只是面板里没有 `+protect` 那几个选项。
+
+---
+
 ## 1.13.45 (2026-12-01)
 
 ### 一句话：修好两个「出站链路」的真实故障，外加一条新的扩展契约

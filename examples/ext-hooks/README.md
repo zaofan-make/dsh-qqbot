@@ -80,6 +80,36 @@ export default async (env) => {};                 // ③ 裸函数默认导出�
 把统计结果落盘；收尾同时用了 `env.registerDispose(fn)` 与模块级 `dispose(env)` 两条通路
 （还有 `run`/`dispose` 竞态的 `cancelled` 兜底写法，可以直接抄）。
 
+### `data-root-guard.mjs` — 让 AI「能读 dataRoot、不能写 dataRoot」（安全阀）
+
+**问题**：工作区里如果放着数据根（`dshqqbot/` 默认就建在工作区里），那 `workspace-write` 沙箱
+是**拦不住**写数据根的 —— 沙箱只认"工作区"这一层边界，没有子目录排除机制。AI 一句
+`write("\u6570\u636e\u6839/xxx.txt")` 就能把插件自己的配置/扩展/表情包写坏。
+
+**做法**：钩子监听 `tools/pre-execute`（瀑布流），凡是**写类工具**的目标路径落在数据根里，直接
+`deny` 并给出人话原因。**读一律放行**（沙箱本来就不限读）。
+
+```js
+ctx.on('tools/pre-execute', async (exec, next) => {
+  // exec.arguments.file_path / exec.arguments.path ...
+  return { kind: 'deny', reason: '禁止写入插件数据目录…' };
+});
+```
+
+| 项 | 值 |
+|---|---|
+| 拦截的工具 | `write` / `edit` / `str_replace_editor` / `apply_patch` / `notebook_edit` / `multi_edit` |
+| 判定基准目录 | **实际 cwd**（`sessionProjections` 的 `workingDirectory`，取不到回落 `header.cwd`）—— 必须这样，否则用户 `cd` 一下就能用相对路径逃逸 |
+| 状态文件 | `{数据根}/.qqbot-extensions/.state/data-root-guard.json` |
+| 诊断日志 | `{数据根}/.qqbot-extensions/.state/data-root-guard-diag.log`（记录每次 `HIT` / `BLOCK`，排错用） |
+
+**它自己不会开**：钩子只负责"拦"，开不开由 `inbound/wake-permission.mjs` 的档位决定 ——
+把某个身份档配成带 `+protect` 后缀的（如 `workspace-write+protect`），切到那一档时它才会写
+`{"protect":true}`；**默认 `protect:false`，装上完全不咬人**。
+
+> ⚠️ **拦不住的**（诚实说明）：① **shell 命令**（`pwsh` / `bash` 里 `Set-Content …`）；
+> ② "先写个脚本再执行"；③ 构建工具的内部副作用。这个钩子管的是**结构化工具**这条路。
+
 ## 怎么确认跑起来了
 
 启动后在插件日志里找这几行（`{名字}` 是 `name` 导出，不写就是文件名）：

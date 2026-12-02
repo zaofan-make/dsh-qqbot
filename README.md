@@ -886,8 +886,10 @@ export default async function (ctx, next) {    // 晚：@门控之后
 - 目录**不存在或为空完全安静**；单个扩展抛错只告警并放行 —— 你的脚本坏了**永远不会吞掉消息**。
 
 示例见 [`examples/ext-inbound/`](./examples/ext-inbound/README.md)。⚠️ 自动铺到你目录的**只有**
-`no-wake-on-child-quote.mjs`（它只改 @ 判定，不动手）；`class-advisor.mjs`（辅导员：删广告/封人/改写/
-求助优先）**不会自动铺**，要自己拷 —— 示例是给人**看和抄**的，不该在你没读过它之前就自己跑起来。
+`no-wake-on-child-quote.mjs`（它只改 @ 判定，不动手）和 `wake-permission.mjs`（唤醒前切权限档，
+**面板第一项默认关着**）；`class-advisor.mjs`（辅导员：删广告/封人/改写/求助优先）**不会自动铺**，
+要自己拷 —— 示例是给人**看和抄**的，不该在你没读过它之前就自己跑起来。
+另注意：自动铺设**只补不存在的文件**，你装过的旧版不会被新版覆盖（想更新请手动拷，先备份）。
 
 > 📘 **写扩展前先读**：[`docs/extension-contract.md`](./docs/extension-contract.md) —— 五套扩展点、
 > 统一能力包、入站操控、安全红线和常见坑，一份写全。
