@@ -98,17 +98,26 @@ ctx.on('tools/pre-execute', async (exec, next) => {
 
 | 项 | 值 |
 |---|---|
-| 拦截的工具 | `write` / `edit` / `str_replace_editor` / `apply_patch` / `notebook_edit` / `multi_edit` |
-| 判定基准目录 | **实际 cwd**（`sessionProjections` 的 `workingDirectory`，取不到回落 `header.cwd`）—— 必须这样，否则用户 `cd` 一下就能用相对路径逃逸 |
+| 拦截的工具 | `write` / `edit` / `str_replace_editor` / `notebook_edit` / `multi_edit`（取 `file_path` / `path`）；`apply_patch` **从补丁文本的文件头抠**（`*** Update/Add/Delete File:`、`*** Move to:`），抠不出就放行 |
+| 判定基准目录 | **宿主 `workingDirectory` 服务的 `get(session)`**（读已提交的有效目录，无 FS I/O）。**拿不到就不猜** —— 相对路径直接拒绝，绝不回落 `header.cwd`（那是 `cd` 之后**又会失效**的方向） |
+| 链接绕过 | 两侧路径都先还原成**真实路径**（最近已存在祖先 `realpath` + 剩余尾部拼回）再比较 |
+| 大小写 | 只在 Windows / macOS 上归一（Linux 区分大小写，无条件小写会把不同目录误判成同一个） |
 | 状态文件 | `{数据根}/.qqbot-extensions/.state/data-root-guard.json` |
-| 诊断日志 | `{数据根}/.qqbot-extensions/.state/data-root-guard-diag.log`（记录每次 `HIT` / `BLOCK`，排错用） |
+| 诊断日志 | `{数据根}/.qqbot-extensions/.state/data-root-guard-diag.log`（只在保护开启时写，超 512 KB 轮转成 `.1`） |
+
+> ⚠️ 老写法 `ctx.sessionProjections.stateOf(session, 'workingDirectory')` **在宿主里已 `@deprecated` 并移除**
+> —— 调它只会拿到 `undefined`，然后静默回落 `header.cwd`，等于把漏洞留在原地。别抄那个。
 
 **它自己不会开**：钩子只负责"拦"，开不开由 `inbound/wake-permission.mjs` 的档位决定 ——
 把某个身份档配成带 `+protect` 后缀的（如 `workspace-write+protect`），切到那一档时它才会写
 `{"protect":true}`；**默认 `protect:false`，装上完全不咬人**。
 
 > ⚠️ **拦不住的**（诚实说明）：① **shell 命令**（`pwsh` / `bash` 里 `Set-Content …`）；
-> ② "先写个脚本再执行"；③ 构建工具的内部副作用。这个钩子管的是**结构化工具**这条路。
+> ② "先写个脚本再执行"；③ 补丁格式变体（`apply_patch` 抠不出 `*** … File:` 头时就放行）；
+> ④ **状态文件缺失 / 损坏 / 写不进去 ⇒ 按「不保护」放行** —— 只影响"少保护"，不会误伤正常写入
+> （切档时写失败会发消息告警，不静默）。
+>
+> 这个钩子管的是**首层工具调用**这条路，不是 OS 级隔离。要更狠只能上 ACL / 低权限账户 / 容器。
 
 ## 怎么确认跑起来了
 

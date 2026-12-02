@@ -133,11 +133,16 @@ function readGuardProtect(wake) {
   } catch { return false }
 }
 
-/** 保护开关落盘：{dataRoot}/.qqbot-extensions/.state/data-root-guard.json（hook 读它） */
+/**
+ * 保护开关落盘：{dataRoot}/.qqbot-extensions/.state/data-root-guard.json（hook 读它）
+ *
+ * @returns {boolean} 是否真的写成功。**调用方必须检查** —— 写不进去时 hook 读到的还是旧值
+ *   （多半是 `protect:false`），用户以为「禁改数据根」开了，实际没开。
+ */
 function writeGuardState(wake, protect, preset) {
   try {
     const root = String(wake?.dataRoot ?? '')
-    if (!root) return
+    if (!root) return false
     const dir = join(root, '.qqbot-extensions', '.state')
     mkdirSync(dir, { recursive: true })
     writeFileSync(
@@ -145,7 +150,21 @@ function writeGuardState(wake, protect, preset) {
       JSON.stringify({ protect: protect === true, preset: String(preset ?? ''), at: Date.now() }),
       'utf8',
     )
-  } catch { /* 写不进去也不能影响切档 */ }
+    return true
+  } catch { return false /* 写不进去也不能影响切档，由调用方告警 */ }
+}
+
+/**
+ * 落盘保护标记，失败时**一定要出声**（2026-12-02 审查）：
+ * 切档成功了但标记没落盘 ⇒ 这一档次秒起就"看起来有保护、实际没有"，静默吞掉等于骗主人。
+ */
+function syncGuardState(wake, protect, preset, target) {
+  const ok = writeGuardState(wake, protect, preset)
+  if (!ok) {
+    try { wake?.logger?.warn?.(`[wake-permission] 保护标记写入失败：${target ?? preset}（开关=${protect}）`); } catch { /* ignore */ }
+    say(wake, `⚠ 保护标记写入失败，「禁改数据根」这一档可能不生效 → ${target ?? preset}`);
+  }
+  return ok
 }
 
 /** 允许的档名（含 +protect 变体；填错就当"不变"，别拿错名字去调 svc.set） */
@@ -410,15 +429,17 @@ export async function onWake(wake) {
         // ⚠️ 补切是**防抖豁免**的：它走本分支、不经过下面的 ⑬ 防抖。
         //    可接受的理由：① 判据已经过 decide() 校验（不是无脑补）；
         //    ② 补切成功会立刻刷新 lastSwitchAt，等于把这一轮算成"刚切过"。
+        const _sp0 = splitProtect(owed);
         let cur0 = '';
         try { cur0 = String(wake.currentPermissionPreset?.() ?? ''); } catch { /* ignore */ }
-        if (cur0 && cur0 === owed) {
+        // ⚠️ 比较要「档位 + 保护开关」两项：带后缀的目标名永远不等于裸档名，
+        //    只比档名会让"已经是这档"永远判不出来，白白再切一次（2026-12-02 审查）。
+        if (cur0 && cur0 === _sp0.preset && readGuardProtect(wake) === _sp0.protect) {
           pendingPreset.delete(key);   // 已经意外是这档了，清账即可
           return;
         }
-        const _sp0 = splitProtect(owed);
         const r0 = await wake.switchPermissionPreset(_sp0.preset);
-        if (r0 && r0.ok === true) writeGuardState(wake, _sp0.protect, _sp0.preset);
+        if (r0 && r0.ok === true) syncGuardState(wake, _sp0.protect, _sp0.preset, owed);
         if (r0 && r0.ok === true) {
           pendingPreset.delete(key);
           lastSwitchAt.set(key, now);
@@ -474,7 +495,20 @@ export async function onWake(wake) {
     const gapMs = cfg.minSwitchIntervalSec > 0 ? cfg.minSwitchIntervalSec * 1000 : 0;
     const last = lastSwitchAt.get(key) ?? 0;
     const isUpgrade = !cur || (RANK[target] ?? 0) > (RANK[cur] ?? 0);
+    // 保护开关是否要变（双向）。⚠️ `+protect` 与它的基础档 RANK 相同 ⇒ 单改保护开关
+    // 永远不算"升级"，会被防抖挡掉。挡掉本身没错（收窄该防抖），但**必须记账**：
+    // 光 return 会让「刚配好禁改 dataRoot」在这一回合静默失效（2026-12-02 审查）。
+    const protectChanged = curGuardProtect !== _wantProtect;
     if (gapMs > 0 && last && now - last < gapMs && !isUpgrade) {
+      if (protectChanged) {
+        setPending(key, target);
+        say(
+          wake,
+          `距上次切换仅 ${Math.round((now - last) / 1000)}s（下限 ${cfg.minSwitchIntervalSec}s），`
+          + `保护开关变化已记账，下一回合补 → ${target}`,
+        );
+        return;
+      }
       if (cfg.debug) say(wake, `不切：距上次切换仅 ${Math.round((now - last) / 1000)}s（下限 ${cfg.minSwitchIntervalSec}s，且本次不是升级）`);
       return;
     }
@@ -482,7 +516,7 @@ export async function onWake(wake) {
     // ⑭ 切
     const _sp = _want
     const r = await wake.switchPermissionPreset(_sp.preset);
-    if (r && r.ok === true) writeGuardState(wake, _sp.protect, _sp.preset);
+    if (r && r.ok === true) syncGuardState(wake, _sp.protect, _sp.preset, target);
     const ok = r && r.ok === true;
     if (ok) lastSwitchAt.set(key, now);
     say(

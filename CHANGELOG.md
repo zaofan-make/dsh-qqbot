@@ -17,10 +17,18 @@ Error: 禁止写入插件数据目录（dataRoot）：D:\...\dshqqbot\xxx.txt。
 配置、扩展、表情包与日志，写入会把它弄坏。要改文件请写到工作区的其它位置。
 ```
 
-- 拦：`write` / `edit` / `str_replace_editor` / `apply_patch` / `notebook_edit` / `multi_edit`
-- 判定基准 = **实际 cwd**（`workingDirectory` 投影，取不到回落 `header.cwd`）
+- 拦：`write` / `edit` / `str_replace_editor` / `notebook_edit` / `multi_edit`（取 `file_path` / `path`），
+  外加 `apply_patch` —— 它的目标路径**从补丁文本里抠**（`*** Update File:` / `*** Add File:` /
+  `*** Delete File:` / `*** Move to:`），抠不出文件头就放行（见下面「拦不住的」）
+- 判定基准 = **实际工作目录**（宿主 `workingDirectory` 服务的 `get(session)`，读已提交的有效目录）。
+  **拿不到就不猜**：相对路径一律拒绝 —— 绝不回落 `header.cwd`，那是 `cd` 之后**又会失效**的方向
+- 两侧路径都先还原成**真实路径**（最近已存在祖先 `realpath` + 剩余尾部拼回）再比 ——
+  否则工作区里事先存在一个指向数据根的符号链接 / 目录联接时，走链接写就漏了
+- 大小写**只在 Windows / macOS 上归一**（Linux 上区分大小写，无条件 `toLowerCase`
+  会把两个不同目录误判成同一个，进而误拦）
 - **读一律放行**（沙箱本来就不限读）
 - 状态 `{数据根}/.qqbot-extensions/.state/data-root-guard.json`，诊断 `…-diag.log`
+  （只在保护开启时写，超过 512 KB 轮转成 `.1`）
 
 ---
 
@@ -53,12 +61,19 @@ Error: 禁止写入插件数据目录（dataRoot）：D:\...\dshqqbot\xxx.txt。
 
 ---
 
-### ④ 老实说明：拦不住的
+### ④ 老实说明：拦不住的 / 会放行的
 
-- **shell 命令**（`pwsh` / `bash` 里 `Set-Content …`）—— 结构化工具之外的路不管；
-- "先写个脚本再执行"；构建工具内部副作用。
+**这个钩子只管"工具调用"这条路，不是 OS 级隔离。** 下面这些它确实管不到：
 
-这个钩子管的是**工具调用**这条路，不是 OS 级隔离。要更狠只能上权限档/容器。
+| 情况 | 为什么 |
+|---|---|
+| **shell 命令**（`pwsh` 里 `Set-Content …`） | 只挂结构化写工具；shell 里干了什么它看不见 |
+| **先写脚本再执行**（写 `tmp.mjs` 再 `node tmp.mjs`） | 工作区本身可写，脚本的运行时 IO 没法静态分析 |
+| **补丁格式变体**（`apply_patch` 认不出 `*** … File:` 头） | 抠不出目标路径 ⇒ 只能放行，不误伤正常补丁 |
+| **状态文件缺失 / 损坏 / 写不进去** | 一律按「**不保护**」处理 —— 只影响"少保护"，不会误伤正常写入。切档时写入失败会**发消息告警**（`⚠ 保护标记写入失败…`），不会静默 |
+| **工具本身不带路径参数** | 例如只给 `content` 不给 `file_path`，没有可判的目标 |
+
+要更狠只能上 ACL / 独立低权限账户 / 容器。
 
 ---
 
@@ -72,10 +87,19 @@ Error: 禁止写入插件数据目录（dataRoot）：D:\...\dshqqbot\xxx.txt。
   想用 `+protect` 档位请手动拷：
 
 ```powershell
-# 先备份你在用的那份！
-Copy-Item "$env:APPDATA\npm\node_modules\dsh-qqbot\.qqbot-extensions\..." -Destination ...
-# 从示例目录拷新版
-copy "<插件安装目录>\examples\ext-inbound\wake-permission.mjs" "<数据根>\.qqbot-extensions\inbound\"
+# ① 先按自己的实际情况改这两行
+$plug = "$env:APPDATA\npm\node_modules\@zaofan\dsh-qqbot"   # 插件安装目录（npm 全局装的就在这里）
+$root = "D:\你的工作区\dshqqbot"                             # 数据根 = .qqbot-extensions 的父目录
+
+# ② 备份你在用的那份（没装过就跳过）
+$dst = Join-Path $root '.qqbot-extensions\inbound\wake-permission.mjs'
+if (Test-Path $dst) { Copy-Item $dst "$dst.bak-$(Get-Date -Format yyyyMMdd-HHmmss)" }
+
+# ③ 从示例目录拷新版过去（目录不存在会先建）
+New-Item -ItemType Directory -Force (Split-Path $dst) | Out-Null
+Copy-Item (Join-Path $plug 'examples\ext-inbound\wake-permission.mjs') $dst -Force
+
+# ④ 让插件重新扫描扩展：在群里发 /tools-reload
 ```
 
 不拷也不会坏 —— 只是面板里没有 `+protect` 那几个选项。
