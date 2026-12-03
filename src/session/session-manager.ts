@@ -25,7 +25,7 @@ import { FIXED_CHANNEL_CONTEXT, REFERENCE_CONTEXT } from '../config.js';
 import { LATEX_HINT_BLOCK } from '../config.js';
 import { describeSessionKind, buildSessionKindHint } from '../features/session-kind.js';
 import { takePendingMemo, recallLines } from '../features/people-memo.js';
-import { isContextlessActive, contextlessSmartOf, contextlessMemoMaxOf, contextlessWindowOf, getContextless, listContextless, describeStorePath } from '../features/contextless-store.js';
+import { isContextlessActive, contextlessSmartOf, contextlessMemoMaxOf, contextlessWindowOf, getContextless, listContextless } from '../features/contextless-store.js';
 import { contextlessSegmentOf, contextlessSegmentKeepOf, contextlessSegmentScoreMinOf } from '../features/contextless-store.js';
 import { getSegmentScore } from '../features/segment-score.js';
 import { offloadHistoryImages } from '../features/image-offload.js';
@@ -1437,12 +1437,17 @@ export class SessionManager {
   private resolveDataRootSmart(): string {
     const direct = String(this.config.dataRoot ?? '').trim();
     if (direct) return direct;
-    try {
-      const storeFile = describeStorePath();   // {dataRoot}/.qqbot/contextless.json
-      const m = /^(.*)[\\/]\.qqbot[\\/][^\\/]+$/.exec(String(storeFile ?? ''));
-      if (m && m[1]) return m[1];
-    } catch { /* ignore */ }
-    return String(this.config.cwd ?? '');
+    // ★★ 2026-12-03 修（主人实测：哈基米实例注册了鲸鱼娘的**全部**扩展工具）：
+    //   原来这里读 `describeStorePath()` —— 那是 contextless-store 的**模块级单例**，
+    //   同一进程里多个 qqbot 实例共用同一份模块 ⇒ `storePath` 只会是**最后一个
+    //   initContextlessStore() 的实例**的根（bootstrap 各实例都会调一次）。
+    //   于是「没配 dataRoot 的实例」（实测：im-qqbot-3 / 测试客户端）会拿到**别人的**
+    //   数据根 → `mountChannelTools({ dataRoot })` 扫的是别人的 `.qqbot-extensions/tools`
+    //   → 把别人的 30+ 个扩展工具全量注册进自己的会话（主人看到的就是这个）。
+    //   ⇒ 现在改为**纯函数、只看本实例 config**：与 bootstrap / stickerDirOf / 定时器
+    //   等处同一口径（`dataRootOf` = dataRoot > {cwd}/dshqqbot > 进程 cwd）。
+    //   ⚠️ 绝不能再用任何"模块级单例/全局桥最后一个"当本实例的数据根。
+    return dataRootOf(this.config);
   }
 
   /**
@@ -1775,7 +1780,10 @@ export class SessionManager {
           try {
             traceContextless('pre-step 登记检查: sid=' + sid0 + ' sk=' + (sk0 || '(反查为空)')
               + ' globalMode=' + String(this.config.contextlessMode)
-              + ' | store文件=' + describeStorePath()
+              // ★ 2026-12-03：这里原来是 `describeStorePath()`（模块级单例）——
+              //   多实例同进程时会打印**别人**的数据根，把排查引到错方向（本次 bug 就是这么被误导的）。
+              //   改成按本实例 config 推，与真正读写用的路径同一口径。
+              + ' | store文件=' + join(this.resolveDataRootSmart(), '.qqbot', 'contextless.json')
               + ' | 该会话读到=' + JSON.stringify(getContextless(sk0))
               + ' | 全表=' + JSON.stringify(listContextless()));
           } catch (traceErr) { traceContextless('trace 自身异常: ' + (traceErr instanceof Error ? traceErr.message : String(traceErr))); }

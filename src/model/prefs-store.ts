@@ -74,15 +74,29 @@ export class PrefsStore {
   /** 可见告警回调（读写失败升级为 warn —— 映射丢失在旧版是"静默"的，完全无从排查） */
   private readonly onError?: DebugFn;
   /**
-   * 本进程**显式删除**的 key（四张表各一套）。
-   * 写前合并磁盘时会把这些 key 压住，防止「删除被并发写复活」。
+   * 本进程**删除过**的 key（四张表各一套）：key → **被删那一刻的值的指纹**。
+   *
+   * 写前合并磁盘时用它压住"删除被并发写复活"。⚠️ 必须带指纹，不能用裸 `Set`：
+   * 淘汰（超 300 项）之后**别的写者可能又写了一条同 key 的新值** —— 拿裸 key 压，
+   * 会把那条新值一起吞掉（会话映射消失、重启后恢复不了）。
+   * 现在的规则：**只有磁盘值仍等于本进程删掉的那一份**才抑制；被别人改过 ⇒ 那是新意图，保留。
    */
   private readonly deleted = {
-    overrides: new Set<string>(),
-    sessionIds: new Set<string>(),
-    sessionCfg: new Set<string>(),
-    sessionPresets: new Set<string>(),
+    overrides: new Map<string, string>(),
+    sessionIds: new Map<string, string>(),
+    sessionCfg: new Map<string, string>(),
+    sessionPresets: new Map<string, string>(),
   };
+  /**
+   * 本进程**显式写过**的 override key（issue #120）。
+   *
+   * 用途只有一个：写前合并时决定「内存条目缺 `effort`」该当成什么。
+   *   · **写过**（在集合里）⇒ 内存就是用户意图，缺 `effort` 表示"不要档位"，
+   *     写盘时必须**不要**从磁盘把它补回来（否则用户显式清空会被旧值复活）；
+   *   · **没写过**（只来自 `load()` / 磁盘）⇒ 内存可能只是"老读缺字段"，
+   *     允许从磁盘同 key 补回 `effort`（跨进程写到一半、手工改文件等）。
+   */
+  private readonly writtenOverrides = new Set<string>();
   /** 损坏文件只备份一次（避免每次写入都产出新备份） */
   private corruptedBackedUp = false;
 
@@ -122,6 +136,45 @@ export class PrefsStore {
   private static readonly MAX_ENTRIES = 300;
 
   /**
+   * 值指纹（墓碑比对用）：**稳定序列化**，对象按 key 排序，标量带类型前缀
+   * （避免 `"1"` 和 `1` 撞车、避免字段顺序不同导致同一个值指纹不同）。
+   *
+   * ⚠️ **值为 `undefined` 的属性必须省略**（CodeRabbit 2026-12-03）：
+   *   `load()` 会补出 `{cwd:'/x', preset:undefined}`，而磁盘上那条只有 `{cwd:'/x'}`。
+   *   指纹若把 `preset=null` 也序列化进去，墓碑（内存值）永远对不上磁盘值 ⇒
+   *   删除会被误判成"别人重建"，清除结果不落盘。按 JSON 的规则省略 undefined 就同形了。
+   */
+  private static fpOf(value: unknown): string {
+    if (value === null) return 'null';
+    if (value === undefined) return 'undefined';
+    if (typeof value === 'string') return `s:${value}`;
+    if (typeof value !== 'object') return `p:${String(value)}`;
+    const o = value as Record<string, unknown>;
+    return `o:${Object.keys(o)
+      .filter((k) => o[k] !== undefined)
+      .sort()
+      .map((k) => `${k}=${PrefsStore.fpOf(o[k])}`)
+      .join('\u0001')}`;
+  }
+
+  /**
+   * `overrides` 条目的指纹：`effort` 先按 `load()` 的规则规范化（**trim，空 ⇒ 无档位**），
+   * 再走通用指纹（CodeRabbit 2026-12-03）。
+   *
+   * 否则磁盘上的 `effort:"   "` 与内存（`load()` 已去掉）指纹不同 ⇒ `clearOverride`
+   * 的墓碑对不上，条目会在重启后复活。
+   */
+  private static fpOfRoute(route: ModelRoute | undefined | null): string {
+    if (!route || typeof route !== 'object') return 'null';
+    const effort = typeof route.effort === 'string' ? route.effort.trim() : '';
+    return PrefsStore.fpOf({
+      provider: String(route.provider ?? ''),
+      model: String(route.model ?? ''),
+      ...(effort ? { effort } : {}),
+    });
+  }
+
+  /**
    * 清理**孤儿 override**（2026-09-24 主人反馈"还是越写越多"）。
    *
    * override 的 key 是 `sessionKey@sessionId`，而每次新建会话（/new、cwd/preset 变更、
@@ -132,26 +185,58 @@ export class PrefsStore {
    * 老式 peer 级 key（不含 `@sessionId`）保持不动，避免误删兼容路径。
    */
   private pruneOrphanOverrides(): void {
+    let removed = 0;
+    const removedKeys: string[] = [];
     for (const key of [...this.overrides.keys()]) {
       const at = key.lastIndexOf('@');
       if (at < 0) continue;
       const sessionKey = key.slice(0, at);
       const sid = key.slice(at + 1);
       const latest = this.sessionIds.get(sessionKey);
-      if (latest && latest !== sid) this.overrides.delete(key);
+      if (latest && latest !== sid) {
+        const removedRoute = this.overrides.get(key);
+        this.overrides.delete(key);
+        // ⚠️ **必须立墓碑**（2026-12-03 实测发现）：`write()` 前的 `mergeDisk()` 会把
+        //    「磁盘上有、内存里没有」的条目当成"别的写者写的"整条补回来 —— 只从内存删、
+        //    不立墓碑 ⇒ 这条刚被 prune 掉的 override **立刻被磁盘复活**（写盘等于没删）。
+        //    实测：issue #120 期间写的单测一开始就是这么红的（孤儿清理自 2026-10-31 引入
+        //    写前合并以来一直失效，文件只增不减）。
+        //    ⚠️ 墓碑带**被删值的指纹**：别的写者之后往同一个 key 写了新值，那是新意图，
+        //    不能被这条墓碑连坐删掉（CodeRabbit 2026-12-03 · Major）。
+        this.deleted.overrides.set(key, PrefsStore.fpOfRoute(removedRoute));
+        this.writtenOverrides.delete(key);
+        removed += 1;
+        removedKeys.push(key);
+      }
+    }
+    // 可观测：这条删除是**刻意**的（旧会话的偏好不再可达），但用户会看到"设置没了" ——
+    // 留一行便于排查，别让人以为是写盘失败。
+    if (removed > 0) {
+      this.debugLog?.(`prefs 清理孤儿 override ${removed} 条（sessionId 已被新会话替换）: ${removedKeys.slice(0, 5).join(', ')}${removed > 5 ? ' …' : ''}`);
     }
   }
 
   /** 超出上限时按插入顺序淘汰最旧（Map 保序；用过的键重新 set 会排到末尾，近似 LRU） */
   private prune(): void {
     this.pruneOrphanOverrides();
-    for (const m of [this.overrides, this.sessionIds, this.sessionCfg, this.sessionPresets]) {
+    // ⚠️ 淘汰同样要立墓碑：否则 mergeDisk 会把刚淘汰的条目从磁盘补回来 ⇒
+    //    MAX_ENTRIES 形同虚设、文件继续膨胀（与孤儿清理同一个坑，2026-12-03 实测）。
+    //    ⚠️ 墓碑记**被淘汰值的指纹**：别的写者随后往同一 key 写了新值时要保留，
+    //    不能因为"这个 key 被淘汰过"就把人家的新映射一起吞掉（CodeRabbit 2026-12-03 · Major）。
+    const evict = <T>(m: Map<string, T>, tomb: Map<string, string>, fp: (v: T | undefined) => string): void => {
       while (m.size > PrefsStore.MAX_ENTRIES) {
         const oldest = m.keys().next().value as string | undefined;
         if (oldest === undefined) break;
+        const val = m.get(oldest);
         m.delete(oldest);
+        tomb.set(oldest, fp(val));
+        if (m === this.overrides) this.writtenOverrides.delete(oldest);
       }
-    }
+    };
+    evict(this.overrides, this.deleted.overrides, (v) => PrefsStore.fpOfRoute(v));
+    evict(this.sessionIds, this.deleted.sessionIds, (v) => PrefsStore.fpOf(v));
+    evict(this.sessionCfg, this.deleted.sessionCfg, (v) => PrefsStore.fpOf(v));
+    evict(this.sessionPresets, this.deleted.sessionPresets, (v) => PrefsStore.fpOf(v));
   }
 
   // ── Override 操作 ──
@@ -163,13 +248,16 @@ export class PrefsStore {
   setOverride(sessionKey: string, route: ModelRoute): void {
     this.overrides.set(sessionKey, route);
     this.deleted.overrides.delete(sessionKey);
+    this.writtenOverrides.add(sessionKey);
     this.write();
   }
 
   clearOverride(sessionKey: string): boolean {
+    const old = this.overrides.get(sessionKey);
     const deleted = this.overrides.delete(sessionKey);
+    this.writtenOverrides.delete(sessionKey);
     if (deleted) {
-      this.deleted.overrides.add(sessionKey);
+      this.deleted.overrides.set(sessionKey, PrefsStore.fpOfRoute(old));
       this.write();
     }
     return deleted;
@@ -297,9 +385,10 @@ export class PrefsStore {
   }
 
   clearSessionId(sessionKey: string): boolean {
+    const old = this.sessionIds.get(sessionKey);
     const deleted = this.sessionIds.delete(sessionKey);
     if (deleted) {
-      this.deleted.sessionIds.add(sessionKey);
+      this.deleted.sessionIds.set(sessionKey, PrefsStore.fpOf(old));
       this.write();
     }
     return deleted;
@@ -319,9 +408,10 @@ export class PrefsStore {
 
   /** 清 sessionId 时连带清指纹(重置会话 = 抛弃旧配置记录) */
   clearSessionCfg(sessionKey: string): boolean {
+    const old = this.sessionCfg.get(sessionKey);
     const deleted = this.sessionCfg.delete(sessionKey);
     if (deleted) {
-      this.deleted.sessionCfg.add(sessionKey);
+      this.deleted.sessionCfg.set(sessionKey, PrefsStore.fpOf(old));
       this.write();
     }
     return deleted;
@@ -340,9 +430,10 @@ export class PrefsStore {
   }
 
   clearSessionPreset(sessionKey: string): boolean {
+    const old = this.sessionPresets.get(sessionKey);
     const deleted = this.sessionPresets.delete(sessionKey);
     if (deleted) {
-      this.deleted.sessionPresets.add(sessionKey);
+      this.deleted.sessionPresets.set(sessionKey, PrefsStore.fpOf(old));
       this.write();
     }
     return deleted;
@@ -357,9 +448,19 @@ export class PrefsStore {
       const data = JSON.parse(content) as PrefsFile;
       if (data.overrides && typeof data.overrides === 'object') {
         for (const [key, route] of Object.entries(data.overrides)) {
-          if (route.provider && route.model) {
-            this.overrides.set(key, { provider: route.provider, model: route.model });
-          }
+          if (!route || typeof route !== 'object') continue;
+          if (!route.provider || !route.model) continue;
+          // ★★ issue #120：**必须保留 effort**。原来这里只放 provider/model ——
+          //   重启后内存条目没有档位 ⇒ `getEffectiveRoute` 把这条当"缺档"，
+          //   `withEffort` 按 medium→low→… 补一个（deepseek 无 medium ⇒ 落到 low）；
+          //   更糟的是任意一次写盘都会用它覆盖磁盘，把文件里的 effort **永久抹掉**。
+          //   ⚠️ `effortCleared` 仍然**不往内存里放**（它是运行时判断结果，落盘会让会话永久无档位）。
+          const effort = typeof route.effort === 'string' && route.effort.trim() ? route.effort.trim() : undefined;
+          this.overrides.set(key, {
+            provider: route.provider,
+            model: route.model,
+            ...(effort ? { effort } : {}),
+          });
         }
       }
       if (data.sessionIds && typeof data.sessionIds === 'object') {
@@ -437,15 +538,23 @@ export class PrefsStore {
   }
 
   /**
-   * 合并内存与磁盘：**内存覆盖同 key**，磁盘独有的（别的写者写的）保留，
-   * 墓碑里的 key 一律不写回（防止删除被复活）。
+   * 合并内存与磁盘：**内存覆盖同 key**，磁盘独有的（别的写者写的）保留。
+   *
+   * 墓碑只在「磁盘值仍是本进程删掉的那一份」时才压住 —— 别的写者之后写了新值，
+   * 那是新意图，必须保留（CodeRabbit 2026-12-03 · Major：拿裸 key 当墓碑会把
+   * 淘汰后重建的映射一起吞掉，会话重启就恢复不了）。
    */
   private mergeDisk(disk: PrefsFile | null): PrefsFile {
-    const pick = <T>(mem: Map<string, T>, diskMap: Record<string, T> | undefined, tomb: Set<string>): Record<string, T> => {
+    const pick = <T>(mem: Map<string, T>, diskMap: Record<string, T> | undefined, tomb: Map<string, string>): Record<string, T> => {
       const out: Record<string, T> = Object.fromEntries(mem.entries());
       if (diskMap && typeof diskMap === 'object') {
         for (const [key, value] of Object.entries(diskMap)) {
-          if (key in out || tomb.has(key)) continue;
+          if (key in out) continue;
+          const dead = tomb.get(key);
+          if (dead !== undefined) {
+            if (PrefsStore.fpOf(value) === dead) continue;   // 还是删掉的那份 → 压住
+            tomb.delete(key);                                // 被别人改过 → 保留新值
+          }
           out[key] = value;
         }
       }
@@ -454,11 +563,60 @@ export class PrefsStore {
     const cfg = pick(this.sessionCfg, disk?.sessionCfg, this.deleted.sessionCfg);
     const pre = pick(this.sessionPresets, disk?.sessionPresets, this.deleted.sessionPresets);
     return {
-      overrides: pick(this.overrides, disk?.overrides, this.deleted.overrides),
+      overrides: this.mergeOverrides(disk?.overrides),
       sessionIds: pick(this.sessionIds, disk?.sessionIds, this.deleted.sessionIds),
       ...(Object.keys(cfg).length > 0 ? { sessionCfg: cfg } : {}),
       ...(Object.keys(pre).length > 0 ? { sessionPresets: pre } : {}),
     };
+  }
+
+  /**
+   * `overrides` 的写前合并（issue #120）。
+   *
+   * 和别的表不同，这里要做**字段级**合并：一条 override 是
+   * `{ provider, model, effort? }`，而"内存里没有 `effort`"有两种完全不同的含义 ——
+   *
+   *   · 本进程**写过** ⇒ 用户/清洗明确不要档位，写盘就不能带（否则清空会被磁盘旧值复活）；
+   *   · 本进程**没写过** ⇒ 内存来自 `load()`，缺字段可能只是"老读/别的写者刚补上"，
+   *     这时若无条件用整条内存覆盖磁盘，**磁盘上的 `effort` 就被抹掉**（这正是本 issue 的第二半）。
+   *
+   * 所以：磁盘独有的 key 整条保留；同 key 时 provider/model 以内存为准，
+   * 而 `effort` 只在"本进程没写过"且内存缺它时才从磁盘补回来。
+   */
+  private mergeOverrides(diskMap: Record<string, ModelRoute> | undefined): Record<string, ModelRoute> {
+    const out: Record<string, ModelRoute> = {};
+    if (diskMap && typeof diskMap === 'object') {
+      for (const [key, value] of Object.entries(diskMap)) {
+        if (this.overrides.has(key)) continue;
+        const dead = this.deleted.overrides.get(key);
+        if (dead !== undefined) {
+          if (PrefsStore.fpOfRoute(value) === dead) continue;   // 仍是本进程删掉的那份
+          this.deleted.overrides.delete(key);              // 别的写者重建过 → 保留
+        }
+        out[key] = value;
+      }
+    }
+    for (const [key, mem] of this.overrides) {
+      const dead = this.deleted.overrides.get(key);
+      if (dead !== undefined) this.deleted.overrides.delete(key);   // 内存里又有了 ⇒ 墓碑作废
+      const old = diskMap?.[key];
+      // ⚠️ 从磁盘补 `effort` 时也要**去掉空白**（CodeRabbit 2026-12-03 · Minor）：
+      //   磁盘上写着 `"   "` 时 `load()` 会按"没档位"处理，但这里的真值判断会让它
+      //   下一次写盘又复活；统一 trim 后为空就当没写，同时写入规范化后的值。
+      const diskEffort = old && typeof old === 'object' && typeof old.effort === 'string'
+        ? old.effort.trim()
+        : '';
+      // 内存条目自己也规范化一次：`setOverride` 收到 `'   '` 时不该原样写进文件。
+      const rawEffort = typeof mem.effort === 'string' ? mem.effort : '';
+      const memEffort = rawEffort.trim();
+      const base = memEffort === rawEffort ? mem : { ...mem, effort: memEffort || undefined };
+      if (!this.writtenOverrides.has(key) && !base.effort && diskEffort) {
+        out[key] = { ...base, effort: diskEffort };
+      } else {
+        out[key] = base;
+      }
+    }
+    return out;
   }
 
   private write(): void {

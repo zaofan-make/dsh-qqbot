@@ -21,10 +21,24 @@ export declare class PrefsStore {
     /** 可见告警回调（读写失败升级为 warn —— 映射丢失在旧版是"静默"的，完全无从排查） */
     private readonly onError?;
     /**
-     * 本进程**显式删除**的 key（四张表各一套）。
-     * 写前合并磁盘时会把这些 key 压住，防止「删除被并发写复活」。
+     * 本进程**删除过**的 key（四张表各一套）：key → **被删那一刻的值的指纹**。
+     *
+     * 写前合并磁盘时用它压住"删除被并发写复活"。⚠️ 必须带指纹，不能用裸 `Set`：
+     * 淘汰（超 300 项）之后**别的写者可能又写了一条同 key 的新值** —— 拿裸 key 压，
+     * 会把那条新值一起吞掉（会话映射消失、重启后恢复不了）。
+     * 现在的规则：**只有磁盘值仍等于本进程删掉的那一份**才抑制；被别人改过 ⇒ 那是新意图，保留。
      */
     private readonly deleted;
+    /**
+     * 本进程**显式写过**的 override key（issue #120）。
+     *
+     * 用途只有一个：写前合并时决定「内存条目缺 `effort`」该当成什么。
+     *   · **写过**（在集合里）⇒ 内存就是用户意图，缺 `effort` 表示"不要档位"，
+     *     写盘时必须**不要**从磁盘把它补回来（否则用户显式清空会被旧值复活）；
+     *   · **没写过**（只来自 `load()` / 磁盘）⇒ 内存可能只是"老读缺字段"，
+     *     允许从磁盘同 key 补回 `effort`（跨进程写到一半、手工改文件等）。
+     */
+    private readonly writtenOverrides;
     /** 损坏文件只备份一次（避免每次写入都产出新备份） */
     private corruptedBackedUp;
     /**
@@ -39,6 +53,24 @@ export declare class PrefsStore {
     private migrateLegacy;
     /** 每个 Map 的条目上限 —— 只增不减会让文件无限膨胀（2026-09-24 主人反馈"越写越长"）。 */
     private static readonly MAX_ENTRIES;
+    /**
+     * 值指纹（墓碑比对用）：**稳定序列化**，对象按 key 排序，标量带类型前缀
+     * （避免 `"1"` 和 `1` 撞车、避免字段顺序不同导致同一个值指纹不同）。
+     *
+     * ⚠️ **值为 `undefined` 的属性必须省略**（CodeRabbit 2026-12-03）：
+     *   `load()` 会补出 `{cwd:'/x', preset:undefined}`，而磁盘上那条只有 `{cwd:'/x'}`。
+     *   指纹若把 `preset=null` 也序列化进去，墓碑（内存值）永远对不上磁盘值 ⇒
+     *   删除会被误判成"别人重建"，清除结果不落盘。按 JSON 的规则省略 undefined 就同形了。
+     */
+    private static fpOf;
+    /**
+     * `overrides` 条目的指纹：`effort` 先按 `load()` 的规则规范化（**trim，空 ⇒ 无档位**），
+     * 再走通用指纹（CodeRabbit 2026-12-03）。
+     *
+     * 否则磁盘上的 `effort:"   "` 与内存（`load()` 已去掉）指纹不同 ⇒ `clearOverride`
+     * 的墓碑对不上，条目会在重启后复活。
+     */
+    private static fpOfRoute;
     /**
      * 清理**孤儿 override**（2026-09-24 主人反馈"还是越写越多"）。
      *
@@ -132,10 +164,27 @@ export declare class PrefsStore {
     /** 损坏文件只备份一次；失败不阻断写入 */
     private backupCorrupted;
     /**
-     * 合并内存与磁盘：**内存覆盖同 key**，磁盘独有的（别的写者写的）保留，
-     * 墓碑里的 key 一律不写回（防止删除被复活）。
+     * 合并内存与磁盘：**内存覆盖同 key**，磁盘独有的（别的写者写的）保留。
+     *
+     * 墓碑只在「磁盘值仍是本进程删掉的那一份」时才压住 —— 别的写者之后写了新值，
+     * 那是新意图，必须保留（CodeRabbit 2026-12-03 · Major：拿裸 key 当墓碑会把
+     * 淘汰后重建的映射一起吞掉，会话重启就恢复不了）。
      */
     private mergeDisk;
+    /**
+     * `overrides` 的写前合并（issue #120）。
+     *
+     * 和别的表不同，这里要做**字段级**合并：一条 override 是
+     * `{ provider, model, effort? }`，而"内存里没有 `effort`"有两种完全不同的含义 ——
+     *
+     *   · 本进程**写过** ⇒ 用户/清洗明确不要档位，写盘就不能带（否则清空会被磁盘旧值复活）；
+     *   · 本进程**没写过** ⇒ 内存来自 `load()`，缺字段可能只是"老读/别的写者刚补上"，
+     *     这时若无条件用整条内存覆盖磁盘，**磁盘上的 `effort` 就被抹掉**（这正是本 issue 的第二半）。
+     *
+     * 所以：磁盘独有的 key 整条保留；同 key 时 provider/model 以内存为准，
+     * 而 `effort` 只在"本进程没写过"且内存缺它时才从磁盘补回来。
+     */
+    private mergeOverrides;
     private write;
 }
 export {};
