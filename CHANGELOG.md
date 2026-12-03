@@ -1,3 +1,67 @@
+## 1.13.47 (2026-12-03)
+
+### 一句话：重启后「思考强度」不再掉回最低档（issue #120），顺手修掉「删了又被磁盘复活」的三处
+
+---
+
+### ① 思考档位（`effort`）不跨重启 —— `PrefsStore` 两处断点（#120）
+
+现象：QQ 里用 `/bot-model` 或宿主界面把档位设成 `high`，会话内确实生效；
+重启宿主后回到 `low`，而且手工把 `effort` 补回 `model-prefs.json` 也保不住。
+
+根因（两处，都在 `src/model/prefs-store.ts`）：
+
+- **读**：`load()` 只把 `provider` / `model` 放进内存条目，`effort` 被丢掉 ⇒ 重启后该条等于"缺档"，
+  `withEffort()` 按 `medium → low → high → max` 挑一个（deepseek 系没有 `medium` ⇒ 落到 `low`）；
+- **写**：`write()` 前的 `mergeDisk()` 用内存整条覆盖磁盘同 key ⇒ 进程内任意一次写盘
+  （记录别的会话 id 也算）都会把文件里的 `effort` **永久抹掉**。
+
+修法：
+
+- `load()` 保留 `effort`（**只认非空字符串**；`null` / 数字 / 空白一律当没写，不写脏值）；
+  `effortCleared` 照旧**不落盘、也不从磁盘恢复**（它是"宿主此刻不认这个档位"的运行时判断，
+  存下来会让会话永久无档位）；
+- `mergeDisk()` 拆出 `mergeOverrides()` 做**字段级**合并：磁盘独有的 key 整条保留；
+  同 key 时 `provider` / `model` 以内存为准，`effort` 只在「本进程没写过这条」且内存缺它时
+  从磁盘补回 —— 这样"手工改文件"与"另一个进程刚写的档位"不会被下一次写盘直接抹掉；
+  而本进程**显式清空**档位时（`setOverride` 传了无 `effort` 的 route）不会被磁盘旧值复活。
+
+### ② 顺带修：孤儿 override / 超限淘汰「删了又被磁盘补回来」
+
+`pruneOrphanOverrides()` 与 `MAX_ENTRIES` 淘汰原来只 `map.delete()`，不立墓碑；
+而 `mergeDisk()` 会把「磁盘上有、内存里没有」当成"别的写者写的"整条补回来 ⇒
+**自 2026-10-31 引入写前合并以来，这两条清理一直是空转**（文件只增不减）。
+现在删除同时写进 `deleted.*` 墓碑（与显式删除同一机制），清理时打一行 debug 日志
+（`prefs 清理孤儿 override N 条…`），避免"重启后设置没了"被误判成写盘失败。
+
+> issue #120 第 4 点问的「孤儿 override 整条删除是不是预期」：**是预期的**。
+> 判定条件是 `sessionIds` 里该 key 的最新 sid 与 override key 里的 sid 不一致
+> （`/new`、配置指纹变更、重启后重建会话都会产生新 sid）；没有最新记录时**不删**，避免误删兼容路径。
+> 本次只补了日志，没有改判定。
+
+### 验证
+
+- 新增 `src/model/prefs-store-effort.test.ts`（11 条）：重启保档 / 无关写盘不抹 / 磁盘独有条目保留 /
+  未写过的条目从磁盘补档 / 显式清空不复活 / 非法 `effort` 不写脏值 / `effortCleared` 不恢复 /
+  孤儿清理仍生效且无记录时不误删。
+- 复现脚本（临时，不入库）：**改前** `effort` 重启后为 `undefined`、一次写盘后被抹；
+  **改后** 重启读回 `high`、写盘后文件仍是 `high`。
+- ⚠️ **存量**：已经被抹掉的档位不会自己回来（文件里已经没有那个字段）—— 升级后重新设一次即可，
+  之后就能跨重启。
+
+---
+
+### ③ 另外并入：多实例「数据根」串台（2026-12-03 主人实测）
+
+`session-manager.resolveDataRootSmart()` 原来读 `describeStorePath()`（`contextless-store` 的
+**模块级单例**），同进程多实例时拿到**最后一个初始化实例**的根 ⇒ 没配 `dataRoot` 的实例
+（`im-qqbot-3` / 测试客户端）扫到了别人的 `.qqbot-extensions/tools`，
+把 30+ 个扩展工具全量注册进自己的会话。
+改为 `dataRootOf(this.config)`（纯函数，只看本实例 config），与 bootstrap / sticker / 定时器同口径；
+诊断日志里的 store 路径也改成本实例口径（原来打印的是别人的根，把排查引偏）。
+
+---
+
 ## 1.13.46 (2026-12-02)
 
 ### 一句话：给「插件数据根」加一道锁 —— AI 能读，不能写

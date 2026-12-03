@@ -60,6 +60,16 @@ export class PrefsStore {
         sessionCfg: new Set(),
         sessionPresets: new Set(),
     };
+    /**
+     * 本进程**显式写过**的 override key（issue #120）。
+     *
+     * 用途只有一个：写前合并时决定「内存条目缺 `effort`」该当成什么。
+     *   · **写过**（在集合里）⇒ 内存就是用户意图，缺 `effort` 表示"不要档位"，
+     *     写盘时必须**不要**从磁盘把它补回来（否则用户显式清空会被旧值复活）；
+     *   · **没写过**（只来自 `load()` / 磁盘）⇒ 内存可能只是"老读缺字段"，
+     *     允许从磁盘同 key 补回 `effort`（跨进程写到一半、手工改文件等）。
+     */
+    writtenOverrides = new Set();
     /** 损坏文件只备份一次（避免每次写入都产出新备份） */
     corruptedBackedUp = false;
     /**
@@ -111,6 +121,8 @@ export class PrefsStore {
      * 老式 peer 级 key（不含 `@sessionId`）保持不动，避免误删兼容路径。
      */
     pruneOrphanOverrides() {
+        let removed = 0;
+        const removedKeys = [];
         for (const key of [...this.overrides.keys()]) {
             const at = key.lastIndexOf('@');
             if (at < 0)
@@ -118,21 +130,45 @@ export class PrefsStore {
             const sessionKey = key.slice(0, at);
             const sid = key.slice(at + 1);
             const latest = this.sessionIds.get(sessionKey);
-            if (latest && latest !== sid)
+            if (latest && latest !== sid) {
                 this.overrides.delete(key);
+                // ⚠️ **必须立墓碑**（2026-12-03 实测发现）：`write()` 前的 `mergeDisk()` 会把
+                //    「磁盘上有、内存里没有」的条目当成"别的写者写的"整条补回来 —— 只从内存删、
+                //    不立墓碑 ⇒ 这条刚被 prune 掉的 override **立刻被磁盘复活**（写盘等于没删）。
+                //    实测：issue #120 期间写的单测一开始就是这么红的（孤儿清理自 2026-10-31 引入
+                //    写前合并以来一直失效，文件只增不减）。
+                this.deleted.overrides.add(key);
+                this.writtenOverrides.delete(key);
+                removed += 1;
+                removedKeys.push(key);
+            }
+        }
+        // 可观测：这条删除是**刻意**的（旧会话的偏好不再可达），但用户会看到"设置没了" ——
+        // 留一行便于排查，别让人以为是写盘失败。
+        if (removed > 0) {
+            this.debugLog?.(`prefs 清理孤儿 override ${removed} 条（sessionId 已被新会话替换）: ${removedKeys.slice(0, 5).join(', ')}${removed > 5 ? ' …' : ''}`);
         }
     }
     /** 超出上限时按插入顺序淘汰最旧（Map 保序；用过的键重新 set 会排到末尾，近似 LRU） */
     prune() {
         this.pruneOrphanOverrides();
-        for (const m of [this.overrides, this.sessionIds, this.sessionCfg, this.sessionPresets]) {
+        // ⚠️ 淘汰同样要立墓碑：否则 mergeDisk 会把刚淘汰的条目从磁盘补回来 ⇒
+        //    MAX_ENTRIES 形同虚设、文件继续膨胀（与孤儿清理同一个坑，2026-12-03 实测）。
+        const evict = (m, tomb) => {
             while (m.size > PrefsStore.MAX_ENTRIES) {
                 const oldest = m.keys().next().value;
                 if (oldest === undefined)
                     break;
                 m.delete(oldest);
+                tomb.add(oldest);
+                if (m === this.overrides)
+                    this.writtenOverrides.delete(oldest);
             }
-        }
+        };
+        evict(this.overrides, this.deleted.overrides);
+        evict(this.sessionIds, this.deleted.sessionIds);
+        evict(this.sessionCfg, this.deleted.sessionCfg);
+        evict(this.sessionPresets, this.deleted.sessionPresets);
     }
     // ── Override 操作 ──
     getOverride(sessionKey) {
@@ -141,10 +177,12 @@ export class PrefsStore {
     setOverride(sessionKey, route) {
         this.overrides.set(sessionKey, route);
         this.deleted.overrides.delete(sessionKey);
+        this.writtenOverrides.add(sessionKey);
         this.write();
     }
     clearOverride(sessionKey) {
         const deleted = this.overrides.delete(sessionKey);
+        this.writtenOverrides.delete(sessionKey);
         if (deleted) {
             this.deleted.overrides.add(sessionKey);
             this.write();
@@ -338,9 +376,21 @@ export class PrefsStore {
             const data = JSON.parse(content);
             if (data.overrides && typeof data.overrides === 'object') {
                 for (const [key, route] of Object.entries(data.overrides)) {
-                    if (route.provider && route.model) {
-                        this.overrides.set(key, { provider: route.provider, model: route.model });
-                    }
+                    if (!route || typeof route !== 'object')
+                        continue;
+                    if (!route.provider || !route.model)
+                        continue;
+                    // ★★ issue #120：**必须保留 effort**。原来这里只放 provider/model ——
+                    //   重启后内存条目没有档位 ⇒ `getEffectiveRoute` 把这条当"缺档"，
+                    //   `withEffort` 按 medium→low→… 补一个（deepseek 无 medium ⇒ 落到 low）；
+                    //   更糟的是任意一次写盘都会用它覆盖磁盘，把文件里的 effort **永久抹掉**。
+                    //   ⚠️ `effortCleared` 仍然**不往内存里放**（它是运行时判断结果，落盘会让会话永久无档位）。
+                    const effort = typeof route.effort === 'string' && route.effort.trim() ? route.effort.trim() : undefined;
+                    this.overrides.set(key, {
+                        provider: route.provider,
+                        model: route.model,
+                        ...(effort ? { effort } : {}),
+                    });
                 }
             }
             if (data.sessionIds && typeof data.sessionIds === 'object') {
@@ -443,11 +493,47 @@ export class PrefsStore {
         const cfg = pick(this.sessionCfg, disk?.sessionCfg, this.deleted.sessionCfg);
         const pre = pick(this.sessionPresets, disk?.sessionPresets, this.deleted.sessionPresets);
         return {
-            overrides: pick(this.overrides, disk?.overrides, this.deleted.overrides),
+            overrides: this.mergeOverrides(disk?.overrides),
             sessionIds: pick(this.sessionIds, disk?.sessionIds, this.deleted.sessionIds),
             ...(Object.keys(cfg).length > 0 ? { sessionCfg: cfg } : {}),
             ...(Object.keys(pre).length > 0 ? { sessionPresets: pre } : {}),
         };
+    }
+    /**
+     * `overrides` 的写前合并（issue #120）。
+     *
+     * 和别的表不同，这里要做**字段级**合并：一条 override 是
+     * `{ provider, model, effort? }`，而"内存里没有 `effort`"有两种完全不同的含义 ——
+     *
+     *   · 本进程**写过** ⇒ 用户/清洗明确不要档位，写盘就不能带（否则清空会被磁盘旧值复活）；
+     *   · 本进程**没写过** ⇒ 内存来自 `load()`，缺字段可能只是"老读/别的写者刚补上"，
+     *     这时若无条件用整条内存覆盖磁盘，**磁盘上的 `effort` 就被抹掉**（这正是本 issue 的第二半）。
+     *
+     * 所以：磁盘独有的 key 整条保留；同 key 时 provider/model 以内存为准，
+     * 而 `effort` 只在"本进程没写过"且内存缺它时才从磁盘补回来。
+     */
+    mergeOverrides(diskMap) {
+        const out = {};
+        if (diskMap && typeof diskMap === 'object') {
+            for (const [key, value] of Object.entries(diskMap)) {
+                if (this.overrides.has(key) || this.deleted.overrides.has(key))
+                    continue;
+                out[key] = value;
+            }
+        }
+        for (const [key, mem] of this.overrides) {
+            if (this.deleted.overrides.has(key))
+                continue;
+            const old = diskMap?.[key];
+            if (!this.writtenOverrides.has(key) && old && typeof old === 'object' && !mem.effort
+                && typeof old.effort === 'string' && old.effort) {
+                out[key] = { ...mem, effort: old.effort };
+            }
+            else {
+                out[key] = mem;
+            }
+        }
+        return out;
     }
     write() {
         try {

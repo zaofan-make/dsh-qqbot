@@ -25,6 +25,16 @@ export declare class PrefsStore {
      * 写前合并磁盘时会把这些 key 压住，防止「删除被并发写复活」。
      */
     private readonly deleted;
+    /**
+     * 本进程**显式写过**的 override key（issue #120）。
+     *
+     * 用途只有一个：写前合并时决定「内存条目缺 `effort`」该当成什么。
+     *   · **写过**（在集合里）⇒ 内存就是用户意图，缺 `effort` 表示"不要档位"，
+     *     写盘时必须**不要**从磁盘把它补回来（否则用户显式清空会被旧值复活）；
+     *   · **没写过**（只来自 `load()` / 磁盘）⇒ 内存可能只是"老读缺字段"，
+     *     允许从磁盘同 key 补回 `effort`（跨进程写到一半、手工改文件等）。
+     */
+    private readonly writtenOverrides;
     /** 损坏文件只备份一次（避免每次写入都产出新备份） */
     private corruptedBackedUp;
     /**
@@ -136,6 +146,20 @@ export declare class PrefsStore {
      * 墓碑里的 key 一律不写回（防止删除被复活）。
      */
     private mergeDisk;
+    /**
+     * `overrides` 的写前合并（issue #120）。
+     *
+     * 和别的表不同，这里要做**字段级**合并：一条 override 是
+     * `{ provider, model, effort? }`，而"内存里没有 `effort`"有两种完全不同的含义 ——
+     *
+     *   · 本进程**写过** ⇒ 用户/清洗明确不要档位，写盘就不能带（否则清空会被磁盘旧值复活）；
+     *   · 本进程**没写过** ⇒ 内存来自 `load()`，缺字段可能只是"老读/别的写者刚补上"，
+     *     这时若无条件用整条内存覆盖磁盘，**磁盘上的 `effort` 就被抹掉**（这正是本 issue 的第二半）。
+     *
+     * 所以：磁盘独有的 key 整条保留；同 key 时 provider/model 以内存为准，
+     * 而 `effort` 只在"本进程没写过"且内存缺它时才从磁盘补回来。
+     */
+    private mergeOverrides;
     private write;
 }
 export {};
