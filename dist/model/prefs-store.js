@@ -51,14 +51,18 @@ export class PrefsStore {
     /** 可见告警回调（读写失败升级为 warn —— 映射丢失在旧版是"静默"的，完全无从排查） */
     onError;
     /**
-     * 本进程**显式删除**的 key（四张表各一套）。
-     * 写前合并磁盘时会把这些 key 压住，防止「删除被并发写复活」。
+     * 本进程**删除过**的 key（四张表各一套）：key → **被删那一刻的值的指纹**。
+     *
+     * 写前合并磁盘时用它压住"删除被并发写复活"。⚠️ 必须带指纹，不能用裸 `Set`：
+     * 淘汰（超 300 项）之后**别的写者可能又写了一条同 key 的新值** —— 拿裸 key 压，
+     * 会把那条新值一起吞掉（会话映射消失、重启后恢复不了）。
+     * 现在的规则：**只有磁盘值仍等于本进程删掉的那一份**才抑制；被别人改过 ⇒ 那是新意图，保留。
      */
     deleted = {
-        overrides: new Set(),
-        sessionIds: new Set(),
-        sessionCfg: new Set(),
-        sessionPresets: new Set(),
+        overrides: new Map(),
+        sessionIds: new Map(),
+        sessionCfg: new Map(),
+        sessionPresets: new Map(),
     };
     /**
      * 本进程**显式写过**的 override key（issue #120）。
@@ -111,6 +115,20 @@ export class PrefsStore {
     /** 每个 Map 的条目上限 —— 只增不减会让文件无限膨胀（2026-09-24 主人反馈"越写越长"）。 */
     static MAX_ENTRIES = 300;
     /**
+     * 值指纹（墓碑比对用）：**稳定序列化**，对象按 key 排序，标量带类型前缀
+     * （避免 `"1"` 和 `1` 撞车、避免字段顺序不同导致同一个值指纹不同）。
+     */
+    static fpOf(value) {
+        if (value === null || value === undefined)
+            return 'null';
+        if (typeof value === 'string')
+            return `s:${value}`;
+        if (typeof value !== 'object')
+            return `p:${String(value)}`;
+        const o = value;
+        return `o:${Object.keys(o).sort().map((k) => `${k}=${PrefsStore.fpOf(o[k])}`).join('\u0001')}`;
+    }
+    /**
      * 清理**孤儿 override**（2026-09-24 主人反馈"还是越写越多"）。
      *
      * override 的 key 是 `sessionKey@sessionId`，而每次新建会话（/new、cwd/preset 变更、
@@ -131,13 +149,16 @@ export class PrefsStore {
             const sid = key.slice(at + 1);
             const latest = this.sessionIds.get(sessionKey);
             if (latest && latest !== sid) {
+                const removedRoute = this.overrides.get(key);
                 this.overrides.delete(key);
                 // ⚠️ **必须立墓碑**（2026-12-03 实测发现）：`write()` 前的 `mergeDisk()` 会把
                 //    「磁盘上有、内存里没有」的条目当成"别的写者写的"整条补回来 —— 只从内存删、
                 //    不立墓碑 ⇒ 这条刚被 prune 掉的 override **立刻被磁盘复活**（写盘等于没删）。
                 //    实测：issue #120 期间写的单测一开始就是这么红的（孤儿清理自 2026-10-31 引入
                 //    写前合并以来一直失效，文件只增不减）。
-                this.deleted.overrides.add(key);
+                //    ⚠️ 墓碑带**被删值的指纹**：别的写者之后往同一个 key 写了新值，那是新意图，
+                //    不能被这条墓碑连坐删掉（CodeRabbit 2026-12-03 · Major）。
+                this.deleted.overrides.set(key, PrefsStore.fpOf(removedRoute));
                 this.writtenOverrides.delete(key);
                 removed += 1;
                 removedKeys.push(key);
@@ -154,13 +175,16 @@ export class PrefsStore {
         this.pruneOrphanOverrides();
         // ⚠️ 淘汰同样要立墓碑：否则 mergeDisk 会把刚淘汰的条目从磁盘补回来 ⇒
         //    MAX_ENTRIES 形同虚设、文件继续膨胀（与孤儿清理同一个坑，2026-12-03 实测）。
+        //    ⚠️ 墓碑记**被淘汰值的指纹**：别的写者随后往同一 key 写了新值时要保留，
+        //    不能因为"这个 key 被淘汰过"就把人家的新映射一起吞掉（CodeRabbit 2026-12-03 · Major）。
         const evict = (m, tomb) => {
             while (m.size > PrefsStore.MAX_ENTRIES) {
                 const oldest = m.keys().next().value;
                 if (oldest === undefined)
                     break;
+                const val = m.get(oldest);
                 m.delete(oldest);
-                tomb.add(oldest);
+                tomb.set(oldest, PrefsStore.fpOf(val));
                 if (m === this.overrides)
                     this.writtenOverrides.delete(oldest);
             }
@@ -181,10 +205,11 @@ export class PrefsStore {
         this.write();
     }
     clearOverride(sessionKey) {
+        const old = this.overrides.get(sessionKey);
         const deleted = this.overrides.delete(sessionKey);
         this.writtenOverrides.delete(sessionKey);
         if (deleted) {
-            this.deleted.overrides.add(sessionKey);
+            this.deleted.overrides.set(sessionKey, PrefsStore.fpOf(old));
             this.write();
         }
         return deleted;
@@ -325,9 +350,10 @@ export class PrefsStore {
         this.write();
     }
     clearSessionId(sessionKey) {
+        const old = this.sessionIds.get(sessionKey);
         const deleted = this.sessionIds.delete(sessionKey);
         if (deleted) {
-            this.deleted.sessionIds.add(sessionKey);
+            this.deleted.sessionIds.set(sessionKey, PrefsStore.fpOf(old));
             this.write();
         }
         return deleted;
@@ -343,9 +369,10 @@ export class PrefsStore {
     }
     /** 清 sessionId 时连带清指纹(重置会话 = 抛弃旧配置记录) */
     clearSessionCfg(sessionKey) {
+        const old = this.sessionCfg.get(sessionKey);
         const deleted = this.sessionCfg.delete(sessionKey);
         if (deleted) {
-            this.deleted.sessionCfg.add(sessionKey);
+            this.deleted.sessionCfg.set(sessionKey, PrefsStore.fpOf(old));
             this.write();
         }
         return deleted;
@@ -360,9 +387,10 @@ export class PrefsStore {
         this.write();
     }
     clearSessionPreset(sessionKey) {
+        const old = this.sessionPresets.get(sessionKey);
         const deleted = this.sessionPresets.delete(sessionKey);
         if (deleted) {
-            this.deleted.sessionPresets.add(sessionKey);
+            this.deleted.sessionPresets.set(sessionKey, PrefsStore.fpOf(old));
             this.write();
         }
         return deleted;
@@ -475,16 +503,25 @@ export class PrefsStore {
         }
     }
     /**
-     * 合并内存与磁盘：**内存覆盖同 key**，磁盘独有的（别的写者写的）保留，
-     * 墓碑里的 key 一律不写回（防止删除被复活）。
+     * 合并内存与磁盘：**内存覆盖同 key**，磁盘独有的（别的写者写的）保留。
+     *
+     * 墓碑只在「磁盘值仍是本进程删掉的那一份」时才压住 —— 别的写者之后写了新值，
+     * 那是新意图，必须保留（CodeRabbit 2026-12-03 · Major：拿裸 key 当墓碑会把
+     * 淘汰后重建的映射一起吞掉，会话重启就恢复不了）。
      */
     mergeDisk(disk) {
         const pick = (mem, diskMap, tomb) => {
             const out = Object.fromEntries(mem.entries());
             if (diskMap && typeof diskMap === 'object') {
                 for (const [key, value] of Object.entries(diskMap)) {
-                    if (key in out || tomb.has(key))
+                    if (key in out)
                         continue;
+                    const dead = tomb.get(key);
+                    if (dead !== undefined) {
+                        if (PrefsStore.fpOf(value) === dead)
+                            continue; // 还是删掉的那份 → 压住
+                        tomb.delete(key); // 被别人改过 → 保留新值
+                    }
                     out[key] = value;
                 }
             }
@@ -516,18 +553,30 @@ export class PrefsStore {
         const out = {};
         if (diskMap && typeof diskMap === 'object') {
             for (const [key, value] of Object.entries(diskMap)) {
-                if (this.overrides.has(key) || this.deleted.overrides.has(key))
+                if (this.overrides.has(key))
                     continue;
+                const dead = this.deleted.overrides.get(key);
+                if (dead !== undefined) {
+                    if (PrefsStore.fpOf(value) === dead)
+                        continue; // 仍是本进程删掉的那份
+                    this.deleted.overrides.delete(key); // 别的写者重建过 → 保留
+                }
                 out[key] = value;
             }
         }
         for (const [key, mem] of this.overrides) {
-            if (this.deleted.overrides.has(key))
-                continue;
+            const dead = this.deleted.overrides.get(key);
+            if (dead !== undefined)
+                this.deleted.overrides.delete(key); // 内存里又有了 ⇒ 墓碑作废
             const old = diskMap?.[key];
-            if (!this.writtenOverrides.has(key) && old && typeof old === 'object' && !mem.effort
-                && typeof old.effort === 'string' && old.effort) {
-                out[key] = { ...mem, effort: old.effort };
+            // ⚠️ 从磁盘补 `effort` 时也要**去掉空白**（CodeRabbit 2026-12-03 · Minor）：
+            //   磁盘上写着 `"   "` 时 `load()` 会按"没档位"处理，但这里的真值判断会让它
+            //   下一次写盘又复活；统一 trim 后为空就当没写，同时写入规范化后的值。
+            const diskEffort = old && typeof old === 'object' && typeof old.effort === 'string'
+                ? old.effort.trim()
+                : '';
+            if (!this.writtenOverrides.has(key) && !mem.effort && diskEffort) {
+                out[key] = { ...mem, effort: diskEffort };
             }
             else {
                 out[key] = mem;

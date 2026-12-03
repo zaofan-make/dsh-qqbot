@@ -79,11 +79,15 @@ describe('mergeDisk — 一次无关写盘不能抹掉 effort（断点②）', (
   });
 
   it('磁盘独有的条目（别的写者）整条保留，包含 effort', () => {
-    // ⚠️ sessionIds 留空：否则 `@other` 会被孤儿清理判定成"旧 sid"（那是另一条用例）。
-    const store = freshStoreWith({
-      [`${PEER}@other`]: { provider: 'p2', model: 'm2', effort: 'max' },
-    }, {});
-    store.setSessionId('qqbot:app1:group:g2', 'sid2');
+    // ⚠️ 必须先构造 store、**再**往文件里加条目（CodeRabbit 2026-12-03 · Nitpick）：
+    //    构造前就写进文件的话，`load()` 会把它放进内存，走的不是 mergeOverrides 的
+    //    "磁盘独有"分支 —— 删掉那个分支测试照样绿。
+    const store = freshStoreWith({}, {});
+    const cur = JSON.parse(readFileSync(file, 'utf8')) as { overrides?: Record<string, unknown> };
+    cur.overrides = { [`${PEER}@other`]: { provider: 'p2', model: 'm2', effort: 'max' } };
+    writeFileSync(file, JSON.stringify(cur, null, 2), 'utf8');
+
+    store.setSessionId('qqbot:app1:group:g2', 'sid2');   // 触发一次无关写盘
     expect(readFile().overrides[`${PEER}@other`]).toEqual({ provider: 'p2', model: 'm2', effort: 'max' });
   });
 
@@ -106,6 +110,19 @@ describe('mergeDisk — 一次无关写盘不能抹掉 effort（断点②）', (
     store.setOverride(KEY, { provider: 'p', model: 'm', effort: 'max' });
     expect(readFile().overrides[KEY]).toEqual({ provider: 'p', model: 'm', effort: 'max' });
   });
+
+  it('磁盘里的 effort 是空白 ⇒ 写盘不会把它复活；同文件里合法的 high 照旧', () => {
+    // CodeRabbit 2026-12-03 · Minor：`load()` 会去掉空白值，但"从磁盘补 effort"
+    // 那条分支的原实现用真值判断 ⇒ `'   '` 会被原样写回文件。
+    const store = freshStoreWith({
+      [KEY]: { provider: 'p', model: 'm', effort: '   ' },
+      [`${PEER}@good`]: { provider: 'p', model: 'm', effort: 'high' },
+    }, {});
+    expect(store.getOverride(KEY)?.effort).toBeUndefined();       // load 已按无档位处理
+    store.setSessionId('qqbot:app1:group:g2', 'sid2');
+    expect(readFile().overrides[KEY]).toEqual({ provider: 'p', model: 'm' });
+    expect(readFile().overrides[`${PEER}@good`].effort).toBe('high');
+  });
 });
 
 describe('pruneOrphanOverrides — 孤儿清理行为不变（issue 第 4 点）', () => {
@@ -125,5 +142,40 @@ describe('pruneOrphanOverrides — 孤儿清理行为不变（issue 第 4 点）
     );
     store.setSessionId('qqbot:app1:group:g2', 'sid2');
     expect(readFile().overrides[KEY]).toEqual({ provider: 'p', model: 'm', effort: 'high' });
+  });
+});
+
+describe('墓碑指纹 — 只压「本进程删掉的那一份」（CodeRabbit 2026-12-03 · Major）', () => {
+  it('超限淘汰 k0 之后、别的写者重建 k0 ⇒ 本进程写盘不许吞掉新值', () => {
+    const store = freshStoreWith({}, {});
+    // 塞满 301 条 ⇒ 最旧的 k0 被淘汰（MAX_ENTRIES=300），墓碑记下 v0 的指纹
+    for (let i = 0; i < 301; i += 1) store.setSessionId(`k${i}`, `v${i}`);
+    expect(readFile().sessionIds.k0).toBeUndefined();
+
+    // 不重建时再来一次无关写盘 ⇒ 仍被压住（淘汰确实生效，不是文件自己长回去）
+    store.setSessionId('zzz', 'vvv');
+    expect(readFile().sessionIds.k0).toBeUndefined();
+
+    // 另一个写者随后把 k0 重建为新值
+    const cur = JSON.parse(readFileSync(file, 'utf8')) as { sessionIds: Record<string, string> };
+    cur.sessionIds.k0 = 'rebuilt';
+    writeFileSync(file, JSON.stringify(cur, null, 2), 'utf8');
+
+    // 本进程一次无关写盘 ⇒ 新值必须保留（拿裸 key 当墓碑就会在这里丢掉）
+    store.setSessionId('zzz2', 'vvv2');
+    expect(readFile().sessionIds.k0).toBe('rebuilt');
+  });
+
+  it('显式 clearSessionId 之后别的写者重建 ⇒ 同样保留新值', () => {
+    const store = freshStoreWith({}, { k1: 'v1' });
+    store.clearSessionId('k1');
+    expect(readFile().sessionIds.k1).toBeUndefined();
+
+    const cur = JSON.parse(readFileSync(file, 'utf8')) as { sessionIds: Record<string, string> };
+    cur.sessionIds.k1 = 'v2';
+    writeFileSync(file, JSON.stringify(cur, null, 2), 'utf8');
+
+    store.setSessionId('k9', 'v9');
+    expect(readFile().sessionIds.k1).toBe('v2');
   });
 });
