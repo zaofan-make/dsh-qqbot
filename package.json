@@ -63,7 +63,7 @@
     "docs/botplay-contract.md",
     "docs/host-services.md",
     "examples",
-    "client",
+    "client/qqbot-settings.js",
     "cordis.patch.yml",
     "settings-host.js",
     "README.md",
