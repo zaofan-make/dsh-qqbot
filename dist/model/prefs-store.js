@@ -117,16 +117,44 @@ export class PrefsStore {
     /**
      * 值指纹（墓碑比对用）：**稳定序列化**，对象按 key 排序，标量带类型前缀
      * （避免 `"1"` 和 `1` 撞车、避免字段顺序不同导致同一个值指纹不同）。
+     *
+     * ⚠️ **值为 `undefined` 的属性必须省略**（CodeRabbit 2026-12-03）：
+     *   `load()` 会补出 `{cwd:'/x', preset:undefined}`，而磁盘上那条只有 `{cwd:'/x'}`。
+     *   指纹若把 `preset=null` 也序列化进去，墓碑（内存值）永远对不上磁盘值 ⇒
+     *   删除会被误判成"别人重建"，清除结果不落盘。按 JSON 的规则省略 undefined 就同形了。
      */
     static fpOf(value) {
-        if (value === null || value === undefined)
+        if (value === null)
             return 'null';
+        if (value === undefined)
+            return 'undefined';
         if (typeof value === 'string')
             return `s:${value}`;
         if (typeof value !== 'object')
             return `p:${String(value)}`;
         const o = value;
-        return `o:${Object.keys(o).sort().map((k) => `${k}=${PrefsStore.fpOf(o[k])}`).join('\u0001')}`;
+        return `o:${Object.keys(o)
+            .filter((k) => o[k] !== undefined)
+            .sort()
+            .map((k) => `${k}=${PrefsStore.fpOf(o[k])}`)
+            .join('\u0001')}`;
+    }
+    /**
+     * `overrides` 条目的指纹：`effort` 先按 `load()` 的规则规范化（**trim，空 ⇒ 无档位**），
+     * 再走通用指纹（CodeRabbit 2026-12-03）。
+     *
+     * 否则磁盘上的 `effort:"   "` 与内存（`load()` 已去掉）指纹不同 ⇒ `clearOverride`
+     * 的墓碑对不上，条目会在重启后复活。
+     */
+    static fpOfRoute(route) {
+        if (!route || typeof route !== 'object')
+            return 'null';
+        const effort = typeof route.effort === 'string' ? route.effort.trim() : '';
+        return PrefsStore.fpOf({
+            provider: String(route.provider ?? ''),
+            model: String(route.model ?? ''),
+            ...(effort ? { effort } : {}),
+        });
     }
     /**
      * 清理**孤儿 override**（2026-09-24 主人反馈"还是越写越多"）。
@@ -158,7 +186,7 @@ export class PrefsStore {
                 //    写前合并以来一直失效，文件只增不减）。
                 //    ⚠️ 墓碑带**被删值的指纹**：别的写者之后往同一个 key 写了新值，那是新意图，
                 //    不能被这条墓碑连坐删掉（CodeRabbit 2026-12-03 · Major）。
-                this.deleted.overrides.set(key, PrefsStore.fpOf(removedRoute));
+                this.deleted.overrides.set(key, PrefsStore.fpOfRoute(removedRoute));
                 this.writtenOverrides.delete(key);
                 removed += 1;
                 removedKeys.push(key);
@@ -177,22 +205,22 @@ export class PrefsStore {
         //    MAX_ENTRIES 形同虚设、文件继续膨胀（与孤儿清理同一个坑，2026-12-03 实测）。
         //    ⚠️ 墓碑记**被淘汰值的指纹**：别的写者随后往同一 key 写了新值时要保留，
         //    不能因为"这个 key 被淘汰过"就把人家的新映射一起吞掉（CodeRabbit 2026-12-03 · Major）。
-        const evict = (m, tomb) => {
+        const evict = (m, tomb, fp) => {
             while (m.size > PrefsStore.MAX_ENTRIES) {
                 const oldest = m.keys().next().value;
                 if (oldest === undefined)
                     break;
                 const val = m.get(oldest);
                 m.delete(oldest);
-                tomb.set(oldest, PrefsStore.fpOf(val));
+                tomb.set(oldest, fp(val));
                 if (m === this.overrides)
                     this.writtenOverrides.delete(oldest);
             }
         };
-        evict(this.overrides, this.deleted.overrides);
-        evict(this.sessionIds, this.deleted.sessionIds);
-        evict(this.sessionCfg, this.deleted.sessionCfg);
-        evict(this.sessionPresets, this.deleted.sessionPresets);
+        evict(this.overrides, this.deleted.overrides, (v) => PrefsStore.fpOfRoute(v));
+        evict(this.sessionIds, this.deleted.sessionIds, (v) => PrefsStore.fpOf(v));
+        evict(this.sessionCfg, this.deleted.sessionCfg, (v) => PrefsStore.fpOf(v));
+        evict(this.sessionPresets, this.deleted.sessionPresets, (v) => PrefsStore.fpOf(v));
     }
     // ── Override 操作 ──
     getOverride(sessionKey) {
@@ -209,7 +237,7 @@ export class PrefsStore {
         const deleted = this.overrides.delete(sessionKey);
         this.writtenOverrides.delete(sessionKey);
         if (deleted) {
-            this.deleted.overrides.set(sessionKey, PrefsStore.fpOf(old));
+            this.deleted.overrides.set(sessionKey, PrefsStore.fpOfRoute(old));
             this.write();
         }
         return deleted;
@@ -557,7 +585,7 @@ export class PrefsStore {
                     continue;
                 const dead = this.deleted.overrides.get(key);
                 if (dead !== undefined) {
-                    if (PrefsStore.fpOf(value) === dead)
+                    if (PrefsStore.fpOfRoute(value) === dead)
                         continue; // 仍是本进程删掉的那份
                     this.deleted.overrides.delete(key); // 别的写者重建过 → 保留
                 }
@@ -575,11 +603,15 @@ export class PrefsStore {
             const diskEffort = old && typeof old === 'object' && typeof old.effort === 'string'
                 ? old.effort.trim()
                 : '';
-            if (!this.writtenOverrides.has(key) && !mem.effort && diskEffort) {
-                out[key] = { ...mem, effort: diskEffort };
+            // 内存条目自己也规范化一次：`setOverride` 收到 `'   '` 时不该原样写进文件。
+            const rawEffort = typeof mem.effort === 'string' ? mem.effort : '';
+            const memEffort = rawEffort.trim();
+            const base = memEffort === rawEffort ? mem : { ...mem, effort: memEffort || undefined };
+            if (!this.writtenOverrides.has(key) && !base.effort && diskEffort) {
+                out[key] = { ...base, effort: diskEffort };
             }
             else {
-                out[key] = mem;
+                out[key] = base;
             }
         }
         return out;

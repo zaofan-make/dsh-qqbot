@@ -56,8 +56,21 @@ export declare class PrefsStore {
     /**
      * 值指纹（墓碑比对用）：**稳定序列化**，对象按 key 排序，标量带类型前缀
      * （避免 `"1"` 和 `1` 撞车、避免字段顺序不同导致同一个值指纹不同）。
+     *
+     * ⚠️ **值为 `undefined` 的属性必须省略**（CodeRabbit 2026-12-03）：
+     *   `load()` 会补出 `{cwd:'/x', preset:undefined}`，而磁盘上那条只有 `{cwd:'/x'}`。
+     *   指纹若把 `preset=null` 也序列化进去，墓碑（内存值）永远对不上磁盘值 ⇒
+     *   删除会被误判成"别人重建"，清除结果不落盘。按 JSON 的规则省略 undefined 就同形了。
      */
     private static fpOf;
+    /**
+     * `overrides` 条目的指纹：`effort` 先按 `load()` 的规则规范化（**trim，空 ⇒ 无档位**），
+     * 再走通用指纹（CodeRabbit 2026-12-03）。
+     *
+     * 否则磁盘上的 `effort:"   "` 与内存（`load()` 已去掉）指纹不同 ⇒ `clearOverride`
+     * 的墓碑对不上，条目会在重启后复活。
+     */
+    private static fpOfRoute;
     /**
      * 清理**孤儿 override**（2026-09-24 主人反馈"还是越写越多"）。
      *

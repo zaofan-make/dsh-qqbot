@@ -24,10 +24,14 @@ const KEY = `${PEER}@sid1`;
 let dir = '';
 let file = '';
 
-function freshStoreWith(overrides: Record<string, unknown>, sessionIds: Record<string, string> = { [PEER]: 'sid1' }) {
+function freshStoreWith(
+  overrides: Record<string, unknown>,
+  sessionIds: Record<string, string> = { [PEER]: 'sid1' },
+  sessionCfg: Record<string, unknown> = {},
+) {
   dir = mkdtempSync(join(tmpdir(), 'qbprefs-'));
   file = join(dir, 'model-prefs.json');
-  writeFileSync(file, JSON.stringify({ overrides, sessionIds }, null, 2), 'utf8');
+  writeFileSync(file, JSON.stringify({ overrides, sessionIds, sessionCfg }, null, 2), 'utf8');
   return new PrefsStore(undefined, dir);
 }
 
@@ -147,13 +151,17 @@ describe('pruneOrphanOverrides — 孤儿清理行为不变（issue 第 4 点）
 
 describe('墓碑指纹 — 只压「本进程删掉的那一份」（CodeRabbit 2026-12-03 · Major）', () => {
   it('超限淘汰 k0 之后、别的写者重建 k0 ⇒ 本进程写盘不许吞掉新值', () => {
-    const store = freshStoreWith({}, {});
-    // 塞满 301 条 ⇒ 最旧的 k0 被淘汰（MAX_ENTRIES=300），墓碑记下 v0 的指纹
-    for (let i = 0; i < 301; i += 1) store.setSessionId(`k${i}`, `v${i}`);
+    // ⚠️ 一次性把 301 条写进文件、再构造 store（load 进内存），然后**一次**写盘触发淘汰。
+    //    不要逐条 setSessionId —— 那会写盘 301 次，全量并发跑时直接把 vitest 拖超时。
+    const sessionIds: Record<string, string> = {};
+    for (let i = 0; i < 301; i += 1) sessionIds[`k${i}`] = `v${i}`;
+    const store = freshStoreWith({}, sessionIds);
+
+    store.setSessionId('zzz', 'vvv');                 // 内存 302 条 ⇒ 淘汰最旧的 k0
     expect(readFile().sessionIds.k0).toBeUndefined();
 
     // 不重建时再来一次无关写盘 ⇒ 仍被压住（淘汰确实生效，不是文件自己长回去）
-    store.setSessionId('zzz', 'vvv');
+    store.setSessionId('zzz2', 'vvv2');
     expect(readFile().sessionIds.k0).toBeUndefined();
 
     // 另一个写者随后把 k0 重建为新值
@@ -162,7 +170,7 @@ describe('墓碑指纹 — 只压「本进程删掉的那一份」（CodeRabbit 
     writeFileSync(file, JSON.stringify(cur, null, 2), 'utf8');
 
     // 本进程一次无关写盘 ⇒ 新值必须保留（拿裸 key 当墓碑就会在这里丢掉）
-    store.setSessionId('zzz2', 'vvv2');
+    store.setSessionId('zzz3', 'vvv3');
     expect(readFile().sessionIds.k0).toBe('rebuilt');
   });
 
@@ -177,5 +185,29 @@ describe('墓碑指纹 — 只压「本进程删掉的那一份」（CodeRabbit 
 
     store.setSessionId('k9', 'v9');
     expect(readFile().sessionIds.k1).toBe('v2');
+  });
+
+  it('sessionCfg 的墓碑要和磁盘**同形**（undefined 字段不参与指纹）', () => {
+    // CodeRabbit 2026-12-03：磁盘是 `{cwd}`，`load()` 生成的是 `{cwd, preset:undefined}`。
+    // 指纹若把 undefined 也序列化，墓碑（含 preset）永远对不上磁盘（不含 preset）⇒
+    // 删除被当成"别人重建"，磁盘旧配置被保留下来，清除不生效。
+    const store = freshStoreWith({}, {}, { k: { cwd: '/x' } });
+    expect(store.getSessionCfg('k')).toEqual({ cwd: '/x', preset: undefined });
+    store.clearSessionCfg('k');
+    expect(readFile().sessionCfg?.k).toBeUndefined();
+  });
+
+  it('磁盘 effort 是空白时，clearOverride 的删除要能持久化', () => {
+    // CodeRabbit 2026-12-03：内存条目没有 effort（load 已 trim 掉），墓碑指纹不含该字段；
+    // 磁盘原值仍带 `"   "` ⇒ 指纹不同 ⇒ 被当成"别人重建"而保留，重启后条目复活。
+    const store = freshStoreWith({ [KEY]: { provider: 'p', model: 'm', effort: '   ' } });
+    expect(store.clearOverride(KEY)).toBe(true);
+    expect(readFile().overrides[KEY]).toBeUndefined();
+  });
+
+  it('setOverride 收到空白 effort ⇒ 落盘时不带该字段', () => {
+    const store = freshStoreWith({});
+    store.setOverride(KEY, { provider: 'p', model: 'm', effort: '   ' });
+    expect(readFile().overrides[KEY]).toEqual({ provider: 'p', model: 'm' });
   });
 });
