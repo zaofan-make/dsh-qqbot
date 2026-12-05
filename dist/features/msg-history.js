@@ -581,9 +581,10 @@ export function appendMsgHistory(scope, peerId, rec, dataRoot) {
         //   换成常开 WriteStream 后 4µs（差 366 倍）。
         appendLine(fp, JSON.stringify(row));
         // ★ 含链接的记录另存一份（一行一个 URL），便于批量下载
+        // ⚠️ 2026-12-06（审计 1.4）：这里原来**连着调了两次** writeDownloadLinks，第二次漏传 `id`
+        //   （而 `id` 正是去重用的 `LINKED` 标记）⇒ 同一条消息写出两组 `-dl.txt` + `-dl.mjs`。
+        //   只保留带 `id` 的那一次。
         writeDownloadLinks(root, scope, peerId, { id: row.id, t: row.t, n: row.n, x: String(rec.x ?? '') });
-        // ★ 含链接的记录另存一份（一行一个 URL），便于批量下载
-        writeDownloadLinks(root, scope, peerId, { t: row.t, n: row.n, x: String(rec.x ?? '') });
         // ★ 增量更新当天缓存：否则"写一条 → 下次查询判定 mtime 变了 → 重扫 1000 行"，
         //   群消息密集时等于每次查询都重扫一遍，缓存就白加了。
         // ★ 2026-11-15（CodeRabbit 抓到）：如果还没有缓存，**先载入一次**再增量加 ——

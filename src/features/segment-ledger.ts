@@ -125,8 +125,13 @@ export function noteSegmentItem(sessionKey: unknown, item: SegmentItem, isOwner:
   if (!k || !item?.id) return;
   let seg = pending.get(k);
   if (!seg) { seg = { items: [], ownerCount: 0, total: 0, seen: new Set() }; pending.set(k, seg); }
-  // 同一条重复入站（重试/聚合）只记一次
-  if (seg.items.some((it) => it.id === item.id)) return;
+  // 同一条重复入站（重试/聚合）只记一次。
+  // ★ 2026-12-06（审计 1.7③）：改看 `seen`，别再看 `items` —— 上面 L94 的注释早就写明
+  //   「`items` 有 MAX_PENDING 截断，被挤出去的 id 再重投一次会重复记」，但代码一直没跟上：
+  //   一段里超过 500 条之后，每条重投都会被当作新消息，`total` 虚高、同一条进两次。
+  //   `seen` 与 seg 同生命周期（`pending.delete(k)` 时一起释放），不会跨段残留。
+  if (seg.seen.has(item.id)) return;
+  seg.seen.add(item.id);
   seg.items.push(item);
   seg.total += 1;                     // ★ 独立累计（不受 items 截断影响）
   if (isOwner) seg.ownerCount += 1;

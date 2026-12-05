@@ -5,7 +5,7 @@ import { FULL_INTENTS } from '@tencent-connect/qqbot-nodejs/protocol';
 import { SessionManager } from '../session/index.js';
 import { handleInbound, createOutboundHandler } from '../transport/index.js';
 import { parseStreamFrame } from '../transport/events.js';
-import { setMaterialTargetFactory, rewriteLocalMarkdownImages, lastMediaRewrite } from '../features/md-media-rewrite.js';
+import { setMaterialTargetFactory, rewriteLocalMarkdownImages } from '../features/md-media-rewrite.js';
 import { resolveAutoRecall } from '../features/auto-recall.js';
 import { registerOutboundOwner, setOutboundLastCtxFallback, setOutboundSender } from '../features/ext-outbound.js';
 import { buildUserAgent } from '../shared/index.js';
@@ -581,8 +581,10 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
     };
     const sender = {
         sendMarkdown: async (target, content) => {
+            // ★ 2026-12-06（审计 1.3）：`rawText` 必须提到 try 外面 —— catch 里的整条降级链
+            //   （转主动 / 被动纯文本 / 主动纯文本）都要用**本地图已重写**的版本。
+            let rawText = String(content || '');
             try {
-                let rawText = String(content || '');
                 // 2026-10-21: markdown 通道也要自动传本地图 ——
                 //   扩展工具 send_md / 卡片 / sendText 都直接走这个 sender.sendMarkdown，
                 //   绕过了 OutboundRouter.send() 里的那次重写，所以这里必须再来一次。
@@ -591,13 +593,11 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                         const ga = manager.groupAdmin ?? manager.mediaApi;
                         if (ga)
                             rawText = await rewriteLocalMarkdownImages(rawText, { apiCall: ga.apiCall.bind(ga) });
-                        // 2026-10-21（主人定）：markdown 卡片通道里，本地图没传成功就**不发送**这条（正文不受影响，正文走 send()）
-                        {
-                            const rw = lastMediaRewrite();
-                            if (rw && Number(rw.failed || 0) > 0) {
-                                throw new Error('图上传失败 ' + rw.failed + '/' + rw.matched + '，本条未发送');
-                            }
-                        }
+                        // ★ 2026-12-06（审计 1.3）：这里原来有一段
+                        //   `throw new Error('图上传失败 … 本条未发送')`，但它就在**同一个 try 里**，
+                        //   会被下面那句 `catch { 失败保留原样 }` 立刻吞掉 —— 既没拦住发送、也没留痕迹，
+                        //   是一段纯死代码。删掉。
+                        //   现在的语义与 README 承诺一致：**图传不上去就保留原文字，绝不阻断正文**。
                     }
                     catch { /* 失败保留原样 */ }
                 }
@@ -626,7 +626,9 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                     pushSent(target, respT?.id, rawText);
                     return respT;
                 }
-                const resp = (await bot.sendMarkdown(target, content));
+                // ★ 2026-12-06（审计 1.3）：必须发 `rawText`（本地图已重写成 qqbot-media://），
+                //   原来这里传的是原始 `content` ⇒ 上面那次重写被整段丢掉，卡片里的本地图永远发不出去。
+                const resp = (await bot.sendMarkdown(target, rawText));
                 pushSent(target, resp?.id, rawText);
                 return resp;
             }
@@ -645,7 +647,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                 if (target.msgId) {
                     try {
                         const act = { scope: target.scope, targetId: target.targetId };
-                        const r0 = (await bot.sendMarkdown(act, content));
+                        const r0 = (await bot.sendMarkdown(act, rawText));
                         pushSent(act, r0?.id);
                         logger.warn(`被动回复被拒(msgId 失效) → 已去掉 msgId 转主动发送成功: ${firstErr}`);
                         diagWrite('qqbot-send-diag', `[${new Date().toISOString()}] 已降级为主动发送成功 target=${String(target.targetId ?? '').slice(0, 12)}…`);
@@ -660,7 +662,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                         //   直接发纯文本的。官方已弱化主动推送（用户关掉主动消息后主动发送必失败），
                         //   所以被动纯文本很可能仍然可用 —— 别绕过它直接去走主动通道。
                         try {
-                            const passivePlain = toPlainText(content);
+                            const passivePlain = toPlainText(rawText);
                             if (passivePlain) {
                                 const rp = (await bot.sendText(target, passivePlain));
                                 pushSent(target, rp?.id);
@@ -679,7 +681,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                 // ── ② 纯主动(无 msgId) → 原有降级链: markdown → 纯文本 → c2c is_wakeup ──
                 {
                     // 纯文本形态统一由 toPlainText 产出（公式/at 标签整体保护，见其注释）
-                    const plain = toPlainText(content);
+                    const plain = toPlainText(rawText);
                     if (plain) {
                         try {
                             const r2 = (await bot.sendText(plainTarget, plain));
