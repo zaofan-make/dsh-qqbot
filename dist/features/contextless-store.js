@@ -16,7 +16,7 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { diagWrite } from '../shared/diag.js';
 import { join, dirname } from 'node:path';
-const DEFAULT_SETTING = { enabled: false, window: 5, smart: false };
+const DEFAULT_SETTING = { enabled: false, window: 5, smart: undefined };
 let storePath = '';
 let loaded = false;
 const table = new Map();
@@ -79,7 +79,7 @@ function loadFrom(p) {
             const o = v;
             table.set(key, {
                 enabled: o?.enabled === true,
-                smart: o?.smart === true,
+                smart: o?.smart === undefined ? undefined : o.smart === true,
                 segment: o?.segment === true,
                 segmentKeep: Number(o?.segmentKeep) > 0 ? Math.max(1, Math.trunc(Number(o.segmentKeep))) : undefined,
                 segmentScoreMin: Number(o?.segmentScoreMin) > 0 ? Math.min(1, Number(o.segmentScoreMin)) : undefined,
@@ -177,7 +177,7 @@ export function setContextless(sessionKey, patch) {
         // 2026-10-01: 「智能判断」子模式（与 window **互斥**）——
         //   这里只**存值、不互斥清零**，这样主人在 UI 上来回切换时 window 的旧值不会丢；
         //   真正的互斥由读取侧（contextlessSmartOf / keepWindowOf）与面板单选一起保证。
-        smart: patch.smart === undefined ? (cur.smart === true) : patch.smart === true,
+        smart: patch.smart === undefined ? cur.smart : patch.smart === true,
         segment: patch.segment === undefined ? (cur.segment === true) : patch.segment === true,
         segmentKeep: patch.segmentKeep === undefined
             ? cur.segmentKeep
@@ -239,9 +239,11 @@ export function contextlessMemoMaxOf(sessionKey) {
 }
 export function contextlessSmartOf(sessionKey, globalDefault) {
     try {
-        const s = getContextless(sessionKey);
-        if (s.smart !== undefined)
-            return s.smart === true;
+        ensurePath();
+        load();
+        const rec = table.get(sessionKey);
+        if (rec && rec.smart !== undefined)
+            return rec.smart === true;
         return globalDefault === true;
     }
     catch {
