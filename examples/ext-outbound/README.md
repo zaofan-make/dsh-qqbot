@@ -139,3 +139,28 @@ ob.send('文本');  ob.sendMedia({ path });  ob.last();  ob.active();
 
 同一个扩展**连续 5 次抛错**会被停用（不拖累其它扩展和正文），
 `resetOutboundBreaker(name?)` 复位；`listOutboundExtensions()` / `outboundActive()` / `lastOutboundCtx()` 供自检。
+
+## 另一个示例：`strip-protocol-tails.mjs`（清掉工具协议残尾）
+
+来历：issue #122 的建议 2。**核心故意不做这层清洗** —— 往每个群里静默吞正文的代价太大，
+所以这里给一个「想要就用」的示例：复制到 `outbound/` 即生效。
+
+它会剥掉**结尾**的协议残尾：
+
+```
+你好呀
+</｜｜DSML｜｜ invoke>
+</｜｜DSML｜｜ calls>
+```
+
+⇒ 实际发出的是「你好呀」；如果整条只剩标签，就 `annihilate`（等同本回合没说话）。
+
+⚠️ 两个坑（文件注释里也写了）：
+
+1. **竖线是两个连续的全角竖线**（`U+FF5C` ×2），不是常见的单竖线写法 ——
+   按单竖线写正则会一个都匹配不到；
+2. **`turnEnd` 阶段必须直接 `next()`** —— 那里 `rewrite` 会被宿主当成「补发正文」，
+   同一段内容会变成两条消息（实测）。
+
+因为只剥结尾，所以 Markdown 表格、正文中间提到 `</invoke>` 的技术讨论、代码块里的标签
+都不会被动。示例文件末尾附了 7 条实测用例（含 3 条反向断言）。
