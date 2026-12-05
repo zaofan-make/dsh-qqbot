@@ -12,11 +12,14 @@
  * 修法：写路径显式带根（`setContextlessIn` / `clearContextlessIn`），存储层不再依赖
  * "当前绑定到哪"。手册 §13.3④「数据根跟着请求走」与 §26「模块级可变状态按实例分桶」。
  *
- * 这里钉住四条（①③ 在修复前会红）：
- *   ① 并发换根后，写请求仍落回自己的根（连带反向对照：老 API 确实会被带走）
+ * 这里钉住七条（①①②③⑤⑥ 在修复前会红）：
+ *   ① 并发换根后，写请求仍落回自己的根
+ *   ①b 反向对照：不带根的老 API 确实会被"当前绑定"带走（所以桥不能用它）
  *   ② 某实例的最后一个会话被删掉后，它的文件被重写成 `{}`，重新加载不会复活
  *   ③ `memoMax` 真的能存下来（原写回路径把它整个丢掉了 —— 典型的假接口）
  *   ④ 首次写一个从未 init 过的根，会先读它已有的条目，不会把别人的数据整体覆盖
+ *   ⑤ 已有归属的会话不会被"另一个根"搬走（面板 ns 给错时不丢设置）
+ *   ⑥ 写一个根时不会把别的根写成空（别的进程刚写进去的不能抹）
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -121,5 +124,42 @@ describe('contextless-store · 多实例并发', () => {
 
     expect(fileOf(root)['other-key-4']).toMatchObject({ enabled: true, window: 2 });
     expect(fileOf(root)['new-key-4']).toBeDefined();
+  });
+
+  it('⑤ 已有归属的会话不会被「另一个根」搬走（面板 ns 给错时不丢设置）', () => {
+    const rootA = mkRoot('a5');
+    const rootB = mkRoot('b5');
+
+    initContextlessStore(rootA);
+    setContextlessIn(rootA, 'stay-a', { enabled: true, window: 4 });
+    expect(fileOf(rootA)['stay-a']).toBeDefined();
+
+    // 面板带着**错的 ns** 保存同一条会话：根推成了 B，但这条记录真实住在 A
+    initContextlessStore(rootB);
+    setContextlessIn(rootB, 'stay-a', { enabled: true, window: 9 });
+
+    expect(fileOf(rootA)['stay-a']?.window).toBe(9);   // 值更新了……
+    expect(fileOf(rootB)['stay-a']).toBeUndefined();   // ……但没搬家
+  });
+
+  it('⑥ 写一个根时不会把别的根写成空（别的进程刚写进去的不能抹）', () => {
+    const rootA = mkRoot('a6');
+    const rootB = mkRoot('b6');
+    initContextlessStore(rootA);
+    initContextlessStore(rootB);            // B 此刻是空的，已读过
+
+    // 模拟"另一个进程 / 另一份模块实例"在这之后往 B 写了一条（本模块当然不知道）
+    mkdirSync(join(rootB, '.qqbot'), { recursive: true });
+    writeFileSync(
+      contextlessFileOf(rootB),
+      JSON.stringify({ 'foreign-6': { enabled: true, window: 6 } }),
+      'utf8',
+    );
+
+    // 我们又去写 A。修复前 persist() 会给"所有已知根"补空桶 ⇒ B 被 `{}` 覆盖。
+    setContextlessIn(rootA, 'k-a6', { enabled: true });
+
+    expect(fileOf(rootB)['foreign-6']).toBeDefined();
+    expect(fileOf(rootA)['k-a6']).toBeDefined();
   });
 });

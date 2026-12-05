@@ -785,6 +785,26 @@ export function apply(ctx) {
   //   插件在 bootstrap 里 initContextlessStore(dataRoot) 用的是正确路径；桥若没 init，
   //   contextless-store 的 ensurePath() 只能兜底到 {DSH_HOME}，于是"面板保存"写一个文件、
   //   "插件实际读取"读另一个文件 → 表现为保存无效 / 开关显示不一致（2026-09-27 实测）。
+  /**
+   * `ns` 是不是一个**真实存在的实例标识**（2026-12-05 · CodeRabbit）。
+   *
+   * 为什么要单独判：`resolveContextlessDataRoot(ns)` 匹配不上时会**回退到第一个启用实例** ——
+   * 那是给"老面板没带 ns / ns 写错"做的兼容。对**读**勉强能忍，对**写**就是事故：
+   * 面板停在已被删除的实例上（只剩 im-qqbot，面板还带 ns=im-qqbot-2），保存会写进 im-qqbot。
+   * 所以带 ns 的请求先过这一关，匹配不上直接拒绝。
+   * 没带 ns（`''`）算"没指定"，仍然交给默认实例，保持老面板兼容。
+   */
+  function isKnownNs(ns) {
+    const want = String(ns || '').trim();
+    if (!want) return true;
+    try {
+      const parsed = parsePatch();
+      const botsAll = (parsed && Array.isArray(parsed.bots)) ? parsed.bots : [];
+      return botsAll.some((b) => String((b && b.cfg && b.cfg.settingsNs) || (b && b.id) || '') === want);
+    } catch {
+      return false;
+    }
+  }
   function resolveContextlessDataRoot(ns) {
     try {
       const parsed = parsePatch();
@@ -1064,7 +1084,12 @@ export function apply(ctx) {
     try {
       const u = new URL(req.url ?? '/', 'http://x');
       const key = (u.searchParams.get('sessionKey') || '').trim();
-      const ns = u.searchParams.get('ns') || NS;
+      const nsRaw = (u.searchParams.get('ns') || '').trim();
+      // ★ 2026-12-05（CodeRabbit Minor · 未知 ns 回退）：带 ns 却匹配不到实例时拒绝，不回退。
+      if (nsRaw && !isKnownNs(nsRaw)) {
+        return writeJson(res, 404, { error: '实例 ' + nsRaw + ' 不存在（可能已被删除），请刷新面板重选实例' });
+      }
+      const ns = nsRaw || NS;
       const { mod } = await loadContextlessStore(ns);   // 先 init 到同一个 dataRoot（按 ns 选实例）
       if (!key) return writeJson(res, 200, { list: mod.listContextless() });
       const s = mod.getContextless(key);
@@ -1097,8 +1122,13 @@ export function apply(ctx) {
       if (!body || typeof body !== 'object') return writeJson(res, 400, { error: 'body must be JSON object' });
       const key = String(body.sessionKey || '').trim();
       if (!key) return writeJson(res, 400, { error: 'sessionKey required' });
-      // ★ 2026-12-05（外部审查 P2）：与 GET 同口径 —— 面板会带 ns，写到该实例的数据根。
-      const ns = String(body.ns || '').trim() || NS;
+      // ★ 2026-12-05（外部审查 P2 + CodeRabbit Minor）：与 GET 同口径 —— 面板会带 ns，写到该实例的数据根。
+      //   带 ns 却匹配不到实例时**拒绝**（见 isKnownNs 注释）：回退到"第一个启用实例"正是跨实例写入。
+      const nsRaw = String(body.ns || '').trim();
+      if (nsRaw && !isKnownNs(nsRaw)) {
+        return writeJson(res, 404, { error: '实例 ' + nsRaw + ' 不存在（可能已被删除），拒绝写入其他实例' });
+      }
+      const ns = nsRaw || NS;
       // ★★ 2026-12-05（CodeRabbit Major · 多实例并发）：写入必须**显式带上本次请求的根**。
       //   只靠 loadContextlessStore() 绑定的模块级 storePath 是不够的 —— 两个请求交错时，
       //   A 的新会话会写进 B 的文件（删除同理）。根推不出来就 fail-closed：按 §26 的口径，

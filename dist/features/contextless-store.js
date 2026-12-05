@@ -131,7 +131,7 @@ function load() {
     for (const p of targets)
         loadFrom(p);
 }
-function persist() {
+function persist(touched) {
     try {
         ensurePath();
         if (!storePath)
@@ -144,17 +144,23 @@ function persist() {
             bucket[k] = v;
             byFile.set(owner, bucket);
         }
-        // ★ 2026-12-05（CodeRabbit Minor · 删空不落盘）：**为所有已知根补空桶**。
-        //   原来只写"还有条目的文件"：某实例的最后一个会话被删掉后，它的文件不在 byFile 里
-        //   ⇒ 文件仍留着旧条目 ⇒ 接口返回 removed:true，下一次 GET 又把它读回来（"删不掉"）。
-        //   安全性：roots 里每个文件在纳入时都 loadFrom 过 —— 它的条目要么在 table 里（于是有桶），
-        //   要么已经被删（本来就该是空的）。同一个 key 出现在两个文件时按"先到先得"去重，
-        //   把后一个写空正是期望行为。
-        for (const p of roots)
-            if (p && !byFile.has(p))
+        // ★ 2026-12-05（CodeRabbit Major · 空桶会覆盖别人刚写的）：**只补本次涉及的文件**。
+        //
+        //   上一版图省事，给"所有已知根"里没条目的补 `{}` —— 那是错的：`roots` 只代表"本模块实例
+        //   读过的文件"，不代表"文件里现在只有这些"。同一进程里的另一份模块实例（桥 vs 插件）、
+        //   或者用户另开的 dsh，都可能在我们读完之后往那个根写过会话；我们再拿 `{}` 覆盖它，
+        //   就是**用一份过期快照抹掉别人的数据**。
+        //
+        //   真实需求只有一半：「**本次删掉的那个文件**要重写成空」，别的根一律不碰。
+        const blanks = new Set();
+        for (const p of (touched ?? [storePath]))
+            if (p)
+                blanks.add(p);
+        if (!blanks.size)
+            blanks.add(storePath);
+        for (const p of blanks)
+            if (!byFile.has(p))
                 byFile.set(p, {});
-        if (!byFile.has(storePath))
-            byFile.set(storePath, {});
         for (const [file, obj] of byFile) {
             try {
                 ensureDir(file);
@@ -238,7 +244,7 @@ export function setContextless(sessionKey, patch) {
         }
         catch { /* ignore */ }
     }
-    persist();
+    persist([keyOwner.get(sessionKey) || storePath]);
     return next;
 }
 /**
@@ -261,8 +267,17 @@ export function setContextlessIn(dataRoot, sessionKey, patch) {
     adoptRoot(file); // 本请求的根可能是第一次见
     const next = mergeSetting(table.get(sessionKey) ?? { ...DEFAULT_SETTING }, patch);
     table.set(sessionKey, next);
-    keyOwner.set(sessionKey, file); // **显式钉住**：这次写的就是这个实例
-    persist();
+    // ★ 2026-12-05（CodeRabbit Major · 已有归属优先）：这个 key 若**原本就住在另一个已知文件里**，
+    //   那是"读盘读出来的事实"；而本次请求的根是从 patch 推出来的（`cwd` / `dataRoot` 可能
+    //   滞后于面板已保存的值）。无条件 `keyOwner.set(key, file)` 会有两个后果：
+    //     ① 设置被搬到旧根，插件按新根读 ⇒ 重启后"这条会话的设置丢了"；
+    //     ② 旧文件没被写、新文件多一条 ⇒ 两份不一致。
+    //   所以：只在**没有归属**时才钉根；已有归属一律以它为准。
+    const owner = keyOwner.get(sessionKey);
+    if (!owner)
+        keyOwner.set(sessionKey, file);
+    const target = owner || file;
+    persist([target]);
     return next;
 }
 /** 全表（给 dock 面板列出来） */
@@ -276,12 +291,13 @@ export function listContextless() {
 /** 删某会话的设置（用该 key 的归属文件；未知道归属时按当前绑定的根） */
 export function clearContextless(sessionKey) {
     load();
+    const owner = keyOwner.get(sessionKey) || storePath;
     const ok = table.delete(sessionKey);
     // ★ 2026-12-05：归属也要一起清。留着的话同一个 key 再次写入时带着旧文件路径，
     //   persist() 会照着残影把条目写进错误的文件。
     keyOwner.delete(sessionKey);
     if (ok)
-        persist();
+        persist([owner]);
     return ok;
 }
 /**
@@ -294,10 +310,12 @@ export function clearContextlessIn(dataRoot, sessionKey) {
     load();
     const file = contextlessFileOf(dataRoot);
     adoptRoot(file);
+    const owner = keyOwner.get(sessionKey) || file;
     const ok = table.delete(sessionKey);
     keyOwner.delete(sessionKey);
+    // 只重写"这条记录真正被删掉的那个文件"，别的根一个字都不碰
     if (ok)
-        persist();
+        persist([owner]);
     return ok;
 }
 /** 会话是否处于"无上下文模式"（全局开 **或** 该会话单独开） */
