@@ -44,12 +44,21 @@ export function clearTurnActive(record: SessionRecord): void {
  *
  * **换代时必须调用**：新档是全新的会话，不该继承旧档的回合标记、输入来源、
  * 插话计数与回合起点（否则 `/new` 之后新会话一出生就是"忙"的）。
+ *
+ * ⚠️ `keepOrigin` 的用途（2026-12-06 · 审查 S-d）：`turnOrigin` / `interjectLifted` / `turnStartAt`
+ *   描述的是「**本回合**从哪来 / 有没有解除静默 / 什么时候开始的」。如果哪天真出现
+ *   「活回合中途 fork」，把它们一起清掉会让 `outbound.send()` 的 `qqActiveThisTurn` 变 false
+ *   ⇒ 勾了 `webTurnSilent` 的用户会**吞掉该回合此后的正文**。
+ *   今天所有 fork 入口（`/new`·`/bot-new`·`/model`·卡片回调·cwd 迁移）都**不在活回合内**，
+ *   所以打不到；换代处传 `{ keepOrigin: true }` 纯属给未来上保险 ——
+ *   真要全量清（确认不在回合内）时不传即可。
  */
-export function resetTurnState(record: SessionRecord): void {
+export function resetTurnState(record: SessionRecord, opts?: { keepOrigin?: boolean }): void {
   clearTurnActive(record);
+  record.interjectSeq = 0;
+  if (opts?.keepOrigin === true) return;
   record.turnOrigin = undefined;
   record.interjectLifted = false;
-  record.interjectSeq = 0;
   record.turnStartAt = undefined;
 }
 

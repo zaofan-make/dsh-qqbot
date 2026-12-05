@@ -10,7 +10,7 @@
  * 等于换了个写法继续泄漏。
  */
 import { describe, expect, it } from 'vitest';
-import { markdownImagesToPlainPlaceholder } from './md-media-rewrite.js';
+import { markdownImagesToPlainPlaceholder, stripMediaImageMarkers } from './md-media-rewrite.js';
 
 describe('纯文本出口的图片占位（M1）', () => {
   it('各种本地路径写法都不会出现在输出里', () => {
@@ -40,5 +40,25 @@ describe('纯文本出口的图片占位（M1）', () => {
   it('反向断言：没有图片的正文一个字都不动', () => {
     const t = '今天晚饭吃什么？看这个 https://example.com/a 也行';
     expect(markdownImagesToPlainPlaceholder(t)).toBe(t);
+  });
+});
+
+describe('md 出口的残余标记剥离（M1b）', () => {
+  it('同一段里还有别的 markdown 语法时，裸标记也要剥掉（会走 md 通道）', () => {
+    const out = stripMediaImageMarkers('**公告**\n[MEDIA:image|D:\\pics\\a.png]');
+    expect(out).not.toMatch(/[A-Za-z]:[\\/]/);
+    expect(out).not.toContain('pics');
+    expect(out).toContain('**公告**');          // 其它 markdown 语法一字不动
+    expect(out).toContain('[图片]');
+  });
+
+  it('反向断言：**上传成功**的图片语法必须原样保留（否则图就没了）', () => {
+    const ok = '看图 ![猫](qqbot-media://abc123) 谢谢';
+    expect(stripMediaImageMarkers(ok)).toBe(ok);
+  });
+
+  it('反向断言：普通 http 图片语法也不动', () => {
+    const ok = '![猫](https://example.com/a.png)';
+    expect(stripMediaImageMarkers(ok)).toBe(ok);
   });
 });

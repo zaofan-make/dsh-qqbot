@@ -44,8 +44,14 @@ function setup(opts: { seen?: string[]; lastWakeAt?: number; requests: Req[] }) 
   const manager = {
     groupAdmin: { listJoinRequests: async () => ({ ok: true, data: { list: opts.requests } }) },
   } as never;
-  const logger = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} } as never;
-  return { config, manager, logger, stateFile };
+  const logs: string[] = [];
+  const logger = {
+    info: (m: unknown) => logs.push(String(m)),
+    warn: (m: unknown) => logs.push(String(m)),
+    error: () => {},
+    debug: () => {},
+  } as never;
+  return { config, manager, logger, stateFile, logs };
 }
 
 /** 启动轮询 → 等一拍 → 停下（stop 里会 persist 一次，正好拿到最终状态） */
@@ -68,6 +74,9 @@ describe('poll-join-requests（1.6）', () => {
     });
     await runOnce(ctx);
 
+    // ⚠️ 只断言"不含"会有**假绿**风险（pollOnce 压根没跑也一样绿）。
+    //    先证明它真跑了、且真进了冷却分支（审查 S-c）。
+    expect(ctx.logs.some((l) => l.includes('冷却中'))).toBe(true);
     // 修复前：先写 seen 再判冷却 ⇒ 这里会包含 jr-1，而它从未被通知过 ⇒ 永久静默丢弃
     expect(readState(ctx.stateFile).seen.g1 ?? []).not.toContain('jr-1');
   });

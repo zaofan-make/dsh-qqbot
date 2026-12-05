@@ -186,6 +186,20 @@ export function markdownImagesToPlainPlaceholder(text) {
     })
         .replace(/\[MEDIA:image\|[^\]]*\]/g, '[图片]');
 }
+/**
+ * **md 出口**专用：只剥「残余的」`[MEDIA:image|路径]` 标记（2026-12-06 · 审查 M1b）。
+ *
+ * ⚠️ 这里**不能**用 `markdownImagesToPlainPlaceholder` —— 那会把**上传成功**的
+ * `![说明](qqbot-media://…)` 也压成 `[图片：说明]`，本来能显示的图就没了。
+ *
+ * 为什么 md 通道也需要它：同一段正文里只要还有**别的** markdown 语法（`**加粗**`、列表…），
+ * `hasMarkdownSyntax()` 就为真 ⇒ 走 markdown 卡片通道；而图片上传失败时正文里留下的是
+ * 裸的 `[MEDIA:image|D:\…]`，卡片会把这一串**当字面量显示**（绝对路径照样进群）。
+ * 纯 `[MEDIA:image|…]` 单独一段时反而侥幸——那种没有 markdown 语法，会落到纯文本出口被占位。
+ */
+export function stripMediaImageMarkers(text) {
+    return String(text ?? '').replace(/\[MEDIA:image\|[^\]]*\]/g, '[图片]');
+}
 async function ensureQuota(target, need) {
     let deleted = 0;
     for (let guard = 0; guard < 20; guard++) {

@@ -279,9 +279,25 @@ export function startJoinRequestPolling(manager, config, logger) {
             }
         }
     }
-    const timer = setInterval(() => { void pollOnce(); }, TICK_MS);
+    // ★ 2026-12-06（审查 S-b）：**单飞锁**。逐群唤醒后每轮可能多花几秒（每群一次
+    //   `wakeSessionAgent`），30s 的 TICK_MS 下两轮可能重叠；重叠时两轮都会在
+    //   `await client.listJoinRequests()` 之后、写 `seen` 之前读到同一批 fresh
+    //   ⇒ 同一条申请**报两次、唤醒两次**（群里两条重复提醒）。
+    let pollBusy = false;
+    const safePoll = async () => {
+        if (pollBusy)
+            return;
+        pollBusy = true;
+        try {
+            await pollOnce();
+        }
+        finally {
+            pollBusy = false;
+        }
+    };
+    const timer = setInterval(() => { void safePoll(); }, TICK_MS);
     timer.unref?.();
-    void pollOnce();
+    void safePoll();
     const poll = config.groupAdmin?.pollJoinRequests;
     logger.info(`[join-poll] started (enabled=${poll?.enabled} interval=${poll?.intervalMin}min minCount=${poll?.minCount} wakeLlm=${poll?.wakeLlm} hubNotify=${poll?.hubNotify} notifyGroup=${poll?.notifyGroup} wakeGroup=${poll?.wakeGroup})`);
     return () => {

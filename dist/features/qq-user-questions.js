@@ -1,4 +1,4 @@
-import { markTurnActive } from '../session/turn-activity.js';
+import { markTurnActive, healStuckTurn } from '../session/turn-activity.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { join } from 'node:path';
 import { readGroupMembers } from './chat-ledger.js';
@@ -716,6 +716,15 @@ export class QqUserQuestionsController {
             return;
         }
         try {
+            // ★ 2026-12-06（审查 S-a）：这条路径**不经过** inbound / debounce，所以必须自己也自愈。
+            //   否则 turnActive 卡死时，用户点「我来回答 / 确认」会被 inject 塞进一个**不存在的回合**
+            //   ⇒ 答案没人消费、AI 永远不响应，而这条路径永远不会自愈（用户看到的是"点了没反应"）。
+            if (healStuckTurn(rec)) {
+                try {
+                    console.warn('[qq-questions] 卡死回合标记已自愈（turn/end 丢失？）');
+                }
+                catch { /* ignore */ }
+            }
             if (rec.turnActive === true && typeof agent.inject === 'function') {
                 agent.inject(msg);
                 this.logger.info('[qq-questions] 答案已投递(她正忙 → 插进当前回合)');

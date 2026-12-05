@@ -5,7 +5,7 @@ import { FULL_INTENTS } from '@tencent-connect/qqbot-nodejs/protocol';
 import { SessionManager } from '../session/index.js';
 import { handleInbound, createOutboundHandler } from '../transport/index.js';
 import { parseStreamFrame } from '../transport/events.js';
-import { setMaterialTargetFactory, rewriteLocalMarkdownImages, markdownImagesToPlainPlaceholder } from '../features/md-media-rewrite.js';
+import { setMaterialTargetFactory, rewriteLocalMarkdownImages, markdownImagesToPlainPlaceholder, stripMediaImageMarkers } from '../features/md-media-rewrite.js';
 import { resolveAutoRecall } from '../features/auto-recall.js';
 import { registerOutboundOwner, setOutboundLastCtxFallback, setOutboundSender } from '../features/ext-outbound.js';
 import { buildUserAgent } from '../shared/index.js';
@@ -631,9 +631,10 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                     pushSent(target, respT?.id, rawText);
                     return respT;
                 }
-                // ★ 2026-12-06（审计 1.3）：必须发 `rawText`（本地图已重写成 qqbot-media://），
-                //   原来这里传的是原始 `content` ⇒ 上面那次重写被整段丢掉，卡片里的本地图永远发不出去。
-                const resp = (await bot.sendMarkdown(target, rawText));
+                // ★ 2026-12-06（审查 M1b）：md 出口也要剥**残余的** `[MEDIA:image|路径]` ——
+                //   同一段里只要还有别的 markdown 语法就会走这条路，裸标记会被卡片当字面量显示出来。
+                //   只剥标记、**不动** `![说明](qqbot-media://…)`（那是上传成功的、要真显示成图）。
+                const resp = (await bot.sendMarkdown(target, stripMediaImageMarkers(rawText)));
                 pushSent(target, resp?.id, rawText);
                 return resp;
             }
@@ -652,7 +653,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                 if (target.msgId) {
                     try {
                         const act = { scope: target.scope, targetId: target.targetId };
-                        const r0 = (await bot.sendMarkdown(act, rawText));
+                        const r0 = (await bot.sendMarkdown(act, stripMediaImageMarkers(rawText)));
                         pushSent(act, r0?.id);
                         logger.warn(`被动回复被拒(msgId 失效) → 已去掉 msgId 转主动发送成功: ${firstErr}`);
                         diagWrite('qqbot-send-diag', `[${new Date().toISOString()}] 已降级为主动发送成功 target=${String(target.targetId ?? '').slice(0, 12)}…`);

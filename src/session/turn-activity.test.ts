@@ -59,6 +59,19 @@ describe('turn-activity（fork 移植）', () => {
     expect(r.turnStartAt).toBeUndefined();
   });
 
+  it('②b keepOrigin：只清「忙」相关，保留回合来源（给"活回合中途 fork"上保险）', () => {
+    const r = makeRec();
+    markTurnActive(r, 1000);
+
+    resetTurnState(r, { keepOrigin: true });
+
+    expect(r.turnActive).toBe(false);
+    expect(r.turnActiveAt).toBeUndefined();
+    expect(r.interjectSeq).toBe(0);
+    expect(r.turnOrigin).toBe('qq');       // 保留：新会话/当前回合的"来源"另有地方维护
+    expect(r.turnStartAt).toBe(1);         // 保留
+  });
+
   it('③ 卡死判定：无时间戳不算、没超时不算、超了才算', () => {
     const r = makeRec();
     r.turnActive = true;                       // 老记录：只有布尔、没有时间戳

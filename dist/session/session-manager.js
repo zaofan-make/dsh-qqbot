@@ -559,7 +559,10 @@ export class SessionManager {
         //   ⇒ 新会话一出生就是"忙"的 ⇒ 之后每条消息都走 `inject` 塞队列、**不产生新回合**，
         //   该群彻底哑掉（只有重启能救）。`resetTurnState` 把回合标记/输入来源/插话计数/回合起点
         //   一次清干净。
-        resetTurnState(record);
+        //   ⚠️ 传 `keepOrigin`：`turnOrigin` / `turnStartAt` 描述的是「本回合从哪来」，与「新会话忙不忙」
+        //   无关；全量清会在"活回合中途 fork"时让 `qqActiveThisTurn` 变 false、吞掉该回合此后的正文。
+        //   今天所有 fork 入口都不在活回合内，这里是给未来上保险（详见 turn-activity.ts）。
+        resetTurnState(record, { keepOrigin: true });
         // ★★ 2026-11-25：/bot-new 换 agent 也不经 claimed/pre-step ⇒ 补一次 scoped 注册。
         try {
             this.syncScopedToolsOnClaim(created.agent);
