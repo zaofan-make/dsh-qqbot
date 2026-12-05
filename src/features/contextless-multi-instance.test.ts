@@ -24,6 +24,7 @@
  *   ⑧ 写 A 时不能用缓存把 B 里别人的新增条目抹掉（persist 只写本次涉及的文件）
  *   ⑨ 目标文件读不出来时，不能把缓存里别的条目整份丢掉（先读成功、再替换缓存）
  *   ⑩ 写下 A 之后不能顺手把 B 的新 mtime 也"确认"掉（只登记真的写过的文件）
+ *   ⑪ 冷启动后不写 B 也能看见 B 的外部改动（`init` 读完必须把 `loaded` 置回 true）
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -241,5 +242,34 @@ describe('contextless-store · 多实例并发', () => {
 
     initContextlessStore(rootB);
     expect(getContextless('kb10').enabled).toBe(false);
+  });
+
+  it('⑪ 冷启动后不写 B，也要能看见 B 的外部改动', async () => {
+    const rootA = mkRoot('a11');
+    const rootB = mkRoot('b11');
+    mkdirSync(join(rootB, '.qqbot'), { recursive: true });
+    writeFileSync(
+      contextlessFileOf(rootB),
+      JSON.stringify({ kb11: { enabled: true, window: 5 } }),
+      'utf8',
+    );
+
+    initContextlessStore(rootA);
+    initContextlessStore(rootB);            // ← 冷启动，之后再没写过 B
+
+    await new Promise((r) => setTimeout(r, 20));
+    writeFileSync(
+      contextlessFileOf(rootB),
+      JSON.stringify({ kb11: { enabled: false, window: 9 } }),
+      'utf8',
+    );
+
+    // 这次只写 A。修复前 `initContextlessStore` 漏设 `loaded = true` ⇒ 这里的 load() 会
+    // 全量重读（`applyRaw` 见 key 已存在就跳过，保留旧值）并在末尾 `rememberMtimes()`
+    // 把 B 的新指纹登记成"已是最新" ⇒ 下一次 init(B) 短路 ⇒ 永久读到过期的 enabled:true。
+    setContextlessIn(rootA, 'ka11', { enabled: true });
+
+    initContextlessStore(rootB);
+    expect(getContextless('kb11').enabled).toBe(false);
   });
 });

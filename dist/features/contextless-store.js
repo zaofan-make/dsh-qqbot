@@ -13,7 +13,7 @@
  * 存储：`{dataRoot}/.qqbot/contextless.json`，结构 `{ "<sessionKey>": { enabled, window } }`。
  *   ⚠️ 只放"开关 + 条数"，不放任何消息内容 —— 群消息内容由既有的 mediaHistoryBuffer 管。
  */
-import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync, renameSync } from 'node:fs';
 import { diagWrite } from '../shared/diag.js';
 import { join, dirname } from 'node:path';
 const DEFAULT_SETTING = { enabled: false, window: 5, smart: undefined };
@@ -77,6 +77,16 @@ export function initContextlessStore(dataRoot) {
     for (const p of roots)
         loadFrom(p);
     rememberMtimes();
+    // ★★ 2026-12-05（反重力复审 P0）：这里**必须**把 loaded 置回 true。
+    //
+    //   原来只写了 `loaded = false`（为了让下面的 re-read 生效），却没在读完后再置 true。
+    //   后果是组合性的、单看每一段都不像问题：
+    //     ① 上面那条幂等短路 `loaded && …` 永远不成立 ⇒ init 一路空转；
+    //     ② 更要命的是紧接着任何一次 `load()` 都会**再全量重读一遍**，并在末尾
+    //        `rememberMtimes()` —— 把"别人刚写进去的新 mtime"登记成"我已经是最新"；
+    //     ③ 于是下一次 `init(同一个根)` 判定"磁盘没动"直接短路 ⇒ **永久读到过期旧值**。
+    //   这正好把第四轮"只确认真正写过的 mtime"那条修复从背后击穿。
+    loaded = true;
 }
 /** 已知的数据根文件路径（多实例场景下不止一个） */
 const roots = [];
@@ -86,8 +96,13 @@ const keyOwner = new Map();
 function adoptRoot(file) {
     if (!file)
         return;
-    if (!roots.includes(file))
+    if (!roots.includes(file)) {
         roots.push(file);
+        // ★ 2026-12-05（反重力复审 P2）：新纳入的根要顺手登记指纹。
+        //   不登记的话它在 `rootsChangedOnDisk()` 里恒为"变了"，每次 init 都白重读一遍。
+        //   这里记的是"我刚读完它时的样子"（loadFrom 紧随其后）。
+        rememberMtime(file);
+    }
     loadFrom(file);
 }
 /** 把一个 JSON 对象里的条目填进表（已存在的 key 不覆盖，先到的优先） */
@@ -141,37 +156,46 @@ function load() {
     rememberMtimes();
 }
 /**
- * 各已知根上次读 / 写时的 mtime（2026-12-05 · CodeRabbit Major）。
+ * 各已知根上次读 / 写时的**文件指纹**（mtime + size）。
  * 用来回答一个只有文件系统能回答的问题：**我读过之后，别人改过它吗？**
  */
-const rootMtimes = new Map();
-function mtimeOf(p) {
+const rootFingerprints = new Map();
+/**
+ * 文件指纹：`mtimeMs:size`（单次 stat）。
+ * ⚠️ 只看 `mtimeMs` 的话，同一毫秒内的两次写会被判成"没变" —— 加 size 把碰撞面收窄，
+ *   而且不多花一次系统调用（反重力复审 P2 建议）。
+ */
+function fingerprintOf(p) {
     try {
-        return p && existsSync(p) ? statSync(p).mtimeMs : 0;
+        if (!p || !existsSync(p))
+            return 'none';
+        const st = statSync(p);
+        return st.mtimeMs + ':' + st.size;
     }
     catch {
-        return 0;
+        return 'err';
     }
 }
 function rememberMtimes() {
     for (const p of roots)
-        rootMtimes.set(p, mtimeOf(p));
+        rootFingerprints.set(p, fingerprintOf(p));
 }
 /**
  * 只登记**本次真的读 / 写过的那个文件**（2026-12-05 · CodeRabbit Major）。
  *
  * 用全量的 `rememberMtimes()` 会连"根本没刷新过的根"一起标成"已是最新"：比如当前绑定 B、
- * 外部改了 B，我们再 `setContextlessIn(A, …)` —— 只写了 A，却把 B 的新 mtime 也记上，
+ * 外部改了 B，我们再 `setContextlessIn(A, …)` —— 只写了 A，却把 B 的新指纹也记上，
  * 于是下一次 `init(B)` 短路，面板继续读旧值。
  */
 function rememberMtime(file) {
     if (file)
-        rootMtimes.set(file, mtimeOf(file));
+        rootFingerprints.set(file, fingerprintOf(file));
 }
 /** 已知根里有没有文件在我们读过之后被改过（另一份模块实例 / 另一个进程） */
 function rootsChangedOnDisk() {
+    // 没登记过（`''`）一律当"变了"，宁可多重读一次
     for (const p of roots)
-        if (mtimeOf(p) !== (rootMtimes.get(p) ?? 0))
+        if (fingerprintOf(p) !== (rootFingerprints.get(p) ?? ''))
             return true;
     return false;
 }
@@ -237,8 +261,13 @@ function persist(touched) {
                     obj[k] = v;
             try {
                 ensureDir(file);
-                writeFileSync(file, JSON.stringify(obj, null, 2), 'utf8');
-                rememberMtime(file); // ★ 只登记真的写过的那个文件，别的根保持旧时间戳
+                // ★ 2026-12-05（反重力复审 P2）：**原子写**（同目录 tmp → rename）。
+                //   直接覆盖时，另一个进程/模块实例可能读到半截 JSON，`loadFrom` 会把整份当空表，
+                //   紧接着的写回就把对方所有条目抹掉。
+                const tmp = file + '.' + process.pid + '.tmp';
+                writeFileSync(tmp, JSON.stringify(obj, null, 2), 'utf8');
+                renameSync(tmp, file);
+                rememberMtime(file); // ★ 只登记真的写过的那个文件，别的根保持旧指纹
             }
             catch { /* 单个文件失败不影响其它 */ }
         }
@@ -312,15 +341,14 @@ export function setContextless(sessionKey, patch) {
     refreshFromDisk(owner); // 写前以磁盘为准，别拿过期缓存 merge
     const next = mergeSetting(table.get(sessionKey) ?? { ...DEFAULT_SETTING }, patch);
     table.set(sessionKey, next);
-    if (!keyOwner.has(sessionKey)) {
-        try {
-            ensurePath();
-            if (storePath)
-                keyOwner.set(sessionKey, storePath);
-        }
-        catch { /* ignore */ }
-    }
-    persist([keyOwner.get(sessionKey) || owner]);
+    // ★ 2026-12-05（反重力复审 P1）：与 setContextlessIn 对齐。
+    //   原来这里写的是 `keyOwner.set(key, storePath)` —— 如果 refreshFromDisk 刚因为
+    //   "外部把这个 key 删了"而清掉归属，就会退化成 storePath，而那个根**没被刷新过**
+    //   ⇒ 把过期缓存写进别人的文件。已有归属优先，没有再退本次绑定的根。
+    const target = keyOwner.get(sessionKey) || owner;
+    if (!keyOwner.has(sessionKey))
+        keyOwner.set(sessionKey, target);
+    persist([target]);
     return next;
 }
 /**

@@ -812,6 +812,26 @@ export function apply(ctx) {
     return yamlScalar(b && b.cfg && b.cfg.settingsNs) === want || yamlScalar(b && b.id) === want;
   }
   /**
+   * 该实例在**自有存储**里保存过的数据根（2026-12-05 · 反重力复审 Q5）。
+   *
+   * 面板改 `cwd` / `dataRoot` 只写自有存储（`writeOwnSettings`），**不写 patch**。
+   * 所以"账号换过数据根、patch 还是老的"这种情况，只读 patch 会把设置写进旧根 ——
+   * 而且首次保存时没有"旧归属"能兜住它。这里纯只读、无副作用；没配过就返回空串回落 patch。
+   */
+  function ownRootOf(b) {
+    try {
+      const key = yamlScalar(b && b.cfg && b.cfg.settingsNs) || yamlScalar(b && b.id) || '';
+      if (!key) return '';
+      const o = readOwnSettings(key);
+      if (!o || typeof o !== 'object') return '';
+      const dr = String(o.dataRoot || '').trim();
+      if (dr) return dr;
+      const cw = String(o.cwd || '').trim();
+      if (cw) return join(absCwd(cw) || cw, 'dshqqbot');
+    } catch { /* ignore */ }
+    return '';
+  }
+  /**
    * 请求里的 `ns` 对应的**设置命名空间**（2026-12-05 · CodeRabbit Minor）。
    *
    * 插件按 `cfg.settingsNs || id` 存自有设置（`mergeOwnIntoCfg(cfg, b.cfg?.settingsNs || b.id)`），
@@ -867,6 +887,11 @@ export function apply(ctx) {
       const pick = bots.filter((b) => b && !b.disabled && b.cfg && (b.cfg.cwd || b.cfg.dataRoot));
       const list = pick.length ? pick : bots.filter((b) => b && b.cfg && (b.cfg.cwd || b.cfg.dataRoot));
       for (const b of list) {
+        // ★ 2026-12-05（反重力复审 Q5）：**面板保存过的 dataRoot / cwd 优先于 patch**。
+        //   面板改数据根只写自有存储、不写 patch，所以"换过数据根"的账号第一次保存时，
+        //   只读 patch 会落到旧根（那时还没有旧归属来兜）。纯只读，没配过的账号行为不变。
+        const ownRoot = ownRootOf(b);
+        if (ownRoot) return ownRoot;
         const cfg = b.cfg || {};
         if (cfg.dataRoot) return String(cfg.dataRoot);
         if (cfg.cwd) return join(absCwd(cfg.cwd) || String(cfg.cwd), 'dshqqbot');   // 与 DEFAULT_DATA_SUBDIR 一致

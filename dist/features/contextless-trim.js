@@ -45,6 +45,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { traceContextless } from './contextless-store.js';
+import { booksTrimWatermark } from './trim-watermark.js';
 /** 参与"保留最近 N 条"计数的消息型事件（与 dsh 的 SurfaceEventType 对齐） */
 const MESSAGE_TYPES = new Set(['user/message', 'assistant/message', 'system/message', 'developer/message']);
 /** 替身文本（摘要器输出；web 的「上下文已压缩」折叠块显示它） */
@@ -322,7 +323,7 @@ opts) {
         //   （不带 allowRepeat）一比对就发现自己的 end 比水位靠前，永远判「没有新历史」⇒ pending 保留
         //   ⇒ 下回合再试还是失败 ⇒ **永久卡住**（keep 填大了就复现）。
         //   现在分段路径一个字都不记，两套各管各的。
-        if (opts?.allowRepeat !== true) {
+        if (booksTrimWatermark(opts)) {
             lastTrimmedEndSeq.set(sess, end); // 记账：已压到这个 seq
             if (typeof turn === 'number')
                 lastTrimmedTurn.set(sess, turn);

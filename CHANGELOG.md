@@ -189,7 +189,32 @@ if (s.smart === true) return false;
 - 文档两处：GET 在"没有实例"时**仍会**解析根（`ensurePath` 兜底），不是"不解析"；
   幂等短路的条件补上 mtime。
 
-**测试**：`contextless-multi-instance.test.ts` 11 条 —— ① 换根后仍写回自己的根、①b 反向对照
+**第五轮（反重力人工复审 `f1db184`）—— 一句 `loaded = true` 把前三轮全击穿：**
+
+- **`[P0]` `initContextlessStore` 漏设 `loaded = true`**：只写了 `loaded = false` 让下面的重读生效，
+  读完却没置回 `true`。后果是组合性的、单看每段都不像问题：
+  ① 幂等短路 `loaded && …` 永远不成立，init 一路空转；
+  ② 紧接着任何一次 `load()` 都会**再全量重读一遍**，并在末尾 `rememberMtimes()` 把「别人刚写进去的
+  新指纹」登记成"我已经是最新"；
+  ③ 于是下一次 `init(同一个根)` 判定"磁盘没动"直接短路 ⇒ **永久读到过期旧值**。
+  这正好把第四轮"只确认真正写过的 mtime"从背后击穿。
+  新增测试 ⑪（冷启动 → 外部改 B → 只写 A → 再 `init(B)`）：**把 `loaded = true` 注释掉，⑪ 立刻变红**，
+  已实测交替验证。
+- **`[P1]` 旧 `setContextless` 的归属回落会写错根**：`refreshFromDisk` 因"外部把这个 key 删了"清掉归属后，
+  原来会退化成 `storePath`（可能是另一个**没被刷新过**的根）⇒ 把过期缓存写进别人的文件。
+  改成与 `setContextlessIn` 同口径（已有归属优先）。
+- **`[P2]` 三处加固**：`mtimeOf` → `fingerprintOf`（`mtimeMs:size`，拦住同毫秒写入）、
+  `adoptRoot` 新纳根时顺手登记指纹、`persist` 改**原子写**（tmp → rename，避免别人读到半截 JSON
+  把整份当空表）。
+- **`[P2 · Q5]` `resolveContextlessDataRoot` 先看自有存储里的 `dataRoot` / `cwd`，再回落 patch**：
+  面板改数据根只写自有存储，只读 patch 会让"换过数据根的账号"第一次保存落进旧根。
+  纯只读，没配过的账号行为不变。
+- **`[P2 · Q6]` 「要不要记水位」抽成 `trim-watermark.ts` 的 `booksTrimWatermark()` + 2 条判据级测试**：
+  坦白说它不是端到端（端到端要构造完整 session 图），但能挡住"顺手把条件删掉"这种静默回归。
+- 文档 §39 补一条边界：**插件侧读路径只走 `load()`，不查指纹** —— "面板改完立刻生效"依赖
+  ESM 模块缓存复用同一份实例；真出双实例/双进程就要重启宿主。
+
+**测试**：`contextless-multi-instance.test.ts` 12 条 —— ① 换根后仍写回自己的根、①b 反向对照
 （不带根的老 API 确实会被当前绑定带走，证明 ① 不是"两边都写"）、② 删空后不复活、③ `memoMax`
 能存下来、④ 首次写一个陌生根不会整体覆盖别人、⑤ 已有归属不会被搬走、⑥ 写一个根不会把别的根
 写成空、⑦ 别的实例改了盘之后读不能还给旧值、⑧ 写 A 不会用缓存把 B 里别人新增的条目抹掉、
