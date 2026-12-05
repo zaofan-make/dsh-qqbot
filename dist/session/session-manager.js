@@ -928,7 +928,9 @@ export class SessionManager {
             this.logger.info(`getOrCreate(forceNew): 弃档重开 key=${key} new=${rotated}`);
         }
         // 2026-09-11: 先定 sessionId, 再按「会话级」查模型路由 —— 新会话(sessionId 无 override)回落全局默认
-        const sessionId = SessionId(this.currentSessionId(key));
+        // ⚠️ 2026-12-06（审计 1.2）：这里必须是 `let` —— 下面 "create 撞已存在" 时会把 id 轮换成新的，
+        //   轮换后的 id 要回写，否则 record.sessionId 记的还是旧档，后续按它查 agent / 出站全部错位。
+        let sessionId = SessionId(this.currentSessionId(key));
         const route = this.modelResolver.getEffectiveRoute(key, sessionId);
         this.logger.info(`getOrCreate: key=${key} route=${route ? `${route.provider}/${route.model}` : 'host-default'} sessionId=${sessionId}`);
         let agent;
@@ -1015,6 +1017,11 @@ export class SessionManager {
                         this.modelResolver.setSessionCfg(key, { cwd: wantCwd });
                     }
                     catch { /* ignore */ }
+                    // ★ 2026-12-06（审计 1.2）：**轮换后的 id 必须回写外层**。
+                    //   漏了这一句，下面 `record.sessionId` 拿到的还是旧档 id（正是那个"already exists"的），
+                    //   而 agent 已经是新档 ⇒ 记录与实际会话错位：按 record.sessionId 查不到 agent、
+                    //   出站/历史对不上、重启后还会再撞一次。
+                    sessionId = rotated;
                     const created2 = await this.agents.create({
                         sessionId: rotated,
                         meta: {
