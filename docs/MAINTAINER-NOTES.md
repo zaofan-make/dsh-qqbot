@@ -5424,3 +5424,105 @@ v6 的架构比"叠三层防护"简单得多：**一个"非代码区间"扫描�
 
 **顺带一条**：解析失败时面板提示的是"文件里没有 qqbotSettingsPage"——对这三种事故**全是误导**。
 排查这类"设置页消失"时，别信那句话，直接跑 `src/settings-page-parse.test.ts` 里那套抽取逻辑看真实结果。
+
+---
+
+## §39 「先 init 再写」不是隔离 —— 写路径必须带根（2026-12-05，PR #124 / CodeRabbit 三条）
+
+> 一句话：**任何"先把模块绑到某个根、再靠这个绑定去写"的代码，在并发下都是错的。**
+> 绑定是全局的，请求是并发的；两者的交集就是串实例。
+
+### 39.1 事故形态（无上下文设置面板）
+
+桥原来的写法就是教科书式的三步：
+
+```js
+const mod = await loadContextlessStore(ns);   // 内部 initContextlessStore(dr) —— 改的是模块级 storePath
+if (body.remove) mod.clearContextless(key);
+const next = mod.setContextless(key, {...});
+```
+
+而 `setContextless` 里新 key 的归属取 `keyOwner.get(k) || storePath` —— **storePath 是模块级的**：
+
+```
+请求 A: load(nsA) 绑到 A 根 → 让出事件循环（await import / await body）
+请求 B: load(nsB) 绑到 B 根
+请求 A: setContextless() ⇒ 新会话写进 B 的文件
+```
+
+GET / POST 并发**不需要什么极端条件** —— 用户来回点两下面板就会出现。
+
+**判据**：看到「`await` 之后才读写"某个模块级变量指向的位置"」，一律按这个模式查一遍。
+
+### 39.2 修法：把根从"上下文"变成"参数"
+
+```ts
+export function setContextlessIn(dataRoot, key, patch)    // 写路径显式带根
+export function clearContextlessIn(dataRoot, key)
+```
+
+配套三件事，缺一件就还是有洞：
+
+1. **桥只算一次根**：`loadContextlessStore(ns)` 返回 `{ mod, dataRoot }`。别让调用方再调一次
+   `resolveContextlessDataRoot()` —— 两次独立求值就是两份判断（手册 §16「数据根必须只有一个真源」）；
+2. **推不出根就 fail-closed**：返回 400 + 明确错误。§26 的老规矩 ——「查不到归属，别回退到唯一/最近那个」；
+3. **老 API 保留但桥不许用**：`setContextless` / `clearContextless` 仍服务插件内部单实例路径，行为不变。
+   这条要写进**反向对照测试**（`contextless-multi-instance.test.ts` 的 ①b），否则下一个人又顺手用回去。
+
+### 39.3 「删除」也是写：空了必须落盘
+
+`persist()` 原来按"`table` 里还剩的 key"分组写文件：
+
+```js
+for (const [k, v] of table) { const owner = keyOwner.get(k) || storePath; byFile.get(owner)[k] = v; }
+if (byFile.size === 0) byFile.set(storePath, {});
+```
+
+某实例的**最后一个**会话被删掉后，它的文件不在 `byFile` 里 ⇒ **一个字节都没写** ⇒ 磁盘上还留着那条记录
+⇒ 接口返回 `removed: true`，下一次 GET 又把它读回来（用户："删不掉"）。
+
+修法：**为所有已知根补空桶**（没条目就写 `{}`）。
+
+> 通用教训：用"结果集"驱动落盘（只写"还剩什么"）时，**"什么都没有了"也是一种状态**，必须显式落盘。
+> 否则删除操作会在"删到空"这一步静默失效 —— 而它返回的还是成功。
+
+### 39.4 两套机制共用一个水位 = 互相挡
+
+`trimHistoryForContextless` 有两个水位（`lastTrimmedEndSeq` / `lastTrimmedTurn`），
+分段压缩和 AI 主动压缩**都往里记**。
+
+- 分段传 `allowRepeat: true`，检查被短路 ⇒ 它自己不怕；
+- 但它把水位推到"分段压到的最远位置"。之后 AI 的 `context_compact(keep=N)`（不带 allowRepeat）一比对，
+  `end <= 水位` ⇒ 永远判「没有新历史」⇒ **pending 保留 → 下回合再失败 → 死循环**（keep 填大一点就复现）。
+
+修法：**分段不记账**（它一次压多段、而且倒着压，本来就不能和"一次压一段、单调向后"的机制共用一把尺子）。
+
+> 通用判据：**两个机制共用一个"进度/水位/游标"时，先问它们推进的方向和粒度是不是一样。**
+> 不一样就别共用 —— 否则先跑的那个永远挡住后跑的那个，而且症状是"另一个功能悄悄不生效"。
+
+### 39.5 顺手抓到的「假接口」
+
+`setContextless` 的返回值里**漏了 `memoMax`**：`ContextlessSetting` 有这个字段、`loadFrom` 会读、
+面板 POST 也传，**唯独写回时不带** ⇒ 面板上改「备忘条数上限」，存下去就没了。
+
+漏字段靠"读代码"很难发现，用这一问就够：
+
+> **这个字段在"读 / 写 / 传"三处都出现过吗？** 只缺一处，就是假接口。
+
+### 39.6 同类排查清单（本仓库现状，2026-12-05）
+
+| 模块 | 模块级可变状态 | 状态 |
+|---|---|---|
+| `features/contextless-store.ts` | `storePath` / `table` / `keyOwner` / `roots` | ✅ 本轮修完（写路径带根 + 空桶落盘 + 重读前清 `keyOwner`） |
+| `features/schedule-store.ts` | `_stores` / `_primaryByNs` 已按 ns 分桶 | ⚠️ `_primaryDir` 仍是模块级默认值，**待核** |
+| `features/sticker-store.ts` 等 | 走 `getStickerStore(dir)` 显式传目录 | ✅ 无此问题 |
+
+**新加一个"按数据根落盘"的模块时必做四步**：
+
+1. `grep '^let '` 看有没有模块级路径/根；
+2. 有 ⇒ 写路径要么带参、要么按 ns 分桶，**不能靠"最后一次 init 绑的那个"**；
+3. 写一份"并发换根"单测（照 `contextless-multi-instance.test.ts` 的 ① 抄，含反向对照）；
+4. `persist()` 之类的落盘函数，问一句「**删到空**会写吗」。
+
+**顺带**：`initContextlessStore` 现在加了真正的幂等（`路径没变且已加载 ⇒ 直接返回`）。
+原来设置面板**每个请求**都要清表、重读所有根 —— 多实例下那是 O(实例数 × 文件) 的重复 IO。

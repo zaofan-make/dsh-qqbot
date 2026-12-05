@@ -823,14 +823,22 @@ export function apply(ctx) {
     } catch { /* 推不出来就交给 ensurePath 兜底 */ }
     return '';
   }
-  /** 确保 contextless-store 绑定到正确的数据根（幂等；路径变了会重新绑定） */
+  /**
+   * 确保 contextless-store 绑定到正确的数据根（幂等；路径变了会重新绑定）。
+   *
+   * ⚠️ 2026-12-05（CodeRabbit Major）：**绑定本身不等于隔离** —— 模块级 `storePath` 会被并发的
+   *   另一个请求改掉。所以写操作必须拿这里返回的 `dataRoot` 显式钉根
+   *   （`setContextlessIn` / `clearContextlessIn`），而不是靠"当前绑定到哪"。
+   *   根在这里一并返回，调用方不用再算一遍（也避免两次求值结果不一致）。
+   */
   async function loadContextlessStore(ns) {
     const mod = await import('./dist/features/contextless-store.js');   // ← 函数体内用真正的动态 import（不能调自己）
+    let dataRoot = '';
     try {
-      const dr = resolveContextlessDataRoot(ns);
-      if (dr) mod.initContextlessStore(dr);
+      dataRoot = resolveContextlessDataRoot(ns) || '';
+      if (dataRoot) mod.initContextlessStore(dataRoot);
     } catch { /* ignore */ }
-    return mod;
+    return { mod, dataRoot };
   }
 
   // ── QQ 群管理登录二维码 → 直接送到 dsh web 界面 ──
@@ -1057,7 +1065,7 @@ export function apply(ctx) {
       const u = new URL(req.url ?? '/', 'http://x');
       const key = (u.searchParams.get('sessionKey') || '').trim();
       const ns = u.searchParams.get('ns') || NS;
-      const mod = await loadContextlessStore(ns);   // 先 init 到同一个 dataRoot（按 ns 选实例）
+      const { mod } = await loadContextlessStore(ns);   // 先 init 到同一个 dataRoot（按 ns 选实例）
       if (!key) return writeJson(res, 200, { list: mod.listContextless() });
       const s = mod.getContextless(key);
       // ★ 2026-12-05（CodeRabbit #123 · Minor）：面板要能分辨「会话级显式设置」与「继承全局」。
@@ -1091,12 +1099,20 @@ export function apply(ctx) {
       if (!key) return writeJson(res, 400, { error: 'sessionKey required' });
       // ★ 2026-12-05（外部审查 P2）：与 GET 同口径 —— 面板会带 ns，写到该实例的数据根。
       const ns = String(body.ns || '').trim() || NS;
-      const mod = await loadContextlessStore(ns);
-      if (body.remove === true) { mod.clearContextless(key); return writeJson(res, 200, { ok: true, removed: true }); }
+      // ★★ 2026-12-05（CodeRabbit Major · 多实例并发）：写入必须**显式带上本次请求的根**。
+      //   只靠 loadContextlessStore() 绑定的模块级 storePath 是不够的 —— 两个请求交错时，
+      //   A 的新会话会写进 B 的文件（删除同理）。根推不出来就 fail-closed：按 §26 的口径，
+      //   "查不到归属"宁可报错，也不要回退到"唯一/最近那个"，那正是串实例的源头。
+      const { mod, dataRoot: dr } = await loadContextlessStore(ns);
+      if (!dr) return writeJson(res, 400, { error: '推不出该实例的数据根（检查 patch 里该 bot 的 cwd / dataRoot），未写入' });
+      if (body.remove === true) {
+        const removed = mod.clearContextlessIn(dr, key);
+        return writeJson(res, 200, { ok: true, removed: removed !== false });
+      }
       // 2026-10-01: smart = 无上下文模式·智能判断（与 window 互斥）
       // 2026-11-06: segment = 分段压缩（与 window 互斥；**与 smart 可以同时开** —— 2026-12-05 主人纠正，
       //             两者做的是不同的事：smart 决定历史怎么筛，segment 只压「上回合结束→本回合开始」那段）
-      const next = mod.setContextless(key, { enabled: body.enabled, window: body.window, smart: body.smart, memoMax: body.memoMax, segment: body.segment, segmentKeep: body.segmentKeep, segmentScoreMin: body.segmentScoreMin });
+      const next = mod.setContextlessIn(dr, key, { enabled: body.enabled, window: body.window, smart: body.smart, memoMax: body.memoMax, segment: body.segment, segmentKeep: body.segmentKeep, segmentScoreMin: body.segmentScoreMin });
       return writeJson(res, 200, { ok: true, value: next });
     } catch (e) {
       return writeJson(res, 500, { error: String((e && e.message) || e) });

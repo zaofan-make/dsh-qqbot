@@ -29,6 +29,11 @@ export interface ContextlessSetting {
     /** 备忘条数上限（面板可设；超出自动丢最旧） */
     memoMax?: number;
 }
+/**
+ * dataRoot → `contextless.json` 的完整路径。
+ * 与 `initContextlessStore` 同口径；设置面板的桥（settings-host.js）用它**按请求钉根**。
+ */
+export declare function contextlessFileOf(dataRoot: string): string;
 /** 绑定 dataRoot（apply 时调一次；之后所有读写都落在这里） */
 export declare function initContextlessStore(dataRoot: string): void;
 /** 所有已知文件路径（诊断用） */
@@ -46,10 +51,31 @@ export declare function describeStorePath(): string;
 export declare function getContextless(sessionKey: string): ContextlessSetting;
 /** 写某会话的设置（dock 面板调用；只对有值的字段覆盖） */
 export declare function setContextless(sessionKey: string, patch: Partial<ContextlessSetting>): ContextlessSetting;
+/**
+ * 在**指定实例的数据根**上写一个会话设置（2026-12-05 · CodeRabbit Major）。
+ *
+ * 为什么必须有它：`initContextlessStore` 改的是**模块级** `storePath`，而设置面板的
+ * GET / POST 是并发的 ——
+ *   · 请求 A：`load(nsA)` 把 storePath 绑到 A 根 → 让出事件循环（await import / await body）
+ *   · 请求 B：`load(nsB)` 把 storePath 绑到 B 根
+ *   · 请求 A：`setContextless()` 里新 key 的归属取 `storePath` ⇒ **A 的会话写进了 B 的文件**
+ * 删除同理（`clearContextless` 动的是共享 table + 当时绑定的 `storePath`）。
+ *
+ * 所以写入路径不能靠"当前绑定的 storePath"，必须由调用方把本次请求的根传进来。
+ * 读路径（`listContextless` / `getContextless`）不受影响：它读的是合并后的表。
+ */
+export declare function setContextlessIn(dataRoot: string, sessionKey: string, patch: Partial<ContextlessSetting>): ContextlessSetting;
 /** 全表（给 dock 面板列出来） */
 export declare function listContextless(): Record<string, ContextlessSetting>;
-/** 删某会话的设置 */
+/** 删某会话的设置（用该 key 的归属文件；未知道归属时按当前绑定的根） */
 export declare function clearContextless(sessionKey: string): boolean;
+/**
+ * 在**指定实例的数据根**上删一个会话设置（2026-12-05 · CodeRabbit Major + Minor）。
+ *
+ * 删除同样是「写」：并发下不带根就会动到别的实例的表。落盘交给 persist() ——
+ * 它会为被删空的根补写 `{}`（否则下一次 init 又把已删条目读回来，见 persist 注释）。
+ */
+export declare function clearContextlessIn(dataRoot: string, sessionKey: string): boolean;
 /** 会话是否处于"无上下文模式"（全局开 **或** 该会话单独开） */
 export declare function isContextlessActive(sessionKey: string, globalEnabled?: boolean): boolean;
 /**

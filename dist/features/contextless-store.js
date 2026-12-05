@@ -43,21 +43,34 @@ function ensurePath() {
     }
     catch { /* ignore */ }
 }
+/**
+ * dataRoot → `contextless.json` 的完整路径。
+ * 与 `initContextlessStore` 同口径；设置面板的桥（settings-host.js）用它**按请求钉根**。
+ */
+export function contextlessFileOf(dataRoot) {
+    return join(dataRoot, '.qqbot', 'contextless.json');
+}
 /** 绑定 dataRoot（apply 时调一次；之后所有读写都落在这里） */
 export function initContextlessStore(dataRoot) {
-    const next = join(dataRoot, '.qqbot', 'contextless.json');
+    const next = contextlessFileOf(dataRoot);
+    // ★ 2026-12-05：真正的幂等。设置面板每个请求都会调它，原来每次都清表重读**所有**根。
+    if (next === storePath && loaded)
+        return;
     // ⚠️ 2026-09-27 修：多实例共享一个模块级 storePath 时，后 init 的会覆盖前面的
     //   （实测：A 实例读到了 B 实例的目录）。这里改为**记住多个根**，
     //   读的时候把各根合并（同一 key 取先出现的），写的时候写回"该 key 原来所在的根"。
-    if (storePath && storePath !== next && !roots.includes(next)) {
+    if (!storePath)
+        storePath = next;
+    if (!roots.includes(storePath))
+        roots.push(storePath);
+    if (!roots.includes(next))
         roots.push(next);
-    }
-    else if (!storePath) {
-        roots.push(next);
-    }
     storePath = next;
     loaded = false;
     table.clear();
+    // ★ 2026-12-05 补：重读前必须清归属表。否则会留下指向旧文件（甚至已删除 key）的残影，
+    //   persist() 照着残影把条目写进错误的文件 —— 正是 CodeRabbit 说的那类跨实例污染。
+    keyOwner.clear();
     for (const p of roots)
         loadFrom(p);
 }
@@ -65,6 +78,14 @@ export function initContextlessStore(dataRoot) {
 const roots = [];
 /** 每个 key 归属哪个文件（写回时用它，避免把 A 实例的开关写到 B 实例目录） */
 const keyOwner = new Map();
+/** 把一个文件纳入"已知根"并读进表（幂等；**不改变** storePath） */
+function adoptRoot(file) {
+    if (!file)
+        return;
+    if (!roots.includes(file))
+        roots.push(file);
+    loadFrom(file);
+}
 /** 从某个文件读入表（已存在的不覆盖，先到的优先） */
 function loadFrom(p) {
     try {
@@ -123,7 +144,16 @@ function persist() {
             bucket[k] = v;
             byFile.set(owner, bucket);
         }
-        if (byFile.size === 0)
+        // ★ 2026-12-05（CodeRabbit Minor · 删空不落盘）：**为所有已知根补空桶**。
+        //   原来只写"还有条目的文件"：某实例的最后一个会话被删掉后，它的文件不在 byFile 里
+        //   ⇒ 文件仍留着旧条目 ⇒ 接口返回 removed:true，下一次 GET 又把它读回来（"删不掉"）。
+        //   安全性：roots 里每个文件在纳入时都 loadFrom 过 —— 它的条目要么在 table 里（于是有桶），
+        //   要么已经被删（本来就该是空的）。同一个 key 出现在两个文件时按"先到先得"去重，
+        //   把后一个写空正是期望行为。
+        for (const p of roots)
+            if (p && !byFile.has(p))
+                byFile.set(p, {});
+        if (!byFile.has(storePath))
             byFile.set(storePath, {});
         for (const [file, obj] of byFile) {
             try {
@@ -164,12 +194,15 @@ export function getContextless(sessionKey) {
     load();
     return table.get(sessionKey) ?? { ...DEFAULT_SETTING };
 }
-/** 写某会话的设置（dock 面板调用；只对有值的字段覆盖） */
-export function setContextless(sessionKey, patch) {
-    ensurePath();
-    load();
-    const cur = table.get(sessionKey) ?? { ...DEFAULT_SETTING };
-    const next = {
+/**
+ * 把一次 patch 合进当前值（纯函数：写盘与"按请求钉根"两条路径共用一份合并规则）。
+ *
+ * ⚠️ 2026-12-05 顺手补：原实现的返回值里**漏了 `memoMax`**（接口有这个字段、`loadFrom`
+ *   也读它、面板 POST 也传它，只有写回时被丢掉）—— 属于典型的"假接口"：面板上改备忘条数
+ *   上限，存下去就没了。这里补上，合并口径与 `loadFrom` 保持一致。
+ */
+function mergeSetting(cur, patch) {
+    return {
         enabled: patch.enabled === undefined ? cur.enabled : patch.enabled === true,
         window: patch.window === undefined
             ? cur.window
@@ -186,7 +219,16 @@ export function setContextless(sessionKey, patch) {
         segmentScoreMin: patch.segmentScoreMin === undefined
             ? cur.segmentScoreMin
             : (Number(patch.segmentScoreMin) > 0 ? Math.min(1, Number(patch.segmentScoreMin)) : undefined),
+        memoMax: patch.memoMax === undefined
+            ? cur.memoMax
+            : (Number(patch.memoMax) > 0 ? Number(patch.memoMax) : undefined),
     };
+}
+/** 写某会话的设置（dock 面板调用；只对有值的字段覆盖） */
+export function setContextless(sessionKey, patch) {
+    ensurePath();
+    load();
+    const next = mergeSetting(table.get(sessionKey) ?? { ...DEFAULT_SETTING }, patch);
     table.set(sessionKey, next);
     if (!keyOwner.has(sessionKey)) {
         try {
@@ -199,6 +241,30 @@ export function setContextless(sessionKey, patch) {
     persist();
     return next;
 }
+/**
+ * 在**指定实例的数据根**上写一个会话设置（2026-12-05 · CodeRabbit Major）。
+ *
+ * 为什么必须有它：`initContextlessStore` 改的是**模块级** `storePath`，而设置面板的
+ * GET / POST 是并发的 ——
+ *   · 请求 A：`load(nsA)` 把 storePath 绑到 A 根 → 让出事件循环（await import / await body）
+ *   · 请求 B：`load(nsB)` 把 storePath 绑到 B 根
+ *   · 请求 A：`setContextless()` 里新 key 的归属取 `storePath` ⇒ **A 的会话写进了 B 的文件**
+ * 删除同理（`clearContextless` 动的是共享 table + 当时绑定的 `storePath`）。
+ *
+ * 所以写入路径不能靠"当前绑定的 storePath"，必须由调用方把本次请求的根传进来。
+ * 读路径（`listContextless` / `getContextless`）不受影响：它读的是合并后的表。
+ */
+export function setContextlessIn(dataRoot, sessionKey, patch) {
+    ensurePath();
+    load(); // 先把已知根都读进来，免得 persist 时把别的根的条目抹掉
+    const file = contextlessFileOf(dataRoot);
+    adoptRoot(file); // 本请求的根可能是第一次见
+    const next = mergeSetting(table.get(sessionKey) ?? { ...DEFAULT_SETTING }, patch);
+    table.set(sessionKey, next);
+    keyOwner.set(sessionKey, file); // **显式钉住**：这次写的就是这个实例
+    persist();
+    return next;
+}
 /** 全表（给 dock 面板列出来） */
 export function listContextless() {
     load();
@@ -207,10 +273,29 @@ export function listContextless() {
         out[k] = v;
     return out;
 }
-/** 删某会话的设置 */
+/** 删某会话的设置（用该 key 的归属文件；未知道归属时按当前绑定的根） */
 export function clearContextless(sessionKey) {
     load();
     const ok = table.delete(sessionKey);
+    // ★ 2026-12-05：归属也要一起清。留着的话同一个 key 再次写入时带着旧文件路径，
+    //   persist() 会照着残影把条目写进错误的文件。
+    keyOwner.delete(sessionKey);
+    if (ok)
+        persist();
+    return ok;
+}
+/**
+ * 在**指定实例的数据根**上删一个会话设置（2026-12-05 · CodeRabbit Major + Minor）。
+ *
+ * 删除同样是「写」：并发下不带根就会动到别的实例的表。落盘交给 persist() ——
+ * 它会为被删空的根补写 `{}`（否则下一次 init 又把已删条目读回来，见 persist 注释）。
+ */
+export function clearContextlessIn(dataRoot, sessionKey) {
+    load();
+    const file = contextlessFileOf(dataRoot);
+    adoptRoot(file);
+    const ok = table.delete(sessionKey);
+    keyOwner.delete(sessionKey);
     if (ok)
         persist();
     return ok;

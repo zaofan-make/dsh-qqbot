@@ -94,6 +94,53 @@ if (s.smart === true) return false;
   `clampTextWaitMs('   ')` 现在也走默认 800（原来落 200）；同步修正 `session-manager` / `settings-host`
   里残留的「segment 与 smart 互斥」注释。
 
+### ⑦ 外部审查（CodeRabbit）第二轮：多实例并发读写 / 删空不落盘 / 分段水位
+
+**Major · 多实例并发时，无上下文设置可能写进另一个实例的数据根**
+
+面板的桥是「先 `initContextlessStore(ns)` 绑根、再读写」，而 `initContextlessStore` 改的是
+**模块级** `storePath`，GET / POST 又是并发的：
+
+```
+请求 A: load(nsA) 绑到 A 根 → 让出事件循环（await import / await body）
+请求 B: load(nsB) 绑到 B 根
+请求 A: setContextless() —— 新 key 的归属取的是"当前的" storePath(= B) ⇒ 写进 B 的文件
+```
+
+- 新增 `setContextlessIn(dataRoot, key, patch)` / `clearContextlessIn(dataRoot, key)`：
+  **写路径显式带根**，不再依赖"当前绑定到哪"（手册 §13.3④「数据根跟着请求走」）；
+- `loadContextlessStore(ns)` 改为返回 `{ mod, dataRoot }`，根只算一次，两次求值不会不一致；
+- 根推不出来时 **fail-closed**（400 + 明确错误），不回退到"唯一/最近那个" —— 按手册 §26 的口径，
+  那种回退正是串实例的源头。
+
+**Minor · 把某实例删空之后，文件没被重写 ⇒ 下次 GET 又活了**
+
+`persist()` 只为"还有条目的文件"建桶。某实例的**最后一个**会话被删掉后，它的文件不在桶里，
+旧条目原样留在磁盘上 —— 接口返回 `removed: true`，一刷新就回来了。
+
+改为：**为所有已知根补空桶**（没有条目就写 `{}`）。安全性：每个根在纳入时都 `loadFrom` 过，
+它的条目要么在表里（于是有桶），要么已经被删（本来就该空）。
+
+**Minor · 分段压缩写的水位会把 AI 主动压缩永远挡住**
+
+`trimHistoryForContextless` 的两个水位（`lastTrimmedEndSeq` / `lastTrimmedTurn`）原来**分段压缩也记**：
+
+- 分段传 `allowRepeat: true`，检查被短路，所以它自己不怕；
+- 但它把水位写到了"分段压到的最远位置"。之后 AI 登记的 `context_compact(keep=N)`（不带
+  `allowRepeat`）一比对，发现自己的 `end` 比水位靠前 ⇒ 永远判「没有新历史」⇒ **pending 保留
+  → 下回合再失败**（keep 填大一点就能复现）。
+
+改为：**分段路径一个字都不记**，两套各管各的（分段一次压多段、而且倒着压，本来就不能参与这套水位）。
+
+**顺手修一个假接口**：`setContextless` 的返回值里漏了 `memoMax` —— 接口有字段、`loadFrom` 读它、
+面板 POST 也传它，只有写回时被丢掉。面板上改「备忘条数上限」，存下去就没了（典型假接口）。已补，
+合并口径与 `loadFrom` 保持一致。
+
+**测试**：`contextless-multi-instance.test.ts` 5 条 —— ① 换根后仍写回自己的根（①② 在修复前会红，
+② 是反向对照：不带根的老 API 确实会被当前绑定带走）、③ 删空后不复活、④ `memoMax` 能存下来、
+⑤ 首次写一个陌生根不会整体覆盖别人。另有 `initContextlessStore` 改成真正的幂等（原来每个请求
+都要清表重读所有根），并在重读前 `keyOwner.clear()`，免得残影把条目写回错误的文件。
+
 ### ⚠️ 本版**没做**（issue #122 建议 2）
 
 出站兜底清洗 DSML 残尾（`/<[/]?[｜|][^｜|]{1,24}[｜|][^>]*>/g`，剥完为空就整条不发 + warn）
