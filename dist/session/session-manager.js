@@ -14,6 +14,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { deriveSessionIdFromKey } from '../shared/utils.js';
+import { resetTurnState } from './turn-activity.js';
 import { rootOf } from '../shared/root-ctx.js';
 import { absCwdOf } from '../util/abs-path.js';
 import { describeExtCommandReload, describeExtInboundReload, describeExtOutboundReload, reloadExtCommands, reloadExtInbound, reloadExtOutbound } from '../features/ext-reload.js';
@@ -553,6 +554,12 @@ export class SessionManager {
         record.handle = created;
         record.agentPreset = composed.agentPreset;
         record.lastActivity = Date.now();
+        // ★★ 2026-12-06（fork 移植 · "`/new` 之后整群静默"）：**换代必须清「回合内」状态**。
+        //   旧档的 `turn/end` 到达时按旧 sessionId 查不到记录、整条被丢弃 ⇒ `turnActive` 永远为真
+        //   ⇒ 新会话一出生就是"忙"的 ⇒ 之后每条消息都走 `inject` 塞队列、**不产生新回合**，
+        //   该群彻底哑掉（只有重启能救）。`resetTurnState` 把回合标记/输入来源/插话计数/回合起点
+        //   一次清干净。
+        resetTurnState(record);
         // ★★ 2026-11-25：/bot-new 换 agent 也不经 claimed/pre-step ⇒ 补一次 scoped 注册。
         try {
             this.syncScopedToolsOnClaim(created.agent);

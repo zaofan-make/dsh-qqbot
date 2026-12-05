@@ -1,3 +1,4 @@
+import { healStuckTurn } from '../session/turn-activity.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { dataRootOf, stickerDirOf } from './data-root.js';
 import { handleInbound, buildQuotePart } from '../transport/inbound.js';
@@ -389,6 +390,15 @@ export function debounceLayer(config, manager, logger, cooldownAt) {
                 : String(f0.msg.senderId ?? '');
             if (recPeer) {
                 const busyRec = manager.findByPeer(fKind === 'group' ? 'group' : 'c2c', recPeer);
+                // ★ 2026-12-06（fork 移植）：判忙之前先自愈 —— `turn/end` 一旦丢了（`/new` fork 是最典型的
+                //   丢法），`turnActive` 会永远为真，这里就一直判忙、消息全攒着**永不派发**，
+                //   该会话彻底哑掉、只有重启才恢复。
+                if (busyRec && healStuckTurn(busyRec)) {
+                    try {
+                        console.warn('[debounce] 卡死回合标记已自愈 peer=' + recPeer + '（turn/end 丢失？）');
+                    }
+                    catch { /* ignore */ }
+                }
                 if (busyRec?.turnActive) {
                     // ★★ 插话模式(2026-10-07 主人定, 设置项 behavior.debounce.busySendMode) ——
                     //   排队(默认/现状) vs 插话。插话 = 消息**照样先聚合**(静默秒数/条数上限都不变),

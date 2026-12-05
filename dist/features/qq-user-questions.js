@@ -1,3 +1,4 @@
+import { markTurnActive } from '../session/turn-activity.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { join } from 'node:path';
 import { readGroupMembers } from './chat-ledger.js';
@@ -723,7 +724,8 @@ export class QqUserQuestionsController {
             if (typeof agent.followup === 'function') {
                 // 唤醒路径: 与真人入站同款(置 turnActive + 刷 lastInboundAt), outbound 的 turn/end 会复位
                 rec.lastInboundAt = Date.now();
-                rec.turnActive = true;
+                // ★ 2026-12-06（fork 移植）：走 markTurnActive 记下 turnActiveAt（同上，5 处全覆盖）
+                markTurnActive(rec);
                 agent.followup(msg);
                 this.logger.info('[qq-questions] 答案已投递(她空闲 → 唤醒处理)');
                 return;

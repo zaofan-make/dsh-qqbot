@@ -28,6 +28,7 @@
  *   解析不到就沿用老逻辑(最近被 @ 的人 → 消息发送者壳 → 会话发起者)。
  */
 import type { ReplyTarget } from '@tencent-connect/qqbot-nodejs';
+import { markTurnActive } from '../session/turn-activity.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { join } from 'node:path';
 import type { QQBotSender } from '../transport/outbound-buffer.js';
@@ -808,7 +809,8 @@ export class QqUserQuestionsController {
       if (typeof agent.followup === 'function') {
         // 唤醒路径: 与真人入站同款(置 turnActive + 刷 lastInboundAt), outbound 的 turn/end 会复位
         rec.lastInboundAt = Date.now();
-        rec.turnActive = true;
+        // ★ 2026-12-06（fork 移植）：走 markTurnActive 记下 turnActiveAt（同上，5 处全覆盖）
+        markTurnActive(rec as never);
         agent.followup(msg);
         this.logger.info('[qq-questions] 答案已投递(她空闲 → 唤醒处理)');
         return;
