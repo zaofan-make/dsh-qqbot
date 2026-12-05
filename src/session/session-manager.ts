@@ -574,6 +574,11 @@ export class SessionManager {
       }
     }
 
+    // ★ 2026-12-06（CodeRabbit Minor · "/new 超时后迟到的那次会覆盖重试建的会话"）：
+    //   在**任何 await 之前**记下"我这次 fork 是从哪个档开始的"。
+    //   下面 `agents.create` 可能卡几十秒；`/new` 超时后用户会重试，第二次成功、第一次才醒过来
+    //   —— 如果直接写回，迟到的那次会把成功的那次顶掉（它建的会话成为当前、用户看到的那次被归档）。
+    const forkStartSessionId = String(record.sessionId ?? '');
     const childId = SessionId(randomUUID());
 
     const composed = await this.composePreset(this.effectivePreset(key));
@@ -589,6 +594,17 @@ export class SessionManager {
       ...(route ? { agentOptions: this.toAgentOptions(route) } : {}),
       ...(composed.setup ? { setup: composed.setup } : {}),
     });
+
+    // ★ 2026-12-06（CodeRabbit Minor）：**写回前做身份校验**。
+    //   await 期间这条记录可能已经被另一次 fork 取代（`/new` 超时 → 用户重试 → 那次先成功）。
+    //   这时本次结果已经过时：写回会把用户看到的那次顶掉。**释放自己建的那份，什么都不改**。
+    //   ⚠️ 必须排在 `setSessionId` **之前** —— 否则模型路由已经指向一个要被丢掉的档。
+    if (this.sessions.get(key) !== record || String(record.sessionId ?? '') !== forkStartSessionId) {
+      this.logger.warn(`fork 已被并发替换，丢弃本次结果: key=${key} child=${childId}（当前=${String(record.sessionId ?? '')}）`);
+      try { created.agent.cancel({ kind: 'user' }); } catch { /* ignore */ }
+      await created.dispose().catch(() => {});
+      return;
+    }
 
     this.modelResolver.setSessionId(key, childId);
 
