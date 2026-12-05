@@ -13,7 +13,7 @@
  * 存储：`{dataRoot}/.qqbot/contextless.json`，结构 `{ "<sessionKey>": { enabled, window } }`。
  *   ⚠️ 只放"开关 + 条数"，不放任何消息内容 —— 群消息内容由既有的 mediaHistoryBuffer 管。
  */
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, statSync } from 'node:fs';
 import { diagWrite } from '../shared/diag.js';
 import { join, dirname } from 'node:path';
 const DEFAULT_SETTING = { enabled: false, window: 5, smart: undefined };
@@ -53,8 +53,11 @@ export function contextlessFileOf(dataRoot) {
 /** 绑定 dataRoot（apply 时调一次；之后所有读写都落在这里） */
 export function initContextlessStore(dataRoot) {
     const next = contextlessFileOf(dataRoot);
-    // ★ 2026-12-05：真正的幂等。设置面板每个请求都会调它，原来每次都清表重读**所有**根。
-    if (next === storePath && loaded)
+    // ★ 2026-12-05：幂等短路 —— **但必须带磁盘校验**。
+    //   只看"路径没变且加载过"不够：另一份模块实例（桥 vs 插件）或另一个 dsh 进程随时会改同一个
+    //   contextless.json。那时我们按缓存读，面板会一直显示旧值；更糟的是下一次写会把旧值写回去。
+    //   所以只有**所有已知根的 mtime 都没动**才跳过。
+    if (next === storePath && loaded && !rootsChangedOnDisk())
         return;
     // ⚠️ 2026-09-27 修：多实例共享一个模块级 storePath 时，后 init 的会覆盖前面的
     //   （实测：A 实例读到了 B 实例的目录）。这里改为**记住多个根**，
@@ -73,6 +76,7 @@ export function initContextlessStore(dataRoot) {
     keyOwner.clear();
     for (const p of roots)
         loadFrom(p);
+    rememberMtimes();
 }
 /** 已知的数据根文件路径（多实例场景下不止一个） */
 const roots = [];
@@ -130,44 +134,80 @@ function load() {
     const targets = [storePath, ...roots].filter(Boolean);
     for (const p of targets)
         loadFrom(p);
+    rememberMtimes();
+}
+/**
+ * 各已知根上次读 / 写时的 mtime（2026-12-05 · CodeRabbit Major）。
+ * 用来回答一个只有文件系统能回答的问题：**我读过之后，别人改过它吗？**
+ */
+const rootMtimes = new Map();
+function mtimeOf(p) {
+    try {
+        return p && existsSync(p) ? statSync(p).mtimeMs : 0;
+    }
+    catch {
+        return 0;
+    }
+}
+function rememberMtimes() {
+    for (const p of roots)
+        rootMtimes.set(p, mtimeOf(p));
+}
+/** 已知根里有没有文件在我们读过之后被改过（另一份模块实例 / 另一个进程） */
+function rootsChangedOnDisk() {
+    for (const p of roots)
+        if (mtimeOf(p) !== (rootMtimes.get(p) ?? 0))
+            return true;
+    return false;
+}
+/**
+ * 写之前把某个文件**按磁盘重建**（2026-12-05 · CodeRabbit Major）。
+ *
+ * 缓存里的值可能就是旧的：桥和插件是两份模块实例，另一边（或用户另开的 dsh）改过文件而我们
+ * 没重读。拿旧值 merge 再写回 = 把对方那次修改抹掉。真实症状：只需提交 `window=9`，
+ * 磁盘上已经被改成 `enabled:false` 的那条却被缓存里的 `enabled:true` 覆盖回去。
+ * 所以**写路径**必须先按磁盘刷新目标文件，再 merge。
+ */
+function refreshFromDisk(file) {
+    if (!file)
+        return;
+    for (const k of Array.from(table.keys())) {
+        if (keyOwner.get(k) === file) {
+            table.delete(k);
+            keyOwner.delete(k);
+        }
+    }
+    loadFrom(file);
+    rootMtimes.set(file, mtimeOf(file));
 }
 function persist(touched) {
     try {
         ensurePath();
         if (!storePath)
             return;
-        // 按"key 归属的文件"分组写回：避免多实例互相覆盖（A 实例的开关写进了 B 实例的目录）
-        const byFile = new Map();
-        for (const [k, v] of table) {
-            const owner = keyOwner.get(k) || storePath;
-            const bucket = byFile.get(owner) ?? {};
-            bucket[k] = v;
-            byFile.set(owner, bucket);
-        }
-        // ★ 2026-12-05（CodeRabbit Major · 空桶会覆盖别人刚写的）：**只补本次涉及的文件**。
-        //
-        //   上一版图省事，给"所有已知根"里没条目的补 `{}` —— 那是错的：`roots` 只代表"本模块实例
-        //   读过的文件"，不代表"文件里现在只有这些"。同一进程里的另一份模块实例（桥 vs 插件）、
-        //   或者用户另开的 dsh，都可能在我们读完之后往那个根写过会话；我们再拿 `{}` 覆盖它，
-        //   就是**用一份过期快照抹掉别人的数据**。
-        //
-        //   真实需求只有一半：「**本次删掉的那个文件**要重写成空」，别的根一律不碰。
-        const blanks = new Set();
+        // ★ 2026-12-05（CodeRabbit Major · 只写本次涉及的文件）：
+        //   上一版虽然把"补空桶"限定在 touched，但**写回**仍然按 table 全量分组 —— 只要某个文件
+        //   在缓存里还有条目（可能是别的模块实例读完之后又被改过的），就会被这份过期快照整个覆盖。
+        //   现在只写 touched 里的文件，其余文件**一个字节都不碰**；touched 里没条目的照样写 `{}`
+        //   （"删到空"必须落盘，否则下次 init 又读回来）。
+        const files = new Set();
         for (const p of (touched ?? [storePath]))
             if (p)
-                blanks.add(p);
-        if (!blanks.size)
-            blanks.add(storePath);
-        for (const p of blanks)
-            if (!byFile.has(p))
-                byFile.set(p, {});
-        for (const [file, obj] of byFile) {
+                files.add(p);
+        if (!files.size)
+            files.add(storePath);
+        for (const file of files) {
+            const obj = {};
+            for (const [k, v] of table)
+                if ((keyOwner.get(k) || storePath) === file)
+                    obj[k] = v;
             try {
                 ensureDir(file);
                 writeFileSync(file, JSON.stringify(obj, null, 2), 'utf8');
             }
             catch { /* 单个文件失败不影响其它 */ }
         }
+        rememberMtimes();
     }
     catch { /* 写失败不影响运行 */ }
 }
@@ -234,6 +274,8 @@ function mergeSetting(cur, patch) {
 export function setContextless(sessionKey, patch) {
     ensurePath();
     load();
+    const owner = keyOwner.get(sessionKey) || storePath;
+    refreshFromDisk(owner); // 写前以磁盘为准，别拿过期缓存 merge
     const next = mergeSetting(table.get(sessionKey) ?? { ...DEFAULT_SETTING }, patch);
     table.set(sessionKey, next);
     if (!keyOwner.has(sessionKey)) {
@@ -244,7 +286,7 @@ export function setContextless(sessionKey, patch) {
         }
         catch { /* ignore */ }
     }
-    persist([keyOwner.get(sessionKey) || storePath]);
+    persist([keyOwner.get(sessionKey) || owner]);
     return next;
 }
 /**
@@ -265,18 +307,19 @@ export function setContextlessIn(dataRoot, sessionKey, patch) {
     load(); // 先把已知根都读进来，免得 persist 时把别的根的条目抹掉
     const file = contextlessFileOf(dataRoot);
     adoptRoot(file); // 本请求的根可能是第一次见
-    const next = mergeSetting(table.get(sessionKey) ?? { ...DEFAULT_SETTING }, patch);
-    table.set(sessionKey, next);
     // ★ 2026-12-05（CodeRabbit Major · 已有归属优先）：这个 key 若**原本就住在另一个已知文件里**，
     //   那是"读盘读出来的事实"；而本次请求的根是从 patch 推出来的（`cwd` / `dataRoot` 可能
     //   滞后于面板已保存的值）。无条件 `keyOwner.set(key, file)` 会有两个后果：
     //     ① 设置被搬到旧根，插件按新根读 ⇒ 重启后"这条会话的设置丢了"；
     //     ② 旧文件没被写、新文件多一条 ⇒ 两份不一致。
     //   所以：只在**没有归属**时才钉根；已有归属一律以它为准。
-    const owner = keyOwner.get(sessionKey);
-    if (!owner)
-        keyOwner.set(sessionKey, file);
-    const target = owner || file;
+    const owner = keyOwner.get(sessionKey) || file;
+    refreshFromDisk(owner); // ★ 写前以磁盘为准（别拿过期缓存 merge）
+    const next = mergeSetting(table.get(sessionKey) ?? { ...DEFAULT_SETTING }, patch);
+    table.set(sessionKey, next);
+    const target = keyOwner.get(sessionKey) || owner;
+    if (!keyOwner.has(sessionKey))
+        keyOwner.set(sessionKey, target);
     persist([target]);
     return next;
 }
@@ -292,6 +335,7 @@ export function listContextless() {
 export function clearContextless(sessionKey) {
     load();
     const owner = keyOwner.get(sessionKey) || storePath;
+    refreshFromDisk(owner); // 删除同样以磁盘为准（否则可能"删了个影子"）
     const ok = table.delete(sessionKey);
     // ★ 2026-12-05：归属也要一起清。留着的话同一个 key 再次写入时带着旧文件路径，
     //   persist() 会照着残影把条目写进错误的文件。
@@ -311,6 +355,7 @@ export function clearContextlessIn(dataRoot, sessionKey) {
     const file = contextlessFileOf(dataRoot);
     adoptRoot(file);
     const owner = keyOwner.get(sessionKey) || file;
+    refreshFromDisk(owner); // 删除同样以磁盘为准
     const ok = table.delete(sessionKey);
     keyOwner.delete(sessionKey);
     // 只重写"这条记录真正被删掉的那个文件"，别的根一个字都不碰

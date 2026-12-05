@@ -786,6 +786,32 @@ export function apply(ctx) {
   //   contextless-store 的 ensurePath() 只能兜底到 {DSH_HOME}，于是"面板保存"写一个文件、
   //   "插件实际读取"读另一个文件 → 表现为保存无效 / 开关显示不一致（2026-09-27 实测）。
   /**
+   * YAML 标量去引号（2026-12-05 · CodeRabbit Minor）。
+   *
+   * 本插件自己写 patch 时用的是 `yq()`（见 L1401 `${pad4}settingsNs: ${yq(id)}`），
+   * 写出来是 `settingsNs: "im-qqbot-2"`；`parsePatchFrom` 把那对引号**原样留在值里**。
+   * 于是 `nsOf(b) === want` 永远不等 —— 裸值 / 单引号 / 双引号必须归一化后再比。
+   */
+  function yamlScalar(v) {
+    let s = String(v == null ? '' : v).trim();
+    if (s.length >= 2) {
+      const q1 = s[0];
+      const q2 = s[s.length - 1];
+      if ((q1 === '"' && q2 === '"') || (q1 === "'" && q2 === "'")) s = s.slice(1, -1).trim();
+    }
+    return s;
+  }
+  /**
+   * 与实例标识比较：`cfg.settingsNs` 和 `id` **都算**（2026-12-05 · CodeRabbit Major）。
+   *
+   * `/accounts` 给面板的 `ns` 是 `b.id`，而实例可能显式配了与 id 不同的 `settingsNs`
+   * （主实例就不写 settingsNs）。只比其中一个，就会出现"面板请求被判未知 ⇒ 404"。
+   */
+  function nsMatches(b, want) {
+    if (!want) return false;
+    return yamlScalar(b && b.cfg && b.cfg.settingsNs) === want || yamlScalar(b && b.id) === want;
+  }
+  /**
    * `ns` 是不是一个**真实存在的实例标识**（2026-12-05 · CodeRabbit）。
    *
    * 为什么要单独判：`resolveContextlessDataRoot(ns)` 匹配不上时会**回退到第一个启用实例** ——
@@ -800,7 +826,7 @@ export function apply(ctx) {
     try {
       const parsed = parsePatch();
       const botsAll = (parsed && Array.isArray(parsed.bots)) ? parsed.bots : [];
-      return botsAll.some((b) => String((b && b.cfg && b.cfg.settingsNs) || (b && b.id) || '') === want);
+      return botsAll.some((b) => nsMatches(b, want));
     } catch {
       return false;
     }
@@ -813,8 +839,10 @@ export function apply(ctx) {
       //   GET/POST 必须读写**同一个实例**的目录，否则会出现"读 B 的 globalSmart、
       //   contextless.json 却写进 A 的目录"。ns 匹配不上就退回原来的"第一个启用实例"。
       const want = String(ns || '').trim();
-      const nsOf = (b) => String((b && b.cfg && b.cfg.settingsNs) || (b && b.id) || '');
-      const scoped = want ? botsAll.filter((b) => nsOf(b) === want) : [];
+      // 与 isKnownNs 用同一套比较（见 nsMatches）：`settingsNs` 可以是带引号的 YAML 标量，
+      // 而 `/accounts` 给面板的是 `id` —— 两边都得认，否则"校验通过、scoped 却为空"，
+      // 解析会回退到第一个启用实例（多实例下就是写进别人家）。
+      const scoped = want ? botsAll.filter((b) => nsMatches(b, want)) : [];
       const bots = scoped.length ? scoped : botsAll;
       // 优先取"未禁用"的实例，其次任意一个有 cwd 的
       const pick = bots.filter((b) => b && !b.disabled && b.cfg && (b.cfg.cwd || b.cfg.dataRoot));

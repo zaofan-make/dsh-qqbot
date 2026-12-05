@@ -12,7 +12,7 @@
  * 修法：写路径显式带根（`setContextlessIn` / `clearContextlessIn`），存储层不再依赖
  * "当前绑定到哪"。手册 §13.3④「数据根跟着请求走」与 §26「模块级可变状态按实例分桶」。
  *
- * 这里钉住七条（①①②③⑤⑥ 在修复前会红）：
+ * 这里钉住九条（①①②③⑤⑥⑦⑧ 在修复前会红）：
  *   ① 并发换根后，写请求仍落回自己的根
  *   ①b 反向对照：不带根的老 API 确实会被"当前绑定"带走（所以桥不能用它）
  *   ② 某实例的最后一个会话被删掉后，它的文件被重写成 `{}`，重新加载不会复活
@@ -20,6 +20,8 @@
  *   ④ 首次写一个从未 init 过的根，会先读它已有的条目，不会把别人的数据整体覆盖
  *   ⑤ 已有归属的会话不会被"另一个根"搬走（面板 ns 给错时不丢设置）
  *   ⑥ 写一个根时不会把别的根写成空（别的进程刚写进去的不能抹）
+ *   ⑦ 别的模块实例改了盘上文件后，读不能还给旧值（幂等短路必须带 mtime 校验）
+ *   ⑧ 写 A 时不能用缓存把 B 里别人的新增条目抹掉（persist 只写本次涉及的文件）
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -161,5 +163,43 @@ describe('contextless-store · 多实例并发', () => {
 
     expect(fileOf(rootB)['foreign-6']).toBeDefined();
     expect(fileOf(rootA)['k-a6']).toBeDefined();
+  });
+
+  it('⑦ 别的模块实例改了盘上文件之后，读不能还给我旧值', async () => {
+    const root = mkRoot('r7');
+    initContextlessStore(root);
+    setContextlessIn(root, 'k7', { enabled: true, window: 3 });
+    expect(getContextless('k7').enabled).toBe(true);
+
+    // 模拟"桥的另一份模块实例 / 用户另开的 dsh"把 enabled 改成 false
+    await new Promise((r) => setTimeout(r, 20));   // 让 mtime 真的变
+    writeFileSync(contextlessFileOf(root), JSON.stringify({ k7: { enabled: false, window: 3 } }), 'utf8');
+
+    // 面板下一次请求就会调 init —— 必须发现磁盘变了（只比"路径 + loaded"是发现不了的）
+    initContextlessStore(root);
+    expect(getContextless('k7').enabled).toBe(false);
+  });
+
+  it('⑧ 写 A 的时候不会用缓存把 B 里别人的新增条目抹掉', async () => {
+    const rootA = mkRoot('a8');
+    const rootB = mkRoot('b8');
+    initContextlessStore(rootA);
+    initContextlessStore(rootB);
+    setContextlessIn(rootB, 'k-b8', { enabled: true });   // B 有条目进了缓存
+
+    await new Promise((r) => setTimeout(r, 20));
+    // 另一份模块实例往 B 又加了一条（我们的缓存里没有它）
+    const cur = fileOf(rootB) as Record<string, unknown>;
+    writeFileSync(
+      contextlessFileOf(rootB),
+      JSON.stringify({ ...cur, 'k-b8-new': { enabled: true, window: 8 } }),
+      'utf8',
+    );
+
+    // 现在去写 A。修复前 persist() 会按 table 全量分组 ⇒ B 被整份写回 ⇒ 新增那条丢了。
+    setContextlessIn(rootA, 'k-a8', { enabled: true });
+
+    expect(fileOf(rootB)['k-b8-new']).toBeDefined();
+    expect(fileOf(rootA)['k-a8']).toBeDefined();
   });
 });
