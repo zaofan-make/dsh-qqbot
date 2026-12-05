@@ -155,7 +155,10 @@ export function startJoinRequestPolling(manager, config, logger) {
                     continue;
                 }
                 // 真要报了才记 seen（并且只留**最近** 200 条）
-                state.seen[gid] = [...(state.seen[gid] ?? []), ...fresh.map((f) => f.join_request_id)].slice(-200);
+                // ★ 2026-12-06（CodeRabbit）：先 delete 再赋，把这个群**移到键序末尾** —— 否则 saveState 的 `slice(-30)` 是按**首次插入顺序**裁，活跃的群会被当成最旧的丢掉。
+                const prevSeen = state.seen[gid] ?? [];
+                delete state.seen[gid];
+                state.seen[gid] = [...prevSeen, ...fresh.map((f) => f.join_request_id)].slice(-200);
                 persist();
                 // 组装待办条目(与事件链路同形, 落盘共享)
                 const items = fresh.map((it) => ({

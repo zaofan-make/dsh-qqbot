@@ -8,15 +8,28 @@
  *    默认 **20 分钟**，可用 `QQBOT_TURN_STALE_MS` 覆盖（下限 60 秒）。
  */
 export const TURN_STALE_MS = Math.max(60_000, Number(process.env.QQBOT_TURN_STALE_MS) || 20 * 60_000);
-/** 置「回合进行中」，并记下这一次活跃的时刻（卡死判定用） */
-export function markTurnActive(record, now = Date.now()) {
+/** 置「回合进行中」。`refresh=false` 用于"插话"—— 只保持忙标记，**不**刷新时间戳（见下）。 */
+export function markTurnActive(record, now = Date.now(), opts) {
     record.turnActive = true;
-    record.turnActiveAt = now;
+    // ★ 2026-12-06（CodeRabbit Major）：**插话不能刷新时间戳**。
+    //   入站每来一条都刷的话，只要用户一直说话（间隔 < 阈值），卡死判定永远命中不了 ⇒
+    //   会话永远哑着（消息全被 inject 进一个不存在的回合）。只有"真正新开一个回合"才该刷新。
+    if (opts?.refresh !== false)
+        record.turnActiveAt = now;
 }
-/** 复位「回合进行中」标记与时间戳 */
+/**
+ * 宿主**有进展**（`assistant/*`、`tool/*` 事件）—— 刷新 `turnProgressAt`，并按需保持忙标记。
+ * 长工具期间靠它把"卡死"的时间线往后推，避免把"正在跑的长回合"误判成卡死。
+ */
+export function noteTurnProgress(record, now = Date.now()) {
+    record.turnActive = true;
+    record.turnProgressAt = now;
+}
+/** 复位「回合进行中」标记与两个时间戳 */
 export function clearTurnActive(record) {
     record.turnActive = false;
     record.turnActiveAt = undefined;
+    record.turnProgressAt = undefined;
 }
 /**
  * 把一整组「回合内」状态清干净。
@@ -42,25 +55,33 @@ export function resetTurnState(record, opts) {
     record.turnStartAt = undefined;
 }
 /**
- * 标记为活跃、但已经超过 `staleMs` 没有任何新的置位 ⇒ 视为卡死。
- * 没有时间戳的（老记录 / 非入站路径置的位）**不算**卡死 —— 没有依据就不乱清。
+ * 标记为活跃、但**宿主已经很久没有任何进展** ⇒ 视为卡死。
+ *
+ * 判据取 `max(turnActiveAt, turnProgressAt)`：
+ *   · 长工具期间 `tool/call` → `tool/result` 会刷新 `turnProgressAt` ⇒ 不误判（不会打断插话）；
+ *   · `turn/end` 丢了之后，用户再怎么发消息也只在"插话"路径、不刷新任何时间戳 ⇒ 超时能自愈。
+ * 两个时间戳都没有的老记录**不算**卡死 —— 没有依据就不乱清。
  */
 export function isTurnStale(record, now = Date.now(), staleMs = TURN_STALE_MS) {
     if (record.turnActive !== true)
         return false;
-    const at = record.turnActiveAt;
-    if (typeof at !== 'number')
+    const at = Math.max(typeof record.turnActiveAt === 'number' ? record.turnActiveAt : 0, typeof record.turnProgressAt === 'number' ? record.turnProgressAt : 0);
+    if (!at)
         return false;
     return now - at > staleMs;
 }
 /**
  * 判忙 / 派发之前调它：卡死就地复位。
+ *
+ * ⚠️ 用 `keepOrigin`：`turnOrigin` / `interjectLifted` / `turnStartAt` 描述的是「本回合从哪来」，
+ *   与"忙不忙"无关。全量清会让 `outbound.send()` 的 `qqActiveThisTurn` 变 false ⇒
+ *   勾了 `webTurnSilent` 的用户会吞掉该回合此后的正文（CodeRabbit 抓到的）。
  * @returns 刚才是不是清掉了一个卡死的标记（调用方据此留痕，别静默）
  */
 export function healStuckTurn(record, now = Date.now(), staleMs = TURN_STALE_MS) {
     if (!isTurnStale(record, now, staleMs))
         return false;
-    resetTurnState(record);
+    resetTurnState(record, { keepOrigin: true });
     return true;
 }
 //# sourceMappingURL=turn-activity.js.map

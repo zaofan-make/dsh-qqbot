@@ -25,9 +25,16 @@ import type { SessionRecord } from './types.js';
  *    默认 **20 分钟**，可用 `QQBOT_TURN_STALE_MS` 覆盖（下限 60 秒）。
  */
 export declare const TURN_STALE_MS: number;
-/** 置「回合进行中」，并记下这一次活跃的时刻（卡死判定用） */
-export declare function markTurnActive(record: SessionRecord, now?: number): void;
-/** 复位「回合进行中」标记与时间戳 */
+/** 置「回合进行中」。`refresh=false` 用于"插话"—— 只保持忙标记，**不**刷新时间戳（见下）。 */
+export declare function markTurnActive(record: SessionRecord, now?: number, opts?: {
+    refresh?: boolean;
+}): void;
+/**
+ * 宿主**有进展**（`assistant/*`、`tool/*` 事件）—— 刷新 `turnProgressAt`，并按需保持忙标记。
+ * 长工具期间靠它把"卡死"的时间线往后推，避免把"正在跑的长回合"误判成卡死。
+ */
+export declare function noteTurnProgress(record: SessionRecord, now?: number): void;
+/** 复位「回合进行中」标记与两个时间戳 */
 export declare function clearTurnActive(record: SessionRecord): void;
 /**
  * 把一整组「回合内」状态清干净。
@@ -47,12 +54,20 @@ export declare function resetTurnState(record: SessionRecord, opts?: {
     keepOrigin?: boolean;
 }): void;
 /**
- * 标记为活跃、但已经超过 `staleMs` 没有任何新的置位 ⇒ 视为卡死。
- * 没有时间戳的（老记录 / 非入站路径置的位）**不算**卡死 —— 没有依据就不乱清。
+ * 标记为活跃、但**宿主已经很久没有任何进展** ⇒ 视为卡死。
+ *
+ * 判据取 `max(turnActiveAt, turnProgressAt)`：
+ *   · 长工具期间 `tool/call` → `tool/result` 会刷新 `turnProgressAt` ⇒ 不误判（不会打断插话）；
+ *   · `turn/end` 丢了之后，用户再怎么发消息也只在"插话"路径、不刷新任何时间戳 ⇒ 超时能自愈。
+ * 两个时间戳都没有的老记录**不算**卡死 —— 没有依据就不乱清。
  */
 export declare function isTurnStale(record: SessionRecord, now?: number, staleMs?: number): boolean;
 /**
  * 判忙 / 派发之前调它：卡死就地复位。
+ *
+ * ⚠️ 用 `keepOrigin`：`turnOrigin` / `interjectLifted` / `turnStartAt` 描述的是「本回合从哪来」，
+ *   与"忙不忙"无关。全量清会让 `outbound.send()` 的 `qqActiveThisTurn` 变 false ⇒
+ *   勾了 `webTurnSilent` 的用户会吞掉该回合此后的正文（CodeRabbit 抓到的）。
  * @returns 刚才是不是清掉了一个卡死的标记（调用方据此留痕，别静默）
  */
 export declare function healStuckTurn(record: SessionRecord, now?: number, staleMs?: number): boolean;

@@ -1,4 +1,4 @@
-import { clearTurnActive, markTurnActive } from '../session/turn-activity.js';
+import { clearTurnActive, noteTurnProgress } from '../session/turn-activity.js';
 import { resolve as resolvePath } from 'node:path';
 import { OutboundBuffer, sendRichOutbound } from './outbound-buffer.js';
 import { containsMedia, normalizeMediaMarkers, parseOutbound, collectRecallIndices, resolveSource } from './rich-media.js';
@@ -614,7 +614,7 @@ class OutboundRouter {
             // ★ 2026-12-06（fork 移植）：置位统一走 markTurnActive（记 turnActiveAt 供超时自愈）。
             //   注意这里是"回合有进展"的刷新点 —— 长工具跑完会有 tool/result，时间戳跟着往前走，
             //   所以 20 分钟的阈值只在"真的一个事件都没有"时才会命中。
-            markTurnActive(record);
+            noteTurnProgress(record);
         }
         // 完全不出站(silent)= 照常思考但所有回复不向 QQ 发(静默潜水; dock/web 仍可见思考流);
         // 完全不思考(nothink)= QQ 入站根本不唤醒 LLM(见 inbound), 这里防御性兜底同样吞。

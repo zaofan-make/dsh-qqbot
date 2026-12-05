@@ -1031,6 +1031,7 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
                             logger.warn('[价值评分] 低分但会话无 append 能力 —— 仍然不唤醒(这条可能不进上下文)');
                         }
                         record.lastInboundAt = Date.now();
+                        record.lastSenderId = String(msg.senderId ?? ''); // 2026-12-06 记下本次发言者（isOwner 判主用，别用 senderId）
                         logger.debug(`[价值评分] 不唤醒 ${sc ? sc.score.toFixed(2) : `无分`}<${minScore} (gate=block, appended=${appended}): key=${scope}:${peerId} "${plain.slice(0, 30)}"`);
                         // ⚠️ 2026-09-13(主人要求"没产生回复就别消耗回复冷却"): 上游派发时戳了一枚群冷却,
                         //    既然这次**没唤醒=没回复**, 就把那枚冷却还回去 —— 否则一条低分闲聊会白让群里静默 90 秒。
@@ -1086,6 +1087,7 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
             //   它还在群历史里，下次真人消息唤醒时由 [历史] 段带入正文。
             if (skipSilentAppend(a, logger, 'nothink')) {
                 record.lastInboundAt = Date.now();
+                record.lastSenderId = String(msg.senderId ?? ''); // 2026-12-06 记下本次发言者（isOwner 判主用，别用 senderId）
                 return;
             }
             try {
@@ -1097,6 +1099,7 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
                     catch { /* 超时/异常放弃写回 */ }
                 }
                 record.lastInboundAt = Date.now();
+                record.lastSenderId = String(msg.senderId ?? ''); // 2026-12-06 记下本次发言者（isOwner 判主用，别用 senderId）
                 const _evB = sess.append('user/message', message, { surfaceOp: 'append' });
                 try {
                     noteSegmentScore(sess, _evB?.seq, inboundScore);
@@ -1118,6 +1121,7 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
         }
         // 无 append 能力 → 兜底照常 followup(保证消息不丢, 但会唤醒; 罕见路径)
         record.lastInboundAt = Date.now();
+        record.lastSenderId = String(msg.senderId ?? ''); // 2026-12-06 记下本次发言者（isOwner 判主用，别用 senderId）
         // ★ 2026-12-06（fork 移植）：判「回合在不在跑」之前先自愈 —— 上一回合的 turn/end 丢了的话，
         //   turnActive 会一直是真，这条消息就会被当成"插话"塞进一个根本不存在的回合。
         if (healStuckTurn(record)) {
@@ -1131,7 +1135,7 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
         const wasTurnActiveNothink = record.turnActive === true;
         // ★ 2026-12-06（fork 移植）：置位统一走 markTurnActive —— 它会同时记下 turnActiveAt，
         //   否则 turn/end 一丢这个标记就永远为真、该会话彻底哑掉（只能重启救）。
-        markTurnActive(record);
+        markTurnActive(record, Date.now(), { refresh: !wasTurnActiveNothink });
         // ★ issue #90：回合进行中 → inject 插进当前回合，不 followup。
         //   理由：followup 进 next-turn 队列，而宿主 `claim()` 对 next-turn **每次只取 1 条**
         //   （next-step 才是全取）⇒ 同回合堆多条会被静默挤掉。inject 走的正是 next-step。
@@ -1160,6 +1164,7 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
         return;
     }
     record.lastInboundAt = Date.now();
+    record.lastSenderId = String(msg.senderId ?? ''); // 2026-12-06 记下本次发言者（isOwner 判主用，别用 senderId）
     // ★ issue #90：先记下进来时回合是否已在跑（必须在下面置 true 之前）。
     // ★ 2026-12-06（fork 移植）：同样先自愈卡死标记，否则这条消息会被塞进一个早就不存在的回合。
     if (healStuckTurn(record)) {
@@ -1171,7 +1176,7 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
     const wasTurnActive = record.turnActive === true;
     // 置回合活跃(消息聚合, 2026-09-07): followup 发出即算回合开始, debounce 见忙攒消息; turn/end 由 outbound 复位
     // ★ 2026-12-06（fork 移植）：走 markTurnActive，顺带记 turnActiveAt（超时自愈的依据）。
-    markTurnActive(record);
+    markTurnActive(record, Date.now(), { refresh: !wasTurnActive });
     // ★ 2026-11-05：标记**本回合由 QQ 入站触发**（配合设置项 `webTurnSilent`：
     //   只有 `turnOrigin==='qq'` 的回合正文块才发 QQ；web/桌面界面发起的回合没有这一步 → 静默）。
     //   定时任务/面板任务那种伪造入站也走这里 ⇒ 它们照常发 QQ（不是"web 回合"）。

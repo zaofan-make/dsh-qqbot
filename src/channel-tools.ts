@@ -219,6 +219,11 @@ setMaterialTargetFactory(() => {
  *   · `env.isOwner` 恒 `false`；
  *   · `env.user.isOwner` 恒 `false`。
  * 抽成一个函数，避免同一语义在同一文件里被实现四遍（那种只要改一处就等于没改）。
+ *
+ * ⚠️⚠️ 调用方只能传**当前发言人**的 id（`record.lastSenderId`），**绝不能**传
+ *   `record.senderId` —— 后者是**建会话时**记的人，群会话复用时不更新，群友触发扩展会读到
+ *   主人的 id ⇒ 被判成主人 ⇒ 拿到主人权限（2026-12-06 CodeRabbit 抓到的安全回归）。
+ *   拿不到 `lastSenderId` 时一律返回空数组（fail-closed）。
  */
 function ownerWhitelistOf(mgr: unknown): string[] {
   const raw = (mgr as { config?: { groupAdmin?: { owners?: unknown } } } | undefined)
@@ -3331,7 +3336,7 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
                 groupAdmin?: { apiCall?: (m: 'GET' | 'POST' | 'PATCH' | 'DELETE', p: string, b?: unknown) => Promise<unknown> };
               } | undefined;
               const recAny = sess?.rec as unknown as {
-                scope?: string; peerId?: string; senderId?: string; agent?: unknown; replyTarget?: unknown;
+                scope?: string; peerId?: string; senderId?: string; lastSenderId?: string; agent?: unknown; replyTarget?: unknown;
               } | undefined;
               const ga = mgr?.groupAdmin;
               const caps = makeExtCaps({
@@ -3349,7 +3354,7 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
                 //   **行为变更**：修完这里会真的按白名单判；之前依赖"恒 false"的扩展测试要跟着改。
                 isOwner: (() => {
                   const wl = ownerWhitelistOf(mgr);
-                  return !!recAny?.senderId && wl.includes(String(recAny.senderId));
+                  return !!String(recAny?.lastSenderId ?? "") && wl.includes(String(recAny?.lastSenderId));
                 })(),
                 senderOpenid: recAny?.senderId,
                 userOpenid: recAny?.senderId,
@@ -3381,7 +3386,7 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
                   // ★ 同上（审计 1.7④）：真源是 config.groupAdmin.owners，不是顶层 config.owners。
                   isOwner: (() => {
                     const wl = ownerWhitelistOf(mgr);
-                    return !!recAny?.senderId && wl.includes(String(recAny.senderId));
+                    return !!String(recAny?.lastSenderId ?? "") && wl.includes(String(recAny?.lastSenderId));
                   })(),
                 },
                 peer: {

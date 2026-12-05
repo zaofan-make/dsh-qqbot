@@ -126,12 +126,25 @@ export function noteSegmentItem(sessionKey: unknown, item: SegmentItem, isOwner:
   let seg = pending.get(k);
   if (!seg) { seg = { items: [], ownerCount: 0, total: 0, seen: new Set() }; pending.set(k, seg); }
   // 同一条重复入站（重试/聚合）只记一次。
-  // ★ 2026-12-06（审计 1.7③）：改看 `seen`，别再看 `items` —— 上面 L94 的注释早就写明
-  //   「`items` 有 MAX_PENDING 截断，被挤出去的 id 再重投一次会重复记」，但代码一直没跟上：
-  //   一段里超过 500 条之后，每条重投都会被当作新消息，`total` 虚高、同一条进两次。
+  // ★ 2026-12-06（审计 1.7③ + CodeRabbit）：改看 `seen`，别再看 `items` —— 上面 L94 的注释
+  //   早就写明「`items` 有 MAX_PENDING 截断，被挤出去的 id 再重投一次会重复记」，但代码一直没跟上。
   //   `seen` 与 seg 同生命周期（`pending.delete(k)` 时一起释放），不会跨段残留。
   if (seg.seen.has(item.id)) return;
   seg.seen.add(item.id);
+  // ★ 2026-12-06（CodeRabbit · 内存上界）：`seen` 必须**有界**。
+  //   一段里持续收消息、却长时间不触发唤醒的会话，`seen` 会随消息数无限涨，
+  //   而 `MAX_PENDING` 只截断 `items` —— 那道"防永远不唤醒的会话吃内存"的护栏就失效了。
+  //   这里按 `MAX_PENDING * 4` 封顶，超出就按**插入序**丢最旧的：去重窗口仍然是"最近若干千条"，
+  //   正好覆盖重投窗口（重投只会发生在很近的时间范围内）。
+  if (seg.seen.size > MAX_PENDING * 4) {
+    const extra = seg.seen.size - MAX_PENDING * 4;
+    let dropped = 0;
+    for (const k of seg.seen) {
+      if (dropped >= extra) break;
+      seg.seen.delete(k);
+      dropped += 1;
+    }
+  }
   seg.items.push(item);
   seg.total += 1;                     // ★ 独立累计（不受 items 截断影响）
   if (isOwner) seg.ownerCount += 1;

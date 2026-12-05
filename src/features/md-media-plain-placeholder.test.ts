@@ -41,6 +41,23 @@ describe('纯文本出口的图片占位（M1）', () => {
     const t = '今天晚饭吃什么？看这个 https://example.com/a 也行';
     expect(markdownImagesToPlainPlaceholder(t)).toBe(t);
   });
+
+  it('alt 里带方括号的本地图也要折掉（M1b：`![猫[1]](路径)` 原来整段匹配不到）', () => {
+    const out = markdownImagesToPlainPlaceholder('看图 ![猫[1]](D:\\Users\\Alice\\a.png) 谢谢');
+    expect(out).not.toContain('Alice');
+    expect(out).not.toMatch(/[A-Za-z]:[\\/]/);
+    expect(out).toContain('[图片');
+  });
+
+  it('路径里带 `]` 的已成形标记也不能漏（M1b：边界不能停在第一个 `]`）', () => {
+    const raw = '[MEDIA:image|D:\\pics\\[draft]\\Users\\Alice\\private.png]';
+    for (const fn of [markdownImagesToPlainPlaceholder, stripMediaImageMarkers]) {
+      const out = fn('公告 ' + raw);
+      expect(out, fn.name).not.toContain('Alice');
+      expect(out, fn.name).not.toContain('private.png');
+      expect(out, fn.name).toContain('[图片]');
+    }
+  });
 });
 
 describe('md 出口的残余标记剥离（M1b）', () => {

@@ -43,4 +43,19 @@ describe('msg-history · 下载链接落盘（1.4）', () => {
     expect(files.filter((f) => f.endsWith('.txt'))).toHaveLength(1);
     expect(files.filter((f) => f.endsWith('-dl.mjs'))).toHaveLength(1);
   });
+
+  it('同一个 id 进两个数据根：每个根各自生成一份（去重键必须带 dataRoot）', () => {
+    const root1 = mkdtempSync(join(tmpdir(), 'qbmsg-a-'));
+    const root2 = mkdtempSync(join(tmpdir(), 'qbmsg-b-'));
+    const rec = { id: 'm-dup', t: Date.now(), n: '小明', x: '看这个 https://example.com/dup' };
+
+    initMsgHistory(root1);
+    appendMsgHistory('group', 'g-dup', rec);
+    initMsgHistory(root2);
+    appendMsgHistory('group', 'g-dup', rec);
+
+    // 修复过去重键只用 id ⇒ 第二个根直接命中第一个根的缓存、**不生成自己的文件**
+    expect(readdirSync(findLinkDir(root1))).toHaveLength(2);
+    expect(readdirSync(findLinkDir(root2))).toHaveLength(2);
+  });
 });

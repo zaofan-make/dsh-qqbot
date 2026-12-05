@@ -24,7 +24,12 @@ const MAX_GLOBAL = 200;
 function sameHHMM(a, b) {
     const mins = (s) => {
         const m = /^(\d{1,2}):(\d{2})$/.exec(String(s ?? '').trim());
-        return m ? Number(m[1]) * 60 + Number(m[2]) : NaN;
+        if (!m)
+            return NaN;
+        // ★ 2026-12-06（CodeRabbit）：**逐字段夹取，与 due() 保持同一语义**。
+        //   历史数据里可能有旧版放过的 07:90 / 08:60，due() 用 Math.min 把它们解释成 07:59 / 08:59；
+        //   这里若按分钟直接换算会当成 08:30 / 09:00 ⇒ 新建合法的 08:30 被误判"已存在"。
+        return Math.min(23, Number(m[1])) * 60 + Math.min(59, Number(m[2]));
     };
     const x = mins(a);
     return Number.isFinite(x) && x === mins(b);

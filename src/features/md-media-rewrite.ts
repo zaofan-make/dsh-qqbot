@@ -43,7 +43,7 @@ export function setMaterialTargetFactory(fn: (() => MdMediaTarget | undefined) |
 }
 
 /** 尽量吃下各种写法：尖括号、空格、反斜杠、尾部标题都可选 */
-const IMG_RE = /!\[([^\]]*)\]\(\s*<?((?:[^()"\n]|\[()])+?)>?(?:\s+"[^"\n]*")?\s*\)/g;
+const IMG_RE = /!\[((?:[^\[\]]|\[[^\]]*\])*)\]\(\s*<?((?:[^()"\n]|\[()])+?)>?(?:\s+"[^"\n]*")?\s*\)/g;
 const MAX_IMAGES = 100;
 
 function isLocalImagePath(u: string): boolean {
@@ -141,7 +141,7 @@ export function localMarkdownImagesToMediaMarkers(text: string): string {
   if (hits.length === 0) return text;
   let out = text;
   for (const h of hits) {
-    const p = (/^file:\/\//i.test(h.src) ? fromFileUrl(h.src) : h.src).replace(/\|/g, '');
+    const p = (/^file:\/\//i.test(h.src) ? fromFileUrl(h.src) : h.src).replace(/[\]|]/g, '');
     out = out.split(h.raw).join('[MEDIA:image|' + p + ']');
   }
   return out;
@@ -162,9 +162,9 @@ export function localMarkdownImagesToMediaMarkers(text: string): string {
 export function stripMarkdownImagesForPlainText(text: string): string {
   return String(text ?? '')
     // ![alt](src) —— alt 里可能有换行/尺寸注释，src 里不含右括号（QQ 引用串是 base64-ish）
-    .replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_m, alt: string, src: string) => {
+    .replace(/!\[((?:[^\[\]]|\[[^\]]*\])*)\]\(([^)\s]+)\)/g, (_m, alt: string, src: string) => {
       if (/^file:\/\//i.test(src) || /^[A-Za-z]:[\\/]/.test(src) || src.startsWith('\\\\')) {
-        const p = (/^file:\/\//i.test(src) ? fromFileUrl(src) : src).replace(/\|/g, '');
+        const p = (/^file:\/\//i.test(src) ? fromFileUrl(src) : src).replace(/[\]|]/g, '');
         return '[MEDIA:image|' + p + ']';
       }
       const name = String(alt ?? '').replace(/#\s*\d+px/g, '').replace(/\s+/g, ' ').trim();
@@ -185,11 +185,11 @@ export function stripMarkdownImagesForPlainText(text: string): string {
  */
 export function markdownImagesToPlainPlaceholder(text: string): string {
   return String(text ?? '')
-    .replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_m, alt: string) => {
+    .replace(/!\[((?:[^\[\]]|\[[^\]]*\])*)\]\(([^)\s]+)\)/g, (_m, alt: string) => {
       const name = String(alt ?? '').replace(/#\s*\d+px/g, '').replace(/\s+/g, ' ').trim();
       return name ? `[图片：${name}]` : '[图片]';
     })
-    .replace(/\[MEDIA:image\|[^\]]*\]/g, '[图片]');
+    .replace(/\[MEDIA:image\|[^\r\n]*\]/g, '[图片]');
 }
 
 /**
@@ -204,7 +204,7 @@ export function markdownImagesToPlainPlaceholder(text: string): string {
  * 纯 `[MEDIA:image|…]` 单独一段时反而侥幸——那种没有 markdown 语法，会落到纯文本出口被占位。
  */
 export function stripMediaImageMarkers(text: string): string {
-  return String(text ?? '').replace(/\[MEDIA:image\|[^\]]*\]/g, '[图片]');
+  return String(text ?? '').replace(/\[MEDIA:image\|[^\r\n]*\]/g, '[图片]');
 }
 
 interface RemoteImageLite { image_id?: string; created_at?: number }
