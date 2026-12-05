@@ -244,6 +244,8 @@ export function contextlessSmartOf(sessionKey, globalDefault) {
         const rec = table.get(sessionKey);
         if (rec && rec.smart !== undefined)
             return rec.smart === true;
+        if (rec && rec.segment === true)
+            return false;
         return globalDefault === true;
     }
     catch {
@@ -264,7 +266,10 @@ export function contextlessWindowOf(sessionKey, fallback = 5) {
  */
 export function contextlessSegmentOf(sessionKey) {
     try {
-        return getContextless(sessionKey).segment === true;
+        const s = getContextless(sessionKey);
+        if (s.smart === true)
+            return false;
+        return s.segment === true;
     }
     catch {
         return false;

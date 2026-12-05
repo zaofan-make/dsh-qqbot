@@ -48,7 +48,7 @@ export interface ContextlessSetting {
   memoMax?: number;
 }
 
-const DEFAULT_SETTING: ContextlessSetting = { enabled: false, window: 5, smart: undefined };
+const DEFAULT_SETTING: ContextlessSetting = { enabled: false, window: 5, smart: false };
 
 let storePath = '';
 let loaded = false;
@@ -107,7 +107,7 @@ function loadFrom(p: string): void {
       const o = v as { enabled?: unknown; window?: unknown; smart?: unknown; memoMax?: unknown; segment?: unknown; segmentKeep?: unknown; segmentScoreMin?: unknown };
       table.set(key, {
         enabled: o?.enabled === true,
-        smart: o?.smart === undefined ? undefined : o.smart === true,
+        smart: o?.smart === true,
         segment: o?.segment === true,
         segmentKeep: Number(o?.segmentKeep) > 0 ? Math.max(1, Math.trunc(Number(o.segmentKeep))) : undefined,
         segmentScoreMin: Number(o?.segmentScoreMin) > 0 ? Math.min(1, Number(o.segmentScoreMin)) : undefined,
@@ -194,7 +194,7 @@ export function setContextless(sessionKey: string, patch: Partial<ContextlessSet
     // 2026-10-01: 「智能判断」子模式（与 window **互斥**）——
     //   这里只**存值、不互斥清零**，这样主人在 UI 上来回切换时 window 的旧值不会丢；
     //   真正的互斥由读取侧（contextlessSmartOf / keepWindowOf）与面板单选一起保证。
-    smart: patch.smart === undefined ? cur.smart : patch.smart === true,
+    smart: patch.smart === undefined ? (cur.smart === true) : patch.smart === true,
     segment: patch.segment === undefined ? (cur.segment === true) : patch.segment === true,
     segmentKeep: patch.segmentKeep === undefined
       ? cur.segmentKeep
@@ -250,11 +250,8 @@ export function contextlessMemoMaxOf(sessionKey: string): number | undefined {
 
 export function contextlessSmartOf(sessionKey: string, globalDefault?: boolean): boolean {
   try {
-    // 只有会话真的被显式设置过才用会话级值；否则走全局默认。
-    ensurePath();
-    load();
-    const rec = table.get(sessionKey);
-    if (rec && rec.smart !== undefined) return rec.smart === true;
+    const s = getContextless(sessionKey);
+    if (s.smart !== undefined) return s.smart === true;
     return globalDefault === true;
   } catch {
     return globalDefault === true;
@@ -275,7 +272,12 @@ export function contextlessWindowOf(sessionKey: string, fallback = 5): number {
  */
 export function contextlessSegmentOf(sessionKey: string): boolean {
   try {
-    return getContextless(sessionKey).segment === true;
+    // 与智能判断**互斥**：会话显式开了 smart 就不再返回 segment。
+    // 原本靠 setContextless 总把 smart 写成 false 实现隐式互斥，
+    // 取消那个副作用后需要在此显式保证。
+    const s = getContextless(sessionKey);
+    if (s.smart === true) return false;
+    return s.segment === true;
   } catch {
     return false;
   }
