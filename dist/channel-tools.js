@@ -198,6 +198,23 @@ setMaterialTargetFactory(() => {
     catch { /* ignore */ }
     return undefined;
 });
+/**
+ * 主人白名单的**唯一真源**（2026-12-06 · 审计 1.7④）。
+ *
+ * `config.groupAdmin.owners` 才是真源（schema 见 config.ts，40+ 处都读它；
+ * `middleware-setup.ts` 里也早写着「主人白名单在 config.groupAdmin.owners，不是 config.owners」）。
+ * 顶层 `config.owners` **在插件 schema 里根本不存在** ⇒ 运行时恒 `undefined`，所以之前读它的
+ * 三处其实一直是假的：
+ *   · `env.qq.owners` 恒空数组；
+ *   · `env.isOwner` 恒 `false`；
+ *   · `env.user.isOwner` 恒 `false`。
+ * 抽成一个函数，避免同一语义在同一文件里被实现四遍（那种只要改一处就等于没改）。
+ */
+function ownerWhitelistOf(mgr) {
+    const raw = mgr
+        ?.config?.groupAdmin?.owners;
+    return Array.isArray(raw) ? raw.map(String) : [];
+}
 function buildWorkspaceQqPack(tag, dataRoot) {
     const hit = findChannelByTag(tag);
     if (!hit)
@@ -258,7 +275,7 @@ function buildWorkspaceQqPack(tag, dataRoot) {
         dataRoot: root,
         appId: mgr?.config?.appId,
         appSecret: mgr?.config?.appSecret,
-        owners: mgr?.config?.owners ?? [],
+        owners: ownerWhitelistOf(mgr),
         groups: all.filter((x) => x.scope === 'group').slice(0, 200).map((x) => ({ gid: x.id, name: x.name, lastAt: x.lastAt })),
         c2c: all.filter((x) => x.scope === 'c2c').slice(0, 200).map((x) => ({ openid: x.id, name: x.name, lastAt: x.lastAt })),
         sender,
@@ -3568,17 +3585,18 @@ export async function apply(ctx, opts) {
                                 logger: ctx.logger,
                                 appId: mgr?.config?.appId,
                                 appSecret: mgr?.config?.appSecret,
-                                owners: (Array.isArray(mgr?.config?.groupAdmin?.owners)
-                                    ? mgr.config.groupAdmin.owners.map(String)
-                                    : []),
+                                owners: ownerWhitelistOf(mgr),
                                 // 2026-10-25：按 docs/extension-contract.md §2 补齐 user / peer 命名空间（见下方），
                                 //   并额外给一个**顶层 isOwner 布尔值** —— 这是最省事的判据，
                                 //   扩展直接 `if (!env.isOwner) return` 即可，不必自己比对 owners 数组。
                                 // 2026-10-25：扩展可能从 env.config.appId/appSecret 自取凭证换 token
                                 config: { appId: mgr?.config?.appId, appSecret: mgr?.config?.appSecret },
-                                isOwner: (Array.isArray(mgr?.config?.owners)
-                                    && !!recAny?.senderId
-                                    && mgr.config.owners.map(String).includes(String(recAny.senderId))),
+                                // ★ 2026-12-06（审计 1.7④）：原来读的是不存在的 `config.owners` ⇒ 恒 false。
+                                //   **行为变更**：修完这里会真的按白名单判；之前依赖"恒 false"的扩展测试要跟着改。
+                                isOwner: (() => {
+                                    const wl = ownerWhitelistOf(mgr);
+                                    return !!recAny?.senderId && wl.includes(String(recAny.senderId));
+                                })(),
                                 senderOpenid: recAny?.senderId,
                                 userOpenid: recAny?.senderId,
                                 openid: recAny?.senderId,
@@ -3612,9 +3630,11 @@ export async function apply(ctx, opts) {
                                     name: ((sess?.ch.sender && typeof sess.ch.sender === 'object')
                                         ? sess.ch.sender.name
                                         : undefined),
-                                    isOwner: (Array.isArray(mgr?.config?.owners)
-                                        && !!recAny?.senderId
-                                        && mgr.config.owners.map(String).includes(String(recAny.senderId))),
+                                    // ★ 同上（审计 1.7④）：真源是 config.groupAdmin.owners，不是顶层 config.owners。
+                                    isOwner: (() => {
+                                        const wl = ownerWhitelistOf(mgr);
+                                        return !!recAny?.senderId && wl.includes(String(recAny.senderId));
+                                    })(),
                                 },
                                 peer: {
                                     scope: recAny?.scope,
