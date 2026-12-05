@@ -1805,7 +1805,8 @@ export class SessionManager {
           } catch (e) { traceContextless('[ctxsmart] 异常: ' + String(e)); }
           const ctxKey0 = sk0 || '__global__';
           // ⚠️ 2026-10-01：智能判断开启时，固定 N 条**让位**（否则两条路同时压 —— 实测"界面显示已压缩 11 条"）
-          // ★ 2026-11-06 分段压缩：与 window / smart 互斥（三者选一）
+          // ★ 2026-11-06 分段压缩：与 window 互斥；**与 smart 可以同时开**（2026-12-05 主人纠正 ——
+          //   本文件下面 1811 那段"同开时 pending 不生效"的修复，本来就是按"可以同开"设计的）
           let segOn0 = false;
           try { segOn0 = isContextlessActive(ctxKey0, this.config.contextlessMode) && contextlessSegmentOf(sk0); } catch { /* ignore */ }
           // ★★ 2026-11-25（主人实测 + 微积分指出）：**智能判断与分段压缩同开时，AI 登记的

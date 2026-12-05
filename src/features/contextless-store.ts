@@ -28,13 +28,14 @@ export interface ContextlessSetting {
    *   true  = 不按固定条数：交给 AI **每轮自己判断话题**，结束就调 `context_compact` /
    *           `context_drop` 自主压缩或丢弃历史，只需留下自己写的要点（存独立文件，压缩碰不到）；
    *   false/缺省 = 老行为：每轮只带「@ 之前 window 条」。
-   * ⚠️ 互斥在**读取侧**保证：smart=true 时 window 不生效（见 keepWindowOf()），UI 也做成二选一。
+   * ⚠️ 与 window 互斥（勾它时面板会把「按条数保留」取消）；
+   *    ⚠️ 但**与 segment 不互斥**（2026-12-05 主人纠正）：两者做的是不同的事，可以同时开。
    */
   smart?: boolean;
   /**
    * **分段压缩**（2026-11-06 主人定）：只压「上回合结束 → 本回合开始」这一段，
    * 更早的历史一个字都不动（前缀不变 ⇒ 缓存照样命中）。
-   * 与 smart 互斥；与 window 也互斥（window 是"每轮只带 N 条"，分段压缩是"只压新的那段"）。
+   * 与 window 互斥（window 是"每轮只带 N 条"）；**与 smart 可以同时开**（2026-12-05 主人纠正）。
    */
   segment?: boolean;
   /** 分段压缩保留条数：这段里最后 N 条普通消息留下，更旧的压成一个占位节点 */
@@ -193,7 +194,8 @@ export function setContextless(sessionKey: string, patch: Partial<ContextlessSet
       : Math.max(0, Math.trunc(Number(patch.window)) || 0),
     // 2026-10-01: 「智能判断」子模式（与 window **互斥**）——
     //   这里只**存值、不互斥清零**，这样主人在 UI 上来回切换时 window 的旧值不会丢；
-    //   真正的互斥由读取侧（contextlessSmartOf / keepWindowOf）与面板单选一起保证。
+    // 2026-12-05 主人纠正：smart 与 **segment** 不互斥（两件事），写入侧不做任何互斥，
+    //   只有「按条数」那条由面板联动取消（window 与 smart 互斥）。
     smart: patch.smart === undefined ? cur.smart : patch.smart === true,
     segment: patch.segment === undefined ? (cur.segment === true) : patch.segment === true,
     segmentKeep: patch.segmentKeep === undefined
@@ -254,7 +256,11 @@ export function contextlessSmartOf(sessionKey: string, globalDefault?: boolean):
     load();
     const rec = table.get(sessionKey);
     if (rec && rec.smart !== undefined) return rec.smart === true;
-    if (rec && rec.segment === true) return false;
+    // ⚠️ 2026-12-05 主人纠正：**这里不能因为 segment 就返回 false**。
+    //   「智能判断」与「分段压缩」做的是两件不同的事（前者决定历史怎么筛，后者只压
+    //   「上回合结束 → 本回合开始」那一段），面板文案写的就是"下面两项可以同时开"。
+    //   PR #123 曾经加了 `if (rec.segment === true) return false` 做"互斥"，
+    //   那会把「两个都开」的会话静默变成只开分段 —— 是回归，不是修复。
     return globalDefault === true;
   } catch {
     return globalDefault === true;
@@ -269,15 +275,16 @@ export function contextlessWindowOf(sessionKey: string, fallback = 5): number {
 }
 
 /**
- * 该会话是否开启**分段压缩**（2026-11-06）。与 smart / window 互斥 ——
- * 它不改变"每轮带多少条历史"，只把「上回合结束 → 本回合开始」这段里的旧消息压成一行占位，
- * 更早的（缓存前缀）一个字都不动。
+ * 该会话是否开启**分段压缩**（2026-11-06）。
+ *
+ * ⚠️ 2026-12-05 主人纠正：它与「智能判断」**可以同时开**（做的是不同的事）——
+ *   分段压缩不改变"每轮带多少条历史"，只把「上回合结束 → 本回合开始」这段里的旧消息
+ *   压成一行占位，更早的（缓存前缀）一个字都不动。
+ *   所以这里**不再**用 `if (s.smart === true) return false` 做互斥（PR #123 引入的回归）。
  */
 export function contextlessSegmentOf(sessionKey: string): boolean {
   try {
-    const s = getContextless(sessionKey);
-    if (s.smart === true) return false;
-    return s.segment === true;
+    return getContextless(sessionKey).segment === true;
   } catch {
     return false;
   }

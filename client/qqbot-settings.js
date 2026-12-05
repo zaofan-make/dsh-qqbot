@@ -1859,6 +1859,11 @@ window.__ModuleLoader__.load({
         var b = cfg.visibility[bucket] || {}
         var ov = b.overrides || {}
         if (typeof ov[name] === 'boolean') return ov[name]
+        // ★ 2026-12-05（外部审查二轮 P1）：`text_break` 已改名 `text_wait` —— 老用户在面板里
+        //   单独关过旧名的，这里必须按旧名回落（与 src/channel-tools.ts 的 `toolVisible()` 同源）。
+        //   ⚠️ 上一轮把回落错加到了 Dock 的 `visOf()` 上 —— 那个函数只被 `dockOn()` 用（bucket 恒为
+        //   'dock'），永远走不到 tools，是**死分支**。真正渲染工具可见性的是本函数。
+        if (bucket === 'tools' && name === 'text_wait' && typeof ov.text_break === 'boolean') return ov.text_break
         var cs = b.classes || {}
         if (typeof cs[cls] === 'boolean') return cs[cls]
         return true
@@ -1866,6 +1871,10 @@ window.__ModuleLoader__.load({
       function setOne(bucket, name, val) {
         var c = JSON.parse(JSON.stringify(cfg))
         c.visibility[bucket].overrides[name] = val
+        // ★ 2026-12-05（外部审查二轮 P1）：写新名时把旧名的覆盖**显式清成 null**。
+        //   `mergeDeepOne` 只增不减，不清的话 `text_break:false` 会一直活着，
+        //   用户把 `text_wait` 勾回来也不生效（判定会回落到旧键）。
+        if (bucket === 'tools' && name === 'text_wait') c.visibility[bucket].overrides.text_break = null
         setCfg(c); setDirty(function (d) { return d + 1 })
       }
       // 类总勾：把这一类全部设为 val（写进 classes，同时**清掉**该类成员的 overrides）
@@ -1883,7 +1892,12 @@ window.__ModuleLoader__.load({
       function setClass(bucket, cls, members, val) {
         var c = JSON.parse(JSON.stringify(cfg))
         c.visibility[bucket].classes[cls] = val
-        members.forEach(function (n) { c.visibility[bucket].overrides[n] = null })
+        members.forEach(function (n) {
+          c.visibility[bucket].overrides[n] = null
+          // ★ 2026-12-05（外部审查二轮 P1）：类总勾也要把旧名的覆盖清掉 ——
+          //   否则「基础全开」清不掉 `text_break:false`，`text_wait` 永远开不回来。
+          if (bucket === 'tools' && n === 'text_wait') c.visibility[bucket].overrides.text_break = null
+        })
         setCfg(c); setDirty(function (d) { return d + 1 })
       }
       function classState(bucket, cls, members) {
@@ -3494,6 +3508,10 @@ var QQS_THEME_CSS = [
       if (!appId || !gid) return ''
       return 'qqbot:' + appId + ':group:' + gid
     }
+    // ★ 2026-12-05：绑定时定义的那个「模式联动 sync」，挂到这里让 loadCtxless 拿到 ——
+    //   否则 load 回来后只改了勾选，`segkeep/segscore` 的 disabled 还停在渲染时的旧状态
+    //   （首次打开面板、会话已开分段压缩时，两个输入框是灰的，用户点不进去）。
+    var syncCtxlessMode = null
     function loadCtxless() {
       var on = panel ? panel.querySelector('#dk-ctxless-on') : null
       // ⚠️ 绑定不在这里做 —— 面板每次重绘 DOM 都是新的，直接绑会"第二次按不动"。
@@ -3502,22 +3520,52 @@ var QQS_THEME_CSS = [
       var hint = panel ? panel.querySelector('#dk-ctxless-hint') : null
       var key = ctxlessKey()
       if (!key) { if (hint) hint.textContent = '先选一个群/私聊'; return }
-      api('contextless?sessionKey=' + encodeURIComponent(key))
+      // ★ 2026-12-05：刚加载 ⇒ 模式还没被用户动过，保存时**不要**提交 smart（否则会把"继承全局"写成显式 false）。
+      state.ctxlessSmartTouched = false
+      // ★ 2026-12-05（外部审查 P2）：touched 必须绑到"这次加载的会话" ——
+      //   切会话后如果面板还没重绘就点保存，旧的 touched 会被写到新会话上。
+      state.ctxlessTouchedKey = key
+      api('contextless?sessionKey=' + encodeURIComponent(key) + '&ns=' + encodeURIComponent(state.ns || ''))
         .then(function (d) {
           state.ctxless = d || null
           if (on) on.checked = !!(d && d.enabled)
           if (win && d && typeof d.window === 'number') win.value = String(d.window)
-          try { var _mmEl = document.getElementById('dk-ctxless-memomax'); if (_mmEl) _mmEl.value = String((d && typeof d.memoMax === 'number') ? d.memoMax : 20) } catch (e) { /* ignore */ }
-          // 2026-10-01: 同步 radio（原来只更新了条数框 —— 面板先渲染后拉数据，radio 会停在默认的"按条数"）
+          // ★ 2026-12-05（外部审查 P0）：`segmentKeep` / `segmentScoreMin` 也要回填！
+          //   原来只回填了勾选、没回填这两个输入框：首次打开面板（DOM 是默认 3 / 0）→
+          //   用户只改启用开关就保存 ⇒ 把会话里已存的 8 / 0.78 **静默覆盖**成 3 / 0。
           try {
-            var _isSmart = !!(d && d.smart === true)
-            var _rs = document.querySelectorAll('input[name="dk-ctxless-mode"]')
-            Array.prototype.forEach.call(_rs, function (r) {
-              r.checked = (r.value === 'smart') ? _isSmart : !_isSmart
-            })
-            if (win) win.disabled = _isSmart
+            var _skEl = document.getElementById('dk-ctxless-segkeep')
+            if (_skEl) _skEl.value = String(typeof (d && d.segmentKeep) === 'number' ? d.segmentKeep : 3)
+            var _ssEl = document.getElementById('dk-ctxless-segscore')
+            if (_ssEl) _ssEl.value = String(typeof (d && d.segmentScoreMin) === 'number' ? d.segmentScoreMin : 0)
           } catch (e) { /* ignore */ }
-          if (hint) hint.textContent = (d && d.enabled) ? '已开启(本会话)' : ''
+          try { var _mmEl = document.getElementById('dk-ctxless-memomax'); if (_mmEl) _mmEl.value = String((d && typeof d.memoMax === 'number') ? d.memoMax : 20) } catch (e) { /* ignore */ }
+          // ★ 2026-12-05：按**生效值**回填勾选。原来只同步过 `input[name=dk-ctxless-mode]`（radio），
+          //   而现在的渲染是 checkbox 版 ⇒ 继承全局的智能判断在面板上根本看不见勾选。
+          try {
+            // ★ 2026-12-05（外部审查 P2）：兼容没有 `effectiveSmart` 的旧后端 ——
+            //   原来只认这一个字段，host 没重启时会话明明 smart:true 也会被算成未勾选。
+            var _isSmart = (d && typeof d.effectiveSmart === 'boolean')
+              ? d.effectiveSmart
+              : !!(d && d.smart === true)
+            var _smartEl = document.getElementById('dk-ctxless-smart')
+            if (_smartEl) _smartEl.checked = _isSmart
+            var _segEl = document.getElementById('dk-ctxless-segment')
+            if (_segEl) _segEl.checked = !!(d && d.segment === true)
+            var _winOnEl = document.getElementById('dk-ctxless-win-on')
+            if (_winOnEl) _winOnEl.checked = !_isSmart && !(d && d.segment === true)
+            // 「按条数」输入框能不能编辑，跟 checkbox 走 —— 别再按 _isSmart 算（两处口径会打架）。
+            if (win) win.disabled = !(_winOnEl && _winOnEl.checked)
+          } catch (e) { /* ignore */ }
+          if (hint) {
+            var _h = (d && d.enabled) ? '已开启(本会话)' : ''
+            // 继承态必须说出来：否则用户以为"智能判断没开"，其实是跟全局走。
+            if (d && d.smartInherited) _h += (_h ? ' · ' : '') + '智能判断：跟随全局(' + (d.globalSmart ? '开' : '关') + ')'
+            hint.textContent = _h
+          }
+          // ★ 2026-12-05：数据回来、勾选回填之后，把输入框的 disabled 也重算一遍
+          //   （`sync()` 在 load 之前就跑完了，不复算的话"灰框"会一直灰着）。
+          try { if (syncCtxlessMode) syncCtxlessMode() } catch (e) { /* ignore */ }
         })
         .catch(function () { if (hint) hint.textContent = '读取失败(面板需刷新/重启后重试)' })
     }
@@ -3541,24 +3589,35 @@ var QQS_THEME_CSS = [
         var _mmEl2 = document.getElementById('dk-ctxless-memomax')
         var _segEl = document.getElementById('dk-ctxless-segkeep')
         var _segScoreEl = document.getElementById('dk-ctxless-segscore')
-        // 互斥：勾了「按条数保留」就把方框内两项都关掉（方框内部则允许同时勾）
+        // 互斥：勾了「按条数保留」就把方框内两项都关掉（方框内部两项**可以同时开** —— 主人 2026-12-05 确认：
+        // 智能判断管"历史怎么筛"、分段压缩管"上回合那段怎么压"，是两件事）
         if (_winOn) { _smartChk = false; _segChk = false; }
-        var body = { sessionKey: key, enabled: !!(on && on.checked), window: win ? (parseInt(win.value, 10) || 0) : 5, smart: _smartChk, memoMax: _mmEl2 ? (parseInt(_mmEl2.value, 10) || 20) : 20, segment: _segChk, segmentKeep: _segEl ? (parseInt(_segEl.value, 10) || 3) : 3, segmentScoreMin: _segScoreEl ? (parseFloat(_segScoreEl.value) || 0) : 0 }
+        var body = { sessionKey: key, ns: state.ns || '', enabled: !!(on && on.checked), window: win ? (parseInt(win.value, 10) || 0) : 5, memoMax: _mmEl2 ? (parseInt(_mmEl2.value, 10) || 20) : 20, segment: _segChk, segmentKeep: _segEl ? (parseInt(_segEl.value, 10) || 3) : 3, segmentScoreMin: _segScoreEl ? (parseFloat(_segScoreEl.value) || 0) : 0 }
+        // ★ 2026-12-05：只有用户**动过**模式才提交 smart。
+        //   不提交 ⇒ 后端保留原值（undefined = 继续继承全局）；无条件提交 `smart:false`
+        //   会把"继承"写成"显式关闭"，全局 contextlessSmart=true 对这会话永久失效
+        //   —— CodeRabbit #123 Minor 指的就是这个。
+        // ★ 2026-12-05（外部审查 P2）：touched 只在"同一个会话"里算数 ——
+        //   切会话后未重绘就保存时，旧会话的 touched 不能污染新会话。
+        var _sentSmart = !!(state.ctxlessSmartTouched && state.ctxlessTouchedKey === key)
+        if (_sentSmart) body.smart = _smartChk
         // 联动交给渲染时挂的 wireCtxlessMode（checkbox 版），这里不再重复挂
         if (hint) hint.textContent = '保存中…'
         apiPost('contextless', body).then(function (d) {
           if (!d || !d.ok) { if (hint) hint.textContent = '保存失败: ' + JSON.stringify(d); return }
+          state.ctxlessSmartTouched = false
           // ★ 保存后【回读】验证（这样"到底存进去没有"一眼可见，不用猜）
-          api('contextless?sessionKey=' + encodeURIComponent(key)).then(function (back) {
+          api('contextless?sessionKey=' + encodeURIComponent(key) + '&ns=' + encodeURIComponent(state.ns || '')).then(function (back) {
+            var _backSmart = !!(back && (back.smart === true || (back.smartInherited && back.globalSmart)))
             var same = back && back.enabled === body.enabled && Number(back.window) === Number(body.window)
-              && (back.smart === true) === (body.smart === true)
+              && (_sentSmart ? (back.smart === true) === (body.smart === true) : true)
               && (back.segment === true) === (body.segment === true)
               && Number(back.segmentKeep || 3) === Number(body.segmentKeep || 3)
               && Number(back.segmentScoreMin || 0) === Number(body.segmentScoreMin || 0)
               && Number(back.memoMax || 20) === Number(body.memoMax || 20)
             if (hint) {
               hint.textContent = same
-                ? ('✅ 已保存并回读确认: ' + (back.enabled ? '开启' : '关闭') + ' / ' + (back.segment ? ('分段压缩·留 ' + (back.segmentKeep || 3) + ' 条') : (back.smart ? '智能判断' : ('带 ' + back.window + ' 条'))))
+                ? ('✅ 已保存并回读确认: ' + (back.enabled ? '开启' : '关闭') + ' / ' + (back.segment ? ('分段压缩·留 ' + (back.segmentKeep || 3) + ' 条') : (_backSmart ? '智能判断' : ('带 ' + back.window + ' 条'))) + (_backSmart && back.segment ? ' + 智能判断' : ''))
                 : ('⚠️ 返回 ok 但回读不一致: ' + JSON.stringify(back) + ' (提交: ' + JSON.stringify(body) + ')')
             }
             if (same) { state.ctxless = back }
@@ -5061,6 +5120,9 @@ var QQS_THEME_CSS = [
           var v = (window.__qqsVisibility || {})[bucket] || {}
           var ov = v.overrides || {}
           if (typeof ov[key] === 'boolean') return ov[key]
+          // ⚠️ 2026-12-05（外部审查二轮）：本函数**只服务 dock 标签**（`dockOn()` 调用时 bucket 恒为 'dock'）。
+          //   `text_break → text_wait` 的旧开关回落不在这里，在 `VisibilityPage.isOn()` ——
+          //   上一轮加在这里是**死分支**（bucket === 'tools' 永远不成立），已移除。
           var cs = v.classes || {}
           if (typeof cs[cls] === 'boolean') return cs[cls]
           return true
@@ -5310,7 +5372,7 @@ var QQS_THEME_CSS = [
             var ctxHit = curHitLabel()
             body += '<div class="dk-msg" style="line-height:1.6">开启后, 本会话每轮<b>不继承历史对话</b>(系统规则照旧), 只带上「@ 之前 N 条群消息」—— 群聊省 token 的利器。</div>'
             body += '<div class="dk-msg" style="color:#888;font-size:12px;margin:2px 0 6px">作用对象: <b>' + (ctxHit || '（当前会话不是 QQ 会话）') + '</b></div>'
-            var _smartOn = !!(state.ctxless && state.ctxless.smart === true)
+            var _smartOn = !!(state.ctxless && (state.ctxless.smart === true || (state.ctxless.smartInherited && state.ctxless.globalSmart)))
             var _segOn = !!(state.ctxless && state.ctxless.segment === true)
             var _segKeep = (state.ctxless && typeof state.ctxless.segmentKeep === 'number') ? state.ctxless.segmentKeep : 3
             var _segScore = (state.ctxless && typeof state.ctxless.segmentScoreMin === 'number') ? state.ctxless.segmentScoreMin : 0
@@ -6043,17 +6105,34 @@ var QQS_THEME_CSS = [
               var sm = q('dk-ctxless-smart'); if (sm) sm.checked = false
               var sg = q('dk-ctxless-segment'); if (sg) sg.checked = false
             }
+            // ★ 2026-12-05（子代理第二轮审查 + 外部审查 P0 修正）：**单调置位**。
+            //   · 勾上 = 用户主动选「按条数」⇒ 对 smart 表态（应为 false），置位；
+            //   · 取消勾选 = 只是离开该模式，**不能**把之前的 true 覆盖回 false
+            //     （否则"先取消 smart、再点一下按条数又取消"会把显式关闭丢掉）。
+            // ★ 2026-12-05（外部审查二轮）：`ctxlessTouchedKey` 兜底 ——
+            //   打开子页时若 `ctxlessKey()` 为空（loadCtxless 早退，没设过 key），
+            //   用户直接勾 smart 再保存，会因为 key 对不上而**跳掉**这次提交。
+            if (winOnEl.checked) state.ctxlessSmartTouched = true
+            if (!state.ctxlessTouchedKey) { try { state.ctxlessTouchedKey = ctxlessKey() } catch (e) { /* ignore */ } }
             sync()
           }
           ;['dk-ctxless-smart', 'dk-ctxless-segment'].forEach(function (id) {
             var el = q(id)
             if (!el) return
             el.onchange = function () {
+              // ★ 2026-12-05（子代理审查抓到）：只有 **smart 自己**被改动才算"用户对智能判断表态"。
+              //   原来这里两个 id 都置 touched ⇒ 只勾「分段压缩」也会顺手把 smart 提交成显式值，
+              //   等于换条路又把"继承全局"焊死（正是本次要修的那个 bug）。
+              if (id === 'dk-ctxless-smart') state.ctxlessSmartTouched = true
+              // ★ 外部审查二轮：没 load 过（key 为空就早退了）时补一个 key，否则保存会跳过 smart。
+              if (!state.ctxlessTouchedKey) { try { state.ctxlessTouchedKey = ctxlessKey() } catch (e) { /* ignore */ } }
               if (el.checked) { var wo = q('dk-ctxless-win-on'); if (wo) wo.checked = false }
               sync()
             }
           })
           sync()
+          // 把 sync 暴露给 loadCtxless（见它开头的注释）：数据回填后要再算一次 disabled。
+          syncCtxlessMode = sync
         })()
         if (state.tab === 'session' && (state.stTab || 'lm') === 'cl') loadCtxless()
         // 🔨 锤子 · 子标签 + 踢人页按钮（2026-10-02）

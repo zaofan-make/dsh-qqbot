@@ -12,9 +12,10 @@
  * **默认 800，范围 [200, 5000]，整数**。
  */
 export function clampTextWaitMs(raw: unknown): number {
-  // ⚠️ `null` / `''` 要先挡掉：`Number(null)`、`Number('')` 都是 0，
-  //    会走进「下限 200」那条路 —— 但它们的语义是"没给"，该用默认 800。
-  if (raw === null || raw === undefined || raw === '') return 800;
+  // ⚠️ `null` / `''` / **纯空白串** 要先挡掉：`Number(null)`、`Number('')`、`Number('   ')`
+  //    都是 0，会走进「下限 200」那条路 —— 但它们的语义是"没给"，该用默认 800。
+  if (raw === null || raw === undefined) return 800;
+  if (typeof raw === 'string' && raw.trim() === '') return 800;
   const n = Number(raw);
   if (!Number.isFinite(n)) return 800;
   return Math.min(5000, Math.max(200, Math.floor(n)));

@@ -30,15 +30,22 @@ describe('clampTextWaitMs — 停顿毫秒数夹紧', () => {
     expect(clampTextWaitMs(Number.MAX_SAFE_INTEGER)).toBe(5000);
   });
 
-  it('非数字 / 空值 / NaN / Infinity ⇒ 默认 800', () => {
+  it('非数字 / 空值 / 空白串 / NaN / Infinity ⇒ 默认 800', () => {
     expect(clampTextWaitMs(undefined)).toBe(800);
     expect(clampTextWaitMs(null)).toBe(800);
+    expect(clampTextWaitMs('')).toBe(800);
+    // ⚠️ 2026-12-05（外部审查）：纯空白串也要走默认 —— `Number('   ')` 是 0，
+    //    不单独挡就会落到下限 200，语义上却是"没给"。
+    expect(clampTextWaitMs('   ')).toBe(800);
     expect(clampTextWaitMs('abc')).toBe(800);
     expect(clampTextWaitMs(Number.NaN)).toBe(800);
     expect(clampTextWaitMs(Number.POSITIVE_INFINITY)).toBe(800);
   });
 
-  it('数字字符串按数字处理（模型偶尔把 ms 写成 "1200"）', () => {
+  it('数字字符串按数字处理 —— 纯函数契约（生产路径到不了这一支）', () => {
+    // ⚠️ 宿主在 execute 之前按 `type: 'number'` 校验（`typeof value === 'number'`），
+    //    模型写成 `"1200"` 会在进 execute 前被判 INVALID_ARGS。这里断言的只是
+    //    "这个纯函数对字符串是确定的"，别据此推断生产行为。
     expect(clampTextWaitMs('1200')).toBe(1200);
     expect(clampTextWaitMs(' 900 ')).toBe(900);
   });

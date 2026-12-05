@@ -176,7 +176,8 @@ export function setContextless(sessionKey, patch) {
             : Math.max(0, Math.trunc(Number(patch.window)) || 0),
         // 2026-10-01: 「智能判断」子模式（与 window **互斥**）——
         //   这里只**存值、不互斥清零**，这样主人在 UI 上来回切换时 window 的旧值不会丢；
-        //   真正的互斥由读取侧（contextlessSmartOf / keepWindowOf）与面板单选一起保证。
+        // 2026-12-05 主人纠正：smart 与 **segment** 不互斥（两件事），写入侧不做任何互斥，
+        //   只有「按条数」那条由面板联动取消（window 与 smart 互斥）。
         smart: patch.smart === undefined ? cur.smart : patch.smart === true,
         segment: patch.segment === undefined ? (cur.segment === true) : patch.segment === true,
         segmentKeep: patch.segmentKeep === undefined
@@ -244,8 +245,11 @@ export function contextlessSmartOf(sessionKey, globalDefault) {
         const rec = table.get(sessionKey);
         if (rec && rec.smart !== undefined)
             return rec.smart === true;
-        if (rec && rec.segment === true)
-            return false;
+        // ⚠️ 2026-12-05 主人纠正：**这里不能因为 segment 就返回 false**。
+        //   「智能判断」与「分段压缩」做的是两件不同的事（前者决定历史怎么筛，后者只压
+        //   「上回合结束 → 本回合开始」那一段），面板文案写的就是"下面两项可以同时开"。
+        //   PR #123 曾经加了 `if (rec.segment === true) return false` 做"互斥"，
+        //   那会把「两个都开」的会话静默变成只开分段 —— 是回归，不是修复。
         return globalDefault === true;
     }
     catch {
@@ -260,16 +264,16 @@ export function contextlessWindowOf(sessionKey, fallback = 5) {
     return Math.max(0, Math.trunc(fallback) || 0);
 }
 /**
- * 该会话是否开启**分段压缩**（2026-11-06）。与 smart / window 互斥 ——
- * 它不改变"每轮带多少条历史"，只把「上回合结束 → 本回合开始」这段里的旧消息压成一行占位，
- * 更早的（缓存前缀）一个字都不动。
+ * 该会话是否开启**分段压缩**（2026-11-06）。
+ *
+ * ⚠️ 2026-12-05 主人纠正：它与「智能判断」**可以同时开**（做的是不同的事）——
+ *   分段压缩不改变"每轮带多少条历史"，只把「上回合结束 → 本回合开始」这段里的旧消息
+ *   压成一行占位，更早的（缓存前缀）一个字都不动。
+ *   所以这里**不再**用 `if (s.smart === true) return false` 做互斥（PR #123 引入的回归）。
  */
 export function contextlessSegmentOf(sessionKey) {
     try {
-        const s = getContextless(sessionKey);
-        if (s.smart === true)
-            return false;
-        return s.segment === true;
+        return getContextless(sessionKey).segment === true;
     }
     catch {
         return false;

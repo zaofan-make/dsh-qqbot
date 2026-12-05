@@ -785,10 +785,17 @@ export function apply(ctx) {
   //   插件在 bootstrap 里 initContextlessStore(dataRoot) 用的是正确路径；桥若没 init，
   //   contextless-store 的 ensurePath() 只能兜底到 {DSH_HOME}，于是"面板保存"写一个文件、
   //   "插件实际读取"读另一个文件 → 表现为保存无效 / 开关显示不一致（2026-09-27 实测）。
-  function resolveContextlessDataRoot() {
+  function resolveContextlessDataRoot(ns) {
     try {
       const parsed = parsePatch();
-      const bots = (parsed && Array.isArray(parsed.bots)) ? parsed.bots : [];
+      const botsAll = (parsed && Array.isArray(parsed.bots)) ? parsed.bots : [];
+      // ★ 2026-12-05（外部审查 P2）：按 `?ns=` 限定实例 —— 多账号各自数据根时，
+      //   GET/POST 必须读写**同一个实例**的目录，否则会出现"读 B 的 globalSmart、
+      //   contextless.json 却写进 A 的目录"。ns 匹配不上就退回原来的"第一个启用实例"。
+      const want = String(ns || '').trim();
+      const nsOf = (b) => String((b && b.cfg && b.cfg.settingsNs) || (b && b.id) || '');
+      const scoped = want ? botsAll.filter((b) => nsOf(b) === want) : [];
+      const bots = scoped.length ? scoped : botsAll;
       // 优先取"未禁用"的实例，其次任意一个有 cwd 的
       const pick = bots.filter((b) => b && !b.disabled && b.cfg && (b.cfg.cwd || b.cfg.dataRoot));
       const list = pick.length ? pick : bots.filter((b) => b && b.cfg && (b.cfg.cwd || b.cfg.dataRoot));
@@ -817,10 +824,10 @@ export function apply(ctx) {
     return '';
   }
   /** 确保 contextless-store 绑定到正确的数据根（幂等；路径变了会重新绑定） */
-  async function loadContextlessStore() {
+  async function loadContextlessStore(ns) {
     const mod = await import('./dist/features/contextless-store.js');   // ← 函数体内用真正的动态 import（不能调自己）
     try {
-      const dr = resolveContextlessDataRoot();
+      const dr = resolveContextlessDataRoot(ns);
       if (dr) mod.initContextlessStore(dr);
     } catch { /* ignore */ }
     return mod;
@@ -1049,9 +1056,29 @@ export function apply(ctx) {
     try {
       const u = new URL(req.url ?? '/', 'http://x');
       const key = (u.searchParams.get('sessionKey') || '').trim();
-      const mod = await loadContextlessStore();   // 先 init 到同一个 dataRoot，避免两份模块实例各写一个文件
-      if (key) return writeJson(res, 200, mod.getContextless(key));
-      return writeJson(res, 200, { list: mod.listContextless() });
+      const ns = u.searchParams.get('ns') || NS;
+      const mod = await loadContextlessStore(ns);   // 先 init 到同一个 dataRoot（按 ns 选实例）
+      if (!key) return writeJson(res, 200, { list: mod.listContextless() });
+      const s = mod.getContextless(key);
+      // ★ 2026-12-05（CodeRabbit #123 · Minor）：面板要能分辨「会话级显式设置」与「继承全局」。
+      //   原来只回原始值：`smart` 是 undefined 时前端只看到"不是 true" ⇒ 显示成关闭，
+      //   用户改别的设置再保存还会把 `smart:false` 写进去，等于把"继承"变成"显式关闭"，
+      //   全局 contextlessSmart=true 对这会话永久失效。
+      //   这里补**四个**派生字段（前端只读、不改存储）：smartExplicit / smartInherited / globalSmart / effectiveSmart。
+      let globalSmart = false;
+      try {
+        const own = readOwnSettings(ns) || {};
+        const base = (viewOf(ctx.settings, ns) || {}).value || {};
+        globalSmart = (own.contextlessSmart === undefined ? base.contextlessSmart : own.contextlessSmart) === true;
+      } catch { /* 拿不到配置就按 false：面板显示「跟随全局(关)」，不影响存储 */ }
+      const explicit = typeof s?.smart === 'boolean';
+      return writeJson(res, 200, {
+        ...s,
+        smartExplicit: explicit,
+        smartInherited: !explicit,
+        globalSmart,
+        effectiveSmart: explicit ? s.smart === true : globalSmart,
+      });
     } catch (e) {
       return writeJson(res, 500, { error: String((e && e.message) || e) });
     }
@@ -1062,10 +1089,13 @@ export function apply(ctx) {
       if (!body || typeof body !== 'object') return writeJson(res, 400, { error: 'body must be JSON object' });
       const key = String(body.sessionKey || '').trim();
       if (!key) return writeJson(res, 400, { error: 'sessionKey required' });
-      const mod = await loadContextlessStore();   // 先 init 到同一个 dataRoot，避免两份模块实例各写一个文件
+      // ★ 2026-12-05（外部审查 P2）：与 GET 同口径 —— 面板会带 ns，写到该实例的数据根。
+      const ns = String(body.ns || '').trim() || NS;
+      const mod = await loadContextlessStore(ns);
       if (body.remove === true) { mod.clearContextless(key); return writeJson(res, 200, { ok: true, removed: true }); }
-      // 2026-10-01: smart = 无上下文模式·智能判断（与 window 互斥，面板单选取值）
-      // 2026-11-06: segment = 分段压缩（与 window/smart 三者互斥）
+      // 2026-10-01: smart = 无上下文模式·智能判断（与 window 互斥）
+      // 2026-11-06: segment = 分段压缩（与 window 互斥；**与 smart 可以同时开** —— 2026-12-05 主人纠正，
+      //             两者做的是不同的事：smart 决定历史怎么筛，segment 只压「上回合结束→本回合开始」那段）
       const next = mod.setContextless(key, { enabled: body.enabled, window: body.window, smart: body.smart, memoMax: body.memoMax, segment: body.segment, segmentKeep: body.segmentKeep, segmentScoreMin: body.segmentScoreMin });
       return writeJson(res, 200, { ok: true, value: next });
     } catch (e) {

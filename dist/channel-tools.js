@@ -379,9 +379,10 @@ function buildWorkspaceQqPack(tag, dataRoot) {
     };
 }
 /** 全局「智能判断」开关（由 session-manager 初始化时注入；照 setChannelBridge 同款做法） */
-let ctxSmartGlobal = false;
-export function setContextlessSmartGlobal(v) { ctxSmartGlobal = v === true; }
-function getContextlessSmartGlobal() { return ctxSmartGlobal; }
+// 2026-12-05（外部审查）：原来这里有 `ctxSmartGlobal` / `setContextlessSmartGlobal()` /
+// `getContextlessSmartGlobal()` 三件套 —— 全仓**零调用**（工具可见性早就不看这个进程级开关了，
+// 走的是 `contextlessSmartOf(sessionKey, config.contextlessSmart)`）。已整体删除。
+// 别再为了"消 TS6133"把 getter 加回来：需要开关值就直接读 config。
 /** 无上下文·智能判断：取当前会话的 dataRoot + sessionKey */
 /**
  * 从工具执行上下文里取**当前会话 id**（取不到返回空串）。
@@ -1220,7 +1221,11 @@ export async function apply(ctx, opts) {
         name: 'text_wait',
         description: '分条连发的「停顿」：先写一段正文，再调用本工具（ms=停顿毫秒数），等它返回后继续写下一段 —— 对方会先收到上一段，隔一会儿再收到下一段。⚠️ 正文还没写时不要调用它（那等于"还没开口先停一下"，会把这一轮该说的话挤丢）；一次回复最多用 2~3 次，常用 600~1500ms。',
         parameters: {
-            ms: { type: 'number', required: true, description: '停顿毫秒数：常用 600~1500；允许 200~5000，超出会被夹到边界' },
+            // ⚠️ 2026-12-05（子代理审查）：原来写 `required: true`，但宿主在 execute 之前就会校验参数 ——
+            //   缺必填直接判 INVALID_ARGS，`clampTextWaitMs` 的"默认 800"分支在生产路径上**永远到不了**。
+            //   改成可选（定义类型里 required 只允许字面量 true，所以**省略字段**即"可选"）：
+            //   模型偶尔漏参数时按 800ms 走，而不是整条工具调用失败。
+            ms: { type: 'number', description: '停顿毫秒数：常用 600~1500；允许 200~5000，超出会被夹到边界；不填默认 800' },
         },
         output: {
             schema: {
@@ -1233,17 +1238,31 @@ export async function apply(ctx, opts) {
         async execute(args, exec) {
             const ms = clampTextWaitMs(args.ms);
             await new Promise((resolve) => {
-                // 回合被 abort（用户发新消息 / reply_gate）时就立刻收手，别把回合拖在那儿。
                 const signal = exec?.signal;
-                const timer = setTimeout(resolve, ms);
-                if (signal) {
-                    if (signal.aborted) {
+                let timer;
+                // ★ 2026-12-05（外部审查 P2）：正常到点时**必须摘掉 abort 监听** ——
+                //   宿主在 caller === wrapper 时直接把回合级 signal 透传进来（不复制、dispose 是空函数），
+                //   不摘的话每次 text_wait 都会在同一条 signal 上叠一个闭包。
+                const finish = () => {
+                    if (timer !== undefined)
                         clearTimeout(timer);
-                        resolve();
-                        return;
+                    timer = undefined;
+                    try {
+                        signal?.removeEventListener('abort', onAbort);
                     }
-                    signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+                    catch { /* ignore */ }
+                    resolve();
+                };
+                // 回合被 abort（用户发新消息 / reply_gate）时就立刻收手，别把回合拖在那儿。
+                const onAbort = () => { finish(); };
+                timer = setTimeout(finish, ms);
+                if (!signal)
+                    return;
+                if (signal.aborted) {
+                    finish();
+                    return;
                 }
+                signal.addEventListener('abort', onAbort, { once: true });
             });
             return { ok: true };
         },
@@ -3131,10 +3150,10 @@ export async function apply(ctx, opts) {
         { name: 'text_wait', tool: textWaitTool, scope: 'base' },
         { name: 'quote_view', tool: quoteViewTool, scope: 'base' },
         { name: 'people_memo', tool: peopleMemoTool, scope: 'memo' },
-        // 无上下文模式·智能判断专用（全局开关 config.contextlessSmart 开启时才出现）
-        ...(getContextlessSmartGlobal() === true
-            ? []
-            : []),
+        // ⚠️ 2026-12-05（外部审查）：这里原来有个永远为空的三元 spread（两个分支都是 `[]`），
+        //   注释却写着「全局开关开启时才出现」，纯误导。那三个工具
+        //   （context_memo / context_compact / context_drop）早就按会话动态注册了，
+        //   见 `syncChannelScopedTools`。连带的进程级开关三件套也已删除。
         { name: 'tools_reload', tool: toolsReloadTool, scope: 'base' },
         { name: 'reply_gate', tool: replyGateTool, scope: 'base' },
         { name: 'outbound_mode', tool: outboundModeTool, scope: 'base' },
@@ -4013,6 +4032,12 @@ export function toolVisible(name, scope, config) {
     const ov = vis?.overrides;
     if (ov && typeof ov[name] === 'boolean')
         return ov[name];
+    // ★ 2026-12-05（外部审查 P2）：`text_break` 已改名 `text_wait` —— 老用户在面板里
+    //   单独关过 `text_break` 的（落盘 `overrides.text_break=false`），升级后会因为
+    //   查不到 `text_wait` 而回落到 classes 默认 true ⇒ **工具静默复活**。
+    //   这里按旧名回落一次；前端 `visOf()` 必须同步（双源）。
+    if (name === 'text_wait' && ov && typeof ov.text_break === 'boolean')
+        return ov.text_break;
     const cls = vis?.classes;
     if (cls && typeof cls[scope] === 'boolean')
         return cls[scope];

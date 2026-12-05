@@ -9,13 +9,14 @@ export interface ContextlessSetting {
      *   true  = 不按固定条数：交给 AI **每轮自己判断话题**，结束就调 `context_compact` /
      *           `context_drop` 自主压缩或丢弃历史，只需留下自己写的要点（存独立文件，压缩碰不到）；
      *   false/缺省 = 老行为：每轮只带「@ 之前 window 条」。
-     * ⚠️ 互斥在**读取侧**保证：smart=true 时 window 不生效（见 keepWindowOf()），UI 也做成二选一。
+     * ⚠️ 与 window 互斥（勾它时面板会把「按条数保留」取消）；
+     *    ⚠️ 但**与 segment 不互斥**（2026-12-05 主人纠正）：两者做的是不同的事，可以同时开。
      */
     smart?: boolean;
     /**
      * **分段压缩**（2026-11-06 主人定）：只压「上回合结束 → 本回合开始」这一段，
      * 更早的历史一个字都不动（前缀不变 ⇒ 缓存照样命中）。
-     * 与 smart 互斥；与 window 也互斥（window 是"每轮只带 N 条"，分段压缩是"只压新的那段"）。
+     * 与 window 互斥（window 是"每轮只带 N 条"）；**与 smart 可以同时开**（2026-12-05 主人纠正）。
      */
     segment?: boolean;
     /** 分段压缩保留条数：这段里最后 N 条普通消息留下，更旧的压成一个占位节点 */
@@ -64,9 +65,12 @@ export declare function contextlessSmartOf(sessionKey: string, globalDefault?: b
 /** 该会话应携带的「@ 之前」群消息条数（会话级优先，其次全局默认 5） */
 export declare function contextlessWindowOf(sessionKey: string, fallback?: number): number;
 /**
- * 该会话是否开启**分段压缩**（2026-11-06）。与 smart / window 互斥 ——
- * 它不改变"每轮带多少条历史"，只把「上回合结束 → 本回合开始」这段里的旧消息压成一行占位，
- * 更早的（缓存前缀）一个字都不动。
+ * 该会话是否开启**分段压缩**（2026-11-06）。
+ *
+ * ⚠️ 2026-12-05 主人纠正：它与「智能判断」**可以同时开**（做的是不同的事）——
+ *   分段压缩不改变"每轮带多少条历史"，只把「上回合结束 → 本回合开始」这段里的旧消息
+ *   压成一行占位，更早的（缓存前缀）一个字都不动。
+ *   所以这里**不再**用 `if (s.smart === true) return false` 做互斥（PR #123 引入的回归）。
  */
 export declare function contextlessSegmentOf(sessionKey: string): boolean;
 /** 分段压缩保留的条数（默认 3） */
