@@ -168,6 +168,24 @@ export function stripMarkdownImagesForPlainText(text) {
     })
         .trim();
 }
+/**
+ * 纯文本出口专用：把图片统一折成**不含路径**的中文占位（2026-12-06 · 审查 M1）。
+ *
+ * ⚠️ 别拿上面的 `stripMarkdownImagesForPlainText` 代替 —— 它把**本地路径**输出成
+ *   `[MEDIA:image|D:\…]`（因为它的下游 `sendRichOutbound` 会解析这个标记）。
+ *   而 `bot.sendText` 不解析 ⇒ 群里会收到**带用户名和目录树的绝对路径**。
+ *
+ * 真实触发链：图片上传失败 → `rewriteLocalMarkdownImages` 留下本地路径
+ *   → `hasMarkdownSyntax()` 九条判据一条都不命中 → 落到 `sendText` → 路径原样进群。
+ */
+export function markdownImagesToPlainPlaceholder(text) {
+    return String(text ?? '')
+        .replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_m, alt) => {
+        const name = String(alt ?? '').replace(/#\s*\d+px/g, '').replace(/\s+/g, ' ').trim();
+        return name ? `[图片：${name}]` : '[图片]';
+    })
+        .replace(/\[MEDIA:image\|[^\]]*\]/g, '[图片]');
+}
 async function ensureQuota(target, need) {
     let deleted = 0;
     for (let guard = 0; guard < 20; guard++) {

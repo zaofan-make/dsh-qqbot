@@ -51,6 +51,17 @@ export declare function localMarkdownImagesToMediaMarkers(text: string): string;
  */
 export declare function stripMarkdownImagesForPlainText(text: string): string;
 /**
+ * 纯文本出口专用：把图片统一折成**不含路径**的中文占位（2026-12-06 · 审查 M1）。
+ *
+ * ⚠️ 别拿上面的 `stripMarkdownImagesForPlainText` 代替 —— 它把**本地路径**输出成
+ *   `[MEDIA:image|D:\…]`（因为它的下游 `sendRichOutbound` 会解析这个标记）。
+ *   而 `bot.sendText` 不解析 ⇒ 群里会收到**带用户名和目录树的绝对路径**。
+ *
+ * 真实触发链：图片上传失败 → `rewriteLocalMarkdownImages` 留下本地路径
+ *   → `hasMarkdownSyntax()` 九条判据一条都不命中 → 落到 `sendText` → 路径原样进群。
+ */
+export declare function markdownImagesToPlainPlaceholder(text: string): string;
+/**
  * 扫描文本里的 markdown 图片；本地路径的替换成 QQ 引用。
  * @param explicitTarget 调用方自己的句柄（优先）；不传则用全局 factory
  */

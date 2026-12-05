@@ -13,7 +13,7 @@ import type { MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
 import { SessionManager, type DshAgentRegistry } from '../session/index.js';
 import { handleInbound, createOutboundHandler } from '../transport/index.js';
 import { parseStreamFrame } from '../transport/events.js';
-import { setMaterialTargetFactory, rewriteLocalMarkdownImages } from '../features/md-media-rewrite.js';
+import { setMaterialTargetFactory, rewriteLocalMarkdownImages, markdownImagesToPlainPlaceholder } from '../features/md-media-rewrite.js';
 import { resolveAutoRecall } from '../features/auto-recall.js';
 import { registerOutboundOwner, setOutboundLastCtxFallback, setOutboundSender } from '../features/ext-outbound.js';
 import type { ToolsRegistryLike } from '../transport/tool-presenter.js';
@@ -601,6 +601,10 @@ export async function bootstrapGateway(
       // ★ 2026-12-06（审计 1.3）：`rawText` 必须提到 try 外面 —— catch 里的整条降级链
       //   （转主动 / 被动纯文本 / 主动纯文本）都要用**本地图已重写**的版本。
       let rawText = String(content || '');
+      // ★ 2026-12-06（审查 M1 · 隐私）：纯文本出口统一过 `markdownImagesToPlainPlaceholder` ——
+      //   图片上传失败时 `rewriteLocalMarkdownImages` 会留下本地路径，而 `hasMarkdownSyntax()`
+      //   认不出 `[MEDIA:image|D:\…]` ⇒ 落到 `sendText` ⇒ 绝对路径（含用户名/目录树）进群。
+      //   细节与反例见该函数的注释。
       try {
         // 2026-10-21: markdown 通道也要自动传本地图 ——
         //   扩展工具 send_md / 卡片 / sendText 都直接走这个 sender.sendMarkdown，
@@ -636,7 +640,8 @@ export async function bootstrapGateway(
         }
         // 纯文本降级: 无 markdown 语法/@标签 → 直接纯文本通道, 省富媒体额度与频控
         if (!hasMarkdownSyntax(rawText)) {
-          const respT = (await bot.sendText(target, rawText)) as { id?: string } | undefined;
+          // ★ 图片一律折成占位（见 markdownImagesToPlainPlaceholder 注释）：这是"上传失败后路径漏进群"的主出口
+          const respT = (await bot.sendText(target, markdownImagesToPlainPlaceholder(rawText))) as { id?: string } | undefined;
           pushSent(target, respT?.id, rawText);
           return respT;
         }
@@ -678,7 +683,7 @@ export async function bootstrapGateway(
             //   直接发纯文本的。官方已弱化主动推送（用户关掉主动消息后主动发送必失败），
             //   所以被动纯文本很可能仍然可用 —— 别绕过它直接去走主动通道。
             try {
-              const passivePlain = toPlainText(rawText);
+              const passivePlain = toPlainText(markdownImagesToPlainPlaceholder(rawText));
               if (passivePlain) {
                 const rp = (await bot.sendText(target, passivePlain)) as { id?: string } | undefined;
                 pushSent(target, rp?.id);
@@ -697,7 +702,7 @@ export async function bootstrapGateway(
         // ── ② 纯主动(无 msgId) → 原有降级链: markdown → 纯文本 → c2c is_wakeup ──
         {
           // 纯文本形态统一由 toPlainText 产出（公式/at 标签整体保护，见其注释）
-          const plain = toPlainText(rawText);
+          const plain = toPlainText(markdownImagesToPlainPlaceholder(rawText));
           if (plain) {
             try {
               const r2 = (await bot.sendText(plainTarget, plain)) as { id?: string } | undefined;

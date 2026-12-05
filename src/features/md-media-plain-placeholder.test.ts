@@ -1,0 +1,44 @@
+/**
+ * 纯文本出口的图片占位（2026-12-06 · 审查 M1 · 隐私）。
+ *
+ * 背景：`sendMarkdown` 里图片上传失败时，`rewriteLocalMarkdownImages` 会留下本地路径；
+ * 而 `hasMarkdownSyntax()` 认不出 `[MEDIA:image|D:\…]` ⇒ 落到 `bot.sendText` ⇒
+ * **带用户名与目录树的绝对路径原样进群**。
+ *
+ * 修法不是复用 `stripMarkdownImagesForPlainText` —— 那个函数把本地路径输出成
+ * `[MEDIA:image|D:\…]`（它下游的 `sendRichOutbound` 会解析这个标记），用在 `sendText` 上
+ * 等于换了个写法继续泄漏。
+ */
+import { describe, expect, it } from 'vitest';
+import { markdownImagesToPlainPlaceholder } from './md-media-rewrite.js';
+
+describe('纯文本出口的图片占位（M1）', () => {
+  it('各种本地路径写法都不会出现在输出里', () => {
+    const srcs = ['D:\\pics\\a.png', 'D:/pics/a.png', 'file:///D:/pics/a.png', '\\\\nas\\share\\a.png'];
+    for (const src of srcs) {
+      const out = markdownImagesToPlainPlaceholder(`看图 ![猫](${src}) 谢谢`);
+      expect(out, src).not.toMatch(/[A-Za-z]:[\\/]/);   // 盘符
+      expect(out, src).not.toContain('pics');
+      expect(out, src).not.toContain('share');
+      expect(out, src).toContain('[图片');
+    }
+  });
+
+  it('已经成形 / 漏出来的 [MEDIA:image|路径] 也折成 [图片]', () => {
+    expect(markdownImagesToPlainPlaceholder('看图 [MEDIA:image|D:\\pics\\a.png] 谢谢'))
+      .toBe('看图 [图片] 谢谢');
+  });
+
+  it('alt 里的尺寸注释被剥掉，只留名字', () => {
+    expect(markdownImagesToPlainPlaceholder('![猫 #320px #640px](D:\\a.png)')).toBe('[图片：猫]');
+  });
+
+  it('没有 alt 时不留空括号', () => {
+    expect(markdownImagesToPlainPlaceholder('![](D:\\a.png)')).toBe('[图片]');
+  });
+
+  it('反向断言：没有图片的正文一个字都不动', () => {
+    const t = '今天晚饭吃什么？看这个 https://example.com/a 也行';
+    expect(markdownImagesToPlainPlaceholder(t)).toBe(t);
+  });
+});
