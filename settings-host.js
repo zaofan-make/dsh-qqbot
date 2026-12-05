@@ -883,15 +883,18 @@ export function apply(ctx) {
       // 解析会回退到第一个启用实例（多实例下就是写进别人家）。
       const scoped = want ? botsAll.filter((b) => nsMatches(b, want)) : [];
       const bots = scoped.length ? scoped : botsAll;
+      // ★ 2026-12-05（反重力复审 Q5 补漏）：**先给"自有存储里配了根"的实例一次机会**，
+      //   不能先按 patch 的 cwd / dataRoot 过滤 —— 新建账号完全可能 patch 里什么都没写、
+      //   只在面板里配了数据根（手册 §13.2 的 im-qqbot-3 就是这种）。那样它会在下面 filter
+      //   这一步就被丢掉，压根走不到 ownRootOf(b)，最后跌回 {process.cwd()}/dshqqbot。
+      for (const b of bots.filter((x) => x && !x.disabled)) {
+        const ownRoot = ownRootOf(b);
+        if (ownRoot) return ownRoot;
+      }
       // 优先取"未禁用"的实例，其次任意一个有 cwd 的
       const pick = bots.filter((b) => b && !b.disabled && b.cfg && (b.cfg.cwd || b.cfg.dataRoot));
       const list = pick.length ? pick : bots.filter((b) => b && b.cfg && (b.cfg.cwd || b.cfg.dataRoot));
       for (const b of list) {
-        // ★ 2026-12-05（反重力复审 Q5）：**面板保存过的 dataRoot / cwd 优先于 patch**。
-        //   面板改数据根只写自有存储、不写 patch，所以"换过数据根"的账号第一次保存时，
-        //   只读 patch 会落到旧根（那时还没有旧归属来兜）。纯只读，没配过的账号行为不变。
-        const ownRoot = ownRootOf(b);
-        if (ownRoot) return ownRoot;
         const cfg = b.cfg || {};
         if (cfg.dataRoot) return String(cfg.dataRoot);
         if (cfg.cwd) return join(absCwd(cfg.cwd) || String(cfg.cwd), 'dshqqbot');   // 与 DEFAULT_DATA_SUBDIR 一致
