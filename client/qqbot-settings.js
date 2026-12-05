@@ -1785,7 +1785,7 @@ window.__ModuleLoader__.load({
       ] },
       { key: 'base', label: '基础', desc: '媒体 / 表情包 / 会话控制 / 定时', tools: [
         ['send_media', '发图/文件/语音'], ['recall_message', '撤回自己消息'],
-        ['text_break', '分段连发'], ['quote_view', '看引用内容'],
+        ['text_wait', '分段连发·停顿'], ['quote_view', '看引用内容'],
         ['tools_reload', '热刷新工具'], ['reply_gate', '回复闸门'],
         ['outbound_mode', '出站模式'], ['qq_material', 'QQ 图片素材'],
         ['list_stickers', '搜表情包'], ['sticker_tag', '收藏表情'],
