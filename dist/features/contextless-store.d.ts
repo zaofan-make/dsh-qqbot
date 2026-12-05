@@ -9,13 +9,14 @@ export interface ContextlessSetting {
      *   true  = 不按固定条数：交给 AI **每轮自己判断话题**，结束就调 `context_compact` /
      *           `context_drop` 自主压缩或丢弃历史，只需留下自己写的要点（存独立文件，压缩碰不到）；
      *   false/缺省 = 老行为：每轮只带「@ 之前 window 条」。
-     * ⚠️ 互斥在**读取侧**保证：smart=true 时 window 不生效（见 keepWindowOf()），UI 也做成二选一。
+     * ⚠️ 与 window 互斥（勾它时面板会把「按条数保留」取消）；
+     *    ⚠️ 但**与 segment 不互斥**（2026-12-05 主人纠正）：两者做的是不同的事，可以同时开。
      */
     smart?: boolean;
     /**
      * **分段压缩**（2026-11-06 主人定）：只压「上回合结束 → 本回合开始」这一段，
      * 更早的历史一个字都不动（前缀不变 ⇒ 缓存照样命中）。
-     * 与 smart 互斥；与 window 也互斥（window 是"每轮只带 N 条"，分段压缩是"只压新的那段"）。
+     * 与 window 互斥（window 是"每轮只带 N 条"）；**与 smart 可以同时开**（2026-12-05 主人纠正）。
      */
     segment?: boolean;
     /** 分段压缩保留条数：这段里最后 N 条普通消息留下，更旧的压成一个占位节点 */
@@ -28,6 +29,11 @@ export interface ContextlessSetting {
     /** 备忘条数上限（面板可设；超出自动丢最旧） */
     memoMax?: number;
 }
+/**
+ * dataRoot → `contextless.json` 的完整路径。
+ * 与 `initContextlessStore` 同口径；设置面板的桥（settings-host.js）用它**按请求钉根**。
+ */
+export declare function contextlessFileOf(dataRoot: string): string;
 /** 绑定 dataRoot（apply 时调一次；之后所有读写都落在这里） */
 export declare function initContextlessStore(dataRoot: string): void;
 /** 所有已知文件路径（诊断用） */
@@ -45,10 +51,31 @@ export declare function describeStorePath(): string;
 export declare function getContextless(sessionKey: string): ContextlessSetting;
 /** 写某会话的设置（dock 面板调用；只对有值的字段覆盖） */
 export declare function setContextless(sessionKey: string, patch: Partial<ContextlessSetting>): ContextlessSetting;
+/**
+ * 在**指定实例的数据根**上写一个会话设置（2026-12-05 · CodeRabbit Major）。
+ *
+ * 为什么必须有它：`initContextlessStore` 改的是**模块级** `storePath`，而设置面板的
+ * GET / POST 是并发的 ——
+ *   · 请求 A：`load(nsA)` 把 storePath 绑到 A 根 → 让出事件循环（await import / await body）
+ *   · 请求 B：`load(nsB)` 把 storePath 绑到 B 根
+ *   · 请求 A：`setContextless()` 里新 key 的归属取 `storePath` ⇒ **A 的会话写进了 B 的文件**
+ * 删除同理（`clearContextless` 动的是共享 table + 当时绑定的 `storePath`）。
+ *
+ * 所以写入路径不能靠"当前绑定的 storePath"，必须由调用方把本次请求的根传进来。
+ * 读路径（`listContextless` / `getContextless`）不受影响：它读的是合并后的表。
+ */
+export declare function setContextlessIn(dataRoot: string, sessionKey: string, patch: Partial<ContextlessSetting>): ContextlessSetting;
 /** 全表（给 dock 面板列出来） */
 export declare function listContextless(): Record<string, ContextlessSetting>;
-/** 删某会话的设置 */
+/** 删某会话的设置（用该 key 的归属文件；未知道归属时按当前绑定的根） */
 export declare function clearContextless(sessionKey: string): boolean;
+/**
+ * 在**指定实例的数据根**上删一个会话设置（2026-12-05 · CodeRabbit Major + Minor）。
+ *
+ * 删除同样是「写」：并发下不带根就会动到别的实例的表。落盘交给 persist() ——
+ * 它会为被删空的根补写 `{}`（否则下一次 init 又把已删条目读回来，见 persist 注释）。
+ */
+export declare function clearContextlessIn(dataRoot: string, sessionKey: string): boolean;
 /** 会话是否处于"无上下文模式"（全局开 **或** 该会话单独开） */
 export declare function isContextlessActive(sessionKey: string, globalEnabled?: boolean): boolean;
 /**
@@ -64,9 +91,12 @@ export declare function contextlessSmartOf(sessionKey: string, globalDefault?: b
 /** 该会话应携带的「@ 之前」群消息条数（会话级优先，其次全局默认 5） */
 export declare function contextlessWindowOf(sessionKey: string, fallback?: number): number;
 /**
- * 该会话是否开启**分段压缩**（2026-11-06）。与 smart / window 互斥 ——
- * 它不改变"每轮带多少条历史"，只把「上回合结束 → 本回合开始」这段里的旧消息压成一行占位，
- * 更早的（缓存前缀）一个字都不动。
+ * 该会话是否开启**分段压缩**（2026-11-06）。
+ *
+ * ⚠️ 2026-12-05 主人纠正：它与「智能判断」**可以同时开**（做的是不同的事）——
+ *   分段压缩不改变"每轮带多少条历史"，只把「上回合结束 → 本回合开始」这段里的旧消息
+ *   压成一行占位，更早的（缓存前缀）一个字都不动。
+ *   所以这里**不再**用 `if (s.smart === true) return false` 做互斥（PR #123 引入的回归）。
  */
 export declare function contextlessSegmentOf(sessionKey: string): boolean;
 /** 分段压缩保留的条数（默认 3） */

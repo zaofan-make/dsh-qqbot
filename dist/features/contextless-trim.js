@@ -45,6 +45,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { traceContextless } from './contextless-store.js';
+import { booksTrimWatermark } from './trim-watermark.js';
 /** 参与"保留最近 N 条"计数的消息型事件（与 dsh 的 SurfaceEventType 对齐） */
 const MESSAGE_TYPES = new Set(['user/message', 'assistant/message', 'system/message', 'developer/message']);
 /** 替身文本（摘要器输出；web 的「上下文已压缩」折叠块显示它） */
@@ -315,9 +316,18 @@ opts) {
         // ⑨ ④ 闭括号
         sess.append('compaction/end', { compactionId, turn: typeof turn === 'number' ? turn : null });
         started = false;
-        lastTrimmedEndSeq.set(sess, end); // 记账：已压到这个 seq
-        if (typeof turn === 'number')
-            lastTrimmedTurn.set(sess, turn);
+        // ★ 2026-12-05（CodeRabbit Minor）：**只有「AI 主动压缩」这条路径才记全局水位**。
+        //   分段压缩（`allowRepeat: true`）是「每回合自动压上回合之后那段」，它一次要压好几段、而且
+        //   倒着压（后面的段先压 ⇒ end 更小），记了水位会把自己**后面的段**挡住 —— 所以它一直靠
+        //   allowRepeat 短路检查。但它**照写不误**，于是 AI 后来登记的 `context_compact(keep=N)`
+        //   （不带 allowRepeat）一比对就发现自己的 end 比水位靠前，永远判「没有新历史」⇒ pending 保留
+        //   ⇒ 下回合再试还是失败 ⇒ **永久卡住**（keep 填大了就复现）。
+        //   现在分段路径一个字都不记，两套各管各的。
+        if (booksTrimWatermark(opts)) {
+            lastTrimmedEndSeq.set(sess, end); // 记账：已压到这个 seq
+            if (typeof turn === 'number')
+                lastTrimmedTurn.set(sess, turn);
+        }
         traceContextless('✅ 成功: 替换 seq ' + start + '..' + end + '（' + shadowedSeqs.length + ' 节点 / ' + shadowedTokenCount + ' tokens），保留 ' + keep);
         log?.info?.('[contextless] 已省略历史: 替换 seq ' + start + '..' + end
             + '（' + shadowedSeqs.length + ' 个节点 / 约 ' + shadowedTokenCount + ' tokens）→ 保留最近 ' + keep + ' 条消息');

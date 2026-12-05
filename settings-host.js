@@ -785,10 +785,112 @@ export function apply(ctx) {
   //   插件在 bootstrap 里 initContextlessStore(dataRoot) 用的是正确路径；桥若没 init，
   //   contextless-store 的 ensurePath() 只能兜底到 {DSH_HOME}，于是"面板保存"写一个文件、
   //   "插件实际读取"读另一个文件 → 表现为保存无效 / 开关显示不一致（2026-09-27 实测）。
-  function resolveContextlessDataRoot() {
+  /**
+   * YAML 标量去引号（2026-12-05 · CodeRabbit Minor）。
+   *
+   * 本插件自己写 patch 时用的是 `yq()`（见 L1401 `${pad4}settingsNs: ${yq(id)}`），
+   * 写出来是 `settingsNs: "im-qqbot-2"`；`parsePatchFrom` 把那对引号**原样留在值里**。
+   * 于是 `nsOf(b) === want` 永远不等 —— 裸值 / 单引号 / 双引号必须归一化后再比。
+   */
+  function yamlScalar(v) {
+    let s = String(v == null ? '' : v).trim();
+    if (s.length >= 2) {
+      const q1 = s[0];
+      const q2 = s[s.length - 1];
+      if ((q1 === '"' && q2 === '"') || (q1 === "'" && q2 === "'")) s = s.slice(1, -1).trim();
+    }
+    return s;
+  }
+  /**
+   * 与实例标识比较：`cfg.settingsNs` 和 `id` **都算**（2026-12-05 · CodeRabbit Major）。
+   *
+   * `/accounts` 给面板的 `ns` 是 `b.id`，而实例可能显式配了与 id 不同的 `settingsNs`
+   * （主实例就不写 settingsNs）。只比其中一个，就会出现"面板请求被判未知 ⇒ 404"。
+   */
+  function nsMatches(b, want) {
+    if (!want) return false;
+    return yamlScalar(b && b.cfg && b.cfg.settingsNs) === want || yamlScalar(b && b.id) === want;
+  }
+  /**
+   * 该实例在**自有存储**里保存过的数据根（2026-12-05 · 反重力复审 Q5）。
+   *
+   * 面板改 `cwd` / `dataRoot` 只写自有存储（`writeOwnSettings`），**不写 patch**。
+   * 所以"账号换过数据根、patch 还是老的"这种情况，只读 patch 会把设置写进旧根 ——
+   * 而且首次保存时没有"旧归属"能兜住它。这里纯只读、无副作用；没配过就返回空串回落 patch。
+   */
+  function ownRootOf(b) {
+    try {
+      const key = yamlScalar(b && b.cfg && b.cfg.settingsNs) || yamlScalar(b && b.id) || '';
+      if (!key) return '';
+      const o = readOwnSettings(key);
+      if (!o || typeof o !== 'object') return '';
+      const dr = String(o.dataRoot || '').trim();
+      if (dr) return dr;
+      const cw = String(o.cwd || '').trim();
+      if (cw) return join(absCwd(cw) || cw, 'dshqqbot');
+    } catch { /* ignore */ }
+    return '';
+  }
+  /**
+   * 请求里的 `ns` 对应的**设置命名空间**（2026-12-05 · CodeRabbit Minor）。
+   *
+   * 插件按 `cfg.settingsNs || id` 存自有设置（`mergeOwnIntoCfg(cfg, b.cfg?.settingsNs || b.id)`），
+   * 而面板请求的 `ns` 可能是实例 `id`。直接拿请求的 `ns` 去读自有存储 / 配置视图，
+   * 派生字段（`globalSmart` / `effectiveSmart`）就会读空 —— 明明全局开着，面板显示"跟随全局(关)"。
+   * 归一化之前这个请求是 404，反而"没错"；现在放行了就得把口径对齐。
+   */
+  function settingsNsFor(ns) {
+    const want = String(ns || '').trim();
+    if (!want) return NS;
     try {
       const parsed = parsePatch();
-      const bots = (parsed && Array.isArray(parsed.bots)) ? parsed.bots : [];
+      const botsAll = (parsed && Array.isArray(parsed.bots)) ? parsed.bots : [];
+      const hit = botsAll.find((b) => nsMatches(b, want));
+      if (hit) return yamlScalar(hit.cfg && hit.cfg.settingsNs) || yamlScalar(hit.id) || NS;
+    } catch { /* ignore */ }
+    return want;
+  }
+  /**
+   * `ns` 是不是一个**真实存在的实例标识**（2026-12-05 · CodeRabbit）。
+   *
+   * 为什么要单独判：`resolveContextlessDataRoot(ns)` 匹配不上时会**回退到第一个启用实例** ——
+   * 那是给"老面板没带 ns / ns 写错"做的兼容。对**读**勉强能忍，对**写**就是事故：
+   * 面板停在已被删除的实例上（只剩 im-qqbot，面板还带 ns=im-qqbot-2），保存会写进 im-qqbot。
+   * 所以带 ns 的请求先过这一关，匹配不上直接拒绝。
+   * 没带 ns（`''`）算"没指定"，仍然交给默认实例，保持老面板兼容。
+   */
+  function isKnownNs(ns) {
+    const want = String(ns || '').trim();
+    if (!want) return true;
+    try {
+      const parsed = parsePatch();
+      const botsAll = (parsed && Array.isArray(parsed.bots)) ? parsed.bots : [];
+      return botsAll.some((b) => nsMatches(b, want));
+    } catch {
+      return false;
+    }
+  }
+  function resolveContextlessDataRoot(ns) {
+    try {
+      const parsed = parsePatch();
+      const botsAll = (parsed && Array.isArray(parsed.bots)) ? parsed.bots : [];
+      // ★ 2026-12-05（外部审查 P2）：按 `?ns=` 限定实例 —— 多账号各自数据根时，
+      //   GET/POST 必须读写**同一个实例**的目录，否则会出现"读 B 的 globalSmart、
+      //   contextless.json 却写进 A 的目录"。ns 匹配不上就退回原来的"第一个启用实例"。
+      const want = String(ns || '').trim();
+      // 与 isKnownNs 用同一套比较（见 nsMatches）：`settingsNs` 可以是带引号的 YAML 标量，
+      // 而 `/accounts` 给面板的是 `id` —— 两边都得认，否则"校验通过、scoped 却为空"，
+      // 解析会回退到第一个启用实例（多实例下就是写进别人家）。
+      const scoped = want ? botsAll.filter((b) => nsMatches(b, want)) : [];
+      const bots = scoped.length ? scoped : botsAll;
+      // ★ 2026-12-05（反重力复审 Q5 补漏）：**先给"自有存储里配了根"的实例一次机会**，
+      //   不能先按 patch 的 cwd / dataRoot 过滤 —— 新建账号完全可能 patch 里什么都没写、
+      //   只在面板里配了数据根（手册 §13.2 的 im-qqbot-3 就是这种）。那样它会在下面 filter
+      //   这一步就被丢掉，压根走不到 ownRootOf(b)，最后跌回 {process.cwd()}/dshqqbot。
+      for (const b of bots.filter((x) => x && !x.disabled)) {
+        const ownRoot = ownRootOf(b);
+        if (ownRoot) return ownRoot;
+      }
       // 优先取"未禁用"的实例，其次任意一个有 cwd 的
       const pick = bots.filter((b) => b && !b.disabled && b.cfg && (b.cfg.cwd || b.cfg.dataRoot));
       const list = pick.length ? pick : bots.filter((b) => b && b.cfg && (b.cfg.cwd || b.cfg.dataRoot));
@@ -816,14 +918,22 @@ export function apply(ctx) {
     } catch { /* 推不出来就交给 ensurePath 兜底 */ }
     return '';
   }
-  /** 确保 contextless-store 绑定到正确的数据根（幂等；路径变了会重新绑定） */
-  async function loadContextlessStore() {
+  /**
+   * 确保 contextless-store 绑定到正确的数据根（幂等；路径变了会重新绑定）。
+   *
+   * ⚠️ 2026-12-05（CodeRabbit Major）：**绑定本身不等于隔离** —— 模块级 `storePath` 会被并发的
+   *   另一个请求改掉。所以写操作必须拿这里返回的 `dataRoot` 显式钉根
+   *   （`setContextlessIn` / `clearContextlessIn`），而不是靠"当前绑定到哪"。
+   *   根在这里一并返回，调用方不用再算一遍（也避免两次求值结果不一致）。
+   */
+  async function loadContextlessStore(ns) {
     const mod = await import('./dist/features/contextless-store.js');   // ← 函数体内用真正的动态 import（不能调自己）
+    let dataRoot = '';
     try {
-      const dr = resolveContextlessDataRoot();
-      if (dr) mod.initContextlessStore(dr);
+      dataRoot = resolveContextlessDataRoot(ns) || '';
+      if (dataRoot) mod.initContextlessStore(dataRoot);
     } catch { /* ignore */ }
-    return mod;
+    return { mod, dataRoot };
   }
 
   // ── QQ 群管理登录二维码 → 直接送到 dsh web 界面 ──
@@ -1049,9 +1159,37 @@ export function apply(ctx) {
     try {
       const u = new URL(req.url ?? '/', 'http://x');
       const key = (u.searchParams.get('sessionKey') || '').trim();
-      const mod = await loadContextlessStore();   // 先 init 到同一个 dataRoot，避免两份模块实例各写一个文件
-      if (key) return writeJson(res, 200, mod.getContextless(key));
-      return writeJson(res, 200, { list: mod.listContextless() });
+      const nsRaw = (u.searchParams.get('ns') || '').trim();
+      // ★ 2026-12-05（CodeRabbit Minor · 未知 ns 回退）：带 ns 却匹配不到实例时拒绝，不回退。
+      if (nsRaw && !isKnownNs(nsRaw)) {
+        return writeJson(res, 404, { error: '实例 ' + nsRaw + ' 不存在（可能已被删除），请刷新面板重选实例' });
+      }
+      const ns = nsRaw || NS;
+      const { mod } = await loadContextlessStore(ns);   // 先 init 到同一个 dataRoot（按 ns 选实例）
+      if (!key) return writeJson(res, 200, { list: mod.listContextless() });
+      const s = mod.getContextless(key);
+      // ★ 2026-12-05（CodeRabbit #123 · Minor）：面板要能分辨「会话级显式设置」与「继承全局」。
+      //   原来只回原始值：`smart` 是 undefined 时前端只看到"不是 true" ⇒ 显示成关闭，
+      //   用户改别的设置再保存还会把 `smart:false` 写进去，等于把"继承"变成"显式关闭"，
+      //   全局 contextlessSmart=true 对这会话永久失效。
+      //   这里补**四个**派生字段（前端只读、不改存储）：smartExplicit / smartInherited / globalSmart / effectiveSmart。
+      let globalSmart = false;
+      try {
+        // ★ 2026-12-05（CodeRabbit Minor）：按**设置命名空间**读，不能直接拿请求的 ns ——
+        //   面板可能传的是实例 id，而插件按 cfg.settingsNs 存，读串了就会把"全局开着"显示成关。
+        const nsSet = settingsNsFor(ns);
+        const own = readOwnSettings(nsSet) || {};
+        const base = (viewOf(ctx.settings, nsSet) || {}).value || {};
+        globalSmart = (own.contextlessSmart === undefined ? base.contextlessSmart : own.contextlessSmart) === true;
+      } catch { /* 拿不到配置就按 false：面板显示「跟随全局(关)」，不影响存储 */ }
+      const explicit = typeof s?.smart === 'boolean';
+      return writeJson(res, 200, {
+        ...s,
+        smartExplicit: explicit,
+        smartInherited: !explicit,
+        globalSmart,
+        effectiveSmart: explicit ? s.smart === true : globalSmart,
+      });
     } catch (e) {
       return writeJson(res, 500, { error: String((e && e.message) || e) });
     }
@@ -1062,11 +1200,27 @@ export function apply(ctx) {
       if (!body || typeof body !== 'object') return writeJson(res, 400, { error: 'body must be JSON object' });
       const key = String(body.sessionKey || '').trim();
       if (!key) return writeJson(res, 400, { error: 'sessionKey required' });
-      const mod = await loadContextlessStore();   // 先 init 到同一个 dataRoot，避免两份模块实例各写一个文件
-      if (body.remove === true) { mod.clearContextless(key); return writeJson(res, 200, { ok: true, removed: true }); }
-      // 2026-10-01: smart = 无上下文模式·智能判断（与 window 互斥，面板单选取值）
-      // 2026-11-06: segment = 分段压缩（与 window/smart 三者互斥）
-      const next = mod.setContextless(key, { enabled: body.enabled, window: body.window, smart: body.smart, memoMax: body.memoMax, segment: body.segment, segmentKeep: body.segmentKeep, segmentScoreMin: body.segmentScoreMin });
+      // ★ 2026-12-05（外部审查 P2 + CodeRabbit Minor）：与 GET 同口径 —— 面板会带 ns，写到该实例的数据根。
+      //   带 ns 却匹配不到实例时**拒绝**（见 isKnownNs 注释）：回退到"第一个启用实例"正是跨实例写入。
+      const nsRaw = String(body.ns || '').trim();
+      if (nsRaw && !isKnownNs(nsRaw)) {
+        return writeJson(res, 404, { error: '实例 ' + nsRaw + ' 不存在（可能已被删除），拒绝写入其他实例' });
+      }
+      const ns = nsRaw || NS;
+      // ★★ 2026-12-05（CodeRabbit Major · 多实例并发）：写入必须**显式带上本次请求的根**。
+      //   只靠 loadContextlessStore() 绑定的模块级 storePath 是不够的 —— 两个请求交错时，
+      //   A 的新会话会写进 B 的文件（删除同理）。根推不出来就 fail-closed：按 §26 的口径，
+      //   "查不到归属"宁可报错，也不要回退到"唯一/最近那个"，那正是串实例的源头。
+      const { mod, dataRoot: dr } = await loadContextlessStore(ns);
+      if (!dr) return writeJson(res, 400, { error: '推不出该实例的数据根（检查 patch 里该 bot 的 cwd / dataRoot），未写入' });
+      if (body.remove === true) {
+        const removed = mod.clearContextlessIn(dr, key);
+        return writeJson(res, 200, { ok: true, removed: removed !== false });
+      }
+      // 2026-10-01: smart = 无上下文模式·智能判断（与 window 互斥）
+      // 2026-11-06: segment = 分段压缩（与 window 互斥；**与 smart 可以同时开** —— 2026-12-05 主人纠正，
+      //             两者做的是不同的事：smart 决定历史怎么筛，segment 只压「上回合结束→本回合开始」那段）
+      const next = mod.setContextlessIn(dr, key, { enabled: body.enabled, window: body.window, smart: body.smart, memoMax: body.memoMax, segment: body.segment, segmentKeep: body.segmentKeep, segmentScoreMin: body.segmentScoreMin });
       return writeJson(res, 200, { ok: true, value: next });
     } catch (e) {
       return writeJson(res, 500, { error: String((e && e.message) || e) });

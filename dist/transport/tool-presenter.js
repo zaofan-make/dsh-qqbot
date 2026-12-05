@@ -6,8 +6,18 @@
  * fallback 到 raw text。错误始终展示，成功结果按 config 开关。
  */
 const RESULT_PREVIEW_LIMIT = 1500;
-/** 静默工具集: 这些工具"失败"(尤其被主动 abort)是**有意行为**, 不展示失败提示(如 reply_gate 判定不吃瓜→self-cancel, 应静默无痕) */
-const SILENT_TOOLS = new Set(['reply_gate']);
+/**
+ * 静默工具集: 这些工具"失败"(尤其被主动 abort)是**有意行为**, 不展示失败提示
+ * （如 reply_gate 判定不吃瓜→self-cancel, 应静默无痕）。
+ *
+ * ★ 2026-12-05（外部审查 P0）：`text_wait` 也必须在这里 ——
+ *   它**会真的睡 200~5000ms**，睡眠期间用户发新消息 / 点停止生成会 abort ⇒
+ *   宿主把结果改写成 `error: AbortError / ABORTED`（dsh-tools 在 execute 返回后统一改写），
+ *   出站看到 `event.error` 就绕过所有开关直接格式化 ⇒ 群里出现
+ *   「❌ 工具 text_wait 执行失败」——用户只是打断了一下，不该看到这种东西。
+ *   同理，模型传错参数（`INVALID_ARGS`）也不该往群里刷。
+ */
+const SILENT_TOOLS = new Set(['reply_gate', 'text_wait']);
 /**
  * 将工具调用结果格式化为 Markdown 文本
  *

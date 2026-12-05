@@ -11,7 +11,6 @@ export declare const name = "qqbot-channel-tools";
 export declare const inject: string[];
 /** 某实例的标识：优先**人设 id**（config.preset），没配才回落工作区目录名 */
 export declare function instanceTagOfManager(m: unknown): string;
-export declare function setContextlessSmartGlobal(v: boolean): void;
 /** 读登记（session-manager 的 pre-step 用） */
 export declare function readContextPending(dataRoot: string, sessionKey: string, expectSessionId?: string): {
     mode?: string;

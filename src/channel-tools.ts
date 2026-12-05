@@ -24,6 +24,7 @@ import { getStickerStore } from './features/sticker-store.js';
 import { autoTagImage } from './features/sticker-tagger.js';
 import { isStickerGateDenied } from './features/sticker-gate.js';
 import { getScheduleStore } from './features/schedule-store.js';
+import { clampTextWaitMs } from './features/text-wait.js';
 import { switchOutboundMode } from './features/outbound-mode-switch.js';
 import { loadExtensionTools } from './features/extension-store.js';
 import { diagWrite } from './shared/diag.js';
@@ -361,9 +362,10 @@ function buildWorkspaceQqPack(tag: string, dataRoot: string): Record<string, unk
 }
 
 /** 全局「智能判断」开关（由 session-manager 初始化时注入；照 setChannelBridge 同款做法） */
-let ctxSmartGlobal = false;
-export function setContextlessSmartGlobal(v: boolean): void { ctxSmartGlobal = v === true; }
-function getContextlessSmartGlobal(): boolean { return ctxSmartGlobal; }
+// 2026-12-05（外部审查）：原来这里有 `ctxSmartGlobal` / `setContextlessSmartGlobal()` /
+// `getContextlessSmartGlobal()` 三件套 —— 全仓**零调用**（工具可见性早就不看这个进程级开关了，
+// 走的是 `contextlessSmartOf(sessionKey, config.contextlessSmart)`）。已整体删除。
+// 别再为了"消 TS6133"把 getter 加回来：需要开关值就直接读 config。
 
 /** 无上下文·智能判断：取当前会话的 dataRoot + sessionKey */
 /**
@@ -1139,16 +1141,24 @@ export async function apply(
     },
   });
 
-  // text_break: 专用"打断正文"工具(2026-09-05, 主人定) —— 零副作用、零查询、近零 token。
-  // 机制: 把回复正文拆成多个文本块、块间调用本工具, QQ 端就会把每块作为独立一条消息发出
-  // (工具调用 = 天然断点)。本工具不做事: 输入任意(留空即可), 返回空, 仅用于中断文本流。
-  // ⚠️ 数量不限制: 连发条数由「出站方式」控制(适配主动默认=同一条入站消息前5条被动回复、
-  //   第6条起自动转主动), 工具本身无 5 条限制; 5 条上限是旧「被动回复同一 msg」的 QQ 限制, 已由适配主动解决。
-  const textBreakTool = defineTool({
-    name: 'text_break',
-    description: '打断正文实现"逐条发送": 想逐字/逐句卖萌或把长话拆成多条连发时, 把内容拆成几个文本块, 每块之间调用一次本工具(参数随便填个占位值即可), 对方就会收到分割的多条消息。工具本身无任何副作用, 不会发东西。拆多少条都行, 没有 5 条限制(连发保护由出站方式自动处理: 前5条带引用、之后自动转独立消息, 不会被吞)。',
+  // text_wait: 分条连发的「停顿」工具（2026-12-05 主人定，原 text_break 退役）——
+  //   机制没变：每次工具调用都会结束当前 assistant message ⇒ 正文被切成独立的一条条消息。
+  //   变的是语义和参数：从「随便填个占位、纯打断」改成「等 N 毫秒再返回」，于是
+  //     ① 模型不用再"先打点、后开口"（issue #122 里 47/47 次空正文前置的诱因之一）；
+  //     ② QQ 上真的会有间隔，像真人说一段、停一下、再说下一段；
+  //     ③ 参数只有一个数字，没有"随便填"的歧义。
+  //   ⚠️ 它仍然是工具调用（工具块照样会收尾），所以 #122 建议的「出站清洗协议残尾」仍要做。
+  //   ⚠️ 数量不限制: 连发条数由「出站方式」控制(适配主动默认=同一条入站消息前5条被动回复、
+  //     第6条起自动转主动), 工具本身无 5 条限制; 5 条上限是旧「被动回复同一 msg」的 QQ 限制。
+  const textWaitTool = defineTool({
+    name: 'text_wait',
+    description: '分条连发的「停顿」：先写一段正文，再调用本工具（ms=停顿毫秒数），等它返回后继续写下一段 —— 对方会先收到上一段，隔一会儿再收到下一段。⚠️ 正文还没写时不要调用它（那等于"还没开口先停一下"，会把这一轮该说的话挤丢）；一次回复最多用 2~3 次，常用 600~1500ms。',
     parameters: {
-      next: { type: 'string', required: true, description: '占位参数: 随便填一个值(如 "." 或下一段内容), 工具不读它, 只用于打断文本流' },
+      // ⚠️ 2026-12-05（子代理审查）：原来写 `required: true`，但宿主在 execute 之前就会校验参数 ——
+      //   缺必填直接判 INVALID_ARGS，`clampTextWaitMs` 的"默认 800"分支在生产路径上**永远到不了**。
+      //   改成可选（定义类型里 required 只允许字面量 true，所以**省略字段**即"可选"）：
+      //   模型偶尔漏参数时按 800ms 走，而不是整条工具调用失败。
+      ms: { type: 'number', description: '停顿毫秒数：常用 600~1500；允许 200~5000，超出会被夹到边界；不填默认 800' },
     },
     output: {
       schema: {
@@ -1158,8 +1168,28 @@ export async function apply(
       // ⚠️ 2026-09-30 修: render 空文本 → 空 tool_result → DeepSeek 400 INVALID_REQUEST
       render: () => [{ type: 'text' as const, text: '·' }],
     },
-    async execute() {
-      return { ok: true }; // 纯打断, 无实质结果
+    async execute(args, exec) {
+      const ms = clampTextWaitMs(args.ms);
+      await new Promise<void>((resolve) => {
+        const signal = (exec as unknown as { signal?: AbortSignal } | undefined)?.signal;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        // ★ 2026-12-05（外部审查 P2）：正常到点时**必须摘掉 abort 监听** ——
+        //   宿主在 caller === wrapper 时直接把回合级 signal 透传进来（不复制、dispose 是空函数），
+        //   不摘的话每次 text_wait 都会在同一条 signal 上叠一个闭包。
+        const finish = (): void => {
+          if (timer !== undefined) clearTimeout(timer);
+          timer = undefined;
+          try { signal?.removeEventListener('abort', onAbort); } catch { /* ignore */ }
+          resolve();
+        };
+        // 回合被 abort（用户发新消息 / reply_gate）时就立刻收手，别把回合拖在那儿。
+        const onAbort = (): void => { finish(); };
+        timer = setTimeout(finish, ms);
+        if (!signal) return;
+        if (signal.aborted) { finish(); return; }
+        signal.addEventListener('abort', onAbort, { once: true });
+      });
+      return { ok: true };
     },
   });
 
@@ -2905,14 +2935,13 @@ const peopleMemoTool = defineTool({
 const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
     { name: 'send_media', tool: sendMediaTool, scope: 'base' },
     { name: 'recall_message', tool: recallTool, scope: 'base' },
-    { name: 'text_break', tool: textBreakTool, scope: 'base' },
+    { name: 'text_wait', tool: textWaitTool, scope: 'base' },
     { name: 'quote_view', tool: quoteViewTool, scope: 'base' },
     { name: 'people_memo', tool: peopleMemoTool, scope: 'memo' },
-    // 无上下文模式·智能判断专用（全局开关 config.contextlessSmart 开启时才出现）
-    ...(getContextlessSmartGlobal() === true
-      ? [
-        ]
-      : []),
+    // ⚠️ 2026-12-05（外部审查）：这里原来有个永远为空的三元 spread（两个分支都是 `[]`），
+    //   注释却写着「全局开关开启时才出现」，纯误导。那三个工具
+    //   （context_memo / context_compact / context_drop）早就按会话动态注册了，
+    //   见 `syncChannelScopedTools`。连带的进程级开关三件套也已删除。
     { name: 'tools_reload', tool: toolsReloadTool, scope: 'base' },
     { name: 'reply_gate', tool: replyGateTool, scope: 'base' },
     { name: 'outbound_mode', tool: outboundModeTool, scope: 'base' },
@@ -3757,6 +3786,11 @@ export function toolVisible(name: string, scope: ToolScope, config: ImQQBotConfi
   const vis = config?.visibility?.tools;
   const ov = vis?.overrides;
   if (ov && typeof ov[name] === 'boolean') return ov[name];
+  // ★ 2026-12-05（外部审查 P2）：`text_break` 已改名 `text_wait` —— 老用户在面板里
+  //   单独关过 `text_break` 的（落盘 `overrides.text_break=false`），升级后会因为
+  //   查不到 `text_wait` 而回落到 classes 默认 true ⇒ **工具静默复活**。
+  //   这里按旧名回落一次；前端 `visOf()` 必须同步（双源）。
+  if (name === 'text_wait' && ov && typeof ov.text_break === 'boolean') return ov.text_break;
   const cls = vis?.classes;
   if (cls && typeof cls[scope] === 'boolean') return cls[scope];
   return true;   // 未配置 ⇒ 可见（与旧版行为一致）

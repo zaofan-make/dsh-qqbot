@@ -1,3 +1,235 @@
+## 1.13.48 (2026-12-05)
+
+### 一句话：`text_break` 退役成 `text_wait`（先说话 → 停一下 → 再说），顺手修回 #123 带进来的两处 contextless 回归
+
+---
+
+### ① `text_break` → `text_wait`（issue #122）
+
+**为什么改**：issue #122 统计了同一个会话 122 个 turn —— `text_break` 被调用 **47 次，47 次的正文长度都是 0**：
+模型每次都"先打一个断点、再开口"。而"工具块收尾"正是 DSML 闭合标签漏进正文的时机，
+两次泄露 **100%** 落在这条路径上（其余 77 次收尾步一次都没有）。
+
+**新工具**：`text_wait(ms: number)` —— 先写正文 → 调它（等 ms 毫秒）→ 继续写下一段。
+
+- 语义从「打断」变成「停顿」：不再需要"随便填个占位值"，也就没有"先占个位再说话"的暗示；
+- **参数夹紧**：不传 ⇒ 800ms；传了但超出 **[200, 5000]** 就夹到边界（`0` 会让拆条失效、
+  `60000` 会把回合拖死）。⚠️ 宿主在 execute 之前就校验参数类型，`null` / `''` / `NaN` 这类
+  脏值**到不了**夹紧函数 —— 真正能走默认 800 的只有"压根没传"，所以 `ms` 也从必填改成可选；
+- **可中断**：回合被 abort（用户发新消息 / `reply_gate`）时立刻返回，不把回合拖在那儿；
+- 注册名、面板工具标签（`分段连发` → `分段连发·停顿`）一并改名。
+
+### ② 「分条发言」写进固定注入（`FIXED_CHANNEL_CONTEXT`）
+
+原来这条规则**哪儿都没有** —— `grep text_break dist/config.js` 零命中，模型只能从工具 description 里猜。
+现在与【富媒体】同级、无条件注入每个 QQ 会话：
+
+> 先写一段正文，再调用 text_wait（ms=停顿毫秒，常用 600~1500），等它返回后继续写下一段；
+> 正文还没写时不要调用它（那等于"还没开口先停一下"，会把这轮该说的话挤丢）；一次回复最多 2~3 次。
+
+### ③ 修回 #123 带进来的回归之一：智能判断 × 分段压缩被强行互斥
+
+PR #123 修「全局 `contextlessSmart` 被会话默认值遮蔽」时，顺手在读取侧加了互斥：
+
+```ts
+// contextlessSmartOf：有 segment 就不生效
+if (rec && rec.segment === true) return false;
+// contextlessSegmentOf：有 smart 就不生效
+if (s.smart === true) return false;
+```
+
+但面板文案写的是「下面两项可以同时开（做的是不同的事）；与上面的『按条数保留』互斥」：
+
+- **智能判断** = 决定历史怎么筛（话题结束就压缩/丢弃）；
+- **分段压缩** = 只压「上回合结束 → 本回合开始」那一段，更早的一个字不动。
+
+两者叠起来才最省 token。互斥还连带把分段压缩的 pending 消费挡住
+（`willConsumePending = !!pendingAhead && ctxSmartOn`，smart 恒 false ⇒ 消费分支不走）。**已删两处互斥**，
+新增 `src/features/contextless-smart-segment.test.ts`（4 条）钉住「可以同时开」。
+验证：把这 4 条跑在 #123 的代码上 → ① ② 红，改后全绿。
+
+### ④ 修回 #123 带进来的回归之二：面板看不出「继承全局」，保存一次就焊死
+
+原来 `GET /contextless` 只回原始值：`smart` 是 `undefined` 时前端只看到"不是 true" ⇒ 显示成关闭；
+用户改别的设置再保存还会把 `smart:false` 写进去 ⇒ **"继承"变成"显式关闭"**，全局开关对这会话永久失效。
+
+- **后端**：GET 补四个派生字段 `smartExplicit` / `smartInherited` / `globalSmart` / `effectiveSmart`
+  （只读，不改存储；`ns` 参数与 `/read` 同口径）；
+- **前端**：勾选按 `effectiveSmart` 回填（原来只同步过已废弃的 radio），继承态在 hint 里写明
+  「智能判断：跟随全局(开/关)」；**用户没动过 smart 就不提交该字段**（`state.ctxlessSmartTouched`），
+  后端 `setContextless` 保留 `undefined` ⇒ 继续继承。
+- 顺手统一「按条数」输入框的 disabled 口径（原来两处独立计算会打架）。
+
+### ⑤ 测试
+
+新增 `src/channel-tools-text-wait.test.ts`（5 条）：正常值原样、`0`/负数夹下限、超大夹上限、
+`null`/`undefined`/`''`/`空白串`/`'abc'`/`NaN`/`Infinity` 走默认、数字字符串按数字处理（纯函数契约）。
+夹紧函数单独放在 `src/features/text-wait.ts` —— 放在 `channel-tools.ts` 里的话，单测 import 会连
+宿主依赖（`@deepseek-ai/dsh-tools`）一起加载，本机缺 `dsh-scope` 直接起不来。
+另新增 `src/features/contextless-smart-segment.test.ts`（4 条，见 ③）。
+
+### ⑥ 外部审查（Gemini 4）后的修正
+
+- **P0 · `text_wait` 被 abort 会把报错刷进群**：睡眠中用户发新消息 → `abort` → 宿主把结果改写成
+  `AbortError / ABORTED`，出站看到 `event.error` 绕过所有开关直接格式化 ⇒ 群里出现
+  「❌ 工具 text_wait 执行失败」。已把 `text_wait` 加进 `SILENT_TOOLS`（与 `reply_gate` 同待遇）。
+- **P0 · 面板 touched 会被"勾了按条数又取消"覆盖回 false**：改成**单调置位**
+  （`if (winOnEl.checked) touched = true`），另把 `touched` 绑到"本次加载的 sessionKey"，
+  切会话后未重绘再保存不会污染新会话。
+- **P0 · `loadCtxless` 漏回填 `segmentKeep` / `segmentScoreMin`**：首次打开面板时 DOM 是默认 3 / 0，
+  用户只改启用开关就会把已存的 8 / 0.78 静默覆盖。已回填。
+- **P1 · 【富媒体】收尾行被【输出契约】隔开**：把「这些标记本身不会显示给群友」移回富媒体块末尾，
+  顺序变成 富媒体 → 输出契约 → 分条发言。
+- **P2 · `text_wait` 正常结束未摘 `abort` 监听**：宿主在 `caller === wrapper` 时直接透传回合级 signal，
+  不摘会在同一条 signal 上叠闭包。已在 `finish()` 里 `removeEventListener`。
+- **P2 · `text_break` 的老开关不迁移**：老用户单独关过 `text_break` 的，升级后 `text_wait`
+  会因查不到覆盖值而回落 `classes=true` **静默复活**。`toolVisible()` 与面板 `visOf()` 都已按旧名回落
+  （双源，改一处必须改另一处）。
+- **P2 · `effectiveSmart` 两套求值**：`loadCtxless` 改成兼容旧后端
+  （`typeof d.effectiveSmart === 'boolean' ? d.effectiveSmart : d.smart === true`）。
+- **P2 · 多实例 `ns` 割裂**：`resolveContextlessDataRoot(ns)` / `loadContextlessStore(ns)` 现在按 `?ns=` 选实例；
+  POST 也读 `body.ns`（前端跟着带）。此前会出现"GET 读 B 的 globalSmart、文件却写 A 的目录"。
+- **清理**：`ctxSmartGlobal` / `setContextlessSmartGlobal` / `getContextlessSmartGlobal` 三件套
+  **全仓零调用**，已整体删除（之前为消 TS6133 反而导出 getter 是错的）；
+  `clampTextWaitMs('   ')` 现在也走默认 800（原来落 200）；同步修正 `session-manager` / `settings-host`
+  里残留的「segment 与 smart 互斥」注释。
+
+### ⑦ 外部审查（CodeRabbit）第二轮：多实例并发读写 / 删空不落盘 / 分段水位
+
+**Major · 多实例并发时，无上下文设置可能写进另一个实例的数据根**
+
+面板的桥是「先 `initContextlessStore(ns)` 绑根、再读写」，而 `initContextlessStore` 改的是
+**模块级** `storePath`，GET / POST 又是并发的：
+
+```
+请求 A: load(nsA) 绑到 A 根 → 让出事件循环（await import / await body）
+请求 B: load(nsB) 绑到 B 根
+请求 A: setContextless() —— 新 key 的归属取的是"当前的" storePath(= B) ⇒ 写进 B 的文件
+```
+
+- 新增 `setContextlessIn(dataRoot, key, patch)` / `clearContextlessIn(dataRoot, key)`：
+  **写路径显式带根**，不再依赖"当前绑定到哪"（手册 §13.3④「数据根跟着请求走」）；
+- `loadContextlessStore(ns)` 改为返回 `{ mod, dataRoot }`，根只算一次，两次求值不会不一致；
+- 根推不出来时 **fail-closed**（400 + 明确错误），不回退到"唯一/最近那个" —— 按手册 §26 的口径，
+  那种回退正是串实例的源头。
+
+**Minor · 把某实例删空之后，文件没被重写 ⇒ 下次 GET 又活了**
+
+`persist()` 只为"还有条目的文件"建桶。某实例的**最后一个**会话被删掉后，它的文件不在桶里，
+旧条目原样留在磁盘上 —— 接口返回 `removed: true`，一刷新就回来了。
+
+改为：**为「本次涉及的文件」补空桶**。
+
+⚠️ 第一版图省事写成了"给所有已知根补空桶"，被 CodeRabbit 抓到是**回归**：`roots` 只代表
+"本模块读过哪些文件"，不代表"文件里现在只有这些" —— 同一进程里的另一份模块实例（桥 vs 插件）、
+或用户另开的 dsh，都可能在我们读完之后往那个根写过会话，再拿 `{}` 覆盖它就是**用过期快照抹掉
+别人的数据**。现在只重写本次写 / 删真正落到的那一个文件，别的根一个字都不碰。
+
+**Minor · 带了 `ns` 但匹配不到实例时，不该回退到别的实例**
+
+`resolveContextlessDataRoot(ns)` 匹配不上会回退到"第一个启用实例"（为老面板兼容）。读还能忍，
+**写就是事故**：面板停在已被删除的实例上（只剩 `im-qqbot`，面板还带 `ns=im-qqbot-2`），保存会写进
+`im-qqbot` 的 `contextless.json`。现在 GET / POST 都先过 `isKnownNs()`：**带了 ns 就必须匹配得上，
+否则 404 拒绝**；没带 ns 仍走默认实例（老面板不受影响）。
+
+**Major · 已有归属的会话不能被「另一个根」搬走**
+
+`setContextlessIn` 原来无条件 `keyOwner.set(key, file)`。如果请求的根是从 `patch` 推出来的
+（`cwd` / `dataRoot` 可能滞后于面板已保存的值），保存一条**已存在**的设置就会把它搬到旧根 ——
+接口返回成功，插件按新根读，重启后这条会话的设置就"丢了"。
+
+改为：**已有归属优先**。key 本来住在哪个文件，那是读盘读出来的事实；本次请求的根可能是错的。
+只在 key **没有归属**时才钉根。
+
+**Minor · 分段压缩写的水位会把 AI 主动压缩永远挡住**
+
+`trimHistoryForContextless` 的两个水位（`lastTrimmedEndSeq` / `lastTrimmedTurn`）原来**分段压缩也记**：
+
+- 分段传 `allowRepeat: true`，检查被短路，所以它自己不怕；
+- 但它把水位写到了"分段压到的最远位置"。之后 AI 登记的 `context_compact(keep=N)`（不带
+  `allowRepeat`）一比对，发现自己的 `end` 比水位靠前 ⇒ 永远判「没有新历史」⇒ **pending 保留
+  → 下回合再失败**（keep 填大一点就能复现）。
+
+改为：**分段路径一个字都不记**，两套各管各的（分段一次压多段、而且倒着压，本来就不能参与这套水位）。
+
+**顺手修一个假接口**：`setContextless` 的返回值里漏了 `memoMax` —— 接口有字段、`loadFrom` 读它、
+面板 POST 也传它，只有写回时被丢掉。面板上改「备忘条数上限」，存下去就没了（典型假接口）。已补，
+合并口径与 `loadFrom` 保持一致。
+
+**第三轮（复审 `de18fd8`）—— 还是我自己引入的，照它给的根因改：**
+
+- **`ns` 的"等于"有三种写法**：`settingsNs` 是插件自己用 `yq()` 写进 patch 的带引号标量
+  （`settingsNs: "im-qqbot-2"`），而 `/accounts` 给面板的是实例 `id`。新增 `yamlScalar()` 去引号，
+  并且**同时认 `cfg.settingsNs` 和 `id`** —— `isKnownNs()` 与 `scoped` 过滤必须同口径，
+  只改一处会出现"校验通过、`scoped` 却为空 ⇒ 回退到第一个启用实例 ⇒ 写进别人家"。
+- **幂等短路不能只看"路径 + loaded"**：另一份模块实例 / 另一个进程改了同一个
+  `contextless.json` 时，我们会一直读缓存里的旧值；更糟的是下一次写把旧值写回去。
+  现在短路前先比 `roots` 里每个文件的 mtime，动过就整份重读。
+- **`touched` 要限制"写回"而不只是"补空桶"**：原来只限制了补空桶的范围，写回仍按全表分组
+  ⇒ 只要某个文件在缓存里还有条目，就会被过期快照整个覆盖。现在 `persist(files)` 只写 `files`
+  里的文件，其余一个字节都不碰。
+- **写前按磁盘刷新目标文件**：merge 之前先 `refreshFromDisk(目标文件)`，否则"只交 `window=9`"
+  会把磁盘上已经被改掉的 `enabled` 用旧值盖回去。
+- 文档：§39.2 补 GET / POST 拒绝条件对照表 + `ns` 归一化；§39.3 补最终形态三条
+  （落盘范围 / 写前刷新 / 幂等短路带 mtime）。
+
+**第四轮（复审 `eb7d9ea`）—— 又是三条前几轮引入的：**
+
+- **`refreshFromDisk` 不能"先删缓存再读"**：文件存在但读不出来（权限 / 被占用 / 瞬时 IO）时，
+  `loadFrom` 把异常吞掉 ⇒ 缓存里该文件的条目被清空 ⇒ 紧接着的写回只剩本次改的那一条，
+  **其他 key 全被删掉**，接口还返回成功。改为**先读到内容、成功了才替换缓存**；
+  文件不存在按空表处理（合法），其它读失败一律不动缓存。
+- **`rememberMtimes()` 会连"没刷新过的根"一起标成最新**：当前绑定 B、外部改了 B，我们再
+  `setContextlessIn(A, …)` —— 只写了 A，却把 B 的新 mtime 也记上 ⇒ 下一次 `init(B)` 短路，
+  面板继续读旧值。改为只登记**本次真的写过**的那个文件。
+- **GET 的派生字段用请求的 `ns` 读自有设置**：面板传的是实例 `id`，插件按 `cfg.settingsNs` 存
+  ⇒ `globalSmart` / `effectiveSmart` 读空，明明全局开着却显示「跟随全局(关)」。
+  新增 `settingsNsFor()`：先用 `nsMatches` 找到实例，再取 `settingsNs || id`
+  （与 `mergeOwnIntoCfg(cfg, b.cfg?.settingsNs || b.id)` 同口径）。
+- 文档两处：GET 在"没有实例"时**仍会**解析根（`ensurePath` 兜底），不是"不解析"；
+  幂等短路的条件补上 mtime。
+
+**第五轮（反重力人工复审 `f1db184`）—— 一句 `loaded = true` 把前三轮全击穿：**
+
+- **`[P0]` `initContextlessStore` 漏设 `loaded = true`**：只写了 `loaded = false` 让下面的重读生效，
+  读完却没置回 `true`。后果是组合性的、单看每段都不像问题：
+  ① 幂等短路 `loaded && …` 永远不成立，init 一路空转；
+  ② 紧接着任何一次 `load()` 都会**再全量重读一遍**，并在末尾 `rememberMtimes()` 把「别人刚写进去的
+  新指纹」登记成"我已经是最新"；
+  ③ 于是下一次 `init(同一个根)` 判定"磁盘没动"直接短路 ⇒ **永久读到过期旧值**。
+  这正好把第四轮"只确认真正写过的 mtime"从背后击穿。
+  新增测试 ⑪（冷启动 → 外部改 B → 只写 A → 再 `init(B)`）：**把 `loaded = true` 注释掉，⑪ 立刻变红**，
+  已实测交替验证。
+- **`[P1]` 旧 `setContextless` 的归属回落会写错根**：`refreshFromDisk` 因"外部把这个 key 删了"清掉归属后，
+  原来会退化成 `storePath`（可能是另一个**没被刷新过**的根）⇒ 把过期缓存写进别人的文件。
+  改成与 `setContextlessIn` 同口径（已有归属优先）。
+- **`[P2]` 三处加固**：`mtimeOf` → `fingerprintOf`（`mtimeMs:size`，拦住同毫秒写入）、
+  `adoptRoot` 新纳根时顺手登记指纹、`persist` 改**原子写**（tmp → rename，避免别人读到半截 JSON
+  把整份当空表）。
+- **`[P2 · Q5]` `resolveContextlessDataRoot` 先看自有存储里的 `dataRoot` / `cwd`，再回落 patch**：
+  面板改数据根只写自有存储，只读 patch 会让"换过数据根的账号"第一次保存落进旧根。
+  纯只读，没配过的账号行为不变。
+- **`[P2 · Q6]` 「要不要记水位」抽成 `trim-watermark.ts` 的 `booksTrimWatermark()` + 2 条判据级测试**：
+  坦白说它不是端到端（端到端要构造完整 session 图），但能挡住"顺手把条件删掉"这种静默回归。
+- 文档 §39 补一条边界：**插件侧读路径只走 `load()`，不查指纹** —— "面板改完立刻生效"依赖
+  ESM 模块缓存复用同一份实例；真出双实例/双进程就要重启宿主。
+
+**测试**：`contextless-multi-instance.test.ts` 12 条 —— ① 换根后仍写回自己的根、①b 反向对照
+（不带根的老 API 确实会被当前绑定带走，证明 ① 不是"两边都写"）、② 删空后不复活、③ `memoMax`
+能存下来、④ 首次写一个陌生根不会整体覆盖别人、⑤ 已有归属不会被搬走、⑥ 写一个根不会把别的根
+写成空、⑦ 别的实例改了盘之后读不能还给旧值、⑧ 写 A 不会用缓存把 B 里别人新增的条目抹掉、
+⑨ 目标文件读不出来时不能把缓存里别的条目整份丢掉、⑩ 写下 A 之后不能顺手把 B 的新 mtime 确认掉。
+另有 `initContextlessStore` 改成真正的幂等（原来每个请求都要清表重读所有根），并在重读前
+`keyOwner.clear()`，免得残影把条目写回错误的文件。
+
+### ⚠️ 本版**没做**（issue #122 建议 2）
+
+出站兜底清洗 DSML 残尾（`/<[/]?[｜|][^｜|]{1,24}[｜|][^>]*>/g`，剥完为空就整条不发 + warn）
+**还没加**。那是唯一能把事故挡在群外的手段，建议单独一版做；`text_wait` 只是把"最高发的姿势"降下来，
+不能承诺清零。
+
+---
+
 ## 1.13.47 (2026-12-03)
 
 ### 一句话：重启后「思考强度」不再掉回最低档（issue #120），顺手修掉「删了又被磁盘复活」的三处

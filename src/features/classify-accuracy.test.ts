@@ -55,7 +55,9 @@ describe('判定准确率回归（改样本库/打分方式后必须复跑）', 
     expect(acc).toBeGreaterThanOrEqual(0.9);
     // 弃权率别超过 1/3（库太窄就没用了）
     expect(t.judged / t.total).toBeGreaterThanOrEqual(0.66);
-  });
+  // 2026-12-05：这两条要跑本地 ONNX 模型，**全量并发**时会从 1.5s 掉到 10s+，
+  // 默认 5s 超时会把它们判红（单独跑 100% 通过）。给足预算，别让"并发慢"伪装成回归。
+  }, 30_000);
 
   it('情绪：已判定样本里 ≥ 85% 判对', async () => {
     const t = await run('emo', EMO_MIN_BEST);
@@ -64,7 +66,7 @@ describe('判定准确率回归（改样本库/打分方式后必须复跑）', 
     console.log(`情绪: 判定 ${t.judged}/${t.total} 条，对 ${t.correct} = ${(acc * 100).toFixed(1)}%`);
     expect(acc).toBeGreaterThanOrEqual(0.85);
     expect(t.judged / t.total).toBeGreaterThanOrEqual(0.66);
-  });
+  }, 30_000);
 
   it('2026-09-14 的坑：热情卖萌长文不该被判「冷」；"需回应"的工具参数不该被判「拒绝」', async () => {
     // 这两条是当时真实造成误扣的原文，钉死以防回退。
