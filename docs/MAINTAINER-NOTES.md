@@ -5470,7 +5470,7 @@ export function clearContextlessIn(dataRoot, key)
    | 情形 | GET | POST |
    |---|---|---|
    | 带了 `ns`，但匹配不到实例 | **404** | **404** |
-   | 没带 `ns`，且一个实例都没有 | **200**（不解析根，只回全表 / 单会话设置） | **400**（没有根就不写） |
+   | 没带 `ns`，且一个实例都没有 | **200**（**仍会**调 `resolveContextlessDataRoot`；推不出根时 `ensurePath()` 兜底到 `{DSH_HOME}/qqbot-contextless.json`。只读，故不回 4xx） | **400**（没有根就不写） |
    | 没带 `ns`，有实例 | 用默认实例的根 | 用默认实例的根 |
 
    **顺序很重要：`ns` 存在性检查永远排在最前面**，先 404 再谈根 —— 否则"回退到第一个启用实例"
@@ -5565,5 +5565,6 @@ if (byFile.size === 0) byFile.set(storePath, {});
 3. 写一份"并发换根"单测（照 `contextless-multi-instance.test.ts` 的 ① 抄，含反向对照）；
 4. `persist()` 之类的落盘函数，问一句「**删到空**会写吗」。
 
-**顺带**：`initContextlessStore` 现在加了真正的幂等（`路径没变且已加载 ⇒ 直接返回`）。
+**顺带**：`initContextlessStore` 的幂等短路条件是**「路径没变 + 已加载 + 所有已知根的 mtime 都没动」**
+（mtime 是第三轮补的 —— 只看前两个的话，别的实例改了盘我们永远发现不了，面板会一直显示旧值）。
 原来设置面板**每个请求**都要清表、重读所有根 —— 多实例下那是 O(实例数 × 文件) 的重复 IO。

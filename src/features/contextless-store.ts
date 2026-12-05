@@ -119,26 +119,31 @@ function adoptRoot(file: string): void {
   loadFrom(file);
 }
 
+/** 把一个 JSON 对象里的条目填进表（已存在的 key 不覆盖，先到的优先） */
+function applyRaw(file: string, raw: Record<string, unknown>): void {
+  for (const [key, v] of Object.entries(raw)) {
+    if (table.has(key)) continue;
+    const o = v as { enabled?: unknown; window?: unknown; smart?: unknown; memoMax?: unknown; segment?: unknown; segmentKeep?: unknown; segmentScoreMin?: unknown };
+    table.set(key, {
+      enabled: o?.enabled === true,
+      smart: o?.smart === undefined ? undefined : o.smart === true,
+      segment: o?.segment === true,
+      segmentKeep: Number(o?.segmentKeep) > 0 ? Math.max(1, Math.trunc(Number(o.segmentKeep))) : undefined,
+      segmentScoreMin: Number(o?.segmentScoreMin) > 0 ? Math.min(1, Number(o.segmentScoreMin)) : undefined,
+      memoMax: Number(o?.memoMax) > 0 ? Number(o.memoMax) : undefined,
+      window: Number.isFinite(Number(o?.window)) ? Math.max(0, Math.trunc(Number(o.window))) : DEFAULT_SETTING.window,
+    });
+    keyOwner.set(key, file);   // 记住这个 key 是从哪个文件读来的
+  }
+}
+
 /** 从某个文件读入表（已存在的不覆盖，先到的优先） */
 function loadFrom(p: string): void {
   try {
     if (!p || !existsSync(p)) return;
     const raw = JSON.parse(readFileSync(p, 'utf8')) as Record<string, unknown>;
     if (!raw || typeof raw !== 'object') return;
-    for (const [key, v] of Object.entries(raw)) {
-      if (table.has(key)) continue;
-      const o = v as { enabled?: unknown; window?: unknown; smart?: unknown; memoMax?: unknown; segment?: unknown; segmentKeep?: unknown; segmentScoreMin?: unknown };
-      table.set(key, {
-        enabled: o?.enabled === true,
-        smart: o?.smart === undefined ? undefined : o.smart === true,
-        segment: o?.segment === true,
-        segmentKeep: Number(o?.segmentKeep) > 0 ? Math.max(1, Math.trunc(Number(o.segmentKeep))) : undefined,
-        segmentScoreMin: Number(o?.segmentScoreMin) > 0 ? Math.min(1, Number(o.segmentScoreMin)) : undefined,
-        memoMax: Number(o?.memoMax) > 0 ? Number(o.memoMax) : undefined,
-        window: Number.isFinite(Number(o?.window)) ? Math.max(0, Math.trunc(Number(o.window))) : DEFAULT_SETTING.window,
-      });
-      keyOwner.set(key, p);   // 记住这个 key 是从哪个文件读来的
-    }
+    applyRaw(p, raw);
   } catch { /* 损坏的文件当空表 */ }
 }
 
@@ -170,6 +175,17 @@ function rememberMtimes(): void {
   for (const p of roots) rootMtimes.set(p, mtimeOf(p));
 }
 
+/**
+ * 只登记**本次真的读 / 写过的那个文件**（2026-12-05 · CodeRabbit Major）。
+ *
+ * 用全量的 `rememberMtimes()` 会连"根本没刷新过的根"一起标成"已是最新"：比如当前绑定 B、
+ * 外部改了 B，我们再 `setContextlessIn(A, …)` —— 只写了 A，却把 B 的新 mtime 也记上，
+ * 于是下一次 `init(B)` 短路，面板继续读旧值。
+ */
+function rememberMtime(file: string): void {
+  if (file) rootMtimes.set(file, mtimeOf(file));
+}
+
 /** 已知根里有没有文件在我们读过之后被改过（另一份模块实例 / 另一个进程） */
 function rootsChangedOnDisk(): boolean {
   for (const p of roots) if (mtimeOf(p) !== (rootMtimes.get(p) ?? 0)) return true;
@@ -182,15 +198,31 @@ function rootsChangedOnDisk(): boolean {
  * 缓存里的值可能就是旧的：桥和插件是两份模块实例，另一边（或用户另开的 dsh）改过文件而我们
  * 没重读。拿旧值 merge 再写回 = 把对方那次修改抹掉。真实症状：只需提交 `window=9`，
  * 磁盘上已经被改成 `enabled:false` 的那条却被缓存里的 `enabled:true` 覆盖回去。
- * 所以**写路径**必须先按磁盘刷新目标文件，再 merge。
+ *
+ * ⚠️ 必须**先读到内容、成功了才替换缓存**（CodeRabbit Major）：原来"先删缓存再 loadFrom"，
+ *   而 loadFrom 会把读取异常吞掉 —— 文件存在但读不出来（权限/占用/瞬时 IO）时，缓存里该文件
+ *   的条目被清空，紧接着的写回就只剩本次改的那一条，**其他 key 全被删掉**，接口还返回成功。
+ *   文件不存在可以当空表（合法）；其它读失败一律不动缓存，宁可写旧值也不能丢数据。
  */
 function refreshFromDisk(file: string): void {
   if (!file) return;
+  let parsed: Record<string, unknown> | null = null;
+  try {
+    if (!existsSync(file)) {
+      parsed = {};                                   // 文件不存在 = 空表
+    } else {
+      const raw = JSON.parse(readFileSync(file, 'utf8')) as unknown;
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;   // 形态不对：不动缓存
+      parsed = raw as Record<string, unknown>;
+    }
+  } catch {
+    return;                                          // 读/解析失败：不动缓存
+  }
   for (const k of Array.from(table.keys())) {
     if (keyOwner.get(k) === file) { table.delete(k); keyOwner.delete(k); }
   }
-  loadFrom(file);
-  rootMtimes.set(file, mtimeOf(file));
+  applyRaw(file, parsed);
+  rememberMtime(file);
 }
 
 function persist(touched?: Iterable<string>): void {
@@ -211,9 +243,9 @@ function persist(touched?: Iterable<string>): void {
       try {
         ensureDir(file);
         writeFileSync(file, JSON.stringify(obj, null, 2), 'utf8');
+        rememberMtime(file);          // ★ 只登记真的写过的那个文件，别的根保持旧时间戳
       } catch { /* 单个文件失败不影响其它 */ }
     }
-    rememberMtimes();
   } catch { /* 写失败不影响运行 */ }
 }
 

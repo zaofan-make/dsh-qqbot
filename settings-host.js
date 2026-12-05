@@ -812,6 +812,25 @@ export function apply(ctx) {
     return yamlScalar(b && b.cfg && b.cfg.settingsNs) === want || yamlScalar(b && b.id) === want;
   }
   /**
+   * 请求里的 `ns` 对应的**设置命名空间**（2026-12-05 · CodeRabbit Minor）。
+   *
+   * 插件按 `cfg.settingsNs || id` 存自有设置（`mergeOwnIntoCfg(cfg, b.cfg?.settingsNs || b.id)`），
+   * 而面板请求的 `ns` 可能是实例 `id`。直接拿请求的 `ns` 去读自有存储 / 配置视图，
+   * 派生字段（`globalSmart` / `effectiveSmart`）就会读空 —— 明明全局开着，面板显示"跟随全局(关)"。
+   * 归一化之前这个请求是 404，反而"没错"；现在放行了就得把口径对齐。
+   */
+  function settingsNsFor(ns) {
+    const want = String(ns || '').trim();
+    if (!want) return NS;
+    try {
+      const parsed = parsePatch();
+      const botsAll = (parsed && Array.isArray(parsed.bots)) ? parsed.bots : [];
+      const hit = botsAll.find((b) => nsMatches(b, want));
+      if (hit) return yamlScalar(hit.cfg && hit.cfg.settingsNs) || yamlScalar(hit.id) || NS;
+    } catch { /* ignore */ }
+    return want;
+  }
+  /**
    * `ns` 是不是一个**真实存在的实例标识**（2026-12-05 · CodeRabbit）。
    *
    * 为什么要单独判：`resolveContextlessDataRoot(ns)` 匹配不上时会**回退到第一个启用实例** ——
@@ -1128,8 +1147,11 @@ export function apply(ctx) {
       //   这里补**四个**派生字段（前端只读、不改存储）：smartExplicit / smartInherited / globalSmart / effectiveSmart。
       let globalSmart = false;
       try {
-        const own = readOwnSettings(ns) || {};
-        const base = (viewOf(ctx.settings, ns) || {}).value || {};
+        // ★ 2026-12-05（CodeRabbit Minor）：按**设置命名空间**读，不能直接拿请求的 ns ——
+        //   面板可能传的是实例 id，而插件按 cfg.settingsNs 存，读串了就会把"全局开着"显示成关。
+        const nsSet = settingsNsFor(ns);
+        const own = readOwnSettings(nsSet) || {};
+        const base = (viewOf(ctx.settings, nsSet) || {}).value || {};
         globalSmart = (own.contextlessSmart === undefined ? base.contextlessSmart : own.contextlessSmart) === true;
       } catch { /* 拿不到配置就按 false：面板显示「跟随全局(关)」，不影响存储 */ }
       const explicit = typeof s?.smart === 'boolean';

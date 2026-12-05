@@ -22,6 +22,8 @@
  *   ⑥ 写一个根时不会把别的根写成空（别的进程刚写进去的不能抹）
  *   ⑦ 别的模块实例改了盘上文件后，读不能还给旧值（幂等短路必须带 mtime 校验）
  *   ⑧ 写 A 时不能用缓存把 B 里别人的新增条目抹掉（persist 只写本次涉及的文件）
+ *   ⑨ 目标文件读不出来时，不能把缓存里别的条目整份丢掉（先读成功、再替换缓存）
+ *   ⑩ 写下 A 之后不能顺手把 B 的新 mtime 也"确认"掉（只登记真的写过的文件）
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -201,5 +203,43 @@ describe('contextless-store · 多实例并发', () => {
 
     expect(fileOf(rootB)['k-b8-new']).toBeDefined();
     expect(fileOf(rootA)['k-a8']).toBeDefined();
+  });
+
+  it('⑨ 目标文件读不出来时，不能把缓存里别的条目整份丢掉', () => {
+    const root = mkRoot('r9');
+    initContextlessStore(root);
+    setContextlessIn(root, 'keep9', { enabled: true });
+    setContextlessIn(root, 'other9', { enabled: true, window: 2 });
+    expect(fileOf(root)['other9']).toBeDefined();
+
+    // 模拟"文件损坏 / 读失败"：refreshFromDisk 读不出来
+    writeFileSync(contextlessFileOf(root), '{ 这不是 json', 'utf8');
+
+    // 再改 keep9：修复前 refreshFromDisk 会先删缓存再 loadFrom（loadFrom 吞异常）
+    // ⇒ 缓存里 other9 被清掉 ⇒ 写回只剩 keep9 ⇒ other9 永久丢失
+    setContextlessIn(root, 'keep9', { window: 5 });
+
+    const raw = fileOf(root);
+    expect(raw['other9']).toBeDefined();
+    expect(raw['keep9']?.window).toBe(5);
+  });
+
+  it('⑩ 写下 A 之后，B 的新 mtime 不该被"顺手确认"掉', async () => {
+    const rootA = mkRoot('a10');
+    const rootB = mkRoot('b10');
+    initContextlessStore(rootA);
+    initContextlessStore(rootB);                 // storePath = B
+    setContextlessIn(rootB, 'kb10', { enabled: true });
+
+    await new Promise((r) => setTimeout(r, 20));
+    // 外部把 B 改了
+    writeFileSync(contextlessFileOf(rootB), JSON.stringify({ kb10: { enabled: false, window: 1 } }), 'utf8');
+
+    // 这次只写 A。修复前 persist 末尾用 rememberMtimes() 会把 B 的新 mtime 一起记上
+    // ⇒ 下一次 init(B) 短路 ⇒ 面板继续读旧值。
+    setContextlessIn(rootA, 'ka10', { enabled: true });
+
+    initContextlessStore(rootB);
+    expect(getContextless('kb10').enabled).toBe(false);
   });
 });
