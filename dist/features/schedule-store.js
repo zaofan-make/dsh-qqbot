@@ -17,6 +17,23 @@ const MIN_SECONDS = 30;
 const MAX_PER_PEER = 20;
 /** 全局任务总数上限 */
 const MAX_GLOBAL = 200;
+/**
+ * 两个 `HH:MM` 是否指同一时刻（2026-12-06 · 审计 1.5）。
+ * 历史数据里可能是 `8:30`，新写入统一归一化成 `08:30`，判重时不能直接比字符串。
+ */
+function sameHHMM(a, b) {
+    const mins = (s) => {
+        const m = /^(\d{1,2}):(\d{2})$/.exec(String(s ?? '').trim());
+        if (!m)
+            return NaN;
+        // ★ 2026-12-06（CodeRabbit）：**逐字段夹取，与 due() 保持同一语义**。
+        //   历史数据里可能有旧版放过的 07:90 / 08:60，due() 用 Math.min 把它们解释成 07:59 / 08:59；
+        //   这里若按分钟直接换算会当成 08:30 / 09:00 ⇒ 新建合法的 08:30 被误判"已存在"。
+        return Math.min(23, Number(m[1])) * 60 + Math.min(59, Number(m[2]));
+    };
+    const x = mins(a);
+    return Number.isFinite(x) && x === mins(b);
+}
 /** 解析 HH:MM → 当天该时刻 ms; 已过则明天 */
 function dueAtFromHHMM(hhmm, base = Date.now()) {
     const m = /^(\d{1,2}):(\d{2})$/.exec((hhmm ?? '').trim());
@@ -96,7 +113,16 @@ export class ScheduleStore {
         const now = Date.now();
         const seconds = Number(input.seconds);
         const hasSec = Number.isFinite(seconds) && seconds > 0;
-        const hasAt = /^(\d{1,2}):(\d{2})$/.test((input.atTime ?? '').trim());
+        // ★ 2026-12-06（审计 1.5）：atTime 统一**归一化成 HH:MM** 再存、再比。
+        //   原来直接拿 trim() 后的原文，有两个后果：
+        //     ① `8:30` 与 `08:30` 被当成两条不同的 daily ⇒ 去重失效，同一时间能建两条；
+        //     ② `25:99` 这种越界值会被下游 Math.min 静默夹成 23:59 —— 用户以为设的是别的点。
+        const atRaw = (input.atTime ?? '').trim();
+        const atM = /^(\d{1,2}):(\d{2})$/.exec(atRaw);
+        const atH = atM ? Number(atM[1]) : -1;
+        const atMn = atM ? Number(atM[2]) : -1;
+        const atNorm = atM ? `${String(atH).padStart(2, '0')}:${atM[2]}` : '';
+        const hasAt = !!atM;
         const key = `${input.scope}:${input.peerId}`;
         if (kind === 'once' && hasSec && seconds < MIN_SECONDS)
             return { ok: false, error: `seconds 不能小于 ${MIN_SECONDS} 秒` };
@@ -104,8 +130,10 @@ export class ScheduleStore {
             return { ok: false, error: 'seconds 与 atTime 至少要给一个' };
         if (kind === 'daily' && !hasAt)
             return { ok: false, error: '每日任务需提供 atTime(几点几分 HH:MM)' };
-        if (hasAt && !/^(\d{1,2}):(\d{2})$/.test((input.atTime ?? '').trim()))
+        if (atRaw && !hasAt)
             return { ok: false, error: 'atTime 格式应为 HH:MM(如 08:30)' };
+        if (hasAt && (atH > 23 || atMn > 59))
+            return { ok: false, error: 'atTime 超出范围(小时 0-23, 分钟 0-59)' };
         if (kind !== 'once' && kind !== 'daily')
             return { ok: false, error: 'kind 只能为 once 或 daily' };
         // 配额
@@ -114,9 +142,9 @@ export class ScheduleStore {
             return { ok: false, error: `该会话定时任务已达上限(${MAX_PER_PEER}条)` };
         if (this.jobs.filter(j => j.enabled).length >= MAX_GLOBAL)
             return { ok: false, error: `定时任务总数已达上限(${MAX_GLOBAL}条)` };
-        // 去重: 同一会话同一条 daily(同 atTime)不重复建
+        // 去重: 同一会话同一条 daily(同 atTime, 归一化后)不重复建
         if (kind === 'daily') {
-            const dup = this.jobs.find(j => j.kind === 'daily' && `${j.scope}:${j.peerId}` === key && j.atTime === input.atTime.trim() && j.enabled);
+            const dup = this.jobs.find(j => j.kind === 'daily' && `${j.scope}:${j.peerId}` === key && sameHHMM(j.atTime, atNorm) && j.enabled);
             if (dup)
                 return { ok: false, error: `已存在相同每日任务(每天 ${dup.atTime}), 请删除后再建` };
         }
@@ -128,9 +156,19 @@ export class ScheduleStore {
             prompt: (input.prompt ?? '').slice(0, 800),
             createdAt: now,
             enabled: true,
-            ...(hasAt ? { atTime: input.atTime.trim() } : {}),
-            ...(kind === 'once' ? { dueAt: hasSec && hasAt ? Math.min(now + seconds * 1000, dueAtFromHHMM(input.atTime.trim(), now)) : hasSec ? now + seconds * 1000 : dueAtFromHHMM(input.atTime.trim(), now) } : {}),
+            ...(hasAt ? { atTime: atNorm } : {}),
+            ...(kind === 'once' ? { dueAt: hasSec && hasAt ? Math.min(now + seconds * 1000, dueAtFromHHMM(atNorm, now)) : hasSec ? now + seconds * 1000 : dueAtFromHHMM(atNorm, now) } : {}),
         };
+        // ★ 2026-12-06（审计 1.5）：**daily 建的时候如果今天这个点已经过了，直接把 lastRunDate 记成今天**。
+        //   否则 due() 会立刻满足 `curMin >= target && lastRunDate !== ymd` ⇒ 刚建完就触发一次
+        //   （"我设了个每天 8 点，现在下午 2 点，它马上提醒我"）。口径与 nextFireAt() 里
+        //   `d.getTime() <= now ⇒ 明天` 对齐。
+        if (job.kind === 'daily' && hasAt) {
+            const d0 = new Date(now);
+            const curMin = d0.getHours() * 60 + d0.getMinutes();
+            if (curMin >= atH * 60 + atMn)
+                job.lastRunDate = `${d0.getFullYear()}-${d0.getMonth() + 1}-${d0.getDate()}`;
+        }
         if (!job.prompt)
             return { ok: false, error: 'prompt 不能为空' };
         this.jobs.push(job);

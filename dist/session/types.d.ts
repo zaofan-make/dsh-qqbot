@@ -107,8 +107,40 @@ export interface SessionRecord {
     agentPreset?: string;
     /** 会话内最近一次真实入站(QQ 收到消息)时间戳; 定时注入/injectToPeer 不刷新 → 「适配主动」用它判最近 */
     lastInboundAt?: number;
+    /**
+     * **最近一次真正说话的那个人**（2026-12-06 加，安全修复）。
+     *
+     * ⚠️ 别拿 `senderId` 判"当前发言人"：那个字段是**建会话时**记的，群会话被复用时
+     * `getOrCreate` 只更新 `replyTarget` / `lastActivity`，`senderId` 一直是**最初创建会话的人**
+     * （通常就是主人）。用它判 `env.isOwner` 会出现：群里普通成员触发扩展 → 读到主人的 id →
+     * 被判成主人 → 拿到主人权限。
+     *
+     * 这个字段在每次真实入站时刷新；**没有它就别判主人**（fail-closed，等价于修复前的"恒 false"）。
+     */
+    lastSenderId?: string;
     /** LLM 回合进行中标记: 出站事件(assistant/tool)期间=true, turn/end 复位 → debounce 见它忙就把新消息全攒着 */
     turnActive?: boolean;
+    /**
+     * 最近一次置 `turnActive = true` 的时刻（2026-12-06 加）。
+     *
+     * 用途：`turn/end` 一旦丢了（`/new` fork 换掉 sessionId 是最典型的），`turnActive` 会永远为真，
+     * 该会话后面每条消息都被当成"插话"塞进队列，**只有重启才能恢复**。
+     * 有了时间戳就能做超时自愈（见 `session/turn-activity.ts` 的 `isTurnStale` / `healStuckTurn`）。
+     * 没有这个字段的老记录一律"不算卡死"—— 没有依据不乱清。
+     */
+    turnActiveAt?: number;
+    /**
+     * **宿主**最近一次真正有进展的时刻（2026-12-06 加，配合 `turnActiveAt` 做卡死判定）。
+     *
+     * 为什么不能只用 `turnActiveAt`：入站每来一条消息都会把它刷新一遍 —— 只要用户持续说话
+     * （间隔小于阈值），卡死判定就**永远不会命中**，会话永远哑着。
+     * 所以分开记：
+     *   · `turnActiveAt`  = 「**开启**这个回合的时刻」（只有真正新开回合才写，插话不写）；
+     *   · `turnProgressAt` = 「宿主有动静」（`assistant/*`、`tool/*` 事件才写）。
+     * 卡死判定取两者的**较大值**：长工具期间有 `tool/call`→`tool/result` 撑着不会误判；
+     * `turn/end` 丢了之后用户再怎么发消息也刷不新手戳，超时就能自愈。
+     */
+    turnProgressAt?: number;
     /**
      * 本回合已插话几次（2026-10-09 加，用于**逐次缩短**插话提示省 token）：
      * 0/undefined = 还没插过 → 用完整提示；≥1 → 用更短的提示（语义已在上下文里）。

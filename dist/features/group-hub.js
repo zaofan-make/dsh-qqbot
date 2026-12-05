@@ -19,6 +19,7 @@
  *   - GROUP_ADD_ROBOT(intent 1<<25, 基础订阅): 机器人被拉进群 → 记群台账 + hub。
  */
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
+import { markTurnActive } from '../session/turn-activity.js';
 import { join } from 'node:path';
 import { dataRootOf } from '../gateway/data-root.js';
 import { skipSilentAppend } from '../session/surface-guard.js';
@@ -204,7 +205,9 @@ export async function wakeSessionAgent(manager, sessionId, logger, text) {
                 return 'no-followup';
             // 与 QQ 入站唤醒同语义(inbound.ts L203-206): 置回合活跃(消息聚合见忙攒消息) + followup 唤醒
             rec.lastInboundAt = Date.now();
-            rec.turnActive = true;
+            // ★ 2026-12-06（fork 移植）：走 markTurnActive —— 它会记 turnActiveAt，
+            //   否则这条路置的位在 turn/end 丢失时永远清不掉（5 处置位必须全覆盖，漏一处就等于没修）。
+            markTurnActive(rec);
             a.followup(msg);
             logger.info(`[group-hub] 唤醒 agent(${sessionId.slice(0, 8)}…) ok`);
             return 'ok';

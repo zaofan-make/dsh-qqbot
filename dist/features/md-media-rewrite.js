@@ -32,7 +32,7 @@ export function setMaterialTargetFactory(fn) {
     targetFactory = fn;
 }
 /** 尽量吃下各种写法：尖括号、空格、反斜杠、尾部标题都可选 */
-const IMG_RE = /!\[([^\]]*)\]\(\s*<?((?:[^()"\n]|\[()])+?)>?(?:\s+"[^"\n]*")?\s*\)/g;
+const IMG_RE = /!\[((?:[^\[\]]|\[[^\]]*\])*)\]\(\s*<?((?:[^()"\n]|\[()])+?)>?(?:\s+"[^"\n]*")?\s*\)/g;
 const MAX_IMAGES = 100;
 function isLocalImagePath(u) {
     if (!u)
@@ -138,7 +138,7 @@ export function localMarkdownImagesToMediaMarkers(text) {
         return text;
     let out = text;
     for (const h of hits) {
-        const p = (/^file:\/\//i.test(h.src) ? fromFileUrl(h.src) : h.src).replace(/\|/g, '');
+        const p = (/^file:\/\//i.test(h.src) ? fromFileUrl(h.src) : h.src).replace(/[\]|]/g, '');
         out = out.split(h.raw).join('[MEDIA:image|' + p + ']');
     }
     return out;
@@ -158,15 +158,47 @@ export function localMarkdownImagesToMediaMarkers(text) {
 export function stripMarkdownImagesForPlainText(text) {
     return String(text ?? '')
         // ![alt](src) —— alt 里可能有换行/尺寸注释，src 里不含右括号（QQ 引用串是 base64-ish）
-        .replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_m, alt, src) => {
+        .replace(/!\[((?:[^\[\]]|\[[^\]]*\])*)\]\(([^)\s]+)\)/g, (_m, alt, src) => {
         if (/^file:\/\//i.test(src) || /^[A-Za-z]:[\\/]/.test(src) || src.startsWith('\\\\')) {
-            const p = (/^file:\/\//i.test(src) ? fromFileUrl(src) : src).replace(/\|/g, '');
+            const p = (/^file:\/\//i.test(src) ? fromFileUrl(src) : src).replace(/[\]|]/g, '');
             return '[MEDIA:image|' + p + ']';
         }
         const name = String(alt ?? '').replace(/#\s*\d+px/g, '').replace(/\s+/g, ' ').trim();
         return name ? `[图片：${name}]` : '[图片]';
     })
         .trim();
+}
+/**
+ * 纯文本出口专用：把图片统一折成**不含路径**的中文占位（2026-12-06 · 审查 M1）。
+ *
+ * ⚠️ 别拿上面的 `stripMarkdownImagesForPlainText` 代替 —— 它把**本地路径**输出成
+ *   `[MEDIA:image|D:\…]`（因为它的下游 `sendRichOutbound` 会解析这个标记）。
+ *   而 `bot.sendText` 不解析 ⇒ 群里会收到**带用户名和目录树的绝对路径**。
+ *
+ * 真实触发链：图片上传失败 → `rewriteLocalMarkdownImages` 留下本地路径
+ *   → `hasMarkdownSyntax()` 九条判据一条都不命中 → 落到 `sendText` → 路径原样进群。
+ */
+export function markdownImagesToPlainPlaceholder(text) {
+    return String(text ?? '')
+        .replace(/!\[((?:[^\[\]]|\[[^\]]*\])*)\]\(([^)\s]+)\)/g, (_m, alt) => {
+        const name = String(alt ?? '').replace(/#\s*\d+px/g, '').replace(/\s+/g, ' ').trim();
+        return name ? `[图片：${name}]` : '[图片]';
+    })
+        .replace(/\[MEDIA:image\|[^\r\n]*\]/g, '[图片]');
+}
+/**
+ * **md 出口**专用：只剥「残余的」`[MEDIA:image|路径]` 标记（2026-12-06 · 审查 M1b）。
+ *
+ * ⚠️ 这里**不能**用 `markdownImagesToPlainPlaceholder` —— 那会把**上传成功**的
+ * `![说明](qqbot-media://…)` 也压成 `[图片：说明]`，本来能显示的图就没了。
+ *
+ * 为什么 md 通道也需要它：同一段正文里只要还有**别的** markdown 语法（`**加粗**`、列表…），
+ * `hasMarkdownSyntax()` 就为真 ⇒ 走 markdown 卡片通道；而图片上传失败时正文里留下的是
+ * 裸的 `[MEDIA:image|D:\…]`，卡片会把这一串**当字面量显示**（绝对路径照样进群）。
+ * 纯 `[MEDIA:image|…]` 单独一段时反而侥幸——那种没有 markdown 语法，会落到纯文本出口被占位。
+ */
+export function stripMediaImageMarkers(text) {
+    return String(text ?? '').replace(/\[MEDIA:image\|[^\r\n]*\]/g, '[图片]');
 }
 async function ensureQuota(target, need) {
     let deleted = 0;

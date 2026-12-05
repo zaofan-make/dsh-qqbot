@@ -72,7 +72,7 @@ const DOWNLOAD_SCRIPT = [
   "",
 ].join('\n');
 
-/** 已落盘的消息 id → 文件路径（幂等 + 入站/台账两条路复用） */
+/** 已落盘的消息 id → 文件路径（幂等 + 入站/台账两条路复用）。⚠️ key 必须带 dataRoot —— 同一 id 的** 消息可能进多个数据根，各自都要有自己那份下载文件。 */
 const LINKED = new Map<string, string>();
 /** 链接落盘目录名（与会话目录同级） */
 const LINK_DIR = 'downloadlink';
@@ -473,7 +473,7 @@ function writeDownloadLinks(root: string, scope: 'group' | 'c2c', peerId: string
   // 幂等：同一条消息只落一次（入站拼提示先调一次，台账写入时再调一次）
   const id = String(rec.id ?? '');
   if (id) {
-    const hit = LINKED.get(id);
+    const hit = LINKED.get(String(root ?? "") + "|" + id);
     if (hit) return { fp: hit, script: existsSync(hit.replace(/\.txt$/, '-dl.mjs')) };
   }
   try {
@@ -503,7 +503,7 @@ function writeDownloadLinks(root: string, scope: 'group' | 'c2c', peerId: string
     } catch { /* 脚本写失败不影响 txt，但要如实告诉调用方 */ }
     pruneDownloadLinks(dir, rec.t);
     if (id) {
-      LINKED.set(id, fp);
+      LINKED.set(String(root ?? "") + "|" + id, fp);
       if (LINKED.size > 2000) {
         const first = LINKED.keys().next();
         if (!first.done) LINKED.delete(first.value);
@@ -580,9 +580,10 @@ export function appendMsgHistory(
     //   换成常开 WriteStream 后 4µs（差 366 倍）。
     appendLine(fp, JSON.stringify(row));
     // ★ 含链接的记录另存一份（一行一个 URL），便于批量下载
+    // ⚠️ 2026-12-06（审计 1.4）：这里原来**连着调了两次** writeDownloadLinks，第二次漏传 `id`
+    //   （而 `id` 正是去重用的 `LINKED` 标记）⇒ 同一条消息写出两组 `-dl.txt` + `-dl.mjs`。
+    //   只保留带 `id` 的那一次。
     writeDownloadLinks(root, scope, peerId, { id: row.id, t: row.t, n: row.n, x: String(rec.x ?? '') });
-    // ★ 含链接的记录另存一份（一行一个 URL），便于批量下载
-    writeDownloadLinks(root, scope, peerId, { t: row.t, n: row.n, x: String(rec.x ?? '') });
     // ★ 增量更新当天缓存：否则"写一条 → 下次查询判定 mtime 变了 → 重扫 1000 行"，
     //   群消息密集时等于每次查询都重扫一遍，缓存就白加了。
     // ★ 2026-11-15（CodeRabbit 抓到）：如果还没有缓存，**先载入一次**再增量加 ——
