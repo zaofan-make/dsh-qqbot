@@ -262,18 +262,18 @@ handler 返回 `{ok:false,...}` 会原样透传，其它值包成 `{ok:true, dat
 | 钥匙 | `env.appId` / `env.appSecret` | 想自己换 token 调任意接口时用 |
 | 持久化 | `env.store.load()` / `env.store.save(obj)` | 落 `…/data/<你的文件名>.json`，**升级插件不丢** |
 | **进上下文（静默）** | `await env.appendSilent('...')` | **只落上下文、不唤醒**（详见 §4 安全红线） |
-| 进上下文（唤醒） | `await env.appendWake('...')` | 走正常回合唤醒一轮 AI（耗 token） |
-| **点名唤醒任意会话** | `await env.caps.wakeTo(scope, peerId, text)` | **不需要「当前会话」**，直接点名唤醒某个群/私聊里的 AI。`scope`=`group`/`c2c`，`peerId`=群 openid / 用户 openid。走正常回合：AI 带着该会话的历史与人设自己作答，回复由宿主发到 QQ。<br>**会话被回收、或宿主重启后活跃表为空时，会自动 `getOrCreate` 重建再注入**，调用方不用管。<br>返回 `true`=已排进该会话的回合；宿主没接/找不到目标=`false`（**不抛错**，调用方自己决定回退）。⚠️ `true` 不等于 QQ 一定送达。 |
-| **身份** | `env.user.openid` / `env.user.name` / `env.user.isOwner` | 当前发言者。`isOwner` 已按主人白名单**算好布尔值**，直接 `if (!env.user.isOwner) return` 即可，不必自己比数组 |
-| **主人判定（便捷）** | `env.isOwner` | 等价于 `env.user.isOwner` 的顶层布尔，最省事的写法 |
-| **主人白名单** | `env.owners`（`string[]`） | 原始 openid 数组，`[]` = 未配置主人 |
-| **发送者 openid（平铺）** | `env.actorOpenid` | 与 `env.user.openid` 同值。v1.10.42 起才真正暴露（此前只在内部算 `isOwner` 时用到） |
+| 进上下文（唤醒） | `await env.appendWake('...')` | 走正常回合唤醒一轮 AI（耗 token）。仅定位当前 bot 实例的会话记录（不跨实例串台），`/new` 换代后陈旧句柄直接返回 `false`；后台/定时唤醒不赋予主人身份（`env.user.isOwner === false`） |
+| **点名唤醒任意会话** | `await env.caps.wakeTo(scope, peerId, text)` | **不需要「当前会话」**，直接点名唤醒某个群/私聊里的 AI。`scope`=`group`/`c2c`，`peerId`=群 openid / 用户 openid。走正常回合：AI 带着该会话的历史与人设自己作答，回复由宿主发到 QQ。<br>**会话被回收、或宿主重启后活跃表为空时，会自动 `getOrCreate` 重建再注入**，调用方不用管。<br>返回 `true`=已排进该会话的回合；宿主没接/找不到目标=`false`（**不抛错**，调用方自己决定回退）。⚠️ `true` 不等于 QQ 一定送达；跨会话/后台唤醒同样不赋予主人身份。 |
+| **身份** | `env.user.openid` / `env.user.name` / `env.user.isOwner` | **当前回合归属者**（`turnSenderId`：新开回合的真人发起人，或回合进行中主人亲自插话授意后的主人；不再沿用建会话者 `senderId`）。`isOwner` 已按主人白名单（`config.groupAdmin.owners`）算好布尔值，直接 `if (!env.user.isOwner) return` 即可；非 QQ 回合、后台/定时唤醒或回合外调用按 fail-closed 处理（`openid` 为空、`isOwner === false`） |
+| **主人判定说明** | `env.user.isOwner`（入站侧另有 `ctx.isOwner`） | 统一能力包（`tools/` 等）请**一律读 `env.user.isOwner`**（顶层没有 `env.isOwner`）；仅入站扩展 `inbound/` 的 `ctx.isOwner`（按当前触发消息实时判定）另有顶层便捷布尔 |
+| **主人白名单** | `env.owners`（`string[]`） | 原始主人 openid 数组（真源为 `config.groupAdmin.owners`，`[]` = 未配置主人；全局工具 `env.qq.owners` 同源） |
+| **发送者 openid（平铺）** | `env.actorOpenid` | 与 `env.user.openid` 同源（`turnSenderId`，无归属者时为 `undefined`）。v1.10.42 起暴露，v1.13.49 起不再回落建会话者 `senderId` |
 | **会话标识** | `env.peer.scope` / `env.peer.peerId` | `scope` = `'group'` / `'c2c'`；`peerId` = 群 openid 或用户 openid |
-| **宿主配置** | `env.config.appId` / `env.config.appSecret` / `env.config.owners` | 给「想自己换 token 调接口」或「自己判主人」的扩展用。⚠️ 命令侧 `ctx.config` **同时**还包含该扩展自己的设置项（面板里填的值），两者合并 |
+| **凭证与扩展配置** | `env.appId` / `env.appSecret` / `env.owners`（命令侧另有 `ctx.config`） | 凭证与主人白名单直接读顶层 `env.appId`、`env.appSecret`、`env.owners`（统一能力包不暴露 `env.config`）；命令侧 `ctx.config` 包含该扩展自己的设置项（面板里填的值） |
 | **本会话 id** | `env.peerSessionId` | 本 QQ 会话对应的 **DSH 会话 id**（= `session/event` 里那个 `session.id`）。⚠️ **不是 `agent.id`** —— 跨会话回灌/引用回流判"父会话"用的正是它。v1.10.0 起提供；命令与按钮回调侧都能拿到（回调侧字面同值，直接读即可） |
 | 日志 | `env.log(...)` | 落插件 logger |
 | 内核句柄 | `env.kernel`（工具侧也叫 `env.ctx`） | **全权限"遥控器"**：`ctx.get('服务名')` / `ctx.on(...)` / `ctx.webServer.register(...)`。⚠️ 形状跟随 dsh 版本；`register` 返回的 disposer 要自己收尾。<br>**`env.kernel` / `env.ctx` / `env.caps.kernel` 是同一个对象**（1.13.43 起三个都保证存在；此前 `env.kernel` 只是文档写着、实际是 `undefined` —— 见 §变更记录） |
-| 宿主自重启 | `await env.restart()` | 复用内置 `/bot-restart`（自动识别启动命令、强补 `--no-open`）。默认**仅主人**可触发；要放开写 `env.restart({ requireOwner: false })` |
+| 宿主自重启 | `await env.restart()` | 复用内置 `/bot-restart`（自动识别启动命令、强补 `--no-open`）。默认**仅主人**（`env.user.isOwner === true`）可触发，被拒会记 `noteDeliver('restart', false, err)` 留痕；卡片按钮回调按点击者现场判定，回合外/后台唤醒默认 fail-closed 拒绝（若确需放开，传 `env.restart({ requireOwner: false })` 并自行做调用者校验） |
 | 回调按钮卡 | `env.registerInteractionCard({cardId, buttonIds, expireAt})` | 发**带回调按钮**的卡片必须先登记，否则点了没人认 |
 
 ### ⚠️ 先读这条：**限制行为要改返回值，别让工具忽隐忽现**（2026-11-17 主人定）
@@ -1261,6 +1261,7 @@ LLM 该主动调用才做事        → tools/
 
 ## 10. 变更记录（契约相关）
 
+- **2026-12-06（v1.13.49 · PR #127）**：**群会话身份与主人权限收口 + 能力包边界加固** —— ① `env.owners` / `env.qq.owners` 与 `env.user.isOwner` 统一改读真源 `config.groupAdmin.owners`（修复此前读不存在的 `config.owners` 导致恒空/恒 `false`）；② `env.user.openid` / `env.user.isOwner` / `env.actorOpenid` 统一绑定当前回合归属者 `turnSenderId`（真人新开回合绑定发起人，回合中主人亲自插话可中途授意；绝不再沿用建会话者 `senderId`，合成/定时/后台唤醒与回合外调用一律 fail-closed，且文档明确统一能力包应读 `env.user.isOwner` 而非顶层 `env.isOwner` / `env.config.owners`）；③ `env.restart()` 拒绝分支补齐 `noteDeliver('restart', false, err)` 留痕，回合外调用按 fail-closed 拒绝（卡片按钮回调按点击者现场判定）；④ `env.appendWake()` 限定在当前 bot 实例边界内查表并防 `/new` 后陈旧句柄污染新会话。
 - **2026-12-02**：新增示例钩子 `examples/ext-hooks/data-root-guard.mjs`（用 `tools/pre-execute` 拦住"写数据根"的工具调用，读放行），配合 `wake-permission` 新增的 **`+protect` 档位后缀**（`workspace-write+protect` 等）。**三个会静默失败的坑**，写拦截类钩子必看：① `tools/pre-execute` 是 **waterfall**，必须 `return {kind:'deny',reason}`，写 `return;` 等于"不表态"→ 放行；② 入参字段是 **`exec.arguments`**，写成 `exec.args` 恒 `undefined` → 永远拿不到路径 → 永远不拦；③ 相对路径的解析基准是**实际工作目录**，只能用 **`ctx.get('workingDirectory').get(session)`** 读 —— 老的 `sessionProjections.stateOf(session, key)` 已 `@deprecated` 并移除，调它拿不到值还会静默回落 `session.header.cwd`（`cd` 之后就错，fail-open）；**拿不到实际目录时应拒绝相对路径，不许回落**。另注：沙箱只管写、**读完全不受限**，且没有"工作区内排除子目录"的机制，所以数据根建在工作区里时只能靠这类钩子兜；判定前两侧都应还原成**真实路径**（防工作区内预先存在的符号链接/junction 指向数据根），大小写只在大小写不敏感的平台归一；Windows 上**无盘符的根相对路径**（`\work\x`、`/work/x`）应一律拒绝 —— `path.isAbsolute()` 按**进程盘符**解析，而宿主写工具可能按**会话盘符**解析，两者不同就会漏，不知道谁补盘符就不要猜。
 - **2026-12-01**：**钩子 `env.kernel` 补齐**（社区 PR #105）—— `HookEnv` 的类型注释一直写着「`ctx` 等于 `caps.kernel`」，但 env 上从来没有 `kernel` 字段，于是照文档写 `env.kernel.get('llm')` 的钩子恒为 `undefined`、功能静默永不生效（装载正常、无 error、只是从没跑过）。现在补上别名 + 回归测试，并在 §8.2 澄清**四个入口（`env.ctx` / `env.kernel` / `env.caps.kernel` / `ctx.caps.kernel`）是同一个对象**。教训：**类型注释里写"等于 X"，就必须真的有那个字段**。
 - **2026-11-24**：新增 §8 **底层通道**（封装之外还能怎么走）—— 每条都标了**生产环境正在跑的真实例子**：`caps.kernel`（子会话.mjs）、`caps.registerRoute`（demo-store.mjs）、`caps.api`（按钮测试.mjs）、直接 fetch（翻译.mjs）、globalThis 符号槽（report-relay.mjs）、落盘台账（引用字段.mjs）、**hook 主动发消息用 caps.api 而不是 caps.text**（proactive-companion）。
