@@ -1149,6 +1149,10 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
         // ★ 2026-12-06（fork 移植）：置位统一走 markTurnActive —— 它会同时记下 turnActiveAt，
         //   否则 turn/end 一丢这个标记就永远为真、该会话彻底哑掉（只能重启救）。
         markTurnActive(record, Date.now(), { refresh: !wasTurnActiveNothink });
+        // ★ 2026-12-06（CodeRabbit 第六轮 Major · 安全）：仅在真正新开回合时绑定 `turnSenderId`，
+        //   运行中回合收到插话绝不改写（防止主人插话给非主人回合提权）。
+        if (!wasTurnActiveNothink)
+            record.turnSenderId = String(msg.senderId ?? '');
         // ★ issue #90：回合进行中 → inject 插进当前回合，不 followup。
         //   理由：followup 进 next-turn 队列，而宿主 `claim()` 对 next-turn **每次只取 1 条**
         //   （next-step 才是全取）⇒ 同回合堆多条会被静默挤掉。inject 走的正是 next-step。
@@ -1189,6 +1193,10 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
     // 置回合活跃(消息聚合, 2026-09-07): followup 发出即算回合开始, debounce 见忙攒消息; turn/end 由 outbound 复位
     // ★ 2026-12-06（fork 移植）：走 markTurnActive，顺带记 turnActiveAt（超时自愈的依据）。
     markTurnActive(record, Date.now(), { refresh: !wasTurnActive });
+    // ★ 2026-12-06（CodeRabbit 第六轮 Major · 安全）：权限绑定到发起当前回合的用户。
+    //   仅新开回合时写入；若当前已有回合在跑（wasTurnActive=true），绝不覆写运行中回合的 turnSenderId。
+    if (!wasTurnActive)
+        record.turnSenderId = String(msg.senderId ?? '');
     // ★ 2026-11-05：标记**本回合由 QQ 入站触发**（配合设置项 `webTurnSilent`：
     //   只有 `turnOrigin==='qq'` 的回合正文块才发 QQ；web/桌面界面发起的回合没有这一步 → 静默）。
     //   定时任务/面板任务那种伪造入站也走这里 ⇒ 它们照常发 QQ（不是"web 回合"）。
@@ -1228,6 +1236,12 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
             clearGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId);
         }
         return;
+    }
+    // 若进来时已有回合在跑（wasTurnActive=true），但在 await buildAggregateBlocks 期间旧回合结束了，
+    // 此处未走 inject 而将开启新回合：重新标记回合活跃并把本条绑定为新回合发起者。
+    if (wasTurnActive && record.turnActive !== true) {
+        markTurnActive(record, Date.now(), { refresh: true });
+        record.turnSenderId = String(msg.senderId ?? '');
     }
     // 唤醒 = 这一段结束：先定格快照（含本条）再清空（主人定：唤醒即清空）
     let segMain;

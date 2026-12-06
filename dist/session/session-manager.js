@@ -88,6 +88,13 @@ export class SessionManager {
     config;
     logger;
     sessions = new Map();
+    /** 每会话 key 的换代单调代次（用于识别 await dispose/create 期间是否已被并发重建或替换） */
+    sessionEpoch = new Map();
+    bumpEpoch(key) {
+        const next = (this.sessionEpoch.get(key) ?? 0) + 1;
+        this.sessionEpoch.set(key, next);
+        return next;
+    }
     evictor;
     modelResolver;
     /** QQ 通道发送能力(由 bootstrap 注入)；仅作为 qqChannel service 暴露给通道工具，不在此注册工具 */
@@ -316,19 +323,18 @@ export class SessionManager {
         // fork 旧会话历史作为 seed → 子会话保留上下文继续聊(换模型不丢记忆)
         const forkResult = await this.forkCurrentSession(key, record, route, true);
         // fork 后 record.sessionId = childId；override 挂到新会话(会话级绑定)
-        // ★ 2026-12-06（CodeRabbit 第四/五轮）：区分「已提交 / 清理降级 / 并发淘汰」三态：
+        // ★ 2026-12-06（CodeRabbit 第四/五/六轮）：区分「已提交 / 清理降级 / 并发淘汰」三态：
         //   · 'committed'  → 正常 fork 提交，挂到新 record.sessionId；
-        //   · 'degraded'   → sessions 服务缺失或 fork 抛错，旧活跃记录已删；挂到 currentSessionId(key)
-        //                    供下次入站恢复生效，避免上层回复"模型已切换"却静默丢偏好；
-        //   · 'superseded' → 并发 fork 中已被胜出会话取代，绝不覆盖胜出会话的偏好。
-        if (forkResult === 'committed') {
+        //   · 'degraded'   → sessions 服务缺失或 fork 抛错，旧活跃记录已删，且已确认 dispose 期间未被并发换代；
+        //                    挂到 forkResult.sessionId 供下次入站恢复生效；
+        //   · 'superseded' → 并发 fork / 降级期间已被新会话取代，绝不覆盖胜出会话的偏好。
+        if (forkResult.status === 'committed') {
             this.modelResolver.setOverride(key, record.sessionId, route);
             this.logger.info(`model pref saved (forked): key=${key} sid=${record.sessionId} → ${route.provider}/${route.model}`);
         }
-        else if (forkResult === 'degraded') {
-            const sid = this.currentSessionId(key);
-            this.modelResolver.setOverride(key, sid, route);
-            this.logger.info(`model pref saved (degraded fork): key=${key} sid=${sid} → ${route.provider}/${route.model}`);
+        else if (forkResult.status === 'degraded') {
+            this.modelResolver.setOverride(key, forkResult.sessionId, route);
+            this.logger.info(`model pref saved (degraded fork): key=${key} sid=${forkResult.sessionId} → ${route.provider}/${route.model}`);
         }
         return route;
     }
@@ -340,7 +346,7 @@ export class SessionManager {
      * presetId 给定时: 记录该会话的 preset 覆盖并用于新档(如 /new code 切人格);
      * 不传则沿用当前生效 preset(config 或之前会话覆盖)。
      * 无活跃记录(会话损坏/重启后没聊过)时不再失败: 轮换 sessionId 直接另起新档。
-     * @returns 'forked'=从当前会话 fork 出新档 | 'rotated'=无活跃记录另起全新档 | 'failed'=创建失败
+     * @returns 'forked'=从当前会话 fork 出新档 | 'rotated'=无活跃记录另起全新档 | 'superseded'=被更新的并发操作取代 | 'failed'=创建失败
      */
     async startNewSession(scope, peerId, inherit = false, presetId, fallback) {
         const key = this.sessionKey(scope, peerId);
@@ -385,17 +391,19 @@ export class SessionManager {
             ?? this.modelResolver.getEffectiveRoute(key, record.sessionId);
         const forkResult = await this.forkCurrentSession(key, record, route, inherit);
         // 顺手记进 override（绑到 fork 后的新 sessionId）—— 不然下次 fork / 重启还会掉回默认
-        // ★ 同上：区分三态 —— 仅 'superseded'（并发被取代）跳过写入；'degraded' 落到待恢复 sessionId
+        // ★ 同上：区分三态 —— 'superseded'（并发被取代）直接透传给命令层，避免向用户假报切换成功
+        if (forkResult.status === 'superseded')
+            return 'superseded';
         if (route) {
-            if (forkResult === 'committed') {
+            if (forkResult.status === 'committed') {
                 try {
                     this.modelResolver.setOverride(key, record.sessionId, route);
                 }
                 catch { /* ignore */ }
             }
-            else if (forkResult === 'degraded') {
+            else if (forkResult.status === 'degraded') {
                 try {
-                    this.modelResolver.setOverride(key, this.currentSessionId(key), route);
+                    this.modelResolver.setOverride(key, forkResult.sessionId, route);
                 }
                 catch { /* ignore */ }
             }
@@ -528,13 +536,20 @@ export class SessionManager {
     }
     /** fork 当前会话 → 新 childId; inherit=true 用旧历史做 seed(切模型), false 全新空档; 失败降级 dispose */
     async forkCurrentSession(key, record, route, inherit) {
+        const myEpoch = this.bumpEpoch(key);
+        const degradeTargetSid = this.currentSessionId(key);
         const sessionsService = this.getSessionsService();
         if (!sessionsService) {
             this.logger.warn(`fork unavailable, fallback to dispose: key=${key}`);
             this.sessions.delete(key);
             record.agent.cancel({ kind: 'user' });
             await record.handle.dispose().catch(() => { });
-            return 'degraded';
+            // ★ 2026-12-06（CodeRabbit 第六轮 Minor）：await dispose 期间若已有新会话重建/换代，
+            //   判定为 superseded，绝不把旧请求的偏好写进新会话。
+            if (this.sessionEpoch.get(key) !== myEpoch || this.sessions.has(key) || this.currentSessionId(key) !== degradeTargetSid) {
+                return { status: 'superseded' };
+            }
+            return { status: 'degraded', sessionId: degradeTargetSid };
         }
         let seed;
         if (inherit) {
@@ -546,7 +561,10 @@ export class SessionManager {
                 this.sessions.delete(key);
                 record.agent.cancel({ kind: 'user' });
                 await record.handle.dispose().catch(() => { });
-                return 'degraded';
+                if (this.sessionEpoch.get(key) !== myEpoch || this.sessions.has(key) || this.currentSessionId(key) !== degradeTargetSid) {
+                    return { status: 'superseded' };
+                }
+                return { status: 'degraded', sessionId: degradeTargetSid };
             }
         }
         // ★ 2026-12-06（CodeRabbit Minor · "/new 超时后迟到的那次会覆盖重试建的会话"）：
@@ -579,8 +597,9 @@ export class SessionManager {
             }
             catch { /* ignore */ }
             await created.dispose().catch(() => { });
-            return 'superseded';
+            return { status: 'superseded' };
         }
+        this.bumpEpoch(key);
         this.modelResolver.setSessionId(key, childId);
         // ★ 2026-11-15（CodeRabbit）：**在 await 之后、替换记录之前**读旧 id。
         //   原来放在函数最开头 —— 但 `forkCurrentSession` 前面有 `agents.create` 这个 await，
@@ -630,7 +649,7 @@ export class SessionManager {
             void archiveSessionDurably(this.ctx, preForkSessionId, this.logger);
         }
         this.logger.info(`forked session: key=${key} → ${childId} ${seed ? '(继承历史)' : '(全新空档, 旧会话存档为 parent)'} route=${route ? `${route.provider}/${route.model}` : 'session-own'}`);
-        return 'committed';
+        return { status: 'committed' };
     }
     clearModelOverride(scope, peerId) {
         const key = this.sessionKey(scope, peerId);
@@ -1114,6 +1133,7 @@ export class SessionManager {
             channelToolsReady: this.lastSetupCtx?.[CTX_TOOLS_READY] === true,
         };
         this.lastSetupCtx = undefined;
+        this.bumpEpoch(key);
         this.sessions.set(key, record);
         // 修复侧边栏归属(上游 PR #21 移植): 创建/恢复会话后挂到 cwd 对应工作区分组,
         // 防刷新后落 Ungrouped。幂等 + fail-soft(内部全吞), fire-and-forget 不阻塞主链。

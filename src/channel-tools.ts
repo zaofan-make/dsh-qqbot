@@ -220,10 +220,10 @@ setMaterialTargetFactory(() => {
  *   · `env.user.isOwner` 恒 `false`。
  * 抽成一个函数，避免同一语义在同一文件里被实现四遍（那种只要改一处就等于没改）。
  *
- * ⚠️⚠️ 调用方只能传**当前发言人**的 id（`record.lastSenderId`），**绝不能**传
- *   `record.senderId` —— 后者是**建会话时**记的人，群会话复用时不更新，群友触发扩展会读到
- *   主人的 id ⇒ 被判成主人 ⇒ 拿到主人权限（2026-12-06 CodeRabbit 抓到的安全回归）。
- *   拿不到 `lastSenderId` 时一律返回空数组（fail-closed）。
+ * ⚠️⚠️ 扩展工具权限只能按**发起当前回合的人**（`record.turnSenderId`）判定，**绝不能**传
+ *   `record.senderId`（建会话的人）或 `record.lastSenderId`（最近插话的人）——
+ *   否则非主人回合运行期间主人插话会让运行中的非主人回合获得主人权限（CodeRabbit 第六轮 Major）。
+ *   拿不到 `turnSenderId` 时一律按 false 处理（fail-closed）。
  */
 function ownerWhitelistOf(mgr: unknown): string[] {
   const raw = (mgr as { config?: { groupAdmin?: { owners?: unknown } } } | undefined)
@@ -3336,9 +3336,21 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
                 groupAdmin?: { apiCall?: (m: 'GET' | 'POST' | 'PATCH' | 'DELETE', p: string, b?: unknown) => Promise<unknown> };
               } | undefined;
               const recAny = sess?.rec as unknown as {
-                scope?: string; peerId?: string; senderId?: string; lastSenderId?: string; agent?: unknown; replyTarget?: unknown;
+                scope?: string; peerId?: string; senderId?: string; lastSenderId?: string; turnSenderId?: string; agent?: unknown; replyTarget?: unknown;
               } | undefined;
               const ga = mgr?.groupAdmin;
+              // ★ 2026-12-06（审计 1.7④ + CodeRabbit 第六轮 Major · 安全）：
+              //   权限绑定到**发起当前回合的用户**（`record.turnSenderId`），而非建会话者 `senderId`
+              //   或最近插话者 `lastSenderId` —— 否则非主人回合运行期间主人插话会让运行中回合提权。
+              //   缺失时 fail-closed 返回 false 并留痕，便于扩展作者区分"非主人"与"回合身份缺失"。
+              const turnIsOwner = (() => {
+                const who = String(recAny?.turnSenderId ?? '');
+                if (!who) {
+                  try { diagWrite('qqbot-extglob', '[isOwner] record.turnSenderId 缺失，按 false 处理（判不了回合发起人）'); } catch { /* ignore */ }
+                  return false;
+                }
+                return ownerWhitelistOf(mgr).includes(who);
+              })();
               const caps = makeExtCaps({
                 dataRoot: extRoot,
                 logger: (ctx as { logger?: unknown }).logger as never,
@@ -3350,15 +3362,7 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
                 //   扩展直接 `if (!env.isOwner) return` 即可，不必自己比对 owners 数组。
                 // 2026-10-25：扩展可能从 env.config.appId/appSecret 自取凭证换 token
                 config: { appId: mgr?.config?.appId, appSecret: mgr?.config?.appSecret },
-                // ★ 2026-12-06（审计 1.7④）：原来读的是不存在的 `config.owners` ⇒ 恒 false。
-                //   **行为变更**：修完这里会真的按白名单判；之前依赖"恒 false"的扩展测试要跟着改。
-                isOwner: (() => {
-                  const who = String(recAny?.lastSenderId ?? "");
-                  // ★ 2026-12-06（CodeRabbit Minor）：身份缺失要留痕 —— 否则扩展作者分不清
-                  //   "发言人不是主人" 和 "根本不知道发言人是谁"（外层不会抛错，异常日志也不会有）。
-                  if (!who) { try { diagWrite('qqbot-extglob', '[isOwner] record.lastSenderId 缺失，按 false 处理（判不了主人）'); } catch { /* ignore */ } return false; }
-                  return ownerWhitelistOf(mgr).includes(who);
-                })(),
+                isOwner: turnIsOwner,
                 senderOpenid: recAny?.senderId,
                 userOpenid: recAny?.senderId,
                 openid: recAny?.senderId,
@@ -3386,14 +3390,7 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
                   name: ((sess?.ch.sender && typeof sess.ch.sender === 'object')
                     ? (sess.ch.sender as { name?: string }).name
                     : undefined),
-                  // ★ 同上（审计 1.7④）：真源是 config.groupAdmin.owners，不是顶层 config.owners。
-                  isOwner: (() => {
-                    const who = String(recAny?.lastSenderId ?? "");
-                    // ★ 2026-12-06（CodeRabbit Minor）：身份缺失要留痕 —— 否则扩展作者分不清
-                    //   "发言人不是主人" 和 "根本不知道发言人是谁"（外层不会抛错，异常日志也不会有）。
-                    if (!who) { try { diagWrite('qqbot-extglob', '[isOwner] record.lastSenderId 缺失，按 false 处理（判不了主人）'); } catch { /* ignore */ } return false; }
-                    return ownerWhitelistOf(mgr).includes(who);
-                  })(),
+                  isOwner: turnIsOwner,
                 },
                 peer: {
                   scope: recAny?.scope,

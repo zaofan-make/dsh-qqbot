@@ -8,7 +8,24 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+
+// ★ 2026-12-06（CodeRabbit 第六轮 Minor）：隔离 homedir() 到临时目录，
+//   防止 ModelResolver → PrefsStore.migrateLegacy() 读取/改名开发者真实主目录里的 ~/.dsh-qqbot/model-prefs.json。
+const isolatedHome = vi.hoisted(() => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const fs = require('node:fs') as typeof import('node:fs');
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const os = require('node:os') as typeof import('node:os');
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const path = require('node:path') as typeof import('node:path');
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'qqbot-sm-fork-home-'));
+});
+
+vi.mock('node:os', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:os')>();
+  return { ...actual, homedir: () => isolatedHome };
+});
 
 vi.mock('../channel-tools.js', () => ({
   apply: vi.fn(),
@@ -29,6 +46,10 @@ afterEach(() => {
     const d = tmpDirs.pop()!;
     try { rmSync(d, { recursive: true, force: true }); } catch { /* ignore */ }
   }
+});
+
+afterAll(() => {
+  try { rmSync(isolatedHome, { recursive: true, force: true }); } catch { /* ignore */ }
 });
 
 function makeAgent(id: string) {
@@ -223,6 +244,81 @@ describe('SessionManager fork 三态与回合复位', () => {
         provider: 'deepseek-official',
         model: 'deepseek-chat',
       });
+    } finally {
+      await manager.disposeAll();
+    }
+  });
+
+  it('degraded 期间若并发已换代，旧降级醒来后不得把旧模型偏好写进新会话（CodeRabbit 第六轮 Minor）', async () => {
+    let releaseDispose!: () => void;
+    let markDisposeStarted!: () => void;
+    const disposeGate = new Promise<void>((r) => { releaseDispose = r; });
+    const disposeStarted = new Promise<void>((r) => { markDisposeStarted = r; });
+
+    const { manager } = createHarness({
+      sessionsService: { fork: () => { throw new Error('corrupted'); } },
+    });
+    const key = 'qqbot:app-test:group:g1';
+    const { oldHandle } = seedActiveSession(manager, key, 'old-sid-6');
+    oldHandle.dispose.mockImplementation(() => {
+      markDisposeStarted();
+      return disposeGate;
+    });
+
+    try {
+      const staleRoute = { provider: 'stale-p', model: 'stale-m' };
+      const freshRoute = { provider: 'fresh-p', model: 'fresh-m' };
+
+      // 旧切模型触发 fork 抛错，等到真正进入并挂起在 await oldHandle.dispose()
+      const pStale = manager.setModelOverride('group', 'g1', staleRoute);
+      await disposeStarted;
+
+      // dispose 期间，新会话 C 被建立并写入了 freshRoute
+      const resolver = (manager as unknown as {
+        modelResolver: {
+          setSessionId: (k: string, sid: string) => void;
+          setOverride: (k: string, sid: string, r: typeof freshRoute) => void;
+          getEffectiveRoute: (k: string, sid?: string) => unknown;
+        };
+      }).modelResolver;
+      resolver.setSessionId(key, 'new-sid-C');
+      resolver.setOverride(key, 'new-sid-C', freshRoute);
+      seedActiveSession(manager, key, 'new-sid-C');
+
+      // 放行旧操作
+      releaseDispose();
+      await pStale;
+
+      // 新会话 C 的模型偏好必须仍是 freshRoute，绝不被 staleRoute 覆盖
+      expect(resolver.getEffectiveRoute(key, 'new-sid-C')).toMatchObject(freshRoute);
+    } finally {
+      await manager.disposeAll();
+    }
+  });
+
+  it('startNewSession 被并发新会话取代时返回 superseded 而非 forked（CodeRabbit 第六轮 Minor）', async () => {
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((r) => { releaseFirst = r; });
+    let callIdx = 0;
+
+    const { manager } = createHarness({
+      sessionsService: { fork: () => ({ events: [] }) },
+      createAgent: async ({ sessionId }) => {
+        if (++callIdx === 1) await firstGate;
+        return { agent: makeAgent(sessionId), dispose: vi.fn(async () => {}) };
+      },
+    });
+    const key = 'qqbot:app-test:group:g1';
+    seedActiveSession(manager, key, 'old-sid-7');
+
+    try {
+      const pSlow = manager.startNewSession('group', 'g1', false);
+      const fastRes = await manager.startNewSession('group', 'g1', false);
+      expect(fastRes).toBe('forked');
+
+      releaseFirst();
+      const slowRes = await pSlow;
+      expect(slowRes).toBe('superseded');
     } finally {
       await manager.disposeAll();
     }

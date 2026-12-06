@@ -49,11 +49,12 @@ export function noteTurnProgress(record: SessionRecord, now: number = Date.now()
   record.turnProgressAt = now;
 }
 
-/** 复位「回合进行中」标记与两个时间戳 */
+/** 复位「回合进行中」标记、两个时间戳与当前回合权限发起者 */
 export function clearTurnActive(record: SessionRecord): void {
   record.turnActive = false;
   record.turnActiveAt = undefined;
   record.turnProgressAt = undefined;
+  record.turnSenderId = undefined;
 }
 
 /**

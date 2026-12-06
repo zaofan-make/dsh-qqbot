@@ -5597,19 +5597,19 @@ if (byFile.size === 0) byFile.set(storePath, {});
 1. **出口必须枚举全，绝不遗漏「引用消息」与降级分支**：
    `bootstrap.ts` 的 `sendMarkdown` 共有 **6 条**真正往 QQ 发消息的出口（引用 md、引用纯文本、正常 md、正常纯文本、转主动 md、被动/主动纯文本及 wakeup）。漏掉引用分支 `refBody`，上传失败的本地路径就会从引用回复裸进群。
 2. **两条清理函数严禁混用**：
-   - **纯文本出口**（`sendText` / `msgType: 0` / `toPlainText` 前）：统一走 `markdownImagesToPlainPlaceholder()`（把所有 markdown 图与 `[MEDIA:image|…]` 折成不含路径的 `[图片]`）。**禁止用 `stripMarkdownImagesForPlainText()`** —— 后者面向 `sendRichOutbound`，会把本地路径吐成 `[MEDIA:image|D:\…]`，直接送到 `sendText` 等于换个壳继续泄露绝对路径；
+   - **纯文本出口**（`sendText` / `msgType: 0` / `toPlainText` 前）：统一走 `markdownImagesToPlainPlaceholder()`（把所有 markdown 图与 `[MEDIA:image|…]` 折成 `[图片]` 或 `[图片：说明]`；若 `alt` 本身匹配常见本地路径形态如盘符/UNC/`file://`/常见 POSIX 绝对路径，也会一并剥离为 `[图片]`，仅普通说明文字保留，防止 `![C:\Users\Alice\a.png](https://...)` 借 alt 泄密）。**禁止用 `stripMarkdownImagesForPlainText()`** —— 后者面向 `sendRichOutbound`，会把本地路径吐成 `[MEDIA:image|D:\…]`，直接送到 `sendText` 等于换个壳继续泄露绝对路径；
    - **Markdown 出口**（`sendMarkdown` / `msgType: 2`）：统一走 `stripMediaImageMarkers()`（剥残余 `[MEDIA:image|…]` 与本地路径图，**保留**上传成功的 `qqbot-media://` 与 `http(s)` 外链图）。
 3. **正则铁律（防止修隐私引出主线程 ReDoS）**：
-   - 带 `*`/`+` 的多分支交替，**所有分支的首字符必须严格互斥**。例如 `(?:\\.|[^\[\]]|...)*` 中 `\\.` 与 `[^\[\]]` 对反斜杠 `\` 重叠，48 个未闭合反斜杠就会让 V8 指数级回溯阻塞事件循环 3 秒+；正解是普通字符类排除反斜杠：`(?:\\.|[^\\\[\]]|\[(?:\\.|[^\\\[\]])*\])*`；
-   - 图片路径正则要支持**一层配对圆括号**（`(?:[^()\n]|\([^()\n]*\))+`）和尖括号 `<…>`，否则 `D:/pics/(old)/Users/Alice/a.png` 会在第一个 `)` 处截断，把 `/Users/Alice/a.png)` 泄露到群里；
-   - **同语义正则必须抽成单一常量**（`MD_ALT_SRC` / `MD_IMG_PLAIN_RE`），禁止在 4 个函数里各抄一遍导致漂移。
+   - 带 `*`/`+` 的多分支交替，**所有分支的首字符必须严格互斥**，且目标片段首尾**不得与外围 `[ \t]*` 重叠匹配空白**（否则未闭合的 `![图](` + 2048 空格会触发超线性回溯阻塞事件循环 5 秒+）。正解：目标首尾强制非空白（`MD_NONSPACE_NO_QUOTE` 排除 `\s`），内部空格仅出现在非空白之间 `(?:[ \t]+...)`；
+   - 图片路径正则要支持**一层配对圆括号**（`\([^()"\n]*\)`）与尖括号 `<…>`，且可选尾部标题 `MD_OPT_TITLE` 必须放在两个分支之外（支持 `<D:/a.png> "标题"`、`<https://...> "标题"`）；
+   - **生产侧与清理侧共用同一条 `IMG_RE` 常量**，禁止四处手抄导致漂移。
 
 ### 40.2 回合卡死自愈：以「进展」为准，不以「尝试」为准
 
 1. **统一读写口径（`src/session/turn-activity.ts`）**：
-   `turnActive` 的全部置位（5 处：`inbound.ts` ×2、`group-hub.ts`、`qq-user-questions.ts`、`outbound.ts`）、自愈点（3 处：`inbound.ts`、`debounce.ts`、`qq-user-questions.ts`）与换代复位（`forkCurrentSession`）必须全走 `turn-activity.ts`，漏一处就等于没修。
-2. **插话绝不能刷新卡死时间戳**：
-   分开记录 `turnActiveAt`（真正开新回合时写，插话传 `{ refresh: false }` 不写）与 `turnProgressAt`（仅宿主 `assistant/*`、`tool/*` 真实进展时写），判卡死取 `max(turnActiveAt, turnProgressAt)`。否则用户越着急连发消息，时间戳越被不停续命，会话永远哑掉。
+   `turnActive` 的全部置位（5 处：`inbound.ts` ×2、`group-hub.ts`、`qq-user-questions.ts`、`outbound.ts`）、自愈点（4 处：`inbound.ts`、`debounce.ts`、`qq-user-questions.ts`、`group-hub.ts`）与换代复位（`forkCurrentSession`）必须全走 `turn-activity.ts`，漏一处就等于没修。
+2. **插话与忙碌唤醒绝不能刷新卡死时间戳**：
+   分开记录 `turnActiveAt`（仅空闲开新回合时写；插话或 `group-hub.ts` 唤醒已有忙碌回合时传 `{ refresh: false }` 不写）与 `turnProgressAt`（仅宿主 `assistant/*`、`tool/*` 真实进展时写），判卡死取 `max(turnActiveAt, turnProgressAt)`。否则用户连发或后台反复唤醒会把时间戳不断续命，会话永远哑掉。
 3. **自愈与换代复位必须带 `{ keepOrigin: true }`**：
    `turnOrigin` / `turnStartAt` 描述的是「本回合来源」，与「忙不忙」无关。无条件清空会让 `webTurnSilent` 开启时把活回合的后续正文整段吞掉。
 
@@ -5620,17 +5620,20 @@ if (byFile.size === 0) byFile.set(storePath, {});
 | 结果 | 含义 | `setModelOverride` / `startNewSession` 处理 |
 |---|---|---|
 | `'committed'` | 正常提交，已换新 `childId` 并复位 `turnActive` | 写偏好到新 `record.sessionId` |
-| `'degraded'` | `sessions` 服务缺失或 `fork()` 抛错，旧活跃记录已清理 | 写偏好到 `this.currentSessionId(key)`，避免口头回复「已切换」但下次恢复仍用旧模型 |
-| `'superseded'` | `await agents.create()` 期间已被并发重试的另一次 `fork` 取代 | 释放自己多建的 `created` agent，**绝不写偏好**（防止覆盖胜出会话） |
+| `'degraded'` | `sessions` 服务缺失或 `fork()` 抛错，旧活跃记录已清理，且经 `sessionEpoch` 确认 `await dispose()` 期间未被并发换代 | 写偏好到 `forkResult.sessionId`，避免口头回复「已切换」但下次恢复仍用旧模型 |
+| `'superseded'` | `await agents.create()` 或 `await dispose()` 期间已被并发重试/重建的新会话取代 | 释放自己多建的 `created` agent，**绝不写偏好**；`startNewSession` 将 `'superseded'` 透传给命令层，避免假报切换成功 |
 
-> **铁律**：跨 `await` 写回共享记录前必须做身份校验（`this.sessions.get(key) === record && record.sessionId === forkStartSessionId`），且校验必须排在 `modelResolver.setSessionId()` **之前**。
+> **铁律**：跨 `await`（无论是 `agents.create` 还是降级路径的 `handle.dispose`）写回共享会话或偏好前，必须校验身份与 `sessionEpoch` 代次，且校验必须排在 `modelResolver.setSessionId()` / `setOverride()` **之前**。
 
-### 40.4 群会话身份与权限：`senderId` 是建群档的人，不是当前发言人
+### 40.4 群会话身份与权限：绑定「发起当前回合的人」，既非建会话者也非最近插话者
 
-1. **唯一真源**：主人白名单只读 `config.groupAdmin.owners`（收口在 `ownerWhitelistOf()`）；顶层 `config.owners` 在 schema 里根本不存在。
-2. **禁止拿 `record.senderId` 判权限**：群会话复用时 `senderId` 永远停在建会话那个人（往往是主人）。必须按 `record.lastSenderId` 判定；拿不到一律 **fail-closed 返回 `false`** 并落盘诊断日志。
-3. **并发写身份必须带单调序号**：`handleInbound` 并发时，旧消息可能在评分 / `whenIdle()` 上 `await` 很久，醒来后不能把 `lastSenderId` 改回旧人。正解：**入口同步分配 `const mySeq = ++inboundSeq`，拿到 `record` 后立刻一次性写入**（仅 `mySeq > record.lastInboundSeq` 才覆盖）。
-4. **能力包与拒绝留痕**：`makeExtCaps` 的 `ownerFlag()` 优先采信调用方算好的 `deps.user?.isOwner` / `deps.isOwner`；`restart` 等高敏能力的拒绝分支必须同时记 `noteDeliver(..., false, err)`，保持失败可观测。
+1. **唯一真源（注意收口范围）**：主人白名单在 schema 中的唯一真源是 `config.groupAdmin.owners`（顶层 `config.owners` 不存在）。`ownerWhitelistOf()` 收口了 `src/channel-tools.ts` 内的读取；`src/gateway/bootstrap.ts` 等处仍有直接读取 `config.groupAdmin.owners`，全仓排查白名单读取点应搜索 `groupAdmin?.owners` / `groupAdmin.owners`。
+2. **权限必须绑定 `record.turnSenderId`（发起当前回合的用户）**：
+   - 不能用 `record.senderId`（建会话者，复用时永不更新）；
+   - **也不能用 `record.lastSenderId`**（最近一条入站发言者）：非主人 A 的回合运行期间，若主人 B 在群里插话（`inject`）或发一条静默消息，`lastSenderId` 会立刻变成 B ⇒ 运行中的 A 回合调扩展工具 / `restart()` 会拿到 `isOwner=true`（提权）。
+   - 正解：仅在真正开启新回合（`followup`）时绑定 `record.turnSenderId`；回合进行中的插话与静默入站绝不改写；后台/提问卡片唤醒置 `undefined`；回合结束（`clearTurnActive`）/ 换代 / 自愈时一律清 `undefined`，缺失即 **fail-closed 返回 `false`** 并落盘诊断日志。
+   - 入站扩展的 `ctx.isOwner` 读取的是触发该条消息的发送者（`ext-inbound-context.ts`），不受此路径影响。
+3. **最近发言人与能力包留痕**：`record.lastSenderId` 仍保留入口单调 `inboundSeq` 防旧消息覆盖（用于观测/日志）；`makeExtCaps` 的 `ownerFlag()` 优先采信调用方算好的 `deps.user?.isOwner` / `deps.isOwner`；`restart` 等高敏能力的拒绝分支必须记 `noteDeliver(..., false, err)`。
 
 ### 40.5 轮询、去重与单测防假绿的四条通用防线
 
@@ -5639,7 +5642,7 @@ if (byFile.size === 0) byFile.set(storePath, {});
 3. **截断数组不能当去重表，独立 `Set` 必须有界**（`segment-ledger.ts`）：`items` 截断后被挤出的 id 会漏判重；改用 `seen: Set` 后必须封顶（`MAX_PENDING * 4` 按插入序淘汰最旧），防永不唤醒的会话缓慢吃光内存。
 4. **单测防假绿 & 环境缺包隔离**：
    - 严禁用 `/…([^\]]*)…/` 捕获后再断言 `not.toContain(']')` —— 正则本身就不可能捕获 `]`，断言恒真；测生成侧防线时，必须断言**完整精确输出**并串接消费侧清理函数端到端验证；
-   - 本 checkout 缺少 `@deepseek-ai/dsh-scope` 导致 `SessionManager` 直接导入失败时，可在专用单测里 `vi.mock('../channel-tools.js', ...)` 隔断对 `@deepseek-ai/dsh-tools` 的间接依赖，照样对 `SessionManager` 真逻辑做端到端回归测试（参考 `src/session/session-manager-fork.test.ts`）。
+   - 本 checkout 缺少 `@deepseek-ai/dsh-scope` 导致 `SessionManager` 直接导入失败时，可在专用单测里 `vi.mock('../channel-tools.js', ...)` 隔断对 `@deepseek-ai/dsh-tools` 的间接依赖，照样对 `SessionManager` 真逻辑做端到端回归测试（参考 `src/session/session-manager-fork.test.ts`）；**构造真实 `SessionManager` 的测试必须同时 mock `node:os` 的 `homedir()` 到临时目录**，防止 `ModelResolver → PrefsStore.migrateLegacy()` 读取并改名开发者真实 `~/.dsh-qqbot/model-prefs.json`（只改 `DSH_HOME` 无效）。
 
 ### 40.6 本批显式延后清单（留给 Batch 2）
 

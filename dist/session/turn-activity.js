@@ -25,11 +25,12 @@ export function noteTurnProgress(record, now = Date.now()) {
     record.turnActive = true;
     record.turnProgressAt = now;
 }
-/** 复位「回合进行中」标记与两个时间戳 */
+/** 复位「回合进行中」标记、两个时间戳与当前回合权限发起者 */
 export function clearTurnActive(record) {
     record.turnActive = false;
     record.turnActiveAt = undefined;
     record.turnProgressAt = undefined;
+    record.turnSenderId = undefined;
 }
 /**
  * 把一整组「回合内」状态清干净。

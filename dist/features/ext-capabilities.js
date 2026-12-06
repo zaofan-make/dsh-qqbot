@@ -97,7 +97,7 @@ export function makeExtCaps(deps) {
      * 为什么：`actorOpenid` 是 `record.senderId` —— 那是**建会话时**记的人，群会话复用时不更新。
      * 群友 B 触发扩展时，这里若自己拿 actorOpenid 比白名单，会得到"B 是主人"（因为 actorOpenid
      * 是主人 A 的）⇒ `user.isOwner` 和 `restart()` 都放行。
-     * 调用方（channel-tools）已经按 `record.lastSenderId` 算好了权威结果，这里直接用；
+     * 调用方（channel-tools）已经按 `record.turnSenderId`（发起当前回合的用户）算好了权威结果，这里直接用；
      * 只有调用方**没传**时才回退到老的比对方式（单实例/无会话上下文的场景）。
      */
     const ownerFlag = () => {

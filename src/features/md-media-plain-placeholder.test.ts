@@ -141,16 +141,35 @@ describe('md 出口的残余标记剥离（M1b）', () => {
     );
   });
 
-  it('alt 正则防 ReDoS：大量连续反斜杠未闭合时线性时间返回（CodeRabbit 第五轮 Major）', () => {
+  it('alt 正则与目标正则防 ReDoS：大量反斜杠与未闭合空格均线性时间返回（CodeRabbit 第五/六轮 Major）', () => {
     const evilAlt = '![' + '\\'.repeat(64) + '未闭合正文';
     const evilParen = '![图](' + '(a)'.repeat(64) + '未闭合路径';
+    const evilSpaces = '![图](' + ' '.repeat(2048);
+    const evilSpacesWord = '![图](' + ' '.repeat(1024) + 'a' + ' '.repeat(1024);
     const t0 = Date.now();
-    for (const s of [evilAlt, evilParen]) {
+    for (const s of [evilAlt, evilParen, evilSpaces, evilSpacesWord]) {
       expect(localMarkdownImagesToMediaMarkers(s)).toBe(s);
-      expect(stripMarkdownImagesForPlainText(s)).toBe(s);
+      expect(stripMarkdownImagesForPlainText(s)).toBe(s.trim());
       expect(markdownImagesToPlainPlaceholder(s)).toBe(s);
       expect(stripMediaImageMarkers(s)).toBe(s);
     }
     expect(Date.now() - t0).toBeLessThan(200);
+  });
+
+  it('尖括号目标 + 尾部标题组合正确识别，外链与成功图不被误剥（CodeRabbit 第六轮 Minor）', () => {
+    expect(localMarkdownImagesToMediaMarkers('![图](<D:/pics/(old)/a.png> "标题")'))
+      .toBe('[MEDIA:image|D:/pics/(old)/a.png]');
+
+    const httpWithTitle = '![外链](<https://example.com/a.png> "标题")';
+    const mediaWithTitle = '![成功](<qqbot-media://image/v1/ok> "标题")';
+    expect(stripMediaImageMarkers(httpWithTitle)).toBe(httpWithTitle);
+    expect(stripMediaImageMarkers(mediaWithTitle)).toBe(mediaWithTitle);
+    expect(stripMediaImageMarkers('![本地](<D:/pics/a.png> "标题")')).toBe('[图片：本地]');
+  });
+
+  it('alt 本身含本地路径形态时，占位符一并剥离路径（CodeRabbit 第六轮 Minor）', () => {
+    expect(markdownImagesToPlainPlaceholder('![C:\\Users\\Alice\\a.png](https://example.com/a.png)')).toBe('[图片]');
+    expect(markdownImagesToPlainPlaceholder('![/Users/alice/secret.png](D:/a.png)')).toBe('[图片]');
+    expect(stripMediaImageMarkers('![D:/Users/Alice/a.png](D:/Users/Alice/a.png)')).toBe('[图片]');
   });
 });

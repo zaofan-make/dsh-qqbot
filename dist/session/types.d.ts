@@ -119,6 +119,17 @@ export interface SessionRecord {
      */
     lastSenderId?: string;
     /**
+     * **发起当前回合的那个人**（2026-12-06 · CodeRabbit 第六轮 Major · 安全修复）。
+     *
+     * 为什么不能用 `lastSenderId` 判扩展工具的主人权限：
+     *   非主人 A 发起的回合正在运行时，若主人 B 在群里插话（`inject`）或发一条静默消息，
+     *   `lastSenderId` 会立刻变成 B ⇒ 正在跑的 A 回合调用扩展工具 / `restart()` 时会拿到 `isOwner=true`（提权）。
+     *
+     * 语义：仅在**真正开启新回合**（`followup`）时绑定到发起者；回合进行中的插话与静默入站
+     * 绝不修改此字段；回合结束（`clearTurnActive`）/ 换代 / 自愈时一律清为 `undefined`（fail-closed）。
+     */
+    turnSenderId?: string;
+    /**
      * 最近一次**写入** `lastSenderId` 的入站序号（2026-12-06 加，防"旧消息覆盖新身份"）。
      *
      * 入站处理是并发的：主人消息 O 可能在低分拦截分支里 await 价值评分/`whenIdle()`，

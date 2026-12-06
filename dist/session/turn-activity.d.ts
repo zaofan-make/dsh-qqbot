@@ -34,7 +34,7 @@ export declare function markTurnActive(record: SessionRecord, now?: number, opts
  * 长工具期间靠它把"卡死"的时间线往后推，避免把"正在跑的长回合"误判成卡死。
  */
 export declare function noteTurnProgress(record: SessionRecord, now?: number): void;
-/** 复位「回合进行中」标记与两个时间戳 */
+/** 复位「回合进行中」标记、两个时间戳与当前回合权限发起者 */
 export declare function clearTurnActive(record: SessionRecord): void;
 /**
  * 把一整组「回合内」状态清干净。
