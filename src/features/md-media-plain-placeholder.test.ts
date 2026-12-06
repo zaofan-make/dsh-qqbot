@@ -242,8 +242,21 @@ describe('md 出口的残余标记剥离（M1b）', () => {
     expect(Date.now() - t0).toBeLessThan(200);
   });
 
-  it('normalizeMarkdownImages 仅剥折行与缩进，保留本地路径内部空格（PR #127 Minor）', () => {
+  it('normalizeMarkdownImages 仅剥折行（LF/CRLF/CR）与缩进，保留本地路径内部空格，且长空格段线性耗时（PR #127）', () => {
     expect(normalizeMarkdownImages('![图](D:/my pics/a.png)')).toBe('![图](D:/my pics/a.png)');
     expect(normalizeMarkdownImages('![图](qqbot-media://abc\n  def)')).toBe('![图](qqbot-media://abcdef)');
+    expect(normalizeMarkdownImages('![图](D:/my pics/\r\n  a.png)')).toBe('![图](D:/my pics/a.png)');
+    const crNormalized = normalizeMarkdownImages('![图](D:/Users/Alice/\r  my pics/a.png)');
+    expect(crNormalized).toBe('![图](D:/Users/Alice/my pics/a.png)');
+    // 清理后能被共享 IMG_RE 正常命中，不泄漏本地路径
+    expect(markdownImagesToPlainPlaceholder(crNormalized)).toBe('[图片：图]');
+    expect(stripMediaImageMarkers(crNormalized)).toBe('[图片：图]');
+
+    // 无换行长空格段：必须线性返回，绝不出现平方级回溯阻塞出站
+    const longSpaces = `![图](D:/a${' '.repeat(50_000)}b.png)`;
+    const t0 = Date.now();
+    const out = normalizeMarkdownImages(longSpaces);
+    expect(Date.now() - t0).toBeLessThan(200);
+    expect(out).toBe(longSpaces);
   });
 });

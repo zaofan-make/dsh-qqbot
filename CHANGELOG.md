@@ -12,10 +12,10 @@
 
 ### ② 群会话里，普通成员不再能借主人的身份
 
-之前扩展工具的 `env.isOwner` **恒为 false**（读的 `config.owners` 在配置里根本不存在），等于没这功能。
-这次把它接上了真源，同时统一对齐了 `env.user.openid` 等 6 处身份字段：**权限与身份统一绑定当前回合归属者 `turnSenderId`**（新开回合绑定真人发起人，回合中主人亲自插话可中途授意提权；绝不沿用建会话者 `senderId`，也不让后台/定时/静默入站获得主人权限）。
+之前扩展工具的主人白名单（`env.owners` / `env.qq.owners`）读取了不存在的 `config.owners`，导致 `env.user.isOwner` 恒为 `false`、`env.owners` / `env.qq.owners` 恒为空。
+这次把白名单接上了真源，同时统一对齐了能力包入参与运行时暴露字段（`env.user.openid`、`env.user.isOwner`、`env.actorOpenid`、`env.owners`、`env.qq.owners`）：**权限与身份统一绑定当前回合归属者 `turnSenderId`**（新开回合绑定真人发起人，回合中主人亲自插话可中途授意提权；绝不沿用建会话者 `senderId`，也不让后台/定时/静默入站获得主人权限）。
 
-> ⚠️ **行为变更**：`env.isOwner` / `env.user.isOwner` / `env.qq.owners` 会**真的生效**了。
+> ⚠️ **行为变更**：`env.user.isOwner` / `env.owners` / `env.qq.owners` 会**真的生效**了。
 > 依赖过“恒 false”的扩展要跟着改。
 > ⚠️ **另一条**：卡片按钮回调里调 `restart()` 保持原样放行（按点击者现场判定），但**回合外**的扩展调用
 > 现在会按 fail-closed 处理 —— 拿不到发起人就按非主人。

@@ -124,14 +124,28 @@ function localMarkdownImages(text: string): Array<{ raw: string; alt: string; sr
  *
  * 这里统一收拾成合法形态：alt 压成单行、尺寸注释去重保留最多两个、src 去空白。
  */
+/** 线性剥离图片目标中的折行（CRLF / LF / 单独 CR）及其两侧缩进，同时保留路径内部空格，杜绝长空格段正则回溯 */
+function stripLineBreaksAndIndent(raw: string): string {
+  const parts = raw.split(/\r\n|\r|\n/);
+  if (parts.length === 1) return raw.trim();
+  let out = '';
+  for (const p of parts) {
+    let start = 0;
+    let end = p.length;
+    while (start < end && (p[start] === ' ' || p[start] === '\t')) start++;
+    while (end > start && (p[end - 1] === ' ' || p[end - 1] === '\t')) end--;
+    out += p.slice(start, end);
+  }
+  return out.trim();
+}
+
 export function normalizeMarkdownImages(text: string): string {
   const src = String(text ?? '');
   if (src.indexOf('![') < 0) return src;
   // 允许 alt 与 src 里出现换行（先整体匹配跨行的图片语法）
   return src.replace(/!\[([\s\S]*?)\]\(([\s\S]*?)\)/g, (_m, altRaw: string, srcRaw: string) => {
     const altOne = String(altRaw).replace(/\s+/g, ' ').trim();
-    // 只剥折行及换行两侧缩进，保留本地路径内部空格（如 `D:/my pics/a.png`）
-    const srcOne = String(srcRaw).replace(/[ \t]*\r?\n[ \t]*/g, '').trim();
+    const srcOne = stripLineBreaksAndIndent(String(srcRaw));
     if (!srcOne) return _m;
     // 尺寸注释：取**前两个**（宽、高）。
     // ★★ 2026-11-06（主人实测：正文图片在 QQ 里一直不渲染）：

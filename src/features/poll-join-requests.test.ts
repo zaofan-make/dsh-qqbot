@@ -15,7 +15,7 @@
 import { describe, expect, it } from 'vitest';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { startJoinRequestPolling } from './poll-join-requests.js';
 
 interface Req { join_request_id?: string; member_openid?: string; username?: string }
@@ -133,10 +133,26 @@ describe('poll-join-requests（1.6）', () => {
     expect(afterRound1).toContain('r201');
     expect(afterRound1.length).toBeLessThanOrEqual(200);
 
-    // 第 2 轮：仅返回仍在待审批列表的 r1 ⇒ 不应把 r1 当新申请再次上报
+    // 第 2 轮：先重置冷却时间确保真跑去重判断（而非被冷却分支挡掉），且仅返回仍在待审批列表的 r1
+    const stAfter1 = JSON.parse(readFileSync(ctx.stateFile, 'utf8')) as {
+      seen: Record<string, string[]>;
+      lastWakeAt: Record<string, number>;
+    };
+    stAfter1.lastWakeAt.g1 = 0;
+    writeFileSync(ctx.stateFile, JSON.stringify(stAfter1), 'utf8');
+
     const logsBeforeRound2 = ctx.logs.length;
     await runOnce(ctx);
+    expect(round).toBe(2);
     const round2Logs = ctx.logs.slice(logsBeforeRound2);
+    expect(round2Logs.some((l) => l.includes('冷却中'))).toBe(false);
     expect(round2Logs.some((l) => l.includes('新入群申请'))).toBe(false);
+
+    // 核验 join-pending.json：有第 1 轮的新申请 r201，但绝没有重复落盘的 r1
+    const pendingFile = join(dirname(ctx.stateFile), 'join-pending.json');
+    const pendingByGroup = JSON.parse(readFileSync(pendingFile, 'utf8')) as Record<string, Array<{ join_request_id?: string }>>;
+    const pendingIds = (pendingByGroup.g1 ?? []).map((x) => x.join_request_id);
+    expect(pendingIds).toContain('r201');
+    expect(pendingIds).not.toContain('r1');
   });
 });
