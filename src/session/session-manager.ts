@@ -357,14 +357,20 @@ export class SessionManager {
     }
 
     // fork 旧会话历史作为 seed → 子会话保留上下文继续聊(换模型不丢记忆)
-    const committed = await this.forkCurrentSession(key, record, route, true);
+    const forkResult = await this.forkCurrentSession(key, record, route, true);
     // fork 后 record.sessionId = childId；override 挂到新会话(会话级绑定)
-    // ★ 2026-12-06（CodeRabbit Minor）：**只有真的提交了**才写偏好 —— 并发 fork 时本次可能被
-    //   丢弃（输给了先完成的那次），那时 `record.sessionId` 是**胜出会话**的，把本次 route
-    //   写上去就是给别人的会话塞了一个它没用过的偏好（重启后会真的生效）。
-    if (committed) {
+    // ★ 2026-12-06（CodeRabbit 第四/五轮）：区分「已提交 / 清理降级 / 并发淘汰」三态：
+    //   · 'committed'  → 正常 fork 提交，挂到新 record.sessionId；
+    //   · 'degraded'   → sessions 服务缺失或 fork 抛错，旧活跃记录已删；挂到 currentSessionId(key)
+    //                    供下次入站恢复生效，避免上层回复"模型已切换"却静默丢偏好；
+    //   · 'superseded' → 并发 fork 中已被胜出会话取代，绝不覆盖胜出会话的偏好。
+    if (forkResult === 'committed') {
       this.modelResolver.setOverride(key, record.sessionId, route);
       this.logger.info(`model pref saved (forked): key=${key} sid=${record.sessionId} → ${route.provider}/${route.model}`);
+    } else if (forkResult === 'degraded') {
+      const sid = this.currentSessionId(key);
+      this.modelResolver.setOverride(key, sid, route);
+      this.logger.info(`model pref saved (degraded fork): key=${key} sid=${sid} → ${route.provider}/${route.model}`);
     }
     return route;
   }
@@ -422,11 +428,15 @@ export class SessionManager {
     //   表现就是"所有会话都换成了某一个会话的模型"。改成优先读实际生效模型(getEffectiveModel)。
     const route = this.getEffectiveModel(scope, peerId)
       ?? this.modelResolver.getEffectiveRoute(key, record.sessionId);
-    const committed2 = await this.forkCurrentSession(key, record, route, inherit);
+    const forkResult = await this.forkCurrentSession(key, record, route, inherit);
     // 顺手记进 override（绑到 fork 后的新 sessionId）—— 不然下次 fork / 重启还会掉回默认
-    // ★ 同上：被并发 fork 取代时**不写**（record.sessionId 已经是胜出会话的）
-    if (committed2 && route) {
-      try { this.modelResolver.setOverride(key, record.sessionId, route); } catch { /* ignore */ }
+    // ★ 同上：区分三态 —— 仅 'superseded'（并发被取代）跳过写入；'degraded' 落到待恢复 sessionId
+    if (route) {
+      if (forkResult === 'committed') {
+        try { this.modelResolver.setOverride(key, record.sessionId, route); } catch { /* ignore */ }
+      } else if (forkResult === 'degraded') {
+        try { this.modelResolver.setOverride(key, this.currentSessionId(key), route); } catch { /* ignore */ }
+      }
     }
     return 'forked';
   }
@@ -557,14 +567,14 @@ export class SessionManager {
     record: SessionRecord,
     route: ModelRoute | undefined,
     inherit: boolean,
-  ): Promise<boolean> {
+  ): Promise<'committed' | 'superseded' | 'degraded'> {
     const sessionsService = this.getSessionsService();
     if (!sessionsService) {
       this.logger.warn(`fork unavailable, fallback to dispose: key=${key}`);
       this.sessions.delete(key);
       record.agent.cancel({ kind: 'user' });
       await record.handle.dispose().catch(() => {});
-      return false;
+      return 'degraded';
     }
 
     let seed: readonly unknown[] | undefined;
@@ -576,7 +586,7 @@ export class SessionManager {
         this.sessions.delete(key);
         record.agent.cancel({ kind: 'user' });
         await record.handle.dispose().catch(() => {});
-        return false;
+        return 'degraded';
       }
     }
 
@@ -609,7 +619,7 @@ export class SessionManager {
       this.logger.warn(`fork 已被并发替换，丢弃本次结果: key=${key} child=${childId}（当前=${String(record.sessionId ?? '')}）`);
       try { created.agent.cancel({ kind: 'user' }); } catch { /* ignore */ }
       await created.dispose().catch(() => {});
-      return false;
+      return 'superseded';
     }
 
     this.modelResolver.setSessionId(key, childId);
@@ -661,7 +671,7 @@ export class SessionManager {
       void archiveSessionDurably(this.ctx, preForkSessionId, this.logger);
     }
     this.logger.info(`forked session: key=${key} → ${childId} ${seed ? '(继承历史)' : '(全新空档, 旧会话存档为 parent)'} route=${route ? `${route.provider}/${route.model}` : 'session-own'}`);
-    return true;
+    return 'committed';
   }
 
   clearModelOverride(scope: ChatScope, peerId: string): void {

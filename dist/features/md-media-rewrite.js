@@ -31,8 +31,24 @@ function setLast(r) {
 export function setMaterialTargetFactory(fn) {
     targetFactory = fn;
 }
-/** 尽量吃下各种写法：尖括号、空格、反斜杠、尾部标题都可选 */
-const IMG_RE = /!\[((?:\\.|[^\[\]]|\[[^\]]*\])*)\]\(\s*<?((?:[^()"\n]|\[()])+?)>?(?:\s+"[^"\n]*")?\s*\)/g;
+/**
+ * 确定性 alt 正则片段（2026-12-06 · CodeRabbit 第五轮 Major · ReDoS 修复）：
+ *   三个分支的首字符严格互斥（`\` / `[` / 其它非 `\` `[` `]`），杜绝 `\\.` 与普通字符重叠
+ *   导致的指数级回溯（48 个反斜杠原实现阻塞 3 秒+）。
+ *   允许转义字符（如 `\[1`）以及一层嵌套方括号（如 `![猫[1]]`）。
+ */
+const MD_ALT_SRC = String.raw `(?:\\.|[^\\\[\]]|\[(?:\\.|[^\\\[\]])*\])*`;
+/**
+ * 确定性图片路径片段（2026-12-06 · CodeRabbit 第五轮 Major · 配对圆括号）：
+ *   支持路径中一层配对圆括号（如 `D:/pics/(old)/Users/Alice/a.png`），两分支首字符严格互斥
+ *   （`(` vs 非 `(` `)` `\n`），避免只截断到第一个 `)` 导致尾部路径泄漏，同时保持线性时间。
+ */
+const MD_TARGET_NO_QUOTE = String.raw `(?:[^()"\n]|\([^()"\n]*\))+?`;
+const MD_TARGET_ANY = String.raw `(?:[^()\n]|\([^()\n]*\))+`;
+/** 尽量吃下各种写法：尖括号、空格、反斜杠、配对圆括号、尾部标题都可选 */
+const IMG_RE = new RegExp(String.raw `!\[(${MD_ALT_SRC})\]\(\s*(?:<([^>\n]+)>|(${MD_TARGET_NO_QUOTE})(?:\s+"[^"\n]*")?)\s*\)`, 'g');
+/** 出站清理出口统一用的图片语法正则（兼容尖括号、空格、配对圆括号） */
+const MD_IMG_PLAIN_RE = new RegExp(String.raw `!\[(${MD_ALT_SRC})\]\(\s*(?:<([^>\n]+)>|(${MD_TARGET_ANY}))\s*\)`, 'g');
 const MAX_IMAGES = 100;
 function isLocalImagePath(u) {
     if (!u)
@@ -66,7 +82,7 @@ function localMarkdownImages(text) {
     IMG_RE.lastIndex = 0;
     let m;
     while ((m = IMG_RE.exec(text)) !== null) {
-        const src = String(m[2] ?? '').trim();
+        const src = String(m[2] ?? m[3] ?? '').trim();
         if (isLocalImagePath(src))
             out.push({ raw: m[0], alt: String(m[1] ?? ''), src });
     }
@@ -157,8 +173,9 @@ export function localMarkdownImagesToMediaMarkers(text) {
  */
 export function stripMarkdownImagesForPlainText(text) {
     return String(text ?? '')
-        // ![alt](src) —— alt 里可能有换行/尺寸注释，src 里不含右括号（QQ 引用串是 base64-ish）
-        .replace(/!\[((?:\\.|[^\[\]]|\[[^\]]*\])*)\]\(([^)\s]+)\)/g, (_m, alt, src) => {
+        // ![alt](src) —— 复用统一无回溯正则（兼容配对圆括号与尖括号，防止 alt 指数级回溯）
+        .replace(MD_IMG_PLAIN_RE, (_m, alt, angledSrc, plainSrc) => {
+        const src = String(angledSrc ?? plainSrc ?? '').trim();
         if (/^file:\/\//i.test(src) || /^[A-Za-z]:[\\/]/.test(src) || src.startsWith('\\\\')) {
             const p = (/^file:\/\//i.test(src) ? fromFileUrl(src) : src).replace(/[\]|]/g, '');
             return '[MEDIA:image|' + p + ']';
@@ -180,11 +197,8 @@ export function stripMarkdownImagesForPlainText(text) {
  */
 export function markdownImagesToPlainPlaceholder(text) {
     return String(text ?? '')
-        // alt 允许**转义方括号**（`\[1`）和**一层嵌套**（`[1]`）：
-        //   `\\.` 吃掉转义对，`[^\[\]]` 吃普通字符，`\[[^\]]*\]` 吃配对的嵌套。
-        // src 用 `[^)\n]+` 而不是 `[^)\s]+`：含空格的路径（`\\nas\Users\Alice\my pics\a.png`）
-        //   原来整段匹配不到 ⇒ 原样保留 ⇒ 路径进群。
-        .replace(/!\[((?:\\.|[^\[\]]|\[[^\]]*\])*)\]\(([^)\n]+)\)/g, (_m, alt) => {
+        // 复用统一无回溯正则：支持转义方括号、一层嵌套方括号、含空格路径、配对圆括号与尖括号。
+        .replace(MD_IMG_PLAIN_RE, (_m, alt) => {
         const name = String(alt ?? '').replace(/#\s*\d+px/g, '').replace(/\s+/g, ' ').trim();
         return name ? `[图片：${name}]` : '[图片]';
     })
@@ -210,10 +224,9 @@ export function stripMediaImageMarkers(text) {
         .replace(/\[MEDIA:image\|[^\]]*\]/g, '[图片]')
         // ★ 2026-12-06（CodeRabbit Major）：**上传失败后仍是 markdown 图**的也要折 ——
         //   判据是 src 还是本地路径（`qqbot-media://` = 上传成功、`http(s)` = 外链，都保留）。
-        //   这条同时兜住了 `isLocalImagePath` 不认的形态（UNC、带空格路径）：
-        //   它们不会被 `rewriteLocalMarkdownImages` 改写，以前就这么原样漏进群。
-        .replace(/!\[((?:\\.|[^\[\]]|\[[^\]]*\])*)\]\(\s*<?([^()\n]+?)>?\s*\)/g, (_m, alt, src) => {
-        const s = String(src ?? '').trim();
+        //   同时支持路径含空格、UNC 与配对圆括号（如 `D:/pics/(old)/a.png`），防止本地路径漏进群。
+        .replace(MD_IMG_PLAIN_RE, (_m, alt, angledSrc, plainSrc) => {
+        const s = String(angledSrc ?? plainSrc ?? '').trim();
         if (/^(qqbot-media:|https?:)/i.test(s))
             return _m; // 成功的图原样保留
         const name = String(alt ?? '').replace(/#\s*\d+px/g, '').replace(/\s+/g, ' ').trim();
@@ -270,7 +283,7 @@ export async function rewriteLocalMarkdownImages(text, explicitTarget) {
     let m;
     while ((m = IMG_RE.exec(text)) !== null) {
         const alt = String(m[1] ?? '');
-        const src = String(m[2] ?? '').trim();
+        const src = String(m[2] ?? m[3] ?? '').trim();
         if (isLocalImagePath(src))
             matches.push({ raw: m[0], alt, src });
     }

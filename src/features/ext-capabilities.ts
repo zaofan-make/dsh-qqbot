@@ -1092,6 +1092,7 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
       if (requireOwner && !isOwner) {
         try { logger?.warn?.(`[ext-caps] ${selfNow()} restart 被拒：仅主人可触发（想放开就传 { requireOwner: false }）`); }
         catch { /* ignore */ }
+        noteDeliver('restart', false, new Error(`仅主人可触发（actor=${actorOpenid || '(未知)'}）`));
         return false;
       }
       try {

@@ -10,7 +10,12 @@
  * 等于换了个写法继续泄漏。
  */
 import { describe, expect, it } from 'vitest';
-import { markdownImagesToPlainPlaceholder, stripMediaImageMarkers, localMarkdownImagesToMediaMarkers } from './md-media-rewrite.js';
+import {
+  markdownImagesToPlainPlaceholder,
+  stripMediaImageMarkers,
+  stripMarkdownImagesForPlainText,
+  localMarkdownImagesToMediaMarkers,
+} from './md-media-rewrite.js';
 
 describe('纯文本出口的图片占位（M1）', () => {
   it('各种本地路径写法都不会出现在输出里', () => {
@@ -52,12 +57,13 @@ describe('纯文本出口的图片占位（M1）', () => {
   it('路径里带 `]` 的畸形标记**靠生成侧杜绝**（剥除侧不猜边界）', () => {
     // 剥除侧用非贪婪（保住正文与成功图片），所以"路径含 ]"这种畸形标记无法从纯文本可靠识别；
     // 防线放在**生成侧**：转成标记时就把路径里的 `]`、`|` 去掉，标记体永远不含定界符。
+    // ★ 2026-12-06（CodeRabbit 第五轮 Minor）：原测试用 `/\[MEDIA:image\|([^\]]*)\]/` 捕获，
+    //   `[^\]]*` 本身不可能捕获 `]`，导致断言恒真（假绿）。改为校验整串及两端出口精确等于 `[图片]`。
     const md = '![图](D:\\pics\\[draft]\\a.png)';
     const out = localMarkdownImagesToMediaMarkers(md);
-    const m = /\[MEDIA:image\|([^\]]*)\]/.exec(out);
-    expect(m, '必须生成标准标记').not.toBeNull();
-    expect(m![1]).not.toContain(']');     // ← 标记体里不能有定界符
-    expect(m![1]).not.toContain('|');
+    expect(out).toBe('[MEDIA:image|D:\\pics\\[draft\\a.png]');
+    expect(markdownImagesToPlainPlaceholder(out)).toBe('[图片]');
+    expect(stripMediaImageMarkers(out)).toBe('[图片]');
   });
 
   it('含空格的 UNC 路径也不能漏（CodeRabbit：`[^)\\s]+` 匹配不到）', () => {
@@ -114,5 +120,37 @@ describe('md 出口的残余标记剥离（M1b）', () => {
   it('反向断言：普通 http 图片语法也不动', () => {
     const ok = '![猫](https://example.com/a.png)';
     expect(stripMediaImageMarkers(ok)).toBe(ok);
+  });
+
+  it('路径里含配对圆括号时，生产侧与两个清理出口都能完整处理且不漏尾段（CodeRabbit 第五轮 Major）', () => {
+    const raw = '看图 ![图](D:/pics/(old)/Users/Alice/a.png) 谢谢';
+
+    // 生产侧能完整识别并转为 MEDIA 标记
+    const media = localMarkdownImagesToMediaMarkers(raw);
+    expect(media).toBe('看图 [MEDIA:image|D:/pics/(old)/Users/Alice/a.png] 谢谢');
+
+    // 纯文本出口与 md 出口均不泄漏 Alice / a.png / 残留右括号
+    expect(markdownImagesToPlainPlaceholder(raw)).toBe('看图 [图片：图] 谢谢');
+    expect(stripMediaImageMarkers(raw)).toBe('看图 [图片：图] 谢谢');
+
+    // 同一行多张带配对括号的图 + 普通括号正文：不跨图吞字、保留正文括号
+    const multi = '前(注) ![一](D:/pics/(v1)/a.png) 中间(留着) ![二](https://example.com/img_(2).png) ![三](qqbot-media://ok_(1)) 后';
+    expect(markdownImagesToPlainPlaceholder(multi)).toBe('前(注) [图片：一] 中间(留着) [图片：二] [图片：三] 后');
+    expect(stripMediaImageMarkers(multi)).toBe(
+      '前(注) [图片：一] 中间(留着) ![二](https://example.com/img_(2).png) ![三](qqbot-media://ok_(1)) 后',
+    );
+  });
+
+  it('alt 正则防 ReDoS：大量连续反斜杠未闭合时线性时间返回（CodeRabbit 第五轮 Major）', () => {
+    const evilAlt = '![' + '\\'.repeat(64) + '未闭合正文';
+    const evilParen = '![图](' + '(a)'.repeat(64) + '未闭合路径';
+    const t0 = Date.now();
+    for (const s of [evilAlt, evilParen]) {
+      expect(localMarkdownImagesToMediaMarkers(s)).toBe(s);
+      expect(stripMarkdownImagesForPlainText(s)).toBe(s);
+      expect(markdownImagesToPlainPlaceholder(s)).toBe(s);
+      expect(stripMediaImageMarkers(s)).toBe(s);
+    }
+    expect(Date.now() - t0).toBeLessThan(200);
   });
 });

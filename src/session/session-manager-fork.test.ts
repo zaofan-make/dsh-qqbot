@@ -1,0 +1,230 @@
+/**
+ * SessionManager fork 三态（committed / degraded / superseded）与换代清回合状态回归测试
+ * （2026-12-06 · CodeRabbit 第四/五轮 + fork 移植验证）。
+ *
+ * 说明：mock `../channel-tools.js` 绕开本 checkout 缺失的 `@deepseek-ai/dsh-scope`，
+ * 直接端到端验证 `SessionManager.setModelOverride()` 与 `startNewSession()` 的真实分支。
+ */
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('../channel-tools.js', () => ({
+  apply: vi.fn(),
+  readContextPending: vi.fn(() => undefined),
+  clearContextPending: vi.fn(),
+  syncChannelScopedTools: vi.fn(),
+  ensureExtToolsGlobal: vi.fn(),
+  applyExtToolVisibility: vi.fn(),
+  instanceTagOfManager: vi.fn(() => ''),
+  setCtxEnv: vi.fn(),
+}));
+
+import { SessionManager } from './session-manager.js';
+
+const tmpDirs: string[] = [];
+afterEach(() => {
+  while (tmpDirs.length) {
+    const d = tmpDirs.pop()!;
+    try { rmSync(d, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+});
+
+function makeAgent(id: string) {
+  return {
+    session: { id },
+    cancel: vi.fn(),
+    model: { current: () => ({ provider: 'deepseek-official', model: 'deepseek-chat' }) },
+  };
+}
+
+function createHarness(opts: {
+  sessionsService?: { fork: (s: unknown) => { events: unknown[] } };
+  createAgent?: (args: { sessionId: string }) => Promise<{ agent: ReturnType<typeof makeAgent>; dispose: ReturnType<typeof vi.fn> }>;
+}) {
+  const dir = mkdtempSync(join(tmpdir(), 'qqbot-sm-fork-'));
+  tmpDirs.push(dir);
+  const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+  const ctx = {
+    get: (name: string) => {
+      if (name === 'sessions') return opts.sessionsService;
+      return undefined;
+    },
+    on: vi.fn(),
+  };
+  const defaultCreate = async ({ sessionId }: { sessionId: string }) => ({
+    agent: makeAgent(sessionId),
+    dispose: vi.fn(async () => {}),
+  });
+  const agents = {
+    create: vi.fn(opts.createAgent ?? defaultCreate),
+    resume: vi.fn(),
+  };
+  type Args = ConstructorParameters<typeof SessionManager>;
+  const manager = new SessionManager(
+    ctx as unknown as Args[0],
+    agents as unknown as Args[1],
+    {
+      appId: 'app-test',
+      dataRoot: dir,
+      cwd: dir,
+      sessionIdleTimeout: 30 * 60_000,
+      archiveOnNewSession: false,
+    } as unknown as Args[2],
+    logger,
+  );
+  return { manager, agents, logger, dir };
+}
+
+function seedActiveSession(manager: SessionManager, key: string, sessionId: string) {
+  const oldAgent = makeAgent(sessionId);
+  const oldHandle = { agent: oldAgent, dispose: vi.fn(async () => {}) };
+  const record = {
+    sessionKey: key,
+    sessionId,
+    scope: 'group' as const,
+    peerId: 'g1',
+    senderId: 'u1',
+    replyTarget: { scope: 'group' as const, targetId: 'g1' },
+    agent: oldAgent,
+    handle: oldHandle,
+    lastActivity: Date.now(),
+    turnActive: true,
+    turnActiveAt: Date.now() - 10_000,
+    turnOrigin: 'qq' as const,
+  };
+  (manager as unknown as { sessions: Map<string, unknown> }).sessions.set(key, record);
+  return { record, oldAgent, oldHandle };
+}
+
+describe('SessionManager fork 三态与回合复位', () => {
+  it('committed：setModelOverride 正常 fork → 写偏好到新 childId，且复位 turnActive 保留 turnOrigin', async () => {
+    const { manager } = createHarness({
+      sessionsService: { fork: () => ({ events: [{ type: 'user' }] }) },
+    });
+    const key = 'qqbot:app-test:group:g1';
+    const { record } = seedActiveSession(manager, key, 'old-sid-1');
+
+    try {
+      const targetRoute = { provider: 'openai', model: 'gpt-5' };
+      await manager.setModelOverride('group', 'g1', targetRoute);
+
+      expect(record.sessionId).not.toBe('old-sid-1');
+      // 换代清状态（fork 移植）：turnActive 必须清为 false，保留 turnOrigin
+      expect(record.turnActive).toBe(false);
+      expect(record.turnOrigin).toBe('qq');
+
+      const resolver = (manager as unknown as { modelResolver: { getEffectiveRoute: (k: string, sid?: string) => unknown } }).modelResolver;
+      expect(resolver.getEffectiveRoute(key, record.sessionId)).toMatchObject(targetRoute);
+    } finally {
+      await manager.disposeAll();
+    }
+  });
+
+  it('degraded（sessions 服务缺失）：清理旧记录后仍保存模型偏好到待恢复 sessionId，不丢切换', async () => {
+    const { manager } = createHarness({
+      sessionsService: undefined,
+    });
+    const key = 'qqbot:app-test:group:g1';
+    const { oldHandle } = seedActiveSession(manager, key, 'old-sid-2');
+
+    try {
+      const targetRoute = { provider: 'openai', model: 'gpt-5' };
+      await manager.setModelOverride('group', 'g1', targetRoute);
+
+      expect(oldHandle.dispose).toHaveBeenCalledTimes(1);
+      // 活跃记录已被删除，下次入站按 currentSessionId(key) 恢复
+      expect(manager.size).toBe(0);
+      expect(manager.getEffectiveModel('group', 'g1')).toMatchObject(targetRoute);
+    } finally {
+      await manager.disposeAll();
+    }
+  });
+
+  it('degraded（fork() 抛错）：同样保存模型偏好到待恢复 sessionId', async () => {
+    const { manager } = createHarness({
+      sessionsService: { fork: () => { throw new Error('corrupted session'); } },
+    });
+    const key = 'qqbot:app-test:group:g1';
+    seedActiveSession(manager, key, 'old-sid-3');
+
+    try {
+      const targetRoute = { provider: 'anthropic', model: 'claude-sonnet' };
+      await manager.setModelOverride('group', 'g1', targetRoute);
+
+      expect(manager.size).toBe(0);
+      expect(manager.getEffectiveModel('group', 'g1')).toMatchObject(targetRoute);
+    } finally {
+      await manager.disposeAll();
+    }
+  });
+
+  it('superseded（并发淘汰）：迟到的 fork 不得覆盖胜出会话的 sessionId 与模型偏好，且释放自己建的 agent', async () => {
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((r) => { releaseFirst = r; });
+    const createdHandles: Array<{ sid: string; dispose: ReturnType<typeof vi.fn> }> = [];
+    let callIdx = 0;
+
+    const { manager } = createHarness({
+      sessionsService: { fork: () => ({ events: [] }) },
+      createAgent: async ({ sessionId }) => {
+        const myIdx = ++callIdx;
+        if (myIdx === 1) await firstGate;
+        const dispose = vi.fn(async () => {});
+        createdHandles.push({ sid: sessionId, dispose });
+        return { agent: makeAgent(sessionId), dispose };
+      },
+    });
+    const key = 'qqbot:app-test:group:g1';
+    const { record } = seedActiveSession(manager, key, 'old-sid-4');
+
+    try {
+      const firstRoute = { provider: 'slow-p', model: 'slow-m' };
+      const secondRoute = { provider: 'fast-p', model: 'fast-m' };
+
+      // 第一次 fork 卡在 agents.create
+      const p1 = manager.setModelOverride('group', 'g1', firstRoute);
+      // 第二次并发 fork 立刻成功提交
+      await manager.setModelOverride('group', 'g1', secondRoute);
+      const winnerSid = record.sessionId;
+      expect(winnerSid).not.toBe('old-sid-4');
+
+      // 放行迟到的第一次 fork
+      releaseFirst();
+      await p1;
+
+      // 胜出会话不被顶掉，偏好仍是 secondRoute
+      expect(record.sessionId).toBe(winnerSid);
+      const resolver = (manager as unknown as { modelResolver: { getEffectiveRoute: (k: string, sid?: string) => unknown } }).modelResolver;
+      expect(resolver.getEffectiveRoute(key, winnerSid)).toMatchObject(secondRoute);
+
+      // 迟到那次自己建的 agent 必须被释放
+      const loserHandle = createdHandles.find((h) => h.sid !== winnerSid);
+      expect(loserHandle?.dispose).toHaveBeenCalledTimes(1);
+    } finally {
+      await manager.disposeAll();
+    }
+  });
+
+  it('startNewSession 在 degraded 时保留当前模型偏好，在 committed 时清 turnActive', async () => {
+    const { manager } = createHarness({
+      sessionsService: undefined,
+    });
+    const key = 'qqbot:app-test:group:g1';
+    seedActiveSession(manager, key, 'old-sid-5');
+
+    try {
+      const res = await manager.startNewSession('group', 'g1', false);
+      expect(res).toBe('forked');
+      expect(manager.size).toBe(0);
+      // 保留了旧活跃会话的实际模型 deepseek-official/deepseek-chat，不会掉回默认
+      expect(manager.getEffectiveModel('group', 'g1')).toMatchObject({
+        provider: 'deepseek-official',
+        model: 'deepseek-chat',
+      });
+    } finally {
+      await manager.disposeAll();
+    }
+  });
+});

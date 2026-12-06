@@ -626,9 +626,11 @@ export async function bootstrapGateway(
           // 保留 target(含 msgId 被动回复)+ 加引用 —— SDK send(): body.msg_id 与 body.message_reference 并存,
           // 2026-09-13 修: 之前用 tgtNoMsg 去 msgId 变纯主动, 主动消息易被 QQ 静默拦, 主人测试看不到引用
           const hasMd = hasMarkdownSyntax(rawText);
+          // ★ 2026-12-06（CodeRabbit 第五轮 Outside diff · 隐私）：引用出口同样必须清理上传失败残留的本地图路径，
+          //   Markdown 引用保留成功图、剥本地失败图；纯文本引用统一折成中文占位。
           const refBody = hasMd
-            ? { target, msgType: 2 as const, markdown: { content: rawText }, messageReference: { message_id: refId } }
-            : { target, msgType: 0 as const, content: rawText, messageReference: { message_id: refId } };
+            ? { target, msgType: 2 as const, markdown: { content: stripMediaImageMarkers(rawText) }, messageReference: { message_id: refId } }
+            : { target, msgType: 0 as const, content: markdownImagesToPlainPlaceholder(rawText), messageReference: { message_id: refId } };
           try {
             const resp = (await bot.send(refBody as never)) as { id?: string } | undefined;
             pushSent(target, resp?.id, rawText);
