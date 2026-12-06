@@ -291,6 +291,7 @@ export class ModelSwitcherController {
     target: Parameters<QQBotSender['sendMarkdownWithKeyboard']>[0],
     scope: 'group' | 'c2c',
     peerId: string,
+    opts?: { sendDirectResult?: boolean },
   ): Promise<string> {
     const pending = pendingEffort.get(`${scope}:${peerId}`);
     if (!pending) return '没有待选强度的模型，先发 /model 选一个';
@@ -310,13 +311,13 @@ export class ModelSwitcherController {
         provider: pending.provider,
         model: pending.model,
       });
-      if (applied.superseded) {
-        return '⚠️ 本次模型切换已被更新的操作取代，未生效（请以当前会话模型为准）。';
+      const resultMsg = applied.superseded
+        ? '⚠️ 本次模型切换已被更新的操作取代，未生效（请以当前会话模型为准）。'
+        : `✅ 模型已切换: ${pending.name}\n${applied.effort ? `思考强度：${applied.effort}` : '思考强度：（该模型没有可选的档位，未设置）'}\n立即生效，对话上下文保留。`;
+      if (opts?.sendDirectResult) {
+        try { await this.sender.sendMarkdown(target, resultMsg); } catch { /* ignore */ }
       }
-      const line = applied.effort
-        ? `思考强度：${applied.effort}`
-        : '思考强度：（该模型没有可选的档位，未设置）';
-      return `✅ 模型已切换: ${pending.name}\n${line}\n立即生效，对话上下文保留。`;
+      return resultMsg;
     }
     const mk = (label: string, data: string, style: number) => ({
       id: data,
@@ -473,7 +474,9 @@ export class ModelSwitcherController {
         model: pick.id,
         name: pick.name || pick.id,
       });
-      await this.sendEffortCard(target, scope, peerId);
+      // ★ 2026-12-06（CodeRabbit 第八轮 Minor）：无可选档位时直接切完模型，把结果（成功或 superseded）发给用户；
+      //   有可选档位时只发强度卡片，不发多余状态文本。
+      await this.sendEffortCard(target, scope, peerId, { sendDirectResult: true });
       return true;
     } catch (err) {
       this.logger.warn?.(`[model-switcher] 回调异常: ${err instanceof Error ? err.message : String(err)}`);

@@ -5602,7 +5602,7 @@ if (byFile.size === 0) byFile.set(storePath, {});
 3. **正则铁律（防止修隐私引出主线程 ReDoS）**：
    - 带 `*`/`+` 的多分支交替，**所有分支的首字符必须严格互斥**，且目标片段首尾**不得与外围 `\s*` / `[ \t]*` 重叠匹配空白**（否则未闭合的 `![图](` + 2048 空格会触发超线性回溯阻塞事件循环 5 秒+）。正解：`![alt](` 后保留 `\s*` 兼容换行，目标首尾强制非空白（排除 `\s`），内部空格用 `[ \t\u00a0]+` 兼顾空格与不间断空格 `U+00A0`；
    - 图片路径正则要支持**一层配对圆括号**（`\([^()"\n]*\)`）与尖括号 `<…>`，且可选尾部标题必须放在两个分支之外（支持 `<D:/a.png> "标题"`、`<https://...> "标题"`）；
-   - **生产侧与清理侧共用同一条字面量 `IMG_RE`**，禁止四处手抄漂移；本地图转 `[MEDIA:image|…]` 统一走 `encodeMediaMarkerSource()` / `decodeMediaMarkerSource()`（单层配对方括号原样保留、未配对方括号或 `|` 走 `enc:` 无损往返，绝不粗暴删除 `]` 破坏真实路径）。
+   - **生产侧与清理侧共用同一条字面量 `IMG_RE`**，禁止四处手抄漂移；本地图转 `[MEDIA:image|…]` 与混合图片分支重建标记统一走 `encodeMediaMarkerSource()` / `decodeMediaMarkerSource()`（单层配对方括号原样保留、未配对方括号或 `|` 走专用前缀 `qqbot-enc:` 无损往返，不误伤字面量 `enc:` 文件名，绝不粗暴删除 `]` 破坏真实路径）。
 
 ### 40.2 回合卡死自愈：以「进展」为准，不以「尝试」为准
 
@@ -5630,9 +5630,9 @@ if (byFile.size === 0) byFile.set(storePath, {});
 1. **唯一真源（注意收口范围）**：主人白名单在 schema 中的唯一真源是 `config.groupAdmin.owners`（顶层 `config.owners` 不存在）。`ownerWhitelistOf()` 收口了 `src/channel-tools.ts` 内的读取；`src/gateway/bootstrap.ts` 等处仍有直接读取 `config.groupAdmin.owners`，全仓排查白名单读取点应搜索 `groupAdmin?.owners` / `groupAdmin.owners`。
 2. **身份（6 处 `openid`）与权限（`isOwner` / `user.isOwner`）必须同源绑定 `record.turnSenderId`**：
    - 严禁拿 `record.senderId`（建会话者，复用永不更新）做权限或给 `env.user.openid` 兜底，否则 `env.owners.includes(env.user.openid)` 会与 `env.user.isOwner` 互相打架；
-   - **产品口径（主人拍板）**：新开回合（`followup`）绑定发起人；回合进行中**主人亲自插话进当前回合（`inject`）**允许升级 `record.turnSenderId`（支持多步回合中主人在场随时授意/切权限）；非主人插话及不进当前回合的静默旁观/低分拦截绝不改写；
-   - **忙态排队不丢身份**：旧宿主无 `inject` 走 `followup` 排队时，发起人入队 `queuedTurnSenders`，当前回合 `clearTurnActive` 按 FIFO 移交给下一回合（不提前污染旧回合）；`resetTurnState`（换代/自愈）彻底清空队列；
-   - **后台/系统唤醒**：`group-hub`、`qq-user-questions`、`injectToPeer`、`appendWake` 均显式清 `turnSenderId = undefined`（忙态入队空串），缺失即 **fail-closed 返回 `false`** 并落盘诊断日志；
+   - **产品口径（主人拍板）**：新开回合（`followup`）绑定发起人；回合进行中**主人亲自插话进当前回合（`inbound.ts` `inject` 及 `debounce.ts` `interjectBatch`）**允许升级 `record.turnSenderId`（支持多步回合中主人在场随时授意/切权限）；非主人插话及不进当前回合的静默旁观/低分拦截绝不改写；
+   - **禁止维护与宿主平行的影子 FIFO 身份队列**：旧宿主无 `inject` 忙态排队时，不猜宿主内部出队顺序（影子队列必然面临上限溢出、漏 `followup` 生产者、异步钩子乱序三大结构性错位提权风险），回合结束 `clearTurnActive()` 一律清为 `undefined`（严格 fail-closed）；
+   - **后台/系统唤醒必清身份并立刻置忙**：`group-hub`、`qq-user-questions`、`injectToPeer`、`outbound.ts`（`appendWake` 及内容违规降级 `followup`）、`ext-capabilities.ts`（`appendWake`）在空闲投递时均显式置 `turnSenderId = undefined` 并立即 `markTurnActive(..., { refresh: !wasActive })`，防止首个进展事件到达前被后续主人入站当成空闲回合覆写成主人权限；
    - **独立路径不受影响**：入站扩展 `ctx.isOwner` 读触发消息的发送者；卡片按钮回调由 `bootstrap.ts` 现场按 `actor.openid`（点击者）构造 `makeExtCaps`，均独立判权。
 3. **能力包留痕**：`makeExtCaps` 的 `ownerFlag()` 优先采信调用方算好的 `deps.user?.isOwner` / `deps.isOwner`；`restart` 等高敏能力的拒绝分支必须记 `noteDeliver(..., false, err)`。
 

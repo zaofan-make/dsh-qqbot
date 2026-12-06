@@ -25,33 +25,12 @@ export function noteTurnProgress(record, now = Date.now()) {
     record.turnActive = true;
     record.turnProgressAt = now;
 }
-const MAX_QUEUED_TURN_SENDERS = 32;
-/**
- * 忙时无 inject、走 followup 排队进入下一回合时，登记该排队消息的发起者（空串代表系统/无身份 fail-closed）。
- * 不覆写当前运行中回合的 `turnSenderId`，待当前回合 `clearTurnActive` 时按 FIFO 移交给下一回合。
- */
-export function enqueueTurnSender(record, senderId) {
-    if (!record.queuedTurnSenders)
-        record.queuedTurnSenders = [];
-    if (record.queuedTurnSenders.length >= MAX_QUEUED_TURN_SENDERS) {
-        record.queuedTurnSenders.shift();
-    }
-    record.queuedTurnSenders.push(String(senderId ?? ''));
-}
-/** 复位「回合进行中」标记与两个时间戳；若有排队中的下一回合发起者则按 FIFO 移交，否则清空 `turnSenderId` */
+/** 复位「回合进行中」标记、两个时间戳与当前回合权限发起者（严格 fail-closed，不搞影子队列猜顺序） */
 export function clearTurnActive(record) {
     record.turnActive = false;
     record.turnActiveAt = undefined;
     record.turnProgressAt = undefined;
-    if (record.queuedTurnSenders && record.queuedTurnSenders.length > 0) {
-        const next = record.queuedTurnSenders.shift();
-        record.turnSenderId = next ? next : undefined;
-        if (record.queuedTurnSenders.length === 0)
-            record.queuedTurnSenders = undefined;
-    }
-    else {
-        record.turnSenderId = undefined;
-    }
+    record.turnSenderId = undefined;
 }
 /**
  * 把一整组「回合内」状态清干净。
@@ -68,8 +47,6 @@ export function clearTurnActive(record) {
  *   真要全量清（确认不在回合内）时不传即可。
  */
 export function resetTurnState(record, opts) {
-    // 换代或卡死自愈时清空旧排队者，避免陈旧身份跨代泄漏
-    record.queuedTurnSenders = undefined;
     clearTurnActive(record);
     record.interjectSeq = 0;
     if (opts?.keepOrigin === true)

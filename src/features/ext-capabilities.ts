@@ -46,6 +46,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import type { Logger } from '../types.js';
 import { canSilentlyAppend } from '../session/surface-guard.js';
 import { selfRestart } from '../commands/exit.js';
+import { markTurnActive } from '../session/turn-activity.js';
 
 /** 媒体类型（与 sender.sendMedia 的 kind 对齐） */
 export type ExtMediaKind = 'image' | 'voice' | 'video' | 'file';
@@ -925,7 +926,21 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
       // 走正常回合：dsh 会先补人设 → 天然安全，不需要表面守卫
       if (agent && typeof agent.followup === 'function') {
         try {
+          let rec: { turnActive?: boolean; turnSenderId?: string } | undefined;
+          const sc = String(deps.scope ?? '').trim();
+          const pid = String(deps.peerId ?? '').trim();
+          if (sc && pid) {
+            try {
+              const reg = await import('./session-registry.js');
+              rec = reg.findManagerByPeer(sc as never, pid)?.findByPeer(sc as never, pid) as
+                | { turnActive?: boolean; turnSenderId?: string }
+                | undefined;
+            } catch { /* ignore */ }
+          }
+          const wasActive = rec?.turnActive === true;
+          if (rec && !wasActive) rec.turnSenderId = undefined;
           agent.followup(createUserMessage({ content: [{ type: 'text', text: t }], source: { kind: 'user' } }));
+          if (rec) markTurnActive(rec as never, Date.now(), { refresh: !wasActive });
           return true;
         } catch (err) { warn('appendWake', err); return false; }
       }

@@ -16,7 +16,7 @@ import {
   stripMarkdownImagesForPlainText,
   localMarkdownImagesToMediaMarkers,
 } from './md-media-rewrite.js';
-import { parseOutbound } from '../transport/rich-media.js';
+import { parseOutbound, encodeMediaMarkerSource } from '../transport/rich-media.js';
 
 describe('纯文本出口的图片占位（M1）', () => {
   it('各种本地路径写法都不会出现在输出里', () => {
@@ -65,7 +65,7 @@ describe('纯文本出口的图片占位（M1）', () => {
     expect(markdownImagesToPlainPlaceholder(marker1)).toBe('[图片]');
     expect(stripMediaImageMarkers(`${marker1} ![成功](qqbot-media://ok)`)).toBe('[图片] ![成功](qqbot-media://ok)');
 
-    // ② 未配对 `]` 与 `|` 与 `%20`：通过 enc: 无损编码，MEDIA_RE 还原为原始路径，清理出口仍精确折为 [图片]
+    // ② 未配对 `]` 与 `|` 与 `%20`：通过 qqbot-enc: 无损编码，MEDIA_RE 还原为原始路径，清理出口仍精确折为 [图片]
     const trickyPath = 'D:\\pics\\bad]name|1%20.png';
     const md2 = `![图](${trickyPath})`;
     for (const marker of [localMarkdownImagesToMediaMarkers(md2), stripMarkdownImagesForPlainText(md2)]) {
@@ -73,6 +73,27 @@ describe('纯文本出口的图片占位（M1）', () => {
       expect(markdownImagesToPlainPlaceholder(marker)).toBe('[图片]');
       expect(stripMediaImageMarkers(marker)).toBe('[图片]');
     }
+
+    // ③ 混合图片重建链路（CodeRabbit 第八轮 Major）：parseOutbound → 用 encodeMediaMarkerSource 重建 → 二次 parseOutbound，
+    //    绝不因 `]` 截断把尾段路径当正文泄露
+    const secretPath = 'D:/pics/bad]Users/Alice/secret.png';
+    const firstPass = parseOutbound(localMarkdownImagesToMediaMarkers(`![图](${secretPath})`));
+    expect(firstPass).toEqual([{ type: 'media', kind: 'image', source: secretPath }]);
+    const rebuilt = firstPass
+      .filter((s): s is { type: 'media'; kind: 'image'; source: string } => s.type === 'media')
+      .map((s) => `[MEDIA:${s.kind}|${encodeMediaMarkerSource(s.source)}]`)
+      .join('');
+    const secondPass = parseOutbound(rebuilt);
+    expect(secondPass).toEqual([{ type: 'media', kind: 'image', source: secretPath }]);
+    expect(secondPass.some((s) => s.type === 'text')).toBe(false);
+
+    // ④ 字面量 `enc:` 相对文件名不受影响；字面量 `qqbot-enc:` 前缀可自转义无损往返（CodeRabbit 第八轮 Minor）
+    expect(encodeMediaMarkerSource('enc:photo.png')).toBe('enc:photo.png');
+    expect(parseOutbound('[MEDIA:image|enc:photo.png]')).toEqual([{ type: 'media', kind: 'image', source: 'enc:photo.png' }]);
+    const literalPrefixed = 'qqbot-enc:photo.png';
+    expect(parseOutbound(`[MEDIA:image|${encodeMediaMarkerSource(literalPrefixed)}]`)).toEqual([
+      { type: 'media', kind: 'image', source: literalPrefixed },
+    ]);
   });
 
   it('含空格的 UNC 路径也不能漏（CodeRabbit：`[^)\\s]+` 匹配不到）', () => {

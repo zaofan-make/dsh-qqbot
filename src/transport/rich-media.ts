@@ -42,23 +42,27 @@ function isSingleLevelBalancedBrackets(s: string): boolean {
   return depth === 0;
 }
 
+/** 内部专用编码前缀（避免与合法相对文件名 `enc:photo.png` 碰撞；若源串自身以此开头则自转义） */
+const MEDIA_ENC_PREFIX = 'qqbot-enc:';
+
 /**
- * 生成 `[MEDIA:kind|<source>]` 时对路径做无损编码（2026-12-06 · CodeRabbit 第七轮 Minor）：
+ * 生成 `[MEDIA:kind|<source>]` 时对路径做无损编码（2026-12-06 · CodeRabbit 第七/八轮）：
  *   · 普通路径与单层配对方括号路径（如 `D:\pics\[draft]\a.png`）原样保留，与 MEDIA_RE 直接兼容；
- *   · 含 `|` 或未配对/深嵌套方括号的路径，加 `enc:` 前缀并仅编码 `%` `[` `]` `|`，
- *     保证不提前结束标记且 `parseOutbound()` 可 100% 跨平台无损还原原始路径。
+ *   · 含 `|`、未配对/深嵌套方括号、或字面量以 `qqbot-enc:` 开头的来源，
+ *     加 `qqbot-enc:` 前缀并编码 `%` `[` `]` `|`，保证不提前结束标记且 `parseOutbound()` 100% 跨平台无损还原；
+ *   · 现实相对文件名如 `enc:photo.png` 不受影响。
  */
 export function encodeMediaMarkerSource(source: string): string {
   const s = String(source ?? '');
-  if (!s.includes('|') && isSingleLevelBalancedBrackets(s)) return s;
-  return 'enc:' + s.replace(/[%[\]|]/g, (ch) => '%' + ch.charCodeAt(0).toString(16).toUpperCase());
+  if (!s.includes('|') && !s.startsWith(MEDIA_ENC_PREFIX) && isSingleLevelBalancedBrackets(s)) return s;
+  return MEDIA_ENC_PREFIX + s.replace(/[%[\]|]/g, (ch) => '%' + ch.charCodeAt(0).toString(16).toUpperCase());
 }
 
-/** 还原 `encodeMediaMarkerSource` 生成的 `enc:` 编码路径；普通路径原样返回 */
+/** 还原 `encodeMediaMarkerSource` 生成的 `qqbot-enc:` 编码路径；普通路径（含 `enc:photo.png`）原样返回 */
 export function decodeMediaMarkerSource(raw: string): string {
   const s = String(raw ?? '');
-  if (!s.startsWith('enc:')) return s;
-  return s.slice(4).replace(/%(?:25|5B|5D|7C)/gi, (hex) => String.fromCharCode(parseInt(hex.slice(1), 16)));
+  if (!s.startsWith(MEDIA_ENC_PREFIX)) return s;
+  return s.slice(MEDIA_ENC_PREFIX.length).replace(/%(?:25|5B|5D|7C)/gi, (hex) => String.fromCharCode(parseInt(hex.slice(1), 16)));
 }
 
 /**

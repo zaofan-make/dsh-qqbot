@@ -45,6 +45,7 @@ import { dirname, join } from 'node:path';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { canSilentlyAppend } from '../session/surface-guard.js';
 import { selfRestart } from '../commands/exit.js';
+import { markTurnActive } from '../session/turn-activity.js';
 // ── 自带 token 管理（不依赖 groupAdmin 开关，第三方用户也能用）──────────────
 //   key = appId；value = { token, expireAt }。token 官方有效期 ~7200s，这里按 60s 余量提前过期。
 const tokenCache = new Map();
@@ -521,7 +522,22 @@ export function makeExtCaps(deps) {
             // 走正常回合：dsh 会先补人设 → 天然安全，不需要表面守卫
             if (agent && typeof agent.followup === 'function') {
                 try {
+                    let rec;
+                    const sc = String(deps.scope ?? '').trim();
+                    const pid = String(deps.peerId ?? '').trim();
+                    if (sc && pid) {
+                        try {
+                            const reg = await import('./session-registry.js');
+                            rec = reg.findManagerByPeer(sc, pid)?.findByPeer(sc, pid);
+                        }
+                        catch { /* ignore */ }
+                    }
+                    const wasActive = rec?.turnActive === true;
+                    if (rec && !wasActive)
+                        rec.turnSenderId = undefined;
                     agent.followup(createUserMessage({ content: [{ type: 'text', text: t }], source: { kind: 'user' } }));
+                    if (rec)
+                        markTurnActive(rec, Date.now(), { refresh: !wasActive });
                     return true;
                 }
                 catch (err) {

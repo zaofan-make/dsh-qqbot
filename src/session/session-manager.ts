@@ -14,7 +14,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { deriveSessionIdFromKey } from '../shared/utils.js';
-import { resetTurnState, enqueueTurnSender } from './turn-activity.js';
+import { resetTurnState, markTurnActive } from './turn-activity.js';
 import { rootOf } from '../shared/root-ctx.js';
 import { absCwdOf } from '../util/abs-path.js';
 import { describeExtCommandReload, describeExtInboundReload, describeExtOutboundReload, reloadExtCommands, reloadExtInbound, reloadExtOutbound } from '../features/ext-reload.js';
@@ -2865,10 +2865,12 @@ export class SessionManager {
         content: [{ type: 'text', text }],
         source: (sourceKind && sourceKind !== 'user' ? { kind: sourceKind } : { kind: 'user' }) as never,
       });
-      // 定时/跨会话注入不赋予主人身份：空闲直接置 undefined，忙态入队空串给下一回合（fail-closed）
-      if (record.turnActive === true) enqueueTurnSender(record, '');
-      else record.turnSenderId = undefined;
+      // ★ 2026-12-06（CodeRabbit 第八轮 Major）：定时/跨会话注入不赋予主人身份，且投递后必须立刻置忙，
+      //   防止首个进展事件到达前紧接着入站的主人消息把后台回合当成空闲回合覆写成主人权限。
+      const wasTurnActive = record.turnActive === true;
+      if (!wasTurnActive) record.turnSenderId = undefined;
       record.agent.followup(message);
+      markTurnActive(record, Date.now(), { refresh: !wasTurnActive });
       record.lastActivity = Date.now();
       // ★★ 2026-11-05（主人要求：扩展契约也要能打 QQ 标记）：
       //   `injectToPeer` **不走 handleInbound**，所以原来不会置 `turnOrigin` ⇒ 被当成

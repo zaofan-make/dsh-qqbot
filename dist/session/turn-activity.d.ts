@@ -34,12 +34,7 @@ export declare function markTurnActive(record: SessionRecord, now?: number, opts
  * 长工具期间靠它把"卡死"的时间线往后推，避免把"正在跑的长回合"误判成卡死。
  */
 export declare function noteTurnProgress(record: SessionRecord, now?: number): void;
-/**
- * 忙时无 inject、走 followup 排队进入下一回合时，登记该排队消息的发起者（空串代表系统/无身份 fail-closed）。
- * 不覆写当前运行中回合的 `turnSenderId`，待当前回合 `clearTurnActive` 时按 FIFO 移交给下一回合。
- */
-export declare function enqueueTurnSender(record: SessionRecord, senderId: string): void;
-/** 复位「回合进行中」标记与两个时间戳；若有排队中的下一回合发起者则按 FIFO 移交，否则清空 `turnSenderId` */
+/** 复位「回合进行中」标记、两个时间戳与当前回合权限发起者（严格 fail-closed，不搞影子队列猜顺序） */
 export declare function clearTurnActive(record: SessionRecord): void;
 /**
  * 把一整组「回合内」状态清干净。

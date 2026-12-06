@@ -1,7 +1,7 @@
-import { clearTurnActive, noteTurnProgress, enqueueTurnSender } from '../session/turn-activity.js';
+import { clearTurnActive, noteTurnProgress, markTurnActive } from '../session/turn-activity.js';
 import { resolve as resolvePath } from 'node:path';
 import { OutboundBuffer, sendRichOutbound } from './outbound-buffer.js';
-import { containsMedia, normalizeMediaMarkers, parseOutbound, collectRecallIndices, resolveSource } from './rich-media.js';
+import { containsMedia, normalizeMediaMarkers, parseOutbound, collectRecallIndices, resolveSource, encodeMediaMarkerSource } from './rich-media.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { resolveMsgIndex } from './msg-index.js';
 import { dataRootOf } from '../gateway/data-root.js';
@@ -93,16 +93,15 @@ function outboundExtCaps(record, manager) {
             if (!agent || typeof agent.followup !== 'function')
                 return false;
             try {
-                // 后台/出站扩展唤醒不赋予主人身份：空闲直接置 undefined，忙态入队空串给下一回合
+                // 后台/出站扩展唤醒不赋予主人身份：空闲直接置 undefined 并置忙，防首个进展前被主人消息覆写
                 const rec = record;
-                if (rec) {
-                    if (rec.turnActive === true)
-                        enqueueTurnSender(rec, '');
-                    else
-                        rec.turnSenderId = undefined;
-                }
+                const wasActive = rec?.turnActive === true;
+                if (rec && !wasActive)
+                    rec.turnSenderId = undefined;
                 // createUserMessage 自带稳定 id（签名禁止外部传 id），不会让 dsh-session 校验 corrupt
                 agent.followup(createUserMessage({ content: [{ type: 'text', text: t }], source: { kind: 'user' } }));
+                if (rec)
+                    markTurnActive(rec, Date.now(), { refresh: !wasActive });
                 return true;
             }
             catch {
@@ -914,8 +913,13 @@ class OutboundRouter {
                     ag.steer(message);
                 else if (typeof ag?.inject === 'function')
                     ag.inject(message);
-                else
-                    ag?.followup?.(message);
+                else if (typeof ag?.followup === 'function') {
+                    const wasActive = record.turnActive === true;
+                    if (!wasActive)
+                        record.turnSenderId = undefined;
+                    ag.followup(message);
+                    markTurnActive(record, Date.now(), { refresh: !wasActive });
+                }
                 this.logger.info?.(`im-qqbot: 正文被判「内容违规」，已把原因注入上下文 (key=${record.sessionKey})`);
             }
             catch (e) {
@@ -1092,7 +1096,7 @@ class OutboundRouter {
                         if (!pending.length)
                             return;
                         const mediaOnly = pending
-                            .map((s) => `[MEDIA:${String(s.kind ?? 'image')}|${String(s.source ?? '')}]`)
+                            .map((s) => `[MEDIA:${String(s.kind ?? 'image')}|${encodeMediaMarkerSource(String(s.source ?? ''))}]`)
                             .join('');
                         pending = [];
                         await sendRichOutbound(this.bot, _record.replyTarget, mediaOnly, this.config.textChunkLimit, this.config.cwd, (m) => this.logger.error(m), () => this.resolveTarget(_record), this.chunkTargetFn(_record), undefined, this.refLookupFor(_record), this.onSendErrorFor(_record), this.outboundHookFor(_record, source));

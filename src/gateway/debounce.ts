@@ -545,6 +545,21 @@ export function debounceLayer(
               rules: (config as { injectRules?: unknown }).injectRules,
               imageHint: (config as { imageHint?: boolean }).imageHint !== false,
             })) {
+              // ★ 2026-12-06（主人定 + CodeRabbit 第八轮 Minor）：防抖直注成功时与 inbound.ts 共用同一授权口径——
+              //   仅当本批成功进入当前回合的消息里存在白名单主人发言时，升级当前回合归属为该主人；
+              //   非主人消息绝不升级。
+              try {
+                const owners = Array.isArray(config.groupAdmin?.owners) ? config.groupAdmin!.owners!.map(String) : [];
+                if (owners.length > 0) {
+                  for (let i = pre.length - 1; i >= 0; i -= 1) {
+                    const sid = String(pre[i]?.msg?.senderId ?? '');
+                    if (sid && owners.includes(sid)) {
+                      (busyRec as { turnSenderId?: string }).turnSenderId = sid;
+                      break;
+                    }
+                  }
+                }
+              } catch { /* ignore */ }
               clearTimer(w);
               windows.delete(key);
               // 与正常派发同款: 清群历史缓存 —— 免得这批消息这轮插过、下轮又被当 [历史] 打包一遍

@@ -113,18 +113,13 @@ export interface SessionRecord {
      * 语义：
      *   1. 绝不能用 `senderId`（建会话者，复用时永不更新）；
      *   2. 新开回合（`followup`）时绑定到发起人；
-     *   3. 回合进行中**主人亲自插话进当前回合（`inject`）**时，允许升级为该主人（支持主人在场中途授意/切权限）；
-     *      非主人插话与不进当前回合的静默旁观/低分拦截绝不改写此字段；
-     *   4. 后台/定时/提问卡片唤醒置 `undefined`（fail-closed）；
-     *   5. 回合结束（`clearTurnActive`）时若无排队消息则清为 `undefined`，换代/自愈（`resetTurnState`）一律清空。
+     *   3. 回合进行中**主人亲自插话进当前回合（`inject` / 防抖 `interjectBatch`）**时，允许升级为该主人
+     *      （支持主人在场中途授意/切权限）；非主人插话与不进当前回合的静默旁观/低分拦截绝不改写；
+     *   4. 后台/定时/扩展/提问卡片唤醒置 `undefined` 并置忙（fail-closed）；
+     *   5. 回合结束（`clearTurnActive`）与换代/自愈（`resetTurnState`）一律清为 `undefined`
+     *      （不维护与宿主平行的影子 FIFO 队列，避免任何溢出、漏登记或异步乱序错配提权）。
      */
     turnSenderId?: string;
-    /**
-     * 忙时无 `inject` 能力、走 `followup` 排队等待下一回合的发起人队列（FIFO）。
-     * 当前回合 `turn/end` 时按顺序移交给下一回合，避免排队消息启动的新回合丢失主人身份，
-     * 且不会提前覆写正在运行的旧回合身份。
-     */
-    queuedTurnSenders?: string[];
     /** LLM 回合进行中标记: 出站事件(assistant/tool)期间=true, turn/end 复位 → debounce 见它忙就把新消息全攒着 */
     turnActive?: boolean;
     /**

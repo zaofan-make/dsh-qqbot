@@ -19,7 +19,7 @@
  *   - GROUP_ADD_ROBOT(intent 1<<25, 基础订阅): 机器人被拉进群 → 记群台账 + hub。
  */
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
-import { markTurnActive, healStuckTurn, enqueueTurnSender } from '../session/turn-activity.js';
+import { markTurnActive, healStuckTurn } from '../session/turn-activity.js';
 import { join } from 'node:path';
 import { dataRootOf } from '../gateway/data-root.js';
 import { skipSilentAppend } from '../session/surface-guard.js';
@@ -212,9 +212,7 @@ export async function wakeSessionAgent(manager, sessionId, logger, text) {
             }
             const wasActive = rec.turnActive === true;
             markTurnActive(rec, Date.now(), { refresh: !wasActive });
-            if (wasActive)
-                enqueueTurnSender(rec, '');
-            else
+            if (!wasActive)
                 rec.turnSenderId = undefined; // 后台轮询/系统唤醒不赋予主人身份
             a.followup(msg);
             logger.info(`[group-hub] 唤醒 agent(${sessionId.slice(0, 8)}…) ok`);

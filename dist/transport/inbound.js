@@ -6,7 +6,7 @@ import { exportLinksForMessage, extractUrls } from '../features/msg-history.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { markTurnActive, healStuckTurn, enqueueTurnSender } from '../session/turn-activity.js';
+import { markTurnActive, healStuckTurn } from '../session/turn-activity.js';
 import { skipSilentAppend } from '../session/surface-guard.js';
 import { c2cNameOf } from '../features/c2c-name.js';
 import { clearGroupHistory } from '../features/history-store.js';
@@ -1146,10 +1146,6 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
             logger.debug(`→ inject sent(回合中, nothink 兜底): key=${scope}:${peerId}`);
             return;
         }
-        // 忙态且无 inject（走 followup 排队进入下一回合）：登记排队发起者，待当前回合 turn/end 移交
-        if (wasTurnActiveNothink && record.turnActive === true) {
-            enqueueTurnSender(record, String(msg.senderId ?? ''));
-        }
         // 唤醒 = 这一段结束：先定格快照（含本条）再清空（主人定：唤醒即清空）
         let segNothink;
         try {
@@ -1227,17 +1223,12 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
         }
         return;
     }
-    // 若进来时已有回合在跑（wasTurnActive=true）：
-    //   · 若在 await buildAggregateBlocks 期间旧回合结束了（record.turnActive !== true），本条将开启新回合 → 绑定本条为新回合发起者；
-    //   · 若旧回合仍在跑且宿主无 inject 只能走 followup 排队 → 入队 queuedTurnSenders，待旧回合 turn/end 移交，不提前污染旧回合也不丢主人身份。
-    if (wasTurnActive) {
-        if (record.turnActive !== true) {
-            markTurnActive(record, Date.now(), { refresh: true });
-            record.turnSenderId = String(msg.senderId ?? '');
-        }
-        else {
-            enqueueTurnSender(record, String(msg.senderId ?? ''));
-        }
+    // 若进来时已有回合在跑（wasTurnActive=true），但在 await buildAggregateBlocks 期间旧回合结束了，
+    // 本条将开启新回合 → 重新置忙并绑定本条为新回合发起者。
+    // （若旧回合仍在跑且宿主无 inject 走 followup 排队，不覆写当前回合身份、亦不建影子 FIFO 队列，严格 fail-closed）
+    if (wasTurnActive && record.turnActive !== true) {
+        markTurnActive(record, Date.now(), { refresh: true });
+        record.turnSenderId = String(msg.senderId ?? '');
     }
     // 唤醒 = 这一段结束：先定格快照（含本条）再清空（主人定：唤醒即清空）
     let segMain;
