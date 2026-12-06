@@ -208,6 +208,29 @@ setMaterialTargetFactory(() => {
   return undefined;
 });
 
+/**
+ * 主人白名单的**唯一真源**（2026-12-06 · 审计 1.7④）。
+ *
+ * `config.groupAdmin.owners` 才是真源（schema 见 config.ts，40+ 处都读它；
+ * `middleware-setup.ts` 里也早写着「主人白名单在 config.groupAdmin.owners，不是 config.owners」）。
+ * 顶层 `config.owners` **在插件 schema 里根本不存在** ⇒ 运行时恒 `undefined`，所以之前读它的
+ * 三处其实一直是假的：
+ *   · `env.qq.owners` 恒空数组；
+ *   · `env.isOwner` 恒 `false`；
+ *   · `env.user.isOwner` 恒 `false`。
+ * 抽成一个函数，避免同一语义在同一文件里被实现四遍（那种只要改一处就等于没改）。
+ *
+ * ⚠️⚠️ 扩展工具的身份与权限统一绑定 `record.turnSenderId`（当前回合归属者），**绝不能**传
+ *   `record.senderId`（建会话者，复用时永不更新）—— 否则不仅 `isOwner` 会错，连
+ *   `env.owners.includes(env.user.openid)` 这种按契约推荐的写法也会误判成主人。
+ *   拿不到 `turnSenderId` 时一律按 undefined / false 处理（fail-closed）。
+ */
+function ownerWhitelistOf(mgr: unknown): string[] {
+  const raw = (mgr as { config?: { groupAdmin?: { owners?: unknown } } } | undefined)
+    ?.config?.groupAdmin?.owners;
+  return Array.isArray(raw) ? raw.map(String) : [];
+}
+
 function buildWorkspaceQqPack(tag: string, dataRoot: string): Record<string, unknown> | undefined {
   const hit = findChannelByTag(tag);
   if (!hit) return undefined;
@@ -263,7 +286,7 @@ function buildWorkspaceQqPack(tag: string, dataRoot: string): Record<string, unk
     dataRoot: root,
     appId: mgr?.config?.appId,
     appSecret: mgr?.config?.appSecret,
-    owners: mgr?.config?.owners ?? [],
+    owners: ownerWhitelistOf(mgr),
     groups: all.filter((x) => x.scope === 'group').slice(0, 200).map((x) => ({ gid: x.id, name: x.name, lastAt: x.lastAt })),
     c2c: all.filter((x) => x.scope === 'c2c').slice(0, 200).map((x) => ({ openid: x.id, name: x.name, lastAt: x.lastAt })),
     sender,
@@ -3313,30 +3336,37 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
                 groupAdmin?: { apiCall?: (m: 'GET' | 'POST' | 'PATCH' | 'DELETE', p: string, b?: unknown) => Promise<unknown> };
               } | undefined;
               const recAny = sess?.rec as unknown as {
-                scope?: string; peerId?: string; senderId?: string; agent?: unknown; replyTarget?: unknown;
+                scope?: string; peerId?: string; senderId?: string; turnSenderId?: string; agent?: unknown; replyTarget?: unknown;
               } | undefined;
               const ga = mgr?.groupAdmin;
+              // ★ 2026-12-06（审计 1.7④ + DSH P1 + 主人定）：
+              //   身份（user.openid / senderOpenid / openid / actorOpenid）与权限（isOwner / user.isOwner）
+              //   统一绑定 `record.turnSenderId`（当前回合归属者：新开回合的发起人，或回合中主人亲自 inject 授意），
+              //   绝不再拿建会话者 `senderId` 兜底，避免 `env.owners.includes(env.user.openid)` 与 `env.user.isOwner` 互相打架。
+              //   缺失时 fail-closed（openid=undefined, isOwner=false）并留痕。
+              const turnActorOpenid = recAny?.turnSenderId ? String(recAny.turnSenderId) : undefined;
+              const turnIsOwner = (() => {
+                if (!turnActorOpenid) {
+                  try { diagWrite('qqbot-extglob', '[isOwner] record.turnSenderId 缺失，按 false 处理（非 QQ 回合或无发言人）'); } catch { /* ignore */ }
+                  return false;
+                }
+                return ownerWhitelistOf(mgr).includes(turnActorOpenid);
+              })();
               const caps = makeExtCaps({
                 dataRoot: extRoot,
                 logger: (ctx as { logger?: unknown }).logger as never,
                 appId: mgr?.config?.appId,
                 appSecret: mgr?.config?.appSecret,
-                owners: (Array.isArray((mgr as { config?: { groupAdmin?: { owners?: string[] } } })?.config?.groupAdmin?.owners)
-                  ? (mgr as { config?: { groupAdmin?: { owners?: string[] } } })!.config!.groupAdmin!.owners!.map(String)
-                  : []),
+                owners: ownerWhitelistOf(mgr),
                 // 2026-10-25：按 docs/extension-contract.md §2 补齐 user / peer 命名空间（见下方），
                 //   并额外给一个**顶层 isOwner 布尔值** —— 这是最省事的判据，
                 //   扩展直接 `if (!env.isOwner) return` 即可，不必自己比对 owners 数组。
                 // 2026-10-25：扩展可能从 env.config.appId/appSecret 自取凭证换 token
                 config: { appId: mgr?.config?.appId, appSecret: mgr?.config?.appSecret },
-                isOwner: (
-                  Array.isArray(mgr?.config?.owners)
-                  && !!recAny?.senderId
-                  && (mgr!.config!.owners as string[]).map(String).includes(String(recAny.senderId))
-                ),
-                senderOpenid: recAny?.senderId,
-                userOpenid: recAny?.senderId,
-                openid: recAny?.senderId,
+                isOwner: turnIsOwner,
+                senderOpenid: turnActorOpenid,
+                userOpenid: turnActorOpenid,
+                openid: turnActorOpenid,
                 // sender 合并而非覆盖：保留原字段（别的扩展可能读 name/card 等）
                 // 额外带上 openid —— 部分扩展按 `ctx.sender.openid` 找发送者
                 // ⚠️ 2026-11-14 更正：**曾经以为**这里的 `{...sess.ch.sender}` 会丢原型方法（因为
@@ -3347,25 +3377,21 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
                 //     而能力包对"没有通道"是静默 false、不写日志 —— 已单独修掉留痕。）
                 sender: (() => {
                   const raw = sess?.ch.sender as object | undefined;
-                  if (!raw) return { openid: recAny?.senderId } as never;
+                  if (!raw) return { openid: turnActorOpenid } as never;
                   let proto: object | null = null;
                   try { proto = Object.getPrototypeOf(raw) as object | null; } catch { proto = null; }
-                  return Object.assign(Object.create(proto), raw, { openid: recAny?.senderId }) as never;
+                  return Object.assign(Object.create(proto), raw, { openid: turnActorOpenid }) as never;
                 })(),
                 // ★ 2026-10-25：补齐 docs/extension-contract.md §2 承诺的命名空间
                 //   文档写的是 `env.user.openid/name/isOwner` 与 `env.peer.scope/peerId`，
                 //   但实现一直没给 —— 文档声明「本文写的就是当前真实实现」，
                 //   于是照文档写的扩展拿到 undefined（proactive-companion 就栽在这）。
                 user: {
-                  openid: recAny?.senderId,
+                  openid: turnActorOpenid,
                   name: ((sess?.ch.sender && typeof sess.ch.sender === 'object')
                     ? (sess.ch.sender as { name?: string }).name
                     : undefined),
-                  isOwner: (
-                    Array.isArray(mgr?.config?.owners)
-                    && !!recAny?.senderId
-                    && mgr!.config!.owners!.map(String).includes(String(recAny.senderId))
-                  ),
+                  isOwner: turnIsOwner,
                 },
                 peer: {
                   scope: recAny?.scope,
@@ -3375,7 +3401,7 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
                 agent: recAny?.agent as never,
                 scope: recAny?.scope,
                 peerId: recAny?.peerId,
-                actorOpenid: recAny?.senderId,
+                actorOpenid: turnActorOpenid,
                 apiCall: typeof ga?.apiCall === 'function'
                   ? ((mm: 'GET' | 'POST' | 'PATCH' | 'DELETE', p: string, b?: unknown) => ga.apiCall!(mm, p, b)) as never
                   : undefined,

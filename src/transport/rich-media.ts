@@ -25,6 +25,47 @@ export type MediaKind = 'image' | 'video' | 'voice' | 'file';
 const MEDIA_RE = /\[MEDIA:(image|video|voice|file)\|((?:[^\[\]]|\[[^\[\]]*\])+)\]/g;
 
 /**
+ * 判断路径里的方括号是否满足 MEDIA_RE 可直接解析的形态（最多一层、全部成对闭合）。
+ */
+function isSingleLevelBalancedBrackets(s: string): boolean {
+  let depth = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (ch === '[') {
+      depth += 1;
+      if (depth > 1) return false;
+    } else if (ch === ']') {
+      depth -= 1;
+      if (depth < 0) return false;
+    }
+  }
+  return depth === 0;
+}
+
+/** 内部专用编码前缀（避免与合法相对文件名 `enc:photo.png` 碰撞；若源串自身以此开头则自转义） */
+const MEDIA_ENC_PREFIX = 'qqbot-enc:';
+
+/**
+ * 生成 `[MEDIA:kind|<source>]` 时对路径做无损编码（2026-12-06 · CodeRabbit 第七/八轮）：
+ *   · 普通路径与单层配对方括号路径（如 `D:\pics\[draft]\a.png`）原样保留，与 MEDIA_RE 直接兼容；
+ *   · 含 `|`、未配对/深嵌套方括号、或字面量以 `qqbot-enc:` 开头的来源，
+ *     加 `qqbot-enc:` 前缀并编码 `%` `[` `]` `|`，保证不提前结束标记且 `parseOutbound()` 100% 跨平台无损还原；
+ *   · 现实相对文件名如 `enc:photo.png` 不受影响。
+ */
+export function encodeMediaMarkerSource(source: string): string {
+  const s = String(source ?? '');
+  if (!s.includes('|') && !s.startsWith(MEDIA_ENC_PREFIX) && isSingleLevelBalancedBrackets(s)) return s;
+  return MEDIA_ENC_PREFIX + s.replace(/[%[\]|]/g, (ch) => '%' + ch.charCodeAt(0).toString(16).toUpperCase());
+}
+
+/** 还原 `encodeMediaMarkerSource` 生成的 `qqbot-enc:` 编码路径；普通路径（含 `enc:photo.png`）原样返回 */
+export function decodeMediaMarkerSource(raw: string): string {
+  const s = String(raw ?? '');
+  if (!s.startsWith(MEDIA_ENC_PREFIX)) return s;
+  return s.slice(MEDIA_ENC_PREFIX.length).replace(/%(?:25|5B|5D|7C)/gi, (hex) => String.fromCharCode(parseInt(hex.slice(1), 16)));
+}
+
+/**
  * 尖括号容错（issue #81）：模型偶发把方括号标记写成尖括号变体，
  * 而出站全线只认方括号 —— 整段（含本地图库路径）会按纯文本发到群里，路径泄漏、图也没发出去。
  *
@@ -97,7 +138,7 @@ export function parseOutbound(text: string): Segment[] {
       if (t.trim()) segments.push({ type: 'text', text: t });
     }
     const kind = m[1] as MediaKind;
-    const source = (m[2] ?? '').trim();
+    const source = decodeMediaMarkerSource((m[2] ?? '').trim());
     if (source) segments.push({ type: 'media', kind, source });
     last = m.index + m[0].length;
   }

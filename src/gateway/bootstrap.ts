@@ -13,7 +13,7 @@ import type { MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
 import { SessionManager, type DshAgentRegistry } from '../session/index.js';
 import { handleInbound, createOutboundHandler } from '../transport/index.js';
 import { parseStreamFrame } from '../transport/events.js';
-import { setMaterialTargetFactory, rewriteLocalMarkdownImages, lastMediaRewrite } from '../features/md-media-rewrite.js';
+import { setMaterialTargetFactory, rewriteLocalMarkdownImages, markdownImagesToPlainPlaceholder, stripMediaImageMarkers } from '../features/md-media-rewrite.js';
 import { resolveAutoRecall } from '../features/auto-recall.js';
 import { registerOutboundOwner, setOutboundLastCtxFallback, setOutboundSender } from '../features/ext-outbound.js';
 import type { ToolsRegistryLike } from '../transport/tool-presenter.js';
@@ -598,8 +598,14 @@ export async function bootstrapGateway(
 
   const sender: QQBotSender = {
     sendMarkdown: async (target, content) => {
+      // ★ 2026-12-06（审计 1.3）：`rawText` 必须提到 try 外面 —— catch 里的整条降级链
+      //   （转主动 / 被动纯文本 / 主动纯文本）都要用**本地图已重写**的版本。
+      let rawText = String(content || '');
+      // ★ 2026-12-06（审查 M1 · 隐私）：纯文本出口统一过 `markdownImagesToPlainPlaceholder` ——
+      //   图片上传失败时 `rewriteLocalMarkdownImages` 会留下本地路径，而 `hasMarkdownSyntax()`
+      //   认不出 `[MEDIA:image|D:\…]` ⇒ 落到 `sendText` ⇒ 绝对路径（含用户名/目录树）进群。
+      //   细节与反例见该函数的注释。
       try {
-        let rawText = String(content || '');
         // 2026-10-21: markdown 通道也要自动传本地图 ——
         //   扩展工具 send_md / 卡片 / sendText 都直接走这个 sender.sendMarkdown，
         //   绕过了 OutboundRouter.send() 里的那次重写，所以这里必须再来一次。
@@ -607,13 +613,11 @@ export async function bootstrapGateway(
           try {
             const ga = manager.groupAdmin ?? manager.mediaApi;
             if (ga) rawText = await rewriteLocalMarkdownImages(rawText, { apiCall: ga.apiCall.bind(ga) } as never);
-            // 2026-10-21（主人定）：markdown 卡片通道里，本地图没传成功就**不发送**这条（正文不受影响，正文走 send()）
-            {
-              const rw = lastMediaRewrite();
-              if (rw && Number(rw.failed || 0) > 0) {
-                throw new Error('图上传失败 ' + rw.failed + '/' + rw.matched + '，本条未发送');
-              }
-            }
+            // ★ 2026-12-06（审计 1.3）：这里原来有一段
+            //   `throw new Error('图上传失败 … 本条未发送')`，但它就在**同一个 try 里**，
+            //   会被下面那句 `catch { 失败保留原样 }` 立刻吞掉 —— 既没拦住发送、也没留痕迹，
+            //   是一段纯死代码。删掉。
+            //   现在的语义与 README 承诺一致：**图传不上去就保留原文字，绝不阻断正文**。
           } catch { /* 失败保留原样 */ }
         }
         // 引用消息(2026-09-13 主人定): AI 写 [rf:短号] → 台账查表还原 msg_id, 出站带 message_reference 以"引用"形式发出
@@ -622,9 +626,11 @@ export async function bootstrapGateway(
           // 保留 target(含 msgId 被动回复)+ 加引用 —— SDK send(): body.msg_id 与 body.message_reference 并存,
           // 2026-09-13 修: 之前用 tgtNoMsg 去 msgId 变纯主动, 主动消息易被 QQ 静默拦, 主人测试看不到引用
           const hasMd = hasMarkdownSyntax(rawText);
+          // ★ 2026-12-06（CodeRabbit 第五轮 Outside diff · 隐私）：引用出口同样必须清理上传失败残留的本地图路径，
+          //   Markdown 引用保留成功图、剥本地失败图；纯文本引用统一折成中文占位。
           const refBody = hasMd
-            ? { target, msgType: 2 as const, markdown: { content: rawText }, messageReference: { message_id: refId } }
-            : { target, msgType: 0 as const, content: rawText, messageReference: { message_id: refId } };
+            ? { target, msgType: 2 as const, markdown: { content: stripMediaImageMarkers(rawText) }, messageReference: { message_id: refId } }
+            : { target, msgType: 0 as const, content: markdownImagesToPlainPlaceholder(rawText), messageReference: { message_id: refId } };
           try {
             const resp = (await bot.send(refBody as never)) as { id?: string } | undefined;
             pushSent(target, resp?.id, rawText);
@@ -636,11 +642,15 @@ export async function bootstrapGateway(
         }
         // 纯文本降级: 无 markdown 语法/@标签 → 直接纯文本通道, 省富媒体额度与频控
         if (!hasMarkdownSyntax(rawText)) {
-          const respT = (await bot.sendText(target, rawText)) as { id?: string } | undefined;
+          // ★ 图片一律折成占位（见 markdownImagesToPlainPlaceholder 注释）：这是"上传失败后路径漏进群"的主出口
+          const respT = (await bot.sendText(target, markdownImagesToPlainPlaceholder(rawText))) as { id?: string } | undefined;
           pushSent(target, respT?.id, rawText);
           return respT;
         }
-        const resp = (await bot.sendMarkdown(target, content)) as { id?: string } | undefined;
+        // ★ 2026-12-06（审查 M1b）：md 出口也要剥**残余的** `[MEDIA:image|路径]` ——
+        //   同一段里只要还有别的 markdown 语法就会走这条路，裸标记会被卡片当字面量显示出来。
+        //   只剥标记、**不动** `![说明](qqbot-media://…)`（那是上传成功的、要真显示成图）。
+        const resp = (await bot.sendMarkdown(target, stripMediaImageMarkers(rawText))) as { id?: string } | undefined;
         pushSent(target, resp?.id, rawText);
         return resp;
       } catch (err) {
@@ -662,7 +672,7 @@ export async function bootstrapGateway(
         if (target.msgId) {
           try {
             const act = { scope: target.scope, targetId: target.targetId } as typeof target;
-            const r0 = (await bot.sendMarkdown(act, content)) as { id?: string } | undefined;
+            const r0 = (await bot.sendMarkdown(act, stripMediaImageMarkers(rawText))) as { id?: string } | undefined;
             pushSent(act, r0?.id);
             logger.warn(`被动回复被拒(msgId 失效) → 已去掉 msgId 转主动发送成功: ${firstErr}`);
             diagWrite('qqbot-send-diag', `[${new Date().toISOString()}] 已降级为主动发送成功 target=${String(target.targetId ?? '').slice(0, 12)}…`);
@@ -676,7 +686,7 @@ export async function bootstrapGateway(
             //   直接发纯文本的。官方已弱化主动推送（用户关掉主动消息后主动发送必失败），
             //   所以被动纯文本很可能仍然可用 —— 别绕过它直接去走主动通道。
             try {
-              const passivePlain = toPlainText(content);
+              const passivePlain = toPlainText(markdownImagesToPlainPlaceholder(rawText));
               if (passivePlain) {
                 const rp = (await bot.sendText(target, passivePlain)) as { id?: string } | undefined;
                 pushSent(target, rp?.id);
@@ -695,7 +705,7 @@ export async function bootstrapGateway(
         // ── ② 纯主动(无 msgId) → 原有降级链: markdown → 纯文本 → c2c is_wakeup ──
         {
           // 纯文本形态统一由 toPlainText 产出（公式/at 标签整体保护，见其注释）
-          const plain = toPlainText(content);
+          const plain = toPlainText(markdownImagesToPlainPlaceholder(rawText));
           if (plain) {
             try {
               const r2 = (await bot.sendText(plainTarget, plain)) as { id?: string } | undefined;

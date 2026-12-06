@@ -25,7 +25,10 @@ function load(dataRoot) {
     try {
         const raw = JSON.parse(readFileSync(fileOf(dataRoot), 'utf8'));
         if (raw && typeof raw === 'object' && raw.map && typeof raw.map === 'object') {
-            data = { seq: Number(raw.seq) || 0, map: raw.map };
+            // ★ 2026-12-06（审计 1.7②）：`day` / `count` 必须一起恢复。
+            //   原来只读回 `{ seq, map }` ⇒ 重启后当天的计数丢掉，编号从 1 重新开始，
+            //   同一个 `#3` 在重启前后指向不同条目，引用直接错乱。
+            data = { seq: Number(raw.seq) || 0, day: raw.day, count: raw.count, map: raw.map };
         }
     }
     catch { /* 首次/损坏 → 空缓存 */ }

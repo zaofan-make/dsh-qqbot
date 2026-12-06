@@ -28,6 +28,7 @@
  *   解析不到就沿用老逻辑(最近被 @ 的人 → 消息发送者壳 → 会话发起者)。
  */
 import type { ReplyTarget } from '@tencent-connect/qqbot-nodejs';
+import { markTurnDispatched, healStuckTurn } from '../session/turn-activity.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { join } from 'node:path';
 import type { QQBotSender } from '../transport/outbound-buffer.js';
@@ -100,6 +101,7 @@ interface PendingGroup {
   record?: {
     agent?: unknown;
     turnActive?: boolean;
+    turnSenderId?: string;
     lastInboundAt?: number;
     /** 发起提问时的回复目标(带 msgId) —— 抢答补发卡片必须用它走被动回复通道 */
     //  ⚠️ scope 必须是 ReplyTarget['scope']（ChatScope 联合类型），不能写 string：
@@ -800,6 +802,12 @@ export class QqUserQuestionsController {
       return;
     }
     try {
+      // ★ 2026-12-06（审查 S-a）：这条路径**不经过** inbound / debounce，所以必须自己也自愈。
+      //   否则 turnActive 卡死时，用户点「我来回答 / 确认」会被 inject 塞进一个**不存在的回合**
+      //   ⇒ 答案没人消费、AI 永远不响应，而这条路径永远不会自愈（用户看到的是"点了没反应"）。
+      if (healStuckTurn(rec as never)) {
+        try { console.warn('[qq-questions] 卡死回合标记已自愈（turn/end 丢失？）'); } catch { /* ignore */ }
+      }
       if (rec.turnActive === true && typeof agent.inject === 'function') {
         agent.inject(msg);
         this.logger.info('[qq-questions] 答案已投递(她正忙 → 插进当前回合)');
@@ -808,8 +816,11 @@ export class QqUserQuestionsController {
       if (typeof agent.followup === 'function') {
         // 唤醒路径: 与真人入站同款(置 turnActive + 刷 lastInboundAt), outbound 的 turn/end 会复位
         rec.lastInboundAt = Date.now();
-        rec.turnActive = true;
+        const hostBusy = (rec as { turnDispatched?: boolean }).turnDispatched === true;
+        // 提问卡片回执可能汇聚多名群友作答，新回合不继承上一回合发起者（fail-closed）
+        if (!hostBusy) rec.turnSenderId = undefined;
         agent.followup(msg);
+        markTurnDispatched(rec as never, Date.now(), { refresh: !hostBusy });
         this.logger.info('[qq-questions] 答案已投递(她空闲 → 唤醒处理)');
         return;
       }

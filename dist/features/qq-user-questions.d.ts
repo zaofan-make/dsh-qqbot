@@ -89,6 +89,7 @@ interface PendingGroup {
     record?: {
         agent?: unknown;
         turnActive?: boolean;
+        turnSenderId?: string;
         lastInboundAt?: number;
         /** 发起提问时的回复目标(带 msgId) —— 抢答补发卡片必须用它走被动回复通道 */
         replyTarget?: {
