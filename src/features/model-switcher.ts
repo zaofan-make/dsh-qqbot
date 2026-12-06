@@ -310,6 +310,9 @@ export class ModelSwitcherController {
         provider: pending.provider,
         model: pending.model,
       });
+      if (applied.superseded) {
+        return '⚠️ 本次模型切换已被更新的操作取代，未生效（请以当前会话模型为准）。';
+      }
       const line = applied.effort
         ? `思考强度：${applied.effort}`
         : '思考强度：（该模型没有可选的档位，未设置）';
@@ -380,8 +383,12 @@ export class ModelSwitcherController {
           }
         }
         if (effPick === 'skip') {
-          await this.manager.setModelOverride(scope, peerId, { provider: pending.provider, model: pending.model });
+          const appliedSkip = await this.manager.setModelOverride(scope, peerId, { provider: pending.provider, model: pending.model });
           pendingEffort.delete(`${scope}:${peerId}`);
+          if (appliedSkip.superseded) {
+            await this.sender.sendMarkdown(target, '⚠️ 本次模型切换已被更新的操作取代，未生效（请以当前会话模型为准）。');
+            return true;
+          }
           await this.sender.sendMarkdown(target, `✅ 模型已切换: ${pending.name}
 思考强度：模型默认档`);
           return true;
@@ -399,6 +406,10 @@ export class ModelSwitcherController {
             provider: pending.provider,
             model: pending.model,
           });
+          if (appliedFallback.superseded) {
+            await this.sender.sendMarkdown(target, '⚠️ 本次模型切换已被更新的操作取代，未生效（请以当前会话模型为准）。');
+            return true;
+          }
           const line = appliedFallback.effort
             ? `思考强度：${appliedFallback.effort}`
             : '思考强度：（该模型没有可选的档位，未设置）';
@@ -411,6 +422,10 @@ export class ModelSwitcherController {
         //   这时候再回「思考强度：xxx / 已生效」就是假回执。
         const applied = await this.manager.setModelOverride(scope, peerId, { provider: pending.provider, model: pending.model, effort });
         pendingEffort.delete(`${scope}:${peerId}`);
+        if (applied.superseded) {
+          await this.sender.sendMarkdown(target, '⚠️ 本次模型切换已被更新的操作取代，未生效（请以当前会话模型为准）。');
+          return true;
+        }
         const effortLine = applied.effort
           ? `思考强度：${applied.effort}\n立即生效，对话上下文保留。`
           : `思考强度：（该模型不支持 "${effort}"，已不设档位）\n立即生效，对话上下文保留。`;

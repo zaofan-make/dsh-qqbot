@@ -16,6 +16,7 @@ import {
   stripMarkdownImagesForPlainText,
   localMarkdownImagesToMediaMarkers,
 } from './md-media-rewrite.js';
+import { parseOutbound } from '../transport/rich-media.js';
 
 describe('纯文本出口的图片占位（M1）', () => {
   it('各种本地路径写法都不会出现在输出里', () => {
@@ -54,16 +55,24 @@ describe('纯文本出口的图片占位（M1）', () => {
     expect(out).toContain('[图片');
   });
 
-  it('路径里带 `]` 的畸形标记**靠生成侧杜绝**（剥除侧不猜边界）', () => {
-    // 剥除侧用非贪婪（保住正文与成功图片），所以"路径含 ]"这种畸形标记无法从纯文本可靠识别；
-    // 防线放在**生成侧**：转成标记时就把路径里的 `]`、`|` 去掉，标记体永远不含定界符。
-    // ★ 2026-12-06（CodeRabbit 第五轮 Minor）：原测试用 `/\[MEDIA:image\|([^\]]*)\]/` 捕获，
-    //   `[^\]]*` 本身不可能捕获 `]`，导致断言恒真（假绿）。改为校验整串及两端出口精确等于 `[图片]`。
-    const md = '![图](D:\\pics\\[draft]\\a.png)';
-    const out = localMarkdownImagesToMediaMarkers(md);
-    expect(out).toBe('[MEDIA:image|D:\\pics\\[draft\\a.png]');
-    expect(markdownImagesToPlainPlaceholder(out)).toBe('[图片]');
-    expect(stripMediaImageMarkers(out)).toBe('[图片]');
+  it('含方括号与 `|` 的路径：生成端与 MEDIA_RE 无损往返还原原始路径，且清理出口不残留（CodeRabbit 第七轮 Minor）', () => {
+    // ① 单层配对方括号：原样保留，MEDIA_RE 直接解析还原真实路径
+    const pairedPath = 'D:\\pics\\[draft]\\a.png';
+    const md1 = `![图](${pairedPath})`;
+    const marker1 = localMarkdownImagesToMediaMarkers(md1);
+    expect(marker1).toBe(`[MEDIA:image|${pairedPath}]`);
+    expect(parseOutbound(marker1)).toEqual([{ type: 'media', kind: 'image', source: pairedPath }]);
+    expect(markdownImagesToPlainPlaceholder(marker1)).toBe('[图片]');
+    expect(stripMediaImageMarkers(`${marker1} ![成功](qqbot-media://ok)`)).toBe('[图片] ![成功](qqbot-media://ok)');
+
+    // ② 未配对 `]` 与 `|` 与 `%20`：通过 enc: 无损编码，MEDIA_RE 还原为原始路径，清理出口仍精确折为 [图片]
+    const trickyPath = 'D:\\pics\\bad]name|1%20.png';
+    const md2 = `![图](${trickyPath})`;
+    for (const marker of [localMarkdownImagesToMediaMarkers(md2), stripMarkdownImagesForPlainText(md2)]) {
+      expect(parseOutbound(marker)).toEqual([{ type: 'media', kind: 'image', source: trickyPath }]);
+      expect(markdownImagesToPlainPlaceholder(marker)).toBe('[图片]');
+      expect(stripMediaImageMarkers(marker)).toBe('[图片]');
+    }
   });
 
   it('含空格的 UNC 路径也不能漏（CodeRabbit：`[^)\\s]+` 匹配不到）', () => {
@@ -141,19 +150,32 @@ describe('md 出口的残余标记剥离（M1b）', () => {
     );
   });
 
-  it('alt 正则与目标正则防 ReDoS：大量反斜杠与未闭合空格均线性时间返回（CodeRabbit 第五/六轮 Major）', () => {
+  it('alt 正则与目标正则防 ReDoS：大量反斜杠与未闭合空格/换行均线性时间返回（CodeRabbit 第五/六/七轮 Major）', () => {
     const evilAlt = '![' + '\\'.repeat(64) + '未闭合正文';
     const evilParen = '![图](' + '(a)'.repeat(64) + '未闭合路径';
     const evilSpaces = '![图](' + ' '.repeat(2048);
+    const evilNewlines = '![图](' + '\n'.repeat(2048);
     const evilSpacesWord = '![图](' + ' '.repeat(1024) + 'a' + ' '.repeat(1024);
     const t0 = Date.now();
-    for (const s of [evilAlt, evilParen, evilSpaces, evilSpacesWord]) {
+    for (const s of [evilAlt, evilParen, evilSpaces, evilNewlines, evilSpacesWord]) {
       expect(localMarkdownImagesToMediaMarkers(s)).toBe(s);
       expect(stripMarkdownImagesForPlainText(s)).toBe(s.trim());
       expect(markdownImagesToPlainPlaceholder(s)).toBe(s);
       expect(stripMediaImageMarkers(s)).toBe(s);
     }
     expect(Date.now() - t0).toBeLessThan(200);
+  });
+
+  it('兼容 `(` 后换行及路径内 U+00A0 不间断空格，防止本地路径绕过扫描与清理（CodeRabbit 第七轮 Major）', () => {
+    const withNewline = '看图 ![图](\n  D:/Users/Alice/a.png) 谢谢';
+    expect(localMarkdownImagesToMediaMarkers(withNewline)).toBe('看图 [MEDIA:image|D:/Users/Alice/a.png] 谢谢');
+    expect(markdownImagesToPlainPlaceholder(withNewline)).toBe('看图 [图片：图] 谢谢');
+    expect(stripMediaImageMarkers(withNewline)).toBe('看图 [图片：图] 谢谢');
+
+    const withNbsp = '看图 ![图](D:/Users/Alice/my\u00a0photo.png) 谢谢';
+    expect(localMarkdownImagesToMediaMarkers(withNbsp)).toBe('看图 [MEDIA:image|D:/Users/Alice/my\u00a0photo.png] 谢谢');
+    expect(markdownImagesToPlainPlaceholder(withNbsp)).toBe('看图 [图片：图] 谢谢');
+    expect(stripMediaImageMarkers(withNbsp)).toBe('看图 [图片：图] 谢谢');
   });
 
   it('尖括号目标 + 尾部标题组合正确识别，外链与成功图不被误剥（CodeRabbit 第六轮 Minor）', () => {

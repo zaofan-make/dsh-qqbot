@@ -6,9 +6,7 @@ import { exportLinksForMessage, extractUrls } from '../features/msg-history.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { markTurnActive, healStuckTurn } from '../session/turn-activity.js';
-/** 入站序号（2026-12-06）：保证 lastSenderId 只被更晚到达的消息覆盖 */
-let inboundSeq = 0;
+import { markTurnActive, healStuckTurn, enqueueTurnSender } from '../session/turn-activity.js';
 import { skipSilentAppend } from '../session/surface-guard.js';
 import { c2cNameOf } from '../features/c2c-name.js';
 import { clearGroupHistory } from '../features/history-store.js';
@@ -462,11 +460,6 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
     }
     logger.debug(`Processing: scope=${scope} peerId=${peerId} body="${agentBody.slice(0, 200)}"`);
     // ── 获取或创建会话 ──
-    // ★ 2026-12-06（CodeRabbit Major · 安全）：入站序号在**函数入口同步分配**，
-    //   用来保证"后到的消息赢"。同一会话的两次入站是并发的：旧消息可能在 await 里卡很久
-    //   （低分拦截要等价值评分 / whenIdle()），醒来后不该把 lastSenderId 改回旧的 ——
-    //   否则成员那一回合会读到主人的身份、通过主人权限检查。
-    const mySeq = ++inboundSeq;
     let record;
     try {
         record = await manager.getOrCreate(scope, peerId, msg.senderId, replyTarget);
@@ -475,16 +468,6 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
         logger.error(`ERROR creating session: ${err instanceof Error ? err.message : String(err)}`);
         return;
     }
-    // ★ 「本次发言者」在这里**一次性写**（拿到 record 之后同步执行，不夹在任何后续 await 之后）。
-    //   原来散在 5 个分支里各写一遍，谁后醒谁覆盖 —— 那正是"成员拿到主人权限"的来源。
-    try {
-        const rec2 = record;
-        if (mySeq > Number(rec2.lastInboundSeq ?? 0)) {
-            rec2.lastInboundSeq = mySeq;
-            rec2.lastSenderId = String(msg.senderId ?? '');
-        }
-    }
-    catch { /* ignore */ }
     // ── 工具自愈：setup 竞态漏装时补注册通道工具(幂等,几乎零开销) ──
     try {
         await manager.ensureChannelTools(record);
@@ -1149,8 +1132,6 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
         // ★ 2026-12-06（fork 移植）：置位统一走 markTurnActive —— 它会同时记下 turnActiveAt，
         //   否则 turn/end 一丢这个标记就永远为真、该会话彻底哑掉（只能重启救）。
         markTurnActive(record, Date.now(), { refresh: !wasTurnActiveNothink });
-        // ★ 2026-12-06（CodeRabbit 第六轮 Major · 安全）：仅在真正新开回合时绑定 `turnSenderId`，
-        //   运行中回合收到插话绝不改写（防止主人插话给非主人回合提权）。
         if (!wasTurnActiveNothink)
             record.turnSenderId = String(msg.senderId ?? '');
         // ★ issue #90：回合进行中 → inject 插进当前回合，不 followup。
@@ -1158,9 +1139,16 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
         //   （next-step 才是全取）⇒ 同回合堆多条会被静默挤掉。inject 走的正是 next-step。
         //   语义对齐本仓库既有正确写法：src/features/qq-user-questions.ts 的「忙 → inject」那一档。
         if (wasTurnActiveNothink && typeof record.agent.inject === 'function') {
+            // 主人亲自插话进当前回合时允许中途提权（主人在场授意）；非主人插话不改回合归属。
+            if (segOwnerOpenid)
+                record.turnSenderId = segOwnerOpenid;
             record.agent.inject(message);
             logger.debug(`→ inject sent(回合中, nothink 兜底): key=${scope}:${peerId}`);
             return;
+        }
+        // 忙态且无 inject（走 followup 排队进入下一回合）：登记排队发起者，待当前回合 turn/end 移交
+        if (wasTurnActiveNothink && record.turnActive === true) {
+            enqueueTurnSender(record, String(msg.senderId ?? ''));
         }
         // 唤醒 = 这一段结束：先定格快照（含本条）再清空（主人定：唤醒即清空）
         let segNothink;
@@ -1193,8 +1181,6 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
     // 置回合活跃(消息聚合, 2026-09-07): followup 发出即算回合开始, debounce 见忙攒消息; turn/end 由 outbound 复位
     // ★ 2026-12-06（fork 移植）：走 markTurnActive，顺带记 turnActiveAt（超时自愈的依据）。
     markTurnActive(record, Date.now(), { refresh: !wasTurnActive });
-    // ★ 2026-12-06（CodeRabbit 第六轮 Major · 安全）：权限绑定到发起当前回合的用户。
-    //   仅新开回合时写入；若当前已有回合在跑（wasTurnActive=true），绝不覆写运行中回合的 turnSenderId。
     if (!wasTurnActive)
         record.turnSenderId = String(msg.senderId ?? '');
     // ★ 2026-11-05：标记**本回合由 QQ 入站触发**（配合设置项 `webTurnSilent`：
@@ -1229,6 +1215,10 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
     //      buildAggregateBlocks 是 await，期间完全可能收到 turn/end 把 record.turnActive 置回 false；
     //      若那时仍走 inject，消息会躺在 next-step 里等下一次外部唤醒（等于漏回）。
     if (wasTurnActive && record.turnActive === true && typeof record.agent.inject === 'function') {
+        // ★ 主人定：主人在场亲自插话进当前回合（inject）允许中途提权，便于多步回合中授权；
+        //   非主人插话及不进当前回合的静默旁观/低分拦截绝不改写 turnSenderId。
+        if (segOwnerOpenid)
+            record.turnSenderId = segOwnerOpenid;
         record.agent.inject(message);
         logger.debug(`→ inject sent(回合中): key=${scope}:${peerId}`);
         // 插话分支提前 return，别漏掉群历史缓存清理：否则这批内容下次还会被当 [历史] 再打包一遍。
@@ -1237,11 +1227,17 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
         }
         return;
     }
-    // 若进来时已有回合在跑（wasTurnActive=true），但在 await buildAggregateBlocks 期间旧回合结束了，
-    // 此处未走 inject 而将开启新回合：重新标记回合活跃并把本条绑定为新回合发起者。
-    if (wasTurnActive && record.turnActive !== true) {
-        markTurnActive(record, Date.now(), { refresh: true });
-        record.turnSenderId = String(msg.senderId ?? '');
+    // 若进来时已有回合在跑（wasTurnActive=true）：
+    //   · 若在 await buildAggregateBlocks 期间旧回合结束了（record.turnActive !== true），本条将开启新回合 → 绑定本条为新回合发起者；
+    //   · 若旧回合仍在跑且宿主无 inject 只能走 followup 排队 → 入队 queuedTurnSenders，待旧回合 turn/end 移交，不提前污染旧回合也不丢主人身份。
+    if (wasTurnActive) {
+        if (record.turnActive !== true) {
+            markTurnActive(record, Date.now(), { refresh: true });
+            record.turnSenderId = String(msg.senderId ?? '');
+        }
+        else {
+            enqueueTurnSender(record, String(msg.senderId ?? ''));
+        }
     }
     // 唤醒 = 这一段结束：先定格快照（含本条）再清空（主人定：唤醒即清空）
     let segMain;

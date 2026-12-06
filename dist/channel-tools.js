@@ -210,10 +210,10 @@ setMaterialTargetFactory(() => {
  *   · `env.user.isOwner` 恒 `false`。
  * 抽成一个函数，避免同一语义在同一文件里被实现四遍（那种只要改一处就等于没改）。
  *
- * ⚠️⚠️ 扩展工具权限只能按**发起当前回合的人**（`record.turnSenderId`）判定，**绝不能**传
- *   `record.senderId`（建会话的人）或 `record.lastSenderId`（最近插话的人）——
- *   否则非主人回合运行期间主人插话会让运行中的非主人回合获得主人权限（CodeRabbit 第六轮 Major）。
- *   拿不到 `turnSenderId` 时一律按 false 处理（fail-closed）。
+ * ⚠️⚠️ 扩展工具的身份与权限统一绑定 `record.turnSenderId`（当前回合归属者），**绝不能**传
+ *   `record.senderId`（建会话者，复用时永不更新）—— 否则不仅 `isOwner` 会错，连
+ *   `env.owners.includes(env.user.openid)` 这种按契约推荐的写法也会误判成主人。
+ *   拿不到 `turnSenderId` 时一律按 undefined / false 处理（fail-closed）。
  */
 function ownerWhitelistOf(mgr) {
     const raw = mgr
@@ -3585,20 +3585,21 @@ export async function apply(ctx, opts) {
                             const mgr = (sess?.ch.manager ?? mgrByRoot ?? qqCh?.manager ?? bridgeCh?.manager);
                             const recAny = sess?.rec;
                             const ga = mgr?.groupAdmin;
-                            // ★ 2026-12-06（审计 1.7④ + CodeRabbit 第六轮 Major · 安全）：
-                            //   权限绑定到**发起当前回合的用户**（`record.turnSenderId`），而非建会话者 `senderId`
-                            //   或最近插话者 `lastSenderId` —— 否则非主人回合运行期间主人插话会让运行中回合提权。
-                            //   缺失时 fail-closed 返回 false 并留痕，便于扩展作者区分"非主人"与"回合身份缺失"。
+                            // ★ 2026-12-06（审计 1.7④ + DSH P1 + 主人定）：
+                            //   身份（user.openid / senderOpenid / openid / actorOpenid）与权限（isOwner / user.isOwner）
+                            //   统一绑定 `record.turnSenderId`（当前回合归属者：新开回合的发起人，或回合中主人亲自 inject 授意），
+                            //   绝不再拿建会话者 `senderId` 兜底，避免 `env.owners.includes(env.user.openid)` 与 `env.user.isOwner` 互相打架。
+                            //   缺失时 fail-closed（openid=undefined, isOwner=false）并留痕。
+                            const turnActorOpenid = recAny?.turnSenderId ? String(recAny.turnSenderId) : undefined;
                             const turnIsOwner = (() => {
-                                const who = String(recAny?.turnSenderId ?? '');
-                                if (!who) {
+                                if (!turnActorOpenid) {
                                     try {
-                                        diagWrite('qqbot-extglob', '[isOwner] record.turnSenderId 缺失，按 false 处理（判不了回合发起人）');
+                                        diagWrite('qqbot-extglob', '[isOwner] record.turnSenderId 缺失，按 false 处理（非 QQ 回合或无发言人）');
                                     }
                                     catch { /* ignore */ }
                                     return false;
                                 }
-                                return ownerWhitelistOf(mgr).includes(who);
+                                return ownerWhitelistOf(mgr).includes(turnActorOpenid);
                             })();
                             const caps = makeExtCaps({
                                 dataRoot: extRoot,
@@ -3612,9 +3613,9 @@ export async function apply(ctx, opts) {
                                 // 2026-10-25：扩展可能从 env.config.appId/appSecret 自取凭证换 token
                                 config: { appId: mgr?.config?.appId, appSecret: mgr?.config?.appSecret },
                                 isOwner: turnIsOwner,
-                                senderOpenid: recAny?.senderId,
-                                userOpenid: recAny?.senderId,
-                                openid: recAny?.senderId,
+                                senderOpenid: turnActorOpenid,
+                                userOpenid: turnActorOpenid,
+                                openid: turnActorOpenid,
                                 // sender 合并而非覆盖：保留原字段（别的扩展可能读 name/card 等）
                                 // 额外带上 openid —— 部分扩展按 `ctx.sender.openid` 找发送者
                                 // ⚠️ 2026-11-14 更正：**曾经以为**这里的 `{...sess.ch.sender}` 会丢原型方法（因为
@@ -3626,7 +3627,7 @@ export async function apply(ctx, opts) {
                                 sender: (() => {
                                     const raw = sess?.ch.sender;
                                     if (!raw)
-                                        return { openid: recAny?.senderId };
+                                        return { openid: turnActorOpenid };
                                     let proto = null;
                                     try {
                                         proto = Object.getPrototypeOf(raw);
@@ -3634,14 +3635,14 @@ export async function apply(ctx, opts) {
                                     catch {
                                         proto = null;
                                     }
-                                    return Object.assign(Object.create(proto), raw, { openid: recAny?.senderId });
+                                    return Object.assign(Object.create(proto), raw, { openid: turnActorOpenid });
                                 })(),
                                 // ★ 2026-10-25：补齐 docs/extension-contract.md §2 承诺的命名空间
                                 //   文档写的是 `env.user.openid/name/isOwner` 与 `env.peer.scope/peerId`，
                                 //   但实现一直没给 —— 文档声明「本文写的就是当前真实实现」，
                                 //   于是照文档写的扩展拿到 undefined（proactive-companion 就栽在这）。
                                 user: {
-                                    openid: recAny?.senderId,
+                                    openid: turnActorOpenid,
                                     name: ((sess?.ch.sender && typeof sess.ch.sender === 'object')
                                         ? sess.ch.sender.name
                                         : undefined),
@@ -3655,7 +3656,7 @@ export async function apply(ctx, opts) {
                                 agent: recAny?.agent,
                                 scope: recAny?.scope,
                                 peerId: recAny?.peerId,
-                                actorOpenid: recAny?.senderId,
+                                actorOpenid: turnActorOpenid,
                                 apiCall: typeof ga?.apiCall === 'function'
                                     ? ((mm, p, b) => ga.apiCall(mm, p, b))
                                     : undefined,

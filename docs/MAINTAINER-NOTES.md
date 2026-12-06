@@ -5600,9 +5600,9 @@ if (byFile.size === 0) byFile.set(storePath, {});
    - **纯文本出口**（`sendText` / `msgType: 0` / `toPlainText` 前）：统一走 `markdownImagesToPlainPlaceholder()`（把所有 markdown 图与 `[MEDIA:image|…]` 折成 `[图片]` 或 `[图片：说明]`；若 `alt` 本身匹配常见本地路径形态如盘符/UNC/`file://`/常见 POSIX 绝对路径，也会一并剥离为 `[图片]`，仅普通说明文字保留，防止 `![C:\Users\Alice\a.png](https://...)` 借 alt 泄密）。**禁止用 `stripMarkdownImagesForPlainText()`** —— 后者面向 `sendRichOutbound`，会把本地路径吐成 `[MEDIA:image|D:\…]`，直接送到 `sendText` 等于换个壳继续泄露绝对路径；
    - **Markdown 出口**（`sendMarkdown` / `msgType: 2`）：统一走 `stripMediaImageMarkers()`（剥残余 `[MEDIA:image|…]` 与本地路径图，**保留**上传成功的 `qqbot-media://` 与 `http(s)` 外链图）。
 3. **正则铁律（防止修隐私引出主线程 ReDoS）**：
-   - 带 `*`/`+` 的多分支交替，**所有分支的首字符必须严格互斥**，且目标片段首尾**不得与外围 `[ \t]*` 重叠匹配空白**（否则未闭合的 `![图](` + 2048 空格会触发超线性回溯阻塞事件循环 5 秒+）。正解：目标首尾强制非空白（`MD_NONSPACE_NO_QUOTE` 排除 `\s`），内部空格仅出现在非空白之间 `(?:[ \t]+...)`；
-   - 图片路径正则要支持**一层配对圆括号**（`\([^()"\n]*\)`）与尖括号 `<…>`，且可选尾部标题 `MD_OPT_TITLE` 必须放在两个分支之外（支持 `<D:/a.png> "标题"`、`<https://...> "标题"`）；
-   - **生产侧与清理侧共用同一条 `IMG_RE` 常量**，禁止四处手抄导致漂移。
+   - 带 `*`/`+` 的多分支交替，**所有分支的首字符必须严格互斥**，且目标片段首尾**不得与外围 `\s*` / `[ \t]*` 重叠匹配空白**（否则未闭合的 `![图](` + 2048 空格会触发超线性回溯阻塞事件循环 5 秒+）。正解：`![alt](` 后保留 `\s*` 兼容换行，目标首尾强制非空白（排除 `\s`），内部空格用 `[ \t\u00a0]+` 兼顾空格与不间断空格 `U+00A0`；
+   - 图片路径正则要支持**一层配对圆括号**（`\([^()"\n]*\)`）与尖括号 `<…>`，且可选尾部标题必须放在两个分支之外（支持 `<D:/a.png> "标题"`、`<https://...> "标题"`）；
+   - **生产侧与清理侧共用同一条字面量 `IMG_RE`**，禁止四处手抄漂移；本地图转 `[MEDIA:image|…]` 统一走 `encodeMediaMarkerSource()` / `decodeMediaMarkerSource()`（单层配对方括号原样保留、未配对方括号或 `|` 走 `enc:` 无损往返，绝不粗暴删除 `]` 破坏真实路径）。
 
 ### 40.2 回合卡死自愈：以「进展」为准，不以「尝试」为准
 
@@ -5621,19 +5621,20 @@ if (byFile.size === 0) byFile.set(storePath, {});
 |---|---|---|
 | `'committed'` | 正常提交，已换新 `childId` 并复位 `turnActive` | 写偏好到新 `record.sessionId` |
 | `'degraded'` | `sessions` 服务缺失或 `fork()` 抛错，旧活跃记录已清理，且经 `sessionEpoch` 确认 `await dispose()` 期间未被并发换代 | 写偏好到 `forkResult.sessionId`，避免口头回复「已切换」但下次恢复仍用旧模型 |
-| `'superseded'` | `await agents.create()` 或 `await dispose()` 期间已被并发重试/重建的新会话取代 | 释放自己多建的 `created` agent，**绝不写偏好**；`startNewSession` 将 `'superseded'` 透传给命令层，避免假报切换成功 |
+| `'superseded'` | `await agents.create()` 或 `await dispose()` 期间已被并发重试/重建的新会话取代 | 释放自己多建的 `created` agent，**绝不写偏好也不提前落盘 `presetId`**；`startNewSession` 透传 `'superseded'`、`setModelOverride` 返回 `{ ...route, superseded: true }` 给命令与卡片层如实回执 |
 
-> **铁律**：跨 `await`（无论是 `agents.create` 还是降级路径的 `handle.dispose`）写回共享会话或偏好前，必须校验身份与 `sessionEpoch` 代次，且校验必须排在 `modelResolver.setSessionId()` / `setOverride()` **之前**。
+> **铁律**：跨 `await`（无论是 `agents.create` 还是降级路径的 `handle.dispose`）写回共享会话或偏好（含 `model` 与 `preset`）前，必须校验身份与 `sessionEpoch` 代次，且持久化必须在校验通过后才写。
 
-### 40.4 群会话身份与权限：绑定「发起当前回合的人」，既非建会话者也非最近插话者
+### 40.4 群会话身份与权限：统一绑定 `record.turnSenderId`（主人中途插话可授权）
 
 1. **唯一真源（注意收口范围）**：主人白名单在 schema 中的唯一真源是 `config.groupAdmin.owners`（顶层 `config.owners` 不存在）。`ownerWhitelistOf()` 收口了 `src/channel-tools.ts` 内的读取；`src/gateway/bootstrap.ts` 等处仍有直接读取 `config.groupAdmin.owners`，全仓排查白名单读取点应搜索 `groupAdmin?.owners` / `groupAdmin.owners`。
-2. **权限必须绑定 `record.turnSenderId`（发起当前回合的用户）**：
-   - 不能用 `record.senderId`（建会话者，复用时永不更新）；
-   - **也不能用 `record.lastSenderId`**（最近一条入站发言者）：非主人 A 的回合运行期间，若主人 B 在群里插话（`inject`）或发一条静默消息，`lastSenderId` 会立刻变成 B ⇒ 运行中的 A 回合调扩展工具 / `restart()` 会拿到 `isOwner=true`（提权）。
-   - 正解：仅在真正开启新回合（`followup`）时绑定 `record.turnSenderId`；回合进行中的插话与静默入站绝不改写；后台/提问卡片唤醒置 `undefined`；回合结束（`clearTurnActive`）/ 换代 / 自愈时一律清 `undefined`，缺失即 **fail-closed 返回 `false`** 并落盘诊断日志。
-   - 入站扩展的 `ctx.isOwner` 读取的是触发该条消息的发送者（`ext-inbound-context.ts`），不受此路径影响。
-3. **最近发言人与能力包留痕**：`record.lastSenderId` 仍保留入口单调 `inboundSeq` 防旧消息覆盖（用于观测/日志）；`makeExtCaps` 的 `ownerFlag()` 优先采信调用方算好的 `deps.user?.isOwner` / `deps.isOwner`；`restart` 等高敏能力的拒绝分支必须记 `noteDeliver(..., false, err)`。
+2. **身份（6 处 `openid`）与权限（`isOwner` / `user.isOwner`）必须同源绑定 `record.turnSenderId`**：
+   - 严禁拿 `record.senderId`（建会话者，复用永不更新）做权限或给 `env.user.openid` 兜底，否则 `env.owners.includes(env.user.openid)` 会与 `env.user.isOwner` 互相打架；
+   - **产品口径（主人拍板）**：新开回合（`followup`）绑定发起人；回合进行中**主人亲自插话进当前回合（`inject`）**允许升级 `record.turnSenderId`（支持多步回合中主人在场随时授意/切权限）；非主人插话及不进当前回合的静默旁观/低分拦截绝不改写；
+   - **忙态排队不丢身份**：旧宿主无 `inject` 走 `followup` 排队时，发起人入队 `queuedTurnSenders`，当前回合 `clearTurnActive` 按 FIFO 移交给下一回合（不提前污染旧回合）；`resetTurnState`（换代/自愈）彻底清空队列；
+   - **后台/系统唤醒**：`group-hub`、`qq-user-questions`、`injectToPeer`、`appendWake` 均显式清 `turnSenderId = undefined`（忙态入队空串），缺失即 **fail-closed 返回 `false`** 并落盘诊断日志；
+   - **独立路径不受影响**：入站扩展 `ctx.isOwner` 读触发消息的发送者；卡片按钮回调由 `bootstrap.ts` 现场按 `actor.openid`（点击者）构造 `makeExtCaps`，均独立判权。
+3. **能力包留痕**：`makeExtCaps` 的 `ownerFlag()` 优先采信调用方算好的 `deps.user?.isOwner` / `deps.isOwner`；`restart` 等高敏能力的拒绝分支必须记 `noteDeliver(..., false, err)`。
 
 ### 40.5 轮询、去重与单测防假绿的四条通用防线
 

@@ -213,7 +213,8 @@ describe('SessionManager fork 三态与回合复位', () => {
 
       // 放行迟到的第一次 fork
       releaseFirst();
-      await p1;
+      const staleApplied = await p1;
+      expect(staleApplied.superseded).toBe(true);
 
       // 胜出会话不被顶掉，偏好仍是 secondRoute
       expect(record.sessionId).toBe(winnerSid);
@@ -319,6 +320,40 @@ describe('SessionManager fork 三态与回合复位', () => {
       releaseFirst();
       const slowRes = await pSlow;
       expect(slowRes).toBe('superseded');
+    } finally {
+      await manager.disposeAll();
+    }
+  });
+
+  it('startNewSession 并发人格切换被淘汰时不覆盖胜出者的持久化 preset（CodeRabbit 第七轮 Minor）', async () => {
+    let releaseSecond!: () => void;
+    const secondGate = new Promise<void>((r) => { releaseSecond = r; });
+    let callIdx = 0;
+
+    const { manager } = createHarness({
+      sessionsService: { fork: () => ({ events: [] }) },
+      createAgent: async ({ sessionId }) => {
+        if (++callIdx === 2) await secondGate;
+        return { agent: makeAgent(sessionId), dispose: vi.fn(async () => {}) };
+      },
+    });
+    const key = 'qqbot:app-test:group:g1';
+    seedActiveSession(manager, key, 'old-sid-8');
+
+    try {
+      // A（code）与 B（writer）并发发起；A 立刻提交，B 挂起后被淘汰
+      const pA = manager.startNewSession('group', 'g1', false, 'code');
+      const pB = manager.startNewSession('group', 'g1', false, 'writer');
+      expect(await pA).toBe('forked');
+
+      releaseSecond();
+      expect(await pB).toBe('superseded');
+
+      // 持久化 preset 必须是胜出者 code，绝不能被淘汰者 writer 污染
+      const resolver = (manager as unknown as {
+        modelResolver: { getSessionPreset: (k: string) => string | undefined };
+      }).modelResolver;
+      expect(resolver.getSessionPreset(key)).toBe('code');
     } finally {
       await manager.disposeAll();
     }

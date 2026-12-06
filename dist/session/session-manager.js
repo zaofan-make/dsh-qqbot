@@ -14,7 +14,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { deriveSessionIdFromKey } from '../shared/utils.js';
-import { resetTurnState } from './turn-activity.js';
+import { resetTurnState, enqueueTurnSender } from './turn-activity.js';
 import { rootOf } from '../shared/root-ctx.js';
 import { absCwdOf } from '../util/abs-path.js';
 import { describeExtCommandReload, describeExtInboundReload, describeExtOutboundReload, reloadExtCommands, reloadExtInbound, reloadExtOutbound } from '../features/ext-reload.js';
@@ -336,6 +336,10 @@ export class SessionManager {
             this.modelResolver.setOverride(key, forkResult.sessionId, route);
             this.logger.info(`model pref saved (degraded fork): key=${key} sid=${forkResult.sessionId} → ${route.provider}/${route.model}`);
         }
+        else {
+            // 'superseded'：明确通知调用方本次切换已被更新操作取代，未生效
+            return { ...route, superseded: true };
+        }
         return route;
     }
     /**
@@ -374,26 +378,28 @@ export class SessionManager {
                 return 'failed';
             }
         }
-        // preset 覆盖: 显式给出则落盘(重启后恢复同 preset)
-        if (presetId) {
-            try {
-                this.modelResolver.setSessionPreset(key, presetId);
-            }
-            catch { /* ignore */ }
-        }
         // ⚠️ 2026-09-14 修（主人报「一用 /bot-new，所有会话的模型都变成某个 web 会话的了」）：
         //   原来这里取 `getEffectiveRoute` —— 它只看「插件 override / 配置默认链」，
         //   **不读会话实际在用的模型**。会话的模型若是在宿主侧设的（web 上选的，落在 agent.options），
         //   override 里什么都没有 → fork 时掉进 `resolveDefault()`，
         //   而 resolveDefault 读的是宿主**当前默认选择**(agentDefaultModel.currentSelection()) ——
         //   表现就是"所有会话都换成了某一个会话的模型"。改成优先读实际生效模型(getEffectiveModel)。
+        // ★ 2026-12-06（CodeRabbit 第七轮 Minor）：显式 `presetId` 不再在 fork 前提前落盘，
+        //   改为作为参数传给 forkCurrentSession，仅在身份/代次校验通过（committed / degraded）后持久化，
+        //   避免被并发淘汰的操作留下脏人格偏好覆盖胜出者。
         const route = this.getEffectiveModel(scope, peerId)
             ?? this.modelResolver.getEffectiveRoute(key, record.sessionId);
-        const forkResult = await this.forkCurrentSession(key, record, route, inherit);
+        const forkResult = await this.forkCurrentSession(key, record, route, inherit, presetId);
         // 顺手记进 override（绑到 fork 后的新 sessionId）—— 不然下次 fork / 重启还会掉回默认
-        // ★ 同上：区分三态 —— 'superseded'（并发被取代）直接透传给命令层，避免向用户假报切换成功
+        // ★ 同上：区分三态 —— 'superseded'（并发被取代）直接透传给命令层，不落盘 preset/route，避免向用户假报切换成功
         if (forkResult.status === 'superseded')
             return 'superseded';
+        if (presetId) {
+            try {
+                this.modelResolver.setSessionPreset(key, presetId);
+            }
+            catch { /* ignore */ }
+        }
         if (route) {
             if (forkResult.status === 'committed') {
                 try {
@@ -535,7 +541,7 @@ export class SessionManager {
         }
     }
     /** fork 当前会话 → 新 childId; inherit=true 用旧历史做 seed(切模型), false 全新空档; 失败降级 dispose */
-    async forkCurrentSession(key, record, route, inherit) {
+    async forkCurrentSession(key, record, route, inherit, presetOverride) {
         const myEpoch = this.bumpEpoch(key);
         const degradeTargetSid = this.currentSessionId(key);
         const sessionsService = this.getSessionsService();
@@ -573,7 +579,7 @@ export class SessionManager {
         //   —— 如果直接写回，迟到的那次会把成功的那次顶掉（它建的会话成为当前、用户看到的那次被归档）。
         const forkStartSessionId = String(record.sessionId ?? '');
         const childId = SessionId(randomUUID());
-        const composed = await this.composePreset(this.effectivePreset(key));
+        const composed = await this.composePreset(presetOverride ?? this.effectivePreset(key));
         const created = await this.agents.create({
             sessionId: childId,
             ...(seed ? { seed } : {}),
@@ -2931,6 +2937,11 @@ export class SessionManager {
                 content: [{ type: 'text', text }],
                 source: (sourceKind && sourceKind !== 'user' ? { kind: sourceKind } : { kind: 'user' }),
             });
+            // 定时/跨会话注入不赋予主人身份：空闲直接置 undefined，忙态入队空串给下一回合（fail-closed）
+            if (record.turnActive === true)
+                enqueueTurnSender(record, '');
+            else
+                record.turnSenderId = undefined;
             record.agent.followup(message);
             record.lastActivity = Date.now();
             // ★★ 2026-11-05（主人要求：扩展契约也要能打 QQ 标记）：

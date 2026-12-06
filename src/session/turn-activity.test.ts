@@ -16,7 +16,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   TURN_STALE_MS, markTurnActive, noteTurnProgress, clearTurnActive, resetTurnState,
-  isTurnStale, healStuckTurn,
+  isTurnStale, healStuckTurn, enqueueTurnSender,
 } from './turn-activity.js';
 import type { SessionRecord } from './types.js';
 
@@ -129,5 +129,30 @@ describe('turn-activity（fork 移植 + 复核收口）', () => {
       expect(TURN_STALE_MS).toBe(20 * 60_000);
     }
     expect(TURN_STALE_MS).toBeGreaterThanOrEqual(60_000);
+  });
+
+  it('⑦ 忙时排队发起者按 FIFO 移交给下一回合，resetTurnState 彻底清空队列', () => {
+    const r = makeRec();
+    markTurnActive(r, 1000);
+    r.turnSenderId = 'member-A';
+    enqueueTurnSender(r, 'owner-B');
+    enqueueTurnSender(r, ''); // 系统/后台唤醒（空串 → fail-closed undefined）
+
+    expect(r.turnSenderId).toBe('member-A');
+
+    clearTurnActive(r);
+    expect(r.turnActive).toBe(false);
+    expect(r.turnSenderId).toBe('owner-B');
+
+    clearTurnActive(r);
+    expect(r.turnSenderId).toBeUndefined();
+    expect(r.queuedTurnSenders).toBeUndefined();
+
+    markTurnActive(r, 2000);
+    r.turnSenderId = 'owner-B';
+    enqueueTurnSender(r, 'owner-C');
+    resetTurnState(r, { keepOrigin: true });
+    expect(r.turnSenderId).toBeUndefined();
+    expect(r.queuedTurnSenders).toBeUndefined();
   });
 });

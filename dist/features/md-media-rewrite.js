@@ -10,6 +10,7 @@
  */
 import { appendFileSync } from 'node:fs';
 import { uploadMarkdownImage, listMarkdownImages, deleteMarkdownImage } from './md-media.js';
+import { encodeMediaMarkerSource } from '../transport/rich-media.js';
 import { mdAltSafe } from '../shared/md-alt.js';
 import { dshHomePath } from '../shared/utils.js';
 function diag(msg) {
@@ -32,24 +33,15 @@ export function setMaterialTargetFactory(fn) {
     targetFactory = fn;
 }
 /**
- * 确定性 alt 正则片段（2026-12-06 · CodeRabbit 第五轮 Major · ReDoS 修复）：
- *   三个分支的首字符严格互斥（`\` / `[` / 其它非 `\` `[` `]`），杜绝 `\\.` 与普通字符重叠
- *   导致的指数级回溯（48 个反斜杠原实现阻塞 3 秒+）。
- *   允许转义字符（如 `\[1`）以及一层嵌套方括号（如 `![猫[1]]`）。
+ * 共享 markdown 图片正则（生产侧与清理侧同源，字面量写法避免动态 RegExp 警告）：
+ *   1. alt 分支首字符严格互斥（`\` / `[` / 其它非 `\` `[` `]`），杜绝反斜杠 ReDoS；
+ *   2. `(` 后使用 `\s*` 兼容换行与空白，目标片段首尾排除 `\s` 与外围空白严格零重叠（实测 4096 空格/换行 < 0.1ms）；
+ *   3. 路径内部分隔符 `[ \t\u00a0]+` 支持含空格及不间断空格 U+00A0 的文件名，`\([^()"\n]*\)` 支持一层配对圆括号；
+ *   4. 可选尾部标题位于尖括号与普通路径两个分支之外，支持 `<D:/a.png> "标题"` 等组合。
  */
-const MD_ALT_SRC = String.raw `(?:\\.|[^\\\[\]]|\[(?:\\.|[^\\\[\]])*\])*`;
-/**
- * 确定性图片路径片段（2026-12-06 · CodeRabbit 第五/六轮 Major · 线性时间 + 配对圆括号）：
- *   · 首尾严禁匹配空白（`MD_NONSPACE_NO_QUOTE` 排除 `\s`），与外围 `[ \t]*` 完全不重叠，
- *     杜绝未闭合目标（如 `![图](` + 2048 空格）触发的超线性回溯（实测 4096 空格 < 0.1ms）；
- *   · 内部通过 `(?:[ \t]+...)` 支持含空格的本地/UNC 路径，并通过 `\([^()"\n]*\)` 支持一层配对圆括号；
- *   · 可选尾部标题 `MD_OPT_TITLE` 位于尖括号与普通路径两个分支之外，支持 `<D:/a.png> "标题"` 等组合。
- */
-const MD_NONSPACE_NO_QUOTE = String.raw `(?:[^()\s"\n<>]|\([^()"\n]*\))+`;
-const MD_PLAIN_TARGET = String.raw `${MD_NONSPACE_NO_QUOTE}(?:[ \t]+${MD_NONSPACE_NO_QUOTE})*`;
-const MD_OPT_TITLE = String.raw `(?:[ \t]+"[^"\n]*")?`;
-/** 尽量吃下各种写法：尖括号、空格、反斜杠、配对圆括号、尾部标题都可选（生产侧与清理侧同源） */
-const IMG_RE = new RegExp(String.raw `!\[(${MD_ALT_SRC})\]\([ \t]*(?:<([^>\n]+)>|(${MD_PLAIN_TARGET}))${MD_OPT_TITLE}[ \t]*\)`, 'g');
+const IMG_RE = /!\[((?:\\.|[^\\\[\]]|\[(?:\\.|[^\\\[\]])*\])*)\]\(\s*(?:<([^>\n]+)>|((?:[^()\s"\n<>]|\([^()"\n]*\))+(?:[ \t\u00a0]+(?:[^()\s"\n<>]|\([^()"\n]*\))+)*))(?:[ \t]+"[^"\n]*")?[ \t]*\)/g;
+/** 剥离残余 `[MEDIA:image|…]` 标记的正则（与 rich-media.ts 的 MEDIA_RE 对齐，支持单层配对方括号） */
+const MEDIA_IMAGE_MARKER_RE = /\[MEDIA:image\|(?:[^\[\]]|\[[^\[\]]*\])*\]/g;
 const MAX_IMAGES = 100;
 /**
  * 判断 alt 文本本身是否包含本地路径形态（盘符 / UNC / file:// / 常见 POSIX 绝对路径）。
@@ -170,8 +162,8 @@ export function localMarkdownImagesToMediaMarkers(text) {
         return text;
     let out = text;
     for (const h of hits) {
-        const p = (/^file:\/\//i.test(h.src) ? fromFileUrl(h.src) : h.src).replace(/[\]|]/g, '');
-        out = out.split(h.raw).join('[MEDIA:image|' + p + ']');
+        const rawPath = /^file:\/\//i.test(h.src) ? fromFileUrl(h.src) : h.src;
+        out = out.split(h.raw).join('[MEDIA:image|' + encodeMediaMarkerSource(rawPath) + ']');
     }
     return out;
 }
@@ -193,8 +185,8 @@ export function stripMarkdownImagesForPlainText(text) {
         .replace(IMG_RE, (_m, alt, angledSrc, plainSrc) => {
         const src = String(angledSrc ?? plainSrc ?? '').trim();
         if (/^file:\/\//i.test(src) || /^[A-Za-z]:[\\/]/.test(src) || src.startsWith('\\\\')) {
-            const p = (/^file:\/\//i.test(src) ? fromFileUrl(src) : src).replace(/[\]|]/g, '');
-            return '[MEDIA:image|' + p + ']';
+            const rawPath = /^file:\/\//i.test(src) ? fromFileUrl(src) : src;
+            return '[MEDIA:image|' + encodeMediaMarkerSource(rawPath) + ']';
         }
         return formatImagePlaceholder(alt);
     })
@@ -215,10 +207,8 @@ export function markdownImagesToPlainPlaceholder(text) {
         // 复用统一线性正则：支持转义方括号、一层嵌套方括号、含空格路径、配对圆括号、尖括号与尾部标题；
         // 若 alt 自身含本地路径形态则一并折成 `[图片]`。
         .replace(IMG_RE, (_m, alt) => formatImagePlaceholder(alt))
-        // `[MEDIA:image|…]` 用**非贪婪**（到第一个 `]` 就停）。贪到行尾会把同一行后面
-        //   成功的图片和正文一起吞掉（`[MEDIA:image|D:\bad.png] ![成功](qqbot-media://ok)`）。
-        //   正常标记的路径不含 `]`（生成侧已保证），所以非贪婪是安全且无损的。
-        .replace(/\[MEDIA:image\|[^\]]*\]/g, '[图片]');
+        // `[MEDIA:image|…]` 与 rich-media.ts 的 MEDIA_RE 同口径：支持单层配对方括号，不截断也不吞后续正文与成功图片。
+        .replace(MEDIA_IMAGE_MARKER_RE, '[图片]');
 }
 /**
  * **md 出口**专用：只剥「残余的」`[MEDIA:image|路径]` 标记（2026-12-06 · 审查 M1b）。
@@ -233,8 +223,8 @@ export function markdownImagesToPlainPlaceholder(text) {
  */
 export function stripMediaImageMarkers(text) {
     return String(text ?? '')
-        // 残余 / 裸的 MEDIA 标记：非贪婪（到第一个 `]`），别吞掉同一行后面的正文和成功图片。
-        .replace(/\[MEDIA:image\|[^\]]*\]/g, '[图片]')
+        // 残余 / 裸的 MEDIA 标记：与 MEDIA_RE 同口径（支持单层配对方括号），不吞同一行后面的正文和成功图片。
+        .replace(MEDIA_IMAGE_MARKER_RE, '[图片]')
         // ★ 2026-12-06（CodeRabbit Major）：**上传失败后仍是 markdown 图**的也要折 ——
         //   判据是 src 还是本地路径（`qqbot-media://` = 上传成功、`http(s)` = 外链，都保留）。
         //   同时支持路径含空格、UNC、配对圆括号、尖括号与尾部标题，防止本地路径漏进群。

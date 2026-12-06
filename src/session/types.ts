@@ -92,36 +92,23 @@ export interface SessionRecord {
   /** 会话内最近一次真实入站(QQ 收到消息)时间戳; 定时注入/injectToPeer 不刷新 → 「适配主动」用它判最近 */
   lastInboundAt?: number;
   /**
-   * **最近一次真正说话的那个人**（2026-12-06 加，安全修复）。
+   * **当前回合的权限归属者**（2026-12-06 · 主人定 + 审查闭环）。
    *
-   * ⚠️ 别拿 `senderId` 判"当前发言人"：那个字段是**建会话时**记的，群会话被复用时
-   * `getOrCreate` 只更新 `replyTarget` / `lastActivity`，`senderId` 一直是**最初创建会话的人**
-   * （通常就是主人）。用它判 `env.isOwner` 会出现：群里普通成员触发扩展 → 读到主人的 id →
-   * 被判成主人 → 拿到主人权限。
-   *
-   * 这个字段在每次真实入站时刷新；**没有它就别判主人**（fail-closed，等价于修复前的"恒 false"）。
-   */
-  lastSenderId?: string;
-  /**
-   * **发起当前回合的那个人**（2026-12-06 · CodeRabbit 第六轮 Major · 安全修复）。
-   *
-   * 为什么不能用 `lastSenderId` 判扩展工具的主人权限：
-   *   非主人 A 发起的回合正在运行时，若主人 B 在群里插话（`inject`）或发一条静默消息，
-   *   `lastSenderId` 会立刻变成 B ⇒ 正在跑的 A 回合调用扩展工具 / `restart()` 时会拿到 `isOwner=true`（提权）。
-   *
-   * 语义：仅在**真正开启新回合**（`followup`）时绑定到发起者；回合进行中的插话与静默入站
-   * 绝不修改此字段；回合结束（`clearTurnActive`）/ 换代 / 自愈时一律清为 `undefined`（fail-closed）。
+   * 语义：
+   *   1. 绝不能用 `senderId`（建会话者，复用时永不更新）；
+   *   2. 新开回合（`followup`）时绑定到发起人；
+   *   3. 回合进行中**主人亲自插话进当前回合（`inject`）**时，允许升级为该主人（支持主人在场中途授意/切权限）；
+   *      非主人插话与不进当前回合的静默旁观/低分拦截绝不改写此字段；
+   *   4. 后台/定时/提问卡片唤醒置 `undefined`（fail-closed）；
+   *   5. 回合结束（`clearTurnActive`）时若无排队消息则清为 `undefined`，换代/自愈（`resetTurnState`）一律清空。
    */
   turnSenderId?: string;
   /**
-   * 最近一次**写入** `lastSenderId` 的入站序号（2026-12-06 加，防"旧消息覆盖新身份"）。
-   *
-   * 入站处理是并发的：主人消息 O 可能在低分拦截分支里 await 价值评分/`whenIdle()`，
-   * 期间成员消息 N 已经完成写入并唤醒 agent；之后 O 的延迟写入会把 `lastSenderId` 改回主人
-   * ⇒ N 那一回合里，成员可能通过主人权限检查。
-   * 写入时比这个序号，**只让序号更大的（更晚到达的）覆盖**。
+   * 忙时无 `inject` 能力、走 `followup` 排队等待下一回合的发起人队列（FIFO）。
+   * 当前回合 `turn/end` 时按顺序移交给下一回合，避免排队消息启动的新回合丢失主人身份，
+   * 且不会提前覆写正在运行的旧回合身份。
    */
-  lastInboundSeq?: number;
+  queuedTurnSenders?: string[];
   /** LLM 回合进行中标记: 出站事件(assistant/tool)期间=true, turn/end 复位 → debounce 见它忙就把新消息全攒着 */
   turnActive?: boolean;
   /**

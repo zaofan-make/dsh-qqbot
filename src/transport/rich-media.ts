@@ -25,6 +25,43 @@ export type MediaKind = 'image' | 'video' | 'voice' | 'file';
 const MEDIA_RE = /\[MEDIA:(image|video|voice|file)\|((?:[^\[\]]|\[[^\[\]]*\])+)\]/g;
 
 /**
+ * 判断路径里的方括号是否满足 MEDIA_RE 可直接解析的形态（最多一层、全部成对闭合）。
+ */
+function isSingleLevelBalancedBrackets(s: string): boolean {
+  let depth = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (ch === '[') {
+      depth += 1;
+      if (depth > 1) return false;
+    } else if (ch === ']') {
+      depth -= 1;
+      if (depth < 0) return false;
+    }
+  }
+  return depth === 0;
+}
+
+/**
+ * 生成 `[MEDIA:kind|<source>]` 时对路径做无损编码（2026-12-06 · CodeRabbit 第七轮 Minor）：
+ *   · 普通路径与单层配对方括号路径（如 `D:\pics\[draft]\a.png`）原样保留，与 MEDIA_RE 直接兼容；
+ *   · 含 `|` 或未配对/深嵌套方括号的路径，加 `enc:` 前缀并仅编码 `%` `[` `]` `|`，
+ *     保证不提前结束标记且 `parseOutbound()` 可 100% 跨平台无损还原原始路径。
+ */
+export function encodeMediaMarkerSource(source: string): string {
+  const s = String(source ?? '');
+  if (!s.includes('|') && isSingleLevelBalancedBrackets(s)) return s;
+  return 'enc:' + s.replace(/[%[\]|]/g, (ch) => '%' + ch.charCodeAt(0).toString(16).toUpperCase());
+}
+
+/** 还原 `encodeMediaMarkerSource` 生成的 `enc:` 编码路径；普通路径原样返回 */
+export function decodeMediaMarkerSource(raw: string): string {
+  const s = String(raw ?? '');
+  if (!s.startsWith('enc:')) return s;
+  return s.slice(4).replace(/%(?:25|5B|5D|7C)/gi, (hex) => String.fromCharCode(parseInt(hex.slice(1), 16)));
+}
+
+/**
  * 尖括号容错（issue #81）：模型偶发把方括号标记写成尖括号变体，
  * 而出站全线只认方括号 —— 整段（含本地图库路径）会按纯文本发到群里，路径泄漏、图也没发出去。
  *
@@ -97,7 +134,7 @@ export function parseOutbound(text: string): Segment[] {
       if (t.trim()) segments.push({ type: 'text', text: t });
     }
     const kind = m[1] as MediaKind;
-    const source = (m[2] ?? '').trim();
+    const source = decodeMediaMarkerSource((m[2] ?? '').trim());
     if (source) segments.push({ type: 'media', kind, source });
     last = m.index + m[0].length;
   }
