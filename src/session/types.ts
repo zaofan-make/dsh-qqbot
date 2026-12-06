@@ -102,6 +102,15 @@ export interface SessionRecord {
    * 这个字段在每次真实入站时刷新；**没有它就别判主人**（fail-closed，等价于修复前的"恒 false"）。
    */
   lastSenderId?: string;
+  /**
+   * 最近一次**写入** `lastSenderId` 的入站序号（2026-12-06 加，防"旧消息覆盖新身份"）。
+   *
+   * 入站处理是并发的：主人消息 O 可能在低分拦截分支里 await 价值评分/`whenIdle()`，
+   * 期间成员消息 N 已经完成写入并唤醒 agent；之后 O 的延迟写入会把 `lastSenderId` 改回主人
+   * ⇒ N 那一回合里，成员可能通过主人权限检查。
+   * 写入时比这个序号，**只让序号更大的（更晚到达的）覆盖**。
+   */
+  lastInboundSeq?: number;
   /** LLM 回合进行中标记: 出站事件(assistant/tool)期间=true, turn/end 复位 → debounce 见它忙就把新消息全攒着 */
   turnActive?: boolean;
   /**

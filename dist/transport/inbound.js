@@ -7,6 +7,8 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { markTurnActive, healStuckTurn } from '../session/turn-activity.js';
+/** 入站序号（2026-12-06）：保证 lastSenderId 只被更晚到达的消息覆盖 */
+let inboundSeq = 0;
 import { skipSilentAppend } from '../session/surface-guard.js';
 import { c2cNameOf } from '../features/c2c-name.js';
 import { clearGroupHistory } from '../features/history-store.js';
@@ -460,6 +462,11 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
     }
     logger.debug(`Processing: scope=${scope} peerId=${peerId} body="${agentBody.slice(0, 200)}"`);
     // ── 获取或创建会话 ──
+    // ★ 2026-12-06（CodeRabbit Major · 安全）：入站序号在**函数入口同步分配**，
+    //   用来保证"后到的消息赢"。同一会话的两次入站是并发的：旧消息可能在 await 里卡很久
+    //   （低分拦截要等价值评分 / whenIdle()），醒来后不该把 lastSenderId 改回旧的 ——
+    //   否则成员那一回合会读到主人的身份、通过主人权限检查。
+    const mySeq = ++inboundSeq;
     let record;
     try {
         record = await manager.getOrCreate(scope, peerId, msg.senderId, replyTarget);
@@ -468,6 +475,16 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
         logger.error(`ERROR creating session: ${err instanceof Error ? err.message : String(err)}`);
         return;
     }
+    // ★ 「本次发言者」在这里**一次性写**（拿到 record 之后同步执行，不夹在任何后续 await 之后）。
+    //   原来散在 5 个分支里各写一遍，谁后醒谁覆盖 —— 那正是"成员拿到主人权限"的来源。
+    try {
+        const rec2 = record;
+        if (mySeq > Number(rec2.lastInboundSeq ?? 0)) {
+            rec2.lastInboundSeq = mySeq;
+            rec2.lastSenderId = String(msg.senderId ?? '');
+        }
+    }
+    catch { /* ignore */ }
     // ── 工具自愈：setup 竞态漏装时补注册通道工具(幂等,几乎零开销) ──
     try {
         await manager.ensureChannelTools(record);
@@ -1031,7 +1048,6 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
                             logger.warn('[价值评分] 低分但会话无 append 能力 —— 仍然不唤醒(这条可能不进上下文)');
                         }
                         record.lastInboundAt = Date.now();
-                        record.lastSenderId = String(msg.senderId ?? ''); // 2026-12-06 记下本次发言者（isOwner 判主用，别用 senderId）
                         logger.debug(`[价值评分] 不唤醒 ${sc ? sc.score.toFixed(2) : `无分`}<${minScore} (gate=block, appended=${appended}): key=${scope}:${peerId} "${plain.slice(0, 30)}"`);
                         // ⚠️ 2026-09-13(主人要求"没产生回复就别消耗回复冷却"): 上游派发时戳了一枚群冷却,
                         //    既然这次**没唤醒=没回复**, 就把那枚冷却还回去 —— 否则一条低分闲聊会白让群里静默 90 秒。
@@ -1087,7 +1103,6 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
             //   它还在群历史里，下次真人消息唤醒时由 [历史] 段带入正文。
             if (skipSilentAppend(a, logger, 'nothink')) {
                 record.lastInboundAt = Date.now();
-                record.lastSenderId = String(msg.senderId ?? ''); // 2026-12-06 记下本次发言者（isOwner 判主用，别用 senderId）
                 return;
             }
             try {
@@ -1099,7 +1114,6 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
                     catch { /* 超时/异常放弃写回 */ }
                 }
                 record.lastInboundAt = Date.now();
-                record.lastSenderId = String(msg.senderId ?? ''); // 2026-12-06 记下本次发言者（isOwner 判主用，别用 senderId）
                 const _evB = sess.append('user/message', message, { surfaceOp: 'append' });
                 try {
                     noteSegmentScore(sess, _evB?.seq, inboundScore);
@@ -1121,7 +1135,6 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
         }
         // 无 append 能力 → 兜底照常 followup(保证消息不丢, 但会唤醒; 罕见路径)
         record.lastInboundAt = Date.now();
-        record.lastSenderId = String(msg.senderId ?? ''); // 2026-12-06 记下本次发言者（isOwner 判主用，别用 senderId）
         // ★ 2026-12-06（fork 移植）：判「回合在不在跑」之前先自愈 —— 上一回合的 turn/end 丢了的话，
         //   turnActive 会一直是真，这条消息就会被当成"插话"塞进一个根本不存在的回合。
         if (healStuckTurn(record)) {
@@ -1164,7 +1177,6 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
         return;
     }
     record.lastInboundAt = Date.now();
-    record.lastSenderId = String(msg.senderId ?? ''); // 2026-12-06 记下本次发言者（isOwner 判主用，别用 senderId）
     // ★ issue #90：先记下进来时回合是否已在跑（必须在下面置 true 之前）。
     // ★ 2026-12-06（fork 移植）：同样先自愈卡死标记，否则这条消息会被塞进一个早就不存在的回合。
     if (healStuckTurn(record)) {

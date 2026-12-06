@@ -3599,8 +3599,17 @@ export async function apply(ctx, opts) {
                                 // ★ 2026-12-06（审计 1.7④）：原来读的是不存在的 `config.owners` ⇒ 恒 false。
                                 //   **行为变更**：修完这里会真的按白名单判；之前依赖"恒 false"的扩展测试要跟着改。
                                 isOwner: (() => {
-                                    const wl = ownerWhitelistOf(mgr);
-                                    return !!String(recAny?.lastSenderId ?? "") && wl.includes(String(recAny?.lastSenderId));
+                                    const who = String(recAny?.lastSenderId ?? "");
+                                    // ★ 2026-12-06（CodeRabbit Minor）：身份缺失要留痕 —— 否则扩展作者分不清
+                                    //   "发言人不是主人" 和 "根本不知道发言人是谁"（外层不会抛错，异常日志也不会有）。
+                                    if (!who) {
+                                        try {
+                                            diagWrite('qqbot-extglob', '[isOwner] record.lastSenderId 缺失，按 false 处理（判不了主人）');
+                                        }
+                                        catch { /* ignore */ }
+                                        return false;
+                                    }
+                                    return ownerWhitelistOf(mgr).includes(who);
                                 })(),
                                 senderOpenid: recAny?.senderId,
                                 userOpenid: recAny?.senderId,
@@ -3637,8 +3646,17 @@ export async function apply(ctx, opts) {
                                         : undefined),
                                     // ★ 同上（审计 1.7④）：真源是 config.groupAdmin.owners，不是顶层 config.owners。
                                     isOwner: (() => {
-                                        const wl = ownerWhitelistOf(mgr);
-                                        return !!String(recAny?.lastSenderId ?? "") && wl.includes(String(recAny?.lastSenderId));
+                                        const who = String(recAny?.lastSenderId ?? "");
+                                        // ★ 2026-12-06（CodeRabbit Minor）：身份缺失要留痕 —— 否则扩展作者分不清
+                                        //   "发言人不是主人" 和 "根本不知道发言人是谁"（外层不会抛错，异常日志也不会有）。
+                                        if (!who) {
+                                            try {
+                                                diagWrite('qqbot-extglob', '[isOwner] record.lastSenderId 缺失，按 false 处理（判不了主人）');
+                                            }
+                                            catch { /* ignore */ }
+                                            return false;
+                                        }
+                                        return ownerWhitelistOf(mgr).includes(who);
                                     })(),
                                 },
                                 peer: {

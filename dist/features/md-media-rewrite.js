@@ -32,7 +32,7 @@ export function setMaterialTargetFactory(fn) {
     targetFactory = fn;
 }
 /** 尽量吃下各种写法：尖括号、空格、反斜杠、尾部标题都可选 */
-const IMG_RE = /!\[((?:[^\[\]]|\[[^\]]*\])*)\]\(\s*<?((?:[^()"\n]|\[()])+?)>?(?:\s+"[^"\n]*")?\s*\)/g;
+const IMG_RE = /!\[((?:\\.|[^\[\]]|\[[^\]]*\])*)\]\(\s*<?((?:[^()"\n]|\[()])+?)>?(?:\s+"[^"\n]*")?\s*\)/g;
 const MAX_IMAGES = 100;
 function isLocalImagePath(u) {
     if (!u)
@@ -158,7 +158,7 @@ export function localMarkdownImagesToMediaMarkers(text) {
 export function stripMarkdownImagesForPlainText(text) {
     return String(text ?? '')
         // ![alt](src) —— alt 里可能有换行/尺寸注释，src 里不含右括号（QQ 引用串是 base64-ish）
-        .replace(/!\[((?:[^\[\]]|\[[^\]]*\])*)\]\(([^)\s]+)\)/g, (_m, alt, src) => {
+        .replace(/!\[((?:\\.|[^\[\]]|\[[^\]]*\])*)\]\(([^)\s]+)\)/g, (_m, alt, src) => {
         if (/^file:\/\//i.test(src) || /^[A-Za-z]:[\\/]/.test(src) || src.startsWith('\\\\')) {
             const p = (/^file:\/\//i.test(src) ? fromFileUrl(src) : src).replace(/[\]|]/g, '');
             return '[MEDIA:image|' + p + ']';
@@ -180,11 +180,18 @@ export function stripMarkdownImagesForPlainText(text) {
  */
 export function markdownImagesToPlainPlaceholder(text) {
     return String(text ?? '')
-        .replace(/!\[((?:[^\[\]]|\[[^\]]*\])*)\]\(([^)\s]+)\)/g, (_m, alt) => {
+        // alt 允许**转义方括号**（`\[1`）和**一层嵌套**（`[1]`）：
+        //   `\\.` 吃掉转义对，`[^\[\]]` 吃普通字符，`\[[^\]]*\]` 吃配对的嵌套。
+        // src 用 `[^)\n]+` 而不是 `[^)\s]+`：含空格的路径（`\\nas\Users\Alice\my pics\a.png`）
+        //   原来整段匹配不到 ⇒ 原样保留 ⇒ 路径进群。
+        .replace(/!\[((?:\\.|[^\[\]]|\[[^\]]*\])*)\]\(([^)\n]+)\)/g, (_m, alt) => {
         const name = String(alt ?? '').replace(/#\s*\d+px/g, '').replace(/\s+/g, ' ').trim();
         return name ? `[图片：${name}]` : '[图片]';
     })
-        .replace(/\[MEDIA:image\|[^\r\n]*\]/g, '[图片]');
+        // `[MEDIA:image|…]` 用**非贪婪**（到第一个 `]` 就停）。贪到行尾会把同一行后面
+        //   成功的图片和正文一起吞掉（`[MEDIA:image|D:\bad.png] ![成功](qqbot-media://ok)`）。
+        //   正常标记的路径不含 `]`（生成侧已保证），所以非贪婪是安全且无损的。
+        .replace(/\[MEDIA:image\|[^\]]*\]/g, '[图片]');
 }
 /**
  * **md 出口**专用：只剥「残余的」`[MEDIA:image|路径]` 标记（2026-12-06 · 审查 M1b）。
@@ -198,7 +205,20 @@ export function markdownImagesToPlainPlaceholder(text) {
  * 纯 `[MEDIA:image|…]` 单独一段时反而侥幸——那种没有 markdown 语法，会落到纯文本出口被占位。
  */
 export function stripMediaImageMarkers(text) {
-    return String(text ?? '').replace(/\[MEDIA:image\|[^\r\n]*\]/g, '[图片]');
+    return String(text ?? '')
+        // 残余 / 裸的 MEDIA 标记：非贪婪（到第一个 `]`），别吞掉同一行后面的正文和成功图片。
+        .replace(/\[MEDIA:image\|[^\]]*\]/g, '[图片]')
+        // ★ 2026-12-06（CodeRabbit Major）：**上传失败后仍是 markdown 图**的也要折 ——
+        //   判据是 src 还是本地路径（`qqbot-media://` = 上传成功、`http(s)` = 外链，都保留）。
+        //   这条同时兜住了 `isLocalImagePath` 不认的形态（UNC、带空格路径）：
+        //   它们不会被 `rewriteLocalMarkdownImages` 改写，以前就这么原样漏进群。
+        .replace(/!\[((?:\\.|[^\[\]]|\[[^\]]*\])*)\]\(\s*<?([^()\n]+?)>?\s*\)/g, (_m, alt, src) => {
+        const s = String(src ?? '').trim();
+        if (/^(qqbot-media:|https?:)/i.test(s))
+            return _m; // 成功的图原样保留
+        const name = String(alt ?? '').replace(/#\s*\d+px/g, '').replace(/\s+/g, ' ').trim();
+        return name ? `[图片：${name}]` : '[图片]';
+    });
 }
 async function ensureQuota(target, need) {
     let deleted = 0;

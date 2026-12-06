@@ -535,6 +535,20 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
   const appId = String(deps.appId ?? '');
   const appSecret = String(deps.appSecret ?? '');
   const actorOpenid = String(deps.actorOpenid ?? '');
+  /**
+   * 主人判定：**优先采用调用方按「当前发言人」算好的结果**（2026-12-06 CodeRabbit Major）。
+   *
+   * 为什么：`actorOpenid` 是 `record.senderId` —— 那是**建会话时**记的人，群会话复用时不更新。
+   * 群友 B 触发扩展时，这里若自己拿 actorOpenid 比白名单，会得到"B 是主人"（因为 actorOpenid
+   * 是主人 A 的）⇒ `user.isOwner` 和 `restart()` 都放行。
+   * 调用方（channel-tools）已经按 `record.lastSenderId` 算好了权威结果，这里直接用；
+   * 只有调用方**没传**时才回退到老的比对方式（单实例/无会话上下文的场景）。
+   */
+  const ownerFlag = (): boolean => {
+    if (typeof deps.user?.isOwner === 'boolean') return deps.user.isOwner;
+    if (typeof deps.isOwner === 'boolean') return deps.isOwner;
+    return actorOpenid !== '' && owners.includes(actorOpenid);
+  };
 
   const storeDir = deps.dataRoot ? join(deps.dataRoot, '.qqbot-extensions', kind, 'data') : '';
   /** store 文件路径 —— **惰性**：每次读写都按当前的 selfName 算（agent 可能还没进扩展） */
@@ -1000,7 +1014,7 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
     user: {
       openid: actorOpenid,
       name: String(deps.actorName ?? ''),
-      isOwner: actorOpenid !== '' && owners.includes(actorOpenid),
+      isOwner: ownerFlag(),
     },
     owners,
     peer: { scope: String(deps.scope ?? ''), peerId: String(deps.peerId ?? '') },
@@ -1074,7 +1088,7 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
     // ── 宿主自重启（复用内置 /bot-restart 的实现，别自己 spawn）──────
     restart: (opts?: { requireOwner?: boolean; delayMs?: number }): boolean => {
       const requireOwner = opts?.requireOwner !== false;   // 默认：仅主人
-      const isOwner = actorOpenid !== '' && owners.includes(actorOpenid);
+      const isOwner = ownerFlag();
       if (requireOwner && !isOwner) {
         try { logger?.warn?.(`[ext-caps] ${selfNow()} restart 被拒：仅主人可触发（想放开就传 { requireOwner: false }）`); }
         catch { /* ignore */ }

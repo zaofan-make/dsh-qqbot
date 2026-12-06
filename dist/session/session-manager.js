@@ -314,10 +314,15 @@ export class SessionManager {
             return route;
         }
         // fork 旧会话历史作为 seed → 子会话保留上下文继续聊(换模型不丢记忆)
-        await this.forkCurrentSession(key, record, route, true);
+        const committed = await this.forkCurrentSession(key, record, route, true);
         // fork 后 record.sessionId = childId；override 挂到新会话(会话级绑定)
-        this.modelResolver.setOverride(key, record.sessionId, route);
-        this.logger.info(`model pref saved (forked): key=${key} sid=${record.sessionId} → ${route.provider}/${route.model}`);
+        // ★ 2026-12-06（CodeRabbit Minor）：**只有真的提交了**才写偏好 —— 并发 fork 时本次可能被
+        //   丢弃（输给了先完成的那次），那时 `record.sessionId` 是**胜出会话**的，把本次 route
+        //   写上去就是给别人的会话塞了一个它没用过的偏好（重启后会真的生效）。
+        if (committed) {
+            this.modelResolver.setOverride(key, record.sessionId, route);
+            this.logger.info(`model pref saved (forked): key=${key} sid=${record.sessionId} → ${route.provider}/${route.model}`);
+        }
         return route;
     }
     /**
@@ -371,9 +376,10 @@ export class SessionManager {
         //   表现就是"所有会话都换成了某一个会话的模型"。改成优先读实际生效模型(getEffectiveModel)。
         const route = this.getEffectiveModel(scope, peerId)
             ?? this.modelResolver.getEffectiveRoute(key, record.sessionId);
-        await this.forkCurrentSession(key, record, route, inherit);
+        const committed2 = await this.forkCurrentSession(key, record, route, inherit);
         // 顺手记进 override（绑到 fork 后的新 sessionId）—— 不然下次 fork / 重启还会掉回默认
-        if (route) {
+        // ★ 同上：被并发 fork 取代时**不写**（record.sessionId 已经是胜出会话的）
+        if (committed2 && route) {
             try {
                 this.modelResolver.setOverride(key, record.sessionId, route);
             }
@@ -513,7 +519,7 @@ export class SessionManager {
             this.sessions.delete(key);
             record.agent.cancel({ kind: 'user' });
             await record.handle.dispose().catch(() => { });
-            return;
+            return false;
         }
         let seed;
         if (inherit) {
@@ -525,7 +531,7 @@ export class SessionManager {
                 this.sessions.delete(key);
                 record.agent.cancel({ kind: 'user' });
                 await record.handle.dispose().catch(() => { });
-                return;
+                return false;
             }
         }
         // ★ 2026-12-06（CodeRabbit Minor · "/new 超时后迟到的那次会覆盖重试建的会话"）：
@@ -558,7 +564,7 @@ export class SessionManager {
             }
             catch { /* ignore */ }
             await created.dispose().catch(() => { });
-            return;
+            return false;
         }
         this.modelResolver.setSessionId(key, childId);
         // ★ 2026-11-15（CodeRabbit）：**在 await 之后、替换记录之前**读旧 id。
@@ -609,6 +615,7 @@ export class SessionManager {
             void archiveSessionDurably(this.ctx, preForkSessionId, this.logger);
         }
         this.logger.info(`forked session: key=${key} → ${childId} ${seed ? '(继承历史)' : '(全新空档, 旧会话存档为 parent)'} route=${route ? `${route.provider}/${route.model}` : 'session-own'}`);
+        return true;
     }
     clearModelOverride(scope, peerId) {
         const key = this.sessionKey(scope, peerId);
