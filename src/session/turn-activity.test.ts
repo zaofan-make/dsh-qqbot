@@ -15,7 +15,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import {
-  TURN_STALE_MS, markTurnActive, noteTurnProgress, clearTurnActive, resetTurnState,
+  TURN_STALE_MS, markTurnActive, markTurnDispatched, noteTurnProgress, clearTurnActive, resetTurnState,
   isTurnStale, healStuckTurn,
 } from './turn-activity.js';
 import type { SessionRecord } from './types.js';
@@ -131,18 +131,27 @@ describe('turn-activity（fork 移植 + 复核收口）', () => {
     expect(TURN_STALE_MS).toBeGreaterThanOrEqual(60_000);
   });
 
-  it('⑦ clearTurnActive 与 resetTurnState 严格清空 turnSenderId（fail-closed，无跨回合残留）', () => {
+  it('⑦ clearTurnActive 与 resetTurnState 严格清空 turnSenderId 与 turnDispatched（fail-closed）', () => {
     const r = makeRec();
+    // 预占位：仅置 turnActive，不置 turnDispatched（后台抢跑仍能识别宿主未发车）
     markTurnActive(r, 1000);
+    expect(r.turnActive).toBe(true);
+    expect(r.turnDispatched).not.toBe(true);
+
+    // 真实发车：同步置 turnDispatched = true
     r.turnSenderId = 'owner-A';
+    markTurnDispatched(r, 1100);
+    expect(r.turnDispatched).toBe(true);
 
     clearTurnActive(r);
     expect(r.turnActive).toBe(false);
+    expect(r.turnDispatched).toBe(false);
     expect(r.turnSenderId).toBeUndefined();
 
-    markTurnActive(r, 2000);
+    markTurnDispatched(r, 2000);
     r.turnSenderId = 'owner-B';
     resetTurnState(r, { keepOrigin: true });
+    expect(r.turnDispatched).toBe(false);
     expect(r.turnSenderId).toBeUndefined();
   });
 });

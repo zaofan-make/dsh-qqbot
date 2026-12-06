@@ -46,7 +46,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import type { Logger } from '../types.js';
 import { canSilentlyAppend } from '../session/surface-guard.js';
 import { selfRestart } from '../commands/exit.js';
-import { markTurnActive } from '../session/turn-activity.js';
+import { markTurnDispatched } from '../session/turn-activity.js';
 
 /** 媒体类型（与 sender.sendMedia 的 kind 对齐） */
 export type ExtMediaKind = 'image' | 'voice' | 'video' | 'file';
@@ -926,23 +926,38 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
       // 走正常回合：dsh 会先补人设 → 天然安全，不需要表面守卫
       if (agent && typeof agent.followup === 'function') {
         try {
-          let rec: { turnActive?: boolean; turnSenderId?: string } | undefined;
+          let rec: { agent?: unknown; turnActive?: boolean; turnDispatched?: boolean; turnSenderId?: string } | undefined;
           const sc = String(deps.scope ?? '').trim();
           const pid = String(deps.peerId ?? '').trim();
           if (sc && pid) {
             try {
               const reg = await import('./session-registry.js');
               rec = reg.findManagerByPeer(sc as never, pid)?.findByPeer(sc as never, pid) as
-                | { turnActive?: boolean; turnSenderId?: string }
+                | { agent?: unknown; turnActive?: boolean; turnDispatched?: boolean; turnSenderId?: string }
                 | undefined;
-            } catch { /* ignore */ }
+            } catch (regErr) {
+              noteDeliver('appendWake', false, regErr);
+            }
           }
-          const wasActive = rec?.turnActive === true;
-          if (rec && !wasActive) rec.turnSenderId = undefined;
-          agent.followup(createUserMessage({ content: [{ type: 'text', text: t }], source: { kind: 'user' } }));
-          if (rec) markTurnActive(rec as never, Date.now(), { refresh: !wasActive });
+          // ★ 2026-12-06（CodeRabbit 第九轮 Minor）：确保唤醒目标与状态写入指向同一个活 agent ——
+          //   若 await 动态导入期间发生了 fork 换代，优先投递给当前最新的 rec.agent；
+          //   若新 rec.agent 不可用则拒绝并留痕，绝不对旧 agent 投递却把新 rec 标成忙碌。
+          const recAgent = rec?.agent as { followup?: (m: unknown) => void } | undefined;
+          let targetAgent: { followup?: (m: unknown) => void } = agent;
+          if (rec && recAgent && recAgent !== agent) {
+            if (typeof recAgent.followup !== 'function') {
+              noteDeliver('appendWake', false, new Error('会话已换代且新 agent 无 followup，已跳过投递'));
+              return false;
+            }
+            targetAgent = recAgent;
+          }
+          const matchedRec = rec && (!rec.agent || rec.agent === targetAgent) ? rec : undefined;
+          const hostBusy = matchedRec?.turnDispatched === true;
+          if (matchedRec && !hostBusy) matchedRec.turnSenderId = undefined;
+          targetAgent.followup!(createUserMessage({ content: [{ type: 'text', text: t }], source: { kind: 'user' } }));
+          if (matchedRec) markTurnDispatched(matchedRec as never, Date.now(), { refresh: !hostBusy });
           return true;
-        } catch (err) { warn('appendWake', err); return false; }
+        } catch (err) { warn('appendWake', err); noteDeliver('appendWake', false, err); return false; }
       }
       // 没有 followup 能力 ⇒ 退回静默 append（仍受守卫保护）
       return false;

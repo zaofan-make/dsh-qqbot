@@ -14,7 +14,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { deriveSessionIdFromKey } from '../shared/utils.js';
-import { resetTurnState, markTurnActive } from './turn-activity.js';
+import { resetTurnState, markTurnDispatched } from './turn-activity.js';
 import { rootOf } from '../shared/root-ctx.js';
 import { absCwdOf } from '../util/abs-path.js';
 import { describeExtCommandReload, describeExtInboundReload, describeExtOutboundReload, reloadExtCommands, reloadExtInbound, reloadExtOutbound } from '../features/ext-reload.js';
@@ -394,12 +394,6 @@ export class SessionManager {
         // ★ 同上：区分三态 —— 'superseded'（并发被取代）直接透传给命令层，不落盘 preset/route，避免向用户假报切换成功
         if (forkResult.status === 'superseded')
             return 'superseded';
-        if (presetId) {
-            try {
-                this.modelResolver.setSessionPreset(key, presetId);
-            }
-            catch { /* ignore */ }
-        }
         if (route) {
             if (forkResult.status === 'committed') {
                 try {
@@ -555,6 +549,12 @@ export class SessionManager {
             if (this.sessionEpoch.get(key) !== myEpoch || this.sessions.has(key) || this.currentSessionId(key) !== degradeTargetSid) {
                 return { status: 'superseded' };
             }
+            if (presetOverride) {
+                try {
+                    this.modelResolver.setSessionPreset(key, presetOverride);
+                }
+                catch { /* ignore */ }
+            }
             return { status: 'degraded', sessionId: degradeTargetSid };
         }
         let seed;
@@ -569,6 +569,12 @@ export class SessionManager {
                 await record.handle.dispose().catch(() => { });
                 if (this.sessionEpoch.get(key) !== myEpoch || this.sessions.has(key) || this.currentSessionId(key) !== degradeTargetSid) {
                     return { status: 'superseded' };
+                }
+                if (presetOverride) {
+                    try {
+                        this.modelResolver.setSessionPreset(key, presetOverride);
+                    }
+                    catch { /* ignore */ }
                 }
                 return { status: 'degraded', sessionId: degradeTargetSid };
             }
@@ -607,6 +613,14 @@ export class SessionManager {
         }
         this.bumpEpoch(key);
         this.modelResolver.setSessionId(key, childId);
+        // ★ 2026-12-06（CodeRabbit 第九轮 Minor）：显式人格偏好必须与新会话记录同步提交，
+        //   避免提交 record 后再经微任务落盘导致并发无参 /new 读到旧人格。
+        if (presetOverride) {
+            try {
+                this.modelResolver.setSessionPreset(key, presetOverride);
+            }
+            catch { /* ignore */ }
+        }
         // ★ 2026-11-15（CodeRabbit）：**在 await 之后、替换记录之前**读旧 id。
         //   原来放在函数最开头 —— 但 `forkCurrentSession` 前面有 `agents.create` 这个 await，
         //   两个重叠的 fork 会在 await 前都读到同一个 A：后一个把前一个创建的 B 顶掉时，
@@ -2937,13 +2951,13 @@ export class SessionManager {
                 content: [{ type: 'text', text }],
                 source: (sourceKind && sourceKind !== 'user' ? { kind: sourceKind } : { kind: 'user' }),
             });
-            // ★ 2026-12-06（CodeRabbit 第八轮 Major）：定时/跨会话注入不赋予主人身份，且投递后必须立刻置忙，
-            //   防止首个进展事件到达前紧接着入站的主人消息把后台回合当成空闲回合覆写成主人权限。
-            const wasTurnActive = record.turnActive === true;
-            if (!wasTurnActive)
+            // ★ 2026-12-06（CodeRabbit 第八/九轮 Major）：定时/跨会话注入不赋予主人身份，
+            //   按宿主真实发车标记 `turnDispatched` 判忙，投递后同步置 `turnDispatched=true`。
+            const hostBusy = record.turnDispatched === true;
+            if (!hostBusy)
                 record.turnSenderId = undefined;
             record.agent.followup(message);
-            markTurnActive(record, Date.now(), { refresh: !wasTurnActive });
+            markTurnDispatched(record, Date.now(), { refresh: !hostBusy });
             record.lastActivity = Date.now();
             // ★★ 2026-11-05（主人要求：扩展契约也要能打 QQ 标记）：
             //   `injectToPeer` **不走 handleInbound**，所以原来不会置 `turnOrigin` ⇒ 被当成

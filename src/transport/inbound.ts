@@ -18,7 +18,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import type { SessionManager } from '../session/index.js';
-import { markTurnActive, healStuckTurn } from '../session/turn-activity.js';
+import { markTurnActive, markTurnDispatched, healStuckTurn } from '../session/turn-activity.js';
 import { skipSilentAppend } from '../session/surface-guard.js';
 import type { ImQQBotConfig } from '../config.js';
 import type { ChatScope, Logger, RawAttachment, ReplyTarget } from '../types.js';
@@ -1204,8 +1204,9 @@ export async function handleInbound(
     const wasTurnActiveNothink = record.turnActive === true;
     // ★ 2026-12-06（fork 移植）：置位统一走 markTurnActive —— 它会同时记下 turnActiveAt，
     //   否则 turn/end 一丢这个标记就永远为真、该会话彻底哑掉（只能重启救）。
+    //   ⚠️ 此处仅预占位 `turnActive`（不写 `turnSenderId`），避免后续 `await callWakeHooks` 期间
+    //      后台唤醒抢跑时误继承尚未发车的主人身份（CodeRabbit 第九轮 Major）。
     markTurnActive(record, Date.now(), { refresh: !wasTurnActiveNothink });
-    if (!wasTurnActiveNothink) record.turnSenderId = String(msg.senderId ?? '');
     // ★ issue #90：回合进行中 → inject 插进当前回合，不 followup。
     //   理由：followup 进 next-turn 队列，而宿主 `claim()` 对 next-turn **每次只取 1 条**
     //   （next-step 才是全取）⇒ 同回合堆多条会被静默挤掉。inject 走的正是 next-step。
@@ -1230,7 +1231,11 @@ export async function handleInbound(
   if (segNothink) {
     await callWakeHooks({ manager, config, logger, seg: segNothink, scope, peerId, msg, isOwner: !!segOwnerOpenid, path: 'nothink-followup', origin: wakeOriginOf(msg, mwState as Record<string, unknown>) });
   }
+  // 紧贴 followup 同步绑定身份并置 turnDispatched（中间零 await）：若期间已有后台回合抢先发车，绝不覆写其身份
+  const hostBusyNothink = record.turnDispatched === true;
+  if (!hostBusyNothink) record.turnSenderId = String(msg.senderId ?? '');
   record.agent.followup(message);
+  markTurnDispatched(record, Date.now(), { refresh: !hostBusyNothink });
     logger.debug(`→ followup sent(nothink 兜底): key=${scope}:${peerId}`);
     return;
   }
@@ -1244,8 +1249,9 @@ export async function handleInbound(
   const wasTurnActive = record.turnActive === true;
   // 置回合活跃(消息聚合, 2026-09-07): followup 发出即算回合开始, debounce 见忙攒消息; turn/end 由 outbound 复位
   // ★ 2026-12-06（fork 移植）：走 markTurnActive，顺带记 turnActiveAt（超时自愈的依据）。
+  //   ⚠️ 此处仅预占位 `turnActive`（不写 `turnSenderId`），真正绑定推迟到 `followup` 前一微秒，
+  //      彻底消除 `await buildAggregateBlocks` / `await callWakeHooks` 期间后台唤醒误继承主人身份的窗口。
   markTurnActive(record, Date.now(), { refresh: !wasTurnActive });
-  if (!wasTurnActive) record.turnSenderId = String(msg.senderId ?? '');
   // ★ 2026-11-05：标记**本回合由 QQ 入站触发**（配合设置项 `webTurnSilent`：
   //   只有 `turnOrigin==='qq'` 的回合正文块才发 QQ；web/桌面界面发起的回合没有这一步 → 静默）。
   //   定时任务/面板任务那种伪造入站也走这里 ⇒ 它们照常发 QQ（不是"web 回合"）。
@@ -1291,13 +1297,6 @@ export async function handleInbound(
     return;
   }
 
-  // 若进来时已有回合在跑（wasTurnActive=true），但在 await buildAggregateBlocks 期间旧回合结束了，
-  // 本条将开启新回合 → 重新置忙并绑定本条为新回合发起者。
-  // （若旧回合仍在跑且宿主无 inject 走 followup 排队，不覆写当前回合身份、亦不建影子 FIFO 队列，严格 fail-closed）
-  if (wasTurnActive && record.turnActive !== true) {
-    markTurnActive(record, Date.now(), { refresh: true });
-    record.turnSenderId = String(msg.senderId ?? '');
-  }
   // 唤醒 = 这一段结束：先定格快照（含本条）再清空（主人定：唤醒即清空）
   let segMain: ReturnType<typeof captureSegment> | undefined;
   try {
@@ -1311,7 +1310,13 @@ export async function handleInbound(
   if (segMain) {
     await callWakeHooks({ manager, config, logger, seg: segMain, scope, peerId, msg, isOwner: !!segOwnerOpenid, path: 'followup', origin: wakeOriginOf(msg, mwState as Record<string, unknown>) });
   }
+  // ★ 2026-12-06（CodeRabbit 第九轮 Major）：紧贴 followup 同步绑定身份并置 `turnDispatched=true`（中间零 await）：
+  //   · 若宿主此刻确实空闲（`turnDispatched !== true`），同步写入本条发起人并立刻发车；
+  //   · 若 `await` 期间已有后台回合抢先发车（`turnDispatched === true`），绝不覆写正在运行的回合身份。
+  const hostBusy = record.turnDispatched === true;
+  if (!hostBusy) record.turnSenderId = String(msg.senderId ?? '');
   record.agent.followup(message);
+  markTurnDispatched(record, Date.now(), { refresh: !hostBusy });
   logger.debug(`→ followup sent: key=${scope}:${peerId}`);
 
   // 群消息回复后清空历史缓存（避免下次 @ 时重复组包，对齐 openclaw-qqbot dispatch）

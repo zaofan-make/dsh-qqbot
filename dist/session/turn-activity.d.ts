@@ -30,11 +30,18 @@ export declare function markTurnActive(record: SessionRecord, now?: number, opts
     refresh?: boolean;
 }): void;
 /**
- * 宿主**有进展**（`assistant/*`、`tool/*` 事件）—— 刷新 `turnProgressAt`，并按需保持忙标记。
+ * 同步调用 `agent.followup(...)` 发车时调用：同时置 `turnActive` 与 `turnDispatched = true`。
+ * 与 `markTurnActive`（入站预占位）分离，确保后台唤醒只认宿主已真实发车的回合。
+ */
+export declare function markTurnDispatched(record: SessionRecord, now?: number, opts?: {
+    refresh?: boolean;
+}): void;
+/**
+ * 宿主**有进展**（`assistant/*`、`tool/*` 事件）—— 刷新 `turnProgressAt`，并确认宿主正在运行回合。
  * 长工具期间靠它把"卡死"的时间线往后推，避免把"正在跑的长回合"误判成卡死。
  */
 export declare function noteTurnProgress(record: SessionRecord, now?: number): void;
-/** 复位「回合进行中」标记、两个时间戳与当前回合权限发起者（严格 fail-closed，不搞影子队列猜顺序） */
+/** 复位「回合进行中」标记、发车标记、两个时间戳与当前回合权限发起者（严格 fail-closed，不搞影子队列猜顺序） */
 export declare function clearTurnActive(record: SessionRecord): void;
 /**
  * 把一整组「回合内」状态清干净。

@@ -1,4 +1,4 @@
-import { clearTurnActive, noteTurnProgress, markTurnActive } from '../session/turn-activity.js';
+import { clearTurnActive, noteTurnProgress, markTurnDispatched } from '../session/turn-activity.js';
 import { resolve as resolvePath } from 'node:path';
 import { OutboundBuffer, sendRichOutbound } from './outbound-buffer.js';
 import { containsMedia, normalizeMediaMarkers, parseOutbound, collectRecallIndices, resolveSource, encodeMediaMarkerSource } from './rich-media.js';
@@ -93,15 +93,15 @@ function outboundExtCaps(record, manager) {
             if (!agent || typeof agent.followup !== 'function')
                 return false;
             try {
-                // 后台/出站扩展唤醒不赋予主人身份：空闲直接置 undefined 并置忙，防首个进展前被主人消息覆写
+                // 后台/出站扩展唤醒不赋予主人身份：按宿主真实发车标记 `turnDispatched` 判忙
                 const rec = record;
-                const wasActive = rec?.turnActive === true;
-                if (rec && !wasActive)
+                const hostBusy = rec?.turnDispatched === true;
+                if (rec && !hostBusy)
                     rec.turnSenderId = undefined;
                 // createUserMessage 自带稳定 id（签名禁止外部传 id），不会让 dsh-session 校验 corrupt
                 agent.followup(createUserMessage({ content: [{ type: 'text', text: t }], source: { kind: 'user' } }));
                 if (rec)
-                    markTurnActive(rec, Date.now(), { refresh: !wasActive });
+                    markTurnDispatched(rec, Date.now(), { refresh: !hostBusy });
                 return true;
             }
             catch {
@@ -914,11 +914,11 @@ class OutboundRouter {
                 else if (typeof ag?.inject === 'function')
                     ag.inject(message);
                 else if (typeof ag?.followup === 'function') {
-                    const wasActive = record.turnActive === true;
-                    if (!wasActive)
+                    const hostBusy = record.turnDispatched === true;
+                    if (!hostBusy)
                         record.turnSenderId = undefined;
                     ag.followup(message);
-                    markTurnActive(record, Date.now(), { refresh: !wasActive });
+                    markTurnDispatched(record, Date.now(), { refresh: !hostBusy });
                 }
                 this.logger.info?.(`im-qqbot: 正文被判「内容违规」，已把原因注入上下文 (key=${record.sessionKey})`);
             }

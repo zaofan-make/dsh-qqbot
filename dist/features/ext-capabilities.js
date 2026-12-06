@@ -45,7 +45,7 @@ import { dirname, join } from 'node:path';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { canSilentlyAppend } from '../session/surface-guard.js';
 import { selfRestart } from '../commands/exit.js';
-import { markTurnActive } from '../session/turn-activity.js';
+import { markTurnDispatched } from '../session/turn-activity.js';
 // ── 自带 token 管理（不依赖 groupAdmin 开关，第三方用户也能用）──────────────
 //   key = appId；value = { token, expireAt }。token 官方有效期 ~7200s，这里按 60s 余量提前过期。
 const tokenCache = new Map();
@@ -530,18 +530,34 @@ export function makeExtCaps(deps) {
                             const reg = await import('./session-registry.js');
                             rec = reg.findManagerByPeer(sc, pid)?.findByPeer(sc, pid);
                         }
-                        catch { /* ignore */ }
+                        catch (regErr) {
+                            noteDeliver('appendWake', false, regErr);
+                        }
                     }
-                    const wasActive = rec?.turnActive === true;
-                    if (rec && !wasActive)
-                        rec.turnSenderId = undefined;
-                    agent.followup(createUserMessage({ content: [{ type: 'text', text: t }], source: { kind: 'user' } }));
-                    if (rec)
-                        markTurnActive(rec, Date.now(), { refresh: !wasActive });
+                    // ★ 2026-12-06（CodeRabbit 第九轮 Minor）：确保唤醒目标与状态写入指向同一个活 agent ——
+                    //   若 await 动态导入期间发生了 fork 换代，优先投递给当前最新的 rec.agent；
+                    //   若新 rec.agent 不可用则拒绝并留痕，绝不对旧 agent 投递却把新 rec 标成忙碌。
+                    const recAgent = rec?.agent;
+                    let targetAgent = agent;
+                    if (rec && recAgent && recAgent !== agent) {
+                        if (typeof recAgent.followup !== 'function') {
+                            noteDeliver('appendWake', false, new Error('会话已换代且新 agent 无 followup，已跳过投递'));
+                            return false;
+                        }
+                        targetAgent = recAgent;
+                    }
+                    const matchedRec = rec && (!rec.agent || rec.agent === targetAgent) ? rec : undefined;
+                    const hostBusy = matchedRec?.turnDispatched === true;
+                    if (matchedRec && !hostBusy)
+                        matchedRec.turnSenderId = undefined;
+                    targetAgent.followup(createUserMessage({ content: [{ type: 'text', text: t }], source: { kind: 'user' } }));
+                    if (matchedRec)
+                        markTurnDispatched(matchedRec, Date.now(), { refresh: !hostBusy });
                     return true;
                 }
                 catch (err) {
                     warn('appendWake', err);
+                    noteDeliver('appendWake', false, err);
                     return false;
                 }
             }

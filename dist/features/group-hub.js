@@ -19,7 +19,7 @@
  *   - GROUP_ADD_ROBOT(intent 1<<25, 基础订阅): 机器人被拉进群 → 记群台账 + hub。
  */
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
-import { markTurnActive, healStuckTurn } from '../session/turn-activity.js';
+import { markTurnDispatched, healStuckTurn } from '../session/turn-activity.js';
 import { join } from 'node:path';
 import { dataRootOf } from '../gateway/data-root.js';
 import { skipSilentAppend } from '../session/surface-guard.js';
@@ -210,11 +210,13 @@ export async function wakeSessionAgent(manager, sessionId, logger, text) {
             if (healStuckTurn(rec)) {
                 logger.warn(`[group-hub] 卡死回合标记已自愈(${sessionId.slice(0, 8)}…)`);
             }
-            const wasActive = rec.turnActive === true;
-            markTurnActive(rec, Date.now(), { refresh: !wasActive });
-            if (!wasActive)
+            // ★ 2026-12-06（CodeRabbit 第九轮 Major）：按宿主真实发车标记 `turnDispatched` 判忙，
+            //   而非预置的 `turnActive` —— 防止在 inbound.ts 的 `await callWakeHooks` 窗口抢跑时误继承主人身份。
+            const hostBusy = rec.turnDispatched === true;
+            if (!hostBusy)
                 rec.turnSenderId = undefined; // 后台轮询/系统唤醒不赋予主人身份
             a.followup(msg);
+            markTurnDispatched(rec, Date.now(), { refresh: !hostBusy });
             logger.info(`[group-hub] 唤醒 agent(${sessionId.slice(0, 8)}…) ok`);
             return 'ok';
         }

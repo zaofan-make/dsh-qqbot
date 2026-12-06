@@ -120,8 +120,18 @@ export interface SessionRecord {
      *      （不维护与宿主平行的影子 FIFO 队列，避免任何溢出、漏登记或异步乱序错配提权）。
      */
     turnSenderId?: string;
-    /** LLM 回合进行中标记: 出站事件(assistant/tool)期间=true, turn/end 复位 → debounce 见它忙就把新消息全攒着 */
+    /** LLM 回合进行中标记: 入站预占位或出站事件期间=true, turn/end 复位 → debounce 见它忙就把新消息全攒着 */
     turnActive?: boolean;
+    /**
+     * 宿主**已真正领到消息并启动/运行回合**（2026-12-06 · CodeRabbit 第九轮 Major）。
+     *
+     * 与 `turnActive` 的区别：`inbound.ts` 在 `await buildAggregateBlocks` / `await callWakeHooks`
+     * 之前会预先置 `turnActive = true` 通知防抖层；期间宿主其实尚未收到 `followup`（可能仍空闲）。
+     * 后台唤醒判断是否"已有宿主回合在跑"必须看 `turnDispatched`（仅在同步调用 `followup` 或收到
+     * 宿主 `assistant/*`、`tool/*` 真实进展事件时置 `true`，`clearTurnActive` 置 `false`），
+     * 避免后台唤醒在 `inbound.ts` 的 `await` 窗口抢跑时误以为已有主人回合而继承主人身份。
+     */
+    turnDispatched?: boolean;
     /**
      * 最近一次置 `turnActive = true` 的时刻（2026-12-06 加）。
      *
