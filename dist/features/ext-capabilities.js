@@ -528,10 +528,43 @@ export function makeExtCaps(deps) {
                     if (sc && pid) {
                         try {
                             const reg = await import('./session-registry.js');
-                            rec = reg.findManagerByPeer(sc, pid)?.findByPeer(sc, pid);
+                            // ★ 2026-12-06（CodeRabbit PR #127 Major）：多实例下禁止用 findManagerByPeer（会命中别的实例）——
+                            //   仅从属于本能力包实例的 manager（优先按 appId / dataRoot 精确归属，其次按 agent 引用相等）里取记录。
+                            const normRoot = (r) => {
+                                const trimmed = r.replace(/[\\/]+$/, '');
+                                return process.platform === 'win32' ? trimmed.toLowerCase() : trimmed;
+                            };
+                            const wantRoot = deps.dataRoot ? normRoot(String(deps.dataRoot)) : '';
+                            const allMgrs = typeof reg.managersOf === 'function' ? reg.managersOf() : [];
+                            let ownMgr;
+                            for (const m of allMgrs) {
+                                const mAny = m;
+                                if (appId && String(mAny.config?.appId ?? '') === appId) {
+                                    ownMgr = mAny;
+                                    break;
+                                }
+                                if (!appId && wantRoot && mAny.dataRoot && normRoot(String(mAny.dataRoot)) === wantRoot) {
+                                    ownMgr = mAny;
+                                    break;
+                                }
+                            }
+                            if (ownMgr?.findByPeer) {
+                                rec = ownMgr.findByPeer(sc, pid);
+                            }
+                            else {
+                                // 无法按 appId/dataRoot 锁定实例时，仅认领 agent 引用完全相同的记录，绝不借用别的实例
+                                for (const m of allMgrs) {
+                                    const cand = m.findByPeer(sc, pid);
+                                    if (cand && cand.agent === agent) {
+                                        rec = cand;
+                                        break;
+                                    }
+                                }
+                            }
                         }
                         catch (regErr) {
-                            noteDeliver('appendWake', false, regErr);
+                            // 区分「会话表查询异常」与「最终投递失败」：下面仍会降级尝试投递，别误报最终投递失败
+                            noteDeliver('appendWake:lookup', false, regErr);
                         }
                     }
                     // ★ 2026-12-06（CodeRabbit 第九轮 Minor）：确保唤醒目标与状态写入指向同一个活 agent ——

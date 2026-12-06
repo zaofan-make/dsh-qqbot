@@ -202,8 +202,14 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
     //   防抖窗口 flush 完就销毁。所以**只能在这一刻记一笔**，唤醒时读走并清空。
     //   格式与 msg-history.HistoryRec 完全一致（id/s/n/t/k/x/me），将来想落盘直接就是那行。
     const segKey = `${scope}:${peerId}`;
+    // ★ 2026-12-06（CodeRabbit PR #127 Major）：先判定本条是否真人入站消息。
+    //   C2C 定时任务 / 伪入站（wakeOrigin === 'scheduled' | 'synthetic'，如 messageId === ''）的
+    //   senderId 往往填的是目标用户（可能是主人），绝不能把它当成真人发起者赋予主人权限。
+    const isHumanInbound = wakeOriginOf(msg, mwState) === 'message';
     const segOwnerOpenid = (() => {
         try {
+            if (!isHumanInbound)
+                return '';
             const os = Array.isArray(config.groupAdmin?.owners) ? config.groupAdmin.owners.map(String) : [];
             return os.includes(String(msg.senderId ?? '')) ? String(msg.senderId) : '';
         }
@@ -1160,10 +1166,12 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
         if (segNothink) {
             await callWakeHooks({ manager, config, logger, seg: segNothink, scope, peerId, msg, isOwner: !!segOwnerOpenid, path: 'nothink-followup', origin: wakeOriginOf(msg, mwState) });
         }
-        // 紧贴 followup 同步绑定身份并置 turnDispatched（中间零 await）：若期间已有后台回合抢先发车，绝不覆写其身份
+        // 紧贴 followup 同步绑定身份并置 turnDispatched（中间零 await）：
+        //   · 仅真人消息才绑定发起人；scheduled/synthetic 后台伪入站一律清 undefined（fail-closed）；
+        //   · 若期间已有回合抢先发车，绝不覆写其身份。
         const hostBusyNothink = record.turnDispatched === true;
         if (!hostBusyNothink)
-            record.turnSenderId = String(msg.senderId ?? '');
+            record.turnSenderId = isHumanInbound ? String(msg.senderId ?? '') : undefined;
         record.agent.followup(message);
         markTurnDispatched(record, Date.now(), { refresh: !hostBusyNothink });
         logger.debug(`→ followup sent(nothink 兜底): key=${scope}:${peerId}`);
@@ -1242,12 +1250,12 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
     if (segMain) {
         await callWakeHooks({ manager, config, logger, seg: segMain, scope, peerId, msg, isOwner: !!segOwnerOpenid, path: 'followup', origin: wakeOriginOf(msg, mwState) });
     }
-    // ★ 2026-12-06（CodeRabbit 第九轮 Major）：紧贴 followup 同步绑定身份并置 `turnDispatched=true`（中间零 await）：
-    //   · 若宿主此刻确实空闲（`turnDispatched !== true`），同步写入本条发起人并立刻发车；
+    // ★ 2026-12-06（CodeRabbit 第九/十轮 Major）：紧贴 followup 同步绑定身份并置 `turnDispatched=true`（中间零 await）：
+    //   · 若宿主此刻确实空闲（`turnDispatched !== true`），仅真人消息绑定发起人，scheduled/synthetic 后台任务置 undefined；
     //   · 若 `await` 期间已有后台回合抢先发车（`turnDispatched === true`），绝不覆写正在运行的回合身份。
     const hostBusy = record.turnDispatched === true;
     if (!hostBusy)
-        record.turnSenderId = String(msg.senderId ?? '');
+        record.turnSenderId = isHumanInbound ? String(msg.senderId ?? '') : undefined;
     record.agent.followup(message);
     markTurnDispatched(record, Date.now(), { refresh: !hostBusy });
     logger.debug(`→ followup sent: key=${scope}:${peerId}`);

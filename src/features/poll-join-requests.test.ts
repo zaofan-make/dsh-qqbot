@@ -102,4 +102,41 @@ describe('poll-join-requests（1.6）', () => {
     expect(got).toContain('old-249');            // 修复前被 slice(0,200) 丢掉 ⇒ 重启后会重报
     expect(got).not.toContain('old-0');          // 最旧的应该被裁掉
   });
+
+  it('④ 仍在待审批列表中的旧申请不会被新申请顶出 seen 导致重复上报（PR #127 Minor）', async () => {
+    const initialSeen = Array.from({ length: 200 }, (_, i) => `r${i + 1}`);
+    let round = 0;
+    const ctx = setup({ seen: initialSeen, lastWakeAt: 0, requests: [] });
+    (ctx.manager as { groupAdmin: { listJoinRequests: () => Promise<unknown> } }).groupAdmin.listJoinRequests = async () => {
+      round += 1;
+      if (round === 1) {
+        return {
+          ok: true,
+          data: {
+            list: [
+              { join_request_id: 'r1', member_openid: 'm1', username: '旧人' },
+              { join_request_id: 'r201', member_openid: 'm201', username: '新人' },
+            ],
+          },
+        };
+      }
+      return {
+        ok: true,
+        data: { list: [{ join_request_id: 'r1', member_openid: 'm1', username: '旧人' }] },
+      };
+    };
+
+    // 第 1 轮：r201 新到达，r1 仍在待审批列表 ⇒ r1 应被保活进最新 200 条
+    await runOnce(ctx);
+    const afterRound1 = readState(ctx.stateFile).seen.g1 ?? [];
+    expect(afterRound1).toContain('r1');
+    expect(afterRound1).toContain('r201');
+    expect(afterRound1.length).toBeLessThanOrEqual(200);
+
+    // 第 2 轮：仅返回仍在待审批列表的 r1 ⇒ 不应把 r1 当新申请再次上报
+    const logsBeforeRound2 = ctx.logs.length;
+    await runOnce(ctx);
+    const round2Logs = ctx.logs.slice(logsBeforeRound2);
+    expect(round2Logs.some((l) => l.includes('新入群申请'))).toBe(false);
+  });
 });

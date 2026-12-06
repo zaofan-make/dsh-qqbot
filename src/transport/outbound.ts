@@ -141,6 +141,8 @@ function outboundExtCaps(
       if (!t) return false;
       if (!agent || typeof agent.followup !== 'function') return false;
       try {
+        // fork 换代后，捕获的 agent 已不是当前会话的 agent：拒绝投递，且不写入新会话状态
+        if ((record as { agent?: unknown } | undefined)?.agent !== agent) return false;
         // 后台/出站扩展唤醒不赋予主人身份：按宿主真实发车标记 `turnDispatched` 判忙
         const rec = record as SessionRecord | undefined;
         const hostBusy = rec?.turnDispatched === true;

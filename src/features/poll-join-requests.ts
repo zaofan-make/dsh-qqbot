@@ -171,9 +171,20 @@ export function startJoinRequestPolling(
 
         // 真要报了才记 seen（并且只留**最近** 200 条）
         // ★ 2026-12-06（CodeRabbit）：先 delete 再赋，把这个群**移到键序末尾** —— 否则 saveState 的 `slice(-30)` 是按**首次插入顺序**裁，活跃的群会被当成最旧的丢掉。
+        // ★ 2026-12-06（CodeRabbit PR #127 Minor）：把当前 API 列表里仍挂起的旧已见申请置后保留，
+        //   避免 pending 因 50 条上限淘汰旧项后，新申请把旧项再挤出 200 条 seen 导致重复通知/唤醒。
         const prevSeen = state.seen[gid] ?? [];
+        const stillPendingKnown = list
+          .map((it) => it?.join_request_id)
+          .filter((id): id is string => !!id && known.has(id));
+        const stillPendingSet = new Set(stillPendingKnown);
+        const mergedSeen = Array.from(new Set([
+          ...prevSeen.filter((id) => !stillPendingSet.has(id)),
+          ...stillPendingKnown,
+          ...fresh.map((f) => f.join_request_id!),
+        ]));
         delete state.seen[gid];
-        state.seen[gid] = [...prevSeen, ...fresh.map((f) => f.join_request_id!)].slice(-200);
+        state.seen[gid] = mergedSeen.slice(-200);
         persist();
 
         // 组装待办条目(与事件链路同形, 落盘共享)

@@ -50,18 +50,18 @@ export function setMaterialTargetFactory(fn: (() => MdMediaTarget | undefined) |
  *   3. 路径内部分隔符 `[ \t\u00a0]+` 支持含空格及不间断空格 U+00A0 的文件名，`\([^()"\n]*\)` 支持一层配对圆括号；
  *   4. 可选尾部标题位于尖括号与普通路径两个分支之外，支持 `<D:/a.png> "标题"` 等组合。
  */
-const IMG_RE = /!\[((?:\\.|[^\\\[\]]|\[(?:\\.|[^\\\[\]])*\])*)\]\(\s*(?:<([^>\n]+)>|((?:[^()\s"\n<>]|\([^()"\n]*\))+(?:[ \t\u00a0]+(?:[^()\s"\n<>]|\([^()"\n]*\))+)*))(?:[ \t]+"[^"\n]*")?[ \t]*\)/g;
+const IMG_RE = /!\[((?:\\.|[^\\\[\]]|\[(?:\\.|[^\\\[\]])*\])*)\]\(\s*(?:<([^>\n]+)>|((?:[^()\s"\n<>]|\([^()"\n]*\))+(?:[ \t\u00a0]+(?:[^()\s"\n<>]|\([^()"\n]*\))+)*))(?:[ \t]+"[^"\n]*")?\s*\)/g;
 /** 剥离残余 `[MEDIA:image|…]` 标记的正则（与 rich-media.ts 的 MEDIA_RE 对齐，支持单层配对方括号） */
 const MEDIA_IMAGE_MARKER_RE = /\[MEDIA:image\|(?:[^\[\]]|\[[^\[\]]*\])*\]/g;
 const MAX_IMAGES = 100;
 
 /**
  * 判断 alt 文本本身是否包含本地路径形态（盘符 / UNC / file:// / 常见 POSIX 绝对路径）。
- * 若包含，则纯文本/降级占位不再保留 alt，避免 `![C:\Users\Alice\a.png](https://...)` 借 alt 泄密。
+ * 若包含，则纯文本/降级占位不再保留 alt，避免 `![原图：D:/Users/Alice/a.png](https://...)` 借 alt 泄密。
  */
 function looksLikeLocalPath(s: string): boolean {
   if (!s) return false;
-  return /(?:^|[\s"'(\[])(?:[A-Za-z]:[\\/]|\\\\|file:\/\/\/?|\/(?:Users|home|root|tmp|var|etc|opt|srv|mnt|Volumes|private)\/)/i.test(s);
+  return /(?:^|[\s"'(\[:：,，;；（【「『=])(?:[A-Za-z]:[\\/]|\\\\|file:\/\/\/?|\/(?:Users|home|root|tmp|var|etc|opt|srv|mnt|Volumes|private)\/)/i.test(s);
 }
 
 function formatImagePlaceholder(alt: string): string {
@@ -130,7 +130,8 @@ export function normalizeMarkdownImages(text: string): string {
   // 允许 alt 与 src 里出现换行（先整体匹配跨行的图片语法）
   return src.replace(/!\[([\s\S]*?)\]\(([\s\S]*?)\)/g, (_m, altRaw: string, srcRaw: string) => {
     const altOne = String(altRaw).replace(/\s+/g, ' ').trim();
-    const srcOne = String(srcRaw).replace(/\s+/g, '').trim();
+    // 只剥折行及换行两侧缩进，保留本地路径内部空格（如 `D:/my pics/a.png`）
+    const srcOne = String(srcRaw).replace(/[ \t]*\r?\n[ \t]*/g, '').trim();
     if (!srcOne) return _m;
     // 尺寸注释：取**前两个**（宽、高）。
     // ★★ 2026-11-06（主人实测：正文图片在 QQ 里一直不渲染）：

@@ -82,7 +82,7 @@ export function newCommand({ manager }) {
             const { target, triggererId } = targetOf(cmdCtx);
             const r = await forkWithTimeout(manager.startNewSession(scope, peerId, false, undefined, { replyTarget: target, senderId: triggererId }));
             if (r === 'timeout')
-                return '开新会话超时（宿主可能卡住），请稍后再试或先随便聊一句再 /bot-new';
+                return '开新会话等待超时（宿主可能卡住；若后台稍后完成仍可能生效，请稍候发 /status 确认或直接重试）';
             if (r === 'superseded')
                 return '⚠️ 本次开新会话已被更新的切换操作取代，未生效（请以最新会话为准）';
             if (r === 'forked')
@@ -112,7 +112,7 @@ export function newPresetCommand({ manager, config, logger }) {
                 //   这里补上同一套。
                 const r = await forkWithTimeout(manager.startNewSession(scope, peerId, false, undefined, { replyTarget: target, senderId: triggererId }));
                 if (r === 'timeout')
-                    return '开新会话超时（宿主可能卡住），请稍后再试或先随便聊一句再 /new';
+                    return '开新会话等待超时（宿主可能卡住；若后台稍后完成仍可能生效，请稍候发 /status 确认或直接重试）';
                 if (r === 'superseded')
                     return '⚠️ 本次开新会话已被更新的切换操作取代，未生效（请以最新会话为准）';
                 if (r === 'forked')
@@ -142,7 +142,7 @@ export function newPresetCommand({ manager, config, logger }) {
             // ★ 2026-12-06（fork 移植 S1）：同样补超时 —— 与上面无参分支一个理由。
             const r = await forkWithTimeout(manager.startNewSession(scope, peerId, false, hit.id, { replyTarget: target, senderId: triggererId }));
             if (r === 'timeout')
-                return `开新会话超时（宿主可能卡住），请稍后再试或先随便聊一句再 /new ${hit.id}`;
+                return `开新会话等待超时（宿主可能卡住；若后台稍后完成仍可能切换为「${hit.id}」，请稍候发 /status 确认或直接重试）`;
             if (r === 'superseded')
                 return `⚠️ 本次切换人格「${hit.id}」已被更新的操作取代，未生效（请以最新会话为准）`;
             if (r === 'forked')

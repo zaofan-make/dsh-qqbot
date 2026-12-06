@@ -15,6 +15,7 @@ import {
   stripMediaImageMarkers,
   stripMarkdownImagesForPlainText,
   localMarkdownImagesToMediaMarkers,
+  normalizeMarkdownImages,
 } from './md-media-rewrite.js';
 import { parseOutbound, encodeMediaMarkerSource } from '../transport/rich-media.js';
 
@@ -210,9 +211,39 @@ describe('md 出口的残余标记剥离（M1b）', () => {
     expect(stripMediaImageMarkers('![本地](<D:/pics/a.png> "标题")')).toBe('[图片：本地]');
   });
 
-  it('alt 本身含本地路径形态时，占位符一并剥离路径（CodeRabbit 第六轮 Minor）', () => {
+  it('alt 本身含本地路径形态时，占位符一并剥离路径（CodeRabbit 第六轮 Minor & PR #127）', () => {
     expect(markdownImagesToPlainPlaceholder('![C:\\Users\\Alice\\a.png](https://example.com/a.png)')).toBe('[图片]');
     expect(markdownImagesToPlainPlaceholder('![/Users/alice/secret.png](D:/a.png)')).toBe('[图片]');
     expect(stripMediaImageMarkers('![D:/Users/Alice/a.png](D:/Users/Alice/a.png)')).toBe('[图片]');
+    expect(markdownImagesToPlainPlaceholder('![原图：D:/Users/Alice/secret.png](D:/a.png)')).toBe('[图片]');
+    expect(stripMediaImageMarkers('![path=D:/Users/Alice/secret.png](D:/a.png)')).toBe('[图片]');
+    expect(markdownImagesToPlainPlaceholder('![猫](D:/a.png)')).toBe('[图片：猫]');
+  });
+
+  it('闭合 `)` 前含换行或 U+00A0 空白时仍命中共享正则，且线性时间返回（PR #127 Major）', () => {
+    const trailingNl = '看图 ![图](D:/Users/Alice/a.png\n) 谢谢';
+    const trailingNbsp = '看图 ![图](D:/Users/Alice/a.png\u00a0) 谢谢';
+    for (const s of [trailingNl, trailingNbsp]) {
+      expect(localMarkdownImagesToMediaMarkers(s)).toBe('看图 [MEDIA:image|D:/Users/Alice/a.png] 谢谢');
+      expect(markdownImagesToPlainPlaceholder(s)).toBe('看图 [图片：图] 谢谢');
+      expect(stripMediaImageMarkers(s)).toBe('看图 [图片：图] 谢谢');
+    }
+
+    const okMedia = '![成功](qqbot-media://ok\n)';
+    const okHttp = '![外链](https://example.com/a.png\u00a0)';
+    expect(stripMediaImageMarkers(okMedia)).toBe(okMedia);
+    expect(stripMediaImageMarkers(okHttp)).toBe(okHttp);
+
+    const evilTail = '![图](D:/a.png' + '\n'.repeat(2048) + '\u00a0'.repeat(2048);
+    const t0 = Date.now();
+    expect(localMarkdownImagesToMediaMarkers(evilTail)).toBe(evilTail);
+    expect(markdownImagesToPlainPlaceholder(evilTail)).toBe(evilTail);
+    expect(stripMediaImageMarkers(evilTail)).toBe(evilTail);
+    expect(Date.now() - t0).toBeLessThan(200);
+  });
+
+  it('normalizeMarkdownImages 仅剥折行与缩进，保留本地路径内部空格（PR #127 Minor）', () => {
+    expect(normalizeMarkdownImages('![图](D:/my pics/a.png)')).toBe('![图](D:/my pics/a.png)');
+    expect(normalizeMarkdownImages('![图](qqbot-media://abc\n  def)')).toBe('![图](qqbot-media://abcdef)');
   });
 });

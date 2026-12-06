@@ -6,7 +6,7 @@
  * 结果同一条消息写出两组 `<日期>-<序号>.txt` + `-dl.mjs`。
  */
 import { describe, expect, it } from 'vitest';
-import { mkdtempSync, readdirSync } from 'node:fs';
+import { mkdtempSync, readdirSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { appendMsgHistory, initMsgHistory } from './msg-history.js';
@@ -57,5 +57,24 @@ describe('msg-history · 下载链接落盘（1.4）', () => {
     // 修复过去重键只用 id ⇒ 第二个根直接命中第一个根的缓存、**不生成自己的文件**
     expect(readdirSync(findLinkDir(root1))).toHaveLength(2);
     expect(readdirSync(findLinkDir(root2))).toHaveLength(2);
+  });
+
+  it('缓存命中的下载清单文件若已被清理删除，再次写入同 id 会重新落盘（PR #127 Minor）', () => {
+    const root = mkdtempSync(join(tmpdir(), 'qbmsg-prune-'));
+    initMsgHistory(root);
+    const rec = { id: 'm-pruned', t: Date.now(), n: '小明', x: '看这个 https://example.com/pruned' };
+    appendMsgHistory('group', 'g-prune', rec);
+
+    const linkDir = findLinkDir(root);
+    const txtBefore = readdirSync(linkDir).filter((f) => f.endsWith('.txt'));
+    expect(txtBefore).toHaveLength(1);
+
+    // 模拟 7 天清理删掉原 txt 文件
+    unlinkSync(join(linkDir, txtBefore[0]));
+    expect(readdirSync(linkDir).filter((f) => f.endsWith('.txt'))).toHaveLength(0);
+
+    // 同 id 再次写入，应检测到原文件已不存在并重新生成
+    appendMsgHistory('group', 'g-prune', rec);
+    expect(readdirSync(linkDir).filter((f) => f.endsWith('.txt'))).toHaveLength(1);
   });
 });

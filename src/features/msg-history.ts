@@ -472,9 +472,14 @@ function writeDownloadLinks(root: string, scope: 'group' | 'c2c', peerId: string
   if (!urls.length) return undefined;
   // 幂等：同一条消息只落一次（入站拼提示先调一次，台账写入时再调一次）
   const id = String(rec.id ?? '');
-  if (id) {
-    const hit = LINKED.get(String(root ?? "") + "|" + id);
-    if (hit) return { fp: hit, script: existsSync(hit.replace(/\.txt$/, '-dl.mjs')) };
+  const cacheKey = id ? `${String(root ?? '')}|${id}` : '';
+  if (cacheKey) {
+    const hit = LINKED.get(cacheKey);
+    if (hit) {
+      if (existsSync(hit)) return { fp: hit, script: existsSync(hit.replace(/\.txt$/, '-dl.mjs')) };
+      // 文件已被 7 天清理删掉：淘汰过期缓存并按本次重投补建
+      LINKED.delete(cacheKey);
+    }
   }
   try {
     const dir = join(dirOf(root, scope, peerId), LINK_DIR);
