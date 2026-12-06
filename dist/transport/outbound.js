@@ -1,6 +1,7 @@
+import { clearTurnActive, noteTurnProgress, markTurnDispatched } from '../session/turn-activity.js';
 import { resolve as resolvePath } from 'node:path';
 import { OutboundBuffer, sendRichOutbound } from './outbound-buffer.js';
-import { containsMedia, normalizeMediaMarkers, parseOutbound, collectRecallIndices, resolveSource } from './rich-media.js';
+import { containsMedia, normalizeMediaMarkers, parseOutbound, collectRecallIndices, resolveSource, encodeMediaMarkerSource } from './rich-media.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { resolveMsgIndex } from './msg-index.js';
 import { dataRootOf } from '../gateway/data-root.js';
@@ -92,8 +93,18 @@ function outboundExtCaps(record, manager) {
             if (!agent || typeof agent.followup !== 'function')
                 return false;
             try {
+                // fork 换代后，捕获的 agent 已不是当前会话的 agent：拒绝投递，且不写入新会话状态
+                if (record?.agent !== agent)
+                    return false;
+                // 后台/出站扩展唤醒不赋予主人身份：按宿主真实发车标记 `turnDispatched` 判忙
+                const rec = record;
+                const hostBusy = rec?.turnDispatched === true;
+                if (rec && !hostBusy)
+                    rec.turnSenderId = undefined;
                 // createUserMessage 自带稳定 id（签名禁止外部传 id），不会让 dsh-session 校验 corrupt
                 agent.followup(createUserMessage({ content: [{ type: 'text', text: t }], source: { kind: 'user' } }));
+                if (rec)
+                    markTurnDispatched(rec, Date.now(), { refresh: !hostBusy });
                 return true;
             }
             catch {
@@ -585,7 +596,8 @@ class OutboundRouter {
         // LLM 回合进行中(turnActive=true): debounce 见忙就把该会话新消息全攒着;
         // turn/end 复位 false → 攒的消息才批量入站。assistant/tool 事件=回合活跃。
         if (event.type === 'turn/end') {
-            record.turnActive = false;
+            // ★ 2026-12-06（fork 移植）：复位也走统一口径（顺带清 turnActiveAt）
+            clearTurnActive(record);
             // 插话计数随回合结束清零（2026-10-09）→ 下一回合的第一次插话又用完整提示
             record.interjectSeq = 0;
             // 好感度结算：整个回合算**一次**（放在 silent/nothink 早退之前 —— "照常思考"也包括潜水）
@@ -609,7 +621,10 @@ class OutboundRouter {
         }
         else if (event.type === 'assistant/chunk' || event.type === 'assistant/message'
             || event.type === 'tool/call' || event.type === 'tool/result') {
-            record.turnActive = true;
+            // ★ 2026-12-06（fork 移植）：置位统一走 markTurnActive（记 turnActiveAt 供超时自愈）。
+            //   注意这里是"回合有进展"的刷新点 —— 长工具跑完会有 tool/result，时间戳跟着往前走，
+            //   所以 20 分钟的阈值只在"真的一个事件都没有"时才会命中。
+            noteTurnProgress(record);
         }
         // 完全不出站(silent)= 照常思考但所有回复不向 QQ 发(静默潜水; dock/web 仍可见思考流);
         // 完全不思考(nothink)= QQ 入站根本不唤醒 LLM(见 inbound), 这里防御性兜底同样吞。
@@ -901,8 +916,13 @@ class OutboundRouter {
                     ag.steer(message);
                 else if (typeof ag?.inject === 'function')
                     ag.inject(message);
-                else
-                    ag?.followup?.(message);
+                else if (typeof ag?.followup === 'function') {
+                    const hostBusy = record.turnDispatched === true;
+                    if (!hostBusy)
+                        record.turnSenderId = undefined;
+                    ag.followup(message);
+                    markTurnDispatched(record, Date.now(), { refresh: !hostBusy });
+                }
                 this.logger.info?.(`im-qqbot: 正文被判「内容违规」，已把原因注入上下文 (key=${record.sessionKey})`);
             }
             catch (e) {
@@ -1079,7 +1099,7 @@ class OutboundRouter {
                         if (!pending.length)
                             return;
                         const mediaOnly = pending
-                            .map((s) => `[MEDIA:${String(s.kind ?? 'image')}|${String(s.source ?? '')}]`)
+                            .map((s) => `[MEDIA:${String(s.kind ?? 'image')}|${encodeMediaMarkerSource(String(s.source ?? ''))}]`)
                             .join('');
                         pending = [];
                         await sendRichOutbound(this.bot, _record.replyTarget, mediaOnly, this.config.textChunkLimit, this.config.cwd, (m) => this.logger.error(m), () => this.resolveTarget(_record), this.chunkTargetFn(_record), undefined, this.refLookupFor(_record), this.onSendErrorFor(_record), this.outboundHookFor(_record, source));

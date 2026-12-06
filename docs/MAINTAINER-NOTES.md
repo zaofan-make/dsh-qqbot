@@ -5585,3 +5585,71 @@ if (byFile.size === 0) byFile.set(storePath, {});
 - 一旦真的出现"双模块实例"（如 `?hot=` 热重载）或另一个进程写盘，**插件读侧会停在旧缓存**。
   要根治得加节流的指纹校验或重载钩子，本模块不擅自做（每个回合 stat 一次不值得）。
 - **出现"面板改了但 AI 没变"的症状，先重启宿主**，别去怀疑存储层。
+
+---
+
+## §40 PR #125 / #127（Batch 1 · 1.13.49）全轮审查沉淀 —— 隐私防线、回合自愈与异步竞态（2026-12-06）
+
+> 一句话：**修安全/并发/正则类 bug 时，最容易「修掉旧洞、顺手挖出新洞」** —— Batch 1 前后历经 PR #125 与重开的 PR #127（收口至 `af8fee3`，CodeRabbit 终审 0 新增问题），其中多条问题都是上一轮修复自己引入的。以下 6 条铁律直接固化为后续改动的必查清单。
+
+### 40.1 出站图片隐私：全部出口一个都不能漏，且正则绝不能埋 ReDoS
+
+1. **出口必须枚举全，绝不遗漏「引用消息」与降级分支**：
+   `bootstrap.ts` 的 `sendMarkdown` 共有 **6 条**真正往 QQ 发消息的出口（引用 md、引用纯文本、正常 md、正常纯文本、转主动 md、被动/主动纯文本及 wakeup）。漏掉引用分支 `refBody`，上传失败的本地路径就会从引用回复裸进群。
+2. **两条清理函数严禁混用**：
+   - **纯文本出口**（`sendText` / `msgType: 0` / `toPlainText` 前）：统一走 `markdownImagesToPlainPlaceholder()`（把所有 markdown 图与 `[MEDIA:image|…]` 折成 `[图片]` 或 `[图片：说明]`；若 `alt` 本身匹配常见本地路径形态如盘符/UNC/`file://`/常见 POSIX 绝对路径，含 `:：,，;；（【「『=` 等中文/英文标点前导如 `![原图：D:/Users/Alice/secret.png](...)`，也会一并剥离为 `[图片]`，仅普通说明文字保留）。**禁止用 `stripMarkdownImagesForPlainText()`** —— 后者面向 `sendRichOutbound`，会把本地路径吐成 `[MEDIA:image|D:\…]`，直接送到 `sendText` 等于换个壳继续泄露绝对路径；
+   - **Markdown 出口**（`sendMarkdown` / `msgType: 2`）：统一走 `stripMediaImageMarkers()`（剥残余 `[MEDIA:image|…]` 与本地路径图，**保留**上传成功的 `qqbot-media://` 与 `http(s)` 外链图）。
+3. **正则与折行清理铁律（杜绝主线程 ReDoS）**：
+   - 带 `*`/`+` 的多分支交替，**所有分支的首字符必须严格互斥**，且目标片段首尾**不得与外围 `\s*` 重叠匹配空白**（否则未闭合的 `![图](` + 2048 空格会触发超线性回溯阻塞事件循环 5 秒+）。正解：`![alt](` 后与闭合 `)` 前均保留 `\s*` 兼容换行与 `U+00A0`，目标首尾强制非空白（排除 `\s`），内部空格用 `[ \t\u00a0]+` 兼顾普通空格与不间断空格；
+   - `normalizeMarkdownImages()` 清理折行**禁止**使用 `/[ \t]*\r?\n[ \t]*/g`（遇无换行长空格段会退化为平方级回溯，且漏掉单独 `\r`）；统一走线性扫描 `stripLineBreaksAndIndent()`（按 `/\r\n|\r|\n/` 切分后双指针裁 `[ \t]` 缩进，O(n) 保证且保留 `D:/my pics/a.png` 路径内空格）；
+   - 图片路径正则要支持**一层配对圆括号**（`\([^()"\n]*\)`）与尖括号 `<…>`，且可选尾部标题必须放在两个分支之外（支持 `<D:/a.png> "标题"`、`<https://...> "标题"`）；
+   - **生产侧与清理侧共用同一条字面量 `IMG_RE`**，禁止四处手抄漂移；本地图转 `[MEDIA:image|…]` 与混合图片分支重建标记统一走 `encodeMediaMarkerSource()` / `decodeMediaMarkerSource()`（单层配对方括号原样保留、未配对方括号或 `|` 走专用前缀 `qqbot-enc:` 无损往返，不误伤字面量 `enc:` 文件名，绝不粗暴删除 `]` 破坏真实路径）。
+
+### 40.2 回合卡死自愈：以「进展」为准，区分「发车态」与「活跃态」
+
+1. **统一读写口径（`src/session/turn-activity.ts`）**：
+   `turnActive` / `turnDispatched` 的全部置位（`inbound.ts`、`group-hub.ts`、`qq-user-questions.ts`、`outbound.ts`、`ext-capabilities.ts`、`session-manager.ts`）、自愈点（`inbound.ts`、`debounce.ts`、`qq-user-questions.ts`、`group-hub.ts`）与换代复位（`forkCurrentSession`）必须全走 `turn-activity.ts`，漏一处就等于没修。
+2. **插话与忙碌唤醒绝不能刷新卡死时间戳**：
+   分开记录 `turnActiveAt`（仅空闲开新回合时写；插话或忙碌回合再次投递时传 `{ refresh: false }` 不写）与 `turnProgressAt`（仅宿主 `assistant/*`、`tool/*` 真实进展时写），判卡死取 `max(turnActiveAt, turnProgressAt)`。同时用 `turnDispatched` 精确标识「本回合已向宿主发车/排队」，避免首批事件尚未回流前把后续投递误判为空闲回合。
+3. **自愈与换代复位必须带 `{ keepOrigin: true }`**：
+   `turnOrigin` / `turnStartAt` 描述的是「本回合来源」，与「忙不忙」无关。无条件清空会让 `webTurnSilent` 开启时把活回合的后续正文整段吞掉。
+
+### 40.3 并发 `fork`：二态 `boolean` 藏不住三种语义
+
+`SessionManager.forkCurrentSession()` 必须显式返回三态 `'committed' | 'superseded' | 'degraded'`：
+
+| 结果 | 含义 | `setModelOverride` / `startNewSession` 处理 |
+|---|---|---|
+| `'committed'` | 正常提交，已换新 `childId` 并复位 `turnActive` | 写偏好到新 `record.sessionId` |
+| `'degraded'` | `sessions` 服务缺失或 `fork()` 抛错，旧活跃记录已清理，且经 `sessionEpoch` 确认 `await dispose()` 期间未被并发换代 | 写偏好到 `forkResult.sessionId`，避免口头回复「已切换」但下次恢复仍用旧模型 |
+| `'superseded'` | `await agents.create()` 或 `await dispose()` 期间已被并发重试/重建的新会话取代 | 释放自己多建的 `created` agent，**绝不写偏好也不提前落盘 `presetId`**；`startNewSession` 透传 `'superseded'`、`setModelOverride` 返回 `{ ...route, superseded: true }` 给命令与卡片按钮层（含无可选强度的直切模型按钮）如实回执 |
+
+> **铁律**：跨 `await`（无论是 `agents.create` 还是降级路径的 `handle.dispose`）写回共享会话或偏好（含 `model` 与 `preset`）前，必须校验身份与 `sessionEpoch` 代次，且持久化必须在校验通过后才写；`/bot-new`、`/new`、`/new <preset>` 超时提示须明确告知后台若稍后完成仍可能生效并建议 `/status` 核实。
+
+### 40.4 群会话身份与权限：统一绑定 `record.turnSenderId`（真人入站与主人插话可授权）
+
+1. **唯一真源（注意收口范围）**：主人白名单在 schema 中的唯一真源是 `config.groupAdmin.owners`（顶层 `config.owners` 不存在）。`ownerWhitelistOf()` 收口了 `src/channel-tools.ts` 内的读取；`src/gateway/bootstrap.ts` 等处仍有直接读取 `config.groupAdmin.owners`，全仓排查白名单读取点应搜索 `groupAdmin?.owners` / `groupAdmin.owners`。
+2. **能力包入参与运行时字段同源绑定 `record.turnSenderId`**：
+   - 运行时实际暴露给扩展工具的身份与白名单字段为 `env.user.openid`、`env.user.isOwner`、`env.actorOpenid`、`env.owners`（以及全局工具的 `env.qq.owners`）；严禁拿 `record.senderId`（建会话者，复用永不更新）做权限或给 `env.user.openid` 兜底，否则 `env.owners.includes(env.user.openid)` 会与 `env.user.isOwner` 互相打架；
+   - **真人入站门槛（`isHumanInbound`）**：`inbound.ts` 必须通过 `wakeOriginOf(msg, mwState) === 'message'` 区分真实用户消息与定时/系统合成唤醒；**仅真实用户入站**才允许在空闲新开回合时绑定 `turnSenderId`，或由**主人亲自插话进当前回合（`inbound.ts` `inject` 及 `debounce.ts` `interjectBatch`）**升级 `record.turnSenderId`（主人拍板：支持多步回合中主人在场随时授意/切权限）；合成/定时入站、非主人插话及不进当前回合的静默旁观/低分拦截绝不改写或提权；
+   - **禁止维护与宿主平行的影子 FIFO 身份队列**：旧宿主无 `inject` 忙态排队时，不猜宿主内部出队顺序（影子队列必然面临上限溢出、漏 `followup` 生产者、异步钩子乱序三大结构性错位提权风险），回合结束 `clearTurnActive()` 一律清为 `undefined`（严格 fail-closed）；
+   - **后台/系统唤醒必清身份、立刻置忙且严守实例与句柄边界**：`group-hub`、`qq-user-questions`、`injectToPeer`、`outbound.ts`（`appendWake` 及内容违规降级 `followup`）、`ext-capabilities.ts`（`appendWake`）在空闲投递时均显式置 `turnSenderId = undefined` 并立即 `markTurnDispatched(..., { refresh: !hostBusy })`；其中 `ext-capabilities.ts` 的 `appendWake` 查找目标记录必须限定在**当前 bot 实例**（按 `appId` → 规范化 `dataRoot` → 精确 `cand.agent === agent` 引用匹配，禁止跨实例调用 `findManagerByPeer` 借用他号会话，且查询异常记 `appendWake:lookup` 与投递失败解耦），`outbound.ts` 的 `appendWake` 须校验 `record.agent === agent` 防 `/new` 换代后陈旧句柄污染新会话；
+   - **独立路径不受影响**：入站扩展 `ctx.isOwner` 读触发消息的发送者；卡片按钮回调由 `bootstrap.ts` 现场按 `actor.openid`（点击者）构造 `makeExtCaps`，均独立判权。
+3. **能力包留痕**：`makeExtCaps` 的 `ownerFlag()` 优先采信调用方算好的 `deps.user?.isOwner` / `deps.isOwner`；`restart` 等高敏能力的拒绝分支必须记 `noteDeliver(..., false, err)`。
+
+### 40.5 轮询、去重、缓存自愈与单测防假绿的通用防线
+
+1. **冷却判定必须排在「记 `seen`」前面**（`poll-join-requests.ts`）：先记 `seen` 再判冷却 = 冷却期内数据既没发出又被标成已见 ⇒ **永久丢失**。
+2. **保留「最近 N 条」是 `slice(-N)` 且需保活仍在待审批列表的旧申请**：对象键按活跃度裁剪时，写入前先 `delete obj[k]` 再赋值把活跃键移到键序末尾；当前 API 返回的仍挂起旧申请须置后并入 `seen` 末尾，防止 `pending` 50 条上限裁掉旧项后再被新申请挤出 200 条窗口导致重报；状态文件一律走 `tmp → rename` 原子写；定时轮询内部有 `await` 时必须加单飞锁（`pollBusy`）。
+3. **内存去重缓存须防磁盘清理漂移**（`msg-history.ts`）：`writeDownloadLinks` 命中 `LINKED` 缓存时必须 `existsSync(hit)` 确认清单文件仍在磁盘，若已被 7 天清理删除则失效缓存并重新落盘；`segment-ledger.ts` 截断数组不能当去重表，独立 `seen: Set` 必须封顶（`MAX_PENDING * 4`）。
+4. **单测防假绿 & 环境缺包隔离**：
+   - 严禁用 `/…([^\]]*)…/` 捕获后再断言 `not.toContain(']')` —— 正则本身就不可能捕获 `]`，断言恒真；测多轮去重时必须清零 `lastWakeAt` 避开冷却分支并核验接口调用次数与落盘文件（`join-pending.json`），防止被冷却分支挡成假绿；
+   - 本 checkout 缺少 `@deepseek-ai/dsh-scope` 导致 `SessionManager` 直接导入失败时，可在专用单测里 `vi.mock('../channel-tools.js', ...)` 隔断对 `@deepseek-ai/dsh-tools` 的间接依赖，照样对 `SessionManager` 真逻辑做端到端回归测试（参考 `src/session/session-manager-fork.test.ts`）；**构造真实 `SessionManager` 的测试必须同时 mock `node:os` 的 `homedir()` 到临时目录**，防止 `ModelResolver → PrefsStore.migrateLegacy()` 读取并改名开发者真实 `~/.dsh-qqbot/model-prefs.json`（只改 `DSH_HOME` 无效）。
+
+### 40.6 本批显式延后清单（留给 Batch 2 / 后续迭代）
+
+- `src/features/local-embed.ts`：4 处向量缓存键纳入嵌入模式（区分词法向量与模型语义向量）+ `checkModelAssets` 30s 缓存，配独立缓存回归测试（Batch 2）。
+- `src/channel-tools.ts`：`applyExtDisabledRestrict` 的 ESM `require` 改顶层静态 `import` + `WeakMap`、`context_compact(keep:0)` 改 `Number.isFinite`（Batch 2）。
+- `src/features/schedule-store.ts`：模块级 `_primaryDir` 多实例隔离核查（承接 §39.6，Batch 2）。
+- `src/session/turn-activity.ts`：区分超 20 分钟静默工具调用与真卡死（依赖宿主工具运行态协议增强，保留 20 分钟默认阈值与 `QQBOT_TURN_STALE_MS` 配置，后续迭代跟进）。
+

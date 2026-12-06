@@ -151,6 +151,9 @@ export function modelCommand({ manager, config }: CommandDeps): SlashCommand {
           //   原来这里无条件回 "思考强度: xxx / 已生效"，可那句档位可能已经被丢掉了
           //   （模型不支持），用户按假回执去排查只会更困惑。
           const applied = await manager.setModelOverride(scope, peerId, { provider, model: hit.id, effort: explicitEffort });
+          if (applied.superseded) {
+            return '⚠️ 本次模型切换已被更新的操作取代，未生效（请以当前会话模型为准）。';
+          }
           const effortLine = applied.effort
             ? '思考强度: ' + applied.effort
             : '思考强度: （该模型不支持 "' + explicitEffort + '"，已不设档位）';
@@ -165,7 +168,10 @@ export function modelCommand({ manager, config }: CommandDeps): SlashCommand {
             if (m2) return m2;
           }
         } catch { /* 拿不到 target 就直切 */ }
-        await manager.setModelOverride(scope, peerId, { provider, model: hit.id });
+        const applied = await manager.setModelOverride(scope, peerId, { provider, model: hit.id });
+        if (applied.superseded) {
+          return '⚠️ 本次模型切换已被更新的操作取代，未生效（请以当前会话模型为准）。';
+        }
         return '✅ 模型已切换: ' + provider + '/' + model + '\n立即生效，对话上下文保留。';
     },
   };

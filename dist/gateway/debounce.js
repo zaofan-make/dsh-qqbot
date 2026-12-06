@@ -1,3 +1,4 @@
+import { healStuckTurn } from '../session/turn-activity.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { dataRootOf, stickerDirOf } from './data-root.js';
 import { handleInbound, buildQuotePart } from '../transport/inbound.js';
@@ -389,6 +390,15 @@ export function debounceLayer(config, manager, logger, cooldownAt) {
                 : String(f0.msg.senderId ?? '');
             if (recPeer) {
                 const busyRec = manager.findByPeer(fKind === 'group' ? 'group' : 'c2c', recPeer);
+                // ★ 2026-12-06（fork 移植）：判忙之前先自愈 —— `turn/end` 一旦丢了（`/new` fork 是最典型的
+                //   丢法），`turnActive` 会永远为真，这里就一直判忙、消息全攒着**永不派发**，
+                //   该会话彻底哑掉、只有重启才恢复。
+                if (busyRec && healStuckTurn(busyRec)) {
+                    try {
+                        console.warn('[debounce] 卡死回合标记已自愈 peer=' + recPeer + '（turn/end 丢失？）');
+                    }
+                    catch { /* ignore */ }
+                }
                 if (busyRec?.turnActive) {
                     // ★★ 插话模式(2026-10-07 主人定, 设置项 behavior.debounce.busySendMode) ——
                     //   排队(默认/现状) vs 插话。插话 = 消息**照样先聚合**(静默秒数/条数上限都不变),
@@ -412,6 +422,22 @@ export function debounceLayer(config, manager, logger, cooldownAt) {
                             rules: config.injectRules,
                             imageHint: config.imageHint !== false,
                         })) {
+                            // ★ 2026-12-06（主人定 + CodeRabbit 第八轮 Minor）：防抖直注成功时与 inbound.ts 共用同一授权口径——
+                            //   仅当本批成功进入当前回合的消息里存在白名单主人发言时，升级当前回合归属为该主人；
+                            //   非主人消息绝不升级。
+                            try {
+                                const owners = Array.isArray(config.groupAdmin?.owners) ? config.groupAdmin.owners.map(String) : [];
+                                if (owners.length > 0) {
+                                    for (let i = pre.length - 1; i >= 0; i -= 1) {
+                                        const sid = String(pre[i]?.msg?.senderId ?? '');
+                                        if (sid && owners.includes(sid)) {
+                                            busyRec.turnSenderId = sid;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            catch { /* ignore */ }
                             clearTimer(w);
                             windows.delete(key);
                             // 与正常派发同款: 清群历史缓存 —— 免得这批消息这轮插过、下轮又被当 [历史] 打包一遍

@@ -11,6 +11,9 @@ export declare class SessionManager {
     private readonly config;
     private readonly logger;
     private sessions;
+    /** 每会话 key 的换代单调代次（用于识别 await dispose/create 期间是否已被并发重建或替换） */
+    private readonly sessionEpoch;
+    private bumpEpoch;
     private readonly evictor;
     private readonly modelResolver;
     /** QQ 通道发送能力(由 bootstrap 注入)；仅作为 qqChannel service 暴露给通道工具，不在此注册工具 */
@@ -94,7 +97,9 @@ export declare class SessionManager {
      * ⚠️ 2026-09-11 主人定: 模型偏好改为绑定会话(sessionId)——override 存到 fork 后的
      *    新会话 id, 使新会话/新档不再继承 peer 级旧偏好(修复"新建会话默认火山")。
      */
-    setModelOverride(scope: ChatScope, peerId: string, inputRoute: ModelRoute): Promise<ModelRoute>;
+    setModelOverride(scope: ChatScope, peerId: string, inputRoute: ModelRoute): Promise<ModelRoute & {
+        superseded?: boolean;
+    }>;
     /**
      * 开新会话(2026-09-08 修 /bot-new 假实现; 同日加 preset 切换):
      * 当前会话 fork 成 childId(旧会话存档为 parent, 磁盘记录仍在可回看),
@@ -103,12 +108,12 @@ export declare class SessionManager {
      * presetId 给定时: 记录该会话的 preset 覆盖并用于新档(如 /new code 切人格);
      * 不传则沿用当前生效 preset(config 或之前会话覆盖)。
      * 无活跃记录(会话损坏/重启后没聊过)时不再失败: 轮换 sessionId 直接另起新档。
-     * @returns 'forked'=从当前会话 fork 出新档 | 'rotated'=无活跃记录另起全新档 | 'failed'=创建失败
+     * @returns 'forked'=从当前会话 fork 出新档 | 'rotated'=无活跃记录另起全新档 | 'superseded'=被更新的并发操作取代 | 'failed'=创建失败
      */
     startNewSession(scope: ChatScope, peerId: string, inherit?: boolean, presetId?: string, fallback?: {
         replyTarget?: ReplyTarget;
         senderId?: string;
-    }): Promise<'forked' | 'rotated' | 'failed'>;
+    }): Promise<'forked' | 'rotated' | 'superseded' | 'failed'>;
     /** 当前会话生效 preset: 会话覆盖(/new 指定) > config.preset */
     private effectivePreset;
     /** 当前会话实际生效的人格(展示用): 会话记录 agentPreset(已挂载) > effectivePreset */
