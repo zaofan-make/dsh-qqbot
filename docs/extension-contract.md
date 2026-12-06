@@ -746,7 +746,7 @@ export async function onInbound(ctx, next) {
 
 ---
 
-## 5. 三条容易踩的坑
+## 5. 四条容易踩的坑
 
 1. **`text` 同名冲突（只有入站侧）**：入站 `ctx.text` = **当前这条消息的正文**（读）；
    其余四套 `env.text('...')` = **发一条纯文本**。入站侧要发文本请走 `ctx.caps.text('...')`。
@@ -754,6 +754,13 @@ export async function onInbound(ctx, next) {
    `markdown` 会真发群、`appendWake` 会唤醒一轮 AI、`api()` 走网络。
 3. **能力包"只补不覆盖"**：插件往你的 `ctx` 上合并能力时，判据是"**值为 undefined 才补**"
    （中间件 ctx 上不少键存在但值是 undefined）。你自己已经定义的同名成员不会被抢走。
+4. **别用 `ctx.isLastChunk` 当开关（出站侧）**：普通发送路径**不提供**该字段，
+   `makeOutboundCtx()` 会把它算成 `false` ⇒ 你写 `if (ctx.isLastChunk === false) return next()`
+   就会**每条都在第一行退出**，表现为「扩展装载成功却从不生效」，**且没有任何日志**
+   （内核只在整个进程里打一次 warn，很容易被日志级别过滤掉）。
+   **要用 `ctx.phase === 'turnEnd'`** —— 那才是"回合真正结束、正文是最终版"的时刻。
+   > 真实案例（2026-12）：三个扩展（情绪漂移 / 小脾气 / 清理）因为这一行，
+   > 从上线起就没跑过一次，直到半年后有人对着日志逐条排查才发现。
 
 ---
 
