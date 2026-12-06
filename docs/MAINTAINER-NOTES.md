@@ -5585,3 +5585,64 @@ if (byFile.size === 0) byFile.set(storePath, {});
 - 一旦真的出现"双模块实例"（如 `?hot=` 热重载）或另一个进程写盘，**插件读侧会停在旧缓存**。
   要根治得加节流的指纹校验或重载钩子，本模块不擅自做（每个回合 stat 一次不值得）。
 - **出现"面板改了但 AI 没变"的症状，先重启宿主**，别去怀疑存储层。
+
+---
+
+## §40 PR #125（Batch 1）五轮审查沉淀 —— 隐私防线、回合自愈与异步竞态（2026-12-06）
+
+> 一句话：**修安全/并发/正则类 bug 时，最容易「修掉旧洞、顺手挖出新洞」** —— PR #125 前后经历五轮审查，其中七条问题都是上一轮修复自己引入的。以下 6 条铁律直接固化为后续改动的必查清单。
+
+### 40.1 出站图片隐私：全部出口一个都不能漏，且正则绝不能埋 ReDoS
+
+1. **出口必须枚举全，绝不遗漏「引用消息」与降级分支**：
+   `bootstrap.ts` 的 `sendMarkdown` 共有 **6 条**真正往 QQ 发消息的出口（引用 md、引用纯文本、正常 md、正常纯文本、转主动 md、被动/主动纯文本及 wakeup）。漏掉引用分支 `refBody`，上传失败的本地路径就会从引用回复裸进群。
+2. **两条清理函数严禁混用**：
+   - **纯文本出口**（`sendText` / `msgType: 0` / `toPlainText` 前）：统一走 `markdownImagesToPlainPlaceholder()`（把所有 markdown 图与 `[MEDIA:image|…]` 折成不含路径的 `[图片]`）。**禁止用 `stripMarkdownImagesForPlainText()`** —— 后者面向 `sendRichOutbound`，会把本地路径吐成 `[MEDIA:image|D:\…]`，直接送到 `sendText` 等于换个壳继续泄露绝对路径；
+   - **Markdown 出口**（`sendMarkdown` / `msgType: 2`）：统一走 `stripMediaImageMarkers()`（剥残余 `[MEDIA:image|…]` 与本地路径图，**保留**上传成功的 `qqbot-media://` 与 `http(s)` 外链图）。
+3. **正则铁律（防止修隐私引出主线程 ReDoS）**：
+   - 带 `*`/`+` 的多分支交替，**所有分支的首字符必须严格互斥**。例如 `(?:\\.|[^\[\]]|...)*` 中 `\\.` 与 `[^\[\]]` 对反斜杠 `\` 重叠，48 个未闭合反斜杠就会让 V8 指数级回溯阻塞事件循环 3 秒+；正解是普通字符类排除反斜杠：`(?:\\.|[^\\\[\]]|\[(?:\\.|[^\\\[\]])*\])*`；
+   - 图片路径正则要支持**一层配对圆括号**（`(?:[^()\n]|\([^()\n]*\))+`）和尖括号 `<…>`，否则 `D:/pics/(old)/Users/Alice/a.png` 会在第一个 `)` 处截断，把 `/Users/Alice/a.png)` 泄露到群里；
+   - **同语义正则必须抽成单一常量**（`MD_ALT_SRC` / `MD_IMG_PLAIN_RE`），禁止在 4 个函数里各抄一遍导致漂移。
+
+### 40.2 回合卡死自愈：以「进展」为准，不以「尝试」为准
+
+1. **统一读写口径（`src/session/turn-activity.ts`）**：
+   `turnActive` 的全部置位（5 处：`inbound.ts` ×2、`group-hub.ts`、`qq-user-questions.ts`、`outbound.ts`）、自愈点（3 处：`inbound.ts`、`debounce.ts`、`qq-user-questions.ts`）与换代复位（`forkCurrentSession`）必须全走 `turn-activity.ts`，漏一处就等于没修。
+2. **插话绝不能刷新卡死时间戳**：
+   分开记录 `turnActiveAt`（真正开新回合时写，插话传 `{ refresh: false }` 不写）与 `turnProgressAt`（仅宿主 `assistant/*`、`tool/*` 真实进展时写），判卡死取 `max(turnActiveAt, turnProgressAt)`。否则用户越着急连发消息，时间戳越被不停续命，会话永远哑掉。
+3. **自愈与换代复位必须带 `{ keepOrigin: true }`**：
+   `turnOrigin` / `turnStartAt` 描述的是「本回合来源」，与「忙不忙」无关。无条件清空会让 `webTurnSilent` 开启时把活回合的后续正文整段吞掉。
+
+### 40.3 并发 `fork`：二态 `boolean` 藏不住三种语义
+
+`SessionManager.forkCurrentSession()` 必须显式返回三态 `'committed' | 'superseded' | 'degraded'`：
+
+| 结果 | 含义 | `setModelOverride` / `startNewSession` 处理 |
+|---|---|---|
+| `'committed'` | 正常提交，已换新 `childId` 并复位 `turnActive` | 写偏好到新 `record.sessionId` |
+| `'degraded'` | `sessions` 服务缺失或 `fork()` 抛错，旧活跃记录已清理 | 写偏好到 `this.currentSessionId(key)`，避免口头回复「已切换」但下次恢复仍用旧模型 |
+| `'superseded'` | `await agents.create()` 期间已被并发重试的另一次 `fork` 取代 | 释放自己多建的 `created` agent，**绝不写偏好**（防止覆盖胜出会话） |
+
+> **铁律**：跨 `await` 写回共享记录前必须做身份校验（`this.sessions.get(key) === record && record.sessionId === forkStartSessionId`），且校验必须排在 `modelResolver.setSessionId()` **之前**。
+
+### 40.4 群会话身份与权限：`senderId` 是建群档的人，不是当前发言人
+
+1. **唯一真源**：主人白名单只读 `config.groupAdmin.owners`（收口在 `ownerWhitelistOf()`）；顶层 `config.owners` 在 schema 里根本不存在。
+2. **禁止拿 `record.senderId` 判权限**：群会话复用时 `senderId` 永远停在建会话那个人（往往是主人）。必须按 `record.lastSenderId` 判定；拿不到一律 **fail-closed 返回 `false`** 并落盘诊断日志。
+3. **并发写身份必须带单调序号**：`handleInbound` 并发时，旧消息可能在评分 / `whenIdle()` 上 `await` 很久，醒来后不能把 `lastSenderId` 改回旧人。正解：**入口同步分配 `const mySeq = ++inboundSeq`，拿到 `record` 后立刻一次性写入**（仅 `mySeq > record.lastInboundSeq` 才覆盖）。
+4. **能力包与拒绝留痕**：`makeExtCaps` 的 `ownerFlag()` 优先采信调用方算好的 `deps.user?.isOwner` / `deps.isOwner`；`restart` 等高敏能力的拒绝分支必须同时记 `noteDeliver(..., false, err)`，保持失败可观测。
+
+### 40.5 轮询、去重与单测防假绿的四条通用防线
+
+1. **冷却判定必须排在「记 `seen`」前面**（`poll-join-requests.ts`）：先记 `seen` 再判冷却 = 冷却期内数据既没发出又被标成已见 ⇒ **永久丢失**。
+2. **保留「最近 N 条」是 `slice(-N)` 不是 `slice(0, N)`**：对象键按活跃度裁剪时，写入前先 `delete obj[k]` 再赋值把活跃键移到键序末尾；状态文件一律走 `tmp → rename` 原子写；定时轮询内部有 `await` 时必须加单飞锁（`pollBusy`），防止两轮重叠双报。
+3. **截断数组不能当去重表，独立 `Set` 必须有界**（`segment-ledger.ts`）：`items` 截断后被挤出的 id 会漏判重；改用 `seen: Set` 后必须封顶（`MAX_PENDING * 4` 按插入序淘汰最旧），防永不唤醒的会话缓慢吃光内存。
+4. **单测防假绿 & 环境缺包隔离**：
+   - 严禁用 `/…([^\]]*)…/` 捕获后再断言 `not.toContain(']')` —— 正则本身就不可能捕获 `]`，断言恒真；测生成侧防线时，必须断言**完整精确输出**并串接消费侧清理函数端到端验证；
+   - 本 checkout 缺少 `@deepseek-ai/dsh-scope` 导致 `SessionManager` 直接导入失败时，可在专用单测里 `vi.mock('../channel-tools.js', ...)` 隔断对 `@deepseek-ai/dsh-tools` 的间接依赖，照样对 `SessionManager` 真逻辑做端到端回归测试（参考 `src/session/session-manager-fork.test.ts`）。
+
+### 40.6 本批显式延后清单（留给 Batch 2）
+
+- `src/features/local-embed.ts`：区分词法兜底分数与模型语义分数；4 处向量缓存键纳入嵌入模式，并同步补齐缓存回归测试（影响仅限当前进程，重启即清）。
+- `src/features/schedule-store.ts`：模块级 `_primaryDir` 多实例隔离核查（承接 §39.6）。
+
