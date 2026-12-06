@@ -230,7 +230,7 @@ export class ModelSwitcherController {
      *
      * 另给一个「默认(跳过)」——注意：默认 ≠ 关闭思考。
      */
-    async sendEffortCard(target, scope, peerId, opts) {
+    async sendEffortCard(target, scope, peerId) {
         const pending = pendingEffort.get(`${scope}:${peerId}`);
         if (!pending)
             return '没有待选强度的模型，先发 /model 选一个';
@@ -253,16 +253,10 @@ export class ModelSwitcherController {
                 provider: pending.provider,
                 model: pending.model,
             });
-            const resultMsg = applied.superseded
-                ? '⚠️ 本次模型切换已被更新的操作取代，未生效（请以当前会话模型为准）。'
-                : `✅ 模型已切换: ${pending.name}\n${applied.effort ? `思考强度：${applied.effort}` : '思考强度：（该模型没有可选的档位，未设置）'}\n立即生效，对话上下文保留。`;
-            if (opts?.sendDirectResult) {
-                try {
-                    await this.sender.sendMarkdown(target, resultMsg);
-                }
-                catch { /* ignore */ }
-            }
-            return resultMsg;
+            const line = applied.effort
+                ? `思考强度：${applied.effort}`
+                : '思考强度：（该模型没有可选的档位，未设置）';
+            return `✅ 模型已切换: ${pending.name}\n${line}\n立即生效，对话上下文保留。`;
         }
         const mk = (label, data, style) => ({
             id: data,
@@ -323,12 +317,8 @@ export class ModelSwitcherController {
                     }
                 }
                 if (effPick === 'skip') {
-                    const appliedSkip = await this.manager.setModelOverride(scope, peerId, { provider: pending.provider, model: pending.model });
+                    await this.manager.setModelOverride(scope, peerId, { provider: pending.provider, model: pending.model });
                     pendingEffort.delete(`${scope}:${peerId}`);
-                    if (appliedSkip.superseded) {
-                        await this.sender.sendMarkdown(target, '⚠️ 本次模型切换已被更新的操作取代，未生效（请以当前会话模型为准）。');
-                        return true;
-                    }
                     await this.sender.sendMarkdown(target, `✅ 模型已切换: ${pending.name}
 思考强度：模型默认档`);
                     return true;
@@ -349,10 +339,6 @@ export class ModelSwitcherController {
                         provider: pending.provider,
                         model: pending.model,
                     });
-                    if (appliedFallback.superseded) {
-                        await this.sender.sendMarkdown(target, '⚠️ 本次模型切换已被更新的操作取代，未生效（请以当前会话模型为准）。');
-                        return true;
-                    }
                     const line = appliedFallback.effort
                         ? `思考强度：${appliedFallback.effort}`
                         : '思考强度：（该模型没有可选的档位，未设置）';
@@ -365,10 +351,6 @@ export class ModelSwitcherController {
                 //   这时候再回「思考强度：xxx / 已生效」就是假回执。
                 const applied = await this.manager.setModelOverride(scope, peerId, { provider: pending.provider, model: pending.model, effort });
                 pendingEffort.delete(`${scope}:${peerId}`);
-                if (applied.superseded) {
-                    await this.sender.sendMarkdown(target, '⚠️ 本次模型切换已被更新的操作取代，未生效（请以当前会话模型为准）。');
-                    return true;
-                }
                 const effortLine = applied.effort
                     ? `思考强度：${applied.effort}\n立即生效，对话上下文保留。`
                     : `思考强度：（该模型不支持 "${effort}"，已不设档位）\n立即生效，对话上下文保留。`;
@@ -416,9 +398,7 @@ export class ModelSwitcherController {
                 model: pick.id,
                 name: pick.name || pick.id,
             });
-            // ★ 2026-12-06（CodeRabbit 第八轮 Minor）：无可选档位时直接切完模型，把结果（成功或 superseded）发给用户；
-            //   有可选档位时只发强度卡片，不发多余状态文本。
-            await this.sendEffortCard(target, scope, peerId, { sendDirectResult: true });
+            await this.sendEffortCard(target, scope, peerId);
             return true;
         }
         catch (err) {

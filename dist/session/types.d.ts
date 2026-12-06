@@ -107,52 +107,8 @@ export interface SessionRecord {
     agentPreset?: string;
     /** 会话内最近一次真实入站(QQ 收到消息)时间戳; 定时注入/injectToPeer 不刷新 → 「适配主动」用它判最近 */
     lastInboundAt?: number;
-    /**
-     * **当前回合的权限归属者**（2026-12-06 · 主人定 + 审查闭环）。
-     *
-     * 语义：
-     *   1. 绝不能用 `senderId`（建会话者，复用时永不更新）；
-     *   2. 新开回合（`followup`）时绑定到发起人；
-     *   3. 回合进行中**主人亲自插话进当前回合（`inject` / 防抖 `interjectBatch`）**时，允许升级为该主人
-     *      （支持主人在场中途授意/切权限）；非主人插话与不进当前回合的静默旁观/低分拦截绝不改写；
-     *   4. 后台/定时/扩展/提问卡片唤醒置 `undefined` 并置忙（fail-closed）；
-     *   5. 回合结束（`clearTurnActive`）与换代/自愈（`resetTurnState`）一律清为 `undefined`
-     *      （不维护与宿主平行的影子 FIFO 队列，避免任何溢出、漏登记或异步乱序错配提权）。
-     */
-    turnSenderId?: string;
-    /** LLM 回合进行中标记: 入站预占位或出站事件期间=true, turn/end 复位 → debounce 见它忙就把新消息全攒着 */
+    /** LLM 回合进行中标记: 出站事件(assistant/tool)期间=true, turn/end 复位 → debounce 见它忙就把新消息全攒着 */
     turnActive?: boolean;
-    /**
-     * 宿主**已真正领到消息并启动/运行回合**（2026-12-06 · CodeRabbit 第九轮 Major）。
-     *
-     * 与 `turnActive` 的区别：`inbound.ts` 在 `await buildAggregateBlocks` / `await callWakeHooks`
-     * 之前会预先置 `turnActive = true` 通知防抖层；期间宿主其实尚未收到 `followup`（可能仍空闲）。
-     * 后台唤醒判断是否"已有宿主回合在跑"必须看 `turnDispatched`（仅在同步调用 `followup` 或收到
-     * 宿主 `assistant/*`、`tool/*` 真实进展事件时置 `true`，`clearTurnActive` 置 `false`），
-     * 避免后台唤醒在 `inbound.ts` 的 `await` 窗口抢跑时误以为已有主人回合而继承主人身份。
-     */
-    turnDispatched?: boolean;
-    /**
-     * 最近一次置 `turnActive = true` 的时刻（2026-12-06 加）。
-     *
-     * 用途：`turn/end` 一旦丢了（`/new` fork 换掉 sessionId 是最典型的），`turnActive` 会永远为真，
-     * 该会话后面每条消息都被当成"插话"塞进队列，**只有重启才能恢复**。
-     * 有了时间戳就能做超时自愈（见 `session/turn-activity.ts` 的 `isTurnStale` / `healStuckTurn`）。
-     * 没有这个字段的老记录一律"不算卡死"—— 没有依据不乱清。
-     */
-    turnActiveAt?: number;
-    /**
-     * **宿主**最近一次真正有进展的时刻（2026-12-06 加，配合 `turnActiveAt` 做卡死判定）。
-     *
-     * 为什么不能只用 `turnActiveAt`：入站每来一条消息都会把它刷新一遍 —— 只要用户持续说话
-     * （间隔小于阈值），卡死判定就**永远不会命中**，会话永远哑着。
-     * 所以分开记：
-     *   · `turnActiveAt`  = 「**开启**这个回合的时刻」（只有真正新开回合才写，插话不写）；
-     *   · `turnProgressAt` = 「宿主有动静」（`assistant/*`、`tool/*` 事件才写）。
-     * 卡死判定取两者的**较大值**：长工具期间有 `tool/call`→`tool/result` 撑着不会误判；
-     * `turn/end` 丢了之后用户再怎么发消息也刷不新手戳，超时就能自愈。
-     */
-    turnProgressAt?: number;
     /**
      * 本回合已插话几次（2026-10-09 加，用于**逐次缩短**插话提示省 token）：
      * 0/undefined = 还没插过 → 用完整提示；≥1 → 用更短的提示（语义已在上下文里）。

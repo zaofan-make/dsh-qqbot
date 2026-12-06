@@ -14,7 +14,7 @@
  *
  * ⚠️ 本地手改功能: 同步纪律同 middleware-setup(改完保持 src 与部署 dist 一致)。
  */
-import { mkdirSync, readFileSync, writeFileSync, existsSync, renameSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { pushPendingJoinRequest } from './group-join-request.js';
 import { notifyGroupHub, wakeHubAgent, safeAppendUserMessage, wakeSessionAgent } from './group-hub.js';
@@ -59,21 +59,15 @@ function saveState(config, s) {
     try {
         const p = statePath(config);
         mkdirSync(join(p, '..'), { recursive: true });
-        // ★ 2026-12-06（审计 1.6）：**必须留「最近」的 N 个**。
-        //   原来两处都是 `slice(0, N)` —— 留下的是最旧的：每群第 201 条之后的 id 永远写不进去
-        //   ⇒ 重启后这些申请又被当成"没见过"，**整批重报**；群列表同理，第 31 个群之后的记录直接丢。
-        const gids = Object.keys(s.seen).slice(-30);
+        // 只保留最近 30 个群, 每群最近 200 个 seen id(防文件膨胀)
+        const gids = Object.keys(s.seen).slice(0, 30);
         const seen = {};
         for (const g of gids) {
             const arr = s.seen[g];
             if (arr)
-                seen[g] = arr.slice(-200);
+                seen[g] = arr.slice(0, 200);
         }
-        // 原子写（tmp → rename）：避免进程正好在写的时候被读到半截 JSON，
-        // 那一读会把整份当空表 ⇒ 全部申请重报一遍。
-        const tmp = p + '.' + process.pid + '.tmp';
-        writeFileSync(tmp, JSON.stringify({ seen, lastWakeAt: s.lastWakeAt }, null, 1), 'utf8');
-        renameSync(tmp, p);
+        writeFileSync(p, JSON.stringify({ seen, lastWakeAt: s.lastWakeAt }, null, 1), 'utf8');
     }
     catch { /* 落盘失败不阻断 */ }
 }
@@ -141,25 +135,20 @@ export function startJoinRequestPolling(manager, config, logger) {
                 // 已见过的 = pending 里共享的 + 本群 state 里见过的
                 const known = new Set([...pendingSeenIds(gid), ...(state.seen[gid] ?? [])]);
                 const fresh = list.filter((it) => it?.join_request_id && !known.has(it.join_request_id));
+                // 更新 state.seen(见过即记, 无论是否唤醒)
+                if (fresh.length > 0) {
+                    state.seen[gid] = [...(state.seen[gid] ?? []), ...fresh.map((f) => f.join_request_id)].slice(0, 200);
+                    persist();
+                }
                 if (fresh.length === 0)
                     continue;
                 // 攒批防打扰: 同一群两次唤醒之间至少隔 intervalMin 分钟(新申请攒着下轮再报)
-                // ★★ 2026-12-06（审计 1.6）：**冷却判断必须排在"记 seen"前面**。
-                //   原来先把 fresh 写进 state.seen、再判冷却 —— 冷却期这几条既没进 pending、
-                //   又被标成"见过" ⇒ 下一轮 known 里就有它们、不再是 fresh ⇒ **永久丢失**。
-                //   注释写着"攒着下轮再报"，实际一条都没报出来。
                 const minGap = (poll.intervalMin ?? 5) * 60_000;
                 const lastWake = state.lastWakeAt[gid] ?? 0;
                 if (now - lastWake < minGap) {
-                    logger.info(`[join-poll] ${gid.slice(0, 8)}… 新增${fresh.length}条, 冷却中(距上次唤醒 ${Math.round((now - lastWake) / 1000)}s)暂缓 —— 不记 seen, 留到下轮`);
+                    logger.info(`[join-poll] ${gid.slice(0, 8)}… 新增${fresh.length}条, 冷却中(距上次唤醒 ${Math.round((now - lastWake) / 1000)}s)暂缓`);
                     continue;
                 }
-                // 真要报了才记 seen（并且只留**最近** 200 条）
-                // ★ 2026-12-06（CodeRabbit）：先 delete 再赋，把这个群**移到键序末尾** —— 否则 saveState 的 `slice(-30)` 是按**首次插入顺序**裁，活跃的群会被当成最旧的丢掉。
-                const prevSeen = state.seen[gid] ?? [];
-                delete state.seen[gid];
-                state.seen[gid] = [...prevSeen, ...fresh.map((f) => f.join_request_id)].slice(-200);
-                persist();
                 // 组装待办条目(与事件链路同形, 落盘共享)
                 const items = fresh.map((it) => ({
                     group_openid: gid,
@@ -209,18 +198,6 @@ export function startJoinRequestPolling(manager, config, logger) {
         //   hubNotify    → 注入群管会话(web 可见, 不唤醒; 与 wakeLlm 互斥——唤醒优先)
         //   notifyGroup  → 通知普通群(申请所在群会话 append 一条, web 可见, 不唤醒 AI)
         //   wakeGroup    → 唤醒【普通群】AI(申请所在群会话的 AI 起来处理; 2026-09-11 主人要求拆分)
-        // ★ 2026-12-06（审计 1.6）：**每个群要有自己那段明细**。
-        //   原来下面「通知普通群 / 唤醒普通群」都只取 `wakeTargets[0]` ⇒ 两个群同时有申请时，
-        //   第二个群既不会被通知、也不会被唤醒，它的申请只出现在**发到第一个群**的汇总里。
-        const perGroup = wakeTargets.map(({ gid, items }) => {
-            const ls = [`【审批轮询】群 …${gid.slice(-6)} 有 ${items.length} 个新的入群申请:`];
-            for (const it of items) {
-                const src = it.apply_source === 'invited' ? '被邀请' : '主动申请';
-                ls.push(`· ${it.username ?? '(未知昵称)'}(${src})${it.verify_message ? ` 验证「${it.verify_message}」` : ''}${it.risk_tips ? ` ⚠️${it.risk_tips}` : ''}`);
-            }
-            ls.push(`(回复我处理, 如: 通过 ${items[0]?.username ?? '该申请人'})`);
-            return { gid, items, text: ls.join('\n') };
-        });
         const first = wakeTargets[0];
         if (first) {
             if (poll.wakeLlm !== false) {
@@ -249,58 +226,33 @@ export function startJoinRequestPolling(manager, config, logger) {
             // 通知普通群(独立开关, 默认 false): 申请所在群会话 append 一条(web 可见, **不唤醒 AI**)
             // 2026-09-11 主人要求拆分: 原实现走 handleInbound 会唤醒普通群 AI 并可能发 QQ 消息;
             // 现在「通知普通群」只做 web 可见, 唤醒由独立开关 wakeGroup 控制。
-            // ★ 2026-12-06：**逐群**，每群发自己那段明细（原来只发第一个群）。
             if (poll.notifyGroup !== false) {
-                for (const g of perGroup) {
-                    // eslint-disable-next-line no-await-in-loop
-                    const rec = await groupRecOf(manager, g.gid, g.items[0]?.member_openid ?? 'master');
-                    if (rec) {
-                        // eslint-disable-next-line no-await-in-loop
-                        const r = await safeAppendUserMessage(rec.agent, g.text, logger);
-                        logger.info(`[join-poll] 普通群已通知(notifyGroup, 不唤醒): ${g.gid.slice(0, 8)}… ${r}`);
-                    }
-                    else {
-                        logger.warn?.(`[join-poll] 普通群会话不可用(notifyGroup 跳过): ${g.gid.slice(0, 8)}…`);
-                    }
+                const rec = await groupRecOf(manager, first.gid, first.items[0]?.member_openid ?? 'master');
+                if (rec) {
+                    const r = await safeAppendUserMessage(rec.agent, summary, logger);
+                    logger.info(`[join-poll] 普通群已通知(notifyGroup, 不唤醒): ${r}`);
+                }
+                else {
+                    logger.warn?.(`[join-poll] 普通群会话不可用(notifyGroup 跳过): ${first.gid.slice(0, 8)}…`);
                 }
             }
             // 唤醒普通群 AI(独立开关, 默认 false): followup 申请所在群会话的 AI
             // 2026-09-11 主人确认: 【入群申请】=消息注记(不唤醒), 【审批轮询】=系统提醒(唤醒), 两者不同用途, 不互斥不去重。
             if (poll.wakeGroup !== false) {
-                for (const g of perGroup) {
-                    // eslint-disable-next-line no-await-in-loop
-                    const rec = await groupRecOf(manager, g.gid, g.items[0]?.member_openid ?? 'master');
-                    if (rec) {
-                        // eslint-disable-next-line no-await-in-loop
-                        const w = await wakeSessionAgent(manager, rec.sessionId, logger, `${g.text}\n\n可回复我处理(如: 查看入群申请 / 通过 某人 / 拒绝 某人)`);
-                        logger.info(`[join-poll] 唤醒普通群 AI: ${g.gid.slice(0, 8)}… ${w}`);
-                    }
-                    else {
-                        logger.warn?.(`[join-poll] 普通群会话不可用(wakeGroup 跳过): ${g.gid.slice(0, 8)}…`);
-                    }
+                const rec = await groupRecOf(manager, first.gid, first.items[0]?.member_openid ?? 'master');
+                if (rec) {
+                    const w = await wakeSessionAgent(manager, rec.sessionId, logger, `${summary}\n\n可回复我处理(如: 查看入群申请 / 通过 某人 / 拒绝 某人)`);
+                    logger.info(`[join-poll] 唤醒普通群 AI: ${w}`);
+                }
+                else {
+                    logger.warn?.(`[join-poll] 普通群会话不可用(wakeGroup 跳过): ${first.gid.slice(0, 8)}…`);
                 }
             }
         }
     }
-    // ★ 2026-12-06（审查 S-b）：**单飞锁**。逐群唤醒后每轮可能多花几秒（每群一次
-    //   `wakeSessionAgent`），30s 的 TICK_MS 下两轮可能重叠；重叠时两轮都会在
-    //   `await client.listJoinRequests()` 之后、写 `seen` 之前读到同一批 fresh
-    //   ⇒ 同一条申请**报两次、唤醒两次**（群里两条重复提醒）。
-    let pollBusy = false;
-    const safePoll = async () => {
-        if (pollBusy)
-            return;
-        pollBusy = true;
-        try {
-            await pollOnce();
-        }
-        finally {
-            pollBusy = false;
-        }
-    };
-    const timer = setInterval(() => { void safePoll(); }, TICK_MS);
+    const timer = setInterval(() => { void pollOnce(); }, TICK_MS);
     timer.unref?.();
-    void safePoll();
+    void pollOnce();
     const poll = config.groupAdmin?.pollJoinRequests;
     logger.info(`[join-poll] started (enabled=${poll?.enabled} interval=${poll?.intervalMin}min minCount=${poll?.minCount} wakeLlm=${poll?.wakeLlm} hubNotify=${poll?.hubNotify} notifyGroup=${poll?.notifyGroup} wakeGroup=${poll?.wakeGroup})`);
     return () => {

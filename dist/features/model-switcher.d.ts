@@ -88,9 +88,7 @@ export declare class ModelSwitcherController {
      *
      * 另给一个「默认(跳过)」——注意：默认 ≠ 关闭思考。
      */
-    sendEffortCard(target: Parameters<QQBotSender['sendMarkdownWithKeyboard']>[0], scope: 'group' | 'c2c', peerId: string, opts?: {
-        sendDirectResult?: boolean;
-    }): Promise<string>;
+    sendEffortCard(target: Parameters<QQBotSender['sendMarkdownWithKeyboard']>[0], scope: 'group' | 'c2c', peerId: string): Promise<string>;
     /** interaction 回调：`mdl:<page>:<idx|prev|next>`。@returns true=已消费 */
     handleInteraction(event: unknown, target: Parameters<QQBotSender['sendMarkdownWithKeyboard']>[0], scope: 'group' | 'c2c', peerId: string): Promise<boolean>;
 }

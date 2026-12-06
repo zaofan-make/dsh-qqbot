@@ -45,7 +45,6 @@ import { dirname, join } from 'node:path';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { canSilentlyAppend } from '../session/surface-guard.js';
 import { selfRestart } from '../commands/exit.js';
-import { markTurnDispatched } from '../session/turn-activity.js';
 // ── 自带 token 管理（不依赖 groupAdmin 开关，第三方用户也能用）──────────────
 //   key = appId；value = { token, expireAt }。token 官方有效期 ~7200s，这里按 60s 余量提前过期。
 const tokenCache = new Map();
@@ -92,22 +91,6 @@ export function makeExtCaps(deps) {
     const appId = String(deps.appId ?? '');
     const appSecret = String(deps.appSecret ?? '');
     const actorOpenid = String(deps.actorOpenid ?? '');
-    /**
-     * 主人判定：**优先采用调用方按「当前发言人」算好的结果**（2026-12-06 CodeRabbit Major）。
-     *
-     * 为什么：`actorOpenid` 是 `record.senderId` —— 那是**建会话时**记的人，群会话复用时不更新。
-     * 群友 B 触发扩展时，这里若自己拿 actorOpenid 比白名单，会得到"B 是主人"（因为 actorOpenid
-     * 是主人 A 的）⇒ `user.isOwner` 和 `restart()` 都放行。
-     * 调用方（channel-tools）已经按 `record.turnSenderId`（发起当前回合的用户）算好了权威结果，这里直接用；
-     * 只有调用方**没传**时才回退到老的比对方式（单实例/无会话上下文的场景）。
-     */
-    const ownerFlag = () => {
-        if (typeof deps.user?.isOwner === 'boolean')
-            return deps.user.isOwner;
-        if (typeof deps.isOwner === 'boolean')
-            return deps.isOwner;
-        return actorOpenid !== '' && owners.includes(actorOpenid);
-    };
     const storeDir = deps.dataRoot ? join(deps.dataRoot, '.qqbot-extensions', kind, 'data') : '';
     /** store 文件路径 —— **惰性**：每次读写都按当前的 selfName 算（agent 可能还没进扩展） */
     const storePath = () => {
@@ -522,42 +505,11 @@ export function makeExtCaps(deps) {
             // 走正常回合：dsh 会先补人设 → 天然安全，不需要表面守卫
             if (agent && typeof agent.followup === 'function') {
                 try {
-                    let rec;
-                    const sc = String(deps.scope ?? '').trim();
-                    const pid = String(deps.peerId ?? '').trim();
-                    if (sc && pid) {
-                        try {
-                            const reg = await import('./session-registry.js');
-                            rec = reg.findManagerByPeer(sc, pid)?.findByPeer(sc, pid);
-                        }
-                        catch (regErr) {
-                            noteDeliver('appendWake', false, regErr);
-                        }
-                    }
-                    // ★ 2026-12-06（CodeRabbit 第九轮 Minor）：确保唤醒目标与状态写入指向同一个活 agent ——
-                    //   若 await 动态导入期间发生了 fork 换代，优先投递给当前最新的 rec.agent；
-                    //   若新 rec.agent 不可用则拒绝并留痕，绝不对旧 agent 投递却把新 rec 标成忙碌。
-                    const recAgent = rec?.agent;
-                    let targetAgent = agent;
-                    if (rec && recAgent && recAgent !== agent) {
-                        if (typeof recAgent.followup !== 'function') {
-                            noteDeliver('appendWake', false, new Error('会话已换代且新 agent 无 followup，已跳过投递'));
-                            return false;
-                        }
-                        targetAgent = recAgent;
-                    }
-                    const matchedRec = rec && (!rec.agent || rec.agent === targetAgent) ? rec : undefined;
-                    const hostBusy = matchedRec?.turnDispatched === true;
-                    if (matchedRec && !hostBusy)
-                        matchedRec.turnSenderId = undefined;
-                    targetAgent.followup(createUserMessage({ content: [{ type: 'text', text: t }], source: { kind: 'user' } }));
-                    if (matchedRec)
-                        markTurnDispatched(matchedRec, Date.now(), { refresh: !hostBusy });
+                    agent.followup(createUserMessage({ content: [{ type: 'text', text: t }], source: { kind: 'user' } }));
                     return true;
                 }
                 catch (err) {
                     warn('appendWake', err);
-                    noteDeliver('appendWake', false, err);
                     return false;
                 }
             }
@@ -668,7 +620,7 @@ export function makeExtCaps(deps) {
         user: {
             openid: actorOpenid,
             name: String(deps.actorName ?? ''),
-            isOwner: ownerFlag(),
+            isOwner: actorOpenid !== '' && owners.includes(actorOpenid),
         },
         owners,
         peer: { scope: String(deps.scope ?? ''), peerId: String(deps.peerId ?? '') },
@@ -744,13 +696,12 @@ export function makeExtCaps(deps) {
         // ── 宿主自重启（复用内置 /bot-restart 的实现，别自己 spawn）──────
         restart: (opts) => {
             const requireOwner = opts?.requireOwner !== false; // 默认：仅主人
-            const isOwner = ownerFlag();
+            const isOwner = actorOpenid !== '' && owners.includes(actorOpenid);
             if (requireOwner && !isOwner) {
                 try {
                     logger?.warn?.(`[ext-caps] ${selfNow()} restart 被拒：仅主人可触发（想放开就传 { requireOwner: false }）`);
                 }
                 catch { /* ignore */ }
-                noteDeliver('restart', false, new Error(`仅主人可触发（actor=${actorOpenid || '(未知)'}）`));
                 return false;
             }
             try {

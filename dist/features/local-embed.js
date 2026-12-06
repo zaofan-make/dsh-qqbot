@@ -217,11 +217,6 @@ export function createLocalEmbedder(opts = {}) {
         available() {
             if (opts.enabled === false)
                 return false;
-            // ★ 2026-12-06（审计 1.7①）：**程序兜底（词法检索）生效时也算可用**。
-            //   load() / run() 里都有这条判断，唯独 available() 漏了 ⇒ 面板和上层看着"不可用"
-            //   就直接跳过检索，兜底等于白做（模型没下、但字面匹配明明能顶一阵的场景全废）。
-            if (lexicalFallbackWanted || opts.lexicalFallback === true)
-                return true;
             if (lexical)
                 return true;
             if (failedAt && Date.now() - failedAt < RETRY_BACKOFF_MS)

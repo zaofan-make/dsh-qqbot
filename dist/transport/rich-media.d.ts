@@ -1,14 +1,4 @@
 export type MediaKind = 'image' | 'video' | 'voice' | 'file';
-/**
- * 生成 `[MEDIA:kind|<source>]` 时对路径做无损编码（2026-12-06 · CodeRabbit 第七/八轮）：
- *   · 普通路径与单层配对方括号路径（如 `D:\pics\[draft]\a.png`）原样保留，与 MEDIA_RE 直接兼容；
- *   · 含 `|`、未配对/深嵌套方括号、或字面量以 `qqbot-enc:` 开头的来源，
- *     加 `qqbot-enc:` 前缀并编码 `%` `[` `]` `|`，保证不提前结束标记且 `parseOutbound()` 100% 跨平台无损还原；
- *   · 现实相对文件名如 `enc:photo.png` 不受影响。
- */
-export declare function encodeMediaMarkerSource(source: string): string;
-/** 还原 `encodeMediaMarkerSource` 生成的 `qqbot-enc:` 编码路径；普通路径（含 `enc:photo.png`）原样返回 */
-export declare function decodeMediaMarkerSource(raw: string): string;
 /** 把带路径的尖括号媒体标记规范化成方括号形式；其余文本原样返回。 */
 export declare function normalizeMediaMarkers(text: string): string;
 /** 是否含撤回指令 */

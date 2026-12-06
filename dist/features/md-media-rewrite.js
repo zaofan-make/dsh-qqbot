@@ -10,7 +10,6 @@
  */
 import { appendFileSync } from 'node:fs';
 import { uploadMarkdownImage, listMarkdownImages, deleteMarkdownImage } from './md-media.js';
-import { encodeMediaMarkerSource } from '../transport/rich-media.js';
 import { mdAltSafe } from '../shared/md-alt.js';
 import { dshHomePath } from '../shared/utils.js';
 function diag(msg) {
@@ -32,32 +31,9 @@ function setLast(r) {
 export function setMaterialTargetFactory(fn) {
     targetFactory = fn;
 }
-/**
- * 共享 markdown 图片正则（生产侧与清理侧同源，字面量写法避免动态 RegExp 警告）：
- *   1. alt 分支首字符严格互斥（`\` / `[` / 其它非 `\` `[` `]`），杜绝反斜杠 ReDoS；
- *   2. `(` 后使用 `\s*` 兼容换行与空白，目标片段首尾排除 `\s` 与外围空白严格零重叠（实测 4096 空格/换行 < 0.1ms）；
- *   3. 路径内部分隔符 `[ \t\u00a0]+` 支持含空格及不间断空格 U+00A0 的文件名，`\([^()"\n]*\)` 支持一层配对圆括号；
- *   4. 可选尾部标题位于尖括号与普通路径两个分支之外，支持 `<D:/a.png> "标题"` 等组合。
- */
-const IMG_RE = /!\[((?:\\.|[^\\\[\]]|\[(?:\\.|[^\\\[\]])*\])*)\]\(\s*(?:<([^>\n]+)>|((?:[^()\s"\n<>]|\([^()"\n]*\))+(?:[ \t\u00a0]+(?:[^()\s"\n<>]|\([^()"\n]*\))+)*))(?:[ \t]+"[^"\n]*")?[ \t]*\)/g;
-/** 剥离残余 `[MEDIA:image|…]` 标记的正则（与 rich-media.ts 的 MEDIA_RE 对齐，支持单层配对方括号） */
-const MEDIA_IMAGE_MARKER_RE = /\[MEDIA:image\|(?:[^\[\]]|\[[^\[\]]*\])*\]/g;
+/** 尽量吃下各种写法：尖括号、空格、反斜杠、尾部标题都可选 */
+const IMG_RE = /!\[([^\]]*)\]\(\s*<?((?:[^()"\n]|\[()])+?)>?(?:\s+"[^"\n]*")?\s*\)/g;
 const MAX_IMAGES = 100;
-/**
- * 判断 alt 文本本身是否包含本地路径形态（盘符 / UNC / file:// / 常见 POSIX 绝对路径）。
- * 若包含，则纯文本/降级占位不再保留 alt，避免 `![C:\Users\Alice\a.png](https://...)` 借 alt 泄密。
- */
-function looksLikeLocalPath(s) {
-    if (!s)
-        return false;
-    return /(?:^|[\s"'(\[])(?:[A-Za-z]:[\\/]|\\\\|file:\/\/\/?|\/(?:Users|home|root|tmp|var|etc|opt|srv|mnt|Volumes|private)\/)/i.test(s);
-}
-function formatImagePlaceholder(alt) {
-    const name = String(alt ?? '').replace(/#\s*\d+px/g, '').replace(/\s+/g, ' ').trim();
-    if (!name || looksLikeLocalPath(name))
-        return '[图片]';
-    return `[图片：${name}]`;
-}
 function isLocalImagePath(u) {
     if (!u)
         return false;
@@ -90,7 +66,7 @@ function localMarkdownImages(text) {
     IMG_RE.lastIndex = 0;
     let m;
     while ((m = IMG_RE.exec(text)) !== null) {
-        const src = String(m[2] ?? m[3] ?? '').trim();
+        const src = String(m[2] ?? '').trim();
         if (isLocalImagePath(src))
             out.push({ raw: m[0], alt: String(m[1] ?? ''), src });
     }
@@ -162,8 +138,8 @@ export function localMarkdownImagesToMediaMarkers(text) {
         return text;
     let out = text;
     for (const h of hits) {
-        const rawPath = /^file:\/\//i.test(h.src) ? fromFileUrl(h.src) : h.src;
-        out = out.split(h.raw).join('[MEDIA:image|' + encodeMediaMarkerSource(rawPath) + ']');
+        const p = (/^file:\/\//i.test(h.src) ? fromFileUrl(h.src) : h.src).replace(/\|/g, '');
+        out = out.split(h.raw).join('[MEDIA:image|' + p + ']');
     }
     return out;
 }
@@ -181,59 +157,16 @@ export function localMarkdownImagesToMediaMarkers(text) {
  */
 export function stripMarkdownImagesForPlainText(text) {
     return String(text ?? '')
-        // ![alt](src) —— 复用统一无回溯正则（兼容配对圆括号、尖括号与尾部标题）
-        .replace(IMG_RE, (_m, alt, angledSrc, plainSrc) => {
-        const src = String(angledSrc ?? plainSrc ?? '').trim();
+        // ![alt](src) —— alt 里可能有换行/尺寸注释，src 里不含右括号（QQ 引用串是 base64-ish）
+        .replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_m, alt, src) => {
         if (/^file:\/\//i.test(src) || /^[A-Za-z]:[\\/]/.test(src) || src.startsWith('\\\\')) {
-            const rawPath = /^file:\/\//i.test(src) ? fromFileUrl(src) : src;
-            return '[MEDIA:image|' + encodeMediaMarkerSource(rawPath) + ']';
+            const p = (/^file:\/\//i.test(src) ? fromFileUrl(src) : src).replace(/\|/g, '');
+            return '[MEDIA:image|' + p + ']';
         }
-        return formatImagePlaceholder(alt);
+        const name = String(alt ?? '').replace(/#\s*\d+px/g, '').replace(/\s+/g, ' ').trim();
+        return name ? `[图片：${name}]` : '[图片]';
     })
         .trim();
-}
-/**
- * 纯文本出口专用：把图片统一折成**不含路径**的中文占位（2026-12-06 · 审查 M1）。
- *
- * ⚠️ 别拿上面的 `stripMarkdownImagesForPlainText` 代替 —— 它把**本地路径**输出成
- *   `[MEDIA:image|D:\…]`（因为它的下游 `sendRichOutbound` 会解析这个标记）。
- *   而 `bot.sendText` 不解析 ⇒ 群里会收到**带用户名和目录树的绝对路径**。
- *
- * 真实触发链：图片上传失败 → `rewriteLocalMarkdownImages` 留下本地路径
- *   → `hasMarkdownSyntax()` 九条判据一条都不命中 → 落到 `sendText` → 路径原样进群。
- */
-export function markdownImagesToPlainPlaceholder(text) {
-    return String(text ?? '')
-        // 复用统一线性正则：支持转义方括号、一层嵌套方括号、含空格路径、配对圆括号、尖括号与尾部标题；
-        // 若 alt 自身含本地路径形态则一并折成 `[图片]`。
-        .replace(IMG_RE, (_m, alt) => formatImagePlaceholder(alt))
-        // `[MEDIA:image|…]` 与 rich-media.ts 的 MEDIA_RE 同口径：支持单层配对方括号，不截断也不吞后续正文与成功图片。
-        .replace(MEDIA_IMAGE_MARKER_RE, '[图片]');
-}
-/**
- * **md 出口**专用：只剥「残余的」`[MEDIA:image|路径]` 标记（2026-12-06 · 审查 M1b）。
- *
- * ⚠️ 这里**不能**用 `markdownImagesToPlainPlaceholder` —— 那会把**上传成功**的
- * `![说明](qqbot-media://…)` 也压成 `[图片：说明]`，本来能显示的图就没了。
- *
- * 为什么 md 通道也需要它：同一段正文里只要还有**别的** markdown 语法（`**加粗**`、列表…），
- * `hasMarkdownSyntax()` 就为真 ⇒ 走 markdown 卡片通道；而图片上传失败时正文里留下的是
- * 裸的 `[MEDIA:image|D:\…]`，卡片会把这一串**当字面量显示**（绝对路径照样进群）。
- * 纯 `[MEDIA:image|…]` 单独一段时反而侥幸——那种没有 markdown 语法，会落到纯文本出口被占位。
- */
-export function stripMediaImageMarkers(text) {
-    return String(text ?? '')
-        // 残余 / 裸的 MEDIA 标记：与 MEDIA_RE 同口径（支持单层配对方括号），不吞同一行后面的正文和成功图片。
-        .replace(MEDIA_IMAGE_MARKER_RE, '[图片]')
-        // ★ 2026-12-06（CodeRabbit Major）：**上传失败后仍是 markdown 图**的也要折 ——
-        //   判据是 src 还是本地路径（`qqbot-media://` = 上传成功、`http(s)` = 外链，都保留）。
-        //   同时支持路径含空格、UNC、配对圆括号、尖括号与尾部标题，防止本地路径漏进群。
-        .replace(IMG_RE, (_m, alt, angledSrc, plainSrc) => {
-        const s = String(angledSrc ?? plainSrc ?? '').trim();
-        if (/^(qqbot-media:|https?:)/i.test(s))
-            return _m; // 成功的图原样保留
-        return formatImagePlaceholder(alt);
-    });
 }
 async function ensureQuota(target, need) {
     let deleted = 0;
@@ -285,7 +218,7 @@ export async function rewriteLocalMarkdownImages(text, explicitTarget) {
     let m;
     while ((m = IMG_RE.exec(text)) !== null) {
         const alt = String(m[1] ?? '');
-        const src = String(m[2] ?? m[3] ?? '').trim();
+        const src = String(m[2] ?? '').trim();
         if (isLocalImagePath(src))
             matches.push({ raw: m[0], alt, src });
     }
