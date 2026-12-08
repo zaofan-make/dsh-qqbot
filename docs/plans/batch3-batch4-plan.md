@@ -71,7 +71,7 @@
 ### 3.2 msg-index 修正（实锤：L88 淘汰不同步内存 Map；原文 ②③ 自相矛盾）
 
 - **原文 ②「防抖原子落盘」与 ③「返回前先落盘 seq+映射」自相矛盾**：每次返回前 `tmp+rename` 会让防抖完全失效，且 Windows 实时防护下比裸写更卡。
-- **改为 append-only JSONL + 滞回压缩**：短号分配只 `appendFileSync` 一行极小的 `{i,id,t}`（不新建临时文件、不整表重序列化）；满 `MSG_INDEX_MAX + 500` 时再防抖原子压缩一次——同时满足「不卡盘」和「崩溃不丢映射」。
+- **改为 append-only JSONL + 滞回压缩**：短号分配只 `appendFileSync` 一行极小的 `{i,id,t,s,n}`（`s`/`n` = 发送者 ID/昵称，**必须保留**——USER-GUIDE 明确台账「带时间与发送者昵称，可直接打开查」；不新建临时文件、不整表重序列化）；满 `MSG_INDEX_MAX + 500` 时再防抖原子压缩一次——同时满足「不卡盘」和「崩溃不丢映射」。
 - **淘汰同步删 Map**：L88 截断旧条目时，必须同步从两个内存 Map 里 `delete` 被淘汰项；`idx→id` 的 key 统一转小写（对齐 `resolveMsgIndex` 大小写不敏感），否则双 Map 无限增长、还会命中已淘汰旧短号。
 
 ### 3.3 补充
@@ -105,7 +105,7 @@
 ### 3.6 补充（实锤：computeRelevance L70 与 classifyEmo 各自 embedQuery）
 
 - **别直接 `Promise.all([computeRelevance, classifyEmo])`**：两者各跑一次 `embedQuery(cur)`（L70 / L390），冷启动还会一起撞 ONNX 初始化。改法：先算一次 `qv = await embedder.embedQuery(cur)`，把 `qv` 作为可选参数透传给两个信号函数，再并行后续。
-- **入站图片预检**：① 优先复用 `mwState.downloadedFiles` 已落盘文件（按 `filename` 匹配 `localPath`，直接读盘算 sha1），连第一遍 `fetchImageBuffer` 都省；② 预检只抓 `_imgUrls[0]`，下游要按 `url` 核对（存 `Map<url,{buf,sha1}>`）防多图错配；③ 预检是 `!_first && !lookupImagePath(...)` 时才跑——预检未产出时必须保留原兜底路径。
+- **入站图片预检**：① 优先复用 `mwState.downloadedFiles` 已落盘文件（按 `filename` 匹配 `localPath`，直接读盘算 sha1），连第一遍 `fetchImageBuffer` 都省；② 预检只抓 `_imgUrls[0]`，下游要按 `url` 核对（存 `Map<url,{buf,sha1}>`）防多图错配；③ 预检条件是 **`_first && !lookupImagePath(...)`**（有图且图库查不到本地路径时才预检，原文写成 `!_first` 会挡住有图消息）——预检未产出时必须保留原兜底路径；④ 复用 `downloadedFiles` 必须按**来源 URL** 匹配（它只记 `filename`/`localPath`、不记 URL，且只含 **file 类**附件；仅按文件名匹配会用 file 附件的字节算成 image 的 sha1），下载记录补存来源 URL，无法确认身份时回退下载。
 - **chat-ledger 加封顶**：移除全局 300 截断后要设上限（按群 500~1000 或全局 LRU 5000），否则与 4.2「长跑无界 Map 封顶」冲突。
 
 ### 4.1 补充
@@ -137,7 +137,7 @@
 ### 3.1 外改冲突的精确语义（local-signals.ts:150-216、attitude.ts:269-310、intimacy-ledger.ts:50-95）
 
 - **防抖期内 load 遇外改不能直接覆盖内存**：内存 `dirty === true`（有未落盘互动）时 `loadAff`/`loadAtt` 发现磁盘 `mtimeMs:size` 变了，必须先「磁盘为底 + 回放未落盘增量」，不能直接重读把待写缓存冲掉。
-- **`touchAffinity` 的 `reviews` 不是纯加法**：按本地自然日去重（`lastReviewDay`）——重放时 `msgs`/`mentions`/`replies` 累加，但 `reviews` 只有 `disk.lastReviewDay !== dirty.lastReviewDay` 时才 `+1`，否则重复算当天复习次数。
+- **`touchAffinity` 的 `reviews` 不是纯加法**：按本地自然日去重（`lastReviewDay`）——重放时 `msgs`/`mentions`/`replies` 累加，但 `reviews` 要按**实际待回放的互动日**合并：记录待回放期间涉及的日期集合（`dirtyDays`），重放时逐日检查磁盘是否已计入该日（磁盘 `lastReviewDay === 该日` 或已含该日记录）→ 已计入跳过、未计入才 `+1`。**不能只用 `disk.lastReviewDay !== dirty.lastReviewDay` 判断**：磁盘已计入周一、本地周一待写、周二外部写入后 disk 日期≠local 日期时会重复 +1。
 - **`attitude.ts` 不是线性计数器**：`a` 是带阻尼/限幅的事件更新值（L265 注释明确提到手工改 `attitude.json` 调分测试）——外改冲突用 `dirtyKeys` 按人合并：没动过的人全盘保留磁盘人工修改，动过的人再处理。
 
 ### 3.2 压缩原子写 & 旧文件兼容（msg-content-cache.ts:129-137）
