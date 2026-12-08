@@ -502,6 +502,30 @@ function ctxSummaryPath(dataRoot: string, sessionKey: string): string {
   const safe = String(sessionKey).replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 60);
   return join(dataRoot, '.qqbot', 'pending-compact', safe + '.summary.json');
 }
+function ctxUnlockPath(dataRoot: string, sessionKey: string): string {
+  const safe = String(sessionKey).replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 60);
+  return join(dataRoot, '.qqbot', 'pending-compact', safe + '.unlock.json');
+}
+/** 文件"本来就不存在"= 正常（没有摘要），不算故障 */
+function isNoent(e: unknown): boolean {
+  return !!e && typeof e === 'object' && (e as { code?: string }).code === 'ENOENT';
+}
+/**
+ * ★ 2026-12-08（CodeRabbit Minor）：摘要存储相关分支**不许静默 return false**。
+ *   调用方只看布尔值，根本分不清"本来就没有摘要"和"权限/磁盘/JSON 坏了"。
+ *   于是磁盘满、文件被改成只读、JSON 被写坏这些故障全都表现成"没摘要"——
+ *   压缩照样做、摘要悄悄没了，事后一点线索都没有。
+ *   这里统一落一条诊断（**只记操作/会话键/错误码，绝不记摘要正文**）。
+ */
+function sumDiag(op: string, sessionKey: string, err: unknown, extra?: string): void {
+  try {
+    const msg = err instanceof Error ? err.message : String(err ?? '');
+    diagWrite(
+      'qqbot-context-summary',
+      `[${new Date().toISOString()}] ${op} key=${String(sessionKey).slice(0, 40)} err=${msg.slice(0, 160)}${extra ? ' ' + extra : ''}`,
+    );
+  } catch { /* 诊断本身失败不能影响主链 */ }
+}
 /** 摘要代号：注入时写进正文当**稳定标记**，交付确认只看它（正文后续可能被图片路径改写） */
 function newSummaryId(): string {
   return Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
@@ -515,7 +539,10 @@ export function writeContextSummary(dataRoot: string, sessionKey: string, o: unk
     mkdirSync(dirname(ctxSummaryPath(dataRoot, sessionKey)), { recursive: true });
     writeFileSync(ctxSummaryPath(dataRoot, sessionKey), JSON.stringify(o), 'utf8');
     return true;
-  } catch { return false; }
+  } catch (e) {
+    sumDiag('write', sessionKey, e);          // 磁盘满 / 只读 / 权限 → 必须留痕，否则只看到 ok:false
+    return false;
+  }
 }
 export function readContextSummary(
   dataRoot: string,
@@ -526,13 +553,24 @@ export function readContextSummary(
     const o = JSON.parse(readFileSync(ctxSummaryPath(dataRoot, sessionKey), 'utf8')) as
       | { summary?: string; id?: string; sessionId?: string; at?: number; readyAt?: number; injectedAt?: number }
       | undefined;
-    if (!o || !String(o.summary ?? '').trim()) return undefined;
+    if (!o || !String(o.summary ?? '').trim()) {
+      // 文件在但内容不对（被写坏 / 被清空）—— 和"没有摘要"不是一回事
+      sumDiag('read-invalid', sessionKey, 'empty-summary');
+      return undefined;
+    }
     // 与 pending 同款防串台：登记时会话 id 对不上就当作没有（**不删**，留给真正的主人）
     const want = String(expectSessionId ?? '').trim();
     const got = String(o.sessionId ?? '').trim();
-    if (want && got && got !== want) return undefined;
+    if (want && got && got !== want) {
+      sumDiag('read-session-mismatch', sessionKey, `want=${want.slice(0, 16)}… got=${got.slice(0, 16)}…`);
+      return undefined;
+    }
     return o;
-  } catch { return undefined; }
+  } catch (e) {
+    // ENOENT = 本来就没登记过摘要，是正常状态，不刷日志；其余（JSON 坏 / 权限 / 是目录）都要留痕
+    if (!isNoent(e)) sumDiag('read', sessionKey, e);
+    return undefined;
+  }
 }
 /**
  * ★★ 2026-12-08（CodeRabbit Major）：把摘要标成「可交付」，**只在压缩真正成功之后**调。
@@ -551,17 +589,50 @@ export function markContextSummaryReady(dataRoot: string, sessionKey: string): b
     const o = JSON.parse(readFileSync(p, 'utf8')) as
       | { summary?: string; id?: string; readyAt?: number; injectedAt?: number }
       | undefined;
-    if (!o || !String(o.summary ?? '').trim()) return false;
+    if (!o || !String(o.summary ?? '').trim()) {
+      sumDiag('ready-invalid', sessionKey, 'empty-summary');   // 压缩成功了却没有摘要可解锁 → 异常
+      return false;
+    }
     if (o.readyAt) return true;                       // 已经标过（压缩失败重试成功时重复调）
     o.readyAt = Date.now();
     if (!o.id) o.id = newSummaryId();                 // 升级前留下的老文件：顺手补个代号
     delete o.injectedAt;                              // 新一轮交付，旧标记作废
     writeFileSync(p, JSON.stringify(o), 'utf8');
     return true;
-  } catch { return false; }
+  } catch (e) {
+    // 这里连 ENOENT 也要记：压缩已经成功了，摘要文件"不见了"本身就说明出过事
+    sumDiag('ready', sessionKey, e);
+    return false;
+  }
+}
+/**
+ * ★★ 2026-12-08（CodeRabbit Major · 第三轮）：**「压缩已完成、摘要还没解锁」的恢复状态**。
+ *
+ *   场景：摘要写成功了、历史也裁成功了，但压缩成功那一刻 `markContextSummaryReady()` 失败
+ *   （摘要文件被改成只读 / 磁盘满 / 被杀毒锁住）。此时：
+ *     · pending 已经在同一个 done 分支里被删掉；
+ *     · 注入段只认 `readyAt` ⇒ 这时的摘要永远交付不了；
+ *     · 而且**不能再靠"下次裁剪成功"来补** —— 历史已经被替换，再裁一次只会返回 false。
+ *   ⇒ 所以解锁失败要单独落一个标记，后续回合**只重试解锁**这一件事，成功就清掉标记。
+ *   标记只有时间戳，不含摘要正文（万一它本身写不进去，也不会丢内容）。
+ */
+export function queueSummaryUnlock(dataRoot: string, sessionKey: string): boolean {
+  try {
+    mkdirSync(dirname(ctxUnlockPath(dataRoot, sessionKey)), { recursive: true });
+    writeFileSync(ctxUnlockPath(dataRoot, sessionKey), JSON.stringify({ at: Date.now() }), 'utf8');
+    sumDiag('unlock-queued', sessionKey, 'ready-write-failed');
+    return true;
+  } catch (e) { sumDiag('unlock-queue', sessionKey, e); return false; }
+}
+/** 有没有"压缩已完成、等解锁"的遗留（只看文件在不在，不读内容） */
+export function hasSummaryUnlock(dataRoot: string, sessionKey: string): boolean {
+  return !!dataRoot && !!sessionKey && existsSync(ctxUnlockPath(dataRoot, sessionKey));
+}
+export function clearSummaryUnlock(dataRoot: string, sessionKey: string): void {
+  try { rmSync(ctxUnlockPath(dataRoot, sessionKey), { force: true }); } catch { /* ignore */ }
 }
 export function clearContextSummary(dataRoot: string, sessionKey: string): void {
-  try { rmSync(ctxSummaryPath(dataRoot, sessionKey), { force: true }); } catch { /* ignore */ }
+  try { rmSync(ctxSummaryPath(dataRoot, sessionKey), { force: true }); } catch (e) { sumDiag('clear', sessionKey, e); }
 }
 export function setChannelBridge(b: QQChannel | undefined): void {
   if (!b) return;

@@ -695,9 +695,15 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                         //   公式正文现在走 markdown 通道，而"无 md 语法的正文"以前本就是带有效 msgId
                         //   直接发纯文本的。官方已弱化主动推送（用户关掉主动消息后主动发送必失败），
                         //   所以被动纯文本很可能仍然可用 —— 别绕过它直接去走主动通道。
-                        //   ⚠️ 2026-12-08：只对 `msgId` 做这件事。eventId 是**刚刚被拒**的那个锚点，
-                        //   拿它再发一次纯文本没有任何胜算（只会多一条 400），直接去锚点。
-                        if (target.msgId) {
+                        //   ★ 2026-12-08（CodeRabbit Minor · 第三轮）：**eventId 也要试这一次**。
+                        //   上一版这里只放行 `msgId`，理由是"eventId 刚被拒，再试没胜算" —— 但那个理由
+                        //   只对**事件级**错误成立（40034025 无效 / 40034026 已过期 / 40034027 事件不支持回复）。
+                        //   而 markdown 通道的拒绝大量是**内容/模板类**（40034009 参数含换行、40034010 参数含
+                        //   md 语法、40034011、40034127 模板权限），跟"这个事件还能不能回"毫无关系 ——
+                        //   那种情况下"带原锚点发纯文本"往往正是唯一送得出去的路径，
+                        //   直接跳到无锚点主动反而可能因为用户关了主动消息而彻底失败。
+                        //   代价：事件真失效时多一次 400，然后照常走下面的降级链。
+                        if (target.msgId || target.eventId) {
                             try {
                                 const passivePlain = toPlainText(markdownImagesToPlainPlaceholder(rawText));
                                 if (passivePlain) {

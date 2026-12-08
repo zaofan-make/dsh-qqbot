@@ -46,6 +46,21 @@ export declare function readContextSummary(dataRoot: string, sessionKey: string,
  *   所以拆成两步：`readyAt` 由压缩成功后打上；只有带 `readyAt` 的摘要才允许注入。
  */
 export declare function markContextSummaryReady(dataRoot: string, sessionKey: string): boolean;
+/**
+ * ★★ 2026-12-08（CodeRabbit Major · 第三轮）：**「压缩已完成、摘要还没解锁」的恢复状态**。
+ *
+ *   场景：摘要写成功了、历史也裁成功了，但压缩成功那一刻 `markContextSummaryReady()` 失败
+ *   （摘要文件被改成只读 / 磁盘满 / 被杀毒锁住）。此时：
+ *     · pending 已经在同一个 done 分支里被删掉；
+ *     · 注入段只认 `readyAt` ⇒ 这时的摘要永远交付不了；
+ *     · 而且**不能再靠"下次裁剪成功"来补** —— 历史已经被替换，再裁一次只会返回 false。
+ *   ⇒ 所以解锁失败要单独落一个标记，后续回合**只重试解锁**这一件事，成功就清掉标记。
+ *   标记只有时间戳，不含摘要正文（万一它本身写不进去，也不会丢内容）。
+ */
+export declare function queueSummaryUnlock(dataRoot: string, sessionKey: string): boolean;
+/** 有没有"压缩已完成、等解锁"的遗留（只看文件在不在，不读内容） */
+export declare function hasSummaryUnlock(dataRoot: string, sessionKey: string): boolean;
+export declare function clearSummaryUnlock(dataRoot: string, sessionKey: string): void;
 export declare function clearContextSummary(dataRoot: string, sessionKey: string): void;
 export declare function setChannelBridge(b: QQChannel | undefined): void;
 /** 装载本插件时把 qqChannel 一并注入(由 dsh-qqbot setup 提供) */

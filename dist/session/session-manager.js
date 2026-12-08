@@ -39,7 +39,7 @@ import { SettingsReader } from '../model/settings-reader.js';
 import { ModelResolver } from '../model/model-resolver.js';
 import { IdleEvictor } from './idle-evictor.js';
 import { markTurnAborted } from '../gateway/debounce.js';
-import { apply as mountChannelTools, readContextPending, clearContextPending, readContextSummary, writeContextSummary, clearContextSummary, markContextSummaryReady, syncChannelScopedTools, ensureExtToolsGlobal, applyExtToolVisibility, instanceTagOfManager, setCtxEnv } from '../channel-tools.js';
+import { apply as mountChannelTools, readContextPending, clearContextPending, readContextSummary, writeContextSummary, clearContextSummary, markContextSummaryReady, queueSummaryUnlock, hasSummaryUnlock, clearSummaryUnlock, syncChannelScopedTools, ensureExtToolsGlobal, applyExtToolVisibility, instanceTagOfManager, setCtxEnv } from '../channel-tools.js';
 /**
  * ★ 2026-12-08（CodeRabbit Major）：摘要的**稳定交付标记**。
  *
@@ -2143,6 +2143,19 @@ export class SessionManager {
                         if (sk0 && (!Number.isFinite(currentStep) || currentStep <= 1)) {
                             const dr0 = this.resolveDataRootSmart();
                             if (dr0) {
+                                // ★★ 2026-12-08（CodeRabbit Major · 第三轮）：**先把"压缩已完成、摘要没解锁"的遗留补上**。
+                                //   解锁失败时（摘要文件被改成只读等）pending 早就删了，历史也已经压完 ——
+                                //   这时候再等"下次裁剪成功"是等不到的（再裁只会返回 false），摘要会永久卡住。
+                                //   所以只要有这个标记，每回合只重试解锁这一件事；成功才清标记。
+                                if (hasSummaryUnlock(dr0, sk0)) {
+                                    if (markContextSummaryReady(dr0, sk0)) {
+                                        clearSummaryUnlock(dr0, sk0);
+                                        this.logger?.info?.('[contextless] 摘要补解锁成功（压缩早已完成）session=' + sk0);
+                                    }
+                                    else {
+                                        this.logger?.debug?.('[contextless] 摘要仍解锁不了，下回合继续重试 session=' + sk0);
+                                    }
+                                }
                                 const s0 = readContextSummary(dr0, sk0, String(agent?.session?.id ?? ''));
                                 const mk0 = summaryMarkerOf(s0?.id);
                                 if (s0?.readyAt && mk0 && summaryInSurface(agent, mk0)) {
@@ -2394,10 +2407,22 @@ export class SessionManager {
                                 //   等压缩终于成功时已经没有摘要可补（keep:0 全清时尤其明显）。
                                 try {
                                     if (markContextSummaryReady(dataRootSmart, skSmart)) {
+                                        clearSummaryUnlock(dataRootSmart, skSmart); // 解锁成功 → 遗留标记作废
                                         this.logger?.info?.('[contextless] 压缩已完成 → 摘要已解锁，下一个回合开头注入一次: session=' + skSmart);
                                     }
+                                    else {
+                                        // ★★ 2026-12-08（CodeRabbit Major · 第三轮）：**解锁失败不能只打一行日志**。
+                                        //   下面马上就要删 pending，历史也已经裁完了 —— 而注入段只认 `readyAt`，
+                                        //   解锁一旦永久失败（文件被改成只读 / 磁盘满），摘要就永远交付不了；
+                                        //   而且没法靠"下次裁剪成功"补救（历史已被替换，再裁返回 false）。
+                                        //   落一个独立的恢复标记，后续回合只重试解锁。
+                                        queueSummaryUnlock(dataRootSmart, skSmart);
+                                        this.logger?.warn?.('[contextless] 摘要已就绪但解锁失败，已登记待解锁（下回合自动重试）: session=' + skSmart);
+                                    }
                                 }
-                                catch { /* 打标失败：下回合压缩成功后还会再打到 */ }
+                                catch {
+                                    queueSummaryUnlock(dataRootSmart, skSmart);
+                                }
                                 clearContextPending(dataRootSmart, skSmart);
                                 this.logger?.info?.('[contextless] 已执行 AI 登记的 ' + String(req.mode) + '（keep=' + keep + ', session=' + skSmart + '）');
                             }
