@@ -187,7 +187,13 @@ export class SessionManager {
         this.config = config;
         this.logger = logger;
         this.modelResolver = new ModelResolver(ctx, config, logger);
-        this.evictor = new IdleEvictor(this.sessions, config.sessionIdleTimeout, (key, record) => {
+        this.evictor = new IdleEvictor(this.sessions, 
+        // ★ 2026-12-08（主人要求 + issue #128）：面板里的「会话空闲回收」按**分钟**存（sessionIdleTimeoutMin），
+        //   优先于毫秒级的 sessionIdleTimeout。0 = 永不回收（IdleEvictor 里 `timeoutMs > 0` 才起定时器）。
+        //   显式判 undefined/null：0 是合法值（关掉回收），不能被 `||` 吞掉。
+        (config.sessionIdleTimeoutMin !== undefined && config.sessionIdleTimeoutMin !== null
+            ? Number(config.sessionIdleTimeoutMin) * 60_000
+            : config.sessionIdleTimeout), (key, record) => {
             this.logger.info(`evicting idle session: key=${key}`);
             this.sessions.delete(key);
             record.agent.cancel({ kind: 'user' });

@@ -665,6 +665,8 @@ async function installLiveSettings(ctx, live, logger, nsOverride) {
         approvalTimeoutMs: live.approvalTimeoutMs,
         outboundMode: live.outboundMode,
         archiveOnNewSession: live.archiveOnNewSession,
+        // ★ 2026-12-08：会话空闲回收（分钟，0=不回收）—— panel 要能看到当前值
+        sessionIdleTimeoutMin: live.sessionIdleTimeoutMin,
         // ★ 2026-11-19 审查：issue #72/#73 的四个字段，panel 要能看到当前值
         stripTimeHead: live.stripTimeHead,
         stripFacePlaceholder: live.stripFacePlaceholder,
@@ -728,6 +730,11 @@ async function installLiveSettings(ctx, live, logger, nsOverride) {
             // ★ 2026-11-15：开新档自动归档（面板可改，必须同步，否则要重启才生效 —— 手册 §1 第 2 条）
             if (typeof next.archiveOnNewSession === 'boolean')
                 live.archiveOnNewSession = next.archiveOnNewSession;
+            // ★ 2026-12-08（同 §1 第 2 条那个坑）：面板改了必须同步进 live，否则要重启才生效。
+            //   注意 0 是合法值（永不回收），所以判是 number 而不是判 truthy。
+            if (typeof next.sessionIdleTimeoutMin === 'number' && isFinite(next.sessionIdleTimeoutMin)) {
+                live.sessionIdleTimeoutMin = Math.max(0, Math.floor(next.sessionIdleTimeoutMin));
+            }
             // ★ 2026-11-19 审查：issue #72/#73 的四个字段**面板能改但 sync 忘了复制** ——
             //   保存后仍用启动时的旧值，必须重启才生效（跟 2026-11-14 那次同一个坑）。
             if (typeof next.stripTimeHead === 'boolean')

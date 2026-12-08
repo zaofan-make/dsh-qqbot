@@ -662,7 +662,7 @@ export async function apply(
     },
     async execute(args, exec) {
       const _sess = findSessionRec(channelOf(exec as never), exec);
-      if (!_sess) return { ok: false, msg: '未找到当前 QQ 会话(通道未就绪), 请稍后重试' };
+      if (!_sess) return { ok: false, msg: '未找到当前 QQ 会话：可能刚重启或会话已空闲回收 —— 在 QQ 发一条消息即可重新激活' };
       const ch = _sess.ch;
       const rec = _sess.rec;
       try {
@@ -737,7 +737,7 @@ export async function apply(
     },
     async execute(args, exec) {
       const _sess = findSessionRec(channelOf(exec as never), exec);
-      if (!_sess) return { ok: false, msg: '未找到当前 QQ 会话(通道未就绪), 请稍后重试' };
+      if (!_sess) return { ok: false, msg: '未找到当前 QQ 会话：可能刚重启或会话已空闲回收 —— 在 QQ 发一条消息即可重新激活' };
       const ch = _sess.ch;
       const rec = _sess.rec;
       const rawIdx = (args as { index?: number }).index;
@@ -1092,7 +1092,7 @@ export async function apply(
     },
     async execute(args, exec) {
       const _sess = findSessionRec(channelOf(exec as never), exec);
-      if (!_sess) return { ok: false, msg: '未找到当前 QQ 会话(通道未就绪), 请稍后重试' };
+      if (!_sess) return { ok: false, msg: '未找到当前 QQ 会话：可能刚重启或会话已空闲回收 —— 在 QQ 发一条消息即可重新激活' };
       const ch = _sess.ch;
       const rec = _sess.rec;
       try {
@@ -1138,7 +1138,7 @@ export async function apply(
     },
     async execute(args, exec) {
       const _sess = findSessionRec(channelOf(exec as never), exec);
-      if (!_sess) return { ok: false, msg: '未找到当前 QQ 会话(通道未就绪), 请稍后重试' };
+      if (!_sess) return { ok: false, msg: '未找到当前 QQ 会话：可能刚重启或会话已空闲回收 —— 在 QQ 发一条消息即可重新激活' };
       const ch = _sess.ch;
       const rec = _sess.rec;
       const store = getScheduleStore(ch.manager.scheduleDataDir);
@@ -2811,7 +2811,7 @@ export async function apply(
     },
     async execute(_args, exec) {
       const sess = findSessionRec(channelOf(exec as never), exec);
-      if (!sess) return { ok: false, msg: '未找到当前 QQ 会话(通道未就绪), 请稍后重试' };
+      if (!sess) return { ok: false, msg: '未找到当前 QQ 会话：可能刚重启或会话已空闲回收 —— 在 QQ 发一条消息即可重新激活' };
       try {
         const summary = await sess.ch.manager.reloadAllChannelTools();
         return { ok: true, msg: summary };
@@ -2850,7 +2850,7 @@ export async function apply(
         const mgr = s?.ch?.manager as unknown as { dataRoot?: string } | undefined;
         const rec = s?.rec as unknown as { scope?: string; peerId?: string } | undefined;
         const dataRoot = String(mgr?.dataRoot || '');
-        if (!dataRoot || !rec?.scope || !rec?.peerId) return { ok: false, msg: '未找到当前 QQ 会话' };
+        if (!dataRoot || !rec?.scope || !rec?.peerId) return { ok: false, msg: '未找到当前 QQ 会话：可能刚重启或会话已空闲回收 —— 在 QQ 发一条消息即可重新激活' };
         const rawIdx = (args as { idx?: number }).idx;
         const idx = typeof rawIdx === 'number' && Number.isFinite(rawIdx) ? rawIdx : undefined;
         const e = getQuote(dataRoot, `${rec.scope}:${rec.peerId}`, idx);

@@ -457,6 +457,14 @@ window.__ModuleLoader__.load({
             t: 'bool', label: '开新档时自动归档旧会话（默认开）：/new、/bot-new、换模型 fork 出新档时，把被取代的旧会话写进宿主「已归档」，侧边栏不再堆僵尸档；旧档仍可被 QQ 消息拉回可见',
             def: true,
           },
+          {
+            // ★ 2026-12-08（主人要求 + issue #128）：会话空闲回收时间面板化。
+            //   以前只能在 cordis.patch.yml 里改 `sessionIdleTimeout`（毫秒），面板看不到也改不动。
+            k: 'sessionIdleTimeoutMin', kw: '会话 回收 空闲 超时 闲置 内存 sessionIdle 分钟 久',
+            t: 'num',
+            label: '会话空闲几分钟后回收（0=永不回收；默认 30）。⚠️ 回收后这条会话的通道就断了：web/桌面端主动发图会报「通道未就绪」，在 QQ 发一条消息即可重新激活',
+            def: 30,
+          },
         ],
       },
     ]
