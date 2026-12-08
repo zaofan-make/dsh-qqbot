@@ -424,6 +424,51 @@ export interface ExtCapabilities {
    * @returns 已投递 = true；目标会话不存在 / 宿主没接这能力 = false（不抛错）
    */
   wakeTo(scope: string, peerId: string, text: string): Promise<boolean>;
+
+  /**
+   * ★ **在不打断群聊会话的前提下跑一次后台任务**（2026-12-08 新增）。
+   *
+   * ── 为什么需要（真实痛点）────────────────────────────────────────────────
+   *
+   *   `wakeTo()` 的实现是 `record.agent.followup(message)` —— 它会让 agent
+   *   **在当前会话里跑一个新回合**。会话同一时刻只能跑一个回合，于是：
+   *
+   *     · 定时任务（日记 / 群史 / 自主造物 / 自主维护）一唤醒，
+   *       群友发消息就要**排队等它跑完**；
+   *     · 反过来，群友正在聊得热火朝天时，定时任务的内容会插进同一段上下文，
+   *       把"她正在跟人说话"和"她自己在自查代码"混成一条线。
+   *
+   *   这两件事的**性质完全不同**，不该共用一条会话：
+   *
+   *     | 场景 | 该在哪 |
+   *     |---|---|
+   *     | 群友说话 / 她想接话 | 群聊会话（要上下文、要连贯） |
+   *     | 写日记 / 写群史 / 改自己的代码 | **后台任务**（产出物才重要，不占对话） |
+   *
+   * ── 与 wakeTo 的区别 ─────────────────────────────────────────────────────
+   *
+   *   `wakeTo`          → 占用会话，产出**回到群里**（当聊天回复）
+   *   `runDetached`     → 不占会话，产出**给你自己**（由调用方决定发不发、发什么）
+   *
+   * ── 实现要求（宿主侧）────────────────────────────────────────────────────
+   *
+   *   走 DSH 的 subagent / 独立 session 能力，**不要复用群聊会话**。
+   *   拿到结果后由扩展自己决定怎么用（常见做法：只把摘要 `caps.text()` 发出去）。
+   *
+   *   ⚠️ 这是个**可选能力**：宿主不接时返回 `{ ok: false, reason: 'unsupported' }`，
+   *   扩展应当回落到 `wakeTo`（行为退化成现在的样子，但至少不崩）。
+   *
+   * @param opts.task  要它做的事（自然语言，会被当成一条用户消息）
+   * @param opts.label 简短标签，用于日志与可选的会话标题（如 `自主维护`）
+   * @param opts.timeoutMs 超时；超时视为失败（默认 10 分钟）
+   * @returns ok=true 时 `text` 是它最后的正文；ok=false 时 `reason` 说明原因
+   */
+  runDetached?(opts: {
+    task: string;
+    label?: string;
+    timeoutMs?: number;
+  }): Promise<{ ok: boolean; text?: string; reason?: string }>;
+
   /**
    * 把**当前回合**标记为 QQ 回合（2026-11-05 主人定，配合设置项 `webTurnSilent`）。
    *
@@ -1062,6 +1107,36 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
         if (!m) return false;
         return (await m.injectToPeer(sc as never, pid, t, 'user')) === true;
       } catch (err) { warn('wakeTo(registry)', err); return false; }
+    },
+
+    /**
+     * ★ 不打断群聊会话的后台任务（2026-12-08 新增，见接口注释里的完整动机）。
+     *
+     * ── 这一版做什么 ────────────────────────────────────────────────────────
+     *
+     *   为了**不引入上游还没有的依赖**（本仓目前完全没用过 `sessionController`），
+     *   这里先用最小实现：**返回 unsupported**，让扩展回落到 `wakeTo`。
+     *
+     *   为什么不直接硬造一个会话：
+     *     · `ctx.sessions.create()` 只能建 **Session 容器**，造不出 Agent
+     *       （见 dsh-session 的 `SessionStore.create`：它只 prepare + enter + announce）；
+     *     · 真造 Agent 要走 `sessionController.composeAgent + createMinted`，
+     *       而本仓 bootstrap 从来没取过 `sessionController`，贸然加进去等于引入
+     *       一个新的宿主依赖 —— 应该在**单独一轮**里做，并带完整的降级路径。
+     *
+     *   所以本 PR 先把**契约**立起来（类型 + 文档 + unsupported 兜底），
+     *   让扩展作者可以开始写「有就跑、没有就退」的代码；
+     *   真正的实现在后续 PR 里接 `dsh-subagent`。
+     */
+    runDetached: async (opts: {
+      task: string;
+      label?: string;
+      timeoutMs?: number;
+    }): Promise<{ ok: boolean; text?: string; reason?: string }> => {
+      const task = String(opts?.task ?? '').trim();
+      if (!task) return { ok: false, reason: 'empty-task' };
+      // 宿主没接这能力 → 让调用方回落到 wakeTo（行为退化成旧样子，但绝不崩）
+      return { ok: false, reason: 'unsupported' };
     },
     canAppendSilent: () => canSilentlyAppend(deps.agent?.session),
 

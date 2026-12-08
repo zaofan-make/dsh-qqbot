@@ -1,3 +1,51 @@
+## Unreleased
+
+### 一句话：给「后台任务」立一个不抢群聊会话的出口（契约先行）
+
+### ① `caps.runDetached()` —— 契约
+
+**问题**：`caps.wakeTo()` 的实现是 `record.agent.followup(message)`，
+它让 agent **在群聊会话里跑一个新回合**。会话同一时刻只能跑一个回合，于是：
+
+- 定时任务（写日记 / 写群史 / 自主维护 / 改自己的代码）一唤醒，
+  **群友发消息就要排队等它跑完**；
+- 群友正在聊得热闹时，定时任务的内容会插进同一段上下文，
+  把「她正在跟人说话」和「她自己在自查代码」混成一条线。
+
+这两类事性质完全不同：前者要上下文连贯，后者只要产出物。
+
+**这次的改动**：在 `ExtCapabilities` 上加一个**可选**能力 `runDetached?`：
+
+| | `wakeTo` | `runDetached` |
+|---|---|---|
+| 占用群聊会话 | ✅ 是 | ❌ 否 |
+| 产出回到群里 | ✅ 当聊天回复 | ❌ 由调用方自己决定发不发 |
+| 适用 | 群友说话 / 她想接话 | 写日记 / 写群史 / 改代码 |
+
+**本版只立契约，未接真实现**：
+
+- 能力存在（扩展可 `typeof caps.runDetached === 'function'` 探测）；
+- 空任务返回 `{ok:false, reason:'empty-task'}`；
+- 宿主没接时返回 `{ok:false, reason:'unsupported'}` —— **绝不抛错**，
+  扩展据此回落到 `wakeTo`（行为退化成现在的样子，但不会崩）。
+
+**为什么不一步做完**：
+
+`ctx.sessions.create()` 只能建 **Session 容器**，造不出 Agent
+（`dsh-session` 的 `SessionStore.create` 只做 prepare + enter + announce）；
+真造 Agent 要走 `sessionController.composeAgent + createMinted`，
+而**本仓目前完全没用过 `sessionController`** —— 贸然引入等于加一个新宿主依赖，
+应该单独一轮做，并带完整降级路径。
+
+后续 PR 接 `dsh-subagent` 实现真能力。
+
+### ② 测试
+
+`src/features/ext-capabilities-run-detached.test.ts`：锁三条契约
+（存在 / 空任务拒 / unsupported 不抛错）。
+
+---
+
 ## 1.13.49 (2026-12-06)
 
 ### 一句话：一批「静默吃消息 / 悄悄漏路径」的 bug 收口，扩展的主人权限修成真的
