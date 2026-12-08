@@ -24,3 +24,5 @@ install-local.ps1
 # 但污染仓库 + 测试互相影响。测试已改成用临时 dataRoot，这里再加一道闸）
 dshqqbot/.qqbot/
 **/.qqbot/model-prefs.json
+# 运行时诊断日志（不要提交）
+examples/data/*.log

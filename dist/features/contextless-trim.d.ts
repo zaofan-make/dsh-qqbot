@@ -58,6 +58,20 @@ opts?: {
     };
     /** 允许同一 turn 内多次压缩（多段替换时用） */
     allowRepeat?: boolean;
+    /**
+     * ★ 2026-12-08（CodeRabbit Major · Write-Ahead）：**真正动 surface 之前的最后一道闸**。
+     *   回调拿到本次必然会被删掉的最老 seq（`anchor`）与被影子化的全部 seq。
+     *   返回 false = **中止裁剪**（一个事件都还没写）。
+     *
+     *   用途：先把「这次要裁到哪里」落进恢复文件（写盘失败就别裁），
+     *   之后裁剪一旦提交，`anchor` 就会从 surface 里消失 —— 它本身就是最硬的
+     *   「裁剪已完成」凭据，进程崩在任何一个点上都能靠它判重，不必依赖内存水位。
+     */
+    beforeCommit?: (info: {
+        anchor: number;
+        end: number;
+        shadowedSeqs: number[];
+    }) => boolean;
 }): Promise<boolean>;
 /**
  * 回合空闲后执行清理（插件硬约束：回合中 append 会坏记录 —— inject.ts 的既有约定）。

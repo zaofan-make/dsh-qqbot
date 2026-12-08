@@ -57,6 +57,8 @@ export declare class ScheduleStore {
 }
 /** 配置定时任务实例(启动早期每账号按自己 dataDir 预初始化; 同目录幂等)。ns=实例标识。 */
 export declare function configureScheduleStore(dataDir: string, logger?: Logger, ns?: string): ScheduleStore;
+/** 仅按已注册 ns 精确查找定时器存储，不回退到全局 primary（供多实例面板路由防串号） */
+export declare function findScheduleStoreByNs(ns: string): ScheduleStore | undefined;
 /** 获取实例。带 dataDir → 按目录取(不在则容错新建); 带 ns → 按该实例 primary; 无参 → 全局 primary。 */
 export declare function getScheduleStore(dataDir?: string, logger?: Logger, ns?: string): ScheduleStore;
 //# sourceMappingURL=schedule-store.d.ts.map

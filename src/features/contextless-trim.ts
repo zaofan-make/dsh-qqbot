@@ -161,6 +161,16 @@ export async function trimHistoryForContextless(
     forceRange?: { startIdx: number; endIdx: number };
     /** 允许同一 turn 内多次压缩（多段替换时用） */
     allowRepeat?: boolean;
+    /**
+     * ★ 2026-12-08（CodeRabbit Major · Write-Ahead）：**真正动 surface 之前的最后一道闸**。
+     *   回调拿到本次必然会被删掉的最老 seq（`anchor`）与被影子化的全部 seq。
+     *   返回 false = **中止裁剪**（一个事件都还没写）。
+     *
+     *   用途：先把「这次要裁到哪里」落进恢复文件（写盘失败就别裁），
+     *   之后裁剪一旦提交，`anchor` 就会从 surface 里消失 —— 它本身就是最硬的
+     *   「裁剪已完成」凭据，进程崩在任何一个点上都能靠它判重，不必依赖内存水位。
+     */
+    beforeCommit?: (info: { anchor: number; end: number; shadowedSeqs: number[] }) => boolean;
   },
 ): Promise<boolean> {
   const sess = agent?.session;
@@ -206,7 +216,24 @@ export async function trimHistoryForContextless(
       firstIdx = Math.max(1, Math.min(nodes.length, opts.forceRange.startIdx));
       if (keepIdxInNodes <= firstIdx) return false;
     } else if (keep <= 0) {
-      if (nodes.length <= firstIdx + 1) { log?.debug?.('[contextless] 跳过: 节点数不足(' + nodes.length + ')'); traceContextless('跳过: 节点数不足 ' + nodes.length); return false; }
+      // ★ 2026-12-08（CodeRabbit Minor）：原来判 `nodes.length <= firstIdx + 1` —— 那样
+      //   「受保护首节点 + **正好一条**普通历史消息」这个最小场景（length=2, firstIdx=1）
+      //   会直接 return false：那条消息永远清不掉，`keep: 0` 等于没生效，
+      //   而这次压缩对应的摘要也就一直等不到可交付的时机。
+      //   正确门槛是"首节点之后还有东西"：length > firstIdx 即可。
+      if (nodes.length <= firstIdx) { log?.debug?.('[contextless] 跳过: 节点数不足(' + nodes.length + ')'); traceContextless('跳过: 节点数不足 ' + nodes.length); return false; }
+      // ★ M2：若首节点之后仅剩一个先前的 compact-checkpoint，不再把它自己重复压成「已省略 1 条」
+      if (nodes.length === firstIdx + 1) {
+        const onlySeq = nodes[firstIdx];
+        if (onlySeq !== undefined) {
+          const onlyEv = sess.eventAt(onlySeq) as { data?: { source?: { kind?: string } } } | undefined;
+          if (onlyEv?.data?.source?.kind === 'compact-checkpoint') {
+            log?.debug?.('[contextless] 跳过: 仅剩已有 compact-checkpoint，不再自压');
+            traceContextless('跳过: 仅剩 compact-checkpoint');
+            return false;
+          }
+        }
+      }
       keepIdxInNodes = nodes.length;                          // 全清（只留替身）
     } else {
       const msgIdx: number[] = [];
@@ -284,6 +311,13 @@ export async function trimHistoryForContextless(
       shadowedTokenCount += Number.isFinite(got) && got > 0 ? Math.round(got) : roughTokens(msg);
     }
     if (!Number.isFinite(shadowedTokenCount) || shadowedTokenCount < 0) shadowedTokenCount = 0;
+
+    // ★ 2026-12-08（Write-Ahead）：**先让调用方落恢复状态，再动 surface**。
+    //   这里还没写任何 compaction 事件，直接 return false 等于什么都没发生。
+    if (opts?.beforeCommit && opts.beforeCommit({ anchor: start, end, shadowedSeqs: [...shadowedSeqs] }) === false) {
+      traceContextless('中止: beforeCommit 拒绝（恢复状态没能落盘）');
+      return false;
+    }
 
     compactionId = newId();
 

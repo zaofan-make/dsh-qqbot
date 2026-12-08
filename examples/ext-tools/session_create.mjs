@@ -49,7 +49,7 @@ export default {
 agent_preset: { type: 'string', description: '人设（agent 预设）：收**任何字符** —— 先按预设名（显示名）反查 id，再按 id 匹配（忽略大小写；唯一子串也认）。如「测试2」/standteste/「温柔鲸鱼娘」/softwhale。不填=继承我自己' },
     wake: { type: 'boolean', description: 'true=建完立刻跑一轮（默认 false=只追加不唤醒，省 token）' },
     watch: { type: 'boolean', description: 'true=挂"回合结束回灌"钩子（默认 true）' },
-    mode: { type: 'string', description: '回灌档位（挂钩子时才用）：1/一档（默认）=末段正文回灌父会话 + 同时转发到父所在的QQ；2/二档=该回合所有正文+报错只转发QQ、不进父会话上下文；3/三档=所有正文+报错进父会话上下文但不唤醒、同时也转发QQ' },
+    mode: { type: 'string', description: '回灌档位（挂钩子时才用）：1/一档（默认）=末段正文回灌父会话 + 同时转发到父所在的QQ；2/二档=该回合所有正文+报错只转发QQ、不进父会话上下文；3/三档=所有正文+报错进父会话上下文但不唤醒、同时也转发QQ；4/四档=**只把结果回灌父会话上下文、不发QQ**（防刷屏）' },
     // ── 2026-12-07 加：让 AI 自己挑服务商 / 模型 / 思考强度 ──
     action: {
       type: 'string',
@@ -75,14 +75,12 @@ agent_preset: { type: 'string', description: '人设（agent 预设）：收**�
     if (!root?.get) return { ok: false, msg: '拿不到宿主 ctx（需要 expose:\'all\'）' };
 
     const me = String(env?.exec?.agent?.id ?? env?.exec?.sessionId ?? '').trim();
+    // ★ C5：必须在顶层作用域声明，供 list_models 与 create 两条分支共同使用（51ab5a7 错放进 if 块会导致 create 分支 ReferenceError）
+    const svc = (k) => { try { return root.get(k); } catch { return undefined; } };
 
     // ── 2026-12-07：action='list_models' —— 先查再建 ──
-    // 目的：AI 想指定模型时不必猜名字。这里直接把宿主当前**真正可用**的服务商/模型/强度档位列出来，
-    //      和 /model 命令同源（manager.listAvailableModels），所以看到什么就能用什么。
     if (String(args?.action ?? 'create').trim().toLowerCase() === 'list_models') {
-      // 数据源：宿主的 `llm` 服务（和 qqbot 的 /model 命令同源，见 model-resolver.listModels
-      // 里的 `getService('llm')`：llm.listProviders() → llm.listModels(provider)）。
-      const llm = (typeof root?.get === 'function' ? root.get('llm') : null) ?? svc('llm');
+      const llm = svc('llm');
       try {
         if (!llm || typeof llm.listProviders !== 'function') {
           const keys = (o) => (o && typeof o === 'object' ? Object.keys(o).join(',') : String(o));
@@ -122,7 +120,6 @@ agent_preset: { type: 'string', description: '人设（agent 预设）：收**�
         return { ok: false, msg: 'list_models 失败: ' + String(e?.message ?? e) };
       }
     }
-    const svc = (k) => { try { return root.get(k); } catch { return undefined; } };
     const sc = svc('sessionController');
     if (!sc || typeof sc.create !== 'function') {
       return { ok: false, msg: '宿主没有可用的 sessionController.create()（跨会话创建就靠它；请确认 dsh web 宿主版本）' };
@@ -185,37 +182,15 @@ agent_preset: { type: 'string', description: '人设（agent 预设）：收**�
     let sid = '';
     let created = null;
     // ── 2026-12-07：指定服务商 / 模型 / 思考强度 ──
-    // DSH 的 `sessionController.create()` **不接受模型参数**（签名只有 workspaceId / cwd / sessionId，
-    // 见 packages/api/session-controller/lib/types/client/sessions.d.ts:33）。会话在创建时按
-    // `agentDefaultModel.currentSelection()` 绑定模型 —— 所以这里用
-    // 「临时改默认 → 建会话 → 立刻改回」实现，不污染全局默认。
-    // ⚠️ 已知代价：改默认是**全局状态**，两个 session_create 并发时会互相踩（概率低，回执会写明）。
+    // ⚠️ 走过两个弯路，都记在这，免得后人重踩：
+    //   ① DSH 的 `sessionController.create()` **不收模型**（签名只有 workspaceId/cwd/sessionId）；
+    //   ② 更**不能**靠改 `agentDefaultModel.saveSelection()` —— 实测无效：那是「设置层的默认」，
+    //      而新建会话读的是 web 端**当前选择**，改完回执写着 opencode、实际跑的还是 Gemini。
+    // 正解（照插件 `session-manager.ts` 的 `applyModelRoute()`）：建完会话后拿到 agent，
+    //   调 `agent.model.select({provider, model, reasoningEffort})` —— `/model` 就是靠它生效的。
     const wantProvider = String(args?.provider ?? '').trim();
     const wantModel = String(args?.model ?? '').trim();
     const wantEffort = String(args?.effort ?? '').trim();
-    let dm = null;
-    let restoreSel = null;
-    if (wantProvider || wantModel || wantEffort) {
-      dm = svc('agentDefaultModel');
-      if (!dm || typeof dm.saveSelection !== 'function') {
-        out.push('⚠️ 宿主没有 agentDefaultModel 服务 ⇒ 模型参数被忽略（新会话用默认模型）');
-      } else {
-        try {
-          const cur = typeof dm.currentSelection === 'function' ? dm.currentSelection() : null;
-          const next = {
-            provider: wantProvider || String(cur?.provider ?? ''),
-            model: wantModel || String(cur?.model ?? ''),
-          };
-          const eff = wantEffort || String(cur?.reasoningEffort ?? '');
-          if (eff) next.reasoningEffort = eff;
-          await dm.saveSelection(next);
-          restoreSel = cur ?? null;
-          out.push(`模型 → ${next.provider}/${next.model}${next.reasoningEffort ? '  强度=' + next.reasoningEffort : ''}（临时改默认，建完还原）`);
-        } catch (e) {
-          out.push('⚠️ 设模型失败（继续建会话，不阻断）: ' + String(e?.message ?? e));
-        }
-      }
-    }
     try {
       const opts = {};
       if (workspaceId) opts.workspaceId = workspaceId;
@@ -227,18 +202,83 @@ agent_preset: { type: 'string', description: '人设（agent 预设）：收**�
     } catch (e) {
       out.push('① sessionController.create 抛错: ' + String(e?.message ?? e));
       return { ok: false, msg: out.join('\n') };
-    } finally {
-      // 无论成败都要把默认模型还原，别把一次性选择留在全局
-      if (restoreSel && dm && typeof dm.saveSelection === 'function') {
-        try {
-          await dm.saveSelection(restoreSel);
-          out.push('默认模型已还原');
-        } catch (e) {
-          out.push('⚠️ 还原默认模型失败（全局默认已被改成上面那个，请手动检查）: ' + String(e?.message ?? e));
-        }
-      }
     }
     if (!sid) return { ok: false, msg: out.join('\n') + '\n（没拿到会话 id，中止）' };
+    // ── 建完立刻设模型（正解：agent.model.select，与 /model 命令同一条路；支持唯一子串匹配且换 provider 不混拼旧 model）──
+    if (wantProvider || wantModel || wantEffort) {
+      try {
+        let agent = null;
+        try { const r = await sc.resolveAgent(sid); agent = r?.agent ?? null; } catch { /* ignore */ }
+        const m = agent?.model;
+        if (m && typeof m.current === 'function' && typeof m.select === 'function') {
+          const cur = (m.current() ?? {});
+          let targetProvider = wantProvider || String(cur.provider ?? '');
+          let targetModel = wantModel || '';
+          const llm = svc('llm');
+          // ★ M17：按 llm.listProviders() / listModels() 做精确/唯一子串解析，且仅换 provider 时取该服务商默认首个模型（不把新 provider 与旧 cur.model 硬拼）
+          if (llm && typeof llm.listProviders === 'function' && typeof llm.listModels === 'function') {
+            try {
+              const provs = (await llm.listProviders()) ?? [];
+              const pids = provs.map((p) => (typeof p === 'string' ? p : String(p?.id ?? ''))).filter(Boolean);
+              if (wantProvider) {
+                const wl = wantProvider.toLowerCase();
+                const exactP = pids.find((p) => p.toLowerCase() === wl);
+                if (exactP) targetProvider = exactP;
+                else {
+                  const subP = pids.filter((p) => p.toLowerCase().includes(wl));
+                  if (subP.length === 1) targetProvider = subP[0];
+                }
+              }
+              const searchProviders = targetProvider ? [targetProvider] : pids;
+              const candidates = [];
+              for (const pid of searchProviders) {
+                let list = [];
+                try { list = [...(await llm.listModels(pid))]; } catch { list = []; }
+                for (const it of list) {
+                  const mid = String(it?.id ?? it?.name ?? '').trim();
+                  if (mid) candidates.push({ provider: pid, id: mid, name: String(it?.name ?? '') });
+                }
+              }
+              if (wantModel) {
+                const ml = wantModel.toLowerCase();
+                const exactM = candidates.find((c) => c.id.toLowerCase() === ml || c.name.toLowerCase() === ml);
+                if (exactM) {
+                  targetProvider = exactM.provider;
+                  targetModel = exactM.id;
+                } else {
+                  const subM = candidates.filter((c) => c.id.toLowerCase().includes(ml) || c.name.toLowerCase().includes(ml));
+                  if (subM.length === 1) {
+                    targetProvider = subM[0].provider;
+                    targetModel = subM[0].id;
+                  }
+                }
+              } else if (wantProvider && targetProvider !== String(cur.provider ?? '')) {
+                // 只换 provider 未传 model：取该服务商的第一个可用模型，不沿用旧 provider 的 cur.model
+                const first = candidates.find((c) => c.provider === targetProvider);
+                if (first) targetModel = first.id;
+              }
+            } catch { /* 查表失败时保留原值兜底 */ }
+          }
+          if (!targetModel && (!wantProvider || targetProvider === String(cur.provider ?? ''))) {
+            targetModel = String(cur.model ?? '');
+          }
+          const switchedModel = targetProvider !== String(cur.provider ?? '') || targetModel !== String(cur.model ?? '');
+          const next = {
+            ...cur,
+            provider: targetProvider,
+            model: targetModel,
+          };
+          if (wantEffort) next.reasoningEffort = wantEffort;
+          else if (switchedModel) delete next.reasoningEffort;
+          await m.select(next);
+          out.push(`模型 → ${next.provider}/${next.model}${next.reasoningEffort ? '  强度=' + next.reasoningEffort : ''}（agent.model.select ✓）`);
+        } else {
+          out.push('⚠️ 拿不到 agent.model.select()（会话还没起 agent）⇒ 模型参数没生效');
+        }
+      } catch (e) {
+        out.push('⚠️ 设模型失败: ' + String(e?.message ?? e));
+      }
+    }
 
     // ── ② 权限：完全权限（走 permissionPresets，不在 create 里）──
     try {
@@ -250,7 +290,7 @@ agent_preset: { type: 'string', description: '人设（agent 预设）：收**�
           try { const r = await sc.resolveAgent(sid); sess = r?.agent?.session ?? null; } catch { /* ignore */ }
         }
         if (sess) { await pp.set(sess, permPreset); out.push('② 权限预设 → ' + permPreset); }
-        else out.push(`② 权限预设跳过（没有 live session 对象；会话默认权限等它首次唤醒后由 preset=${preset} 生效）`);
+        else out.push(`② 权限预设跳过（没有 live session 对象；会话默认权限等它首次唤醒后由 preset=${permPreset} 生效）`);
       } else {
         out.push('② permissionPresets 服务不可用（跳过；create 时已带 agentPreset）');
       }
@@ -264,7 +304,11 @@ agent_preset: { type: 'string', description: '人设（agent 预设）：收**�
       //   之前传 {sessionId, text} 全错 —— content 位置放字符串导致内部解析炸 `signal.throwIfAborted`。
       //   mode='queue' 排队（不打断）；mode='steer' 插话（等于 qqbot 的 interject）。
       const rid = (globalThis.crypto?.randomUUID?.() ?? ('req-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8)));
-      const body = [{ type: 'text', text: task }];
+      // ★ 2026-12-08（取自哈基米的版本）：把**派活的来源会话 id** 带上。
+      //   子会话据此知道"谁派的活"，需要回报时用 session_send 回投就有明确目标；
+      //   多级子代理时尤其重要（不填 session_id 只会投给直接父会话，容易串）。
+      const taskText = me ? `【来自会话 ${me}】\n${task}` : task;
+      const body = [{ type: 'text', text: taskText }];
       const sig = new AbortController().signal;
       // ★ 关键：signal 是**独立的第二参数**（同文件 page(request, signal) / list(signal) / control(signal) 同款），
       //   塞进 request 里它读不到 → 报 `undefined.throwIfAborted`。
@@ -296,9 +340,12 @@ agent_preset: { type: 'string', description: '人设（agent 预设）：收**�
     if (args?.watch !== false) {
       try {
         const w = await loadWatchLib();
-        // ★ 档位（主人 2026-10-12 定）：1=末段回灌+转QQ / 2=只转QQ不进父 / 3=进父不唤醒+转QQ
+        // ★ 档位（主人 2026-10-12 定，2026-12-07 加四档）：
+        //   1=末段回灌+转QQ / 2=只转QQ不进父 / 3=进父不唤醒+转QQ / 4=**只回灌上下文、不发QQ**（防刷屏）
+        // ⚠️ 归一化逻辑在三个地方各有一份（这里、session_watch.mjs 的 normMode、lib 的 setMode），
+        //    加新档位时必须**三处一起改** —— 只改两处就会出现"回执写四档、实际跑一档"。
         const mv = String(args?.mode ?? '').trim();
-        const mode = /^(2|二)/.test(mv) ? 2 : (/^(3|三)/.test(mv) ? 3 : 1);
+        const mode = /^(4|四)/.test(mv) ? 4 : (/^(2|二)/.test(mv) ? 2 : (/^(3|三)/.test(mv) ? 3 : 1));
         watchMsg = await w.register(root, {
           parentAgentId: me,
           childSessionId: sid,

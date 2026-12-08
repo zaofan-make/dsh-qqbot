@@ -19,6 +19,8 @@ export declare const EXT_HOOKS_SUBDIR: string;
  * 引擎在 features/ext-inbound.ts(本文件只提供目录常量, 免得两边各写一份字符串写歪)。
  */
 export declare const EXT_INBOUND_SUBDIR: string;
+/** 出站中间件目录名(相对数据根) */
+export declare const EXT_OUTBOUND_SUBDIR: string;
 /**
  * 扫描并加载扩展命令目录下的全部命令。
  * fail-soft: 单个文件坏/抛错只记日志, 不影响其它扩展与插件本体。
@@ -150,4 +152,62 @@ export declare function loadBotplayExtensionModule(dataRoot: string, file: strin
  *   ③ 返回本次铺设的数量（便于日志/诊断）。
  */
 export declare function seedExampleTools(dataRoot: string, logger: Logger): number;
+export interface ExampleCategoryDef {
+    key: 'tools' | 'commands' | 'hooks' | 'inbound' | 'outbound' | 'botplay';
+    label: string;
+    desc: string;
+    srcRel: string;
+    dstSubdir: string;
+}
+export interface ExampleCatalogItem {
+    /** 规范 ID，如 `tools/session_create.mjs`、`tools/lib/session_watch_lib.mjs` */
+    id: string;
+    category: ExampleCategoryDef['key'];
+    /** 分类内相对路径（POSIX 斜杠），如 `session_create.mjs` 或 `lib/session_watch_lib.mjs` */
+    relPath: string;
+    /** 从文件首段注释抽取的简短说明（供设置页展示） */
+    summary: string;
+    /** 本地状态：missing=未铺设 / synced=与当前包逐字节一致 / outdated=本地已存在但内容不同 */
+    status: 'missing' | 'synced' | 'outdated';
+    /** 是否与扩展包内同名命令冲突（为 true 时禁止覆盖铺设以免启动报命令重名） */
+    packed?: boolean;
+    /** 仅内部使用：源文件与目标文件绝对路径（对外序列化时可裁剪） */
+    srcPath: string;
+    dstPath: string;
+}
+export interface ExampleApplyResult {
+    updated: string[];
+    unchanged: string[];
+    skipped: Array<{
+        id: string;
+        reason: string;
+    }>;
+    errors: Array<{
+        id: string;
+        error: string;
+    }>;
+}
+export declare const EXAMPLE_CATEGORIES: readonly ExampleCategoryDef[];
+export declare function exampleAutoUpdatePath(dataRoot: string): string;
+/**
+ * 检测当前插件版本 `examples/` 目录下所有可铺设的示例扩展，
+ * 并对比目标机器人 `dataRoot` 下 `.qqbot-extensions/` 的安装/同步状态。
+ */
+export declare function listExampleCatalog(dataRoot?: string): {
+    categories: Array<{
+        key: ExampleCategoryDef['key'];
+        label: string;
+        desc: string;
+    }>;
+    items: ExampleCatalogItem[];
+};
+/** 读取本机器人的自动更新名单（默认全不开 = 空数组） */
+export declare function readExampleAutoUpdateList(dataRoot: string): string[];
+/** 原子写入本机器人的自动更新名单（严格按当前包 examples/ 清单白名单过滤） */
+export declare function writeExampleAutoUpdateList(dataRoot: string, items: string[]): string[];
+/**
+ * 将指定 example 列表覆盖写入目标机器人的 `.qqbot-extensions/` 目录（原子写，逐字节一致时跳过写盘）。
+ * 仅允许覆盖当前包 `examples/` 清单内真实存在的扩展文件，且避开扩展包内已有同名命令。
+ */
+export declare function applyExampleOverrides(dataRoot: string, items: string[], logger?: Logger): ExampleApplyResult;
 //# sourceMappingURL=extension-store.d.ts.map

@@ -1194,7 +1194,8 @@ export class BotplayController {
             /* 落到下面的主动发送 */
         }
         try {
-            await this.sender.sendMarkdown({ ...target, msgId: undefined }, body);
+            // ★ M9：转主动同时剥离 msgId 与 eventId，避免交互锚点继续走被动导致重试失败
+            await this.sender.sendMarkdown({ scope: target.scope, targetId: target.targetId }, body);
         }
         catch (err) {
             this.logger.warn?.(`[botplay] safeReply 失败: ${err instanceof Error ? err.message : String(err)}`);

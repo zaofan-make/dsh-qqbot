@@ -5555,7 +5555,7 @@ if (byFile.size === 0) byFile.set(storePath, {});
 | 模块 | 模块级可变状态 | 状态 |
 |---|---|---|
 | `features/contextless-store.ts` | `storePath` / `table` / `keyOwner` / `roots` | ✅ 本轮修完（写路径带根 + 只给本次文件补空桶 + 已有归属优先 + 重读前清 `keyOwner`） |
-| `features/schedule-store.ts` | `_stores` / `_primaryByNs` 已按 ns 分桶 | ⚠️ `_primaryDir` 仍是模块级默认值，**待核** |
+| `features/schedule-store.ts` | `_stores` / `_primaryByNs` 已按 ns 分桶 | ✅ 已在 PR #130 核查收口：新增 `findScheduleStoreByNs()`，`settings-host.js` 先校 `isKnownNs` + `settingsNsFor` / `effectiveRootOf`，未知/无目录实例直接 404，禁止回退 `_primaryDir` |
 | `features/sticker-store.ts` 等 | 走 `getStickerStore(dir)` 显式传目录 | ✅ 无此问题 |
 
 **新加一个"按数据根落盘"的模块时必做四步**：
@@ -5652,4 +5652,122 @@ if (byFile.size === 0) byFile.set(storePath, {});
 - `src/channel-tools.ts`：`applyExtDisabledRestrict` 的 ESM `require` 改顶层静态 `import` + `WeakMap`、`context_compact(keep:0)` 改 `Number.isFinite`（Batch 2）。
 - `src/features/schedule-store.ts`：模块级 `_primaryDir` 多实例隔离核查（承接 §39.6，Batch 2）。
 - `src/session/turn-activity.ts`：区分超 20 分钟静默工具调用与真卡死（依赖宿主工具运行态协议增强，保留 20 分钟默认阈值与 `QQBOT_TURN_STALE_MS` 配置，后续迭代跟进）。
+
+---
+
+## §41 PR #130（Batch 2 · `context_compact` 摘要）全轮审查与收口沉淀（2026-12-08）
+
+> **§40.6 延后的三项（5 处向量缓存模式隔离 + 资产缓存、`channel-tools` 静态 import + `keep:0`、`schedule-store` 多实例核查）已在 PR #130 全量收口**，本节记录本批定型后的五条核心铁律。
+
+### 41.1 🔴 SDK 1.1.0 有**两个** event id —— 拿错就彻底发不出去
+
+`@tencent-connect/qqbot-nodejs` 的 `InteractionContext` 把两个 id 拆开了，含义完全不同：
+
+| 字段 | 是什么 | 拿去干嘛 |
+|---|---|---|
+| `event.id`（`InteractionEvent.id`） | **交互 id**（下文记 I） | 只给 `bot.acknowledgeInteraction(I)` 用，回应按钮的 loading |
+| `ctx.eventId` | **外层包的 id**（记 E）；包上没有 id 时 SDK 自造 `INTERACTION_CREATE:I` | **被动回复的 `event_id` 就是它** |
+| `ctx.replyTarget` | `{ scope, targetId, eventId: E }`，SDK 已经拼好 | 直接当回复目标用（guild/channel 场景为 `undefined`） |
+
+**判据（改这块先自问）**：
+- 写进 `acknowledgeInteraction()` → `event.id`；
+- 写进请求体 `event_id` → `ctx.replyTarget.eventId` / `ctx.eventId`（用 `||` 防空串截断 `??`），**永远不是** `event.id`；
+- `bot.openStream()` 读的是**顶层** `opts.eventId`（不是 `opts.target.eventId`），且 C2C 流式必须带 `target.msgId`。
+
+### 41.2 🔴 被动锚点降级与「剥锚点转主动」必须同时覆盖 `msgId` 和 `eventId`
+
+1. `src/gateway/bootstrap.ts` 的 `sendMarkdown` / `sendMedia` catch 分支必须判 `if (target.msgId || target.eventId)`，转主动时构造只含 `{ scope, targetId }` 的干净目标；
+2. 若首轮已因无 Markdown 语法走被动纯文本并失败（`triedPlainPassive`），直接去锚点走主动纯文本/召回，不再升级试主动 `sendMarkdown` 也不再重打一次同一条失败的被动 `sendText`；若首轮是 Markdown 失败且主动 Markdown 也失败，再带原锚点（`msgId` 或 `eventId`，防模板/内容类错误）试一次被动纯文本兜底；
+3. 全仓其余转主动剥锚点处（`ext-outbound.ts`、`botplay.ts`、`session_watch_lib.mjs`）必须同步剥离 `eventId` / `event_id`，不可只删 `msgId`。
+
+### 41.3 🔴 `context_compact(summary)` 定型设计：单一原子提交单元 + 独立交付 ID + 会话绑定 + 当回合即时注入
+
+```
+第 N 回合          AI 调 context_compact({ summary, keep }) → 将 pending 与 summary（或显式 null）合并为
+                   单一原子文件 `<key>.json` 写入；写入失败时原 pending 与摘要完整保留，不写 note；
+                   写入成功后再清理旧版残留 `.summary.txt`（context_drop 同口径写 summary: null）
+第 N+1 回合 step1  执行 trimHistoryForContextless（done=true）→ 校验 sessionId 将 req.summary（或兼容旧 `.summary.txt`）
+                   提升为 `.summary.ready.txt`（若同会话已有未交付 ready 则合并正文并换新 id；纯 renameSync 原子替换，
+                   不回退非原子 copyFileSync）→ 立刻注入本回合 dec.messages（消除一回合失忆盲区）→ 清 pending
+第 N+2 回合 step1  （排在全部裁剪之前）扫描 surface（兼容 string 与多块数组），命中 `<system-reminder>` + `[ctxsum:<id>]` →
+                   校验 sessionId 确认匹配后删盘；若上一回合被取消未落库 → 原地再注一次
+```
+
+六条底线：
+1. **`normalizeKeep` 显式判缺省**：`undefined` / `null` / `boolean` / 空白字符串一律回落默认 `3`，绝不能直接 `Number(raw)` 把 `keep: null` 变 `0` 全清历史；
+2. **`keep: 0` 保护 `compact-checkpoint`**：`nodes.length === firstIdx + 1` 且唯一节点已是 `compact-checkpoint` 时返回 `false`，避免自压成「已省略 1 条」；
+3. **独立随机 ID 替代 32 位正文指纹**：每次写/合并摘要生成 `randomUUID().slice(0, 8)`，避免相同文本或 DJB2 碰撞（如 `'Af'` vs `'FA'`）导致新摘要被误删；
+4. **全链路 `sessionId` 隔离与读错保护**：`readSummaryFile` 显式区分 `ok` / `missing` / `mismatch` / `corrupt` / `error`；指定 `expectSessionId` 时，`dropReadySummary` / `clearUnpromotedSummary` **仅在 `kind === 'ok'`（确认匹配）才删除**，绝不因读取失败或文件损坏误删他人摘要；`/new` 不继承（`forkCurrentSession` `!seed`）与 `remove()` 时清理旧会话残留；
+5. **纯原子替换与单一提交单元**：禁止在 `renameSync` 失败时回退 `copyFileSync` 覆盖正式文件；`pending` 与 `summary` 同文件原子提交，失败时自动保留旧请求与旧摘要；
+6. **`req.summary === null` 显式语义**：无 `summary` 的 compact 或 `context_drop` 显式写 `summary: null`，`promoteContextSummary` 见 `null` 绝不兜底提升任何残留 `.summary.txt`。
+
+#### §41.3b 🔴 Write-Ahead 恢复（2026-12-08 · 取代 `phase:'promote-only'` 那一版）
+
+上一版为了兜底把「已完成裁剪、只差提升」塞进 `phase:'promote-only'` 的 pending，等于让 pending 同时承担
+"待执行请求"和"已完成裁剪的恢复状态"两种语义 —— 于是「新请求覆盖 pending」「关智能模式跳过 pending」
+「改写 pending 也失败」「裁完但没删 pending 就崩了」四条路径全会丢正文。**定型改法：先落恢复，再动 surface。**
+
+1. **`trimHistoryForContextless(... , { beforeCommit })`**：在写任何 `compaction/*` 事件**之前**回调，
+   拿到本次必然被删掉的最老 seq（`anchor`）。回调返回 `false` ⇒ 裁剪器直接中止，**历史一个字都没动**。
+2. **`beforeCommit` 里的写盘顺序不可颠倒**：先写恢复文件（`markSummaryNeedPromote(..., { droppedAnchorId, stage:'pre-trim' })`，
+   它承载正文），再写 `pending`（带上 `droppedAnchorId`，只是记账）。后者失败要**回滚前者**。
+3. **纯 `context_drop` 不写恢复文件**：它没有要交付的正文；写了只会留下一个假的「磁盘 `.summary.txt` 待提升」，
+   下回合把别的旧摘要错误解锁。判据：`req.mode !== 'drop' && (req.summary || hasUnpromotedSummary(...))`。
+4. **`anchor` 消失 = 裁剪已提交的硬凭据**：裁剪一提交，`anchor` 就从 `surface.nodes` 里没了 ——
+   不依赖内存里的轮次水位（重启即丢）。下回合看到 `pending.droppedAnchorId` 已不在 surface ⇒
+   **只清 pending，绝不再调 `promoteContextSummary`**（否则会把已落库的摘要第二次注入，或把恢复队列里的同一份再提升一次）。
+5. **读不到 `surface.nodes` 一律按"未裁"处理**：读取函数返回 `number[] | null`，**绝不回退成 `[]`** ——
+   `[].includes(anchor)` 恒为 `false`，会把"没读到"误判成"已裁完"，跳过裁剪并解锁从未交付的摘要。
+6. **磁盘文件型标记也带 `stage` / `droppedAnchorId`**（`NeedPromoteState.fileStage` / `fileAnchor`）：
+   它与内联项走**同一套**判定 —— `stage === 'pre-trim'` 且 anchor 仍在 surface ⇒ 不许解锁。
+7. **恢复记录一条一个文件**：`<key><sid>.need-promote.<id>.json` + `<key><sid>.need-promote.file.json`。
+   写 B 不依赖读 A（旧文件 EACCES 也能落盘），清 B 也不会把还在等提升的 A 一起带走；旧单文件路径仅作兼容读。
+8. **裁剪没提交时要回收本次的 pre-trim 记录**（仅在 anchor 确实还在 surface 时清），否则它会跟着别的滚动裁剪一起"变成已裁完"。
+
+### 41.4 面板、宿主页、依赖声明与示例扩展的防回归红线
+
+1. **React `onClick: save` 参数污染**：`save(listOverride)` 必须判 `Array.isArray(listOverride)`，否则按钮点击传进 `SyntheticBaseEvent` 直接 `JSON.stringify` 循环引用崩盘；
+2. **`settings-host.js` `group/accounts` 与 `mergeDeepOne`**：仅 `11255` 判死（按 `${bot.id}:${gid}` 分键缓存，重加回时自动放行）；仅 `checkedCount > 0` 才原子重读合并回写 `groups.json`（绝不在 `map.size === 0` 时覆盖空表）；`mergeDeepOne` 跳过 `__proto__`/`constructor`/`prototype` 并对新增子对象递归剥离 `SECRET_MASK`；
+3. **多账号隔离、离线实例数据根与定时器生命周期**：
+   - `timers` 路由（`GET/POST /timers`、`/timers/toggle`、`/timers/delete`）对显式 `ns` 先校验 `isKnownNs()`，优先按 `settingsNsFor(ns)` 命中 `findScheduleStoreByNs()`（运行中实例），未运行时走 `effectiveRootOf(b)`（先按**字段存在性**（`hasOwnProperty`）逐字段合并 `dataRoot` 与 `cwd`——自有配置显式设为空串**也会覆盖** `patch`、不回退；合并后再按非空 `dataRoot` 优先，否则取合并后的 `cwd`（仍为空时退回 `process.cwd()`）拼 `dshqqbot`，启用/禁用实例同口径），定位不到一律返回 `404`，绝不回退首实例；
+     ⚠️ **`schedDir` 参数会绕过上述全部实例校验**（现状，不是假设）：`GET /timers` 与 `POST /timers`、`/timers/toggle`、`/timers/delete` **目前已经接受 `schedDir` 参数**，会在 `isKnownNs()` 校验**之前**直接打开指定目录 ⇒ 等价于"调用方自己指定了目录"，`isKnownNs` / `effectiveRootOf` 全部不生效。**不要再扩大暴露面**（新入口优先只收 `ns`）；若要加固面板安全，应当先收口这四个入口（拒绝外部传入的 `schedDir`），而不是在其它地方补校验。
+   - `target-groups` 按 `ns` 分键存储；`broadcast/list` 尊重 `?noadvance=1`；`loadLocalModel` / `loadAffinity` 统一检查 `open && state.tab === 'session'` 并在切页/关面板/热重连（`window.__qqsDockCleanup`）清净全部定时器；
+4. **`package.json` peer 依赖与测试宿主**：
+   - `@deepseek-ai/dsh-client-ui-slots`（安装回归 `scripts/check-ui-settings-install.mjs` 依赖）与 `@deepseek-ai/dsh-tools`（`src/channel-tools.ts` 静态导入 `defineTool`）**严禁**标为 `peerDependenciesMeta.optional: true`，必须保持必需 peer；
+   - `pnpm-workspace.yaml` 设了 `autoInstallPeers: false`，测试宿主所需的 7 个 `@deepseek-ai/dsh-*@0.1.0-rc.6` 运行时依赖须显式列在 `devDependencies`（避免 `session-manager-*.test.ts` 收集失败），并删除过期的 `package-lock.json`；
+5. **`vote.mjs` 并发结算与 `session_create.mjs` 作用域**：
+   - `vote.mjs` 加按 `v.id` 的内存锁并在 `await env.markdown` / `appendWake` 前同步落盘 `closed`/`settledAt`，`first` 判 `!v.settledAt && !v.endedAt`；
+   - `session_create.mjs` 的 `svc` 必须声明在 `run()` 顶层作用域（供 `list_models` 与 `create` 共用），先判 `!sid` 再做模型解析，仅换 `provider` 时取该服务商默认首个模型，不混拼旧 `cur.model`。
+
+### 41.5 嵌入缓存全量模式隔离与代次时序防线
+
+1. **全部 5 处向量缓存均须与嵌入模式绑定**（`ext-outbound.ts` `passageVecCache`、`local-signals.ts` `embCache` / `emoCentroidCache` / `tendencyCentroidCache`、`value-score.ts` `vecs`）：先 `await embedQuery()` 触发加载后再读 `currentMode()`，且在 `await embedPassages()` 后二次校验模式未在途切换，杜绝 512 维 `model` 与 `lexical` 向量跨空间混算；
+2. **`local-embed.ts` 加载与推理双代次守卫**：`load()` 与 `run()` 均保存当前 `gen` 代次 —— 不仅 `load()` 返回/抛错/finally 要核验 `myGen === gen`，`run()` 在 `await extractor(...)` 推理返回后也必须核验 `runGen === gen` 再写 `dims` 或返回向量，防止在途 `reset()` 后旧模型向量混进新 `lexical` 空间；`resetAllEmbedders()` 同步清空 `assetsCache`；模型下载完成后服务端自动调 `resetAllEmbedders()`、前端调 `loadLocalModel({ reset: true })`；`setLexicalFallback(false)` 后 `status`/`available`/`currentMode` 不再误报 `lexical`。
+
+### 41.6 🔴 `session_watch_lib.mjs`（v15）子会话回灌自环与父会话失联根治（2026-12-08 线上实测）
+
+**线上症状**：子会话（mode 1）成功把消息转发到 QQ 群，但父会话上下文收不到回灌，反而子会话反复收到「【群里有人引用了你发到 QQ 的那段输出】」包装的**自己刚发出的群消息**，无限自问自答烧 token。
+
+**双重根因**：
+1. **引用回流未校引用块**：旧版在父会话 `user/message` 上直接用 `OWNER_RE.test(t)`（`/【\s*子会话\s*([0-9a-fA-F]{4,12})/`）扫整段文本 —— 群里机器人自己发出的转发消息经群消息回流进父会话时（完全没有 `[引]…[/引]`），也被误判成「有人引用」重新 `child.followup()` 唤醒子会话；合并转发 `[群聊的聊天记录]` 同理；
+2. **`peerLatest` 永久卡死在旧死会话**：`register()` 原写 `if (pk && parentAgentId && !peerLatest.has(pk))`，且 DSH 原生 `session` 对象没有 `.peerId` 导致 `notePeerSeen()` 永远学不到新父会话 —— 只要 `session-watch-watching.json` 里留过旧会话 ID，后续新建的子会话 `resolveParentId()` 全拿死会话 ID，`agents.get()` 为 `null` 且静默 `return`，既不回退 `w.parentAgentId` 也不记日志。
+
+**定型修法（`examples/ext-tools/lib/session_watch_lib.mjs` `lib-v15`）**：
+- 新增 `extractQuotedOwner(text)`：**仅在真实引用块**（`[引]…[/引]` 或 `[Quoted message begins]…[Quoted message ends]`）内识别 `【子会话 xxxx】`，直接拒绝群回声、`[群聊的聊天记录]`、已包装回流/回灌消息与自路由，并加 30s 同文去重 + 20s 单子会话最多 5 次的熔断；
+- `register()` 始终用当前活跃 `parentAgentId` 刷新 `peerLatest`；`turn/end` 结算若 `peerLatest` 对应的父会话不在线，自动回退到绑定父会话 `w.parentAgentId` 并自愈写回 `peerLatest`，且把 `parent-deliver-ok` / `parent-fallback` / `parent-missing` 写入 `session-watch-diag.log` 留痕；`mode === 4` 在 `handler` 与 `rehydrate` 均跳过 `hydrateFwd`。
+
+### 41.7 扩展示例可选自动更新名单与手动覆盖铺设（2026-12-08）
+
+背景：`seedExampleTools()` 为保护用户修改过的扩展，默认遵守「只补不覆盖」；但内置示例（如 `session_watch_lib.mjs`、`session_create.mjs`、`vote.mjs`）修完 bug 发版后，老机器人目录里的旧副本不会自动更新，只能手工复制。
+
+**定型设计（严格默认关闭 + 按机器人隔离 + 清单白名单）**：
+1. **核心引擎（`src/features/extension-store.ts`）**：
+   - `listExampleCatalog(dataRoot)` 动态扫描当前版本 `examples/` 下 6 类目录（`tools` 含 `lib/`、`commands`、`hooks`、`inbound`、`outbound`、`botplay`），与目标机器人 `.qqbot-extensions/` 逐字节比对状态（`synced` / `outdated` / `missing`）；`packed` **不是状态值**，而是与状态并列的独立布尔字段（表示该文件已被扩展包里的同名文件占用，UI 需据此禁用勾选）；⚠️ 目前 `listExampleCatalog()` **只对 `commands` 这一类**检查扩展包同名冲突，其余五类（`tools` / `hooks` / `inbound` / `outbound` / `botplay`）不会设置 `packed`；
+   - 按机器人存名单至 `{dataRoot}/.qqbot/example-auto-update.json`（**默认空数组 = 全不开**），写入时严格按包内 `examples/` 清单白名单过滤，防路径穿越；
+   - `seedExampleTools(dataRoot, logger)` 启动时先跑既有「只补不覆盖」，再对名单内已勾选项调用 `applyExampleOverrides()`（临时文件 + `renameSync` 原子覆盖，内容一致跳过，自动避开扩展包内同名命令防启动冲突）。
+2. **宿主路由（`settings-host.js`）**：
+   - `GET /api/qqbot-settings/example-sync?ns=...`、`POST /api/qqbot-settings/example-sync/save`、`POST /api/qqbot-settings/example-sync/apply`，按 `ns` 校验 `isKnownNs()` + `resolveContextlessDataRoot(ns)` 解析目标机器人目录（未知 `ns` 返回 `404`）。
+3. **设置页 UI（`client/qqbot-settings.js`）**：
+   - 在「工具与界面」页签最下方新增 `ExampleSyncSection`（「扩展示例自动更新（覆盖铺设）」），跟随顶部选中的机器人账号，支持按类/单项勾选、保存自动更新名单、一键「立即覆盖更新已勾选」、快捷「勾选有更新」与「刷新检测」。
+
 

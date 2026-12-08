@@ -966,10 +966,10 @@ export async function sendViaOutboundChannel(payload, opts = {}, sendOpts = {}) 
         return false;
     // ── 先被动：用 target 自带 msgId ──
     const passive = target;
-    // ── 后主动：摘掉 msgId（不等它失败；与 session-watch 的"适配主动"同口径）──
+    // ── 后主动：摘掉 msgId / eventId（不等它失败；与 session-watch 的"适配主动"同口径）──
     const strip = () => {
         const t2 = { ...target };
-        for (const k of ['msgId', 'msg_id', 'messageId', 'referenceMessageId'])
+        for (const k of ['msgId', 'msg_id', 'messageId', 'referenceMessageId', 'eventId', 'event_id'])
             delete t2[k];
         return t2;
     };
@@ -1049,23 +1049,46 @@ async function embedScores(query, passages) {
         const e = createLocalEmbedder({ ...(buckets.get(fallbackKey)?.cfg.logger ? { logger: buckets.get(fallbackKey).cfg.logger } : {}) });
         if (!e.available())
             return null;
-        const keys = passages.map((s) => String(s ?? ''));
-        // 只对**没缓存过**的文本编码 —— 全库扫的关键：稳态下每回合只编码 query 自己
-        const miss = [...new Set(keys.filter((k) => k && !passageVecCache.has(k)))];
-        if (miss.length) {
-            const vecs = await e.embedPassages(miss);
-            if (!vecs)
-                return null;
-            if (passageVecCache.size + miss.length > PASSAGE_CACHE_MAX)
-                passageVecCache.clear();
-            for (let i = 0; i < miss.length; i++) {
-                const v = vecs[i];
-                if (v)
-                    passageVecCache.set(miss[i], v);
-            }
-        }
+        // ★★ 2026-12-08（CodeRabbit Minor）：**先把 query 编码一次，再读嵌入模式**。
+        //   首次调用往往落在模型预热完成之前：那时 `currentMode()` 还是 `'pending'`，
+        //   拿它当缓存键 ⇒ 这一整批 passage 向量被存成 `pending|原文`；等模式落定成
+        //   `model` / `lexical`，同一批文本**全部 miss** ⇒ 白白多做一次全库编码，
+        //   而且缓存里同时留了两套一模一样的向量（PASSAGE_CACHE_MAX 提早被打满）。
+        //   embedQuery 内部会 await load()，加载结束模式就定了 —— 之后的调用
+        //   currentMode() 稳定，缓存照常命中。
         const q = await e.embedQuery(query);
         if (!q)
+            return null;
+        // ★ Batch 2.8①：缓存键前置嵌入模式（同 local-signals），否则 model ↔ lexical 切换后复用错向量
+        //   ⚠️ 前缀只进 Map 键，**送进模型的必须是原文**。混进文本会污染向量：
+        //      lexical 是字符 n-gram，"model|" 会被当内容算进哈希，而 query 侧没有它
+        //      ⇒ 两边空间错开、余弦整体被拉平，表现为"分数总在 0.3 附近、怎么调阈值都不准"。
+        const mode = e.currentMode();
+        if (mode === 'pending')
+            return null;
+        const raw = passages.map((s) => String(s ?? ''));
+        const keyOf = (s) => mode + '|' + s;
+        const keys = raw.map(keyOf);
+        // 只对**没缓存过**的文本编码 —— 全库扫的关键：稳态下每回合只编码 query 自己
+        // 空 passage 直接跳过（原来靠 `k && ` 过滤空串，加前缀后 "model|" 恒真，得显式判 s）
+        const rawByKey = new Map();
+        for (const s of raw)
+            if (s)
+                rawByKey.set(keyOf(s), s);
+        const missKeys = [...rawByKey.keys()].filter((k) => !passageVecCache.has(k));
+        if (missKeys.length) {
+            const vecs = await e.embedPassages(missKeys.map((k) => rawByKey.get(k)));
+            if (!vecs || e.currentMode() !== mode)
+                return null;
+            if (passageVecCache.size + missKeys.length > PASSAGE_CACHE_MAX)
+                passageVecCache.clear();
+            for (let i = 0; i < missKeys.length; i++) {
+                const v = vecs[i];
+                if (v)
+                    passageVecCache.set(missKeys[i], v);
+            }
+        }
+        if (e.currentMode() !== mode)
             return null;
         const dot = (a, b) => {
             let s = 0;

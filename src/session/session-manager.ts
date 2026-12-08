@@ -71,7 +71,88 @@ import type {
 } from './types.js';
 import type { QQBotSender } from '../transport/outbound-buffer.js';
 import { markTurnAborted } from '../gateway/debounce.js';
-import { apply as mountChannelTools, readContextPending, clearContextPending, syncChannelScopedTools, ensureExtToolsGlobal, applyExtToolVisibility, instanceTagOfManager, setCtxEnv } from '../channel-tools.js';
+import { apply as mountChannelTools, readContextPending, writeContextPending, clearContextPending, readReadySummary, checkReadySummarySlot, dropReadySummary, promoteContextSummary, hasUnpromotedSummary, markSummaryNeedPromote, readSummaryNeedPromote, clearSummaryNeedPromote, clearSessionCompactArtifacts, normalizeKeep, syncChannelScopedTools, ensureExtToolsGlobal, applyExtToolVisibility, instanceTagOfManager, setCtxEnv } from '../channel-tools.js';
+
+/**
+ * ★★ 2026-12-08：将已提升的上下文摘要注入本回合 `decision.messages`。
+ *   文件先不删：pre-step 注完还有 await，用户若点「停止生成」宿主会丢弃本批消息；
+ *   下回合开头由 `summaryInSurface` 复核已落库后再删盘。
+ */
+function injectContextSummaries(
+  text: string,
+  marker: string,
+  dec: { messages?: unknown[] },
+  p: unknown,
+  log: { info?: (s: string) => void } | undefined,
+): boolean {
+  const SUM_KIND = 'qqbot:context-summary';
+  const sumText = '<system-reminder>\n' + marker + '\n'
+    + '[压缩前的上下文摘要 · 之前的你自己写的，只有你看得到]\n'
+    + text + '\n</system-reminder>';
+  const list = dec.messages ?? [];
+  // 本回合已经插过就不再插（宿主偶尔在 step1 连触发两次 pre-step）
+  const inBatch = list.some((m) => {
+    const mm = m as { source?: { kind?: string }; content?: unknown };
+    return mm?.source?.kind === SUM_KIND && extractSummaryContentText(mm?.content).includes(marker);
+  });
+  if (inBatch) return false;
+  // 插入位置：紧随本次 claimed batch 之后（与群守则 / note_to_self 同一做法）
+  const claimed = Array.isArray((p as { messages?: unknown[] } | undefined)?.messages)
+    ? ((p as { messages?: unknown[] }).messages as unknown[]) : [];
+  let at = list.length;
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (claimed.includes(list[i])) { at = i + 1; break; }
+  }
+  list.splice(at, 0, {
+    role: 'user',
+    id: randomUUID(),
+    content: [{ type: 'text', text: sumText }],
+    source: { kind: SUM_KIND, form: 'instructions' },
+  });
+  log?.info?.('[contextless] 已注入上下文摘要 ' + text.length + ' 字');
+  return true;
+}
+
+/** 兼容字符串与多块数组提取消息文本（防宿主存成 string 或首块非文本导致漏判） */
+function extractSummaryContentText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  let out = '';
+  for (const blk of content) {
+    if (typeof blk === 'string') out += blk;
+    else if (blk && typeof blk === 'object' && typeof (blk as { text?: unknown }).text === 'string') {
+      out += (blk as { text: string }).text;
+    }
+  }
+  return out;
+}
+
+/**
+ * 摘要是否**已经落进 surface**（按唯一 ID 标记 + `<system-reminder>` 外壳判，避免聊天引用误判，
+ * 且兼容字符串与多块数组内容，避免误判为未落库导致每回合无限重注）。
+ */
+function summaryInSurface(agent: unknown, marker: string): boolean {
+  if (!marker) return false;
+  try {
+    const s = (agent as {
+      session?: { surface?: { nodes?: unknown[] }; eventAt?: (n: number) => unknown };
+    })?.session;
+    const nodes = s?.surface?.nodes;
+    if (!Array.isArray(nodes) || typeof s?.eventAt !== 'function') return false;
+    for (const seq of nodes) {
+      const ev = s.eventAt(seq as number) as {
+        type?: string;
+        data?: { source?: { kind?: string }; content?: unknown };
+      };
+      if (ev?.type !== 'user/message') continue;
+      const srcKind = ev?.data?.source?.kind;
+      if (srcKind && srcKind !== 'qqbot:context-summary') continue;
+      const txt = extractSummaryContentText(ev?.data?.content);
+      if (txt.includes('<system-reminder>') && txt.includes(marker)) return true;
+    }
+  } catch { /* 拿不到就当没落库，下一回合重试 */ }
+  return false;
+}
 import { createGroupAdmin } from '../api/group-admin.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { appendFileSync, statSync } from 'node:fs';
@@ -710,6 +791,13 @@ export class SessionManager {
     //   开关 `archiveOnNewSession` 默认开，关掉就恢复原行为。
     if (preForkSessionId && preForkSessionId !== childId && this.config.archiveOnNewSession !== false) {
       void archiveSessionDurably(this.ctx, preForkSessionId, this.logger);
+    }
+    // ★ C4：不继承历史的新会话换代时，清掉属于旧会话的压缩登记与摘要残留
+    if (!seed && preForkSessionId) {
+      try {
+        const drFork = this.resolveDataRootSmart();
+        if (drFork) clearSessionCompactArtifacts(drFork, key, preForkSessionId);
+      } catch { /* ignore */ }
     }
     this.logger.info(`forked session: key=${key} → ${childId} ${seed ? '(继承历史)' : '(全新空档, 旧会话存档为 parent)'} route=${route ? `${route.provider}/${route.model}` : 'session-own'}`);
     return { status: 'committed' };
@@ -1923,6 +2011,79 @@ export class SessionManager {
           if (pendingAhead && !ctxSmartOn) {
             traceContextless('[ctxorder] 有 pending 但智能模式已关 ⇒ 消费不了，照常跑分段压缩（pending 留着）');
           }
+          // ★★ 2026-12-08：摘要结算与补注 —— 必须排在全部裁剪之前（避免正常裁剪被误判为未交付）。
+          //   · 有本会话 `.summary.ready.txt` 且 surface 里能找到 `[ctxsum:<id>]` → 删盘确认交付；
+          //   · 否则说明上一回合被取消 → 原地再注一次。
+          try {
+            if (sk0 && (!Number.isFinite(currentStep) || currentStep <= 1)) {
+              const drS = this.resolveDataRootSmart();
+              if (drS) {
+                const sidS = String((agent?.session as { id?: string } | undefined)?.id ?? '');
+                // ★★ 2026-12-08（CodeRabbit Major）：**先结算已落库的 ready，再谈补提升**。
+                //   否则：恢复队首是 A、ready 里是上一轮已经落库的 B，
+                //   下面"槽位被占"就一直跳过 A；而本段末尾又把 B 删掉 ⇒ 下一回合重演 ——
+                //   连续成功的压缩能让 A 永远等不到交付。
+                try {
+                  const ready0 = readReadySummary(drS, sk0, sidS);
+                  if (ready0 && summaryInSurface(agent, '[ctxsum:' + ready0.id + ']')) {
+                    dropReadySummary(drS, sk0, sidS);
+                    this.logger?.info?.('[contextless] 摘要已确认交付，清掉文件 session=' + sk0);
+                  }
+                } catch { /* 单次结算失败不阻断 */ }
+                // ★★ 2026-12-08（CodeRabbit Outside diff 修）：**先补一次"压缩已完成、提升失败"的遗留**。
+                //   历史已经裁过（不可逆），这里只重试提升，成功就摘掉那一项，失败留到下回合 ——
+                //   全程不碰裁剪，绝不重复裁。
+                // ★★ 2026-12-08（CodeRabbit 两条 Major）：三态读取 ——
+                //   `error`（EACCES/EIO/JSON 坏）时**什么都不做**，绝不把恢复文件当成"空的"删掉；
+                //   成功提升后只清**本次那一项**（按 id 或 'file'），不会把还在等提升的其它摘要一起清走。
+                const np = readSummaryNeedPromote(drS, sk0, sidS);
+                if (np.kind === 'ok') {
+                  // ★ 2026-12-08：槽位用三态判断 —— `corrupt` 会被隔离挪走腾出位置，
+                  //   `error`/`mismatch`/`ok` 一律 blocked（绝不覆盖读不出来的未交付摘要）。
+                  if (checkReadySummarySlot(drS, sk0, sidS) === 'free') {
+                    // ★ Write-Ahead：只有 `stage:'pre-trim'` 且 anchor **已不在 surface** 的项才算"裁完了"，
+                    //   可以提升；anchor 还在 = 上次没裁成（会走正常裁剪流程），这里跳过。
+                    const nodesS: number[] = (() => {
+                      try {
+                        const n = (agent?.session as { surface?: { nodes?: unknown } } | undefined)?.surface?.nodes;
+                        return Array.isArray(n) ? (n as number[]) : [];
+                      } catch { return []; }
+                    })();
+                    const promotable = np.state.items.find((it) => it.stage !== 'pre-trim'
+                      || (typeof it.droppedAnchorId === 'number' && !nodesS.includes(it.droppedAnchorId)));
+                    const head = promotable;
+                    if (head) {
+                      if (promoteContextSummary(drS, sk0, sidS, head)) {
+                        clearSummaryNeedPromote(drS, sk0, sidS, head.id);
+                        this.logger?.info?.('[contextless] 摘要补提升成功（内联，历史早已裁过）session=' + sk0);
+                      }
+                    } else if (np.state.needFile) {
+                      // ★★ 2026-12-08（CodeRabbit Major）：**磁盘文件型也要过 Write-Ahead 校验**。
+                      //   它同样可能是"裁剪前预写"（stage:'pre-trim'）：anchor 还在 surface 里
+                      //   就说明上次压根没裁成，这时候解锁等于把未裁剪的旧摘要提前交付。
+                      const fileOk = np.state.fileStage !== 'pre-trim'
+                        || (typeof np.state.fileAnchor === 'number' && nodesS !== null && !nodesS.includes(np.state.fileAnchor));
+                      if (!fileOk) {
+                        this.logger?.debug?.('[contextless] 文件型恢复记录尚未确认裁完（anchor 仍在 surface）→ 本轮不解锁 session=' + sk0);
+                      } else if (promoteContextSummary(drS, sk0, sidS)) {
+                        clearSummaryNeedPromote(drS, sk0, sidS, 'file');
+                        this.logger?.info?.('[contextless] 摘要补提升成功（文件，历史早已裁过）session=' + sk0);
+                      } else if (!hasUnpromotedSummary(drS, sk0, sidS)) {
+                        clearSummaryNeedPromote(drS, sk0, sidS, 'file');
+                      }
+                    } else if (np.state.items.length === 0) {
+                      // 确认既无 inline 也无 needFile ⇒ 清掉空壳
+                      clearSummaryNeedPromote(drS, sk0, sidS);
+                    }
+                  }
+                } else if (np.kind === 'error') {
+                  this.logger?.warn?.('[contextless] 待提升恢复文件读不出来 → 保留原文，等下回合再试 session=' + sk0);
+                }
+              }
+            }
+          } catch (e) {
+            this.logger?.debug?.('[contextless] 摘要结算异常(已忽略): ' + (e instanceof Error ? e.message : String(e)));
+          }
           if (segOn0 && !willConsumePending) {
             // ── 分段压缩：只压「上回合结束 → 本回合开始」这一段，更早的前缀一个字都不动 ──
             //    为什么这么做：dsh 每轮把整段上下文发出去，前缀不变才有缓存；只动尾巴才不会把缓存打掉。
@@ -2054,6 +2215,8 @@ export class SessionManager {
             }
           } catch (e) { this.logger?.debug?.('[img-offload] 异常(已忽略): ' + (e instanceof Error ? e.message : String(e))); }
 
+          // 摘要结算已上提到上方全部裁剪之前，此处只保留固定窗口裁剪。
+
           if (!ctxSmartOn && !segOn0 && isContextlessActive(ctxKey0, this.config.contextlessMode)) {
             const win0 = contextlessWindowOf(sk0, this.config.contextlessWindow ?? 5);
             this.logger?.info?.('[contextless] 登记: 会话 ' + sk0 + ' 开启中, 带 @ 前 ' + win0 + ' 条 → 本轮内清理');
@@ -2170,23 +2333,185 @@ export class SessionManager {
               }
             } catch { /* ignore */ }
           }
+          // ── AI 登记的按需压缩消费（压缩成功后即刻提升摘要并在本回合注入，下回合开头按 surface 复核删盘）──
           if (ctxSmartOn && skSmart && dataRootSmart && (!Number.isFinite(currentStep) || currentStep <= 1)) {
             const req = readContextPending(dataRootSmart, skSmart, String((agent?.session as { id?: string } | undefined)?.id ?? ''));
             if (req) {
-              const keep = req.mode === 'drop' ? 0 : (Number(req.keep) || 3);
-              const done = await trimHistoryForContextless(
+              // ★ 2026-12-08（CodeRabbit）：工具端已经能写出 `keep: 0`（全清），但这里 `|| 3`
+              //   又把 0 变回 3 ⇒ **端到端等于没修**（显式全清最终还是留三条，历史不足时还会直接跳过）。
+              //   显式判缺省：只有"没给"（undefined / null / NaN）才回落 3，0 原样传下去。
+              // ★ 2026-12-08（M1 修）：`Number(null)` / `Number('')` / `Number(false)` 都是 0，
+              //   模型传 `keep: null`（只想表达"用默认"）会被当成 **全清历史**。用 normalizeKeep 显式归一。
+              const keep = req.mode === 'drop' ? 0 : normalizeKeep(req.keep, 3);
+              // ★★ 2026-12-08（CodeRabbit Major）：`phase === 'promote-only'` = 上一回合**历史已经裁过**，
+              //   只是摘要没能写进恢复状态（磁盘满/权限）⇒ 这里**绝不能再裁一次**，直接当"已完成"，
+              //   走下面的提升分支把正文重新落盘。否则每回合裁一遍，越裁越空。
+              // ★★ 2026-12-08（CodeRabbit Major · Write-Ahead）：**先落恢复状态，再动 surface**。
+              //   ① pending 里带了 `droppedAnchorId` 且它已经不在 surface 里 ⇒ 上次的裁剪**已经提交**
+              //      （多半是进程崩在"裁完 → 删 pending"之间）⇒ 直接当已完成，只补提升，绝不重裁。
+              //   ② 真要裁的时候，`beforeCommit` 在裁剪器动任何事件**之前**被调用：
+              //      先把 pending 写上 anchor、再把恢复文件（stage:'pre-trim'）落盘；
+              //      任一步写盘失败就返回 false ⇒ 裁剪器直接中止，**历史一个字都没动**。
+              const sidTrim = String((agent?.session as { id?: string } | undefined)?.id ?? '');
+              // ★★ 2026-12-08（CodeRabbit Major）：**读不到 nodes 就返回 null，绝不回退成 []**。
+              //   `[].includes(anchor)` 恒为 false ⇒ 会把"还没裁"误判成"已裁完"，
+              //   于是跳过裁剪、把从未交付的摘要当成可解锁的。宁可当轮不动，也不能猜错。
+              const nodesNow: number[] | null = (() => {
+                try {
+                  const n = (agent?.session as { surface?: { nodes?: unknown } } | undefined)?.surface?.nodes;
+                  return Array.isArray(n) ? (n as number[]) : null;
+                } catch (e) {
+                  this.logger?.debug?.('[contextless] 读 surface.nodes 失败(按未裁处理): ' + (e instanceof Error ? e.message : String(e)));
+                  return null;
+                }
+              })();
+              const anchorGone = (a?: number): boolean => typeof a === 'number' && nodesNow !== null && !nodesNow.includes(a);
+              // ★ 2026-12-08（CodeRabbit Minor）：**兼容 8f963a5 遗留在盘上的旧记录**。
+              //   那一版在提升失败时会把 pending 改写成 `phase:'promote-only'` + `keep: 0`，
+              //   而且**不带 droppedAnchorId** ⇒ 只按 anchor 判重会让它被当成普通请求，
+              //   下回合再 keep:0 裁一次，把升级后新聊的内容全清掉。这种记录只能重试提升，绝不能重裁。
+              const legacyPromoteOnly = req.phase === 'promote-only';
+              const alreadyTrimmed = legacyPromoteOnly || anchorGone(req.droppedAnchorId);
+              if (legacyPromoteOnly) {
+                this.logger?.warn?.('[contextless] 命中旧版 promote-only 遗留记录 → 只重试提升，绝不再裁 session=' + skSmart);
+              }
+              if (alreadyTrimmed) {
+                this.logger?.warn?.('[contextless] 检测到上一次裁剪已提交（anchor 已不在 surface）→ 跳过裁剪 session=' + skSmart);
+              }
+              // 本次 beforeCommit 写下的恢复文件（裁剪没提交时要回收），用来在裁剪失败后清理
+              let preTrimKey: string | null = null;
+              let preTrimAnchor: number | undefined;
+              const done = alreadyTrimmed
+                ? true
+                : await trimHistoryForContextless(
                 agent as unknown as { session?: { surface?: { nodes?: number[] } } },
                 keep,
                 this.logger,
                 (() => { try { return this.ctx as unknown as { tokenMeter?: { estimateMessage?: (m: unknown) => number }; logger?: { info?: (s: string) => void; debug?: (s: string) => void } }; } catch { return undefined; } })(),
                 Number.isFinite(currentTurn) ? currentTurn : undefined,
+                {
+                  beforeCommit: ({ anchor }) => {
+                    // ★★ 2026-12-08（CodeRabbit Major）：
+                    //   ① **纯 drop 不写恢复文件** —— 它没有要交付的正文，写了只会留下一个
+                    //      "磁盘 .summary.txt 待提升"的标记，下回合把别的旧摘要错误解锁；
+                    //   ② **先写恢复文件、再写 pending** —— 正文在恢复文件里，它是唯一的载体，
+                    //      先写它才叫 write-ahead；pending 只是"这次请求还没执行"的记账。
+                    const needMark = req.mode !== 'drop'
+                      && (Boolean(req.summary) || hasUnpromotedSummary(dataRootSmart, skSmart, sidTrim));
+                    if (needMark) {
+                      const okMark = markSummaryNeedPromote(dataRootSmart, skSmart, sidTrim, req.summary ?? null, {
+                        droppedAnchorId: anchor, stage: 'pre-trim',
+                      });
+                      if (!okMark) {
+                        this.logger?.warn?.('[contextless] 裁剪前写恢复文件失败 → 中止裁剪（历史未动）session=' + skSmart);
+                        return false;
+                      }
+                      preTrimKey = req.summary && req.summary.id ? req.summary.id : 'file';
+                      preTrimAnchor = anchor;
+                    }
+                    const okPending = writeContextPending(dataRootSmart, skSmart, {
+                      mode: req.mode, keep: req.keep, at: req.at, sessionId: sidTrim || req.sessionId,
+                      summary: req.summary ?? null, droppedAnchorId: anchor,
+                    });
+                    if (!okPending) {
+                      // 回滚刚写的恢复文件，别留下"没裁却已在等解锁"的残留
+                      if (preTrimKey) clearSummaryNeedPromote(dataRootSmart, skSmart, sidTrim, preTrimKey);
+                      preTrimKey = null;
+                      this.logger?.warn?.('[contextless] 裁剪前写 pending 失败 → 中止裁剪（恢复文件已回滚）session=' + skSmart);
+                      return false;
+                    }
+                    return true;
+                  },
+                },
               );
+              // ★ 2026-12-08（CodeRabbit Major）：裁剪**没提交**（返回 false）⇒ 本次写的恢复文件作废。
+              //   仅在 anchor 确实还在 surface（= 真的没裁）时才清，避免误删别的回合留下的有效记录。
+              // ★ 2026-12-08：这里**重读一次当前 surface**，不要拿裁剪前拍的 `nodesNow`
+              //   —— 它可能是 null（没读到），按默认 true 处理会直接清掉记录，太激进。
+              //   重读也读不到 ⇒ 保守**保留**（宁可多留一条恢复记录，也不能误删正文）。
+              if (!done && preTrimKey) {
+                const nodesAfter: number[] | null = (() => {
+                  try {
+                    const n = (agent?.session as { surface?: { nodes?: unknown } } | undefined)?.surface?.nodes;
+                    return Array.isArray(n) ? (n as number[]) : null;
+                  } catch (e) {
+                    this.logger?.debug?.('[contextless] 回收时重读 surface.nodes 失败(保守保留): ' + (e instanceof Error ? e.message : String(e)));
+                    return null;
+                  }
+                })();
+                const stillThere = nodesAfter !== null
+                  && (typeof preTrimAnchor !== 'number' || nodesAfter.includes(preTrimAnchor));
+                if (stillThere) {
+                  clearSummaryNeedPromote(dataRootSmart, skSmart, sidTrim, preTrimKey);
+                  this.logger?.debug?.('[contextless] 裁剪未提交 → 已回收本次 pre-trim 恢复记录 key=' + preTrimKey);
+                } else if (nodesAfter === null) {
+                  this.logger?.warn?.('[contextless] 裁剪未提交但读不到 surface → 保守保留 pre-trim 记录 key=' + preTrimKey);
+                }
+                preTrimKey = null;
+              }
               // ★★ 2026-11-25：trimHistoryForContextless **返回 false 表示"什么都没删"**
               //   （节点数不足 / 消息数 <= keep+1 / 受保护节点挡在最前）。原来不看返回值就 clear，
               //   AI 那边看到"已登记"、历史却没动，且请求被吞掉再也不重试。
               //   现在：没删成就**保留 pending**（下一回合还会再试），并把原因记进日志。
-              if (done) {
-                clearContextPending(dataRootSmart, skSmart);
+              if (done && alreadyTrimmed && !legacyPromoteOnly) {
+                // ★★ 2026-12-08（CodeRabbit Major）：**这次压根没裁，是上次的提交被认出来的** ——
+                //   摘要的恢复权在裁剪前就已经交接给 need-promote（或者早就交付完毕）。
+                //   这里再走一遍 promote 会：① 把已落库的摘要第二次注入模型；
+                //   ② 把恢复队列里的同一份 A 再提升一次（合并成两份 A）。所以只清 pending。
+                //
+                //   ⚠️ 但 `legacyPromoteOnly`（8f963a5 的旧记录）**不能走这里**：
+                //   那个阶段之所以写 promote-only，正是因为当时 ready 和 need-promote 都写失败了 ——
+                //   pending 里是那份摘要**唯一的一份正文**，只清不提就等于永久丢弃。它必须去下面提升。
+                const sidNow = String((agent?.session as { id?: string } | undefined)?.id ?? '');
+                clearContextPending(dataRootSmart, skSmart, sidNow);
+                this.logger?.info?.('[contextless] 该请求上次已裁完（摘要已交接恢复队列）→ 只清 pending，不再提升 session=' + skSmart);
+              } else if (done) {
+                // ★★ 2026-12-08（C2 / C3 / C4 / M3）：
+                //   ① done === true 即无条件清 pending（绝不二次误裁）；
+                //   ② promoteContextSummary 校验 sessionId 并在同会话已有未交付 ready 时合并两份正文；
+                //   ③ 提升成功后立刻在本回合 dec.messages 注入（文件留到下回合开头按 surface 复核再删）。
+                const sidNow = String((agent?.session as { id?: string } | undefined)?.id ?? '');
+                // 旧版 promote-only 的"转存也失败"→ 不能清 pending
+                let keepPendingForLegacy = false;
+                const promoted = req.mode === 'drop'
+                  ? false
+                  : promoteContextSummary(dataRootSmart, skSmart, sidNow, req.summary);
+                if (promoted) {
+                  const justReady = readReadySummary(dataRootSmart, skSmart, sidNow);
+                  const justReadyId = justReady?.id ?? '';
+                  // ★ 2026-12-08（CodeRabbit Minor）：这里**不再立刻注入** ——
+                  //   本回合后面可能还有一次提升（把 A+B 合并成新的 ready），
+                  //   两次都注入的话模型会在同一条请求里收到两份 A。
+                  //   注入统一放到本回合末尾（见"统一交付"那段），只读一次 ready。
+                  if (justReady) {
+                    this.logger?.info?.('[contextless] 压缩成功 → 摘要已就绪，本回合末尾统一交付 session=' + skSmart);
+                  }
+                  // ★ 2026-12-08（CodeRabbit Major）：**只清本次提升成功的那一项**，
+                  //   别整文件清空 —— 恢复文件里可能还躺着别的还没提升成功的摘要。
+                  // ★ 2026-12-08：无 `id` 的内联摘要（靠指纹兜底的那种）不能退化成 `'file'`，
+                  //   否则会顺手把另一份磁盘 `.summary.txt` 的 needFile 标记清掉。
+                  //   优先用刚提升出来的 ready 记录里的 id。
+                  const doneKey = req.summary ? (req.summary.id || justReadyId) : 'file';
+                  if (doneKey) clearSummaryNeedPromote(dataRootSmart, skSmart, sidNow, doneKey);
+                } else if (legacyPromoteOnly) {
+                  // ★★ 2026-12-08（CodeRabbit Bug）：旧版 `phase:'promote-only'` 记录 —— 正文**只在 pending 里**
+                  //   （当年就是因为 ready 和 need-promote 都写失败才退化成这样）。
+                  //   提升失败时必须先把它转存成恢复文件，**转存成功才允许清 pending**；
+                  //   转存也失败就保留 pending，下回合再来 —— 否则等于把唯一一份正文永久删掉。
+                  const okMark = markSummaryNeedPromote(dataRootSmart, skSmart, sidNow, req.summary ?? null, {});
+                  if (!okMark) {
+                    keepPendingForLegacy = true;
+                    this.logger?.warn?.('[contextless] 旧版 promote-only 提升失败且转存失败 → 保留 pending 下回合再试 session=' + skSmart);
+                  } else {
+                    this.logger?.info?.('[contextless] 旧版 promote-only 已转存为恢复记录 → 可清 pending session=' + skSmart);
+                  }
+                } else if (req.mode !== 'drop' && (req.summary || hasUnpromotedSummary(dataRootSmart, skSmart, sidNow))) {
+                  // ★★ 2026-12-08（Write-Ahead 改造后）：恢复文件**在裁剪之前就已经落盘**（stage:'pre-trim'），
+                  //   所以这里提升失败也不用再写任何兜底 —— 正文丢不了，下回合只重试提升。
+                  //   更不用把 pending 改写成 promote-only（那个设计已经删掉，pending 只存"未执行的请求"）。
+                  this.logger?.warn?.('[contextless] 摘要提升失败 → pre-trim 记录留在盘上，下回合只重试提升 session=' + skSmart);
+                }
+                if (!keepPendingForLegacy) clearContextPending(dataRootSmart, skSmart, sidNow);
                 this.logger?.info?.('[contextless] 已执行 AI 登记的 ' + String(req.mode) + '（keep=' + keep + ', session=' + skSmart + '）');
               } else {
                 this.logger?.warn?.('[contextless] AI 登记的 ' + String(req.mode) + ' 本轮没能生效（可删内容不足），保留 pending 下回合重试: session=' + skSmart);
@@ -2195,6 +2520,26 @@ export class SessionManager {
             }
           }
         } catch (e) { this.logger?.debug?.('[contextless] 消费 pending 异常(已忽略): ' + (e instanceof Error ? e.message : String(e))); }
+        // ── 统一交付（2026-12-08）：本回合所有提升都做完了，才读一次 ready 注入。 ──
+        //   ⚠️ 文件**先不删**：下一回合开头按 surface 里的 `[ctxsum:<id>]` 复核，
+        //      确认真的落库了才删 —— 本回合万一被取消（宿主丢弃这批消息）还能重注。
+        try {
+          const drD = this.resolveDataRootSmart();
+          const sidD = String((agent?.session as { id?: string } | undefined)?.id ?? '');
+          let skD = '';
+          try { const recD = agent ? this.findByAgent(agent as never) : undefined; skD = String(recD?.sessionKey ?? ''); } catch { /* ignore */ }
+          if (!skD && sidD) { try { skD = this.sessionKeyOfSession(sidD); } catch { /* ignore */ } }
+          if (skD && drD && (!Number.isFinite(currentStep) || currentStep <= 1)) {
+            const readyD = readReadySummary(drD, skD, sidD);
+            if (readyD) {
+              const mkD = '[ctxsum:' + readyD.id + ']';
+              if (!summaryInSurface(agent, mkD)) {
+                injectContextSummaries(readyD.text, mkD, dec, p, this.logger);
+                this.logger?.info?.('[contextless] 摘要已在本回合统一交付（下回合按 surface 复核）session=' + skD);
+              }
+            }
+          }
+        } catch (e) { this.logger?.debug?.('[contextless] 统一交付异常(已忽略): ' + (e instanceof Error ? e.message : String(e))); }
         const rules = this.readLiveGroupPromptForNs(ns);
         // 引用消息指令(2026-09-13 主人定): 开关关闭时不注入
         const refCtx = this.config.messageReference === false ? '' : REFERENCE_CONTEXT;
@@ -2913,6 +3258,10 @@ export class SessionManager {
     if (!record) return;
     this.sessions.delete(key);
     this.modelResolver.clearSessionId(key);
+    try {
+      const drRm = this.resolveDataRootSmart();
+      if (drRm && record.sessionId) clearSessionCompactArtifacts(drRm, key, String(record.sessionId));
+    } catch { /* ignore */ }
     record.agent.cancel({ kind: 'user' });
     await record.handle.dispose().catch(() => {});
     this.logger.info(`session removed: key=${key}`);

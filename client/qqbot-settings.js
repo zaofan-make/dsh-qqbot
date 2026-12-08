@@ -1173,19 +1173,25 @@ window.__ModuleLoader__.load({
       var dirtyN = Object.keys(patch).length
 
       function doSave() {
+        // ★ Batch 2.7④：防连点。双击 = 两个 POST 一起飞，第二个拿的还是同一个 expectedRevision，
+        //   必然撞「changed since」冲突 —— 用户看到"保存失败"，可数据其实已经存进去了，徒增困惑。
+        var L = (window.__qqsSaving = window.__qqsSaving || {})
+        if (L.settings) return
         if (!dirtyN) { setMsg('没有改动, 无需保存'); return }   // 按钮不再 disabled ⇒ 点了一定有回应
+        L.settings = true
         setMsg('保存中…(提交 ' + dirtyN + ' 项)')
         fetch(UPDATE, {
           method: 'POST', headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ patch: patch, expectedRevision: rev, ns: _acctNs || undefined }),
         }).then(function (r) { return r.json().catch(function () { return null }) }).then(function (d) {
+          L.settings = false
           if (d && d.value) {
             var v2 = tidy(d.value)
             setCfg(v2); setSaved(cloneCfg(v2)); setRev(d.revision)
             setMsg('已保存 ✓(live 生效)')
           } else if (d && d.error) { setMsg('保存失败: ' + d.error) }
           else { setMsg('保存失败(未知响应)') }
-        }).catch(function (e) { setMsg('保存异常: ' + e.message) })
+        }).catch(function (e) { L.settings = false; setMsg('保存异常: ' + e.message) })
       }
 
       // 搜索：上栏=精确(字面命中名称/说明/键名)；下栏=模糊/语义(程序算相似度, 按分排序)
@@ -1914,19 +1920,24 @@ window.__ModuleLoader__.load({
         return { on: on, total: members.length, all: on === members.length, none: on === 0 }
       }
       function doSave() {
+        // ★ Batch 2.7④：防连点（同上）
+        var L = (window.__qqsSaving = window.__qqsSaving || {})
+        if (L.visibility) return
         if (!cfg) { setMsg('✗ 配置没读到，不能保存'); return }
+        L.visibility = true
         fetch(UPDATE, {
           method: 'POST', headers: { 'content-type': 'application/json' },
           // ★ ns 走 body（/update 从 body.ns 取；写 query 会写到主实例槽）
           // ★ expectedRevision 必须带（其余 8 处保存点都带，防并发覆盖）
           body: JSON.stringify({ patch: { visibility: cfg.visibility }, ns: ns || undefined, expectedRevision: rev }),
         }).then(function (r) { return r.json().catch(function () { return null }) }).then(function (j) {
+          L.visibility = false
           if (j && j.value) {
             setRev(j.revision); setDirty(0)
             setMsg('✓ 已保存。工具可见性需重启宿主生效（注册发生在启动时）；dock 标签刷新页面即可')
           } else if (j && j.error) setMsg('✗ 保存失败: ' + j.error)
           else setMsg('✗ 保存失败(未知响应)')
-        }).catch(function (e) { setMsg('✗ 保存失败: ' + (e && e.message)) })
+        }).catch(function (e) { L.visibility = false; setMsg('✗ 保存失败: ' + (e && e.message)) })
       }
 
       // ★ 审核 P1-6：读失败要看得见（原来那句「读取配置中…」把错误信息也一起挡住了）
@@ -1983,7 +1994,178 @@ window.__ModuleLoader__.load({
         DOCK_CLASSES.map(function (c) { return classBlock('dock', c.key, c) }),
         h('div', { style: { fontSize: 12, color: T.text2, margin: '10px 0 20px', padding: '8px 10px', background: 'rgba(0,0,0,.03)', borderRadius: 8 } },
           '💡 自定义扩展的标签（' , h('code', null, '__qqsDockTabs'),
-          '）始终显示 —— 它们是你自己装的，不跟内置标签一起隐藏。'))
+          '）始终显示 —— 它们是你自己装的，不跟内置标签一起隐藏。'),
+        h(ExampleSyncSection, { ns: ns, acct: props && props.acct }))
+    }
+
+    // ══════════════════════════════════════════════════════════════════════
+    // 扩展示例自动更新名单 & 手动覆盖铺设（2026-12-08）
+    // ══════════════════════════════════════════════════════════════════════
+    var API_EXAMPLE_SYNC = 'api/qqbot-settings/example-sync'
+    function ExampleSyncSection(props) {
+      var ns = (props && props.ns) || ''
+      var acctId = (props && props.acct && props.acct.id) || ns || '当前机器人'
+      var [data, setData] = useState(null)
+      var [sel, setSel] = useState({})
+      var [savedKey, setSavedKey] = useState('')
+      var [busy, setBusy] = useState(false)
+      var [msg, setMsg] = useState('')
+      var [err, setErr] = useState('')
+
+      function mapFromList(arr) {
+        var m = {}
+        ;(arr || []).forEach(function (id) { if (id) m[id] = true })
+        return m
+      }
+      function sortedIds(m) {
+        return Object.keys(m || {}).filter(function (k) { return !!m[k] }).sort()
+      }
+      function loadExamples(keepMsg) {
+        var q = ns ? ('?ns=' + encodeURIComponent(ns)) : ''
+        setBusy(true); setErr('')
+        if (!keepMsg) setMsg('')
+        fetch(API_EXAMPLE_SYNC + q)
+          .then(function (r) { return r.json().catch(function () { return null }) })
+          .then(function (j) {
+            setBusy(false)
+            if (!j || !j.ok) { setErr((j && j.error) || '读取扩展示例清单失败'); return }
+            setData(j)
+            var m = mapFromList(j.selected || [])
+            setSel(m)
+            setSavedKey(sortedIds(m).join('\n'))
+          })
+          .catch(function (e) { setBusy(false); setErr('读取扩展示例清单失败: ' + (e && e.message)) })
+      }
+      useEffect(function () { loadExamples(false) }, [ns])
+
+      var curIds = sortedIds(sel)
+      var dirty = curIds.join('\n') !== savedKey
+      function toggleOne(id, checked) {
+        setSel(function (prev) {
+          var next = Object.assign({}, prev)
+          if (checked) next[id] = true
+          else delete next[id]
+          return next
+        })
+      }
+      function toggleCat(catItems, checked) {
+        setSel(function (prev) {
+          var next = Object.assign({}, prev)
+          catItems.forEach(function (it) {
+            if (it.packed) return
+            if (checked) next[it.id] = true
+            else delete next[it.id]
+          })
+          return next
+        })
+      }
+      function pickOutdated() {
+        if (!data || !Array.isArray(data.items)) return
+        setSel(function (prev) {
+          var next = Object.assign({}, prev)
+          data.items.forEach(function (it) {
+            if (!it.packed && it.status === 'outdated') next[it.id] = true
+          })
+          return next
+        })
+      }
+      function clearAll() { setSel({}) }
+      function saveList() {
+        if (busy) return
+        setBusy(true); setMsg('保存中…'); setErr('')
+        fetch(API_EXAMPLE_SYNC + '/save', {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ ns: ns || undefined, items: curIds }),
+        }).then(function (r) { return r.json().catch(function () { return null }) }).then(function (j) {
+          setBusy(false)
+          if (!j || !j.ok) { setErr((j && j.error) || '保存失败'); setMsg(''); return }
+          var m = mapFromList(j.selected || [])
+          setSel(m); setSavedKey(sortedIds(m).join('\n'))
+          setMsg('✓ 已保存自动更新名单（共 ' + (j.selected || []).length + ' 项，下次插件更新重启时自动覆盖铺设）')
+        }).catch(function (e) { setBusy(false); setErr('保存失败: ' + (e && e.message)); setMsg('') })
+      }
+      function applyNow() {
+        if (busy) return
+        if (!curIds.length) { setMsg('请先勾选需要覆盖更新的扩展示例'); return }
+        setBusy(true); setMsg('正在覆盖铺设 ' + curIds.length + ' 项…'); setErr('')
+        fetch(API_EXAMPLE_SYNC + '/apply', {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ ns: ns || undefined, items: curIds, save: dirty }),
+        }).then(function (r) { return r.json().catch(function () { return null }) }).then(function (j) {
+          setBusy(false)
+          if (!j || !j.ok) { setErr((j && j.error) || '覆盖更新失败'); setMsg(''); return }
+          setData(j)
+          if (dirty) {
+            var m = mapFromList(j.selected || [])
+            setSel(m); setSavedKey(sortedIds(m).join('\n'))
+          }
+          var u = (j.updated || []).length
+          var un = (j.unchanged || []).length
+          var sk = (j.skipped || []).length
+          var er = (j.errors || []).length
+          var parts = ['已覆盖更新 ' + u + ' 个']
+          if (un) parts.push('内容一致跳过 ' + un + ' 个')
+          if (sk) parts.push('冲突/缺失跳过 ' + sk + ' 个')
+          if (er) parts.push('失败 ' + er + ' 个')
+          setMsg((er ? '⚠ ' : '✓ ') + parts.join('，') + (u > 0 ? '（工具可调 tools_reload 立即生效，钩子/中间件重启后生效）' : ''))
+        }).catch(function (e) { setBusy(false); setErr('覆盖更新失败: ' + (e && e.message)); setMsg('') })
+      }
+
+      var badgeStyle = function (st, packed) {
+        if (packed) return { bg: 'rgba(139,92,246,.14)', fg: '#6d28d9', text: '扩展包已提供' }
+        if (st === 'synced') return { bg: 'rgba(16,185,129,.14)', fg: '#047857', text: '已同步' }
+        if (st === 'outdated') return { bg: 'rgba(245,158,11,.18)', fg: '#b45309', text: '有更新/不同' }
+        return { bg: 'rgba(100,116,139,.12)', fg: '#475569', text: '未安装' }
+      }
+
+      var items = (data && Array.isArray(data.items)) ? data.items : []
+      var cats = (data && Array.isArray(data.categories)) ? data.categories : []
+      var outdatedCnt = items.filter(function (x) { return !x.packed && x.status === 'outdated' }).length
+
+      return h('div', { style: { marginTop: 22, paddingTop: 16, borderTop: '1px solid rgba(0,0,0,.08)' } },
+        h('h3', { style: { margin: '0 0 6px' } },
+          '扩展示例自动更新（覆盖铺设）',
+          data && data.pkgVersion ? h('span', { style: { fontSize: 12, fontWeight: 500, color: T.text2, marginLeft: 8 } }, '包版本 v' + data.pkgVersion) : null),
+        h('div', { style: { fontSize: 12, color: T.text2, lineHeight: 1.7, margin: '0 0 10px' } },
+          '检测当前版本 ', h('code', null, 'examples/'), ' 目录中的所有扩展示例，默认', h('strong', null, '全部不勾选'), '（绝不擅自覆盖你改过的文件）。',
+          h('br'), '· 勾选并保存后，下次插件更新重启时会自动把已勾选项覆盖铺设到当前机器人（', h('strong', null, acctId), '）。',
+          h('br'), '· 点「立即覆盖更新」会马上把已勾选的示例覆盖写入下方目标扩展目录。',
+          data && data.extDir ? h('div', { style: { marginTop: 4, color: '#6d28d9', wordBreak: 'break-all' } }, '目标扩展目录：', h('code', null, data.extDir)) : null),
+        h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', margin: '10px 0 8px' } },
+          h(SButton, { variant: 'primary', disabled: busy, onClick: saveList }, dirty ? ('保存自动更新名单(' + curIds.length + ' 项*)') : ('保存自动更新名单(' + curIds.length + ' 项)')),
+          h(SButton, { variant: 'ghost', disabled: busy || !curIds.length, onClick: applyNow }, '立即覆盖更新已勾选(' + curIds.length + ')'),
+          outdatedCnt > 0 ? h(SButton, { variant: 'ghost', disabled: busy, onClick: pickOutdated }, '勾选有更新(' + outdatedCnt + ')') : null,
+          curIds.length > 0 ? h(SButton, { variant: 'ghost', disabled: busy, onClick: clearAll }, '全不选') : null,
+          h(SButton, { variant: 'ghost', disabled: busy, onClick: function () { loadExamples(false) } }, '刷新检测')),
+        err ? h('div', { style: { fontSize: 12, color: '#dc2626', margin: '6px 0' } }, '✗ ', err) : null,
+        msg ? h('div', { style: { fontSize: 12, color: T.text2, margin: '6px 0' } }, msg) : null,
+        !data && !err ? h('div', { style: { fontSize: 12, color: T.text2, padding: '8px 0' } }, '正在扫描当前版本 examples 目录…') : null,
+        cats.map(function (cat) {
+          var list = items.filter(function (it) { return it.category === cat.key })
+          var selectable = list.filter(function (it) { return !it.packed })
+          var selCount = selectable.filter(function (it) { return !!sel[it.id] }).length
+          var allOn = selectable.length > 0 && selCount === selectable.length
+          return h('div', { key: 'excat:' + cat.key, style: { border: '1px solid rgba(0,0,0,.08)', borderRadius: 12, margin: '10px 0', overflow: 'hidden' } },
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, padding: '9px 12px', background: 'rgba(125,211,252,.10)' } },
+              h('label', { style: { display: 'flex', alignItems: 'center', gap: 8, cursor: selectable.length ? 'pointer' : 'default', fontWeight: 700, fontSize: 14 } },
+                h('input', { type: 'checkbox', checked: allOn, disabled: !selectable.length, onChange: function (e) { toggleCat(list, e.target.checked) } }),
+                cat.label),
+              h('span', { style: { fontSize: 11, color: T.text2 } }, selCount ? ('已勾选 ' + selCount + '/' + selectable.length) : ('未勾选（共 ' + list.length + ' 个）')),
+              h('span', { style: { fontSize: 11, color: T.text2, marginLeft: 'auto' } }, cat.desc || '')),
+            h('div', { style: { padding: '6px 8px 10px' } },
+              list.map(function (it) {
+                var on = !!sel[it.id]
+                var b = badgeStyle(it.status, it.packed)
+                return h('label', {
+                  key: it.id,
+                  style: { display: 'flex', alignItems: 'center', gap: 8, padding: '5px 8px', fontSize: 13, cursor: it.packed ? 'not-allowed' : 'pointer', borderRadius: 8, opacity: it.packed ? 0.6 : 1, background: on ? 'rgba(56,189,248,.08)' : 'transparent' },
+                },
+                  h('input', { type: 'checkbox', checked: on, disabled: !!it.packed, onChange: function (e) { toggleOne(it.id, e.target.checked) } }),
+                  h('span', { style: { fontFamily: 'monospace', fontSize: 12, fontWeight: 600, color: T.text, whiteSpace: 'nowrap' } }, it.relPath),
+                  h('span', { style: { fontSize: 11, padding: '1px 6px', borderRadius: 6, background: b.bg, color: b.fg, whiteSpace: 'nowrap', flexShrink: 0 } }, b.text),
+                  it.summary ? h('span', { style: { fontSize: 11, color: T.text2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginLeft: 'auto', maxWidth: '48%' }, title: it.summary }, it.summary) : null)
+              })))
+        }))
     }
 
     // ── 定时任务页(管理 AI 在 QQ 会话里建的定时任务: 一次性/每天) ──
@@ -2129,63 +2311,23 @@ window.__ModuleLoader__.load({
         setTargets(list)
       }
       // 保存: 整表(行→分组已实时同步)全量 patch
-      // 2026-10-22（主人定）：扫码拿到凭据后自动保存，用户不用再手动点「保存」
-      function autoSaveAfterBind(list) {
-        setMsg('💾 自动保存中…')
-        setTimeout(function () {
-          try {
-            setBusy('')
-            save(list, true)
-          } catch (e) {
-            setMsg('扫码成功但自动保存失败: ' + (e && e.message ? e.message : e) + ' —— 请手动点保存')
-          }
-        }, 150)
-      }
+      // ⚠️ 2026-12-08 移走（Batch 2.2）：`autoSaveAfterBind` 原来定义在这里（WakeEditor 内），
+      //   但唯一调用它的是 **AccountsPage 的扫码回调** —— 跨组件作用域 ⇒ 扫码成功那一刻
+      //   直接 `ReferenceError: autoSaveAfterBind is not defined`，凭据拿到了却存不进去。
+      //   已移到 `AccountsPage` 里它的 `save()` 前面。注意两边 save 签名**不同**：
+      //   AccountsPage 那个是 (listOverride, force)，本页这个只有 (listOverride)，互不相干。
       function save(listOverride) {
         setMsg('保存中…')
-        var v = cfg || {}
-        var patch = {
-          behavior: v.behavior || {},
-          sticker: {
-            gates: (v.sticker && v.sticker.gates) || {},
-            autoTagEnabled: !!(v.sticker && v.sticker.autoTagEnabled),
-            visionCli: (v.sticker && typeof v.sticker.visionCli === 'string') ? v.sticker.visionCli : '',
-            // ★ 2026-11-26：图片全量下载。不在这里收集 = 面板存了也不生效（老坑）
-            //   审核 S7：cfg 为空时 v.sticker 是 undefined → 原来会写死 false，把默认「开」掀成「关」。
-            //   改成 undefined 语义：没配置就不写，交给 schema 默认值。
-            fullDownload: (v.sticker && typeof v.sticker.fullDownload === 'boolean') ? v.sticker.fullDownload : undefined,
-          },
-          injectRules: Array.isArray(v.injectRules) ? v.injectRules : [],
-          imageHint: typeof v.imageHint === 'boolean' ? v.imageHint : undefined,
-          // ★ 2026-11-26：已进上下文的图片链接 → 本地路径（默认关）
-          imagePathSurface: typeof v.imagePathSurface === 'boolean' ? v.imagePathSurface : undefined,
-          // ★ 2026-11-26（issue #94）：小传提醒注入开关
-          selfDisclosureHint: typeof v.selfDisclosureHint === 'boolean' ? v.selfDisclosureHint : undefined,
-          // ★ 2026-11-19 issue #72/#73：出站清洗 + 回合异常策略。
-          //   ⚠️ 必须在这里收集，否则面板改了也存不下去（老坑：questionsMode 就是这么漏的）。
-          stripTimeHead: typeof v.stripTimeHead === 'boolean' ? v.stripTimeHead : undefined,
-          stripFacePlaceholder: typeof v.stripFacePlaceholder === 'boolean' ? v.stripFacePlaceholder : undefined,
-          turnErrorMode: (function () {
-            var m = String(v.turnErrorMode || '');
-            return ['notify', 'friendly', 'silent', 'regex'].indexOf(m) >= 0 ? m : 'notify';
-          })(),
-          turnErrorSilentPattern: String(v.turnErrorSilentPattern || ''),
-          // ★ 2026-11-21 issue #77：工具报错策略（同样必须在这里收集，否则面板改了存不下去）
-          toolErrorMode: (function () {
-            var m = String(v.toolErrorMode || '');
-            return ['notify', 'friendly', 'silent', 'regex'].indexOf(m) >= 0 ? m : 'notify';
-          })(),
-          toolErrorSilentPattern: String(v.toolErrorSilentPattern || ''),
-          latexHint: typeof v.latexHint === 'boolean' ? v.latexHint : undefined,
-          imageAggregate: {
-            enabled: !!(v.imageAggregate && v.imageAggregate.enabled),
-            max: (v.imageAggregate && typeof v.imageAggregate.max === 'number') ? v.imageAggregate.max : 4,
-          },
-          messageReference: v.messageReference !== false,
-              diagLog: v.diagLog === true,
-          schedule: { targets: targets() },
-          groupPrompt: typeof v.groupPrompt === 'string' ? v.groupPrompt : DEFAULT_GROUP_PROMPT,
-        }
+        // ★ Batch 2.7⑤：本编辑器只负责「定时唤醒」= schedule.targets。
+        //   原来这里构造了 behavior / sticker / injectRules / imageHint / turnErrorMode / ...
+        //   一份**全量 patch**，等于每次点保存都用本页载入时的 cfg 快照把其它设置整体重写一遍 ——
+        //   在别的页面改完设置再回来点保存，那些改动就被顶回去（与 2.4 同属读写错位）。
+        //   顺带修：函数签名收了 listOverride 却从没用过，永远保存 state 里的 targets()。
+        // ★ 2026-12-08（C1 修）：这里原来写 `listOverride || targets()` —— 而按钮是 `onClick: save`，
+        //   React 会把 SyntheticBaseEvent 当第一个参数传进来（truthy）⇒ targets 变成带循环引用的
+        //   事件对象 ⇒ 下面 JSON.stringify 同步抛 `Converting circular structure to JSON`，请求发不出去，
+        //   界面永久卡在「保存中…」。定时唤醒保存 100% 瘫痪。（同类坑 AccountsPage 的 save 早就修过。）
+        var patch = { schedule: { targets: Array.isArray(listOverride) ? listOverride : targets() } }
         fetch(UPDATE, {
           method: 'POST', headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ patch: patch, expectedRevision: rev, ns: _wkNs || undefined }),
@@ -2658,6 +2800,20 @@ window.__ModuleLoader__.load({
         setInsts(next)
         return next
       }
+      // 2026-10-22（主人定）：扫码拿到凭据后自动保存，用户不用再手动点「保存」
+      // ⚠️ 2026-12-08（Batch 2.2）：**必须定义在 AccountsPage 里** —— 调用方（扫码 poll 回调）
+      //   就在本组件内。以前它长在 `WakeEditor` 里，跨作用域 ⇒ 扫码成功 100% `ReferenceError`。
+      function autoSaveAfterBind(list) {
+        setMsg('💾 自动保存中…')
+        setTimeout(function () {
+          try {
+            setBusy('')
+            save(list, true)
+          } catch (e) {
+            setMsg('扫码成功但自动保存失败: ' + (e && e.message ? e.message : e) + ' —— 请手动点保存')
+          }
+        }, 150)
+      }
       function save(listOverride, force) {
         if (busy && force !== true) return
         setBusy('save'); setMsg('保存中…')
@@ -2951,23 +3107,30 @@ var QQS_THEME_CSS = [
       var lastKey = ''
       var busy = false
       var hidden = false
+      var dismissedKeys = {}
+      var doneTimer = null
       var root = null
       var itemType = '' // 'ap' 审批 | 'qs' 提问
 
       function show(kind, titleHtml, bodyHtml, actionHtml) {
+        if (doneTimer) { clearTimeout(doneTimer); doneTimer = null }
         if (!root) {
           root = document.createElement('div')
           root.id = 'qqs-ap-float'
           document.body.appendChild(root)
         }
-        root.style.display = hidden ? 'none' : 'block'
         itemType = kind
         lastKey = kind + ':' + keyOf(kind)
+        root.style.display = (hidden || dismissedKeys[lastKey]) ? 'none' : 'block'
         root.innerHTML =
           '<div class="ap-h"><span>' + titleHtml + '</span><span style="flex:1"></span><span class="ap-c" title="关闭">✕</span></div>'
           + bodyHtml + actionHtml
           + '<div class="ap-done" style="display:none">已处理 ✓</div>'
-        root.querySelector('.ap-c').onclick = function () { root.style.display = 'none'; hidden = true }
+        root.querySelector('.ap-c').onclick = function () {
+          root.style.display = 'none'
+          hidden = true
+          if (lastKey) dismissedKeys[lastKey] = true
+        }
       }
       function keyOf(kind) {
         if (kind === 'ap') return (curAp && (curAp.ns + ':' + curAp.code)) || ''
@@ -2975,21 +3138,22 @@ var QQS_THEME_CSS = [
       }
       function doneMsg(m) {
         if (!root) return
+        if (doneTimer) { clearTimeout(doneTimer); doneTimer = null }
         var a = root.querySelector('.ap-a'); if (a) a.style.display = 'none'
         var d = root.querySelector('.ap-done')
         if (d) { d.style.display = 'block'; d.textContent = m || '已处理 ✓' }
-        setTimeout(function () { if (root) root.style.display = 'none' }, 1800)
+        doneTimer = setTimeout(function () { doneTimer = null; if (root) root.style.display = 'none' }, 1800)
       }
 
       // ── 审批卡片渲染 ──
       var curAp = null
       function renderAp(list) {
-        if (itemType && itemType !== 'ap' && !list.length) return
         var ap = list[0]
-        if (!ap) { if (itemType === 'ap') { if (root) root.style.display = 'none' }; curAp = null; return }
+        if (!ap) { if (itemType === 'ap') { if (root) root.style.display = 'none'; itemType = '' }; curAp = null; return }
         curAp = ap
-        var k = ap.ns + ':' + ap.code
-        if (itemType === 'ap' && k === lastKey) return
+        var fullKey = 'ap:' + ap.ns + ':' + ap.code
+        if (dismissedKeys[fullKey]) return
+        if (itemType === 'ap' && fullKey === lastKey) return
         hidden = false
         show('ap', '⚠️ DSH 权限申请',
           '<div class="ap-b"><div class="ap-t">工具：' + esc(ap.toolName || '?')
@@ -3023,12 +3187,12 @@ var QQS_THEME_CSS = [
       // ── 提问卡片渲染(选项逐个列出, 点击即答) ──
       var curQs = null
       function renderQs(list) {
-        if (itemType && itemType !== 'qs' && !list.length) return
         var q = list[0]
-        if (!q) { if (itemType === 'qs') { if (root) root.style.display = 'none' }; curQs = null; return }
+        if (!q) { if (itemType === 'qs') { if (root) root.style.display = 'none'; itemType = '' }; curQs = null; return }
         curQs = q
-        var k = q.ns + ':' + q.key
-        if (itemType === 'qs' && k === lastKey) return
+        var fullKey = 'qs:' + q.ns + ':' + q.key
+        if (dismissedKeys[fullKey]) return
+        if (itemType === 'qs' && fullKey === lastKey) return
         hidden = false
         var optBtns = (q.options || []).map(function (o, i) {
           return '<button class="qs-opt" data-i="' + i + '">' + esc(String(o.label || '').slice(0, 40)) + '</button>'
@@ -3063,13 +3227,19 @@ var QQS_THEME_CSS = [
       function poll() {
         if (busy) return
         try {
-          fetch('api/qqbot-settings/approval/pending').then(function (r) { return r.json().catch(function () { return null }) }).then(function (d) {
-            if (d && Array.isArray(d.pending)) renderAp(d.pending)
-            else if (itemType === 'ap' && d && !d.ok) { if (root) root.style.display = 'none'; itemType = '' }
-          }).catch(function () {})
-          fetch('api/qqbot-settings/questions/pending').then(function (r) { return r.json().catch(function () { return null }) }).then(function (d) {
-            if (d && Array.isArray(d.pending)) renderQs(d.pending)
-            else if (itemType === 'qs' && d && !d.ok) { if (root) root.style.display = 'none'; itemType = '' }
+          Promise.all([
+            fetch('api/qqbot-settings/approval/pending').then(function (r) { return r.json().catch(function () { return null }) }).catch(function () { return null }),
+            fetch('api/qqbot-settings/questions/pending').then(function (r) { return r.json().catch(function () { return null }) }).catch(function () { return null }),
+          ]).then(function (rs) {
+            var dAp = rs[0], dQs = rs[1]
+            var apList = (dAp && Array.isArray(dAp.pending)) ? dAp.pending.filter(function (x) { return !dismissedKeys['ap:' + x.ns + ':' + x.code] }) : []
+            var qsList = (dQs && Array.isArray(dQs.pending)) ? dQs.pending.filter(function (x) { return !dismissedKeys['qs:' + x.ns + ':' + x.key] }) : []
+            if (apList.length > 0) { renderAp(apList); return }
+            if (qsList.length > 0) { renderQs(qsList); return }
+            if (root && !doneTimer) root.style.display = 'none'
+            itemType = ''
+            curAp = null
+            curQs = null
           }).catch(function () {})
         } catch (e) {}
       }
@@ -3103,9 +3273,12 @@ var QQS_THEME_CSS = [
     function startQqDock(sessionsSvc) {
       try { ensureDockCss() } catch (e) { return }
       try { ensureDockCss2() } catch (e) {}
+      try { if (typeof window.__qqsDockCleanup === 'function') window.__qqsDockCleanup() } catch (e) {}
       // 幂等(2026-09-07): 宿主重启/client 重连若触发重复初始化, 先移除旧 dock 再建, 保证始终只有一个悬浮球
       var oldWrap = document.getElementById('qqs-dock-wrap')
       if (oldWrap) { try { oldWrap.remove() } catch (e) { if (oldWrap.parentNode) oldWrap.parentNode.removeChild(oldWrap) } }
+      var oldPanel = document.getElementById('qqs-dock-panel')
+      if (oldPanel) { try { oldPanel.remove() } catch (e) { if (oldPanel.parentNode) oldPanel.parentNode.removeChild(oldPanel) } }
       // 位置记忆(可拖拽)
       var pos = null; try { var raw = localStorage.getItem('qqs-dock-pos'); if (raw) pos = JSON.parse(raw) } catch (e) {}
       // 修复(全新实例必崩): 没有历史坐标(或值损坏被上面的 catch 吞掉)时 pos 仍是 null,
@@ -3288,6 +3461,17 @@ var QQS_THEME_CSS = [
         open = false
         if (panel) { panel.style.display = 'none'; panel.innerHTML = '' }
         ball.style.display = 'block'
+        // ★ Batch 2.7②：关面板时把后台轮询全部停掉。
+        //   原来这三个定时器**只管开不管关** —— 面板关了、DOM 都清空了，
+        //   它们还在每 10s / 1.5s / N 秒地打接口、改已经不存在的节点（纯白跑 + 占请求）。
+        //   `state.lmBusy` 也要复位，否则重开面板时防重入锁还锁着 → 评分区一直"加载中"。
+        try {
+          if (state.lmTimer) { clearInterval(state.lmTimer); state.lmTimer = null }
+          if (state.lmReloadTimer) { clearTimeout(state.lmReloadTimer); state.lmReloadTimer = null }
+          if (state.bcAdvTimer) { clearInterval(state.bcAdvTimer); state.bcAdvTimer = null }
+          if (state.qunPollTimer) { clearInterval(state.qunPollTimer); state.qunPollTimer = null }
+          state.lmBusy = false
+        } catch (e) { /* ignore */ }
       }
       function togglePanel() {
         // 刚拖拽过 → 这次 click 只是"松手"，不要顺手把面板打开
@@ -3324,15 +3508,17 @@ var QQS_THEME_CSS = [
       }
       ball.addEventListener('click', togglePanel)
       // Esc 或点击面板外 → 收回成球
-      document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && open) closePanel() })
-      document.addEventListener('mousedown', function (e) {
+      var onDockKeydown = function (e) { if (e.key === 'Escape' && open) closePanel() }
+      var onDockMousedown = function (e) {
         if (!open) return
         // 灯箱(#qqs-lightbox)是浮在 dock 外的全屏层: 点它(关闭放大)不能把 dock 也收走
         if (e.target && e.target.closest && e.target.closest('#qqs-lightbox')) return
         if (panel && (panel.contains(e.target) || panel === e.target)) return
         if (wrap && (wrap.contains(e.target) || wrap === e.target)) return
         closePanel()
-      })
+      }
+      document.addEventListener('keydown', onDockKeydown)
+      document.addEventListener('mousedown', onDockMousedown)
       function esc(v) { return String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;') }
       function api(path, q) {
         var url = 'api/qqbot-settings/' + path + (q ? '?' + q : '')
@@ -3358,10 +3544,18 @@ var QQS_THEME_CSS = [
       }
       refreshBadge()
       // ★ 2026-11-13：10s → 30s，页面不可见时不拉（红点晚 20 秒刷新没人有感觉）
-      setInterval(function () {
+      var badgeTimer = setInterval(function () {
         try { if (document.hidden) return } catch (e) { /* ignore */ }
         refreshBadge()
       }, 30000)
+      try {
+        window.__qqsDockCleanup = function () {
+          try { closePanel() } catch (e) {}
+          try { clearInterval(badgeTimer) } catch (e) {}
+          try { document.removeEventListener('keydown', onDockKeydown) } catch (e) {}
+          try { document.removeEventListener('mousedown', onDockMousedown) } catch (e) {}
+        }
+      } catch (e) {}
 
       // ── 面板状态(每个实例独立保存, 切回不丢) ──
       var state = { ns: '', accts: [], gid: '', groups: [], tab: 'chat', sendScope: 'group', sendTo: '', sendName: '', sendText: '', insertCtx: true, targetQ: '', c2cs: [], joins: null, mutes: null, members: null, muteSecs: '60', bindGid: '', bindName: '', msg: '', busy: '', wantPeer: null, lookedUp: false, detected: null, detectedHit: null, chatItems: [], chatMore: false, chatBusy: '', chatErr: '', chatOldest: 0, chatText: '', chatIns: true, outMode: '', outRev: undefined, bpEvents: [], bpSel: null, bpDraft: null, bpExt: null, bpExtBusy: '', bpReq: '', bpReqHint: '', bpSrcText: null, bpSrcPath: '', rosterSel: {}, rosterScope: 'all', rosterQ: '', hubSid: '', hubRev: undefined, hubBusy: '', hubMsg: '', gaEnabled: false, gaPoll: false, gaPollWake: true, gaHubNotify: true, gaNotifyGroup: true, gaInterval: 5, gaMinCount: 1, gaMsg: '', gaBusy: '', bcDraft: null, bcTasks: null, cardMd: '', cardBtns: '', cardGid: '', cardBusy: '', cardQ: '', tgGroups: [], tgCur: '', hammerSub: 'mute', arOn: false, arMode: 'keep', arKws: '', arKinds: [], arMute: 0, arDry: false, arMsg: '', qunLogged: null, qunUin: '', qunGroups: [], qunGc: '', qunKw: '', qunMembers: [], qunCount: 0, qunQr: false, qunMsg: '', qunBusy: false, qunLoading: false }
@@ -3392,34 +3586,46 @@ var QQS_THEME_CSS = [
       // localStorage 只当秒开缓存 —— 这样 **AI 与主人共用同一份分组**(agent 侧 broadcast_send 可直接写分组名群发),
       // 顺带修掉"换个浏览器分组就没了"的老毛病。
       // 结构: [{ id, name, members: ['group:xxx' | 'c2c:yyy', ...] }]
-      try {
-        var _tg = localStorage.getItem('qqs-target-groups')
-        if (_tg) { var _tgo = JSON.parse(_tg); if (Array.isArray(_tgo)) state.tgGroups = _tgo }
-      } catch (e) {}
-      function saveTgGroups() {
-        try { localStorage.setItem('qqs-target-groups', JSON.stringify(state.tgGroups || [])) } catch (e) {}
-        // 同步 host(与 AI 共用); 失败不影响本地缓存与当前操作
+      function tgStorageKey(ns) { return 'qqs-target-groups:' + (ns || 'default') }
+      function readLocalTgGroups(ns) {
         try {
-          fetch(api('group/target-groups'), {
-            method: 'POST', headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ ns: state.ns || undefined, groups: state.tgGroups || [] }),
-          }).catch(function () {})
+          var raw = localStorage.getItem(tgStorageKey(ns))
+          if (raw) { var arr = JSON.parse(raw); if (Array.isArray(arr)) return arr }
+          if (!ns || ns === 'im-qqbot') {
+            var legacy = localStorage.getItem('qqs-target-groups')
+            if (legacy) { var larr = JSON.parse(legacy); if (Array.isArray(larr)) return larr }
+          }
+        } catch (e) {}
+        return []
+      }
+      state.tgGroupsNs = ''
+      state.tgGroups = readLocalTgGroups('')
+      function saveTgGroups() {
+        var nsNow = state.ns || ''
+        state.tgGroupsNs = nsNow
+        try { localStorage.setItem(tgStorageKey(nsNow), JSON.stringify(state.tgGroups || [])) } catch (e) {}
+        try {
+          apiPost('group/target-groups', { ns: nsNow || undefined, groups: state.tgGroups || [] })
         } catch (e) {}
       }
       function loadTgGroupsFromHost() {
-        fetch(api('group/target-groups' + (state.ns ? '?ns=' + encodeURIComponent(state.ns) : '')), { cache: 'no-store' })
-          .then(function (r) { return r.json() }).then(function (d) {
+        var reqNs = state.ns || ''
+        if (state.tgGroupsNs !== reqNs) {
+          state.tgGroupsNs = reqNs
+          state.tgGroups = readLocalTgGroups(reqNs)
+        }
+        api('group/target-groups', reqNs ? 'ns=' + encodeURIComponent(reqNs) : '')
+          .then(function (d) {
             if (!d || !d.ok) return
+            if ((state.ns || '') !== reqNs) return
             var host = Array.isArray(d.groups) ? d.groups : []
             var local = Array.isArray(state.tgGroups) ? state.tgGroups : []
             if (host.length === 0) {
-              if (local.length > 0) saveTgGroups() // 迁移: 本地有、host 还空 → 推上去(第一次打开新版时发生一次)
+              if (local.length > 0) saveTgGroups()
             } else if (local.length === 0) {
               state.tgGroups = host
-              try { localStorage.setItem('qqs-target-groups', JSON.stringify(host)) } catch (e) {}
+              try { localStorage.setItem(tgStorageKey(reqNs), JSON.stringify(host)) } catch (e) {}
             } else {
-              // 两边都非空 → **按 id 合并并集**: host 打底(以它为准), 本地**独有的组保留**, 同 id 取成员多的一份。
-              // 旧实现是"host 有数据就整体覆盖本地" → 会把本地刚建好、还没同步成功的分组凭空冲掉(2026-09-12 修)。
               var byId = {}, order = []
               var put = function (g, localWinsIfMore) {
                 if (!g || !g.id) return
@@ -3432,8 +3638,8 @@ var QQS_THEME_CSS = [
               local.forEach(function (g) { put(g, true) })
               var merged = order.map(function (id) { return byId[id] })
               state.tgGroups = merged
-              try { localStorage.setItem('qqs-target-groups', JSON.stringify(merged)) } catch (e) {}
-              if (JSON.stringify(merged) !== JSON.stringify(host)) saveTgGroups() // 合并结果 ≠ host → 推回, 让 AI 与主人看到同一份
+              try { localStorage.setItem(tgStorageKey(reqNs), JSON.stringify(merged)) } catch (e) {}
+              if (JSON.stringify(merged) !== JSON.stringify(host)) saveTgGroups()
             }
             if (state.tab === 'roster' || state.tab === 'broadcast') paintBody()
           }).catch(function () {})
@@ -3757,13 +3963,10 @@ var QQS_THEME_CSS = [
           + affCell + aCell + whyCell + actCell + '</div>'
       }
       function loadAffinity() {
-        if (state.tab !== 'session') return
-        var box = panel ? panel.querySelector('#dk-aff-box') : null
+        if (!open || state.tab !== 'session') return Promise.resolve()
         var q = state.ns ? '?' + outNsQ() : ''
-        Promise.all([
+        return Promise.all([
           fetch('api/qqbot-settings/affinity' + q).then(function (r) { return r.json() }).catch(function () { return {} }),
-          // all=1&limit=50: 这张表是"按 key 左连接好感度", 只要 top N 的话排在 N 后面的人永远显示 "—"
-          // (2026-09-15 主人问"小明不是有好感度吗, 怎么显示 0" —— 他 a=0.064 排第 9, 被 top8 截掉)。
           fetch('api/qqbot-settings/attitude' + q + (q ? '&' : '?') + 'all=1&limit=50').then(function (r) { return r.json() }).catch(function () { return {} })
         ]).then(function (rs) {
           var aff = (rs[0] && rs[0].items) || []
@@ -3776,11 +3979,18 @@ var QQS_THEME_CSS = [
               return affinityRowHtml(i, x, attBy[x.key])
             }).join('')
           }
-          if (box) box.innerHTML = state.affHtml
-        }).catch(function () { if (box) box.textContent = '熟识度/好感度读取失败' })
+          var liveBox = panel ? panel.querySelector('#dk-aff-box') : null
+          if (liveBox) liveBox.innerHTML = state.affHtml
+        }).catch(function () {
+          var liveBox = panel ? panel.querySelector('#dk-aff-box') : null
+          if (liveBox) liveBox.textContent = '熟识度/好感度读取失败'
+        })
       }
       function refreshScoreList() {
-        if (state.tab !== 'session') return
+        if (!open || state.tab !== 'session') {
+          if (state.lmTimer) { clearInterval(state.lmTimer); state.lmTimer = null }
+          return
+        }
         fetch('api/qqbot-settings/value-scores' + scoreQuery())
           .then(function (r) { return r.json() })
           .then(function (d) {
@@ -3848,33 +4058,31 @@ var QQS_THEME_CSS = [
           } else if (hint) hint.textContent = '保存失败: ' + ((d && d.error) || '未知')
         }).catch(function (e) { if (hint) hint.textContent = '异常: ' + e.message })
       }
-      function loadLocalModel() {
-        if (state.tab !== 'session') return
-        // ⚠️ 2026-09-13 修(主人反馈面板一直闪): 原来 paintBody 的绑定区里也调了 loadLocalModel(),
-        //    而它完成后又调 paintBody() → 无限循环重绘。现在绑定区只做绑定, 这里再加一道防重入锁。
+      function loadLocalModel(opts) {
+        if (!open || state.tab !== 'session') return
         if (state.lmBusy) return
         state.lmBusy = true
         var nsq = state.ns ? '?' + outNsQ() : ''
         state.valueScores = null
-        // 先让宿主重置本地模型状态，再查状态
-        fetch('api/qqbot-settings/local-model/reset', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })
-          .catch(function () { /* reset 失败也继续查 */ })
-          .then(function () { return fetch('api/qqbot-settings/local-model/status' + nsq) }).then(function (r) { return r.json() }).then(function (d) {
-          state.localModel = d && d.ok ? d : null
-          paintBody()
-        }).catch(function () { state.localModel = null; paintBody() })
-        // ⚠️ 2026-09-13 加固(主人反馈"永远显示只记录"): **直读 settings 配置**拿真实 valueGate/enabled/门槛,
-        //    不再依赖 status 接口有没有带这些字段(host 未重启时旧接口不返回 → 会一直显示默认"只记录")。
-        fetch(READ + (state.ns ? '?' + outNsQ() : '')).then(function (r) { return r.json() }).then(function (d) {
-          state.lmCfg = (d && d.value && d.value.localModel) || null
-          paintBody()
-        }).catch(function () { state.lmCfg = null; paintBody() })
-        fetch('api/qqbot-settings/value-scores' + scoreQuery())
-          .then(function (r) { return r.json() })
-          .then(function (d) { state.valueScores = d && d.ok ? d : { items: [], total: 0 }; paintBody() })
-          .catch(function () { state.valueScores = { items: [], total: 0 }; paintBody() })
-          .then(function () { loadAffinity() })
-          .then(function () { state.lmBusy = false })
+        var resetP = (opts && opts.reset === true)
+          ? fetch('api/qqbot-settings/local-model/reset', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }).catch(function () { /* reset 失败也继续查 */ })
+          : Promise.resolve()
+        Promise.all([
+          resetP.then(function () { return fetch('api/qqbot-settings/local-model/status' + nsq) })
+            .then(function (r) { return r.json() })
+            .then(function (d) { state.localModel = d && d.ok ? d : null })
+            .catch(function () { state.localModel = null }),
+          fetch(READ + (state.ns ? '?' + outNsQ() : ''))
+            .then(function (r) { return r.json() })
+            .then(function (d) { state.lmCfg = (d && d.value && d.value.localModel) || null })
+            .catch(function () { state.lmCfg = null }),
+          fetch('api/qqbot-settings/value-scores' + scoreQuery())
+            .then(function (r) { return r.json() })
+            .then(function (d) { state.valueScores = d && d.ok ? d : { items: [], total: 0 } })
+            .catch(function () { state.valueScores = { items: [], total: 0 } }),
+        ]).then(function () { return loadAffinity() })
+          .then(function () { state.lmBusy = false; if (open && state.tab === 'session') paintBody() })
+          .catch(function () { state.lmBusy = false; if (open && state.tab === 'session') paintBody() })
         // 每 10 秒局部刷新一次评分列表(只换 #dk-vs-box 内容, 不整块重绘 → 不闪)
         if (state.lmTimer) clearInterval(state.lmTimer)
         state.lmTimer = setInterval(refreshScoreList, 10000)
@@ -3941,7 +4149,8 @@ var QQS_THEME_CSS = [
             if (apNext) lm2.attachmentPassthrough = apNext   // 附件唤醒(账号级): 保存后立刻回填, 否则重绘又跳回默认勾选
             state.lmCfg = lm2
             paintBody()
-            setTimeout(function () { loadLocalModel() }, 2000)
+            if (state.lmReloadTimer) clearTimeout(state.lmReloadTimer)
+            state.lmReloadTimer = setTimeout(function () { state.lmReloadTimer = null; loadLocalModel() }, 2000)
           } else if (hint) hint.textContent = '保存失败: ' + ((res && res.error) || '未知响应')
         }).catch(function (e) { if (hint) hint.textContent = '保存异常: ' + e.message })
       }
@@ -3985,14 +4194,15 @@ var QQS_THEME_CSS = [
                 state.lmCfg = Object.assign({}, state.lmCfg, { overrides: o2 })
               }
               paintBody()
-              setTimeout(function () { loadLocalModel() }, 2000)
+              if (state.lmReloadTimer) clearTimeout(state.lmReloadTimer)
+              state.lmReloadTimer = setTimeout(function () { state.lmReloadTimer = null; loadLocalModel() }, 2000)
             } else if (h) h.textContent = '恢复失败: ' + ((res && res.error) || '未知')
           }).catch(function (e) { if (h) h.textContent = '异常: ' + e.message })
         }
         var saveBtn = panel.querySelector('#dk-lm-save')
         if (saveBtn) saveBtn.onclick = function () { saveLocalModel() }
         var chkBtn = panel.querySelector('#dk-lm-check')
-        if (chkBtn) chkBtn.onclick = function () { state.localModel = null; paintBody(); loadLocalModel() }
+        if (chkBtn) chkBtn.onclick = function () { state.localModel = null; paintBody(); loadLocalModel({ reset: true }) }   // ★ Batch 2.7①：只有这里才真 reset
         var vsBtn = panel.querySelector('#dk-vs-reload')
         if (vsBtn) vsBtn.onclick = function () { refreshScoreList() }
         // ✍️ 样例库编辑区
@@ -4072,7 +4282,7 @@ var QQS_THEME_CSS = [
             method: 'POST', headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ ns: state.ns }),
           }).then(function (r) { return r.json() }).then(function (d) {
-            if (d && d.ok) { hint('下载完成 ✓'); state.localModel = null; paintBody(); loadLocalModel() }
+            if (d && d.ok) { hint('下载完成 ✓'); state.localModel = null; paintBody(); loadLocalModel({ reset: true }) }
             else { hint('下载失败: ' + ((d && d.error) || JSON.stringify(d))); dlBtn.disabled = false }
           }).catch(function (e) { hint('下载异常: ' + e.message); dlBtn.disabled = false })
         }
@@ -4410,7 +4620,7 @@ var QQS_THEME_CSS = [
         bindBroadcastEvents()
       }
       function hubStatusText() {
-        if (state.hubSid) return '已设: 会话 ' + state.hubSid.slice(0, 8) + '… ← 各群群事件(入群申请/新成员/被拉群)汇总注入这里'
+        if (state.hubSid) return '已设: 会话 ' + esc(String(state.hubSid).slice(0, 8)) + '… ← 各群群事件(入群申请/新成员/被拉群)汇总注入这里'
         return '未设置: 群事件只在原群内提醒'
       }
       function hubHint(t) {
@@ -4434,9 +4644,9 @@ var QQS_THEME_CSS = [
       state.gaWatch = ga.watchJoinRequests === true   // 实时入群事件（需平台开通，重启生效）
           state.gaPoll = poll.enabled === true
           state.gaPollWake = poll.wakeLlm !== false
-          state.gaHubNotify = poll.hubNotify !== false
-          state.gaNotifyGroup = poll.notifyGroup !== false
-          state.gaWakeGroup = poll.wakeGroup === true
+          state.gaHubNotify = ga.hubNotify !== undefined ? ga.hubNotify !== false : (poll.hubNotify !== false)   // Batch 2.4: top-level first
+          state.gaNotifyGroup = ga.notifyInGroup !== undefined ? ga.notifyInGroup !== false : (poll.notifyGroup !== false)
+          state.gaWakeGroup = ga.wakeGroup !== undefined ? ga.wakeGroup === true : (poll.wakeGroup === true)
           state.gaInterval = poll.intervalMin || 5
           state.gaMinCount = poll.minCount || 1
           var e1 = panel && panel.querySelector('#dk-ga-enabled'); if (e1) e1.checked = state.gaEnabled
@@ -4509,37 +4719,23 @@ var QQS_THEME_CSS = [
         }).catch(function () { arHint('✗ 读取当前设置失败') })
       }
       function saveGroupAdmin() {
-        state.gaBusy = 'ga'; gaHint('保存中…'); arHint('保存中…')
+        state.gaBusy = 'ga'; gaHint('保存中…')
         var doSave = function () {
           var trySave = function (cur, rev) {
-            var patch = Object.assign({}, cur || {})
             var ga = Object.assign({}, (cur && cur.groupAdmin) || {}, {
               enabled: state.gaEnabled,
-          watchJoinRequests: state.gaWatch === true,
+              watchJoinRequests: state.gaWatch === true,
               pollJoinRequests: {
                 enabled: state.gaPoll,
                 intervalMin: state.gaInterval,
                 minCount: state.gaMinCount,
                 wakeLlm: state.gaPollWake,
               },
-              // ★ 2026-10-26 修（主人报「叉掉注入群管会话还是会注入」）：
-              //   hubNotify / notifyInGroup / wakeGroup 是 groupAdmin 的**顶层**字段
-              //   （见 config.ts 的 groupAdmin schema），原来错写进 pollJoinRequests 子对象里，
-              //   后端读顶层永远读不到 → UI 上取消勾选完全无效。
               hubNotify: state.gaHubNotify,
               notifyInGroup: state.gaNotifyGroup,
               wakeGroup: state.gaWakeGroup,
-              // 🔨 自动撤回(2026-10-20 主人定): 命中关键词/附件类型 → 立刻撤; mode 决定是否进 AI
-              autoRecall: {
-                enabled: state.arOn === true,
-                mode: state.arMode === 'drop' ? 'drop' : 'keep',
-                keywords: String(state.arKws || '').split('\n').map(function (s) { return s.trim() }).filter(Boolean),
-                kinds: (state.arKinds || []).slice(),
-                muteSeconds: Math.max(0, parseInt(state.arMute, 10) || 0),
-                dryRun: state.arDry === true,
-              },
             })
-            patch.groupAdmin = ga
+            var patch = { groupAdmin: ga }
             return fetch(UPDATE, {
               method: 'POST', headers: { 'content-type': 'application/json' },
               body: JSON.stringify({ ns: state.ns || undefined, patch: patch, expectedRevision: rev }),
@@ -4548,7 +4744,6 @@ var QQS_THEME_CSS = [
               if (d2 && d2.value) {
                 state.hubRev = d2.revision
                 gaHint('✓ 群组设置已保存(live 生效, 轮询无需重启)')
-                arHint('✓ 自动撤回已保存(live 生效，立刻按新规则执行)')
               } else {
                 gaHint('保存失败: ' + ((d2 && d2.error) || '未知错误') + (d2 && String(d2.error || '').indexOf('changed since') >= 0 ? '(冲突, 请重试)' : ''))
                 arHint('✗ 保存失败: ' + ((d2 && d2.error) || '未知错误'))
@@ -4664,7 +4859,10 @@ var QQS_THEME_CSS = [
         // (2026-09-10 修复: 原实现一律挡, paintBody 的静默请求在飞时用户点"确认群发"会被吞 → 任务一直 queued 发不出去)
         if (bcTaskLoading && !advance) return
         bcTaskLoading = true
-        api('group/broadcast/list' + (advance ? '' : '?noadvance=1')).then(function (d) {
+        var qParts = []
+        if (state.ns) qParts.push('ns=' + encodeURIComponent(state.ns))
+        if (!advance) qParts.push('noadvance=1')
+        api('group/broadcast/list', qParts.join('&')).then(function (d) {
           if (d && d.ok && Array.isArray(d.tasks)) {
             state.bcTasks = d.tasks
             if (silent !== true) paintBody()
@@ -4673,13 +4871,12 @@ var QQS_THEME_CSS = [
       }
       // 广播子页: 有活跃任务时自动推进(每 3s 一次, 直到无 queued/sending) —— 2026-09-10
       // 任务推进靠 list 请求驱动(host 侧串行 advanceTask 天然限频), 所以必须有节奏地拉取
-      var bcAdvTimer = null
       function startBroadcastAdvance() {
-        if (bcAdvTimer) return
-        bcAdvTimer = setInterval(function () {
+        if (state.bcAdvTimer) return
+        state.bcAdvTimer = setInterval(function () {
           var tasks = state.bcTasks || []
           var active = tasks.some(function (t) { return t.state === 'queued' || t.state === 'sending' })
-          if (!active) { clearInterval(bcAdvTimer); bcAdvTimer = null; return }
+          if (!active) { clearInterval(state.bcAdvTimer); state.bcAdvTimer = null; return }
           loadBroadcastTasks(true, false)
         }, 3000)
       }
@@ -5096,6 +5293,16 @@ var QQS_THEME_CSS = [
       }
       function paintBody() {
         if (!panel || !open) return
+        if (state.tab !== 'session') {
+          if (state.lmTimer) { clearInterval(state.lmTimer); state.lmTimer = null }
+          if (state.lmReloadTimer) { clearTimeout(state.lmReloadTimer); state.lmReloadTimer = null }
+        }
+        if (state.tab !== 'hammer' && state.qunPollTimer) {
+          clearInterval(state.qunPollTimer); state.qunPollTimer = null
+        }
+        if (state.tab !== 'broadcast' && state.bcAdvTimer) {
+          clearInterval(state.bcAdvTimer); state.bcAdvTimer = null
+        }
         // 让模块级的 ensureDockExtTabs 能触发重绘（它拿不到这个闭包）
         try { window.__qqsPaintBody = paintBody } catch (e) { /* ignore */ }
         // ★ 2026-10-27 修（主人问：上方明明已命中当前会话，为什么扩展还拿不到）：
@@ -5766,7 +5973,7 @@ var QQS_THEME_CSS = [
           + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:12px" title="只记日志, 不真撤"><input type="checkbox" id="dk-ar-dry"' + (state.arDry ? ' checked' : '') + '> 演练</label>'
           + '</div>'
           + '<div style="font-weight:700;font-size:13px;margin:8px 0 4px">① 关键词（一行一个，命中任一即撤）</div>'
-          + '<textarea id="dk-ar-kws" rows="4" style="width:100%;box-sizing:border-box;font-size:12px;padding:6px;border:1px solid #e2d9ff;border-radius:6px" placeholder="例如：加我微信">' + (state.arKws || '') + '</textarea>'
+          + '<textarea id="dk-ar-kws" rows="4" style="width:100%;box-sizing:border-box;font-size:12px;padding:6px;border:1px solid #e2d9ff;border-radius:6px" placeholder="例如：加我微信">' + esc(state.arKws || '') + '</textarea>'
           + '<div style="font-weight:700;font-size:13px;margin:8px 0 4px">② 按附件类型（勾上=这类消息直接被撤）</div>'
           + '<div class="dk-row" style="gap:10px;flex-wrap:wrap">' + box + '</div>'
           + '<div class="dk-row" style="gap:8px;margin-top:8px;align-items:center">'
@@ -5774,7 +5981,7 @@ var QQS_THEME_CSS = [
           + '<button class="dk-btn ok" id="dk-ar-save" style="margin-left:auto">💾 保存</button>'
           + '</div>'
           + '<div class="dk-msg" style="line-height:1.5;color:#888">执行点在「入站扩展之后」：选"仍进 AI"=扩展与 AI 都照常收到、只是聊天记录里消失；选"直接吞掉"=扩展照常执行、但这条不进 AI。机器人需为群管理员，且官方撤回窗口只有 2 分钟。</div>'
-          + '<div class="dk-msg" id="dk-ar-hint" style="color:#2f9e44">' + (state.arMsg || '') + '</div>'
+          + '<div class="dk-msg" id="dk-ar-hint" style="color:#2f9e44">' + esc(state.arMsg || '') + '</div>'
       }
       /** 「官方踢人」里显示的目标群名字（拿不到名字就显示 openid 前缀） */
       function apiKickGroupLabel() {
@@ -5981,13 +6188,12 @@ var QQS_THEME_CSS = [
           if (state.qunQr) startQunPoll()
         }).catch(function (e) { state.qunBusy = false; state.qunMsg = '异常: ' + e.message; paintBody() })
       }
-      var qunPollTimer = null
       function startQunPoll() {
-        if (qunPollTimer) return
-        qunPollTimer = setInterval(function () {
+        if (state.qunPollTimer) return
+        state.qunPollTimer = setInterval(function () {
           api('qun/poll').then(function (d) {
             if (d && d.logged) {
-              clearInterval(qunPollTimer); qunPollTimer = null
+              clearInterval(state.qunPollTimer); state.qunPollTimer = null
               state.qunLogged = true; state.qunUin = d.uin || ''
               state.qunQr = false; state.qunMsg = '✅ 登录成功'
               loadQunStatus(false); paintBody()
@@ -6167,7 +6373,7 @@ var QQS_THEME_CSS = [
           })
           state.arKinds = arr
           state.arMsg = '保存中…'
-          saveGroupAdmin()
+          saveAutoRecallOnly()   // Batch 2.4: was saveGroupAdmin() - this page has no enabled controls
         }
         // 🥾 官方踢人（2026-11-17）：名单复用「禁言」页那份（本地台账，有名字）
         //   ⚠️ 两个坑都踩过了：
@@ -6241,7 +6447,7 @@ var QQS_THEME_CSS = [
             state.tab = btn.getAttribute('data-t'); state.msg = ''
             if (state.tab === 'join') loadJoins(); else if (state.tab === 'mute') loadMutes()
             else if (state.tab === 'out') loadOutMode()
-            else if (state.tab === 'session') { loadLocalModel(); bindLocalModel() }
+            else if (state.tab === 'session') { loadLocalModel(); bindLocalModel() }   // ★ 2.7② 该 tab 自己起轮询，切走时由 paintBody 顶部统一清
             else if (state.tab === 'bp') loadBotplay()
             else if (state.tab === 'chat') { state.chatItems = []; state.chatErr = ''; }
             paintBody()
@@ -7980,6 +8186,10 @@ var QQS_THEME_CSS = [
       }, [kind, file, cwd])
 
       function save() {
+        // ★ Batch 2.7④：防连点（同上）
+        var L = (window.__qqsSaving = window.__qqsSaving || {})
+        if (L.ext) return
+        L.ext = true
         setMsg(''); setErr('')
         fetch('api/qqbot-settings/ext-panel', {
           method: 'POST',
@@ -7989,10 +8199,11 @@ var QQS_THEME_CSS = [
         })
           .then(function (r) { return r.json() })
           .then(function (d) {
+            L.ext = false
             if (d && d.ok) setMsg('已保存 → ' + (d.configPath || ''))
             else setErr((d && d.error) || '保存失败')
           })
-          .catch(function (e) { setErr(String((e && e.message) || e)) })
+          .catch(function (e) { L.ext = false; setErr(String((e && e.message) || e)) })
       }
 
       var S = extStyles()
@@ -8084,11 +8295,22 @@ var QQS_THEME_CSS = [
         }
       } else if (f.type === 'list') {
         var arr = Array.isArray(val) ? val : []
+        // ★ Batch 2.7③：原来这里是**受控** `value: arr.join('\\n')` + onChange 里 filter(Boolean) ——
+        //   输入 a 再敲回车 → split 得 ['a',''] → filter 只剩 ['a'] → 受控 value 立刻被重建回 "a"，
+        //   换行当场被吞，表现就是「按回车打不出第二行」。
+        //   与 L552 那处 list 是同一个坑（那边 2026-09-14 已改非受控，这边漏了 —— 铁律 #11）。
+        //   改非受控 defaultValue：DOM 自己保管草稿（能正常敲空行/换行），父 state 只收干净数组。
+        var commitList = function (e) {
+          upd(e.target.value.split('\n').map(function (x) { return x.trim() }).filter(Boolean))
+        }
         control = h('div', null,
-          h('textarea', { style: Object.assign({}, S.fieldInput, { minHeight: 62, resize: 'vertical' }),
-            value: arr.join('\n'),
+          h('textarea', {
+            style: Object.assign({}, S.fieldInput, { minHeight: 62, resize: 'vertical' }),
+            defaultValue: arr.join('\n'),
             placeholder: '一行一项',
-            onChange: function (e) { upd(e.target.value.split('\n').map(function (x) { return x.trim() }).filter(Boolean)) } }))
+            onInput: commitList,
+            onBlur: commitList,
+          }))
       } else {
         control = h('input', {
           type: f.secret ? 'password' : 'text',

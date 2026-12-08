@@ -32,6 +32,7 @@ const ASSETS = ['onnx/model_quantized.onnx', 'tokenizer.json', 'config.json'] as
  */
 export function resetAllEmbedders(): number {
   let n = 0;
+  try { assetsCache.clear(); } catch { /* ignore */ }
   try {
     for (const e of embedders.values()) {
       try { e.reset?.(); n++; } catch { /* 单个失败继续 */ }
@@ -45,8 +46,35 @@ export function defaultModelDir(): string {
   return join(dshHome, 'models', 'bge-small-zh');
 }
 
-/** 检查模型资产是否齐全(纯本地, 不加载模型) */
-export function checkModelAssets(modelDir: string): { ok: boolean; missing: string[]; bytes: number } {
+/**
+ * ★ Batch 2.8①：资产检查加 30s 缓存。
+ *
+ * 原来每次调用要 4 次 existsSync + statSync —— 而它出现在 status() / available() /
+ * load() 里，面板轮询 + 每条消息判断都会打一遍。加了缓存后 status() 才便宜到
+ * 可以在热路径上调用（缓存键要带嵌入模式，就得先能便宜地取到 mode）。
+ * 30s 足够短：用户往模型目录里放文件后，半分钟内就会被发现。
+ */
+const assetsCache = new Map<string, { at: number; r: { ok: boolean; missing: string[]; bytes: number } }>();
+const ASSETS_TTL_MS = 30_000;
+
+/**
+ * 检查模型资产是否齐全(纯本地, 不加载模型)
+ *
+ * @param opts.fresh 绕过 30s 缓存重新查盘。
+ *   ★ 2026-12-08（CodeRabbit Minor）：**`load()` 必须传 true** —— 原来它读缓存，
+ *   于是"刚缓存了文件缺失 → 用户马上补齐文件 → 30s 内首次加载"会拿旧结论判失败，
+ *   而失败一旦开了 lexicalFallback 就置上 lexical、之后 load() 直接走词法返回，
+ *   **再也不会尝试模型**（用户看到的就是"文件明明放好了，评分永远是字面模式"）。
+ *   面板轮询的 status()/available() 仍走缓存 —— 那才是加缓存的初衷。
+ */
+export function checkModelAssets(
+  modelDir: string,
+  opts: { fresh?: boolean } = {},
+): { ok: boolean; missing: string[]; bytes: number } {
+  if (!opts.fresh) {
+    const hit = assetsCache.get(modelDir);
+    if (hit && Date.now() - hit.at < ASSETS_TTL_MS) return hit.r;
+  }
   const missing: string[] = [];
   let bytes = 0;
   for (const rel of ASSETS) {
@@ -57,7 +85,9 @@ export function checkModelAssets(modelDir: string): { ok: boolean; missing: stri
     }
     try { bytes += statSync(p).size; } catch { /* 读不到大小不影响判定 */ }
   }
-  return { ok: missing.length === 0, missing, bytes };
+  const r = { ok: missing.length === 0, missing, bytes };
+  assetsCache.set(modelDir, { at: Date.now(), r });
+  return r;
 }
 
 export interface EmbedderStatus {
@@ -87,6 +117,14 @@ export interface LocalEmbedder {
   embedQuery(text: string): Promise<number[] | undefined>;
   /** 文档侧嵌入(不带前缀)，批量。不可用/失败 → undefined */
   embedPassages(texts: string[]): Promise<number[][] | undefined>;
+  /**
+   * ★ Batch 2.8①：当前**实际**生效的嵌入模式。
+   *
+   * 缓存键必须带上它：model（bge-small-zh 语义向量）与 lexical（字符 n-gram 词法向量）
+   * 出来的数字长得一样（都是 number[]），但语义完全不同。切模式后若继续复用旧缓存，
+   * 余弦值会静默变成一坨噪声 —— 不报错、只是分数不对，最难查。
+   */
+  currentMode(): 'model' | 'lexical' | 'pending';
   /** 后台预热(不阻塞, 失败静默) */
   warmup(): void;
 }
@@ -127,19 +165,21 @@ export function createLocalEmbedder(opts: { modelDir?: string; logger?: Logger; 
   let failedAt = 0;              // 0 = 从未失败
   let failureReason = '';
   let loading: Promise<boolean> | undefined;
+  let gen = 0;                   // 代次：防 reset() 后旧在途 load() 的成功/失败/finally 回写污染新状态
   let dims: number | undefined;
   let loadMs: number | undefined;
 
   /** 失败后的退避窗口：这段时间内不重复尝试（避免每条消息都触发一次加载风暴） */
   const RETRY_BACKOFF_MS = 60_000;
+  const isLexAllowed = (): boolean => lexicalFallbackWanted || opts.lexicalFallback === true;
 
   async function load(): Promise<boolean> {
     if (extractor) return true;
-    if (lexical && (lexicalFallbackWanted || opts.lexicalFallback === true)) return true;   // 程序兜底已生效
-    if (lexical) lexical = undefined;                                                        // 开关关掉 → 回到模型优先
+    if (lexical && isLexAllowed()) return true;   // 程序兜底已生效
+    if (lexical) lexical = undefined;             // 开关关掉 → 回到模型优先
     if (failedAt) {
       // 兜底开关打开且模型已经失败过 → 直接走兜底, 不再每 60s 重试模型(安卓上模型必然失败, 白等窗口)
-      if (lexicalFallbackWanted || opts.lexicalFallback === true) {
+      if (isLexAllowed()) {
         lexical = createLexicalEmbedder({ dims: 512 });
         dims = lexical.dims;
         logger?.info('[im-qqbot] 智能回复: 模型此前已失败 → 直接使用程序兜底(不再重试小模型)');
@@ -153,27 +193,33 @@ export function createLocalEmbedder(opts: { modelDir?: string; logger?: Logger; 
       logger?.info('[im-qqbot] 智能回复：退避结束，重新尝试加载本地小模型…');
     }
     if (loading) return loading;
+    const myGen = gen;
     loading = (async (): Promise<boolean> => {
       const t0 = Date.now();
       try {
-        const assets = checkModelAssets(modelDir);
+        // ★ fresh=true：真加载前必须**现查盘**，不能沿用可能写着"文件缺失"的 30s 缓存
+        const assets = checkModelAssets(modelDir, { fresh: true });
         if (!assets.ok) throw new Error(`模型文件缺失(${assets.missing.join(', ')}) —— 请在面板「单会话设置」里下载或指定目录`);
         const mod = (await import('@huggingface/transformers' as string)) as unknown as TransformersLike;
         if (!mod?.pipeline) throw new Error('@huggingface/transformers 不可用');
         mod.env.allowRemoteModels = false;              // 全离线, 不上传任何内容
         mod.env.localModelPath = dirname(modelDir);     // 与 dsh 同款: 指到父目录
         const name = basename(modelDir);
-        extractor = (await mod.pipeline('feature-extraction', name, { dtype: 'q8' })) as ExtractorFn;
+        const loadedExtractor = (await mod.pipeline('feature-extraction', name, { dtype: 'q8' })) as ExtractorFn;
+        if (myGen !== gen) return false;                // 在途期间被 reset()，丢弃过期结果
+        extractor = loadedExtractor;
+        lexical = undefined;
         loadMs = Date.now() - t0;
         logger?.info(`[im-qqbot] 智能回复(本地小模型)就绪: ${name} (${loadMs}ms)`);
         return true;
       } catch (e) {
+        if (myGen !== gen) return false;                // 在途期间被 reset()，绝不污染新状态
         failedAt = Date.now();
         failureReason = e instanceof Error ? e.message : String(e);
         logger?.warn(`[im-qqbot] 智能回复不可用(本地小模型 ${modelDir}): ${failureReason}`);
         // 程序兜底(2026-09-30): 小模型不可用(如安卓缺 onnxruntime-node 的 android 原生绑定)时,
         // 改用零依赖的字符 n-gram 向量 —— 价值评分/语义搜索在无模型环境下仍可用(仅字面相似)
-        if (lexicalFallbackWanted || opts.lexicalFallback === true) {
+        if (isLexAllowed()) {
           lexical = createLexicalEmbedder({ dims: 512 });
           dims = lexical.dims;
           loadMs = Date.now() - t0;
@@ -182,7 +228,7 @@ export function createLocalEmbedder(opts: { modelDir?: string; logger?: Logger; 
         }
         return false;
       } finally {
-        loading = undefined;
+        if (myGen === gen) loading = undefined;
       }
     })();
     return loading;
@@ -191,7 +237,8 @@ export function createLocalEmbedder(opts: { modelDir?: string; logger?: Logger; 
   async function run(texts: string[], isQuery: boolean): Promise<number[][] | undefined> {
     if (opts.enabled === false || texts.length === 0) return undefined;
     if (!(await load())) return undefined;
-    if (!extractor && lexical) {
+    const runGen = gen;
+    if (!extractor && lexical && isLexAllowed()) {
       try {
         return texts.map((t) => lexical!.embedOne(t));
       } catch (e) {
@@ -199,21 +246,27 @@ export function createLocalEmbedder(opts: { modelDir?: string; logger?: Logger; 
         return undefined;
       }
     }
+    const fn = extractor;
+    if (!fn) return undefined;
     try {
       const input = texts.map((t) => (isQuery ? QUERY_PREFIX + t : t));
       // bge-zh: CLS pooling + 归一化(点积即余弦)
-      const out = await extractor!(input, { pooling: 'cls', normalize: true });
+      const out = await fn(input, { pooling: 'cls', normalize: true });
+      if (runGen !== gen) return undefined; // 推理期间发生 reset()，丢弃过期结果防跨空间混算
       const arr = out.tolist();
       if (dims === undefined && Array.isArray(arr[0])) dims = arr[0].length;
       return arr;
     } catch (e) {
+      if (runGen !== gen) return undefined;
       logger?.warn(`[im-qqbot] 智能回复推理失败: ${e instanceof Error ? e.message : String(e)}`);
       return undefined;
     }
   }
 
-  /** 强制重置：清掉失败标记与已加载实例，下次用到时重新加载（面板「重新检测」调用） */
+  /** 强制重置：清掉失败标记与已加载实例，下次用到时重新加载（面板「重新检测」与下载完成后调用） */
   function reset(): void {
+    gen += 1;
+    assetsCache.delete(modelDir);   // Batch 2.8①：重置时一并作废资产缓存，否则 30s 内仍读旧结论
     failedAt = 0;
     failureReason = '';
     extractor = undefined;
@@ -229,7 +282,7 @@ export function createLocalEmbedder(opts: { modelDir?: string; logger?: Logger; 
     reset,
     status(): EmbedderStatus {
       const assets = checkModelAssets(modelDir);
-      if (lexical) return { available: true, modelDir, dims, loadMs, mode: 'lexical', reason: '程序兜底(字符 n-gram; 仅字面相似)' };
+      if (lexical && isLexAllowed()) return { available: true, modelDir, dims, loadMs, mode: 'lexical', reason: '程序兜底(字符 n-gram; 仅字面相似)' };
       if (failedAt) {
         const left = Math.max(0, RETRY_BACKOFF_MS - (Date.now() - failedAt));
         return {
@@ -248,10 +301,14 @@ export function createLocalEmbedder(opts: { modelDir?: string; logger?: Logger; 
       // ★ 2026-12-06（审计 1.7①）：**程序兜底（词法检索）生效时也算可用**。
       //   load() / run() 里都有这条判断，唯独 available() 漏了 ⇒ 面板和上层看着"不可用"
       //   就直接跳过检索，兜底等于白做（模型没下、但字面匹配明明能顶一阵的场景全废）。
-      if (lexicalFallbackWanted || opts.lexicalFallback === true) return true;
-      if (lexical) return true;
+      if (isLexAllowed()) return true;
       if (failedAt && Date.now() - failedAt < RETRY_BACKOFF_MS) return false;
       return extractor !== undefined || checkModelAssets(modelDir).ok;
+    },
+    currentMode(): 'model' | 'lexical' | 'pending' {
+      if (extractor) return 'model';
+      if (lexical && isLexAllowed()) return 'lexical';
+      return 'pending';
     },
     embedQuery: (text) => run([text], true).then((r) => r?.[0]),
     embedPassages: (texts) => run(texts, false),

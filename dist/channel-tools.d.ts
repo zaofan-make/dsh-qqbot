@@ -11,13 +11,123 @@ export declare const name = "qqbot-channel-tools";
 export declare const inject: string[];
 /** 某实例的标识：优先**人设 id**（config.preset），没配才回落工作区目录名 */
 export declare function instanceTagOfManager(m: unknown): string;
+/** 写登记（工具侧用；原子写入并返回成功与否，失败必须留痕，不能静默返回 ok:true） */
+export declare function writeContextPending(dataRoot: string, sessionKey: string, o: unknown): boolean;
 /** 读登记（session-manager 的 pre-step 用） */
 export declare function readContextPending(dataRoot: string, sessionKey: string, expectSessionId?: string): {
     mode?: string;
     keep?: number;
     sessionId?: string;
+    summary?: ContextSummaryRecord | null;
+    phase?: string;
+    at?: number;
+    droppedAnchorId?: number;
 } | undefined;
-export declare function clearContextPending(dataRoot: string, sessionKey: string): void;
+export declare function clearContextPending(dataRoot: string, sessionKey: string, expectSessionId?: string): void;
+/** 兜底指纹（仅兼容旧格式无 id 字段的摘要文件） */
+export declare function summaryFingerprint(text: string): string;
+/**
+ * 归一化 `keep`。
+ * ★ 2026-12-08（M1 修）：原来只判 `Number.isFinite(Number(raw))` —— 而 `Number(null)` /
+ *   `Number('')` / `Number(false)` **都是 0**，于是模型传 `keep: null`（它只是想表达"用默认"）
+ *   会被当成 **0 = 把历史全清**。这里显式判：只有真的数字（或非空数字字符串）才采信。
+ */
+export declare function normalizeKeep(raw: unknown, dflt?: number): number;
+export interface ContextSummaryRecord {
+    id: string;
+    sessionId: string;
+    text: string;
+    at: number;
+}
+/**
+ * 写入摘要（每次生成独立随机 id，存 JSON 并绑 `sessionId`）。
+ * @returns 写成功与否；调用方必须看返回值：写失败就别登记压缩。
+ */
+export declare function writeContextSummary(dataRoot: string, sessionKey: string, text: string, sessionId?: string): boolean;
+/**
+ * 压缩**成功**后调用：校验 sessionId 后把随 pending 登记（或旧版 `.summary.txt`）的摘要提升为 `.summary.ready.txt`。
+ * ★ M3：若同会话已有一份尚未确认落库的 `.ready.txt`，将两份正文合并后以新 id 原子替换，
+ *   防止 Turn N+2 刚注入 S1 又提升 S2 时若本回合取消导致 S1 永久丢失。
+ * ★ CodeRabbit r4838290082 / r4838290101：保留纯原子替换（不回退 copyFileSync）；
+ *   inlineSummary === null 表示本次压缩明确不带摘要，不兜底提升任何残留 `.summary.txt`。
+ * @returns true = 提升成功；false = 无本会话摘要或提升失败
+ */
+export declare function promoteContextSummary(dataRoot: string, sessionKey: string, expectSessionId?: string, inlineSummary?: ContextSummaryRecord | null): boolean;
+/** 读待注入摘要（只读，**绝不删**）。没有 / 属于别的会话 / 读失败 → undefined；调用方据返回值决定要不要动。 */
+export declare function readReadySummary(dataRoot: string, sessionKey: string, expectSessionId?: string): {
+    id: string;
+    text: string;
+    at: number;
+} | undefined;
+/** 这条路（压缩前）的摘要是否存在 */
+export declare function hasUnpromotedSummary(dataRoot: string, sessionKey: string, sessionId?: string): boolean;
+/** 交付完成（surface 里确认到了、且属于本会话）→ 删掉；指定 expectSessionId 时仅在确认匹配后才删 */
+export declare function dropReadySummary(dataRoot: string, sessionKey: string, expectSessionId?: string): void;
+/**
+ * ready 槽位是否被占 —— **只看文件在不在**，不做内容解析。
+ * ★ 2026-12-08：临时 `EACCES`/`EIO` 时 `readReadySummary` 会返回 undefined，
+ *   调用方若拿它判断"槽位空闲"，紧接着的 promote（`renameSync`）就会把那份
+ *   只是临时读不出来的**未交付摘要**直接覆盖掉。存在性判断没有这个洞。
+ */
+export declare function hasReadySummaryFile(dataRoot: string, sessionKey: string, sessionId?: string): boolean;
+/**
+ * ready 槽位状态（★ 2026-12-08 · CodeRabbit Major）：
+ *   `free`    = 确实没有（可以补提升）
+ *   `blocked` = 有内容 / 读不出来（EACCES、EIO、归属不符）/ 隔离失败 —— 一律不许覆盖
+ *
+ * 与 `hasReadySummaryFile` 的区别：**确认损坏（corrupt）的文件可以挪走**，
+ * 否则一份坏 JSON 会把恢复队列里的 A 永久挡死（它读不出来，也永远等不到槽位空）。
+ * 挪走是保留原始字节的（改名到 `.corrupt.<ts>`），不是删除。
+ */
+export declare function checkReadySummarySlot(dataRoot: string, sessionKey: string, expectSessionId?: string): 'free' | 'blocked';
+/** 清掉"写了但压缩没成功"的摘要；指定 expectSessionId 时仅在确认匹配后才删 */
+export declare function clearUnpromotedSummary(dataRoot: string, sessionKey: string, expectSessionId?: string): void;
+/**
+ * 恢复记录里额外携带的 Write-Ahead 信息。
+ * ★ 2026-12-08（CodeRabbit Major）：把「这次要裁到哪里」也存进来 ——
+ *   `droppedAnchorId` 裁剪一提交就会从 surface 里消失，它本身就是「裁剪已完成」的凭据，
+ *   进程崩在任何一点都能靠它判重，不依赖内存水位。
+ */
+export interface NeedPromoteExtra {
+    droppedAnchorId?: number;
+    /** 'pre-trim' = 裁剪前预写（还没确认裁完）；缺省 = 旧的"已裁完、待提升" */
+    stage?: string;
+}
+export type PendingSummaryRecord = ContextSummaryRecord & NeedPromoteExtra;
+export interface NeedPromoteState {
+    at?: number;
+    items: PendingSummaryRecord[];
+    /** 是否还有磁盘上的 `.summary.txt` 待提升 */
+    needFile?: boolean;
+    /**
+     * ★ 2026-12-08（CodeRabbit Major）：**磁盘文件型标记也要带 Write-Ahead 字段**。
+     *   原来 `.file` 只写 `{at}`，一旦裁剪提交失败，下回合会把从未裁剪的 `.summary.txt`
+     *   当"已裁完"直接解锁交付。现在它和 items 走同一套 stage/anchor 判定。
+     */
+    fileStage?: string;
+    fileAnchor?: number;
+}
+export type ReadNeedPromoteResult = {
+    kind: 'ok';
+    state: NeedPromoteState;
+} | {
+    kind: 'missing';
+} | {
+    kind: 'error';
+};
+export declare function hasSummaryNeedPromote(dataRoot: string, sessionKey: string, sessionId?: string): boolean;
+export declare function readSummaryNeedPromote(dataRoot: string, sessionKey: string, sessionId?: string): ReadNeedPromoteResult;
+/**
+ * 登记"待提升"：**写自己的文件，不读旧文件** —— 所以旧文件读不出来也不影响新摘要落盘。
+ * @returns 是否写成功（调用方必须看：失败时**不能**删 pending，否则正文就没了）
+ */
+export declare function markSummaryNeedPromote(dataRoot: string, sessionKey: string, sessionId?: string, inlineSummary?: ContextSummaryRecord | null, extra?: NeedPromoteExtra): boolean;
+/**
+ * 清理待提升记录。
+ * @param doneKey 不传 = **整删**（`/new` 换代）；`'file'` = 只清磁盘文件待提升标记；id = 只摘那一项。
+ */
+export declare function clearSummaryNeedPromote(dataRoot: string, sessionKey: string, sessionId?: string, doneKey?: string): void;
+export declare function clearSessionCompactArtifacts(dataRoot: string, sessionKey: string, expectSessionId?: string): void;
 export declare function setChannelBridge(b: QQChannel | undefined): void;
 /** 装载本插件时把 qqChannel 一并注入(由 dsh-qqbot setup 提供) */
 /**
@@ -171,6 +281,16 @@ export declare function syncChannelScopedTools(agentCtx: unknown, opts: {
     /** 当前配置（2026-11-26，issue #94）：用来判 qq_group_admin 的可见性 */
     config?: ImQQBotConfig;
 }): void;
+/**
+ * ⚠️⚠️ 2026-12-08 审查结论（Batch 2.8②）：**本函数目前没有任何调用点**。
+ *   `git log -S` 追到引入它的 04ae54a（1.10.27 插件市场）→ 到 HEAD 为止，每个版本都只有
+ *   这一处 `export function` 定义，**从来没有被调过**。所谓"停用扩展的剪枝不生效"，
+ *   真根因是**压根没接上**，不是下面那个 `require`（`require` 只是"接了也会炸"的第二层）。
+ *   下面这些修法（静态 import / WeakMap 分桶）都是**为将来接线准备好的正确形态**，
+ *   ≠ "剪枝已生效"。要真正接上还差一步：`ExtensionToolDef` 不带源文件绝对路径
+ *   （extension-store.ts 里 `abs` 只是局部变量，没进 def），得先把它暴露出来，
+ *   才能在注册工具处构造 `"toolName\u0000absPath"` 数组。
+ */
 export declare function applyExtDisabledRestrict(agentCtx: unknown, dataRoot: string, extToolNames: string[]): void;
 export declare function restrictContextTools(agentCtx: unknown, shouldHave: boolean, env?: {
     dataRoot?: string;

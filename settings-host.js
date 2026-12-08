@@ -11,7 +11,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { getStickerStore } from '@zaofan/dsh-qqbot/sticker-store';
-import { getScheduleStore } from '@zaofan/dsh-qqbot/schedule-store';
+import { getScheduleStore, findScheduleStoreByNs } from '@zaofan/dsh-qqbot/schedule-store';
 
 export const name = 'qqbot-settings';
 /**
@@ -477,16 +477,16 @@ function writeOwnSettings(ns, obj) {
 function mergeDeepOne(cur, patch) {
   const out = Object.assign({}, cur);
   for (const [k, v] of Object.entries(patch || {})) {
+    // ★ M15：防御原型链污染（HTTP body.patch 直接进入此处）
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
     if (v === undefined) continue;
     if (v === '__REDACTED__') continue;   // 脱敏占位符绝不写回
     // ★ issue #21：/read 回显的掩码 '********' 也是"未修改"，绝不能当真实值写回。
-    //   否则链路是：/read 打码 → 前端全量 patch 带回 → 这里写盘 → 触发 settings-changed
-    //   → 网关重建 → 拿 '********' 换 token → 100016 invalid appid or secret → 表现为掉线。
     if (v === SECRET_MASK) continue;
-    if (v && typeof v === 'object' && !Array.isArray(v) && out[k] && typeof out[k] === 'object' && !Array.isArray(out[k])) {
-      // ★ 原来是 Object.assign 浅合并，函数名叫 mergeDeepOne 却只合一层 ——
-      //   嵌套结构（如 accounts.<ns>.appSecret）里的掩码根本过滤不到。改成真递归。
-      out[k] = mergeDeepOne(out[k], v);
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      const base = (out[k] && typeof out[k] === 'object' && !Array.isArray(out[k])) ? out[k] : {};
+      // ★ M15：即使 out[k] 原先不存在，也递归过 mergeDeepOne({}, v)，剥掉嵌套 SECRET_MASK/__REDACTED__ 并过滤危险键
+      out[k] = mergeDeepOne(base, v);
     } else {
       out[k] = v;
     }
@@ -697,7 +697,11 @@ export function apply(ctx) {
     const base = viewOf(ctx.settings, ns) || {};
     const own = readOwnSettings(ns);
     // 自有存储优先：它就是用户在设置页保存的那份
-    const value = Object.assign({}, base.value || {}, own);
+    // ★ Batch 2.7⑥：浅合并会让嵌套对象**整个被替换**。
+    //   例：base 有 groupAdmin={enabled,pollJoinRequests:{…}}，own 只有 groupAdmin={enabled:false}
+    //   ⇒ Object.assign 之后 pollJoinRequests 整块消失，面板读到的是残缺配置。
+    //   mergeDeepOne 本来就是真递归（还顺带过滤密钥掩码），这里没理由不用它。
+    const value = mergeDeepOne(base.value || {}, own);
     // ── 2026-10-25 修「保存一次 appSecret 就变成旧值」──────────────────────
     //   原来把 appSecret 明文一起回给前端。value = Object.assign(base.value, own)，
     //   而 base 来自 cordis.patch.yml（**历史旧值**，2026-09-24 起就不再写它了）。
@@ -760,7 +764,8 @@ export function apply(ctx) {
       const base = viewOf(ctx.settings, ns) || {};
       // 2026-10-25：响应与 /read 一样只回掩码 —— 否则前端会把 base(patch 旧值) 当成"当前值"
       // 存进表单状态，下一次保存原样提交回来，绕一圈又把旧密码写回自有存储。
-      const respValue = Object.assign({}, base.value || {}, merged);
+      // ★ Batch 2.7⑥：同 /read —— 浅合并会把嵌套块冲掉（响应回给前端后，前端又拿它当"当前值"）
+      const respValue = mergeDeepOne(base.value || {}, merged);
       if (respValue && typeof respValue === 'object' && respValue.appSecret) respValue.appSecret = SECRET_MASK;
       writeJson(res, 200, {
         value: respValue,
@@ -812,22 +817,34 @@ export function apply(ctx) {
     return yamlScalar(b && b.cfg && b.cfg.settingsNs) === want || yamlScalar(b && b.id) === want;
   }
   /**
-   * 该实例在**自有存储**里保存过的数据根（2026-12-05 · 反重力复审 Q5）。
-   *
-   * 面板改 `cwd` / `dataRoot` 只写自有存储（`writeOwnSettings`），**不写 patch**。
-   * 所以"账号换过数据根、patch 还是老的"这种情况，只读 patch 会把设置写进旧根 ——
-   * 而且首次保存时没有"旧归属"能兜住它。这里纯只读、无副作用；没配过就返回空串回落 patch。
+   * 计算实例的有效数据根：先逐字段合并自有存储与 patch（own.dataRoot || patch.dataRoot，
+   * own.cwd || patch.cwd），再按 dataRoot 优先于 cwd/dshqqbot 推导（与 src/index.ts + dataRootOf 同口径）。
+   * 面板改 `cwd` / `dataRoot` 只写自有存储不写 patch，但若 patch 配了 dataRoot 而自有存储只写了 cwd，
+   * 合并后 dataRoot 仍有效，不能被 own.cwd/dshqqbot 误覆盖。
    */
-  function ownRootOf(b) {
+  function effectiveRootOf(b) {
     try {
-      const key = yamlScalar(b && b.cfg && b.cfg.settingsNs) || yamlScalar(b && b.id) || '';
-      if (!key) return '';
-      const o = readOwnSettings(key);
-      if (!o || typeof o !== 'object') return '';
-      const dr = String(o.dataRoot || '').trim();
+      const cfg = (b && b.cfg) || {};
+      const key = yamlScalar(cfg.settingsNs) || yamlScalar(b && b.id) || '';
+      const o = key ? readOwnSettings(key) : null;
+      const own = (o && typeof o === 'object') ? o : {};
+      const ownHas = (k) => Object.prototype.hasOwnProperty.call(own, k);
+      // ★ 2026-12-08（CodeRabbit）：**显式清空要有覆盖语义**。
+      //   原来写 `own.dataRoot || cfg.dataRoot` —— 用户在面板里把 dataRoot 清空（存成 ''）后，
+      //   空串是 falsy ⇒ 又回落到 patch 里的旧值，等于「清不掉」。
+      //   现在先看 own **有没有这个字段**：有就采信（哪怕空串），没有才回落 patch。
+      const ownDr = ownHas('dataRoot') ? String(own.dataRoot ?? '').trim() : undefined;
+      const ownCw = ownHas('cwd') ? String(own.cwd ?? '').trim() : undefined;
+      // ★★ 2026-12-08（CodeRabbit Minor）：**默认目录推导一次性做完**，不要留空让调用方再回退。
+      //   反例：patch={dataRoot:'/oldroot', cwd:'/old'}、own={dataRoot:'', cwd:''} 时，
+      //   这里返回 ''，调用方又去读**原始** cfg.cwd ⇒ 最终给出 /old/dshqqbot；
+      //   而运行时 dataRootOf() 遇到两个空串用的是 {process.cwd()}/dshqqbot —— 两边不是同一个目录，
+      //   contextless 保存会写进运行时根本不读的地方。
+      //   现在：合并后 cw 为空就退回 process.cwd()，与 dataRootOf() 完全同口径。
+      const dr = ownDr !== undefined ? ownDr : yamlScalar(cfg.dataRoot);
+      const cw = ownCw !== undefined ? ownCw : yamlScalar(cfg.cwd);
       if (dr) return dr;
-      const cw = String(o.cwd || '').trim();
-      if (cw) return join(absCwd(cw) || cw, 'dshqqbot');
+      return join(absCwd(cw) || cw || process.cwd(), 'dshqqbot');
     } catch { /* ignore */ }
     return '';
   }
@@ -883,21 +900,15 @@ export function apply(ctx) {
       // 解析会回退到第一个启用实例（多实例下就是写进别人家）。
       const scoped = want ? botsAll.filter((b) => nsMatches(b, want)) : [];
       const bots = scoped.length ? scoped : botsAll;
-      // ★ 2026-12-05（反重力复审 Q5 补漏）：**先给"自有存储里配了根"的实例一次机会**，
-      //   不能先按 patch 的 cwd / dataRoot 过滤 —— 新建账号完全可能 patch 里什么都没写、
-      //   只在面板里配了数据根（手册 §13.2 的 im-qqbot-3 就是这种）。那样它会在下面 filter
-      //   这一步就被丢掉，压根走不到 ownRootOf(b)，最后跌回 {process.cwd()}/dshqqbot。
+      // ★ 2026-12-05（反重力复审 Q5）+ 2026-12-08（CodeRabbit）：
+      //   先启用实例、后禁用/离线实例；每个实例先逐字段合并自有存储与 patch（dataRoot 优先于 cwd/dshqqbot）。
       for (const b of bots.filter((x) => x && !x.disabled)) {
-        const ownRoot = ownRootOf(b);
-        if (ownRoot) return ownRoot;
+        const root = effectiveRootOf(b);
+        if (root) return root;
       }
-      // 优先取"未禁用"的实例，其次任意一个有 cwd 的
-      const pick = bots.filter((b) => b && !b.disabled && b.cfg && (b.cfg.cwd || b.cfg.dataRoot));
-      const list = pick.length ? pick : bots.filter((b) => b && b.cfg && (b.cfg.cwd || b.cfg.dataRoot));
-      for (const b of list) {
-        const cfg = b.cfg || {};
-        if (cfg.dataRoot) return String(cfg.dataRoot);
-        if (cfg.cwd) return join(absCwd(cfg.cwd) || String(cfg.cwd), 'dshqqbot');   // 与 DEFAULT_DATA_SUBDIR 一致
+      for (const b of bots.filter((x) => x && x.disabled)) {
+        const root = effectiveRootOf(b);
+        if (root) return root;
       }
 
       // ★ 2026-10-30 修 issue #33：**实例没写 cwd/dataRoot 时也要能推出来**。
@@ -909,10 +920,18 @@ export function apply(ctx) {
       //   resolveDataRootForWorkspace() 有完整兜底，所以看起来"市场能用、群管理坏了"。
       //   这里补上同一套保守兜底：只在**确实存在启用中的实例**时返回默认根，
       //   一个实例都没有仍然返回空（面板不该替用户凭空造数据根）。
+      // ★★ 2026-12-08（CodeRabbit Minor）：这层兜底也必须用**合并后**的 cwd，
+      //   不能回头读原始 patch.cwd —— 否则 "own 显式清空 cwd" 的语义在这里被绕过一次。
+      //   （effectiveRootOf 现在保证返回非空，正常走不到这里；留着是防它抛异常。）
       const enabled = bots.filter((b) => b && !b.disabled && b.cfg);
       if (enabled.length) {
         const first = enabled[0].cfg || {};
-        const base = absCwd(first.cwd) || process.cwd();
+        const ownOfFirst = readOwnSettings(yamlScalar(first.settingsNs) || yamlScalar(enabled[0].id) || '') || {};
+        const ownCw = Object.prototype.hasOwnProperty.call(ownOfFirst, 'cwd')
+          ? String(ownOfFirst.cwd ?? '').trim()
+          : undefined;
+        const cw = ownCw !== undefined ? ownCw : yamlScalar(first.cwd);
+        const base = absCwd(cw) || cw || process.cwd();
         return join(base, 'dshqqbot');
       }
     } catch { /* 推不出来就交给 ensurePath 兜底 */ }
@@ -1264,10 +1283,31 @@ export function apply(ctx) {
   });
 
   // ── 定时任务管理(会话内 AI 用 schedule_timer 建的: once/daily, .qqbot/timers.json) ──
-  // 多账号: ?schedDir= / body.schedDir 指定账号定时目录(join(cwd,'.qqbot')); 缺省 primary。
+  // 多账号: ?schedDir= / body.schedDir 指定账号定时目录(join(cwd,'.qqbot'));
+  //   或 ?ns= / body.ns 指定实例标识（先校验存在性并归一到实际 settingsNs / 数据根，找不到则拒绝，绝不回退首实例）。
   // 本页只管 查看/开关/删除(新建在 QQ 会话里让 AI 建)。
-  function timerJobs(schedDir) {
-    const store = schedDir ? getScheduleStore(schedDir) : getScheduleStore();
+  function timerStoreOf(schedDir, ns) {
+    if (schedDir) return { store: getScheduleStore(schedDir) };
+    const nsClean = String(ns || '').trim();
+    if (nsClean) {
+      if (!isKnownNs(nsClean)) {
+        return { error: '实例 ' + nsClean + ' 不存在（可能已被删除），请刷新面板重选实例', status: 404 };
+      }
+      const nsSet = settingsNsFor(nsClean);
+      // 1) 优先命中运行中实例按 settingsNs 注册的 store（与 bootstrap.ts 完全同源）
+      if (typeof findScheduleStoreByNs === 'function') {
+        const live = findScheduleStoreByNs(nsSet);
+        if (live) return { store: live };
+      }
+      // 2) 未启动/未注册时，按该实例自身的数据根显式打开 {dataRoot}/.qqbot
+      const dataRoot = resolveContextlessDataRoot(nsClean);
+      if (dataRoot) return { store: getScheduleStore(join(dataRoot, '.qqbot')) };
+      // 3) 显式指定了实例但无法定位目录 → 拒绝请求，禁止静默回退到首个实例
+      return { error: '实例 ' + nsClean + ' 尚未配置数据目录，无法定位其定时任务存储', status: 404 };
+    }
+    return { store: getScheduleStore() };
+  }
+  function timerJobs(store) {
     const now = Date.now();
     return store.list().map((j) => ({
       id: j.id, kind: j.kind, scope: j.scope, peerId: j.peerId,
@@ -1278,11 +1318,13 @@ export function apply(ctx) {
     }));
   }
   route(ctx, ['GET', 'POST'], '/api/qqbot-settings/timers', async (req, res) => {
-    // POST = 旧版客户端统一 action: body {id, schedDir?, enabled?} —— enabled 存在=开关, 缺省=删除
+    // POST = 旧版客户端统一 action: body {id, schedDir?, ns?, enabled?} —— enabled 存在=开关, 缺省=删除
     if (req.method === 'POST') {
       const body = await readJsonBody(req);
       if (!body || typeof body.id !== 'string') return writeJson(res, 400, { error: 'id required' });
-      const store = typeof body.schedDir === 'string' && body.schedDir ? getScheduleStore(body.schedDir) : getScheduleStore();
+      const resolved = timerStoreOf(typeof body.schedDir === 'string' ? body.schedDir : '', body.ns);
+      if (resolved.error) return writeJson(res, resolved.status || 404, { error: resolved.error });
+      const store = resolved.store;
       const removing = body.enabled === undefined;
       const ok = removing ? store.remove(body.id) : store.setEnabled(body.id, body.enabled === true);
       try { store.flush(); } catch { /* ignore */ }
@@ -1290,23 +1332,29 @@ export function apply(ctx) {
       return writeJson(res, 200, { ok: true });
     }
     const u = new URL(req.url ?? '/', 'http://x');
-    writeJson(res, 200, { jobs: timerJobs(dirOf(u, 'schedDir')) });
+    const resolved = timerStoreOf(dirOf(u, 'schedDir'), u.searchParams.get('ns') || '');
+    if (resolved.error) return writeJson(res, resolved.status || 404, { error: resolved.error });
+    writeJson(res, 200, { jobs: timerJobs(resolved.store) });
   });
-  // 开关: {id, enabled, schedDir?}
+  // 开关: {id, enabled, schedDir?, ns?}
   route(ctx, 'POST', '/api/qqbot-settings/timers/toggle', async (req, res) => {
     const body = await readJsonBody(req);
     if (!body || typeof body.id !== 'string') return writeJson(res, 400, { error: 'id required' });
-    const store = typeof body.schedDir === 'string' && body.schedDir ? getScheduleStore(body.schedDir) : getScheduleStore();
+    const resolved = timerStoreOf(typeof body.schedDir === 'string' ? body.schedDir : '', body.ns);
+    if (resolved.error) return writeJson(res, resolved.status || 404, { error: resolved.error });
+    const store = resolved.store;
     const ok = store.setEnabled(body.id, body.enabled === true);
     try { store.flush(); } catch { /* ignore */ }
     if (!ok) return writeJson(res, 404, { error: '任务不存在' });
     writeJson(res, 200, { ok: true });
   });
-  // 删除: {id, schedDir?}
+  // 删除: {id, schedDir?, ns?}
   route(ctx, 'POST', '/api/qqbot-settings/timers/delete', async (req, res) => {
     const body = await readJsonBody(req);
     if (!body || typeof body.id !== 'string') return writeJson(res, 400, { error: 'id required' });
-    const store = typeof body.schedDir === 'string' && body.schedDir ? getScheduleStore(body.schedDir) : getScheduleStore();
+    const resolved = timerStoreOf(typeof body.schedDir === 'string' ? body.schedDir : '', body.ns);
+    if (resolved.error) return writeJson(res, resolved.status || 404, { error: resolved.error });
+    const store = resolved.store;
     const ok = store.remove(body.id);
     try { store.flush(); } catch { /* ignore */ }
     if (!ok) return writeJson(res, 404, { error: '任务不存在' });
@@ -2867,7 +2915,14 @@ export function apply(ctx) {
     try { return JSON.parse(readFileSync(join(cwd, '.qqbot', 'groups.json'), 'utf8') || '{}'); } catch { return {}; }
   }
   function writeGroupsJson(cwd, g) {
-    try { mkdirSync(join(cwd, '.qqbot'), { recursive: true }); writeFileSync(join(cwd, '.qqbot', 'groups.json'), JSON.stringify(g, null, 1), 'utf8'); } catch { /* ignore */ }
+    try {
+      const dir = join(cwd, '.qqbot');
+      mkdirSync(dir, { recursive: true });
+      const dest = join(dir, 'groups.json');
+      const tmp = `${dest}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+      writeFileSync(tmp, JSON.stringify(g, null, 1), 'utf8');
+      renameSync(tmp, dest);
+    } catch { /* ignore */ }
   }
   // 🗂 目标分组(2026-09-12 从浏览器 localStorage 搬到 host): 主人与 AI **共用同一份分组** ——
   //    dock「📇 群组管理 → 🗂 分组」编辑它, agent 侧 broadcast_send 直接按分组名群发。
@@ -2891,7 +2946,7 @@ export function apply(ctx) {
       const root = join(cwd, 'botplay-events.json');
       if (existsSync(root)) return JSON.parse(readFileSync(root, 'utf8') || '{}');
       const legacy = join(cwd, '.qqbot', 'botplay-events.json');
-      if (existsSync(legacy)) { try { renameSync(legacy, root); } catch { /* 迁移失败继续读旧 */ } return JSON.parse(readFileSync(legacy, 'utf8') || '{}'); }
+      if (existsSync(legacy)) { try { renameSync(legacy, root); } catch { /* 迁移失败继续读旧 */ } return JSON.parse(readFileSync(existsSync(root) ? root : legacy, 'utf8') || '{}'); }   // Batch 2.5：rename 成功后 legacy 已不存在，必须读 root
       return {};
     } catch { return {}; }
   }
@@ -3110,33 +3165,117 @@ export function apply(ctx) {
       // 逐个校验有效性 + 用官方群名补全显示名(注册表里的群也顺手回写官方名)
       const gc = await groupClientOf(NSQ(u));
       const out = [];
-      const aliveReg = {};
       if (gc) {
-        for (const g of [...map.values()].sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0))) {
-          // 死群退避（2026-09-14 补）：已判「群不存在」的 gid 24h 内不再重复校验 ——
-          //   原来这里每次都全量校验，面板每刷一次就为每个死群写一条 group.dead（实测 9 天 4.2 万行）。
-          //   命中缓存直接跳过（**也不写审计**），过 24h 再探一次（万一群复活/又被拉回去）。
-          const deadAt = DEAD_GROUP_CACHE.get(g.gid);
-          if (deadAt && Date.now() - deadAt < 24 * 3600_000) continue;
-          try {
-            const info = await gc.client.getGroupInfo(g.gid);
-            if (info.ok && info.data) {
-              const official = info.data.group_name || '';
-              if (official) g.name = official;
-              out.push(g);
-              aliveReg[g.gid] = { name: official || (reg[g.gid] && reg[g.gid].name) || '', lastAt: (reg[g.gid] && reg[g.gid].lastAt) || Date.now() };
-            } else {
-              // 11255 等 = 群已注销/不存在 → 不返回给 UI(避免选中后调用报错), 仅保留审计
-              DEAD_GROUP_CACHE.set(g.gid, Date.now());
-              audit(bot.cwd, { ev: 'group.dead', ns: bot.id, gid: g.gid, code: info.err && info.err.code, human: info.err && info.err.human });
+        // ★ 2026-12-08（CodeRabbit Major · 第二轮）：**只有"明确群不存在"才允许判死**。
+        //   原来 `else` 分支把 `!info.ok` 一律当"群已注销"：但 `src/api/group-admin.ts` 的
+        //   `call()` 对 HTTP 503 / 频控 / 接口异常也是返回 `{ ok:false, err:{code:'503'} }`（**不进 catch**）
+        //   ⇒ 它们的码也被算进 checkedCount，注册表只有群 A 时会被空对象覆盖，A 还进了 24h 死群缓存。
+        //   现在：只有这些码才算"确认没了"（其余一律保守保留，不进死群缓存）。
+        //   11255 = 群不存在或已注销（见 api/group-admin.ts getGroupInfo 注释）。
+        const GROUP_GONE_CODES = new Set(['11255']);
+        const deadKey = (gid) => `${bot.id || 'default'}:${gid}`;
+        // ★ M14：死群缓存按 `${bot.id}:${gid}` 隔离；若群已被重新加回（reg 中 lastAt > deadAt），立即放行重探而不误删
+        const aliveList = [...map.values()]
+          .sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0))
+          .filter((g) => {
+            const deadAt = DEAD_GROUP_CACHE.get(deadKey(g.gid));
+            if (!deadAt || Date.now() - deadAt >= 24 * 3600_000) return true;
+            const regLast = reg[g.gid] && typeof reg[g.gid].lastAt === 'number' ? reg[g.gid].lastAt : 0;
+            if (regLast > deadAt) {
+              DEAD_GROUP_CACHE.delete(deadKey(g.gid));
+              return true;
             }
-          } catch (e2) {
-            audit(bot.cwd, { ev: 'group.check-error', ns: bot.id, gid: g.gid, error: String((e2 && e2.message) || e2) });
-            out.push(g); // 网络类错误不判死, 保守保留
-          }
+            return false;
+          });
+        const CONC = 5;
+        const keep = new Array(aliveList.length).fill(false);
+        const regEntry = new Array(aliveList.length).fill(null);
+        const confirmedGone = new Set();
+        let checkedCount = 0;
+        for (let i = 0; i < aliveList.length; i += CONC) {
+          await Promise.all(aliveList.slice(i, i + CONC).map(async (g, k) => {
+            const idx = i + k;
+            const keepEntry = () => {
+              keep[idx] = true;
+              // ★ 2026-12-08（CodeRabbit Minor）：**瞬时失败（503/网络）只用于本次响应，不进回写表**。
+              //   原来这里也写 regEntry ⇒ 它会被当成"本轮结论"参与合并；
+              //   两个请求并发时（一个先收到 A=11255 并把 A 删了，另一个后来只收到 A=503）
+              //   后者的旧快照就会把 A **复活**。
+              //   现在回写以磁盘最新快照为底，这类项：磁盘还在就自然保留，被别的请求删了就不复活。
+            };
+            try {
+              const info = await gc.client.getGroupInfo(g.gid);
+              if (info.ok && info.data) {
+                const official = info.data.group_name || '';
+                if (official) g.name = official;
+                keep[idx] = true;
+                checkedCount += 1;
+                regEntry[idx] = { name: official || (reg[g.gid] && reg[g.gid].name) || '', lastAt: (reg[g.gid] && reg[g.gid].lastAt) || Date.now() };
+              } else {
+                const code = String((info.err && info.err.code) || '');
+                if (GROUP_GONE_CODES.has(code)) {
+                  DEAD_GROUP_CACHE.set(deadKey(g.gid), Date.now());
+                  confirmedGone.add(g.gid);
+                  checkedCount += 1;
+                  audit(bot.cwd, { ev: 'group.dead', ns: bot.id, gid: g.gid, code: info.err && info.err.code, human: info.err && info.err.human });
+                } else {
+                  audit(bot.cwd, { ev: 'group.check-error', ns: bot.id, gid: g.gid, code, human: info.err && info.err.human });
+                  keepEntry();
+                }
+              }
+            } catch (e2) {
+              audit(bot.cwd, { ev: 'group.check-error', ns: bot.id, gid: g.gid, error: String((e2 && e2.message) || e2) });
+              keepEntry();
+            }
+          }));
         }
-        // 回写有效群注册表(自动剔除已注销群)
-        if (Object.keys(aliveReg).length >= 0) writeGroupsJson(bot.cwd, aliveReg);
+        // ★ 2026-12-08（CodeRabbit Minor）：这里只装**本轮明确校验成功**的群（keepEntry 现在不写 regEntry）
+        const verifiedAliveReg = {};
+        for (let i = 0; i < aliveList.length; i++) {
+          if (keep[i]) out.push(aliveList[i]);
+          if (regEntry[i]) verifiedAliveReg[aliveList[i].gid] = regEntry[i];
+        }
+        out.sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0));
+        // ★ M14：仅在拿到明确结论（checkedCount > 0）时回写，绝不在瞬断读空（map.size === 0）时写空表；
+        //   且写前重读磁盘，保留本轮网络等待期间新注册进来的群，只剔除本轮确认为 11255 的死群。
+        // ★ 2026-12-08（CodeRabbit Minor）：改成「最新磁盘快照为底 + 只用明确成功项覆盖」——
+        //   两段判断合成一段，且瞬时失败项不再从旧快照复活已确认删除的群。
+        if (checkedCount > 0) {
+          const latestReg = readGroupsJson(bot.cwd);
+          const mergedReg = {};
+          // 1) 以最新磁盘快照为底，剔除本轮确认的死群 + **仍在本 bot 死群缓存里的群**。
+          //    ★ 2026-12-08：后者是"前次写盘失败 / 并发写回"残留在 groups.json 里的死群 ——
+          //    它会被死群退避跳过（本轮根本不校验），只剔 confirmedGone 的话要等缓存过期才清。
+          for (const [gid, entry] of Object.entries(latestReg)) {
+            if (!gid || confirmedGone.has(gid)) continue;
+            const deadAt = DEAD_GROUP_CACHE.get(deadKey(gid));
+            // ★ 2026-12-08（CodeRabbit Minor）：和请求开头的 `regLast > deadAt` 放行规则对齐 ——
+            //   等待期间 /group/bind 重写过 lastAt 的群，即使还在死群缓存窗口里也要保留，
+            //   否则会把刚绑定成功的登记删掉（用户只能重新绑）。
+            const latestAt = Number(entry && entry.lastAt) || 0;
+            if (deadAt && Date.now() - deadAt < 24 * 3600_000 && latestAt <= deadAt) continue;
+            mergedReg[gid] = entry;
+          }
+          // 2) 只用本轮「明确校验成功」的群覆盖
+          //    瞬时失败（503 等）：磁盘还在 → 第 1 步已保留；已被别的请求删掉 → 这里也不会复活
+          // ★★ 2026-12-08（CodeRabbit 两条）：
+          //   ① 请求开始时就在旧表、提交时最新磁盘表已没有 ⇒ 期间被别的请求确认删除了，**不复活**；
+          //   ② 磁盘上已有更新的记录（比如等待期间 /group/bind 重写了 lastAt）⇒ 取更大的 lastAt，
+          //      否则用旧值覆盖会让下一轮 `lastAt > deadAt` 判断失败，刚重新登记的群会被死群缓存继续挡 24h。
+          for (const [gid, entry] of Object.entries(verifiedAliveReg)) {
+            const existedAtStart = Object.prototype.hasOwnProperty.call(reg, gid);
+            const latestEntry = latestReg[gid];
+            if (existedAtStart && !latestEntry) continue;
+            if (latestEntry && typeof latestEntry === 'object') {
+              const latestAt = Number(latestEntry.lastAt) || 0;
+              const entryAt = Number(entry && entry.lastAt) || 0;
+              mergedReg[gid] = { ...latestEntry, ...entry, lastAt: Math.max(latestAt, entryAt) };
+            } else {
+              mergedReg[gid] = entry;
+            }
+          }
+          writeGroupsJson(bot.cwd, mergedReg);
+        }
       } else {
         out.push(...map.values());
       }
@@ -3290,6 +3429,11 @@ export function apply(ctx) {
         if (!ok) return writeJson(res, 500, { ok: false, error: `${rel} 下载失败: ${lastErr}`, done, modelDir: dir });
         done.push(rel + ': OK');
       }
+      // ★ M7：下载完成后立刻重置进程内嵌入器与 30s 资产缓存，避免卡死在旧 failedAt / lexical / assetsCache
+      try {
+        const em = await import('./dist/features/local-embed.js');
+        if (typeof em.resetAllEmbedders === 'function') em.resetAllEmbedders();
+      } catch { /* ignore */ }
       writeJson(res, 200, { ok: true, done, modelDir: dir });
     } catch (e) { writeJson(res, 500, { ok: false, error: String((e && e.message) || e) }); }
   });
@@ -4127,7 +4271,8 @@ export function apply(ctx) {
       try {
         const base = viewOf(ctx.settings, bot.ns) || {};
         const own = readOwnSettings(bot.ns);
-        value = Object.assign({}, base.value || {}, own);
+        // ★ Batch 2.7⑥：同 /read
+        value = mergeDeepOne(base.value || {}, own);
       } catch { value = {}; }
       const appId = String(value.appId || (bot.cfg && bot.cfg.appId) || '').trim();
       const hasSecret = !!String(value.appSecret || (bot.cfg && bot.cfg.appSecret) || '').trim();
@@ -4263,12 +4408,15 @@ export function apply(ctx) {
       const bot = nsBot(NSQ(u));
       if (!bot) return writeJson(res, 400, { error: '找不到该账号实例' });
       const bm = await broadcastMod();
-      // 推进一步: 找第一个 queued/sending 的任务推进(串行限频)
-      const gc = await groupClientOf(NSQ(u));
-      if (gc) {
-        const tasks = bm.listTasks(bot.cwd);
-        const active = tasks.find((t) => t.state === 'queued' || t.state === 'sending');
-        if (active) await bm.advanceTask(bot.cwd, active.task_id, gc.client);
+      // ★ M16：尊重 ?noadvance=1 —— 仅查看任务列表时不触发实际发送
+      if (u.searchParams.get('noadvance') !== '1') {
+        // 推进一步: 找第一个 queued/sending 的任务推进(串行限频)
+        const gc = await groupClientOf(NSQ(u));
+        if (gc) {
+          const tasks = bm.listTasks(bot.cwd);
+          const active = tasks.find((t) => t.state === 'queued' || t.state === 'sending');
+          if (active) await bm.advanceTask(bot.cwd, active.task_id, gc.client);
+        }
       }
       const after = bm.listTasks(bot.cwd);
       writeJson(res, 200, { ok: true, tasks: after });
@@ -5836,16 +5984,115 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
     let q = null;
     try { q = new URL(req.url ?? '/', 'http://x').searchParams; } catch { q = null; }
     const cwd = String(q?.get('cwd') || '').trim();
+    const explicitRoot = String(q?.get('dataRoot') || '').trim();
     const extId = String(q?.get('id') || '').trim();
     const fileName = String(q?.get('f') || '').trim();
     try {
-      const { dataRoot } = resolveDataRootForWorkspace(cwd);
+      const dataRoot = explicitRoot || (resolveDataRootForWorkspace(cwd) || {}).dataRoot;
       if (!dataRoot) return writeJson(res, 200, { ok: false, reason: '推不出 dataRoot' });
       const mod = await import('./dist/features/ext-ui.js');
       const r = mod.readExtUiFile(dataRoot, PROFILE_ROOT, extId, fileName, String(q?.get("slot") || "").trim());
       return writeJson(res, 200, r.ok ? { ok: true, text: r.text } : { ok: false, reason: r.reason });
     } catch (e) {
       return writeJson(res, 200, { ok: false, reason: e instanceof Error ? e.message : String(e) });
+    }
+  });
+
+  // ══ 扩展示例自动更新名单 & 手动覆盖铺设（2026-12-08）═══════════════════════
+  //   GET  …/example-sync?ns=…       → 扫描当前插件包 examples/ 与目标机器人扩展目录对比 + 返回已勾选名单
+  //   POST …/example-sync/save       → { ns, items: string[] } 保存该机器人的自动更新名单（默认全不开）
+  //   POST …/example-sync/apply      → { ns, items: string[], save?: boolean } 立即将所选示例覆盖铺到该机器人扩展目录
+  function resolveExampleSyncRoot(ns) {
+    const nsClean = String(ns || '').trim();
+    if (nsClean && !isKnownNs(nsClean)) {
+      return { error: '实例 ' + nsClean + ' 不存在（可能已被删除），请刷新面板重选实例', status: 404 };
+    }
+    const dataRoot = resolveContextlessDataRoot(nsClean);
+    if (!dataRoot) {
+      return {
+        error: nsClean ? ('实例 ' + nsClean + ' 尚未配置数据目录，无法定位扩展目录') : '当前没有可用的机器人数据目录',
+        status: 400,
+      };
+    }
+    return { dataRoot };
+  }
+  function readPkgVersion() {
+    try {
+      const p = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
+      return String(p?.version || '');
+    } catch { return ''; }
+  }
+  function publicExampleItems(items) {
+    return (items || []).map((x) => ({
+      id: x.id,
+      category: x.category,
+      relPath: x.relPath,
+      summary: x.summary,
+      status: x.status,
+      ...(x.packed ? { packed: true } : {}),
+    }));
+  }
+  route(ctx, 'GET', '/api/qqbot-settings/example-sync', async (req, res) => {
+    let ns = '';
+    try { ns = String(new URL(req.url ?? '/', 'http://x').searchParams.get('ns') || '').trim(); } catch { ns = ''; }
+    const resolved = resolveExampleSyncRoot(ns);
+    if (resolved.error) return writeJson(res, resolved.status || 400, { ok: false, error: resolved.error });
+    try {
+      const mod = await import('./dist/features/extension-store.js');
+      const cat = mod.listExampleCatalog(resolved.dataRoot);
+      const selected = mod.readExampleAutoUpdateList(resolved.dataRoot);
+      return writeJson(res, 200, {
+        ok: true,
+        pkgVersion: readPkgVersion(),
+        dataRoot: resolved.dataRoot,
+        extDir: join(resolved.dataRoot, '.qqbot-extensions'),
+        categories: cat.categories,
+        items: publicExampleItems(cat.items),
+        selected,
+      });
+    } catch (e) {
+      return writeJson(res, 500, { ok: false, error: e instanceof Error ? e.message : String(e) });
+    }
+  });
+  route(ctx, 'POST', '/api/qqbot-settings/example-sync/save', async (req, res) => {
+    const body = await readJsonBody(req);
+    if (!body || !Array.isArray(body.items)) return writeJson(res, 400, { ok: false, error: 'items 数组必填' });
+    const resolved = resolveExampleSyncRoot(body.ns);
+    if (resolved.error) return writeJson(res, resolved.status || 400, { ok: false, error: resolved.error });
+    try {
+      const mod = await import('./dist/features/extension-store.js');
+      const selected = mod.writeExampleAutoUpdateList(resolved.dataRoot, body.items);
+      return writeJson(res, 200, { ok: true, dataRoot: resolved.dataRoot, selected });
+    } catch (e) {
+      return writeJson(res, 500, { ok: false, error: e instanceof Error ? e.message : String(e) });
+    }
+  });
+  route(ctx, 'POST', '/api/qqbot-settings/example-sync/apply', async (req, res) => {
+    const body = await readJsonBody(req);
+    if (!body || !Array.isArray(body.items)) return writeJson(res, 400, { ok: false, error: 'items 数组必填' });
+    const resolved = resolveExampleSyncRoot(body.ns);
+    if (resolved.error) return writeJson(res, resolved.status || 400, { ok: false, error: resolved.error });
+    try {
+      const mod = await import('./dist/features/extension-store.js');
+      let selected = mod.readExampleAutoUpdateList(resolved.dataRoot);
+      if (body.save === true) selected = mod.writeExampleAutoUpdateList(resolved.dataRoot, body.items);
+      const r = mod.applyExampleOverrides(resolved.dataRoot, body.items);
+      const cat = mod.listExampleCatalog(resolved.dataRoot);
+      return writeJson(res, 200, {
+        ok: true,
+        pkgVersion: readPkgVersion(),
+        dataRoot: resolved.dataRoot,
+        extDir: join(resolved.dataRoot, '.qqbot-extensions'),
+        updated: r.updated,
+        unchanged: r.unchanged,
+        skipped: r.skipped,
+        errors: r.errors,
+        categories: cat.categories,
+        items: publicExampleItems(cat.items),
+        selected,
+      });
+    } catch (e) {
+      return writeJson(res, 500, { ok: false, error: e instanceof Error ? e.message : String(e) });
     }
   });
 
@@ -5859,13 +6106,13 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
   function extCfgSafeId(extId) {
     return String(extId || '').trim().replace(/[^a-zA-Z0-9_\-]/g, '');
   }
-  function extCfgPathOf(scope, cwd, extId) {
+  function extCfgPathOf(scope, cwd, extId, explicitRoot) {
     const safe = extCfgSafeId(extId);
     if (!safe) return '';
     if (scope === 'profile') {
       return join(PROFILE_ROOT, '.qqbot-extensions', '.state', 'ext-config', safe + '.json');
     }
-    const { dataRoot } = resolveDataRootForWorkspace(cwd);
+    const dataRoot = String(explicitRoot || '').trim() || (resolveDataRootForWorkspace(cwd) || {}).dataRoot;
     if (!dataRoot) return '';
     return join(dataRoot, '.qqbot-extensions', '.state', 'ext-config', safe + '.json');
   }
@@ -5876,8 +6123,9 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
     const id = String(q?.get('id') || '').trim();
     const scope = String(q?.get('scope') || 'data').trim() === 'profile' ? 'profile' : 'data';
     const cwd = String(q?.get('cwd') || '').trim();
+    const explicitRoot = String(q?.get('dataRoot') || '').trim();
     try {
-      const p = extCfgPathOf(scope, cwd, id);
+      const p = extCfgPathOf(scope, cwd, id, explicitRoot);
       if (!p) return writeJson(res, 200, { ok: false, reason: '推不出路径（id 非法或缺 dataRoot）' });
       let config = {};
       try { if (existsSync(p)) config = JSON.parse(readFileSync(p, 'utf8')) || {}; } catch { config = {}; }
@@ -5893,9 +6141,10 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
     const id = String(body.id || '').trim();
     const scope = String(body.scope || 'data').trim() === 'profile' ? 'profile' : 'data';
     const cwd = String(body.cwd || '').trim();
+    const explicitRoot = String(body.dataRoot || '').trim();
     const patch = body.patch && typeof body.patch === 'object' ? body.patch : {};
     try {
-      const p = extCfgPathOf(scope, cwd, id);
+      const p = extCfgPathOf(scope, cwd, id, explicitRoot);
       if (!p) return writeJson(res, 200, { ok: false, reason: '推不出路径（id 非法或缺 dataRoot）' });
       let cur = {};
       try { if (existsSync(p)) cur = JSON.parse(readFileSync(p, 'utf8')) || {}; } catch { cur = {}; }
@@ -5937,7 +6186,8 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
 
       if (what === 'context') {
         const view = viewOf(ctx.settings, ns) || {};
-        const v = view.value || {};
+        const own = readOwnSettings(ns);
+        const v = own ? mergeDeepOne(view.value || {}, own) : (view.value || {});
         // ★ 2026-10-27 修（主人实测数据错）：
         //   · ns 传空时原来直接用模块级 NS 默认值（im-qqbot），读到的是**别的实例**的配置，
         //     于是 appId 显示出 "1111" 这种假值。现在把 ns 原样回显，前端能对照发现没传对。

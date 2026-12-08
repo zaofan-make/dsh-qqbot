@@ -174,10 +174,27 @@ opts) {
                 return false;
         }
         else if (keep <= 0) {
-            if (nodes.length <= firstIdx + 1) {
+            // ★ 2026-12-08（CodeRabbit Minor）：原来判 `nodes.length <= firstIdx + 1` —— 那样
+            //   「受保护首节点 + **正好一条**普通历史消息」这个最小场景（length=2, firstIdx=1）
+            //   会直接 return false：那条消息永远清不掉，`keep: 0` 等于没生效，
+            //   而这次压缩对应的摘要也就一直等不到可交付的时机。
+            //   正确门槛是"首节点之后还有东西"：length > firstIdx 即可。
+            if (nodes.length <= firstIdx) {
                 log?.debug?.('[contextless] 跳过: 节点数不足(' + nodes.length + ')');
                 traceContextless('跳过: 节点数不足 ' + nodes.length);
                 return false;
+            }
+            // ★ M2：若首节点之后仅剩一个先前的 compact-checkpoint，不再把它自己重复压成「已省略 1 条」
+            if (nodes.length === firstIdx + 1) {
+                const onlySeq = nodes[firstIdx];
+                if (onlySeq !== undefined) {
+                    const onlyEv = sess.eventAt(onlySeq);
+                    if (onlyEv?.data?.source?.kind === 'compact-checkpoint') {
+                        log?.debug?.('[contextless] 跳过: 仅剩已有 compact-checkpoint，不再自压');
+                        traceContextless('跳过: 仅剩 compact-checkpoint');
+                        return false;
+                    }
+                }
             }
             keepIdxInNodes = nodes.length; // 全清（只留替身）
         }
@@ -283,6 +300,12 @@ opts) {
         }
         if (!Number.isFinite(shadowedTokenCount) || shadowedTokenCount < 0)
             shadowedTokenCount = 0;
+        // ★ 2026-12-08（Write-Ahead）：**先让调用方落恢复状态，再动 surface**。
+        //   这里还没写任何 compaction 事件，直接 return false 等于什么都没发生。
+        if (opts?.beforeCommit && opts.beforeCommit({ anchor: start, end, shadowedSeqs: [...shadowedSeqs] }) === false) {
+            traceContextless('中止: beforeCommit 拒绝（恢复状态没能落盘）');
+            return false;
+        }
         compactionId = newId();
         // ⑥ ① 开括号（standalone：turn 为 null —— 本函数只在回合空闲后运行）
         const startEvent = sess.append('compaction/start', {

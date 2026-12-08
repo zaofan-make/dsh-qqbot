@@ -88,4 +88,101 @@ describe('QQBot settings host routes', () => {
     expect(res.body).toHaveProperty('hostHeader');
     expect(res.body).toHaveProperty('hostTrusted');
   });
+
+  it('rejects unknown explicit ns on timer routes instead of falling back to primary store', async () => {
+    expect(await request('GET', '/api/qqbot-settings/timers?ns=ghost-instance')).toMatchObject({ status: 404 });
+    expect(await request('POST', '/api/qqbot-settings/timers/delete', { id: 'j1', ns: 'ghost-instance' })).toMatchObject({ status: 404 });
+    expect(await request('POST', '/api/qqbot-settings/timers/toggle', { id: 'j1', enabled: false, ns: 'ghost-instance' })).toMatchObject({ status: 404 });
+  });
+
+  it('uses own-settings dataRoot for disabled explicit instance instead of stale patch dataRoot', async () => {
+    const profile = join(root, 'profiles', 'web');
+    const oldRoot = join(root, 'old-b');
+    const newRoot = join(root, 'new-b');
+    mkdirSync(join(oldRoot, '.qqbot'), { recursive: true });
+    mkdirSync(join(newRoot, '.qqbot'), { recursive: true });
+    writeFileSync(join(oldRoot, '.qqbot', 'timers.json'), JSON.stringify({
+      jobs: [{ id: 'old-job', kind: 'daily', scope: 'private', peerId: 'u1', atTime: '09:00', prompt: 'old', createdAt: 1, enabled: true }],
+    }));
+    writeFileSync(join(newRoot, '.qqbot', 'timers.json'), JSON.stringify({
+      jobs: [{ id: 'new-job', kind: 'daily', scope: 'private', peerId: 'u1', atTime: '10:00', prompt: 'new', createdAt: 1, enabled: true }],
+    }));
+    writeFileSync(join(profile, 'cordis.patch.yml'), [
+      '- insert:',
+      "    - id: 'im-qqbot-2'",
+      "      name: '@zaofan/dsh-qqbot'",
+      '      disabled: true',
+      '      config:',
+      "        settingsNs: 'reminders-b'",
+      `        dataRoot: '${oldRoot.replace(/'/g, "''")}'`,
+      '',
+    ].join('\n'));
+    // Case 1: own settings only sets cwd (no dataRoot) while patch still sets dataRoot -> patch dataRoot wins
+    expect(await request('POST', '/api/qqbot-settings/update', {
+      ns: 'reminders-b',
+      patch: { cwd: join(root, 'work-b') },
+    })).toMatchObject({ status: 200 });
+    const resKeepPatchDataRoot = await request('GET', '/api/qqbot-settings/timers?ns=im-qqbot-2');
+    expect(resKeepPatchDataRoot.status).toBe(200);
+    expect(resKeepPatchDataRoot.body.jobs.map((j: { id: string }) => j.id)).toEqual(['old-job']);
+
+    // Case 2: own settings explicitly overrides dataRoot to newRoot -> own dataRoot wins
+    expect(await request('POST', '/api/qqbot-settings/update', {
+      ns: 'reminders-b',
+      patch: { dataRoot: newRoot },
+    })).toMatchObject({ status: 200 });
+
+    const res = await request('GET', '/api/qqbot-settings/timers?ns=im-qqbot-2');
+    expect(res.status).toBe(200);
+    expect(res.body.jobs.map((j: { id: string }) => j.id)).toEqual(['new-job']);
+
+    // Restore empty patch for any subsequent tests
+    writeFileSync(join(profile, 'cordis.patch.yml'), '[]\n');
+  });
+
+  it('serves example-sync list/save/apply for a target bot and rejects unknown ns', async () => {
+    const profile = join(root, 'profiles', 'web');
+    const botRoot = join(root, 'bot-ex');
+    mkdirSync(join(botRoot, '.qqbot-extensions', 'tools'), { recursive: true });
+    writeFileSync(join(botRoot, '.qqbot-extensions', 'tools', 'vote.mjs'), '// stale-vote', 'utf8');
+    writeFileSync(join(profile, 'cordis.patch.yml'), [
+      '- insert:',
+      "    - id: 'im-qqbot-ex'",
+      "      name: '@zaofan/dsh-qqbot'",
+      '      config:',
+      "        settingsNs: 'im-qqbot-ex'",
+      `        dataRoot: '${botRoot.replace(/'/g, "''")}'`,
+      '',
+    ].join('\n'));
+
+    // Unknown ns rejected with 404
+    expect(await request('GET', '/api/qqbot-settings/example-sync?ns=unknown-bot')).toMatchObject({ status: 404 });
+    expect(await request('POST', '/api/qqbot-settings/example-sync/apply', { ns: 'unknown-bot', items: ['tools/vote.mjs'] })).toMatchObject({ status: 404 });
+
+    // GET detects outdated vote.mjs and default empty selection
+    const g0 = await request('GET', '/api/qqbot-settings/example-sync?ns=im-qqbot-ex');
+    expect(g0.status).toBe(200);
+    expect(g0.body.ok).toBe(true);
+    expect(g0.body.selected).toEqual([]);
+    expect(g0.body.items.find((x: { id: string }) => x.id === 'tools/vote.mjs')?.status).toBe('outdated');
+
+    // POST save stores opt-in auto-update list
+    const s1 = await request('POST', '/api/qqbot-settings/example-sync/save', {
+      ns: 'im-qqbot-ex',
+      items: ['tools/vote.mjs'],
+    });
+    expect(s1.status).toBe(200);
+    expect(s1.body.selected).toEqual(['tools/vote.mjs']);
+
+    // POST apply overwrites vote.mjs and reports synced
+    const a1 = await request('POST', '/api/qqbot-settings/example-sync/apply', {
+      ns: 'im-qqbot-ex',
+      items: ['tools/vote.mjs'],
+    });
+    expect(a1.status).toBe(200);
+    expect(a1.body.updated).toEqual(['tools/vote.mjs']);
+    expect(a1.body.items.find((x: { id: string }) => x.id === 'tools/vote.mjs')?.status).toBe('synced');
+
+    writeFileSync(join(profile, 'cordis.patch.yml'), '[]\n');
+  });
 });

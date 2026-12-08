@@ -267,6 +267,14 @@ export function configureScheduleStore(dataDir, logger, ns) {
         _primaryByNs.set(ns, key);
     return s;
 }
+/** 仅按已注册 ns 精确查找定时器存储，不回退到全局 primary（供多实例面板路由防串号） */
+export function findScheduleStoreByNs(ns) {
+    const k = String(ns || '').trim();
+    if (!k)
+        return undefined;
+    const p = _primaryByNs.get(k);
+    return p ? _stores.get(p) : undefined;
+}
 /** 获取实例。带 dataDir → 按目录取(不在则容错新建); 带 ns → 按该实例 primary; 无参 → 全局 primary。 */
 export function getScheduleStore(dataDir, logger, ns) {
     if (dataDir) {
@@ -286,6 +294,10 @@ export function getScheduleStore(dataDir, logger, ns) {
                 return s;
         }
     }
+    // ★ Batch 2.8③ / M10②（2026-12-08）：
+    //   `src/` 内调用点（channel-tools.ts、bootstrap.ts）显式传 dataDir；
+    //   `settings-host.js` 的 4 条定时任务路由已补齐透传 `ns`（不再无参落进 `_primaryDir`）。
+    //   `_primaryDir` 只在首次 configureScheduleStore 时赋值，仅适合单实例兜底；新增调用一律传 dataDir 或 ns。
     if (_primaryDir) {
         const s = _stores.get(_primaryDir);
         if (s)

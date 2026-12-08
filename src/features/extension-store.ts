@@ -18,10 +18,11 @@
  * 群聊前置解析 cmdMap + SDK slash 都覆盖 → /命令 重启后即用(宿主有 /bot-restart 一键重启)。
  * 热刷(不重启)留给 P4.2 dock 管理 UI。
  */
-import { readdirSync, statSync, existsSync, mkdirSync, copyFileSync, readFileSync, unlinkSync } from 'node:fs';
+import { readdirSync, statSync, existsSync, mkdirSync, copyFileSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { absCwdOf } from '../util/abs-path.js';
 import { scanExtFiles } from './ext-packs.js';
-import { join, extname } from 'node:path';
+import { join, dirname, extname, basename } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import type { SlashCommand } from '@tencent-connect/qqbot-nodejs';
 import type { Logger } from '../types.js';
@@ -45,6 +46,8 @@ export const EXT_HOOKS_SUBDIR = join('.qqbot-extensions', 'hooks');
  * 引擎在 features/ext-inbound.ts(本文件只提供目录常量, 免得两边各写一份字符串写歪)。
  */
 export const EXT_INBOUND_SUBDIR = join('.qqbot-extensions', 'inbound');
+/** 出站中间件目录名(相对数据根) */
+export const EXT_OUTBOUND_SUBDIR = join('.qqbot-extensions', 'outbound');
 
 /** 扩展文件允许的扩展名 */
 const ALLOWED_EXT = new Set(['.js', '.mjs', '.cjs']);
@@ -476,14 +479,264 @@ export function seedExampleTools(dataRoot: string, logger: Logger): number {
         if (skipIfPacked && skipIfPacked.size) {
           n += pruneUnmodifiedSeeds(srcDir, dstDir, skipIfPacked);
         }
-        n += copyExampleTree(srcDir, dstDir, allow, skipIfPacked);
+      n += copyExampleTree(srcDir, dstDir, allow, skipIfPacked);
       } catch { /* 单套失败继续下一套 */ }
+    }
+    // ★ 2026-12-08：按本机器人显式勾选的「自动更新名单」（默认空数组 = 全不开）执行覆盖铺设。
+    //   只有用户在设置页「工具与界面」里主动勾上的扩展示例，才会在启动/更新时覆盖本地同名文件；
+    //   其余未勾选文件依旧严格遵守「只补不覆盖」纪律。
+    const autoList = readExampleAutoUpdateList(dataRoot);
+    if (autoList.length > 0) {
+      const ov = applyExampleOverrides(dataRoot, autoList, logger);
+      if (ov.updated.length > 0) {
+        n += ov.updated.length;
+        logger.info?.(`[ext-tools] 已按自动更新名单覆盖更新 ${ov.updated.length} 个扩展示例: ${ov.updated.join(', ')}`);
+      }
+      if (ov.errors.length > 0) {
+        logger.warn?.(`[ext-tools] 自动更新部分示例失败: ${ov.errors.map((e) => `${e.id}(${e.error})`).join('; ')}`);
+      }
     }
     if (n > 0) logger.info?.(`[ext-tools] 已自动铺 ${n} 个扩展示例（tools + botplay + hooks + inbound）`);
   } catch (err) {
     logger.debug?.('[ext-tools] 示例铺设跳过: ' + (err instanceof Error ? err.message : String(err)));
   }
   return n;
+}
+
+// ══════════════════════════════════════════════════════════════════════════
+// 扩展示例清单检测 & 可选覆盖更新（2026-12-08）
+// ══════════════════════════════════════════════════════════════════════════
+
+export interface ExampleCategoryDef {
+  key: 'tools' | 'commands' | 'hooks' | 'inbound' | 'outbound' | 'botplay';
+  label: string;
+  desc: string;
+  srcRel: string;
+  dstSubdir: string;
+}
+
+export interface ExampleCatalogItem {
+  /** 规范 ID，如 `tools/session_create.mjs`、`tools/lib/session_watch_lib.mjs` */
+  id: string;
+  category: ExampleCategoryDef['key'];
+  /** 分类内相对路径（POSIX 斜杠），如 `session_create.mjs` 或 `lib/session_watch_lib.mjs` */
+  relPath: string;
+  /** 从文件首段注释抽取的简短说明（供设置页展示） */
+  summary: string;
+  /** 本地状态：missing=未铺设 / synced=与当前包逐字节一致 / outdated=本地已存在但内容不同 */
+  status: 'missing' | 'synced' | 'outdated';
+  /** 是否与扩展包内同名命令冲突（为 true 时禁止覆盖铺设以免启动报命令重名） */
+  packed?: boolean;
+  /** 仅内部使用：源文件与目标文件绝对路径（对外序列化时可裁剪） */
+  srcPath: string;
+  dstPath: string;
+}
+
+export interface ExampleApplyResult {
+  updated: string[];
+  unchanged: string[];
+  skipped: Array<{ id: string; reason: string }>;
+  errors: Array<{ id: string; error: string }>;
+}
+
+export const EXAMPLE_CATEGORIES: readonly ExampleCategoryDef[] = [
+  { key: 'tools', label: '扩展工具', desc: 'AI 工具与依赖库（.qqbot-extensions/tools）', srcRel: '../../examples/ext-tools/', dstSubdir: EXT_TOOLS_SUBDIR },
+  { key: 'commands', label: '扩展命令', desc: 'QQ 斜杠命令（.qqbot-extensions/commands）', srcRel: '../../examples/ext-commands/', dstSubdir: EXT_COMMANDS_SUBDIR },
+  { key: 'hooks', label: '启动钩子', desc: '插件启动时自动运行（.qqbot-extensions/hooks）', srcRel: '../../examples/ext-hooks/', dstSubdir: EXT_HOOKS_SUBDIR },
+  { key: 'inbound', label: '入站中间件', desc: '收消息链路扩展（.qqbot-extensions/inbound）', srcRel: '../../examples/ext-inbound/', dstSubdir: EXT_INBOUND_SUBDIR },
+  { key: 'outbound', label: '出站中间件', desc: '出站回复改写扩展（.qqbot-extensions/outbound）', srcRel: '../../examples/ext-outbound/', dstSubdir: EXT_OUTBOUND_SUBDIR },
+  { key: 'botplay', label: '卡片互动', desc: '按钮卡片扩展（.qqbot-extensions/botplay）', srcRel: '../../examples/botplay/', dstSubdir: EXT_BOTPLAY_SUBDIR },
+];
+
+const EXAMPLE_AUTO_UPDATE_FILE = 'example-auto-update.json';
+
+export function exampleAutoUpdatePath(dataRoot: string): string {
+  return join(dataRoot, '.qqbot', EXAMPLE_AUTO_UPDATE_FILE);
+}
+
+/** 从示例文件头部注释提取一行简短说明，便于用户在设置页识别 */
+function readExampleSummary(srcPath: string): string {
+  try {
+    const head = readFileSync(srcPath, 'utf8').slice(0, 600);
+    for (const raw of head.split(/\r?\n/)) {
+      const line = raw.replace(/^\s*(\/\*\*|\*|\/\/)\s*/, '').replace(/\*\/\s*$/, '').trim();
+      if (!line) continue;
+      if (/^import\b|^export\b|^const\b|^let\b|^var\b|^function\b|^async\b/.test(line)) break;
+      const cleaned = line.replace(/\*\*/g, '').replace(/`/g, '').trim();
+      if (cleaned) return cleaned.slice(0, 90);
+    }
+  } catch { /* ignore */ }
+  return '';
+}
+
+function walkExampleFiles(baseDir: string, prefix = ''): string[] {
+  const out: string[] = [];
+  let entries: Array<{ name: string; isDirectory(): boolean; isFile(): boolean }> = [];
+  try { entries = readdirSync(baseDir, { withFileTypes: true }); } catch { return out; }
+  const files: string[] = [];
+  const dirs: string[] = [];
+  for (const ent of entries) {
+    if (ent.name.startsWith('.') || ent.name.startsWith('_')) continue;
+    if (ent.isDirectory()) dirs.push(ent.name);
+    else if (ent.isFile() && ALLOWED_EXT.has(extname(ent.name).toLowerCase())) files.push(ent.name);
+  }
+  files.sort((a, b) => a.localeCompare(b));
+  dirs.sort((a, b) => a.localeCompare(b));
+  for (const f of files) out.push(prefix ? `${prefix}/${f}` : f);
+  for (const d of dirs) out.push(...walkExampleFiles(join(baseDir, d), prefix ? `${prefix}/${d}` : d));
+  return out;
+}
+
+/**
+ * 检测当前插件版本 `examples/` 目录下所有可铺设的示例扩展，
+ * 并对比目标机器人 `dataRoot` 下 `.qqbot-extensions/` 的安装/同步状态。
+ */
+export function listExampleCatalog(dataRoot?: string): {
+  categories: Array<{ key: ExampleCategoryDef['key']; label: string; desc: string }>;
+  items: ExampleCatalogItem[];
+} {
+  const packedCommands = dataRoot ? collectPackFileNames(dataRoot, 'commands') : new Set<string>();
+  const items: ExampleCatalogItem[] = [];
+  const categories: Array<{ key: ExampleCategoryDef['key']; label: string; desc: string }> = [];
+
+  for (const cat of EXAMPLE_CATEGORIES) {
+    const srcDir = fileURLToPath(new URL(cat.srcRel, import.meta.url));
+    if (!existsSync(srcDir)) continue;
+    const rels = walkExampleFiles(srcDir);
+    if (!rels.length) continue;
+    categories.push({ key: cat.key, label: cat.label, desc: cat.desc });
+    for (const relPath of rels) {
+      const id = `${cat.key}/${relPath}`;
+      const relParts = relPath.split('/');
+      const srcPath = join(srcDir, ...relParts);
+      const dstPath = dataRoot ? join(dataRoot, cat.dstSubdir, ...relParts) : '';
+      let status: ExampleCatalogItem['status'] = 'missing';
+      if (dstPath && existsSync(dstPath)) {
+        try {
+          const a = readFileSync(srcPath);
+          const b = readFileSync(dstPath);
+          status = (a.length === b.length && a.equals(b)) ? 'synced' : 'outdated';
+        } catch {
+          status = 'outdated';
+        }
+      }
+      const packed = cat.key === 'commands' && packedCommands.has(basename(srcPath).toLowerCase());
+      items.push({
+        id,
+        category: cat.key,
+        relPath,
+        summary: readExampleSummary(srcPath),
+        status,
+        ...(packed ? { packed: true } : {}),
+        srcPath,
+        dstPath,
+      });
+    }
+  }
+  return { categories, items };
+}
+
+/** 读取本机器人的自动更新名单（默认全不开 = 空数组） */
+export function readExampleAutoUpdateList(dataRoot: string): string[] {
+  if (!dataRoot) return [];
+  try {
+    const p = exampleAutoUpdatePath(dataRoot);
+    if (!existsSync(p)) return [];
+    const j = JSON.parse(readFileSync(p, 'utf8')) as { items?: unknown };
+    if (!Array.isArray(j?.items)) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const raw of j.items) {
+      const id = String(raw ?? '').replace(/\\/g, '/').trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/** 原子写入本机器人的自动更新名单（严格按当前包 examples/ 清单白名单过滤） */
+export function writeExampleAutoUpdateList(dataRoot: string, items: string[]): string[] {
+  const valid = new Set(listExampleCatalog().items.map((x) => x.id));
+  const clean: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of Array.isArray(items) ? items : []) {
+    const id = String(raw ?? '').replace(/\\/g, '/').trim();
+    if (!id || seen.has(id) || !valid.has(id)) continue;
+    seen.add(id);
+    clean.push(id);
+  }
+  const dst = exampleAutoUpdatePath(dataRoot);
+  const tmp = `${dst}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+  try {
+    mkdirSync(dirname(dst), { recursive: true });
+    writeFileSync(tmp, JSON.stringify({ v: 1, items: clean, updatedAt: Date.now() }, null, 2), 'utf8');
+    renameSync(tmp, dst);
+    return clean;
+  } catch (e) {
+    try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    throw e;
+  }
+}
+
+/**
+ * 将指定 example 列表覆盖写入目标机器人的 `.qqbot-extensions/` 目录（原子写，逐字节一致时跳过写盘）。
+ * 仅允许覆盖当前包 `examples/` 清单内真实存在的扩展文件，且避开扩展包内已有同名命令。
+ */
+export function applyExampleOverrides(
+  dataRoot: string,
+  items: string[],
+  logger?: Logger,
+): ExampleApplyResult {
+  const res: ExampleApplyResult = { updated: [], unchanged: [], skipped: [], errors: [] };
+  if (!dataRoot || !Array.isArray(items) || items.length === 0) return res;
+  const catalog = listExampleCatalog(dataRoot);
+  const byId = new Map(catalog.items.map((x) => [x.id, x]));
+  const seen = new Set<string>();
+  for (const raw of items) {
+    const id = String(raw ?? '').replace(/\\/g, '/').trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const item = byId.get(id);
+    if (!item) {
+      res.skipped.push({ id, reason: '当前版本 examples 目录中不存在' });
+      continue;
+    }
+    if (item.packed) {
+      res.skipped.push({ id, reason: '扩展包已有同名命令，跳过覆盖以防命令重名冲突' });
+      continue;
+    }
+    try {
+      const srcBuf = readFileSync(item.srcPath);
+      if (existsSync(item.dstPath)) {
+        try {
+          const dstBuf = readFileSync(item.dstPath);
+          if (srcBuf.length === dstBuf.length && srcBuf.equals(dstBuf)) {
+            res.unchanged.push(id);
+            continue;
+          }
+        } catch { /* 读取旧文件失败则继续尝试覆盖写入 */ }
+      }
+      mkdirSync(dirname(item.dstPath), { recursive: true });
+      const tmp = `${item.dstPath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+      try {
+        writeFileSync(tmp, srcBuf);
+        renameSync(tmp, item.dstPath);
+      } catch (e) {
+        try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
+        throw e;
+      }
+      res.updated.push(id);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      res.errors.push({ id, error: msg });
+      logger?.warn?.(`[ext-tools] 覆盖扩展示例失败 ${id}: ${msg}`);
+    }
+  }
+  return res;
 }
 
 /**

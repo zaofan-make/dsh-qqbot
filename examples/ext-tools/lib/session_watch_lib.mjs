@@ -56,7 +56,7 @@
  * 版本标记：供调用方打印，用来确认**热刷后加载到的到底是哪一版**。
  * 改动本文件时顺手把这个号 +1（或换日期），排查"改了不生效"时一眼就能看出来。
  */
-export const __LIB_VERSION__ = 'lib-v14-20261014-通用路由+扫盘解析+会话列表+父会话跟QQ对象走+二档路由隔绝';
+export const __LIB_VERSION__ = 'lib-v15-20261208-引用块严格校验防自环+父会话回灌自愈';
 
 // ── ★ 2026-10-13 持久化改造（主人指示：**以本地存档为准，别只靠内存**）──────────────
 //   本文件的风格是"用到时动态 import"；这里用**顶层 await** 一次性取到同步版 fs，
@@ -96,6 +96,12 @@ export function rememberFwd(sender, replyTarget) {
   } catch { return false; }
 }
 const watching = (globalThis[WATCHING_KEY] ??= new Map()); // childSessionId -> entry
+// ★ 2026-12-08（CodeRabbit Major）：防自环的限流/去重状态**单独存**，绝不往 `watching` 里塞。
+//   原因：`watching` 是"谁在被盯梢"的权威表 —— 往里面塞临时对象，会让
+//   ① 已被取消盯梢的会话被 turn/end 当成活跃盯梢继续转发；② 出现在 listWatching() 里。
+//   这个 Map 只存 childId → { quoteTexts, quoteTimes }，纯内存、随进程走。
+const QUOTE_GUARD_KEY = Symbol.for('dsh-qqbot.session-watch.quote-guard');
+const quoteGuard = (globalThis[QUOTE_GUARD_KEY] ??= new Map());
 
 /**
  * ★★ 2026-10-14：**父会话跟着「QQ 对象」走**（主人定：绑的应该是 QQ 对象，不是那一刻的会话 id）
@@ -198,7 +204,7 @@ export function ensureLoaded() {
       watching.set(child, {
         parentAgentId: parent,
         label: String(r?.label ?? ''),
-        mode: Number(r?.mode) === 2 ? 2 : (Number(r?.mode) === 3 ? 3 : 1),
+        mode: Number(r?.mode) === 4 ? 4 : (Number(r?.mode) === 2 ? 2 : (Number(r?.mode) === 3 ? 3 : 1)),
         shortId: shortSessionId(child),
         name: String(r?.name ?? r?.label ?? ''),
         preset: String(r?.preset ?? ''),
@@ -226,7 +232,9 @@ export async function rehydrate(root) {
   //   注入过（rememberFwd），这里就能立刻补回，**不必等父会话下一次发言**。
   let fwdFixed = 0;
   try {
-    for (const [, w] of watching) if (hydrateFwd(w, root, null)) fwdFixed += 1;
+    for (const [, w] of watching) {
+      if (Number(w.mode) !== 4 && hydrateFwd(w, root, null)) fwdFixed += 1;
+    }
   } catch { /* ignore */ }
   return { restored: n, hooked, fwdFixed };
 }
@@ -355,11 +363,53 @@ export function ownerLine(parts) {
  * 同时容忍中间的空格与全角/半角差异。
  */
 const OWNER_RE = /【\s*子会话\s*([0-9a-fA-F]{4,12})/;
+const QUOTE_PAIRS = [
+  ['[引]', '[/引]'],
+  ['[Quoted message begins]', '[Quoted message ends]'],
+];
 
 /** 从一段文本里抽归属短 id（找不到返回 ''） */
 export function parseOwner(text) {
   const m = OWNER_RE.exec(String(text ?? ''));
   return m ? m[1].toLowerCase() : '';
+}
+
+/**
+ * ★ 2026-12-08 修（防自环）：**只从真实引用块内**提取子会话短 id。
+ *   旧版直接对整条 `user/message` 跑 `OWNER_RE.test(t)` —— 群里机器人自己刚转发出去的
+ *   `【子会话 xxxx】...` 被群消息同步回写进父会话时（完全没有 `[引]…[/引]`），也会命中正则并
+ *   被误判为「有人引用了你」重新唤醒子会话，形成永动机死循环；合并转发 `[群聊的聊天记录]` 同理。
+ *   现在必须同时满足：① 不含自回流/合并转发标记；② `【子会话 xxxx` 位于 `[引]…[/引]` 或
+ *   `[Quoted message begins]…[Quoted message ends]` 块内部。
+ */
+export function extractQuotedOwner(text) {
+  const s = String(text ?? '');
+  if (!s) return '';
+  if (s.includes('【群里有人引用了你发到 QQ 的那段输出】') || s.includes('【来自会话 ')) return '';
+  if (s.includes('[群聊的聊天记录]')) return '';
+  const lower = s.toLowerCase();
+  for (const [begin, end] of QUOTE_PAIRS) {
+    // ★ 2026-12-08（CodeRabbit）：**逐个引用块解析，不要合并首尾边界**。
+    //   原来用 `lastIndexOf(end)` —— 一条消息里有两段引用时，会把「第一段开头 → 最后一段结尾」
+    //   整块当成一段，归属解析全错（自环里恰好常出现多段引用拼在一起）。
+    //   现在：从每段开头往后找**最近**的结束标记，解析完再从结束处继续找下一段。
+    const lb = begin.toLowerCase();
+    const le = end.toLowerCase();
+    let from = 0;
+    while (from < lower.length) {
+      const b = lower.indexOf(lb, from);
+      if (b < 0) break;
+      const e = lower.indexOf(le, b + lb.length);
+      if (e < 0) break;
+      // ★ 2026-12-08（CodeRabbit Minor）：在 `lower` 上切，别拿 lower 的索引去切原串 ——
+      //   Unicode 小写转换可能改变长度（如 'İ'.toLowerCase() 会变两个码元），
+      //   用 lower 的下标去 slice(s) 会错位。parseOwner 解析的是会话短 id，全小写不影响识别。
+      const short = parseOwner(lower.slice(b + lb.length, e));
+      if (short) return short;
+      from = e + le.length;
+    }
+  }
+  return '';
 }
 
 /**
@@ -377,9 +427,10 @@ export function parseOwner(text) {
  *   · 本组函数认**任意 id**、**不需要绑定**、也不用先盯梢 —— 语义是"去"。
  */
 // ★ 2026-11-18：**同时认全角方括号**。
-//   插件 1.13.16 起把消息正文里"形似发送者标签"的方括号降级成全角（防提示词注入伪造），
-//   `[s:6df40d2a]` 一度被一起转义成 `［s:6df40d2a］` ⇒ 路由永远匹配不到。
-//   插件侧已把转义判定收窄（只转带 openid/群昵称/短号特征的），这里再放宽一层做双保险。
+//   插件 1.13.16 起把消息正文里"形似标签的方括号"降级成全角（防提示词注入伪造），
+//   而 `[s:6df40d2a]` 正好在行首、又短、又没 openid ⇒ 会被一起转义成 `［s:6df40d2a］`。
+//   结果：模板复制出来本来是半角，经插件一过就变全角 ⇒ 路由永远匹配不到（现象=绑定成功但发不出去）。
+//   这里统一放宽；插件侧的转义也加了白名单放行 `[s:…]`，两处双保险。
 const ROUTE_RE = /(?:[\[［]s:|【\s*会话\s*)([0-9a-zA-Z][0-9a-zA-Z-]{2,63})\s*[\]］]?】?/;
 
 /** 从正文里抽路由目标 key（返回 '' = 这不是一条路由消息） */
@@ -690,7 +741,7 @@ async function forwardToQq(entry, text) {
       if (!target || typeof target !== 'object') return null;
       const t = { ...target };
       let touched = false;
-      for (const k of ['msgId', 'msg_id', 'messageId', 'referenceMessageId']) {
+      for (const k of ['msgId', 'msg_id', 'messageId', 'referenceMessageId', 'eventId', 'event_id']) {
         if (k in t) { delete t[k]; touched = true; }
       }
       return touched ? t : null;
@@ -781,8 +832,6 @@ async function forwardToQq(entry, text) {
  *   "一开始只往 logger 写，而**从来没人注入过 logger** ⇒ 真机上完全静默、无法定位。"
  *   本库涉及"转发到 QQ"，静默一次就是一条内容永久丢失，必须能事后追。
  */
-// ★ 2026-10-24 修复（issue #17）: 原来写死 Windows 路径(D:/…) —— Linux/容器/手机上会被当成
-//   相对路径，在家目录里生成一个叫 "D:" 的畸形目录，日志全丢。改成跟着本文件走。
 const SW_DIAG_FILE = fileURLToPath(new URL('../../data/session-watch-diag.log', import.meta.url));
 
 async function swDiag(line) {
@@ -826,9 +875,11 @@ function withOwner(entry, text) {
 
 // ─────────────────────────── 事件处理 ───────────────────────────
 
-/** 该会话是不是某个盯梢对象的父会话（引用回流只从父会话的入站消息里认） */
+/** 该会话是不是某个盯梢对象的父会话（引用回流只从父会话的入站消息里认；兼容动态解析后的父会话） */
 function parentEntryOf(sid) {
-  for (const [, w] of watching) if (w.parentAgentId === sid) return w;
+  for (const [, w] of watching) {
+    if (w.parentAgentId === sid || resolveParentId(w) === sid) return w;
+  }
   return null;
 }
 
@@ -945,17 +996,47 @@ export function attachmentsOf(ev) {
   return [];
 }
 
-async function routeQuoteBack(root, inboundText) {
-  const short = parseOwner(inboundText);
+async function routeQuoteBack(root, inboundText, sourceSid) {
+  const short = extractQuotedOwner(inboundText);
   if (!short) return;
   const childId = resolveShortId(root, short);
-  if (!childId) return;
+  if (!childId || childId === sourceSid) return;
   const agents = root.get('agents');
   const child = agents?.get?.(childId) ?? null;
   if (!child) return; // 子会话不在（不 live）→ 静默跳过
+  // ★ 2026-12-08 防自环熔断：30s 内相同内容去重 + 20s 内单子会话最多 5 次引用回流
+  // ★★ 2026-12-08（CodeRabbit Major）：状态放**独立的 quoteGuard**，绝不往 `watching` 里塞。
+  //   `watching` 是"谁在被盯梢"的权威表 —— 往里塞临时对象会让：① 已取消盯梢的会话在 turn/end
+  //   又被当成活跃盯梢继续转发；② 它出现在 listWatching() 里。限流状态跟"是否盯梢"是两码事。
+  // ★ 同时按时间窗口存**多条**文本（自环里内容是 A→B→A 交替，只比上一条永远拦不住），
+  //   并在每次读写后裁掉过期条目，防长期运行内存涨大。
+  // ★★ 2026-12-08（CodeRabbit Minor）：**全表回收过期的 quoteGuard 条目**。
+  //   原来只在"再次引用同一个子会话"时清理自己的数组 ⇒ 引用过就再没碰过的会话
+  //   会带着完整引用文本永久留在全局 Map 里（unregister 也不删，否则未登记目标的窗口保护会失效）。
+  //   这里每次进来先全表洗一遍（体量很小，最多几十条），空了就整条 delete。
+  const now = Date.now();
+  for (const [k, v] of quoteGuard) {
+    v.quoteTexts = (Array.isArray(v.quoteTexts) ? v.quoteTexts : [])
+      .filter((x) => x && typeof x.text === 'string' && now - Number(x.at || 0) < 30_000);
+    v.quoteTimes = (Array.isArray(v.quoteTimes) ? v.quoteTimes : []).filter((ts) => now - Number(ts) < 20_000);
+    if (v.quoteTexts.length === 0 && v.quoteTimes.length === 0) quoteGuard.delete(k);
+  }
+  let g = quoteGuard.get(childId);
+  if (!g) { g = { quoteTexts: [], quoteTimes: [] }; quoteGuard.set(childId, g); }
+  const cleanInbound = String(inboundText ?? '').trim();
+  if (cleanInbound && g.quoteTexts.some((x) => x.text === cleanInbound)) {
+    void swDiag('quote-dedup short=' + short + ' child=' + shortSessionId(childId));
+    return;
+  }
+  if (g.quoteTimes.length >= 5) {
+    void swDiag('quote-circuit-break short=' + short + ' child=' + shortSessionId(childId) + ' count=' + g.quoteTimes.length);
+    return;
+  }
+  g.quoteTimes.push(now);
+  g.quoteTexts.push({ text: cleanInbound, at: now });
   const payload =
     '【群里有人引用了你发到 QQ 的那段输出】\n' +
-    String(inboundText ?? '').trim() +
+    cleanInbound +
     '\n（这是群里的引用互动，按需回应即可。）';
   const msg = userText(payload);
   if (!isInjectableMessage(msg)) return;
@@ -968,9 +1049,12 @@ async function routeQuoteBack(root, inboundText) {
     })();
     if (busy) await child.inject(msg);      // 忙 → 插话（不唤醒、不排队）
     else await child.followup(msg);         // 空闲 → 唤醒它来处理
-    const w = watching.get(childId);
-    if (w) w.quotedAt = Date.now();
-  } catch { /* 监听里绝不抛 */ }
+    const wl = watching.get(childId);
+    if (wl) wl.quotedAt = Date.now();       // 只有真在盯梢的条目才记（限流状态不碰 watching）
+    void swDiag('quote-back-ok short=' + short + ' child=' + shortSessionId(childId) + ' via=' + (busy ? 'inject' : 'followup'));
+  } catch (e) {
+    void swDiag('quote-back-fail short=' + short + ' err=' + String(e?.message ?? e));
+  }
 }
 
 /**
@@ -1044,12 +1128,17 @@ async function handler(root, session, event) {
         } catch { /* ignore */ }
         return;
       }
-      const pe = parentEntryOf(sid);
-      if (pe) {
-        // ★ 2026-10-13：父会话一发言，就把重启后丢失的 QQ 转发能力补回来。
-        //   转发一断，群里就没有带「【子会话 xxxx】」行首的转发消息 ⇒ 引用回流也认不到路。
-        hydrateFwd(pe, root, session);
-        if (t && OWNER_RE.test(t)) await routeQuoteBack(root, t);
+      let isParent = false;
+      for (const [, w] of watching) {
+        if (w.parentAgentId === sid || resolveParentId(w) === sid) {
+          isParent = true;
+          if (Number(w.mode) !== 4) hydrateFwd(w, root, session);
+        }
+      }
+      if (isParent && t && extractQuotedOwner(t)) {
+        // ★ 2026-12-08 修：仅在真实引用块 `[引]…[/引]` 内命中子会话归属时才触发引用回流，
+        //   绝不因群内回声/合并转发误唤醒子会话。
+        await routeQuoteBack(root, t, sid);
       }
       return;
     }
@@ -1088,7 +1177,7 @@ async function handler(root, session, event) {
     const errors = Array.isArray(w.errors) ? w.errors.slice() : [];
     w.texts = [];
     w.errors = [];
-    const mode = Number(w.mode) === 2 ? 2 : (Number(w.mode) === 3 ? 3 : 1);
+    const mode = Number(w.mode) === 4 ? 4 : (Number(w.mode) === 2 ? 2 : (Number(w.mode) === 3 ? 3 : 1));
 
     // ★★ 2026-10-15：**每回合无条件落盘一行** ★★
     //   实测踩到：bee798c0 重启后"不转发"，而日志里连 forward-skip 都没有 ⇒ 说明它压根没
@@ -1113,7 +1202,7 @@ async function handler(root, session, event) {
     //     · 每次转发前，把 fwd.replyTarget 刷新成**最新注入**的那份（带最新 msgId）；
     //     · 同一 msgId 数着用，**到 4 条**就主动转主动（摘掉 msgId），不再等它失败；
     //     · 真失败（过期/超限/其它）⇒ forwardToQq 里还有一层"摘 msgId 重发"兜底。
-    if (toForward.length > 0) {
+    if (mode !== 4 && toForward.length > 0) {
       const injected = globalThis[FWD_KEY] ?? null;
       if (injected?.sender && injected?.replyTarget) {
         w.fwd = { sender: injected.sender, replyTarget: injected.replyTarget };
@@ -1124,7 +1213,9 @@ async function handler(root, session, event) {
           + ' hadFwd=' + hadFwd + ' ok=' + ok + ' mode=' + mode);
       }
     }
-    for (const piece of toForward) {
+    // ★ 2026-12-07 主人定：**四档 = 只回灌上下文，不发 QQ**（免得子会话刷屏）。
+    //   所以这里把转发清单清空；下面的父会话回灌照常走（四档和一二三档一样都进上下文）。
+    for (const piece of (mode === 4 ? [] : toForward)) {
       const body = withOwner(w, piece);
       // 去重：同一条内容不重复转发
       if (body === w.lastForwarded) continue;
@@ -1140,11 +1231,30 @@ async function handler(root, session, event) {
     w.lastSent = text;
 
     const agents = root.get('agents');
-    // ★ 2026-10-14：**父会话跟着 QQ 对象走** —— 该 QQ 对象当前所在的会话优先（/bot-new 之后自动跟过去），
-    //   没学到才回落到绑定时写死的那个 id（老行为，向后兼容）。
-    const parentId = resolveParentId(w);
-    const parent = agents?.get?.(parentId) ?? null;
-    if (!parent) return; // 父不在（不 live）→ 静默跳过，不制造错误
+    // ★ 2026-10-14 + 2026-12-08 自愈修复：
+    //   优先用 peerLatest（该 QQ 对象当前最新会话），但如果 peerLatest 指向已失效/未激活的旧会话，
+    //   必须回退到绑定时写下的 w.parentAgentId 并自愈刷新 peerLatest，避免回灌静默丢失；
+    //   同时严禁把子会话自己当成父会话回灌。
+    let parentId = resolveParentId(w);
+    let parent = (parentId && parentId !== sid) ? (agents?.get?.(parentId) ?? null) : null;
+    if (!parent && w.parentAgentId && w.parentAgentId !== parentId && w.parentAgentId !== sid) {
+      const bound = agents?.get?.(w.parentAgentId) ?? null;
+      if (bound) {
+        void swDiag('parent-fallback short=' + String(w.shortId ?? '?')
+          + ' stale=' + shortSessionId(parentId) + ' -> bound=' + shortSessionId(w.parentAgentId));
+        parentId = w.parentAgentId;
+        parent = bound;
+        if (w.peerKey) {
+          peerLatest.set(w.peerKey, w.parentAgentId);
+          void persist();
+        }
+      }
+    }
+    if (!parent) {
+      void swDiag('parent-missing short=' + String(w.shortId ?? '?')
+        + ' resolved=' + shortSessionId(parentId) + ' bound=' + shortSessionId(w.parentAgentId));
+      return; // 父不在（不 live）→ 记录诊断后跳过
+    }
 
     const candidate = buildSettlementNotice({ sessionId: sid, label: w.label, rawReason, text });
     if (!isInjectableMessage(candidate)) return; // 自检不过 → 宁可这次不回灌
@@ -1161,7 +1271,12 @@ async function handler(root, session, event) {
       if (mode === 3 || busy) await parent.inject(candidate);   // 插话（不唤醒、不排队、不进输入框）
       else await parent.followup(candidate);                    // 空闲 → 唤醒
       w.firedAt = Date.now();
-    } catch { /* 注入失败 → 静默；监听里绝不抛，免得影响宿主事件链 */ }
+      void swDiag('parent-deliver-ok short=' + String(w.shortId ?? '?')
+        + ' parent=' + shortSessionId(parentId) + ' via=' + (mode === 3 || busy ? 'inject' : 'followup'));
+    } catch (e) {
+      void swDiag('parent-deliver-fail short=' + String(w.shortId ?? '?')
+        + ' parent=' + shortSessionId(parentId) + ' err=' + String(e?.message ?? e));
+    }
   } catch { /* 监听里绝不抛，免得影响宿主事件链 */ }
 }
 
@@ -1207,7 +1322,9 @@ export async function register(root, opts = {}) {
   const parentAgentId = String(opts.parentAgentId ?? '').trim();
   const childSessionId = String(opts.childSessionId ?? '').trim();
   const label = String(opts.label ?? '').trim();
-  const mode = Number(opts.mode) === 2 ? 2 : (Number(opts.mode) === 3 ? 3 : 1);
+  // ★ 2026-12-07 加四档。⚠️ 档位归一化在本项目里被写了四遍（session_create / session_watch.normMode /
+  //   lib.setMode / 这里）—— 加新档位必须四处一起改，我已经漏了两处。
+  const mode = Number(opts.mode) === 4 ? 4 : (Number(opts.mode) === 2 ? 2 : (Number(opts.mode) === 3 ? 3 : 1));
   if (!parentAgentId || !childSessionId) return '未挂（缺 parentAgentId 或 childSessionId）';
   if (!root || typeof root.on !== 'function') return '未挂（root 不支持 .on）';
   installHook(root);
@@ -1236,10 +1353,12 @@ export async function register(root, opts = {}) {
     firedAt: 0,
     lastForwarded: '',
   });
-  // 绑定时先按"当时那个会话"给这张表起步；**只在没记录时写**，别把已经学到的新会话覆盖回旧的。
-  if (pk && parentAgentId && !peerLatest.has(pk)) peerLatest.set(pk, parentAgentId);
+  // ★ 2026-12-08 修：当前活着的父会话主动 register 时，必须刷新 peerLatest 为最新 parentAgentId，
+  //   避免历史存档中已失效的旧会话 ID 永久卡死 peerLatest、导致新子会话回灌不到新父会话。
+  if (pk && parentAgentId) peerLatest.set(pk, parentAgentId);
   await persist();
-  const modeText = mode === 2 ? '二档(全部正文+报错→QQ，不进父上下文)'
+  const modeText = mode === 4 ? '四档(只回灌父上下文，**不发QQ**)'
+    : mode === 2 ? '二档(全部正文+报错→QQ，不进父上下文)'
     : mode === 3 ? '三档(进父上下文但不唤醒 + 全转QQ)'
       : '一档(末段回灌父会话 + 同转QQ)';
   return `已挂（子=${shortSessionId(childSessionId)}… → 父=${shortSessionId(parentAgentId)}…；${modeText}${fwd ? '；QQ 转发就绪' : '；⚠️ 没拿到 sender/replyTarget，QQ 转发不可用'}）`;
@@ -1249,7 +1368,7 @@ export async function register(root, opts = {}) {
 export async function setMode(childSessionId, mode) {
   const w = watching.get(String(childSessionId ?? ''));
   if (!w) return '没找到这个盯梢（先用 session_watch list 看）';
-  w.mode = Number(mode) === 2 ? 2 : (Number(mode) === 3 ? 3 : 1);
+  w.mode = Number(mode) === 4 ? 4 : (Number(mode) === 2 ? 2 : (Number(mode) === 3 ? 3 : 1));
   await persist();
   return `已改为 ${w.mode} 档`;
 }
