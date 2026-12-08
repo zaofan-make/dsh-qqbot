@@ -105,7 +105,7 @@
 ### 3.6 补充（实锤：computeRelevance L70 与 classifyEmo 各自 embedQuery）
 
 - **别直接 `Promise.all([computeRelevance, classifyEmo])`**：两者各跑一次 `embedQuery(cur)`（L70 / L390），冷启动还会一起撞 ONNX 初始化。改法：先算一次 `qv = await embedder.embedQuery(cur)`，把 `qv` 作为可选参数透传给两个信号函数，再并行后续。
-- **入站图片预检**：① 优先复用 `mwState.downloadedFiles` 已落盘文件（按 `filename` 匹配 `localPath`，直接读盘算 sha1），连第一遍 `fetchImageBuffer` 都省；② 预检只抓 `_imgUrls[0]`，下游要按 `url` 核对（存 `Map<url,{buf,sha1}>`）防多图错配；③ 预检条件是 **`_first && !lookupImagePath(...)`**（有图且图库查不到本地路径时才预检，原文写成 `!_first` 会挡住有图消息）——预检未产出时必须保留原兜底路径；④ 复用 `downloadedFiles` 必须按**来源 URL** 匹配（它只记 `filename`/`localPath`、不记 URL，且只含 **file 类**附件；仅按文件名匹配会用 file 附件的字节算成 image 的 sha1），下载记录补存来源 URL，无法确认身份时回退下载。
+- **入站图片预检**：① 优先复用 `mwState.downloadedFiles` 已落盘文件（按 `filename` 匹配 `localPath`，直接读盘算 sha1），连第一遍 `fetchImageBuffer` 都省；② 预检只抓 `_imgUrls[0]`，下游要按 `url` 核对（存 `Map<url,{buf,sha1}>`）防多图错配；③ 预检条件是 **`_first && !lookupImagePath(...)`**（有图且图库查不到本地路径时才预检，原文写成 `!_first` 会挡住有图消息）——预检未产出时必须保留原兜底路径；④ 复用 `downloadedFiles` 必须按**来源 URL** 匹配（它只记 `filename`/`localPath`、不记 URL，且只含 **file 类**附件；仅按文件名匹配会用 file 附件的字节算成 image 的 sha1），下载记录补存来源 URL，无法确认身份时回退下载；⑤ **落盘路径必须唯一**：`attachment.ts` 现在 `localPath = join(dir, sanitizeFilename(filename))`（L117-118），同一消息里同名不同 URL 的 file 附件会写同一路径、后者覆盖前者——即使记录来源 URL，按 URL 找到的路径字节也可能已是别人的。落盘名加 URL hash 前缀（或按 URL 建子目录），预检复用前按「URL + 路径」双键核对；验收：同名不同 URL 两个 file 附件 → 两个不同路径、字节各自正确。
 - **chat-ledger 加封顶**：移除全局 300 截断后要设上限（按群 500~1000 或全局 LRU 5000），否则与 4.2「长跑无界 Map 封顶」冲突。
 
 ### 4.1 补充
