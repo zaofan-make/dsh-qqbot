@@ -16,6 +16,7 @@ export declare function readContextPending(dataRoot: string, sessionKey: string,
     mode?: string;
     keep?: number;
     sessionId?: string;
+    summary?: ContextSummaryRecord | null;
 } | undefined;
 export declare function clearContextPending(dataRoot: string, sessionKey: string, expectSessionId?: string): void;
 /** 兜底指纹（仅兼容旧格式无 id 字段的摘要文件） */
@@ -39,13 +40,15 @@ export interface ContextSummaryRecord {
  */
 export declare function writeContextSummary(dataRoot: string, sessionKey: string, text: string, sessionId?: string): boolean;
 /**
- * 压缩**成功**后调用：校验 sessionId 后把 `.summary.txt` 提升为 `.summary.ready.txt`。
+ * 压缩**成功**后调用：校验 sessionId 后把随 pending 登记（或旧版 `.summary.txt`）的摘要提升为 `.summary.ready.txt`。
  * ★ M3：若同会话已有一份尚未确认落库的 `.ready.txt`，将两份正文合并后以新 id 原子替换，
  *   防止 Turn N+2 刚注入 S1 又提升 S2 时若本回合取消导致 S1 永久丢失。
+ * ★ CodeRabbit r4838290082 / r4838290101：保留纯原子替换（不回退 copyFileSync）；
+ *   inlineSummary === null 表示本次压缩明确不带摘要，不兜底提升任何残留 `.summary.txt`。
  * @returns true = 提升成功；false = 无本会话摘要或提升失败
  */
-export declare function promoteContextSummary(dataRoot: string, sessionKey: string, expectSessionId?: string): boolean;
-/** 读待注入摘要（只读，**绝不删**）。没有 / 属于别的会话 → undefined；调用方据返回值决定要不要动。 */
+export declare function promoteContextSummary(dataRoot: string, sessionKey: string, expectSessionId?: string, inlineSummary?: ContextSummaryRecord | null): boolean;
+/** 读待注入摘要（只读，**绝不删**）。没有 / 属于别的会话 / 读失败 → undefined；调用方据返回值决定要不要动。 */
 export declare function readReadySummary(dataRoot: string, sessionKey: string, expectSessionId?: string): {
     id: string;
     text: string;
@@ -53,9 +56,9 @@ export declare function readReadySummary(dataRoot: string, sessionKey: string, e
 } | undefined;
 /** 这条路（压缩前）的摘要是否存在 */
 export declare function hasUnpromotedSummary(dataRoot: string, sessionKey: string): boolean;
-/** 交付完成（surface 里确认到了、且属于本会话）→ 删掉 */
+/** 交付完成（surface 里确认到了、且属于本会话）→ 删掉；指定 expectSessionId 时仅在确认匹配后才删 */
 export declare function dropReadySummary(dataRoot: string, sessionKey: string, expectSessionId?: string): void;
-/** 清掉"写了但压缩没成功"的摘要（配置改了 / 用户点了 drop / 未带 summary 时清掉作废旧摘要） */
+/** 清掉"写了但压缩没成功"的摘要；指定 expectSessionId 时仅在确认匹配后才删 */
 export declare function clearUnpromotedSummary(dataRoot: string, sessionKey: string, expectSessionId?: string): void;
 /** 会话换代（/new 不继承）或移除时，清理属于旧会话的压缩登记与摘要残留 */
 export declare function clearSessionCompactArtifacts(dataRoot: string, sessionKey: string, expectSessionId?: string): void;

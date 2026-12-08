@@ -88,4 +88,10 @@ describe('QQBot settings host routes', () => {
     expect(res.body).toHaveProperty('hostHeader');
     expect(res.body).toHaveProperty('hostTrusted');
   });
+
+  it('rejects unknown explicit ns on timer routes instead of falling back to primary store', async () => {
+    expect(await request('GET', '/api/qqbot-settings/timers?ns=ghost-instance')).toMatchObject({ status: 404 });
+    expect(await request('POST', '/api/qqbot-settings/timers/delete', { id: 'j1', ns: 'ghost-instance' })).toMatchObject({ status: 404 });
+    expect(await request('POST', '/api/qqbot-settings/timers/toggle', { id: 'j1', enabled: false, ns: 'ghost-instance' })).toMatchObject({ status: 404 });
+  });
 });

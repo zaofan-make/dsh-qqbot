@@ -13,7 +13,7 @@ import { rootOf } from './shared/root-ctx.js';
 import { uploadMarkdownImage, listMarkdownImages, deleteMarkdownImage } from './features/md-media.js';
 import { setMaterialTargetFactory } from './features/md-media-rewrite.js';
 import type { Context } from '@deepseek-ai/cordis';
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { join, dirname, resolve } from 'node:path';
 import { dshHomePath } from './shared/utils.js';
@@ -473,10 +473,10 @@ export function readContextPending(
   dataRoot: string,
   sessionKey: string,
   expectSessionId?: string,
-): { mode?: string; keep?: number; sessionId?: string } | undefined {
+): { mode?: string; keep?: number; sessionId?: string; summary?: ContextSummaryRecord | null } | undefined {
   try {
     const o = JSON.parse(readFileSync(ctxPendingPath(dataRoot, sessionKey), 'utf8')) as
-      | { mode?: string; keep?: number; sessionId?: string }
+      | { mode?: string; keep?: number; sessionId?: string; summary?: ContextSummaryRecord | null }
       | undefined;
     if (!o) return undefined;
     // ★★ 2026-11-28（CodeRabbit：按会话键登记的历史派生会话会误消费）
@@ -496,7 +496,7 @@ export function clearContextPending(dataRoot: string, sessionKey: string, expect
   try {
     if (expectSessionId) {
       const existing = readContextPending(dataRoot, sessionKey, expectSessionId);
-      if (!existing && existsSync(ctxPendingPath(dataRoot, sessionKey))) return;
+      if (!existing) return;
     }
     rmSync(ctxPendingPath(dataRoot, sessionKey), { force: true });
   } catch { /* ignore */ }
@@ -544,23 +544,13 @@ function sumDiag(op: string, sessionKey: string, err: unknown): void {
 function isNoent(e: unknown): boolean {
   return !!e && typeof e === 'object' && (e as { code?: string }).code === 'ENOENT';
 }
-/** 原子写入文件（唯一临时名，防并发踩踏并在失败时清理 .tmp；Windows 遇占锁回落 copy+rm） */
+/** 原子写入文件（唯一临时名 + renameSync 原子替换；失败时清理 .tmp 且保留原文件，不回退覆盖复制） */
 function atomicWriteFile(dst: string, body: string): void {
   const tmp = `${dst}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
   try {
     mkdirSync(dirname(dst), { recursive: true });
     writeFileSync(tmp, body, 'utf8');
-    try {
-      renameSync(tmp, dst);
-    } catch (e) {
-      const code = (e as { code?: string } | null)?.code;
-      if (code === 'EPERM' || code === 'EBUSY' || code === 'EEXIST') {
-        copyFileSync(tmp, dst);
-        try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
-      } else {
-        throw e;
-      }
-    }
+    renameSync(tmp, dst);
   } catch (e) {
     try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
     throw e;
@@ -614,66 +604,100 @@ export function writeContextSummary(
   }
 }
 
-/** 读一条摘要 JSON（内部用）：返回 undefined = 不存在；null = 存在但属于别的会话/内容坏 */
-function readSummaryFile(p: string, sessionKey: string, expectSessionId?: string): ContextSummaryRecord | null | undefined {
+type SummaryReadResult =
+  | { kind: 'ok'; record: ContextSummaryRecord }
+  | { kind: 'missing' }
+  | { kind: 'mismatch' }
+  | { kind: 'corrupt' }
+  | { kind: 'error' };
+
+function validateSummaryRecord(
+  o: Partial<ContextSummaryRecord> | null | undefined,
+  expectSessionId?: string,
+): SummaryReadResult {
+  const text = String(o?.text ?? '');
+  if (!text.trim()) return { kind: 'corrupt' };
+  const want = String(expectSessionId ?? '').trim();
+  const got = String(o?.sessionId ?? '').trim();
+  // ★ C4：会话 id 对不上 → 当"不属于我"（调用方**不许**因此删文件）
+  if (want && got && got !== want) return { kind: 'mismatch' };
+  const id = String(o?.id ?? '').trim() || summaryFingerprint(text);
+  return { kind: 'ok', record: { id, sessionId: got, text, at: Number(o?.at) || 0 } };
+}
+
+/** 读一条摘要 JSON（内部用）：显式区分 missing / error / corrupt / mismatch / ok */
+function readSummaryFile(p: string, sessionKey: string, expectSessionId?: string): SummaryReadResult {
   let raw: string;
   try {
     raw = readFileSync(p, 'utf8');
   } catch (e) {
-    if (!isNoent(e)) sumDiag('read', sessionKey, e);
-    return undefined;
+    if (isNoent(e)) return { kind: 'missing' };
+    sumDiag('read', sessionKey, e);
+    return { kind: 'error' };
   }
   try {
-    const o = JSON.parse(raw) as { id?: string; text?: string; sessionId?: string; at?: number };
-    const text = String(o?.text ?? '');
-    if (!text.trim()) return null;
-    const want = String(expectSessionId ?? '').trim();
-    const got = String(o?.sessionId ?? '').trim();
-    // ★ C4：会话 id 对不上 → 当"不属于我"（调用方**不许**因此删文件）
-    if (want && got && got !== want) return null;
-    const id = String(o?.id ?? '').trim() || summaryFingerprint(text);
-    return { id, sessionId: got, text, at: Number(o?.at) || 0 };
+    const o = JSON.parse(raw) as Partial<ContextSummaryRecord>;
+    return validateSummaryRecord(o, expectSessionId);
   } catch (e) {
     sumDiag('read-json', sessionKey, e);
-    return null;
+    return { kind: 'corrupt' };
   }
 }
 
 /**
- * 压缩**成功**后调用：校验 sessionId 后把 `.summary.txt` 提升为 `.summary.ready.txt`。
+ * 压缩**成功**后调用：校验 sessionId 后把随 pending 登记（或旧版 `.summary.txt`）的摘要提升为 `.summary.ready.txt`。
  * ★ M3：若同会话已有一份尚未确认落库的 `.ready.txt`，将两份正文合并后以新 id 原子替换，
  *   防止 Turn N+2 刚注入 S1 又提升 S2 时若本回合取消导致 S1 永久丢失。
+ * ★ CodeRabbit r4838290082 / r4838290101：保留纯原子替换（不回退 copyFileSync）；
+ *   inlineSummary === null 表示本次压缩明确不带摘要，不兜底提升任何残留 `.summary.txt`。
  * @returns true = 提升成功；false = 无本会话摘要或提升失败
  */
-export function promoteContextSummary(dataRoot: string, sessionKey: string, expectSessionId?: string): boolean {
+export function promoteContextSummary(
+  dataRoot: string,
+  sessionKey: string,
+  expectSessionId?: string,
+  inlineSummary?: ContextSummaryRecord | null,
+): boolean {
   const src = summaryTextPath(dataRoot, sessionKey);
   const dst = summaryReadyPath(dataRoot, sessionKey);
   try {
-    const incoming = readSummaryFile(src, sessionKey, expectSessionId);
-    if (!incoming) return false;
+    let incoming: ContextSummaryRecord | undefined;
+    const fromInline = inlineSummary !== undefined;
+    if (inlineSummary === null) return false;
+    if (inlineSummary) {
+      const checked = validateSummaryRecord(inlineSummary, expectSessionId);
+      if (checked.kind !== 'ok') return false;
+      incoming = checked.record;
+    } else {
+      const readIn = readSummaryFile(src, sessionKey, expectSessionId);
+      if (readIn.kind !== 'ok') return false;
+      incoming = readIn.record;
+    }
     const existing = readSummaryFile(dst, sessionKey, expectSessionId);
-    if (existing) {
-      const mergedText = (existing.text + '\n\n---\n\n' + incoming.text).slice(-16000);
+    if (existing.kind === 'error') return false;
+    if (existing.kind === 'ok') {
+      const mergedText = (existing.record.text + '\n\n---\n\n' + incoming.text).slice(-16000);
       const body = JSON.stringify({
         id: randomUUID().slice(0, 8),
-        sessionId: incoming.sessionId || existing.sessionId || String(expectSessionId ?? '').trim(),
+        sessionId: incoming.sessionId || existing.record.sessionId || String(expectSessionId ?? '').trim(),
         text: mergedText,
         at: Date.now(),
       });
       atomicWriteFile(dst, body);
-      try { rmSync(src, { force: true }); } catch (e) { sumDiag('promote-rm', sessionKey, e); }
+      if (!fromInline) {
+        try { rmSync(src, { force: true }); } catch (e) { sumDiag('promote-rm', sessionKey, e); }
+      }
       return true;
     }
-    try {
+    if (fromInline) {
+      atomicWriteFile(dst, JSON.stringify({
+        id: incoming.id,
+        sessionId: incoming.sessionId || String(expectSessionId ?? '').trim(),
+        text: incoming.text,
+        at: incoming.at || Date.now(),
+      }));
+    } else {
       renameSync(src, dst);
-    } catch (e) {
-      const code = (e as { code?: string } | null)?.code;
-      if (code === 'EPERM' || code === 'EBUSY' || code === 'EEXIST') {
-        copyFileSync(src, dst);
-        try { rmSync(src, { force: true }); } catch (e2) { sumDiag('promote-rm', sessionKey, e2); }
-      } else {
-        throw e;
-      }
     }
     return true;
   } catch (e) {
@@ -682,14 +706,14 @@ export function promoteContextSummary(dataRoot: string, sessionKey: string, expe
   }
 }
 
-/** 读待注入摘要（只读，**绝不删**）。没有 / 属于别的会话 → undefined；调用方据返回值决定要不要动。 */
+/** 读待注入摘要（只读，**绝不删**）。没有 / 属于别的会话 / 读失败 → undefined；调用方据返回值决定要不要动。 */
 export function readReadySummary(
   dataRoot: string,
   sessionKey: string,
   expectSessionId?: string,
 ): { id: string; text: string; at: number } | undefined {
   const got = readSummaryFile(summaryReadyPath(dataRoot, sessionKey), sessionKey, expectSessionId);
-  return got ? { id: got.id, text: got.text, at: got.at } : undefined;
+  return got.kind === 'ok' ? { id: got.record.id, text: got.record.text, at: got.record.at } : undefined;
 }
 
 /** 这条路（压缩前）的摘要是否存在 */
@@ -697,24 +721,24 @@ export function hasUnpromotedSummary(dataRoot: string, sessionKey: string): bool
   try { return existsSync(summaryTextPath(dataRoot, sessionKey)); } catch { return false; }
 }
 
-/** 交付完成（surface 里确认到了、且属于本会话）→ 删掉 */
+/** 交付完成（surface 里确认到了、且属于本会话）→ 删掉；指定 expectSessionId 时仅在确认匹配后才删 */
 export function dropReadySummary(dataRoot: string, sessionKey: string, expectSessionId?: string): void {
   try {
     const p = summaryReadyPath(dataRoot, sessionKey);
     if (expectSessionId) {
       const got = readSummaryFile(p, sessionKey, expectSessionId);
-      if (got === null) return; // 属于别的会话，绝不误删
+      if (got.kind !== 'ok') return; // missing 无需删；mismatch / error / corrupt 绝不误删
     }
     rmSync(p, { force: true });
   } catch (e) { sumDiag('drop', sessionKey, e); }
 }
-/** 清掉"写了但压缩没成功"的摘要（配置改了 / 用户点了 drop / 未带 summary 时清掉作废旧摘要） */
+/** 清掉"写了但压缩没成功"的摘要；指定 expectSessionId 时仅在确认匹配后才删 */
 export function clearUnpromotedSummary(dataRoot: string, sessionKey: string, expectSessionId?: string): void {
   try {
     const p = summaryTextPath(dataRoot, sessionKey);
     if (expectSessionId) {
       const got = readSummaryFile(p, sessionKey, expectSessionId);
-      if (got === null) return;
+      if (got.kind !== 'ok') return;
     }
     rmSync(p, { force: true });
   } catch (e) { sumDiag('clear-unpromoted', sessionKey, e); }
@@ -3993,29 +4017,30 @@ var contextCompactTool = defineTool({
     //   上限 8000 字（比 note 的 500 大得多，主人要求"允许写得很详细"）。
     const summary = String(a.summary ?? '').trim().slice(0, 8000);
     const sid = execSessionId(exec) || undefined;
-    if (summary) {
-      const okSum = writeContextSummary(r.dataRoot, r.sessionKey, summary, sid);
-      if (!okSum) {
-        return {
-          ok: false,
-          msg: '摘要写入失败（磁盘/权限问题），**本次没有登记压缩** —— 否则下回合会压掉历史却拿不出摘要。'
-            + '请重试一次；仍然失败就改用 note 把最关键的一两句写进备忘。',
-        };
-      }
-    } else {
-      // ★ 2026-12-08（M5 修）：这次没带 summary ⇒ 把上一次**还没被提升**的旧摘要清掉，
-      //   否则它会跟着下一次压缩一起被提上来，把作废的旧话题总结塞进新上下文里。
-      clearUnpromotedSummary(r.dataRoot, r.sessionKey, sid);
-    }
-    // ★ Batch 2.8② / M1 / M5：normalizeKeep 防止 null/''/false 变 0；校验 pending 写入成功，失败则回滚未提升摘要且不写 note。
-    const okPend = writeContextPending(r.dataRoot, r.sessionKey, { mode: 'compact', keep: normalizeKeep(a.keep, 3), at: Date.now(), sessionId: sid });
+    const now = Date.now();
+    // ★ Batch 2.8② / M1 / M5 / CodeRabbit r4838290101：
+    //   pending 与本次 summary 作为单一原子提交单元写入 `<key>.json`：
+    //   - 写入失败 → 原先已登记的 pending 与摘要原样保留（不覆写、不删除、不写 note）；
+    //   - 写入成功 → 原子替换旧请求（无 summary 时显式置 summary: null），随后再顺手清理旧版遗留的独立 `.summary.txt`。
+    const okPend = writeContextPending(r.dataRoot, r.sessionKey, {
+      mode: 'compact',
+      keep: normalizeKeep(a.keep, 3),
+      at: now,
+      sessionId: sid,
+      summary: summary
+        ? { id: randomUUID().slice(0, 8), sessionId: sid ?? '', text: summary, at: now }
+        : null,
+    });
     if (!okPend) {
-      if (summary) clearUnpromotedSummary(r.dataRoot, r.sessionKey, sid);
       return {
         ok: false,
-        msg: '压缩登记写入失败（磁盘/权限问题），本次未登记压缩，请重试。',
+        msg: summary
+          ? '摘要与压缩登记写入失败（磁盘/权限问题），**本次没有覆盖原有待执行请求** —— 否则下回合可能压掉历史却拿不出摘要。'
+            + '请重试一次；仍然失败就改用 note 把最关键的一两句写进备忘。'
+          : '压缩登记写入失败（磁盘/权限问题），本次未登记压缩，请重试。',
       };
     }
+    clearUnpromotedSummary(r.dataRoot, r.sessionKey, sid);
     if (noteText) appendContextMemo(r.dataRoot, r.sessionKey, noteText);
     return { ok: true, msg: '已登记压缩：下一个回合开始时执行'
       + (noteText ? '（要点已存进你的备忘）' : '（本次没写要点；若压缩后有需要记住的，请带上 note）')
@@ -4045,12 +4070,13 @@ var contextDropTool = defineTool({
     if (!r) return { ok: false, msg: '未找到当前会话' };
     const a = (args ?? {}) as { note?: string };
     const sid = execSessionId(exec) || undefined;
-    // ★ M5：彻底丢弃话题时清掉未提升的旧摘要，防止后续误提旧话题摘要
-    clearUnpromotedSummary(r.dataRoot, r.sessionKey, sid);
-    const okPend = writeContextPending(r.dataRoot, r.sessionKey, { mode: 'drop', keep: 0, at: Date.now(), sessionId: sid });
+    // ★ M5 / CodeRabbit r4838290101：先原子写入 drop 登记（含 summary: null）；
+    //   只有写入成功后才清理旧版独立未提升摘要，失败时保留此前待执行请求及其摘要。
+    const okPend = writeContextPending(r.dataRoot, r.sessionKey, { mode: 'drop', keep: 0, at: Date.now(), sessionId: sid, summary: null });
     if (!okPend) {
-      return { ok: false, msg: '丢弃登记写入失败（磁盘/权限问题），请重试。' };
+      return { ok: false, msg: '丢弃登记写入失败（磁盘/权限问题），原有待执行请求保持不变，请重试。' };
     }
+    clearUnpromotedSummary(r.dataRoot, r.sessionKey, sid);
     if (a.note) appendContextMemo(r.dataRoot, r.sessionKey, String(a.note));
     return { ok: true, msg: '已登记丢弃：下一个回合开始时执行'
       + (a.note ? '（要点已存进你的备忘）' : '（本次没写要点；丢弃后这些历史就找不回来了，建议带 note）') };

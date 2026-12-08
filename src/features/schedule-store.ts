@@ -278,6 +278,14 @@ export function configureScheduleStore(dataDir: string, logger?: Logger, ns?: st
   return s;
 }
 
+/** 仅按已注册 ns 精确查找定时器存储，不回退到全局 primary（供多实例面板路由防串号） */
+export function findScheduleStoreByNs(ns: string): ScheduleStore | undefined {
+  const k = String(ns || '').trim();
+  if (!k) return undefined;
+  const p = _primaryByNs.get(k);
+  return p ? _stores.get(p) : undefined;
+}
+
 /** 获取实例。带 dataDir → 按目录取(不在则容错新建); 带 ns → 按该实例 primary; 无参 → 全局 primary。 */
 export function getScheduleStore(dataDir?: string, logger?: Logger, ns?: string): ScheduleStore {
   if (dataDir) {

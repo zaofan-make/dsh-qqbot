@@ -92,6 +92,30 @@ describe('PR #130 · normalizeKeep 与上下文摘要生命周期', () => {
     clearSessionCompactArtifacts(root, key, 'sess-1');
     expect(readReadySummary(root, key, 'sess-1')).toBeUndefined();
   });
+
+  it('inlineSummary 原子提交单元与读失败/损坏文件不误删', () => {
+    const root = mkdtempSync(join(tmpdir(), 'qbsum-inline-'));
+    const key = 'group:g3';
+
+    // inlineSummary = null 时明确不提升残留 .summary.txt
+    expect(writeContextSummary(root, key, 'stale-legacy', 'sess-1')).toBe(true);
+    expect(promoteContextSummary(root, key, 'sess-1', null)).toBe(false);
+    expect(readReadySummary(root, key, 'sess-1')).toBeUndefined();
+
+    // inlineSummary 有值时直接提升到 ready（无需独立 .summary.txt）
+    expect(promoteContextSummary(root, key, 'sess-1', {
+      id: 'id123456', sessionId: 'sess-1', text: 'inline-summary-A', at: Date.now(),
+    })).toBe(true);
+    expect(readReadySummary(root, key, 'sess-1')?.text).toBe('inline-summary-A');
+    expect(readReadySummary(root, key, 'sess-1')?.id).toBe('id123456');
+
+    // 文件损坏（无法确认 sessionId）时，带 expectSessionId 的 dropReadySummary 不允许误删
+    const readyPath = join(root, '.qqbot', 'pending-compact', 'group_g3.summary.ready.txt');
+    writeFileSync(readyPath, '{broken-json', 'utf8');
+    dropReadySummary(root, key, 'sess-1');
+    // 文件仍保留在盘上（未被当成"不存在/已匹配"删掉）
+    expect(() => writeFileSync(readyPath, '{broken-json', { flag: 'r+' })).not.toThrow();
+  });
 });
 
 describe('PR #130 · contextless-trim keep:0 边界（M2）', () => {

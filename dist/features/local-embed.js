@@ -200,6 +200,7 @@ export function createLocalEmbedder(opts = {}) {
             return undefined;
         if (!(await load()))
             return undefined;
+        const runGen = gen;
         if (!extractor && lexical && isLexAllowed()) {
             try {
                 return texts.map((t) => lexical.embedOne(t));
@@ -209,18 +210,23 @@ export function createLocalEmbedder(opts = {}) {
                 return undefined;
             }
         }
-        if (!extractor)
+        const fn = extractor;
+        if (!fn)
             return undefined;
         try {
             const input = texts.map((t) => (isQuery ? QUERY_PREFIX + t : t));
             // bge-zh: CLS pooling + 归一化(点积即余弦)
-            const out = await extractor(input, { pooling: 'cls', normalize: true });
+            const out = await fn(input, { pooling: 'cls', normalize: true });
+            if (runGen !== gen)
+                return undefined; // 推理期间发生 reset()，丢弃过期结果防跨空间混算
             const arr = out.tolist();
             if (dims === undefined && Array.isArray(arr[0]))
                 dims = arr[0].length;
             return arr;
         }
         catch (e) {
+            if (runGen !== gen)
+                return undefined;
             logger?.warn(`[im-qqbot] 智能回复推理失败: ${e instanceof Error ? e.message : String(e)}`);
             return undefined;
         }

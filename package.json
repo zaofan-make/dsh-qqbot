@@ -125,9 +125,6 @@
     "@deepseek-ai/dsh-agent": {
       "optional": true
     },
-    "@deepseek-ai/dsh-client-ui-slots": {
-      "optional": true
-    },
     "@deepseek-ai/dsh-session": {
       "optional": true
     },
@@ -135,9 +132,6 @@
       "optional": true
     },
     "@deepseek-ai/dsh-llm": {
-      "optional": true
-    },
-    "@deepseek-ai/dsh-tools": {
       "optional": true
     }
   },

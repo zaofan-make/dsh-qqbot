@@ -11,7 +11,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { getStickerStore } from '@zaofan/dsh-qqbot/sticker-store';
-import { getScheduleStore } from '@zaofan/dsh-qqbot/schedule-store';
+import { getScheduleStore, findScheduleStoreByNs } from '@zaofan/dsh-qqbot/schedule-store';
 
 export const name = 'qqbot-settings';
 /**
@@ -1269,16 +1269,31 @@ export function apply(ctx) {
   });
 
   // ── 定时任务管理(会话内 AI 用 schedule_timer 建的: once/daily, .qqbot/timers.json) ──
-  // 多账号: ?schedDir= / body.schedDir 指定账号定时目录(join(cwd,'.qqbot')); 缺省 primary。
+  // 多账号: ?schedDir= / body.schedDir 指定账号定时目录(join(cwd,'.qqbot'));
+  //   或 ?ns= / body.ns 指定实例标识（先校验存在性并归一到实际 settingsNs / 数据根，找不到则拒绝，绝不回退首实例）。
   // 本页只管 查看/开关/删除(新建在 QQ 会话里让 AI 建)。
   function timerStoreOf(schedDir, ns) {
-    if (schedDir) return getScheduleStore(schedDir);
+    if (schedDir) return { store: getScheduleStore(schedDir) };
     const nsClean = String(ns || '').trim();
-    if (nsClean) return getScheduleStore(undefined, undefined, nsClean);
-    return getScheduleStore();
+    if (nsClean) {
+      if (!isKnownNs(nsClean)) {
+        return { error: '实例 ' + nsClean + ' 不存在（可能已被删除），请刷新面板重选实例', status: 404 };
+      }
+      const nsSet = settingsNsFor(nsClean);
+      // 1) 优先命中运行中实例按 settingsNs 注册的 store（与 bootstrap.ts 完全同源）
+      if (typeof findScheduleStoreByNs === 'function') {
+        const live = findScheduleStoreByNs(nsSet);
+        if (live) return { store: live };
+      }
+      // 2) 未启动/未注册时，按该实例自身的数据根显式打开 {dataRoot}/.qqbot
+      const dataRoot = resolveContextlessDataRoot(nsClean);
+      if (dataRoot) return { store: getScheduleStore(join(dataRoot, '.qqbot')) };
+      // 3) 显式指定了实例但无法定位目录 → 拒绝请求，禁止静默回退到首个实例
+      return { error: '实例 ' + nsClean + ' 尚未配置数据目录，无法定位其定时任务存储', status: 404 };
+    }
+    return { store: getScheduleStore() };
   }
-  function timerJobs(schedDir, ns) {
-    const store = timerStoreOf(schedDir, ns);
+  function timerJobs(store) {
     const now = Date.now();
     return store.list().map((j) => ({
       id: j.id, kind: j.kind, scope: j.scope, peerId: j.peerId,
@@ -1293,7 +1308,9 @@ export function apply(ctx) {
     if (req.method === 'POST') {
       const body = await readJsonBody(req);
       if (!body || typeof body.id !== 'string') return writeJson(res, 400, { error: 'id required' });
-      const store = timerStoreOf(typeof body.schedDir === 'string' ? body.schedDir : '', body.ns);
+      const resolved = timerStoreOf(typeof body.schedDir === 'string' ? body.schedDir : '', body.ns);
+      if (resolved.error) return writeJson(res, resolved.status || 404, { error: resolved.error });
+      const store = resolved.store;
       const removing = body.enabled === undefined;
       const ok = removing ? store.remove(body.id) : store.setEnabled(body.id, body.enabled === true);
       try { store.flush(); } catch { /* ignore */ }
@@ -1301,13 +1318,17 @@ export function apply(ctx) {
       return writeJson(res, 200, { ok: true });
     }
     const u = new URL(req.url ?? '/', 'http://x');
-    writeJson(res, 200, { jobs: timerJobs(dirOf(u, 'schedDir'), u.searchParams.get('ns') || '') });
+    const resolved = timerStoreOf(dirOf(u, 'schedDir'), u.searchParams.get('ns') || '');
+    if (resolved.error) return writeJson(res, resolved.status || 404, { error: resolved.error });
+    writeJson(res, 200, { jobs: timerJobs(resolved.store) });
   });
   // 开关: {id, enabled, schedDir?, ns?}
   route(ctx, 'POST', '/api/qqbot-settings/timers/toggle', async (req, res) => {
     const body = await readJsonBody(req);
     if (!body || typeof body.id !== 'string') return writeJson(res, 400, { error: 'id required' });
-    const store = timerStoreOf(typeof body.schedDir === 'string' ? body.schedDir : '', body.ns);
+    const resolved = timerStoreOf(typeof body.schedDir === 'string' ? body.schedDir : '', body.ns);
+    if (resolved.error) return writeJson(res, resolved.status || 404, { error: resolved.error });
+    const store = resolved.store;
     const ok = store.setEnabled(body.id, body.enabled === true);
     try { store.flush(); } catch { /* ignore */ }
     if (!ok) return writeJson(res, 404, { error: '任务不存在' });
@@ -1317,7 +1338,9 @@ export function apply(ctx) {
   route(ctx, 'POST', '/api/qqbot-settings/timers/delete', async (req, res) => {
     const body = await readJsonBody(req);
     if (!body || typeof body.id !== 'string') return writeJson(res, 400, { error: 'id required' });
-    const store = timerStoreOf(typeof body.schedDir === 'string' ? body.schedDir : '', body.ns);
+    const resolved = timerStoreOf(typeof body.schedDir === 'string' ? body.schedDir : '', body.ns);
+    if (resolved.error) return writeJson(res, resolved.status || 404, { error: resolved.error });
+    const store = resolved.store;
     const ok = store.remove(body.id);
     try { store.flush(); } catch { /* ignore */ }
     if (!ok) return writeJson(res, 404, { error: '任务不存在' });

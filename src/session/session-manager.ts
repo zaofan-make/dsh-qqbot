@@ -2311,7 +2311,9 @@ export class SessionManager {
                 //   ② promoteContextSummary 校验 sessionId 并在同会话已有未交付 ready 时合并两份正文；
                 //   ③ 提升成功后立刻在本回合 dec.messages 注入（文件留到下回合开头按 surface 复核再删）。
                 const sidNow = String((agent?.session as { id?: string } | undefined)?.id ?? '');
-                const promoted = promoteContextSummary(dataRootSmart, skSmart, sidNow);
+                const promoted = req.mode === 'drop'
+                  ? false
+                  : promoteContextSummary(dataRootSmart, skSmart, sidNow, req.summary);
                 if (promoted) {
                   const justReady = readReadySummary(dataRootSmart, skSmart, sidNow);
                   if (justReady) {
