@@ -5947,6 +5947,104 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
     }
   });
 
+  // ══ 扩展示例自动更新名单 & 手动覆盖铺设（2026-12-08）═══════════════════════
+  //   GET  …/example-sync?ns=…       → 扫描当前插件包 examples/ 与目标机器人扩展目录对比 + 返回已勾选名单
+  //   POST …/example-sync/save       → { ns, items: string[] } 保存该机器人的自动更新名单（默认全不开）
+  //   POST …/example-sync/apply      → { ns, items: string[], save?: boolean } 立即将所选示例覆盖铺到该机器人扩展目录
+  function resolveExampleSyncRoot(ns) {
+    const nsClean = String(ns || '').trim();
+    if (nsClean && !isKnownNs(nsClean)) {
+      return { error: '实例 ' + nsClean + ' 不存在（可能已被删除），请刷新面板重选实例', status: 404 };
+    }
+    const dataRoot = resolveContextlessDataRoot(nsClean);
+    if (!dataRoot) {
+      return {
+        error: nsClean ? ('实例 ' + nsClean + ' 尚未配置数据目录，无法定位扩展目录') : '当前没有可用的机器人数据目录',
+        status: 400,
+      };
+    }
+    return { dataRoot };
+  }
+  function readPkgVersion() {
+    try {
+      const p = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
+      return String(p?.version || '');
+    } catch { return ''; }
+  }
+  function publicExampleItems(items) {
+    return (items || []).map((x) => ({
+      id: x.id,
+      category: x.category,
+      relPath: x.relPath,
+      summary: x.summary,
+      status: x.status,
+      ...(x.packed ? { packed: true } : {}),
+    }));
+  }
+  route(ctx, 'GET', '/api/qqbot-settings/example-sync', async (req, res) => {
+    let ns = '';
+    try { ns = String(new URL(req.url ?? '/', 'http://x').searchParams.get('ns') || '').trim(); } catch { ns = ''; }
+    const resolved = resolveExampleSyncRoot(ns);
+    if (resolved.error) return writeJson(res, resolved.status || 400, { ok: false, error: resolved.error });
+    try {
+      const mod = await import('./dist/features/extension-store.js');
+      const cat = mod.listExampleCatalog(resolved.dataRoot);
+      const selected = mod.readExampleAutoUpdateList(resolved.dataRoot);
+      return writeJson(res, 200, {
+        ok: true,
+        pkgVersion: readPkgVersion(),
+        dataRoot: resolved.dataRoot,
+        extDir: join(resolved.dataRoot, '.qqbot-extensions'),
+        categories: cat.categories,
+        items: publicExampleItems(cat.items),
+        selected,
+      });
+    } catch (e) {
+      return writeJson(res, 500, { ok: false, error: e instanceof Error ? e.message : String(e) });
+    }
+  });
+  route(ctx, 'POST', '/api/qqbot-settings/example-sync/save', async (req, res) => {
+    const body = await readJsonBody(req);
+    if (!body || !Array.isArray(body.items)) return writeJson(res, 400, { ok: false, error: 'items 数组必填' });
+    const resolved = resolveExampleSyncRoot(body.ns);
+    if (resolved.error) return writeJson(res, resolved.status || 400, { ok: false, error: resolved.error });
+    try {
+      const mod = await import('./dist/features/extension-store.js');
+      const selected = mod.writeExampleAutoUpdateList(resolved.dataRoot, body.items);
+      return writeJson(res, 200, { ok: true, dataRoot: resolved.dataRoot, selected });
+    } catch (e) {
+      return writeJson(res, 500, { ok: false, error: e instanceof Error ? e.message : String(e) });
+    }
+  });
+  route(ctx, 'POST', '/api/qqbot-settings/example-sync/apply', async (req, res) => {
+    const body = await readJsonBody(req);
+    if (!body || !Array.isArray(body.items)) return writeJson(res, 400, { ok: false, error: 'items 数组必填' });
+    const resolved = resolveExampleSyncRoot(body.ns);
+    if (resolved.error) return writeJson(res, resolved.status || 400, { ok: false, error: resolved.error });
+    try {
+      const mod = await import('./dist/features/extension-store.js');
+      let selected = mod.readExampleAutoUpdateList(resolved.dataRoot);
+      if (body.save === true) selected = mod.writeExampleAutoUpdateList(resolved.dataRoot, body.items);
+      const r = mod.applyExampleOverrides(resolved.dataRoot, body.items);
+      const cat = mod.listExampleCatalog(resolved.dataRoot);
+      return writeJson(res, 200, {
+        ok: true,
+        pkgVersion: readPkgVersion(),
+        dataRoot: resolved.dataRoot,
+        extDir: join(resolved.dataRoot, '.qqbot-extensions'),
+        updated: r.updated,
+        unchanged: r.unchanged,
+        skipped: r.skipped,
+        errors: r.errors,
+        categories: cat.categories,
+        items: publicExampleItems(cat.items),
+        selected,
+      });
+    } catch (e) {
+      return writeJson(res, 500, { ok: false, error: e instanceof Error ? e.message : String(e) });
+    }
+  });
+
   // ══ 扩展自己的配置（2026-10-26）：profile 级 / 数据根 双源 ══════════════════
   //   为什么要两套：
   //     scope=profile → {PROFILE_ROOT}/.qqbot-extensions/.state/ext-config/<id>.json

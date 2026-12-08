@@ -1994,7 +1994,178 @@ window.__ModuleLoader__.load({
         DOCK_CLASSES.map(function (c) { return classBlock('dock', c.key, c) }),
         h('div', { style: { fontSize: 12, color: T.text2, margin: '10px 0 20px', padding: '8px 10px', background: 'rgba(0,0,0,.03)', borderRadius: 8 } },
           '💡 自定义扩展的标签（' , h('code', null, '__qqsDockTabs'),
-          '）始终显示 —— 它们是你自己装的，不跟内置标签一起隐藏。'))
+          '）始终显示 —— 它们是你自己装的，不跟内置标签一起隐藏。'),
+        h(ExampleSyncSection, { ns: ns, acct: props && props.acct }))
+    }
+
+    // ══════════════════════════════════════════════════════════════════════
+    // 扩展示例自动更新名单 & 手动覆盖铺设（2026-12-08）
+    // ══════════════════════════════════════════════════════════════════════
+    var API_EXAMPLE_SYNC = 'api/qqbot-settings/example-sync'
+    function ExampleSyncSection(props) {
+      var ns = (props && props.ns) || ''
+      var acctId = (props && props.acct && props.acct.id) || ns || '当前机器人'
+      var [data, setData] = useState(null)
+      var [sel, setSel] = useState({})
+      var [savedKey, setSavedKey] = useState('')
+      var [busy, setBusy] = useState(false)
+      var [msg, setMsg] = useState('')
+      var [err, setErr] = useState('')
+
+      function mapFromList(arr) {
+        var m = {}
+        ;(arr || []).forEach(function (id) { if (id) m[id] = true })
+        return m
+      }
+      function sortedIds(m) {
+        return Object.keys(m || {}).filter(function (k) { return !!m[k] }).sort()
+      }
+      function loadExamples(keepMsg) {
+        var q = ns ? ('?ns=' + encodeURIComponent(ns)) : ''
+        setBusy(true); setErr('')
+        if (!keepMsg) setMsg('')
+        fetch(API_EXAMPLE_SYNC + q)
+          .then(function (r) { return r.json().catch(function () { return null }) })
+          .then(function (j) {
+            setBusy(false)
+            if (!j || !j.ok) { setErr((j && j.error) || '读取扩展示例清单失败'); return }
+            setData(j)
+            var m = mapFromList(j.selected || [])
+            setSel(m)
+            setSavedKey(sortedIds(m).join('\n'))
+          })
+          .catch(function (e) { setBusy(false); setErr('读取扩展示例清单失败: ' + (e && e.message)) })
+      }
+      useEffect(function () { loadExamples(false) }, [ns])
+
+      var curIds = sortedIds(sel)
+      var dirty = curIds.join('\n') !== savedKey
+      function toggleOne(id, checked) {
+        setSel(function (prev) {
+          var next = Object.assign({}, prev)
+          if (checked) next[id] = true
+          else delete next[id]
+          return next
+        })
+      }
+      function toggleCat(catItems, checked) {
+        setSel(function (prev) {
+          var next = Object.assign({}, prev)
+          catItems.forEach(function (it) {
+            if (it.packed) return
+            if (checked) next[it.id] = true
+            else delete next[it.id]
+          })
+          return next
+        })
+      }
+      function pickOutdated() {
+        if (!data || !Array.isArray(data.items)) return
+        setSel(function (prev) {
+          var next = Object.assign({}, prev)
+          data.items.forEach(function (it) {
+            if (!it.packed && it.status === 'outdated') next[it.id] = true
+          })
+          return next
+        })
+      }
+      function clearAll() { setSel({}) }
+      function saveList() {
+        if (busy) return
+        setBusy(true); setMsg('保存中…'); setErr('')
+        fetch(API_EXAMPLE_SYNC + '/save', {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ ns: ns || undefined, items: curIds }),
+        }).then(function (r) { return r.json().catch(function () { return null }) }).then(function (j) {
+          setBusy(false)
+          if (!j || !j.ok) { setErr((j && j.error) || '保存失败'); setMsg(''); return }
+          var m = mapFromList(j.selected || [])
+          setSel(m); setSavedKey(sortedIds(m).join('\n'))
+          setMsg('✓ 已保存自动更新名单（共 ' + (j.selected || []).length + ' 项，下次插件更新重启时自动覆盖铺设）')
+        }).catch(function (e) { setBusy(false); setErr('保存失败: ' + (e && e.message)); setMsg('') })
+      }
+      function applyNow() {
+        if (busy) return
+        if (!curIds.length) { setMsg('请先勾选需要覆盖更新的扩展示例'); return }
+        setBusy(true); setMsg('正在覆盖铺设 ' + curIds.length + ' 项…'); setErr('')
+        fetch(API_EXAMPLE_SYNC + '/apply', {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ ns: ns || undefined, items: curIds, save: dirty }),
+        }).then(function (r) { return r.json().catch(function () { return null }) }).then(function (j) {
+          setBusy(false)
+          if (!j || !j.ok) { setErr((j && j.error) || '覆盖更新失败'); setMsg(''); return }
+          setData(j)
+          if (dirty) {
+            var m = mapFromList(j.selected || [])
+            setSel(m); setSavedKey(sortedIds(m).join('\n'))
+          }
+          var u = (j.updated || []).length
+          var un = (j.unchanged || []).length
+          var sk = (j.skipped || []).length
+          var er = (j.errors || []).length
+          var parts = ['已覆盖更新 ' + u + ' 个']
+          if (un) parts.push('内容一致跳过 ' + un + ' 个')
+          if (sk) parts.push('冲突/缺失跳过 ' + sk + ' 个')
+          if (er) parts.push('失败 ' + er + ' 个')
+          setMsg((er ? '⚠ ' : '✓ ') + parts.join('，') + (u > 0 ? '（工具可调 tools_reload 立即生效，钩子/中间件重启后生效）' : ''))
+        }).catch(function (e) { setBusy(false); setErr('覆盖更新失败: ' + (e && e.message)); setMsg('') })
+      }
+
+      var badgeStyle = function (st, packed) {
+        if (packed) return { bg: 'rgba(139,92,246,.14)', fg: '#6d28d9', text: '扩展包已提供' }
+        if (st === 'synced') return { bg: 'rgba(16,185,129,.14)', fg: '#047857', text: '已同步' }
+        if (st === 'outdated') return { bg: 'rgba(245,158,11,.18)', fg: '#b45309', text: '有更新/不同' }
+        return { bg: 'rgba(100,116,139,.12)', fg: '#475569', text: '未安装' }
+      }
+
+      var items = (data && Array.isArray(data.items)) ? data.items : []
+      var cats = (data && Array.isArray(data.categories)) ? data.categories : []
+      var outdatedCnt = items.filter(function (x) { return !x.packed && x.status === 'outdated' }).length
+
+      return h('div', { style: { marginTop: 22, paddingTop: 16, borderTop: '1px solid rgba(0,0,0,.08)' } },
+        h('h3', { style: { margin: '0 0 6px' } },
+          '扩展示例自动更新（覆盖铺设）',
+          data && data.pkgVersion ? h('span', { style: { fontSize: 12, fontWeight: 500, color: T.text2, marginLeft: 8 } }, '包版本 v' + data.pkgVersion) : null),
+        h('div', { style: { fontSize: 12, color: T.text2, lineHeight: 1.7, margin: '0 0 10px' } },
+          '检测当前版本 ', h('code', null, 'examples/'), ' 目录中的所有扩展示例，默认', h('strong', null, '全部不勾选'), '（绝不擅自覆盖你改过的文件）。',
+          h('br'), '· 勾选并保存后，下次插件更新重启时会自动把已勾选项覆盖铺设到当前机器人（', h('strong', null, acctId), '）。',
+          h('br'), '· 点「立即覆盖更新」会马上把已勾选的示例覆盖写入下方目标扩展目录。',
+          data && data.extDir ? h('div', { style: { marginTop: 4, color: '#6d28d9', wordBreak: 'break-all' } }, '目标扩展目录：', h('code', null, data.extDir)) : null),
+        h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', margin: '10px 0 8px' } },
+          h(SButton, { variant: 'primary', disabled: busy, onClick: saveList }, dirty ? ('保存自动更新名单(' + curIds.length + ' 项*)') : ('保存自动更新名单(' + curIds.length + ' 项)')),
+          h(SButton, { variant: 'ghost', disabled: busy || !curIds.length, onClick: applyNow }, '立即覆盖更新已勾选(' + curIds.length + ')'),
+          outdatedCnt > 0 ? h(SButton, { variant: 'ghost', disabled: busy, onClick: pickOutdated }, '勾选有更新(' + outdatedCnt + ')') : null,
+          curIds.length > 0 ? h(SButton, { variant: 'ghost', disabled: busy, onClick: clearAll }, '全不选') : null,
+          h(SButton, { variant: 'ghost', disabled: busy, onClick: function () { loadExamples(false) } }, '刷新检测')),
+        err ? h('div', { style: { fontSize: 12, color: '#dc2626', margin: '6px 0' } }, '✗ ', err) : null,
+        msg ? h('div', { style: { fontSize: 12, color: T.text2, margin: '6px 0' } }, msg) : null,
+        !data && !err ? h('div', { style: { fontSize: 12, color: T.text2, padding: '8px 0' } }, '正在扫描当前版本 examples 目录…') : null,
+        cats.map(function (cat) {
+          var list = items.filter(function (it) { return it.category === cat.key })
+          var selectable = list.filter(function (it) { return !it.packed })
+          var selCount = selectable.filter(function (it) { return !!sel[it.id] }).length
+          var allOn = selectable.length > 0 && selCount === selectable.length
+          return h('div', { key: 'excat:' + cat.key, style: { border: '1px solid rgba(0,0,0,.08)', borderRadius: 12, margin: '10px 0', overflow: 'hidden' } },
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, padding: '9px 12px', background: 'rgba(125,211,252,.10)' } },
+              h('label', { style: { display: 'flex', alignItems: 'center', gap: 8, cursor: selectable.length ? 'pointer' : 'default', fontWeight: 700, fontSize: 14 } },
+                h('input', { type: 'checkbox', checked: allOn, disabled: !selectable.length, onChange: function (e) { toggleCat(list, e.target.checked) } }),
+                cat.label),
+              h('span', { style: { fontSize: 11, color: T.text2 } }, selCount ? ('已勾选 ' + selCount + '/' + selectable.length) : ('未勾选（共 ' + list.length + ' 个）')),
+              h('span', { style: { fontSize: 11, color: T.text2, marginLeft: 'auto' } }, cat.desc || '')),
+            h('div', { style: { padding: '6px 8px 10px' } },
+              list.map(function (it) {
+                var on = !!sel[it.id]
+                var b = badgeStyle(it.status, it.packed)
+                return h('label', {
+                  key: it.id,
+                  style: { display: 'flex', alignItems: 'center', gap: 8, padding: '5px 8px', fontSize: 13, cursor: it.packed ? 'not-allowed' : 'pointer', borderRadius: 8, opacity: it.packed ? 0.6 : 1, background: on ? 'rgba(56,189,248,.08)' : 'transparent' },
+                },
+                  h('input', { type: 'checkbox', checked: on, disabled: !!it.packed, onChange: function (e) { toggleOne(it.id, e.target.checked) } }),
+                  h('span', { style: { fontFamily: 'monospace', fontSize: 12, fontWeight: 600, color: T.text, whiteSpace: 'nowrap' } }, it.relPath),
+                  h('span', { style: { fontSize: 11, padding: '1px 6px', borderRadius: 6, background: b.bg, color: b.fg, whiteSpace: 'nowrap', flexShrink: 0 } }, b.text),
+                  it.summary ? h('span', { style: { fontSize: 11, color: T.text2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginLeft: 'auto', maxWidth: '48%' }, title: it.summary }, it.summary) : null)
+              })))
+        }))
     }
 
     // ── 定时任务页(管理 AI 在 QQ 会话里建的定时任务: 一次性/每天) ──

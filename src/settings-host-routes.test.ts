@@ -139,4 +139,50 @@ describe('QQBot settings host routes', () => {
     // Restore empty patch for any subsequent tests
     writeFileSync(join(profile, 'cordis.patch.yml'), '[]\n');
   });
+
+  it('serves example-sync list/save/apply for a target bot and rejects unknown ns', async () => {
+    const profile = join(root, 'profiles', 'web');
+    const botRoot = join(root, 'bot-ex');
+    mkdirSync(join(botRoot, '.qqbot-extensions', 'tools'), { recursive: true });
+    writeFileSync(join(botRoot, '.qqbot-extensions', 'tools', 'vote.mjs'), '// stale-vote', 'utf8');
+    writeFileSync(join(profile, 'cordis.patch.yml'), [
+      '- insert:',
+      "    - id: 'im-qqbot-ex'",
+      "      name: '@zaofan/dsh-qqbot'",
+      '      config:',
+      "        settingsNs: 'im-qqbot-ex'",
+      `        dataRoot: '${botRoot.replace(/'/g, "''")}'`,
+      '',
+    ].join('\n'));
+
+    // Unknown ns rejected with 404
+    expect(await request('GET', '/api/qqbot-settings/example-sync?ns=unknown-bot')).toMatchObject({ status: 404 });
+    expect(await request('POST', '/api/qqbot-settings/example-sync/apply', { ns: 'unknown-bot', items: ['tools/vote.mjs'] })).toMatchObject({ status: 404 });
+
+    // GET detects outdated vote.mjs and default empty selection
+    const g0 = await request('GET', '/api/qqbot-settings/example-sync?ns=im-qqbot-ex');
+    expect(g0.status).toBe(200);
+    expect(g0.body.ok).toBe(true);
+    expect(g0.body.selected).toEqual([]);
+    expect(g0.body.items.find((x: { id: string }) => x.id === 'tools/vote.mjs')?.status).toBe('outdated');
+
+    // POST save stores opt-in auto-update list
+    const s1 = await request('POST', '/api/qqbot-settings/example-sync/save', {
+      ns: 'im-qqbot-ex',
+      items: ['tools/vote.mjs'],
+    });
+    expect(s1.status).toBe(200);
+    expect(s1.body.selected).toEqual(['tools/vote.mjs']);
+
+    // POST apply overwrites vote.mjs and reports synced
+    const a1 = await request('POST', '/api/qqbot-settings/example-sync/apply', {
+      ns: 'im-qqbot-ex',
+      items: ['tools/vote.mjs'],
+    });
+    expect(a1.status).toBe(200);
+    expect(a1.body.updated).toEqual(['tools/vote.mjs']);
+    expect(a1.body.items.find((x: { id: string }) => x.id === 'tools/vote.mjs')?.status).toBe('synced');
+
+    writeFileSync(join(profile, 'cordis.patch.yml'), '[]\n');
+  });
 });

@@ -8,7 +8,7 @@
  *   5. vote.mjs：到期并发点击只结算一次、action=end 对到期未结算投票不误报「此前已结束」。
  */
 import { describe, expect, it } from 'vitest';
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -29,6 +29,13 @@ import {
   resetAllEmbedders,
   setLexicalFallback,
 } from './local-embed.js';
+import {
+  listExampleCatalog,
+  readExampleAutoUpdateList,
+  writeExampleAutoUpdateList,
+  applyExampleOverrides,
+  seedExampleTools,
+} from './extension-store.js';
 
 describe('PR #130 · normalizeKeep 与上下文摘要生命周期', () => {
   it('normalizeKeep：null / 空串 / false / undefined 回落默认值，0 原样保留', () => {
@@ -355,5 +362,55 @@ describe('PR #130 · session_watch_lib 防引用自环与父会话回灌自愈',
     expect(childFollowups.length).toBe(1);
 
     await lib.unregister(childId);
+  });
+});
+
+describe('PR #130 · 扩展示例清单检测、自动更新名单与覆盖铺设', () => {
+  it('默认全不勾选；保存名单过滤非法路径；seedExampleTools 只覆盖名单内文件且不碰未勾选文件', () => {
+    const root = mkdtempSync(join(tmpdir(), 'qbexsync-'));
+    const noopLog = { info: () => {}, warn: () => {}, debug: () => {}, error: () => {} };
+
+    // 1) 默认全不勾选
+    expect(readExampleAutoUpdateList(root)).toEqual([]);
+    const cat0 = listExampleCatalog(root);
+    expect(cat0.items.some((x) => x.id === 'tools/session_create.mjs')).toBe(true);
+    expect(cat0.items.some((x) => x.id === 'tools/lib/session_watch_lib.mjs')).toBe(true);
+    expect(cat0.items.every((x) => x.status === 'missing')).toBe(true);
+
+    // 2) 先写入两份"用户旧版"扩展：session_create.mjs（将加入名单）与 vote.mjs（不加名单）
+    const toolsDir = join(root, '.qqbot-extensions', 'tools');
+    mkdirSync(toolsDir, { recursive: true });
+    writeFileSync(join(toolsDir, 'session_create.mjs'), '// old-user-copy', 'utf8');
+    writeFileSync(join(toolsDir, 'vote.mjs'), '// custom-user-vote', 'utf8');
+
+    const cat1 = listExampleCatalog(root);
+    expect(cat1.items.find((x) => x.id === 'tools/session_create.mjs')?.status).toBe('outdated');
+    expect(cat1.items.find((x) => x.id === 'tools/vote.mjs')?.status).toBe('outdated');
+
+    // 3) 保存名单时过滤掉路径穿越与不存在项
+    const saved = writeExampleAutoUpdateList(root, [
+      'tools/session_create.mjs',
+      'tools/lib/session_watch_lib.mjs',
+      '../../evil.mjs',
+      'tools/nonexistent.mjs',
+    ]);
+    expect(saved).toEqual(['tools/session_create.mjs', 'tools/lib/session_watch_lib.mjs']);
+    expect(readExampleAutoUpdateList(root)).toEqual(saved);
+
+    // 4) seedExampleTools：覆盖名单里的 session_create.mjs，保留未勾选的 vote.mjs
+    seedExampleTools(root, noopLog);
+    expect(readFileSync(join(toolsDir, 'session_create.mjs'), 'utf8')).not.toBe('// old-user-copy');
+    expect(readFileSync(join(toolsDir, 'vote.mjs'), 'utf8')).toBe('// custom-user-vote');
+
+    const cat2 = listExampleCatalog(root);
+    expect(cat2.items.find((x) => x.id === 'tools/session_create.mjs')?.status).toBe('synced');
+    expect(cat2.items.find((x) => x.id === 'tools/vote.mjs')?.status).toBe('outdated');
+
+    // 5) 手动 applyExampleOverrides：再次执行对已同步文件归入 unchanged，对 vote.mjs 覆盖更新
+    const r = applyExampleOverrides(root, ['tools/session_create.mjs', 'tools/vote.mjs', '../bad.mjs']);
+    expect(r.unchanged).toEqual(['tools/session_create.mjs']);
+    expect(r.updated).toEqual(['tools/vote.mjs']);
+    expect(r.skipped.some((s) => s.id === '../bad.mjs')).toBe(true);
+    expect(readFileSync(join(toolsDir, 'vote.mjs'), 'utf8')).not.toBe('// custom-user-vote');
   });
 });
