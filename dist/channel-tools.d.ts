@@ -21,66 +21,28 @@ export declare function readContextPending(dataRoot: string, sessionKey: string,
     summary?: string;
 } | undefined;
 export declare function clearContextPending(dataRoot: string, sessionKey: string): void;
-/** 摘要条目：`at` 是它被写下的时刻，用来和压缩水位比 */
-export interface ContextSummaryItem {
-    id: string;
-    text: string;
-    at: number;
-    sessionId?: string;
-}
 /**
- * 读取结果**必须分四种**，不能只返回数组：
- *   · `none`        确实没有（文件/目录都不在）—— 可以清恢复状态
- *   · `other-session` 有文件，但都是**别的会话**的（比如打开历史会话时读到当前会话的 key）
- *                     —— **绝不能清任何状态**
- *   · `error`       读/解析失败 —— 同样绝不清状态，只记诊断
- *   · `ok`          正常
+ * 内容指纹：用来在 surface 里认「这条摘要注入过没有」。
+ * 同一段文本永远算出同一个值 ⇒ 不需要额外存 id，也不需要担心正文后来被改写
+ * （图片路径改写发生在 surface 里，标记只算一次、存在正文里）。
  */
-export type ContextSummariesRead = {
-    kind: 'ok';
-    items: ContextSummaryItem[];
-} | {
-    kind: 'none';
-} | {
-    kind: 'other-session';
-} | {
-    kind: 'error';
-    error: unknown;
-};
-/** 压缩水位的读取结果，同样是三态（读失败不能当成「没有压过」） */
-export type CompactDoneRead = {
-    kind: 'ok';
-    at: number;
-} | {
-    kind: 'none';
-} | {
-    kind: 'error';
-    error: unknown;
-};
+export declare function summaryFingerprint(text: string): string;
 /**
- * 追加一条摘要（**一条一个文件，绝不覆盖旧的**）。
- * @returns 写成功返回条目（含 id / at），失败返回 undefined。调用方**必须看返回值**：
- *   写失败却照样登记压缩 = "历史被压掉了、摘要却拿不出来"，不可逆。
+ * 写入摘要（**覆盖式**，跟 `note_to_self` 一个路子：AI 只会写最新的一份，旧的没意义）。
+ * @returns 写成功与否；调用方必须看返回值：写失败就别登记压缩。
  */
-export declare function appendContextSummary(dataRoot: string, sessionKey: string, o: {
-    text: string;
-    sessionId?: string;
-}): ContextSummaryItem | undefined;
+export declare function writeContextSummary(dataRoot: string, sessionKey: string, text: string): boolean;
 /**
- * 读全部待交付摘要 —— **四态**。
- * 调用方必须区分：`none` 才可以清状态；`other-session` / `error` **一律不许动任何状态**
- * （打开历史会话时会读到当前会话的 key、临时 IO 错误也不代表摘要不存在）。
+ * 压缩**成功**后调用：把 `.summary.txt` 改名为 `.summary.ready.txt`（原子的一个 syscall）。
+ * @returns true = 提升成功；false = 没有摘要，或改名失败（调用方据此决定要不要保留 pending）
  */
-export declare function readContextSummaries(dataRoot: string, sessionKey: string, expectSessionId?: string): ContextSummariesRead;
-/** 删除一条已交付的摘要（只在确认它真的进了 surface 之后调） */
-export declare function dropContextSummary(dataRoot: string, sessionKey: string, id: string): void;
-/**
- * 抬高「压缩水位」= 这次压缩**真的成功了**。只有 `摘要.at <= 水位` 的摘要才允许交付。
- * ⚠️ 水位**只增不减**（并发/重放不能让它回退，否则已经交付过的判据会被推翻）。
- */
-export declare function markCompactDone(dataRoot: string, sessionKey: string, at?: number): boolean;
-/** 读压缩水位（三态：**读失败绝不能当成"没压过"**，否则会把可交付的摘要一直压着） */
-export declare function readCompactDone(dataRoot: string, sessionKey: string): CompactDoneRead;
+export declare function promoteContextSummary(dataRoot: string, sessionKey: string): boolean;
+/** 还有一份「写了但压缩还没成功」的摘要吗？（用来决定压缩成功后能不能清 pending） */
+export declare function hasUnpromotedSummary(dataRoot: string, sessionKey: string): boolean;
+/** 读待注入摘要（只读，不删）。没有 → undefined */
+export declare function readReadySummary(dataRoot: string, sessionKey: string): string | undefined;
+/** 交付完成（surface 里确认到了）→ 删掉 */
+export declare function dropReadySummary(dataRoot: string, sessionKey: string): void;
 export declare function setChannelBridge(b: QQChannel | undefined): void;
 /** 装载本插件时把 qqChannel 一并注入(由 dsh-qqbot setup 提供) */
 /**

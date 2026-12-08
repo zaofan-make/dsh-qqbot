@@ -509,206 +509,120 @@ export function clearContextPending(dataRoot, sessionKey) {
     catch { /* ignore */ }
 }
 /**
- * ★★ 2026-12-08（CodeRabbit 第五轮 · 存储模型重构）：摘要改成 **一条一个文件 + 一个「压缩水位」**。
+ * ★★ 2026-12-08（重构 · 极简版）：摘要就用**两个文件 + 一次改名**，不搞队列 / 水位 / 多态。
  *
- *   之前是「一个 summary.json + readyAt + unlock.json」这套打补丁拼出来的状态机，经不住推敲：
- *     · 第 N+1 回合刚压完 S1（等 N+2 交付），同一回合又登记 S2 ⇒ 唯一那个文件被 S2 **覆盖**，
- *       S1 永远不会交付，而它描述的历史已经退出 surface（不可逆）；
- *     · 读取失败 / 会话 id 不匹配 都被当成「没有摘要」⇒ 顺手把恢复标记清掉；
- *     · 解锁失败后只留 pending，可下一回合 `trimHistoryForContextless` 很可能直接返回 false
- *       （历史已经被替换、没有可裁的了），"再试一次解锁"这条路根本走不到。
+ *   需求本来就一句话：AI 写一段总结 → 压缩执行完 → 下一个回合开头念一遍。
+ *   所以：
+ *     · `<key>.summary.txt`        压缩前的总结（context_compact 写，覆盖式）
+ *     · `<key>.summary.ready.txt`  压缩**已完成**的凭证（由 `.txt` 改名而来 —— 原子的一个 syscall）
  *
- *   现在只有两样东西：
- *     ① `<key>.s.<id>.json` —— 一条摘要一个文件，写完即冻结（只读；交付后删除）。新摘要不会碰到旧摘要。
- *     ② `<key>.compact-done.json` —— **压缩水位**：最近一次压缩成功的时间戳（只增不减）。
- *   可交付判据只有一条：`摘要.at <= 水位`。于是
- *     · 「解锁」不再需要改摘要文件（只读也没关系），只需写一个水位文件；
- *     · 水位写失败 → pending 改成 `phase:'compacted'`（下回合入口补记），**不依赖再裁一次**；
- *     · 读取失败一律**不动任何状态**（三态返回，调用方自己判）。
+ *   每回合入口只做三件事：
+ *     ① 有 `.ready.txt` → 读出来注入（正文里带一个「按内容算出的稳定标记」）；
+ *     ② 上一回合注入过、surface 里能找到那个标记 → 删文件（确认交付）；
+ *     ③ 找不到 → 说明那回合被取消了，原地再注一次。
+ *
+ *   为什么不排队：只有**最新一份**总结有意义（它描述的是"即将被压掉的历史"）。真怕丢旧的，
+ *     写新摘要时把还没交付的那份正文并进来就行 —— 一行 if，比队列简单一万倍。
+ *   为什么不搞水位 / phase：`rename` 成功本身就是"压缩已完成"的凭证；
+ *     失败就**不清 pending**，下回合原样再试，不需要第二个状态文件。
  */
-function ctxPendingDir(dataRoot) {
+function ctxSummaryDir(dataRoot) {
     return join(dataRoot, '.qqbot', 'pending-compact');
 }
 function safeKeyOf(sessionKey) {
     return String(sessionKey).replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 60);
 }
-function summaryBodyPath(dataRoot, sessionKey, id) {
-    return join(ctxPendingDir(dataRoot), safeKeyOf(sessionKey) + '.s.' + id + '.json');
+function summaryTextPath(dataRoot, sessionKey) {
+    return join(ctxSummaryDir(dataRoot), safeKeyOf(sessionKey) + '.summary.txt');
 }
-function ctxDonePath(dataRoot, sessionKey) {
-    return join(ctxPendingDir(dataRoot), safeKeyOf(sessionKey) + '.compact-done.json');
+function summaryReadyPath(dataRoot, sessionKey) {
+    return join(ctxSummaryDir(dataRoot), safeKeyOf(sessionKey) + '.summary.ready.txt');
 }
-/** 文件"本来就不存在"= 正常（没有摘要），不算故障 */
+/**
+ * 内容指纹：用来在 surface 里认「这条摘要注入过没有」。
+ * 同一段文本永远算出同一个值 ⇒ 不需要额外存 id，也不需要担心正文后来被改写
+ * （图片路径改写发生在 surface 里，标记只算一次、存在正文里）。
+ */
+export function summaryFingerprint(text) {
+    let h = 5381;
+    for (let i = 0; i < text.length; i++)
+        h = ((h * 33) ^ text.charCodeAt(i)) >>> 0;
+    return h.toString(36);
+}
+/** 诊断：摘要相关失败**不许静默**（只记操作/会话键/错误码，绝不记摘要正文） */
+function sumDiag(op, sessionKey, err) {
+    try {
+        const msg = err instanceof Error ? err.message : String(err ?? '');
+        diagWrite('qqbot-context-summary', `[${new Date().toISOString()}] ${op} key=${String(sessionKey).slice(0, 40)} err=${msg.slice(0, 160)}`);
+    }
+    catch { /* 诊断本身失败不能影响主链 */ }
+}
+/** 退回"文件不存在"= 正常（没有摘要），不算故障 */
 function isNoent(e) {
     return !!e && typeof e === 'object' && e.code === 'ENOENT';
 }
 /**
- * ★ 2026-12-08（CodeRabbit Minor）：摘要存储相关分支**不许静默 return false**。
- *   调用方只看布尔值，根本分不清"本来就没有摘要"和"权限/磁盘/JSON 坏了"。
- *   于是磁盘满、文件被改成只读、JSON 被写坏这些故障全都表现成"没摘要"——
- *   压缩照样做、摘要悄悄没了，事后一点线索都没有。
- *   这里统一落一条诊断（**只记操作/会话键/错误码，绝不记摘要正文**）。
+ * 写入摘要（**覆盖式**，跟 `note_to_self` 一个路子：AI 只会写最新的一份，旧的没意义）。
+ * @returns 写成功与否；调用方必须看返回值：写失败就别登记压缩。
  */
-function sumDiag(op, sessionKey, err, extra) {
+export function writeContextSummary(dataRoot, sessionKey, text) {
     try {
-        const msg = err instanceof Error ? err.message : String(err ?? '');
-        diagWrite('qqbot-context-summary', `[${new Date().toISOString()}] ${op} key=${String(sessionKey).slice(0, 40)} err=${msg.slice(0, 160)}${extra ? ' ' + extra : ''}`);
-    }
-    catch { /* 诊断本身失败不能影响主链 */ }
-}
-/** 摘要代号：注入时写进正文当**稳定标记**，交付确认只看它（正文后续可能被图片路径改写） */
-function newSummaryId() {
-    return Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
-}
-/**
- * @returns 是否写成功。★ 2026-12-08（CodeRabbit Major）：**调用方必须看返回值** ——
- *   写失败却照样登记压缩，就等于"历史被压掉了、摘要却拿不出来"，不可逆。
- */
-/**
- * ★ 2026-12-08（CodeRabbit Minor）：**摘要文件一律原子写**（tmp → rename）。
- *   原来直接 `writeFileSync(同一个路径)`：写到一半失败（磁盘满 / 进程被杀）会留下
- *   **半截 JSON**，而这是唯一一份摘要副本 —— 下次 `readContextSummary` 解析失败，
- *   摘要就彻底没了。rename 在同一分区上是原子的：要么是旧版全文，要么是新版全文。
- */
-function writeJsonAtomic(p, o) {
-    const tmp = p + '.tmp';
-    writeFileSync(tmp, JSON.stringify(o), 'utf8');
-    renameSync(tmp, p);
-}
-/**
- * 追加一条摘要（**一条一个文件，绝不覆盖旧的**）。
- * @returns 写成功返回条目（含 id / at），失败返回 undefined。调用方**必须看返回值**：
- *   写失败却照样登记压缩 = "历史被压掉了、摘要却拿不出来"，不可逆。
- */
-export function appendContextSummary(dataRoot, sessionKey, o) {
-    const text = String(o.text ?? '');
-    if (!text.trim() || !dataRoot || !sessionKey)
-        return undefined;
-    const id = newSummaryId();
-    const sid = String(o.sessionId ?? '').trim();
-    const item = { id, text, at: Date.now(), ...(sid ? { sessionId: sid } : {}) };
-    try {
-        mkdirSync(ctxPendingDir(dataRoot), { recursive: true });
-        writeJsonAtomic(summaryBodyPath(dataRoot, sessionKey, id), item);
-        // 兜底上限：压缩长期失败时别让待交付摘要无限堆积（只留最新 8 条）
-        try {
-            const prefix = safeKeyOf(sessionKey) + '.s.';
-            const all = readdirSync(ctxPendingDir(dataRoot))
-                .filter((n) => n.startsWith(prefix) && n.endsWith('.json'))
-                .sort();
-            for (const n of all.slice(0, Math.max(0, all.length - 8))) {
-                rmSync(join(ctxPendingDir(dataRoot), n), { force: true });
-                sumDiag('append-trim', sessionKey, 'too-many-pending', n);
-            }
-        }
-        catch { /* 清理失败不影响写入 */ }
-        return item;
-    }
-    catch (e) {
-        sumDiag('append', sessionKey, e);
-        return undefined;
-    }
-}
-/**
- * 读全部待交付摘要 —— **四态**。
- * 调用方必须区分：`none` 才可以清状态；`other-session` / `error` **一律不许动任何状态**
- * （打开历史会话时会读到当前会话的 key、临时 IO 错误也不代表摘要不存在）。
- */
-export function readContextSummaries(dataRoot, sessionKey, expectSessionId) {
-    if (!dataRoot || !sessionKey)
-        return { kind: 'none' };
-    const dir = ctxPendingDir(dataRoot);
-    const prefix = safeKeyOf(sessionKey) + '.s.';
-    let names;
-    try {
-        names = readdirSync(dir).filter((n) => n.startsWith(prefix) && n.endsWith('.json'));
-    }
-    catch (e) {
-        if (isNoent(e))
-            return { kind: 'none' };
-        sumDiag('read-dir', sessionKey, e);
-        return { kind: 'error', error: e };
-    }
-    if (names.length === 0)
-        return { kind: 'none' };
-    const want = String(expectSessionId ?? '').trim();
-    const items = [];
-    let sawOther = false;
-    let firstErr;
-    for (const n of names) {
-        try {
-            const o = JSON.parse(readFileSync(join(dir, n), 'utf8'));
-            if (!o || !String(o.text ?? '').trim() || !o.id) {
-                sumDiag('read-invalid', sessionKey, 'empty-item', n);
-                continue;
-            }
-            const got = String(o.sessionId ?? '').trim();
-            if (want && got && got !== want) {
-                sawOther = true;
-                continue;
-            }
-            items.push({ id: String(o.id), text: String(o.text), at: Number(o.at) || 0, ...(got ? { sessionId: got } : {}) });
-        }
-        catch (e) {
-            // 并发交付刚好删掉这一个 —— 不算故障
-            if (isNoent(e))
-                continue;
-            if (firstErr === undefined)
-                firstErr = e;
-            sumDiag('read-item', sessionKey, e, n);
-        }
-    }
-    if (items.length === 0) {
-        if (firstErr !== undefined)
-            return { kind: 'error', error: firstErr };
-        return sawOther ? { kind: 'other-session' } : { kind: 'none' };
-    }
-    items.sort((a, b) => a.at - b.at);
-    return { kind: 'ok', items };
-}
-/** 删除一条已交付的摘要（只在确认它真的进了 surface 之后调） */
-export function dropContextSummary(dataRoot, sessionKey, id) {
-    try {
-        rmSync(summaryBodyPath(dataRoot, sessionKey, id), { force: true });
-    }
-    catch (e) {
-        sumDiag('drop', sessionKey, e, id);
-    }
-}
-/**
- * 抬高「压缩水位」= 这次压缩**真的成功了**。只有 `摘要.at <= 水位` 的摘要才允许交付。
- * ⚠️ 水位**只增不减**（并发/重放不能让它回退，否则已经交付过的判据会被推翻）。
- */
-export function markCompactDone(dataRoot, sessionKey, at) {
-    try {
-        mkdirSync(ctxPendingDir(dataRoot), { recursive: true });
-        const prev = readCompactDone(dataRoot, sessionKey);
-        const prevAt = prev.kind === 'ok' ? prev.at : 0;
-        const w = Math.max(Number(at) || Date.now(), prevAt);
-        writeJsonAtomic(ctxDonePath(dataRoot, sessionKey), { at: w });
+        mkdirSync(ctxSummaryDir(dataRoot), { recursive: true });
+        const tmp = summaryTextPath(dataRoot, sessionKey) + '.tmp';
+        writeFileSync(tmp, String(text ?? ''), 'utf8');
+        renameSync(tmp, summaryTextPath(dataRoot, sessionKey)); // 原子替换，不留半截文件
         return true;
     }
     catch (e) {
-        sumDiag('compact-done-write', sessionKey, e);
+        sumDiag('write', sessionKey, e);
         return false;
     }
 }
-/** 读压缩水位（三态：**读失败绝不能当成"没压过"**，否则会把可交付的摘要一直压着） */
-export function readCompactDone(dataRoot, sessionKey) {
-    if (!dataRoot || !sessionKey)
-        return { kind: 'none' };
+/**
+ * 压缩**成功**后调用：把 `.summary.txt` 改名为 `.summary.ready.txt`（原子的一个 syscall）。
+ * @returns true = 提升成功；false = 没有摘要，或改名失败（调用方据此决定要不要保留 pending）
+ */
+export function promoteContextSummary(dataRoot, sessionKey) {
+    const src = summaryTextPath(dataRoot, sessionKey);
     try {
-        const o = JSON.parse(readFileSync(ctxDonePath(dataRoot, sessionKey), 'utf8'));
-        const at = Number(o?.at);
-        if (!Number.isFinite(at) || at <= 0)
-            return { kind: 'none' };
-        return { kind: 'ok', at };
+        if (!existsSync(src))
+            return false;
+        renameSync(src, summaryReadyPath(dataRoot, sessionKey));
+        return true;
     }
     catch (e) {
-        if (isNoent(e))
-            return { kind: 'none' };
-        sumDiag('compact-done-read', sessionKey, e);
-        return { kind: 'error', error: e };
+        sumDiag('promote', sessionKey, e);
+        return false;
+    }
+}
+/** 还有一份「写了但压缩还没成功」的摘要吗？（用来决定压缩成功后能不能清 pending） */
+export function hasUnpromotedSummary(dataRoot, sessionKey) {
+    try {
+        return existsSync(summaryTextPath(dataRoot, sessionKey));
+    }
+    catch {
+        return false;
+    }
+}
+/** 读待注入摘要（只读，不删）。没有 → undefined */
+export function readReadySummary(dataRoot, sessionKey) {
+    try {
+        const t = readFileSync(summaryReadyPath(dataRoot, sessionKey), 'utf8');
+        return t.trim() ? t : undefined;
+    }
+    catch (e) {
+        if (!isNoent(e))
+            sumDiag('read-ready', sessionKey, e);
+        return undefined;
+    }
+}
+/** 交付完成（surface 里确认到了）→ 删掉 */
+export function dropReadySummary(dataRoot, sessionKey) {
+    try {
+        rmSync(summaryReadyPath(dataRoot, sessionKey), { force: true });
+    }
+    catch (e) {
+        sumDiag('drop', sessionKey, e);
     }
 }
 export function setChannelBridge(b) {
@@ -4201,8 +4115,10 @@ var contextCompactTool = defineTool({
         if (!r)
             return { ok: false, msg: '未找到当前会话' };
         const a = (args ?? {});
-        if (a.note)
-            appendContextMemo(r.dataRoot, r.sessionKey, String(a.note));
+        // ★ 2026-12-08（CodeRabbit Minor）：note 挪到**摘要 + 压缩登记都成功之后**再存 ——
+        //   否则摘要写失败 → 工具让模型重试 → 同一句话又被追加一条备忘（ID 不同、正文相同），
+        //   白占备忘条数上限。
+        const noteText = String(a.note ?? '').trim();
         // ★ 2026-12-08（主人要求）：详细摘要只随 pending 走 —— **不进长期备忘**，
         //   因为备忘每条都常驻注入、写长了会把每轮上下文撑大；摘要是一次性的。
         //   上限 8000 字（比 note 的 500 大得多，主人要求"允许写得很详细"）。
@@ -4211,10 +4127,8 @@ var contextCompactTool = defineTool({
         //   原来"一个 summary.json"在第 N+1 回合刚压完 S1、同一回合又登记 S2 时会把 S1 覆盖掉，
         //   S1 永远交付不了，而它描述的历史已经退出 surface。现在 S2 写自己那份，S1 的还在。
         if (summary) {
-            const item = appendContextSummary(r.dataRoot, r.sessionKey, {
-                text: summary, sessionId: execSessionId(exec) || undefined,
-            });
-            if (!item) {
+            const okSum = writeContextSummary(r.dataRoot, r.sessionKey, summary);
+            if (!okSum) {
                 return {
                     ok: false,
                     msg: '摘要写入失败（磁盘/权限问题），**本次没有登记压缩** —— 否则下回合会压掉历史却拿不出摘要。'
@@ -4224,8 +4138,10 @@ var contextCompactTool = defineTool({
         }
         // ★ Batch 2.8②：原来写 `Number(a.keep) || 3` —— 合法值 0（= 全清）是 falsy，会被错变成 3。
         writeContextPending(r.dataRoot, r.sessionKey, { mode: 'compact', keep: (() => { const n = Number(a.keep); return Number.isFinite(n) ? Math.max(0, Math.trunc(n)) : 3; })(), at: Date.now(), sessionId: execSessionId(exec) || undefined });
+        if (noteText)
+            appendContextMemo(r.dataRoot, r.sessionKey, noteText);
         return { ok: true, msg: '已登记压缩：下一个回合开始时执行'
-                + (a.note ? '（要点已存进你的备忘）' : '（本次没写要点；若压缩后有需要记住的，请带上 note）')
+                + (noteText ? '（要点已存进你的备忘）' : '（本次没写要点；若压缩后有需要记住的，请带上 note）')
                 + (summary ? '；详细摘要 ' + summary.length + ' 字，压缩完成后的下一个回合开头注入一次' : '') };
     },
 });

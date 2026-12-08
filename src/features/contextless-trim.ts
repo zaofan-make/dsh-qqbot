@@ -206,7 +206,12 @@ export async function trimHistoryForContextless(
       firstIdx = Math.max(1, Math.min(nodes.length, opts.forceRange.startIdx));
       if (keepIdxInNodes <= firstIdx) return false;
     } else if (keep <= 0) {
-      if (nodes.length <= firstIdx + 1) { log?.debug?.('[contextless] 跳过: 节点数不足(' + nodes.length + ')'); traceContextless('跳过: 节点数不足 ' + nodes.length); return false; }
+      // ★ 2026-12-08（CodeRabbit Minor）：原来判 `nodes.length <= firstIdx + 1` —— 那样
+      //   「受保护首节点 + **正好一条**普通历史消息」这个最小场景（length=2, firstIdx=1）
+      //   会直接 return false：那条消息永远清不掉，`keep: 0` 等于没生效，
+      //   而这次压缩对应的摘要也就一直等不到可交付的时机。
+      //   正确门槛是"首节点之后还有东西"：length > firstIdx 即可。
+      if (nodes.length <= firstIdx) { log?.debug?.('[contextless] 跳过: 节点数不足(' + nodes.length + ')'); traceContextless('跳过: 节点数不足 ' + nodes.length); return false; }
       keepIdxInNodes = nodes.length;                          // 全清（只留替身）
     } else {
       const msgIdx: number[] = [];
