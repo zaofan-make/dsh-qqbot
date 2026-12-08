@@ -126,3 +126,61 @@
 ### 4.4 补充
 
 - **`/new` 的 `forkWithTimeout(20s)`**：`Promise.race` 不中止底层 `fork()`——确认宿主是否支持 `AbortSignal`，否则处理晚到结果（丢弃或对齐），防孤儿会话/覆盖用户重跑的新会话。
+
+
+---
+
+## 补充：二轮审查（完整源码通读后，2026-12-09，已核实）
+
+> Batch 3 全部目标行段已通读，以下为新增的 8 个实锤坑、1 处对上一轮判断的更正、1 个当前 `main` 上的现成 Bug。
+
+### 3.1 外改冲突的精确语义（local-signals.ts:150-216、attitude.ts:269-310、intimacy-ledger.ts:50-95）
+
+- **防抖期内 load 遇外改不能直接覆盖内存**：内存 `dirty === true`（有未落盘互动）时 `loadAff`/`loadAtt` 发现磁盘 `mtimeMs:size` 变了，必须先「磁盘为底 + 回放未落盘增量」，不能直接重读把待写缓存冲掉。
+- **`touchAffinity` 的 `reviews` 不是纯加法**：按本地自然日去重（`lastReviewDay`）——重放时 `msgs`/`mentions`/`replies` 累加，但 `reviews` 只有 `disk.lastReviewDay !== dirty.lastReviewDay` 时才 `+1`，否则重复算当天复习次数。
+- **`attitude.ts` 不是线性计数器**：`a` 是带阻尼/限幅的事件更新值（L265 注释明确提到手工改 `attitude.json` 调分测试）——外改冲突用 `dirtyKeys` 按人合并：没动过的人全盘保留磁盘人工修改，动过的人再处理。
+
+### 3.2 压缩原子写 & 旧文件兼容（msg-content-cache.ts:129-137）
+
+- **`msg-content-cache.ts` L133** 压缩重写现在还是裸 `writeFileSync`——改成满 `MAX_LINES + 500` 才压一次后，顺手升级 `tmp + renameSync` 原子写（防压缩中途崩盘清空台账），触发条件用 `nextLines > MAX_LINES + 500`（精准匹配「第 2501 条才压」）。
+- **`msg-index.ts` 改 append-only JSONL 后**：启动加载要兼容老盘已有的整块 JSON `{ seq, entries }` 格式；每行追加记录或压缩头要保留单调递增的 `seq`（防旧条目淘汰后重启 `seq` 回退撞号）。
+
+### 3.3 （见文末「现成 Bug」与 3.4 行号校准）
+
+### 3.4 双模块实例陷阱（高危 · session-manager.ts:1560-1573）
+
+- 顶部静态导入 `../channel-tools.js`（无 query），`hotReloadChannelTools` 动态导入 `../channel-tools.js?hot=<mtime>`——Node ESM 里带 query 的 URL 会加载**两份独立模块实例**。`reloadGen`/`WeakMap` 若放模块级变量，`reloadAllChannelTools()` 改的是一份实例、静态 `mountChannelTools` 读的是另一份，**缓存失效直接失灵**。
+- **修法**：`reloadGen` 和 `WeakMap` 挂 `globalThis` 单例；或 `hotReloadChannelTools` 显式传 `{ force: true }` 并同步递增 `globalThis` 上的 `reloadGen`。
+- **更正上一轮判断**：6–7 次 `surface.nodes` 遍历（`summaryInSurface` L2536、`memoPick` L2612、`group-rules` L2678、`ctx-smart` L2818、`self-memo` L2854/2887、`latex-hint` L2923、`session-kind` L2977）**全部位于裁剪之后、纯只读、互不改 `surface`**——合并成单次扫描**安全**，不会破坏 PR #130 不变量；只要别把 L2028/L2046/L2359 裁剪前后的探针并进去；`memoPick` 改成边扫边消 probe，省掉拼接整段 `seenText`。
+- **顺手收益**：`traceContextless` L1961-1968 每次 pre-step 无条件 `JSON.stringify(listContextless())`、`findByAgent` L3062-3069 每次拼全部活跃会话诊断串 → `isDiagEnabled()` 守住；`rec = findByAgent(agent)` 缓存必须放在 **`await next()` 之后**（L1918 附近），不能跨 `await next()` 复用 L1866 的结果。
+- **行号校准（PR #130 合入后漂移）**：`composePreset` L998-1056、`getOrCreate` L1059-1315、`reloadAllChannelTools` L1579-1614、`pre-step` L1845-3015、`findByAgent` L3062-3093；`inbound.ts` 观察项 L981-992。
+
+### 3.5 parsePatch 缓存污染（高危 · settings-host.js:5679-5683）
+
+- `GET /group/join-summary` 里 `bot.cfg = mergeOwnIntoCfg(bot.cfg || {}, ...)` **原地改 `parsePatch()` 返回值**——缓存直接返回引用会把 `ownSettings`（含 `appSecret`/`cwd`/`dataRoot`）永久写进缓存，破坏 `effectiveRootOf` 的「清空覆盖」和 `saveInstances` 回填。
+- **修法**：`parsePatch()` 缓存命中必须返回深拷贝（`structuredClone`）；5 处写 `PATCH_FILE` 的入口（`saveInstances`、`copyPresetDecl`、`copyPresetViaDocument`、`mergeEntryConfigInPatch`、`writePresetPersona`）主动失效缓存。
+
+### 3.5 chat/raw-media 两个必炸细节（settings-host.js:6、5471-5486）
+
+- 文件顶部第 6 行目前只 import 了 `createWriteStream`，**没 import `createReadStream`**（`node --check` 查不出缺失的命名导出，跑起来才炸）——先补 import。
+- 0 字节文件 `end = st.size - 1` 等于 `-1`，`createReadStream(p, { start: 0, end: -1 })` 会抛 `RangeError`——必须先单独放行 `st.size === 0` 返回空体。
+
+### 3.5 curlText 异步 + bcTick 退避的联动点（settings-host.js:7294、7696）
+
+- `curlText` 改异步 `execFile` 后，**所有调用点补 `await`**（连带检查外层函数是否已是 `async`），漏一处就把 Promise 当字符串解析。
+- `bcTick` 退避 15–30s 后：面板 `broadcast/confirm`（注意 `create` 只是 draft，真正入队的是 `confirm`）要唤醒它；AI 侧 `broadcast_send` 直接写 `broadcast-tasks.json` 不经 HTTP 路由——接受最多 15s 延迟，或挂 `globalThis.__qqbotWakeBcTick?.()` 给 `broadcast.ts` 戳一下。
+- `bcTick` 定时器放进 `ctx.effect` 清理回调，防热重载泄漏。
+- 顺手：`/chat/history` L5170 每刷一次都在同步重读整个 `known-chats.jsonl` → 复用 3.5 给 `known-chats` 加的 `mtimeMs:size` 缓存；`?debug=1` 顺便把 `diag`/`_probe` 一起门控掉。
+
+### 3.6 复用 qv 必须同步校验 mode（M6/M7 红线）
+
+- `inbound.ts:981-992` 先算 `qv = await embedder.embedQuery(cur)` 时，**必须同步把紧随读到的 `mode = embedder.currentMode()` 透传**给 `computeRelevance` 和 `classifyEmo`，且两函数内部在 `embedPassages` 前后继续校验 `embedder.currentMode() === mode`——守住 `model` 与 `lexical` 向量混点积的红线。
+- 顺手：`settings-host.js:5570` 的 `waitTurnIdle` 与 `inbound.ts:1106/1183` 同样的 60s `Promise.race` 未清 timer 问题，一起补 `clearTimeout`。
+
+---
+
+### 现成 Bug（当前 `main` 上，PR #130 漏网）
+
+- **位置**：`session-manager.ts:2046-2051`
+- **问题**：L2065 已经写了 `nodesS !== null && !nodesS.includes(...)`，但 L2046-2051 的 `nodesS` 定义漏改，异常或非数组时仍返回 `[]`（而不是像 L2359 `nodesNow` 那样返回 `null`）。一旦读 `surface.nodes` 异常，`[]` 会让 `!nodesS.includes(...)` 恒为 `true`，**把未提交的 pre-trim 摘要提前解锁**。
+- **修法**：3.4 动 `session-manager.ts` 时顺手把 L2046-2051 改成 `number[] | null`（失败返回 `null`），并给 L2053 补上 `nodesS !== null`。
