@@ -56,7 +56,7 @@
  * 版本标记：供调用方打印，用来确认**热刷后加载到的到底是哪一版**。
  * 改动本文件时顺手把这个号 +1（或换日期），排查"改了不生效"时一眼就能看出来。
  */
-export const __LIB_VERSION__ = 'lib-v14-20261014-通用路由+扫盘解析+会话列表+父会话跟QQ对象走+二档路由隔绝';
+export const __LIB_VERSION__ = 'lib-v15-20261208-引用块严格校验防自环+父会话回灌自愈';
 
 // ── ★ 2026-10-13 持久化改造（主人指示：**以本地存档为准，别只靠内存**）──────────────
 //   本文件的风格是"用到时动态 import"；这里用**顶层 await** 一次性取到同步版 fs，
@@ -226,7 +226,9 @@ export async function rehydrate(root) {
   //   注入过（rememberFwd），这里就能立刻补回，**不必等父会话下一次发言**。
   let fwdFixed = 0;
   try {
-    for (const [, w] of watching) if (hydrateFwd(w, root, null)) fwdFixed += 1;
+    for (const [, w] of watching) {
+      if (Number(w.mode) !== 4 && hydrateFwd(w, root, null)) fwdFixed += 1;
+    }
   } catch { /* ignore */ }
   return { restored: n, hooked, fwdFixed };
 }
@@ -355,11 +357,41 @@ export function ownerLine(parts) {
  * 同时容忍中间的空格与全角/半角差异。
  */
 const OWNER_RE = /【\s*子会话\s*([0-9a-fA-F]{4,12})/;
+const QUOTE_PAIRS = [
+  ['[引]', '[/引]'],
+  ['[Quoted message begins]', '[Quoted message ends]'],
+];
 
 /** 从一段文本里抽归属短 id（找不到返回 ''） */
 export function parseOwner(text) {
   const m = OWNER_RE.exec(String(text ?? ''));
   return m ? m[1].toLowerCase() : '';
+}
+
+/**
+ * ★ 2026-12-08 修（防自环）：**只从真实引用块内**提取子会话短 id。
+ *   旧版直接对整条 `user/message` 跑 `OWNER_RE.test(t)` —— 群里机器人自己刚转发出去的
+ *   `【子会话 xxxx】...` 被群消息同步回写进父会话时（完全没有 `[引]…[/引]`），也会命中正则并
+ *   被误判为「有人引用了你」重新唤醒子会话，形成永动机死循环；合并转发 `[群聊的聊天记录]` 同理。
+ *   现在必须同时满足：① 不含自回流/合并转发标记；② `【子会话 xxxx` 位于 `[引]…[/引]` 或
+ *   `[Quoted message begins]…[Quoted message ends]` 块内部。
+ */
+export function extractQuotedOwner(text) {
+  const s = String(text ?? '');
+  if (!s) return '';
+  if (s.includes('【群里有人引用了你发到 QQ 的那段输出】') || s.includes('【来自会话 ')) return '';
+  if (s.includes('[群聊的聊天记录]')) return '';
+  const lower = s.toLowerCase();
+  for (const [begin, end] of QUOTE_PAIRS) {
+    const b = lower.indexOf(begin.toLowerCase());
+    if (b < 0) continue;
+    const e = lower.lastIndexOf(end.toLowerCase());
+    if (e <= b) continue;
+    const quoted = s.slice(b + begin.length, e);
+    const short = parseOwner(quoted);
+    if (short) return short;
+  }
+  return '';
 }
 
 /**
@@ -825,9 +857,11 @@ function withOwner(entry, text) {
 
 // ─────────────────────────── 事件处理 ───────────────────────────
 
-/** 该会话是不是某个盯梢对象的父会话（引用回流只从父会话的入站消息里认） */
+/** 该会话是不是某个盯梢对象的父会话（引用回流只从父会话的入站消息里认；兼容动态解析后的父会话） */
 function parentEntryOf(sid) {
-  for (const [, w] of watching) if (w.parentAgentId === sid) return w;
+  for (const [, w] of watching) {
+    if (w.parentAgentId === sid || resolveParentId(w) === sid) return w;
+  }
   return null;
 }
 
@@ -944,17 +978,36 @@ export function attachmentsOf(ev) {
   return [];
 }
 
-async function routeQuoteBack(root, inboundText) {
-  const short = parseOwner(inboundText);
+async function routeQuoteBack(root, inboundText, sourceSid) {
+  const short = extractQuotedOwner(inboundText);
   if (!short) return;
   const childId = resolveShortId(root, short);
-  if (!childId) return;
+  if (!childId || childId === sourceSid) return;
   const agents = root.get('agents');
   const child = agents?.get?.(childId) ?? null;
   if (!child) return; // 子会话不在（不 live）→ 静默跳过
+  // ★ 2026-12-08 防自环熔断：30s 内相同内容去重 + 20s 内单子会话最多 5 次引用回流
+  const w = watching.get(childId);
+  const now = Date.now();
+  const cleanInbound = String(inboundText ?? '').trim();
+  if (w) {
+    if (w.__lastQuoteText === cleanInbound && now - (w.__lastQuoteAt || 0) < 30_000) {
+      void swDiag('quote-dedup short=' + short + ' child=' + shortSessionId(childId));
+      return;
+    }
+    const recent = (Array.isArray(w.__quoteTimes) ? w.__quoteTimes : []).filter((ts) => now - ts < 20_000);
+    if (recent.length >= 5) {
+      void swDiag('quote-circuit-break short=' + short + ' child=' + shortSessionId(childId) + ' count=' + recent.length);
+      return;
+    }
+    recent.push(now);
+    w.__quoteTimes = recent;
+    w.__lastQuoteText = cleanInbound;
+    w.__lastQuoteAt = now;
+  }
   const payload =
     '【群里有人引用了你发到 QQ 的那段输出】\n' +
-    String(inboundText ?? '').trim() +
+    cleanInbound +
     '\n（这是群里的引用互动，按需回应即可。）';
   const msg = userText(payload);
   if (!isInjectableMessage(msg)) return;
@@ -967,9 +1020,11 @@ async function routeQuoteBack(root, inboundText) {
     })();
     if (busy) await child.inject(msg);      // 忙 → 插话（不唤醒、不排队）
     else await child.followup(msg);         // 空闲 → 唤醒它来处理
-    const w = watching.get(childId);
     if (w) w.quotedAt = Date.now();
-  } catch { /* 监听里绝不抛 */ }
+    void swDiag('quote-back-ok short=' + short + ' child=' + shortSessionId(childId) + ' via=' + (busy ? 'inject' : 'followup'));
+  } catch (e) {
+    void swDiag('quote-back-fail short=' + short + ' err=' + String(e?.message ?? e));
+  }
 }
 
 /**
@@ -1043,12 +1098,17 @@ async function handler(root, session, event) {
         } catch { /* ignore */ }
         return;
       }
-      const pe = parentEntryOf(sid);
-      if (pe) {
-        // ★ 2026-10-13：父会话一发言，就把重启后丢失的 QQ 转发能力补回来。
-        //   转发一断，群里就没有带「【子会话 xxxx】」行首的转发消息 ⇒ 引用回流也认不到路。
-        hydrateFwd(pe, root, session);
-        if (t && OWNER_RE.test(t)) await routeQuoteBack(root, t);
+      let isParent = false;
+      for (const [, w] of watching) {
+        if (w.parentAgentId === sid || resolveParentId(w) === sid) {
+          isParent = true;
+          if (Number(w.mode) !== 4) hydrateFwd(w, root, session);
+        }
+      }
+      if (isParent && t && extractQuotedOwner(t)) {
+        // ★ 2026-12-08 修：仅在真实引用块 `[引]…[/引]` 内命中子会话归属时才触发引用回流，
+        //   绝不因群内回声/合并转发误唤醒子会话。
+        await routeQuoteBack(root, t, sid);
       }
       return;
     }
@@ -1141,11 +1201,30 @@ async function handler(root, session, event) {
     w.lastSent = text;
 
     const agents = root.get('agents');
-    // ★ 2026-10-14：**父会话跟着 QQ 对象走** —— 该 QQ 对象当前所在的会话优先（/bot-new 之后自动跟过去），
-    //   没学到才回落到绑定时写死的那个 id（老行为，向后兼容）。
-    const parentId = resolveParentId(w);
-    const parent = agents?.get?.(parentId) ?? null;
-    if (!parent) return; // 父不在（不 live）→ 静默跳过，不制造错误
+    // ★ 2026-10-14 + 2026-12-08 自愈修复：
+    //   优先用 peerLatest（该 QQ 对象当前最新会话），但如果 peerLatest 指向已失效/未激活的旧会话，
+    //   必须回退到绑定时写下的 w.parentAgentId 并自愈刷新 peerLatest，避免回灌静默丢失；
+    //   同时严禁把子会话自己当成父会话回灌。
+    let parentId = resolveParentId(w);
+    let parent = (parentId && parentId !== sid) ? (agents?.get?.(parentId) ?? null) : null;
+    if (!parent && w.parentAgentId && w.parentAgentId !== parentId && w.parentAgentId !== sid) {
+      const bound = agents?.get?.(w.parentAgentId) ?? null;
+      if (bound) {
+        void swDiag('parent-fallback short=' + String(w.shortId ?? '?')
+          + ' stale=' + shortSessionId(parentId) + ' -> bound=' + shortSessionId(w.parentAgentId));
+        parentId = w.parentAgentId;
+        parent = bound;
+        if (w.peerKey) {
+          peerLatest.set(w.peerKey, w.parentAgentId);
+          void persist();
+        }
+      }
+    }
+    if (!parent) {
+      void swDiag('parent-missing short=' + String(w.shortId ?? '?')
+        + ' resolved=' + shortSessionId(parentId) + ' bound=' + shortSessionId(w.parentAgentId));
+      return; // 父不在（不 live）→ 记录诊断后跳过
+    }
 
     const candidate = buildSettlementNotice({ sessionId: sid, label: w.label, rawReason, text });
     if (!isInjectableMessage(candidate)) return; // 自检不过 → 宁可这次不回灌
@@ -1162,7 +1241,12 @@ async function handler(root, session, event) {
       if (mode === 3 || busy) await parent.inject(candidate);   // 插话（不唤醒、不排队、不进输入框）
       else await parent.followup(candidate);                    // 空闲 → 唤醒
       w.firedAt = Date.now();
-    } catch { /* 注入失败 → 静默；监听里绝不抛，免得影响宿主事件链 */ }
+      void swDiag('parent-deliver-ok short=' + String(w.shortId ?? '?')
+        + ' parent=' + shortSessionId(parentId) + ' via=' + (mode === 3 || busy ? 'inject' : 'followup'));
+    } catch (e) {
+      void swDiag('parent-deliver-fail short=' + String(w.shortId ?? '?')
+        + ' parent=' + shortSessionId(parentId) + ' err=' + String(e?.message ?? e));
+    }
   } catch { /* 监听里绝不抛，免得影响宿主事件链 */ }
 }
 
@@ -1239,8 +1323,9 @@ export async function register(root, opts = {}) {
     firedAt: 0,
     lastForwarded: '',
   });
-  // 绑定时先按"当时那个会话"给这张表起步；**只在没记录时写**，别把已经学到的新会话覆盖回旧的。
-  if (pk && parentAgentId && !peerLatest.has(pk)) peerLatest.set(pk, parentAgentId);
+  // ★ 2026-12-08 修：当前活着的父会话主动 register 时，必须刷新 peerLatest 为最新 parentAgentId，
+  //   避免历史存档中已失效的旧会话 ID 永久卡死 peerLatest、导致新子会话回灌不到新父会话。
+  if (pk && parentAgentId) peerLatest.set(pk, parentAgentId);
   await persist();
   const modeText = mode === 4 ? '四档(只回灌父上下文，**不发QQ**)'
     : mode === 2 ? '二档(全部正文+报错→QQ，不进父上下文)'

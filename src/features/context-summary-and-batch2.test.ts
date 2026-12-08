@@ -247,3 +247,113 @@ describe('PR #130 · vote.mjs 并发到点结算与 action=end 首次判定（M1
     expect(resEnd.msg).not.toContain('此前已结束');
   });
 });
+
+describe('PR #130 · session_watch_lib 防引用自环与父会话回灌自愈', () => {
+  it('extractQuotedOwner 只认真实引用块，拒绝群回声/合并转发/正文误匹配', async () => {
+    const modUrl = pathToFileURL(join(process.cwd(), 'examples', 'ext-tools', 'lib', 'session_watch_lib.mjs')).href;
+    const lib = await import(modUrl);
+
+    // 真实线上事故样本：机器人自己发到群里的转发消息被同步回父会话（无 [引] 块）
+    expect(lib.extractQuotedOwner(
+      '[[lv99大鲸霸]鲸鱼娘 (万能ai) #12089l]: "【子会话 d3f62068 · P3测试-请忽略 · whale-girl】\n（安静）"',
+    )).toBe('');
+    // 合并转发聊天记录
+    expect(lib.extractQuotedOwner(
+      '[做早饭 #1]: "[群聊的聊天记录]\n=== 消息 1 ===\n[消息内容] 【子会话 d3f62068 · P3测试】\n（安静）"',
+    )).toBe('');
+    // 已被包装的引用回流/回灌消息本身
+    expect(lib.extractQuotedOwner(
+      '【群里有人引用了你发到 QQ 的那段输出】\n[引]\n【子会话 d3f62068】\n[/引]\n继续',
+    )).toBe('');
+    expect(lib.extractQuotedOwner(
+      '【来自会话 parent-1】\n[引]\n【子会话 d3f62068】\n[/引]',
+    )).toBe('');
+    // 真实新格式 QQ 引用块
+    expect(lib.extractQuotedOwner(
+      '[引]\n【子会话 d3f62068 · P3测试-请忽略 · whale-girl】\n（安静）\n[/引]\n[当前]\n[做早饭 #1]: 继续查一下',
+    )).toBe('d3f62068');
+    // 真实旧格式 QQ 引用块
+    expect(lib.extractQuotedOwner(
+      '[Quoted message begins]\n【子会话 d3f62068 · P3测试】\n[Quoted message ends]\n[Current message]\n帮我改一下',
+    )).toBe('d3f62068');
+  });
+
+  it('register 刷新 peerLatest、turn/end 回退到活跃父会话，且群回声不会触发子会话自环', async () => {
+    const modUrl = pathToFileURL(join(process.cwd(), 'examples', 'ext-tools', 'lib', 'session_watch_lib.mjs')).href;
+    const lib = await import(modUrl);
+
+    const tmpDir = mkdtempSync(join(tmpdir(), 'qbsw-'));
+    lib.setStateFile(join(tmpDir, 'watching.json'));
+
+    let onEvent: ((session: unknown, event: unknown) => void) | undefined;
+    const parentFollowups: unknown[] = [];
+    const childFollowups: unknown[] = [];
+    const sentQq: string[] = [];
+
+    const childId = 'session-d3f62068-1111-2222-3333-444444444444';
+    const oldParentId = '0378d7ae-old-dead-parent';
+    const newParentId = '3653a42d-new-live-parent';
+
+    // 模拟历史存档里 peerLatest 卡死在已失效旧父会话
+    const peerLatestMap = (globalThis as Record<symbol, Map<string, string>>)[Symbol.for('dsh-qqbot.session-watch.peerLatest')];
+    peerLatestMap?.set('group:G_LOOP_TEST', oldParentId);
+
+    const agentsMap = new Map<string, Record<string, unknown>>([
+      [newParentId, {
+        id: newParentId,
+        status: 'idle',
+        followup: async (m: unknown) => { parentFollowups.push(m); },
+        inject: async (m: unknown) => { parentFollowups.push(m); },
+      }],
+      [childId, {
+        id: childId,
+        status: 'idle',
+        followup: async (m: unknown) => { childFollowups.push(m); },
+        inject: async (m: unknown) => { childFollowups.push(m); },
+      }],
+    ]);
+    const root = {
+      on: (ev: string, fn: (session: unknown, event: unknown) => void) => { if (ev === 'session/event') onEvent = fn; },
+      get: (k: string) => (k === 'agents' ? { get: (id: string) => agentsMap.get(id), list: () => [...agentsMap.values()] } : undefined),
+    };
+
+    // register 新父会话 → 应立刻覆盖掉旧死父会话 ID
+    await lib.register(root, {
+      parentAgentId: newParentId,
+      childSessionId: childId,
+      label: 'P3测试',
+      mode: 1,
+      sender: { sendMarkdown: async (_t: unknown, body: string) => { sentQq.push(body); } },
+      replyTarget: { scope: 'group', peerId: 'G_LOOP_TEST', msgId: 'm1' },
+    });
+    expect(lib.effectiveParentOf(childId)).toBe(newParentId);
+
+    // 即便外部再次把 peerLatest 污染成死会话，turn/end 也必须回退到 live 的 bound parent
+    peerLatestMap?.set('group:G_LOOP_TEST', oldParentId);
+    onEvent?.({ id: childId }, { type: 'assistant/message', data: { content: [{ type: 'text', text: '测试回复正文' }] } });
+    onEvent?.({ id: childId }, { type: 'turn/end', data: { reason: { kind: 'completed' } } });
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(sentQq.length).toBe(1);
+    expect(parentFollowups.length).toBe(1);
+    expect(lib.effectiveParentOf(childId)).toBe(newParentId);
+
+    // 把刚发出去的 QQ 转发消息原样作为群回声送入父会话（无 [引] 块）→ 绝不触发 child.followup 自环
+    onEvent?.({ id: newParentId }, {
+      type: 'user/message',
+      data: { content: [{ type: 'text', text: `[[lv99大鲸霸]鲸鱼娘 #12089l]: "${sentQq[0]}"` }] },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(childFollowups.length).toBe(0);
+
+    // 真实人工引用（带 [引]…[/引]）→ 正常回流给子会话 1 次
+    onEvent?.({ id: newParentId }, {
+      type: 'user/message',
+      data: { content: [{ type: 'text', text: `[引]\n${sentQq[0]}\n[/引]\n[当前]\n[做早饭 #2]: 继续查` }] },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(childFollowups.length).toBe(1);
+
+    await lib.unregister(childId);
+  });
+});
