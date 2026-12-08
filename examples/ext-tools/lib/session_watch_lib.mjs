@@ -72,8 +72,7 @@ const { fileURLToPath } = await import('node:url');
  * 于是每改一次本文件就会产生一个**新的模块实例**。若名单是模块局部的，
  * 改一次 lib 就把已登记的盯梢对象全丢了。放 globalThis 上跨实例共享。
  */
-const WATCHING_KEY = Symbol.for('dsh-qqbot.session-watch.watching');
-/**
+const WATCHING_KEY = Symbol.for('dsh-qqbot.session-watch.watching');/**
  * ★ 2026-10-13：**扩展工具侧注入的 sender/replyTarget**（跨模块实例共享）。
  *   工具 env 里**一定有**这两样（扩展工具 env = `{cwd, manager, sender, replyTarget, exec, ctx, logger}`），
  *   而插件根 ctx（handler 拿到的 root）上实测**拿不到** sender ⇒ 单靠 root 补不回 QQ 转发。
@@ -96,6 +95,12 @@ export function rememberFwd(sender, replyTarget) {
   } catch { return false; }
 }
 const watching = (globalThis[WATCHING_KEY] ??= new Map()); // childSessionId -> entry
+// ★ 2026-12-08（CodeRabbit Major）：防自环的限流/去重状态**单独存**，绝不往 `watching` 里塞。
+//   原因：`watching` 是"谁在被盯梢"的权威表 —— 往里面塞临时对象，会让
+//   ① 已被取消盯梢的会话被 turn/end 当成活跃盯梢继续转发；② 出现在 listWatching() 里。
+//   这个 Map 只存 childId → { quoteTexts, quoteTimes }，纯内存、随进程走。
+const QUOTE_GUARD_KEY = Symbol.for('dsh-qqbot.session-watch.quote-guard');
+const quoteGuard = (globalThis[QUOTE_GUARD_KEY] ??= new Map());
 
 /**
  * ★★ 2026-10-14：**父会话跟着「QQ 对象」走**（主人定：绑的应该是 QQ 对象，不是那一刻的会话 id）
@@ -395,7 +400,10 @@ export function extractQuotedOwner(text) {
       if (b < 0) break;
       const e = lower.indexOf(le, b + lb.length);
       if (e < 0) break;
-      const short = parseOwner(s.slice(b + begin.length, e));
+      // ★ 2026-12-08（CodeRabbit Minor）：在 `lower` 上切，别拿 lower 的索引去切原串 ——
+      //   Unicode 小写转换可能改变长度（如 'İ'.toLowerCase() 会变两个码元），
+      //   用 lower 的下标去 slice(s) 会错位。parseOwner 解析的是会话短 id，全小写不影响识别。
+      const short = parseOwner(lower.slice(b + lb.length, e));
       if (short) return short;
       from = e + le.length;
     }
@@ -996,36 +1004,28 @@ async function routeQuoteBack(root, inboundText, sourceSid) {
   const child = agents?.get?.(childId) ?? null;
   if (!child) return; // 子会话不在（不 live）→ 静默跳过
   // ★ 2026-12-08 防自环熔断：30s 内相同内容去重 + 20s 内单子会话最多 5 次引用回流
-  // ★★ 2026-12-08（CodeRabbit 两条）：
-  //   ① **未登记但仍可回流的目标也必须受保护** —— 原来 `if (w)` 把去重和熔断整个包住，
-  //      而"没登记"恰恰是最容易自环的场景（转发还在跑、watch 记录已被清掉）。
-  //      没有正式记录就临时补一个（打 __transient 标记，避免被当成正式盯梢条目）。
-  //   ② **去重按时间窗口存多条**，不要只比上一条 —— 自环里内容是 A→B→A 交替的，
-  //      只跟上一条比永远拦不住。
-  let w = watching.get(childId);
-  if (!w) {
-    w = { __transient: true, childSessionId: childId };
-    watching.set(childId, w);
-  }
+  // ★★ 2026-12-08（CodeRabbit Major）：状态放**独立的 quoteGuard**，绝不往 `watching` 里塞。
+  //   `watching` 是"谁在被盯梢"的权威表 —— 往里塞临时对象会让：① 已取消盯梢的会话在 turn/end
+  //   又被当成活跃盯梢继续转发；② 它出现在 listWatching() 里。限流状态跟"是否盯梢"是两码事。
+  // ★ 同时按时间窗口存**多条**文本（自环里内容是 A→B→A 交替，只比上一条永远拦不住），
+  //   并在每次读写后裁掉过期条目，防长期运行内存涨大。
+  let g = quoteGuard.get(childId);
+  if (!g) { g = { quoteTexts: [], quoteTimes: [] }; quoteGuard.set(childId, g); }
   const now = Date.now();
   const cleanInbound = String(inboundText ?? '').trim();
-  const recentTexts = (Array.isArray(w.__quoteTexts) ? w.__quoteTexts : [])
+  g.quoteTexts = (Array.isArray(g.quoteTexts) ? g.quoteTexts : [])
     .filter((x) => x && typeof x.text === 'string' && now - Number(x.at || 0) < 30_000);
-  if (cleanInbound && recentTexts.some((x) => x.text === cleanInbound)) {
+  g.quoteTimes = (Array.isArray(g.quoteTimes) ? g.quoteTimes : []).filter((ts) => now - Number(ts) < 20_000);
+  if (cleanInbound && g.quoteTexts.some((x) => x.text === cleanInbound)) {
     void swDiag('quote-dedup short=' + short + ' child=' + shortSessionId(childId));
     return;
   }
-  const recent = (Array.isArray(w.__quoteTimes) ? w.__quoteTimes : []).filter((ts) => now - ts < 20_000);
-  if (recent.length >= 5) {
-    void swDiag('quote-circuit-break short=' + short + ' child=' + shortSessionId(childId) + ' count=' + recent.length);
+  if (g.quoteTimes.length >= 5) {
+    void swDiag('quote-circuit-break short=' + short + ' child=' + shortSessionId(childId) + ' count=' + g.quoteTimes.length);
     return;
   }
-  recent.push(now);
-  w.__quoteTimes = recent;
-  recentTexts.push({ text: cleanInbound, at: now });
-  w.__quoteTexts = recentTexts;
-  w.__lastQuoteText = cleanInbound;
-  w.__lastQuoteAt = now;
+  g.quoteTimes.push(now);
+  g.quoteTexts.push({ text: cleanInbound, at: now });
   const payload =
     '【群里有人引用了你发到 QQ 的那段输出】\n' +
     cleanInbound +
@@ -1041,7 +1041,8 @@ async function routeQuoteBack(root, inboundText, sourceSid) {
     })();
     if (busy) await child.inject(msg);      // 忙 → 插话（不唤醒、不排队）
     else await child.followup(msg);         // 空闲 → 唤醒它来处理
-    if (w) w.quotedAt = Date.now();
+    const wl = watching.get(childId);
+    if (wl) wl.quotedAt = Date.now();       // 只有真在盯梢的条目才记（限流状态不碰 watching）
     void swDiag('quote-back-ok short=' + short + ' child=' + shortSessionId(childId) + ' via=' + (busy ? 'inject' : 'followup'));
   } catch (e) {
     void swDiag('quote-back-fail short=' + short + ' err=' + String(e?.message ?? e));

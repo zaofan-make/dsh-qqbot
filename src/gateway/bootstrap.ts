@@ -931,15 +931,30 @@ export async function bootstrapGateway(
   //  用动态 import 避免与 channel-tools 的循环依赖；函数内部自己 `ctx.root ?? ctx`，幂等 + 节流。
   //  工具名 = `<name>__<人设id>`（分隔符只能是 [a-zA-Z0-9_-]，`@` 会被 LLM API 拒 —— 见 channel-tools 注释）。
   void (async () => {
-    // ★ 2026-12-08（CodeRabbit Minor）：**先铺示例 / 跑自动更新，再注册工具**。
-    //   原来这两段是并行的两个 IIFE —— 谁先跑完不确定。若注册先跑，这次启动用的还是
-    //   磁盘上的旧扩展示例（自动更新名单里的覆盖根本没生效，要等下次重启）。
-    //   这里在注册之前先跑一遍 seedExampleTools（幂等：只补不覆盖 + 覆盖名单内覆盖），
-    //   保证第一轮 ensureExtToolsGlobal 读到的是更新后的文件。
+    // ★ 2026-12-08（CodeRabbit Major）：**铺示例只跑这一次**，而且要在注册之前跑。
+    //   原来这里先跑一次、下面「见面礼」那段又跑一次 —— 第二次把变更计数吞掉了
+    //   （它自己的 n 才是给 reloadExtCommands 用的），等于白铺一遍还多一次扫盘。
+    //   现在：这里拿到 seededCount，铺完立刻（且只在这里）触发一次扩展命令重载；
+    //   下面那段只保留注释说明，不再重复调用。
+    let seededCount = 0;
     try {
       const es = await import('../features/extension-store.js');
-      es.seedExampleTools(dataRootOf(config), logger);
+      seededCount = es.seedExampleTools(dataRootOf(config), logger) ?? 0;
     } catch { /* 铺示例失败不影响注册 */ }
+    if (seededCount > 0) {
+      logger.info(`[im-qqbot] 已自动铺设 ${seededCount} 个扩展示例`);
+      // 扩展命令是**插件启动时**扫描的，示例是启动之后才铺进来的 ⇒ 新文件不注册，
+      // 表现为"文件明明在，命令却当普通文本进了上下文"。铺完当场重载一次命令。
+      try {
+        const rl = await import('../features/ext-reload.js');
+        const r = await rl.reloadExtCommands();
+        if (r && typeof r === 'object' && 'error' in r) {
+          logger.debug?.('[im-qqbot] 铺完重载命令未生效: ' + String((r as { error: string }).error));
+        } else {
+          logger.info('[im-qqbot] 铺完已重载扩展命令: ' + JSON.stringify(r));
+        }
+      } catch { /* 重载失败不影响启动，最多下次重启才认 */ }
+    }
     for (let i = 0; i < 12; i++) {
       try {
         const ct = await import('../channel-tools.js');
@@ -950,32 +965,13 @@ export async function bootstrapGateway(
   })();
   logger.info('[im-qqbot] expose:all 扩展工具：启动即注册（含重试）已启动');
 
-  // ── 首次运行"见面礼"：把本包自带的扩展示例铺到用户的扩展目录（2026-10-10 主人定）──
-  //   用户的工作目录里生成 `dshqqbot/` 之后，不用自己手动搬示例 ——
-  //   插件启动就把 examples/ext-tools/*.mjs 补进 `{dataRoot}/.qqbot-extensions/tools/`。
-  //   ⚠️ 只补不覆盖（用户改过的同名文件一律不动），失败静默，绝不影响启动。
+  // ── 首次运行"见面礼"：本包自带的扩展示例铺到用户的扩展目录（2026-10-10 主人定）──
+  //   ⚠️ **实际执行已合并到上面那段**（CodeRabbit Major：原来两处各调一次 seedExampleTools，
+  //   第二处拿到的是自己那次的计数，第一处的变更被吞掉）。这里只留说明，别再调一次。
+  //   纪律不变：只补不覆盖（用户改过的同名文件一律不动），失败静默，绝不影响启动。
   void (async () => {
-    try {
-      const es = await import('../features/extension-store.js');
-      const n = es.seedExampleTools(dataRootOf(config), logger);
-      if (n > 0) {
-        logger.info(`[im-qqbot] 已自动铺设 ${n} 个扩展示例`);
-        // ★ 2026-10-27 修（主人实测：3 号机 /扩展示例 不生效、/唤醒 正常）：
-        //   扩展命令是**插件启动时**扫描的，而示例是**启动之后**才铺进来的
-        //   ⇒ 新文件不被注册，表现为"文件明明在，命令却当普通文本进了上下文"。
-        //   所以铺完当场重载一次命令。reloadExtCommands 没装好时返回 {error}，
-        //   不抛错、不影响启动（最多需要下次重启才认）。
-        try {
-          const rl = await import('../features/ext-reload.js');
-          const r = await rl.reloadExtCommands();
-          if (r && typeof r === 'object' && 'error' in r) {
-            logger.debug?.('[im-qqbot] 铺完重载命令未生效: ' + String((r as { error: string }).error));
-          } else {
-            logger.info('[im-qqbot] 铺完已重载扩展命令: ' + JSON.stringify(r));
-          }
-        } catch { /* 重载失败不致命 */ }
-      }
-    } catch { /* 静默 */ }
+    // 已合并到上面的注册 IIFE —— 这里留空壳只是为了不打乱下面的启动顺序注释。
+    // 真的需要「再铺一次」时请改上面那段，不要在启动路径上重复扫盘。
   })();
 
   // ── 启动钩子（ext-hooks，第四套扩展；2026-10-12）────────────────────────────

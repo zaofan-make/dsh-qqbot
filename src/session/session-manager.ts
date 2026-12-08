@@ -71,7 +71,7 @@ import type {
 } from './types.js';
 import type { QQBotSender } from '../transport/outbound-buffer.js';
 import { markTurnAborted } from '../gateway/debounce.js';
-import { apply as mountChannelTools, readContextPending, clearContextPending, readReadySummary, dropReadySummary, promoteContextSummary, hasUnpromotedSummary, markSummaryNeedPromote, hasSummaryNeedPromote, clearSummaryNeedPromote, clearSessionCompactArtifacts, normalizeKeep, syncChannelScopedTools, ensureExtToolsGlobal, applyExtToolVisibility, instanceTagOfManager, setCtxEnv } from '../channel-tools.js';
+import { apply as mountChannelTools, readContextPending, clearContextPending, readReadySummary, dropReadySummary, promoteContextSummary, hasUnpromotedSummary, markSummaryNeedPromote, hasSummaryNeedPromote, readSummaryNeedPromote, clearSummaryNeedPromote, clearSessionCompactArtifacts, normalizeKeep, syncChannelScopedTools, ensureExtToolsGlobal, applyExtToolVisibility, instanceTagOfManager, setCtxEnv } from '../channel-tools.js';
 
 /**
  * ★★ 2026-12-08：将已提升的上下文摘要注入本回合 `decision.messages`。
@@ -2023,9 +2023,20 @@ export class SessionManager {
                 //   历史已经裁过（不可逆），这里只重试把 `.summary.txt` 提升成 `.ready.txt`，
                 //   成功就清标记，失败留到下回合 —— 全程不碰裁剪，绝不重复裁。
                 if (hasSummaryNeedPromote(drS, sk0, sidS)) {
-                  if (promoteContextSummary(drS, sk0, sidS)) {
+                  // ★ 2026-12-08（CodeRabbit Major）：恢复文件里可能带着**内联摘要的正文**
+                  //   （`context_compact` 的 summary 参数只活在 pending 里，裁剪成功后如果提升失败、
+                  //   pending 又被删掉，正文就彻底没了）。有正文就拿它重试提升。
+                  const np = readSummaryNeedPromote(drS, sk0, sidS);
+                  const ok = np?.inline
+                    ? promoteContextSummary(drS, sk0, sidS, np.inline)
+                    : promoteContextSummary(drS, sk0, sidS);
+                  if (ok) {
                     clearSummaryNeedPromote(drS, sk0, sidS);
                     this.logger?.info?.('[contextless] 摘要补提升成功（历史早已裁过，未再裁剪）session=' + sk0);
+                  } else if (!np?.inline && !hasUnpromotedSummary(drS, sk0, sidS)) {
+                    // 恢复文件是空的、磁盘上也没有 `.summary.txt` ⇒ 没有任何东西可提升，
+                    // 清掉标记防止每回合空转。
+                    clearSummaryNeedPromote(drS, sk0, sidS);
                   }
                 }
                 // ★ C4：带上会话 id —— 同名 key 下可能是旧历史会话的摘要，不属于当前会话绝不消费也不删盘
@@ -2331,11 +2342,14 @@ export class SessionManager {
                     this.logger?.info?.('[contextless] 压缩成功 → 摘要已在本回合注入（下回合按 surface 复核）session=' + skSmart);
                   }
                   clearSummaryNeedPromote(dataRootSmart, skSmart, sidNow);
-                } else if (req.mode !== 'drop' && hasUnpromotedSummary(dataRootSmart, skSmart, sidNow)) {
+                } else if (req.mode !== 'drop' && (req.summary || hasUnpromotedSummary(dataRootSmart, skSmart, sidNow))) {
                   // ★★ 2026-12-08（CodeRabbit Outside diff 修）：历史已经裁掉、但**提升失败**。
                   //   下面必须清 pending（否则下回合会再裁一次），可摘要不能就这么卡在 `.summary.txt` 里
                   //   永远没人管 —— 落一个恢复标记，后续回合**只重试提升**，不触发任何裁剪。
-                  markSummaryNeedPromote(dataRootSmart, skSmart, sidNow);
+                  // ★ 2026-12-08（CodeRabbit Major）：**内联摘要的正文也一并存进去** ——
+                  //   内联摘要只活在 pending 里、没落 `.summary.txt`；这里 pending 马上要删，
+                  //   不把它带进恢复文件，正文就彻底丢了。
+                  markSummaryNeedPromote(dataRootSmart, skSmart, sidNow, req.summary ?? null);
                   this.logger?.warn?.('[contextless] 摘要提升失败 → 已登记待提升（下回合只重试提升，不再裁剪）session=' + skSmart);
                 }
                 clearContextPending(dataRootSmart, skSmart, sidNow);

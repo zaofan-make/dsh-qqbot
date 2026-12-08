@@ -834,11 +834,17 @@ export function apply(ctx) {
       //   空串是 falsy ⇒ 又回落到 patch 里的旧值，等于「清不掉」。
       //   现在先看 own **有没有这个字段**：有就采信（哪怕空串），没有才回落 patch。
       const ownDr = ownHas('dataRoot') ? String(own.dataRoot ?? '').trim() : undefined;
-      const dr = ownDr !== undefined ? ownDr : yamlScalar(cfg.dataRoot);
-      if (dr) return dr;
       const ownCw = ownHas('cwd') ? String(own.cwd ?? '').trim() : undefined;
+      // ★★ 2026-12-08（CodeRabbit Minor）：**默认目录推导一次性做完**，不要留空让调用方再回退。
+      //   反例：patch={dataRoot:'/oldroot', cwd:'/old'}、own={dataRoot:'', cwd:''} 时，
+      //   这里返回 ''，调用方又去读**原始** cfg.cwd ⇒ 最终给出 /old/dshqqbot；
+      //   而运行时 dataRootOf() 遇到两个空串用的是 {process.cwd()}/dshqqbot —— 两边不是同一个目录，
+      //   contextless 保存会写进运行时根本不读的地方。
+      //   现在：合并后 cw 为空就退回 process.cwd()，与 dataRootOf() 完全同口径。
+      const dr = ownDr !== undefined ? ownDr : yamlScalar(cfg.dataRoot);
       const cw = ownCw !== undefined ? ownCw : yamlScalar(cfg.cwd);
-      if (cw) return join(absCwd(cw) || cw, 'dshqqbot');
+      if (dr) return dr;
+      return join(absCwd(cw) || cw || process.cwd(), 'dshqqbot');
     } catch { /* ignore */ }
     return '';
   }
@@ -914,10 +920,18 @@ export function apply(ctx) {
       //   resolveDataRootForWorkspace() 有完整兜底，所以看起来"市场能用、群管理坏了"。
       //   这里补上同一套保守兜底：只在**确实存在启用中的实例**时返回默认根，
       //   一个实例都没有仍然返回空（面板不该替用户凭空造数据根）。
+      // ★★ 2026-12-08（CodeRabbit Minor）：这层兜底也必须用**合并后**的 cwd，
+      //   不能回头读原始 patch.cwd —— 否则 "own 显式清空 cwd" 的语义在这里被绕过一次。
+      //   （effectiveRootOf 现在保证返回非空，正常走不到这里；留着是防它抛异常。）
       const enabled = bots.filter((b) => b && !b.disabled && b.cfg);
       if (enabled.length) {
         const first = enabled[0].cfg || {};
-        const base = absCwd(first.cwd) || process.cwd();
+        const ownOfFirst = readOwnSettings(yamlScalar(first.settingsNs) || yamlScalar(enabled[0].id) || '') || {};
+        const ownCw = Object.prototype.hasOwnProperty.call(ownOfFirst, 'cwd')
+          ? String(ownOfFirst.cwd ?? '').trim()
+          : undefined;
+        const cw = ownCw !== undefined ? ownCw : yamlScalar(first.cwd);
+        const base = absCwd(cw) || cw || process.cwd();
         return join(base, 'dshqqbot');
       }
     } catch { /* 推不出来就交给 ensurePath 兜底 */ }

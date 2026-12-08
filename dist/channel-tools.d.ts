@@ -68,8 +68,13 @@ export declare function clearUnpromotedSummary(dataRoot: string, sessionKey: str
  *   于是摘要就卡在 `.summary.txt` 里，没有任何人再去提升它。
  *   ⇒ 落一个极小的恢复标记，后续回合**只重试提升**，绝不再触发裁剪。
  */
-export declare function markSummaryNeedPromote(dataRoot: string, sessionKey: string, sessionId?: string): void;
+export declare function markSummaryNeedPromote(dataRoot: string, sessionKey: string, sessionId?: string, inlineSummary?: ContextSummaryRecord | null): void;
 export declare function hasSummaryNeedPromote(dataRoot: string, sessionKey: string, sessionId?: string): boolean;
+/** 读恢复标记：拿到里面可能携带的**内联摘要正文**（没有就返回 undefined） */
+export declare function readSummaryNeedPromote(dataRoot: string, sessionKey: string, sessionId?: string): {
+    at?: number;
+    inline?: ContextSummaryRecord;
+} | undefined;
 export declare function clearSummaryNeedPromote(dataRoot: string, sessionKey: string, sessionId?: string): void;
 /** 会话换代（/new 不继承）或移除时，清理属于旧会话的压缩登记与摘要残留 */
 export declare function clearSessionCompactArtifacts(dataRoot: string, sessionKey: string, expectSessionId?: string): void;

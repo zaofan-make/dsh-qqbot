@@ -746,8 +746,28 @@ export function promoteContextSummary(dataRoot, sessionKey, expectSessionId, inl
 }
 /** 读待注入摘要（只读，**绝不删**）。没有 / 属于别的会话 / 读失败 → undefined；调用方据返回值决定要不要动。 */
 export function readReadySummary(dataRoot, sessionKey, expectSessionId) {
-    const got = readSummaryFile(summaryReadyPath(dataRoot, sessionKey, expectSessionId), sessionKey, expectSessionId);
-    return got.kind === 'ok' ? { id: got.record.id, text: got.record.text, at: got.record.at } : undefined;
+    const tagged = summaryReadyPath(dataRoot, sessionKey, expectSessionId);
+    const got = readSummaryFile(tagged, sessionKey, expectSessionId);
+    if (got.kind === 'ok')
+        return { id: got.record.id, text: got.record.text, at: got.record.at };
+    // ★ 2026-12-08（CodeRabbit Major）：兼容**升级前遗留的「无 tag」文件**。
+    //   带 sessionId 的新路径没读到，就回退试一次旧路径；`readSummaryFile` 会做会话校验，
+    //   身份不符返回 mismatch ⇒ 这里什么都不做（既不删也不迁，别人的还是别人的）。
+    //   校验通过就顺手 rename 到新路径 —— 下次直接命中，不用每次多探一个文件。
+    if (expectSessionId) {
+        const legacy = summaryReadyPath(dataRoot, sessionKey);
+        if (legacy !== tagged) {
+            const old = readSummaryFile(legacy, sessionKey, expectSessionId);
+            if (old.kind === 'ok') {
+                try {
+                    renameSync(legacy, tagged);
+                }
+                catch { /* 迁移失败不影响本次返回 */ }
+                return { id: old.record.id, text: old.record.text, at: old.record.at };
+            }
+        }
+    }
+    return undefined;
 }
 /** 这条路（压缩前）的摘要是否存在 */
 export function hasUnpromotedSummary(dataRoot, sessionKey, sessionId) {
@@ -796,10 +816,15 @@ export function clearUnpromotedSummary(dataRoot, sessionKey, expectSessionId) {
  *   于是摘要就卡在 `.summary.txt` 里，没有任何人再去提升它。
  *   ⇒ 落一个极小的恢复标记，后续回合**只重试提升**，绝不再触发裁剪。
  */
-export function markSummaryNeedPromote(dataRoot, sessionKey, sessionId) {
+export function markSummaryNeedPromote(dataRoot, sessionKey, sessionId, inlineSummary) {
     try {
         mkdirSync(ctxSummaryDir(dataRoot), { recursive: true });
-        writeFileSync(needPromotePath(dataRoot, sessionKey, sessionId), String(Date.now()), 'utf8');
+        // ★ 2026-12-08（CodeRabbit Major）：**内联摘要的正文也存进来**。
+        //   内联摘要（`context_compact` 的 `summary` 参数）只活在 pending 里、没落 `.summary.txt`；
+        //   裁剪成功后如果 promote 失败、pending 又必须删掉，正文就彻底没了。
+        //   把正文塞进这个恢复文件，下回合直接拿它重试提升。
+        const rec = inlineSummary && typeof inlineSummary === 'object' ? inlineSummary : null;
+        atomicWriteFile(needPromotePath(dataRoot, sessionKey, sessionId), JSON.stringify(rec ? { at: Date.now(), inline: rec } : { at: Date.now() }));
     }
     catch (e) {
         sumDiag('need-promote-write', sessionKey, e);
@@ -811,6 +836,19 @@ export function hasSummaryNeedPromote(dataRoot, sessionKey, sessionId) {
     }
     catch {
         return false;
+    }
+}
+/** 读恢复标记：拿到里面可能携带的**内联摘要正文**（没有就返回 undefined） */
+export function readSummaryNeedPromote(dataRoot, sessionKey, sessionId) {
+    try {
+        const raw = readFileSync(needPromotePath(dataRoot, sessionKey, sessionId), 'utf8');
+        const o = JSON.parse(raw);
+        return o && typeof o === 'object' ? o : { at: 0 };
+    }
+    catch (e) {
+        if (!isNoent(e))
+            sumDiag('need-promote-read', sessionKey, e);
+        return undefined;
     }
 }
 export function clearSummaryNeedPromote(dataRoot, sessionKey, sessionId) {
