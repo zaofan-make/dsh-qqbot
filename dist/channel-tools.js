@@ -699,7 +699,7 @@ export async function apply(ctx, opts) {
         async execute(args, exec) {
             const _sess = findSessionRec(channelOf(exec), exec);
             if (!_sess)
-                return { ok: false, msg: '未找到当前 QQ 会话(通道未就绪), 请稍后重试' };
+                return { ok: false, msg: '未找到当前 QQ 会话：可能刚重启或会话已空闲回收 —— 请回到**原来那个** QQ 会话发一条消息激活（群里要 @ 我；在别的会话发只会新建记录，救不了这条）' };
             const ch = _sess.ch;
             const rec = _sess.rec;
             try {
@@ -784,7 +784,7 @@ export async function apply(ctx, opts) {
         async execute(args, exec) {
             const _sess = findSessionRec(channelOf(exec), exec);
             if (!_sess)
-                return { ok: false, msg: '未找到当前 QQ 会话(通道未就绪), 请稍后重试' };
+                return { ok: false, msg: '未找到当前 QQ 会话：可能刚重启或会话已空闲回收 —— 请回到**原来那个** QQ 会话发一条消息激活（群里要 @ 我；在别的会话发只会新建记录，救不了这条）' };
             const ch = _sess.ch;
             const rec = _sess.rec;
             const rawIdx = args.index;
@@ -1155,7 +1155,7 @@ export async function apply(ctx, opts) {
         async execute(args, exec) {
             const _sess = findSessionRec(channelOf(exec), exec);
             if (!_sess)
-                return { ok: false, msg: '未找到当前 QQ 会话(通道未就绪), 请稍后重试' };
+                return { ok: false, msg: '未找到当前 QQ 会话：可能刚重启或会话已空闲回收 —— 请回到**原来那个** QQ 会话发一条消息激活（群里要 @ 我；在别的会话发只会新建记录，救不了这条）' };
             const ch = _sess.ch;
             const rec = _sess.rec;
             try {
@@ -1204,7 +1204,7 @@ export async function apply(ctx, opts) {
         async execute(args, exec) {
             const _sess = findSessionRec(channelOf(exec), exec);
             if (!_sess)
-                return { ok: false, msg: '未找到当前 QQ 会话(通道未就绪), 请稍后重试' };
+                return { ok: false, msg: '未找到当前 QQ 会话：可能刚重启或会话已空闲回收 —— 请回到**原来那个** QQ 会话发一条消息激活（群里要 @ 我；在别的会话发只会新建记录，救不了这条）' };
             const ch = _sess.ch;
             const rec = _sess.rec;
             const store = getScheduleStore(ch.manager.scheduleDataDir);
@@ -3023,7 +3023,7 @@ export async function apply(ctx, opts) {
         async execute(_args, exec) {
             const sess = findSessionRec(channelOf(exec), exec);
             if (!sess)
-                return { ok: false, msg: '未找到当前 QQ 会话(通道未就绪), 请稍后重试' };
+                return { ok: false, msg: '未找到当前 QQ 会话：可能刚重启或会话已空闲回收 —— 请回到**原来那个** QQ 会话发一条消息激活（群里要 @ 我；在别的会话发只会新建记录，救不了这条）' };
             try {
                 const summary = await sess.ch.manager.reloadAllChannelTools();
                 return { ok: true, msg: summary };
@@ -3063,7 +3063,7 @@ export async function apply(ctx, opts) {
                 const rec = s?.rec;
                 const dataRoot = String(mgr?.dataRoot || '');
                 if (!dataRoot || !rec?.scope || !rec?.peerId)
-                    return { ok: false, msg: '未找到当前 QQ 会话' };
+                    return { ok: false, msg: '未找到当前 QQ 会话：可能刚重启或会话已空闲回收 —— 请回到**原来那个** QQ 会话发一条消息激活（群里要 @ 我；在别的会话发只会新建记录，救不了这条）' };
                 const rawIdx = args.idx;
                 const idx = typeof rawIdx === 'number' && Number.isFinite(rawIdx) ? rawIdx : undefined;
                 const e = getQuote(dataRoot, `${rec.scope}:${rec.peerId}`, idx);

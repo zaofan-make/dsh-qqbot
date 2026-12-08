@@ -358,6 +358,8 @@ export interface EditableConfig {
      * 旧档仍可被 QQ 消息拉回可见（unarchiveSession 那条腿不动）。
      */
     archiveOnNewSession?: boolean;
+    /** 会话空闲回收时间（**分钟**；0=永不回收）。面板「会话设置」改这个，优先于毫秒级的 sessionIdleTimeout */
+    sessionIdleTimeoutMin?: number;
     /** 历史图片不重发(默认开): 只把**本插件聚合出来**的图片在历史里换成文字占位, 别的图一律不动 */
     imageOffload?: boolean;
     /**
@@ -522,6 +524,7 @@ export interface ImQQBotConfig {
      * （`unarchiveSession` 那条腿完全不动）。关掉就恢复原行为。
      */
     archiveOnNewSession: boolean;
+    sessionIdleTimeoutMin?: number;
     /** 并发队列最大长度 */
     maxQueue: number;
     /** 处理超时(ms)，超时中断当前 LLM 调用 */

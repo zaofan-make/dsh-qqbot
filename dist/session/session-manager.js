@@ -187,7 +187,18 @@ export class SessionManager {
         this.config = config;
         this.logger = logger;
         this.modelResolver = new ModelResolver(ctx, config, logger);
-        this.evictor = new IdleEvictor(this.sessions, config.sessionIdleTimeout, (key, record) => {
+        this.evictor = new IdleEvictor(this.sessions, 
+        // ★ 2026-12-08（主人要求 + issue #128 + CodeRabbit Major）：面板里的「会话空闲回收」按**分钟**存
+        //   （sessionIdleTimeoutMin），优先于毫秒级的 sessionIdleTimeout。
+        //   传**函数**而不是值：回收器每轮 check 重新读 config ⇒ 面板改完就地生效，
+        //   不会出现"改了 0 还在回收 / 从 0 改回 30 也不启动"这种要重启才生效的坑。
+        //   显式判 undefined/null：0 是合法值（关掉回收），不能被 `||` 吞掉。
+        () => {
+            const min = this.config.sessionIdleTimeoutMin;
+            return (min !== undefined && min !== null)
+                ? Number(min) * 60_000
+                : this.config.sessionIdleTimeout;
+        }, (key, record) => {
             this.logger.info(`evicting idle session: key=${key}`);
             this.sessions.delete(key);
             record.agent.cancel({ kind: 'user' });
