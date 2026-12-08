@@ -523,12 +523,23 @@ function ctxSummaryPath(dataRoot, sessionKey) {
     const safe = String(sessionKey).replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 60);
     return join(dataRoot, '.qqbot', 'pending-compact', safe + '.summary.json');
 }
+/** 摘要代号：注入时写进正文当**稳定标记**，交付确认只看它（正文后续可能被图片路径改写） */
+function newSummaryId() {
+    return Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+}
+/**
+ * @returns 是否写成功。★ 2026-12-08（CodeRabbit Major）：**调用方必须看返回值** ——
+ *   写失败却照样登记压缩，就等于"历史被压掉了、摘要却拿不出来"，不可逆。
+ */
 export function writeContextSummary(dataRoot, sessionKey, o) {
     try {
         mkdirSync(dirname(ctxSummaryPath(dataRoot, sessionKey)), { recursive: true });
         writeFileSync(ctxSummaryPath(dataRoot, sessionKey), JSON.stringify(o), 'utf8');
+        return true;
     }
-    catch { /* ignore */ }
+    catch {
+        return false;
+    }
 }
 export function readContextSummary(dataRoot, sessionKey, expectSessionId) {
     try {
@@ -544,6 +555,36 @@ export function readContextSummary(dataRoot, sessionKey, expectSessionId) {
     }
     catch {
         return undefined;
+    }
+}
+/**
+ * ★★ 2026-12-08（CodeRabbit Major）：把摘要标成「可交付」，**只在压缩真正成功之后**调。
+ *
+ *   问题：`context_compact` 在第 N 回合就把摘要文件写好了，而压缩要到 N+1 回合才执行。
+ *   如果消费者在 N+1 回合**压缩之前**就注入摘要，那么一旦这次压缩失败（可删内容不足，
+ *   `trimHistoryForContextless` 返回 false、pending 保留重试），摘要已经注进去了 ——
+ *   而它描述的历史**还在**，等于白注；更糟的是下一回合会先把它判定成"已交付"清掉，
+ *   等压缩终于成功（尤其 `keep: 0` 全清）时，摘要已经不在了，也没法补。
+ *
+ *   所以拆成两步：`readyAt` 由压缩成功后打上；只有带 `readyAt` 的摘要才允许注入。
+ */
+export function markContextSummaryReady(dataRoot, sessionKey) {
+    const p = ctxSummaryPath(dataRoot, sessionKey);
+    try {
+        const o = JSON.parse(readFileSync(p, 'utf8'));
+        if (!o || !String(o.summary ?? '').trim())
+            return false;
+        if (o.readyAt)
+            return true; // 已经标过（压缩失败重试成功时重复调）
+        o.readyAt = Date.now();
+        if (!o.id)
+            o.id = newSummaryId(); // 升级前留下的老文件：顺手补个代号
+        delete o.injectedAt; // 新一轮交付，旧标记作废
+        writeFileSync(p, JSON.stringify(o), 'utf8');
+        return true;
+    }
+    catch {
+        return false;
     }
 }
 export function clearContextSummary(dataRoot, sessionKey) {
@@ -4050,10 +4091,20 @@ var contextCompactTool = defineTool({
         const summary = String(a.summary ?? '').trim().slice(0, 8000);
         // ★ 摘要写**独立文件**（CodeRabbit Major）：和压缩请求分开存，否则下一次 context_compact
         //   会把还没交付的摘要覆盖掉 —— 那批历史已经被压了，摘要丢了就真丢了。
+        // ★★ 2026-12-08（CodeRabbit Major · 第二轮）：**写不进去就别登记压缩**。
+        //   原来这里吞掉异常继续登记 ⇒ 下一回合历史被压掉、却没有摘要可注入（不可逆）。
+        //   现在写失败直接把错误交回给模型，让它重试或改用 note。
         if (summary) {
-            writeContextSummary(r.dataRoot, r.sessionKey, {
-                summary, at: Date.now(), sessionId: execSessionId(exec) || undefined,
+            const okSum = writeContextSummary(r.dataRoot, r.sessionKey, {
+                summary, id: newSummaryId(), at: Date.now(), sessionId: execSessionId(exec) || undefined,
             });
+            if (!okSum) {
+                return {
+                    ok: false,
+                    msg: '摘要文件写入失败（磁盘/权限问题），**本次没有登记压缩** —— 否则下回合会压掉历史却拿不出摘要。'
+                        + '请重试一次；仍然失败就改用 note 把最关键的一两句写进备忘。',
+                };
+            }
         }
         // ★ Batch 2.8②：原来写 `Number(a.keep) || 3` —— 合法值 0（= 全清）是 falsy，会被错变成 3。
         writeContextPending(r.dataRoot, r.sessionKey, { mode: 'compact', keep: (() => { const n = Number(a.keep); return Number.isFinite(n) ? Math.max(0, Math.trunc(n)) : 3; })(), at: Date.now(), sessionId: execSessionId(exec) || undefined });

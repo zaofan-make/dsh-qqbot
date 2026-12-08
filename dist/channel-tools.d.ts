@@ -21,12 +21,31 @@ export declare function readContextPending(dataRoot: string, sessionKey: string,
     summary?: string;
 } | undefined;
 export declare function clearContextPending(dataRoot: string, sessionKey: string): void;
-export declare function writeContextSummary(dataRoot: string, sessionKey: string, o: unknown): void;
+/**
+ * @returns 是否写成功。★ 2026-12-08（CodeRabbit Major）：**调用方必须看返回值** ——
+ *   写失败却照样登记压缩，就等于"历史被压掉了、摘要却拿不出来"，不可逆。
+ */
+export declare function writeContextSummary(dataRoot: string, sessionKey: string, o: unknown): boolean;
 export declare function readContextSummary(dataRoot: string, sessionKey: string, expectSessionId?: string): {
     summary?: string;
+    id?: string;
     sessionId?: string;
+    at?: number;
+    readyAt?: number;
     injectedAt?: number;
 } | undefined;
+/**
+ * ★★ 2026-12-08（CodeRabbit Major）：把摘要标成「可交付」，**只在压缩真正成功之后**调。
+ *
+ *   问题：`context_compact` 在第 N 回合就把摘要文件写好了，而压缩要到 N+1 回合才执行。
+ *   如果消费者在 N+1 回合**压缩之前**就注入摘要，那么一旦这次压缩失败（可删内容不足，
+ *   `trimHistoryForContextless` 返回 false、pending 保留重试），摘要已经注进去了 ——
+ *   而它描述的历史**还在**，等于白注；更糟的是下一回合会先把它判定成"已交付"清掉，
+ *   等压缩终于成功（尤其 `keep: 0` 全清）时，摘要已经不在了，也没法补。
+ *
+ *   所以拆成两步：`readyAt` 由压缩成功后打上；只有带 `readyAt` 的摘要才允许注入。
+ */
+export declare function markContextSummaryReady(dataRoot: string, sessionKey: string): boolean;
 export declare function clearContextSummary(dataRoot: string, sessionKey: string): void;
 export declare function setChannelBridge(b: QQChannel | undefined): void;
 /** 装载本插件时把 qqChannel 一并注入(由 dsh-qqbot setup 提供) */

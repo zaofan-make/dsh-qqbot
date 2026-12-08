@@ -818,14 +818,17 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                 // 表情包闸门是"我们自己不放"，重试没意义
                 if (err instanceof StickerGateDenied)
                     throw err;
-                if (!target.msgId) {
+                // ★ 2026-12-08（CodeRabbit Outside diff）：**两种锚点都不存在**才算"本来就是主动"。
+                //   交互回执（提问卡/扩展按钮）只有 `eventId`：被平台拒了也得走去锚点重试那条路，
+                //   否则这里直接 throw —— 回执永远送不到，而且宿主侧只留一行"主动失败"，看不出来。
+                if (!target.msgId && !target.eventId) {
                     // 本来就是主动：失败必须留痕（原来这里直接抛，宿主零痕迹）
                     logger.warn?.(`媒体(主动)发送失败 kind=${kind}: ${firstErr}`);
                     diagWrite('qqbot-send-diag', `[${new Date().toISOString()}] sendMedia(${kind}) 主动失败 target=${String(target.targetId ?? '').slice(0, 12)}… err=${firstErr}`);
                     throw err;
                 }
                 const act = { scope: target.scope, targetId: target.targetId };
-                logger.warn?.(`媒体被动发送失败 → 去掉 msgId 转主动重试: ${firstErr}`);
+                logger.warn?.(`媒体被动发送失败 → 去掉锚点转主动重试: ${firstErr}`);
                 try {
                     out = await doSend(act);
                     usedTarget = act;
