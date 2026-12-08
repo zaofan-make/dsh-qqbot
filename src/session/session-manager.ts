@@ -71,7 +71,7 @@ import type {
 } from './types.js';
 import type { QQBotSender } from '../transport/outbound-buffer.js';
 import { markTurnAborted } from '../gateway/debounce.js';
-import { apply as mountChannelTools, readContextPending, clearContextPending, readContextSummary, writeContextSummary, clearContextSummary, markContextSummaryReady, queueSummaryUnlock, hasSummaryUnlock, clearSummaryUnlock, syncChannelScopedTools, ensureExtToolsGlobal, applyExtToolVisibility, instanceTagOfManager, setCtxEnv } from '../channel-tools.js';
+import { apply as mountChannelTools, readContextPending, clearContextPending, readContextSummary, writeContextSummary, clearContextSummary, markContextSummaryReady, queueSummaryUnlock, readSummaryUnlock, clearSummaryUnlock, syncChannelScopedTools, ensureExtToolsGlobal, applyExtToolVisibility, instanceTagOfManager, setCtxEnv } from '../channel-tools.js';
 
 /**
  * ★ 2026-12-08（CodeRabbit Major）：摘要的**稳定交付标记**。
@@ -1963,6 +1963,44 @@ export class SessionManager {
           if (pendingAhead && !ctxSmartOn) {
             traceContextless('[ctxorder] 有 pending 但智能模式已关 ⇒ 消费不了，照常跑分段压缩（pending 留着）');
           }
+          // ★★ 2026-12-08（CodeRabbit Minor · 第四轮）：**摘要的交付确认 / 补解锁必须排在所有裁剪之前**。
+          //   分段压缩（下一个 if）和固定窗口裁剪都会把节点移出 surface —— 原来结算放在它们**之后**，
+          //   于是"正常裁剪"会被误判成"没交付"，超过节流就每轮重注一遍。这里上提到分段压缩之前。
+          //   ① 补解锁：压缩早已成功、只是当时解锁失败（文件只读等）。pending 已删、历史也压完了，
+          //      没法再靠"下次裁剪成功"补救（历史被替换后再裁只会返回 false）⇒ 每回合只重试解锁。
+          //      标记里绑着它对应的那份摘要（`sumAt`）：摘要换成新的了就让标记作废，别拿旧标记去解锁新摘要。
+          //   ② 交付确认：surface 里找得到 `[ctxsum:<id>]` ⇒ 真落库了，清掉摘要文件（只此一次）。
+          try {
+            if (sk0 && (!Number.isFinite(currentStep) || currentStep <= 1)) {
+              const drS = this.resolveDataRootSmart();
+              const sidS = String((agent?.session as { id?: string } | undefined)?.id ?? '');
+              if (drS) {
+                const un = readSummaryUnlock(drS, sk0);
+                if (un) {
+                  const cur = readContextSummary(drS, sk0, sidS);
+                  const bindOk = un.sumAt ? (!!cur && Number(cur.at) === Number(un.sumAt)) : true;
+                  if (!bindOk || !cur) {
+                    clearSummaryUnlock(drS, sk0);
+                    this.logger?.debug?.('[contextless] 待解锁标记已失效（摘要被替换/已不存在）→ 丢弃 session=' + sk0);
+                  } else if (cur.readyAt) {
+                    clearSummaryUnlock(drS, sk0);          // 已经解锁过了，标记多余
+                  } else if (markContextSummaryReady(drS, sk0)) {
+                    clearSummaryUnlock(drS, sk0);
+                    this.logger?.info?.('[contextless] 摘要补解锁成功（压缩早已完成）session=' + sk0);
+                  } else {
+                    this.logger?.debug?.('[contextless] 摘要仍解锁不了，下回合继续重试 session=' + sk0);
+                  }
+                }
+                const s0 = readContextSummary(drS, sk0, sidS);
+                const mk0 = summaryMarkerOf(s0?.id);
+                if (s0?.readyAt && mk0 && summaryInSurface(agent, mk0)) {
+                  clearContextSummary(drS, sk0);
+                  clearSummaryUnlock(drS, sk0);
+                  this.logger?.info?.('[contextless] 摘要已确认落库（裁剪前结算）session=' + sk0);
+                }
+              }
+            }
+          } catch { /* 结算失败不影响主链 */ }
           if (segOn0 && !willConsumePending) {
             // ── 分段压缩：只压「上回合结束 → 本回合开始」这一段，更早的前缀一个字都不动 ──
             //    为什么这么做：dsh 每轮把整段上下文发出去，前缀不变才有缓存；只动尾巴才不会把缓存打掉。
@@ -2094,38 +2132,9 @@ export class SessionManager {
             }
           } catch (e) { this.logger?.debug?.('[img-offload] 异常(已忽略): ' + (e instanceof Error ? e.message : String(e))); }
 
-          // ★★ 2026-12-08（CodeRabbit Minor · 第二轮）：**上一轮摘要的"交付确认"必须排在本轮任何裁剪之前**。
-          //   反例：摘要已落库 → 用户关掉智能模式、改用固定窗口且 window 设 0 →
-          //   下面那段 `trimHistoryForContextless` 先跑，把摘要节点从 surface 裁掉；
-          //   等后面（注入段）才确认时已经找不到 ⇒ 把"正常裁剪"误判成"没交付"，
-          //   超过 15s 节流就又注一遍（window:0 时每轮都能重复注）。
-          //   所以这里先结算一次：找得到标记 ⇒ 交付成功、清文件；找不到 ⇒ 不动作，
-          //   后面那段才有"该不该重注"的完整判断（含 `injectedAt` 节流与 `inBatch` 去重）。
-          try {
-            if (sk0 && (!Number.isFinite(currentStep) || currentStep <= 1)) {
-              const dr0 = this.resolveDataRootSmart();
-              if (dr0) {
-                // ★★ 2026-12-08（CodeRabbit Major · 第三轮）：**先把"压缩已完成、摘要没解锁"的遗留补上**。
-                //   解锁失败时（摘要文件被改成只读等）pending 早就删了，历史也已经压完 ——
-                //   这时候再等"下次裁剪成功"是等不到的（再裁只会返回 false），摘要会永久卡住。
-                //   所以只要有这个标记，每回合只重试解锁这一件事；成功才清标记。
-                if (hasSummaryUnlock(dr0, sk0)) {
-                  if (markContextSummaryReady(dr0, sk0)) {
-                    clearSummaryUnlock(dr0, sk0);
-                    this.logger?.info?.('[contextless] 摘要补解锁成功（压缩早已完成）session=' + sk0);
-                  } else {
-                    this.logger?.debug?.('[contextless] 摘要仍解锁不了，下回合继续重试 session=' + sk0);
-                  }
-                }
-                const s0 = readContextSummary(dr0, sk0, String((agent?.session as { id?: string } | undefined)?.id ?? ''));
-                const mk0 = summaryMarkerOf(s0?.id);
-                if (s0?.readyAt && mk0 && summaryInSurface(agent, mk0)) {
-                  clearContextSummary(dr0, sk0);
-                  this.logger?.info?.('[contextless] 摘要已确认落库（裁剪前结算）session=' + sk0);
-                }
-              }
-            }
-          } catch { /* 确认失败不影响主链 */ }
+          // ★★ 2026-12-08（CodeRabbit Minor · 第二/四轮）：摘要的「交付确认 / 补解锁」已经**上提到分段压缩之前**
+          //   （见上面 segOn0 那段前面的 settleSummaryDelivery 调用）—— 因为分段压缩同样会先把摘要裁出 surface。
+          //   这里不再重复确认，只保留固定窗口裁剪本身的登记。
 
           if (!ctxSmartOn && !segOn0 && isContextlessActive(ctxKey0, this.config.contextlessMode)) {
             const win0 = contextlessWindowOf(sk0, this.config.contextlessWindow ?? 5);
@@ -2346,21 +2355,35 @@ export class SessionManager {
                 // ★★ 2026-12-08（CodeRabbit Major · 第二轮）：压缩**确实成功**了，才把摘要解锁为可交付。
                 //   失败的压缩（下面 else 分支）绝不能解锁 —— 否则摘要会先被注入、随后被裁掉、
                 //   等压缩终于成功时已经没有摘要可补（keep:0 全清时尤其明显）。
-                try {
-                  if (markContextSummaryReady(dataRootSmart, skSmart)) {
-                    clearSummaryUnlock(dataRootSmart, skSmart);   // 解锁成功 → 遗留标记作废
-                    this.logger?.info?.('[contextless] 压缩已完成 → 摘要已解锁，下一个回合开头注入一次: session=' + skSmart);
-                  } else {
-                    // ★★ 2026-12-08（CodeRabbit Major · 第三轮）：**解锁失败不能只打一行日志**。
-                    //   下面马上就要删 pending，历史也已经裁完了 —— 而注入段只认 `readyAt`，
-                    //   解锁一旦永久失败（文件被改成只读 / 磁盘满），摘要就永远交付不了；
-                    //   而且没法靠"下次裁剪成功"补救（历史已被替换，再裁返回 false）。
-                    //   落一个独立的恢复标记，后续回合只重试解锁。
-                    queueSummaryUnlock(dataRootSmart, skSmart);
-                    this.logger?.warn?.('[contextless] 摘要已就绪但解锁失败，已登记待解锁（下回合自动重试）: session=' + skSmart);
+                // ★★ 2026-12-08（CodeRabbit Minor · 第四轮）：**没有摘要就不要留解锁标记**。
+                //   原来对每一次成功的压缩都调 mark → 没摘要时它返回 false → 照样排了个裸标记；
+                //   之后 AI 再登记一次带摘要的压缩，这个旧标记会抢在新压缩执行前把**新摘要**解锁并注入
+                //   —— 又回到"还没压缩就交付"。所以先看有没有摘要，没有就顺手清掉残留标记。
+                const sumNow = readContextSummary(
+                  dataRootSmart, skSmart,
+                  String((agent?.session as { id?: string } | undefined)?.id ?? ''),
+                );
+                let unlockHandled = true;      // true = 不需要再为"解锁"保留 pending
+                if (sumNow) {
+                  try {
+                    if (markContextSummaryReady(dataRootSmart, skSmart)) {
+                      clearSummaryUnlock(dataRootSmart, skSmart);   // 解锁成功 → 遗留标记作废
+                      this.logger?.info?.('[contextless] 压缩已完成 → 摘要已解锁，下一个回合开头注入一次: session=' + skSmart);
+                    } else {
+                      unlockHandled = queueSummaryUnlock(dataRootSmart, skSmart, Number(sumNow.at) || undefined);
+                      this.logger?.warn?.(unlockHandled
+                        ? '[contextless] 摘要已就绪但解锁失败，已登记待解锁（下回合自动重试）: session=' + skSmart
+                        : '[contextless] 摘要解锁失败且恢复标记也写不进去 → 保留 pending 下回合重试: session=' + skSmart);
+                    }
+                  } catch {
+                    unlockHandled = queueSummaryUnlock(dataRootSmart, skSmart, Number(sumNow.at) || undefined);
                   }
-                } catch { queueSummaryUnlock(dataRootSmart, skSmart); }
-                clearContextPending(dataRootSmart, skSmart);
+                } else {
+                  clearSummaryUnlock(dataRootSmart, skSmart);
+                }
+                // ★ CodeRabbit：`queueSummaryUnlock()` 的返回值不能忽略 —— 恢复标记也写不进去时
+                //   清掉 pending 就彻底没有"下回合该做什么"的依据了。宁可留着 pending 让它再试一轮。
+                if (unlockHandled) clearContextPending(dataRootSmart, skSmart);
                 this.logger?.info?.('[contextless] 已执行 AI 登记的 ' + String(req.mode) + '（keep=' + keep + ', session=' + skSmart + '）');
               } else {
                 this.logger?.warn?.('[contextless] AI 登记的 ' + String(req.mode) + ' 本轮没能生效（可删内容不足），保留 pending 下回合重试: session=' + skSmart);

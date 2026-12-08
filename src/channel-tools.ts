@@ -13,7 +13,7 @@ import { rootOf } from './shared/root-ctx.js';
 import { uploadMarkdownImage, listMarkdownImages, deleteMarkdownImage } from './features/md-media.js';
 import { setMaterialTargetFactory } from './features/md-media-rewrite.js';
 import type { Context } from '@deepseek-ai/cordis';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { dshHomePath } from './shared/utils.js';
 import { isContradictoryReplyFalse } from './shared/reply-gate-reason.js';
@@ -534,10 +534,21 @@ function newSummaryId(): string {
  * @returns 是否写成功。★ 2026-12-08（CodeRabbit Major）：**调用方必须看返回值** ——
  *   写失败却照样登记压缩，就等于"历史被压掉了、摘要却拿不出来"，不可逆。
  */
+/**
+ * ★ 2026-12-08（CodeRabbit Minor）：**摘要文件一律原子写**（tmp → rename）。
+ *   原来直接 `writeFileSync(同一个路径)`：写到一半失败（磁盘满 / 进程被杀）会留下
+ *   **半截 JSON**，而这是唯一一份摘要副本 —— 下次 `readContextSummary` 解析失败，
+ *   摘要就彻底没了。rename 在同一分区上是原子的：要么是旧版全文，要么是新版全文。
+ */
+function writeJsonAtomic(p: string, o: unknown): void {
+  const tmp = p + '.tmp';
+  writeFileSync(tmp, JSON.stringify(o), 'utf8');
+  renameSync(tmp, p);
+}
 export function writeContextSummary(dataRoot: string, sessionKey: string, o: unknown): boolean {
   try {
     mkdirSync(dirname(ctxSummaryPath(dataRoot, sessionKey)), { recursive: true });
-    writeFileSync(ctxSummaryPath(dataRoot, sessionKey), JSON.stringify(o), 'utf8');
+    writeJsonAtomic(ctxSummaryPath(dataRoot, sessionKey), o);
     return true;
   } catch (e) {
     sumDiag('write', sessionKey, e);          // 磁盘满 / 只读 / 权限 → 必须留痕，否则只看到 ok:false
@@ -597,7 +608,7 @@ export function markContextSummaryReady(dataRoot: string, sessionKey: string): b
     o.readyAt = Date.now();
     if (!o.id) o.id = newSummaryId();                 // 升级前留下的老文件：顺手补个代号
     delete o.injectedAt;                              // 新一轮交付，旧标记作废
-    writeFileSync(p, JSON.stringify(o), 'utf8');
+    writeJsonAtomic(p, o);                            // 原子写：别把唯一副本写成半截 JSON
     return true;
   } catch (e) {
     // 这里连 ENOENT 也要记：压缩已经成功了，摘要文件"不见了"本身就说明出过事
@@ -616,17 +627,36 @@ export function markContextSummaryReady(dataRoot: string, sessionKey: string): b
  *   ⇒ 所以解锁失败要单独落一个标记，后续回合**只重试解锁**这一件事，成功就清掉标记。
  *   标记只有时间戳，不含摘要正文（万一它本身写不进去，也不会丢内容）。
  */
-export function queueSummaryUnlock(dataRoot: string, sessionKey: string): boolean {
+export function queueSummaryUnlock(dataRoot: string, sessionKey: string, sumAt?: number): boolean {
   try {
     mkdirSync(dirname(ctxUnlockPath(dataRoot, sessionKey)), { recursive: true });
-    writeFileSync(ctxUnlockPath(dataRoot, sessionKey), JSON.stringify({ at: Date.now() }), 'utf8');
-    sumDiag('unlock-queued', sessionKey, 'ready-write-failed');
+    const n = Number(sumAt);
+    // ★ 2026-12-08（CodeRabbit Minor · 第四轮）：标记要**绑定到具体那份摘要**（`sumAt` = 摘要文件里的 `at`）。
+    //   不绑定的话：这次的压缩没带摘要 → 留了个裸标记；之后 AI 又登记一次带摘要的压缩，
+    //   那个新摘要还没压缩就会被这个旧标记"解锁"并注入 —— 又回到"没压就交付"的老问题。
+    writeJsonAtomic(ctxUnlockPath(dataRoot, sessionKey), {
+      at: Date.now(),
+      ...(Number.isFinite(n) && n > 0 ? { sumAt: n } : {}),
+    });
+    sumDiag('unlock-queued', sessionKey, 'ready-write-failed', 'sumAt=' + (Number.isFinite(n) && n > 0 ? String(n) : '-'));
     return true;
   } catch (e) { sumDiag('unlock-queue', sessionKey, e); return false; }
 }
-/** 有没有"压缩已完成、等解锁"的遗留（只看文件在不在，不读内容） */
-export function hasSummaryUnlock(dataRoot: string, sessionKey: string): boolean {
-  return !!dataRoot && !!sessionKey && existsSync(ctxUnlockPath(dataRoot, sessionKey));
+/** 读"待解锁"标记（没有 → undefined）。返回值里带着它绑定的那份摘要的时间戳。 */
+export function readSummaryUnlock(
+  dataRoot: string,
+  sessionKey: string,
+): { at?: number; sumAt?: number } | undefined {
+  if (!dataRoot || !sessionKey) return undefined;
+  try {
+    const o = JSON.parse(readFileSync(ctxUnlockPath(dataRoot, sessionKey), 'utf8')) as
+      | { at?: number; sumAt?: number }
+      | undefined;
+    return o && typeof o === 'object' ? o : undefined;
+  } catch (e) {
+    if (!isNoent(e)) sumDiag('unlock-read', sessionKey, e);
+    return undefined;
+  }
 }
 export function clearSummaryUnlock(dataRoot: string, sessionKey: string): void {
   try { rmSync(ctxUnlockPath(dataRoot, sessionKey), { force: true }); } catch { /* ignore */ }

@@ -21,10 +21,6 @@ export declare function readContextPending(dataRoot: string, sessionKey: string,
     summary?: string;
 } | undefined;
 export declare function clearContextPending(dataRoot: string, sessionKey: string): void;
-/**
- * @returns 是否写成功。★ 2026-12-08（CodeRabbit Major）：**调用方必须看返回值** ——
- *   写失败却照样登记压缩，就等于"历史被压掉了、摘要却拿不出来"，不可逆。
- */
 export declare function writeContextSummary(dataRoot: string, sessionKey: string, o: unknown): boolean;
 export declare function readContextSummary(dataRoot: string, sessionKey: string, expectSessionId?: string): {
     summary?: string;
@@ -57,9 +53,12 @@ export declare function markContextSummaryReady(dataRoot: string, sessionKey: st
  *   ⇒ 所以解锁失败要单独落一个标记，后续回合**只重试解锁**这一件事，成功就清掉标记。
  *   标记只有时间戳，不含摘要正文（万一它本身写不进去，也不会丢内容）。
  */
-export declare function queueSummaryUnlock(dataRoot: string, sessionKey: string): boolean;
-/** 有没有"压缩已完成、等解锁"的遗留（只看文件在不在，不读内容） */
-export declare function hasSummaryUnlock(dataRoot: string, sessionKey: string): boolean;
+export declare function queueSummaryUnlock(dataRoot: string, sessionKey: string, sumAt?: number): boolean;
+/** 读"待解锁"标记（没有 → undefined）。返回值里带着它绑定的那份摘要的时间戳。 */
+export declare function readSummaryUnlock(dataRoot: string, sessionKey: string): {
+    at?: number;
+    sumAt?: number;
+} | undefined;
 export declare function clearSummaryUnlock(dataRoot: string, sessionKey: string): void;
 export declare function clearContextSummary(dataRoot: string, sessionKey: string): void;
 export declare function setChannelBridge(b: QQChannel | undefined): void;
