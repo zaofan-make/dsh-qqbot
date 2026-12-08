@@ -931,6 +931,15 @@ export async function bootstrapGateway(
   //  用动态 import 避免与 channel-tools 的循环依赖；函数内部自己 `ctx.root ?? ctx`，幂等 + 节流。
   //  工具名 = `<name>__<人设id>`（分隔符只能是 [a-zA-Z0-9_-]，`@` 会被 LLM API 拒 —— 见 channel-tools 注释）。
   void (async () => {
+    // ★ 2026-12-08（CodeRabbit Minor）：**先铺示例 / 跑自动更新，再注册工具**。
+    //   原来这两段是并行的两个 IIFE —— 谁先跑完不确定。若注册先跑，这次启动用的还是
+    //   磁盘上的旧扩展示例（自动更新名单里的覆盖根本没生效，要等下次重启）。
+    //   这里在注册之前先跑一遍 seedExampleTools（幂等：只补不覆盖 + 覆盖名单内覆盖），
+    //   保证第一轮 ensureExtToolsGlobal 读到的是更新后的文件。
+    try {
+      const es = await import('../features/extension-store.js');
+      es.seedExampleTools(dataRootOf(config), logger);
+    } catch { /* 铺示例失败不影响注册 */ }
     for (let i = 0; i < 12; i++) {
       try {
         const ct = await import('../channel-tools.js');

@@ -5707,6 +5707,7 @@ if (byFile.size === 0) byFile.set(storePath, {});
 2. **`settings-host.js` `group/accounts` 与 `mergeDeepOne`**：仅 `11255` 判死（按 `${bot.id}:${gid}` 分键缓存，重加回时自动放行）；仅 `checkedCount > 0` 才原子重读合并回写 `groups.json`（绝不在 `map.size === 0` 时覆盖空表）；`mergeDeepOne` 跳过 `__proto__`/`constructor`/`prototype` 并对新增子对象递归剥离 `SECRET_MASK`；
 3. **多账号隔离、离线实例数据根与定时器生命周期**：
    - `timers` 路由（`GET/POST /timers`、`/timers/toggle`、`/timers/delete`）对显式 `ns` 先校验 `isKnownNs()`，优先按 `settingsNsFor(ns)` 命中 `findScheduleStoreByNs()`（运行中实例），未运行时走 `effectiveRootOf(b)`（先逐字段合并 `own.dataRoot || patch.dataRoot` 与 `own.cwd || patch.cwd`，再按 `dataRoot` 优先于 `cwd/dshqqbot` 推导，启用/禁用实例同口径），定位不到一律返回 `404`，绝不回退首实例；
+     ⚠️ **`schedDir` 参数会绕过上述全部实例校验**：凡是接受 `schedDir` 直传的入口（内部工具函数、测试、扩展调用），等价于"调用方自己指定了目录"，不再经过 `isKnownNs` / `effectiveRootOf`。因此**不要**把它暴露给面板类请求参数；新增调用点必须自己保证来源可信，否则会读写到别的实例的定时任务；
    - `target-groups` 按 `ns` 分键存储；`broadcast/list` 尊重 `?noadvance=1`；`loadLocalModel` / `loadAffinity` 统一检查 `open && state.tab === 'session'` 并在切页/关面板/热重连（`window.__qqsDockCleanup`）清净全部定时器；
 4. **`package.json` peer 依赖与测试宿主**：
    - `@deepseek-ai/dsh-client-ui-slots`（安装回归 `scripts/check-ui-settings-install.mjs` 依赖）与 `@deepseek-ai/dsh-tools`（`src/channel-tools.ts` 静态导入 `defineTool`）**严禁**标为 `peerDependenciesMeta.optional: true`，必须保持必需 peer；
@@ -5738,7 +5739,7 @@ if (byFile.size === 0) byFile.set(storePath, {});
 
 **定型设计（严格默认关闭 + 按机器人隔离 + 清单白名单）**：
 1. **核心引擎（`src/features/extension-store.ts`）**：
-   - `listExampleCatalog(dataRoot)` 动态扫描当前版本 `examples/` 下 6 类目录（`tools` 含 `lib/`、`commands`、`hooks`、`inbound`、`outbound`、`botplay`），与目标机器人 `.qqbot-extensions/` 逐字节比对状态（`synced` / `outdated` / `missing` / `packed`）；
+   - `listExampleCatalog(dataRoot)` 动态扫描当前版本 `examples/` 下 6 类目录（`tools` 含 `lib/`、`commands`、`hooks`、`inbound`、`outbound`、`botplay`），与目标机器人 `.qqbot-extensions/` 逐字节比对状态（`synced` / `outdated` / `missing`）；`packed` **不是状态值**，而是与状态并列的独立布尔字段（表示该文件已被扩展包里的同名文件占用，UI 需据此禁用勾选）；
    - 按机器人存名单至 `{dataRoot}/.qqbot/example-auto-update.json`（**默认空数组 = 全不开**），写入时严格按包内 `examples/` 清单白名单过滤，防路径穿越；
    - `seedExampleTools(dataRoot, logger)` 启动时先跑既有「只补不覆盖」，再对名单内已勾选项调用 `applyExampleOverrides()`（临时文件 + `renameSync` 原子覆盖，内容一致跳过，自动避开扩展包内同名命令防启动冲突）。
 2. **宿主路由（`settings-host.js`）**：

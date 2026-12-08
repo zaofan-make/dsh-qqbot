@@ -55,11 +55,22 @@ export declare function readReadySummary(dataRoot: string, sessionKey: string, e
     at: number;
 } | undefined;
 /** 这条路（压缩前）的摘要是否存在 */
-export declare function hasUnpromotedSummary(dataRoot: string, sessionKey: string): boolean;
+export declare function hasUnpromotedSummary(dataRoot: string, sessionKey: string, sessionId?: string): boolean;
 /** 交付完成（surface 里确认到了、且属于本会话）→ 删掉；指定 expectSessionId 时仅在确认匹配后才删 */
 export declare function dropReadySummary(dataRoot: string, sessionKey: string, expectSessionId?: string): void;
 /** 清掉"写了但压缩没成功"的摘要；指定 expectSessionId 时仅在确认匹配后才删 */
 export declare function clearUnpromotedSummary(dataRoot: string, sessionKey: string, expectSessionId?: string): void;
+/**
+ * ★ 2026-12-08（CodeRabbit Outside diff 修）：**「裁剪已完成、摘要待提升」的恢复状态**。
+ *
+ *   历史已经裁掉了（不可逆），可 `promoteContextSummary()` 这一下失败（文件被占用 / 权限），
+ *   而调用方又必须把 pending 清掉（否则下一回合会**再裁一次**）。
+ *   于是摘要就卡在 `.summary.txt` 里，没有任何人再去提升它。
+ *   ⇒ 落一个极小的恢复标记，后续回合**只重试提升**，绝不再触发裁剪。
+ */
+export declare function markSummaryNeedPromote(dataRoot: string, sessionKey: string, sessionId?: string): void;
+export declare function hasSummaryNeedPromote(dataRoot: string, sessionKey: string, sessionId?: string): boolean;
+export declare function clearSummaryNeedPromote(dataRoot: string, sessionKey: string, sessionId?: string): void;
 /** 会话换代（/new 不继承）或移除时，清理属于旧会话的压缩登记与摘要残留 */
 export declare function clearSessionCompactArtifacts(dataRoot: string, sessionKey: string, expectSessionId?: string): void;
 export declare function setChannelBridge(b: QQChannel | undefined): void;

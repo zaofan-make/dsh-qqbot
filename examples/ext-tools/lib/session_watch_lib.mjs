@@ -383,13 +383,22 @@ export function extractQuotedOwner(text) {
   if (s.includes('[群聊的聊天记录]')) return '';
   const lower = s.toLowerCase();
   for (const [begin, end] of QUOTE_PAIRS) {
-    const b = lower.indexOf(begin.toLowerCase());
-    if (b < 0) continue;
-    const e = lower.lastIndexOf(end.toLowerCase());
-    if (e <= b) continue;
-    const quoted = s.slice(b + begin.length, e);
-    const short = parseOwner(quoted);
-    if (short) return short;
+    // ★ 2026-12-08（CodeRabbit）：**逐个引用块解析，不要合并首尾边界**。
+    //   原来用 `lastIndexOf(end)` —— 一条消息里有两段引用时，会把「第一段开头 → 最后一段结尾」
+    //   整块当成一段，归属解析全错（自环里恰好常出现多段引用拼在一起）。
+    //   现在：从每段开头往后找**最近**的结束标记，解析完再从结束处继续找下一段。
+    const lb = begin.toLowerCase();
+    const le = end.toLowerCase();
+    let from = 0;
+    while (from < lower.length) {
+      const b = lower.indexOf(lb, from);
+      if (b < 0) break;
+      const e = lower.indexOf(le, b + lb.length);
+      if (e < 0) break;
+      const short = parseOwner(s.slice(b + begin.length, e));
+      if (short) return short;
+      from = e + le.length;
+    }
   }
   return '';
 }
@@ -987,24 +996,36 @@ async function routeQuoteBack(root, inboundText, sourceSid) {
   const child = agents?.get?.(childId) ?? null;
   if (!child) return; // 子会话不在（不 live）→ 静默跳过
   // ★ 2026-12-08 防自环熔断：30s 内相同内容去重 + 20s 内单子会话最多 5 次引用回流
-  const w = watching.get(childId);
+  // ★★ 2026-12-08（CodeRabbit 两条）：
+  //   ① **未登记但仍可回流的目标也必须受保护** —— 原来 `if (w)` 把去重和熔断整个包住，
+  //      而"没登记"恰恰是最容易自环的场景（转发还在跑、watch 记录已被清掉）。
+  //      没有正式记录就临时补一个（打 __transient 标记，避免被当成正式盯梢条目）。
+  //   ② **去重按时间窗口存多条**，不要只比上一条 —— 自环里内容是 A→B→A 交替的，
+  //      只跟上一条比永远拦不住。
+  let w = watching.get(childId);
+  if (!w) {
+    w = { __transient: true, childSessionId: childId };
+    watching.set(childId, w);
+  }
   const now = Date.now();
   const cleanInbound = String(inboundText ?? '').trim();
-  if (w) {
-    if (w.__lastQuoteText === cleanInbound && now - (w.__lastQuoteAt || 0) < 30_000) {
-      void swDiag('quote-dedup short=' + short + ' child=' + shortSessionId(childId));
-      return;
-    }
-    const recent = (Array.isArray(w.__quoteTimes) ? w.__quoteTimes : []).filter((ts) => now - ts < 20_000);
-    if (recent.length >= 5) {
-      void swDiag('quote-circuit-break short=' + short + ' child=' + shortSessionId(childId) + ' count=' + recent.length);
-      return;
-    }
-    recent.push(now);
-    w.__quoteTimes = recent;
-    w.__lastQuoteText = cleanInbound;
-    w.__lastQuoteAt = now;
+  const recentTexts = (Array.isArray(w.__quoteTexts) ? w.__quoteTexts : [])
+    .filter((x) => x && typeof x.text === 'string' && now - Number(x.at || 0) < 30_000);
+  if (cleanInbound && recentTexts.some((x) => x.text === cleanInbound)) {
+    void swDiag('quote-dedup short=' + short + ' child=' + shortSessionId(childId));
+    return;
   }
+  const recent = (Array.isArray(w.__quoteTimes) ? w.__quoteTimes : []).filter((ts) => now - ts < 20_000);
+  if (recent.length >= 5) {
+    void swDiag('quote-circuit-break short=' + short + ' child=' + shortSessionId(childId) + ' count=' + recent.length);
+    return;
+  }
+  recent.push(now);
+  w.__quoteTimes = recent;
+  recentTexts.push({ text: cleanInbound, at: now });
+  w.__quoteTexts = recentTexts;
+  w.__lastQuoteText = cleanInbound;
+  w.__lastQuoteAt = now;
   const payload =
     '【群里有人引用了你发到 QQ 的那段输出】\n' +
     cleanInbound +

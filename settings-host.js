@@ -828,9 +828,16 @@ export function apply(ctx) {
       const key = yamlScalar(cfg.settingsNs) || yamlScalar(b && b.id) || '';
       const o = key ? readOwnSettings(key) : null;
       const own = (o && typeof o === 'object') ? o : {};
-      const dr = String(own.dataRoot || '').trim() || yamlScalar(cfg.dataRoot);
+      const ownHas = (k) => Object.prototype.hasOwnProperty.call(own, k);
+      // ★ 2026-12-08（CodeRabbit）：**显式清空要有覆盖语义**。
+      //   原来写 `own.dataRoot || cfg.dataRoot` —— 用户在面板里把 dataRoot 清空（存成 ''）后，
+      //   空串是 falsy ⇒ 又回落到 patch 里的旧值，等于「清不掉」。
+      //   现在先看 own **有没有这个字段**：有就采信（哪怕空串），没有才回落 patch。
+      const ownDr = ownHas('dataRoot') ? String(own.dataRoot ?? '').trim() : undefined;
+      const dr = ownDr !== undefined ? ownDr : yamlScalar(cfg.dataRoot);
       if (dr) return dr;
-      const cw = String(own.cwd || '').trim() || yamlScalar(cfg.cwd);
+      const ownCw = ownHas('cwd') ? String(own.cwd ?? '').trim() : undefined;
+      const cw = ownCw !== undefined ? ownCw : yamlScalar(cfg.cwd);
       if (cw) return join(absCwd(cw) || cw, 'dshqqbot');
     } catch { /* ignore */ }
     return '';

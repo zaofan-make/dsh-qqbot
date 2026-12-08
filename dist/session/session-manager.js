@@ -39,7 +39,7 @@ import { SettingsReader } from '../model/settings-reader.js';
 import { ModelResolver } from '../model/model-resolver.js';
 import { IdleEvictor } from './idle-evictor.js';
 import { markTurnAborted } from '../gateway/debounce.js';
-import { apply as mountChannelTools, readContextPending, clearContextPending, readReadySummary, dropReadySummary, promoteContextSummary, clearSessionCompactArtifacts, normalizeKeep, syncChannelScopedTools, ensureExtToolsGlobal, applyExtToolVisibility, instanceTagOfManager, setCtxEnv } from '../channel-tools.js';
+import { apply as mountChannelTools, readContextPending, clearContextPending, readReadySummary, dropReadySummary, promoteContextSummary, hasUnpromotedSummary, markSummaryNeedPromote, hasSummaryNeedPromote, clearSummaryNeedPromote, clearSessionCompactArtifacts, normalizeKeep, syncChannelScopedTools, ensureExtToolsGlobal, applyExtToolVisibility, instanceTagOfManager, setCtxEnv } from '../channel-tools.js';
 /**
  * ★★ 2026-12-08：将已提升的上下文摘要注入本回合 `decision.messages`。
  *   文件先不删：pre-step 注完还有 await，用户若点「停止生成」宿主会丢弃本批消息；
@@ -2036,6 +2036,15 @@ export class SessionManager {
                             const drS = this.resolveDataRootSmart();
                             if (drS) {
                                 const sidS = String(agent?.session?.id ?? '');
+                                // ★★ 2026-12-08（CodeRabbit Outside diff 修）：**先补一次"压缩已完成、提升失败"的遗留**。
+                                //   历史已经裁过（不可逆），这里只重试把 `.summary.txt` 提升成 `.ready.txt`，
+                                //   成功就清标记，失败留到下回合 —— 全程不碰裁剪，绝不重复裁。
+                                if (hasSummaryNeedPromote(drS, sk0, sidS)) {
+                                    if (promoteContextSummary(drS, sk0, sidS)) {
+                                        clearSummaryNeedPromote(drS, sk0, sidS);
+                                        this.logger?.info?.('[contextless] 摘要补提升成功（历史早已裁过，未再裁剪）session=' + sk0);
+                                    }
+                                }
                                 // ★ C4：带上会话 id —— 同名 key 下可能是旧历史会话的摘要，不属于当前会话绝不消费也不删盘
                                 const ready = readReadySummary(drS, sk0, sidS);
                                 if (ready) {
@@ -2376,6 +2385,14 @@ export class SessionManager {
                                         injectContextSummaries(justReady.text, mk, dec, p, this.logger);
                                         this.logger?.info?.('[contextless] 压缩成功 → 摘要已在本回合注入（下回合按 surface 复核）session=' + skSmart);
                                     }
+                                    clearSummaryNeedPromote(dataRootSmart, skSmart, sidNow);
+                                }
+                                else if (req.mode !== 'drop' && hasUnpromotedSummary(dataRootSmart, skSmart, sidNow)) {
+                                    // ★★ 2026-12-08（CodeRabbit Outside diff 修）：历史已经裁掉、但**提升失败**。
+                                    //   下面必须清 pending（否则下回合会再裁一次），可摘要不能就这么卡在 `.summary.txt` 里
+                                    //   永远没人管 —— 落一个恢复标记，后续回合**只重试提升**，不触发任何裁剪。
+                                    markSummaryNeedPromote(dataRootSmart, skSmart, sidNow);
+                                    this.logger?.warn?.('[contextless] 摘要提升失败 → 已登记待提升（下回合只重试提升，不再裁剪）session=' + skSmart);
                                 }
                                 clearContextPending(dataRootSmart, skSmart, sidNow);
                                 this.logger?.info?.('[contextless] 已执行 AI 登记的 ' + String(req.mode) + '（keep=' + keep + ', session=' + skSmart + '）');

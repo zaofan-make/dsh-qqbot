@@ -544,11 +544,28 @@ function ctxSummaryDir(dataRoot) {
 function safeKeyOf(sessionKey) {
     return String(sessionKey).replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 60);
 }
-function summaryTextPath(dataRoot, sessionKey) {
-    return join(ctxSummaryDir(dataRoot), safeKeyOf(sessionKey) + '.summary.txt');
+/**
+ * ★ 2026-12-08（CodeRabbit Outside diff 修）：摘要文件**按会话隔离**。
+ *
+ *   原来只按 sessionKey 命名，而 `/new`、`forkCurrentSession` 之后**同一个 sessionKey 会对应
+ *   不同的会话 id**：会话 A 的 `.ready` 还没交付时，会话 B 提升摘要会把它当成"自己的旧文件"
+ *   合并/覆盖掉，A 的摘要就没了（而且在 A 的 surface 里再也确认不到）。
+ *   现在文件名带上会话 id 的尾段 ⇒ 两份摘要天然并存，谁也不碰谁。
+ *   （不带 id 的旧文件保留兼容：读取时按"无 tag"再试一次。）
+ */
+function sidTag(sessionId) {
+    const s = String(sessionId ?? '').trim();
+    return s ? '.' + s.replace(/[^A-Za-z0-9]/g, '').slice(-10) : '';
 }
-function summaryReadyPath(dataRoot, sessionKey) {
-    return join(ctxSummaryDir(dataRoot), safeKeyOf(sessionKey) + '.summary.ready.txt');
+function summaryTextPath(dataRoot, sessionKey, sessionId) {
+    return join(ctxSummaryDir(dataRoot), safeKeyOf(sessionKey) + sidTag(sessionId) + '.summary.txt');
+}
+function summaryReadyPath(dataRoot, sessionKey, sessionId) {
+    return join(ctxSummaryDir(dataRoot), safeKeyOf(sessionKey) + sidTag(sessionId) + '.summary.ready.txt');
+}
+/** 「压缩已完成、但提升（rename）没成功」的恢复标记 —— 只重试提升，**绝不再裁一次** */
+function needPromotePath(dataRoot, sessionKey, sessionId) {
+    return join(ctxSummaryDir(dataRoot), safeKeyOf(sessionKey) + sidTag(sessionId) + '.need-promote');
 }
 /** 兜底指纹（仅兼容旧格式无 id 字段的摘要文件） */
 export function summaryFingerprint(text) {
@@ -614,7 +631,7 @@ export function writeContextSummary(dataRoot, sessionKey, text, sessionId) {
             text: clean,
             at: Date.now(),
         });
-        atomicWriteFile(summaryTextPath(dataRoot, sessionKey), body);
+        atomicWriteFile(summaryTextPath(dataRoot, sessionKey, sessionId), body);
         return true;
     }
     catch (e) {
@@ -664,8 +681,8 @@ function readSummaryFile(p, sessionKey, expectSessionId) {
  * @returns true = 提升成功；false = 无本会话摘要或提升失败
  */
 export function promoteContextSummary(dataRoot, sessionKey, expectSessionId, inlineSummary) {
-    const src = summaryTextPath(dataRoot, sessionKey);
-    const dst = summaryReadyPath(dataRoot, sessionKey);
+    const src = summaryTextPath(dataRoot, sessionKey, expectSessionId);
+    const dst = summaryReadyPath(dataRoot, sessionKey, expectSessionId);
     try {
         let incoming;
         const fromInline = inlineSummary !== undefined;
@@ -687,7 +704,11 @@ export function promoteContextSummary(dataRoot, sessionKey, expectSessionId, inl
         if (existing.kind === 'error')
             return false;
         if (existing.kind === 'ok') {
-            const mergedText = (existing.record.text + '\n\n---\n\n' + incoming.text).slice(-16000);
+            // ★ 2026-12-08（CodeRabbit Outside diff 修）：**不做截断**。
+            //   两份合法的 8000 字摘要 + 分隔符会超过 16000，原来这里 `.slice(-16000)` 会把
+            //   旧摘要的**开头**切掉 —— 而这回合要是又被取消，下一次重注只能用被截断的文件，
+            //   信息永久缺失。宁可文件大一点（最多 16K 字符 ≈ 磁盘上 30KB），也不能丢内容。
+            const mergedText = existing.record.text + '\n\n---\n\n' + incoming.text;
             const body = JSON.stringify({
                 id: randomUUID().slice(0, 8),
                 sessionId: incoming.sessionId || existing.record.sessionId || String(expectSessionId ?? '').trim(),
@@ -725,13 +746,13 @@ export function promoteContextSummary(dataRoot, sessionKey, expectSessionId, inl
 }
 /** 读待注入摘要（只读，**绝不删**）。没有 / 属于别的会话 / 读失败 → undefined；调用方据返回值决定要不要动。 */
 export function readReadySummary(dataRoot, sessionKey, expectSessionId) {
-    const got = readSummaryFile(summaryReadyPath(dataRoot, sessionKey), sessionKey, expectSessionId);
+    const got = readSummaryFile(summaryReadyPath(dataRoot, sessionKey, expectSessionId), sessionKey, expectSessionId);
     return got.kind === 'ok' ? { id: got.record.id, text: got.record.text, at: got.record.at } : undefined;
 }
 /** 这条路（压缩前）的摘要是否存在 */
-export function hasUnpromotedSummary(dataRoot, sessionKey) {
+export function hasUnpromotedSummary(dataRoot, sessionKey, sessionId) {
     try {
-        return existsSync(summaryTextPath(dataRoot, sessionKey));
+        return existsSync(summaryTextPath(dataRoot, sessionKey, sessionId));
     }
     catch {
         return false;
@@ -740,7 +761,7 @@ export function hasUnpromotedSummary(dataRoot, sessionKey) {
 /** 交付完成（surface 里确认到了、且属于本会话）→ 删掉；指定 expectSessionId 时仅在确认匹配后才删 */
 export function dropReadySummary(dataRoot, sessionKey, expectSessionId) {
     try {
-        const p = summaryReadyPath(dataRoot, sessionKey);
+        const p = summaryReadyPath(dataRoot, sessionKey, expectSessionId);
         if (expectSessionId) {
             const got = readSummaryFile(p, sessionKey, expectSessionId);
             if (got.kind !== 'ok')
@@ -755,7 +776,7 @@ export function dropReadySummary(dataRoot, sessionKey, expectSessionId) {
 /** 清掉"写了但压缩没成功"的摘要；指定 expectSessionId 时仅在确认匹配后才删 */
 export function clearUnpromotedSummary(dataRoot, sessionKey, expectSessionId) {
     try {
-        const p = summaryTextPath(dataRoot, sessionKey);
+        const p = summaryTextPath(dataRoot, sessionKey, expectSessionId);
         if (expectSessionId) {
             const got = readSummaryFile(p, sessionKey, expectSessionId);
             if (got.kind !== 'ok')
@@ -767,11 +788,43 @@ export function clearUnpromotedSummary(dataRoot, sessionKey, expectSessionId) {
         sumDiag('clear-unpromoted', sessionKey, e);
     }
 }
+/**
+ * ★ 2026-12-08（CodeRabbit Outside diff 修）：**「裁剪已完成、摘要待提升」的恢复状态**。
+ *
+ *   历史已经裁掉了（不可逆），可 `promoteContextSummary()` 这一下失败（文件被占用 / 权限），
+ *   而调用方又必须把 pending 清掉（否则下一回合会**再裁一次**）。
+ *   于是摘要就卡在 `.summary.txt` 里，没有任何人再去提升它。
+ *   ⇒ 落一个极小的恢复标记，后续回合**只重试提升**，绝不再触发裁剪。
+ */
+export function markSummaryNeedPromote(dataRoot, sessionKey, sessionId) {
+    try {
+        mkdirSync(ctxSummaryDir(dataRoot), { recursive: true });
+        writeFileSync(needPromotePath(dataRoot, sessionKey, sessionId), String(Date.now()), 'utf8');
+    }
+    catch (e) {
+        sumDiag('need-promote-write', sessionKey, e);
+    }
+}
+export function hasSummaryNeedPromote(dataRoot, sessionKey, sessionId) {
+    try {
+        return existsSync(needPromotePath(dataRoot, sessionKey, sessionId));
+    }
+    catch {
+        return false;
+    }
+}
+export function clearSummaryNeedPromote(dataRoot, sessionKey, sessionId) {
+    try {
+        rmSync(needPromotePath(dataRoot, sessionKey, sessionId), { force: true });
+    }
+    catch { /* ignore */ }
+}
 /** 会话换代（/new 不继承）或移除时，清理属于旧会话的压缩登记与摘要残留 */
 export function clearSessionCompactArtifacts(dataRoot, sessionKey, expectSessionId) {
     clearContextPending(dataRoot, sessionKey, expectSessionId);
     clearUnpromotedSummary(dataRoot, sessionKey, expectSessionId);
     dropReadySummary(dataRoot, sessionKey, expectSessionId);
+    clearSummaryNeedPromote(dataRoot, sessionKey, expectSessionId);
 }
 export function setChannelBridge(b) {
     if (!b)
