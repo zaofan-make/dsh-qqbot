@@ -53,3 +53,76 @@
 - **3.2** 短号分配在崩溃场景必须可恢复，防抖落盘不能把「已返回但未持久化」的短号变成重启后的重复分配；
 - **4.2** `dispose()` 回收顺序需与创建顺序相反，避免回调执行时依赖已销毁对象；
 - **4.3** `unref()` 与生命周期 flush 必须成对出现，`unref` 只是防挂住进程，不是替代 flush。
+
+
+---
+
+## 补充：外部审查意见（Gemini 网页版，2026-12-09，已逐条核实）
+
+> 以下为对上述计划的实现级补充与修正。**与原文冲突处按本节执行**；标「实锤」的为已在源码中当场确认。
+
+### 3.1 防抖写盘补充
+
+- **外部修改合并别用 `lastAt` 整份覆盖**：会覆盖人工修改、甚至复活已删记录。维护 `dirtyKeys` + 可累加增量；写前发现 `mtimeMs:size` 变了 → 以磁盘为底，只回放增量。
+- **`intimacy-ledger` 用增量回放**：`intimacy-daily.json` 是天级纯累加计数器（`msgs`/`mentions`/`replies`/`imgs`），不存在 `lastAt` 覆盖语义——防抖期间磁盘被外改时，把内存未落盘的 delta 叠加到重读后的磁盘值上。
+- **`process.on('exit')` 单例**：别每个 dataRoot/每次重载各绑一个——模块级 `Set<flush>` + 一个 `process.once('exit')`，同时接插件 `dispose()`（SIGTERM/热重载时 exit 不一定跑）。
+- **指纹统一 `mtimeMs:size`**（与 3.4/3.5 一致）。
+
+### 3.2 msg-index 修正（实锤：L88 淘汰不同步内存 Map；原文 ②③ 自相矛盾）
+
+- **原文 ②「防抖原子落盘」与 ③「返回前先落盘 seq+映射」自相矛盾**：每次返回前 `tmp+rename` 会让防抖完全失效，且 Windows 实时防护下比裸写更卡。
+- **改为 append-only JSONL + 滞回压缩**：短号分配只 `appendFileSync` 一行极小的 `{i,id,t}`（不新建临时文件、不整表重序列化）；满 `MSG_INDEX_MAX + 500` 时再防抖原子压缩一次——同时满足「不卡盘」和「崩溃不丢映射」。
+- **淘汰同步删 Map**：L88 截断旧条目时，必须同步从两个内存 Map 里 `delete` 被淘汰项；`idx→id` 的 key 统一转小写（对齐 `resolveMsgIndex` 大小写不敏感），否则双 Map 无限增长、还会命中已淘汰旧短号。
+
+### 3.3 补充
+
+- **尾指针身份比对**（防竞态）：M1 未完成、M2 已挂同 key 时，M1 结束无脑 `delete` 会删掉 M2 的尾指针 → M3 与 M2 并行。必须：
+  ```ts
+  const tail = run.catch(() => undefined);
+  inboundTails.set(key, tail);
+  tail.finally(() => { if (inboundTails.get(key) === tail) inboundTails.delete(key); });
+  ```
+- **跨群同名附件写冲突**：解除全局串行后，群 A 群 B 同时发同一张图，并发 `writeFile` 同一路径会 `EBUSY`/半截文件——写唯一临时文件再 `rename`，或按 URL/hash inflight 去重。
+- **attachment 流式限流**：即使有 `content-length` 也要流式累计字节（防 gzip 膨胀/伪造头），超限 `controller.abort()`。
+
+### 3.4 补充（高优先，涉及 PR #130 不变量）
+
+- **6 次 `surface.nodes` 不能无脑合并**：`trimHistoryForContextless` 会在 `pre-step` 中途原地修改 `surface.nodes`；只合并「裁剪前」的只读遍历，裁剪后的检查必须重读，否则破坏 Write-Ahead 恢复不变量。
+- **WeakMap 只缓存内置工具**（或把扩展工具清单指纹并入 `sig`）：`loadExtensionTools` 的 TTL 过期发现新增/改动（用户没手动 reload、`reloadGen` 未变）时不能被一并跳过。
+- **替换现有 `CTX_TOOLS_READY` symbol 守卫**，别两套标记打架。
+- **与 4.2 联动**：`inflightCreates` 不能合并 `forceNew: true`（`/new` 会搭上旧档的恢复车）；用 `sessionEpoch` 递增让旧 inflight 过期，或 `forceNew` 独立串行。
+
+### 3.5 补充（实锤：saveInstances L1682 双写 bug、L1679/L1714 原地改 readOwnSettings 返回对象）
+
+- **缓存命中必须深拷贝**：`saveInstances` 用 `Object.assign(readOwnSettings(nsKey), ...)` 和 `const cur = readOwnSettings(nsKey); cur.appId = ...` 原地改返回对象——缓存直接返回引用会被永久改脏（写盘失败/NS_CONFLICT 时尤其）。
+- **缓存键用解析后的真实路径**（`nsProfileDir()` 惰性 + 新/旧路径回退），不能只用 `ns`；`parsePatch` 同理。
+- **qun/* 透传三处**：① `qun-qr` 只在指定 ns 数据根找，禁止兜底扫全部 `parsed.bots`（多账号会露 B 的二维码给 A）；② 显式 ns 的 `qun/*` 路由（含 `qun/kick`、`qun/logout`）补 `isKnownNs(ns)` → 404，防回退首实例踢错群；③ `qun/logout` 允许空 body：`ns = body?.ns || searchParams.get('ns')`，不能因没 JSON body 返回 400。
+- **known-chats 缓存**：键带完整 `dataDir` 路径 + Map 上限（如 32）；文件不存在时别长缓存空数组（新建台账后面板会一直看不到群）。
+- **raw-media 流式防 FD 泄漏**：校验 `start <= end && end < fileSize`，`res.on('close', () => stream.destroy())` + `stream.on('error')`——否则拖进度条中止请求时 Windows 泄漏句柄、锁死文件。
+- **顺手修 `saveInstances` 双写**：L1682 `if (Object.keys(kv).length) updates.push(...)` 后紧跟 L1683 无条件 `updates.push(...)`，删掉后者。
+- **前端配合**：`client/qqbot-settings.js` 的 `qun/*` 请求也要带 `ns`，否则后端透传无效。
+
+### 3.6 补充（实锤：computeRelevance L70 与 classifyEmo 各自 embedQuery）
+
+- **别直接 `Promise.all([computeRelevance, classifyEmo])`**：两者各跑一次 `embedQuery(cur)`（L70 / L390），冷启动还会一起撞 ONNX 初始化。改法：先算一次 `qv = await embedder.embedQuery(cur)`，把 `qv` 作为可选参数透传给两个信号函数，再并行后续。
+- **入站图片预检**：① 优先复用 `mwState.downloadedFiles` 已落盘文件（按 `filename` 匹配 `localPath`，直接读盘算 sha1），连第一遍 `fetchImageBuffer` 都省；② 预检只抓 `_imgUrls[0]`，下游要按 `url` 核对（存 `Map<url,{buf,sha1}>`）防多图错配；③ 预检是 `!_first && !lookupImagePath(...)` 时才跑——预检未产出时必须保留原兜底路径。
+- **chat-ledger 加封顶**：移除全局 300 截断后要设上限（按群 500~1000 或全局 LRU 5000），否则与 4.2「长跑无界 Map 封顶」冲突。
+
+### 4.1 补充
+
+- **`flush()` 循环复查**：原子取出并清空后，发送期间新来的 chunk 在 `await` 结束后要再查一次 `this.buffer` 非空继续刷（防被防重入锁晾在缓冲区）；明确发送抛错时已取出文本是丢弃还是回填。
+- **重试重建按引用比对**：清理/删除 buffer、writer 时按对象引用比对，防旧 attempt 晚到回调清掉新 attempt 的 `streamAttempt`。
+
+### 4.2 补充
+
+- **`settings-changed` 串行锁 + `disposed` 检查**：热重建 `await` 途中触发 `dispose()`，重建结束必须检查 `disposed`，否则拉起无人管的僵尸 WS。
+- **`inflightCreates` 与 `forceNew` 隔离**（见 3.4 补充）。
+- **`saveInstances` 双写顺手删**（见 3.5 补充）。
+
+### 4.3 补充
+
+- **`resolveOwnerDisplayName` 加 inflight 单飞**：按 `${ownerOpenid}:${gid}` 去重 + 60s 短负缓存——3.3 解串后启动瞬间多群并发会打出多条重复 API。
+
+### 4.4 补充
+
+- **`/new` 的 `forkWithTimeout(20s)`**：`Promise.race` 不中止底层 `fork()`——确认宿主是否支持 `AbortSignal`，否则处理晚到结果（丢弃或对齐），防孤儿会话/覆盖用户重跑的新会话。
