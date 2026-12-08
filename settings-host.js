@@ -3129,35 +3129,52 @@ export function apply(ctx) {
         // ★ Batch 2.5：并发上限 5。原来是 for + await **完全串行**，20 个群 = 20 次 RTT 排成一列，
         //   面板点「群列表」要等到天荒地老。同批并发、批间仍按序等待。
         const CONC = 5;
+        // ★ 2026-12-08（CodeRabbit Minor）：结果按 aliveList 的**下标**收集，最后按原顺序导出。
+        //   原来在并发回调里直接 `out.push(g)` —— 五路谁先返回谁先 push，而 pending 里的新群
+        //   lastAt 往往都是 0（比较器返回 0 排不出先后），于是面板群列表每次刷新顺序都可能变样；
+        //   旧的串行实现是稳定的 A、B、C。分片并发保持不变，只是"收"的时候按下标归位。
+        const keep = new Array(aliveList.length).fill(false);
+        // ★ 2026-12-08（CodeRabbit Minor）：本轮拿到多少个**明确结论**（活着 / 接口明确说已注销）。
+        //   用来区分「全部确认注销」和「整轮网络失败」，见下面的回写条件。
+        let checkedCount = 0;
         for (let i = 0; i < aliveList.length; i += CONC) {
-          await Promise.all(aliveList.slice(i, i + CONC).map(async (g) => {
+          await Promise.all(aliveList.slice(i, i + CONC).map(async (g, k) => {
+            const idx = i + k;
             try {
               const info = await gc.client.getGroupInfo(g.gid);
               if (info.ok && info.data) {
                 const official = info.data.group_name || '';
                 if (official) g.name = official;
-                out.push(g);
+                keep[idx] = true;
+                checkedCount += 1;
                 aliveReg[g.gid] = { name: official || (reg[g.gid] && reg[g.gid].name) || '', lastAt: (reg[g.gid] && reg[g.gid].lastAt) || Date.now() };
               } else {
                 // 11255 等 = 群已注销/不存在 → 不返回给 UI(避免选中后调用报错), 仅保留审计
                 DEAD_GROUP_CACHE.set(g.gid, Date.now());
+                checkedCount += 1;
                 audit(bot.cwd, { ev: 'group.dead', ns: bot.id, gid: g.gid, code: info.err && info.err.code, human: info.err && info.err.human });
               }
             } catch (e2) {
               audit(bot.cwd, { ev: 'group.check-error', ns: bot.id, gid: g.gid, error: String((e2 && e2.message) || e2) });
-              out.push(g); // 网络类错误不判死, 保守保留
+              keep[idx] = true; // 网络类错误不判死, 保守保留
               // ★ Batch 2.5：网络异常也必须写进 aliveReg。原来 catch 里不写，一旦**全部**群都网络抖动，
               //   aliveReg 就是空对象，配合下面那条恒真的判断直接把 groups.json 清空（群名/别名全丢）。
               aliveReg[g.gid] = { name: (reg[g.gid] && reg[g.gid].name) || g.name || '', lastAt: (reg[g.gid] && reg[g.gid].lastAt) || Date.now() };
             }
           }));
         }
+        for (let i = 0; i < aliveList.length; i++) if (keep[i]) out.push(aliveList[i]);
         out.sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0));
         // 回写有效群注册表(自动剔除已注销群)
         // ★ Batch 2.5：原来写的是「Object.keys(aliveReg).length >= 0」—— **恒真**。
         //   全量网络失败时 aliveReg 是 {}，于是拿空对象覆写 groups.json，群注册表被清空。
-        //   改为「至少有一个活体 OR 注册表本来就空」才回写。
-        if (Object.keys(aliveReg).length > 0 || map.size === 0) writeGroupsJson(bot.cwd, aliveReg);
+        // ★ 2026-12-08（CodeRabbit Minor）：但「有活体 OR 注册表本来就空」又漏了另一半 ——
+        //   注册表里只有群 A、接口**明确**回"群不存在" ⇒ aliveReg = {} 而 map.size = 1
+        //   ⇒ 跳过回写，A 永远留在 groups.json 里清不掉（死群退避还会让它 24h 内不再校验，
+        //   会话反查照样读到它）。所以改判**这一轮有没有拿到明确结论**：
+        //   · checkedCount > 0（活着的 + 已确认注销的）→ 以 aliveReg 为准，**允许写成空**；
+        //   · checkedCount = 0（全是网络异常，结论不明）→ 保留原注册表，绝不拿空对象覆盖。
+        if (checkedCount > 0 || map.size === 0) writeGroupsJson(bot.cwd, aliveReg);
       } else {
         out.push(...map.values());
       }

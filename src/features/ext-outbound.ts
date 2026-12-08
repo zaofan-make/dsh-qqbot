@@ -1424,6 +1424,16 @@ async function embedScores(query: string, passages: string[]): Promise<number[] 
     const e = createLocalEmbedder({ ...(buckets.get(fallbackKey)?.cfg.logger ? { logger: buckets.get(fallbackKey)!.cfg.logger } : {}) });
     if (!e.available()) return null;
 
+    // ★★ 2026-12-08（CodeRabbit Minor）：**先把 query 编码一次，再读嵌入模式**。
+    //   首次调用往往落在模型预热完成之前：那时 `currentMode()` 还是 `'pending'`，
+    //   拿它当缓存键 ⇒ 这一整批 passage 向量被存成 `pending|原文`；等模式落定成
+    //   `model` / `lexical`，同一批文本**全部 miss** ⇒ 白白多做一次全库编码，
+    //   而且缓存里同时留了两套一模一样的向量（PASSAGE_CACHE_MAX 提早被打满）。
+    //   embedQuery 内部会 await load()，加载结束模式就定了 —— 之后的调用
+    //   currentMode() 稳定，缓存照常命中。
+    const q = await e.embedQuery(query);
+    if (!q) return null;
+
     // ★ Batch 2.8①：缓存键前置嵌入模式（同 local-signals），否则 model ↔ lexical 切换后复用错向量
     //   ⚠️ 前缀只进 Map 键，**送进模型的必须是原文**。混进文本会污染向量：
     //      lexical 是字符 n-gram，"model|" 会被当内容算进哈希，而 query 侧没有它
@@ -1446,9 +1456,6 @@ async function embedScores(query: string, passages: string[]): Promise<number[] 
         if (v) passageVecCache.set(missKeys[i] as string, v);
       }
     }
-
-    const q = await e.embedQuery(query);
-    if (!q) return null;
 
     const dot = (a: number[], b: number[]): number => {
       let s = 0;

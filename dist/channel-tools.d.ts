@@ -21,6 +21,13 @@ export declare function readContextPending(dataRoot: string, sessionKey: string,
     summary?: string;
 } | undefined;
 export declare function clearContextPending(dataRoot: string, sessionKey: string): void;
+export declare function writeContextSummary(dataRoot: string, sessionKey: string, o: unknown): void;
+export declare function readContextSummary(dataRoot: string, sessionKey: string, expectSessionId?: string): {
+    summary?: string;
+    sessionId?: string;
+    injectedAt?: number;
+} | undefined;
+export declare function clearContextSummary(dataRoot: string, sessionKey: string): void;
 export declare function setChannelBridge(b: QQChannel | undefined): void;
 /** 装载本插件时把 qqChannel 一并注入(由 dsh-qqbot setup 提供) */
 /**

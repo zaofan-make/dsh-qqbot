@@ -56,18 +56,35 @@ import { SettingsReader } from '../model/settings-reader.js';
 /** 从 interaction 事件推出"回复目标"(回执发到按钮所在群/私聊)。scope 由事件 chat_type/scene 推断 */
 function replyTargetOfInteraction(
   event: unknown,
-  _ctx: unknown,
+  ctx: unknown,
   _manager: SessionManager,
 ): { scope: 'group' | 'c2c'; targetId: string; msgId?: string; eventId?: string } {
   const e = event as {
     id?: string;
     scene?: string; chat_type?: number; group_openid?: string; group_member_openid?: string; user_openid?: string;
   };
-  // ★ 2026-12-08（SDK 1.1.0）：交互事件自带 `id`（= API 的 event_id），带上去就能**被动回复**，
-  //   不占用主动消息额度。以前没取它，按钮回执全走主动消息 —— 额度紧的时候会失败。
-  const eventId = String(e?.id ?? '').trim() || undefined;
+  // ★★ 2026-12-08（SDK 1.1.0 · CodeRabbit Major）：**被动回复锚点只能取 `ctx.eventId`，不能取 `event.id`**。
+  //
+  //   两个 id 在 SDK 里是**不同**的东西（见 qqbot-nodejs `InteractionContext` 注释）：
+  //     · `event.id`   = 交互 id（I），只用来 `acknowledgeInteraction()` 回应 loading；
+  //     · `ctx.eventId`= 外层包的 id（E），**被动回复发的是它**；包上没有 id 时 SDK 会自造
+  //                      `INTERACTION_CREATE:<I>`。
+  //   上一版图省事拿了 `event.id` ⇒ 回执带的 `event_id` 是交互 id，平台关联不上，被动回复
+  //   要么被拒、要么落到别人头上（提问/扩展按钮回执全中）。
+  //
+  //   优先用 SDK 已解析好的 `ctx.replyTarget`（scope / targetId / eventId 三样都齐）；
+  //   guild / channel 场景它是 undefined，再退回从事件字段自己推。
+  const c = ctx as {
+    eventId?: string;
+    replyTarget?: { scope?: string; targetId?: string; eventId?: string };
+  };
+  const rt = c?.replyTarget;
+  const sdkEventId = String(rt?.eventId ?? c?.eventId ?? '').trim() || undefined;
   const withEvent = (t: { scope: 'group' | 'c2c'; targetId: string; msgId?: string }) =>
-    (eventId ? { ...t, eventId } : t);
+    (sdkEventId ? { ...t, eventId: sdkEventId } : t);
+  if (rt && String(rt.targetId ?? '').trim()) {
+    return withEvent({ scope: rt.scope === 'group' ? 'group' : 'c2c', targetId: String(rt.targetId) });
+  }
   if (e?.group_openid) return withEvent({ scope: 'group', targetId: e.group_openid });
   if (e?.user_openid) return withEvent({ scope: 'c2c', targetId: e.user_openid });
   // 兜底: 群聊 member_openid 只能推群, 但没有 group_openid 无法构造 → 空 target(上层会忽略)
@@ -670,20 +687,25 @@ export async function bootstrapGateway(
           `[${new Date().toISOString()}] sendMarkdown 失败: scope=${target.scope} target=${String(target.targetId ?? '').slice(0, 12)}… msgId=${target.msgId ? `…${String(target.msgId).slice(-8)}` : '(无)'} err=${firstErr}`,
         );
 
-        // ── ① 被动回复(msgId) 被拒 → **去掉 msgId 转主动重试一次** ──────────────────
+        // ── ① 被动回复锚点(msgId / eventId) 被拒 → **去掉锚点转主动重试一次** ────────
         //   ⚠️ 2026-10-08 修（主人实测：崩溃重启后"那个会话再也发不出消息，得新开会话才行"）：
         //     passive 模式下**所有**出站都带 msgId（见 outbound.ts 的 effectiveTarget），
         //     msgId 一旦失效（过期 / 被动回复配额用尽 / 崩溃重启残留的陈旧 id），
         //     原来这里**直接 throw** ⇒ outbound 只记一行日志 ⇒ 消息静默丢失 ⇒ 整个会话像哑了。
         //     转主动只多花一点主动额度，远好过彻底发不出去；成败都落盘，便于事后溯源。
-        // 后续纯文本降级要用的目标：被动回复失败后一律去掉 msgId（陈旧 msgId 会被平台再拒一次）
+        // 后续纯文本降级要用的目标：被动回复失败后一律去掉锚点（陈旧 msgId / 被拒 eventId 都会再拒一次）
         let plainTarget: typeof target = target;
-        if (target.msgId) {
+        // ★ 2026-12-08（CodeRabbit Minor）：**只有 `eventId` 的目标也必须进这条分支**。
+        //   交互回执（提问卡 / 扩展按钮 / 投票）的 replyTarget 只有 `eventId`、没有 msgId；
+        //   原来这个 `if (target.msgId)` 直接跳过 ⇒ 落到 ② 时 `plainTarget` 还是原 target，
+        //   仍带着那个刚被平台拒掉的 eventId ⇒ 纯文本降级必然再被拒，回执彻底送不到。
+        //   "去掉锚点转主动"这件事，对两种锚点是同一个动作。
+        if (target.msgId || target.eventId) {
           try {
             const act = { scope: target.scope, targetId: target.targetId } as typeof target;
             const r0 = (await bot.sendMarkdown(act, stripMediaImageMarkers(rawText))) as { id?: string } | undefined;
             pushSent(act, r0?.id);
-            logger.warn(`被动回复被拒(msgId 失效) → 已去掉 msgId 转主动发送成功: ${firstErr}`);
+            logger.warn(`被动回复被拒(锚点失效) → 已去掉锚点转主动发送成功: ${firstErr}`);
             diagWrite('qqbot-send-diag', `[${new Date().toISOString()}] 已降级为主动发送成功 target=${String(target.targetId ?? '').slice(0, 12)}…`);
             return r0;
           } catch (errA) {
@@ -694,19 +716,23 @@ export async function bootstrapGateway(
             //   公式正文现在走 markdown 通道，而"无 md 语法的正文"以前本就是带有效 msgId
             //   直接发纯文本的。官方已弱化主动推送（用户关掉主动消息后主动发送必失败），
             //   所以被动纯文本很可能仍然可用 —— 别绕过它直接去走主动通道。
-            try {
-              const passivePlain = toPlainText(markdownImagesToPlainPlaceholder(rawText));
-              if (passivePlain) {
-                const rp = (await bot.sendText(target, passivePlain)) as { id?: string } | undefined;
-                pushSent(target, rp?.id);
-                logger.warn(`markdown 双通道被拒 → 已用被动纯文本发送成功: ${firstErr}`);
-                diagWrite('qqbot-send-diag', `[${new Date().toISOString()}] 被动纯文本兜底成功 target=${String(target.targetId ?? '').slice(0, 12)}…`);
-                return rp;
+            //   ⚠️ 2026-12-08：只对 `msgId` 做这件事。eventId 是**刚刚被拒**的那个锚点，
+            //   拿它再发一次纯文本没有任何胜算（只会多一条 400），直接去锚点。
+            if (target.msgId) {
+              try {
+                const passivePlain = toPlainText(markdownImagesToPlainPlaceholder(rawText));
+                if (passivePlain) {
+                  const rp = (await bot.sendText(target, passivePlain)) as { id?: string } | undefined;
+                  pushSent(target, rp?.id);
+                  logger.warn(`markdown 双通道被拒 → 已用被动纯文本发送成功: ${firstErr}`);
+                  diagWrite('qqbot-send-diag', `[${new Date().toISOString()}] 被动纯文本兜底成功 target=${String(target.targetId ?? '').slice(0, 12)}…`);
+                  return rp;
+                }
+              } catch (errP) {
+                logger.warn(`被动纯文本也失败, 继续主动降级链: ${errP instanceof Error ? errP.message : String(errP)}`);
               }
-            } catch (errP) {
-              logger.warn(`被动纯文本也失败, 继续主动降级链: ${errP instanceof Error ? errP.message : String(errP)}`);
             }
-            // 被动 md / 主动 md / 被动纯文本都失败 → 落到 ②，用去掉 msgId 的目标继续降级。
+            // 被动 md / 主动 md / 被动纯文本都失败 → 落到 ②，用**去掉锚点**的目标继续降级。
             plainTarget = { scope: target.scope, targetId: target.targetId } as typeof target;
           }
         }

@@ -211,6 +211,16 @@ async function finish(env, v, byWhom) {
  */
 async function settleIfDue(env, all, v) {
   if (!v || v.settledAt) return false;
+  // ★★ 2026-12-08（CodeRabbit Minor）：兼容**旧版本已经结算过**的投票。
+  //   旧版 finish() 只写 `closed` + `endedAt`，没有 `settledAt`。升级后这些老记录一到期，
+  //   只看 settledAt 就会**再结算一次**：群里重复公示、AI 被重复唤醒，结算人还被改成「定时到点」。
+  //   ⇒ 有 `endedAt` 就说明"结局已经发生过"（旧 finish 只在这里写它），补记 settledAt 后直接跳过。
+  //   ⚠️ **不能只看 closed** —— pick 会给"尚未结算的到期投票"也置 closed（见 pick 里那行）。
+  if (v.endedAt) {
+    v.settledAt = Number(v.endedAt) || Date.now();
+    saveAll(env, all);
+    return false;
+  }
   if (!(v.endsAt && Date.now() >= v.endsAt)) return false;
   if (!v.closed) v.closed = true;
   await finish(env, v, '定时到点');

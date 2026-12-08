@@ -7,8 +7,19 @@ import type { Logger } from '../types.js';
  */
 export declare function resetAllEmbedders(): number;
 export declare function defaultModelDir(): string;
-/** 检查模型资产是否齐全(纯本地, 不加载模型) */
-export declare function checkModelAssets(modelDir: string): {
+/**
+ * 检查模型资产是否齐全(纯本地, 不加载模型)
+ *
+ * @param opts.fresh 绕过 30s 缓存重新查盘。
+ *   ★ 2026-12-08（CodeRabbit Minor）：**`load()` 必须传 true** —— 原来它读缓存，
+ *   于是"刚缓存了文件缺失 → 用户马上补齐文件 → 30s 内首次加载"会拿旧结论判失败，
+ *   而失败一旦开了 lexicalFallback 就置上 lexical、之后 load() 直接走词法返回，
+ *   **再也不会尝试模型**（用户看到的就是"文件明明放好了，评分永远是字面模式"）。
+ *   面板轮询的 status()/available() 仍走缓存 —— 那才是加缓存的初衷。
+ */
+export declare function checkModelAssets(modelDir: string, opts?: {
+    fresh?: boolean;
+}): {
     ok: boolean;
     missing: string[];
     bytes: number;

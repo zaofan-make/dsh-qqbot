@@ -508,6 +508,50 @@ export function clearContextPending(dataRoot, sessionKey) {
     }
     catch { /* ignore */ }
 }
+/**
+ * ★ 2026-12-08（CodeRabbit Major）：**待注入摘要单独存一个文件**，别和压缩请求挤在一起。
+ *
+ *   原来两者共用 `pending-compact/<key>.json`：第 N+1 回合压缩完成，把摘要写成
+ *   `{phase:'inject'}` 等 N+2 回合注入；而 AI 只要在**同一回合**又调一次 `context_compact`
+ *   （哪怕不传 summary），整个文件就被覆盖 ⇒ N+2 读不到摘要，**摘要永远不注入，
+ *   而它对应的历史已经在 N+1 回合被压掉了（不可逆）**。
+ *
+ *   分开后：压缩请求归 pending，摘要归 summary，互不覆盖 —— 新的压缩请求照样能立刻排队，
+ *   老的摘要也照样能在下一回合交付。
+ */
+function ctxSummaryPath(dataRoot, sessionKey) {
+    const safe = String(sessionKey).replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 60);
+    return join(dataRoot, '.qqbot', 'pending-compact', safe + '.summary.json');
+}
+export function writeContextSummary(dataRoot, sessionKey, o) {
+    try {
+        mkdirSync(dirname(ctxSummaryPath(dataRoot, sessionKey)), { recursive: true });
+        writeFileSync(ctxSummaryPath(dataRoot, sessionKey), JSON.stringify(o), 'utf8');
+    }
+    catch { /* ignore */ }
+}
+export function readContextSummary(dataRoot, sessionKey, expectSessionId) {
+    try {
+        const o = JSON.parse(readFileSync(ctxSummaryPath(dataRoot, sessionKey), 'utf8'));
+        if (!o || !String(o.summary ?? '').trim())
+            return undefined;
+        // 与 pending 同款防串台：登记时会话 id 对不上就当作没有（**不删**，留给真正的主人）
+        const want = String(expectSessionId ?? '').trim();
+        const got = String(o.sessionId ?? '').trim();
+        if (want && got && got !== want)
+            return undefined;
+        return o;
+    }
+    catch {
+        return undefined;
+    }
+}
+export function clearContextSummary(dataRoot, sessionKey) {
+    try {
+        rmSync(ctxSummaryPath(dataRoot, sessionKey), { force: true });
+    }
+    catch { /* ignore */ }
+}
 export function setChannelBridge(b) {
     if (!b)
         return;
@@ -3972,7 +4016,7 @@ var contextCompactTool = defineTool({
         + 'note 参数用来写「压缩后仍然需要记住的要点」——它存进你的备忘，压缩碰不到，适合一两句话。'
         + 'summary 参数是**详细的上下文摘要**，与 note 分工不同：note 走长期备忘、只适合短要点；'
         + 'summary 可以把即将被压掉的历史**完整写下来**（聊了什么、定了什么结论、做到哪、还差什么、'
-        + '对方说过哪些原话），长度不限（上限 8000 字），在**压缩执行完的那个回合开头注入一次**，'
+        + '对方说过哪些原话），长度不限（上限 8000 字），在**压缩完成后的下一个回合开头注入一次**，'
         + '之后不再保留。两者可以同时写——note 留长期、summary 补细节。',
     parameters: {
         note: { type: 'string', description: '要点：压缩后仍需要记住的信息（会存进备忘，建议一两句话）' },
@@ -4004,11 +4048,18 @@ var contextCompactTool = defineTool({
         //   因为备忘每条都常驻注入、写长了会把每轮上下文撑大；摘要是一次性的。
         //   上限 8000 字（比 note 的 500 大得多，主人要求"允许写得很详细"）。
         const summary = String(a.summary ?? '').trim().slice(0, 8000);
+        // ★ 摘要写**独立文件**（CodeRabbit Major）：和压缩请求分开存，否则下一次 context_compact
+        //   会把还没交付的摘要覆盖掉 —— 那批历史已经被压了，摘要丢了就真丢了。
+        if (summary) {
+            writeContextSummary(r.dataRoot, r.sessionKey, {
+                summary, at: Date.now(), sessionId: execSessionId(exec) || undefined,
+            });
+        }
         // ★ Batch 2.8②：原来写 `Number(a.keep) || 3` —— 合法值 0（= 全清）是 falsy，会被错变成 3。
-        writeContextPending(r.dataRoot, r.sessionKey, { mode: 'compact', keep: (() => { const n = Number(a.keep); return Number.isFinite(n) ? Math.max(0, Math.trunc(n)) : 3; })(), at: Date.now(), sessionId: execSessionId(exec) || undefined, ...(summary ? { summary } : {}) });
+        writeContextPending(r.dataRoot, r.sessionKey, { mode: 'compact', keep: (() => { const n = Number(a.keep); return Number.isFinite(n) ? Math.max(0, Math.trunc(n)) : 3; })(), at: Date.now(), sessionId: execSessionId(exec) || undefined });
         return { ok: true, msg: '已登记压缩：下一个回合开始时执行'
                 + (a.note ? '（要点已存进你的备忘）' : '（本次没写要点；若压缩后有需要记住的，请带上 note）')
-                + (summary ? '；详细摘要 ' + summary.length + ' 字，压缩执行后的那个回合开头注入一次' : '') };
+                + (summary ? '；详细摘要 ' + summary.length + ' 字，压缩完成后的下一个回合开头注入一次' : '') };
     },
 });
 var contextDropTool = defineTool({

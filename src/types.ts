@@ -11,11 +11,17 @@ export interface ReplyTarget {
   targetId: string;
   msgId?: string;
   /**
-   * 交互事件的 `event_id`（2026-12-08 · SDK 1.1.0）。
+   * 被动回复锚点（2026-12-08 · SDK 1.1.0）。**发消息时当 `event_id` 用**。
    *
-   * 按钮回调（`INTERACTION_CREATE`）自带一个 `id`，拿它回执走**被动回复**、不占主动消息额度。
-   * `ReplyTarget` 同时带 `msgId` 与 `eventId` 时 **以 `msgId` 为准**（SDK 1.1.0 的约定）。
-   * 由 `replyTargetOfInteraction()` 从事件里取出来填上。
+   * ⚠️ 别把它和交互事件的 `event.id` 搞混 —— SDK 里这是**两个不同的 id**：
+   *   · `event.id`（交互 id，旧注释里写的那个）= 只给 `acknowledgeInteraction()` 回应 loading 用；
+   *   · 本字段 = **外层包的 id**，也就是 QQ 侧认的 `event_id`；包上没有 id 时 SDK 自造
+   *     `INTERACTION_CREATE:<event.id>`。
+   * ⇒ 取值一律走 `ctx.replyTarget.eventId` / `ctx.eventId`，**不要**拿 `event.id` 顶上来，
+   *   否则被动回复关联不上（回执被拒或落到错误的消息上）。
+   *
+   * 与 `msgId` 并存时 **以 `msgId` 为准**（SDK 1.1.0 的约定，此时 `eventId` 被丢弃）。
+   * 由 `replyTargetOfInteraction()` 从 `ctx` 取出填上。
    */
   eventId?: string;
   /** 引用回复: 出站时带 message_reference 引用这条消息(由正文 [rf:短号] 标签触发, 2026-09-13) */

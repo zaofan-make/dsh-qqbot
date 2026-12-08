@@ -56,10 +56,24 @@ export function defaultModelDir(): string {
 const assetsCache = new Map<string, { at: number; r: { ok: boolean; missing: string[]; bytes: number } }>();
 const ASSETS_TTL_MS = 30_000;
 
-/** 检查模型资产是否齐全(纯本地, 不加载模型) */
-export function checkModelAssets(modelDir: string): { ok: boolean; missing: string[]; bytes: number } {
-  const hit = assetsCache.get(modelDir);
-  if (hit && Date.now() - hit.at < ASSETS_TTL_MS) return hit.r;
+/**
+ * 检查模型资产是否齐全(纯本地, 不加载模型)
+ *
+ * @param opts.fresh 绕过 30s 缓存重新查盘。
+ *   ★ 2026-12-08（CodeRabbit Minor）：**`load()` 必须传 true** —— 原来它读缓存，
+ *   于是"刚缓存了文件缺失 → 用户马上补齐文件 → 30s 内首次加载"会拿旧结论判失败，
+ *   而失败一旦开了 lexicalFallback 就置上 lexical、之后 load() 直接走词法返回，
+ *   **再也不会尝试模型**（用户看到的就是"文件明明放好了，评分永远是字面模式"）。
+ *   面板轮询的 status()/available() 仍走缓存 —— 那才是加缓存的初衷。
+ */
+export function checkModelAssets(
+  modelDir: string,
+  opts: { fresh?: boolean } = {},
+): { ok: boolean; missing: string[]; bytes: number } {
+  if (!opts.fresh) {
+    const hit = assetsCache.get(modelDir);
+    if (hit && Date.now() - hit.at < ASSETS_TTL_MS) return hit.r;
+  }
   const missing: string[] = [];
   let bytes = 0;
   for (const rel of ASSETS) {
@@ -179,7 +193,8 @@ export function createLocalEmbedder(opts: { modelDir?: string; logger?: Logger; 
     loading = (async (): Promise<boolean> => {
       const t0 = Date.now();
       try {
-        const assets = checkModelAssets(modelDir);
+        // ★ fresh=true：真加载前必须**现查盘**，不能沿用可能写着"文件缺失"的 30s 缓存
+        const assets = checkModelAssets(modelDir, { fresh: true });
         if (!assets.ok) throw new Error(`模型文件缺失(${assets.missing.join(', ')}) —— 请在面板「单会话设置」里下载或指定目录`);
         const mod = (await import('@huggingface/transformers' as string)) as unknown as TransformersLike;
         if (!mod?.pipeline) throw new Error('@huggingface/transformers 不可用');
