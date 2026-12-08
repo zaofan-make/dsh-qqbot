@@ -161,6 +161,16 @@ export async function trimHistoryForContextless(
     forceRange?: { startIdx: number; endIdx: number };
     /** 允许同一 turn 内多次压缩（多段替换时用） */
     allowRepeat?: boolean;
+    /**
+     * ★ 2026-12-08（CodeRabbit Major · Write-Ahead）：**真正动 surface 之前的最后一道闸**。
+     *   回调拿到本次必然会被删掉的最老 seq（`anchor`）与被影子化的全部 seq。
+     *   返回 false = **中止裁剪**（一个事件都还没写）。
+     *
+     *   用途：先把「这次要裁到哪里」落进恢复文件（写盘失败就别裁），
+     *   之后裁剪一旦提交，`anchor` 就会从 surface 里消失 —— 它本身就是最硬的
+     *   「裁剪已完成」凭据，进程崩在任何一个点上都能靠它判重，不必依赖内存水位。
+     */
+    beforeCommit?: (info: { anchor: number; end: number; shadowedSeqs: number[] }) => boolean;
   },
 ): Promise<boolean> {
   const sess = agent?.session;
@@ -301,6 +311,13 @@ export async function trimHistoryForContextless(
       shadowedTokenCount += Number.isFinite(got) && got > 0 ? Math.round(got) : roughTokens(msg);
     }
     if (!Number.isFinite(shadowedTokenCount) || shadowedTokenCount < 0) shadowedTokenCount = 0;
+
+    // ★ 2026-12-08（Write-Ahead）：**先让调用方落恢复状态，再动 surface**。
+    //   这里还没写任何 compaction 事件，直接 return false 等于什么都没发生。
+    if (opts?.beforeCommit && opts.beforeCommit({ anchor: start, end, shadowedSeqs: [...shadowedSeqs] }) === false) {
+      traceContextless('中止: beforeCommit 拒绝（恢复状态没能落盘）');
+      return false;
+    }
 
     compactionId = newId();
 

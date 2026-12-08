@@ -473,10 +473,10 @@ export function readContextPending(
   dataRoot: string,
   sessionKey: string,
   expectSessionId?: string,
-): { mode?: string; keep?: number; sessionId?: string; summary?: ContextSummaryRecord | null; phase?: string } | undefined {
+): { mode?: string; keep?: number; sessionId?: string; summary?: ContextSummaryRecord | null; phase?: string; at?: number; droppedAnchorId?: number; reqId?: string } | undefined {
   try {
     const o = JSON.parse(readFileSync(ctxPendingPath(dataRoot, sessionKey), 'utf8')) as
-      | { mode?: string; keep?: number; sessionId?: string; summary?: ContextSummaryRecord | null; phase?: string }
+      | { mode?: string; keep?: number; sessionId?: string; summary?: ContextSummaryRecord | null; phase?: string; at?: number; droppedAnchorId?: number; reqId?: string }
       | undefined;
     if (!o) return undefined;
     // ★★ 2026-11-28（CodeRabbit：按会话键登记的历史派生会话会误消费）
@@ -776,7 +776,39 @@ export function dropReadySummary(dataRoot: string, sessionKey: string, expectSes
  *   只是临时读不出来的**未交付摘要**直接覆盖掉。存在性判断没有这个洞。
  */
 export function hasReadySummaryFile(dataRoot: string, sessionKey: string, sessionId?: string): boolean {
-  try { return existsSync(summaryReadyPath(dataRoot, sessionKey, sessionId)); } catch { return false; }
+  try { return existsSync(summaryReadyPath(dataRoot, sessionKey, sessionId)); } catch (e) { sumDiag('has-ready-err', sessionKey, e); return false; }
+}
+
+/**
+ * ready 槽位状态（★ 2026-12-08 · CodeRabbit Major）：
+ *   `free`    = 确实没有（可以补提升）
+ *   `blocked` = 有内容 / 读不出来（EACCES、EIO、归属不符）/ 隔离失败 —— 一律不许覆盖
+ *
+ * 与 `hasReadySummaryFile` 的区别：**确认损坏（corrupt）的文件可以挪走**，
+ * 否则一份坏 JSON 会把恢复队列里的 A 永久挡死（它读不出来，也永远等不到槽位空）。
+ * 挪走是保留原始字节的（改名到 `.corrupt.<ts>`），不是删除。
+ */
+export function checkReadySummarySlot(
+  dataRoot: string,
+  sessionKey: string,
+  expectSessionId?: string,
+): 'free' | 'blocked' {
+  const p = summaryReadyPath(dataRoot, sessionKey, expectSessionId);
+  const got = readSummaryFile(p, sessionKey, expectSessionId);
+  if (got.kind === 'missing') return 'free';
+  if (got.kind === 'corrupt') {
+    const quarantine = `${p}.corrupt.${Date.now()}`;
+    try {
+      renameSync(p, quarantine);
+      sumDiag('ready-quarantine', sessionKey, 'moved');
+      return 'free';
+    } catch (e) {
+      sumDiag('ready-quarantine-err', sessionKey, e);
+      return 'blocked';
+    }
+  }
+  // ok / error（EACCES/EIO）/ mismatch：一律保护原文件
+  return 'blocked';
 }
 
 /** 清掉"写了但压缩没成功"的摘要；指定 expectSessionId 时仅在确认匹配后才删 */
@@ -817,9 +849,23 @@ function needPromoteLegacyPath(dataRoot: string, sessionKey: string, sessionId?:
   return join(ctxSummaryDir(dataRoot), needPromotePrefix(sessionKey, sessionId));
 }
 
+/**
+ * 恢复记录里额外携带的 Write-Ahead 信息。
+ * ★ 2026-12-08（CodeRabbit Major）：把「这次要裁到哪里」也存进来 ——
+ *   `droppedAnchorId` 裁剪一提交就会从 surface 里消失，它本身就是「裁剪已完成」的凭据，
+ *   进程崩在任何一点都能靠它判重，不依赖内存水位。
+ */
+export interface NeedPromoteExtra {
+  reqId?: string;
+  droppedAnchorId?: number;
+  /** 'pre-trim' = 裁剪前预写（还没确认裁完）；缺省 = 旧的"已裁完、待提升" */
+  stage?: string;
+}
+export type PendingSummaryRecord = ContextSummaryRecord & NeedPromoteExtra;
+
 export interface NeedPromoteState {
   at?: number;
-  items: ContextSummaryRecord[];
+  items: PendingSummaryRecord[];
   /** 是否还有磁盘上的 `.summary.txt` 待提升 */
   needFile?: boolean;
 }
@@ -834,7 +880,11 @@ export function hasSummaryNeedPromote(dataRoot: string, sessionKey: string, sess
     const prefix = needPromotePrefix(sessionKey, sessionId) + '.';
     if (readdirSync(dir).some((n) => n.startsWith(prefix))) return true;
     return existsSync(needPromoteLegacyPath(dataRoot, sessionKey, sessionId));
-  } catch { return false; }
+  } catch (e) {
+    // ★ 2026-12-08（CodeRabbit Minor）：探测失败必须留痕，别和"没有恢复记录"混为一谈
+    sumDiag('has-need-promote-err', sessionKey, e);
+    return false;
+  }
 }
 
 export function readSummaryNeedPromote(
@@ -862,11 +912,18 @@ export function readSummaryNeedPromote(
     state.at = Math.max(state.at || 0, Number(o.at) || 0);
   };
   const takeItem = (raw: string): void => {
-    const o = JSON.parse(raw) as Partial<ContextSummaryRecord> | null;
+    const o = JSON.parse(raw) as (Partial<ContextSummaryRecord> & NeedPromoteExtra) | null;
     if (!o || typeof o !== 'object' || Array.isArray(o)) { sawErr = true; return; }
     const v = validateSummaryRecord(o, sessionId);
     if (v.kind !== 'ok') { sawErr = true; return; }
-    state.items.push(v.record);
+    // ★ 2026-12-08：把 Write-Ahead 附带的 stage / reqId / droppedAnchorId 一起带出来
+    state.items.push({
+      ...v.record,
+      ...(typeof o.reqId === 'string' && o.reqId ? { reqId: o.reqId } : {}),
+      ...(typeof o.droppedAnchorId === 'number' && Number.isFinite(o.droppedAnchorId)
+        ? { droppedAnchorId: o.droppedAnchorId } : {}),
+      ...(typeof o.stage === 'string' && o.stage ? { stage: o.stage } : {}),
+    });
     state.at = Math.max(state.at || 0, Number(v.record.at) || 0);
   };
   for (const n of names) {
@@ -909,6 +966,7 @@ export function markSummaryNeedPromote(
   sessionKey: string,
   sessionId?: string,
   inlineSummary?: ContextSummaryRecord | null,
+  extra?: NeedPromoteExtra,
 ): boolean {
   try {
     mkdirSync(ctxSummaryDir(dataRoot), { recursive: true });
@@ -920,9 +978,12 @@ export function markSummaryNeedPromote(
       const rec: ContextSummaryRecord = v.kind === 'ok'
         ? v.record
         : { ...(inlineSummary as ContextSummaryRecord), id, text };
-      atomicWriteFile(needPromoteItemPath(dataRoot, sessionKey, sessionId, id), JSON.stringify({ ...rec, at: Date.now() }));
+      atomicWriteFile(
+        needPromoteItemPath(dataRoot, sessionKey, sessionId, id),
+        JSON.stringify({ ...rec, at: Date.now(), ...(extra ?? {}) }),
+      );
     } else {
-      atomicWriteFile(needPromoteFilePath(dataRoot, sessionKey, sessionId), JSON.stringify({ at: Date.now() }));
+      atomicWriteFile(needPromoteFilePath(dataRoot, sessionKey, sessionId), JSON.stringify({ at: Date.now(), ...(extra ?? {}) }));
     }
     return true;
   } catch (e) {
@@ -4198,7 +4259,7 @@ var contextCompactTool = defineTool({
     + 'note 参数用来写「压缩后仍然需要记住的要点」——它存进你的备忘，压缩碰不到，适合一两句话。'
     + 'summary 参数是**详细的上下文摘要**，与 note 分工不同：note 走长期备忘、只适合短要点；'
     + 'summary 可以把即将被压掉的历史**完整写下来**（聊了什么、定了什么结论、做到哪、还差什么、'
-    + '对方说过哪些原话），长度不限（上限 8000 字），在**压缩完成后的下一个回合开头注入一次**，'
+    + '对方说过哪些原话），长度不限（上限 8000 字），在下一回合开头执行裁剪并当即注入该回合的首个请求（未确认落库前会自动重试，直到确认进入上下文），'
     + '之后不再保留。两者可以同时写——note 留长期、summary 补细节。',
   parameters: {
     note: { type: 'string', description: '要点：压缩后仍需要记住的信息（会存进备忘，建议一两句话）' },
@@ -4206,7 +4267,7 @@ var contextCompactTool = defineTool({
       type: 'string',
       description:
         '详细摘要：把即将被压掉的上下文完整总结下来，可写很长（建议 500~3000 字，上限 8000）。'
-        + '压缩完成后的下一个回合开头注入一次，只此一次、不长期保留。'
+        + '下一回合开头执行裁剪并当即注入该回合的首个请求；未确认落库前会自动重试，确认进入上下文后不再重复。'
         + '建议写：① 在做什么任务、进行到哪；② 已确认的结论/决定（含理由）；'
         + '③ 对方的关键原话与偏好；④ 还没做完的事、下一步；⑤ 任何"忘了就会重犯"的坑。',
     },

@@ -300,6 +300,12 @@ opts) {
         }
         if (!Number.isFinite(shadowedTokenCount) || shadowedTokenCount < 0)
             shadowedTokenCount = 0;
+        // ★ 2026-12-08（Write-Ahead）：**先让调用方落恢复状态，再动 surface**。
+        //   这里还没写任何 compaction 事件，直接 return false 等于什么都没发生。
+        if (opts?.beforeCommit && opts.beforeCommit({ anchor: start, end, shadowedSeqs: [...shadowedSeqs] }) === false) {
+            traceContextless('中止: beforeCommit 拒绝（恢复状态没能落盘）');
+            return false;
+        }
         compactionId = newId();
         // ⑥ ① 开括号（standalone：turn 为 null —— 本函数只在回合空闲后运行）
         const startEvent = sess.append('compaction/start', {

@@ -20,6 +20,9 @@ export declare function readContextPending(dataRoot: string, sessionKey: string,
     sessionId?: string;
     summary?: ContextSummaryRecord | null;
     phase?: string;
+    at?: number;
+    droppedAnchorId?: number;
+    reqId?: string;
 } | undefined;
 export declare function clearContextPending(dataRoot: string, sessionKey: string, expectSessionId?: string): void;
 /** 兜底指纹（仅兼容旧格式无 id 字段的摘要文件） */
@@ -68,11 +71,34 @@ export declare function dropReadySummary(dataRoot: string, sessionKey: string, e
  *   只是临时读不出来的**未交付摘要**直接覆盖掉。存在性判断没有这个洞。
  */
 export declare function hasReadySummaryFile(dataRoot: string, sessionKey: string, sessionId?: string): boolean;
+/**
+ * ready 槽位状态（★ 2026-12-08 · CodeRabbit Major）：
+ *   `free`    = 确实没有（可以补提升）
+ *   `blocked` = 有内容 / 读不出来（EACCES、EIO、归属不符）/ 隔离失败 —— 一律不许覆盖
+ *
+ * 与 `hasReadySummaryFile` 的区别：**确认损坏（corrupt）的文件可以挪走**，
+ * 否则一份坏 JSON 会把恢复队列里的 A 永久挡死（它读不出来，也永远等不到槽位空）。
+ * 挪走是保留原始字节的（改名到 `.corrupt.<ts>`），不是删除。
+ */
+export declare function checkReadySummarySlot(dataRoot: string, sessionKey: string, expectSessionId?: string): 'free' | 'blocked';
 /** 清掉"写了但压缩没成功"的摘要；指定 expectSessionId 时仅在确认匹配后才删 */
 export declare function clearUnpromotedSummary(dataRoot: string, sessionKey: string, expectSessionId?: string): void;
+/**
+ * 恢复记录里额外携带的 Write-Ahead 信息。
+ * ★ 2026-12-08（CodeRabbit Major）：把「这次要裁到哪里」也存进来 ——
+ *   `droppedAnchorId` 裁剪一提交就会从 surface 里消失，它本身就是「裁剪已完成」的凭据，
+ *   进程崩在任何一点都能靠它判重，不依赖内存水位。
+ */
+export interface NeedPromoteExtra {
+    reqId?: string;
+    droppedAnchorId?: number;
+    /** 'pre-trim' = 裁剪前预写（还没确认裁完）；缺省 = 旧的"已裁完、待提升" */
+    stage?: string;
+}
+export type PendingSummaryRecord = ContextSummaryRecord & NeedPromoteExtra;
 export interface NeedPromoteState {
     at?: number;
-    items: ContextSummaryRecord[];
+    items: PendingSummaryRecord[];
     /** 是否还有磁盘上的 `.summary.txt` 待提升 */
     needFile?: boolean;
 }
@@ -90,7 +116,7 @@ export declare function readSummaryNeedPromote(dataRoot: string, sessionKey: str
  * 登记"待提升"：**写自己的文件，不读旧文件** —— 所以旧文件读不出来也不影响新摘要落盘。
  * @returns 是否写成功（调用方必须看：失败时**不能**删 pending，否则正文就没了）
  */
-export declare function markSummaryNeedPromote(dataRoot: string, sessionKey: string, sessionId?: string, inlineSummary?: ContextSummaryRecord | null): boolean;
+export declare function markSummaryNeedPromote(dataRoot: string, sessionKey: string, sessionId?: string, inlineSummary?: ContextSummaryRecord | null, extra?: NeedPromoteExtra): boolean;
 /**
  * 清理待提升记录。
  * @param doneKey 不传 = **整删**（`/new` 换代）；`'file'` = 只清磁盘文件待提升标记；id = 只摘那一项。

@@ -3249,7 +3249,11 @@ export function apply(ctx) {
           for (const [gid, entry] of Object.entries(latestReg)) {
             if (!gid || confirmedGone.has(gid)) continue;
             const deadAt = DEAD_GROUP_CACHE.get(deadKey(gid));
-            if (deadAt && Date.now() - deadAt < 24 * 3600_000) continue;
+            // ★ 2026-12-08（CodeRabbit Minor）：和请求开头的 `regLast > deadAt` 放行规则对齐 ——
+            //   等待期间 /group/bind 重写过 lastAt 的群，即使还在死群缓存窗口里也要保留，
+            //   否则会把刚绑定成功的登记删掉（用户只能重新绑）。
+            const latestAt = Number(entry && entry.lastAt) || 0;
+            if (deadAt && Date.now() - deadAt < 24 * 3600_000 && latestAt <= deadAt) continue;
             mergedReg[gid] = entry;
           }
           // 2) 只用本轮「明确校验成功」的群覆盖
