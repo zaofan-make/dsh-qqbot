@@ -76,7 +76,8 @@ export async function computeRelevance(opts: {
     //    她通常在几分钟内不会改口，而入站消息是一条接一条来的，不缓存等于每条都重算同一句。
     const last = lastBotReplyOf(opts.gid);
     if (last?.text) {
-      const key = `${opts.gid}|botlast|${last.text.slice(0, 40)}`;
+      // ★ Batch 2.8①：缓存键带上嵌入模式 —— 模型向量与词法向量都是 number[]，混用不报错只出错数
+      const key = `${embedder.currentMode()}|${opts.gid}|botlast|${last.text.slice(0, 40)}`;
       let v = embCache.get(key);
       if (!v) {
         const vs = await embedder.embedPassages([last.text]);

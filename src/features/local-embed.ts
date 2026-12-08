@@ -45,8 +45,21 @@ export function defaultModelDir(): string {
   return join(dshHome, 'models', 'bge-small-zh');
 }
 
+/**
+ * ★ Batch 2.8①：资产检查加 30s 缓存。
+ *
+ * 原来每次调用要 4 次 existsSync + statSync —— 而它出现在 status() / available() /
+ * load() 里，面板轮询 + 每条消息判断都会打一遍。加了缓存后 status() 才便宜到
+ * 可以在热路径上调用（缓存键要带嵌入模式，就得先能便宜地取到 mode）。
+ * 30s 足够短：用户往模型目录里放文件后，半分钟内就会被发现。
+ */
+const assetsCache = new Map<string, { at: number; r: { ok: boolean; missing: string[]; bytes: number } }>();
+const ASSETS_TTL_MS = 30_000;
+
 /** 检查模型资产是否齐全(纯本地, 不加载模型) */
 export function checkModelAssets(modelDir: string): { ok: boolean; missing: string[]; bytes: number } {
+  const hit = assetsCache.get(modelDir);
+  if (hit && Date.now() - hit.at < ASSETS_TTL_MS) return hit.r;
   const missing: string[] = [];
   let bytes = 0;
   for (const rel of ASSETS) {
@@ -57,7 +70,9 @@ export function checkModelAssets(modelDir: string): { ok: boolean; missing: stri
     }
     try { bytes += statSync(p).size; } catch { /* 读不到大小不影响判定 */ }
   }
-  return { ok: missing.length === 0, missing, bytes };
+  const r = { ok: missing.length === 0, missing, bytes };
+  assetsCache.set(modelDir, { at: Date.now(), r });
+  return r;
 }
 
 export interface EmbedderStatus {
@@ -87,6 +102,14 @@ export interface LocalEmbedder {
   embedQuery(text: string): Promise<number[] | undefined>;
   /** 文档侧嵌入(不带前缀)，批量。不可用/失败 → undefined */
   embedPassages(texts: string[]): Promise<number[][] | undefined>;
+  /**
+   * ★ Batch 2.8①：当前**实际**生效的嵌入模式。
+   *
+   * 缓存键必须带上它：model（bge-small-zh 语义向量）与 lexical（字符 n-gram 词法向量）
+   * 出来的数字长得一样（都是 number[]），但语义完全不同。切模式后若继续复用旧缓存，
+   * 余弦值会静默变成一坨噪声 —— 不报错、只是分数不对，最难查。
+   */
+  currentMode(): 'model' | 'lexical' | 'pending';
   /** 后台预热(不阻塞, 失败静默) */
   warmup(): void;
 }
@@ -214,6 +237,7 @@ export function createLocalEmbedder(opts: { modelDir?: string; logger?: Logger; 
 
   /** 强制重置：清掉失败标记与已加载实例，下次用到时重新加载（面板「重新检测」调用） */
   function reset(): void {
+    assetsCache.delete(modelDir);   // Batch 2.8①：重置时一并作废资产缓存，否则 30s 内仍读旧结论
     failedAt = 0;
     failureReason = '';
     extractor = undefined;
@@ -252,6 +276,11 @@ export function createLocalEmbedder(opts: { modelDir?: string; logger?: Logger; 
       if (lexical) return true;
       if (failedAt && Date.now() - failedAt < RETRY_BACKOFF_MS) return false;
       return extractor !== undefined || checkModelAssets(modelDir).ok;
+    },
+    currentMode(): 'model' | 'lexical' | 'pending' {
+      if (extractor) return 'model';
+      if (lexical) return 'lexical';
+      return 'pending';
     },
     embedQuery: (text) => run([text], true).then((r) => r?.[0]),
     embedPassages: (texts) => run(texts, false),

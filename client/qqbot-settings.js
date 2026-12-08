@@ -1173,19 +1173,25 @@ window.__ModuleLoader__.load({
       var dirtyN = Object.keys(patch).length
 
       function doSave() {
+        // ★ Batch 2.7④：防连点。双击 = 两个 POST 一起飞，第二个拿的还是同一个 expectedRevision，
+        //   必然撞「changed since」冲突 —— 用户看到"保存失败"，可数据其实已经存进去了，徒增困惑。
+        var L = (window.__qqsSaving = window.__qqsSaving || {})
+        if (L.settings) return
         if (!dirtyN) { setMsg('没有改动, 无需保存'); return }   // 按钮不再 disabled ⇒ 点了一定有回应
+        L.settings = true
         setMsg('保存中…(提交 ' + dirtyN + ' 项)')
         fetch(UPDATE, {
           method: 'POST', headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ patch: patch, expectedRevision: rev, ns: _acctNs || undefined }),
         }).then(function (r) { return r.json().catch(function () { return null }) }).then(function (d) {
+          L.settings = false
           if (d && d.value) {
             var v2 = tidy(d.value)
             setCfg(v2); setSaved(cloneCfg(v2)); setRev(d.revision)
             setMsg('已保存 ✓(live 生效)')
           } else if (d && d.error) { setMsg('保存失败: ' + d.error) }
           else { setMsg('保存失败(未知响应)') }
-        }).catch(function (e) { setMsg('保存异常: ' + e.message) })
+        }).catch(function (e) { L.settings = false; setMsg('保存异常: ' + e.message) })
       }
 
       // 搜索：上栏=精确(字面命中名称/说明/键名)；下栏=模糊/语义(程序算相似度, 按分排序)
@@ -1914,19 +1920,24 @@ window.__ModuleLoader__.load({
         return { on: on, total: members.length, all: on === members.length, none: on === 0 }
       }
       function doSave() {
+        // ★ Batch 2.7④：防连点（同上）
+        var L = (window.__qqsSaving = window.__qqsSaving || {})
+        if (L.visibility) return
         if (!cfg) { setMsg('✗ 配置没读到，不能保存'); return }
+        L.visibility = true
         fetch(UPDATE, {
           method: 'POST', headers: { 'content-type': 'application/json' },
           // ★ ns 走 body（/update 从 body.ns 取；写 query 会写到主实例槽）
           // ★ expectedRevision 必须带（其余 8 处保存点都带，防并发覆盖）
           body: JSON.stringify({ patch: { visibility: cfg.visibility }, ns: ns || undefined, expectedRevision: rev }),
         }).then(function (r) { return r.json().catch(function () { return null }) }).then(function (j) {
+          L.visibility = false
           if (j && j.value) {
             setRev(j.revision); setDirty(0)
             setMsg('✓ 已保存。工具可见性需重启宿主生效（注册发生在启动时）；dock 标签刷新页面即可')
           } else if (j && j.error) setMsg('✗ 保存失败: ' + j.error)
           else setMsg('✗ 保存失败(未知响应)')
-        }).catch(function (e) { setMsg('✗ 保存失败: ' + (e && e.message)) })
+        }).catch(function (e) { L.visibility = false; setMsg('✗ 保存失败: ' + (e && e.message)) })
       }
 
       // ★ 审核 P1-6：读失败要看得见（原来那句「读取配置中…」把错误信息也一起挡住了）
@@ -2129,63 +2140,19 @@ window.__ModuleLoader__.load({
         setTargets(list)
       }
       // 保存: 整表(行→分组已实时同步)全量 patch
-      // 2026-10-22（主人定）：扫码拿到凭据后自动保存，用户不用再手动点「保存」
-      function autoSaveAfterBind(list) {
-        setMsg('💾 自动保存中…')
-        setTimeout(function () {
-          try {
-            setBusy('')
-            save(list, true)
-          } catch (e) {
-            setMsg('扫码成功但自动保存失败: ' + (e && e.message ? e.message : e) + ' —— 请手动点保存')
-          }
-        }, 150)
-      }
+      // ⚠️ 2026-12-08 移走（Batch 2.2）：`autoSaveAfterBind` 原来定义在这里（WakeEditor 内），
+      //   但唯一调用它的是 **AccountsPage 的扫码回调** —— 跨组件作用域 ⇒ 扫码成功那一刻
+      //   直接 `ReferenceError: autoSaveAfterBind is not defined`，凭据拿到了却存不进去。
+      //   已移到 `AccountsPage` 里它的 `save()` 前面。注意两边 save 签名**不同**：
+      //   AccountsPage 那个是 (listOverride, force)，本页这个只有 (listOverride)，互不相干。
       function save(listOverride) {
         setMsg('保存中…')
-        var v = cfg || {}
-        var patch = {
-          behavior: v.behavior || {},
-          sticker: {
-            gates: (v.sticker && v.sticker.gates) || {},
-            autoTagEnabled: !!(v.sticker && v.sticker.autoTagEnabled),
-            visionCli: (v.sticker && typeof v.sticker.visionCli === 'string') ? v.sticker.visionCli : '',
-            // ★ 2026-11-26：图片全量下载。不在这里收集 = 面板存了也不生效（老坑）
-            //   审核 S7：cfg 为空时 v.sticker 是 undefined → 原来会写死 false，把默认「开」掀成「关」。
-            //   改成 undefined 语义：没配置就不写，交给 schema 默认值。
-            fullDownload: (v.sticker && typeof v.sticker.fullDownload === 'boolean') ? v.sticker.fullDownload : undefined,
-          },
-          injectRules: Array.isArray(v.injectRules) ? v.injectRules : [],
-          imageHint: typeof v.imageHint === 'boolean' ? v.imageHint : undefined,
-          // ★ 2026-11-26：已进上下文的图片链接 → 本地路径（默认关）
-          imagePathSurface: typeof v.imagePathSurface === 'boolean' ? v.imagePathSurface : undefined,
-          // ★ 2026-11-26（issue #94）：小传提醒注入开关
-          selfDisclosureHint: typeof v.selfDisclosureHint === 'boolean' ? v.selfDisclosureHint : undefined,
-          // ★ 2026-11-19 issue #72/#73：出站清洗 + 回合异常策略。
-          //   ⚠️ 必须在这里收集，否则面板改了也存不下去（老坑：questionsMode 就是这么漏的）。
-          stripTimeHead: typeof v.stripTimeHead === 'boolean' ? v.stripTimeHead : undefined,
-          stripFacePlaceholder: typeof v.stripFacePlaceholder === 'boolean' ? v.stripFacePlaceholder : undefined,
-          turnErrorMode: (function () {
-            var m = String(v.turnErrorMode || '');
-            return ['notify', 'friendly', 'silent', 'regex'].indexOf(m) >= 0 ? m : 'notify';
-          })(),
-          turnErrorSilentPattern: String(v.turnErrorSilentPattern || ''),
-          // ★ 2026-11-21 issue #77：工具报错策略（同样必须在这里收集，否则面板改了存不下去）
-          toolErrorMode: (function () {
-            var m = String(v.toolErrorMode || '');
-            return ['notify', 'friendly', 'silent', 'regex'].indexOf(m) >= 0 ? m : 'notify';
-          })(),
-          toolErrorSilentPattern: String(v.toolErrorSilentPattern || ''),
-          latexHint: typeof v.latexHint === 'boolean' ? v.latexHint : undefined,
-          imageAggregate: {
-            enabled: !!(v.imageAggregate && v.imageAggregate.enabled),
-            max: (v.imageAggregate && typeof v.imageAggregate.max === 'number') ? v.imageAggregate.max : 4,
-          },
-          messageReference: v.messageReference !== false,
-              diagLog: v.diagLog === true,
-          schedule: { targets: targets() },
-          groupPrompt: typeof v.groupPrompt === 'string' ? v.groupPrompt : DEFAULT_GROUP_PROMPT,
-        }
+        // ★ Batch 2.7⑤：本编辑器只负责「定时唤醒」= schedule.targets。
+        //   原来这里构造了 behavior / sticker / injectRules / imageHint / turnErrorMode / ...
+        //   一份**全量 patch**，等于每次点保存都用本页载入时的 cfg 快照把其它设置整体重写一遍 ——
+        //   在别的页面改完设置再回来点保存，那些改动就被顶回去（与 2.4 同属读写错位）。
+        //   顺带修：函数签名收了 listOverride 却从没用过，永远保存 state 里的 targets()。
+        var patch = { schedule: { targets: listOverride || targets() } }
         fetch(UPDATE, {
           method: 'POST', headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ patch: patch, expectedRevision: rev, ns: _wkNs || undefined }),
@@ -2658,6 +2625,20 @@ window.__ModuleLoader__.load({
         setInsts(next)
         return next
       }
+      // 2026-10-22（主人定）：扫码拿到凭据后自动保存，用户不用再手动点「保存」
+      // ⚠️ 2026-12-08（Batch 2.2）：**必须定义在 AccountsPage 里** —— 调用方（扫码 poll 回调）
+      //   就在本组件内。以前它长在 `WakeEditor` 里，跨作用域 ⇒ 扫码成功 100% `ReferenceError`。
+      function autoSaveAfterBind(list) {
+        setMsg('💾 自动保存中…')
+        setTimeout(function () {
+          try {
+            setBusy('')
+            save(list, true)
+          } catch (e) {
+            setMsg('扫码成功但自动保存失败: ' + (e && e.message ? e.message : e) + ' —— 请手动点保存')
+          }
+        }, 150)
+      }
       function save(listOverride, force) {
         if (busy && force !== true) return
         setBusy('save'); setMsg('保存中…')
@@ -2989,7 +2970,7 @@ var QQS_THEME_CSS = [
         if (!ap) { if (itemType === 'ap') { if (root) root.style.display = 'none' }; curAp = null; return }
         curAp = ap
         var k = ap.ns + ':' + ap.code
-        if (itemType === 'ap' && k === lastKey) return
+        if (itemType === 'ap' && ('ap:' + k) === lastKey) return   // Batch 2.3：lastKey 带 kind 前缀
         hidden = false
         show('ap', '⚠️ DSH 权限申请',
           '<div class="ap-b"><div class="ap-t">工具：' + esc(ap.toolName || '?')
@@ -3028,7 +3009,7 @@ var QQS_THEME_CSS = [
         if (!q) { if (itemType === 'qs') { if (root) root.style.display = 'none' }; curQs = null; return }
         curQs = q
         var k = q.ns + ':' + q.key
-        if (itemType === 'qs' && k === lastKey) return
+        if (itemType === 'qs' && ('qs:' + k) === lastKey) return   // Batch 2.3：同上
         hidden = false
         var optBtns = (q.options || []).map(function (o, i) {
           return '<button class="qs-opt" data-i="' + i + '">' + esc(String(o.label || '').slice(0, 40)) + '</button>'
@@ -3288,6 +3269,16 @@ var QQS_THEME_CSS = [
         open = false
         if (panel) { panel.style.display = 'none'; panel.innerHTML = '' }
         ball.style.display = 'block'
+        // ★ Batch 2.7②：关面板时把后台轮询全部停掉。
+        //   原来这三个定时器**只管开不管关** —— 面板关了、DOM 都清空了，
+        //   它们还在每 10s / 1.5s / N 秒地打接口、改已经不存在的节点（纯白跑 + 占请求）。
+        //   `state.lmBusy` 也要复位，否则重开面板时防重入锁还锁着 → 评分区一直"加载中"。
+        try {
+          if (state.lmTimer) { clearInterval(state.lmTimer); state.lmTimer = null }
+          if (state.bcAdvTimer) { clearInterval(state.bcAdvTimer); state.bcAdvTimer = null }
+          if (state.qunPollTimer) { clearInterval(state.qunPollTimer); state.qunPollTimer = null }
+          state.lmBusy = false
+        } catch (e) { /* ignore */ }
       }
       function togglePanel() {
         // 刚拖拽过 → 这次 click 只是"松手"，不要顺手把面板打开
@@ -3399,16 +3390,19 @@ var QQS_THEME_CSS = [
       function saveTgGroups() {
         try { localStorage.setItem('qqs-target-groups', JSON.stringify(state.tgGroups || [])) } catch (e) {}
         // 同步 host(与 AI 共用); 失败不影响本地缓存与当前操作
+        // ⚠️ 2026-12-08 修（Batch 2.1）：原来写的是 `fetch(api('group/target-groups'), {...})` ——
+        //   `api()` 自己内部就 `return fetch(url).then(...)`，**返回的是 Promise 不是 URL**，
+        //   于是这里变成 `fetch("[object Promise]")` ⇒ 请求永远失败 ⇒ 建分组只进 localStorage、
+        //   从不落盘到 {dataRoot}/.qqbot/target-groups.json，AI 侧也永远读不到主人建的分组。
+        //   正确姿势是用本来就有的 `apiPost()`。
         try {
-          fetch(api('group/target-groups'), {
-            method: 'POST', headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ ns: state.ns || undefined, groups: state.tgGroups || [] }),
-          }).catch(function () {})
+          apiPost('group/target-groups', { ns: state.ns || undefined, groups: state.tgGroups || [] })
         } catch (e) {}
       }
       function loadTgGroupsFromHost() {
-        fetch(api('group/target-groups' + (state.ns ? '?ns=' + encodeURIComponent(state.ns) : '')), { cache: 'no-store' })
-          .then(function (r) { return r.json() }).then(function (d) {
+        // ⚠️ 同上：`api(path, q)` 第二个参数是 **query string**（不带问号），返回 Promise。
+        api('group/target-groups', state.ns ? 'ns=' + encodeURIComponent(state.ns) : '')
+          .then(function (d) {
             if (!d || !d.ok) return
             var host = Array.isArray(d.groups) ? d.groups : []
             var local = Array.isArray(state.tgGroups) ? state.tgGroups : []
@@ -3848,33 +3842,38 @@ var QQS_THEME_CSS = [
           } else if (hint) hint.textContent = '保存失败: ' + ((d && d.error) || '未知')
         }).catch(function (e) { if (hint) hint.textContent = '异常: ' + e.message })
       }
-      function loadLocalModel() {
+      function loadLocalModel(opts) {
         if (state.tab !== 'session') return
-        // ⚠️ 2026-09-13 修(主人反馈面板一直闪): 原来 paintBody 的绑定区里也调了 loadLocalModel(),
-        //    而它完成后又调 paintBody() → 无限循环重绘。现在绑定区只做绑定, 这里再加一道防重入锁。
+        // 防重入锁（2026-09-13：绑定区也调过它，完成后又 paintBody → 无限重绘）
         if (state.lmBusy) return
         state.lmBusy = true
         var nsq = state.ns ? '?' + outNsQ() : ''
         state.valueScores = null
-        // 先让宿主重置本地模型状态，再查状态
-        fetch('api/qqbot-settings/local-model/reset', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })
-          .catch(function () { /* reset 失败也继续查 */ })
-          .then(function () { return fetch('api/qqbot-settings/local-model/status' + nsq) }).then(function (r) { return r.json() }).then(function (d) {
-          state.localModel = d && d.ok ? d : null
-          paintBody()
-        }).catch(function () { state.localModel = null; paintBody() })
-        // ⚠️ 2026-09-13 加固(主人反馈"永远显示只记录"): **直读 settings 配置**拿真实 valueGate/enabled/门槛,
-        //    不再依赖 status 接口有没有带这些字段(host 未重启时旧接口不返回 → 会一直显示默认"只记录")。
-        fetch(READ + (state.ns ? '?' + outNsQ() : '')).then(function (r) { return r.json() }).then(function (d) {
-          state.lmCfg = (d && d.value && d.value.localModel) || null
-          paintBody()
-        }).catch(function () { state.lmCfg = null; paintBody() })
-        fetch('api/qqbot-settings/value-scores' + scoreQuery())
-          .then(function (r) { return r.json() })
-          .then(function (d) { state.valueScores = d && d.ok ? d : { items: [], total: 0 }; paintBody() })
-          .catch(function () { state.valueScores = { items: [], total: 0 }; paintBody() })
-          .then(function () { loadAffinity() })
-          .then(function () { state.lmBusy = false })
+        // ★ Batch 2.7①：**只有**点「🔄 重新检测」才真的 reset。
+        //   原来这里无条件 POST /local-model/reset —— 打开单会话页 2 秒后、切 tab、下载完、
+        //   恢复覆盖……全都走一遍，每次都把内存里 23MB 的 ONNX 模型卸掉，
+        //   于是下一条 QQ 消息要冷加载（好几秒）。用户感知就是「面板一开，她就变笨几秒」。
+        var resetP = (opts && opts.reset === true)
+          ? fetch('api/qqbot-settings/local-model/reset', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }).catch(function () { /* reset 失败也继续查 */ })
+          : Promise.resolve()
+        // ★ Batch 2.7①：4 个 fetch 合并成一次 Promise.all + 一次 paintBody。
+        //   原来是四个独立的 .then(paintBody) ⇒ 连着闪 4 下、还把正在输入的焦点冲掉。
+        Promise.all([
+          resetP.then(function () { return fetch('api/qqbot-settings/local-model/status' + nsq) })
+            .then(function (r) { return r.json() })
+            .then(function (d) { state.localModel = d && d.ok ? d : null })
+            .catch(function () { state.localModel = null }),
+          fetch(READ + (state.ns ? '?' + outNsQ() : ''))
+            .then(function (r) { return r.json() })
+            .then(function (d) { state.lmCfg = (d && d.value && d.value.localModel) || null })
+            .catch(function () { state.lmCfg = null }),
+          fetch('api/qqbot-settings/value-scores' + scoreQuery())
+            .then(function (r) { return r.json() })
+            .then(function (d) { state.valueScores = d && d.ok ? d : { items: [], total: 0 } })
+            .catch(function () { state.valueScores = { items: [], total: 0 } }),
+        ]).then(function () { loadAffinity() })
+          .then(function () { state.lmBusy = false; paintBody() })
+          .catch(function () { state.lmBusy = false; paintBody() })
         // 每 10 秒局部刷新一次评分列表(只换 #dk-vs-box 内容, 不整块重绘 → 不闪)
         if (state.lmTimer) clearInterval(state.lmTimer)
         state.lmTimer = setInterval(refreshScoreList, 10000)
@@ -3992,7 +3991,7 @@ var QQS_THEME_CSS = [
         var saveBtn = panel.querySelector('#dk-lm-save')
         if (saveBtn) saveBtn.onclick = function () { saveLocalModel() }
         var chkBtn = panel.querySelector('#dk-lm-check')
-        if (chkBtn) chkBtn.onclick = function () { state.localModel = null; paintBody(); loadLocalModel() }
+        if (chkBtn) chkBtn.onclick = function () { state.localModel = null; paintBody(); loadLocalModel({ reset: true }) }   // ★ Batch 2.7①：只有这里才真 reset
         var vsBtn = panel.querySelector('#dk-vs-reload')
         if (vsBtn) vsBtn.onclick = function () { refreshScoreList() }
         // ✍️ 样例库编辑区
@@ -4434,9 +4433,9 @@ var QQS_THEME_CSS = [
       state.gaWatch = ga.watchJoinRequests === true   // 实时入群事件（需平台开通，重启生效）
           state.gaPoll = poll.enabled === true
           state.gaPollWake = poll.wakeLlm !== false
-          state.gaHubNotify = poll.hubNotify !== false
-          state.gaNotifyGroup = poll.notifyGroup !== false
-          state.gaWakeGroup = poll.wakeGroup === true
+          state.gaHubNotify = ga.hubNotify !== undefined ? ga.hubNotify !== false : (poll.hubNotify !== false)   // Batch 2.4: top-level first
+          state.gaNotifyGroup = ga.notifyInGroup !== undefined ? ga.notifyInGroup !== false : (poll.notifyGroup !== false)
+          state.gaWakeGroup = ga.wakeGroup !== undefined ? ga.wakeGroup === true : (poll.wakeGroup === true)
           state.gaInterval = poll.intervalMin || 5
           state.gaMinCount = poll.minCount || 1
           var e1 = panel && panel.querySelector('#dk-ga-enabled'); if (e1) e1.checked = state.gaEnabled
@@ -4673,13 +4672,12 @@ var QQS_THEME_CSS = [
       }
       // 广播子页: 有活跃任务时自动推进(每 3s 一次, 直到无 queued/sending) —— 2026-09-10
       // 任务推进靠 list 请求驱动(host 侧串行 advanceTask 天然限频), 所以必须有节奏地拉取
-      var bcAdvTimer = null
       function startBroadcastAdvance() {
-        if (bcAdvTimer) return
-        bcAdvTimer = setInterval(function () {
+        if (state.bcAdvTimer) return
+        state.bcAdvTimer = setInterval(function () {
           var tasks = state.bcTasks || []
           var active = tasks.some(function (t) { return t.state === 'queued' || t.state === 'sending' })
-          if (!active) { clearInterval(bcAdvTimer); bcAdvTimer = null; return }
+          if (!active) { clearInterval(state.bcAdvTimer); state.bcAdvTimer = null; return }
           loadBroadcastTasks(true, false)
         }, 3000)
       }
@@ -5766,7 +5764,7 @@ var QQS_THEME_CSS = [
           + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:12px" title="只记日志, 不真撤"><input type="checkbox" id="dk-ar-dry"' + (state.arDry ? ' checked' : '') + '> 演练</label>'
           + '</div>'
           + '<div style="font-weight:700;font-size:13px;margin:8px 0 4px">① 关键词（一行一个，命中任一即撤）</div>'
-          + '<textarea id="dk-ar-kws" rows="4" style="width:100%;box-sizing:border-box;font-size:12px;padding:6px;border:1px solid #e2d9ff;border-radius:6px" placeholder="例如：加我微信">' + (state.arKws || '') + '</textarea>'
+          + '<textarea id="dk-ar-kws" rows="4" style="width:100%;box-sizing:border-box;font-size:12px;padding:6px;border:1px solid #e2d9ff;border-radius:6px" placeholder="例如：加我微信">' + esc(state.arKws || '') + '</textarea>'
           + '<div style="font-weight:700;font-size:13px;margin:8px 0 4px">② 按附件类型（勾上=这类消息直接被撤）</div>'
           + '<div class="dk-row" style="gap:10px;flex-wrap:wrap">' + box + '</div>'
           + '<div class="dk-row" style="gap:8px;margin-top:8px;align-items:center">'
@@ -5774,7 +5772,7 @@ var QQS_THEME_CSS = [
           + '<button class="dk-btn ok" id="dk-ar-save" style="margin-left:auto">💾 保存</button>'
           + '</div>'
           + '<div class="dk-msg" style="line-height:1.5;color:#888">执行点在「入站扩展之后」：选"仍进 AI"=扩展与 AI 都照常收到、只是聊天记录里消失；选"直接吞掉"=扩展照常执行、但这条不进 AI。机器人需为群管理员，且官方撤回窗口只有 2 分钟。</div>'
-          + '<div class="dk-msg" id="dk-ar-hint" style="color:#2f9e44">' + (state.arMsg || '') + '</div>'
+          + '<div class="dk-msg" id="dk-ar-hint" style="color:#2f9e44">' + esc(state.arMsg || '') + '</div>'
       }
       /** 「官方踢人」里显示的目标群名字（拿不到名字就显示 openid 前缀） */
       function apiKickGroupLabel() {
@@ -5981,13 +5979,12 @@ var QQS_THEME_CSS = [
           if (state.qunQr) startQunPoll()
         }).catch(function (e) { state.qunBusy = false; state.qunMsg = '异常: ' + e.message; paintBody() })
       }
-      var qunPollTimer = null
       function startQunPoll() {
-        if (qunPollTimer) return
-        qunPollTimer = setInterval(function () {
+        if (state.qunPollTimer) return
+        state.qunPollTimer = setInterval(function () {
           api('qun/poll').then(function (d) {
             if (d && d.logged) {
-              clearInterval(qunPollTimer); qunPollTimer = null
+              clearInterval(state.qunPollTimer); state.qunPollTimer = null
               state.qunLogged = true; state.qunUin = d.uin || ''
               state.qunQr = false; state.qunMsg = '✅ 登录成功'
               loadQunStatus(false); paintBody()
@@ -6167,7 +6164,7 @@ var QQS_THEME_CSS = [
           })
           state.arKinds = arr
           state.arMsg = '保存中…'
-          saveGroupAdmin()
+          saveAutoRecallOnly()   // Batch 2.4: was saveGroupAdmin() - this page has no enabled controls
         }
         // 🥾 官方踢人（2026-11-17）：名单复用「禁言」页那份（本地台账，有名字）
         //   ⚠️ 两个坑都踩过了：
@@ -6241,7 +6238,7 @@ var QQS_THEME_CSS = [
             state.tab = btn.getAttribute('data-t'); state.msg = ''
             if (state.tab === 'join') loadJoins(); else if (state.tab === 'mute') loadMutes()
             else if (state.tab === 'out') loadOutMode()
-            else if (state.tab === 'session') { loadLocalModel(); bindLocalModel() }
+            else if (state.tab === 'session') { loadLocalModel(); bindLocalModel() }   // ★ 2.7② 该 tab 自己起轮询，切走时由 paintBody 顶部统一清
             else if (state.tab === 'bp') loadBotplay()
             else if (state.tab === 'chat') { state.chatItems = []; state.chatErr = ''; }
             paintBody()
@@ -7980,6 +7977,10 @@ var QQS_THEME_CSS = [
       }, [kind, file, cwd])
 
       function save() {
+        // ★ Batch 2.7④：防连点（同上）
+        var L = (window.__qqsSaving = window.__qqsSaving || {})
+        if (L.ext) return
+        L.ext = true
         setMsg(''); setErr('')
         fetch('api/qqbot-settings/ext-panel', {
           method: 'POST',
@@ -7989,10 +7990,11 @@ var QQS_THEME_CSS = [
         })
           .then(function (r) { return r.json() })
           .then(function (d) {
+            L.ext = false
             if (d && d.ok) setMsg('已保存 → ' + (d.configPath || ''))
             else setErr((d && d.error) || '保存失败')
           })
-          .catch(function (e) { setErr(String((e && e.message) || e)) })
+          .catch(function (e) { L.ext = false; setErr(String((e && e.message) || e)) })
       }
 
       var S = extStyles()
@@ -8084,11 +8086,22 @@ var QQS_THEME_CSS = [
         }
       } else if (f.type === 'list') {
         var arr = Array.isArray(val) ? val : []
+        // ★ Batch 2.7③：原来这里是**受控** `value: arr.join('\\n')` + onChange 里 filter(Boolean) ——
+        //   输入 a 再敲回车 → split 得 ['a',''] → filter 只剩 ['a'] → 受控 value 立刻被重建回 "a"，
+        //   换行当场被吞，表现就是「按回车打不出第二行」。
+        //   与 L552 那处 list 是同一个坑（那边 2026-09-14 已改非受控，这边漏了 —— 铁律 #11）。
+        //   改非受控 defaultValue：DOM 自己保管草稿（能正常敲空行/换行），父 state 只收干净数组。
+        var commitList = function (e) {
+          upd(e.target.value.split('\n').map(function (x) { return x.trim() }).filter(Boolean))
+        }
         control = h('div', null,
-          h('textarea', { style: Object.assign({}, S.fieldInput, { minHeight: 62, resize: 'vertical' }),
-            value: arr.join('\n'),
+          h('textarea', {
+            style: Object.assign({}, S.fieldInput, { minHeight: 62, resize: 'vertical' }),
+            defaultValue: arr.join('\n'),
             placeholder: '一行一项',
-            onChange: function (e) { upd(e.target.value.split('\n').map(function (x) { return x.trim() }).filter(Boolean)) } }))
+            onInput: commitList,
+            onBlur: commitList,
+          }))
       } else {
         control = h('input', {
           type: f.secret ? 'password' : 'text',

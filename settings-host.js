@@ -697,7 +697,11 @@ export function apply(ctx) {
     const base = viewOf(ctx.settings, ns) || {};
     const own = readOwnSettings(ns);
     // 自有存储优先：它就是用户在设置页保存的那份
-    const value = Object.assign({}, base.value || {}, own);
+    // ★ Batch 2.7⑥：浅合并会让嵌套对象**整个被替换**。
+    //   例：base 有 groupAdmin={enabled,pollJoinRequests:{…}}，own 只有 groupAdmin={enabled:false}
+    //   ⇒ Object.assign 之后 pollJoinRequests 整块消失，面板读到的是残缺配置。
+    //   mergeDeepOne 本来就是真递归（还顺带过滤密钥掩码），这里没理由不用它。
+    const value = mergeDeepOne(base.value || {}, own);
     // ── 2026-10-25 修「保存一次 appSecret 就变成旧值」──────────────────────
     //   原来把 appSecret 明文一起回给前端。value = Object.assign(base.value, own)，
     //   而 base 来自 cordis.patch.yml（**历史旧值**，2026-09-24 起就不再写它了）。
@@ -760,7 +764,8 @@ export function apply(ctx) {
       const base = viewOf(ctx.settings, ns) || {};
       // 2026-10-25：响应与 /read 一样只回掩码 —— 否则前端会把 base(patch 旧值) 当成"当前值"
       // 存进表单状态，下一次保存原样提交回来，绕一圈又把旧密码写回自有存储。
-      const respValue = Object.assign({}, base.value || {}, merged);
+      // ★ Batch 2.7⑥：同 /read —— 浅合并会把嵌套块冲掉（响应回给前端后，前端又拿它当"当前值"）
+      const respValue = mergeDeepOne(base.value || {}, merged);
       if (respValue && typeof respValue === 'object' && respValue.appSecret) respValue.appSecret = SECRET_MASK;
       writeJson(res, 200, {
         value: respValue,
@@ -2891,7 +2896,7 @@ export function apply(ctx) {
       const root = join(cwd, 'botplay-events.json');
       if (existsSync(root)) return JSON.parse(readFileSync(root, 'utf8') || '{}');
       const legacy = join(cwd, '.qqbot', 'botplay-events.json');
-      if (existsSync(legacy)) { try { renameSync(legacy, root); } catch { /* 迁移失败继续读旧 */ } return JSON.parse(readFileSync(legacy, 'utf8') || '{}'); }
+      if (existsSync(legacy)) { try { renameSync(legacy, root); } catch { /* 迁移失败继续读旧 */ } return JSON.parse(readFileSync(existsSync(root) ? root : legacy, 'utf8') || '{}'); }   // Batch 2.5：rename 成功后 legacy 已不存在，必须读 root
       return {};
     } catch { return {}; }
   }
@@ -3112,31 +3117,47 @@ export function apply(ctx) {
       const out = [];
       const aliveReg = {};
       if (gc) {
-        for (const g of [...map.values()].sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0))) {
-          // 死群退避（2026-09-14 补）：已判「群不存在」的 gid 24h 内不再重复校验 ——
-          //   原来这里每次都全量校验，面板每刷一次就为每个死群写一条 group.dead（实测 9 天 4.2 万行）。
-          //   命中缓存直接跳过（**也不写审计**），过 24h 再探一次（万一群复活/又被拉回去）。
-          const deadAt = DEAD_GROUP_CACHE.get(g.gid);
-          if (deadAt && Date.now() - deadAt < 24 * 3600_000) continue;
-          try {
-            const info = await gc.client.getGroupInfo(g.gid);
-            if (info.ok && info.data) {
-              const official = info.data.group_name || '';
-              if (official) g.name = official;
-              out.push(g);
-              aliveReg[g.gid] = { name: official || (reg[g.gid] && reg[g.gid].name) || '', lastAt: (reg[g.gid] && reg[g.gid].lastAt) || Date.now() };
-            } else {
-              // 11255 等 = 群已注销/不存在 → 不返回给 UI(避免选中后调用报错), 仅保留审计
-              DEAD_GROUP_CACHE.set(g.gid, Date.now());
-              audit(bot.cwd, { ev: 'group.dead', ns: bot.id, gid: g.gid, code: info.err && info.err.code, human: info.err && info.err.human });
+        // 死群退避（2026-09-14 补）：已判「群不存在」的 gid 24h 内不再重复校验 ——
+        //   原来这里每次都全量校验，面板每刷一次就为每个死群写一条 group.dead（实测 9 天 4.2 万行）。
+        //   命中缓存直接跳过（**也不写审计**），过 24h 再探一次（万一群复活/又被拉回去）。
+        const aliveList = [...map.values()]
+          .sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0))
+          .filter((g) => {
+            const deadAt = DEAD_GROUP_CACHE.get(g.gid);
+            return !(deadAt && Date.now() - deadAt < 24 * 3600_000);
+          });
+        // ★ Batch 2.5：并发上限 5。原来是 for + await **完全串行**，20 个群 = 20 次 RTT 排成一列，
+        //   面板点「群列表」要等到天荒地老。同批并发、批间仍按序等待。
+        const CONC = 5;
+        for (let i = 0; i < aliveList.length; i += CONC) {
+          await Promise.all(aliveList.slice(i, i + CONC).map(async (g) => {
+            try {
+              const info = await gc.client.getGroupInfo(g.gid);
+              if (info.ok && info.data) {
+                const official = info.data.group_name || '';
+                if (official) g.name = official;
+                out.push(g);
+                aliveReg[g.gid] = { name: official || (reg[g.gid] && reg[g.gid].name) || '', lastAt: (reg[g.gid] && reg[g.gid].lastAt) || Date.now() };
+              } else {
+                // 11255 等 = 群已注销/不存在 → 不返回给 UI(避免选中后调用报错), 仅保留审计
+                DEAD_GROUP_CACHE.set(g.gid, Date.now());
+                audit(bot.cwd, { ev: 'group.dead', ns: bot.id, gid: g.gid, code: info.err && info.err.code, human: info.err && info.err.human });
+              }
+            } catch (e2) {
+              audit(bot.cwd, { ev: 'group.check-error', ns: bot.id, gid: g.gid, error: String((e2 && e2.message) || e2) });
+              out.push(g); // 网络类错误不判死, 保守保留
+              // ★ Batch 2.5：网络异常也必须写进 aliveReg。原来 catch 里不写，一旦**全部**群都网络抖动，
+              //   aliveReg 就是空对象，配合下面那条恒真的判断直接把 groups.json 清空（群名/别名全丢）。
+              aliveReg[g.gid] = { name: (reg[g.gid] && reg[g.gid].name) || g.name || '', lastAt: (reg[g.gid] && reg[g.gid].lastAt) || Date.now() };
             }
-          } catch (e2) {
-            audit(bot.cwd, { ev: 'group.check-error', ns: bot.id, gid: g.gid, error: String((e2 && e2.message) || e2) });
-            out.push(g); // 网络类错误不判死, 保守保留
-          }
+          }));
         }
+        out.sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0));
         // 回写有效群注册表(自动剔除已注销群)
-        if (Object.keys(aliveReg).length >= 0) writeGroupsJson(bot.cwd, aliveReg);
+        // ★ Batch 2.5：原来写的是「Object.keys(aliveReg).length >= 0」—— **恒真**。
+        //   全量网络失败时 aliveReg 是 {}，于是拿空对象覆写 groups.json，群注册表被清空。
+        //   改为「至少有一个活体 OR 注册表本来就空」才回写。
+        if (Object.keys(aliveReg).length > 0 || map.size === 0) writeGroupsJson(bot.cwd, aliveReg);
       } else {
         out.push(...map.values());
       }
@@ -4127,7 +4148,8 @@ export function apply(ctx) {
       try {
         const base = viewOf(ctx.settings, bot.ns) || {};
         const own = readOwnSettings(bot.ns);
-        value = Object.assign({}, base.value || {}, own);
+        // ★ Batch 2.7⑥：同 /read
+        value = mergeDeepOne(base.value || {}, own);
       } catch { value = {}; }
       const appId = String(value.appId || (bot.cfg && bot.cfg.appId) || '').trim();
       const hasSecret = !!String(value.appSecret || (bot.cfg && bot.cfg.appSecret) || '').trim();

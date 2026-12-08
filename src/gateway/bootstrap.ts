@@ -58,14 +58,23 @@ function replyTargetOfInteraction(
   event: unknown,
   _ctx: unknown,
   _manager: SessionManager,
-): { scope: 'group' | 'c2c'; targetId: string; msgId?: string } {
+): { scope: 'group' | 'c2c'; targetId: string; msgId?: string; eventId?: string } {
   const e = event as {
+    id?: string;
     scene?: string; chat_type?: number; group_openid?: string; group_member_openid?: string; user_openid?: string;
   };
-  if (e?.group_openid) return { scope: 'group', targetId: e.group_openid };
-  if (e?.user_openid) return { scope: 'c2c', targetId: e.user_openid };
+  // ★ 2026-12-08（SDK 1.1.0）：交互事件自带 `id`（= API 的 event_id），带上去就能**被动回复**，
+  //   不占用主动消息额度。以前没取它，按钮回执全走主动消息 —— 额度紧的时候会失败。
+  const eventId = String(e?.id ?? '').trim() || undefined;
+  const withEvent = (t: { scope: 'group' | 'c2c'; targetId: string; msgId?: string }) =>
+    (eventId ? { ...t, eventId } : t);
+  if (e?.group_openid) return withEvent({ scope: 'group', targetId: e.group_openid });
+  if (e?.user_openid) return withEvent({ scope: 'c2c', targetId: e.user_openid });
   // 兜底: 群聊 member_openid 只能推群, 但没有 group_openid 无法构造 → 空 target(上层会忽略)
-  return { scope: (e?.chat_type === 1 || e?.scene === 'group') ? 'group' : 'c2c', targetId: e?.group_member_openid ?? '' };
+  return withEvent({
+    scope: (e?.chat_type === 1 || e?.scene === 'group') ? 'group' : 'c2c',
+    targetId: e?.group_member_openid ?? '',
+  });
 }
 
 /**
@@ -756,6 +765,9 @@ export async function bootstrapGateway(
         scope: target.scope,
         targetId: target.targetId,
         msgId: target.msgId as string,
+        // ★ 2026-12-08（SDK 1.1.0）：交互事件的 replyTarget 带 eventId —— 这里逐字段挑的话会丢，
+        //   丢了就退回主动消息（占额度）。虽然按钮回执不走流式，但一并带上更稳。
+        ...(target.eventId ? { eventId: target.eventId } : {}),
       },
     }),
     sendMedia: async (target, kind, source) => {

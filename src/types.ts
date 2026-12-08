@@ -10,6 +10,14 @@ export interface ReplyTarget {
   scope: ChatScope;
   targetId: string;
   msgId?: string;
+  /**
+   * 交互事件的 `event_id`（2026-12-08 · SDK 1.1.0）。
+   *
+   * 按钮回调（`INTERACTION_CREATE`）自带一个 `id`，拿它回执走**被动回复**、不占主动消息额度。
+   * `ReplyTarget` 同时带 `msgId` 与 `eventId` 时 **以 `msgId` 为准**（SDK 1.1.0 的约定）。
+   * 由 `replyTargetOfInteraction()` 从事件里取出来填上。
+   */
+  eventId?: string;
   /** 引用回复: 出站时带 message_reference 引用这条消息(由正文 [rf:短号] 标签触发, 2026-09-13) */
   referenceMessageId?: string;
 }
