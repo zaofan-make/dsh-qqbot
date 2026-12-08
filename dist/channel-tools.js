@@ -509,23 +509,34 @@ export function clearContextPending(dataRoot, sessionKey) {
     catch { /* ignore */ }
 }
 /**
- * ★ 2026-12-08（CodeRabbit Major）：**待注入摘要单独存一个文件**，别和压缩请求挤在一起。
+ * ★★ 2026-12-08（CodeRabbit 第五轮 · 存储模型重构）：摘要改成 **一条一个文件 + 一个「压缩水位」**。
  *
- *   原来两者共用 `pending-compact/<key>.json`：第 N+1 回合压缩完成，把摘要写成
- *   `{phase:'inject'}` 等 N+2 回合注入；而 AI 只要在**同一回合**又调一次 `context_compact`
- *   （哪怕不传 summary），整个文件就被覆盖 ⇒ N+2 读不到摘要，**摘要永远不注入，
- *   而它对应的历史已经在 N+1 回合被压掉了（不可逆）**。
+ *   之前是「一个 summary.json + readyAt + unlock.json」这套打补丁拼出来的状态机，经不住推敲：
+ *     · 第 N+1 回合刚压完 S1（等 N+2 交付），同一回合又登记 S2 ⇒ 唯一那个文件被 S2 **覆盖**，
+ *       S1 永远不会交付，而它描述的历史已经退出 surface（不可逆）；
+ *     · 读取失败 / 会话 id 不匹配 都被当成「没有摘要」⇒ 顺手把恢复标记清掉；
+ *     · 解锁失败后只留 pending，可下一回合 `trimHistoryForContextless` 很可能直接返回 false
+ *       （历史已经被替换、没有可裁的了），"再试一次解锁"这条路根本走不到。
  *
- *   分开后：压缩请求归 pending，摘要归 summary，互不覆盖 —— 新的压缩请求照样能立刻排队，
- *   老的摘要也照样能在下一回合交付。
+ *   现在只有两样东西：
+ *     ① `<key>.s.<id>.json` —— 一条摘要一个文件，写完即冻结（只读；交付后删除）。新摘要不会碰到旧摘要。
+ *     ② `<key>.compact-done.json` —— **压缩水位**：最近一次压缩成功的时间戳（只增不减）。
+ *   可交付判据只有一条：`摘要.at <= 水位`。于是
+ *     · 「解锁」不再需要改摘要文件（只读也没关系），只需写一个水位文件；
+ *     · 水位写失败 → pending 改成 `phase:'compacted'`（下回合入口补记），**不依赖再裁一次**；
+ *     · 读取失败一律**不动任何状态**（三态返回，调用方自己判）。
  */
-function ctxSummaryPath(dataRoot, sessionKey) {
-    const safe = String(sessionKey).replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 60);
-    return join(dataRoot, '.qqbot', 'pending-compact', safe + '.summary.json');
+function ctxPendingDir(dataRoot) {
+    return join(dataRoot, '.qqbot', 'pending-compact');
 }
-function ctxUnlockPath(dataRoot, sessionKey) {
-    const safe = String(sessionKey).replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 60);
-    return join(dataRoot, '.qqbot', 'pending-compact', safe + '.unlock.json');
+function safeKeyOf(sessionKey) {
+    return String(sessionKey).replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 60);
+}
+function summaryBodyPath(dataRoot, sessionKey, id) {
+    return join(ctxPendingDir(dataRoot), safeKeyOf(sessionKey) + '.s.' + id + '.json');
+}
+function ctxDonePath(dataRoot, sessionKey) {
+    return join(ctxPendingDir(dataRoot), safeKeyOf(sessionKey) + '.compact-done.json');
 }
 /** 文件"本来就不存在"= 正常（没有摘要），不算故障 */
 function isNoent(e) {
@@ -564,131 +575,140 @@ function writeJsonAtomic(p, o) {
     writeFileSync(tmp, JSON.stringify(o), 'utf8');
     renameSync(tmp, p);
 }
-export function writeContextSummary(dataRoot, sessionKey, o) {
+/**
+ * 追加一条摘要（**一条一个文件，绝不覆盖旧的**）。
+ * @returns 写成功返回条目（含 id / at），失败返回 undefined。调用方**必须看返回值**：
+ *   写失败却照样登记压缩 = "历史被压掉了、摘要却拿不出来"，不可逆。
+ */
+export function appendContextSummary(dataRoot, sessionKey, o) {
+    const text = String(o.text ?? '');
+    if (!text.trim() || !dataRoot || !sessionKey)
+        return undefined;
+    const id = newSummaryId();
+    const sid = String(o.sessionId ?? '').trim();
+    const item = { id, text, at: Date.now(), ...(sid ? { sessionId: sid } : {}) };
     try {
-        mkdirSync(dirname(ctxSummaryPath(dataRoot, sessionKey)), { recursive: true });
-        writeJsonAtomic(ctxSummaryPath(dataRoot, sessionKey), o);
-        return true;
+        mkdirSync(ctxPendingDir(dataRoot), { recursive: true });
+        writeJsonAtomic(summaryBodyPath(dataRoot, sessionKey, id), item);
+        // 兜底上限：压缩长期失败时别让待交付摘要无限堆积（只留最新 8 条）
+        try {
+            const prefix = safeKeyOf(sessionKey) + '.s.';
+            const all = readdirSync(ctxPendingDir(dataRoot))
+                .filter((n) => n.startsWith(prefix) && n.endsWith('.json'))
+                .sort();
+            for (const n of all.slice(0, Math.max(0, all.length - 8))) {
+                rmSync(join(ctxPendingDir(dataRoot), n), { force: true });
+                sumDiag('append-trim', sessionKey, 'too-many-pending', n);
+            }
+        }
+        catch { /* 清理失败不影响写入 */ }
+        return item;
     }
     catch (e) {
-        sumDiag('write', sessionKey, e); // 磁盘满 / 只读 / 权限 → 必须留痕，否则只看到 ok:false
-        return false;
-    }
-}
-export function readContextSummary(dataRoot, sessionKey, expectSessionId) {
-    try {
-        const o = JSON.parse(readFileSync(ctxSummaryPath(dataRoot, sessionKey), 'utf8'));
-        if (!o || !String(o.summary ?? '').trim()) {
-            // 文件在但内容不对（被写坏 / 被清空）—— 和"没有摘要"不是一回事
-            sumDiag('read-invalid', sessionKey, 'empty-summary');
-            return undefined;
-        }
-        // 与 pending 同款防串台：登记时会话 id 对不上就当作没有（**不删**，留给真正的主人）
-        const want = String(expectSessionId ?? '').trim();
-        const got = String(o.sessionId ?? '').trim();
-        if (want && got && got !== want) {
-            sumDiag('read-session-mismatch', sessionKey, `want=${want.slice(0, 16)}… got=${got.slice(0, 16)}…`);
-            return undefined;
-        }
-        return o;
-    }
-    catch (e) {
-        // ENOENT = 本来就没登记过摘要，是正常状态，不刷日志；其余（JSON 坏 / 权限 / 是目录）都要留痕
-        if (!isNoent(e))
-            sumDiag('read', sessionKey, e);
+        sumDiag('append', sessionKey, e);
         return undefined;
     }
 }
 /**
- * ★★ 2026-12-08（CodeRabbit Major）：把摘要标成「可交付」，**只在压缩真正成功之后**调。
- *
- *   问题：`context_compact` 在第 N 回合就把摘要文件写好了，而压缩要到 N+1 回合才执行。
- *   如果消费者在 N+1 回合**压缩之前**就注入摘要，那么一旦这次压缩失败（可删内容不足，
- *   `trimHistoryForContextless` 返回 false、pending 保留重试），摘要已经注进去了 ——
- *   而它描述的历史**还在**，等于白注；更糟的是下一回合会先把它判定成"已交付"清掉，
- *   等压缩终于成功（尤其 `keep: 0` 全清）时，摘要已经不在了，也没法补。
- *
- *   所以拆成两步：`readyAt` 由压缩成功后打上；只有带 `readyAt` 的摘要才允许注入。
+ * 读全部待交付摘要 —— **四态**。
+ * 调用方必须区分：`none` 才可以清状态；`other-session` / `error` **一律不许动任何状态**
+ * （打开历史会话时会读到当前会话的 key、临时 IO 错误也不代表摘要不存在）。
  */
-export function markContextSummaryReady(dataRoot, sessionKey) {
-    const p = ctxSummaryPath(dataRoot, sessionKey);
-    try {
-        const o = JSON.parse(readFileSync(p, 'utf8'));
-        if (!o || !String(o.summary ?? '').trim()) {
-            sumDiag('ready-invalid', sessionKey, 'empty-summary'); // 压缩成功了却没有摘要可解锁 → 异常
-            return false;
-        }
-        if (o.readyAt)
-            return true; // 已经标过（压缩失败重试成功时重复调）
-        o.readyAt = Date.now();
-        if (!o.id)
-            o.id = newSummaryId(); // 升级前留下的老文件：顺手补个代号
-        delete o.injectedAt; // 新一轮交付，旧标记作废
-        writeJsonAtomic(p, o); // 原子写：别把唯一副本写成半截 JSON
-        return true;
-    }
-    catch (e) {
-        // 这里连 ENOENT 也要记：压缩已经成功了，摘要文件"不见了"本身就说明出过事
-        sumDiag('ready', sessionKey, e);
-        return false;
-    }
-}
-/**
- * ★★ 2026-12-08（CodeRabbit Major · 第三轮）：**「压缩已完成、摘要还没解锁」的恢复状态**。
- *
- *   场景：摘要写成功了、历史也裁成功了，但压缩成功那一刻 `markContextSummaryReady()` 失败
- *   （摘要文件被改成只读 / 磁盘满 / 被杀毒锁住）。此时：
- *     · pending 已经在同一个 done 分支里被删掉；
- *     · 注入段只认 `readyAt` ⇒ 这时的摘要永远交付不了；
- *     · 而且**不能再靠"下次裁剪成功"来补** —— 历史已经被替换，再裁一次只会返回 false。
- *   ⇒ 所以解锁失败要单独落一个标记，后续回合**只重试解锁**这一件事，成功就清掉标记。
- *   标记只有时间戳，不含摘要正文（万一它本身写不进去，也不会丢内容）。
- */
-export function queueSummaryUnlock(dataRoot, sessionKey, sumAt) {
-    try {
-        mkdirSync(dirname(ctxUnlockPath(dataRoot, sessionKey)), { recursive: true });
-        const n = Number(sumAt);
-        // ★ 2026-12-08（CodeRabbit Minor · 第四轮）：标记要**绑定到具体那份摘要**（`sumAt` = 摘要文件里的 `at`）。
-        //   不绑定的话：这次的压缩没带摘要 → 留了个裸标记；之后 AI 又登记一次带摘要的压缩，
-        //   那个新摘要还没压缩就会被这个旧标记"解锁"并注入 —— 又回到"没压就交付"的老问题。
-        writeJsonAtomic(ctxUnlockPath(dataRoot, sessionKey), {
-            at: Date.now(),
-            ...(Number.isFinite(n) && n > 0 ? { sumAt: n } : {}),
-        });
-        sumDiag('unlock-queued', sessionKey, 'ready-write-failed', 'sumAt=' + (Number.isFinite(n) && n > 0 ? String(n) : '-'));
-        return true;
-    }
-    catch (e) {
-        sumDiag('unlock-queue', sessionKey, e);
-        return false;
-    }
-}
-/** 读"待解锁"标记（没有 → undefined）。返回值里带着它绑定的那份摘要的时间戳。 */
-export function readSummaryUnlock(dataRoot, sessionKey) {
+export function readContextSummaries(dataRoot, sessionKey, expectSessionId) {
     if (!dataRoot || !sessionKey)
-        return undefined;
+        return { kind: 'none' };
+    const dir = ctxPendingDir(dataRoot);
+    const prefix = safeKeyOf(sessionKey) + '.s.';
+    let names;
     try {
-        const o = JSON.parse(readFileSync(ctxUnlockPath(dataRoot, sessionKey), 'utf8'));
-        return o && typeof o === 'object' ? o : undefined;
+        names = readdirSync(dir).filter((n) => n.startsWith(prefix) && n.endsWith('.json'));
     }
     catch (e) {
-        if (!isNoent(e))
-            sumDiag('unlock-read', sessionKey, e);
-        return undefined;
+        if (isNoent(e))
+            return { kind: 'none' };
+        sumDiag('read-dir', sessionKey, e);
+        return { kind: 'error', error: e };
     }
-}
-export function clearSummaryUnlock(dataRoot, sessionKey) {
-    try {
-        rmSync(ctxUnlockPath(dataRoot, sessionKey), { force: true });
+    if (names.length === 0)
+        return { kind: 'none' };
+    const want = String(expectSessionId ?? '').trim();
+    const items = [];
+    let sawOther = false;
+    let firstErr;
+    for (const n of names) {
+        try {
+            const o = JSON.parse(readFileSync(join(dir, n), 'utf8'));
+            if (!o || !String(o.text ?? '').trim() || !o.id) {
+                sumDiag('read-invalid', sessionKey, 'empty-item', n);
+                continue;
+            }
+            const got = String(o.sessionId ?? '').trim();
+            if (want && got && got !== want) {
+                sawOther = true;
+                continue;
+            }
+            items.push({ id: String(o.id), text: String(o.text), at: Number(o.at) || 0, ...(got ? { sessionId: got } : {}) });
+        }
+        catch (e) {
+            // 并发交付刚好删掉这一个 —— 不算故障
+            if (isNoent(e))
+                continue;
+            if (firstErr === undefined)
+                firstErr = e;
+            sumDiag('read-item', sessionKey, e, n);
+        }
     }
-    catch { /* ignore */ }
+    if (items.length === 0) {
+        if (firstErr !== undefined)
+            return { kind: 'error', error: firstErr };
+        return sawOther ? { kind: 'other-session' } : { kind: 'none' };
+    }
+    items.sort((a, b) => a.at - b.at);
+    return { kind: 'ok', items };
 }
-export function clearContextSummary(dataRoot, sessionKey) {
+/** 删除一条已交付的摘要（只在确认它真的进了 surface 之后调） */
+export function dropContextSummary(dataRoot, sessionKey, id) {
     try {
-        rmSync(ctxSummaryPath(dataRoot, sessionKey), { force: true });
+        rmSync(summaryBodyPath(dataRoot, sessionKey, id), { force: true });
     }
     catch (e) {
-        sumDiag('clear', sessionKey, e);
+        sumDiag('drop', sessionKey, e, id);
+    }
+}
+/**
+ * 抬高「压缩水位」= 这次压缩**真的成功了**。只有 `摘要.at <= 水位` 的摘要才允许交付。
+ * ⚠️ 水位**只增不减**（并发/重放不能让它回退，否则已经交付过的判据会被推翻）。
+ */
+export function markCompactDone(dataRoot, sessionKey, at) {
+    try {
+        mkdirSync(ctxPendingDir(dataRoot), { recursive: true });
+        const prev = readCompactDone(dataRoot, sessionKey);
+        const prevAt = prev.kind === 'ok' ? prev.at : 0;
+        const w = Math.max(Number(at) || Date.now(), prevAt);
+        writeJsonAtomic(ctxDonePath(dataRoot, sessionKey), { at: w });
+        return true;
+    }
+    catch (e) {
+        sumDiag('compact-done-write', sessionKey, e);
+        return false;
+    }
+}
+/** 读压缩水位（三态：**读失败绝不能当成"没压过"**，否则会把可交付的摘要一直压着） */
+export function readCompactDone(dataRoot, sessionKey) {
+    if (!dataRoot || !sessionKey)
+        return { kind: 'none' };
+    try {
+        const o = JSON.parse(readFileSync(ctxDonePath(dataRoot, sessionKey), 'utf8'));
+        const at = Number(o?.at);
+        if (!Number.isFinite(at) || at <= 0)
+            return { kind: 'none' };
+        return { kind: 'ok', at };
+    }
+    catch (e) {
+        if (isNoent(e))
+            return { kind: 'none' };
+        sumDiag('compact-done-read', sessionKey, e);
+        return { kind: 'error', error: e };
     }
 }
 export function setChannelBridge(b) {
@@ -4187,19 +4207,17 @@ var contextCompactTool = defineTool({
         //   因为备忘每条都常驻注入、写长了会把每轮上下文撑大；摘要是一次性的。
         //   上限 8000 字（比 note 的 500 大得多，主人要求"允许写得很详细"）。
         const summary = String(a.summary ?? '').trim().slice(0, 8000);
-        // ★ 摘要写**独立文件**（CodeRabbit Major）：和压缩请求分开存，否则下一次 context_compact
-        //   会把还没交付的摘要覆盖掉 —— 那批历史已经被压了，摘要丢了就真丢了。
-        // ★★ 2026-12-08（CodeRabbit Major · 第二轮）：**写不进去就别登记压缩**。
-        //   原来这里吞掉异常继续登记 ⇒ 下一回合历史被压掉、却没有摘要可注入（不可逆）。
-        //   现在写失败直接把错误交回给模型，让它重试或改用 note。
+        // ★★ 2026-12-08（CodeRabbit 第五轮 · 重构）：摘要**一条一个文件**、只追加不覆盖 ——
+        //   原来"一个 summary.json"在第 N+1 回合刚压完 S1、同一回合又登记 S2 时会把 S1 覆盖掉，
+        //   S1 永远交付不了，而它描述的历史已经退出 surface。现在 S2 写自己那份，S1 的还在。
         if (summary) {
-            const okSum = writeContextSummary(r.dataRoot, r.sessionKey, {
-                summary, id: newSummaryId(), at: Date.now(), sessionId: execSessionId(exec) || undefined,
+            const item = appendContextSummary(r.dataRoot, r.sessionKey, {
+                text: summary, sessionId: execSessionId(exec) || undefined,
             });
-            if (!okSum) {
+            if (!item) {
                 return {
                     ok: false,
-                    msg: '摘要文件写入失败（磁盘/权限问题），**本次没有登记压缩** —— 否则下回合会压掉历史却拿不出摘要。'
+                    msg: '摘要写入失败（磁盘/权限问题），**本次没有登记压缩** —— 否则下回合会压掉历史却拿不出摘要。'
                         + '请重试一次；仍然失败就改用 note 把最关键的一两句写进备忘。',
                 };
             }

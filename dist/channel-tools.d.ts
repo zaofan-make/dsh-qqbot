@@ -21,46 +21,66 @@ export declare function readContextPending(dataRoot: string, sessionKey: string,
     summary?: string;
 } | undefined;
 export declare function clearContextPending(dataRoot: string, sessionKey: string): void;
-export declare function writeContextSummary(dataRoot: string, sessionKey: string, o: unknown): boolean;
-export declare function readContextSummary(dataRoot: string, sessionKey: string, expectSessionId?: string): {
-    summary?: string;
-    id?: string;
+/** 摘要条目：`at` 是它被写下的时刻，用来和压缩水位比 */
+export interface ContextSummaryItem {
+    id: string;
+    text: string;
+    at: number;
     sessionId?: string;
-    at?: number;
-    readyAt?: number;
-    injectedAt?: number;
-} | undefined;
+}
 /**
- * ★★ 2026-12-08（CodeRabbit Major）：把摘要标成「可交付」，**只在压缩真正成功之后**调。
- *
- *   问题：`context_compact` 在第 N 回合就把摘要文件写好了，而压缩要到 N+1 回合才执行。
- *   如果消费者在 N+1 回合**压缩之前**就注入摘要，那么一旦这次压缩失败（可删内容不足，
- *   `trimHistoryForContextless` 返回 false、pending 保留重试），摘要已经注进去了 ——
- *   而它描述的历史**还在**，等于白注；更糟的是下一回合会先把它判定成"已交付"清掉，
- *   等压缩终于成功（尤其 `keep: 0` 全清）时，摘要已经不在了，也没法补。
- *
- *   所以拆成两步：`readyAt` 由压缩成功后打上；只有带 `readyAt` 的摘要才允许注入。
+ * 读取结果**必须分四种**，不能只返回数组：
+ *   · `none`        确实没有（文件/目录都不在）—— 可以清恢复状态
+ *   · `other-session` 有文件，但都是**别的会话**的（比如打开历史会话时读到当前会话的 key）
+ *                     —— **绝不能清任何状态**
+ *   · `error`       读/解析失败 —— 同样绝不清状态，只记诊断
+ *   · `ok`          正常
  */
-export declare function markContextSummaryReady(dataRoot: string, sessionKey: string): boolean;
+export type ContextSummariesRead = {
+    kind: 'ok';
+    items: ContextSummaryItem[];
+} | {
+    kind: 'none';
+} | {
+    kind: 'other-session';
+} | {
+    kind: 'error';
+    error: unknown;
+};
+/** 压缩水位的读取结果，同样是三态（读失败不能当成「没有压过」） */
+export type CompactDoneRead = {
+    kind: 'ok';
+    at: number;
+} | {
+    kind: 'none';
+} | {
+    kind: 'error';
+    error: unknown;
+};
 /**
- * ★★ 2026-12-08（CodeRabbit Major · 第三轮）：**「压缩已完成、摘要还没解锁」的恢复状态**。
- *
- *   场景：摘要写成功了、历史也裁成功了，但压缩成功那一刻 `markContextSummaryReady()` 失败
- *   （摘要文件被改成只读 / 磁盘满 / 被杀毒锁住）。此时：
- *     · pending 已经在同一个 done 分支里被删掉；
- *     · 注入段只认 `readyAt` ⇒ 这时的摘要永远交付不了；
- *     · 而且**不能再靠"下次裁剪成功"来补** —— 历史已经被替换，再裁一次只会返回 false。
- *   ⇒ 所以解锁失败要单独落一个标记，后续回合**只重试解锁**这一件事，成功就清掉标记。
- *   标记只有时间戳，不含摘要正文（万一它本身写不进去，也不会丢内容）。
+ * 追加一条摘要（**一条一个文件，绝不覆盖旧的**）。
+ * @returns 写成功返回条目（含 id / at），失败返回 undefined。调用方**必须看返回值**：
+ *   写失败却照样登记压缩 = "历史被压掉了、摘要却拿不出来"，不可逆。
  */
-export declare function queueSummaryUnlock(dataRoot: string, sessionKey: string, sumAt?: number): boolean;
-/** 读"待解锁"标记（没有 → undefined）。返回值里带着它绑定的那份摘要的时间戳。 */
-export declare function readSummaryUnlock(dataRoot: string, sessionKey: string): {
-    at?: number;
-    sumAt?: number;
-} | undefined;
-export declare function clearSummaryUnlock(dataRoot: string, sessionKey: string): void;
-export declare function clearContextSummary(dataRoot: string, sessionKey: string): void;
+export declare function appendContextSummary(dataRoot: string, sessionKey: string, o: {
+    text: string;
+    sessionId?: string;
+}): ContextSummaryItem | undefined;
+/**
+ * 读全部待交付摘要 —— **四态**。
+ * 调用方必须区分：`none` 才可以清状态；`other-session` / `error` **一律不许动任何状态**
+ * （打开历史会话时会读到当前会话的 key、临时 IO 错误也不代表摘要不存在）。
+ */
+export declare function readContextSummaries(dataRoot: string, sessionKey: string, expectSessionId?: string): ContextSummariesRead;
+/** 删除一条已交付的摘要（只在确认它真的进了 surface 之后调） */
+export declare function dropContextSummary(dataRoot: string, sessionKey: string, id: string): void;
+/**
+ * 抬高「压缩水位」= 这次压缩**真的成功了**。只有 `摘要.at <= 水位` 的摘要才允许交付。
+ * ⚠️ 水位**只增不减**（并发/重放不能让它回退，否则已经交付过的判据会被推翻）。
+ */
+export declare function markCompactDone(dataRoot: string, sessionKey: string, at?: number): boolean;
+/** 读压缩水位（三态：**读失败绝不能当成"没压过"**，否则会把可交付的摘要一直压着） */
+export declare function readCompactDone(dataRoot: string, sessionKey: string): CompactDoneRead;
 export declare function setChannelBridge(b: QQChannel | undefined): void;
 /** 装载本插件时把 qqChannel 一并注入(由 dsh-qqbot setup 提供) */
 /**
