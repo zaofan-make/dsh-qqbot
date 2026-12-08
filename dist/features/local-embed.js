@@ -43,8 +43,21 @@ export function defaultModelDir() {
     const dshHome = (process.env.DSH_HOME && process.env.DSH_HOME.trim()) || join(homedir(), '.dsh');
     return join(dshHome, 'models', 'bge-small-zh');
 }
+/**
+ * ★ Batch 2.8①：资产检查加 30s 缓存。
+ *
+ * 原来每次调用要 4 次 existsSync + statSync —— 而它出现在 status() / available() /
+ * load() 里，面板轮询 + 每条消息判断都会打一遍。加了缓存后 status() 才便宜到
+ * 可以在热路径上调用（缓存键要带嵌入模式，就得先能便宜地取到 mode）。
+ * 30s 足够短：用户往模型目录里放文件后，半分钟内就会被发现。
+ */
+const assetsCache = new Map();
+const ASSETS_TTL_MS = 30_000;
 /** 检查模型资产是否齐全(纯本地, 不加载模型) */
 export function checkModelAssets(modelDir) {
+    const hit = assetsCache.get(modelDir);
+    if (hit && Date.now() - hit.at < ASSETS_TTL_MS)
+        return hit.r;
     const missing = [];
     let bytes = 0;
     for (const rel of ASSETS) {
@@ -58,7 +71,9 @@ export function checkModelAssets(modelDir) {
         }
         catch { /* 读不到大小不影响判定 */ }
     }
-    return { ok: missing.length === 0, missing, bytes };
+    const r = { ok: missing.length === 0, missing, bytes };
+    assetsCache.set(modelDir, { at: Date.now(), r });
+    return r;
 }
 /** 程序兜底全局开关(桥侧 settings-host 同步; 面板勾选后无需重启) */
 let lexicalFallbackWanted = false;
@@ -184,6 +199,7 @@ export function createLocalEmbedder(opts = {}) {
     }
     /** 强制重置：清掉失败标记与已加载实例，下次用到时重新加载（面板「重新检测」调用） */
     function reset() {
+        assetsCache.delete(modelDir); // Batch 2.8①：重置时一并作废资产缓存，否则 30s 内仍读旧结论
         failedAt = 0;
         failureReason = '';
         extractor = undefined;
@@ -227,6 +243,13 @@ export function createLocalEmbedder(opts = {}) {
             if (failedAt && Date.now() - failedAt < RETRY_BACKOFF_MS)
                 return false;
             return extractor !== undefined || checkModelAssets(modelDir).ok;
+        },
+        currentMode() {
+            if (extractor)
+                return 'model';
+            if (lexical)
+                return 'lexical';
+            return 'pending';
         },
         embedQuery: (text) => run([text], true).then((r) => r?.[0]),
         embedPassages: (texts) => run(texts, false),

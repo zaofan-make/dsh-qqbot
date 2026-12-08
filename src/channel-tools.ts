@@ -29,6 +29,7 @@ import { switchOutboundMode } from './features/outbound-mode-switch.js';
 import { loadExtensionTools } from './features/extension-store.js';
 import { diagWrite } from './shared/diag.js';
 import { makeExtCaps } from './features/ext-capabilities.js';
+import { readDisabledKeys } from './features/ext-packs.js';
 import { verifyHuman, groupRegistryPath } from './api/group-admin.js';
 import { readGroupMembers } from './features/chat-ledger.js';
 import type { MsgKind } from './features/msg-recent.js';
@@ -251,6 +252,13 @@ function buildWorkspaceQqPack(tag: string, dataRoot: string): Record<string, unk
     sendMedia?: (t: unknown, k: string, s: unknown) => Promise<unknown>;
   } | undefined;
   const root = String(mgr?.dataRoot ?? dataRoot ?? '');
+  // ⚠️ 只造 `{scope, targetId}` —— **故意不带** `msgId` / `eventId`。
+  //   这两个是"被动回复锚点"，谁带谁被动（SDK 规则：msgId 优先于 eventId，都没有才走主动）。
+  //   `send()` 里那套"先被动、失败转主动"是**分两步构造**的：
+  //     ① 被动尝试：`{ ...toTarget(...), msgId: 会话最近的 msgId }`
+  //     ② 失败转主动：`toTarget(...)` 原样 ⇒ 没有任何锚点 ⇒ 一定是主动消息
+  //   所以**不要**图省事把 `rec.replyTarget` 直接透传 —— 它可能带着 eventId，
+  //   那样你想"转主动"时 SDK 仍按 eventId 走被动，重试永远失败。
   const toTarget = (scope: string, id: string): { scope: 'group' | 'c2c'; targetId: string } => ({
     scope: scope === 'c2c' ? 'c2c' : 'group', targetId: id,
   });
@@ -444,7 +452,8 @@ function ctxPendingPath(dataRoot: string, sessionKey: string): string {
   const safe = String(sessionKey).replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 60);
   return join(dataRoot, '.qqbot', 'pending-compact', safe + '.json');
 }
-function writeContextPending(dataRoot: string, sessionKey: string, o: unknown): void {
+/** 写登记（工具侧用；session-manager 在压缩完成后也要改写它 → phase='inject'） */
+export function writeContextPending(dataRoot: string, sessionKey: string, o: unknown): void {
   try {
     mkdirSync(dirname(ctxPendingPath(dataRoot, sessionKey)), { recursive: true });
     writeFileSync(ctxPendingPath(dataRoot, sessionKey), JSON.stringify(o), 'utf8');
@@ -455,10 +464,10 @@ export function readContextPending(
   dataRoot: string,
   sessionKey: string,
   expectSessionId?: string,
-): { mode?: string; keep?: number; sessionId?: string } | undefined {
+): { mode?: string; keep?: number; sessionId?: string; summary?: string } | undefined {
   try {
     const o = JSON.parse(readFileSync(ctxPendingPath(dataRoot, sessionKey), 'utf8')) as
-      | { mode?: string; keep?: number; sessionId?: string }
+      | { mode?: string; keep?: number; sessionId?: string; summary?: string }
       | undefined;
     if (!o) return undefined;
     // ★★ 2026-11-28（CodeRabbit：按会话键登记的历史派生会话会误消费）
@@ -3706,9 +3715,21 @@ var contextCompactTool = defineTool({
   description:
     '压缩本会话的上下文：把旧历史压掉、只留最近几条，真正释放 token。'
     + '本工具只**登记**，会在下一个回合开始时执行（回合内无法直接压）。'
-    + 'note 参数用来写「压缩后仍然需要记住的要点」——它存进你的备忘，压缩碰不到。',
+    + 'note 参数用来写「压缩后仍然需要记住的要点」——它存进你的备忘，压缩碰不到，适合一两句话。'
+    + 'summary 参数是**详细的上下文摘要**，与 note 分工不同：note 走长期备忘、只适合短要点；'
+    + 'summary 可以把即将被压掉的历史**完整写下来**（聊了什么、定了什么结论、做到哪、还差什么、'
+    + '对方说过哪些原话），长度不限（上限 8000 字），在**压缩执行完的那个回合开头注入一次**，'
+    + '之后不再保留。两者可以同时写——note 留长期、summary 补细节。',
   parameters: {
-    note: { type: 'string', description: '要点：压缩后仍需要记住的信息（会存进备忘）' },
+    note: { type: 'string', description: '要点：压缩后仍需要记住的信息（会存进备忘，建议一两句话）' },
+    summary: {
+      type: 'string',
+      description:
+        '详细摘要：把即将被压掉的上下文完整总结下来，可写很长（建议 500~3000 字，上限 8000）。'
+        + '压缩完成后的下一个回合开头注入一次，只此一次、不长期保留。'
+        + '建议写：① 在做什么任务、进行到哪；② 已确认的结论/决定（含理由）；'
+        + '③ 对方的关键原话与偏好；④ 还没做完的事、下一步；⑤ 任何"忘了就会重犯"的坑。',
+    },
     keep: { type: 'number', description: '保留最近几条消息（默认 3；0 = 全清）' },
   },
   output: {
@@ -3722,11 +3743,17 @@ var contextCompactTool = defineTool({
   async execute(args, exec) {
     const r = await resolveCtxMemoEnv(exec as never);
     if (!r) return { ok: false, msg: '未找到当前会话' };
-    const a = (args ?? {}) as { note?: string; keep?: number };
+    const a = (args ?? {}) as { note?: string; keep?: number; summary?: string };
     if (a.note) appendContextMemo(r.dataRoot, r.sessionKey, String(a.note));
-    writeContextPending(r.dataRoot, r.sessionKey, { mode: 'compact', keep: Number(a.keep) || 3, at: Date.now(), sessionId: execSessionId(exec) || undefined });
+    // ★ 2026-12-08（主人要求）：详细摘要只随 pending 走 —— **不进长期备忘**，
+    //   因为备忘每条都常驻注入、写长了会把每轮上下文撑大；摘要是一次性的。
+    //   上限 8000 字（比 note 的 500 大得多，主人要求"允许写得很详细"）。
+    const summary = String(a.summary ?? '').trim().slice(0, 8000);
+    // ★ Batch 2.8②：原来写 `Number(a.keep) || 3` —— 合法值 0（= 全清）是 falsy，会被错变成 3。
+    writeContextPending(r.dataRoot, r.sessionKey, { mode: 'compact', keep: (() => { const n = Number(a.keep); return Number.isFinite(n) ? Math.max(0, Math.trunc(n)) : 3; })(), at: Date.now(), sessionId: execSessionId(exec) || undefined, ...(summary ? { summary } : {}) });
     return { ok: true, msg: '已登记压缩：下一个回合开始时执行'
-      + (a.note ? '（要点已存进你的备忘）' : '（本次没写要点；若压缩后有需要记住的，请带上 note）') };
+      + (a.note ? '（要点已存进你的备忘）' : '（本次没写要点；若压缩后有需要记住的，请带上 note）')
+      + (summary ? '；详细摘要 ' + summary.length + ' 字，压缩执行后的那个回合开头注入一次' : '') };
   },
 });
 
@@ -4937,12 +4964,30 @@ export function syncChannelScopedTools(
   }
 }
 
-let __extRestrictDispose: (() => void) | undefined;
+// ★ Batch 2.8②：每个 agentCtx 各自持有自己的剪枝 disposer。
+//   原来是模块级单槽 `__extRestrictDispose` —— 多会话共用一个变量，
+//   会话 B 一调用就把会话 A 的 dispose 掉，A 的「已停用扩展剪枝」随即失效，
+//   而 A 自己毫不知情（下次再调才会重建）。改 WeakMap：ctx 被回收时条目自动消失。
+const extRestrictDispose = new WeakMap<object, () => void>();
 
+/**
+ * ⚠️⚠️ 2026-12-08 审查结论（Batch 2.8②）：**本函数目前没有任何调用点**。
+ *   `git log -S` 追到引入它的 04ae54a（1.10.27 插件市场）→ 到 HEAD 为止，每个版本都只有
+ *   这一处 `export function` 定义，**从来没有被调过**。所谓"停用扩展的剪枝不生效"，
+ *   真根因是**压根没接上**，不是下面那个 `require`（`require` 只是"接了也会炸"的第二层）。
+ *   下面这些修法（静态 import / WeakMap 分桶）都是**为将来接线准备好的正确形态**，
+ *   ≠ "剪枝已生效"。要真正接上还差一步：`ExtensionToolDef` 不带源文件绝对路径
+ *   （extension-store.ts 里 `abs` 只是局部变量，没进 def），得先把它暴露出来，
+ *   才能在注册工具处构造 `"toolName\u0000absPath"` 数组。
+ */
 export function applyExtDisabledRestrict(agentCtx: unknown, dataRoot: string, extToolNames: string[]): void {
   try {
-    // 先把上一次的剪枝撤掉（否则换开关后会叠加）
-    if (__extRestrictDispose) { __extRestrictDispose(); __extRestrictDispose = undefined; }
+    const ctxObj = agentCtx && typeof agentCtx === 'object' ? (agentCtx as object) : null;
+    // 只撤掉**这个 ctx** 上一次的剪枝（换开关后不叠加）
+    if (ctxObj) {
+      const prev = extRestrictDispose.get(ctxObj);
+      if (prev) { prev(); extRestrictDispose.delete(ctxObj); }
+    }
     if (!agentCtx || !dataRoot || extToolNames.length === 0) return;
 
     const toolsObj = toolsOfScope(agentCtx);
@@ -4950,16 +4995,20 @@ export function applyExtDisabledRestrict(agentCtx: unknown, dataRoot: string, ex
     if (typeof restrict !== 'function') return;
 
     // 读「已停用」集合，与每个扩展工具的真实路径比对，得出要 deny 的名字
+    // ★ Batch 2.8②：原来这里是 `require('../features/ext-packs.js')` ——
+    //   ① ESM 模块里没有 require ⇒ 必抛 ReferenceError；
+    //   ② 路径还多了一层 `../`（从 src/channel-tools.ts 出发应指向 `./features/`）。
+    //   两个错叠在一起，又被下面的 catch 吞掉 ⇒ disabled 恒为空 ⇒ **剪枝永远不生效**，
+    //   停用扩展后工具照样挂着。改顶部静态 import。
     let disabled = new Set<string>();
     try {
-      const mod = require('../features/ext-packs.js') as { readDisabledKeys?: (d: string) => Set<string> };
-      if (typeof mod.readDisabledKeys === 'function') disabled = mod.readDisabledKeys(dataRoot);
+      disabled = readDisabledKeys(dataRoot);
     } catch { /* 拿不到就当全启用 */ }
     if (disabled.size === 0) return;
 
     // extToolNames 里我们放的是 "toolName\u0000absPath"
     const deny: string[] = [];
-    const norm = (p: string) => String(p).split('\\').join('/');
+    const norm = (v: string) => String(v).split('\\').join('/');
     const root = norm(dataRoot);
     for (const entry of extToolNames) {
       const [name, abs] = entry.split('\u0000');
@@ -4971,11 +5020,13 @@ export function applyExtDisabledRestrict(agentCtx: unknown, dataRoot: string, ex
     if (deny.length === 0) return;
 
     const d = restrict.call(toolsObj, { deny });
-    if (typeof d === 'function') __extRestrictDispose = d as () => void;
+    let dispose: (() => void) | undefined;
+    if (typeof d === 'function') dispose = d as () => void;
     else if (d && typeof (d as { dispose?: unknown }).dispose === 'function') {
       const dd = d as { dispose: () => void };
-      __extRestrictDispose = () => { dd.dispose(); };
+      dispose = () => { dd.dispose(); };
     }
+    if (dispose && ctxObj) extRestrictDispose.set(ctxObj, dispose);
   } catch { /* 剪枝失败不影响主流程：工具会多留一个，但不是致命错 */ }
 }
 

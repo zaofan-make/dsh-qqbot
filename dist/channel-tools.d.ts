@@ -11,11 +11,14 @@ export declare const name = "qqbot-channel-tools";
 export declare const inject: string[];
 /** 某实例的标识：优先**人设 id**（config.preset），没配才回落工作区目录名 */
 export declare function instanceTagOfManager(m: unknown): string;
+/** 写登记（工具侧用；session-manager 在压缩完成后也要改写它 → phase='inject'） */
+export declare function writeContextPending(dataRoot: string, sessionKey: string, o: unknown): void;
 /** 读登记（session-manager 的 pre-step 用） */
 export declare function readContextPending(dataRoot: string, sessionKey: string, expectSessionId?: string): {
     mode?: string;
     keep?: number;
     sessionId?: string;
+    summary?: string;
 } | undefined;
 export declare function clearContextPending(dataRoot: string, sessionKey: string): void;
 export declare function setChannelBridge(b: QQChannel | undefined): void;
@@ -171,6 +174,16 @@ export declare function syncChannelScopedTools(agentCtx: unknown, opts: {
     /** 当前配置（2026-11-26，issue #94）：用来判 qq_group_admin 的可见性 */
     config?: ImQQBotConfig;
 }): void;
+/**
+ * ⚠️⚠️ 2026-12-08 审查结论（Batch 2.8②）：**本函数目前没有任何调用点**。
+ *   `git log -S` 追到引入它的 04ae54a（1.10.27 插件市场）→ 到 HEAD 为止，每个版本都只有
+ *   这一处 `export function` 定义，**从来没有被调过**。所谓"停用扩展的剪枝不生效"，
+ *   真根因是**压根没接上**，不是下面那个 `require`（`require` 只是"接了也会炸"的第二层）。
+ *   下面这些修法（静态 import / WeakMap 分桶）都是**为将来接线准备好的正确形态**，
+ *   ≠ "剪枝已生效"。要真正接上还差一步：`ExtensionToolDef` 不带源文件绝对路径
+ *   （extension-store.ts 里 `abs` 只是局部变量，没进 def），得先把它暴露出来，
+ *   才能在注册工具处构造 `"toolName\u0000absPath"` 数组。
+ */
 export declare function applyExtDisabledRestrict(agentCtx: unknown, dataRoot: string, extToolNames: string[]): void;
 export declare function restrictContextTools(agentCtx: unknown, shouldHave: boolean, env?: {
     dataRoot?: string;

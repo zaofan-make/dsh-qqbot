@@ -39,6 +39,14 @@ export interface LocalEmbedder {
     embedQuery(text: string): Promise<number[] | undefined>;
     /** 文档侧嵌入(不带前缀)，批量。不可用/失败 → undefined */
     embedPassages(texts: string[]): Promise<number[][] | undefined>;
+    /**
+     * ★ Batch 2.8①：当前**实际**生效的嵌入模式。
+     *
+     * 缓存键必须带上它：model（bge-small-zh 语义向量）与 lexical（字符 n-gram 词法向量）
+     * 出来的数字长得一样（都是 number[]），但语义完全不同。切模式后若继续复用旧缓存，
+     * 余弦值会静默变成一坨噪声 —— 不报错、只是分数不对，最难查。
+     */
+    currentMode(): 'model' | 'lexical' | 'pending';
     /** 后台预热(不阻塞, 失败静默) */
     warmup(): void;
 }

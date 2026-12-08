@@ -71,7 +71,7 @@ import type {
 } from './types.js';
 import type { QQBotSender } from '../transport/outbound-buffer.js';
 import { markTurnAborted } from '../gateway/debounce.js';
-import { apply as mountChannelTools, readContextPending, clearContextPending, syncChannelScopedTools, ensureExtToolsGlobal, applyExtToolVisibility, instanceTagOfManager, setCtxEnv } from '../channel-tools.js';
+import { apply as mountChannelTools, readContextPending, writeContextPending, clearContextPending, syncChannelScopedTools, ensureExtToolsGlobal, applyExtToolVisibility, instanceTagOfManager, setCtxEnv } from '../channel-tools.js';
 import { createGroupAdmin } from '../api/group-admin.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { appendFileSync, statSync } from 'node:fs';
@@ -2170,6 +2170,50 @@ export class SessionManager {
               }
             } catch { /* ignore */ }
           }
+          // ── ★ 2026-12-08（主人定）：上下文摘要**只在压缩之后的下一个回合开头注入一次** ──
+          //   为什么不能"压缩当回合就注入"：本步注入的 user/message 会被宿主 append 进 surface，
+          //   而无上下文模式是**每回合**都在压的 ⇒ 刚注进去的那条，下回合就被下一轮压缩一起裁掉，
+          //   等于白注（还白占一次 token）。所以压缩完只把登记**改成 phase='inject'、不删文件**，
+          //   等**下一个回合**的 step1 才真正注入、注入完才删 —— 一次性，且一定在压缩之后。
+          //   与群守则 / note 的区别：那两个"上下文一变就重注"，摘要**只此一次**、绝不重复。
+          //   ⚠️ 这一段**不依赖 ctxSmartOn**：用户中途关掉智能模式，已登记的摘要也该补给它。
+          try {
+            const sidSum = String((agent?.session as { id?: string } | undefined)?.id ?? '');
+            if (dataRootSmart && skSmart && (!Number.isFinite(currentStep) || currentStep <= 1)) {
+              const pend = readContextPending(dataRootSmart, skSmart, sidSum) as
+                | { phase?: string; summary?: string }
+                | undefined;
+              if (pend?.phase === 'inject') {
+                const sum = String(pend.summary ?? '').trim();
+                if (sum) {
+                  const SUM_KIND = 'qqbot:context-summary';
+                  const sumText = '<system-reminder>\n[压缩前的上下文摘要 · 上一轮的你自己写的，只有你看得到]\n'
+                    + sum + '\n</system-reminder>';
+                  const inBatch = dec.messages.some((m: unknown) => {
+                    const mm = m as { source?: { kind?: string }; content?: { text?: string }[] };
+                    return mm?.source?.kind === SUM_KIND && String(mm.content?.[0]?.text ?? '') === sumText;
+                  });
+                  if (!inBatch) {
+                    // 插入位置：紧随本次 claimed batch 之后（与群守则 / note_to_self 同一做法）
+                    const claimed = Array.isArray((p as { messages?: unknown[] } | undefined)?.messages)
+                      ? ((p as { messages?: unknown[] }).messages as unknown[]) : [];
+                    let at = dec.messages.length;
+                    for (let i = dec.messages.length - 1; i >= 0; i--) {
+                      if (claimed.includes(dec.messages[i])) { at = i + 1; break; }
+                    }
+                    dec.messages.splice(at, 0, {
+                      role: 'user',
+                      id: randomUUID(),
+                      content: [{ type: 'text', text: sumText }],
+                      source: { kind: SUM_KIND, form: 'instructions', session: sidSum },
+                    });
+                    this.logger?.info?.('[contextless] 已注入上下文摘要 ' + sum.length + ' 字（session=' + skSmart + '）');
+                  }
+                }
+                clearContextPending(dataRootSmart, skSmart);   // 一次性：注完就删，绝不再注第二遍
+              }
+            }
+          } catch (e) { this.logger?.debug?.('[contextless] 注入摘要异常(已忽略): ' + (e instanceof Error ? e.message : String(e))); }
           if (ctxSmartOn && skSmart && dataRootSmart && (!Number.isFinite(currentStep) || currentStep <= 1)) {
             const req = readContextPending(dataRootSmart, skSmart, String((agent?.session as { id?: string } | undefined)?.id ?? ''));
             if (req) {
@@ -2186,7 +2230,23 @@ export class SessionManager {
               //   AI 那边看到"已登记"、历史却没动，且请求被吞掉再也不重试。
               //   现在：没删成就**保留 pending**（下一回合还会再试），并把原因记进日志。
               if (done) {
-                clearContextPending(dataRootSmart, skSmart);
+                // ★ 2026-12-08（主人定）：压缩成功，但**摘要不能在这一刻注入** ——
+                //   本步注进 decision.messages 的 user/message 会被宿主 append 进 surface，
+                //   而无上下文模式下一回合又会压一遍 ⇒ 刚注进去的立刻被裁掉，等于白注。
+                //   所以这里只把登记**改成 phase='inject' 并保留文件**，留给**下一个回合**
+                //   开头注入一次（那段在 pending 消费之前，不依赖 ctxSmartOn）。
+                const sumNext = String(req.summary ?? '').trim();
+                if (sumNext) {
+                  writeContextPending(dataRootSmart, skSmart, {
+                    phase: 'inject',
+                    summary: sumNext.slice(0, 8000),
+                    at: Date.now(),
+                    sessionId: String((agent?.session as { id?: string } | undefined)?.id ?? ''),
+                  });
+                  this.logger?.info?.('[contextless] 压缩已完成，摘要 ' + sumNext.length + ' 字已排队，下回合开头注入一次（session=' + skSmart + '）');
+                } else {
+                  clearContextPending(dataRootSmart, skSmart);
+                }
                 this.logger?.info?.('[contextless] 已执行 AI 登记的 ' + String(req.mode) + '（keep=' + keep + ', session=' + skSmart + '）');
               } else {
                 this.logger?.warn?.('[contextless] AI 登记的 ' + String(req.mode) + ' 本轮没能生效（可删内容不足），保留 pending 下回合重试: session=' + skSmart);

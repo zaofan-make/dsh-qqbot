@@ -43,12 +43,19 @@ import { SettingsReader } from '../model/settings-reader.js';
 /** 从 interaction 事件推出"回复目标"(回执发到按钮所在群/私聊)。scope 由事件 chat_type/scene 推断 */
 function replyTargetOfInteraction(event, _ctx, _manager) {
     const e = event;
+    // ★ 2026-12-08（SDK 1.1.0）：交互事件自带 `id`（= API 的 event_id），带上去就能**被动回复**，
+    //   不占用主动消息额度。以前没取它，按钮回执全走主动消息 —— 额度紧的时候会失败。
+    const eventId = String(e?.id ?? '').trim() || undefined;
+    const withEvent = (t) => (eventId ? { ...t, eventId } : t);
     if (e?.group_openid)
-        return { scope: 'group', targetId: e.group_openid };
+        return withEvent({ scope: 'group', targetId: e.group_openid });
     if (e?.user_openid)
-        return { scope: 'c2c', targetId: e.user_openid };
+        return withEvent({ scope: 'c2c', targetId: e.user_openid });
     // 兜底: 群聊 member_openid 只能推群, 但没有 group_openid 无法构造 → 空 target(上层会忽略)
-    return { scope: (e?.chat_type === 1 || e?.scene === 'group') ? 'group' : 'c2c', targetId: e?.group_member_openid ?? '' };
+    return withEvent({
+        scope: (e?.chat_type === 1 || e?.scene === 'group') ? 'group' : 'c2c',
+        targetId: e?.group_member_openid ?? '',
+    });
 }
 export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
     const manager = new SessionManager(ctx, agents, config, logger);
@@ -740,6 +747,9 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                 scope: target.scope,
                 targetId: target.targetId,
                 msgId: target.msgId,
+                // ★ 2026-12-08（SDK 1.1.0）：交互事件的 replyTarget 带 eventId —— 这里逐字段挑的话会丢，
+                //   丢了就退回主动消息（占额度）。虽然按钮回执不走流式，但一并带上更稳。
+                ...(target.eventId ? { eventId: target.eventId } : {}),
             },
         }),
         sendMedia: async (target, kind, source) => {

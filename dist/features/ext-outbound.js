@@ -1049,19 +1049,31 @@ async function embedScores(query, passages) {
         const e = createLocalEmbedder({ ...(buckets.get(fallbackKey)?.cfg.logger ? { logger: buckets.get(fallbackKey).cfg.logger } : {}) });
         if (!e.available())
             return null;
-        const keys = passages.map((s) => String(s ?? ''));
+        // ★ Batch 2.8①：缓存键前置嵌入模式（同 local-signals），否则 model ↔ lexical 切换后复用错向量
+        //   ⚠️ 前缀只进 Map 键，**送进模型的必须是原文**。混进文本会污染向量：
+        //      lexical 是字符 n-gram，"model|" 会被当内容算进哈希，而 query 侧没有它
+        //      ⇒ 两边空间错开、余弦整体被拉平，表现为"分数总在 0.3 附近、怎么调阈值都不准"。
+        const mode = e.currentMode();
+        const raw = passages.map((s) => String(s ?? ''));
+        const keyOf = (s) => mode + '|' + s;
+        const keys = raw.map(keyOf);
         // 只对**没缓存过**的文本编码 —— 全库扫的关键：稳态下每回合只编码 query 自己
-        const miss = [...new Set(keys.filter((k) => k && !passageVecCache.has(k)))];
-        if (miss.length) {
-            const vecs = await e.embedPassages(miss);
+        // 空 passage 直接跳过（原来靠 `k && ` 过滤空串，加前缀后 "model|" 恒真，得显式判 s）
+        const rawByKey = new Map();
+        for (const s of raw)
+            if (s)
+                rawByKey.set(keyOf(s), s);
+        const missKeys = [...rawByKey.keys()].filter((k) => !passageVecCache.has(k));
+        if (missKeys.length) {
+            const vecs = await e.embedPassages(missKeys.map((k) => rawByKey.get(k)));
             if (!vecs)
                 return null;
-            if (passageVecCache.size + miss.length > PASSAGE_CACHE_MAX)
+            if (passageVecCache.size + missKeys.length > PASSAGE_CACHE_MAX)
                 passageVecCache.clear();
-            for (let i = 0; i < miss.length; i++) {
+            for (let i = 0; i < missKeys.length; i++) {
                 const v = vecs[i];
                 if (v)
-                    passageVecCache.set(miss[i], v);
+                    passageVecCache.set(missKeys[i], v);
             }
         }
         const q = await e.embedQuery(query);
