@@ -11,7 +11,8 @@ import { defineTool } from '@deepseek-ai/dsh-tools';
 import { rootOf } from './shared/root-ctx.js';
 import { uploadMarkdownImage, listMarkdownImages, deleteMarkdownImage } from './features/md-media.js';
 import { setMaterialTargetFactory } from './features/md-media-rewrite.js';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { join, dirname, resolve } from 'node:path';
 import { dshHomePath } from './shared/utils.js';
 import { isContradictoryReplyFalse } from './shared/reply-gate-reason.js';
@@ -471,13 +472,24 @@ function ctxPendingPath(dataRoot, sessionKey) {
     const safe = String(sessionKey).replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 60);
     return join(dataRoot, '.qqbot', 'pending-compact', safe + '.json');
 }
-/** 写登记（工具侧用；session-manager 在压缩完成后也要改写它 → phase='inject'） */
-export function writeContextPending(dataRoot, sessionKey, o) {
+/** 写登记（工具侧用；原子写入并返回成功与否，失败必须留痕，不能静默返回 ok:true） */
+function writeContextPending(dataRoot, sessionKey, o) {
+    const dst = ctxPendingPath(dataRoot, sessionKey);
+    const tmp = `${dst}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
     try {
-        mkdirSync(dirname(ctxPendingPath(dataRoot, sessionKey)), { recursive: true });
-        writeFileSync(ctxPendingPath(dataRoot, sessionKey), JSON.stringify(o), 'utf8');
+        mkdirSync(dirname(dst), { recursive: true });
+        writeFileSync(tmp, JSON.stringify(o), 'utf8');
+        renameSync(tmp, dst);
+        return true;
     }
-    catch { /* ignore */ }
+    catch (e) {
+        try {
+            rmSync(tmp, { force: true });
+        }
+        catch { /* ignore */ }
+        sumDiag('write-pending', sessionKey, e);
+        return false;
+    }
 }
 /** 读登记（session-manager 的 pre-step 用） */
 export function readContextPending(dataRoot, sessionKey, expectSessionId) {
@@ -502,29 +514,29 @@ export function readContextPending(dataRoot, sessionKey, expectSessionId) {
         return undefined;
     }
 }
-export function clearContextPending(dataRoot, sessionKey) {
+export function clearContextPending(dataRoot, sessionKey, expectSessionId) {
     try {
+        if (expectSessionId) {
+            const existing = readContextPending(dataRoot, sessionKey, expectSessionId);
+            if (!existing && existsSync(ctxPendingPath(dataRoot, sessionKey)))
+                return;
+        }
         rmSync(ctxPendingPath(dataRoot, sessionKey), { force: true });
     }
     catch { /* ignore */ }
 }
 /**
- * ★★ 2026-12-08（重构 · 极简版）：摘要就用**两个文件 + 一次改名**，不搞队列 / 水位 / 多态。
+ * ★★ 2026-12-08（极简两文件 + 独立 ID + 会话绑定）：
+ *   · `<key>.summary.txt`        压缩前的总结 JSON `{ id, sessionId, text, at }`（context_compact 写）
+ *   · `<key>.summary.ready.txt`  压缩成功后的待交付摘要（由 `.txt` 提升而来；若同会话已有未交付
+ *                                ready 则合并两份正文再原子替换，避免同回合二次压缩把 S1 覆盖丢）
  *
- *   需求本来就一句话：AI 写一段总结 → 压缩执行完 → 下一个回合开头念一遍。
- *   所以：
- *     · `<key>.summary.txt`        压缩前的总结（context_compact 写，覆盖式）
- *     · `<key>.summary.ready.txt`  压缩**已完成**的凭证（由 `.txt` 改名而来 —— 原子的一个 syscall）
- *
- *   每回合入口只做三件事：
- *     ① 有 `.ready.txt` → 读出来注入（正文里带一个「按内容算出的稳定标记」）；
- *     ② 上一回合注入过、surface 里能找到那个标记 → 删文件（确认交付）；
- *     ③ 找不到 → 说明那回合被取消了，原地再注一次。
- *
- *   为什么不排队：只有**最新一份**总结有意义（它描述的是"即将被压掉的历史"）。真怕丢旧的，
- *     写新摘要时把还没交付的那份正文并进来就行 —— 一行 if，比队列简单一万倍。
- *   为什么不搞水位 / phase：`rename` 成功本身就是"压缩已完成"的凭证；
- *     失败就**不清 pending**，下回合原样再试，不需要第二个状态文件。
+ *   时序：
+ *     ① 压缩执行成功（done === true）→ 立刻清 pending、校验 sessionId 后提升为 `.ready.txt` 并
+ *        在**本回合**注入 `dec.messages`（避免压缩后出现一回合失忆盲区）；
+ *     ② 下一回合开头（在全部裁剪之前）：检查 `surface` 中是否已有 `[ctxsum:<id>]`：
+ *        - 已落库 → 删 `.ready.txt`；
+ *        - 未落库（上一回合被取消）→ 原地再注一次。
  */
 function ctxSummaryDir(dataRoot) {
     return join(dataRoot, '.qqbot', 'pending-compact');
@@ -538,11 +550,7 @@ function summaryTextPath(dataRoot, sessionKey) {
 function summaryReadyPath(dataRoot, sessionKey) {
     return join(ctxSummaryDir(dataRoot), safeKeyOf(sessionKey) + '.summary.ready.txt');
 }
-/**
- * 内容指纹：用来在 surface 里认「这条摘要注入过没有」。
- * 同一段文本永远算出同一个值 ⇒ 不需要额外存 id，也不需要担心正文后来被改写
- * （图片路径改写发生在 surface 里，标记只算一次、存在正文里）。
- */
+/** 兜底指纹（仅兼容旧格式无 id 字段的摘要文件） */
 export function summaryFingerprint(text) {
     let h = 5381;
     for (let i = 0; i < text.length; i++)
@@ -561,6 +569,37 @@ function sumDiag(op, sessionKey, err) {
 function isNoent(e) {
     return !!e && typeof e === 'object' && e.code === 'ENOENT';
 }
+/** 原子写入文件（唯一临时名，防并发踩踏并在失败时清理 .tmp；Windows 遇占锁回落 copy+rm） */
+function atomicWriteFile(dst, body) {
+    const tmp = `${dst}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+    try {
+        mkdirSync(dirname(dst), { recursive: true });
+        writeFileSync(tmp, body, 'utf8');
+        try {
+            renameSync(tmp, dst);
+        }
+        catch (e) {
+            const code = e?.code;
+            if (code === 'EPERM' || code === 'EBUSY' || code === 'EEXIST') {
+                copyFileSync(tmp, dst);
+                try {
+                    rmSync(tmp, { force: true });
+                }
+                catch { /* ignore */ }
+            }
+            else {
+                throw e;
+            }
+        }
+    }
+    catch (e) {
+        try {
+            rmSync(tmp, { force: true });
+        }
+        catch { /* ignore */ }
+        throw e;
+    }
+}
 /**
  * 归一化 `keep`。
  * ★ 2026-12-08（M1 修）：原来只判 `Number.isFinite(Number(raw))` —— 而 `Number(null)` /
@@ -578,25 +617,19 @@ export function normalizeKeep(raw, dflt = 3) {
     return Math.max(0, Math.trunc(n));
 }
 /**
- * 写入摘要（**覆盖式**，跟 `note_to_self` 一个路子：AI 只会写最新的一份，旧的没意义）。
- * ★ 2026-12-08（C4 修）：内容存 JSON 并带 `sessionId` —— 文件只按 sessionKey 命名，
- *   而 `/new` 之后旧历史会话仍映射到同一个 sessionKey：不绑会话 id 的话，
- *   ① 新会话会吃掉旧会话留下的摘要；② 打开旧历史会话发两句，会把它当成"自己的"确认后删盘，
- *   当前会话的摘要就永久丢了。
+ * 写入摘要（每次生成独立随机 id，存 JSON 并绑 `sessionId`）。
  * @returns 写成功与否；调用方必须看返回值：写失败就别登记压缩。
  */
 export function writeContextSummary(dataRoot, sessionKey, text, sessionId) {
     try {
-        mkdirSync(ctxSummaryDir(dataRoot), { recursive: true });
+        const clean = String(text ?? '');
         const body = JSON.stringify({
-            id: summaryFingerprint(String(text ?? '')),
+            id: randomUUID().slice(0, 8),
             sessionId: String(sessionId ?? '').trim(),
-            text: String(text ?? ''),
+            text: clean,
             at: Date.now(),
         });
-        const tmp = summaryTextPath(dataRoot, sessionKey) + '.tmp';
-        writeFileSync(tmp, body, 'utf8');
-        renameSync(tmp, summaryTextPath(dataRoot, sessionKey)); // 原子替换，不留半截文件
+        atomicWriteFile(summaryTextPath(dataRoot, sessionKey), body);
         return true;
     }
     catch (e) {
@@ -625,7 +658,8 @@ function readSummaryFile(p, sessionKey, expectSessionId) {
         // ★ C4：会话 id 对不上 → 当"不属于我"（调用方**不许**因此删文件）
         if (want && got && got !== want)
             return null;
-        return { text, at: Number(o?.at) || 0 };
+        const id = String(o?.id ?? '').trim() || summaryFingerprint(text);
+        return { id, sessionId: got, text, at: Number(o?.at) || 0 };
     }
     catch (e) {
         sumDiag('read-json', sessionKey, e);
@@ -633,15 +667,54 @@ function readSummaryFile(p, sessionKey, expectSessionId) {
     }
 }
 /**
- * 压缩**成功**后调用：把 `.summary.txt` 改名为 `.summary.ready.txt`（原子的一个 syscall）。
- * @returns true = 提升成功；false = 没有摘要，或改名失败（调用方据此决定要不要保留 pending）
+ * 压缩**成功**后调用：校验 sessionId 后把 `.summary.txt` 提升为 `.summary.ready.txt`。
+ * ★ M3：若同会话已有一份尚未确认落库的 `.ready.txt`，将两份正文合并后以新 id 原子替换，
+ *   防止 Turn N+2 刚注入 S1 又提升 S2 时若本回合取消导致 S1 永久丢失。
+ * @returns true = 提升成功；false = 无本会话摘要或提升失败
  */
-export function promoteContextSummary(dataRoot, sessionKey) {
+export function promoteContextSummary(dataRoot, sessionKey, expectSessionId) {
     const src = summaryTextPath(dataRoot, sessionKey);
+    const dst = summaryReadyPath(dataRoot, sessionKey);
     try {
-        if (!existsSync(src))
+        const incoming = readSummaryFile(src, sessionKey, expectSessionId);
+        if (!incoming)
             return false;
-        renameSync(src, summaryReadyPath(dataRoot, sessionKey));
+        const existing = readSummaryFile(dst, sessionKey, expectSessionId);
+        if (existing) {
+            const mergedText = (existing.text + '\n\n---\n\n' + incoming.text).slice(-16000);
+            const body = JSON.stringify({
+                id: randomUUID().slice(0, 8),
+                sessionId: incoming.sessionId || existing.sessionId || String(expectSessionId ?? '').trim(),
+                text: mergedText,
+                at: Date.now(),
+            });
+            atomicWriteFile(dst, body);
+            try {
+                rmSync(src, { force: true });
+            }
+            catch (e) {
+                sumDiag('promote-rm', sessionKey, e);
+            }
+            return true;
+        }
+        try {
+            renameSync(src, dst);
+        }
+        catch (e) {
+            const code = e?.code;
+            if (code === 'EPERM' || code === 'EBUSY' || code === 'EEXIST') {
+                copyFileSync(src, dst);
+                try {
+                    rmSync(src, { force: true });
+                }
+                catch (e2) {
+                    sumDiag('promote-rm', sessionKey, e2);
+                }
+            }
+            else {
+                throw e;
+            }
+        }
         return true;
     }
     catch (e) {
@@ -652,9 +725,9 @@ export function promoteContextSummary(dataRoot, sessionKey) {
 /** 读待注入摘要（只读，**绝不删**）。没有 / 属于别的会话 → undefined；调用方据返回值决定要不要动。 */
 export function readReadySummary(dataRoot, sessionKey, expectSessionId) {
     const got = readSummaryFile(summaryReadyPath(dataRoot, sessionKey), sessionKey, expectSessionId);
-    return got || undefined;
+    return got ? { id: got.id, text: got.text, at: got.at } : undefined;
 }
-/** 这条路（压缩前）的摘要是否存在（用来决定压缩成功后能不能清 pending） */
+/** 这条路（压缩前）的摘要是否存在 */
 export function hasUnpromotedSummary(dataRoot, sessionKey) {
     try {
         return existsSync(summaryTextPath(dataRoot, sessionKey));
@@ -664,22 +737,40 @@ export function hasUnpromotedSummary(dataRoot, sessionKey) {
     }
 }
 /** 交付完成（surface 里确认到了、且属于本会话）→ 删掉 */
-export function dropReadySummary(dataRoot, sessionKey) {
+export function dropReadySummary(dataRoot, sessionKey, expectSessionId) {
     try {
-        rmSync(summaryReadyPath(dataRoot, sessionKey), { force: true });
+        const p = summaryReadyPath(dataRoot, sessionKey);
+        if (expectSessionId) {
+            const got = readSummaryFile(p, sessionKey, expectSessionId);
+            if (got === null)
+                return; // 属于别的会话，绝不误删
+        }
+        rmSync(p, { force: true });
     }
     catch (e) {
         sumDiag('drop', sessionKey, e);
     }
 }
-/** 清掉"写了但压缩没成功"的摘要（配置改了 / 用户点了 drop，旧的那份已经作废） */
-export function clearUnpromotedSummary(dataRoot, sessionKey) {
+/** 清掉"写了但压缩没成功"的摘要（配置改了 / 用户点了 drop / 未带 summary 时清掉作废旧摘要） */
+export function clearUnpromotedSummary(dataRoot, sessionKey, expectSessionId) {
     try {
-        rmSync(summaryTextPath(dataRoot, sessionKey), { force: true });
+        const p = summaryTextPath(dataRoot, sessionKey);
+        if (expectSessionId) {
+            const got = readSummaryFile(p, sessionKey, expectSessionId);
+            if (got === null)
+                return;
+        }
+        rmSync(p, { force: true });
     }
     catch (e) {
         sumDiag('clear-unpromoted', sessionKey, e);
     }
+}
+/** 会话换代（/new 不继承）或移除时，清理属于旧会话的压缩登记与摘要残留 */
+export function clearSessionCompactArtifacts(dataRoot, sessionKey, expectSessionId) {
+    clearContextPending(dataRoot, sessionKey, expectSessionId);
+    clearUnpromotedSummary(dataRoot, sessionKey, expectSessionId);
+    dropReadySummary(dataRoot, sessionKey, expectSessionId);
 }
 export function setChannelBridge(b) {
     if (!b)
@@ -4179,11 +4270,9 @@ var contextCompactTool = defineTool({
         //   因为备忘每条都常驻注入、写长了会把每轮上下文撑大；摘要是一次性的。
         //   上限 8000 字（比 note 的 500 大得多，主人要求"允许写得很详细"）。
         const summary = String(a.summary ?? '').trim().slice(0, 8000);
-        // ★★ 2026-12-08（CodeRabbit 第五轮 · 重构）：摘要**一条一个文件**、只追加不覆盖 ——
-        //   原来"一个 summary.json"在第 N+1 回合刚压完 S1、同一回合又登记 S2 时会把 S1 覆盖掉，
-        //   S1 永远交付不了，而它描述的历史已经退出 surface。现在 S2 写自己那份，S1 的还在。
+        const sid = execSessionId(exec) || undefined;
         if (summary) {
-            const okSum = writeContextSummary(r.dataRoot, r.sessionKey, summary, execSessionId(exec) || undefined);
+            const okSum = writeContextSummary(r.dataRoot, r.sessionKey, summary, sid);
             if (!okSum) {
                 return {
                     ok: false,
@@ -4195,16 +4284,23 @@ var contextCompactTool = defineTool({
         else {
             // ★ 2026-12-08（M5 修）：这次没带 summary ⇒ 把上一次**还没被提升**的旧摘要清掉，
             //   否则它会跟着下一次压缩一起被提上来，把作废的旧话题总结塞进新上下文里。
-            clearUnpromotedSummary(r.dataRoot, r.sessionKey);
+            clearUnpromotedSummary(r.dataRoot, r.sessionKey, sid);
         }
-        // ★ Batch 2.8②：原来写 `Number(a.keep) || 3` —— 合法值 0（= 全清）是 falsy，会被错变成 3。
-        // ★ 2026-12-08（M1 修）：`Number(null)`/`Number('')`/`Number(false)` 都是 0 ⇒ 用 normalizeKeep。
-        writeContextPending(r.dataRoot, r.sessionKey, { mode: 'compact', keep: normalizeKeep(a.keep, 3), at: Date.now(), sessionId: execSessionId(exec) || undefined });
+        // ★ Batch 2.8② / M1 / M5：normalizeKeep 防止 null/''/false 变 0；校验 pending 写入成功，失败则回滚未提升摘要且不写 note。
+        const okPend = writeContextPending(r.dataRoot, r.sessionKey, { mode: 'compact', keep: normalizeKeep(a.keep, 3), at: Date.now(), sessionId: sid });
+        if (!okPend) {
+            if (summary)
+                clearUnpromotedSummary(r.dataRoot, r.sessionKey, sid);
+            return {
+                ok: false,
+                msg: '压缩登记写入失败（磁盘/权限问题），本次未登记压缩，请重试。',
+            };
+        }
         if (noteText)
             appendContextMemo(r.dataRoot, r.sessionKey, noteText);
         return { ok: true, msg: '已登记压缩：下一个回合开始时执行'
                 + (noteText ? '（要点已存进你的备忘）' : '（本次没写要点；若压缩后有需要记住的，请带上 note）')
-                + (summary ? '；详细摘要 ' + summary.length + ' 字，压缩完成后的下一个回合开头注入一次' : '') };
+                + (summary ? '；详细摘要 ' + summary.length + ' 字，压缩完成时立刻注入一次' : '') };
     },
 });
 var contextDropTool = defineTool({
@@ -4228,9 +4324,15 @@ var contextDropTool = defineTool({
         if (!r)
             return { ok: false, msg: '未找到当前会话' };
         const a = (args ?? {});
+        const sid = execSessionId(exec) || undefined;
+        // ★ M5：彻底丢弃话题时清掉未提升的旧摘要，防止后续误提旧话题摘要
+        clearUnpromotedSummary(r.dataRoot, r.sessionKey, sid);
+        const okPend = writeContextPending(r.dataRoot, r.sessionKey, { mode: 'drop', keep: 0, at: Date.now(), sessionId: sid });
+        if (!okPend) {
+            return { ok: false, msg: '丢弃登记写入失败（磁盘/权限问题），请重试。' };
+        }
         if (a.note)
             appendContextMemo(r.dataRoot, r.sessionKey, String(a.note));
-        writeContextPending(r.dataRoot, r.sessionKey, { mode: 'drop', keep: 0, at: Date.now(), sessionId: execSessionId(exec) || undefined });
         return { ok: true, msg: '已登记丢弃：下一个回合开始时执行'
                 + (a.note ? '（要点已存进你的备忘）' : '（本次没写要点；丢弃后这些历史就找不回来了，建议带 note）') };
     },
@@ -5536,12 +5638,15 @@ const extRestrictDispose = new WeakMap();
 export function applyExtDisabledRestrict(agentCtx, dataRoot, extToolNames) {
     try {
         const ctxObj = agentCtx && typeof agentCtx === 'object' ? agentCtx : null;
-        // 只撤掉**这个 ctx** 上一次的剪枝（换开关后不叠加）
+        // 只撤掉**这个 ctx** 上一次的剪枝（换开关后不叠加；先删表再隔离执行 prev，防止旧 disposer 抛错阻断新 deny）
         if (ctxObj) {
             const prev = extRestrictDispose.get(ctxObj);
             if (prev) {
-                prev();
                 extRestrictDispose.delete(ctxObj);
+                try {
+                    prev();
+                }
+                catch { /* ignore */ }
             }
         }
         if (!agentCtx || !dataRoot || extToolNames.length === 0)
@@ -5565,7 +5670,7 @@ export function applyExtDisabledRestrict(agentCtx, dataRoot, extToolNames) {
             return;
         // extToolNames 里我们放的是 "toolName\u0000absPath"
         const deny = [];
-        const norm = (v) => String(v).split('\\').join('/');
+        const norm = (v) => String(v).split('\\').join('/').replace(/\/+$/, '');
         const root = norm(dataRoot);
         for (const entry of extToolNames) {
             const [name, abs] = entry.split('\u0000');

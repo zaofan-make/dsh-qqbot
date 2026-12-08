@@ -966,10 +966,10 @@ export async function sendViaOutboundChannel(payload, opts = {}, sendOpts = {}) 
         return false;
     // ── 先被动：用 target 自带 msgId ──
     const passive = target;
-    // ── 后主动：摘掉 msgId（不等它失败；与 session-watch 的"适配主动"同口径）──
+    // ── 后主动：摘掉 msgId / eventId（不等它失败；与 session-watch 的"适配主动"同口径）──
     const strip = () => {
         const t2 = { ...target };
-        for (const k of ['msgId', 'msg_id', 'messageId', 'referenceMessageId'])
+        for (const k of ['msgId', 'msg_id', 'messageId', 'referenceMessageId', 'eventId', 'event_id'])
             delete t2[k];
         return t2;
     };
@@ -1064,6 +1064,8 @@ async function embedScores(query, passages) {
         //      lexical 是字符 n-gram，"model|" 会被当内容算进哈希，而 query 侧没有它
         //      ⇒ 两边空间错开、余弦整体被拉平，表现为"分数总在 0.3 附近、怎么调阈值都不准"。
         const mode = e.currentMode();
+        if (mode === 'pending')
+            return null;
         const raw = passages.map((s) => String(s ?? ''));
         const keyOf = (s) => mode + '|' + s;
         const keys = raw.map(keyOf);
@@ -1076,7 +1078,7 @@ async function embedScores(query, passages) {
         const missKeys = [...rawByKey.keys()].filter((k) => !passageVecCache.has(k));
         if (missKeys.length) {
             const vecs = await e.embedPassages(missKeys.map((k) => rawByKey.get(k)));
-            if (!vecs)
+            if (!vecs || e.currentMode() !== mode)
                 return null;
             if (passageVecCache.size + missKeys.length > PASSAGE_CACHE_MAX)
                 passageVecCache.clear();
@@ -1086,6 +1088,8 @@ async function embedScores(query, passages) {
                     passageVecCache.set(missKeys[i], v);
             }
         }
+        if (e.currentMode() !== mode)
+            return null;
         const dot = (a, b) => {
             let s = 0;
             const n = Math.min(a.length, b.length);

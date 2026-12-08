@@ -11,21 +11,14 @@ export declare const name = "qqbot-channel-tools";
 export declare const inject: string[];
 /** 某实例的标识：优先**人设 id**（config.preset），没配才回落工作区目录名 */
 export declare function instanceTagOfManager(m: unknown): string;
-/** 写登记（工具侧用；session-manager 在压缩完成后也要改写它 → phase='inject'） */
-export declare function writeContextPending(dataRoot: string, sessionKey: string, o: unknown): void;
 /** 读登记（session-manager 的 pre-step 用） */
 export declare function readContextPending(dataRoot: string, sessionKey: string, expectSessionId?: string): {
     mode?: string;
     keep?: number;
     sessionId?: string;
-    summary?: string;
 } | undefined;
-export declare function clearContextPending(dataRoot: string, sessionKey: string): void;
-/**
- * 内容指纹：用来在 surface 里认「这条摘要注入过没有」。
- * 同一段文本永远算出同一个值 ⇒ 不需要额外存 id，也不需要担心正文后来被改写
- * （图片路径改写发生在 surface 里，标记只算一次、存在正文里）。
- */
+export declare function clearContextPending(dataRoot: string, sessionKey: string, expectSessionId?: string): void;
+/** 兜底指纹（仅兼容旧格式无 id 字段的摘要文件） */
 export declare function summaryFingerprint(text: string): string;
 /**
  * 归一化 `keep`。
@@ -34,31 +27,38 @@ export declare function summaryFingerprint(text: string): string;
  *   会被当成 **0 = 把历史全清**。这里显式判：只有真的数字（或非空数字字符串）才采信。
  */
 export declare function normalizeKeep(raw: unknown, dflt?: number): number;
+export interface ContextSummaryRecord {
+    id: string;
+    sessionId: string;
+    text: string;
+    at: number;
+}
 /**
- * 写入摘要（**覆盖式**，跟 `note_to_self` 一个路子：AI 只会写最新的一份，旧的没意义）。
- * ★ 2026-12-08（C4 修）：内容存 JSON 并带 `sessionId` —— 文件只按 sessionKey 命名，
- *   而 `/new` 之后旧历史会话仍映射到同一个 sessionKey：不绑会话 id 的话，
- *   ① 新会话会吃掉旧会话留下的摘要；② 打开旧历史会话发两句，会把它当成"自己的"确认后删盘，
- *   当前会话的摘要就永久丢了。
+ * 写入摘要（每次生成独立随机 id，存 JSON 并绑 `sessionId`）。
  * @returns 写成功与否；调用方必须看返回值：写失败就别登记压缩。
  */
 export declare function writeContextSummary(dataRoot: string, sessionKey: string, text: string, sessionId?: string): boolean;
 /**
- * 压缩**成功**后调用：把 `.summary.txt` 改名为 `.summary.ready.txt`（原子的一个 syscall）。
- * @returns true = 提升成功；false = 没有摘要，或改名失败（调用方据此决定要不要保留 pending）
+ * 压缩**成功**后调用：校验 sessionId 后把 `.summary.txt` 提升为 `.summary.ready.txt`。
+ * ★ M3：若同会话已有一份尚未确认落库的 `.ready.txt`，将两份正文合并后以新 id 原子替换，
+ *   防止 Turn N+2 刚注入 S1 又提升 S2 时若本回合取消导致 S1 永久丢失。
+ * @returns true = 提升成功；false = 无本会话摘要或提升失败
  */
-export declare function promoteContextSummary(dataRoot: string, sessionKey: string): boolean;
+export declare function promoteContextSummary(dataRoot: string, sessionKey: string, expectSessionId?: string): boolean;
 /** 读待注入摘要（只读，**绝不删**）。没有 / 属于别的会话 → undefined；调用方据返回值决定要不要动。 */
 export declare function readReadySummary(dataRoot: string, sessionKey: string, expectSessionId?: string): {
+    id: string;
     text: string;
     at: number;
 } | undefined;
-/** 这条路（压缩前）的摘要是否存在（用来决定压缩成功后能不能清 pending） */
+/** 这条路（压缩前）的摘要是否存在 */
 export declare function hasUnpromotedSummary(dataRoot: string, sessionKey: string): boolean;
 /** 交付完成（surface 里确认到了、且属于本会话）→ 删掉 */
-export declare function dropReadySummary(dataRoot: string, sessionKey: string): void;
-/** 清掉"写了但压缩没成功"的摘要（配置改了 / 用户点了 drop，旧的那份已经作废） */
-export declare function clearUnpromotedSummary(dataRoot: string, sessionKey: string): void;
+export declare function dropReadySummary(dataRoot: string, sessionKey: string, expectSessionId?: string): void;
+/** 清掉"写了但压缩没成功"的摘要（配置改了 / 用户点了 drop / 未带 summary 时清掉作废旧摘要） */
+export declare function clearUnpromotedSummary(dataRoot: string, sessionKey: string, expectSessionId?: string): void;
+/** 会话换代（/new 不继承）或移除时，清理属于旧会话的压缩登记与摘要残留 */
+export declare function clearSessionCompactArtifacts(dataRoot: string, sessionKey: string, expectSessionId?: string): void;
 export declare function setChannelBridge(b: QQChannel | undefined): void;
 /** 装载本插件时把 qqChannel 一并注入(由 dsh-qqbot setup 提供) */
 /**

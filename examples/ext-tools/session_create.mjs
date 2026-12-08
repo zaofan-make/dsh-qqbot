@@ -75,17 +75,12 @@ agent_preset: { type: 'string', description: '人设（agent 预设）：收**�
     if (!root?.get) return { ok: false, msg: '拿不到宿主 ctx（需要 expose:\'all\'）' };
 
     const me = String(env?.exec?.agent?.id ?? env?.exec?.sessionId ?? '').trim();
+    // ★ C5：必须在顶层作用域声明，供 list_models 与 create 两条分支共同使用（51ab5a7 错放进 if 块会导致 create 分支 ReferenceError）
+    const svc = (k) => { try { return root.get(k); } catch { return undefined; } };
 
     // ── 2026-12-07：action='list_models' —— 先查再建 ──
-    // 目的：AI 想指定模型时不必猜名字。这里直接把宿主当前**真正可用**的服务商/模型/强度档位列出来，
-    //      和 /model 命令同源（manager.listAvailableModels），所以看到什么就能用什么。
     if (String(args?.action ?? 'create').trim().toLowerCase() === 'list_models') {
-      // 数据源：宿主的 `llm` 服务（和 qqbot 的 /model 命令同源，见 model-resolver.listModels
-      // 里的 `getService('llm')`：llm.listProviders() → llm.listModels(provider)）。
-  // ★ 2026-12-08（C5 修）：提到**首次使用之前** —— 下面那一行就要调 svc()，
-  //   而它原来声明在 L125（又不在同一个函数作用域的引入区）⇒ 路径一进就 TDZ `ReferenceError: Cannot access svc before initialization`。
-    const svc = (k) => { try { return root.get(k); } catch { return undefined; } };
-      const llm = (typeof root?.get === 'function' ? root.get('llm') : null) ?? svc('llm');
+      const llm = svc('llm');
       try {
         if (!llm || typeof llm.listProviders !== 'function') {
           const keys = (o) => (o && typeof o === 'object' ? Object.keys(o).join(',') : String(o));
@@ -208,7 +203,8 @@ agent_preset: { type: 'string', description: '人设（agent 预设）：收**�
       out.push('① sessionController.create 抛错: ' + String(e?.message ?? e));
       return { ok: false, msg: out.join('\n') };
     }
-    // ── 建完立刻设模型（正解：agent.model.select，与 /model 命令同一条路）──
+    if (!sid) return { ok: false, msg: out.join('\n') + '\n（没拿到会话 id，中止）' };
+    // ── 建完立刻设模型（正解：agent.model.select，与 /model 命令同一条路；支持唯一子串匹配且换 provider 不混拼旧 model）──
     if (wantProvider || wantModel || wantEffort) {
       try {
         let agent = null;
@@ -216,16 +212,64 @@ agent_preset: { type: 'string', description: '人设（agent 预设）：收**�
         const m = agent?.model;
         if (m && typeof m.current === 'function' && typeof m.select === 'function') {
           const cur = (m.current() ?? {});
+          let targetProvider = wantProvider || String(cur.provider ?? '');
+          let targetModel = wantModel || '';
+          const llm = svc('llm');
+          // ★ M17：按 llm.listProviders() / listModels() 做精确/唯一子串解析，且仅换 provider 时取该服务商默认首个模型（不把新 provider 与旧 cur.model 硬拼）
+          if (llm && typeof llm.listProviders === 'function' && typeof llm.listModels === 'function') {
+            try {
+              const provs = (await llm.listProviders()) ?? [];
+              const pids = provs.map((p) => (typeof p === 'string' ? p : String(p?.id ?? ''))).filter(Boolean);
+              if (wantProvider) {
+                const wl = wantProvider.toLowerCase();
+                const exactP = pids.find((p) => p.toLowerCase() === wl);
+                if (exactP) targetProvider = exactP;
+                else {
+                  const subP = pids.filter((p) => p.toLowerCase().includes(wl));
+                  if (subP.length === 1) targetProvider = subP[0];
+                }
+              }
+              const searchProviders = targetProvider ? [targetProvider] : pids;
+              const candidates = [];
+              for (const pid of searchProviders) {
+                let list = [];
+                try { list = [...(await llm.listModels(pid))]; } catch { list = []; }
+                for (const it of list) {
+                  const mid = String(it?.id ?? it?.name ?? '').trim();
+                  if (mid) candidates.push({ provider: pid, id: mid, name: String(it?.name ?? '') });
+                }
+              }
+              if (wantModel) {
+                const ml = wantModel.toLowerCase();
+                const exactM = candidates.find((c) => c.id.toLowerCase() === ml || c.name.toLowerCase() === ml);
+                if (exactM) {
+                  targetProvider = exactM.provider;
+                  targetModel = exactM.id;
+                } else {
+                  const subM = candidates.filter((c) => c.id.toLowerCase().includes(ml) || c.name.toLowerCase().includes(ml));
+                  if (subM.length === 1) {
+                    targetProvider = subM[0].provider;
+                    targetModel = subM[0].id;
+                  }
+                }
+              } else if (wantProvider && targetProvider !== String(cur.provider ?? '')) {
+                // 只换 provider 未传 model：取该服务商的第一个可用模型，不沿用旧 provider 的 cur.model
+                const first = candidates.find((c) => c.provider === targetProvider);
+                if (first) targetModel = first.id;
+              }
+            } catch { /* 查表失败时保留原值兜底 */ }
+          }
+          if (!targetModel && (!wantProvider || targetProvider === String(cur.provider ?? ''))) {
+            targetModel = String(cur.model ?? '');
+          }
+          const switchedModel = targetProvider !== String(cur.provider ?? '') || targetModel !== String(cur.model ?? '');
           const next = {
             ...cur,
-            provider: wantProvider || String(cur.provider ?? ''),
-            model: wantModel || String(cur.model ?? ''),
+            provider: targetProvider,
+            model: targetModel,
           };
-          const eff = wantEffort || String(cur.reasoningEffort ?? '');
-          if (eff) next.reasoningEffort = eff;
-          // ⚠️ 绝不能写成 `m.current = {...}`（current 是**方法**；2026-11-03 出过"本轮运行失败"事故）
-          // ★ 2026-12-08 审查补 await：select 若返回 Promise，不等它就往下走 ⇒ 回执写"✓"、
-          //   实际可能还没生效（甚至 reject 被吞）。await void 无害，等的就是它。
+          if (wantEffort) next.reasoningEffort = wantEffort;
+          else if (switchedModel) delete next.reasoningEffort;
           await m.select(next);
           out.push(`模型 → ${next.provider}/${next.model}${next.reasoningEffort ? '  强度=' + next.reasoningEffort : ''}（agent.model.select ✓）`);
         } else {
@@ -235,7 +279,6 @@ agent_preset: { type: 'string', description: '人设（agent 预设）：收**�
         out.push('⚠️ 设模型失败: ' + String(e?.message ?? e));
       }
     }
-    if (!sid) return { ok: false, msg: out.join('\n') + '\n（没拿到会话 id，中止）' };
 
     // ── ② 权限：完全权限（走 permissionPresets，不在 create 里）──
     try {
@@ -247,7 +290,7 @@ agent_preset: { type: 'string', description: '人设（agent 预设）：收**�
           try { const r = await sc.resolveAgent(sid); sess = r?.agent?.session ?? null; } catch { /* ignore */ }
         }
         if (sess) { await pp.set(sess, permPreset); out.push('② 权限预设 → ' + permPreset); }
-        else out.push(`② 权限预设跳过（没有 live session 对象；会话默认权限等它首次唤醒后由 preset=${preset} 生效）`);
+        else out.push(`② 权限预设跳过（没有 live session 对象；会话默认权限等它首次唤醒后由 preset=${permPreset} 生效）`);
       } else {
         out.push('② permissionPresets 服务不可用（跳过；create 时已带 agentPreset）');
       }

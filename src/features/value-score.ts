@@ -108,6 +108,8 @@ export function createValueScorer(opts: {
   let inited = false;
   /** 已加载样例文件的 mtime(0=文件不存在, 用内置默认) —— 变化时自动重载: 改样例无需重启/无需改代码 */
   let loadedMtime = -1;
+  /** ★ M6：已加载样例向量所属的嵌入模式 —— model ↔ lexical 切换时必须重算 vecs，防 512 维跨空间点积 */
+  let loadedMode: 'model' | 'lexical' | 'pending' = 'pending';
 
   function samplesMtime(): number {
     try { return statSync(valueSamplesPath(opts.dataRoot)).mtimeMs; } catch { return 0; }
@@ -115,7 +117,8 @@ export function createValueScorer(opts: {
 
   async function init(): Promise<boolean> {
     const mt = samplesMtime();
-    if (inited && mt === loadedMtime) return true;   // 样例未变 → 用缓存
+    const curMode = embedder.currentMode();
+    if (inited && mt === loadedMtime && loadedMode !== 'pending' && curMode === loadedMode) return true;
     if (initing) return initing;
     initing = (async (): Promise<boolean> => {
       try {
@@ -125,10 +128,13 @@ export function createValueScorer(opts: {
         sampleTexts = samples.map((s) => stripMentionForScore(s.m) || s.m);
         const v = await embedder.embedPassages(sampleTexts);
         if (!v || v.length !== samples.length) return false;
+        const afterMode = embedder.currentMode();
+        if (afterMode === 'pending') return false;
         vecs = v;
         inited = true;
         loadedMtime = mt;
-        opts.logger?.info(`[im-qqbot] 价值评分就绪: ${samples.length} 条样例`);
+        loadedMode = afterMode;
+        opts.logger?.info(`[im-qqbot] 价值评分就绪: ${samples.length} 条样例 (${afterMode})`);
         return true;
       } catch (e) {
         opts.logger?.warn(`[im-qqbot] 价值评分初始化失败: ${e instanceof Error ? e.message : String(e)}`);
@@ -156,6 +162,10 @@ export function createValueScorer(opts: {
       if (!(await init())) return undefined;
       const qv = await embedder.embedQuery(t);
       if (!qv) return undefined;
+      // ★ M6：若 embedQuery 期间发生了 reset/模式切换，重算一次样例向量并核验同空间后再点积
+      if (embedder.currentMode() !== loadedMode) {
+        if (!(await init()) || embedder.currentMode() !== loadedMode) return undefined;
+      }
       const scored: ScoreNeighbor[] = samples
         .map((s, i) => ({ m: sampleTexts[i] ?? s.m, y: s.y, s: dot(qv, vecs[i] ?? []) }))
         .sort((a, b) => b.s - a.s);

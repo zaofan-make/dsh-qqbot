@@ -31,23 +31,33 @@ function splitOptionRaw(raw) {
 
 // ── 昵称：官方接口 ───────────────────────────────────────────────────
 const nameCache = new Map();
+/** 按 voteId 加并发结算锁，防止两路并发点击/status 同时结算双发播报与唤醒（M17） */
+const settlingVotes = new Set();
+/** 结束按钮按 voteId+openid 节流（15 秒），避免成员连点刷屏群播报（Minor #8） */
+const endBtnLastAt = new Map();
 
 async function memberName(env, openid) {
   const id = String(openid || '');
   if (!id) return '';
   const hit = nameCache.get(id);
   if (hit && Date.now() - hit.at < NAME_TTL) return hit.name;
-  let nm = '';
+  // ★ Minor #8：若调用上下文已带发言人昵称，先用起来；且接口失败时不把空串负缓存 10 分钟
+  const ctxName = String(env?.user?.pureName || env?.user?.name || '').trim();
+  let nm = ctxName;
+  let fetched = false;
   try {
-    if (typeof env?.api === 'function') {
+    if (!nm && typeof env?.api === 'function') {
       const r = await env.api('/v2/users/' + encodeURIComponent(id) + '/info');
       if (r && r.ok && r.data) {
         nm = String(r.data.username || r.data.nickname || r.data.nick || '').trim();
+        fetched = true;
       }
     }
-  } catch { /* 接口挂了就退化 */ }
-  if (nameCache.size > 800) nameCache.clear();
-  nameCache.set(id, { name: nm, at: Date.now() });
+  } catch { /* 接口挂了就退化，不负缓存 */ }
+  if (nm || fetched) {
+    if (nameCache.size > 800) nameCache.clear();
+    nameCache.set(id, { name: nm, at: Date.now() });
+  }
   return nm;
 }
 
@@ -177,21 +187,26 @@ async function sendCard(env, v, extra) {
   return env.markdownCard(cardBody(v, extra), keyboardOf(v.id, v.options));
 }
 
-/** 结算（只由 action=end / 定时到点 触发） */
-async function finish(env, v, byWhom) {
-  const first = !v.closed;
+/** 结算（只由 action=end / 定时到点 触发；先落盘 closed/settledAt 再发群消息与唤醒，防并发双结算） */
+async function finish(env, all, v, byWhom) {
+  // ★ M17：不能判 `!v.closed` —— pick() 会给到期尚未结算的投票提前置 closed=true，导致 action=end 误报"此前已结束"
+  const first = !v.settledAt && !v.endedAt;
+  const now = Date.now();
   v.closed = true;
-  v.endedAt = Date.now();
-  v.settledAt = Date.now();     // ★ 防止「定时到点」被补结算多次
+  v.endedAt = now;
+  v.settledAt = now;     // ★ 防止「定时到点」被补结算多次
   if (byWhom) v.closedBy = String(byWhom);
+  // ★ M17：在 await 群播报/唤醒之前立刻同步落盘，杜绝并发点击读到旧盘双发结算
+  saveAll(env, all);
   const block = tallyBlock(v);
   try {
-    await env.markdown([
+    const mdLines = [
       '🗳 **投票结束：' + v.topic + '**（' + v.id + '）',
-      byWhom ? '由 ' + byWhom + ' 结算。' : '',
+      ...(byWhom ? ['由 ' + byWhom + ' 结算。'] : []),
       '',
       block,
-    ].filter(Boolean).join('\n'));
+    ];
+    await env.markdown(mdLines.join('\n'));
   } catch { /* 公示失败不影响结算 */ }
   let woke = false;
   try {
@@ -202,30 +217,22 @@ async function finish(env, v, byWhom) {
   return { first, block, woke };
 }
 
-/**
- * ★ 2026-12-08 修（B2）：`minutes` 定时到点原来**只把 closed 置 true、不发任何消息** ——
- *   群里看到的是"投票莫名其妙结束了"，既没结算也没通知 AI，而工具描述承诺的是
- *   "多少分钟后自动结束"。现在改成**惰性补结算**：任何人下次碰这张卡（点按钮 / 查 status）
- *   时发现已到点且没结算过，就当场补一次结算 + appendWake。
- *   ⚠️ 用 `settledAt` 去重：补过就不再补；`finish` 里也会写它（手动 end 过的不会被再补一次）。
- */
 async function settleIfDue(env, all, v) {
   if (!v || v.settledAt) return false;
-  // ★★ 2026-12-08（CodeRabbit Minor）：兼容**旧版本已经结算过**的投票。
-  //   旧版 finish() 只写 `closed` + `endedAt`，没有 `settledAt`。升级后这些老记录一到期，
-  //   只看 settledAt 就会**再结算一次**：群里重复公示、AI 被重复唤醒，结算人还被改成「定时到点」。
-  //   ⇒ 有 `endedAt` 就说明"结局已经发生过"（旧 finish 只在这里写它），补记 settledAt 后直接跳过。
-  //   ⚠️ **不能只看 closed** —— pick 会给"尚未结算的到期投票"也置 closed（见 pick 里那行）。
   if (v.endedAt) {
     v.settledAt = Number(v.endedAt) || Date.now();
     saveAll(env, all);
     return false;
   }
   if (!(v.endsAt && Date.now() >= v.endsAt)) return false;
-  if (!v.closed) v.closed = true;
-  await finish(env, v, '定时到点');
-  saveAll(env, all);
-  return true;
+  if (settlingVotes.has(v.id)) return false;
+  settlingVotes.add(v.id);
+  try {
+    await finish(env, all, v, '定时到点');
+    return true;
+  } finally {
+    settlingVotes.delete(v.id);
+  }
 }
 
 export default {
@@ -285,6 +292,7 @@ export default {
     if (action === 'add') {
       const v = pick(all, args?.voteId);
       if (!v) return { ok: false, msg: '没找到投票 ' + args?.voteId };
+      await settleIfDue(env, all, v);
       if (v.closed) return { ok: false, msg: '投票 ' + v.id + ' 已经结束了，不能再加选项' };
       const added = splitOptionRaw(args?.options);
       if (added.length === 0) return { ok: false, msg: '要加什么选项？（options 用 | 分隔）' };
@@ -298,7 +306,8 @@ export default {
         env.registerInteractionCard({
           cardId: v.id,
           buttonIds: [...v.options.map((_, i) => String(i)), END_BTN],
-          expireAt: Date.now() + 3 * 86400_000,
+          // ★ Minor #8：与 start 对齐，不把超过 3 天的定时投票卡片提前截短
+          expireAt: Date.now() + (v.endsAt ? Math.max(24 * 3600_000, v.endsAt - Date.now() + 86400_000) : 3 * 86400_000),
         });
       }
       const newOnes = added.map((a, k) => '**' + LETTERS[startIdx + k] + '**. ' + a).join('、');
@@ -321,9 +330,14 @@ export default {
     if (action === 'end') {
       const v = pick(all, args?.voteId);
       if (!v) return { ok: false, msg: '没找到投票 ' + args?.voteId };
-      const { first, block } = await finish(env, v, 'AI（鲸鱼娘）');
-      saveAll(env, all);
-      return { ok: true, msg: (first ? '已结束并结算' : '该投票此前已结束，重新结算') + '：' + v.id + '「' + v.topic + '」\n' + block };
+      if (settlingVotes.has(v.id)) return { ok: true, msg: '投票 ' + v.id + ' 正在结算中，请稍候。' };
+      settlingVotes.add(v.id);
+      try {
+        const { first, block } = await finish(env, all, v, 'AI（鲸鱼娘）');
+        return { ok: true, msg: (first ? '已结束并结算' : '该投票此前已结束，重新结算') + '：' + v.id + '「' + v.topic + '」\n' + block };
+      } finally {
+        settlingVotes.delete(v.id);
+      }
     }
 
     return { ok: false, msg: '未知 action：' + action + '（可用：start / add / status / end）' };
@@ -339,9 +353,16 @@ export default {
     // ★ 到点未结算 → 先补一次结算再往下走（否则这一票会被静默作废）
     await settleIfDue(ctx, all, v);
 
-    // ── 结束按钮：不结束，只在群里公示是谁按的 ──────────────────
+    // ── 结束按钮：不结束，只在群里公示是谁按的（15s 节流防连点刷屏） ──────
     if (String(info.buttonId) === END_BTN) {
       if (v.closed) return '投票已经结束啦，结算在上面那条消息里。';
+      const rk = v.id + ':' + openid;
+      const prevAt = endBtnLastAt.get(rk) || 0;
+      if (Date.now() - prevAt < 15_000) {
+        return '刚公示过你按了结束按钮啦～想结票直接喊鲸鱼娘就行。';
+      }
+      if (endBtnLastAt.size > 400) endBtnLastAt.clear();
+      endBtnLastAt.set(rk, Date.now());
       const who = await whoOf(ctx, openid);
       v.endTries = (Number(v.endTries) || 0) + 1;
       v.lastEndTryBy = who;

@@ -286,13 +286,10 @@ export function getScheduleStore(dataDir, logger, ns) {
                 return s;
         }
     }
-    // ★ Batch 2.8③ 核查结论（2026-12-08）：多实例隔离**没问题**。
-    //   现状：3 个调用点（channel-tools.ts:1107/1152、bootstrap.ts:1288）全都显式传了
-    //   `dataDir`（各 manager 自己的 scheduleDataDir），走上面 `if (dataDir)` 分支，
-    //   压根不经过 `_primaryDir`；仓库里**没有**任何无参调用。
-    //   `_primaryDir` 只在「第一次 configureScheduleStore」时赋值、之后永不更新，
-    //   所以下面这段的真实语义是「退回最早配置的那个实例」—— 单实例场景正确，
-    //   多实例场景下**只适合当兜底**。新增调用请一律带 dataDir 或 ns，不要依赖这里。
+    // ★ Batch 2.8③ / M10②（2026-12-08）：
+    //   `src/` 内调用点（channel-tools.ts、bootstrap.ts）显式传 dataDir；
+    //   `settings-host.js` 的 4 条定时任务路由已补齐透传 `ns`（不再无参落进 `_primaryDir`）。
+    //   `_primaryDir` 只在首次 configureScheduleStore 时赋值，仅适合单实例兜底；新增调用一律传 dataDir 或 ns。
     if (_primaryDir) {
         const s = _stores.get(_primaryDir);
         if (s)

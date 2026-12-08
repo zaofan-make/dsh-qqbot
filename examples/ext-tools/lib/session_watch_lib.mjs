@@ -691,7 +691,7 @@ async function forwardToQq(entry, text) {
       if (!target || typeof target !== 'object') return null;
       const t = { ...target };
       let touched = false;
-      for (const k of ['msgId', 'msg_id', 'messageId', 'referenceMessageId']) {
+      for (const k of ['msgId', 'msg_id', 'messageId', 'referenceMessageId', 'eventId', 'event_id']) {
         if (k in t) { delete t[k]; touched = true; }
       }
       return touched ? t : null;
@@ -1112,7 +1112,7 @@ async function handler(root, session, event) {
     //     · 每次转发前，把 fwd.replyTarget 刷新成**最新注入**的那份（带最新 msgId）；
     //     · 同一 msgId 数着用，**到 4 条**就主动转主动（摘掉 msgId），不再等它失败；
     //     · 真失败（过期/超限/其它）⇒ forwardToQq 里还有一层"摘 msgId 重发"兜底。
-    if (toForward.length > 0) {
+    if (mode !== 4 && toForward.length > 0) {
       const injected = globalThis[FWD_KEY] ?? null;
       if (injected?.sender && injected?.replyTarget) {
         w.fwd = { sender: injected.sender, replyTarget: injected.replyTarget };

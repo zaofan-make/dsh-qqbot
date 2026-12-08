@@ -76,21 +76,26 @@ export async function computeRelevance(opts: {
     //    她通常在几分钟内不会改口，而入站消息是一条接一条来的，不缓存等于每条都重算同一句。
     const last = lastBotReplyOf(opts.gid);
     if (last?.text) {
-      // ★ Batch 2.8①：缓存键带上嵌入模式 —— 模型向量与词法向量都是 number[]，混用不报错只出错数
-      const key = `${embedder.currentMode()}|${opts.gid}|botlast|${last.text.slice(0, 40)}`;
-      let v = embCache.get(key);
-      if (!v) {
-        const vs = await embedder.embedPassages([last.text]);
-        v = vs?.[0];
-        if (v) {
-          embCache.set(key, v);
-          if (embCache.size > EMB_CACHE_MAX) {
-            const first = embCache.keys().next().value;
-            if (first) embCache.delete(first);
+      // ★ Batch 2.8① / M7：缓存键带上嵌入模式，并在 await 前后校验模式一致，防并发 reset 跨模式投毒
+      const mode = embedder.currentMode();
+      if (mode !== 'pending') {
+        const key = `${mode}|${opts.gid}|botlast|${last.text.slice(0, 40)}`;
+        let v = embCache.get(key);
+        if (!v) {
+          const vs = await embedder.embedPassages([last.text]);
+          if (embedder.currentMode() === mode) {
+            v = vs?.[0];
+            if (v) {
+              embCache.set(key, v);
+              if (embCache.size > EMB_CACHE_MAX) {
+                const first = embCache.keys().next().value;
+                if (first) embCache.delete(first);
+              }
+            }
           }
         }
+        if (v && embedder.currentMode() === mode) out.relReply = round3(cosine(qv, v));
       }
-      if (v) out.relReply = round3(cosine(qv, v));
     }
 
     // ② ~~群里最近 5 条~~ —— **2026-11-29 砍掉**。
@@ -384,16 +389,21 @@ async function centroidScores(
     if (!embedder.available()) return undefined;
     const qv = await embedder.embedQuery(text);
     if (!qv || qv.length === 0) return undefined;
+    // ★ M6 / M7：例句库缓存键纳入嵌入模式，并在 await 后二次核验，杜绝 model 与 lexical 512 维向量混点积
+    const mode = embedder.currentMode();
+    if (mode === 'pending') return undefined;
     const scores: Record<string, number> = {};
     for (const { label, samples } of groups) {
-      const key = `${cachePrefix}:${label}`;
+      const key = `${mode}|${cachePrefix}:${label}`;
       let c = cache.get(key);
       if (!c) {
         const vs = await embedder.embedPassages([...samples]);
         if (!vs || vs.length === 0) continue;
+        if (embedder.currentMode() !== mode) return undefined;
         c = { vecs: vs.map((v) => [...v]) };
         cache.set(key, c);
       }
+      if (embedder.currentMode() !== mode) return undefined;
       if (c.vecs.length === 0) continue;
       if (CLASSIFY_SCORE_MODE === 'knn') {
         // 每类取最像的 K 条平均 —— 边界句能靠"最像的那一句"救回来

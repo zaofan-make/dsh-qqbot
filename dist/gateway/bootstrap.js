@@ -56,7 +56,7 @@ function replyTargetOfInteraction(event, ctx, _manager) {
     //   guild / channel 场景它是 undefined，再退回从事件字段自己推。
     const c = ctx;
     const rt = c?.replyTarget;
-    const sdkEventId = String(rt?.eventId ?? c?.eventId ?? '').trim() || undefined;
+    const sdkEventId = String(rt?.eventId || '').trim() || String(c?.eventId || '').trim() || undefined;
     const withEvent = (t) => (sdkEventId ? { ...t, eventId: sdkEventId } : t);
     if (rt && String(rt.targetId ?? '').trim()) {
         return withEvent({ scope: rt.scope === 'group' ? 'group' : 'c2c', targetId: String(rt.targetId) });
@@ -663,52 +663,36 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             }
             catch (err) {
                 const firstErr = err instanceof Error ? err.message : String(err);
+                const triedPlainPassive = !hasMarkdownSyntax(rawText);
                 // 出站失败落盘（2026-10-08 加）：以后"某个会话发不出消息"能直接查这条日志，不用靠猜。
-                diagWrite('qqbot-send-diag', `[${new Date().toISOString()}] sendMarkdown 失败: scope=${target.scope} target=${String(target.targetId ?? '').slice(0, 12)}… msgId=${target.msgId ? `…${String(target.msgId).slice(-8)}` : '(无)'} err=${firstErr}`);
-                // ── ① 被动回复锚点(msgId / eventId) 被拒 → **去掉锚点转主动重试一次** ────────
-                //   ⚠️ 2026-10-08 修（主人实测：崩溃重启后"那个会话再也发不出消息，得新开会话才行"）：
-                //     passive 模式下**所有**出站都带 msgId（见 outbound.ts 的 effectiveTarget），
-                //     msgId 一旦失效（过期 / 被动回复配额用尽 / 崩溃重启残留的陈旧 id），
-                //     原来这里**直接 throw** ⇒ outbound 只记一行日志 ⇒ 消息静默丢失 ⇒ 整个会话像哑了。
-                //     转主动只多花一点主动额度，远好过彻底发不出去；成败都落盘，便于事后溯源。
-                // 后续纯文本降级要用的目标：被动回复失败后一律去掉锚点（陈旧 msgId / 被拒 eventId 都会再拒一次）
+                diagWrite('qqbot-send-diag', `[${new Date().toISOString()}] sendMarkdown 失败: scope=${target.scope} target=${String(target.targetId ?? '').slice(0, 12)}… msgId=${target.msgId ? `…${String(target.msgId).slice(-8)}` : '(无)'} eventId=${target.eventId ? `…${String(target.eventId).slice(-8)}` : '(无)'} err=${firstErr}`);
+                // ── ① 被动回复锚点(msgId / eventId) 被拒 → 去掉锚点转主动重试 ────────
                 let plainTarget = target;
-                // ★ 2026-12-08（CodeRabbit Minor）：**只有 `eventId` 的目标也必须进这条分支**。
-                //   交互回执（提问卡 / 扩展按钮 / 投票）的 replyTarget 只有 `eventId`、没有 msgId；
-                //   原来这个 `if (target.msgId)` 直接跳过 ⇒ 落到 ② 时 `plainTarget` 还是原 target，
-                //   仍带着那个刚被平台拒掉的 eventId ⇒ 纯文本降级必然再被拒，回执彻底送不到。
-                //   "去掉锚点转主动"这件事，对两种锚点是同一个动作。
                 if (target.msgId || target.eventId) {
-                    try {
-                        const act = { scope: target.scope, targetId: target.targetId };
-                        const r0 = (await bot.sendMarkdown(act, stripMediaImageMarkers(rawText)));
-                        pushSent(act, r0?.id);
-                        logger.warn(`被动回复被拒(锚点失效) → 已去掉锚点转主动发送成功: ${firstErr}`);
-                        diagWrite('qqbot-send-diag', `[${new Date().toISOString()}] 已降级为主动发送成功 target=${String(target.targetId ?? '').slice(0, 12)}…`);
-                        return r0;
+                    if (triedPlainPassive) {
+                        // ★ Minor #2：首轮已是被动纯文本并失败，不再升级试主动 markdown（白耗额度/40034127）
+                        //   也不重复打同一条失败的被动 sendText，直接去锚点进入 ② 主动纯文本/召回降级链。
+                        plainTarget = { scope: target.scope, targetId: target.targetId };
                     }
-                    catch (errA) {
-                        const secondErr = errA instanceof Error ? errA.message : String(errA);
-                        logger.error(`被动回复被拒且转主动也失败: 被动轮=${firstErr} / 主动轮=${secondErr}`);
-                        diagWrite('qqbot-send-diag', `[${new Date().toISOString()}] 转主动仍失败 target=${String(target.targetId ?? '').slice(0, 12)}… err=${secondErr}`);
-                        // ★ 2026-11-20（CodeRabbit #76 六轮 Major）：**先用原 msgId 试一次被动纯文本**。
-                        //   公式正文现在走 markdown 通道，而"无 md 语法的正文"以前本就是带有效 msgId
-                        //   直接发纯文本的。官方已弱化主动推送（用户关掉主动消息后主动发送必失败），
-                        //   所以被动纯文本很可能仍然可用 —— 别绕过它直接去走主动通道。
-                        //   ★ 2026-12-08（CodeRabbit Minor · 第三轮）：**eventId 也要试这一次**。
-                        //   上一版这里只放行 `msgId`，理由是"eventId 刚被拒，再试没胜算" —— 但那个理由
-                        //   只对**事件级**错误成立（40034025 无效 / 40034026 已过期 / 40034027 事件不支持回复）。
-                        //   而 markdown 通道的拒绝大量是**内容/模板类**（40034009 参数含换行、40034010 参数含
-                        //   md 语法、40034011、40034127 模板权限），跟"这个事件还能不能回"毫无关系 ——
-                        //   那种情况下"带原锚点发纯文本"往往正是唯一送得出去的路径，
-                        //   直接跳到无锚点主动反而可能因为用户关了主动消息而彻底失败。
-                        //   代价：事件真失效时多一次 400，然后照常走下面的降级链。
-                        if (target.msgId || target.eventId) {
+                    else {
+                        try {
+                            const act = { scope: target.scope, targetId: target.targetId };
+                            const r0 = (await bot.sendMarkdown(act, stripMediaImageMarkers(rawText)));
+                            pushSent(act, r0?.id, rawText);
+                            logger.warn(`被动回复被拒(锚点失效) → 已去掉锚点转主动发送成功: ${firstErr}`);
+                            diagWrite('qqbot-send-diag', `[${new Date().toISOString()}] 已降级为主动发送成功 target=${String(target.targetId ?? '').slice(0, 12)}…`);
+                            return r0;
+                        }
+                        catch (errA) {
+                            const secondErr = errA instanceof Error ? errA.message : String(errA);
+                            logger.error(`被动回复被拒且转主动也失败: 被动轮=${firstErr} / 主动轮=${secondErr}`);
+                            diagWrite('qqbot-send-diag', `[${new Date().toISOString()}] 转主动仍失败 target=${String(target.targetId ?? '').slice(0, 12)}… err=${secondErr}`);
+                            // ★ 被动 md / 主动 md 都失败：若是内容/模板类拒绝，带原锚点（msgId 或 eventId）试一次被动纯文本
                             try {
                                 const passivePlain = toPlainText(markdownImagesToPlainPlaceholder(rawText));
                                 if (passivePlain) {
                                     const rp = (await bot.sendText(target, passivePlain));
-                                    pushSent(target, rp?.id);
+                                    pushSent(target, rp?.id, rawText);
                                     logger.warn(`markdown 双通道被拒 → 已用被动纯文本发送成功: ${firstErr}`);
                                     diagWrite('qqbot-send-diag', `[${new Date().toISOString()}] 被动纯文本兜底成功 target=${String(target.targetId ?? '').slice(0, 12)}…`);
                                     return rp;
@@ -717,19 +701,19 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                             catch (errP) {
                                 logger.warn(`被动纯文本也失败, 继续主动降级链: ${errP instanceof Error ? errP.message : String(errP)}`);
                             }
+                            // 被动 md / 主动 md / 被动纯文本都失败 → 落到 ②，用**去掉锚点**的目标继续降级。
+                            plainTarget = { scope: target.scope, targetId: target.targetId };
                         }
-                        // 被动 md / 主动 md / 被动纯文本都失败 → 落到 ②，用**去掉锚点**的目标继续降级。
-                        plainTarget = { scope: target.scope, targetId: target.targetId };
                     }
                 }
-                // ── ② 纯主动(无 msgId) → 原有降级链: markdown → 纯文本 → c2c is_wakeup ──
+                // ── ② 纯主动(无 msgId/eventId) → 降级链: 纯文本 → c2c is_wakeup ──
                 {
                     // 纯文本形态统一由 toPlainText 产出（公式/at 标签整体保护，见其注释）
                     const plain = toPlainText(markdownImagesToPlainPlaceholder(rawText));
                     if (plain) {
                         try {
                             const r2 = (await bot.sendText(plainTarget, plain));
-                            pushSent(plainTarget, r2?.id);
+                            pushSent(plainTarget, r2?.id, rawText);
                             logger.warn(`主动推送 markdown 被拒, 已降级纯文本发送: ${firstErr}`);
                             return r2;
                         }
@@ -737,7 +721,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                             if (plainTarget.scope === 'c2c') {
                                 try {
                                     const r3 = (await bot.sendWakeup(plainTarget, plain));
-                                    pushSent(plainTarget, r3?.id);
+                                    pushSent(plainTarget, r3?.id, rawText);
                                     logger.warn(`主动纯文本被拒, 已降级 is_wakeup 召回通道: ${err2 instanceof Error ? err2.message : String(err2)}`);
                                     return r3;
                                 }
@@ -771,15 +755,14 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             pushSent(target, resp?.id);
             return resp;
         },
+        // ★ M8：SDK 1.1.0 `openStream` 要求 C2C + `target.msgId`，且 `eventId` 读的是顶层 `opts.eventId`（不是 `opts.target.eventId`）
         openStream: (target) => bot.openStream({
             target: {
                 scope: target.scope,
                 targetId: target.targetId,
                 msgId: target.msgId,
-                // ★ 2026-12-08（SDK 1.1.0）：交互事件的 replyTarget 带 eventId —— 这里逐字段挑的话会丢，
-                //   丢了就退回主动消息（占额度）。虽然按钮回执不走流式，但一并带上更稳。
-                ...(target.eventId ? { eventId: target.eventId } : {}),
             },
+            ...(target.eventId ? { eventId: target.eventId } : {}),
         }),
         sendMedia: async (target, kind, source) => {
             // ── P1 表情包闸门(唯一咽喉, [MEDIA]标记 与 send_media 工具都汇于此) ──

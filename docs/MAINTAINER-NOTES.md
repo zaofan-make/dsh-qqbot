@@ -5655,11 +5655,11 @@ if (byFile.size === 0) byFile.set(storePath, {});
 
 ---
 
-## §41 PR #130（Batch 2 · context_compact summary）CodeRabbit 全轮沉淀 —— 两个 `event.id`、摘要的三段时序、以及"缓存键先读后算"（2026-12-08）
+## §41 PR #130（Batch 2 · `context_compact` 摘要）全轮审查与收口沉淀（2026-12-08）
 
-> 本轮 review：3 Major + 7 Minor。**§40.6 里延后的三项（`local-embed` 缓存键/资产缓存、`channel-tools` 静态 import + `keep:0`、`schedule-store` 核查）已在这一批兑现**，本节只记新踩出来的坑。
+> **§40.6 延后的三项（5 处向量缓存模式隔离 + 资产缓存、`channel-tools` 静态 import + `keep:0`、`schedule-store` 多实例核查）已在 PR #130 全量收口**，本节记录本批定型后的五条核心铁律。
 
-### 41.1 🔴 SDK 1.1.0 有**两个** event id —— 拿错的那个不是"差一点"，是彻底发不出去
+### 41.1 🔴 SDK 1.1.0 有**两个** event id —— 拿错就彻底发不出去
 
 `@tencent-connect/qqbot-nodejs` 的 `InteractionContext` 把两个 id 拆开了，含义完全不同：
 
@@ -5669,59 +5669,45 @@ if (byFile.size === 0) byFile.set(storePath, {});
 | `ctx.eventId` | **外层包的 id**（记 E）；包上没有 id 时 SDK 自造 `INTERACTION_CREATE:I` | **被动回复的 `event_id` 就是它** |
 | `ctx.replyTarget` | `{ scope, targetId, eventId: E }`，SDK 已经拼好 | 直接当回复目标用（guild/channel 场景为 `undefined`） |
 
-踩法（PR #130 上一版）：`replyTargetOfInteraction()` 图省事写了 `const eventId = String(e?.id)` ⇒ 所有交互回执带的都是 I。**提问卡 / 扩展按钮 / 投票回执全中**：平台拿 I 当 `event_id` 关联不上，要么被拒、要么挂到错误的消息上。
+**判据（改这块先自问）**：
+- 写进 `acknowledgeInteraction()` → `event.id`；
+- 写进请求体 `event_id` → `ctx.replyTarget.eventId` / `ctx.eventId`（用 `||` 防空串截断 `??`），**永远不是** `event.id`；
+- `bot.openStream()` 读的是**顶层** `opts.eventId`（不是 `opts.target.eventId`），且 C2C 流式必须带 `target.msgId`。
 
-**正解**（`src/gateway/bootstrap.ts` `replyTargetOfInteraction`）：
+### 41.2 🔴 被动锚点降级与「剥锚点转主动」必须同时覆盖 `msgId` 和 `eventId`
 
-```ts
-const rt = (ctx as { replyTarget?: {...} })?.replyTarget;
-const sdkEventId = String(rt?.eventId ?? (ctx as {eventId?: string})?.eventId ?? '').trim() || undefined;
-if (rt && String(rt.targetId ?? '').trim()) return { scope: rt.scope === 'group' ? 'group' : 'c2c', targetId: rt.targetId, ...(sdkEventId ? { eventId: sdkEventId } : {}) };
-```
+1. `src/gateway/bootstrap.ts` 的 `sendMarkdown` / `sendMedia` catch 分支必须判 `if (target.msgId || target.eventId)`，转主动时构造只含 `{ scope, targetId }` 的干净目标；
+2. 若首轮已因无 Markdown 语法走被动纯文本并失败（`triedPlainPassive`），直接去锚点走主动纯文本/召回，不再升级试主动 `sendMarkdown` 也不再重打一次同一条失败的被动 `sendText`；若首轮是 Markdown 失败且主动 Markdown 也失败，再带原锚点（`msgId` 或 `eventId`，防模板/内容类错误）试一次被动纯文本兜底；
+3. 全仓其余转主动剥锚点处（`ext-outbound.ts`、`botplay.ts`、`session_watch_lib.mjs`）必须同步剥离 `eventId` / `event_id`，不可只删 `msgId`。
 
-**判据（下次改这块先自问）**：这个 id 是要写进 `acknowledgeInteraction()`，还是写进请求体的 `event_id`？
-- 前者 → `event.id`
-- 后者 → `ctx.eventId` / `ctx.replyTarget.eventId`，**永远不是** `event.id`
-
-`src/types.ts` 的 `ReplyTarget.eventId` 注释已把这条写进类型说明，改代码时别把它改回去。
-
-### 41.2 🔴 「被动锚点被拒」的降级链必须按锚点类型分支，不能只看 `msgId`
-
-`src/gateway/bootstrap.ts` 的 `sendMarkdown` catch 里原本是 `if (target.msgId)` 才走去锚点转主动。交互回执只有 `eventId` ⇒ 直接跳过 ⇒ 落到"纯文本降级"时 `plainTarget` 还是原 target，**带着刚被拒的那个 eventId 再试一次**，必被再拒，回执彻底送不到。
-
-改法：条件变 `if (target.msgId || target.eventId)`，分支内构造 **只含 `scope` + `targetId`** 的新目标；分支里那段"先用原 `msgId` 试被动纯文本"的兜底**只对 `msgId` 生效**（eventId 是刚被拒的锚点，拿它重试没有胜算）。
-
-### 41.3 🔴 `context_compact` 的 `summary` 是**三段时序**，不是两段
+### 41.3 🔴 `context_compact(summary)` 定型设计：两文件 + 独立交付 ID + 会话绑定 + 当回合即时注入
 
 ```
-第 N 回合   AI 调 context_compact(写 summary)         → 只登记，不改历史
-第 N+1 回合 step1  执行压缩（trimHistoryForContextless） → 历史被压掉（不可逆）
-第 N+2 回合 step1  把 summary 插进 decision.messages    → 只此一次
+第 N 回合          AI 调 context_compact({ summary, keep }) → 原子写 <key>.summary.txt（JSON {id, sessionId, text, at}）+ pending；
+                                                               未带 summary 或 context_drop 时清掉未提升的旧 .summary.txt
+第 N+1 回合 step1  执行 trimHistoryForContextless（done=true）→ 无条件清 pending（防二次误裁）→ 校验 sessionId 提升为 .summary.ready.txt
+                   （若同会话已有未交付 ready 则合并正文并换新 id）→ 立刻注入本回合 dec.messages（消除一回合失忆盲区）
+第 N+2 回合 step1  （排在全部裁剪之前）扫描 surface（兼容 string 与多块数组），命中 `<system-reminder>` + `[ctxsum:<id>]` → 校验 sessionId 删盘；
+                   若上一回合被取消未落库 → 原地再注一次
 ```
 
-三个必坑：
+五条底线：
+1. **`normalizeKeep` 显式判缺省**：`undefined` / `null` / `boolean` / 空白字符串一律回落默认 `3`，绝不能直接 `Number(raw)` 把 `keep: null` 变 `0` 全清历史；
+2. **`keep: 0` 保护 `compact-checkpoint`**：`nodes.length === firstIdx + 1` 且唯一节点已是 `compact-checkpoint` 时返回 `false`，避免自压成「已省略 1 条」；
+3. **独立随机 ID 替代 32 位正文指纹**：每次写/合并摘要生成 `randomUUID().slice(0, 8)`，避免相同文本或 DJB2 碰撞（如 `'Af'` vs `'FA'`）导致新摘要被误删；
+4. **全链路 `sessionId` 隔离**：读取、提升、删除均校验 `expectSessionId`，不匹配时既不消费也不删盘；`/new` 不继承（`forkCurrentSession` `!seed`）与 `remove()` 时清理旧会话残留文件；
+5. **写盘必须原子且不吞错**：`writeContextPending` / `writeContextSummary` 用进程+随机临时名原子替换；`writeContextPending` 失败时回滚未提升摘要、不追加 `note` 并返回 `ok: false`。
 
-1. **文字必须对齐这个时序**。描述里写"压缩执行完的那个回合开头注入"，模型会以为 N+1 就能看到 —— 实际是 N+2。`channel-tools.ts` 里 **三处**（description / `summary` 参数说明 / 成功后回执）措辞要一致，统一写"**压缩完成后的下一个回合开头注入一次**"。
-2. **摘要和压缩请求必须分文件存**（`<safeKey>.json` vs `<safeKey>.summary.json`）。共用一份时：N+1 压缩完成把摘要写成 `{phase:'inject'}`，而 AI 在同一回合再调一次 `context_compact`（哪怕不传 summary）就会整份覆盖 ⇒ N+2 读不到摘要，**而它对应的历史已经压掉，救不回来**。
-3. **注入后不能立刻删文件**。pre-step 注入完还有 `await`（`recallLines` 等），用户在这期间点「停止生成」⇒ 宿主可能丢弃本批已领取的消息（含刚插进去的摘要）。做法：
-   - 注入成功只写 `injectedAt`，**不删**；
-   - 下一回合先扫 `surface.nodes`，确认这条 `user/message` 真落库了才清；
-   - 判断**用文本全等**，不要强依赖 `source.kind` 还在（宿主各版本对 `source` 的保留不一致；剥掉就会永远判"没落库" ⇒ 每 90 秒重注一次，撑爆上下文）；
-   - 节流窗口要**小**（15s 只挡同一瞬间的重复触发）。设大（如 90s）会把"取消后用户马上又问一句"这个唯一的重试时机挡掉。
+### 41.4 面板、宿主页与示例扩展的防回归红线
 
-### 41.4 其余三条（都是"看着对、边界错"）
+1. **React `onClick: save` 参数污染**：`save(listOverride)` 必须判 `Array.isArray(listOverride)`，否则按钮点击传进 `SyntheticBaseEvent` 直接 `JSON.stringify` 循环引用崩盘；
+2. **`settings-host.js` `group/accounts` 与 `mergeDeepOne`**：仅 `11255` 判死（按 `${bot.id}:${gid}` 分键缓存，重加回时自动放行）；仅 `checkedCount > 0` 才原子重读合并回写 `groups.json`（绝不在 `map.size === 0` 时覆盖空表）；`mergeDeepOne` 跳过 `__proto__`/`constructor`/`prototype` 并对新增子对象递归剥离 `SECRET_MASK`；
+3. **多账号隔离与定时器生命周期**：`target-groups` 按 `ns` 分键存储；`broadcast/list` 尊重 `?noadvance=1`；`timers` 路由透传 `ns`；`loadLocalModel` / `loadAffinity` 统一检查 `open && state.tab === 'session'` 并在切页/关面板/热重连（`window.__qqsDockCleanup`）清净全部定时器；
+4. **`vote.mjs` 并发结算**：加按 `v.id` 的内存锁并在 `await env.markdown` / `appendWake` 前同步落盘 `closed`/`settledAt`，`first` 判 `!v.settledAt && !v.endedAt`。
 
-1. **`vote.mjs` 的 `settleIfDue` 不能只看 `settledAt`**：旧版 `finish()` 只写 `closed` + `endedAt`，升级后这些老记录一到期会被**再结算一次**（重复公示 / 重复唤醒 / 结算人变「定时到点」）。判据加一条"有 `endedAt` 就是结局已经发生过"，补记 `settledAt` 后跳过。⚠️ 也**不能只看 `closed`** —— `pick` 会给尚未结算的到期投票置 `closed`。
-2. **`settings-host.js` 群列表并发要按下标收结果**：`Promise.all` 里直接 `out.push(g)` ⇒ 谁先返回谁在前；pending 新群 `lastAt` 都是 0（比较器返回 0 排不出先后），面板顺序每次刷新都可能变。改成 `keep[idx]` 数组 + 最后按 `aliveList` 顺序导出。
-3. **回写注册表要区分「全部确认注销」和「整轮检查失败」**：`Object.keys(aliveReg).length > 0 || map.size === 0` 会漏掉"注册表只有群 A、接口明确回不存在"——`aliveReg` 空而 `map.size` 为 1 ⇒ 跳过回写，A 永远清不掉（死群退避还让它 24h 内不再校验）。改成"本轮 `checkedCount > 0`（活着的 + 已确认注销的）就回写，允许写空；一个明确结论都没拿到（全网络异常）才保留原表"。
+### 41.5 嵌入缓存全量模式隔离与时序防线
 
-### 41.5 嵌入缓存：**先算一次 query，再读模式**（顺序错了就是白干）
-
-`src/features/ext-outbound.ts` `embedScores()` / `src/features/local-signals.ts` 都用 `mode + '|' + 原文` 当 passage 缓存键。但 `currentMode()` 在模型加载前返回 `'pending'`：
-
-- ❌ 先读 `mode` → 再 `embedPassages()`：首次调用把**整批**向量存进 `pending|…`；等模式落定成 `model`/`lexical`，同一批文本**全部 miss** ⇒ 白做一次全库编码，缓存里还同时留两套相同向量（`PASSAGE_CACHE_MAX` 提早打满）。
-- ✅ 先 `await embedQuery(query)`（它内部 `await load()`，加载完模式就定了）→ 再读 `mode` → 稳态命中。
-
-配套：`checkModelAssets(dir, { fresh: true })` 只给 **`load()`** 用（真加载前必须现查盘）。`status()` / `available()` 仍走 30s 缓存 —— 否则"刚缓存了文件缺失 → 用户马上补齐 → 30s 内首次加载判失败 → 开了 `lexicalFallback` 就置上 `lexical`，之后 `load()` 直接走词法返回、**再也不试模型**"，用户看到的是"文件明明放好了，永远是字面匹配"。
+1. **全部 5 处向量缓存均须与嵌入模式绑定**（`ext-outbound.ts` `passageVecCache`、`local-signals.ts` `embCache` / `emoCentroidCache` / `tendencyCentroidCache`、`value-score.ts` `vecs`）：先 `await embedQuery()` 触发加载后再读 `currentMode()`，且在 `await embedPassages()` 后二次校验模式未在途切换，杜绝 512 维 `model` 与 `lexical` 向量跨空间混算；
+2. **`local-embed.ts` 代次与下载联动**：`load()` 带代次 `gen` 守卫防旧失败覆盖新 `reset()`；`resetAllEmbedders()` 同步清空 `assetsCache`；模型下载完成后服务端自动调 `resetAllEmbedders()`、前端调 `loadLocalModel({ reset: true })`；`setLexicalFallback(false)` 后 `status`/`available`/`currentMode` 不再误报 `lexical`。
 
 

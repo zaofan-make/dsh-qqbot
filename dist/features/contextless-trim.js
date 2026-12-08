@@ -184,6 +184,18 @@ opts) {
                 traceContextless('跳过: 节点数不足 ' + nodes.length);
                 return false;
             }
+            // ★ M2：若首节点之后仅剩一个先前的 compact-checkpoint，不再把它自己重复压成「已省略 1 条」
+            if (nodes.length === firstIdx + 1) {
+                const onlySeq = nodes[firstIdx];
+                if (onlySeq !== undefined) {
+                    const onlyEv = sess.eventAt(onlySeq);
+                    if (onlyEv?.data?.source?.kind === 'compact-checkpoint') {
+                        log?.debug?.('[contextless] 跳过: 仅剩已有 compact-checkpoint，不再自压');
+                        traceContextless('跳过: 仅剩 compact-checkpoint');
+                        return false;
+                    }
+                }
+            }
             keepIdxInNodes = nodes.length; // 全清（只留替身）
         }
         else {

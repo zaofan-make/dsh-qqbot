@@ -2936,23 +2936,30 @@ var QQS_THEME_CSS = [
       var lastKey = ''
       var busy = false
       var hidden = false
+      var dismissedKeys = {}
+      var doneTimer = null
       var root = null
       var itemType = '' // 'ap' 审批 | 'qs' 提问
 
       function show(kind, titleHtml, bodyHtml, actionHtml) {
+        if (doneTimer) { clearTimeout(doneTimer); doneTimer = null }
         if (!root) {
           root = document.createElement('div')
           root.id = 'qqs-ap-float'
           document.body.appendChild(root)
         }
-        root.style.display = hidden ? 'none' : 'block'
         itemType = kind
         lastKey = kind + ':' + keyOf(kind)
+        root.style.display = (hidden || dismissedKeys[lastKey]) ? 'none' : 'block'
         root.innerHTML =
           '<div class="ap-h"><span>' + titleHtml + '</span><span style="flex:1"></span><span class="ap-c" title="关闭">✕</span></div>'
           + bodyHtml + actionHtml
           + '<div class="ap-done" style="display:none">已处理 ✓</div>'
-        root.querySelector('.ap-c').onclick = function () { root.style.display = 'none'; hidden = true }
+        root.querySelector('.ap-c').onclick = function () {
+          root.style.display = 'none'
+          hidden = true
+          if (lastKey) dismissedKeys[lastKey] = true
+        }
       }
       function keyOf(kind) {
         if (kind === 'ap') return (curAp && (curAp.ns + ':' + curAp.code)) || ''
@@ -2960,21 +2967,22 @@ var QQS_THEME_CSS = [
       }
       function doneMsg(m) {
         if (!root) return
+        if (doneTimer) { clearTimeout(doneTimer); doneTimer = null }
         var a = root.querySelector('.ap-a'); if (a) a.style.display = 'none'
         var d = root.querySelector('.ap-done')
         if (d) { d.style.display = 'block'; d.textContent = m || '已处理 ✓' }
-        setTimeout(function () { if (root) root.style.display = 'none' }, 1800)
+        doneTimer = setTimeout(function () { doneTimer = null; if (root) root.style.display = 'none' }, 1800)
       }
 
       // ── 审批卡片渲染 ──
       var curAp = null
       function renderAp(list) {
-        if (itemType && itemType !== 'ap' && !list.length) return
         var ap = list[0]
-        if (!ap) { if (itemType === 'ap') { if (root) root.style.display = 'none' }; curAp = null; return }
+        if (!ap) { if (itemType === 'ap') { if (root) root.style.display = 'none'; itemType = '' }; curAp = null; return }
         curAp = ap
-        var k = ap.ns + ':' + ap.code
-        if (itemType === 'ap' && ('ap:' + k) === lastKey) return   // Batch 2.3：lastKey 带 kind 前缀
+        var fullKey = 'ap:' + ap.ns + ':' + ap.code
+        if (dismissedKeys[fullKey]) return
+        if (itemType === 'ap' && fullKey === lastKey) return
         hidden = false
         show('ap', '⚠️ DSH 权限申请',
           '<div class="ap-b"><div class="ap-t">工具：' + esc(ap.toolName || '?')
@@ -3008,12 +3016,12 @@ var QQS_THEME_CSS = [
       // ── 提问卡片渲染(选项逐个列出, 点击即答) ──
       var curQs = null
       function renderQs(list) {
-        if (itemType && itemType !== 'qs' && !list.length) return
         var q = list[0]
-        if (!q) { if (itemType === 'qs') { if (root) root.style.display = 'none' }; curQs = null; return }
+        if (!q) { if (itemType === 'qs') { if (root) root.style.display = 'none'; itemType = '' }; curQs = null; return }
         curQs = q
-        var k = q.ns + ':' + q.key
-        if (itemType === 'qs' && ('qs:' + k) === lastKey) return   // Batch 2.3：同上
+        var fullKey = 'qs:' + q.ns + ':' + q.key
+        if (dismissedKeys[fullKey]) return
+        if (itemType === 'qs' && fullKey === lastKey) return
         hidden = false
         var optBtns = (q.options || []).map(function (o, i) {
           return '<button class="qs-opt" data-i="' + i + '">' + esc(String(o.label || '').slice(0, 40)) + '</button>'
@@ -3048,13 +3056,19 @@ var QQS_THEME_CSS = [
       function poll() {
         if (busy) return
         try {
-          fetch('api/qqbot-settings/approval/pending').then(function (r) { return r.json().catch(function () { return null }) }).then(function (d) {
-            if (d && Array.isArray(d.pending)) renderAp(d.pending)
-            else if (itemType === 'ap' && d && !d.ok) { if (root) root.style.display = 'none'; itemType = '' }
-          }).catch(function () {})
-          fetch('api/qqbot-settings/questions/pending').then(function (r) { return r.json().catch(function () { return null }) }).then(function (d) {
-            if (d && Array.isArray(d.pending)) renderQs(d.pending)
-            else if (itemType === 'qs' && d && !d.ok) { if (root) root.style.display = 'none'; itemType = '' }
+          Promise.all([
+            fetch('api/qqbot-settings/approval/pending').then(function (r) { return r.json().catch(function () { return null }) }).catch(function () { return null }),
+            fetch('api/qqbot-settings/questions/pending').then(function (r) { return r.json().catch(function () { return null }) }).catch(function () { return null }),
+          ]).then(function (rs) {
+            var dAp = rs[0], dQs = rs[1]
+            var apList = (dAp && Array.isArray(dAp.pending)) ? dAp.pending.filter(function (x) { return !dismissedKeys['ap:' + x.ns + ':' + x.code] }) : []
+            var qsList = (dQs && Array.isArray(dQs.pending)) ? dQs.pending.filter(function (x) { return !dismissedKeys['qs:' + x.ns + ':' + x.key] }) : []
+            if (apList.length > 0) { renderAp(apList); return }
+            if (qsList.length > 0) { renderQs(qsList); return }
+            if (root && !doneTimer) root.style.display = 'none'
+            itemType = ''
+            curAp = null
+            curQs = null
           }).catch(function () {})
         } catch (e) {}
       }
@@ -3088,9 +3102,12 @@ var QQS_THEME_CSS = [
     function startQqDock(sessionsSvc) {
       try { ensureDockCss() } catch (e) { return }
       try { ensureDockCss2() } catch (e) {}
+      try { if (typeof window.__qqsDockCleanup === 'function') window.__qqsDockCleanup() } catch (e) {}
       // 幂等(2026-09-07): 宿主重启/client 重连若触发重复初始化, 先移除旧 dock 再建, 保证始终只有一个悬浮球
       var oldWrap = document.getElementById('qqs-dock-wrap')
       if (oldWrap) { try { oldWrap.remove() } catch (e) { if (oldWrap.parentNode) oldWrap.parentNode.removeChild(oldWrap) } }
+      var oldPanel = document.getElementById('qqs-dock-panel')
+      if (oldPanel) { try { oldPanel.remove() } catch (e) { if (oldPanel.parentNode) oldPanel.parentNode.removeChild(oldPanel) } }
       // 位置记忆(可拖拽)
       var pos = null; try { var raw = localStorage.getItem('qqs-dock-pos'); if (raw) pos = JSON.parse(raw) } catch (e) {}
       // 修复(全新实例必崩): 没有历史坐标(或值损坏被上面的 catch 吞掉)时 pos 仍是 null,
@@ -3279,6 +3296,7 @@ var QQS_THEME_CSS = [
         //   `state.lmBusy` 也要复位，否则重开面板时防重入锁还锁着 → 评分区一直"加载中"。
         try {
           if (state.lmTimer) { clearInterval(state.lmTimer); state.lmTimer = null }
+          if (state.lmReloadTimer) { clearTimeout(state.lmReloadTimer); state.lmReloadTimer = null }
           if (state.bcAdvTimer) { clearInterval(state.bcAdvTimer); state.bcAdvTimer = null }
           if (state.qunPollTimer) { clearInterval(state.qunPollTimer); state.qunPollTimer = null }
           state.lmBusy = false
@@ -3319,15 +3337,17 @@ var QQS_THEME_CSS = [
       }
       ball.addEventListener('click', togglePanel)
       // Esc 或点击面板外 → 收回成球
-      document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && open) closePanel() })
-      document.addEventListener('mousedown', function (e) {
+      var onDockKeydown = function (e) { if (e.key === 'Escape' && open) closePanel() }
+      var onDockMousedown = function (e) {
         if (!open) return
         // 灯箱(#qqs-lightbox)是浮在 dock 外的全屏层: 点它(关闭放大)不能把 dock 也收走
         if (e.target && e.target.closest && e.target.closest('#qqs-lightbox')) return
         if (panel && (panel.contains(e.target) || panel === e.target)) return
         if (wrap && (wrap.contains(e.target) || wrap === e.target)) return
         closePanel()
-      })
+      }
+      document.addEventListener('keydown', onDockKeydown)
+      document.addEventListener('mousedown', onDockMousedown)
       function esc(v) { return String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;') }
       function api(path, q) {
         var url = 'api/qqbot-settings/' + path + (q ? '?' + q : '')
@@ -3353,10 +3373,18 @@ var QQS_THEME_CSS = [
       }
       refreshBadge()
       // ★ 2026-11-13：10s → 30s，页面不可见时不拉（红点晚 20 秒刷新没人有感觉）
-      setInterval(function () {
+      var badgeTimer = setInterval(function () {
         try { if (document.hidden) return } catch (e) { /* ignore */ }
         refreshBadge()
       }, 30000)
+      try {
+        window.__qqsDockCleanup = function () {
+          try { closePanel() } catch (e) {}
+          try { clearInterval(badgeTimer) } catch (e) {}
+          try { document.removeEventListener('keydown', onDockKeydown) } catch (e) {}
+          try { document.removeEventListener('mousedown', onDockMousedown) } catch (e) {}
+        }
+      } catch (e) {}
 
       // ── 面板状态(每个实例独立保存, 切回不丢) ──
       var state = { ns: '', accts: [], gid: '', groups: [], tab: 'chat', sendScope: 'group', sendTo: '', sendName: '', sendText: '', insertCtx: true, targetQ: '', c2cs: [], joins: null, mutes: null, members: null, muteSecs: '60', bindGid: '', bindName: '', msg: '', busy: '', wantPeer: null, lookedUp: false, detected: null, detectedHit: null, chatItems: [], chatMore: false, chatBusy: '', chatErr: '', chatOldest: 0, chatText: '', chatIns: true, outMode: '', outRev: undefined, bpEvents: [], bpSel: null, bpDraft: null, bpExt: null, bpExtBusy: '', bpReq: '', bpReqHint: '', bpSrcText: null, bpSrcPath: '', rosterSel: {}, rosterScope: 'all', rosterQ: '', hubSid: '', hubRev: undefined, hubBusy: '', hubMsg: '', gaEnabled: false, gaPoll: false, gaPollWake: true, gaHubNotify: true, gaNotifyGroup: true, gaInterval: 5, gaMinCount: 1, gaMsg: '', gaBusy: '', bcDraft: null, bcTasks: null, cardMd: '', cardBtns: '', cardGid: '', cardBusy: '', cardQ: '', tgGroups: [], tgCur: '', hammerSub: 'mute', arOn: false, arMode: 'keep', arKws: '', arKinds: [], arMute: 0, arDry: false, arMsg: '', qunLogged: null, qunUin: '', qunGroups: [], qunGc: '', qunKw: '', qunMembers: [], qunCount: 0, qunQr: false, qunMsg: '', qunBusy: false, qunLoading: false }
@@ -3387,37 +3415,46 @@ var QQS_THEME_CSS = [
       // localStorage 只当秒开缓存 —— 这样 **AI 与主人共用同一份分组**(agent 侧 broadcast_send 可直接写分组名群发),
       // 顺带修掉"换个浏览器分组就没了"的老毛病。
       // 结构: [{ id, name, members: ['group:xxx' | 'c2c:yyy', ...] }]
-      try {
-        var _tg = localStorage.getItem('qqs-target-groups')
-        if (_tg) { var _tgo = JSON.parse(_tg); if (Array.isArray(_tgo)) state.tgGroups = _tgo }
-      } catch (e) {}
-      function saveTgGroups() {
-        try { localStorage.setItem('qqs-target-groups', JSON.stringify(state.tgGroups || [])) } catch (e) {}
-        // 同步 host(与 AI 共用); 失败不影响本地缓存与当前操作
-        // ⚠️ 2026-12-08 修（Batch 2.1）：原来写的是 `fetch(api('group/target-groups'), {...})` ——
-        //   `api()` 自己内部就 `return fetch(url).then(...)`，**返回的是 Promise 不是 URL**，
-        //   于是这里变成 `fetch("[object Promise]")` ⇒ 请求永远失败 ⇒ 建分组只进 localStorage、
-        //   从不落盘到 {dataRoot}/.qqbot/target-groups.json，AI 侧也永远读不到主人建的分组。
-        //   正确姿势是用本来就有的 `apiPost()`。
+      function tgStorageKey(ns) { return 'qqs-target-groups:' + (ns || 'default') }
+      function readLocalTgGroups(ns) {
         try {
-          apiPost('group/target-groups', { ns: state.ns || undefined, groups: state.tgGroups || [] })
+          var raw = localStorage.getItem(tgStorageKey(ns))
+          if (raw) { var arr = JSON.parse(raw); if (Array.isArray(arr)) return arr }
+          if (!ns || ns === 'im-qqbot') {
+            var legacy = localStorage.getItem('qqs-target-groups')
+            if (legacy) { var larr = JSON.parse(legacy); if (Array.isArray(larr)) return larr }
+          }
+        } catch (e) {}
+        return []
+      }
+      state.tgGroupsNs = ''
+      state.tgGroups = readLocalTgGroups('')
+      function saveTgGroups() {
+        var nsNow = state.ns || ''
+        state.tgGroupsNs = nsNow
+        try { localStorage.setItem(tgStorageKey(nsNow), JSON.stringify(state.tgGroups || [])) } catch (e) {}
+        try {
+          apiPost('group/target-groups', { ns: nsNow || undefined, groups: state.tgGroups || [] })
         } catch (e) {}
       }
       function loadTgGroupsFromHost() {
-        // ⚠️ 同上：`api(path, q)` 第二个参数是 **query string**（不带问号），返回 Promise。
-        api('group/target-groups', state.ns ? 'ns=' + encodeURIComponent(state.ns) : '')
+        var reqNs = state.ns || ''
+        if (state.tgGroupsNs !== reqNs) {
+          state.tgGroupsNs = reqNs
+          state.tgGroups = readLocalTgGroups(reqNs)
+        }
+        api('group/target-groups', reqNs ? 'ns=' + encodeURIComponent(reqNs) : '')
           .then(function (d) {
             if (!d || !d.ok) return
+            if ((state.ns || '') !== reqNs) return
             var host = Array.isArray(d.groups) ? d.groups : []
             var local = Array.isArray(state.tgGroups) ? state.tgGroups : []
             if (host.length === 0) {
-              if (local.length > 0) saveTgGroups() // 迁移: 本地有、host 还空 → 推上去(第一次打开新版时发生一次)
+              if (local.length > 0) saveTgGroups()
             } else if (local.length === 0) {
               state.tgGroups = host
-              try { localStorage.setItem('qqs-target-groups', JSON.stringify(host)) } catch (e) {}
+              try { localStorage.setItem(tgStorageKey(reqNs), JSON.stringify(host)) } catch (e) {}
             } else {
-              // 两边都非空 → **按 id 合并并集**: host 打底(以它为准), 本地**独有的组保留**, 同 id 取成员多的一份。
-              // 旧实现是"host 有数据就整体覆盖本地" → 会把本地刚建好、还没同步成功的分组凭空冲掉(2026-09-12 修)。
               var byId = {}, order = []
               var put = function (g, localWinsIfMore) {
                 if (!g || !g.id) return
@@ -3430,8 +3467,8 @@ var QQS_THEME_CSS = [
               local.forEach(function (g) { put(g, true) })
               var merged = order.map(function (id) { return byId[id] })
               state.tgGroups = merged
-              try { localStorage.setItem('qqs-target-groups', JSON.stringify(merged)) } catch (e) {}
-              if (JSON.stringify(merged) !== JSON.stringify(host)) saveTgGroups() // 合并结果 ≠ host → 推回, 让 AI 与主人看到同一份
+              try { localStorage.setItem(tgStorageKey(reqNs), JSON.stringify(merged)) } catch (e) {}
+              if (JSON.stringify(merged) !== JSON.stringify(host)) saveTgGroups()
             }
             if (state.tab === 'roster' || state.tab === 'broadcast') paintBody()
           }).catch(function () {})
@@ -3755,13 +3792,10 @@ var QQS_THEME_CSS = [
           + affCell + aCell + whyCell + actCell + '</div>'
       }
       function loadAffinity() {
-        if (state.tab !== 'session') return
-        var box = panel ? panel.querySelector('#dk-aff-box') : null
+        if (!open || state.tab !== 'session') return Promise.resolve()
         var q = state.ns ? '?' + outNsQ() : ''
-        Promise.all([
+        return Promise.all([
           fetch('api/qqbot-settings/affinity' + q).then(function (r) { return r.json() }).catch(function () { return {} }),
-          // all=1&limit=50: 这张表是"按 key 左连接好感度", 只要 top N 的话排在 N 后面的人永远显示 "—"
-          // (2026-09-15 主人问"小明不是有好感度吗, 怎么显示 0" —— 他 a=0.064 排第 9, 被 top8 截掉)。
           fetch('api/qqbot-settings/attitude' + q + (q ? '&' : '?') + 'all=1&limit=50').then(function (r) { return r.json() }).catch(function () { return {} })
         ]).then(function (rs) {
           var aff = (rs[0] && rs[0].items) || []
@@ -3774,11 +3808,18 @@ var QQS_THEME_CSS = [
               return affinityRowHtml(i, x, attBy[x.key])
             }).join('')
           }
-          if (box) box.innerHTML = state.affHtml
-        }).catch(function () { if (box) box.textContent = '熟识度/好感度读取失败' })
+          var liveBox = panel ? panel.querySelector('#dk-aff-box') : null
+          if (liveBox) liveBox.innerHTML = state.affHtml
+        }).catch(function () {
+          var liveBox = panel ? panel.querySelector('#dk-aff-box') : null
+          if (liveBox) liveBox.textContent = '熟识度/好感度读取失败'
+        })
       }
       function refreshScoreList() {
-        if (state.tab !== 'session') return
+        if (!open || state.tab !== 'session') {
+          if (state.lmTimer) { clearInterval(state.lmTimer); state.lmTimer = null }
+          return
+        }
         fetch('api/qqbot-settings/value-scores' + scoreQuery())
           .then(function (r) { return r.json() })
           .then(function (d) {
@@ -3847,21 +3888,14 @@ var QQS_THEME_CSS = [
         }).catch(function (e) { if (hint) hint.textContent = '异常: ' + e.message })
       }
       function loadLocalModel(opts) {
-        if (state.tab !== 'session') return
-        // 防重入锁（2026-09-13：绑定区也调过它，完成后又 paintBody → 无限重绘）
+        if (!open || state.tab !== 'session') return
         if (state.lmBusy) return
         state.lmBusy = true
         var nsq = state.ns ? '?' + outNsQ() : ''
         state.valueScores = null
-        // ★ Batch 2.7①：**只有**点「🔄 重新检测」才真的 reset。
-        //   原来这里无条件 POST /local-model/reset —— 打开单会话页 2 秒后、切 tab、下载完、
-        //   恢复覆盖……全都走一遍，每次都把内存里 23MB 的 ONNX 模型卸掉，
-        //   于是下一条 QQ 消息要冷加载（好几秒）。用户感知就是「面板一开，她就变笨几秒」。
         var resetP = (opts && opts.reset === true)
           ? fetch('api/qqbot-settings/local-model/reset', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }).catch(function () { /* reset 失败也继续查 */ })
           : Promise.resolve()
-        // ★ Batch 2.7①：4 个 fetch 合并成一次 Promise.all + 一次 paintBody。
-        //   原来是四个独立的 .then(paintBody) ⇒ 连着闪 4 下、还把正在输入的焦点冲掉。
         Promise.all([
           resetP.then(function () { return fetch('api/qqbot-settings/local-model/status' + nsq) })
             .then(function (r) { return r.json() })
@@ -3875,9 +3909,9 @@ var QQS_THEME_CSS = [
             .then(function (r) { return r.json() })
             .then(function (d) { state.valueScores = d && d.ok ? d : { items: [], total: 0 } })
             .catch(function () { state.valueScores = { items: [], total: 0 } }),
-        ]).then(function () { loadAffinity() })
-          .then(function () { state.lmBusy = false; paintBody() })
-          .catch(function () { state.lmBusy = false; paintBody() })
+        ]).then(function () { return loadAffinity() })
+          .then(function () { state.lmBusy = false; if (open && state.tab === 'session') paintBody() })
+          .catch(function () { state.lmBusy = false; if (open && state.tab === 'session') paintBody() })
         // 每 10 秒局部刷新一次评分列表(只换 #dk-vs-box 内容, 不整块重绘 → 不闪)
         if (state.lmTimer) clearInterval(state.lmTimer)
         state.lmTimer = setInterval(refreshScoreList, 10000)
@@ -3944,7 +3978,8 @@ var QQS_THEME_CSS = [
             if (apNext) lm2.attachmentPassthrough = apNext   // 附件唤醒(账号级): 保存后立刻回填, 否则重绘又跳回默认勾选
             state.lmCfg = lm2
             paintBody()
-            setTimeout(function () { loadLocalModel() }, 2000)
+            if (state.lmReloadTimer) clearTimeout(state.lmReloadTimer)
+            state.lmReloadTimer = setTimeout(function () { state.lmReloadTimer = null; loadLocalModel() }, 2000)
           } else if (hint) hint.textContent = '保存失败: ' + ((res && res.error) || '未知响应')
         }).catch(function (e) { if (hint) hint.textContent = '保存异常: ' + e.message })
       }
@@ -3988,7 +4023,8 @@ var QQS_THEME_CSS = [
                 state.lmCfg = Object.assign({}, state.lmCfg, { overrides: o2 })
               }
               paintBody()
-              setTimeout(function () { loadLocalModel() }, 2000)
+              if (state.lmReloadTimer) clearTimeout(state.lmReloadTimer)
+              state.lmReloadTimer = setTimeout(function () { state.lmReloadTimer = null; loadLocalModel() }, 2000)
             } else if (h) h.textContent = '恢复失败: ' + ((res && res.error) || '未知')
           }).catch(function (e) { if (h) h.textContent = '异常: ' + e.message })
         }
@@ -4075,7 +4111,7 @@ var QQS_THEME_CSS = [
             method: 'POST', headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ ns: state.ns }),
           }).then(function (r) { return r.json() }).then(function (d) {
-            if (d && d.ok) { hint('下载完成 ✓'); state.localModel = null; paintBody(); loadLocalModel() }
+            if (d && d.ok) { hint('下载完成 ✓'); state.localModel = null; paintBody(); loadLocalModel({ reset: true }) }
             else { hint('下载失败: ' + ((d && d.error) || JSON.stringify(d))); dlBtn.disabled = false }
           }).catch(function (e) { hint('下载异常: ' + e.message); dlBtn.disabled = false })
         }
@@ -4413,7 +4449,7 @@ var QQS_THEME_CSS = [
         bindBroadcastEvents()
       }
       function hubStatusText() {
-        if (state.hubSid) return '已设: 会话 ' + state.hubSid.slice(0, 8) + '… ← 各群群事件(入群申请/新成员/被拉群)汇总注入这里'
+        if (state.hubSid) return '已设: 会话 ' + esc(String(state.hubSid).slice(0, 8)) + '… ← 各群群事件(入群申请/新成员/被拉群)汇总注入这里'
         return '未设置: 群事件只在原群内提醒'
       }
       function hubHint(t) {
@@ -4512,37 +4548,23 @@ var QQS_THEME_CSS = [
         }).catch(function () { arHint('✗ 读取当前设置失败') })
       }
       function saveGroupAdmin() {
-        state.gaBusy = 'ga'; gaHint('保存中…'); arHint('保存中…')
+        state.gaBusy = 'ga'; gaHint('保存中…')
         var doSave = function () {
           var trySave = function (cur, rev) {
-            var patch = Object.assign({}, cur || {})
             var ga = Object.assign({}, (cur && cur.groupAdmin) || {}, {
               enabled: state.gaEnabled,
-          watchJoinRequests: state.gaWatch === true,
+              watchJoinRequests: state.gaWatch === true,
               pollJoinRequests: {
                 enabled: state.gaPoll,
                 intervalMin: state.gaInterval,
                 minCount: state.gaMinCount,
                 wakeLlm: state.gaPollWake,
               },
-              // ★ 2026-10-26 修（主人报「叉掉注入群管会话还是会注入」）：
-              //   hubNotify / notifyInGroup / wakeGroup 是 groupAdmin 的**顶层**字段
-              //   （见 config.ts 的 groupAdmin schema），原来错写进 pollJoinRequests 子对象里，
-              //   后端读顶层永远读不到 → UI 上取消勾选完全无效。
               hubNotify: state.gaHubNotify,
               notifyInGroup: state.gaNotifyGroup,
               wakeGroup: state.gaWakeGroup,
-              // 🔨 自动撤回(2026-10-20 主人定): 命中关键词/附件类型 → 立刻撤; mode 决定是否进 AI
-              autoRecall: {
-                enabled: state.arOn === true,
-                mode: state.arMode === 'drop' ? 'drop' : 'keep',
-                keywords: String(state.arKws || '').split('\n').map(function (s) { return s.trim() }).filter(Boolean),
-                kinds: (state.arKinds || []).slice(),
-                muteSeconds: Math.max(0, parseInt(state.arMute, 10) || 0),
-                dryRun: state.arDry === true,
-              },
             })
-            patch.groupAdmin = ga
+            var patch = { groupAdmin: ga }
             return fetch(UPDATE, {
               method: 'POST', headers: { 'content-type': 'application/json' },
               body: JSON.stringify({ ns: state.ns || undefined, patch: patch, expectedRevision: rev }),
@@ -4551,7 +4573,6 @@ var QQS_THEME_CSS = [
               if (d2 && d2.value) {
                 state.hubRev = d2.revision
                 gaHint('✓ 群组设置已保存(live 生效, 轮询无需重启)')
-                arHint('✓ 自动撤回已保存(live 生效，立刻按新规则执行)')
               } else {
                 gaHint('保存失败: ' + ((d2 && d2.error) || '未知错误') + (d2 && String(d2.error || '').indexOf('changed since') >= 0 ? '(冲突, 请重试)' : ''))
                 arHint('✗ 保存失败: ' + ((d2 && d2.error) || '未知错误'))
@@ -4667,7 +4688,10 @@ var QQS_THEME_CSS = [
         // (2026-09-10 修复: 原实现一律挡, paintBody 的静默请求在飞时用户点"确认群发"会被吞 → 任务一直 queued 发不出去)
         if (bcTaskLoading && !advance) return
         bcTaskLoading = true
-        api('group/broadcast/list' + (advance ? '' : '?noadvance=1')).then(function (d) {
+        var qParts = []
+        if (state.ns) qParts.push('ns=' + encodeURIComponent(state.ns))
+        if (!advance) qParts.push('noadvance=1')
+        api('group/broadcast/list', qParts.join('&')).then(function (d) {
           if (d && d.ok && Array.isArray(d.tasks)) {
             state.bcTasks = d.tasks
             if (silent !== true) paintBody()
@@ -5098,6 +5122,16 @@ var QQS_THEME_CSS = [
       }
       function paintBody() {
         if (!panel || !open) return
+        if (state.tab !== 'session') {
+          if (state.lmTimer) { clearInterval(state.lmTimer); state.lmTimer = null }
+          if (state.lmReloadTimer) { clearTimeout(state.lmReloadTimer); state.lmReloadTimer = null }
+        }
+        if (state.tab !== 'hammer' && state.qunPollTimer) {
+          clearInterval(state.qunPollTimer); state.qunPollTimer = null
+        }
+        if (state.tab !== 'broadcast' && state.bcAdvTimer) {
+          clearInterval(state.bcAdvTimer); state.bcAdvTimer = null
+        }
         // 让模块级的 ensureDockExtTabs 能触发重绘（它拿不到这个闭包）
         try { window.__qqsPaintBody = paintBody } catch (e) { /* ignore */ }
         // ★ 2026-10-27 修（主人问：上方明明已命中当前会话，为什么扩展还拿不到）：
