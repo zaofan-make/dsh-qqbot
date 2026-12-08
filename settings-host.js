@@ -817,21 +817,20 @@ export function apply(ctx) {
     return yamlScalar(b && b.cfg && b.cfg.settingsNs) === want || yamlScalar(b && b.id) === want;
   }
   /**
-   * 该实例在**自有存储**里保存过的数据根（2026-12-05 · 反重力复审 Q5）。
-   *
-   * 面板改 `cwd` / `dataRoot` 只写自有存储（`writeOwnSettings`），**不写 patch**。
-   * 所以"账号换过数据根、patch 还是老的"这种情况，只读 patch 会把设置写进旧根 ——
-   * 而且首次保存时没有"旧归属"能兜住它。这里纯只读、无副作用；没配过就返回空串回落 patch。
+   * 计算实例的有效数据根：先逐字段合并自有存储与 patch（own.dataRoot || patch.dataRoot，
+   * own.cwd || patch.cwd），再按 dataRoot 优先于 cwd/dshqqbot 推导（与 src/index.ts + dataRootOf 同口径）。
+   * 面板改 `cwd` / `dataRoot` 只写自有存储不写 patch，但若 patch 配了 dataRoot 而自有存储只写了 cwd，
+   * 合并后 dataRoot 仍有效，不能被 own.cwd/dshqqbot 误覆盖。
    */
-  function ownRootOf(b) {
+  function effectiveRootOf(b) {
     try {
-      const key = yamlScalar(b && b.cfg && b.cfg.settingsNs) || yamlScalar(b && b.id) || '';
-      if (!key) return '';
-      const o = readOwnSettings(key);
-      if (!o || typeof o !== 'object') return '';
-      const dr = String(o.dataRoot || '').trim();
+      const cfg = (b && b.cfg) || {};
+      const key = yamlScalar(cfg.settingsNs) || yamlScalar(b && b.id) || '';
+      const o = key ? readOwnSettings(key) : null;
+      const own = (o && typeof o === 'object') ? o : {};
+      const dr = String(own.dataRoot || '').trim() || yamlScalar(cfg.dataRoot);
       if (dr) return dr;
-      const cw = String(o.cwd || '').trim();
+      const cw = String(own.cwd || '').trim() || yamlScalar(cfg.cwd);
       if (cw) return join(absCwd(cw) || cw, 'dshqqbot');
     } catch { /* ignore */ }
     return '';
@@ -888,28 +887,15 @@ export function apply(ctx) {
       // 解析会回退到第一个启用实例（多实例下就是写进别人家）。
       const scoped = want ? botsAll.filter((b) => nsMatches(b, want)) : [];
       const bots = scoped.length ? scoped : botsAll;
-      // ★ 2026-12-05（反重力复审 Q5 补漏）+ 2026-12-08（CodeRabbit r4838702730）：
-      //   无论是启用实例还是显式指定的禁用/离线实例，**自有存储一律优先于 patch** ——
-      //   面板改 cwd/dataRoot 只写自有存储不写 patch，绝不能因 disabled 跳过自有设置而退回旧 patch 路径。
-      const enabledBots = bots.filter((x) => x && !x.disabled);
-      for (const b of enabledBots) {
-        const ownRoot = ownRootOf(b);
-        if (ownRoot) return ownRoot;
+      // ★ 2026-12-05（反重力复审 Q5）+ 2026-12-08（CodeRabbit）：
+      //   先启用实例、后禁用/离线实例；每个实例先逐字段合并自有存储与 patch（dataRoot 优先于 cwd/dshqqbot）。
+      for (const b of bots.filter((x) => x && !x.disabled)) {
+        const root = effectiveRootOf(b);
+        if (root) return root;
       }
-      for (const b of enabledBots) {
-        const cfg = b.cfg || {};
-        if (cfg.dataRoot) return String(cfg.dataRoot);
-        if (cfg.cwd) return join(absCwd(cfg.cwd) || String(cfg.cwd), 'dshqqbot');   // 与 DEFAULT_DATA_SUBDIR 一致
-      }
-      const disabledBots = bots.filter((x) => x && x.disabled);
-      for (const b of disabledBots) {
-        const ownRoot = ownRootOf(b);
-        if (ownRoot) return ownRoot;
-      }
-      for (const b of disabledBots) {
-        const cfg = b.cfg || {};
-        if (cfg.dataRoot) return String(cfg.dataRoot);
-        if (cfg.cwd) return join(absCwd(cfg.cwd) || String(cfg.cwd), 'dshqqbot');   // 与 DEFAULT_DATA_SUBDIR 一致
+      for (const b of bots.filter((x) => x && x.disabled)) {
+        const root = effectiveRootOf(b);
+        if (root) return root;
       }
 
       // ★ 2026-10-30 修 issue #33：**实例没写 cwd/dataRoot 时也要能推出来**。

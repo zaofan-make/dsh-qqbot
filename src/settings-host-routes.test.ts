@@ -117,7 +117,16 @@ describe('QQBot settings host routes', () => {
       `        dataRoot: '${oldRoot.replace(/'/g, "''")}'`,
       '',
     ].join('\n'));
-    // Save own settings overriding dataRoot to newRoot (simulating panel save without touching patch)
+    // Case 1: own settings only sets cwd (no dataRoot) while patch still sets dataRoot -> patch dataRoot wins
+    expect(await request('POST', '/api/qqbot-settings/update', {
+      ns: 'reminders-b',
+      patch: { cwd: join(root, 'work-b') },
+    })).toMatchObject({ status: 200 });
+    const resKeepPatchDataRoot = await request('GET', '/api/qqbot-settings/timers?ns=im-qqbot-2');
+    expect(resKeepPatchDataRoot.status).toBe(200);
+    expect(resKeepPatchDataRoot.body.jobs.map((j: { id: string }) => j.id)).toEqual(['old-job']);
+
+    // Case 2: own settings explicitly overrides dataRoot to newRoot -> own dataRoot wins
     expect(await request('POST', '/api/qqbot-settings/update', {
       ns: 'reminders-b',
       patch: { dataRoot: newRoot },
