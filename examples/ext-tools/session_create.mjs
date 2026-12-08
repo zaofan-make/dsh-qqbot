@@ -82,6 +82,9 @@ agent_preset: { type: 'string', description: '人设（agent 预设）：收**�
     if (String(args?.action ?? 'create').trim().toLowerCase() === 'list_models') {
       // 数据源：宿主的 `llm` 服务（和 qqbot 的 /model 命令同源，见 model-resolver.listModels
       // 里的 `getService('llm')`：llm.listProviders() → llm.listModels(provider)）。
+  // ★ 2026-12-08（C5 修）：提到**首次使用之前** —— 下面那一行就要调 svc()，
+  //   而它原来声明在 L125（又不在同一个函数作用域的引入区）⇒ 路径一进就 TDZ `ReferenceError: Cannot access svc before initialization`。
+    const svc = (k) => { try { return root.get(k); } catch { return undefined; } };
       const llm = (typeof root?.get === 'function' ? root.get('llm') : null) ?? svc('llm');
       try {
         if (!llm || typeof llm.listProviders !== 'function') {
@@ -122,7 +125,6 @@ agent_preset: { type: 'string', description: '人设（agent 预设）：收**�
         return { ok: false, msg: 'list_models 失败: ' + String(e?.message ?? e) };
       }
     }
-    const svc = (k) => { try { return root.get(k); } catch { return undefined; } };
     const sc = svc('sessionController');
     if (!sc || typeof sc.create !== 'function') {
       return { ok: false, msg: '宿主没有可用的 sessionController.create()（跨会话创建就靠它；请确认 dsh web 宿主版本）' };

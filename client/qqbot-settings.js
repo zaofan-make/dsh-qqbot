@@ -2152,7 +2152,11 @@ window.__ModuleLoader__.load({
         //   一份**全量 patch**，等于每次点保存都用本页载入时的 cfg 快照把其它设置整体重写一遍 ——
         //   在别的页面改完设置再回来点保存，那些改动就被顶回去（与 2.4 同属读写错位）。
         //   顺带修：函数签名收了 listOverride 却从没用过，永远保存 state 里的 targets()。
-        var patch = { schedule: { targets: listOverride || targets() } }
+        // ★ 2026-12-08（C1 修）：这里原来写 `listOverride || targets()` —— 而按钮是 `onClick: save`，
+        //   React 会把 SyntheticBaseEvent 当第一个参数传进来（truthy）⇒ targets 变成带循环引用的
+        //   事件对象 ⇒ 下面 JSON.stringify 同步抛 `Converting circular structure to JSON`，请求发不出去，
+        //   界面永久卡在「保存中…」。定时唤醒保存 100% 瘫痪。（同类坑 AccountsPage 的 save 早就修过。）
+        var patch = { schedule: { targets: Array.isArray(listOverride) ? listOverride : targets() } }
         fetch(UPDATE, {
           method: 'POST', headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ patch: patch, expectedRevision: rev, ns: _wkNs || undefined }),

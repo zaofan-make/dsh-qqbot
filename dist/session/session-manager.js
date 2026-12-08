@@ -39,7 +39,7 @@ import { SettingsReader } from '../model/settings-reader.js';
 import { ModelResolver } from '../model/model-resolver.js';
 import { IdleEvictor } from './idle-evictor.js';
 import { markTurnAborted } from '../gateway/debounce.js';
-import { apply as mountChannelTools, readContextPending, clearContextPending, readReadySummary, dropReadySummary, promoteContextSummary, hasUnpromotedSummary, summaryFingerprint, syncChannelScopedTools, ensureExtToolsGlobal, applyExtToolVisibility, instanceTagOfManager, setCtxEnv } from '../channel-tools.js';
+import { apply as mountChannelTools, readContextPending, clearContextPending, readReadySummary, dropReadySummary, promoteContextSummary, summaryFingerprint, normalizeKeep, syncChannelScopedTools, ensureExtToolsGlobal, applyExtToolVisibility, instanceTagOfManager, setCtxEnv } from '../channel-tools.js';
 /**
  * ★★ 2026-12-08（CodeRabbit 第五轮 · 重构）：把"压缩水位之内"的摘要**合并成一条**注入。
  *
@@ -2019,15 +2019,17 @@ export class SessionManager {
                         if (sk0 && (!Number.isFinite(currentStep) || currentStep <= 1)) {
                             const drS = this.resolveDataRootSmart();
                             if (drS) {
-                                const ready = readReadySummary(drS, sk0);
+                                const sidS = String(agent?.session?.id ?? '');
+                                // ★ C4：带上会话 id —— 同名 key 下可能是**旧历史会话**的摘要，那不是我们的
+                                const ready = readReadySummary(drS, sk0, sidS);
                                 if (ready) {
-                                    const mk = '[ctxsum:' + summaryFingerprint(ready) + ']';
+                                    const mk = '[ctxsum:' + summaryFingerprint(ready.text) + ']';
                                     if (summaryInSurface(agent, mk)) {
                                         dropReadySummary(drS, sk0);
                                         this.logger?.info?.('[contextless] 摘要已确认交付，清掉文件 session=' + sk0);
                                     }
                                     else {
-                                        injectContextSummaries(ready, mk, dec, p, this.logger);
+                                        injectContextSummaries(ready.text, mk, dec, p, this.logger);
                                     }
                                 }
                             }
@@ -2335,10 +2337,9 @@ export class SessionManager {
                             // ★ 2026-12-08（CodeRabbit）：工具端已经能写出 `keep: 0`（全清），但这里 `|| 3`
                             //   又把 0 变回 3 ⇒ **端到端等于没修**（显式全清最终还是留三条，历史不足时还会直接跳过）。
                             //   显式判缺省：只有"没给"（undefined / null / NaN）才回落 3，0 原样传下去。
-                            const keepRaw = Number(req.keep);
-                            const keep = req.mode === 'drop'
-                                ? 0
-                                : (Number.isFinite(keepRaw) ? Math.max(0, Math.trunc(keepRaw)) : 3);
+                            // ★ 2026-12-08（M1 修）：`Number(null)` / `Number('')` / `Number(false)` 都是 0，
+                            //   模型传 `keep: null`（只想表达"用默认"）会被当成 **全清历史**。用 normalizeKeep 显式归一。
+                            const keep = req.mode === 'drop' ? 0 : normalizeKeep(req.keep, 3);
                             const done = await trimHistoryForContextless(agent, keep, this.logger, (() => { try {
                                 return this.ctx;
                             }
@@ -2355,20 +2356,29 @@ export class SessionManager {
                                 //   ⇒ 刚注进去的立刻被裁掉，等于白注。摘要由上面的注入段在**下一回合 step1** 交付。
                                 //   摘要本身存在**独立文件**里（context_compact 写的），新压缩请求不会覆盖它 ⇒
                                 //   这里只清掉压缩请求，不碰摘要文件。
-                                // ★★ 2026-12-08（重构 · 极简版）：压缩**成功**了 → 把摘要 `.txt` 改名成 `.ready.txt`。
-                                //   改名本身就是"压缩已完成"的凭证（原子的一个 syscall），不需要水位、不需要 phase。
-                                //   · 没有摘要 → 改名无事可做，直接清 pending；
-                                //   · 有摘要但改名失败（权限/磁盘）→ **不清 pending**，下回合原样再试一次。
+                                // ★★ 2026-12-08（C2 修）：压缩**这一回合**就把摘要念给模型。
+                                //   原来 promote 完还要等下一回合才注入，而本回合的历史刚被清光 ⇒
+                                //   Turn N+1 整整一回合是失忆的（用户说"继续吧"，AI 一片空白）。
+                                //   现在 promote 成功就立刻插进本回合的 dec.messages。
+                                //   ⚠️ 文件**先别删**：交给下一回合按 surface 复核，确认到了才删 ——
+                                //      万一本回合被取消（消息被宿主丢弃），下回合还能重注一次。
+                                // ★★ 2026-12-08（C3 修）：压缩**已经真做了**（done===true），pending 必须无条件清掉。
+                                //   原来 promote 失败就保留 pending ⇒ 下回合再跑一次 trim：
+                                //     · keep:0 → 把刚聊的新一轮也清空；
+                                //     · keep:3 → 消息数不足直接返回 false，摘要永久卡死，还会让
+                                //       willConsumePending 一直为真、持续堵住分段压缩。
+                                //   提升失败不影响正确性：`.summary.txt` 还在，下次压缩成功时会再提。
                                 const promoted = promoteContextSummary(dataRootSmart, skSmart);
-                                const stillPending = hasUnpromotedSummary(dataRootSmart, skSmart);
-                                if (promoted)
-                                    this.logger?.info?.('[contextless] 摘要已就绪，下回合开头注入一次: session=' + skSmart);
-                                if (!stillPending) {
-                                    clearContextPending(dataRootSmart, skSmart);
+                                if (promoted) {
+                                    const sidNow = String(agent?.session?.id ?? '');
+                                    const justReady = readReadySummary(dataRootSmart, skSmart, sidNow);
+                                    if (justReady) {
+                                        const mk = '[ctxsum:' + summaryFingerprint(justReady.text) + ']';
+                                        injectContextSummaries(justReady.text, mk, dec, p, this.logger);
+                                        this.logger?.info?.('[contextless] 压缩成功 → 摘要已在本回合注入（下回合按 surface 复核）session=' + skSmart);
+                                    }
                                 }
-                                else {
-                                    this.logger?.warn?.('[contextless] 摘要提升失败 → 保留 pending 下回合重试: session=' + skSmart);
-                                }
+                                clearContextPending(dataRootSmart, skSmart);
                                 this.logger?.info?.('[contextless] 已执行 AI 登记的 ' + String(req.mode) + '（keep=' + keep + ', session=' + skSmart + '）');
                             }
                             else {

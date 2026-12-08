@@ -28,21 +28,37 @@ export declare function clearContextPending(dataRoot: string, sessionKey: string
  */
 export declare function summaryFingerprint(text: string): string;
 /**
+ * 归一化 `keep`。
+ * ★ 2026-12-08（M1 修）：原来只判 `Number.isFinite(Number(raw))` —— 而 `Number(null)` /
+ *   `Number('')` / `Number(false)` **都是 0**，于是模型传 `keep: null`（它只是想表达"用默认"）
+ *   会被当成 **0 = 把历史全清**。这里显式判：只有真的数字（或非空数字字符串）才采信。
+ */
+export declare function normalizeKeep(raw: unknown, dflt?: number): number;
+/**
  * 写入摘要（**覆盖式**，跟 `note_to_self` 一个路子：AI 只会写最新的一份，旧的没意义）。
+ * ★ 2026-12-08（C4 修）：内容存 JSON 并带 `sessionId` —— 文件只按 sessionKey 命名，
+ *   而 `/new` 之后旧历史会话仍映射到同一个 sessionKey：不绑会话 id 的话，
+ *   ① 新会话会吃掉旧会话留下的摘要；② 打开旧历史会话发两句，会把它当成"自己的"确认后删盘，
+ *   当前会话的摘要就永久丢了。
  * @returns 写成功与否；调用方必须看返回值：写失败就别登记压缩。
  */
-export declare function writeContextSummary(dataRoot: string, sessionKey: string, text: string): boolean;
+export declare function writeContextSummary(dataRoot: string, sessionKey: string, text: string, sessionId?: string): boolean;
 /**
  * 压缩**成功**后调用：把 `.summary.txt` 改名为 `.summary.ready.txt`（原子的一个 syscall）。
  * @returns true = 提升成功；false = 没有摘要，或改名失败（调用方据此决定要不要保留 pending）
  */
 export declare function promoteContextSummary(dataRoot: string, sessionKey: string): boolean;
-/** 还有一份「写了但压缩还没成功」的摘要吗？（用来决定压缩成功后能不能清 pending） */
+/** 读待注入摘要（只读，**绝不删**）。没有 / 属于别的会话 → undefined；调用方据返回值决定要不要动。 */
+export declare function readReadySummary(dataRoot: string, sessionKey: string, expectSessionId?: string): {
+    text: string;
+    at: number;
+} | undefined;
+/** 这条路（压缩前）的摘要是否存在（用来决定压缩成功后能不能清 pending） */
 export declare function hasUnpromotedSummary(dataRoot: string, sessionKey: string): boolean;
-/** 读待注入摘要（只读，不删）。没有 → undefined */
-export declare function readReadySummary(dataRoot: string, sessionKey: string): string | undefined;
-/** 交付完成（surface 里确认到了）→ 删掉 */
+/** 交付完成（surface 里确认到了、且属于本会话）→ 删掉 */
 export declare function dropReadySummary(dataRoot: string, sessionKey: string): void;
+/** 清掉"写了但压缩没成功"的摘要（配置改了 / 用户点了 drop，旧的那份已经作废） */
+export declare function clearUnpromotedSummary(dataRoot: string, sessionKey: string): void;
 export declare function setChannelBridge(b: QQChannel | undefined): void;
 /** 装载本插件时把 qqChannel 一并注入(由 dsh-qqbot setup 提供) */
 /**

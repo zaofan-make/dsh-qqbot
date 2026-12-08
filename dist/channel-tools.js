@@ -562,20 +562,74 @@ function isNoent(e) {
     return !!e && typeof e === 'object' && e.code === 'ENOENT';
 }
 /**
+ * 归一化 `keep`。
+ * ★ 2026-12-08（M1 修）：原来只判 `Number.isFinite(Number(raw))` —— 而 `Number(null)` /
+ *   `Number('')` / `Number(false)` **都是 0**，于是模型传 `keep: null`（它只是想表达"用默认"）
+ *   会被当成 **0 = 把历史全清**。这里显式判：只有真的数字（或非空数字字符串）才采信。
+ */
+export function normalizeKeep(raw, dflt = 3) {
+    if (raw === undefined || raw === null || typeof raw === 'boolean')
+        return dflt;
+    if (typeof raw === 'string' && raw.trim() === '')
+        return dflt;
+    const n = Number(raw);
+    if (!Number.isFinite(n))
+        return dflt;
+    return Math.max(0, Math.trunc(n));
+}
+/**
  * 写入摘要（**覆盖式**，跟 `note_to_self` 一个路子：AI 只会写最新的一份，旧的没意义）。
+ * ★ 2026-12-08（C4 修）：内容存 JSON 并带 `sessionId` —— 文件只按 sessionKey 命名，
+ *   而 `/new` 之后旧历史会话仍映射到同一个 sessionKey：不绑会话 id 的话，
+ *   ① 新会话会吃掉旧会话留下的摘要；② 打开旧历史会话发两句，会把它当成"自己的"确认后删盘，
+ *   当前会话的摘要就永久丢了。
  * @returns 写成功与否；调用方必须看返回值：写失败就别登记压缩。
  */
-export function writeContextSummary(dataRoot, sessionKey, text) {
+export function writeContextSummary(dataRoot, sessionKey, text, sessionId) {
     try {
         mkdirSync(ctxSummaryDir(dataRoot), { recursive: true });
+        const body = JSON.stringify({
+            id: summaryFingerprint(String(text ?? '')),
+            sessionId: String(sessionId ?? '').trim(),
+            text: String(text ?? ''),
+            at: Date.now(),
+        });
         const tmp = summaryTextPath(dataRoot, sessionKey) + '.tmp';
-        writeFileSync(tmp, String(text ?? ''), 'utf8');
+        writeFileSync(tmp, body, 'utf8');
         renameSync(tmp, summaryTextPath(dataRoot, sessionKey)); // 原子替换，不留半截文件
         return true;
     }
     catch (e) {
         sumDiag('write', sessionKey, e);
         return false;
+    }
+}
+/** 读一条摘要 JSON（内部用）：返回 undefined = 不存在；null = 存在但属于别的会话/内容坏 */
+function readSummaryFile(p, sessionKey, expectSessionId) {
+    let raw;
+    try {
+        raw = readFileSync(p, 'utf8');
+    }
+    catch (e) {
+        if (!isNoent(e))
+            sumDiag('read', sessionKey, e);
+        return undefined;
+    }
+    try {
+        const o = JSON.parse(raw);
+        const text = String(o?.text ?? '');
+        if (!text.trim())
+            return null;
+        const want = String(expectSessionId ?? '').trim();
+        const got = String(o?.sessionId ?? '').trim();
+        // ★ C4：会话 id 对不上 → 当"不属于我"（调用方**不许**因此删文件）
+        if (want && got && got !== want)
+            return null;
+        return { text, at: Number(o?.at) || 0 };
+    }
+    catch (e) {
+        sumDiag('read-json', sessionKey, e);
+        return null;
     }
 }
 /**
@@ -595,7 +649,12 @@ export function promoteContextSummary(dataRoot, sessionKey) {
         return false;
     }
 }
-/** 还有一份「写了但压缩还没成功」的摘要吗？（用来决定压缩成功后能不能清 pending） */
+/** 读待注入摘要（只读，**绝不删**）。没有 / 属于别的会话 → undefined；调用方据返回值决定要不要动。 */
+export function readReadySummary(dataRoot, sessionKey, expectSessionId) {
+    const got = readSummaryFile(summaryReadyPath(dataRoot, sessionKey), sessionKey, expectSessionId);
+    return got || undefined;
+}
+/** 这条路（压缩前）的摘要是否存在（用来决定压缩成功后能不能清 pending） */
 export function hasUnpromotedSummary(dataRoot, sessionKey) {
     try {
         return existsSync(summaryTextPath(dataRoot, sessionKey));
@@ -604,25 +663,22 @@ export function hasUnpromotedSummary(dataRoot, sessionKey) {
         return false;
     }
 }
-/** 读待注入摘要（只读，不删）。没有 → undefined */
-export function readReadySummary(dataRoot, sessionKey) {
-    try {
-        const t = readFileSync(summaryReadyPath(dataRoot, sessionKey), 'utf8');
-        return t.trim() ? t : undefined;
-    }
-    catch (e) {
-        if (!isNoent(e))
-            sumDiag('read-ready', sessionKey, e);
-        return undefined;
-    }
-}
-/** 交付完成（surface 里确认到了）→ 删掉 */
+/** 交付完成（surface 里确认到了、且属于本会话）→ 删掉 */
 export function dropReadySummary(dataRoot, sessionKey) {
     try {
         rmSync(summaryReadyPath(dataRoot, sessionKey), { force: true });
     }
     catch (e) {
         sumDiag('drop', sessionKey, e);
+    }
+}
+/** 清掉"写了但压缩没成功"的摘要（配置改了 / 用户点了 drop，旧的那份已经作废） */
+export function clearUnpromotedSummary(dataRoot, sessionKey) {
+    try {
+        rmSync(summaryTextPath(dataRoot, sessionKey), { force: true });
+    }
+    catch (e) {
+        sumDiag('clear-unpromoted', sessionKey, e);
     }
 }
 export function setChannelBridge(b) {
@@ -4127,7 +4183,7 @@ var contextCompactTool = defineTool({
         //   原来"一个 summary.json"在第 N+1 回合刚压完 S1、同一回合又登记 S2 时会把 S1 覆盖掉，
         //   S1 永远交付不了，而它描述的历史已经退出 surface。现在 S2 写自己那份，S1 的还在。
         if (summary) {
-            const okSum = writeContextSummary(r.dataRoot, r.sessionKey, summary);
+            const okSum = writeContextSummary(r.dataRoot, r.sessionKey, summary, execSessionId(exec) || undefined);
             if (!okSum) {
                 return {
                     ok: false,
@@ -4136,8 +4192,14 @@ var contextCompactTool = defineTool({
                 };
             }
         }
+        else {
+            // ★ 2026-12-08（M5 修）：这次没带 summary ⇒ 把上一次**还没被提升**的旧摘要清掉，
+            //   否则它会跟着下一次压缩一起被提上来，把作废的旧话题总结塞进新上下文里。
+            clearUnpromotedSummary(r.dataRoot, r.sessionKey);
+        }
         // ★ Batch 2.8②：原来写 `Number(a.keep) || 3` —— 合法值 0（= 全清）是 falsy，会被错变成 3。
-        writeContextPending(r.dataRoot, r.sessionKey, { mode: 'compact', keep: (() => { const n = Number(a.keep); return Number.isFinite(n) ? Math.max(0, Math.trunc(n)) : 3; })(), at: Date.now(), sessionId: execSessionId(exec) || undefined });
+        // ★ 2026-12-08（M1 修）：`Number(null)`/`Number('')`/`Number(false)` 都是 0 ⇒ 用 normalizeKeep。
+        writeContextPending(r.dataRoot, r.sessionKey, { mode: 'compact', keep: normalizeKeep(a.keep, 3), at: Date.now(), sessionId: execSessionId(exec) || undefined });
         if (noteText)
             appendContextMemo(r.dataRoot, r.sessionKey, noteText);
         return { ok: true, msg: '已登记压缩：下一个回合开始时执行'
