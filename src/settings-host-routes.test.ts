@@ -94,4 +94,40 @@ describe('QQBot settings host routes', () => {
     expect(await request('POST', '/api/qqbot-settings/timers/delete', { id: 'j1', ns: 'ghost-instance' })).toMatchObject({ status: 404 });
     expect(await request('POST', '/api/qqbot-settings/timers/toggle', { id: 'j1', enabled: false, ns: 'ghost-instance' })).toMatchObject({ status: 404 });
   });
+
+  it('uses own-settings dataRoot for disabled explicit instance instead of stale patch dataRoot', async () => {
+    const profile = join(root, 'profiles', 'web');
+    const oldRoot = join(root, 'old-b');
+    const newRoot = join(root, 'new-b');
+    mkdirSync(join(oldRoot, '.qqbot'), { recursive: true });
+    mkdirSync(join(newRoot, '.qqbot'), { recursive: true });
+    writeFileSync(join(oldRoot, '.qqbot', 'timers.json'), JSON.stringify({
+      jobs: [{ id: 'old-job', kind: 'daily', scope: 'private', peerId: 'u1', atTime: '09:00', prompt: 'old', createdAt: 1, enabled: true }],
+    }));
+    writeFileSync(join(newRoot, '.qqbot', 'timers.json'), JSON.stringify({
+      jobs: [{ id: 'new-job', kind: 'daily', scope: 'private', peerId: 'u1', atTime: '10:00', prompt: 'new', createdAt: 1, enabled: true }],
+    }));
+    writeFileSync(join(profile, 'cordis.patch.yml'), [
+      '- insert:',
+      "    - id: 'im-qqbot-2'",
+      "      name: '@zaofan/dsh-qqbot'",
+      '      disabled: true',
+      '      config:',
+      "        settingsNs: 'reminders-b'",
+      `        dataRoot: '${oldRoot.replace(/'/g, "''")}'`,
+      '',
+    ].join('\n'));
+    // Save own settings overriding dataRoot to newRoot (simulating panel save without touching patch)
+    expect(await request('POST', '/api/qqbot-settings/update', {
+      ns: 'reminders-b',
+      patch: { dataRoot: newRoot },
+    })).toMatchObject({ status: 200 });
+
+    const res = await request('GET', '/api/qqbot-settings/timers?ns=im-qqbot-2');
+    expect(res.status).toBe(200);
+    expect(res.body.jobs.map((j: { id: string }) => j.id)).toEqual(['new-job']);
+
+    // Restore empty patch for any subsequent tests
+    writeFileSync(join(profile, 'cordis.patch.yml'), '[]\n');
+  });
 });
