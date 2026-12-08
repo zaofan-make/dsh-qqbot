@@ -62,6 +62,59 @@ describe('IdleEvictor lifecycle', () => {
     evictor.dispose();
   });
 
+  it('长工具跑 35 分钟、期间零事件，也不会被回收（默认配置）', () => {
+    // ★ 2026-12-08（CodeRabbit Major）：`tool/call` 只在**开跑时**刷一次 turnProgressAt。
+    //   一个老老实实跑 35 分钟、中间一个事件都没有的工具，如果只靠 isTurnStale（20 分钟）判，
+    //   第 21 分钟就会被 agent.cancel 掉 —— 用户看到"任务半路没了"。
+    //   保护窗口取 max(timeoutMs*4, TURN_STALE_MS) = max(120min, 20min) = 120min。
+    vi.useFakeTimers();
+    const onEvict = vi.fn();
+    const now = Date.now();
+    const sessions = new Map([['k', {
+      lastActivity: now - 35 * 60_000,
+      turnActive: true,
+      turnActiveAt: now - 35 * 60_000,
+      turnProgressAt: now - 35 * 60_000,   // 35 分钟零进展
+    } as never]]);
+    const evictor = new IdleEvictor(sessions, 30 * 60_000, onEvict);
+    evictor.check();
+    expect(onEvict).not.toHaveBeenCalled();
+    evictor.dispose();
+  });
+
+  it('回合真的卡死（超过 4 倍超时仍 active）才回收', () => {
+    vi.useFakeTimers();
+    const onEvict = vi.fn();
+    const now = Date.now();
+    const sessions = new Map([['k', {
+      lastActivity: now - 200 * 60_000,           // 200 分钟没动静
+      turnActive: true,
+      turnActiveAt: now - 200 * 60_000,
+      turnProgressAt: now - 200 * 60_000,
+    } as never]]);
+    const evictor = new IdleEvictor(sessions, 30 * 60_000, onEvict);
+    evictor.check();
+    expect(onEvict).toHaveBeenCalledTimes(1);
+    evictor.dispose();
+  });
+
+  it('面板把回收调到 1 分钟，长工具仍靠 20 分钟档位兜住', () => {
+    vi.useFakeTimers();
+    const onEvict = vi.fn();
+    const now = Date.now();
+    const sessions = new Map([['k', {
+      lastActivity: now - 35 * 60_000,
+      turnActive: true,
+      turnActiveAt: now - 35 * 60_000,
+      turnProgressAt: now - 35 * 60_000,
+    } as never]]);
+    const evictor = new IdleEvictor(sessions, 1 * 60_000, onEvict);   // 面板设 1 分钟
+    // 下限固定 60 分钟兜底 ⇒ 35 分钟的长工具**不该**被回收
+    evictor.check();
+    expect(onEvict).not.toHaveBeenCalled();
+    evictor.dispose();
+  });
+
   it('allows Node to exit naturally with an undisposed compiled evictor', () => {
     // Exercise the build users install, with real Node timers and no process.exit().
     const moduleUrl = new URL('../../dist/session/idle-evictor.js', import.meta.url).href;

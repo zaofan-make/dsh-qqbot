@@ -65,16 +65,23 @@ export class IdleEvictor {
     if (this.timeoutMs <= 0) return;
     for (const [key, record] of this.sessions) {
       const turnActive = (record as { turnActive?: boolean }).turnActive === true;
-      // ★★ 2026-12-08（CodeRabbit Major：不要用空闲超时限制活跃回合的总时长）：
-      //   活跃回合的豁免**不能用** `timeoutMs * 4` —— 那是按"闲置超时"推算的，
-      //   面板把它调到 1 分钟后，一个正常跑着的长任务 4 分钟就会被 cancel（用户看到"任务半路没了"）。
-      //   活跃回合改用**回合自身**的卡死判定：有宿主进展（tool/call、tool/result 刷新
-      //   turnProgressAt）就一直留着；真卡死（TURN_STALE_MS 内零进展）才回收。
-      if (turnActive) {
-        if (!isTurnStale(record, now)) continue;
-        // 落到这里 = 回合已判定卡死，交给下面按闲置规则处理
-      }
       const idleFor = now - record.lastActivity;
+      // ★★ 2026-12-08（CodeRabbit Major：不要把"等待长工具"当成可取消的卡死）：
+      //   活跃回合的保护要取**两者较大值**，不是替换：
+      //     ① 传统窗口 `timeoutMs * 4` —— 默认 30 分钟 ×4 = 120 分钟。
+      //        这是防"一个工具跑 35 分钟、期间一个事件都没有"：`tool/call` 只在开跑时刷一次
+      //        `turnProgressAt`，靠 isTurnStale（20 分钟）判的话第 21 分钟就会把它 cancel 掉。
+      //     ② 回合卡死判定 `isTurnStale()` —— 有 tool/result 之类进展就往后推。
+      //   面板把回收调到 1 分钟时，①只有 4 分钟，靠 ② 的 20 分钟兜住；反过来长工具靠 ① 兜住。
+      //   两条都过不去 = 既超了窗口、回合也确实很久没进展，才真回收。
+      //   ⚠️ 下限用**固定 60 分钟**，而不是 TURN_STALE_MS（20 分钟）：
+      //   面板把回收调到 1 分钟后，`timeoutMs*4` 只有 4 分钟，20 分钟的下限仍然会把
+      //   "跑了 35 分钟的工具"掐掉 —— 那正是这条意见要避免的。
+      //   60 分钟足够覆盖生图 / 长命令 / 子代理这类慢工具；真卡死的回合多留 40 分钟也无所谓
+      //   （它卡着并不占 CPU，只是占内存）。
+      const activeGuardMs = Math.max(this.timeoutMs * 4, 60 * 60_000);
+      if (turnActive && idleFor <= activeGuardMs) continue;
+      if (turnActive && !isTurnStale(record, now)) continue;
       if (idleFor > this.timeoutMs) {
         this.onEvict(key, record);
       }
