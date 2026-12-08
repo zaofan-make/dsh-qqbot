@@ -754,7 +754,11 @@ export function readReadySummary(dataRoot, sessionKey, expectSessionId) {
     //   带 sessionId 的新路径没读到，就回退试一次旧路径；`readSummaryFile` 会做会话校验，
     //   身份不符返回 mismatch ⇒ 这里什么都不做（既不删也不迁，别人的还是别人的）。
     //   校验通过就顺手 rename 到新路径 —— 下次直接命中，不用每次多探一个文件。
-    if (expectSessionId) {
+    // ★ 2026-12-08（CodeRabbit Major）：**只有带 tag 的文件确实不存在（missing）才迁移**。
+    //   升级后可能同时留了旧路径 A 和新路径 B；如果 B 只是临时 EACCES 读不出来、而目录仍可写，
+    //   拿 A 去 rename 会把 B 直接覆盖掉 —— B 的待交付正文就没了。
+    //   遇到 error / mismatch / corrupt 一律不动目标文件（只把 A 留在原地）。
+    if (got.kind === 'missing' && expectSessionId) {
         const legacy = summaryReadyPath(dataRoot, sessionKey);
         if (legacy !== tagged) {
             const old = readSummaryFile(legacy, sessionKey, expectSessionId);
@@ -808,28 +812,6 @@ export function clearUnpromotedSummary(dataRoot, sessionKey, expectSessionId) {
         sumDiag('clear-unpromoted', sessionKey, e);
     }
 }
-/**
- * ★ 2026-12-08（CodeRabbit Outside diff 修）：**「裁剪已完成、摘要待提升」的恢复状态**。
- *
- *   历史已经裁掉了（不可逆），可 `promoteContextSummary()` 这一下失败（文件被占用 / 权限），
- *   而调用方又必须把 pending 清掉（否则下一回合会**再裁一次**）。
- *   于是摘要就卡在 `.summary.txt` 里，没有任何人再去提升它。
- *   ⇒ 落一个极小的恢复标记，后续回合**只重试提升**，绝不再触发裁剪。
- */
-export function markSummaryNeedPromote(dataRoot, sessionKey, sessionId, inlineSummary) {
-    try {
-        mkdirSync(ctxSummaryDir(dataRoot), { recursive: true });
-        // ★ 2026-12-08（CodeRabbit Major）：**内联摘要的正文也存进来**。
-        //   内联摘要（`context_compact` 的 `summary` 参数）只活在 pending 里、没落 `.summary.txt`；
-        //   裁剪成功后如果 promote 失败、pending 又必须删掉，正文就彻底没了。
-        //   把正文塞进这个恢复文件，下回合直接拿它重试提升。
-        const rec = inlineSummary && typeof inlineSummary === 'object' ? inlineSummary : null;
-        atomicWriteFile(needPromotePath(dataRoot, sessionKey, sessionId), JSON.stringify(rec ? { at: Date.now(), inline: rec } : { at: Date.now() }));
-    }
-    catch (e) {
-        sumDiag('need-promote-write', sessionKey, e);
-    }
-}
 export function hasSummaryNeedPromote(dataRoot, sessionKey, sessionId) {
     try {
         return existsSync(needPromotePath(dataRoot, sessionKey, sessionId));
@@ -838,26 +820,106 @@ export function hasSummaryNeedPromote(dataRoot, sessionKey, sessionId) {
         return false;
     }
 }
-/** 读恢复标记：拿到里面可能携带的**内联摘要正文**（没有就返回 undefined） */
 export function readSummaryNeedPromote(dataRoot, sessionKey, sessionId) {
+    let raw;
     try {
-        const raw = readFileSync(needPromotePath(dataRoot, sessionKey, sessionId), 'utf8');
-        const o = JSON.parse(raw);
-        return o && typeof o === 'object' ? o : { at: 0 };
+        raw = readFileSync(needPromotePath(dataRoot, sessionKey, sessionId), 'utf8');
     }
     catch (e) {
-        if (!isNoent(e))
-            sumDiag('need-promote-read', sessionKey, e);
-        return undefined;
+        if (isNoent(e))
+            return { kind: 'missing' };
+        sumDiag('need-promote-read', sessionKey, e);
+        return { kind: 'error' };
     }
-}
-export function clearSummaryNeedPromote(dataRoot, sessionKey, sessionId) {
     try {
-        rmSync(needPromotePath(dataRoot, sessionKey, sessionId), { force: true });
+        const o = JSON.parse(raw);
+        const state = { at: Number(o?.at) || 0, items: [], needFile: !!o?.needFile };
+        const arr = Array.isArray(o?.items) ? o.items : (o?.inline ? [o.inline] : []);
+        for (const it of arr) {
+            const v = validateSummaryRecord(it, sessionId);
+            if (v.kind === 'ok') {
+                const i = state.items.findIndex((x) => x.id === v.record.id);
+                if (i >= 0)
+                    state.items[i] = v.record;
+                else
+                    state.items.push(v.record);
+            }
+        }
+        return { kind: 'ok', state };
     }
-    catch { /* ignore */ }
+    catch (e) {
+        sumDiag('need-promote-json', sessionKey, e);
+        return { kind: 'error' };
+    }
 }
-/** 会话换代（/new 不继承）或移除时，清理属于旧会话的压缩登记与摘要残留 */
+/**
+ * 登记"待提升"。**按 id 增量 upsert，不整文件覆盖**。
+ * @param inlineSummary 给了就按 id 存进 items；没给则置 `needFile`（磁盘上的 `.summary.txt` 待提升）
+ */
+export function markSummaryNeedPromote(dataRoot, sessionKey, sessionId, inlineSummary) {
+    try {
+        mkdirSync(ctxSummaryDir(dataRoot), { recursive: true });
+        const prev = readSummaryNeedPromote(dataRoot, sessionKey, sessionId);
+        // 读不出来（error）就别盲写 —— 那会把还没提升的旧项冲掉
+        if (prev.kind === 'error') {
+            sumDiag('need-promote-write-skip', sessionKey, 'read-error');
+            return;
+        }
+        const state = prev.kind === 'ok' ? prev.state : { items: [] };
+        state.at = Date.now();
+        if (inlineSummary) {
+            const v = validateSummaryRecord(inlineSummary, sessionId);
+            if (v.kind === 'ok') {
+                const i = state.items.findIndex((x) => x.id === v.record.id);
+                if (i >= 0)
+                    state.items[i] = v.record;
+                else
+                    state.items.push(v.record);
+            }
+            else {
+                state.needFile = true; // 内联内容本身不合法 → 退回"文件待提升"
+            }
+        }
+        else {
+            state.needFile = true;
+        }
+        atomicWriteFile(needPromotePath(dataRoot, sessionKey, sessionId), JSON.stringify(state));
+    }
+    catch (e) {
+        sumDiag('need-promote-write', sessionKey, e);
+    }
+}
+/**
+ * 清理待提升记录。
+ * @param doneKey 不传 = **整删**（`/new` 换代等场景）；
+ *                传 `'file'` = 只清掉 needFile 标记；传摘要 id = 只摘那一项。
+ *                只有"读完确认已无内容"才真正删文件 —— 读失败(missing/error)一律不动。
+ */
+export function clearSummaryNeedPromote(dataRoot, sessionKey, sessionId, doneKey) {
+    const p = needPromotePath(dataRoot, sessionKey, sessionId);
+    try {
+        if (!doneKey) {
+            rmSync(p, { force: true });
+            return;
+        }
+        const prev = readSummaryNeedPromote(dataRoot, sessionKey, sessionId);
+        if (prev.kind !== 'ok')
+            return; // missing：没得清；error：绝不误删
+        const state = prev.state;
+        if (doneKey === 'file')
+            state.needFile = false;
+        else
+            state.items = state.items.filter((x) => x.id !== doneKey);
+        if (state.items.length === 0 && !state.needFile) {
+            rmSync(p, { force: true });
+            return;
+        }
+        atomicWriteFile(p, JSON.stringify({ ...state, at: Date.now() }));
+    }
+    catch (e) {
+        sumDiag('need-promote-clear', sessionKey, e);
+    }
+}
 export function clearSessionCompactArtifacts(dataRoot, sessionKey, expectSessionId) {
     clearContextPending(dataRoot, sessionKey, expectSessionId);
     clearUnpromotedSummary(dataRoot, sessionKey, expectSessionId);

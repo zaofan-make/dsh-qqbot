@@ -5706,7 +5706,7 @@ if (byFile.size === 0) byFile.set(storePath, {});
 1. **React `onClick: save` 参数污染**：`save(listOverride)` 必须判 `Array.isArray(listOverride)`，否则按钮点击传进 `SyntheticBaseEvent` 直接 `JSON.stringify` 循环引用崩盘；
 2. **`settings-host.js` `group/accounts` 与 `mergeDeepOne`**：仅 `11255` 判死（按 `${bot.id}:${gid}` 分键缓存，重加回时自动放行）；仅 `checkedCount > 0` 才原子重读合并回写 `groups.json`（绝不在 `map.size === 0` 时覆盖空表）；`mergeDeepOne` 跳过 `__proto__`/`constructor`/`prototype` 并对新增子对象递归剥离 `SECRET_MASK`；
 3. **多账号隔离、离线实例数据根与定时器生命周期**：
-   - `timers` 路由（`GET/POST /timers`、`/timers/toggle`、`/timers/delete`）对显式 `ns` 先校验 `isKnownNs()`，优先按 `settingsNsFor(ns)` 命中 `findScheduleStoreByNs()`（运行中实例），未运行时走 `effectiveRootOf(b)`（先逐字段合并 `own.dataRoot || patch.dataRoot` 与 `own.cwd || patch.cwd`，再按 `dataRoot` 优先于 `cwd/dshqqbot` 推导，启用/禁用实例同口径），定位不到一律返回 `404`，绝不回退首实例；
+   - `timers` 路由（`GET/POST /timers`、`/timers/toggle`、`/timers/delete`）对显式 `ns` 先校验 `isKnownNs()`，优先按 `settingsNsFor(ns)` 命中 `findScheduleStoreByNs()`（运行中实例），未运行时走 `effectiveRootOf(b)`（先按**字段存在性**（`hasOwnProperty`）逐字段合并 `dataRoot` 与 `cwd`——自有配置显式设为空串**也会覆盖** `patch`、不回退；合并后再按非空 `dataRoot` 优先，否则取合并后的 `cwd`（仍为空时退回 `process.cwd()`）拼 `dshqqbot`，启用/禁用实例同口径），定位不到一律返回 `404`，绝不回退首实例；
      ⚠️ **`schedDir` 参数会绕过上述全部实例校验**（现状，不是假设）：`GET /timers` 与 `POST /timers`、`/timers/toggle`、`/timers/delete` **目前已经接受 `schedDir` 参数**，会在 `isKnownNs()` 校验**之前**直接打开指定目录 ⇒ 等价于"调用方自己指定了目录"，`isKnownNs` / `effectiveRootOf` 全部不生效。**不要再扩大暴露面**（新入口优先只收 `ns`）；若要加固面板安全，应当先收口这四个入口（拒绝外部传入的 `schedDir`），而不是在其它地方补校验。
    - `target-groups` 按 `ns` 分键存储；`broadcast/list` 尊重 `?noadvance=1`；`loadLocalModel` / `loadAffinity` 统一检查 `open && state.tab === 'session'` 并在切页/关面板/热重连（`window.__qqsDockCleanup`）清净全部定时器；
 4. **`package.json` peer 依赖与测试宿主**：

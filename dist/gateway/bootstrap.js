@@ -937,7 +937,9 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             // 表现为"文件明明在，命令却当普通文本进了上下文"。铺完当场重载一次命令。
             try {
                 const rl = await import('../features/ext-reload.js');
-                const r = await rl.reloadExtCommands();
+                // ★ 2026-12-08：**显式传 dataRoot** —— 多实例场景下不传只能命中"唯一那个"，
+                //   注册了多个实例时直接返回 error（等于白重载）。
+                const r = await rl.reloadExtCommands(dataRootOf(config));
                 if (r && typeof r === 'object' && 'error' in r) {
                     logger.debug?.('[im-qqbot] 铺完重载命令未生效: ' + String(r.error));
                 }
@@ -959,12 +961,8 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
     logger.info('[im-qqbot] expose:all 扩展工具：启动即注册（含重试）已启动');
     // ── 首次运行"见面礼"：本包自带的扩展示例铺到用户的扩展目录（2026-10-10 主人定）──
     //   ⚠️ **实际执行已合并到上面那段**（CodeRabbit Major：原来两处各调一次 seedExampleTools，
-    //   第二处拿到的是自己那次的计数，第一处的变更被吞掉）。这里只留说明，别再调一次。
+    //   第二处拿到的是自己那次的计数，第一处的变更被吞掉）。这里只留说明，不再有空的 IIFE。
     //   纪律不变：只补不覆盖（用户改过的同名文件一律不动），失败静默，绝不影响启动。
-    void (async () => {
-        // 已合并到上面的注册 IIFE —— 这里留空壳只是为了不打乱下面的启动顺序注释。
-        // 真的需要「再铺一次」时请改上面那段，不要在启动路径上重复扫盘。
-    })();
     // ── 启动钩子（ext-hooks，第四套扩展；2026-10-12）────────────────────────────
     //   `{dataRoot}/.qqbot-extensions/hooks/*.mjs` 里的模块在**插件启动时自动跑一次**
     //   （不需要任何调用方触发）—— 用途：恢复上次没跑完的长期任务、注册监听、起定时器、预取数据。

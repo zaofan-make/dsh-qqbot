@@ -72,7 +72,8 @@ const { fileURLToPath } = await import('node:url');
  * 于是每改一次本文件就会产生一个**新的模块实例**。若名单是模块局部的，
  * 改一次 lib 就把已登记的盯梢对象全丢了。放 globalThis 上跨实例共享。
  */
-const WATCHING_KEY = Symbol.for('dsh-qqbot.session-watch.watching');/**
+const WATCHING_KEY = Symbol.for('dsh-qqbot.session-watch.watching');
+/**
  * ★ 2026-10-13：**扩展工具侧注入的 sender/replyTarget**（跨模块实例共享）。
  *   工具 env 里**一定有**这两样（扩展工具 env = `{cwd, manager, sender, replyTarget, exec, ctx, logger}`），
  *   而插件根 ctx（handler 拿到的 root）上实测**拿不到** sender ⇒ 单靠 root 补不回 QQ 转发。
@@ -1009,13 +1010,20 @@ async function routeQuoteBack(root, inboundText, sourceSid) {
   //   又被当成活跃盯梢继续转发；② 它出现在 listWatching() 里。限流状态跟"是否盯梢"是两码事。
   // ★ 同时按时间窗口存**多条**文本（自环里内容是 A→B→A 交替，只比上一条永远拦不住），
   //   并在每次读写后裁掉过期条目，防长期运行内存涨大。
+  // ★★ 2026-12-08（CodeRabbit Minor）：**全表回收过期的 quoteGuard 条目**。
+  //   原来只在"再次引用同一个子会话"时清理自己的数组 ⇒ 引用过就再没碰过的会话
+  //   会带着完整引用文本永久留在全局 Map 里（unregister 也不删，否则未登记目标的窗口保护会失效）。
+  //   这里每次进来先全表洗一遍（体量很小，最多几十条），空了就整条 delete。
+  const now = Date.now();
+  for (const [k, v] of quoteGuard) {
+    v.quoteTexts = (Array.isArray(v.quoteTexts) ? v.quoteTexts : [])
+      .filter((x) => x && typeof x.text === 'string' && now - Number(x.at || 0) < 30_000);
+    v.quoteTimes = (Array.isArray(v.quoteTimes) ? v.quoteTimes : []).filter((ts) => now - Number(ts) < 20_000);
+    if (v.quoteTexts.length === 0 && v.quoteTimes.length === 0) quoteGuard.delete(k);
+  }
   let g = quoteGuard.get(childId);
   if (!g) { g = { quoteTexts: [], quoteTimes: [] }; quoteGuard.set(childId, g); }
-  const now = Date.now();
   const cleanInbound = String(inboundText ?? '').trim();
-  g.quoteTexts = (Array.isArray(g.quoteTexts) ? g.quoteTexts : [])
-    .filter((x) => x && typeof x.text === 'string' && now - Number(x.at || 0) < 30_000);
-  g.quoteTimes = (Array.isArray(g.quoteTimes) ? g.quoteTimes : []).filter((ts) => now - Number(ts) < 20_000);
   if (cleanInbound && g.quoteTexts.some((x) => x.text === cleanInbound)) {
     void swDiag('quote-dedup short=' + short + ' child=' + shortSessionId(childId));
     return;

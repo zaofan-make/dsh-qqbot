@@ -66,17 +66,45 @@ export declare function clearUnpromotedSummary(dataRoot: string, sessionKey: str
  *   历史已经裁掉了（不可逆），可 `promoteContextSummary()` 这一下失败（文件被占用 / 权限），
  *   而调用方又必须把 pending 清掉（否则下一回合会**再裁一次**）。
  *   于是摘要就卡在 `.summary.txt` 里，没有任何人再去提升它。
- *   ⇒ 落一个极小的恢复标记，后续回合**只重试提升**，绝不再触发裁剪。
+ *   ⇒ 落一个恢复文件，后续回合**只重试提升**，绝不再触发裁剪。
+ *
+ * ★★ 2026-12-08（CodeRabbit 两条 Major 合并改造）：**按摘要 id 增量管理，三态读取**。
+ *   原来只有一个 `{at, inline}` 槽位，两个坑：
+ *     ① `readSummaryNeedPromote` 读失败（EACCES/EIO）也返回 undefined，调用方当成"文件是空的"
+ *        ⇒ 把唯一存着正文的恢复文件删掉，权限恢复后也没得补；
+ *     ② A 还在恢复文件里等提升，后面的 B 失败会**整文件覆盖**掉 A；B 成功又整文件清空，
+ *        A 一起没了。
+ *   现在文件结构是 `{ at, items: [按 id 去重的内联摘要], needFile?: true }`，
+ *   读取返回 `ok / missing / error` 三态，写入按 id upsert，清理只摘掉成功的那一项。
+ */
+export interface NeedPromoteState {
+    at?: number;
+    items: ContextSummaryRecord[];
+    /** 是否还有磁盘上的 `.summary.txt` 待提升 */
+    needFile?: boolean;
+}
+export type ReadNeedPromoteResult = {
+    kind: 'ok';
+    state: NeedPromoteState;
+} | {
+    kind: 'missing';
+} | {
+    kind: 'error';
+};
+export declare function hasSummaryNeedPromote(dataRoot: string, sessionKey: string, sessionId?: string): boolean;
+export declare function readSummaryNeedPromote(dataRoot: string, sessionKey: string, sessionId?: string): ReadNeedPromoteResult;
+/**
+ * 登记"待提升"。**按 id 增量 upsert，不整文件覆盖**。
+ * @param inlineSummary 给了就按 id 存进 items；没给则置 `needFile`（磁盘上的 `.summary.txt` 待提升）
  */
 export declare function markSummaryNeedPromote(dataRoot: string, sessionKey: string, sessionId?: string, inlineSummary?: ContextSummaryRecord | null): void;
-export declare function hasSummaryNeedPromote(dataRoot: string, sessionKey: string, sessionId?: string): boolean;
-/** 读恢复标记：拿到里面可能携带的**内联摘要正文**（没有就返回 undefined） */
-export declare function readSummaryNeedPromote(dataRoot: string, sessionKey: string, sessionId?: string): {
-    at?: number;
-    inline?: ContextSummaryRecord;
-} | undefined;
-export declare function clearSummaryNeedPromote(dataRoot: string, sessionKey: string, sessionId?: string): void;
-/** 会话换代（/new 不继承）或移除时，清理属于旧会话的压缩登记与摘要残留 */
+/**
+ * 清理待提升记录。
+ * @param doneKey 不传 = **整删**（`/new` 换代等场景）；
+ *                传 `'file'` = 只清掉 needFile 标记；传摘要 id = 只摘那一项。
+ *                只有"读完确认已无内容"才真正删文件 —— 读失败(missing/error)一律不动。
+ */
+export declare function clearSummaryNeedPromote(dataRoot: string, sessionKey: string, sessionId?: string, doneKey?: string): void;
 export declare function clearSessionCompactArtifacts(dataRoot: string, sessionKey: string, expectSessionId?: string): void;
 export declare function setChannelBridge(b: QQChannel | undefined): void;
 /** 装载本插件时把 qqChannel 一并注入(由 dsh-qqbot setup 提供) */

@@ -3197,10 +3197,11 @@ export function apply(ctx) {
             const idx = i + k;
             const keepEntry = () => {
               keep[idx] = true;
-              // ★ M14：结论不明时，只保留原本就在 groups.json 里的条目，不把未验证的 pending/ledger 群写入注册表
-              if (reg[g.gid]) {
-                regEntry[idx] = { name: reg[g.gid].name || g.name || '', lastAt: reg[g.gid].lastAt || Date.now() };
-              }
+              // ★ 2026-12-08（CodeRabbit Minor）：**瞬时失败（503/网络）只用于本次响应，不进回写表**。
+              //   原来这里也写 regEntry ⇒ 它会被当成"本轮结论"参与合并；
+              //   两个请求并发时（一个先收到 A=11255 并把 A 删了，另一个后来只收到 A=503）
+              //   后者的旧快照就会把 A **复活**。
+              //   现在回写以磁盘最新快照为底，这类项：磁盘还在就自然保留，被别的请求删了就不复活。
             };
             try {
               const info = await gc.client.getGroupInfo(g.gid);
@@ -3228,22 +3229,28 @@ export function apply(ctx) {
             }
           }));
         }
-        const aliveReg = {};
+        // ★ 2026-12-08（CodeRabbit Minor）：这里只装**本轮明确校验成功**的群（keepEntry 现在不写 regEntry）
+        const verifiedAliveReg = {};
         for (let i = 0; i < aliveList.length; i++) {
           if (keep[i]) out.push(aliveList[i]);
-          if (regEntry[i]) aliveReg[aliveList[i].gid] = regEntry[i];
+          if (regEntry[i]) verifiedAliveReg[aliveList[i].gid] = regEntry[i];
         }
         out.sort((a, b) => (b.lastAt || 0) - (a.lastAt || 0));
         // ★ M14：仅在拿到明确结论（checkedCount > 0）时回写，绝不在瞬断读空（map.size === 0）时写空表；
         //   且写前重读磁盘，保留本轮网络等待期间新注册进来的群，只剔除本轮确认为 11255 的死群。
+        // ★ 2026-12-08（CodeRabbit Minor）：改成「最新磁盘快照为底 + 只用明确成功项覆盖」——
+        //   两段判断合成一段，且瞬时失败项不再从旧快照复活已确认删除的群。
         if (checkedCount > 0) {
           const latestReg = readGroupsJson(bot.cwd);
           const mergedReg = {};
-          for (const [gid, entry] of Object.entries(aliveReg)) mergedReg[gid] = entry;
+          // 1) 以最新磁盘快照为底，剔除本轮确认的死群
           for (const [gid, entry] of Object.entries(latestReg)) {
             if (!gid || confirmedGone.has(gid)) continue;
-            if (!(gid in mergedReg) && !(gid in reg)) mergedReg[gid] = entry;
+            mergedReg[gid] = entry;
           }
+          // 2) 只用本轮「明确校验成功」的群覆盖
+          //    瞬时失败（503 等）：磁盘还在 → 第 1 步已保留；已被别的请求删掉 → 这里也不会复活
+          for (const [gid, entry] of Object.entries(verifiedAliveReg)) mergedReg[gid] = entry;
           writeGroupsJson(bot.cwd, mergedReg);
         }
       } else {
