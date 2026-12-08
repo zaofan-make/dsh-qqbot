@@ -820,8 +820,20 @@ export function hasReadySummaryFile(dataRoot, sessionKey, sessionId) {
 export function checkReadySummarySlot(dataRoot, sessionKey, expectSessionId) {
     const p = summaryReadyPath(dataRoot, sessionKey, expectSessionId);
     const got = readSummaryFile(p, sessionKey, expectSessionId);
-    if (got.kind === 'missing')
+    if (got.kind === 'missing') {
+        // ★ 2026-12-08（CodeRabbit Minor）：带 tag 的确实没有，但**旧版无 tag 的 ready 可能还在**
+        //   （之前 readReadySummary 读到了它、rename 迁移却失败）。这时如果返回 free，
+        //   新摘要会以带 tag 的名字写进去，把旧文件永久遮蔽。所以 legacy 也探一眼。
+        if (expectSessionId) {
+            const legacy = summaryReadyPath(dataRoot, sessionKey);
+            if (legacy !== p) {
+                const old = readSummaryFile(legacy, sessionKey, expectSessionId);
+                if (old.kind !== 'missing')
+                    return 'blocked';
+            }
+        }
         return 'free';
+    }
     if (got.kind === 'corrupt') {
         const quarantine = `${p}.corrupt.${Date.now()}`;
         try {
@@ -886,8 +898,10 @@ export function hasSummaryNeedPromote(dataRoot, sessionKey, sessionId) {
         return existsSync(needPromoteLegacyPath(dataRoot, sessionKey, sessionId));
     }
     catch (e) {
-        // ★ 2026-12-08（CodeRabbit Minor）：探测失败必须留痕，别和"没有恢复记录"混为一谈
-        sumDiag('has-need-promote-err', sessionKey, e);
+        // ★ 2026-12-08（CodeRabbit Minor）：探测失败必须留痕，别和"没有恢复记录"混为一谈。
+        //   ⚠️ 但 ENOENT（冷启动目录还没建）是正常状态，不该刷日志。
+        if (!isNoent(e))
+            sumDiag('has-need-promote-err', sessionKey, e);
         return false;
     }
 }
@@ -909,12 +923,17 @@ export function readSummaryNeedPromote(dataRoot, sessionKey, sessionId) {
     let sawErr = false;
     const takeFile = (raw) => {
         const o = JSON.parse(raw);
-        if (!o || typeof o !== 'object') {
+        if (!o || typeof o !== 'object' || Array.isArray(o)) {
             sawErr = true;
             return;
         }
         state.needFile = true;
         state.at = Math.max(state.at || 0, Number(o.at) || 0);
+        // ★ 2026-12-08（CodeRabbit Major）：文件型标记也带 Write-Ahead 字段
+        if (typeof o.stage === 'string' && o.stage)
+            state.fileStage = o.stage;
+        if (typeof o.droppedAnchorId === 'number' && Number.isFinite(o.droppedAnchorId))
+            state.fileAnchor = o.droppedAnchorId;
     };
     const takeItem = (raw) => {
         const o = JSON.parse(raw);
@@ -927,10 +946,9 @@ export function readSummaryNeedPromote(dataRoot, sessionKey, sessionId) {
             sawErr = true;
             return;
         }
-        // ★ 2026-12-08：把 Write-Ahead 附带的 stage / reqId / droppedAnchorId 一起带出来
+        // ★ 2026-12-08：把 Write-Ahead 附带的 stage / droppedAnchorId 一起带出来
         state.items.push({
             ...v.record,
-            ...(typeof o.reqId === 'string' && o.reqId ? { reqId: o.reqId } : {}),
             ...(typeof o.droppedAnchorId === 'number' && Number.isFinite(o.droppedAnchorId)
                 ? { droppedAnchorId: o.droppedAnchorId } : {}),
             ...(typeof o.stage === 'string' && o.stage ? { stage: o.stage } : {}),
@@ -4501,14 +4519,14 @@ var contextCompactTool = defineTool({
         + 'note 参数用来写「压缩后仍然需要记住的要点」——它存进你的备忘，压缩碰不到，适合一两句话。'
         + 'summary 参数是**详细的上下文摘要**，与 note 分工不同：note 走长期备忘、只适合短要点；'
         + 'summary 可以把即将被压掉的历史**完整写下来**（聊了什么、定了什么结论、做到哪、还差什么、'
-        + '对方说过哪些原话），长度不限（上限 8000 字），在下一回合开头执行裁剪并当即注入该回合的首个请求（未确认落库前会自动重试，直到确认进入上下文），'
+        + '对方说过哪些原话），长度不限（上限 8000 字），下一回合会**尝试**执行裁剪；**裁剪成功的那一回合**当即注入给首个请求（可压内容不足时请求保留、下回合再试）。未确认落库前会自动重试，直到确认进入上下文，'
         + '之后不再保留。两者可以同时写——note 留长期、summary 补细节。',
     parameters: {
         note: { type: 'string', description: '要点：压缩后仍需要记住的信息（会存进备忘，建议一两句话）' },
         summary: {
             type: 'string',
             description: '详细摘要：把即将被压掉的上下文完整总结下来，可写很长（建议 500~3000 字，上限 8000）。'
-                + '下一回合开头执行裁剪并当即注入该回合的首个请求；未确认落库前会自动重试，确认进入上下文后不再重复。'
+                + '下一回合会尝试执行裁剪；仅在**裁剪成功的那一回合**注入给首个请求（可压内容不足则请求保留、下回合再试）。未确认落库前自动重试，确认进入上下文后不再重复。'
                 + '建议写：① 在做什么任务、进行到哪；② 已确认的结论/决定（含理由）；'
                 + '③ 对方的关键原话与偏好；④ 还没做完的事、下一步；⑤ 任何"忘了就会重犯"的坑。',
         },

@@ -22,7 +22,6 @@ export declare function readContextPending(dataRoot: string, sessionKey: string,
     phase?: string;
     at?: number;
     droppedAnchorId?: number;
-    reqId?: string;
 } | undefined;
 export declare function clearContextPending(dataRoot: string, sessionKey: string, expectSessionId?: string): void;
 /** 兜底指纹（仅兼容旧格式无 id 字段的摘要文件） */
@@ -90,7 +89,6 @@ export declare function clearUnpromotedSummary(dataRoot: string, sessionKey: str
  *   进程崩在任何一点都能靠它判重，不依赖内存水位。
  */
 export interface NeedPromoteExtra {
-    reqId?: string;
     droppedAnchorId?: number;
     /** 'pre-trim' = 裁剪前预写（还没确认裁完）；缺省 = 旧的"已裁完、待提升" */
     stage?: string;
@@ -101,6 +99,13 @@ export interface NeedPromoteState {
     items: PendingSummaryRecord[];
     /** 是否还有磁盘上的 `.summary.txt` 待提升 */
     needFile?: boolean;
+    /**
+     * ★ 2026-12-08（CodeRabbit Major）：**磁盘文件型标记也要带 Write-Ahead 字段**。
+     *   原来 `.file` 只写 `{at}`，一旦裁剪提交失败，下回合会把从未裁剪的 `.summary.txt`
+     *   当"已裁完"直接解锁交付。现在它和 items 走同一套 stage/anchor 判定。
+     */
+    fileStage?: string;
+    fileAnchor?: number;
 }
 export type ReadNeedPromoteResult = {
     kind: 'ok';

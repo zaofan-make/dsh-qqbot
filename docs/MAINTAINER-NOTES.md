@@ -5701,6 +5701,29 @@ if (byFile.size === 0) byFile.set(storePath, {});
 5. **纯原子替换与单一提交单元**：禁止在 `renameSync` 失败时回退 `copyFileSync` 覆盖正式文件；`pending` 与 `summary` 同文件原子提交，失败时自动保留旧请求与旧摘要；
 6. **`req.summary === null` 显式语义**：无 `summary` 的 compact 或 `context_drop` 显式写 `summary: null`，`promoteContextSummary` 见 `null` 绝不兜底提升任何残留 `.summary.txt`。
 
+#### §41.3b 🔴 Write-Ahead 恢复（2026-12-08 · 取代 `phase:'promote-only'` 那一版）
+
+上一版为了兜底把「已完成裁剪、只差提升」塞进 `phase:'promote-only'` 的 pending，等于让 pending 同时承担
+"待执行请求"和"已完成裁剪的恢复状态"两种语义 —— 于是「新请求覆盖 pending」「关智能模式跳过 pending」
+「改写 pending 也失败」「裁完但没删 pending 就崩了」四条路径全会丢正文。**定型改法：先落恢复，再动 surface。**
+
+1. **`trimHistoryForContextless(... , { beforeCommit })`**：在写任何 `compaction/*` 事件**之前**回调，
+   拿到本次必然被删掉的最老 seq（`anchor`）。回调返回 `false` ⇒ 裁剪器直接中止，**历史一个字都没动**。
+2. **`beforeCommit` 里的写盘顺序不可颠倒**：先写恢复文件（`markSummaryNeedPromote(..., { droppedAnchorId, stage:'pre-trim' })`，
+   它承载正文），再写 `pending`（带上 `droppedAnchorId`，只是记账）。后者失败要**回滚前者**。
+3. **纯 `context_drop` 不写恢复文件**：它没有要交付的正文；写了只会留下一个假的「磁盘 `.summary.txt` 待提升」，
+   下回合把别的旧摘要错误解锁。判据：`req.mode !== 'drop' && (req.summary || hasUnpromotedSummary(...))`。
+4. **`anchor` 消失 = 裁剪已提交的硬凭据**：裁剪一提交，`anchor` 就从 `surface.nodes` 里没了 ——
+   不依赖内存里的轮次水位（重启即丢）。下回合看到 `pending.droppedAnchorId` 已不在 surface ⇒
+   **只清 pending，绝不再调 `promoteContextSummary`**（否则会把已落库的摘要第二次注入，或把恢复队列里的同一份再提升一次）。
+5. **读不到 `surface.nodes` 一律按"未裁"处理**：读取函数返回 `number[] | null`，**绝不回退成 `[]`** ——
+   `[].includes(anchor)` 恒为 `false`，会把"没读到"误判成"已裁完"，跳过裁剪并解锁从未交付的摘要。
+6. **磁盘文件型标记也带 `stage` / `droppedAnchorId`**（`NeedPromoteState.fileStage` / `fileAnchor`）：
+   它与内联项走**同一套**判定 —— `stage === 'pre-trim'` 且 anchor 仍在 surface ⇒ 不许解锁。
+7. **恢复记录一条一个文件**：`<key><sid>.need-promote.<id>.json` + `<key><sid>.need-promote.file.json`。
+   写 B 不依赖读 A（旧文件 EACCES 也能落盘），清 B 也不会把还在等提升的 A 一起带走；旧单文件路径仅作兼容读。
+8. **裁剪没提交时要回收本次的 pre-trim 记录**（仅在 anchor 确实还在 surface 时清），否则它会跟着别的滚动裁剪一起"变成已裁完"。
+
 ### 41.4 面板、宿主页、依赖声明与示例扩展的防回归红线
 
 1. **React `onClick: save` 参数污染**：`save(listOverride)` 必须判 `Array.isArray(listOverride)`，否则按钮点击传进 `SyntheticBaseEvent` 直接 `JSON.stringify` 循环引用崩盘；
