@@ -799,11 +799,16 @@ export function checkReadySummarySlot(
     // ★ 2026-12-08（CodeRabbit Minor）：带 tag 的确实没有，但**旧版无 tag 的 ready 可能还在**
     //   （之前 readReadySummary 读到了它、rename 迁移却失败）。这时如果返回 free，
     //   新摘要会以带 tag 的名字写进去，把旧文件永久遮蔽。所以 legacy 也探一眼。
+    // ★★ 2026-12-08：**只有"确认属于本会话"或"暂时读不出归属"才挡**。
+    //   legacy 是**无 tag** 的老路径，别的会话（/new 之前）也能躺一个文件在那里：
+    //   · `mismatch` = 明确属于别的会话 ⇒ 与当前会话无关，不该挡；
+    //   · `corrupt`  = 坏文件，也挡不住当前会话（新文件名字不同）；
+    //   只有 `ok`（真是本会话的）和 `error`（EACCES/EIO，归属未知）必须保护。
     if (expectSessionId) {
       const legacy = summaryReadyPath(dataRoot, sessionKey);
       if (legacy !== p) {
         const old = readSummaryFile(legacy, sessionKey, expectSessionId);
-        if (old.kind !== 'missing') return 'blocked';
+        if (old.kind === 'ok' || old.kind === 'error') return 'blocked';
       }
     }
     return 'free';

@@ -2490,11 +2490,28 @@ export class SessionManager {
                                 });
                             // ★ 2026-12-08（CodeRabbit Major）：裁剪**没提交**（返回 false）⇒ 本次写的恢复文件作废。
                             //   仅在 anchor 确实还在 surface（= 真的没裁）时才清，避免误删别的回合留下的有效记录。
+                            // ★ 2026-12-08：这里**重读一次当前 surface**，不要拿裁剪前拍的 `nodesNow`
+                            //   —— 它可能是 null（没读到），按默认 true 处理会直接清掉记录，太激进。
+                            //   重读也读不到 ⇒ 保守**保留**（宁可多留一条恢复记录，也不能误删正文）。
                             if (!done && preTrimKey) {
-                                const stillThere = nodesNow === null ? true : (typeof preTrimAnchor !== 'number' || nodesNow.includes(preTrimAnchor));
+                                const nodesAfter = (() => {
+                                    try {
+                                        const n = agent?.session?.surface?.nodes;
+                                        return Array.isArray(n) ? n : null;
+                                    }
+                                    catch (e) {
+                                        this.logger?.debug?.('[contextless] 回收时重读 surface.nodes 失败(保守保留): ' + (e instanceof Error ? e.message : String(e)));
+                                        return null;
+                                    }
+                                })();
+                                const stillThere = nodesAfter !== null
+                                    && (typeof preTrimAnchor !== 'number' || nodesAfter.includes(preTrimAnchor));
                                 if (stillThere) {
                                     clearSummaryNeedPromote(dataRootSmart, skSmart, sidTrim, preTrimKey);
                                     this.logger?.debug?.('[contextless] 裁剪未提交 → 已回收本次 pre-trim 恢复记录 key=' + preTrimKey);
+                                }
+                                else if (nodesAfter === null) {
+                                    this.logger?.warn?.('[contextless] 裁剪未提交但读不到 surface → 保守保留 pre-trim 记录 key=' + preTrimKey);
                                 }
                                 preTrimKey = null;
                             }
@@ -2502,11 +2519,15 @@ export class SessionManager {
                             //   （节点数不足 / 消息数 <= keep+1 / 受保护节点挡在最前）。原来不看返回值就 clear，
                             //   AI 那边看到"已登记"、历史却没动，且请求被吞掉再也不重试。
                             //   现在：没删成就**保留 pending**（下一回合还会再试），并把原因记进日志。
-                            if (done && alreadyTrimmed) {
+                            if (done && alreadyTrimmed && !legacyPromoteOnly) {
                                 // ★★ 2026-12-08（CodeRabbit Major）：**这次压根没裁，是上次的提交被认出来的** ——
                                 //   摘要的恢复权在裁剪前就已经交接给 need-promote（或者早就交付完毕）。
                                 //   这里再走一遍 promote 会：① 把已落库的摘要第二次注入模型；
                                 //   ② 把恢复队列里的同一份 A 再提升一次（合并成两份 A）。所以只清 pending。
+                                //
+                                //   ⚠️ 但 `legacyPromoteOnly`（8f963a5 的旧记录）**不能走这里**：
+                                //   那个阶段之所以写 promote-only，正是因为当时 ready 和 need-promote 都写失败了 ——
+                                //   pending 里是那份摘要**唯一的一份正文**，只清不提就等于永久丢弃。它必须去下面提升。
                                 const sidNow = String(agent?.session?.id ?? '');
                                 clearContextPending(dataRootSmart, skSmart, sidNow);
                                 this.logger?.info?.('[contextless] 该请求上次已裁完（摘要已交接恢复队列）→ 只清 pending，不再提升 session=' + skSmart);
@@ -2517,6 +2538,8 @@ export class SessionManager {
                                 //   ② promoteContextSummary 校验 sessionId 并在同会话已有未交付 ready 时合并两份正文；
                                 //   ③ 提升成功后立刻在本回合 dec.messages 注入（文件留到下回合开头按 surface 复核再删）。
                                 const sidNow = String(agent?.session?.id ?? '');
+                                // 旧版 promote-only 的"转存也失败"→ 不能清 pending
+                                let keepPendingForLegacy = false;
                                 const promoted = req.mode === 'drop'
                                     ? false
                                     : promoteContextSummary(dataRootSmart, skSmart, sidNow, req.summary);
@@ -2539,13 +2562,28 @@ export class SessionManager {
                                     if (doneKey)
                                         clearSummaryNeedPromote(dataRootSmart, skSmart, sidNow, doneKey);
                                 }
+                                else if (legacyPromoteOnly) {
+                                    // ★★ 2026-12-08（CodeRabbit Bug）：旧版 `phase:'promote-only'` 记录 —— 正文**只在 pending 里**
+                                    //   （当年就是因为 ready 和 need-promote 都写失败才退化成这样）。
+                                    //   提升失败时必须先把它转存成恢复文件，**转存成功才允许清 pending**；
+                                    //   转存也失败就保留 pending，下回合再来 —— 否则等于把唯一一份正文永久删掉。
+                                    const okMark = markSummaryNeedPromote(dataRootSmart, skSmart, sidNow, req.summary ?? null, {});
+                                    if (!okMark) {
+                                        keepPendingForLegacy = true;
+                                        this.logger?.warn?.('[contextless] 旧版 promote-only 提升失败且转存失败 → 保留 pending 下回合再试 session=' + skSmart);
+                                    }
+                                    else {
+                                        this.logger?.info?.('[contextless] 旧版 promote-only 已转存为恢复记录 → 可清 pending session=' + skSmart);
+                                    }
+                                }
                                 else if (req.mode !== 'drop' && (req.summary || hasUnpromotedSummary(dataRootSmart, skSmart, sidNow))) {
                                     // ★★ 2026-12-08（Write-Ahead 改造后）：恢复文件**在裁剪之前就已经落盘**（stage:'pre-trim'），
                                     //   所以这里提升失败也不用再写任何兜底 —— 正文丢不了，下回合只重试提升。
                                     //   更不用把 pending 改写成 promote-only（那个设计已经删掉，pending 只存"未执行的请求"）。
                                     this.logger?.warn?.('[contextless] 摘要提升失败 → pre-trim 记录留在盘上，下回合只重试提升 session=' + skSmart);
                                 }
-                                clearContextPending(dataRootSmart, skSmart, sidNow);
+                                if (!keepPendingForLegacy)
+                                    clearContextPending(dataRootSmart, skSmart, sidNow);
                                 this.logger?.info?.('[contextless] 已执行 AI 登记的 ' + String(req.mode) + '（keep=' + keep + ', session=' + skSmart + '）');
                             }
                             else {
