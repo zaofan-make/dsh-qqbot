@@ -198,7 +198,7 @@ export function ensureLoaded() {
       watching.set(child, {
         parentAgentId: parent,
         label: String(r?.label ?? ''),
-        mode: Number(r?.mode) === 2 ? 2 : (Number(r?.mode) === 3 ? 3 : 1),
+        mode: Number(r?.mode) === 4 ? 4 : (Number(r?.mode) === 2 ? 2 : (Number(r?.mode) === 3 ? 3 : 1)),
         shortId: shortSessionId(child),
         name: String(r?.name ?? r?.label ?? ''),
         preset: String(r?.preset ?? ''),
@@ -377,9 +377,10 @@ export function parseOwner(text) {
  *   · 本组函数认**任意 id**、**不需要绑定**、也不用先盯梢 —— 语义是"去"。
  */
 // ★ 2026-11-18：**同时认全角方括号**。
-//   插件 1.13.16 起把消息正文里"形似发送者标签"的方括号降级成全角（防提示词注入伪造），
-//   `[s:6df40d2a]` 一度被一起转义成 `［s:6df40d2a］` ⇒ 路由永远匹配不到。
-//   插件侧已把转义判定收窄（只转带 openid/群昵称/短号特征的），这里再放宽一层做双保险。
+//   插件 1.13.16 起把消息正文里"形似标签的方括号"降级成全角（防提示词注入伪造），
+//   而 `[s:6df40d2a]` 正好在行首、又短、又没 openid ⇒ 会被一起转义成 `［s:6df40d2a］`。
+//   结果：模板复制出来本来是半角，经插件一过就变全角 ⇒ 路由永远匹配不到（现象=绑定成功但发不出去）。
+//   这里统一放宽；插件侧的转义也加了白名单放行 `[s:…]`，两处双保险。
 const ROUTE_RE = /(?:[\[［]s:|【\s*会话\s*)([0-9a-zA-Z][0-9a-zA-Z-]{2,63})\s*[\]］]?】?/;
 
 /** 从正文里抽路由目标 key（返回 '' = 这不是一条路由消息） */
@@ -781,8 +782,6 @@ async function forwardToQq(entry, text) {
  *   "一开始只往 logger 写，而**从来没人注入过 logger** ⇒ 真机上完全静默、无法定位。"
  *   本库涉及"转发到 QQ"，静默一次就是一条内容永久丢失，必须能事后追。
  */
-// ★ 2026-10-24 修复（issue #17）: 原来写死 Windows 路径(D:/…) —— Linux/容器/手机上会被当成
-//   相对路径，在家目录里生成一个叫 "D:" 的畸形目录，日志全丢。改成跟着本文件走。
 const SW_DIAG_FILE = fileURLToPath(new URL('../../data/session-watch-diag.log', import.meta.url));
 
 async function swDiag(line) {
@@ -1088,7 +1087,7 @@ async function handler(root, session, event) {
     const errors = Array.isArray(w.errors) ? w.errors.slice() : [];
     w.texts = [];
     w.errors = [];
-    const mode = Number(w.mode) === 2 ? 2 : (Number(w.mode) === 3 ? 3 : 1);
+    const mode = Number(w.mode) === 4 ? 4 : (Number(w.mode) === 2 ? 2 : (Number(w.mode) === 3 ? 3 : 1));
 
     // ★★ 2026-10-15：**每回合无条件落盘一行** ★★
     //   实测踩到：bee798c0 重启后"不转发"，而日志里连 forward-skip 都没有 ⇒ 说明它压根没
@@ -1124,7 +1123,9 @@ async function handler(root, session, event) {
           + ' hadFwd=' + hadFwd + ' ok=' + ok + ' mode=' + mode);
       }
     }
-    for (const piece of toForward) {
+    // ★ 2026-12-07 主人定：**四档 = 只回灌上下文，不发 QQ**（免得子会话刷屏）。
+    //   所以这里把转发清单清空；下面的父会话回灌照常走（四档和一二三档一样都进上下文）。
+    for (const piece of (mode === 4 ? [] : toForward)) {
       const body = withOwner(w, piece);
       // 去重：同一条内容不重复转发
       if (body === w.lastForwarded) continue;
@@ -1207,7 +1208,9 @@ export async function register(root, opts = {}) {
   const parentAgentId = String(opts.parentAgentId ?? '').trim();
   const childSessionId = String(opts.childSessionId ?? '').trim();
   const label = String(opts.label ?? '').trim();
-  const mode = Number(opts.mode) === 2 ? 2 : (Number(opts.mode) === 3 ? 3 : 1);
+  // ★ 2026-12-07 加四档。⚠️ 档位归一化在本项目里被写了四遍（session_create / session_watch.normMode /
+  //   lib.setMode / 这里）—— 加新档位必须四处一起改，我已经漏了两处。
+  const mode = Number(opts.mode) === 4 ? 4 : (Number(opts.mode) === 2 ? 2 : (Number(opts.mode) === 3 ? 3 : 1));
   if (!parentAgentId || !childSessionId) return '未挂（缺 parentAgentId 或 childSessionId）';
   if (!root || typeof root.on !== 'function') return '未挂（root 不支持 .on）';
   installHook(root);
@@ -1239,7 +1242,8 @@ export async function register(root, opts = {}) {
   // 绑定时先按"当时那个会话"给这张表起步；**只在没记录时写**，别把已经学到的新会话覆盖回旧的。
   if (pk && parentAgentId && !peerLatest.has(pk)) peerLatest.set(pk, parentAgentId);
   await persist();
-  const modeText = mode === 2 ? '二档(全部正文+报错→QQ，不进父上下文)'
+  const modeText = mode === 4 ? '四档(只回灌父上下文，**不发QQ**)'
+    : mode === 2 ? '二档(全部正文+报错→QQ，不进父上下文)'
     : mode === 3 ? '三档(进父上下文但不唤醒 + 全转QQ)'
       : '一档(末段回灌父会话 + 同转QQ)';
   return `已挂（子=${shortSessionId(childSessionId)}… → 父=${shortSessionId(parentAgentId)}…；${modeText}${fwd ? '；QQ 转发就绪' : '；⚠️ 没拿到 sender/replyTarget，QQ 转发不可用'}）`;
@@ -1249,7 +1253,7 @@ export async function register(root, opts = {}) {
 export async function setMode(childSessionId, mode) {
   const w = watching.get(String(childSessionId ?? ''));
   if (!w) return '没找到这个盯梢（先用 session_watch list 看）';
-  w.mode = Number(mode) === 2 ? 2 : (Number(mode) === 3 ? 3 : 1);
+  w.mode = Number(mode) === 4 ? 4 : (Number(mode) === 2 ? 2 : (Number(mode) === 3 ? 3 : 1));
   await persist();
   return `已改为 ${w.mode} 档`;
 }

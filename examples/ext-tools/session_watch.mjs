@@ -33,10 +33,11 @@ async function loadWatchLib() {
 }
 
 /** 档位 → 人话 */
-const modeText = (m) => (Number(m) === 2 ? '二档·只转QQ不进父' : (Number(m) === 3 ? '三档·进父不唤醒+转QQ' : '一档·末段回灌+转QQ'));
+const modeText = (m) => (Number(m) === 4 ? '四档·只回灌父上下文(不发QQ)' : (Number(m) === 2 ? '二档·只转QQ不进父' : (Number(m) === 3 ? '三档·进父不唤醒+转QQ' : '一档·末段回灌+转QQ')));
 /** 把用户给的档位写法归一（收 1/2/3 与中文「一档/二档/三档」） */
 function normMode(v) {
   const s = String(v ?? '').trim();
+  if (/^(4|四)/.test(s)) return 4;
   if (/^(2|二)/.test(s)) return 2;
   if (/^(3|三)/.test(s)) return 3;
   if (/^(1|一)/.test(s)) return 1;
@@ -47,10 +48,7 @@ export default {
   name: 'session_watch',
   // ★ 2026-10-12：**父会话专用**（"我作为父"去挂/摘回灌钩子）⇒ 不给子会话看。
   expose: 'qq',
-  description:
-    '查看/补挂「回合结束回灌」钩子：默认列出正在盯的子会话、档位与状态；' +
-    'attach=给指定子会话补挂（子会话 id + 父会话 id + 可选 mode）；mode=改已挂盯梢的档位（1/2/3）；detach=取消盯梢。' +
-    '档位：1=只把末段正文回灌父会话并转发到父所在的QQ；2=只把该回合所有正文+报错转发QQ、不进父上下文；3=进父上下文但不唤醒、同时也转发QQ。',
+  description: "查看/补挂子会话回灌钩子。mode 1=末段回灌父并转QQ，2=只转QQ，3=进上下文不唤醒，4=只回灌上下文不发QQ（防刷屏）。",
   inputSchema: {
     action: { type: 'string', description: 'list（默认）=看状态 / attach=给已存在的子会话补挂 / mode=改档位 / detach=取消盯梢' },
     child_session_id: { type: 'string', description: 'attach / mode / detach 时要指定的子会话 id' },
@@ -59,7 +57,7 @@ export default {
     name: { type: 'string', description: '会话名（可选；只影响转发到 QQ 时行首归属里显示什么，缺省用 label）' },
     preset: { type: 'string', description: '预设名（可选；同上，归属行显示用）' },
     workspace: { type: 'string', description: '工作区名（可选；同上，归属行显示用，建议只写目录名）' },
-    mode: { type: 'string', description: '档位：1/一档（默认）=末段回灌父+转QQ；2/二档=只转QQ不进父上下文；3/三档=进父上下文但不唤醒+转QQ' },
+    mode: { type: 'string', description: '档位：1/一档（默认）=末段回灌父+转QQ；2/二档=只转QQ不进父上下文；3/三档=进父上下文但不唤醒+转QQ；4/四档=**只把结果回灌父上下文、不发QQ**（防刷屏）' },
   },
 
   async run(args = {}, env = {}) {
