@@ -11,12 +11,15 @@ export declare const name = "qqbot-channel-tools";
 export declare const inject: string[];
 /** 某实例的标识：优先**人设 id**（config.preset），没配才回落工作区目录名 */
 export declare function instanceTagOfManager(m: unknown): string;
+/** 写登记（工具侧用；原子写入并返回成功与否，失败必须留痕，不能静默返回 ok:true） */
+export declare function writeContextPending(dataRoot: string, sessionKey: string, o: unknown): boolean;
 /** 读登记（session-manager 的 pre-step 用） */
 export declare function readContextPending(dataRoot: string, sessionKey: string, expectSessionId?: string): {
     mode?: string;
     keep?: number;
     sessionId?: string;
     summary?: ContextSummaryRecord | null;
+    phase?: string;
 } | undefined;
 export declare function clearContextPending(dataRoot: string, sessionKey: string, expectSessionId?: string): void;
 /** 兜底指纹（仅兼容旧格式无 id 字段的摘要文件） */
@@ -58,25 +61,15 @@ export declare function readReadySummary(dataRoot: string, sessionKey: string, e
 export declare function hasUnpromotedSummary(dataRoot: string, sessionKey: string, sessionId?: string): boolean;
 /** 交付完成（surface 里确认到了、且属于本会话）→ 删掉；指定 expectSessionId 时仅在确认匹配后才删 */
 export declare function dropReadySummary(dataRoot: string, sessionKey: string, expectSessionId?: string): void;
+/**
+ * ready 槽位是否被占 —— **只看文件在不在**，不做内容解析。
+ * ★ 2026-12-08：临时 `EACCES`/`EIO` 时 `readReadySummary` 会返回 undefined，
+ *   调用方若拿它判断"槽位空闲"，紧接着的 promote（`renameSync`）就会把那份
+ *   只是临时读不出来的**未交付摘要**直接覆盖掉。存在性判断没有这个洞。
+ */
+export declare function hasReadySummaryFile(dataRoot: string, sessionKey: string, sessionId?: string): boolean;
 /** 清掉"写了但压缩没成功"的摘要；指定 expectSessionId 时仅在确认匹配后才删 */
 export declare function clearUnpromotedSummary(dataRoot: string, sessionKey: string, expectSessionId?: string): void;
-/**
- * ★ 2026-12-08（CodeRabbit Outside diff 修）：**「裁剪已完成、摘要待提升」的恢复状态**。
- *
- *   历史已经裁掉了（不可逆），可 `promoteContextSummary()` 这一下失败（文件被占用 / 权限），
- *   而调用方又必须把 pending 清掉（否则下一回合会**再裁一次**）。
- *   于是摘要就卡在 `.summary.txt` 里，没有任何人再去提升它。
- *   ⇒ 落一个恢复文件，后续回合**只重试提升**，绝不再触发裁剪。
- *
- * ★★ 2026-12-08（CodeRabbit 两条 Major 合并改造）：**按摘要 id 增量管理，三态读取**。
- *   原来只有一个 `{at, inline}` 槽位，两个坑：
- *     ① `readSummaryNeedPromote` 读失败（EACCES/EIO）也返回 undefined，调用方当成"文件是空的"
- *        ⇒ 把唯一存着正文的恢复文件删掉，权限恢复后也没得补；
- *     ② A 还在恢复文件里等提升，后面的 B 失败会**整文件覆盖**掉 A；B 成功又整文件清空，
- *        A 一起没了。
- *   现在文件结构是 `{ at, items: [按 id 去重的内联摘要], needFile?: true }`，
- *   读取返回 `ok / missing / error` 三态，写入按 id upsert，清理只摘掉成功的那一项。
- */
 export interface NeedPromoteState {
     at?: number;
     items: ContextSummaryRecord[];
@@ -94,15 +87,13 @@ export type ReadNeedPromoteResult = {
 export declare function hasSummaryNeedPromote(dataRoot: string, sessionKey: string, sessionId?: string): boolean;
 export declare function readSummaryNeedPromote(dataRoot: string, sessionKey: string, sessionId?: string): ReadNeedPromoteResult;
 /**
- * 登记"待提升"。**按 id 增量 upsert，不整文件覆盖**。
- * @param inlineSummary 给了就按 id 存进 items；没给则置 `needFile`（磁盘上的 `.summary.txt` 待提升）
+ * 登记"待提升"：**写自己的文件，不读旧文件** —— 所以旧文件读不出来也不影响新摘要落盘。
+ * @returns 是否写成功（调用方必须看：失败时**不能**删 pending，否则正文就没了）
  */
-export declare function markSummaryNeedPromote(dataRoot: string, sessionKey: string, sessionId?: string, inlineSummary?: ContextSummaryRecord | null): void;
+export declare function markSummaryNeedPromote(dataRoot: string, sessionKey: string, sessionId?: string, inlineSummary?: ContextSummaryRecord | null): boolean;
 /**
  * 清理待提升记录。
- * @param doneKey 不传 = **整删**（`/new` 换代等场景）；
- *                传 `'file'` = 只清掉 needFile 标记；传摘要 id = 只摘那一项。
- *                只有"读完确认已无内容"才真正删文件 —— 读失败(missing/error)一律不动。
+ * @param doneKey 不传 = **整删**（`/new` 换代）；`'file'` = 只清磁盘文件待提升标记；id = 只摘那一项。
  */
 export declare function clearSummaryNeedPromote(dataRoot: string, sessionKey: string, sessionId?: string, doneKey?: string): void;
 export declare function clearSessionCompactArtifacts(dataRoot: string, sessionKey: string, expectSessionId?: string): void;

@@ -454,7 +454,7 @@ function ctxPendingPath(dataRoot: string, sessionKey: string): string {
   return join(dataRoot, '.qqbot', 'pending-compact', safe + '.json');
 }
 /** 写登记（工具侧用；原子写入并返回成功与否，失败必须留痕，不能静默返回 ok:true） */
-function writeContextPending(dataRoot: string, sessionKey: string, o: unknown): boolean {
+export function writeContextPending(dataRoot: string, sessionKey: string, o: unknown): boolean {
   const dst = ctxPendingPath(dataRoot, sessionKey);
   const tmp = `${dst}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
   try {
@@ -473,10 +473,10 @@ export function readContextPending(
   dataRoot: string,
   sessionKey: string,
   expectSessionId?: string,
-): { mode?: string; keep?: number; sessionId?: string; summary?: ContextSummaryRecord | null } | undefined {
+): { mode?: string; keep?: number; sessionId?: string; summary?: ContextSummaryRecord | null; phase?: string } | undefined {
   try {
     const o = JSON.parse(readFileSync(ctxPendingPath(dataRoot, sessionKey), 'utf8')) as
-      | { mode?: string; keep?: number; sessionId?: string; summary?: ContextSummaryRecord | null }
+      | { mode?: string; keep?: number; sessionId?: string; summary?: ContextSummaryRecord | null; phase?: string }
       | undefined;
     if (!o) return undefined;
     // ★★ 2026-11-28（CodeRabbit：按会话键登记的历史派生会话会误消费）
@@ -539,10 +539,6 @@ function summaryTextPath(dataRoot: string, sessionKey: string, sessionId?: strin
 }
 function summaryReadyPath(dataRoot: string, sessionKey: string, sessionId?: string): string {
   return join(ctxSummaryDir(dataRoot), safeKeyOf(sessionKey) + sidTag(sessionId) + '.summary.ready.txt');
-}
-/** 「压缩已完成、但提升（rename）没成功」的恢复标记 —— 只重试提升，**绝不再裁一次** */
-function needPromotePath(dataRoot: string, sessionKey: string, sessionId?: string): string {
-  return join(ctxSummaryDir(dataRoot), safeKeyOf(sessionKey) + sidTag(sessionId) + '.need-promote');
 }
 /** 兜底指纹（仅兼容旧格式无 id 字段的摘要文件） */
 export function summaryFingerprint(text: string): string {
@@ -773,6 +769,16 @@ export function dropReadySummary(dataRoot: string, sessionKey: string, expectSes
     rmSync(p, { force: true });
   } catch (e) { sumDiag('drop', sessionKey, e); }
 }
+/**
+ * ready 槽位是否被占 —— **只看文件在不在**，不做内容解析。
+ * ★ 2026-12-08：临时 `EACCES`/`EIO` 时 `readReadySummary` 会返回 undefined，
+ *   调用方若拿它判断"槽位空闲"，紧接着的 promote（`renameSync`）就会把那份
+ *   只是临时读不出来的**未交付摘要**直接覆盖掉。存在性判断没有这个洞。
+ */
+export function hasReadySummaryFile(dataRoot: string, sessionKey: string, sessionId?: string): boolean {
+  try { return existsSync(summaryReadyPath(dataRoot, sessionKey, sessionId)); } catch { return false; }
+}
+
 /** 清掉"写了但压缩没成功"的摘要；指定 expectSessionId 时仅在确认匹配后才删 */
 export function clearUnpromotedSummary(dataRoot: string, sessionKey: string, expectSessionId?: string): void {
   try {
@@ -786,22 +792,31 @@ export function clearUnpromotedSummary(dataRoot: string, sessionKey: string, exp
 }
 
 /**
- * ★ 2026-12-08（CodeRabbit Outside diff 修）：**「裁剪已完成、摘要待提升」的恢复状态**。
+ * ★ 2026-12-08：**「裁剪已完成、摘要待提升」拆成「一条一个文件」**。
  *
- *   历史已经裁掉了（不可逆），可 `promoteContextSummary()` 这一下失败（文件被占用 / 权限），
- *   而调用方又必须把 pending 清掉（否则下一回合会**再裁一次**）。
- *   于是摘要就卡在 `.summary.txt` 里，没有任何人再去提升它。
- *   ⇒ 落一个恢复文件，后续回合**只重试提升**，绝不再触发裁剪。
- *
- * ★★ 2026-12-08（CodeRabbit 两条 Major 合并改造）：**按摘要 id 增量管理，三态读取**。
- *   原来只有一个 `{at, inline}` 槽位，两个坑：
- *     ① `readSummaryNeedPromote` 读失败（EACCES/EIO）也返回 undefined，调用方当成"文件是空的"
- *        ⇒ 把唯一存着正文的恢复文件删掉，权限恢复后也没得补；
- *     ② A 还在恢复文件里等提升，后面的 B 失败会**整文件覆盖**掉 A；B 成功又整文件清空，
- *        A 一起没了。
- *   现在文件结构是 `{ at, items: [按 id 去重的内联摘要], needFile?: true }`，
- *   读取返回 `ok / missing / error` 三态，写入按 id upsert，清理只摘掉成功的那一项。
+ *   原来所有待恢复摘要挤在一个共享文件里，带来两个结构性毛病：
+ *     · 旧文件读不出来（EACCES/EIO）时，不敢写新摘要 B —— 写了就等于把 A 冲掉；
+ *       不写则 B 的正文彻底没地方存（pending 马上就要删）。
+ *     · 清理只能整文件删，B 提升成功会把还在等提升的 A 一起带走。
+ *   ⇒ 现在：
+ *     · `<key><sid>.need-promote.file.json`    —— 磁盘上的 `.summary.txt` 待提升（无 id）
+ *     · `<key><sid>.need-promote.<id>.json`    —— 内联摘要待提升（一条一个文件）
+ *   写 B 不再依赖读 A；清 B 也不会碰到 A。旧的单文件 `<key><sid>.need-promote` 读取时兼容。
  */
+function needPromotePrefix(sessionKey: string, sessionId?: string): string {
+  return safeKeyOf(sessionKey) + sidTag(sessionId) + '.need-promote';
+}
+function needPromoteItemPath(dataRoot: string, sessionKey: string, sessionId: string | undefined, id: string): string {
+  return join(ctxSummaryDir(dataRoot), needPromotePrefix(sessionKey, sessionId) + '.' + id + '.json');
+}
+function needPromoteFilePath(dataRoot: string, sessionKey: string, sessionId?: string): string {
+  return join(ctxSummaryDir(dataRoot), needPromotePrefix(sessionKey, sessionId) + '.file.json');
+}
+/** 旧版单文件（没有扩展名），只读兼容用 */
+function needPromoteLegacyPath(dataRoot: string, sessionKey: string, sessionId?: string): string {
+  return join(ctxSummaryDir(dataRoot), needPromotePrefix(sessionKey, sessionId));
+}
+
 export interface NeedPromoteState {
   at?: number;
   items: ContextSummaryRecord[];
@@ -814,7 +829,12 @@ export type ReadNeedPromoteResult =
   | { kind: 'error' };
 
 export function hasSummaryNeedPromote(dataRoot: string, sessionKey: string, sessionId?: string): boolean {
-  try { return existsSync(needPromotePath(dataRoot, sessionKey, sessionId)); } catch { return false; }
+  try {
+    const dir = ctxSummaryDir(dataRoot);
+    const prefix = needPromotePrefix(sessionKey, sessionId) + '.';
+    if (readdirSync(dir).some((n) => n.startsWith(prefix))) return true;
+    return existsSync(needPromoteLegacyPath(dataRoot, sessionKey, sessionId));
+  } catch { return false; }
 }
 
 export function readSummaryNeedPromote(
@@ -822,74 +842,98 @@ export function readSummaryNeedPromote(
   sessionKey: string,
   sessionId?: string,
 ): ReadNeedPromoteResult {
-  let raw: string;
+  const dir = ctxSummaryDir(dataRoot);
+  const prefix = needPromotePrefix(sessionKey, sessionId) + '.';
+  let names: string[];
   try {
-    raw = readFileSync(needPromotePath(dataRoot, sessionKey, sessionId), 'utf8');
+    names = readdirSync(dir).filter((n) => n.startsWith(prefix) && n.endsWith('.json'));
   } catch (e) {
     if (isNoent(e)) return { kind: 'missing' };
-    sumDiag('need-promote-read', sessionKey, e);
+    sumDiag('need-promote-read-dir', sessionKey, e);
     return { kind: 'error' };
   }
-  try {
-    const o = JSON.parse(raw) as {
-      at?: number;
-      items?: unknown;
-      needFile?: boolean;
-      inline?: unknown;
-    } | undefined;
-    const state: NeedPromoteState = { at: Number(o?.at) || 0, items: [], needFile: !!o?.needFile };
-    const arr = Array.isArray(o?.items) ? o.items : (o?.inline ? [o.inline] : []);
-    for (const it of arr) {
-      const v = validateSummaryRecord(it as Partial<ContextSummaryRecord>, sessionId);
-      if (v.kind === 'ok') {
-        const i = state.items.findIndex((x) => x.id === v.record.id);
-        if (i >= 0) state.items[i] = v.record; else state.items.push(v.record);
-      }
+  const state: NeedPromoteState = { at: 0, items: [], needFile: false };
+  let sawAny = false;
+  let sawErr = false;
+  const takeFile = (raw: string): void => {
+    const o = JSON.parse(raw) as { at?: number } | null;
+    if (!o || typeof o !== 'object') { sawErr = true; return; }
+    state.needFile = true;
+    state.at = Math.max(state.at || 0, Number(o.at) || 0);
+  };
+  const takeItem = (raw: string): void => {
+    const o = JSON.parse(raw) as Partial<ContextSummaryRecord> | null;
+    if (!o || typeof o !== 'object' || Array.isArray(o)) { sawErr = true; return; }
+    const v = validateSummaryRecord(o, sessionId);
+    if (v.kind !== 'ok') { sawErr = true; return; }
+    state.items.push(v.record);
+    state.at = Math.max(state.at || 0, Number(v.record.at) || 0);
+  };
+  for (const n of names) {
+    sawAny = true;
+    try {
+      const raw = readFileSync(join(dir, n), 'utf8');
+      if (n.endsWith('.file.json')) takeFile(raw); else takeItem(raw);
+    } catch (e) {
+      sawErr = true;
+      sumDiag('need-promote-read-item:' + n, sessionKey, e);
     }
-    return { kind: 'ok', state };
-  } catch (e) {
-    sumDiag('need-promote-json', sessionKey, e);
-    return { kind: 'error' };
   }
+  // 旧版单文件：`{ at }` = 磁盘 .summary.txt 待提升；`{ at, inline }` = 一条内联摘要
+  const legacy = needPromoteLegacyPath(dataRoot, sessionKey, sessionId);
+  if (existsSync(legacy)) {
+    sawAny = true;
+    try {
+      const raw = readFileSync(legacy, 'utf8');
+      const o = JSON.parse(raw) as { at?: number; inline?: unknown } | null;
+      if (!o || typeof o !== 'object' || Array.isArray(o)) { sawErr = true; }
+      else if (o.inline) takeItem(JSON.stringify(o.inline));
+      else takeFile(raw);          // 旧版只有 {at} ⇒ 一律当"文件待提升"，别让调用方当空壳删掉
+    } catch (e) {
+      sawErr = true;
+      sumDiag('need-promote-read-legacy', sessionKey, e);
+    }
+  }
+  if (!sawAny) return { kind: 'missing' };
+  if (sawErr && state.items.length === 0 && !state.needFile) return { kind: 'error' };
+  state.items.sort((a, b) => (Number(a.at) || 0) - (Number(b.at) || 0));
+  return { kind: 'ok', state };
 }
 
 /**
- * 登记"待提升"。**按 id 增量 upsert，不整文件覆盖**。
- * @param inlineSummary 给了就按 id 存进 items；没给则置 `needFile`（磁盘上的 `.summary.txt` 待提升）
+ * 登记"待提升"：**写自己的文件，不读旧文件** —— 所以旧文件读不出来也不影响新摘要落盘。
+ * @returns 是否写成功（调用方必须看：失败时**不能**删 pending，否则正文就没了）
  */
 export function markSummaryNeedPromote(
   dataRoot: string,
   sessionKey: string,
   sessionId?: string,
   inlineSummary?: ContextSummaryRecord | null,
-): void {
+): boolean {
   try {
     mkdirSync(ctxSummaryDir(dataRoot), { recursive: true });
-    const prev = readSummaryNeedPromote(dataRoot, sessionKey, sessionId);
-    // 读不出来（error）就别盲写 —— 那会把还没提升的旧项冲掉
-    if (prev.kind === 'error') { sumDiag('need-promote-write-skip', sessionKey, 'read-error'); return; }
-    const state: NeedPromoteState = prev.kind === 'ok' ? prev.state : { items: [] };
-    state.at = Date.now();
     if (inlineSummary) {
       const v = validateSummaryRecord(inlineSummary as Partial<ContextSummaryRecord>, sessionId);
-      if (v.kind === 'ok') {
-        const i = state.items.findIndex((x) => x.id === v.record.id);
-        if (i >= 0) state.items[i] = v.record; else state.items.push(v.record);
-      } else {
-        state.needFile = true;   // 内联内容本身不合法 → 退回"文件待提升"
-      }
+      const text = String((inlineSummary as { text?: string }).text ?? '');
+      // id 缺失就用内容指纹兜底（与 validateSummaryRecord 同口径），保证一条一个文件
+      const id = v.kind === 'ok' ? v.record.id : summaryFingerprint(text);
+      const rec: ContextSummaryRecord = v.kind === 'ok'
+        ? v.record
+        : { ...(inlineSummary as ContextSummaryRecord), id, text };
+      atomicWriteFile(needPromoteItemPath(dataRoot, sessionKey, sessionId, id), JSON.stringify({ ...rec, at: Date.now() }));
     } else {
-      state.needFile = true;
+      atomicWriteFile(needPromoteFilePath(dataRoot, sessionKey, sessionId), JSON.stringify({ at: Date.now() }));
     }
-    atomicWriteFile(needPromotePath(dataRoot, sessionKey, sessionId), JSON.stringify(state));
-  } catch (e) { sumDiag('need-promote-write', sessionKey, e); }
+    return true;
+  } catch (e) {
+    sumDiag('need-promote-write', sessionKey, e);
+    return false;
+  }
 }
 
 /**
  * 清理待提升记录。
- * @param doneKey 不传 = **整删**（`/new` 换代等场景）；
- *                传 `'file'` = 只清掉 needFile 标记；传摘要 id = 只摘那一项。
- *                只有"读完确认已无内容"才真正删文件 —— 读失败(missing/error)一律不动。
+ * @param doneKey 不传 = **整删**（`/new` 换代）；`'file'` = 只清磁盘文件待提升标记；id = 只摘那一项。
  */
 export function clearSummaryNeedPromote(
   dataRoot: string,
@@ -897,19 +941,21 @@ export function clearSummaryNeedPromote(
   sessionId?: string,
   doneKey?: string,
 ): void {
-  const p = needPromotePath(dataRoot, sessionKey, sessionId);
+  const dir = ctxSummaryDir(dataRoot);
+  const prefix = needPromotePrefix(sessionKey, sessionId) + '.';
   try {
-    if (!doneKey) { rmSync(p, { force: true }); return; }
-    const prev = readSummaryNeedPromote(dataRoot, sessionKey, sessionId);
-    if (prev.kind !== 'ok') return;          // missing：没得清；error：绝不误删
-    const state = prev.state;
-    if (doneKey === 'file') state.needFile = false;
-    else state.items = state.items.filter((x) => x.id !== doneKey);
-    if (state.items.length === 0 && !state.needFile) {
-      rmSync(p, { force: true });
+    if (!doneKey) {
+      for (const n of readdirSync(dir)) {
+        if (n.startsWith(prefix)) rmSync(join(dir, n), { force: true });
+      }
+      rmSync(needPromoteLegacyPath(dataRoot, sessionKey, sessionId), { force: true });
       return;
     }
-    atomicWriteFile(p, JSON.stringify({ ...state, at: Date.now() }));
+    if (doneKey === 'file') {
+      rmSync(needPromoteFilePath(dataRoot, sessionKey, sessionId), { force: true });
+      return;
+    }
+    rmSync(needPromoteItemPath(dataRoot, sessionKey, sessionId, doneKey), { force: true });
   } catch (e) { sumDiag('need-promote-clear', sessionKey, e); }
 }
 

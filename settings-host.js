@@ -3243,14 +3243,33 @@ export function apply(ctx) {
         if (checkedCount > 0) {
           const latestReg = readGroupsJson(bot.cwd);
           const mergedReg = {};
-          // 1) 以最新磁盘快照为底，剔除本轮确认的死群
+          // 1) 以最新磁盘快照为底，剔除本轮确认的死群 + **仍在本 bot 死群缓存里的群**。
+          //    ★ 2026-12-08：后者是"前次写盘失败 / 并发写回"残留在 groups.json 里的死群 ——
+          //    它会被死群退避跳过（本轮根本不校验），只剔 confirmedGone 的话要等缓存过期才清。
           for (const [gid, entry] of Object.entries(latestReg)) {
             if (!gid || confirmedGone.has(gid)) continue;
+            const deadAt = DEAD_GROUP_CACHE.get(deadKey(gid));
+            if (deadAt && Date.now() - deadAt < 24 * 3600_000) continue;
             mergedReg[gid] = entry;
           }
           // 2) 只用本轮「明确校验成功」的群覆盖
           //    瞬时失败（503 等）：磁盘还在 → 第 1 步已保留；已被别的请求删掉 → 这里也不会复活
-          for (const [gid, entry] of Object.entries(verifiedAliveReg)) mergedReg[gid] = entry;
+          // ★★ 2026-12-08（CodeRabbit 两条）：
+          //   ① 请求开始时就在旧表、提交时最新磁盘表已没有 ⇒ 期间被别的请求确认删除了，**不复活**；
+          //   ② 磁盘上已有更新的记录（比如等待期间 /group/bind 重写了 lastAt）⇒ 取更大的 lastAt，
+          //      否则用旧值覆盖会让下一轮 `lastAt > deadAt` 判断失败，刚重新登记的群会被死群缓存继续挡 24h。
+          for (const [gid, entry] of Object.entries(verifiedAliveReg)) {
+            const existedAtStart = Object.prototype.hasOwnProperty.call(reg, gid);
+            const latestEntry = latestReg[gid];
+            if (existedAtStart && !latestEntry) continue;
+            if (latestEntry && typeof latestEntry === 'object') {
+              const latestAt = Number(latestEntry.lastAt) || 0;
+              const entryAt = Number(entry && entry.lastAt) || 0;
+              mergedReg[gid] = { ...latestEntry, ...entry, lastAt: Math.max(latestAt, entryAt) };
+            } else {
+              mergedReg[gid] = entry;
+            }
+          }
           writeGroupsJson(bot.cwd, mergedReg);
         }
       } else {

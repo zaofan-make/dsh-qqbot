@@ -71,7 +71,7 @@ import type {
 } from './types.js';
 import type { QQBotSender } from '../transport/outbound-buffer.js';
 import { markTurnAborted } from '../gateway/debounce.js';
-import { apply as mountChannelTools, readContextPending, clearContextPending, readReadySummary, dropReadySummary, promoteContextSummary, hasUnpromotedSummary, markSummaryNeedPromote, readSummaryNeedPromote, clearSummaryNeedPromote, clearSessionCompactArtifacts, normalizeKeep, syncChannelScopedTools, ensureExtToolsGlobal, applyExtToolVisibility, instanceTagOfManager, setCtxEnv } from '../channel-tools.js';
+import { apply as mountChannelTools, readContextPending, writeContextPending, clearContextPending, readReadySummary, hasReadySummaryFile, dropReadySummary, promoteContextSummary, hasUnpromotedSummary, markSummaryNeedPromote, readSummaryNeedPromote, clearSummaryNeedPromote, clearSessionCompactArtifacts, normalizeKeep, syncChannelScopedTools, ensureExtToolsGlobal, applyExtToolVisibility, instanceTagOfManager, setCtxEnv } from '../channel-tools.js';
 
 /**
  * ★★ 2026-12-08：将已提升的上下文摘要注入本回合 `decision.messages`。
@@ -2019,6 +2019,17 @@ export class SessionManager {
               const drS = this.resolveDataRootSmart();
               if (drS) {
                 const sidS = String((agent?.session as { id?: string } | undefined)?.id ?? '');
+                // ★★ 2026-12-08（CodeRabbit Major）：**先结算已落库的 ready，再谈补提升**。
+                //   否则：恢复队首是 A、ready 里是上一轮已经落库的 B，
+                //   下面"槽位被占"就一直跳过 A；而本段末尾又把 B 删掉 ⇒ 下一回合重演 ——
+                //   连续成功的压缩能让 A 永远等不到交付。
+                try {
+                  const ready0 = readReadySummary(drS, sk0, sidS);
+                  if (ready0 && summaryInSurface(agent, '[ctxsum:' + ready0.id + ']')) {
+                    dropReadySummary(drS, sk0, sidS);
+                    this.logger?.info?.('[contextless] 摘要已确认交付，清掉文件 session=' + sk0);
+                  }
+                } catch { /* 单次结算失败不阻断 */ }
                 // ★★ 2026-12-08（CodeRabbit Outside diff 修）：**先补一次"压缩已完成、提升失败"的遗留**。
                 //   历史已经裁过（不可逆），这里只重试提升，成功就摘掉那一项，失败留到下回合 ——
                 //   全程不碰裁剪，绝不重复裁。
@@ -2027,8 +2038,10 @@ export class SessionManager {
                 //   成功提升后只清**本次那一项**（按 id 或 'file'），不会把还在等提升的其它摘要一起清走。
                 const np = readSummaryNeedPromote(drS, sk0, sidS);
                 if (np.kind === 'ok') {
-                  // ready 槽位被占用（已有一份待交付）就先别动，留给下回合 —— 免得把旧 ready 顶掉
-                  const hasPendingReady = Boolean(readReadySummary(drS, sk0, sidS));
+                  // ★★ 2026-12-08：**用文件存在性判断槽位**，不要用 `readReadySummary` ——
+                  //   后者遇到临时 EACCES/EIO 会返回 undefined，这里就会误判"空闲"，
+                  //   紧接着的 promote（renameSync）把那份只是暂时读不出来的未交付摘要覆盖掉。
+                  const hasPendingReady = hasReadySummaryFile(drS, sk0, sidS);
                   if (!hasPendingReady) {
                     const head = np.state.items[0];
                     if (head) {
@@ -2051,17 +2064,6 @@ export class SessionManager {
                   }
                 } else if (np.kind === 'error') {
                   this.logger?.warn?.('[contextless] 待提升恢复文件读不出来 → 保留原文，等下回合再试 session=' + sk0);
-                }
-                // ★ C4：带上会话 id —— 同名 key 下可能是旧历史会话的摘要，不属于当前会话绝不消费也不删盘
-                const ready = readReadySummary(drS, sk0, sidS);
-                if (ready) {
-                  const mk = '[ctxsum:' + ready.id + ']';
-                  if (summaryInSurface(agent, mk)) {
-                    dropReadySummary(drS, sk0, sidS);
-                    this.logger?.info?.('[contextless] 摘要已确认交付，清掉文件 session=' + sk0);
-                  } else {
-                    injectContextSummaries(ready.text, mk, dec, p, this.logger);
-                  }
                 }
               }
             }
@@ -2327,7 +2329,12 @@ export class SessionManager {
               // ★ 2026-12-08（M1 修）：`Number(null)` / `Number('')` / `Number(false)` 都是 0，
               //   模型传 `keep: null`（只想表达"用默认"）会被当成 **全清历史**。用 normalizeKeep 显式归一。
               const keep = req.mode === 'drop' ? 0 : normalizeKeep(req.keep, 3);
-              const done = await trimHistoryForContextless(
+              // ★★ 2026-12-08（CodeRabbit Major）：`phase === 'promote-only'` = 上一回合**历史已经裁过**，
+              //   只是摘要没能写进恢复状态（磁盘满/权限）⇒ 这里**绝不能再裁一次**，直接当"已完成"，
+              //   走下面的提升分支把正文重新落盘。否则每回合裁一遍，越裁越空。
+              const done = req.phase === 'promote-only'
+                ? true
+                : await trimHistoryForContextless(
                 agent as unknown as { session?: { surface?: { nodes?: number[] } } },
                 keep,
                 this.logger,
@@ -2344,19 +2351,28 @@ export class SessionManager {
                 //   ② promoteContextSummary 校验 sessionId 并在同会话已有未交付 ready 时合并两份正文；
                 //   ③ 提升成功后立刻在本回合 dec.messages 注入（文件留到下回合开头按 surface 复核再删）。
                 const sidNow = String((agent?.session as { id?: string } | undefined)?.id ?? '');
+                // 恢复状态写失败时置真 ⇒ pending 改写成 promote-only，而不是直接删
+                let keepPendingForPromote = false;
                 const promoted = req.mode === 'drop'
                   ? false
                   : promoteContextSummary(dataRootSmart, skSmart, sidNow, req.summary);
                 if (promoted) {
                   const justReady = readReadySummary(dataRootSmart, skSmart, sidNow);
+                  const justReadyId = justReady?.id ?? '';
+                  // ★ 2026-12-08（CodeRabbit Minor）：这里**不再立刻注入** ——
+                  //   本回合后面可能还有一次提升（把 A+B 合并成新的 ready），
+                  //   两次都注入的话模型会在同一条请求里收到两份 A。
+                  //   注入统一放到本回合末尾（见"统一交付"那段），只读一次 ready。
                   if (justReady) {
-                    const mk = '[ctxsum:' + justReady.id + ']';
-                    injectContextSummaries(justReady.text, mk, dec, p, this.logger);
-                    this.logger?.info?.('[contextless] 压缩成功 → 摘要已在本回合注入（下回合按 surface 复核）session=' + skSmart);
+                    this.logger?.info?.('[contextless] 压缩成功 → 摘要已就绪，本回合末尾统一交付 session=' + skSmart);
                   }
                   // ★ 2026-12-08（CodeRabbit Major）：**只清本次提升成功的那一项**，
                   //   别整文件清空 —— 恢复文件里可能还躺着别的还没提升成功的摘要。
-                  clearSummaryNeedPromote(dataRootSmart, skSmart, sidNow, req.summary?.id ?? 'file');
+                  // ★ 2026-12-08：无 `id` 的内联摘要（靠指纹兜底的那种）不能退化成 `'file'`，
+                  //   否则会顺手把另一份磁盘 `.summary.txt` 的 needFile 标记清掉。
+                  //   优先用刚提升出来的 ready 记录里的 id。
+                  const doneKey = req.summary ? (req.summary.id || justReadyId) : 'file';
+                  if (doneKey) clearSummaryNeedPromote(dataRootSmart, skSmart, sidNow, doneKey);
                 } else if (req.mode !== 'drop' && (req.summary || hasUnpromotedSummary(dataRootSmart, skSmart, sidNow))) {
                   // ★★ 2026-12-08（CodeRabbit Outside diff 修）：历史已经裁掉、但**提升失败**。
                   //   下面必须清 pending（否则下回合会再裁一次），可摘要不能就这么卡在 `.summary.txt` 里
@@ -2364,10 +2380,27 @@ export class SessionManager {
                   // ★ 2026-12-08（CodeRabbit Major）：**内联摘要的正文也一并存进去** ——
                   //   内联摘要只活在 pending 里、没落 `.summary.txt`；这里 pending 马上要删，
                   //   不把它带进恢复文件，正文就彻底丢了。
-                  markSummaryNeedPromote(dataRootSmart, skSmart, sidNow, req.summary ?? null);
+                  // ★★ 2026-12-08（CodeRabbit Major）：**恢复状态没写成功就不能删 pending**。
+                  //   磁盘满/权限导致 mark 失败时，正文只活在 pending 里；这里清掉就等于丢了。
+                  //   改成把 pending 重写成 `phase: 'promote-only'`（下回合只重试提升、绝不重裁）。
+                  const marked = markSummaryNeedPromote(dataRootSmart, skSmart, sidNow, req.summary ?? null);
+                  if (!marked) keepPendingForPromote = true;
                   this.logger?.warn?.('[contextless] 摘要提升失败 → 已登记待提升（下回合只重试提升，不再裁剪）session=' + skSmart);
                 }
-                clearContextPending(dataRootSmart, skSmart, sidNow);
+                if (keepPendingForPromote) {
+                  const rewrote = writeContextPending(dataRootSmart, skSmart, {
+                    mode: 'compact',
+                    keep: 0,
+                    at: Date.now(),
+                    sessionId: sidNow,
+                    phase: 'promote-only',
+                    summary: req.summary ?? null,
+                  });
+                  this.logger?.warn?.('[contextless] 恢复状态写入失败 → pending 改为 promote-only（下回合只重试提升）session='
+                    + skSmart + (rewrote ? '' : '（改写也失败，保留原 pending）'));
+                } else {
+                  clearContextPending(dataRootSmart, skSmart, sidNow);
+                }
                 this.logger?.info?.('[contextless] 已执行 AI 登记的 ' + String(req.mode) + '（keep=' + keep + ', session=' + skSmart + '）');
               } else {
                 this.logger?.warn?.('[contextless] AI 登记的 ' + String(req.mode) + ' 本轮没能生效（可删内容不足），保留 pending 下回合重试: session=' + skSmart);
@@ -2376,6 +2409,26 @@ export class SessionManager {
             }
           }
         } catch (e) { this.logger?.debug?.('[contextless] 消费 pending 异常(已忽略): ' + (e instanceof Error ? e.message : String(e))); }
+        // ── 统一交付（2026-12-08）：本回合所有提升都做完了，才读一次 ready 注入。 ──
+        //   ⚠️ 文件**先不删**：下一回合开头按 surface 里的 `[ctxsum:<id>]` 复核，
+        //      确认真的落库了才删 —— 本回合万一被取消（宿主丢弃这批消息）还能重注。
+        try {
+          const drD = this.resolveDataRootSmart();
+          const sidD = String((agent?.session as { id?: string } | undefined)?.id ?? '');
+          let skD = '';
+          try { const recD = agent ? this.findByAgent(agent as never) : undefined; skD = String(recD?.sessionKey ?? ''); } catch { /* ignore */ }
+          if (!skD && sidD) { try { skD = this.sessionKeyOfSession(sidD); } catch { /* ignore */ } }
+          if (skD && drD && (!Number.isFinite(currentStep) || currentStep <= 1)) {
+            const readyD = readReadySummary(drD, skD, sidD);
+            if (readyD) {
+              const mkD = '[ctxsum:' + readyD.id + ']';
+              if (!summaryInSurface(agent, mkD)) {
+                injectContextSummaries(readyD.text, mkD, dec, p, this.logger);
+                this.logger?.info?.('[contextless] 摘要已在本回合统一交付（下回合按 surface 复核）session=' + skD);
+              }
+            }
+          }
+        } catch (e) { this.logger?.debug?.('[contextless] 统一交付异常(已忽略): ' + (e instanceof Error ? e.message : String(e))); }
         const rules = this.readLiveGroupPromptForNs(ns);
         // 引用消息指令(2026-09-13 主人定): 开关关闭时不注入
         const refCtx = this.config.messageReference === false ? '' : REFERENCE_CONTEXT;
