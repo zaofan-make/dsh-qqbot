@@ -639,7 +639,17 @@ async function installLiveSettings(ctx: Context, live: ImQQBotConfig, logger: Lo
     outboundMode: live.outboundMode,
     archiveOnNewSession: live.archiveOnNewSession,
     // ★ 2026-12-08：会话空闲回收（分钟，0=不回收）—— panel 要能看到当前值
-    sessionIdleTimeoutMin: live.sessionIdleTimeoutMin,
+    // ★ 2026-12-08（CodeRabbit）：**旧版只配了毫秒值**时，面板要能显示换算后的分钟数 ——
+    //   否则面板空白，运行时却在按 sessionIdleTimeout 回收，用户完全看不到当前值。
+    //   只影响"显示"，不改变运行时行为（运行时是直接读 config 的那两个字段）。
+    sessionIdleTimeoutMin: (() => {
+      const min = live.sessionIdleTimeoutMin;
+      if (typeof min === 'number' && isFinite(min)) return min;
+      const ms = live.sessionIdleTimeout;
+      if (typeof ms !== 'number' || !isFinite(ms)) return undefined;
+      if (ms <= 0) return 0;                       // 0 = 已关闭
+      return Math.round((ms / 60_000) * 100) / 100; // 保留两位，别把 1.5 分钟显示成 1
+    })(),
     // ★ 2026-11-19 审查：issue #72/#73 的四个字段，panel 要能看到当前值
     stripTimeHead: live.stripTimeHead,
     stripFacePlaceholder: live.stripFacePlaceholder,
@@ -692,7 +702,9 @@ async function installLiveSettings(ctx: Context, live: ImQQBotConfig, logger: Lo
       // ★ 2026-12-08（同 §1 第 2 条那个坑）：面板改了必须同步进 live，否则要重启才生效。
       //   注意 0 是合法值（永不回收），所以判是 number 而不是判 truthy。
       if (typeof next.sessionIdleTimeoutMin === 'number' && isFinite(next.sessionIdleTimeoutMin)) {
-        live.sessionIdleTimeoutMin = Math.max(0, Math.floor(next.sessionIdleTimeoutMin));
+        // ⚠️ 不要 Math.floor：schema 允许 0.5 分钟，截成 0 等于**直接关掉回收**（语义完全变了）。
+        // clamp 到 0..1440（面板数字框没有范围限制，-1 / 1441 都能输进来）。
+        live.sessionIdleTimeoutMin = Math.min(1440, Math.max(0, Number(next.sessionIdleTimeoutMin)));
       }
       // ★ 2026-11-19 审查：issue #72/#73 的四个字段**面板能改但 sync 忘了复制** ——
       //   保存后仍用启动时的旧值，必须重启才生效（跟 2026-11-14 那次同一个坑）。

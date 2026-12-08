@@ -46,11 +46,17 @@ describe('IdleEvictor lifecycle', () => {
     expect(onEvict).not.toHaveBeenCalled();
   });
 
-  it.each([0, -1])('does not schedule cleanup when timeout is %s', (timeoutMs) => {
+  it.each([0, -1])('timeout 为 %s 时绝不清洗会话（定时器常驻但空转）', (timeoutMs) => {
     vi.useFakeTimers();
     const onEvict = vi.fn();
-    const evictor = new IdleEvictor(new Map(), timeoutMs, onEvict);
-    expect(vi.getTimerCount()).toBe(0);
+    // ★ 2026-12-08 契约变更（CodeRabbit Major 要求「面板改完要就地生效」）：
+    //   定时器改成**总是起**（每分钟空转一次，开销可忽略），由 check() 每轮读值决定干不干活。
+    //   以前是「timeout<=0 就不起定时器」—— 那样启动时关着、面板后来打开**就永远起不来**，
+    //   反过来启动开着、面板关掉也停不掉，两种情况都得重启宿主。
+    //   所以这里断言从「不起定时器」改成「定时器在、但一条都不回收」。
+    const sessions = new Map([['k', { lastActivity: 0 } as never]]);
+    const evictor = new IdleEvictor(sessions, timeoutMs, onEvict);
+    expect(vi.getTimerCount()).toBe(1);
     vi.advanceTimersByTime(120_000);
     expect(onEvict).not.toHaveBeenCalled();
     evictor.dispose();
