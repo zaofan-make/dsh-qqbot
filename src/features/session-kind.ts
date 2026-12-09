@@ -148,6 +148,8 @@ export interface SessionKindInfo {
  */
 const historyNameCache = new Map<string, { name: string; at: number }>();
 const HISTORY_NAME_TTL_MS = 5 * 60 * 1000;
+/** 空结果用**短 TTL**：新群首条消息刚落盘名称标记后，不该被"没名字"的缓存锁 5 分钟 */
+const HISTORY_NAME_MISS_TTL_MS = 30 * 1000;
 
 /**
  * **兜底**：从插件自己的历史目录里取名字（同步、零网络、必然有）。
@@ -162,7 +164,10 @@ function nameFromHistory(dataRoot: string, scope: 'group' | 'c2c', peerId: strin
   if (!root || !peerId) return '';
   const cacheKey = `${root}\u0000${scope}\u0000${peerId}`;
   const hit = historyNameCache.get(cacheKey);
-  if (hit && Date.now() - hit.at < HISTORY_NAME_TTL_MS) return hit.name;
+  if (hit) {
+    const ttl = hit.name ? HISTORY_NAME_TTL_MS : HISTORY_NAME_MISS_TTL_MS;
+    if (Date.now() - hit.at < ttl) return hit.name;
+  }
   const name = scanHistoryName(root, scope, peerId);
   historyNameCache.set(cacheKey, { name, at: Date.now() });
   // 别让无界群列表把 Map 撑大：超过 500 条清最旧的一半

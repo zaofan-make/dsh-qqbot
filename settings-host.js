@@ -415,20 +415,26 @@ function legacySettingsPath(ns) {
  * `existsSync + readFileSync + JSON.parse` 两个候选路径（新路径优先、老路径兜底）。
  * 按 `mtimeMs:size` 指纹缓存后，文件没变就直接返回。
  *
- * ⚠️ 两个坑（评审实锤）：
+ * ⚠️ 三个坑：
  *   ① **命中必须返回深拷贝** —— `saveInstances` 里有
  *      `Object.assign(readOwnSettings(nsKey), ownKv)` / `cur.appId = …` 这种**原地改返回值**的写法，
  *      直接返回缓存引用会被永久改脏（尤其 NS_CONFLICT / 写盘失败时）。
  *   ② **缓存键必须用解析后的真实路径** —— `nsProfileDir()` 是惰性求值、还有 [新路径, 老路径] 回退，
  *      只拿 `ns` 做键会把"同一个 ns 在不同 profile 下的槽位"混成一个。
+ *   ③ **必须按 cacheKey 分桶（Map），不能单槽** —— 评审 Major：配了 ≥2 个账号时，
+ *      `bcTick` / `/accounts` / `join-summary` 轮询会互相顶掉，单槽缓存等于白加（0% 命中）。
  */
-let ownSettingsCache = null;   // { key, stamp, value }
+const ownSettingsCache = new Map();   // cacheKey -> { stamp, value }
+const OWN_CACHE_MAX = 64;
 function deepCloneJson(v) {
   return JSON.parse(JSON.stringify(v));
 }
+function ownCacheKeyOf(ns) {
+  return [ownSettingsPath(ns), legacySettingsPath(ns)].join('\u0000');
+}
 function readOwnSettings(ns) {
   const paths = [ownSettingsPath(ns), legacySettingsPath(ns)];   // 新优先 → 老兜底
-  const cacheKey = paths.join('\u0000');
+  const cacheKey = ownCacheKeyOf(ns);
   let stamp = '';
   for (const p of paths) {
     try {
@@ -436,19 +442,22 @@ function readOwnSettings(ns) {
       stamp += `${p}:${st.mtimeMs}:${st.size}|`;
     } catch { stamp += `${p}:-|`; }
   }
-  if (ownSettingsCache && ownSettingsCache.key === cacheKey && ownSettingsCache.stamp === stamp) {
-    return deepCloneJson(ownSettingsCache.value);
-  }
+  const hit = ownSettingsCache.get(cacheKey);
+  if (hit && hit.stamp === stamp) return deepCloneJson(hit.value);
   try {
     for (const p of paths) {
       if (!existsSync(p)) continue;
       const o = JSON.parse(readFileSync(p, 'utf8'));
       if (o && typeof o === 'object') {
-        ownSettingsCache = { key: cacheKey, stamp, value: o };
+        ownSettingsCache.set(cacheKey, { stamp, value: o });
+        if (ownSettingsCache.size > OWN_CACHE_MAX) {
+          const first = ownSettingsCache.keys().next().value;
+          if (first !== undefined) ownSettingsCache.delete(first);
+        }
         return deepCloneJson(o);
       }
     }
-    ownSettingsCache = { key: cacheKey, stamp, value: {} };
+    ownSettingsCache.set(cacheKey, { stamp, value: {} });
     return {};
   } catch { return {}; }
 }
@@ -504,6 +513,9 @@ function writeOwnSettings(ns, obj) {
   try { mkdirSync(ownSettingsDir(ns), { recursive: true }); } catch { /* ignore */ }
   try { if (existsSync(p)) writeFileSync(p + '.bak-' + Date.now(), readFileSync(p)); } catch { /* 备份失败不阻塞 */ }
   writeFileSync(p, JSON.stringify(obj, null, 2), 'utf8');
+  // ★ Batch 3.5：写盘后主动失效读取缓存 —— Windows 上同毫秒同字节的改写会让 `mtimeMs:size`
+  //   指纹撞车（缓存以为没变，继续返回旧值），主动清掉最稳。
+  try { ownSettingsCache.delete(ownCacheKeyOf(ns)); } catch { /* ignore */ }
   try { writeFileSync(nsWriterPath(ns), JSON.stringify({ profile: me, at: Date.now(), file: p }, null, 2), 'utf8'); } catch { /* 指纹写失败不阻塞 */ }
   return p;
 }
@@ -1787,6 +1799,7 @@ export function apply(ctx) {
       }
     } catch { /* 自有存储失败不阻塞 patch 写入 */ }
     writeFileSync(PATCH_FILE, quoteNumericIds(out), 'utf8');
+  patchCache = null;   // ★ Batch 3.5：写盘后失效（防 Windows 同毫秒同字节改写撞 mtimeMs:size 指纹）
     return { ok: true, file: PATCH_FILE, needRestart: true };
   }
 
@@ -2363,6 +2376,7 @@ export function apply(ctx) {
       const bak = PATCH_FILE + '.bak-copy-' + Date.now();
       try { writeFileSync(bak, raw, 'utf8'); } catch { /* 备份失败不阻塞 */ }
       writeFileSync(PATCH_FILE, quoteNumericIds(text), 'utf8');
+  patchCache = null;   // ★ Batch 3.5：写盘后失效（防 Windows 同毫秒同字节改写撞 mtimeMs:size 指纹）
       return { ok: true, backup: bak, newId };
     } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
   }
@@ -2403,6 +2417,7 @@ export function apply(ctx) {
     const bak = PATCH_FILE + '.bak-newpreset-' + Date.now();
     try { writeFileSync(bak, raw, 'utf8'); } catch { /* 备份失败不阻塞 */ }
     writeFileSync(PATCH_FILE, text, 'utf8');
+  patchCache = null;   // ★ Batch 3.5：写盘后失效（防 Windows 同毫秒同字节改写撞 mtimeMs:size 指纹）
     return { ok: true, backup: bak, newId, from: 'document' };
   }
 
@@ -2521,6 +2536,7 @@ export function apply(ctx) {
       const bak = PATCH_FILE + '.bak-cfg-' + Date.now();
       try { writeFileSync(bak, raw, 'utf8'); } catch { /* 备份失败不阻塞 */ }
       writeFileSync(PATCH_FILE, quoteNumericIds(out), 'utf8');
+  patchCache = null;   // ★ Batch 3.5：写盘后失效（防 Windows 同毫秒同字节改写撞 mtimeMs:size 指纹）
       return { ok: true, backup: bak, missing };
     } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
   }
@@ -2611,6 +2627,7 @@ export function apply(ctx) {
       const guard = guardPatchWrite(raw, nextText);
       if (!guard.ok) return { ok: false, error: `拒绝写入：${guard.reason}（已备份到 ${bak}）`, backup: bak };
       writeFileSync(PATCH_FILE, nextText, 'utf8');
+  patchCache = null;   // ★ Batch 3.5：写盘后失效（防 Windows 同毫秒同字节改写撞 mtimeMs:size 指纹）
       return { ok: true, backup: bak };
     } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
   }
@@ -7789,15 +7806,28 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
     let bcTickRunning = false; // 定时器自身防重入: 上一轮未跑完不叠加(2026-09-10)
     let bcIdleStreak = 0;
     let bcTimer = null;
+    /**
+     * ★ 评审 Major 的两个竞态守卫：
+     *   `bcDisposed`   —— 插件卸载后 `bcTick` 可能还在 `await`；它进 `finally` 会重新 `scheduleBc`
+     *                     把定时器拉起来（卸载后复活）。所有排程入口都要先看这个标记。
+     *   `bcWakePending` —— `bcTick` 正在跑时有人 `wakeBcTick()`，`scheduleBc(0)` 会撞上
+     *                     `if (bcTickRunning) return` 而丢掉这次唤醒，然后睡满 15s。
+     *                     改成本轮跑完后立刻补一轮。
+     */
+    let bcDisposed = false;
+    let bcWakePending = false;
     const scheduleBc = (ms) => {
+      if (bcDisposed) return;   // ★ 卸载后不再拉起定时器
       if (bcTimer) clearTimeout(bcTimer);
       bcTimer = setTimeout(() => { bcTick().catch(() => {}); }, ms);
       bcTimer.unref?.();
     };
     /** 外部（面板 confirm / AI 群发）立刻唤醒 —— 别让用户等 15s 才开始发 */
     const wakeBcTick = () => {
+      if (bcDisposed) return;
       bcIdleStreak = 0;
-      if (bcTimer) clearTimeout(bcTimer);
+      // ★ 正在跑：记下来，`finally` 里立刻补一轮（不能在这里 schedule，会被 running 挡掉）
+      if (bcTickRunning) { bcWakePending = true; return; }
       scheduleBc(0);
     };
     // 给跨文件（broadcast.ts 直接写文件时）一个唤醒入口
@@ -7832,7 +7862,13 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
       }
       } finally {
         bcTickRunning = false;
-        if (foundActive) {
+        if (bcDisposed) return;   // ★ 卸载后不再排下一轮（防"await 期间卸载 → finally 复活定时器"）
+        if (bcWakePending) {
+          // 本轮跑的时候有人唤醒过 → 立刻补一轮，别等退避
+          bcWakePending = false;
+          bcIdleStreak = 0;
+          scheduleBc(0);
+        } else if (foundActive) {
           if (bcIdleStreak > 0) bcIdleStreak = 0;
           scheduleBc(BC_TICK_MS);
         } else {
@@ -7844,8 +7880,12 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
     ctx.effect(() => {
       scheduleBc(BC_TICK_MS);
       return () => {
+        bcDisposed = true;   // ★ 先置位：让还在 await 里的 bcTick 不再排下一轮
         if (bcTimer) { clearTimeout(bcTimer); bcTimer = null; }
-        try { delete globalThis.__qqbotWakeBcTick; } catch { /* ignore */ }
+        // 按引用比对再删：别把别的实例（或热重建后的新实例）挂的钩子删了
+        try {
+          if (globalThis.__qqbotWakeBcTick === wakeBcTick) delete globalThis.__qqbotWakeBcTick;
+        } catch { /* ignore */ }
       };
     }, 'qqbot-settings: 群发任务后台自动推进');
   } catch { /* 定时器失败不影响插件 */ }

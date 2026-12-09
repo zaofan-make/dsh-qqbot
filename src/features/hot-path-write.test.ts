@@ -134,4 +134,29 @@ describe('Batch 3.1：热路径写盘防抖', () => {
     // 空目录 flush 不炸
     expect(() => flushAttitude(root)).not.toThrow();
   });
+
+  it('外部删掉的条目：内存里没动过就不复活（flush 前不经 load）', () => {
+    const root = freshRoot();
+    touchAffinity(root, 'person:a', { name: 'A' });
+    touchAffinity(root, 'person:b', { name: 'B' });
+    flushAffinity(root);
+
+    // 攒脏：只给 b 加一次（a 自上次落盘后没动过）
+    touchAffinity(root, 'person:b', { name: 'B' });
+
+    // 外部删掉 a（不经过 load）
+    const file = affFile(root);
+    const raw = JSON.parse(readFileSync(file, 'utf8')) as { map: Record<string, unknown> };
+    delete raw.map['person:a'];
+    writeFileSync(file, JSON.stringify(raw), 'utf8');
+
+    // 直接 flush（模拟到点落盘）
+    flushAffinity(root);
+
+    const after = JSON.parse(readFileSync(file, 'utf8')) as {
+      map: Record<string, { msgs: number }>;
+    };
+    expect(after.map['person:a']).toBeUndefined();     // ★ 不复活
+    expect(after.map['person:b']?.msgs).toBe(2);       // 1(盘) + 1(增量)
+  });
 });

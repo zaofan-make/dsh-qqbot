@@ -3591,7 +3591,10 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
   const visibleDefs = toolDefs.filter((t) => toolVisible(t.name, t.scope, opts?.config));
   const mountSig = `${builtinMountGen()}|${JSON.stringify(opts?.config?.visibility?.tools ?? null)}|${visibleDefs.map((t) => t.name).join(',')}`;
   const prevMount = builtinMountStateOf().get(ctx as object);
-  const mountUnchanged = prevMount?.sig === mountSig && myDisposers.size > 0;
+  // ★ 评审 Major：`visibleDefs.length === 0`（用户把内置工具全隐藏了）时桶本来就是空的，
+  //   不能因为 `size === 0` 就每回合空转重挂一次。
+  const mountUnchanged = prevMount?.sig === mountSig
+    && (myDisposers.size > 0 || visibleDefs.length === 0);
 
   if (mountUnchanged) {
     diag(`内置工具签名未变(${visibleDefs.length} 个)，跳过重复挂载`);
@@ -4442,8 +4445,6 @@ var contextDropTool = defineTool({
 /** 上一次的隐藏集合签名（用于抑制重复 info 日志，见 P1-3） */
 let lastVisibilitySig = '';
 
-const builtinDisposerBuckets = new WeakMap<object, Map<string, () => void>>();
-
 /**
  * 内置工具挂载缓存（Batch 3.4）—— 消除"每条消息 3× 全量 register"。
  *
@@ -4476,12 +4477,29 @@ function builtinMountStateOf(): WeakMap<object, BuiltinMountState> {
   return w;
 }
 
+/**
+ * 每个 agentCtx 的内置工具 disposer 桶。
+ *
+ * ★★ 评审 Major：必须挂 **globalThis**（不是模块级 WeakMap）——
+ *   `hotReloadChannelTools` 用 `?hot=<mtime>` 会加载出**第二份模块实例**，
+ *   模块级 WeakMap 在新实例里是空的 ⇒ ① `myDisposers.size > 0` 永远为假，
+ *   热刷后每条消息都重跑全量 register；② 旧实例里的 disposer 新实例拿不到，
+ *   后续隐藏工具时关不掉。用 `Symbol.for` 跨实例共享同一份。
+ */
+const DISPOSER_SYMBOL = Symbol.for('qqbot.builtinMount.disposers');
+
 function disposerBucketOf(ctx: unknown): Map<string, () => void> {
+  const g = globalThis as unknown as Record<symbol, WeakMap<object, Map<string, () => void>> | undefined>;
+  let store = g[DISPOSER_SYMBOL];
+  if (!store) {
+    store = new WeakMap<object, Map<string, () => void>>();
+    g[DISPOSER_SYMBOL] = store;
+  }
   const key = ctx as object;
-  let m = builtinDisposerBuckets.get(key);
+  let m = store.get(key);
   if (!m) {
     m = new Map();
-    builtinDisposerBuckets.set(key, m);
+    store.set(key, m);
   }
   return m;
 }

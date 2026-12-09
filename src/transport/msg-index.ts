@@ -80,6 +80,11 @@ function walFileOf(file: string): string {
  * 进程在 `appendFileSync` 中途被杀会留下残片；不截断就继续 append，
  * 新记录会跟残片拼成一整行坏 JSON ⇒ 那条新短号重启后永远解析不出来。
  * 重放侧也会丢坏行（双保险）。
+ *
+ * ★ 评审 Major：**只在 `loadState` 首次加载 / append 失败时调用**，不要每条消息都跑
+ *   （原来每条消息 4 次同步 syscall：stat/open/read/close，热路径上是纯浪费）。
+ * ★ 边界修正：只读尾部 4096 字节；如果**整个文件都比 4096 小且没有换行**才允许清零 ——
+ *   否则一个 >4KB 的坏尾巴会把整份 WAL 从头清空。
  */
 function truncatePartialTail(file: string): void {
   try {
@@ -90,7 +95,12 @@ function truncatePartialTail(file: string): void {
     const fd = openSync(file, 'r');
     try { readSync(fd, buf, 0, len, st.size - len); } finally { closeSync(fd); }
     const idx = buf.lastIndexOf(0x0a);
-    if (idx < 0) { truncateSync(file, 0); return; }   // 整个文件都没有换行 = 全残
+    if (idx < 0) {
+      // 尾部没有换行：只有"整个文件都在这次读的范围内"才说明全残 → 清零；
+      // 否则（文件 > len）保守 return，别把前面完好的记录一起清掉。
+      if (len >= st.size) truncateSync(file, 0);
+      return;
+    }
     const keep = st.size - len + idx + 1;
     if (keep < st.size) truncateSync(file, keep);
   } catch { /* 文件不存在/读不了 → 忽略 */ }
@@ -117,6 +127,9 @@ function loadState(file: string): MemState {
   } catch { /* 首次/文件损坏 → 空台账 */ }
 
   // 重放 WAL：只认完整行（坏行是 append 中途崩的残片）+ 只合并 w > walApplied（幂等）
+  // ★ 评审 Major：残片只会在崩溃/写失败后出现 —— **加载时截一次就够**，
+  //   不要在每条消息的热路径上跑（那是 4 次同步 syscall）。
+  truncatePartialTail(walFileOf(file));
   let lastW = walApplied;
   try {
     const raw = readFileSync(walFileOf(file), 'utf8');
@@ -203,9 +216,11 @@ export function registerMsgIndex(
   try {
     const wal = walFileOf(file);
     mkdirSync(dirname(wal), { recursive: true });
-    truncatePartialTail(wal);
     appendFileSync(wal, JSON.stringify({ w: st.lastW, q: st.seq, ...entry }) + NL, 'utf8');
-  } catch { /* append 失败不阻塞消息流 */ }
+  } catch {
+    // append 失败 → 可能留下残片，下次加载（或这里）截一下；不阻塞消息流
+    try { truncatePartialTail(walFileOf(file)); } catch { /* ignore */ }
+  }
   if (st.entries.length > MSG_INDEX_MAX + HYSTERESIS) {
     try { compact(file, st); } catch { /* ignore */ }
   }

@@ -92,6 +92,8 @@ export async function download(url: string, destPath: string, maxBytes: number):
   // ① Content-Length 预检（有就用，没有就靠 ②）
   const declared = Number(resp.headers.get('content-length') ?? '');
   if (Number.isFinite(declared) && declared > maxBytes) {
+    // ★ 评审 Minor：抛错前先释放连接（不然这条被拒的响应会白占着 socket）
+    try { await resp.body?.cancel(); } catch { /* ignore */ }
     throw new Error(`Download exceeds ${Math.floor(maxBytes / 1024 / 1024)}MB (content-length ${declared})`);
   }
   const body = resp.body;
@@ -117,7 +119,9 @@ export async function download(url: string, destPath: string, maxBytes: number):
     try { reader.releaseLock(); } catch { /* ignore */ }
   }
 
-  const buf = Buffer.concat(chunks.map((c) => Buffer.from(c)), total);
+  // ★ 检查 Minor：`Buffer.concat` 原生接受 `Uint8Array[]` —— 不用 `.map(Buffer.from)` 再拷一遍
+  //   （20MB 附件省一次整块内存分配）
+  const buf = Buffer.concat(chunks, total);
   await writeFile(destPath, buf);
   return buf.length;
 }

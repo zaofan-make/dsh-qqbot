@@ -117,6 +117,37 @@ describe('DebouncedJsonStore', () => {
     expect(merged.tags.sort()).toEqual(['a', 'ext', 't0', 't1', 't2'].sort());
   });
 
+  it('★ 防抖窗口内外改、之后不经 load 直接 flush → 仍能合并（评审 Major）', async () => {
+    const root = freshRoot();
+    const store = makeStore(200);
+    const file = join(root, 'x.json');
+
+    // 先落一份基线 n=5
+    const data = store.load(root);
+    data.n = 5;
+    data.tags = ['a'];
+    store.save(root, data);
+    store.flush(root);
+
+    // 防抖窗口内再攒 3 次（dirty，未落盘）
+    for (let i = 0; i < 3; i += 1) {
+      data.n += 1;
+      store.save(root, data);
+    }
+    // 外部改磁盘（**不经过 load()**）
+    writeFileSync(file, JSON.stringify({ n: 10, tags: ['ext'] }), 'utf8');
+
+    // 模拟"到点自动落盘"：直接 flush
+    store.flush(root);
+
+    const disk = JSON.parse(readFileSync(file, 'utf8')) as { n: number; tags: string[] };
+    // 修复前：这里会是 8（内存），外改的 10 被静默抹掉
+    expect(disk.n).toBe(13);
+    expect(disk.tags.sort()).toEqual(['a', 'ext'].sort());
+    // 落盘后 dirty 清掉、指纹回写
+    expect(store.isDirty(root)).toBe(false);
+  });
+
   it('原子写不留下 tmp 垃圾', () => {
     const root = freshRoot();
     const p = join(root, 'x.json');

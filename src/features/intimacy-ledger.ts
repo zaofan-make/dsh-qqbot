@@ -57,14 +57,24 @@ function mergeLedger(disk: LedgerFile, mem: LedgerFile, base: LedgerFile): Ledge
   const days: Record<string, Record<string, DayCell>> = {};
   for (const [day, bucket] of Object.entries(disk.days)) days[day] = { ...bucket };
   for (const [day, bucket] of Object.entries(mem.days)) {
-    const out = (days[day] ??= {});
     for (const [key, cell] of Object.entries(bucket)) {
+      const b = base.days[day]?.[key];
+      // ★★ 评审 Major：内存里这条自上次落盘后**没动过** ⇒ 一律以磁盘为准。
+      //   外部删掉的日期/成员不复活、外部改过的昵称不被冲回旧值。
+      const unchanged = !!b
+        && cell.msgs === b.msgs
+        && cell.mentions === b.mentions
+        && cell.replies === b.replies
+        && cell.imgs === b.imgs
+        && (cell.name ?? '') === (b.name ?? '');
+      if (unchanged) continue;
+      // 只有真要写时才建日期桶（避免给"全被跳过"的日期留下空对象）
+      const out = (days[day] ??= {});
       const d = out[key];
       if (!d) {
         out[key] = { ...cell };
         continue;
       }
-      const b = base.days[day]?.[key];
       const add = (k: 'msgs' | 'mentions' | 'replies' | 'imgs'): number =>
         Math.max(0, (cell[k] ?? 0) - (b?.[k] ?? 0));
       out[key] = {

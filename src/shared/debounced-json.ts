@@ -77,6 +77,23 @@ function cloneJson<T>(v: T): T {
   return JSON.parse(JSON.stringify(v)) as T;
 }
 
+/**
+ * 全进程只注册**一次** `process.on('exit')`（评审 Minor）。
+ * 每个实例各绑一个会在单测/热重载反复建 store 时触发监听器泄漏告警。
+ */
+const EXIT_STORES = new Set<{ flushAll(): void }>();
+let exitHooked = false;
+function hookExit(store: { flushAll(): void }): void {
+  EXIT_STORES.add(store);
+  if (exitHooked) return;
+  exitHooked = true;
+  process.once('exit', () => {
+    for (const s of EXIT_STORES) {
+      try { s.flushAll(); } catch { /* 退出阶段不抛 */ }
+    }
+  });
+}
+
 interface Slot<T> {
   data: T;
   /**
@@ -110,7 +127,6 @@ export interface DebouncedJsonOptions<T> {
 export class DebouncedJsonStore<T> {
   private readonly slots = new Map<string, Slot<T>>();
   private timer: NodeJS.Timeout | null = null;
-  private exitHooked = false;
   private readonly opts: Required<Omit<DebouncedJsonOptions<T>, 'prune'>> & Pick<DebouncedJsonOptions<T>, 'prune'>;
 
   constructor(opts: DebouncedJsonOptions<T>) {
@@ -177,6 +193,16 @@ export class DebouncedJsonStore<T> {
       const p = this.findPathOf(slot);
       if (!p) continue;
       try {
+        // ★★ 评审 Major：**写盘前必须再查一次外改**。
+        //   防抖窗口内外部改了文件、而之后没经过 `load()`（到点自动 flush 或退出 `flushAll`），
+        //   直接拿内存覆盖会把外改彻底抹掉。这里和 `load()` 同口径合并一次。
+        const diskStamp = stampOf(p);
+        if (diskStamp !== slot.stamp) {
+          const disk = this.readDisk(p, diskStamp);
+          slot.data = this.opts.merge(disk, slot.data, slot.flushed, slot.days);
+          slot.flushed = cloneJson(disk);
+          slot.stamp = diskStamp;
+        }
         const out = this.opts.prune ? this.opts.prune(slot.data) : slot.data;
         slot.data = out;
         writeJsonAtomic(p, JSON.stringify(out, null, 1));
@@ -229,11 +255,8 @@ export class DebouncedJsonStore<T> {
 
   private schedule(): void {
     if (this.timer) return;
-    if (!this.exitHooked) {
-      this.exitHooked = true;
-      // 一次注册覆盖全部实例：进程退出前把脏数据同步刷干净（`exit` 回调只能同步）
-      process.on('exit', () => { this.flushAll(); });
-    }
+    // 模块级单例：只注册一次 exit 钩子，把本次实例挂进集合即可
+    hookExit(this);
     this.timer = setTimeout(() => {
       this.timer = null;
       this.flushAll();

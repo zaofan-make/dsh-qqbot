@@ -759,17 +759,21 @@ export async function handleInbound(
           // 不再走 attachment.ts 的 download()(带 SSRF 防护, 在宿主里静默失败) 也不落临时文件; 失败留日志。
           try {
             const store = getStickerStore(stickerDirOf(config));
-            // 收藏中间件已经把图落盘了 → 直接读盘算哈希, 省掉重复下载(2026-09-13)
-            const localP = lookupImagePath(firstImg, logger);
+            // ★ 评审 Minor：**先看预检字节**（同一条消息、同一个 URL）—— 比 readFileSync 还快，
+            //   也省掉一次重复 SHA-1。没有再走"图库本地路径 → 下载"。
             let buf: Buffer | undefined;
-            if (localP) {
-              try { buf = readFileSync(localP); } catch { buf = undefined; }
+            if (prefetchedImage && prefetchedImage.url === firstImg) {
+              buf = prefetchedImage.buf;
             }
             if (!buf || buf.length === 0) {
-              // ★ Batch 3.6：优先复用前面预检下载的字节（同一条消息、同一个 URL，省一次网络）
-              buf = prefetchedImage && prefetchedImage.url === firstImg
-                ? prefetchedImage.buf
-                : await fetchImageBuffer(firstImg);
+              // 收藏中间件已经把图落盘了 → 直接读盘算哈希, 省掉重复下载(2026-09-13)
+              const localP = lookupImagePath(firstImg, logger);
+              if (localP) {
+                try { buf = readFileSync(localP); } catch { buf = undefined; }
+              }
+            }
+            if (!buf || buf.length === 0) {
+              buf = await fetchImageBuffer(firstImg);
             }
             if (buf && buf.length > 0) {
               const id = createHash('sha1').update(buf).digest('hex').slice(0, 12);
@@ -992,14 +996,19 @@ export async function handleInbound(
           //   预计算失败就传 undefined，两个函数各自兜底算，不影响功能。
           let precomputed: PrecomputedQuery | undefined;
           try {
-            const embedder = createLocalEmbedder({
-              modelDir: typeof lmCfg?.modelDir === 'string' ? lmCfg.modelDir : undefined,
-              logger,
-            });
-            if (embedder.available()) {
-              const qv = await embedder.embedQuery(scText || plain);
-              const qMode = embedder.currentMode();
-              if (qv && qv.length > 0 && (qMode === 'model' || qMode === 'lexical')) precomputed = { qv, mode: qMode };
+            // ★ 评审 Minor：先 trim 判空 —— 纯图片/空文本消息不该白跑一次空串推理
+            //   （冷启动时还会顺手把 ONNX 拉起来）。
+            const qText = String(scText || plain).trim();
+            if (qText) {
+              const embedder = createLocalEmbedder({
+                modelDir: typeof lmCfg?.modelDir === 'string' ? lmCfg.modelDir : undefined,
+                logger,
+              });
+              if (embedder.available()) {
+                const qv = await embedder.embedQuery(qText);
+                const qMode = embedder.currentMode();
+                if (qv && qv.length > 0 && (qMode === 'model' || qMode === 'lexical')) precomputed = { qv, mode: qMode };
+              }
             }
           } catch { /* 预计算失败 → 各自算 */ }
           // ① 相关度(观察期, **只记录不参与判定**): 当前消息 ↔ 她上一条发言 / 群里最近 5 条(2026-09-13 主人定)

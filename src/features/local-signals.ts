@@ -212,16 +212,16 @@ function mergeAffinity(
   const map: Record<string, AffinityEntry> = { ...disk.map };
   for (const [k, m] of Object.entries(mem.map)) {
     const d = map[k];
+    const b = base.map[k];
+    // ★★ 评审 Major：先把「内存里这条自上次落盘后**没动过**」一刀切在前面 ——
+    //   这类条目一律**以磁盘为准**（外部删掉的不复活、改过 name / 调低 strength、lastAt 的不被冲回旧值）。
+    //   （原来只在 `!d` 分支防复活，`d` 存在的分支仍会用 `m.name ?? d.name` 把外改的新名字冲掉。）
+    if (b && affinityEntryEqual(m, b)) continue;
     if (!d) {
-      const b = base.map[k];
-      // ★ 评审实锤：磁盘上**没有**这个键 = 外部把它删了。
-      //   如果内存里这条自上次落盘后**没动过**（mem 与 base 完全一致）⇒ 尊重外删，别复活它；
-      //   只有"确实又发生了新互动"的条目才重新写回去。
-      if (b && affinityEntryEqual(m, b)) continue;
+      // 内存里动过、磁盘上没有 → 是外部删了它，但之后确实又有新互动 ⇒ 重新写回
       map[k] = m;
       continue;
     }
-    const b = base.map[k];
     const out: AffinityEntry = { ...d };
     out.msgs = d.msgs + Math.max(0, m.msgs - (b?.msgs ?? 0));
     out.mentions = d.mentions + Math.max(0, m.mentions - (b?.mentions ?? 0));

@@ -14,7 +14,7 @@
  */
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from 'node:fs';
-import { writeFile } from 'node:fs/promises';
+import { rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { lookupImagePath, rememberImagePath } from '../features/image-path-cache.js';
 
@@ -119,8 +119,19 @@ async function prefetchOne(
     mkdirSync(dir, { recursive: true });
     const sha1 = createHash('sha1').update(buf).digest('hex').slice(0, 12);
     const file = join(dir, sha1 + extOf(a));
-    // ★ 内容寻址：同内容只写一次（原来每次都 writeFileSync 覆盖同名文件，白写）
-    if (!existsSync(file)) await writeFile(file, buf);
+    // ★ 内容寻址：同内容只写一次。
+    //   ★★ 评审 Major：并发（3 张图同时下、且跨群已并行）时，两个任务可能同时通过
+    //   `!existsSync(file)` 然后一起 `writeFile(file)` 写同一路径 —— Windows 上会 EBUSY / 落半截。
+    //   改成**唯一临时文件 + rename**（原子替换；同内容覆盖也无损）。
+    if (!existsSync(file)) {
+      const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+      try {
+        await writeFile(tmp, buf);
+        await rename(tmp, file);
+      } finally {
+        try { await unlink(tmp); } catch { /* rename 成功后已不存在 */ }
+      }
+    }
     rememberImagePath(url, file);
     logger?.debug?.(`[引用图片预取] 已落盘 ${file} (${buf.length}B)`);
     return true;
