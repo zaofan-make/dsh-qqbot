@@ -24,6 +24,9 @@ void persistCredentialsToProfile;
 import { setOutboundModeWriter } from './features/outbound-mode-switch.js';
 import { setLexicalFallback } from './features/local-embed.js';
 import { clearQunLoginOwner, disposeQunLogin, setQunLoginOwner } from './features/qun-login.js';
+import { flushAffinity } from './features/local-signals.js';
+import { flushAttitude } from './features/attitude.js';
+import { flushIntimacy } from './features/intimacy-ledger.js';
 // ⚠️ @deepseek-ai/dsh-settings 的"注册 Web 可视化设置"入口在 harness 各版本间有差异：
 //   - rc.2 及更早：模块顶层具名导出 installSettingsSection(ctx, ns, schema, entry, hooks)
 //   - alpha / 0.1.2 线：改为 ctx.settings 服务，方法 installSection(ctx, ns, schema, entry, hooks)
@@ -67,6 +70,14 @@ export async function apply(ctx, config) {
             clearQunLoginOwner(instanceToken);
         }
         catch { /* ignore */ }
+        // ★ Batch 3.1：三份热路径台账改为防抖落盘（1.2s），热重载/卸载时进程还活着，
+        //   `process.on('exit')` 不会触发 ⇒ 这里同步刷一次，别把「最后 1.2 秒的互动」留在内存里。
+        try {
+            flushAffinity();
+            flushAttitude();
+            flushIntimacy();
+        }
+        catch { /* 清理失败不阻断卸载 */ }
     });
     // ── 扩展 UI 自动铺设（2026-10-27 主人要求）─────────────────────────────
     //   为什么要在启动时做：

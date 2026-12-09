@@ -8,11 +8,15 @@
  *       msg_id → message_reference 以"引用"形式发出。
  * 容量: 每个 peer 目录上限 500 条, 超出 FIFO 淘汰最旧(旧消息本就难再引用)。
  */
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, readSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { writeJsonAtomic } from '../shared/debounced-json.js';
 
 /** 每个 peer 台账上限(超出丢最旧) */
 export const MSG_INDEX_MAX = 500;
+/** 滞回余量：满 MAX + 500 才压缩一次（不能每写一行就整文件重写） */
+const HYSTERESIS = 500;
+const NL = String.fromCharCode(10);
 
 export interface MsgIndexEntry {
   /** 短消息号(索引), 如 0913a */
@@ -31,7 +35,29 @@ interface StoreFile {
   /** 流水号计数器(base36 递增, 不因淘汰回退) */
   seq: number;
   entries: MsgIndexEntry[];
+  /**
+   * 已合并到的 WAL 序号（幂等检查点，Batch 3.2）。
+   * 崩溃在「写完 refs.json、清 WAL 前」时，重启重放只合并 `w > walApplied`，不会重复入账。
+   */
+  walApplied?: number;
 }
+
+/** WAL 行 = 条目 + 单调序号（+ 流水号，供快照尚未生成时恢复计数器） */
+interface WalRow extends MsgIndexEntry {
+  w: number;
+  /** 登记时的 seq（不因淘汰回退）。老 WAL 没有这个字段时从短号里解码兜底。 */
+  q?: number;
+}
+
+interface MemState {
+  seq: number;
+  entries: MsgIndexEntry[];
+  /** 最后一条已 append 的 WAL 序号（压缩后写进 refs.json 的 walApplied） */
+  lastW: number;
+}
+
+/** 文件路径 → 内存态（跨调用复用，避免每次都重读整份台账） */
+const mem = new Map<string, MemState>();
 
 /** peer 文件夹名(scope + 目标 openid; openid 本身是十六进制安全, 兜底清洗特殊字符) */
 export function msgIndexPeerKey(scope: string, targetId: string): string {
@@ -43,21 +69,91 @@ export function msgIndexFile(dataRoot: string, scope: string, targetId: string):
   return join(dataRoot, '.qqbot', 'msg-index', msgIndexPeerKey(scope, targetId), 'refs.json');
 }
 
-function load(file: string): StoreFile {
+/** 伴生 WAL 路径（与 refs.json 同目录） */
+function walFileOf(file: string): string {
+  return file.replace(/refs\.json$/, 'refs.wal.jsonl');
+}
+
+/**
+ * 截断 WAL 里**没有换行符的半条记录**。
+ *
+ * 进程在 `appendFileSync` 中途被杀会留下残片；不截断就继续 append，
+ * 新记录会跟残片拼成一整行坏 JSON ⇒ 那条新短号重启后永远解析不出来。
+ * 重放侧也会丢坏行（双保险）。
+ */
+function truncatePartialTail(file: string): void {
+  try {
+    const st = statSync(file);
+    if (st.size === 0) return;
+    const len = Math.min(4096, st.size);
+    const buf = Buffer.alloc(len);
+    const fd = openSync(file, 'r');
+    try { readSync(fd, buf, 0, len, st.size - len); } finally { closeSync(fd); }
+    const idx = buf.lastIndexOf(0x0a);
+    if (idx < 0) { truncateSync(file, 0); return; }   // 整个文件都没有换行 = 全残
+    const keep = st.size - len + idx + 1;
+    if (keep < st.size) truncateSync(file, keep);
+  } catch { /* 文件不存在/读不了 → 忽略 */ }
+}
+
+function loadState(file: string): MemState {
+  const hit = mem.get(file);
+  if (hit) return hit;
+
+  let seq = 0;
+  const entries: MsgIndexEntry[] = [];
+  let walApplied = 0;
   try {
     const d = JSON.parse(readFileSync(file, 'utf8')) as StoreFile;
     if (d && Array.isArray(d.entries)) {
-      return { seq: Number(d.seq) || d.entries.length, entries: d.entries };
+      seq = Number(d.seq) || d.entries.length;
+      walApplied = Number(d.walApplied) || 0;
+      for (const e of d.entries) {
+        if (e && e.i && e.id) {
+          entries.push({ i: String(e.i), id: String(e.id), t: String(e.t ?? ''), s: e.s, n: e.n });
+        }
+      }
     }
   } catch { /* 首次/文件损坏 → 空台账 */ }
-  return { seq: 0, entries: [] };
+
+  // 重放 WAL：只认完整行（坏行是 append 中途崩的残片）+ 只合并 w > walApplied（幂等）
+  let lastW = walApplied;
+  try {
+    const raw = readFileSync(walFileOf(file), 'utf8');
+    for (const line of raw.split(NL)) {
+      const s = line.trim();
+      if (!s) continue;
+      let r: WalRow;
+      try { r = JSON.parse(s) as WalRow; } catch { continue; }
+      if (!r || typeof r.w !== 'number' || !r.i || !r.id) continue;
+      if (r.w <= walApplied) continue;   // 快照已含
+      entries.push({ i: String(r.i), id: String(r.id), t: String(r.t ?? ''), s: r.s, n: r.n });
+      lastW = Math.max(lastW, r.w);
+      // ★ 关键：快照还没生成时 seq 只能从 WAL 恢复 —— 否则每次 load 都从 0 起，
+      //   短号会**重复分配**（实测 h3 拿到和 h1 一样的号）。
+      const q = typeof r.q === 'number' ? r.q : decodeSeq(r.i);
+      if (q !== undefined && Number.isFinite(q)) seq = Math.max(seq, q);
+    }
+  } catch { /* 没有 WAL */ }
+
+  const st: MemState = { seq, entries, lastW };
+  mem.set(file, st);
+  return st;
 }
 
-function save(file: string, data: StoreFile): void {
+/**
+ * 压缩：原子写回 refs.json（带 `walApplied` 检查点）→ 清空 WAL。
+ * 顺序不能反：先写快照再清 WAL，中间崩了重放也只合并未合并过的行。
+ */
+function compact(file: string, st: MemState): void {
+  const keep = st.entries.slice(-MSG_INDEX_MAX);
+  const data: StoreFile = { seq: st.seq, entries: keep, walApplied: st.lastW };
+  writeJsonAtomic(file, JSON.stringify(data));
   try {
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, JSON.stringify(data), 'utf8');
-  } catch { /* 落盘失败不阻塞消息流 */ }
+    // 新会话首次登记时就建 refs.json 骨架（保证「可直接打开查」的路径一直在）
+    writeFileSync(walFileOf(file), '', 'utf8');
+  } catch { /* ignore */ }
+  st.entries = keep;
 }
 
 function pad2(n: number): string {
@@ -65,8 +161,24 @@ function pad2(n: number): string {
 }
 
 /**
+ * 从短号反解 seq（短号 = 月日 4 位 + seq 的 base36）。
+ * 只用于兼容"没有 `q` 字段的老 WAL 行"，解不出就返回 undefined（不参与恢复）。
+ */
+function decodeSeq(i: string): number | undefined {
+  const raw = String(i ?? '');
+  if (raw.length <= 4) return undefined;
+  const n = parseInt(raw.slice(4), 36);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+/**
  * 登记一条入站消息, 返回短消息号(空 msgId → 返回 '')。
  * 同一 msg_id 重复登记 → 复用原短号(防重试/多中间件重复触发)。
+ *
+ * 落盘策略（Batch 3.2）：
+ *   · 正常只 `appendFileSync` 一行极小的 WAL（不新建临时文件、不整表重序列化）
+ *   · 满 `MSG_INDEX_MAX + 500` 才原子压缩一次
+ *   · append 失败不阻塞消息流：短号照常返回，靠后续压缩落 refs.json 兜底
  */
 export function registerMsgIndex(
   dataRoot: string,
@@ -78,16 +190,38 @@ export function registerMsgIndex(
   const id = String(msgId || '').trim();
   if (!id || !dataRoot) return '';
   const file = msgIndexFile(dataRoot, scope, targetId);
-  const data = load(file);
-  const dup = data.entries.find((e) => e.id === id);
+  const st = loadState(file);
+  const dup = st.entries.find((e) => e.id === id);
   if (dup) return dup.i;
   const now = new Date();
-  data.seq += 1;
-  const idx = `${pad2(now.getMonth() + 1)}${pad2(now.getDate())}${data.seq.toString(36)}`;
-  data.entries.push({ i: idx, id, t: now.toISOString(), s: meta?.senderId, n: meta?.senderName });
-  if (data.entries.length > MSG_INDEX_MAX) data.entries = data.entries.slice(-MSG_INDEX_MAX);
-  save(file, data);
+  st.seq += 1;
+  const idx = `${pad2(now.getMonth() + 1)}${pad2(now.getDate())}${st.seq.toString(36)}`;
+  // s/n 是排查信息（USER-GUIDE：「带时间与发送者昵称，可直接打开查」）—— 不能丢
+  const entry: MsgIndexEntry = { i: idx, id, t: now.toISOString(), s: meta?.senderId, n: meta?.senderName };
+  st.entries.push(entry);
+  st.lastW += 1;
+  try {
+    const wal = walFileOf(file);
+    mkdirSync(dirname(wal), { recursive: true });
+    truncatePartialTail(wal);
+    appendFileSync(wal, JSON.stringify({ w: st.lastW, q: st.seq, ...entry }) + NL, 'utf8');
+  } catch { /* append 失败不阻塞消息流 */ }
+  if (st.entries.length > MSG_INDEX_MAX + HYSTERESIS) {
+    try { compact(file, st); } catch { /* ignore */ }
+  }
   return idx;
+}
+
+/** 立刻压缩落盘（测试/诊断用；正常靠阈值自动触发） */
+export function flushMsgIndex(dataRoot: string, scope: string, targetId: string): void {
+  const file = msgIndexFile(dataRoot, scope, targetId);
+  const st = loadState(file);
+  if (st.entries.length > 0) compact(file, st);
+}
+
+/** 丢弃内存态（测试隔离用；不写盘） */
+export function resetMsgIndexCache(): void {
+  mem.clear();
 }
 
 /** 按短消息号查完整 msg_id(大小写不敏感); 查不到返回 undefined */
@@ -99,7 +233,7 @@ export function resolveMsgIndex(
 ): string | undefined {
   const key = String(index || '').trim().toLowerCase();
   if (!key || !dataRoot) return undefined;
-  const data = load(msgIndexFile(dataRoot, scope, targetId));
-  const hit = data.entries.find((e) => String(e.i).toLowerCase() === key);
+  const st = loadState(msgIndexFile(dataRoot, scope, targetId));
+  const hit = st.entries.find((e) => String(e.i).toLowerCase() === key);
   return hit?.id;
 }

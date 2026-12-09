@@ -8,10 +8,16 @@
  *       msg_id → message_reference 以"引用"形式发出。
  * 容量: 每个 peer 目录上限 500 条, 超出 FIFO 淘汰最旧(旧消息本就难再引用)。
  */
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, readSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { writeJsonAtomic } from '../shared/debounced-json.js';
 /** 每个 peer 台账上限(超出丢最旧) */
 export const MSG_INDEX_MAX = 500;
+/** 滞回余量：满 MAX + 500 才压缩一次（不能每写一行就整文件重写） */
+const HYSTERESIS = 500;
+const NL = String.fromCharCode(10);
+/** 文件路径 → 内存态（跨调用复用，避免每次都重读整份台账） */
+const mem = new Map();
 /** peer 文件夹名(scope + 目标 openid; openid 本身是十六进制安全, 兜底清洗特殊字符) */
 export function msgIndexPeerKey(scope, targetId) {
     return `${scope}_${String(targetId || '').replace(/[^A-Za-z0-9._-]/g, '_')}`;
@@ -20,22 +26,104 @@ export function msgIndexPeerKey(scope, targetId) {
 export function msgIndexFile(dataRoot, scope, targetId) {
     return join(dataRoot, '.qqbot', 'msg-index', msgIndexPeerKey(scope, targetId), 'refs.json');
 }
-function load(file) {
+/** 伴生 WAL 路径（与 refs.json 同目录） */
+function walFileOf(file) {
+    return file.replace(/refs\.json$/, 'refs.wal.jsonl');
+}
+/**
+ * 截断 WAL 里**没有换行符的半条记录**。
+ *
+ * 进程在 `appendFileSync` 中途被杀会留下残片；不截断就继续 append，
+ * 新记录会跟残片拼成一整行坏 JSON ⇒ 那条新短号重启后永远解析不出来。
+ * 重放侧也会丢坏行（双保险）。
+ */
+function truncatePartialTail(file) {
+    try {
+        const st = statSync(file);
+        if (st.size === 0)
+            return;
+        const len = Math.min(4096, st.size);
+        const buf = Buffer.alloc(len);
+        const fd = openSync(file, 'r');
+        try {
+            readSync(fd, buf, 0, len, st.size - len);
+        }
+        finally {
+            closeSync(fd);
+        }
+        const idx = buf.lastIndexOf(0x0a);
+        if (idx < 0) {
+            truncateSync(file, 0);
+            return;
+        } // 整个文件都没有换行 = 全残
+        const keep = st.size - len + idx + 1;
+        if (keep < st.size)
+            truncateSync(file, keep);
+    }
+    catch { /* 文件不存在/读不了 → 忽略 */ }
+}
+function loadState(file) {
+    const hit = mem.get(file);
+    if (hit)
+        return hit;
+    let seq = 0;
+    const entries = [];
+    let walApplied = 0;
     try {
         const d = JSON.parse(readFileSync(file, 'utf8'));
         if (d && Array.isArray(d.entries)) {
-            return { seq: Number(d.seq) || d.entries.length, entries: d.entries };
+            seq = Number(d.seq) || d.entries.length;
+            walApplied = Number(d.walApplied) || 0;
+            for (const e of d.entries) {
+                if (e && e.i && e.id) {
+                    entries.push({ i: String(e.i), id: String(e.id), t: String(e.t ?? ''), s: e.s, n: e.n });
+                }
+            }
         }
     }
     catch { /* 首次/文件损坏 → 空台账 */ }
-    return { seq: 0, entries: [] };
-}
-function save(file, data) {
+    // 重放 WAL：只认完整行（坏行是 append 中途崩的残片）+ 只合并 w > walApplied（幂等）
+    let lastW = walApplied;
     try {
-        mkdirSync(dirname(file), { recursive: true });
-        writeFileSync(file, JSON.stringify(data), 'utf8');
+        const raw = readFileSync(walFileOf(file), 'utf8');
+        for (const line of raw.split(NL)) {
+            const s = line.trim();
+            if (!s)
+                continue;
+            let r;
+            try {
+                r = JSON.parse(s);
+            }
+            catch {
+                continue;
+            }
+            if (!r || typeof r.w !== 'number' || !r.i || !r.id)
+                continue;
+            if (r.w <= walApplied)
+                continue; // 快照已含
+            entries.push({ i: String(r.i), id: String(r.id), t: String(r.t ?? ''), s: r.s, n: r.n });
+            lastW = Math.max(lastW, r.w);
+        }
     }
-    catch { /* 落盘失败不阻塞消息流 */ }
+    catch { /* 没有 WAL */ }
+    const st = { seq, entries, lastW };
+    mem.set(file, st);
+    return st;
+}
+/**
+ * 压缩：原子写回 refs.json（带 `walApplied` 检查点）→ 清空 WAL。
+ * 顺序不能反：先写快照再清 WAL，中间崩了重放也只合并未合并过的行。
+ */
+function compact(file, st) {
+    const keep = st.entries.slice(-MSG_INDEX_MAX);
+    const data = { seq: st.seq, entries: keep, walApplied: st.lastW };
+    writeJsonAtomic(file, JSON.stringify(data));
+    try {
+        // 新会话首次登记时就建 refs.json 骨架（保证「可直接打开查」的路径一直在）
+        writeFileSync(walFileOf(file), '', 'utf8');
+    }
+    catch { /* ignore */ }
+    st.entries = keep;
 }
 function pad2(n) {
     return String(n).padStart(2, '0');
@@ -43,32 +131,61 @@ function pad2(n) {
 /**
  * 登记一条入站消息, 返回短消息号(空 msgId → 返回 '')。
  * 同一 msg_id 重复登记 → 复用原短号(防重试/多中间件重复触发)。
+ *
+ * 落盘策略（Batch 3.2）：
+ *   · 正常只 `appendFileSync` 一行极小的 WAL（不新建临时文件、不整表重序列化）
+ *   · 满 `MSG_INDEX_MAX + 500` 才原子压缩一次
+ *   · append 失败不阻塞消息流：短号照常返回，靠后续压缩落 refs.json 兜底
  */
 export function registerMsgIndex(dataRoot, scope, targetId, msgId, meta) {
     const id = String(msgId || '').trim();
     if (!id || !dataRoot)
         return '';
     const file = msgIndexFile(dataRoot, scope, targetId);
-    const data = load(file);
-    const dup = data.entries.find((e) => e.id === id);
+    const st = loadState(file);
+    const dup = st.entries.find((e) => e.id === id);
     if (dup)
         return dup.i;
     const now = new Date();
-    data.seq += 1;
-    const idx = `${pad2(now.getMonth() + 1)}${pad2(now.getDate())}${data.seq.toString(36)}`;
-    data.entries.push({ i: idx, id, t: now.toISOString(), s: meta?.senderId, n: meta?.senderName });
-    if (data.entries.length > MSG_INDEX_MAX)
-        data.entries = data.entries.slice(-MSG_INDEX_MAX);
-    save(file, data);
+    st.seq += 1;
+    const idx = `${pad2(now.getMonth() + 1)}${pad2(now.getDate())}${st.seq.toString(36)}`;
+    // s/n 是排查信息（USER-GUIDE：「带时间与发送者昵称，可直接打开查」）—— 不能丢
+    const entry = { i: idx, id, t: now.toISOString(), s: meta?.senderId, n: meta?.senderName };
+    st.entries.push(entry);
+    st.lastW += 1;
+    try {
+        const wal = walFileOf(file);
+        mkdirSync(dirname(wal), { recursive: true });
+        truncatePartialTail(wal);
+        appendFileSync(wal, JSON.stringify({ w: st.lastW, ...entry }) + NL, 'utf8');
+    }
+    catch { /* append 失败不阻塞消息流 */ }
+    if (st.entries.length > MSG_INDEX_MAX + HYSTERESIS) {
+        try {
+            compact(file, st);
+        }
+        catch { /* ignore */ }
+    }
     return idx;
+}
+/** 立刻压缩落盘（测试/诊断用；正常靠阈值自动触发） */
+export function flushMsgIndex(dataRoot, scope, targetId) {
+    const file = msgIndexFile(dataRoot, scope, targetId);
+    const st = loadState(file);
+    if (st.entries.length > 0)
+        compact(file, st);
+}
+/** 丢弃内存态（测试隔离用；不写盘） */
+export function resetMsgIndexCache() {
+    mem.clear();
 }
 /** 按短消息号查完整 msg_id(大小写不敏感); 查不到返回 undefined */
 export function resolveMsgIndex(dataRoot, scope, targetId, index) {
     const key = String(index || '').trim().toLowerCase();
     if (!key || !dataRoot)
         return undefined;
-    const data = load(msgIndexFile(dataRoot, scope, targetId));
-    const hit = data.entries.find((e) => String(e.i).toLowerCase() === key);
+    const st = loadState(msgIndexFile(dataRoot, scope, targetId));
+    const hit = st.entries.find((e) => String(e.i).toLowerCase() === key);
     return hit?.id;
 }
 //# sourceMappingURL=msg-index.js.map

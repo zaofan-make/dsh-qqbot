@@ -41,6 +41,16 @@ export interface AffinityEntry {
     /** 上次复习的**日期**(YYYY-MM-DD): 同一天多次互动只算一次复习（2026-09-13 主人定: 每天就几次复习） */
     lastReviewDay?: string;
 }
+/**
+ * 熟识度台账最多保留多少人（按 lastAt 取最近的）。
+ * 长期挂机的群，`affinity.json` 会随人数线性涨；封顶后文件永远几十 KB 级。
+ */
+export declare const AFFINITY_MAX = 2000;
+/**
+ * 立刻同步落盘（Batch 3.1）。
+ * 用在：插件 dispose、进程退出兜底、以及**单测断言前**（防抖窗口内文件还没写）。
+ */
+export declare function flushAffinity(dataRoot?: string): void;
 /** 记一次互动（每条群消息调一次; 只统计, 不生效） */
 export declare function touchAffinity(dataRoot: string, key: string, opts?: {
     name?: string;

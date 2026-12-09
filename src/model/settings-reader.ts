@@ -4,7 +4,7 @@
  * 从 {DSH_HOME|~/.dsh}/settings.yaml 中读取模型配置信息。
  * 只读，不修改 settings.yaml。
  */
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { resolveDshHome } from '../shared/utils.js';
 import yaml from 'js-yaml';
@@ -24,6 +24,8 @@ interface LlmPiAiSettings {
 export class SettingsReader {
   /** settings.yaml 缓存 */
   private settingsCache: Record<string, unknown> | null | undefined;
+  /** 缓存对应的磁盘指纹（`mtimeMs:size`；Batch 3.4：原来一读永逸，Web 改完配置不生效） */
+  private settingsStamp = '';
 
   /**
    * 从 settings.yaml 的 agent-default-model 字段读取默认模型路由
@@ -104,19 +106,38 @@ export class SettingsReader {
   }
 
   private loadSettings(fresh = false): Record<string, unknown> | null {
-    if (!fresh && this.settingsCache !== undefined) return this.settingsCache;
+    const settingsPath = resolve(resolveDshHome(), 'settings.yaml');
+    // ★ Batch 3.4：按 `mtimeMs:size` 指纹判缓存 —— 原来 `fresh=false` 一读永逸，
+    //   Web 面板改完 settings.yaml 后，所有非 fresh 调用点（readGroupAdmin 等）都读旧值。
+    //   只 stat 一次（微秒级），比整文件 read + yaml 解析便宜得多。
+    let stamp = '';
+    try {
+      const st = statSync(settingsPath);
+      stamp = `${st.mtimeMs}:${st.size}`;
+    } catch {
+      stamp = '';
+    }
+    if (!fresh && this.settingsCache !== undefined && this.settingsStamp === stamp) return this.settingsCache;
+    if (!fresh && this.settingsCache !== undefined && !stamp) {
+      // 文件被删了：缓存作废，按"没有 settings"处理
+      this.settingsCache = null;
+      this.settingsStamp = '';
+      return null;
+    }
 
     try {
-      const settingsPath = resolve(resolveDshHome(), 'settings.yaml');
       if (!existsSync(settingsPath)) {
         this.settingsCache = null;
+        this.settingsStamp = '';
         return null;
       }
       const content = readFileSync(settingsPath, 'utf8');
       this.settingsCache = yaml.load(content) as Record<string, unknown> | null;
+      this.settingsStamp = stamp;
       return this.settingsCache;
     } catch {
       this.settingsCache = null;
+      this.settingsStamp = '';
       return null;
     }
   }

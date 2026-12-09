@@ -55,6 +55,7 @@ import { chatLedgerRecorder } from '../features/chat-ledger.js';
 import { debounceLayer, injectSynthetic } from './debounce.js';
 import { faceTagResolver } from '../features/face-tags.js';
 import { peerOfMessage } from '../shared/peer-key.js';
+import { createPeerSerialGate } from './peer-serial-gate.js';
 
 /**
  * 算「本会话此刻还有没有活」（给 `onWake` 的扩展用，决定要不要切权限）。
@@ -289,11 +290,22 @@ export async function setupMiddlewares(
   //     ⚠️ 本地手改功能, 同步纪律同群冷却中间件。
   // ── 群普通消息"上次派发时刻"(冷却中间件与 debounce 融合层共享) ──
   const lastDispatchAt = new Map<string, number>(); // groupOpenid -> 上次普通派发时间(ms)
-  let inboundTail: Promise<void> = Promise.resolve();
-  bot.use(async (_ctx: MiddlewareContext, next: () => Promise<void>) => {
-    const run = inboundTail.then(() => next());
-    inboundTail = run.catch(() => undefined) as Promise<void>;
-    await run;
+  /**
+   * 消息串行闸（Batch 3.3：**按 peer 分桶**，实现见 `peer-serial-gate.ts`）。
+   *
+   * 原来是一条全局单链：任何一个群有慢中间件（下载图、等模型），所有群一起排队（队头阻塞）。
+   * 现在同一个 `scope:peerId` 内严格保序、不同群/私聊完全并行。
+   * key 用稳定字符串（`peerOfMessage()` 每次返回新对象，不能直接当 Map 键）；
+   * 拿不到 peer 时进 `unknown` 桶（宁可串行，不可并发）。
+   */
+  const inboundGate = createPeerSerialGate();
+  bot.use(async (mCtx: MiddlewareContext, next: () => Promise<void>) => {
+    let key = 'unknown';
+    try {
+      const p = peerOfMessage((mCtx as { message?: { kind?: string; groupOpenid?: string; senderId?: string } }).message);
+      key = `${p.scope || '?'}:${p.peerId || 'unknown'}`;
+    } catch { /* 拿不到 peer 就走 unknown 桶 */ }
+    await inboundGate.run(key, () => next());
   });
 
   // 2. 消息过滤：bot 回声 + 消息去重

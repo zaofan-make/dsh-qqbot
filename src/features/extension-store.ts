@@ -25,6 +25,7 @@ import { scanExtFiles } from './ext-packs.js';
 import { join, dirname, extname, basename } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import type { SlashCommand } from '@tencent-connect/qqbot-nodejs';
+import { bumpBuiltinMountGen } from '../shared/mount-gen.js';
 import type { Logger } from '../types.js';
 
 /** 扩展命令目录名(相对 cwd) */
@@ -261,15 +262,41 @@ function normalizeToolModule(mod: unknown, file: string, logger: Logger): Extens
   }
 }
 
+/** 扩展工具扫描结果缓存（Batch 3.4）：每条入站消息都会调 `loadExtensionTools`，
+ *  每次重扫目录 + 动态 import 全部 `.mjs` 太贵（Windows 下尤其）。3~5s 的 TTL 足够，
+ *  `tools_reload` / 示例覆盖会显式清。 */
+interface ExtToolsCacheEntry {
+  at: number;
+  defs: ExtensionToolDef[];
+}
+const extToolsCache = new Map<string, ExtToolsCacheEntry>();
+const EXT_TOOLS_TTL_MS = 4000;
+
+/** 清扩展工具扫描缓存（`tools_reload` / 示例覆盖 / 测试用）。不传 dataRoot = 全清。 */
+export function clearExtensionToolsCache(dataRoot?: string): void {
+  if (dataRoot === undefined) { extToolsCache.clear(); return; }
+  let key = dataRoot;
+  try { key = absCwdOf(dataRoot) || dataRoot; } catch { /* 保持原样 */ }
+  extToolsCache.delete(key);
+}
+
 /** 扫描并加载扩展工具目录(P4.2; 由 channel-tools 在注册时调用) */
 export async function loadExtensionTools(cwd: string | undefined, logger: Logger): Promise<ExtensionToolDef[]> {
   // ★ 2026-10-24：内置 tools 目录 + 所有扩展包的 tools/（cwd 实参 = 插件数据根 dataRoot）
   const base = cwd || process.cwd();
+  // ★ Batch 3.4：按**解析后的绝对路径**分桶 —— 多账号各传自己的 dataRoot，
+  //   用原始字符串做键会把相对/绝对、大小写不同的同一目录当成两个桶。
+  let cacheKey = base;
+  try { cacheKey = absCwdOf(base) || base; } catch { /* 保持原样 */ }
+  const now = Date.now();
+  const hit = extToolsCache.get(cacheKey);
+  if (hit && now - hit.at < EXT_TOOLS_TTL_MS) return hit.defs;
+
   const hits = scanExtFiles(base, 'tools', ALLOWED_EXT);
   const out: ExtensionToolDef[] = [];
-  for (const hit of hits) {
-    const f = hit.name;
-    const abs = hit.abs;
+  for (const hit2 of hits) {
+    const f = hit2.name;
+    const abs = hit2.abs;
     try {
       const url = pathToFileURL(abs).href + `?v=${fileVersion(abs)}`;
       const mod = await import(url);
@@ -288,6 +315,7 @@ export async function loadExtensionTools(cwd: string | undefined, logger: Logger
       logger.warn(`[ext-tool] ${f} 加载失败(已跳过): ${err instanceof Error ? err.message : String(err)}`);
     }
   }
+  extToolsCache.set(cacheKey, { at: now, defs: out });
   return out;
 }
 
@@ -735,6 +763,11 @@ export function applyExampleOverrides(
       res.errors.push({ id, error: msg });
       logger?.warn?.(`[ext-tools] 覆盖扩展示例失败 ${id}: ${msg}`);
     }
+  }
+  // ★ Batch 3.4：真的写了新文件 ⇒ 让内置工具挂载缓存失效，下一条消息重扫扩展工具目录。
+  //   （只读/全未变时不动 —— 免得白白触发一次全量重挂。）
+  if (res.updated.length > 0) {
+    try { bumpBuiltinMountGen(); } catch { /* ignore */ }
   }
   return res;
 }

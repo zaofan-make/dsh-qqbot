@@ -1501,8 +1501,37 @@ export function apply(ctx) {
     }
     return { raw, hasFile, bots };
   }
-  /** 从磁盘读取并解析(parsePatchFrom 的包装) */
-  function parsePatch() { return parsePatchFrom(undefined); }
+  /**
+   * parsePatch 缓存（Batch 3.5）。
+   *
+   * 空载时 `bcTick` 等轮询每 1.5s 就会调一次 `parsePatch()`，每次都「读整个
+   * cordis.patch.yml + 逐行解析」—— 实测空载 1 分钟约 400 次读盘。
+   * 用 `mtimeMs:size` 指纹缓存后，文件没变就直接返回。
+   *
+   * ⚠️ **必须返回深拷贝**：`GET /group/join-summary` 里有
+   * `bot.cfg = mergeOwnIntoCfg(bot.cfg || {}, …)` 这种**原地改返回值**的写法 ——
+   * 直接返回缓存引用会把 ownSettings（含 appSecret/cwd/dataRoot）永久写进缓存，
+   * 破坏 `effectiveRootOf` 的「清空覆盖」和 `saveInstances` 回填。
+   */
+  let patchCache = null;   // { stamp, value }
+  function patchStamp() {
+    try {
+      const st = statSync(PATCH_FILE);
+      return `${st.mtimeMs}:${st.size}`;
+    } catch { return ''; }
+  }
+  function deepClonePatch(v) {
+    // 解析结果全是纯数据（id/start/end/cfg/raw/bots），JSON 深拷贝足够；比 reread+reparse 便宜得多
+    return JSON.parse(JSON.stringify(v));
+  }
+  /** 从磁盘读取并解析(parsePatchFrom 的包装；Batch 3.5 加了 mtimeMs:size 缓存) */
+  function parsePatch() {
+    const stamp = patchStamp();
+    if (patchCache && patchCache.stamp === stamp) return deepClonePatch(patchCache.value);
+    const value = parsePatchFrom(undefined);
+    patchCache = { stamp, value };
+    return deepClonePatch(value);
+  }
 
   /** 渲染一个实例块。主 im-qqbot(bundle 已 insert)→ 顶层覆盖; 新实例 → `- insert:` 包装(4/6/8 缩进) */
   function renderBotBlock(inst) {
@@ -2157,7 +2186,16 @@ export function apply(ctx) {
       return writeJson(res, 404, { error: '预设不存在' });
     }
     try {
-      const child = spawn('explorer', [dir], { detached: true, stdio: 'ignore' });
+      // 跨平台：Windows 资源管理器 / macOS open / Linux xdg-open。
+      // ⚠️ spawn 失败是**异步**的（'error' 事件），try/catch 接不住 —— 不监听的话
+      //    Linux/macOS 上命令不存在会抛未捕获异常，把宿主进程带崩（2026-12-09 兼容性检查发现）。
+      const opener = process.platform === 'win32' ? 'explorer'
+        : process.platform === 'darwin' ? 'open' : 'xdg-open';
+      const child = spawn(opener, [dir], { detached: true, stdio: 'ignore' });
+      child.on('error', (err) => {
+        // 无 GUI 的 Linux 服务器上 xdg-open 可能也不存在 —— 只影响这个按钮，绝不影响宿主
+        console.warn('[qqbot-settings] 打开预设文件夹失败（' + opener + '）: ' + String(err?.message ?? err));
+      });
       child.unref();
       writeJson(res, 200, { ok: true });
     } catch (e) { writeJson(res, 500, { error: String(e?.message ?? e) }); }
@@ -7683,10 +7721,34 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
   //   (原为 5000ms ≈ 12 条/分钟, 仅用掉 1/5 额度, 主人实测嫌慢)
   try {
     const BC_TICK_MS = 1500;
+    /**
+     * 空载退避（Batch 3.5）。
+     *
+     * 原来固定 1500ms 醒一次：即使**没有任何群发任务**，也每秒多读一次 patch + 遍历实例
+     * （Windows 上还会 statSync 整个 patch 文件）。空载 1 分钟 = 40 轮白扫。
+     * 现在：连续 2 轮没活就退到 15s；一有活（或面板建/确认任务）立刻回到 1.5s。
+     */
+    const BC_IDLE_TICK_MS = 15000;
     let bcTickRunning = false; // 定时器自身防重入: 上一轮未跑完不叠加(2026-09-10)
+    let bcIdleStreak = 0;
+    let bcTimer = null;
+    const scheduleBc = (ms) => {
+      if (bcTimer) clearTimeout(bcTimer);
+      bcTimer = setTimeout(() => { bcTick().catch(() => {}); }, ms);
+      bcTimer.unref?.();
+    };
+    /** 外部（面板 confirm / AI 群发）立刻唤醒 —— 别让用户等 15s 才开始发 */
+    const wakeBcTick = () => {
+      bcIdleStreak = 0;
+      if (bcTimer) clearTimeout(bcTimer);
+      scheduleBc(0);
+    };
+    // 给跨文件（broadcast.ts 直接写文件时）一个唤醒入口
+    try { globalThis.__qqbotWakeBcTick = wakeBcTick; } catch { /* ignore */ }
     const bcTick = async () => {
       if (bcTickRunning) return;
       bcTickRunning = true;
+      let foundActive = false;
       try {
       let bots = [];
       try { bots = parsePatch().bots || []; } catch { return; }
@@ -7699,6 +7761,7 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
           const tasks = bm.listTasks(bot.cwd);
           const active = tasks.find((t) => t.state === 'queued' || t.state === 'sending');
           if (!active) continue;
+          foundActive = true;
           const gc = await groupClientOf(b.id);
           if (!gc) continue;
           await bm.advanceTask(bot.cwd, active.task_id, gc.client);
@@ -7710,12 +7773,23 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
           } catch { /* ignore */ }
         }
       }
-      } finally { bcTickRunning = false; }
+      } finally {
+        bcTickRunning = false;
+        if (foundActive) {
+          if (bcIdleStreak > 0) bcIdleStreak = 0;
+          scheduleBc(BC_TICK_MS);
+        } else {
+          bcIdleStreak += 1;
+          scheduleBc(bcIdleStreak >= 2 ? BC_IDLE_TICK_MS : BC_TICK_MS);
+        }
+      }
     };
     ctx.effect(() => {
-      const timer = setInterval(() => { bcTick().catch(() => {}); }, BC_TICK_MS);
-      timer.unref?.();
-      return () => { try { clearInterval(timer); } catch { /* ignore */ } };
+      scheduleBc(BC_TICK_MS);
+      return () => {
+        if (bcTimer) { clearTimeout(bcTimer); bcTimer = null; }
+        try { delete globalThis.__qqbotWakeBcTick; } catch { /* ignore */ }
+      };
     }, 'qqbot-settings: 群发任务后台自动推进');
   } catch { /* 定时器失败不影响插件 */ }
 

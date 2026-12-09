@@ -32,9 +32,9 @@
  * ⚠️ 主人口径（2026-09-14）："我们是看差值的……又不是人格测试系统，不需要分类出特定性格。"
  *   ⇒ 这里的分类只用来**算差**，不追求精细人格画像。
  */
-import { mkdirSync, readFileSync, writeFileSync, existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { getAffinityEntry, memoryStrength } from './local-signals.js';
+import { DebouncedJsonStore } from '../shared/debounced-json.js';
 import type { Logger } from '../types.js';
 
 /** 每次事件的最大变化量（Δ 上限）—— 太小看不出，太大几次就顶格 */
@@ -253,41 +253,61 @@ interface AttitudeFile {
   map: Record<string, AttitudeEntry>;
 }
 
-const attCache = new Map<string, { file: AttitudeFile; mtime: number }>();
-
 function attPath(dataRoot: string): string {
   return join(dataRoot, '.qqbot', 'attitude.json');
 }
 
 /**
- * 读台账（带缓存，但**文件一变就重读**）。
+ * 外改冲突合并（Batch 3.1）：**按人挑，不按值算**。
  *
- * ⚠️ 2026-09-14 修：原来只认内存缓存 → 手工改文件（演示时调数据）对运行中的进程**无效**
- *   （实测：把 A 调成"疏远"后，新评分记录里 tier 仍是"中立"）。现在按 mtime 判断 ——
- *   文件被外部改了立刻重读，不用重启宿主。affinity.json 那边同款问题也一并修了。
+ * `a` 是「带阻尼/限幅」的事件累积值（A ← clamp(A + Δ×k(F))），不是线性计数器，
+ * 没法像熟识度那样「磁盘 + 增量」回放；硬累加会把限幅/阻尼算两遍。
+ * ⇒ 判定「这个人内存里动过没有」：
+ *   · 没动过（内存与上次落盘快照完全一致）→ **保留磁盘**（人工调的分数不被冲掉）
+ *   · 动过 → 用内存这份（它的 `a` 已经包含本次会话的结算）
  */
+function mergeAttitude(disk: AttitudeFile, mem: AttitudeFile, base: AttitudeFile): AttitudeFile {
+  const map: Record<string, AttitudeEntry> = { ...disk.map };
+  for (const [k, m] of Object.entries(mem.map)) {
+    const b = base.map[k];
+    if (b && JSON.stringify(m) === JSON.stringify(b)) continue;
+    map[k] = m;
+  }
+  return { map };
+}
+
+/**
+ * 好感度台账存储：防抖 1.2s + 原子写 + 写完回写 mtime。
+ *
+ * ⚠️ 2026-12-09 Batch 3.1：原来每次结算 statSync + 整文件写；回合多时写盘频繁。
+ *   现在攒着写，`flushAttitude()` 供 dispose/单测兜底。
+ */
+const attStore = new DebouncedJsonStore<AttitudeFile>({
+  fileOf: attPath,
+  empty: () => ({ map: {} }),
+  parse: (raw) => {
+    const r = raw as AttitudeFile | null;
+    if (!r || typeof r !== 'object' || !r.map || typeof r.map !== 'object') return null;
+    return { map: r.map };
+  },
+  merge: mergeAttitude,
+  debounceMs: 1200,
+});
+
 function loadAtt(dataRoot: string): AttitudeFile {
-  let mtime = 0;
-  try { mtime = statSync(attPath(dataRoot)).mtimeMs; } catch { mtime = 0; }
-  const hit = attCache.get(dataRoot);
-  if (hit && mtime !== 0 && hit.mtime === mtime) return hit.file;
-  let data: AttitudeFile = { map: {} };
-  try {
-    if (existsSync(attPath(dataRoot))) {
-      const raw = JSON.parse(readFileSync(attPath(dataRoot), 'utf8')) as AttitudeFile;
-      if (raw && typeof raw === 'object' && raw.map && typeof raw.map === 'object') data = { map: raw.map };
-    }
-  } catch { /* 首次/损坏 → 空台账 */ }
-  attCache.set(dataRoot, { file: data, mtime });
-  return data;
+  return attStore.load(dataRoot);
 }
 
 function saveAtt(dataRoot: string, data: AttitudeFile): void {
-  try {
-    const p = attPath(dataRoot);
-    mkdirSync(join(dataRoot, '.qqbot'), { recursive: true });
-    writeFileSync(p, JSON.stringify(data, null, 1), 'utf8');
-  } catch { /* 记不上不影响主链 */ }
+  attStore.save(dataRoot, data);
+}
+
+/**
+ * 立刻同步落盘（Batch 3.1）：dispose / 退出兜底 / **单测断言前**。
+ * ⚠️ 现有 `four-source.test.ts` 是「写完立刻 readFileSync」，防抖后必须补这次 flush。
+ */
+export function flushAttitude(dataRoot?: string): void {
+  attStore.flush(dataRoot);
 }
 
 /**

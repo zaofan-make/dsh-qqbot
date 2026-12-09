@@ -39,7 +39,8 @@ import { SettingsReader } from '../model/settings-reader.js';
 import { ModelResolver } from '../model/model-resolver.js';
 import { IdleEvictor } from './idle-evictor.js';
 import { markTurnAborted } from '../gateway/debounce.js';
-import { apply as mountChannelTools, readContextPending, writeContextPending, clearContextPending, readReadySummary, checkReadySummarySlot, dropReadySummary, promoteContextSummary, hasUnpromotedSummary, markSummaryNeedPromote, readSummaryNeedPromote, clearSummaryNeedPromote, clearSessionCompactArtifacts, normalizeKeep, syncChannelScopedTools, ensureExtToolsGlobal, applyExtToolVisibility, instanceTagOfManager, setCtxEnv } from '../channel-tools.js';
+import { apply as mountChannelTools, readContextPending, writeContextPending, clearContextPending, readReadySummary, checkReadySummarySlot, dropReadySummary, promoteContextSummary, hasUnpromotedSummary, markSummaryNeedPromote, readSummaryNeedPromote, clearSummaryNeedPromote, clearSessionCompactArtifacts, normalizeKeep, syncChannelScopedTools, ensureExtToolsGlobal, applyExtToolVisibility, instanceTagOfManager, setCtxEnv, bumpBuiltinMountGen } from '../channel-tools.js';
+import { clearExtensionToolsCache } from '../features/extension-store.js';
 /**
  * ★★ 2026-12-08：将已提升的上下文摘要注入本回合 `decision.messages`。
  *   文件先不删：pre-step 注完还有 await，用户若点「停止生成」宿主会丢弃本批消息；
@@ -1544,6 +1545,17 @@ export class SessionManager {
     }
     /** 对所有活会话的 agentCtx 执行一次工具热刷新。返回给人看的摘要文本。 */
     async reloadAllChannelTools() {
+        // ★ Batch 3.4：先递增挂载代次 —— 让每个 agentCtx 的内置工具签名缓存失效，
+        //   否则下面 hotReload 走到 mountChannelTools 时会被「签名未变」直接跳过。
+        try {
+            bumpBuiltinMountGen();
+        }
+        catch { /* 代次拿不到也不阻断热刷 */ }
+        // 扩展工具的 3~5s TTL 也一起清：否则热刷后头几秒还在用旧扫描结果。
+        try {
+            clearExtensionToolsCache();
+        }
+        catch { /* ignore */ }
         const seen = new Set();
         const targets = [];
         for (const rec of this.sessions.values()) {

@@ -14,12 +14,12 @@
  *
  * 全部本机嵌入, **零 token、不上传**。
  */
-import { readFileSync, writeFileSync, mkdirSync, statSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { createLocalEmbedder } from './local-embed.js';
 import { lastBotReplyOf } from './bot-reply-memo.js';
 import { EMO_LABELS, EMO_SAMPLES } from './emo-samples.js';
 import { TENDENCY_LABELS, TENDENCY_SAMPLES } from './tendency-samples.js';
+import { DebouncedJsonStore } from '../shared/debounced-json.js';
 /** 历史条目向量缓存(同一条消息只嵌一次): key = `${gid}|${messageId}` */
 const embCache = new Map();
 const EMB_CACHE_MAX = 300;
@@ -96,51 +96,108 @@ export async function computeRelevance(opts) {
         return undefined;
     }
 }
-const affCache = new Map();
+/**
+ * 熟识度台账最多保留多少人（按 lastAt 取最近的）。
+ * 长期挂机的群，`affinity.json` 会随人数线性涨；封顶后文件永远几十 KB 级。
+ */
+export const AFFINITY_MAX = 2000;
 function affPath(dataRoot) {
     return join(dataRoot, '.qqbot', 'affinity.json');
 }
-function loadAff(dataRoot) {
-    // ⚠️ 2026-09-14：缓存要认 mtime —— 文件被外部改了（手工调数据/换工具改）就重读，
-    //   否则运行中的进程一直用旧值（上午踩过：清了旧键，旧键又被缓存写回"复活"）。
-    let mtime = 0;
-    try {
-        mtime = statSync(affPath(dataRoot)).mtimeMs;
-    }
-    catch {
-        mtime = 0;
-    }
-    const hit = affCache.get(dataRoot);
-    if (hit && mtime !== 0 && hit.mtime === mtime)
-        return hit.file;
-    let data = { map: {} };
-    try {
-        const raw = JSON.parse(readFileSync(affPath(dataRoot), 'utf8'));
-        if (raw && typeof raw === 'object' && raw.map && typeof raw.map === 'object') {
-            // 2026-09-14 迁移：**只认"按人"键（person:）**。
-            //   旧版曾按「群」记（一整个群算成一个人，名字取最后一个发言人）→ 面板上同一个人会显示好几次
-            //   （实测同一个人出现 3 次：person: + 两代 group: 键并存）。
-            //   在这里丢弃旧格式键：读进来就干净；下一次 saveAff 会把文件一并写干净 —— 不用手工清文件
-            //   （手工清没用：进程内存里的缓存会随后把旧键写回去）。
-            const map = {};
-            for (const [k, v] of Object.entries(raw.map)) {
-                if (k.startsWith('person:'))
-                    map[k] = v;
-            }
-            data = { map };
+/**
+ * 外改冲突合并（Batch 3.1）：**磁盘为底，回放内存增量**。
+ *
+ * 为什么不能「整份内存覆盖」：会冲掉别人手工调的数据。
+ * 为什么不能「整份累加」：内存里本来就含已落盘的部分，会双计。
+ * ⇒ 用 `base`（上次落盘快照）算增量。
+ *
+ * `reviews` 特殊：它是**按本地自然日去重**的，重放时不能直接加——
+ * 磁盘若已计入那一天，再加一次就重复了（评审用例：磁盘已算周一、本地周一待写、
+ * 周二外部写入后 disk 日期 ≠ local 日期）。
+ */
+function mergeAffinity(disk, mem, base, days) {
+    const map = { ...disk.map };
+    for (const [k, m] of Object.entries(mem.map)) {
+        const d = map[k];
+        if (!d) {
+            map[k] = m;
+            continue;
         }
+        const b = base.map[k];
+        const out = { ...d };
+        out.msgs = d.msgs + Math.max(0, m.msgs - (b?.msgs ?? 0));
+        out.mentions = d.mentions + Math.max(0, m.mentions - (b?.mentions ?? 0));
+        out.replies = d.replies + Math.max(0, m.replies - (b?.replies ?? 0));
+        const added = Math.max(0, (m.reviews ?? 0) - (b?.reviews ?? 0));
+        let extra = added;
+        if (added > 0 && days.has(String(d.lastReviewDay ?? '')))
+            extra -= 1;
+        out.reviews = (d.reviews ?? 0) + Math.max(0, extra);
+        out.lastAt = Math.max(d.lastAt ?? 0, m.lastAt ?? 0);
+        out.firstAt = (d.firstAt && m.firstAt) ? Math.min(d.firstAt, m.firstAt) : (d.firstAt || m.firstAt);
+        out.name = m.name ?? d.name;
+        out.strength = Math.max(d.strength ?? 0, m.strength ?? 0);
+        out.lastReview = Math.max(d.lastReview ?? 0, m.lastReview ?? 0);
+        if (String(m.lastReviewDay ?? '') > String(d.lastReviewDay ?? ''))
+            out.lastReviewDay = m.lastReviewDay;
+        map[k] = out;
     }
-    catch { /* 首次/损坏 → 空台账 */ }
-    affCache.set(dataRoot, { file: data, mtime });
-    return data;
+    return { map };
 }
-function saveAff(dataRoot, data) {
-    try {
-        const p = affPath(dataRoot);
-        mkdirSync(dirname(p), { recursive: true });
-        writeFileSync(p, JSON.stringify(data, null, 1), 'utf8');
-    }
-    catch { /* 记不上不影响主链 */ }
+/**
+ * 熟识度台账存储：防抖 1.2s + 原子写 + 写完回写 mtime。
+ *
+ * ⚠️ 2026-12-09 Batch 3.1：原来是「每条消息 statSync + 整文件 writeFileSync」，
+ *   而且写完**不回写 mtime** ⇒ 下次 load 必然判定"外改过"→ 整文件重读（100% cache miss）。
+ *   Windows 实时防护下这是最明显的入站卡顿来源。
+ */
+const affStore = new DebouncedJsonStore({
+    fileOf: affPath,
+    empty: () => ({ map: {} }),
+    parse: (raw) => {
+        const r = raw;
+        if (!r || typeof r !== 'object' || !r.map || typeof r.map !== 'object')
+            return null;
+        // 2026-09-14 迁移：**只认"按人"键（person:）**。
+        //   旧版曾按「群」记（一整个群算成一个人，名字取最后一个发言人）→ 面板上同一个人会显示好几次
+        //   （实测同一个人出现 3 次：person: + 两代 group: 键并存）。
+        //   在这里丢弃旧格式键：读进来就干净；下一次落盘会把文件一并写干净 —— 不用手工清文件
+        //   （手工清没用：进程内存里的缓存会随后把旧键写回去）。
+        const map = {};
+        for (const [k, v] of Object.entries(r.map)) {
+            if (k.startsWith('person:'))
+                map[k] = v;
+        }
+        return { map };
+    },
+    merge: mergeAffinity,
+    prune: (data) => {
+        const keys = Object.keys(data.map);
+        if (keys.length <= AFFINITY_MAX)
+            return data;
+        keys.sort((a, b) => (data.map[b]?.lastAt ?? 0) - (data.map[a]?.lastAt ?? 0));
+        const keep = {};
+        for (const k of keys.slice(0, AFFINITY_MAX)) {
+            const e = data.map[k];
+            if (e)
+                keep[k] = e;
+        }
+        return { map: keep };
+    },
+    debounceMs: 1200,
+});
+function loadAff(dataRoot) {
+    return affStore.load(dataRoot);
+}
+function saveAff(dataRoot, data, day) {
+    affStore.save(dataRoot, data, day);
+}
+/**
+ * 立刻同步落盘（Batch 3.1）。
+ * 用在：插件 dispose、进程退出兜底、以及**单测断言前**（防抖窗口内文件还没写）。
+ */
+export function flushAffinity(dataRoot) {
+    affStore.flush(dataRoot);
 }
 /** 记一次互动（每条群消息调一次; 只统计, 不生效） */
 export function touchAffinity(dataRoot, key, opts = {}) {
@@ -171,7 +228,8 @@ export function touchAffinity(dataRoot, key, opts = {}) {
             cur.name = String(opts.name).slice(0, 40);
         cur.lastAt = now;
         data.map[key] = cur;
-        saveAff(dataRoot, data);
+        // 带上 day：外改合并时靠它判断「这一天是不是已经算过复习」。
+        saveAff(dataRoot, data, day);
     }
     catch { /* ignore */ }
 }

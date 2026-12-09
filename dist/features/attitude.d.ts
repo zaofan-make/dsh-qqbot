@@ -102,6 +102,11 @@ export interface AttitudeEntry {
     }>;
 }
 /**
+ * 立刻同步落盘（Batch 3.1）：dispose / 退出兜底 / **单测断言前**。
+ * ⚠️ 现有 `four-source.test.ts` 是「写完立刻 readFileSync」，防抖后必须补这次 flush。
+ */
+export declare function flushAttitude(dataRoot?: string): void;
+/**
  * 记一次事件、更新该人的好感度。返回更新后的条目（失败返回 undefined）。
  *
  * @param key   建议用 `person:<openid>`（与熟识度台账同键，方便两列对齐）

@@ -11,10 +11,17 @@
  * 落盘：`{dataRoot}/.qqbot/msg-content.jsonl`（一行一条；超过 {@link MAX_LINES} 行时只留尾部）。
  *   ⚠️ 只存消息索引与**本机路径**，不存任何凭据；与本机图库同生命周期。
  */
-import { appendFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { writeTextAtomic } from '../shared/debounced-json.js';
 /** 单个 peer 保留的台账行数上限（超出只留尾部，防文件无限膨胀） */
 const MAX_LINES = 2000;
+/**
+ * 滞回余量（Batch 3.2）：满 `MAX_LINES + HYSTERESIS` 才裁剪回 `MAX_LINES`。
+ * 原来每写一行就判 `> MAX_LINES` ⇒ 满载后**每条消息都整文件重写一次**（重写频率 ×500）。
+ * 现在每 500 条才压一次。
+ */
+const HYSTERESIS = 500;
 const NL = String.fromCharCode(10);
 /** 文件路径 → { mtimeKey, index, lines } */
 const cache = new Map();
@@ -26,15 +33,18 @@ function indexKey(peerKey, msgIdx) {
 }
 function load(dataRoot) {
     const file = fileOf(dataRoot);
+    const hit = cache.get(file);
+    // ★ Batch 3.2：**先判 dirty** —— 本进程刚写过，内存一定比文件新，连 statSync 都省了。
+    //   （原来每次都先 statSync 再比 key，热路径每条消息多一次 syscall。）
+    if (hit && hit.key === 'dirty')
+        return { index: hit.index, lines: hit.lines, list: hit.list };
     let key = 'missing';
     try {
         const st = statSync(file);
         key = st.mtimeMs + ':' + st.size;
     }
     catch { /* 还没有台账文件 */ }
-    const hit = cache.get(file);
-    // 'dirty' = 本进程刚写过，内存比文件新 → 直接用内存，别重读整个文件
-    if (hit && (hit.key === key || hit.key === 'dirty'))
+    if (hit && hit.key === key)
         return { index: hit.index, lines: hit.lines, list: hit.list };
     const index = new Map();
     const list = [];
@@ -90,12 +100,29 @@ export function rememberMsgContent(dataRoot, peerKey, msgIdx, rec) {
         //   于是：①进程启动后写入的消息扫不到；②台账满时最新那条被 slice 掉、**物理删除**。
         list.push(row);
         const nextLines = lines + 1;
-        if (nextLines > MAX_LINES) {
+        // ★ Batch 3.2：**滞回压缩** —— 满 MAX_LINES + 500 才裁剪回 MAX_LINES。
+        //   原来 `> MAX_LINES` 就重写 ⇒ 满载后每条消息都整文件重写（2000+ 行 × 每条）。
+        if (nextLines > MAX_LINES + HYSTERESIS) {
             // 超上限 → 重写成尾部 MAX_LINES 条（内存里已有的直接重建）
             // 用 list 重写(保留每行 at 与顺序); 旧实现按 index 重建会把 at 丢成 0, 按时间窗扫描会全判过期。
             const keep = list.slice(-MAX_LINES);
-            writeFileSync(file, keep.map((r) => JSON.stringify(r)).join(NL) + NL, 'utf8');
-            cache.set(file, { key: 'dirty', index, lines: keep.length, list: keep });
+            // ★ 压缩时**重建 index**（原来只换 list，index 还留着被淘汰的键 ⇒ 越压越胖，
+            //   还会命中已物理删除的旧行）。
+            const rebuilt = new Map();
+            for (const r of keep) {
+                rebuilt.set(indexKey(r.p, r.i), {
+                    ...(r.t ? { t: r.t } : {}),
+                    ...(Array.isArray(r.imgs) && r.imgs.length ? { imgs: r.imgs } : {}),
+                    ...(r.m ? { m: r.m } : {}),
+                    ...(r.s ? { s: r.s } : {}),
+                    ...(r.n ? { n: r.n } : {}),
+                    ...(r.k ? { k: r.k } : {}),
+                    ...(r.me ? { me: true } : {}),
+                });
+            }
+            // 原子替换：压缩中途崩了也不能把整个台账清空
+            writeTextAtomic(file, keep.map((r) => JSON.stringify(r)).join(NL) + NL);
+            cache.set(file, { key: 'dirty', index: rebuilt, lines: keep.length, list: keep });
             return;
         }
         cache.set(file, { key: 'dirty', index, lines: nextLines, list });

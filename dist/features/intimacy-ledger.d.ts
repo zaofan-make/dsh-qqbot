@@ -7,6 +7,8 @@ export interface DayCell {
     replies: number;
     imgs: number;
 }
+/** 立刻同步落盘（dispose / 退出兜底 / 单测断言前） */
+export declare function flushIntimacy(dataRoot?: string): void;
 /** 记一条(每条群消息调一次): key = `group:<gid>|<senderId>` */
 export declare function touchDaily(dataRoot: string, gid: string, senderId: string, opts?: {
     name?: string;

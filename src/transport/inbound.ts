@@ -44,7 +44,7 @@ import { md5OfFilename } from '../shared/quote-match.js';
 import { findSenderByQuote } from '../features/msg-history.js';
 import { recordImageUrl, lookupStickerIdByUrl } from '../features/image-url-ledger.js';
 import { pushQuote } from '../features/quote-cache.js';
-import { computeRelevance, touchAffinity, classifyEmo, getAffinityEntry, memoryStrength } from '../features/local-signals.js';
+import { computeRelevance, touchAffinity, classifyEmo, getAffinityEntry, memoryStrength, type PrecomputedQuery } from '../features/local-signals.js';
 import { touchDaily } from '../features/intimacy-ledger.js';
 import { noteLastSender, attitudeOf, attitudeRange, attitudeGateFor, ATTITUDE_GATE_ENABLED } from '../features/attitude.js';
 import { confidentEmo } from '../features/four-source.js';
@@ -977,19 +977,40 @@ export async function handleInbound(
             traceContextless('[gate] worth=' + String(worth) + ' gate=' + gate + ' min=' + String(minScore)
               + ' score=' + (sc ? sc.score.toFixed(3) : '无分') + ' eff=' + String(effScore) + ' mediaPass=' + String(mediaPass));
           } catch { /* ignore */ }
+          // ★ Batch 3.6：先算一次 query 向量，相关度与情绪共用 ——
+          //   原来两个函数各自 `embedQuery`，同一条消息跑两遍 ONNX，冷启动还会一起撞模型初始化。
+          //   ⚠️ 带上 mode 一起透传（M6/M7：绝不让 model 与 lexical 向量混点积）；
+          //   预计算失败就传 undefined，两个函数各自兜底算，不影响功能。
+          let precomputed: PrecomputedQuery | undefined;
+          try {
+            const embedder = createLocalEmbedder({
+              modelDir: typeof lmCfg?.modelDir === 'string' ? lmCfg.modelDir : undefined,
+              logger,
+            });
+            if (embedder.available()) {
+              const qv = await embedder.embedQuery(scText || plain);
+              const qMode = embedder.currentMode();
+              if (qv && qv.length > 0 && (qMode === 'model' || qMode === 'lexical')) precomputed = { qv, mode: qMode };
+            }
+          } catch { /* 预计算失败 → 各自算 */ }
           // ① 相关度(观察期, **只记录不参与判定**): 当前消息 ↔ 她上一条发言 / 群里最近 5 条(2026-09-13 主人定)
-          const rel = await computeRelevance({
-            gid: scope === 'group' ? (msg.groupOpenid ?? '') : 'c2c',
-            currentText: scText || plain,
-            history: mwState.history as Array<{ messageId?: string; content?: string }> | undefined,
-            modelDir: typeof lmCfg?.modelDir === 'string' ? lmCfg.modelDir : undefined,
-            logger,
-          }).catch(() => undefined);
-          // ③ 情绪粗分类(观察期**只记录**): 暖/冷/中性（2026-09-14 由"夸/骂"改名）—— 同一个本地模型 + 主人给的 60 条例句库
-          const emo = await classifyEmo(scText || plain, {
-            modelDir: typeof lmCfg?.modelDir === 'string' ? lmCfg.modelDir : undefined,
-            logger,
-          }).catch(() => undefined);
+          // ③ 情绪粗分类(观察期**只记录**): 暖/冷/中性（2026-09-14 由"夸/骂"改名）
+          // ★ Batch 3.6：两者**并行**跑（已共用 qv，这里再让后续流程重叠）
+          const [rel, emo] = await Promise.all([
+            computeRelevance({
+              gid: scope === 'group' ? (msg.groupOpenid ?? '') : 'c2c',
+              currentText: scText || plain,
+              history: mwState.history as Array<{ messageId?: string; content?: string }> | undefined,
+              modelDir: typeof lmCfg?.modelDir === 'string' ? lmCfg.modelDir : undefined,
+              logger,
+              precomputed,
+            }).catch(() => undefined),
+            classifyEmo(scText || plain, {
+              modelDir: typeof lmCfg?.modelDir === 'string' ? lmCfg.modelDir : undefined,
+              logger,
+              precomputed,
+            }).catch(() => undefined),
+          ]);
           // ② 好感度台账(观察期, **只统计不生效**): 互动 / 被点名 / 接话(相关度≥0.6)
           try {
             // ⚠️ 2026-09-13 修(借主人截图发现): 键原来只到"会话"(scope:peerId), 于是**整群消息累加到一条**、
