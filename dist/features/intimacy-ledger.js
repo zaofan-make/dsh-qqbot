@@ -64,8 +64,8 @@ function mergeLedger(disk, mem, base) {
             }
             const add = (k) => Math.max(0, (cell[k] ?? 0) - (b?.[k] ?? 0));
             out[key] = {
-                // ★ 评审 Minor：同 mergeAffinity —— 内存没改昵称时保留外改的新名字
-                name: (cell.name && cell.name !== b?.name) ? cell.name : (d.name ?? cell.name),
+                // ★ 评审 Minor：同 mergeAffinity —— 内存没改昵称时**直接用磁盘的**（尊重外部删除）
+                name: (cell.name !== undefined && cell.name !== b?.name) ? cell.name : d.name,
                 msgs: d.msgs + add('msgs'),
                 mentions: d.mentions + add('mentions'),
                 replies: d.replies + add('replies'),

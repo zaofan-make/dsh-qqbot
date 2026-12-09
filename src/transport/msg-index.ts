@@ -137,9 +137,17 @@ function loadState(file: string): MemState {
   let seq = 0;
   const entries: MsgIndexEntry[] = [];
   let walApplied = 0;
+  /**
+   * 快照读取三态（评审 Minor）：
+   *   `ok`      = 读到了；
+   *   `missing` = 文件不存在（正常首次建账）；
+   *   `error`   = 读失败/格式坏（**不能**当空台账缓存，否则恢复后可能复用旧短号）。
+   */
+  let loadStatus: 'ok' | 'missing' | 'error' = 'missing';
   try {
     const d = JSON.parse(readFileSync(file, 'utf8')) as StoreFile;
     if (d && Array.isArray(d.entries)) {
+      loadStatus = 'ok';
       seq = Number(d.seq) || d.entries.length;
       walApplied = Number(d.walApplied) || 0;
       for (const e of d.entries) {
@@ -147,8 +155,16 @@ function loadState(file: string): MemState {
           entries.push({ i: String(e.i), id: String(e.id), t: String(e.t ?? ''), s: e.s, n: e.n });
         }
       }
+    } else {
+      loadStatus = 'error';   // 文件在、但结构不对
     }
-  } catch { /* 首次/文件损坏 → 空台账 */ }
+  } catch (e) {
+    loadStatus = (e as NodeJS.ErrnoException)?.code === 'ENOENT' ? 'missing' : 'error';
+  }
+  // ★ 读失败：返回**临时空状态**但不写 mem —— 下次调用会重新读盘
+  if (loadStatus === 'error') {
+    return { seq: 0, entries: [], lastW: 0, walReady: false, compactFailCount: 0, compactRetryAfter: 0 };
+  }
 
   // 重放 WAL：只认完整行（坏行是 append 中途崩的残片）+ 只合并 w > walApplied（幂等）
   // ★★ 评审 Major：**不要在这里截断** ——
@@ -178,7 +194,13 @@ function loadState(file: string): MemState {
         if (q !== undefined && Number.isFinite(q)) seq = Math.max(seq, q);
       }
     }
-  } catch { /* 没有 WAL */ }
+  } catch (e) {
+    // WAL 不存在是正常情况；**读失败（非 ENOENT）同样不缓存** ——
+    // 否则会用不完整状态给新消息分配短号，恢复后可能与旧短号撞车。
+    if ((e as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      return { seq: 0, entries: [], lastW: 0, walReady: false, compactFailCount: 0, compactRetryAfter: 0 };
+    }
+  }
 
   const st: MemState = { seq, entries, lastW, walReady: false, compactFailCount: 0, compactRetryAfter: 0 };
   mem.set(file, st);

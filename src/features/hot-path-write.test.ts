@@ -164,13 +164,12 @@ describe('Batch 3.1：热路径写盘防抖', () => {
     vi.useFakeTimers();
     try {
       const root = freshRoot();
-      // 周一 23:00：A、B 各互动一次 → reviews=1、lastReviewDay=周一；**两个都落盘**
+      // 周一 23:00：**只落盘 A**（reviews=1、lastReviewDay=周一）
       vi.setSystemTime(new Date('2026-12-07T23:00:00'));
       touchAffinity(root, 'person:a', { name: 'A' });
-      touchAffinity(root, 'person:b', { name: 'B' });
       flushAffinity(root);
 
-      // 周一 23:30：B 再互动一次（进入脏窗口，B 的待回放日期 = 周一）
+      // 周一 23:30：B 当天**首次**互动（进入脏窗口，B 的待回放日期 = 周一）
       vi.setSystemTime(new Date('2026-12-07T23:30:00'));
       touchAffinity(root, 'person:b', { name: 'B' });
 
@@ -178,13 +177,13 @@ describe('Batch 3.1：热路径写盘防抖', () => {
       vi.setSystemTime(new Date('2026-12-08T00:10:00'));
       touchAffinity(root, 'person:a', { name: 'A' });
 
-      // 外部只改 B（触发合并）
+      // 外部只改 A（触发合并；B 在磁盘上还不存在）
       const file = affFile(root);
       const raw = JSON.parse(readFileSync(file, 'utf8')) as {
         map: Record<string, { name?: string }>;
       };
-      const b = raw.map['person:b'];
-      if (b) b.name = 'B-外部改';
+      const a = raw.map['person:a'];
+      if (a) a.name = 'A-外部改';
       writeFileSync(file, JSON.stringify(raw), 'utf8');
 
       flushAffinity(root);

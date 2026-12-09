@@ -168,8 +168,9 @@ function mergeAffinity(disk, mem, base, days) {
         out.reviews = (d.reviews ?? 0) + Math.max(0, extra);
         out.lastAt = Math.max(d.lastAt ?? 0, m.lastAt ?? 0);
         out.firstAt = (d.firstAt && m.firstAt) ? Math.min(d.firstAt, m.firstAt) : (d.firstAt || m.firstAt);
-        // ★ 评审 Minor：只有"这个人自己的昵称确实改过"才覆盖磁盘；否则保留外改的新名字
-        out.name = (m.name && m.name !== b?.name) ? m.name : (d.name ?? m.name);
+        // ★ 评审 Minor：只有"这个人自己的昵称确实改过"才覆盖磁盘；
+        //   否则**直接用磁盘的**（外部删掉昵称时也要尊重删除，不能 `d.name ?? m.name` 又扳回来）
+        out.name = (m.name !== undefined && m.name !== b?.name) ? m.name : d.name;
         out.strength = Math.max(d.strength ?? 0, m.strength ?? 0);
         out.lastReview = Math.max(d.lastReview ?? 0, m.lastReview ?? 0);
         if (String(m.lastReviewDay ?? '') > String(d.lastReviewDay ?? ''))

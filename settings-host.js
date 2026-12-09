@@ -3,7 +3,8 @@
  * ②表情包图库管理 API(列表/缩略图/批量/导入), 与 dsh-qqbot 共享同进程 store 单例。
  * 仅 web profile 装配; 同源 fence 抄 modsearch。
  */
-import { readFileSync, writeFileSync, appendFileSync, rmSync, mkdirSync, existsSync, readdirSync, statSync, cpSync, renameSync, createReadStream, createWriteStream } from 'node:fs';
+import { readFileSync, writeFileSync, appendFileSync, rmSync, mkdirSync, existsSync, readdirSync, statSync, cpSync, renameSync, createReadStream, createWriteStream, constants as fsConstants } from 'node:fs';
+import { access } from 'node:fs/promises';
 import { basename, extname, join, resolve, dirname, normalize, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';   // 懒加载 zlib（zstd 是 Node 22.15+ 才有，静态 import 会在老 Node 上直接炸）
@@ -447,28 +448,33 @@ function setOwnCache(cacheKey, entry) {
 function readOwnSettings(ns) {
   const paths = [ownSettingsPath(ns), legacySettingsPath(ns)];   // 新优先 → 老兜底
   const cacheKey = ownCacheKeyOf(ns);
-  let stamp = '';
+  // ① 命中：只校验**缓存来源的那个路径**的指纹 —— 缓存值和指纹必须来自同一次观察，
+  //    否则"主文件在统计时存在、检查时缺失"会让旧路径内容挂到主文件指纹下（评审 Minor）。
+  const hit = ownSettingsCache.get(cacheKey);
+  if (hit) {
+    let stamp = '';
+    try {
+      const st = statSync(hit.path);
+      stamp = `${st.mtimeMs}:${st.size}`;
+    } catch { stamp = ''; }
+    if (stamp === hit.stamp) return deepCloneJson(hit.value);
+  }
+  // ② 未命中：按实际命中的路径读，指纹用**同一次 stat**
   for (const p of paths) {
     try {
       const st = statSync(p);
-      stamp += `${p}:${st.mtimeMs}:${st.size}|`;
-    } catch { stamp += `${p}:-|`; }
-  }
-  const hit = ownSettingsCache.get(cacheKey);
-  if (hit && hit.stamp === stamp) return deepCloneJson(hit.value);
-  try {
-    for (const p of paths) {
-      if (!existsSync(p)) continue;
       const o = JSON.parse(readFileSync(p, 'utf8'));
       if (o && typeof o === 'object') {
-        setOwnCache(cacheKey, { stamp, value: o });
+        setOwnCache(cacheKey, { path: p, stamp: `${st.mtimeMs}:${st.size}`, value: o });
         return deepCloneJson(o);
       }
-    }
-    // ★ 评审 Minor：空结果也要淘汰（可信客户端遍历 missing-ns 时不会把 Map 撑爆）
-    setOwnCache(cacheKey, { stamp, value: {} });
-    return {};
-  } catch { return {}; }
+    } catch { /* ENOENT / 解析失败 → 下一个 */ }
+  }
+  // ③ 只有"所有候选路径都确实不存在"才缓存空结果
+  if (!paths.some((p) => existsSync(p))) {
+    setOwnCache(cacheKey, { path: paths[0], stamp: '', value: {} });
+  }
+  return {};
 }
 /**
  * 写入者指纹（2026-10-11）：`<ns>.writer.json` 记「这个设置槽是哪个 profile 在写」。
@@ -1702,7 +1708,10 @@ export function apply(ctx) {
    *     否则 accounts/save 会把 patch.yml 里的 dataRoot 覆盖掉(图库路径回退 cwd 的根因)。
    *  ⚠️ 2026-09-10: 已存在的条目改为"原地只更新字段", 不再整块重建(见 updateKeysInBlock 注释)。 */
   function saveInstances(instances) {
-    const { raw, hasFile, bots } = parsePatch();
+    // ★ 评审 Minor：**写路径必须读磁盘最新内容**（不走 parsePatch 缓存）——
+    //   缓存若因"同字节数 + 同 mtimeMs"失效（外部工具保留 mtime 写入），
+    //   会拿旧 raw 生成 .bak 和新文件，把外部改动静默回滚。
+    const { raw, hasFile, bots } = parsePatchFrom(undefined);
     if (!hasFile) return { ok: false, error: '找不到 cordis.patch.yml(仅 web profile 支持)' };
     const lines = raw.split('\n');
     const removals = [];
@@ -2255,11 +2264,20 @@ export function apply(ctx) {
       const opener = process.platform === 'win32' ? 'explorer'
         : process.platform === 'darwin' ? 'open' : 'xdg-open';
       const child = spawn(opener, [dir], { detached: true, stdio: 'ignore' });
-      child.on('error', (err) => {
-        // 无 GUI 的 Linux 服务器上 xdg-open 可能也不存在 —— 只影响这个按钮，绝不影响宿主
-        console.warn('[qqbot-settings] 打开预设文件夹失败（' + opener + '）: ' + String(err?.message ?? err));
+      // ★ 评审 Minor：**等 spawn 结果**再回响应 —— 目标程序不存在时 spawn 是异步失败，
+      //   原来只记一条日志、仍返回 `{ok:true}`，用户既看不到目录也收不到原因。
+      const spawnErr = await new Promise((resolve) => {
+        let settled = false;
+        const done = (e) => { if (!settled) { settled = true; resolve(e); } };
+        const t = setTimeout(() => done(null), 1500);   // 兜底：1.5s 内无 error 就当已启动
+        child.once('error', (e) => { clearTimeout(t); done(e); });
+        child.once('spawn', () => { clearTimeout(t); done(null); });
       });
-      child.unref();
+      try { child.unref(); } catch { /* ignore */ }
+      if (spawnErr) {
+        writeJson(res, 500, { error: '无法打开目录（' + opener + ' 不可用）: ' + String(spawnErr?.message ?? spawnErr) });
+        return;
+      }
       writeJson(res, 200, { ok: true });
     } catch (e) { writeJson(res, 500, { error: String(e?.message ?? e) }); }
   });
@@ -5593,6 +5611,15 @@ export function apply(ctx) {
         res.end();
         return;
       }
+      // ★ 评审 Minor：**写响应头之前**先确认文件可读 —— 普通文件可能"元数据可读、内容不可读"。
+      //   否则 createReadStream 异步打开失败时只能 destroy，调用方看到的是连接中断而不是 JSON 错误。
+      try {
+        await access(p, fsConstants.R_OK);
+      } catch (e) {
+        const code = (e && e.code === 'ENOENT') ? 404 : 403;
+        writeJson(res, code, { error: '无法读取文件: ' + String((e && e.message) || e) });
+        return;
+      }
       res.writeHead(status, headers);
       // ★ Batch 3.5：改**流式**（原来 `readSync` 整块读进内存 —— 200MB 视频直接吃满堆，
       //   而且同步读会阻塞事件循环，心跳/其它面板请求一起卡）。
@@ -7593,10 +7620,13 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
       const branch = item.branch || 'main';
       const destNorm = dest.replace(/\\/g, '/');
 
-      // 并发下载（原来串行 + 每个文件起一个 curl 进程，几 KB 也要好几秒）
+      // ★ 评审 Minor：**先生成任务函数、再按固定并发池执行** ——
+      //   原来 `list.map(async ...)` + `Promise.all` 会一次性起 200 个 curl 子进程
+      //   （每个 32MiB 输出上限只限单进程，不限总量）。
+      const MARKET_CONC = 5;
       const mcfg2 = readMarketConfig(dataRoot);
       const px = String(mcfg2.proxy || '');
-      const jobs = list.map(async (rel) => {
+      const tasks = list.map((rel) => async () => {
         const relPath = String(rel).replace(/^\.?\/+/, '');
         if (!relPath) return { ok: false, rel, err: '空路径' };
         const abs = join(dest, relPath);
@@ -7621,7 +7651,11 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
           return { ok: false, rel, err: String((e && e.message) || e) };
         }
       });
-      const results = await Promise.all(jobs);
+      // ★ 固定并发池：每批最多 MARKET_CONC 个 curl（不再一次性拉起上百个进程）
+      const results = [];
+      for (let i = 0; i < tasks.length; i += MARKET_CONC) {
+        results.push(...(await Promise.all(tasks.slice(i, i + MARKET_CONC).map((f) => f()))));
+      }
       let written = 0; const failed = [];
       for (const r of results) {
         if (r.ok) written++;
@@ -7840,17 +7874,20 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
         if (ctrl.stopped) return;
         ctrl.idleStreak = 0;
         if (ctrl.running) { ctrl.wakePending = true; return; }
-        scheduleBc(Math.max(0, ctrl.nextAllowedAt - Date.now()));
+        scheduleBc(Math.max(0, ctrl.nextAllowedAt - performance.now()));
       };
       try { globalThis.__qqbotWakeBcTick = wakeBcTick; } catch { /* ignore */ }
       const bcTick = async () => {
         if (ctrl.running) return;
+        if (ctrl.stopped) return;   // ★ Major：effect 已清理，别再开新一轮
         ctrl.running = true;
         let foundActive = false;
         try {
           let bots = [];
           try { bots = parsePatch().bots || []; } catch { return; }
           for (const b of bots) {
+            // ★ Major：遍历多个账号之间也要看停止标记 —— 已开始的发送让它跑完，别继续下一个
+            if (ctrl.stopped) return;
             try {
               if (b.disabled) continue;
               const bot = nsBot(b.id);
@@ -7862,8 +7899,10 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
               foundActive = true;
               const gc = await groupClientOf(b.id);
               if (!gc) continue;
+              // ★ Major：拿到 client 之后、真正发送之前再查一次（这中间可能被清理）
+              if (ctrl.stopped) return;
               await bm.advanceTask(bot.cwd, active.task_id, gc.client);
-              ctrl.nextAllowedAt = Date.now() + BC_TICK_MS;
+              ctrl.nextAllowedAt = performance.now() + BC_TICK_MS;
               audit(bot.cwd, { ev: 'group.broadcast.auto-advance', ns: b.id, task_id: active.task_id });
             } catch (e) {
               try {
@@ -7878,7 +7917,7 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
           if (ctrl.wakePending) {
             ctrl.wakePending = false;
             ctrl.idleStreak = 0;
-            scheduleBc(Math.max(0, ctrl.nextAllowedAt - Date.now()));
+            scheduleBc(Math.max(0, ctrl.nextAllowedAt - performance.now()));
           } else if (foundActive) {
             ctrl.idleStreak = 0;
             scheduleBc(BC_TICK_MS);
