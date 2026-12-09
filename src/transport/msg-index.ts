@@ -128,6 +128,11 @@ interface MemState {
   compactFailCount: number;
   /** 下次允许尝试压缩的时间戳 */
   compactRetryAfter: number;
+  /**
+   * 本次加载**不完整**（快照或 WAL 读失败，非 ENOENT）——
+   * 只读查询可以继续用已验证的条目，但**绝不能**拿它分配新短号。
+   */
+  incomplete: boolean;
 }
 
 function loadState(file: string): MemState {
@@ -163,7 +168,7 @@ function loadState(file: string): MemState {
   }
   // ★ 读失败：返回**临时空状态**但不写 mem —— 下次调用会重新读盘
   if (loadStatus === 'error') {
-    return { seq: 0, entries: [], lastW: 0, walReady: false, compactFailCount: 0, compactRetryAfter: 0 };
+    return { seq: 0, entries: [], lastW: 0, walReady: false, compactFailCount: 0, compactRetryAfter: 0, incomplete: true };
   }
 
   // 重放 WAL：只认完整行（坏行是 append 中途崩的残片）+ 只合并 w > walApplied（幂等）
@@ -198,11 +203,13 @@ function loadState(file: string): MemState {
     // WAL 不存在是正常情况；**读失败（非 ENOENT）同样不缓存** ——
     // 否则会用不完整状态给新消息分配短号，恢复后可能与旧短号撞车。
     if ((e as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-      return { seq: 0, entries: [], lastW: 0, walReady: false, compactFailCount: 0, compactRetryAfter: 0 };
+      // ★ 评审 Minor：快照条目是**已验证**的，别丢（只读查询还能用）；
+      //   但标 incomplete —— 不写 mem，也不允许拿它分配新短号。
+      return { seq, entries, lastW, walReady: false, compactFailCount: 0, compactRetryAfter: 0, incomplete: true };
     }
   }
 
-  const st: MemState = { seq, entries, lastW, walReady: false, compactFailCount: 0, compactRetryAfter: 0 };
+  const st: MemState = { seq, entries, lastW, walReady: false, compactFailCount: 0, compactRetryAfter: 0, incomplete: false };
   mem.set(file, st);
   return st;
 }
@@ -266,6 +273,9 @@ export function registerMsgIndex(
   if (!id || !dataRoot) return '';
   const file = msgIndexFile(dataRoot, scope, targetId);
   const st = loadState(file);
+  // ★ 评审 Minor：加载不完整（快照/WAL 读失败）→ **不分配新短号**（等下条恢复后重试），
+  //   否则可能复用已被占用的短号，出站解析就会串消息。
+  if (st.incomplete) return '';
   const dup = st.entries.find((e) => e.id === id);
   if (dup) return dup.i;
 

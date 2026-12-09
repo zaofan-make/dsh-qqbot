@@ -124,7 +124,7 @@ function loadState(file) {
     }
     // ★ 读失败：返回**临时空状态**但不写 mem —— 下次调用会重新读盘
     if (loadStatus === 'error') {
-        return { seq: 0, entries: [], lastW: 0, walReady: false, compactFailCount: 0, compactRetryAfter: 0 };
+        return { seq: 0, entries: [], lastW: 0, walReady: false, compactFailCount: 0, compactRetryAfter: 0, incomplete: true };
     }
     // 重放 WAL：只认完整行（坏行是 append 中途崩的残片）+ 只合并 w > walApplied（幂等）
     // ★★ 评审 Major：**不要在这里截断** ——
@@ -168,10 +168,12 @@ function loadState(file) {
         // WAL 不存在是正常情况；**读失败（非 ENOENT）同样不缓存** ——
         // 否则会用不完整状态给新消息分配短号，恢复后可能与旧短号撞车。
         if (e?.code !== 'ENOENT') {
-            return { seq: 0, entries: [], lastW: 0, walReady: false, compactFailCount: 0, compactRetryAfter: 0 };
+            // ★ 评审 Minor：快照条目是**已验证**的，别丢（只读查询还能用）；
+            //   但标 incomplete —— 不写 mem，也不允许拿它分配新短号。
+            return { seq, entries, lastW, walReady: false, compactFailCount: 0, compactRetryAfter: 0, incomplete: true };
         }
     }
-    const st = { seq, entries, lastW, walReady: false, compactFailCount: 0, compactRetryAfter: 0 };
+    const st = { seq, entries, lastW, walReady: false, compactFailCount: 0, compactRetryAfter: 0, incomplete: false };
     mem.set(file, st);
     return st;
 }
@@ -228,6 +230,10 @@ export function registerMsgIndex(dataRoot, scope, targetId, msgId, meta) {
         return '';
     const file = msgIndexFile(dataRoot, scope, targetId);
     const st = loadState(file);
+    // ★ 评审 Minor：加载不完整（快照/WAL 读失败）→ **不分配新短号**（等下条恢复后重试），
+    //   否则可能复用已被占用的短号，出站解析就会串消息。
+    if (st.incomplete)
+        return '';
     const dup = st.entries.find((e) => e.id === id);
     if (dup)
         return dup.i;

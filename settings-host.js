@@ -452,12 +452,28 @@ function readOwnSettings(ns) {
   //    否则"主文件在统计时存在、检查时缺失"会让旧路径内容挂到主文件指纹下（评审 Minor）。
   const hit = ownSettingsCache.get(cacheKey);
   if (hit) {
-    let stamp = '';
-    try {
-      const st = statSync(hit.path);
-      stamp = `${st.mtimeMs}:${st.size}`;
-    } catch { stamp = ''; }
-    if (stamp === hit.stamp) return deepCloneJson(hit.value);
+    // ★ 评审 Minor：命中时还要确认**更高优先级的候选路径仍然不存在**。
+    //   原来只校验来源文件指纹 —— 首次读的是 legacy 老路径，之后新路径文件出现了
+    //   （例如 `/outmode silent` 在 settings.update 失败时会建新路径文件），缓存照样命中，
+    //   面板仍显示旧模式、后续 /update 还会把旧值写回新文件。
+    if (!hit.path) {
+      // 空结果缓存：只有所有候选路径仍不存在才命中
+      if (!paths.some((p2) => existsSync(p2))) return deepCloneJson(hit.value);
+    } else {
+      const idx = paths.indexOf(hit.path);
+      let priorityOk = true;
+      for (let i = 0; i < (idx < 0 ? paths.length : idx); i += 1) {
+        if (existsSync(paths[i])) { priorityOk = false; break; }
+      }
+      if (priorityOk) {
+        let stamp = '';
+        try {
+          const st = statSync(hit.path);
+          stamp = `${st.mtimeMs}:${st.size}`;
+        } catch { stamp = ''; }
+        if (stamp === hit.stamp) return deepCloneJson(hit.value);
+      }
+    }
   }
   // ② 未命中：按实际命中的路径读，指纹用**同一次 stat**
   for (const p of paths) {
@@ -470,9 +486,9 @@ function readOwnSettings(ns) {
       }
     } catch { /* ENOENT / 解析失败 → 下一个 */ }
   }
-  // ③ 只有"所有候选路径都确实不存在"才缓存空结果
-  if (!paths.some((p) => existsSync(p))) {
-    setOwnCache(cacheKey, { path: paths[0], stamp: '', value: {} });
+  // ③ 只有"所有候选路径都确实不存在"才缓存空结果（path 用 '' 标记"两个都没有"）
+  if (!paths.some((p2) => existsSync(p2))) {
+    setOwnCache(cacheKey, { path: '', stamp: '', value: {} });
   }
   return {};
 }
@@ -5620,6 +5636,9 @@ export function apply(ctx) {
         writeJson(res, code, { error: '无法读取文件: ' + String((e && e.message) || e) });
         return;
       }
+      // ★ 评审 Minor：`await` 期间客户端可能已断开（close 事件早于下面注册的监听器）——
+      //   这时再建流会留下一个暂停的流 + 打开的 FD。先确认响应仍然有效。
+      if (res.destroyed || res.writableEnded) return;
       res.writeHead(status, headers);
       // ★ Batch 3.5：改**流式**（原来 `readSync` 整块读进内存 —— 200MB 视频直接吃满堆，
       //   而且同步读会阻塞事件循环，心跳/其它面板请求一起卡）。
