@@ -33,14 +33,20 @@ const fileOf = (root: string): string => msgIndexFile(root, SCP, PID);
 const walOf = (root: string): string => fileOf(root).replace(/refs\.json$/, 'refs.wal.jsonl');
 
 describe('Batch 3.2：msg-index WAL 台账', () => {
-  it('登记只写 WAL：refs.json 可以还来不及生成，但短号能查', () => {
+  it('登记只写 WAL；refs.json 只建空骨架（条目还没压缩进去），短号能查', () => {
     const root = freshRoot();
     const a = registerMsgIndex(root, SCP, PID, 'ROBOT1.0_aaa', { senderId: 'u1', senderName: '小明' });
     const b = registerMsgIndex(root, SCP, PID, 'ROBOT1.0_bbb');
     expect(a).not.toBe('');
     expect(b).not.toBe('');
-    // 还没压缩：快照不存在、WAL 有两行
-    expect(() => readFileSync(fileOf(root), 'utf8')).toThrow();
+    // ★ 新会话首次登记就建 refs.json 骨架（USER-GUIDE 承诺「可直接打开查」），
+    //   但条目还在 WAL 里，快照 entries 为空。
+    const snap = JSON.parse(readFileSync(fileOf(root), 'utf8')) as {
+      seq: number; entries: unknown[]; walApplied?: number;
+    };
+    expect(snap.entries).toHaveLength(0);
+    expect(snap.walApplied).toBe(0);
+    // WAL 有两行
     expect(readFileSync(walOf(root), 'utf8').trim().split('\n')).toHaveLength(2);
     expect(resolveMsgIndex(root, SCP, PID, a)).toBe('ROBOT1.0_aaa');
   });

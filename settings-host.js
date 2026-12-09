@@ -699,6 +699,14 @@ function wsBroadcast(sessionId) {
 }
 
 export function apply(ctx) {
+  /**
+   * `parsePatch()` 的 mtimeMs:size 缓存（Batch 3.5）。
+   *
+   * ⚠️ **必须在这里（apply 顶部）声明**：`apply()` 在下面第 ~764 行就会同步调用
+   * `parsePatch()`，而 `let` 有 TDZ —— 如果声明在后面，首次调用会抛 ReferenceError，
+   * 被外层 try 吞掉后整个启动同步循环都被跳过（评审 Minor）。
+   */
+  let patchCache = null;   // { stamp, value }
   // ── 桥装载诊断(2026-09-10 排查路由全 404): 落 ~/.dsh/qqbot-bridge-diag.log ──
   // 用途: 宿主重启后可确认 apply 是否真的被 cordis 调用(以及当时 ctx 上有哪些服务)。
   try {
@@ -1559,7 +1567,6 @@ export function apply(ctx) {
    * 直接返回缓存引用会把 ownSettings（含 appSecret/cwd/dataRoot）永久写进缓存，
    * 破坏 `effectiveRootOf` 的「清空覆盖」和 `saveInstances` 回填。
    */
-  let patchCache = null;   // { stamp, value }
   function patchStamp() {
     try {
       const st = statSync(PATCH_FILE);
@@ -7816,19 +7823,25 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
      */
     let bcDisposed = false;
     let bcWakePending = false;
+    /**
+     * 下一条任务允许推进的最早时刻（★ 评审 Minor：守住 1.5s 发送间隔）。
+     * 如果刚发完一条 100ms 就有人确认另一个草稿，`wakeBcTick` 不该立刻再发 ——
+     * 否则会突破官方主动消息限频（1500ms/条 ≈ 40 条/分钟的设计就失效了）。
+     */
+    let bcNextAllowedAt = 0;
     const scheduleBc = (ms) => {
       if (bcDisposed) return;   // ★ 卸载后不再拉起定时器
       if (bcTimer) clearTimeout(bcTimer);
       bcTimer = setTimeout(() => { bcTick().catch(() => {}); }, ms);
       bcTimer.unref?.();
     };
-    /** 外部（面板 confirm / AI 群发）立刻唤醒 —— 别让用户等 15s 才开始发 */
+    /** 外部（面板 confirm / AI 群发）立刻唤醒 —— 空闲时立即，刚发完则等够间隔 */
     const wakeBcTick = () => {
       if (bcDisposed) return;
       bcIdleStreak = 0;
-      // ★ 正在跑：记下来，`finally` 里立刻补一轮（不能在这里 schedule，会被 running 挡掉）
+      // ★ 正在跑：记下来，`finally` 里按剩余间隔补一轮（不能在这里 schedule，会被 running 挡掉）
       if (bcTickRunning) { bcWakePending = true; return; }
-      scheduleBc(0);
+      scheduleBc(Math.max(0, bcNextAllowedAt - Date.now()));
     };
     // 给跨文件（broadcast.ts 直接写文件时）一个唤醒入口
     try { globalThis.__qqbotWakeBcTick = wakeBcTick; } catch { /* ignore */ }
@@ -7852,6 +7865,8 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
           const gc = await groupClientOf(b.id);
           if (!gc) continue;
           await bm.advanceTask(bot.cwd, active.task_id, gc.client);
+          // ★ 评审 Minor：推进完一条就记下"下一条最早什么时候能发"，守住 1.5s 间隔
+          bcNextAllowedAt = Date.now() + BC_TICK_MS;
           audit(bot.cwd, { ev: 'group.broadcast.auto-advance', ns: b.id, task_id: active.task_id });
         } catch (e) {
           try {
@@ -7864,10 +7879,10 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
         bcTickRunning = false;
         if (bcDisposed) return;   // ★ 卸载后不再排下一轮（防"await 期间卸载 → finally 复活定时器"）
         if (bcWakePending) {
-          // 本轮跑的时候有人唤醒过 → 立刻补一轮，别等退避
+          // 本轮跑的时候有人唤醒过 → 按剩余间隔补一轮（别等到 15s 退避，也别破 1.5s 限频）
           bcWakePending = false;
           bcIdleStreak = 0;
-          scheduleBc(0);
+          scheduleBc(Math.max(0, bcNextAllowedAt - Date.now()));
         } else if (foundActive) {
           if (bcIdleStreak > 0) bcIdleStreak = 0;
           scheduleBc(BC_TICK_MS);

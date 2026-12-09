@@ -9,15 +9,20 @@
  *      改为 1~2s 防抖，`timer.unref()` 不吊住进程 + `process.on('exit')` 同步兜底。
  *   ③ **写一半崩了会留半截 JSON**：同目录 `*.tmp-*` + `renameSync` 原子替换，读到的永远是完整文件。
  *
- * 外改冲突语义（评审结论）：
+ * 外改冲突语义：
  *   · `dirty=false`：磁盘指纹变了 → 直接重读（外部改的优先）。
  *   · `dirty=true` ：磁盘指纹变了 → **磁盘为底 + 回放内存增量**（交给 `merge`），绝不丢外改、也不丢未落盘互动。
  *   · `dirty=true` ：磁盘没变 → 直接用内存（**不重读**，否则防抖白做）。
+ *   · 写盘前**也要**先比一次指纹并合并 —— 防抖窗口内的外部修改不能被到点 flush 静默抹掉（评审 Major）。
+ *
+ * ⚠️ 读盘失败（EACCES / 半截损坏）与「文件不存在」是两回事：
+ *   前者**绝不能**拿 `empty()` 当磁盘基线去合并（会把盘上没动过的数据全抹掉），
+ *   必须中止本次写入并走退避重试。
  *
  * ⚠️ `flush*` 是同步的：`process.on('exit')` 里只能跑同步代码。
  */
 import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 
 /** 磁盘指纹：`mtimeMs:size`。比裸 mtime 稳（同一毫秒内的两次改也能区分）。 */
 export function stampOf(p: string): string {
@@ -61,8 +66,8 @@ export function writeJsonAtomic(p: string, text: string): void {
 }
 
 function basenameSafe(p: string): string {
-  const i = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'));
-  return i >= 0 ? p.slice(i + 1) : p;
+  // 用 path.basename 更稳（自带处理两种分隔符）
+  try { return basename(p); } catch { return p; }
 }
 
 /** 同步小睡（只用于 rename 重试，毫秒级）。 */
@@ -78,18 +83,27 @@ function cloneJson<T>(v: T): T {
 }
 
 /**
+ * 待回放的「复习日期」，**按人**分桶（评审 Minor）。
+ *
+ * 原来是整份文件一个 `Set` —— 跨午夜时 B 在周一互动、A 在周二首次互动，
+ * 集合里同时有周一和周二，合并时会给 A 错扣一次（因为磁盘 A 的周一也在这个集合里）。
+ * 改成 `person:<id> → Set<日期>` 后只扣「这个人自己」与磁盘重叠的日期。
+ */
+export type PendingDays = Map<string, Set<string>>;
+
+/**
  * 全进程只注册**一次** `process.on('exit')`（评审 Minor）。
  * 每个实例各绑一个会在单测/热重载反复建 store 时触发监听器泄漏告警。
  */
-const EXIT_STORES = new Set<{ flushAll(): void }>();
+const EXIT_STORES = new Set<{ flushAll(fromExit?: boolean): void }>();
 let exitHooked = false;
-function hookExit(store: { flushAll(): void }): void {
+function hookExit(store: { flushAll(fromExit?: boolean): void }): void {
   EXIT_STORES.add(store);
   if (exitHooked) return;
   exitHooked = true;
   process.once('exit', () => {
     for (const s of EXIT_STORES) {
-      try { s.flushAll(); } catch { /* 退出阶段不抛 */ }
+      try { s.flushAll(true); } catch { /* 退出阶段不抛 */ }
     }
   });
 }
@@ -105,8 +119,8 @@ interface Slot<T> {
   stamp: string;
   /** 内存里有未落盘改动 */
   dirty: boolean;
-  /** 本次脏窗口里被碰过的日期集合（affinity 的 reviews 按天去重要用） */
-  days: Set<string>;
+  /** 待回放的复习日期（按人） */
+  days: PendingDays;
 }
 
 export interface DebouncedJsonOptions<T> {
@@ -116,8 +130,12 @@ export interface DebouncedJsonOptions<T> {
   empty: () => T;
   /** 把磁盘 JSON 认成台账（可做键名迁移）；返回 null = 不认，按空处理 */
   parse: (raw: unknown) => T | null;
-  /** dirty 时磁盘被外改：`disk` 为底，回放 `mem` 相对 `flushed` 的增量 */
-  merge: (disk: T, mem: T, flushed: T, days: Set<string>) => T;
+  /**
+   * dirty 时磁盘被外改：`disk` 为底，回放 `mem` 相对 `flushed` 的增量。
+   * `days` 是**可变**的：合并方要把「已经和磁盘抵扣过的日期」删掉，
+   * 否则同一批日期在后续合并里会被二次抵扣。
+   */
+  merge: (disk: T, mem: T, flushed: T, days: PendingDays) => T;
   /** 写盘前修剪（如按 lastAt 封顶 2000 人）；返回新对象或原地改后返回同一个 */
   prune?: (data: T) => T;
   /** 防抖间隔（默认 1200ms；范围建议 1000~2000） */
@@ -127,6 +145,10 @@ export interface DebouncedJsonOptions<T> {
 export class DebouncedJsonStore<T> {
   private readonly slots = new Map<string, Slot<T>>();
   private timer: NodeJS.Timeout | null = null;
+  /** 连续写盘失败次数（用于退避重试；成功/新写入归零） */
+  private retryCount = 0;
+  /** 进程正在退出：不再排任何定时器（exit 回调里只能同步跑） */
+  private exiting = false;
   private readonly opts: Required<Omit<DebouncedJsonOptions<T>, 'prune'>> & Pick<DebouncedJsonOptions<T>, 'prune'>;
 
   constructor(opts: DebouncedJsonOptions<T>) {
@@ -140,47 +162,50 @@ export class DebouncedJsonStore<T> {
     const diskStamp = stampOf(p);
 
     if (!slot) {
-      const data = this.readDisk(p, diskStamp);
-      const created: Slot<T> = { data, flushed: cloneJson(data), stamp: diskStamp, dirty: false, days: new Set() };
+      const data = this.readDiskOrEmpty(p, diskStamp);
+      const created: Slot<T> = { data, flushed: cloneJson(data), stamp: diskStamp, dirty: false, days: new Map() };
       this.slots.set(p, created);
       return created.data;
     }
 
     if (slot.dirty) {
       // 有未落盘改动：磁盘没变就别重读（否则防抖白做）；变了才合并，且**磁盘为底**。
-      if (diskStamp !== slot.stamp) {
-        const disk = this.readDisk(p, diskStamp);
-        slot.data = this.opts.merge(disk, slot.data, slot.flushed, slot.days);
-        slot.flushed = cloneJson(disk);
-        slot.stamp = diskStamp;
-      }
+      if (diskStamp !== slot.stamp) this.reconcileDisk(p, slot, diskStamp);
       return slot.data;
     }
 
     if (diskStamp !== slot.stamp) {
       const data = this.readDisk(p, diskStamp);
-      slot.data = data;
-      slot.flushed = cloneJson(data);
-      slot.stamp = diskStamp;
+      // 读失败（null）：保持内存现状，等下一次重试；别用空数据覆盖
+      if (data !== null) {
+        slot.data = data;
+        slot.flushed = cloneJson(data);
+        slot.stamp = diskStamp;
+      }
     }
     return slot.data;
   }
 
   /** 记一笔改动：更新内存 + 标脏 + 调度防抖落盘 */
-  save(dataRoot: string, data: T, touchedDay?: string): void {
+  save(dataRoot: string, data: T, touched?: { key: string; day: string }): void {
     const p = this.opts.fileOf(dataRoot);
     let slot = this.slots.get(p);
     if (!slot) {
       const stamp = stampOf(p);
-      const base = stamp ? this.readDisk(p, stamp) : this.opts.empty();
-      slot = { data, flushed: cloneJson(base), stamp, dirty: false, days: new Set() };
+      const base = stamp ? (this.readDisk(p, stamp) ?? this.opts.empty()) : this.opts.empty();
+      slot = { data, flushed: cloneJson(base), stamp, dirty: false, days: new Map() };
       this.slots.set(p, slot);
     } else {
       slot.data = data;
     }
     slot.dirty = true;
-    if (touchedDay) slot.days.add(touchedDay);
-    this.schedule();
+    if (touched && touched.key && touched.day) {
+      let set = slot.days.get(touched.key);
+      if (!set) { set = new Set(); slot.days.set(touched.key, set); }
+      set.add(touched.day);
+    }
+    this.retryCount = 0;   // 有新数据进来 → 重置退避
+    this.schedule(this.opts.debounceMs);
   }
 
   /** 立刻同步落盘（dispose / 退出 / 测试断言前） */
@@ -188,6 +213,7 @@ export class DebouncedJsonStore<T> {
     const targets = dataRoot === undefined
       ? [...this.slots.values()]
       : [this.slots.get(this.opts.fileOf(dataRoot))].filter((s): s is Slot<T> => !!s);
+    let failed = false;
     for (const slot of targets) {
       if (!slot.dirty) continue;
       const p = this.findPathOf(slot);
@@ -195,13 +221,11 @@ export class DebouncedJsonStore<T> {
       try {
         // ★★ 评审 Major：**写盘前必须再查一次外改**。
         //   防抖窗口内外部改了文件、而之后没经过 `load()`（到点自动 flush 或退出 `flushAll`），
-        //   直接拿内存覆盖会把外改彻底抹掉。这里和 `load()` 同口径合并一次。
+        //   直接拿内存覆盖会把外改彻底抹掉。
         const diskStamp = stampOf(p);
         if (diskStamp !== slot.stamp) {
-          const disk = this.readDisk(p, diskStamp);
-          slot.data = this.opts.merge(disk, slot.data, slot.flushed, slot.days);
-          slot.flushed = cloneJson(disk);
-          slot.stamp = diskStamp;
+          // 读失败 → 中止本次写入（保持 dirty），别拿空基线覆盖
+          if (!this.reconcileDisk(p, slot, diskStamp)) { failed = true; continue; }
         }
         const out = this.opts.prune ? this.opts.prune(slot.data) : slot.data;
         slot.data = out;
@@ -213,13 +237,20 @@ export class DebouncedJsonStore<T> {
         slot.dirty = false;
         slot.days.clear();
       } catch {
-        /* 落盘失败不阻塞主链，下次防抖再试 */
+        failed = true;
+        /* 落盘失败不阻塞主链 —— 下面统一排退避重试 */
       }
     }
+    if (!failed) this.retryCount = 0;
+    if (failed) this.scheduleRetry();
   }
 
-  /** 落盘所有（`process.on('exit')` 用） */
-  flushAll(): void {
+  /**
+   * 落盘所有。
+   * @param fromExit `process.on('exit')` 里调用：只同步写，**不再排任何定时器**
+   */
+  flushAll(fromExit = false): void {
+    if (fromExit) this.exiting = true;
     this.flush();
   }
 
@@ -230,6 +261,7 @@ export class DebouncedJsonStore<T> {
       clearTimeout(this.timer);
       this.timer = null;
     }
+    this.retryCount = 0;
   }
 
   /** 有没有未落盘改动（测试/诊断用） */
@@ -237,15 +269,34 @@ export class DebouncedJsonStore<T> {
     return this.slots.get(this.opts.fileOf(dataRoot))?.dirty ?? false;
   }
 
-  private readDisk(p: string, stampHint?: string): T {
+  /** 读盘：`null` = 读/解析失败（≠ 文件不存在） */
+  private readDisk(p: string, stampHint?: string): T | null {
     const stamp = stampHint ?? stampOf(p);
-    if (!stamp) return this.opts.empty();
+    if (!stamp) return this.opts.empty();   // 文件不存在 → 空台账
     try {
       const raw = JSON.parse(readFileSync(p, 'utf8')) as unknown;
       return this.opts.parse(raw) ?? this.opts.empty();
     } catch {
-      return this.opts.empty();
+      // ★ 读失败/半截损坏：不能当空台账（否则合并会把盘上未动过的数据抹掉）
+      return null;
     }
+  }
+
+  private readDiskOrEmpty(p: string, stampHint?: string): T {
+    return this.readDisk(p, stampHint) ?? this.opts.empty();
+  }
+
+  /**
+   * 外改合并（`load()` 与 `flush()` 共用）。
+   * @returns false = 读盘失败，调用方应中止本次写入
+   */
+  private reconcileDisk(p: string, slot: Slot<T>, diskStamp: string): boolean {
+    const disk = this.readDisk(p, diskStamp);
+    if (disk === null) return false;
+    slot.data = this.opts.merge(disk, slot.data, slot.flushed, slot.days);
+    slot.flushed = cloneJson(disk);
+    slot.stamp = diskStamp;
+    return true;
   }
 
   private findPathOf(slot: Slot<T>): string | undefined {
@@ -253,15 +304,29 @@ export class DebouncedJsonStore<T> {
     return undefined;
   }
 
-  private schedule(): void {
+  private schedule(delayMs: number): void {
+    if (this.exiting) return;
     if (this.timer) return;
     // 模块级单例：只注册一次 exit 钩子，把本次实例挂进集合即可
     hookExit(this);
     this.timer = setTimeout(() => {
       this.timer = null;
       this.flushAll();
-    }, this.opts.debounceMs);
+    }, delayMs);
     // 别为了等一次写盘把进程吊住（CLI 一次性命令/测试跑完就该退）
     this.timer.unref?.();
+  }
+
+  /**
+   * 写盘失败后**退避重试**（评审 Minor）。
+   * 原来失败只把 dirty 留着、定时器却没了 ⇒ 文件恢复可写后不会自己再刷，
+   * 空闲期间面板/脚本会一直读到旧文件。
+   * 退避：2s → 8s → 18s → 32s…（封顶 15s），成功或新 save 归零。
+   */
+  private scheduleRetry(): void {
+    if (this.exiting) return;
+    this.retryCount += 1;
+    const delay = Math.min(15000, 2000 * this.retryCount * this.retryCount);
+    this.schedule(delay);
   }
 }

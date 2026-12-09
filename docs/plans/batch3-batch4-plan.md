@@ -192,3 +192,33 @@
 - **位置**：`session-manager.ts:2046-2051`
 - **问题**：L2065 已经写了 `nodesS !== null && !nodesS.includes(...)`，但 L2046-2051 的 `nodesS` 定义漏改，异常或非数组时仍返回 `[]`（而不是像 L2359 `nodesNow` 那样返回 `null`）。一旦读 `surface.nodes` 异常，`[]` 会让 `!nodesS.includes(...)` 恒为 `true`，**把未提交的 pre-trim 摘要提前解锁**。
 - **修法**：3.4 动 `session-manager.ts` 时顺手把 L2046-2051 改成 `number[] | null`（失败返回 `null`），并给 L2053 补上 `nodesS !== null`。
+
+
+---
+
+## 实施状态（2026-12-09，PR #133）
+
+### 已落地
+
+| 计划项 | 状态 | 关键实现 |
+|---|---|---|
+| 3.1 热路径写盘 | ✅ | 防抖 1.2s + 原子写 + mtime 回写 + 外改增量合并 + **写盘前再查外改** + 失败退避重试 + 按人记复习日期 |
+| 3.2 台账压缩 | ✅ | 滞回压缩（2000+500）；短号台账 `refs.json` + `refs.wal.jsonl`（`walApplied` 幂等、残片截断、`seq` 恢复、首次建骨架、重放只认完整行、截断往前续找） |
+| 3.3 队头阻塞 | ✅ | 按 `scope:peerId` 分桶（尾指针身份比对、失败放行）；引用图并发 + **补位循环** + 在途写入共享；附件流式限流 + **路径唯一化 + 原子写** |
+| 3.4 工具挂载 | ✅ 核心 | globalThis 代次 + disposer 桶；签名缓存（**注册失败不缓存并删旧签名**）；扩展 TTL 按数据根（**resolve 统一键**）；SettingsReader 指纹；pre-step trace 守卫 |
+| 3.5 面板轮询 | ✅ 核心 | parsePatch 指纹缓存（**TDZ 修复 + 5 处写后失效**）；bcTick 退避 + **卸载守卫 / 唤醒不丢 / 限频**；raw-media 流式；readOwnSettings 深拷贝缓存；curlText 异步 |
+| 3.6 入站图片 | ✅ 核心 | qv 复用 + 并行（守 M6/M7）；预检字节复用；群成员索引不限量；session-kind TTL（空结果 30s） |
+
+### 刻意未做（建议另开 PR）
+
+- **3.4 `pre-step` 7 次 `surface.nodes` 遍历合并** —— 涉及 PR #130 的 Write-Ahead 时序，风险高
+- **3.4 `findByAgent` 单次缓存** —— 同上
+- **3.2 `msg-index` 双 Map O(1) 查找** —— 当前 `entries.find` 线性扫描（500 条内可接受）
+- **3.5 `known-chats` / `value-scores` 缓存** —— 面板轮询路径，收益中等
+- **3.5 `chat/history` 的 `?debug=1` 门控**、`qunRoot(ns)` 透传
+- **3.6 `Promise.race` 补 `clearTimeout`**、`appendGroupMember` 增量写 `memberNameCache`
+
+### 测试
+
+新增 26 个单测：`debounced-json`(6) / `hot-path-write`(7) / `msg-index-wal`(5) / `msg-content-hysteresis`(2) / `peer-serial-gate`(4) / `chat-ledger-name`(2)。
+全量 864 passed / 3 failed（3 条为仓库原有 pre-existing）。

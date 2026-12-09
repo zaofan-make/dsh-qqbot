@@ -112,8 +112,9 @@ function load(dataRoot: string): LedgerFile {
   return store.load(dataRoot);
 }
 
-function save(dataRoot: string, data: LedgerFile, day?: string): void {
-  store.save(dataRoot, data, day);
+function save(dataRoot: string, data: LedgerFile): void {
+  // 这里没有按天的去重语义（纯累加），不需要 touched 日期
+  store.save(dataRoot, data);
 }
 
 /** 立刻同步落盘（dispose / 退出兜底 / 单测断言前） */
@@ -141,7 +142,7 @@ export function touchDaily(
     if (opts.img) cell.imgs += 1;
     if (opts.name) cell.name = String(opts.name).slice(0, 40);
     // 修剪由 store 在落盘时统一做（不用每条消息都排序一遍）
-    save(dataRoot, data, day);
+    save(dataRoot, data);
   } catch { /* ignore */ }
 }
 

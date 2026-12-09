@@ -5,7 +5,7 @@
  * 不内联内容（避免 token 浪费与上下文污染）。
  */
 import { mkdirSync } from 'node:fs';
-import { writeFile } from 'node:fs/promises';
+import { rename, unlink, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import * as dns from 'node:dns';
 import type { Logger, RawAttachment } from '../types.js';
@@ -119,10 +119,16 @@ export async function download(url: string, destPath: string, maxBytes: number):
     try { reader.releaseLock(); } catch { /* ignore */ }
   }
 
-  // ★ 检查 Minor：`Buffer.concat` 原生接受 `Uint8Array[]` —— 不用 `.map(Buffer.from)` 再拷一遍
-  //   （20MB 附件省一次整块内存分配）
   const buf = Buffer.concat(chunks, total);
-  await writeFile(destPath, buf);
+  // ★★ 评审 Major：写唯一临时文件再 rename —— 跨群并发下同一目标路径也不会交错写。
+  //   （`writeFile` 内部可能分多次写；两个调用同时写同一路径会得到"夹心"内容。）
+  const tmp = `${destPath}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+  try {
+    await writeFile(tmp, buf);
+    await rename(tmp, destPath);
+  } finally {
+    try { await unlink(tmp); } catch { /* rename 成功后已不存在 */ }
+  }
   return buf.length;
 }
 
@@ -152,7 +158,15 @@ export async function downloadFileAttachments(
   const results: DownloadedFile[] = [];
   for (const file of files) {
     const safeName = sanitizeFilename(file.filename);
-    const localPath = join(dir, safeName);
+    // ★★ 评审 Major：**路径必须唯一**。原来按「按天目录 + 净化文件名」生成，
+    //   不同群并行下载时，同一天的同名附件会写到同一路径 → 两份内容交错。
+    //   在扩展名前拼短唯一后缀（保留扩展名，下游按后缀判类型不受影响）。
+    const shortId = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+    const dot = safeName.lastIndexOf('.');
+    const uniqueName = dot > 0
+      ? `${safeName.slice(0, dot)}-${shortId}${safeName.slice(dot)}`
+      : `${safeName}-${shortId}`;
+    const localPath = join(dir, uniqueName);
     // 展示/供 AI 读取统一用绝对路径(数据根可能≠agent cwd, 相对路径会读错)
     const displayPath = localPath;
 

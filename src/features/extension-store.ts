@@ -22,7 +22,7 @@ import { readdirSync, statSync, existsSync, mkdirSync, copyFileSync, readFileSyn
 import { randomUUID } from 'node:crypto';
 import { absCwdOf } from '../util/abs-path.js';
 import { scanExtFiles } from './ext-packs.js';
-import { join, dirname, extname, basename } from 'node:path';
+import { join, dirname, extname, basename, resolve } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import type { SlashCommand } from '@tencent-connect/qqbot-nodejs';
 import { bumpBuiltinMountGen } from '../shared/mount-gen.js';
@@ -276,7 +276,8 @@ const EXT_TOOLS_TTL_MS = 4000;
 export function clearExtensionToolsCache(dataRoot?: string): void {
   if (dataRoot === undefined) { extToolsCache.clear(); return; }
   let key = dataRoot;
-  try { key = absCwdOf(dataRoot) || dataRoot; } catch { /* 保持原样 */ }
+  // ★ 评审 Major：必须与 loadExtensionTools 的键规则**逐字相同**（都用 resolve）
+  try { key = resolve(dataRoot); } catch { /* 保持原样 */ }
   extToolsCache.delete(key);
 }
 
@@ -286,8 +287,12 @@ export async function loadExtensionTools(cwd: string | undefined, logger: Logger
   const base = cwd || process.cwd();
   // ★ Batch 3.4：按**解析后的绝对路径**分桶 —— 多账号各传自己的 dataRoot，
   //   用原始字符串做键会把相对/绝对、大小写不同的同一目录当成两个桶。
+  // ★★ 评审 Major：缓存键必须用**与 scanExtFiles 相同的路径解析**（`resolve`）。
+  //   `absCwdOf('bot')` 和 `absCwdOf('/bot')` 在 POSIX 上都返回 `/bot`，但
+  //   `scanExtFiles` 会分别扫 `/srv/bot` 和 `/bot` —— 用 absCwdOf 做键会把两个目录混成一个，
+  //   后调用者会拿到并执行另一个目录的扩展定义。
   let cacheKey = base;
-  try { cacheKey = absCwdOf(base) || base; } catch { /* 保持原样 */ }
+  try { cacheKey = resolve(base); } catch { /* 保持原样 */ }
   const now = Date.now();
   const hit = extToolsCache.get(cacheKey);
   if (hit && now - hit.at < EXT_TOOLS_TTL_MS) return hit.defs;
