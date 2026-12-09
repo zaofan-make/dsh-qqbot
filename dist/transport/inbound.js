@@ -255,6 +255,9 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
     //   而缓存要到下一条消息(历史)才生效，所以"历史里有本地路径、当前消息没有"。
     //   这里在拼消息**之前**先补一次预检：下载 → sha1 → 查图库 → 命中就把 URL→本地路径记进缓存。
     //   （原来的预检逻辑保持不变，重复执行是幂等的，不影响其它行为。）
+    // ★ Batch 3.6：预检下载的字节**留给下游复用** —— 下面"价值闸门"那段还会查一次图库，
+    //   没有这条就会对同一个 URL 再 `fetchImageBuffer` 一次（同一条消息白下两遍）。
+    let prefetchedImage;
     try {
         const _imgUrls = [];
         for (const _a of (Array.isArray(msg.attachments) ? msg.attachments : [])) {
@@ -266,9 +269,10 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
         const _first = _imgUrls[0];
         if (_first && !lookupImagePath(_first, logger)) {
             const _store = getStickerStore(stickerDirOf(config));
-            let _buf = await fetchImageBuffer(_first);
+            const _buf = await fetchImageBuffer(_first);
             if (_buf && _buf.length > 0) {
                 const _id = createHash('sha1').update(_buf).digest('hex').slice(0, 12);
+                prefetchedImage = { url: _first, buf: _buf, sha1: _id };
                 const _hit = _store.get(_id);
                 if (_hit?.id) {
                     const _p = _store.pathOf(_hit.id);
@@ -661,8 +665,12 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
                                 buf = undefined;
                             }
                         }
-                        if (!buf || buf.length === 0)
-                            buf = await fetchImageBuffer(firstImg);
+                        if (!buf || buf.length === 0) {
+                            // ★ Batch 3.6：优先复用前面预检下载的字节（同一条消息、同一个 URL，省一次网络）
+                            buf = prefetchedImage && prefetchedImage.url === firstImg
+                                ? prefetchedImage.buf
+                                : await fetchImageBuffer(firstImg);
+                        }
                         if (buf && buf.length > 0) {
                             const id = createHash('sha1').update(buf).digest('hex').slice(0, 12);
                             let hit = store.get(id);
