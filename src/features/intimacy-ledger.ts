@@ -78,7 +78,8 @@ function mergeLedger(disk: LedgerFile, mem: LedgerFile, base: LedgerFile): Ledge
       const add = (k: 'msgs' | 'mentions' | 'replies' | 'imgs'): number =>
         Math.max(0, (cell[k] ?? 0) - (b?.[k] ?? 0));
       out[key] = {
-        name: cell.name ?? d.name,
+        // ★ 评审 Minor：同 mergeAffinity —— 内存没改昵称时保留外改的新名字
+        name: (cell.name && cell.name !== b?.name) ? cell.name : (d.name ?? cell.name),
         msgs: d.msgs + add('msgs'),
         mentions: d.mentions + add('mentions'),
         replies: d.replies + add('replies'),

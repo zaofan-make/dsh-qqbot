@@ -164,12 +164,13 @@ describe('Batch 3.1：热路径写盘防抖', () => {
     vi.useFakeTimers();
     try {
       const root = freshRoot();
-      // 周一 23:00：A 互动一次 → reviews=1、lastReviewDay=周一；落盘
+      // 周一 23:00：A、B 各互动一次 → reviews=1、lastReviewDay=周一；**两个都落盘**
       vi.setSystemTime(new Date('2026-12-07T23:00:00'));
       touchAffinity(root, 'person:a', { name: 'A' });
+      touchAffinity(root, 'person:b', { name: 'B' });
       flushAffinity(root);
 
-      // 周一 23:30：B 互动一次（进入脏窗口，B 的待回放日期 = 周一）
+      // 周一 23:30：B 再互动一次（进入脏窗口，B 的待回放日期 = 周一）
       vi.setSystemTime(new Date('2026-12-07T23:30:00'));
       touchAffinity(root, 'person:b', { name: 'B' });
 

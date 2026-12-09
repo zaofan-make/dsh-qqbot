@@ -77,6 +77,17 @@ function sleepSync(ms: number): void {
   while (Date.now() < end) { /* spin */ }
 }
 
+/**
+ * 首次读盘失败时的**哨兵指纹**（评审 Major）。
+ *
+ * 场景：磁盘上已有整份历史台账，但第一次 `load()`/`save()` 时 `readFileSync`
+ * 被 Windows Defender 短暂锁住 → 返回 `null`。如果这时把 `stamp` 记成真实指纹，
+ * 到点 `flush()` 一比对「指纹没变」就跳过合并，直接拿一条新数据把整份历史覆盖清零。
+ * 记成这个永不等于 `mtimeMs:size` 的哨兵 ⇒ flush 必然走 `reconcileDisk`：
+ * 文件恢复可读就安全合并，仍不可读就中止写入并退避重试。
+ */
+const READ_FAILED_STAMP = '__read_failed__';
+
 /** 深拷贝纯 JSON（调用方会原地改台账，基线必须是独立副本）。 */
 function cloneJson<T>(v: T): T {
   return JSON.parse(JSON.stringify(v)) as T;
@@ -162,8 +173,17 @@ export class DebouncedJsonStore<T> {
     const diskStamp = stampOf(p);
 
     if (!slot) {
-      const data = this.readDiskOrEmpty(p, diskStamp);
-      const created: Slot<T> = { data, flushed: cloneJson(data), stamp: diskStamp, dirty: false, days: new Map() };
+      const disk = this.readDisk(p, diskStamp);
+      const data = disk ?? this.opts.empty();
+      const created: Slot<T> = {
+        data,
+        flushed: cloneJson(data),
+        // ★ 读失败（磁盘有文件但没读出来）→ 记哨兵，让下一次 flush 必然触发合并；
+        //   否则会「指纹相同 → 跳过合并 → 一条新数据把整份历史覆盖」。
+        stamp: disk === null ? READ_FAILED_STAMP : diskStamp,
+        dirty: false,
+        days: new Map(),
+      };
       this.slots.set(p, created);
       return created.data;
     }
@@ -192,8 +212,16 @@ export class DebouncedJsonStore<T> {
     let slot = this.slots.get(p);
     if (!slot) {
       const stamp = stampOf(p);
-      const base = stamp ? (this.readDisk(p, stamp) ?? this.opts.empty()) : this.opts.empty();
-      slot = { data, flushed: cloneJson(base), stamp, dirty: false, days: new Map() };
+      const disk = stamp ? this.readDisk(p, stamp) : this.opts.empty();
+      const base = disk ?? this.opts.empty();
+      slot = {
+        data,
+        flushed: cloneJson(base),
+        // ★ 同 load()：读失败记哨兵，别让 flush 误以为"盘上就是空的"
+        stamp: disk === null ? READ_FAILED_STAMP : stamp,
+        dirty: false,
+        days: new Map(),
+      };
       this.slots.set(p, slot);
     } else {
       slot.data = data;
@@ -241,7 +269,16 @@ export class DebouncedJsonStore<T> {
         /* 落盘失败不阻塞主链 —— 下面统一排退避重试 */
       }
     }
-    if (!failed) this.retryCount = 0;
+    if (!failed) {
+      this.retryCount = 0;
+      // ★ 评审 Minor：所有槽都清脏后顺手清掉定时器 ——
+      //   否则假定时器测试/长时间空闲会残留一个未触发的 timer。
+      const anyDirty = [...this.slots.values()].some((s) => s.dirty);
+      if (!anyDirty && this.timer) {
+        clearTimeout(this.timer);
+        this.timer = null;
+      }
+    }
     if (failed) this.scheduleRetry();
   }
 
@@ -280,10 +317,6 @@ export class DebouncedJsonStore<T> {
       // ★ 读失败/半截损坏：不能当空台账（否则合并会把盘上未动过的数据抹掉）
       return null;
     }
-  }
-
-  private readDiskOrEmpty(p: string, stampHint?: string): T {
-    return this.readDisk(p, stampHint) ?? this.opts.empty();
   }
 
   /**

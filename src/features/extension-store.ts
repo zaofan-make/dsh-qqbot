@@ -272,13 +272,21 @@ interface ExtToolsCacheEntry {
 const extToolsCache = new Map<string, ExtToolsCacheEntry>();
 const EXT_TOOLS_TTL_MS = 4000;
 
+/** 缓存键：与 `scanExtFiles` 同口径（resolve）+ Windows 盘符统一小写 */
+function extCacheKeyOf(p: string): string {
+  let k = p;
+  try {
+    k = resolve(p);
+    // ★ 评审 Minor：Windows 盘符大小写不敏感（`d:\x` 与 `D:\x` 是同一目录），统一小写防分裂
+    if (process.platform === 'win32') k = k.toLowerCase();
+  } catch { /* 保持原样 */ }
+  return k;
+}
+
 /** 清扩展工具扫描缓存（`tools_reload` / 示例覆盖 / 测试用）。不传 dataRoot = 全清。 */
 export function clearExtensionToolsCache(dataRoot?: string): void {
   if (dataRoot === undefined) { extToolsCache.clear(); return; }
-  let key = dataRoot;
-  // ★ 评审 Major：必须与 loadExtensionTools 的键规则**逐字相同**（都用 resolve）
-  try { key = resolve(dataRoot); } catch { /* 保持原样 */ }
-  extToolsCache.delete(key);
+  extToolsCache.delete(extCacheKeyOf(dataRoot));
 }
 
 /** 扫描并加载扩展工具目录(P4.2; 由 channel-tools 在注册时调用) */
@@ -291,8 +299,8 @@ export async function loadExtensionTools(cwd: string | undefined, logger: Logger
   //   `absCwdOf('bot')` 和 `absCwdOf('/bot')` 在 POSIX 上都返回 `/bot`，但
   //   `scanExtFiles` 会分别扫 `/srv/bot` 和 `/bot` —— 用 absCwdOf 做键会把两个目录混成一个，
   //   后调用者会拿到并执行另一个目录的扩展定义。
-  let cacheKey = base;
-  try { cacheKey = resolve(base); } catch { /* 保持原样 */ }
+  //   ★ 评审 Minor：Windows 盘符大小写不敏感，统一小写（见 extCacheKeyOf）。
+  const cacheKey = extCacheKeyOf(base);
   const now = Date.now();
   const hit = extToolsCache.get(cacheKey);
   if (hit && now - hit.at < EXT_TOOLS_TTL_MS) return hit.defs;

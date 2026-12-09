@@ -80,37 +80,45 @@ function walFileOf(file: string): string {
  * 进程在 `appendFileSync` 中途被杀会留下残片；不截断就继续 append，
  * 新记录会跟残片拼成一整行坏 JSON ⇒ 那条新短号重启后永远解析不出来。
  *
- * ★ 评审 Major：**只在该截的时候调用**（`loadState` 首次 / append 失败后），
- *   不要每条消息都跑（4 次同步 syscall，热路径纯浪费）。
- * ★ 评审 Minor：从尾部**往前按 4KB 块续找**最后一个换行 —— 原来只读尾部 4096 字节，
- *   尾部坏残片超过 4KB 时找不到换行，会把整份 WAL 从头清掉。
+ * ★ 评审 Major：**先 `closeSync(fd)` 再 `truncateSync`** —— Windows 上对仍被打开的句柄
+ *   做按路径截断容易撞 `EBUSY`/`EPERM`。
+ * ★ 返回 boolean：失败时调用方必须保留 `walReady=false`，下条消息继续重试；
+ *   原来吞掉异常还无条件标 ready，截断失败一次后坏尾巴会被新记录拼坏。
+ * ★ 从尾部**往前按 4KB 块续找**最后一个换行（不再只读尾部 4KB 就清零）。
  */
-function truncatePartialTail(file: string): void {
+function truncatePartialTail(file: string): boolean {
+  let keep = -1;
+  let size = 0;
   try {
     const st = statSync(file);
-    if (st.size === 0) return;
+    size = st.size;
+    if (size === 0) return true;   // 空文件无需截断
     const fd = openSync(file, 'r');
     try {
       const CHUNK = 4096;
-      let pos = st.size;
+      let pos = size;
       while (pos > 0) {
         const len = Math.min(CHUNK, pos);
         pos -= len;
         const buf = Buffer.alloc(len);
         readSync(fd, buf, 0, len, pos);
         const idx = buf.lastIndexOf(0x0a);
-        if (idx >= 0) {
-          const keep = pos + idx + 1;
-          if (keep < st.size) truncateSync(file, keep);
-          return;
-        }
+        if (idx >= 0) { keep = pos + idx + 1; break; }
       }
-      // 整个文件都没有换行 = 全残 → 清零
-      truncateSync(file, 0);
+      if (keep < 0) keep = 0;   // 整个文件都没有换行 = 全残 → 清零
     } finally {
       closeSync(fd);
     }
-  } catch { /* 文件不存在/读不了 → 忽略 */ }
+  } catch {
+    return false;   // 读不了：让调用方保留下次重试
+  }
+  if (keep >= size) return true;   // 没有残片
+  try {
+    truncateSync(file, keep);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 interface MemState {
@@ -143,9 +151,10 @@ function loadState(file: string): MemState {
   } catch { /* 首次/文件损坏 → 空台账 */ }
 
   // 重放 WAL：只认完整行（坏行是 append 中途崩的残片）+ 只合并 w > walApplied（幂等）
-  // ★ 评审 Major：残片只会在崩溃/写失败后出现 —— **加载时截一次就够**，
-  //   不要在每条消息的热路径上跑（那是 4 次同步 syscall）。
-  truncatePartialTail(walFileOf(file));
+  // ★★ 评审 Major：**不要在这里截断** ——
+  //   ① `resolveMsgIndex` 会走 loadState，只读路径不该改盘；
+  //   ② 重放已经用 lastNl 只吃完整行，残片不会污染结果。
+  //   截断交给下一次 `registerMsgIndex`（截成功才把 walReady 置 true；失败下条继续重试）。
   let lastW = walApplied;
   try {
     const raw = readFileSync(walFileOf(file), 'utf8');
@@ -171,7 +180,7 @@ function loadState(file: string): MemState {
     }
   } catch { /* 没有 WAL */ }
 
-  const st: MemState = { seq, entries, lastW, walReady: true };
+  const st: MemState = { seq, entries, lastW, walReady: false };
   mem.set(file, st);
   return st;
 }
@@ -188,7 +197,9 @@ function compact(file: string, st: MemState): void {
     // 新会话首次登记时就建 refs.json 骨架（保证「可直接打开查」的路径一直在）
     writeFileSync(walFileOf(file), '', 'utf8');
     st.walReady = true;   // WAL 已清空 → 没有残片可截
-  } catch { /* ignore */ }
+  } catch {
+    st.walReady = false;  // 清空失败：下条 append 前重截
+  }
   st.entries = keep;
 }
 
@@ -250,11 +261,8 @@ export function registerMsgIndex(
   try {
     const wal = walFileOf(file);
     mkdirSync(dirname(wal), { recursive: true });
-    // ★ 评审 Major：只在"还没截过"时截（首次加载已截；append 失败会把它复位）
-    if (!st.walReady) {
-      truncatePartialTail(wal);
-      st.walReady = true;
-    }
+    // ★★ 评审 Major：只在"还没截成功过"时截；**返回 false 就保持未就绪**，下条继续重试
+    if (!st.walReady) st.walReady = truncatePartialTail(wal);
     appendFileSync(wal, JSON.stringify({ w: st.lastW, q: st.seq, ...entry }) + NL, 'utf8');
   } catch {
     // append 失败 → 可能留下残片，下次 append 前重截；不阻塞消息流

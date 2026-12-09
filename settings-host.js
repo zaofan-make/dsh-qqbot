@@ -7802,102 +7802,87 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
   //   (原为 5000ms ≈ 12 条/分钟, 仅用掉 1/5 额度, 主人实测嫌慢)
   try {
     const BC_TICK_MS = 1500;
-    /**
-     * 空载退避（Batch 3.5）。
-     *
-     * 原来固定 1500ms 醒一次：即使**没有任何群发任务**，也每秒多读一次 patch + 遍历实例
-     * （Windows 上还会 statSync 整个 patch 文件）。空载 1 分钟 = 40 轮白扫。
-     * 现在：连续 2 轮没活就退到 15s；一有活（或面板建/确认任务）立刻回到 1.5s。
-     */
+    /** 空载退避：连续 2 轮没活就退到 15s；有活立刻回 1.5s */
     const BC_IDLE_TICK_MS = 15000;
-    let bcTickRunning = false; // 定时器自身防重入: 上一轮未跑完不叠加(2026-09-10)
-    let bcIdleStreak = 0;
-    let bcTimer = null;
     /**
-     * ★ 评审 Major 的两个竞态守卫：
-     *   `bcDisposed`   —— 插件卸载后 `bcTick` 可能还在 `await`；它进 `finally` 会重新 `scheduleBc`
-     *                     把定时器拉起来（卸载后复活）。所有排程入口都要先看这个标记。
-     *   `bcWakePending` —— `bcTick` 正在跑时有人 `wakeBcTick()`，`scheduleBc(0)` 会撞上
-     *                     `if (bcTickRunning) return` 而丢掉这次唤醒，然后睡满 15s。
-     *                     改成本轮跑完后立刻补一轮。
+     * ★★ 评审 Minor：**整段状态与定时器都放进 ctx.effect 内部**。
+     *   原来 `bcDisposed` / `bcTimer` / `globalThis.__qqbotWakeBcTick` 在 effect 外面 ——
+     *   Cordis 重跑该 effect 时 `bcDisposed` 会永久卡 true、全局钩子也挂不回来。
+     *   现在每次 effect 执行都是全新一套局部状态，清理只动自己的 `ctrl.stopped`。
      */
-    let bcDisposed = false;
-    let bcWakePending = false;
-    /**
-     * 下一条任务允许推进的最早时刻（★ 评审 Minor：守住 1.5s 发送间隔）。
-     * 如果刚发完一条 100ms 就有人确认另一个草稿，`wakeBcTick` 不该立刻再发 ——
-     * 否则会突破官方主动消息限频（1500ms/条 ≈ 40 条/分钟的设计就失效了）。
-     */
-    let bcNextAllowedAt = 0;
-    const scheduleBc = (ms) => {
-      if (bcDisposed) return;   // ★ 卸载后不再拉起定时器
-      if (bcTimer) clearTimeout(bcTimer);
-      bcTimer = setTimeout(() => { bcTick().catch(() => {}); }, ms);
-      bcTimer.unref?.();
-    };
-    /** 外部（面板 confirm / AI 群发）立刻唤醒 —— 空闲时立即，刚发完则等够间隔 */
-    const wakeBcTick = () => {
-      if (bcDisposed) return;
-      bcIdleStreak = 0;
-      // ★ 正在跑：记下来，`finally` 里按剩余间隔补一轮（不能在这里 schedule，会被 running 挡掉）
-      if (bcTickRunning) { bcWakePending = true; return; }
-      scheduleBc(Math.max(0, bcNextAllowedAt - Date.now()));
-    };
-    // 给跨文件（broadcast.ts 直接写文件时）一个唤醒入口
-    try { globalThis.__qqbotWakeBcTick = wakeBcTick; } catch { /* ignore */ }
-    const bcTick = async () => {
-      if (bcTickRunning) return;
-      bcTickRunning = true;
-      let foundActive = false;
-      try {
-      let bots = [];
-      try { bots = parsePatch().bots || []; } catch { return; }
-      for (const b of bots) {
-        try {
-          if (b.disabled) continue;
-          const bot = nsBot(b.id);
-          if (!bot || !bot.cwd) continue;
-          const bm = await broadcastMod();
-          const tasks = bm.listTasks(bot.cwd);
-          const active = tasks.find((t) => t.state === 'queued' || t.state === 'sending');
-          if (!active) continue;
-          foundActive = true;
-          const gc = await groupClientOf(b.id);
-          if (!gc) continue;
-          await bm.advanceTask(bot.cwd, active.task_id, gc.client);
-          // ★ 评审 Minor：推进完一条就记下"下一条最早什么时候能发"，守住 1.5s 间隔
-          bcNextAllowedAt = Date.now() + BC_TICK_MS;
-          audit(bot.cwd, { ev: 'group.broadcast.auto-advance', ns: b.id, task_id: active.task_id });
-        } catch (e) {
-          try {
-            const bot2 = nsBot(b.id);
-            if (bot2 && bot2.cwd) audit(bot2.cwd, { ev: 'group.broadcast.auto-advance-failed', ns: b.id, error: String((e && e.message) || e) });
-          } catch { /* ignore */ }
-        }
-      }
-      } finally {
-        bcTickRunning = false;
-        if (bcDisposed) return;   // ★ 卸载后不再排下一轮（防"await 期间卸载 → finally 复活定时器"）
-        if (bcWakePending) {
-          // 本轮跑的时候有人唤醒过 → 按剩余间隔补一轮（别等到 15s 退避，也别破 1.5s 限频）
-          bcWakePending = false;
-          bcIdleStreak = 0;
-          scheduleBc(Math.max(0, bcNextAllowedAt - Date.now()));
-        } else if (foundActive) {
-          if (bcIdleStreak > 0) bcIdleStreak = 0;
-          scheduleBc(BC_TICK_MS);
-        } else {
-          bcIdleStreak += 1;
-          scheduleBc(bcIdleStreak >= 2 ? BC_IDLE_TICK_MS : BC_TICK_MS);
-        }
-      }
-    };
     ctx.effect(() => {
+      const ctrl = {
+        stopped: false,
+        timer: null,
+        running: false,
+        wakePending: false,
+        idleStreak: 0,
+        /** 下一条任务允许推进的最早时刻（守住 1.5s 发送间隔） */
+        nextAllowedAt: 0,
+      };
+      const scheduleBc = (ms) => {
+        if (ctrl.stopped) return;
+        if (ctrl.timer) clearTimeout(ctrl.timer);
+        ctrl.timer = setTimeout(() => { bcTick().catch(() => {}); }, ms);
+        ctrl.timer.unref?.();
+      };
+      /** 外部（面板 confirm / AI 群发）唤醒 —— 空闲立即，刚发完则等够间隔 */
+      const wakeBcTick = () => {
+        if (ctrl.stopped) return;
+        ctrl.idleStreak = 0;
+        if (ctrl.running) { ctrl.wakePending = true; return; }
+        scheduleBc(Math.max(0, ctrl.nextAllowedAt - Date.now()));
+      };
+      try { globalThis.__qqbotWakeBcTick = wakeBcTick; } catch { /* ignore */ }
+      const bcTick = async () => {
+        if (ctrl.running) return;
+        ctrl.running = true;
+        let foundActive = false;
+        try {
+          let bots = [];
+          try { bots = parsePatch().bots || []; } catch { return; }
+          for (const b of bots) {
+            try {
+              if (b.disabled) continue;
+              const bot = nsBot(b.id);
+              if (!bot || !bot.cwd) continue;
+              const bm = await broadcastMod();
+              const tasks = bm.listTasks(bot.cwd);
+              const active = tasks.find((t) => t.state === 'queued' || t.state === 'sending');
+              if (!active) continue;
+              foundActive = true;
+              const gc = await groupClientOf(b.id);
+              if (!gc) continue;
+              await bm.advanceTask(bot.cwd, active.task_id, gc.client);
+              ctrl.nextAllowedAt = Date.now() + BC_TICK_MS;
+              audit(bot.cwd, { ev: 'group.broadcast.auto-advance', ns: b.id, task_id: active.task_id });
+            } catch (e) {
+              try {
+                const bot2 = nsBot(b.id);
+                if (bot2 && bot2.cwd) audit(bot2.cwd, { ev: 'group.broadcast.auto-advance-failed', ns: b.id, error: String((e && e.message) || e) });
+              } catch { /* ignore */ }
+            }
+          }
+        } finally {
+          ctrl.running = false;
+          if (ctrl.stopped) return;
+          if (ctrl.wakePending) {
+            ctrl.wakePending = false;
+            ctrl.idleStreak = 0;
+            scheduleBc(Math.max(0, ctrl.nextAllowedAt - Date.now()));
+          } else if (foundActive) {
+            ctrl.idleStreak = 0;
+            scheduleBc(BC_TICK_MS);
+          } else {
+            ctrl.idleStreak += 1;
+            scheduleBc(ctrl.idleStreak >= 2 ? BC_IDLE_TICK_MS : BC_TICK_MS);
+          }
+        }
+      };
       scheduleBc(BC_TICK_MS);
       return () => {
-        bcDisposed = true;   // ★ 先置位：让还在 await 里的 bcTick 不再排下一轮
-        if (bcTimer) { clearTimeout(bcTimer); bcTimer = null; }
-        // 按引用比对再删：别把别的实例（或热重建后的新实例）挂的钩子删了
+        ctrl.stopped = true;
+        if (ctrl.timer) { clearTimeout(ctrl.timer); ctrl.timer = null; }
         try {
           if (globalThis.__qqbotWakeBcTick === wakeBcTick) delete globalThis.__qqbotWakeBcTick;
         } catch { /* ignore */ }
