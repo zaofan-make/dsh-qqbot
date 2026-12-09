@@ -179,6 +179,19 @@ function affPath(dataRoot: string): string {
   return join(dataRoot, '.qqbot', 'affinity.json');
 }
 
+/** 两条台账是否完全一致（用于判断"这条自上次落盘后动过没有"） */
+function affinityEntryEqual(a: AffinityEntry | undefined, b: AffinityEntry | undefined): boolean {
+  if (!a || !b) return a === b;
+  return a.msgs === b.msgs
+    && a.mentions === b.mentions
+    && a.replies === b.replies
+    && (a.reviews ?? 0) === (b.reviews ?? 0)
+    && (a.strength ?? 0) === (b.strength ?? 0)
+    && a.lastAt === b.lastAt
+    && (a.name ?? '') === (b.name ?? '')
+    && (a.lastReviewDay ?? '') === (b.lastReviewDay ?? '');
+}
+
 /**
  * 外改冲突合并（Batch 3.1）：**磁盘为底，回放内存增量**。
  *
@@ -200,6 +213,11 @@ function mergeAffinity(
   for (const [k, m] of Object.entries(mem.map)) {
     const d = map[k];
     if (!d) {
+      const b = base.map[k];
+      // ★ 评审实锤：磁盘上**没有**这个键 = 外部把它删了。
+      //   如果内存里这条自上次落盘后**没动过**（mem 与 base 完全一致）⇒ 尊重外删，别复活它；
+      //   只有"确实又发生了新互动"的条目才重新写回去。
+      if (b && affinityEntryEqual(m, b)) continue;
       map[k] = m;
       continue;
     }

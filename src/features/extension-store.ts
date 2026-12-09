@@ -766,7 +766,10 @@ export function applyExampleOverrides(
   }
   // ★ Batch 3.4：真的写了新文件 ⇒ 让内置工具挂载缓存失效，下一条消息重扫扩展工具目录。
   //   （只读/全未变时不动 —— 免得白白触发一次全量重挂。）
+  // ⚠️ 必须**同时清扩展工具扫描缓存**：`loadExtensionTools` 有 3~5s TTL，
+  //   只 bump 代次的话，下一轮 mountChannelTools 重扫时拿到的还是旧文件列表（刚覆盖的新工具仍然看不见）。
   if (res.updated.length > 0) {
+    try { clearExtensionToolsCache(dataRoot); } catch { /* ignore */ }
     try { bumpBuiltinMountGen(); } catch { /* ignore */ }
   }
   return res;
