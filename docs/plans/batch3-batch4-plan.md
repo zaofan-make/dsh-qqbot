@@ -71,7 +71,7 @@
 ### 3.2 msg-index 修正（实锤：L88 淘汰不同步内存 Map；原文 ②③ 自相矛盾）
 
 - **原文 ②「防抖原子落盘」与 ③「返回前先落盘 seq+映射」自相矛盾**：每次返回前 `tmp+rename` 会让防抖完全失效，且 Windows 实时防护下比裸写更卡。
-- **改为 append-only JSONL + 滞回压缩**：短号分配只 `appendFileSync` 一行极小的 `{i,id,t,s,n}`（`s`/`n` = 发送者 ID/昵称，**必须保留**——USER-GUIDE 明确台账「带时间与发送者昵称，可直接打开查」；不新建临时文件、不整表重序列化）；满 `MSG_INDEX_MAX + 500` 时再防抖原子压缩一次——同时满足「不卡盘」和「崩溃不丢映射」。
+- **改为「refs.json 标准 JSON + refs.wal.jsonl 伴生 WAL」**（`msgIndexFile()` 是对外导出的函数、`refs.json` 承诺可直接打开查 JSON，不能把它改成多行 JSONL）：短号分配只 `appendFileSync` 一行极小的 `{i,id,t,s,n}` 到同目录 **`refs.wal.jsonl`**（`s`/`n` = 发送者 ID/昵称，**必须保留**——USER-GUIDE 明确台账「带时间与发送者昵称，可直接打开查」）；加载 = 读 `refs.json` + 重放 WAL；满 `MSG_INDEX_MAX + 500` 或 flush 时原子写回 `refs.json` 再清空 WAL——同时满足「不卡盘」「崩溃不丢映射」「refs.json 格式 100% 向后兼容」。
 - **淘汰同步删 Map**：L88 截断旧条目时，必须同步从两个内存 Map 里 `delete` 被淘汰项；`idx→id` 的 key 统一转小写（对齐 `resolveMsgIndex` 大小写不敏感），否则双 Map 无限增长、还会命中已淘汰旧短号。
 
 ### 3.3 补充
@@ -84,6 +84,7 @@
   ```
 - **跨群同名附件写冲突**：解除全局串行后，群 A 群 B 同时发同一张图，并发 `writeFile` 同一路径会 `EBUSY`/半截文件——写唯一临时文件再 `rename`，或按 URL/hash inflight 去重。
 - **attachment 流式限流**：即使有 `content-length` 也要流式累计字节（防 gzip 膨胀/伪造头），超限 `controller.abort()`。
+- **分桶 key 兜底**：非 group/c2c 或缺 `peerId` 的消息（如系统事件）用 `${scope}:${peerId || 'unknown'}` 兜底，别让 `undefined` 拼出的 key 混乱。
 
 ### 3.4 补充（高优先，涉及 PR #130 不变量）
 
@@ -105,7 +106,7 @@
 ### 3.6 补充（实锤：computeRelevance L70 与 classifyEmo 各自 embedQuery）
 
 - **别直接 `Promise.all([computeRelevance, classifyEmo])`**：两者各跑一次 `embedQuery(cur)`（L70 / L390），冷启动还会一起撞 ONNX 初始化。改法：先算一次 `qv = await embedder.embedQuery(cur)`，把 `qv` 作为可选参数透传给两个信号函数，再并行后续。
-- **入站图片预检**：① 优先复用 `mwState.downloadedFiles` 已落盘文件（按 `filename` 匹配 `localPath`，直接读盘算 sha1），连第一遍 `fetchImageBuffer` 都省；② 预检只抓 `_imgUrls[0]`，下游要按 `url` 核对（存 `Map<url,{buf,sha1}>`）防多图错配；③ 预检条件是 **`_first && !lookupImagePath(...)`**（有图且图库查不到本地路径时才预检，原文写成 `!_first` 会挡住有图消息）——预检未产出时必须保留原兜底路径；④ 复用 `downloadedFiles` 必须按**来源 URL** 匹配（它只记 `filename`/`localPath`、不记 URL，且只含 **file 类**附件；仅按文件名匹配会用 file 附件的字节算成 image 的 sha1），下载记录补存来源 URL，无法确认身份时回退下载；⑤ **落盘路径必须唯一**：`attachment.ts` 现在 `localPath = join(dir, sanitizeFilename(filename))`（L117-118），同一消息里同名不同 URL 的 file 附件会写同一路径、后者覆盖前者——即使记录来源 URL，按 URL 找到的路径字节也可能已是别人的。落盘名加 URL hash 前缀（或按 URL 建子目录），预检复用前按「URL + 路径」双键核对；验收：同名不同 URL 两个 file 附件 → 两个不同路径、字节各自正确。
+- **入站图片预检**：① 优先复用 `mwState.downloadedFiles` 已落盘文件（按 `filename` 匹配 `localPath`，直接读盘算 sha1），连第一遍 `fetchImageBuffer` 都省；② 预检只抓 `_imgUrls[0]`，下游要按 `url` 核对（存 `Map<url,{buf,sha1}>`）防多图错配；③ 预检条件是 **`_first && !lookupImagePath(...)`**（有图且图库查不到本地路径时才预检，原文写成 `!_first` 会挡住有图消息）——预检未产出时必须保留原兜底路径；④ 复用 `downloadedFiles` 必须按**来源 URL** 匹配（它只记 `filename`/`localPath`、不记 URL，且只含 **file 类**附件；仅按文件名匹配会用 file 附件的字节算成 image 的 sha1），下载记录补存来源 URL，无法确认身份时回退下载；⑤ **落盘路径必须唯一**：`attachment.ts` 现在 `localPath = join(dir, sanitizeFilename(filename))`（L117-118），同一消息里同名不同 URL 的 file 附件会写同一路径、后者覆盖前者——即使记录来源 URL，按 URL 找到的路径字节也可能已是别人的。改用 **`join(dir, urlHash8, sanitizeFilename(filename))`**（URL hash 子目录比文件名前缀更好：既彻底防同名不同 URL 互相覆盖，又让 `basename(localPath)` 保持原文件名，不破坏下游显示/后缀判断）；预检复用前按「URL + 路径」双键核对；验收：同名不同 URL 两个 file 附件 → 两个不同路径、字节各自正确。
 - **chat-ledger 加封顶**：移除全局 300 截断后要设上限（按群 500~1000 或全局 LRU 5000），否则与 4.2「长跑无界 Map 封顶」冲突。
 
 ### 4.1 补充
@@ -139,6 +140,7 @@
 - **防抖期内 load 遇外改不能直接覆盖内存**：内存 `dirty === true`（有未落盘互动）时 `loadAff`/`loadAtt` 发现磁盘 `mtimeMs:size` 变了，必须先「磁盘为底 + 回放未落盘增量」，不能直接重读把待写缓存冲掉。
 - **`touchAffinity` 的 `reviews` 不是纯加法**：按本地自然日去重（`lastReviewDay`）——重放时 `msgs`/`mentions`/`replies` 累加，但 `reviews` 要按**实际待回放的互动日**合并：记录待回放期间涉及的日期集合（`dirtyDays`），重放时逐日检查磁盘是否已计入该日（磁盘 `lastReviewDay === 该日` 或已含该日记录）→ 已计入跳过、未计入才 `+1`。**不能只用 `disk.lastReviewDay !== dirty.lastReviewDay` 判断**：磁盘已计入周一、本地周一待写、周二外部写入后 disk 日期≠local 日期时会重复 +1。
 - **`attitude.ts` 不是线性计数器**：`a` 是带阻尼/限幅的事件更新值（L265 注释明确提到手工改 `attitude.json` 调分测试）——外改冲突用 `dirtyKeys` 按人合并：没动过的人全盘保留磁盘人工修改，动过的人再处理。
+- **同步 `flush*` 导出（防单测变红）**：`local-signals` / `attitude` / `intimacy-ledger` 三者统一导出同步 `flushAff()` / `flushAtt()` / `flushLedger()`（供 `dispose()`、退出兜底与单测调用）；现有 `four-source.test.ts` L127/L167 是「写完态度立刻 `readFileSync('attitude.json')`」——防抖后必须在这两处补 `flushAttitude()` 再断言，否则测试直接变红。
 
 ### 3.2 压缩原子写 & 旧文件兼容（msg-content-cache.ts:129-137）
 
@@ -154,6 +156,8 @@
 - **更正上一轮判断**：6–7 次 `surface.nodes` 遍历（`summaryInSurface` L2536、`memoPick` L2612、`group-rules` L2678、`ctx-smart` L2818、`self-memo` L2854/2887、`latex-hint` L2923、`session-kind` L2977）**全部位于裁剪之后、纯只读、互不改 `surface`**——合并成单次扫描**安全**，不会破坏 PR #130 不变量；只要别把 L2028/L2046/L2359 裁剪前后的探针并进去；`memoPick` 改成边扫边消 probe，省掉拼接整段 `seenText`。
 - **顺手收益**：`traceContextless` L1961-1968 每次 pre-step 无条件 `JSON.stringify(listContextless())`、`findByAgent` L3062-3069 每次拼全部活跃会话诊断串 → `isDiagEnabled()` 守住；`rec = findByAgent(agent)` 缓存必须放在 **`await next()` 之后**（L1918 附近），不能跨 `await next()` 复用 L1866 的结果。
 - **行号校准（PR #130 合入后漂移）**：`composePreset` L998-1056、`getOrCreate` L1059-1315、`reloadAllChannelTools` L1579-1614、`pre-step` L1845-3015、`findByAgent` L3062-3093；`inbound.ts` 观察项 L981-992。
+- **TTL 缓存按数据根分桶**：`loadExtensionTools(cwd, logger)` 在多账号下会传不同 `cwd`（`ext-tool-interaction.ts` 也直接调）——缓存必须用 `Map<resolvedDir, { at, defs }>`（resolvedDir = `extensionToolsDir(cwd)` 解析后的绝对路径），且除 `tools_reload` 外，PR #130 新加的 `applyExampleOverrides()` 有覆盖更新时也要清对应 `dataRoot` 的 TTL 缓存。
+- **替换 `CTX_TOOLS_READY` 别漏读点**：现有 `session-manager.ts` L196（定义）、L1028/L1034（mountChannelTools 判定/设置）、L1269（`getOrCreate` 的 `channelToolsReady` 判定）、L1520（设置）——全部要一起换。
 
 ### 3.5 parsePatch 缓存污染（高危 · settings-host.js:5679-5683）
 
@@ -171,6 +175,7 @@
 - `bcTick` 退避 15–30s 后：面板 `broadcast/confirm`（注意 `create` 只是 draft，真正入队的是 `confirm`）要唤醒它；AI 侧 `broadcast_send` 直接写 `broadcast-tasks.json` 不经 HTTP 路由——接受最多 15s 延迟，或挂 `globalThis.__qqbotWakeBcTick?.()` 给 `broadcast.ts` 戳一下。
 - `bcTick` 定时器放进 `ctx.effect` 清理回调，防热重载泄漏。
 - 顺手：`/chat/history` L5170 每刷一次都在同步重读整个 `known-chats.jsonl` → 复用 3.5 给 `known-chats` 加的 `mtimeMs:size` 缓存；`?debug=1` 顺便把 `diag`/`_probe` 一起门控掉。
+- **接线确认（2026-12-09 实测，本地版本含未提交的 explorer 修复，行号相对 GitHub 分支约 +9）**：`curlText` 全文件仅 2 处调用（L7377、L7492），均在 `async` 函数内，改异步 `execFile` 后补 `await` 即可；`qunRoot()` 共 6 处调用（L1006/1030/1060/1087/1107/1161），统一透传 `ns` + `isKnownNs` 校验。
 
 ### 3.6 复用 qv 必须同步校验 mode（M6/M7 红线）
 
