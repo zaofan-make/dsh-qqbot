@@ -20,8 +20,15 @@ export declare function groupMembersPath(dataDir: string): string;
 export declare function appendLedger(dataDir: string, line: KnownChatLine): void;
 /** 由 dsh-qqbot 侧写入一条"群成员发言"(中间件); host 侧读聚合出可禁言名单 */
 export declare function appendGroupMember(dataDir: string, line: KnownGroupMember): void;
-/** 读某群的本地成员清单(聚合: 每成员保留最近昵称/最近时间/发言次数, 按最近发言倒序) */
-export declare function readGroupMembers(dataDir: string, gid?: string): Array<{
+/**
+ * 读某群的本地成员清单(聚合: 每成员保留最近昵称/最近时间/发言次数, 按最近发言倒序)
+ *
+ * @param limit 最多返回几条；`0` = 不限。
+ *   ★ Batch 3.6：`lookupGroupMemberName` 建索引时必须传 0 —— 原来固定截断 300，
+ *   多群（比如 350 个跨群成员）时会按"全局最近发言"把冷群成员挤出去，
+ *   结果 @ 别人查不到昵称、退化成 openid 前 6 位。
+ */
+export declare function readGroupMembers(dataDir: string, gid?: string, limit?: number): Array<{
     gid: string;
     mid: string;
     name?: string;

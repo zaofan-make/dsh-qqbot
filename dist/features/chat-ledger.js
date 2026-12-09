@@ -95,8 +95,15 @@ export function appendGroupMember(dataDir, line) {
     }
     catch { /* 台账失败不影响主链 */ }
 }
-/** 读某群的本地成员清单(聚合: 每成员保留最近昵称/最近时间/发言次数, 按最近发言倒序) */
-export function readGroupMembers(dataDir, gid) {
+/**
+ * 读某群的本地成员清单(聚合: 每成员保留最近昵称/最近时间/发言次数, 按最近发言倒序)
+ *
+ * @param limit 最多返回几条；`0` = 不限。
+ *   ★ Batch 3.6：`lookupGroupMemberName` 建索引时必须传 0 —— 原来固定截断 300，
+ *   多群（比如 350 个跨群成员）时会按"全局最近发言"把冷群成员挤出去，
+ *   结果 @ 别人查不到昵称、退化成 openid 前 6 位。
+ */
+export function readGroupMembers(dataDir, gid, limit = 300) {
     try {
         const raw = readFileSync(groupMembersPath(dataDir), 'utf8');
         const map = new Map();
@@ -125,7 +132,8 @@ export function readGroupMembers(dataDir, gid) {
             }
             catch { /* 坏行跳过 */ }
         }
-        return [...map.values()].sort((a, b) => b.lastSeen - a.lastSeen).slice(0, 300);
+        const all = [...map.values()].sort((a, b) => b.lastSeen - a.lastSeen);
+        return limit > 0 ? all.slice(0, limit) : all;
     }
     catch {
         return [];
@@ -242,7 +250,9 @@ export function lookupGroupMemberName(dataDir, gid, mid) {
     else {
         index = new Map();
         try {
-            for (const r of readGroupMembers(dataDir)) {
+            // ★ Batch 3.6：limit=0（不限量）—— 索引必须覆盖台账里**所有**成员，
+            //   原来走默认 300 截断，多群冷成员查不到昵称。
+            for (const r of readGroupMembers(dataDir, undefined, 0)) {
                 if (r.gid && r.mid && r.name)
                     index.set(`${r.gid}\u0000${r.mid}`, r.name);
             }

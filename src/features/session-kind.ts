@@ -140,6 +140,16 @@ export interface SessionKindInfo {
 }
 
 /**
+ * `nameFromHistory` 的短 TTL 缓存（Batch 3.6）。
+ *
+ * 它每次要 `readdirSync` 群目录、私聊还要读最多两个 jsonl 的全部行 ——
+ * 而 `buildSessionKindHint` 是**每回合**都会调的。文件名/昵称变化很慢，5 分钟足够。
+ * 空结果也缓存（否则"取不到名字"的会话会每回合重复扫一遍）。
+ */
+const historyNameCache = new Map<string, { name: string; at: number }>();
+const HISTORY_NAME_TTL_MS = 5 * 60 * 1000;
+
+/**
  * **兜底**：从插件自己的历史目录里取名字（同步、零网络、必然有）。
  *
  * ★ 2026-11-21 主人指路：`msg-history/<scope>_<openid>/` 里
@@ -150,6 +160,21 @@ export interface SessionKindInfo {
 function nameFromHistory(dataRoot: string, scope: 'group' | 'c2c', peerId: string): string {
   const root = String(dataRoot || '');
   if (!root || !peerId) return '';
+  const cacheKey = `${root}\u0000${scope}\u0000${peerId}`;
+  const hit = historyNameCache.get(cacheKey);
+  if (hit && Date.now() - hit.at < HISTORY_NAME_TTL_MS) return hit.name;
+  const name = scanHistoryName(root, scope, peerId);
+  historyNameCache.set(cacheKey, { name, at: Date.now() });
+  // 别让无界群列表把 Map 撑大：超过 500 条清最旧的一半
+  if (historyNameCache.size > 500) {
+    const keys = [...historyNameCache.keys()].slice(0, 250);
+    for (const k of keys) historyNameCache.delete(k);
+  }
+  return name;
+}
+
+/** 真正的读盘实现（带缓存的那层在外面） */
+function scanHistoryName(root: string, scope: 'group' | 'c2c', peerId: string): string {
   const dir = join(root, '.qqbot', 'msg-history', `${scope}_${peerId}`);
   try {
     if (!existsSync(dir)) return '';

@@ -103,6 +103,11 @@ function loadState(file) {
                 continue; // 快照已含
             entries.push({ i: String(r.i), id: String(r.id), t: String(r.t ?? ''), s: r.s, n: r.n });
             lastW = Math.max(lastW, r.w);
+            // ★ 关键：快照还没生成时 seq 只能从 WAL 恢复 —— 否则每次 load 都从 0 起，
+            //   短号会**重复分配**（实测 h3 拿到和 h1 一样的号）。
+            const q = typeof r.q === 'number' ? r.q : decodeSeq(r.i);
+            if (q !== undefined && Number.isFinite(q))
+                seq = Math.max(seq, q);
         }
     }
     catch { /* 没有 WAL */ }
@@ -127,6 +132,17 @@ function compact(file, st) {
 }
 function pad2(n) {
     return String(n).padStart(2, '0');
+}
+/**
+ * 从短号反解 seq（短号 = 月日 4 位 + seq 的 base36）。
+ * 只用于兼容"没有 `q` 字段的老 WAL 行"，解不出就返回 undefined（不参与恢复）。
+ */
+function decodeSeq(i) {
+    const raw = String(i ?? '');
+    if (raw.length <= 4)
+        return undefined;
+    const n = parseInt(raw.slice(4), 36);
+    return Number.isFinite(n) ? n : undefined;
 }
 /**
  * 登记一条入站消息, 返回短消息号(空 msgId → 返回 '')。
@@ -157,7 +173,7 @@ export function registerMsgIndex(dataRoot, scope, targetId, msgId, meta) {
         const wal = walFileOf(file);
         mkdirSync(dirname(wal), { recursive: true });
         truncatePartialTail(wal);
-        appendFileSync(wal, JSON.stringify({ w: st.lastW, ...entry }) + NL, 'utf8');
+        appendFileSync(wal, JSON.stringify({ w: st.lastW, q: st.seq, ...entry }) + NL, 'utf8');
     }
     catch { /* append 失败不阻塞消息流 */ }
     if (st.entries.length > MSG_INDEX_MAX + HYSTERESIS) {

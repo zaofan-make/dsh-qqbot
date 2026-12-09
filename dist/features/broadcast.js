@@ -89,6 +89,13 @@ export function confirmTask(dataRoot, taskId) {
     t.state = 'queued';
     t.confirmed_at = Date.now();
     saveStore(dataRoot, store);
+    // ★ Batch 3.5：确认入队后**立刻唤醒**后台推进器。
+    //   `settings-host.js` 的 bcTick 空载时退避到 15s；不戳一下的话，
+    //   用户点了"确认群发"还得等十几秒才开始发第一条。
+    try {
+        globalThis.__qqbotWakeBcTick?.();
+    }
+    catch { /* 宿主没有推进器（非 web profile）→ 忽略 */ }
     return t;
 }
 export function cancelTask(dataRoot, taskId, by = 'dock') {

@@ -160,6 +160,7 @@ import { appendFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { archiveSessionDurably, attachSessionToWorkspaceWithRetry, unarchiveSession } from './workspace-attach.js';
+import { diagEnabled } from '../shared/diag.js';
 
 /** 通道工具注册诊断: 默认关闭; 设环境变量 QQBOT_DIAG_FILE 启用 */
 const SM_DIAG_FILE = process.env.QQBOT_DIAG_FILE || '';
@@ -1964,14 +1965,18 @@ export class SessionManager {
             skForTool = sk0;   // 存到外层，供"上下文工具挂/卸"那块兜底用
           }
           try {
-            traceContextless('pre-step 登记检查: sid=' + sid0 + ' sk=' + (sk0 || '(反查为空)')
-              + ' globalMode=' + String(this.config.contextlessMode)
-              // ★ 2026-12-03：这里原来是 `describeStorePath()`（模块级单例）——
-              //   多实例同进程时会打印**别人**的数据根，把排查引到错方向（本次 bug 就是这么被误导的）。
-              //   改成按本实例 config 推，与真正读写用的路径同一口径。
-              + ' | store文件=' + join(this.resolveDataRootSmart(), '.qqbot', 'contextless.json')
-              + ' | 该会话读到=' + JSON.stringify(getContextless(sk0))
-              + ' | 全表=' + JSON.stringify(listContextless()));
+            // ★ Batch 3.4：这两个 JSON.stringify 是**重型**的（全表 listContextless + 会话设置），
+            //   而 diag 默认关闭 —— 原来每个 pre-step 都白算两遍。放到 diagEnabled() 守卫里。
+            if (diagEnabled()) {
+              traceContextless('pre-step 登记检查: sid=' + sid0 + ' sk=' + (sk0 || '(反查为空)')
+                + ' globalMode=' + String(this.config.contextlessMode)
+                // ★ 2026-12-03：这里原来是 `describeStorePath()`（模块级单例）——
+                //   多实例同进程时会打印**别人**的数据根，把排查引到错方向（本次 bug 就是这么被误导的）。
+                //   改成按本实例 config 推，与真正读写用的路径同一口径。
+                + ' | store文件=' + join(this.resolveDataRootSmart(), '.qqbot', 'contextless.json')
+                + ' | 该会话读到=' + JSON.stringify(getContextless(sk0))
+                + ' | 全表=' + JSON.stringify(listContextless()));
+            }
           } catch (traceErr) { traceContextless('trace 自身异常: ' + (traceErr instanceof Error ? traceErr.message : String(traceErr))); }
           // ⚠️ 2026-09-27 修：全局模式（contextlessMode: true）不能依赖 sessionKey 反查成功。
           //   实测 trace：web 会话的 sk=(反查为空)，原写法 `if (sk0 && …)` 直接跳过 →

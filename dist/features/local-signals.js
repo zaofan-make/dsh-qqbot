@@ -38,10 +38,6 @@ function cosine(a, b) {
     return dot / (Math.sqrt(na) * Math.sqrt(nb));
 }
 const round3 = (v) => Math.round(v * 1000) / 1000;
-/**
- * 算相关度。模型不可用/文本为空 → undefined（调用方照常记录其它字段）。
- * @param history 群历史缓冲（`mwState.history`），只取最后 5 条有效文本
- */
 export async function computeRelevance(opts) {
     const cur = String(opts.currentText || '').trim();
     if (!cur || !opts.gid)
@@ -50,7 +46,24 @@ export async function computeRelevance(opts) {
         const embedder = createLocalEmbedder({ modelDir: opts.modelDir, logger: opts.logger });
         if (!embedder.available())
             return undefined;
-        const qv = await embedder.embedQuery(cur);
+        let qv;
+        let mode;
+        if (opts.precomputed && Array.isArray(opts.precomputed.qv) && opts.precomputed.qv.length > 0) {
+            mode = String(opts.precomputed.mode || '');
+            if (mode !== 'model' && mode !== 'lexical')
+                return undefined;
+            if (embedder.currentMode() !== mode)
+                return undefined; // ★ M6/M7
+            qv = opts.precomputed.qv;
+        }
+        else {
+            qv = await embedder.embedQuery(cur);
+            if (!qv || qv.length === 0)
+                return undefined;
+            mode = embedder.currentMode();
+            if (mode === 'pending')
+                return undefined;
+        }
         if (!qv || qv.length === 0)
             return undefined;
         const out = {};
@@ -59,27 +72,25 @@ export async function computeRelevance(opts) {
         const last = lastBotReplyOf(opts.gid);
         if (last?.text) {
             // ★ Batch 2.8① / M7：缓存键带上嵌入模式，并在 await 前后校验模式一致，防并发 reset 跨模式投毒
-            const mode = embedder.currentMode();
-            if (mode !== 'pending') {
-                const key = `${mode}|${opts.gid}|botlast|${last.text.slice(0, 40)}`;
-                let v = embCache.get(key);
-                if (!v) {
-                    const vs = await embedder.embedPassages([last.text]);
-                    if (embedder.currentMode() === mode) {
-                        v = vs?.[0];
-                        if (v) {
-                            embCache.set(key, v);
-                            if (embCache.size > EMB_CACHE_MAX) {
-                                const first = embCache.keys().next().value;
-                                if (first)
-                                    embCache.delete(first);
-                            }
+            //   ★ Batch 3.6：`mode` 已在上方统一确定（可能来自外部预计算），不再重复读。
+            const key = `${mode}|${opts.gid}|botlast|${last.text.slice(0, 40)}`;
+            let v = embCache.get(key);
+            if (!v) {
+                const vs = await embedder.embedPassages([last.text]);
+                if (embedder.currentMode() === mode) {
+                    v = vs?.[0];
+                    if (v) {
+                        embCache.set(key, v);
+                        if (embCache.size > EMB_CACHE_MAX) {
+                            const first = embCache.keys().next().value;
+                            if (first)
+                                embCache.delete(first);
                         }
                     }
                 }
-                if (v && embedder.currentMode() === mode)
-                    out.relReply = round3(cosine(qv, v));
             }
+            if (v && embedder.currentMode() === mode)
+                out.relReply = round3(cosine(qv, v));
         }
         // ② ~~群里最近 5 条~~ —— **2026-11-29 砍掉**。
         //
@@ -378,12 +389,28 @@ async function centroidScores(text, groups, cache, cachePrefix, opts) {
         const embedder = createLocalEmbedder({ modelDir: opts.modelDir, logger: opts.logger });
         if (!embedder.available())
             return undefined;
-        const qv = await embedder.embedQuery(text);
+        let qv;
+        let mode;
+        if (opts.precomputed && Array.isArray(opts.precomputed.qv) && opts.precomputed.qv.length > 0) {
+            // ★ Batch 3.6：外部预计算的 query 向量（与 computeRelevance 共用），省一次 ONNX 推理。
+            //   M6/M7：必须与当前模式一致，绝不混点积。
+            mode = String(opts.precomputed.mode || '');
+            if (mode !== 'model' && mode !== 'lexical')
+                return undefined;
+            if (embedder.currentMode() !== mode)
+                return undefined;
+            qv = opts.precomputed.qv;
+        }
+        else {
+            qv = await embedder.embedQuery(text);
+            if (!qv || qv.length === 0)
+                return undefined;
+            // ★ M6 / M7：例句库缓存键纳入嵌入模式，并在 await 后二次核验，杜绝 model 与 lexical 512 维向量混点积
+            mode = embedder.currentMode();
+            if (mode === 'pending')
+                return undefined;
+        }
         if (!qv || qv.length === 0)
-            return undefined;
-        // ★ M6 / M7：例句库缓存键纳入嵌入模式，并在 await 后二次核验，杜绝 model 与 lexical 512 维向量混点积
-        const mode = embedder.currentMode();
-        if (mode === 'pending')
             return undefined;
         const scores = {};
         for (const { label, samples } of groups) {

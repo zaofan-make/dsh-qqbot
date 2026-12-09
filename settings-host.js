@@ -3,11 +3,11 @@
  * ②表情包图库管理 API(列表/缩略图/批量/导入), 与 dsh-qqbot 共享同进程 store 单例。
  * 仅 web profile 装配; 同源 fence 抄 modsearch。
  */
-import { readFileSync, writeFileSync, appendFileSync, rmSync, mkdirSync, existsSync, readdirSync, statSync, cpSync, renameSync, openSync, readSync, closeSync, createWriteStream } from 'node:fs';
+import { readFileSync, writeFileSync, appendFileSync, rmSync, mkdirSync, existsSync, readdirSync, statSync, cpSync, renameSync, createReadStream, createWriteStream } from 'node:fs';
 import { basename, extname, join, resolve, dirname, normalize, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';   // 懒加载 zlib（zstd 是 Node 22.15+ 才有，静态 import 会在老 Node 上直接炸）
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, execFile } from 'node:child_process';
 import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { getStickerStore } from '@zaofan/dsh-qqbot/sticker-store';
@@ -408,13 +408,47 @@ function ownSettingsPath(ns) {
 function legacySettingsPath(ns) {
   return join(OWN_SETTINGS_DIR, safeNsOf(ns) + '.json');
 }
+/**
+ * ownSettings 读取缓存（Batch 3.5）。
+ *
+ * `readOwnSettings` 在面板轮询/`nsBot`/群列表等路径上被高频调用，每次都要
+ * `existsSync + readFileSync + JSON.parse` 两个候选路径（新路径优先、老路径兜底）。
+ * 按 `mtimeMs:size` 指纹缓存后，文件没变就直接返回。
+ *
+ * ⚠️ 两个坑（评审实锤）：
+ *   ① **命中必须返回深拷贝** —— `saveInstances` 里有
+ *      `Object.assign(readOwnSettings(nsKey), ownKv)` / `cur.appId = …` 这种**原地改返回值**的写法，
+ *      直接返回缓存引用会被永久改脏（尤其 NS_CONFLICT / 写盘失败时）。
+ *   ② **缓存键必须用解析后的真实路径** —— `nsProfileDir()` 是惰性求值、还有 [新路径, 老路径] 回退，
+ *      只拿 `ns` 做键会把"同一个 ns 在不同 profile 下的槽位"混成一个。
+ */
+let ownSettingsCache = null;   // { key, stamp, value }
+function deepCloneJson(v) {
+  return JSON.parse(JSON.stringify(v));
+}
 function readOwnSettings(ns) {
+  const paths = [ownSettingsPath(ns), legacySettingsPath(ns)];   // 新优先 → 老兜底
+  const cacheKey = paths.join('\u0000');
+  let stamp = '';
+  for (const p of paths) {
+    try {
+      const st = statSync(p);
+      stamp += `${p}:${st.mtimeMs}:${st.size}|`;
+    } catch { stamp += `${p}:-|`; }
+  }
+  if (ownSettingsCache && ownSettingsCache.key === cacheKey && ownSettingsCache.stamp === stamp) {
+    return deepCloneJson(ownSettingsCache.value);
+  }
   try {
-    for (const p of [ownSettingsPath(ns), legacySettingsPath(ns)]) {   // 新优先 → 老兜底
+    for (const p of paths) {
       if (!existsSync(p)) continue;
       const o = JSON.parse(readFileSync(p, 'utf8'));
-      if (o && typeof o === 'object') return o;
+      if (o && typeof o === 'object') {
+        ownSettingsCache = { key: cacheKey, stamp, value: o };
+        return deepCloneJson(o);
+      }
     }
+    ownSettingsCache = { key: cacheKey, stamp, value: {} };
     return {};
   } catch { return {}; }
 }
@@ -5513,9 +5547,6 @@ export function apply(ctx) {
         }
       }
       const len = end - start + 1;
-      const fd = openSync(p, 'r');
-      const buf = Buffer.alloc(len);
-      try { readSync(fd, buf, 0, len, start); } finally { closeSync(fd); }
       const headers = {
         'content-type': type,
         'content-length': len,
@@ -5523,8 +5554,20 @@ export function apply(ctx) {
         'accept-ranges': 'bytes',
       };
       if (status === 206) headers['content-range'] = 'bytes ' + start + '-' + end + '/' + st.size;
+      // ★ Batch 3.5：0 字节文件单独放行 —— `end = size-1 = -1` 会让 createReadStream 抛 RangeError。
+      if (st.size === 0) {
+        res.writeHead(200, { 'content-type': type, 'content-length': 0, 'cache-control': 'no-store' });
+        res.end();
+        return;
+      }
       res.writeHead(status, headers);
-      res.end(buf);
+      // ★ Batch 3.5：改**流式**（原来 `readSync` 整块读进内存 —— 200MB 视频直接吃满堆，
+      //   而且同步读会阻塞事件循环，心跳/其它面板请求一起卡）。
+      const stream = createReadStream(p, { start, end });
+      // 客户端拖动进度条 / 关页面会中止响应 → 必须销毁流，否则 Windows 上 FD 泄漏、文件被锁死
+      res.on('close', () => { try { stream.destroy(); } catch { /* ignore */ } });
+      stream.on('error', () => { try { res.destroy(); } catch { /* ignore */ } });
+      stream.pipe(res);
     } catch (e) {
       writeJson(res, 404, { error: String((e && e.message) || e) });
     }
@@ -7319,14 +7362,28 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
     } catch { return false; }
   }
 
-  /** 用 curl 走代理取文本（同步执行，简单可靠） */
+  /**
+   * 用 curl 走代理取文本（**异步**，Batch 3.5）。
+   *
+   * 原来 `execFileSync` 会**同步阻塞事件循环**最多 15~20 秒 —— 这期间面板所有请求
+   * （心跳、群列表、聊天页）全部挂起。改成 `execFile` 回调式 Promise 后，等待期间照样响应。
+   * ⚠️ 调用点必须 `await`（两处，都在 async 函数里）。
+   */
   function curlText(url, proxy, timeoutMs) {
-    // execFileSync 已在文件顶部 import（ESM 里不能用 require）
     const args = ['-sS', '--max-time', String(Math.ceil((timeoutMs || 15000) / 1000)), '-L'];
     if (proxy) args.push('-x', proxy);
     args.push('-H', 'User-Agent: dsh-qqbot-plugin-market', url);
-    const out = execFileSync('curl', args, { encoding: 'buffer', maxBuffer: 32 * 1024 * 1024 });
-    return out.toString('utf8');
+    return new Promise((resolve, reject) => {
+      execFile(
+        'curl',
+        args,
+        { encoding: 'buffer', maxBuffer: 32 * 1024 * 1024, timeout: (timeoutMs || 15000) + 5000 },
+        (err, stdout) => {
+          if (err) { reject(err); return; }
+          resolve(Buffer.from(stdout).toString('utf8'));
+        },
+      );
+    });
   }
 
   /** 取 GitHub raw 文本（带超时与 UA，GitHub 要 UA） */
@@ -7403,7 +7460,7 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
       let indexSource = '';
       try {
         const r = curProxy
-          ? { json: JSON.parse(curlText(MARKET_SOURCES[0], curProxy, 15000)), source: MARKET_SOURCES[0] + '（走代理 ' + curProxy + '）' }
+          ? { json: JSON.parse(await curlText(MARKET_SOURCES[0], curProxy, 15000)), source: MARKET_SOURCES[0] + '（走代理 ' + curProxy + '）' }
           : await fetchMarketIndex();
         index = r.json;
         indexSource = r.source;
@@ -7518,7 +7575,7 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
           let lastErr = '';
           for (const u of urls) {
             try {
-              content = px ? curlText(u, px, 20000) : await fetchText(u, 20000);
+              content = px ? await curlText(u, px, 20000) : await fetchText(u, 20000);
               break;
             } catch (e) {
               lastErr = String((e && e.message) || e);
