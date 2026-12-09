@@ -2,6 +2,8 @@ import type { ModelRoute, ModelEntry } from './types.js';
 export declare class SettingsReader {
     /** settings.yaml 缓存 */
     private settingsCache;
+    /** 缓存对应的磁盘指纹（`mtimeMs:size`；Batch 3.4：原来一读永逸，Web 改完配置不生效） */
+    private settingsStamp;
     /**
      * 从 settings.yaml 的 agent-default-model 字段读取默认模型路由
      */

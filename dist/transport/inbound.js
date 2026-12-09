@@ -255,6 +255,9 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
     //   而缓存要到下一条消息(历史)才生效，所以"历史里有本地路径、当前消息没有"。
     //   这里在拼消息**之前**先补一次预检：下载 → sha1 → 查图库 → 命中就把 URL→本地路径记进缓存。
     //   （原来的预检逻辑保持不变，重复执行是幂等的，不影响其它行为。）
+    // ★ Batch 3.6：预检下载的字节**留给下游复用** —— 下面"价值闸门"那段还会查一次图库，
+    //   没有这条就会对同一个 URL 再 `fetchImageBuffer` 一次（同一条消息白下两遍）。
+    let prefetchedImage;
     try {
         const _imgUrls = [];
         for (const _a of (Array.isArray(msg.attachments) ? msg.attachments : [])) {
@@ -266,9 +269,10 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
         const _first = _imgUrls[0];
         if (_first && !lookupImagePath(_first, logger)) {
             const _store = getStickerStore(stickerDirOf(config));
-            let _buf = await fetchImageBuffer(_first);
+            const _buf = await fetchImageBuffer(_first);
             if (_buf && _buf.length > 0) {
                 const _id = createHash('sha1').update(_buf).digest('hex').slice(0, 12);
+                prefetchedImage = { url: _first, buf: _buf, sha1: _id };
                 const _hit = _store.get(_id);
                 if (_hit?.id) {
                     const _p = _store.pathOf(_hit.id);
@@ -650,19 +654,27 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
                     // 不再走 attachment.ts 的 download()(带 SSRF 防护, 在宿主里静默失败) 也不落临时文件; 失败留日志。
                     try {
                         const store = getStickerStore(stickerDirOf(config));
-                        // 收藏中间件已经把图落盘了 → 直接读盘算哈希, 省掉重复下载(2026-09-13)
-                        const localP = lookupImagePath(firstImg, logger);
+                        // ★ 评审 Minor：**先看预检字节**（同一条消息、同一个 URL）—— 比 readFileSync 还快，
+                        //   也省掉一次重复 SHA-1。没有再走"图库本地路径 → 下载"。
                         let buf;
-                        if (localP) {
-                            try {
-                                buf = readFileSync(localP);
-                            }
-                            catch {
-                                buf = undefined;
+                        if (prefetchedImage && prefetchedImage.url === firstImg) {
+                            buf = prefetchedImage.buf;
+                        }
+                        if (!buf || buf.length === 0) {
+                            // 收藏中间件已经把图落盘了 → 直接读盘算哈希, 省掉重复下载(2026-09-13)
+                            const localP = lookupImagePath(firstImg, logger);
+                            if (localP) {
+                                try {
+                                    buf = readFileSync(localP);
+                                }
+                                catch {
+                                    buf = undefined;
+                                }
                             }
                         }
-                        if (!buf || buf.length === 0)
+                        if (!buf || buf.length === 0) {
                             buf = await fetchImageBuffer(firstImg);
+                        }
                         if (buf && buf.length > 0) {
                             const id = createHash('sha1').update(buf).digest('hex').slice(0, 12);
                             let hit = store.get(id);
@@ -897,19 +909,47 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
                             + ' score=' + (sc ? sc.score.toFixed(3) : '无分') + ' eff=' + String(effScore) + ' mediaPass=' + String(mediaPass));
                     }
                     catch { /* ignore */ }
+                    // ★ Batch 3.6：先算一次 query 向量，相关度与情绪共用 ——
+                    //   原来两个函数各自 `embedQuery`，同一条消息跑两遍 ONNX，冷启动还会一起撞模型初始化。
+                    //   ⚠️ 带上 mode 一起透传（M6/M7：绝不让 model 与 lexical 向量混点积）；
+                    //   预计算失败就传 undefined，两个函数各自兜底算，不影响功能。
+                    let precomputed;
+                    try {
+                        // ★ 评审 Minor：先 trim 判空 —— 纯图片/空文本消息不该白跑一次空串推理
+                        //   （冷启动时还会顺手把 ONNX 拉起来）。
+                        const qText = String(scText || plain).trim();
+                        if (qText) {
+                            const embedder = createLocalEmbedder({
+                                modelDir: typeof lmCfg?.modelDir === 'string' ? lmCfg.modelDir : undefined,
+                                logger,
+                            });
+                            if (embedder.available()) {
+                                const qv = await embedder.embedQuery(qText);
+                                const qMode = embedder.currentMode();
+                                if (qv && qv.length > 0 && (qMode === 'model' || qMode === 'lexical'))
+                                    precomputed = { qv, mode: qMode };
+                            }
+                        }
+                    }
+                    catch { /* 预计算失败 → 各自算 */ }
                     // ① 相关度(观察期, **只记录不参与判定**): 当前消息 ↔ 她上一条发言 / 群里最近 5 条(2026-09-13 主人定)
-                    const rel = await computeRelevance({
-                        gid: scope === 'group' ? (msg.groupOpenid ?? '') : 'c2c',
-                        currentText: scText || plain,
-                        history: mwState.history,
-                        modelDir: typeof lmCfg?.modelDir === 'string' ? lmCfg.modelDir : undefined,
-                        logger,
-                    }).catch(() => undefined);
-                    // ③ 情绪粗分类(观察期**只记录**): 暖/冷/中性（2026-09-14 由"夸/骂"改名）—— 同一个本地模型 + 主人给的 60 条例句库
-                    const emo = await classifyEmo(scText || plain, {
-                        modelDir: typeof lmCfg?.modelDir === 'string' ? lmCfg.modelDir : undefined,
-                        logger,
-                    }).catch(() => undefined);
+                    // ③ 情绪粗分类(观察期**只记录**): 暖/冷/中性（2026-09-14 由"夸/骂"改名）
+                    // ★ Batch 3.6：两者**并行**跑（已共用 qv，这里再让后续流程重叠）
+                    const [rel, emo] = await Promise.all([
+                        computeRelevance({
+                            gid: scope === 'group' ? (msg.groupOpenid ?? '') : 'c2c',
+                            currentText: scText || plain,
+                            history: mwState.history,
+                            modelDir: typeof lmCfg?.modelDir === 'string' ? lmCfg.modelDir : undefined,
+                            logger,
+                            precomputed,
+                        }).catch(() => undefined),
+                        classifyEmo(scText || plain, {
+                            modelDir: typeof lmCfg?.modelDir === 'string' ? lmCfg.modelDir : undefined,
+                            logger,
+                            precomputed,
+                        }).catch(() => undefined),
+                    ]);
                     // ② 好感度台账(观察期, **只统计不生效**): 互动 / 被点名 / 接话(相关度≥0.6)
                     try {
                         // ⚠️ 2026-09-13 修(借主人截图发现): 键原来只到"会话"(scope:peerId), 于是**整群消息累加到一条**、

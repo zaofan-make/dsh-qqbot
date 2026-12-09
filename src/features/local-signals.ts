@@ -14,12 +14,12 @@
  *
  * 全部本机嵌入, **零 token、不上传**。
  */
-import { readFileSync, writeFileSync, mkdirSync, statSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { createLocalEmbedder } from './local-embed.js';
 import { lastBotReplyOf } from './bot-reply-memo.js';
 import { EMO_LABELS, EMO_SAMPLES, type EmoLabel } from './emo-samples.js';
 import { TENDENCY_LABELS, TENDENCY_SAMPLES, type TendencyLabel } from './tendency-samples.js';
+import { DebouncedJsonStore, type PendingDays } from '../shared/debounced-json.js';
 import type { Logger } from '../types.js';
 
 // ─────────────────────────── ① 相关度 ───────────────────────────
@@ -55,19 +55,49 @@ const round3 = (v: number): number => Math.round(v * 1000) / 1000;
  * 算相关度。模型不可用/文本为空 → undefined（调用方照常记录其它字段）。
  * @param history 群历史缓冲（`mwState.history`），只取最后 5 条有效文本
  */
+/**
+ * 预计算的 query 向量（Batch 3.6）。
+ *
+ * `computeRelevance` 与 `classifyEmo` 都要对**同一条当前消息**做 `embedQuery`。
+ * 各自算一次 = 两遍 ONNX 推理，冷启动时还会一起撞模型初始化。
+ * 调用方先算一次，带 `mode` 一起传进来复用。
+ *
+ * ⚠️ **M6/M7 红线**：`qv` 与例句/回复向量必须同一嵌入模式（model / lexical）；
+ * 内部会校验 `embedder.currentMode() === mode`，不一致直接放弃本次计算 ——
+ * 绝不能拿 lexical 的 512 维向量和 model 的向量做点积。
+ */
+export interface PrecomputedQuery {
+  qv: number[];
+  mode: string;
+}
+
 export async function computeRelevance(opts: {
   gid: string;
   currentText: string;
   history: Array<{ messageId?: string; content?: string }> | undefined;
   modelDir?: string;
   logger?: Logger;
+  /** Batch 3.6：与 `classifyEmo` 共用一次 embedQuery（不传则自己算） */
+  precomputed?: PrecomputedQuery;
 }): Promise<RelResult | undefined> {
   const cur = String(opts.currentText || '').trim();
   if (!cur || !opts.gid) return undefined;
   try {
     const embedder = createLocalEmbedder({ modelDir: opts.modelDir, logger: opts.logger });
     if (!embedder.available()) return undefined;
-    const qv = await embedder.embedQuery(cur);
+    let qv: number[] | undefined;
+    let mode: string;
+    if (opts.precomputed && Array.isArray(opts.precomputed.qv) && opts.precomputed.qv.length > 0) {
+      mode = String(opts.precomputed.mode || '');
+      if (mode !== 'model' && mode !== 'lexical') return undefined;
+      if (embedder.currentMode() !== mode) return undefined;   // ★ M6/M7
+      qv = opts.precomputed.qv;
+    } else {
+      qv = await embedder.embedQuery(cur);
+      if (!qv || qv.length === 0) return undefined;
+      mode = embedder.currentMode();
+      if (mode === 'pending') return undefined;
+    }
     if (!qv || qv.length === 0) return undefined;
 
     const out: RelResult = {};
@@ -77,25 +107,23 @@ export async function computeRelevance(opts: {
     const last = lastBotReplyOf(opts.gid);
     if (last?.text) {
       // ★ Batch 2.8① / M7：缓存键带上嵌入模式，并在 await 前后校验模式一致，防并发 reset 跨模式投毒
-      const mode = embedder.currentMode();
-      if (mode !== 'pending') {
-        const key = `${mode}|${opts.gid}|botlast|${last.text.slice(0, 40)}`;
-        let v = embCache.get(key);
-        if (!v) {
-          const vs = await embedder.embedPassages([last.text]);
-          if (embedder.currentMode() === mode) {
-            v = vs?.[0];
-            if (v) {
-              embCache.set(key, v);
-              if (embCache.size > EMB_CACHE_MAX) {
-                const first = embCache.keys().next().value;
-                if (first) embCache.delete(first);
-              }
+      //   ★ Batch 3.6：`mode` 已在上方统一确定（可能来自外部预计算），不再重复读。
+      const key = `${mode}|${opts.gid}|botlast|${last.text.slice(0, 40)}`;
+      let v = embCache.get(key);
+      if (!v) {
+        const vs = await embedder.embedPassages([last.text]);
+        if (embedder.currentMode() === mode) {
+          v = vs?.[0];
+          if (v) {
+            embCache.set(key, v);
+            if (embCache.size > EMB_CACHE_MAX) {
+              const first = embCache.keys().next().value;
+              if (first) embCache.delete(first);
             }
           }
         }
-        if (v && embedder.currentMode() === mode) out.relReply = round3(cosine(qv, v));
       }
+      if (v && embedder.currentMode() === mode) out.relReply = round3(cosine(qv, v));
     }
 
     // ② ~~群里最近 5 条~~ —— **2026-11-29 砍掉**。
@@ -141,45 +169,137 @@ interface AffinityFile {
   map: Record<string, AffinityEntry>;
 }
 
-const affCache = new Map<string, { file: AffinityFile; mtime: number }>();
+/**
+ * 熟识度台账最多保留多少人（按 lastAt 取最近的）。
+ * 长期挂机的群，`affinity.json` 会随人数线性涨；封顶后文件永远几十 KB 级。
+ */
+export const AFFINITY_MAX = 2000;
 
 function affPath(dataRoot: string): string {
   return join(dataRoot, '.qqbot', 'affinity.json');
 }
 
-function loadAff(dataRoot: string): AffinityFile {
-  // ⚠️ 2026-09-14：缓存要认 mtime —— 文件被外部改了（手工调数据/换工具改）就重读，
-  //   否则运行中的进程一直用旧值（上午踩过：清了旧键，旧键又被缓存写回"复活"）。
-  let mtime = 0;
-  try { mtime = statSync(affPath(dataRoot)).mtimeMs; } catch { mtime = 0; }
-  const hit = affCache.get(dataRoot);
-  if (hit && mtime !== 0 && hit.mtime === mtime) return hit.file;
-  let data: AffinityFile = { map: {} };
-  try {
-    const raw = JSON.parse(readFileSync(affPath(dataRoot), 'utf8')) as AffinityFile;
-    if (raw && typeof raw === 'object' && raw.map && typeof raw.map === 'object') {
-      // 2026-09-14 迁移：**只认"按人"键（person:）**。
-      //   旧版曾按「群」记（一整个群算成一个人，名字取最后一个发言人）→ 面板上同一个人会显示好几次
-      //   （实测同一个人出现 3 次：person: + 两代 group: 键并存）。
-      //   在这里丢弃旧格式键：读进来就干净；下一次 saveAff 会把文件一并写干净 —— 不用手工清文件
-      //   （手工清没用：进程内存里的缓存会随后把旧键写回去）。
-      const map: Record<string, AffinityEntry> = {};
-      for (const [k, v] of Object.entries(raw.map)) {
-        if (k.startsWith('person:')) map[k] = v as AffinityEntry;
-      }
-      data = { map };
-    }
-  } catch { /* 首次/损坏 → 空台账 */ }
-  affCache.set(dataRoot, { file: data, mtime });
-  return data;
+/** 两条台账是否完全一致（用于判断"这条自上次落盘后动过没有"） */
+function affinityEntryEqual(a: AffinityEntry | undefined, b: AffinityEntry | undefined): boolean {
+  if (!a || !b) return a === b;
+  return a.msgs === b.msgs
+    && a.mentions === b.mentions
+    && a.replies === b.replies
+    && (a.reviews ?? 0) === (b.reviews ?? 0)
+    && (a.strength ?? 0) === (b.strength ?? 0)
+    && a.lastAt === b.lastAt
+    && (a.name ?? '') === (b.name ?? '')
+    && (a.lastReviewDay ?? '') === (b.lastReviewDay ?? '');
 }
 
-function saveAff(dataRoot: string, data: AffinityFile): void {
-  try {
-    const p = affPath(dataRoot);
-    mkdirSync(dirname(p), { recursive: true });
-    writeFileSync(p, JSON.stringify(data, null, 1), 'utf8');
-  } catch { /* 记不上不影响主链 */ }
+/**
+ * 外改冲突合并（Batch 3.1）：**磁盘为底，回放内存增量**。
+ *
+ * 为什么不能「整份内存覆盖」：会冲掉别人手工调的数据。
+ * 为什么不能「整份累加」：内存里本来就含已落盘的部分，会双计。
+ * ⇒ 用 `base`（上次落盘快照）算增量。
+ *
+ * `reviews` 特殊：它是**按本地自然日去重**的，重放时不能直接加。
+ *   `days` 是**按人**分桶的待回放日期（评审 Minor）—— 只扣「这个人自己」与磁盘重叠的那一天，
+ *   扣完就从集合里删掉（防同一批日期在后续合并里被二次抵扣）。
+ */
+function mergeAffinity(
+  disk: AffinityFile,
+  mem: AffinityFile,
+  base: AffinityFile,
+  days: PendingDays,
+): AffinityFile {
+  const map: Record<string, AffinityEntry> = { ...disk.map };
+  for (const [k, m] of Object.entries(mem.map)) {
+    const d = map[k];
+    const b = base.map[k];
+    // ★★ 评审 Major：先把「内存里这条自上次落盘后**没动过**」一刀切在前面 ——
+    //   这类条目一律**以磁盘为准**（外部删掉的不复活、改过 name / 调低 strength、lastAt 的不被冲回旧值）。
+    if (b && affinityEntryEqual(m, b)) continue;
+    if (!d) {
+      // 内存里动过、磁盘上没有 → 是外部删了它，但之后确实又有新互动 ⇒ 重新写回
+      map[k] = m;
+      continue;
+    }
+    const out: AffinityEntry = { ...d };
+    out.msgs = d.msgs + Math.max(0, m.msgs - (b?.msgs ?? 0));
+    out.mentions = d.mentions + Math.max(0, m.mentions - (b?.mentions ?? 0));
+    out.replies = d.replies + Math.max(0, m.replies - (b?.replies ?? 0));
+    let extra = Math.max(0, (m.reviews ?? 0) - (b?.reviews ?? 0));
+    const myDays = days.get(k);
+    const diskDay = String(d.lastReviewDay ?? '');
+    if (extra > 0 && myDays && diskDay && myDays.has(diskDay)) {
+      extra -= 1;
+      // ★ 抵扣过就删：否则同一批日期在后续合并里会被二次抵扣
+      myDays.delete(diskDay);
+    }
+    out.reviews = (d.reviews ?? 0) + Math.max(0, extra);
+    out.lastAt = Math.max(d.lastAt ?? 0, m.lastAt ?? 0);
+    out.firstAt = (d.firstAt && m.firstAt) ? Math.min(d.firstAt, m.firstAt) : (d.firstAt || m.firstAt);
+    // ★ 评审 Minor：只有"这个人自己的昵称确实改过"才覆盖磁盘；
+    //   否则**直接用磁盘的**（外部删掉昵称时也要尊重删除，不能 `d.name ?? m.name` 又扳回来）
+    out.name = (m.name !== undefined && m.name !== b?.name) ? m.name : d.name;
+    out.strength = Math.max(d.strength ?? 0, m.strength ?? 0);
+    out.lastReview = Math.max(d.lastReview ?? 0, m.lastReview ?? 0);
+    if (String(m.lastReviewDay ?? '') > String(d.lastReviewDay ?? '')) out.lastReviewDay = m.lastReviewDay;
+    map[k] = out;
+  }
+  return { map };
+}
+
+/**
+ * 熟识度台账存储：防抖 1.2s + 原子写 + 写完回写 mtime。
+ *
+ * ⚠️ 2026-12-09 Batch 3.1：原来是「每条消息 statSync + 整文件 writeFileSync」，
+ *   而且写完**不回写 mtime** ⇒ 下次 load 必然判定"外改过"→ 整文件重读（100% cache miss）。
+ *   Windows 实时防护下这是最明显的入站卡顿来源。
+ */
+const affStore = new DebouncedJsonStore<AffinityFile>({
+  fileOf: affPath,
+  empty: () => ({ map: {} }),
+  parse: (raw) => {
+    const r = raw as AffinityFile | null;
+    if (!r || typeof r !== 'object' || !r.map || typeof r.map !== 'object') return null;
+    // 2026-09-14 迁移：**只认"按人"键（person:）**。
+    //   旧版曾按「群」记（一整个群算成一个人，名字取最后一个发言人）→ 面板上同一个人会显示好几次
+    //   （实测同一个人出现 3 次：person: + 两代 group: 键并存）。
+    //   在这里丢弃旧格式键：读进来就干净；下一次落盘会把文件一并写干净 —— 不用手工清文件
+    //   （手工清没用：进程内存里的缓存会随后把旧键写回去）。
+    const map: Record<string, AffinityEntry> = {};
+    for (const [k, v] of Object.entries(r.map)) {
+      if (k.startsWith('person:')) map[k] = v as AffinityEntry;
+    }
+    return { map };
+  },
+  merge: mergeAffinity,
+  prune: (data) => {
+    const keys = Object.keys(data.map);
+    if (keys.length <= AFFINITY_MAX) return data;
+    keys.sort((a, b) => (data.map[b]?.lastAt ?? 0) - (data.map[a]?.lastAt ?? 0));
+    const keep: Record<string, AffinityEntry> = {};
+    for (const k of keys.slice(0, AFFINITY_MAX)) {
+      const e = data.map[k];
+      if (e) keep[k] = e;
+    }
+    return { map: keep };
+  },
+  debounceMs: 1200,
+});
+
+function loadAff(dataRoot: string): AffinityFile {
+  return affStore.load(dataRoot);
+}
+
+function saveAff(dataRoot: string, data: AffinityFile, touched?: { key: string; day: string }): void {
+  affStore.save(dataRoot, data, touched);
+}
+
+/**
+ * 立刻同步落盘（Batch 3.1）。
+ * 用在：插件 dispose、进程退出兜底、以及**单测断言前**（防抖窗口内文件还没写）。
+ */
+export function flushAffinity(dataRoot?: string): void {
+  affStore.flush(dataRoot);
 }
 
 /** 记一次互动（每条群消息调一次; 只统计, 不生效） */
@@ -203,15 +323,19 @@ export function touchAffinity(
     //   于是"今天来过没有"会在早上 8 点整莫名翻页（同一天被切成两段 → reviews 虚高/漏算）。
     //   改成**本地日期**（YYYY-MM-DD）。
     const day = localDayKey(now);
+    let reviewedToday = false;
     if ((cur.lastReviewDay ?? '') !== day) {
       cur.reviews = (cur.reviews ?? 0) + 1;
       cur.lastReviewDay = day;
+      reviewedToday = true;
     }
     cur.strength = 1; // 刚有互动 → 强度回满
     if (opts.name) cur.name = String(opts.name).slice(0, 40);
     cur.lastAt = now;
     data.map[key] = cur;
-    saveAff(dataRoot, data);
+    // ★ 只有**真正让 reviews +1** 时才记待回放日期（评审 Minor）：
+    //   同一天刷屏不该往集合里塞日期，否则合并时可能误扣。
+    saveAff(dataRoot, data, reviewedToday ? { key, day } : undefined);
   } catch { /* ignore */ }
 }
 
@@ -382,16 +506,28 @@ async function centroidScores(
   groups: ReadonlyArray<{ label: string; samples: readonly string[] }>,
   cache: Map<string, { vecs: number[][] }>,
   cachePrefix: string,
-  opts: { modelDir?: string; logger?: Logger },
+  opts: { modelDir?: string; logger?: Logger; precomputed?: PrecomputedQuery },
 ): Promise<Record<string, number> | undefined> {
   try {
     const embedder = createLocalEmbedder({ modelDir: opts.modelDir, logger: opts.logger });
     if (!embedder.available()) return undefined;
-    const qv = await embedder.embedQuery(text);
+    let qv: number[] | undefined;
+    let mode: string;
+    if (opts.precomputed && Array.isArray(opts.precomputed.qv) && opts.precomputed.qv.length > 0) {
+      // ★ Batch 3.6：外部预计算的 query 向量（与 computeRelevance 共用），省一次 ONNX 推理。
+      //   M6/M7：必须与当前模式一致，绝不混点积。
+      mode = String(opts.precomputed.mode || '');
+      if (mode !== 'model' && mode !== 'lexical') return undefined;
+      if (embedder.currentMode() !== mode) return undefined;
+      qv = opts.precomputed.qv;
+    } else {
+      qv = await embedder.embedQuery(text);
+      if (!qv || qv.length === 0) return undefined;
+      // ★ M6 / M7：例句库缓存键纳入嵌入模式，并在 await 后二次核验，杜绝 model 与 lexical 512 维向量混点积
+      mode = embedder.currentMode();
+      if (mode === 'pending') return undefined;
+    }
     if (!qv || qv.length === 0) return undefined;
-    // ★ M6 / M7：例句库缓存键纳入嵌入模式，并在 await 后二次核验，杜绝 model 与 lexical 512 维向量混点积
-    const mode = embedder.currentMode();
-    if (mode === 'pending') return undefined;
     const scores: Record<string, number> = {};
     for (const { label, samples } of groups) {
       const key = `${mode}|${cachePrefix}:${label}`;
@@ -437,7 +573,7 @@ function rankOf(scores: Record<string, number>): { label: string; best: number; 
 
 export async function classifyEmo(
   text: string,
-  opts: { modelDir?: string; logger?: Logger } = {},
+  opts: { modelDir?: string; logger?: Logger; precomputed?: PrecomputedQuery } = {},
 ): Promise<EmoResult | undefined> {
   const s = String(text || '').trim();
   if (!s) return undefined;

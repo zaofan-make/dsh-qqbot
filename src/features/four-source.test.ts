@@ -13,9 +13,22 @@ import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { noteTurnSignals, extractInnerText, applyTurnAttitude } from './four-source.js';
+import { flushAffinity } from './local-signals.js';
+import { flushAttitude } from './attitude.js';
+import { flushIntimacy } from './intimacy-ledger.js';
 
 function freshRoot(): string {
   return mkdtempSync(join(tmpdir(), 'four-source-'));
+}
+
+/**
+ * Batch 3.1 起态度/熟识度台账改为**防抖落盘**（1.2s）。
+ * 单测要"写完立刻 readFileSync"，必须先同步刷一次。
+ */
+function flushAll(root: string): void {
+  flushAttitude(root);
+  flushAffinity(root);
+  flushIntimacy(root);
 }
 
 describe('noteTurnSignals — 空回合不留痕', () => {
@@ -124,6 +137,7 @@ describe('倾向关键词兜底：接梗 = 亲近（2026-09-14 主人定）', ()
         reply: '对，祭品就是给魔神的，人家吃掉天经地义～',
       },
     );
+    flushAll(root);
     const e = JSON.parse(readFileSync(join(root, '.qqbot', 'attitude.json'), 'utf8')).map['person:u9'];
     expect(e).toBeDefined();
     // 起因：这段整段 266 字里八成在讲"配不配图"的流程，kNN 按篇幅判成『任务』(0.534)；
@@ -164,6 +178,7 @@ describe('好感度按回合结算（2026-09-14 修：不再一步一次）', ()
       { scope: 'group', peerId: 'p30', attitudeKey: 'person:u1', attitudeName: '小明' },
       { think: '他叫我大肥鱼，这是戳我的雷区。我要傲娇地回应，纠正这个称呼。', reply: '哼，人家才不是大肥鱼呢，人家是有名字的！' },
     );
+    flushAll(root);
     const file = JSON.parse(readFileSync(join(root, '.qqbot', 'attitude.json'), 'utf8'));
     const e = file.map['person:u1'];
     expect(e).toBeDefined();

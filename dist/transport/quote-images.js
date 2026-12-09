@@ -13,7 +13,8 @@
  *   已缓存过的直接跳过；任何失败都静默（引用块照旧回退 URL，不影响主链）。
  */
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from 'node:fs';
+import { rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { lookupImagePath, rememberImagePath } from '../features/image-path-cache.js';
 /** 一次最多预取几张（防有人引用一堆图拖慢入站） */
@@ -54,15 +55,48 @@ function extOf(a) {
     const m = name.match(/\.(jpe?g|png|gif|webp|bmp)$/i);
     return m && m[1] ? '.' + m[1].toLowerCase() : '.jpg';
 }
+/** 按最终路径共享的「在途写入」—— 同进程并发 peer 引用同内容时只落一次盘 */
+const inflightWrites = new Map();
+/** 写唯一临时文件再原子发布（同路径并发时共享同一个 Promise） */
+async function publishFile(file, buf) {
+    const existing = inflightWrites.get(file);
+    if (existing) {
+        await existing;
+        return;
+    }
+    const task = (async () => {
+        const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+        try {
+            await writeFile(tmp, buf);
+            await rename(tmp, file);
+        }
+        finally {
+            try {
+                await unlink(tmp);
+            }
+            catch { /* rename 成功后已不存在 */ }
+        }
+    })();
+    inflightWrites.set(file, task);
+    try {
+        await task;
+    }
+    finally {
+        inflightWrites.delete(file);
+    }
+}
 /**
  * 把被引用的图片预取到本地（幂等；已缓存/非图片/非 http 的直接跳过）。
+ *
+ * ★ Batch 3.3：**并发下载**（原来 `for + await` 串行，引用 3 张图要 3 个 RTT 串起来）。
+ * ★ 评审 Minor：**按缺口分批补位** —— 原来 `slice(0, MAX_IMAGES)` 取前 3 个候选，
+ *   一旦某个 404，它仍占掉一个名额，后面可用的图不会被尝试（和"最多成功 N 张"的语义不符）。
  * @returns 成功预取的张数
  */
 export async function prefetchQuoteImages(quote, dataRoot, logger) {
     const atts = Array.isArray(quote?.attachments) ? quote.attachments : [];
     if (!atts.length || !dataRoot)
         return 0;
-    let done = 0;
     // ★★ 2026-11-14（CodeRabbit）：**先清理，再检查/写入** ——
     //   原来清理在写入之后：同内容文件刚好超过 KEEP_DAYS 且 URL 缓存已过期时，
     //   会「判已存在 → 跳过写入 → 立刻被清理删掉 → 仍然 remember 这个已删路径」。
@@ -71,43 +105,63 @@ export async function prefetchQuoteImages(quote, dataRoot, logger) {
         pruneOldReferenced(join(dataRoot, '.qqbot', 'referenced'));
     }
     catch { /* 清理失败不影响预取 */ }
-    for (const a of atts) {
-        if (done >= MAX_IMAGES)
-            break;
+    // 先剔掉「不用下」的（非 http / 非图 / 已缓存）
+    const candidates = atts.filter((a) => {
         const url = String(a?.url ?? '').trim();
-        if (!/^https?:\/\//i.test(url))
-            continue; // 已经是本机路径 / 非 http → 无需预取
-        if (!isImageAtt(a))
-            continue;
-        if (lookupImagePath(url))
-            continue; // 缓存已有 → 同步侧本来就能命中
-        try {
-            const res = await fetch(url, { signal: AbortSignal.timeout(TIMEOUT_MS) });
-            if (!res.ok) {
-                logger?.debug?.(`[引用图片预取] HTTP ${res.status}: ${url.slice(0, 80)}`);
-                continue;
-            }
-            const buf = Buffer.from(await res.arrayBuffer());
-            if (buf.length === 0 || buf.length > 12 * 1024 * 1024) {
-                logger?.debug?.(`[引用图片预取] 体积异常(${buf.length}B), 跳过`);
-                continue;
-            }
-            const dir = join(dataRoot, '.qqbot', 'referenced');
-            mkdirSync(dir, { recursive: true });
-            const sha1 = createHash('sha1').update(buf).digest('hex').slice(0, 12);
-            const file = join(dir, sha1 + extOf(a));
-            // ★ 内容寻址：同内容只写一次（原来每次都 writeFileSync 覆盖同名文件，白写）
-            if (!existsSync(file))
-                writeFileSync(file, buf);
-            rememberImagePath(url, file);
-            done++;
-            logger?.debug?.(`[引用图片预取] 已落盘 ${file} (${buf.length}B)`);
-        }
-        catch (e) {
-            logger?.debug?.(`[引用图片预取] 失败(忽略): ${e instanceof Error ? e.message : String(e)}`);
-        }
+        return /^https?:\/\//i.test(url) && isImageAtt(a) && !lookupImagePath(url);
+    });
+    // 分批补位：每轮只并发「还差几张」，失败的不占名额，直到凑满 MAX_IMAGES 或候选耗尽
+    let cursor = 0;
+    let succ = 0;
+    while (succ < MAX_IMAGES && cursor < candidates.length) {
+        const need = MAX_IMAGES - succ;
+        const batch = candidates.slice(cursor, cursor + need);
+        cursor += batch.length;
+        if (batch.length === 0)
+            break;
+        const results = await Promise.allSettled(batch.map((a) => prefetchOne(a, dataRoot, logger)));
+        succ += results.filter((r) => r.status === 'fulfilled' && r.value === true).length;
     }
-    return done;
+    return succ;
+}
+/** 预取单张（失败返回 false，不抛） */
+async function prefetchOne(a, dataRoot, logger) {
+    const url = String(a?.url ?? '').trim();
+    if (!/^https?:\/\//i.test(url))
+        return false; // 已经是本机路径 / 非 http → 无需预取
+    if (!isImageAtt(a))
+        return false;
+    if (lookupImagePath(url))
+        return false; // 缓存已有 → 同步侧本来就能命中
+    try {
+        const res = await fetch(url, { signal: AbortSignal.timeout(TIMEOUT_MS) });
+        if (!res.ok) {
+            logger?.debug?.(`[引用图片预取] HTTP ${res.status}: ${url.slice(0, 80)}`);
+            return false;
+        }
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (buf.length === 0 || buf.length > 12 * 1024 * 1024) {
+            logger?.debug?.(`[引用图片预取] 体积异常(${buf.length}B), 跳过`);
+            return false;
+        }
+        const dir = join(dataRoot, '.qqbot', 'referenced');
+        mkdirSync(dir, { recursive: true });
+        const sha1 = createHash('sha1').update(buf).digest('hex').slice(0, 12);
+        const file = join(dir, sha1 + extOf(a));
+        // ★ 内容寻址：同内容只写一次。
+        //   ★★ 评审 Minor：**不能把"文件存在"当"写完成"** —— 另一个 peer 的异步写可能已创建文件
+        //   但还没写完（大小 0），此时直接 remember 会把半截路径交给引用文本。
+        //   `publishFile` 用「唯一 tmp + rename 原子发布」+ 同路径共享在途 Promise。
+        if (!existsSync(file))
+            await publishFile(file, buf);
+        rememberImagePath(url, file);
+        logger?.debug?.(`[引用图片预取] 已落盘 ${file} (${buf.length}B)`);
+        return true;
+    }
+    catch (e) {
+        logger?.debug?.(`[引用图片预取] 失败(忽略): ${e instanceof Error ? e.message : String(e)}`);
+        return false;
+    }
 }
 /** 回收预取目录里的旧图片（超过 {@link KEEP_DAYS} 天；24 小时内最多扫一次） */
 function pruneOldReferenced(dir) {

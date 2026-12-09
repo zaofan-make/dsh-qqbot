@@ -19,11 +19,20 @@ export declare function msgIndexFile(dataRoot: string, scope: string, targetId: 
 /**
  * 登记一条入站消息, 返回短消息号(空 msgId → 返回 '')。
  * 同一 msg_id 重复登记 → 复用原短号(防重试/多中间件重复触发)。
+ *
+ * 落盘策略（Batch 3.2）：
+ *   · 正常只 `appendFileSync` 一行极小的 WAL（不新建临时文件、不整表重序列化）
+ *   · 满 `MSG_INDEX_MAX + 500` 才原子压缩一次
+ *   · append 失败不阻塞消息流：短号照常返回，靠后续压缩落 refs.json 兜底
  */
 export declare function registerMsgIndex(dataRoot: string, scope: string, targetId: string, msgId: string, meta?: {
     senderId?: string;
     senderName?: string;
 }): string;
+/** 立刻压缩落盘（测试/诊断用；正常靠阈值自动触发） */
+export declare function flushMsgIndex(dataRoot: string, scope: string, targetId: string): void;
+/** 丢弃内存态（测试隔离用；不写盘） */
+export declare function resetMsgIndexCache(): void;
 /** 按短消息号查完整 msg_id(大小写不敏感); 查不到返回 undefined */
 export declare function resolveMsgIndex(dataRoot: string, scope: string, targetId: string, index: string): string | undefined;
 //# sourceMappingURL=msg-index.d.ts.map

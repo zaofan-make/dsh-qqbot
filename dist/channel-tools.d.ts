@@ -2,6 +2,8 @@ import type { ImQQBotConfig, ToolScope, DockTabCap } from './config.js';
 import type { Context } from '@deepseek-ai/cordis';
 import type { SessionManager } from './session/session-manager.js';
 import type { QQBotSender } from './transport/outbound-buffer.js';
+import { builtinMountGen, bumpBuiltinMountGen } from './shared/mount-gen.js';
+export { builtinMountGen, bumpBuiltinMountGen };
 /** qqChannel service 形状：由 dsh-qqbot 在 QQ 会话 ctx 上 provide */
 export interface QQChannel {
     manager: SessionManager;

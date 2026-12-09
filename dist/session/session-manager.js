@@ -39,7 +39,8 @@ import { SettingsReader } from '../model/settings-reader.js';
 import { ModelResolver } from '../model/model-resolver.js';
 import { IdleEvictor } from './idle-evictor.js';
 import { markTurnAborted } from '../gateway/debounce.js';
-import { apply as mountChannelTools, readContextPending, writeContextPending, clearContextPending, readReadySummary, checkReadySummarySlot, dropReadySummary, promoteContextSummary, hasUnpromotedSummary, markSummaryNeedPromote, readSummaryNeedPromote, clearSummaryNeedPromote, clearSessionCompactArtifacts, normalizeKeep, syncChannelScopedTools, ensureExtToolsGlobal, applyExtToolVisibility, instanceTagOfManager, setCtxEnv } from '../channel-tools.js';
+import { apply as mountChannelTools, readContextPending, writeContextPending, clearContextPending, readReadySummary, checkReadySummarySlot, dropReadySummary, promoteContextSummary, hasUnpromotedSummary, markSummaryNeedPromote, readSummaryNeedPromote, clearSummaryNeedPromote, clearSessionCompactArtifacts, normalizeKeep, syncChannelScopedTools, ensureExtToolsGlobal, applyExtToolVisibility, instanceTagOfManager, setCtxEnv, bumpBuiltinMountGen } from '../channel-tools.js';
+import { clearExtensionToolsCache } from '../features/extension-store.js';
 /**
  * ★★ 2026-12-08：将已提升的上下文摘要注入本回合 `decision.messages`。
  *   文件先不删：pre-step 注完还有 await，用户若点「停止生成」宿主会丢弃本批消息；
@@ -126,6 +127,7 @@ import { appendFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { archiveSessionDurably, attachSessionToWorkspaceWithRetry, unarchiveSession } from './workspace-attach.js';
+import { diagEnabled } from '../shared/diag.js';
 /** 通道工具注册诊断: 默认关闭; 设环境变量 QQBOT_DIAG_FILE 启用 */
 const SM_DIAG_FILE = process.env.QQBOT_DIAG_FILE || '';
 function diagSm(line) {
@@ -1544,6 +1546,17 @@ export class SessionManager {
     }
     /** 对所有活会话的 agentCtx 执行一次工具热刷新。返回给人看的摘要文本。 */
     async reloadAllChannelTools() {
+        // ★ Batch 3.4：先递增挂载代次 —— 让每个 agentCtx 的内置工具签名缓存失效，
+        //   否则下面 hotReload 走到 mountChannelTools 时会被「签名未变」直接跳过。
+        try {
+            bumpBuiltinMountGen();
+        }
+        catch { /* 代次拿不到也不阻断热刷 */ }
+        // 扩展工具的 3~5s TTL 也一起清：否则热刷后头几秒还在用旧扫描结果。
+        try {
+            clearExtensionToolsCache();
+        }
+        catch { /* ignore */ }
         const seen = new Set();
         const targets = [];
         for (const rec of this.sessions.values()) {
@@ -1679,7 +1692,10 @@ export class SessionManager {
     readLiveGroupPromptForNs(ns) {
         try {
             const reader = (this.liveSettingsReader ??= new SettingsReader());
-            const gp = reader.readGroupPrompt(ns, true);
+            // ★ 评审 Minor：这里原来传 `true` 强制绕过缓存 —— 每步 pre-step 都在整文件读盘 + 解析 YAML。
+            //   `loadSettings(false)` 现在自带 `mtimeMs:size` 指纹兜底（Web 改完立刻生效），
+            //   传 false 就能白赚缓存收益，语义不变。
+            const gp = reader.readGroupPrompt(ns, false);
             if (gp)
                 return gp;
         }
@@ -1963,14 +1979,18 @@ export class SessionManager {
                         skForTool = sk0; // 存到外层，供"上下文工具挂/卸"那块兜底用
                     }
                     try {
-                        traceContextless('pre-step 登记检查: sid=' + sid0 + ' sk=' + (sk0 || '(反查为空)')
-                            + ' globalMode=' + String(this.config.contextlessMode)
-                            // ★ 2026-12-03：这里原来是 `describeStorePath()`（模块级单例）——
-                            //   多实例同进程时会打印**别人**的数据根，把排查引到错方向（本次 bug 就是这么被误导的）。
-                            //   改成按本实例 config 推，与真正读写用的路径同一口径。
-                            + ' | store文件=' + join(this.resolveDataRootSmart(), '.qqbot', 'contextless.json')
-                            + ' | 该会话读到=' + JSON.stringify(getContextless(sk0))
-                            + ' | 全表=' + JSON.stringify(listContextless()));
+                        // ★ Batch 3.4：这两个 JSON.stringify 是**重型**的（全表 listContextless + 会话设置），
+                        //   而 diag 默认关闭 —— 原来每个 pre-step 都白算两遍。放到 diagEnabled() 守卫里。
+                        if (diagEnabled()) {
+                            traceContextless('pre-step 登记检查: sid=' + sid0 + ' sk=' + (sk0 || '(反查为空)')
+                                + ' globalMode=' + String(this.config.contextlessMode)
+                                // ★ 2026-12-03：这里原来是 `describeStorePath()`（模块级单例）——
+                                //   多实例同进程时会打印**别人**的数据根，把排查引到错方向（本次 bug 就是这么被误导的）。
+                                //   改成按本实例 config 推，与真正读写用的路径同一口径。
+                                + ' | store文件=' + join(this.resolveDataRootSmart(), '.qqbot', 'contextless.json')
+                                + ' | 该会话读到=' + JSON.stringify(getContextless(sk0))
+                                + ' | 全表=' + JSON.stringify(listContextless()));
+                        }
                     }
                     catch (traceErr) {
                         traceContextless('trace 自身异常: ' + (traceErr instanceof Error ? traceErr.message : String(traceErr)));

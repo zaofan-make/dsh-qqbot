@@ -14,8 +14,8 @@
  *   `{ "days": { "2026-09-13": { "group:<gid>|<senderId>": { name, msgs, mentions, replies, imgs } } } }`
  * 保留: 最近 {@link KEEP_DAYS} 天(默认 14), 更早的自动丢 —— 文件永远是几十 KB 级别。
  */
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
+import { DebouncedJsonStore } from '../shared/debounced-json.js';
 
 /** 保留天数(14 天: 够出"本周"和"上周对比") */
 export const KEEP_DAYS = 14;
@@ -32,8 +32,6 @@ interface LedgerFile {
   days: Record<string, Record<string, DayCell>>;
 }
 
-const cache = new Map<string, LedgerFile>();
-
 function pathOf(dataRoot: string): string {
   return join(dataRoot, '.qqbot', 'intimacy-daily.json');
 }
@@ -44,30 +42,85 @@ function todayKey(now = Date.now()): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 
-function load(dataRoot: string): LedgerFile {
-  const hit = cache.get(dataRoot);
-  if (hit) return hit;
-  let data: LedgerFile = { days: {} };
-  try {
-    const raw = JSON.parse(readFileSync(pathOf(dataRoot), 'utf8')) as LedgerFile;
-    if (raw && typeof raw === 'object' && raw.days && typeof raw.days === 'object') data = { days: raw.days };
-  } catch { /* 首次/损坏 → 空台账 */ }
-  cache.set(dataRoot, data);
+function prune(data: LedgerFile): LedgerFile {
+  const keys = Object.keys(data.days).sort();
+  if (keys.length <= KEEP_DAYS) return data;
+  for (const k of keys.slice(0, keys.length - KEEP_DAYS)) delete data.days[k];
   return data;
 }
 
-function prune(data: LedgerFile): void {
-  const keys = Object.keys(data.days).sort();
-  if (keys.length <= KEEP_DAYS) return;
-  for (const k of keys.slice(0, keys.length - KEEP_DAYS)) delete data.days[k];
+/**
+ * 外改合并（Batch 3.1）：这里是**纯累加计数器**（不存在"覆盖语义"），
+ * 所以磁盘做底 + 回放内存增量就够，不需要按 lastAt 取新。
+ */
+function mergeLedger(disk: LedgerFile, mem: LedgerFile, base: LedgerFile): LedgerFile {
+  const days: Record<string, Record<string, DayCell>> = {};
+  for (const [day, bucket] of Object.entries(disk.days)) days[day] = { ...bucket };
+  for (const [day, bucket] of Object.entries(mem.days)) {
+    for (const [key, cell] of Object.entries(bucket)) {
+      const b = base.days[day]?.[key];
+      // ★★ 评审 Major：内存里这条自上次落盘后**没动过** ⇒ 一律以磁盘为准。
+      //   外部删掉的日期/成员不复活、外部改过的昵称不被冲回旧值。
+      const unchanged = !!b
+        && cell.msgs === b.msgs
+        && cell.mentions === b.mentions
+        && cell.replies === b.replies
+        && cell.imgs === b.imgs
+        && (cell.name ?? '') === (b.name ?? '');
+      if (unchanged) continue;
+      // 只有真要写时才建日期桶（避免给"全被跳过"的日期留下空对象）
+      const out = (days[day] ??= {});
+      const d = out[key];
+      if (!d) {
+        out[key] = { ...cell };
+        continue;
+      }
+      const add = (k: 'msgs' | 'mentions' | 'replies' | 'imgs'): number =>
+        Math.max(0, (cell[k] ?? 0) - (b?.[k] ?? 0));
+      out[key] = {
+        // ★ 评审 Minor：同 mergeAffinity —— 内存没改昵称时**直接用磁盘的**（尊重外部删除）
+        name: (cell.name !== undefined && cell.name !== b?.name) ? cell.name : d.name,
+        msgs: d.msgs + add('msgs'),
+        mentions: d.mentions + add('mentions'),
+        replies: d.replies + add('replies'),
+        imgs: d.imgs + add('imgs'),
+      };
+    }
+  }
+  return { days };
+}
+
+/**
+ * 日报台账存储：防抖 1.2s + 原子写 + 写完回写 mtime。
+ *
+ * ⚠️ 2026-12-09 Batch 3.1：原来每条群消息整文件 writeFileSync（一天几百条 = 几百次全量写）。
+ *   现在攒 1.2s 写一次；退出/`flushIntimacy()` 兜底。
+ */
+const store = new DebouncedJsonStore<LedgerFile>({
+  fileOf: pathOf,
+  empty: () => ({ days: {} }),
+  parse: (raw) => {
+    const r = raw as LedgerFile | null;
+    if (!r || typeof r !== 'object' || !r.days || typeof r.days !== 'object') return null;
+    return { days: r.days };
+  },
+  merge: mergeLedger,
+  prune,
+  debounceMs: 1200,
+});
+
+function load(dataRoot: string): LedgerFile {
+  return store.load(dataRoot);
 }
 
 function save(dataRoot: string, data: LedgerFile): void {
-  try {
-    const p = pathOf(dataRoot);
-    mkdirSync(dirname(p), { recursive: true });
-    writeFileSync(p, JSON.stringify(data), 'utf8');
-  } catch { /* 记不上不影响主链 */ }
+  // 这里没有按天的去重语义（纯累加），不需要 touched 日期
+  store.save(dataRoot, data);
+}
+
+/** 立刻同步落盘（dispose / 退出兜底 / 单测断言前） */
+export function flushIntimacy(dataRoot?: string): void {
+  store.flush(dataRoot);
 }
 
 /** 记一条(每条群消息调一次): key = `group:<gid>|<senderId>` */
@@ -89,7 +142,7 @@ export function touchDaily(
     if (opts.reply) cell.replies += 1;
     if (opts.img) cell.imgs += 1;
     if (opts.name) cell.name = String(opts.name).slice(0, 40);
-    prune(data);
+    // 修剪由 store 在落盘时统一做（不用每条消息都排序一遍）
     save(dataRoot, data);
   } catch { /* ignore */ }
 }

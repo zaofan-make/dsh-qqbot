@@ -4,8 +4,9 @@
  * 下载后仅通过 @路径 提示模型，由模型通过 tool-bash / tool-fs 自行读取，
  * 不内联内容（避免 token 浪费与上下文污染）。
  */
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { mkdirSync } from 'node:fs';
+import { rename, unlink, writeFile } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
 import * as dns from 'node:dns';
 import type { Logger, RawAttachment } from '../types.js';
 
@@ -29,6 +30,23 @@ function sanitizeFilename(name: string): string {
   const base = basename(name.replace(/\\/g, '/'));
   const safe = base.replace(/[^a-zA-Z0-9._-]/g, '_');
   return safe || 'attachment';
+}
+
+/**
+ * 按 **UTF-8 字节**截断（评审 Minor）。
+ * 不能只用 `.slice()` 按字符数截 —— 中文 1 字 = 3 字节，85 个汉字就超 255 字节。
+ */
+function truncateByBytes(s: string, maxBytes: number): string {
+  if (Buffer.byteLength(s, 'utf8') <= maxBytes) return s;
+  let out = '';
+  let len = 0;
+  for (const ch of s) {
+    const b = Buffer.byteLength(ch, 'utf8');
+    if (len + b > maxBytes) break;
+    out += ch;
+    len += b;
+  }
+  return out;
 }
 
 /** 字节数格式化 */
@@ -69,8 +87,15 @@ async function assertSafeHostname(hostname: string): Promise<void> {
   }
 }
 
-/** 安全下载：仅 HTTPS + SSRF 防护 + 大小上限 + 超时，返回下载字节数。
- *  (2026-09-13 起 export: 图片预检要复用它下载后算内容哈希 —— QQ 的 fileid/rkey 都会变, 只有字节哈希恒定) */
+/**
+ * 安全下载：仅 HTTPS + SSRF 防护 + 大小上限 + 超时，返回下载字节数。
+ * (2026-09-13 起 export: 图片预检要复用它下载后算内容哈希 —— QQ 的 fileid/rkey 都会变, 只有字节哈希恒定)
+ *
+ * ★ Batch 3.3：**流式 + 累计上限 + 异步写盘**。
+ *   原来 `resp.arrayBuffer()` 会把整个文件先塞进内存（只有拿到后才判 maxBytes ——
+ *   一个伪造/超大的附件能在判之前就把堆吃满），而且 `writeFileSync` 阻塞事件循环。
+ *   现在：Content-Length 预检 → 流式读 → 每块累计超限立刻 cancel → `fs.promises.writeFile`。
+ */
 export async function download(url: string, destPath: string, maxBytes: number): Promise<number> {
   const parsed = new URL(url);
   if (parsed.protocol !== 'https:') {
@@ -81,11 +106,46 @@ export async function download(url: string, destPath: string, maxBytes: number):
   const resp = await fetch(url, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
   if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
 
-  const buf = Buffer.from(await resp.arrayBuffer());
-  if (buf.length > maxBytes) {
-    throw new Error(`Download exceeds ${Math.floor(maxBytes / 1024 / 1024)}MB`);
+  // ① Content-Length 预检（有就用，没有就靠 ②）
+  const declared = Number(resp.headers.get('content-length') ?? '');
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    // ★ 评审 Minor：抛错前先释放连接（不然这条被拒的响应会白占着 socket）
+    try { await resp.body?.cancel(); } catch { /* ignore */ }
+    throw new Error(`Download exceeds ${Math.floor(maxBytes / 1024 / 1024)}MB (content-length ${declared})`);
   }
-  writeFileSync(destPath, buf);
+  const body = resp.body;
+  if (!body) throw new Error('Download has no body');
+
+  // ② 流式累计（防 gzip 膨胀 / 伪造 Content-Length）
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch { /* ignore */ }
+        throw new Error(`Download exceeds ${Math.floor(maxBytes / 1024 / 1024)}MB (streamed ${total})`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try { reader.releaseLock(); } catch { /* ignore */ }
+  }
+
+  const buf = Buffer.concat(chunks, total);
+  // ★★ 评审 Major：写唯一临时文件再 rename —— 跨群并发下同一目标路径也不会交错写。
+  //   ★ 评审 Minor：临时文件用**同目录短名**，别拼 destPath（长文件名会顶穿 MAX_PATH）。
+  const tmp = join(dirname(destPath), `.dl-${process.pid}-${Math.random().toString(36).slice(2, 8)}.tmp`);
+  try {
+    await writeFile(tmp, buf);
+    await rename(tmp, destPath);
+  } finally {
+    try { await unlink(tmp); } catch { /* rename 成功后已不存在 */ }
+  }
   return buf.length;
 }
 
@@ -115,7 +175,16 @@ export async function downloadFileAttachments(
   const results: DownloadedFile[] = [];
   for (const file of files) {
     const safeName = sanitizeFilename(file.filename);
-    const localPath = join(dir, safeName);
+    // ★ 评审 Minor：给唯一后缀 + 临时文件后缀**预留长度**。
+    //   按 **UTF-8 字节**截断主体（中文 1 字 3 字节），扩展名也封顶 16 字节 ⇒ 最终 ≤ ~200 字节。
+    const shortId = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+    const dot = safeName.lastIndexOf('.');
+    const stemRaw = dot > 0 ? safeName.slice(0, dot) : safeName;
+    const ext = dot > 0 ? safeName.slice(dot) : '';
+    const stem = truncateByBytes(stemRaw, 160);
+    const extSafe = truncateByBytes(ext, 16);
+    const uniqueName = `${stem}-${shortId}${extSafe}`;
+    const localPath = join(dir, uniqueName);
     // 展示/供 AI 读取统一用绝对路径(数据根可能≠agent cwd, 相对路径会读错)
     const displayPath = localPath;
 

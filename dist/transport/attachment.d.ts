@@ -8,8 +8,15 @@ export interface DownloadedFile {
     /** 相对 cwd 的显示路径（@提及 / 工具访问用） */
     displayPath: string;
 }
-/** 安全下载：仅 HTTPS + SSRF 防护 + 大小上限 + 超时，返回下载字节数。
- *  (2026-09-13 起 export: 图片预检要复用它下载后算内容哈希 —— QQ 的 fileid/rkey 都会变, 只有字节哈希恒定) */
+/**
+ * 安全下载：仅 HTTPS + SSRF 防护 + 大小上限 + 超时，返回下载字节数。
+ * (2026-09-13 起 export: 图片预检要复用它下载后算内容哈希 —— QQ 的 fileid/rkey 都会变, 只有字节哈希恒定)
+ *
+ * ★ Batch 3.3：**流式 + 累计上限 + 异步写盘**。
+ *   原来 `resp.arrayBuffer()` 会把整个文件先塞进内存（只有拿到后才判 maxBytes ——
+ *   一个伪造/超大的附件能在判之前就把堆吃满），而且 `writeFileSync` 阻塞事件循环。
+ *   现在：Content-Length 预检 → 流式读 → 每块累计超限立刻 cancel → `fs.promises.writeFile`。
+ */
 export declare function download(url: string, destPath: string, maxBytes: number): Promise<number>;
 /**
  * 下载消息中的 file 附件到本地

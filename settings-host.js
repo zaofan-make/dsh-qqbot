@@ -3,11 +3,12 @@
  * ②表情包图库管理 API(列表/缩略图/批量/导入), 与 dsh-qqbot 共享同进程 store 单例。
  * 仅 web profile 装配; 同源 fence 抄 modsearch。
  */
-import { readFileSync, writeFileSync, appendFileSync, rmSync, mkdirSync, existsSync, readdirSync, statSync, cpSync, renameSync, openSync, readSync, closeSync, createWriteStream } from 'node:fs';
+import { readFileSync, writeFileSync, appendFileSync, rmSync, mkdirSync, existsSync, readdirSync, statSync, cpSync, renameSync, createReadStream, createWriteStream, constants as fsConstants } from 'node:fs';
+import { access } from 'node:fs/promises';
 import { basename, extname, join, resolve, dirname, normalize, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';   // 懒加载 zlib（zstd 是 Node 22.15+ 才有，静态 import 会在老 Node 上直接炸）
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, execFile } from 'node:child_process';
 import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { getStickerStore } from '@zaofan/dsh-qqbot/sticker-store';
@@ -408,15 +409,88 @@ function ownSettingsPath(ns) {
 function legacySettingsPath(ns) {
   return join(OWN_SETTINGS_DIR, safeNsOf(ns) + '.json');
 }
+/**
+ * ownSettings 读取缓存（Batch 3.5）。
+ *
+ * `readOwnSettings` 在面板轮询/`nsBot`/群列表等路径上被高频调用，每次都要
+ * `existsSync + readFileSync + JSON.parse` 两个候选路径（新路径优先、老路径兜底）。
+ * 按 `mtimeMs:size` 指纹缓存后，文件没变就直接返回。
+ *
+ * ⚠️ 三个坑：
+ *   ① **命中必须返回深拷贝** —— `saveInstances` 里有
+ *      `Object.assign(readOwnSettings(nsKey), ownKv)` / `cur.appId = …` 这种**原地改返回值**的写法，
+ *      直接返回缓存引用会被永久改脏（尤其 NS_CONFLICT / 写盘失败时）。
+ *   ② **缓存键必须用解析后的真实路径** —— `nsProfileDir()` 是惰性求值、还有 [新路径, 老路径] 回退，
+ *      只拿 `ns` 做键会把"同一个 ns 在不同 profile 下的槽位"混成一个。
+ *   ③ **必须按 cacheKey 分桶（Map），不能单槽** —— 评审 Major：配了 ≥2 个账号时，
+ *      `bcTick` / `/accounts` / `join-summary` 轮询会互相顶掉，单槽缓存等于白加（0% 命中）。
+ */
+const ownSettingsCache = new Map();   // cacheKey -> { stamp, value }
+const OWN_CACHE_MAX = 64;
+function deepCloneJson(v) {
+  return JSON.parse(JSON.stringify(v));
+}
+function ownCacheKeyOf(ns) {
+  return [ownSettingsPath(ns), legacySettingsPath(ns)].join('\u0000');
+}
+/** 写缓存 + 上限淘汰（空结果也走这里 —— 否则探测性的 missing-ns 会让 Map 无限涨） */
+function setOwnCache(cacheKey, entry) {
+  // LRU 顺序：命中先把旧项删掉再插，淘汰时才是"最久没写过"的
+  if (ownSettingsCache.has(cacheKey)) ownSettingsCache.delete(cacheKey);
+  ownSettingsCache.set(cacheKey, entry);
+  // ★ 评审 Minor：用 while 而不是 if，任何情况下都不会超过上限
+  while (ownSettingsCache.size > OWN_CACHE_MAX) {
+    const oldest = ownSettingsCache.keys().next().value;
+    if (oldest === undefined) break;
+    ownSettingsCache.delete(oldest);
+  }
+}
 function readOwnSettings(ns) {
-  try {
-    for (const p of [ownSettingsPath(ns), legacySettingsPath(ns)]) {   // 新优先 → 老兜底
-      if (!existsSync(p)) continue;
-      const o = JSON.parse(readFileSync(p, 'utf8'));
-      if (o && typeof o === 'object') return o;
+  const paths = [ownSettingsPath(ns), legacySettingsPath(ns)];   // 新优先 → 老兜底
+  const cacheKey = ownCacheKeyOf(ns);
+  // ① 命中：只校验**缓存来源的那个路径**的指纹 —— 缓存值和指纹必须来自同一次观察，
+  //    否则"主文件在统计时存在、检查时缺失"会让旧路径内容挂到主文件指纹下（评审 Minor）。
+  const hit = ownSettingsCache.get(cacheKey);
+  if (hit) {
+    // ★ 评审 Minor：命中时还要确认**更高优先级的候选路径仍然不存在**。
+    //   原来只校验来源文件指纹 —— 首次读的是 legacy 老路径，之后新路径文件出现了
+    //   （例如 `/outmode silent` 在 settings.update 失败时会建新路径文件），缓存照样命中，
+    //   面板仍显示旧模式、后续 /update 还会把旧值写回新文件。
+    if (!hit.path) {
+      // 空结果缓存：只有所有候选路径仍不存在才命中
+      if (!paths.some((p2) => existsSync(p2))) return deepCloneJson(hit.value);
+    } else {
+      const idx = paths.indexOf(hit.path);
+      let priorityOk = true;
+      for (let i = 0; i < (idx < 0 ? paths.length : idx); i += 1) {
+        if (existsSync(paths[i])) { priorityOk = false; break; }
+      }
+      if (priorityOk) {
+        let stamp = '';
+        try {
+          const st = statSync(hit.path);
+          stamp = `${st.mtimeMs}:${st.size}`;
+        } catch { stamp = ''; }
+        if (stamp === hit.stamp) return deepCloneJson(hit.value);
+      }
     }
-    return {};
-  } catch { return {}; }
+  }
+  // ② 未命中：按实际命中的路径读，指纹用**同一次 stat**
+  for (const p of paths) {
+    try {
+      const st = statSync(p);
+      const o = JSON.parse(readFileSync(p, 'utf8'));
+      if (o && typeof o === 'object') {
+        setOwnCache(cacheKey, { path: p, stamp: `${st.mtimeMs}:${st.size}`, value: o });
+        return deepCloneJson(o);
+      }
+    } catch { /* ENOENT / 解析失败 → 下一个 */ }
+  }
+  // ③ 只有"所有候选路径都确实不存在"才缓存空结果（path 用 '' 标记"两个都没有"）
+  if (!paths.some((p2) => existsSync(p2))) {
+    setOwnCache(cacheKey, { path: '', stamp: '', value: {} });
+  }
+  return {};
 }
 /**
  * 写入者指纹（2026-10-11）：`<ns>.writer.json` 记「这个设置槽是哪个 profile 在写」。
@@ -470,6 +544,9 @@ function writeOwnSettings(ns, obj) {
   try { mkdirSync(ownSettingsDir(ns), { recursive: true }); } catch { /* ignore */ }
   try { if (existsSync(p)) writeFileSync(p + '.bak-' + Date.now(), readFileSync(p)); } catch { /* 备份失败不阻塞 */ }
   writeFileSync(p, JSON.stringify(obj, null, 2), 'utf8');
+  // ★ Batch 3.5：写盘后主动失效读取缓存 —— Windows 上同毫秒同字节的改写会让 `mtimeMs:size`
+  //   指纹撞车（缓存以为没变，继续返回旧值），主动清掉最稳。
+  try { ownSettingsCache.delete(ownCacheKeyOf(ns)); } catch { /* ignore */ }
   try { writeFileSync(nsWriterPath(ns), JSON.stringify({ profile: me, at: Date.now(), file: p }, null, 2), 'utf8'); } catch { /* 指纹写失败不阻塞 */ }
   return p;
 }
@@ -653,6 +730,14 @@ function wsBroadcast(sessionId) {
 }
 
 export function apply(ctx) {
+  /**
+   * `parsePatch()` 的 mtimeMs:size 缓存（Batch 3.5）。
+   *
+   * ⚠️ **必须在这里（apply 顶部）声明**：`apply()` 在下面第 ~764 行就会同步调用
+   * `parsePatch()`，而 `let` 有 TDZ —— 如果声明在后面，首次调用会抛 ReferenceError，
+   * 被外层 try 吞掉后整个启动同步循环都被跳过（评审 Minor）。
+   */
+  let patchCache = null;   // { stamp, value }
   // ── 桥装载诊断(2026-09-10 排查路由全 404): 落 ~/.dsh/qqbot-bridge-diag.log ──
   // 用途: 宿主重启后可确认 apply 是否真的被 cordis 调用(以及当时 ctx 上有哪些服务)。
   try {
@@ -1501,8 +1586,36 @@ export function apply(ctx) {
     }
     return { raw, hasFile, bots };
   }
-  /** 从磁盘读取并解析(parsePatchFrom 的包装) */
-  function parsePatch() { return parsePatchFrom(undefined); }
+  /**
+   * parsePatch 缓存（Batch 3.5）。
+   *
+   * 空载时 `bcTick` 等轮询每 1.5s 就会调一次 `parsePatch()`，每次都「读整个
+   * cordis.patch.yml + 逐行解析」—— 实测空载 1 分钟约 400 次读盘。
+   * 用 `mtimeMs:size` 指纹缓存后，文件没变就直接返回。
+   *
+   * ⚠️ **必须返回深拷贝**：`GET /group/join-summary` 里有
+   * `bot.cfg = mergeOwnIntoCfg(bot.cfg || {}, …)` 这种**原地改返回值**的写法 ——
+   * 直接返回缓存引用会把 ownSettings（含 appSecret/cwd/dataRoot）永久写进缓存，
+   * 破坏 `effectiveRootOf` 的「清空覆盖」和 `saveInstances` 回填。
+   */
+  function patchStamp() {
+    try {
+      const st = statSync(PATCH_FILE);
+      return `${st.mtimeMs}:${st.size}`;
+    } catch { return ''; }
+  }
+  function deepClonePatch(v) {
+    // 解析结果全是纯数据（id/start/end/cfg/raw/bots），JSON 深拷贝足够；比 reread+reparse 便宜得多
+    return JSON.parse(JSON.stringify(v));
+  }
+  /** 从磁盘读取并解析(parsePatchFrom 的包装；Batch 3.5 加了 mtimeMs:size 缓存) */
+  function parsePatch() {
+    const stamp = patchStamp();
+    if (patchCache && patchCache.stamp === stamp) return deepClonePatch(patchCache.value);
+    const value = parsePatchFrom(undefined);
+    patchCache = { stamp, value };
+    return deepClonePatch(value);
+  }
 
   /** 渲染一个实例块。主 im-qqbot(bundle 已 insert)→ 顶层覆盖; 新实例 → `- insert:` 包装(4/6/8 缩进) */
   function renderBotBlock(inst) {
@@ -1611,7 +1724,10 @@ export function apply(ctx) {
    *     否则 accounts/save 会把 patch.yml 里的 dataRoot 覆盖掉(图库路径回退 cwd 的根因)。
    *  ⚠️ 2026-09-10: 已存在的条目改为"原地只更新字段", 不再整块重建(见 updateKeysInBlock 注释)。 */
   function saveInstances(instances) {
-    const { raw, hasFile, bots } = parsePatch();
+    // ★ 评审 Minor：**写路径必须读磁盘最新内容**（不走 parsePatch 缓存）——
+    //   缓存若因"同字节数 + 同 mtimeMs"失效（外部工具保留 mtime 写入），
+    //   会拿旧 raw 生成 .bak 和新文件，把外部改动静默回滚。
+    const { raw, hasFile, bots } = parsePatchFrom(undefined);
     if (!hasFile) return { ok: false, error: '找不到 cordis.patch.yml(仅 web profile 支持)' };
     const lines = raw.split('\n');
     const removals = [];
@@ -1724,6 +1840,7 @@ export function apply(ctx) {
       }
     } catch { /* 自有存储失败不阻塞 patch 写入 */ }
     writeFileSync(PATCH_FILE, quoteNumericIds(out), 'utf8');
+  patchCache = null;   // ★ Batch 3.5：写盘后失效（防 Windows 同毫秒同字节改写撞 mtimeMs:size 指纹）
     return { ok: true, file: PATCH_FILE, needRestart: true };
   }
 
@@ -2157,8 +2274,26 @@ export function apply(ctx) {
       return writeJson(res, 404, { error: '预设不存在' });
     }
     try {
-      const child = spawn('explorer', [dir], { detached: true, stdio: 'ignore' });
-      child.unref();
+      // 跨平台：Windows 资源管理器 / macOS open / Linux xdg-open。
+      // ⚠️ spawn 失败是**异步**的（'error' 事件），try/catch 接不住 —— 不监听的话
+      //    Linux/macOS 上命令不存在会抛未捕获异常，把宿主进程带崩（2026-12-09 兼容性检查发现）。
+      const opener = process.platform === 'win32' ? 'explorer'
+        : process.platform === 'darwin' ? 'open' : 'xdg-open';
+      const child = spawn(opener, [dir], { detached: true, stdio: 'ignore' });
+      // ★ 评审 Minor：**等 spawn 结果**再回响应 —— 目标程序不存在时 spawn 是异步失败，
+      //   原来只记一条日志、仍返回 `{ok:true}`，用户既看不到目录也收不到原因。
+      const spawnErr = await new Promise((resolve) => {
+        let settled = false;
+        const done = (e) => { if (!settled) { settled = true; resolve(e); } };
+        const t = setTimeout(() => done(null), 1500);   // 兜底：1.5s 内无 error 就当已启动
+        child.once('error', (e) => { clearTimeout(t); done(e); });
+        child.once('spawn', () => { clearTimeout(t); done(null); });
+      });
+      try { child.unref(); } catch { /* ignore */ }
+      if (spawnErr) {
+        writeJson(res, 500, { error: '无法打开目录（' + opener + ' 不可用）: ' + String(spawnErr?.message ?? spawnErr) });
+        return;
+      }
       writeJson(res, 200, { ok: true });
     } catch (e) { writeJson(res, 500, { error: String(e?.message ?? e) }); }
   });
@@ -2291,6 +2426,7 @@ export function apply(ctx) {
       const bak = PATCH_FILE + '.bak-copy-' + Date.now();
       try { writeFileSync(bak, raw, 'utf8'); } catch { /* 备份失败不阻塞 */ }
       writeFileSync(PATCH_FILE, quoteNumericIds(text), 'utf8');
+  patchCache = null;   // ★ Batch 3.5：写盘后失效（防 Windows 同毫秒同字节改写撞 mtimeMs:size 指纹）
       return { ok: true, backup: bak, newId };
     } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
   }
@@ -2331,6 +2467,7 @@ export function apply(ctx) {
     const bak = PATCH_FILE + '.bak-newpreset-' + Date.now();
     try { writeFileSync(bak, raw, 'utf8'); } catch { /* 备份失败不阻塞 */ }
     writeFileSync(PATCH_FILE, text, 'utf8');
+  patchCache = null;   // ★ Batch 3.5：写盘后失效（防 Windows 同毫秒同字节改写撞 mtimeMs:size 指纹）
     return { ok: true, backup: bak, newId, from: 'document' };
   }
 
@@ -2449,6 +2586,7 @@ export function apply(ctx) {
       const bak = PATCH_FILE + '.bak-cfg-' + Date.now();
       try { writeFileSync(bak, raw, 'utf8'); } catch { /* 备份失败不阻塞 */ }
       writeFileSync(PATCH_FILE, quoteNumericIds(out), 'utf8');
+  patchCache = null;   // ★ Batch 3.5：写盘后失效（防 Windows 同毫秒同字节改写撞 mtimeMs:size 指纹）
       return { ok: true, backup: bak, missing };
     } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
   }
@@ -2539,6 +2677,7 @@ export function apply(ctx) {
       const guard = guardPatchWrite(raw, nextText);
       if (!guard.ok) return { ok: false, error: `拒绝写入：${guard.reason}（已备份到 ${bak}）`, backup: bak };
       writeFileSync(PATCH_FILE, nextText, 'utf8');
+  patchCache = null;   // ★ Batch 3.5：写盘后失效（防 Windows 同毫秒同字节改写撞 mtimeMs:size 指纹）
       return { ok: true, backup: bak };
     } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
   }
@@ -5475,9 +5614,6 @@ export function apply(ctx) {
         }
       }
       const len = end - start + 1;
-      const fd = openSync(p, 'r');
-      const buf = Buffer.alloc(len);
-      try { readSync(fd, buf, 0, len, start); } finally { closeSync(fd); }
       const headers = {
         'content-type': type,
         'content-length': len,
@@ -5485,8 +5621,32 @@ export function apply(ctx) {
         'accept-ranges': 'bytes',
       };
       if (status === 206) headers['content-range'] = 'bytes ' + start + '-' + end + '/' + st.size;
+      // ★ Batch 3.5：0 字节文件单独放行 —— `end = size-1 = -1` 会让 createReadStream 抛 RangeError。
+      if (st.size === 0) {
+        res.writeHead(200, { 'content-type': type, 'content-length': 0, 'cache-control': 'no-store' });
+        res.end();
+        return;
+      }
+      // ★ 评审 Minor：**写响应头之前**先确认文件可读 —— 普通文件可能"元数据可读、内容不可读"。
+      //   否则 createReadStream 异步打开失败时只能 destroy，调用方看到的是连接中断而不是 JSON 错误。
+      try {
+        await access(p, fsConstants.R_OK);
+      } catch (e) {
+        const code = (e && e.code === 'ENOENT') ? 404 : 403;
+        writeJson(res, code, { error: '无法读取文件: ' + String((e && e.message) || e) });
+        return;
+      }
+      // ★ 评审 Minor：`await` 期间客户端可能已断开（close 事件早于下面注册的监听器）——
+      //   这时再建流会留下一个暂停的流 + 打开的 FD。先确认响应仍然有效。
+      if (res.destroyed || res.writableEnded) return;
       res.writeHead(status, headers);
-      res.end(buf);
+      // ★ Batch 3.5：改**流式**（原来 `readSync` 整块读进内存 —— 200MB 视频直接吃满堆，
+      //   而且同步读会阻塞事件循环，心跳/其它面板请求一起卡）。
+      const stream = createReadStream(p, { start, end });
+      // 客户端拖动进度条 / 关页面会中止响应 → 必须销毁流，否则 Windows 上 FD 泄漏、文件被锁死
+      res.on('close', () => { try { stream.destroy(); } catch { /* ignore */ } });
+      stream.on('error', () => { try { res.destroy(); } catch { /* ignore */ } });
+      stream.pipe(res);
     } catch (e) {
       writeJson(res, 404, { error: String((e && e.message) || e) });
     }
@@ -7281,14 +7441,28 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
     } catch { return false; }
   }
 
-  /** 用 curl 走代理取文本（同步执行，简单可靠） */
+  /**
+   * 用 curl 走代理取文本（**异步**，Batch 3.5）。
+   *
+   * 原来 `execFileSync` 会**同步阻塞事件循环**最多 15~20 秒 —— 这期间面板所有请求
+   * （心跳、群列表、聊天页）全部挂起。改成 `execFile` 回调式 Promise 后，等待期间照样响应。
+   * ⚠️ 调用点必须 `await`（两处，都在 async 函数里）。
+   */
   function curlText(url, proxy, timeoutMs) {
-    // execFileSync 已在文件顶部 import（ESM 里不能用 require）
     const args = ['-sS', '--max-time', String(Math.ceil((timeoutMs || 15000) / 1000)), '-L'];
     if (proxy) args.push('-x', proxy);
     args.push('-H', 'User-Agent: dsh-qqbot-plugin-market', url);
-    const out = execFileSync('curl', args, { encoding: 'buffer', maxBuffer: 32 * 1024 * 1024 });
-    return out.toString('utf8');
+    return new Promise((resolve, reject) => {
+      execFile(
+        'curl',
+        args,
+        { encoding: 'buffer', maxBuffer: 32 * 1024 * 1024, timeout: (timeoutMs || 15000) + 5000 },
+        (err, stdout) => {
+          if (err) { reject(err); return; }
+          resolve(Buffer.from(stdout).toString('utf8'));
+        },
+      );
+    });
   }
 
   /** 取 GitHub raw 文本（带超时与 UA，GitHub 要 UA） */
@@ -7365,7 +7539,7 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
       let indexSource = '';
       try {
         const r = curProxy
-          ? { json: JSON.parse(curlText(MARKET_SOURCES[0], curProxy, 15000)), source: MARKET_SOURCES[0] + '（走代理 ' + curProxy + '）' }
+          ? { json: JSON.parse(await curlText(MARKET_SOURCES[0], curProxy, 15000)), source: MARKET_SOURCES[0] + '（走代理 ' + curProxy + '）' }
           : await fetchMarketIndex();
         index = r.json;
         indexSource = r.source;
@@ -7465,10 +7639,13 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
       const branch = item.branch || 'main';
       const destNorm = dest.replace(/\\/g, '/');
 
-      // 并发下载（原来串行 + 每个文件起一个 curl 进程，几 KB 也要好几秒）
+      // ★ 评审 Minor：**先生成任务函数、再按固定并发池执行** ——
+      //   原来 `list.map(async ...)` + `Promise.all` 会一次性起 200 个 curl 子进程
+      //   （每个 32MiB 输出上限只限单进程，不限总量）。
+      const MARKET_CONC = 5;
       const mcfg2 = readMarketConfig(dataRoot);
       const px = String(mcfg2.proxy || '');
-      const jobs = list.map(async (rel) => {
+      const tasks = list.map((rel) => async () => {
         const relPath = String(rel).replace(/^\.?\/+/, '');
         if (!relPath) return { ok: false, rel, err: '空路径' };
         const abs = join(dest, relPath);
@@ -7480,7 +7657,7 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
           let lastErr = '';
           for (const u of urls) {
             try {
-              content = px ? curlText(u, px, 20000) : await fetchText(u, 20000);
+              content = px ? await curlText(u, px, 20000) : await fetchText(u, 20000);
               break;
             } catch (e) {
               lastErr = String((e && e.message) || e);
@@ -7493,7 +7670,11 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
           return { ok: false, rel, err: String((e && e.message) || e) };
         }
       });
-      const results = await Promise.all(jobs);
+      // ★ 固定并发池：每批最多 MARKET_CONC 个 curl（不再一次性拉起上百个进程）
+      const results = [];
+      for (let i = 0; i < tasks.length; i += MARKET_CONC) {
+        results.push(...(await Promise.all(tasks.slice(i, i + MARKET_CONC).map((f) => f()))));
+      }
       let written = 0; const failed = [];
       for (const r of results) {
         if (r.ok) written++;
@@ -7683,39 +7864,96 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
   //   (原为 5000ms ≈ 12 条/分钟, 仅用掉 1/5 额度, 主人实测嫌慢)
   try {
     const BC_TICK_MS = 1500;
-    let bcTickRunning = false; // 定时器自身防重入: 上一轮未跑完不叠加(2026-09-10)
-    const bcTick = async () => {
-      if (bcTickRunning) return;
-      bcTickRunning = true;
-      try {
-      let bots = [];
-      try { bots = parsePatch().bots || []; } catch { return; }
-      for (const b of bots) {
-        try {
-          if (b.disabled) continue;
-          const bot = nsBot(b.id);
-          if (!bot || !bot.cwd) continue;
-          const bm = await broadcastMod();
-          const tasks = bm.listTasks(bot.cwd);
-          const active = tasks.find((t) => t.state === 'queued' || t.state === 'sending');
-          if (!active) continue;
-          const gc = await groupClientOf(b.id);
-          if (!gc) continue;
-          await bm.advanceTask(bot.cwd, active.task_id, gc.client);
-          audit(bot.cwd, { ev: 'group.broadcast.auto-advance', ns: b.id, task_id: active.task_id });
-        } catch (e) {
-          try {
-            const bot2 = nsBot(b.id);
-            if (bot2 && bot2.cwd) audit(bot2.cwd, { ev: 'group.broadcast.auto-advance-failed', ns: b.id, error: String((e && e.message) || e) });
-          } catch { /* ignore */ }
-        }
-      }
-      } finally { bcTickRunning = false; }
-    };
+    /** 空载退避：连续 2 轮没活就退到 15s；有活立刻回 1.5s */
+    const BC_IDLE_TICK_MS = 15000;
+    /**
+     * ★★ 评审 Minor：**整段状态与定时器都放进 ctx.effect 内部**。
+     *   原来 `bcDisposed` / `bcTimer` / `globalThis.__qqbotWakeBcTick` 在 effect 外面 ——
+     *   Cordis 重跑该 effect 时 `bcDisposed` 会永久卡 true、全局钩子也挂不回来。
+     *   现在每次 effect 执行都是全新一套局部状态，清理只动自己的 `ctrl.stopped`。
+     */
     ctx.effect(() => {
-      const timer = setInterval(() => { bcTick().catch(() => {}); }, BC_TICK_MS);
-      timer.unref?.();
-      return () => { try { clearInterval(timer); } catch { /* ignore */ } };
+      const ctrl = {
+        stopped: false,
+        timer: null,
+        running: false,
+        wakePending: false,
+        idleStreak: 0,
+        /** 下一条任务允许推进的最早时刻（守住 1.5s 发送间隔） */
+        nextAllowedAt: 0,
+      };
+      const scheduleBc = (ms) => {
+        if (ctrl.stopped) return;
+        if (ctrl.timer) clearTimeout(ctrl.timer);
+        ctrl.timer = setTimeout(() => { bcTick().catch(() => {}); }, ms);
+        ctrl.timer.unref?.();
+      };
+      /** 外部（面板 confirm / AI 群发）唤醒 —— 空闲立即，刚发完则等够间隔 */
+      const wakeBcTick = () => {
+        if (ctrl.stopped) return;
+        ctrl.idleStreak = 0;
+        if (ctrl.running) { ctrl.wakePending = true; return; }
+        scheduleBc(Math.max(0, ctrl.nextAllowedAt - performance.now()));
+      };
+      try { globalThis.__qqbotWakeBcTick = wakeBcTick; } catch { /* ignore */ }
+      const bcTick = async () => {
+        if (ctrl.running) return;
+        if (ctrl.stopped) return;   // ★ Major：effect 已清理，别再开新一轮
+        ctrl.running = true;
+        let foundActive = false;
+        try {
+          let bots = [];
+          try { bots = parsePatch().bots || []; } catch { return; }
+          for (const b of bots) {
+            // ★ Major：遍历多个账号之间也要看停止标记 —— 已开始的发送让它跑完，别继续下一个
+            if (ctrl.stopped) return;
+            try {
+              if (b.disabled) continue;
+              const bot = nsBot(b.id);
+              if (!bot || !bot.cwd) continue;
+              const bm = await broadcastMod();
+              const tasks = bm.listTasks(bot.cwd);
+              const active = tasks.find((t) => t.state === 'queued' || t.state === 'sending');
+              if (!active) continue;
+              foundActive = true;
+              const gc = await groupClientOf(b.id);
+              if (!gc) continue;
+              // ★ Major：拿到 client 之后、真正发送之前再查一次（这中间可能被清理）
+              if (ctrl.stopped) return;
+              await bm.advanceTask(bot.cwd, active.task_id, gc.client);
+              ctrl.nextAllowedAt = performance.now() + BC_TICK_MS;
+              audit(bot.cwd, { ev: 'group.broadcast.auto-advance', ns: b.id, task_id: active.task_id });
+            } catch (e) {
+              try {
+                const bot2 = nsBot(b.id);
+                if (bot2 && bot2.cwd) audit(bot2.cwd, { ev: 'group.broadcast.auto-advance-failed', ns: b.id, error: String((e && e.message) || e) });
+              } catch { /* ignore */ }
+            }
+          }
+        } finally {
+          ctrl.running = false;
+          if (ctrl.stopped) return;
+          if (ctrl.wakePending) {
+            ctrl.wakePending = false;
+            ctrl.idleStreak = 0;
+            scheduleBc(Math.max(0, ctrl.nextAllowedAt - performance.now()));
+          } else if (foundActive) {
+            ctrl.idleStreak = 0;
+            scheduleBc(BC_TICK_MS);
+          } else {
+            ctrl.idleStreak += 1;
+            scheduleBc(ctrl.idleStreak >= 2 ? BC_IDLE_TICK_MS : BC_TICK_MS);
+          }
+        }
+      };
+      scheduleBc(BC_TICK_MS);
+      return () => {
+        ctrl.stopped = true;
+        if (ctrl.timer) { clearTimeout(ctrl.timer); ctrl.timer = null; }
+        try {
+          if (globalThis.__qqbotWakeBcTick === wakeBcTick) delete globalThis.__qqbotWakeBcTick;
+        } catch { /* ignore */ }
+      };
     }, 'qqbot-settings: 群发任务后台自动推进');
   } catch { /* 定时器失败不影响插件 */ }
 

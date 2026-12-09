@@ -11,6 +11,21 @@ export interface RelResult {
  * 算相关度。模型不可用/文本为空 → undefined（调用方照常记录其它字段）。
  * @param history 群历史缓冲（`mwState.history`），只取最后 5 条有效文本
  */
+/**
+ * 预计算的 query 向量（Batch 3.6）。
+ *
+ * `computeRelevance` 与 `classifyEmo` 都要对**同一条当前消息**做 `embedQuery`。
+ * 各自算一次 = 两遍 ONNX 推理，冷启动时还会一起撞模型初始化。
+ * 调用方先算一次，带 `mode` 一起传进来复用。
+ *
+ * ⚠️ **M6/M7 红线**：`qv` 与例句/回复向量必须同一嵌入模式（model / lexical）；
+ * 内部会校验 `embedder.currentMode() === mode`，不一致直接放弃本次计算 ——
+ * 绝不能拿 lexical 的 512 维向量和 model 的向量做点积。
+ */
+export interface PrecomputedQuery {
+    qv: number[];
+    mode: string;
+}
 export declare function computeRelevance(opts: {
     gid: string;
     currentText: string;
@@ -20,6 +35,8 @@ export declare function computeRelevance(opts: {
     }> | undefined;
     modelDir?: string;
     logger?: Logger;
+    /** Batch 3.6：与 `classifyEmo` 共用一次 embedQuery（不传则自己算） */
+    precomputed?: PrecomputedQuery;
 }): Promise<RelResult | undefined>;
 export interface AffinityEntry {
     /** 最近一次看到的昵称 */
@@ -41,6 +58,16 @@ export interface AffinityEntry {
     /** 上次复习的**日期**(YYYY-MM-DD): 同一天多次互动只算一次复习（2026-09-13 主人定: 每天就几次复习） */
     lastReviewDay?: string;
 }
+/**
+ * 熟识度台账最多保留多少人（按 lastAt 取最近的）。
+ * 长期挂机的群，`affinity.json` 会随人数线性涨；封顶后文件永远几十 KB 级。
+ */
+export declare const AFFINITY_MAX = 2000;
+/**
+ * 立刻同步落盘（Batch 3.1）。
+ * 用在：插件 dispose、进程退出兜底、以及**单测断言前**（防抖窗口内文件还没写）。
+ */
+export declare function flushAffinity(dataRoot?: string): void;
 /** 记一次互动（每条群消息调一次; 只统计, 不生效） */
 export declare function touchAffinity(dataRoot: string, key: string, opts?: {
     name?: string;
@@ -99,6 +126,7 @@ export interface EmoResult {
 export declare function classifyEmo(text: string, opts?: {
     modelDir?: string;
     logger?: Logger;
+    precomputed?: PrecomputedQuery;
 }): Promise<EmoResult | undefined>;
 /**
  * 用途(设计稿 §11): **语言情绪库判对方, 倾向库判她自己** ——

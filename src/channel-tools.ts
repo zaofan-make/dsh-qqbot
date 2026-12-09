@@ -29,6 +29,9 @@ import { clampTextWaitMs } from './features/text-wait.js';
 import { switchOutboundMode } from './features/outbound-mode-switch.js';
 import { loadExtensionTools } from './features/extension-store.js';
 import { diagWrite } from './shared/diag.js';
+import { builtinMountGen, bumpBuiltinMountGen } from './shared/mount-gen.js';
+// 对外仍从本模块导出（session-manager 等历史 import 路径不变）
+export { builtinMountGen, bumpBuiltinMountGen };
 import { makeExtCaps } from './features/ext-capabilities.js';
 import { readDisabledKeys } from './features/ext-packs.js';
 import { verifyHuman, groupRegistryPath } from './api/group-admin.js';
@@ -3577,40 +3580,74 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
   const skipped: string[] = [];
   const myDisposers = disposerBucketOf(ctx);   // ★ P0-4：按本 agent 分桶
   let okCount = 0;                              // ★ P1-4：真实注册成功数（原口径把失败也算进去了）
-  for (const t of toolDefs) {
-    if (!toolVisible(t.name, t.scope, opts?.config)) {
-      const stale = myDisposers.get(t.name);
-      if (stale) {
-        try { stale(); } catch { /* 旧句柄已失效 */ }
-        myDisposers.delete(t.name);
-      }
-      skipped.push(t.name);
-      diag(`条件隐藏(配置关闭): ${t.name}`);
-      continue;
-    }
-    try {
-      // ★ 收下 disposer（original 是直接丢弃的，于是「热关闭」不可能 —— issue #94 的另一半）
-      const dispose = ctx.tools.register(t.tool as never);
-      if (typeof dispose === 'function') myDisposers.set(t.name, dispose as () => void);
-      okCount += 1;
-      ctx.logger?.info?.(`[channel-tools] 已注册: ${t.name}`);
-      diag(`注册成功: ${t.name}`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      // 重复注册(already registered)= 幂等全量重跑的正常现象, 静默跳过不刷日志
-      if (/already registered/i.test(msg)) {
-        diag(`注册幂等跳过(已存在): ${t.name}`);
+
+  // ★★ Batch 3.4：签名缓存 —— 同一 agentCtx 上「代次 + 可见性配置 + 可见工具集合」都没变，
+  //   直接跳过整轮 register。`ensureChannelTools` 是**每条入站消息**调 2~3 次，
+  //   原先每次都全量重跑几十个 `ctx.tools.register`、靠 "already registered" 异常兜底，
+  //   等于每步白烧几十次注册尝试 + 每步都在拍工具表。
+  //   失效条件任一命中即重挂（gen 由 reloadAllChannelTools / 示例覆盖递增）。
+  //   ⚠️ 必须同时要求 `myDisposers.size > 0`：桶空了说明上次注册的早就没了（铁律 8 教训），
+  //   这时"缓存说挂过了"就是假的，必须重来。
+  const visibleDefs = toolDefs.filter((t) => toolVisible(t.name, t.scope, opts?.config));
+  const mountSig = `${builtinMountGen()}|${JSON.stringify(opts?.config?.visibility?.tools ?? null)}|${visibleDefs.map((t) => t.name).join(',')}`;
+  const prevMount = builtinMountStateOf().get(ctx as object);
+  // ★ 评审 Major：`visibleDefs.length === 0`（用户把内置工具全隐藏了）时桶本来就是空的，
+  //   不能因为 `size === 0` 就每回合空转重挂一次。
+  const mountUnchanged = prevMount?.sig === mountSig
+    && (myDisposers.size > 0 || visibleDefs.length === 0);
+
+  if (mountUnchanged) {
+    diag(`内置工具签名未变(${visibleDefs.length} 个)，跳过重复挂载`);
+  } else {
+    // ★ 评审 Major：只要有一个工具**真的注册失败**（不是 already registered），
+    //   就不能缓存签名 —— 否则下条消息看到「签名相同 + 桶非空」直接跳过，
+    //   失败的那个工具永远不会自动重试（显式 /tools-reload 才能救）。
+    let hasRegError = false;
+    for (const t of toolDefs) {
+      if (!toolVisible(t.name, t.scope, opts?.config)) {
+        const stale = myDisposers.get(t.name);
+        if (stale) {
+          try { stale(); } catch { /* 旧句柄已失效 */ }
+          myDisposers.delete(t.name);
+        }
+        skipped.push(t.name);
+        diag(`条件隐藏(配置关闭): ${t.name}`);
         continue;
       }
-      ctx.logger?.warn?.(`[channel-tools] 注册失败 ${t.name}: ${msg}`);
-      diag(`注册失败: ${t.name} → ${msg}`);
+      try {
+        // ★ 收下 disposer（original 是直接丢弃的，于是「热关闭」不可能 —— issue #94 的另一半）
+        const dispose = ctx.tools.register(t.tool as never);
+        if (typeof dispose === 'function') myDisposers.set(t.name, dispose as () => void);
+        okCount += 1;
+        ctx.logger?.info?.(`[channel-tools] 已注册: ${t.name}`);
+        diag(`注册成功: ${t.name}`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        // 重复注册(already registered)= 幂等全量重跑的正常现象, 静默跳过不刷日志
+        if (/already registered/i.test(msg)) {
+          diag(`注册幂等跳过(已存在): ${t.name}`);
+          continue;
+        }
+        hasRegError = true;
+        ctx.logger?.warn?.(`[channel-tools] 注册失败 ${t.name}: ${msg}`);
+        diag(`注册失败: ${t.name} → ${msg}`);
+      }
+    }
+    if (hasRegError) {
+      // 不写签名（并删掉旧的）⇒ 下条消息会重新走一遍，失败的工具有机会自愈
+      builtinMountStateOf().delete(ctx as object);
+    } else {
+      builtinMountStateOf().set(ctx as object, { sig: mountSig });
     }
   }
   // 一行可验证的收尾日志（issue #94 的验收标准：从「能关」变成「能验证关了」）
   // ★ P1-3：ensureChannelTools 是**每条入站消息**调一次，全量打 info 会把日志淹掉。
   //   只在「本次有隐藏」或「隐藏集合变了」时打 info，其余降到 diag。
+  //   ★ Batch 3.4：跳过挂载的那几次不打日志（否则每条消息都刷一行）。
   const sig = skipped.join(',') || '(none)';
-  if (sig !== lastVisibilitySig) {
+  if (mountUnchanged) {
+    /* 没动工具表，不刷日志 */
+  } else if (sig !== lastVisibilitySig) {
     lastVisibilitySig = sig;
     if (skipped.length > 0) {
       ctx.logger?.info?.(`[channel-tools] 按配置隐藏 ${skipped.length} 个工具（${okCount}/${toolDefs.length} 已注册）: ${skipped.join(', ')}`);
@@ -4418,14 +4455,61 @@ var contextDropTool = defineTool({
 /** 上一次的隐藏集合签名（用于抑制重复 info 日志，见 P1-3） */
 let lastVisibilitySig = '';
 
-const builtinDisposerBuckets = new WeakMap<object, Map<string, () => void>>();
+/**
+ * 内置工具挂载缓存（Batch 3.4）—— 消除"每条消息 3× 全量 register"。
+ *
+ * 存哪：**必须 globalThis**（不止是模块变量）。
+ *   `hotReloadChannelTools` 用 `?hot=<mtime>` 动态 import 本模块 ⇒ 热刷后存在**两份模块实例**；
+ *   模块级变量各记各的 gen，`reloadAllChannelTools()` 改的那份静态 import 读不到 ⇒ 缓存失效失灵。
+ *   这与铁律 8 同款（disposer 也必须是 globalThis + WeakMap）。
+ *
+ * 失效条件（任一变化必须重挂）：
+ *   · `gen` 变了（`tools_reload` / 示例覆盖 / 显式刷新）
+ *   · 可见性配置变了（`config.visibility.tools` 的 JSON）
+ *   · 当前可见工具名集合变了
+ *
+ * ⚠️ 绝不"只拆不装"或"装完就忘"：只有「签名一致 **且** 桶里确实还有 disposer」才跳过 ——
+ *   后者是铁律 8 的防呆（曾出现"缓存记着注册过、实际早被宿主清空 ⇒ 该会话永久挂不上"）。
+ */
+interface BuiltinMountState {
+  sig: string;
+}
+
+const MOUNT_SIG_SYMBOL = Symbol.for('qqbot.builtinMount.sig');
+
+function builtinMountStateOf(): WeakMap<object, BuiltinMountState> {
+  const g = globalThis as unknown as Record<symbol, WeakMap<object, BuiltinMountState> | undefined>;
+  let w = g[MOUNT_SIG_SYMBOL];
+  if (!w) {
+    w = new WeakMap<object, BuiltinMountState>();
+    g[MOUNT_SIG_SYMBOL] = w;
+  }
+  return w;
+}
+
+/**
+ * 每个 agentCtx 的内置工具 disposer 桶。
+ *
+ * ★★ 评审 Major：必须挂 **globalThis**（不是模块级 WeakMap）——
+ *   `hotReloadChannelTools` 用 `?hot=<mtime>` 会加载出**第二份模块实例**，
+ *   模块级 WeakMap 在新实例里是空的 ⇒ ① `myDisposers.size > 0` 永远为假，
+ *   热刷后每条消息都重跑全量 register；② 旧实例里的 disposer 新实例拿不到，
+ *   后续隐藏工具时关不掉。用 `Symbol.for` 跨实例共享同一份。
+ */
+const DISPOSER_SYMBOL = Symbol.for('qqbot.builtinMount.disposers');
 
 function disposerBucketOf(ctx: unknown): Map<string, () => void> {
+  const g = globalThis as unknown as Record<symbol, WeakMap<object, Map<string, () => void>> | undefined>;
+  let store = g[DISPOSER_SYMBOL];
+  if (!store) {
+    store = new WeakMap<object, Map<string, () => void>>();
+    g[DISPOSER_SYMBOL] = store;
+  }
   const key = ctx as object;
-  let m = builtinDisposerBuckets.get(key);
+  let m = store.get(key);
   if (!m) {
     m = new Map();
-    builtinDisposerBuckets.set(key, m);
+    store.set(key, m);
   }
   return m;
 }
