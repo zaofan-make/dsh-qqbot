@@ -71,7 +71,9 @@
 ### 3.2 msg-index 修正（实锤：L88 淘汰不同步内存 Map；原文 ②③ 自相矛盾）
 
 - **原文 ②「防抖原子落盘」与 ③「返回前先落盘 seq+映射」自相矛盾**：每次返回前 `tmp+rename` 会让防抖完全失效，且 Windows 实时防护下比裸写更卡。
-- **改为「refs.json 标准 JSON + refs.wal.jsonl 伴生 WAL」**（`msgIndexFile()` 是对外导出的函数、`refs.json` 承诺可直接打开查 JSON，不能把它改成多行 JSONL）：短号分配只 `appendFileSync` 一行极小的 `{i,id,t,s,n}` 到同目录 **`refs.wal.jsonl`**（`s`/`n` = 发送者 ID/昵称，**必须保留**——USER-GUIDE 明确台账「带时间与发送者昵称，可直接打开查」）；加载 = 读 `refs.json` + 重放 WAL；满 `MSG_INDEX_MAX + 500` 或 flush 时原子写回 `refs.json` 再清空 WAL——同时满足「不卡盘」「崩溃不丢映射」「refs.json 格式 100% 向后兼容」。
+- **改为「refs.json 标准 JSON + refs.wal.jsonl 伴生 WAL」**（`msgIndexFile()` 是对外导出的函数、`refs.json` 承诺可直接打开查 JSON，不能把它改成多行 JSONL）：短号分配只 `appendFileSync` 一行极小的 `{w,i,id,t,s,n}` 到同目录 **`refs.wal.jsonl`**（`s`/`n` = 发送者 ID/昵称，**必须保留**——USER-GUIDE 明确台账「带时间与发送者昵称，可直接打开查」）；加载 = 读 `refs.json` + 重放 WAL；满 `MSG_INDEX_MAX + 500` 或 flush 时原子写回 `refs.json` 再清空 WAL——同时满足「不卡盘」「崩溃不丢映射」「refs.json 格式 100% 向后兼容」。
+- **WAL 幂等恢复（崩溃点：写完 refs.json、清 WAL 前）**：`refs.json` 头加 `walApplied`（已合并到的 WAL 记录序号），每行 WAL 记 `{w,...}`（`w` 单调递增）；重放只合并 `w > walApplied`。快照写回顺序 = 写 `refs.json`（含新 `walApplied`）→ 清空 WAL；中途崩溃重启重放也只合并未合并过的行，**不会重复入账/挤占 500 条配额**。验收：在「写完 refs.json、清 WAL 前」注入崩溃，重启后 entries 与 seq 不变。
+- **保留直接查询能力**：新会话首次登记时懒创建 `refs.json` 骨架（`{ seq: 0, entries: [], walApplied: 0 }`），保证 USER-GUIDE 承诺的「可直接打开查」路径始终存在；完整台账 = `refs.json` + `refs.wal.jsonl`，`USER-GUIDE.md` L1335 同步更新（补 WAL 语义与「快照可能落后于 WAL」的说明）。
 - **淘汰同步删 Map**：L88 截断旧条目时，必须同步从两个内存 Map 里 `delete` 被淘汰项；`idx→id` 的 key 统一转小写（对齐 `resolveMsgIndex` 大小写不敏感），否则双 Map 无限增长、还会命中已淘汰旧短号。
 
 ### 3.3 补充
@@ -140,7 +142,7 @@
 - **防抖期内 load 遇外改不能直接覆盖内存**：内存 `dirty === true`（有未落盘互动）时 `loadAff`/`loadAtt` 发现磁盘 `mtimeMs:size` 变了，必须先「磁盘为底 + 回放未落盘增量」，不能直接重读把待写缓存冲掉。
 - **`touchAffinity` 的 `reviews` 不是纯加法**：按本地自然日去重（`lastReviewDay`）——重放时 `msgs`/`mentions`/`replies` 累加，但 `reviews` 要按**实际待回放的互动日**合并：记录待回放期间涉及的日期集合（`dirtyDays`），重放时逐日检查磁盘是否已计入该日（磁盘 `lastReviewDay === 该日` 或已含该日记录）→ 已计入跳过、未计入才 `+1`。**不能只用 `disk.lastReviewDay !== dirty.lastReviewDay` 判断**：磁盘已计入周一、本地周一待写、周二外部写入后 disk 日期≠local 日期时会重复 +1。
 - **`attitude.ts` 不是线性计数器**：`a` 是带阻尼/限幅的事件更新值（L265 注释明确提到手工改 `attitude.json` 调分测试）——外改冲突用 `dirtyKeys` 按人合并：没动过的人全盘保留磁盘人工修改，动过的人再处理。
-- **同步 `flush*` 导出（防单测变红）**：`local-signals` / `attitude` / `intimacy-ledger` 三者统一导出同步 `flushAff()` / `flushAtt()` / `flushLedger()`（供 `dispose()`、退出兜底与单测调用）；现有 `four-source.test.ts` L127/L167 是「写完态度立刻 `readFileSync('attitude.json')`」——防抖后必须在这两处补 `flushAttitude()` 再断言，否则测试直接变红。
+- **同步 `flush*` 导出（防单测变红）**：`local-signals` / `attitude` / `intimacy-ledger` 三者统一导出同步 `flushAffinity()` / `flushAttitude()` / `flushLedger()`（供 `dispose()`、退出兜底与单测调用）；现有 `four-source.test.ts` L127/L167 是「写完态度立刻 `readFileSync('attitude.json')`」——防抖后必须在这两处补 `flushAttitude()` 再断言，否则测试直接变红。
 
 ### 3.2 压缩原子写 & 旧文件兼容（msg-content-cache.ts:129-137）
 
