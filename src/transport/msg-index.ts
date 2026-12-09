@@ -321,6 +321,11 @@ export function registerMsgIndex(
 export function flushMsgIndex(dataRoot: string, scope: string, targetId: string): void {
   const file = msgIndexFile(dataRoot, scope, targetId);
   const st = loadState(file);
+  // ★ 评审 Minor：**加载不完整时绝不能 compact** ——
+  //   场景：快照有 A、WAL 有尚未合并的 B，WAL 读失败会返回"含 A 的 incomplete 状态"；
+  //   这时若 compact 成功，会清空 WAL，把 B 永久删掉。
+  //   保留完整状态的正常刷新，不完整的等下次重新加载。
+  if (st.incomplete) return;
   if (st.entries.length > 0) compact(file, st);
 }
 
