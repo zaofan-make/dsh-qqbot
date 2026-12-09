@@ -8,7 +8,7 @@
  *   ④ 磁盘被外部改了 → 能正确重读（不被缓存写回"复活"）
  *   ⑤ 外部改 + 内存待写 → 合并（双方都不丢）
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -158,5 +158,44 @@ describe('Batch 3.1：热路径写盘防抖', () => {
     };
     expect(after.map['person:a']).toBeUndefined();     // ★ 不复活
     expect(after.map['person:b']?.msgs).toBe(2);       // 1(盘) + 1(增量)
+  });
+
+  it('跨午夜：B 的复习日期不会误扣 A 的 reviews（评审 Minor）', () => {
+    vi.useFakeTimers();
+    try {
+      const root = freshRoot();
+      // 周一 23:00：A 互动一次 → reviews=1、lastReviewDay=周一；落盘
+      vi.setSystemTime(new Date('2026-12-07T23:00:00'));
+      touchAffinity(root, 'person:a', { name: 'A' });
+      flushAffinity(root);
+
+      // 周一 23:30：B 互动一次（进入脏窗口，B 的待回放日期 = 周一）
+      vi.setSystemTime(new Date('2026-12-07T23:30:00'));
+      touchAffinity(root, 'person:b', { name: 'B' });
+
+      // 周二 00:10：A 也在周二首次互动（reviews 1 → 2，待回放日期 = 周二）
+      vi.setSystemTime(new Date('2026-12-08T00:10:00'));
+      touchAffinity(root, 'person:a', { name: 'A' });
+
+      // 外部只改 B（触发合并）
+      const file = affFile(root);
+      const raw = JSON.parse(readFileSync(file, 'utf8')) as {
+        map: Record<string, { name?: string }>;
+      };
+      const b = raw.map['person:b'];
+      if (b) b.name = 'B-外部改';
+      writeFileSync(file, JSON.stringify(raw), 'utf8');
+
+      flushAffinity(root);
+
+      const after = JSON.parse(readFileSync(file, 'utf8')) as {
+        map: Record<string, { reviews?: number; lastReviewDay?: string }>;
+      };
+      // A 周二那次是真实新增，不能被"整份文件共用一个日期集合"误扣
+      expect(after.map['person:a']?.reviews).toBe(2);
+      expect(after.map['person:a']?.lastReviewDay).toBe('2026-12-08');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
