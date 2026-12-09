@@ -14,7 +14,7 @@
  */
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from 'node:fs';
-import { writeFile } from 'node:fs/promises';
+import { rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { lookupImagePath, rememberImagePath } from '../features/image-path-cache.js';
 /** 一次最多预取几张（防有人引用一堆图拖慢入站） */
@@ -55,12 +55,42 @@ function extOf(a) {
     const m = name.match(/\.(jpe?g|png|gif|webp|bmp)$/i);
     return m && m[1] ? '.' + m[1].toLowerCase() : '.jpg';
 }
+/** 按最终路径共享的「在途写入」—— 同进程并发 peer 引用同内容时只落一次盘 */
+const inflightWrites = new Map();
+/** 写唯一临时文件再原子发布（同路径并发时共享同一个 Promise） */
+async function publishFile(file, buf) {
+    const existing = inflightWrites.get(file);
+    if (existing) {
+        await existing;
+        return;
+    }
+    const task = (async () => {
+        const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+        try {
+            await writeFile(tmp, buf);
+            await rename(tmp, file);
+        }
+        finally {
+            try {
+                await unlink(tmp);
+            }
+            catch { /* rename 成功后已不存在 */ }
+        }
+    })();
+    inflightWrites.set(file, task);
+    try {
+        await task;
+    }
+    finally {
+        inflightWrites.delete(file);
+    }
+}
 /**
  * 把被引用的图片预取到本地（幂等；已缓存/非图片/非 http 的直接跳过）。
  *
  * ★ Batch 3.3：**并发下载**（原来 `for + await` 串行，引用 3 张图要 3 个 RTT 串起来）。
- *   用 `Promise.allSettled` 并发，写盘也改成异步（`fs.promises.writeFile`，不阻塞事件循环）。
- *   单张失败只影响自己（allSettled），不会拖垮整批。
+ * ★ 评审 Minor：**按缺口分批补位** —— 原来 `slice(0, MAX_IMAGES)` 取前 3 个候选，
+ *   一旦某个 404，它仍占掉一个名额，后面可用的图不会被尝试（和"最多成功 N 张"的语义不符）。
  * @returns 成功预取的张数
  */
 export async function prefetchQuoteImages(quote, dataRoot, logger) {
@@ -75,15 +105,24 @@ export async function prefetchQuoteImages(quote, dataRoot, logger) {
         pruneOldReferenced(join(dataRoot, '.qqbot', 'referenced'));
     }
     catch { /* 清理失败不影响预取 */ }
-    // 先剔掉「不用下」的（非 http / 非图 / 已缓存），再取前 MAX_IMAGES ——
-    // 保持原语义「最多成功预取 N 张图」，而不是「只看前 N 个附件」。
+    // 先剔掉「不用下」的（非 http / 非图 / 已缓存）
     const candidates = atts.filter((a) => {
         const url = String(a?.url ?? '').trim();
         return /^https?:\/\//i.test(url) && isImageAtt(a) && !lookupImagePath(url);
     });
-    const picked = candidates.slice(0, MAX_IMAGES);
-    const results = await Promise.allSettled(picked.map((a) => prefetchOne(a, dataRoot, logger)));
-    return results.filter((r) => r.status === 'fulfilled' && r.value === true).length;
+    // 分批补位：每轮只并发「还差几张」，失败的不占名额，直到凑满 MAX_IMAGES 或候选耗尽
+    let cursor = 0;
+    let succ = 0;
+    while (succ < MAX_IMAGES && cursor < candidates.length) {
+        const need = MAX_IMAGES - succ;
+        const batch = candidates.slice(cursor, cursor + need);
+        cursor += batch.length;
+        if (batch.length === 0)
+            break;
+        const results = await Promise.allSettled(batch.map((a) => prefetchOne(a, dataRoot, logger)));
+        succ += results.filter((r) => r.status === 'fulfilled' && r.value === true).length;
+    }
+    return succ;
 }
 /** 预取单张（失败返回 false，不抛） */
 async function prefetchOne(a, dataRoot, logger) {
@@ -109,9 +148,12 @@ async function prefetchOne(a, dataRoot, logger) {
         mkdirSync(dir, { recursive: true });
         const sha1 = createHash('sha1').update(buf).digest('hex').slice(0, 12);
         const file = join(dir, sha1 + extOf(a));
-        // ★ 内容寻址：同内容只写一次（原来每次都 writeFileSync 覆盖同名文件，白写）
+        // ★ 内容寻址：同内容只写一次。
+        //   ★★ 评审 Minor：**不能把"文件存在"当"写完成"** —— 另一个 peer 的异步写可能已创建文件
+        //   但还没写完（大小 0），此时直接 remember 会把半截路径交给引用文本。
+        //   `publishFile` 用「唯一 tmp + rename 原子发布」+ 同路径共享在途 Promise。
         if (!existsSync(file))
-            await writeFile(file, buf);
+            await publishFile(file, buf);
         rememberImagePath(url, file);
         logger?.debug?.(`[引用图片预取] 已落盘 ${file} (${buf.length}B)`);
         return true;

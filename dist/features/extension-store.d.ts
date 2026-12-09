@@ -93,7 +93,9 @@ export interface ExtensionToolDef {
 /** 清扩展工具扫描缓存（`tools_reload` / 示例覆盖 / 测试用）。不传 dataRoot = 全清。 */
 export declare function clearExtensionToolsCache(dataRoot?: string): void;
 /** 扫描并加载扩展工具目录(P4.2; 由 channel-tools 在注册时调用) */
-export declare function loadExtensionTools(cwd: string | undefined, logger: Logger): Promise<ExtensionToolDef[]>;
+export declare function loadExtensionTools(cwd: string | undefined, logger: Logger, 
+/** 重扫深度（评审 Minor：在途扫描被 clear 作废后最多重扫一次，防死循环） */
+attempt?: number): Promise<ExtensionToolDef[]>;
 /** botplay 自定义事件模块目录(相对数据根) */
 export declare function botplayExtensionsDir(dataRoot: string): string;
 /**

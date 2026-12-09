@@ -271,11 +271,13 @@ interface ExtToolsCacheEntry {
 }
 const extToolsCache = new Map<string, ExtToolsCacheEntry>();
 /**
- * 扫描代次（评审 Minor）：每个目录一个自增计数。
- * 覆盖示例/`tools_reload` 调 `clearExtensionToolsCache` 时递增 —— 让**正在扫的旧批次**
- * 在完成时发现自己已过期，不把旧定义写回缓存（否则它会覆盖刚铺好的新文件）。
+ * 扫描代次（评审 Minor）：**模块级单调递增数字**。
+ *
+ * 原来用 `Map<目录, number>`：全清（`reloadAllChannelTools` 调无参版）走 `Map.clear()` 后，
+ * 在途扫描的 `genAtStart`（`?? 0`）与 `get(key) ?? 0` 都是 `0` ⇒ `0 !== 0` 为 false，
+ * 旧结果不会被作废、仍会写回缓存。改成全局数字后，全清/单清都 100% 生效。
  */
-const extScanGen = new Map<string, number>();
+let extScanGen = 0;
 const EXT_TOOLS_TTL_MS = 4000;
 
 /** 缓存键：与 `scanExtFiles` 同口径（resolve）+ Windows 盘符统一小写 */
@@ -291,11 +293,10 @@ function extCacheKeyOf(p: string): string {
 
 /** 清扩展工具扫描缓存（`tools_reload` / 示例覆盖 / 测试用）。不传 dataRoot = 全清。 */
 export function clearExtensionToolsCache(dataRoot?: string): void {
-  if (dataRoot === undefined) { extToolsCache.clear(); extScanGen.clear(); return; }
-  const key = extCacheKeyOf(dataRoot);
-  extToolsCache.delete(key);
-  // ★ 评审 Minor：同时递增代次，让"正在扫的旧批次"作废，别把旧定义写回缓存
-  extScanGen.set(key, (extScanGen.get(key) ?? 0) + 1);
+  // ★ 评审 Bug：无论全清还是单清都先递增代次 —— 全清时不能 `clear()`（会让在途扫描漏判）
+  extScanGen += 1;
+  if (dataRoot === undefined) { extToolsCache.clear(); return; }
+  extToolsCache.delete(extCacheKeyOf(dataRoot));
 }
 
 /** 扫描并加载扩展工具目录(P4.2; 由 channel-tools 在注册时调用) */
@@ -319,7 +320,7 @@ export async function loadExtensionTools(
   const hit = extToolsCache.get(cacheKey);
   if (hit && now - hit.at < EXT_TOOLS_TTL_MS) return hit.defs;
   // 记下扫描开始时的代次：扫完若被 clear 过（代次变了），这批结果已过期
-  const genAtStart = extScanGen.get(cacheKey) ?? 0;
+  const genAtStart = extScanGen;
 
   const hits = scanExtFiles(base, 'tools', ALLOWED_EXT);
   const out: ExtensionToolDef[] = [];
@@ -346,7 +347,7 @@ export async function loadExtensionTools(
   }
   // ★ 评审 Minor：扫描期间被 clear 过（覆盖示例/热刷）→ 这批结果已过期。
   //   先尝试**重扫一次**（最多一次，防死循环）；仍变就直接返回最新结果、不写缓存。
-  if ((extScanGen.get(cacheKey) ?? 0) !== genAtStart) {
+  if (extScanGen !== genAtStart) {
     if (attempt < 1) return loadExtensionTools(cwd, logger, attempt + 1);
     return out;
   }

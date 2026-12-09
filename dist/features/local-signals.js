@@ -115,6 +115,19 @@ export const AFFINITY_MAX = 2000;
 function affPath(dataRoot) {
     return join(dataRoot, '.qqbot', 'affinity.json');
 }
+/** 两条台账是否完全一致（用于判断"这条自上次落盘后动过没有"） */
+function affinityEntryEqual(a, b) {
+    if (!a || !b)
+        return a === b;
+    return a.msgs === b.msgs
+        && a.mentions === b.mentions
+        && a.replies === b.replies
+        && (a.reviews ?? 0) === (b.reviews ?? 0)
+        && (a.strength ?? 0) === (b.strength ?? 0)
+        && a.lastAt === b.lastAt
+        && (a.name ?? '') === (b.name ?? '')
+        && (a.lastReviewDay ?? '') === (b.lastReviewDay ?? '');
+}
 /**
  * 外改冲突合并（Batch 3.1）：**磁盘为底，回放内存增量**。
  *
@@ -122,31 +135,41 @@ function affPath(dataRoot) {
  * 为什么不能「整份累加」：内存里本来就含已落盘的部分，会双计。
  * ⇒ 用 `base`（上次落盘快照）算增量。
  *
- * `reviews` 特殊：它是**按本地自然日去重**的，重放时不能直接加——
- * 磁盘若已计入那一天，再加一次就重复了（评审用例：磁盘已算周一、本地周一待写、
- * 周二外部写入后 disk 日期 ≠ local 日期）。
+ * `reviews` 特殊：它是**按本地自然日去重**的，重放时不能直接加。
+ *   `days` 是**按人**分桶的待回放日期（评审 Minor）—— 只扣「这个人自己」与磁盘重叠的那一天，
+ *   扣完就从集合里删掉（防同一批日期在后续合并里被二次抵扣）。
  */
 function mergeAffinity(disk, mem, base, days) {
     const map = { ...disk.map };
     for (const [k, m] of Object.entries(mem.map)) {
         const d = map[k];
+        const b = base.map[k];
+        // ★★ 评审 Major：先把「内存里这条自上次落盘后**没动过**」一刀切在前面 ——
+        //   这类条目一律**以磁盘为准**（外部删掉的不复活、改过 name / 调低 strength、lastAt 的不被冲回旧值）。
+        if (b && affinityEntryEqual(m, b))
+            continue;
         if (!d) {
+            // 内存里动过、磁盘上没有 → 是外部删了它，但之后确实又有新互动 ⇒ 重新写回
             map[k] = m;
             continue;
         }
-        const b = base.map[k];
         const out = { ...d };
         out.msgs = d.msgs + Math.max(0, m.msgs - (b?.msgs ?? 0));
         out.mentions = d.mentions + Math.max(0, m.mentions - (b?.mentions ?? 0));
         out.replies = d.replies + Math.max(0, m.replies - (b?.replies ?? 0));
-        const added = Math.max(0, (m.reviews ?? 0) - (b?.reviews ?? 0));
-        let extra = added;
-        if (added > 0 && days.has(String(d.lastReviewDay ?? '')))
+        let extra = Math.max(0, (m.reviews ?? 0) - (b?.reviews ?? 0));
+        const myDays = days.get(k);
+        const diskDay = String(d.lastReviewDay ?? '');
+        if (extra > 0 && myDays && diskDay && myDays.has(diskDay)) {
             extra -= 1;
+            // ★ 抵扣过就删：否则同一批日期在后续合并里会被二次抵扣
+            myDays.delete(diskDay);
+        }
         out.reviews = (d.reviews ?? 0) + Math.max(0, extra);
         out.lastAt = Math.max(d.lastAt ?? 0, m.lastAt ?? 0);
         out.firstAt = (d.firstAt && m.firstAt) ? Math.min(d.firstAt, m.firstAt) : (d.firstAt || m.firstAt);
-        out.name = m.name ?? d.name;
+        // ★ 评审 Minor：只有"这个人自己的昵称确实改过"才覆盖磁盘；否则保留外改的新名字
+        out.name = (m.name && m.name !== b?.name) ? m.name : (d.name ?? m.name);
         out.strength = Math.max(d.strength ?? 0, m.strength ?? 0);
         out.lastReview = Math.max(d.lastReview ?? 0, m.lastReview ?? 0);
         if (String(m.lastReviewDay ?? '') > String(d.lastReviewDay ?? ''))
@@ -200,8 +223,8 @@ const affStore = new DebouncedJsonStore({
 function loadAff(dataRoot) {
     return affStore.load(dataRoot);
 }
-function saveAff(dataRoot, data, day) {
-    affStore.save(dataRoot, data, day);
+function saveAff(dataRoot, data, touched) {
+    affStore.save(dataRoot, data, touched);
 }
 /**
  * 立刻同步落盘（Batch 3.1）。
@@ -230,17 +253,20 @@ export function touchAffinity(dataRoot, key, opts = {}) {
         //   于是"今天来过没有"会在早上 8 点整莫名翻页（同一天被切成两段 → reviews 虚高/漏算）。
         //   改成**本地日期**（YYYY-MM-DD）。
         const day = localDayKey(now);
+        let reviewedToday = false;
         if ((cur.lastReviewDay ?? '') !== day) {
             cur.reviews = (cur.reviews ?? 0) + 1;
             cur.lastReviewDay = day;
+            reviewedToday = true;
         }
         cur.strength = 1; // 刚有互动 → 强度回满
         if (opts.name)
             cur.name = String(opts.name).slice(0, 40);
         cur.lastAt = now;
         data.map[key] = cur;
-        // 带上 day：外改合并时靠它判断「这一天是不是已经算过复习」。
-        saveAff(dataRoot, data, day);
+        // ★ 只有**真正让 reviews +1** 时才记待回放日期（评审 Minor）：
+        //   同一天刷屏不该往集合里塞日期，否则合并时可能误扣。
+        saveAff(dataRoot, data, reviewedToday ? { key, day } : undefined);
     }
     catch { /* ignore */ }
 }

@@ -8,7 +8,7 @@
  *       msg_id → message_reference 以"引用"形式发出。
  * 容量: 每个 peer 目录上限 500 条, 超出 FIFO 淘汰最旧(旧消息本就难再引用)。
  */
-import { appendFileSync, closeSync, mkdirSync, openSync, readFileSync, readSync, statSync, truncateSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, truncateSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { writeJsonAtomic } from '../shared/debounced-json.js';
 /** 每个 peer 台账上限(超出丢最旧) */
@@ -35,32 +35,59 @@ function walFileOf(file) {
  *
  * 进程在 `appendFileSync` 中途被杀会留下残片；不截断就继续 append，
  * 新记录会跟残片拼成一整行坏 JSON ⇒ 那条新短号重启后永远解析不出来。
- * 重放侧也会丢坏行（双保险）。
+ *
+ * ★ 评审 Major：**先 `closeSync(fd)` 再 `truncateSync`** —— Windows 上对仍被打开的句柄
+ *   做按路径截断容易撞 `EBUSY`/`EPERM`。
+ * ★ 返回 boolean：失败时调用方必须保留 `walReady=false`，下条消息继续重试；
+ *   原来吞掉异常还无条件标 ready，截断失败一次后坏尾巴会被新记录拼坏。
+ * ★ 从尾部**往前按 4KB 块续找**最后一个换行（不再只读尾部 4KB 就清零）。
  */
 function truncatePartialTail(file) {
+    let keep = -1;
+    let size = 0;
     try {
         const st = statSync(file);
-        if (st.size === 0)
-            return;
-        const len = Math.min(4096, st.size);
-        const buf = Buffer.alloc(len);
+        size = st.size;
+        if (size === 0)
+            return true; // 空文件无需截断
         const fd = openSync(file, 'r');
         try {
-            readSync(fd, buf, 0, len, st.size - len);
+            const CHUNK = 4096;
+            let pos = size;
+            while (pos > 0) {
+                const len = Math.min(CHUNK, pos);
+                pos -= len;
+                const buf = Buffer.alloc(len);
+                readSync(fd, buf, 0, len, pos);
+                const idx = buf.lastIndexOf(0x0a);
+                if (idx >= 0) {
+                    keep = pos + idx + 1;
+                    break;
+                }
+            }
+            if (keep < 0)
+                keep = 0; // 整个文件都没有换行 = 全残 → 清零
         }
         finally {
             closeSync(fd);
         }
-        const idx = buf.lastIndexOf(0x0a);
-        if (idx < 0) {
-            truncateSync(file, 0);
-            return;
-        } // 整个文件都没有换行 = 全残
-        const keep = st.size - len + idx + 1;
-        if (keep < st.size)
-            truncateSync(file, keep);
     }
-    catch { /* 文件不存在/读不了 → 忽略 */ }
+    catch (e) {
+        // ★ 评审 Bug：新会话**第一次写 WAL 时文件还不存在** —— ENOENT 不是失败，直接算"无需截断"，
+        //   否则第一条消息会因为 walReady=false 被守卫跳过、永远写不进 WAL。
+        if (e?.code === 'ENOENT')
+            return true;
+        return false; // 其他错误：让调用方保留下次重试
+    }
+    if (keep >= size)
+        return true; // 没有残片
+    try {
+        truncateSync(file, keep);
+        return true;
+    }
+    catch {
+        return false;
+    }
 }
 function loadState(file) {
     const hit = mem.get(file);
@@ -83,35 +110,45 @@ function loadState(file) {
     }
     catch { /* 首次/文件损坏 → 空台账 */ }
     // 重放 WAL：只认完整行（坏行是 append 中途崩的残片）+ 只合并 w > walApplied（幂等）
+    // ★★ 评审 Major：**不要在这里截断** ——
+    //   ① `resolveMsgIndex` 会走 loadState，只读路径不该改盘；
+    //   ② 重放已经用 lastNl 只吃完整行，残片不会污染结果。
+    //   截断交给下一次 `registerMsgIndex`（截成功才把 walReady 置 true；失败下条继续重试）。
     let lastW = walApplied;
     try {
         const raw = readFileSync(walFileOf(file), 'utf8');
-        for (const line of raw.split(NL)) {
-            const s = line.trim();
-            if (!s)
-                continue;
-            let r;
-            try {
-                r = JSON.parse(s);
+        // ★ 评审 Minor：**只重放以换行结尾的记录** —— 与截断用同一套完整行边界。
+        //   （否则崩溃只丢了最后一个换行时，JSON.parse 仍会接受尾行；重复登记能返回短号，
+        //    但下一条新消息会把它截掉 ⇒ 重启后同一短号解析不出来。）
+        const lastNl = raw.lastIndexOf(NL);
+        if (lastNl >= 0) {
+            for (const line of raw.slice(0, lastNl).split(NL)) {
+                const s = line.trim();
+                if (!s)
+                    continue;
+                let r;
+                try {
+                    r = JSON.parse(s);
+                }
+                catch {
+                    continue;
+                }
+                if (!r || typeof r.w !== 'number' || !r.i || !r.id)
+                    continue;
+                if (r.w <= walApplied)
+                    continue; // 快照已含
+                entries.push({ i: String(r.i), id: String(r.id), t: String(r.t ?? ''), s: r.s, n: r.n });
+                lastW = Math.max(lastW, r.w);
+                // ★ 关键：快照还没生成时 seq 只能从 WAL 恢复 —— 否则每次 load 都从 0 起，
+                //   短号会**重复分配**（实测 h3 拿到和 h1 一样的号）。
+                const q = typeof r.q === 'number' ? r.q : decodeSeq(r.i);
+                if (q !== undefined && Number.isFinite(q))
+                    seq = Math.max(seq, q);
             }
-            catch {
-                continue;
-            }
-            if (!r || typeof r.w !== 'number' || !r.i || !r.id)
-                continue;
-            if (r.w <= walApplied)
-                continue; // 快照已含
-            entries.push({ i: String(r.i), id: String(r.id), t: String(r.t ?? ''), s: r.s, n: r.n });
-            lastW = Math.max(lastW, r.w);
-            // ★ 关键：快照还没生成时 seq 只能从 WAL 恢复 —— 否则每次 load 都从 0 起，
-            //   短号会**重复分配**（实测 h3 拿到和 h1 一样的号）。
-            const q = typeof r.q === 'number' ? r.q : decodeSeq(r.i);
-            if (q !== undefined && Number.isFinite(q))
-                seq = Math.max(seq, q);
         }
     }
     catch { /* 没有 WAL */ }
-    const st = { seq, entries, lastW };
+    const st = { seq, entries, lastW, walReady: false, compactFailCount: 0, compactRetryAfter: 0 };
     mem.set(file, st);
     return st;
 }
@@ -121,14 +158,23 @@ function loadState(file) {
  */
 function compact(file, st) {
     const keep = st.entries.slice(-MSG_INDEX_MAX);
-    const data = { seq: st.seq, entries: keep, walApplied: st.lastW };
-    writeJsonAtomic(file, JSON.stringify(data));
-    try {
-        // 新会话首次登记时就建 refs.json 骨架（保证「可直接打开查」的路径一直在）
-        writeFileSync(walFileOf(file), '', 'utf8');
-    }
-    catch { /* ignore */ }
+    // ★ 评审 Minor：**先裁内存** —— 快照写失败时也要裁，否则数组一直超限、
+    //   每条消息的 `entries.find` 都在超限数组上线性扫描。
     st.entries = keep;
+    const data = { seq: st.seq, entries: keep, walApplied: st.lastW };
+    try {
+        writeJsonAtomic(file, JSON.stringify(data));
+        writeFileSync(walFileOf(file), '', 'utf8');
+        st.walReady = true; // WAL 已清空 → 没有残片可截
+        st.compactFailCount = 0;
+        st.compactRetryAfter = 0;
+    }
+    catch {
+        // 快照写失败：**不清 WAL**、内存已裁（性能不退化）；退避后再试
+        st.walReady = false;
+        st.compactFailCount += 1;
+        st.compactRetryAfter = Date.now() + Math.min(60_000, 5_000 * st.compactFailCount);
+    }
 }
 function pad2(n) {
     return String(n).padStart(2, '0');
@@ -162,6 +208,16 @@ export function registerMsgIndex(dataRoot, scope, targetId, msgId, meta) {
     const dup = st.entries.find((e) => e.id === id);
     if (dup)
         return dup.i;
+    // ★ 评审 Minor：**新会话首次登记就建 `refs.json` 骨架** ——
+    //   USER-GUIDE 承诺「可直接打开查」，不能等到第 1001 条压缩时才存在。
+    //   用 `flag: 'wx'` 独占创建：已存在就抛 EEXIST 并被吞掉，绝不会竞态覆盖已有快照。
+    try {
+        if (!existsSync(file)) {
+            mkdirSync(dirname(file), { recursive: true });
+            writeFileSync(file, JSON.stringify({ seq: 0, entries: [], walApplied: 0 }), { flag: 'wx' });
+        }
+    }
+    catch { /* EEXIST / 写失败 → 忽略 */ }
     const now = new Date();
     st.seq += 1;
     const idx = `${pad2(now.getMonth() + 1)}${pad2(now.getDate())}${st.seq.toString(36)}`;
@@ -172,11 +228,21 @@ export function registerMsgIndex(dataRoot, scope, targetId, msgId, meta) {
     try {
         const wal = walFileOf(file);
         mkdirSync(dirname(wal), { recursive: true });
-        truncatePartialTail(wal);
-        appendFileSync(wal, JSON.stringify({ w: st.lastW, q: st.seq, ...entry }) + NL, 'utf8');
+        // ★★ 评审 Major：只在"还没截成功过"时截；**返回 false 就保持未就绪**，下条继续重试
+        if (!st.walReady)
+            st.walReady = truncatePartialTail(wal);
+        // ★ 评审 Bug：截断失败（残片没清掉）时**绝不能 append** —— 否则新记录会拼在坏尾巴后面写坏。
+        //   短号仍在内存里（resolve 查得到），等权限恢复后下条再截断 + 补写。
+        if (st.walReady) {
+            appendFileSync(wal, JSON.stringify({ w: st.lastW, q: st.seq, ...entry }) + NL, 'utf8');
+        }
     }
-    catch { /* append 失败不阻塞消息流 */ }
-    if (st.entries.length > MSG_INDEX_MAX + HYSTERESIS) {
+    catch {
+        // append 失败 → 可能留下残片，下次 append 前重截；不阻塞消息流
+        st.walReady = false;
+    }
+    // ★ 评审 Minor：压缩带**退避** —— 快照连续写失败时别每条消息都重试一次坏盘
+    if (st.entries.length > MSG_INDEX_MAX + HYSTERESIS && Date.now() >= st.compactRetryAfter) {
         try {
             compact(file, st);
         }

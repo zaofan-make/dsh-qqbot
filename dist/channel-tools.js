@@ -3786,11 +3786,18 @@ export async function apply(ctx, opts) {
     const visibleDefs = toolDefs.filter((t) => toolVisible(t.name, t.scope, opts?.config));
     const mountSig = `${builtinMountGen()}|${JSON.stringify(opts?.config?.visibility?.tools ?? null)}|${visibleDefs.map((t) => t.name).join(',')}`;
     const prevMount = builtinMountStateOf().get(ctx);
-    const mountUnchanged = prevMount?.sig === mountSig && myDisposers.size > 0;
+    // ★ 评审 Major：`visibleDefs.length === 0`（用户把内置工具全隐藏了）时桶本来就是空的，
+    //   不能因为 `size === 0` 就每回合空转重挂一次。
+    const mountUnchanged = prevMount?.sig === mountSig
+        && (myDisposers.size > 0 || visibleDefs.length === 0);
     if (mountUnchanged) {
         diag(`内置工具签名未变(${visibleDefs.length} 个)，跳过重复挂载`);
     }
     else {
+        // ★ 评审 Major：只要有一个工具**真的注册失败**（不是 already registered），
+        //   就不能缓存签名 —— 否则下条消息看到「签名相同 + 桶非空」直接跳过，
+        //   失败的那个工具永远不会自动重试（显式 /tools-reload 才能救）。
+        let hasRegError = false;
         for (const t of toolDefs) {
             if (!toolVisible(t.name, t.scope, opts?.config)) {
                 const stale = myDisposers.get(t.name);
@@ -3821,11 +3828,18 @@ export async function apply(ctx, opts) {
                     diag(`注册幂等跳过(已存在): ${t.name}`);
                     continue;
                 }
+                hasRegError = true;
                 ctx.logger?.warn?.(`[channel-tools] 注册失败 ${t.name}: ${msg}`);
                 diag(`注册失败: ${t.name} → ${msg}`);
             }
         }
-        builtinMountStateOf().set(ctx, { sig: mountSig });
+        if (hasRegError) {
+            // 不写签名（并删掉旧的）⇒ 下条消息会重新走一遍，失败的工具有机会自愈
+            builtinMountStateOf().delete(ctx);
+        }
+        else {
+            builtinMountStateOf().set(ctx, { sig: mountSig });
+        }
     }
     // 一行可验证的收尾日志（issue #94 的验收标准：从「能关」变成「能验证关了」）
     // ★ P1-3：ensureChannelTools 是**每条入站消息**调一次，全量打 info 会把日志淹掉。
@@ -4679,7 +4693,6 @@ var contextDropTool = defineTool({
  */
 /** 上一次的隐藏集合签名（用于抑制重复 info 日志，见 P1-3） */
 let lastVisibilitySig = '';
-const builtinDisposerBuckets = new WeakMap();
 const MOUNT_SIG_SYMBOL = Symbol.for('qqbot.builtinMount.sig');
 function builtinMountStateOf() {
     const g = globalThis;
@@ -4690,12 +4703,28 @@ function builtinMountStateOf() {
     }
     return w;
 }
+/**
+ * 每个 agentCtx 的内置工具 disposer 桶。
+ *
+ * ★★ 评审 Major：必须挂 **globalThis**（不是模块级 WeakMap）——
+ *   `hotReloadChannelTools` 用 `?hot=<mtime>` 会加载出**第二份模块实例**，
+ *   模块级 WeakMap 在新实例里是空的 ⇒ ① `myDisposers.size > 0` 永远为假，
+ *   热刷后每条消息都重跑全量 register；② 旧实例里的 disposer 新实例拿不到，
+ *   后续隐藏工具时关不掉。用 `Symbol.for` 跨实例共享同一份。
+ */
+const DISPOSER_SYMBOL = Symbol.for('qqbot.builtinMount.disposers');
 function disposerBucketOf(ctx) {
+    const g = globalThis;
+    let store = g[DISPOSER_SYMBOL];
+    if (!store) {
+        store = new WeakMap();
+        g[DISPOSER_SYMBOL] = store;
+    }
     const key = ctx;
-    let m = builtinDisposerBuckets.get(key);
+    let m = store.get(key);
     if (!m) {
         m = new Map();
-        builtinDisposerBuckets.set(key, m);
+        store.set(key, m);
     }
     return m;
 }

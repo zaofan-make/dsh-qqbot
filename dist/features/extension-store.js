@@ -22,7 +22,7 @@ import { readdirSync, statSync, existsSync, mkdirSync, copyFileSync, readFileSyn
 import { randomUUID } from 'node:crypto';
 import { absCwdOf } from '../util/abs-path.js';
 import { scanExtFiles } from './ext-packs.js';
-import { join, dirname, extname, basename } from 'node:path';
+import { join, dirname, extname, basename, resolve } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { bumpBuiltinMountGen } from '../shared/mount-gen.js';
 /** 扩展命令目录名(相对 cwd) */
@@ -171,35 +171,57 @@ function normalizeToolModule(mod, file, logger) {
     }
 }
 const extToolsCache = new Map();
+/**
+ * 扫描代次（评审 Minor）：**模块级单调递增数字**。
+ *
+ * 原来用 `Map<目录, number>`：全清（`reloadAllChannelTools` 调无参版）走 `Map.clear()` 后，
+ * 在途扫描的 `genAtStart`（`?? 0`）与 `get(key) ?? 0` 都是 `0` ⇒ `0 !== 0` 为 false，
+ * 旧结果不会被作废、仍会写回缓存。改成全局数字后，全清/单清都 100% 生效。
+ */
+let extScanGen = 0;
 const EXT_TOOLS_TTL_MS = 4000;
+/** 缓存键：与 `scanExtFiles` 同口径（resolve）+ Windows 盘符统一小写 */
+function extCacheKeyOf(p) {
+    let k = p;
+    try {
+        k = resolve(p);
+        // ★ 评审 Minor：Windows 盘符大小写不敏感（`d:\x` 与 `D:\x` 是同一目录），统一小写防分裂
+        if (process.platform === 'win32')
+            k = k.toLowerCase();
+    }
+    catch { /* 保持原样 */ }
+    return k;
+}
 /** 清扩展工具扫描缓存（`tools_reload` / 示例覆盖 / 测试用）。不传 dataRoot = 全清。 */
 export function clearExtensionToolsCache(dataRoot) {
+    // ★ 评审 Bug：无论全清还是单清都先递增代次 —— 全清时不能 `clear()`（会让在途扫描漏判）
+    extScanGen += 1;
     if (dataRoot === undefined) {
         extToolsCache.clear();
         return;
     }
-    let key = dataRoot;
-    try {
-        key = absCwdOf(dataRoot) || dataRoot;
-    }
-    catch { /* 保持原样 */ }
-    extToolsCache.delete(key);
+    extToolsCache.delete(extCacheKeyOf(dataRoot));
 }
 /** 扫描并加载扩展工具目录(P4.2; 由 channel-tools 在注册时调用) */
-export async function loadExtensionTools(cwd, logger) {
+export async function loadExtensionTools(cwd, logger, 
+/** 重扫深度（评审 Minor：在途扫描被 clear 作废后最多重扫一次，防死循环） */
+attempt = 0) {
     // ★ 2026-10-24：内置 tools 目录 + 所有扩展包的 tools/（cwd 实参 = 插件数据根 dataRoot）
     const base = cwd || process.cwd();
     // ★ Batch 3.4：按**解析后的绝对路径**分桶 —— 多账号各传自己的 dataRoot，
     //   用原始字符串做键会把相对/绝对、大小写不同的同一目录当成两个桶。
-    let cacheKey = base;
-    try {
-        cacheKey = absCwdOf(base) || base;
-    }
-    catch { /* 保持原样 */ }
+    // ★★ 评审 Major：缓存键必须用**与 scanExtFiles 相同的路径解析**（`resolve`）。
+    //   `absCwdOf('bot')` 和 `absCwdOf('/bot')` 在 POSIX 上都返回 `/bot`，但
+    //   `scanExtFiles` 会分别扫 `/srv/bot` 和 `/bot` —— 用 absCwdOf 做键会把两个目录混成一个，
+    //   后调用者会拿到并执行另一个目录的扩展定义。
+    //   ★ 评审 Minor：Windows 盘符大小写不敏感，统一小写（见 extCacheKeyOf）。
+    const cacheKey = extCacheKeyOf(base);
     const now = Date.now();
     const hit = extToolsCache.get(cacheKey);
     if (hit && now - hit.at < EXT_TOOLS_TTL_MS)
         return hit.defs;
+    // 记下扫描开始时的代次：扫完若被 clear 过（代次变了），这批结果已过期
+    const genAtStart = extScanGen;
     const hits = scanExtFiles(base, 'tools', ALLOWED_EXT);
     const out = [];
     for (const hit2 of hits) {
@@ -224,7 +246,15 @@ export async function loadExtensionTools(cwd, logger) {
             logger.warn(`[ext-tool] ${f} 加载失败(已跳过): ${err instanceof Error ? err.message : String(err)}`);
         }
     }
-    extToolsCache.set(cacheKey, { at: now, defs: out });
+    // ★ 评审 Minor：扫描期间被 clear 过（覆盖示例/热刷）→ 这批结果已过期。
+    //   先尝试**重扫一次**（最多一次，防死循环）；仍变就直接返回最新结果、不写缓存。
+    if (extScanGen !== genAtStart) {
+        if (attempt < 1)
+            return loadExtensionTools(cwd, logger, attempt + 1);
+        return out;
+    }
+    // `at` 用**写缓存瞬间**的时间，而不是扫描开始的 `now` —— 慢扫描刚写完不至于直接快过期
+    extToolsCache.set(cacheKey, { at: Date.now(), defs: out });
     return out;
 }
 // ── botplay 自定义事件模块(2026-10-05) ─────────────────────────────────
@@ -631,7 +661,13 @@ export function applyExampleOverrides(dataRoot, items, logger) {
     }
     // ★ Batch 3.4：真的写了新文件 ⇒ 让内置工具挂载缓存失效，下一条消息重扫扩展工具目录。
     //   （只读/全未变时不动 —— 免得白白触发一次全量重挂。）
+    // ⚠️ 必须**同时清扩展工具扫描缓存**：`loadExtensionTools` 有 3~5s TTL，
+    //   只 bump 代次的话，下一轮 mountChannelTools 重扫时拿到的还是旧文件列表（刚覆盖的新工具仍然看不见）。
     if (res.updated.length > 0) {
+        try {
+            clearExtensionToolsCache(dataRoot);
+        }
+        catch { /* ignore */ }
         try {
             bumpBuiltinMountGen();
         }

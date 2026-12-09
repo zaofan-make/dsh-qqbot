@@ -1692,7 +1692,10 @@ export class SessionManager {
     readLiveGroupPromptForNs(ns) {
         try {
             const reader = (this.liveSettingsReader ??= new SettingsReader());
-            const gp = reader.readGroupPrompt(ns, true);
+            // ★ 评审 Minor：这里原来传 `true` 强制绕过缓存 —— 每步 pre-step 都在整文件读盘 + 解析 YAML。
+            //   `loadSettings(false)` 现在自带 `mtimeMs:size` 指纹兜底（Web 改完立刻生效），
+            //   传 false 就能白赚缓存收益，语义不变。
+            const gp = reader.readGroupPrompt(ns, false);
             if (gp)
                 return gp;
         }

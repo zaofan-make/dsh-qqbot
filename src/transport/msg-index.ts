@@ -49,13 +49,6 @@ interface WalRow extends MsgIndexEntry {
   q?: number;
 }
 
-interface MemState {
-  seq: number;
-  entries: MsgIndexEntry[];
-  /** 最后一条已 append 的 WAL 序号（压缩后写进 refs.json 的 walApplied） */
-  lastW: number;
-}
-
 /** 文件路径 → 内存态（跨调用复用，避免每次都重读整份台账） */
 const mem = new Map<string, MemState>();
 
@@ -109,8 +102,11 @@ function truncatePartialTail(file: string): boolean {
     } finally {
       closeSync(fd);
     }
-  } catch {
-    return false;   // 读不了：让调用方保留下次重试
+  } catch (e) {
+    // ★ 评审 Bug：新会话**第一次写 WAL 时文件还不存在** —— ENOENT 不是失败，直接算"无需截断"，
+    //   否则第一条消息会因为 walReady=false 被守卫跳过、永远写不进 WAL。
+    if ((e as NodeJS.ErrnoException)?.code === 'ENOENT') return true;
+    return false;   // 其他错误：让调用方保留下次重试
   }
   if (keep >= size) return true;   // 没有残片
   try {
@@ -273,7 +269,11 @@ export function registerMsgIndex(
     mkdirSync(dirname(wal), { recursive: true });
     // ★★ 评审 Major：只在"还没截成功过"时截；**返回 false 就保持未就绪**，下条继续重试
     if (!st.walReady) st.walReady = truncatePartialTail(wal);
-    appendFileSync(wal, JSON.stringify({ w: st.lastW, q: st.seq, ...entry }) + NL, 'utf8');
+    // ★ 评审 Bug：截断失败（残片没清掉）时**绝不能 append** —— 否则新记录会拼在坏尾巴后面写坏。
+    //   短号仍在内存里（resolve 查得到），等权限恢复后下条再截断 + 补写。
+    if (st.walReady) {
+      appendFileSync(wal, JSON.stringify({ w: st.lastW, q: st.seq, ...entry }) + NL, 'utf8');
+    }
   } catch {
     // append 失败 → 可能留下残片，下次 append 前重截；不阻塞消息流
     st.walReady = false;

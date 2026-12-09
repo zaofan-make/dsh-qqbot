@@ -43,17 +43,29 @@ function mergeLedger(disk, mem, base) {
     for (const [day, bucket] of Object.entries(disk.days))
         days[day] = { ...bucket };
     for (const [day, bucket] of Object.entries(mem.days)) {
-        const out = (days[day] ??= {});
         for (const [key, cell] of Object.entries(bucket)) {
+            const b = base.days[day]?.[key];
+            // ★★ 评审 Major：内存里这条自上次落盘后**没动过** ⇒ 一律以磁盘为准。
+            //   外部删掉的日期/成员不复活、外部改过的昵称不被冲回旧值。
+            const unchanged = !!b
+                && cell.msgs === b.msgs
+                && cell.mentions === b.mentions
+                && cell.replies === b.replies
+                && cell.imgs === b.imgs
+                && (cell.name ?? '') === (b.name ?? '');
+            if (unchanged)
+                continue;
+            // 只有真要写时才建日期桶（避免给"全被跳过"的日期留下空对象）
+            const out = (days[day] ??= {});
             const d = out[key];
             if (!d) {
                 out[key] = { ...cell };
                 continue;
             }
-            const b = base.days[day]?.[key];
             const add = (k) => Math.max(0, (cell[k] ?? 0) - (b?.[k] ?? 0));
             out[key] = {
-                name: cell.name ?? d.name,
+                // ★ 评审 Minor：同 mergeAffinity —— 内存没改昵称时保留外改的新名字
+                name: (cell.name && cell.name !== b?.name) ? cell.name : (d.name ?? cell.name),
                 msgs: d.msgs + add('msgs'),
                 mentions: d.mentions + add('mentions'),
                 replies: d.replies + add('replies'),
@@ -85,8 +97,9 @@ const store = new DebouncedJsonStore({
 function load(dataRoot) {
     return store.load(dataRoot);
 }
-function save(dataRoot, data, day) {
-    store.save(dataRoot, data, day);
+function save(dataRoot, data) {
+    // 这里没有按天的去重语义（纯累加），不需要 touched 日期
+    store.save(dataRoot, data);
 }
 /** 立刻同步落盘（dispose / 退出兜底 / 单测断言前） */
 export function flushIntimacy(dataRoot) {
@@ -112,7 +125,7 @@ export function touchDaily(dataRoot, gid, senderId, opts = {}) {
         if (opts.name)
             cell.name = String(opts.name).slice(0, 40);
         // 修剪由 store 在落盘时统一做（不用每条消息都排序一遍）
-        save(dataRoot, data, day);
+        save(dataRoot, data);
     }
     catch { /* ignore */ }
 }
