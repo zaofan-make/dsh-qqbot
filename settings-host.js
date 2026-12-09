@@ -432,6 +432,14 @@ function deepCloneJson(v) {
 function ownCacheKeyOf(ns) {
   return [ownSettingsPath(ns), legacySettingsPath(ns)].join('\u0000');
 }
+/** 写缓存 + 上限淘汰（空结果也走这里 —— 否则恶意/探测性的 missing-ns 会让 Map 无限涨） */
+function setOwnCache(cacheKey, entry) {
+  ownSettingsCache.set(cacheKey, entry);
+  if (ownSettingsCache.size > OWN_CACHE_MAX) {
+    const first = ownSettingsCache.keys().next().value;
+    if (first !== undefined) ownSettingsCache.delete(first);
+  }
+}
 function readOwnSettings(ns) {
   const paths = [ownSettingsPath(ns), legacySettingsPath(ns)];   // 新优先 → 老兜底
   const cacheKey = ownCacheKeyOf(ns);
@@ -449,15 +457,12 @@ function readOwnSettings(ns) {
       if (!existsSync(p)) continue;
       const o = JSON.parse(readFileSync(p, 'utf8'));
       if (o && typeof o === 'object') {
-        ownSettingsCache.set(cacheKey, { stamp, value: o });
-        if (ownSettingsCache.size > OWN_CACHE_MAX) {
-          const first = ownSettingsCache.keys().next().value;
-          if (first !== undefined) ownSettingsCache.delete(first);
-        }
+        setOwnCache(cacheKey, { stamp, value: o });
         return deepCloneJson(o);
       }
     }
-    ownSettingsCache.set(cacheKey, { stamp, value: {} });
+    // ★ 评审 Minor：空结果也要淘汰（可信客户端遍历 missing-ns 时不会把 Map 撑爆）
+    setOwnCache(cacheKey, { stamp, value: {} });
     return {};
   } catch { return {}; }
 }

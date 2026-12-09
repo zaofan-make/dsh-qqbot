@@ -270,6 +270,12 @@ interface ExtToolsCacheEntry {
   defs: ExtensionToolDef[];
 }
 const extToolsCache = new Map<string, ExtToolsCacheEntry>();
+/**
+ * 扫描代次（评审 Minor）：每个目录一个自增计数。
+ * 覆盖示例/`tools_reload` 调 `clearExtensionToolsCache` 时递增 —— 让**正在扫的旧批次**
+ * 在完成时发现自己已过期，不把旧定义写回缓存（否则它会覆盖刚铺好的新文件）。
+ */
+const extScanGen = new Map<string, number>();
 const EXT_TOOLS_TTL_MS = 4000;
 
 /** 缓存键：与 `scanExtFiles` 同口径（resolve）+ Windows 盘符统一小写 */
@@ -285,8 +291,11 @@ function extCacheKeyOf(p: string): string {
 
 /** 清扩展工具扫描缓存（`tools_reload` / 示例覆盖 / 测试用）。不传 dataRoot = 全清。 */
 export function clearExtensionToolsCache(dataRoot?: string): void {
-  if (dataRoot === undefined) { extToolsCache.clear(); return; }
-  extToolsCache.delete(extCacheKeyOf(dataRoot));
+  if (dataRoot === undefined) { extToolsCache.clear(); extScanGen.clear(); return; }
+  const key = extCacheKeyOf(dataRoot);
+  extToolsCache.delete(key);
+  // ★ 评审 Minor：同时递增代次，让"正在扫的旧批次"作废，别把旧定义写回缓存
+  extScanGen.set(key, (extScanGen.get(key) ?? 0) + 1);
 }
 
 /** 扫描并加载扩展工具目录(P4.2; 由 channel-tools 在注册时调用) */
@@ -304,6 +313,8 @@ export async function loadExtensionTools(cwd: string | undefined, logger: Logger
   const now = Date.now();
   const hit = extToolsCache.get(cacheKey);
   if (hit && now - hit.at < EXT_TOOLS_TTL_MS) return hit.defs;
+  // 记下扫描开始时的代次：扫完若被 clear 过（代次变了），这批结果已过期
+  const genAtStart = extScanGen.get(cacheKey) ?? 0;
 
   const hits = scanExtFiles(base, 'tools', ALLOWED_EXT);
   const out: ExtensionToolDef[] = [];
@@ -328,6 +339,9 @@ export async function loadExtensionTools(cwd: string | undefined, logger: Logger
       logger.warn(`[ext-tool] ${f} 加载失败(已跳过): ${err instanceof Error ? err.message : String(err)}`);
     }
   }
+  // ★ 评审 Minor：扫描期间被 clear 过（覆盖示例/热刷）→ 这批结果已过期，**不写回缓存**，
+  //   否则旧定义会把刚铺好的新文件盖掉（下次 TTL 到期才恢复）。
+  if ((extScanGen.get(cacheKey) ?? 0) !== genAtStart) return out;
   extToolsCache.set(cacheKey, { at: now, defs: out });
   return out;
 }

@@ -213,12 +213,12 @@
 
 - **3.4 `pre-step` 7 次 `surface.nodes` 遍历合并** —— 涉及 PR #130 的 Write-Ahead 时序，风险高
 - **3.4 `findByAgent` 单次缓存** —— 同上
-- **3.2 `msg-index` 双 Map O(1) 查找** —— 当前 `entries.find` 线性扫描（500 条内可接受）
+- **3.2 `msg-index` 双 Map O(1) 查找** —— 当前 `entries.find` 线性扫描；压缩阈值是「500 上限 + 500 滞回」，所以数组实际可达 **1000 条**（第 1001 条才压缩）。1000 条以内线性扫描可接受，再大就该上双 Map
 - **3.5 `known-chats` / `value-scores` 缓存** —— 面板轮询路径，收益中等
 - **3.5 `chat/history` 的 `?debug=1` 门控**、`qunRoot(ns)` 透传
 - **3.6 `Promise.race` 补 `clearTimeout`**、`appendGroupMember` 增量写 `memberNameCache`
 
 ### 测试
 
-新增 26 个单测：`debounced-json`(6) / `hot-path-write`(7) / `msg-index-wal`(5) / `msg-content-hysteresis`(2) / `peer-serial-gate`(4) / `chat-ledger-name`(2)。
+新增 27 个单测：`debounced-json`(6) / `hot-path-write`(8) / `msg-index-wal`(5) / `msg-content-hysteresis`(2) / `peer-serial-gate`(4) / `chat-ledger-name`(2)。
 全量 864 passed / 3 failed（3 条为仓库原有 pre-existing）。

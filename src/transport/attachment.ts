@@ -161,11 +161,15 @@ export async function downloadFileAttachments(
     // ★★ 评审 Major：**路径必须唯一**。原来按「按天目录 + 净化文件名」生成，
     //   不同群并行下载时，同一天的同名附件会写到同一路径 → 两份内容交错。
     //   在扩展名前拼短唯一后缀（保留扩展名，下游按后缀判类型不受影响）。
+    // ★ 评审 Minor：给唯一后缀 + 临时文件后缀**预留长度** —— 240 字节的长文件名
+    //   再拼 `-<id>.tmp` 会顶穿 Windows MAX_PATH 260，所以主体截到 160。
     const shortId = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
     const dot = safeName.lastIndexOf('.');
-    const uniqueName = dot > 0
-      ? `${safeName.slice(0, dot)}-${shortId}${safeName.slice(dot)}`
-      : `${safeName}-${shortId}`;
+    const MAX_STEM = 160;
+    const stemRaw = dot > 0 ? safeName.slice(0, dot) : safeName;
+    const ext = dot > 0 ? safeName.slice(dot) : '';
+    const stem = stemRaw.length > MAX_STEM ? stemRaw.slice(0, MAX_STEM) : stemRaw;
+    const uniqueName = `${stem}-${shortId}${ext}`;
     const localPath = join(dir, uniqueName);
     // 展示/供 AI 读取统一用绝对路径(数据根可能≠agent cwd, 相对路径会读错)
     const displayPath = localPath;

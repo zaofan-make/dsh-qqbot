@@ -191,16 +191,18 @@ function loadState(file: string): MemState {
  */
 function compact(file: string, st: MemState): void {
   const keep = st.entries.slice(-MSG_INDEX_MAX);
+  // ★ 评审 Minor：**先裁内存** —— 快照写失败时也要裁，否则数组一直超限、
+  //   每条消息的 `entries.find` 都在超限数组上线性扫描。
+  st.entries = keep;
   const data: StoreFile = { seq: st.seq, entries: keep, walApplied: st.lastW };
-  writeJsonAtomic(file, JSON.stringify(data));
   try {
-    // 新会话首次登记时就建 refs.json 骨架（保证「可直接打开查」的路径一直在）
+    writeJsonAtomic(file, JSON.stringify(data));
     writeFileSync(walFileOf(file), '', 'utf8');
     st.walReady = true;   // WAL 已清空 → 没有残片可截
   } catch {
-    st.walReady = false;  // 清空失败：下条 append 前重截
+    // 快照写失败：内存已裁（性能不退化），下次按阈值再试；WAL 没清 → 重放靠 id 去重
+    st.walReady = false;
   }
-  st.entries = keep;
 }
 
 function pad2(n: number): string {
