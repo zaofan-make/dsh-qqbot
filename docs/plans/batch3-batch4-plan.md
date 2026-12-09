@@ -73,6 +73,7 @@
 - **原文 ②「防抖原子落盘」与 ③「返回前先落盘 seq+映射」自相矛盾**：每次返回前 `tmp+rename` 会让防抖完全失效，且 Windows 实时防护下比裸写更卡。
 - **改为「refs.json 标准 JSON + refs.wal.jsonl 伴生 WAL」**（`msgIndexFile()` 是对外导出的函数、`refs.json` 承诺可直接打开查 JSON，不能把它改成多行 JSONL）：短号分配只 `appendFileSync` 一行极小的 `{w,i,id,t,s,n}` 到同目录 **`refs.wal.jsonl`**（`s`/`n` = 发送者 ID/昵称，**必须保留**——USER-GUIDE 明确台账「带时间与发送者昵称，可直接打开查」）；加载 = 读 `refs.json` + 重放 WAL；满 `MSG_INDEX_MAX + 500` 或 flush 时原子写回 `refs.json` 再清空 WAL——同时满足「不卡盘」「崩溃不丢映射」「refs.json 格式 100% 向后兼容」。
 - **WAL 幂等恢复（崩溃点：写完 refs.json、清 WAL 前）**：`refs.json` 头加 `walApplied`（已合并到的 WAL 记录序号），每行 WAL 记 `{w,...}`（`w` 单调递增）；重放只合并 `w > walApplied`。快照写回顺序 = 写 `refs.json`（含新 `walApplied`）→ 清空 WAL；中途崩溃重启重放也只合并未合并过的行，**不会重复入账/挤占 500 条配额**。验收：在「写完 refs.json、清 WAL 前」注入崩溃，重启后 entries 与 seq 不变。
+- **WAL 不完整尾行（崩溃点：appendFileSync 中途被杀）**：追加可能留下**没有换行符的半条记录**——重启后若直接 continue 追加，新记录会与残片拼成坏行，已返回的短号下次重启就解析不出来。规定：① **重放时只认「以 \n 结尾且 JSON.parse 成功」的完整行**，其余丢弃；② **再次追加前先截断不完整尾行**（`truncate` 到最后一个 \n 之后，无 \n 则清空文件）；③ 单行写入失败不阻断消息流（短号照常返回，靠后续 flush 落 `refs.json` 兜底）。验收：注入「追加中途中断」→ 重启 → 验证完整记录保留、残片丢弃 → 再次登记短号 → 再次重启验证新短号仍可解析。
 - **保留直接查询能力**：新会话首次登记时懒创建 `refs.json` 骨架（`{ seq: 0, entries: [], walApplied: 0 }`），保证 USER-GUIDE 承诺的「可直接打开查」路径始终存在；完整台账 = `refs.json` + `refs.wal.jsonl`，`USER-GUIDE.md` L1335 同步更新（补 WAL 语义与「快照可能落后于 WAL」的说明）。
 - **淘汰同步删 Map**：L88 截断旧条目时，必须同步从两个内存 Map 里 `delete` 被淘汰项；`idx→id` 的 key 统一转小写（对齐 `resolveMsgIndex` 大小写不敏感），否则双 Map 无限增长、还会命中已淘汰旧短号。
 
