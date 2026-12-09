@@ -432,12 +432,16 @@ function deepCloneJson(v) {
 function ownCacheKeyOf(ns) {
   return [ownSettingsPath(ns), legacySettingsPath(ns)].join('\u0000');
 }
-/** 写缓存 + 上限淘汰（空结果也走这里 —— 否则恶意/探测性的 missing-ns 会让 Map 无限涨） */
+/** 写缓存 + 上限淘汰（空结果也走这里 —— 否则探测性的 missing-ns 会让 Map 无限涨） */
 function setOwnCache(cacheKey, entry) {
+  // LRU 顺序：命中先把旧项删掉再插，淘汰时才是"最久没写过"的
+  if (ownSettingsCache.has(cacheKey)) ownSettingsCache.delete(cacheKey);
   ownSettingsCache.set(cacheKey, entry);
-  if (ownSettingsCache.size > OWN_CACHE_MAX) {
-    const first = ownSettingsCache.keys().next().value;
-    if (first !== undefined) ownSettingsCache.delete(first);
+  // ★ 评审 Minor：用 while 而不是 if，任何情况下都不会超过上限
+  while (ownSettingsCache.size > OWN_CACHE_MAX) {
+    const oldest = ownSettingsCache.keys().next().value;
+    if (oldest === undefined) break;
+    ownSettingsCache.delete(oldest);
   }
 }
 function readOwnSettings(ns) {

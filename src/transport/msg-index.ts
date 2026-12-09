@@ -128,6 +128,10 @@ interface MemState {
   lastW: number;
   /** 已截过残片（新会话/append 失败后复位，避免每条消息都跑 4 次 syscall） */
   walReady: boolean;
+  /** 快照写失败次数（评审 Minor：用于退避，别每写一条就重试一次坏盘） */
+  compactFailCount: number;
+  /** 下次允许尝试压缩的时间戳 */
+  compactRetryAfter: number;
 }
 
 function loadState(file: string): MemState {
@@ -180,7 +184,7 @@ function loadState(file: string): MemState {
     }
   } catch { /* 没有 WAL */ }
 
-  const st: MemState = { seq, entries, lastW, walReady: false };
+  const st: MemState = { seq, entries, lastW, walReady: false, compactFailCount: 0, compactRetryAfter: 0 };
   mem.set(file, st);
   return st;
 }
@@ -199,9 +203,13 @@ function compact(file: string, st: MemState): void {
     writeJsonAtomic(file, JSON.stringify(data));
     writeFileSync(walFileOf(file), '', 'utf8');
     st.walReady = true;   // WAL 已清空 → 没有残片可截
+    st.compactFailCount = 0;
+    st.compactRetryAfter = 0;
   } catch {
-    // 快照写失败：内存已裁（性能不退化），下次按阈值再试；WAL 没清 → 重放靠 id 去重
+    // 快照写失败：**不清 WAL**、内存已裁（性能不退化）；退避后再试
     st.walReady = false;
+    st.compactFailCount += 1;
+    st.compactRetryAfter = Date.now() + Math.min(60_000, 5_000 * st.compactFailCount);
   }
 }
 
@@ -270,7 +278,8 @@ export function registerMsgIndex(
     // append 失败 → 可能留下残片，下次 append 前重截；不阻塞消息流
     st.walReady = false;
   }
-  if (st.entries.length > MSG_INDEX_MAX + HYSTERESIS) {
+  // ★ 评审 Minor：压缩带**退避** —— 快照连续写失败时别每条消息都重试一次坏盘
+  if (st.entries.length > MSG_INDEX_MAX + HYSTERESIS && Date.now() >= st.compactRetryAfter) {
     try { compact(file, st); } catch { /* ignore */ }
   }
   return idx;

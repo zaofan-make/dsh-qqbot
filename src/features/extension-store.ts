@@ -299,7 +299,12 @@ export function clearExtensionToolsCache(dataRoot?: string): void {
 }
 
 /** 扫描并加载扩展工具目录(P4.2; 由 channel-tools 在注册时调用) */
-export async function loadExtensionTools(cwd: string | undefined, logger: Logger): Promise<ExtensionToolDef[]> {
+export async function loadExtensionTools(
+  cwd: string | undefined,
+  logger: Logger,
+  /** 重扫深度（评审 Minor：在途扫描被 clear 作废后最多重扫一次，防死循环） */
+  attempt = 0,
+): Promise<ExtensionToolDef[]> {
   // ★ 2026-10-24：内置 tools 目录 + 所有扩展包的 tools/（cwd 实参 = 插件数据根 dataRoot）
   const base = cwd || process.cwd();
   // ★ Batch 3.4：按**解析后的绝对路径**分桶 —— 多账号各传自己的 dataRoot，
@@ -339,10 +344,14 @@ export async function loadExtensionTools(cwd: string | undefined, logger: Logger
       logger.warn(`[ext-tool] ${f} 加载失败(已跳过): ${err instanceof Error ? err.message : String(err)}`);
     }
   }
-  // ★ 评审 Minor：扫描期间被 clear 过（覆盖示例/热刷）→ 这批结果已过期，**不写回缓存**，
-  //   否则旧定义会把刚铺好的新文件盖掉（下次 TTL 到期才恢复）。
-  if ((extScanGen.get(cacheKey) ?? 0) !== genAtStart) return out;
-  extToolsCache.set(cacheKey, { at: now, defs: out });
+  // ★ 评审 Minor：扫描期间被 clear 过（覆盖示例/热刷）→ 这批结果已过期。
+  //   先尝试**重扫一次**（最多一次，防死循环）；仍变就直接返回最新结果、不写缓存。
+  if ((extScanGen.get(cacheKey) ?? 0) !== genAtStart) {
+    if (attempt < 1) return loadExtensionTools(cwd, logger, attempt + 1);
+    return out;
+  }
+  // `at` 用**写缓存瞬间**的时间，而不是扫描开始的 `now` —— 慢扫描刚写完不至于直接快过期
+  extToolsCache.set(cacheKey, { at: Date.now(), defs: out });
   return out;
 }
 
