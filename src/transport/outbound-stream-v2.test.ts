@@ -25,7 +25,7 @@ const c2cTarget: ReplyTarget = { scope: 'c2c', targetId: 'user1', msgId: 'msg1' 
  * 轮询等待条件成立（最多 timeoutMs）。
  * ⚠️ 全量跑时机器负载高，`setTimeout(20)` 这种固定延时不够稳 —— 会偶发失败。
  */
-async function waitFor(cond: () => boolean, timeoutMs = 2000): Promise<void> {
+async function waitFor(cond: () => boolean, timeoutMs = 8000): Promise<void> {
   const t0 = Date.now();
   while (Date.now() - t0 < timeoutMs) {
     if (cond()) return;
@@ -93,7 +93,7 @@ function makeHandler(record: SessionRecord, config: ImQQBotConfig, bot: QQBotSen
 
 const session1: SessionLike = { header: { id: 'agent1' } };
 
-describe('4.1 v2+ 流式复活', () => {
+describe('4.1 v2+ 流式复活', { timeout: 30_000 }, () => {
   it('① 只发 text-delta（无 assistant/chunk）→ 流式 writer 收到增量', async () => {
     const stream = createSession();
     const bot = createBot(() => stream);
@@ -170,7 +170,7 @@ describe('4.1 v2+ 流式复活', () => {
       type: 'assistant/message',
       data: { message: { content: [{ type: 'text', text: 'web 回合正文' }] } },
     } as never);
-    await Promise.resolve();
+    await new Promise((r) => setTimeout(r, 30));
 
     expect(bot.openStream).not.toHaveBeenCalled();
     expect(bot.sendMarkdown).not.toHaveBeenCalled();   // send() 里被 webTurnSilent 拦掉
@@ -190,7 +190,10 @@ describe('4.1 v2+ 流式复活', () => {
       type: 'assistant/message',
       data: { message: { content: [{ type: 'text', text: '第二次（要送达）' }] } },
     } as never);
-    await Promise.resolve();
+    // flush 是 fire-and-forget → 轮询等 writer 收到增量（全量跑时机器慢，固定 tick 不稳）
+    await waitFor(() =>
+      (stream.update as unknown as { mock: { calls: unknown[][] } }).mock.calls.length > 0,
+    );
 
     // 关键：新 attempt 的正文**没有**因为"attempt 不一致"被当成旧帧丢掉
     const updates = (stream.update as unknown as { mock: { calls: unknown[][] } }).mock.calls
@@ -201,7 +204,7 @@ describe('4.1 v2+ 流式复活', () => {
   });
 });
 
-describe('4.1 flush 不再吞 chunk', () => {
+describe('4.1 flush 不再吞 chunk', { timeout: 30_000 }, () => {
   it('④ 发送期间新 append 的 chunk 会补发（原实现 finally 会一起清掉）', async () => {
     let release: (() => void) | undefined;
     const gate = new Promise<void>((r) => { release = r; });
@@ -217,12 +220,16 @@ describe('4.1 flush 不再吞 chunk', () => {
     const buffer = new OutboundBuffer(createRecord(c2cTarget), bot, 4500, createLogger(), false);
     buffer.append('A');
     const p = buffer.flush();
-    await Promise.resolve();
-    await Promise.resolve();
+    // 等第一批真正开始发送（卡在 gate 上）
+    await waitFor(() => sent.length >= 1);
     // 发送还在进行中时，又来了新 chunk
     buffer.append('B');
-    release?.();
-    await p;
+    try {
+      release?.();
+      await p;
+    } finally {
+      release?.();   // 兜底：异常路径也放行，别让 timer 挂着
+    }
 
     expect(sent).toEqual(['A', 'B']);
   });
