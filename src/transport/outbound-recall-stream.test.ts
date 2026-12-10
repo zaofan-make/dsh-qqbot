@@ -67,8 +67,9 @@ describe('流式路径的 [RECALL]', () => {
     // ★ 核心：标记不能出现在正文里
     expect(streamed).not.toContain('[RECALL]');
     expect(streamed).toContain('撤掉上一条');
-    // ★ 核心：真的执行了撤回
-    expect(bot.recallLast).toHaveBeenCalledTimes(1);
+    // ★ 核心：真的执行了撤回（统一走 recallByIndex，与静态路径同口径）
+    expect(bot.recallByIndex).toHaveBeenCalledTimes(1);
+    expect(bot.recallByIndex.mock.calls[0]?.[1]).toBe(1);
     // 流式成功时不该再走静态重发
     expect(bot.sendMarkdown).not.toHaveBeenCalled();
   });
@@ -103,7 +104,38 @@ describe('流式路径的 [RECALL]', () => {
     expect(streamed).not.toContain('CALL]');
     expect(streamed).toContain('前文');
     expect(streamed).toContain('后文');
-    expect(bot.recallLast).toHaveBeenCalledTimes(1);
+    expect(bot.recallByIndex).toHaveBeenCalledTimes(1);
+    expect(bot.recallByIndex.mock.calls[0]?.[1]).toBe(1);
+  });
+
+  it('⑤ [RECALLING] 这种无效候选不能吃掉后面的真指令', async () => {
+    const sink: string[] = [];
+    const bot = createBot(sink);
+    const buf = makeBuffer(bot);
+
+    // `[RECALLING]` 校验失败后，旧实现会 `return out` 把后面真正的 `[RECALL]` 一起漏进正文。
+    buf.append('说明 [RECALLING] [RECALL]');
+    await buf.flush();
+    await waitFor(() => bot.recallByIndex.mock.calls.length > 0 || sink.length > 0);
+
+    const streamed = sink.join('');
+    expect(streamed).toContain('[RECALLING]');      // 无效候选照常当正文
+    expect(bot.recallByIndex).toHaveBeenCalledTimes(1);   // 真指令仍被执行
+  });
+
+  it('⑥ 媒体候选与 [RECALL 残段同时存在时正文保序', async () => {
+    const sink: string[] = [];
+    const bot = createBot(sink);
+    const buf = makeBuffer(bot);
+
+    // `[RE` 残段与未闭合媒体候选同时在缓冲里时，正文必须保序：
+    //   不能变成 `说明 [RE[MEDIA:image|/tmp/`。
+    buf.append('说明 [MEDIA:image|/tmp/[RE');
+    await buf.flush();
+
+    const streamed = sink.join('');
+    // ★ 核心：`说明` 必须在最前
+    expect(streamed.indexOf('说明')).toBe(0);
   });
 
   it('④ 纯 [RECALL] 消息（无可撤回）也不该把指令发出去', async () => {

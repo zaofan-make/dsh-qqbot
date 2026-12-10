@@ -282,6 +282,33 @@ export declare class OutboundBuffer {
      *     （防止未闭合的说明文字吞掉下一行真正的媒体指令）。
      */
     /**
+     * ★★ 4.1（第十七版修正）：**统一出口**：先剥 `[RECALL]`、再喂 writer。
+     *
+     * 为什么要挪到这里：上一版在 `feedWriterFiltered` **入口**就剥，
+     *   于是它跑在媒体状态机**之前**，带来两个错：
+     *     ① `[MEDIA:image|/tmp/[RECALL]/a.png]` 这种**路径里含** `[RECALL]` 的合法标记被误剥；
+     *     ② `说明 [MEDIA:image|/tmp/[RE` 在 flush 时 `recallPending` 被吐在 `mediaBuf` 前面，
+     *        正文变成逆序 `说明 [RE[MEDIA:image|/tmp/`。
+     *   现在只有"确认要输出普通正文"时才走这里，媒体路径不经过它。
+     */
+    private emitText;
+    /**
+     * ★ 4.1（第十七版修正）：把暂存的 `[RECALL` 残段**立刻**当普通正文吐出去。
+     *
+     * 只在"接下来要进入媒体状态"时调用：`[` / `<` 绝不可能续接 `[RECALL`，
+     *   所以这一刻它已经确定不是撤回指令，先吐出去才能保住正文顺序。
+     */
+    /**
+     * ★★ 4.1（第十七版修正）：执行收集到的撤回指令（返回"确实执行过"）。
+     *
+     * 时序要求：**必须在 `writer.finish()` 之前调用** —— 否则新消息已登记进 `sentByPeer`，
+     *   `recallLast()` 会把刚发出的这条自己撤掉。
+     *
+     * 统一走 `recallByIndex(tgt, n)`（`n=1` 时与 `recallLast` 等价），与静态路径同口径。
+     */
+    private runPendingRecalls;
+    private flushRecallPending;
+    /**
      * ★★ 4.1（第十六版修正）：**流式路径的 `[RECALL]` 过滤器**。
      *
      * 撤回指令的静态处理在 `sendRichOutbound` 里（`collectRecallIndices`），

@@ -786,14 +786,43 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             return resp;
         },
         // ★ M8：SDK 1.1.0 `openStream` 要求 C2C + `target.msgId`，且 `eventId` 读的是顶层 `opts.eventId`（不是 `opts.target.eventId`）
-        openStream: (target) => bot.openStream({
-            target: {
-                scope: target.scope,
-                targetId: target.targetId,
-                msgId: target.msgId,
-            },
-            ...(target.eventId ? { eventId: target.eventId } : {}),
-        }),
+        // ★★ 4.1（第十七版修正）：**流式消息也要登记进 `sentByPeer`** ——
+        //   原来 `openStream` 不调 `pushSent`，而 v2 私聊回复已经实际走流式，
+        //   于是下一轮 `[RECALL]` 查不到这条消息（返回 false，或撤错更早的静态消息）。
+        //   这里包装返回的流会话：从 `update`/`complete` 的返回值里捕获消息 id，
+        //   **只在 `complete()` 成功时登记一次**（被中止的流不登记）。
+        openStream: (target) => {
+            const session = bot.openStream({
+                target: {
+                    scope: target.scope,
+                    targetId: target.targetId,
+                    msgId: target.msgId,
+                },
+                ...(target.eventId ? { eventId: target.eventId } : {}),
+            });
+            let streamMsgId;
+            const capture = (out) => {
+                const o = out;
+                const id = o?.message?.id ?? o?.id;
+                if (id)
+                    streamMsgId = id;
+            };
+            return {
+                update: async (text) => {
+                    const out = await session.update(text);
+                    capture(out);
+                    return out;
+                },
+                complete: async () => {
+                    const out = await session.complete();
+                    capture(out);
+                    // ★ 只登记一次；没有 id 就当没发过（不改动栈）
+                    if (streamMsgId)
+                        pushSent(target, streamMsgId, '');
+                    return out;
+                },
+            };
+        },
         sendMedia: async (target, kind, source) => {
             // ── P1 表情包闸门(唯一咽喉, [MEDIA]标记 与 send_media 工具都汇于此) ──
             // 只对"库内图片的主动发送"生效; URL/非库路径/语音视频文件放行。

@@ -526,6 +526,65 @@ export class OutboundBuffer {
      *     （防止未闭合的说明文字吞掉下一行真正的媒体指令）。
      */
     /**
+     * ★★ 4.1（第十七版修正）：**统一出口**：先剥 `[RECALL]`、再喂 writer。
+     *
+     * 为什么要挪到这里：上一版在 `feedWriterFiltered` **入口**就剥，
+     *   于是它跑在媒体状态机**之前**，带来两个错：
+     *     ① `[MEDIA:image|/tmp/[RECALL]/a.png]` 这种**路径里含** `[RECALL]` 的合法标记被误剥；
+     *     ② `说明 [MEDIA:image|/tmp/[RE` 在 flush 时 `recallPending` 被吐在 `mediaBuf` 前面，
+     *        正文变成逆序 `说明 [RE[MEDIA:image|/tmp/`。
+     *   现在只有"确认要输出普通正文"时才走这里，媒体路径不经过它。
+     */
+    emitText(chunk) {
+        if (!chunk)
+            return;
+        const recalled = this.stripRecall(chunk);
+        if (!recalled)
+            return;
+        this.writer?.append(recalled);
+        this.writerFed = true;
+    }
+    /**
+     * ★ 4.1（第十七版修正）：把暂存的 `[RECALL` 残段**立刻**当普通正文吐出去。
+     *
+     * 只在"接下来要进入媒体状态"时调用：`[` / `<` 绝不可能续接 `[RECALL`，
+     *   所以这一刻它已经确定不是撤回指令，先吐出去才能保住正文顺序。
+     */
+    /**
+     * ★★ 4.1（第十七版修正）：执行收集到的撤回指令（返回"确实执行过"）。
+     *
+     * 时序要求：**必须在 `writer.finish()` 之前调用** —— 否则新消息已登记进 `sentByPeer`，
+     *   `recallLast()` 会把刚发出的这条自己撤掉。
+     *
+     * 统一走 `recallByIndex(tgt, n)`（`n=1` 时与 `recallLast` 等价），与静态路径同口径。
+     */
+    async runPendingRecalls() {
+        if (this.pendingRecalls.length === 0)
+            return false;
+        const recalls = this.pendingRecalls;
+        this.pendingRecalls = [];
+        const tgt = this.record.replyTarget;
+        for (const n of recalls) {
+            try {
+                const ok = await this.bot.recallByIndex(tgt, n);
+                if (!ok)
+                    this.logger.warn('im-qqbot: [RECALL] 无可撤回消息或已超时');
+            }
+            catch (err) {
+                this.logger.warn(`im-qqbot: [RECALL] 执行失败: ${err instanceof Error ? err.message : String(err)}`);
+            }
+        }
+        return true;
+    }
+    flushRecallPending() {
+        if (!this.recallPending)
+            return;
+        const p = this.recallPending;
+        this.recallPending = '';
+        this.writer?.append(p);
+        this.writerFed = true;
+    }
+    /**
      * ★★ 4.1（第十六版修正）：**流式路径的 `[RECALL]` 过滤器**。
      *
      * 撤回指令的静态处理在 `sendRichOutbound` 里（`collectRecallIndices`），
@@ -582,23 +641,25 @@ export class OutboundBuffer {
                 rest = tail.slice(m[0].length);
                 continue;
             }
-            // 没闭合：可能是跨 delta 的部分前缀（`[RECALL:99]` 最长也就十几字符）
-            if (tail.length < 20) {
+            // ★★ 4.1（第十七版修正）：**只有"仍可能补全成合法指令"的前缀才暂存** ——
+            //   反例（兔子抓到）：`说明 [RECALLING] [RECALL]`。
+            //   上一版遇到 `[RECALLING]` 校验失败后直接 `out += tail; return`，
+            //   把后面真正的 `[RECALL]` 一起漏进正文流、也不撤回。
+            //   现在：确定无效的候选只推进 7 字符（`[RECALL`），继续扫后面的合法指令。
+            if (tail.length < 20 && /^\[recall(?::\s*\d*)?$/i.test(tail)) {
                 this.recallPending = tail;
                 return out;
             }
-            // 太长 ⇒ 不像撤回指令，原样当正文
-            out += tail;
-            return out;
+            out += tail.slice(0, 7);
+            rest = tail.slice(7);
+            continue;
         }
         return out;
     }
     feedWriterFiltered(text) {
-        // ★★ 4.1（第十六版修正）：**先剥 [RECALL]**（它绝不能进正文流）
-        const recalled = this.stripRecall(text);
-        if (!recalled)
-            return;
-        let rest = this.pendingTail + recalled;
+        // ★ 4.1（第十七版修正）：`[RECALL]` 剥离挪到 `emitText()`（媒体状态机之后），
+        //   这里直接处理媒体，避免误伤"路径里含 [RECALL]"的合法标记、也避免正文乱序。
+        let rest = this.pendingTail + text;
         this.pendingTail = '';
         const MAX_MEDIA = 2048;
         while (rest.length > 0) {
@@ -679,10 +740,8 @@ export class OutboundBuffer {
                             for (const mk of split.markers)
                                 this.mediaSegments.push(mk);
                         }
-                        if (split.rest) {
-                            this.writer?.append(split.rest);
-                            this.writerFed = true;
-                        }
+                        if (split.rest)
+                            this.emitText(split.rest);
                         this.mediaBuf = '';
                     }
                     this.inMedia = false;
@@ -706,10 +765,8 @@ export class OutboundBuffer {
                     const splitG = splitMediaMarkers(this.mediaBuf);
                     for (const mk of splitG.markers)
                         this.mediaSegments.push(mk);
-                    if (splitG.rest) {
-                        this.writer?.append(splitG.rest);
-                        this.writerFed = true;
-                    }
+                    if (splitG.rest)
+                        this.emitText(splitG.rest);
                     this.mediaBuf = '';
                     this.inMedia = false;
                     this.mediaDepth = 0;
@@ -732,9 +789,12 @@ export class OutboundBuffer {
                 //   `  [MEDIA:image|x.png]` 原来会把两个空格喂进 writer、开出一条只有空白的流；
                 //   没有前导空格的同一条消息却走静态。这里要求"已经开流"或"确实有非空白内容"才喂。
                 if (head && (this.writerFed || head.trim())) {
-                    this.writer?.append(head);
+                    this.emitText(head);
                     this.writerFed = true;
                 }
+                // ★ 4.1（第十七版修正）：进入媒体状态前，先把 `[RECALL` 残段吐出去 ——
+                //   `[` / `<` 绝不可能续接 `[RECALL` ⇒ 它已经确定不是撤回指令，先吐才能保住顺序。
+                this.flushRecallPending();
                 this.inMedia = true;
                 const prefixLen = pref.isAngle ? '<MEDIA:'.length : '[MEDIA:'.length;
                 // 用**原串**切（pref.idx 与原串坐标一致）
@@ -765,14 +825,14 @@ export class OutboundBuffer {
             if (tail > 0) {
                 const head = rest.slice(0, rest.length - tail);
                 if (head && (this.writerFed || head.trim())) {
-                    this.writer?.append(head);
+                    this.emitText(head);
                     this.writerFed = true;
                 }
                 this.pendingTail = rest.slice(rest.length - tail);
                 return;
             }
             if (rest && (this.writerFed || rest.trim())) {
-                this.writer?.append(rest);
+                this.emitText(rest);
                 this.writerFed = true;
             }
             return;
@@ -813,14 +873,6 @@ export class OutboundBuffer {
                     }
                     this.pendingTail = '';
                 }
-                // ★ 4.1（第十六版修正）：未完成的 `[RECALL` 残段同样当正文吐出去（它没等到闭合）
-                if (this.recallPending) {
-                    if (this.writer && !this.writerFinished) {
-                        this.writer.append(this.recallPending);
-                        this.writerFed = true;
-                    }
-                    this.recallPending = '';
-                }
                 // ★ 4.1（第四版修正）：**结束文本流前，把未闭合的 mediaBuf 当普通文本刷出去** ——
                 //   否则 `说明：[MEDIA: 后面填写类型和路径` 这类文字会被永久丢弃
                 //   （它既不是完整媒体，也不会进 mediaSegments）。
@@ -846,11 +898,28 @@ export class OutboundBuffer {
                     this.mediaDepth = 0;
                     this.mediaClose = ']';
                 }
+                // ★★ 4.1（第十七版修正）：**`[RECALL` 残段放在 `mediaBuf` 之后吐** ——
+                //   原来放在前面，`说明 [MEDIA:image|/tmp/[RE` 会变成逆序 `说明 [RE[MEDIA:image|/tmp/`。
+                if (this.recallPending) {
+                    if (this.writer && !this.writerFinished) {
+                        this.writer.append(this.recallPending);
+                        this.writerFed = true;
+                    }
+                    this.recallPending = '';
+                }
                 let streamed = false;
                 // ★ 4.1（第三版修正）：**没喂过任何正文就别 finish** —— 纯媒体消息（只有 `[MEDIA:...]`）
                 //   如果此时 finish，writer 会发一条空消息；直接走下面的静态路径把媒体交给 sendRichOutbound。
+                let recallsDone = false;
                 if (this.writer && !this.writerFinished && this.writerFed) {
                     this.writerFinished = true; // ★ 只 finish 一次
+                    // ★★ 4.1（第十七版修正）：**撤回必须在 `finish()` 之前执行** ——
+                    //   一旦 `openStream` 把流式消息登记进 `sentByPeer`，`recallLast()` 就会把
+                    //   **刚发出的这条新消息**撤掉（静态路径是先撤旧消息、再发并登记新消息）。
+                    //   这里抢在 `complete()` 之前跑，新消息还没进栈，时序与静态路径一致。
+                    if (this.pendingRecalls.length > 0) {
+                        recallsDone = await this.runPendingRecalls();
+                    }
                     await this.writer.finish();
                     // ★ 4.1：await 期间被 cancel → 立刻放弃（别再静态发出去）
                     if (this.cancelled)
@@ -861,24 +930,10 @@ export class OutboundBuffer {
                 }
                 if (this.cancelled)
                     break;
-                // ★★ 4.1（第十六版修正）：**流式成功 → 补执行撤销指令**（每轮只执行一次）
-                //   走静态降级时由 `sendRichOutbound` 自己处理，这里不动，避免同一指令执行两遍。
-                if (streamed && this.pendingRecalls.length > 0) {
-                    const recalls = this.pendingRecalls;
-                    this.pendingRecalls = [];
-                    const tgt = this.record.replyTarget;
-                    for (const n of recalls) {
-                        try {
-                            const ok = n <= 1
-                                ? await this.bot.recallLast(tgt)
-                                : await this.bot.recallByIndex(tgt, n);
-                            if (!ok)
-                                this.logger.warn('im-qqbot: [RECALL] 无可撤回消息或已超时');
-                        }
-                        catch (err) {
-                            this.logger.warn(`im-qqbot: [RECALL] 执行失败: ${err instanceof Error ? err.message : String(err)}`);
-                        }
-                    }
+                // ★ 4.1（第十七版修正）：**流式路径的撤回已在 finish 之前做完**（见上）。
+                //   只有"没喂过正文、走纯静态"的情况才需要在这里兜底（`recallsDone` 为 false）。
+                if (!recallsDone && this.pendingRecalls.length > 0) {
+                    recallsDone = await this.runPendingRecalls();
                 }
                 if (!streamed) {
                     // 降级 / writer 已终结：静态发送这一批（富媒体感知）
@@ -929,6 +984,15 @@ export class OutboundBuffer {
         this.writerFed = false;
         // ★ 4.1：标记 writer 已终结 —— 之后即使还有 `append()`（重试的旧帧晚到）也不会再喂给已中止的流
         this.writerFinished = true;
+        // ★ 4.1（第十七版修正）：把流式路径的中间状态一并清干净，
+        //   否则下一轮会带着上一轮残段（乱序 / 误撤回）。
+        this.recallPending = '';
+        this.pendingRecalls = [];
+        this.mediaDepth = 0;
+        this.mediaClose = ']';
+        this.inMedia = false;
+        this.mediaBuf = '';
+        this.pendingTail = '';
     }
 }
 //# sourceMappingURL=outbound-buffer.js.map
