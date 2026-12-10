@@ -306,4 +306,27 @@ describe('4.1 媒体指令不进纯文本流', () => {
     const mm = bot.sendMedia as unknown as { mock: { calls: unknown[][] } };
     expect(mm.mock.calls.length).toBe(0);
   });
+
+  it('⑬ 跨 delta 的内层候选不能丢（前半段 + 后半段拼接）', async () => {
+    const fed: string[] = [];
+    const bot = createBot(fed);
+    const buf = makeBuffer(bot);
+
+    // 外层假候选 + 换行 → 触发"换行放弃"分支；
+    // 但内层 [MEDIA:image|... 还没闭合，必须保留为候选等第二段补完。
+    buf.append('说明：[MEDIA:示例\n图 [MEDIA:image|https://example.com/a');
+    buf.append('.png] 完成');
+    await buf.flush();
+    await waitFor(() => fed.length > 0 || (bot.sendMedia as unknown as { mock: { calls: unknown[] } }).mock.calls.length > 0);
+
+    const streamed = fed.join('');
+    // ★ 核心断言：内层标记必须真的发出图片（不能因为跨 delta 就丢）
+    const mm = bot.sendMedia as unknown as { mock: { calls: unknown[][] } };
+    expect(mm.mock.calls.length).toBe(1);
+    expect(JSON.stringify(mm.mock.calls[0])).toContain('a.png');
+    // 正文里不该残留标记
+    expect(streamed).not.toContain('[MEDIA:image|');
+    expect(streamed).toContain('说明：');
+    expect(streamed).toContain('完成');
+  });
 });

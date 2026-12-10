@@ -464,6 +464,42 @@ function indexOfIgnoreCase(haystack: string, needleLower: string): number {
 }
 
 
+/** ★ 4.1：媒体标记前缀长度（`[MEDIA:` 与 `<MEDIA:` 都是 7 字符） */
+const MEDIA_PREFIX_LEN = 7;
+
+/**
+ * ★★ 4.1（第十版修正）：从 `[MEDIA:` / `<MEDIA:` 开始的一段是否**还没闭合**。
+ *
+ * 用途：放弃外层假候选时，若末尾还有"未闭合的内层候选"，要保留它等后续 delta 补完，
+ *   而不是当正文吐出去（否则跨 delta 的内层标记永远发不出图片）。
+ *
+ * 判断闭合用的是**配对计数**（方括号）或首个 `>`（尖括号），与扫描循环同口径。
+ */
+function isUnclosedMediaTail(tail: string, isAngle: boolean): boolean {
+  const body = tail.slice(MEDIA_PREFIX_LEN);
+  if (isAngle) return body.indexOf('>') < 0;
+  let depth = 1;
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i];
+    if (ch === '[') depth += 1;
+    else if (ch === ']') {
+      depth -= 1;
+      if (depth === 0) return false;   // 已闭合
+    }
+  }
+  return true;
+}
+
+/** 从 `[MEDIA:` 之后数方括号，得到当前配对深度（至少 1） */
+function mediaDepthOf(tail: string): number {
+  let d = 1;
+  for (let i = MEDIA_PREFIX_LEN; i < tail.length; i += 1) {
+    if (tail[i] === '[') d += 1;
+    else if (tail[i] === ']') d -= 1;
+  }
+  return Math.max(1, d);
+}
+
 export class OutboundBuffer {
   private buffer = '';
   // ── ★★ 4.1（第三版修正）：媒体指令过滤 ─────────────────────────────
@@ -637,7 +673,14 @@ export class OutboundBuffer {
             }
           } else if (ch === '>') { closed = true; i += 1; break; }
           // ★ 只在**嵌套**（深度 > 1）且已到上限时截断；单层长标记继续扫
-          if (i + 1 >= scanCap && this.mediaDepth > 1) { cappedByNest = true; break; }
+          // ★★ 4.1（第十一版修正）：**只有"被上限真正截断"时才算嵌套截断** ——
+          //   `scanCap` 恒等于 `rest.length`（本 delta 扫完）时，depth > 1 只说明
+          //   "内层候选还没闭合"（合法的跨 delta 场景），绝不能当假候选放弃，
+          //   否则内层标记的前半段会被当正文吐掉、后续 delta 再也接不上。
+          if (i + 1 >= scanCap && scanCap < rest.length && this.mediaDepth > 1) {
+            cappedByNest = true;
+            break;
+          }
         }
         this.mediaBuf += rest.slice(0, i);
         rest = rest.slice(i);
@@ -698,10 +741,35 @@ export class OutboundBuffer {
             //   所以 `cappedByNest` 不生效、走到这条"换行放弃"分支；若每次都只吐 7 字符
             //   再把整段塞回 `rest`，就又是 O(n²) 同步扫描。
             //
-            //   改成**整段一次 `splitMediaMarkers()`**：
-            //     · 里面完整的合法标记照常提取（`[MEDIA:image|x.png]` 不会因为外层是假候选而丢）；
+            //   改成**一次扫描的恢复逻辑**：
+            //     · 完整的合法标记照常提取（`[MEDIA:image|x.png]` 不会因为外层是假候选而丢）；
+            //     · **末尾若还有"未闭合的内层候选"，保留它等后续 delta 补完** ——
+            //       反例（兔子抓到）：`说明：[MEDIA:示例\n图 [MEDIA:image|https://x/a` + 下个 delta `.png] 完成`，
+            //       整段吐出会把内层标记的前半段当正文发掉，第二段到达时已不在候选状态
+            //       ⇒ 图片永远发不出去（同一内容一次追加却能发）。
             //     · 其余一次吐出，每字符最多被扫一次 ⇒ 严格 O(N)。
-            //   跨 delta 的**未闭合**合法标记不受影响 —— 那种情况根本不会进放弃分支（见上面的 return）。
+            const bufAll = this.mediaBuf;
+            let lastPref = -1;
+            let lastIsAngle = false;
+            for (let k = bufAll.length - MEDIA_PREFIX_LEN; k > 0; k -= 1) {
+              const seg = bufAll.slice(k, k + MEDIA_PREFIX_LEN).toLowerCase();
+              if (seg === '[media:') { lastPref = k; lastIsAngle = false; break; }
+              if (seg === '<media:') { lastPref = k; lastIsAngle = true; break; }
+            }
+            const keepTail = lastPref > 0 && isUnclosedMediaTail(bufAll.slice(lastPref), lastIsAngle);
+            if (keepTail) {
+              // 前面整段（含可能藏在里面的完整标记）一次处理掉
+              const headPart = bufAll.slice(0, lastPref);
+              const splitH = splitMediaMarkers(headPart);
+              for (const mk of splitH.markers) this.mediaSegments.push(mk);
+              if (splitH.rest) { this.writer?.append(splitH.rest); this.writerFed = true; }
+              const tailPart = bufAll.slice(lastPref);
+              this.mediaBuf = tailPart;
+              this.mediaClose = lastIsAngle ? '>' : ']';
+              this.mediaDepth = lastIsAngle ? 0 : mediaDepthOf(tailPart);
+              // 不退出 inMedia：继续等后续 delta 把这个内层候选补完
+              continue;
+            }
             const splitA = splitMediaMarkers(this.mediaBuf);
             for (const mk of splitA.markers) this.mediaSegments.push(mk);
             if (splitA.rest) { this.writer?.append(splitA.rest); this.writerFed = true; }
