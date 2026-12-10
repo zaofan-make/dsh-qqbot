@@ -5802,12 +5802,17 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
     // ① 权威: whenIdle —— 回合空闲立即 resolve; 活跃时等 turn/end 后再 resolve
     if (agent && typeof agent.whenIdle === 'function') {
       let idle = false;
+      // ★ 4.5④：`Promise.race` 的裸写法会让超时 timer **一直挂着**（正常返回后还要等满
+      //   TURN_WAIT_MS 才释放）。这里 race 结束后统一 clearTimeout。
+      let timer = null;
       try {
         await Promise.race([
           agent.whenIdle().then(() => { idle = true; }),
-          new Promise((r) => setTimeout(r, TURN_WAIT_MS)),
+          new Promise((r) => { timer = setTimeout(r, TURN_WAIT_MS); }),
         ]);
-      } catch { /* whenIdle 异常按未空闲处理 */ }
+      } catch { /* whenIdle 异常按未空闲处理 */ } finally {
+        if (timer) clearTimeout(timer);
+      }
       if (idle) return true;
     }
     // ② 兜底轮询: 与 QQ 入站 debounce 排队同款(800ms 重查, 等 turn/end), 超 60s 放弃
