@@ -413,11 +413,19 @@ function refreshIndex(root: string): void {
   if (!root) return;
   let dirs: string[] = [];
   try { dirs = readdirSync(root); } catch { return; }
+  // ★ 评审实锤：`groups.json` 只读**一次** —— 原来每个群目录都进 groupNameOf 读一遍盘 + parse 一遍
+  let names: Record<string, { name?: string }> = {};
+  try {
+    names = JSON.parse(readFileSync(join(root, '..', 'groups.json'), 'utf8')) as Record<string, { name?: string }>;
+  } catch { /* 没注册表就算了 */ }
   const lines: string[] = ['QQ 消息历史台账索引', '', '目录 → 群名（本目录只保留最近 ' + KEEP_DAYS + ' 天）', ''];
   for (const d of dirs.sort()) {
     if (!d.startsWith('group_') && !d.startsWith('c2c_')) continue;
-    const id = d.slice(6);
-    const name = d.startsWith('group_') ? (groupNameOf(root, id) || '未命名群') : ('私聊 ' + id.slice(0, 8));
+    // ★ 评审实锤：`group_` 是 6 字符、`c2c_` 是 4 字符 —— 原来统一 slice(6) 会把 c2c 的 id 切掉 2 位
+    const isGroup = d.startsWith('group_');
+    const id = d.slice(isGroup ? 6 : 4);
+    const rawName = isGroup ? String(names?.[id]?.name ?? '').trim() : '';
+    const name = isGroup ? (rawName || '未命名群') : ('私聊 ' + id.slice(0, 8));
     lines.push('  ' + d + '  →  ' + name);
   }
   lines.push('');

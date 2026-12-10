@@ -2057,14 +2057,17 @@ export class SessionManager {
                   if (checkReadySummarySlot(drS, sk0, sidS) === 'free') {
                     // ★ Write-Ahead：只有 `stage:'pre-trim'` 且 anchor **已不在 surface** 的项才算"裁完了"，
                     //   可以提升；anchor 还在 = 上次没裁成（会走正常裁剪流程），这里跳过。
-                    const nodesS: number[] = (() => {
+                    // ★★ 2026-12-10（PR #130 漏网实锤）：读不到 / 不是数组时返回 **null（未知）**，
+                    //   绝不能返回 `[]` —— `[].includes(x)` 恒 false ⇒ `!includes` 恒 true ⇒
+                    //   把「anchor 还在 surface」误判成「已裁完」，提前解锁未交付的摘要。
+                    const nodesS: number[] | null = (() => {
                       try {
                         const n = (agent?.session as { surface?: { nodes?: unknown } } | undefined)?.surface?.nodes;
-                        return Array.isArray(n) ? (n as number[]) : [];
-                      } catch { return []; }
+                        return Array.isArray(n) ? (n as number[]) : null;
+                      } catch { return null; }
                     })();
                     const promotable = np.state.items.find((it) => it.stage !== 'pre-trim'
-                      || (typeof it.droppedAnchorId === 'number' && !nodesS.includes(it.droppedAnchorId)));
+                      || (nodesS !== null && typeof it.droppedAnchorId === 'number' && !nodesS.includes(it.droppedAnchorId)));
                     const head = promotable;
                     if (head) {
                       if (promoteContextSummary(drS, sk0, sidS, head)) {

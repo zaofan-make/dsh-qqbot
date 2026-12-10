@@ -152,6 +152,44 @@ export function appendLine(file: string, line: string): void {
   }
 }
 
+/**
+ * 关闭流并**等待真正 `close`**（异步版，评审 Minor）。
+ *
+ * `closeFile()` 里的 `s.end()` 是异步的：数据虽已 `fsync` 到盘，
+ * 但 **fd 还开着** —— Windows 上紧接着 `renameSync` 覆盖这个文件会撞 `EBUSY`。
+ * 压缩/滚动这类"要读盘再替换"的路径必须先 `await` 它的完成。
+ *
+ * @returns 流本来就沒开 / 已关闭时立刻 resolve；最多等 1s（防流卡死拖住压缩）
+ */
+export function closeFileAsync(file: string): Promise<void> {
+  const it = idleTimers.get(file);
+  if (it) { clearTimeout(it); idleTimers.delete(file); }
+  const s = streams.get(file);
+  if (!s) return Promise.resolve();
+  streams.delete(file);
+  try {
+    const fd = (s as unknown as { fd?: number }).fd;
+    if (typeof fd === 'number' && fd >= 0) fsyncSync(fd);
+  } catch { /* 刷不动也只能继续 */ }
+  return new Promise<void>((resolve) => {
+    let done = false;
+    const finish = (): void => {
+      if (done) return;
+      done = true;
+      resolve();
+    };
+    try {
+      s.once('close', finish);
+      s.once('error', finish);
+      s.end();
+    } catch {
+      finish();
+    }
+    const t = setTimeout(finish, 1000);
+    (t as unknown as { unref?: () => void }).unref?.();
+  });
+}
+
 /** 全部冲刷关闭（进程退出前用；best effort，不强求 fsync） */
 export function flushAll(): void {
   for (const [k, s] of [...streams.entries()]) {
