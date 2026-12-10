@@ -1306,16 +1306,11 @@ export class SessionManager {
         try { agent.cancel({ kind: 'user' }); } catch { /* 已结束 */ }
         try { await (record.handle?.dispose?.() ?? Promise.resolve()); } catch { /* ignore */ }
       }
-      // forceNew 被取代：**不能**返回旧档（用户会收到"开新成功"的回执，实际还在旧档）
-      if (opts?.forceNew === true) {
-        const err = new Error(`getOrCreate: forceNew 被并发请求取代（epoch ${entryEpoch} → ${curEpoch}）key=${key}`);
-        (err as Error & { code?: string }).code = 'SESSION_SUPERSEDED';
-        throw err;
-      }
-      // ★★ 4.2（第三版修正）：**释放完之后必须重新读** ——
-      //   `curRec` 是上面（await dispose 之前）取的快照；等待期间用户可能执行了
-      //   `/bot-reset`（记录被删并释放）或 `/new`（换成另一条记录）。
-      //   返回那个旧快照会让 `inbound.ts` 往**已释放的 agent** 投递消息。
+      // ★★ 4.2（第五版修正）：**映射修复必须在 forceNew 抛错之前** ——
+      //   反例：普通调用 B 在 forceNew 调用 A 轮换出 ID 之后、A 创建之前读到该 ID；
+      //   B 先创建成功并提交记录；A 的 create 报 already exists 并把映射改成新 ID U；
+      //   A 因 B 已提交而被判过期 —— 如果此时先抛 SESSION_SUPERSEDED，**映射就停在 U**，
+      //   而 B 的记录用的正是 A 轮换出的 ID；B 的记录被回收后，后续消息会恢复 U（空会话）。
       const latestRec = this.sessions.get(key);
       // ★★ 4.2（第四版修正）：**恢复持久映射** ——
       //   普通恢复在 create 返回 already exists 时会把映射改成轮换后的 sessionId（并写盘）。
@@ -1328,6 +1323,12 @@ export class SessionManager {
           if (latestRec) this.modelResolver.setSessionId(key, latestRec.sessionId);
           else this.modelResolver.clearSessionId(key);
         } catch { /* ignore */ }
+      }
+      // forceNew 被取代：**不能**返回旧档（用户会收到"开新成功"的回执，实际还在旧档）
+      if (opts?.forceNew === true) {
+        const err = new Error(`getOrCreate: forceNew 被并发请求取代（epoch ${entryEpoch} → ${curEpoch}）key=${key}`);
+        (err as Error & { code?: string }).code = 'SESSION_SUPERSEDED';
+        throw err;
       }
       if (latestRec) {
         // 普通调用：后来者的 replyTarget 更新（新 msgId）→ 刷新被动回复锚点，别丢
@@ -1345,6 +1346,17 @@ export class SessionManager {
 
     this.bumpEpoch(key);
     this.sessions.set(key, record);
+    // ★★ 4.2（第五版修正）：**胜出操作提交时确认并持久化自己的 sessionId** ——
+    //   反例：群申请恢复 A 与 /new B 并发；A 因 already exists 把映射改成 U 后先到这里，
+    //   此时 B 尚未提交 ⇒ `latestRec` 为空 ⇒ A 把映射**清掉**。
+    //   B 随后仍能通过代次校验并提交 T，但如果提交时不回写映射，
+    //   会话被空闲回收后 `currentSessionId()` 会回退到派生 ID，而不是用户刚开启的 T。
+    //   所以提交后无条件对齐一次（幂等、代价极小）。
+    try {
+      if (this.modelResolver.getSessionId(key) !== sessionId) {
+        this.modelResolver.setSessionId(key, sessionId);
+      }
+    } catch { /* ignore */ }
 
     // 修复侧边栏归属(上游 PR #21 移植): 创建/恢复会话后挂到 cwd 对应工作区分组,
     // 防刷新后落 Ungrouped。幂等 + fail-soft(内部全吞), fire-and-forget 不阻塞主链。

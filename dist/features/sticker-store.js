@@ -323,7 +323,17 @@ export class StickerStore {
             this.dirty = false;
             this.saveRetryCount = 0; // ★ 4.3：flush 成功同样复位退避
         }
-        catch { /* 保持 dirty，交给下次 save/flush */ }
+        catch (err) {
+            // ★ 4.3（第五版修正）：**非退出阶段失败要恢复调度** ——
+            //   `flushAllStickerStores()` 会在任一账号热重建时刷全部图库；若此时文件短暂不可写，
+            //   本次 flush 会先取消定时器、再吞掉异常 ⇒ 文件恢复可写后这条脏数据不会再自动落盘。
+            this.logger?.warn?.(`[sticker-store] index flush failed: ${err instanceof Error ? err.message : String(err)}`);
+            if (!stickerExiting) {
+                this.saveRetryCount += 1;
+                const backoff = Math.min(10_000, 500 * Math.pow(2, Math.min(5, this.saveRetryCount)));
+                this.scheduleSave(backoff);
+            }
+        }
     }
     /**
      * 老库自愈（2026-11-13，issue #47）：扩展名与真实字节不符的图按魔数改名，并回写 index 的 `ext`。

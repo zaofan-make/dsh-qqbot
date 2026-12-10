@@ -189,4 +189,37 @@ describe('4.1 媒体指令不进纯文本流', () => {
     expect(streamed).toContain('格式是');
     expect(streamed).toContain('这样');
   });
+
+  it('⑧ 合法标记内的换行不能判无效（[MEDIA:image|\\nurl]）', async () => {
+    const fed: string[] = [];
+    const bot = createBot(fed);
+    const buf = makeBuffer(bot);
+
+    // rich-media 的 MEDIA_RE 允许来源带换行（解析时 trim 两端空白）
+    buf.append('图 [MEDIA:image|\nhttps://example.com/a.png] 完成');
+    await buf.flush();
+    await waitFor(() => fed.length > 0);
+
+    const streamed = fed.join('');
+    // ★ 核心断言：标记整体不进流（换行不该让它退化成文本）
+    expect(streamed).not.toContain('[MEDIA:');
+    expect(streamed).toContain('图');
+    expect(streamed).toContain('完成');
+  });
+
+  it('⑨ 小写会变长的字符（İ）不能导致下标错位', async () => {
+    const fed: string[] = [];
+    const bot = createBot(fed);
+    const buf = makeBuffer(bot);
+
+    // İ.toLowerCase() 是 2 个码元 —— 用小写副本下标切原串会切错位
+    buf.append('İ [MEDIA:image|https://example.com/a.png] 完成');
+    await buf.flush();
+    await waitFor(() => fed.length > 0);
+
+    const streamed = fed.join('');
+    expect(streamed).not.toContain('[MEDIA:');
+    expect(streamed).toContain('İ');
+    expect(streamed).toContain('完成');
+  });
 });

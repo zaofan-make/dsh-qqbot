@@ -312,6 +312,30 @@ async function sendRichOutboundNow(bot, target, text, limit, cwd, logError, reso
 }
 /** 待发送缓冲超过这个长度就告警一次（不丢内容） */
 const OUTBOUND_BUFFER_WARN_BYTES = 200_000;
+/**
+ * ★ 4.1（第五版修正）：**原串坐标**的忽略大小写查找。
+ *
+ * 为什么不用 `s.toLowerCase().indexOf(...)`：`toLowerCase()` 不保证长度不变
+ * （`İ` → `i̇` 多一个 UTF-16 码元），拿小写副本的下标去切原串会错位。
+ * 这里逐位比较 `toLowerCase()` 的单字符，**下标始终是原串坐标**。
+ */
+function indexOfIgnoreCase(haystack, needleLower) {
+    const n = needleLower.length;
+    const max = haystack.length - n;
+    for (let i = 0; i <= max; i += 1) {
+        let ok = true;
+        for (let k = 0; k < n; k += 1) {
+            const c = haystack[i + k];
+            if (c === undefined || c.toLowerCase() !== needleLower[k]) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok)
+            return i;
+    }
+    return -1;
+}
 export class OutboundBuffer {
     record;
     bot;
@@ -474,9 +498,12 @@ export class OutboundBuffer {
                 let sawNewline = false;
                 for (; i < rest.length; i += 1) {
                     const ch = rest[i];
+                    // ★ 4.1（第五版修正）：**换行不是非法字符** ——
+                    //   `rich-media.ts` 的 MEDIA_RE 允许来源里带换行（解析时会 trim 两端空白），
+                    //   所以 `[MEDIA:image|\nhttps://x/a.png]` 是**合法标记**，不能在这里提前退出。
+                    //   只有"未闭合"的情况才需要在换行处放弃（下面的 sawNewline 只用于那个分支）。
                     if (ch === '\n' || ch === '\r') {
                         sawNewline = true;
-                        break;
                     }
                     if (this.mediaClose === ']') {
                         if (ch === '[')
@@ -525,9 +552,12 @@ export class OutboundBuffer {
                 return;
             }
             // normal：同时找 [MEDIA: 与 <MEDIA:（取更靠前的）
-            const lower = rest.toLowerCase();
-            const i1 = lower.indexOf('[media:');
-            const i2 = lower.indexOf('<media:');
+            // ★★ 4.1（第五版修正）：**必须在原串上做忽略大小写的匹配** ——
+            //   `toLowerCase()` 不保证长度不变（`İ` → `i̇` 会多出一个 UTF-16 码元），
+            //   用小写副本的下标去切原串会切错位（实测 `İ [MEDIA:...]` 的标记下标从 2 变 3），
+            //   结果候选串缺了开头的 `[`、二次校验失败、整个标记当文本流出去。
+            const i1 = indexOfIgnoreCase(rest, '[media:');
+            const i2 = indexOfIgnoreCase(rest, '<media:');
             let idx = -1;
             let prefix = '';
             if (i1 >= 0 && (i2 < 0 || i1 < i2)) {
@@ -545,6 +575,7 @@ export class OutboundBuffer {
                     this.writerFed = true;
                 }
                 this.inMedia = true;
+                // 用**原串**切（idx 与 prefix.length 都是原串坐标）
                 this.mediaBuf = rest.slice(idx, idx + prefix.length);
                 this.mediaClose = prefix[0] === '<' ? '>' : ']';
                 this.mediaDepth = prefix[0] === '<' ? 0 : 1;
@@ -555,8 +586,17 @@ export class OutboundBuffer {
             let tail = 0;
             const maxTail = Math.min(6, rest.length); // 前缀最长 7（`[MEDIA:` / `<MEDIA:`），部分前缀最多 6
             for (let n = maxTail; n > 0; n -= 1) {
-                const seg = rest.slice(rest.length - n).toLowerCase();
-                if ('[media:'.slice(0, n) === seg || '<media:'.slice(0, n) === seg) {
+                // ★ 4.1（第五版修正）：逐位比较（同 indexOfIgnoreCase 的理由：toLowerCase 可能变长）
+                const seg = rest.slice(rest.length - n);
+                let match = true;
+                for (let k = 0; k < n; k += 1) {
+                    const c = seg[k];
+                    if (c === undefined || (c.toLowerCase() !== '[media:'[k] && c.toLowerCase() !== '<media:'[k])) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) {
                     tail = n;
                     break;
                 }

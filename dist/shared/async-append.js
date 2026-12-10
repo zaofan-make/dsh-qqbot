@@ -271,19 +271,35 @@ export function closeFileAsync(file) {
             if (set.size === 0)
                 finish(false);
         };
-        // 只负责摘表的一次性清理：即使本次 1s 超时返回，真正 close 后也能自清 closingStreams
-        const selfClean = () => { pruneClosed(); };
+        // ★★ 4.5（第五版修正）：**正常关闭必须 finish(true)** ——
+        //   上一版把 selfClean 写成"只摘表不 finish"，于是正常 close 后 Promise 一直等到 1s 定时器
+        //   才返回 `false` ⇒ `chat-ledger.ts` 每次都跳过压缩 ⇒ 台账持续追加不去重。
+        //   （这是"每满 200 条就压缩"的核心路径，等于压缩功能整个失效。）
+        const onClose = () => {
+            pruneClosed();
+            if (set.size === 0)
+                finish(!sawError);
+        };
+        // ★ 4.5（第五版修正）：**超时后仍要保留一个独立的摘表监听器** ——
+        //   原来 finish 会把所有监听器 `off()` 掉，超时后流真正关闭时没人再从 closingStreams 摘它
+        //   ⇒ 集合永久强引用已关闭的流。
+        const pruneOnly = () => { pruneClosed(); };
         for (const st of set) {
             if (erroredStreams.has(st))
                 sawError = true;
             const errCb = () => onErr(st);
-            listeners.push({ st, onClose: selfClean, onErr: errCb });
+            listeners.push({ st, onClose, onErr: errCb });
             try {
-                st.once('close', selfClean);
+                st.once('close', onClose);
             }
             catch { /* ignore */ }
             try {
                 st.once('error', errCb);
+            }
+            catch { /* ignore */ }
+            // 这个监听器**不在** listeners 里 —— finish 不会摘它，保证超时后也能自清
+            try {
+                st.once('close', pruneOnly);
             }
             catch { /* ignore */ }
         }

@@ -18,8 +18,12 @@ export function modelCommand({ manager, config }) {
             //   而别名 `Example Model` 是单空格 ⇒ 整串匹配失败、回退分支把 Model 当 effort。
             //   连续 mention 也一次吃掉；模型名内部的连续空格与 `p/model@v2` 都不受影响。
             const args = rawArgs
-                .replace(/(?:[ \t]*<@!?[A-Za-z0-9_-]+>)+[ \t]*/g, ' ') // <@openid> / <@!openid>（含连续）
-                .replace(/(?:^|[ \t]+)(?:@\S+(?:[ \t]+|$))+/g, ' ') // 独立出现的 @昵称（保留 p/model@v2）
+                // ★ 4.4（第五版修正）：**边界空白要含全角空格 U+3000** ——
+                //   QQ 输入法下 `/bot-model p/model　@机器人 high` 里那个是 U+3000，
+                //   只认 `[ \t]` 时 mention 会留在串里进模型匹配 ⇒ 整串失败、报"没有这个模型"。
+                //   模型名**内部**的空白不受影响（这里只吃 mention 两侧）。
+                .replace(/(?:[ \t\u3000]*<@!?[A-Za-z0-9_-]+>)+[ \t\u3000]*/g, ' ') // <@openid> / <@!openid>（含连续）
+                .replace(/(?:^|[ \t\u3000]+)(?:@\S+(?:[ \t\u3000]+|$))+/g, ' ') // 独立出现的 @昵称（保留 p/model@v2）
                 .trim();
             // ── 无参数：先发**模型选择卡片**（2026-10-30 主人要求：点按钮选，比甩一坨列表清楚）
             if (!args) {
