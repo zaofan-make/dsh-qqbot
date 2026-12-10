@@ -143,31 +143,50 @@ export function modelCommand({ manager, config }: CommandDeps): SlashCommand {
         return { parsed: p, effort };
       };
 
-      // ★★ 4.4（第七版修正）：**三段优先级**，防"末尾 mention 的拆分命中"阻止清理重试。
+      // ★★ 4.4（第八版修正）：**四段优先级**，同时兼顾"带 @ 的别名"和"末尾 @机器人"两种情况。
       //
-      // 反例（第六版）：`/bot-model deepseek-official/deepseek-flash @机器人`
-      //   `attempt(rawFull)` 会把末尾 `@机器人` 当"思考档位"，模型前缀命中 ⇒ `parsed.hit` 为真
-      //   ⇒ 跳过清理重试 ⇒ 拿着**错误的档位** `@机器人` 去提交。
+      // 两条互相拉扯的需求：
+      //   · `p/Example @Home high` —— `@Home` 是**别名的一部分**，必须先按原始参数拆档位
+      //     （`p/Example @Home` + `high`），不能一上来就清理成 `p/Example high`（那会命中错的模型）；
+      //   · `p/model @机器人 high` —— 末尾 `@机器人` 是 mention，必须清理后才能对上 `p/model`。
       //
-      // 现在：
-      //   ① `resolveArg(rawFull)` —— **只做整串精确匹配**（保留 `Example　@Home` 这种带 @ 的别名）；
-      //   ② 整串没命中 且 清理版不同 → `attempt(args)`（群里 `p/model @机器人 high` 靠这步）；
-      //   ③ 仍未命中 → `attempt(rawFull)`（末段当档位，兜 `p/Example Model`）。
+      // 区分点：**原始参数的末段是不是一个纯 mention**。
+      //   不是 mention → 先按原始拆分试（保别名）；
+      //   是 mention   → 直接走清理版（保 mention 命令）。
+      //   最后无论哪条都再兜一次，保证 `p/Example Model` 这种"末段是档位"的写法不退化。
       const rawFull = rawArgs.trim();
       let parsed: ReturnType<typeof resolveArg> | undefined;
       let explicitEffort = '';
 
-      // ① 原始整串精确匹配（**不拆档位**）
+      /** 末段是不是纯 mention（`@昵称` / `<@openid>` / `<@!openid>`） */
+      const lastRawSeg = rawFull.split(/\s+/).pop() ?? '';
+      const lastIsMention = /^<@!?[A-Za-z0-9_-]+>$/.test(lastRawSeg) || /^@\S+$/.test(lastRawSeg);
+
+      // ① 原始整串精确匹配（不拆档位 —— 保 `Example　@Home` 这种整串别名）
       const exact = resolveArg(rawFull);
       if (exact?.hit) {
         parsed = exact;
-      } else if (args !== rawFull) {
-        // ② 清理 mention 后的完整尝试（含档位拆分）
-        const cleaned = attempt(args);
-        parsed = cleaned.parsed;
-        explicitEffort = cleaned.effort;
       }
-      // ③ 都没命中 → 原始参数的档位拆分（兜 `p/Example Model` 这种"末段其实是档位"的情况）
+
+      // ② 末段不是 mention → 先按**原始参数**拆档位（保 `p/Example @Home high`）
+      if (!parsed?.hit && !lastIsMention) {
+        const rawAttempt = attempt(rawFull);
+        if (rawAttempt.parsed?.hit) {
+          parsed = rawAttempt.parsed;
+          explicitEffort = rawAttempt.effort;
+        }
+      }
+
+      // ③ 清理 mention 后的完整尝试（群里 `p/model @机器人 high` 靠这步）
+      if (!parsed?.hit && args !== rawFull) {
+        const cleaned = attempt(args);
+        if (cleaned.parsed?.hit || !parsed) {
+          parsed = cleaned.parsed;
+          explicitEffort = cleaned.effort;
+        }
+      }
+
+      // ④ 仍未命中 → 原始参数拆档位兜底（`p/Example Model`；②已跑过时只是重复一次便宜操作）
       if (!parsed?.hit) {
         const raw3 = attempt(rawFull);
         if (raw3.parsed?.hit) {

@@ -266,4 +266,23 @@ describe('4.1 媒体指令不进纯文本流', () => {
     // ★ 核心断言：真正的标记不能被吞进正文
     expect(streamed).not.toContain('[MEDIA:image|');
   });
+
+  it('⑪ 超长合法标记不能被扫描上限截断（URL 带 2050 字符查询串）', async () => {
+    const fed: string[] = [];
+    const bot = createBot(fed);
+    const buf = makeBuffer(bot);
+
+    // rich-media 的 MEDIA_RE 没有长度限制；扫描上限只该作用于"嵌套假候选"
+    const longUrl = 'https://example.com/a.png?' + 'q'.repeat(2050);
+    buf.append('图 [MEDIA:image|' + longUrl + '] 完成');
+    await buf.flush();
+    await waitFor(() => fed.length > 0 || (bot.sendMedia as unknown as { mock: { calls: unknown[] } }).mock.calls.length > 0);
+
+    const streamed = fed.join('');
+    // ★ 核心断言：长标记整体不进流，且真的发出了图片
+    expect(streamed).not.toContain('[MEDIA:');
+    const mm = bot.sendMedia as unknown as { mock: { calls: unknown[][] } };
+    expect(mm.mock.calls.length).toBe(1);
+    expect(JSON.stringify(mm.mock.calls[0])).toContain('a.png');
+  });
 });

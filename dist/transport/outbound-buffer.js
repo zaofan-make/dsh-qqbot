@@ -498,13 +498,20 @@ export class OutboundBuffer {
                 let i = 0;
                 let closed = false;
                 let sawNewline = false;
-                // ★★ 4.1（第七版修正）：**单次扫描要有距离上限** ——
-                //   反例：`'[MEDIA:'.repeat(n) + 'x' + ']'.repeat(n)` 会让每个假候选都扫到
-                //   很远的配对 `]`，校验失败后只吐 7 字符再重扫 ⇒ **O(n²) 同步阻塞**（append 是同步调用）。
-                //   限制单次最多扫 `MAX_MEDIA` 个字符：超限就按"超长候选"整段吐出，
-                //   每字符最多被扫一次 ⇒ 退化成 O(N)，而 2048 字符以内仍能正常识别跨行/嵌套的标记。
+                // ★★ 4.1（第八版修正）：**上限只在"疑似嵌套假候选"时生效** ——
+                //   第七版把 `MAX_MEDIA` 当成单次扫描硬上限，结果是**合法的长 URL 标记**也被截断：
+                //   `[MEDIA:image|https://x/a.png?` + `q`.repeat(2050) + `]` 会在闭合符前停下、
+                //   被当正文发出去 ⇒ 图片不发送（`rich-media.ts` 本身没有长度限制）。
+                //
+                //   现在按 `mediaDepth` 分情况：
+                //     · 深度恒为 1（正常单层标记，URL 再长也是 1）→ **不设上限，扫到闭合为止**；
+                //     · 深度 > 1（`[MEDIA:[MEDIA:...` 这种嵌套假候选）→ 到 `MAX_MEDIA` 就放弃。
+                //   这样既保住长合法标记，又把 `'[MEDIA:'.repeat(n)` 的平方级压成线性
+                //   （每轮至少吐出 `MAX_MEDIA` 个字符，总扫描量 O(N)）。
                 const scanCap = Math.min(rest.length, MAX_MEDIA - this.mediaBuf.length + 1);
-                for (; i < scanCap; i += 1) {
+                /** ★ 第八版：是否因为"嵌套 + 到上限"被截断（只有这种才该放弃候选） */
+                let cappedByNest = false;
+                for (; i < rest.length; i += 1) {
                     const ch = rest[i];
                     // ★ 4.1（第五版修正）：**换行不是非法字符** ——
                     //   `rich-media.ts` 的 MEDIA_RE 允许来源里带换行（解析时会 trim 两端空白），
@@ -528,6 +535,11 @@ export class OutboundBuffer {
                     else if (ch === '>') {
                         closed = true;
                         i += 1;
+                        break;
+                    }
+                    // ★ 只在**嵌套**（深度 > 1）且已到上限时截断；单层长标记继续扫
+                    if (i + 1 >= scanCap && this.mediaDepth > 1) {
+                        cappedByNest = true;
                         break;
                     }
                 }
@@ -565,9 +577,15 @@ export class OutboundBuffer {
                 //   达到上限 = 这段肯定不是合法标记（合法标记不会超 2048），直接整段当文本吐出去，
                 //   每字符最多被扫一次 ⇒ 严格 O(N)。
                 //   换行导致的放弃（通常很短）仍走"吐前缀 + 重扫"，保留在假候选内识别真标记的能力。
-                const truncated = !closed && scanCap < rest.length;
-                if (sawNewline || truncated || this.mediaBuf.length >= MAX_MEDIA) {
-                    const giveUpWhole = truncated || this.mediaBuf.length >= MAX_MEDIA;
+                // ★★ 4.1（第八版修正）：**只有"嵌套截断"或"嵌套超长"才放弃** ——
+                //   单层标记（URL 再长也是 depth=1）扫到本 delta 结尾只是"还没发完"，
+                //   必须 return 等下一个 delta，绝不能当正文吐出去（否则长 URL 的图片永远发不出去）。
+                //   另给一个硬上限（64KB）防单层畸形串无限累积内存。
+                const HARD_MAX_MEDIA = 65_536;
+                const giveUpWhole = cappedByNest
+                    || (this.mediaDepth > 1 && this.mediaBuf.length >= MAX_MEDIA)
+                    || this.mediaBuf.length > HARD_MAX_MEDIA;
+                if (sawNewline || giveUpWhole) {
                     if (giveUpWhole) {
                         this.writer?.append(this.mediaBuf);
                         this.writerFed = true;
