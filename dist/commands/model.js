@@ -133,17 +133,40 @@ export function modelCommand({ manager, config }) {
                 }
                 return { parsed: p, effort };
             };
-            // ★★ 4.4（第六版修正）：**原始参数优先**（保留 `Example　@Home` 这种合法别名），
-            //   没命中且清理版确实不同时，才用清理 mention 的版本重试
-            //   （群里 `p/model @机器人 high` 就是靠这一步才能切）。
+            // ★★ 4.4（第七版修正）：**三段优先级**，防"末尾 mention 的拆分命中"阻止清理重试。
+            //
+            // 反例（第六版）：`/bot-model deepseek-official/deepseek-flash @机器人`
+            //   `attempt(rawFull)` 会把末尾 `@机器人` 当"思考档位"，模型前缀命中 ⇒ `parsed.hit` 为真
+            //   ⇒ 跳过清理重试 ⇒ 拿着**错误的档位** `@机器人` 去提交。
+            //
+            // 现在：
+            //   ① `resolveArg(rawFull)` —— **只做整串精确匹配**（保留 `Example　@Home` 这种带 @ 的别名）；
+            //   ② 整串没命中 且 清理版不同 → `attempt(args)`（群里 `p/model @机器人 high` 靠这步）；
+            //   ③ 仍未命中 → `attempt(rawFull)`（末段当档位，兜 `p/Example Model`）。
             const rawFull = rawArgs.trim();
-            let { parsed, effort: explicitEffort } = attempt(rawFull);
-            if (!parsed?.hit && args !== rawFull) {
+            let parsed;
+            let explicitEffort = '';
+            // ① 原始整串精确匹配（**不拆档位**）
+            const exact = resolveArg(rawFull);
+            if (exact?.hit) {
+                parsed = exact;
+            }
+            else if (args !== rawFull) {
+                // ② 清理 mention 后的完整尝试（含档位拆分）
                 const cleaned = attempt(args);
-                // 清理版命中了 → 采用；清理版也没命中但原始压根没解析出 provider/model → 用清理版报错（更有意义）
-                if (cleaned.parsed?.hit || !parsed) {
-                    parsed = cleaned.parsed;
-                    explicitEffort = cleaned.effort;
+                parsed = cleaned.parsed;
+                explicitEffort = cleaned.effort;
+            }
+            // ③ 都没命中 → 原始参数的档位拆分（兜 `p/Example Model` 这种"末段其实是档位"的情况）
+            if (!parsed?.hit) {
+                const raw3 = attempt(rawFull);
+                if (raw3.parsed?.hit) {
+                    parsed = raw3.parsed;
+                    explicitEffort = raw3.effort;
+                }
+                else if (!parsed) {
+                    parsed = raw3.parsed;
+                    explicitEffort = raw3.effort;
                 }
             }
             const provider = parsed?.provider ?? '';

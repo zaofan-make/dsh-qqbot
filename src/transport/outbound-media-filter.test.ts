@@ -88,6 +88,11 @@ describe('4.1 媒体指令不进纯文本流', () => {
     await waitFor(() => fed.length > 0 || (bot.sendMedia as unknown as { mock: { calls: unknown[] } }).mock.calls.length > 0);
 
     const streamed = fed.join('');
+    // ★ Nitpick（第七版修正）：必须断言图片真的交付了 ——
+    //   只断言"标记没进正文"不够：若删掉 mediaSegments.push()，图片会被静默丢弃而本测试仍通过。
+    const mediaMock = bot.sendMedia as unknown as { mock: { calls: unknown[][] } };
+    expect(mediaMock.mock.calls.length).toBe(1);
+    expect(JSON.stringify(mediaMock.mock.calls[0])).toContain('a.png');
     // ★ 核心断言：媒体标记绝不能出现在流式正文里
     expect(streamed).not.toContain('[MEDIA:');
     expect(streamed).toContain('看图');
@@ -108,6 +113,10 @@ describe('4.1 媒体指令不进纯文本流', () => {
     await waitFor(() => fed.length > 0 || (bot.sendMedia as unknown as { mock: { calls: unknown[] } }).mock.calls.length > 0);
 
     const streamed = fed.join('');
+    // ★ Nitpick：跨 delta 拼出来的标记也必须真的发出图片
+    const mediaMock2 = bot.sendMedia as unknown as { mock: { calls: unknown[][] } };
+    expect(mediaMock2.mock.calls.length).toBe(1);
+    expect(JSON.stringify(mediaMock2.mock.calls[0])).toContain('b.png');
     expect(streamed).not.toContain('[MEDIA:');
     expect(streamed).toContain('图：');
     expect(streamed).toContain('完事');
@@ -154,6 +163,10 @@ describe('4.1 媒体指令不进纯文本流', () => {
     await waitFor(() => fed.length > 0);
 
     const streamed = fed.join('');
+    // ★ Nitpick：尖括号写法也必须真的发出图片
+    const mm5 = bot.sendMedia as unknown as { mock: { calls: unknown[][] } };
+    expect(mm5.mock.calls.length).toBe(1);
+    expect(JSON.stringify(mm5.mock.calls[0])).toContain('a.png');
     expect(streamed.toLowerCase()).not.toContain('<media:');
     expect(streamed).toContain('图');
     expect(streamed).toContain('完成');
@@ -201,6 +214,9 @@ describe('4.1 媒体指令不进纯文本流', () => {
     await waitFor(() => fed.length > 0);
 
     const streamed = fed.join('');
+    // ★ Nitpick：带换行的合法标记也必须真的发出图片
+    const mm8 = bot.sendMedia as unknown as { mock: { calls: unknown[][] } };
+    expect(mm8.mock.calls.length).toBe(1);
     // ★ 核心断言：标记整体不进流（换行不该让它退化成文本）
     expect(streamed).not.toContain('[MEDIA:');
     expect(streamed).toContain('图');
@@ -218,6 +234,10 @@ describe('4.1 媒体指令不进纯文本流', () => {
     await waitFor(() => fed.length > 0);
 
     const streamed = fed.join('');
+    // ★ Nitpick：下标不错位的直接证据 —— 图片真的发出了
+    const mm9 = bot.sendMedia as unknown as { mock: { calls: unknown[][] } };
+    expect(mm9.mock.calls.length).toBe(1);
+    expect(JSON.stringify(mm9.mock.calls[0])).toContain('a.png');
     expect(streamed).not.toContain('[MEDIA:');
     expect(streamed).toContain('İ');
     expect(streamed).toContain('完成');
@@ -239,6 +259,10 @@ describe('4.1 媒体指令不进纯文本流', () => {
     expect(streamed).toContain('说明：');
     expect(streamed).toContain('示例');
     expect(streamed).toContain('完成');
+    // ★ Nitpick：假候选里藏着的真标记也必须真的发出图片
+    const mm10 = bot.sendMedia as unknown as { mock: { calls: unknown[][] } };
+    expect(mm10.mock.calls.length).toBe(1);
+    expect(JSON.stringify(mm10.mock.calls[0])).toContain('a.png');
     // ★ 核心断言：真正的标记不能被吞进正文
     expect(streamed).not.toContain('[MEDIA:image|');
   });

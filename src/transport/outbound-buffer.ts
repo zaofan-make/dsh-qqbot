@@ -611,7 +611,13 @@ export class OutboundBuffer {
         let i = 0;
         let closed = false;
         let sawNewline = false;
-        for (; i < rest.length; i += 1) {
+        // ★★ 4.1（第七版修正）：**单次扫描要有距离上限** ——
+        //   反例：`'[MEDIA:'.repeat(n) + 'x' + ']'.repeat(n)` 会让每个假候选都扫到
+        //   很远的配对 `]`，校验失败后只吐 7 字符再重扫 ⇒ **O(n²) 同步阻塞**（append 是同步调用）。
+        //   限制单次最多扫 `MAX_MEDIA` 个字符：超限就按"超长候选"整段吐出，
+        //   每字符最多被扫一次 ⇒ 退化成 O(N)，而 2048 字符以内仍能正常识别跨行/嵌套的标记。
+        const scanCap = Math.min(rest.length, MAX_MEDIA - this.mediaBuf.length + 1);
+        for (; i < scanCap; i += 1) {
           const ch = rest[i];
           // ★ 4.1（第五版修正）：**换行不是非法字符** ——
           //   `rich-media.ts` 的 MEDIA_RE 允许来源里带换行（解析时会 trim 两端空白），
@@ -649,11 +655,24 @@ export class OutboundBuffer {
           this.mediaDepth = 0;
           continue;
         }
-        // 未闭合：换行或超长 → 放弃识别，同样"吐前缀 + 剩余重新扫描"
-        if (sawNewline || this.mediaBuf.length > MAX_MEDIA) {
-          const head = this.mediaBuf.slice(0, MEDIA_PREFIX_LEN);
-          if (head) { this.writer?.append(head); this.writerFed = true; }
-          rest = this.mediaBuf.slice(MEDIA_PREFIX_LEN) + rest;
+        // 未闭合：换行 / 达到扫描上限 / 超长 → 放弃识别
+        // ★★ 4.1（第七版修正）：**"被上限截断"必须整段吐出、不再重扫** ——
+        //   反例：`'[MEDIA:'.repeat(n) + 'x' + ']'.repeat(n)`，若每次只吐 7 字符再重扫，
+        //   每个假候选都要重扫近 `MAX_MEDIA` 个字符 ⇒ 仍是 O(N²)（实测 n=2000 要 388ms 同步阻塞）。
+        //   达到上限 = 这段肯定不是合法标记（合法标记不会超 2048），直接整段当文本吐出去，
+        //   每字符最多被扫一次 ⇒ 严格 O(N)。
+        //   换行导致的放弃（通常很短）仍走"吐前缀 + 重扫"，保留在假候选内识别真标记的能力。
+        const truncated = !closed && scanCap < rest.length;
+        if (sawNewline || truncated || this.mediaBuf.length >= MAX_MEDIA) {
+          const giveUpWhole = truncated || this.mediaBuf.length >= MAX_MEDIA;
+          if (giveUpWhole) {
+            this.writer?.append(this.mediaBuf);
+            this.writerFed = true;
+          } else {
+            const head = this.mediaBuf.slice(0, MEDIA_PREFIX_LEN);
+            if (head) { this.writer?.append(head); this.writerFed = true; }
+            rest = this.mediaBuf.slice(MEDIA_PREFIX_LEN) + rest;
+          }
           this.mediaBuf = '';
           this.inMedia = false;
           this.mediaDepth = 0;

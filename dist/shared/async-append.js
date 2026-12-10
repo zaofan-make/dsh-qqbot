@@ -215,22 +215,25 @@ export function closeFileAsync(file) {
     if (active) {
         streams.delete(file);
         const st0 = active;
-        // ★ 4.5（第六版修正）：**活动流的判据仍是 destroyed** ——
-        //   `destroyed=true` 的流不能再写（所以不该再进集合等它"关完再写"），
-        //   但 `destroyed=true && closed=false` 说明**实际关闭还没完成**，下面 pruneClosed 必须按 closed 认。
-        //   两处判据不同，不要图省事统一成一个。
-        if (!st0.destroyed && !st0.closed) {
-            try {
-                const fd = active.fd;
-                if (typeof fd === 'number' && fd >= 0)
-                    fsyncSync(fd);
+        // ★★ 4.5（第七版修正）：**所有尚未 `closed` 的活动流都要纳入等待集合** ——
+        //   反例：前一次写入 EIO 后，流可能 `destroyed=true && closed=false` 却仍在 `streams` 里。
+        //   下一次追加达到压缩阈值时，若跳过它并立刻返回 `true`，调用方就会在**实际关闭之前**
+        //   继续读盘 + 替换文件（代次没变、活动登记又被删了，守卫拦不住）。
+        //   `fsync` / `end()` 只对**还没 destroyed** 的流执行（已销毁的不能再碰）。
+        if (!st0.closed) {
+            if (!st0.destroyed) {
+                try {
+                    const fd = active.fd;
+                    if (typeof fd === 'number' && fd >= 0)
+                        fsyncSync(fd);
+                }
+                catch { /* 刷不动也只能继续 */ }
+                try {
+                    active.end();
+                }
+                catch { /* 下面靠 close 事件兜 */ }
             }
-            catch { /* 刷不动也只能继续 */ }
             set.add(active);
-            try {
-                active.end();
-            }
-            catch { /* 下面靠 close 事件兜 */ }
         }
     }
     if (set.size === 0) {
