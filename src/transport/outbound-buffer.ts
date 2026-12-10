@@ -443,6 +443,24 @@ const OUTBOUND_BUFFER_WARN_BYTES = 200_000;
 
 export class OutboundBuffer {
   private buffer = '';
+  // ── ★★ 4.1（第三版修正）：媒体指令过滤 ─────────────────────────────
+  //
+  // 为什么必须有：`StreamingWriter.update()` 把增量**原样**发到平台，
+  // 而 `[MEDIA:image|xxx]` 这种标记必须由 `sendRichOutbound` 解析后调 `sendMedia()` 才会上传成图。
+  // 流式成功后 `flush()` 跳过 `sendRichOutbound` ⇒ **图片交付变成指令文本交付**（用户看到一串标记）。
+  //
+  // 做法：喂给 writer 前先过一道状态机 —— 媒体段**不进流**，只收进 `mediaSegments`，
+  // 流式成功后单独补一次 `sendRichOutbound`（它只负责解析媒体，正文已流出不会重发）。
+  /** 可能是 `[MEDIA:` 前缀的尾巴（还没确认是不是媒体标记） */
+  private pendingTail = '';
+  /** 正在收集 `[MEDIA:...]` */
+  private inMedia = false;
+  /** `inMedia` 期间累积的内容 */
+  private mediaBuf = '';
+  /** 已收集的完整媒体段（流式成功后单独补发） */
+  private readonly mediaSegments: string[] = [];
+  /** 是否真的向 writer 喂过**非空**内容（纯媒体消息要跳过 finish，走静态路径） */
+  private writerFed = false;
   /** 缓冲过大只告警一次（见 append 的注释） */
   private warnedBig = false;
   private flushing = false;
@@ -519,12 +537,75 @@ export class OutboundBuffer {
     this.buffer += text;
     // ★ 4.1：writer 已 finish / 已 abort 之后不能再 append（流已终结），
     //   只累到静态 buffer，由下一轮 flush 静态发出。
-    if (this.writer && !this.writerFinished) this.writer.append(text);
+    // ★★ 4.1（第三版修正）：喂 writer 前先过**媒体过滤**（见字段注释）
+    if (this.writer && !this.writerFinished) this.feedWriterFiltered(text);
     if (this.buffer.length > OUTBOUND_BUFFER_WARN_BYTES && !this.warnedBig) {
       this.warnedBig = true;
       try {
         this.logger.warn?.(`[outbound] 待发送缓冲已到 ${this.buffer.length} 字（flush 跟不上 or 发送变慢），不丢内容，仅告警一次`);
       } catch { /* ignore */ }
+    }
+  }
+
+  /**
+   * ★★ 4.1（第三版修正）：把增量喂给 writer，但**跳过媒体指令**。
+   *
+   * 状态机两态：
+   *   · `normal`：正常喂。末尾若正好是 `[MEDIA:` 的**前缀**（`[`、`[M`…`[MEDIA`），
+   *     先暂存到 `pendingTail` 等下一个 delta 确认（普通文本 `[1]` 只延迟一个 delta，几乎无感）。
+   *   · `inMedia`：累积到 `]` 为止，整段存进 `mediaSegments`，**绝不喂 writer**。
+   *     防畸形：超过 2048 字仍未闭合 → 当普通文本喂出去（避免永久卡住整条流）。
+   */
+  private feedWriterFiltered(text: string): void {
+    let rest = this.pendingTail + text;
+    this.pendingTail = '';
+    const PREFIX = '[MEDIA:';
+    const MAX_MEDIA = 2048;
+    while (rest.length > 0) {
+      if (this.inMedia) {
+        const end = rest.indexOf(']');
+        if (end < 0) {
+          this.mediaBuf += rest;
+          if (this.mediaBuf.length > MAX_MEDIA) {
+            // 畸形未闭合 → 当普通文本喂出去，别卡死
+            this.writer?.append(this.mediaBuf);
+            this.writerFed = true;
+            this.mediaBuf = '';
+            this.inMedia = false;
+          }
+          return;
+        }
+        this.mediaBuf += rest.slice(0, end + 1);
+        this.mediaSegments.push(this.mediaBuf);
+        this.mediaBuf = '';
+        this.inMedia = false;
+        rest = rest.slice(end + 1);
+        continue;
+      }
+      const idx = rest.indexOf(PREFIX);
+      if (idx >= 0) {
+        const head = rest.slice(0, idx);
+        if (head) { this.writer?.append(head); this.writerFed = true; }
+        this.inMedia = true;
+        this.mediaBuf = PREFIX;
+        rest = rest.slice(idx + PREFIX.length);
+        continue;
+      }
+      // 没找到完整前缀 → 看末尾是不是它的**部分前缀**
+      const maxTail = Math.min(PREFIX.length - 1, rest.length);
+      let tail = 0;
+      for (let n = maxTail; n > 0; n -= 1) {
+        if (rest.slice(rest.length - n) === PREFIX.slice(0, n)) { tail = n; break; }
+      }
+      if (tail > 0) {
+        const head = rest.slice(0, rest.length - tail);
+        if (head) { this.writer?.append(head); this.writerFed = true; }
+        this.pendingTail = rest.slice(rest.length - tail);
+        return;
+      }
+      this.writer?.append(rest);
+      this.writerFed = true;
+      return;
     }
   }
 
@@ -554,8 +635,19 @@ export class OutboundBuffer {
         this.buffer = '';                 // ★ 先取出：这期间 append 的会进新 buffer
         if (!pending.trim()) break;
 
+        // ★ 4.1（第三版修正）：把暂存的"疑似媒体前缀尾巴"先刷出去（此时已确认不是媒体）
+        if (this.pendingTail) {
+          if (this.writer && !this.writerFinished) {
+            this.writer.append(this.pendingTail);
+            this.writerFed = true;
+          }
+          this.pendingTail = '';
+        }
+
         let streamed = false;
-        if (this.writer && !this.writerFinished) {
+        // ★ 4.1（第三版修正）：**没喂过任何正文就别 finish** —— 纯媒体消息（只有 `[MEDIA:...]`）
+        //   如果此时 finish，writer 会发一条空消息；直接走下面的静态路径把媒体交给 sendRichOutbound。
+        if (this.writer && !this.writerFinished && this.writerFed) {
           this.writerFinished = true;     // ★ 只 finish 一次
           await this.writer.finish();
           // ★ 4.1：await 期间被 cancel → 立刻放弃（别再静态发出去）
@@ -585,6 +677,29 @@ export class OutboundBuffer {
               { source: 'assistant/message', ...(this.extCaps ?? {}) }, // ★ CodeRabbit #87：与 send() 路径一致
             );
           }
+        } else if (this.mediaSegments.length > 0) {
+          // ★ 4.1（第三版修正）：流式已经把**正文**发出去了，这里只补**媒体段** ——
+          //   `sendRichOutbound` 只解析 `[MEDIA:...]` 并调 `sendMedia()`，正文不会再发一遍。
+          const mediaText = this.mediaSegments.join('\n');
+          this.mediaSegments.length = 0;
+          try {
+            await sendRichOutbound(
+              this.bot,
+              this.record.replyTarget,
+              mediaText,
+              this.limit,
+              this.cwd,
+              (m) => this.logger.error(m),
+              this.resolveTarget,
+              this.chunkTarget,
+              this.onBlockSent,
+              this.refLookup,
+              undefined,
+              { source: 'assistant/message', ...(this.extCaps ?? {}) },
+            );
+          } catch (err) {
+            this.logger.error(`im-qqbot: 流式后补发媒体失败: ${err instanceof Error ? err.message : String(err)}`);
+          }
         }
 
         if (!this.buffer.trim()) break;   // 没有新 chunk 了 → 收工
@@ -601,6 +716,12 @@ export class OutboundBuffer {
     this.cancelled = true;
     try { this.writer?.abort(); } catch { /* 已结束 */ }
     this.buffer = '';
+    // ★ 4.1（第三版修正）：媒体过滤的状态一并清掉（否则下一轮可能带着上一轮的残段）
+    this.pendingTail = '';
+    this.inMedia = false;
+    this.mediaBuf = '';
+    this.mediaSegments.length = 0;
+    this.writerFed = false;
     // ★ 4.1：标记 writer 已终结 —— 之后即使还有 `append()`（重试的旧帧晚到）也不会再喂给已中止的流
     this.writerFinished = true;
   }
