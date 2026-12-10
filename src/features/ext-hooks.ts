@@ -98,6 +98,14 @@ export interface RunStartupHooksOptions {
   appId?: string;
   /** bot 的 AppSecret（同上） */
   appSecret?: string;
+  /**
+   * ★★ 4.2（第二版修正）：本次启动的**代次标识**（bootstrapGateway 每次新建一个对象）。
+   *
+   * 为什么要它：保存设置触发「先拆旧网关 → 立刻建新网关」（同 dataRoot）时，
+   * 旧网关的慢钩子可能在新网关跑完之后才结束；那时若无条件 `disposeStartupHooks(dataRoot)`，
+   * 会把**新网关刚注册的清理项**一起排空。带上 ownerToken 后只清自己那一代。
+   */
+  ownerToken?: unknown;
   /** 主人 openid 白名单（落进 env.caps.owners / env.config.owners） */
   owners?: string[];
   /**
@@ -173,7 +181,7 @@ function hk(dataRoot: string | undefined): string {
  *   而且 `disposed=true` 之后 B 新注册的清理会被**立刻执行**（订阅刚建就被退订）。
  *   现在按 dataRoot 分桶：每个实例只排空、只复位自己那一桶。
  */
-const disposersByKey = new Map<string, Array<{ file: string; fn: () => unknown }>>();
+const disposersByKey = new Map<string, Array<{ file: string; fn: () => unknown; ownerToken?: unknown }>>();
 const disposedByKey = new Map<string, boolean>();
 
 /** 扩展钩子目录（相对数据根） */
@@ -186,11 +194,18 @@ export function extHooksDir(dataRoot: string): string {
  * ⚠️ 卸载**已经发生过**之后再注册的，说明它是在"启动钩子还没 await 完、插件就被卸载"这条竞态路上
  * 登记的 —— 那种情况下没人会再来跑清理，所以这里**立即执行**，杜绝"注册了却永远不清理"。
  */
-function pushDisposer(file: string, fn: () => unknown, logger: Logger, dataRoot?: string): void {
+function pushDisposer(
+  file: string,
+  fn: () => unknown,
+  logger: Logger,
+  dataRoot?: string,
+  /** ★ 4.2：本次启动的代次标识（见 RunStartupHooksOptions.ownerToken） */
+  ownerToken?: unknown,
+): void {
   const k = hk(dataRoot);
   if (disposedByKey.get(k) !== true) {
     const arr = disposersByKey.get(k) ?? [];
-    arr.push({ file, fn });
+    arr.push({ file, fn, ownerToken });
     disposersByKey.set(k, arr);
     return;
   }
@@ -353,7 +368,7 @@ export async function runStartupHooks(opts: RunStartupHooksOptions): Promise<Hoo
             logger.warn?.(`[ext-hook] ${f} dispose() 失败(已忽略): ${err instanceof Error ? err.message : String(err)}`);
           }
         }
-      }, logger, dataRoot);
+      }, logger, dataRoot, opts.ownerToken);
 
       const raced = await withTimeout(Promise.resolve(hook.run(env)), timeoutMs);
       const ms = Date.now() - started;
@@ -390,13 +405,32 @@ export async function runStartupHooks(opts: RunStartupHooksOptions): Promise<Hoo
  * 由 `bootstrapGateway` 的 dispose 链路调用（插件卸载 / 宿主退出 / 保存连接设置后重建网关）。
  * 纪律：逆序执行（后启动的先清理）、**单个失败只告警**、整体永不抛出、幂等。
  */
-export async function disposeStartupHooks(logger: Logger, dataRoot?: string): Promise<number> {
+export async function disposeStartupHooks(
+  logger: Logger,
+  dataRoot?: string,
+  /**
+   * ★★ 4.2（第二版修正）：只清理**这一代**登记的项。
+   *   不传 = 排空整个 dataRoot 桶（兼容旧调用方 / 真正的"全部卸载"场景）。
+   */
+  ownerToken?: unknown,
+): Promise<number> {
   // ★★ 2026-11-14：只排空**本实例**那一桶。
   //   原来取全局 disposers 并置全局 disposed=true ⇒ A 卸载会跑掉 B 的清理项。
   const k = hk(dataRoot);
-  disposedByKey.set(k, true);
-  const list = disposersByKey.get(k) ?? [];
-  disposersByKey.delete(k);
+  const all = disposersByKey.get(k) ?? [];
+  // 按代次过滤：只清自己那一代，其余**原样留下**（新网关的不能被误杀）
+  const mine = ownerToken === undefined
+    ? all
+    : all.filter((it) => (it as { ownerToken?: unknown }).ownerToken === ownerToken);
+  const rest = ownerToken === undefined
+    ? []
+    : all.filter((it) => (it as { ownerToken?: unknown }).ownerToken !== ownerToken);
+  if (rest.length > 0) disposersByKey.set(k, rest);
+  else {
+    disposersByKey.delete(k);
+    disposedByKey.set(k, true);
+  }
+  const list = mine;
   let n = 0;
   for (const item of [...list].reverse()) {
     n += 1;

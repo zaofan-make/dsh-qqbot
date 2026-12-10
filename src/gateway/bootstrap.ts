@@ -1034,6 +1034,15 @@ export async function bootstrapGateway(
       // ★ 4.2：跑钩子期间可能已经被 dispose（保存设置重建网关）—— 那时钩子会**反向泄漏**
       //   （它刚注册的监听/定时器没人再清理）。所以这里先记下"开始跑"的时刻，跑完复查。
       const disposedAtStart = gatewayDisposed;
+      // ★★ 4.2（第二版修正）：**已经拆了就别再跑钩子** ——
+      //   原来只记 disposedAtStart 不提前 return：网关已拆时仍会执行 runStartupHooks，
+      //   随后因 `!disposedAtStart` 为假跳过清理 ⇒ 钩子注册的监听/定时器**直接泄漏**。
+      if (gatewayDisposed) return;
+      // ★★ 4.2（第二版修正 · 跨代隔离）：给本次启动一个**独立 ownerToken**。
+      //   场景：保存设置触发「先拆旧网关 → 立刻建新网关」（同 dataRoot），旧网关的慢钩子
+      //   在新网关跑完之后才结束 —— 那时若无条件调 `disposeStartupHooks(dataRoot)`，
+      //   会把**新网关刚注册的钩子**一起拆掉。带上 ownerToken 后只清自己那一代。
+      const hookOwner = { at: Date.now(), nonce: Math.random().toString(36).slice(2, 10) };
       const r = await hooks.runStartupHooks({
         dataRoot: dataRootOf(config),
         logger,
@@ -1044,15 +1053,16 @@ export async function bootstrapGateway(
         appSecret: config.appSecret,
         owners: ((config.groupAdmin as { owners?: unknown })?.owners as unknown[] | undefined)?.map(String) ?? [],
         wakeTo,
+        ownerToken: hookOwner,
       });
       if (r.total > 0) {
         logger.info(`[im-qqbot] 启动钩子: ${r.total} 个（成功 ${r.ok} / 失败 ${r.failed} / 超时 ${r.timedOut}）`);
       }
-      // ★ 4.2：跑的过程中被拆了（或本来就已拆）→ 立刻补一次清理，别把刚登记的监听留给下一轮
+      // ★ 4.2：跑的过程中被拆了 → 立刻补一次清理（只清**自己这一代**，不误杀新网关）
       if (gatewayDisposed && !disposedAtStart) {
         try {
-          await hooks.disposeStartupHooks(logger, dataRootOf(config));
-          logger.info('[im-qqbot] 启动钩子跑完时网关已拆 → 已补清理');
+          await hooks.disposeStartupHooks(logger, dataRootOf(config), hookOwner);
+          logger.info('[im-qqbot] 启动钩子跑完时网关已拆 → 已补清理（本代）');
         } catch { /* 清理失败只告警 */ }
       }
     } catch (err) {
