@@ -5,7 +5,7 @@
  * 独立文件便于单测。
  */
 import type { SessionRecord } from '../session/index.js';
-import { isExactMediaMarker, mediaMarkerRanges, splitMediaMarkers } from './rich-media.js';
+import { isExactMediaMarker, splitMediaMarkers } from './rich-media.js';
 import type { Logger, ReplyTarget } from '../types.js';
 import { chunkMarkdownText } from './chunker.js';
 import type { OutboundCtx } from '../features/ext-outbound.js';
@@ -776,45 +776,48 @@ export class OutboundBuffer {
             //       整段吐出会把内层标记的前半段当正文发掉，第二段到达时已不在候选状态
             //       ⇒ 图片永远发不出去（同一内容一次追加却能发）。
             //     · 其余一次吐出，每字符最多被扫一次 ⇒ 严格 O(N)。
-            const bufAll = this.mediaBuf;
-            // ★ 4.1（第十二版修正）：**跳过落在完整标记内部的起点** ——
-            //   路径本身可能含 `<MEDIA:`（如 `/tmp/<MEDIA:a.png`），误判会把合法图片从中间截断。
-            const markerRanges = mediaMarkerRanges(bufAll);
-            const insideMarker = (p: number): boolean => markerRanges.some((r) => p >= r.start && p < r.end);
+            // ★★ 4.1（第十三版修正）：**先 split，再在"剩余文本"上倒扫** ——
+            //
+            //   第十二版用 `mediaMarkerRanges()` + `insideMarker()` 跳过完整标记内部的起点，
+            //   但有两个洞：
+            //     ① 完整标记**前面**的假候选（`[MEDIA:fake1`）不在任何区间内 ⇒ 仍会被留成
+            //        `keepTail`，把后面那张完整图片一起关回 `mediaBuf`；
+            //     ② `mediaMarkerRanges` 的位置基于 `normalizeMediaMarkers` 之后的串，
+            //        而 `ANGLE_MEDIA_RE` 带 `\s*`（会压缩空白）⇒ 长度不等，区间下标会左偏。
+            //
+            //   现在直接把完整标记**先提取走**，只在剩下的纯文本里倒扫：
+            //     · 路径里的 `<MEDIA:`、前面的假候选，因为已经跟着完整标记一起被提走、
+            //       或者根本不在"末尾未闭合段"里，天然不可能被误判；
+            //     · 位置问题也消失（不需要区间映射）。
+            const splitAll = splitMediaMarkers(this.mediaBuf);
+            for (const mk of splitAll.markers) this.mediaSegments.push(mk);
+            let restText = splitAll.rest;
             let lastPref = -1;
             let lastIsAngle = false;
-            for (let k = bufAll.length - MEDIA_PREFIX_LEN; k > 0; k -= 1) {
-              const seg = bufAll.slice(k, k + MEDIA_PREFIX_LEN).toLowerCase();
-              if ((seg === '[media:' || seg === '<media:') && !insideMarker(k)) {
-                lastPref = k;
-                lastIsAngle = seg === '<media:';
-                break;
-              }
+            for (let k = restText.length - MEDIA_PREFIX_LEN; k > 0; k -= 1) {
+              const seg = restText.slice(k, k + MEDIA_PREFIX_LEN).toLowerCase();
+              if (seg === '[media:') { lastPref = k; lastIsAngle = false; break; }
+              if (seg === '<media:') { lastPref = k; lastIsAngle = true; break; }
             }
             // ★ 4.1（第十二版修正）：**加长度上限** —— 超长未闭合的内层候选不该绕过 MAX_MEDIA
             const keepTail = lastPref > 0
-              && (bufAll.length - lastPref) <= MAX_MEDIA
-              && isUnclosedMediaTail(bufAll.slice(lastPref), lastIsAngle);
+              && (restText.length - lastPref) <= MAX_MEDIA
+              && isUnclosedMediaTail(restText.slice(lastPref), lastIsAngle);
             if (keepTail) {
-              // 前面整段（含可能藏在里面的完整标记）一次处理掉
-              const headPart = bufAll.slice(0, lastPref);
-              const splitH = splitMediaMarkers(headPart);
-              for (const mk of splitH.markers) this.mediaSegments.push(mk);
-              if (splitH.rest) { this.writer?.append(splitH.rest); this.writerFed = true; }
-              const tailPart = bufAll.slice(lastPref);
+              const headText = restText.slice(0, lastPref);
+              if (headText) { this.writer?.append(headText); this.writerFed = true; }
+              const tailPart = restText.slice(lastPref);
               this.mediaBuf = tailPart;
               this.mediaClose = lastIsAngle ? '>' : ']';
               this.mediaDepth = lastIsAngle ? 0 : mediaDepthOf(tailPart);
               // 不退出 inMedia：继续等后续 delta 把这个内层候选补完
               continue;
             }
-            const splitA = splitMediaMarkers(this.mediaBuf);
-            for (const mk of splitA.markers) this.mediaSegments.push(mk);
             // ★★ 4.1（第十二版修正）：**末尾的"部分前缀"（`[` / `[M` … `[MEDIA`）要留回下一轮** ——
             //   反例：delta1 = `…图 [MED`、delta2 = `IA:image|…]`。
             //   整段吐出会把 `[MED` 当正文发掉，第二段就接不上了（图片永久丢失）。
             //   注意：外层至少消费 7 字符、最多只留回 6 字符 ⇒ 每次必定推进，绝不死循环。
-            let restText = splitA.rest;
+            //   （`restText` 已在上面 `splitMediaMarkers` 拿到，不用再 split 一次）
             const tailLen = restText ? trailingMediaPrefixLen(restText) : 0;
             if (tailLen > 0) {
               const partial = restText.slice(restText.length - tailLen);
@@ -917,9 +920,17 @@ export class OutboundBuffer {
         //   否则 `说明：[MEDIA: 后面填写类型和路径` 这类文字会被永久丢弃
         //   （它既不是完整媒体，也不会进 mediaSegments）。
         if (this.inMedia && this.mediaBuf) {
-          if (this.writer && !this.writerFinished) {
-            this.writer.append(this.mediaBuf);
-            this.writerFed = true;
+          // ★★ 4.1（第十三版修正）：**结束流前也要先把完整标记提取走** ——
+          //   反例：`[MEDIA:fake [MEDIA:image|https://x/a.png]`（无换行、未超限，
+          //   一直留在 `mediaBuf` 等不到后续 delta），直接当文本喂给 writer 会让图片发不出去。
+          const splitF = splitMediaMarkers(this.mediaBuf);
+          for (const mk of splitF.markers) this.mediaSegments.push(mk);
+          const tailF = splitF.rest;
+          if (tailF) {
+            if (this.writer && !this.writerFinished) {
+              this.writer.append(tailF);
+              this.writerFed = true;
+            }
           }
           this.mediaBuf = '';
           this.inMedia = false;

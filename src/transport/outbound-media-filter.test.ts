@@ -371,9 +371,32 @@ describe('4.1 媒体指令不进纯文本流', () => {
 
     // 外层假候选 + 内层 3000 字符未闭合（超过 MAX_MEDIA=2048）
     buf.append('[MEDIA:outer\n[MEDIA:' + 'a'.repeat(3000));
+    // ★ 关键：**再 append 一次**，真正测到「mediaBuf 已超上限、又有新 rest」时的 scanCap 下界，
+    //   否则 flush() 自己就会把未闭合的 mediaBuf 吐出去，测不到死锁路径。
+    buf.append('尾');
     await buf.flush();
     // ★ 核心断言：必须能在合理时间内走完（不卡在"既不消费也不放弃"的死锁）
     await waitFor(() => fed.length > 0, 3000);
     expect(fed.join('').length).toBeGreaterThan(2000);
+  });
+
+  it('⑰ 完整标记前面的假候选不能把后面的完整图片吞回缓冲区', async () => {
+    const fed: string[] = [];
+    const bot = createBot(fed);
+    const buf = makeBuffer(bot);
+
+    // 外层假候选 `[MEDIA:outer` + `[MEDIA:fake1`，后面跟一张完整图片。
+    // 旧实现倒扫时会留到 `[MEDIA:fake1`（它在完整标记区间之外），
+    // 把整张图片一起关回 mediaBuf ⇒ 图片发不出去。
+    buf.append('[MEDIA:outer\n[MEDIA:fake1\n图 [MEDIA:image|https://example.com/a.png] 完成');
+    await buf.flush();
+    await waitFor(() => fed.length > 0 || (bot.sendMedia as unknown as { mock: { calls: unknown[] } }).mock.calls.length > 0);
+
+    const mm = bot.sendMedia as unknown as { mock: { calls: unknown[][] } };
+    // ★ 核心断言：完整图片必须真的发出
+    expect(mm.mock.calls.length).toBe(1);
+    expect(JSON.stringify(mm.mock.calls[0])).toContain('a.png');
+    const streamed = fed.join('');
+    expect(streamed).not.toContain('[MEDIA:image|');
   });
 });
