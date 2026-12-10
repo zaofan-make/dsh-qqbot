@@ -255,7 +255,10 @@ export async function bootstrapGateway(
   logger.info(`QQBot SDK initialized (UA: ${userAgent})${watchJoinRequests ? ' [watchJoinRequests: GROUP_MEMBER_EVENT 已订阅]' : ''}`);
 
   // ── 中间件链 ──
-  await setupMiddlewares(bot, config, manager, logger, ctx);
+  await setupMiddlewares(bot, config, manager, logger, ctx, (fn) => {
+    // ★ 4.2：中间件层的清理登记到同一个 onDisposer（它要的是 `() => Promise<void>`，包一层）
+    try { hooks?.onDisposer?.(async () => { fn(); }); } catch { /* ignore */ }
+  });
   // 2026-10-20: 消息历史台账（落盘、按会话一个文件）
   initMsgHistory(dataRootOf(config));
 

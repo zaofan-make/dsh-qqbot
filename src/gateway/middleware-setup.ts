@@ -203,6 +203,11 @@ export async function setupMiddlewares(
   logger: Logger,
   /** ★ 插件的 cordis ctx —— 传给自定义命令当"内核句柄"（env.ctx），见 ext-capabilities.ts */
   pluginCtx?: unknown,
+  /**
+   * ★ 4.2：清理钩子登记器（网关 dispose 时回调）。
+   *   `debounceLayer` 的窗口 timer / INJECTORS 条目都是实例级的，热重建不清就会残留。
+   */
+  onDispose?: (fn: () => void) => void,
 ): Promise<void> {
   // ★ 2026-10-24：把「整体热重载」挂到 globalThis，供 settings-host.js（面板后端）借用。
   //   面板的启停开关要立即生效就得调 manager.reloadAllChannelTools()，
@@ -632,7 +637,7 @@ export async function setupMiddlewares(
     }
     return next();
   });
-  bot.use(debounceLayer(config, manager, logger, lastDispatchAt));
+  bot.use(debounceLayer(config, manager, logger, lastDispatchAt, onDispose));
 
   // 8. 斜杠命令（在 concurrencyGuard 之前，命令匹配后不排队直接响应）
   //    基础命令 + 用户扩展命令(P4.1)已在上方合并为 cmdList/cmdMap(同时供历史缓冲跳过命令);
