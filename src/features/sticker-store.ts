@@ -322,14 +322,19 @@ export class StickerStore {
     this.saveTimer = setTimeout(() => {
       this.saveTimer = null;
       if (!this.dirty) return;
-      this.dirty = false;
       try {
         const payload = { version: 1, items: [...this.items.values()] };
         writeFileSync(this.indexPath(), JSON.stringify(payload, null, 2), 'utf8');
+        // ★★ 4.3：**写盘成功后**才清脏标记 —— 原来先清后写，写失败（磁盘满/被占/权限）
+        //   会把脏标记永久吃掉，此后所有改动都不会再触发落盘（索引静默丢失）。
+        this.dirty = false;
       } catch (err) {
+        // 保持 dirty=true，下次 save() 会重排一次（500ms 后再试）
         this.logger?.warn?.(`[sticker-store] index save failed: ${err instanceof Error ? err.message : String(err)}`);
       }
     }, 500);
+    // 不要因为这个定时器把进程吊住
+    this.saveTimer.unref?.();
   }
 
   /** 关闭时立即落盘（进程退出兜底） */
@@ -339,10 +344,11 @@ export class StickerStore {
       this.saveTimer = null;
     }
     if (!this.dirty) return;
-    this.dirty = false;
     try {
       writeFileSync(this.indexPath(), JSON.stringify({ version: 1, items: [...this.items.values()] }, null, 2), 'utf8');
-    } catch { /* ignore */ }
+      // ★ 4.3：写成功后才清脏标记（同 save 定时器里的理由）
+      this.dirty = false;
+    } catch { /* 保持 dirty，交给下次 save/flush */ }
   }
 
   /**
@@ -980,4 +986,22 @@ export function getStickerStore(dataDir?: string, logger?: Logger, ns?: string):
   if (!_primaryDir) _primaryDir = resolve(dir);
   if (ns) _primaryByNs.set(ns, resolve(dir));
   return s;
+}
+
+/**
+ * ★★ 4.3：把所有图库实例的 index 立刻落盘（退出/卸载兜底）。
+ *
+ * 为什么必须有：`StickerStore.save()` 是 **500ms 防抖**的，且定时器 `unref()` 了 ——
+ * 进程退出时它**不会**再触发。没有这个函数的话，最后一次改动（加图/删图/改名）
+ * 在"关闭宿主/卸载插件"时直接丢失，下次启动 index 与磁盘上的图片对不上。
+ *
+ * 调用点（三处，缺一不可）：
+ *   · `bootstrap.ts` 的 `dispose()`（热重建/卸载）
+ *   · `index.ts` 的 `ctx.on('dispose')`（插件销毁）
+ *   · `process.once('exit')`（进程退出，同步兜底）
+ */
+export function flushAllStickerStores(): void {
+  for (const store of _stores.values()) {
+    try { store.flush(); } catch { /* 单个失败不影响其余 */ }
+  }
 }

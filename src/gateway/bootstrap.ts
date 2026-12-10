@@ -1428,6 +1428,11 @@ export async function bootstrapGateway(
         if (scheduleTicker) { clearInterval(scheduleTicker); scheduleTicker = undefined; }
         clearInterval(botplaySweeper);
         flushStickerGate();
+        // ★ 4.3：图库 index 是 500ms 防抖 + unref 定时器，退出时不会自己落盘 —— 手动刷一次
+        try {
+          const ss = await import('../features/sticker-store.js');
+          ss.flushAllStickerStores();
+        } catch { /* 图库落盘失败不阻断拆卸 */ }
         // ── 启动钩子（ext-hooks）：卸载 / 宿主退出 / 保存连接设置后重建网关时清理本实例登记项 ──
         //    钩子可能在启动时注册了监听、定时器、订阅 —— 不清理就会在重建网关时不断累积（历史上踩过这个坑）。
         //    引擎内部逐个 try/catch + 逆序执行，单个清理失败只告警，绝不阻断其余拆卸步骤。
