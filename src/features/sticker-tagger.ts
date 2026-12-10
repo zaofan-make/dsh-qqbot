@@ -80,7 +80,13 @@ function releaseTagSlot(): void {
 }
 
 export async function autoTagImage(localPath: string, visionCli: string, logger?: Logger): Promise<{ tags: string[]; desc: string } | null> {
-  // ★ 4.3：先排队拿执行位（队满直接放弃，绝不无界堆积）
+  // ★★ 4.3（第二版修正）：**先做廉价的可行性检查，再排队**。
+  //   `sticker_tag` 工具会用 `autoTagImage(p, '')` 触发（让本模块自己探测 CLI），
+  //   若没有可用 CLI 必然返回 null —— 原来它也要先等执行位，
+  //   于是"手动补标"的提示会被前面两个慢任务拖住几十秒。
+  const plan = resolvePlan(localPath, visionCli);
+  if (plan === null) return null;
+  // 排队拿执行位（队满直接放弃，绝不无界堆积）
   const slot = acquireTagSlot();
   if (!slot) {
     logger?.debug?.('[sticker-tagger] 打标队列已满，跳过本次（下次再试）');
@@ -88,32 +94,41 @@ export async function autoTagImage(localPath: string, visionCli: string, logger?
   }
   await slot;
   try {
-    return await autoTagImageInner(localPath, visionCli, logger);
+    return await autoTagImageInner(plan, logger);
   } finally {
     releaseTagSlot();
   }
 }
 
-/** 真正干活的部分（外层 `autoTagImage` 只负责并发闸） */
-async function autoTagImageInner(localPath: string, visionCli: string, logger?: Logger): Promise<{ tags: string[]; desc: string } | null> {
-  let argv: string[] | undefined;
+/** 解析出的执行计划（`bin` + 参数），null = 没有可用 CLI */
+interface TagPlan { bin: string; args: string[] }
+
+/**
+ * ★ 4.3：**廉价的可行性检查**（纯字符串/探测，不起进程）。
+ * 放在排队之前，没 CLI 时立刻返回，不占执行位。
+ */
+function resolvePlan(localPath: string, visionCli: string): TagPlan | null {
   const templ = (visionCli ?? '').trim();
+  let argv: string[] | undefined;
   if (templ) {
     argv = splitArgs(templ.replaceAll('{img}', localPath));
   } else {
     const cli = resolveCli();
-    if (!cli) {
-      logger?.debug?.('[sticker-tagger] 无可用视觉CLI(config.visionCli 为空且未探测到), 跳过自动打标');
-      return null;
-    }
+    if (!cli) return null;
     argv = ['node', cli, 'analyze', '-i', localPath, '--prompt', PROMPT];
   }
   if (!argv || argv.length === 0) return null;
   const bin = argv[0];
   if (!bin) return null;
+  return { bin, args: argv.slice(1) };
+}
+
+/** 真正干活的部分（外层 `autoTagImage` 只负责并发闸） */
+async function autoTagImageInner(plan: TagPlan, logger?: Logger): Promise<{ tags: string[]; desc: string } | null> {
+  const { bin, args } = plan;
   try {
     const stdout = await new Promise<string>((resolve, reject) => {
-      execFile(bin, argv.slice(1), {
+      execFile(bin, args, {
         encoding: 'utf8',
         timeout: 90_000,
         windowsHide: true,

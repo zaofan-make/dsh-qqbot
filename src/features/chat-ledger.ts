@@ -15,7 +15,7 @@
  * ⚠️ 本地手改功能（fork 新增）：维护清单见工作区根《插件改动维护注意事项.md》。
  */
 import { readFileSync, statSync, writeFileSync } from 'node:fs';
-import { appendLine, closeFile, closeFileAsync, hasActiveStream } from '../shared/async-append.js';
+import { appendGenOf, appendLine, closeFile, closeFileAsync, hasActiveStream } from '../shared/async-append.js';
 import { writeTextAtomic } from '../shared/debounced-json.js';
 import { join } from 'node:path';
 
@@ -40,7 +40,15 @@ async function compactLedgerFile(file: string): Promise<void> {
     //   原来先 `readFileSync` 后 `closeFile`：`s.end()` 是异步的 ⇒
     //     ① 读到的是没刷盘的旧内容（会截掉刚写入的尾行）；
     //     ② 紧接着 `renameSync` 时旧 fd 还开着，Windows 上会撞 EBUSY。
-    await closeFileAsync(file);
+    // ★★ 4.5（第二版修正）：**记下代次再等关流** ——
+    //   只看 `hasActiveStream` 不够：`flushAll` / `MAX_STREAMS` 淘汰 / `forgetDirTree`
+    //   都会把流从表里摘掉，但文件可能仍有未落盘的写入。代次变了就说明等待期间有过
+    //   `appendLine`，本轮直接放弃（下次再压）。
+    const gen0 = appendGenOf(file);
+    // ★ 4.5：`closeFileAsync` 现在返回**是否真的关闭** —— 超时/出错时放弃本轮，
+    //   否则继续 read+rename 会把还没落盘的尾行写进被替换掉的旧 inode。
+    if (!(await closeFileAsync(file))) return;
+    if (appendGenOf(file) !== gen0) return;
     // 等待期间如果该文件又被 `appendLine` 重开了流 → 放弃本轮替换（绝不丢数据，下次再压）
     if (hasActiveStream(file)) return;
     const raw = readFileSync(file, 'utf8');
