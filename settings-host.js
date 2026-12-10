@@ -1369,25 +1369,54 @@ export function apply(ctx) {
     }
   });
 
+  /**
+   * 读 `known-chats.jsonl` 并解析成行数组（★ 4.5③：带 `mtimeMs:size` 缓存）。
+   *
+   * 这份台账被 3 个路由各读一遍（known-chats / session-lookup / 群列表补名），
+   * 每次都是「整文件读 + 逐行 JSON.parse」。加缓存后空载轮询不再重复解析。
+   *
+   * ⚠️ 两个坑：
+   *   ① **文件不存在时不缓存** —— 缓存"不存在"会让新建的台账永远读不到；
+   *   ② 返回的数组是**共享只读**的，调用方不许原地改元素。
+   */
+  const knownChatsLinesCache = new Map();
+  const KNOWN_CHATS_CACHE_MAX = 32;
+  function knownChatsLinesOf(dataDir) {
+    const file = join(dataDir, 'known-chats.jsonl');
+    let stamp = '';
+    try { const st = statSync(file); stamp = st.mtimeMs + ':' + st.size; } catch { return []; }
+    const hit = knownChatsLinesCache.get(file);
+    if (hit && hit.stamp === stamp) return hit.lines;
+    const lines = [];
+    try {
+      const raw = readFileSync(file, 'utf8');
+      for (const l of raw.split('\n')) {
+        const t = l.trim();
+        if (!t) continue;
+        try {
+          const o = JSON.parse(t);
+          if (o && typeof o.id === 'string' && (o.scope === 'group' || o.scope === 'c2c') && o.id) lines.push(o);
+        } catch { /* 坏行跳过 */ }
+      }
+    } catch { return []; }
+    knownChatsLinesCache.set(file, { stamp, lines });
+    if (knownChatsLinesCache.size > KNOWN_CHATS_CACHE_MAX) {
+      const first = knownChatsLinesCache.keys().next().value;
+      if (first !== undefined) knownChatsLinesCache.delete(first);
+    }
+    return lines;
+  }
   route(ctx, 'GET', '/api/qqbot-settings/known-chats', async (req, res) => {
     try {
       const u = new URL(req.url ?? '/', 'http://x');
       const store = dirOf(u, 'dataDir') ? getStickerStore(dirOf(u, 'dataDir')) : getStickerStore();
       const dataDir = store.dataDir;
-      const lines = [];
-      try {
-        const raw = readFileSync(join(dataDir, 'known-chats.jsonl'), 'utf8');
-        for (const l of raw.split('\n')) {
-          const t = l.trim();
-          if (!t) continue;
-          try {
-            const o = JSON.parse(t);
-            if (o && typeof o.id === 'string' && (o.scope === 'group' || o.scope === 'c2c')) {
-              lines.push({ ts: typeof o.ts === 'number' ? o.ts : 0, scope: o.scope, id: o.id, name: typeof o.name === 'string' ? o.name : undefined });
-            }
-          } catch { /* 坏行跳过 */ }
-        }
-      } catch { /* 台账文件尚不存在 */ }
+      const lines = knownChatsLinesOf(dataDir).map((o) => ({
+        ts: typeof o.ts === 'number' ? o.ts : 0,
+        scope: o.scope,
+        id: o.id,
+        name: typeof o.name === 'string' ? o.name : undefined,
+      }));
       const map = new Map();
       for (const l of lines) {
         const key = l.scope + ':' + l.id;
@@ -3152,20 +3181,12 @@ export function apply(ctx) {
   }
   function chatLedgerNames(dataDir) {
     const out = new Map(); // key=scope:id -> {name, ts}
-    try {
-      const raw = readFileSync(join(dataDir, 'known-chats.jsonl'), 'utf8');
-      for (const l of raw.split('\n')) {
-        const t = l.trim(); if (!t) continue;
-        try {
-          const o = JSON.parse(t);
-          if (o && typeof o.id === 'string' && (o.scope === 'group' || o.scope === 'c2c') && o.id) {
-            const key = o.scope + ':' + o.id;
-            const cur = out.get(key);
-            if (!cur || (o.ts || 0) > cur.ts) out.set(key, { name: o.name || '', ts: o.ts || 0 });
-          }
-        } catch { /* 坏行 */ }
-      }
-    } catch { /* 无台账 */ }
+    // ★ 4.5③：走共享缓存（原实现每次整文件读 + 逐行 parse）
+    for (const o of knownChatsLinesOf(dataDir)) {
+      const key = o.scope + ':' + o.id;
+      const cur = out.get(key);
+      if (!cur || (o.ts || 0) > cur.ts) out.set(key, { name: o.name || '', ts: o.ts || 0 });
+    }
     return out;
   }
   route(ctx, 'GET', '/api/qqbot-settings/session-lookup', async (req, res) => {
@@ -3327,16 +3348,11 @@ export function apply(ctx) {
       }
       try {
         const store = getStickerStore(bot.cwd ? join(bot.cwd, '表情包') : undefined);
-        const raw = readFileSync(join(store.dataDir, 'known-chats.jsonl'), 'utf8');
-        for (const l of raw.split('\n')) {
-          const t = l.trim(); if (!t) continue;
-          try {
-            const o = JSON.parse(t);
-            if (o && o.scope === 'group' && typeof o.id === 'string' && o.id) {
-              if (map.has(o.id)) { if (!map.get(o.id).name && o.name) map.get(o.id).name = o.name; }
-              else map.set(o.id, { gid: o.id, name: o.name || '', from: 'ledger', lastAt: typeof o.ts === 'number' ? o.ts : 0 });
-            }
-          } catch { /* 坏行跳过 */ }
+        // ★ 4.5③：走共享缓存
+        for (const o of knownChatsLinesOf(store.dataDir)) {
+          if (o.scope !== 'group') continue;
+          if (map.has(o.id)) { if (!map.get(o.id).name && o.name) map.get(o.id).name = o.name; }
+          else map.set(o.id, { gid: o.id, name: o.name || '', from: 'ledger', lastAt: typeof o.ts === 'number' ? o.ts : 0 });
         }
       } catch { /* 无台账 */ }
       // 逐个校验有效性 + 用官方群名补全显示名(注册表里的群也顺手回写官方名)
@@ -3831,6 +3847,37 @@ export function apply(ctx) {
 
   // 价值评分记录(观察期): {dataRoot}/.qqbot/value-scores.jsonl 尾 N 条
   // gid= 时**只给该群的记录**(2026-09-13 主人要求: 评分要跟随面板"当前会话"命中的群, 与群管理页一致)
+  /**
+   * 读 `value-scores.jsonl`（★ 4.5③：带 `mtimeMs:size` 缓存）。
+   * 原来每次请求都「整文件读 + 每行 JSON.parse」两遍（gid 过滤一遍、取尾部再一遍）。
+   * @returns `null` = 文件读不了（调用方按空处理）
+   */
+  const valueScoreRowsCache = new Map();
+  const VALUE_SCORES_CACHE_MAX = 16;
+  function valueScoreRowsOf(file) {
+    let stamp = '';
+    try { const st = statSync(file); stamp = st.mtimeMs + ':' + st.size; } catch { return null; }
+    const hit = valueScoreRowsCache.get(file);
+    if (hit && hit.stamp === stamp) return hit;
+    const rows = [];
+    let totalAll = 0;
+    try {
+      const raw = readFileSync(file, 'utf8');
+      for (const l of raw.split('\n')) {
+        const t = l.trim();
+        if (!t) continue;
+        totalAll += 1;
+        try { const o = JSON.parse(t); if (o && typeof o === 'object') rows.push(o); } catch { /* 坏行跳过 */ }
+      }
+    } catch { return null; }
+    const entry = { stamp, rows, totalAll };
+    valueScoreRowsCache.set(file, entry);
+    if (valueScoreRowsCache.size > VALUE_SCORES_CACHE_MAX) {
+      const first = valueScoreRowsCache.keys().next().value;
+      if (first !== undefined) valueScoreRowsCache.delete(first);
+    }
+    return entry;
+  }
   route(ctx, 'GET', '/api/qqbot-settings/value-scores', async (req, res) => {
     try {
       const u = new URL(req.url ?? '/', 'http://x');
@@ -3841,16 +3888,11 @@ export function apply(ctx) {
         ? bot.cfg.dataRoot
         : ((bot && bot.cwd) || '');
       const p = dataRoot ? join(dataRoot, '.qqbot', 'value-scores.jsonl') : '';
-      if (!p || !existsSync(p)) return writeJson(res, 200, { ok: true, items: [], total: 0, totalAll: 0, gid });
-      let lines = readFileSync(p, 'utf8').split('\n').filter((l) => l.trim());
-      const totalAll = lines.length;
-      if (gid) {
-        lines = lines.filter((l) => {
-          try { return String(JSON.parse(l).gid || '') === gid; } catch { return false; }
-        });
-      }
-      const items = lines.slice(-limit).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
-      writeJson(res, 200, { ok: true, items, total: lines.length, totalAll, gid });
+      const cache = p ? valueScoreRowsOf(p) : null;
+      if (!cache) return writeJson(res, 200, { ok: true, items: [], total: 0, totalAll: 0, gid });
+      const filtered = gid ? cache.rows.filter((o) => String(o.gid || '') === gid) : cache.rows;
+      const items = filtered.slice(-limit);
+      writeJson(res, 200, { ok: true, items, total: filtered.length, totalAll: cache.totalAll, gid });
     } catch (e) { writeJson(res, 500, { ok: false, error: String((e && e.message) || e) }); }
   });
 
@@ -5291,6 +5333,8 @@ export function apply(ctx) {
       if (scope !== 'group' && scope !== 'c2c') return writeJson(res, 400, { error: 'scope 必须为 group|c2c' });
       if (!peerId) return writeJson(res, 400, { error: 'peerId 必填' });
       const limit = Math.max(1, Math.min(200, Math.round(Number(u.searchParams.get('limit'))) || 50));
+      // ★ 4.5③：诊断探针只在 ?debug=1 时跑（面板正常翻页不需要）
+      const wantDebug = u.searchParams.get('debug') === '1';
       const _bStr = u.searchParams.get('beforeSeq');
       const bRaw = (_bStr === null || _bStr === '') ? NaN : Number(_bStr);   // 同理：空串/缺失不能当 0
       const beforeSeq = Number.isFinite(bRaw) && bRaw > 0 ? Math.floor(bRaw) : undefined;
@@ -5348,7 +5392,7 @@ export function apply(ctx) {
       // 尾部倒扫: 默认从最新一条事件 seq 往前; beforeSeq=加载更早(beforeSeq 之前的)
       const items = [];
       const STEP = 200;   // 2026-10-04: 500 → 200（主人实测大跨度区间取不到数据，小步更容易落进有效区）
-      const diagScan = [];   // 🔍 临时诊断：每轮扫了哪个 seq 区间、拿到几条
+      const diagScan = wantDebug ? [] : null;   // 🔍 临时诊断：每轮扫了哪个 seq 区间、拿到几条
         let reachedEnd = false;
       if (afterSeq !== undefined) {
         // ★ 正扫：从 afterSeq+1 扫到最新（升序）—— 只取"比前端已有的更新"的那批
@@ -5380,7 +5424,7 @@ export function apply(ctx) {
         //   主人实测"只显示 9/21 最旧那批"，而单点探针 snap(seq-5,seq) 却能拿到最新 ⇒
         //   怀疑 snapshotEvents 对大跨度区间返回空。这里把每轮的实况记下来，一眼可辨。
         try {
-          if (diagScan.length < 12) diagScan.push({ low, hi: high + 1, got: evs.length })
+          if (diagScan && diagScan.length < 12) diagScan.push({ low, hi: high + 1, got: evs.length })
         } catch { /* ignore */ }
         if (!evs.length) { const all = sess.events; if (Array.isArray(all) && all.length && all.length > low) evs = all.slice(low, high + 1); }
         for (let i = evs.length - 1; i >= 0; i--) {
@@ -5435,33 +5479,37 @@ export function apply(ctx) {
       // 🔍 2026-10-04 临时诊断（主人实测"聊天页只显示最旧的 9/21，刷新也一样"）：
       //   把"后端到底扫到了哪"直接回给前端，免得再靠猜。定位完可删。
       // 🔍 窗口探针：snapshotEvents 到底能往前回溯多少（主人实测单点可读、大跨度读空）
-      let winProbe = null
-      try {
-        const _w = (n) => { try { return snap ? (snap(Math.max(0, sess.seq - n), sess.seq) || []).length : -1 } catch (e) { return -1 } }
-        winProbe = { w100: _w(100), w500: _w(500), w2000: _w(2000), w5000: _w(5000) }
-      } catch (e) { winProbe = String((e && e.message) || e) }
-      let diag = {}
-      try {
-        const _all = Array.isArray(sess.events) ? sess.events : null
-        let _probe = null
+      // ★ 4.5③：诊断探针（4 次窗口快照 + 5 条事件回放 + 一大坨字段）**只在 ?debug=1 时跑**。
+      //   面板正常翻历史根本不需要这些，原来每次翻页都白算一遍（会话越长越贵）。
+      let diag = null
+      if (wantDebug) {
+        let winProbe = null
         try {
-          const _a = snap ? (snap(Math.max(0, sess.seq - 5), sess.seq) || []) : []
-          _probe = { len: _a.length, last3: _a.slice(-3).map((e) => (e && e.type) || '?') }
-        } catch (e) { _probe = 'ERR ' + String((e && e.message) || e) }
-        diag = {
-          sessionId: rec && rec.sessionId ? String(rec.sessionId) : '',
-          seq: sess.seq,
-          eventsLen: _all ? _all.length : -1,
-          snapProbe: _probe,
-          query: { scope, peerId, beforeSeq: beforeSeq === undefined ? null : beforeSeq, afterSeq: afterSeq === undefined ? null : afterSeq, limit },
-          got: items.length,
-          firstText: items.length ? String(items[0].text || '').slice(0, 40) : '',
-          lastText: items.length ? String(items[items.length - 1].text || '').slice(0, 40) : '',
-          reachedEnd,
-          scan: diagScan,
-          win: winProbe,
-        }
-      } catch (e) { diag = { err: String((e && e.message) || e) } }
+          const _w = (n) => { try { return snap ? (snap(Math.max(0, sess.seq - n), sess.seq) || []).length : -1 } catch (e) { return -1 } }
+          winProbe = { w100: _w(100), w500: _w(500), w2000: _w(2000), w5000: _w(5000) }
+        } catch (e) { winProbe = String((e && e.message) || e) }
+        try {
+          const _all = Array.isArray(sess.events) ? sess.events : null
+          let _probe = null
+          try {
+            const _a = snap ? (snap(Math.max(0, sess.seq - 5), sess.seq) || []) : []
+            _probe = { len: _a.length, last3: _a.slice(-3).map((e) => (e && e.type) || '?') }
+          } catch (e) { _probe = 'ERR ' + String((e && e.message) || e) }
+          diag = {
+            sessionId: rec && rec.sessionId ? String(rec.sessionId) : '',
+            seq: sess.seq,
+            eventsLen: _all ? _all.length : -1,
+            snapProbe: _probe,
+            query: { scope, peerId, beforeSeq: beforeSeq === undefined ? null : beforeSeq, afterSeq: afterSeq === undefined ? null : afterSeq, limit },
+            got: items.length,
+            firstText: items.length ? String(items[0].text || '').slice(0, 40) : '',
+            lastText: items.length ? String(items[items.length - 1].text || '').slice(0, 40) : '',
+            reachedEnd,
+            scan: diagScan,
+            win: winProbe,
+          }
+        } catch (e) { diag = { err: String((e && e.message) || e) } }
+      }
       writeJson(res, 200, { ok: true, items, hasMore: !reachedEnd, tailSeq: sess.seq, debug: diag });
     } catch (e) { writeJson(res, 500, { error: String((e && e.message) || e) }); }
   });
