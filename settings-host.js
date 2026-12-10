@@ -1049,7 +1049,8 @@ export function apply(ctx) {
   route(ctx, 'GET', '/api/qqbot-settings/qun-qr', async (req, res) => {
     try {
       const cands = [];
-      const ns = qunNsOf(req);
+      const ns = qunNsOf(req, null, res);
+      if (ns === null) return;
       if (!qunNsGuard(res, ns)) return;
       const dr = qunRoot(ns);
       if (dr) cands.push(join(dr, 'qun-login-qr.png'));
@@ -1091,12 +1092,25 @@ export function apply(ctx) {
    *   面板操作第二个账号的群会读写到第一个账号的目录（踢人踢错号、退出登录清错凭据）。
    */
   function qunRoot(ns) { return resolveContextlessDataRoot(ns) || ''; }
-  /** 从请求里取 ns（GET 走 query，POST 走 body）—— 两种都认，前端漏带也不至于串号 */
-  function qunNsOf(req, body) {
-    let ns = '';
-    try { ns = String(new URL(req.url ?? '/', 'http://x').searchParams.get('ns') || '').trim(); } catch { /* ignore */ }
-    if (!ns && body && typeof body === 'object') ns = String(body.ns || '').trim();
-    return ns;
+  /**
+   * 从请求里取 ns（GET 走 query，POST 走 body）—— 两种都认，前端漏带也不至于串号。
+   *
+   * ★ 哈基米审计（2026-12-10）：**两处都传了却不一致时必须报错**。
+   *   原来 `query` 优先、`body` 直接被忽略 ⇒ 前端一半参数走 query 一半走 body 时，
+   *   会静默按 query 执行，用户看到"操作了 B 账号"实际动了 A（写操作尤其危险）。
+   * @returns ns 字符串（`''` = 没指定）；`null` = 冲突，**已经写过 400 响应**，调用方直接 return
+   */
+  function qunNsOf(req, body, res) {
+    let q = '';
+    try { q = String(new URL(req.url ?? '/', 'http://x').searchParams.get('ns') || '').trim(); } catch { /* ignore */ }
+    const b = (body && typeof body === 'object') ? String(body.ns || '').trim() : '';
+    if (q && b && q !== b) {
+      if (res) {
+        writeJson(res, 400, { ok: false, error: '请求参数冲突：URL 里的 ns=' + q + ' 与请求体的 ns=' + b + ' 不一致' });
+      }
+      return null;
+    }
+    return q || b;
   }
   /** 带 ns 的写操作必须先过这关：实例不存在就 404，绝不回退到别人家 */
   function qunNsGuard(res, ns) {
@@ -1113,7 +1127,8 @@ export function apply(ctx) {
   /** 登录状态（顺手拿群列表验证凭据是否还有效） */
   route(ctx, 'GET', '/api/qqbot-settings/qun/status', async (req, res) => {
     try {
-      const ns = qunNsOf(req);
+      const ns = qunNsOf(req, null, res);
+      if (ns === null) return;
       if (!qunNsGuard(res, ns)) return;
       const dr = qunRoot(ns);
       if (!dr) return writeJson(res, 200, { ok: true, logged: false, hint: '推不出数据根' });
@@ -1139,7 +1154,8 @@ export function apply(ctx) {
   /** 触发/刷新登录：静默无头先试（有凭据或有本机 QQ 头像就免扫码），需要扫码就写出二维码文件 */
   route(ctx, 'POST', '/api/qqbot-settings/qun/login', async (req, res) => {
     try {
-      const ns = qunNsOf(req, await readJsonBody(req).catch(() => null));
+      const ns = qunNsOf(req, await readJsonBody(req).catch(() => null), res);
+      if (ns === null) return;
       if (!qunNsGuard(res, ns)) return;
       const dr = qunRoot(ns);
       if (!dr) return writeJson(res, 400, { ok: false, error: '推不出数据根' });
@@ -1171,7 +1187,8 @@ export function apply(ctx) {
   /** 轮询扫码结果（顺带把挂着的登录会话推进一次） */
   route(ctx, 'GET', '/api/qqbot-settings/qun/poll', async (req, res) => {
     try {
-      const ns = qunNsOf(req);
+      const ns = qunNsOf(req, null, res);
+      if (ns === null) return;
       if (!qunNsGuard(res, ns)) return;
       const dr = qunRoot(ns);
       if (!dr) return writeJson(res, 200, { ok: true, logged: false });
@@ -1200,7 +1217,8 @@ export function apply(ctx) {
   /** 成员搜索：?gc=群号&q=uin或昵称（q 可空 = 全量） */
   route(ctx, 'GET', '/api/qqbot-settings/qun/members', async (req, res) => {
     try {
-      const ns = qunNsOf(req);
+      const ns = qunNsOf(req, null, res);
+      if (ns === null) return;
       if (!qunNsGuard(res, ns)) return;
       const dr = qunRoot(ns);
       if (!dr) return writeJson(res, 400, { ok: false, error: '推不出数据根' });
@@ -1222,7 +1240,8 @@ export function apply(ctx) {
     const list = (Array.isArray(body.uins) ? body.uins : []).map((x) => String(x).trim()).filter(Boolean);
     if (!gc || !list.length) return writeJson(res, 400, { ok: false, error: 'gc / uins 必填' });
     try {
-      const ns = qunNsOf(req, body);
+      const ns = qunNsOf(req, body, res);
+      if (ns === null) return;
       if (!qunNsGuard(res, ns)) return;
       const dr = qunRoot(ns);
       if (!dr) return writeJson(res, 400, { ok: false, error: '推不出数据根' });
@@ -1279,7 +1298,8 @@ export function apply(ctx) {
   route(ctx, 'POST', '/api/qqbot-settings/qun/logout', async (req, res) => {
     try {
       // ★ 4.5③：body 可空（老面板不带 body 也照样能退出），ns 从 query 或 body 取
-      const ns = qunNsOf(req, await readJsonBody(req).catch(() => null));
+      const ns = qunNsOf(req, await readJsonBody(req).catch(() => null), res);
+      if (ns === null) return;
       if (!qunNsGuard(res, ns)) return;
       const dr = qunRoot(ns);
       if (!dr) return writeJson(res, 400, { ok: false, error: '推不出数据根' });

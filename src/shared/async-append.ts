@@ -167,15 +167,21 @@ export function closeFileAsync(file: string): Promise<void> {
   const s = streams.get(file);
   if (!s) return Promise.resolve();
   streams.delete(file);
+  // ★ 哈基米审计（2026-12-10）：流**本来就已经关闭**时，再 `end()` 不会触发 `'close'`，
+  //   会一路等到 1s 兜底 timer 白等 —— 直接返回。（`writableEnded` 覆盖"已 end 但 close 还没到"）
+  const st = s as unknown as { destroyed?: boolean; closed?: boolean; writableEnded?: boolean };
+  if (st.destroyed || st.closed) return Promise.resolve();
   try {
     const fd = (s as unknown as { fd?: number }).fd;
     if (typeof fd === 'number' && fd >= 0) fsyncSync(fd);
   } catch { /* 刷不动也只能继续 */ }
   return new Promise<void>((resolve) => {
     let done = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const finish = (): void => {
       if (done) return;
       done = true;
+      if (timer) clearTimeout(timer);
       resolve();
     };
     try {
@@ -184,9 +190,10 @@ export function closeFileAsync(file: string): Promise<void> {
       s.end();
     } catch {
       finish();
+      return;
     }
-    const t = setTimeout(finish, 1000);
-    (t as unknown as { unref?: () => void }).unref?.();
+    timer = setTimeout(finish, 1000);
+    (timer as unknown as { unref?: () => void }).unref?.();
   });
 }
 
