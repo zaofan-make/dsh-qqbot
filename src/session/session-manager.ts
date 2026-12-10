@@ -1733,11 +1733,21 @@ export class SessionManager {
    *  - 去重靠 KV cache: 本次 messages 或会话 surface 已有同 ns+同内容 → 不重复注入;
    *    热更新内容变化 → 注入新版(历史保留旧版, 后续回合靠新版 KV cache)。
    */
+  /**
+   * ★★ 4.2：宿主**根作用域**监听器的 disposer（`agent/created` / `agent/inbox/claimed` / `agent/pre-step`）。
+   *
+   * 这三个挂在 `rootOf(this.ctx)` 上 —— 连插件作用域销毁都**不会**自动回收。
+   * 不拆的话，热重建一次就永久叠一套指向**旧 SessionManager** 的僵尸监听器：
+   *   · 旧实例 sessions 已 clear，却还在 `agent/created` 里跑 applyExtToolVisibility
+   *   · `agent/pre-step` 每步被 N 个已死实例各处理一遍（里面还有 mountChannelTools，纯浪费）
+   */
+  private readonly hostListenerDisposers: Array<() => void> = [];
+
   async ensureGroupRules(_record: SessionRecord): Promise<void> {
     // issue #64: cordis ≥ 4.0.0-rc.12 移除了 ctx.root，读它直接抛错；
     // 原来这处被 `?.catch?.(()=>{})` 吞掉 ⇒ 群守则/工具表注入**静默失效**。统一走 rootOf()。
     const hostCtx = rootOf(this.ctx) as unknown as {
-      on?: (event: string, listener: (...args: unknown[]) => unknown) => void;
+      on?: (event: string, listener: (...args: unknown[]) => unknown) => unknown;
     };
     if (!hostCtx?.on || (this as unknown as Record<string, unknown>).__rulesMounted) return;
     (this as unknown as Record<string, unknown>).__rulesMounted = true;
@@ -1750,7 +1760,18 @@ export class SessionManager {
     //   从"只覆盖插件自己建的会话"扩到"任何途径出现的会话"。
     //   注意：此时 agent 的 setup 可能还没完全跑完，`agent.ctx` 也许拿不到 tools 服务 ——
     //   `applyExtToolVisibility` 内部 fail-soft，失败不要紧：下面的 claimed / pre-step 仍会兜底重试。
-    hostCtx.on('agent/created', (payload: unknown) => {
+    /**
+     * 包一层 `hostCtx.on`：**自动收下 disposer**（见 hostListenerDisposers 注释）。
+     * 用包装器而不是逐个 `track(hostCtx.on(...))`，是因为 pre-step 的回调有上百行、
+     * 手工配对括号极易出错（实测扫错过一次）。
+     */
+    const onHost = (event: string, fn: (...args: unknown[]) => unknown): void => {
+      try {
+        const ret = hostCtx.on?.(event, fn);
+        if (typeof ret === 'function') this.hostListenerDisposers.push(ret as () => void);
+      } catch { /* 挂不上就算了（宿主版本差异），不影响主链 */ }
+    };
+    onHost('agent/created', (payload: unknown) => {
       try {
         const ag = (payload as { agent?: unknown } | undefined)?.agent as
           | { ctx?: unknown; session?: { header?: { cwd?: string } } }
@@ -1776,7 +1797,7 @@ export class SessionManager {
         try { this.syncScopedToolsOnClaim(ag); } catch { /* ignore */ }
       } catch { /* 注册失败不影响建 agent */ }
     });
-    hostCtx.on('agent/inbox/claimed', (payload: unknown) => {
+    onHost('agent/inbox/claimed', (payload: unknown) => {
       const agent0 = (payload as { agent?: unknown } | undefined)?.agent;
       // ★ 2026-10-28（主人抓到）：扩展工具的注册 + 剪枝也放这里 —— 宿主是
       //   claim → assemble(工具表快照) → pre-step，放在 pre-step 会**晚一个 step**
@@ -1852,7 +1873,7 @@ export class SessionManager {
         }
       } catch { /* ignore */ }
     });
-    hostCtx.on('agent/pre-step', async (payload: unknown, next: unknown) => {
+    onHost('agent/pre-step', async (payload: unknown, next: unknown) => {
       // ★ 2026-10-10 主人要的"暴露给全部会话"：把 expose:'all' 的扩展工具挂到**插件根作用域**。
       //   ⚠️ 必须放在**最外层、无条件**执行 —— 它跟"无上下文模式"无关，任何会话的每一步都该保证注册到位。
       //   （人家最初把它塞进了下面的条件分支 ⇒ 条件不满足就永不执行 ⇒ 工具谁都看不到，连自己都看不见。）
@@ -3285,6 +3306,15 @@ export class SessionManager {
   }
 
   async disposeAll(): Promise<void> {
+    // ★★ 4.2：先逆序摘掉根作用域监听器（放在最前面 —— 先切断事件源再拆会话）
+    for (let i = this.hostListenerDisposers.length - 1; i >= 0; i -= 1) {
+      const off = this.hostListenerDisposers[i];
+      if (typeof off !== 'function') continue;
+      try { off(); } catch { /* 单个失败不影响其余 */ }
+    }
+    this.hostListenerDisposers.length = 0;
+    // 允许下次 ensureGroupRules 重新挂载（否则 __rulesMounted 会一直挡着）
+    (this as unknown as Record<string, unknown>).__rulesMounted = false;
     this.evictor.dispose();
     const records = [...this.sessions.values()];
     this.sessions.clear();
