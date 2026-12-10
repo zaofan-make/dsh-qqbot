@@ -371,10 +371,39 @@
 | 计划项 | 状态 | 关键实现 |
 |---|---|---|
 | **4.1 流式复活** | ✅ | `routeStreamFrame` 在 **text-delta** 懒建 buffer（不在 attempt-start，防纯工具步白建 writer）；`streamableNow()` 四道守卫（silent/nothink、gateSilenced、webTurnSilent）；attempt-start **前置** + 重试按引用作废旧 buffer；`flush()` 原子取出 + 循环复查（不再吞新 chunk）+ writer 只 finish 一次；turn-end 清 `streamAttempt`；`streaming` **默认改 false** |
-| **4.2 监听器回收** | ✅ | bootstrap 4 个 `ctx/root` 监听器存 disposer 逆序清理；`expose:all` 重试循环加 `gatewayDisposed` 守卫 + 可取消等待；启动钩子跑完复查补清理；SessionManager 3 个根监听器用 `onHost()` 包装器 + `disposeAll` 逆序拆；`debounceLayer` 加可选 `onDispose`（不改返回值）；`getOrCreate` 加 `sessionEpoch` 晚到校验；`OutboundRouter` 回收 `toolCalls`（补 sessionKey）+ `adaptiveState`（TTL 10min / 上限 500） |
-| **4.3 表情包/API 加固** | ✅ | `dirty` 改写盘成功后清（store 2 处 + gate 1 处）；gate flush 先清 saveTimer；saveTimer unref；**新增 `flushAllStickerStores()`** 接 bootstrap+index dispose；`TokenCache` 10s 超时 + res.ok 检查 + json 兜底 + `invalidate(expected)`；`call()` 15s 超时 + 401/11244 自动重试一次；`auto-recall` 单槽缓存改 Map + `resolveProfileName`+`nsPathsOf`；`recall_keywords` 去硬编码 + **list 纯只读**；`autoTagImage` 下沉并发闸（2 路 + 队列 20） |
+| **4.2 监听器回收** | ✅ 部分（见下方未做项） | bootstrap 4 个 `ctx/root` 监听器存 disposer 逆序清理；`expose:all` 重试循环加 `gatewayDisposed` 守卫 + 可取消等待；启动钩子跑完复查补清理；SessionManager 3 个根监听器用 `onHost()` 包装器 + `disposeAll` 逆序拆；`debounceLayer` 加可选 `onDispose`（不改返回值）；`getOrCreate` 加 `sessionEpoch` 晚到校验；`OutboundRouter` 回收 `toolCalls`（补 sessionKey）+ `adaptiveState`（TTL 10min / 上限 500） |
+| **4.3 表情包/API 加固** | ✅ 部分（见下方未做项） | `dirty` 改写盘成功后清（store 2 处 + gate 1 处）；gate flush 先清 saveTimer；saveTimer unref；**新增 `flushAllStickerStores()`** 接 bootstrap+index dispose；`TokenCache` 10s 超时 + res.ok 检查 + json 兜底 + `invalidate(expected)`；`call()` 15s 超时 + 401/11244 自动重试一次；`auto-recall` 单槽缓存改 Map + `resolveProfileName`+`nsPathsOf`；`recall_keywords` 去硬编码 + **list 纯只读**（未传 `enable`/`muteSeconds` 时；传了就会写盘）；`autoTagImage` 下沉并发闸（2 路 + 队列 20） |
 | **4.4 Token/面板** | ✅ 部分 | `/bot-model` 补 `stripMentions`；`/bot-help` 改用 `PLUGIN_VERSION`；`entry.js` 错字；GalleryPage 刷新按钮包一层（事件对象被当 quiet）；去掉重复 `className`；`loadAccounts` 补 `props.ns` 依赖 |
-| **4.5 现成 Bug 收尾** | ✅ | `nodesS` 异常返回 `null`（防误解锁摘要）；`msg-history` groups.json 只读一次 + `c2c_` 切片；`Promise.race` 统一 `clearTimeout`（3 处 + waitTurnIdle）；`compactLedgerFile` 先关流再读 + 增量索引缓存；`qun/*` 全链路 ns 透传（含 qun-qr 不串号、前端 7 处）；known-chats/value-scores 缓存 + chat-history debug 门控 |
+| **4.5 现成 Bug 收尾** | ✅ | `nodesS` 异常返回 `null`（防误解锁摘要）；`msg-history` groups.json 只读一次 + `c2c_` 切片；`Promise.race` 统一 `clearTimeout`（3 处 + waitTurnIdle）；`compactLedgerFile` 先关流再读（代次判据）+ `removeGroupMember` 同步删键；`qun/*` 全链路 ns 透传（含 qun-qr 不串号、前端 7 处）；known-chats/value-scores 缓存 + chat-history debug 门控 |
+
+### 本轮审查后补修的（2026-12-10 第二轮）
+
+PR #134 首轮被 CodeRabbit + 外部审查抓到 2 个阻断级 + 10 Major + 6 Minor，已全部修复：
+
+| 级别 | 问题 | 修法 |
+|---|---|---|
+| **阻断** | `debounceLayer` 的 `onDispose` 写在 `return` **之后**（死代码）+ bootstrap 走单槽 `onDisposer`（会被覆盖） | 挪到 return 之前；改 `trackListener` 并进主 dispose |
+| **阻断** | `getOrCreate` 四个并发竞态（普通调用反杀 `/new`、过期 forceNew 仍归档、误 cancel 活 agent、`lastSetupCtx` 跨群串台） | forceNew 轮换时推进代次并自任 entryEpoch；归档移到校验之后；只在安全时 cancel；被取代抛 `SESSION_SUPERSEDED` |
+| Major | 流式绕过出站扩展（`rewrite`/`annihilate`/`transform` 全失效） | `hasActiveOutboundExtensions()` 为真 → 回落完整正文静态路径 |
+| Major | `webTurnSilent` 中途解除静默 → 只发后缀 | `streamSkipped` 记下"本回合跳过过增量"，后续继续跳过 |
+| Major | `OutboundBuffer` `flush` 期间被 `cancel` 仍降级静态发送 | 加 `cancelled` 标记，循环头与 `await` 后都检查 |
+| Major | `reply_gate` 回合中途静默未取消已建 buffer | `gateSilenced` 置位时立刻 `cancel` 并按引用删 |
+| Major | 非本实例 agent 泄漏 `streamAttempt`/`streamSawText` | `routeStreamFrame` 先验归属，查不到直接 return |
+| Major | `res.json().catch(()=>({}))` 把超时吞成成功 | 改 `text()`；`call()` 包 try/catch 收敛成 `TIMEOUT`/`NETWORK_ERROR` |
+| Major | 启动钩子跨代误杀（旧网关慢钩子拆掉新网关的） | `runStartupHooks` 带 `ownerToken`，`disposeStartupHooks` 按代过滤 |
+| Major | `recall_keywords` 写回跨 profile 共享的旧文件 | 读写路径分离：读 legacy 兜底、写一律落 `paths.file` |
+| Major | `sticker-store` 注释写了 `process.once('exit')` 但**没注册** | 模块级 `hookStickerExit()` 单例注册 + 原子写 + 写失败退避 |
+| Major | dock 切账号不清 `qunLogged`/`qunGc`/`qunMembers` | `clearQunState()` + 异步回写前校验 ns |
+| Major | `GroupAdminPanel` 切 `props.ns` 后 `gid` 仍是旧账号的 | `setGid('')` + `loadAccounts(true)` 强制选首群 + 第二 useEffect 加依赖 |
+| Minor | `async-append` error 回调按**路径**删（会误删同路径新建的流） | 按**对象身份**删 + `appendGen` 代次判据 |
+| Minor | `closeFileAsync` 超时被当成功 | 返回 `boolean`，`compactLedgerFile` 超时放弃本轮 |
+| Minor | `stripMentions` 折叠模型名内部空格 | 改成只剥 mention 标记 |
+| Minor | `raceWithTimeout`/`waitTurnIdle` 晚到 rejection | 进 `Promise.race` 前 `void p.catch(() => {})` |
+| Minor | `sticker-tagger` 无 CLI 也要排队 | `resolvePlan()` 提前到排队之前 |
+| Minor | `compactLedgerFile` 失败留 `.tmp-*` | 改用 `writeTextAtomic` |
+
+新增 6 条单测：`debounce-dispose.test.ts`（3 例，死代码回归保护）、`group-admin-timeout.test.ts`（3 例，超时/断网收敛 + 正文超时不当成功）。
+
 
 ### 刻意未做（建议单独 PR）
 
@@ -382,6 +411,13 @@
 - **4.4 ② GalleryPage 搜索防抖 + reqSeqRef + 分批展开** —— 分批展开会让「加载更多」按钮与框选逻辑（按 `gridRef.children` 下标索引 `items[i]`）耦合，必须把按钮放容器外 + 切 layer/搜索词时重置 `showLimit`，风险中等，单独 PR 更稳。
 - **4.6 ① pre-step 7 次 surface.nodes 遍历合并** —— 涉及 PR #130 的 Write-Ahead 时序，单独 PR + 完整回归。
 - **4.6 ② msg-index 双 Map O(1)** —— 1000 条内线性扫描够用。
+- **`extSeenCtx` 改 `WeakRef`**（`src/channel-tools.ts`）—— 仍是强引用 Map。
+- **`QUOTE_ATT_LINE_RE` 引用附件正则**（`src/transport/inbound.ts:1872`）—— 仍是旧正则。
+- **`index.ts` 的 `DSH_PROFILE_NAME`**（`:235`）—— 仍用旧变量名。
+- **`settings-host.js` 的 `saveInstances` 双写 bug**（`if (Object.keys(kv).length) updates.push(...)` 后紧跟无条件 `updates.push(...)`）。
+- **`index.ts` 的 `qqbot/settings-changed` 串行锁**。
+- **`context-memo.ts` 的 `MAX_ITEMS` 参数化**（全局常量 → 参数透传）。
+- **`bindSessions` 10 分钟 TTL**。
 
 ### 测试
 

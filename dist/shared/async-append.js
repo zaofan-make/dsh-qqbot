@@ -27,6 +27,19 @@ const NL = String.fromCharCode(10);
 /** 文件路径 → 常开的写入流（Map 迭代顺序＝打开顺序，最旧的在前） */
 const streams = new Map();
 /**
+ * ★★ 4.5（第二版修正）：按路径的**写入代次**。
+ *
+ * `compactLedgerFile` 用它判断"等待关流期间有没有新写入"：
+ * 只看 `hasActiveStream` 不够 —— `flushAll` / `MAX_STREAMS` 淘汰 / `forgetDirTree`
+ * 都会把流从表里摘掉，但文件可能仍有未落盘的写入。记代次后，只要等待期间发生过
+ * `appendLine`，代次就变了，压缩直接放弃本轮（下次再试）。
+ */
+const appendGen = new Map();
+/** 读取某路径的写入代次（`compactLedgerFile` 用） */
+export function appendGenOf(file) {
+    return appendGen.get(file) ?? 0;
+}
+/**
  * 同时打开的写入流上限（CodeRabbit 审查指出）。
  * 流的键是**文件路径**，而历史台账是"群 × 天"一个文件 ——
  * 群一多、跑得久 fd 会一直涨。超限时把最旧的关掉，下次写它再重新开。
@@ -138,8 +151,15 @@ export function appendLine(file, line) {
             ensureDir(dirname(file));
             s = createWriteStream(file, { flags: 'a' });
             // 流坏了就从表里摘掉，下次重新开（不然会一直往死流里写）
+            // ★★ 4.5（第二版修正）：**按对象身份删，不能按路径删** ——
+            //   `closeFileAsync` 会先把这条流从表里摘掉再等它关闭；等待期间同一路径可能被
+            //   `appendLine` 新建了另一条流 S2。此时若 S1 迟到触发 error，按路径 delete 会把
+            //   **S2 的登记也删掉** ⇒ `hasActiveStream` 返回 false ⇒ 压缩守卫误判通过 ⇒
+            //   S2 还在排队的写入落到被 rename 掉的旧 inode（数据丢）。
+            const created = s;
             s.on('error', () => {
-                streams.delete(file);
+                if (streams.get(file) === created)
+                    streams.delete(file);
             });
             streams.set(file, s);
         }
@@ -149,6 +169,7 @@ export function appendLine(file, line) {
     }
     try {
         s.write(text.endsWith(NL) ? text : text + NL);
+        appendGen.set(file, (appendGen.get(file) ?? 0) + 1);
         touchIdle(file);
     }
     catch {
@@ -162,7 +183,10 @@ export function appendLine(file, line) {
  * 但 **fd 还开着** —— Windows 上紧接着 `renameSync` 覆盖这个文件会撞 `EBUSY`。
  * 压缩/滚动这类"要读盘再替换"的路径必须先 `await` 它的完成。
  *
- * @returns 流本来就沒开 / 已关闭时立刻 resolve；最多等 1s（防流卡死拖住压缩）
+ * @returns **是否真的关闭了**（`true` = 已 close；`false` = 出错或 1s 超时放弃）
+ *
+ * ★★ 4.5（第二版修正）：原来返回 `void`，调用方无法区分"已关闭"和"超时放弃" ——
+ *   而超时放弃时文件可能还有未落盘的写入，压缩继续 read+rename 就会把尾行写进旧 inode。
  */
 export function closeFileAsync(file) {
     const it = idleTimers.get(file);
@@ -172,13 +196,13 @@ export function closeFileAsync(file) {
     }
     const s = streams.get(file);
     if (!s)
-        return Promise.resolve();
+        return Promise.resolve(true);
     streams.delete(file);
     // ★ 哈基米审计（2026-12-10）：流**本来就已经关闭**时，再 `end()` 不会触发 `'close'`，
     //   会一路等到 1s 兜底 timer 白等 —— 直接返回。（`writableEnded` 覆盖"已 end 但 close 还没到"）
     const st = s;
     if (st.destroyed || st.closed)
-        return Promise.resolve();
+        return Promise.resolve(true);
     try {
         const fd = s.fd;
         if (typeof fd === 'number' && fd >= 0)
@@ -188,24 +212,26 @@ export function closeFileAsync(file) {
     return new Promise((resolve) => {
         let done = false;
         let timer;
-        const finish = () => {
+        const finish = (ok) => {
             if (done)
                 return;
             done = true;
             if (timer)
                 clearTimeout(timer);
-            resolve();
+            resolve(ok);
         };
         try {
-            s.once('close', finish);
-            s.once('error', finish);
+            s.once('close', () => finish(true));
+            // 出错 = 没确认关闭 → 返回 false，让调用方放弃本轮压缩
+            s.once('error', () => finish(false));
             s.end();
         }
         catch {
-            finish();
+            finish(false);
             return;
         }
-        timer = setTimeout(finish, 1000);
+        // 1s 还没 close → 放弃（返回 false），压缩本轮不做
+        timer = setTimeout(() => finish(false), 1000);
         timer.unref?.();
     });
 }

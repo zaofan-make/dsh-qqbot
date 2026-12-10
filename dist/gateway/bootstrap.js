@@ -224,12 +224,12 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
     });
     logger.info(`QQBot SDK initialized (UA: ${userAgent})${watchJoinRequests ? ' [watchJoinRequests: GROUP_MEMBER_EVENT 已订阅]' : ''}`);
     // ── 中间件链 ──
+    // ★★ 4.2（第二版修正）：中间件层的清理**必须并进 listenerDisposers**，
+    //   不能走 `hooks.onDisposer` —— 那是**单槽赋值**（index.ts: `onDisposer: (d) => { gatewayDispose = d }`），
+    //   下面 `ctx.effect` 里真正的 `hooks.onDisposer(dispose)` 会把它立刻覆盖掉，
+    //   而热重建只调最后保存的那个函数 ⇒ debounce 的 INJECTORS / 窗口 timer 永远清不掉。
     await setupMiddlewares(bot, config, manager, logger, ctx, (fn) => {
-        // ★ 4.2：中间件层的清理登记到同一个 onDisposer（它要的是 `() => Promise<void>`，包一层）
-        try {
-            hooks?.onDisposer?.(async () => { fn(); });
-        }
-        catch { /* ignore */ }
+        trackListener(fn);
     });
     // 2026-10-20: 消息历史台账（落盘、按会话一个文件）
     initMsgHistory(dataRootOf(config));
@@ -1029,6 +1029,16 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             // ★ 4.2：跑钩子期间可能已经被 dispose（保存设置重建网关）—— 那时钩子会**反向泄漏**
             //   （它刚注册的监听/定时器没人再清理）。所以这里先记下"开始跑"的时刻，跑完复查。
             const disposedAtStart = gatewayDisposed;
+            // ★★ 4.2（第二版修正）：**已经拆了就别再跑钩子** ——
+            //   原来只记 disposedAtStart 不提前 return：网关已拆时仍会执行 runStartupHooks，
+            //   随后因 `!disposedAtStart` 为假跳过清理 ⇒ 钩子注册的监听/定时器**直接泄漏**。
+            if (gatewayDisposed)
+                return;
+            // ★★ 4.2（第二版修正 · 跨代隔离）：给本次启动一个**独立 ownerToken**。
+            //   场景：保存设置触发「先拆旧网关 → 立刻建新网关」（同 dataRoot），旧网关的慢钩子
+            //   在新网关跑完之后才结束 —— 那时若无条件调 `disposeStartupHooks(dataRoot)`，
+            //   会把**新网关刚注册的钩子**一起拆掉。带上 ownerToken 后只清自己那一代。
+            const hookOwner = { at: Date.now(), nonce: Math.random().toString(36).slice(2, 10) };
             const r = await hooks.runStartupHooks({
                 dataRoot: dataRootOf(config),
                 logger,
@@ -1039,15 +1049,16 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                 appSecret: config.appSecret,
                 owners: config.groupAdmin?.owners?.map(String) ?? [],
                 wakeTo,
+                ownerToken: hookOwner,
             });
             if (r.total > 0) {
                 logger.info(`[im-qqbot] 启动钩子: ${r.total} 个（成功 ${r.ok} / 失败 ${r.failed} / 超时 ${r.timedOut}）`);
             }
-            // ★ 4.2：跑的过程中被拆了（或本来就已拆）→ 立刻补一次清理，别把刚登记的监听留给下一轮
+            // ★ 4.2：跑的过程中被拆了 → 立刻补一次清理（只清**自己这一代**，不误杀新网关）
             if (gatewayDisposed && !disposedAtStart) {
                 try {
-                    await hooks.disposeStartupHooks(logger, dataRootOf(config));
-                    logger.info('[im-qqbot] 启动钩子跑完时网关已拆 → 已补清理');
+                    await hooks.disposeStartupHooks(logger, dataRootOf(config), hookOwner);
+                    logger.info('[im-qqbot] 启动钩子跑完时网关已拆 → 已补清理（本代）');
                 }
                 catch { /* 清理失败只告警 */ }
             }

@@ -79,11 +79,13 @@ export function extHooksDir(dataRoot) {
  * ⚠️ 卸载**已经发生过**之后再注册的，说明它是在"启动钩子还没 await 完、插件就被卸载"这条竞态路上
  * 登记的 —— 那种情况下没人会再来跑清理，所以这里**立即执行**，杜绝"注册了却永远不清理"。
  */
-function pushDisposer(file, fn, logger, dataRoot) {
+function pushDisposer(file, fn, logger, dataRoot, 
+/** ★ 4.2：本次启动的代次标识（见 RunStartupHooksOptions.ownerToken） */
+ownerToken) {
     const k = hk(dataRoot);
     if (disposedByKey.get(k) !== true) {
         const arr = disposersByKey.get(k) ?? [];
-        arr.push({ file, fn });
+        arr.push({ file, fn, ownerToken });
         disposersByKey.set(k, arr);
         return;
     }
@@ -249,7 +251,7 @@ export async function runStartupHooks(opts) {
                         logger.warn?.(`[ext-hook] ${f} dispose() 失败(已忽略): ${err instanceof Error ? err.message : String(err)}`);
                     }
                 }
-            }, logger, dataRoot);
+            }, logger, dataRoot, opts.ownerToken);
             const raced = await withTimeout(Promise.resolve(hook.run(env)), timeoutMs);
             const ms = Date.now() - started;
             if (!raced.ok) {
@@ -282,13 +284,30 @@ export async function runStartupHooks(opts) {
  * 由 `bootstrapGateway` 的 dispose 链路调用（插件卸载 / 宿主退出 / 保存连接设置后重建网关）。
  * 纪律：逆序执行（后启动的先清理）、**单个失败只告警**、整体永不抛出、幂等。
  */
-export async function disposeStartupHooks(logger, dataRoot) {
+export async function disposeStartupHooks(logger, dataRoot, 
+/**
+ * ★★ 4.2（第二版修正）：只清理**这一代**登记的项。
+ *   不传 = 排空整个 dataRoot 桶（兼容旧调用方 / 真正的"全部卸载"场景）。
+ */
+ownerToken) {
     // ★★ 2026-11-14：只排空**本实例**那一桶。
     //   原来取全局 disposers 并置全局 disposed=true ⇒ A 卸载会跑掉 B 的清理项。
     const k = hk(dataRoot);
-    disposedByKey.set(k, true);
-    const list = disposersByKey.get(k) ?? [];
-    disposersByKey.delete(k);
+    const all = disposersByKey.get(k) ?? [];
+    // 按代次过滤：只清自己那一代，其余**原样留下**（新网关的不能被误杀）
+    const mine = ownerToken === undefined
+        ? all
+        : all.filter((it) => it.ownerToken === ownerToken);
+    const rest = ownerToken === undefined
+        ? []
+        : all.filter((it) => it.ownerToken !== ownerToken);
+    if (rest.length > 0)
+        disposersByKey.set(k, rest);
+    else {
+        disposersByKey.delete(k);
+        disposedByKey.set(k, true);
+    }
+    const list = mine;
     let n = 0;
     for (const item of [...list].reverse()) {
         n += 1;

@@ -89,6 +89,8 @@ export declare class StickerStore {
     private items;
     private saveTimer;
     private dirty;
+    /** ★ 4.3：写盘失败后的退避计数（0 = 无退避） */
+    private saveRetry;
     readonly dataDir: string;
     constructor(dataDir: string, logger?: Logger | undefined);
     private indexPath;

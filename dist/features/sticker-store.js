@@ -12,6 +12,7 @@
  */
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync, renameSync, existsSync, rmSync, statSync, readdirSync, openSync, readSync, closeSync } from 'node:fs';
+import { writeTextAtomic } from '../shared/debounced-json.js';
 import { join, extname, resolve } from 'node:path';
 import * as dns from 'node:dns';
 /**
@@ -237,6 +238,8 @@ export class StickerStore {
     items = new Map();
     saveTimer = null;
     dirty = false;
+    /** ★ 4.3：写盘失败后的退避计数（0 = 无退避） */
+    saveRetry = 0;
     dataDir;
     constructor(dataDir, logger) {
         this.logger = logger;
@@ -274,14 +277,18 @@ export class StickerStore {
                 return;
             try {
                 const payload = { version: 1, items: [...this.items.values()] };
-                writeFileSync(this.indexPath(), JSON.stringify(payload, null, 2), 'utf8');
+                // ★ 4.3：**原子写**（tmp + rename）—— 原来裸 writeFileSync，写一半崩溃会截断 index.json
+                writeTextAtomic(this.indexPath(), JSON.stringify(payload, null, 2));
                 // ★★ 4.3：**写盘成功后**才清脏标记 —— 原来先清后写，写失败（磁盘满/被占/权限）
                 //   会把脏标记永久吃掉，此后所有改动都不会再触发落盘（索引静默丢失）。
                 this.dirty = false;
             }
             catch (err) {
-                // 保持 dirty=true，下次 save() 会重排一次（500ms 后再试）
+                // 保持 dirty=true 并**退避重排**（原来只 warn，若之后没新图进来就永远不落盘）
                 this.logger?.warn?.(`[sticker-store] index save failed: ${err instanceof Error ? err.message : String(err)}`);
+                this.saveRetry = Math.min(10_000, 500 * Math.pow(2, Math.min(5, (this.saveRetry ? 1 : 0) + 1)));
+                if (!this.saveTimer)
+                    this.save();
             }
         }, 500);
         // 不要因为这个定时器把进程吊住
@@ -296,7 +303,8 @@ export class StickerStore {
         if (!this.dirty)
             return;
         try {
-            writeFileSync(this.indexPath(), JSON.stringify({ version: 1, items: [...this.items.values()] }, null, 2), 'utf8');
+            // ★ 4.3：原子写（同 save 定时器里的理由）
+            writeTextAtomic(this.indexPath(), JSON.stringify({ version: 1, items: [...this.items.values()] }, null, 2));
             // ★ 4.3：写成功后才清脏标记（同 save 定时器里的理由）
             this.dirty = false;
         }
@@ -1001,4 +1009,25 @@ export function flushAllStickerStores() {
         catch { /* 单个失败不影响其余 */ }
     }
 }
+/**
+ * ★★ 4.3（第二版修正）：**模块级注册一次 exit 兜底**。
+ *
+ * 为什么必须有：`save()` 的定时器加了 `unref()`（不吊住进程），而 `flushAllStickerStores()`
+ * 原来只挂在「插件 dispose / 网关 dispose」两条路上 —— 独立使用本模块子路径
+ * （`configureStickerStore(dir).markUsed(id)`）或进程被直接结束时，**不会经过那两条路**，
+ * 最后一次索引改动直接丢失（下次加载时旧 index 还指着候选目录，图片路径失效）。
+ *
+ * 注册成单例：多实例共享本模块时只挂一次。
+ */
+let stickerExitHooked = false;
+function hookStickerExit() {
+    if (stickerExitHooked)
+        return;
+    stickerExitHooked = true;
+    process.once('exit', () => { try {
+        flushAllStickerStores();
+    }
+    catch { /* 退出阶段不抛 */ } });
+}
+hookStickerExit();
 //# sourceMappingURL=sticker-store.js.map

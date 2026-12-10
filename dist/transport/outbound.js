@@ -44,6 +44,7 @@ export function isGateSilence(rawArgs, scope) {
 import { parseEvent, extractTurnError, } from './events.js';
 import { DeliverablesDeliverer } from './deliverables.js';
 import { feedReasoning, endReasoningTurn } from '../features/reasoning-bus.js';
+import { hasActiveOutboundExtensions } from '../features/ext-outbound.js';
 import { rewriteLocalMarkdownImages, localMarkdownImagesToMediaMarkers, stripMarkdownImagesForPlainText, normalizeMarkdownImages } from '../features/md-media-rewrite.js';
 import { botAvatarMarkdown } from '../features/bot-avatar.js';
 import { stripOutboundArtifacts } from './strip-artifacts.js';
@@ -158,6 +159,14 @@ class OutboundRouter {
     /** 本回合是否产出过正文增量（turn/end 判断"有没有正文"用） */
     streamSawText = new Set();
     /**
+     * ★★ 4.1（第二版修正）：本回合**已经跳过了增量**的 agent。
+     *
+     * 为什么必须有：`webTurnSilent` 下先到的增量 A 被跳过，随后 QQ 插话把 `interjectLifted` 置真，
+     * 第二段 B 就会建一个**只含 B 的 buffer**，完整消息 AB 到达时只 flush B —— 用户看到的是**半截正文**。
+     * 记下"这条消息跳过后缀"后，后续增量继续跳过，让完整消息走静态 `send()`（发送完整 AB）。
+     */
+    streamSkipped = new Set();
+    /**
      * 消费 `agent/assistant-stream` 的瞬态帧（2026-10-20 对齐上游 c8b9158）。
      * · attempt-start：新 attempt → 丢掉上一 attempt 已流出的内容（重试不该出第二条）
      * · text-delta：增量交给该会话的出站缓冲，走 StreamingWriter
@@ -178,6 +187,18 @@ class OutboundRouter {
             feedReasoning(agentId, delta.text, reasonTarget);
             return;
         }
+        // ★★ 4.1（第二版修正）：**先验归属**再记流状态。
+        //   `agent/assistant-stream` 是 `{ global: true }` 全局派发的 —— 别的实例、纯 Web 会话的 agent
+        //   也会流到这儿。原来在写 `streamAttempt` / `streamSawText` 前不检查归属，
+        //   而这些 agent 的完整事件会在 route() 里早退（查不到 record），永远到不了 turn/end 的清理 ⇒
+        //   **每个新 agent 都永久留一条**（streaming=false 也挡不住）。
+        let ownerRecord;
+        try {
+            ownerRecord = this.manager.findBySessionId(agentId);
+        }
+        catch { /* ignore */ }
+        if (ownerRecord === undefined)
+            return;
         // ★★ 4.1：`attempt-start` **必须先于** buffer 判断处理 ——
         //   重试会换 attemptId，旧 attempt 已经流出去的内容必须作废（否则用户看到"两条正文"）。
         //   原来这段在 `if (!buffer) return` 之后，新会话（buffer 还没建）根本走不到。
@@ -186,6 +207,10 @@ class OutboundRouter {
             if (cur === delta.attemptId)
                 return;
             this.streamAttempt.set(agentId, delta.attemptId);
+            // ★ 4.1（第二版修正）：换代重试 → 清掉上一 attempt 的"见过正文"标记，
+            //   否则新 attempt 只调工具不出字时会误报 hasText=true。
+            this.streamSawText.delete(agentId);
+            this.streamSkipped.delete(agentId);
             const old = this.buffers.get(agentId);
             if (old !== undefined) {
                 try {
@@ -201,9 +226,11 @@ class OutboundRouter {
         const cur = this.streamAttempt.get(agentId);
         if (cur !== undefined && cur !== delta.attemptId)
             return; // 旧 attempt 的尾帧丢弃
-        this.streamSawText.add(agentId);
+        // ★ 4.1（第二版修正）：**先判空再加** —— 原来 add 排在判空之前，空串也会标 hasText=true，
+        //   导致 endReasoningTurn 误报"本回合有正文"。
         if (!delta.text)
             return;
+        this.streamSawText.add(agentId);
         // ★★ 4.1 核心：v2+ 宿主只发 `agent/assistant-stream`（不再有 `assistant/chunk`），
         //   而 buffer 原来只在 `onChunk()`（旧事件）里建 ⇒ 流式永远建不起来。
         //   这里在收到 **text-delta** 时懒建（不在 attempt-start 建：纯工具步不该白建 writer）。
@@ -211,13 +238,15 @@ class OutboundRouter {
         if (buffer === undefined) {
             // ⚠️ 只有"此刻确实该流式"的会话才建 —— 见 `streamableNow` 注释：
             //   建了 buffer 就等于绕开 send() 的全部闸门。
-            let record;
-            try {
-                record = this.manager.findBySessionId(agentId);
-            }
-            catch { /* 查不到就不流式 */ }
-            if (record === undefined || !this.streamableNow(record))
+            const record = ownerRecord;
+            // ★ 4.1：本回合前面已经跳过增量（如 webTurnSilent 期间）→ **继续跳过**，
+            //   别只缓冲后缀。完整正文交给 onMessage 走静态 send()。
+            if (this.streamSkipped.has(agentId))
                 return;
+            if (!this.streamableNow(record)) {
+                this.streamSkipped.add(agentId);
+                return;
+            }
             buffer = this.createBuffer(agentId, record);
         }
         buffer.append(delta.text);
@@ -749,6 +778,17 @@ class OutboundRouter {
     streamableNow(record) {
         if (!this.shouldStream(record))
             return false;
+        // ★★ 4.1（第二版修正）：**装了出站扩展就不流式** ——
+        //   流式走 StreamingWriter.update()，绕开 sendRichOutbound，
+        //   而 rewrite/annihilate/transform 全挂在那条路上（见 docs/extension-contract.md）。
+        //   回落完整正文静态路径 = 扩展语义 100% 保留。
+        try {
+            if (hasActiveOutboundExtensions())
+                return false;
+        }
+        catch { /* 查询失败按"有扩展"保守处理 */
+            return false;
+        }
         // ① 完全不出站：silent（只思考不发）/ nothink（根本不唤醒）
         const mode = this.config.outboundMode || 'adaptive';
         if (mode === 'silent' || mode === 'nothink')
@@ -872,6 +912,18 @@ class OutboundRouter {
         //    主人 2026-09-14："改成直接停止 llm 的回合，而不是报错"）
         if (call.name === 'reply_gate' && isGateSilence(call.args, record.scope)) {
             this.gateSilenced.add(record.sessionKey);
+            // ★ 4.1（第二版修正）：**已经建了流式 buffer 的要立刻取消** ——
+            //   模型可能先流出一小段文字（建了 buffer），接着工具调用触发 reply_gate(reply=false)；
+            //   不取消的话 onMessage / onTurnEnd 会把这段本该静默的正文刷出去。
+            try {
+                const buf = this.buffers.get(record.sessionId);
+                if (buf !== undefined) {
+                    buf.cancel();
+                    if (this.buffers.get(record.sessionId) === buf)
+                        this.buffers.delete(record.sessionId);
+                }
+            }
+            catch { /* ignore */ }
             this.logger.debug(`im-qqbot: 回复闸门判定静默 → 本回合工具展示全部静音 (${record.sessionKey})`);
             return;
         }
@@ -907,9 +959,13 @@ class OutboundRouter {
     sweepOutboundState(record) {
         // ① 本会话未闭合的工具调用：回合都结束了，它的 result 不会再来了
         try {
+            const now0 = Date.now();
             for (const [callId, rec] of this.toolCalls) {
-                if (rec.sessionKey === record.sessionKey)
+                // ★ 4.2：除了"本会话"的，**超 30 分钟的僵尸项也清** ——
+                //   被空闲回收 / 异常丢 turn/end 的会话永远不会再触发清理，那些项会永久留着。
+                if (rec.sessionKey === record.sessionKey || now0 - (rec.at ?? 0) > 30 * 60_000) {
                     this.toolCalls.delete(callId);
+                }
             }
         }
         catch { /* ignore */ }
@@ -939,6 +995,7 @@ class OutboundRouter {
             // ★ 4.1：attempt 记录也必须回合结束清掉 —— 不清的话下个回合如果沿用同一个
             //   attemptId（或宿主没发 attempt-start），`cur !== delta.attemptId` 会把所有增量当"旧帧"丢掉。
             this.streamAttempt.delete(sessionId);
+            this.streamSkipped.delete(sessionId);
         }
         catch { /* 扩展抛错不影响出站 */ }
         // 闸门静默标记只在**本回合内**有效，清在最后（下面还要用它判断"这个回合本就不该出声"）

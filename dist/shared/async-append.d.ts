@@ -1,3 +1,5 @@
+/** 读取某路径的写入代次（`compactLedgerFile` 用） */
+export declare function appendGenOf(file: string): number;
 /** 确保目录存在（带进程内缓存，重复调用近乎免费） */
 export declare function ensureDir(dir: string): void;
 /**
@@ -19,9 +21,12 @@ export declare function appendLine(file: string, line: string): void;
  * 但 **fd 还开着** —— Windows 上紧接着 `renameSync` 覆盖这个文件会撞 `EBUSY`。
  * 压缩/滚动这类"要读盘再替换"的路径必须先 `await` 它的完成。
  *
- * @returns 流本来就沒开 / 已关闭时立刻 resolve；最多等 1s（防流卡死拖住压缩）
+ * @returns **是否真的关闭了**（`true` = 已 close；`false` = 出错或 1s 超时放弃）
+ *
+ * ★★ 4.5（第二版修正）：原来返回 `void`，调用方无法区分"已关闭"和"超时放弃" ——
+ *   而超时放弃时文件可能还有未落盘的写入，压缩继续 read+rename 就会把尾行写进旧 inode。
  */
-export declare function closeFileAsync(file: string): Promise<void>;
+export declare function closeFileAsync(file: string): Promise<boolean>;
 /** 全部冲刷关闭（进程退出前用；best effort，不强求 fsync） */
 export declare function flushAll(): void;
 //# sourceMappingURL=async-append.d.ts.map

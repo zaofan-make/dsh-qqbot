@@ -181,6 +181,12 @@ export declare class OutboundBuffer {
      *   原来每次都调 `finish()`，第二次会拿到 `!shouldFallback` 然后**把新 chunk 吞掉**。
      */
     private writerFinished;
+    /**
+     * ★★ 4.1（第二版修正）：已被 `cancel()` 中止。
+     *   `flush()` 在 `await this.writer.finish()` 期间可能被 cancel —— 那时 writer 降级标志变真，
+     *   会继续走到下面的 `sendRichOutbound(pending)` 把**已取消的正文**发出去。
+     */
+    private cancelled;
     private readonly writer;
     constructor(record: SessionRecord, bot: QQBotSender, limit: number, logger: Logger, streamingEnabled: boolean, cwd?: string | undefined, resolveTarget?: (() => ReplyTarget) | undefined, 
     /** 逐文本块目标(2026-09-10 passive 收尾; 正文块>5 第6块起转主动) */

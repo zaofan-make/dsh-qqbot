@@ -14,8 +14,9 @@
  *
  * ⚠️ 本地手改功能（fork 新增）：维护清单见工作区根《插件改动维护注意事项.md》。
  */
-import { readFileSync, statSync, writeFileSync, renameSync } from 'node:fs';
-import { appendLine, closeFile, closeFileAsync, hasActiveStream } from '../shared/async-append.js';
+import { readFileSync, statSync, writeFileSync } from 'node:fs';
+import { appendGenOf, appendLine, closeFile, closeFileAsync, hasActiveStream } from '../shared/async-append.js';
+import { writeTextAtomic } from '../shared/debounced-json.js';
 import { join } from 'node:path';
 // 台账自动去重(2026-09-07 主人定): append 照旧(简单并发安全), 文件每攒 COMPACT_EVERY 条自动压缩一次,
 // 按对象(群/人 或 群成员)只保留最新一条 → "一个人只记一条", 文件不随发言膨胀; 读端聚合语义不变。
@@ -41,7 +42,17 @@ async function compactLedgerFile(file) {
         //   原来先 `readFileSync` 后 `closeFile`：`s.end()` 是异步的 ⇒
         //     ① 读到的是没刷盘的旧内容（会截掉刚写入的尾行）；
         //     ② 紧接着 `renameSync` 时旧 fd 还开着，Windows 上会撞 EBUSY。
-        await closeFileAsync(file);
+        // ★★ 4.5（第二版修正）：**记下代次再等关流** ——
+        //   只看 `hasActiveStream` 不够：`flushAll` / `MAX_STREAMS` 淘汰 / `forgetDirTree`
+        //   都会把流从表里摘掉，但文件可能仍有未落盘的写入。代次变了就说明等待期间有过
+        //   `appendLine`，本轮直接放弃（下次再压）。
+        const gen0 = appendGenOf(file);
+        // ★ 4.5：`closeFileAsync` 现在返回**是否真的关闭** —— 超时/出错时放弃本轮，
+        //   否则继续 read+rename 会把还没落盘的尾行写进被替换掉的旧 inode。
+        if (!(await closeFileAsync(file)))
+            return;
+        if (appendGenOf(file) !== gen0)
+            return;
         // 等待期间如果该文件又被 `appendLine` 重开了流 → 放弃本轮替换（绝不丢数据，下次再压）
         if (hasActiveStream(file))
             return;
@@ -71,9 +82,9 @@ async function compactLedgerFile(file) {
         //   （读取方一律按 ts 自己排）。Map 的插入顺序天然稳定，直接用即可，
         //   省掉一次 O(n log n) —— 这条路径每 200 次追加会跑一次，人多的实例上能明显省。
         const out = [...map.values()].map((o) => JSON.stringify(o)).join(NL) + NL;
-        const tmp = file + '.tmp-' + Date.now();
-        writeFileSync(tmp, out, 'utf8');
-        renameSync(tmp, file);
+        // ★ 4.5（第二版修正）：**用统一的原子写**（tmp + rename + EBUSY 重试 + finally 清理）——
+        //   原来手写 tmp/rename，写失败会留 `.tmp-*` 垃圾，Windows 上也没重试。
+        writeTextAtomic(file, out);
     }
     catch { /* 压缩失败不影响主链 */ }
     finally {

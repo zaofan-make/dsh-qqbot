@@ -333,6 +333,12 @@ export class OutboundBuffer {
      *   原来每次都调 `finish()`，第二次会拿到 `!shouldFallback` 然后**把新 chunk 吞掉**。
      */
     writerFinished = false;
+    /**
+     * ★★ 4.1（第二版修正）：已被 `cancel()` 中止。
+     *   `flush()` 在 `await this.writer.finish()` 期间可能被 cancel —— 那时 writer 降级标志变真，
+     *   会继续走到下面的 `sendRichOutbound(pending)` 把**已取消的正文**发出去。
+     */
+    cancelled = false;
     writer;
     constructor(record, bot, limit, logger, streamingEnabled, cwd = undefined, resolveTarget, 
     /** 逐文本块目标(2026-09-10 passive 收尾; 正文块>5 第6块起转主动) */
@@ -426,6 +432,8 @@ export class OutboundBuffer {
         try {
             // 上限防"发送期间无限产出"导致的死循环（正常远达不到）
             for (let round = 0; round < 10; round += 1) {
+                if (this.cancelled)
+                    break;
                 const pending = this.buffer;
                 this.buffer = ''; // ★ 先取出：这期间 append 的会进新 buffer
                 if (!pending.trim())
@@ -434,10 +442,15 @@ export class OutboundBuffer {
                 if (this.writer && !this.writerFinished) {
                     this.writerFinished = true; // ★ 只 finish 一次
                     await this.writer.finish();
+                    // ★ 4.1：await 期间被 cancel → 立刻放弃（别再静态发出去）
+                    if (this.cancelled)
+                        break;
                     // 流式成功（未降级）→ 这一批已经由 writer 增量发出去了
                     if (!this.writer.shouldFallback)
                         streamed = true;
                 }
+                if (this.cancelled)
+                    break;
                 if (!streamed) {
                     // 降级 / writer 已终结：静态发送这一批（富媒体感知）
                     // ★ 2026-11-19 issue #72：这条路径**不经** OutboundRouter.send()，必须自己洗一遍。
@@ -459,6 +472,7 @@ export class OutboundBuffer {
     }
     /** 取消（异常/丢弃），中止流式并清空缓冲 */
     cancel() {
+        this.cancelled = true;
         try {
             this.writer?.abort();
         }

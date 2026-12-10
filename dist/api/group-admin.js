@@ -131,13 +131,21 @@ class TokenCache {
                 });
                 // ★ 4.3：先看 HTTP 状态 —— 502/503 会返回 HTML，直接 res.json() 会抛 SyntaxError
                 if (!res.ok) {
+                    // 释放连接（不消费正文的话这条响应会占着 socket）
+                    try {
+                        await res.body?.cancel();
+                    }
+                    catch { /* ignore */ }
                     throw new Error(`getAppAccessToken HTTP ${res.status}`);
                 }
                 const j = (await res.json().catch(() => ({})));
                 if (!j.access_token) {
                     throw new Error(`getAppAccessToken 失败: ${j.code ?? res.status} ${j.message ?? ''}`);
                 }
-                this.cache.set(appId, { token: j.access_token, expireAt: Date.now() + (j.expires_in ?? 7200) * 1000 });
+                // ★ 4.3：expires_in 做有限正数校验（防平台返回字符串/负数把缓存算成"已过期"）
+                const expSec = Number(j.expires_in);
+                const ttl = Number.isFinite(expSec) && expSec > 0 ? expSec : 7200;
+                this.cache.set(appId, { token: j.access_token, expireAt: Date.now() + ttl * 1000 });
                 return j.access_token;
             })().finally(() => this.inflight.delete(appId));
             this.inflight.set(appId, p);
@@ -191,33 +199,68 @@ export class GroupAdminClient {
         //   重试时用 `invalidate(expected)` 只作废**本次用的那个** token —— 并发两个 401 时，
         //   后到的那个不会把刚换好的新 token 也清掉（否则会抖动）。
         for (let attempt = 0; attempt < 2; attempt += 1) {
-            const token = await this.tokens.get(this.opts.appId, this.opts.appSecret);
-            const res = await fetch(`${API_BASE}${path}`, {
-                method,
-                headers: {
-                    authorization: `QQBot ${token}`,
-                    'content-type': 'application/json',
-                },
-                body: body === undefined ? undefined : JSON.stringify(body),
-                // ★ 4.3：所有官方 API 调用都带超时（原来裸 fetch，网络卡住会把调用方一起挂住）
-                signal: AbortSignal.timeout(15_000),
-            });
-            const j = (await res.json().catch(() => ({})));
-            diag(`[group-admin] ${method} ${path} → ${res.status} code=${j.code ?? '-'} ${res.ok ? 'ok' : j.message ?? ''}${attempt > 0 ? ' (retry)' : ''}`);
-            if (res.ok && (j.code === undefined || j.code === 0)) {
-                return { ok: true, data: (j.data ?? j) };
-            }
-            const code = String(j.code ?? res.status);
-            // 401 / 11244（token 无效）→ 作废本次 token 再试一次
-            const isAuthErr = res.status === 401 || code === '401' || code === '11244';
-            if (isAuthErr && attempt === 0) {
-                try {
-                    this.tokens.invalidate(this.opts.appId, token);
+            try {
+                const token = await this.tokens.get(this.opts.appId, this.opts.appSecret);
+                const res = await fetch(`${API_BASE}${path}`, {
+                    method,
+                    headers: {
+                        authorization: `QQBot ${token}`,
+                        'content-type': 'application/json',
+                    },
+                    body: body === undefined ? undefined : JSON.stringify(body),
+                    // ★ 4.3：所有官方 API 调用都带超时（原来裸 fetch，网络卡住会把调用方一起挂住）
+                    signal: AbortSignal.timeout(15_000),
+                });
+                // ★★ 4.3（第二版修正）：**读正文用 text() 而不是 json().catch(() => ({}))** ——
+                //   15s 超时也会中止正文读取；原来 catch 成 `{}` 后 `res.ok` 为真 ⇒ 返回 ok:true，
+                //   而正文里的错误码根本没读到（broadcast 会把它当成功、不再重试该目标）。
+                const rawText = await res.text();
+                let j = {};
+                if (rawText.trim() !== '') {
+                    try {
+                        j = JSON.parse(rawText);
+                    }
+                    catch {
+                        j = {};
+                    }
                 }
-                catch { /* ignore */ }
-                continue;
+                diag(`[group-admin] ${method} ${path} → ${res.status} code=${j.code ?? '-'} ${res.ok ? 'ok' : j.message ?? ''}${attempt > 0 ? ' (retry)' : ''}`);
+                if (res.ok && (j.code === undefined || j.code === 0)) {
+                    return { ok: true, data: (j.data ?? j) };
+                }
+                const code = String(j.code ?? res.status);
+                // 401 / 11244（token 无效）→ 作废本次 token 再试一次
+                const isAuthErr = res.status === 401 || code === '401' || code === '11244';
+                if (isAuthErr && attempt === 0) {
+                    try {
+                        this.tokens.invalidate(this.opts.appId, token);
+                    }
+                    catch { /* ignore */ }
+                    continue;
+                }
+                return { ok: false, err: { code, human: mapErrHuman(code) } };
             }
-            return { ok: false, err: { code, human: mapErrHuman(code) } };
+            catch (err) {
+                // ★★ 4.3（第二版修正）：**超时/断网必须收敛成 ApiResult，不能往外抛** ——
+                //   本方法的契约是 `@returns { ok:false, err }`，而所有调用方都只判 `if (!r.ok)`。
+                //   原来加了 `AbortSignal.timeout` 但没包 try/catch ⇒ 超时会直接 reject，把调用方炸掉。
+                const e = err;
+                // 名字/码之外再看 message —— 不同运行时（undici / node fetch / 代理）的 AbortError
+                // 命名不一致，只认 name 会漏判成 NETWORK_ERROR。
+                const isTimeout = e?.name === 'TimeoutError' || e?.name === 'AbortError'
+                    || e?.code === 'ABORT_ERR' || e?.code === 'UND_ERR_CONNECT_TIMEOUT'
+                    || /abort|timeout|timed out/i.test(String(e?.message ?? ''));
+                const code = isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR';
+                diag(`[group-admin] ${method} ${path} → ${code} ${e?.message ?? String(err)}`);
+                // 超时不重试（写接口重试有副作用风险）；网络错误也不重试，交给调用方决定
+                return {
+                    ok: false,
+                    err: {
+                        code,
+                        human: isTimeout ? '官方接口超时（15 秒无响应），请稍后重试' : '网络异常，请检查连接后重试',
+                    },
+                };
+            }
         }
         // 理论不可达（循环内必有 return）；保底给个明确错误
         return { ok: false, err: { code: 'RETRY_EXHAUSTED', human: '鉴权失败，已重试一次' } };

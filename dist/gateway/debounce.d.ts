@@ -71,6 +71,8 @@ export interface MergedWindowItem {
  */
 export declare function mergeWindowWithStore(storeHist: HistoryEntry[], entries: DebounceEntry[]): MergedWindowItem[];
 export declare function markTurnAborted(sessionId: string): void;
+/** ★ 4.2：测试用 —— 当前登记的注入器数量（验证 dispose 后归零） */
+export declare function __injectorCountForTest(): number;
 export declare function injectSynthetic(scope: 'group' | 'c2c', peerId: string, text: string, opts?: {
     senderId?: string;
     senderName?: string;

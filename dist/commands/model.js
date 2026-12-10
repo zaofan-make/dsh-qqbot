@@ -1,4 +1,3 @@
-import { stripMentions } from '../shared/mention-clean.js';
 import { getScopePeer, sendMarkdownChunked } from '../shared/index.js';
 import { sendModelCard, pickEffort } from '../features/model-switcher.js';
 import { resolveCommandTarget } from '../features/botplay.js';
@@ -8,10 +7,16 @@ export function modelCommand({ manager, config }) {
         description: '查看或切换模型（用法: /bot-model [provider/model]）',
         handler: async (cmdCtx) => {
             const { scope, peerId } = getScopePeer(cmdCtx);
-            // ★ 4.4：**剥掉行首 @ 再解析** —— 群里 `/bot-model deepseek-flash @机器人` 时，
+            // ★ 4.4：**剥掉 @ 再解析** —— 群里 `/bot-model deepseek-flash @机器人` 时，
             //   raw 里带着 `<@openid>` / `@昵称`，不剥的话模型名后面粘着一串 mention，永远匹配不上。
-            //   （session.ts 的 /new 早就这么做了，model 这条一直漏着）
-            const args = stripMentions(String(cmdCtx.command?.raw ?? '')).trim();
+            // ★ 4.4（第二版修正）：**不能用 stripMentions** —— 它会折叠内部连续空格，
+            //   而模型别名可能本身带空格（`Example  Model`），折叠后就精确匹配不上了。
+            //   这里只剥 mention 标记，其余原样保留。
+            const rawArgs = String(cmdCtx.command?.raw ?? '');
+            const args = rawArgs
+                .replace(/<@!?[A-Za-z0-9_-]+>/g, ' ') // <@openid> / <@!openid>
+                .replace(/@\S+/g, ' ') // @昵称（到空白为止）
+                .trim();
             // ── 无参数：先发**模型选择卡片**（2026-10-30 主人要求：点按钮选，比甩一坨列表清楚）
             if (!args) {
                 const ns = String(config.settingsNs ?? '').trim() || 'im-qqbot';
