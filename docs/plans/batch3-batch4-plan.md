@@ -360,3 +360,31 @@
 - **4.6 拆出 1.13.52 单独做**：4.1–4.5 改动面已经够大；4.6 ① 动 `session-manager.ts` 的 pre-step
   遍历合并，单独小 PR + 完整 Write-Ahead 回归测试最稳。
   合并时只合并**裁剪之后**的 7 次只读遍历；`findByAgent` 缓存必须放在 `await next()` 之后。
+
+
+---
+
+## Batch 4 实施状态（2026-12-10，分支 `feat/batch4`）
+
+### 已落地
+
+| 计划项 | 状态 | 关键实现 |
+|---|---|---|
+| **4.1 流式复活** | ✅ | `routeStreamFrame` 在 **text-delta** 懒建 buffer（不在 attempt-start，防纯工具步白建 writer）；`streamableNow()` 四道守卫（silent/nothink、gateSilenced、webTurnSilent）；attempt-start **前置** + 重试按引用作废旧 buffer；`flush()` 原子取出 + 循环复查（不再吞新 chunk）+ writer 只 finish 一次；turn-end 清 `streamAttempt`；`streaming` **默认改 false** |
+| **4.2 监听器回收** | ✅ | bootstrap 4 个 `ctx/root` 监听器存 disposer 逆序清理；`expose:all` 重试循环加 `gatewayDisposed` 守卫 + 可取消等待；启动钩子跑完复查补清理；SessionManager 3 个根监听器用 `onHost()` 包装器 + `disposeAll` 逆序拆；`debounceLayer` 加可选 `onDispose`（不改返回值）；`getOrCreate` 加 `sessionEpoch` 晚到校验；`OutboundRouter` 回收 `toolCalls`（补 sessionKey）+ `adaptiveState`（TTL 10min / 上限 500） |
+| **4.3 表情包/API 加固** | ✅ | `dirty` 改写盘成功后清（store 2 处 + gate 1 处）；gate flush 先清 saveTimer；saveTimer unref；**新增 `flushAllStickerStores()`** 接 bootstrap+index dispose；`TokenCache` 10s 超时 + res.ok 检查 + json 兜底 + `invalidate(expected)`；`call()` 15s 超时 + 401/11244 自动重试一次；`auto-recall` 单槽缓存改 Map + `resolveProfileName`+`nsPathsOf`；`recall_keywords` 去硬编码 + **list 纯只读**；`autoTagImage` 下沉并发闸（2 路 + 队列 20） |
+| **4.4 Token/面板** | ✅ 部分 | `/bot-model` 补 `stripMentions`；`/bot-help` 改用 `PLUGIN_VERSION`；`entry.js` 错字；GalleryPage 刷新按钮包一层（事件对象被当 quiet）；去掉重复 `className`；`loadAccounts` 补 `props.ns` 依赖 |
+| **4.5 现成 Bug 收尾** | ✅ | `nodesS` 异常返回 `null`（防误解锁摘要）；`msg-history` groups.json 只读一次 + `c2c_` 切片；`Promise.race` 统一 `clearTimeout`（3 处 + waitTurnIdle）；`compactLedgerFile` 先关流再读 + 增量索引缓存；`qun/*` 全链路 ns 透传（含 qun-qr 不串号、前端 7 处）；known-chats/value-scores 缓存 + chat-history debug 门控 |
+
+### 刻意未做（建议单独 PR）
+
+- **4.4 ① 工具 schema 瘦身（30~40%）** —— 需要实测所有工具的 AI 调用成功率，且要严守手册 §1 铁律 9（保留全部防误判/静默成功红线说明）；一次改太多描述会静默降低工具调用准确率，**建议单独 PR + 逐工具回归**。
+- **4.4 ② GalleryPage 搜索防抖 + reqSeqRef + 分批展开** —— 分批展开会让「加载更多」按钮与框选逻辑（按 `gridRef.children` 下标索引 `items[i]`）耦合，必须把按钮放容器外 + 切 layer/搜索词时重置 `showLimit`，风险中等，单独 PR 更稳。
+- **4.6 ① pre-step 7 次 surface.nodes 遍历合并** —— 涉及 PR #130 的 Write-Ahead 时序，单独 PR + 完整回归。
+- **4.6 ② msg-index 双 Map O(1)** —— 1000 条内线性扫描够用。
+
+### 测试
+
+新增 `src/transport/outbound-stream-v2.test.ts`（7 例）：v2+ 只发 text-delta 能开流 / silent·群聊·webTurnSilent 三种情况不建 buffer / 重试换 attempt 不丢新正文 / flush 期间新 chunk 补发 / cancel 后不再喂 writer。
+
+全量 872 passed / 3 failed（3 条为仓库原有 pre-existing）。
