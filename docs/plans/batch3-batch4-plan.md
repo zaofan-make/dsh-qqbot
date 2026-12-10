@@ -222,3 +222,141 @@
 
 新增 27 个单测：`debounced-json`(6) / `hot-path-write`(8) / `msg-index-wal`(5) / `msg-content-hysteresis`(2) / `peer-serial-gate`(4) / `chat-ledger-name`(2)。
 全量 864 passed / 3 failed（3 条为仓库原有 pre-existing）。
+
+
+---
+
+## Batch 4 审查修正补充（2026-12-10，Gemini 逐行核对 batch4-core/rest 切片）
+
+> 施工前**必须先读这一节**。以下都是按当前 `main@137c4c5` 实测源码得出的结论，
+> 与上面 Batch 4 计划表有冲突时，**以本节为准**（计划表是 PR #133 之前的行号与假设）。
+
+### 一、8 个高危实现坑（动手前必须改方案）
+
+#### 坑 1 · 4.1 `routeStreamFrame` **绝不能**为非流式会话懒建 `OutboundBuffer`
+
+- `outbound.ts` L805–825：`onMessage` 一旦看到 `buffer && buffer.text.trim()` 就会直接走
+  `buffer.flush()` → `sendRichOutbound`，**彻底绕开 `OutboundRouter.send()`**
+  （里面还有 `webTurnSilent` / `gateSilenced` / `turnBlocks` / `adaptiveState` 等守卫）。
+- 正确做法：
+  1. 只有 `this.shouldStream(record)` **为真**（私聊 + 开流式 + 有 msgId），**且**非
+     `silent`/`nothink`、非 `gateSilenced`、非 `webSilentThisTurn` 时，才在收到
+     **`text-delta`** 时懒建 buffer（不要在 `attempt-start` 建，防纯工具步白建 writer）；
+  2. 群聊/非流式会话在 `routeStreamFrame` 里**只**追踪 `streamAttempt` 和
+     `streamSawText.add(agentId)`，**不建 buffer**，正文继续交给 `onMessage` 走 `this.send()`；
+  3. `attempt-start` 必须排在 `if (!buffer)` **之前**更新 `streamAttempt`；发现重试
+     （`cur !== undefined && cur !== delta.attemptId`）时，若旧 buffer 存在就 `cancel()`
+     并按**对象引用**从 `this.buffers` 删除，等新 attempt 的 `text-delta` 自然新建干净 buffer；
+  4. `onMessage` L824 兜底删 `this.buffers.delete(sessionId)` 前，若存在空 buffer 顺手
+     `buffer.cancel()`，防空 `StreamingWriter` 挂起；
+  5. `OutboundBuffer.flush()` 循环复查时注意：**`this.writer.finish()` 只能对同一个 writer 调一次**。
+     若 `await this.writer.finish()` 期间又来新 chunk，下一轮必须**跳过 writer 直接静态发送**，
+     不能再调一次 `finish()` 后因 `!shouldFallback` 把新 chunk 吞掉。
+
+#### 坑 2 · 4.2 监听器回收别漏 `SessionManager.ensureGroupRules` 的 3 个根监听器 + bootstrap 2 处异步泄漏
+
+- `bootstrap.ts` 挂在 `ctx`/`root` 上的是 **4 个**（`approval/request`、`user-questions/request`、
+  `session/event`、`agent/assistant-stream`）；另有 **3 个**（`agent/created`、
+  `agent/inbox/claimed`、`agent/pre-step`）挂在 `SessionManager.ensureGroupRules`（`session-manager.ts` L1737）
+  的 `rootOf(this.ctx)` 上 —— `disposeAll()` 目前**根本没拆它们**，热重建一次就永久叠一套指向旧
+  `SessionManager` 的僵尸监听器。
+- `bootstrap.ts` L960–966 的 `expose:all` 12×5s 启动重试循环在 `dispose()` 后**不会停**；
+  L985–1023 的 `runStartupHooks` 若在 dispose 之后跑完还会反向泄漏新钩子。
+  两者都要接入 `disposed` 守卫（重试循环加可取消 timer；启动钩子完成后若已 disposed 立刻补一次
+  `disposeStartupHooks`）。
+
+#### 坑 3 · 4.2 `settings-changed` 串行锁的三个细节
+
+- 不要在锁外算 `before = connSnapshot()`：改记录上次启动网关时的快照 `lastBootConnSnap`，
+  在串行队列**内部**现读 `ownSettings` 比对；
+- `await gatewayDispose()` 后、`await bootstrapGateway()` 后都要复查 `pluginDisposed`
+  （若在 bootstrap 途中卸载，立刻补调 `gatewayDispose()` 防僵尸 WS）。
+
+#### 坑 4 · 4.2 `debounceLayer` 改签名会破坏调用方
+
+- `debounce.ts` L798 直接返回中间件函数；改返回 `{ middleware, dispose }` 会影响所有调用方和单测。
+- 建议加**可选参数** `onDispose?: (fn: () => void) => void`（对齐 `bootstrapGateway` 的
+  `hooks.onDisposer` 风格）；清理回调里摘 `INJECTORS`、清全部 `windows` timer、置 `disposed = true`。
+
+#### 坑 5 · 4.2 `OutboundRouter` 的 `toolCalls` / `adaptiveState` 回收方式
+
+- `outbound.ts` L232 的 `toolCalls` 是按 **`event.callId`** 索引的，不是 sessionKey。
+  要回收必须先在 `ToolCallRecord` 里补存 `sessionKey`（和 `at`），才能在 `onTurnEnd` 按
+  `record.sessionKey` 精确清理未闭合的 callId。
+- `adaptiveState` 的被动回复 5 条配额**跨回合共享同一 msgId**，**不能**在 `onTurnEnd` 删除；
+  改用 TTL（>10 分钟清理）+ 上限 500 封顶。
+
+#### 坑 6 · 4.2 `getOrCreate` 的 `inflightCreates` 两个必踩竞态
+
+1. 并发命中同一 inflight Promise 时，后来的调用方带着更新的 `replyTarget`（新 msgId），
+   `await` 返回后必须刷新 `record.replyTarget` / `record.lastActivity`，否则丢最新被动回复锚点；
+2. `forceNew: true` 与普通 `getOrCreate` 并发时：旧调用在 `await resume/create` 之后、
+   写 `this.sessions.set(key, record)` **之前**必须核对 `sessionEpoch`；若已被 forceNew 换代，
+   立刻 `cancel + dispose` 自己建出的句柄，避免旧档覆盖新档。
+
+#### 坑 7 · 4.3 `StickerStore` / `StickerGate` 的 `dirty` 时序 + `GroupAdminClient` 401 竞态
+
+- `sticker-store.ts` L325/342 与 `sticker-gate.ts` L187 都是**先置 `this.dirty = false` 再
+  `writeFileSync`** —— 写盘失败会把脏标记永久吃掉（且 `StickerGate.flush()` 没清 `saveTimer`）。
+  改原子写时必须**写盘成功后再置 dirty = false**，并把 `flushAllStickerStores()` 接到
+  `bootstrap.ts dispose()`、`index.ts ctx.on('dispose')`、单例 `process.once('exit')`。
+- `healExtensionMismatches()` 仅在**全量扫描 `errorCount === 0`** 时才落 `.ext-healed` 标记
+  （否则半途读盘失败会让剩余坏名图永久跳过自愈）。
+- `group-admin.ts` L150 `TokenCache.get` 也要补 `AbortSignal.timeout(10_000)` 与
+  `res.json().catch(() => ({}))`（防 502 HTML 炸出 SyntaxError）；
+  401 重试调 `tokens.invalidate` 时必须**比对 `expectedToken`**，防并发两个 401 里后到的
+  把刚换好的新 token 清掉。
+- `autoTagImage` 的并发信号量（1–2 路）+ 有界等待队列（上限 20，满了返回 `null` 留作
+  `needsDescribe`）**下沉到 `sticker-tagger.ts` 内部** —— 一次管住 `sticker-capture.ts` 与
+  `channel-tools.ts` 两处调用。
+
+#### 坑 8 · 4.5 `compactLedgerFile` 顺序反了 + `memberNameCache` 异步指纹失配
+
+- `chat-ledger.ts` L34 先 `readFileSync(file)`、L54 才 `closeFile(file)`，而
+  `async-append.ts` L120 的 `s.end()` 是**异步**的 ⇒ 压缩既会**截掉刚写入流里还没刷盘的尾行**，
+  又会在 Windows 上撞 `EBUSY`。
+- 改法：`async-append.ts` 补 `closeFileAsync(file)`（`end()` 后等 `'close'` 事件）；
+  `compactLedgerFile` 改为 先 `await closeFileAsync(file)`（按 file 防重入锁）→ 再
+  `readFileSync` → 写唯一 `.tmp` → `rename`（若等待期间该 file 又被 `appendLine` 重开了流，
+  放弃本轮替换、不丢数据）。
+- `appendGroupMember` 增量更新 `memberNameCache` 时：底层是异步 WriteStream，文件
+  `mtimeMs:size` 要几毫秒后才变 —— 若 `lookupGroupMemberName` 仍严格比对 `statSync`，
+  下次查询会因指纹变了立刻推翻整表重读。改为 `dirty` / 短 TTL + `removeGroupMember` 主动删键 +
+  每文件 index LRU 上限（5000 条）。
+
+### 二、5 处「计划与现状偏差」（省工 / 防改错）
+
+| 计划描述 | 当前 main 现状 | 实际要做的 |
+|---|---|---|
+| 4.3 `resolveOwnerDisplayName` 要加 openid:gid 单飞 | `inbound.ts` L1956–2007 **已有** `ownerNameInflight`，按 `oid` 单飞（`getUserInfo` 只依赖 oid，**按 oid 分桶更优**：5 群同醒只打 1 次 API） | 只补：回落 `manager?.mediaApi` + 失败改 **60s 短负缓存**（现为永久缓存 `{name:''}`）+ 清理 L1990 的 3s timer |
+| 4.4 `/new` 要补 `forkWithTimeout(20s)` | `session.ts` L118/L145 **已包**；`session-manager.ts` L648–680 已有 `forkStartSessionId` 晚到丢弃保护 | 只补：`forkWithTimeout`（L61–66）在 `finally` 里 `clearTimeout` + `unref` + 吞掉超时后晚到 rejection |
+| 4.3 `debounce.ts` L873 补 `lastInboundAt` | `outbound.ts` L942 用 `lastInboundAt > turnStartAt` 判断是否解除 `webTurnSilent` | **先决定语义**：入窗即更新 = QQ 群有人说话就允许回应；只更新 `replyTarget.msgId` = 真正派发后才解除。选一个再动手 |
+| 4.2 `context-memo.ts` 改参数透传 | `session-manager.ts` L1980 有 `setMemoMaxItems(...)` | `appendMemo` 加可选 `maxItems?: number`（保留默认兜底），同步停用 `setMemoMaxItems`，并检查 `channel-tools.ts` 所有调用点把 `contextlessMemoMaxOf(sk) ?? config.contextMemoMaxItems ?? 20` 传进去 |
+| 4.5 `client` 的 `qun/*` 前端调用点 | 刚 grep `qun-qr` 只命中 L6114 | 施工时本地全量 `grep -n "qun" client/qqbot-settings.js`，把 `qun/status|login|poll|members|kick|logout` 的拼参全部带上 `ns` |
+
+### 三、行号漂移校准（施工前按当前 `main` 实测对齐）
+
+| 任务 | 计划旧行号 | 当前 main 实测 |
+|---|---|---|
+| 4.2 `settings-host.js` `.bak-*` / `saveInstances` 双写 / `bindSessions` | 471, 1798-1799, 2496-2540 | **~523** / **~1773-1774** / **~2600+**（按函数名定位） |
+| 4.3 `channel-tools.ts` `lookupId` / `list_stickers` | 774, 819-822 | L750–860 现为摘要槽位函数，表情包工具已整体后移（**按函数名定位**） |
+| 4.3 `debounce.ts` 引用串挂 / `lastInboundAt` | 683-685, 845-852 | **L705–707** / **L867–874** |
+| 4.3 `inbound.ts` `QUOTE_ATT_LINE_RE` | 1793, 1886-1928 | **L1769**（发送者前缀）& **L1872**（正则缺可选 `[发送者]` 前缀） |
+| 4.3 `index.ts` `DSH_PROFILE` 错名 | 222 | **L232**（误写成 `DSH_PROFILE_NAME`，L172 才是 `DSH_PROFILE`） |
+| 4.4 `outbound.ts` friendly 原始错误 warn | 961-970 | **L973–982**（L974 未按 `record.scope` 取 `effectiveErrorMode`） |
+| 4.5 `Promise.race` 定时器 | 1145, 1222, 1988 | **L1145、L1222、L1988–1991**（`settings-host.js waitTurnIdle` 在 **~5665**） |
+
+### 四、4.4 `GalleryPage` 分批展开的额外红线
+
+- `client/qqbot-settings.js` L1694–1698 框选逻辑是直接拿 `gridRef.current.children` 的 DOM 下标
+  索引 `items[i]` ⇒ 分批展开（`items.slice(0, showLimit)`）时，**「加载更多」按钮必须放在
+  `gridRef` 容器外面**，否则最后一项下标越界/错位；切 `layer`/`untagged`/搜索词时要重置 `showLimit`。
+- 顺手修的现成 Bug：① L1750 `onClick: load` 把 React 事件对象当 `quiet` 传入
+  （点刷新吞报错且不清勾选）→ 改 `() => load(false)`；② L1748 & L1758 重复写两次 `className`；
+  ③ `GroupAdminPanel` L1394 `useEffect(loadAccounts, [])` 缺 `[props.ns]` 依赖（切账号不刷新群列表）。
+
+### 五、排期建议
+
+- **4.6 拆出 1.13.52 单独做**：4.1–4.5 改动面已经够大；4.6 ① 动 `session-manager.ts` 的 pre-step
+  遍历合并，单独小 PR + 完整 Write-Ahead 回归测试最稳。
+  合并时只合并**裁剪之后**的 7 次只读遍历；`findByAgent` 缓存必须放在 `await next()` 之后。
