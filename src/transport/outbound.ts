@@ -214,19 +214,40 @@ class OutboundRouter {
       feedReasoning(agentId, delta.text, reasonTarget);
       return;
     }
-    const buffer = this.buffers.get(agentId);
-    if (!buffer) return; // 不是 QQ 会话 / 本回合还没建缓冲
-    const cur = this.streamAttempt.get(agentId);
+    // ★★ 4.1：`attempt-start` **必须先于** buffer 判断处理 ——
+    //   重试会换 attemptId，旧 attempt 已经流出去的内容必须作废（否则用户看到"两条正文"）。
+    //   原来这段在 `if (!buffer) return` 之后，新会话（buffer 还没建）根本走不到。
     if (delta.kind === 'attempt-start') {
+      const cur = this.streamAttempt.get(agentId);
       if (cur === delta.attemptId) return;
       this.streamAttempt.set(agentId, delta.attemptId);
-      const maybeAbort = (buffer as unknown as { abort?: () => void }).abort;
-      if (typeof maybeAbort === 'function') maybeAbort.call(buffer);
+      const old = this.buffers.get(agentId);
+      if (old !== undefined) {
+        try { old.cancel(); } catch { /* 已结束 */ }
+        // 按**对象引用**比对再删：防旧 attempt 晚到回调误清掉新 attempt 的 buffer
+        if (this.buffers.get(agentId) === old) this.buffers.delete(agentId);
+      }
       return;
     }
+
+    const cur = this.streamAttempt.get(agentId);
     if (cur !== undefined && cur !== delta.attemptId) return; // 旧 attempt 的尾帧丢弃
     this.streamSawText.add(agentId);
-    if (delta.text) buffer.append(delta.text);
+    if (!delta.text) return;
+
+    // ★★ 4.1 核心：v2+ 宿主只发 `agent/assistant-stream`（不再有 `assistant/chunk`），
+    //   而 buffer 原来只在 `onChunk()`（旧事件）里建 ⇒ 流式永远建不起来。
+    //   这里在收到 **text-delta** 时懒建（不在 attempt-start 建：纯工具步不该白建 writer）。
+    let buffer = this.buffers.get(agentId);
+    if (buffer === undefined) {
+      // ⚠️ 只有"此刻确实该流式"的会话才建 —— 见 `streamableNow` 注释：
+      //   建了 buffer 就等于绕开 send() 的全部闸门。
+      let record: SessionRecord | undefined;
+      try { record = this.manager.findBySessionId(agentId); } catch { /* 查不到就不流式 */ }
+      if (record === undefined || !this.streamableNow(record)) return;
+      buffer = this.createBuffer(agentId, record);
+    }
+    buffer.append(delta.text);
   }
 
   private readonly toolCalls = new Map<string, ToolCallRecord>();
@@ -769,29 +790,33 @@ const by = Array.from(new Set([...(byArr.length > 0 ? byArr : []), "turn-once"])
   /** 流式文本增量：累积到会话 buffer */
   private onChunk(sessionId: string, record: SessionRecord, event: ChunkEvent): void {
     let buffer = this.buffers.get(sessionId);
-    if (buffer === undefined) {
-      buffer = new OutboundBuffer(
-        record,
-        this.bot,
-        this.config.textChunkLimit,
-        this.logger,
-        this.shouldStream(record),
-        this.config.cwd,
-        () => this.resolveTarget(record),
-        this.chunkTargetFn(record),
-        undefined,
-        this.refLookupFor(record),
-        // ★ 2026-11-19 issue #72：缓冲路径直发 sendRichOutbound，绕过了 send() 那道清洗，必须自己洗
-        (t) => this.processOutboundText(t),
-        // ★ CodeRabbit #87：回退路径也要带出站扩展能力（appendWake/appendSilent/apiCall），
-        //   否则流式降级后扩展 annihilate() 掉正文依然没法通知模型
-        // ★ 2026-11-29：这里构造缓冲时还不知道具体事件类型，统一按 assistant/message 标
-        //   （这条路只服务正文；工具结果/回合报错走的是 send()，那边有自己的 source）
-        this.outboundHookFor(record, 'assistant/message'),
-      );
-      this.buffers.set(sessionId, buffer);
-    }
+    if (buffer === undefined) buffer = this.createBuffer(sessionId, record);
     buffer.append(event.text);
+  }
+
+  /** 造一个会话级出站缓冲（`onChunk` 与 `routeStreamFrame` 共用） */
+  private createBuffer(sessionId: string, record: SessionRecord): OutboundBuffer {
+    const buffer = new OutboundBuffer(
+      record,
+      this.bot,
+      this.config.textChunkLimit,
+      this.logger,
+      this.shouldStream(record),
+      this.config.cwd,
+      () => this.resolveTarget(record),
+      this.chunkTargetFn(record),
+      undefined,
+      this.refLookupFor(record),
+      // ★ 2026-11-19 issue #72：缓冲路径直发 sendRichOutbound，绕过了 send() 那道清洗，必须自己洗
+      (t) => this.processOutboundText(t),
+      // ★ CodeRabbit #87：回退路径也要带出站扩展能力（appendWake/appendSilent/apiCall），
+      //   否则流式降级后扩展 annihilate() 掉正文依然没法通知模型
+      // ★ 2026-11-29：这里构造缓冲时还不知道具体事件类型，统一按 assistant/message 标
+      //   （这条路只服务正文；工具结果/回合报错走的是 send()，那边有自己的 source）
+      this.outboundHookFor(record, 'assistant/message'),
+    );
+    this.buffers.set(sessionId, buffer);
+    return buffer;
   }
 
   /** 是否启用流式：配置开启 + c2c + 有 msgId（群聊不支持流式） */
@@ -799,6 +824,35 @@ const by = Array.from(new Set([...(byArr.length > 0 ? byArr : []), "turn-once"])
     return this.config.streaming
       && record.replyTarget.scope === 'c2c'
       && !!record.replyTarget.msgId;
+  }
+
+  /**
+   * **此刻**能不能走流式（★ 4.1 核心守卫，比 {@link shouldStream} 严）。
+   *
+   * 为什么必须多这一层：流式缓冲一旦建立，`onMessage` 看到 `buffer.text.trim()`
+   * 就直接 `buffer.flush()` → `sendRichOutbound`，**彻底绕开 `send()`**，
+   * 而 `send()` 里的这几道闸全在它后面：
+   *   · `silent` / `nothink` —— 完全不出站
+   *   · `gateSilenced`    —— 回复闸门已静默本回合
+   *   · `webTurnSilent`   —— web 回合且本回合 QQ 没活动（正文不该出站）
+   * 所以这些状态下**绝不能**给会话建 buffer，正文老老实实交给 `onMessage` 走 `send()`。
+   */
+  private streamableNow(record: SessionRecord): boolean {
+    if (!this.shouldStream(record)) return false;
+    // ① 完全不出站：silent（只思考不发）/ nothink（根本不唤醒）
+    const mode = this.config.outboundMode || 'adaptive';
+    if (mode === 'silent' || mode === 'nothink') return false;
+    // ② 回复闸门已在本回合静默（`onToolResult` 里 add，`onTurnEnd` 才 delete）
+    if (this.gateSilenced.has(record.sessionKey)) return false;
+    // ③ web 回合静默：QQ 本回合没有任何活动
+    if (this.config.webTurnSilent === true) {
+      const qqActiveThisTurn = record.turnOrigin === 'qq'
+        || record.interjectLifted === true
+        || (typeof record.turnStartAt === 'number'
+            && (record.lastInboundAt ?? 0) > record.turnStartAt);
+      if (!qqActiveThisTurn) return false;
+    }
+    return true;
   }
 
   /** 完整 assistant 消息：有流式 buffer 则 flush，否则直接发送文本块 */
@@ -810,6 +864,12 @@ const by = Array.from(new Set([...(byArr.length > 0 ? byArr : []), "turn-once"])
       void this.trackSend(record, buffer.flush());
       this.buffers.delete(sessionId);
       return;
+    }
+    // ★ 4.1：buffer 存在但正文是空/全空白（增量被清、或只在 reasoning 里）→
+    //   收掉它，别留一个挂着的 `StreamingWriter`（它可能已占着一个"正在输入"的流）。
+    if (buffer !== undefined) {
+      try { buffer.cancel(); } catch { /* 已结束 */ }
+      this.buffers.delete(sessionId);
     }
 
     const textParts: string[] = [];
@@ -929,6 +989,9 @@ const by = Array.from(new Set([...(byArr.length > 0 ? byArr : []), "turn-once"])
     try {
       endReasoningTurn(sessionId, this.streamSawText.has(sessionId));
       this.streamSawText.delete(sessionId);
+      // ★ 4.1：attempt 记录也必须回合结束清掉 —— 不清的话下个回合如果沿用同一个
+      //   attemptId（或宿主没发 attempt-start），`cur !== delta.attemptId` 会把所有增量当"旧帧"丢掉。
+      this.streamAttempt.delete(sessionId);
     } catch { /* 扩展抛错不影响出站 */ }
     // 闸门静默标记只在**本回合内**有效，清在最后（下面还要用它判断"这个回合本就不该出声"）
     const silenced = this.gateSilenced.has(_record.sessionKey);
