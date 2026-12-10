@@ -703,10 +703,22 @@ export class OutboundBuffer {
                         const splitAll = splitMediaMarkers(this.mediaBuf);
                         for (const mk of splitAll.markers)
                             this.mediaSegments.push(mk);
-                        let restText = splitAll.rest;
+                        // ★★ 4.1（第十四版修正）：**"最后一个完整标记之前"的部分直接吐掉** ——
+                        //   `rest` 会把标记左、右两侧的非标记文本**粘成一段**，于是倒扫可能跨过已抽走的标记
+                        //   拼出原文里根本不存在的候选（如 `[MEDIA:image` + 完整图 + `|x/b.png]` 会拼出 b.png）。
+                        //   这段左右之间有完整标记截断，绝不可能再和后续 delta 拼接，可以直接出。
+                        if (splitAll.restBeforeLast) {
+                            this.writer?.append(splitAll.restBeforeLast);
+                            this.writerFed = true;
+                        }
+                        // 倒扫**只在最后一个完整标记之后**的文本里做
+                        let restText = splitAll.restAfterLast;
                         let lastPref = -1;
                         let lastIsAngle = false;
-                        for (let k = restText.length - MEDIA_PREFIX_LEN; k > 0; k -= 1) {
+                        // ★ 下界：抽走过标记时允许 k = 0（`[...|a.png][MEDIA:image|b` 这种紧挨着的也能接上，
+                        //   而且 `restAfterLast` 严格短于原 `mediaBuf`，必然收敛）；没抽走过时跳过 k = 0 防死循环。
+                        const minK = splitAll.markers.length > 0 ? 0 : 1;
+                        for (let k = restText.length - MEDIA_PREFIX_LEN; k >= minK; k -= 1) {
                             const seg = restText.slice(k, k + MEDIA_PREFIX_LEN).toLowerCase();
                             if (seg === '[media:') {
                                 lastPref = k;
@@ -872,7 +884,9 @@ export class OutboundBuffer {
                     for (const mk of splitF.markers)
                         this.mediaSegments.push(mk);
                     const tailF = splitF.rest;
-                    if (tailF) {
+                    // ★ 4.1（第十四版修正）：只有**非空白**残段才喂 writer ——
+                    //   避免 `"   [MEDIA:image|a.png]"` 这种仅剩空白的残段误开一条空文本流。
+                    if (tailF && tailF.trim()) {
                         if (this.writer && !this.writerFinished) {
                             this.writer.append(tailF);
                             this.writerFed = true;
@@ -880,7 +894,9 @@ export class OutboundBuffer {
                     }
                     this.mediaBuf = '';
                     this.inMedia = false;
+                    // ★ 4.1（第十四版修正）：把闭合符也一起复位，别把上一轮的状态留给下一次
                     this.mediaDepth = 0;
+                    this.mediaClose = ']';
                 }
                 let streamed = false;
                 // ★ 4.1（第三版修正）：**没喂过任何正文就别 finish** —— 纯媒体消息（只有 `[MEDIA:...]`）

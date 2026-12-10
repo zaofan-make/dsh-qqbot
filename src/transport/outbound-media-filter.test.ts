@@ -399,4 +399,42 @@ describe('4.1 媒体指令不进纯文本流', () => {
     const streamed = fed.join('');
     expect(streamed).not.toContain('[MEDIA:image|');
   });
+
+  it('⑱ 不能跨过已抽走的标记拼出原文里不存在的图片（反例 A）', async () => {
+    const fed: string[] = [];
+    const bot = createBot(fed);
+    const buf = makeBuffer(bot);
+
+    // 抽走 a.png 后，rest 末尾正好粘成 `[MEDIA:image`，
+    // 若被留成候选，会拼上 delta2 发出一条原文里根本不存在的 b.png。
+    buf.append('[MEDIA:outer\n[MEDIA:image[MEDIA:image|https://example.com/a.png]');
+    buf.append('|https://example.com/b.png]');
+    await buf.flush();
+    await waitFor(() => fed.length > 0 || (bot.sendMedia as unknown as { mock: { calls: unknown[] } }).mock.calls.length > 0);
+
+    const mm = bot.sendMedia as unknown as { mock: { calls: unknown[][] } };
+    const all = JSON.stringify(mm.mock.calls);
+    // ★ 核心断言：a.png 发出，b.png 绝不能出现（它是拼出来的假图）
+    expect(all).toContain('a.png');
+    expect(all).not.toContain('b.png');
+  });
+
+  it('⑲ 完整标记后面的正文不能被前面的假候选锁住（反例 B）', async () => {
+    const fed: string[] = [];
+    const bot = createBot(fed);
+    const buf = makeBuffer(bot);
+
+    // 同一行无换行；抽走 a.png 后，若倒扫命中前面的 `[MEDIA:示例`，
+    // 会把后面的正常正文一起锁回 mediaBuf 直到 flush。
+    buf.append('[MEDIA:outer\n说明 [MEDIA:示例 [MEDIA:image|https://example.com/a.png] 后面还有很多正文');
+    await buf.flush();
+    await waitFor(() => fed.length > 0 || (bot.sendMedia as unknown as { mock: { calls: unknown[] } }).mock.calls.length > 0);
+
+    const streamed = fed.join('');
+    const mm = bot.sendMedia as unknown as { mock: { calls: unknown[][] } };
+    // ★ 核心断言：图片发出 + 正文完整流出
+    expect(mm.mock.calls.length).toBe(1);
+    expect(streamed).toContain('后面还有很多正文');
+    expect(streamed).not.toContain('[MEDIA:image|');
+  });
 });

@@ -29,24 +29,19 @@ export declare function decodeMediaMarkerSource(raw: string): string;
  *
  * 语义与静态路径（`sendRichOutbound` → `MEDIA_RE`）**完全一致**，零正则漂移。
  */
-/**
- * ★★ 4.1（第十二版修正）：所有**完整**媒体标记的匹配区间（半开 `[start, end)`）。
- *
- * 用途：`OutboundBuffer` 在放弃外层假候选时要从后往前找"内层未闭合候选的起点"，
- *   但路径里可能**本身就含** `<MEDIA:`（`rich-media` 的 `MEDIA_RE` 允许来源包含它，
- *   例如 `[MEDIA:image|/tmp/<MEDIA:a.png]`）。若不排除这些落在完整标记**内部**的起点，
- *   会把一张合法图片从中间截断、导致 `sendMedia` 不执行。
- *
- * 位置映射说明：`normalizeMediaMarkers` 只把 `<` / `>` 换成 `[` / `]`（等长），
- *   所以区间下标可以直接用于原串。
- */
-export declare function mediaMarkerRanges(text: string): Array<{
-    start: number;
-    end: number;
-}>;
 export declare function splitMediaMarkers(text: string): {
     markers: string[];
     rest: string;
+    /**
+     * ★★ 4.1（第十四版修正）：**最后一个完整标记之前**的非标记文本（无标记时 ''）。
+     *
+     * 为什么需要：`rest` 把所有非标记片段**粘成一段**，于是"标记左边"和"标记右边"会相邻，
+     *   倒扫时可能跨过已抽走的标记拼出原文里根本不存在的候选（兔子那种跨洞拼接）。
+     *   调用方应当把 `restBeforeLast` 直接吐掉 —— 它后面有完整标记截断，不可能再和后续 delta 拼接。
+     */
+    restBeforeLast: string;
+    /** **最后一个完整标记之后**的非标记文本（无标记时 === `rest`）—— 只有这段才可能续接下一 delta */
+    restAfterLast: string;
 };
 export declare function isExactMediaMarker(text: string): boolean;
 export declare function normalizeMediaMarkers(text: string): string;
