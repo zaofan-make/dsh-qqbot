@@ -1391,7 +1391,9 @@ window.__ModuleLoader__.load({
           }).catch(function (e) { setMsg('禁言状态加载异常: ' + e.message) })
         }
       }
-      useEffect(function () { loadAccounts() }, [])
+      // ★ 4.4：补 `[props.ns]` 依赖 —— 原来空数组只跑一次，切账号时群列表不刷新
+      //   （之前靠外层 `key: 'ga-' + ns` 强制重建兜住，但那是运气，不是设计）
+      useEffect(function () { loadAccounts() }, [props.ns])
       useEffect(function () { refresh(); loadMembers() }, [gid, tab])
 
       function doApprove(mid, op) {
@@ -1745,9 +1747,11 @@ window.__ModuleLoader__.load({
             return h('button', { className: 'qqs-btn', key: p[0], style: { padding: '3px 10px', fontWeight: layer === p[0] ? 700 : 400 }, onClick: function () { setLayer(p[0]) } }, p[1])
           }),
           h('input', { className: 'qqs-inp', placeholder: '搜标签/描述…', value: q, style: { flex: 1, minWidth: 140 }, onChange: function (e) { setQ(e.target.value) } }),
-          h('label', { style: { fontSize: 13, whiteSpace: 'nowrap' } }, h('input', { className: 'qqs-inp', type: 'checkbox', className: 'qqs-cb', checked: untagged, onChange: function (e) { setUntagged(e.target.checked) } }), ' 只看没打标的'),
+          h('label', { style: { fontSize: 13, whiteSpace: 'nowrap' } }, h('input', { className: 'qqs-cb', type: 'checkbox', checked: untagged, onChange: function (e) { setUntagged(e.target.checked) } }), ' 只看没打标的'),
           h('button', { className: 'qqs-btn', onClick: function () { setImp(true) } }, '导入'),
-          h('button', { className: 'qqs-btn', onClick: load }, '刷新')),
+          // ★ 4.4：必须包一层 —— 原来 onClick: load 会把 React 点击事件对象当 quiet 传进去，
+          //   而 quiet 为真时失败分支不报错、也不清勾选，用户点刷新会觉得什么都没发生。
+          h('button', { className: 'qqs-btn', onClick: function () { load(false) } }, '刷新')),
         h('p', { style: { fontSize: 12, color: 'var(--qqs-text2,#888)' } }, '共 ' + items.length + ' 张。点图看大图并编辑标签/描述;勾选后底部批量操作。'),
         items.length === 0 ? h('p', { style: { color: 'var(--qqs-text2,#888)', padding: 20, textAlign: 'center' } }, '这里还没有图' + (untagged ? '(没有未打标的图了 🎉)' : '，点右上角「导入」或等群里发图自动收藏')) : null,
         h('div', { ref: gridRef, onMouseDown: onGridDown, style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill,minmax(104px,1fr))', gap: 14, padding: 14, userSelect: 'none', cursor: 'crosshair', minHeight: 120 } },
@@ -1755,7 +1759,7 @@ window.__ModuleLoader__.load({
             var on = sel.includes(it.id)
             return h('div', { key: it.id, 'data-sel-card': true, className: 'qqs-card', style: { position: 'relative', border: '1px solid ' + (on ? '#2f9e44' : '#8883'), borderRadius: 8, overflow: 'hidden', cursor: 'pointer' }, onClick: function () { if (suppressRef.current) return; setBox(it) } },
               h('img', { src: API_IMG + encodeURIComponent(it.id) + (DD ? '&dataDir=' + encodeURIComponent(DD) : ''), style: { width: '100%', height: 104, objectFit: 'cover', display: 'block' } }),
-              h('input', { className: 'qqs-inp', type: 'checkbox', className: 'qqs-cb', checked: on, style: { position: 'absolute', left: 4, top: 4 }, onClick: function (e) { e.stopPropagation(); toggle(it.id) } }),
+              h('input', { className: 'qqs-cb', type: 'checkbox', checked: on, style: { position: 'absolute', left: 4, top: 4 }, onClick: function (e) { e.stopPropagation(); toggle(it.id) } }),
               it.tags && it.tags.length ? h('span', { style: { position: 'absolute', left: 4, bottom: 2, fontSize: 10, color: '#fff', background: '#0009', borderRadius: 4, padding: '0 4px', maxWidth: '80%', overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis' } }, it.tags[0]) : null,
               it.layer === 'library' ? h('span', { style: { position: 'absolute', right: 4, bottom: 2, fontSize: 10, color: '#ffd43b' } }, '★') : null,
               it.layer === 'trash' ? h('span', { style: { position: 'absolute', right: 4, bottom: 2, fontSize: 10, color: '#ffa94d' } }, '回收站') : null)
