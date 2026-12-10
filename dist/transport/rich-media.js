@@ -75,6 +75,58 @@ export function decodeMediaMarkerSource(raw) {
  */
 const ANGLE_MEDIA_RE = /<\s*MEDIA\s*:\s*(image|video|voice|file)\s*\|\s*([^<>]*?)\s*>/gi;
 /** 把带路径的尖括号媒体标记规范化成方括号形式；其余文本原样返回。 */
+/**
+ * ★★ 4.1（第四版修正）：整串是否**恰好是一个可解析的媒体标记**。
+ *
+ * 用途：`OutboundBuffer` 的流式媒体过滤状态机在"括号闭合"之后用它**二次校验** ——
+ * 只有真能解析成媒体的才收进 `mediaSegments`（走 `sendMedia`），
+ * 否则（比如 `<MEDIA:类型|路径>` 这种没有真实路径的格式说明）当普通文本流出去。
+ *
+ * 这样与静态路径（`sendRichOutbound` → `MEDIA_RE`）**100% 同口径**，不会有正则漂移。
+ */
+/**
+ * ★★ 4.1（第九版修正）：**一次扫完**，把文本里的合法媒体标记提取出来。
+ *
+ * 为什么需要：`OutboundBuffer` 的流式媒体过滤在"假候选闭合但校验失败"时，
+ *   原来只吐掉 7 个字符再重扫 ⇒ 面对 `'<MEDIA:'.repeat(n) + 'x>'` 这种输入是 O(n²)
+ *   同步扫描（兔子实测 28KB 要 5600 万次字符扫描）。
+ *   改成"整段用同一个 `MEDIA_RE` 扫一遍、能解析的收走、其余当文本" ⇒ 严格 O(N)。
+ *
+ * 语义与静态路径（`sendRichOutbound` → `MEDIA_RE`）**完全一致**，零正则漂移。
+ */
+export function splitMediaMarkers(text) {
+    const t = normalizeMediaMarkers(text);
+    const markers = [];
+    const segments = [];
+    let last = 0;
+    // ★ 4.1（第十五版修正）：**保留原 flags** ——
+    //   硬编码 'g' 会在 MEDIA_RE 将来加上 `i` 时悄悄丢掉大小写不敏感，
+    //   导致小写 `[media:image|…]` 被漏掉。
+    const re = new RegExp(MEDIA_RE.source, MEDIA_RE.flags.includes('g') ? MEDIA_RE.flags : MEDIA_RE.flags + 'g');
+    let m;
+    while ((m = re.exec(t)) !== null) {
+        segments.push(t.slice(last, m.index));
+        markers.push(m[0]);
+        last = m.index + m[0].length;
+    }
+    const tailSeg = t.slice(last);
+    const rest = segments.join('') + tailSeg;
+    const n = markers.length;
+    return {
+        markers,
+        rest,
+        // ★ segments[i] 是"第 i 个标记**之前**"的文本 ⇒ 最后一个标记之前 = 全部 segments 拼接；
+        //   之后 = tailSeg。（第十五版修正：之前写成 slice(0,-1)，n=1 时会漏掉唯一那段）
+        restBeforeLast: n > 0 ? segments.join('') : '',
+        restAfterLast: n > 0 ? tailSeg : rest,
+    };
+}
+export function isExactMediaMarker(text) {
+    const t = normalizeMediaMarkers(text);
+    MEDIA_RE.lastIndex = 0;
+    const m = MEDIA_RE.exec(t);
+    return !!m && m.index === 0 && m[0].length === t.length;
+}
 export function normalizeMediaMarkers(text) {
     if (typeof text !== 'string' || text.indexOf('<') === -1)
         return text;

@@ -171,10 +171,55 @@ export declare class OutboundBuffer {
      *   依然没法通知模型，跟 send() 路径行为不一致。
      */
     private readonly extCaps?;
+    /**
+     * ★ 4.1（第三版修正）：内容违规通知回调。
+     *
+     * 为什么必须有：v2 入口开流失败后会走到 `flush()` 的**静态降级**分支，
+     * 而 `sendRichOutbound()` 会吞掉发送异常并调可选的 `onSendError`。
+     * 原来这里传 `undefined` ⇒ agent 收不到通知，也没有既有的改写重发机会。
+     * 同一条 v2 消息在改动前走 `OutboundRouter.send()` 时是传 `onSendErrorFor(record)` 的。
+     *
+     * 放参数末尾 = 不破坏现有单测的调用顺序。
+     */
+    private readonly onSendError?;
     private buffer;
+    /** 可能是 `[MEDIA:` 前缀的尾巴（还没确认是不是媒体标记） */
+    private pendingTail;
+    /** 正在收集 `[MEDIA:...]` */
+    private inMedia;
+    /** `inMedia` 期间累积的内容 */
+    private mediaBuf;
+    /** ★ 4.1（第四版修正）：媒体标记的闭合符（`]` 或 `>`） */
+    private mediaClose;
+    /** 方括号配对深度（`C:\pics\[旅行]\a.png` 不提前截断） */
+    private mediaDepth;
+    /** 已收集的完整媒体段（流式成功后单独补发） */
+    private readonly mediaSegments;
+    /** 是否真的向 writer 喂过**非空**内容（纯媒体消息要跳过 finish，走静态路径） */
+    private writerFed;
+    /**
+     * ★★ 4.1（第十六版修正）：**流式路径的 [RECALL] 状态** ——
+     *   撤回指令原来只在 `sendRichOutbound`（静态）里处理，流式成功后不再走静态
+     *   ⇒ `[RECALL]` 会原样显示在聊天里、而且不会撤回。
+     *   这里在喂 writer 前把它剥掉并收集序号，`flush()` 里（确认流式成功）统一执行一次。
+     */
+    private recallPending;
+    private pendingRecalls;
     /** 缓冲过大只告警一次（见 append 的注释） */
     private warnedBig;
     private flushing;
+    /**
+     * ★ 4.1：`StreamingWriter.finish()` **只能调一次**。
+     *   finish 之后再来的 chunk 走不了流式（流已终结），必须改走静态发送 ——
+     *   原来每次都调 `finish()`，第二次会拿到 `!shouldFallback` 然后**把新 chunk 吞掉**。
+     */
+    private writerFinished;
+    /**
+     * ★★ 4.1（第二版修正）：已被 `cancel()` 中止。
+     *   `flush()` 在 `await this.writer.finish()` 期间可能被 cancel —— 那时 writer 降级标志变真，
+     *   会继续走到下面的 `sendRichOutbound(pending)` 把**已取消的正文**发出去。
+     */
+    private cancelled;
     private readonly writer;
     constructor(record: SessionRecord, bot: QQBotSender, limit: number, logger: Logger, streamingEnabled: boolean, cwd?: string | undefined, resolveTarget?: (() => ReplyTarget) | undefined, 
     /** 逐文本块目标(2026-09-10 passive 收尾; 正文块>5 第6块起转主动) */
@@ -200,7 +245,18 @@ export declare class OutboundBuffer {
      *   （appendWake / appendSilent / apiCall）—— 否则流式降级后扩展 `annihilate()` 掉正文，
      *   依然没法通知模型，跟 send() 路径行为不一致。
      */
-    extCaps?: Parameters<typeof sendRichOutbound>[11]);
+    extCaps?: Parameters<typeof sendRichOutbound>[11], 
+    /**
+     * ★ 4.1（第三版修正）：内容违规通知回调。
+     *
+     * 为什么必须有：v2 入口开流失败后会走到 `flush()` 的**静态降级**分支，
+     * 而 `sendRichOutbound()` 会吞掉发送异常并调可选的 `onSendError`。
+     * 原来这里传 `undefined` ⇒ agent 收不到通知，也没有既有的改写重发机会。
+     * 同一条 v2 消息在改动前走 `OutboundRouter.send()` 时是传 `onSendErrorFor(record)` 的。
+     *
+     * 放参数末尾 = 不破坏现有单测的调用顺序。
+     */
+    onSendError?: ((err: unknown) => void) | undefined);
     /**
      * 追加文本增量。
      *
@@ -211,9 +267,72 @@ export declare class OutboundBuffer {
      * 真正的背压应该在 AI 侧（流式输出本身就受限于上一个 flush），不在传输层做丢弃。
      */
     append(text: string): void;
+    /**
+     * ★★ 4.1（第四版修正）：把增量喂给 writer，但**跳过媒体指令**。
+     *
+     * 支持两种写法（与 `rich-media.ts` 的静态解析器同口径）：
+     *   · `[MEDIA:kind|src]` —— 闭合符 `]`，路径里的方括号**按配对计数**（`C:\pics\[旅行]\a.png` 不提前截断）
+     *   · `<MEDIA:kind|src>` —— 闭合符 `>`（`normalizeMediaMarkers` 会把它转成方括号版）
+     *
+     * 三态处理：
+     *   · `normal`：正常喂；末尾若是前缀的**一部分**（`[`、`[M`…`[MEDIA`），暂存到 `pendingTail` 等下一个 delta；
+     *   · `inMedia`：收集到闭合为止；闭合后用 `isExactMediaMarker()` **二次校验** ——
+     *     真能解析成媒体的收进 `mediaSegments`，否则（无真实路径的格式说明）当普通文本流出去；
+     *   · 遇到换行 / 超过 2048 字仍未闭合 → 立刻中止，把 `mediaBuf` 当普通文本喂出去
+     *     （防止未闭合的说明文字吞掉下一行真正的媒体指令）。
+     */
+    /**
+     * ★★ 4.1（第十七版修正）：**统一出口**：先剥 `[RECALL]`、再喂 writer。
+     *
+     * 为什么要挪到这里：上一版在 `feedWriterFiltered` **入口**就剥，
+     *   于是它跑在媒体状态机**之前**，带来两个错：
+     *     ① `[MEDIA:image|/tmp/[RECALL]/a.png]` 这种**路径里含** `[RECALL]` 的合法标记被误剥；
+     *     ② `说明 [MEDIA:image|/tmp/[RE` 在 flush 时 `recallPending` 被吐在 `mediaBuf` 前面，
+     *        正文变成逆序 `说明 [RE[MEDIA:image|/tmp/`。
+     *   现在只有"确认要输出普通正文"时才走这里，媒体路径不经过它。
+     */
+    private emitText;
+    /**
+     * ★ 4.1（第十七版修正）：把暂存的 `[RECALL` 残段**立刻**当普通正文吐出去。
+     *
+     * 只在"接下来要进入媒体状态"时调用：`[` / `<` 绝不可能续接 `[RECALL`，
+     *   所以这一刻它已经确定不是撤回指令，先吐出去才能保住正文顺序。
+     */
+    /**
+     * ★★ 4.1（第十七版修正）：执行收集到的撤回指令（返回"确实执行过"）。
+     *
+     * 时序要求：**必须在 `writer.finish()` 之前调用** —— 否则新消息已登记进 `sentByPeer`，
+     *   `recallLast()` 会把刚发出的这条自己撤掉。
+     *
+     * 统一走 `recallByIndex(tgt, n)`（`n=1` 时与 `recallLast` 等价），与静态路径同口径。
+     */
+    private runPendingRecalls;
+    private flushRecallPending;
+    /**
+     * ★★ 4.1（第十六版修正）：**流式路径的 `[RECALL]` 过滤器**。
+     *
+     * 撤回指令的静态处理在 `sendRichOutbound` 里（`collectRecallIndices`），
+     *   但流式成功后**不再走静态** ⇒ `[RECALL]` 会原样出现在聊天里、也不撤回。
+     *   这里在喂 writer 之前把它剥掉、收集序号，等 `flush()` 确认流式成功后再统一执行一次。
+     *
+     * 跨 delta 支持：`[RE` + `CALL]` 这种也认（未完成的候选暂存在 `recallPending`）。
+     * 纯文本 `[RECALL]` 讲解（例如"用 [RECALL] 可以撤回"）也照样会被当指令执行 ——
+     *   这与静态路径的历史行为一致，不在这里另做区分。
+     */
+    private stripRecall;
+    private feedWriterFiltered;
     /** 获取当前累积文本 */
     get text(): string;
-    /** 发送所有累积文本：流式优先，降级静态 */
+    /**
+     * 发送所有累积文本：流式优先，降级静态。
+     *
+     * ★★ 4.1 重写（评审「坑 1」第 5 点）：原来 `finally { this.buffer = '' }` 会连
+     *   **`await` 期间新 append 进来的 chunk 一起清掉**（发送慢时必然丢正文）。
+     *   现在改成：
+     *     ① 开头**原子取出**当前 buffer（发送期间新来的进新的 buffer）；
+     *     ② `writer.finish()` 只调一次（`writerFinished`）；
+     *     ③ 发送完**复查** buffer，非空就继续刷下一批。
+     */
     flush(): Promise<void>;
     /** 取消（异常/丢弃），中止流式并清空缓冲 */
     cancel(): void;

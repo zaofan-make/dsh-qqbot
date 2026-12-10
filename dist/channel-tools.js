@@ -14,7 +14,9 @@ import { setMaterialTargetFactory } from './features/md-media-rewrite.js';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { join, dirname, resolve } from 'node:path';
-import { dshHomePath } from './shared/utils.js';
+import { dshHomePath, resolveProfileName } from './shared/utils.js';
+import { writeTextAtomic } from './shared/debounced-json.js';
+import { nsPathsOf } from './features/ns-guard.js';
 import { isContradictoryReplyFalse } from './shared/reply-gate-reason.js';
 import { dataRootOf } from './gateway/data-root.js';
 import { getStickerStore } from './features/sticker-store.js';
@@ -3109,17 +3111,25 @@ export async function apply(ctx, opts) {
         },
         execute: async (args) => {
             try {
-                const prof = process.env.DSH_PROFILE || 'web';
-                const base = dshHomePath('qqbot-settings', prof);
-                let file = join(base, 'im-qqbot-2.json');
-                if (!existsSync(file)) {
-                    const cands = existsSync(base) ? readdirSync(base).filter((f) => /^im-qqbot-.*\.json$/.test(f)) : [];
-                    if (cands.length === 0)
-                        return { ok: false, msg: '找不到设置文件: ' + base, keywords: [] };
-                    cands.sort((a, b) => statSync(join(base, b)).mtimeMs - statSync(join(base, a)).mtimeMs);
-                    file = join(base, String(cands[0]));
+                // ★★ 4.3：**按当前实例定位设置文件** —— 原来硬编码 `DSH_PROFILE || 'web'` +
+                //   `im-qqbot-2.json`，多账号时会把"本实例的撤回关键词"读写到**别人**的文件里
+                //   （面板改 A 账号，实际改了 B；主实例还会因为找不到 im-qqbot-2.json 而落到"最近修改的那个"）。
+                //   现在与 `src/index.ts` 的写入方完全同口径：resolveProfileName() + nsPathsOf。
+                const prof = resolveProfileName();
+                const cfgAny = opts?.config;
+                const nsOfInstance = String(cfgAny?.settingsNs || cfgAny?.ns || 'im-qqbot').trim();
+                const paths = nsPathsOf(dshHomePath(), nsOfInstance, prof);
+                // ★★ 4.3（第二版修正）：**读写路径必须分离**。
+                //   读：新路径优先 → 老路径兜底（老数据不丢）；
+                //   写：**一律写新路径**（ns-guard 的契约：写入新路径后下次读取自然命中，等于自动搬家）。
+                //   原来写回 legacyFile 会让**另一个同 ns 的 profile** 通过 auto-recall 读到本 profile 的改动。
+                const readFile = existsSync(paths.file) ? paths.file
+                    : (existsSync(paths.legacyFile) ? paths.legacyFile : '');
+                const writeFile = paths.file;
+                if (!readFile) {
+                    return { ok: false, msg: '找不到设置文件: ' + writeFile, keywords: [] };
                 }
-                const raw = JSON.parse(readFileSync(file, 'utf8'));
+                const raw = JSON.parse(readFileSync(readFile, 'utf8'));
                 const ga = (raw.groupAdmin = (raw.groupAdmin || {}));
                 const ar = (ga.autoRecall = Object.assign({ enabled: false, mode: 'keep', keywords: [], kinds: [], muteSeconds: 0, dryRun: false }, (ga.autoRecall || {})));
                 let list = Array.isArray(ar.keywords) ? ar.keywords.map(String) : [];
@@ -3145,12 +3155,29 @@ export async function apply(ctx, opts) {
                 else if (action === 'clear') {
                     list = [];
                 }
-                ar.keywords = list;
-                if (typeof args.muteSeconds === 'number')
-                    ar.muteSeconds = Math.max(0, Math.round(args.muteSeconds));
-                if (typeof args.enable === 'boolean')
-                    ar.enabled = args.enable;
-                writeFileSync(file, JSON.stringify(raw, null, 2), 'utf8');
+                // ★★ 4.3：**`list` 是纯只读**，绝不写盘 ——
+                //   原来无条件 `writeFileSync`，连"只想看看有哪些词"都会把补了默认值的 raw 写回磁盘
+                //   （用户手工整理过的格式被冲掉；多实例并发时还会互相覆盖）。
+                //   只有真正改了东西（add/remove/set/clear，或显式传了 muteSeconds/enable）才写。
+                const touched = action !== 'list'
+                    || typeof args.muteSeconds === 'number'
+                    || typeof args.enable === 'boolean';
+                if (touched) {
+                    ar.keywords = list;
+                    if (typeof args.muteSeconds === 'number')
+                        ar.muteSeconds = Math.max(0, Math.round(args.muteSeconds));
+                    if (typeof args.enable === 'boolean')
+                        ar.enabled = args.enable;
+                    // ★ 4.3：**原子写 + 建目录**（这份文件存着整套实例凭据，裸 writeFileSync 写坏就全废）
+                    mkdirSync(dirname(writeFile), { recursive: true });
+                    // ★ 4.3：**必须 0600** —— 这份文件存着整套实例凭据（appSecret）
+                    writeTextAtomic(writeFile, JSON.stringify(raw, null, 2), { mode: 0o600 });
+                    // ★ 4.3：写后立刻失效 auto-recall 的 1s TTL 缓存（工具描述写着"改完 live 生效"）
+                    try {
+                        void import('./features/auto-recall.js').then((m) => m.invalidateAutoRecallCache(paths.file, paths.legacyFile)).catch(() => { });
+                    }
+                    catch { /* ignore */ }
+                }
                 const head = action === 'list' ? '当前关键词' : '已更新';
                 return {
                     ok: true,
@@ -5113,7 +5140,47 @@ const extGranted = new WeakMap();
 const extGrantSet = new WeakMap();
 const extRestrictState2 = new WeakMap();
 /** 见过的会话作用域 → 它的 selfTag（扫描完成后要按新索引**重放一次**剪枝） */
-const extSeenCtx = new Map();
+/**
+ * ★★ 4.2（第二版修正）：**不能再是强引用 Map** ——
+ *   键是 agent 的 cordis ctx，强引用会让**每个被回收的会话的 ctx 永久留在内存里**
+ *   （长跑机器人 + 群多 ⇒ 单调增长，且这些 ctx 带着整棵作用域树）。
+ *
+ * 拆成两层：
+ *   · `extSeenTag`：`WeakMap` 存 tag —— 不阻止 GC（读 tag 走这里）；
+ *   · `extSeenRefs`：`Set<WeakRef>` 供**遍历**（WeakMap 不可遍历，而扫描后要按新索引重放剪枝）；
+ *   · `extSeenRegistry`：ctx 被回收时把对应的 WeakRef 从 Set 里摘掉（否则 Set 自身会涨）。
+ */
+const extSeenTag = new WeakMap();
+const extSeenRefs = new Set();
+const extSeenRegistry = new FinalizationRegistry((ref) => {
+    extSeenRefs.delete(ref);
+});
+/** 登记/更新某 ctx 的 selfTag（首次登记时补一个弱引用，供后续遍历） */
+function extSeenRemember(ctx, tag) {
+    const isNew = !extSeenTag.has(ctx);
+    extSeenTag.set(ctx, tag);
+    if (isNew) {
+        try {
+            const ref = new WeakRef(ctx);
+            extSeenRefs.add(ref);
+            extSeenRegistry.register(ctx, ref);
+        }
+        catch { /* 老运行时没有 WeakRef/FinalizationRegistry → 退化为"只记 tag，不参与重放" */ }
+    }
+}
+/** 遍历所有**还活着**的 ctx（死引用顺手摘掉） */
+function extSeenForEach(fn) {
+    for (const ref of [...extSeenRefs]) {
+        const c = ref.deref();
+        if (c === undefined) {
+            extSeenRefs.delete(ref);
+            continue;
+        }
+        const tg = extSeenTag.get(c);
+        if (tg !== undefined)
+            fn(c, tg);
+    }
+}
 /**
  * 「用户主动关掉」的工具（per agent）：`gain_qq_tools.disable` 加进来，`enable` 移出去。
  * applyExtToolVisibility 计算该注册哪些时**排除**它们 —— 否则"自己实例那份"每轮都会被
@@ -5126,7 +5193,7 @@ export function applyExtToolVisibility(agentCtx, selfTag) {
         const ctx = agentCtx;
         if (!ctx || typeof ctx !== 'object')
             return;
-        const prevTag = extSeenCtx.get(ctx) ?? '';
+        const prevTag = extSeenTag.get(ctx) ?? '';
         const tag = selfTag !== undefined ? String(selfTag) : prevTag;
         // ★ 2026-11-28（复审 Y31）：**先判空、再登记**。
         //   反过来（先 `set` 再判空）会把 `extSeenCtx` 里这个 ctx 的 tag 抹成 `''` ——
@@ -5138,7 +5205,7 @@ export function applyExtToolVisibility(agentCtx, selfTag) {
             traceToolReg('[ext-vis] 跳过（拿不到 selfTag）');
             return;
         }
-        extSeenCtx.set(ctx, tag);
+        extSeenRemember(ctx, tag);
         // ⚠️ `''` 的语义是**「不碰」**，不是「清空这个 ctx 的记录」—— 判空在登记之前，
         //   所以传空 tag 不会把已有记录抹掉。要"撤销某个 ctx 的 tag"得另加 API（目前没有这需求）。
         // ★★★ 2026-10-31（主人实测后的最终结论）：**改成 per-agent 注册**。
@@ -5720,8 +5787,7 @@ export function ensureExtToolsGlobal(globalCtx) {
             //   ★ 2026-10-28（主人抓到抖动："新增 7 个 → 下个 step 又移除 7 个"）：
             //   以前是「循环里边扫描边注册」⇒ 注册发生时 deny 名单还不完整 ⇒ 模型先看到一步、下一步才被剪掉。
             //   现在顺序固定为 **扫描 → 剪枝 → 注册**：注册落地时 deny 已经就位，模型永远看不到那一步。
-            for (const [c, tg] of extSeenCtx)
-                applyExtToolVisibility(c, tg);
+            extSeenForEach((c, tg) => applyExtToolVisibility(c, tg));
             // ── 阶段 3：**不再全局注册**（2026-10-31 实测定论）──────────────
             //   实测对照：注册到 apply(ctx) 后 QQ 会话调不到（unknown tool），
             //   而 gain_qq_tools.enable 用 agent.ctx 注册**立刻可用**。

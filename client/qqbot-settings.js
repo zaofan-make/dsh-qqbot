@@ -1370,13 +1370,20 @@ window.__ModuleLoader__.load({
         }).catch(function () { setMembers([]) })
       }
 
-      function loadAccounts() {
+      /**
+       * 拉群列表。
+       * ★ 4.4（第二版修正）：`forceFirst` —— 切账号时必须**强制选中第一个群**，
+       *   因为此时 `gid` 还是上一个账号的群号（非空），`!gid` 判断不会触发，
+       *   面板会拿着 A 的群号去查 B 的申请/禁言/成员。
+       */
+      function loadAccounts(forceFirst) {
         fetch('api/qqbot-settings/group/accounts' + nsq).then(function (r) { return r.json() }).then(function (d) {
           if (d && d.error) { setMsg('群面板: ' + d.error); setAccts([]); return }
           var list = (d && Array.isArray(d.groups) ? d.groups : []).map(function (g) { return { gid: g.gid, name: g.name || '', from: g.from || '' } })
           setAccts(list)
-          if (list.length && !gid) setGid(list[0].gid)
-          else if (list.length === 0) { setJoins(null); setMute(null) }
+          var stillThere = !!gid && list.some(function (g) { return g.gid === gid })
+          if (list.length && (forceFirst || !stillThere)) setGid(list[0].gid)
+          else if (list.length === 0) { setJoins(null); setMute(null); setMembers(null) }
         }).catch(function (e) { setMsg('群列表加载失败: ' + e.message) })
       }
       function refresh() {
@@ -1391,8 +1398,15 @@ window.__ModuleLoader__.load({
           }).catch(function (e) { setMsg('禁言状态加载异常: ' + e.message) })
         }
       }
-      useEffect(function () { loadAccounts() }, [])
-      useEffect(function () { refresh(); loadMembers() }, [gid, tab])
+      // ★ 4.4（第二版修正）：补 `[props.ns]` 依赖 —— 原来空数组只跑一次，切账号时群列表不刷新。
+      //   而且**光有依赖还不够**：`gid` 还是上一个账号的群号，必须一起清空并强制选第一个群，
+      //   否则面板会在 B 账号名下继续显示 A 的入群申请/禁言状态/成员表。
+      useEffect(function () {
+        setGid(''); setJoins(null); setMute(null); setMembers(null); setMsg('')
+        loadAccounts(true)
+      }, [props.ns])
+      // ★ 4.4：加 `props.ns` —— 切账号时即使 gid 恰好相同，也要重新拉（不同账号的同名群）
+      useEffect(function () { refresh(); loadMembers() }, [gid, tab, props.ns])
 
       function doApprove(mid, op) {
         var reason = op === 'decline' ? window.prompt('拒绝理由(可留空)') : '-'
@@ -1745,9 +1759,11 @@ window.__ModuleLoader__.load({
             return h('button', { className: 'qqs-btn', key: p[0], style: { padding: '3px 10px', fontWeight: layer === p[0] ? 700 : 400 }, onClick: function () { setLayer(p[0]) } }, p[1])
           }),
           h('input', { className: 'qqs-inp', placeholder: '搜标签/描述…', value: q, style: { flex: 1, minWidth: 140 }, onChange: function (e) { setQ(e.target.value) } }),
-          h('label', { style: { fontSize: 13, whiteSpace: 'nowrap' } }, h('input', { className: 'qqs-inp', type: 'checkbox', className: 'qqs-cb', checked: untagged, onChange: function (e) { setUntagged(e.target.checked) } }), ' 只看没打标的'),
+          h('label', { style: { fontSize: 13, whiteSpace: 'nowrap' } }, h('input', { className: 'qqs-cb', type: 'checkbox', checked: untagged, onChange: function (e) { setUntagged(e.target.checked) } }), ' 只看没打标的'),
           h('button', { className: 'qqs-btn', onClick: function () { setImp(true) } }, '导入'),
-          h('button', { className: 'qqs-btn', onClick: load }, '刷新')),
+          // ★ 4.4：必须包一层 —— 原来 onClick: load 会把 React 点击事件对象当 quiet 传进去，
+          //   而 quiet 为真时失败分支不报错、也不清勾选，用户点刷新会觉得什么都没发生。
+          h('button', { className: 'qqs-btn', onClick: function () { load(false) } }, '刷新')),
         h('p', { style: { fontSize: 12, color: 'var(--qqs-text2,#888)' } }, '共 ' + items.length + ' 张。点图看大图并编辑标签/描述;勾选后底部批量操作。'),
         items.length === 0 ? h('p', { style: { color: 'var(--qqs-text2,#888)', padding: 20, textAlign: 'center' } }, '这里还没有图' + (untagged ? '(没有未打标的图了 🎉)' : '，点右上角「导入」或等群里发图自动收藏')) : null,
         h('div', { ref: gridRef, onMouseDown: onGridDown, style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill,minmax(104px,1fr))', gap: 14, padding: 14, userSelect: 'none', cursor: 'crosshair', minHeight: 120 } },
@@ -1755,7 +1771,7 @@ window.__ModuleLoader__.load({
             var on = sel.includes(it.id)
             return h('div', { key: it.id, 'data-sel-card': true, className: 'qqs-card', style: { position: 'relative', border: '1px solid ' + (on ? '#2f9e44' : '#8883'), borderRadius: 8, overflow: 'hidden', cursor: 'pointer' }, onClick: function () { if (suppressRef.current) return; setBox(it) } },
               h('img', { src: API_IMG + encodeURIComponent(it.id) + (DD ? '&dataDir=' + encodeURIComponent(DD) : ''), style: { width: '100%', height: 104, objectFit: 'cover', display: 'block' } }),
-              h('input', { className: 'qqs-inp', type: 'checkbox', className: 'qqs-cb', checked: on, style: { position: 'absolute', left: 4, top: 4 }, onClick: function (e) { e.stopPropagation(); toggle(it.id) } }),
+              h('input', { className: 'qqs-cb', type: 'checkbox', checked: on, style: { position: 'absolute', left: 4, top: 4 }, onClick: function (e) { e.stopPropagation(); toggle(it.id) } }),
               it.tags && it.tags.length ? h('span', { style: { position: 'absolute', left: 4, bottom: 2, fontSize: 10, color: '#fff', background: '#0009', borderRadius: 4, padding: '0 4px', maxWidth: '80%', overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis' } }, it.tags[0]) : null,
               it.layer === 'library' ? h('span', { style: { position: 'absolute', right: 4, bottom: 2, fontSize: 10, color: '#ffd43b' } }, '★') : null,
               it.layer === 'trash' ? h('span', { style: { position: 'absolute', right: 4, bottom: 2, fontSize: 10, color: '#ffa94d' } }, '回收站') : null)
@@ -3528,6 +3544,10 @@ var QQS_THEME_CSS = [
         return fetch('api/qqbot-settings/' + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}) })
           .then(function (r) { return r.json().catch(function () { return null }) }).catch(function () { return null })
       }
+      // ★ 4.5③：所有 qun/* 请求都带当前实例 ns —— 多账号下不带就会读写到"第一个启用实例"，
+      //   踢人踢错号 / 退出登录清错凭据 / 二维码显示成别人家的。
+      function nsQ() { return state.ns ? 'ns=' + encodeURIComponent(state.ns) : '' }
+      function nsBody(extra) { return Object.assign({ ns: state.ns || '' }, extra || {}) }
       // ── 红点: 入群申请待审汇总(各实例 pending 数之和, 不弹窗) ──
       function refreshBadge() {
         api('group/join-summary').then(function (d) {
@@ -5194,7 +5214,19 @@ var QQS_THEME_CSS = [
         h.querySelector('#dk-close').onclick = function () { closePanel(); ball.style.display = 'block' }
         h.querySelector('#dk-ns').onchange = function (e) {
           state.ns = e.target.value; state.gid = ''; state.sendTo = ''; state.sendName = ''; state.wantPeer = null; state.msg = ''
+          // ★★ 4.4（第二版修正）：**切账号必须清空群管理状态** ——
+          //   原来只清 gid/sendTo，而 qunLogged / qunGc / qunMembers 全留着 ⇒
+          //   面板在 B 账号名下继续显示 A 的"已登录"、A 的群、A 的成员表；
+          //   更危险的是踢人请求会提交 **B 的 ns + A 的群号**（B 已登录时以 B 的身份踢人）。
+          clearQunState()
           refreshAll(); paintHead()
+        }
+        /** 清空群管理（登录态/群/成员/二维码/轮询） */
+        function clearQunState() {
+          try { if (state.qunPollTimer) { clearInterval(state.qunPollTimer); state.qunPollTimer = null } } catch (err) { /* ignore */ }
+          state.qunLogged = null; state.qunUin = ''; state.qunGroups = []
+          state.qunGc = ''; state.qunMembers = []; state.qunCount = 0
+          state.qunQr = false; state.qunMsg = ''; state.qunBusy = false
         }
       }
       function applyTargetFilter(panel, state) {
@@ -6111,7 +6143,7 @@ var QQS_THEME_CSS = [
             + '</div>'
           if (state.qunQr) {
             h += '<div class="dk-row" style="justify-content:center;margin:8px 0">'
-              + '<img src="api/qqbot-settings/qun-qr?t=' + Date.now() + '" alt="二维码" '
+              + '<img src="api/qqbot-settings/qun-qr?t=' + Date.now() + (state.ns ? '&ns=' + encodeURIComponent(state.ns) : '') + '" alt="二维码" '
               + 'style="width:230px;height:230px;border:1px solid #e2d9ff;border-radius:8px;background:#fff;object-fit:contain">'
               + '</div>'
               + '<div class="dk-msg" style="text-align:center">用手机 QQ「扫一扫」，摄像头对着<b>这块屏幕</b>扫'
@@ -6160,7 +6192,11 @@ var QQS_THEME_CSS = [
         })
       }
       function loadQunStatus(repaint) {
-        api('qun/status').then(function (d) {
+        // ★ 4.4（第三版修正）：**记下请求发起时的 ns**，回调里校验 ——
+        //   快切账号 A→B 时，A 的慢响应会把 B 的登录态/群列表盖脏。
+        var reqNs = state.ns
+        api('qun/status', nsQ()).then(function (d) {
+          if (state.ns !== reqNs) return   // 已切到别的账号 → 丢弃这次结果
           state.qunLogged = !!(d && d.logged)
           if (d && d.uin) state.qunUin = d.uin
           if (d && d.groups && d.groups.length) {
@@ -6169,12 +6205,14 @@ var QQS_THEME_CSS = [
             if (!state.qunGc || !has) state.qunGc = d.groups[0].gc
           }
           if (repaint) paintBody()
-        }).catch(function () { state.qunLogged = false; if (repaint) paintBody() })
+        }).catch(function () { if (state.ns !== reqNs) return; state.qunLogged = false; if (repaint) paintBody() })
       }
       function doQunLogin() {
+        var reqNs = state.ns
         state.qunBusy = true; state.qunMsg = ''
         paintBody()
-        apiPost('qun/login', {}).then(function (d) {
+        apiPost('qun/login', nsBody({})).then(function (d) {
+          if (state.ns !== reqNs) return
           state.qunBusy = false
           if (d && d.logged) {
             state.qunLogged = true; state.qunUin = d.uin || ''
@@ -6186,12 +6224,19 @@ var QQS_THEME_CSS = [
           state.qunMsg = (d && d.msg) || (state.qunQr ? '' : '没能生成二维码')
           paintBody()
           if (state.qunQr) startQunPoll()
-        }).catch(function (e) { state.qunBusy = false; state.qunMsg = '异常: ' + e.message; paintBody() })
+        }).catch(function (e) { if (state.ns !== reqNs) return; state.qunBusy = false; state.qunMsg = '异常: ' + e.message; paintBody() })
       }
       function startQunPoll() {
         if (state.qunPollTimer) return
+        var pollNs = state.ns
         state.qunPollTimer = setInterval(function () {
-          api('qun/poll').then(function (d) {
+          // ★ 4.4：账号已切走 → 立刻停轮询（否则 A 的扫码结果写进 B 的状态）
+          if (state.ns !== pollNs) {
+            clearInterval(state.qunPollTimer); state.qunPollTimer = null
+            return
+          }
+          api('qun/poll', nsQ()).then(function (d) {
+            if (state.ns !== pollNs) return
             if (d && d.logged) {
               clearInterval(state.qunPollTimer); state.qunPollTimer = null
               state.qunLogged = true; state.qunUin = d.uin || ''
@@ -6258,7 +6303,7 @@ var QQS_THEME_CSS = [
       function doQunKick(uins) {
         state.qunMsg = '正在踢…'
         paintBody()
-        apiPost('qun/kick', { gc: state.qunGc, uins: uins }).then(function (d) {
+        apiPost('qun/kick', nsBody({ gc: state.qunGc, uins: uins })).then(function (d) {
           var rs = (d && d.results) || []
           state.qunMsg = (d && d.msg ? d.msg : '完成') + '：' + rs.map(function (x) {
             return x.uin + (x.ec === 0 ? ' ✅' : ' ❌' + x.msg)
@@ -6271,7 +6316,7 @@ var QQS_THEME_CSS = [
         state.qunLoading = true
         paintBody()
         // ⚠️ api(path, q) 的 q 是**字符串 query**，不是对象（传对象会变成 ?[object Object]）
-        var qs = 'gc=' + encodeURIComponent(state.qunGc) + '&q=' + encodeURIComponent(state.qunKw || '')
+        var qs = 'gc=' + encodeURIComponent(state.qunGc) + '&q=' + encodeURIComponent(state.qunKw || '') + (state.ns ? '&ns=' + encodeURIComponent(state.ns) : '')
         api('qun/members', qs).then(function (d) {
           state.qunLoading = false
           if (d && d.ok) {
@@ -6434,7 +6479,7 @@ var QQS_THEME_CSS = [
         if (qLogoutBtn) {
           qLogoutBtn.onclick = function () {
             if (!window.confirm('清掉本地登录凭据？下次要重新扫码。')) return
-            apiPost('qun/logout', {}).then(function () {
+            apiPost('qun/logout', nsBody({})).then(function () {
               state.qunLogged = false; state.qunUin = ''; state.qunMembers = []
               state.qunGroups = []; state.qunGc = ''; state.qunMsg = '已退出登录'
               paintBody()

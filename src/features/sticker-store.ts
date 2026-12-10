@@ -12,6 +12,7 @@
  */
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync, renameSync, existsSync, rmSync, statSync, readdirSync, openSync, readSync, closeSync } from 'node:fs';
+import { writeTextAtomic } from '../shared/debounced-json.js';
 import { join, extname, resolve } from 'node:path';
 import * as dns from 'node:dns';
 import type { Logger } from '../types.js';
@@ -287,6 +288,8 @@ export class StickerStore {
   private items = new Map<string, StickerMeta>();
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
   private dirty = false;
+  /** ★ 4.3：写盘失败后的退避计数（0 = 无退避） */
+  private saveRetryCount = 0;
   readonly dataDir: string;
 
   constructor(dataDir: string, private logger?: Logger) {
@@ -315,21 +318,45 @@ export class StickerStore {
     }
   }
 
-  /** 防抖落盘 index.json（写操作先改内存） */
-  private save(): void {
-    this.dirty = true;
-    if (this.saveTimer) return;
+  /**
+   * ★★ 4.3（第四版修正）：**写盘 + 退避重试的唯一入口**。
+   *
+   * 第三版把"写盘"放在 `save()` 的定时器里、退避却调 `scheduleSave()` → `flush()`，
+   * 而 `flush()` **吞掉异常** ⇒ 第二次失败后 `saveTimer` 已清空、**不会再续排** ⇒
+   * 磁盘恢复后索引仍停在旧状态（直到新修改 / 卸载 / 退出）。
+   * 现在两者统一走这里：失败 → 递增计数 → 按 `500 * 2^n`（封顶 10s）**继续排**。
+   */
+  private scheduleSave(delayMs = 500): void {
+    if (this.saveTimer || stickerExiting) return;
     this.saveTimer = setTimeout(() => {
       this.saveTimer = null;
       if (!this.dirty) return;
-      this.dirty = false;
       try {
         const payload = { version: 1, items: [...this.items.values()] };
-        writeFileSync(this.indexPath(), JSON.stringify(payload, null, 2), 'utf8');
+        // ★ 4.3：**原子写**（tmp + rename）—— 原来裸 writeFileSync，写一半崩溃会截断 index.json
+        writeTextAtomic(this.indexPath(), JSON.stringify(payload, null, 2));
+        // ★★ 4.3：**写盘成功后**才清脏标记 —— 原来先清后写，写失败（磁盘满/被占/权限）
+        //   会把脏标记永久吃掉，此后所有改动都不会再触发落盘（索引静默丢失）。
+        this.dirty = false;
+        this.saveRetryCount = 0;   // 成功后复位退避
       } catch (err) {
         this.logger?.warn?.(`[sticker-store] index save failed: ${err instanceof Error ? err.message : String(err)}`);
+        // ★ 4.3：失败**继续排**（这次是真正的退避：500 → 1s → 2s → 4s → 8s → 10s 封顶）
+        if (!stickerExiting) {
+          this.saveRetryCount += 1;
+          const backoff = Math.min(10_000, 500 * Math.pow(2, Math.min(5, this.saveRetryCount)));
+          this.scheduleSave(backoff);
+        }
       }
-    }, 500);
+    }, delayMs);
+    // 不要因为这个定时器把进程吊住
+    this.saveTimer.unref?.();
+  }
+
+  /** 防抖落盘 index.json（写操作先改内存） */
+  private save(): void {
+    this.dirty = true;
+    this.scheduleSave(500);
   }
 
   /** 关闭时立即落盘（进程退出兜底） */
@@ -339,10 +366,23 @@ export class StickerStore {
       this.saveTimer = null;
     }
     if (!this.dirty) return;
-    this.dirty = false;
     try {
-      writeFileSync(this.indexPath(), JSON.stringify({ version: 1, items: [...this.items.values()] }, null, 2), 'utf8');
-    } catch { /* ignore */ }
+      // ★ 4.3：原子写（同 save 定时器里的理由）
+      writeTextAtomic(this.indexPath(), JSON.stringify({ version: 1, items: [...this.items.values()] }, null, 2));
+      // ★ 4.3：写成功后才清脏标记（同 save 定时器里的理由）
+      this.dirty = false;
+      this.saveRetryCount = 0;   // ★ 4.3：flush 成功同样复位退避
+    } catch (err) {
+      // ★ 4.3（第五版修正）：**非退出阶段失败要恢复调度** ——
+      //   `flushAllStickerStores()` 会在任一账号热重建时刷全部图库；若此时文件短暂不可写，
+      //   本次 flush 会先取消定时器、再吞掉异常 ⇒ 文件恢复可写后这条脏数据不会再自动落盘。
+      this.logger?.warn?.(`[sticker-store] index flush failed: ${err instanceof Error ? err.message : String(err)}`);
+      if (!stickerExiting) {
+        this.saveRetryCount += 1;
+        const backoff = Math.min(10_000, 500 * Math.pow(2, Math.min(5, this.saveRetryCount)));
+        this.scheduleSave(backoff);
+      }
+    }
   }
 
   /**
@@ -981,3 +1021,42 @@ export function getStickerStore(dataDir?: string, logger?: Logger, ns?: string):
   if (ns) _primaryByNs.set(ns, resolve(dir));
   return s;
 }
+
+/**
+ * ★★ 4.3：把所有图库实例的 index 立刻落盘（退出/卸载兜底）。
+ *
+ * 为什么必须有：`StickerStore.save()` 是 **500ms 防抖**的，且定时器 `unref()` 了 ——
+ * 进程退出时它**不会**再触发。没有这个函数的话，最后一次改动（加图/删图/改名）
+ * 在"关闭宿主/卸载插件"时直接丢失，下次启动 index 与磁盘上的图片对不上。
+ *
+ * 调用点（三处，缺一不可）：
+ *   · `bootstrap.ts` 的 `dispose()`（热重建/卸载）
+ *   · `index.ts` 的 `ctx.on('dispose')`（插件销毁）
+ *   · `process.once('exit')`（进程退出，同步兜底）
+ */
+export function flushAllStickerStores(): void {
+  for (const store of _stores.values()) {
+    try { store.flush(); } catch { /* 单个失败不影响其余 */ }
+  }
+}
+
+/**
+ * ★★ 4.3（第二版修正）：**模块级注册一次 exit 兜底**。
+ *
+ * 为什么必须有：`save()` 的定时器加了 `unref()`（不吊住进程），而 `flushAllStickerStores()`
+ * 原来只挂在「插件 dispose / 网关 dispose」两条路上 —— 独立使用本模块子路径
+ * （`configureStickerStore(dir).markUsed(id)`）或进程被直接结束时，**不会经过那两条路**，
+ * 最后一次索引改动直接丢失（下次加载时旧 index 还指着候选目录，图片路径失效）。
+ *
+ * 注册成单例：多实例共享本模块时只挂一次。
+ */
+/** 退出阶段：写失败不再排 timer（进程都要没了，排了也不会跑） */
+let stickerExiting = false;
+
+let stickerExitHooked = false;
+function hookStickerExit(): void {
+  if (stickerExitHooked) return;
+  stickerExitHooked = true;
+  process.once('exit', () => { stickerExiting = true; try { flushAllStickerStores(); } catch { /* 退出阶段不抛 */ } });
+}
+hookStickerExit();

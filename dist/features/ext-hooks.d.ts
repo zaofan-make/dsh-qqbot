@@ -43,6 +43,14 @@ export interface RunStartupHooksOptions {
     appId?: string;
     /** bot 的 AppSecret（同上） */
     appSecret?: string;
+    /**
+     * ★★ 4.2（第二版修正）：本次启动的**代次标识**（bootstrapGateway 每次新建一个对象）。
+     *
+     * 为什么要它：保存设置触发「先拆旧网关 → 立刻建新网关」（同 dataRoot）时，
+     * 旧网关的慢钩子可能在新网关跑完之后才结束；那时若无条件 `disposeStartupHooks(dataRoot)`，
+     * 会把**新网关刚注册的清理项**一起排空。带上 ownerToken 后只清自己那一代。
+     */
+    ownerToken?: unknown;
     /** 主人 openid 白名单（落进 env.caps.owners / env.config.owners） */
     owners?: string[];
     /**
@@ -107,7 +115,12 @@ export declare function runStartupHooks(opts: RunStartupHooksOptions): Promise<H
  * 由 `bootstrapGateway` 的 dispose 链路调用（插件卸载 / 宿主退出 / 保存连接设置后重建网关）。
  * 纪律：逆序执行（后启动的先清理）、**单个失败只告警**、整体永不抛出、幂等。
  */
-export declare function disposeStartupHooks(logger: Logger, dataRoot?: string): Promise<number>;
+export declare function disposeStartupHooks(logger: Logger, dataRoot?: string, 
+/**
+ * ★★ 4.2（第二版修正）：只清理**这一代**登记的项。
+ *   不传 = 排空整个 dataRoot 桶（兼容旧调用方 / 真正的"全部卸载"场景）。
+ */
+ownerToken?: unknown): Promise<number>;
 /** 重置模块级状态（仅供单元测试；生产不要调 —— 会把正在跑的钩子的清理登记丢掉） */
 export declare function __resetStartupHooksForTest(): void;
 /** 当前已登记清理函数的钩子数（诊断用） */

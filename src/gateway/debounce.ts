@@ -444,6 +444,11 @@ type InjectFn = (
 ) => boolean;
 const INJECTORS: InjectFn[] = [];
 
+/** ★ 4.2：测试用 —— 当前登记的注入器数量（验证 dispose 后归零） */
+export function __injectorCountForTest(): number {
+  return INJECTORS.length;
+}
+
 export function injectSynthetic(
   scope: 'group' | 'c2c',
   peerId: string,
@@ -463,8 +468,20 @@ export function debounceLayer(
   manager: SessionManager,
   logger: Logger,
   cooldownAt: Map<string, number>,
+  /**
+   * ★★ 4.2：可选清理钩子（**不改返回值**，避免破坏 `bot.use(debounceLayer(...))` 的调用方）。
+   *
+   * 为什么需要：本层持有的状态全是**实例级**的，热重建（保存连接设置后"先拆后建"）时
+   * 不清理会留下：
+   *   · `INJECTORS` 里一个指向**旧 manager/旧 windows** 的注入函数（永不摘除 ⇒ 越叠越多）
+   *   · `windows` 里各窗口的 timer（`unref` 只保证不吊住进程，到期**照样**会调旧 flush 往旧 manager 派发）
+   * 注意**不要**动 `cooldownAt`（调用方共享）和 `abortedAt`（模块级共享，多实例共用）。
+   */
+  onDispose?: (fn: () => void) => void,
 ): Middleware {
   const windows = new Map<string, DebounceWindow>();
+  /** 已清理：在途的 `flush()` 醒来后直接退出，不再往旧 manager 派发 */
+  let disposed = false;
 
   /** 调序调试日志(排查官方帧序用): 默认**关闭** —— 需要时设环境变量 `DSH_QQBOT_DEBOUNCE_DBG=1` 才写
    *  → {dataRoot}/.qqbot/debounce-dbg.log。(2026-09-12: 该文件曾涨到 3.8MB, 改用开关按需开) */
@@ -493,6 +510,8 @@ export function debounceLayer(
    *  群普通(无@)受 60s 冷却约束: 未过冷却 → 窗口保留、重排计时器, 冷却结束再整批按时间序派发。
    *  @ 消息(窗口含@)/私聊: 随时派发。 */
   async function flush(key: string, w: DebounceWindow): Promise<void> {
+    // ★ 4.2：清理后在途 flush 醒来直接退出（它可能刚 await 完 getHistoryStore().list()）
+    if (disposed) return;
     const pre = w.entries;
     if (pre.length === 0) {
       clearTimer(w);
@@ -646,6 +665,9 @@ export function debounceLayer(
         } catch (err) {
           logger.warn?.(`[debounce] 拉群历史失败: ${err instanceof Error ? err.message : String(err)}`);
         }
+        // ★★ 4.2：**await 之后必须复查** —— 上面那句可能等了很久，期间网关可能已经被拆。
+        //   原来只在函数开头查了一次，注释写着"防醒来派发"但实际漏了这一步 ⇒ 清理后仍会往旧 manager 派发。
+        if (disposed) return;
         dbg(`  store-raw=[${storeHist.map(h => JSON.stringify(String(h.content).slice(0, 24))).join(',')}]`);
 
         // 合并去重 + "@ 判定以窗口条目为准" 的裁定逻辑抽在 mergeWindowWithStore()（可单测，见文件上部）
@@ -760,7 +782,10 @@ export function debounceLayer(
   }
 
   // 注册"合成消息入窗"能力(2026-09-12): 与真人消息同一窗口, 自动参与聚合/冷却/回合忙 defer
-  INJECTORS.push((scope, peerId, text, opts, owner) => {
+  // ★ 4.2：具名引用，便于清理时按引用从 INJECTORS 摘掉
+  const injectFn: InjectFn = (scope, peerId, text, opts, owner) => {
+    // ★ 4.2：已清理就拒绝注入（否则热重建后旧实例还会往旧 manager 塞消息）
+    if (disposed) return false;
     // ⚠️ 多实例同进程共享本模块(INJECTORS 是模块级) → **只接自己那实例的请求**,
     //    否则会把 A 实例的群消息塞进 B 实例的窗口 → 会话会建到 B 的**工作区**(2026-09-12 实测踩到)。
     if (owner !== undefined && owner !== manager) return false;
@@ -794,7 +819,27 @@ export function debounceLayer(
     void handleInbound(fake as never, manager, config, logger, { mention: { wasMentioned: true } } as never);
     logger.debug(`[debounce] 合成消息(聚合未启用) → handleInbound 立即唤醒: ${text.slice(0, 40)}`);
     return true;
+  };
+  INJECTORS.push(injectFn);
+
+  // ★★ 4.2（**必须在 return 之前登记** —— 第一版写在了 return 之后，是死代码）：
+  //   把清理函数交给调用方（网关 dispose 时调用）。只摘自己：
+  //   `cooldownAt` 是调用方共享的、`abortedAt` 是模块级多实例共用的，都不动。
+  onDispose?.(() => {
+    if (disposed) return;
+    disposed = true;
+    // ① 按**引用**从模块级 INJECTORS 摘掉本实例的注入器（不摘的话热重建会越叠越多）
+    try {
+      const i = INJECTORS.indexOf(injectFn);
+      if (i >= 0) INJECTORS.splice(i, 1);
+    } catch { /* ignore */ }
+    // ② 清掉所有窗口的 timer（`unref` 只保证不吊住进程，到期照样会调旧 flush）
+    try {
+      for (const w of windows.values()) clearTimer(w);
+      windows.clear();
+    } catch { /* ignore */ }
   });
+
   return async (ctx: MiddlewareContext, next: () => Promise<void>): Promise<void> => {
     // 完全不思考(nothink, 2026-09-07 主人定): QQ 入站不唤醒 LLM, 但消息要照常进入上下文。
     // 这里直接交 handleInbound —— 它的 nothink 分支会把组装好的 user/message append 进会话
@@ -912,4 +957,5 @@ export function debounceLayer(
     }
     // 吞掉本消息(不调 next): 群消息已被链第4步 mediaHistoryBuffer 记录, 延迟到 flush 直连派发
   };
+
 }

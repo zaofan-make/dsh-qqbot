@@ -71,11 +71,23 @@ export interface MergedWindowItem {
  */
 export declare function mergeWindowWithStore(storeHist: HistoryEntry[], entries: DebounceEntry[]): MergedWindowItem[];
 export declare function markTurnAborted(sessionId: string): void;
+/** ★ 4.2：测试用 —— 当前登记的注入器数量（验证 dispose 后归零） */
+export declare function __injectorCountForTest(): number;
 export declare function injectSynthetic(scope: 'group' | 'c2c', peerId: string, text: string, opts?: {
     senderId?: string;
     senderName?: string;
     wasMentioned?: boolean;
 }, owner?: unknown): boolean;
-export declare function debounceLayer(config: ImQQBotConfig, manager: SessionManager, logger: Logger, cooldownAt: Map<string, number>): Middleware;
+export declare function debounceLayer(config: ImQQBotConfig, manager: SessionManager, logger: Logger, cooldownAt: Map<string, number>, 
+/**
+ * ★★ 4.2：可选清理钩子（**不改返回值**，避免破坏 `bot.use(debounceLayer(...))` 的调用方）。
+ *
+ * 为什么需要：本层持有的状态全是**实例级**的，热重建（保存连接设置后"先拆后建"）时
+ * 不清理会留下：
+ *   · `INJECTORS` 里一个指向**旧 manager/旧 windows** 的注入函数（永不摘除 ⇒ 越叠越多）
+ *   · `windows` 里各窗口的 timer（`unref` 只保证不吊住进程，到期**照样**会调旧 flush 往旧 manager 派发）
+ * 注意**不要**动 `cooldownAt`（调用方共享）和 `abortedAt`（模块级共享，多实例共用）。
+ */
+onDispose?: (fn: () => void) => void): Middleware;
 export {};
 //# sourceMappingURL=debounce.d.ts.map

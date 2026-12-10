@@ -161,7 +161,12 @@ export async function computeWakeBusy(pluginCtx, manager, scope, peerId, logger)
 }
 export async function setupMiddlewares(bot, config, manager, logger, 
 /** ★ 插件的 cordis ctx —— 传给自定义命令当"内核句柄"（env.ctx），见 ext-capabilities.ts */
-pluginCtx) {
+pluginCtx, 
+/**
+ * ★ 4.2：清理钩子登记器（网关 dispose 时回调）。
+ *   `debounceLayer` 的窗口 timer / INJECTORS 条目都是实例级的，热重建不清就会残留。
+ */
+onDispose) {
     // ★ 2026-10-24：把「整体热重载」挂到 globalThis，供 settings-host.js（面板后端）借用。
     //   面板的启停开关要立即生效就得调 manager.reloadAllChannelTools()，
     //   但 settings-host 是旁路桥、拿不到 manager；这里手里就有，登记一下最省事。
@@ -591,7 +596,7 @@ pluginCtx) {
         }
         return next();
     });
-    bot.use(debounceLayer(config, manager, logger, lastDispatchAt));
+    bot.use(debounceLayer(config, manager, logger, lastDispatchAt, onDispose));
     // 8. 斜杠命令（在 concurrencyGuard 之前，命令匹配后不排队直接响应）
     //    基础命令 + 用户扩展命令(P4.1)已在上方合并为 cmdList/cmdMap(同时供历史缓冲跳过命令);
     //    群聊放开"必须 @bot"限制(SDK 硬性要求 @ 才触发, 导致直发 /cmd 变文本):

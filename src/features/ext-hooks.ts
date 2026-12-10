@@ -98,6 +98,14 @@ export interface RunStartupHooksOptions {
   appId?: string;
   /** bot 的 AppSecret（同上） */
   appSecret?: string;
+  /**
+   * ★★ 4.2（第二版修正）：本次启动的**代次标识**（bootstrapGateway 每次新建一个对象）。
+   *
+   * 为什么要它：保存设置触发「先拆旧网关 → 立刻建新网关」（同 dataRoot）时，
+   * 旧网关的慢钩子可能在新网关跑完之后才结束；那时若无条件 `disposeStartupHooks(dataRoot)`，
+   * 会把**新网关刚注册的清理项**一起排空。带上 ownerToken 后只清自己那一代。
+   */
+  ownerToken?: unknown;
   /** 主人 openid 白名单（落进 env.caps.owners / env.config.owners） */
   owners?: string[];
   /**
@@ -173,7 +181,48 @@ function hk(dataRoot: string | undefined): string {
  *   而且 `disposed=true` 之后 B 新注册的清理会被**立刻执行**（订阅刚建就被退订）。
  *   现在按 dataRoot 分桶：每个实例只排空、只复位自己那一桶。
  */
-const disposersByKey = new Map<string, Array<{ file: string; fn: () => unknown }>>();
+const disposersByKey = new Map<string, Array<{ file: string; fn: () => unknown; ownerToken?: unknown }>>();
+/**
+ * ★★ 4.2（第三版修正）：**"已卸载"也必须按 owner 隔离**。
+ *
+ * 反例（第二版的漏洞）：旧网关 A 的慢钩子在新网关 B 启动后结束，
+ * B 已在 `runStartupHooks` 里复位了共享的 `disposedByKey`，但仍在 `await import`；
+ * 此时 A 的补清理发现 `rest` 为空 ⇒ 把共享标志又置 `true` ⇒
+ * B 随后的 `pushDisposer` 认为"已卸载"⇒ **立刻执行空清理且不保存清理项** ⇒
+ * B 的 `hook.run(env)` 里登记的计时器/订阅清理函数永远不会被执行。
+ *
+ * 所以：带 ownerToken 的清理只标记**该 owner**，绝不碰共享标志。
+ */
+/**
+ * ★ 4.2（第四版修正）：对象 token 用 `WeakSet` ——
+ *   `Set<unknown>` 是强引用，热重建每轮一个 `hookOwner` 对象会**永久留着**（长跑微泄漏）。
+ *   非对象 token（字符串/数字，理论上不会出现）退化到普通 Set。
+ */
+const disposedOwnerObjs = new WeakSet<object>();
+const disposedOwnerPrims = new Set<unknown>();
+
+function markOwnerDisposed(token: unknown): void {
+  if (token === undefined || token === null) return;
+  if (typeof token === 'object' || typeof token === 'function') {
+    try { disposedOwnerObjs.add(token as object); } catch { /* ignore */ }
+  } else {
+    disposedOwnerPrims.add(token);
+  }
+}
+
+function isOwnerMarked(token: unknown): boolean {
+  if (token === undefined || token === null) return false;
+  if (typeof token === 'object' || typeof token === 'function') {
+    try { return disposedOwnerObjs.has(token as object); } catch { return false; }
+  }
+  return disposedOwnerPrims.has(token);
+}
+
+/** 该 owner 是否已卸载（带 owner 时只看自己的标记，不读共享标志） */
+function isOwnerDisposed(k: string, ownerToken?: unknown): boolean {
+  if (ownerToken !== undefined) return isOwnerMarked(ownerToken);
+  return disposedByKey.get(k) === true;
+}
 const disposedByKey = new Map<string, boolean>();
 
 /** 扩展钩子目录（相对数据根） */
@@ -186,11 +235,19 @@ export function extHooksDir(dataRoot: string): string {
  * ⚠️ 卸载**已经发生过**之后再注册的，说明它是在"启动钩子还没 await 完、插件就被卸载"这条竞态路上
  * 登记的 —— 那种情况下没人会再来跑清理，所以这里**立即执行**，杜绝"注册了却永远不清理"。
  */
-function pushDisposer(file: string, fn: () => unknown, logger: Logger, dataRoot?: string): void {
+function pushDisposer(
+  file: string,
+  fn: () => unknown,
+  logger: Logger,
+  dataRoot?: string,
+  /** ★ 4.2：本次启动的代次标识（见 RunStartupHooksOptions.ownerToken） */
+  ownerToken?: unknown,
+): void {
   const k = hk(dataRoot);
-  if (disposedByKey.get(k) !== true) {
+  // ★ 4.2（第三版修正）：带 owner 时只看**自己**的卸载标记
+  if (!isOwnerDisposed(k, ownerToken)) {
     const arr = disposersByKey.get(k) ?? [];
-    arr.push({ file, fn });
+    arr.push({ file, fn, ownerToken });
     disposersByKey.set(k, arr);
     return;
   }
@@ -332,6 +389,19 @@ export async function runStartupHooks(opts: RunStartupHooksOptions): Promise<Hoo
         config: opts.config,
         registerDispose: (fn) => {
           if (typeof fn !== 'function') return;
+          // ★ 4.2（第三版修正）：**钩子运行期间**本代被卸载 → 立刻执行，别攒着等一个不会来的清理
+          if (isOwnerDisposed(hk(opts.dataRoot), opts.ownerToken)) {
+            // ★ 4.2（第四版修正）：**必须用 Promise 链** ——
+            //   原来同步 `try/catch` 只兜得住"同步抛错"，而 `registerDispose(async () => { throw })`
+            //   返回的 Promise 拒绝会被**静默丢弃**（Node 会打 UnhandledPromiseRejection，甚至退出）。
+            //   与下面正常清理路径 `await fn()` 保持同一告警格式。
+            void Promise.resolve()
+              .then(() => (fn as () => unknown)())
+              .catch((err) => {
+                logger.warn?.(`[ext-hook] ${f} 卸载后 registerDispose 清理失败(已忽略): ${err instanceof Error ? err.message : String(err)}`);
+              });
+            return;
+          }
           registered.push(fn as () => unknown);
         },
         pluginVersion: PLUGIN_VERSION,
@@ -340,6 +410,11 @@ export async function runStartupHooks(opts: RunStartupHooksOptions): Promise<Hoo
         store: caps.store,
       };
 
+      // ★ 4.2（第三版修正）：本代已卸载 → 不再启动新钩子（它的清理永远等不到调用者）
+      if (isOwnerDisposed(hk(opts.dataRoot), opts.ownerToken)) {
+        summary.results.push({ file: f, path: abs, name: f, status: 'skipped', ms: 0 });
+        continue;
+      }
       // 清理登记**先做**：即使后面 run 超时/失败，它已经注册的清理函数也照样要跑
       pushDisposer(f, async () => {
         // registerDispose 逆序 → 后注册的先清理（与嵌套资源的习惯一致）
@@ -353,7 +428,7 @@ export async function runStartupHooks(opts: RunStartupHooksOptions): Promise<Hoo
             logger.warn?.(`[ext-hook] ${f} dispose() 失败(已忽略): ${err instanceof Error ? err.message : String(err)}`);
           }
         }
-      }, logger, dataRoot);
+      }, logger, dataRoot, opts.ownerToken);
 
       const raced = await withTimeout(Promise.resolve(hook.run(env)), timeoutMs);
       const ms = Date.now() - started;
@@ -390,13 +465,37 @@ export async function runStartupHooks(opts: RunStartupHooksOptions): Promise<Hoo
  * 由 `bootstrapGateway` 的 dispose 链路调用（插件卸载 / 宿主退出 / 保存连接设置后重建网关）。
  * 纪律：逆序执行（后启动的先清理）、**单个失败只告警**、整体永不抛出、幂等。
  */
-export async function disposeStartupHooks(logger: Logger, dataRoot?: string): Promise<number> {
+export async function disposeStartupHooks(
+  logger: Logger,
+  dataRoot?: string,
+  /**
+   * ★★ 4.2（第二版修正）：只清理**这一代**登记的项。
+   *   不传 = 排空整个 dataRoot 桶（兼容旧调用方 / 真正的"全部卸载"场景）。
+   */
+  ownerToken?: unknown,
+): Promise<number> {
   // ★★ 2026-11-14：只排空**本实例**那一桶。
   //   原来取全局 disposers 并置全局 disposed=true ⇒ A 卸载会跑掉 B 的清理项。
   const k = hk(dataRoot);
-  disposedByKey.set(k, true);
-  const list = disposersByKey.get(k) ?? [];
-  disposersByKey.delete(k);
+  const all = disposersByKey.get(k) ?? [];
+  if (ownerToken === undefined) {
+    // 全量清理：标记整个桶已卸载，并把它所有 owner 一并标已卸载
+    disposedByKey.set(k, true);
+    for (const it of all) {
+      const ot = (it as { ownerToken?: unknown }).ownerToken;
+      if (ot !== undefined) markOwnerDisposed(ot);
+    }
+    disposersByKey.delete(k);
+  } else {
+    // ★ 只标记**该 owner**、只清它的项；**绝不碰共享标志**（否则会误伤新网关）
+    markOwnerDisposed(ownerToken);
+    const rest = all.filter((it) => (it as { ownerToken?: unknown }).ownerToken !== ownerToken);
+    if (rest.length > 0) disposersByKey.set(k, rest);
+    else disposersByKey.delete(k);
+  }
+  const list = ownerToken === undefined
+    ? all
+    : all.filter((it) => (it as { ownerToken?: unknown }).ownerToken === ownerToken);
   let n = 0;
   for (const item of [...list].reverse()) {
     n += 1;

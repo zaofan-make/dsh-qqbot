@@ -1046,19 +1046,26 @@ export function apply(ctx) {
   //   （腾讯只认摄像头对着另一块屏幕扫："不支持图片识别或长按扫描二维码授权"）。
   //   把二维码挂到 dsh web 上，主人就能在**自己电脑的浏览器**里打开、用手机对着屏幕扫。
   //   用法：http://127.0.0.1:<dsh端口>/api/qqbot-settings/qun-qr
-  route(ctx, 'GET', '/api/qqbot-settings/qun-qr', async (_req, res) => {
+  route(ctx, 'GET', '/api/qqbot-settings/qun-qr', async (req, res) => {
     try {
       const cands = [];
-      const dr = resolveContextlessDataRoot();
+      const ns = qunNsOf(req, null, res);
+      if (ns === null) return;
+      if (!qunNsGuard(res, ns)) return;
+      const dr = qunRoot(ns);
       if (dr) cands.push(join(dr, 'qun-login-qr.png'));
-      // 兜底：插件写二维码用的 dataRoot 可能与桥推出来的不一致（实测出现过两个数据根）
-      try {
-        const parsed = parsePatch();
-        for (const b of ((parsed && parsed.bots) || [])) {
-          const c = (b && b.cfg && (b.cfg.dataRoot || b.cfg.cwd)) || '';
-          if (c) cands.push(join(String(c), 'dshqqbot', 'qun-login-qr.png'));
-        }
-      } catch { /* ignore */ }
+      // ★ 4.5③：**显式传了 ns 就只认这个实例** —— 原来无条件遍历所有 bots 的 dataRoot，
+      //   多账号下会把 A 账号的二维码当成 B 的显示出来（扫码登错号）。
+      //   只有"没指定 ns"（老面板）才保留兜底扫描，维持兼容。
+      if (!ns) {
+        try {
+          const parsed = parsePatch();
+          for (const b of ((parsed && parsed.bots) || [])) {
+            const c = (b && b.cfg && (b.cfg.dataRoot || b.cfg.cwd)) || '';
+            if (c) cands.push(join(String(c), 'dshqqbot', 'qun-login-qr.png'));
+          }
+        } catch { /* ignore */ }
+      }
       let hit = '';
       for (const c of cands) {
         try { if (c && existsSync(c)) { hit = c; break; } } catch { /* ignore */ }
@@ -1079,16 +1086,51 @@ export function apply(ctx) {
   //   所以「面板登录完 AI 立刻能用 / AI 登录完面板立刻已登录」，不需要任何同步逻辑。
   async function qunAdminMod() { return import('./dist/features/qun-admin.js'); }
   async function qunLoginMod() { return import('./dist/features/qun-login.js'); }
-  /** 踢人面板统一取数据根（与插件/工具同源） */
-  function qunRoot() { return resolveContextlessDataRoot() || ''; }
+  /**
+   * 踢人面板统一取数据根（与插件/工具同源）。
+   * ★ 4.5③：**必须透传 ns** —— 多账号各自数据根时，不传 ns 会退化成"第一个启用实例"，
+   *   面板操作第二个账号的群会读写到第一个账号的目录（踢人踢错号、退出登录清错凭据）。
+   */
+  function qunRoot(ns) { return resolveContextlessDataRoot(ns) || ''; }
+  /**
+   * 从请求里取 ns（GET 走 query，POST 走 body）—— 两种都认，前端漏带也不至于串号。
+   *
+   * ★ 哈基米审计（2026-12-10）：**两处都传了却不一致时必须报错**。
+   *   原来 `query` 优先、`body` 直接被忽略 ⇒ 前端一半参数走 query 一半走 body 时，
+   *   会静默按 query 执行，用户看到"操作了 B 账号"实际动了 A（写操作尤其危险）。
+   * @returns ns 字符串（`''` = 没指定）；`null` = 冲突，**已经写过 400 响应**，调用方直接 return
+   */
+  function qunNsOf(req, body, res) {
+    let q = '';
+    try { q = String(new URL(req.url ?? '/', 'http://x').searchParams.get('ns') || '').trim(); } catch { /* ignore */ }
+    const b = (body && typeof body === 'object') ? String(body.ns || '').trim() : '';
+    if (q && b && q !== b) {
+      if (res) {
+        writeJson(res, 400, { ok: false, error: '请求参数冲突：URL 里的 ns=' + q + ' 与请求体的 ns=' + b + ' 不一致' });
+      }
+      return null;
+    }
+    return q || b;
+  }
+  /** 带 ns 的写操作必须先过这关：实例不存在就 404，绝不回退到别人家 */
+  function qunNsGuard(res, ns) {
+    if (ns && !isKnownNs(ns)) {
+      writeJson(res, 404, { ok: false, error: '找不到该账号实例: ' + ns + '（请刷新面板）' });
+      return false;
+    }
+    return true;
+  }
   function qunErrHuman(m) {
     return m.indexOf('NOT_LOGGED_IN') >= 0 ? '还没登录（先刷新二维码扫码）' : m;
   }
 
   /** 登录状态（顺手拿群列表验证凭据是否还有效） */
-  route(ctx, 'GET', '/api/qqbot-settings/qun/status', async (_req, res) => {
+  route(ctx, 'GET', '/api/qqbot-settings/qun/status', async (req, res) => {
     try {
-      const dr = qunRoot();
+      const ns = qunNsOf(req, null, res);
+      if (ns === null) return;
+      if (!qunNsGuard(res, ns)) return;
+      const dr = qunRoot(ns);
       if (!dr) return writeJson(res, 200, { ok: true, logged: false, hint: '推不出数据根' });
       const mod = await qunAdminMod();
       const c = mod.loadQunCookie(dr);
@@ -1110,9 +1152,12 @@ export function apply(ctx) {
   });
 
   /** 触发/刷新登录：静默无头先试（有凭据或有本机 QQ 头像就免扫码），需要扫码就写出二维码文件 */
-  route(ctx, 'POST', '/api/qqbot-settings/qun/login', async (_req, res) => {
+  route(ctx, 'POST', '/api/qqbot-settings/qun/login', async (req, res) => {
     try {
-      const dr = qunRoot();
+      const ns = qunNsOf(req, await readJsonBody(req).catch(() => null), res);
+      if (ns === null) return;
+      if (!qunNsGuard(res, ns)) return;
+      const dr = qunRoot(ns);
       if (!dr) return writeJson(res, 400, { ok: false, error: '推不出数据根' });
       const admin = await qunAdminMod();
       let qr = false;
@@ -1140,9 +1185,12 @@ export function apply(ctx) {
   });
 
   /** 轮询扫码结果（顺带把挂着的登录会话推进一次） */
-  route(ctx, 'GET', '/api/qqbot-settings/qun/poll', async (_req, res) => {
+  route(ctx, 'GET', '/api/qqbot-settings/qun/poll', async (req, res) => {
     try {
-      const dr = qunRoot();
+      const ns = qunNsOf(req, null, res);
+      if (ns === null) return;
+      if (!qunNsGuard(res, ns)) return;
+      const dr = qunRoot(ns);
       if (!dr) return writeJson(res, 200, { ok: true, logged: false });
       const admin = await qunAdminMod();
       try {
@@ -1169,7 +1217,10 @@ export function apply(ctx) {
   /** 成员搜索：?gc=群号&q=uin或昵称（q 可空 = 全量） */
   route(ctx, 'GET', '/api/qqbot-settings/qun/members', async (req, res) => {
     try {
-      const dr = qunRoot();
+      const ns = qunNsOf(req, null, res);
+      if (ns === null) return;
+      if (!qunNsGuard(res, ns)) return;
+      const dr = qunRoot(ns);
       if (!dr) return writeJson(res, 400, { ok: false, error: '推不出数据根' });
       const u = new URL(req.url ?? '/', 'http://x');
       const gc = String(u.searchParams.get('gc') || '').trim();
@@ -1189,7 +1240,10 @@ export function apply(ctx) {
     const list = (Array.isArray(body.uins) ? body.uins : []).map((x) => String(x).trim()).filter(Boolean);
     if (!gc || !list.length) return writeJson(res, 400, { ok: false, error: 'gc / uins 必填' });
     try {
-      const dr = qunRoot();
+      const ns = qunNsOf(req, body, res);
+      if (ns === null) return;
+      if (!qunNsGuard(res, ns)) return;
+      const dr = qunRoot(ns);
       if (!dr) return writeJson(res, 400, { ok: false, error: '推不出数据根' });
       const mod = await qunAdminMod();
       const rs = await mod.qunKick(dr, gc, list.slice(0, 20));
@@ -1241,9 +1295,13 @@ export function apply(ctx) {
   });
 
   /** 退出登录（清掉本地凭据，下次要重新扫码） */
-  route(ctx, 'POST', '/api/qqbot-settings/qun/logout', async (_req, res) => {
+  route(ctx, 'POST', '/api/qqbot-settings/qun/logout', async (req, res) => {
     try {
-      const dr = qunRoot();
+      // ★ 4.5③：body 可空（老面板不带 body 也照样能退出），ns 从 query 或 body 取
+      const ns = qunNsOf(req, await readJsonBody(req).catch(() => null), res);
+      if (ns === null) return;
+      if (!qunNsGuard(res, ns)) return;
+      const dr = qunRoot(ns);
       if (!dr) return writeJson(res, 400, { ok: false, error: '推不出数据根' });
       const mod = await qunAdminMod();
       mod.clearQunCookie(dr);
@@ -1331,25 +1389,54 @@ export function apply(ctx) {
     }
   });
 
+  /**
+   * 读 `known-chats.jsonl` 并解析成行数组（★ 4.5③：带 `mtimeMs:size` 缓存）。
+   *
+   * 这份台账被 3 个路由各读一遍（known-chats / session-lookup / 群列表补名），
+   * 每次都是「整文件读 + 逐行 JSON.parse」。加缓存后空载轮询不再重复解析。
+   *
+   * ⚠️ 两个坑：
+   *   ① **文件不存在时不缓存** —— 缓存"不存在"会让新建的台账永远读不到；
+   *   ② 返回的数组是**共享只读**的，调用方不许原地改元素。
+   */
+  const knownChatsLinesCache = new Map();
+  const KNOWN_CHATS_CACHE_MAX = 32;
+  function knownChatsLinesOf(dataDir) {
+    const file = join(dataDir, 'known-chats.jsonl');
+    let stamp = '';
+    try { const st = statSync(file); stamp = st.mtimeMs + ':' + st.size; } catch { return []; }
+    const hit = knownChatsLinesCache.get(file);
+    if (hit && hit.stamp === stamp) return hit.lines;
+    const lines = [];
+    try {
+      const raw = readFileSync(file, 'utf8');
+      for (const l of raw.split('\n')) {
+        const t = l.trim();
+        if (!t) continue;
+        try {
+          const o = JSON.parse(t);
+          if (o && typeof o.id === 'string' && (o.scope === 'group' || o.scope === 'c2c') && o.id) lines.push(o);
+        } catch { /* 坏行跳过 */ }
+      }
+    } catch { return []; }
+    knownChatsLinesCache.set(file, { stamp, lines });
+    if (knownChatsLinesCache.size > KNOWN_CHATS_CACHE_MAX) {
+      const first = knownChatsLinesCache.keys().next().value;
+      if (first !== undefined) knownChatsLinesCache.delete(first);
+    }
+    return lines;
+  }
   route(ctx, 'GET', '/api/qqbot-settings/known-chats', async (req, res) => {
     try {
       const u = new URL(req.url ?? '/', 'http://x');
       const store = dirOf(u, 'dataDir') ? getStickerStore(dirOf(u, 'dataDir')) : getStickerStore();
       const dataDir = store.dataDir;
-      const lines = [];
-      try {
-        const raw = readFileSync(join(dataDir, 'known-chats.jsonl'), 'utf8');
-        for (const l of raw.split('\n')) {
-          const t = l.trim();
-          if (!t) continue;
-          try {
-            const o = JSON.parse(t);
-            if (o && typeof o.id === 'string' && (o.scope === 'group' || o.scope === 'c2c')) {
-              lines.push({ ts: typeof o.ts === 'number' ? o.ts : 0, scope: o.scope, id: o.id, name: typeof o.name === 'string' ? o.name : undefined });
-            }
-          } catch { /* 坏行跳过 */ }
-        }
-      } catch { /* 台账文件尚不存在 */ }
+      const lines = knownChatsLinesOf(dataDir).map((o) => ({
+        ts: typeof o.ts === 'number' ? o.ts : 0,
+        scope: o.scope,
+        id: o.id,
+        name: typeof o.name === 'string' ? o.name : undefined,
+      }));
       const map = new Map();
       for (const l of lines) {
         const key = l.scope + ':' + l.id;
@@ -1795,8 +1882,11 @@ export function apply(ctx) {
           writeOwnSettings(nsKey, Object.assign(readOwnSettings(nsKey), ownKv));
         } catch { /* 自有存储失败 → 退化到写 patch（下面仍会处理 disabled） */ }
         if (inst.disabled !== undefined) kv.disabled = inst.disabled ? 'true' : 'false';
+        // ★★ 4.4（第二版修正）：这里原来有**两行** push ——
+        //   上面一行带 `if (Object.keys(kv).length)` 守卫，紧跟着又一行**无条件** push 同样的内容。
+        //   后果：同一个 id 进 updates 两次 ⇒ `updateKeysInBlock` 对同一块跑两遍
+        //   （该方法会插入不存在的键 ⇒ 重复插入 / 顺序错乱）。只保留带守卫的那一行。
         if (Object.keys(kv).length) updates.push({ id: String(inst.id), kv });
-        updates.push({ id: String(inst.id), kv });
       } else {
         appends.push(renderBotBlock({ ...inst, appSecret: secret, dataRoot }));
       }
@@ -2804,13 +2894,26 @@ export function apply(ctx) {
 
   // ── 扫码绑定注册流程(每个账号走 QQ 官方绑定, 拿平台下发的 appId/appSecret) ──(每个账号走 QQ 官方绑定, 拿平台下发的 appId/appSecret) ──
   // 前端拿 qrUrl 打开授权页(手机 QQ 扫码) → host 轮询 → 完成回填。displayQrCodeToConsole=false。
-  const bindSessions = new Map(); // id -> {url, creds, error, stop}
+  const bindSessions = new Map(); // id -> {url, creds, error, stop, at}
   let bindSeq = 0;
+  // ★★ 4.4（第二版修正）：**扫码会话必须有过期回收** ——
+  //   原来只在"成功/失败/首图超时"三条路上 delete；用户开了扫码页又直接关掉时，
+  //   条目（连同 stop 函数、可能的 creds）永久留在 Map 里。
+  const BIND_TTL_MS = 10 * 60_000;
+  function sweepBindSessions() {
+    const now = Date.now();
+    for (const [k, v] of bindSessions) {
+      if (!v || now - (v.at || 0) <= BIND_TTL_MS) continue;
+      try { v.stop && v.stop(); } catch (e) { /* ignore */ }
+      bindSessions.delete(k);
+    }
+  }
   route(ctx, 'POST', '/api/qqbot-settings/bind/start', async (_req, res) => {
+    sweepBindSessions();
     const id = 'bind-' + (++bindSeq) + '-' + Date.now().toString(36);
     try {
       const { startQrConnect } = await import('@tencent-connect/qqbot-connector');
-      const sess = { url: '', creds: null, error: null };
+      const sess = { url: '', creds: null, error: null, at: Date.now() };
       bindSessions.set(id, sess);
       const stop = startQrConnect({
         onSuccess: (creds) => { sess.creds = Array.isArray(creds) ? creds[0] : creds; },
@@ -3114,20 +3217,12 @@ export function apply(ctx) {
   }
   function chatLedgerNames(dataDir) {
     const out = new Map(); // key=scope:id -> {name, ts}
-    try {
-      const raw = readFileSync(join(dataDir, 'known-chats.jsonl'), 'utf8');
-      for (const l of raw.split('\n')) {
-        const t = l.trim(); if (!t) continue;
-        try {
-          const o = JSON.parse(t);
-          if (o && typeof o.id === 'string' && (o.scope === 'group' || o.scope === 'c2c') && o.id) {
-            const key = o.scope + ':' + o.id;
-            const cur = out.get(key);
-            if (!cur || (o.ts || 0) > cur.ts) out.set(key, { name: o.name || '', ts: o.ts || 0 });
-          }
-        } catch { /* 坏行 */ }
-      }
-    } catch { /* 无台账 */ }
+    // ★ 4.5③：走共享缓存（原实现每次整文件读 + 逐行 parse）
+    for (const o of knownChatsLinesOf(dataDir)) {
+      const key = o.scope + ':' + o.id;
+      const cur = out.get(key);
+      if (!cur || (o.ts || 0) > cur.ts) out.set(key, { name: o.name || '', ts: o.ts || 0 });
+    }
     return out;
   }
   route(ctx, 'GET', '/api/qqbot-settings/session-lookup', async (req, res) => {
@@ -3289,16 +3384,11 @@ export function apply(ctx) {
       }
       try {
         const store = getStickerStore(bot.cwd ? join(bot.cwd, '表情包') : undefined);
-        const raw = readFileSync(join(store.dataDir, 'known-chats.jsonl'), 'utf8');
-        for (const l of raw.split('\n')) {
-          const t = l.trim(); if (!t) continue;
-          try {
-            const o = JSON.parse(t);
-            if (o && o.scope === 'group' && typeof o.id === 'string' && o.id) {
-              if (map.has(o.id)) { if (!map.get(o.id).name && o.name) map.get(o.id).name = o.name; }
-              else map.set(o.id, { gid: o.id, name: o.name || '', from: 'ledger', lastAt: typeof o.ts === 'number' ? o.ts : 0 });
-            }
-          } catch { /* 坏行跳过 */ }
+        // ★ 4.5③：走共享缓存
+        for (const o of knownChatsLinesOf(store.dataDir)) {
+          if (o.scope !== 'group') continue;
+          if (map.has(o.id)) { if (!map.get(o.id).name && o.name) map.get(o.id).name = o.name; }
+          else map.set(o.id, { gid: o.id, name: o.name || '', from: 'ledger', lastAt: typeof o.ts === 'number' ? o.ts : 0 });
         }
       } catch { /* 无台账 */ }
       // 逐个校验有效性 + 用官方群名补全显示名(注册表里的群也顺手回写官方名)
@@ -3793,6 +3883,37 @@ export function apply(ctx) {
 
   // 价值评分记录(观察期): {dataRoot}/.qqbot/value-scores.jsonl 尾 N 条
   // gid= 时**只给该群的记录**(2026-09-13 主人要求: 评分要跟随面板"当前会话"命中的群, 与群管理页一致)
+  /**
+   * 读 `value-scores.jsonl`（★ 4.5③：带 `mtimeMs:size` 缓存）。
+   * 原来每次请求都「整文件读 + 每行 JSON.parse」两遍（gid 过滤一遍、取尾部再一遍）。
+   * @returns `null` = 文件读不了（调用方按空处理）
+   */
+  const valueScoreRowsCache = new Map();
+  const VALUE_SCORES_CACHE_MAX = 16;
+  function valueScoreRowsOf(file) {
+    let stamp = '';
+    try { const st = statSync(file); stamp = st.mtimeMs + ':' + st.size; } catch { return null; }
+    const hit = valueScoreRowsCache.get(file);
+    if (hit && hit.stamp === stamp) return hit;
+    const rows = [];
+    let totalAll = 0;
+    try {
+      const raw = readFileSync(file, 'utf8');
+      for (const l of raw.split('\n')) {
+        const t = l.trim();
+        if (!t) continue;
+        totalAll += 1;
+        try { const o = JSON.parse(t); if (o && typeof o === 'object') rows.push(o); } catch { /* 坏行跳过 */ }
+      }
+    } catch { return null; }
+    const entry = { stamp, rows, totalAll };
+    valueScoreRowsCache.set(file, entry);
+    if (valueScoreRowsCache.size > VALUE_SCORES_CACHE_MAX) {
+      const first = valueScoreRowsCache.keys().next().value;
+      if (first !== undefined) valueScoreRowsCache.delete(first);
+    }
+    return entry;
+  }
   route(ctx, 'GET', '/api/qqbot-settings/value-scores', async (req, res) => {
     try {
       const u = new URL(req.url ?? '/', 'http://x');
@@ -3803,16 +3924,11 @@ export function apply(ctx) {
         ? bot.cfg.dataRoot
         : ((bot && bot.cwd) || '');
       const p = dataRoot ? join(dataRoot, '.qqbot', 'value-scores.jsonl') : '';
-      if (!p || !existsSync(p)) return writeJson(res, 200, { ok: true, items: [], total: 0, totalAll: 0, gid });
-      let lines = readFileSync(p, 'utf8').split('\n').filter((l) => l.trim());
-      const totalAll = lines.length;
-      if (gid) {
-        lines = lines.filter((l) => {
-          try { return String(JSON.parse(l).gid || '') === gid; } catch { return false; }
-        });
-      }
-      const items = lines.slice(-limit).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
-      writeJson(res, 200, { ok: true, items, total: lines.length, totalAll, gid });
+      const cache = p ? valueScoreRowsOf(p) : null;
+      if (!cache) return writeJson(res, 200, { ok: true, items: [], total: 0, totalAll: 0, gid });
+      const filtered = gid ? cache.rows.filter((o) => String(o.gid || '') === gid) : cache.rows;
+      const items = filtered.slice(-limit);
+      writeJson(res, 200, { ok: true, items, total: filtered.length, totalAll: cache.totalAll, gid });
     } catch (e) { writeJson(res, 500, { ok: false, error: String((e && e.message) || e) }); }
   });
 
@@ -5253,6 +5369,8 @@ export function apply(ctx) {
       if (scope !== 'group' && scope !== 'c2c') return writeJson(res, 400, { error: 'scope 必须为 group|c2c' });
       if (!peerId) return writeJson(res, 400, { error: 'peerId 必填' });
       const limit = Math.max(1, Math.min(200, Math.round(Number(u.searchParams.get('limit'))) || 50));
+      // ★ 4.5③：诊断探针只在 ?debug=1 时跑（面板正常翻页不需要）
+      const wantDebug = u.searchParams.get('debug') === '1';
       const _bStr = u.searchParams.get('beforeSeq');
       const bRaw = (_bStr === null || _bStr === '') ? NaN : Number(_bStr);   // 同理：空串/缺失不能当 0
       const beforeSeq = Number.isFinite(bRaw) && bRaw > 0 ? Math.floor(bRaw) : undefined;
@@ -5310,7 +5428,7 @@ export function apply(ctx) {
       // 尾部倒扫: 默认从最新一条事件 seq 往前; beforeSeq=加载更早(beforeSeq 之前的)
       const items = [];
       const STEP = 200;   // 2026-10-04: 500 → 200（主人实测大跨度区间取不到数据，小步更容易落进有效区）
-      const diagScan = [];   // 🔍 临时诊断：每轮扫了哪个 seq 区间、拿到几条
+      const diagScan = wantDebug ? [] : null;   // 🔍 临时诊断：每轮扫了哪个 seq 区间、拿到几条
         let reachedEnd = false;
       if (afterSeq !== undefined) {
         // ★ 正扫：从 afterSeq+1 扫到最新（升序）—— 只取"比前端已有的更新"的那批
@@ -5342,7 +5460,7 @@ export function apply(ctx) {
         //   主人实测"只显示 9/21 最旧那批"，而单点探针 snap(seq-5,seq) 却能拿到最新 ⇒
         //   怀疑 snapshotEvents 对大跨度区间返回空。这里把每轮的实况记下来，一眼可辨。
         try {
-          if (diagScan.length < 12) diagScan.push({ low, hi: high + 1, got: evs.length })
+          if (diagScan && diagScan.length < 12) diagScan.push({ low, hi: high + 1, got: evs.length })
         } catch { /* ignore */ }
         if (!evs.length) { const all = sess.events; if (Array.isArray(all) && all.length && all.length > low) evs = all.slice(low, high + 1); }
         for (let i = evs.length - 1; i >= 0; i--) {
@@ -5397,33 +5515,37 @@ export function apply(ctx) {
       // 🔍 2026-10-04 临时诊断（主人实测"聊天页只显示最旧的 9/21，刷新也一样"）：
       //   把"后端到底扫到了哪"直接回给前端，免得再靠猜。定位完可删。
       // 🔍 窗口探针：snapshotEvents 到底能往前回溯多少（主人实测单点可读、大跨度读空）
-      let winProbe = null
-      try {
-        const _w = (n) => { try { return snap ? (snap(Math.max(0, sess.seq - n), sess.seq) || []).length : -1 } catch (e) { return -1 } }
-        winProbe = { w100: _w(100), w500: _w(500), w2000: _w(2000), w5000: _w(5000) }
-      } catch (e) { winProbe = String((e && e.message) || e) }
-      let diag = {}
-      try {
-        const _all = Array.isArray(sess.events) ? sess.events : null
-        let _probe = null
+      // ★ 4.5③：诊断探针（4 次窗口快照 + 5 条事件回放 + 一大坨字段）**只在 ?debug=1 时跑**。
+      //   面板正常翻历史根本不需要这些，原来每次翻页都白算一遍（会话越长越贵）。
+      let diag = null
+      if (wantDebug) {
+        let winProbe = null
         try {
-          const _a = snap ? (snap(Math.max(0, sess.seq - 5), sess.seq) || []) : []
-          _probe = { len: _a.length, last3: _a.slice(-3).map((e) => (e && e.type) || '?') }
-        } catch (e) { _probe = 'ERR ' + String((e && e.message) || e) }
-        diag = {
-          sessionId: rec && rec.sessionId ? String(rec.sessionId) : '',
-          seq: sess.seq,
-          eventsLen: _all ? _all.length : -1,
-          snapProbe: _probe,
-          query: { scope, peerId, beforeSeq: beforeSeq === undefined ? null : beforeSeq, afterSeq: afterSeq === undefined ? null : afterSeq, limit },
-          got: items.length,
-          firstText: items.length ? String(items[0].text || '').slice(0, 40) : '',
-          lastText: items.length ? String(items[items.length - 1].text || '').slice(0, 40) : '',
-          reachedEnd,
-          scan: diagScan,
-          win: winProbe,
-        }
-      } catch (e) { diag = { err: String((e && e.message) || e) } }
+          const _w = (n) => { try { return snap ? (snap(Math.max(0, sess.seq - n), sess.seq) || []).length : -1 } catch (e) { return -1 } }
+          winProbe = { w100: _w(100), w500: _w(500), w2000: _w(2000), w5000: _w(5000) }
+        } catch (e) { winProbe = String((e && e.message) || e) }
+        try {
+          const _all = Array.isArray(sess.events) ? sess.events : null
+          let _probe = null
+          try {
+            const _a = snap ? (snap(Math.max(0, sess.seq - 5), sess.seq) || []) : []
+            _probe = { len: _a.length, last3: _a.slice(-3).map((e) => (e && e.type) || '?') }
+          } catch (e) { _probe = 'ERR ' + String((e && e.message) || e) }
+          diag = {
+            sessionId: rec && rec.sessionId ? String(rec.sessionId) : '',
+            seq: sess.seq,
+            eventsLen: _all ? _all.length : -1,
+            snapProbe: _probe,
+            query: { scope, peerId, beforeSeq: beforeSeq === undefined ? null : beforeSeq, afterSeq: afterSeq === undefined ? null : afterSeq, limit },
+            got: items.length,
+            firstText: items.length ? String(items[0].text || '').slice(0, 40) : '',
+            lastText: items.length ? String(items[items.length - 1].text || '').slice(0, 40) : '',
+            reachedEnd,
+            scan: diagScan,
+            win: winProbe,
+          }
+        } catch (e) { diag = { err: String((e && e.message) || e) } }
+      }
       writeJson(res, 200, { ok: true, items, hasMore: !reachedEnd, tailSeq: sess.seq, debug: diag });
     } catch (e) { writeJson(res, 500, { error: String((e && e.message) || e) }); }
   });
@@ -5716,12 +5838,23 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
     // ① 权威: whenIdle —— 回合空闲立即 resolve; 活跃时等 turn/end 后再 resolve
     if (agent && typeof agent.whenIdle === 'function') {
       let idle = false;
+      // ★ 4.5④：`Promise.race` 的裸写法会让超时 timer **一直挂着**（正常返回后还要等满
+      //   TURN_WAIT_MS 才释放）。这里 race 结束后统一 clearTimeout。
+      let timer = null;
+      // ★ 4.5（第三版修正）：**只调一次 whenIdle()** ——
+      //   原来这里挂一次 catch、Promise.race 里又调一次：若 whenIdle() 每次返回新 Promise，
+      //   不仅白挂两份监听，进 race 的那份超时后 reject 依然会触发 UnhandledPromiseRejection。
+      let idleP = null;
+      try { idleP = agent.whenIdle(); } catch (e) { idleP = null; }
+      if (idleP && typeof idleP.catch === "function") { try { void idleP.catch(() => {}); } catch (e) { /* ignore */ } }
       try {
         await Promise.race([
-          agent.whenIdle().then(() => { idle = true; }),
-          new Promise((r) => setTimeout(r, TURN_WAIT_MS)),
+          (idleP || Promise.resolve()).then(() => { idle = true; }),
+          new Promise((r) => { timer = setTimeout(r, TURN_WAIT_MS); }),
         ]);
-      } catch { /* whenIdle 异常按未空闲处理 */ }
+      } catch { /* whenIdle 异常按未空闲处理 */ } finally {
+        if (timer) clearTimeout(timer);
+      }
       if (idle) return true;
     }
     // ② 兜底轮询: 与 QQ 入站 debounce 排队同款(800ms 重查, 等 turn/end), 超 60s 放弃

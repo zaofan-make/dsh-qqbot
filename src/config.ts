@@ -1133,7 +1133,10 @@ const ConfigSchemaRaw: Schema<ImQQBotConfig> = Schema.object({
   directPrompt: Schema.string().description('私聊额外system prompt'),
   textChunkLimit: Schema.number().default(4500).description('单条消息最大字符数'),
   c2cShowBotAvatar: Schema.boolean().default(false).description('私聊出站首行显示机器人头像（官方私聊没有头像，群里才有；默认关）'),
-  streaming: Schema.boolean().default(true).description('是否启用流式输出（群聊始终不启用）'),
+  // ★ 2026-12-10（主人定）：**默认 false** —— 4.1 复活 v2+ 私聊流式之前，
+  //   老用户实际上从来没吃到过流式（v2+ 不发 `assistant/chunk`，buffer 永远空）。
+  //   默认 false = 升级后行为不变；想要的用户在面板里显式打开。
+  streaming: Schema.boolean().default(false).description('是否启用私聊流式输出（默认关；群聊始终不启用）'),
   sessionIdleTimeout: Schema.number().default(30 * 60 * 1000).description('会话闲置超时(ms)'),
   archiveOnNewSession: Schema.boolean().default(true).description('开新档自动归档旧会话(默认开): /new、/bot-new、换模型 fork 出新档时, 把被取代的旧会话写进宿主「已归档」集合, 侧边栏不再堆僵尸档; 旧档仍可被 QQ 消息拉回'),
   sessionIdleTimeoutMin: Schema.number().min(0).max(1440).description('会话空闲多少**分钟**后回收(0=永不回收, 默认30); 面板可改, 优先于 sessionIdleTimeout(毫秒)'),

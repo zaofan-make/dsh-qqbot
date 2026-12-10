@@ -47,25 +47,88 @@ function splitArgs(cmd: string): string[] {
  * 对本地图片自动打标。visionCli 为空时自动探测本机 modlens(仅作一个候选实现);
  * 探测不到/失败 → null(图保持"待整理", 由 agent 视觉工具补——引擎与具体插件解耦)。
  */
+/**
+ * ★★ 4.3：视觉子进程**并发闸**（下沉到这里，一次管住所有调用点）。
+ *
+ * 为什么必须限：`autoTagImage` 每张图起一个**视觉模型子进程**（最重 90s 超时），
+ * 而调用点有两处（`sticker-capture.ts` 收到图时、`channel-tools.ts` 的 list 补标时）。
+ * 群友连发 10 张图 = 10 个模型进程同时跑 ⇒ 宿主机直接卡死。
+ * 上限 2 路 + 有界等待队列（20）：队满直接返回 `null`（调用方按"未打标"处理，下次再试）。
+ */
+const TAG_CONCURRENCY = 2;
+const TAG_QUEUE_MAX = 20;
+let tagRunning = 0;
+const tagWaiters: Array<() => void> = [];
+
+/** 申请一个执行位；队满返回 null（调用方放弃本次打标） */
+function acquireTagSlot(): Promise<void> | null {
+  if (tagRunning < TAG_CONCURRENCY) {
+    tagRunning += 1;
+    return Promise.resolve();
+  }
+  if (tagWaiters.length >= TAG_QUEUE_MAX) return null;
+  return new Promise<void>((resolve) => {
+    tagWaiters.push(() => { tagRunning += 1; resolve(); });
+  });
+}
+
+/** 释放执行位（把队首唤醒） */
+function releaseTagSlot(): void {
+  tagRunning = Math.max(0, tagRunning - 1);
+  const next = tagWaiters.shift();
+  if (next) next();
+}
+
 export async function autoTagImage(localPath: string, visionCli: string, logger?: Logger): Promise<{ tags: string[]; desc: string } | null> {
-  let argv: string[] | undefined;
+  // ★★ 4.3（第二版修正）：**先做廉价的可行性检查，再排队**。
+  //   `sticker_tag` 工具会用 `autoTagImage(p, '')` 触发（让本模块自己探测 CLI），
+  //   若没有可用 CLI 必然返回 null —— 原来它也要先等执行位，
+  //   于是"手动补标"的提示会被前面两个慢任务拖住几十秒。
+  const plan = resolvePlan(localPath, visionCli);
+  if (plan === null) return null;
+  // 排队拿执行位（队满直接放弃，绝不无界堆积）
+  const slot = acquireTagSlot();
+  if (!slot) {
+    logger?.debug?.('[sticker-tagger] 打标队列已满，跳过本次（下次再试）');
+    return null;
+  }
+  await slot;
+  try {
+    return await autoTagImageInner(plan, logger);
+  } finally {
+    releaseTagSlot();
+  }
+}
+
+/** 解析出的执行计划（`bin` + 参数），null = 没有可用 CLI */
+interface TagPlan { bin: string; args: string[] }
+
+/**
+ * ★ 4.3：**廉价的可行性检查**（纯字符串/探测，不起进程）。
+ * 放在排队之前，没 CLI 时立刻返回，不占执行位。
+ */
+function resolvePlan(localPath: string, visionCli: string): TagPlan | null {
   const templ = (visionCli ?? '').trim();
+  let argv: string[] | undefined;
   if (templ) {
     argv = splitArgs(templ.replaceAll('{img}', localPath));
   } else {
     const cli = resolveCli();
-    if (!cli) {
-      logger?.debug?.('[sticker-tagger] 无可用视觉CLI(config.visionCli 为空且未探测到), 跳过自动打标');
-      return null;
-    }
+    if (!cli) return null;
     argv = ['node', cli, 'analyze', '-i', localPath, '--prompt', PROMPT];
   }
   if (!argv || argv.length === 0) return null;
   const bin = argv[0];
   if (!bin) return null;
+  return { bin, args: argv.slice(1) };
+}
+
+/** 真正干活的部分（外层 `autoTagImage` 只负责并发闸） */
+async function autoTagImageInner(plan: TagPlan, logger?: Logger): Promise<{ tags: string[]; desc: string } | null> {
+  const { bin, args } = plan;
   try {
     const stdout = await new Promise<string>((resolve, reject) => {
-      execFile(bin, argv.slice(1), {
+      execFile(bin, args, {
         encoding: 'utf8',
         timeout: 90_000,
         windowsHide: true,

@@ -89,10 +89,21 @@ export declare class StickerStore {
     private items;
     private saveTimer;
     private dirty;
+    /** ★ 4.3：写盘失败后的退避计数（0 = 无退避） */
+    private saveRetryCount;
     readonly dataDir: string;
     constructor(dataDir: string, logger?: Logger | undefined);
     private indexPath;
     private loadIndex;
+    /**
+     * ★★ 4.3（第四版修正）：**写盘 + 退避重试的唯一入口**。
+     *
+     * 第三版把"写盘"放在 `save()` 的定时器里、退避却调 `scheduleSave()` → `flush()`，
+     * 而 `flush()` **吞掉异常** ⇒ 第二次失败后 `saveTimer` 已清空、**不会再续排** ⇒
+     * 磁盘恢复后索引仍停在旧状态（直到新修改 / 卸载 / 退出）。
+     * 现在两者统一走这里：失败 → 递增计数 → 按 `500 * 2^n`（封顶 10s）**继续排**。
+     */
+    private scheduleSave;
     /** 防抖落盘 index.json（写操作先改内存） */
     private save;
     /** 关闭时立即落盘（进程退出兜底） */
@@ -222,4 +233,17 @@ export declare function configureStickerStore(dataDir: string, logger?: Logger, 
 /** 获取图库实例。带 dataDir → 按目录取(不在则容错新建); 带 ns → 按该实例的 primary 取;
  *  无参 → 全局 primary(兼容单账号旧调用)。 */
 export declare function getStickerStore(dataDir?: string, logger?: Logger, ns?: string): StickerStore;
+/**
+ * ★★ 4.3：把所有图库实例的 index 立刻落盘（退出/卸载兜底）。
+ *
+ * 为什么必须有：`StickerStore.save()` 是 **500ms 防抖**的，且定时器 `unref()` 了 ——
+ * 进程退出时它**不会**再触发。没有这个函数的话，最后一次改动（加图/删图/改名）
+ * 在"关闭宿主/卸载插件"时直接丢失，下次启动 index 与磁盘上的图片对不上。
+ *
+ * 调用点（三处，缺一不可）：
+ *   · `bootstrap.ts` 的 `dispose()`（热重建/卸载）
+ *   · `index.ts` 的 `ctx.on('dispose')`（插件销毁）
+ *   · `process.once('exit')`（进程退出，同步兜底）
+ */
+export declare function flushAllStickerStores(): void;
 //# sourceMappingURL=sticker-store.d.ts.map

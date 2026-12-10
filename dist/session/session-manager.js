@@ -467,6 +467,12 @@ export class SessionManager {
             }
             catch (err) {
                 this.lastCreateError = err instanceof Error ? err.message : String(err);
+                // ★★ 4.2：被并发的普通入站请求取代 → 明确返回 superseded，
+                //   **不能**报 rotated（那会让用户以为开新成功、实际还在旧档）。
+                if (err.code === 'SESSION_SUPERSEDED') {
+                    this.logger.warn(`startNewSession: 本次开新被并发请求取代 key=${key}`);
+                    return 'superseded';
+                }
                 this.logger.warn(`startNewSession(rotated) failed: key=${key} err=${err instanceof Error ? err.message : String(err)}`);
                 return 'failed';
             }
@@ -1042,6 +1048,16 @@ export class SessionManager {
     /** 获取或恢复或创建会话（get → resume → create） */
     async getOrCreate(scope, peerId, senderId, replyTarget, opts) {
         const key = this.sessionKey(scope, peerId);
+        /**
+         * ★★ 4.2：进入本次创建时的"代次"。
+         *
+         * 这个函数里有多个 `await`（forkCurrentSession / resume / create），期间**别的调用**
+         * 可能已经把同一个 key 换掉了（最典型：`forceNew` 轮换新档、或并发的普通调用先建完）。
+         * 原来最后是无条件 `bumpEpoch + sessions.set` —— 晚到的旧调用会**覆盖掉新档**，
+         * 表现为"刚 /new 出来的新会话立刻变回旧档"（历史串台、模型/preset 被回滚）。
+         * 所以这里记下入口代次，写回前比对；不一致就丢弃自己建的那份。
+         */
+        let entryEpoch = this.sessionEpoch.get(key) ?? 0;
         const wantCwd = absCwdOf(this.config.cwd) || process.cwd();
         const prevCfg = this.modelResolver.getSessionCfg(key);
         // ── cwd 指纹校验(2026-09-08, 响应上游 issue #43: cwd 改了要能换会话) ──
@@ -1116,7 +1132,12 @@ export class SessionManager {
                 this.modelResolver.setSessionCfg(key, { cwd: wantCwd });
             }
             catch { /* ignore */ }
-            this.logger.info(`getOrCreate(forceNew): 弃档重开 key=${key} new=${rotated}`);
+            // ★★ 4.2（第二版修正）：**轮换时立刻推进代次，并把它当作自己的 entryEpoch**。
+            //   不推进的话：无活跃会话时，普通入站 M1 和 /new 同时进来，两者 entryEpoch 都是 0；
+            //   只要 M1 先完成并 bump 到 1，后完成的 /new 反而会被判"过期"、丢弃自己建的新档、退回旧档
+            //   （而 modelResolver 已经被 /new 改成废弃新 id，旧档还被归档了）。
+            entryEpoch = this.bumpEpoch(key);
+            this.logger.info(`getOrCreate(forceNew): 弃档重开 key=${key} new=${rotated} epoch=${entryEpoch}`);
         }
         // 2026-09-11: 先定 sessionId, 再按「会话级」查模型路由 —— 新会话(sessionId 无 override)回落全局默认
         // ⚠️ 2026-12-06（审计 1.2）：这里必须是 `let` —— 下面 "create 撞已存在" 时会把 id 轮换成新的，
@@ -1234,11 +1255,8 @@ export class SessionManager {
             }
         }
         // ★ 2026-11-15（CodeRabbit）：**新档确实建成功了，这时才归档旧档**。
-        //   放在 forceNew 分支里原来是"先归档再创建"——若 resume/create 全失败，
-        //   旧档已经被藏起来，而实际没有任何新档取代它。
-        if (opts?.forceNew && preRotate && this.config.archiveOnNewSession !== false) {
-            void archiveSessionDurably(this.ctx, preRotate, this.logger);
-        }
+        // ★★ 4.2（第二版修正）：归档挪到**代次校验通过之后**（见下）——
+        //   否则一个被判过期的 forceNew 仍会把正在用的旧档归档。
         const record = {
             sessionKey: key,
             sessionId,
@@ -1255,8 +1273,79 @@ export class SessionManager {
             channelToolsReady: this.lastSetupCtx?.[CTX_TOOLS_READY] === true,
         };
         this.lastSetupCtx = undefined;
+        // ★★ 4.2：**写回前先核对代次**（详见 entryEpoch 注释）。
+        //   不一致 ⇒ 本次创建已过期：拆掉自己建的句柄，返回当前在册的那份（绝不覆盖）。
+        const curEpoch = this.sessionEpoch.get(key) ?? 0;
+        if (curEpoch !== entryEpoch) {
+            this.logger.warn?.(`getOrCreate: 晚到创建已过期（epoch ${entryEpoch} → ${curEpoch}），丢弃本次会话 key=${key} sessionId=${sessionId}`);
+            // ★★ 4.2（第二版修正）：**只在安全时才 cancel** ——
+            //   若走的是 `agents.get(sessionId)` 复用分支（handle === undefined），
+            //   这个 agent 可能正是胜出方在用的同一个，cancel 它会打断正在跑的回合。
+            const curRec = this.sessions.get(key);
+            const safeToKill = handle !== undefined && agent !== curRec?.agent;
+            if (safeToKill) {
+                try {
+                    agent.cancel({ kind: 'user' });
+                }
+                catch { /* 已结束 */ }
+                try {
+                    await (record.handle?.dispose?.() ?? Promise.resolve());
+                }
+                catch { /* ignore */ }
+            }
+            // ★★ 4.2（第五版修正）：**映射修复必须在 forceNew 抛错之前** ——
+            //   反例：普通调用 B 在 forceNew 调用 A 轮换出 ID 之后、A 创建之前读到该 ID；
+            //   B 先创建成功并提交记录；A 的 create 报 already exists 并把映射改成新 ID U；
+            //   A 因 B 已提交而被判过期 —— 如果此时先抛 SESSION_SUPERSEDED，**映射就停在 U**，
+            //   而 B 的记录用的正是 A 轮换出的 ID；B 的记录被回收后，后续消息会恢复 U（空会话）。
+            const latestRec = this.sessions.get(key);
+            // ★★ 4.2（第四版修正）：**恢复持久映射** ——
+            //   普通恢复在 create 返回 already exists 时会把映射改成轮换后的 sessionId（并写盘）。
+            //   若这期间 /new 完成了换代，本次会话被丢弃、但**映射还指着被丢弃的 id**：
+            //   内存记录被回收后 `currentSessionId()` 会读到这个死 id，后续消息会恢复一个
+            //   **新建的空会话**而不是 /new 创建的那个（且该映射已写盘，重启后仍然有效）。
+            //   只在本映射确实指向"我们被丢弃的那个 id"时才恢复，避免误伤无关的 clearModelOverride。
+            if (this.modelResolver.getSessionId(key) === sessionId) {
+                try {
+                    if (latestRec)
+                        this.modelResolver.setSessionId(key, latestRec.sessionId);
+                    else
+                        this.modelResolver.clearSessionId(key);
+                }
+                catch { /* ignore */ }
+            }
+            // forceNew 被取代：**不能**返回旧档（用户会收到"开新成功"的回执，实际还在旧档）
+            if (opts?.forceNew === true) {
+                const err = new Error(`getOrCreate: forceNew 被并发请求取代（epoch ${entryEpoch} → ${curEpoch}）key=${key}`);
+                err.code = 'SESSION_SUPERSEDED';
+                throw err;
+            }
+            if (latestRec) {
+                // 普通调用：后来者的 replyTarget 更新（新 msgId）→ 刷新被动回复锚点，别丢
+                latestRec.replyTarget = replyTarget;
+                latestRec.lastActivity = Date.now();
+                return latestRec;
+            }
+            throw new Error(`getOrCreate: 并发换代后当前会话已不存在（${entryEpoch} → ${curEpoch}）key=${key}`);
+        }
+        // ★ 4.2：**代次校验通过后**才归档旧档（被判过期的 forceNew 不该动旧档）
+        if (opts?.forceNew && preRotate && this.config.archiveOnNewSession !== false) {
+            void archiveSessionDurably(this.ctx, preRotate, this.logger);
+        }
         this.bumpEpoch(key);
         this.sessions.set(key, record);
+        // ★★ 4.2（第五版修正）：**胜出操作提交时确认并持久化自己的 sessionId** ——
+        //   反例：群申请恢复 A 与 /new B 并发；A 因 already exists 把映射改成 U 后先到这里，
+        //   此时 B 尚未提交 ⇒ `latestRec` 为空 ⇒ A 把映射**清掉**。
+        //   B 随后仍能通过代次校验并提交 T，但如果提交时不回写映射，
+        //   会话被空闲回收后 `currentSessionId()` 会回退到派生 ID，而不是用户刚开启的 T。
+        //   所以提交后无条件对齐一次（幂等、代价极小）。
+        try {
+            if (this.modelResolver.getSessionId(key) !== sessionId) {
+                this.modelResolver.setSessionId(key, sessionId);
+            }
+        }
+        catch { /* ignore */ }
         // 修复侧边栏归属(上游 PR #21 移植): 创建/恢复会话后挂到 cwd 对应工作区分组,
         // 防刷新后落 Ungrouped。幂等 + fail-soft(内部全吞), fire-and-forget 不阻塞主链。
         void attachSessionToWorkspaceWithRetry(this.ctx, this.config.cwd, sessionId, this.logger, {
@@ -1719,7 +1808,29 @@ export class SessionManager {
      *  - 去重靠 KV cache: 本次 messages 或会话 surface 已有同 ns+同内容 → 不重复注入;
      *    热更新内容变化 → 注入新版(历史保留旧版, 后续回合靠新版 KV cache)。
      */
+    /**
+     * ★★ 4.2：宿主**根作用域**监听器的 disposer（`agent/created` / `agent/inbox/claimed` / `agent/pre-step`）。
+     *
+     * 这三个挂在 `rootOf(this.ctx)` 上 —— 连插件作用域销毁都**不会**自动回收。
+     * 不拆的话，热重建一次就永久叠一套指向**旧 SessionManager** 的僵尸监听器：
+     *   · 旧实例 sessions 已 clear，却还在 `agent/created` 里跑 applyExtToolVisibility
+     *   · `agent/pre-step` 每步被 N 个已死实例各处理一遍（里面还有 mountChannelTools，纯浪费）
+     */
+    hostListenerDisposers = [];
+    /**
+     * ★★ 4.2（第三版修正）：**已拆卸**。
+     *
+     * 为什么必须有：`disposeAll()` 之后，**在途的入站流程**可能还在 `await ensureChannelTools(...)`，
+     * 恢复后会继续执行 `ensureGroupRules(record)` —— 若只靠"复位 __rulesMounted"来允许重挂，
+     * 旧 manager 会**重新挂上 3 个根监听器**，而网关的幂等 dispose 不会再来清它们。
+     * 热重建后旧实例因此继续参与工具注册和 pre-step 处理（僵尸）。
+     * 现在改成：拆卸后**永不允许**再挂，在途流程看到 disposed 直接退出。
+     */
+    disposed = false;
     async ensureGroupRules(_record) {
+        // ★ 4.2（第三版修正）：已拆卸 → 绝不再挂监听器（在途入站恢复后会走到这里）
+        if (this.disposed)
+            return;
         // issue #64: cordis ≥ 4.0.0-rc.12 移除了 ctx.root，读它直接抛错；
         // 原来这处被 `?.catch?.(()=>{})` 吞掉 ⇒ 群守则/工具表注入**静默失效**。统一走 rootOf()。
         const hostCtx = rootOf(this.ctx);
@@ -1735,7 +1846,22 @@ export class SessionManager {
         //   从"只覆盖插件自己建的会话"扩到"任何途径出现的会话"。
         //   注意：此时 agent 的 setup 可能还没完全跑完，`agent.ctx` 也许拿不到 tools 服务 ——
         //   `applyExtToolVisibility` 内部 fail-soft，失败不要紧：下面的 claimed / pre-step 仍会兜底重试。
-        hostCtx.on('agent/created', (payload) => {
+        /**
+         * 包一层 `hostCtx.on`：**自动收下 disposer**（见 hostListenerDisposers 注释）。
+         * 用包装器而不是逐个 `track(hostCtx.on(...))`，是因为 pre-step 的回调有上百行、
+         * 手工配对括号极易出错（实测扫错过一次）。
+         */
+        const onHost = (event, fn) => {
+            try {
+                const ret = hostCtx.on?.(event, fn);
+                if (typeof ret === 'function')
+                    this.hostListenerDisposers.push(ret);
+            }
+            catch { /* 挂不上就算了（宿主版本差异），不影响主链 */ }
+        };
+        onHost('agent/created', (payload) => {
+            if (this.disposed)
+                return; // ★ 4.2：已拆实例不再处理（防已入队的同步派发触发死实例）
             try {
                 const ag = payload?.agent;
                 if (!ag)
@@ -1766,7 +1892,9 @@ export class SessionManager {
             }
             catch { /* 注册失败不影响建 agent */ }
         });
-        hostCtx.on('agent/inbox/claimed', (payload) => {
+        onHost('agent/inbox/claimed', (payload) => {
+            if (this.disposed)
+                return; // ★ 4.2：同上
             const agent0 = payload?.agent;
             // ★ 2026-10-28（主人抓到）：扩展工具的注册 + 剪枝也放这里 —— 宿主是
             //   claim → assemble(工具表快照) → pre-step，放在 pre-step 会**晚一个 step**
@@ -1851,7 +1979,10 @@ export class SessionManager {
             }
             catch { /* ignore */ }
         });
-        hostCtx.on('agent/pre-step', async (payload, next) => {
+        onHost('agent/pre-step', async (payload, next) => {
+            // ★ 4.2：已拆实例直接放行（绝不能 return，否则会吞掉宿主的 step 链）
+            if (this.disposed)
+                return next();
             // ★ 2026-10-10 主人要的"暴露给全部会话"：把 expose:'all' 的扩展工具挂到**插件根作用域**。
             //   ⚠️ 必须放在**最外层、无条件**执行 —— 它跟"无上下文模式"无关，任何会话的每一步都该保证注册到位。
             //   （人家最初把它塞进了下面的条件分支 ⇒ 条件不满足就永不执行 ⇒ 工具谁都看不到，连自己都看不见。）
@@ -2081,17 +2212,20 @@ export class SessionManager {
                                     if (checkReadySummarySlot(drS, sk0, sidS) === 'free') {
                                         // ★ Write-Ahead：只有 `stage:'pre-trim'` 且 anchor **已不在 surface** 的项才算"裁完了"，
                                         //   可以提升；anchor 还在 = 上次没裁成（会走正常裁剪流程），这里跳过。
+                                        // ★★ 2026-12-10（PR #130 漏网实锤）：读不到 / 不是数组时返回 **null（未知）**，
+                                        //   绝不能返回 `[]` —— `[].includes(x)` 恒 false ⇒ `!includes` 恒 true ⇒
+                                        //   把「anchor 还在 surface」误判成「已裁完」，提前解锁未交付的摘要。
                                         const nodesS = (() => {
                                             try {
                                                 const n = agent?.session?.surface?.nodes;
-                                                return Array.isArray(n) ? n : [];
+                                                return Array.isArray(n) ? n : null;
                                             }
                                             catch {
-                                                return [];
+                                                return null;
                                             }
                                         })();
                                         const promotable = np.state.items.find((it) => it.stage !== 'pre-trim'
-                                            || (typeof it.droppedAnchorId === 'number' && !nodesS.includes(it.droppedAnchorId)));
+                                            || (nodesS !== null && typeof it.droppedAnchorId === 'number' && !nodesS.includes(it.droppedAnchorId)));
                                         const head = promotable;
                                         if (head) {
                                             if (promoteContextSummary(drS, sk0, sidS, head)) {
@@ -3401,6 +3535,20 @@ export class SessionManager {
         this.logger.info(`session removed: key=${key}`);
     }
     async disposeAll() {
+        // ★★ 4.2（第三版修正）：**先置拆卸标志**（在途流程据此提前退出，不再重挂）
+        this.disposed = true;
+        // ★★ 4.2：逆序摘掉根作用域监听器（放在最前面 —— 先切断事件源再拆会话）
+        for (let i = this.hostListenerDisposers.length - 1; i >= 0; i -= 1) {
+            const off = this.hostListenerDisposers[i];
+            if (typeof off !== 'function')
+                continue;
+            try {
+                off();
+            }
+            catch { /* 单个失败不影响其余 */ }
+        }
+        this.hostListenerDisposers.length = 0;
+        // ⚠️ **不要**复位 __rulesMounted —— 见 `disposed` 注释：复位会让在途入站重挂已拆实例的监听器。
         this.evictor.dispose();
         const records = [...this.sessions.values()];
         this.sessions.clear();

@@ -1057,7 +1057,7 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
                         if (sess && typeof sess.append === 'function' && !skipSilentAppend(ag, logger, '价值评分')) {
                             if (typeof ag?.whenIdle === 'function') {
                                 try {
-                                    await Promise.race([ag.whenIdle(), new Promise((r) => setTimeout(r, 60_000))]);
+                                    await raceWithTimeout(ag.whenIdle(), 60_000);
                                 }
                                 catch { /* 超时继续追加 */ }
                             }
@@ -1138,7 +1138,7 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
                 // 🔒 等 LLM 回合结束再 append(主人硬约束 2026-09-09): 回合活跃时严禁 append(拆散 tool_calls 坏记录)
                 if (typeof a.whenIdle === 'function') {
                     try {
-                        await Promise.race([a.whenIdle(), new Promise((r) => setTimeout(r, 60_000))]);
+                        await raceWithTimeout(a.whenIdle(), 60_000);
                     }
                     catch { /* 超时/异常放弃写回 */ }
                 }
@@ -1899,10 +1899,9 @@ async function resolveOwnerDisplayName(manager, ownerOpenid, groupOpenid) {
                 if (!ga || typeof ga.getUserInfo !== 'function')
                     return { name: '', memberNick: '', nicks };
                 // 有界等待：名字只是锦上添花，不能让首条入站被拖住
-                const r = (await Promise.race([
-                    ga.getUserInfo(oid),
-                    new Promise((resolve) => setTimeout(() => resolve(undefined), 3000)),
-                ]));
+                // ★ 评审 Minor：用 raceWithTimeout（它会在 race 结束后 clearTimeout，
+                //   原来 3s timer 正常返回后还挂着）
+                const r = (await raceWithTimeout(ga.getUserInfo(oid), 3000));
                 const nm = r && r.ok === true ? String(r.data?.username ?? '').trim() : '';
                 return { name: nm, memberNick: '', nicks };
             }
@@ -2302,5 +2301,27 @@ const SENDER_SHORT_ID_LEN = 8;
 /** 无昵称时用 openid 前 N 位作为匿名标识 */
 function shortSenderId(senderId) {
     return senderId.slice(0, SENDER_SHORT_ID_LEN);
+}
+/**
+ * 有界等待：`Promise.race([p, timeoutPromise])` 的裸写法会让超时 timer **一直挂着**
+ * （正常返回后还要等 60s 才释放；长跑下来会攒一堆无主 timer）。
+ * 这里在 race 结束后统一 `clearTimeout`，并保持"超时返回 undefined"的语义。
+ */
+async function raceWithTimeout(p, ms) {
+    // ★ 4.5（第二版修正）：**吞掉原 Promise 的晚到 rejection** ——
+    //   超时返回后如果 `p` 稍后 reject，会变成 UnhandledPromiseRejection（Node 会打警告/可能崩）。
+    //   `void p.catch()` 只挂一个空处理器，不影响 Promise.race 里 p 本身的 reject 传播。
+    void p.catch(() => { });
+    let timer;
+    try {
+        return await Promise.race([
+            p,
+            new Promise((resolve) => { timer = setTimeout(() => resolve(undefined), ms); }),
+        ]);
+    }
+    finally {
+        if (timer)
+            clearTimeout(timer);
+    }
 }
 //# sourceMappingURL=inbound.js.map

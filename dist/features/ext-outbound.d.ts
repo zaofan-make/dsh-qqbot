@@ -340,6 +340,18 @@ export declare function notifyOutboundSent(result: OutboundSentResult, owner?: u
  */
 skip?: readonly string[]): Promise<void>;
 export declare function listOutboundExtensions(): OutboundExtension[];
+/**
+ * ★★ 4.1（第二版修正）：**当前是否有启用的出站扩展**。
+ *
+ * 为什么流式必须问这一句：`StreamingWriter` 直接把增量 `update()` 到平台，
+ * **不经过** `sendRichOutbound()` —— 而 `rewrite()` / `annihilate()` / `transform()`
+ * 全都挂在那条路上（`docs/extension-contract.md` 明确约定"每条消息发送前运行出站扩展"）。
+ * 装了出站扩展的实例，流式会让扩展**完全失效**（包括查重扩展 annihilate 掉正文）。
+ *
+ * 取舍：有出站扩展 → 私聊**回落完整正文静态路径**（100% 保留扩展语义）；
+ *   没装 → 正常流式。这比"流式里跑一遍扩展"安全得多（流式是增量，扩展要完整正文）。
+ */
+export declare function hasActiveOutboundExtensions(): boolean;
 /** 改文件 + tools_reload = 复位通道 */
 export declare function resetOutboundBreaker(name?: string): void;
 /** 由 bootstrap 按配置设置（每个实例各自一份，互不影响） */

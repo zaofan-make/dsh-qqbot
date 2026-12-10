@@ -28,6 +28,36 @@ const NL = String.fromCharCode(10);
 
 /** 文件路径 → 常开的写入流（Map 迭代顺序＝打开顺序，最旧的在前） */
 const streams = new Map<string, WriteStream>();
+/**
+ * ★★ 4.5（第二版修正）：按路径的**写入代次**。
+ *
+ * `compactLedgerFile` 用它判断"等待关流期间有没有新写入"：
+ * 只看 `hasActiveStream` 不够 —— `flushAll` / `MAX_STREAMS` 淘汰 / `forgetDirTree`
+ * 都会把流从表里摘掉，但文件可能仍有未落盘的写入。记代次后，只要等待期间发生过
+ * `appendLine`，代次就变了，压缩直接放弃本轮（下次再试）。
+ */
+const appendGen = new Map<string, number>();
+
+/**
+ * ★★ 4.5（第三版修正）：**已 end() 但还没触发 `close` 的流**（按路径）。
+ *
+ * 反例：`closeFileAsync` 超时返回 `false` 后，如果把这条流**从所有登记里删掉**，
+ *   后续调用就找不到它了 —— 再追加 200 条会新建 S2、再压一次；只要 S2 关闭成功、
+ *   且第二轮等待期间没有新追加，守卫全部通过 ⇒ 压缩替换文件 ⇒ **S1 的迟到写入落进旧 inode**。
+ *   所以超时**不能丢弃登记**，要让后续 `closeFileAsync` 把历史未完成的一起等。
+ */
+const closingStreams = new Map<string, Set<WriteStream>>();
+
+/** ★ 4.5（第四版修正）：出过错的流（`close` 时可能已 `closed=true`，靠它判失败） */
+const erroredStreams = new WeakSet<WriteStream>();
+
+/** ★ 4.5（第六版修正）：已经挂过"最终摘表"监听的流（防每次超时重复 once） */
+const finalPruneHooked = new WeakSet<WriteStream>();
+
+/** 读取某路径的写入代次（`compactLedgerFile` 用） */
+export function appendGenOf(file: string): number {
+  return appendGen.get(file) ?? 0;
+}
 
 /**
  * 同时打开的写入流上限（CodeRabbit 审查指出）。
@@ -136,8 +166,15 @@ export function appendLine(file: string, line: string): void {
       ensureDir(dirname(file));
       s = createWriteStream(file, { flags: 'a' });
       // 流坏了就从表里摘掉，下次重新开（不然会一直往死流里写）
+      // ★★ 4.5（第二版修正）：**按对象身份删，不能按路径删** ——
+      //   `closeFileAsync` 会先把这条流从表里摘掉再等它关闭；等待期间同一路径可能被
+      //   `appendLine` 新建了另一条流 S2。此时若 S1 迟到触发 error，按路径 delete 会把
+      //   **S2 的登记也删掉** ⇒ `hasActiveStream` 返回 false ⇒ 压缩守卫误判通过 ⇒
+      //   S2 还在排队的写入落到被 rename 掉的旧 inode（数据丢）。
+      const created = s;
       s.on('error', () => {
-        streams.delete(file);
+        erroredStreams.add(created);
+        if (streams.get(file) === created) streams.delete(file);
       });
       streams.set(file, s);
     } catch {
@@ -146,10 +183,124 @@ export function appendLine(file: string, line: string): void {
   }
   try {
     s.write(text.endsWith(NL) ? text : text + NL);
+    appendGen.set(file, (appendGen.get(file) ?? 0) + 1);
     touchIdle(file);
   } catch {
     streams.delete(file);
   }
+}
+
+/**
+ * 关闭流并**等待真正 `close`**（异步版，评审 Minor）。
+ *
+ * `closeFile()` 里的 `s.end()` 是异步的：数据虽已 `fsync` 到盘，
+ * 但 **fd 还开着** —— Windows 上紧接着 `renameSync` 覆盖这个文件会撞 `EBUSY`。
+ * 压缩/滚动这类"要读盘再替换"的路径必须先 `await` 它的完成。
+ *
+ * @returns **是否真的关闭了**（`true` = 已 close；`false` = 出错或 1s 超时放弃）
+ *
+ * ★★ 4.5（第二版修正）：原来返回 `void`，调用方无法区分"已关闭"和"超时放弃" ——
+ *   而超时放弃时文件可能还有未落盘的写入，压缩继续 read+rename 就会把尾行写进旧 inode。
+ */
+export function closeFileAsync(file: string): Promise<boolean> {
+  const it = idleTimers.get(file);
+  if (it) { clearTimeout(it); idleTimers.delete(file); }
+
+  // ★★ 4.5（第三版修正）：把"当前活动流"移进 closingStreams，和历史未完成的一起等。
+  //   超时**不丢弃登记** —— 否则后续调用找不到那条还在关闭中的流，压缩守卫会误判通过。
+  const set = closingStreams.get(file) ?? new Set<WriteStream>();
+  const active = streams.get(file);
+  if (active) {
+    streams.delete(file);
+    const st0 = active as unknown as { destroyed?: boolean; closed?: boolean };
+    // ★★ 4.5（第七版修正）：**所有尚未 `closed` 的活动流都要纳入等待集合** ——
+    //   反例：前一次写入 EIO 后，流可能 `destroyed=true && closed=false` 却仍在 `streams` 里。
+    //   下一次追加达到压缩阈值时，若跳过它并立刻返回 `true`，调用方就会在**实际关闭之前**
+    //   继续读盘 + 替换文件（代次没变、活动登记又被删了，守卫拦不住）。
+    //   `fsync` / `end()` 只对**还没 destroyed** 的流执行（已销毁的不能再碰）。
+    if (!st0.closed) {
+      if (!st0.destroyed) {
+        try {
+          const fd = (active as unknown as { fd?: number }).fd;
+          if (typeof fd === 'number' && fd >= 0) fsyncSync(fd);
+        } catch { /* 刷不动也只能继续 */ }
+        try { active.end(); } catch { /* 下面靠 close 事件兜 */ }
+      }
+      set.add(active);
+    }
+  }
+  if (set.size === 0) {
+    closingStreams.delete(file);
+    return Promise.resolve(true);
+  }
+  closingStreams.set(file, set);
+
+  return new Promise<boolean>((resolve) => {
+    let done = false;
+    let sawError = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const listeners: Array<{ st: WriteStream; onClose: () => void; onErr: () => void }> = [];
+    const finish = (ok: boolean): void => {
+      if (done) return;
+      done = true;
+      if (timer) clearTimeout(timer);
+      for (const l of listeners) {
+        try { l.st.off('close', l.onClose); l.st.off('error', l.onErr); } catch { /* ignore */ }
+      }
+      resolve(ok);
+    };
+    // ★★ 4.5（第六版修正）：**只按 `closed` 摘表** ——
+    //   `autoDestroy` 后流可能 `destroyed=true` 但 `closed=false`（实际关闭还没完成）。
+    //   按 `destroyed` 摘表会让它在下一轮等待里被提前删掉，于是 S2 正常关闭后这里返回 `true`，
+    //   而 S1 的关闭其实还没完成 ⇒ `chat-ledger` 继续读盘 + 替换文件（本该放弃本轮）。
+    const pruneClosed = (): void => {
+      for (const st of [...set]) {
+        const x = st as unknown as { closed?: boolean };
+        if (x.closed) set.delete(st);
+      }
+      if (set.size === 0) closingStreams.delete(file);
+    };
+    // ★ 4.5（第四版修正）：**error 一律返回 false** ——
+    //   原来 error 与 close 共用 check()，而 EIO 时流可能已经 `closed=true` ⇒ check() 摘掉它
+    //   并 resolve(true) ⇒ 绕过 chat-ledger 的失败分支，让本该中止的压缩继续跑。
+    const onErr = (st: WriteStream): void => {
+      sawError = true;
+      erroredStreams.add(st);
+      pruneClosed();
+      if (set.size === 0) finish(false);
+    };
+    // ★★ 4.5（第五版修正）：**正常关闭必须 finish(true)** ——
+    //   上一版把 selfClean 写成"只摘表不 finish"，于是正常 close 后 Promise 一直等到 1s 定时器
+    //   才返回 `false` ⇒ `chat-ledger.ts` 每次都跳过压缩 ⇒ 台账持续追加不去重。
+    //   （这是"每满 200 条就压缩"的核心路径，等于压缩功能整个失效。）
+    const onClose = (): void => {
+      pruneClosed();
+      if (set.size === 0) finish(!sawError);
+    };
+    // ★ 4.5（第五版修正）：**超时后仍要保留一个独立的摘表监听器** ——
+    //   原来 finish 会把所有监听器 `off()` 掉，超时后流真正关闭时没人再从 closingStreams 摘它
+    //   ⇒ 集合永久强引用已关闭的流。
+    const pruneOnly = (): void => { pruneClosed(); };
+    for (const st of set) {
+      if (erroredStreams.has(st)) sawError = true;
+      const errCb = (): void => onErr(st);
+      listeners.push({ st, onClose, onErr: errCb });
+      try { st.once('close', onClose); } catch { /* ignore */ }
+      try { st.once('error', errCb); } catch { /* ignore */ }
+      // ★★ 4.5（第六版修正）：**每个流只挂一次最终清理** ——
+      //   原来每次超时都 `once` 一次，`finish()` 又不会摘它 ⇒ 连续 N 轮超时就是 N 个监听器
+      //   （兔子实测 12 轮后触发 MaxListenersExceededWarning）。用 WeakSet 去重。
+      if (!finalPruneHooked.has(st)) {
+        finalPruneHooked.add(st);
+        try { st.once('close', pruneOnly); } catch { /* ignore */ }
+      }
+    }
+    pruneClosed();
+    if (set.size === 0) { finish(!sawError); return; }
+    // 超时 → false，但 **set 保留在 closingStreams 里**（下次调用会继续等这些流）
+    timer = setTimeout(() => finish(false), 1000);
+    (timer as unknown as { unref?: () => void }).unref?.();
+  });
 }
 
 /** 全部冲刷关闭（进程退出前用；best effort，不强求 fsync） */

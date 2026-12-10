@@ -14,8 +14,9 @@
  *
  * ⚠️ 本地手改功能（fork 新增）：维护清单见工作区根《插件改动维护注意事项.md》。
  */
-import { readFileSync, statSync, writeFileSync, renameSync } from 'node:fs';
-import { appendLine, closeFile } from '../shared/async-append.js';
+import { readFileSync, statSync, writeFileSync } from 'node:fs';
+import { appendGenOf, appendLine, closeFile, closeFileAsync, hasActiveStream } from '../shared/async-append.js';
+import { writeTextAtomic } from '../shared/debounced-json.js';
 import { join } from 'node:path';
 
 // 台账自动去重(2026-09-07 主人定): append 照旧(简单并发安全), 文件每攒 COMPACT_EVERY 条自动压缩一次,
@@ -28,9 +29,28 @@ function ledgerKeyOf(o: { scope?: string; id?: string; gid?: string; mid?: strin
   if (o.gid && o.mid) return o.gid + ':' + o.mid;
   return '';
 }
-function compactLedgerFile(file: string): void {
-  appendCount.set(file, 0);
+/** 正在压缩的文件（防重入：压缩期间又攒满 200 条不叠加第二个压缩） */
+const compacting = new Set<string>();
+async function compactLedgerFile(file: string): Promise<void> {
+  if (compacting.has(file)) return;
+  compacting.add(file);
   try {
+    appendCount.set(file, 0);
+    // ★★ 评审实锤（4.5 ⑤）：**先等流真正关闭，再读盘**。
+    //   原来先 `readFileSync` 后 `closeFile`：`s.end()` 是异步的 ⇒
+    //     ① 读到的是没刷盘的旧内容（会截掉刚写入的尾行）；
+    //     ② 紧接着 `renameSync` 时旧 fd 还开着，Windows 上会撞 EBUSY。
+    // ★★ 4.5（第二版修正）：**记下代次再等关流** ——
+    //   只看 `hasActiveStream` 不够：`flushAll` / `MAX_STREAMS` 淘汰 / `forgetDirTree`
+    //   都会把流从表里摘掉，但文件可能仍有未落盘的写入。代次变了就说明等待期间有过
+    //   `appendLine`，本轮直接放弃（下次再压）。
+    const gen0 = appendGenOf(file);
+    // ★ 4.5：`closeFileAsync` 现在返回**是否真的关闭** —— 超时/出错时放弃本轮，
+    //   否则继续 read+rename 会把还没落盘的尾行写进被替换掉的旧 inode。
+    if (!(await closeFileAsync(file))) return;
+    if (appendGenOf(file) !== gen0) return;
+    // 等待期间如果该文件又被 `appendLine` 重开了流 → 放弃本轮替换（绝不丢数据，下次再压）
+    if (hasActiveStream(file)) return;
     const raw = readFileSync(file, 'utf8');
     const map = new Map<string, unknown>();
     for (const l of raw.split(NL)) {
@@ -51,16 +71,18 @@ function compactLedgerFile(file: string): void {
     //   （读取方一律按 ts 自己排）。Map 的插入顺序天然稳定，直接用即可，
     //   省掉一次 O(n log n) —— 这条路径每 200 次追加会跑一次，人多的实例上能明显省。
     const out = [...map.values()].map((o) => JSON.stringify(o)).join(NL) + NL;
-    closeFile(file); // ★ 重写前必须关流（否则旧 fd 会写到被 rename 掉的旧文件）
-    const tmp = file + '.tmp-' + Date.now();
-    writeFileSync(tmp, out, 'utf8');
-    renameSync(tmp, file);
-  } catch { /* 压缩失败不影响主链 */ }
+    // ★ 4.5（第二版修正）：**用统一的原子写**（tmp + rename + EBUSY 重试 + finally 清理）——
+    //   原来手写 tmp/rename，写失败会留 `.tmp-*` 垃圾，Windows 上也没重试。
+    writeTextAtomic(file, out);
+  } catch { /* 压缩失败不影响主链 */ } finally {
+    compacting.delete(file);
+  }
 }
 function noteLedgerAppend(file: string): void {
   const n = (appendCount.get(file) || 0) + 1;
   appendCount.set(file, n);
-  if (n >= COMPACT_EVERY) compactLedgerFile(file);
+  // 压缩是异步的（要等流关闭），这里 fire-and-forget；内部有防重入锁
+  if (n >= COMPACT_EVERY) void compactLedgerFile(file);
 }
 import type { MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
 
@@ -221,6 +243,10 @@ export function removeGroupMember(dataDir: string, gid: string, mid: string): vo
     if (removed > 0) {
       closeFile(p);
       writeFileSync(p, kept.join('\n').replace(/\n{2,}/g, '\n').trimEnd() + (kept.length ? '\n' : ''), 'utf8');
+      // ★ 评审 Minor：删除后**同步失效索引缓存** —— 否则 `appendGroupMember` 增量写进来的
+      //   旧昵称还会被 dirty 新鲜期保住，查到一个已经退群的人。
+      const hit = memberNameCache.get(p);
+      if (hit) hit.index.delete(`${gid}\u0000${mid}`);
     }
   } catch { /* 忽略 */ }
 }
