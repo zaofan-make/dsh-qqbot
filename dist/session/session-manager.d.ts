@@ -327,6 +327,15 @@ export declare class SessionManager {
      *  - 去重靠 KV cache: 本次 messages 或会话 surface 已有同 ns+同内容 → 不重复注入;
      *    热更新内容变化 → 注入新版(历史保留旧版, 后续回合靠新版 KV cache)。
      */
+    /**
+     * ★★ 4.2：宿主**根作用域**监听器的 disposer（`agent/created` / `agent/inbox/claimed` / `agent/pre-step`）。
+     *
+     * 这三个挂在 `rootOf(this.ctx)` 上 —— 连插件作用域销毁都**不会**自动回收。
+     * 不拆的话，热重建一次就永久叠一套指向**旧 SessionManager** 的僵尸监听器：
+     *   · 旧实例 sessions 已 clear，却还在 `agent/created` 里跑 applyExtToolVisibility
+     *   · `agent/pre-step` 每步被 N 个已死实例各处理一遍（里面还有 mountChannelTools，纯浪费）
+     */
+    private readonly hostListenerDisposers;
     ensureGroupRules(_record: SessionRecord): Promise<void>;
     /**
      * 主人 openid 白名单（config.groupAdmin.owners）。

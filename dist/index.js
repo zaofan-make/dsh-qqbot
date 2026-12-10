@@ -27,6 +27,7 @@ import { clearQunLoginOwner, disposeQunLogin, setQunLoginOwner } from './feature
 import { flushAffinity } from './features/local-signals.js';
 import { flushAttitude } from './features/attitude.js';
 import { flushIntimacy } from './features/intimacy-ledger.js';
+import { flushAllStickerStores } from './features/sticker-store.js';
 // ⚠️ @deepseek-ai/dsh-settings 的"注册 Web 可视化设置"入口在 harness 各版本间有差异：
 //   - rc.2 及更早：模块顶层具名导出 installSettingsSection(ctx, ns, schema, entry, hooks)
 //   - alpha / 0.1.2 线：改为 ctx.settings 服务，方法 installSection(ctx, ns, schema, entry, hooks)
@@ -76,6 +77,8 @@ export async function apply(ctx, config) {
             flushAffinity();
             flushAttitude();
             flushIntimacy();
+            // ★ 4.3：图库 index 也是防抖落盘（500ms + unref 定时器），退出时不会自己写 —— 同步刷一次
+            flushAllStickerStores();
         }
         catch { /* 清理失败不阻断卸载 */ }
     });

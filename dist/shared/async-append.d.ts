@@ -12,6 +12,16 @@ export declare function hasActiveStream(file: string): boolean;
 export declare function closeFile(file: string): void;
 /** 追加一行（自动补换行、自动建目录）。出错只丢这一条，不抛。 */
 export declare function appendLine(file: string, line: string): void;
+/**
+ * 关闭流并**等待真正 `close`**（异步版，评审 Minor）。
+ *
+ * `closeFile()` 里的 `s.end()` 是异步的：数据虽已 `fsync` 到盘，
+ * 但 **fd 还开着** —— Windows 上紧接着 `renameSync` 覆盖这个文件会撞 `EBUSY`。
+ * 压缩/滚动这类"要读盘再替换"的路径必须先 `await` 它的完成。
+ *
+ * @returns 流本来就沒开 / 已关闭时立刻 resolve；最多等 1s（防流卡死拖住压缩）
+ */
+export declare function closeFileAsync(file: string): Promise<void>;
 /** 全部冲刷关闭（进程退出前用；best effort，不强求 fsync） */
 export declare function flushAll(): void;
 //# sourceMappingURL=async-append.d.ts.map

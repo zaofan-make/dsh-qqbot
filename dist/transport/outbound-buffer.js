@@ -327,6 +327,12 @@ export class OutboundBuffer {
     /** 缓冲过大只告警一次（见 append 的注释） */
     warnedBig = false;
     flushing = false;
+    /**
+     * ★ 4.1：`StreamingWriter.finish()` **只能调一次**。
+     *   finish 之后再来的 chunk 走不了流式（流已终结），必须改走静态发送 ——
+     *   原来每次都调 `finish()`，第二次会拿到 `!shouldFallback` 然后**把新 chunk 吞掉**。
+     */
+    writerFinished = false;
     writer;
     constructor(record, bot, limit, logger, streamingEnabled, cwd = undefined, resolveTarget, 
     /** 逐文本块目标(2026-09-10 passive 收尾; 正文块>5 第6块起转主动) */
@@ -387,7 +393,10 @@ export class OutboundBuffer {
      */
     append(text) {
         this.buffer += text;
-        this.writer?.append(text);
+        // ★ 4.1：writer 已 finish / 已 abort 之后不能再 append（流已终结），
+        //   只累到静态 buffer，由下一轮 flush 静态发出。
+        if (this.writer && !this.writerFinished)
+            this.writer.append(text);
         if (this.buffer.length > OUTBOUND_BUFFER_WARN_BYTES && !this.warnedBig) {
             this.warnedBig = true;
             try {
@@ -400,37 +409,63 @@ export class OutboundBuffer {
     get text() {
         return this.buffer;
     }
-    /** 发送所有累积文本：流式优先，降级静态 */
+    /**
+     * 发送所有累积文本：流式优先，降级静态。
+     *
+     * ★★ 4.1 重写（评审「坑 1」第 5 点）：原来 `finally { this.buffer = '' }` 会连
+     *   **`await` 期间新 append 进来的 chunk 一起清掉**（发送慢时必然丢正文）。
+     *   现在改成：
+     *     ① 开头**原子取出**当前 buffer（发送期间新来的进新的 buffer）；
+     *     ② `writer.finish()` 只调一次（`writerFinished`）；
+     *     ③ 发送完**复查** buffer，非空就继续刷下一批。
+     */
     async flush() {
         if (this.flushing || !this.buffer.trim())
             return;
         this.flushing = true;
         try {
-            if (this.writer) {
-                await this.writer.finish();
-                // 流式成功（未降级）→ 直接返回
-                if (!this.writer.shouldFallback)
-                    return;
+            // 上限防"发送期间无限产出"导致的死循环（正常远达不到）
+            for (let round = 0; round < 10; round += 1) {
+                const pending = this.buffer;
+                this.buffer = ''; // ★ 先取出：这期间 append 的会进新 buffer
+                if (!pending.trim())
+                    break;
+                let streamed = false;
+                if (this.writer && !this.writerFinished) {
+                    this.writerFinished = true; // ★ 只 finish 一次
+                    await this.writer.finish();
+                    // 流式成功（未降级）→ 这一批已经由 writer 增量发出去了
+                    if (!this.writer.shouldFallback)
+                        streamed = true;
+                }
+                if (!streamed) {
+                    // 降级 / writer 已终结：静态发送这一批（富媒体感知）
+                    // ★ 2026-11-19 issue #72：这条路径**不经** OutboundRouter.send()，必须自己洗一遍。
+                    const outText = this.stripFn ? this.stripFn(pending) : pending;
+                    if (outText.trim()) {
+                        await sendRichOutbound(this.bot, this.record.replyTarget, outText, this.limit, this.cwd, (m) => this.logger.error(m), this.resolveTarget, this.chunkTarget, this.onBlockSent, this.refLookup, undefined, { source: 'assistant/message', ...(this.extCaps ?? {}) });
+                    }
+                }
+                if (!this.buffer.trim())
+                    break; // 没有新 chunk 了 → 收工
             }
-            // 降级：静态发送（writer 不存在 or 流式失败）→ 富媒体感知发送
-            // ★ 2026-11-19 issue #72：这条路径**不经** OutboundRouter.send()，必须自己洗一遍。
-            const outText = this.stripFn ? this.stripFn(this.buffer) : this.buffer;
-            if (!outText.trim())
-                return; // 洗完全是空（只剩时间头/占位符）→ 这条不发
-            await sendRichOutbound(this.bot, this.record.replyTarget, outText, this.limit, this.cwd, (m) => this.logger.error(m), this.resolveTarget, this.chunkTarget, this.onBlockSent, this.refLookup, undefined, { source: 'assistant/message', ...(this.extCaps ?? {}) });
         }
         catch (err) {
             this.logger.error(`im-qqbot: flush failed: ${err instanceof Error ? err.message : String(err)}`);
         }
         finally {
-            this.buffer = '';
             this.flushing = false;
         }
     }
     /** 取消（异常/丢弃），中止流式并清空缓冲 */
     cancel() {
-        this.writer?.abort();
+        try {
+            this.writer?.abort();
+        }
+        catch { /* 已结束 */ }
         this.buffer = '';
+        // ★ 4.1：标记 writer 已终结 —— 之后即使还有 `append()`（重试的旧帧晚到）也不会再喂给已中止的流
+        this.writerFinished = true;
     }
 }
 //# sourceMappingURL=outbound-buffer.js.map

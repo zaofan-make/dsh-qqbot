@@ -14,7 +14,8 @@ import { setMaterialTargetFactory } from './features/md-media-rewrite.js';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { join, dirname, resolve } from 'node:path';
-import { dshHomePath } from './shared/utils.js';
+import { dshHomePath, resolveProfileName } from './shared/utils.js';
+import { nsPathsOf } from './features/ns-guard.js';
 import { isContradictoryReplyFalse } from './shared/reply-gate-reason.js';
 import { dataRootOf } from './gateway/data-root.js';
 import { getStickerStore } from './features/sticker-store.js';
@@ -3109,15 +3110,18 @@ export async function apply(ctx, opts) {
         },
         execute: async (args) => {
             try {
-                const prof = process.env.DSH_PROFILE || 'web';
-                const base = dshHomePath('qqbot-settings', prof);
-                let file = join(base, 'im-qqbot-2.json');
+                // ★★ 4.3：**按当前实例定位设置文件** —— 原来硬编码 `DSH_PROFILE || 'web'` +
+                //   `im-qqbot-2.json`，多账号时会把"本实例的撤回关键词"读写到**别人**的文件里
+                //   （面板改 A 账号，实际改了 B；主实例还会因为找不到 im-qqbot-2.json 而落到"最近修改的那个"）。
+                //   现在与 `src/index.ts` 的写入方完全同口径：resolveProfileName() + nsPathsOf。
+                const prof = resolveProfileName();
+                const cfgAny = opts?.config;
+                const nsOfInstance = String(cfgAny?.settingsNs || cfgAny?.ns || 'im-qqbot').trim();
+                const paths = nsPathsOf(dshHomePath(), nsOfInstance, prof);
+                const file = existsSync(paths.file) ? paths.file
+                    : (existsSync(paths.legacyFile) ? paths.legacyFile : paths.file);
                 if (!existsSync(file)) {
-                    const cands = existsSync(base) ? readdirSync(base).filter((f) => /^im-qqbot-.*\.json$/.test(f)) : [];
-                    if (cands.length === 0)
-                        return { ok: false, msg: '找不到设置文件: ' + base, keywords: [] };
-                    cands.sort((a, b) => statSync(join(base, b)).mtimeMs - statSync(join(base, a)).mtimeMs);
-                    file = join(base, String(cands[0]));
+                    return { ok: false, msg: '找不到设置文件: ' + file, keywords: [] };
                 }
                 const raw = JSON.parse(readFileSync(file, 'utf8'));
                 const ga = (raw.groupAdmin = (raw.groupAdmin || {}));
@@ -3145,12 +3149,21 @@ export async function apply(ctx, opts) {
                 else if (action === 'clear') {
                     list = [];
                 }
-                ar.keywords = list;
-                if (typeof args.muteSeconds === 'number')
-                    ar.muteSeconds = Math.max(0, Math.round(args.muteSeconds));
-                if (typeof args.enable === 'boolean')
-                    ar.enabled = args.enable;
-                writeFileSync(file, JSON.stringify(raw, null, 2), 'utf8');
+                // ★★ 4.3：**`list` 是纯只读**，绝不写盘 ——
+                //   原来无条件 `writeFileSync`，连"只想看看有哪些词"都会把补了默认值的 raw 写回磁盘
+                //   （用户手工整理过的格式被冲掉；多实例并发时还会互相覆盖）。
+                //   只有真正改了东西（add/remove/set/clear，或显式传了 muteSeconds/enable）才写。
+                const touched = action !== 'list'
+                    || typeof args.muteSeconds === 'number'
+                    || typeof args.enable === 'boolean';
+                if (touched) {
+                    ar.keywords = list;
+                    if (typeof args.muteSeconds === 'number')
+                        ar.muteSeconds = Math.max(0, Math.round(args.muteSeconds));
+                    if (typeof args.enable === 'boolean')
+                        ar.enabled = args.enable;
+                    writeFileSync(file, JSON.stringify(raw, null, 2), 'utf8');
+                }
                 const head = action === 'list' ? '当前关键词' : '已更新';
                 return {
                     ok: true,

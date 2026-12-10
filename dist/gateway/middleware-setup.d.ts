@@ -16,5 +16,10 @@ import { type WakeBusy } from '../features/ext-inbound.js';
 export declare function computeWakeBusy(pluginCtx: unknown, manager: SessionManager, scope: 'group' | 'c2c', peerId: string, logger: Logger): Promise<WakeBusy>;
 export declare function setupMiddlewares(bot: QQBot, config: ImQQBotConfig, manager: SessionManager, logger: Logger, 
 /** ★ 插件的 cordis ctx —— 传给自定义命令当"内核句柄"（env.ctx），见 ext-capabilities.ts */
-pluginCtx?: unknown): Promise<void>;
+pluginCtx?: unknown, 
+/**
+ * ★ 4.2：清理钩子登记器（网关 dispose 时回调）。
+ *   `debounceLayer` 的窗口 timer / INJECTORS 条目都是实例级的，热重建不清就会残留。
+ */
+onDispose?: (fn: () => void) => void): Promise<void>;
 //# sourceMappingURL=middleware-setup.d.ts.map

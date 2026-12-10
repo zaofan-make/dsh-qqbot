@@ -1,3 +1,4 @@
+import { PLUGIN_VERSION } from '../shared/utils.js';
 import { sendMarkdownChunked } from '../shared/index.js';
 /** /bot-help — 查看所有指令以及用途 */
 export function helpCommand({ config }, allCommands) {
@@ -12,7 +13,7 @@ export function helpCommand({ config }, allCommands) {
                     continue;
                 lines.push(`<qqbot-cmd-input text="/${name}" show="/${name}"/> ${cmd.description ?? ''}`);
             }
-            lines.push('', '> dsh-qqbot v0.1.0');
+            lines.push('', '> dsh-qqbot v' + PLUGIN_VERSION);
             await sendMarkdownChunked(cmdCtx, lines.join('\n'), config.textChunkLimit);
             return { kind: 'noop' };
         },

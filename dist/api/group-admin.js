@@ -125,8 +125,15 @@ class TokenCache {
                     method: 'POST',
                     headers: { 'content-type': 'application/json' },
                     body: JSON.stringify({ appId, clientSecret: appSecret }),
+                    // ★ 4.3：**必须有超时** —— 原来裸 fetch，网络卡住时这个 Promise 会一直挂着，
+                    //   而它还是 inflight 单飞的：后续所有调用都排队等它，整个群管理接口全部卡死。
+                    signal: AbortSignal.timeout(10_000),
                 });
-                const j = (await res.json());
+                // ★ 4.3：先看 HTTP 状态 —— 502/503 会返回 HTML，直接 res.json() 会抛 SyntaxError
+                if (!res.ok) {
+                    throw new Error(`getAppAccessToken HTTP ${res.status}`);
+                }
+                const j = (await res.json().catch(() => ({})));
                 if (!j.access_token) {
                     throw new Error(`getAppAccessToken 失败: ${j.code ?? res.status} ${j.message ?? ''}`);
                 }
@@ -136,6 +143,20 @@ class TokenCache {
             this.inflight.set(appId, p);
         }
         return p;
+    }
+    /**
+     * ★★ 4.3：作废缓存（401 重试用）。
+     *
+     * @param expected 只作废**这一个** token —— 并发两个 401 时，后到的那个不能把
+     *   刚换好的新 token 也清掉（否则会陷入"清缓存 → 再取 → 再 401"的抖动）。
+     */
+    invalidate(appId, expected) {
+        const hit = this.cache.get(appId);
+        if (!hit)
+            return;
+        if (expected !== undefined && hit.token !== expected)
+            return;
+        this.cache.delete(appId);
     }
 }
 /** 本实例诊断日志(与 channel-tools 同款: 设 QQBOT_DIAG_FILE 才写) */
@@ -163,22 +184,43 @@ export class GroupAdminClient {
         return { ok: false, err: { code: 'FEATURE_NOT_OPEN', human: g?.human ?? '该能力官方尚未开放, 等待公测' } };
     }
     async call(method, path, body) {
-        const token = await this.tokens.get(this.opts.appId, this.opts.appSecret);
-        const res = await fetch(`${API_BASE}${path}`, {
-            method,
-            headers: {
-                authorization: `QQBot ${token}`,
-                'content-type': 'application/json',
-            },
-            body: body === undefined ? undefined : JSON.stringify(body),
-        });
-        const j = (await res.json().catch(() => ({})));
-        diag(`[group-admin] ${method} ${path} → ${res.status} code=${j.code ?? '-'} ${res.ok ? 'ok' : j.message ?? ''}`);
-        if (res.ok && (j.code === undefined || j.code === 0)) {
-            return { ok: true, data: (j.data ?? j) };
+        // ★★ 4.3：**401 自动重试一次**。
+        //   原来 401 直接返回错误 —— 而 access_token 是有有效期的，
+        //   缓存里那个"还没到提前刷新窗口"的 token 一旦被平台提前作废（改密码/异地登录/平台侧回收），
+        //   之后**所有**群管理调用都会 401，直到缓存自然过期（最长 2 小时）才自愈。
+        //   重试时用 `invalidate(expected)` 只作废**本次用的那个** token —— 并发两个 401 时，
+        //   后到的那个不会把刚换好的新 token 也清掉（否则会抖动）。
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+            const token = await this.tokens.get(this.opts.appId, this.opts.appSecret);
+            const res = await fetch(`${API_BASE}${path}`, {
+                method,
+                headers: {
+                    authorization: `QQBot ${token}`,
+                    'content-type': 'application/json',
+                },
+                body: body === undefined ? undefined : JSON.stringify(body),
+                // ★ 4.3：所有官方 API 调用都带超时（原来裸 fetch，网络卡住会把调用方一起挂住）
+                signal: AbortSignal.timeout(15_000),
+            });
+            const j = (await res.json().catch(() => ({})));
+            diag(`[group-admin] ${method} ${path} → ${res.status} code=${j.code ?? '-'} ${res.ok ? 'ok' : j.message ?? ''}${attempt > 0 ? ' (retry)' : ''}`);
+            if (res.ok && (j.code === undefined || j.code === 0)) {
+                return { ok: true, data: (j.data ?? j) };
+            }
+            const code = String(j.code ?? res.status);
+            // 401 / 11244（token 无效）→ 作废本次 token 再试一次
+            const isAuthErr = res.status === 401 || code === '401' || code === '11244';
+            if (isAuthErr && attempt === 0) {
+                try {
+                    this.tokens.invalidate(this.opts.appId, token);
+                }
+                catch { /* ignore */ }
+                continue;
+            }
+            return { ok: false, err: { code, human: mapErrHuman(code) } };
         }
-        const code = String(j.code ?? res.status);
-        return { ok: false, err: { code, human: mapErrHuman(code) } };
+        // 理论不可达（循环内必有 return）；保底给个明确错误
+        return { ok: false, err: { code: 'RETRY_EXHAUSTED', human: '鉴权失败，已重试一次' } };
     }
     /**
      * 获取【单个】群成员信息 —— 重点是它返回 `username`（昵称）。

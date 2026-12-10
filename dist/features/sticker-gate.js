@@ -153,13 +153,22 @@ class StickerGate {
     }
     /** 立即落盘(退出兜底) */
     flush() {
+        // ★★ 4.3：**先清定时器** —— 原来 flush() 完全没动 saveTimer，
+        //   落盘后那个 1s 定时器还会再触发一次 flush（空转），退出路径上更可能和进程结束抢。
+        if (this.saveTimer) {
+            clearTimeout(this.saveTimer);
+            this.saveTimer = null;
+        }
         if (!this.dirty)
             return;
-        this.dirty = false;
+        // ★★ 4.3：**写盘成功后才清脏标记**（两个文件都成功才算）——
+        //   原来先 `dirty = false` 再写，任一失败都会把脏标记永久吃掉 ⇒ 之后所有改动都不再落盘。
+        let ok = true;
         try {
             writeFileSync(this.usedPath(), JSON.stringify(Object.fromEntries(this.used), null, 1), 'utf8');
         }
         catch (err) {
+            ok = false;
             this.logger?.warn?.(`[sticker-gate] used.json 写盘失败: ${err instanceof Error ? err.message : String(err)}`);
         }
         try {
@@ -169,8 +178,11 @@ class StickerGate {
             writeFileSync(this.budgetPath(), JSON.stringify(obj, null, 1), 'utf8');
         }
         catch (err) {
+            ok = false;
             this.logger?.warn?.(`[sticker-gate] budget.json 写盘失败: ${err instanceof Error ? err.message : String(err)}`);
         }
+        if (ok)
+            this.dirty = false;
     }
     // ── 活性(入站群消息计数; 中间件在 mentionGate 之前喂) ──
     recordActivity(groupId, ts = Date.now()) {

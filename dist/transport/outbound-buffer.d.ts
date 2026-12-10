@@ -175,6 +175,12 @@ export declare class OutboundBuffer {
     /** 缓冲过大只告警一次（见 append 的注释） */
     private warnedBig;
     private flushing;
+    /**
+     * ★ 4.1：`StreamingWriter.finish()` **只能调一次**。
+     *   finish 之后再来的 chunk 走不了流式（流已终结），必须改走静态发送 ——
+     *   原来每次都调 `finish()`，第二次会拿到 `!shouldFallback` 然后**把新 chunk 吞掉**。
+     */
+    private writerFinished;
     private readonly writer;
     constructor(record: SessionRecord, bot: QQBotSender, limit: number, logger: Logger, streamingEnabled: boolean, cwd?: string | undefined, resolveTarget?: (() => ReplyTarget) | undefined, 
     /** 逐文本块目标(2026-09-10 passive 收尾; 正文块>5 第6块起转主动) */
@@ -213,7 +219,16 @@ export declare class OutboundBuffer {
     append(text: string): void;
     /** 获取当前累积文本 */
     get text(): string;
-    /** 发送所有累积文本：流式优先，降级静态 */
+    /**
+     * 发送所有累积文本：流式优先，降级静态。
+     *
+     * ★★ 4.1 重写（评审「坑 1」第 5 点）：原来 `finally { this.buffer = '' }` 会连
+     *   **`await` 期间新 append 进来的 chunk 一起清掉**（发送慢时必然丢正文）。
+     *   现在改成：
+     *     ① 开头**原子取出**当前 buffer（发送期间新来的进新的 buffer）；
+     *     ② `writer.finish()` 只调一次（`writerFinished`）；
+     *     ③ 发送完**复查** buffer，非空就继续刷下一批。
+     */
     flush(): Promise<void>;
     /** 取消（异常/丢弃），中止流式并清空缓冲 */
     cancel(): void;

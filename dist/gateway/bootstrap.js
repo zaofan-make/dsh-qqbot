@@ -73,6 +73,23 @@ function replyTargetOfInteraction(event, ctx, _manager) {
 }
 export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
     const manager = new SessionManager(ctx, agents, config, logger);
+    /**
+     * ★★ 4.2：所有 `ctx.on` / `root.on` 返回的 disposer（**逆序**在 dispose 里清理）。
+     *
+     * 为什么必须有：这些监听器挂在**插件作用域**（`ctx`）或**宿主根作用域**（`rootOf(ctx)`）上，
+     * 而"保存连接设置后重建网关"这条路**只调 hooks.onDisposer(dispose)**、并不销毁插件 ctx ⇒
+     * 不手动拆的话，每重建一次就永久叠一套**指向旧 SessionManager / 旧 outboundHandler** 的僵尸监听器：
+     *   · 旧 handler 还在往已停的 bot 发消息（发送失败刷日志）
+     *   · `agent/assistant-stream` 每帧被 N 个 handler 处理 N 遍
+     *   · `approval/request` 尤其危险（挂在根作用域，连插件销毁都不会自动清）。
+     */
+    const listenerDisposers = [];
+    /** 网关是否已被拆（供启动期的异步任务/重试循环做守卫，防"拆了还在跑"） */
+    let gatewayDisposed = false;
+    const trackListener = (ret) => {
+        if (typeof ret === 'function')
+            listenerDisposers.push(ret);
+    };
     // 2026-11-13：给 `/memcheck` 命令注册一个内存快照采集器（宿主 OOM 崩过一次，需要事后证据）
     try {
         registerMemStats(() => {
@@ -207,7 +224,13 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
     });
     logger.info(`QQBot SDK initialized (UA: ${userAgent})${watchJoinRequests ? ' [watchJoinRequests: GROUP_MEMBER_EVENT 已订阅]' : ''}`);
     // ── 中间件链 ──
-    await setupMiddlewares(bot, config, manager, logger, ctx);
+    await setupMiddlewares(bot, config, manager, logger, ctx, (fn) => {
+        // ★ 4.2：中间件层的清理登记到同一个 onDisposer（它要的是 `() => Promise<void>`，包一层）
+        try {
+            hooks?.onDisposer?.(async () => { fn(); });
+        }
+        catch { /* ignore */ }
+    });
     // 2026-10-20: 消息历史台账（落盘、按会话一个文件）
     initMsgHistory(dataRootOf(config));
     // ★ 2026-10-30 / 改 2026-11-06：拉机器人自己的资料（/users/@me → avatar + username）。
@@ -912,7 +935,8 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
     // issue #64: cordis ≥ 4.0.0-rc.12 移除了 ctx.root，读它**直接抛错**（`|| ctx` 兜底救不了）。
     // 这里原来抛在 WebSocket 建立**之前** ⇒ 网关完全起不来（Bot ready 从不打印、online=false）。
     const approvalCtx = rootOf(ctx);
-    approvalCtx.on('approval/request', makeApprovalListener(myApprovalHandler), { prepend: true });
+    // ★ 4.2：收下 disposer（挂在**根作用域**上，不拆的话连插件销毁都清不掉）
+    trackListener(approvalCtx.on('approval/request', makeApprovalListener(myApprovalHandler), { prepend: true }));
     // ── expose:'all' 的扩展工具：**启动即注册**（2026-10-10 主人定）────────────
     //  ⚠️ 之前它只挂在 agent/pre-step 上（那是"每个 QQ 会话每步"才触发）⇒
     //     QQ 不活跃时永远注册不上（主人原话："不能 qq 不活跃也注册吗" —— 对）。
@@ -950,12 +974,20 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             catch { /* 重载失败不影响启动，最多下次重启才认 */ }
         }
         for (let i = 0; i < 12; i++) {
+            // ★ 4.2：网关已拆就别再注册了（原来会白跑满 60 秒，还可能往已停的实例里塞工具）
+            if (gatewayDisposed)
+                return;
             try {
                 const ct = await import('../channel-tools.js');
                 ct.ensureExtToolsGlobal(ctx);
             }
             catch { /* 单次失败继续重试 */ }
-            await new Promise((r) => setTimeout(r, 5000));
+            // 可取消等待：dispose 后最多再等一个 tick 就退出（原来要等满 5s × 12 轮）
+            for (let w = 0; w < 50; w += 1) {
+                if (gatewayDisposed)
+                    return;
+                await new Promise((r) => setTimeout(r, 100));
+            }
         }
     })();
     logger.info('[im-qqbot] expose:all 扩展工具：启动即注册（含重试）已启动');
@@ -994,6 +1026,9 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                     return false;
                 }
             };
+            // ★ 4.2：跑钩子期间可能已经被 dispose（保存设置重建网关）—— 那时钩子会**反向泄漏**
+            //   （它刚注册的监听/定时器没人再清理）。所以这里先记下"开始跑"的时刻，跑完复查。
+            const disposedAtStart = gatewayDisposed;
             const r = await hooks.runStartupHooks({
                 dataRoot: dataRootOf(config),
                 logger,
@@ -1007,6 +1042,14 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             });
             if (r.total > 0) {
                 logger.info(`[im-qqbot] 启动钩子: ${r.total} 个（成功 ${r.ok} / 失败 ${r.failed} / 超时 ${r.timedOut}）`);
+            }
+            // ★ 4.2：跑的过程中被拆了（或本来就已拆）→ 立刻补一次清理，别把刚登记的监听留给下一轮
+            if (gatewayDisposed && !disposedAtStart) {
+                try {
+                    await hooks.disposeStartupHooks(logger, dataRootOf(config));
+                    logger.info('[im-qqbot] 启动钩子跑完时网关已拆 → 已补清理');
+                }
+                catch { /* 清理失败只告警 */ }
             }
         }
         catch (err) {
@@ -1032,7 +1075,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
         }
     });
     registerQuestionController(myNs, questionController);
-    ctx.on('user-questions/request', (async (request, next) => {
+    trackListener(ctx.on('user-questions/request', (async (request, next) => {
         if (!enableUserQuestions)
             return next();
         const reqAgent = request.agent;
@@ -1045,7 +1088,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             logger.warn(`[qq-questions] request 异常: ${err instanceof Error ? err.message : String(err)}`);
             return next();
         }
-    }), { prepend: true });
+    }), { prepend: true }));
     logger.info(`[im-qqbot] QQ 远程提问接线就绪(${enableUserQuestions ? '启用' : '关闭'})`);
     // ── botplay 互动事件装配器(2026-09-08, Phase1 MVP) ──
     // 事件配置真相源 = {dataRoot}/botplay-events.json (2026-09-10 M4.3 起, 控制器现读支持热更)。
@@ -1248,16 +1291,16 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
     }
     catch { /* ignore */ }
     const outboundHandler = createOutboundHandler(manager, sender, config, logger, toolsRegistry);
-    ctx
-        .on('session/event', outboundHandler);
+    trackListener(ctx
+        .on('session/event', outboundHandler));
     // ── 出站流式：agent/assistant-stream（瞬态帧，不落 session log） ──
     //   2026-10-20 对齐上游 c8b9158：老的 durable `assistant/chunk` 宿主早就不发了，
     //   只监听它 = 流式永远收不到帧。该事件按 agent 作用域派发，根作用域必须 { global: true }。
-    ctx.on('agent/assistant-stream', (payload) => {
+    trackListener(ctx.on('agent/assistant-stream', (payload) => {
         const parsed = parseStreamFrame(payload);
         if (parsed !== undefined)
             outboundHandler.routeStreamFrame(parsed.agentId, parsed.delta);
-    }, { global: true });
+    }, { global: true }));
     bot.on('error', (err) => {
         logger.error(`bot error: ${err instanceof Error ? err.message : String(err)}`);
         setBotOnline(myNs, false);
@@ -1382,7 +1425,21 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             if (disposed)
                 return;
             disposed = true;
+            gatewayDisposed = true;
             logger.info('Shutting down');
+            // ★★ 4.2：**第一步**就把所有 ctx/root 监听器逆序摘掉 ——
+            //   否则热重建会永久叠一套指向旧 manager/旧 handler 的僵尸监听器（详见 listenerDisposers 注释）。
+            //   放在最前面是有意的：先切断事件源，再拆它们依赖的 controller/manager。
+            for (let i = listenerDisposers.length - 1; i >= 0; i -= 1) {
+                const off = listenerDisposers[i];
+                if (typeof off !== 'function')
+                    continue;
+                try {
+                    off();
+                }
+                catch { /* 单个失败不影响其余 */ }
+            }
+            listenerDisposers.length = 0;
             registerApprovalController(myNs, undefined);
             registerQuestionController(myNs, undefined);
             registerBotplayController(myNs, undefined);
@@ -1400,6 +1457,12 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             }
             clearInterval(botplaySweeper);
             flushStickerGate();
+            // ★ 4.3：图库 index 是 500ms 防抖 + unref 定时器，退出时不会自己落盘 —— 手动刷一次
+            try {
+                const ss = await import('../features/sticker-store.js');
+                ss.flushAllStickerStores();
+            }
+            catch { /* 图库落盘失败不阻断拆卸 */ }
             // ── 启动钩子（ext-hooks）：卸载 / 宿主退出 / 保存连接设置后重建网关时清理本实例登记项 ──
             //    钩子可能在启动时注册了监听、定时器、订阅 —— 不清理就会在重建网关时不断累积（历史上踩过这个坑）。
             //    引擎内部逐个 try/catch + 逆序执行，单个清理失败只告警，绝不阻断其余拆卸步骤。
