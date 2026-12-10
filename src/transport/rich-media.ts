@@ -116,7 +116,10 @@ export function splitMediaMarkers(text: string): {
   const markers: string[] = [];
   const segments: string[] = [];
   let last = 0;
-  const re = new RegExp(MEDIA_RE.source, 'g');
+  // ★ 4.1（第十五版修正）：**保留原 flags** ——
+  //   硬编码 'g' 会在 MEDIA_RE 将来加上 `i` 时悄悄丢掉大小写不敏感，
+  //   导致小写 `[media:image|…]` 被漏掉。
+  const re = new RegExp(MEDIA_RE.source, MEDIA_RE.flags.includes('g') ? MEDIA_RE.flags : MEDIA_RE.flags + 'g');
   let m: RegExpExecArray | null;
   while ((m = re.exec(t)) !== null) {
     segments.push(t.slice(last, m.index));

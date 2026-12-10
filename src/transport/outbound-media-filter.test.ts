@@ -437,4 +437,23 @@ describe('4.1 媒体指令不进纯文本流', () => {
     expect(streamed).toContain('后面还有很多正文');
     expect(streamed).not.toContain('[MEDIA:image|');
   });
+
+  it('⑳ 紧挨在完整标记后面的未闭合图也要接上（倒扫下界 minK=0）', async () => {
+    const fed: string[] = [];
+    const bot = createBot(fed);
+    const buf = makeBuffer(bot);
+
+    // a.png 完整闭合，紧跟着 b.png 未闭合、起点正好在 restAfterLast 的 k=0。
+    // 旧实现 `lastPref > 0` 会让 0 > 0 为假 ⇒ b.png 被当正文吐掉。
+    buf.append('[MEDIA:outer\n[MEDIA:image|https://example.com/a.png][MEDIA:image|https://example.com/b');
+    buf.append('.png]');
+    await buf.flush();
+    await waitFor(() => fed.length > 0 || (bot.sendMedia as unknown as { mock: { calls: unknown[] } }).mock.calls.length > 0);
+
+    const mm = bot.sendMedia as unknown as { mock: { calls: unknown[][] } };
+    const all = JSON.stringify(mm.mock.calls);
+    // ★ 核心断言：紧挨着的两张图都要发出
+    expect(all).toContain('a.png');
+    expect(all).toContain('b.png');
+  });
 });

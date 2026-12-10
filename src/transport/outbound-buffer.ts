@@ -812,7 +812,10 @@ export class OutboundBuffer {
               if (seg === '<media:') { lastPref = k; lastIsAngle = true; break; }
             }
             // ★ 4.1（第十二版修正）：**加长度上限** —— 超长未闭合的内层候选不该绕过 MAX_MEDIA
-            const keepTail = lastPref > 0
+            // ★ 4.1（第十五版修正）：下界必须跟着 `minK` 走 ——
+            //   第十四版把循环放开了 `k = 0`，但这里还写着 `lastPref > 0`，
+            //   `0 > 0` 为假 ⇒ `[...|a.png][MEDIA:image|b` + `.png]` 紧挨场景的 b.png 照样丢。
+            const keepTail = lastPref >= minK
               && (restText.length - lastPref) <= MAX_MEDIA
               && isUnclosedMediaTail(restText.slice(lastPref), lastIsAngle);
             if (keepTail) {
