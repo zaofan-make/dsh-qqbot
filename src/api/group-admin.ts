@@ -157,13 +157,18 @@ class TokenCache {
         });
         // ★ 4.3：先看 HTTP 状态 —— 502/503 会返回 HTML，直接 res.json() 会抛 SyntaxError
         if (!res.ok) {
+          // 释放连接（不消费正文的话这条响应会占着 socket）
+          try { await res.body?.cancel(); } catch { /* ignore */ }
           throw new Error(`getAppAccessToken HTTP ${res.status}`);
         }
         const j = (await res.json().catch(() => ({}))) as { access_token?: string; expires_in?: number; code?: number; message?: string };
         if (!j.access_token) {
           throw new Error(`getAppAccessToken 失败: ${j.code ?? res.status} ${j.message ?? ''}`);
         }
-        this.cache.set(appId, { token: j.access_token, expireAt: Date.now() + (j.expires_in ?? 7200) * 1000 });
+        // ★ 4.3：expires_in 做有限正数校验（防平台返回字符串/负数把缓存算成"已过期"）
+        const expSec = Number(j.expires_in);
+        const ttl = Number.isFinite(expSec) && expSec > 0 ? expSec : 7200;
+        this.cache.set(appId, { token: j.access_token, expireAt: Date.now() + ttl * 1000 });
         return j.access_token;
       })().finally(() => this.inflight.delete(appId));
       this.inflight.set(appId, p);
