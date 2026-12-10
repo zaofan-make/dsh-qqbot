@@ -103,6 +103,14 @@ export interface SessionLike {
 interface ToolCallRecord {
   name: string;
   args: string;
+  /**
+   * ★ 4.2：**必须记下归属会话** —— 这张表是按 `callId` 索引的，
+   *   而 `onTurnEnd` 只拿得到 `sessionKey`。没有它就只能全表扫，
+   *   也没法精确清掉"本回合被 abort 掉、永远等不到 result"的未闭合项。
+   */
+  sessionKey: string;
+  /** 建立时刻（TTL 兜底清理用） */
+  at: number;
 }
 
 interface TurnBlockState {
@@ -252,7 +260,7 @@ class OutboundRouter {
 
   private readonly toolCalls = new Map<string, ToolCallRecord>();
   /** 适配主动状态: sessionKey → 当前入站 msg_id 及已被动回复条数 */
-  private readonly adaptiveState = new Map<string, { msgId?: string; passiveCount: number }>();
+  private readonly adaptiveState = new Map<string, { msgId?: string; passiveCount: number; at: number }>();
   /** passive 收尾(2026-09-10 主人定 A 方案): **同一个 msg_id 下**已发出的正文块计数 + 最后一块文本。
    *  ⚠️ 必须按 msgId 分组: QQ 的被动回复 5 条上限是**按 msg_id 计**的, 群友中途发言会让
    *  record.replyTarget 换成新 msgId、配额随之重置 —— 那时后面的块本来就送得到, 不该再补发。 */
@@ -338,7 +346,7 @@ class OutboundRouter {
     let st = this.adaptiveState.get(key);
     if (!st || st.msgId !== rt.msgId) {
       // 新入站消息(msg_id 变化)→ 重置被动配额
-      st = { msgId: rt.msgId, passiveCount: 0 };
+      st = { msgId: rt.msgId, passiveCount: 0, at: Date.now() };
       this.adaptiveState.set(key, st);
     }
     if (st.passiveCount < ADAPTIVE_MAX_PASSIVE) {
@@ -923,7 +931,12 @@ const by = Array.from(new Set([...(byArr.length > 0 ? byArr : []), "turn-once"])
 
   /** 工具调用：默认仅记录(避免刷屏, 等结果)；详细主动(detail)下额外推一条轻量提示 */
   private onToolCall(record: SessionRecord, event: ToolCallEvent): void {
-    this.toolCalls.set(event.callId, { name: event.name, args: event.arguments });
+    this.toolCalls.set(event.callId, {
+      name: event.name,
+      args: event.arguments,
+      sessionKey: record.sessionKey,
+      at: Date.now(),
+    });
     // 2026-09-14: 工具参数里的中文也算"内心活动"（主人口径），攒着等 assistant/message 一起判
     try {
       const inner = extractInnerText(event.arguments);
@@ -983,6 +996,37 @@ const by = Array.from(new Set([...(byArr.length > 0 ? byArr : []), "turn-once"])
     void this.trackSend(record, this.send(record, outText, 'sendToolResult', 'tool/result'));
   }
 
+  /**
+   * ★★ 4.2：回收本回合遗留的出站状态（防长跑无界增长）。
+   *
+   * 两类泄漏：
+   *   · `toolCalls`：`tool/call` 建立、`tool/result` 消费。**被 abort 的工具永远等不到 result**
+   *     （回复闸门静默、用户打断、回合超时都会这样）⇒ 不清理就永久留一条。
+   *   · `adaptiveState`：被动回复 5 条配额，**跨回合共享同一 msgId**，
+   *     所以**不能**在 onTurnEnd 删（删了配额会重置，群里会刷屏）；改用 TTL + 上限。
+   */
+  private sweepOutboundState(record: SessionRecord): void {
+    // ① 本会话未闭合的工具调用：回合都结束了，它的 result 不会再来了
+    try {
+      for (const [callId, rec] of this.toolCalls) {
+        if (rec.sessionKey === record.sessionKey) this.toolCalls.delete(callId);
+      }
+    } catch { /* ignore */ }
+    // ② adaptiveState：TTL（>10 分钟没用过）+ 上限 500 封顶
+    try {
+      const now = Date.now();
+      for (const [k, st] of this.adaptiveState) {
+        if (now - st.at > 10 * 60_000) this.adaptiveState.delete(k);
+      }
+      // 上限：超了就删最久没更新的（Map 迭代顺序 = 插入顺序，近似 LRU 够用）
+      while (this.adaptiveState.size > 500) {
+        const first = this.adaptiveState.keys().next().value;
+        if (first === undefined) break;
+        this.adaptiveState.delete(first);
+      }
+    } catch { /* ignore */ }
+  }
+
   /** 轮次结束：清理 buffer，异常结束时告知用户 */
   private onTurnEnd(sessionId: string, _record: SessionRecord, event: TurnEndEvent): void {
     // 2026-10-20：把"本回合有没有正文"告诉 reasoning 总线（扩展据此决定要不要转发 [汇报]）
@@ -1008,6 +1052,8 @@ const by = Array.from(new Set([...(byArr.length > 0 ? byArr : []), "turn-once"])
     if (!silenced) this.flushToolNotices(_record.sessionKey);
     // 兜底: 回合结束清掉未消费的"工具内心话"（正常在 assistant/message 就用掉了）
     this.innerToolText.delete(_record.sessionKey);
+    // ★ 4.2：回收本回合遗留的 toolCalls / adaptiveState（见 sweepOutboundState 注释）
+    this.sweepOutboundState(_record);
     const buffer = this.buffers.get(sessionId);
     // 收尾前等待本回合的正文发送完成
     if (buffer !== undefined) {
