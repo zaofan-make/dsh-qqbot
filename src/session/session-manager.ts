@@ -1079,6 +1079,16 @@ export class SessionManager {
     opts?: { forceNew?: boolean },
   ): Promise<SessionRecord> {
     const key = this.sessionKey(scope, peerId);
+    /**
+     * ★★ 4.2：进入本次创建时的"代次"。
+     *
+     * 这个函数里有多个 `await`（forkCurrentSession / resume / create），期间**别的调用**
+     * 可能已经把同一个 key 换掉了（最典型：`forceNew` 轮换新档、或并发的普通调用先建完）。
+     * 原来最后是无条件 `bumpEpoch + sessions.set` —— 晚到的旧调用会**覆盖掉新档**，
+     * 表现为"刚 /new 出来的新会话立刻变回旧档"（历史串台、模型/preset 被回滚）。
+     * 所以这里记下入口代次，写回前比对；不一致就丢弃自己建的那份。
+     */
+    const entryEpoch = this.sessionEpoch.get(key) ?? 0;
     const wantCwd = absCwdOf(this.config.cwd) || process.cwd();
     const prevCfg = this.modelResolver.getSessionCfg(key);
 
@@ -1271,6 +1281,25 @@ export class SessionManager {
       channelToolsReady: (this.lastSetupCtx as unknown as { [k: symbol]: unknown } | undefined)?.[CTX_TOOLS_READY] === true,
     };
     this.lastSetupCtx = undefined;
+
+    // ★★ 4.2：**写回前先核对代次**（详见 entryEpoch 注释）。
+    //   不一致 ⇒ 本次创建已过期：拆掉自己建的句柄，返回当前在册的那份（绝不覆盖）。
+    const curEpoch = this.sessionEpoch.get(key) ?? 0;
+    if (curEpoch !== entryEpoch) {
+      this.logger.warn?.(
+        `getOrCreate: 晚到创建已过期（epoch ${entryEpoch} → ${curEpoch}），丢弃本次会话 key=${key} sessionId=${sessionId}`,
+      );
+      try { agent.cancel({ kind: 'user' }); } catch { /* 已结束 */ }
+      try { await (record.handle?.dispose?.() ?? Promise.resolve()); } catch { /* ignore */ }
+      const cur = this.sessions.get(key);
+      if (cur) {
+        // 后来者的 replyTarget 更新（新 msgId）→ 刷新被动回复锚点，别丢
+        cur.replyTarget = replyTarget;
+        cur.lastActivity = Date.now();
+        return cur;
+      }
+      throw new Error(`getOrCreate: 并发换代（${entryEpoch} → ${curEpoch}），本次创建已作废 key=${key}`);
+    }
 
     this.bumpEpoch(key);
     this.sessions.set(key, record);
