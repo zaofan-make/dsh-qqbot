@@ -29,6 +29,21 @@ export declare function decodeMediaMarkerSource(raw: string): string;
  *
  * 语义与静态路径（`sendRichOutbound` → `MEDIA_RE`）**完全一致**，零正则漂移。
  */
+/**
+ * ★★ 4.1（第十二版修正）：所有**完整**媒体标记的匹配区间（半开 `[start, end)`）。
+ *
+ * 用途：`OutboundBuffer` 在放弃外层假候选时要从后往前找"内层未闭合候选的起点"，
+ *   但路径里可能**本身就含** `<MEDIA:`（`rich-media` 的 `MEDIA_RE` 允许来源包含它，
+ *   例如 `[MEDIA:image|/tmp/<MEDIA:a.png]`）。若不排除这些落在完整标记**内部**的起点，
+ *   会把一张合法图片从中间截断、导致 `sendMedia` 不执行。
+ *
+ * 位置映射说明：`normalizeMediaMarkers` 只把 `<` / `>` 换成 `[` / `]`（等长），
+ *   所以区间下标可以直接用于原串。
+ */
+export declare function mediaMarkerRanges(text: string): Array<{
+    start: number;
+    end: number;
+}>;
 export declare function splitMediaMarkers(text: string): {
     markers: string[];
     rest: string;

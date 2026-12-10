@@ -329,4 +329,51 @@ describe('4.1 媒体指令不进纯文本流', () => {
     expect(streamed).toContain('说明：');
     expect(streamed).toContain('完成');
   });
+
+  it('⑭ 末尾"部分前缀"跨 delta 拆分也要接上（…[MED + IA:image|…]）', async () => {
+    const fed: string[] = [];
+    const bot = createBot(fed);
+    const buf = makeBuffer(bot);
+
+    // 前缀本身被 delta 边界切开：第一段末尾只有 `[MED`
+    buf.append('说明：[MEDIA:示例\n图 [MED');
+    buf.append('IA:image|https://example.com/a.png] 完成');
+    await buf.flush();
+    await waitFor(() => fed.length > 0 || (bot.sendMedia as unknown as { mock: { calls: unknown[] } }).mock.calls.length > 0);
+
+    const mm = bot.sendMedia as unknown as { mock: { calls: unknown[][] } };
+    expect(mm.mock.calls.length).toBe(1);
+    expect(JSON.stringify(mm.mock.calls[0])).toContain('a.png');
+    const streamed = fed.join('');
+    expect(streamed).not.toContain('[MEDIA:image|');
+  });
+
+  it('⑮ 路径里含 <MEDIA: 时不能把完整标记从中间截断', async () => {
+    const fed: string[] = [];
+    const bot = createBot(fed);
+    const buf = makeBuffer(bot);
+
+    // rich-media 的 MEDIA_RE 允许来源包含 `<MEDIA:`；
+    // 旧实现倒扫时会把它误判成"未闭合的内层候选"，把整张图截断。
+    buf.append('说明：[MEDIA:示例\n图 [MEDIA:image|/tmp/<MEDIA:a.png] 完成');
+    await buf.flush();
+    await waitFor(() => fed.length > 0 || (bot.sendMedia as unknown as { mock: { calls: unknown[] } }).mock.calls.length > 0);
+
+    const mm = bot.sendMedia as unknown as { mock: { calls: unknown[][] } };
+    expect(mm.mock.calls.length).toBe(1);
+    expect(JSON.stringify(mm.mock.calls[0])).toContain('a.png');
+  });
+
+  it('⑯ 超长未闭合的内层候选不能绕过 MAX_MEDIA（要能吐出去、不卡死）', async () => {
+    const fed: string[] = [];
+    const bot = createBot(fed);
+    const buf = makeBuffer(bot);
+
+    // 外层假候选 + 内层 3000 字符未闭合（超过 MAX_MEDIA=2048）
+    buf.append('[MEDIA:outer\n[MEDIA:' + 'a'.repeat(3000));
+    await buf.flush();
+    // ★ 核心断言：必须能在合理时间内走完（不卡在"既不消费也不放弃"的死锁）
+    await waitFor(() => fed.length > 0, 3000);
+    expect(fed.join('').length).toBeGreaterThan(2000);
+  });
 });

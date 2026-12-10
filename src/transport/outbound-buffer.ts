@@ -5,7 +5,7 @@
  * 独立文件便于单测。
  */
 import type { SessionRecord } from '../session/index.js';
-import { isExactMediaMarker, splitMediaMarkers } from './rich-media.js';
+import { isExactMediaMarker, mediaMarkerRanges, splitMediaMarkers } from './rich-media.js';
 import type { Logger, ReplyTarget } from '../types.js';
 import { chunkMarkdownText } from './chunker.js';
 import type { OutboundCtx } from '../features/ext-outbound.js';
@@ -490,6 +490,31 @@ function isUnclosedMediaTail(tail: string, isAngle: boolean): boolean {
   return true;
 }
 
+/**
+ * ★★ 4.1（第十二版修正）：末尾是媒体前缀的**多少位部分前缀**（0 = 不是；1..6）。
+ *
+ * 为什么需要：`[MEDIA:` 可能**跨 delta 拆分**到达（`…图 [MED` + `IA:image|…]`）。
+ *   放弃候选时若把末尾那半截当正文吐掉，后半个 delta 就再也接不上、图片永久丢失。
+ *   这里返回末尾可保留的长度，调用方把它留回 `pendingTail` / 拼回 `rest` 等下轮。
+ *
+ * 实现要点：**逐位比较**（不能用 `toLowerCase()` 副本，因为它可能让长度变化）。
+ */
+function trailingMediaPrefixLen(s: string): number {
+  const maxTail = Math.min(6, s.length);   // 前缀全长 7，部分前缀最多 6
+  for (let n = maxTail; n > 0; n -= 1) {
+    let match = true;
+    for (let k = 0; k < n; k += 1) {
+      const c = s[s.length - n + k];
+      if (c === undefined || (c.toLowerCase() !== '[media:'[k] && c.toLowerCase() !== '<media:'[k])) {
+        match = false;
+        break;
+      }
+    }
+    if (match) return n;
+  }
+  return 0;
+}
+
 /** 从 `[MEDIA:` 之后数方括号，得到当前配对深度（至少 1） */
 function mediaDepthOf(tail: string): number {
   let d = 1;
@@ -655,7 +680,10 @@ export class OutboundBuffer {
         //     · 深度 > 1（`[MEDIA:[MEDIA:...` 这种嵌套假候选）→ 到 `MAX_MEDIA` 就放弃。
         //   这样既保住长合法标记，又把 `'[MEDIA:'.repeat(n)` 的平方级压成线性
         //   （每轮至少吐出 `MAX_MEDIA` 个字符，总扫描量 O(N)）。
-        const scanCap = Math.min(rest.length, MAX_MEDIA - this.mediaBuf.length + 1);
+        // ★ 4.1（第十二版修正）：**下界保底 1** ——
+        //   `mediaBuf.length > MAX_MEDIA` 时 `MAX_MEDIA - len + 1` 会算成 0 或负数，
+        //   导致 `for (i = 0; i < 0)` 既不消费 rest 也不进放弃分支 ⇒ 整个流卡死。
+        const scanCap = Math.max(1, Math.min(rest.length, MAX_MEDIA - this.mediaBuf.length + 1));
         /** ★ 第八版：是否因为"嵌套 + 到上限"被截断（只有这种才该放弃候选） */
         let cappedByNest = false;
         for (; i < rest.length; i += 1) {
@@ -749,14 +777,24 @@ export class OutboundBuffer {
             //       ⇒ 图片永远发不出去（同一内容一次追加却能发）。
             //     · 其余一次吐出，每字符最多被扫一次 ⇒ 严格 O(N)。
             const bufAll = this.mediaBuf;
+            // ★ 4.1（第十二版修正）：**跳过落在完整标记内部的起点** ——
+            //   路径本身可能含 `<MEDIA:`（如 `/tmp/<MEDIA:a.png`），误判会把合法图片从中间截断。
+            const markerRanges = mediaMarkerRanges(bufAll);
+            const insideMarker = (p: number): boolean => markerRanges.some((r) => p >= r.start && p < r.end);
             let lastPref = -1;
             let lastIsAngle = false;
             for (let k = bufAll.length - MEDIA_PREFIX_LEN; k > 0; k -= 1) {
               const seg = bufAll.slice(k, k + MEDIA_PREFIX_LEN).toLowerCase();
-              if (seg === '[media:') { lastPref = k; lastIsAngle = false; break; }
-              if (seg === '<media:') { lastPref = k; lastIsAngle = true; break; }
+              if ((seg === '[media:' || seg === '<media:') && !insideMarker(k)) {
+                lastPref = k;
+                lastIsAngle = seg === '<media:';
+                break;
+              }
             }
-            const keepTail = lastPref > 0 && isUnclosedMediaTail(bufAll.slice(lastPref), lastIsAngle);
+            // ★ 4.1（第十二版修正）：**加长度上限** —— 超长未闭合的内层候选不该绕过 MAX_MEDIA
+            const keepTail = lastPref > 0
+              && (bufAll.length - lastPref) <= MAX_MEDIA
+              && isUnclosedMediaTail(bufAll.slice(lastPref), lastIsAngle);
             if (keepTail) {
               // 前面整段（含可能藏在里面的完整标记）一次处理掉
               const headPart = bufAll.slice(0, lastPref);
@@ -772,7 +810,19 @@ export class OutboundBuffer {
             }
             const splitA = splitMediaMarkers(this.mediaBuf);
             for (const mk of splitA.markers) this.mediaSegments.push(mk);
-            if (splitA.rest) { this.writer?.append(splitA.rest); this.writerFed = true; }
+            // ★★ 4.1（第十二版修正）：**末尾的"部分前缀"（`[` / `[M` … `[MEDIA`）要留回下一轮** ——
+            //   反例：delta1 = `…图 [MED`、delta2 = `IA:image|…]`。
+            //   整段吐出会把 `[MED` 当正文发掉，第二段就接不上了（图片永久丢失）。
+            //   注意：外层至少消费 7 字符、最多只留回 6 字符 ⇒ 每次必定推进，绝不死循环。
+            let restText = splitA.rest;
+            const tailLen = restText ? trailingMediaPrefixLen(restText) : 0;
+            if (tailLen > 0) {
+              const partial = restText.slice(restText.length - tailLen);
+              restText = restText.slice(0, restText.length - tailLen);
+              if (rest.length === 0) this.pendingTail = partial;
+              else rest = partial + rest;
+            }
+            if (restText) { this.writer?.append(restText); this.writerFed = true; }
             this.mediaBuf = '';
             this.inMedia = false;
             this.mediaDepth = 0;
