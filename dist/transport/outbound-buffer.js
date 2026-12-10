@@ -336,8 +336,6 @@ function indexOfIgnoreCase(haystack, needleLower) {
     }
     return -1;
 }
-/** ★ 4.1（第六版修正）：媒体标记前缀长度（`[MEDIA:` 与 `<MEDIA:` 都是 7 字符） */
-const MEDIA_PREFIX_LEN = 7;
 export class OutboundBuffer {
     record;
     bot;
@@ -594,20 +592,39 @@ export class OutboundBuffer {
                     || this.mediaBuf.length > HARD_MAX_MEDIA;
                 if (sawNewline || giveUpWhole) {
                     if (giveUpWhole) {
-                        this.writer?.append(this.mediaBuf);
-                        this.writerFed = true;
-                    }
-                    else {
-                        const head = this.mediaBuf.slice(0, MEDIA_PREFIX_LEN);
-                        if (head) {
-                            this.writer?.append(head);
+                        // 嵌套截断 / 超长：肯定不是合法标记，整段一次扫完当文本吐出
+                        const splitG = splitMediaMarkers(this.mediaBuf);
+                        for (const mk of splitG.markers)
+                            this.mediaSegments.push(mk);
+                        if (splitG.rest) {
+                            this.writer?.append(splitG.rest);
                             this.writerFed = true;
                         }
-                        rest = this.mediaBuf.slice(MEDIA_PREFIX_LEN) + rest;
+                        this.mediaBuf = '';
+                        this.inMedia = false;
+                        this.mediaDepth = 0;
                     }
-                    this.mediaBuf = '';
-                    this.inMedia = false;
-                    this.mediaDepth = 0;
+                    else {
+                        // ★★ 4.1（第九版修正）：**换行放弃不能"吐 7 字符再重扫"** ——
+                        //   反例：`'<MEDIA:'.repeat(4000) + '\n'`。尖括号的 mediaDepth 恒为 0，
+                        //   所以 `cappedByNest` 不生效、走到这条"换行放弃"分支；若每次都只吐 7 字符
+                        //   再把整段塞回 `rest`，就又是 O(n²) 同步扫描。
+                        //
+                        //   改成**整段一次 `splitMediaMarkers()`**：
+                        //     · 里面完整的合法标记照常提取（`[MEDIA:image|x.png]` 不会因为外层是假候选而丢）；
+                        //     · 其余一次吐出，每字符最多被扫一次 ⇒ 严格 O(N)。
+                        //   跨 delta 的**未闭合**合法标记不受影响 —— 那种情况根本不会进放弃分支（见上面的 return）。
+                        const splitA = splitMediaMarkers(this.mediaBuf);
+                        for (const mk of splitA.markers)
+                            this.mediaSegments.push(mk);
+                        if (splitA.rest) {
+                            this.writer?.append(splitA.rest);
+                            this.writerFed = true;
+                        }
+                        this.mediaBuf = '';
+                        this.inMedia = false;
+                        this.mediaDepth = 0;
+                    }
                     continue;
                 }
                 return;

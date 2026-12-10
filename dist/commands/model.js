@@ -29,24 +29,35 @@ export function modelCommand({ manager, config }) {
             //   反例：模型别名就叫 `@Home` 时，`/bot-model @Home` 会被 mention 清理成空串，
             //   于是直接返回模型列表卡片，后面的原始精确匹配**根本没机会执行**
             //   （配置读取器允许该别名、网关也保留纯文本 `@Home`，上一版能匹配）。
-            //   这里只做一次便宜的精确查找；真无参数 / 只有 mention 时行为不变。
-            const availablePre = await manager.listAvailableModels();
+            //
+            // ★★ 第九版补充（审查提醒）：**只在真的需要时才拉模型列表** ——
+            //   真正的无参 `/bot-model`（`rawPre === ''`）只要发卡片、根本不需要列表；
+            //   原来无条件 `await listAvailableModels()` 会让它白等一次异步查询，
+            //   而且那个查询偶发抛错时**连卡片都发不出去**（原本能发）。
+            //   改成惰性单次缓存：卡片路径零查询，兜底列表与后面共用同一份。
             const rawPre = rawArgs.trim();
-            const rawPreHit = (() => {
-                if (!rawPre)
-                    return false;
+            let availableCache;
+            const getAvailable = async () => {
+                if (availableCache === undefined)
+                    availableCache = await manager.listAvailableModels();
+                // await 之后 TS 不再收窄模块级 let，这里显式断言（逻辑上必然已赋值）
+                return availableCache;
+            };
+            let rawPreHit = false;
+            // 只有"清理后为空、但原始参数非空"（即真的是 mention 被剥掉）时才需要预检
+            if (!args && rawPre) {
+                const list = await getAvailable();
                 if (rawPre.includes('/')) {
                     const seg = rawPre.split('/');
                     const pv = seg[0] ?? '';
                     const md = seg.slice(1).join('/');
-                    if (!pv || !md)
-                        return false;
-                    return availablePre.some((m) => m.provider === pv && (m.id === md || m.name === md));
+                    rawPreHit = !!pv && !!md && list.some((m) => m.provider === pv && (m.id === md || m.name === md));
                 }
-                const cur0 = manager.getEffectiveModel(scope, peerId);
-                const pv0 = cur0?.provider ?? 'deepseek-official';
-                return availablePre.some((m) => m.provider === pv0 && (m.id === rawPre || m.name === rawPre));
-            })();
+                else {
+                    const pv0 = manager.getEffectiveModel(scope, peerId)?.provider ?? 'deepseek-official';
+                    rawPreHit = list.some((m) => m.provider === pv0 && (m.id === rawPre || m.name === rawPre));
+                }
+            }
             // ── 无参数：先发**模型选择卡片**（2026-10-30 主人要求：点按钮选，比甩一坨列表清楚）
             if (!args && !rawPreHit) {
                 const ns = String(config.settingsNs ?? '').trim() || 'im-qqbot';
@@ -63,7 +74,8 @@ export function modelCommand({ manager, config }) {
                 // ★ 2026-10-30 主人要求：**列出全部 provider 的模型**，不要只显示当前这一家
                 //   （原注释 2026-09-11 的"只显示当前 provider"作废 —— 那样切不到别的服务商）。
                 //   排序按 provider 聚在一起，便于一眼看出归属。
-                const models = [...(await manager.listAvailableModels())]
+                // ★ 第九版：走惰性缓存（最多拉一次）
+                const models = [...(await getAvailable())]
                     .sort((a, b) => String(a.provider).localeCompare(String(b.provider)));
                 // 当前模型展示：优先用别名（name），找不到别名时回退到 provider/model id
                 let currentDisplay = '宿主默认配置';
@@ -102,7 +114,7 @@ export function modelCommand({ manager, config }) {
             //      于是 `/bot-model p/Example Model` 会被拆成 `p/Example` + 档位 `Model` ⇒ 同样误报不存在。
             //
             //   正确顺序：**整串先试**；整串对不上、且末段不像路径时，再试"末段当档位"。
-            const available = availablePre; // ★ 第九版：复用上面预检时取的那份
+            const available = await getAvailable(); // ★ 第九版：惰性缓存，全路径最多拉一次
             /**
              * 解析 + 匹配。**即使没命中也会给出解析出的 provider/model** ——
              * 因为"参数格式无效"和"模型未命中"是两件事：
