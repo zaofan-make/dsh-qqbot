@@ -235,7 +235,11 @@ export async function apply(ctx, config) {
         try {
             const { readFileSync: rf, existsSync: ex } = await import('node:fs');
             // profile 名：环境变量（早于此段已回写）→ 宿主服务 → 留空
-            let profName = String(process.env.DSH_PROFILE_NAME || '').trim();
+            // ★ 4.4：`DSH_PROFILE` 才是本项目**统一**的 profile 变量（L171 就是回写它、
+            //   `resolveProfileName()` 也读它）；`DSH_PROFILE_NAME` 是宿主侧的旧名。
+            //   原来只读旧名 ⇒ 宿主只设 `DSH_PROFILE` 时这里拿到空串、退到"按 dir 尾段猜"，
+            //   猜错就会去读别的 profile 的自有存储。两个都认，统一变量优先。
+            let profName = String(process.env.DSH_PROFILE || process.env.DSH_PROFILE_NAME || '').trim();
             if (!profName) {
                 try {
                     const pc0 = ctx.get?.('profileContext');
