@@ -5771,3 +5771,163 @@ if (byFile.size === 0) byFile.set(storePath, {});
    - 在「工具与界面」页签最下方新增 `ExampleSyncSection`（「扩展示例自动更新（覆盖铺设）」），跟随顶部选中的机器人账号，支持按类/单项勾选、保存自动更新名单、一键「立即覆盖更新已勾选」、快捷「勾选有更新」与「刷新检测」。
 
 
+## §42 PR #134（Batch 4 · 1.13.52）全轮审查沉淀 —— 流式复活、媒体状态机、以及「面板能写 ≠ 插件能读」（2026-12-10）
+
+### 42.0 一句话
+
+这一版把**私聊流式从彻底失效修成可用**，顺带在媒体状态机上磨了十几轮。
+但真正值得写进手册的是最后一节：**用户勾了开关没效果**，根因不是开关坏了，而是它从来不在「可编辑白名单」里。
+
+---
+
+### 42.1 流式为什么是「死的」：宿主 v2+ 只发 `agent/assistant-stream`
+
+**症状**：开着流式，界面上一个字都不增量。
+
+**根因**：老代码挂 `assistant/chunk` 事件，而 dsh v2+ 宿主**只发 `agent/assistant-stream`**，旧事件根本不再触发 ⇒ `onChunk` 永远不跑。
+
+**教训**：宿主事件名是**外部契约**，升级宿主后要主动核对，不能假设「同一个包名 = 同一套事件」。
+排查手法：`rg "assistant/chunk|assistant-stream" src`，看订阅的是哪一侧。
+
+---
+
+### 42.2 流式必须有四道守卫（少一道就会出事）
+
+`streamableNow()` 里那句 `hasActiveOutboundExtensions()` 不是洁癖，是**语义完整性**：
+
+| 守卫 | 挡的是什么 |
+|---|---|
+| `config.streaming && scope==='c2c' && !!msgId` | 群聊没有流式接口（官方只有 `/v2/users/{openid}/stream_messages`） |
+| `hasActiveOutboundExtensions()` | 流式走 `writer.update()`，**绕开 `sendRichOutbound`**，而 `rewrite`/`annihilate`/`transform` 全挂在那条路上 |
+| `outboundMode` 不是 silent/nothink | 静默模式下不该出任何站 |
+| `gateSilenced` / `webTurnSilent` | 回复闸门已静默本回合 / QQ 本回合没活动 |
+
+**判断口诀**：**凡是「流式会绕开的那条链路」，路口都要设一道闸。**
+流式 = 增量直推平台；静态 = 完整正文过 `sendRichOutbound`。两条路能做的加工不一样，
+所以「能不能流式」必须先问「静态那条路上有没有人在动正文」。
+
+---
+
+### 42.3 媒体状态机：一条链改了十三版，教训比代码值钱
+
+`OutboundBuffer.feedWriterFiltered()` 负责在流式增量里把 `[MEDIA:...]` 剥出来、留到最后用 `sendMedia` 单独发。
+这条链上踩过的坑（按发现顺序，**每一条都是不同性质**）：
+
+| # | 坑 | 教训 |
+|---|---|---|
+| 1 | `[MEDIA:image\|C:\pics\[旅行]\a.png]` 在第一个 `]` 处截断 | 路径里的方括号要**配对计数**，不能 `[^\]]+` |
+| 2 | 用 `toLowerCase()` 副本的下标切原串 → `İ` 让下标偏移 | **小写化可能改变长度**，一律在原串上逐位比较 |
+| 3 | 未闭合候选在换行处被判无效 | 媒体来源**允许换行**（`rich-media` 解析时会 trim） |
+| 4 | `'[MEDIA:'.repeat(n)` 触发平方级扫描 | 同步 `append()` 里的重扫必须**一次性消费足够多字符**，否则 O(n²) 阻塞事件循环 |
+| 5 | 假候选把后面**真正的**标记一起吞掉 | 放弃外层候选时要 `splitMediaMarkers()` 把里面的完整标记**先提取走** |
+| 6 | 完整标记**前面**的假候选又被留成候选，把整张图关死 | 只在「最后一个完整标记之后」的文本里倒扫 |
+| 7 | 末尾「部分前缀」（`[MED`）跨 delta 被当正文吐掉 | 留回 `pendingTail`，每次至少消费 7 字符 ⇒ 必收敛 |
+| 8 | `scanCap` 可能算成 0 ⇒ `for(i=0;i<0)` 既不消费也不放弃 = **死锁** | 任何 `Math.min` 出来的上限都要**保底 ≥1** |
+| 9 | 路径里含 `<MEDIA:`（`/tmp/<MEDIA:a.png`）被当候选起点 | 用 `mediaMarkerRanges()` 排除「落在完整标记内部」的起点 |
+
+**判断口诀**：**「先提取完整的，再处理残段」**。
+任何「从一段混杂文本里挑出结构化片段」的解析器，正确的顺序都是：
+`全局正则提取完整的 → 剩下的纯文本才做局部恢复`；反过来（先局部倒扫、再校验）一定会被嵌套和跨越边界咬。
+
+测试形态：`src/transport/outbound-media-filter.test.ts` 现在 **20 条**，每条对应上表一项。
+新增边界时**先加测试再改代码** —— 这条链改错一次就是「用户看到标记但收不到图」，很难靠日志发现。
+
+---
+
+### 42.4 `[RECALL]` 在流式路径：**先撤旧、再发新**
+
+静态路径的顺序是「先执行撤回 → 再发新消息 → 登记新消息」。
+流式路径天然是「边生成边发」，如果照抄「发完再撤」，会**把刚发出的这条自己撤掉**（新消息已进 `sentByPeer`）。
+
+**定型做法**：
+
+```ts
+this.writerFinished = true;
+if (this.pendingRecalls.length > 0) recallsDone = await this.runPendingRecalls();  // ← 抢在 finish 之前
+await this.writer.finish();   // complete() 之后才 pushSent
+```
+
+另外两个细节：
+
+- **指令剥离要放在媒体状态机之后**（`emitText()` 出口），不能放在 `feedWriterFiltered` 入口 ——
+  否则 `[MEDIA:image|/tmp/[RECALL]/a.png]` 这种**路径里含标记**的合法媒体会被误剥。
+- 未闭合的 `[RECALL` 残段要按「进媒体状态前先吐出」处理，否则 `说明 [MEDIA:image|/tmp/[RE` 会在 flush 时
+  吐成逆序 `说明 [RE[MEDIA:image|/tmp/`。
+
+---
+
+### 42.5 🔴 面板能写 ≠ 插件能读：`EditableConfig` 四处缺一不可
+
+**症状**（主人实测）：设置里勾了「私聊流式输出」，保存成功，重启后**一点效果都没有**。
+
+**根因**：`streaming` 在 `ConfigSchema` 里有，但**另外四处都没有**：
+
+| 位置 | 缺了会怎样 |
+|---|---|
+| `EditableConfig` 接口（`config.ts`） | 类型上不存在，写进去也没人认 |
+| `EditableConfigSchema` | dsh 设置系统不认识这个字段，**读出来直接丢掉** |
+| `installLiveSettings` 的 `entry` 初值 | 首次 `sync()` 会用 schema 默认值**把用户存的值盖掉** |
+| `sync()` 的逐字段同步 | 面板改了不生效，**必须重启** |
+
+**判断口诀**：**新增一个「面板可改」的配置项，必须同时改这四处**；
+少任何一处，用户看到的就是「保存成功但没用」，而且**日志里一个字都不会报**。
+
+排查手法：
+```bash
+rg -n "streaming" src/config.ts src/index.ts    # 四处的行号应该都能对上
+```
+再加一行启动日志把「自有存储里 / 合并后」两个值打出来，一眼分清是「没读到」还是「读到了被守卫挡了」。
+
+> ⚠️ 顺带记一条：`index.ts` 里 `nsPathsOf(DSH_HOME, ns, resolveProfileName())` 拼路径时，
+> `resolveProfileName()` 拿不到会退到 `_default/`，那个文件不存在 ⇒ `ownSettings = {}` ⇒ 所有字段静默失效。
+> 看到「自有存储里有值但合并后是 undefined」，先怀疑这一层。
+
+---
+
+### 42.6 🔴 跨实例守卫：§26.0 铁律的第七次 —— **写时分桶了，查时没分桶**
+
+**症状**：A 机器人（im-qqbot-2）**把所有出站扩展都停了**，却依然没有流式；
+B 机器人（im-qqbot-3）那边还挂着 `dskit-tts.mjs`。
+
+**根因**：
+
+```ts
+// 错：遍历进程内所有桶
+export function hasActiveOutboundExtensions(): boolean {
+  for (const b of buckets.values()) {          // ← b 是 B 实例的桶
+    if (b.loaded.length > 0) return true;      // ← A 也被判成"有扩展"
+  }
+}
+```
+
+`buckets` 本身是**按 `obKey(dataRoot)` 分的桶**（写的时候做对了），
+但**查询函数没带实例身份** ⇒ 「A 的扩展会把 B 的流式挡死」。
+
+**修法**：查询侧接受 `dataRoot`，只查自己那个桶：
+
+```ts
+export function hasActiveOutboundExtensions(dataRoot?: string): boolean {
+  if (dataRoot) {
+    const b = buckets.get(obKey(dataRoot));
+    return Boolean(b && b.loaded.length > 0);
+  }
+  // 不传 = 保持原行为（保守）
+}
+// 调用点：
+if (hasActiveOutboundExtensions(dataRootOf(this.config))) return false;
+```
+
+**判断口诀**（比 §26.0 再进一步）：
+> **分桶不只管「存」，还要管「查」。**
+> 凡是「遍历 `buckets.values()` 求聚合」的查询函数，都要问一句「这是全进程问题，还是当前实例问题」。
+> 十有八九是后者。
+
+---
+
+### 42.7 这一版留下的待办
+
+| 项 | 位置 | 说明 |
+|---|---|---|
+| 出站熔断 `breaker` 未分桶 | `ext-outbound.ts` | 同名扩展跨实例共享计数 → A 的扩展被 B 的错误数停用（§26.0 表格里的「⬜ 待做」） |
+| 流式消息 id 的撤回语义未验证 | `bootstrap.ts` `openStream` | 官方文档说响应 `id` 是 `stream_msg_id`；它能不能用于「撤回单聊消息」还没实测 |
+| 尖括号带空白的流式识别 | `findFirstMediaPrefix` | 静态解析器允许 `< MEDIA : image \| a.png >`，流式只认字面 `<media:`；模型不会这么写，优先级低 |

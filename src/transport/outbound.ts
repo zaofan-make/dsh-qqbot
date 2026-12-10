@@ -897,7 +897,9 @@ const by = Array.from(new Set([...(byArr.length > 0 ? byArr : []), "turn-once"])
     //   流式走 StreamingWriter.update()，绕开 sendRichOutbound，
     //   而 rewrite/annihilate/transform 全挂在那条路上（见 docs/extension-contract.md）。
     //   回落完整正文静态路径 = 扩展语义 100% 保留。
-    try { if (hasActiveOutboundExtensions()) return false; } catch { /* 查询失败按"有扩展"保守处理 */ return false; }
+    // ★ 2026-12-10：**传本实例的 dataRoot**，只查自己那个桶 ——
+    //   否则同进程另一个机器人挂着的出站扩展会把这里挡死（手册 §26.0）。
+    try { if (hasActiveOutboundExtensions(dataRootOf(this.config))) return false; } catch { /* 查询失败按"有扩展"保守处理 */ return false; }
     // ① 完全不出站：silent（只思考不发）/ nothink（根本不唤醒）
     const mode = this.config.outboundMode || 'adaptive';
     if (mode === 'silent' || mode === 'nothink') return false;

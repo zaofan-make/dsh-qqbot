@@ -644,7 +644,19 @@ export function listOutboundExtensions(): OutboundExtension[] {
  * 取舍：有出站扩展 → 私聊**回落完整正文静态路径**（100% 保留扩展语义）；
  *   没装 → 正常流式。这比"流式里跑一遍扩展"安全得多（流式是增量，扩展要完整正文）。
  */
-export function hasActiveOutboundExtensions(): boolean {
+export function hasActiveOutboundExtensions(dataRoot?: string): boolean {
+  // ★★ 2026-12-10（主人实测 + 哈基米独立复核）：**必须按实例过滤** ——
+  //   同进程跑两个机器人（im-qqbot-2 / im-qqbot-3）时，`buckets` 里有两个桶。
+  //   原来无条件遍历**全部**桶 ⇒ 只在 A 实例启用的出站扩展，会把 B 实例的流式
+  //   一起挡死（`streamableNow()` 直接返回 false），表现为"B 明明关了所有扩展却没流式"。
+  //
+  //   这正是手册 §26.0 铁律「模块级可变状态一律按实例分桶」—— 
+  //   出站链 `cfg`/`loaded` 就在当年那六次踩坑清单里，查询侧漏了同一件事。
+  if (dataRoot) {
+    const b = buckets.get(obKey(dataRoot));
+    return Boolean(b && Array.isArray(b.loaded) && b.loaded.length > 0);
+  }
+  // 没传 dataRoot（老调用点）⇒ 保持原行为，宁可保守
   for (const b of buckets.values()) {
     if (Array.isArray(b.loaded) && b.loaded.length > 0) return true;
   }

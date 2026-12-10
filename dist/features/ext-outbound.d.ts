@@ -351,7 +351,7 @@ export declare function listOutboundExtensions(): OutboundExtension[];
  * 取舍：有出站扩展 → 私聊**回落完整正文静态路径**（100% 保留扩展语义）；
  *   没装 → 正常流式。这比"流式里跑一遍扩展"安全得多（流式是增量，扩展要完整正文）。
  */
-export declare function hasActiveOutboundExtensions(): boolean;
+export declare function hasActiveOutboundExtensions(dataRoot?: string): boolean;
 /** 改文件 + tools_reload = 复位通道 */
 export declare function resetOutboundBreaker(name?: string): void;
 /** 由 bootstrap 按配置设置（每个实例各自一份，互不影响） */
