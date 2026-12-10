@@ -2,6 +2,7 @@
  * 模型命令：/bot-model — 查看或切换模型
  */
 import type { SlashCommand } from '@tencent-connect/qqbot-nodejs';
+import { stripMentions } from '../shared/mention-clean.js';
 import type { CommandDeps } from './types.js';
 import { getScopePeer, sendMarkdownChunked } from '../shared/index.js';
 import { sendModelCard, pickEffort } from '../features/model-switcher.js';
@@ -13,7 +14,10 @@ export function modelCommand({ manager, config }: CommandDeps): SlashCommand {
     description: '查看或切换模型（用法: /bot-model [provider/model]）',
     handler: async (cmdCtx) => {
       const { scope, peerId } = getScopePeer(cmdCtx);
-      const args = (cmdCtx.command?.raw ?? '').trim();
+      // ★ 4.4：**剥掉行首 @ 再解析** —— 群里 `/bot-model deepseek-flash @机器人` 时，
+      //   raw 里带着 `<@openid>` / `@昵称`，不剥的话模型名后面粘着一串 mention，永远匹配不上。
+      //   （session.ts 的 /new 早就这么做了，model 这条一直漏着）
+      const args = stripMentions(String(cmdCtx.command?.raw ?? '')).trim();
 
       // ── 无参数：先发**模型选择卡片**（2026-10-30 主人要求：点按钮选，比甩一坨列表清楚）
       if (!args) {

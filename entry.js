@@ -38,7 +38,7 @@ if (missing.length > 0) {
     console.error('     pnpm add @zaofan/dsh-qqbot');
     console.error('   或者在 dsh 插件页里填【包名】 @zaofan/dsh-qqbot （而不是 GitHub 地址）。');
     console.error('');
-    console.error('  【想继续用 git 源的化】');
+    console.error('  【想继续用 git 源的话】');
     console.error('   在上面那个安装目录里手动编译一次：');
     console.error('     npm install && npm run build');
     console.error('   如果报 ERR_PNPM_GIT_DEP_PREPARE_NOT_ALLOWED，需要在 profile 的');
