@@ -197,6 +197,14 @@ export declare class OutboundBuffer {
     private readonly mediaSegments;
     /** 是否真的向 writer 喂过**非空**内容（纯媒体消息要跳过 finish，走静态路径） */
     private writerFed;
+    /**
+     * ★★ 4.1（第十六版修正）：**流式路径的 [RECALL] 状态** ——
+     *   撤回指令原来只在 `sendRichOutbound`（静态）里处理，流式成功后不再走静态
+     *   ⇒ `[RECALL]` 会原样显示在聊天里、而且不会撤回。
+     *   这里在喂 writer 前把它剥掉并收集序号，`flush()` 里（确认流式成功）统一执行一次。
+     */
+    private recallPending;
+    private pendingRecalls;
     /** 缓冲过大只告警一次（见 append 的注释） */
     private warnedBig;
     private flushing;
@@ -273,6 +281,18 @@ export declare class OutboundBuffer {
      *   · 遇到换行 / 超过 2048 字仍未闭合 → 立刻中止，把 `mediaBuf` 当普通文本喂出去
      *     （防止未闭合的说明文字吞掉下一行真正的媒体指令）。
      */
+    /**
+     * ★★ 4.1（第十六版修正）：**流式路径的 `[RECALL]` 过滤器**。
+     *
+     * 撤回指令的静态处理在 `sendRichOutbound` 里（`collectRecallIndices`），
+     *   但流式成功后**不再走静态** ⇒ `[RECALL]` 会原样出现在聊天里、也不撤回。
+     *   这里在喂 writer 之前把它剥掉、收集序号，等 `flush()` 确认流式成功后再统一执行一次。
+     *
+     * 跨 delta 支持：`[RE` + `CALL]` 这种也认（未完成的候选暂存在 `recallPending`）。
+     * 纯文本 `[RECALL]` 讲解（例如"用 [RECALL] 可以撤回"）也照样会被当指令执行 ——
+     *   这与静态路径的历史行为一致，不在这里另做区分。
+     */
+    private stripRecall;
     private feedWriterFiltered;
     /** 获取当前累积文本 */
     get text(): string;

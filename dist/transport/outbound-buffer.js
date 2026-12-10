@@ -312,12 +312,43 @@ async function sendRichOutboundNow(bot, target, text, limit, cwd, logError, reso
 }
 /** 待发送缓冲超过这个长度就告警一次（不丢内容） */
 const OUTBOUND_BUFFER_WARN_BYTES = 200_000;
+/** ★ 4.1：媒体标记前缀长度（`[MEDIA:` 与 `<MEDIA:` 都是 7 字符） */
+const MEDIA_PREFIX_LEN = 7;
 /**
- * ★ 4.1（第五版修正）：**原串坐标**的忽略大小写查找。
+ * ★★ 4.1（第十六版修正）：**一次遍历**找出最早出现的媒体前缀（`[media:` / `<media:`）。
  *
- * 为什么不用 `s.toLowerCase().indexOf(...)`：`toLowerCase()` 不保证长度不变
- * （`İ` → `i̇` 多一个 UTF-16 码元），拿小写副本的下标去切原串会错位。
- * 这里逐位比较 `toLowerCase()` 的单字符，**下标始终是原串坐标**。
+ * 原来用两次 `indexOfIgnoreCase`（各找一种），而这条路径每提取一条标记就重进一次，
+ *   于是 1000 条标记会产生约 **1950 万次**起点检查（全在同步 `append()` 里）。
+ *   现在单次遍历同时认两种前缀 ⇒ O(N)。
+ *
+ * ★ 仍然逐位比较：`toLowerCase()` 可能改变长度（`İ` → 2 个码元），
+ *   不能拿小写副本的下标去切原串（那是第五版踩过的坑）。
+ */
+function findFirstMediaPrefix(s) {
+    const max = s.length - MEDIA_PREFIX_LEN;
+    for (let i = 0; i <= max; i += 1) {
+        const c = s[i];
+        if (c !== '[' && c !== '<')
+            continue;
+        let ok = true;
+        // 第 0 字符已由上面判过，从第 1 位起比较 `media:`
+        for (let k = 1; k < MEDIA_PREFIX_LEN; k += 1) {
+            const ch = s[i + k];
+            if (ch === undefined || ch.toLowerCase() !== '[media:'[k]) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok)
+            return { idx: i, isAngle: c === '<' };
+    }
+    return null;
+}
+/**
+ * 在原串上做忽略大小写的子串查找（返回原串下标，找不到 -1）。
+ *
+ * ★ 必须逐位比较：`toLowerCase()` 不保证长度不变（`İ` → 2 个 UTF-16 码元），
+ *   拿小写副本的下标去切原串会切错位（第五版踩过的坑）。
  */
 function indexOfIgnoreCase(haystack, needleLower) {
     const n = needleLower.length;
@@ -335,69 +366,6 @@ function indexOfIgnoreCase(haystack, needleLower) {
             return i;
     }
     return -1;
-}
-/** ★ 4.1：媒体标记前缀长度（`[MEDIA:` 与 `<MEDIA:` 都是 7 字符） */
-const MEDIA_PREFIX_LEN = 7;
-/**
- * ★★ 4.1（第十版修正）：从 `[MEDIA:` / `<MEDIA:` 开始的一段是否**还没闭合**。
- *
- * 用途：放弃外层假候选时，若末尾还有"未闭合的内层候选"，要保留它等后续 delta 补完，
- *   而不是当正文吐出去（否则跨 delta 的内层标记永远发不出图片）。
- *
- * 判断闭合用的是**配对计数**（方括号）或首个 `>`（尖括号），与扫描循环同口径。
- */
-function isUnclosedMediaTail(tail, isAngle) {
-    const body = tail.slice(MEDIA_PREFIX_LEN);
-    if (isAngle)
-        return body.indexOf('>') < 0;
-    let depth = 1;
-    for (let i = 0; i < body.length; i += 1) {
-        const ch = body[i];
-        if (ch === '[')
-            depth += 1;
-        else if (ch === ']') {
-            depth -= 1;
-            if (depth === 0)
-                return false; // 已闭合
-        }
-    }
-    return true;
-}
-/**
- * ★★ 4.1（第十二版修正）：末尾是媒体前缀的**多少位部分前缀**（0 = 不是；1..6）。
- *
- * 为什么需要：`[MEDIA:` 可能**跨 delta 拆分**到达（`…图 [MED` + `IA:image|…]`）。
- *   放弃候选时若把末尾那半截当正文吐掉，后半个 delta 就再也接不上、图片永久丢失。
- *   这里返回末尾可保留的长度，调用方把它留回 `pendingTail` / 拼回 `rest` 等下轮。
- *
- * 实现要点：**逐位比较**（不能用 `toLowerCase()` 副本，因为它可能让长度变化）。
- */
-function trailingMediaPrefixLen(s) {
-    const maxTail = Math.min(6, s.length); // 前缀全长 7，部分前缀最多 6
-    for (let n = maxTail; n > 0; n -= 1) {
-        let match = true;
-        for (let k = 0; k < n; k += 1) {
-            const c = s[s.length - n + k];
-            if (c === undefined || (c.toLowerCase() !== '[media:'[k] && c.toLowerCase() !== '<media:'[k])) {
-                match = false;
-                break;
-            }
-        }
-        if (match)
-            return n;
-    }
-    return 0;
-}
-/** 从 `[MEDIA:` 之后数方括号，得到当前配对深度（至少 1） */
-function mediaDepthOf(tail) {
-    let d = 1;
-    for (let i = MEDIA_PREFIX_LEN; i < tail.length; i += 1) {
-        if (tail[i] === '[')
-            d += 1;
-        else if (tail[i] === ']')
-            d -= 1;
-    }
-    return Math.max(1, d);
 }
 export class OutboundBuffer {
     record;
@@ -435,6 +403,14 @@ export class OutboundBuffer {
     mediaSegments = [];
     /** 是否真的向 writer 喂过**非空**内容（纯媒体消息要跳过 finish，走静态路径） */
     writerFed = false;
+    /**
+     * ★★ 4.1（第十六版修正）：**流式路径的 [RECALL] 状态** ——
+     *   撤回指令原来只在 `sendRichOutbound`（静态）里处理，流式成功后不再走静态
+     *   ⇒ `[RECALL]` 会原样显示在聊天里、而且不会撤回。
+     *   这里在喂 writer 前把它剥掉并收集序号，`flush()` 里（确认流式成功）统一执行一次。
+     */
+    recallPending = '';
+    pendingRecalls = [];
     /** 缓冲过大只告警一次（见 append 的注释） */
     warnedBig = false;
     flushing = false;
@@ -549,8 +525,80 @@ export class OutboundBuffer {
      *   · 遇到换行 / 超过 2048 字仍未闭合 → 立刻中止，把 `mediaBuf` 当普通文本喂出去
      *     （防止未闭合的说明文字吞掉下一行真正的媒体指令）。
      */
+    /**
+     * ★★ 4.1（第十六版修正）：**流式路径的 `[RECALL]` 过滤器**。
+     *
+     * 撤回指令的静态处理在 `sendRichOutbound` 里（`collectRecallIndices`），
+     *   但流式成功后**不再走静态** ⇒ `[RECALL]` 会原样出现在聊天里、也不撤回。
+     *   这里在喂 writer 之前把它剥掉、收集序号，等 `flush()` 确认流式成功后再统一执行一次。
+     *
+     * 跨 delta 支持：`[RE` + `CALL]` 这种也认（未完成的候选暂存在 `recallPending`）。
+     * 纯文本 `[RECALL]` 讲解（例如"用 [RECALL] 可以撤回"）也照样会被当指令执行 ——
+     *   这与静态路径的历史行为一致，不在这里另做区分。
+     */
+    stripRecall(text) {
+        if (!text && !this.recallPending)
+            return text;
+        let rest = this.recallPending + text;
+        this.recallPending = '';
+        let out = '';
+        while (rest.length > 0) {
+            const at = indexOfIgnoreCase(rest, '[recall');
+            if (at < 0) {
+                // ★ 跨 delta：末尾可能只是 `[recall` 的**部分前缀**（`[RE` / `[RECA` …），
+                //   留回 `recallPending` 等下一段拼，别把半截标记当正文发出去。
+                const maxTail = Math.min(6, rest.length); // `[recall` 全长 7，部分最多 6
+                let tail = 0;
+                for (let n = maxTail; n > 0; n -= 1) {
+                    const seg = rest.slice(rest.length - n);
+                    let match = true;
+                    for (let k = 0; k < n; k += 1) {
+                        const c = seg[k];
+                        if (c === undefined || c.toLowerCase() !== '[recall'[k]) {
+                            match = false;
+                            break;
+                        }
+                    }
+                    if (match) {
+                        tail = n;
+                        break;
+                    }
+                }
+                if (tail > 0) {
+                    out += rest.slice(0, rest.length - tail);
+                    this.recallPending = rest.slice(rest.length - tail);
+                    return out;
+                }
+                out += rest;
+                break;
+            }
+            out += rest.slice(0, at);
+            const tail = rest.slice(at);
+            const m = /^\[RECALL(?::\s*(\d+))?\]/i.exec(tail);
+            if (m) {
+                const n = m[1] ? Number.parseInt(m[1], 10) : 1;
+                if (Number.isFinite(n) && n >= 1 && n <= 100)
+                    this.pendingRecalls.push(n);
+                rest = tail.slice(m[0].length);
+                continue;
+            }
+            // 没闭合：可能是跨 delta 的部分前缀（`[RECALL:99]` 最长也就十几字符）
+            if (tail.length < 20) {
+                this.recallPending = tail;
+                return out;
+            }
+            // 太长 ⇒ 不像撤回指令，原样当正文
+            out += tail;
+            return out;
+        }
+        return out;
+    }
     feedWriterFiltered(text) {
-        let rest = this.pendingTail + text;
+        // ★★ 4.1（第十六版修正）：**先剥 [RECALL]**（它绝不能进正文流）
+        const recalled = this.stripRecall(text);
+        if (!recalled)
+            return;
+        let rest = this.pendingTail + recalled;
         this.pendingTail = '';
         const MAX_MEDIA = 2048;
         while (rest.length > 0) {
@@ -558,7 +606,6 @@ export class OutboundBuffer {
                 // 收集到闭合符（方括号要按配对计数）
                 let i = 0;
                 let closed = false;
-                let sawNewline = false;
                 // ★★ 4.1（第八版修正）：**上限只在"疑似嵌套假候选"时生效** ——
                 //   第七版把 `MAX_MEDIA` 当成单次扫描硬上限，结果是**合法的长 URL 标记**也被截断：
                 //   `[MEDIA:image|https://x/a.png?` + `q`.repeat(2050) + `]` 会在闭合符前停下、
@@ -581,9 +628,6 @@ export class OutboundBuffer {
                     //   `rich-media.ts` 的 MEDIA_RE 允许来源里带换行（解析时会 trim 两端空白），
                     //   所以 `[MEDIA:image|\nhttps://x/a.png]` 是**合法标记**，不能在这里提前退出。
                     //   只有"未闭合"的情况才需要在换行处放弃（下面的 sawNewline 只用于那个分支）。
-                    if (ch === '\n' || ch === '\r') {
-                        sawNewline = true;
-                    }
                     if (this.mediaClose === ']') {
                         if (ch === '[')
                             this.mediaDepth += 1;
@@ -645,174 +689,65 @@ export class OutboundBuffer {
                     this.mediaDepth = 0;
                     continue;
                 }
-                // 未闭合：换行 / 达到扫描上限 / 超长 → 放弃识别
-                // ★★ 4.1（第七版修正）：**"被上限截断"必须整段吐出、不再重扫** ——
-                //   反例：`'[MEDIA:'.repeat(n) + 'x' + ']'.repeat(n)`，若每次只吐 7 字符再重扫，
-                //   每个假候选都要重扫近 `MAX_MEDIA` 个字符 ⇒ 仍是 O(N²)（实测 n=2000 要 388ms 同步阻塞）。
-                //   达到上限 = 这段肯定不是合法标记（合法标记不会超 2048），直接整段当文本吐出去，
-                //   每字符最多被扫一次 ⇒ 严格 O(N)。
-                //   换行导致的放弃（通常很短）仍走"吐前缀 + 重扫"，保留在假候选内识别真标记的能力。
-                // ★★ 4.1（第八版修正）：**只有"嵌套截断"或"嵌套超长"才放弃** ——
-                //   单层标记（URL 再长也是 depth=1）扫到本 delta 结尾只是"还没发完"，
-                //   必须 return 等下一个 delta，绝不能当正文吐出去（否则长 URL 的图片永远发不出去）。
-                //   另给一个硬上限（64KB）防单层畸形串无限累积内存。
+                // ★★ 4.1（第十六版修正）：**不再因为"换行"放弃候选** ——
+                //   `rich-media` 的 `MEDIA_RE` 允许来源里带换行（`[MEDIA:image|\nurl]` 是合法的），
+                //   而"跨 delta 未闭合"更是正常情况（`图 [MEDIA:image|` + `url] 完成`）。
+                //   原来只要见过换行就整段吐 ⇒ 换行处被切断的合法标记永远发不出图片。
+                //
+                //   现在只有两种情况才放弃：
+                //     · `cappedByNest` —— 嵌套假候选被扫描上限截断（防 O(n²)）；
+                //     · 超过 64KB 硬上限 —— 防内存无限累积。
+                //   其余一律 `return` 等下一个 delta；真正的收尾由 `flush()` 兜底（它会先
+                //   `splitMediaMarkers` 提取完整标记、再把剩余当正文吐出去）。
                 const HARD_MAX_MEDIA = 65_536;
-                const giveUpWhole = cappedByNest
-                    || (this.mediaDepth > 1 && this.mediaBuf.length >= MAX_MEDIA)
-                    || this.mediaBuf.length > HARD_MAX_MEDIA;
-                if (sawNewline || giveUpWhole) {
-                    if (giveUpWhole) {
-                        // 嵌套截断 / 超长：肯定不是合法标记，整段一次扫完当文本吐出
-                        const splitG = splitMediaMarkers(this.mediaBuf);
-                        for (const mk of splitG.markers)
-                            this.mediaSegments.push(mk);
-                        if (splitG.rest) {
-                            this.writer?.append(splitG.rest);
-                            this.writerFed = true;
-                        }
-                        this.mediaBuf = '';
-                        this.inMedia = false;
-                        this.mediaDepth = 0;
+                const giveUpWhole = cappedByNest || this.mediaBuf.length > HARD_MAX_MEDIA;
+                if (giveUpWhole) {
+                    // 嵌套截断 / 超长：肯定不是合法标记，整段一次扫完当文本吐出
+                    const splitG = splitMediaMarkers(this.mediaBuf);
+                    for (const mk of splitG.markers)
+                        this.mediaSegments.push(mk);
+                    if (splitG.rest) {
+                        this.writer?.append(splitG.rest);
+                        this.writerFed = true;
                     }
-                    else {
-                        // ★★ 4.1（第九版修正）：**换行放弃不能"吐 7 字符再重扫"** ——
-                        //   反例：`'<MEDIA:'.repeat(4000) + '\n'`。尖括号的 mediaDepth 恒为 0，
-                        //   所以 `cappedByNest` 不生效、走到这条"换行放弃"分支；若每次都只吐 7 字符
-                        //   再把整段塞回 `rest`，就又是 O(n²) 同步扫描。
-                        //
-                        //   改成**一次扫描的恢复逻辑**：
-                        //     · 完整的合法标记照常提取（`[MEDIA:image|x.png]` 不会因为外层是假候选而丢）；
-                        //     · **末尾若还有"未闭合的内层候选"，保留它等后续 delta 补完** ——
-                        //       反例（兔子抓到）：`说明：[MEDIA:示例\n图 [MEDIA:image|https://x/a` + 下个 delta `.png] 完成`，
-                        //       整段吐出会把内层标记的前半段当正文发掉，第二段到达时已不在候选状态
-                        //       ⇒ 图片永远发不出去（同一内容一次追加却能发）。
-                        //     · 其余一次吐出，每字符最多被扫一次 ⇒ 严格 O(N)。
-                        // ★★ 4.1（第十三版修正）：**先 split，再在"剩余文本"上倒扫** ——
-                        //
-                        //   第十二版用 `mediaMarkerRanges()` + `insideMarker()` 跳过完整标记内部的起点，
-                        //   但有两个洞：
-                        //     ① 完整标记**前面**的假候选（`[MEDIA:fake1`）不在任何区间内 ⇒ 仍会被留成
-                        //        `keepTail`，把后面那张完整图片一起关回 `mediaBuf`；
-                        //     ② `mediaMarkerRanges` 的位置基于 `normalizeMediaMarkers` 之后的串，
-                        //        而 `ANGLE_MEDIA_RE` 带 `\s*`（会压缩空白）⇒ 长度不等，区间下标会左偏。
-                        //
-                        //   现在直接把完整标记**先提取走**，只在剩下的纯文本里倒扫：
-                        //     · 路径里的 `<MEDIA:`、前面的假候选，因为已经跟着完整标记一起被提走、
-                        //       或者根本不在"末尾未闭合段"里，天然不可能被误判；
-                        //     · 位置问题也消失（不需要区间映射）。
-                        const splitAll = splitMediaMarkers(this.mediaBuf);
-                        for (const mk of splitAll.markers)
-                            this.mediaSegments.push(mk);
-                        // ★★ 4.1（第十四版修正）：**"最后一个完整标记之前"的部分直接吐掉** ——
-                        //   `rest` 会把标记左、右两侧的非标记文本**粘成一段**，于是倒扫可能跨过已抽走的标记
-                        //   拼出原文里根本不存在的候选（如 `[MEDIA:image` + 完整图 + `|x/b.png]` 会拼出 b.png）。
-                        //   这段左右之间有完整标记截断，绝不可能再和后续 delta 拼接，可以直接出。
-                        if (splitAll.restBeforeLast) {
-                            this.writer?.append(splitAll.restBeforeLast);
-                            this.writerFed = true;
-                        }
-                        // 倒扫**只在最后一个完整标记之后**的文本里做
-                        let restText = splitAll.restAfterLast;
-                        let lastPref = -1;
-                        let lastIsAngle = false;
-                        // ★ 下界：抽走过标记时允许 k = 0（`[...|a.png][MEDIA:image|b` 这种紧挨着的也能接上，
-                        //   而且 `restAfterLast` 严格短于原 `mediaBuf`，必然收敛）；没抽走过时跳过 k = 0 防死循环。
-                        const minK = splitAll.markers.length > 0 ? 0 : 1;
-                        for (let k = restText.length - MEDIA_PREFIX_LEN; k >= minK; k -= 1) {
-                            const seg = restText.slice(k, k + MEDIA_PREFIX_LEN).toLowerCase();
-                            if (seg === '[media:') {
-                                lastPref = k;
-                                lastIsAngle = false;
-                                break;
-                            }
-                            if (seg === '<media:') {
-                                lastPref = k;
-                                lastIsAngle = true;
-                                break;
-                            }
-                        }
-                        // ★ 4.1（第十二版修正）：**加长度上限** —— 超长未闭合的内层候选不该绕过 MAX_MEDIA
-                        // ★ 4.1（第十五版修正）：下界必须跟着 `minK` 走 ——
-                        //   第十四版把循环放开了 `k = 0`，但这里还写着 `lastPref > 0`，
-                        //   `0 > 0` 为假 ⇒ `[...|a.png][MEDIA:image|b` + `.png]` 紧挨场景的 b.png 照样丢。
-                        const keepTail = lastPref >= minK
-                            && (restText.length - lastPref) <= MAX_MEDIA
-                            && isUnclosedMediaTail(restText.slice(lastPref), lastIsAngle);
-                        if (keepTail) {
-                            const headText = restText.slice(0, lastPref);
-                            if (headText) {
-                                this.writer?.append(headText);
-                                this.writerFed = true;
-                            }
-                            const tailPart = restText.slice(lastPref);
-                            this.mediaBuf = tailPart;
-                            this.mediaClose = lastIsAngle ? '>' : ']';
-                            this.mediaDepth = lastIsAngle ? 0 : mediaDepthOf(tailPart);
-                            // 不退出 inMedia：继续等后续 delta 把这个内层候选补完
-                            continue;
-                        }
-                        // ★★ 4.1（第十二版修正）：**末尾的"部分前缀"（`[` / `[M` … `[MEDIA`）要留回下一轮** ——
-                        //   反例：delta1 = `…图 [MED`、delta2 = `IA:image|…]`。
-                        //   整段吐出会把 `[MED` 当正文发掉，第二段就接不上了（图片永久丢失）。
-                        //   注意：外层至少消费 7 字符、最多只留回 6 字符 ⇒ 每次必定推进，绝不死循环。
-                        //   （`restText` 已在上面 `splitMediaMarkers` 拿到，不用再 split 一次）
-                        const tailLen = restText ? trailingMediaPrefixLen(restText) : 0;
-                        if (tailLen > 0) {
-                            const partial = restText.slice(restText.length - tailLen);
-                            restText = restText.slice(0, restText.length - tailLen);
-                            if (rest.length === 0)
-                                this.pendingTail = partial;
-                            else
-                                rest = partial + rest;
-                        }
-                        if (restText) {
-                            this.writer?.append(restText);
-                            this.writerFed = true;
-                        }
-                        this.mediaBuf = '';
-                        this.inMedia = false;
-                        this.mediaDepth = 0;
-                    }
+                    this.mediaBuf = '';
+                    this.inMedia = false;
+                    this.mediaDepth = 0;
                     continue;
                 }
                 return;
             }
-            // normal：同时找 [MEDIA: 与 <MEDIA:（取更靠前的）
-            // ★★ 4.1（第五版修正）：**必须在原串上做忽略大小写的匹配** ——
-            //   `toLowerCase()` 不保证长度不变（`İ` → `i̇` 会多出一个 UTF-16 码元），
-            //   用小写副本的下标去切原串会切错位（实测 `İ [MEDIA:...]` 的标记下标从 2 变 3），
-            //   结果候选串缺了开头的 `[`、二次校验失败、整个标记当文本流出去。
-            const i1 = indexOfIgnoreCase(rest, '[media:');
-            const i2 = indexOfIgnoreCase(rest, '<media:');
-            let idx = -1;
-            let prefix = '';
-            if (i1 >= 0 && (i2 < 0 || i1 < i2)) {
-                idx = i1;
-                prefix = '[MEDIA:';
-            }
-            else if (i2 >= 0) {
-                idx = i2;
-                prefix = '<MEDIA:';
-            }
-            if (idx >= 0) {
-                const head = rest.slice(0, idx);
-                if (head) {
+            // normal：一次遍历找出最早出现的媒体前缀（`[media:` / `<media:`）
+            //
+            // ★★ 4.1（第十六版修正）：**一次查找代替两次全串扫描** ——
+            //   原来 `indexOfIgnoreCase(rest, '[media:')` 与 `'<media:'` 各扫一遍，
+            //   而这条路径每提取一条标记就会重进一次 ⇒ 1000 条标记约 **1950 万次**起点检查
+            //   （全在同步 append 里）。现在单次遍历同时认两种前缀，复杂度回到 O(N)。
+            //
+            // ★ 仍然逐位比较（不能用 `toLowerCase()` 副本：它可能改变长度，见第五版注释）。
+            const pref = findFirstMediaPrefix(rest);
+            if (pref) {
+                const head = rest.slice(0, pref.idx);
+                // ★ 4.1（第十六版修正）：**纯媒体消息的前导空白不该开文本流** ——
+                //   `  [MEDIA:image|x.png]` 原来会把两个空格喂进 writer、开出一条只有空白的流；
+                //   没有前导空格的同一条消息却走静态。这里要求"已经开流"或"确实有非空白内容"才喂。
+                if (head && (this.writerFed || head.trim())) {
                     this.writer?.append(head);
                     this.writerFed = true;
                 }
                 this.inMedia = true;
-                // 用**原串**切（idx 与 prefix.length 都是原串坐标）
-                this.mediaBuf = rest.slice(idx, idx + prefix.length);
-                this.mediaClose = prefix[0] === '<' ? '>' : ']';
-                this.mediaDepth = prefix[0] === '<' ? 0 : 1;
-                rest = rest.slice(idx + prefix.length);
+                const prefixLen = pref.isAngle ? '<MEDIA:'.length : '[MEDIA:'.length;
+                // 用**原串**切（pref.idx 与原串坐标一致）
+                this.mediaBuf = rest.slice(pref.idx, pref.idx + prefixLen);
+                this.mediaClose = pref.isAngle ? '>' : ']';
+                this.mediaDepth = pref.isAngle ? 0 : 1;
+                rest = rest.slice(pref.idx + prefixLen);
                 continue;
             }
-            // 没找到完整前缀 → 看末尾是不是它的**部分前缀**
+            // 没找到完整前缀 → 看末尾是不是它的**部分前缀**（`[` / `[M` … `[MEDIA`，跨 delta 用）
             let tail = 0;
-            const maxTail = Math.min(6, rest.length); // 前缀最长 7（`[MEDIA:` / `<MEDIA:`），部分前缀最多 6
+            const maxTail = Math.min(6, rest.length); // 前缀全长 7，部分前缀最多 6
             for (let n = maxTail; n > 0; n -= 1) {
-                // ★ 4.1（第五版修正）：逐位比较（同 indexOfIgnoreCase 的理由：toLowerCase 可能变长）
                 const seg = rest.slice(rest.length - n);
                 let match = true;
                 for (let k = 0; k < n; k += 1) {
@@ -829,15 +764,17 @@ export class OutboundBuffer {
             }
             if (tail > 0) {
                 const head = rest.slice(0, rest.length - tail);
-                if (head) {
+                if (head && (this.writerFed || head.trim())) {
                     this.writer?.append(head);
                     this.writerFed = true;
                 }
                 this.pendingTail = rest.slice(rest.length - tail);
                 return;
             }
-            this.writer?.append(rest);
-            this.writerFed = true;
+            if (rest && (this.writerFed || rest.trim())) {
+                this.writer?.append(rest);
+                this.writerFed = true;
+            }
             return;
         }
     }
@@ -875,6 +812,14 @@ export class OutboundBuffer {
                         this.writerFed = true;
                     }
                     this.pendingTail = '';
+                }
+                // ★ 4.1（第十六版修正）：未完成的 `[RECALL` 残段同样当正文吐出去（它没等到闭合）
+                if (this.recallPending) {
+                    if (this.writer && !this.writerFinished) {
+                        this.writer.append(this.recallPending);
+                        this.writerFed = true;
+                    }
+                    this.recallPending = '';
                 }
                 // ★ 4.1（第四版修正）：**结束文本流前，把未闭合的 mediaBuf 当普通文本刷出去** ——
                 //   否则 `说明：[MEDIA: 后面填写类型和路径` 这类文字会被永久丢弃
@@ -916,6 +861,25 @@ export class OutboundBuffer {
                 }
                 if (this.cancelled)
                     break;
+                // ★★ 4.1（第十六版修正）：**流式成功 → 补执行撤销指令**（每轮只执行一次）
+                //   走静态降级时由 `sendRichOutbound` 自己处理，这里不动，避免同一指令执行两遍。
+                if (streamed && this.pendingRecalls.length > 0) {
+                    const recalls = this.pendingRecalls;
+                    this.pendingRecalls = [];
+                    const tgt = this.record.replyTarget;
+                    for (const n of recalls) {
+                        try {
+                            const ok = n <= 1
+                                ? await this.bot.recallLast(tgt)
+                                : await this.bot.recallByIndex(tgt, n);
+                            if (!ok)
+                                this.logger.warn('im-qqbot: [RECALL] 无可撤回消息或已超时');
+                        }
+                        catch (err) {
+                            this.logger.warn(`im-qqbot: [RECALL] 执行失败: ${err instanceof Error ? err.message : String(err)}`);
+                        }
+                    }
+                }
                 if (!streamed) {
                     // 降级 / writer 已终结：静态发送这一批（富媒体感知）
                     // ★ 2026-11-19 issue #72：这条路径**不经** OutboundRouter.send()，必须自己洗一遍。
