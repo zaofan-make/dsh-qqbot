@@ -1046,19 +1046,25 @@ export function apply(ctx) {
   //   （腾讯只认摄像头对着另一块屏幕扫："不支持图片识别或长按扫描二维码授权"）。
   //   把二维码挂到 dsh web 上，主人就能在**自己电脑的浏览器**里打开、用手机对着屏幕扫。
   //   用法：http://127.0.0.1:<dsh端口>/api/qqbot-settings/qun-qr
-  route(ctx, 'GET', '/api/qqbot-settings/qun-qr', async (_req, res) => {
+  route(ctx, 'GET', '/api/qqbot-settings/qun-qr', async (req, res) => {
     try {
       const cands = [];
-      const dr = resolveContextlessDataRoot();
+      const ns = qunNsOf(req);
+      if (!qunNsGuard(res, ns)) return;
+      const dr = qunRoot(ns);
       if (dr) cands.push(join(dr, 'qun-login-qr.png'));
-      // 兜底：插件写二维码用的 dataRoot 可能与桥推出来的不一致（实测出现过两个数据根）
-      try {
-        const parsed = parsePatch();
-        for (const b of ((parsed && parsed.bots) || [])) {
-          const c = (b && b.cfg && (b.cfg.dataRoot || b.cfg.cwd)) || '';
-          if (c) cands.push(join(String(c), 'dshqqbot', 'qun-login-qr.png'));
-        }
-      } catch { /* ignore */ }
+      // ★ 4.5③：**显式传了 ns 就只认这个实例** —— 原来无条件遍历所有 bots 的 dataRoot，
+      //   多账号下会把 A 账号的二维码当成 B 的显示出来（扫码登错号）。
+      //   只有"没指定 ns"（老面板）才保留兜底扫描，维持兼容。
+      if (!ns) {
+        try {
+          const parsed = parsePatch();
+          for (const b of ((parsed && parsed.bots) || [])) {
+            const c = (b && b.cfg && (b.cfg.dataRoot || b.cfg.cwd)) || '';
+            if (c) cands.push(join(String(c), 'dshqqbot', 'qun-login-qr.png'));
+          }
+        } catch { /* ignore */ }
+      }
       let hit = '';
       for (const c of cands) {
         try { if (c && existsSync(c)) { hit = c; break; } } catch { /* ignore */ }
@@ -1079,16 +1085,37 @@ export function apply(ctx) {
   //   所以「面板登录完 AI 立刻能用 / AI 登录完面板立刻已登录」，不需要任何同步逻辑。
   async function qunAdminMod() { return import('./dist/features/qun-admin.js'); }
   async function qunLoginMod() { return import('./dist/features/qun-login.js'); }
-  /** 踢人面板统一取数据根（与插件/工具同源） */
-  function qunRoot() { return resolveContextlessDataRoot() || ''; }
+  /**
+   * 踢人面板统一取数据根（与插件/工具同源）。
+   * ★ 4.5③：**必须透传 ns** —— 多账号各自数据根时，不传 ns 会退化成"第一个启用实例"，
+   *   面板操作第二个账号的群会读写到第一个账号的目录（踢人踢错号、退出登录清错凭据）。
+   */
+  function qunRoot(ns) { return resolveContextlessDataRoot(ns) || ''; }
+  /** 从请求里取 ns（GET 走 query，POST 走 body）—— 两种都认，前端漏带也不至于串号 */
+  function qunNsOf(req, body) {
+    let ns = '';
+    try { ns = String(new URL(req.url ?? '/', 'http://x').searchParams.get('ns') || '').trim(); } catch { /* ignore */ }
+    if (!ns && body && typeof body === 'object') ns = String(body.ns || '').trim();
+    return ns;
+  }
+  /** 带 ns 的写操作必须先过这关：实例不存在就 404，绝不回退到别人家 */
+  function qunNsGuard(res, ns) {
+    if (ns && !isKnownNs(ns)) {
+      writeJson(res, 404, { ok: false, error: '找不到该账号实例: ' + ns + '（请刷新面板）' });
+      return false;
+    }
+    return true;
+  }
   function qunErrHuman(m) {
     return m.indexOf('NOT_LOGGED_IN') >= 0 ? '还没登录（先刷新二维码扫码）' : m;
   }
 
   /** 登录状态（顺手拿群列表验证凭据是否还有效） */
-  route(ctx, 'GET', '/api/qqbot-settings/qun/status', async (_req, res) => {
+  route(ctx, 'GET', '/api/qqbot-settings/qun/status', async (req, res) => {
     try {
-      const dr = qunRoot();
+      const ns = qunNsOf(req);
+      if (!qunNsGuard(res, ns)) return;
+      const dr = qunRoot(ns);
       if (!dr) return writeJson(res, 200, { ok: true, logged: false, hint: '推不出数据根' });
       const mod = await qunAdminMod();
       const c = mod.loadQunCookie(dr);
@@ -1110,9 +1137,11 @@ export function apply(ctx) {
   });
 
   /** 触发/刷新登录：静默无头先试（有凭据或有本机 QQ 头像就免扫码），需要扫码就写出二维码文件 */
-  route(ctx, 'POST', '/api/qqbot-settings/qun/login', async (_req, res) => {
+  route(ctx, 'POST', '/api/qqbot-settings/qun/login', async (req, res) => {
     try {
-      const dr = qunRoot();
+      const ns = qunNsOf(req, await readJsonBody(req).catch(() => null));
+      if (!qunNsGuard(res, ns)) return;
+      const dr = qunRoot(ns);
       if (!dr) return writeJson(res, 400, { ok: false, error: '推不出数据根' });
       const admin = await qunAdminMod();
       let qr = false;
@@ -1140,9 +1169,11 @@ export function apply(ctx) {
   });
 
   /** 轮询扫码结果（顺带把挂着的登录会话推进一次） */
-  route(ctx, 'GET', '/api/qqbot-settings/qun/poll', async (_req, res) => {
+  route(ctx, 'GET', '/api/qqbot-settings/qun/poll', async (req, res) => {
     try {
-      const dr = qunRoot();
+      const ns = qunNsOf(req);
+      if (!qunNsGuard(res, ns)) return;
+      const dr = qunRoot(ns);
       if (!dr) return writeJson(res, 200, { ok: true, logged: false });
       const admin = await qunAdminMod();
       try {
@@ -1169,7 +1200,9 @@ export function apply(ctx) {
   /** 成员搜索：?gc=群号&q=uin或昵称（q 可空 = 全量） */
   route(ctx, 'GET', '/api/qqbot-settings/qun/members', async (req, res) => {
     try {
-      const dr = qunRoot();
+      const ns = qunNsOf(req);
+      if (!qunNsGuard(res, ns)) return;
+      const dr = qunRoot(ns);
       if (!dr) return writeJson(res, 400, { ok: false, error: '推不出数据根' });
       const u = new URL(req.url ?? '/', 'http://x');
       const gc = String(u.searchParams.get('gc') || '').trim();
@@ -1189,7 +1222,9 @@ export function apply(ctx) {
     const list = (Array.isArray(body.uins) ? body.uins : []).map((x) => String(x).trim()).filter(Boolean);
     if (!gc || !list.length) return writeJson(res, 400, { ok: false, error: 'gc / uins 必填' });
     try {
-      const dr = qunRoot();
+      const ns = qunNsOf(req, body);
+      if (!qunNsGuard(res, ns)) return;
+      const dr = qunRoot(ns);
       if (!dr) return writeJson(res, 400, { ok: false, error: '推不出数据根' });
       const mod = await qunAdminMod();
       const rs = await mod.qunKick(dr, gc, list.slice(0, 20));
@@ -1241,9 +1276,12 @@ export function apply(ctx) {
   });
 
   /** 退出登录（清掉本地凭据，下次要重新扫码） */
-  route(ctx, 'POST', '/api/qqbot-settings/qun/logout', async (_req, res) => {
+  route(ctx, 'POST', '/api/qqbot-settings/qun/logout', async (req, res) => {
     try {
-      const dr = qunRoot();
+      // ★ 4.5③：body 可空（老面板不带 body 也照样能退出），ns 从 query 或 body 取
+      const ns = qunNsOf(req, await readJsonBody(req).catch(() => null));
+      if (!qunNsGuard(res, ns)) return;
+      const dr = qunRoot(ns);
       if (!dr) return writeJson(res, 400, { ok: false, error: '推不出数据根' });
       const mod = await qunAdminMod();
       mod.clearQunCookie(dr);

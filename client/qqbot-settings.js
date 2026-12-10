@@ -3528,6 +3528,10 @@ var QQS_THEME_CSS = [
         return fetch('api/qqbot-settings/' + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}) })
           .then(function (r) { return r.json().catch(function () { return null }) }).catch(function () { return null })
       }
+      // ★ 4.5③：所有 qun/* 请求都带当前实例 ns —— 多账号下不带就会读写到"第一个启用实例"，
+      //   踢人踢错号 / 退出登录清错凭据 / 二维码显示成别人家的。
+      function nsQ() { return state.ns ? 'ns=' + encodeURIComponent(state.ns) : '' }
+      function nsBody(extra) { return Object.assign({ ns: state.ns || '' }, extra || {}) }
       // ── 红点: 入群申请待审汇总(各实例 pending 数之和, 不弹窗) ──
       function refreshBadge() {
         api('group/join-summary').then(function (d) {
@@ -6111,7 +6115,7 @@ var QQS_THEME_CSS = [
             + '</div>'
           if (state.qunQr) {
             h += '<div class="dk-row" style="justify-content:center;margin:8px 0">'
-              + '<img src="api/qqbot-settings/qun-qr?t=' + Date.now() + '" alt="二维码" '
+              + '<img src="api/qqbot-settings/qun-qr?t=' + Date.now() + (state.ns ? '&ns=' + encodeURIComponent(state.ns) : '') + '" alt="二维码" '
               + 'style="width:230px;height:230px;border:1px solid #e2d9ff;border-radius:8px;background:#fff;object-fit:contain">'
               + '</div>'
               + '<div class="dk-msg" style="text-align:center">用手机 QQ「扫一扫」，摄像头对着<b>这块屏幕</b>扫'
@@ -6160,7 +6164,7 @@ var QQS_THEME_CSS = [
         })
       }
       function loadQunStatus(repaint) {
-        api('qun/status').then(function (d) {
+        api('qun/status', nsQ()).then(function (d) {
           state.qunLogged = !!(d && d.logged)
           if (d && d.uin) state.qunUin = d.uin
           if (d && d.groups && d.groups.length) {
@@ -6174,7 +6178,7 @@ var QQS_THEME_CSS = [
       function doQunLogin() {
         state.qunBusy = true; state.qunMsg = ''
         paintBody()
-        apiPost('qun/login', {}).then(function (d) {
+        apiPost('qun/login', nsBody({})).then(function (d) {
           state.qunBusy = false
           if (d && d.logged) {
             state.qunLogged = true; state.qunUin = d.uin || ''
@@ -6191,7 +6195,7 @@ var QQS_THEME_CSS = [
       function startQunPoll() {
         if (state.qunPollTimer) return
         state.qunPollTimer = setInterval(function () {
-          api('qun/poll').then(function (d) {
+          api('qun/poll', nsQ()).then(function (d) {
             if (d && d.logged) {
               clearInterval(state.qunPollTimer); state.qunPollTimer = null
               state.qunLogged = true; state.qunUin = d.uin || ''
@@ -6258,7 +6262,7 @@ var QQS_THEME_CSS = [
       function doQunKick(uins) {
         state.qunMsg = '正在踢…'
         paintBody()
-        apiPost('qun/kick', { gc: state.qunGc, uins: uins }).then(function (d) {
+        apiPost('qun/kick', nsBody({ gc: state.qunGc, uins: uins })).then(function (d) {
           var rs = (d && d.results) || []
           state.qunMsg = (d && d.msg ? d.msg : '完成') + '：' + rs.map(function (x) {
             return x.uin + (x.ec === 0 ? ' ✅' : ' ❌' + x.msg)
@@ -6271,7 +6275,7 @@ var QQS_THEME_CSS = [
         state.qunLoading = true
         paintBody()
         // ⚠️ api(path, q) 的 q 是**字符串 query**，不是对象（传对象会变成 ?[object Object]）
-        var qs = 'gc=' + encodeURIComponent(state.qunGc) + '&q=' + encodeURIComponent(state.qunKw || '')
+        var qs = 'gc=' + encodeURIComponent(state.qunGc) + '&q=' + encodeURIComponent(state.qunKw || '') + (state.ns ? '&ns=' + encodeURIComponent(state.ns) : '')
         api('qun/members', qs).then(function (d) {
           state.qunLoading = false
           if (d && d.ok) {
@@ -6434,7 +6438,7 @@ var QQS_THEME_CSS = [
         if (qLogoutBtn) {
           qLogoutBtn.onclick = function () {
             if (!window.confirm('清掉本地登录凭据？下次要重新扫码。')) return
-            apiPost('qun/logout', {}).then(function () {
+            apiPost('qun/logout', nsBody({})).then(function () {
               state.qunLogged = false; state.qunUin = ''; state.qunMembers = []
               state.qunGroups = []; state.qunGc = ''; state.qunMsg = '已退出登录'
               paintBody()
