@@ -287,6 +287,12 @@ export interface GroupAdminConfig {
 }
 /** Web 设置可编辑子集(不含 appId/appSecret 等敏感/底层字段) */
 export interface EditableConfig {
+    /**
+     * ★ 2026-12-10（主人反馈：面板勾了没效果）：**私聊流式输出**。
+     *   之前 ConfigSchema 里有、但 EditableConfig 没带上 ⇒ 面板写进自有存储的 `streaming`
+     *   既不被 dsh 设置系统认，也不会 sync 进 live config，永远走默认 false。
+     */
+    streaming?: boolean;
     /** 插件数据根目录(可选; 缺省=cwd): 表情包/.qqbot/.qqbot-extensions 统一挂其下, 与工作区其他文件分离 */
     dataRoot?: string;
     behavior: BehaviorConfig;

@@ -358,6 +358,10 @@ export async function apply(ctx, config) {
     if (Object.keys(ownSettings).length) {
         Object.assign(resolvedConfig, mergeDeep(resolvedConfig, ownSettings));
         logger.info(`已加载插件自有设置(${Object.keys(ownSettings).length} 项): ${ownSettingsFile}`);
+        // ★ 2026-12-10 诊断（主人反馈"勾了流式没效果"）：把实际读到的开关值打出来，
+        //   重启后一眼就能看出是"没读到"还是"读到了但被守卫挡了"。确认无误后可以删。
+        logger.info(`[streaming] 自有存储里 = ${String(ownSettings.streaming)}`
+            + `，合并后 = ${String(resolvedConfig.streaming)}`);
     }
     // ── 2026-10-25：把「这次实例到底用了哪套凭据」落盘 ────────────────────────
     //   起因：白天反复出现"设置页保存成功后机器人仍连不上 / 密码像是被换回 cordis.patch.yml 旧值"，
@@ -642,6 +646,9 @@ export async function apply(ctx, config) {
 async function installLiveSettings(ctx, live, logger, nsOverride) {
     const ns = nsOverride || (live.settingsNs ?? '').trim() || 'im-qqbot';
     const entry = {
+        // ★ 2026-12-10：entry 必须带上 live 当前值，否则首次 sync 会用 schema 默认 false
+        //   把用户面板里存的 true 静默盖掉（本文件被这个坑咬过 N 次）。
+        streaming: live.streaming,
         dataRoot: live.dataRoot,
         behavior: live.behavior,
         sticker: {
@@ -761,6 +768,10 @@ async function installLiveSettings(ctx, live, logger, nsOverride) {
             // ★ 2026-11-15：开新档自动归档（面板可改，必须同步，否则要重启才生效 —— 手册 §1 第 2 条）
             if (typeof next.archiveOnNewSession === 'boolean')
                 live.archiveOnNewSession = next.archiveOnNewSession;
+            // ★ 2026-12-10（主人反馈「难道不支持热勾选吗」）：流式开关面板改了要立刻生效。
+            //   `outbound.streamableNow()` 每回合实时读 `config.streaming`，所以这里同步就够了。
+            if (typeof next.streaming === 'boolean')
+                live.streaming = next.streaming;
             // ★ 2026-12-08（同 §1 第 2 条那个坑）：面板改了必须同步进 live，否则要重启才生效。
             //   注意 0 是合法值（永不回收），所以判是 number 而不是判 truthy。
             if (typeof next.sessionIdleTimeoutMin === 'number' && isFinite(next.sessionIdleTimeoutMin)) {
