@@ -35,6 +35,15 @@ const streams = new Map();
  * `appendLine`，代次就变了，压缩直接放弃本轮（下次再试）。
  */
 const appendGen = new Map();
+/**
+ * ★★ 4.5（第三版修正）：**已 end() 但还没触发 `close` 的流**（按路径）。
+ *
+ * 反例：`closeFileAsync` 超时返回 `false` 后，如果把这条流**从所有登记里删掉**，
+ *   后续调用就找不到它了 —— 再追加 200 条会新建 S2、再压一次；只要 S2 关闭成功、
+ *   且第二轮等待期间没有新追加，守卫全部通过 ⇒ 压缩替换文件 ⇒ **S1 的迟到写入落进旧 inode**。
+ *   所以超时**不能丢弃登记**，要让后续 `closeFileAsync` 把历史未完成的一起等。
+ */
+const closingStreams = new Map();
 /** 读取某路径的写入代次（`compactLedgerFile` 用） */
 export function appendGenOf(file) {
     return appendGen.get(file) ?? 0;
@@ -194,21 +203,32 @@ export function closeFileAsync(file) {
         clearTimeout(it);
         idleTimers.delete(file);
     }
-    const s = streams.get(file);
-    if (!s)
-        return Promise.resolve(true);
-    streams.delete(file);
-    // ★ 哈基米审计（2026-12-10）：流**本来就已经关闭**时，再 `end()` 不会触发 `'close'`，
-    //   会一路等到 1s 兜底 timer 白等 —— 直接返回。（`writableEnded` 覆盖"已 end 但 close 还没到"）
-    const st = s;
-    if (st.destroyed || st.closed)
-        return Promise.resolve(true);
-    try {
-        const fd = s.fd;
-        if (typeof fd === 'number' && fd >= 0)
-            fsyncSync(fd);
+    // ★★ 4.5（第三版修正）：把"当前活动流"移进 closingStreams，和历史未完成的一起等。
+    //   超时**不丢弃登记** —— 否则后续调用找不到那条还在关闭中的流，压缩守卫会误判通过。
+    const set = closingStreams.get(file) ?? new Set();
+    const active = streams.get(file);
+    if (active) {
+        streams.delete(file);
+        const st0 = active;
+        if (!st0.destroyed && !st0.closed) {
+            try {
+                const fd = active.fd;
+                if (typeof fd === 'number' && fd >= 0)
+                    fsyncSync(fd);
+            }
+            catch { /* 刷不动也只能继续 */ }
+            set.add(active);
+            try {
+                active.end();
+            }
+            catch { /* 下面靠 close 事件兜 */ }
+        }
     }
-    catch { /* 刷不动也只能继续 */ }
+    if (set.size === 0) {
+        closingStreams.delete(file);
+        return Promise.resolve(true);
+    }
+    closingStreams.set(file, set);
     return new Promise((resolve) => {
         let done = false;
         let timer;
@@ -220,17 +240,29 @@ export function closeFileAsync(file) {
                 clearTimeout(timer);
             resolve(ok);
         };
-        try {
-            s.once('close', () => finish(true));
-            // 出错 = 没确认关闭 → 返回 false，让调用方放弃本轮压缩
-            s.once('error', () => finish(false));
-            s.end();
+        const check = () => {
+            for (const st of [...set]) {
+                const x = st;
+                if (x.closed || x.destroyed)
+                    set.delete(st);
+            }
+            if (set.size === 0) {
+                closingStreams.delete(file);
+                finish(true);
+            }
+        };
+        for (const st of set) {
+            try {
+                st.once('close', check);
+            }
+            catch { /* ignore */ }
+            try {
+                st.once('error', check);
+            }
+            catch { /* ignore */ }
         }
-        catch {
-            finish(false);
-            return;
-        }
-        // 1s 还没 close → 放弃（返回 false），压缩本轮不做
+        check();
+        // 超时 → false，但 **set 保留在 closingStreams 里**（下次调用会继续等这些流）
         timer = setTimeout(() => finish(false), 1000);
         timer.unref?.();
     });

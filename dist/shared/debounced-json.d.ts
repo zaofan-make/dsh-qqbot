@@ -6,7 +6,18 @@ export declare function stampOf(p: string): string;
  * 为什么不用「写 .bak 再写正式」那种两段式：rename 是原子的，
  * 中途崩最多留一个孤儿 tmp（下次写时顺手清），正式文件永远完整。
  */
-export declare function writeTextAtomic(p: string, text: string): void;
+/**
+ * ★★ 4.3（第三版修正）：`opts.mode` —— **凭据文件必须从创建瞬间就是 0600**。
+ *
+ * 反例：设置目录可被其他本地用户遍历、目标文件原本 0600、umask=0022 时，
+ *   原来用默认权限创建 tmp 再 rename 替换 ⇒ 文件变成 **0644**，
+ *   而这份 JSON 里存着整套实例的 `appSecret`（其他本地用户可直接读）。
+ *   只"替换后再 chmod"仍有暴露窗口，所以必须在 `writeFileSync` 时就带 mode。
+ *   Windows 上 Node 会安全忽略 mode（ACL 由父目录继承）。
+ */
+export declare function writeTextAtomic(p: string, text: string, opts?: {
+    mode?: number;
+}): void;
 export declare function writeJsonAtomic(p: string, text: string): void;
 /**
  * 待回放的「复习日期」，**按人**分桶（评审 Minor）。

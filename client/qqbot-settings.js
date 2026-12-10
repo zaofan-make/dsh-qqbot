@@ -6192,7 +6192,11 @@ var QQS_THEME_CSS = [
         })
       }
       function loadQunStatus(repaint) {
+        // ★ 4.4（第三版修正）：**记下请求发起时的 ns**，回调里校验 ——
+        //   快切账号 A→B 时，A 的慢响应会把 B 的登录态/群列表盖脏。
+        var reqNs = state.ns
         api('qun/status', nsQ()).then(function (d) {
+          if (state.ns !== reqNs) return   // 已切到别的账号 → 丢弃这次结果
           state.qunLogged = !!(d && d.logged)
           if (d && d.uin) state.qunUin = d.uin
           if (d && d.groups && d.groups.length) {
@@ -6204,9 +6208,11 @@ var QQS_THEME_CSS = [
         }).catch(function () { state.qunLogged = false; if (repaint) paintBody() })
       }
       function doQunLogin() {
+        var reqNs = state.ns
         state.qunBusy = true; state.qunMsg = ''
         paintBody()
         apiPost('qun/login', nsBody({})).then(function (d) {
+          if (state.ns !== reqNs) return
           state.qunBusy = false
           if (d && d.logged) {
             state.qunLogged = true; state.qunUin = d.uin || ''
@@ -6222,8 +6228,15 @@ var QQS_THEME_CSS = [
       }
       function startQunPoll() {
         if (state.qunPollTimer) return
+        var pollNs = state.ns
         state.qunPollTimer = setInterval(function () {
+          // ★ 4.4：账号已切走 → 立刻停轮询（否则 A 的扫码结果写进 B 的状态）
+          if (state.ns !== pollNs) {
+            clearInterval(state.qunPollTimer); state.qunPollTimer = null
+            return
+          }
           api('qun/poll', nsQ()).then(function (d) {
+            if (state.ns !== pollNs) return
             if (d && d.logged) {
               clearInterval(state.qunPollTimer); state.qunPollTimer = null
               state.qunLogged = true; state.qunUin = d.uin || ''

@@ -1299,12 +1299,18 @@ export class SessionManager {
                 err.code = 'SESSION_SUPERSEDED';
                 throw err;
             }
-            if (curRec) {
+            // ★★ 4.2（第三版修正）：**释放完之后必须重新读** ——
+            //   `curRec` 是上面（await dispose 之前）取的快照；等待期间用户可能执行了
+            //   `/bot-reset`（记录被删并释放）或 `/new`（换成另一条记录）。
+            //   返回那个旧快照会让 `inbound.ts` 往**已释放的 agent** 投递消息。
+            const latestRec = this.sessions.get(key);
+            if (latestRec) {
                 // 普通调用：后来者的 replyTarget 更新（新 msgId）→ 刷新被动回复锚点，别丢
-                curRec.replyTarget = replyTarget;
-                curRec.lastActivity = Date.now();
-                return curRec;
+                latestRec.replyTarget = replyTarget;
+                latestRec.lastActivity = Date.now();
+                return latestRec;
             }
+            throw new Error(`getOrCreate: 并发换代后当前会话已不存在（${entryEpoch} → ${curEpoch}）key=${key}`);
             throw new Error(`getOrCreate: 并发换代（${entryEpoch} → ${curEpoch}），本次创建已作废 key=${key}`);
         }
         // ★ 4.2：**代次校验通过后**才归档旧档（被判过期的 forceNew 不该动旧档）
@@ -1784,7 +1790,20 @@ export class SessionManager {
      *   · `agent/pre-step` 每步被 N 个已死实例各处理一遍（里面还有 mountChannelTools，纯浪费）
      */
     hostListenerDisposers = [];
+    /**
+     * ★★ 4.2（第三版修正）：**已拆卸**。
+     *
+     * 为什么必须有：`disposeAll()` 之后，**在途的入站流程**可能还在 `await ensureChannelTools(...)`，
+     * 恢复后会继续执行 `ensureGroupRules(record)` —— 若只靠"复位 __rulesMounted"来允许重挂，
+     * 旧 manager 会**重新挂上 3 个根监听器**，而网关的幂等 dispose 不会再来清它们。
+     * 热重建后旧实例因此继续参与工具注册和 pre-step 处理（僵尸）。
+     * 现在改成：拆卸后**永不允许**再挂，在途流程看到 disposed 直接退出。
+     */
+    disposed = false;
     async ensureGroupRules(_record) {
+        // ★ 4.2（第三版修正）：已拆卸 → 绝不再挂监听器（在途入站恢复后会走到这里）
+        if (this.disposed)
+            return;
         // issue #64: cordis ≥ 4.0.0-rc.12 移除了 ctx.root，读它直接抛错；
         // 原来这处被 `?.catch?.(()=>{})` 吞掉 ⇒ 群守则/工具表注入**静默失效**。统一走 rootOf()。
         const hostCtx = rootOf(this.ctx);
@@ -1814,6 +1833,8 @@ export class SessionManager {
             catch { /* 挂不上就算了（宿主版本差异），不影响主链 */ }
         };
         onHost('agent/created', (payload) => {
+            if (this.disposed)
+                return; // ★ 4.2：已拆实例不再处理（防已入队的同步派发触发死实例）
             try {
                 const ag = payload?.agent;
                 if (!ag)
@@ -1845,6 +1866,8 @@ export class SessionManager {
             catch { /* 注册失败不影响建 agent */ }
         });
         onHost('agent/inbox/claimed', (payload) => {
+            if (this.disposed)
+                return; // ★ 4.2：同上
             const agent0 = payload?.agent;
             // ★ 2026-10-28（主人抓到）：扩展工具的注册 + 剪枝也放这里 —— 宿主是
             //   claim → assemble(工具表快照) → pre-step，放在 pre-step 会**晚一个 step**
@@ -1930,6 +1953,9 @@ export class SessionManager {
             catch { /* ignore */ }
         });
         onHost('agent/pre-step', async (payload, next) => {
+            // ★ 4.2：已拆实例直接放行（绝不能 return，否则会吞掉宿主的 step 链）
+            if (this.disposed)
+                return next();
             // ★ 2026-10-10 主人要的"暴露给全部会话"：把 expose:'all' 的扩展工具挂到**插件根作用域**。
             //   ⚠️ 必须放在**最外层、无条件**执行 —— 它跟"无上下文模式"无关，任何会话的每一步都该保证注册到位。
             //   （人家最初把它塞进了下面的条件分支 ⇒ 条件不满足就永不执行 ⇒ 工具谁都看不到，连自己都看不见。）
@@ -3482,7 +3508,9 @@ export class SessionManager {
         this.logger.info(`session removed: key=${key}`);
     }
     async disposeAll() {
-        // ★★ 4.2：先逆序摘掉根作用域监听器（放在最前面 —— 先切断事件源再拆会话）
+        // ★★ 4.2（第三版修正）：**先置拆卸标志**（在途流程据此提前退出，不再重挂）
+        this.disposed = true;
+        // ★★ 4.2：逆序摘掉根作用域监听器（放在最前面 —— 先切断事件源再拆会话）
         for (let i = this.hostListenerDisposers.length - 1; i >= 0; i -= 1) {
             const off = this.hostListenerDisposers[i];
             if (typeof off !== 'function')
@@ -3493,8 +3521,7 @@ export class SessionManager {
             catch { /* 单个失败不影响其余 */ }
         }
         this.hostListenerDisposers.length = 0;
-        // 允许下次 ensureGroupRules 重新挂载（否则 __rulesMounted 会一直挡着）
-        this.__rulesMounted = false;
+        // ⚠️ **不要**复位 __rulesMounted —— 见 `disposed` 注释：复位会让在途入站重挂已拆实例的监听器。
         this.evictor.dispose();
         const records = [...this.sessions.values()];
         this.sessions.clear();

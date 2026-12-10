@@ -411,16 +411,18 @@ PR #134 首轮被 CodeRabbit + 外部审查抓到 2 个阻断级 + 10 Major + 6 
 - **4.4 ② GalleryPage 搜索防抖 + reqSeqRef + 分批展开** —— 分批展开会让「加载更多」按钮与框选逻辑（按 `gridRef.children` 下标索引 `items[i]`）耦合，必须把按钮放容器外 + 切 layer/搜索词时重置 `showLimit`，风险中等，单独 PR 更稳。
 - **4.6 ① pre-step 7 次 surface.nodes 遍历合并** —— 涉及 PR #130 的 Write-Ahead 时序，单独 PR + 完整回归。
 - **4.6 ② msg-index 双 Map O(1)** —— 1000 条内线性扫描够用。
-- **`extSeenCtx` 改 `WeakRef`**（`src/channel-tools.ts`）—— 仍是强引用 Map。
+
 - **`QUOTE_ATT_LINE_RE` 引用附件正则**（`src/transport/inbound.ts:1872`）—— 仍是旧正则。
-- **`index.ts` 的 `DSH_PROFILE_NAME`**（`:235`）—— 仍用旧变量名。
-- **`settings-host.js` 的 `saveInstances` 双写 bug**（`if (Object.keys(kv).length) updates.push(...)` 后紧跟无条件 `updates.push(...)`）。
+
+
 - **`index.ts` 的 `qqbot/settings-changed` 串行锁**。
+- **`bindSessions` TTL 的触发限制**：已加 10 分钟惰性清理，但**只在后续 `bind/start` 时触发**（不是后台定时器）——
+  若一直没人再点扫码，旧条目会留到下次 start 才被清。
 - **`context-memo.ts` 的 `MAX_ITEMS` 参数化**（全局常量 → 参数透传）。
-- **`bindSessions` 10 分钟 TTL**。
+
 
 ### 测试
 
 新增 `src/transport/outbound-stream-v2.test.ts`（7 例）：v2+ 只发 text-delta 能开流 / silent·群聊·webTurnSilent 三种情况不建 buffer / 重试换 attempt 不丢新正文 / flush 期间新 chunk 补发 / cancel 后不再喂 writer。
 
-全量 872 passed / 3 failed（3 条为仓库原有 pre-existing）。
+全量 878 passed / 3 failed（3 条为仓库原有 pre-existing）。

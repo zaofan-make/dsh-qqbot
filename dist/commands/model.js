@@ -15,7 +15,7 @@ export function modelCommand({ manager, config }) {
             const rawArgs = String(cmdCtx.command?.raw ?? '');
             const args = rawArgs
                 .replace(/<@!?[A-Za-z0-9_-]+>/g, ' ') // <@openid> / <@!openid>
-                .replace(/@\S+/g, ' ') // @昵称（到空白为止）
+                .replace(/(^|\s)@\S+/g, '$1') // @昵称（只认**独立出现**的，保留 p/model@v2 里的 @）
                 .trim();
             // ── 无参数：先发**模型选择卡片**（2026-10-30 主人要求：点按钮选，比甩一坨列表清楚）
             if (!args) {

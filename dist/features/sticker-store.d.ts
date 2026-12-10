@@ -90,11 +90,13 @@ export declare class StickerStore {
     private saveTimer;
     private dirty;
     /** ★ 4.3：写盘失败后的退避计数（0 = 无退避） */
-    private saveRetry;
+    private saveRetryCount;
     readonly dataDir: string;
     constructor(dataDir: string, logger?: Logger | undefined);
     private indexPath;
     private loadIndex;
+    /** ★ 4.3（第三版修正）：按指定延迟排一次落盘（退避重试用；500ms 是默认防抖） */
+    private scheduleSave;
     /** 防抖落盘 index.json（写操作先改内存） */
     private save;
     /** 关闭时立即落盘（进程退出兜底） */

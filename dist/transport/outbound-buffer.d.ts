@@ -171,7 +171,28 @@ export declare class OutboundBuffer {
      *   依然没法通知模型，跟 send() 路径行为不一致。
      */
     private readonly extCaps?;
+    /**
+     * ★ 4.1（第三版修正）：内容违规通知回调。
+     *
+     * 为什么必须有：v2 入口开流失败后会走到 `flush()` 的**静态降级**分支，
+     * 而 `sendRichOutbound()` 会吞掉发送异常并调可选的 `onSendError`。
+     * 原来这里传 `undefined` ⇒ agent 收不到通知，也没有既有的改写重发机会。
+     * 同一条 v2 消息在改动前走 `OutboundRouter.send()` 时是传 `onSendErrorFor(record)` 的。
+     *
+     * 放参数末尾 = 不破坏现有单测的调用顺序。
+     */
+    private readonly onSendError?;
     private buffer;
+    /** 可能是 `[MEDIA:` 前缀的尾巴（还没确认是不是媒体标记） */
+    private pendingTail;
+    /** 正在收集 `[MEDIA:...]` */
+    private inMedia;
+    /** `inMedia` 期间累积的内容 */
+    private mediaBuf;
+    /** 已收集的完整媒体段（流式成功后单独补发） */
+    private readonly mediaSegments;
+    /** 是否真的向 writer 喂过**非空**内容（纯媒体消息要跳过 finish，走静态路径） */
+    private writerFed;
     /** 缓冲过大只告警一次（见 append 的注释） */
     private warnedBig;
     private flushing;
@@ -212,7 +233,18 @@ export declare class OutboundBuffer {
      *   （appendWake / appendSilent / apiCall）—— 否则流式降级后扩展 `annihilate()` 掉正文，
      *   依然没法通知模型，跟 send() 路径行为不一致。
      */
-    extCaps?: Parameters<typeof sendRichOutbound>[11]);
+    extCaps?: Parameters<typeof sendRichOutbound>[11], 
+    /**
+     * ★ 4.1（第三版修正）：内容违规通知回调。
+     *
+     * 为什么必须有：v2 入口开流失败后会走到 `flush()` 的**静态降级**分支，
+     * 而 `sendRichOutbound()` 会吞掉发送异常并调可选的 `onSendError`。
+     * 原来这里传 `undefined` ⇒ agent 收不到通知，也没有既有的改写重发机会。
+     * 同一条 v2 消息在改动前走 `OutboundRouter.send()` 时是传 `onSendErrorFor(record)` 的。
+     *
+     * 放参数末尾 = 不破坏现有单测的调用顺序。
+     */
+    onSendError?: ((err: unknown) => void) | undefined);
     /**
      * 追加文本增量。
      *
@@ -223,6 +255,16 @@ export declare class OutboundBuffer {
      * 真正的背压应该在 AI 侧（流式输出本身就受限于上一个 flush），不在传输层做丢弃。
      */
     append(text: string): void;
+    /**
+     * ★★ 4.1（第三版修正）：把增量喂给 writer，但**跳过媒体指令**。
+     *
+     * 状态机两态：
+     *   · `normal`：正常喂。末尾若正好是 `[MEDIA:` 的**前缀**（`[`、`[M`…`[MEDIA`），
+     *     先暂存到 `pendingTail` 等下一个 delta 确认（普通文本 `[1]` 只延迟一个 delta，几乎无感）。
+     *   · `inMedia`：累积到 `]` 为止，整段存进 `mediaSegments`，**绝不喂 writer**。
+     *     防畸形：超过 2048 字仍未闭合 → 当普通文本喂出去（避免永久卡住整条流）。
+     */
+    private feedWriterFiltered;
     /** 获取当前累积文本 */
     get text(): string;
     /**

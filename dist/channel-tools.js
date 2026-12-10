@@ -3170,7 +3170,8 @@ export async function apply(ctx, opts) {
                         ar.enabled = args.enable;
                     // ★ 4.3：**原子写 + 建目录**（这份文件存着整套实例凭据，裸 writeFileSync 写坏就全废）
                     mkdirSync(dirname(writeFile), { recursive: true });
-                    writeTextAtomic(writeFile, JSON.stringify(raw, null, 2));
+                    // ★ 4.3：**必须 0600** —— 这份文件存着整套实例凭据（appSecret）
+                    writeTextAtomic(writeFile, JSON.stringify(raw, null, 2), { mode: 0o600 });
                     // ★ 4.3：写后立刻失效 auto-recall 的 1s TTL 缓存（工具描述写着"改完 live 生效"）
                     try {
                         void import('./features/auto-recall.js').then((m) => m.invalidateAutoRecallCache(paths.file, paths.legacyFile)).catch(() => { });

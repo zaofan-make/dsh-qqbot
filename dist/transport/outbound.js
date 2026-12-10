@@ -254,6 +254,15 @@ class OutboundRouter {
     toolCalls = new Map();
     /** 适配主动状态: sessionKey → 当前入站 msg_id 及已被动回复条数 */
     adaptiveState = new Map();
+    /**
+     * ★★ 4.1（第三版修正）：**被动配额淘汰水位**。
+     *
+     * 反例：A 已对同一 msgId 用完 5 次被动回复，随后 5 分钟内又来了 500 个会话建状态 ⇒
+     *   A 被上限挤掉 ⇒ A 再发消息时 `resolveTarget` 重建 `passiveCount = 0` ⇒
+     *   **又去用已经耗尽的被动目标**（破坏"第五次后转主动"规则，还会先失败一次）。
+     * 记下被淘汰项的 `at` 水位，之后凡 `lastInboundAt <= 水位` 的会话未命中缓存时**保守直接转主动**。
+     */
+    adaptiveEvictCutoffAt = 0;
     /** passive 收尾(2026-09-10 主人定 A 方案): **同一个 msg_id 下**已发出的正文块计数 + 最后一块文本。
      *  ⚠️ 必须按 msgId 分组: QQ 的被动回复 5 条上限是**按 msg_id 计**的, 群友中途发言会让
      *  record.replyTarget 换成新 msgId、配额随之重置 —— 那时后面的块本来就送得到, 不该再补发。 */
@@ -328,6 +337,11 @@ class OutboundRouter {
         const key = record.sessionKey;
         let st = this.adaptiveState.get(key);
         if (!st || st.msgId !== rt.msgId) {
+            // ★ 4.1（第三版修正）：**被上限淘汰过、且当时仍有有效配额** → 保守直接转主动，
+            //   绝不重置配额（否则"第五次后转主动"规则失效，还会先失败一次）。
+            if ((record.lastInboundAt || 0) <= this.adaptiveEvictCutoffAt) {
+                return { scope: rt.scope, targetId: rt.targetId };
+            }
             // 新入站消息(msg_id 变化)→ 重置被动配额
             st = { msgId: rt.msgId, passiveCount: 0, at: Date.now() };
             this.adaptiveState.set(key, st);
@@ -754,7 +768,13 @@ class OutboundRouter {
         //   否则流式降级后扩展 annihilate() 掉正文依然没法通知模型
         // ★ 2026-11-29：这里构造缓冲时还不知道具体事件类型，统一按 assistant/message 标
         //   （这条路只服务正文；工具结果/回合报错走的是 send()，那边有自己的 source）
-        this.outboundHookFor(record, 'assistant/message'));
+        this.outboundHookFor(record, 'assistant/message'), 
+        // ★ 4.1（第三版修正）：内容违规通知 —— 与 send() 路径的 onSendErrorFor 保持一致
+        //   （它的签名是 (err, text)，buffer 只关心 err）
+        (err) => { try {
+            this.onSendErrorFor(record)(err, '');
+        }
+        catch { /* ignore */ } });
         this.buffers.set(sessionId, buffer);
         return buffer;
     }
@@ -969,18 +989,22 @@ class OutboundRouter {
             }
         }
         catch { /* ignore */ }
-        // ② adaptiveState：TTL（>10 分钟没用过）+ 上限 500 封顶
+        // ② adaptiveState：**先删"早已过了主动判定窗口"的**，再按上限淘汰（并记水位）
         try {
             const now = Date.now();
+            // 5 分钟 = `ADAPTIVE_RECENT_MS`（过了这个窗口的配额本来就不再生效，删掉零风险）
             for (const [k, st] of this.adaptiveState) {
-                if (now - st.at > 10 * 60_000)
+                if (now - st.at > ADAPTIVE_RECENT_MS)
                     this.adaptiveState.delete(k);
             }
-            // 上限：超了就删最久没更新的（Map 迭代顺序 = 插入顺序，近似 LRU 够用）
+            // 仍超上限才淘汰"还可能有有效配额"的 —— 记下被淘汰的水位（见 adaptiveEvictCutoffAt）
             while (this.adaptiveState.size > 500) {
                 const first = this.adaptiveState.keys().next().value;
                 if (first === undefined)
                     break;
+                const evicted = this.adaptiveState.get(first);
+                if (evicted)
+                    this.adaptiveEvictCutoffAt = Math.max(this.adaptiveEvictCutoffAt, evicted.at);
                 this.adaptiveState.delete(first);
             }
         }

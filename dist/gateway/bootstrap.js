@@ -84,6 +84,13 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
      *   · `approval/request` 尤其危险（挂在根作用域，连插件销毁都不会自动清）。
      */
     const listenerDisposers = [];
+    /**
+     * ★★ 4.2（第三版修正）：**必须提到顶层** ——
+     *   第二版把它定义在启动钩子的 IIFE 内部，导致主 `dispose()` 调
+     *   `disposeStartupHooks(logger, dataRoot)` 时**没传 ownerToken** ⇒ 仍然全桶清空，
+     *   跨代误杀根本没修好。现在 runStartupHooks / 后置补清理 / 主 dispose 三处共用同一个对象。
+     */
+    const hookOwner = { at: Date.now(), nonce: Math.random().toString(36).slice(2, 10) };
     /** 网关是否已被拆（供启动期的异步任务/重试循环做守卫，防"拆了还在跑"） */
     let gatewayDisposed = false;
     const trackListener = (ret) => {
@@ -1034,11 +1041,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             //   随后因 `!disposedAtStart` 为假跳过清理 ⇒ 钩子注册的监听/定时器**直接泄漏**。
             if (gatewayDisposed)
                 return;
-            // ★★ 4.2（第二版修正 · 跨代隔离）：给本次启动一个**独立 ownerToken**。
-            //   场景：保存设置触发「先拆旧网关 → 立刻建新网关」（同 dataRoot），旧网关的慢钩子
-            //   在新网关跑完之后才结束 —— 那时若无条件调 `disposeStartupHooks(dataRoot)`，
-            //   会把**新网关刚注册的钩子**一起拆掉。带上 ownerToken 后只清自己那一代。
-            const hookOwner = { at: Date.now(), nonce: Math.random().toString(36).slice(2, 10) };
+            // ★ 4.2：`hookOwner` 已提到函数顶层（见 listenerDisposers 旁边）
             const r = await hooks.runStartupHooks({
                 dataRoot: dataRootOf(config),
                 logger,
@@ -1479,7 +1482,8 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             //    引擎内部逐个 try/catch + 逆序执行，单个清理失败只告警，绝不阻断其余拆卸步骤。
             try {
                 const hooks = await import('../features/ext-hooks.js');
-                await hooks.disposeStartupHooks(logger, dataRootOf(config));
+                // ★ 4.2（第三版修正）：**传 ownerToken** —— 只清自己这一代
+                await hooks.disposeStartupHooks(logger, dataRootOf(config), hookOwner);
             }
             catch (err) {
                 logger.warn?.(`[ext-hook] 清理启动钩子异常(已忽略): ${err instanceof Error ? err.message : String(err)}`);

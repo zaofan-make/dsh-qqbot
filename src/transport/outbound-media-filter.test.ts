@@ -1,0 +1,130 @@
+/**
+ * 4.1 验收：**媒体指令绝不能进纯文本流**。
+ *
+ * 回归背景（PR #134 第三轮审查抓到的 Major）：
+ *   私聊开流式且没有出站扩展时，`[MEDIA:image|https://x/a.png]` 会通过守卫进 `StreamingWriter`，
+ *   而 `update()` 是把增量**原样**发到平台的 —— 于是插件不会调 `sendMedia()`，
+ *   **图片交付变成了指令文本交付**（用户看到一串 `[MEDIA:...]`）。
+ *   旧 v2 路径会在完整消息到达后解析并发送图片。
+ *
+ * 本测试盯三件事：
+ *   ① 媒体段**不喂** StreamingWriter；
+ *   ② 标记**跨多个 delta 拆分**到达时也能识别（只查单个 delta 不够）；
+ *   ③ 普通方括号文本（`[1]`）不受影响。
+ */
+import { describe, expect, it, vi } from 'vitest';
+import type { QQBotSender } from '../types.js';
+import type { ReplyTarget, SessionRecord } from '../session/types.js';
+import { OutboundBuffer } from './outbound-buffer.js';
+import type { StreamSessionLike } from './streaming-writer.js';
+
+const c2cTarget: ReplyTarget = { scope: 'c2c', targetId: 'user1', msgId: 'msg1' };
+
+/** 轮询等待（全量跑时机器负载高，固定延时不稳） */
+async function waitFor(cond: () => boolean, timeoutMs = 8000): Promise<void> {
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeoutMs) {
+    if (cond()) return;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+function createLogger() {
+  return { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+}
+
+/** 记录流式 update 收到的每一段文本 */
+function createSession(sink: string[]): StreamSessionLike {
+  return {
+    update: vi.fn(async (text: string) => { sink.push(text); }),
+    complete: vi.fn().mockResolvedValue(undefined),
+  };
+}
+
+function createBot(sink: string[]): QQBotSender {
+  return {
+    sendMarkdown: vi.fn().mockResolvedValue(undefined),
+    sendMedia: vi.fn().mockResolvedValue(undefined),
+    // ⚠️ 必须**同步**返回：StreamingWriter 里是 `this.session = bot.openStream(tgt)`（不 await）
+    openStream: vi.fn(() => createSession(sink)),
+  } as unknown as QQBotSender;
+}
+
+function createRecord(): SessionRecord {
+  return {
+    sessionId: 'agent1',
+    key: 'k',
+    sessionKey: 'qq:c2c:user1',
+    replyTarget: c2cTarget,
+    agent: {},
+    createdAt: 0,
+    lastActiveAt: 0,
+    lastActivity: Date.now(),
+    lastInboundAt: Date.now(),
+    scope: 'c2c',
+    peerId: 'user1',
+    senderId: 'user1',
+  } as unknown as SessionRecord;
+}
+
+function makeBuffer(bot: QQBotSender) {
+  return new OutboundBuffer(
+    createRecord(),
+    bot,
+    2000,
+    createLogger() as never,
+    true,          // streamingEnabled
+    process.cwd(),
+  );
+}
+
+describe('4.1 媒体指令不进纯文本流', () => {
+  it('① 完整媒体标记：不喂 StreamingWriter', async () => {
+    const fed: string[] = [];
+    const bot = createBot(fed);
+    const buf = makeBuffer(bot);
+
+    buf.append('看图 [MEDIA:image|https://example.com/a.png] 好看吗');
+    await buf.flush();
+    await waitFor(() => fed.length > 0 || (bot.sendMedia as unknown as { mock: { calls: unknown[] } }).mock.calls.length > 0);
+
+    const streamed = fed.join('');
+    // ★ 核心断言：媒体标记绝不能出现在流式正文里
+    expect(streamed).not.toContain('[MEDIA:');
+    expect(streamed).toContain('看图');
+    expect(streamed).toContain('好看吗');
+  });
+
+  it('② 标记跨 delta 拆分：仍然识别，不进流', async () => {
+    const fed: string[] = [];
+    const bot = createBot(fed);
+    const buf = makeBuffer(bot);
+
+    // 故意把 [MEDIA: 切成多段
+    buf.append('图：[');
+    buf.append('MEDIA');
+    buf.append(':image|https://example.com/b.png]');
+    buf.append(' 完事');
+    await buf.flush();
+    await waitFor(() => fed.length > 0 || (bot.sendMedia as unknown as { mock: { calls: unknown[] } }).mock.calls.length > 0);
+
+    const streamed = fed.join('');
+    expect(streamed).not.toContain('[MEDIA:');
+    expect(streamed).toContain('图：');
+    expect(streamed).toContain('完事');
+  });
+
+  it('③ 普通方括号文本不受影响（`[1]` 不该被吞）', async () => {
+    const fed: string[] = [];
+    const bot = createBot(fed);
+    const buf = makeBuffer(bot);
+
+    buf.append('引用 [1] 和 [2] 都在');
+    await buf.flush();
+    await waitFor(() => fed.join('').includes('都在'));
+
+    const streamed = fed.join('');
+    expect(streamed).toContain('[1]');
+    expect(streamed).toContain('[2]');
+  });
+});
