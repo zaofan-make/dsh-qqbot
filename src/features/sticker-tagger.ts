@@ -47,7 +47,55 @@ function splitArgs(cmd: string): string[] {
  * 对本地图片自动打标。visionCli 为空时自动探测本机 modlens(仅作一个候选实现);
  * 探测不到/失败 → null(图保持"待整理", 由 agent 视觉工具补——引擎与具体插件解耦)。
  */
+/**
+ * ★★ 4.3：视觉子进程**并发闸**（下沉到这里，一次管住所有调用点）。
+ *
+ * 为什么必须限：`autoTagImage` 每张图起一个**视觉模型子进程**（最重 90s 超时），
+ * 而调用点有两处（`sticker-capture.ts` 收到图时、`channel-tools.ts` 的 list 补标时）。
+ * 群友连发 10 张图 = 10 个模型进程同时跑 ⇒ 宿主机直接卡死。
+ * 上限 2 路 + 有界等待队列（20）：队满直接返回 `null`（调用方按"未打标"处理，下次再试）。
+ */
+const TAG_CONCURRENCY = 2;
+const TAG_QUEUE_MAX = 20;
+let tagRunning = 0;
+const tagWaiters: Array<() => void> = [];
+
+/** 申请一个执行位；队满返回 null（调用方放弃本次打标） */
+function acquireTagSlot(): Promise<void> | null {
+  if (tagRunning < TAG_CONCURRENCY) {
+    tagRunning += 1;
+    return Promise.resolve();
+  }
+  if (tagWaiters.length >= TAG_QUEUE_MAX) return null;
+  return new Promise<void>((resolve) => {
+    tagWaiters.push(() => { tagRunning += 1; resolve(); });
+  });
+}
+
+/** 释放执行位（把队首唤醒） */
+function releaseTagSlot(): void {
+  tagRunning = Math.max(0, tagRunning - 1);
+  const next = tagWaiters.shift();
+  if (next) next();
+}
+
 export async function autoTagImage(localPath: string, visionCli: string, logger?: Logger): Promise<{ tags: string[]; desc: string } | null> {
+  // ★ 4.3：先排队拿执行位（队满直接放弃，绝不无界堆积）
+  const slot = acquireTagSlot();
+  if (!slot) {
+    logger?.debug?.('[sticker-tagger] 打标队列已满，跳过本次（下次再试）');
+    return null;
+  }
+  await slot;
+  try {
+    return await autoTagImageInner(localPath, visionCli, logger);
+  } finally {
+    releaseTagSlot();
+  }
+}
+
+/** 真正干活的部分（外层 `autoTagImage` 只负责并发闸） */
+async function autoTagImageInner(localPath: string, visionCli: string, logger?: Logger): Promise<{ tags: string[]; desc: string } | null> {
   let argv: string[] | undefined;
   const templ = (visionCli ?? '').trim();
   if (templ) {
