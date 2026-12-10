@@ -5841,11 +5841,15 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
       // ★ 4.5④：`Promise.race` 的裸写法会让超时 timer **一直挂着**（正常返回后还要等满
       //   TURN_WAIT_MS 才释放）。这里 race 结束后统一 clearTimeout。
       let timer = null;
-      // ★ 4.5：吞掉 whenIdle 的晚到 rejection（超时返回后 reject 会变未捕获异常）
-      try { void agent.whenIdle().catch(() => {}); } catch { /* ignore */ }
+      // ★ 4.5（第三版修正）：**只调一次 whenIdle()** ——
+      //   原来这里挂一次 catch、Promise.race 里又调一次：若 whenIdle() 每次返回新 Promise，
+      //   不仅白挂两份监听，进 race 的那份超时后 reject 依然会触发 UnhandledPromiseRejection。
+      let idleP = null;
+      try { idleP = agent.whenIdle(); } catch (e) { idleP = null; }
+      if (idleP && typeof idleP.catch === "function") { try { void idleP.catch(() => {}); } catch (e) { /* ignore */ } }
       try {
         await Promise.race([
-          agent.whenIdle().then(() => { idle = true; }),
+          (idleP || Promise.resolve()).then(() => { idle = true; }),
           new Promise((r) => { timer = setTimeout(r, TURN_WAIT_MS); }),
         ]);
       } catch { /* whenIdle 异常按未空闲处理 */ } finally {

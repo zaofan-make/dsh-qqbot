@@ -289,7 +289,7 @@ export class StickerStore {
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
   private dirty = false;
   /** ★ 4.3：写盘失败后的退避计数（0 = 无退避） */
-  private saveRetry = 0;
+  private saveRetryCount = 0;
   readonly dataDir: string;
 
   constructor(dataDir: string, private logger?: Logger) {
@@ -318,6 +318,18 @@ export class StickerStore {
     }
   }
 
+  /** ★ 4.3（第三版修正）：按指定延迟排一次落盘（退避重试用；500ms 是默认防抖） */
+  private scheduleSave(delayMs = 500): void {
+    if (this.saveTimer) return;
+    this.dirty = true;
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      if (!this.dirty) return;
+      this.flush();
+    }, delayMs);
+    this.saveTimer.unref?.();
+  }
+
   /** 防抖落盘 index.json（写操作先改内存） */
   private save(): void {
     this.dirty = true;
@@ -332,11 +344,18 @@ export class StickerStore {
         // ★★ 4.3：**写盘成功后**才清脏标记 —— 原来先清后写，写失败（磁盘满/被占/权限）
         //   会把脏标记永久吃掉，此后所有改动都不会再触发落盘（索引静默丢失）。
         this.dirty = false;
+        this.saveRetryCount = 0;   // ★ 4.3：成功后复位退避
       } catch (err) {
         // 保持 dirty=true 并**退避重排**（原来只 warn，若之后没新图进来就永远不落盘）
         this.logger?.warn?.(`[sticker-store] index save failed: ${err instanceof Error ? err.message : String(err)}`);
-        this.saveRetry = Math.min(10_000, 500 * Math.pow(2, Math.min(5, (this.saveRetry ? 1 : 0) + 1)));
-        if (!this.saveTimer) this.save();
+        // ★ 4.3（第三版修正）：**退避间隔要真的用上** ——
+        //   原来只是算了个 saveRetry 就调 save()，而 save() 固定 500ms ⇒ 每个失败的库
+        //   每秒约两次同步写 + 告警，注释承诺的退避完全没生效。
+        if (!stickerExiting) {
+          this.saveRetryCount += 1;
+          const backoff = Math.min(10_000, 500 * Math.pow(2, Math.min(5, this.saveRetryCount)));
+          if (!this.saveTimer) this.scheduleSave(backoff);
+        }
       }
     }, 500);
     // 不要因为这个定时器把进程吊住
@@ -1023,10 +1042,13 @@ export function flushAllStickerStores(): void {
  *
  * 注册成单例：多实例共享本模块时只挂一次。
  */
+/** 退出阶段：写失败不再排 timer（进程都要没了，排了也不会跑） */
+let stickerExiting = false;
+
 let stickerExitHooked = false;
 function hookStickerExit(): void {
   if (stickerExitHooked) return;
   stickerExitHooked = true;
-  process.once('exit', () => { try { flushAllStickerStores(); } catch { /* 退出阶段不抛 */ } });
+  process.once('exit', () => { stickerExiting = true; try { flushAllStickerStores(); } catch { /* 退出阶段不抛 */ } });
 }
 hookStickerExit();

@@ -161,7 +161,15 @@ class TokenCache {
           try { await res.body?.cancel(); } catch { /* ignore */ }
           throw new Error(`getAppAccessToken HTTP ${res.status}`);
         }
-        const j = (await res.json().catch(() => ({}))) as { access_token?: string; expires_in?: number; code?: number; message?: string };
+        // ★ 4.3（第三版修正）：**不要用 `json().catch(() => ({}))`** ——
+        //   它会把正文读取的超时/中断也吞成 `{}`，于是 `call()` 的分类器看到的是
+        //   "getAppAccessToken 失败: 200"（NETWORK_ERROR），而不是真实的 TIMEOUT。
+        //   改成先 `text()`（传输异常原样上抛），只把 **JSON 解析失败**兜成 `{}`。
+        const rawText = await res.text();
+        let j: { access_token?: string; expires_in?: number; code?: number; message?: string } = {};
+        if (rawText.trim() !== '') {
+          try { j = JSON.parse(rawText) as typeof j; } catch { j = {}; }
+        }
         if (!j.access_token) {
           throw new Error(`getAppAccessToken 失败: ${j.code ?? res.status} ${j.message ?? ''}`);
         }

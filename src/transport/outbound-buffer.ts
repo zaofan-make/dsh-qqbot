@@ -510,6 +510,17 @@ export class OutboundBuffer {
      *   依然没法通知模型，跟 send() 路径行为不一致。
      */
     private readonly extCaps?: Parameters<typeof sendRichOutbound>[11],
+    /**
+     * ★ 4.1（第三版修正）：内容违规通知回调。
+     *
+     * 为什么必须有：v2 入口开流失败后会走到 `flush()` 的**静态降级**分支，
+     * 而 `sendRichOutbound()` 会吞掉发送异常并调可选的 `onSendError`。
+     * 原来这里传 `undefined` ⇒ agent 收不到通知，也没有既有的改写重发机会。
+     * 同一条 v2 消息在改动前走 `OutboundRouter.send()` 时是传 `onSendErrorFor(record)` 的。
+     *
+     * 放参数末尾 = 不破坏现有单测的调用顺序。
+     */
+    private readonly onSendError?: (err: unknown) => void,
   ) {
     this.writer = streamingEnabled
       ? new StreamingWriter({
@@ -673,7 +684,7 @@ export class OutboundBuffer {
               this.chunkTarget,
               this.onBlockSent,
               this.refLookup,
-              undefined,
+              this.onSendError,   // ★ 4.1（第三版修正）：降级路径也要能通知内容违规
               { source: 'assistant/message', ...(this.extCaps ?? {}) }, // ★ CodeRabbit #87：与 send() 路径一致
             );
           }
@@ -694,7 +705,7 @@ export class OutboundBuffer {
               this.chunkTarget,
               this.onBlockSent,
               this.refLookup,
-              undefined,
+              this.onSendError,   // ★ 4.1（第三版修正）：降级路径也要能通知内容违规
               { source: 'assistant/message', ...(this.extCaps ?? {}) },
             );
           } catch (err) {
