@@ -450,8 +450,17 @@ window.__ModuleLoader__.load({
       },
       {
         id: 'general', icon: '⑩', title: '会话设置',
-        desc: '跟「开新档」有关的开关。宿主侧边栏的归档数据本身存在 ~/.dsh/storages/workspace.json 的 global.archivedSessionIds 里，这个开关只决定插件要不要往里写。',
+        desc: '跟「输出方式」和「开新档」有关的开关。宿主侧边栏的归档数据本身存在 ~/.dsh/storages/workspace.json 的 global.archivedSessionIds 里，归档开关只决定插件要不要往里写。',
         fields: [
+          {
+            // ★ 2026-12-10（主人反馈：面板里找不到流式开关）：
+            //   config.ts 里 `streaming` 一直存在（default false），但从来没在面板渲染过 ——
+            //   用户搜「流式」搜不到，等于这个功能没法开。这里补上。
+            k: 'streaming', kw: '流式 私聊 打字机 增量 逐字 streaming stream 输出 实时',
+            t: 'bool',
+            label: '私聊流式输出（默认关）：开了之后私聊回复会逐字增量推送，边生成边显示。群聊始终不走流式；装了出站扩展时会自动回退成静态发完整正文，不影响扩展。',
+            def: false,
+          },
           {
             k: 'archiveOnNewSession', kw: '归档 旧会话 新档 new bot-new 换模型 侧边栏 僵尸档 workspace',
             t: 'bool', label: '开新档时自动归档旧会话（默认开）：/new、/bot-new、换模型 fork 出新档时，把被取代的旧会话写进宿主「已归档」，侧边栏不再堆僵尸档；旧档仍可被 QQ 消息拉回可见',
