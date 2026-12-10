@@ -20,6 +20,18 @@ import type { QQBotSender, StreamSessionLike } from './outbound-buffer.js';
 import { OutboundBuffer } from './outbound-buffer.js';
 
 const c2cTarget: ReplyTarget = { scope: 'c2c', targetId: 'user1', msgId: 'msg1' };
+
+/**
+ * 轮询等待条件成立（最多 timeoutMs）。
+ * ⚠️ 全量跑时机器负载高，`setTimeout(20)` 这种固定延时不够稳 —— 会偶发失败。
+ */
+async function waitFor(cond: () => boolean, timeoutMs = 2000): Promise<void> {
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeoutMs) {
+    if (cond()) return;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
 const groupTarget: ReplyTarget = { scope: 'group', targetId: 'g1', msgId: 'msg2' };
 
 function createLogger(): Logger {
@@ -96,8 +108,8 @@ describe('4.1 v2+ 流式复活', () => {
       type: 'assistant/message',
       data: { message: { content: [{ type: 'text', text: '你好' }] } },
     } as never);
-    // flush 是 `void trackSend(...)`（不 await），多等几个 tick
-    await new Promise((r) => setTimeout(r, 20));
+    // flush 是 `void trackSend(...)`（不 await）→ 轮询等流式通道打开
+    await waitFor(() => (bot.openStream as unknown as { mock: { calls: unknown[][] } }).mock.calls.length > 0);
 
     // ① 流式通道被打开（v2+ 只发 text-delta 也能开起来 = 流式真的活了）
     expect(bot.openStream).toHaveBeenCalled();
