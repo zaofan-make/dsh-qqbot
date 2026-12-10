@@ -2448,6 +2448,10 @@ function shortSenderId(senderId: string): string {
  * 这里在 race 结束后统一 `clearTimeout`，并保持"超时返回 undefined"的语义。
  */
 async function raceWithTimeout<T>(p: Promise<T>, ms: number): Promise<T | undefined> {
+  // ★ 4.5（第二版修正）：**吞掉原 Promise 的晚到 rejection** ——
+  //   超时返回后如果 `p` 稍后 reject，会变成 UnhandledPromiseRejection（Node 会打警告/可能崩）。
+  //   `void p.catch()` 只挂一个空处理器，不影响 Promise.race 里 p 本身的 reject 传播。
+  void p.catch(() => {});
   let timer: NodeJS.Timeout | undefined;
   try {
     return await Promise.race([

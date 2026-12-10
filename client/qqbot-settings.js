@@ -1370,13 +1370,20 @@ window.__ModuleLoader__.load({
         }).catch(function () { setMembers([]) })
       }
 
-      function loadAccounts() {
+      /**
+       * 拉群列表。
+       * ★ 4.4（第二版修正）：`forceFirst` —— 切账号时必须**强制选中第一个群**，
+       *   因为此时 `gid` 还是上一个账号的群号（非空），`!gid` 判断不会触发，
+       *   面板会拿着 A 的群号去查 B 的申请/禁言/成员。
+       */
+      function loadAccounts(forceFirst) {
         fetch('api/qqbot-settings/group/accounts' + nsq).then(function (r) { return r.json() }).then(function (d) {
           if (d && d.error) { setMsg('群面板: ' + d.error); setAccts([]); return }
           var list = (d && Array.isArray(d.groups) ? d.groups : []).map(function (g) { return { gid: g.gid, name: g.name || '', from: g.from || '' } })
           setAccts(list)
-          if (list.length && !gid) setGid(list[0].gid)
-          else if (list.length === 0) { setJoins(null); setMute(null) }
+          var stillThere = !!gid && list.some(function (g) { return g.gid === gid })
+          if (list.length && (forceFirst || !stillThere)) setGid(list[0].gid)
+          else if (list.length === 0) { setJoins(null); setMute(null); setMembers(null) }
         }).catch(function (e) { setMsg('群列表加载失败: ' + e.message) })
       }
       function refresh() {
@@ -1391,10 +1398,15 @@ window.__ModuleLoader__.load({
           }).catch(function (e) { setMsg('禁言状态加载异常: ' + e.message) })
         }
       }
-      // ★ 4.4：补 `[props.ns]` 依赖 —— 原来空数组只跑一次，切账号时群列表不刷新
-      //   （之前靠外层 `key: 'ga-' + ns` 强制重建兜住，但那是运气，不是设计）
-      useEffect(function () { loadAccounts() }, [props.ns])
-      useEffect(function () { refresh(); loadMembers() }, [gid, tab])
+      // ★ 4.4（第二版修正）：补 `[props.ns]` 依赖 —— 原来空数组只跑一次，切账号时群列表不刷新。
+      //   而且**光有依赖还不够**：`gid` 还是上一个账号的群号，必须一起清空并强制选第一个群，
+      //   否则面板会在 B 账号名下继续显示 A 的入群申请/禁言状态/成员表。
+      useEffect(function () {
+        setGid(''); setJoins(null); setMute(null); setMembers(null); setMsg('')
+        loadAccounts(true)
+      }, [props.ns])
+      // ★ 4.4：加 `props.ns` —— 切账号时即使 gid 恰好相同，也要重新拉（不同账号的同名群）
+      useEffect(function () { refresh(); loadMembers() }, [gid, tab, props.ns])
 
       function doApprove(mid, op) {
         var reason = op === 'decline' ? window.prompt('拒绝理由(可留空)') : '-'
@@ -5202,7 +5214,19 @@ var QQS_THEME_CSS = [
         h.querySelector('#dk-close').onclick = function () { closePanel(); ball.style.display = 'block' }
         h.querySelector('#dk-ns').onchange = function (e) {
           state.ns = e.target.value; state.gid = ''; state.sendTo = ''; state.sendName = ''; state.wantPeer = null; state.msg = ''
+          // ★★ 4.4（第二版修正）：**切账号必须清空群管理状态** ——
+          //   原来只清 gid/sendTo，而 qunLogged / qunGc / qunMembers 全留着 ⇒
+          //   面板在 B 账号名下继续显示 A 的"已登录"、A 的群、A 的成员表；
+          //   更危险的是踢人请求会提交 **B 的 ns + A 的群号**（B 已登录时以 B 的身份踢人）。
+          clearQunState()
           refreshAll(); paintHead()
+        }
+        /** 清空群管理（登录态/群/成员/二维码/轮询） */
+        function clearQunState() {
+          try { if (state.qunPollTimer) { clearInterval(state.qunPollTimer); state.qunPollTimer = null } } catch (err) { /* ignore */ }
+          state.qunLogged = null; state.qunUin = ''; state.qunGroups = []
+          state.qunGc = ''; state.qunMembers = []; state.qunCount = 0
+          state.qunQr = false; state.qunMsg = ''; state.qunBusy = false
         }
       }
       function applyTargetFilter(panel, state) {
