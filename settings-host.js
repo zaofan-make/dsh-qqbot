@@ -1882,8 +1882,11 @@ export function apply(ctx) {
           writeOwnSettings(nsKey, Object.assign(readOwnSettings(nsKey), ownKv));
         } catch { /* 自有存储失败 → 退化到写 patch（下面仍会处理 disabled） */ }
         if (inst.disabled !== undefined) kv.disabled = inst.disabled ? 'true' : 'false';
+        // ★★ 4.4（第二版修正）：这里原来有**两行** push ——
+        //   上面一行带 `if (Object.keys(kv).length)` 守卫，紧跟着又一行**无条件** push 同样的内容。
+        //   后果：同一个 id 进 updates 两次 ⇒ `updateKeysInBlock` 对同一块跑两遍
+        //   （该方法会插入不存在的键 ⇒ 重复插入 / 顺序错乱）。只保留带守卫的那一行。
         if (Object.keys(kv).length) updates.push({ id: String(inst.id), kv });
-        updates.push({ id: String(inst.id), kv });
       } else {
         appends.push(renderBotBlock({ ...inst, appSecret: secret, dataRoot }));
       }

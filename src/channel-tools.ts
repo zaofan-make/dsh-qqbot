@@ -4945,7 +4945,44 @@ const extGranted = new WeakMap<object, Map<string, () => void>>();
 const extGrantSet = new WeakMap<object, Set<string>>();
 const extRestrictState2 = new WeakMap<object, { sig: string; dispose?: () => void }>();
 /** 见过的会话作用域 → 它的 selfTag（扫描完成后要按新索引**重放一次**剪枝） */
-const extSeenCtx = new Map<object, string>();
+/**
+ * ★★ 4.2（第二版修正）：**不能再是强引用 Map** ——
+ *   键是 agent 的 cordis ctx，强引用会让**每个被回收的会话的 ctx 永久留在内存里**
+ *   （长跑机器人 + 群多 ⇒ 单调增长，且这些 ctx 带着整棵作用域树）。
+ *
+ * 拆成两层：
+ *   · `extSeenTag`：`WeakMap` 存 tag —— 不阻止 GC（读 tag 走这里）；
+ *   · `extSeenRefs`：`Set<WeakRef>` 供**遍历**（WeakMap 不可遍历，而扫描后要按新索引重放剪枝）；
+ *   · `extSeenRegistry`：ctx 被回收时把对应的 WeakRef 从 Set 里摘掉（否则 Set 自身会涨）。
+ */
+const extSeenTag = new WeakMap<object, string>();
+const extSeenRefs = new Set<WeakRef<object>>();
+const extSeenRegistry = new FinalizationRegistry<WeakRef<object>>((ref) => {
+  extSeenRefs.delete(ref);
+});
+
+/** 登记/更新某 ctx 的 selfTag（首次登记时补一个弱引用，供后续遍历） */
+function extSeenRemember(ctx: object, tag: string): void {
+  const isNew = !extSeenTag.has(ctx);
+  extSeenTag.set(ctx, tag);
+  if (isNew) {
+    try {
+      const ref = new WeakRef(ctx);
+      extSeenRefs.add(ref);
+      extSeenRegistry.register(ctx, ref);
+    } catch { /* 老运行时没有 WeakRef/FinalizationRegistry → 退化为"只记 tag，不参与重放" */ }
+  }
+}
+
+/** 遍历所有**还活着**的 ctx（死引用顺手摘掉） */
+function extSeenForEach(fn: (ctx: object, tag: string) => void): void {
+  for (const ref of [...extSeenRefs]) {
+    const c = ref.deref();
+    if (c === undefined) { extSeenRefs.delete(ref); continue; }
+    const tg = extSeenTag.get(c);
+    if (tg !== undefined) fn(c, tg);
+  }
+}
 /**
  * 「用户主动关掉」的工具（per agent）：`gain_qq_tools.disable` 加进来，`enable` 移出去。
  * applyExtToolVisibility 计算该注册哪些时**排除**它们 —— 否则"自己实例那份"每轮都会被
@@ -4958,7 +4995,7 @@ export function applyExtToolVisibility(agentCtx: unknown, selfTag?: string): voi
   try {
     const ctx = agentCtx as object | null | undefined;
     if (!ctx || typeof ctx !== 'object') return;
-    const prevTag = extSeenCtx.get(ctx) ?? '';
+    const prevTag = extSeenTag.get(ctx) ?? '';
     const tag = selfTag !== undefined ? String(selfTag) : prevTag;
     // ★ 2026-11-28（复审 Y31）：**先判空、再登记**。
     //   反过来（先 `set` 再判空）会把 `extSeenCtx` 里这个 ctx 的 tag 抹成 `''` ——
@@ -4970,7 +5007,7 @@ export function applyExtToolVisibility(agentCtx: unknown, selfTag?: string): voi
       traceToolReg('[ext-vis] 跳过（拿不到 selfTag）');
       return;
     }
-    extSeenCtx.set(ctx, tag);
+    extSeenRemember(ctx, tag);
     // ⚠️ `''` 的语义是**「不碰」**，不是「清空这个 ctx 的记录」—— 判空在登记之前，
     //   所以传空 tag 不会把已有记录抹掉。要"撤销某个 ctx 的 tag"得另加 API（目前没有这需求）。
 
@@ -5436,7 +5473,7 @@ export function ensureExtToolsGlobal(globalCtx: unknown): void {
       //   ★ 2026-10-28（主人抓到抖动："新增 7 个 → 下个 step 又移除 7 个"）：
       //   以前是「循环里边扫描边注册」⇒ 注册发生时 deny 名单还不完整 ⇒ 模型先看到一步、下一步才被剪掉。
       //   现在顺序固定为 **扫描 → 剪枝 → 注册**：注册落地时 deny 已经就位，模型永远看不到那一步。
-      for (const [c, tg] of extSeenCtx) applyExtToolVisibility(c, tg);
+      extSeenForEach((c, tg) => applyExtToolVisibility(c, tg));
       // ── 阶段 3：**不再全局注册**（2026-10-31 实测定论）──────────────
       //   实测对照：注册到 apply(ctx) 后 QQ 会话调不到（unknown tool），
       //   而 gain_qq_tools.enable 用 agent.ctx 注册**立刻可用**。
