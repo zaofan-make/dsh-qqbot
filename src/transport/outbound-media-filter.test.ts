@@ -222,4 +222,24 @@ describe('4.1 媒体指令不进纯文本流', () => {
     expect(streamed).toContain('İ');
     expect(streamed).toContain('完成');
   });
+
+  it('⑩ 外层假候选不能吞掉后面的真标记', async () => {
+    const fed: string[] = [];
+    const bot = createBot(fed);
+    const buf = makeBuffer(bot);
+
+    // 外层 `[MEDIA:示例` 未闭合，它的 `[` 会让深度变 2，把后面真正的标记整个吞进来。
+    // 修复后：只吐掉开头的 `[MEDIA:`，剩余重新扫描 ⇒ 真标记仍能识别。
+    buf.append('说明：[MEDIA:示例\n图 [MEDIA:image|https://example.com/a.png] 完成');
+    await buf.flush();
+    await waitFor(() => fed.length > 0);
+
+    const streamed = fed.join('');
+    // 假候选的前缀与说明文字照常流出
+    expect(streamed).toContain('说明：');
+    expect(streamed).toContain('示例');
+    expect(streamed).toContain('完成');
+    // ★ 核心断言：真正的标记不能被吞进正文
+    expect(streamed).not.toContain('[MEDIA:image|');
+  });
 });

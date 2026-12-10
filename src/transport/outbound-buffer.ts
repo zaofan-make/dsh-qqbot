@@ -463,6 +463,9 @@ function indexOfIgnoreCase(haystack: string, needleLower: string): number {
   return -1;
 }
 
+/** ★ 4.1（第六版修正）：媒体标记前缀长度（`[MEDIA:` 与 `<MEDIA:` 都是 7 字符） */
+const MEDIA_PREFIX_LEN = 7;
+
 export class OutboundBuffer {
   private buffer = '';
   // ── ★★ 4.1（第三版修正）：媒体指令过滤 ─────────────────────────────
@@ -629,20 +632,28 @@ export class OutboundBuffer {
           // ★ 二次校验：只有真能解析成媒体才收进 mediaSegments
           if (isExactMediaMarker(this.mediaBuf)) {
             this.mediaSegments.push(this.mediaBuf);
+            this.mediaBuf = '';
           } else {
-            // 无真实路径的格式说明 → 当普通文本流出去（与静态路径一致）
-            this.writer?.append(this.mediaBuf);
-            this.writerFed = true;
+            // ★★ 4.1（第六版修正）：**不是合法标记时，要"吐出前缀 + 重新扫描剩余"** ——
+            //   反例：`说明：[MEDIA:示例\n图 [MEDIA:image|https://x/a.png] 完成`
+            //   外层假候选的 `[` 会让 `mediaDepth` 变成 2，于是**把后面真正的标记整个吞进来**，
+            //   校验失败后整段当文本发出去 ⇒ 用户看到标记、图片却没发。
+            //   这里只吐掉开头的 `[MEDIA:`（7 字符），剩余内容**塞回 rest 重新扫描**，
+            //   藏在里面的合法标记就能被正常识别（每次至少消费 7 字符，不会死循环）。
+            const head = this.mediaBuf.slice(0, MEDIA_PREFIX_LEN);
+            if (head) { this.writer?.append(head); this.writerFed = true; }
+            rest = this.mediaBuf.slice(MEDIA_PREFIX_LEN) + rest;
+            this.mediaBuf = '';
           }
-          this.mediaBuf = '';
           this.inMedia = false;
           this.mediaDepth = 0;
           continue;
         }
-        // 未闭合：换行或超长 → 放弃识别，当普通文本喂出去
+        // 未闭合：换行或超长 → 放弃识别，同样"吐前缀 + 剩余重新扫描"
         if (sawNewline || this.mediaBuf.length > MAX_MEDIA) {
-          this.writer?.append(this.mediaBuf);
-          this.writerFed = true;
+          const head = this.mediaBuf.slice(0, MEDIA_PREFIX_LEN);
+          if (head) { this.writer?.append(head); this.writerFed = true; }
+          rest = this.mediaBuf.slice(MEDIA_PREFIX_LEN) + rest;
           this.mediaBuf = '';
           this.inMedia = false;
           this.mediaDepth = 0;

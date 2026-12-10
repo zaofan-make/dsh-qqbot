@@ -93,7 +93,6 @@ export function modelCommand({ manager, config }: CommandDeps): SlashCommand {
       //
       //   正确顺序：**整串先试**；整串对不上、且末段不像路径时，再试"末段当档位"。
       const available = await manager.listAvailableModels();
-      const fullArg = args.trim();
 
       /**
        * 解析 + 匹配。**即使没命中也会给出解析出的 provider/model** ——
@@ -121,17 +120,40 @@ export function modelCommand({ manager, config }: CommandDeps): SlashCommand {
         return { provider: provider0, model: s, hit: h };
       };
 
-      // ① 整串优先（模型名带空格时，这是唯一能命中的路径）
-      let parsed = resolveArg(fullArg);
-      let explicitEffort = '';
-      // ② 整串没命中 ⇒ 再看末段能不能当思考档位（**只有拆完能命中才采用**，
-      //    否则 `p/Example Model` 这种打错时会误报成 `p/Example`）
-      if (!parsed?.hit) {
-        const parts3 = fullArg.split(/\s+/);
-        const maybe = parts3.length >= 2 ? (parts3[parts3.length - 1] ?? '') : '';
-        if (maybe && maybe.indexOf('/') < 0) {
-          const h2 = resolveArg(parts3.slice(0, -1).join(' '));
-          if (h2?.hit) { parsed = h2; explicitEffort = maybe; }
+      /**
+       * 一次完整的参数尝试：整串优先 → 没命中再试"末段当档位"。
+       *
+       * ★ 4.4（第六版修正）：抽成函数，让"原始参数"和"清理 mention 后"各跑一遍 ——
+       *   模型别名**可能自带 `@`**（如 `Example　@Home`，中间是全角空格），
+       *   先清理 mention 会把合法别名拆坏 ⇒ 必须先拿原始参数试精确匹配。
+       */
+      const attempt = (raw: string): { parsed: ReturnType<typeof resolveArg>; effort: string } => {
+        let p = resolveArg(raw);
+        let effort = '';
+        // 整串没命中 ⇒ 再看末段能不能当思考档位（**只有拆完能命中才采用**，
+        // 否则 `p/Example Model` 这种打错时会误报成 `p/Example`）
+        if (!p?.hit) {
+          const parts3 = raw.split(/\s+/);
+          const maybe = parts3.length >= 2 ? (parts3[parts3.length - 1] ?? '') : '';
+          if (maybe && maybe.indexOf('/') < 0) {
+            const h2 = resolveArg(parts3.slice(0, -1).join(' '));
+            if (h2?.hit) { p = h2; effort = maybe; }
+          }
+        }
+        return { parsed: p, effort };
+      };
+
+      // ★★ 4.4（第六版修正）：**原始参数优先**（保留 `Example　@Home` 这种合法别名），
+      //   没命中且清理版确实不同时，才用清理 mention 的版本重试
+      //   （群里 `p/model @机器人 high` 就是靠这一步才能切）。
+      const rawFull = rawArgs.trim();
+      let { parsed, effort: explicitEffort } = attempt(rawFull);
+      if (!parsed?.hit && args !== rawFull) {
+        const cleaned = attempt(args);
+        // 清理版命中了 → 采用；清理版也没命中但原始压根没解析出 provider/model → 用清理版报错（更有意义）
+        if (cleaned.parsed?.hit || !parsed) {
+          parsed = cleaned.parsed;
+          explicitEffort = cleaned.effort;
         }
       }
 

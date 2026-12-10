@@ -46,6 +46,8 @@ const appendGen = new Map();
 const closingStreams = new Map();
 /** ★ 4.5（第四版修正）：出过错的流（`close` 时可能已 `closed=true`，靠它判失败） */
 const erroredStreams = new WeakSet();
+/** ★ 4.5（第六版修正）：已经挂过"最终摘表"监听的流（防每次超时重复 once） */
+const finalPruneHooked = new WeakSet();
 /** 读取某路径的写入代次（`compactLedgerFile` 用） */
 export function appendGenOf(file) {
     return appendGen.get(file) ?? 0;
@@ -213,6 +215,10 @@ export function closeFileAsync(file) {
     if (active) {
         streams.delete(file);
         const st0 = active;
+        // ★ 4.5（第六版修正）：**活动流的判据仍是 destroyed** ——
+        //   `destroyed=true` 的流不能再写（所以不该再进集合等它"关完再写"），
+        //   但 `destroyed=true && closed=false` 说明**实际关闭还没完成**，下面 pruneClosed 必须按 closed 认。
+        //   两处判据不同，不要图省事统一成一个。
         if (!st0.destroyed && !st0.closed) {
             try {
                 const fd = active.fd;
@@ -252,10 +258,14 @@ export function closeFileAsync(file) {
             }
             resolve(ok);
         };
+        // ★★ 4.5（第六版修正）：**只按 `closed` 摘表** ——
+        //   `autoDestroy` 后流可能 `destroyed=true` 但 `closed=false`（实际关闭还没完成）。
+        //   按 `destroyed` 摘表会让它在下一轮等待里被提前删掉，于是 S2 正常关闭后这里返回 `true`，
+        //   而 S1 的关闭其实还没完成 ⇒ `chat-ledger` 继续读盘 + 替换文件（本该放弃本轮）。
         const pruneClosed = () => {
             for (const st of [...set]) {
                 const x = st;
-                if (x.closed || x.destroyed)
+                if (x.closed)
                     set.delete(st);
             }
             if (set.size === 0)
@@ -297,11 +307,16 @@ export function closeFileAsync(file) {
                 st.once('error', errCb);
             }
             catch { /* ignore */ }
-            // 这个监听器**不在** listeners 里 —— finish 不会摘它，保证超时后也能自清
-            try {
-                st.once('close', pruneOnly);
+            // ★★ 4.5（第六版修正）：**每个流只挂一次最终清理** ——
+            //   原来每次超时都 `once` 一次，`finish()` 又不会摘它 ⇒ 连续 N 轮超时就是 N 个监听器
+            //   （兔子实测 12 轮后触发 MaxListenersExceededWarning）。用 WeakSet 去重。
+            if (!finalPruneHooked.has(st)) {
+                finalPruneHooked.add(st);
+                try {
+                    st.once('close', pruneOnly);
+                }
+                catch { /* ignore */ }
             }
-            catch { /* ignore */ }
         }
         pruneClosed();
         if (set.size === 0) {
