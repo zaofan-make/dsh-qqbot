@@ -512,6 +512,12 @@ export class SessionManager {
         return 'rotated';
       } catch (err) {
         this.lastCreateError = err instanceof Error ? err.message : String(err);
+        // ★★ 4.2：被并发的普通入站请求取代 → 明确返回 superseded，
+        //   **不能**报 rotated（那会让用户以为开新成功、实际还在旧档）。
+        if ((err as { code?: string }).code === 'SESSION_SUPERSEDED') {
+          this.logger.warn(`startNewSession: 本次开新被并发请求取代 key=${key}`);
+          return 'superseded';
+        }
         this.logger.warn(`startNewSession(rotated) failed: key=${key} err=${err instanceof Error ? err.message : String(err)}`);
         return 'failed';
       }
@@ -1088,7 +1094,7 @@ export class SessionManager {
      * 表现为"刚 /new 出来的新会话立刻变回旧档"（历史串台、模型/preset 被回滚）。
      * 所以这里记下入口代次，写回前比对；不一致就丢弃自己建的那份。
      */
-    const entryEpoch = this.sessionEpoch.get(key) ?? 0;
+    let entryEpoch = this.sessionEpoch.get(key) ?? 0;
     const wantCwd = absCwdOf(this.config.cwd) || process.cwd();
     const prevCfg = this.modelResolver.getSessionCfg(key);
 
@@ -1156,7 +1162,12 @@ export class SessionManager {
       const rotated = SessionId(randomUUID());
       try { this.modelResolver.setSessionId(key, rotated); } catch { /* ignore */ }
       try { this.modelResolver.setSessionCfg(key, { cwd: wantCwd }); } catch { /* ignore */ }
-      this.logger.info(`getOrCreate(forceNew): 弃档重开 key=${key} new=${rotated}`);
+      // ★★ 4.2（第二版修正）：**轮换时立刻推进代次，并把它当作自己的 entryEpoch**。
+      //   不推进的话：无活跃会话时，普通入站 M1 和 /new 同时进来，两者 entryEpoch 都是 0；
+      //   只要 M1 先完成并 bump 到 1，后完成的 /new 反而会被判"过期"、丢弃自己建的新档、退回旧档
+      //   （而 modelResolver 已经被 /new 改成废弃新 id，旧档还被归档了）。
+      entryEpoch = this.bumpEpoch(key);
+      this.logger.info(`getOrCreate(forceNew): 弃档重开 key=${key} new=${rotated} epoch=${entryEpoch}`);
     }
 
     // 2026-09-11: 先定 sessionId, 再按「会话级」查模型路由 —— 新会话(sessionId 无 override)回落全局默认
@@ -1259,11 +1270,8 @@ export class SessionManager {
     }
 
     // ★ 2026-11-15（CodeRabbit）：**新档确实建成功了，这时才归档旧档**。
-    //   放在 forceNew 分支里原来是"先归档再创建"——若 resume/create 全失败，
-    //   旧档已经被藏起来，而实际没有任何新档取代它。
-    if (opts?.forceNew && preRotate && this.config.archiveOnNewSession !== false) {
-      void archiveSessionDurably(this.ctx, preRotate, this.logger);
-    }
+    // ★★ 4.2（第二版修正）：归档挪到**代次校验通过之后**（见下）——
+    //   否则一个被判过期的 forceNew 仍会把正在用的旧档归档。
 
     const record: SessionRecord = {
       sessionKey: key,
@@ -1289,16 +1297,33 @@ export class SessionManager {
       this.logger.warn?.(
         `getOrCreate: 晚到创建已过期（epoch ${entryEpoch} → ${curEpoch}），丢弃本次会话 key=${key} sessionId=${sessionId}`,
       );
-      try { agent.cancel({ kind: 'user' }); } catch { /* 已结束 */ }
-      try { await (record.handle?.dispose?.() ?? Promise.resolve()); } catch { /* ignore */ }
-      const cur = this.sessions.get(key);
-      if (cur) {
-        // 后来者的 replyTarget 更新（新 msgId）→ 刷新被动回复锚点，别丢
-        cur.replyTarget = replyTarget;
-        cur.lastActivity = Date.now();
-        return cur;
+      // ★★ 4.2（第二版修正）：**只在安全时才 cancel** ——
+      //   若走的是 `agents.get(sessionId)` 复用分支（handle === undefined），
+      //   这个 agent 可能正是胜出方在用的同一个，cancel 它会打断正在跑的回合。
+      const curRec = this.sessions.get(key);
+      const safeToKill = handle !== undefined && agent !== curRec?.agent;
+      if (safeToKill) {
+        try { agent.cancel({ kind: 'user' }); } catch { /* 已结束 */ }
+        try { await (record.handle?.dispose?.() ?? Promise.resolve()); } catch { /* ignore */ }
+      }
+      // forceNew 被取代：**不能**返回旧档（用户会收到"开新成功"的回执，实际还在旧档）
+      if (opts?.forceNew === true) {
+        const err = new Error(`getOrCreate: forceNew 被并发请求取代（epoch ${entryEpoch} → ${curEpoch}）key=${key}`);
+        (err as Error & { code?: string }).code = 'SESSION_SUPERSEDED';
+        throw err;
+      }
+      if (curRec) {
+        // 普通调用：后来者的 replyTarget 更新（新 msgId）→ 刷新被动回复锚点，别丢
+        curRec.replyTarget = replyTarget;
+        curRec.lastActivity = Date.now();
+        return curRec;
       }
       throw new Error(`getOrCreate: 并发换代（${entryEpoch} → ${curEpoch}），本次创建已作废 key=${key}`);
+    }
+
+    // ★ 4.2：**代次校验通过后**才归档旧档（被判过期的 forceNew 不该动旧档）
+    if (opts?.forceNew && preRotate && this.config.archiveOnNewSession !== false) {
+      void archiveSessionDurably(this.ctx, preRotate, this.logger);
     }
 
     this.bumpEpoch(key);
