@@ -2894,13 +2894,26 @@ export function apply(ctx) {
 
   // ── 扫码绑定注册流程(每个账号走 QQ 官方绑定, 拿平台下发的 appId/appSecret) ──(每个账号走 QQ 官方绑定, 拿平台下发的 appId/appSecret) ──
   // 前端拿 qrUrl 打开授权页(手机 QQ 扫码) → host 轮询 → 完成回填。displayQrCodeToConsole=false。
-  const bindSessions = new Map(); // id -> {url, creds, error, stop}
+  const bindSessions = new Map(); // id -> {url, creds, error, stop, at}
   let bindSeq = 0;
+  // ★★ 4.4（第二版修正）：**扫码会话必须有过期回收** ——
+  //   原来只在"成功/失败/首图超时"三条路上 delete；用户开了扫码页又直接关掉时，
+  //   条目（连同 stop 函数、可能的 creds）永久留在 Map 里。
+  const BIND_TTL_MS = 10 * 60_000;
+  function sweepBindSessions() {
+    const now = Date.now();
+    for (const [k, v] of bindSessions) {
+      if (!v || now - (v.at || 0) <= BIND_TTL_MS) continue;
+      try { v.stop && v.stop(); } catch (e) { /* ignore */ }
+      bindSessions.delete(k);
+    }
+  }
   route(ctx, 'POST', '/api/qqbot-settings/bind/start', async (_req, res) => {
+    sweepBindSessions();
     const id = 'bind-' + (++bindSeq) + '-' + Date.now().toString(36);
     try {
       const { startQrConnect } = await import('@tencent-connect/qqbot-connector');
-      const sess = { url: '', creds: null, error: null };
+      const sess = { url: '', creds: null, error: null, at: Date.now() };
       bindSessions.set(id, sess);
       const stop = startQrConnect({
         onSuccess: (creds) => { sess.creds = Array.isArray(creds) ? creds[0] : creds; },
