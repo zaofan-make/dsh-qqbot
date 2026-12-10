@@ -17,6 +17,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renam
 import { randomUUID } from 'node:crypto';
 import { join, dirname, resolve } from 'node:path';
 import { dshHomePath, resolveProfileName } from './shared/utils.js';
+import { writeTextAtomic } from './shared/debounced-json.js';
 import { nsPathsOf } from './features/ns-guard.js';
 import { isContradictoryReplyFalse } from './shared/reply-gate-reason.js';
 import { dataRootOf } from './gateway/data-root.js';
@@ -2948,12 +2949,17 @@ export async function apply(
         const cfgAny = opts?.config as { settingsNs?: string; ns?: string } | undefined;
         const nsOfInstance = String(cfgAny?.settingsNs || cfgAny?.ns || 'im-qqbot').trim();
         const paths = nsPathsOf(dshHomePath(), nsOfInstance, prof);
-        const file = existsSync(paths.file) ? paths.file
-          : (existsSync(paths.legacyFile) ? paths.legacyFile : paths.file);
-        if (!existsSync(file)) {
-          return { ok: false, msg: '找不到设置文件: ' + file, keywords: [] };
+        // ★★ 4.3（第二版修正）：**读写路径必须分离**。
+        //   读：新路径优先 → 老路径兜底（老数据不丢）；
+        //   写：**一律写新路径**（ns-guard 的契约：写入新路径后下次读取自然命中，等于自动搬家）。
+        //   原来写回 legacyFile 会让**另一个同 ns 的 profile** 通过 auto-recall 读到本 profile 的改动。
+        const readFile = existsSync(paths.file) ? paths.file
+          : (existsSync(paths.legacyFile) ? paths.legacyFile : '');
+        const writeFile = paths.file;
+        if (!readFile) {
+          return { ok: false, msg: '找不到设置文件: ' + writeFile, keywords: [] };
         }
-        const raw = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+        const raw = JSON.parse(readFileSync(readFile, 'utf8')) as Record<string, unknown>;
         const ga = (raw.groupAdmin = (raw.groupAdmin || {}) as Record<string, unknown>);
         const ar = (ga.autoRecall = Object.assign(
           { enabled: false, mode: 'keep', keywords: [], kinds: [], muteSeconds: 0, dryRun: false },
@@ -2987,7 +2993,13 @@ export async function apply(
           ar.keywords = list;
           if (typeof args.muteSeconds === 'number') ar.muteSeconds = Math.max(0, Math.round(args.muteSeconds));
           if (typeof args.enable === 'boolean') ar.enabled = args.enable;
-          writeFileSync(file, JSON.stringify(raw, null, 2), 'utf8');
+          // ★ 4.3：**原子写 + 建目录**（这份文件存着整套实例凭据，裸 writeFileSync 写坏就全废）
+          mkdirSync(dirname(writeFile), { recursive: true });
+          writeTextAtomic(writeFile, JSON.stringify(raw, null, 2));
+          // ★ 4.3：写后立刻失效 auto-recall 的 1s TTL 缓存（工具描述写着"改完 live 生效"）
+          try {
+            void import('./features/auto-recall.js').then((m) => m.invalidateAutoRecallCache(paths.file, paths.legacyFile)).catch(() => {});
+          } catch { /* ignore */ }
         }
         const head = action === 'list' ? '当前关键词' : '已更新';
         return {
