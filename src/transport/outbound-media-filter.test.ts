@@ -285,4 +285,25 @@ describe('4.1 媒体指令不进纯文本流', () => {
     expect(mm.mock.calls.length).toBe(1);
     expect(JSON.stringify(mm.mock.calls[0])).toContain('a.png');
   });
+
+  it('⑫ 尖括号假候选不能触发二次增长的扫描（性能回归）', async () => {
+    const fed: string[] = [];
+    const bot = createBot(fed);
+    const buf = makeBuffer(bot);
+
+    // '<MEDIA:'.repeat(n) + 'x>' —— 尖括号的 mediaDepth 恒为 0，
+    // 旧实现在校验失败后只吐 7 字符重扫 ⇒ O(n²)（兔子实测 28KB 要 5600 万次字符扫描）。
+    // 第九版改成"整段用同一个 MEDIA_RE 扫一遍"，严格 O(N)。
+    const payload = '<MEDIA:'.repeat(2000) + 'x>';
+    const t0 = Date.now();
+    buf.append(payload);
+    const elapsed = Date.now() - t0;
+
+    // ★ 核心断言：2.8 万字符必须在 200ms 内处理完（旧实现是千万次级扫描，会远超）
+    expect(elapsed).toBeLessThan(200);
+    // 假候选全是文本，不该产出任何媒体段
+    await buf.flush();
+    const mm = bot.sendMedia as unknown as { mock: { calls: unknown[][] } };
+    expect(mm.mock.calls.length).toBe(0);
+  });
 });

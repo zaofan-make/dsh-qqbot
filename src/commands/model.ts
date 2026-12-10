@@ -32,8 +32,29 @@ export function modelCommand({ manager, config }: CommandDeps): SlashCommand {
         .replace(/(?:^|[ \t\u3000]+)(?:@\S+(?:[ \t\u3000]+|$))+/g, ' ')      // 独立出现的 @昵称（保留 p/model@v2）
         .trim();
 
+      // ★★ 4.4（第九版修正）：**先看原始参数能不能精确命中别名，再决定"算不算无参数"** ——
+      //   反例：模型别名就叫 `@Home` 时，`/bot-model @Home` 会被 mention 清理成空串，
+      //   于是直接返回模型列表卡片，后面的原始精确匹配**根本没机会执行**
+      //   （配置读取器允许该别名、网关也保留纯文本 `@Home`，上一版能匹配）。
+      //   这里只做一次便宜的精确查找；真无参数 / 只有 mention 时行为不变。
+      const availablePre = await manager.listAvailableModels();
+      const rawPre = rawArgs.trim();
+      const rawPreHit = (() => {
+        if (!rawPre) return false;
+        if (rawPre.includes('/')) {
+          const seg = rawPre.split('/');
+          const pv = seg[0] ?? '';
+          const md = seg.slice(1).join('/');
+          if (!pv || !md) return false;
+          return availablePre.some((m) => m.provider === pv && (m.id === md || m.name === md));
+        }
+        const cur0 = manager.getEffectiveModel(scope, peerId);
+        const pv0 = cur0?.provider ?? 'deepseek-official';
+        return availablePre.some((m) => m.provider === pv0 && (m.id === rawPre || m.name === rawPre));
+      })();
+
       // ── 无参数：先发**模型选择卡片**（2026-10-30 主人要求：点按钮选，比甩一坨列表清楚）
-      if (!args) {
+      if (!args && !rawPreHit) {
         const ns = String((config as { settingsNs?: string }).settingsNs ?? '').trim() || 'im-qqbot';
         try {
           const { target } = resolveCommandTarget(cmdCtx as never);
@@ -42,7 +63,7 @@ export function modelCommand({ manager, config }: CommandDeps): SlashCommand {
       }
 
       // 无参数（卡片发不出去时）兜底：显示当前模型 + 可用模型列表
-      if (!args) {
+      if (!args && !rawPreHit) {
         const current = manager.getEffectiveModel(scope, peerId);
         // ★ 2026-10-30 主人要求：**列出全部 provider 的模型**，不要只显示当前这一家
         //   （原注释 2026-09-11 的"只显示当前 provider"作废 —— 那样切不到别的服务商）。
@@ -92,7 +113,7 @@ export function modelCommand({ manager, config }: CommandDeps): SlashCommand {
       //      于是 `/bot-model p/Example Model` 会被拆成 `p/Example` + 档位 `Model` ⇒ 同样误报不存在。
       //
       //   正确顺序：**整串先试**；整串对不上、且末段不像路径时，再试"末段当档位"。
-      const available = await manager.listAvailableModels();
+      const available = availablePre;   // ★ 第九版：复用上面预检时取的那份
 
       /**
        * 解析 + 匹配。**即使没命中也会给出解析出的 provider/model** ——

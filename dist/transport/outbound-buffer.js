@@ -1,4 +1,4 @@
-import { isExactMediaMarker } from './rich-media.js';
+import { isExactMediaMarker, splitMediaMarkers } from './rich-media.js';
 import { chunkMarkdownText } from './chunker.js';
 import { StreamingWriter } from './streaming-writer.js';
 import { containsRecall, containsMedia, collectRecallIndices, extractRefTag, parseOutbound, stripDirectives, resolveSource, } from './rich-media.js';
@@ -552,18 +552,25 @@ export class OutboundBuffer {
                         this.mediaBuf = '';
                     }
                     else {
-                        // ★★ 4.1（第六版修正）：**不是合法标记时，要"吐出前缀 + 重新扫描剩余"** ——
-                        //   反例：`说明：[MEDIA:示例\n图 [MEDIA:image|https://x/a.png] 完成`
-                        //   外层假候选的 `[` 会让 `mediaDepth` 变成 2，于是**把后面真正的标记整个吞进来**，
-                        //   校验失败后整段当文本发出去 ⇒ 用户看到标记、图片却没发。
-                        //   这里只吐掉开头的 `[MEDIA:`（7 字符），剩余内容**塞回 rest 重新扫描**，
-                        //   藏在里面的合法标记就能被正常识别（每次至少消费 7 字符，不会死循环）。
-                        const head = this.mediaBuf.slice(0, MEDIA_PREFIX_LEN);
-                        if (head) {
-                            this.writer?.append(head);
+                        // ★★ 4.1（第九版修正）：**整段一次扫完，别"吐 7 字符再重扫"** ——
+                        //
+                        //   反例：`'<MEDIA:'.repeat(4000) + 'x>'`。尖括号模式的 `mediaDepth` 恒为 0，
+                        //   所以"嵌套截断"不生效，每个假候选都扫到最远的 `>`、校验失败后只吐 7 字符再重扫
+                        //   ⇒ 兔子实测 28KB 要 **5600 万次**字符扫描（同步阻塞事件循环）。
+                        //
+                        //   现在：用 `splitMediaMarkers()`（与静态路径同一个 `MEDIA_RE`）**一次扫完整段** ——
+                        //   能解析的收进 `mediaSegments`，其余当文本吐出去，**不再把剩余塞回 rest 重扫** ⇒ 严格 O(N)。
+                        //   同时仍保留"假候选里识别真标记"的能力（例子见老注释：
+                        //   `说明：[MEDIA:示例\n图 [MEDIA:image|x.png] 完成`）。
+                        const split = splitMediaMarkers(this.mediaBuf);
+                        if (split.markers.length > 0) {
+                            for (const mk of split.markers)
+                                this.mediaSegments.push(mk);
+                        }
+                        if (split.rest) {
+                            this.writer?.append(split.rest);
                             this.writerFed = true;
                         }
-                        rest = this.mediaBuf.slice(MEDIA_PREFIX_LEN) + rest;
                         this.mediaBuf = '';
                     }
                     this.inMedia = false;

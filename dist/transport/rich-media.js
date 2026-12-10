@@ -84,6 +84,32 @@ const ANGLE_MEDIA_RE = /<\s*MEDIA\s*:\s*(image|video|voice|file)\s*\|\s*([^<>]*?
  *
  * 这样与静态路径（`sendRichOutbound` → `MEDIA_RE`）**100% 同口径**，不会有正则漂移。
  */
+/**
+ * ★★ 4.1（第九版修正）：**一次扫完**，把文本里的合法媒体标记提取出来。
+ *
+ * 为什么需要：`OutboundBuffer` 的流式媒体过滤在"假候选闭合但校验失败"时，
+ *   原来只吐掉 7 个字符再重扫 ⇒ 面对 `'<MEDIA:'.repeat(n) + 'x>'` 这种输入是 O(n²)
+ *   同步扫描（兔子实测 28KB 要 5600 万次字符扫描）。
+ *   改成"整段用同一个 `MEDIA_RE` 扫一遍、能解析的收走、其余当文本" ⇒ 严格 O(N)。
+ *
+ * 语义与静态路径（`sendRichOutbound` → `MEDIA_RE`）**完全一致**，零正则漂移。
+ */
+export function splitMediaMarkers(text) {
+    const t = normalizeMediaMarkers(text);
+    const markers = [];
+    let rest = '';
+    let last = 0;
+    // 每次新建实例，避免共享 lastIndex
+    const re = new RegExp(MEDIA_RE.source, 'g');
+    let m;
+    while ((m = re.exec(t)) !== null) {
+        rest += t.slice(last, m.index);
+        markers.push(m[0]);
+        last = m.index + m[0].length;
+    }
+    rest += t.slice(last);
+    return { markers, rest };
+}
 export function isExactMediaMarker(text) {
     const t = normalizeMediaMarkers(text);
     MEDIA_RE.lastIndex = 0;

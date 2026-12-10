@@ -19,6 +19,20 @@ export declare function decodeMediaMarkerSource(raw: string): string;
  *
  * 这样与静态路径（`sendRichOutbound` → `MEDIA_RE`）**100% 同口径**，不会有正则漂移。
  */
+/**
+ * ★★ 4.1（第九版修正）：**一次扫完**，把文本里的合法媒体标记提取出来。
+ *
+ * 为什么需要：`OutboundBuffer` 的流式媒体过滤在"假候选闭合但校验失败"时，
+ *   原来只吐掉 7 个字符再重扫 ⇒ 面对 `'<MEDIA:'.repeat(n) + 'x>'` 这种输入是 O(n²)
+ *   同步扫描（兔子实测 28KB 要 5600 万次字符扫描）。
+ *   改成"整段用同一个 `MEDIA_RE` 扫一遍、能解析的收走、其余当文本" ⇒ 严格 O(N)。
+ *
+ * 语义与静态路径（`sendRichOutbound` → `MEDIA_RE`）**完全一致**，零正则漂移。
+ */
+export declare function splitMediaMarkers(text: string): {
+    markers: string[];
+    rest: string;
+};
 export declare function isExactMediaMarker(text: string): boolean;
 export declare function normalizeMediaMarkers(text: string): string;
 /** 是否含撤回指令 */
