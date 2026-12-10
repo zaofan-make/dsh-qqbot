@@ -255,9 +255,12 @@ export async function bootstrapGateway(
   logger.info(`QQBot SDK initialized (UA: ${userAgent})${watchJoinRequests ? ' [watchJoinRequests: GROUP_MEMBER_EVENT 已订阅]' : ''}`);
 
   // ── 中间件链 ──
+  // ★★ 4.2（第二版修正）：中间件层的清理**必须并进 listenerDisposers**，
+  //   不能走 `hooks.onDisposer` —— 那是**单槽赋值**（index.ts: `onDisposer: (d) => { gatewayDispose = d }`），
+  //   下面 `ctx.effect` 里真正的 `hooks.onDisposer(dispose)` 会把它立刻覆盖掉，
+  //   而热重建只调最后保存的那个函数 ⇒ debounce 的 INJECTORS / 窗口 timer 永远清不掉。
   await setupMiddlewares(bot, config, manager, logger, ctx, (fn) => {
-    // ★ 4.2：中间件层的清理登记到同一个 onDisposer（它要的是 `() => Promise<void>`，包一层）
-    try { hooks?.onDisposer?.(async () => { fn(); }); } catch { /* ignore */ }
+    trackListener(fn);
   });
   // 2026-10-20: 消息历史台账（落盘、按会话一个文件）
   initMsgHistory(dataRootOf(config));
