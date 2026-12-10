@@ -95,7 +95,14 @@ export declare class StickerStore {
     constructor(dataDir: string, logger?: Logger | undefined);
     private indexPath;
     private loadIndex;
-    /** ★ 4.3（第三版修正）：按指定延迟排一次落盘（退避重试用；500ms 是默认防抖） */
+    /**
+     * ★★ 4.3（第四版修正）：**写盘 + 退避重试的唯一入口**。
+     *
+     * 第三版把"写盘"放在 `save()` 的定时器里、退避却调 `scheduleSave()` → `flush()`，
+     * 而 `flush()` **吞掉异常** ⇒ 第二次失败后 `saveTimer` 已清空、**不会再续排** ⇒
+     * 磁盘恢复后索引仍停在旧状态（直到新修改 / 卸载 / 退出）。
+     * 现在两者统一走这里：失败 → 递增计数 → 按 `500 * 2^n`（封顶 10s）**继续排**。
+     */
     private scheduleSave;
     /** 防抖落盘 index.json（写操作先改内存） */
     private save;

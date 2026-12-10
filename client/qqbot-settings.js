@@ -6205,7 +6205,7 @@ var QQS_THEME_CSS = [
             if (!state.qunGc || !has) state.qunGc = d.groups[0].gc
           }
           if (repaint) paintBody()
-        }).catch(function () { state.qunLogged = false; if (repaint) paintBody() })
+        }).catch(function () { if (state.ns !== reqNs) return; state.qunLogged = false; if (repaint) paintBody() })
       }
       function doQunLogin() {
         var reqNs = state.ns
@@ -6224,7 +6224,7 @@ var QQS_THEME_CSS = [
           state.qunMsg = (d && d.msg) || (state.qunQr ? '' : '没能生成二维码')
           paintBody()
           if (state.qunQr) startQunPoll()
-        }).catch(function (e) { state.qunBusy = false; state.qunMsg = '异常: ' + e.message; paintBody() })
+        }).catch(function (e) { if (state.ns !== reqNs) return; state.qunBusy = false; state.qunMsg = '异常: ' + e.message; paintBody() })
       }
       function startQunPoll() {
         if (state.qunPollTimer) return

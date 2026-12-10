@@ -13,10 +13,9 @@
  *   ③ 普通方括号文本（`[1]`）不受影响。
  */
 import { describe, expect, it, vi } from 'vitest';
-import type { QQBotSender } from '../types.js';
-import type { ReplyTarget, SessionRecord } from '../session/types.js';
-import { OutboundBuffer } from './outbound-buffer.js';
-import type { StreamSessionLike } from './streaming-writer.js';
+import type { ReplyTarget } from '../types.js';
+import type { SessionRecord } from '../session/types.js';
+import { OutboundBuffer, type QQBotSender, type StreamSessionLike } from './outbound-buffer.js';
 
 const c2cTarget: ReplyTarget = { scope: 'c2c', targetId: 'user1', msgId: 'msg1' };
 
@@ -126,5 +125,68 @@ describe('4.1 媒体指令不进纯文本流', () => {
     const streamed = fed.join('');
     expect(streamed).toContain('[1]');
     expect(streamed).toContain('[2]');
+  });
+
+  it('④ 路径里的方括号不提前截断（C:\\pics\\[旅行]\\a.png）', async () => {
+    const fed: string[] = [];
+    const bot = createBot(fed);
+    const buf = makeBuffer(bot);
+
+    buf.append('看图 [MEDIA:image|C:\\pics\\[旅行]\\a.png] 完成');
+    await buf.flush();
+    await waitFor(() => fed.length > 0);
+
+    const streamed = fed.join('');
+    // ★ 核心断言：路径里的 [旅行] 不能被当成媒体结束符
+    expect(streamed).not.toContain('[MEDIA:');
+    expect(streamed).not.toContain('旅行');
+    expect(streamed).toContain('看图');
+    expect(streamed).toContain('完成');
+  });
+
+  it('⑤ 尖括号写法 <MEDIA:...> 也不进流', async () => {
+    const fed: string[] = [];
+    const bot = createBot(fed);
+    const buf = makeBuffer(bot);
+
+    buf.append('图 <MEDIA:image|https://example.com/a.png> 完成');
+    await buf.flush();
+    await waitFor(() => fed.length > 0);
+
+    const streamed = fed.join('');
+    expect(streamed.toLowerCase()).not.toContain('<media:');
+    expect(streamed).toContain('图');
+    expect(streamed).toContain('完成');
+  });
+
+  it('⑥ 未闭合的媒体说明文字要当普通文本发出去（不能丢）', async () => {
+    const fed: string[] = [];
+    const bot = createBot(fed);
+    const buf = makeBuffer(bot);
+
+    // 没有闭合 `]` —— 这是"格式说明"文字，必须原样发出去
+    buf.append('说明：[MEDIA: 后面填写类型和路径');
+    await buf.flush();
+    await waitFor(() => fed.join('').includes('填写类型和路径'));
+
+    const streamed = fed.join('');
+    expect(streamed).toContain('说明：');
+    expect(streamed).toContain('[MEDIA:');
+    expect(streamed).toContain('填写类型和路径');
+  });
+
+  it('⑦ 无真实路径的尖括号说明保持为文本（与静态路径同口径）', async () => {
+    const fed: string[] = [];
+    const bot = createBot(fed);
+    const buf = makeBuffer(bot);
+
+    // 没有路径分隔符 ⇒ normalizeMediaMarkers 不会转成媒体标记 ⇒ 当普通文本
+    buf.append('格式是 <MEDIA:image|路径> 这样');
+    await buf.flush();
+    await waitFor(() => fed.join('').includes('这样'));
+
+    const streamed = fed.join('');
+    expect(streamed).toContain('格式是');
+    expect(streamed).toContain('这样');
   });
 });

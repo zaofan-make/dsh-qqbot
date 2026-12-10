@@ -79,6 +79,22 @@ export function decodeMediaMarkerSource(raw: string): string {
 const ANGLE_MEDIA_RE = /<\s*MEDIA\s*:\s*(image|video|voice|file)\s*\|\s*([^<>]*?)\s*>/gi;
 
 /** 把带路径的尖括号媒体标记规范化成方括号形式；其余文本原样返回。 */
+/**
+ * ★★ 4.1（第四版修正）：整串是否**恰好是一个可解析的媒体标记**。
+ *
+ * 用途：`OutboundBuffer` 的流式媒体过滤状态机在"括号闭合"之后用它**二次校验** ——
+ * 只有真能解析成媒体的才收进 `mediaSegments`（走 `sendMedia`），
+ * 否则（比如 `<MEDIA:类型|路径>` 这种没有真实路径的格式说明）当普通文本流出去。
+ *
+ * 这样与静态路径（`sendRichOutbound` → `MEDIA_RE`）**100% 同口径**，不会有正则漂移。
+ */
+export function isExactMediaMarker(text: string): boolean {
+  const t = normalizeMediaMarkers(text);
+  MEDIA_RE.lastIndex = 0;
+  const m = MEDIA_RE.exec(t);
+  return !!m && m.index === 0 && m[0].length === t.length;
+}
+
 export function normalizeMediaMarkers(text: string): string {
   if (typeof text !== 'string' || text.indexOf('<') === -1) return text;
   return text.replace(ANGLE_MEDIA_RE, (whole, kind: string, src: string) => {

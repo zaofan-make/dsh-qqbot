@@ -193,11 +193,34 @@ const disposersByKey = new Map<string, Array<{ file: string; fn: () => unknown; 
  *
  * 所以：带 ownerToken 的清理只标记**该 owner**，绝不碰共享标志。
  */
-const disposedOwners = new Set<unknown>();
+/**
+ * ★ 4.2（第四版修正）：对象 token 用 `WeakSet` ——
+ *   `Set<unknown>` 是强引用，热重建每轮一个 `hookOwner` 对象会**永久留着**（长跑微泄漏）。
+ *   非对象 token（字符串/数字，理论上不会出现）退化到普通 Set。
+ */
+const disposedOwnerObjs = new WeakSet<object>();
+const disposedOwnerPrims = new Set<unknown>();
+
+function markOwnerDisposed(token: unknown): void {
+  if (token === undefined || token === null) return;
+  if (typeof token === 'object' || typeof token === 'function') {
+    try { disposedOwnerObjs.add(token as object); } catch { /* ignore */ }
+  } else {
+    disposedOwnerPrims.add(token);
+  }
+}
+
+function isOwnerMarked(token: unknown): boolean {
+  if (token === undefined || token === null) return false;
+  if (typeof token === 'object' || typeof token === 'function') {
+    try { return disposedOwnerObjs.has(token as object); } catch { return false; }
+  }
+  return disposedOwnerPrims.has(token);
+}
 
 /** 该 owner 是否已卸载（带 owner 时只看自己的标记，不读共享标志） */
 function isOwnerDisposed(k: string, ownerToken?: unknown): boolean {
-  if (ownerToken !== undefined) return disposedOwners.has(ownerToken);
+  if (ownerToken !== undefined) return isOwnerMarked(ownerToken);
   return disposedByKey.get(k) === true;
 }
 const disposedByKey = new Map<string, boolean>();
@@ -368,7 +391,15 @@ export async function runStartupHooks(opts: RunStartupHooksOptions): Promise<Hoo
           if (typeof fn !== 'function') return;
           // ★ 4.2（第三版修正）：**钩子运行期间**本代被卸载 → 立刻执行，别攒着等一个不会来的清理
           if (isOwnerDisposed(hk(opts.dataRoot), opts.ownerToken)) {
-            try { void (fn as () => unknown)(); } catch { /* ignore */ }
+            // ★ 4.2（第四版修正）：**必须用 Promise 链** ——
+            //   原来同步 `try/catch` 只兜得住"同步抛错"，而 `registerDispose(async () => { throw })`
+            //   返回的 Promise 拒绝会被**静默丢弃**（Node 会打 UnhandledPromiseRejection，甚至退出）。
+            //   与下面正常清理路径 `await fn()` 保持同一告警格式。
+            void Promise.resolve()
+              .then(() => (fn as () => unknown)())
+              .catch((err) => {
+                logger.warn?.(`[ext-hook] ${f} 卸载后 registerDispose 清理失败(已忽略): ${err instanceof Error ? err.message : String(err)}`);
+              });
             return;
           }
           registered.push(fn as () => unknown);
@@ -452,12 +483,12 @@ export async function disposeStartupHooks(
     disposedByKey.set(k, true);
     for (const it of all) {
       const ot = (it as { ownerToken?: unknown }).ownerToken;
-      if (ot !== undefined) disposedOwners.add(ot);
+      if (ot !== undefined) markOwnerDisposed(ot);
     }
     disposersByKey.delete(k);
   } else {
     // ★ 只标记**该 owner**、只清它的项；**绝不碰共享标志**（否则会误伤新网关）
-    disposedOwners.add(ownerToken);
+    markOwnerDisposed(ownerToken);
     const rest = all.filter((it) => (it as { ownerToken?: unknown }).ownerToken !== ownerToken);
     if (rest.length > 0) disposersByKey.set(k, rest);
     else disposersByKey.delete(k);

@@ -44,6 +44,8 @@ const appendGen = new Map();
  *   所以超时**不能丢弃登记**，要让后续 `closeFileAsync` 把历史未完成的一起等。
  */
 const closingStreams = new Map();
+/** ★ 4.5（第四版修正）：出过错的流（`close` 时可能已 `closed=true`，靠它判失败） */
+const erroredStreams = new WeakSet();
 /** 读取某路径的写入代次（`compactLedgerFile` 用） */
 export function appendGenOf(file) {
     return appendGen.get(file) ?? 0;
@@ -167,6 +169,7 @@ export function appendLine(file, line) {
             //   S2 还在排队的写入落到被 rename 掉的旧 inode（数据丢）。
             const created = s;
             s.on('error', () => {
+                erroredStreams.add(created);
                 if (streams.get(file) === created)
                     streams.delete(file);
             });
@@ -231,37 +234,64 @@ export function closeFileAsync(file) {
     closingStreams.set(file, set);
     return new Promise((resolve) => {
         let done = false;
+        let sawError = false;
         let timer;
+        const listeners = [];
         const finish = (ok) => {
             if (done)
                 return;
             done = true;
             if (timer)
                 clearTimeout(timer);
+            for (const l of listeners) {
+                try {
+                    l.st.off('close', l.onClose);
+                    l.st.off('error', l.onErr);
+                }
+                catch { /* ignore */ }
+            }
             resolve(ok);
         };
-        const check = () => {
+        const pruneClosed = () => {
             for (const st of [...set]) {
                 const x = st;
                 if (x.closed || x.destroyed)
                     set.delete(st);
             }
-            if (set.size === 0) {
+            if (set.size === 0)
                 closingStreams.delete(file);
-                finish(true);
-            }
         };
+        // ★ 4.5（第四版修正）：**error 一律返回 false** ——
+        //   原来 error 与 close 共用 check()，而 EIO 时流可能已经 `closed=true` ⇒ check() 摘掉它
+        //   并 resolve(true) ⇒ 绕过 chat-ledger 的失败分支，让本该中止的压缩继续跑。
+        const onErr = (st) => {
+            sawError = true;
+            erroredStreams.add(st);
+            pruneClosed();
+            if (set.size === 0)
+                finish(false);
+        };
+        // 只负责摘表的一次性清理：即使本次 1s 超时返回，真正 close 后也能自清 closingStreams
+        const selfClean = () => { pruneClosed(); };
         for (const st of set) {
+            if (erroredStreams.has(st))
+                sawError = true;
+            const errCb = () => onErr(st);
+            listeners.push({ st, onClose: selfClean, onErr: errCb });
             try {
-                st.once('close', check);
+                st.once('close', selfClean);
             }
             catch { /* ignore */ }
             try {
-                st.once('error', check);
+                st.once('error', errCb);
             }
             catch { /* ignore */ }
         }
-        check();
+        pruneClosed();
+        if (set.size === 0) {
+            finish(!sawError);
+            return;
+        }
         // 超时 → false，但 **set 保留在 closingStreams 里**（下次调用会继续等这些流）
         timer = setTimeout(() => finish(false), 1000);
         timer.unref?.();

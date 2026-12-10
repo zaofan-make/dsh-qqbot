@@ -1,3 +1,4 @@
+import { isExactMediaMarker } from './rich-media.js';
 import { chunkMarkdownText } from './chunker.js';
 import { StreamingWriter } from './streaming-writer.js';
 import { containsRecall, containsMedia, collectRecallIndices, extractRefTag, parseOutbound, stripDirectives, resolveSource, } from './rich-media.js';
@@ -339,6 +340,10 @@ export class OutboundBuffer {
     inMedia = false;
     /** `inMedia` 期间累积的内容 */
     mediaBuf = '';
+    /** ★ 4.1（第四版修正）：媒体标记的闭合符（`]` 或 `>`） */
+    mediaClose = ']';
+    /** 方括号配对深度（`C:\pics\[旅行]\a.png` 不提前截断） */
+    mediaDepth = 0;
     /** 已收集的完整媒体段（流式成功后单独补发） */
     mediaSegments = [];
     /** 是否真的向 writer 喂过**非空**内容（纯媒体消息要跳过 finish，走静态路径） */
@@ -444,41 +449,95 @@ export class OutboundBuffer {
         }
     }
     /**
-     * ★★ 4.1（第三版修正）：把增量喂给 writer，但**跳过媒体指令**。
+     * ★★ 4.1（第四版修正）：把增量喂给 writer，但**跳过媒体指令**。
      *
-     * 状态机两态：
-     *   · `normal`：正常喂。末尾若正好是 `[MEDIA:` 的**前缀**（`[`、`[M`…`[MEDIA`），
-     *     先暂存到 `pendingTail` 等下一个 delta 确认（普通文本 `[1]` 只延迟一个 delta，几乎无感）。
-     *   · `inMedia`：累积到 `]` 为止，整段存进 `mediaSegments`，**绝不喂 writer**。
-     *     防畸形：超过 2048 字仍未闭合 → 当普通文本喂出去（避免永久卡住整条流）。
+     * 支持两种写法（与 `rich-media.ts` 的静态解析器同口径）：
+     *   · `[MEDIA:kind|src]` —— 闭合符 `]`，路径里的方括号**按配对计数**（`C:\pics\[旅行]\a.png` 不提前截断）
+     *   · `<MEDIA:kind|src>` —— 闭合符 `>`（`normalizeMediaMarkers` 会把它转成方括号版）
+     *
+     * 三态处理：
+     *   · `normal`：正常喂；末尾若是前缀的**一部分**（`[`、`[M`…`[MEDIA`），暂存到 `pendingTail` 等下一个 delta；
+     *   · `inMedia`：收集到闭合为止；闭合后用 `isExactMediaMarker()` **二次校验** ——
+     *     真能解析成媒体的收进 `mediaSegments`，否则（无真实路径的格式说明）当普通文本流出去；
+     *   · 遇到换行 / 超过 2048 字仍未闭合 → 立刻中止，把 `mediaBuf` 当普通文本喂出去
+     *     （防止未闭合的说明文字吞掉下一行真正的媒体指令）。
      */
     feedWriterFiltered(text) {
         let rest = this.pendingTail + text;
         this.pendingTail = '';
-        const PREFIX = '[MEDIA:';
         const MAX_MEDIA = 2048;
         while (rest.length > 0) {
             if (this.inMedia) {
-                const end = rest.indexOf(']');
-                if (end < 0) {
-                    this.mediaBuf += rest;
-                    if (this.mediaBuf.length > MAX_MEDIA) {
-                        // 畸形未闭合 → 当普通文本喂出去，别卡死
+                // 收集到闭合符（方括号要按配对计数）
+                let i = 0;
+                let closed = false;
+                let sawNewline = false;
+                for (; i < rest.length; i += 1) {
+                    const ch = rest[i];
+                    if (ch === '\n' || ch === '\r') {
+                        sawNewline = true;
+                        break;
+                    }
+                    if (this.mediaClose === ']') {
+                        if (ch === '[')
+                            this.mediaDepth += 1;
+                        else if (ch === ']') {
+                            this.mediaDepth -= 1;
+                            if (this.mediaDepth === 0) {
+                                closed = true;
+                                i += 1;
+                                break;
+                            }
+                        }
+                    }
+                    else if (ch === '>') {
+                        closed = true;
+                        i += 1;
+                        break;
+                    }
+                }
+                this.mediaBuf += rest.slice(0, i);
+                rest = rest.slice(i);
+                if (closed) {
+                    // ★ 二次校验：只有真能解析成媒体才收进 mediaSegments
+                    if (isExactMediaMarker(this.mediaBuf)) {
+                        this.mediaSegments.push(this.mediaBuf);
+                    }
+                    else {
+                        // 无真实路径的格式说明 → 当普通文本流出去（与静态路径一致）
                         this.writer?.append(this.mediaBuf);
                         this.writerFed = true;
-                        this.mediaBuf = '';
-                        this.inMedia = false;
                     }
-                    return;
+                    this.mediaBuf = '';
+                    this.inMedia = false;
+                    this.mediaDepth = 0;
+                    continue;
                 }
-                this.mediaBuf += rest.slice(0, end + 1);
-                this.mediaSegments.push(this.mediaBuf);
-                this.mediaBuf = '';
-                this.inMedia = false;
-                rest = rest.slice(end + 1);
-                continue;
+                // 未闭合：换行或超长 → 放弃识别，当普通文本喂出去
+                if (sawNewline || this.mediaBuf.length > MAX_MEDIA) {
+                    this.writer?.append(this.mediaBuf);
+                    this.writerFed = true;
+                    this.mediaBuf = '';
+                    this.inMedia = false;
+                    this.mediaDepth = 0;
+                    continue;
+                }
+                return;
             }
-            const idx = rest.indexOf(PREFIX);
+            // normal：同时找 [MEDIA: 与 <MEDIA:（取更靠前的）
+            const lower = rest.toLowerCase();
+            const i1 = lower.indexOf('[media:');
+            const i2 = lower.indexOf('<media:');
+            let idx = -1;
+            let prefix = '';
+            if (i1 >= 0 && (i2 < 0 || i1 < i2)) {
+                idx = i1;
+                prefix = '[MEDIA:';
+            }
+            else if (i2 >= 0) {
+                idx = i2;
+                prefix = '<MEDIA:';
+            }
             if (idx >= 0) {
                 const head = rest.slice(0, idx);
                 if (head) {
@@ -486,15 +545,18 @@ export class OutboundBuffer {
                     this.writerFed = true;
                 }
                 this.inMedia = true;
-                this.mediaBuf = PREFIX;
-                rest = rest.slice(idx + PREFIX.length);
+                this.mediaBuf = rest.slice(idx, idx + prefix.length);
+                this.mediaClose = prefix[0] === '<' ? '>' : ']';
+                this.mediaDepth = prefix[0] === '<' ? 0 : 1;
+                rest = rest.slice(idx + prefix.length);
                 continue;
             }
             // 没找到完整前缀 → 看末尾是不是它的**部分前缀**
-            const maxTail = Math.min(PREFIX.length - 1, rest.length);
             let tail = 0;
+            const maxTail = Math.min(6, rest.length); // 前缀最长 7（`[MEDIA:` / `<MEDIA:`），部分前缀最多 6
             for (let n = maxTail; n > 0; n -= 1) {
-                if (rest.slice(rest.length - n) === PREFIX.slice(0, n)) {
+                const seg = rest.slice(rest.length - n).toLowerCase();
+                if ('[media:'.slice(0, n) === seg || '<media:'.slice(0, n) === seg) {
                     tail = n;
                     break;
                 }
@@ -547,6 +609,18 @@ export class OutboundBuffer {
                         this.writerFed = true;
                     }
                     this.pendingTail = '';
+                }
+                // ★ 4.1（第四版修正）：**结束文本流前，把未闭合的 mediaBuf 当普通文本刷出去** ——
+                //   否则 `说明：[MEDIA: 后面填写类型和路径` 这类文字会被永久丢弃
+                //   （它既不是完整媒体，也不会进 mediaSegments）。
+                if (this.inMedia && this.mediaBuf) {
+                    if (this.writer && !this.writerFinished) {
+                        this.writer.append(this.mediaBuf);
+                        this.writerFed = true;
+                    }
+                    this.mediaBuf = '';
+                    this.inMedia = false;
+                    this.mediaDepth = 0;
                 }
                 let streamed = false;
                 // ★ 4.1（第三版修正）：**没喂过任何正文就别 finish** —— 纯媒体消息（只有 `[MEDIA:...]`）

@@ -1304,6 +1304,21 @@ export class SessionManager {
             //   `/bot-reset`（记录被删并释放）或 `/new`（换成另一条记录）。
             //   返回那个旧快照会让 `inbound.ts` 往**已释放的 agent** 投递消息。
             const latestRec = this.sessions.get(key);
+            // ★★ 4.2（第四版修正）：**恢复持久映射** ——
+            //   普通恢复在 create 返回 already exists 时会把映射改成轮换后的 sessionId（并写盘）。
+            //   若这期间 /new 完成了换代，本次会话被丢弃、但**映射还指着被丢弃的 id**：
+            //   内存记录被回收后 `currentSessionId()` 会读到这个死 id，后续消息会恢复一个
+            //   **新建的空会话**而不是 /new 创建的那个（且该映射已写盘，重启后仍然有效）。
+            //   只在本映射确实指向"我们被丢弃的那个 id"时才恢复，避免误伤无关的 clearModelOverride。
+            if (this.modelResolver.getSessionId(key) === sessionId) {
+                try {
+                    if (latestRec)
+                        this.modelResolver.setSessionId(key, latestRec.sessionId);
+                    else
+                        this.modelResolver.clearSessionId(key);
+                }
+                catch { /* ignore */ }
+            }
             if (latestRec) {
                 // 普通调用：后来者的 replyTarget 更新（新 msgId）→ 刷新被动回复锚点，别丢
                 latestRec.replyTarget = replyTarget;
@@ -1311,7 +1326,6 @@ export class SessionManager {
                 return latestRec;
             }
             throw new Error(`getOrCreate: 并发换代后当前会话已不存在（${entryEpoch} → ${curEpoch}）key=${key}`);
-            throw new Error(`getOrCreate: 并发换代（${entryEpoch} → ${curEpoch}），本次创建已作废 key=${key}`);
         }
         // ★ 4.2：**代次校验通过后**才归档旧档（被判过期的 forceNew 不该动旧档）
         if (opts?.forceNew && preRotate && this.config.archiveOnNewSession !== false) {

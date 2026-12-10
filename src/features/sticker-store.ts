@@ -318,22 +318,16 @@ export class StickerStore {
     }
   }
 
-  /** ★ 4.3（第三版修正）：按指定延迟排一次落盘（退避重试用；500ms 是默认防抖） */
+  /**
+   * ★★ 4.3（第四版修正）：**写盘 + 退避重试的唯一入口**。
+   *
+   * 第三版把"写盘"放在 `save()` 的定时器里、退避却调 `scheduleSave()` → `flush()`，
+   * 而 `flush()` **吞掉异常** ⇒ 第二次失败后 `saveTimer` 已清空、**不会再续排** ⇒
+   * 磁盘恢复后索引仍停在旧状态（直到新修改 / 卸载 / 退出）。
+   * 现在两者统一走这里：失败 → 递增计数 → 按 `500 * 2^n`（封顶 10s）**继续排**。
+   */
   private scheduleSave(delayMs = 500): void {
-    if (this.saveTimer) return;
-    this.dirty = true;
-    this.saveTimer = setTimeout(() => {
-      this.saveTimer = null;
-      if (!this.dirty) return;
-      this.flush();
-    }, delayMs);
-    this.saveTimer.unref?.();
-  }
-
-  /** 防抖落盘 index.json（写操作先改内存） */
-  private save(): void {
-    this.dirty = true;
-    if (this.saveTimer) return;
+    if (this.saveTimer || stickerExiting) return;
     this.saveTimer = setTimeout(() => {
       this.saveTimer = null;
       if (!this.dirty) return;
@@ -344,22 +338,25 @@ export class StickerStore {
         // ★★ 4.3：**写盘成功后**才清脏标记 —— 原来先清后写，写失败（磁盘满/被占/权限）
         //   会把脏标记永久吃掉，此后所有改动都不会再触发落盘（索引静默丢失）。
         this.dirty = false;
-        this.saveRetryCount = 0;   // ★ 4.3：成功后复位退避
+        this.saveRetryCount = 0;   // 成功后复位退避
       } catch (err) {
-        // 保持 dirty=true 并**退避重排**（原来只 warn，若之后没新图进来就永远不落盘）
         this.logger?.warn?.(`[sticker-store] index save failed: ${err instanceof Error ? err.message : String(err)}`);
-        // ★ 4.3（第三版修正）：**退避间隔要真的用上** ——
-        //   原来只是算了个 saveRetry 就调 save()，而 save() 固定 500ms ⇒ 每个失败的库
-        //   每秒约两次同步写 + 告警，注释承诺的退避完全没生效。
+        // ★ 4.3：失败**继续排**（这次是真正的退避：500 → 1s → 2s → 4s → 8s → 10s 封顶）
         if (!stickerExiting) {
           this.saveRetryCount += 1;
           const backoff = Math.min(10_000, 500 * Math.pow(2, Math.min(5, this.saveRetryCount)));
-          if (!this.saveTimer) this.scheduleSave(backoff);
+          this.scheduleSave(backoff);
         }
       }
-    }, 500);
+    }, delayMs);
     // 不要因为这个定时器把进程吊住
     this.saveTimer.unref?.();
+  }
+
+  /** 防抖落盘 index.json（写操作先改内存） */
+  private save(): void {
+    this.dirty = true;
+    this.scheduleSave(500);
   }
 
   /** 关闭时立即落盘（进程退出兜底） */
@@ -374,6 +371,7 @@ export class StickerStore {
       writeTextAtomic(this.indexPath(), JSON.stringify({ version: 1, items: [...this.items.values()] }, null, 2));
       // ★ 4.3：写成功后才清脏标记（同 save 定时器里的理由）
       this.dirty = false;
+      this.saveRetryCount = 0;   // ★ 4.3：flush 成功同样复位退避
     } catch { /* 保持 dirty，交给下次 save/flush */ }
   }
 

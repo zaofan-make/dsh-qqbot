@@ -13,9 +13,13 @@ export function modelCommand({ manager, config }) {
             //   而模型别名可能本身带空格（`Example  Model`），折叠后就精确匹配不上了。
             //   这里只剥 mention 标记，其余原样保留。
             const rawArgs = String(cmdCtx.command?.raw ?? '');
+            // ★ 4.4（第四版修正）：**连同两侧空白一起吃掉**，别留多余分隔空格 ——
+            //   `p/Example @bot Model` 原来会变成 `p/Example  Model`（两个空格），
+            //   而别名 `Example Model` 是单空格 ⇒ 整串匹配失败、回退分支把 Model 当 effort。
+            //   连续 mention 也一次吃掉；模型名内部的连续空格与 `p/model@v2` 都不受影响。
             const args = rawArgs
-                .replace(/<@!?[A-Za-z0-9_-]+>/g, ' ') // <@openid> / <@!openid>
-                .replace(/(^|\s)@\S+/g, '$1') // @昵称（只认**独立出现**的，保留 p/model@v2 里的 @）
+                .replace(/(?:[ \t]*<@!?[A-Za-z0-9_-]+>)+[ \t]*/g, ' ') // <@openid> / <@!openid>（含连续）
+                .replace(/(?:^|[ \t]+)(?:@\S+(?:[ \t]+|$))+/g, ' ') // 独立出现的 @昵称（保留 p/model@v2）
                 .trim();
             // ── 无参数：先发**模型选择卡片**（2026-10-30 主人要求：点按钮选，比甩一坨列表清楚）
             if (!args) {

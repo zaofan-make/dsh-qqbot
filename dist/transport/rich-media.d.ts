@@ -10,6 +10,16 @@ export declare function encodeMediaMarkerSource(source: string): string;
 /** 还原 `encodeMediaMarkerSource` 生成的 `qqbot-enc:` 编码路径；普通路径（含 `enc:photo.png`）原样返回 */
 export declare function decodeMediaMarkerSource(raw: string): string;
 /** 把带路径的尖括号媒体标记规范化成方括号形式；其余文本原样返回。 */
+/**
+ * ★★ 4.1（第四版修正）：整串是否**恰好是一个可解析的媒体标记**。
+ *
+ * 用途：`OutboundBuffer` 的流式媒体过滤状态机在"括号闭合"之后用它**二次校验** ——
+ * 只有真能解析成媒体的才收进 `mediaSegments`（走 `sendMedia`），
+ * 否则（比如 `<MEDIA:类型|路径>` 这种没有真实路径的格式说明）当普通文本流出去。
+ *
+ * 这样与静态路径（`sendRichOutbound` → `MEDIA_RE`）**100% 同口径**，不会有正则漂移。
+ */
+export declare function isExactMediaMarker(text: string): boolean;
 export declare function normalizeMediaMarkers(text: string): string;
 /** 是否含撤回指令 */
 export declare function containsRecall(text: string): boolean;

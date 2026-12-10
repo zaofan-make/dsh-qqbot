@@ -189,6 +189,10 @@ export declare class OutboundBuffer {
     private inMedia;
     /** `inMedia` 期间累积的内容 */
     private mediaBuf;
+    /** ★ 4.1（第四版修正）：媒体标记的闭合符（`]` 或 `>`） */
+    private mediaClose;
+    /** 方括号配对深度（`C:\pics\[旅行]\a.png` 不提前截断） */
+    private mediaDepth;
     /** 已收集的完整媒体段（流式成功后单独补发） */
     private readonly mediaSegments;
     /** 是否真的向 writer 喂过**非空**内容（纯媒体消息要跳过 finish，走静态路径） */
@@ -256,13 +260,18 @@ export declare class OutboundBuffer {
      */
     append(text: string): void;
     /**
-     * ★★ 4.1（第三版修正）：把增量喂给 writer，但**跳过媒体指令**。
+     * ★★ 4.1（第四版修正）：把增量喂给 writer，但**跳过媒体指令**。
      *
-     * 状态机两态：
-     *   · `normal`：正常喂。末尾若正好是 `[MEDIA:` 的**前缀**（`[`、`[M`…`[MEDIA`），
-     *     先暂存到 `pendingTail` 等下一个 delta 确认（普通文本 `[1]` 只延迟一个 delta，几乎无感）。
-     *   · `inMedia`：累积到 `]` 为止，整段存进 `mediaSegments`，**绝不喂 writer**。
-     *     防畸形：超过 2048 字仍未闭合 → 当普通文本喂出去（避免永久卡住整条流）。
+     * 支持两种写法（与 `rich-media.ts` 的静态解析器同口径）：
+     *   · `[MEDIA:kind|src]` —— 闭合符 `]`，路径里的方括号**按配对计数**（`C:\pics\[旅行]\a.png` 不提前截断）
+     *   · `<MEDIA:kind|src>` —— 闭合符 `>`（`normalizeMediaMarkers` 会把它转成方括号版）
+     *
+     * 三态处理：
+     *   · `normal`：正常喂；末尾若是前缀的**一部分**（`[`、`[M`…`[MEDIA`），暂存到 `pendingTail` 等下一个 delta；
+     *   · `inMedia`：收集到闭合为止；闭合后用 `isExactMediaMarker()` **二次校验** ——
+     *     真能解析成媒体的收进 `mediaSegments`，否则（无真实路径的格式说明）当普通文本流出去；
+     *   · 遇到换行 / 超过 2048 字仍未闭合 → 立刻中止，把 `mediaBuf` 当普通文本喂出去
+     *     （防止未闭合的说明文字吞掉下一行真正的媒体指令）。
      */
     private feedWriterFiltered;
     /** 获取当前累积文本 */
