@@ -266,7 +266,11 @@ export class GroupAdminClient {
         //   本方法的契约是 `@returns { ok:false, err }`，而所有调用方都只判 `if (!r.ok)`。
         //   原来加了 `AbortSignal.timeout` 但没包 try/catch ⇒ 超时会直接 reject，把调用方炸掉。
         const e = err as { name?: string; code?: string; message?: string };
-        const isTimeout = e?.name === 'TimeoutError' || e?.name === 'AbortError' || e?.code === 'ABORT_ERR';
+        // 名字/码之外再看 message —— 不同运行时（undici / node fetch / 代理）的 AbortError
+        // 命名不一致，只认 name 会漏判成 NETWORK_ERROR。
+        const isTimeout = e?.name === 'TimeoutError' || e?.name === 'AbortError'
+          || e?.code === 'ABORT_ERR' || e?.code === 'UND_ERR_CONNECT_TIMEOUT'
+          || /abort|timeout|timed out/i.test(String(e?.message ?? ''));
         const code = isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR';
         diag(`[group-admin] ${method} ${path} → ${code} ${e?.message ?? String(err)}`);
         // 超时不重试（写接口重试有副作用风险）；网络错误也不重试，交给调用方决定

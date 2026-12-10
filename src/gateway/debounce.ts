@@ -444,6 +444,11 @@ type InjectFn = (
 ) => boolean;
 const INJECTORS: InjectFn[] = [];
 
+/** ★ 4.2：测试用 —— 当前登记的注入器数量（验证 dispose 后归零） */
+export function __injectorCountForTest(): number {
+  return INJECTORS.length;
+}
+
 export function injectSynthetic(
   scope: 'group' | 'c2c',
   peerId: string,
