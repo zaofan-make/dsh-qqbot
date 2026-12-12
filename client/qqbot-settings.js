@@ -3684,6 +3684,26 @@ function ensureV2Css() {
       }
       document.addEventListener('keydown', onDockKeydown)
       document.addEventListener('mousedown', onDockMousedown)
+      // ★ 2026-12-13（ui-polish P0-5）：转屏 / 窗口变化后重新 clamp 球位置、重排展开的面板。
+      //   原来没有 resize 监听 ⇒ 手机横竖屏切换后球可能落在可视区外、面板超出屏幕。rAF 节流。
+      var _dockRzRaf = 0
+      var onDockResize = function () {
+        try { cancelAnimationFrame(_dockRzRaf) } catch (e) { /* ignore */ }
+        _dockRzRaf = requestAnimationFrame(function () {
+          _dockRzRaf = 0
+          try {
+            if (wrap && wrap.style.display !== 'none' && wrap.style.left) {
+              var maxX = Math.max(0, window.innerWidth - 60), maxY = Math.max(0, window.innerHeight - 60)
+              var cx = Math.max(0, Math.min(maxX, wrap.offsetLeft)), cy = Math.max(0, Math.min(maxY, wrap.offsetTop))
+              if (cx !== wrap.offsetLeft) wrap.style.left = cx + 'px'
+              if (cy !== wrap.offsetTop) wrap.style.top = cy + 'px'
+            }
+            if (open) layoutPanel()
+          } catch (e) { /* ignore */ }
+        })
+      }
+      window.addEventListener('resize', onDockResize)
+      window.addEventListener('orientationchange', onDockResize)
       function esc(v) { return String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;') }
       function api(path, q) {
         var url = 'api/qqbot-settings/' + path + (q ? '?' + q : '')
@@ -3723,6 +3743,7 @@ function ensureV2Css() {
           try { clearInterval(badgeTimer) } catch (e) {}
           try { document.removeEventListener('keydown', onDockKeydown) } catch (e) {}
           try { document.removeEventListener('mousedown', onDockMousedown) } catch (e) {}
+          try { window.removeEventListener('resize', onDockResize); window.removeEventListener('orientationchange', onDockResize) } catch (e) {}
         }
       } catch (e) {}
 
