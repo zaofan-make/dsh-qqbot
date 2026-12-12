@@ -353,9 +353,12 @@ describe('issue #135 · ctx.send({ runChain })', () => {
     // ★ 并发跑（不是串行）：串行只能证明"不是持久全局计数器"，
     //   并发才能真正验掉 AsyncLocalStorage 的隔离 —— 两条链的 budget 不能串台。
     await Promise.all([run(first), run(second)]);
-    // 两份配额互不干扰 ⇒ 两次条数一致（若用了模块级计数器，后来者会被上一轮吃得只剩 0）
-    expect(sentTexts(second).length).toBe(sentTexts(first).length);
-    expect(sentTexts(second).length).toBeGreaterThan(3);
+    // ★ 断言必须钉死「两条链**各自**都吃到完整上限」（Gemini 复审发现的假绿洞）：
+    //   写成 expect(second).toBe(first) 只在"同一个计数器"下才有效；
+    //   万一有人误改回进程级共享计数器（上限 20），两条链会一人抢一半、各发 10 条，
+    //   此时 10 === 10、10 > 3 全都会**假绿**通过 —— 恰恰把要防的 bug 放过去了。
+    expect(sentTexts(first).length).toBe(20);
+    expect(sentTexts(second).length).toBe(20);
   });
 
   it('ensureBucket 二次调用不传 kernel/cwd ⇒ 不抹掉已接好的配置', async () => {
