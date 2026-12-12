@@ -9,8 +9,11 @@
  */
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import {
+  beginAgentRegistryMount,
   canUseAgentRegistry,
   ensureAgentToolRegistry,
+  getAgentToolRegistry,
+  isLatestAgentRegistryMount,
   loadAgentToolRegistryCtor,
   peekAgentToolRegistryCtor,
   probeToolVisibility,
@@ -3827,6 +3830,63 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
     // ⚠️ 0.3 线的前提：**本次挂载必须拿得到 agent**。
     //    AgentToolRegistry.getAll(scope) 对「没 set 过的 Agent」返回空数组 ⇒
     //    拿不到 agent 还用它就等于把工具整个抹掉（比退化更糟），那种情况一律回落 mount-time。
+    /**
+     * 本实例的 manager —— **唯一来源**，三处共用（enabled 入参 / 反查 agent / 解析路由）。
+     * ⚠️ 必须在 lookupAgentByCtx **之前**初始化：
+     *   函数体内读取尚未初始化的 const 不会报编译错，运行时会抛 ReferenceError；
+     *   而 lookupAgentByCtx 内部 catch 会把它静默吞掉 ⇒ 反查恒 undefined ⇒ 0.3 分支死代码。
+     */
+    const mgrForMount = (findManagerByRoot(extRoot) ?? qqCh?.manager ?? bridgeCh?.manager) as unknown as {
+      sessions?: Map<string, { agentCtx?: unknown; agent?: { ctx?: unknown }; sessionKey?: string; sessionId?: string }>;
+      modelResolver?: { getEffectiveRoute?: (k: string, id?: string) => { provider?: string; model?: string } | undefined };
+    } | undefined;
+    /**
+     * 解析某个 agent 的运行时路由（provider + model）。
+     * `enabled(env)` 与 `run(args, env)` **共用**它，避免"看得见"和"跑起来"两处判据不一致。
+     * 顺序与老路径一致：requestContext → modelResolver.getEffectiveRoute。
+     * 回退扫描时补 `rec.agent === agentObj`：挂载 ctx 可能是回合子作用域（ctx !== rec.agentCtx）。
+     */
+    const resolveRouteForAgent = (agentObj: unknown): { provider: string; model: string } => {
+      let provider = '';
+      let model = '';
+      try {
+        const rc = (agentObj as { session?: { requestContext?: () => { provider?: string; model?: string } } } | undefined)
+          ?.session?.requestContext?.();
+        if (rc?.provider) provider = String(rc.provider);
+        if (rc?.model) model = String(rc.model);
+      } catch { /* 读不到运行时路由 → 回退持久映射 */ }
+      if (!provider) {
+        try {
+          for (const rec of mgrForMount?.sessions?.values() ?? []) {
+            const mine = rec?.agentCtx === ctx || rec?.agent?.ctx === ctx
+              || (agentObj !== undefined && rec?.agent === agentObj);
+            if (!mine) continue;
+            const route = mgrForMount?.modelResolver?.getEffectiveRoute?.(String(rec.sessionKey ?? ''), rec.sessionId);
+            if (route?.provider) provider = String(route.provider);
+            if (route?.model) model = String(route.model);
+            break;
+          }
+        } catch { /* ignore */ }
+      }
+      return { provider, model };
+    };
+    /**
+     * `enabled(env)` 入参的**唯一**构造点。
+     * mount-time 与 agent-registry 两条路共用，避免 provider 缺失 / manager 串台。
+     */
+    const buildEnabledEnv = (agentObj: unknown) => {
+      const { provider, model } = resolveRouteForAgent(agentObj);
+      return {
+        ctx,
+        agent: agentObj,
+        provider,
+        model,
+        manager: mgrForMount as never,
+        dataRoot: extRoot,
+        logger: ctx.logger,
+      };
+    };
+
     // ★ 2026-12-13（复审修正）：调用点里 `mountChannelTools(ctx, { dataRoot, cwd, config })`
     //   普遍**没带 agent**，只看 opts.agent 会让 0.3 分支永远回落 mount-time。
     //   ⚠️ 但我们**不去改调用点**：`opts.agent` 也参与 mount-time 的 enabled 判据，
@@ -3847,55 +3907,6 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
     const useAgentRegistry = canUseAgentRegistry(visProbe, mountAgent);
     /** 0.3 线：先注册进 AgentToolRegistry、循环结束后统一 set() 可见名 */
     const pendingConditional: Array<{ name: string; def: (typeof defs)[number] }> = [];
-    /**
-     * 本实例的 manager —— **唯一来源**，三处共用（enabled 入参 / 反查 agent / 解析路由）。
-     * ★ 2026-12-13（三轮审查）：原来 lookupAgentByCtx / resolveMountRoute 只写
-     *   `qqCh?.manager ?? bridgeCh?.manager`，而 mount-time 判据用的是
-     *   `findManagerByRoot(extRoot) ?? ...`。多机器人同进程时，ctx 上没有 qqCh 的那条路
-     *   会去扫**别的实例**的 sessions ⇒ 查不到自己的会话、拿不到自己的路由。
-     */
-    const mgrForMount = (findManagerByRoot(extRoot) ?? qqCh?.manager ?? bridgeCh?.manager) as unknown as {
-      sessions?: Map<string, { agentCtx?: unknown; agent?: { ctx?: unknown }; sessionKey?: string; sessionId?: string }>;
-      modelResolver?: { getEffectiveRoute?: (k: string, id?: string) => { provider?: string; model?: string } | undefined };
-    } | undefined;
-    /**
-     * `enabled(env)` 入参的**唯一**构造点。
-     * ★ 2026-12-13（三轮审查，CodeRabbit Major+Minor 合并修）：mount-time 与 agent-registry
-     *   两条路必须同源，否则 provider 缺失（误杀按服务商过滤的工具）+ manager 串台（多实例）。
-     *   provider 解析顺序与老路径一致：requestContext → modelResolver.getEffectiveRoute。
-     */
-    const buildEnabledEnv = (agentObj: unknown) => {
-      let provider = '';
-      let model = '';
-      try {
-        const rc = (agentObj as { session?: { requestContext?: () => { provider?: string; model?: string } } } | undefined)
-          ?.session?.requestContext?.();
-        if (rc?.provider) provider = String(rc.provider);
-        if (rc?.model) model = String(rc.model);
-      } catch { /* 读不到运行时路由 → 回退持久映射 */ }
-      if (!provider) {
-        try {
-          for (const rec of mgrForMount?.sessions?.values() ?? []) {
-            // 与老路径同一判据：按 ctx 找到本会话记录（不拿 agent 身份去猜）
-            if (!(rec?.agentCtx === ctx || rec?.agent?.ctx === ctx)) continue;
-            const route = mgrForMount?.modelResolver?.getEffectiveRoute?.(String(rec.sessionKey ?? ''), rec.sessionId);
-            if (route?.provider) provider = String(route.provider);
-            if (route?.model) model = String(route.model);
-            break;
-          }
-        } catch { /* ignore */ }
-      }
-      return {
-        ctx,
-        agent: agentObj,
-        provider,
-        model,
-        manager: mgrForMount as never,
-        dataRoot: extRoot,
-        logger: ctx.logger,
-      };
-    };
-
     // 有 when 时条件每步重算 ⇒ 不必为 enabled 放弃签名缓存（省掉每回合的"先拆后建"）
     const hasConditional = !whenSupported && defs.some((d) => typeof d.enabled === 'function');
     if (!hasConditional && curSig && prevSig === curSig && myDisposers.size > 0) {
@@ -4012,6 +4023,9 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
               dataRoot: extRoot,
               agent: sessAgent,
               provider: providerFromAgent(sessAgent),
+              // ★ 2026-12-13（兔子 Minor）：执行环境缺 model ⇒ 工具在 enabled 里按 env.model
+              //   选了分支、run 里却拿到 undefined。补上与 buildEnabledEnv 同源的解析结果。
+              model: resolveRouteForAgent(sessAgent).model,
               manager: sess?.ch.manager,
               sender: sess?.ch.sender,
               replyTarget: sess?.rec.replyTarget,
@@ -4214,11 +4228,25 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
     //   判据与 mount-time 老路**完全一致**（enabled 抛错 ⇒ **不可见**，fail-closed），
     //   只是换成注册表的 set()：0.3 的 AgentToolRegistry 要求先 set(agent, names)，
     //   没 set 过的 Agent 什么都看不见。
+    if (useAgentRegistry && pendingConditional.length === 0) {
+      // 条件工具全没了（删光/注册失败）：把该 Agent 的旧集合清空，避免旧状态残留。
+      const existing = getAgentToolRegistry(ctx);
+      if (existing) {
+        const gen = beginAgentRegistryMount(ctx, mountAgent);
+        if (isLatestAgentRegistryMount(ctx, mountAgent, gen)) {
+          try { existing.set(mountAgent, []); } catch { /* 清空失败只能放弃 */ }
+        }
+      }
+    }
     if (useAgentRegistry && pendingConditional.length > 0) {
       const includeReg = (r: unknown) =>
         (ctx.tools as unknown as { include: (x: unknown) => unknown }).include(r);
+      let reg: AgentToolRegistryLike | undefined;
+      let mountGen = 0;
       try {
-        const reg = ensureAgentToolRegistry(ctx, agentRegistryCtor!, includeReg);
+        reg = ensureAgentToolRegistry(ctx, agentRegistryCtor!, includeReg);
+        // ★ 兔子 Major：并发重挂时只认最新一代，避免旧挂载覆盖新结果
+        mountGen = beginAgentRegistryMount(ctx, mountAgent);
         const envForAgent = buildEnabledEnv(mountAgent);
         const names = await visibleToolNames(
           pendingConditional,
@@ -4231,14 +4259,24 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
             extDiag(`enabled 抛错(按不可见处理): ${item.name} → ${err instanceof Error ? err.message : String(err)}`);
           },
         );
-        reg.set(mountAgent, names);
-        extDiag(`AgentToolRegistry: set ${names.length}/${pendingConditional.length} 可见 (provider=${envForAgent.provider || '-'})`);
+        if (!isLatestAgentRegistryMount(ctx, mountAgent, mountGen)) {
+          extDiag(`AgentToolRegistry: 已有更新的挂载接管，本次跳过 set(${names.length} 个)`);
+        } else {
+          reg.set(mountAgent, names);
+          extDiag(`AgentToolRegistry: set ${names.length}/${pendingConditional.length} 可见 (provider=${envForAgent.provider || '-'})`);
+        }
       } catch (err) {
         // ★ 2026-12-13（三轮审查）：**不要**在这里「放行全部」。
         //   visibleToolNames 与 buildEnabledEnv 内部已吞掉各自异常，能抛到这里的基本只有
         //   ensureAgentToolRegistry / reg.set 本身；再拿全集重试既大概率同样失败，
         //   一旦成功还会把本该隐藏的高危/收费工具全部放出去 —— 与刚统一的 fail-closed 相反。
         extDiag(`AgentToolRegistry.set 失败(保持不可见): ${err instanceof Error ? err.message : String(err)}`);
+        // ★ 兔子 Major：只记日志还不够 —— 0.3 的 AgentToolRegistry 在 set 抛错时会**保留旧映射**，
+        //   旧集合里本该隐藏的工具会继续可见。仍是最新一代时显式清空（空数组不触发
+        //   "unregistered tool" 校验），严格 fail-closed。晚到的旧挂载不清，避免误清新状态。
+        if (reg && isLatestAgentRegistryMount(ctx, mountAgent, mountGen)) {
+          try { reg.set(mountAgent, []); } catch { /* 清空失败只能放弃 */ }
+        }
       }
     }
   // ★ 2026-10-24（主人实测驱动）：回收「本轮没扫到」的旧工具。

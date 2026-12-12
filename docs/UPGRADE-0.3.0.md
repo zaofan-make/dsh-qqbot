@@ -67,7 +67,7 @@ const whenSupported = typeof ctx.tools.resolve === 'function';
 所以：**拿不到 agent 就不启用 `agent-registry`**，否则回落 `mount-time`。
 agent 来源：`opts.agent` 优先，没有则 `lookupAgentByCtx()` 按 `rec.agentCtx === ctx || rec.agent.ctx === ctx` 反查
 （不改 `mountChannelTools` 调用点，避免影响 0.2.2 的 `enabled` 判据）。
-`set()` 失败时还有一层「放行全部」兜底（宁可多给，不可全丢）。
+`set()` 失败或条件工具被删光时，按代次校验后清空该 Agent 的旧集合（`set(agent, [])`），保持 fail-closed。
 
 ### ⚠️ 导出子路径（二次审查修正）
 
@@ -131,9 +131,18 @@ agent 来源：`opts.agent` 优先，没有则 `lookupAgentByCtx()` 按 `rec.age
 | 1 | 无条件 `await loadAgentToolRegistryCtor()` 会让出微任务，破坏 0.2.2 同步挂载时序 | 新增同步 `peekAgentToolRegistryCtor()`；只有「无 resolve 且有 include」才 `await` 探测 |
 | 2 | `lookupAgentByCtx` / 路由解析用 `qqCh?.manager`，与 mount-time 的 `findManagerByRoot(extRoot)` 不一致（多实例会扫到别的 Bot） | 统一 `mgrForMount = findManagerByRoot(extRoot) ?? qqCh?.manager ?? bridgeCh?.manager`，三处共用 |
 | 3 | 两条路径各写一份 `enabled(env)` 入参，provider/model/manager 会漂移 | 抽 `buildEnabledEnv(agentObj)`，mount-time 与 agent-registry 共用 |
-| 4 | `reg.set()` 失败时「放行全部」与 fail-closed 矛盾 | 只记 `extDiag`，保持不可见 |
+| 4 | `reg.set()` 失败时「放行全部」与 fail-closed 矛盾 | 改为按代次清空旧集合（四轮已进一步收紧，见下） |
 | 5 | dispose 回调可能误删重建后的新 registry | 回调内加 `registryStore().get(key) === bundle` 身份校验 |
 | 6 | `loadAgentToolRegistryCtor` 无法测真实导出路径 | 加可注入 `importer` 参数（不污染缓存）+ 无参真加载冒烟测试 |
+
+### 四轮审查再落地（2026-12-13，提交 dc99c4c 之后）
+
+| # | 问题 | 处理 |
+| --- | --- | --- |
+| 1 | **阻断**：`mgrForMount` 声明晚于 `lookupAgentByCtx` 调用 ⇒ TDZ 被 catch 吞掉、反查恒 undefined、0.3 分支死代码 | 把 `mgrForMount` / `resolveRouteForAgent` / `buildEnabledEnv` 全部前移到 `lookupAgentByCtx` 之前 |
+| 2 | `run()` 执行环境缺 `model`，与 `enabled(env)` 不同源 | 抽 `resolveRouteForAgent()`，两条路共用；`run` 的 env 补 `model` |
+| 3 | `reg.set()` 失败时保留旧映射 ⇒ 本该隐藏的工具继续可见（违反 fail-closed） | 加挂载代次：旧挂载不许覆盖新结果；仍是最新时 `set(agent, [])` 强制清空 |
+| 4 | 条件工具全没了时旧集合残留 | `pendingConditional.length === 0` 且有 registry 时同样按代次清空 |
 
 ### 实跑 0.3 时优先冒烟这 4 条（本机 Node 不满足，暂未执行）
 
@@ -145,9 +154,9 @@ agent 来源：`opts.agent` 优先，没有则 `lookupAgentByCtx()` 按 `rec.age
 ## 6. 验证
 
 - `npx tsc --noEmit` ✓
-- `src/features/tool-visibility.test.ts` **18 passed**
+- `src/features/tool-visibility.test.ts` **21 passed**
   （三档探测 + 启用条件 + 可见名 + fail-closed/onError + `/pipeline` 探测顺序 + 作用域缓存与释放）
-- 全量 `npx vitest run`：**941 passed / 3 failed**，失败的 3 个是既有环境项
+- 全量 `npx vitest run`：**940 passed / 3 failed**（四轮修订后实测）
   （缺 `~/.dsh/models/bge-small-zh` 的 classify-accuracy / four-source，以及 idle-evictor 时序）
 - 在 0.2.2-rc.3 运行时实测 `ToolsService.prototype`：`register` ✓ `resolve` ✓ `restrict` ✓
   `include` ✗ `AgentToolRegistry` ✗ ⇒ 探测判为 `'when'`，**旧版行为与升级前完全一致**

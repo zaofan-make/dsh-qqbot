@@ -125,6 +125,12 @@ interface RegistryBundle {
   reg: AgentToolRegistryLike;
   /** include 的 disposer（ctx 卸载时随之释放） */
   dispose: () => void;
+  /**
+   * 每个 Agent 的挂载代次：同一次挂载内多次 set() 只认最新的那次。
+   * ★ 2026-12-13（兔子 Major）：同一会话可并发重挂；旧挂载晚到的 set() 会把新挂载的
+   *   结果覆盖回旧集合，失败时又会残留旧集合。用代次判断"我是不是最新的"。
+   */
+  agentGen: WeakMap<object, number>;
 }
 
 /**
@@ -220,6 +226,7 @@ export function ensureAgentToolRegistry(
   const bundle: RegistryBundle = {
     reg,
     dispose: typeof dispose === 'function' ? (dispose as () => void) : () => {},
+    agentGen: new WeakMap(),
   };
   store.set(key, bundle);
   // ★ 2026-12-13（复审修正）：只在这里挂一次 dispose —— 否则每次热重载都重复挂监听器。
@@ -243,4 +250,29 @@ export function dropAgentToolRegistry(ctx: unknown): void {
   if (!hit) return;
   try { hit.dispose(); } catch { /* 释放失败不影响主流程 */ }
   store.delete(key);
+}
+
+
+/** 取已有的 AgentToolRegistry（不创建）；没有则 undefined */
+export function getAgentToolRegistry(ctx: unknown): AgentToolRegistryLike | undefined {
+  return registryStore().get(ctx as object)?.reg;
+}
+
+/**
+ * 标记「这次挂载是最新的」，返回代次。
+ * 没有 registry / 没有 agent 时返回 0（`isLatestAgentRegistryMount` 对 0 恒 true）。
+ */
+export function beginAgentRegistryMount(ctx: unknown, agent: unknown): number {
+  const bundle = registryStore().get(ctx as object);
+  if (!bundle || !agent || typeof agent !== 'object') return 0;
+  const next = (bundle.agentGen.get(agent as object) ?? 0) + 1;
+  bundle.agentGen.set(agent as object, next);
+  return next;
+}
+
+/** 该代次是否仍是最新（0 视为不自带代次，恒 true） */
+export function isLatestAgentRegistryMount(ctx: unknown, agent: unknown, gen: number): boolean {
+  if (!gen || !agent || typeof agent !== 'object') return true;
+  const bundle = registryStore().get(ctx as object);
+  return bundle?.agentGen.get(agent as object) === gen;
 }

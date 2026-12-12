@@ -9,8 +9,11 @@
  */
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
+  beginAgentRegistryMount,
   canUseAgentRegistry,
   dropAgentToolRegistry,
+  getAgentToolRegistry,
+  isLatestAgentRegistryMount,
   ensureAgentToolRegistry,
   loadAgentToolRegistryCtor,
   peekAgentToolRegistryCtor,
@@ -181,5 +184,38 @@ describe('AgentToolRegistry 作用域缓存与释放', () => {
     // 身份校验生效：新 registry 还在（再取仍是同一个）
     expect(ensureAgentToolRegistry(ctx, FakeRegistry, include)).toBe(second);
     dropAgentToolRegistry(ctx);
+  });
+});
+
+
+describe('并发挂载代次（兔子 Major：失败要清零、旧挂载不许覆盖）', () => {
+  class FakeRegistry implements AgentToolRegistryLike {
+    register(): () => void { return () => {}; }
+    set(): void {}
+  }
+
+  it('后一次挂载让前一次的代次失效', () => {
+    const ctx = {};
+    const agent = { id: 'a' };
+    ensureAgentToolRegistry(ctx, FakeRegistry, () => () => {});
+    const g1 = beginAgentRegistryMount(ctx, agent);
+    const g2 = beginAgentRegistryMount(ctx, agent);
+    expect(isLatestAgentRegistryMount(ctx, agent, g1)).toBe(false);
+    expect(isLatestAgentRegistryMount(ctx, agent, g2)).toBe(true);
+    dropAgentToolRegistry(ctx);
+  });
+
+  it('没有 registry / 没有 agent 时代次 0 恒为最新（不误判）', () => {
+    const ctx = {};
+    expect(beginAgentRegistryMount(ctx, {})).toBe(0);
+    expect(isLatestAgentRegistryMount(ctx, {}, 0)).toBe(true);
+  });
+
+  it('drop 之后 getAgentToolRegistry 为 undefined', () => {
+    const ctx = {};
+    ensureAgentToolRegistry(ctx, FakeRegistry, () => () => {});
+    expect(getAgentToolRegistry(ctx)).toBeDefined();
+    dropAgentToolRegistry(ctx);
+    expect(getAgentToolRegistry(ctx)).toBeUndefined();
   });
 });
