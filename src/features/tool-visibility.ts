@@ -75,7 +75,9 @@ export function probeToolVisibility(tools: unknown, hasAgentRegistryCtor: boolea
  * @param agent - 本次挂载对应的 Agent（`apply(ctx, { agent })` 传进来的那个）
  */
 export function canUseAgentRegistry(probe: ToolVisibilityProbe, agent: unknown): boolean {
-  return probe.mode === 'agent-registry' && agent !== undefined && agent !== null;
+  // ★ 2026-12-13（Gemini 边界）：AgentToolRegistry 内部用 WeakMap 存 agent，
+  //   必须是对象；与 beginAgentRegistryMount 的判据对齐。
+  return probe.mode === 'agent-registry' && typeof agent === 'object' && agent !== null;
 }
 
 /**
@@ -146,13 +148,18 @@ export function visibleToolNamesSyncFirst<T extends { name: string }>(
   for (let i = 0; i < defs.length; i += 1) {
     const def = defs[i]!;
     let result: boolean | PromiseLike<boolean>;
+    let thenable: boolean;
     try {
       result = visibility(def);
+      // ★ 2026-12-13（兔子 Minor）：isThenable 会读 then 属性 —— 若 getter 抛错，
+      //   放在 try 外会让异常逃出本函数，调用方会把**整批**条件工具清空。
+      //   移进来后只让该项 fail-closed。
+      thenable = isThenable(result);
     } catch (err) {
       report(def, err); // fail-closed
       continue;
     }
-    if (isThenable(result)) {
+    if (thenable) {
       // 从当前项起转异步
       return (async (): Promise<string[]> => {
         try {

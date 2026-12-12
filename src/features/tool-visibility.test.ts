@@ -263,3 +263,30 @@ describe('同步优先的可见名计算（0.3 第 1 步不抖工具表）', () 
     expect(await (r as Promise<string[]>)).toEqual(['b']);
   });
 });
+
+
+describe('终轮边界（兔子 + Gemini 五轮）', () => {
+  it('返回对象读取 then getter 抛错 ⇒ 仅该项 fail-closed，不影响其余工具', () => {
+    const errs: string[] = [];
+    const evil = Object.defineProperty({}, 'then', {
+      get() { throw new Error('bad then'); },
+    });
+    const defs = [{ name: 'a' }, { name: 'b' }];
+    const r = visibleToolNamesSyncFirst(
+      defs,
+      (d) => (d.name === 'a' ? (evil as never) : true),
+      (d, e) => errs.push(`${d.name}:${e instanceof Error ? e.message : String(e)}`),
+    );
+    expect(r).toEqual(['b']);
+    expect(errs).toEqual(['a:bad then']);
+  });
+
+  it('canUseAgentRegistry 只接受对象（WeakMap 要求）', () => {
+    const p = probeToolVisibility({ register() {}, include() {} }, true);
+    expect(canUseAgentRegistry(p, { id: 'a' })).toBe(true);
+    expect(canUseAgentRegistry(p, 'not-an-object')).toBe(false);
+    expect(canUseAgentRegistry(p, 42)).toBe(false);
+    expect(canUseAgentRegistry(p, null)).toBe(false);
+    expect(canUseAgentRegistry(p, undefined)).toBe(false);
+  });
+});

@@ -3855,16 +3855,18 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
         if (rc?.provider) provider = String(rc.provider);
         if (rc?.model) model = String(rc.model);
       } catch { /* 读不到运行时路由 → 回退持久映射 */ }
-      if (!provider) {
+      // ★ 2026-12-13（Gemini 边界）：按**字段**分别兜底 —— 只回退了 provider 时
+      //   model 也要补；只回退了 model 时不能把运行时拿到的 model 覆盖掉。
+      //   匹配顺序：先按 agent 对象精确匹配（多会话共享作用域时最准），再回落按 ctx。
+      if (!provider || !model) {
         try {
-          for (const rec of mgrForMount?.sessions?.values() ?? []) {
-            const mine = rec?.agentCtx === ctx || rec?.agent?.ctx === ctx
-              || (agentObj !== undefined && rec?.agent === agentObj);
-            if (!mine) continue;
+          const sessions = [...(mgrForMount?.sessions?.values() ?? [])];
+          const byAgent = agentObj != null ? sessions.find((rec) => rec?.agent === agentObj) : undefined;
+          const rec = byAgent ?? sessions.find((r) => r?.agentCtx === ctx || r?.agent?.ctx === ctx);
+          if (rec) {
             const route = mgrForMount?.modelResolver?.getEffectiveRoute?.(String(rec.sessionKey ?? ''), rec.sessionId);
-            if (route?.provider) provider = String(route.provider);
-            if (route?.model) model = String(route.model);
-            break;
+            if (!provider && route?.provider) provider = String(route.provider);
+            if (!model && route?.model) model = String(route.model);
           }
         } catch { /* ignore */ }
       }

@@ -146,6 +146,14 @@ agent 来源：`opts.agent` 优先，没有则 `lookupAgentByCtx()` 按 `rec.age
 | 5 | 0.3 第 1 步工具表抖动：`visibleToolNames` 是 async，即使 `enabled` 全同步也让出微任务，`reg.set()` 落到 assemble 快照之后 | 新增 `visibleToolNamesSyncFirst()`：全同步 ⇒ 返回数组（零 await），遇到 thenable 才转异步 |
 | 6 | 首次挂载要 await 两次动态 import，同样可能错过快照 | 0.3 形状下启动预热 `loadAgentToolRegistryCtor()`（0.2.2 不触发、零 import） |
 
+### 五轮收尾（2026-12-13，提交 5315a72 之后）
+
+| # | 问题 | 处理 |
+| --- | --- | --- |
+| 1 | `isThenable(result)` 落在逐项 try 外：`then` getter 抛错会让异常逃出，调用方把**整批**条件工具清空 | 移进逐项 try，失败只让该项 fail-closed |
+| 2 | `resolveRouteForAgent` 单字段缺失时回退不完整（只回退了 provider、或把运行时 model 覆盖掉） | 改为按字段分别兜底；匹配顺序改成先按 agent 对象精确匹配，再回落按 ctx |
+| 3 | `canUseAgentRegistry` 只判 `!== undefined && !== null`，但 WeakMap 要求对象 | 收紧为 `typeof agent === 'object' && agent !== null` |
+
 ### 实跑 0.3 时优先冒烟这 4 条（本机 Node 不满足，暂未执行）
 
 1. 新建/恢复会话 + `agent/pre-step` 裁剪摘要
@@ -156,9 +164,9 @@ agent 来源：`opts.agent` 优先，没有则 `lookupAgentByCtx()` 按 `rec.age
 ## 6. 验证
 
 - `npx tsc --noEmit` ✓
-- `src/features/tool-visibility.test.ts` **25 passed**
+- `src/features/tool-visibility.test.ts` **27 passed**
   （三档探测 + 启用条件 + 可见名 + fail-closed/onError + `/pipeline` 探测顺序 + 作用域缓存与释放）
-- 全量 `npx vitest run`：**944 passed / 3 failed**（四轮 + 同步快路径后实测）
+- 全量 `npx vitest run`：**946 passed / 3 failed**（五轮收官实测）
   （缺 `~/.dsh/models/bge-small-zh` 的 classify-accuracy / four-source，以及 idle-evictor 时序）
 - 在 0.2.2-rc.3 运行时实测 `ToolsService.prototype`：`register` ✓ `resolve` ✓ `restrict` ✓
   `include` ✗ `AgentToolRegistry` ✗ ⇒ 探测判为 `'when'`，**旧版行为与升级前完全一致**
