@@ -7,8 +7,18 @@
  *   ③ 更老的宿主（只有 register）判成 'mount-time' —— 既有兜底不能被改坏；
  *   ④ 拿不到 agent 时**不许**用 AgentToolRegistry（否则该 Agent 一个工具都看不见）。
  */
-import { describe, expect, it } from 'vitest';
-import { canUseAgentRegistry, probeToolVisibility, visibleToolNames } from './tool-visibility.js';
+import { beforeEach, describe, expect, it } from 'vitest';
+import {
+  canUseAgentRegistry,
+  dropAgentToolRegistry,
+  ensureAgentToolRegistry,
+  loadAgentToolRegistryCtor,
+  peekAgentToolRegistryCtor,
+  probeToolVisibility,
+  resetAgentToolRegistryCtorCacheForTest,
+  visibleToolNames,
+  type AgentToolRegistryLike,
+} from './tool-visibility.js';
 
 describe('宿主工具可见性能力探测', () => {
   it('0.2.2 线：有 resolve ⇒ when（步骤级）', () => {
@@ -65,16 +75,111 @@ describe('可见工具名计算', () => {
     expect(names).toEqual(['a', 'c']);
   });
 
-  it('enabled 抛错 ⇒ 按可见处理（宁可见不可炸）', async () => {
-    const defs = [{ name: 'a', enabled: () => { throw new Error('boom'); } }];
-    const names = await visibleToolNames(defs, (d) => {
-      if (typeof d.enabled === 'function') (d.enabled as () => boolean)();
-      return true;
-    });
-    expect(names).toEqual(['a']);
+  it('enabled 抛错 ⇒ 按不可见处理（fail-closed，与扩展契约一致）并触发 onError', async () => {
+    const errs: string[] = [];
+    const defs = [
+      { name: 'a', enabled: () => { throw new Error('boom'); } },
+      { name: 'b', enabled: () => true },
+    ];
+    const names = await visibleToolNames(
+      defs,
+      (d) => (typeof d.enabled === 'function' ? (d.enabled as () => boolean)() : true),
+      (d, err) => errs.push(`${d.name}:${err instanceof Error ? err.message : String(err)}`),
+    );
+    expect(names).toEqual(['b']);
+    expect(errs).toEqual(['a:boom']);
+  });
+
+  it('onError 自身抛错不影响结果', async () => {
+    const defs = [{ name: 'a', enabled: () => { throw new Error('x'); } }];
+    const names = await visibleToolNames(
+      defs,
+      (d) => (d.enabled as () => boolean)(),
+      () => { throw new Error('logger down'); },
+    );
+    expect(names).toEqual([]);
   });
 
   it('没有任何 def ⇒ 空数组', async () => {
     expect(await visibleToolNames([], () => true)).toEqual([]);
+  });
+});
+
+
+describe('构造器探测（三轮审查：必须走 /pipeline）', () => {
+  beforeEach(() => { resetAgentToolRegistryCtorCacheForTest(); });
+
+  class FakeRegistry implements AgentToolRegistryLike {
+    register(): () => void { return () => {}; }
+    set(): void {}
+  }
+
+  it('优先请求 @deepseek-ai/dsh-tools/pipeline，命中即返回', async () => {
+    const calls: string[] = [];
+    const ctor = await loadAgentToolRegistryCtor(async (spec) => {
+      calls.push(spec);
+      if (spec === '@deepseek-ai/dsh-tools/pipeline') return { AgentToolRegistry: FakeRegistry };
+      throw new Error('should not reach');
+    });
+    expect(ctor).toBe(FakeRegistry);
+    expect(calls).toEqual(['@deepseek-ai/dsh-tools/pipeline']);
+  });
+
+  it('/pipeline 没有导出时回退主入口', async () => {
+    const calls: string[] = [];
+    const ctor = await loadAgentToolRegistryCtor(async (spec) => {
+      calls.push(spec);
+      if (spec === '@deepseek-ai/dsh-tools/pipeline') return {};
+      return { AgentToolRegistry: FakeRegistry };
+    });
+    expect(ctor).toBe(FakeRegistry);
+    expect(calls).toEqual(['@deepseek-ai/dsh-tools/pipeline', '@deepseek-ai/dsh-tools']);
+  });
+
+  it('两个入口都没有 ⇒ undefined', async () => {
+    const ctor = await loadAgentToolRegistryCtor(async () => ({}));
+    expect(ctor).toBeUndefined();
+  });
+
+  it('注入 importer 不污染缓存（peek 仍为 undefined）', async () => {
+    await loadAgentToolRegistryCtor(async () => ({ AgentToolRegistry: FakeRegistry }));
+    expect(peekAgentToolRegistryCtor()).toBeUndefined();
+  });
+
+  it('无参真实加载不抛错（0.2.2 上应为 undefined）', async () => {
+    const ctor = await loadAgentToolRegistryCtor();
+    expect(ctor === undefined || typeof ctor === 'function').toBe(true);
+  });
+});
+
+describe('AgentToolRegistry 作用域缓存与释放', () => {
+  class FakeRegistry implements AgentToolRegistryLike {
+    register(): () => void { return () => {}; }
+    set(): void {}
+  }
+
+  it('同一个 ctx 只建一次、只 include 一次', () => {
+    const ctx = {};
+    let includes = 0;
+    const include = () => { includes += 1; return () => {}; };
+    const a = ensureAgentToolRegistry(ctx, FakeRegistry, include);
+    const b = ensureAgentToolRegistry(ctx, FakeRegistry, include);
+    expect(a).toBe(b);
+    expect(includes).toBe(1);
+    dropAgentToolRegistry(ctx);
+  });
+
+  it('ctx 销毁时只清自己那份：旧 dispose 回调不误删重建的新 registry', () => {
+    const handlers: Array<() => void> = [];
+    const ctx = { on: (_ev: string, fn: () => void) => { handlers.push(fn); } };
+    const include = () => () => {};
+    const first = ensureAgentToolRegistry(ctx, FakeRegistry, include);
+    dropAgentToolRegistry(ctx); // 外部先手动释放
+    const second = ensureAgentToolRegistry(ctx, FakeRegistry, include); // 重建
+    expect(second).not.toBe(first);
+    handlers[0]?.(); // 旧作用域的 dispose 回调迟到触发
+    // 身份校验生效：新 registry 还在（再取仍是同一个）
+    expect(ensureAgentToolRegistry(ctx, FakeRegistry, include)).toBe(second);
+    dropAgentToolRegistry(ctx);
   });
 });

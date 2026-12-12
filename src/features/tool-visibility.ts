@@ -81,8 +81,7 @@ export function canUseAgentRegistry(probe: ToolVisibilityProbe, agent: unknown):
 /**
  * 按 `enabled` 钩子算出「这个 Agent 应该看到哪些工具名」。
  *
- * 与旧路径（挂载时求值）保持同一套判据：`enabled` 抛错一律按**可见**处理
- * （宁可见不可炸；与 channel-tools 里 `when` 的 catch 同一条纪律）。
+ * 与契约和 mount-time 旧路径保持同一套判据：`enabled` 抛错按**不可见**处理（fail-closed）。
  *
  * @param defs - 工具定义（name + 可选 enabled）
  * @param visibility - 求值函数：给定 def 返回是否可见
@@ -91,14 +90,21 @@ export function canUseAgentRegistry(probe: ToolVisibilityProbe, agent: unknown):
 export async function visibleToolNames<T extends { name: string }>(
   defs: ReadonlyArray<T>,
   visibility: (def: T) => Promise<boolean> | boolean,
+  onError?: (def: T, err: unknown) => void,
 ): Promise<string[]> {
   const names: string[] = [];
   for (const def of defs) {
-    let visible = true;
+    let visible = false;
     try {
       visible = (await visibility(def)) !== false;
-    } catch {
-      visible = true; // 判据出错 ⇒ 放行（与 when 的 catch 一致）
+    } catch (err) {
+      // ★ 2026-12-13（复审修正）：**fail-closed** —— 与 docs/extension-contract.md
+      //   「返回 false / 抛错的语义（fail-closed）」以及 mount-time 老路径
+      //   （`catch { vis = false }`）同一口径。
+      //   原来这里写成 fail-open，和契约相反：按 provider 计费 / 高危的工具
+      //   一旦判据抛错就会被暴露出来。
+      visible = false;
+      try { onError?.(def, err); } catch { /* 诊断失败也不能影响结果 */ }
     }
     if (visible) names.push(def.name);
   }
@@ -144,15 +150,53 @@ function registryStore(): WeakMap<object, RegistryBundle> {
  * 动态取 `AgentToolRegistry` 构造器；0.2.2 线没有这个导出 ⇒ 返回 undefined。
  * 任何异常都吞掉：探测失败只该降级，不该让插件起不来。
  */
-export async function loadAgentToolRegistryCtor(): Promise<(new () => AgentToolRegistryLike) | undefined> {
-  try {
-    const mod = (await import('@deepseek-ai/dsh-tools')) as { AgentToolRegistry?: unknown };
-    return typeof mod.AgentToolRegistry === 'function'
-      ? (mod.AgentToolRegistry as new () => AgentToolRegistryLike)
-      : undefined;
-  } catch {
-    return undefined;
+/** 进程级缓存：undefined = 还没探测过，null = 探测过且没有 */
+let cachedAgentRegistryCtor: (new () => AgentToolRegistryLike) | null | undefined;
+
+/** 可注入的模块加载器（单测用来验证「先请求 /pipeline」而不污染缓存） */
+export type CtorModuleImporter = (spec: string) => Promise<unknown>;
+
+/**
+ * **同步**读缓存：`undefined` = 还没探测过，`null` = 探测过且没有，构造器 = 已命中。
+ *
+ * ★ 2026-12-13（三轮审查）：0.2.2 上不需要探测，但 `await loadAgentToolRegistryCtor()`
+ *   哪怕命中缓存也会让出一个微任务 —— 而 `agent/inbox/claimed` 是 `void mountChannelTools(...)`
+ *   同步派发，紧跟宿主就拍工具表快照。多这一个 await 会让扩展工具落到快照之后，
+ *   破坏「0.2.2 行为一字不变」。所以先用同步 peek 判断，0.2.2 上零 await、零 import。
+ */
+export function peekAgentToolRegistryCtor(): (new () => AgentToolRegistryLike) | null | undefined {
+  return cachedAgentRegistryCtor;
+}
+
+export async function loadAgentToolRegistryCtor(
+  importer?: CtorModuleImporter,
+): Promise<(new () => AgentToolRegistryLike) | undefined> {
+  const useCache = importer === undefined;
+  if (useCache && cachedAgentRegistryCtor !== undefined) return cachedAgentRegistryCtor ?? undefined;
+  const load: CtorModuleImporter = importer ?? ((spec: string) => import(spec));
+  // ★ 2026-12-13（复审修正）：0.3 把它放在 **子路径 `/pipeline`** 导出。
+  //   实测 0.3.0-alpha.1 的 `package.json exports` 有 "./pipeline"，
+  //   而主入口 `lib/index.js` 里**没有** AgentToolRegistry 的运行时导出（只有 `export type`）
+  //   ⇒ 只探测主入口会恒 undefined，整条 0.3 分支变成死代码。
+  for (const spec of ['@deepseek-ai/dsh-tools/pipeline', '@deepseek-ai/dsh-tools']) {
+    try {
+      const mod = (await load(spec)) as { AgentToolRegistry?: unknown };
+      if (typeof mod?.AgentToolRegistry === 'function') {
+        const ctor = mod.AgentToolRegistry as new () => AgentToolRegistryLike;
+        if (useCache) cachedAgentRegistryCtor = ctor;
+        return ctor;
+      }
+    } catch {
+      /* 该入口不存在，试下一个 */
+    }
   }
+  if (useCache) cachedAgentRegistryCtor = null;
+  return undefined;
+}
+
+/** 单测用：清掉构造器缓存（避免测试之间互相污染） */
+export function resetAgentToolRegistryCtorCacheForTest(): void {
+  cachedAgentRegistryCtor = undefined;
 }
 
 /**
@@ -178,6 +222,16 @@ export function ensureAgentToolRegistry(
     dispose: typeof dispose === 'function' ? (dispose as () => void) : () => {},
   };
   store.set(key, bundle);
+  // ★ 2026-12-13（复审修正）：只在这里挂一次 dispose —— 否则每次热重载都重复挂监听器。
+  //   作用域被销毁时必须把 include 的那份注册表摘掉，不然会残留在原 ctx 上。
+  try {
+    (ctx as { on?: (ev: string, fn: () => void) => unknown }).on?.('dispose', () => {
+      // 身份校验：若期间已被外部 drop 并重建了新 registry，旧回调不能把新的删掉
+      if (registryStore().get(key) === bundle) {
+        try { dropAgentToolRegistry(ctx); } catch { /* ignore */ }
+      }
+    });
+  } catch { /* 宿主不支持 on('dispose') 时只能依赖 include 自身的生命周期 */ }
   return reg;
 }
 

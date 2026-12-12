@@ -1,6 +1,7 @@
 # DSH 0.3.0-alpha.1 升级适配说明
 
 > 2026-12-13。目标：**提前适配 `dsh` 0.3.0-alpha.1 的破坏性变更，同时保持对 0.2.2-rc.3 完全兼容。**
+> 覆盖：已核对到 `0.3.0-rc.1`（仓库 `bb6cdc3`，其 `docs/upgrade-guide` **没有**新增目录）。
 > 本文记录「读了哪些升级文档 → 哪些真的影响本插件 → 代码怎么改的 → 怎么验证」。
 
 ## 1. 逐篇读过的升级文档
@@ -63,8 +64,37 @@ const whenSupported = typeof ctx.tools.resolve === 'function';
 
 `AgentToolRegistry.getAll(scope)` 在 scope 有值、但**该 Agent 没被 `set()` 过**时返回 `[]`
 （读 0.3.0-alpha.1 源码确认）—— 换句话说，拿不到 agent 还用它，等于把这个 Agent 的工具**全部抹掉**。
-所以：**只有本次挂载拿得到 `opts.agent` 时才启用 `agent-registry`**，否则回落 `mount-time`。
+所以：**拿不到 agent 就不启用 `agent-registry`**，否则回落 `mount-time`。
+agent 来源：`opts.agent` 优先，没有则 `lookupAgentByCtx()` 按 `rec.agentCtx === ctx || rec.agent.ctx === ctx` 反查
+（不改 `mountChannelTools` 调用点，避免影响 0.2.2 的 `enabled` 判据）。
 `set()` 失败时还有一层「放行全部」兜底（宁可多给，不可全丢）。
+
+### ⚠️ 导出子路径（二次审查修正）
+
+`AgentToolRegistry` 在 0.3 **不从主入口导出**：`package.json` 有 `"./pipeline"`，
+主入口 `lib/index.js` 里没有运行时导出（`index.d.ts` 只有 `export type`）。
+所以探测顺序必须是：
+
+```
+@deepseek-ai/dsh-tools/pipeline   ← 0.3 真正的位置
+@deepseek-ai/dsh-tools            ← 兜底（若将来主入口 re-export）
+```
+
+只探主入口会恒得 `undefined`，整条 0.3 分支变成死代码。探测结果做进程级缓存。
+
+### 二次审查（2026-12-13）落地的 4 处修正
+
+| # | 问题 | 处理 |
+| --- | --- | --- |
+| 1 | 构造器只探主入口 ⇒ 0.3 上死代码 | 改按 `/pipeline` → 主入口顺序探测 + 缓存 |
+| 2 | 0.3 分支 `provider/model` 硬编码 `''` ⇒ 按服务商过滤的工具被 100% 误杀 | 抽 `resolveMountRoute()`，复用 mount-time 的两个真相源 |
+| 3 | `visibleToolNames` 是 fail-open，与契约相反 | 改 **fail-closed** + `onError` 回调 |
+| 4 | `dropAgentToolRegistry` 是死代码 | 在 `ensureAgentToolRegistry` 里只挂一次 `ctx.on('dispose')` 调它 |
+
+**一处刻意偏离审查建议**：审查要求在各 `mountChannelTools(...)` 调用点补传 `agent:`。
+未采纳 —— `opts.agent` 也参与 mount-time 的 `enabled` 判据，补参数会改变 0.2.2 行为。
+改为在 0.3 分支内 `lookupAgentByCtx()` 按 `rec.agentCtx === ctx || rec.agent.ctx === ctx` 反查，
+与 mount-time 内部扫描同源，调用点零改动。
 
 ### 能力对照
 
@@ -94,11 +124,30 @@ const whenSupported = typeof ctx.tools.resolve === 'function';
 0.3 要求 Node `^24.22.3 || >=26.13.1`。本机当前 `v24.18.0`，
 所以**要在本机实跑 0.3 需先升 Node**；本次适配在 0.2.2-rc.3 上完成验证，未改动运行环境。
 
+### 三轮审查再落地（2026-12-13）
+
+| # | 问题 | 处理 |
+| --- | --- | --- |
+| 1 | 无条件 `await loadAgentToolRegistryCtor()` 会让出微任务，破坏 0.2.2 同步挂载时序 | 新增同步 `peekAgentToolRegistryCtor()`；只有「无 resolve 且有 include」才 `await` 探测 |
+| 2 | `lookupAgentByCtx` / 路由解析用 `qqCh?.manager`，与 mount-time 的 `findManagerByRoot(extRoot)` 不一致（多实例会扫到别的 Bot） | 统一 `mgrForMount = findManagerByRoot(extRoot) ?? qqCh?.manager ?? bridgeCh?.manager`，三处共用 |
+| 3 | 两条路径各写一份 `enabled(env)` 入参，provider/model/manager 会漂移 | 抽 `buildEnabledEnv(agentObj)`，mount-time 与 agent-registry 共用 |
+| 4 | `reg.set()` 失败时「放行全部」与 fail-closed 矛盾 | 只记 `extDiag`，保持不可见 |
+| 5 | dispose 回调可能误删重建后的新 registry | 回调内加 `registryStore().get(key) === bundle` 身份校验 |
+| 6 | `loadAgentToolRegistryCtor` 无法测真实导出路径 | 加可注入 `importer` 参数（不污染缓存）+ 无参真加载冒烟测试 |
+
+### 实跑 0.3 时优先冒烟这 4 条（本机 Node 不满足，暂未执行）
+
+1. 新建/恢复会话 + `agent/pre-step` 裁剪摘要
+2. 私聊/群聊工具调用与 `enabled()` 可见性
+3. `approval/request` 与 `user-questions/request`
+4. `/bot-model` 拉取模型列表与切换
+
 ## 6. 验证
 
 - `npx tsc --noEmit` ✓
-- `src/features/tool-visibility.test.ts` 10 passed（三档探测 + 启用条件 + 可见名计算）
-- 全量 `npx vitest run`：**929 passed / 3 failed**，失败的 3 个是既有环境项
+- `src/features/tool-visibility.test.ts` **18 passed**
+  （三档探测 + 启用条件 + 可见名 + fail-closed/onError + `/pipeline` 探测顺序 + 作用域缓存与释放）
+- 全量 `npx vitest run`：**941 passed / 3 failed**，失败的 3 个是既有环境项
   （缺 `~/.dsh/models/bge-small-zh` 的 classify-accuracy / four-source，以及 idle-evictor 时序）
 - 在 0.2.2-rc.3 运行时实测 `ToolsService.prototype`：`register` ✓ `resolve` ✓ `restrict` ✓
   `include` ✗ `AgentToolRegistry` ✗ ⇒ 探测判为 `'when'`，**旧版行为与升级前完全一致**
