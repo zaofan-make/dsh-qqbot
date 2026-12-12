@@ -1257,7 +1257,49 @@ export interface OutboundRunResult {
  *   · 扩展**不调 next() 且没 annihilate** ⇒ 引擎替它放行（防新手卡死链）+ 记 warn；
  *   · `annihilate()` 之后**即便又调了 next() 也不再往下走**。
  */
-export async function runOutboundChain(text: string, opts: RunOutboundOptions = {}): Promise<OutboundRunResult> {
+// ── ★ issue #135 / CodeRabbit #136 第 4 条复审：`ctx.send({ runChain })` 的重入状态 ──
+//   三条安全线 + 一条**总量预算**：
+//     ① **自动跳过调用方自己** —— 否则 A 调 send(runChain) → 链又跑 A → 无限递归；
+//     ② AsyncLocalStorage 记**重入深度**，超过 RUN_CHAIN_DEPTH_LIMIT 直接放弃；
+//     ③ **不碰 sendRichOutbound** —— 它有按 peer 串行的队列锁，在 send 阶段同步 await
+//        会和外层自己死锁（哈基米 2026-12-12 定位）。这里只调纯内存的 runOutboundChain；
+//     ④ ★ 2026-12-13（CodeRabbit 复审发现）**每个根调用共享一份补发总量预算**。
+//        光有深度上限挡不住「兄弟分支相乘」：每层都往不同分支各补发一次，
+//        深度仍只等于"沿途扩展数"，条数却是乘积 —— 实测（本仓 2026-12-13）
+//        3 个扩展各拆 2 段 ⇒ 一条回复变 **78 条**，5 个扩展 ⇒ **6330 条**，
+//        深度上限 8 在这个数量级上形同虚设。
+//        预算**沿 AsyncLocalStorage 调用链传递**，绝不用进程级全局变量 ——
+//        两个 bot 实例 / 两条消息并发时会互相吃配额（维护手册 §11.24 同款坑）。
+interface RunChainState {
+  /** 重入深度：0 = 根链本身，1 = 第一次补发子链 */
+  depth: number;
+  /** 本次根调用沿途已跳过的扩展（防止 A→B→A 反跳） */
+  skip: Set<string>;
+  /** 本次根调用所有子链**共享**的补发配额；引用相等 ⇒ 兄弟分支一起消耗 */
+  budget: { used: number; limit: number };
+}
+const RUN_CHAIN_DEPTH_LIMIT = 8;
+/** 一次根调用最多允许几次"补发子链"。正常拆条（几段到十几段）够用，乘积爆炸会被它截住。 */
+const RUN_CHAIN_MAX_SENDS = 20;
+const runChainAls = new AsyncLocalStorage<RunChainState>();
+
+/**
+ * 出站链入口（对外签名不变）。
+ *
+ * ★ 2026-12-13：内部拆成「建立根状态」+「跑链」两步 —— 根状态（深度 0 + 共享配额）
+ *   必须在这里建立：扩展 A 在**外层链**里连续两次 `ctx.send({ runChain: true })` 时，
+ *   若每次各开一份配额，兄弟分支的总量又不受控了。
+ */
+export function runOutboundChain(text: string, opts: RunOutboundOptions = {}): Promise<OutboundRunResult> {
+  // 已在某次根调用里（子链重投）⇒ 复用现有状态，别再开一份
+  if (runChainAls.getStore()) return runOutboundChainImpl(text, opts);
+  return runChainAls.run(
+    { depth: 0, skip: new Set<string>(), budget: { used: 0, limit: RUN_CHAIN_MAX_SENDS } },
+    () => runOutboundChainImpl(text, opts),
+  );
+}
+
+async function runOutboundChainImpl(text: string, opts: RunOutboundOptions = {}): Promise<OutboundRunResult> {
   // ★ 配置兜底：挂载点（transport 层）只关心正文，拿不到 dataRoot/logger 是常态
   //   ⇒ 这里用启动时 `configureOutboundExtensions()` 记住的那份补上，
   //     扩展的 `ctx.dataRoot` / `ctx.logger` 才不会空（示范"读表情包库"就靠它）。
@@ -1502,13 +1544,9 @@ export async function sendViaOutboundChannel(
 //     · 默认 false，老扩展行为**一个字节都不变**；
 //     · 开 true 时重投一次 `runOutboundChain`（phase 固定 'send'），跑完再拆段发送。
 //
-//   三条安全线：
-//     ① **自动跳过调用方自己** —— 否则 A 调 send(runChain) → 链又跑 A → 无限递归；
-//     ② AsyncLocalStorage 记**重入深度**，超过 RUN_CHAIN_DEPTH_LIMIT 直接放弃；
-//     ③ **不碰 sendRichOutbound** —— 它有按 peer 串行的队列锁，在 send 阶段同步 await
-//        会和外层自己死锁（哈基米 2026-12-12 定位）。这里只调纯内存的 runOutboundChain。
-const RUN_CHAIN_DEPTH_LIMIT = 8;
-const runChainAls = new AsyncLocalStorage<{ depth: number; skip: Set<string> }>();
+//   四条安全线（状态定义见上方 {@link RunChainState}）：
+//     ① 自动跳过调用方自己；② 重入深度上限；③ 不碰 sendRichOutbound（队列锁会自锁）
+//     ④ 每个根调用共享的补发总量预算 —— 挡住「兄弟分支相乘」
 
 /**
  * 把 `text` 重新投回出站链，然后把结果按 `parseOutbound` 拆段逐条发送。
@@ -1532,6 +1570,21 @@ async function sendTextThroughChain(
     return false;
   }
 
+  // ★ 补发总量预算（CodeRabbit #136 第 4 条）：兄弟分支**共享同一个 budget 对象**，
+  //   所以「每层各补发 2 次」这类乘法在这里被截住 —— 深度上限只管层数，管不住乘积。
+  const budget = parent?.budget ?? { used: 0, limit: RUN_CHAIN_MAX_SENDS };
+  if (budget.used >= budget.limit) {
+    try {
+      opts.logger?.warn?.(
+        `[ext-outbound] ctx.send({ runChain }) 补发总量已达上限 ${budget.limit} 条，已放弃本次补发（防分支相乘刷屏）`,
+      );
+    } catch {
+      /* 日志失败也不能抛 */
+    }
+    return false;
+  }
+  budget.used += 1;
+
   // 累积跳过名单：上游跳过的 + **外层 opts.skipExtensions** + 调用方追加的 + 自己
   //   ⚠️ 必须并上 `opts.skipExtensions` —— 比如 turnEnd 重发趟会用
   //   `{ skipExtensions: by }` 屏蔽 turn-once，子链若不带上就会让它复活。
@@ -1542,7 +1595,7 @@ async function sendTextThroughChain(
   const me = currentExtName();
   if (me) skip.add(me);
 
-  const result = await runChainAls.run({ depth, skip }, () =>
+  const result = await runChainAls.run({ depth, skip, budget }, () =>
     runOutboundChain(text, {
       ...opts,
       phase: 'send',

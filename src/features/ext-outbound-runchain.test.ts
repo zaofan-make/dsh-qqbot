@@ -288,6 +288,71 @@ describe('issue #135 · ctx.send({ runChain })', () => {
     expect(getBus().calls).toBeGreaterThan(1);
   });
 
+  // ── ★ CodeRabbit #136 第 4 条复审：光有深度上限挡不住「兄弟分支相乘」 ──────────
+  //   实测（2026-12-13 本仓）：3 个扩展各拆 2 段 ⇒ 一条回复变 78 条；5 个 ⇒ 6330 条。
+  //   深度上限只管层数（= 沿途扩展数），条数是乘积 ⇒ 加了「每个根调用共享的补发总量预算」。
+  it('预算：单扩展正常拆 5 段，必须全部发出（不能把正常拆条也拦掉）', async () => {
+    writeExt(
+      '01-split5.mjs',
+      `export default async (ctx, next) => {
+         for (const p of ['a', 'b', 'c', 'd', 'e']) await ctx.send(p, { runChain: true });
+         ctx.rewrite('');
+         return next();
+       };`,
+    );
+    await loadOutboundExtensions({ dataRoot: root, logger });
+
+    const sender = makeSender();
+    await run(sender);
+    expect(sentTexts(sender)).toEqual(['a', 'b', 'c', 'd', 'e']);
+  });
+
+  it('预算：3 个扩展各拆 2 段的乘积爆炸被截住（修复前 = 78 条）', async () => {
+    for (let i = 1; i <= 3; i += 1) {
+      const n = String(i).padStart(2, '0');
+      writeExt(
+        `${n}-branch.mjs`,
+        `export default async (ctx, next) => {
+           ${slot()}.calls = (${slot()}.calls || 0) + 1;
+           await ctx.send(ctx.text + 'x', { runChain: true });
+           await ctx.send(ctx.text + 'y', { runChain: true });
+           return next();
+         };`,
+      );
+    }
+    await loadOutboundExtensions({ dataRoot: root, logger });
+
+    const sender = makeSender();
+    await run(sender);
+    const got = sentTexts(sender).length;
+    // 20 条补发预算 + 1 条根正文；关键是不再随扩展数相乘（修复前 78）
+    expect(got).toBeGreaterThan(3);
+    expect(got).toBeLessThanOrEqual(21);
+  });
+
+  it('预算按根调用隔离：第二次发送不会被上一次耗尽（不是进程级全局开关）', async () => {
+    for (let i = 1; i <= 3; i += 1) {
+      const n = String(i).padStart(2, '0');
+      writeExt(
+        `${n}-branch.mjs`,
+        `export default async (ctx, next) => {
+           await ctx.send(ctx.text + 'x', { runChain: true });
+           await ctx.send(ctx.text + 'y', { runChain: true });
+           return next();
+         };`,
+      );
+    }
+    await loadOutboundExtensions({ dataRoot: root, logger });
+
+    const first = makeSender();
+    await run(first);
+    const second = makeSender();
+    await run(second);
+    // 两份配额互不干扰 ⇒ 两次条数一致（若用了模块级计数器，第二次会被上一轮吃得只剩 0）
+    expect(sentTexts(second).length).toBe(sentTexts(first).length);
+    expect(sentTexts(second).length).toBeGreaterThan(3);
+  });
+
   it('ensureBucket 二次调用不传 kernel/cwd ⇒ 不抹掉已接好的配置', async () => {
     const kernel = { marker: 'keep-me' };
     configureOutboundExtensions({ dataRoot: root, logger, kernel, cwd: '/tmp/x' });
