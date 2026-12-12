@@ -30,6 +30,9 @@ window.__ModuleLoader__.load({
     var QQS_V2 = (function () { try { return localStorage.getItem('qqs-ui-v2') !== '0' } catch (e) { return true } })()
     /** v2 开时取 a，否则取 b（只用于内联样式的颜色/尺寸二选一） */
     function V2(a, b) { return QQS_V2 ? a : b }
+    // 宿主 pluginNavigation 服务（apply 里取一次）；只有带 openBundle 方法才算可用
+    var _qqsPluginNav = null
+    function qqsPluginNav() { return (_qqsPluginNav && typeof _qqsPluginNav.openBundle === 'function') ? _qqsPluginNav : null }
     var T = {
       // 2026-10-22 P0：结构色改走 CSS token（定义在 QQS_THEME_CSS，宿主切 body[data-ds-dark-theme] 时自动变）
       // 每个 var 都带亮色回退：变量表没加载时回退亮色，绝不出现 unset/透明
@@ -2690,7 +2693,7 @@ window.__ModuleLoader__.load({
       useEffect(function () {
         var saved = ''
         try { saved = localStorage.getItem(TAB_KEY) || '' } catch (e) {}
-        setTab(saved === 'gallery' || saved === 'timers' || saved === 'accounts' || saved === 'visibility' ? saved : 'settings')
+        setTab(saved === 'gallery' || saved === 'timers' || saved === 'accounts' || saved === 'visibility' || saved === 'extpanel' ? saved : 'settings')
         fetch('api/qqbot-settings/accounts').then(function (r) { return r.json() }).then(function (d) {
           if (d && Array.isArray(d.instances)) {
             setAccts(d.instances)
@@ -2753,6 +2756,7 @@ window.__ModuleLoader__.load({
       // key=账号: 切号即强制子页整页重挂(清掉旧账号 state, 全部重新拉取)
       var subKey = ac ? ac.id : 'main'
       var sub = tab === 'visibility' ? h(VisibilityPage, { key: subKey, acct: acctx })
+        : tab === 'extpanel' ? h('div', { className: 'qqs-extpanel-host' }, h(ExtPanel, { key: 'extpanel' }))
         : tab === 'gallery' ? h(GalleryPage, { key: subKey, close: props && props.close, acct: acctx })
         : tab === 'timers' ? h(TimersPage, { key: subKey, close: props && props.close, acct: acctx })
         : tab === 'accounts' ? h(AccountsPage, { close: props && props.close })
@@ -2842,7 +2846,7 @@ window.__ModuleLoader__.load({
           // 内置四页 + 扩展页签（2026-10-26）：扩展 tab 用青蓝色区分，放在最右边。
           // 容器从「四个 flex:1 平分」改成「按钮 flex:0 0 auto + 容器横向可滑」——
           // 否则扩展一多，按钮会被压成一条缝（这跟 .dk-tab 那套是同一个道理）。
-          [['settings', '设置', '#ff5d5d'], ['gallery', '表情包图库', '#ffd97a'], ['timers', '定时任务', '#5b9dff'], ['accounts', '账号与预设', '#b197fc'], ['visibility', '工具与界面', '#7dd3fc']]
+          [['settings', '设置', '#ff5d5d'], ['gallery', '表情包图库', '#ffd97a'], ['timers', '定时任务', '#5b9dff'], ['accounts', '账号与预设', '#b197fc'], ['visibility', '工具与界面', '#7dd3fc'], ['extpanel', '扩展功能', '#38bdf8']]
             .concat(extTabs.map(function (x) { return ['ext:' + x.extId, x.title, '#38bdf8'] }))
             .map(function (t) {
             var on = tab === t[0]
@@ -2850,7 +2854,7 @@ window.__ModuleLoader__.load({
             var col = t[2]
             if (QQS_V2) {
               // v2：分段式页签（图标在上、短名在下），去掉霓虹发光胶囊
-              var HT = { settings: ['⚙️', '设置'], gallery: ['🖼️', '表情包'], timers: ['⏰', '定时'], accounts: ['👤', '账号'], visibility: ['🧰', '工具'] }[t[0]] || ['🧩', t[1]]
+              var HT = { settings: ['⚙️', '设置'], gallery: ['🖼️', '表情包'], timers: ['⏰', '定时'], accounts: ['👤', '账号'], visibility: ['🧰', '工具'], extpanel: ['🧩', '扩展'] }[t[0]] || ['🔌', t[1]]
               return h('button', { key: t[0], role: 'tab', 'aria-selected': on, title: t[1], className: 'qqs-htab' + (on ? ' on' : ''), onClick: function () { choose(t[0]) } },
                 h('span', { className: 'qqs-htab-ico' }, HT[0]),
                 h('span', { className: 'qqs-htab-txt' }, HT[1]),
@@ -5588,8 +5592,16 @@ function ensureV2Css() {
           + '<select class="qqs-sel" id="dk-ns" style="max-width:220px">' + (opts || '<option value="">无账号(去账号页添加)</option>') + '</select>'
           + '<span style="flex:1"></span>'
           + '<span class="dk-msg" id="dk-headmsg" style="color:#888;font-size:12px">直连 QQ 官方 · 面板操作 = 主人直发</span>'
+          // ★ 2026-12-13 入口 B：手机上会话页签「QQ 扩展功能」点不到 → 这里直达设置页「扩展」页签（拿不到 pluginNavigation 就不显示）
+          + (qqsPluginNav() ? '<button class="dk-btn" id="dk-extnav" title="扩展功能（打开设置页「扩展」页签）">🧩</button>' : '')
           + '<button class="dk-btn" id="dk-full" title="全屏/还原">⛶</button>'
           + '<button class="dk-btn" id="dk-close" title="收回成球">➖</button>'
+        var xb = h.querySelector('#dk-extnav')
+        if (xb) xb.onclick = function (e) {
+          e.stopPropagation()
+          try { localStorage.setItem('qqs-home-tab', 'extpanel') } catch (e1) { /* ignore */ }
+          try { qqsPluginNav().openBundle('@zaofan/dsh-qqbot'); closePanel(); ball.style.display = 'block' } catch (e2) { try { console.warn('[qqbot-settings] openBundle failed', e2) } catch (e3) {} }
+        }
         var fb = h.querySelector('#dk-full')
         if (fb) fb.onclick = function (e) { e.stopPropagation(); var fs = panel.classList.toggle('dk-full'); fb.textContent = fs ? '🗗' : '⛶'; setTimeout(layoutPanel, 0) }
         h.querySelector('#dk-close').onclick = function () { closePanel(); ball.style.display = 'block' }
@@ -9307,6 +9319,8 @@ function ensureV2Css() {
         }
       }
       ensureCss()
+      // 入口 B 用：宿主 pluginNavigation（dsh-experimental-client-ui-voice-input 同款用法），拿不到就静默降级
+      safe('plugin navigation', function () { _qqsPluginNav = (ctx && ctx.get && ctx.get('pluginNavigation')) || null })
       var slots = ctx.slots
       if (!slots) { console.warn('[qqbot-settings] slots unavailable'); return }
       safe('settings section', function () {
