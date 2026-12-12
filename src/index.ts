@@ -28,6 +28,7 @@ import { setOutboundModeWriter } from './features/outbound-mode-switch.js';
 import { setLexicalFallback } from './features/local-embed.js';
 import { clearQunLoginOwner, disposeQunLogin, setQunLoginOwner } from './features/qun-login.js';
 import { flushAffinity } from './features/local-signals.js';
+import { loadAgentToolRegistryCtor } from './features/tool-visibility.js';
 import { flushAttitude } from './features/attitude.js';
 import { flushIntimacy } from './features/intimacy-ledger.js';
 import { flushAllStickerStores } from './features/sticker-store.js';
@@ -64,6 +65,16 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
   // ★ 2026-11-26（CodeRabbit #92）：dispose 只清理**本实例**创建的登录会话。
   //   `sessions` 是模块级 Map，多实例/热重载时无条件全清会关掉别人正在等扫码的浏览器。
   //   instanceToken 每次 apply 新建 ⇒ 天然区分实例；不传 token 的全局清理路径仍然保留给进程退出。
+  // ★ 2026-12-13（Gemini 四轮）：0.3 线**启动预热** AgentToolRegistry 构造器缓存。
+  //   否则第一次挂载要 await 两次动态 import（/pipeline → 主入口），
+  //   会把工具注册推到宿主 assemble 拍快照之后 ⇒ 第 1 步条件工具为空。
+  //   只在 0.3 形状（有 include、无 resolve）下预热；0.2.2 一行不碰、零 import。
+  try {
+    const probeTools = (ctx as unknown as { tools?: { resolve?: unknown; include?: unknown } }).tools;
+    if (typeof probeTools?.resolve !== 'function' && typeof probeTools?.include === 'function') {
+      void loadAgentToolRegistryCtor();
+    }
+  } catch { /* 预热失败不影响启动 */ }
   const instanceToken = {};
   // ★ N1（复审）：把本实例 token 设为登录的默认归属 —— 生产入口 channel-tools 调
   //   `qunBrowserLoginStart(dataRoot, { headless: true })` 不传 owner，
