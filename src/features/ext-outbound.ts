@@ -1276,10 +1276,24 @@ interface RunChainState {
   /** 本次根调用沿途已跳过的扩展（防止 A→B→A 反跳） */
   skip: Set<string>;
   /** 本次根调用所有子链**共享**的补发配额；引用相等 ⇒ 兄弟分支一起消耗 */
-  budget: { used: number; limit: number };
+  budget: {
+    used: number;
+    limit: number;
+    /**
+     * ★ 2026-12-13（Gemini 复审）：配额打满后**只告警一次**。
+     *   预算打满时，已经进栈的外层兄弟分支还会各自把剩下的
+     *   `ctx.send({ runChain: true })` 走一遍检查 ⇒ 3 个扩展各拆 2 段就会连打几十条
+     *   一模一样的 warn。只钉一个布尔位，不动预算语义。
+     */
+    warned?: boolean;
+  };
 }
 const RUN_CHAIN_DEPTH_LIMIT = 8;
-/** 一次根调用最多允许几次"补发子链"。正常拆条（几段到十几段）够用，乘积爆炸会被它截住。 */
+/**
+ * 一次根调用最多允许几次「补发子链」（= 几次 `ctx.send({ runChain: true })`）。
+ * 注意口径：**不是最终发出的消息条数** —— 单次补发的正文里若有多段
+ * `[MEDIA:]` 或被 `ctx.transform` 拆成多段，实际发出的段数会多于这个数（线性，不危险）。
+ */
 const RUN_CHAIN_MAX_SENDS = 20;
 const runChainAls = new AsyncLocalStorage<RunChainState>();
 
@@ -1574,12 +1588,16 @@ async function sendTextThroughChain(
   //   所以「每层各补发 2 次」这类乘法在这里被截住 —— 深度上限只管层数，管不住乘积。
   const budget = parent?.budget ?? { used: 0, limit: RUN_CHAIN_MAX_SENDS };
   if (budget.used >= budget.limit) {
-    try {
-      opts.logger?.warn?.(
-        `[ext-outbound] ctx.send({ runChain }) 补发总量已达上限 ${budget.limit} 条，已放弃本次补发（防分支相乘刷屏）`,
-      );
-    } catch {
-      /* 日志失败也不能抛 */
+    // 已进栈的兄弟分支会各自再走一遍这里 ⇒ 只告警一次，否则同样的 warn 刷几十行
+    if (!budget.warned) {
+      budget.warned = true;
+      try {
+        opts.logger?.warn?.(
+          `[ext-outbound] ctx.send({ runChain }) 补发次数已达上限 ${budget.limit} 次，后续补发已放弃（防分支相乘刷屏）`,
+        );
+      } catch {
+        /* 日志失败也不能抛 */
+      }
     }
     return false;
   }

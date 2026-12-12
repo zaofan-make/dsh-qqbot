@@ -325,9 +325,13 @@ describe('issue #135 · ctx.send({ runChain })', () => {
     const sender = makeSender();
     await run(sender);
     const got = sentTexts(sender).length;
-    // 20 条补发预算 + 1 条根正文；关键是不再随扩展数相乘（修复前 78）
+    // ⚠️ 口径：`run()` 只调 runOutboundChain，根正文**不经过** sendText/sendMarkdown
+    //   ⇒ sentTexts 里只有补发内容，上限就是预算 20 本身（不是 20 + 1 条根正文）。
     expect(got).toBeGreaterThan(3);
-    expect(got).toBeLessThanOrEqual(21);
+    expect(got).toBeLessThanOrEqual(20);
+    // 配额打满后，已进栈的兄弟分支还会各自再走一遍检查 ⇒ 必须只告警一次（不能刷几十行）
+    const warns = (logger.warn as unknown as { mock: { calls: unknown[][] } }).mock.calls;
+    expect(warns.filter((c) => String(c[0]).includes('补发次数已达上限'))).toHaveLength(1);
   });
 
   it('预算按根调用隔离：第二次发送不会被上一次耗尽（不是进程级全局开关）', async () => {
@@ -345,10 +349,11 @@ describe('issue #135 · ctx.send({ runChain })', () => {
     await loadOutboundExtensions({ dataRoot: root, logger });
 
     const first = makeSender();
-    await run(first);
     const second = makeSender();
-    await run(second);
-    // 两份配额互不干扰 ⇒ 两次条数一致（若用了模块级计数器，第二次会被上一轮吃得只剩 0）
+    // ★ 并发跑（不是串行）：串行只能证明"不是持久全局计数器"，
+    //   并发才能真正验掉 AsyncLocalStorage 的隔离 —— 两条链的 budget 不能串台。
+    await Promise.all([run(first), run(second)]);
+    // 两份配额互不干扰 ⇒ 两次条数一致（若用了模块级计数器，后来者会被上一轮吃得只剩 0）
     expect(sentTexts(second).length).toBe(sentTexts(first).length);
     expect(sentTexts(second).length).toBeGreaterThan(3);
   });
