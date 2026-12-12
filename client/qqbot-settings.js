@@ -3238,6 +3238,14 @@ var QQS_V2_CSS = [
   '.qqs-root [style*="font-size: 14px"]{font-size:16px!important}',
   '}',
 
+  // ⑦ 多端基础：窄屏防溢出、dock 页签横滑提示、减少动态效果
+  '@media (max-width:599px){',
+  '.qqs-root input.qqs-inp:not([type=checkbox]):not([type=radio]),.qqs-root select.qqs-inp,.qqs-root textarea{max-width:100%!important;box-sizing:border-box}',
+  '.qqs-modal{max-width:calc(100vw - 16px)!important;box-sizing:border-box}',
+  '#qqs-dock-panel .dk-tab{-webkit-mask-image:linear-gradient(90deg,#000 calc(100% - 28px),transparent);mask-image:linear-gradient(90deg,#000 calc(100% - 28px),transparent)}',
+  '#qqs-dock-panel .dk-tab::after{content:"";flex:0 0 24px}',
+  '}',
+  '@media (prefers-reduced-motion:reduce){#qqs-dock-ball.qqs-alert{animation:none!important}.qqs-btn,.qqs-inp,.qqs-card,#qqs-dock-ball,#qqs-dock-panel *{transition:none!important}}',
 ].join('')
 /** v2 样式层：注入一次，并始终保持在 <head> 末尾（每个 ensure*Css 之后都调一次，幂等） */
 function ensureV2Css() {
