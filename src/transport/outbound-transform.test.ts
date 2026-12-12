@@ -214,14 +214,23 @@ describe('宿主执行变换后的发送', () => {
     expect(chunkTarget.mock.calls).toEqual(transform ? [[0, 4], [1, 4], [2, 4], [3, 4]] : [[0, 2], [1, 2], [0, 2], [1, 2]]);
   });
 
-  it('未登记变换时沿用原有纯媒体过滤行为', async () => {
+  /**
+   * ★★ 2026-12-13 修（这条用例曾经长期红）：它断言「纯媒体被过滤掉」，描述的是 #61 落地时的
+   *   **旧行为**；而 2026-11-22 `2093e94`（修 #83 三条审查意见）明确把
+   *   「`[RECALL]` + 纯媒体、且无可撤回消息时媒体被丢」当 bug 修掉 —— `hasContent` 由
+   *   「剥离指令后还有没有文本」改成「再计入 `containsMedia()`」。
+   *   ⇒ 纯媒体正文现在必须照常发出去（不再被当成空消息丢弃）。断言跟着改成新行为。
+   *   注意与上一条的区别：混合正文（文本+媒体）在无变换时媒体一直是要发的。
+   */
+  it('未登记变换时纯媒体正文照常发送（#83：不再当成空消息丢掉）', async () => {
     await install((_ctx, next) => next());
     const operation = send('[MEDIA:image|https://example.com/image.png]');
     await settle();
     await operation;
     expect(bot.sendMarkdown).not.toHaveBeenCalled();
-    expect(bot.sendMedia).not.toHaveBeenCalled();
-    expect(receipts).toEqual([]);
+    expect(bot.sendMedia).toHaveBeenCalledExactlyOnceWith(target, 'image', { url: 'https://example.com/image.png' });
+    // 真发出去一条 ⇒ onSent 会有一条成功回执（原来断言 []，是因为旧行为下压根没发）
+    expect(receipts).toEqual([expect.objectContaining({ ok: true, failedBlocks: 0, killed: false })]);
   });
 
   it('纯媒体变换结果发送成功后提供成功回执', async () => {
