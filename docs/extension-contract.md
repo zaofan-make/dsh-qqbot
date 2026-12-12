@@ -538,17 +538,41 @@ export default async (ctx, next) => {
 后续分条里的 `[表情:]` / `[MEDIA:]` **下游扩展（扩展 B）看不到**，
 于是方括号字面量原样发出去。
 
+> **⚠️ 顺序陷阱（必读）**：在 `onOutbound` 里 `await ctx.send(...)` 会**立刻**把内容发到 QQ，
+> 而 `ctx.text` 本身要等整条链返回后才由外层 `sendRichOutboundNow` 发送。所以：
+>
+> ```js
+> // ❌ 错的：用户会收到 parts[1], parts[2], …, parts[0]（第一段跑到最后）
+> ctx.rewrite(parts[0]);
+> for (const p of parts.slice(1)) await ctx.send(p, { runChain: true });
+> return next();
+> ```
+>
+> 而且外层有 **8 秒硬超时**（`EXT_HOOK_TIMEOUT_MS`）：后续分条里多次上传图片一旦超时，
+> 外层会拿**未改写的原文**再发一遍，导致重复发送。
+
+**正确写法：接管整条发送，按序全发完再清空原正文**
+
 ```js
 // 扩展 A：拆条
 export default async (ctx, next) => {
+  if (ctx.phase !== 'send') return next();       // 只在正文发送前做，别在 turnEnd 重发
   const parts = split(ctx.text);
-  ctx.rewrite(parts[0]);
-  for (const p of parts.slice(1)) {
-    await ctx.send(p, { runChain: true });   // ← 让 B 也能处理
+  if (parts.length <= 1) return next();
+
+  for (const p of parts) {
+    await ctx.send(p, { runChain: true });       // ← 按原顺序全部走子链，下游 B 都能处理
   }
+  ctx.rewrite('');                               // ← 清空原正文，避免外层重复发送
   return next();
 };
 ```
+
+> `ctx.rewrite('')` + `return next()` 比 `annihilate()` 安静：外层看到空正文直接静默结束，
+> 不会额外打一条 `logger.error`。
+
+**更省事的替代**：单纯拆条（不依赖下游看到补发内容）用 `ctx.transform(fn)` 更合适 ——
+它在**链尾**执行（下游 `01-meme` 已把 `[MEDIA:]` 改写完），天然保序，自带 500ms 间隔和分块。
 
 **三条安全线（自动生效）**：
 
@@ -561,10 +585,16 @@ export default async (ctx, next) => {
 **跑完链之后的处理**：
 
 1. **优先用 `result.messages`** —— 下游若调过 `ctx.transform(fn)` 拆分，结果只在 messages 里，
-   只读 `result.text` 会让 transform 静默失效；
+   只读 `result.text` 会让 transform 静默失效。**注意**：`messages: []` 表示「明确丢弃」，
+   此时返回 `false` 且**不会回退发原文**（判的是 `!== undefined`，不是 `.length`）；
 2. 按 `parseOutbound` 拆段：**媒体段 → `sender.sendMedia`**、**文本段 → `stripDirectives` 去指令去空白**；
-3. `qqbot-media://` 当素材引用（不拼 cwd）；其它相对路径按 `ctx.cwd`（= 插件配置的 `cwd`）解析；
+3. `qqbot-media://` 当素材引用（忽略大小写，不拼 cwd）；其它相对路径按运行选项或插件配置的 `cwd`（`opts.cwd`）解析；
 4. 被 `annihilate` ⇒ 返回 `false` 且不发。
+
+**执行范围（重要）**：`runChain: true` 是**从头重跑整条出站链**（跳过调用方自己与
+`skipExtensions`），**不是**「只跑排在调用方后面的下游扩展」。
+若有扩展 `00-prefix` 排在调用方 `01-split` 前面，`00-prefix` 会**再跑一次** ——
+需要时用 `skipExtensions` 显式跳过。
 
 **可选参数**：
 

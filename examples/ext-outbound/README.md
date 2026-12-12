@@ -52,20 +52,44 @@ export default async function onOutbound(ctx, next) {
 会无限套娃）。所以「把一条回复拆成多条补发」时，后续分条里的 `[表情:]` / `[MEDIA:]`
 下游扩展看不到 —— 这正是 issue #135 报的现象。
 
-传 `runChain: true` 即可让补发重新过链：
+传 `runChain: true` 即可让补发重新过链。
+
+> **⚠️ 顺序陷阱（必读）**：在 `onOutbound` 里 `await ctx.send(...)` 会**立刻**把内容发到 QQ，
+> 而 `ctx.text` 本身要等整条链返回后才由外层发送。所以下面这种写法会让用户收到
+> **`parts[1], parts[2], …, parts[0]`（第一段跑到最后）**：
+>
+> ```js
+> // ❌ 错的：第一段会被拖到最后
+> ctx.rewrite(parts[0]);
+> for (const p of parts.slice(1)) await ctx.send(p, { runChain: true });
+> return next();
+> ```
+>
+> 另外外层 `sendRichOutboundNow` 有 **8 秒硬超时**（`EXT_HOOK_TIMEOUT_MS`），
+> 后续分条里多次上传图片一旦超时，外层会拿**未改写的原文**再发一遍，导致重复。
+
+**正确写法：自己接管整条发送，按序全发完再清空原正文**
 
 ```js
 export default async (ctx, next) => {
-  if (ctx.text.length > 800) {
-    const [head, ...rest] = split(ctx.text);
-    ctx.rewrite(head);
-    for (const part of rest) {
-      await ctx.send(part, { runChain: true });   // ← 下游扩展能继续处理
-    }
+  if (ctx.phase !== 'send') return next();       // 只在正文发送前做，别在 turnEnd 重发
+  const parts = split(ctx.text);
+  if (parts.length <= 1) return next();
+
+  for (const p of parts) {
+    await ctx.send(p, { runChain: true });       // ← 按原顺序全部走子链
   }
+  ctx.rewrite('');                               // ← 清空原正文，避免外层重复发送
   return next();
 };
 ```
+
+> `ctx.rewrite('')` + `return next()` 比 `annihilate()` 安静：外层看到空正文会直接静默结束，
+> 不会额外打一条 `logger.error`。
+
+**更省事的替代**：如果只是单纯拆条、不依赖「让下游扩展看到补发内容」，
+用 `ctx.transform(fn)` 更合适 —— 它在**链尾**执行（下游 `01-meme` 已把 `[MEDIA:]` 改写完），
+天然保序，还自带 500ms 间隔和分块。
 
 **三条安全线（都是自动的，不用你管）**：
 
@@ -74,11 +98,17 @@ export default async (ctx, next) => {
 3. **不碰 `sendRichOutbound` 的队列锁** —— 只调纯内存的 `runOutboundChain`，
    避免和外层自己死锁。
 
+> **执行范围**：`runChain: true` 是**从头重跑整条出站链**（跳过调用方自己与
+> `skipExtensions`），**不是**「只跑排在调用方后面的下游扩展」。
+> 如果有扩展 `00-prefix` 排在调用方 `01-split` 前面，`00-prefix` 会**再跑一次**
+> —— 需要时用 `skipExtensions` 显式跳过。
+
 **跑完链之后它会自动**：
 
-- 优先用 `result.messages`（下游若调过 `ctx.transform` 拆分，结果只在 messages 里）；
+- 优先用 `result.messages`（下游若调过 `ctx.transform` 拆分/丢弃，结果只在这里；
+  返回空数组表示「明确丢弃」，不会回退发原文）；
 - 按 `parseOutbound` 拆段，**媒体段走 `sender.sendMedia`、文本段过 `stripDirectives` 去指令去空白**；
-- `qqbot-media://` 当素材引用处理（不会拼到 cwd 上变成假路径）；
+- `qqbot-media://` 当素材引用处理（忽略大小写，不会拼到 cwd 上变成假路径）；
 - 被 `annihilate` 就返回 `false` 且不发。
 
 **可选参数**：`skipExtensions?: string[]` 再追加要跳过的扩展名

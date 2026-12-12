@@ -39,9 +39,14 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  await loadOutboundExtensions({ dataRoot: join(root, 'empty'), logger });
-  Reflect.deleteProperty(globalThis, Symbol.for(KEY));
+  // ⚠️ 必须用**同一个 root** 调 loadOutboundExtensions 清空该桶的 loaded。
+  //   原来写的是 join(root, 'empty') —— 那是个在 buckets 里根本不存在的 key，
+  //   于是 root 的桶和 loaded 永远留在模块级 Map 里：① buckets.size 持续膨胀，
+  //   破坏其他测试依赖的「单桶兜底」；② 残留的非空 loaded 让无参
+  //   hasActiveOutboundExtensions() 恒为 true，同 worker 的流式测试会被直接挡死。
   rmSync(root, { recursive: true, force: true });
+  await loadOutboundExtensions({ dataRoot: root, logger });
+  Reflect.deleteProperty(globalThis, Symbol.for(KEY));
 });
 
 const getBus = (): Record<string, any> => (Reflect.get(globalThis, Symbol.for(KEY)) ?? {}) as Record<string, any>;
@@ -233,20 +238,20 @@ describe('issue #135 · ctx.send({ runChain })', () => {
     expect(getBus().skippedSaw).toBeUndefined();
   });
 
-  it('true：下游用 ctx.transform 拆分时，要按 result.messages 逐条发', async () => {
+  it('true：下游用 transform 丢弃这条 ⇒ 返回 false 且**不发原文**', async () => {
+    // ⚠️ 钉死 Major：`ctx.transform(() => [])` 让链返回 `messages: []`，
+    //    若按 `.length` 判真就会回退到 result.text，把被丢弃的原文发出去。
     writeExt(
       '01-split.mjs',
       `export default async (ctx, next) => {
-         if (ctx.text === '正文') await ctx.send('整段', { runChain: true });
+         if (ctx.text === '正文') ${slot()}.sendResult = await ctx.send('要被丢掉的', { runChain: true });
          return next();
        };`,
     );
     writeExt(
-      '02-transform.mjs',
+      '02-drop.mjs',
       `export default (ctx, next) => {
-         if (ctx.text === '整段') {
-           ctx.transform((msg) => [msg, Object.assign({}, msg, { text: '拆出来的第二条' })]);
-         }
+         if (ctx.text === '要被丢掉的') ctx.transform(() => []);
          return next();
        };`,
     );
@@ -255,8 +260,44 @@ describe('issue #135 · ctx.send({ runChain })', () => {
     const sender = makeSender();
     await run(sender);
 
-    const texts = sentTexts(sender);
-    expect(texts).toContain('整段');
-    expect(texts).toContain('拆出来的第二条');
+    expect(getBus().sendResult).toBe(false);
+    expect(sentTexts(sender)).not.toContain('要被丢掉的');
+  });
+
+  it('true：多扩展链式补发能收敛（skip 累积 + 深度上限兜底）', async () => {
+    // ⚠️ 注：「跳过调用方自己」使得**单扩展**的递归不可能发生（每次都会把自己加进 skip），
+    //    所以 RUN_CHAIN_DEPTH_LIMIT 是防御性兜底，正常路径摸不到。
+    //    这里用 3 个扩展互相补发，验证 skip 累积能让链条收敛、不会无限扩散。
+    for (let i = 1; i <= 3; i += 1) {
+      const n = String(i).padStart(2, '0');
+      writeExt(
+        `${n}-chain.mjs`,
+        `export default async (ctx, next) => {
+           ${slot()}.calls = (${slot()}.calls || 0) + 1;
+           await ctx.send(ctx.text + '.', { runChain: true });
+           return next();
+         };`,
+      );
+    }
+    await loadOutboundExtensions({ dataRoot: root, logger });
+
+    await run(makeSender());
+
+    // 每层都会跳过自己 + 上游 ⇒ 层数被扩展数量卡住，不会指数爆炸
+    expect(getBus().calls).toBeLessThan(20);
+    expect(getBus().calls).toBeGreaterThan(1);
+  });
+
+  it('ensureBucket 二次调用不传 kernel/cwd ⇒ 不抹掉已接好的配置', async () => {
+    const kernel = { marker: 'keep-me' };
+    configureOutboundExtensions({ dataRoot: root, logger, kernel, cwd: '/tmp/x' });
+    // 第二次只传 dataRoot + logger（真实场景：热刷/重连时不会带 kernel）
+    configureOutboundExtensions({ dataRoot: root, logger });
+
+    writeExt('01-kernel.mjs', `export default (ctx, next) => { ${slot()}.seen = ctx.kernel; return next(); };`);
+    await loadOutboundExtensions({ dataRoot: root, logger });
+
+    await run(makeSender());
+    expect(getBus().seen).toBe(kernel);
   });
 });

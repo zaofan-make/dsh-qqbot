@@ -41,7 +41,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { scanExtFiles } from './ext-packs.js';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { containsMedia, parseOutbound, resolveSource, stripDirectives } from '../transport/rich-media.js';
+import { parseOutbound, resolveSource, stripDirectives } from '../transport/rich-media.js';
 import type { Logger } from '../types.js';
 
 /** 扩展文件允许的扩展名（与 extension-store 的 ALLOWED_EXT 同款） */
@@ -1535,49 +1535,58 @@ async function sendTextThroughChain(
   // 累积跳过名单：上游跳过的 + **外层 opts.skipExtensions** + 调用方追加的 + 自己
   //   ⚠️ 必须并上 `opts.skipExtensions` —— 比如 turnEnd 重发趟会用
   //   `{ skipExtensions: by }` 屏蔽 turn-once，子链若不带上就会让它复活。
+  //   ⚠️ 三处都用 Array.isArray 防御：JS 扩展误传字符串时，`for...of` 会把它拆成单个字符。
   const skip = new Set<string>(parent?.skip ?? []);
-  for (const x of opts.skipExtensions ?? []) skip.add(String(x));
-  for (const x of sendOpts.skipExtensions ?? []) skip.add(String(x));
+  for (const x of Array.isArray(opts.skipExtensions) ? opts.skipExtensions : []) skip.add(String(x));
+  for (const x of Array.isArray(sendOpts.skipExtensions) ? sendOpts.skipExtensions : []) skip.add(String(x));
   const me = currentExtName();
   if (me) skip.add(me);
 
   const result = await runChainAls.run({ depth, skip }, () =>
-    runOutboundChain(text, { ...opts, phase: 'send', skipExtensions: [...skip] }),
+    runOutboundChain(text, {
+      ...opts,
+      phase: 'send',
+      // ★ 子链要清掉外层脏上下文：
+      //   `segments` 是**外层原文**解析出来的，跟这次补发的 text 不是一回事；
+      //   `isLastChunk` 只在 turnEnd 为 true，子链跑的是 send 阶段，带进去会误导扩展。
+      isLastChunk: false,
+      segments: parseOutbound(text),
+      skipExtensions: [...skip],
+    }),
   );
   if (result.killed) return false;
 
-  // ⚠️ `result.messages` 优先：下游若调过 `ctx.transform(fn)`，拆分结果只在 messages 里，
-  //   `result.text` 仍是原文（见 outbound-buffer.ts 的同款处理）。
-  const bodies = result.messages?.length
-    ? result.messages.map((m) => String(m.text ?? '')).filter((s) => s.trim())
-    : [String(result.text ?? '')].filter((s) => s.trim());
+  // ⚠️ 判 `!== undefined` 而不是 `.length`：下游用 `ctx.transform(() => null)` / `[]`
+  //   明确丢弃这条时，返回的是 `killed: false, messages: []`。按 length 判会把
+  //   `messages: []` 当成"没有 messages"回退到 `result.text`，**把被丢弃的原文发出去**。
+  const bodies = (
+    result.messages !== undefined
+      ? result.messages.map((m) => String(m.text ?? ''))
+      : [String(result.text ?? '')]
+  ).filter((s) => s.trim());
   if (bodies.length === 0) return false;
 
   // 只挑 sendViaOutboundChannel 认识的字段（它不认 runChain/skipExtensions）
   const chOpts = { adaptive: sendOpts.adaptive, preferText: sendOpts.preferText };
+  // 相对路径解析兜底：外层没传 cwd 时回落到本桶配置的（与 ctx.image/ctx.media 同源）
+  const mediaCwd = opts.cwd ?? bucketOf(opts.sender)?.cfg.cwd;
   let any = false;
 
   for (const body of bodies) {
-    // 无媒体标记 ⇒ 一条文本发完即可（**要先去指令和首尾空白**，
-    // 否则 parseOutbound 切出的 '前缀 ' / ' 后缀' 会带着空格发出去）
-    if (!containsMedia(body)) {
-      const clean = stripDirectives(body);
-      if (clean && (await sendViaOutboundChannel({ text: clean }, opts, chOpts))) any = true;
-      continue;
-    }
-
-    // 有媒体 ⇒ 按原顺序交替发（文本段/媒体段各走各的通道）
+    // 统一走 parseOutbound：无媒体时它本就返回单段 `{ type:'text', text: body }`，
+    // 不必再单独判 containsMedia —— 两套判定并存迟早漂移。
     for (const seg of parseOutbound(body)) {
       if (seg.type === 'text') {
+        // 过 stripDirectives：去 [RECALL]/[rf:] 残留 + 去首尾空白（与 sendRichOutbound 同口径）
         const clean = stripDirectives(seg.text);
         if (clean && (await sendViaOutboundChannel({ text: clean }, opts, chOpts))) any = true;
       } else {
         // `qqbot-media://` 是素材引用协议，不是相对路径 —— 直接当 url 传，
-        // 否则 resolveSource 会把它拼到 cwd 上变成一个不存在的文件路径。
-        const isMediaRef = seg.source.startsWith('qqbot-media://');
+        // 否则 resolveSource 会把它拼到 cwd 上变成一个不存在的文件路径。忽略大小写。
+        const isMediaRef = /^qqbot-media:\/\//i.test(seg.source);
         const resolved = isMediaRef
           ? ({ kind: 'url', url: seg.source } as const)
-          : resolveSource(seg.source, opts.cwd);
+          : resolveSource(seg.source, mediaCwd);
         const payload =
           resolved.kind === 'url'
             ? { url: resolved.url, kind: seg.kind }
