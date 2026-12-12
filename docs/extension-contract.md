@@ -509,6 +509,100 @@ export function onSent({ ok, text, failedBlocks, error, killed }) {
 | `error` | 最后一个错误文本 |
 | `killed` | 被扩展 `annihilate` 掉（此时 `ok=false`） |
 
+### 出站扩展新增：`ctx.kernel` 与 `ctx.send({ runChain })`（2026-12-12 · issue #135）
+
+#### ① `ctx.kernel` 终于有值了
+
+以前 `configureOutboundExtensions` 只接了 `dataRoot / logger / owner / apiCall`，**漏传 `kernel`**
+（入站、命令、工具三套都在传）⇒ 出站扩展读 `ctx.kernel` 恒为 `undefined`，拿不到宿主注册的服务。
+
+现在补上了，口径与另外三套一致：**本实例的 cordis Context**。
+
+```js
+export default async (ctx, next) => {
+  const meme = ctx.kernel?.get?.('dshMeme');   // 宿主服务
+  ...
+  return next();
+};
+```
+
+**优先级**：调用方显式传的 `opts.kernel` > 桶里配置的 > `undefined`。
+（显式传 `{ kernel: undefined }` 也按「没传」处理，不会把桶里的抹掉。）
+
+#### ② `ctx.send(text, { runChain: true })`：补发时重新过链
+
+**默认行为不变**：`ctx.send()` 直接走 `sendViaOutboundChannel`，**不跑出站链**
+——这是**有意的防递归设计**（链里的扩展自己再调 `send` 会无限套娃）。
+
+但「拆条补发」场景下这就成了问题：扩展 A 把一条回复拆成多条、用 `ctx.send` 补发，
+后续分条里的 `[表情:]` / `[MEDIA:]` **下游扩展（扩展 B）看不到**，
+于是方括号字面量原样发出去。
+
+> **⚠️ 顺序陷阱（必读）**：在 `onOutbound` 里 `await ctx.send(...)` 会**立刻**把内容发到 QQ，
+> 而 `ctx.text` 本身要等整条链返回后才由外层 `sendRichOutboundNow` 发送。所以：
+>
+> ```js
+> // ❌ 错的：用户会收到 parts[1], parts[2], …, parts[0]（第一段跑到最后）
+> ctx.rewrite(parts[0]);
+> for (const p of parts.slice(1)) await ctx.send(p, { runChain: true });
+> return next();
+> ```
+>
+> 而且外层有 **8 秒硬超时**（`EXT_HOOK_TIMEOUT_MS`）：后续分条里多次上传图片一旦超时，
+> 外层会拿**未改写的原文**再发一遍，导致重复发送。
+
+**正确写法：接管整条发送，按序全发完再清空原正文**
+
+```js
+// 扩展 A：拆条
+export default async (ctx, next) => {
+  if (ctx.phase !== 'send') return next();       // 只在正文发送前做，别在 turnEnd 重发
+  const parts = split(ctx.text);
+  if (parts.length <= 1) return next();
+
+  for (const p of parts) {
+    await ctx.send(p, { runChain: true });       // ← 按原顺序全部走子链，下游 B 都能处理
+  }
+  ctx.rewrite('');                               // ← 清空原正文，避免外层重复发送
+  return next();
+};
+```
+
+> `ctx.rewrite('')` + `return next()` 比 `annihilate()` 安静：外层看到空正文直接静默结束，
+> 不会额外打一条 `logger.error`。
+
+**更省事的替代**：单纯拆条（不依赖下游看到补发内容）用 `ctx.transform(fn)` 更合适 ——
+它在**链尾**执行（下游 `01-meme` 已把 `[MEDIA:]` 改写完），天然保序，自带 500ms 间隔和分块。
+
+**三条安全线（自动生效）**：
+
+| 机制 | 作用 |
+| --- | --- |
+| **自动跳过调用方自己** | 否则 `A → send(runChain) → 链又跑 A` = 死循环 |
+| **重入深度上限 8 层** | 超了直接放弃 + `logger.warn`，不抛 |
+| **只调 `runOutboundChain`，不碰 `sendRichOutbound`** | 后者有按 peer 串行的队列锁，在 send 阶段同步 await 会和外层自己死锁 |
+
+**跑完链之后的处理**：
+
+1. **优先用 `result.messages`** —— 下游若调过 `ctx.transform(fn)` 拆分，结果只在 messages 里，
+   只读 `result.text` 会让 transform 静默失效。**注意**：`messages: []` 表示「明确丢弃」，
+   此时返回 `false` 且**不会回退发原文**（判的是 `!== undefined`，不是 `.length`）；
+2. 按 `parseOutbound` 拆段：**媒体段 → `sender.sendMedia`**、**文本段 → `stripDirectives` 去指令去空白**；
+3. `qqbot-media://` 当素材引用（忽略大小写，不拼 cwd）；其它相对路径按运行选项或插件配置的 `cwd`（`opts.cwd`）解析；
+4. 被 `annihilate` ⇒ 返回 `false` 且不发。
+
+**执行范围（重要）**：`runChain: true` 是**从头重跑整条出站链**（跳过调用方自己与
+`skipExtensions`），**不是**「只跑排在调用方后面的下游扩展」。
+若有扩展 `00-prefix` 排在调用方 `01-split` 前面，`00-prefix` 会**再跑一次** ——
+需要时用 `skipExtensions` 显式跳过。
+
+**可选参数**：
+
+| 参数 | 说明 |
+| --- | --- |
+| `skipExtensions?: string[]` | 再追加要跳过的扩展名。外层 `opts.skipExtensions` 会**自动继承**（不会被覆盖掉），所以 turnEnd 重发趟屏蔽的扩展不会在子链里复活 |
+| `preferText?: boolean` | 同旧语义：纯文本走 `sendText` 而不是 `sendMarkdown` |
+
 ### `list_stickers` 默认精简（2026-11-11）
 
 返回项现在带 **`id`**，`desc` 默认**截到 60 字**（省 token）。
