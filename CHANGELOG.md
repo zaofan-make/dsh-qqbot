@@ -1,3 +1,43 @@
+## 1.13.57 (2026-12-13)
+
+### 一句话：**提前适配 DSH 0.3.0-alpha.1** —— 工具条件可见性换新 API，同时 0.2.2 线行为一字不变
+
+### ① 工具条件可见性：三路探测（不破坏老宿主）
+
+DSH 0.3（实际从 0.2.3-alpha.2 起）移除了 `ctx.tools.resolve()` 与 `register(tool, { when })` 的第二参数，
+新增 `ctx.tools.include()` 与 `AgentToolRegistry`。旧探测只看 `resolve` ⇒ 在 0.3 上恒 `false`，
+**静默**退化成「挂载时判一次」，日志里也看不出原因。
+
+现在按宿主能力分三档：
+
+| 档位 | 判据 | 行为 |
+| --- | --- | --- |
+| `when` | 有 `ctx.tools.resolve` | 0.2.2 线，照旧步骤级重算（行为一字不变） |
+| `agent-registry` | 有 `include` + 运行时拿到 `AgentToolRegistry` | 0.3 线，按 Agent `set()` 可见集合 |
+| `mount-time` | 其余 | 更老宿主，挂载时判一次（既有兜底） |
+
+- `AgentToolRegistry` 从 **`@deepseek-ai/dsh-tools/pipeline`** 加载（主入口只有 `export type`，没有运行时导出）
+- 拿不到 agent 就不启用 agent-registry（`getAll(scope)` 对没 `set()` 过的 Agent 返回空 ⇒ 会把工具全抹掉）
+- 挂载代次：并发重挂只认最新一次，`set()` 失败按代次清空（`set(agent, [])`）保持 fail-closed
+- `enabled(env)` 与 `run(args, env)` 共用 `resolveRouteForAgent()`，provider/model 同源
+- 同步快路径 + 0.3 启动预热：全同步的 `enabled` 零 await，第 1 步不会抖工具表
+- 多实例：`mgrForMount` 统一 `findManagerByRoot(extRoot)` 优先，防串到别的 Bot
+
+### ② 0.2.2 线零影响
+
+运行时实测：`register` ✓ `resolve` ✓ `restrict` ✓ / `include` ✗ `AgentToolRegistry` ✗ ⇒ 判 `when`，
+走的是原来那条最精确的路。0.2.2 上不产生任何额外 `await`、不加载任何新模块。
+
+### ③ 文档
+
+新增 `docs/UPGRADE-0.3.0.md`：逐篇清单（0.2.3-alpha.1 → 0.3.0-alpha.1，共 82 篇）、真实依赖面、
+破坏点、能力对照、复核无影响的 10 项、以及实跑 0.3 时优先冒烟的 4 条路径。
+
+### 验证
+
+`tsc` ✓；`tool-visibility.test.ts` 27 passed；全量 946 passed / 3 failed（3 个均为既有环境项：
+缺 `~/.dsh/models/bge-small-zh` 的 classify-accuracy / four-source、idle-evictor 时序）。
+
 ## 1.13.56 (2026-12-12)
 
 ### 一句话：**出站扩展的两处真 bug** —— 拆条补发的后续分条进不了下游扩展；兄弟分支补发会相乘刷屏
