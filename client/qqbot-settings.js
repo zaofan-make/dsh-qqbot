@@ -3157,6 +3157,58 @@ var QQS_V2_CSS = [
   // 触控端点过不粘住悬停色
   '@media (hover:none){.qqs-btn:hover{background:var(--qqs-card);border-color:var(--qqs-border);color:var(--qqs-text)}.qqs-card:hover{box-shadow:none}#qqs-dock-ball:hover{transform:none}}',
 
+  // ③ dock 面板：覆盖 DOCK_CSS 里写死的亮色
+  '#qqs-dock-ball{background:linear-gradient(160deg,#7a6cf0,#5b4bd6)}',
+  '#qqs-dock-panel{background:var(--qqs-dock-panel);border-color:var(--qqs-primary-border);box-shadow:var(--qqs-shadow-2);color:var(--qqs-text)}',
+  '#qqs-dock-panel .dk-h{background:linear-gradient(90deg,var(--qqs-primary-bg),transparent);color:var(--qqs-primary-fg);border-bottom-color:var(--qqs-border-light)}',
+  '#qqs-dock-panel .dk-b{color:var(--qqs-text)}',
+  '#qqs-dock-panel .dk-tab{border-bottom-color:var(--qqs-border)}',
+  '#qqs-dock-panel .dk-tab button{color:var(--qqs-text2)}',
+  '#qqs-dock-panel .dk-tab button.on{color:var(--qqs-primary-fg);border-bottom-color:var(--qqs-primary)}',
+  '#qqs-dock-panel.dk-full .dk-tab{background:var(--qqs-dock-panel)}',
+  '#qqs-dock-panel select.qqs-sel,#qqs-dock-panel input.qqs-txt,#qqs-dock-panel textarea.qqs-txt{color:var(--qqs-text);background:var(--qqs-input);border-color:var(--qqs-border)}',
+  '#qqs-dock-panel select.qqs-sel:focus,#qqs-dock-panel input.qqs-txt:focus,#qqs-dock-panel textarea.qqs-txt:focus{border-color:var(--qqs-primary);box-shadow:var(--qqs-focus)}',
+  '#qqs-dock-panel input,#qqs-dock-panel select,#qqs-dock-panel textarea{accent-color:var(--qqs-primary)}',
+  '#qqs-dock-panel .dk-btn{background:var(--qqs-primary-bg);color:var(--qqs-primary-fg);border-color:var(--qqs-primary-border)}',
+  '#qqs-dock-panel .dk-btn.ok{background:var(--qqs-success-bg);color:var(--qqs-success);border-color:var(--qqs-success-border)}',
+  '#qqs-dock-panel .dk-btn.no{background:var(--qqs-danger-bg);color:var(--qqs-danger);border-color:var(--qqs-danger-border)}',
+  '#qqs-dock-panel .dk-msg,#qqs-dock-panel .dk-empty{color:var(--qqs-text3)}',
+  '#qqs-dock-panel .dk-list{border-color:var(--qqs-border-light);background:var(--qqs-card)}',
+  '#qqs-dock-panel .dk-item{border-bottom-color:var(--qqs-border-light)}',
+  // DOCK_CSS2：聊天区 / 输入框 / @ 弹层
+  '#qqs-dock-panel .dk-chat-box{background:var(--qqs-chat-bg);border-color:var(--qqs-border-light)}',
+  '#qqs-dock-panel .dk-chat-box::-webkit-scrollbar-thumb{background:var(--qqs-scroll)}',
+  '#qqs-dock-panel .dk-cmeta,#qqs-dock-panel .dk-chat-top,#qqs-dock-panel .dk-chat-bottom,#qqs-dock-panel .dk-at-empty{color:var(--qqs-text3)}',
+  '#qqs-dock-panel .dk-cbubble a.dk-link{color:var(--qqs-link)}',
+  '#qqs-dock-panel .dk-crow.out .dk-cbubble a.dk-link{color:#eaf3ff}',
+  '#qqs-dock-panel .dk-crow.in .dk-cbubble{background:var(--qqs-bubble-in);border-color:var(--qqs-border);color:var(--qqs-text)}',
+  '#qqs-dock-panel .dk-file,#qqs-dock-panel .dk-file:hover{background:var(--qqs-file-bg);border-color:var(--qqs-file-border);color:var(--qqs-file-fg)}',
+  '#qqs-dock-panel .dk-ctag{color:var(--qqs-file-fg);background:var(--qqs-file-bg);border-color:var(--qqs-file-border)}',
+  '#qqs-dock-panel .dk-composer{border-color:var(--qqs-border);background:var(--qqs-input)}',
+  '#qqs-dock-panel .dk-composer textarea{color:var(--qqs-text)}',
+  '#qqs-dock-panel .dk-at-pop{background:var(--qqs-panel);border-color:var(--qqs-border)}',
+  '#qqs-dock-panel .dk-at-item{color:var(--qqs-text)}',
+  '#qqs-dock-panel .dk-at-item.on,#qqs-dock-panel .dk-at-item:hover{background:var(--qqs-at-hover);color:var(--qqs-primary-fg)}',
+
+  // ④ 审批/提问浮层：覆盖 AP_FLOAT_CSS
+  '#qqs-ap-float{background:var(--qqs-panel);border-color:var(--qqs-primary-border);box-shadow:var(--qqs-shadow-2);color:var(--qqs-text)}',
+  '#qqs-ap-float .ap-h{background:linear-gradient(90deg,var(--qqs-primary-bg),transparent);color:var(--qqs-primary-fg);border-bottom-color:var(--qqs-border-light)}',
+  '#qqs-ap-float .ap-b{color:var(--qqs-text)}',
+  '#qqs-ap-float .ap-b .ap-r{color:var(--qqs-text2)}',
+  '#qqs-ap-float .ap-ok{background:var(--qqs-success-bg);color:var(--qqs-success);border-color:var(--qqs-success-border)!important}',
+  '#qqs-ap-float .ap-no{background:var(--qqs-danger-bg);color:var(--qqs-danger);border-color:var(--qqs-danger-border)!important}',
+  '#qqs-ap-float .qs-opt{background:var(--qqs-primary-bg);color:var(--qqs-primary-fg);border-color:var(--qqs-primary-border)!important}',
+  '#qqs-ap-float .ap-c,#qqs-ap-float .ap-done{color:var(--qqs-text3)}',
+
+  // ⑤ 暗色兜底：dock/浮层里 innerHTML 拼出来的内联灰字/浅底（原样字面量，按字串匹配）
+  //   P1 codemod 把这些字面量换成 var() 后即可删除本段。
+  'body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#333"],body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#343a40"],body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#495057"]{color:var(--qqs-text)!important}',
+  'body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#555"],body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#666"],body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#777"]{color:var(--qqs-text2)!important}',
+  'body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#888"],body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#999"],body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#aaa"],body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#bbb"],body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#868e96"],body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#adb5bd"],body[data-ds-dark-theme] #qqs-ap-float [style*="color:#999"]{color:var(--qqs-text3)!important}',
+  'body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#4a3a9f"],body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#7c6bd6"],body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#7c6cf0"]{color:var(--qqs-primary-fg)!important}',
+  'body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#c23131"],body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#e03131"]{color:var(--qqs-danger)!important}',
+  'body[data-ds-dark-theme] #qqs-dock-panel [style*="background:#fff"],body[data-ds-dark-theme] #qqs-dock-panel [style*="background:#faf8ff"],body[data-ds-dark-theme] #qqs-dock-panel [style*="background:#fafbff"],body[data-ds-dark-theme] #qqs-dock-panel [style*="background:#f8f6ff"],body[data-ds-dark-theme] #qqs-dock-panel [style*="background:#f6fdf6"],body[data-ds-dark-theme] #qqs-dock-panel [style*="background:#f6f8fa"],body[data-ds-dark-theme] #qqs-dock-panel [style*="background:#f4f7ff"],body[data-ds-dark-theme] #qqs-dock-panel [style*="background:#f4f0ff"],body[data-ds-dark-theme] #qqs-dock-panel [style*="background:#f1f3f5"]{background:var(--qqs-card-hi)!important}',
+
 ].join('')
 /** v2 样式层：注入一次，并始终保持在 <head> 末尾（每个 ensure*Css 之后都调一次，幂等） */
 function ensureV2Css() {
