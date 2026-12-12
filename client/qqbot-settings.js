@@ -3461,6 +3461,36 @@ var QQS_V2_CSS = [
   '}',
   '@media (max-width:599px){.qqs-acct{padding:10px 12px}.qqs-gbody{padding:2px 12px 6px}.qqs-frow input.qqs-inp:not([type=checkbox]):not([type=radio]):not([type=number]){width:120px!important}}',
   '@media (prefers-reduced-motion:reduce){.qqs-htab,.qqs-gchev,input[type=checkbox].qqs-inp.qqs-switch,input[type=checkbox].qqs-inp.qqs-switch::after{transition:none!important}}',
+  'html .qqs-ext-tip{background:var(--qqs-card-solid)!important;border-color:var(--qqs-border)!important;color:var(--qqs-text)!important}',
+  'html .qqs-ext-tip code{background:transparent}',
+  'html .qqs-mk-card{background:var(--qqs-card)!important;color:var(--qqs-text)!important;border-color:var(--qqs-border)!important}',
+  'html .qqs-mk-card:hover{border-color:var(--qqs-primary)!important}',
+  'html .qqs-mk-cover,html .qqs-mk-cover-ph{background:var(--qqs-card-solid)!important;color:var(--qqs-text3)!important}',
+  'html .qqs-mk-name{color:var(--qqs-text)!important}html .qqs-mk-meta{color:var(--qqs-text3)!important}html .qqs-mk-desc{color:var(--qqs-text2)!important}',
+  'html .qqs-mk-tag{border-color:var(--qqs-border)!important;color:var(--qqs-text2)!important}',
+  'html .qqs-mk-search,html .qqs-mk-ghost{background:var(--qqs-input)!important;color:var(--qqs-text)!important;border-color:var(--qqs-border)!important}',
+  'html .qqs-mk-search::placeholder{color:var(--qqs-text3)!important}',
+  'html .qqs-mk-search:focus{border-color:var(--qqs-primary)!important;box-shadow:0 0 0 2px var(--qqs-primary-border)!important}',
+  'html .qqs-mk-btn{background:var(--qqs-primary)!important;border-color:var(--qqs-primary)!important}html .qqs-mk-btn:hover{background:var(--qqs-primary-hover)!important}',
+  'html .qqs-mk-ghost:hover{border-color:var(--qqs-primary)!important;color:var(--qqs-primary-fg)!important}',
+  'html .qqs-mk-link{color:var(--qqs-primary-fg)!important;border-bottom-color:var(--qqs-primary-border)!important}',
+  '.qqs-ext button{white-space:nowrap}',
+  '.qqs-ext-tabs{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;-webkit-overflow-scrolling:touch}.qqs-ext-tabs::-webkit-scrollbar{display:none}.qqs-ext-tabs>button{flex:0 0 auto}',
+  '@media (max-width:599px){.qqs-ext{padding:12px!important}.qqs-mk-proxy{max-width:none!important;flex:1 1 160px}}',
+  '@media (max-width:599px){',
+  '#qqs-dock-panel:not(.dk-full){left:0!important;right:0!important;bottom:0!important;top:auto!important;width:100%!important;max-width:100%!important;max-height:85vh!important;max-height:85dvh!important;border-radius:16px 16px 0 0!important;border-bottom:none!important}',
+  '#qqs-dock-panel:not(.dk-full) .dk-b{padding-bottom:calc(10px + env(safe-area-inset-bottom,0px))}',
+  '#qqs-dock-panel .dk-h{flex-wrap:wrap;row-gap:6px;padding:8px 10px}',
+  '#qqs-dock-panel .dk-h .dk-title{white-space:nowrap;flex:0 0 auto}',
+  '#qqs-dock-panel .dk-h select.qqs-sel{flex:1 1 0;min-width:0;max-width:none!important}',
+  '#qqs-dock-panel .dk-h .dk-sp{display:none}',
+  '#qqs-dock-panel .dk-h .dk-msg{order:10;flex:1 0 100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12px!important}',
+  '#qqs-dock-panel .dk-h .dk-btn{flex:0 0 auto}',
+  '#qqs-dock-panel .dk-det{flex-wrap:nowrap!important;padding:4px 10px!important;overflow:hidden}',
+  '#qqs-dock-panel .dk-det .dk-sid,#qqs-dock-panel .dk-det .dk-det-src{display:none}',
+  '#qqs-dock-panel .dk-det .dk-det-hit{flex:1 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+  '#qqs-dock-panel .dk-det>span:first-child,#qqs-dock-panel .dk-det .dk-btn{flex:0 0 auto;white-space:nowrap}',
+  '}',
 ].join('')
 /** v2 样式层：注入一次，并始终保持在 <head> 末尾（每个 ensure*Css 之后都调一次，幂等） */
 function ensureV2Css() {
@@ -5588,9 +5618,9 @@ function ensureV2Css() {
         var h = panel.querySelector('.dk-h')
         if (!h) return
         var opts = state.accts.map(function (a) { return '<option value="' + esc(a.ns) + '"' + (a.ns === state.ns ? ' selected' : '') + '>' + esc(a.ns) + (a.appId ? ' (' + a.appId + ')' : '') + (a.disabled ? ' [停用]' : '') + '</option>' }).join('')
-        h.innerHTML = '<span>🛡 QQ 群管理台</span>'
+        h.innerHTML = '<span class="dk-title">🛡 QQ 群管理台</span>'
           + '<select class="qqs-sel" id="dk-ns" style="max-width:220px">' + (opts || '<option value="">无账号(去账号页添加)</option>') + '</select>'
-          + '<span style="flex:1"></span>'
+          + '<span class="dk-sp" style="flex:1"></span>'
           + '<span class="dk-msg" id="dk-headmsg" style="color:#888;font-size:12px">直连 QQ 官方 · 面板操作 = 主人直发</span>'
           // ★ 2026-12-13 入口 B：手机上会话页签「QQ 扩展功能」点不到 → 这里直达设置页「扩展」页签（拿不到 pluginNavigation 就不显示）
           + (qqsPluginNav() ? '<button class="dk-btn" id="dk-extnav" title="扩展功能（打开设置页「扩展」页签）">🧩</button>' : '')
@@ -8135,11 +8165,11 @@ function ensureV2Css() {
         if (hit) {
           hitTxt = (hit.scope === 'group' ? '群「' : '私聊「') + esc((hit.name || '') + '」' + (hit.ns ? ' [' + hit.ns + ']' : '')) + (hit.peerId ? ' · ' + hit.peerId.slice(0, 10) + '…' : '')
         }
-        d.innerHTML = '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:6px 14px;background:#f4f0ff;border-bottom:1px solid #efe8ff;font-size:12px;color:#4a3a9f">'
+        d.innerHTML = '<div class="dk-det" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:6px 14px;background:#f4f0ff;border-bottom:1px solid #efe8ff;font-size:12px;color:#4a3a9f">'
           + '<span style="font-weight:700">📡 当前会话</span>'
-          + '<span style="color:#666">来源:' + esc(srcLbl) + '</span>'
-          + (sids ? '<code style="font-size:11px;background:#fff;border:1px solid #e3d9ff;border-radius:5px;padding:1px 6px">' + esc(sids.slice(0, 36)) + (sids.length > 36 ? '…' : '') + '</code>' : '<span style="color:#999">(无)</span>')
-          + '<span style="color:#2f9e44">→ ' + hitTxt + '</span>'
+          + '<span class="dk-det-src" style="color:#666">来源:' + esc(srcLbl) + '</span>'
+          + (sids ? '<code class="dk-sid" style="font-size:11px;background:#fff;border:1px solid #e3d9ff;border-radius:5px;padding:1px 6px">' + esc(sids.slice(0, 36)) + (sids.length > 36 ? '…' : '') + '</code>' : '<span style="color:#999">(无)</span>')
+          + '<span class="dk-det-hit" style="color:#2f9e44">→ ' + hitTxt + '</span>'
           + '<button class="dk-btn" id="dk-redetect" style="padding:1px 8px;font-size:11px;margin-left:auto">🔄 重查</button>'
           + '</div>'
         var btn = d.querySelector('#dk-redetect')
@@ -8512,7 +8542,7 @@ function ensureV2Css() {
             })))
       }
 
-      return h('div', { className: 'qqs-root', style: S.wrap },
+      return h('div', { className: 'qqs-root qqs-ext', style: S.wrap },
         // 头部
         h('div', { style: S.head },
           h('div', null,
@@ -8523,6 +8553,7 @@ function ensureV2Css() {
 
         // ★ 2026-11-16 主人要求：加一段「怎么写扩展」的提醒（可折叠，默认收起）
         h('details', {
+          className: 'qqs-ext-tip',
           style: { margin: '0 0 12px', padding: '10px 12px', border: '1px solid var(--border-weak, #e5e5e5)', borderRadius: 8, background: 'var(--bg-weak, #fafafa)', fontSize: 12.5, lineHeight: 1.7 },
         },
           h('summary', { style: { cursor: 'pointer', fontWeight: 600, outline: 'none' } },
@@ -8554,7 +8585,7 @@ function ensureV2Css() {
 
         // 页签
 
-        h('div', { style: S.tabs },
+        h('div', { className: 'qqs-ext-tabs', style: S.tabs },
           tabBtn(S, '市场', 'market', tab, setTab, marketCount),
           tabBtn(S, '内置扩展', 'builtin', tab, setTab, builtinTotal),
           tabBtn(S, '扩展包', 'packs', tab, setTab, packList.length),
@@ -8728,7 +8759,7 @@ function ensureV2Css() {
           control = h('select', { style: S.fieldInput, value: val === undefined ? '' : val,
             onChange: function (e) { upd(e.target.value) } },
             normOpts.map(function (o) {
-              return h('option', { key: o.v, value: o.v, style: { background: '#2a2a2e', color: '#e8e8ea' } }, o.t)
+              return h('option', { key: o.v, value: o.v, style: { background: 'var(--qqs-input,#2a2a2e)', color: 'var(--qqs-text,#e8e8ea)' } }, o.t)
             }))
         }
       } else if (f.type === 'list') {
@@ -8837,7 +8868,7 @@ function ensureV2Css() {
             value: filter,
             onChange: function (e) { setFilter(e.target.value) },
           }),
-          h('span', { style: { fontSize: 11.5, color: 'var(--dsw-alias-text-secondary, #9a9aa0)' } },
+          h('span', { style: { fontSize: 11.5, color: 'var(--dsw-alias-text-secondary, var(--qqs-text3,#9a9aa0))' } },
             shown.length + ' / ' + rows.length + ' 个扩展')),
 
         shown.length === 0
@@ -8848,19 +8879,19 @@ function ensureV2Css() {
                   // 名字
                   h('span', { style: { fontWeight: 500, minWidth: 150, opacity: r.disabled ? 0.5 : 1 } }, r.id),
                   // 类型
-                  h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-text-secondary, #9a9aa0)', minWidth: 68 } }, r.kindLabel || ''),
+                  h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-text-secondary, var(--qqs-text3,#9a9aa0))', minWidth: 68 } }, r.kindLabel || ''),
                   // 来源
-                  h('span', { style: Object.assign({}, S.settingFrom, r.isPack ? { border: '1px solid ' + 'var(--dsw-alias-accent, #5b8def)' } : {}) }, r.from),
+                  h('span', { style: Object.assign({}, S.settingFrom, r.isPack ? { border: '1px solid ' + 'var(--dsw-alias-accent, var(--qqs-primary,#6b5ae6))' } : {}) }, r.from),
                   // 已配置标记
-                  r.hasSettings ? h('span', { style: { fontSize: 10.5, color: 'var(--dsw-alias-accent, #5b8def)' } }, '⚙ ' + (r.settingsTitle || '可配置')) : null,
+                  r.hasSettings ? h('span', { style: { fontSize: 10.5, color: 'var(--dsw-alias-accent, var(--qqs-primary,#6b5ae6))' } }, '⚙ ' + (r.settingsTitle || '可配置')) : null,
                   // 右侧操作
                   h('span', { style: { marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 8 } },
                     r.hasSettings
                       ? h('button', {
-                          style: { padding: '3px 12px', fontSize: 12, borderRadius: 5, border: '1px solid var(--dsw-alias-accent, #5b8def)', background: 'transparent', color: 'inherit', cursor: 'pointer' },
+                          style: { padding: '3px 12px', fontSize: 12, borderRadius: 5, border: '1px solid var(--dsw-alias-accent, var(--qqs-primary,#6b5ae6))', background: 'transparent', color: 'inherit', cursor: 'pointer' },
                           onClick: function () { onOpen({ kind: r.kind, file: r.name }) },
                         }, '设置')
-                      : h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-text-secondary, #9a9aa0)' } }, '—'),
+                      : h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-text-secondary, var(--qqs-text3,#9a9aa0))' } }, '—'),
                     // 启停开关
                     h('label', { style: { display: 'flex', alignItems: 'center', gap: 5, fontSize: 11.5, cursor: toggling ? 'wait' : 'pointer', opacity: toggling ? 0.6 : 1 } },
                       h('input', {
@@ -8869,7 +8900,7 @@ function ensureV2Css() {
                         disabled: !!toggling,
                         onChange: function (e) { onToggle({ kind: r.kind, file: r.name, enabled: e.target.checked }) },
                       }),
-                      r.disabled ? h('span', { style: { color: 'var(--dsw-alias-text-secondary, #9a9aa0)' } }, '已停用') : h('span', null, '启用'))))
+                      r.disabled ? h('span', { style: { color: 'var(--dsw-alias-text-secondary, var(--qqs-text3,#9a9aa0))' } }, '已停用') : h('span', null, '启用'))))
               })))
     }
 
@@ -9021,14 +9052,14 @@ function ensureV2Css() {
     function renderMarket(S, market, loading, search, setSearch, onInstall, onRemove, busyId, proxyInput, setProxyInput, onSaveProxy, savingProxy) {
       ensureMarketCss()
       var S2 = {
-        card: { border: '1px solid var(--dsw-alias-border, #3a3a40)', borderRadius: 10, overflow: 'hidden', padding: '0 0 14px 0', display: 'flex', flexDirection: 'column', gap: 8, height: '100%', boxSizing: 'border-box', background: 'var(--dsw-alias-bg-primary, #252528)' },
-        cardHead: { display: 'flex', alignItems: 'baseline', gap: 9, flexWrap: 'wrap', padding: '12px 16px 8px', borderBottom: '1px solid var(--dsw-alias-border, #3a3a40)' },
+        card: { border: '1px solid var(--dsw-alias-border, var(--qqs-border,#3a3a40))', borderRadius: 10, overflow: 'hidden', padding: '0 0 14px 0', display: 'flex', flexDirection: 'column', gap: 8, height: '100%', boxSizing: 'border-box', background: 'var(--dsw-alias-bg-primary, var(--qqs-card,#252528))' },
+        cardHead: { display: 'flex', alignItems: 'baseline', gap: 9, flexWrap: 'wrap', padding: '12px 16px 8px', borderBottom: '1px solid var(--dsw-alias-border, var(--qqs-border,#3a3a40))' },
         cardName: { fontSize: 13.5, fontWeight: 600 },
         cardVer: { fontSize: 11 },
         cardDesc: { fontSize: 12, lineHeight: 1.6, margin: '0 16px', display: '-webkit-box', WebkitLineClamp: 3, WebkitBoxOrient: 'vertical', overflow: 'hidden' },
-        tag: { fontSize: 10.5, padding: '1px 7px', borderRadius: 4, border: '1px solid var(--dsw-alias-border, #3a3a40)', color: 'var(--dsw-alias-text-secondary, #9a9aa0)' },
-        btnInstall: { padding: '4px 14px', fontSize: 12, borderRadius: 5, border: '1px solid var(--dsw-alias-accent, #5b8def)', background: 'var(--dsw-alias-accent, #5b8def)', color: '#fff', cursor: 'pointer' },
-        btnGhost: { padding: '4px 14px', fontSize: 12, borderRadius: 5, border: '1px solid var(--dsw-alias-border, #3a3a40)', background: 'transparent', color: 'inherit', cursor: 'pointer' },
+        tag: { fontSize: 10.5, padding: '1px 7px', borderRadius: 4, border: '1px solid var(--dsw-alias-border, var(--qqs-border,#3a3a40))', color: 'var(--dsw-alias-text-secondary, var(--qqs-text3,#9a9aa0))' },
+        btnInstall: { padding: '4px 14px', fontSize: 12, borderRadius: 5, border: '1px solid var(--dsw-alias-accent, var(--qqs-primary,#6b5ae6))', background: 'var(--dsw-alias-accent, var(--qqs-primary,#6b5ae6))', color: '#fff', cursor: 'pointer' },
+        btnGhost: { padding: '4px 14px', fontSize: 12, borderRadius: 5, border: '1px solid var(--dsw-alias-border, var(--qqs-border,#3a3a40))', background: 'transparent', color: 'inherit', cursor: 'pointer' },
       }
       if (loading) return h('div', { style: S.hint }, '正在读取市场索引…')
       var err = market && market.indexErr
@@ -9061,9 +9092,9 @@ function ensureV2Css() {
             style: {
               width: 320, maxWidth: '50%', boxSizing: 'border-box',
               padding: '7px 12px', fontSize: 12.5, borderRadius: 16,
-              border: '1px solid var(--dsw-alias-border, #45454c)',
-              background: 'var(--dsw-alias-bg-primary, #252528)',
-              color: 'var(--dsw-alias-text-primary, #e8e8ea)',
+              border: '1px solid var(--dsw-alias-border, var(--qqs-border,#45454c))',
+              background: 'var(--dsw-alias-bg-primary, var(--qqs-card,#252528))',
+              color: 'var(--dsw-alias-text-primary, var(--qqs-text,#e8e8ea))',
               colorScheme: 'dark', outline: 'none',
             },
             className: 'qqs-mk-search',
@@ -9071,14 +9102,14 @@ function ensureV2Css() {
             value: search,
             onChange: function (e) { setSearch(e.target.value) },
           }),
-          h('span', { style: { fontSize: 11.5, color: '#a8a8b2' } },
+          h('span', { style: { fontSize: 11.5, color: 'var(--qqs-text3,#a8a8b2)' } },
             shown.length + ' / ' + list.length + ' 个插件'),
-          h('span', { style: { marginLeft: 'auto', fontSize: 11, color: '#a8a8b2' } },
+          h('span', { style: { marginLeft: 'auto', fontSize: 11, color: 'var(--qqs-text3,#a8a8b2)' } },
             '已知 ' + installed.length + ' 个已安装')),
 
         // 代理配置（墙内访问 GitHub 需要）
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12, flexWrap: 'wrap' } },
-          h('span', { style: { fontSize: 11.5, color: '#a8a8b2' } }, '代理'),
+          h('span', { style: { fontSize: 11.5, color: 'var(--qqs-text3,#a8a8b2)' } }, '代理'),
           h('input', {
             className: 'qqs-mk-search qqs-mk-proxy',
             style: { width: 280, maxWidth: '50%', padding: '6px 11px', fontSize: 12, borderRadius: 14 },
@@ -9094,7 +9125,7 @@ function ensureV2Css() {
           }, savingProxy ? '保存中…' : '保存并重试'),
           market && market.proxy
             ? h('span', { style: { fontSize: 11, color: '#7ec87e' } }, '当前：' + market.proxy)
-            : h('span', { style: { fontSize: 11, color: '#a8a8b2' } }, '当前：直连'),
+            : h('span', { style: { fontSize: 11, color: 'var(--qqs-text3,#a8a8b2)' } }, '当前：直连'),
           err ? h('span', { style: { fontSize: 11, color: '#e07a7a', marginLeft: 'auto' } }, '索引读取失败') : null),
 
         err ? h('div', { style: S.errBox }, '索引读取失败：' + err) : null,
@@ -9236,10 +9267,10 @@ function ensureV2Css() {
 
     function extStyles() {
       var C = {
-        border: 'var(--dsw-alias-border, #8884)',
-        sub: 'var(--dsw-alias-text-secondary, #888)',
+        border: 'var(--dsw-alias-border, var(--qqs-border,#8884))',
+        sub: 'var(--dsw-alias-text-secondary, var(--qqs-text3,#888))',
         bg2: 'var(--dsw-alias-bg-secondary, rgba(127,127,127,.06))',
-        accent: 'var(--dsw-alias-accent, #5b8def)',
+        accent: 'var(--dsw-alias-accent, var(--qqs-primary,#6b5ae6))',
         text: 'inherit',
       }
       return {
@@ -9280,7 +9311,7 @@ function ensureV2Css() {
         settingTitle: { fontWeight: 500 },
         settingFrom: { fontSize: 11, color: C.sub, background: C.bg2, borderRadius: 4, padding: '1px 6px' },
         settingId: { fontSize: 11, color: C.sub, fontFamily: 'ui-monospace, Consolas, monospace', marginLeft: 'auto' },
-        empty: { fontSize: 12.5, color: 'var(--dsw-alias-text-secondary, #9a9aa0)', padding: '18px 4px', lineHeight: 1.7 },
+        empty: { fontSize: 12.5, color: 'var(--dsw-alias-text-secondary, var(--qqs-text3,#9a9aa0))', padding: '18px 4px', lineHeight: 1.7 },
         emptyHint: { fontSize: 11.5, opacity: .8, marginTop: 4 },
         hint: { fontSize: 12.5, color: C.sub, padding: 20 },
         errBox: { fontSize: 12.5, color: '#c33', padding: '10px 12px', border: '1px solid #c335', borderRadius: 8, marginBottom: 10 },
@@ -9292,15 +9323,15 @@ function ensureV2Css() {
         //   改成 minWidth:0 + width:100%（由 maxWidth 兜桌面宽度）+ 遮罩加 padding，
         //   maxHeight 用 calc(100vh - 24px) 对齐 padding，上下也不再各切一截。
         modalMask: { position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, width: '100vw', height: '100vh', background: 'rgba(0,0,0,.45)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 12, boxSizing: 'border-box', zIndex: 2147483000 },
-        modalBox: { background: 'var(--dsw-alias-bg-primary, #252528)', color: 'var(--dsw-alias-text-primary, #e8e8ea)', colorScheme: 'dark', borderRadius: 12, padding: '18px 20px', minWidth: 0, width: '100%', maxWidth: 640, maxHeight: 'calc(100vh - 24px)', overflow: 'auto', boxSizing: 'border-box', boxShadow: '0 16px 56px rgba(0,0,0,.5)', border: '1px solid ' + C.border },
+        modalBox: { background: 'var(--dsw-alias-bg-primary, var(--qqs-card,#252528))', color: 'var(--dsw-alias-text-primary, var(--qqs-text,#e8e8ea))', colorScheme: 'dark', borderRadius: 12, padding: '18px 20px', minWidth: 0, width: '100%', maxWidth: 640, maxHeight: 'calc(100vh - 24px)', overflow: 'auto', boxSizing: 'border-box', boxShadow: '0 16px 56px rgba(0,0,0,.5)', border: '1px solid ' + C.border },
         modalHead: { display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', marginBottom: 14, gap: 12 },
-        modalTitle: { fontSize: 15.5, fontWeight: 600, color: 'var(--dsw-alias-text-primary, #e8e8ea)' },
+        modalTitle: { fontSize: 15.5, fontWeight: 600, color: 'var(--dsw-alias-text-primary, var(--qqs-text,#e8e8ea))' },
         modalSub: { fontSize: 11.5, color: C.sub, marginTop: 3, fontFamily: 'ui-monospace, Consolas, monospace', wordBreak: 'break-all' },
         modalFoot: { display: 'flex', alignItems: 'center', gap: 12, marginTop: 18, paddingTop: 14, borderTop: '1px solid ' + C.border },
         field: { marginBottom: 14 },
         fieldLabel: { fontSize: 12.5, marginBottom: 6, display: 'flex', alignItems: 'center', gap: 6 },
         fieldHint: { fontSize: 11, color: C.sub, marginTop: 4 },
-        fieldInput: { width: '100%', boxSizing: 'border-box', padding: '7px 10px', fontSize: 12.5, borderRadius: 6, border: '1px solid ' + C.border, background: 'var(--dsw-alias-bg-primary, #252528)', color: 'var(--dsw-alias-text-primary, #e8e8ea)', fontFamily: 'inherit', colorScheme: 'dark' },
+        fieldInput: { width: '100%', boxSizing: 'border-box', padding: '7px 10px', fontSize: 12.5, borderRadius: 6, border: '1px solid ' + C.border, background: 'var(--dsw-alias-bg-primary, var(--qqs-card,#252528))', color: 'var(--dsw-alias-text-primary, var(--qqs-text,#e8e8ea))', fontFamily: 'inherit', colorScheme: 'dark' },
         secretTag: { fontSize: 10, color: C.sub, background: C.bg2, borderRadius: 4, padding: '1px 5px', fontWeight: 400 },
         btnPrimary: { padding: '7px 18px', fontSize: 13, borderRadius: 6, border: '1px solid ' + C.accent, background: C.accent, color: '#fff', cursor: 'pointer' },
         savedMsg: { fontSize: 12, color: '#4a4' },
