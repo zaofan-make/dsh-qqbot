@@ -1,0 +1,262 @@
+/**
+ * issue #135 回归测试
+ *
+ * 两个修复点：
+ *   ① 出站 ctx.kernel 一直是 undefined（configureOutboundExtensions 漏接线）
+ *   ② 拆条补发 ctx.send 绕过出站链（[表情:]/[MEDIA:] 到不了下游扩展）
+ *
+ * ⚠️ 扩展是独立 .mjs 模块，**访问不到测试里的局部变量** —— 跨模块数据一律经
+ *    globalThis 上的 Symbol 中转。
+ * ⚠️ 顺序：01 里 `await ctx.send({ runChain: true })` 是同步等待的，
+ *    所以下游扩展先看到补发内容、再看到主流程正文。
+ * ⚠️ 用例尽量合并（每个用例都要 loadOutboundExtensions → 动态 import，
+ *    全量并发时开销很重，会拖慢同批跑的 four-source 那类 CPU 密集型测试）。
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  configureOutboundExtensions,
+  loadOutboundExtensions,
+  registerOutboundOwner,
+  runOutboundChain,
+} from './ext-outbound.js';
+import type { Logger } from '../types.js';
+
+const logger: Logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+const KEY = 'qqbot.test.outbound-runchain';
+const slot = (): string => `globalThis[Symbol.for(${JSON.stringify(KEY)})]`;
+let root: string;
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'outbound-runchain-'));
+  Reflect.set(globalThis, Symbol.for(KEY), {});
+  // ⚠️ 必须先建桶：runOutboundChain 靠 opts.sender 反查 bucket，
+  //    查不到就 fail-closed 直通（扩展根本不会跑）。
+  configureOutboundExtensions({ dataRoot: root, logger });
+  vi.clearAllMocks();
+});
+
+afterEach(async () => {
+  await loadOutboundExtensions({ dataRoot: join(root, 'empty'), logger });
+  Reflect.deleteProperty(globalThis, Symbol.for(KEY));
+  rmSync(root, { recursive: true, force: true });
+});
+
+const getBus = (): Record<string, any> => (Reflect.get(globalThis, Symbol.for(KEY)) ?? {}) as Record<string, any>;
+
+const writeExt = (name: string, body: string): void => {
+  const dir = join(root, '.qqbot-extensions/outbound');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, name), body);
+};
+
+const makeSender = () => ({
+  sendText: vi.fn().mockResolvedValue(undefined),
+  sendMarkdown: vi.fn().mockResolvedValue(undefined),
+  sendMedia: vi.fn().mockResolvedValue(undefined),
+});
+
+const run = async (sender: ReturnType<typeof makeSender>, extra: Record<string, unknown> = {}) => {
+  registerOutboundOwner(root, sender);
+  return runOutboundChain('正文', {
+    source: 'assistant/message',
+    sender,
+    logger,
+    target: { scope: 'c2c', peerId: 'U1' },
+    ...extra,
+  });
+};
+
+/** 文本到底走了哪条通道（sendText 还是 sendMarkdown 取决于 preferText） */
+const sentTexts = (s: ReturnType<typeof makeSender>): unknown[] =>
+  [...s.sendText.mock.calls, ...s.sendMarkdown.mock.calls].map((c) => c[1]);
+
+describe('issue #135 · ctx.kernel 接线', () => {
+  it('桶里接好的 kernel 能到扩展；调用方显式传的优先', async () => {
+    const bucketKernel = { from: 'bucket' };
+    const callKernel = { from: 'call' };
+    configureOutboundExtensions({ dataRoot: root, logger, kernel: bucketKernel });
+
+    writeExt('01-kernel.mjs', `export default (ctx, next) => { (${slot()}.seen ||= []).push(ctx.kernel); return next(); };`);
+    const loaded = await loadOutboundExtensions({ dataRoot: root, logger });
+    expect(loaded.total).toBe(1);
+
+    await run(makeSender());
+    expect(getBus().seen[0]).toBe(bucketKernel);
+
+    // 同一个桶，调用方显式指定 → 以调用方为准
+    await run(makeSender(), { kernel: callKernel });
+    expect(getBus().seen[1]).toBe(callKernel);
+
+    // 显式传 { kernel: undefined } 不能把桶里的抹掉
+    await run(makeSender(), { kernel: undefined });
+    expect(getBus().seen[2]).toBe(bucketKernel);
+  });
+});
+
+describe('issue #135 · ctx.send({ runChain })', () => {
+  it('默认 false：补发不过链，[MEDIA:] 当纯文本直发', async () => {
+    writeExt(
+      '01-split.mjs',
+      `export default async (ctx, next) => {
+         if (ctx.text === '正文') await ctx.send('[MEDIA:image|https://example.com/a.png]');
+         return next();
+       };`,
+    );
+    writeExt('02-observe.mjs', `export default (ctx, next) => { (${slot()}.second ||= []).push(ctx.text); return next(); };`);
+    await loadOutboundExtensions({ dataRoot: root, logger });
+
+    const sender = makeSender();
+    await run(sender);
+
+    expect(getBus().second).toEqual(['正文']);
+    expect(sender.sendMedia).not.toHaveBeenCalled();
+    expect(sentTexts(sender)).toContain('[MEDIA:image|https://example.com/a.png]');
+  });
+
+  it('true：补发重投链（下游可见），媒体段拆出来走 sendMedia，文本段去指令去空白', async () => {
+    writeExt(
+      '01-split.mjs',
+      `export default async (ctx, next) => {
+         if (ctx.text === '正文') {
+           await ctx.send('前缀 [MEDIA:image|https://example.com/x.png] 后缀', { runChain: true });
+         }
+         return next();
+       };`,
+    );
+    writeExt('02-observe.mjs', `export default (ctx, next) => { (${slot()}.second ||= []).push(ctx.text); return next(); };`);
+    await loadOutboundExtensions({ dataRoot: root, logger });
+
+    const sender = makeSender();
+    await run(sender);
+
+    // 补发先跑（01 里 await），然后才是主流程
+    expect(getBus().second).toEqual(['前缀 [MEDIA:image|https://example.com/x.png] 后缀', '正文']);
+    expect(sender.sendMedia).toHaveBeenCalledWith(
+      expect.anything(),
+      'image',
+      expect.objectContaining({ url: 'https://example.com/x.png' }),
+    );
+    // 文本段过 stripDirectives ⇒ 不带首尾空格
+    expect(sentTexts(sender)).toContain('前缀');
+    expect(sentTexts(sender)).toContain('后缀');
+  });
+
+  it('true：下游把标记改写成媒体 ⇒ 真的走 sendMedia', async () => {
+    writeExt(
+      '01-split.mjs',
+      `export default async (ctx, next) => {
+         if (ctx.text === '正文') await ctx.send('[表情: 开心]', { runChain: true });
+         return next();
+       };`,
+    );
+    writeExt(
+      '02-meme.mjs',
+      `export default (ctx, next) => {
+         if (ctx.text.includes('[表情:')) ctx.rewrite('[MEDIA:image|https://example.com/meme.png]');
+         return next();
+       };`,
+    );
+    await loadOutboundExtensions({ dataRoot: root, logger });
+
+    const sender = makeSender();
+    await run(sender);
+
+    expect(sender.sendMedia).toHaveBeenCalledWith(
+      expect.anything(),
+      'image',
+      expect.objectContaining({ url: 'https://example.com/meme.png' }),
+    );
+  });
+
+  it('true：跳过调用方自己（无条件补发也不会递归）', async () => {
+    // ⚠️ 故意不加「打过补丁就不再补发」的守卫 —— 加了它，跳过机制真坏了
+    //    也会因为内容不变而停下，calls 凑巧落在某个数上骗过断言。
+    //    这里每次都无条件补发：跳过机制失效就是真无限递归。
+    writeExt(
+      '01-self.mjs',
+      `export default async (ctx, next) => {
+         ${slot()}.calls = (${slot()}.calls || 0) + 1;
+         await ctx.send(ctx.text + ' PATCHED', { runChain: true });
+         return next();
+       };`,
+    );
+    await loadOutboundExtensions({ dataRoot: root, logger });
+
+    await run(makeSender());
+    // 只有主流程那次能进 01；补发因「跳过自己」不再进 ⇒ 恰好 1 次
+    expect(getBus().calls).toBe(1);
+  });
+
+  it('true：链把补发 annihilate 掉 ⇒ 不发且返回 false', async () => {
+    writeExt(
+      '01-split.mjs',
+      `export default async (ctx, next) => {
+         if (ctx.text === '正文') ${slot()}.sendResult = await ctx.send('要被杀掉的', { runChain: true });
+         return next();
+       };`,
+    );
+    writeExt(
+      '02-kill.mjs',
+      `export default (ctx, next) => {
+         if (ctx.text === '要被杀掉的') { ctx.annihilate('test'); return; }
+         return next();
+       };`,
+    );
+    await loadOutboundExtensions({ dataRoot: root, logger });
+
+    const sender = makeSender();
+    await run(sender);
+
+    expect(getBus().sendResult).toBe(false);
+    expect(sentTexts(sender)).not.toContain('要被杀掉的');
+  });
+
+  it('true：子链要继承外层 opts.skipExtensions（否则被屏蔽的扩展会复活）', async () => {
+    writeExt(
+      '01-split.mjs',
+      `export default async (ctx, next) => {
+         if (ctx.text === '正文') await ctx.send('补发内容', { runChain: true });
+         return next();
+       };`,
+    );
+    writeExt('02-should-skip.mjs', `export default (ctx, next) => { (${slot()}.skippedSaw ||= []).push(ctx.text); return next(); };`);
+    await loadOutboundExtensions({ dataRoot: root, logger });
+
+    const sender = makeSender();
+    // 外层显式屏蔽 02-should-skip（模拟 turnEnd 重发趟按扩展名跳过）
+    await run(sender, { skipExtensions: ['02-should-skip'] });
+
+    // 02 应该一次都没看到（主流程 + 子链都不该跑它）
+    expect(getBus().skippedSaw).toBeUndefined();
+  });
+
+  it('true：下游用 ctx.transform 拆分时，要按 result.messages 逐条发', async () => {
+    writeExt(
+      '01-split.mjs',
+      `export default async (ctx, next) => {
+         if (ctx.text === '正文') await ctx.send('整段', { runChain: true });
+         return next();
+       };`,
+    );
+    writeExt(
+      '02-transform.mjs',
+      `export default (ctx, next) => {
+         if (ctx.text === '整段') {
+           ctx.transform((msg) => [msg, Object.assign({}, msg, { text: '拆出来的第二条' })]);
+         }
+         return next();
+       };`,
+    );
+    await loadOutboundExtensions({ dataRoot: root, logger });
+
+    const sender = makeSender();
+    await run(sender);
+
+    const texts = sentTexts(sender);
+    expect(texts).toContain('整段');
+    expect(texts).toContain('拆出来的第二条');
+  });
+});

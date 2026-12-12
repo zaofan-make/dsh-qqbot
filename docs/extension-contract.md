@@ -509,6 +509,70 @@ export function onSent({ ok, text, failedBlocks, error, killed }) {
 | `error` | 最后一个错误文本 |
 | `killed` | 被扩展 `annihilate` 掉（此时 `ok=false`） |
 
+### 出站扩展新增：`ctx.kernel` 与 `ctx.send({ runChain })`（2026-12-12 · issue #135）
+
+#### ① `ctx.kernel` 终于有值了
+
+以前 `configureOutboundExtensions` 只接了 `dataRoot / logger / owner / apiCall`，**漏传 `kernel`**
+（入站、命令、工具三套都在传）⇒ 出站扩展读 `ctx.kernel` 恒为 `undefined`，拿不到宿主注册的服务。
+
+现在补上了，口径与另外三套一致：**本实例的 cordis Context**。
+
+```js
+export default async (ctx, next) => {
+  const meme = ctx.kernel?.get?.('dshMeme');   // 宿主服务
+  ...
+  return next();
+};
+```
+
+**优先级**：调用方显式传的 `opts.kernel` > 桶里配置的 > `undefined`。
+（显式传 `{ kernel: undefined }` 也按「没传」处理，不会把桶里的抹掉。）
+
+#### ② `ctx.send(text, { runChain: true })`：补发时重新过链
+
+**默认行为不变**：`ctx.send()` 直接走 `sendViaOutboundChannel`，**不跑出站链**
+——这是**有意的防递归设计**（链里的扩展自己再调 `send` 会无限套娃）。
+
+但「拆条补发」场景下这就成了问题：扩展 A 把一条回复拆成多条、用 `ctx.send` 补发，
+后续分条里的 `[表情:]` / `[MEDIA:]` **下游扩展（扩展 B）看不到**，
+于是方括号字面量原样发出去。
+
+```js
+// 扩展 A：拆条
+export default async (ctx, next) => {
+  const parts = split(ctx.text);
+  ctx.rewrite(parts[0]);
+  for (const p of parts.slice(1)) {
+    await ctx.send(p, { runChain: true });   // ← 让 B 也能处理
+  }
+  return next();
+};
+```
+
+**三条安全线（自动生效）**：
+
+| 机制 | 作用 |
+| --- | --- |
+| **自动跳过调用方自己** | 否则 `A → send(runChain) → 链又跑 A` = 死循环 |
+| **重入深度上限 8 层** | 超了直接放弃 + `logger.warn`，不抛 |
+| **只调 `runOutboundChain`，不碰 `sendRichOutbound`** | 后者有按 peer 串行的队列锁，在 send 阶段同步 await 会和外层自己死锁 |
+
+**跑完链之后的处理**：
+
+1. **优先用 `result.messages`** —— 下游若调过 `ctx.transform(fn)` 拆分，结果只在 messages 里，
+   只读 `result.text` 会让 transform 静默失效；
+2. 按 `parseOutbound` 拆段：**媒体段 → `sender.sendMedia`**、**文本段 → `stripDirectives` 去指令去空白**；
+3. `qqbot-media://` 当素材引用（不拼 cwd）；其它相对路径按 `ctx.cwd`（= 插件配置的 `cwd`）解析；
+4. 被 `annihilate` ⇒ 返回 `false` 且不发。
+
+**可选参数**：
+
+| 参数 | 说明 |
+| --- | --- |
+| `skipExtensions?: string[]` | 再追加要跳过的扩展名。外层 `opts.skipExtensions` 会**自动继承**（不会被覆盖掉），所以 turnEnd 重发趟屏蔽的扩展不会在子链里复活 |
+| `preferText?: boolean` | 同旧语义：纯文本走 `sendText` 而不是 `sendMarkdown` |
+
 ### `list_stickers` 默认精简（2026-11-11）
 
 返回项现在带 **`id`**，`desc` 默认**截到 60 字**（省 token）。

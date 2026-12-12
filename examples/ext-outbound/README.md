@@ -36,10 +36,53 @@ export default async function onOutbound(ctx, next) {
 | `ctx.rewrite(t)` / `ctx.annihilate(why)` | 改写 / 消灭本条出站 |
 | `ctx.transform(fn)` | 同步变换内容，返回一条、多条或 `null` / `[]` |
 | `ctx.sendMedia({path\|url,text?})` / `ctx.send(text)` | 额外补发（**先被动、失败/超限自动转主动**） |
+| **`ctx.send(text, { runChain: true })`** | ★ 补发时**重新过一遍出站链**，让下游扩展继续处理（见下「拆条补发」） |
 | `ctx.background(fn)` | ★ **丢后台**：不 await、不阻塞正文（见下） |
 | `ctx.note(msg)` | 审计/诊断一行（最坏丢日志，绝不抛） |
 
 另有与前五套同款的统一能力：`emit / markdown / image / media / store / identity / api / kernel / appendSilent / appendWake / logger`。
+
+> **`ctx.kernel` 现在真的有值了**（issue #135）。此前 `configureOutboundExtensions` 漏传，
+> 出站扩展读 `ctx.kernel` 恒为 `undefined`，拿不到宿主注册的服务（如 `dshMeme`）。
+> 现在和入站/命令/工具三套同口径，传的是本实例的 cordis Context。
+
+### ★ 拆条补发：`ctx.send(text, { runChain: true })`
+
+默认 `ctx.send()` **不经过出站链**（这是**有意的防递归设计**：链里的扩展自己再调 `send`
+会无限套娃）。所以「把一条回复拆成多条补发」时，后续分条里的 `[表情:]` / `[MEDIA:]`
+下游扩展看不到 —— 这正是 issue #135 报的现象。
+
+传 `runChain: true` 即可让补发重新过链：
+
+```js
+export default async (ctx, next) => {
+  if (ctx.text.length > 800) {
+    const [head, ...rest] = split(ctx.text);
+    ctx.rewrite(head);
+    for (const part of rest) {
+      await ctx.send(part, { runChain: true });   // ← 下游扩展能继续处理
+    }
+  }
+  return next();
+};
+```
+
+**三条安全线（都是自动的，不用你管）**：
+
+1. **自动跳过调用方自己** —— 否则 `A → send(runChain) → 链又跑 A` 就是死循环；
+2. **重入深度上限 8 层** —— 超了直接放弃并 `logger.warn`；
+3. **不碰 `sendRichOutbound` 的队列锁** —— 只调纯内存的 `runOutboundChain`，
+   避免和外层自己死锁。
+
+**跑完链之后它会自动**：
+
+- 优先用 `result.messages`（下游若调过 `ctx.transform` 拆分，结果只在 messages 里）；
+- 按 `parseOutbound` 拆段，**媒体段走 `sender.sendMedia`、文本段过 `stripDirectives` 去指令去空白**；
+- `qqbot-media://` 当素材引用处理（不会拼到 cwd 上变成假路径）；
+- 被 `annihilate` 就返回 `false` 且不发。
+
+**可选参数**：`skipExtensions?: string[]` 再追加要跳过的扩展名
+（外层 `opts.skipExtensions` 会被自动继承，不会被覆盖掉）。
 
 ## ★ 两条铁律（都是真机踩出来的）
 
