@@ -17,7 +17,7 @@ import {
   loadAgentToolRegistryCtor,
   peekAgentToolRegistryCtor,
   probeToolVisibility,
-  visibleToolNames,
+  visibleToolNamesSyncFirst,
   type AgentToolRegistryLike,
 } from './features/tool-visibility.js';
 import type { ImQQBotConfig, ToolScope, DockTabCap } from './config.js';
@@ -4248,17 +4248,20 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
         // ★ 兔子 Major：并发重挂时只认最新一代，避免旧挂载覆盖新结果
         mountGen = beginAgentRegistryMount(ctx, mountAgent);
         const envForAgent = buildEnabledEnv(mountAgent);
-        const names = await visibleToolNames(
+        // ★ 2026-12-13（同步快路径）：全同步的 enabled 不产生微任务，避免 0.3 第 1 步工具表为空。
+        //   有任何一项返回 thenable 时自动转异步，语义不变（fail-closed 由 sync-first 内部保证）。
+        const evaluated = visibleToolNamesSyncFirst(
           pendingConditional,
-          async (item) => {
+          (item) => {
             const fn = (item.def as { enabled?: (env: unknown) => unknown }).enabled;
             if (typeof fn !== 'function') return true;
-            return (await fn(envForAgent)) !== false;
+            return fn(envForAgent) as boolean | PromiseLike<boolean>;
           },
           (item, err) => {
             extDiag(`enabled 抛错(按不可见处理): ${item.name} → ${err instanceof Error ? err.message : String(err)}`);
           },
         );
+        const names = Array.isArray(evaluated) ? evaluated : await evaluated;
         if (!isLatestAgentRegistryMount(ctx, mountAgent, mountGen)) {
           extDiag(`AgentToolRegistry: 已有更新的挂载接管，本次跳过 set(${names.length} 个)`);
         } else {

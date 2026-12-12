@@ -20,6 +20,7 @@ import {
   probeToolVisibility,
   resetAgentToolRegistryCtorCacheForTest,
   visibleToolNames,
+  visibleToolNamesSyncFirst,
   type AgentToolRegistryLike,
 } from './tool-visibility.js';
 
@@ -217,5 +218,48 @@ describe('并发挂载代次（兔子 Major：失败要清零、旧挂载不许�
     expect(getAgentToolRegistry(ctx)).toBeDefined();
     dropAgentToolRegistry(ctx);
     expect(getAgentToolRegistry(ctx)).toBeUndefined();
+  });
+});
+
+
+describe('同步优先的可见名计算（0.3 第 1 步不抖工具表）', () => {
+  it('全部同步 ⇒ 直接返回数组（调用方零 await）', () => {
+    const defs = [{ name: 'a' }, { name: 'b', enabled: () => false }, { name: 'c' }];
+    const r = visibleToolNamesSyncFirst(defs, (d) =>
+      typeof d.enabled === 'function' ? (d.enabled as () => boolean)() : true,
+    );
+    expect(Array.isArray(r)).toBe(true);
+    expect(r).toEqual(['a', 'c']);
+  });
+
+  it('出现 thenable ⇒ 转异步且语义一致', async () => {
+    const defs = [{ name: 'a' }, { name: 'b', enabled: async () => true }, { name: 'c', enabled: () => false }];
+    const r = visibleToolNamesSyncFirst(defs, (d) =>
+      typeof d.enabled === 'function'
+        ? (d.enabled as () => boolean | Promise<boolean>)()
+        : true,
+    );
+    expect(Array.isArray(r)).toBe(false);
+    expect(await (r as Promise<string[]>)).toEqual(['a', 'b']);
+  });
+
+  it('同步抛错 ⇒ fail-closed 且继续评估后面的项', () => {
+    const errs: string[] = [];
+    const defs = [{ name: 'a', enabled: () => { throw new Error('boom'); } }, { name: 'b' }];
+    const r = visibleToolNamesSyncFirst(
+      defs,
+      (d) => (typeof d.enabled === 'function' ? (d.enabled as () => boolean)() : true),
+      (d, e) => errs.push(`${d.name}:${e instanceof Error ? e.message : String(e)}`),
+    );
+    expect(r).toEqual(['b']);
+    expect(errs).toEqual(['a:boom']);
+  });
+
+  it('异步项 reject ⇒ fail-closed', async () => {
+    const defs = [{ name: 'a', enabled: async () => { throw new Error('x'); } }, { name: 'b', enabled: async () => true }];
+    const r = visibleToolNamesSyncFirst(defs, (d) =>
+      typeof d.enabled === 'function' ? (d.enabled as () => Promise<boolean>)() : true,
+    );
+    expect(await (r as Promise<string[]>)).toEqual(['b']);
   });
 });

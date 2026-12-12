@@ -111,6 +111,71 @@ export async function visibleToolNames<T extends { name: string }>(
   return names;
 }
 
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (
+    !!value &&
+    (typeof value === 'object' || typeof value === 'function') &&
+    typeof (value as { then?: unknown }).then === 'function'
+  );
+}
+
+/**
+ * `visibleToolNames` 的**同步优先**版本。
+ *
+ * 为什么需要它（2026-12-13，Gemini 四轮后补）：
+ *   0.3 的 `agent/inbox/claimed` 同样是 `void mountChannelTools(...)` 同步派发，
+ *   紧跟宿主 assemble 拍工具表快照。而 `visibleToolNames` 是 async 函数、回调也是 async
+ *   ⇒ 即使所有 `enabled()` 都是同步返回，也至少让出 1 个微任务，
+ *   `reg.set()` 落到快照之后 ⇒ **第 1 步条件工具为空、第 2 步才出现**（还破坏 1→2 步的 prompt cache）。
+ *
+ * 行为约定：
+ *   · 全部 `enabled()` 同步返回 ⇒ 返回 `string[]`（调用方零 await）；
+ *   · 任何一项返回 thenable ⇒ 返回 Promise（从该项起转异步，语义与 {@link visibleToolNames} 一致）；
+ *   · 抛错 ⇒ fail-closed（不可见）+ onError。
+ */
+export function visibleToolNamesSyncFirst<T extends { name: string }>(
+  defs: ReadonlyArray<T>,
+  visibility: (def: T) => boolean | PromiseLike<boolean>,
+  onError?: (def: T, err: unknown) => void,
+): string[] | Promise<string[]> {
+  const names: string[] = [];
+  const report = (def: T, err: unknown): void => {
+    try { onError?.(def, err); } catch { /* 诊断失败不影响结果 */ }
+  };
+
+  for (let i = 0; i < defs.length; i += 1) {
+    const def = defs[i]!;
+    let result: boolean | PromiseLike<boolean>;
+    try {
+      result = visibility(def);
+    } catch (err) {
+      report(def, err); // fail-closed
+      continue;
+    }
+    if (isThenable(result)) {
+      // 从当前项起转异步
+      return (async (): Promise<string[]> => {
+        try {
+          if ((await result) !== false) names.push(def.name);
+        } catch (err) {
+          report(def, err);
+        }
+        for (let j = i + 1; j < defs.length; j += 1) {
+          const d = defs[j]!;
+          try {
+            if ((await visibility(d)) !== false) names.push(d.name);
+          } catch (err) {
+            report(d, err);
+          }
+        }
+        return names;
+      })();
+    }
+    if (result !== false) names.push(def.name);
+  }
+  return names;
+}
+
 // ══════════════════════════════════════════════════════════════════════════
 // 运行时助手：动态取构造器 + 按 ctx 复用 AgentToolRegistry
 // ══════════════════════════════════════════════════════════════════════════
