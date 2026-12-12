@@ -8,6 +8,13 @@
  * 复制进共享 node_modules，也不得在 dependencies 里自带 dsh-tools(避免双包)。
  */
 import { defineTool } from '@deepseek-ai/dsh-tools';
+import {
+  canUseAgentRegistry,
+  ensureAgentToolRegistry,
+  loadAgentToolRegistryCtor,
+  probeToolVisibility,
+  visibleToolNames,
+} from './features/tool-visibility.js';
 import type { ImQQBotConfig, ToolScope, DockTabCap } from './config.js';
 import { rootOf } from './shared/root-ctx.js';
 import { uploadMarkdownImage, listMarkdownImages, deleteMarkdownImage } from './features/md-media.js';
@@ -3793,7 +3800,23 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
     //   返回 false 会**同时**从「描述」「PTC 绑定」「执行集合」里移除（比"压根没注册"更准）。
     //   能力探测：`ctx.tools.resolve` 是 when 的配套标记（0.2.2-alpha.2 起才有，之前没有）。
     //   ⚠️ 不能硬要求新宿主：peer 下限仍是 dsh-tools >= 0.1.1-rc.2，旧宿主继续走"注册时判一次"的老路。
-    const whenSupported = typeof (ctx.tools as unknown as { resolve?: unknown }).resolve === 'function';
+    // ★★ 2026-12-13（DSH 0.3.0-alpha.1）：**只探测 `resolve` 会误判**。
+    //   0.3 把 `resolve()` 与 `register(def, { when })` 的第二参数一起删了，
+    //   于是旧探测恒 false ⇒ 静默退化成 mount-time，而且日志里看不出原因。
+    //   现在改成三路探测（见 features/tool-visibility.ts）：
+    //     · 'when'           = 0.2.2 线，继续保持步骤级（最强，行为一字不改）
+    //     · 'agent-registry' = 0.3 线，用 ctx.tools.include + AgentToolRegistry 按 Agent set
+    //     · 'mount-time'     = 更老的宿主，挂载时判一次（既有兜底）
+    const agentRegistryCtor = await loadAgentToolRegistryCtor();
+    const visProbe = probeToolVisibility(ctx.tools, agentRegistryCtor !== undefined);
+    const whenSupported = visProbe.hasWhen;
+    // ⚠️ 0.3 线的前提：**本次挂载必须拿得到 agent**。
+    //    AgentToolRegistry.getAll(scope) 对「没 set 过的 Agent」返回空数组 ⇒
+    //    拿不到 agent 还用它就等于把工具整个抹掉（比退化更糟），那种情况一律回落 mount-time。
+    const mountAgent = (opts as { agent?: unknown } | undefined)?.agent;
+    const useAgentRegistry = canUseAgentRegistry(visProbe, mountAgent);
+    /** 0.3 线：先注册进 AgentToolRegistry、循环结束后统一 set() 可见名 */
+    const pendingConditional: Array<{ name: string; def: (typeof defs)[number] }> = [];
     // 有 when 时条件每步重算 ⇒ 不必为 enabled 放弃签名缓存（省掉每回合的"先拆后建"）
     const hasConditional = !whenSupported && defs.some((d) => typeof d.enabled === 'function');
     if (!hasConditional && curSig && prevSig === curSig && myDisposers.size > 0) {
@@ -3813,7 +3836,7 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
       //   · 新宿主（有 `ctx.tools.resolve`）→ **交给 `{ when }`**（见下面注册处），
       //     这里**不求值、不跳过** —— 否则工具永远注册不上，when 也就没机会跑。
       //   · 老宿主 → 老办法：判 false 就不注册（配置从"有"变"没有"时把旧的那份也回收）。
-      if (typeof def.enabled === 'function' && !whenSupported) {
+      if (typeof def.enabled === 'function' && !whenSupported && !useAgentRegistry) {
         let vis = true;
         // ★ 2026-11-14（主人："可以给钩子传 agent 啊"）：把 **agent 对象**一并交给钩子 ——
         //   `agent.session.requestContext()` 能拿到本会话真实的 {provider, model}，
@@ -4104,10 +4127,25 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
             }
           }
           : undefined;
-        const dispose = (whenFn
-          ? (ctx.tools as unknown as { register: (t: unknown, o: unknown) => unknown })
-            .register(tool as never, { when: whenFn })
-          : ctx.tools.register(tool as never)) as unknown;
+        // ★★ 2026-12-13（DSH 0.3.0-alpha.1）：注册改三路。
+        //   · whenFn 存在（0.2.2 线）→ 仍旧 `register(def, { when })`，行为一字不改；
+        //   · 'agent-registry'（0.3 线）→ 先进 AgentToolRegistry，循环后按 agent set()；
+        //   · 其余 → 裸 register（两版都支持）。
+        let dispose: unknown;
+        if (whenFn) {
+          dispose = (ctx.tools as unknown as { register: (t: unknown, o: unknown) => unknown })
+            .register(tool as never, { when: whenFn });
+        } else if (useAgentRegistry && typeof def.enabled === 'function') {
+          const reg = ensureAgentToolRegistry(
+            ctx,
+            agentRegistryCtor!,
+            (r) => (ctx.tools as unknown as { include: (x: unknown) => unknown }).include(r),
+          );
+          dispose = reg.register(tool as never);
+          pendingConditional.push({ name: scopedName, def });
+        } else {
+          dispose = ctx.tools.register(tool as never);
+        }
         // 收下 disposer —— 下次(热刷/重装配)靠它做同名替换，不然只能重启宿主
         if (typeof dispose === 'function') myDisposers.set(scopedName, dispose as () => void);
         ctx.logger?.info?.(`[channel-tools] 已注册扩展工具: ${scopedName}`);
@@ -4122,6 +4160,38 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
         ctx.logger?.warn?.(`[channel-tools] 扩展工具注册失败 ${def.name}: ${msg}`);
         diag(`扩展工具注册失败: ${def.name} → ${msg}`);
         extDiag(`注册失败: ${def.name} → ${msg}`);
+      }
+    }
+    // ★★ 2026-12-13（DSH 0.3.0-alpha.1）：按 Agent 一次性决定可见集合。
+    //   判据与 mount-time 老路**完全一致**（enabled 抛错 ⇒ 放行），只是换成注册表的 set()：
+    //   0.3 的 AgentToolRegistry 要求先 set(agent, names)，没 set 过的 Agent 什么都看不见。
+    if (useAgentRegistry && pendingConditional.length > 0) {
+      const includeReg = (r: unknown) =>
+        (ctx.tools as unknown as { include: (x: unknown) => unknown }).include(r);
+      try {
+        const reg = ensureAgentToolRegistry(ctx, agentRegistryCtor!, includeReg);
+        const names = await visibleToolNames(pendingConditional, async (item) => {
+          const fn = (item.def as { enabled?: (env: unknown) => unknown }).enabled;
+          if (typeof fn !== 'function') return true;
+          return (await fn({
+            ctx,
+            agent: mountAgent,
+            provider: '',
+            model: '',
+            manager: qqCh?.manager ?? bridgeCh?.manager,
+            dataRoot: extRoot,
+            logger: ctx.logger,
+          })) !== false;
+        });
+        reg.set(mountAgent, names);
+        extDiag(`AgentToolRegistry: set ${names.length}/${pendingConditional.length} 可见`);
+      } catch (err) {
+        // set() 失败 ⇒ 那个 Agent 会一个条件工具都看不到。尽力放行全部：宁可多给，不可全丢。
+        extDiag(`AgentToolRegistry.set 失败(放行全部兜底): ${err instanceof Error ? err.message : String(err)}`);
+        try {
+          ensureAgentToolRegistry(ctx, agentRegistryCtor!, includeReg)
+            .set(mountAgent, pendingConditional.map((p) => p.name));
+        } catch { /* 兜底也失败就只能放弃可见性 */ }
       }
     }
   // ★ 2026-10-24（主人实测驱动）：回收「本轮没扫到」的旧工具。
