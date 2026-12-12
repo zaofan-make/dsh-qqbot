@@ -138,10 +138,23 @@ export interface OutboundCtx {
         text?: string;
     }): Promise<boolean>;
     /** 额外发一条文本（**先被动后主动**）；返回是否成功 */
-    /** 发一条文本（先被动后主动）。要纯文本语义（不走 markdown）请用 `emit`，或传 `preferText: true` */
+    /**
+     * 发一条文本（先被动后主动）。要纯文本语义（不走 markdown）请用 `emit`，或传 `preferText: true`
+     *
+     * ★ issue #135：默认 **不跑出站链**（防递归 —— 链里的扩展自己再调 send 会无限套娃）。
+     *   拆条补发想让下游扩展继续处理时，传 `runChain: true`：
+     *   · 会自动跳过调用方自己（`skipExtensions` 可再追加）；
+     *   · 用 AsyncLocalStorage 记重入深度，超过 {@link RUN_CHAIN_DEPTH_LIMIT} 层直接放弃；
+     *   · 跑完链后按 `parseOutbound` 拆段，媒体段走 `sender.sendMedia`、文本段走原通道
+     *     （`sendViaOutboundChannel` 本身只发文本，不认 `[MEDIA:]`）。
+     */
     send(text: string, opts?: {
         adaptive?: boolean;
         preferText?: boolean;
+        /** 是否让正文再过一遍出站链（默认 false，保持旧行为） */
+        runChain?: boolean;
+        /** 额外跳过的扩展名（`runChain` 时生效；调用方自己总会被跳过） */
+        skipExtensions?: readonly string[];
     }): Promise<boolean>;
     /** 审计/诊断一行（走 logger.debug + 落盘审计，最坏也只是丢日志，绝不抛） */
     note(msg: string): void;
@@ -267,6 +280,12 @@ export interface RunOutboundOptions {
      */
     skipExtensions?: readonly string[];
     dataRoot?: string;
+    /**
+     * ★ issue #135：agent 工作目录。
+     *   `runChain: true` 时要把链产出的正文按 Segment 拆开，媒体段的**相对路径**要靠它解析
+     *   （绝对路径/URL 不需要）。缺省 undefined ⇒ 相对路径原样交给底层，由底层决定成败。
+     */
+    cwd?: string;
     owners?: string[];
     sender?: unknown;
     target?: unknown;
@@ -308,6 +327,14 @@ export declare function configureOutboundExtensions(opts: {
     logger: Logger;
     owner?: object;
     apiCall?: unknown;
+    /**
+     * ★ issue #135：本实例的 cordis Context。
+     *   入站（middleware-setup ~412）、命令（~786）、工具三套早就在传，**只有出站漏了**
+     *   ⇒ 出站扩展 `ctx.kernel` 恒为 undefined，拿不到宿主注册的服务。
+     */
+    kernel?: unknown;
+    /** ★ issue #135：agent 工作目录，供 `ctx.send({ runChain: true })` 解析媒体相对路径 */
+    cwd?: string;
 }): void;
 /** 当前已配置的出站扩展数据根（空串=没配）—— 供热刷判断"刷的是不是你要的那个实例" */
 /**
@@ -415,13 +442,11 @@ export interface OutboundRunResult {
     ran: number;
 }
 /**
- * 依次跑出站链（文件名升序，与 inbound 同款"链式 + 幂等 next"）。
+ * 出站链入口（对外签名不变）。
  *
- * 语义（**与 inbound 对齐**）：
- *   · `next()` **幂等**：误调两次只算第一次；
- *   · `next()` 一定被 await（扩展忘 await 时引擎替它 await）；
- *   · 扩展**不调 next() 且没 annihilate** ⇒ 引擎替它放行（防新手卡死链）+ 记 warn；
- *   · `annihilate()` 之后**即便又调了 next() 也不再往下走**。
+ * ★ 2026-12-13：内部拆成「建立根状态」+「跑链」两步 —— 根状态（深度 0 + 共享配额）
+ *   必须在这里建立：扩展 A 在**外层链**里连续两次 `ctx.send({ runChain: true })` 时，
+ *   若每次各开一份配额，兄弟分支的总量又不受控了。
  */
 export declare function runOutboundChain(text: string, opts?: RunOutboundOptions): Promise<OutboundRunResult>;
 /**

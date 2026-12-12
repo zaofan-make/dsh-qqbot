@@ -41,6 +41,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { scanExtFiles } from './ext-packs.js';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { parseOutbound, resolveSource, stripDirectives } from '../transport/rich-media.js';
 /** 扩展文件允许的扩展名（与 extension-store 的 ALLOWED_EXT 同款） */
 const ALLOWED_EXT = new Set(['.js', '.mjs', '.cjs']);
 /** 出站扩展子目录名（与 inbound / hooks / tools / botplay 并列的第六套） */
@@ -77,15 +78,28 @@ function obKey(dataRoot) {
         return raw.replace(/\/+$/, '');
     return raw.replace(/[\\/]+/g, '/').replace(/\/+$/, '').toLowerCase();
 }
-function ensureBucket(dataRoot, logger, apiCall) {
+function ensureBucket(dataRoot, logger, apiCall, kernel, cwd) {
     const k = obKey(dataRoot);
     let b = buckets.get(k);
+    // ★ issue #135：kernel / cwd 与 apiCall 同口径 —— 只在「有值」时写进 cfg。
+    //   ⚠️ 更新已有桶时必须**先展开旧 cfg**：否则同一个 dataRoot 后来再调一次
+    //      不传 kernel/cwd 的 configureOutboundExtensions，先前接好的线会被整锅端掉。
+    const patch = {
+        ...(apiCall !== undefined ? { apiCall } : {}),
+        ...(kernel !== undefined ? { kernel } : {}),
+        ...(cwd !== undefined ? { cwd } : {}),
+    };
     if (!b) {
-        b = { cfg: { dataRoot: String(dataRoot ?? ''), logger, ...(apiCall !== undefined ? { apiCall } : {}) }, loaded: [], breaker: new Map(), urls: new Map() };
+        b = {
+            cfg: { dataRoot: String(dataRoot ?? ''), logger, ...patch },
+            loaded: [],
+            breaker: new Map(),
+            urls: new Map(),
+        };
         buckets.set(k, b);
     }
     else {
-        b.cfg = { dataRoot: String(dataRoot ?? ''), logger, ...(apiCall !== undefined ? { apiCall } : {}) };
+        b.cfg = { ...b.cfg, dataRoot: String(dataRoot ?? ''), logger, ...patch };
     }
     fallbackKey = k;
     return b;
@@ -103,7 +117,7 @@ function bucketOf(sender) {
 }
 /** 配置出站扩展的数据根与日志器（插件启动时调一次；热刷时复用） */
 export function configureOutboundExtensions(opts) {
-    ensureBucket(opts.dataRoot, opts.logger, opts.apiCall);
+    ensureBucket(opts.dataRoot, opts.logger, opts.apiCall, opts.kernel, opts.cwd);
     // owner = 该实例的 QQBotSender（bot）对象：runOutboundChain 从 opts.sender 反查它
     if (opts.owner)
         ownerKey.set(opts.owner, obKey(opts.dataRoot));
@@ -778,7 +792,13 @@ export function makeOutboundCtx(initialText, opts = {}, state = { text: initialT
         },
         async send(text, o) {
             const ownTarget = (opts.target ?? self.target ?? undefined);
-            return sendViaOutboundChannel({ text: String(text ?? '') }, { ...opts, target: ownTarget }, o);
+            const mergedOpts = { ...opts, target: ownTarget };
+            // ★ issue #135：默认直发（保持旧行为）。传 `runChain: true` 才重投出站链，
+            //   让下游扩展继续处理这段正文（详见 sendTextThroughChain 的注释）。
+            if (!o?.runChain) {
+                return sendViaOutboundChannel({ text: String(text ?? '') }, mergedOpts, o);
+            }
+            return sendTextThroughChain(String(text ?? ''), mergedOpts, o);
         },
         /**
          * ★★ 丢后台（2026-10-16 主人定的架构）★★
@@ -816,21 +836,38 @@ export function makeOutboundCtx(initialText, opts = {}, state = { text: initialT
     };
     return self;
 }
+const RUN_CHAIN_DEPTH_LIMIT = 8;
 /**
- * 依次跑出站链（文件名升序，与 inbound 同款"链式 + 幂等 next"）。
- *
- * 语义（**与 inbound 对齐**）：
- *   · `next()` **幂等**：误调两次只算第一次；
- *   · `next()` 一定被 await（扩展忘 await 时引擎替它 await）；
- *   · 扩展**不调 next() 且没 annihilate** ⇒ 引擎替它放行（防新手卡死链）+ 记 warn；
- *   · `annihilate()` 之后**即便又调了 next() 也不再往下走**。
+ * 一次根调用最多允许几次「补发子链」（= 几次 `ctx.send({ runChain: true })`）。
+ * 注意口径：**不是最终发出的消息条数** —— 单次补发的正文里若有多段
+ * `[MEDIA:]` 或被 `ctx.transform` 拆成多段，实际发出的段数会多于这个数（线性，不危险）。
  */
-export async function runOutboundChain(text, opts = {}) {
+const RUN_CHAIN_MAX_SENDS = 20;
+const runChainAls = new AsyncLocalStorage();
+/**
+ * 出站链入口（对外签名不变）。
+ *
+ * ★ 2026-12-13：内部拆成「建立根状态」+「跑链」两步 —— 根状态（深度 0 + 共享配额）
+ *   必须在这里建立：扩展 A 在**外层链**里连续两次 `ctx.send({ runChain: true })` 时，
+ *   若每次各开一份配额，兄弟分支的总量又不受控了。
+ */
+export function runOutboundChain(text, opts = {}) {
+    // 已在某次根调用里（子链重投）⇒ 复用现有状态，别再开一份
+    if (runChainAls.getStore())
+        return runOutboundChainImpl(text, opts);
+    return runChainAls.run({ depth: 0, skip: new Set(), budget: { used: 0, limit: RUN_CHAIN_MAX_SENDS } }, () => runOutboundChainImpl(text, opts));
+}
+async function runOutboundChainImpl(text, opts = {}) {
     // ★ 配置兜底：挂载点（transport 层）只关心正文，拿不到 dataRoot/logger 是常态
     //   ⇒ 这里用启动时 `configureOutboundExtensions()` 记住的那份补上，
     //     扩展的 `ctx.dataRoot` / `ctx.logger` 才不会空（示范"读表情包库"就靠它）。
     const bucket = bucketOf(opts.sender);
     const merged = {
+        // ★ issue #135：把桶里接好的 kernel / cwd 带进 ctx。
+        //   注意顺序 —— 必须放在 `...opts` **之前**，让调用方显式传的值优先，
+        //   否则「外层特意指定别的 ctx」会被桶里的盖掉。
+        ...(bucket?.cfg.kernel !== undefined ? { kernel: bucket.cfg.kernel } : {}),
+        ...(bucket?.cfg.cwd !== undefined ? { cwd: bucket.cfg.cwd } : {}),
         ...(bucket?.cfg.dataRoot ? { dataRoot: bucket.cfg.dataRoot } : {}),
         ...(bucket?.cfg.logger ? { logger: bucket.cfg.logger } : {}),
         // ★ 2026-11-15：出站扩展也要能发**按钮卡片**、调官方 API（`/会话列表` 那种 msg_type:2），
@@ -838,6 +875,15 @@ export async function runOutboundChain(text, opts = {}) {
         ...(bucket?.cfg.apiCall ? { apiCall: bucket.cfg.apiCall } : {}),
         ...opts,
     };
+    // ★ issue #135 边界：`...opts` 是整体展开 —— 如果调用方**显式**传了
+    //   `{ kernel: undefined }`（比如按位置构造对象时留了空位），会把上面接好的线抹掉。
+    //   「没传」和「传了 undefined」在 TS 里都是 undefined，这里统一按「没传」处理。
+    if (merged.kernel === undefined && bucket?.cfg.kernel !== undefined) {
+        merged.kernel = bucket.cfg.kernel;
+    }
+    if (merged.cwd === undefined && bucket?.cfg.cwd !== undefined) {
+        merged.cwd = bucket.cfg.cwd;
+    }
     const logger = merged.logger ?? { info() { }, warn() { }, debug() { }, error() { } };
     // ★ P1：多实例且查不到归属 ⇒ exts 为空 = **直通**（fail-closed，绝不拿别人的扩展规则处理这条消息）
     const exts = bucket?.loaded ?? [];
@@ -1042,6 +1088,117 @@ export async function sendViaOutboundChannel(payload, opts = {}, sendOpts = {}) 
     if (sendOpts.adaptive === false)
         return false;
     return trySend(strip()); // 主动兜底
+}
+// ── ★ issue #135：`ctx.send({ runChain: true })` 的实现 ─────────────────────
+//   「拆条补发」默认绕过出站链（`sendViaOutboundChannel` 是**最终发送**，不跑链），
+//   所以扩展 A 拆条后补发的后续分条，扩展 B（如 01-meme-to-media）看不到 ⇒
+//   `[表情:]` / `[MEDIA:]` 原样当文本发出去。
+//
+//   这里提供显式开关：
+//     · 默认 false，老扩展行为**一个字节都不变**；
+//     · 开 true 时重投一次 `runOutboundChain`（phase 固定 'send'），跑完再拆段发送。
+//
+//   四条安全线（状态定义见上方 {@link RunChainState}）：
+//     ① 自动跳过调用方自己；② 重入深度上限；③ 不碰 sendRichOutbound（队列锁会自锁）
+//     ④ 每个根调用共享的补发总量预算 —— 挡住「兄弟分支相乘」
+/**
+ * 把 `text` 重新投回出站链，然后把结果按 `parseOutbound` 拆段逐条发送。
+ *
+ * ⚠️ `sendViaOutboundChannel` 只认 `{ text }` / `{ path|url, kind }`，**不解析 `[MEDIA:]`** ——
+ *   直接把它传过去只会把方括号字面量当文本发出去，所以必须在这里拆段。
+ */
+async function sendTextThroughChain(text, opts, sendOpts) {
+    const parent = runChainAls.getStore();
+    const depth = (parent?.depth ?? 0) + 1;
+    if (depth > RUN_CHAIN_DEPTH_LIMIT) {
+        try {
+            opts.logger?.warn?.(`[ext-outbound] ctx.send({ runChain }) 重入超过 ${RUN_CHAIN_DEPTH_LIMIT} 层，已放弃本次补发`);
+        }
+        catch {
+            /* 日志失败也不能抛 */
+        }
+        return false;
+    }
+    // ★ 补发总量预算（CodeRabbit #136 第 4 条）：兄弟分支**共享同一个 budget 对象**，
+    //   所以「每层各补发 2 次」这类乘法在这里被截住 —— 深度上限只管层数，管不住乘积。
+    const budget = parent?.budget ?? { used: 0, limit: RUN_CHAIN_MAX_SENDS };
+    if (budget.used >= budget.limit) {
+        // 已进栈的兄弟分支会各自再走一遍这里 ⇒ 只告警一次，否则同样的 warn 刷几十行
+        if (!budget.warned) {
+            budget.warned = true;
+            try {
+                opts.logger?.warn?.(`[ext-outbound] ctx.send({ runChain }) 补发次数已达上限 ${budget.limit} 次，后续补发已放弃（防分支相乘刷屏）`);
+            }
+            catch {
+                /* 日志失败也不能抛 */
+            }
+        }
+        return false;
+    }
+    budget.used += 1;
+    // 累积跳过名单：上游跳过的 + **外层 opts.skipExtensions** + 调用方追加的 + 自己
+    //   ⚠️ 必须并上 `opts.skipExtensions` —— 比如 turnEnd 重发趟会用
+    //   `{ skipExtensions: by }` 屏蔽 turn-once，子链若不带上就会让它复活。
+    //   ⚠️ 三处都用 Array.isArray 防御：JS 扩展误传字符串时，`for...of` 会把它拆成单个字符。
+    const skip = new Set(parent?.skip ?? []);
+    for (const x of Array.isArray(opts.skipExtensions) ? opts.skipExtensions : [])
+        skip.add(String(x));
+    for (const x of Array.isArray(sendOpts.skipExtensions) ? sendOpts.skipExtensions : [])
+        skip.add(String(x));
+    const me = currentExtName();
+    if (me)
+        skip.add(me);
+    const result = await runChainAls.run({ depth, skip, budget }, () => runOutboundChain(text, {
+        ...opts,
+        phase: 'send',
+        // ★ 子链要清掉外层脏上下文：
+        //   `segments` 是**外层原文**解析出来的，跟这次补发的 text 不是一回事；
+        //   `isLastChunk` 只在 turnEnd 为 true，子链跑的是 send 阶段，带进去会误导扩展。
+        isLastChunk: false,
+        segments: parseOutbound(text),
+        skipExtensions: [...skip],
+    }));
+    if (result.killed)
+        return false;
+    // ⚠️ 判 `!== undefined` 而不是 `.length`：下游用 `ctx.transform(() => null)` / `[]`
+    //   明确丢弃这条时，返回的是 `killed: false, messages: []`。按 length 判会把
+    //   `messages: []` 当成"没有 messages"回退到 `result.text`，**把被丢弃的原文发出去**。
+    const bodies = (result.messages !== undefined
+        ? result.messages.map((m) => String(m.text ?? ''))
+        : [String(result.text ?? '')]).filter((s) => s.trim());
+    if (bodies.length === 0)
+        return false;
+    // 只挑 sendViaOutboundChannel 认识的字段（它不认 runChain/skipExtensions）
+    const chOpts = { adaptive: sendOpts.adaptive, preferText: sendOpts.preferText };
+    // 相对路径解析兜底：外层没传 cwd 时回落到本桶配置的（与 ctx.image/ctx.media 同源）
+    const mediaCwd = opts.cwd ?? bucketOf(opts.sender)?.cfg.cwd;
+    let any = false;
+    for (const body of bodies) {
+        // 统一走 parseOutbound：无媒体时它本就返回单段 `{ type:'text', text: body }`，
+        // 不必再单独判 containsMedia —— 两套判定并存迟早漂移。
+        for (const seg of parseOutbound(body)) {
+            if (seg.type === 'text') {
+                // 过 stripDirectives：去 [RECALL]/[rf:] 残留 + 去首尾空白（与 sendRichOutbound 同口径）
+                const clean = stripDirectives(seg.text);
+                if (clean && (await sendViaOutboundChannel({ text: clean }, opts, chOpts)))
+                    any = true;
+            }
+            else {
+                // `qqbot-media://` 是素材引用协议，不是相对路径 —— 直接当 url 传，
+                // 否则 resolveSource 会把它拼到 cwd 上变成一个不存在的文件路径。忽略大小写。
+                const isMediaRef = /^qqbot-media:\/\//i.test(seg.source);
+                const resolved = isMediaRef
+                    ? { kind: 'url', url: seg.source }
+                    : resolveSource(seg.source, mediaCwd);
+                const payload = resolved.kind === 'url'
+                    ? { url: resolved.url, kind: seg.kind }
+                    : { path: resolved.path, kind: seg.kind };
+                if (await sendViaOutboundChannel(payload, opts, chOpts))
+                    any = true;
+            }
+        }
+    }
+    return any;
 }
 // ── ★ 2026-10-16 主人定：给扩展提供「本地小模型语义打分」 ──────────────────
 //   之前示范扩展只能用字符 bigram（只有字面重合，语义很差）。

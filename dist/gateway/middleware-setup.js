@@ -441,6 +441,12 @@ onDispose) {
             dataRoot: dataRootOf(config),
             logger,
             owner: bot,
+            // ★ issue #135：出站扩展也要能读 `ctx.kernel`（宿主 cordis Context）。
+            //   入站（本文件 ~412）、命令（~786）、工具三套早就在传，唯独出站漏了
+            //   ⇒ 扩展拿不到宿主注册的服务（如 dshMeme），只能退回本地映射文件。
+            kernel: pluginCtx,
+            // ★ issue #135：`ctx.send({ runChain: true })` 拆媒体段时要用它解析相对路径。
+            cwd: config.cwd,
             // ★ 2026-11-15：出站扩展也要能发按钮卡片（`msg_type: 2` + keyboard），
             //   这条路只能走带 token 的官方 API。
             //   ⚠️ **不能只取 groupAdmin**：它带 `config.groupAdmin.enabled` 开关，没开就是 undefined，
