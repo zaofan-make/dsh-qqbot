@@ -101,7 +101,7 @@ window.__ModuleLoader__.load({
       return h('div', { style: { display: 'flex', gap: 2, borderBottom: '1px solid ' + T.border, marginBottom: 4 } },
         (props.items || []).map(function (it) {
           var on = it.key === props.value
-          return h('div', { key: it.key, onClick: function () { props.onChange && props.onChange(it.key) }, style: { cursor: 'pointer', padding: '8px 14px', fontSize: T.fsSm, color: on ? T.primary : T.text2, fontWeight: on ? 600 : 400, borderBottom: on ? '2px solid ' + T.primary : '2px solid transparent', marginBottom: -1, display: 'flex', alignItems: 'center', gap: 6 } },
+          return h('div', { key: it.key, className: 'qqs-tab-item', onClick: function () { props.onChange && props.onChange(it.key) }, style: { cursor: 'pointer', padding: '8px 14px', fontSize: T.fsSm, color: on ? T.primary : T.text2, fontWeight: on ? 600 : 400, borderBottom: on ? '2px solid ' + T.primary : '2px solid transparent', marginBottom: -1, display: 'flex', alignItems: 'center', gap: 6 } },
             it.label,
             it.badge > 0 ? h('span', { style: { background: T.danger, color: '#fff', borderRadius: 9, padding: '0 6px', fontSize: 11, lineHeight: '16px', fontWeight: 700 } }, it.badge) : null)
         }))
@@ -125,7 +125,7 @@ window.__ModuleLoader__.load({
       var item = { cursor: 'pointer', padding: '4px 8px', borderRadius: 4, fontSize: T.fsSm, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }
       function pick(c) { setOpen(false); setQ(''); props.onPick && props.onPick({ scope: c.scope, id: c.id, name: c.name || '' }) }
       return h('div', { style: { position: 'relative', flex: 1, minWidth: 0 } },
-        h('div', { onClick: function () { setOpen(!open); setQ('') }, style: { cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 5, padding: '2px 8px', minHeight: 22, border: '1px solid ' + T.border, borderRadius: T.radius, background: T.card, fontSize: T.fsSm, color: label ? T.text : T.text3, userSelect: 'none' } },
+        h('div', { className: 'qqs-picker', onClick: function () { setOpen(!open); setQ('') }, style: { cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 5, padding: '2px 8px', minHeight: 22, border: '1px solid ' + T.border, borderRadius: T.radius, background: T.card, fontSize: T.fsSm, color: label ? T.text : T.text3, userSelect: 'none' } },
           h('span', { style: { flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, label ? '『' + label + '』' : '(未选,点此搜索)'),
           h('span', { style: { fontSize: 10, color: T.text3 } }, '▾')),
         open ? h('div', { style: { position: 'absolute', top: '100%', left: 0, zIndex: 60, minWidth: 250, marginTop: 2, background: T.card, border: '1px solid ' + T.border, borderRadius: T.radius, boxShadow: '0 6px 18px rgba(0,0,0,.12)', padding: 6 } },
@@ -2662,7 +2662,7 @@ window.__ModuleLoader__.load({
             })
         : h(SettingsPage, { key: subKey, close: props && props.close, acct: acctx })
       var acctLine = (accts && accts.length > 1) || (accts && accts.length === 1)
-      return h('div', { style: { width: '100%' } },
+      return h('div', { className: 'qqs-root', style: { width: '100%' } },
         // ── 一级: 账号选择条(身份带) ──
         h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', margin: '2px 0 10px', padding: '6px 10px', border: '1px solid #b197fc55', borderRadius: 12, background: 'linear-gradient(90deg,#b197fc22,#b197fc0a)', color: 'var(--qqs-text,#1f2329)' } },
           h('span', { style: { fontSize: 13, fontWeight: 800, color: 'var(--qqs-text,#171a21)', whiteSpace: 'nowrap' } }, '🤖 正在查看:'),
@@ -3208,6 +3208,35 @@ var QQS_V2_CSS = [
   'body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#4a3a9f"],body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#7c6bd6"],body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#7c6cf0"]{color:var(--qqs-primary-fg)!important}',
   'body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#c23131"],body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#e03131"]{color:var(--qqs-danger)!important}',
   'body[data-ds-dark-theme] #qqs-dock-panel [style*="background:#fff"],body[data-ds-dark-theme] #qqs-dock-panel [style*="background:#faf8ff"],body[data-ds-dark-theme] #qqs-dock-panel [style*="background:#fafbff"],body[data-ds-dark-theme] #qqs-dock-panel [style*="background:#f8f6ff"],body[data-ds-dark-theme] #qqs-dock-panel [style*="background:#f6fdf6"],body[data-ds-dark-theme] #qqs-dock-panel [style*="background:#f6f8fa"],body[data-ds-dark-theme] #qqs-dock-panel [style*="background:#f4f7ff"],body[data-ds-dark-theme] #qqs-dock-panel [style*="background:#f4f0ff"],body[data-ds-dark-theme] #qqs-dock-panel [style*="background:#f1f3f5"]{background:var(--qqs-card-hi)!important}',
+
+  // ⑥ 触控端：可点目标 ≥44px、字号上调一档（鼠标端不受影响）
+  '@media (pointer:coarse){',
+  '.qqs-btn,.qqs-tab-item,.qqs-picker,.qqs-top-tabs>button{min-height:44px;box-sizing:border-box}',
+  'input.qqs-inp:not([type=checkbox]):not([type=radio]),select.qqs-inp,.qqs-area{min-height:44px;box-sizing:border-box}',
+  'input[type=checkbox].qqs-inp,input[type=radio].qqs-inp,.qqs-cb{width:22px;height:22px;min-height:0}',
+  '#qqs-dock-ball{width:52px;height:52px;line-height:52px;font-size:24px}',
+  '#qqs-dock-panel .dk-btn,#qqs-dock-panel .dk-tab button,#qqs-dock-panel select.qqs-sel,#qqs-dock-panel input.qqs-txt:not([type=checkbox]):not([type=radio]){min-height:44px;box-sizing:border-box}',
+  '#qqs-dock-panel input[type=checkbox],#qqs-dock-panel input[type=radio]{width:22px;height:22px}',
+  '#qqs-dock-panel .dk-item{min-height:52px;gap:10px}',
+  '#qqs-dock-panel .dk-item .dk-btn.no{margin-left:auto}',
+  '#qqs-ap-float .ap-a button,#qqs-ap-float .qs-opt{min-height:44px}',
+  '#qqs-ap-float .ap-c{padding:10px;top:0;right:2px}',
+  '#qqs-dock-panel .dk-b,#qqs-dock-panel .dk-item,#qqs-dock-panel .dk-btn,#qqs-dock-panel .dk-cbubble{font-size:14px}',
+  '#qqs-dock-panel .dk-tab button{font-size:13px}',
+  '#qqs-dock-panel .dk-msg,#qqs-dock-panel .dk-empty,#qqs-dock-panel .dk-chat-top,#qqs-dock-panel .dk-chat-bottom{font-size:13px}',
+  '#qqs-dock-panel .dk-cmeta,#qqs-dock-panel .dk-ctag{font-size:12px}',
+  '#qqs-dock-panel select.qqs-sel,#qqs-dock-panel input.qqs-txt,#qqs-dock-panel textarea.qqs-txt,#qqs-dock-panel .dk-composer textarea{font-size:15px}',
+  '#qqs-ap-float .ap-b,#qqs-ap-float .ap-a button{font-size:14px}#qqs-ap-float .ap-b .ap-r{font-size:13px}',
+  // innerHTML 内联字号（原样字面量，无空格）
+  '#qqs-dock-panel [style*="font-size:10px"],#qqs-dock-panel [style*="font-size:11px"],#qqs-ap-float [style*="font-size:11px"]{font-size:12px!important}',
+  '#qqs-dock-panel [style*="font-size:12px"]{font-size:13px!important}',
+  '#qqs-dock-panel [style*="font-size:13px"]{font-size:14px!important}',
+  // React 内联字号（CSSOM 序列化成 "font-size: 12px"，带空格）；只作用于本插件根节点 .qqs-root
+  '.qqs-root [style*="font-size: 10px"],.qqs-root [style*="font-size: 11px"]{font-size:12px!important}',
+  '.qqs-root [style*="font-size: 12px"]{font-size:13px!important}',
+  '.qqs-root [style*="font-size: 13px"]{font-size:14px!important}',
+  '.qqs-root [style*="font-size: 14px"]{font-size:16px!important}',
+  '}',
 
 ].join('')
 /** v2 样式层：注入一次，并始终保持在 <head> 末尾（每个 ensure*Css 之后都调一次，幂等） */
@@ -8231,7 +8260,7 @@ function ensureV2Css() {
             })))
       }
 
-      return h('div', { style: S.wrap },
+      return h('div', { className: 'qqs-root', style: S.wrap },
         // 头部
         h('div', { style: S.head },
           h('div', null,
