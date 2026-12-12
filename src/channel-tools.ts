@@ -8,6 +8,18 @@
  * 复制进共享 node_modules，也不得在 dependencies 里自带 dsh-tools(避免双包)。
  */
 import { defineTool } from '@deepseek-ai/dsh-tools';
+import {
+  beginAgentRegistryMount,
+  canUseAgentRegistry,
+  ensureAgentToolRegistry,
+  getAgentToolRegistry,
+  isLatestAgentRegistryMount,
+  loadAgentToolRegistryCtor,
+  peekAgentToolRegistryCtor,
+  probeToolVisibility,
+  visibleToolNames,
+  type AgentToolRegistryLike,
+} from './features/tool-visibility.js';
 import type { ImQQBotConfig, ToolScope, DockTabCap } from './config.js';
 import { rootOf } from './shared/root-ctx.js';
 import { uploadMarkdownImage, listMarkdownImages, deleteMarkdownImage } from './features/md-media.js';
@@ -3793,7 +3805,108 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
     //   返回 false 会**同时**从「描述」「PTC 绑定」「执行集合」里移除（比"压根没注册"更准）。
     //   能力探测：`ctx.tools.resolve` 是 when 的配套标记（0.2.2-alpha.2 起才有，之前没有）。
     //   ⚠️ 不能硬要求新宿主：peer 下限仍是 dsh-tools >= 0.1.1-rc.2，旧宿主继续走"注册时判一次"的老路。
-    const whenSupported = typeof (ctx.tools as unknown as { resolve?: unknown }).resolve === 'function';
+    // ★★ 2026-12-13（DSH 0.3.0-alpha.1）：**只探测 `resolve` 会误判**。
+    //   0.3 把 `resolve()` 与 `register(def, { when })` 的第二参数一起删了，
+    //   于是旧探测恒 false ⇒ 静默退化成 mount-time，而且日志里看不出原因。
+    //   现在改成三路探测（见 features/tool-visibility.ts）：
+    //     · 'when'           = 0.2.2 线，继续保持步骤级（最强，行为一字不改）
+    //     · 'agent-registry' = 0.3 线，用 ctx.tools.include + AgentToolRegistry 按 Agent set
+    //     · 'mount-time'     = 更老的宿主，挂载时判一次（既有兜底）
+    // ★ 2026-12-13（三轮审查）：**不能无条件 await 探测**。
+    //   0.2.2 上 `await` 哪怕命中缓存也会让出一个微任务，而 agent/inbox/claimed 是
+    //   `void mountChannelTools(...)` 同步派发、紧跟宿主就拍工具表快照 ——
+    //   多这一个 await 会让扩展工具落到快照之后，违背「0.2.2 行为一字不变」。
+    //   所以先同步判断：只有「没有 resolve 但有 include」（= 0.3 线）才去探测。
+    const rawToolsForProbe = ctx.tools as unknown as { resolve?: unknown; include?: unknown } | undefined;
+    const needAgentRegistryProbe =
+      typeof rawToolsForProbe?.resolve !== 'function' && typeof rawToolsForProbe?.include === 'function';
+    let agentRegistryCtor: (new () => AgentToolRegistryLike) | undefined;
+    if (needAgentRegistryProbe) {
+      const peeked = peekAgentToolRegistryCtor();
+      agentRegistryCtor = peeked === undefined ? await loadAgentToolRegistryCtor() : (peeked ?? undefined);
+    }
+    const visProbe = probeToolVisibility(ctx.tools, agentRegistryCtor !== undefined);
+    const whenSupported = visProbe.hasWhen;
+    // ⚠️ 0.3 线的前提：**本次挂载必须拿得到 agent**。
+    //    AgentToolRegistry.getAll(scope) 对「没 set 过的 Agent」返回空数组 ⇒
+    //    拿不到 agent 还用它就等于把工具整个抹掉（比退化更糟），那种情况一律回落 mount-time。
+    /**
+     * 本实例的 manager —— **唯一来源**，三处共用（enabled 入参 / 反查 agent / 解析路由）。
+     * ⚠️ 必须在 lookupAgentByCtx **之前**初始化：
+     *   函数体内读取尚未初始化的 const 不会报编译错，运行时会抛 ReferenceError；
+     *   而 lookupAgentByCtx 内部 catch 会把它静默吞掉 ⇒ 反查恒 undefined ⇒ 0.3 分支死代码。
+     */
+    const mgrForMount = (findManagerByRoot(extRoot) ?? qqCh?.manager ?? bridgeCh?.manager) as unknown as {
+      sessions?: Map<string, { agentCtx?: unknown; agent?: { ctx?: unknown }; sessionKey?: string; sessionId?: string }>;
+      modelResolver?: { getEffectiveRoute?: (k: string, id?: string) => { provider?: string; model?: string } | undefined };
+    } | undefined;
+    /**
+     * 解析某个 agent 的运行时路由（provider + model）。
+     * `enabled(env)` 与 `run(args, env)` **共用**它，避免"看得见"和"跑起来"两处判据不一致。
+     * 顺序与老路径一致：requestContext → modelResolver.getEffectiveRoute。
+     * 回退扫描时补 `rec.agent === agentObj`：挂载 ctx 可能是回合子作用域（ctx !== rec.agentCtx）。
+     */
+    const resolveRouteForAgent = (agentObj: unknown): { provider: string; model: string } => {
+      let provider = '';
+      let model = '';
+      try {
+        const rc = (agentObj as { session?: { requestContext?: () => { provider?: string; model?: string } } } | undefined)
+          ?.session?.requestContext?.();
+        if (rc?.provider) provider = String(rc.provider);
+        if (rc?.model) model = String(rc.model);
+      } catch { /* 读不到运行时路由 → 回退持久映射 */ }
+      if (!provider) {
+        try {
+          for (const rec of mgrForMount?.sessions?.values() ?? []) {
+            const mine = rec?.agentCtx === ctx || rec?.agent?.ctx === ctx
+              || (agentObj !== undefined && rec?.agent === agentObj);
+            if (!mine) continue;
+            const route = mgrForMount?.modelResolver?.getEffectiveRoute?.(String(rec.sessionKey ?? ''), rec.sessionId);
+            if (route?.provider) provider = String(route.provider);
+            if (route?.model) model = String(route.model);
+            break;
+          }
+        } catch { /* ignore */ }
+      }
+      return { provider, model };
+    };
+    /**
+     * `enabled(env)` 入参的**唯一**构造点。
+     * mount-time 与 agent-registry 两条路共用，避免 provider 缺失 / manager 串台。
+     */
+    const buildEnabledEnv = (agentObj: unknown) => {
+      const { provider, model } = resolveRouteForAgent(agentObj);
+      return {
+        ctx,
+        agent: agentObj,
+        provider,
+        model,
+        manager: mgrForMount as never,
+        dataRoot: extRoot,
+        logger: ctx.logger,
+      };
+    };
+
+    // ★ 2026-12-13（复审修正）：调用点里 `mountChannelTools(ctx, { dataRoot, cwd, config })`
+    //   普遍**没带 agent**，只看 opts.agent 会让 0.3 分支永远回落 mount-time。
+    //   ⚠️ 但我们**不去改调用点**：`opts.agent` 也参与 mount-time 的 enabled 判据，
+    //      补参数等于改变 0.2.2 的行为（与「旧版一字不变」冲突）。
+    //   ⇒ 改为在这里按 ctx 反查（与 mount-time 的 agentOf 同一套扫描）：
+    //      agent/ctx 对得上就认，认不出就老实回落。
+    const lookupAgentByCtx = (): unknown => {
+      try {
+        const mgr = mgrForMount;
+        for (const rec of mgr?.sessions?.values() ?? []) {
+          if (rec?.agentCtx === ctx) return rec.agent;
+          if (rec?.agent && rec.agent.ctx === ctx) return rec.agent;
+        }
+      } catch { /* ignore */ }
+      return undefined;
+    };
+    const mountAgent = (opts as { agent?: unknown } | undefined)?.agent ?? lookupAgentByCtx();
+    const useAgentRegistry = canUseAgentRegistry(visProbe, mountAgent);
+    /** 0.3 线：先注册进 AgentToolRegistry、循环结束后统一 set() 可见名 */
+    const pendingConditional: Array<{ name: string; def: (typeof defs)[number] }> = [];
     // 有 when 时条件每步重算 ⇒ 不必为 enabled 放弃签名缓存（省掉每回合的"先拆后建"）
     const hasConditional = !whenSupported && defs.some((d) => typeof d.enabled === 'function');
     if (!hasConditional && curSig && prevSig === curSig && myDisposers.size > 0) {
@@ -3813,7 +3926,7 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
       //   · 新宿主（有 `ctx.tools.resolve`）→ **交给 `{ when }`**（见下面注册处），
       //     这里**不求值、不跳过** —— 否则工具永远注册不上，when 也就没机会跑。
       //   · 老宿主 → 老办法：判 false 就不注册（配置从"有"变"没有"时把旧的那份也回收）。
-      if (typeof def.enabled === 'function' && !whenSupported) {
+      if (typeof def.enabled === 'function' && !whenSupported && !useAgentRegistry) {
         let vis = true;
         // ★ 2026-11-14（主人："可以给钩子传 agent 啊"）：把 **agent 对象**一并交给钩子 ——
         //   `agent.session.requestContext()` 能拿到本会话真实的 {provider, model}，
@@ -3840,42 +3953,10 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
         //   除了 agent 的运行时路由，再补一条**我们自己的真相源** ——
         //   `manager.modelResolver.getEffectiveRoute(sessionKey, sessionId)`（持久化在 model-prefs.json）。
         //   两条都拿不到才交给扩展自己的兜底逻辑。
-        const providerOf = ((): string => {
-          try {
-            const rc = (agentOf as { session?: { requestContext?: () => { provider?: string } } } | undefined)
-              ?.session?.requestContext?.();
-            if (rc?.provider) return String(rc.provider);
-          } catch { /* ignore */ }
-          try {
-            const mgr = (qqCh?.manager ?? bridgeCh?.manager) as unknown as {
-              sessions?: Map<string, { agentCtx?: unknown; agent?: { ctx?: unknown }; sessionKey?: string; sessionId?: string }>;
-              modelResolver?: { getEffectiveRoute?: (k: string, id?: string) => { provider?: string } | undefined };
-            } | undefined;
-            const sessions = mgr?.sessions;
-            if (sessions) {
-              for (const rec of sessions.values()) {
-                if (rec?.agentCtx === ctx || rec?.agent?.ctx === ctx) {
-                  const route = mgr?.modelResolver?.getEffectiveRoute?.(String(rec.sessionKey ?? ''), rec.sessionId);
-                  if (route?.provider) return String(route.provider);
-                  break;
-                }
-              }
-            }
-          } catch { /* ignore */ }
-          return '';
-        })();
+
         try {
-          vis = (await def.enabled({
-            ctx,
-            agent: agentOf,
-            provider: providerOf,
-            // ⑤ 与 caps **同源**（CodeRabbit）：extRoot 归属的实例优先。
-            //   否则可能出现「caps 选了 A 实例、可见性看的是 B 实例」——
-            //   同一个扩展在两处读到不同的 manager.config，条件判定给出相反答案。
-            manager: (findManagerByRoot(extRoot) ?? qqCh?.manager ?? bridgeCh?.manager) as never,
-            dataRoot: extRoot,
-            logger: ctx.logger,
-          })) !== false;
+          // ★ 与 agent-registry 路径**共用**同一份入参（provider/model/manager 同源）
+          vis = (await def.enabled(buildEnabledEnv(agentOf))) !== false;
         } catch (err) {
           vis = false;
           extDiag(`enabled() 抛错 ⇒ 按不可见处理: ${def.name} :: ${err instanceof Error ? err.message : String(err)}`);
@@ -3942,6 +4023,9 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
               dataRoot: extRoot,
               agent: sessAgent,
               provider: providerFromAgent(sessAgent),
+              // ★ 2026-12-13（兔子 Minor）：执行环境缺 model ⇒ 工具在 enabled 里按 env.model
+              //   选了分支、run 里却拿到 undefined。补上与 buildEnabledEnv 同源的解析结果。
+              model: resolveRouteForAgent(sessAgent).model,
               manager: sess?.ch.manager,
               sender: sess?.ch.sender,
               replyTarget: sess?.rec.replyTarget,
@@ -4104,10 +4188,26 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
             }
           }
           : undefined;
-        const dispose = (whenFn
-          ? (ctx.tools as unknown as { register: (t: unknown, o: unknown) => unknown })
-            .register(tool as never, { when: whenFn })
-          : ctx.tools.register(tool as never)) as unknown;
+        // ★★ 2026-12-13（DSH 0.3.0-alpha.1）：注册改三路。
+        //   · whenFn 存在（0.2.2 线）→ 仍旧 `register(def, { when })`，行为一字不改；
+        //   · 'agent-registry'（0.3 线）→ 先进 AgentToolRegistry，循环后按 agent set()；
+        //   · 其余 → 裸 register（两版都支持）。
+        let dispose: unknown;
+        if (whenFn) {
+          dispose = (ctx.tools as unknown as { register: (t: unknown, o: unknown) => unknown })
+            .register(tool as never, { when: whenFn });
+        } else if (useAgentRegistry && typeof def.enabled === 'function') {
+          const reg = ensureAgentToolRegistry(
+            ctx,
+            agentRegistryCtor!,
+            (r) => (ctx.tools as unknown as { include: (x: unknown) => unknown }).include(r),
+          );
+          dispose = reg.register(tool as never);
+          // set() 会校验名字确实注册过；用工具对象自己的 name 最稳（不靠外部拼接）
+          pendingConditional.push({ name: String((tool as { name?: unknown }).name ?? scopedName), def });
+        } else {
+          dispose = ctx.tools.register(tool as never);
+        }
         // 收下 disposer —— 下次(热刷/重装配)靠它做同名替换，不然只能重启宿主
         if (typeof dispose === 'function') myDisposers.set(scopedName, dispose as () => void);
         ctx.logger?.info?.(`[channel-tools] 已注册扩展工具: ${scopedName}`);
@@ -4122,6 +4222,61 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
         ctx.logger?.warn?.(`[channel-tools] 扩展工具注册失败 ${def.name}: ${msg}`);
         diag(`扩展工具注册失败: ${def.name} → ${msg}`);
         extDiag(`注册失败: ${def.name} → ${msg}`);
+      }
+    }
+    // ★★ 2026-12-13（DSH 0.3.0-alpha.1）：按 Agent 一次性决定可见集合。
+    //   判据与 mount-time 老路**完全一致**（enabled 抛错 ⇒ **不可见**，fail-closed），
+    //   只是换成注册表的 set()：0.3 的 AgentToolRegistry 要求先 set(agent, names)，
+    //   没 set 过的 Agent 什么都看不见。
+    if (useAgentRegistry && pendingConditional.length === 0) {
+      // 条件工具全没了（删光/注册失败）：把该 Agent 的旧集合清空，避免旧状态残留。
+      const existing = getAgentToolRegistry(ctx);
+      if (existing) {
+        const gen = beginAgentRegistryMount(ctx, mountAgent);
+        if (isLatestAgentRegistryMount(ctx, mountAgent, gen)) {
+          try { existing.set(mountAgent, []); } catch { /* 清空失败只能放弃 */ }
+        }
+      }
+    }
+    if (useAgentRegistry && pendingConditional.length > 0) {
+      const includeReg = (r: unknown) =>
+        (ctx.tools as unknown as { include: (x: unknown) => unknown }).include(r);
+      let reg: AgentToolRegistryLike | undefined;
+      let mountGen = 0;
+      try {
+        reg = ensureAgentToolRegistry(ctx, agentRegistryCtor!, includeReg);
+        // ★ 兔子 Major：并发重挂时只认最新一代，避免旧挂载覆盖新结果
+        mountGen = beginAgentRegistryMount(ctx, mountAgent);
+        const envForAgent = buildEnabledEnv(mountAgent);
+        const names = await visibleToolNames(
+          pendingConditional,
+          async (item) => {
+            const fn = (item.def as { enabled?: (env: unknown) => unknown }).enabled;
+            if (typeof fn !== 'function') return true;
+            return (await fn(envForAgent)) !== false;
+          },
+          (item, err) => {
+            extDiag(`enabled 抛错(按不可见处理): ${item.name} → ${err instanceof Error ? err.message : String(err)}`);
+          },
+        );
+        if (!isLatestAgentRegistryMount(ctx, mountAgent, mountGen)) {
+          extDiag(`AgentToolRegistry: 已有更新的挂载接管，本次跳过 set(${names.length} 个)`);
+        } else {
+          reg.set(mountAgent, names);
+          extDiag(`AgentToolRegistry: set ${names.length}/${pendingConditional.length} 可见 (provider=${envForAgent.provider || '-'})`);
+        }
+      } catch (err) {
+        // ★ 2026-12-13（三轮审查）：**不要**在这里「放行全部」。
+        //   visibleToolNames 与 buildEnabledEnv 内部已吞掉各自异常，能抛到这里的基本只有
+        //   ensureAgentToolRegistry / reg.set 本身；再拿全集重试既大概率同样失败，
+        //   一旦成功还会把本该隐藏的高危/收费工具全部放出去 —— 与刚统一的 fail-closed 相反。
+        extDiag(`AgentToolRegistry.set 失败(保持不可见): ${err instanceof Error ? err.message : String(err)}`);
+        // ★ 兔子 Major：只记日志还不够 —— 0.3 的 AgentToolRegistry 在 set 抛错时会**保留旧映射**，
+        //   旧集合里本该隐藏的工具会继续可见。仍是最新一代时显式清空（空数组不触发
+        //   "unregistered tool" 校验），严格 fail-closed。晚到的旧挂载不清，避免误清新状态。
+        if (reg && isLatestAgentRegistryMount(ctx, mountAgent, mountGen)) {
+          try { reg.set(mountAgent, []); } catch { /* 清空失败只能放弃 */ }
+        }
       }
     }
   // ★ 2026-10-24（主人实测驱动）：回收「本轮没扫到」的旧工具。
