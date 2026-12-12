@@ -288,6 +288,79 @@ describe('issue #135 · ctx.send({ runChain })', () => {
     expect(getBus().calls).toBeGreaterThan(1);
   });
 
+  // ── ★ CodeRabbit #136 第 4 条复审：光有深度上限挡不住「兄弟分支相乘」 ──────────
+  //   实测（2026-12-13 本仓）：3 个扩展各拆 2 段 ⇒ 一条回复变 78 条；5 个 ⇒ 6330 条。
+  //   深度上限只管层数（= 沿途扩展数），条数是乘积 ⇒ 加了「每个根调用共享的补发总量预算」。
+  it('预算：单扩展正常拆 5 段，必须全部发出（不能把正常拆条也拦掉）', async () => {
+    writeExt(
+      '01-split5.mjs',
+      `export default async (ctx, next) => {
+         for (const p of ['a', 'b', 'c', 'd', 'e']) await ctx.send(p, { runChain: true });
+         ctx.rewrite('');
+         return next();
+       };`,
+    );
+    await loadOutboundExtensions({ dataRoot: root, logger });
+
+    const sender = makeSender();
+    await run(sender);
+    expect(sentTexts(sender)).toEqual(['a', 'b', 'c', 'd', 'e']);
+  });
+
+  it('预算：3 个扩展各拆 2 段的乘积爆炸被截住（修复前 = 78 条）', async () => {
+    for (let i = 1; i <= 3; i += 1) {
+      const n = String(i).padStart(2, '0');
+      writeExt(
+        `${n}-branch.mjs`,
+        `export default async (ctx, next) => {
+           ${slot()}.calls = (${slot()}.calls || 0) + 1;
+           await ctx.send(ctx.text + 'x', { runChain: true });
+           await ctx.send(ctx.text + 'y', { runChain: true });
+           return next();
+         };`,
+      );
+    }
+    await loadOutboundExtensions({ dataRoot: root, logger });
+
+    const sender = makeSender();
+    await run(sender);
+    const got = sentTexts(sender).length;
+    // ⚠️ 口径：`run()` 只调 runOutboundChain，根正文**不经过** sendText/sendMarkdown
+    //   ⇒ sentTexts 里只有补发内容，上限就是预算 20 本身（不是 20 + 1 条根正文）。
+    expect(got).toBeGreaterThan(3);
+    expect(got).toBeLessThanOrEqual(20);
+    // 配额打满后，已进栈的兄弟分支还会各自再走一遍检查 ⇒ 必须只告警一次（不能刷几十行）
+    const warns = (logger.warn as unknown as { mock: { calls: unknown[][] } }).mock.calls;
+    expect(warns.filter((c) => String(c[0]).includes('补发次数已达上限'))).toHaveLength(1);
+  });
+
+  it('预算按根调用隔离：第二次发送不会被上一次耗尽（不是进程级全局开关）', async () => {
+    for (let i = 1; i <= 3; i += 1) {
+      const n = String(i).padStart(2, '0');
+      writeExt(
+        `${n}-branch.mjs`,
+        `export default async (ctx, next) => {
+           await ctx.send(ctx.text + 'x', { runChain: true });
+           await ctx.send(ctx.text + 'y', { runChain: true });
+           return next();
+         };`,
+      );
+    }
+    await loadOutboundExtensions({ dataRoot: root, logger });
+
+    const first = makeSender();
+    const second = makeSender();
+    // ★ 并发跑（不是串行）：串行只能证明"不是持久全局计数器"，
+    //   并发才能真正验掉 AsyncLocalStorage 的隔离 —— 两条链的 budget 不能串台。
+    await Promise.all([run(first), run(second)]);
+    // ★ 断言必须钉死「两条链**各自**都吃到完整上限」（Gemini 复审发现的假绿洞）：
+    //   写成 expect(second).toBe(first) 只在"同一个计数器"下才有效；
+    //   万一有人误改回进程级共享计数器（上限 20），两条链会一人抢一半、各发 10 条，
+    //   此时 10 === 10、10 > 3 全都会**假绿**通过 —— 恰恰把要防的 bug 放过去了。
+    expect(sentTexts(first).length).toBe(20);
+    expect(sentTexts(second).length).toBe(20);
+  });
+
   it('ensureBucket 二次调用不传 kernel/cwd ⇒ 不抹掉已接好的配置', async () => {
     const kernel = { marker: 'keep-me' };
     configureOutboundExtensions({ dataRoot: root, logger, kernel, cwd: '/tmp/x' });
