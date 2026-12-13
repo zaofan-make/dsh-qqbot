@@ -4053,6 +4053,7 @@ function ensureV2Css() {
           .then(function (d) {
             if (!d || !d.ok) return
             if ((state.ns || '') !== reqNs) return
+            var _tgBefore = JSON.stringify(state.tgGroups || [])   // ★ 2026-12-13：数据没变就不重绘（原来每次都重绘 → 死循环）
             var host = Array.isArray(d.groups) ? d.groups : []
             var local = Array.isArray(state.tgGroups) ? state.tgGroups : []
             if (host.length === 0) {
@@ -4076,7 +4077,7 @@ function ensureV2Css() {
               try { localStorage.setItem(tgStorageKey(reqNs), JSON.stringify(merged)) } catch (e) {}
               if (JSON.stringify(merged) !== JSON.stringify(host)) saveTgGroups()
             }
-            if (state.tab === 'roster' || state.tab === 'broadcast') paintBody()
+            if ((state.tab === 'roster' || state.tab === 'broadcast') && JSON.stringify(state.tgGroups || []) !== _tgBefore) paintBody()
           }).catch(function () {})
       }
       // 📇 群组管理 M1: 勾选集合本地持久化(刷新/重开不丢, 供后续群发/批量操作使用)
@@ -6373,7 +6374,10 @@ function ensureV2Css() {
           + '<input class="qqs-txt" id="dk-bindgid" placeholder="group_openid" value="' + esc(state.bindGid) + '" style="width:200px">'
           + '<input class="qqs-txt" id="dk-bindname" placeholder="备注(可选)" value="' + esc(state.bindName) + '" style="width:110px">'
           + '<button class="dk-btn" id="dk-bind">绑定</button></div>'
+        var _keepTop = b.getAttribute('data-tab') === String(state.tab) ? b.scrollTop : 0
         b.innerHTML = body
+        b.setAttribute('data-tab', String(state.tab))
+        if (_keepTop) b.scrollTop = _keepTop
         // ★ 2026-10-26：扩展页签的卡片在 DOM 写入之后才挂（Shadow DOM 需要真实容器）
         if (String(state.tab || '').indexOf('ext:') === 0) {
           try {
@@ -6403,7 +6407,11 @@ function ensureV2Css() {
         // 📤 广播子页: 绑定群发按钮 + 刷新任务列表(任务列表静默拉取, 不重绘 → 防死循环)
         if (state.tab === 'broadcast') { bindBroadcastEvents(); loadBroadcastTasks(false, true); startBroadcastAdvance() }
         // 分组(host 持久化, 与 AI 共用): 进选目标/广播页时拉一次, 保证多浏览器与 AI 侧看到的是同一份
-        if (state.tab === 'roster' || state.tab === 'broadcast') loadTgGroupsFromHost()
+        // ★ 2026-12-13：原来每次重绘都拉，且拉完必重绘 → 无限循环（手机上表现为「一滑就弹回顶部」）
+        if (state.tab === 'roster' || state.tab === 'broadcast') {
+          var _tgKey = (state.ns || '') + '|' + state.tab
+          if (state._tgPullKey !== _tgKey || Date.now() - (state._tgPullAt || 0) > 30000) { state._tgPullKey = _tgKey; state._tgPullAt = Date.now(); loadTgGroupsFromHost() }
+        }
         // 注: 📤 群发子标签栏的点击绑定由上面 bindBodyEvents() 统一处理(它含 [data-subtab])
         // 首次进入聊天 tab 自动拉最新一页
         if (state.tab === 'chat' && !state.chatItems.length && !state.chatBusy) loadChat(true)
