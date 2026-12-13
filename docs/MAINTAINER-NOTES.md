@@ -5931,3 +5931,105 @@ if (hasActiveOutboundExtensions(dataRootOf(this.config))) return false;
 | 出站熔断 `breaker` 未分桶 | `ext-outbound.ts` | 同名扩展跨实例共享计数 → A 的扩展被 B 的错误数停用（§26.0 表格里的「⬜ 待做」） |
 | 流式消息 id 的撤回语义未验证 | `bootstrap.ts` `openStream` | 官方文档说响应 `id` 是 `stream_msg_id`；它能不能用于「撤回单聊消息」还没实测 |
 | 尖括号带空白的流式识别 | `findFirstMediaPrefix` | 静态解析器允许 `< MEDIA : image \| a.png >`，流式只认字面 `<media:`；模型不会这么写，优先级低 |
+
+---
+
+## §43 DSH 0.3.0-alpha.1 适配 + 1.14.0 界面整容（2026-12-13）
+
+这一轮两条线并行：**Host 侧提前适配 0.3**（1.13.57）、**Client 侧 P0 整容**（1.14.0）。
+
+### 43.1 0.3 破坏点：工具条件可见性换 API
+
+| 旧 | 新 |
+| --- | --- |
+| `ctx.tools.resolve()`（能力标记） | **移除** |
+| `register(tool, { when })` | 第二参数移除 |
+| — | `ctx.tools.include(registry)` + `AgentToolRegistry` |
+| — | 注册表类改由 **`@deepseek-ai/dsh-tools/pipeline`** 导出（主入口只有 `export type`） |
+
+**踩到的静默退化**：原来只用 `typeof ctx.tools.resolve === 'function'` 探测，
+0.3 上恒 `false` ⇒ 自动走"挂载时判一次"的老路，日志里一句都没有。
+**口诀：能力探测不能只看一个标记位**。
+
+### 43.2 三路探测（`src/features/tool-visibility.ts`）
+
+| 档位 | 判据 | 行为 |
+| --- | --- | --- |
+| `when` | 有 `resolve` | 0.2.2 线，步骤级重算（行为一字不变） |
+| `agent-registry` | 有 `include` + 能拿到 `AgentToolRegistry` | 0.3 线，按 Agent `set()` |
+| `mount-time` | 其余 | 更老宿主，挂载时判一次 |
+
+⚠️ **`AgentToolRegistry` 的语义陷阱**（读 0.3 源码确认）：
+
+```js
+getAll(scope) {
+  if (scope === undefined) return all;
+  const names = this.added.get(scope);
+  return names === undefined ? [] : all.filter(t => names.has(t.name));
+}
+```
+
+**没 `set()` 过的 Agent 一个工具都看不见** ⇒ 拿不到 agent 对象时**绝不能**用它，
+否则"注册成功但工具全消失"，比不改还糟。
+
+### 43.3 并发与 fail-closed
+
+- **挂载代次**：同一 Agent 可并发重挂，旧挂载晚到的 `set()` 会把新结果覆盖回旧集合
+  ⇒ `beginAgentRegistryMount` / `isLatestAgentRegistryMount`，只认最新一代
+- **`set()` 失败必须清零**：0.3 注册表在 `set` 抛错时**保留旧映射**，仅记日志 = 旧工具继续可见
+  ⇒ 仍是最新一代时补 `set(agent, [])`（空数组不触发 `unregistered tool` 校验）
+- **`enabled` 抛错 = fail-closed**，与契约和 mount-time 老路径一致；
+  0.2.2 的 `whenFn` 仍是 fail-open（`when` 抛错会判死整步），**两套口径的差异已在文档写明**
+
+### 43.4 两个"不报错但不生效"的坑
+
+1. **函数体内 TDZ**：读尚未初始化的 `const mgrForMount`，运行时抛 `ReferenceError` 被自身 `catch` 吞掉
+   ⇒ 反查恒 `undefined` ⇒ 0.3 分支 100% 死代码。**`tsc` 不查函数体 TDZ，单测也不覆盖**。
+2. **`isThenable` 落在逐项 try 外**：扩展返回对象的 `then` getter 抛错时异常逃出函数，
+   调用方把**整批**条件工具清空。判据类函数里任何"读属性"都要在 `try` 内。
+
+### 43.5 0.3 第 1 步抖工具表
+
+`agent/inbox/claimed` 是 `void mountChannelTools(...)` 同步派发，紧跟宿主 `assemble` 拍快照。
+`visibleToolNames` 是 async ⇒ 哪怕 `enabled` 全同步也让出微任务，`set()` 落到快照之后。
+
+修法：`visibleToolNamesSyncFirst()`（全同步返回数组、遇 thenable 才转异步）+ 0.3 启动预热构造器缓存。
+
+### 43.6 多实例：manager 只能有一个来源
+
+`lookupAgentByCtx` / 路由解析 / `enabled(env)` 曾各写一份 `qqCh?.manager ?? bridgeCh?.manager`，
+而 mount-time 判据用 `findManagerByRoot(extRoot)` 优先 ⇒ 多 Bot 时某条路会扫到**别人的 sessions**。
+
+**口诀**：`mgrForMount = findManagerByRoot(extRoot) ?? qqCh?.manager ?? bridgeCh?.manager`，三处共用。
+
+### 43.7 1.14.0 界面整容（Client 侧）
+
+- v2 设计 token（亮/暗）+ 品牌色 `#6b5ae6`；`localStorage['qqs-ui-v2']='0'` 一键回退
+- 暗色：dock / 审批浮层 / 扩展市场 / 提示框全接 token；`--dsw-alias-*` 未定义时回退插件 token
+- 触控：`@media (pointer: coarse)` 下 ≥44px、字号 +1 档；**鼠标端不变**
+- 窄屏：dock 改贴底抽屉（85dvh + safe-area）；标题栏不再逐字竖排
+- 设置页：图标页签 / 10 组默认收起 / 整行开关 / 分段控件 / 精确+语义搜索 / 改后吸底保存条
+- 手机入口：设置页「扩展」页签（A）+ dock 🧩 → `ctx.get('pluginNavigation')?.openBundle(pkg)`（B）
+- 修老 bug：群组管理页签 `loadTgGroupsFromHost → paintBody` 无限循环导致滚动回弹
+  （数据没变不重绘 + 30s 节流 + 重绘保留 `scrollTop`）
+
+### 43.8 流程教训（比代码更值钱）
+
+| 教训 | 具体 |
+| --- | --- |
+| **dist 入库就要同步重建** | 1.13.56 前漏了 #136/#137 两笔 ⇒ 从 GitHub 直装的人一直跑旧代码。**改 `src/` 后必须 `npx tsc` 并提交 dist** |
+| **`client/` 与 `settings-host.js` 是手写 bundle** | 不在 `src/`、`tsc` 管不到 ⇒ 改完必须 `node --check`，语法错会让整个面板消失 |
+| **本地部署是 `link:`** | profile 软链到 `~/dshqqbot-build`；改 `/storage/emulated/0/大肥鱼/dsh-qqbot` **不生效** |
+| **npm 2FA 走暂存流** | `npm stage publish` → 主人批准后才真发；连发多版本按顺序批 |
+| **禁止 `cat >` 覆盖既有配置** | 本轮误把 `.coderabbit.yaml`（53 行）覆盖成 stub，已 revert + force-push 清理 |
+| **CodeRabbit 默认屏蔽 `client/**`** | 仓库自己的 `path_filters` 策略 ⇒ UI PR **无自动审查**，只能人工 + jsdom + 真机 |
+| **DSH mobile 页签截断是宿主问题** | 可见页签 = `floor((容器宽-48)/120)`（手机≈2），超出进 `ViewsMoreMenu`，mobile **没该入口**。插件侧只做入口绕行，别调 `order` 抢宿主页签 |
+
+### 43.9 待办
+
+| 项 | 说明 |
+| --- | --- |
+| 0.3 真机冒烟 | 本机 Node 24.18 < 要求的 24.22.3，**未实跑 0.3**；升级后优先验：会话创建/pre-step、工具调用与 `enabled`、审批卡片、`/bot-model` |
+| 0.3 步骤级重算 | `agent-registry` 分支仍是挂载时求值；要恢复"每步按真实 provider 重算"得接步骤事件 |
+| `docs/UPGRADE-0.3.0.md` 未进 npm 包 | `package.json` 的 `files` 白名单没它，安装后看不到 |
+| UI P1/P2 | api2 请求合并、长列表虚拟滚动、成员窗口化、bundle 拆分 |
