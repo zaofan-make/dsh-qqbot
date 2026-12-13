@@ -24,6 +24,15 @@ window.__ModuleLoader__.load({
 
     // ── 迷你设计系统(2026-09-05 专家团定稿; 深色柔和适配宿主, 不刺眼) ──
     // 宿主 dsh web 为深色主题 → 卡片用半透明深色、文字浅色、主色用低饱和紫(贴合 #9775fa 系)
+    // ── UI v2（2026-12-13 feat/ui-polish P0）──
+    //   localStorage['qqs-ui-v2'] === '0' ⇒ 完全回到 v1 样式（不注入 QQS_V2_CSS、T 用旧值、内联色用旧值）。
+    //   切换后刷新页面生效。v1 的 CSS 常量一个字没动，回退 = 关开关，不用发版。
+    var QQS_V2 = (function () { try { return localStorage.getItem('qqs-ui-v2') !== '0' } catch (e) { return true } })()
+    /** v2 开时取 a，否则取 b（只用于内联样式的颜色/尺寸二选一） */
+    function V2(a, b) { return QQS_V2 ? a : b }
+    // 宿主 pluginNavigation 服务（apply 里取一次）；只有带 openBundle 方法才算可用
+    var _qqsPluginNav = null
+    function qqsPluginNav() { return (_qqsPluginNav && typeof _qqsPluginNav.openBundle === 'function') ? _qqsPluginNav : null }
     var T = {
       // 2026-10-22 P0：结构色改走 CSS token（定义在 QQS_THEME_CSS，宿主切 body[data-ds-dark-theme] 时自动变）
       // 每个 var 都带亮色回退：变量表没加载时回退亮色，绝不出现 unset/透明
@@ -32,13 +41,14 @@ window.__ModuleLoader__.load({
       border: 'var(--qqs-border,#e2e5ea)', borderLight: 'var(--qqs-border-light,#eef0f3)',
       text: 'var(--qqs-text,#1f2329)', text2: 'var(--qqs-text2,#4e5560)', text3: 'var(--qqs-text3,#8a919c)',
       dangerSoft: '#e5484d88',
-      primary: '#7c6cf0', primary2: '#6b5ae6', primaryBg: 'var(--qqs-primary-bg,#7c6cf01a)', primaryBorder: 'var(--qqs-primary-border,#7c6cf04d)',
+      primary: V2('#6b5ae6', '#7c6cf0'), primary2: V2('#5b4bd6', '#6b5ae6'), primaryBg: 'var(--qqs-primary-bg,#7c6cf01a)', primaryBorder: 'var(--qqs-primary-border,#7c6cf04d)',
       danger: '#e5484d', dangerBg: '#e5484d14',
       success: '#1f9e4f', successBg: '#1f9e4f14',
       warn: '#d97706', warnBg: '#d9770614',
       radius: 6, radiusLg: 10,
       shadow: 'none',
-      fs: 13, fsSm: 12, fsTitle: 14,
+      // v2：字号走 token —— 鼠标端与 v1 一致(13/12/14)，触控端(pointer:coarse)整体上调一档(14/13/16)
+      fs: V2('var(--qqs-fs-md,13px)', 13), fsSm: V2('var(--qqs-fs-sm,12px)', 12), fsTitle: V2('var(--qqs-fs-lg,14px)', 14),
     }
     var pageBg = { background: T.bg, borderRadius: T.radiusLg, padding: '12px 16px', minHeight: 300 }
     var card = { background: T.card, border: '1px solid ' + T.border, borderRadius: T.radius }
@@ -94,7 +104,7 @@ window.__ModuleLoader__.load({
       return h('div', { style: { display: 'flex', gap: 2, borderBottom: '1px solid ' + T.border, marginBottom: 4 } },
         (props.items || []).map(function (it) {
           var on = it.key === props.value
-          return h('div', { key: it.key, onClick: function () { props.onChange && props.onChange(it.key) }, style: { cursor: 'pointer', padding: '8px 14px', fontSize: T.fsSm, color: on ? T.primary : T.text2, fontWeight: on ? 600 : 400, borderBottom: on ? '2px solid ' + T.primary : '2px solid transparent', marginBottom: -1, display: 'flex', alignItems: 'center', gap: 6 } },
+          return h('div', { key: it.key, className: 'qqs-tab-item', onClick: function () { props.onChange && props.onChange(it.key) }, style: { cursor: 'pointer', padding: '8px 14px', fontSize: T.fsSm, color: on ? T.primary : T.text2, fontWeight: on ? 600 : 400, borderBottom: on ? '2px solid ' + T.primary : '2px solid transparent', marginBottom: -1, display: 'flex', alignItems: 'center', gap: 6 } },
             it.label,
             it.badge > 0 ? h('span', { style: { background: T.danger, color: '#fff', borderRadius: 9, padding: '0 6px', fontSize: 11, lineHeight: '16px', fontWeight: 700 } }, it.badge) : null)
         }))
@@ -118,7 +128,7 @@ window.__ModuleLoader__.load({
       var item = { cursor: 'pointer', padding: '4px 8px', borderRadius: 4, fontSize: T.fsSm, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }
       function pick(c) { setOpen(false); setQ(''); props.onPick && props.onPick({ scope: c.scope, id: c.id, name: c.name || '' }) }
       return h('div', { style: { position: 'relative', flex: 1, minWidth: 0 } },
-        h('div', { onClick: function () { setOpen(!open); setQ('') }, style: { cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 5, padding: '2px 8px', minHeight: 22, border: '1px solid ' + T.border, borderRadius: T.radius, background: T.card, fontSize: T.fsSm, color: label ? T.text : T.text3, userSelect: 'none' } },
+        h('div', { className: 'qqs-picker', onClick: function () { setOpen(!open); setQ('') }, style: { cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 5, padding: '2px 8px', minHeight: 22, border: '1px solid ' + T.border, borderRadius: T.radius, background: T.card, fontSize: T.fsSm, color: label ? T.text : T.text3, userSelect: 'none' } },
           h('span', { style: { flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, label ? '『' + label + '』' : '(未选,点此搜索)'),
           h('span', { style: { fontSize: 10, color: T.text3 } }, '▾')),
         open ? h('div', { style: { position: 'absolute', top: '100%', left: 0, zIndex: 60, minWidth: 250, marginTop: 2, background: T.card, border: '1px solid ' + T.border, borderRadius: T.radius, boxShadow: '0 6px 18px rgba(0,0,0,.12)', padding: 6 } },
@@ -479,6 +489,8 @@ window.__ModuleLoader__.load({
     ]
 
     // 分区导航的短名(完整标题太长)
+    // v2：分组图标（替换圆圈数字，列表一眼能扫）
+    var GICON = { prompt: '📜', rate: '⏱️', sticker: '😺', rules: '💡', diag: '🩺', timers: '⏰', approval: '🛂', ask: '💬', group: '👥', general: '⚙️' }
     var GSHORT = { prompt: '① 守则', rate: '② 回复节奏', sticker: '③ 表情包', rules: '④ 小提醒', diag: '⑤ 诊断日志', timers: '⑥ 定时', approval: '⑦ 审批', ask: '⑧ 提问卡片', group: '⑨ 群管理', general: '⑩ 会话设置' }
 
     // ── 搜索（2026-10-10 主人定）：上栏=精确(字面)，下栏=模糊/语义 ───────────────
@@ -534,7 +546,7 @@ window.__ModuleLoader__.load({
         //   checkbox 被撑成 110px 宽 ⇒ 文字被推到 110px 之外，中间留一大片空白。
         //   复选框不该有固定宽度：让它自然尺寸、不缩放、不参与 flex 伸展。
         return h('input', {
-          className: 'qqs-inp', type: 'checkbox',
+          className: V2('qqs-inp qqs-switch', 'qqs-inp'), type: 'checkbox', role: V2('switch', undefined),
           style: { margin: 0, padding: 0, width: 'auto', flex: 'none', cursor: 'pointer' },
           checked: !!val,
           onChange: function (e) { ctx.set(f.k, e.target.checked) },
@@ -568,6 +580,16 @@ window.__ModuleLoader__.load({
           },
         })
       }
+      if (f.t === 'radio' && QQS_V2) {
+        // v2：分段控件（radio 视觉隐藏，label 整块可点）
+        return h('span', { className: 'qqs-seg', role: 'radiogroup' },
+          (f.options || []).map(function (o) {
+            var on = String(val) === o.v
+            return h('label', { key: o.v, className: 'qqs-seg-opt' + (on ? ' on' : '') },
+              h('input', { type: 'radio', name: 'qqs-f-' + f.k, checked: on, onChange: function () { ctx.set(f.k, o.v) } }),
+              o.label)
+          }))
+      }
       if (f.t === 'radio') {
         return h('span', { style: { display: 'inline-flex', gap: 14, flexWrap: 'wrap', alignItems: 'center' } },
           (f.options || []).map(function (o) {
@@ -585,6 +607,13 @@ window.__ModuleLoader__.load({
       var txt = String(props.text || '')
       var [open, setOpen] = useState(false)
       if (!txt) return null
+      if (QQS_V2) {
+        // v2：默认只露一行（省略号），点一下展开全文；preventDefault 防止在开关行(label)里误触开关
+        return h('div', {
+          className: 'qqs-fhint' + (open ? '' : ' qqs-clamp1'), title: open ? '' : '点开看完整说明',
+          onClick: function (e) { e.preventDefault(); e.stopPropagation(); setOpen(!open) },
+        }, txt)
+      }
       if (txt.length <= 110) {
         return h('div', { style: { fontSize: 12, color: T.text3, margin: '2px 0 4px', lineHeight: 1.7, whiteSpace: 'pre-wrap' } }, txt)
       }
@@ -601,6 +630,9 @@ window.__ModuleLoader__.load({
       var txt = String(props.text || '')
       var [open, setOpen] = useState(false)
       if (!txt) return null
+      if (QQS_V2) {
+        return h('div', { className: 'qqs-gdesc' + (open ? '' : ' qqs-clamp2'), onClick: function () { setOpen(!open) }, title: open ? '' : '点开看完整介绍' }, txt)
+      }
       var st = { fontSize: 12, color: T.text3, lineHeight: 1.75, background: T.cardHi, border: '1px solid ' + T.borderLight, borderRadius: T.radius, padding: '6px 10px', margin: '0 0 8px' }
       if (txt.length <= 120) return h('div', { style: st }, txt)
       return h('div', { style: st },
@@ -611,7 +643,24 @@ window.__ModuleLoader__.load({
         }, open ? '收起' : '展开'))
     }
 
+    /** v2 设置行：标签+说明在左，控件在右（开关整行可点）；宽控件改为上下排 */
+    function FieldRowV2(props) {
+      var f = props.f, ctx = props.ctx, val = fieldVal(ctx.cfg, f)
+      var ctrl = renderControl(f, val, ctx)
+      var badge = props.sem ? h('span', { className: 'qqs-sembadge' }, Math.round(props.sem * 100) + '% 匹配') : null
+      if (f.t === 'note') return h('div', { className: 'qqs-fnote' }, f.label)
+      if (f.t === 'custom') return h('div', { className: 'qqs-fstack' }, ctrl)
+      var label = f.label ? h('div', { className: 'qqs-flabel' }, f.label, badge) : null
+      var hint = h(HintBlock, { text: f.hint })
+      if (f.t === 'bool') return h('label', { className: 'qqs-frow qqs-frow-click' }, h('div', { className: 'qqs-fmain' }, label, hint), ctrl)
+      if (f.t === 'num' || ((f.t === 'str' || f.t === 'list') && !f.wide)) {
+        return h('div', { className: 'qqs-frow' }, h('div', { className: 'qqs-fmain' }, label, hint), ctrl)
+      }
+      return h('div', { className: 'qqs-fstack' }, label, hint, h('div', { className: 'qqs-fctl' }, ctrl))
+    }
+
     function FieldRow(props) {
+      if (QQS_V2) return h(FieldRowV2, props)
       var f = props.f, ctx = props.ctx, val = fieldVal(ctx.cfg, f)
       var ctrl = renderControl(f, val, ctx)
       var badge = props.sem ? h('span', { style: { fontSize: 11, color: T.primary, background: T.primaryBg, borderRadius: 999, padding: '0 6px', marginLeft: 6, whiteSpace: 'nowrap' } }, Math.round(props.sem * 100) + '% 匹配') : null
@@ -1153,7 +1202,12 @@ window.__ModuleLoader__.load({
       var [msg, setMsg] = useState('')
       var [q, setQ] = useState('')                // 搜索词(上栏: 精确)
       var [q2, setQ2] = useState('')              // 搜索词(下栏: 模糊/语义)
-      var [folded, setFolded] = useState({})      // 分组折叠
+      var [folded, setFolded] = useState(function () {
+        // v2：默认全部收起 → 首屏是一张「图标+标题」列表（同宿主设置页风格），点哪组展开哪组
+        if (!QQS_V2) return {}
+        var m = {}; FGROUPS.forEach(function (g) { m[g.id] = true }); return m
+      })      // 分组折叠
+      var [smode, setSmode] = useState('exact')   // v2：搜索框模式 exact=精确 / sem=语义
 
       // 读取后只做**必要的类型规整**(渲染安全), 其余原样保留 ⇒ diff 才准
       function tidy(v) {
@@ -1236,6 +1290,26 @@ window.__ModuleLoader__.load({
         var show = (!qq && !sem) || fields.length > 0 || (qq && hitText(g.title + ' ' + g.desc)) || (sem && semGroup(g) >= 0.15)
         if (!show) return null
         var isFolded = !!folded[g.id] && !qq && !sem
+        if (QQS_V2) {
+          var toggleG = function () { setFolded(function (m) { var n = Object.assign({}, m); n[g.id] = !m[g.id]; return n }) }
+          var mt = /^(.*?)\s*[(（]([^()（）]+)[)）]\s*$/.exec(String(g.title || ''))
+          var gTitle = mt ? mt[1] : g.title
+          var nAll = (g.fields || []).filter(function (f) { return f.t !== 'note' }).length
+          var gSub = (qq || sem) ? (fields.length + ' 项匹配') : ((mt ? mt[2] + ' · ' : '') + nAll + ' 项')
+          return h('div', { key: g.id, id: 'qqs-g-' + g.id, className: 'qqs-gcard' + (isFolded ? '' : ' open') },
+            h('div', {
+              className: 'qqs-ghead', role: 'button', tabIndex: 0, 'aria-expanded': !isFolded,
+              onClick: toggleG, onKeyDown: function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleG() } },
+            },
+              h('span', { className: 'qqs-gico' }, GICON[g.id] || g.icon),
+              h('span', { className: 'qqs-gtxt' },
+                h('span', { className: 'qqs-gtitle' }, gTitle),
+                h('span', { className: 'qqs-gsub' }, gSub)),
+              h('span', { className: 'qqs-gchev' }, '›')),
+            isFolded ? null : h('div', { className: 'qqs-gbody' },
+              h(GroupDesc, { text: g.desc }),
+              fields.map(function (f, i) { return h(FieldRow, { key: (f.k || 'x') + '#' + i, f: f, ctx: ctx, sem: sem ? semOf(f) : 0 }) })))
+        }
         var header = h('div', {
           onClick: function () { setFolded(function (m) { var n = Object.assign({}, m); n[g.id] = !m[g.id]; return n }) },
           style: { display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', padding: '10px 14px', borderBottom: isFolded ? 'none' : '1px solid ' + T.borderLight, userSelect: 'none' },
@@ -1331,6 +1405,49 @@ window.__ModuleLoader__.load({
       //   同一张卡在设置页出现两次；而且这里用的还是闭包内那个旧 extUiApi
       //   （没有 getConfig/setConfig）→ 卡片报 'qqbotExt.getConfig is not a function'。
       //   统一走顶栏页签后删掉。
+
+      if (QQS_V2) {
+        var sval = smode === 'sem' ? q2 : q
+        var anyOpen = FGROUPS.some(function (g) { return !folded[g.id] })
+        var searchBar = h('div', { className: 'qqs-search' },
+          h('span', { className: 'qqs-search-ico' }, smode === 'sem' ? '🧠' : '🔍'),
+          h('input', {
+            className: 'qqs-inp qqs-search-inp', value: sval,
+            placeholder: smode === 'sem' ? '说人话也行：回复太慢 / 图刷屏 / 踢人' : '搜索设置项（名称 / 说明 / 键名）',
+            onChange: function (e) { if (smode === 'sem') setQ2(e.target.value); else setQ(e.target.value) },
+          }),
+          sval ? h('button', { className: 'qqs-search-x', title: '清空', onClick: function () { setQ(''); setQ2('') } }, '✕') : null,
+          h('span', { className: 'qqs-seg', title: '精确=字面匹配；语义=程序算相似度（本地即时）' },
+            [['exact', '精确'], ['sem', '语义']].map(function (m) {
+              return h('span', {
+                key: m[0], className: 'qqs-seg-opt' + (smode === m[0] ? ' on' : ''),
+                onClick: function () {
+                  if (smode === m[0]) return
+                  var cur = smode === 'sem' ? q2 : q
+                  setSmode(m[0])
+                  if (m[0] === 'sem') { setQ2(cur); setQ('') } else { setQ(cur); setQ2('') }
+                },
+              }, m[1])
+            })))
+        var primaryBtn = function (label) { return h('button', { className: 'qqs-btn qqs-btn-primary', style: btnStyle('primary'), onClick: doSave }, label) }
+        return h('div', { className: 'qqs-spage', style: { maxWidth: 720 } },
+          h('div', { className: 'qqs-phead' },
+            h('div', null,
+              h('div', { className: 'qqs-ptitle' }, 'QQ 机器人设置'),
+              h('div', { className: 'qqs-psub' }, '保存后立即生效，无需重启 · 只提交改过的项')),
+            h('span', { className: 'qqs-pill ' + (dirtyN ? 'warn' : 'ok') }, dirtyN ? ('● ' + dirtyN + ' 项未保存') : '✓ 已同步')),
+          searchBar,
+          (qq || sem) ? null : h('div', { className: 'qqs-tools' },
+            h('span', { className: 'qqs-link', onClick: function () {
+              var m = {}; FGROUPS.forEach(function (g) { m[g.id] = anyOpen }); setFolded(m)
+            } }, anyOpen ? '全部收起' : '全部展开')),
+          visible.length ? visible : h(Empty, { icon: '🔍', text: '没有匹配「' + sval + '」的设置项，换个说法或切到' + (smode === 'sem' ? '「精确」' : '「语义」') + '试试' }),
+          (dirtyN || msg) ? h('div', { className: 'qqs-savebar' + (dirtyN ? ' dirty' : '') },
+            h('span', { className: 'qqs-savebar-msg' }, msg || ('有 ' + dirtyN + ' 项改动未保存')),
+            dirtyN ? h(SButton, { variant: 'ghost', onClick: load }, '放弃') : null,
+            dirtyN ? primaryBtn('保存 ' + dirtyN + ' 项') : null) : null,
+          close ? h('div', { style: { margin: '12px 0', display: 'flex', justifyContent: 'flex-end' } }, h(SButton, { variant: 'ghost', onClick: close }, '完成')) : null)
+      }
 
       return h('div', { style: { maxWidth: 720 } },
         h('h2', { style: { margin: '0 0 6px' } }, 'QQ 机器人设置'),
@@ -2576,7 +2693,7 @@ window.__ModuleLoader__.load({
       useEffect(function () {
         var saved = ''
         try { saved = localStorage.getItem(TAB_KEY) || '' } catch (e) {}
-        setTab(saved === 'gallery' || saved === 'timers' || saved === 'accounts' || saved === 'visibility' ? saved : 'settings')
+        setTab(saved === 'gallery' || saved === 'timers' || saved === 'accounts' || saved === 'visibility' || saved === 'extpanel' ? saved : 'settings')
         fetch('api/qqbot-settings/accounts').then(function (r) { return r.json() }).then(function (d) {
           if (d && Array.isArray(d.instances)) {
             setAccts(d.instances)
@@ -2639,6 +2756,7 @@ window.__ModuleLoader__.load({
       // key=账号: 切号即强制子页整页重挂(清掉旧账号 state, 全部重新拉取)
       var subKey = ac ? ac.id : 'main'
       var sub = tab === 'visibility' ? h(VisibilityPage, { key: subKey, acct: acctx })
+        : tab === 'extpanel' ? h('div', { className: 'qqs-extpanel-host' }, h(ExtPanel, { key: 'extpanel' }))
         : tab === 'gallery' ? h(GalleryPage, { key: subKey, close: props && props.close, acct: acctx })
         : tab === 'timers' ? h(TimersPage, { key: subKey, close: props && props.close, acct: acctx })
         : tab === 'accounts' ? h(AccountsPage, { close: props && props.close })
@@ -2655,8 +2773,20 @@ window.__ModuleLoader__.load({
             })
         : h(SettingsPage, { key: subKey, close: props && props.close, acct: acctx })
       var acctLine = (accts && accts.length > 1) || (accts && accts.length === 1)
-      return h('div', { style: { width: '100%' } },
+      return h('div', { className: 'qqs-root', style: { width: '100%' } },
         // ── 一级: 账号选择条(身份带) ──
+        QQS_V2 ? h('div', { className: 'qqs-acct', title: '设置 / 图库 / 定时 都跟随这里选的机器人' },
+          h('span', { className: 'qqs-acct-ava' }, '🤖'),
+          h('div', { className: 'qqs-acct-main' },
+            accts && accts.length > 0
+              ? h('select', { className: 'qqs-inp qqs-acct-sel', 'aria-label': '当前机器人', value: ac ? ac.id : '', onChange: function (e) { chooseAcct(e.target.value) } },
+                accts.map(function (a) {
+                  return h('option', { key: a.id, value: a.id }, a.id + (a.appId ? ' · ' + a.appId : '') + (a.disabled ? '（停用）' : ''))
+                }))
+              : h('span', { className: 'qqs-acct-empty' }, '还没有机器人账号 · 去「账号」添加'),
+            ac && ac.dataDir ? h('div', { className: 'qqs-acct-sub', title: ac.dataDir },
+              '📁 ' + (function (p) { var s = String(p).split(/[\\/]/).filter(Boolean); return s.length > 2 ? '…/' + s.slice(-2).join('/') : String(p) })(ac.dataDir)) : null),
+          ac ? h('span', { className: 'qqs-pill ' + (ac.disabled ? 'warn' : 'ok') }, ac.disabled ? '已停用' : '启用中') : null) :
         h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', margin: '2px 0 10px', padding: '6px 10px', border: '1px solid #b197fc55', borderRadius: 12, background: 'linear-gradient(90deg,#b197fc22,#b197fc0a)', color: 'var(--qqs-text,#1f2329)' } },
           h('span', { style: { fontSize: 13, fontWeight: 800, color: 'var(--qqs-text,#171a21)', whiteSpace: 'nowrap' } }, '🤖 正在查看:'),
           accts && accts.length > 0
@@ -2675,7 +2805,7 @@ window.__ModuleLoader__.load({
         //   ⚠️ 外层必须**自己受宽度约束**（width/maxWidth/minWidth:0）——
         //   否则它会被内容撑开，内层 width:100% 也跟着等于内容宽，永远不产生溢出。
         h('div', { style: { position: 'sticky', top: 0, zIndex: 30, background: 'transparent', overflow: 'hidden', marginBottom: 12, width: '100%', maxWidth: '100%', minWidth: 0, boxSizing: 'border-box' } },
-          h('div', { id: 'qqs-top-tabs', className: 'qqs-top-tabs',
+          h('div', { id: 'qqs-top-tabs', className: V2('qqs-top-tabs qqs-htabs', 'qqs-top-tabs'), role: V2('tablist', undefined),
             // ★ 2026-10-26：id 查不到（设置页可能在 Shadow DOM 里，document.getElementById 拿不到），
             //   改用 React ref 直接抓元素，并把「鼠标按住拖拽」绑上 —— 桌面端之前只能靠滚轮。
             ref: function (el) {
@@ -2712,16 +2842,24 @@ window.__ModuleLoader__.load({
                 if (moved) { moved = false; e.stopPropagation(); e.preventDefault() }
               }, true)
             },
-            style: { display: 'flex', gap: 10, flexWrap: 'nowrap', alignItems: 'stretch', padding: '10px 4px 12px', overflowX: 'auto', overflowY: 'hidden', WebkitOverflowScrolling: 'touch', scrollbarWidth: 'none', width: '100%', boxSizing: 'border-box', cursor: 'grab', userSelect: 'none' } },
+            style: QQS_V2 ? { width: '100%', boxSizing: 'border-box', userSelect: 'none' } : { display: 'flex', gap: 10, flexWrap: 'nowrap', alignItems: 'stretch', padding: '10px 4px 12px', overflowX: 'auto', overflowY: 'hidden', WebkitOverflowScrolling: 'touch', scrollbarWidth: 'none', width: '100%', boxSizing: 'border-box', cursor: 'grab', userSelect: 'none' } },
           // 内置四页 + 扩展页签（2026-10-26）：扩展 tab 用青蓝色区分，放在最右边。
           // 容器从「四个 flex:1 平分」改成「按钮 flex:0 0 auto + 容器横向可滑」——
           // 否则扩展一多，按钮会被压成一条缝（这跟 .dk-tab 那套是同一个道理）。
-          [['settings', '设置', '#ff5d5d'], ['gallery', '表情包图库', '#ffd97a'], ['timers', '定时任务', '#5b9dff'], ['accounts', '账号与预设', '#b197fc'], ['visibility', '工具与界面', '#7dd3fc']]
+          [['settings', '设置', '#ff5d5d'], ['gallery', '表情包图库', '#ffd97a'], ['timers', '定时任务', '#5b9dff'], ['accounts', '账号与预设', '#b197fc'], ['visibility', '工具与界面', '#7dd3fc'], ['extpanel', '扩展功能', '#38bdf8']]
             .concat(extTabs.map(function (x) { return ['ext:' + x.extId, x.title, '#38bdf8'] }))
             .map(function (t) {
             var on = tab === t[0]
             var n = t[0] === 'gallery' ? badges.untagged : t[0] === 'timers' ? badges.timers : 0
             var col = t[2]
+            if (QQS_V2) {
+              // v2：分段式页签（图标在上、短名在下），去掉霓虹发光胶囊
+              var HT = { settings: ['⚙️', '设置'], gallery: ['🖼️', '表情包'], timers: ['⏰', '定时'], accounts: ['👤', '账号'], visibility: ['🧰', '工具'], extpanel: ['🧩', '扩展'] }[t[0]] || ['🔌', t[1]]
+              return h('button', { key: t[0], role: 'tab', 'aria-selected': on, title: t[1], className: 'qqs-htab' + (on ? ' on' : ''), onClick: function () { choose(t[0]) } },
+                h('span', { className: 'qqs-htab-ico' }, HT[0]),
+                h('span', { className: 'qqs-htab-txt' }, HT[1]),
+                n > 0 ? h('span', { className: 'qqs-htab-badge' }, n > 999 ? '999+' : n) : null)
+            }
             return h('button', { key: t[0], onClick: function () { choose(t[0]) },
               style: {
                 flex: '0 0 auto', minWidth: 104, cursor: 'pointer', font: 'inherit',
@@ -3116,13 +3254,260 @@ var QQS_THEME_CSS = [
   '.qqs-panel,.qqs-toolbar,.qqs-modal,.qqs-card{color:var(--qqs-text,#1f2329)}',
   'body[data-ds-dark-theme] .qqs-panel,body[data-ds-dark-theme] .qqs-toolbar,body[data-ds-dark-theme] .qqs-modal,body[data-ds-dark-theme] .qqs-card{color:var(--qqs-text,#e8eaf0)}',
 ].join('')
-    function ensureCss() { try { if (!document.getElementById('qqs-css')) { var st = document.createElement('style'); st.id = 'qqs-css'; st.textContent = QQS_CSS + QQS_THEME_CSS; document.head.appendChild(st) } } catch (e) {} }
+
+// ── UI v2 样式层（2026-12-13 feat/ui-polish P0）──
+//   只在 QQS_V2 为真时注入，并始终挪到 <head> 最后（ensureV2Css），靠「同优先级后写者胜」覆盖 v1。
+//   v1 的 QQS_CSS / DOCK_CSS / DOCK_CSS2 / AP_FLOAT_CSS 原样保留 ⇒ localStorage qqs-ui-v2=0 即回退。
+//   ★ 每条规则独立一个数组项；属性选择器里只用双引号（外层是 JS 单引号串）。
+var QQS_V2_CSS = [
+  // ① token：品牌色统一 #6b5ae6（hover #5b4bd6 / active #4f40c4）；语义色；字号；触控尺寸
+  'body{--qqs-primary:#6b5ae6;--qqs-primary-hover:#5b4bd6;--qqs-primary-active:#4f40c4;--qqs-on-primary:#fff;',
+  '--qqs-primary-fg:#5b4bd6;--qqs-primary-bg:#6b5ae614;--qqs-primary-border:#6b5ae640;',
+  '--qqs-danger:#d93a3f;--qqs-danger-bg:#d93a3f12;--qqs-danger-border:#d93a3f40;',
+  '--qqs-success:#1a8a45;--qqs-success-bg:#1a8a4512;--qqs-success-border:#1a8a4540;',
+  '--qqs-warn:#b86200;--qqs-warn-bg:#d9770614;--qqs-warn-border:#d9770640;',
+  '--qqs-text3:#6b7280;--qqs-chat-bg:#f5f6f8;--qqs-scroll:#d3d7dd;--qqs-link:#1a66d6;',
+  '--qqs-file-bg:#f0f6ff;--qqs-file-border:#cfe0fa;--qqs-file-fg:#2b6bd8;--qqs-at-hover:#eef3ff;',
+  '--qqs-fs-xs:11px;--qqs-fs-sm:12px;--qqs-fs-md:13px;--qqs-fs-lg:14px;--qqs-fs-xl:16px;',
+  '--qqs-focus:0 0 0 3px #6b5ae640;--qqs-shadow-2:0 12px 40px rgba(42,30,122,.18);--qqs-overlay:#0009;--qqs-switch-off:#c9ced6}',
+  'body[data-ds-dark-theme]{--qqs-primary-fg:#b4a9ff;--qqs-primary-bg:#6b5ae633;--qqs-primary-border:#6b5ae6a6;',
+  '--qqs-danger:#ff6b6f;--qqs-danger-bg:#ff6b6f1f;--qqs-danger-border:#ff6b6f55;',
+  '--qqs-success:#4cc77f;--qqs-success-bg:#4cc77f1f;--qqs-success-border:#4cc77f55;',
+  '--qqs-warn:#f0a44b;--qqs-warn-bg:#f0a44b1f;--qqs-warn-border:#f0a44b55;',
+  '--qqs-text3:#9aa3b2;--qqs-chat-bg:#1b2029;--qqs-scroll:#3a4152;--qqs-link:#7cb4ff;',
+  '--qqs-file-bg:#1e2b3f;--qqs-file-border:#2f4463;--qqs-file-fg:#8ab8ff;--qqs-at-hover:#2b3140;',
+  '--qqs-focus:0 0 0 3px #6b5ae680;--qqs-shadow-2:0 12px 40px rgba(0,0,0,.55);--qqs-overlay:#000b;--qqs-switch-off:#4a5163}',
+  '@media (pointer:coarse){body{--qqs-fs-xs:12px;--qqs-fs-sm:13px;--qqs-fs-md:14px;--qqs-fs-lg:16px;--qqs-fs-xl:18px}}',
+
+  // ② 通用控件：品牌色 + 焦点环（鼠标端尺寸不变）
+  '.qqs-btn:focus-visible{outline:none;box-shadow:var(--qqs-focus)}',
+  '.qqs-btn:active{background:var(--qqs-primary-bg)}',
+  '.qqs-inp:focus,.qqs-area:focus{border-color:var(--qqs-primary);box-shadow:var(--qqs-focus)}',
+  '.qqs-cb,input[type=checkbox].qqs-inp,input[type=radio].qqs-inp{accent-color:var(--qqs-primary)}',
+  '@media (hover:hover){.qqs-btn:hover{border-color:var(--qqs-primary);color:var(--qqs-primary-fg)}}',
+  // 触控端点过不粘住悬停色
+  '@media (hover:none){.qqs-btn:hover{background:var(--qqs-card);border-color:var(--qqs-border);color:var(--qqs-text)}.qqs-card:hover{box-shadow:none}#qqs-dock-ball:hover{transform:none}}',
+
+  // ③ dock 面板：覆盖 DOCK_CSS 里写死的亮色
+  '#qqs-dock-ball{background:linear-gradient(160deg,#7a6cf0,#5b4bd6)}',
+  '#qqs-dock-panel{background:var(--qqs-dock-panel);border-color:var(--qqs-primary-border);box-shadow:var(--qqs-shadow-2);color:var(--qqs-text)}',
+  '#qqs-dock-panel .dk-h{background:linear-gradient(90deg,var(--qqs-primary-bg),transparent);color:var(--qqs-primary-fg);border-bottom-color:var(--qqs-border-light)}',
+  '#qqs-dock-panel .dk-b{color:var(--qqs-text)}',
+  '#qqs-dock-panel .dk-tab{border-bottom-color:var(--qqs-border)}',
+  '#qqs-dock-panel .dk-tab button{color:var(--qqs-text2)}',
+  '#qqs-dock-panel .dk-tab button.on{color:var(--qqs-primary-fg);border-bottom-color:var(--qqs-primary)}',
+  '#qqs-dock-panel.dk-full .dk-tab{background:var(--qqs-dock-panel)}',
+  '#qqs-dock-panel select.qqs-sel,#qqs-dock-panel input.qqs-txt,#qqs-dock-panel textarea.qqs-txt{color:var(--qqs-text);background:var(--qqs-input);border-color:var(--qqs-border)}',
+  '#qqs-dock-panel select.qqs-sel:focus,#qqs-dock-panel input.qqs-txt:focus,#qqs-dock-panel textarea.qqs-txt:focus{border-color:var(--qqs-primary);box-shadow:var(--qqs-focus)}',
+  '#qqs-dock-panel input,#qqs-dock-panel select,#qqs-dock-panel textarea{accent-color:var(--qqs-primary)}',
+  '#qqs-dock-panel .dk-btn{background:var(--qqs-primary-bg);color:var(--qqs-primary-fg);border-color:var(--qqs-primary-border)}',
+  '#qqs-dock-panel .dk-btn.ok{background:var(--qqs-success-bg);color:var(--qqs-success);border-color:var(--qqs-success-border)}',
+  '#qqs-dock-panel .dk-btn.no{background:var(--qqs-danger-bg);color:var(--qqs-danger);border-color:var(--qqs-danger-border)}',
+  '#qqs-dock-panel .dk-msg,#qqs-dock-panel .dk-empty{color:var(--qqs-text3)}',
+  '#qqs-dock-panel .dk-list{border-color:var(--qqs-border-light);background:var(--qqs-card)}',
+  '#qqs-dock-panel .dk-item{border-bottom-color:var(--qqs-border-light)}',
+  // DOCK_CSS2：聊天区 / 输入框 / @ 弹层
+  '#qqs-dock-panel .dk-chat-box{background:var(--qqs-chat-bg);border-color:var(--qqs-border-light)}',
+  '#qqs-dock-panel .dk-chat-box::-webkit-scrollbar-thumb{background:var(--qqs-scroll)}',
+  '#qqs-dock-panel .dk-cmeta,#qqs-dock-panel .dk-chat-top,#qqs-dock-panel .dk-chat-bottom,#qqs-dock-panel .dk-at-empty{color:var(--qqs-text3)}',
+  '#qqs-dock-panel .dk-cbubble a.dk-link{color:var(--qqs-link)}',
+  '#qqs-dock-panel .dk-crow.out .dk-cbubble a.dk-link{color:#eaf3ff}',
+  '#qqs-dock-panel .dk-crow.in .dk-cbubble{background:var(--qqs-bubble-in);border-color:var(--qqs-border);color:var(--qqs-text)}',
+  '#qqs-dock-panel .dk-file,#qqs-dock-panel .dk-file:hover{background:var(--qqs-file-bg);border-color:var(--qqs-file-border);color:var(--qqs-file-fg)}',
+  '#qqs-dock-panel .dk-ctag{color:var(--qqs-file-fg);background:var(--qqs-file-bg);border-color:var(--qqs-file-border)}',
+  '#qqs-dock-panel .dk-composer{border-color:var(--qqs-border);background:var(--qqs-input)}',
+  '#qqs-dock-panel .dk-composer textarea{color:var(--qqs-text)}',
+  '#qqs-dock-panel .dk-at-pop{background:var(--qqs-panel);border-color:var(--qqs-border)}',
+  '#qqs-dock-panel .dk-at-item{color:var(--qqs-text)}',
+  '#qqs-dock-panel .dk-at-item.on,#qqs-dock-panel .dk-at-item:hover{background:var(--qqs-at-hover);color:var(--qqs-primary-fg)}',
+
+  // ④ 审批/提问浮层：覆盖 AP_FLOAT_CSS
+  '#qqs-ap-float{background:var(--qqs-panel);border-color:var(--qqs-primary-border);box-shadow:var(--qqs-shadow-2);color:var(--qqs-text)}',
+  '#qqs-ap-float .ap-h{background:linear-gradient(90deg,var(--qqs-primary-bg),transparent);color:var(--qqs-primary-fg);border-bottom-color:var(--qqs-border-light)}',
+  '#qqs-ap-float .ap-b{color:var(--qqs-text)}',
+  '#qqs-ap-float .ap-b .ap-r{color:var(--qqs-text2)}',
+  '#qqs-ap-float .ap-ok{background:var(--qqs-success-bg);color:var(--qqs-success);border-color:var(--qqs-success-border)!important}',
+  '#qqs-ap-float .ap-no{background:var(--qqs-danger-bg);color:var(--qqs-danger);border-color:var(--qqs-danger-border)!important}',
+  '#qqs-ap-float .qs-opt{background:var(--qqs-primary-bg);color:var(--qqs-primary-fg);border-color:var(--qqs-primary-border)!important}',
+  '#qqs-ap-float .ap-c,#qqs-ap-float .ap-done{color:var(--qqs-text3)}',
+
+  // ⑤ 暗色兜底：dock/浮层里 innerHTML 拼出来的内联灰字/浅底（原样字面量，按字串匹配）
+  //   P1 codemod 把这些字面量换成 var() 后即可删除本段。
+  'body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#333"],body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#343a40"],body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#495057"]{color:var(--qqs-text)!important}',
+  'body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#555"],body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#666"],body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#777"]{color:var(--qqs-text2)!important}',
+  'body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#888"],body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#999"],body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#aaa"],body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#bbb"],body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#868e96"],body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#adb5bd"],body[data-ds-dark-theme] #qqs-ap-float [style*="color:#999"]{color:var(--qqs-text3)!important}',
+  'body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#4a3a9f"],body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#7c6bd6"],body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#7c6cf0"]{color:var(--qqs-primary-fg)!important}',
+  'body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#c23131"],body[data-ds-dark-theme] #qqs-dock-panel [style*="color:#e03131"]{color:var(--qqs-danger)!important}',
+  'body[data-ds-dark-theme] #qqs-dock-panel [style*="background:#fff"],body[data-ds-dark-theme] #qqs-dock-panel [style*="background:#faf8ff"],body[data-ds-dark-theme] #qqs-dock-panel [style*="background:#fafbff"],body[data-ds-dark-theme] #qqs-dock-panel [style*="background:#f8f6ff"],body[data-ds-dark-theme] #qqs-dock-panel [style*="background:#f6fdf6"],body[data-ds-dark-theme] #qqs-dock-panel [style*="background:#f6f8fa"],body[data-ds-dark-theme] #qqs-dock-panel [style*="background:#f4f7ff"],body[data-ds-dark-theme] #qqs-dock-panel [style*="background:#f4f0ff"],body[data-ds-dark-theme] #qqs-dock-panel [style*="background:#f1f3f5"]{background:var(--qqs-card-hi)!important}',
+
+  // ⑥ 触控端：可点目标 ≥44px、字号上调一档（鼠标端不受影响）
+  '@media (pointer:coarse){',
+  '.qqs-btn,.qqs-tab-item,.qqs-picker,.qqs-top-tabs>button{min-height:44px;box-sizing:border-box}',
+  'input.qqs-inp:not([type=checkbox]):not([type=radio]),select.qqs-inp,.qqs-area{min-height:44px;box-sizing:border-box}',
+  'input[type=checkbox].qqs-inp,input[type=radio].qqs-inp,.qqs-cb{width:22px;height:22px;min-height:0}',
+  '#qqs-dock-ball{width:52px;height:52px;line-height:52px;font-size:24px}',
+  '#qqs-dock-panel .dk-btn,#qqs-dock-panel .dk-tab button,#qqs-dock-panel select.qqs-sel,#qqs-dock-panel input.qqs-txt:not([type=checkbox]):not([type=radio]){min-height:44px;box-sizing:border-box}',
+  '#qqs-dock-panel input[type=checkbox],#qqs-dock-panel input[type=radio]{width:22px;height:22px}',
+  '#qqs-dock-panel .dk-item{min-height:52px;gap:10px}',
+  '#qqs-dock-panel .dk-item .dk-btn.no{margin-left:auto}',
+  '#qqs-ap-float .ap-a button,#qqs-ap-float .qs-opt{min-height:44px}',
+  '#qqs-ap-float .ap-c{padding:10px;top:0;right:2px}',
+  '#qqs-dock-panel .dk-b,#qqs-dock-panel .dk-item,#qqs-dock-panel .dk-btn,#qqs-dock-panel .dk-cbubble{font-size:14px}',
+  '#qqs-dock-panel .dk-tab button{font-size:13px}',
+  '#qqs-dock-panel .dk-msg,#qqs-dock-panel .dk-empty,#qqs-dock-panel .dk-chat-top,#qqs-dock-panel .dk-chat-bottom{font-size:13px}',
+  '#qqs-dock-panel .dk-cmeta,#qqs-dock-panel .dk-ctag{font-size:12px}',
+  '#qqs-dock-panel select.qqs-sel,#qqs-dock-panel input.qqs-txt,#qqs-dock-panel textarea.qqs-txt,#qqs-dock-panel .dk-composer textarea{font-size:15px}',
+  '#qqs-ap-float .ap-b,#qqs-ap-float .ap-a button{font-size:14px}#qqs-ap-float .ap-b .ap-r{font-size:13px}',
+  // innerHTML 内联字号（原样字面量，无空格）
+  '#qqs-dock-panel [style*="font-size:10px"],#qqs-dock-panel [style*="font-size:11px"],#qqs-ap-float [style*="font-size:11px"]{font-size:12px!important}',
+  '#qqs-dock-panel [style*="font-size:12px"]{font-size:13px!important}',
+  '#qqs-dock-panel [style*="font-size:13px"]{font-size:14px!important}',
+  // React 内联字号（CSSOM 序列化成 "font-size: 12px"，带空格）；只作用于本插件根节点 .qqs-root
+  '.qqs-root [style*="font-size: 10px"],.qqs-root [style*="font-size: 11px"]{font-size:12px!important}',
+  '.qqs-root [style*="font-size: 12px"]{font-size:13px!important}',
+  '.qqs-root [style*="font-size: 13px"]{font-size:14px!important}',
+  '.qqs-root [style*="font-size: 14px"]{font-size:16px!important}',
+  '}',
+
+  // ⑦ 多端基础：窄屏防溢出、dock 页签横滑提示、减少动态效果
+  '@media (max-width:599px){',
+  '.qqs-root input.qqs-inp:not([type=checkbox]):not([type=radio]),.qqs-root select.qqs-inp,.qqs-root textarea{max-width:100%!important;box-sizing:border-box}',
+  '.qqs-modal{max-width:calc(100vw - 16px)!important;box-sizing:border-box}',
+  '#qqs-dock-panel .dk-tab{-webkit-mask-image:linear-gradient(90deg,#000 calc(100% - 28px),transparent);mask-image:linear-gradient(90deg,#000 calc(100% - 28px),transparent)}',
+  '#qqs-dock-panel .dk-tab::after{content:"";flex:0 0 24px}',
+  '}',
+  '@media (prefers-reduced-motion:reduce){#qqs-dock-ball.qqs-alert{animation:none!important}.qqs-btn,.qqs-inp,.qqs-card,#qqs-dock-ball,#qqs-dock-panel *{transition:none!important}}',
+
+  // ⑧ 设置页改版（主人：“设置页太难看，都是字”）—— 账号卡 / 分段页签 / 搜索框 / 分组列表 / 设置行 / 开关 / 保存条
+  '.qqs-acct{display:flex;align-items:center;gap:12px;margin:2px 0 12px;padding:10px 14px;border-radius:14px;background:var(--qqs-card);border:1px solid var(--qqs-border);color:var(--qqs-text)}',
+  '.qqs-acct-ava{flex:none;width:40px;height:40px;border-radius:12px;display:flex;align-items:center;justify-content:center;font-size:22px;background:var(--qqs-primary-bg)}',
+  '.qqs-acct-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}',
+  '.qqs-acct select.qqs-acct-sel{max-width:100%;border:none!important;background:transparent!important;box-shadow:none!important;padding:2px 0!important;font:inherit;font-size:var(--qqs-fs-lg);font-weight:700;color:var(--qqs-text);cursor:pointer;text-overflow:ellipsis}',
+  '.qqs-acct-sub{font-size:var(--qqs-fs-xs);color:var(--qqs-text3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+  '.qqs-acct-empty{font-size:var(--qqs-fs-md);color:var(--qqs-text2)}',
+  '.qqs-pill{flex:none;display:inline-flex;align-items:center;gap:4px;font-size:var(--qqs-fs-xs);font-weight:600;padding:3px 10px;border-radius:999px;white-space:nowrap;border:1px solid transparent}',
+  '.qqs-pill.ok{color:var(--qqs-success);background:var(--qqs-success-bg);border-color:var(--qqs-success-border)}',
+  '.qqs-pill.warn{color:var(--qqs-warn);background:var(--qqs-warn-bg);border-color:var(--qqs-warn-border)}',
+  '.qqs-htabs{display:flex;gap:4px;padding:4px;border-radius:14px;background:var(--qqs-card-solid);overflow-x:auto;overflow-y:hidden;-webkit-overflow-scrolling:touch}',
+  '.qqs-htab{position:relative;flex:1 0 auto;min-width:60px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;padding:7px 10px;border:none;border-radius:10px;background:transparent;color:var(--qqs-text2);font:inherit;cursor:pointer;transition:background .15s,color .15s}',
+  '.qqs-htab-ico{font-size:18px;line-height:1.15}',
+  '.qqs-htab-txt{font-size:var(--qqs-fs-sm);white-space:nowrap}',
+  '.qqs-htab.on{background:var(--qqs-card);color:var(--qqs-primary-fg);font-weight:700;box-shadow:0 1px 3px rgba(20,20,40,.14)}',
+  '@media (hover:hover){.qqs-htab:not(.on):hover{background:var(--qqs-primary-bg);color:var(--qqs-text)}}',
+  '.qqs-htab:focus-visible{outline:none;box-shadow:var(--qqs-focus)}',
+  '.qqs-htab-badge{position:absolute;top:3px;right:4px;min-width:16px;height:16px;padding:0 4px;box-sizing:border-box;border-radius:8px;background:var(--qqs-danger);color:#fff;font-size:10px;font-weight:700;line-height:16px;text-align:center}',
+  '.qqs-phead{display:flex;align-items:flex-start;gap:12px;margin:4px 0 12px}',
+  '.qqs-phead>div{flex:1;min-width:0}',
+  '.qqs-ptitle{font-size:var(--qqs-fs-xl);font-weight:700;color:var(--qqs-text);line-height:1.3}',
+  '.qqs-psub{font-size:var(--qqs-fs-sm);color:var(--qqs-text3);margin-top:2px}',
+  '.qqs-search{display:flex;align-items:center;gap:8px;margin:0 0 8px;padding:0 5px 0 12px;border:1px solid var(--qqs-border);border-radius:12px;background:var(--qqs-input,var(--qqs-card))}',
+  '.qqs-search:focus-within{border-color:var(--qqs-primary);box-shadow:var(--qqs-focus)}',
+  '.qqs-search-ico{flex:none;font-size:15px;opacity:.75}',
+  '.qqs-search input.qqs-search-inp{flex:1;min-width:0;width:auto!important;margin:0!important;border:none!important;background:transparent!important;box-shadow:none!important;outline:none;padding:10px 0!important;font:inherit;font-size:var(--qqs-fs-md);color:var(--qqs-text)}',
+  '.qqs-search-x{flex:none;border:none;background:transparent;color:var(--qqs-text3);font-size:14px;cursor:pointer;padding:6px 8px}',
+  '.qqs-seg{display:inline-flex;flex:none;flex-wrap:wrap;gap:2px;padding:3px;border-radius:10px;background:var(--qqs-card-solid)}',
+  '.qqs-seg-opt{position:relative;display:inline-flex;align-items:center;gap:4px;padding:5px 12px;border-radius:8px;font-size:var(--qqs-fs-sm);color:var(--qqs-text2);cursor:pointer;user-select:none;white-space:nowrap}',
+  '.qqs-seg-opt.on{background:var(--qqs-card);color:var(--qqs-primary-fg);font-weight:600;box-shadow:0 1px 3px rgba(20,20,40,.14)}',
+  '.qqs-seg-opt input{position:absolute;opacity:0;width:1px;height:1px;margin:0;pointer-events:none}',
+  '.qqs-seg-opt:focus-within{box-shadow:var(--qqs-focus)}',
+  '.qqs-tools{display:flex;justify-content:flex-end;margin:0 2px 8px}',
+  '.qqs-link{color:var(--qqs-primary-fg);cursor:pointer;font-size:var(--qqs-fs-sm);user-select:none;padding:4px 2px}',
+  '.qqs-gcard{background:var(--qqs-card);border:1px solid var(--qqs-border);border-radius:14px;margin-bottom:10px;overflow:hidden}',
+  '.qqs-ghead{display:flex;align-items:center;gap:12px;padding:11px 14px;min-height:62px;box-sizing:border-box;cursor:pointer;user-select:none}',
+  '@media (hover:hover){.qqs-ghead:hover{background:var(--qqs-card-hi)}}',
+  '.qqs-ghead:focus-visible{outline:none;box-shadow:inset var(--qqs-focus)}',
+  '.qqs-gico{flex:none;width:38px;height:38px;border-radius:11px;display:flex;align-items:center;justify-content:center;font-size:19px;background:var(--qqs-primary-bg)}',
+  '.qqs-gtxt{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}',
+  '.qqs-gtitle{font-size:var(--qqs-fs-lg);font-weight:600;color:var(--qqs-text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+  '.qqs-gsub{font-size:var(--qqs-fs-xs);color:var(--qqs-text3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+  '.qqs-gchev{flex:none;font-size:24px;line-height:1;color:var(--qqs-text3);transition:transform .2s}',
+  '.qqs-gcard.open .qqs-gchev{transform:rotate(90deg)}',
+  '.qqs-gcard.open .qqs-ghead{border-bottom:1px solid var(--qqs-border-light)}',
+  '.qqs-gbody{padding:2px 16px 6px}',
+  '.qqs-gdesc{font-size:var(--qqs-fs-sm);color:var(--qqs-text3);line-height:1.65;margin:10px 0 2px;cursor:pointer;white-space:pre-wrap}',
+  '.qqs-clamp2{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}',
+  '.qqs-clamp1{white-space:nowrap!important;overflow:hidden;text-overflow:ellipsis}',
+  '.qqs-frow{display:flex;align-items:center;gap:12px;padding:12px 0;border-bottom:1px solid var(--qqs-border-light)}',
+  '.qqs-frow-click{cursor:pointer}',
+  '.qqs-fstack{padding:12px 0;border-bottom:1px solid var(--qqs-border-light)}',
+  '.qqs-gbody>.qqs-frow:last-child,.qqs-gbody>.qqs-fstack:last-child{border-bottom:none}',
+  '.qqs-fmain{flex:1;min-width:0}',
+  '.qqs-flabel{font-size:var(--qqs-fs-md);color:var(--qqs-text);line-height:1.5}',
+  '.qqs-fhint{font-size:var(--qqs-fs-xs);color:var(--qqs-text3);line-height:1.6;margin-top:3px;cursor:pointer;white-space:pre-wrap}',
+  '.qqs-fnote{font-size:var(--qqs-fs-xs);font-weight:700;color:var(--qqs-primary-fg);margin:16px 0 0;padding-bottom:2px}',
+  '.qqs-sembadge{display:inline-block;margin-left:6px;font-size:var(--qqs-fs-xs);color:var(--qqs-primary-fg);background:var(--qqs-primary-bg);border-radius:999px;padding:0 6px;white-space:nowrap}',
+  '.qqs-frow input.qqs-inp:not([type=checkbox]):not([type=radio]){flex:none;margin:0!important;padding:7px 10px!important;border-radius:10px!important;border:1px solid var(--qqs-border)!important;background:var(--qqs-input,transparent)!important}',
+  '.qqs-frow input[type=number].qqs-inp{width:92px!important;text-align:right}',
+  '.qqs-frow input.qqs-inp:not([type=checkbox]):not([type=radio]):not([type=number]){width:160px!important}',
+  '.qqs-fstack>.qqs-fctl{margin-top:8px}',
+  '.qqs-fstack>.qqs-fctl>input.qqs-inp:not([type=checkbox]):not([type=radio]),.qqs-fstack>.qqs-fctl>textarea{display:block;width:100%!important;max-width:100%;box-sizing:border-box;margin:0!important;padding:8px 10px!important;border-radius:10px!important;border:1px solid var(--qqs-border)!important;background:var(--qqs-input,transparent)!important;line-height:1.6}',
+  'input[type=checkbox].qqs-inp.qqs-switch{-webkit-appearance:none;appearance:none;flex:none;position:relative;width:44px!important;height:26px;min-height:0;margin:0;padding:0;border:none;border-radius:13px;background:var(--qqs-switch-off);cursor:pointer;transition:background .2s;outline:none}',
+  'input[type=checkbox].qqs-inp.qqs-switch::after{content:"";position:absolute;top:3px;left:3px;width:20px;height:20px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.3);transition:transform .2s}',
+  'input[type=checkbox].qqs-inp.qqs-switch:checked{background:var(--qqs-primary)}',
+  'input[type=checkbox].qqs-inp.qqs-switch:checked::after{transform:translateX(18px)}',
+  'input[type=checkbox].qqs-inp.qqs-switch:focus-visible{box-shadow:var(--qqs-focus)}',
+  '.qqs-savebar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:12px 0 4px;padding:10px 12px;border-radius:14px;background:var(--qqs-card);border:1px solid var(--qqs-border);font-size:var(--qqs-fs-sm);color:var(--qqs-text2)}',
+  '.qqs-savebar.dirty{position:sticky;bottom:8px;z-index:20;border-color:var(--qqs-primary-border);box-shadow:var(--qqs-shadow-2)}',
+  '.qqs-savebar-msg{flex:1;min-width:120px}',
+  '.qqs-btn.qqs-btn-primary{background:var(--qqs-primary)!important;color:var(--qqs-on-primary)!important;border-color:var(--qqs-primary)!important}',
+  '@media (hover:hover){.qqs-btn.qqs-btn-primary:hover{background:var(--qqs-primary-hover)!important}}',
+  '.qqs-btn.qqs-btn-primary:active{background:var(--qqs-primary-active)!important}',
+  '@media (pointer:coarse){',
+  'input[type=checkbox].qqs-inp.qqs-switch{width:52px!important;height:30px;border-radius:15px}',
+  'input[type=checkbox].qqs-inp.qqs-switch::after{width:24px;height:24px}',
+  'input[type=checkbox].qqs-inp.qqs-switch:checked::after{transform:translateX(22px)}',
+  '.qqs-htab{min-height:54px}.qqs-seg-opt{min-height:36px;padding:6px 14px}.qqs-search input.qqs-search-inp{min-height:44px}.qqs-search-x{min-width:44px;min-height:44px}',
+  '.qqs-frow{min-height:56px}.qqs-link{display:inline-block;padding:10px 4px}',
+  '}',
+  '@media (max-width:599px){.qqs-acct{padding:10px 12px}.qqs-gbody{padding:2px 12px 6px}.qqs-frow input.qqs-inp:not([type=checkbox]):not([type=radio]):not([type=number]){width:120px!important}}',
+  '@media (prefers-reduced-motion:reduce){.qqs-htab,.qqs-gchev,input[type=checkbox].qqs-inp.qqs-switch,input[type=checkbox].qqs-inp.qqs-switch::after{transition:none!important}}',
+  'html .qqs-ext-tip{background:var(--qqs-card-solid)!important;border-color:var(--qqs-border)!important;color:var(--qqs-text)!important}',
+  'html .qqs-ext-tip code{background:transparent}',
+  'html .qqs-mk-card{background:var(--qqs-card)!important;color:var(--qqs-text)!important;border-color:var(--qqs-border)!important}',
+  'html .qqs-mk-card:hover{border-color:var(--qqs-primary)!important}',
+  'html .qqs-mk-cover,html .qqs-mk-cover-ph{background:var(--qqs-card-solid)!important;color:var(--qqs-text3)!important}',
+  'html .qqs-mk-name{color:var(--qqs-text)!important}html .qqs-mk-meta{color:var(--qqs-text3)!important}html .qqs-mk-desc{color:var(--qqs-text2)!important}',
+  'html .qqs-mk-tag{border-color:var(--qqs-border)!important;color:var(--qqs-text2)!important}',
+  'html .qqs-mk-search,html .qqs-mk-ghost{background:var(--qqs-input)!important;color:var(--qqs-text)!important;border-color:var(--qqs-border)!important}',
+  'html .qqs-mk-search::placeholder{color:var(--qqs-text3)!important}',
+  'html .qqs-mk-search:focus{border-color:var(--qqs-primary)!important;box-shadow:0 0 0 2px var(--qqs-primary-border)!important}',
+  'html .qqs-mk-btn{background:var(--qqs-primary)!important;border-color:var(--qqs-primary)!important}html .qqs-mk-btn:hover{background:var(--qqs-primary-hover)!important}',
+  'html .qqs-mk-ghost:hover{border-color:var(--qqs-primary)!important;color:var(--qqs-primary-fg)!important}',
+  'html .qqs-mk-link{color:var(--qqs-primary-fg)!important;border-bottom-color:var(--qqs-primary-border)!important}',
+  '.qqs-ext button{white-space:nowrap}',
+  '.qqs-ext-tabs{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;-webkit-overflow-scrolling:touch}.qqs-ext-tabs::-webkit-scrollbar{display:none}.qqs-ext-tabs>button{flex:0 0 auto}',
+  '@media (max-width:599px){.qqs-ext{padding:12px!important}.qqs-mk-proxy{max-width:none!important;flex:1 1 160px}}',
+  '@media (max-width:599px){',
+  '#qqs-dock-panel:not(.dk-full){left:0!important;right:0!important;bottom:0!important;top:auto!important;width:100%!important;max-width:100%!important;max-height:85vh!important;max-height:85dvh!important;border-radius:16px 16px 0 0!important;border-bottom:none!important}',
+  '#qqs-dock-panel:not(.dk-full) .dk-b{padding-bottom:calc(10px + env(safe-area-inset-bottom,0px))}',
+  '#qqs-dock-panel .dk-h{flex-wrap:wrap;row-gap:6px;padding:8px 10px}',
+  '#qqs-dock-panel .dk-h .dk-title{white-space:nowrap;flex:0 0 auto}',
+  '#qqs-dock-panel .dk-h select.qqs-sel{flex:1 1 0;min-width:0;max-width:none!important}',
+  '#qqs-dock-panel .dk-h .dk-sp{display:none}',
+  '#qqs-dock-panel .dk-h .dk-msg{order:10;flex:1 0 100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12px!important}',
+  '#qqs-dock-panel .dk-h .dk-btn{flex:0 0 auto}',
+  '#qqs-dock-panel .dk-det{flex-wrap:nowrap!important;padding:4px 10px!important;overflow:hidden}',
+  '#qqs-dock-panel .dk-det .dk-sid,#qqs-dock-panel .dk-det .dk-det-src{display:none}',
+  '#qqs-dock-panel .dk-det .dk-det-hit{flex:1 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+  '#qqs-dock-panel .dk-det>span:first-child,#qqs-dock-panel .dk-det .dk-btn{flex:0 0 auto;white-space:nowrap}',
+  '}',
+].join('')
+/** v2 样式层：注入一次，并始终保持在 <head> 末尾（每个 ensure*Css 之后都调一次，幂等） */
+function ensureV2Css() {
+  if (!QQS_V2) return
+  try {
+    var st = document.getElementById('qqs-ui-v2-css')
+    if (!st) { st = document.createElement('style'); st.id = 'qqs-ui-v2-css'; st.textContent = QQS_V2_CSS }
+    if (st !== document.head.lastElementChild) document.head.appendChild(st)
+  } catch (e) { /* ignore */ }
+}
+    function ensureCss() { try { if (!document.getElementById('qqs-css')) { var st = document.createElement('style'); st.id = 'qqs-css'; st.textContent = QQS_CSS + QQS_THEME_CSS; document.head.appendChild(st) } } catch (e) {} ; ensureV2Css() }
 
     // ── 审批双通道 · Web 浮层(右下角小卡片) ──
     // 轮询 host 待办池(与 QQ 按钮/文本码共用同一 pending), 有点击即 POST 结算。
     // 原生 DOM 手写(不依赖 composer slot, 不与宿主原生审批面板打架), 2s 轮询够轻。
     var AP_FLOAT_CSS = "#qqs-ap-float{position:fixed;right:18px;bottom:84px;z-index:9999;width:min(340px,92vw);background:#fff;border:1px solid #d9c6ff;border-radius:14px;box-shadow:0 10px 34px rgba(80,40,140,.22);padding:0;overflow:hidden;font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif}#qqs-ap-float .ap-h{display:flex;align-items:center;gap:8px;padding:10px 14px;background:linear-gradient(90deg,#7c6cf01f,#7c6cf008);font-size:13px;font-weight:700;color:#4a3a9f;border-bottom:1px solid #efe8ff}#qqs-ap-float .ap-b{padding:10px 14px;font-size:13px;color:#1f2329}#qqs-ap-float .ap-b .ap-t{font-weight:600;margin-bottom:4px;word-break:break-all}#qqs-ap-float .ap-b .ap-r{color:#666;font-size:12px;margin-bottom:6px;word-break:break-all;max-height:60px;overflow:auto}#qqs-ap-float .ap-a{display:flex;gap:8px;padding:0 14px 12px}#qqs-ap-float .ap-a button{font:inherit;font-size:13px;font-weight:700;padding:7px 0;border-radius:9px;cursor:pointer;border:1px solid transparent;transition:opacity .15s}#qqs-ap-float .ap-a button:disabled{opacity:.5;cursor:default}#qqs-ap-float .ap-ok,.qqs-ap-float .ap-ok{background:#e6f7ec;color:#187a3d;border-color:#b8e6c8!important;flex:1}#qqs-ap-float .ap-no{background:#fdeeee;color:#c23131;border-color:#f3c4c4!important;flex:1}#qqs-ap-float .qs-opt{background:#f1ecff;color:#4a3a9f;border-color:#d9c6ff!important;text-align:left;padding:7px 12px;margin:2px 0;border-radius:9px;width:100%}#qqs-ap-float .ap-c{position:absolute;top:6px;right:10px;font-size:16px;color:#999;cursor:pointer;line-height:1}#qqs-ap-float .ap-done{color:#888;font-size:12px;padding:4px 14px 10px}";
-    function ensureFloatCss() { try { if (!document.getElementById('qqs-ap-float-css')) { var st = document.createElement('style'); st.id = 'qqs-ap-float-css'; st.textContent = AP_FLOAT_CSS; document.head.appendChild(st) } } catch (e) {} }
+    function ensureFloatCss() { try { if (!document.getElementById('qqs-ap-float-css')) { var st = document.createElement('style'); st.id = 'qqs-ap-float-css'; st.textContent = AP_FLOAT_CSS; document.head.appendChild(st) } } catch (e) {} ; ensureV2Css() }
     function fmtDeadline(ts) {
       var left = Math.max(0, Math.ceil((ts - Date.now()) / 1000))
       return left > 60 ? Math.ceil(left / 60) + ' 分钟' : left + ' 秒'
@@ -3293,8 +3678,8 @@ var QQS_THEME_CSS = [
     var DOCK_CSS = "#qqs-dock-wrap{position:fixed;right:18px;bottom:190px;z-index:9997;font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif}#qqs-dock-ball{width:52px;height:52px;border-radius:50%;background:linear-gradient(160deg,#7c6cf0,#5b4fd8);color:#fff;font-size:24px;line-height:52px;text-align:center;cursor:pointer;box-shadow:0 6px 20px rgba(90,70,220,.4);user-select:none;transition:transform .12s,box-shadow .12s;position:relative}#qqs-dock-ball:hover{transform:scale(1.06)}#qqs-dock-badge{position:absolute;top:-4px;right:-4px;min-width:18px;height:18px;border-radius:9px;background:#ff4d4f;color:#fff;font-size:11px;font-weight:700;line-height:18px;padding:0 4px;box-sizing:border-box;text-align:center;display:none}#qqs-dock-ball.qqs-alert{background:linear-gradient(160deg,#ff8a3d,#ff4d4f)!important;box-shadow:0 6px 20px rgba(255,77,79,.5)!important;animation:qqsDockPulse 1.6s ease-in-out infinite}@keyframes qqsDockPulse{0%,100%{box-shadow:0 6px 20px rgba(255,77,79,.45)}50%{box-shadow:0 6px 28px rgba(255,77,79,.9)}}#qqs-dock-panel{position:fixed;right:18px;bottom:190px;z-index:9998;width:min(720px,94vw);max-height:68vh;display:none;flex-direction:column;background:#fff;border:1px solid #d9c6ff;border-radius:16px;box-shadow:0 12px 40px rgba(60,40,140,.25);overflow:hidden;font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif}#qqs-dock-panel .dk-h{display:flex;align-items:center;gap:8px;padding:10px 14px;background:linear-gradient(90deg,#7c6cf01f,#7c6cf008);font-size:14px;font-weight:700;color:#4a3a9f;border-bottom:1px solid #efe8ff}#qqs-dock-panel .dk-b{padding:10px 14px;overflow:auto;font-size:13px;color:#1f2329}#qqs-dock-panel .dk-tab{display:flex;gap:4px;border-bottom:1px solid #eee;margin-bottom:10px}#qqs-dock-panel .dk-tab button{font:inherit;font-size:13px;padding:6px 14px;border:none;background:none;cursor:pointer;color:#666;border-bottom:2px solid transparent}#qqs-dock-panel .dk-tab button.on{color:#4a3a9f;font-weight:700;border-bottom-color:#7c6cf0}#qqs-dock-panel select.qqs-sel,#qqs-dock-panel input.qqs-txt,#qqs-dock-panel textarea.qqs-txt{font:inherit;color:#1f2329;background:#fff;border:1px solid #d0d5dd;border-radius:8px;padding:5px 8px;outline:none}#qqs-dock-panel .dk-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:6px 0}#qqs-dock-panel .dk-btn{font:inherit;font-size:13px;padding:5px 12px;border-radius:8px;cursor:pointer;border:1px solid #d9c6ff;background:#f1ecff;color:#4a3a9f}#qqs-dock-panel .dk-btn.ok{background:#e6f7ec;color:#187a3d;border-color:#b8e6c8}#qqs-dock-panel .dk-btn.no{background:#fdeeee;color:#c23131;border-color:#f3c4c4}#qqs-dock-panel .dk-btn:disabled{opacity:.5;cursor:default}#qqs-dock-panel .dk-msg{color:#888;font-size:12px;padding:2px 0}#qqs-dock-panel .dk-list{max-height:34vh;overflow:auto;border:1px solid #f0ecff;border-radius:10px;padding:4px}#qqs-dock-panel .dk-item{display:flex;align-items:center;gap:8px;padding:6px 8px;border-bottom:1px solid #f5f2ff;flex-wrap:wrap;font-size:13px}#qqs-dock-panel .dk-item:last-child{border-bottom:none}#qqs-dock-panel .dk-empty{color:#aaa;text-align:center;padding:18px 0;font-size:12px}"
     // ── 💬 聊天视图样式(dock 追加段, 2026-09-07): QQ 风格气泡, 群友左(bot)右 ──
     var DOCK_CSS2 = "#qqs-dock-panel .dk-chat-head{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:0 0 6px}#qqs-dock-panel .dk-chat-box{overflow-y:auto;overscroll-behavior:contain;background:#f5f6f8;border:1px solid #e6e8ec;border-radius:10px;padding:10px 12px;box-sizing:border-box;height:min(36vh,300px);min-height:140px;scroll-behavior:auto}#qqs-dock-panel .dk-chat-box::-webkit-scrollbar{width:6px}#qqs-dock-panel .dk-chat-box::-webkit-scrollbar-thumb{background:#d3d7dd;border-radius:3px}#qqs-dock-panel .dk-crow{display:flex;gap:8px;align-items:flex-start;margin:0 0 12px}#qqs-dock-panel .dk-crow.out{flex-direction:row-reverse}#qqs-dock-panel .dk-ava{width:32px;height:32px;border-radius:50%;flex:none;display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:600;color:#fff;overflow:hidden;user-select:none;background:linear-gradient(150deg,#8fb3e8,#5f8fd9)}#qqs-dock-panel .dk-crow.out .dk-ava{background:linear-gradient(150deg,#5ec7f2,#3b8fe0)}#qqs-dock-panel .dk-cmain{display:flex;flex-direction:column;max-width:calc(100% - 40px);min-width:0}#qqs-dock-panel .dk-crow.in .dk-cmain{align-items:flex-start}#qqs-dock-panel .dk-crow.out .dk-cmain{align-items:flex-end}#qqs-dock-panel .dk-cmeta{font-size:11px;color:#9aa0a8;margin:0 6px 2px;max-width:100%;display:flex;align-items:center;gap:5px;flex-wrap:wrap}#qqs-dock-panel .dk-crow.out .dk-cmeta{flex-direction:row-reverse}#qqs-dock-panel .dk-cbubble{padding:7px 11px;font-size:13px;line-height:1.55;white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere;box-shadow:0 1px 2px rgba(20,30,60,.06);max-width:100%}#qqs-dock-panel .dk-cbubble a.dk-link{color:#1a66d6;text-decoration:underline;word-break:break-all;cursor:pointer}#qqs-dock-panel .dk-crow.out .dk-cbubble a.dk-link{color:#eaf3ff}#qqs-dock-panel .dk-crow.in .dk-cbubble{background:#fff;border:1px solid #e3e6ea;color:#1f2329;border-radius:3px 10px 10px 10px}#qqs-dock-panel .dk-crow.out .dk-cbubble{background:linear-gradient(180deg,#69a6ff,#3d7df5);color:#fff;border-radius:10px 3px 10px 10px}#qqs-dock-panel .dk-img{display:block;max-width:min(230px,52vw);max-height:200px;border-radius:6px;margin:0 0 3px;object-fit:cover;cursor:zoom-in}#qqs-dock-panel .dk-audio{display:block;max-width:min(260px,60vw);width:100%;height:34px;margin:0 0 2px}#qqs-dock-panel .dk-file{display:inline-flex;align-items:center;gap:5px;max-width:100%;padding:6px 12px;border-radius:8px;background:#f0f6ff;border:1px solid #cfe0fa;color:#2b6bd8;font-size:13px;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#qqs-dock-panel .dk-file:hover{background:#e2edff}#qqs-dock-panel .dk-video{display:block;max-width:min(260px,60vw);max-height:180px;border-radius:6px;margin:0 0 2px}#qqs-dock-panel .dk-ctag{display:inline-block;font-size:10px;color:#5b8ff0;background:#eaf2ff;border:1px solid #d4e3fd;border-radius:8px;padding:0 6px}#qqs-dock-panel .dk-chat-top{text-align:center;color:#b0b4bb;font-size:11px;padding:2px 0 6px;user-select:none}#qqs-dock-panel .dk-chat-bottom{text-align:center;color:#c3c7cd;font-size:11px;padding:6px 0 0}#qqs-dock-panel .dk-composer{margin-top:8px;border:1px solid #e3e6ea;border-radius:10px;background:#fff;overflow:visible}#qqs-dock-panel .dk-composer textarea{width:100%;box-sizing:border-box;border:none;outline:none;resize:none;font:inherit;font-size:13px;color:#1f2329;background:transparent;padding:8px 10px 4px;line-height:1.5;max-height:120px}#qqs-dock-panel .dk-cbar{display:flex;align-items:center;gap:4px;padding:4px 8px 6px;flex-wrap:wrap}#qqs-dock-panel .dk-cbar .dk-btn{padding:3px 10px;font-size:12px;border-radius:7px}#qqs-dock-panel .dk-cbar .dk-send{background:linear-gradient(180deg,#69a6ff,#3d7df5);color:#fff;border:none;border-radius:8px;padding:5px 18px;font-size:13px;font-weight:600;cursor:pointer}#qqs-dock-panel .dk-cbar .dk-send:disabled{opacity:.5;cursor:default}#qqs-lightbox{position:fixed;inset:0;z-index:2147483000;background:rgba(8,10,18,.82);display:flex;align-items:center;justify-content:center;cursor:zoom-out}#qqs-lightbox img{max-width:92vw;max-height:92vh;border-radius:8px;box-shadow:0 10px 60px rgba(0,0,0,.6)}#qqs-dock-panel .dk-composer{position:relative}#qqs-dock-panel .dk-at-pop{position:absolute;left:6px;bottom:calc(100% - 4px);z-index:30;min-width:200px;max-width:90%;max-height:190px;overflow-y:auto;background:#fff;border:1px solid #e0e4ea;border-radius:10px;box-shadow:0 8px 24px rgba(30,40,80,.16);padding:4px;display:none}#qqs-dock-panel .dk-at-item{display:flex;align-items:center;gap:6px;padding:5px 9px;border-radius:7px;cursor:pointer;font-size:12px;color:#1f2329;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}#qqs-dock-panel .dk-at-item.on,#qqs-dock-panel .dk-at-item:hover{background:#eef3ff;color:#2b5fd0}#qqs-dock-panel .dk-at-empty{color:#aaa;font-size:12px;padding:6px 9px}#qqs-lightbox .lb-x{position:fixed;right:16px;top:10px;color:#fff;font-size:30px;cursor:pointer;line-height:1;padding:6px}#qqs-dock-panel.dk-full{left:0!important;top:0!important;right:0!important;bottom:0!important;width:100vw!important;max-width:100vw!important;height:100vh!important;max-height:100vh!important;border-radius:0;z-index:2147482000;display:flex;flex-direction:column}#qqs-dock-panel.dk-full .dk-h,#qqs-dock-panel.dk-full .dk-detect{flex:none}#qqs-dock-panel.dk-full .dk-b{flex:1;min-height:0;overflow:hidden;display:flex;flex-direction:column;padding:8px 14px 6px}#qqs-dock-panel.dk-full .dk-chat-wrap{display:flex;flex-direction:column;flex:1;min-height:0}#qqs-dock-panel.dk-full .dk-chat-head{flex:none}#qqs-dock-panel.dk-full .dk-chat-box{flex:1;height:auto!important;min-height:0!important;max-height:none!important;overflow-y:auto;overscroll-behavior:contain}#qqs-dock-panel.dk-full .dk-composer{flex:none;margin-top:6px}#qqs-dock-panel .dk-tab{overflow-x:auto;overflow-y:hidden;-webkit-overflow-scrolling:touch;scrollbar-width:none}#qqs-dock-panel .dk-tab::-webkit-scrollbar{display:none}#qqs-dock-panel .dk-tab button{white-space:nowrap;flex:0 0 auto}@media (max-width:560px){#qqs-dock-panel:not(.dk-full){left:8px!important;right:8px!important;width:auto!important;max-width:calc(100vw - 16px)!important;bottom:96px!important}#qqs-dock-panel .dk-h{font-size:13px;padding:8px 10px;gap:6px}#qqs-dock-panel .dk-b{padding:8px 10px;font-size:13px}#qqs-dock-panel .dk-tab button{font-size:12px;padding:7px 10px}#qqs-dock-panel .dk-btn{font-size:12px;padding:6px 10px}#qqs-dock-panel .dk-row{gap:6px;margin:5px 0}#qqs-dock-panel select.qqs-sel,#qqs-dock-panel input.qqs-txt,#qqs-dock-panel textarea.qqs-txt{padding:7px 9px;font-size:16px}#qqs-dock-panel .dk-list{max-height:46vh}#qqs-dock-panel .dk-item{padding:8px 6px;gap:6px}}@media (max-width:560px){#qqs-dock-panel.dk-full{border-radius:0}#qqs-dock-panel.dk-full .dk-b{padding-bottom:calc(8px + env(safe-area-inset-bottom,0px))}#qqs-dock-panel.dk-full .dk-tab{position:relative;background:#fff;z-index:2}}@media (max-width:560px){#qqs-dock-ball{width:46px;height:46px;line-height:46px;font-size:21px}}#qqs-dock-panel .dk-chat-wrap{position:relative}#qqs-dock-panel .dk-jump-latest{display:none;position:absolute;right:12px;bottom:76px;z-index:6;align-items:center;gap:4px;padding:5px 13px;font-size:12px;font-weight:600;color:#fff;cursor:pointer;border:none;border-radius:15px;background:linear-gradient(180deg,#69a6ff,#3d7df5);box-shadow:0 3px 12px rgba(30,60,140,.32);transition:transform .12s,box-shadow .12s}#qqs-dock-panel .dk-jump-latest.on{display:inline-flex}#qqs-dock-panel .dk-jump-latest:hover{background:linear-gradient(180deg,#5c9bfa,#2f6fe6);box-shadow:0 4px 16px rgba(30,60,140,.4)}#qqs-dock-panel .dk-jump-latest:active{transform:scale(.95)}"
-    function ensureDockCss2() { try { if (!document.getElementById('qqs-dock-css2')) { var st = document.createElement('style'); st.id = 'qqs-dock-css2'; st.textContent = DOCK_CSS2; document.head.appendChild(st) } } catch (e) {} };
-    function ensureDockCss() { try { if (!document.getElementById('qqs-dock-css')) { var st = document.createElement('style'); st.id = 'qqs-dock-css'; st.textContent = DOCK_CSS; document.head.appendChild(st) } } catch (e) {} }
+    function ensureDockCss2() { try { if (!document.getElementById('qqs-dock-css2')) { var st = document.createElement('style'); st.id = 'qqs-dock-css2'; st.textContent = DOCK_CSS2; document.head.appendChild(st) } } catch (e) {} ; ensureV2Css() };
+    function ensureDockCss() { try { if (!document.getElementById('qqs-dock-css')) { var st = document.createElement('style'); st.id = 'qqs-dock-css'; st.textContent = DOCK_CSS; document.head.appendChild(st) } } catch (e) {} ; ensureV2Css() }
     function startQqDock(sessionsSvc) {
       try { ensureDockCss() } catch (e) { return }
       try { ensureDockCss2() } catch (e) {}
@@ -3544,6 +3929,26 @@ var QQS_THEME_CSS = [
       }
       document.addEventListener('keydown', onDockKeydown)
       document.addEventListener('mousedown', onDockMousedown)
+      // ★ 2026-12-13（ui-polish P0-5）：转屏 / 窗口变化后重新 clamp 球位置、重排展开的面板。
+      //   原来没有 resize 监听 ⇒ 手机横竖屏切换后球可能落在可视区外、面板超出屏幕。rAF 节流。
+      var _dockRzRaf = 0
+      var onDockResize = function () {
+        try { cancelAnimationFrame(_dockRzRaf) } catch (e) { /* ignore */ }
+        _dockRzRaf = requestAnimationFrame(function () {
+          _dockRzRaf = 0
+          try {
+            if (wrap && wrap.style.display !== 'none' && wrap.style.left) {
+              var maxX = Math.max(0, window.innerWidth - 60), maxY = Math.max(0, window.innerHeight - 60)
+              var cx = Math.max(0, Math.min(maxX, wrap.offsetLeft)), cy = Math.max(0, Math.min(maxY, wrap.offsetTop))
+              if (cx !== wrap.offsetLeft) wrap.style.left = cx + 'px'
+              if (cy !== wrap.offsetTop) wrap.style.top = cy + 'px'
+            }
+            if (open) layoutPanel()
+          } catch (e) { /* ignore */ }
+        })
+      }
+      window.addEventListener('resize', onDockResize)
+      window.addEventListener('orientationchange', onDockResize)
       function esc(v) { return String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;') }
       function api(path, q) {
         var url = 'api/qqbot-settings/' + path + (q ? '?' + q : '')
@@ -3583,6 +3988,7 @@ var QQS_THEME_CSS = [
           try { clearInterval(badgeTimer) } catch (e) {}
           try { document.removeEventListener('keydown', onDockKeydown) } catch (e) {}
           try { document.removeEventListener('mousedown', onDockMousedown) } catch (e) {}
+          try { window.removeEventListener('resize', onDockResize); window.removeEventListener('orientationchange', onDockResize) } catch (e) {}
         }
       } catch (e) {}
 
@@ -3647,6 +4053,7 @@ var QQS_THEME_CSS = [
           .then(function (d) {
             if (!d || !d.ok) return
             if ((state.ns || '') !== reqNs) return
+            var _tgBefore = JSON.stringify(state.tgGroups || [])   // ★ 2026-12-13：数据没变就不重绘（原来每次都重绘 → 死循环）
             var host = Array.isArray(d.groups) ? d.groups : []
             var local = Array.isArray(state.tgGroups) ? state.tgGroups : []
             if (host.length === 0) {
@@ -3670,7 +4077,7 @@ var QQS_THEME_CSS = [
               try { localStorage.setItem(tgStorageKey(reqNs), JSON.stringify(merged)) } catch (e) {}
               if (JSON.stringify(merged) !== JSON.stringify(host)) saveTgGroups()
             }
-            if (state.tab === 'roster' || state.tab === 'broadcast') paintBody()
+            if ((state.tab === 'roster' || state.tab === 'broadcast') && JSON.stringify(state.tgGroups || []) !== _tgBefore) paintBody()
           }).catch(function () {})
       }
       // 📇 群组管理 M1: 勾选集合本地持久化(刷新/重开不丢, 供后续群发/批量操作使用)
@@ -5212,12 +5619,20 @@ var QQS_THEME_CSS = [
         var h = panel.querySelector('.dk-h')
         if (!h) return
         var opts = state.accts.map(function (a) { return '<option value="' + esc(a.ns) + '"' + (a.ns === state.ns ? ' selected' : '') + '>' + esc(a.ns) + (a.appId ? ' (' + a.appId + ')' : '') + (a.disabled ? ' [停用]' : '') + '</option>' }).join('')
-        h.innerHTML = '<span>🛡 QQ 群管理台</span>'
+        h.innerHTML = '<span class="dk-title">🛡 QQ 群管理台</span>'
           + '<select class="qqs-sel" id="dk-ns" style="max-width:220px">' + (opts || '<option value="">无账号(去账号页添加)</option>') + '</select>'
-          + '<span style="flex:1"></span>'
+          + '<span class="dk-sp" style="flex:1"></span>'
           + '<span class="dk-msg" id="dk-headmsg" style="color:#888;font-size:12px">直连 QQ 官方 · 面板操作 = 主人直发</span>'
+          // ★ 2026-12-13 入口 B：手机上会话页签「QQ 扩展功能」点不到 → 这里直达设置页「扩展」页签（拿不到 pluginNavigation 就不显示）
+          + (qqsPluginNav() ? '<button class="dk-btn" id="dk-extnav" title="扩展功能（打开设置页「扩展」页签）">🧩</button>' : '')
           + '<button class="dk-btn" id="dk-full" title="全屏/还原">⛶</button>'
           + '<button class="dk-btn" id="dk-close" title="收回成球">➖</button>'
+        var xb = h.querySelector('#dk-extnav')
+        if (xb) xb.onclick = function (e) {
+          e.stopPropagation()
+          try { localStorage.setItem('qqs-home-tab', 'extpanel') } catch (e1) { /* ignore */ }
+          try { qqsPluginNav().openBundle('@zaofan/dsh-qqbot'); closePanel(); ball.style.display = 'block' } catch (e2) { try { console.warn('[qqbot-settings] openBundle failed', e2) } catch (e3) {} }
+        }
         var fb = h.querySelector('#dk-full')
         if (fb) fb.onclick = function (e) { e.stopPropagation(); var fs = panel.classList.toggle('dk-full'); fb.textContent = fs ? '🗗' : '⛶'; setTimeout(layoutPanel, 0) }
         h.querySelector('#dk-close').onclick = function () { closePanel(); ball.style.display = 'block' }
@@ -5959,7 +6374,10 @@ var QQS_THEME_CSS = [
           + '<input class="qqs-txt" id="dk-bindgid" placeholder="group_openid" value="' + esc(state.bindGid) + '" style="width:200px">'
           + '<input class="qqs-txt" id="dk-bindname" placeholder="备注(可选)" value="' + esc(state.bindName) + '" style="width:110px">'
           + '<button class="dk-btn" id="dk-bind">绑定</button></div>'
+        var _keepTop = b.getAttribute('data-tab') === String(state.tab) ? b.scrollTop : 0
         b.innerHTML = body
+        b.setAttribute('data-tab', String(state.tab))
+        if (_keepTop) b.scrollTop = _keepTop
         // ★ 2026-10-26：扩展页签的卡片在 DOM 写入之后才挂（Shadow DOM 需要真实容器）
         if (String(state.tab || '').indexOf('ext:') === 0) {
           try {
@@ -5989,7 +6407,11 @@ var QQS_THEME_CSS = [
         // 📤 广播子页: 绑定群发按钮 + 刷新任务列表(任务列表静默拉取, 不重绘 → 防死循环)
         if (state.tab === 'broadcast') { bindBroadcastEvents(); loadBroadcastTasks(false, true); startBroadcastAdvance() }
         // 分组(host 持久化, 与 AI 共用): 进选目标/广播页时拉一次, 保证多浏览器与 AI 侧看到的是同一份
-        if (state.tab === 'roster' || state.tab === 'broadcast') loadTgGroupsFromHost()
+        // ★ 2026-12-13：原来每次重绘都拉，且拉完必重绘 → 无限循环（手机上表现为「一滑就弹回顶部」）
+        if (state.tab === 'roster' || state.tab === 'broadcast') {
+          var _tgKey = (state.ns || '') + '|' + state.tab
+          if (state._tgPullKey !== _tgKey || Date.now() - (state._tgPullAt || 0) > 30000) { state._tgPullKey = _tgKey; state._tgPullAt = Date.now(); loadTgGroupsFromHost() }
+        }
         // 注: 📤 群发子标签栏的点击绑定由上面 bindBodyEvents() 统一处理(它含 [data-subtab])
         // 首次进入聊天 tab 自动拉最新一页
         if (state.tab === 'chat' && !state.chatItems.length && !state.chatBusy) loadChat(true)
@@ -7751,11 +8173,11 @@ var QQS_THEME_CSS = [
         if (hit) {
           hitTxt = (hit.scope === 'group' ? '群「' : '私聊「') + esc((hit.name || '') + '」' + (hit.ns ? ' [' + hit.ns + ']' : '')) + (hit.peerId ? ' · ' + hit.peerId.slice(0, 10) + '…' : '')
         }
-        d.innerHTML = '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:6px 14px;background:#f4f0ff;border-bottom:1px solid #efe8ff;font-size:12px;color:#4a3a9f">'
+        d.innerHTML = '<div class="dk-det" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:6px 14px;background:#f4f0ff;border-bottom:1px solid #efe8ff;font-size:12px;color:#4a3a9f">'
           + '<span style="font-weight:700">📡 当前会话</span>'
-          + '<span style="color:#666">来源:' + esc(srcLbl) + '</span>'
-          + (sids ? '<code style="font-size:11px;background:#fff;border:1px solid #e3d9ff;border-radius:5px;padding:1px 6px">' + esc(sids.slice(0, 36)) + (sids.length > 36 ? '…' : '') + '</code>' : '<span style="color:#999">(无)</span>')
-          + '<span style="color:#2f9e44">→ ' + hitTxt + '</span>'
+          + '<span class="dk-det-src" style="color:#666">来源:' + esc(srcLbl) + '</span>'
+          + (sids ? '<code class="dk-sid" style="font-size:11px;background:#fff;border:1px solid #e3d9ff;border-radius:5px;padding:1px 6px">' + esc(sids.slice(0, 36)) + (sids.length > 36 ? '…' : '') + '</code>' : '<span style="color:#999">(无)</span>')
+          + '<span class="dk-det-hit" style="color:#2f9e44">→ ' + hitTxt + '</span>'
           + '<button class="dk-btn" id="dk-redetect" style="padding:1px 8px;font-size:11px;margin-left:auto">🔄 重查</button>'
           + '</div>'
         var btn = d.querySelector('#dk-redetect')
@@ -8128,7 +8550,7 @@ var QQS_THEME_CSS = [
             })))
       }
 
-      return h('div', { style: S.wrap },
+      return h('div', { className: 'qqs-root qqs-ext', style: S.wrap },
         // 头部
         h('div', { style: S.head },
           h('div', null,
@@ -8139,6 +8561,7 @@ var QQS_THEME_CSS = [
 
         // ★ 2026-11-16 主人要求：加一段「怎么写扩展」的提醒（可折叠，默认收起）
         h('details', {
+          className: 'qqs-ext-tip',
           style: { margin: '0 0 12px', padding: '10px 12px', border: '1px solid var(--border-weak, #e5e5e5)', borderRadius: 8, background: 'var(--bg-weak, #fafafa)', fontSize: 12.5, lineHeight: 1.7 },
         },
           h('summary', { style: { cursor: 'pointer', fontWeight: 600, outline: 'none' } },
@@ -8170,7 +8593,7 @@ var QQS_THEME_CSS = [
 
         // 页签
 
-        h('div', { style: S.tabs },
+        h('div', { className: 'qqs-ext-tabs', style: S.tabs },
           tabBtn(S, '市场', 'market', tab, setTab, marketCount),
           tabBtn(S, '内置扩展', 'builtin', tab, setTab, builtinTotal),
           tabBtn(S, '扩展包', 'packs', tab, setTab, packList.length),
@@ -8344,7 +8767,7 @@ var QQS_THEME_CSS = [
           control = h('select', { style: S.fieldInput, value: val === undefined ? '' : val,
             onChange: function (e) { upd(e.target.value) } },
             normOpts.map(function (o) {
-              return h('option', { key: o.v, value: o.v, style: { background: '#2a2a2e', color: '#e8e8ea' } }, o.t)
+              return h('option', { key: o.v, value: o.v, style: { background: 'var(--qqs-input,#2a2a2e)', color: 'var(--qqs-text,#e8e8ea)' } }, o.t)
             }))
         }
       } else if (f.type === 'list') {
@@ -8453,7 +8876,7 @@ var QQS_THEME_CSS = [
             value: filter,
             onChange: function (e) { setFilter(e.target.value) },
           }),
-          h('span', { style: { fontSize: 11.5, color: 'var(--dsw-alias-text-secondary, #9a9aa0)' } },
+          h('span', { style: { fontSize: 11.5, color: 'var(--dsw-alias-text-secondary, var(--qqs-text3,#9a9aa0))' } },
             shown.length + ' / ' + rows.length + ' 个扩展')),
 
         shown.length === 0
@@ -8464,19 +8887,19 @@ var QQS_THEME_CSS = [
                   // 名字
                   h('span', { style: { fontWeight: 500, minWidth: 150, opacity: r.disabled ? 0.5 : 1 } }, r.id),
                   // 类型
-                  h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-text-secondary, #9a9aa0)', minWidth: 68 } }, r.kindLabel || ''),
+                  h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-text-secondary, var(--qqs-text3,#9a9aa0))', minWidth: 68 } }, r.kindLabel || ''),
                   // 来源
-                  h('span', { style: Object.assign({}, S.settingFrom, r.isPack ? { border: '1px solid ' + 'var(--dsw-alias-accent, #5b8def)' } : {}) }, r.from),
+                  h('span', { style: Object.assign({}, S.settingFrom, r.isPack ? { border: '1px solid ' + 'var(--dsw-alias-accent, var(--qqs-primary,#6b5ae6))' } : {}) }, r.from),
                   // 已配置标记
-                  r.hasSettings ? h('span', { style: { fontSize: 10.5, color: 'var(--dsw-alias-accent, #5b8def)' } }, '⚙ ' + (r.settingsTitle || '可配置')) : null,
+                  r.hasSettings ? h('span', { style: { fontSize: 10.5, color: 'var(--dsw-alias-accent, var(--qqs-primary,#6b5ae6))' } }, '⚙ ' + (r.settingsTitle || '可配置')) : null,
                   // 右侧操作
                   h('span', { style: { marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 8 } },
                     r.hasSettings
                       ? h('button', {
-                          style: { padding: '3px 12px', fontSize: 12, borderRadius: 5, border: '1px solid var(--dsw-alias-accent, #5b8def)', background: 'transparent', color: 'inherit', cursor: 'pointer' },
+                          style: { padding: '3px 12px', fontSize: 12, borderRadius: 5, border: '1px solid var(--dsw-alias-accent, var(--qqs-primary,#6b5ae6))', background: 'transparent', color: 'inherit', cursor: 'pointer' },
                           onClick: function () { onOpen({ kind: r.kind, file: r.name }) },
                         }, '设置')
-                      : h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-text-secondary, #9a9aa0)' } }, '—'),
+                      : h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-text-secondary, var(--qqs-text3,#9a9aa0))' } }, '—'),
                     // 启停开关
                     h('label', { style: { display: 'flex', alignItems: 'center', gap: 5, fontSize: 11.5, cursor: toggling ? 'wait' : 'pointer', opacity: toggling ? 0.6 : 1 } },
                       h('input', {
@@ -8485,7 +8908,7 @@ var QQS_THEME_CSS = [
                         disabled: !!toggling,
                         onChange: function (e) { onToggle({ kind: r.kind, file: r.name, enabled: e.target.checked }) },
                       }),
-                      r.disabled ? h('span', { style: { color: 'var(--dsw-alias-text-secondary, #9a9aa0)' } }, '已停用') : h('span', null, '启用'))))
+                      r.disabled ? h('span', { style: { color: 'var(--dsw-alias-text-secondary, var(--qqs-text3,#9a9aa0))' } }, '已停用') : h('span', null, '启用'))))
               })))
     }
 
@@ -8637,14 +9060,14 @@ var QQS_THEME_CSS = [
     function renderMarket(S, market, loading, search, setSearch, onInstall, onRemove, busyId, proxyInput, setProxyInput, onSaveProxy, savingProxy) {
       ensureMarketCss()
       var S2 = {
-        card: { border: '1px solid var(--dsw-alias-border, #3a3a40)', borderRadius: 10, overflow: 'hidden', padding: '0 0 14px 0', display: 'flex', flexDirection: 'column', gap: 8, height: '100%', boxSizing: 'border-box', background: 'var(--dsw-alias-bg-primary, #252528)' },
-        cardHead: { display: 'flex', alignItems: 'baseline', gap: 9, flexWrap: 'wrap', padding: '12px 16px 8px', borderBottom: '1px solid var(--dsw-alias-border, #3a3a40)' },
+        card: { border: '1px solid var(--dsw-alias-border, var(--qqs-border,#3a3a40))', borderRadius: 10, overflow: 'hidden', padding: '0 0 14px 0', display: 'flex', flexDirection: 'column', gap: 8, height: '100%', boxSizing: 'border-box', background: 'var(--dsw-alias-bg-primary, var(--qqs-card,#252528))' },
+        cardHead: { display: 'flex', alignItems: 'baseline', gap: 9, flexWrap: 'wrap', padding: '12px 16px 8px', borderBottom: '1px solid var(--dsw-alias-border, var(--qqs-border,#3a3a40))' },
         cardName: { fontSize: 13.5, fontWeight: 600 },
         cardVer: { fontSize: 11 },
         cardDesc: { fontSize: 12, lineHeight: 1.6, margin: '0 16px', display: '-webkit-box', WebkitLineClamp: 3, WebkitBoxOrient: 'vertical', overflow: 'hidden' },
-        tag: { fontSize: 10.5, padding: '1px 7px', borderRadius: 4, border: '1px solid var(--dsw-alias-border, #3a3a40)', color: 'var(--dsw-alias-text-secondary, #9a9aa0)' },
-        btnInstall: { padding: '4px 14px', fontSize: 12, borderRadius: 5, border: '1px solid var(--dsw-alias-accent, #5b8def)', background: 'var(--dsw-alias-accent, #5b8def)', color: '#fff', cursor: 'pointer' },
-        btnGhost: { padding: '4px 14px', fontSize: 12, borderRadius: 5, border: '1px solid var(--dsw-alias-border, #3a3a40)', background: 'transparent', color: 'inherit', cursor: 'pointer' },
+        tag: { fontSize: 10.5, padding: '1px 7px', borderRadius: 4, border: '1px solid var(--dsw-alias-border, var(--qqs-border,#3a3a40))', color: 'var(--dsw-alias-text-secondary, var(--qqs-text3,#9a9aa0))' },
+        btnInstall: { padding: '4px 14px', fontSize: 12, borderRadius: 5, border: '1px solid var(--dsw-alias-accent, var(--qqs-primary,#6b5ae6))', background: 'var(--dsw-alias-accent, var(--qqs-primary,#6b5ae6))', color: '#fff', cursor: 'pointer' },
+        btnGhost: { padding: '4px 14px', fontSize: 12, borderRadius: 5, border: '1px solid var(--dsw-alias-border, var(--qqs-border,#3a3a40))', background: 'transparent', color: 'inherit', cursor: 'pointer' },
       }
       if (loading) return h('div', { style: S.hint }, '正在读取市场索引…')
       var err = market && market.indexErr
@@ -8677,9 +9100,9 @@ var QQS_THEME_CSS = [
             style: {
               width: 320, maxWidth: '50%', boxSizing: 'border-box',
               padding: '7px 12px', fontSize: 12.5, borderRadius: 16,
-              border: '1px solid var(--dsw-alias-border, #45454c)',
-              background: 'var(--dsw-alias-bg-primary, #252528)',
-              color: 'var(--dsw-alias-text-primary, #e8e8ea)',
+              border: '1px solid var(--dsw-alias-border, var(--qqs-border,#45454c))',
+              background: 'var(--dsw-alias-bg-primary, var(--qqs-card,#252528))',
+              color: 'var(--dsw-alias-text-primary, var(--qqs-text,#e8e8ea))',
               colorScheme: 'dark', outline: 'none',
             },
             className: 'qqs-mk-search',
@@ -8687,14 +9110,14 @@ var QQS_THEME_CSS = [
             value: search,
             onChange: function (e) { setSearch(e.target.value) },
           }),
-          h('span', { style: { fontSize: 11.5, color: '#a8a8b2' } },
+          h('span', { style: { fontSize: 11.5, color: 'var(--qqs-text3,#a8a8b2)' } },
             shown.length + ' / ' + list.length + ' 个插件'),
-          h('span', { style: { marginLeft: 'auto', fontSize: 11, color: '#a8a8b2' } },
+          h('span', { style: { marginLeft: 'auto', fontSize: 11, color: 'var(--qqs-text3,#a8a8b2)' } },
             '已知 ' + installed.length + ' 个已安装')),
 
         // 代理配置（墙内访问 GitHub 需要）
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12, flexWrap: 'wrap' } },
-          h('span', { style: { fontSize: 11.5, color: '#a8a8b2' } }, '代理'),
+          h('span', { style: { fontSize: 11.5, color: 'var(--qqs-text3,#a8a8b2)' } }, '代理'),
           h('input', {
             className: 'qqs-mk-search qqs-mk-proxy',
             style: { width: 280, maxWidth: '50%', padding: '6px 11px', fontSize: 12, borderRadius: 14 },
@@ -8710,7 +9133,7 @@ var QQS_THEME_CSS = [
           }, savingProxy ? '保存中…' : '保存并重试'),
           market && market.proxy
             ? h('span', { style: { fontSize: 11, color: '#7ec87e' } }, '当前：' + market.proxy)
-            : h('span', { style: { fontSize: 11, color: '#a8a8b2' } }, '当前：直连'),
+            : h('span', { style: { fontSize: 11, color: 'var(--qqs-text3,#a8a8b2)' } }, '当前：直连'),
           err ? h('span', { style: { fontSize: 11, color: '#e07a7a', marginLeft: 'auto' } }, '索引读取失败') : null),
 
         err ? h('div', { style: S.errBox }, '索引读取失败：' + err) : null,
@@ -8852,10 +9275,10 @@ var QQS_THEME_CSS = [
 
     function extStyles() {
       var C = {
-        border: 'var(--dsw-alias-border, #8884)',
-        sub: 'var(--dsw-alias-text-secondary, #888)',
+        border: 'var(--dsw-alias-border, var(--qqs-border,#8884))',
+        sub: 'var(--dsw-alias-text-secondary, var(--qqs-text3,#888))',
         bg2: 'var(--dsw-alias-bg-secondary, rgba(127,127,127,.06))',
-        accent: 'var(--dsw-alias-accent, #5b8def)',
+        accent: 'var(--dsw-alias-accent, var(--qqs-primary,#6b5ae6))',
         text: 'inherit',
       }
       return {
@@ -8896,7 +9319,7 @@ var QQS_THEME_CSS = [
         settingTitle: { fontWeight: 500 },
         settingFrom: { fontSize: 11, color: C.sub, background: C.bg2, borderRadius: 4, padding: '1px 6px' },
         settingId: { fontSize: 11, color: C.sub, fontFamily: 'ui-monospace, Consolas, monospace', marginLeft: 'auto' },
-        empty: { fontSize: 12.5, color: 'var(--dsw-alias-text-secondary, #9a9aa0)', padding: '18px 4px', lineHeight: 1.7 },
+        empty: { fontSize: 12.5, color: 'var(--dsw-alias-text-secondary, var(--qqs-text3,#9a9aa0))', padding: '18px 4px', lineHeight: 1.7 },
         emptyHint: { fontSize: 11.5, opacity: .8, marginTop: 4 },
         hint: { fontSize: 12.5, color: C.sub, padding: 20 },
         errBox: { fontSize: 12.5, color: '#c33', padding: '10px 12px', border: '1px solid #c335', borderRadius: 8, marginBottom: 10 },
@@ -8908,15 +9331,15 @@ var QQS_THEME_CSS = [
         //   改成 minWidth:0 + width:100%（由 maxWidth 兜桌面宽度）+ 遮罩加 padding，
         //   maxHeight 用 calc(100vh - 24px) 对齐 padding，上下也不再各切一截。
         modalMask: { position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, width: '100vw', height: '100vh', background: 'rgba(0,0,0,.45)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 12, boxSizing: 'border-box', zIndex: 2147483000 },
-        modalBox: { background: 'var(--dsw-alias-bg-primary, #252528)', color: 'var(--dsw-alias-text-primary, #e8e8ea)', colorScheme: 'dark', borderRadius: 12, padding: '18px 20px', minWidth: 0, width: '100%', maxWidth: 640, maxHeight: 'calc(100vh - 24px)', overflow: 'auto', boxSizing: 'border-box', boxShadow: '0 16px 56px rgba(0,0,0,.5)', border: '1px solid ' + C.border },
+        modalBox: { background: 'var(--dsw-alias-bg-primary, var(--qqs-card,#252528))', color: 'var(--dsw-alias-text-primary, var(--qqs-text,#e8e8ea))', colorScheme: 'dark', borderRadius: 12, padding: '18px 20px', minWidth: 0, width: '100%', maxWidth: 640, maxHeight: 'calc(100vh - 24px)', overflow: 'auto', boxSizing: 'border-box', boxShadow: '0 16px 56px rgba(0,0,0,.5)', border: '1px solid ' + C.border },
         modalHead: { display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', marginBottom: 14, gap: 12 },
-        modalTitle: { fontSize: 15.5, fontWeight: 600, color: 'var(--dsw-alias-text-primary, #e8e8ea)' },
+        modalTitle: { fontSize: 15.5, fontWeight: 600, color: 'var(--dsw-alias-text-primary, var(--qqs-text,#e8e8ea))' },
         modalSub: { fontSize: 11.5, color: C.sub, marginTop: 3, fontFamily: 'ui-monospace, Consolas, monospace', wordBreak: 'break-all' },
         modalFoot: { display: 'flex', alignItems: 'center', gap: 12, marginTop: 18, paddingTop: 14, borderTop: '1px solid ' + C.border },
         field: { marginBottom: 14 },
         fieldLabel: { fontSize: 12.5, marginBottom: 6, display: 'flex', alignItems: 'center', gap: 6 },
         fieldHint: { fontSize: 11, color: C.sub, marginTop: 4 },
-        fieldInput: { width: '100%', boxSizing: 'border-box', padding: '7px 10px', fontSize: 12.5, borderRadius: 6, border: '1px solid ' + C.border, background: 'var(--dsw-alias-bg-primary, #252528)', color: 'var(--dsw-alias-text-primary, #e8e8ea)', fontFamily: 'inherit', colorScheme: 'dark' },
+        fieldInput: { width: '100%', boxSizing: 'border-box', padding: '7px 10px', fontSize: 12.5, borderRadius: 6, border: '1px solid ' + C.border, background: 'var(--dsw-alias-bg-primary, var(--qqs-card,#252528))', color: 'var(--dsw-alias-text-primary, var(--qqs-text,#e8e8ea))', fontFamily: 'inherit', colorScheme: 'dark' },
         secretTag: { fontSize: 10, color: C.sub, background: C.bg2, borderRadius: 4, padding: '1px 5px', fontWeight: 400 },
         btnPrimary: { padding: '7px 18px', fontSize: 13, borderRadius: 6, border: '1px solid ' + C.accent, background: C.accent, color: '#fff', cursor: 'pointer' },
         savedMsg: { fontSize: 12, color: '#4a4' },
@@ -8935,6 +9358,8 @@ var QQS_THEME_CSS = [
         }
       }
       ensureCss()
+      // 入口 B 用：宿主 pluginNavigation（dsh-experimental-client-ui-voice-input 同款用法），拿不到就静默降级
+      safe('plugin navigation', function () { _qqsPluginNav = (ctx && ctx.get && ctx.get('pluginNavigation')) || null })
       var slots = ctx.slots
       if (!slots) { console.warn('[qqbot-settings] slots unavailable'); return }
       safe('settings section', function () {
