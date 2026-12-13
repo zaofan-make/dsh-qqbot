@@ -1,25 +1,24 @@
-# 通道适配层设计：借用官方 IM 适配器（2026-12-13）
+# 通道适配层设计：借用官方 IM 适配器
 
-> 状态：**设计稿，未实现**。目标是把「平台连接」外包给 DSH 官方 IM 栈，
-> 而会话、扩展、工具保持本插件自研。适用于 QQ 之外的新平台（如飞书）。
+> 状态：**设计稿 v3，未实现**（2026-12-13，经两轮外部审查校正）。
+> 目标：平台连接交给 DSH 官方 IM 栈，会话/扩展/工具保持本插件自研。
+> 适用范围：QQ 之外的新平台（首选飞书）。
 
 ## 1. 动机
 
-用户设想：账号页能列出**官方 IM 已连接的账号**，选一个"截胡"，之后
-**适配器用官方的、会话与工具用自己的**，中间做桥接和转换。
+账号页能列出**官方 IM 已连接的账号**，选一个「认领」，之后适配器用官方的、
+会话与工具用自己的，中间做桥接与转换。
 
-## 2. 官方 IM 栈实况（2026-12-13 二次调研 + 外部审查校正）
-
-不是四层，是**六层**（实验性，接口仍在动）：
+## 2. 官方 IM 栈实况（六层，实验性）
 
 | 层 | 包 | 版本 | 职责 |
 | --- | --- | --- | --- |
-| 元素/协议运行时 | `cordis-plugin-im-core`（+ `satori-element`） | 5.0.1 | Satori v5 改写版：`ctx.bots`、`satori/receive`、`message`、`Bot.stream()` |
-| Markdown 桥接 | `cordis-plugin-im-markdown` | 4.0.1 | Markdown ↔ Element 双向转换，块级稳定路径 ID（飞书卡片 `element_id` 更新用） |
-| 平台适配器 | `im-adapter-qq` / `im-adapter-lark` | 4.0.1 | QQ：文本/markdown/被动回复/**流式**（`stream_messages`、`input_mode: replace`）；Lark：WebSocket、卡片交互、入站 markdown |
-| 平台无关宿主 | `dsh-im` | 0.2.3-alpha.3 | 入库、`im/message`、**`im/before-send`**、`im/stored`、`im/activity`、`im/reaction`、`ctx.im.outputs`、默认托管会话 |
-| 运行期接入 | `dsh-im-connector` + `-connector-qq/lark` + `client-ui-im-connector` | 0.2.3-alpha.4 | **运行期热创建机器人**（Web「插件 → IM 机器人」页扫码/凭据建号、启停），无需重启 profile |
-| 一键组合 | `dsh-im-bundle` | 0.2.3-alpha.3 | 把上面整套打包为显式安装的实验性 bundle |
+| 元素/协议运行时 | `cordis-plugin-im-core`(+`satori-element`) | 5.0.1 | `ctx.bots`、`satori/receive`、`message`、`Bot.stream()` |
+| Markdown 桥接 | `cordis-plugin-im-markdown` | 4.0.1 | Markdown ↔ Element；块级稳定路径 ID |
+| 平台适配器 | `im-adapter-qq` / `im-adapter-lark` | 4.0.1 | QQ：文本/markdown/被动回复/**流式**；Lark：WebSocket、卡片交互、入站 markdown |
+| 平台无关宿主 | `dsh-im` | 0.2.3-alpha.3 | 入库、`im/message`、`im/before-send`、`im/stored`、`im/activity`、`im/reaction`、`ctx.im.outputs`、默认托管会话 |
+| 运行期接入 | `dsh-im-connector` + `-connector-qq/lark` + `client-ui-im-connector` | 0.2.3-alpha.4 | **运行期热建号**（Web「插件 → IM 机器人」页扫码/凭据、启停），无需重启 |
+| 一键组合 | `dsh-im-bundle` | 0.2.3-alpha.3 | 上面整套打成一个显式安装的实验性 bundle |
 
 ### 2.1 关键接缝
 
@@ -27,146 +26,192 @@
 // im-core
 interface Context { satori: Satori; bots: Bot[] & Dict<Bot> }
 interface Events {
-  'satori/receive'(session: Session): Awaitable<void>
-  'message'(session: Session): void            // 广播，拦不住别的监听者
+  'message'(session: Session): void                 // 广播：return 拦不住别的监听者
   'interaction/button' | 'select' | 'check'(session: Session): void
 }
 
 // dsh-im（装了才有）
-interface Events {
-  'im/message'(event: ImMessageEvent, next: () => Promise<ImOutcome>): Promise<ImOutcome>  // 瀑布链
-  'im/before-send'(...)  'im/stored'(...)  'im/activity'(...)  'im/reaction'(...)
-}
+' im/message'(event: ImMessageEvent, next): Promise<ImOutcome>   // 瀑布链
+'im/before-send'(outgoing: ImOutgoing, next): Promise<void>       // 只管 dsh-im 自己的发送
 ```
 
-### 2.2 能力边界（QQ）
+`ImMessageEvent` 提供 `message` / `source` / `bot`，以及 **`reply()` / `send()`** ——
+后两者走 dsh-im 的发送与回执记录（见 §3.6）。
 
-`im-adapter-qq` README：**群聊/C2C only、text 或 markdown、被动回复**；
-源码已支持**流式**（`stream_messages` + `input_mode:'replace'`），但仍**没有**群管理（踢/禁言/审批/成员）与飞书那套交互卡片。
+### 2.2 准入门槛（**容易踩死的坑**）
 
-## 3. 架构（v2：按外部审查修正）
+dsh-im README 原文：**“Messages from chats that match no rule are neither stored nor emitted.”**
+
+`config.sources` 决定哪些聊天被接纳；`im-connector` 建号时通过 `sources.provide` 注入规则。
+若用户在官方页只连了账号、没把目标群/私聊纳入准入 ⇒ **`im/message` 根本不触发**，
+表现为「认领成功但收不到消息」。
+
+→ 认领 UI 必须提示这一步；P0 要实测 im-connector 新建机器人时的默认准入范围。
+
+### 2.3 能力边界（QQ）
+
+`im-adapter-qq`：群聊/C2C、text/markdown、被动回复、**流式**（`stream_messages` + `input_mode:'replace'`）。
+**没有**群管理（踢/禁言/审批/成员），也没有飞书那套交互卡片。
+
+## 3. 架构
 
 ```
 官方 im-connector（运行期建号）──► 适配器 ──► im-core(ctx.bots / message)
-                                                    │
-                                    ┌───────────────┴───────────────┐
-                            有 dsh-im：im/message(瀑布, prepend)   无 dsh-im：im-core message
-                                    └───────────────┬───────────────┘
-                                                    ▼
-                                        【共享入站管线】（平台无关）
-                                    去重/白名单/引用/@门控/群历史/
-                                    debounce/斜杠命令/入站扩展/并发闸
-                                                    ▼
-                                          现有 SessionManager / 工具 / 扩展
-                                                    ▼
-                                   ChannelSender（QQ SDK 实现 A / 官方实现 B + caps）
+                                                  │
+                              ┌───────────────────┴────────────────────┐
+                        im/message(prepend，始终挂)              im-core message（始终挂）
+                              │   派发期：rootCtx.get('im') 存在则让给上游   │
+                              │   不存在才由本路处理                        │
+                              └───────────────────┬────────────────────┘
+                                                  ▼
+                                    【共享入站管线】（平台无关业务层）
+                              去重/白名单/引用/@门控/群历史/debounce/
+                              斜杠命令/入站扩展/并发闸/按 peer 串行
+                                                  ▼
+                                        现有 SessionManager / 工具 / 扩展
+                                                  ▼
+                                  ChannelSender（QQ SDK 实现 A / 官方实现 B + caps）
 ```
 
-### 3.1 账号认领（而不是自己造配网 UI）
+### 3.1 账号认领（不重复造配网 UI）
 
-- 官方 **im-connector** 已经提供运行期热建号（扫码/凭据），**不要重复实现**
-- 我们只做「认领」：读 `ctx.bots` 列出已连账号 → 用户选一个 → 写认领表
-- 认领表键：`{ platform, selfId, connectorBotId? }`；`selfId` 在登录完成前可能为空，
-  在线事件到达时按 `platform:selfId` 补齐匹配
-- ⚠️ 只存稳定键，**不存运行时 Bot 对象**
+- 官方 **im-connector** 已提供运行期热建号 ⇒ 我们**只做认领**
+- 读 `ctx.bots` 列账号 → 用户选一个 → 写认领表
+- 认领表：`{ platform, selfId, connectorBotId? }`；登录完成前 `selfId` 可能为空，
+  在线事件到达后按 `platform:selfId` 补匹配
+- **QQ 同 appId 互斥（硬约束）**：`im-connector-qq` 与自研 SDK 同时连同一账号，
+  会被 QQ 网关互相踢下线 ⇒ 账号页拿 `qq:${selfId}` 与自研实例 appId 做碰撞检查，
+  重合即标红、禁止同时启用/认领
+- 只存稳定键，**不存运行时 Bot 对象**
 
-### 3.2 「截胡」必须双路，否则双 AI 回复（**原方案在此有阻断性错误**）
+### 3.2 「截胡」：双路挂载 + 派发期动态仲裁
 
-`im-core` 的 `message` 是**广播事件**：你在 `ctx.on('message')` 里 `return` 只是自己跳过，
-**拦不住 dsh-im** —— 它照样把消息路由进官方默认托管会话 ⇒ 同一个群两个 AI 各回一条。
+**不要在启动时 `if (ctx.im)` 二选一** —— dsh-im-bundle 可能晚于本插件挂载，
+一次性判断会误判成「没装 dsh-im」，等 dsh-im 就绪后双 AI 回复复活。
 
-正确做法分两路：
+正确做法：
 
-| 宿主形态 | 接缝 | 语义 |
+```ts
+// 1) 始终挂瀑布链（没装 dsh-im 时该事件不触发，零开销）
+rootOf(ctx).on('im/message', async (event, next) => {
+  if (!claimed(event.message.chat, event.bot)) return next()   // 未认领 → 放行给官方
+  await handleFromImMessage(event)                             // 认领 → 消费
+  return { kind: 'handled', ... }                              // 不调 next()，阻断官方会话
+}, { prepend: true })
+
+// 2) 始终挂 im-core 广播，但派发期实时让流
+rootOf(ctx).on('message', async (session) => {
+  if (rootOf(ctx).get?.('im')) return        // dsh-im 已就绪 ⇒ 全部交给上层瀑布链
+  if (!claimed(session.chat, session.bot)) return
+  await handleFromSatoriSession(session)
+})
+```
+
+两条路都 `rootOf(ctx)` 挂载并收 disposer，随插件卸载释放。
+
+### 3.3 入站管线：只抽业务层，QQ 前置层不动
+
+`manager.handleInbound()` 只是 SDK 中间件链**末端**，直插会绕过去重/白名单/引用/
+@ 门控/群历史/debounce/斜杠命令/入站扩展/并发闸 ⇒ 新平台变阉割版。
+
+但**不要一次重写 `setupMiddlewares`**，按依赖切成两层：
+
+| 层 | 内容 | 处理 |
 | --- | --- | --- |
-| **装了 dsh-im**（`ctx.im` 存在） | `ctx.on('im/message', handler, { prepend: true })` | 命中认领表 ⇒ **消费并返回 handled，不调 `next()`**，彻底阻断默认托管会话；未认领 ⇒ `return next()` 无损放行 |
-| **没装 dsh-im**（纯 im-core + 适配器） | `ctx.on('message', handler)` | 此时无竞争方，直接处理即可 |
+| **QQ 专属前置层** | `faceTagResolver`、`quoteRef`、`prefetchQuoteImages`、`attachmentProcessor`、`contentSanitizer`、`envelopeFormatter`（强绑 SDK 的 `MiddlewareContext`） | **留在 QQ 入口，P1 不动** |
+| **平台无关业务层** | 按 peer 串行闸、去重、白名单、`attributionLedger`、`historyRecorder`、`ext-inbound`、`debounceLayer`、斜杠命令分发、`concurrencyGuard` | 抽成 `runInboundPipeline(envelope, env)`，两个 transport 共用 |
 
-两条路都只做「判定 + 分流」，真正的处理都走下一节的共享管线。
+`InboundEnvelope`（平台无关）：`platform / selfId / scope / peerId / senderId / text /
+media[] / quote / wasMentioned / platformRef / raw`。
 
-### 3.3 入站不能直插 `handleInbound`（**第二处阻断**）
+### 3.4 平台维度与 sessionId 派生
 
-`manager.handleInbound()` 只是 SDK 中间件链的**末端**。本插件的能力大头挂在
-`setupMiddlewares` 的链上：消息去重、白名单、引用解析、@ 门控、群历史缓冲、
-debounce 聚合与冷却、斜杠命令（`/bot-model` `/new` `/help`）、inbound 扩展、并发闸。
+- 实例配置加 `platform: 'qq' | 'lark' | ...`，**缺省 `'qq'` 兼容老配置**
+- 非 QQ：`im:{platform}:{selfId}:{scope}:{peerId}`；**QQ 公式 `qqbot:{appId}:...` 一字不动**
+- 任何「按 appId 调腾讯接口」的兜底（昵称/群名校验）先判 `platform === 'qq'`
 
-绕过去 ⇒ 新平台瞬间变「阉割版」。
+### 3.5 出站：Element 树 + ChannelSender
 
-**所以 P1 的真正工作是把入站管线平台无关化**：
+- **不要用 `im/before-send` 承接我们的出站转换**：它只拦 dsh-im 自己的 `ImOutgoing`，
+  直发 `bot.sendMessage()` 不触发，且会把未认领官方 bot 的出站也卷进来。
+  转换内聚在 `ChannelSender` 实现 B 内部。
+- 文本 → 经 `im-markdown` 或 Element 构造器转元素树；
+  `[MEDIA:kind|src]` → `<img/> / <audio/> / <video/> / <file/>`
+- 本地路径 vs 远程 URL 的接受度、是否需要先经 dsh-im 暂存 ⇒ **P0 实测**
+- `dsh-attachment` 不暴露给业务，包在 `sendMedia()` 内部
 
-1. 定义 `InboundEnvelope`（平台无关：`platform / selfId / scope / peerId / senderId / text / media[] / quote / wasMentioned / raw`）
-2. 把 `setupMiddlewares` 中**不依赖 QQ SDK** 的部分抽成 `runInboundPipeline(envelope, ctxEnv)`
-3. QQ SDK 入口与官方 IM 桥接入口都喂同一个管线；SDK 特有的部分（如被动回复锚点）留在各自的 transport 适配器
+### 3.6 引用与被动回复
 
-### 3.4 平台维度：`platform` 字段与 sessionId 派生
+- `ReplyTarget` 预留 `platformRef`（原始 session / referrer，短期 TTL 缓存），光有 `msgId` 不够
+- **走 dsh-im 路径时优先用 `ImMessageEvent.reply()` / `send()`**：它们会记录发送回执，
+  引用/话题语义由 dsh-im 处理；直连 `bot.sendMessage()` 则绕开回执
+  ⇒ 群友引用机器人回复可能查不到原文（**P0 必须实测这一点**）
+- **不要自动 `ctx.im.sessions.reset()`**：`prepend` 拦截命中即阻断新消息进入官方会话；
+  保留旧会话可保住历史，且取消认领能无缝退回
 
-现状：`sessionId = sha256("qqbot:{appId}:{scope}:{peerId}")`，台账/面板都默认只有 QQ。
+### 3.7 两个转换器（入参形状不同，不能共用一张表）
 
-- 实例配置新增 `platform: 'qq' | 'lark' | ...`，**缺省 `'qq'` 兼容老配置**
-- 非 QQ 平台派生前缀改为 `im:{platform}:{selfId}:{scope}:{peerId}`；**QQ 公式一字不动**
-- 任何「按 appId 调腾讯接口」的兜底（拉昵称/群名校验）必须先判 `platform === 'qq'`，否则会拿飞书 selfId 打腾讯接口
+```ts
+fromImMessageEvent(ev: ImMessageEvent): InboundEnvelope   // dsh-im 路径
+fromSatoriSession(session: Session): InboundEnvelope      // 纯 im-core 兜底
+```
 
-### 3.5 出站：不是字符串，是元素树
+两者都输出同一个 `InboundEnvelope`。键体系对照：
 
-`ChannelSender` 实现 B **不能**把 Markdown 字符串或本地路径直接交给 `bot.sendMessage()`：
-
-- 文本 → 经 `cordis-plugin-im-markdown`（或 Element 构造器）转元素树
-- `[MEDIA:kind|src]` → `<img/> / <audio/> / <video/> / <file/>` 元素
-- 需确认各适配器对 `file://` 本地路径与远程 URL 的接受方式（可能要先去 `dsh-attachment` 暂存）
-
-### 3.6 引用与被动回复需要「平台透传上下文」
-
-QQ 被动回复依赖 `msg_id`，飞书引用依赖 `<quote id="..."/>`。
-`ReplyTarget` 只留一个 `msgId` 字符串不够 ⇒ 预留 `platformRef`（或短期 TTL 缓存原始 session）。
-
-### 3.7 入站转换表（补上 @ 判定）
-
-| 官方侧 | 本插件侧 |
-| --- | --- |
-| `session.bot.selfId` + `platform` | 实例标识（多实例分流） |
-| `message.channel.id` + type | `peerKey`（group / c2c） |
-| `message.content`（Element 树） | 文本 + 媒体段 |
-| `<at id="..."/>` 节点比对 `bot.selfId` | **`wasMentioned`**（飞书还要兼顾 @所有人）；决定是否剥除前导 `<at>` |
-| `message.quote` | 引用短号体系 |
-| `session.event.user.id` | `senderOpenid` |
+| dsh-im | 本插件 | 备注 |
+| --- | --- | --- |
+| `${platform}:${selfId}`（如 `lark:cli_xxx`） | 实例标识 | 与我们 `platform:selfId` 认领键天然对齐 |
+| `${bot}|${chat}`（ImChatKey） | `peerKey` | |
+| `${bot}|${message}`（ImMessageKey） | 去重键 / 引用键 | |
+| `message.content`（Element 树） | 文本 + 媒体段 | |
+| `<at id="..."/>` 比对 `bot.selfId` | **`wasMentioned`** | 飞书还要兼顾 @所有人；决定是否剥前导 `<at>` |
+| `message.quote` | 引用短号 | |
+| `sender.id` | `senderOpenid` | |
 
 ## 4. 风险
 
 | 风险 | 说明 |
 | --- | --- |
-| **双 AI 回复** | 装了 dsh-im 而只在 im-core 层"截胡" ⇒ 官方默认会话照常回复。必须用 `im/message` + `prepend` |
-| **能力缺口** | QQ 适配器无群管理/交互卡片，仅文本/markdown/流式/被动回复；靠 `caps` 降级 |
-| **宿主版本** | 本机 0.2.2-rc.3 **没有**这些包；需 0.2.3+/0.3 并装 `dsh-im-bundle` |
+| **启动顺序竞态** | 启动期静态 `if (ctx.im)` 会误判；必须双路挂载 + 派发期 `rootCtx.get('im')` 动态让流 |
+| **官方准入前置** | 未命中 `sources` 的聊天既不存储也不派发 `im/message`；必须在认领 UI 提示放行 |
+| **双 AI 回复** | 只在 im-core 层截胡拦不住 dsh-im；必须 `im/message` + `prepend` |
+| **交互事件另走** | 飞书卡片点击走 `im/button` / `interaction/button`，与 `im/message` 分离；不接管时要写明边界（否则点旧卡片仍触发官方回调） |
+| **QQ 双连互斥** | 同一 appId 双连会被网关互踢 ⇒ 认领表做碰撞检查并标红 |
+| **能力缺口** | QQ 适配器无群管理/交互卡片；靠 `caps` 降级 |
+| **宿主版本** | 本机 0.2.2-rc.3 无这些包；需 0.2.3+/0.3 + `dsh-im-bundle` |
 | **实验性** | 整套在 `packages/experimental/`，接口会动 |
-| **双通道重复** | 同一 bot 若既走官方适配器又走自研 SDK，会收到重复消息；认领表保证「一个 bot 只归一边」 |
-| **配置分叉** | 官方 appId/secret 在 im-connector 里，和我们自己的账号配置是两套，UI 要讲清 |
+| **配置分叉** | 官方 appId/secret 在 im-connector，我们账号配置是另一套，UI 要讲清 |
 
-## 5. 路线图（按审查意见调整）
+## 5. 路线图
 
 | 阶段 | 内容 | 验收 |
 | --- | --- | --- |
-| **P0 Spike** | 在装了 `dsh-im-bundle` 的 0.3 环境：`im/message` + `{prepend:true}` **实测能阻断官方默认会话重复回复**；同时验飞书文本/图片/`<at>` 提取/引用回复/`bot.sendMessage` 实参格式 | 无双回复 + 飞书文本闭环 |
-| **P1 双端抽象** | ① 抽 `ChannelSender` + `caps`；② 把 dev/命令/门控/群历史/扩展链抽成**共享入站管线**，QQ SDK 与官方适配器成为平行 transport | QQ 全量回归零差异 |
-| **P2 UI 与降级** | 账号页展示 `ctx.bots` 并标注「已被 dsh-im 托管 / 已被本插件接管」；按 `caps` 隐藏非 QQ 的群管与 QQ 专属开关 | 可交付 |
+| **P0 Spike** | 在装了 `dsh-im-bundle` 的 0.3 环境：① `im/message` + `prepend` 实测**能阻断**官方默认会话重复回复；② 飞书文本/图片/`<at>` 提取；③ 引用回复：让真人引用机器人某条回复，验证直连 `bot.sendMessage()` 与 `event.reply()` 各自的可查性 | 无双回复 + 飞书文本闭环 + 引用结论明确 |
+| **P1 双端抽象** | ① 抽 `ChannelSender` + `caps`；② 把**业务层**（按 peer 串行闸、去重、白名单、历史、debounce、命令分发、`ext-inbound`、并发闸）抽成 `runInboundPipeline`；③ **QQ 专属前置层保持原位** | QQ 全量回归零差异 |
+| **P2 UI 与降级** | 账号页展示 `ctx.bots`，标注「已被 dsh-im 托管 / 已被本插件接管」；QQ 同 appId 冲突标红；按 `caps` 隐藏非 QQ 的群管与 QQ 专属开关 | 可交付 |
 
-## 6. 已解决的未决问题（2026-12-13 外部审查结论）
+## 6. 已确认结论（两轮外部审查）
 
 | 问题 | 结论 |
 | --- | --- |
-| 能否运行期热加账号 | **能**：官方 `im-connector` + `client-ui-im-connector` 已做（Web「插件 → IM 机器人」页扫码/凭据建号、启停）。我们**不重复造**，只做认领 |
-| QQ 适配器支持按钮/流式吗 | 流式**支持**（`stream_messages` + `input_mode:'replace'`）；交互卡片/群管**仍不支持** ⇒ 维持「QQ 用自研栈」 |
-| `platform:selfId` 认领键够吗 | 运行态通常唯一，但登录前 `selfId` 可能未就绪；认领表补 `connectorBotId` 兜底，在线事件到达时补匹配 |
-| 飞书群管理要不要进 ChannelSender | **第一版不抽**。QQ 群管与飞书组织架构差异大，先 `caps.groupAdmin=false` 隐藏，等文本/图片/文件/卡片/命令/防抖跑顺再谈 |
+| 能否运行期热加账号 | **能**，官方 `im-connector` 已做；我们只认领 |
+| QQ 适配器支持按钮/流式 | 流式**支持**；交互卡片/群管**不支持** ⇒ QQ 维持自研栈 |
+| `platform:selfId` 够不够 | 运行态唯一，但登录前可能空 ⇒ 补 `connectorBotId` 兜底 |
+| 飞书群管理进 `ChannelSender` | **第一版不抽**，`caps.groupAdmin=false` 先隐藏 |
+| 能否用 `im/before-send` 做统一出站改写 | **不建议**：只覆盖 dsh-im 自己的发送，且会卷入未认领的官方出站 |
+| `dsh-attachment` 怎么接 | 不暴露给业务，包在 `sendMedia()` 平台实现内；P0 测 `file://` 与远程 URL 接受度 |
+| 认领后要不要清官方会话 | **不要自动 reset**；保留历史、支持无缝退回 |
+| 同一 appId 双连 | **绝对不行**，网关互踢 ⇒ 认领表做碰撞校验 |
 
 ## 7. 仍待确认
 
-1. `im/before-send` 能否用于统一改写出站内容（若可以，出站转换可复用它而不是自己包一层）
-2. `dsh-attachment` 与 IM 文件暂存的交互（本地路径必须先暂存还是可直接传）
-3. 认领后是否需要调用 dsh-im 的 `ctx.im.sessions.reset` 清理官方已建会话
-4. `im-connector-qq` 与我们自研 SDK 的 QQ 凭据是否可共存（同一 appId 双连会不会被平台踢）
+1. im-connector 新建机器人时的**默认准入范围**是什么（决定认领后是否还要用户手动放行）
+2. 能否/是否要注册通配 `source` 来绕开官方准入（若用户就想只用本插件白名单）
+3. `dsh-attachment` 与 IM 文件暂存的边界（本地路径是否必须先暂存）
+4. 飞书卡片交互若暂不接管，`im/button` 的旧回调是否会被官方会话继续处理
 
 ## 8. 结论
 
 - **可行**，路线不变：官方栈吃新平台，QQ 保持自研。
-- 但**必须纠正两处架构**：① 截胡走 `im/message` + `prepend`（不是 im-core 的 message）；② 入站走共享管线（不是直插 `handleInbound`）。
-- 真正的工作量在 **入站管线平台无关化** 与 **出站 Element 化**，不在"连接"本身。
+- 三处必须按本稿执行：① 双路挂载 + 派发期仲裁（防启动顺序竞态）；② 认领前确认官方准入；③ 入站只抽业务层、QQ 前置层不动。
+- 真正的工作量在 **入站管线平台无关化** 与 **出站 Element 化**，不在连接本身。
