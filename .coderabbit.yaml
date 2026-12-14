@@ -9,11 +9,13 @@ reviews:
   poem: false
   review_status: true
 
-  # ⚠️ 关键：这个仓库里 dist/ 与 client/ 是**构建产物**（600+ 文件），
-  #   不过滤的话一次审查会被产物淹掉，还会直接撞上"300 个变更文件"的上限。
+  # ⚠️ 关键：dist/ 是**构建产物**（600+ 文件），不过滤的话一次审查会被产物淹掉，
+  #   还会直接撞上"300 个变更文件"的上限。
+  #   client/ **不再排除**（2026-12-14 主人定）：`qqbot-settings.js` 是**手写**的
+  #   9900 行单文件面板（不是构建产物），排除它导致 PR #143 的无限循环 bug 被漏掉。
+  #   单文件很大，所以只在**它真的被改动**时才会进审查（path_filters 不影响未变更文件）。
   path_filters:
     - "!dist/**"
-    - "!client/**"
     - "!**/*.d.ts"
     - "!docs/images/**"
     - "!docs/screenshots/**"
@@ -43,6 +45,34 @@ reviews:
     - path: "src/session/**"
       instructions: |
         会话管理。多实例场景下永远不要对 `managersOf()[0]` 取下标的"第 0 个"当当前实例。
+
+    - path: "client/**"
+      instructions: |
+        这是**手写**的 dock/设置面板（`qqbot-settings.js` 约 9900 行，ES5 风格，无构建步骤）。
+
+        **渲染-绑定模型（最容易出无限循环的地方）**：
+        - `paintBody()` 渲染完会调 `bindBodyEvents()` 统一绑事件（DOM 每次都是新的，绑在
+          `load*()` 里第二次就按不动 —— 文件里有 2026-09-27 的注释记录过这个坑）。
+        - ⚠️ 因此**任何被 `bindBodyEvents()` 调用的 loader，都绝对不能在自己的回调里调
+          `paintBody()`** —— 那会形成 `paintBody → bindBodyEvents → load* → paintBody`
+          的无限循环（PR #143 就踩过，表现为"输入框刚敲字就被刷空"）。
+        - 需要更新界面时用**纯 DOM 同步函数**（只 `querySelector` + 改属性/`textContent`），
+          不要重绘整块。
+
+        **异步回调必须校验身份**：
+        - `load*` / `save*` / `clear*` 在 `fetch` 之后，回调里要重新 `querySelector`
+          （缓存节点会指向被重绘替换掉的旧 DOM），并校验"当前会话/账号是否还是发请求时那个"
+          （用请求序号 + `curSessionKey` 比对），否则慢请求晚到会覆盖新状态。
+
+        **多实例 / 会话标识**：
+        - 拼 `sessionKey` 必须是 `qqbot:${appId}:${scope}:${peerId}`（与
+          `src/session/session-manager.ts` 严格一致），appId 取自合并自有存储后的账号信息；
+          环境变量占位值（`__FROM_ENV__` / `process.env.*`）不能拿来拼。
+        - 切换会话/账号时，状态对象里要存 `key`，渲染前校验 `state.xxx.key === 当前key`，
+          否则会闪出上一个群的配置。
+
+        **其他**：`esc()` 只做 HTML 实体转义，插进 `<textarea>` 是安全的（RCDATA），
+        但要改内容请用 `el.value = text`（能避免首个换行被吞）。
 
   auto_review:
     enabled: true
