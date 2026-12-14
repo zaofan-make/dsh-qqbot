@@ -13,6 +13,7 @@
  * 挂载 preset（工具集、prompt sections 等），实现场景化配置。
  */
 import { randomUUID } from 'node:crypto';
+import { applyToolSlim } from '../slim/apply-tools.js';
 import { deriveSessionIdFromKey } from '../shared/utils.js';
 import { resetTurnState, markTurnDispatched } from './turn-activity.js';
 import { rootOf } from '../shared/root-ctx.js';
@@ -1043,6 +1044,23 @@ export class SessionManager {
               (agentCtx as unknown as { [k: symbol]: unknown })[CTX_TOOLS_READY] = true;
               this.logger.info('im-qqbot: 通道工具已注册到 agentCtx(send_media/recall_message/list_stickers)');
               diagSm('agentCtx 注册完成(mountChannelTools 正常返回)');
+              // ── 需求 A · POC：工具 Schema + guidance 精简（默认关；DSH_QQBOT_TOOL_SLIM=1 才开）──
+              //   在 mountChannelTools 之后挂：此时 getAll() 已含通道工具，且 restrict 已生效。
+              if (process.env.DSH_QQBOT_TOOL_SLIM === '1') {
+                try {
+                  applyToolSlim(agentCtx as never, {
+                    logger: {
+                      info: (m: string) => this.logger.info('im-qqbot: ' + m),
+                      warn: (m: string) => this.logger.warn?.('im-qqbot: ' + m),
+                    },
+                  });
+                  diagSm('tool-slim 已挂载(DSH_QQBOT_TOOL_SLIM=1)');
+                } catch (e) {
+                  const m = e instanceof Error ? e.message : String(e);
+                  this.logger.warn?.(`im-qqbot: [slim] 挂载失败(跳过): ${m}`);
+                  diagSm(`tool-slim 挂载失败: ${m}`);
+                }
+              }
             } catch (err) {
               const msg = err instanceof Error ? err.message : String(err);
               this.logger.warn?.(`im-qqbot: 装载通道工具失败(跳过): ${msg}`);
