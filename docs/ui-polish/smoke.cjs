@@ -26,7 +26,7 @@ w.fetch = function (url, opts) {
   if (url.includes('qqbot-settings/update')) { const b = JSON.parse(opts.body); updates.push(b); return resp({ value: Object.assign({}, CFG, b.patch), revision: 2 }) }
   if (url.includes('qqbot-settings/accounts')) return resp({ instances: [{ id: 'im-qqbot-2', appId: '1905554998', ns: 'im-qqbot-2', dataDir: '/storage/emulated/0/大肥鱼/dshqqbot/表情包' }] })
   if (url.includes('stickers')) return resp({ total: 494 })
-  if (url.includes('timers')) return resp({ jobs: [{ enabled: true }] })
+  if (url.includes('timers')) return resp({ jobs: [{ id: 'job-1', enabled: true, at: '08:30', prompt: 'test' }] })
   if (url.includes('ext-ui/list')) return resp({ ok: true, items: [] })
   return resp({})
 }
@@ -81,6 +81,8 @@ const ok = (cond, label) => { console.log((cond ? 'PASS ' : 'FAIL ') + label); i
     // click hint → must not toggle switch
     const before = Object.keys(updates).length
     const hintInSwitchRow = Array.from($('.qqs-frow-click .qqs-fhint'))[0]
+    // ★ 元素缺失本身就要判失败：否则误删 HintBlock 后这个断言被整个跳过，脚本仍然全绿
+    ok(!!hintInSwitchRow, 'hint element exists inside a clickable field row')
     if (hintInSwitchRow) {
       const s2 = hintInSwitchRow.closest('.qqs-frow').querySelector('.qqs-switch'); const c0 = s2.checked
       await act(async () => { hintInSwitchRow.click() })
@@ -114,7 +116,10 @@ const ok = (cond, label) => { console.log((cond ? 'PASS ' : 'FAIL ') + label); i
     ok(!!document.querySelector('h2'), 'v1: legacy h2 title present')
     ok($('input[type=checkbox].qqs-switch').length === 0, 'v1: checkboxes stay plain')
   }
-  const real = errors.filter((e) => !/act\(|not wrapped|ReactDOMTestUtils|TimersPage/.test(e))
+  // ★ 只过滤**测试工具自身**的已知警告。
+  //   不要按组件名（如 TimersPage）过滤 —— 组件名会出现在诊断堆栈里，
+  //   按名字过滤等于把这个组件的真实报错（NaN、key 缺失等）一起吞掉。
+  const real = errors.filter((e) => !/act\(|not wrapped|ReactDOMTestUtils/.test(e))
   ok(real.length === 0, 'no React console errors' + (real.length ? ':\n   ' + real.slice(0, 5).join('\n   ') : ''))
   await act(async () => { root.unmount() })
   console.error = origErr

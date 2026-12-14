@@ -33,7 +33,7 @@
    node smoke.cjs <repo>/client/qqbot-settings.js v1                                           # v1 回退
    ```
    目前覆盖 25 项（v2 20 项、v1 5 项），**只覆盖设置页，不覆盖 dock**。P1-0 会补上 dock 的冒烟（见 §2）。
-3. **真机**：每个 PR 合并前过一遍 §5 的真机清单（亮色 / 暗色 × 手机 / 桌面）。
+3. **真机**：每个 PR 合并前过一遍 §7 的真机检查清单（亮色 / 暗色 × 手机 / 桌面）。
 
 ---
 
@@ -190,7 +190,7 @@ flowchart LR
 **代码怎么改**（都在 `startQqDock` 闭包内，替换 `api` / `apiPost`）
 
 ```js
-var _inflight = new Map(), _cache = new Map(), _lastErr = {}
+var _inflight = new Map(), _cache = new Map(), _lastErr = {}, _epoch = {}
 // 只缓存只读 GET。动手前先 grep "api('" 列出全部路径，逐个判断能否缓存
 var API_TTL = {
   'accounts': 30e3,
@@ -202,6 +202,7 @@ var API_TTL = {
   //   qun/status 和二维码 / 登录轮询
   //   group/join-summary（红点，由 P1-3 定时器控制频率）
 }
+function apiEpoch(root) { return _epoch[root] || 0 }
 function apiR(path, q, opt) {
   var url = 'api/qqbot-settings/' + path + (q ? '?' + q : '')
   var ttl = opt && opt.ttl != null ? opt.ttl : (API_TTL[path] || 0)
@@ -209,6 +210,8 @@ function apiR(path, q, opt) {
   var hit = _cache.get(url)
   if (ttl && hit && Date.now() - hit.at < ttl) return Promise.resolve(hit.r)
   if (_inflight.has(url)) return _inflight.get(url)
+  var root = path.split('/')[0]
+  var myEpoch = apiEpoch(root)          // ★ 发出时的代际
   var p = fetch(url).then(function (res) {
     return res.json().catch(function () { return null }).then(function (j) {
       if (res.ok) return { ok: true, data: j, status: res.status }
@@ -217,7 +220,9 @@ function apiR(path, q, opt) {
   }).catch(function () { return { ok: false, err: 'network', status: 0 } })
     .then(function (r) {
       _inflight.delete(url)
-      if (r.ok && ttl) _cache.set(url, { at: Date.now(), r: r })
+      // ★ 代际变了说明期间发生过写操作 ⇒ 这是**写入前**的数据，不能回填缓存，
+      //   否则踢人/改配置之后刷新会读到旧成员表（最长 15 秒）。
+      if (r.ok && ttl && apiEpoch(root) === myEpoch) _cache.set(url, { at: Date.now(), r: r })
       if (!r.ok) _lastErr[path] = r; else delete _lastErr[path]
       return r
     })
@@ -225,15 +230,19 @@ function apiR(path, q, opt) {
   return p
 }
 function api(path, q, opt) { return apiR(path, q, opt).then(function (r) { return r.ok ? r.data : null }) }
-function apiInvalidate(prefix) { _cache.forEach(function (_, k) { if (k.indexOf('api/qqbot-settings/' + prefix) === 0) _cache.delete(k) }) }
+function apiInvalidate(prefix) {
+  _cache.forEach(function (_, k) { if (k.indexOf('api/qqbot-settings/' + prefix) === 0) _cache.delete(k) })
+  _epoch[prefix] = apiEpoch(prefix) + 1   // ★ 让所有**进行中**的旧 GET 作废（它们还会返回，但不再写缓存）
+}
 function apiPost(path, body) {
-  apiInvalidate(path.split('/')[0])            // 写操作：让同一前缀的缓存失效
+  apiInvalidate(path.split('/')[0])            // 写操作：清缓存 + 作废进行中的旧读
   return fetch('api/qqbot-settings/' + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}) })
     .then(function (r) { return r.json().catch(function () { return null }) }).catch(function () { return null })
 }
 ```
-- 切换账号（`state.ns` 变化）时调用 `_cache.clear()`。缓存键里本来就带 `ns=`，这一步只是保险。
+- 切换账号（`state.ns` 变化）时调用 `_cache.clear()` 并清空 `_epoch`（保留 reset 语义）。缓存键里本来就带 `ns=`，这一步只是保险。
 - 点「刷新 / 重查」类按钮时传 `{ ttl: 0 }` 强制刷新。
+- **为什么光清 `_cache` 不够**：`_inflight` 里可能正躺着一个写操作**之前**发出的 GET；它返回时仍会执行 `_cache.set`，把旧数据又写回来。所以要用代际号在**回填那一刻**判断——写操作之后回来的旧响应一律丢弃。
 
 **统一错误/空态组件**：dock 用字符串版 `stateBox(kind, opts)`，设置页用 React 版 `StateBox`，两者样式类相同。
 
@@ -337,8 +346,11 @@ var qqsTicker = (function () {
    ```
    `.dk-crow` 是 `chatRowHTML` 输出的行；如果实际的行容器类名不同，以代码为准。
 2. 上限常量 `CHAT_CAP = 500`：
-   - `loadChat`（上翻、往前拼接）：拼接后如果超过上限，从**最新那一端**丢掉多出的条数，并设 `state.chatHasNewer = true`。
-   - `loadChatNewer`（往后追加）：追加后如果超过上限，并且**用户就在底部**，从最旧那一端丢掉，设 `state.chatMore = true`。用户不在底部时不追加，只显示「有新消息」按钮（复用现有的 `.dk-jump-latest`）。
+   - **⚠️ 裁剪必须以「seq 分组」为单位整组丢，不能按行数硬切。** 一条群历史事件可能展开成**多条同 `seq`** 的记录（`client/qqbot-settings.js` 里群历史事件 → 多行的映射、`settings-host.js` 的分页都基于 seq）。如果 500 行边界正好切开一组，丢弃后 `afterSeq` 从该 seq 的**下一项**开始，这一组被裁掉的行就再也取不回来了。
+   - 正确做法：从要丢弃的那一端**整组整组地丢**，直到行数 ≤ `CHAT_CAP`；至少保留最后一组完整。实现时先用 `seq` 把 `chatItems` 归成连续组（`[{seq, rows:[…]}, …]`），按组增删，渲染时再摊平。
+   - `loadChat`（上翻、往前拼接）：拼接后如果超过上限，从**最新那一端**按组丢掉多出的部分，并设 `state.chatHasNewer = true`。
+   - `loadChatNewer`（往后追加）：追加后如果超过上限，并且**用户就在底部**，从最旧那一端按组丢掉，设 `state.chatMore = true`。用户不在底部时不追加，只显示「有新消息」按钮（复用现有的 `.dk-jump-latest`）。
+   - **⚠️ 从最旧一端裁剪后必须把 `state.chatOldest` 更新为「保留列表首条的 seq」。** 现有的 `loadChatNewer()` 不碰 `chatOldest`，而再往上翻时它被当作 `beforeSeq`——不更新的话，上翻会从旧游标继续，**把刚被裁掉的区间重新算一遍，甚至跳过保留区的首条**。
    - `chatHasNewer` 为 true 时，滚到底部会触发 `loadChatNewer`；底部提示文字改成「↓ 继续加载更新的消息」。点「跳到最新」时，如果 `chatHasNewer` 为 true，直接 `loadChat(true)` 重新拉最新一页。
 3. 事件委托：`bindChatImgs(box)` 每次渲染后给所有图片绑定事件，改成在 `#dk-chat-box` 上只绑一次 `onclick`，用 `e.target.closest('img[data-full]')` 判断（属性名以代码为准）。
 4. 可选的增量追加：`loadChatNewer` 只新增尾部时，用 `box.insertAdjacentHTML('beforeend', fresh.map(chatRowHTML).join(''))` 代替 `renderChatList()` 整块重画。**只在用户位于底部、且没有被丢弃的条目时使用**，其余情况仍走 `renderChatList`。
@@ -517,6 +529,9 @@ function vlist(box, items, rowH, renderRow) {
 ```
 - 行高：触控端 52px，鼠标端 40px，用 `matchMedia('(pointer:coarse)')` 判断。
 - 行内的禁言分钟数输入框：值存到 `state.muteSecsBy[mid]`，渲染时读回来，否则滚出视口再滚回来就丢了。现在是全局共用一个 `state.muteSecs`，借这次改成按成员分别保存，没填时回落到全局值。
+- **⚠️ `inner.innerHTML = html` 每次滚动会整块重建行，把**仍在视口内**的输入框也换掉 —— 用户正打字时滚一下（或列表轻微抖动触发一次 paint）就会丢焦点、丢光标位置。`muteSecsBy` 只能保**值**，救不了焦点。两种改法任选：**
+  - **A（推荐，简单）**：paint 前后记住 `document.activeElement` 的 `data-mid` 和 `selectionStart/End`，重画完按 `mid` 找回来并 `focus()` + `setSelectionRange()`；
+  - **B（更彻底）**：不再整块 `innerHTML`，改成按 `data-mid` **复用已经存在的行节点**，只更新位置和内容，视口内的行完全不重建。
 - 列表顶部加一个搜索框（按昵称或 id 过滤），1000 人的群没有搜索很难用。
 
 **验收**：mock 1000 名成员，`#dk-member-list` 的子孙节点里 `.dk-vrow` 不超过 40 个；滚动流畅；搜索能找到人；对第 800 名成员点禁言，请求里的 mid 正确。
@@ -593,12 +608,19 @@ function vlist(box, items, rowH, renderRow) {
 **原理**：按**面板自身的宽度**判断，不按屏幕宽度，所以用容器查询（Android WebView / Chrome 105+ 支持；不支持的环境忽略这些规则，保持单栏）：
 ```css
 #qqs-dock-panel{container-type:inline-size}
+/* ★ 默认（窄屏）隐藏左栏。这条**必须写在 container query 之前** ——
+   它和查询里的 `.dk-chat-side{display:block}` 特异性完全相同
+   （都是 `#qqs-dock-panel .dk-chat-side`），后写的赢。
+   放后面就会把宽屏的 block 覆盖掉：左栏永远出不来、也没法切聊天对象。 */
+#qqs-dock-panel .dk-chat-side{display:none}
 @container (min-width:600px){
-  #qqs-dock-panel .dk-pane[data-pane="chat"]{display:grid;grid-template-columns:220px 1fr;gap:10px}
+  /* ★ 必须加 :not([hidden])：P2-2 用 `hidden` 属性切 pane，
+     而 `display:grid` 会盖掉 [hidden] 的浏览器默认 `display:none`
+     ⇒ 切到别的页签时聊天内容还挂在那里。 */
+  #qqs-dock-panel .dk-pane[data-pane="chat"]:not([hidden]){display:grid;grid-template-columns:220px 1fr;gap:10px}
   #qqs-dock-panel .dk-chat-side{display:block}
   #qqs-dock-panel .dk-chat-head .dk-target-select{display:none}
 }
-#qqs-dock-panel .dk-chat-side{display:none}
 ```
 - 左栏 `.dk-chat-side`：搜索框 + 「群」「私聊」两组列表，每项 44px 高（首字圆标 + 名称 + 最近一条消息的时间）；当前选中项用 `--qqs-primary-bg` 底色加左侧 3px 品牌色竖条。数据复用 `state.groups` / `state.c2cs`，点击时走现有的切换目标逻辑。
 - 右栏：现有的聊天框和输入框原样放进来。
