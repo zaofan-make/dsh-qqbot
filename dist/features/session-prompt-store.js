@@ -42,7 +42,7 @@ export function sessionPromptFileOf(dataRoot, inst) {
     if (!id)
         return '';
     // 文件安全：只保留字母数字与 -_（**不含点号** —— 否则 `../` 会留成 `..`，能穿父目录）
-    const safe = id.replace(/[^A-Za-z0-9_-]/g, '_') || 'default';
+    const safe = id.replace(/[^A-Za-z0-9_-]/g, '_'); // 非空 id 替换后不可能变空（上面已挡 id 为空）
     return join(dataRoot, '.qqbot', 'session-prompts', `${safe}.json`);
 }
 const buckets = new Map();
@@ -62,15 +62,21 @@ function bucketOf(file) {
     }
     return b;
 }
-/** 读磁盘指纹（不存在 / 出错返回空串） */
-function stampOf(file) {
+function statFile(file) {
     try {
         const st = statSync(file);
-        return `${st.mtimeMs}:${st.size}`;
+        return { ok: true, exists: true, stamp: `${st.mtimeMs}:${st.size}` };
     }
-    catch {
-        return '';
+    catch (err) {
+        return err?.code === 'ENOENT'
+            ? { ok: true, exists: false, stamp: '' }
+            : { ok: false };
     }
+}
+/** 同步 stat 指纹（仅供 persist 成功后刷新缓存用；失败返回 ''） */
+function stampOf(file) {
+    const st = statFile(file);
+    return st.ok && st.exists ? st.stamp : '';
 }
 /** 校验一条 entry 的字段（防手改坏文件导致下游崩） */
 function normalizeEntry(raw) {
@@ -89,28 +95,56 @@ function normalizeEntry(raw) {
 /** 从磁盘读进桶（幂等；磁盘没变就跳过） */
 function loadFrom(file) {
     const b = bucketOf(file);
-    const cur = stampOf(file);
+    const st = statFile(file);
+    // ★ 2026-12-14 复审修（CodeRabbit Major）：stat 本身读不到（EACCES/EIO/EBUSY）⇒
+    //   **不提交任何缓存状态**，返回 false 让调用方停手（写回会把别的内容抹掉）。
+    if (!st.ok)
+        return false;
     // 磁盘没动且已加载过 ⇒ 直接用缓存
-    if (b.loaded && cur === b.stamp)
-        return;
-    b.table.clear();
-    b.stamp = cur;
-    b.loaded = true;
-    if (cur === '')
-        return; // 文件不存在（或读不到）
+    if (b.loaded && st.stamp === b.stamp)
+        return true;
+    if (!st.exists) {
+        b.table.clear();
+        b.stamp = '';
+        b.loaded = true;
+        return true;
+    }
+    // ★ 先读文本，**读失败不动缓存**（这是本函数的关键：读取失败 ≠ 文件损坏）
+    let rawText;
     try {
-        const raw = JSON.parse(readFileSync(file, 'utf8'));
-        if (raw?.version !== 1 || !raw.sessions || typeof raw.sessions !== 'object')
-            return;
-        for (const [key, v] of Object.entries(raw.sessions)) {
-            const e = normalizeEntry(v);
-            if (e)
-                b.table.set(String(key), e);
+        rawText = readFileSync(file, 'utf8');
+    }
+    catch (err) {
+        if (err?.code === 'ENOENT') {
+            // stat 说有、读的时候没了（并发删）⇒ 当空表
+            b.table.clear();
+            b.stamp = '';
+            b.loaded = true;
+            return true;
+        }
+        // 临时读失败（EACCES / EIO / Windows EBUSY）⇒ 保留原缓存，且**不提交 stamp**
+        //   （下次还会重试；若提交了 stamp，读取恢复后会被误判"磁盘没变"而永久用空表）
+        return false;
+    }
+    const next = new Map();
+    try {
+        const raw = JSON.parse(rawText);
+        if (raw?.version === 1 && raw.sessions && typeof raw.sessions === 'object') {
+            for (const [key, v] of Object.entries(raw.sessions)) {
+                const e = normalizeEntry(v);
+                if (e)
+                    next.set(String(key), e);
+            }
         }
     }
     catch {
-        /* 文件损坏 ⇒ 当空表（下次写会覆盖） */
+        /* 文件内容损坏（JSON 语法错）⇒ 按空表处理（保持既有语义：
+           下次写会用新内容覆盖掉坏文件）。注意这与"读取失败"是两回事。 */
     }
+    b.table = next;
+    b.stamp = st.stamp;
+    b.loaded = true;
+    return true;
 }
 /**
  * 原子写：把**给定的表**序列化落盘。
@@ -178,7 +212,8 @@ export function setSessionPrompt(dataRoot, inst, sessionKey, entry) {
     const file = sessionPromptFileOf(dataRoot, inst);
     if (!file)
         return false; // fail-closed：appId 与 ns 都空
-    loadFrom(file);
+    if (!loadFrom(file))
+        return false; // ★ 读失败（EACCES/EIO）⇒ 禁止写回，否则会把别的内容抹掉
     const b = bucketOf(file);
     // ★ 2026-12-14 复审修（Gemini + CodeRabbit）：在**副本**上改，落盘成功才提交到内存。
     //   直接改 b.table 再 persist 的话，写盘失败会留下"内存已改、磁盘没变"的分叉 ——
@@ -224,7 +259,8 @@ export function clearSessionPrompt(dataRoot, inst, sessionKey) {
     const file = sessionPromptFileOf(dataRoot, inst);
     if (!file)
         return false; // fail-closed：appId 与 ns 都空
-    loadFrom(file);
+    if (!loadFrom(file))
+        return false; // ★ 读失败（EACCES/EIO）⇒ 禁止写回，否则会把别的内容抹掉
     const b = bucketOf(file);
     // 同 setSessionPrompt：副本上改，成功才提交
     const next = new Map(b.table);
@@ -263,7 +299,7 @@ export function __resetSessionPromptBucketsForTest() {
 }
 /** 测试用：判断某个文件是否已被加载（诊断） */
 export function __isLoadedForTest(dataRoot, inst) {
-    const b = buckets.get(sessionPromptFileOf(dataRoot, inst));
-    return Boolean(b?.loaded);
+    const file = sessionPromptFileOf(dataRoot, inst);
+    return Boolean(file && buckets.get(bucketKey(file))?.loaded); // ⚠️ 必须走 bucketKey 归一化
 }
 //# sourceMappingURL=session-prompt-store.js.map

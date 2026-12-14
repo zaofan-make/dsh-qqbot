@@ -842,16 +842,22 @@ export function apply(ctx) {
         const root = effectiveRootOf(b);
         if (!root) continue;
         const cfg = b.cfg || {};
-        // ★ 2026-12-14 复审修（Gemini + CodeRabbit）：appId 必须**先读自有存储**。
-        //   用户在设置页改账号时只写自有存储（`~/.dsh/qqbot-settings/<profile>/<ns>.json`），
-        //   不写 cordis.patch.yml；插件运行时（src/index.ts）会把自有存储回填进 this.config.appId。
-        //   这里若只读 patch，会出现「patch 是 111、自有存储是 222」⇒ 面板写 111.json、
-        //   插件读 222.json ⇒ POST 返回 200 但会话守则永远不生效。
-        //   优先级与运行时一致：自有存储 > patch。
+        // ★ 2026-12-14 复审修（Gemini + CodeRabbit 第二条）：
+        //   appId 必须**按运行时的同一套规则**解析，否则面板写的文件名和插件读的不一致。
+        //   运行时的规则见 src/index.ts:228 + src/shared/utils.ts:203-208 的 resolveEnv：
+        //     ① 自有存储 > patch（用户在设置页改账号只写自有存储）
+        //     ② patch 里的 YAML 标量可能带引号（`appId: "1905515836"`）⇒ 必须 yamlScalar 去引号，
+        //        否则 store 会把引号替换成下划线 ⇒ 写成 `_1905515836_.json`
+        //     ③ 值为空 / `__FROM_ENV__` / `process.env.*` ⇒ 回退读 QQBOT_APPID 环境变量
         const id = yamlScalar(cfg.settingsNs) || yamlScalar(b.id) || '';
         let own = {};
         try { own = id ? (readOwnSettings(id) || {}) : {}; } catch { /* ignore */ }
-        const appId = String((own && own.appId) || cfg.appId || '').trim();
+        const rawOwnAppId = String((own && own.appId) || '').trim();
+        const rawPatchAppId = String(yamlScalar(cfg.appId) || '').trim();
+        const rawAppId = rawOwnAppId || rawPatchAppId;
+        const appId = (!rawAppId || rawAppId === '__FROM_ENV__' || rawAppId.startsWith('process.env'))
+          ? String(process.env.QQBOT_APPID || '').trim()
+          : rawAppId;
         return { dataRoot: root, inst: { appId, ns: id } };
       }
     } catch { /* ignore */ }

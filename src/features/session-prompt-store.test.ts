@@ -9,10 +9,42 @@
  *   ② **composeRules 的 append / override 语义** ——
  *      只合并 groupPrompt，不动 FIXED_CHANNEL_CONTEXT / refCtx（调用方负责）。
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+
+// ── 定点模拟 fs 失败（复审 Minor：别用 Z: 盘假定不可写）──────────────────
+//   原来用 `Z:\__no_such_drive_zzz__` 构造写失败，有两个问题：
+//     ① 用户可能真的映射了可写的 Z: ⇒ 写成功、断言必红，还会在临时根外留目录；
+//     ② 更严重：基线写在 `root`、失败发生在 `badRoot` —— **两个完全不同的桶**，
+//        哪怕退回"原地改 b.table"的有 bug 版本，断言也照样绿（假绿）。
+//   改成：只桩掉 renameSync / readFileSync，让失败发生在**同一个 root 桶**上。
+const fsCtrl = vi.hoisted(() => ({ failRename: false, failRead: false }));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    renameSync: (...args: Parameters<typeof actual.renameSync>) => {
+      if (fsCtrl.failRename) {
+        const err = new Error('EACCES: permission denied, rename') as NodeJS.ErrnoException;
+        err.code = 'EACCES';
+        throw err;
+      }
+      return actual.renameSync(...args);
+    },
+    readFileSync: ((...args: unknown[]) => {
+      if (fsCtrl.failRead) {
+        const err = new Error('EIO: i/o error, read') as NodeJS.ErrnoException;
+        err.code = 'EIO';
+        throw err;
+      }
+      return (actual.readFileSync as (...a: unknown[]) => unknown)(...args);
+    }) as typeof actual.readFileSync,
+  };
+});
+
 import {
   SESSION_PROMPT_MAX_CHARS,
   __resetSessionPromptBucketsForTest,
@@ -228,34 +260,83 @@ describe('边界', () => {
 });
 
 describe('⭐⭐ 写盘失败不污染内存（复审 Major #2）', () => {
-  it('父目录不可写 ⇒ 落盘失败，内存保持原状', () => {
-    // 先正常写一次，建立基线
-    setSessionPrompt(root, INST_A, KEY_A1, { mode: 'append', text: '原始', enabled: true });
-    expect(getSessionPrompt(root, INST_A, KEY_A1)?.text).toBe('原始');
-
-    // 用一个**不存在且无法创建**的根（Windows 上非法盘符 / 超长路径）⇒ mkdirSync 必失败
-    const badRoot = process.platform === 'win32' ? 'Z:\\__no_such_drive_zzz__' : '/proc/__no_such_dir_zzz__';
-    if (existsSync(badRoot)) return;   // 环境意外存在就跳过（不该发生）
-
-    const ok = setSessionPrompt(badRoot, INST_A, KEY_A1, { mode: 'override', text: '新值', enabled: true });
-    expect(ok).toBe(false);            // 明确报失败，不再"假成功"
-
-    // ★ 关键：**好根上的内存不能被污染**（这是复审 Major #2 的核心）
-    expect(getSessionPrompt(root, INST_A, KEY_A1)?.text).toBe('原始');
-    expect(getSessionPrompt(root, INST_A, KEY_A1)?.mode).toBe('append');
-    // 也不能把失败项带到别的地方
-    expect(getSessionPrompt(badRoot, INST_A, KEY_A1)).toBeUndefined();
+  beforeEach(() => {
+    fsCtrl.failRename = false;
+    fsCtrl.failRead = false;
+  });
+  afterEach(() => {
+    fsCtrl.failRename = false;
+    fsCtrl.failRead = false;
   });
 
-  it('落盘失败后重试能成功（缓存没被"假提交"）', () => {
-    setSessionPrompt(root, INST_A, KEY_A1, { mode: 'append', text: '原始', enabled: true });
-    const badRoot = process.platform === 'win32' ? 'Z:\\__no_such_drive_zzz__' : '/proc/__no_such_dir_zzz__';
-    if (existsSync(badRoot)) return;
+  it('同一个桶 rename 失败 ⇒ 内存保持原状、不留 .tmp', () => {
+    // 基线写在 **同一个 root 桶**
+    expect(setSessionPrompt(root, INST_A, KEY_A1, { mode: 'append', text: '原始', enabled: true })).toBe(true);
+    expect(getSessionPrompt(root, INST_A, KEY_A1)?.text).toBe('原始');
 
-    expect(setSessionPrompt(badRoot, INST_A, KEY_A1, { mode: 'append', text: 'x', enabled: true })).toBe(false);
-    // 换回好根重试 —— 如果散落在内存里的"失败项"被顺带提交，这里会看到脏数据
+    fsCtrl.failRename = true;
+    const ok = setSessionPrompt(root, INST_A, KEY_A1, { mode: 'override', text: '新值', enabled: true });
+    expect(ok).toBe(false);                                     // 明确报失败
+    // ★ 同一个桶里内存不能被污染（这才能证明"副本改→提交"真的生效）
+    expect(getSessionPrompt(root, INST_A, KEY_A1)?.text).toBe('原始');
+    expect(getSessionPrompt(root, INST_A, KEY_A1)?.mode).toBe('append');
+
+    // 失败路径不能留 .tmp
+    const dir = join(root, '.qqbot', 'session-prompts');
+    expect(readdirSync(dir).filter((n) => n.endsWith('.tmp'))).toEqual([]);
+  });
+
+  it('clear 也失败时内存不删（不会出现"内存没了但磁盘还在"）', () => {
+    setSessionPrompt(root, INST_A, KEY_A1, { mode: 'append', text: '原始', enabled: true });
+    fsCtrl.failRename = true;
+    expect(clearSessionPrompt(root, INST_A, KEY_A1)).toBe(false);
+    fsCtrl.failRename = false;
+    expect(getSessionPrompt(root, INST_A, KEY_A1)?.text).toBe('原始');
+  });
+
+  it('失败后重试能成功（缓存没被"假提交"）', () => {
+    setSessionPrompt(root, INST_A, KEY_A1, { mode: 'append', text: '原始', enabled: true });
+    fsCtrl.failRename = true;
+    expect(setSessionPrompt(root, INST_A, KEY_A1, { mode: 'append', text: 'x', enabled: true })).toBe(false);
+    fsCtrl.failRename = false;
     expect(setSessionPrompt(root, INST_A, KEY_A1, { mode: 'append', text: '新值', enabled: true })).toBe(true);
     expect(getSessionPrompt(root, INST_A, KEY_A1)?.text).toBe('新值');
+  });
+});
+
+describe('⭐⭐ 读取失败 ≠ 文件损坏（复审 CodeRabbit Major）', () => {
+  beforeEach(() => { fsCtrl.failRead = false; fsCtrl.failRename = false; });
+  afterEach(() => { fsCtrl.failRead = false; fsCtrl.failRename = false; });
+
+  it('读失败时不清空缓存、不允许写回（否则会把别的内容抹掉）', () => {
+    // 先写好两个会话
+    setSessionPrompt(root, INST_A, KEY_A1, { mode: 'append', text: 'A 的守则', enabled: true });
+    setSessionPrompt(root, INST_A, KEY_A2, { mode: 'override', text: 'B 的守则', enabled: true });
+    // 人为让缓存失效（外部改动过 ⇒ stamp 不同），这样才能触发真正的重读
+    __resetSessionPromptBucketsForTest();
+
+    fsCtrl.failRead = true;
+    // ① 读接口：拿不到就返回空（缓存是空的），但**不能**把 stamp 提交成"已加载"
+    expect(getSessionPrompt(root, INST_A, KEY_A1)).toBeUndefined();
+    // ② 写接口：必须拒绝（否则会用空表覆盖掉磁盘上的两条）
+    expect(setSessionPrompt(root, INST_A, KEY_A1, { mode: 'append', text: '脏写', enabled: true })).toBe(false);
+    expect(clearSessionPrompt(root, INST_A, KEY_A2)).toBe(false);
+
+    fsCtrl.failRead = false;
+    // ③ 读取恢复后原数据必须完好（证明"读失败没提交空缓存"）
+    expect(getSessionPrompt(root, INST_A, KEY_A1)?.text).toBe('A 的守则');
+    expect(getSessionPrompt(root, INST_A, KEY_A2)?.text).toBe('B 的守则');
+  });
+
+  it('JSON 语法错（真损坏）⇒ 当空表，下次写能覆盖坏文件', () => {
+    const file = sessionPromptFileOf(root, INST_A);
+    mkdirSync(join(root, '.qqbot', 'session-prompts'), { recursive: true });
+    writeFileSync(file, '{ 这不是合法 JSON', 'utf8');
+    __resetSessionPromptBucketsForTest();
+
+    expect(getSessionPrompt(root, INST_A, KEY_A1)).toBeUndefined();   // 损坏 ⇒ 空表
+    expect(setSessionPrompt(root, INST_A, KEY_A1, { mode: 'append', text: 'ok', enabled: true })).toBe(true);
+    expect(getSessionPrompt(root, INST_A, KEY_A1)?.text).toBe('ok');
   });
 });
 
