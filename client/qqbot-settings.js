@@ -4240,18 +4240,32 @@ function ensureV2Css() {
      *   异步完成后会调 `paintBody()` 重绘 —— 草稿只活在 DOM 里的话会被冲掉、退回已保存文本。
      *   存进 state 后，渲染分支优先用它。
      */
-    function rememberSpDraft() {
+    /**
+     * 记下正在编辑的草稿（按 ns + key 隔离，**分别标脏**）。
+     *
+     * ★ 2026-12-14 复审修（兔子 Minor）：必须区分「改过模式」和「改过正文」——
+     *   首次 GET 还没回来时用户先点了「追加到全局」，若把尚未加载的空正文也当草稿，
+     *   就会拦住服务器正文 X 的回填，一点保存就拿空串把 X 覆盖了。
+     */
+    function rememberSpDraft(part) {
       if (!panel) return
       var key = curSessionKeyForSp()
       if (!key) return
-      var modeEl = panel.querySelector('input[name="dk-sp-mode"]:checked')
-      var textEl = panel.querySelector('#dk-sp-text')
-      state.spDraft = {
-        key: key,
-        ns: curNsForSp(),
-        mode: modeEl ? modeEl.value : 'append',
-        text: textEl ? String(textEl.value || '') : '',
+      var ns = curNsForSp()
+      var prev = currentSpDraft(key, ns)
+      var next = prev
+        ? { key: key, ns: ns, modeDirty: !!prev.modeDirty, mode: prev.mode, textDirty: !!prev.textDirty, text: prev.text }
+        : { key: key, ns: ns, modeDirty: false, mode: 'append', textDirty: false, text: '' }
+      if (part === 'mode') {
+        var modeEl = panel.querySelector('input[name="dk-sp-mode"]:checked')
+        next.modeDirty = true
+        next.mode = modeEl ? modeEl.value : 'follow'
+      } else if (part === 'text') {
+        var textEl = panel.querySelector('#dk-sp-text')
+        next.textDirty = true
+        next.text = textEl ? String(textEl.value || '') : ''
       }
+      state.spDraft = next
     }
 
     /** 取「命中当前 key + ns」的草稿（没有就 null）—— 兔子 Minor：多处判据统一走它 */
@@ -4267,7 +4281,12 @@ function ensureV2Css() {
       hint.textContent = msg
     }
     /** sp 请求序号：防止慢请求晚到覆盖新会话的状态（Gemini Major #2） */
-    var spReqSeq = 0
+    /** 读序号：只用于丢弃过期的 GET（原来与写共用 ⇒ 后台重绘的 GET 会作废飞行中的 DELETE） */
+     var spLoadSeq = 0
+    /** 写序号：保存 / 删除共用 */
+     var spWriteSeq = 0
+    /** 渲染时暂存的正文（重绘后由 bindBodyEvents 用 .value 回填，避免首个换行被 textarea 吞掉） */
+     var spRenderText = ''
     /**
      * 纯 DOM 同步（**不碰 paintBody**）。
      *
@@ -4336,7 +4355,10 @@ function ensureV2Css() {
     function loadSessionPrompt() {
       var key = curSessionKeyForSp()
       var reqNs = curNsForSp()
-      var seq = ++spReqSeq
+      // ★ 兔子 Minor：**读写序号分开** —— 原来共用 spReqSeq，后台重绘触发的 GET
+      //   会把飞行中的 DELETE 响应作废，导致草稿不被清理、提示不更新。
+      var lSeq = ++spLoadSeq
+      var wSnap = spWriteSeq
       // ★ 记下发起时的编辑版本 —— 回包时若用户已经改过，就别覆盖他的草稿
       var snapText = spTextVer
       var snapMode = spModeVer
@@ -4346,22 +4368,35 @@ function ensureV2Css() {
         return
       }
       var q = 'ns=' + encodeURIComponent(reqNs) + '&sessionKey=' + encodeURIComponent(key)
-      api('session-prompt', q).then(function (d) {
-        // ★ 三重校验：序号最新 + 会话没变 + 账号没变（防慢请求晚到覆盖）
-        if (seq !== spReqSeq || curSessionKeyForSp() !== key || curNsForSp() !== reqNs) return
-        if (!d || d.error) {
+      // ★ 兔子 Minor：GET 要**等同一会话的写操作结算**再发 —— 否则可能读到写之前的旧值。
+      var chainKey = reqNs + '|' + key
+      var pending = spWriteChains[chainKey] || Promise.resolve()
+      pending.catch(function () {}).then(function () {
+        // 等待期间：有新的 GET / 有新的写 / 会话换了 / 账号换了 ⇒ 这次别发了
+        if (lSeq !== spLoadSeq || wSnap !== spWriteSeq || curSessionKeyForSp() !== key || curNsForSp() !== reqNs) return null
+        return api('session-prompt', q)
+      }).then(function (d) {
+        if (!d) return
+        // ★ 四重校验：读序号最新 + 写序号未变 + 会话没变 + 账号没变
+        if (lSeq !== spLoadSeq || wSnap !== spWriteSeq || curSessionKeyForSp() !== key || curNsForSp() !== reqNs) return
+        if (d.error) {
           state.sessionPrompt = null
-          setSpHint('✗ 读取失败: ' + ((d && d.error) || '未知错误'), true)
+          setSpHint('✗ 读取失败: ' + (d.error || '未知错误'), true)
+          // ★ 兔子边界：二次进入页签且读失败时，按钮要保持灰（入口守卫挡住，但视觉别骗人）
+          var sbErr = panel ? panel.querySelector('#dk-sp-save') : null
+          if (sbErr) sbErr.disabled = true
           return
         }
         state.sessionPrompt = { key: key, ns: reqNs, loaded: true, entry: d.entry || null, maxChars: d.maxChars || 2000 }
-        // ★ 只回填没被编辑过的控件（否则会把用户正在敲的字刷掉）
-        // ★ 2026-12-14 复审修（兔子 Minor）：当前 key+ns 有未落盘草稿时一律不回填 ——
-        //   否则 loadLocalModel() 重绘完再触发 GET，会把草稿刷回已保存的旧值。
-        var hasDraft = !!currentSpDraft(key, reqNs)
-        syncSpDom('', false, {
-          syncText: !hasDraft && spTextVer === snapText,
-          syncMode: !hasDraft && spModeVer === snapMode,
+        // ★ 分别按"正文脏 / 模式脏"判是否回填（兔子 Minor）：
+        //   只改过模式 ⇒ 仍应加载未编辑的正文；只改过正文 ⇒ 仍应加载服务端的模式。
+        var draft = currentSpDraft(key, reqNs)
+        var hintEl = panel ? panel.querySelector('#dk-sp-hint') : null
+        // ★ 兔子二阶细节：排在写后面的 GET 成功后，别把「✓ 已恢复跟随全局」「✓ 已保存」擦空
+        var keepOk = !!(hintEl && hintEl.textContent && hintEl.textContent.indexOf('✓') === 0)
+        syncSpDom(keepOk ? undefined : '', false, {
+          syncText: !(draft && draft.textDirty) && spTextVer === snapText,
+          syncMode: !(draft && draft.modeDirty) && spModeVer === snapMode,
         })
       }).catch(function () { /* ignore */ })
     }
@@ -4376,7 +4411,9 @@ function ensureV2Css() {
       var mode = modeEl ? modeEl.value : 'follow'
       var text = textEl ? String(textEl.value || '') : ''
       if (mode === 'follow') { clearSessionPromptEntry(); return }
-      var seq = ++spReqSeq
+      // ★ 写序号：写作废更早的 GET（但不作废别的写）
+      var wSeq = ++spWriteSeq
+      spLoadSeq += 1
       var snapText = spTextVer
       var snapMode = spModeVer
       setSpHint('保存中…', false)
@@ -4384,7 +4421,7 @@ function ensureV2Css() {
       enqueueSpWrite(reqNs + '|' + key, function () {
         return apiPost('session-prompt', { ns: reqNs, sessionKey: key, mode: mode, text: text, enabled: true })
           .then(function (d) {
-            if (seq !== spReqSeq || curSessionKeyForSp() !== key || curNsForSp() !== reqNs) return
+            if (wSeq !== spWriteSeq || curSessionKeyForSp() !== key || curNsForSp() !== reqNs) return
             if (d && d.ok) {
               state.sessionPrompt = { key: key, ns: reqNs, loaded: true, entry: d.entry || { mode: mode, text: text, enabled: true }, maxChars: (state.sessionPrompt && state.sessionPrompt.maxChars) || 2000 }
               // ★ 回显后端真实落盘内容：只当"用户没再改过框"且"后端确实改了正文"时才回写
@@ -4401,7 +4438,7 @@ function ensureV2Css() {
               setSpHint('✗ 保存失败' + (d && d.error ? ': ' + d.error : ''), true)
             }
           }).catch(function () {
-            if (seq !== spReqSeq || curSessionKeyForSp() !== key || curNsForSp() !== reqNs) return
+            if (wSeq !== spWriteSeq || curSessionKeyForSp() !== key || curNsForSp() !== reqNs) return
             setSpHint('✗ 网络异常', true)
           })
       })
@@ -4410,7 +4447,8 @@ function ensureV2Css() {
       var key = curSessionKeyForSp()
       var reqNs = curNsForSp()
       if (!key) { setSpHint('✗ 当前会话不是 QQ 会话', true); return }
-      var seq = ++spReqSeq
+      var wSeq = ++spWriteSeq
+      spLoadSeq += 1
       var snapText = spTextVer
       var snapMode = spModeVer
       setSpHint('删除中…', false)
@@ -4419,7 +4457,7 @@ function ensureV2Css() {
         return fetch('api/qqbot-settings/session-prompt?ns=' + encodeURIComponent(reqNs) + '&sessionKey=' + encodeURIComponent(key), { method: 'DELETE' })
           .then(function (r) { return r.json().catch(function () { return null }) })
           .then(function (d) {
-            if (seq !== spReqSeq || curSessionKeyForSp() !== key || curNsForSp() !== reqNs) return
+            if (wSeq !== spWriteSeq || curSessionKeyForSp() !== key || curNsForSp() !== reqNs) return
             if (d && d.ok) {
               state.sessionPrompt = { key: key, ns: reqNs, loaded: true, entry: null, maxChars: (state.sessionPrompt && state.sessionPrompt.maxChars) || 2000 }
               // ★ 兔子 Minor：请求期间继续编辑过就别清草稿、也别回填
@@ -4430,7 +4468,7 @@ function ensureV2Css() {
               setSpHint('✗ 恢复失败' + (d && d.error ? ': ' + d.error : ''), true)
             }
           }).catch(function () {
-            if (seq !== spReqSeq || curSessionKeyForSp() !== key || curNsForSp() !== reqNs) return
+            if (wSeq !== spWriteSeq || curSessionKeyForSp() !== key || curNsForSp() !== reqNs) return
             setSpHint('✗ 网络异常', true)
           })
       })
@@ -6378,10 +6416,15 @@ function ensureV2Css() {
             // ★ 优先用正在编辑的草稿（否则别的异步重绘会把用户的输入冲掉）
             var spDraft = state.spDraft
             if (spDraft && spKeyNow && spDraft.key === spKeyNow && spDraft.ns === spNsNow) {
-              spMode = (spDraft.mode === 'override') ? 'override' : 'append'
-              spText = String(spDraft.text || '')
-              spFollow = (spDraft.mode === 'follow')
+              // ★ 兔子 Minor：分别按脏标记覆盖 —— 只改过模式时仍要显示服务端的正文
+              if (spDraft.modeDirty) {
+                spMode = (spDraft.mode === 'override') ? 'override' : 'append'
+                spFollow = (spDraft.mode === 'follow')
+              }
+              if (spDraft.textDirty) spText = String(spDraft.text || '')
             }
+            // ★ 兔子 Minor：正文不放标签体（HTML 会吃掉 textarea 起始标签后的首个换行）
+            spRenderText = spText
             // 三选一：跟随全局 / 追加 / 覆盖
             body += '<div class="dk-row" style="gap:12px;flex-wrap:wrap;align-items:center;margin:4px 0">'
               + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:13px"><input type="radio" name="dk-sp-mode" value="follow"' + (spFollow ? ' checked' : '') + '>跟随全局</label>'
@@ -6395,7 +6438,7 @@ function ensureV2Css() {
             body += '<textarea class="qqs-txt" id="dk-sp-text" style="width:100%;box-sizing:border-box;min-height:110px;font-size:13px;line-height:1.6"'
               + ' maxlength="' + spMax + '"'
               + ' placeholder="例：本群是技术交流群，回答简洁，不要卖萌。不要主动发表情包。"'
-              + (spFollow ? ' disabled' : '') + '>' + esc(spText) + '</textarea>'
+              + (spFollow ? ' disabled' : '') + '></textarea>'
             body += '<div class="dk-row" style="gap:8px;align-items:center;margin:4px 0">'
               + '<span class="dk-msg" id="dk-sp-count" style="color:#888;font-size:12px">' + spText.length + ' / ' + spMax + ' 字</span>'
               + '<button class="dk-btn ok" id="dk-sp-save" style="margin-left:auto"' + (isSpReadyFor(spKeyNow, curNsForSp()) ? '' : ' disabled title="正在读取本会话配置…"') + '>💾 保存(本会话)</button>'
@@ -7105,14 +7148,16 @@ function ensureV2Css() {
             var cnt = panel.querySelector('#dk-sp-count')
             if (cnt) cnt.style.opacity = (mode === 'follow') ? '0.4' : '1'
           }
-          Array.prototype.forEach.call(radios, function (r) { r.onchange = function () { spModeVer += 1; sync(); rememberSpDraft() } })
+          Array.prototype.forEach.call(radios, function (r) { r.onchange = function () { spModeVer += 1; sync(); rememberSpDraft('mode') } })
           sync()
         })()
         // 字数统计（保存时后端还会再截一次，这里只是让用户有感觉）
         var spText = panel.querySelector('#dk-sp-text')
+        // ★ 兔子 Minor：用 .value 回填正文，避免首个换行被 <textarea> 标签体吃掉
+        if (spText) spText.value = spRenderText
         if (spText) spText.oninput = function () {
           spTextVer += 1   // ★ 记编辑版本（回包时据此决定要不要回填）
-          rememberSpDraft()
+          rememberSpDraft('text')
           var cnt = panel.querySelector('#dk-sp-count')
           var max = (state.sessionPrompt && state.sessionPrompt.maxChars) || 2000
           if (cnt) cnt.textContent = String(spText.value || '').length + ' / ' + max + ' 字'
