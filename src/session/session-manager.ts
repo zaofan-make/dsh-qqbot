@@ -2686,7 +2686,17 @@ export class SessionManager {
         //   `recMemo` 提前到这里算：它和下面的小传注入用的是同一个 findByAgent 结果，
         //      多算一次会多一次线性查找（pre-step 是热路径）。
         const recMemo = agent ? this.findByAgent(agent as never) : undefined;
-        const sessionKeyForPrompt = String(recMemo?.sessionKey ?? '');
+        // ★ 2026-12-14 复审修（CodeRabbit）：宿主恢复的会话要兜底反查 sessionKey。
+        //   重启 / 空闲回收后由 `resumeHostAgent` 恢复的 QQ 会话**不在 this.sessions 里**，
+        //   `findByAgent` 返回 undefined ⇒ 已保存的 override/append 会静默失效、回落全局。
+        //   而后面 `isQqBoundSession` 仍能靠 `sessionKeyOfSession` 认出它（同一套反查），
+        //   所以这里也用同一个兜底；查不到归属仍返回空串（不影响"不读取会话配置"的语义）。
+        const sidForPrompt = String(
+          (agent as { session?: { id?: unknown } } | undefined)?.session?.id ?? '',
+        );
+        const sessionKeyForPrompt = String(
+          recMemo?.sessionKey || (sidForPrompt ? this.sessionKeyOfSession(sidForPrompt) : '') || '',
+        );
         const sessionPromptEntry = sessionKeyForPrompt
           ? getSessionPrompt(
               this.resolveDataRootSmart(),
@@ -2849,7 +2859,15 @@ export class SessionManager {
         };
         // 去重(靠 KV cache): 本批 messages 里**最后一条**同 ns 的群守则与本次完全一致 → 不重复
         //   ⚠️ 必须倒序 + 严格相等（见上面 2026-12-14 的说明）
-        const inBatch = (() => {
+        //   ⚠️ 2026-12-14 复审修（Gemini + CodeRabbit）：改成**三态**，防止穿透。
+        //      原逻辑 `const inBatch = bool` 有 bug：若 surface 最后一条是 A，而本批已经来了更新的 B，
+        //      此时判断目标是 A ⇒ inBatch 找到 B、比对不等 ⇒ false ⇒ 继续扫 surface ⇒
+        //      命中更早的 A ⇒ 误置 skipGroupRules ⇒ 模型最后看到的是 B，但代码认为 A 已在上下文。
+        //      三态语义：
+        //        'match'    = 本批最后一条群守则 === 本次 ⇒ 已在，跳过
+        //        'mismatch' = 本批最后一条群守则 ≠ 本次 ⇒ 本批已有更新的，surface 更旧，**不再扫**
+        //        'none'     = 本批根本没有群守则 ⇒ 才去扫 surface 历史
+        const batchMatch: 'match' | 'mismatch' | 'none' = (() => {
           for (let i = dec.messages.length - 1; i >= 0; i -= 1) {
             const mm = dec.messages[i] as {
               source?: { kind?: string; ns?: string };
@@ -2857,15 +2875,15 @@ export class SessionManager {
             };
             if (mm?.source?.kind !== 'qqbot:group-rules') continue;
             if (mm.source.ns !== ns) continue;
-            return String(mm.content?.[0]?.text ?? '') === text;
+            return String(mm.content?.[0]?.text ?? '') === text ? 'match' : 'mismatch';
           }
-          return false;
+          return 'none';
         })();
         // ⚠️ dsh 0.1.6 起 `eventAt / snapshotEvents / ownEvents` 被标记 @deprecated（官方措辞：
         //    "既有逻辑可暂不迁移，但不允许新增调用"）。此处是 2026-09 就存在的**既有只读遍历**，
         //    故按官方说明保留；后续若要迁移，方向是 surface 投影 / 异步事件流。
         //    判空写法保证在旧宿主(无 eventAt)上也安全降级。
-        if (!inBatch && agent?.session?.surface?.nodes && agent.session.eventAt) {
+        if (batchMatch === 'none' && agent?.session?.surface?.nodes && agent.session.eventAt) {
           // 会话 surface 历史里**最后一条**同 ns 的群守则与本次完全一致 → 靠 KV cache, 不重复注入
           //   ⚠️ 倒序 + 只比最后一条：正序会在 A→B→A 回退时命中旧 A
           const seqs = agent.session.surface.nodes;
@@ -2888,7 +2906,7 @@ export class SessionManager {
             break;
           }
         }
-        if (inBatch) skipGroupRules = true;   // 同上：只跳过群守则那条
+        if (batchMatch === 'match') skipGroupRules = true;   // 同上：只跳过群守则那条
         // ⚠️ 2026-09-27 撤除：「无上下文模式」不能在这个钩子里实现 —— 这里 payload/decision 的 messages 是
         //   "本步从收件箱取出的新消息"（见 dsh-agent runtime-types: "messages removed from the inbox for this step"），
         //   不是"发给模型的完整上下文"。在此裁剪只会把用户刚发的话删掉（实测：模型只收到 system-reminder 后空转 abort）。

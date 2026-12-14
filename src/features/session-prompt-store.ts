@@ -23,7 +23,7 @@
  *      · 天然隔离，不需要「读-改-写整文件」
  *      · 拿不到 appId 时退化成 `<ns>.json`（settingsNs 也是实例级唯一）
  */
-import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 
@@ -49,6 +49,15 @@ interface SessionPromptFile {
 /** 守则正文上限（防止用户粘贴整篇文档） */
 export const SESSION_PROMPT_MAX_CHARS = 2000;
 
+/**
+ * 写入时的入参：**不含 `updatedAt`**（由 store 内部填 `Date.now()`）。
+ *
+ * ⚠️ 2026-12-14 复审修（Gemini）：原来签名是 `SessionPromptEntry | undefined`，
+ *   而 `updatedAt` 是必填字段 ⇒ 测试里 15 处调用全都没传，靠 `tsconfig` 排除
+ *   `*.test.ts` 才没报错。将来任何 `.ts` 生产代码或外部包调用都会直接 TS 报错。
+ */
+export type SessionPromptEntryInput = Omit<SessionPromptEntry, 'updatedAt'>;
+
 /** 实例标识：优先 appId，退而求其次用 settingsNs（都是实例级唯一） */
 export interface InstanceId {
   appId?: string;
@@ -62,7 +71,11 @@ export interface InstanceId {
  *   这样两个实例共用同一个 dataRoot 时也不会互相读写。
  */
 export function sessionPromptFileOf(dataRoot: string, inst: InstanceId): string {
-  const id = String(inst.appId || '').trim() || String(inst.ns || '').trim() || 'default';
+  const id = String(inst.appId || '').trim() || String(inst.ns || '').trim();
+  // ★ 2026-12-14 复审修（Gemini）：**appId 与 ns 都为空 ⇒ 返回空串（fail-closed）**。
+  //   原来退化成 `default.json` —— 两个都没配实例标识的机器人会共用一个文件而互相串。
+  //   调用方见空串就拒绝读写（而不是"写进一个大家都能读的地方"）。
+  if (!id) return '';
   // 文件安全：只保留字母数字与 -_（**不含点号** —— 否则 `../` 会留成 `..`，能穿父目录）
   const safe = id.replace(/[^A-Za-z0-9_-]/g, '_') || 'default';
   return join(dataRoot, '.qqbot', 'session-prompts', `${safe}.json`);
@@ -72,32 +85,49 @@ export function sessionPromptFileOf(dataRoot: string, inst: InstanceId): string 
 //
 // §26.0 铁律：模块级可变状态必须按实例分桶。
 // 这里的桶键是**文件路径**——它已经含 appId/ns，等价于实例级标识。
+//
+// ⚠️ 2026-12-14 复审修（Gemini）：桶键要按平台归一化。
+//    Windows 大小写不敏感 ⇒ `C:\A\x.json` 与 `c:\a\x.json` 会建两个桶、各缓存一份。
 interface Bucket {
   /** 已加载的会话表 */
   table: Map<string, SessionPromptEntry>;
-  /** 上次加载时文件的 mtimeMs（0 = 文件不存在） */
-  mtimeMs: number;
+  /**
+   * 上次加载时的磁盘指纹 `${mtimeMs}:${size}`（空串 = 文件不存在）。
+   *
+   * ⚠️ 2026-12-14 复审修（Gemini Minor）：原来只用 `mtimeMs` —— 同一毫秒内的两次写入
+   *   （或低精度文件系统）会得到相同 mtimeMs ⇒ 误判「磁盘没变」而不重载。
+   *   加上 size 后，同毫秒内的内容变化也能被识别。
+   */
+  stamp: string;
   /** 是否已加载过 */
   loaded: boolean;
 }
 const buckets = new Map<string, Bucket>();
 
+/** 桶键归一化：Windows 折大小写与分隔符，POSIX 保持原样 */
+function bucketKey(file: string): string {
+  if (process.platform !== 'win32') return file;
+  return file.replace(/[\\/]+/g, '/').toLowerCase();
+}
+
 /** 取（或建）某个文件的桶 */
 function bucketOf(file: string): Bucket {
-  let b = buckets.get(file);
+  const key = bucketKey(file);
+  let b = buckets.get(key);
   if (!b) {
-    b = { table: new Map(), mtimeMs: 0, loaded: false };
-    buckets.set(file, b);
+    b = { table: new Map(), stamp: '', loaded: false };
+    buckets.set(key, b);
   }
   return b;
 }
 
-/** 读文件 mtime（不存在返回 0；出错也返回 0） */
-function mtimeOf(file: string): number {
+/** 读磁盘指纹（不存在 / 出错返回空串） */
+function stampOf(file: string): string {
   try {
-    return statSync(file).mtimeMs;
+    const st = statSync(file);
+    return `${st.mtimeMs}:${st.size}`;
   } catch {
-    return 0;
+    return '';
   }
 }
 
@@ -118,14 +148,14 @@ function normalizeEntry(raw: unknown): SessionPromptEntry | undefined {
 /** 从磁盘读进桶（幂等；磁盘没变就跳过） */
 function loadFrom(file: string): void {
   const b = bucketOf(file);
-  const cur = mtimeOf(file);
+  const cur = stampOf(file);
   // 磁盘没动且已加载过 ⇒ 直接用缓存
-  if (b.loaded && cur === b.mtimeMs) return;
+  if (b.loaded && cur === b.stamp) return;
 
   b.table.clear();
-  b.mtimeMs = cur;
+  b.stamp = cur;
   b.loaded = true;
-  if (cur === 0) return;   // 文件不存在
+  if (cur === '') return;   // 文件不存在（或读不到）
 
   try {
     const raw = JSON.parse(readFileSync(file, 'utf8')) as Partial<SessionPromptFile>;
@@ -140,26 +170,38 @@ function loadFrom(file: string): void {
 }
 
 /**
- * 原子写：临时文件名带 pid + uuid，避免并发踩踏。
+ * 原子写：把**给定的表**序列化落盘。
  *
- * @returns 是否真的落盘成功（调用方据此决定返回 true/false —— 别让"保存了但没落盘"
- *          被当成成功，那样用户重启后会发现设置丢了）。
+ * ⚠️ 2026-12-14 复审修（Gemini + CodeRabbit 两条合并）：
+ *   ① **不再直接 `renameSync` 后返回 true** —— 写盘失败时不能让调用方以为成功；
+ *   ② **`finally` 清理 `.tmp`** —— write 成功但 rename 失败会留垃圾，每次重试都换个新名，
+ *      残留会持续累积（磁盘满 / 权限不足 / Windows 杀软短暂 EBUSY 都会触发）；
+ *   ③ 接受一个**独立的 table 参数**，这样调用方可以先在副本上改、落盘成功才提交到内存 ——
+ *      避免「写失败但内存已改」造成内存与磁盘永久分叉。
+ *
+ * @returns 是否真的落盘成功
  */
-function persist(file: string): boolean {
-  const b = bucketOf(file);
+function persistTable(file: string, table: Map<string, SessionPromptEntry>): boolean {
+  let tmp = '';
+  let renamed = false;
   try {
     mkdirSync(dirname(file), { recursive: true });
     const data: SessionPromptFile = {
       version: 1,
-      sessions: Object.fromEntries(b.table.entries()),
+      sessions: Object.fromEntries(table.entries()),
     };
-    const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+    tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
     writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
     renameSync(tmp, file);   // 同目录 rename 是原子的
-    b.mtimeMs = mtimeOf(file);
+    renamed = true;
     return true;
   } catch {
     return false;
+  } finally {
+    // 没 rename 成功就一定有残留的 .tmp（write 成功但 rename 失败，或 write 中途失败）
+    if (tmp && !renamed) {
+      try { unlinkSync(tmp); } catch { /* ignore：删不掉也没别的办法 */ }
+    }
   }
 }
 
@@ -177,6 +219,7 @@ export function getSessionPrompt(
 ): SessionPromptEntry | undefined {
   if (!sessionKey) return undefined;
   const file = sessionPromptFileOf(dataRoot, inst);
+  if (!file) return undefined;   // fail-closed：appId 与 ns 都空
   loadFrom(file);
   return bucketOf(file).table.get(sessionKey);
 }
@@ -190,25 +233,35 @@ export function setSessionPrompt(
   dataRoot: string,
   inst: InstanceId,
   sessionKey: string,
-  entry: SessionPromptEntry | undefined,
+  entry: SessionPromptEntryInput | undefined,
 ): boolean {
   if (!sessionKey) return false;
   const file = sessionPromptFileOf(dataRoot, inst);
+  if (!file) return false;   // fail-closed：appId 与 ns 都空
   loadFrom(file);
   const b = bucketOf(file);
 
+  // ★ 2026-12-14 复审修（Gemini + CodeRabbit）：在**副本**上改，落盘成功才提交到内存。
+  //   直接改 b.table 再 persist 的话，写盘失败会留下"内存已改、磁盘没变"的分叉 ——
+  //   而 mtimeMs 没变 ⇒ 下次 loadFrom 判定"磁盘没动"直接跳过重载 ⇒ 分叉永久留着，
+  //   机器人继续按没落盘的内容跑，直到重启才突然回滚。
+  const next = new Map(b.table);
   if (entry === undefined) {
-    if (!b.table.delete(sessionKey)) return true;   // 本来就没有
+    if (!next.delete(sessionKey)) return true;   // 本来就没有，无需落盘
   } else {
     const text = String(entry.text ?? '').slice(0, SESSION_PROMPT_MAX_CHARS);
-    b.table.set(sessionKey, {
+    next.set(sessionKey, {
       mode: entry.mode === 'override' ? 'override' : 'append',
       text,
       enabled: entry.enabled === true,
       updatedAt: Date.now(),
     });
   }
-  return persist(file);
+  if (!persistTable(file, next)) return false;   // ← 落盘失败：内存一颗字节没动
+  b.table = next;
+  b.stamp = stampOf(file);
+  b.loaded = true;
+  return true;
 }
 
 /**
@@ -221,6 +274,7 @@ export function listSessionPrompts(
   inst: InstanceId,
 ): Array<{ sessionKey: string; entry: SessionPromptEntry }> {
   const file = sessionPromptFileOf(dataRoot, inst);
+  if (!file) return [];   // fail-closed：appId 与 ns 都空
   loadFrom(file);
   return [...bucketOf(file).table.entries()].map(([sessionKey, entry]) => ({ sessionKey, entry }));
 }
@@ -229,10 +283,17 @@ export function listSessionPrompts(
 export function clearSessionPrompt(dataRoot: string, inst: InstanceId, sessionKey: string): boolean {
   if (!sessionKey) return false;
   const file = sessionPromptFileOf(dataRoot, inst);
+  if (!file) return false;   // fail-closed：appId 与 ns 都空
   loadFrom(file);
   const b = bucketOf(file);
-  if (!b.table.delete(sessionKey)) return false;
-  return persist(file);
+  // 同 setSessionPrompt：副本上改，成功才提交
+  const next = new Map(b.table);
+  if (!next.delete(sessionKey)) return false;   // 本来就没有
+  if (!persistTable(file, next)) return false;
+  b.table = next;
+  b.stamp = stampOf(file);
+  b.loaded = true;
+  return true;
 }
 
 /**

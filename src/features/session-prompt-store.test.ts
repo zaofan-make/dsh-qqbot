@@ -10,7 +10,7 @@
  *      只合并 groupPrompt，不动 FIXED_CHANNEL_CONTEXT / refCtx（调用方负责）。
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -157,7 +157,6 @@ describe('磁盘变更感知', () => {
 
   it('文件损坏时降级成空表，不抛异常', () => {
     const file = sessionPromptFileOf(root, INST_A);
-    const { mkdirSync } = require('node:fs') as typeof import('node:fs');
     mkdirSync(join(root, '.qqbot', 'session-prompts'), { recursive: true });
     writeFileSync(file, '{ 这不是合法 JSON', 'utf8');
     expect(() => getSessionPrompt(root, INST_A, KEY_A1)).not.toThrow();
@@ -169,7 +168,6 @@ describe('磁盘变更感知', () => {
 
   it('schema 版本不对时当空表', () => {
     const file = sessionPromptFileOf(root, INST_A);
-    const { mkdirSync } = require('node:fs') as typeof import('node:fs');
     mkdirSync(join(root, '.qqbot', 'session-prompts'), { recursive: true });
     writeFileSync(file, JSON.stringify({ version: 99, sessions: { [KEY_A1]: { text: 'x' } } }), 'utf8');
     expect(getSessionPrompt(root, INST_A, KEY_A1)).toBeUndefined();
@@ -226,5 +224,61 @@ describe('边界', () => {
   it('mode 传脏值时归一化成 append', () => {
     setSessionPrompt(root, INST_A, KEY_A1, { mode: 'bogus' as never, text: 'x', enabled: true });
     expect(getSessionPrompt(root, INST_A, KEY_A1)?.mode).toBe('append');
+  });
+});
+
+describe('⭐⭐ 写盘失败不污染内存（复审 Major #2）', () => {
+  it('父目录不可写 ⇒ 落盘失败，内存保持原状', () => {
+    // 先正常写一次，建立基线
+    setSessionPrompt(root, INST_A, KEY_A1, { mode: 'append', text: '原始', enabled: true });
+    expect(getSessionPrompt(root, INST_A, KEY_A1)?.text).toBe('原始');
+
+    // 用一个**不存在且无法创建**的根（Windows 上非法盘符 / 超长路径）⇒ mkdirSync 必失败
+    const badRoot = process.platform === 'win32' ? 'Z:\\__no_such_drive_zzz__' : '/proc/__no_such_dir_zzz__';
+    if (existsSync(badRoot)) return;   // 环境意外存在就跳过（不该发生）
+
+    const ok = setSessionPrompt(badRoot, INST_A, KEY_A1, { mode: 'override', text: '新值', enabled: true });
+    expect(ok).toBe(false);            // 明确报失败，不再"假成功"
+
+    // ★ 关键：**好根上的内存不能被污染**（这是复审 Major #2 的核心）
+    expect(getSessionPrompt(root, INST_A, KEY_A1)?.text).toBe('原始');
+    expect(getSessionPrompt(root, INST_A, KEY_A1)?.mode).toBe('append');
+    // 也不能把失败项带到别的地方
+    expect(getSessionPrompt(badRoot, INST_A, KEY_A1)).toBeUndefined();
+  });
+
+  it('落盘失败后重试能成功（缓存没被"假提交"）', () => {
+    setSessionPrompt(root, INST_A, KEY_A1, { mode: 'append', text: '原始', enabled: true });
+    const badRoot = process.platform === 'win32' ? 'Z:\\__no_such_drive_zzz__' : '/proc/__no_such_dir_zzz__';
+    if (existsSync(badRoot)) return;
+
+    expect(setSessionPrompt(badRoot, INST_A, KEY_A1, { mode: 'append', text: 'x', enabled: true })).toBe(false);
+    // 换回好根重试 —— 如果散落在内存里的"失败项"被顺带提交，这里会看到脏数据
+    expect(setSessionPrompt(root, INST_A, KEY_A1, { mode: 'append', text: '新值', enabled: true })).toBe(true);
+    expect(getSessionPrompt(root, INST_A, KEY_A1)?.text).toBe('新值');
+  });
+});
+
+describe('⭐ 外部删文件后内存清空（复审回答）', () => {
+  it('删掉文件后 getSessionPrompt 返回 undefined', () => {
+    setSessionPrompt(root, INST_A, KEY_A1, { mode: 'append', text: 'x', enabled: true });
+    expect(getSessionPrompt(root, INST_A, KEY_A1)?.text).toBe('x');
+
+    rmSync(sessionPromptFileOf(root, INST_A), { force: true });
+
+    // stamp 从「有值」变成 '' ⇒ 与缓存不同 ⇒ 重载 ⇒ 表清空
+    expect(getSessionPrompt(root, INST_A, KEY_A1)).toBeUndefined();
+    expect(listSessionPrompts(root, INST_A)).toEqual([]);
+  });
+});
+
+describe('⭐ 实例标识都为空 ⇒ fail-closed', () => {
+  it('appId 与 ns 都空时读返回 undefined、写返回 false', () => {
+    const empty: InstanceId = {};
+    expect(sessionPromptFileOf(root, empty)).toBe('');            // 不落进 default.json
+    expect(getSessionPrompt(root, empty, KEY_A1)).toBeUndefined();
+    expect(setSessionPrompt(root, empty, KEY_A1, { mode: 'append', text: 'x', enabled: true })).toBe(false);
+    expect(clearSessionPrompt(root, empty, KEY_A1)).toBe(false);
+    expect(listSessionPrompts(root, empty)).toEqual([]);
   });
 });

@@ -842,8 +842,16 @@ export function apply(ctx) {
         const root = effectiveRootOf(b);
         if (!root) continue;
         const cfg = b.cfg || {};
-        const appId = String(cfg.appId || '').trim();
+        // ★ 2026-12-14 复审修（Gemini + CodeRabbit）：appId 必须**先读自有存储**。
+        //   用户在设置页改账号时只写自有存储（`~/.dsh/qqbot-settings/<profile>/<ns>.json`），
+        //   不写 cordis.patch.yml；插件运行时（src/index.ts）会把自有存储回填进 this.config.appId。
+        //   这里若只读 patch，会出现「patch 是 111、自有存储是 222」⇒ 面板写 111.json、
+        //   插件读 222.json ⇒ POST 返回 200 但会话守则永远不生效。
+        //   优先级与运行时一致：自有存储 > patch。
         const id = yamlScalar(cfg.settingsNs) || yamlScalar(b.id) || '';
+        let own = {};
+        try { own = id ? (readOwnSettings(id) || {}) : {}; } catch { /* ignore */ }
+        const appId = String((own && own.appId) || cfg.appId || '').trim();
         return { dataRoot: root, inst: { appId, ns: id } };
       }
     } catch { /* ignore */ }
@@ -853,7 +861,7 @@ export function apply(ctx) {
   route(ctx, 'GET', '/api/qqbot-settings/session-prompt', async (req, res) => {
     const u = new URL(req.url ?? '/', 'http://x');
     const ns = u.searchParams.get('ns') || NS;
-    const sessionKey = u.searchParams.get('sessionKey') || '';
+    const sessionKey = String(u.searchParams.get('sessionKey') || '').trim();   // ★ 拒绝纯空白键
     const t = resolveSessionPromptTarget(ns);
     if (!t) return writeJson(res, 404, { error: 'no instance matches ns' });
     if (!sessionKey) {
@@ -874,7 +882,7 @@ export function apply(ctx) {
     const body = await readJsonBody(req);
     if (!body || typeof body !== 'object') return writeJson(res, 400, { error: 'body must be JSON object' });
     const ns = typeof body.ns === 'string' && body.ns ? body.ns : NS;
-    const sessionKey = typeof body.sessionKey === 'string' ? body.sessionKey : '';
+    const sessionKey = String(body.sessionKey || '').trim();
     if (!sessionKey) return writeJson(res, 400, { error: 'sessionKey required' });
     const t = resolveSessionPromptTarget(ns);
     if (!t) return writeJson(res, 404, { error: 'no instance matches ns' });
@@ -882,18 +890,28 @@ export function apply(ctx) {
     const text = typeof body.text === 'string' ? body.text : '';
     const enabled = body.enabled === true;
     const ok = setSessionPrompt(t.dataRoot, t.inst, sessionKey, { mode, text, enabled });
-    writeJson(res, ok ? 200 : 500, { ok });
+    // ★ 2026-12-14 复审修（Gemini Minor）：回显真实落盘内容 ——
+    //   超过 2000 字会被 store 截断，前端拿到 entry 就能立刻显示"实际存了多少"。
+    writeJson(res, ok ? 200 : 500, {
+      ok,
+      ...(ok ? { entry: getSessionPrompt(t.dataRoot, t.inst, sessionKey) || null } : {}),
+    });
   });
 
   route(ctx, 'DELETE', '/api/qqbot-settings/session-prompt', async (req, res) => {
     const u = new URL(req.url ?? '/', 'http://x');
     const ns = u.searchParams.get('ns') || NS;
-    const sessionKey = u.searchParams.get('sessionKey') || '';
+    const sessionKey = String(u.searchParams.get('sessionKey') || '').trim();
     if (!sessionKey) return writeJson(res, 400, { error: 'sessionKey required' });
     const t = resolveSessionPromptTarget(ns);
     if (!t) return writeJson(res, 404, { error: 'no instance matches ns' });
-    const ok = clearSessionPrompt(t.dataRoot, t.inst, sessionKey);
-    writeJson(res, 200, { ok });
+    const removed = clearSessionPrompt(t.dataRoot, t.inst, sessionKey);
+    // ★ 2026-12-14 复审修（Gemini Minor）：区分「本来就不存在」（removed=false 但成功）
+    //   与「写盘失败」（也应该失败）。store 现在两者都返回 false，所以这里再探一次：
+    //   删完还读得到 ⇒ 是写盘失败；读不到 ⇒ 本来就没有。
+    const stillThere = Boolean(getSessionPrompt(t.dataRoot, t.inst, sessionKey));
+    if (stillThere) return writeJson(res, 500, { ok: false, error: 'persist failed' });
+    writeJson(res, 200, { ok: true, removed });
   });
 
   // ★ 2026-10-28：启动时把各实例自有存储里的 extMetaTool 同步到进程级标记。

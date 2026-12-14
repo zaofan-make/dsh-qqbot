@@ -11,6 +11,14 @@ export interface SessionPromptEntry {
 }
 /** 守则正文上限（防止用户粘贴整篇文档） */
 export declare const SESSION_PROMPT_MAX_CHARS = 2000;
+/**
+ * 写入时的入参：**不含 `updatedAt`**（由 store 内部填 `Date.now()`）。
+ *
+ * ⚠️ 2026-12-14 复审修（Gemini）：原来签名是 `SessionPromptEntry | undefined`，
+ *   而 `updatedAt` 是必填字段 ⇒ 测试里 15 处调用全都没传，靠 `tsconfig` 排除
+ *   `*.test.ts` 才没报错。将来任何 `.ts` 生产代码或外部包调用都会直接 TS 报错。
+ */
+export type SessionPromptEntryInput = Omit<SessionPromptEntry, 'updatedAt'>;
 /** 实例标识：优先 appId，退而求其次用 settingsNs（都是实例级唯一） */
 export interface InstanceId {
     appId?: string;
@@ -34,7 +42,7 @@ export declare function getSessionPrompt(dataRoot: string, inst: InstanceId, ses
  *
  * `entry === undefined` 等价于删除该会话（恢复「跟随全局」）。
  */
-export declare function setSessionPrompt(dataRoot: string, inst: InstanceId, sessionKey: string, entry: SessionPromptEntry | undefined): boolean;
+export declare function setSessionPrompt(dataRoot: string, inst: InstanceId, sessionKey: string, entry: SessionPromptEntryInput | undefined): boolean;
 /**
  * 列出某个实例下的全部会话配置（dock 管理页 / 诊断用）。
  *
