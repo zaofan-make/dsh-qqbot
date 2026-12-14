@@ -4586,7 +4586,9 @@ export async function apply(ctx, opts) {
                     extDiag(`AgentToolRegistry: 已有更新的挂载接管，本次跳过 set(${names.length} 个)`);
                 }
                 else {
-                    const setSig = names.join(',');
+                    // ★ 复审自查修：把 registry 实例 id 也拼进 set 签名 —— registry 重建后 id 变，
+                    //   否则 names 相同会幂等跳过 ⇒ 新 registry 里没 set 过该 agent ⇒ 条件工具全不可见。
+                    const setSig = extRegIdOf(reg) + '|' + names.join(',');
                     const prevSetSig = extArSetSigStore.get(mountAgent);
                     if (prevSetSig !== setSig) {
                         reg.set(mountAgent, names);
