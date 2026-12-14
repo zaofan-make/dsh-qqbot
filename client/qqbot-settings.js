@@ -4162,6 +4162,88 @@ function ensureV2Css() {
     //   否则 load 回来后只改了勾选，`segkeep/segscore` 的 disabled 还停在渲染时的旧状态
     //   （首次打开面板、会话已开分段压缩时，两个输入框是灰的，用户点不进去）。
     var syncCtxlessMode = null
+    // ── 📝 单会话群守则(2026-12-14 需求 B)────────────────────────────
+    //   存储在后端的 session-prompt-store（按 appId 分文件，多实例隔离）。
+    //   这里只负责：拼 sessionKey → 读 → 写 → 删。
+    /** 当前实例的 appId（用于拼 sessionKey；拿不到就空串） */
+    function curAppIdForSp() {
+      var list = state.accts || []
+      for (var i = 0; i < list.length; i += 1) {
+        if (list[i] && list[i].id === state.ns) return String(list[i].appId || '')
+      }
+      return ''
+    }
+    /**
+     * 当前会话的 sessionKey（`qqbot:${appId}:${scope}:${peerId}`）。
+     * ⚠️ 与后端 session-manager.ts:907 的拼法**必须一致** —— 否则读写的不是同一条记录。
+     */
+    function curSessionKeyForSp() {
+      var hit = state.detectedHit
+      if (!hit || !hit.peerId) return ''
+      var appId = curAppIdForSp()
+      if (!appId) return ''
+      return 'qqbot:' + appId + ':' + hit.scope + ':' + hit.peerId
+    }
+    function loadSessionPrompt() {
+      var hit = curHitLabel()
+      var key = curSessionKeyForSp()
+      var hint = panel ? panel.querySelector('#dk-sp-hint') : null
+      if (!key) {
+        state.sessionPrompt = null
+        if (hint) hint.textContent = '✗ 需要先切到与 bot 的群/私聊（顶栏「当前会话」要命中，且账号要配好 appId）'
+        return
+      }
+      var q = 'ns=' + encodeURIComponent(state.ns || '') + '&sessionKey=' + encodeURIComponent(key)
+      api('session-prompt?' + q).then(function (d) {
+        if (!d || d.error) {
+          state.sessionPrompt = null
+          if (hint) hint.textContent = '✗ 读取失败: ' + ((d && d.error) || '未知错误')
+          return
+        }
+        state.sessionPrompt = { entry: d.entry || null, maxChars: d.maxChars || 2000 }
+        if (open && state.tab === 'session' && (state.stTab || 'lm') === 'sp') paintBody()
+      }).catch(function () { /* ignore */ })
+      void hit
+    }
+    function saveSessionPromptEntry() {
+      var key = curSessionKeyForSp()
+      var hint = panel ? panel.querySelector('#dk-sp-hint') : null
+      if (!key) { if (hint) hint.textContent = '✗ 当前会话不是 QQ 会话'; return }
+      var modeEl = panel ? panel.querySelector('input[name="dk-sp-mode"]:checked') : null
+      var textEl = panel ? panel.querySelector('#dk-sp-text') : null
+      var mode = modeEl ? modeEl.value : 'follow'
+      var text = textEl ? String(textEl.value || '') : ''
+      if (mode === 'follow') { clearSessionPromptEntry(); return }
+      if (hint) hint.textContent = '保存中…'
+      apiPost('session-prompt', { ns: state.ns || '', sessionKey: key, mode: mode, text: text, enabled: true })
+        .then(function (d) {
+          if (d && d.ok) {
+            if (hint) hint.textContent = '✓ 已保存（下一回合生效）'
+            state.sessionPrompt = { entry: d.entry || { mode: mode, text: text, enabled: true }, maxChars: (state.sessionPrompt && state.sessionPrompt.maxChars) || 2000 }
+            // ⚠️ 不要 paintBody() —— 会把用户刚看到的那份重绘掉，输入框失焦
+          } else {
+            if (hint) hint.textContent = '✗ 保存失败' + (d && d.error ? ': ' + d.error : '')
+          }
+        }).catch(function () { if (hint) hint.textContent = '✗ 网络异常' })
+    }
+    function clearSessionPromptEntry() {
+      var key = curSessionKeyForSp()
+      var hint = panel ? panel.querySelector('#dk-sp-hint') : null
+      if (!key) return
+      if (hint) hint.textContent = '删除中…'
+      fetch('api/qqbot-settings/session-prompt?ns=' + encodeURIComponent(state.ns || '') + '&sessionKey=' + encodeURIComponent(key), { method: 'DELETE' })
+        .then(function (r) { return r.json().catch(function () { return null }) })
+        .then(function (d) {
+          if (d && d.ok) {
+            if (hint) hint.textContent = '✓ 已恢复跟随全局'
+            state.sessionPrompt = { entry: null, maxChars: (state.sessionPrompt && state.sessionPrompt.maxChars) || 2000 }
+            if (open && state.tab === 'session' && (state.stTab || 'lm') === 'sp') paintBody()
+          } else {
+            if (hint) hint.textContent = '✗ 恢复失败' + (d && d.error ? ': ' + d.error : '')
+          }
+        }).catch(function () { if (hint) hint.textContent = '✗ 网络异常' })
+    }
+
     function loadCtxless() {
       var on = panel ? panel.querySelector('#dk-ctxless-on') : null
       // ⚠️ 绑定不在这里做 —— 面板每次重绘 DOM 都是新的，直接绑会"第二次按不动"。
@@ -4708,6 +4790,7 @@ function ensureV2Css() {
             paintBody()
             if (v === 'lm') loadLocalModel()
             if (v === 'cl') loadCtxless()
+        if (v === 'sp') loadSessionPrompt()
           }
         })
         var dlBtn = panel.querySelector('#dk-lm-dl')
@@ -5685,7 +5768,7 @@ function ensureV2Css() {
       function sessionSubTabs() {
         var st = state.stTab || 'lm'
         return '<div class="dk-row" style="gap:4px;margin:4px 0 6px;flex-wrap:wrap;border-bottom:1px dashed #e2d9ff;padding-bottom:6px">'
-          + [['lm', '🧠 智能回复'], ['cl', '🚫 无上下文'], ['blank', '📄 空白样板(备用)']]
+          + [['lm', '🧠 智能回复'], ['cl', '🚫 无上下文'], ['sp', '📝 群守则'], ['blank', '📄 空白样板(备用)']]
             .map(function (s) {
               return '<button class="dk-btn' + (st === s[0] ? ' on' : '') + '" data-sttab="' + s[0] + '">' + s[1] + '</button>'
             }).join('')
@@ -6080,6 +6163,39 @@ function ensureV2Css() {
               + '<span>备忘条数上限 <input type="number" id="dk-ctxless-memomax" min="1" max="500" value="' + ((state.ctxless && typeof state.ctxless.memoMax === 'number') ? state.ctxless.memoMax : 20) + '" style="width:60px"> 条</span>'
               + '<span style="font-size:12px;color:#888">（超出自动丢最旧的；AI 每轮的提示已要求它写精简）</span></div>'
             body += '<div class="dk-msg" style="line-height:1.5;color:#888">0 条 = 完全不带群消息(只剩系统规则 + 当前这句)。智能判断模式下条数不生效。开关存在插件数据目录, 重启不丢；<b>面板保存即时生效</b>，直接改文件则需重启。</div>'
+          } else if (st === 'sp') {
+            // ── 📝 单会话群守则(2026-12-14 需求 B): 每个会话单独生效 ──
+            //    全局 groupPrompt 在「设置 → QQ 机器人」里；这里只是在它上面叠一层会话级覆盖。
+            //    ⚠️ 只覆盖 groupPrompt，不动 FIXED_CHANNEL_CONTEXT / refCtx（渠道基础协议）。
+            var spHit = curHitLabel()
+            body += '<div class="dk-msg" style="line-height:1.6">给<b>本会话</b>单独设一份群守则：可以<b>追加</b>在全局守则后面，也可以<b>完全覆盖</b>它。没单独设置过的群照旧用全局那份。</div>'
+            body += '<div class="dk-msg" style="color:#888;font-size:12px;margin:2px 0 6px">作用对象: <b>' + esc(spHit) + '</b></div>'
+            var sp = state.sessionPrompt
+            var spMax = (sp && sp.maxChars) || 2000
+            var spEntry = (sp && sp.entry) || null
+            var spMode = (spEntry && spEntry.mode) === 'override' ? 'override' : 'append'
+            var spText = (spEntry && typeof spEntry.text === 'string') ? spEntry.text : ''
+            var spFollow = !spEntry
+            // 三选一：跟随全局 / 追加 / 覆盖
+            body += '<div class="dk-row" style="gap:12px;flex-wrap:wrap;align-items:center;margin:4px 0">'
+              + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:13px"><input type="radio" name="dk-sp-mode" value="follow"' + (spFollow ? ' checked' : '') + '>跟随全局</label>'
+              + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:13px"><input type="radio" name="dk-sp-mode" value="append"' + (!spFollow && spMode === 'append' ? ' checked' : '') + '>追加到全局</label>'
+              + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:13px"><input type="radio" name="dk-sp-mode" value="override"' + (!spFollow && spMode === 'override' ? ' checked' : '') + '>完全覆盖全局</label>'
+              + '</div>'
+            body += '<div style="font-size:12px;color:#888;line-height:1.5;margin:2px 0 6px">'
+              + '<b>追加</b> = 全局守则 + 你写的这段（推荐：只补本群的特殊要求）；<br>'
+              + '<b>覆盖</b> = 只用你写的这段，全局守则对本群完全不生效（留空 = 本群不要群守则，渠道协议仍在）。'
+              + '</div>'
+            body += '<textarea class="qqs-txt" id="dk-sp-text" style="width:100%;box-sizing:border-box;min-height:110px;font-size:13px;line-height:1.6"'
+              + ' placeholder="例：本群是技术交流群，回答简洁，不要卖萌。不要主动发表情包。"'
+              + (spFollow ? ' disabled' : '') + '>' + esc(spText) + '</textarea>'
+            body += '<div class="dk-row" style="gap:8px;align-items:center;margin:4px 0">'
+              + '<span class="dk-msg" id="dk-sp-count" style="color:#888;font-size:12px">' + spText.length + ' / ' + spMax + ' 字</span>'
+              + '<button class="dk-btn ok" id="dk-sp-save" style="margin-left:auto">💾 保存(本会话)</button>'
+              + '<button class="dk-btn" id="dk-sp-clear">🗑 恢复跟随全局</button>'
+              + '<span class="dk-msg" id="dk-sp-hint" style="color:#2f9e44"></span></div>'
+            body += '<div class="dk-msg" style="line-height:1.5;color:#888">存在插件数据目录（按机器人实例分文件，重启不丢）。'
+              + '<b>保存后下一个回合开始生效</b>（提示词已进历史的老会话不会追溯改写）。</div>'
           } else if (st === 'blank') {
             body += '<div style="border:1px dashed #cfc7ee;border-radius:8px;padding:20px 14px;margin:8px 0;text-align:center;line-height:2">'
               + '<div style="font-size:15px;font-weight:700">📄 空白样板</div>'
@@ -6763,6 +6879,35 @@ function ensureV2Css() {
       }
 
       function bindBodyEvents() {
+        // ── 📝 单会话群守则（2026-12-14 需求 B）──
+        // 照抄本文件既有模式：paintBody() 渲染完 → bindBodyEvents() 统一绑事件。
+        var spSave = panel.querySelector('#dk-sp-save')
+        if (spSave) spSave.onclick = function () { saveSessionPromptEntry() }
+        var spClear = panel.querySelector('#dk-sp-clear')
+        if (spClear) spClear.onclick = function () { clearSessionPromptEntry() }
+        // 模式单选：切到「跟随全局」时禁用输入框并清字数提示（真正的删除由 save/clear 触发）
+        ;(function wireSpMode () {
+          var radios = panel.querySelectorAll('input[name="dk-sp-mode"]')
+          if (!radios || !radios.length) return
+          var sync = function () {
+            var sel = panel.querySelector('input[name="dk-sp-mode"]:checked')
+            var mode = sel ? sel.value : 'follow'
+            var ta = panel.querySelector('#dk-sp-text')
+            if (ta) ta.disabled = (mode === 'follow')
+            var cnt = panel.querySelector('#dk-sp-count')
+            if (cnt) cnt.style.opacity = (mode === 'follow') ? '0.4' : '1'
+          }
+          Array.prototype.forEach.call(radios, function (r) { r.onchange = sync })
+          sync()
+        })()
+        // 字数统计（保存时后端还会再截一次，这里只是让用户有感觉）
+        var spText = panel.querySelector('#dk-sp-text')
+        if (spText) spText.oninput = function () {
+          var cnt = panel.querySelector('#dk-sp-count')
+          var max = (state.sessionPrompt && state.sessionPrompt.maxChars) || 2000
+          if (cnt) cnt.textContent = String(spText.value || '').length + ' / ' + max + ' 字'
+        }
+
         // ── 🚫 无上下文模式（2026-09-27）──
         // 照抄本文件既有模式：paintBody() 渲染完 → 调 bindBodyEvents() 统一绑事件
         // （DOM 每次重绘都是新的，所以必须绑在"渲染后"，而不是 loadCtxless 里）。
@@ -6825,6 +6970,7 @@ function ensureV2Css() {
           syncCtxlessMode = sync
         })()
         if (state.tab === 'session' && (state.stTab || 'lm') === 'cl') loadCtxless()
+        if (state.tab === 'session' && (state.stTab || 'lm') === 'sp') loadSessionPrompt()
         // 🔨 锤子 · 子标签 + 踢人页按钮（2026-10-02）
         panel.querySelectorAll('[data-hsub]').forEach(function (sb) {
           sb.onclick = function () {
@@ -6923,7 +7069,7 @@ function ensureV2Css() {
             state.tab = btn.getAttribute('data-t'); state.msg = ''
             if (state.tab === 'join') loadJoins(); else if (state.tab === 'mute') loadMutes()
             else if (state.tab === 'out') loadOutMode()
-            else if (state.tab === 'session') { loadLocalModel(); bindLocalModel() }   // ★ 2.7② 该 tab 自己起轮询，切走时由 paintBody 顶部统一清
+            else if (state.tab === 'session') { loadLocalModel(); bindLocalModel(); if ((state.stTab || 'lm') === 'sp') loadSessionPrompt() }   // ★ 2.7② 该 tab 自己起轮询，切走时由 paintBody 顶部统一清
             else if (state.tab === 'bp') loadBotplay()
             else if (state.tab === 'chat') { state.chatItems = []; state.chatErr = ''; }
             paintBody()
