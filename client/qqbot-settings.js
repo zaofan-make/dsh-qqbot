@@ -4373,30 +4373,32 @@ function ensureV2Css() {
       var pending = spWriteChains[chainKey] || Promise.resolve()
       pending.catch(function () {}).then(function () {
         // 等待期间：有新的 GET / 有新的写 / 会话换了 / 账号换了 ⇒ 这次别发了
-        if (lSeq !== spLoadSeq || wSnap !== spWriteSeq || curSessionKeyForSp() !== key || curNsForSp() !== reqNs) return null
-        return api('session-prompt', q)
-      }).then(function (d) {
-        if (!d) return
-        // ★ 四重校验：读序号最新 + 写序号未变 + 会话没变 + 账号没变
         if (lSeq !== spLoadSeq || wSnap !== spWriteSeq || curSessionKeyForSp() !== key || curNsForSp() !== reqNs) return
-        if (d.error) {
-          state.sessionPrompt = null
-          setSpHint('✗ 读取失败: ' + (d.error || '未知错误'), true)
-          // ★ 兔子边界：二次进入页签且读失败时，按钮要保持灰（入口守卫挡住，但视觉别骗人）
-          var sbErr = panel ? panel.querySelector('#dk-sp-save') : null
-          if (sbErr) sbErr.disabled = true
-          return
-        }
-        state.sessionPrompt = { key: key, ns: reqNs, loaded: true, entry: d.entry || null, maxChars: d.maxChars || 2000 }
-        // ★ 分别按"正文脏 / 模式脏"判是否回填（兔子 Minor）：
-        //   只改过模式 ⇒ 仍应加载未编辑的正文；只改过正文 ⇒ 仍应加载服务端的模式。
-        var draft = currentSpDraft(key, reqNs)
-        var hintEl = panel ? panel.querySelector('#dk-sp-hint') : null
-        // ★ 兔子二阶细节：排在写后面的 GET 成功后，别把「✓ 已恢复跟随全局」「✓ 已保存」擦空
-        var keepOk = !!(hintEl && hintEl.textContent && hintEl.textContent.indexOf('✓') === 0)
-        syncSpDom(keepOk ? undefined : '', false, {
-          syncText: !(draft && draft.textDirty) && spTextVer === snapText,
-          syncMode: !(draft && draft.modeDirty) && spModeVer === snapMode,
+        // ★ 兔子 Minor：api() 在网络报错 / 非 JSON 时会 `.catch(() => null)` 返回 null ——
+        //   **不能**让它和"跳过过期请求"共用同一条 null 短路，否则读失败会被静默吞掉：
+        //   不报错、不清状态、保存按钮仍可点。⇒ 嵌进内层 .then，两种语义各自分明。
+        return api('session-prompt', q).then(function (d) {
+          // ★ 四重校验：读序号最新 + 写序号未变 + 会话没变 + 账号没变
+          if (lSeq !== spLoadSeq || wSnap !== spWriteSeq || curSessionKeyForSp() !== key || curNsForSp() !== reqNs) return
+          if (!d || d.error) {
+            state.sessionPrompt = null
+            setSpHint('✗ 读取失败: ' + ((d && d.error) || '未知错误'), true)
+            // ★ 兔子边界：二次进入页签且读失败时，按钮要保持灰（入口守卫挡住，但视觉别骗人）
+            var sbErr = panel ? panel.querySelector('#dk-sp-save') : null
+            if (sbErr) sbErr.disabled = true
+            return
+          }
+          state.sessionPrompt = { key: key, ns: reqNs, loaded: true, entry: d.entry || null, maxChars: d.maxChars || 2000 }
+          // ★ 分别按"正文脏 / 模式脏"判是否回填（兔子 Minor）：
+          //   只改过模式 ⇒ 仍应加载未编辑的正文；只改过正文 ⇒ 仍应加载服务端的模式。
+          var draft = currentSpDraft(key, reqNs)
+          var hintEl = panel ? panel.querySelector('#dk-sp-hint') : null
+          // ★ 兔子二阶细节：排在写后面的 GET 成功后，别把「✓ 已恢复跟随全局」「✓ 已保存」擦空
+          var keepOk = !!(hintEl && hintEl.textContent && hintEl.textContent.indexOf('✓') === 0)
+          syncSpDom(keepOk ? undefined : '', false, {
+            syncText: !(draft && draft.textDirty) && spTextVer === snapText,
+            syncMode: !(draft && draft.modeDirty) && spModeVer === snapMode,
+          })
         })
       }).catch(function () { /* ignore */ })
     }
