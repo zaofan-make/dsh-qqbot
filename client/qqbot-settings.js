@@ -4461,10 +4461,32 @@ function ensureV2Css() {
           .then(function (d) {
             if (wSeq !== spWriteSeq || curSessionKeyForSp() !== key || curNsForSp() !== reqNs) return
             if (d && d.ok) {
+              // ★ 兔子 Minor：**先取旧基线**（下一行就把 entry 换成 null 了）
+              var prevEntry = (state.sessionPrompt && state.sessionPrompt.key === key && state.sessionPrompt.ns === reqNs)
+                ? state.sessionPrompt.entry : null
               state.sessionPrompt = { key: key, ns: reqNs, loaded: true, entry: null, maxChars: (state.sessionPrompt && state.sessionPrompt.maxChars) || 2000 }
-              // ★ 兔子 Minor：请求期间继续编辑过就别清草稿、也别回填
               var edited = (spTextVer !== snapText || spModeVer !== snapMode)
-              if (!edited && currentSpDraft(key, reqNs)) state.spDraft = null
+              if (!edited) {
+                if (currentSpDraft(key, reqNs)) state.spDraft = null
+              } else {
+                // ★ 兔子 Minor：DELETE 把基线换成了 null，而草稿可能只标了一半脏 ——
+                //   只改正文时 modeDirty=false，重绘会从 null 读成「跟随全局」并禁用输入框；
+                //   只切模式时 textDirty=false，未标脏的正文会被清空。
+                //   ⇒ 在这里把「旧基线 + 当前草稿」合成为**完整草稿**（两侧都标脏），
+                //     重绘后仍显示用户最后看到的模式与正文，文本保持可编辑。
+                var prevDraft = currentSpDraft(key, reqNs)
+                var prevFollow = !prevEntry || prevEntry.enabled === false
+                var baseMode = prevFollow ? 'follow' : (prevEntry.mode === 'override' ? 'override' : 'append')
+                var baseText = (prevEntry && typeof prevEntry.text === 'string') ? prevEntry.text : ''
+                state.spDraft = {
+                  key: key,
+                  ns: reqNs,
+                  modeDirty: true,
+                  mode: (prevDraft && prevDraft.modeDirty) ? prevDraft.mode : baseMode,
+                  textDirty: true,
+                  text: (prevDraft && prevDraft.textDirty) ? String(prevDraft.text || '') : baseText,
+                }
+              }
               syncSpDom('✓ 已恢复跟随全局', false, { syncText: !edited, syncMode: !edited })
             } else {
               setSpHint('✗ 恢复失败' + (d && d.error ? ': ' + d.error : ''), true)
