@@ -46,6 +46,10 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { canSilentlyAppend } from '../session/surface-guard.js';
 import { selfRestart } from '../commands/exit.js';
 import { markTurnDispatched } from '../session/turn-activity.js';
+import { SettingsReader } from '../model/settings-reader.js';
+import { nsPathsOf, DEFAULT_NS } from './ns-guard.js';
+import { dshHomePath, resolveProfileName } from '../shared/utils.js';
+import { getSessionPrompt, setSessionPrompt, clearSessionPrompt, listSessionPrompts } from './session-prompt-store.js';
 // ── 自带 token 管理（不依赖 groupAdmin 开关，第三方用户也能用）──────────────
 //   key = appId；value = { token, expireAt }。token 官方有效期 ~7200s，这里按 60s 余量提前过期。
 const tokenCache = new Map();
@@ -214,6 +218,71 @@ export function makeExtCaps(deps) {
         //   `outbound/sticker-semantic.mjs` 读同一个开关）需要一个**两边都算得出来的固定路径**。
         //   无 dataRoot 时是空串 —— 扩展自己判空降级，不要拿它拼相对路径写盘。
         dataRoot: String(deps.dataRoot ?? ''),
+        // ── 群守则（2026-12-14）──────────────────────────────────────────
+        //   实例级：settings.yaml 优先 → 内存 config（自有存储）兜底
+        //   会话级：按 appId 分文件存储（多实例隔离）
+        groupPrompt: (() => {
+            const ns = String(deps.config?.settingsNs ?? '').trim() || DEFAULT_NS;
+            return {
+                read: () => {
+                    try {
+                        const gp = new SettingsReader().readGroupPrompt(ns, true);
+                        if (gp)
+                            return gp;
+                    }
+                    catch { /* 读失败回退内存 */ }
+                    return String(deps.config?.groupPrompt ?? '').trim();
+                },
+                write: (text) => {
+                    // ⚠️ 只写**插件自有存储**（绝不写 cordis.patch.yml —— 会触发热更新自反馈闭环）
+                    try {
+                        const file = nsPathsOf(dshHomePath(), ns, resolveProfileName()).file;
+                        let cur = {};
+                        try {
+                            if (existsSync(file))
+                                cur = JSON.parse(readFileSync(file, 'utf8'));
+                        }
+                        catch {
+                            cur = {};
+                        }
+                        cur.groupPrompt = String(text ?? '');
+                        mkdirSync(dirname(file), { recursive: true });
+                        writeFileSync(file, JSON.stringify(cur, null, 2), 'utf8');
+                        // 尽力触发热更新（kernel 就是插件的 cordis Context；拿不到就算了，下次重启生效）
+                        try {
+                            const k = deps.kernel;
+                            if (k && typeof k.emit === 'function')
+                                k.emit('qqbot/settings-changed', ns);
+                        }
+                        catch { /* ignore */ }
+                        return true;
+                    }
+                    catch {
+                        return false;
+                    }
+                },
+            };
+        })(),
+        sessionPrompt: (() => {
+            const dataRoot = String(deps.dataRoot ?? '').trim();
+            const appId = String(deps.appId ?? '').trim();
+            // 拿不到 dataRoot 或 appId ⇒ 能力不可用（存储按 appId 分文件，缺一个都拼不出路径）
+            if (!dataRoot || !appId)
+                return undefined;
+            const ns = String(deps.config?.settingsNs ?? '').trim() || DEFAULT_NS;
+            const inst = { appId, ns };
+            const keyOf = (scope, peerId) => `qqbot:${appId}:${String(scope ?? '').trim()}:${String(peerId ?? '').trim()}`;
+            return {
+                read: (scope, peerId) => getSessionPrompt(dataRoot, inst, keyOf(scope, peerId)),
+                write: (scope, peerId, opts) => setSessionPrompt(dataRoot, inst, keyOf(scope, peerId), {
+                    mode: opts?.mode === 'override' ? 'override' : 'append',
+                    text: String(opts?.text ?? ''),
+                    enabled: opts?.enabled !== false,
+                }),
+                clear: (scope, peerId) => clearSessionPrompt(dataRoot, inst, keyOf(scope, peerId)),
+                list: () => listSessionPrompts(dataRoot, inst),
+            };
+        })(),
         // ── @人 ────────────────────────────────────────────────────────
         at: (id) => `<@${String(id ?? '')}>`,
         // ── 发送 ───────────────────────────────────────────────────────

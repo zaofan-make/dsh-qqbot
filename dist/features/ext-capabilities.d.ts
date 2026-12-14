@@ -40,6 +40,7 @@
  */
 import { type SegmentItem, type SegmentSnapshot } from './segment-ledger.js';
 import type { Logger } from '../types.js';
+import { type SessionPromptEntry } from './session-prompt-store.js';
 /** 媒体类型（与 sender.sendMedia 的 kind 对齐） */
 export type ExtMediaKind = 'image' | 'voice' | 'video' | 'file';
 /** 媒体源：URL 或本机绝对路径（二选一） */
@@ -337,6 +338,47 @@ export interface ExtCapabilities {
     appSecret: string;
     /** ★ 2026-10-16：数据根（扩展之间共享一小份状态时用它拼固定路径；空串=拿不到，别拿它拼相对路径写盘） */
     dataRoot: string;
+    /**
+     * ★ 2026-12-14：**实例级群守则**（`groupPrompt`）读写。
+     *
+     * `read()` 的取值顺序与运行时一致：`settings.yaml` 的 `<ns>.groupPrompt` 优先，
+     * 拿不到才回退内存 config（那是设置页保存在自有存储里的值）。
+     *
+     * `write(text)` 写**插件自有存储**（`qqbot-settings/<profile>/<ns>.json`）并尽力
+     * 触发 `qqbot/settings-changed` 热更新；返回是否落盘成功。
+     * ⚠️ 如果 `settings.yaml` 里**也有** `groupPrompt`，它会优先覆盖你写的值 ——
+     *    这种情况下请去宿主设置页改，或者先清掉那边的值。
+     */
+    groupPrompt?: {
+        read: () => string;
+        write: (text: string) => boolean;
+    };
+    /**
+     * ★ 2026-12-14：**单会话群守则**读写（会话级叠加层，见 `session-prompt-store.ts`）。
+     *
+     * - `read(scope, peerId)` → 该会话的配置；没配过返回 `undefined`
+     * - `write(scope, peerId, { mode, text, enabled })` → 写入；`mode='append'` 追加到全局，
+     *   `'override'` 完全覆盖全局（`text=''` = 该会话不要群守则）
+     * - `clear(scope, peerId)` → 删除该会话配置（恢复跟随全局）
+     * - `list()` → 本实例全部会话配置
+     *
+     * ⚠️ 存储按 **appId 分文件**（多实例隔离），所以 `appId` 拿不到时整个能力不可用。
+     * ⚠️ 保存后**下一个回合**生效（提示词已进历史的老会话不会追溯改写）；
+     *    pre-step 的去重是完整文本比对，所以下一回合会自动重注新守则。
+     */
+    sessionPrompt?: {
+        read: (scope: string, peerId: string) => SessionPromptEntry | undefined;
+        write: (scope: string, peerId: string, opts: {
+            mode: 'append' | 'override';
+            text: string;
+            enabled?: boolean;
+        }) => boolean;
+        clear: (scope: string, peerId: string) => boolean;
+        list: () => Array<{
+            sessionKey: string;
+            entry: SessionPromptEntry;
+        }>;
+    };
     /**
      * 踢人（2026-11-17 加，主人要求"踢人暴露给扩展"）
      *
