@@ -39,7 +39,8 @@
  * 这里只做「三套共有」的那一层，实现上仍是同一批底层原语（sender / session / token）。
  */
 import { getPrevSegment, peekPendingSegment, type SegmentItem, type SegmentSnapshot } from './segment-ledger.js';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { registerExtToolCard } from './ext-tool-cards.js';
 import { dirname, join } from 'node:path';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
@@ -87,6 +88,16 @@ export interface ExtCapsDeps {
   /** bot 凭证（api / appId / appSecret 用） */
   appId?: string;
   appSecret?: string;
+  /**
+   * ★ 2026-12-14 复审修（兔子 Major）：**本实例的 settingsNs**（`im-qqbot` / `im-qqbot-2` …）。
+   *
+   * 原来只从 `deps.config.settingsNs` 取，而多数构造入口（如 `channel-tools.ts`）传的
+   * `config` 只有 `{ appId, appSecret }` ⇒ 一律回落到 `im-qqbot` ⇒ 非默认实例的扩展
+   * 读写群守则 / 发 `qqbot/settings-changed` 全会打到**默认实例**。
+   *
+   * ⇒ 所有 `makeExtCaps()` 调用点都必须传它（`mgr.settingsNs` / `config.settingsNs`）。
+   */
+  settingsNs?: string;
   /** 主人 openid 列表（user.isOwner / owners） */
   owners?: string[];
   /** 当前会话的发送器与目标（没有 = 发送类能力不可用） */
@@ -695,31 +706,73 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
     //   实例级：settings.yaml 优先 → 内存 config（自有存储）兜底
     //   会话级：按 appId 分文件存储（多实例隔离）
     groupPrompt: (() => {
-      const ns = String((deps.config as { settingsNs?: unknown } | undefined)?.settingsNs ?? '').trim() || DEFAULT_NS;
+      const ns = String(deps.settingsNs ?? (deps.config as { settingsNs?: unknown } | undefined)?.settingsNs ?? '').trim() || DEFAULT_NS;
+      /** 自有存储文件路径（`qqbot-settings/<profile>/<ns>.json`） */
+      const ownFile = (): string => nsPathsOf(dshHomePath(), ns, resolveProfileName()).file;
       return {
+        // ★ 三层读取：settings.yaml 优先 → 自有存储 → 内存 config（兔子 Major）
+        //   原来是「settings.yaml → config」，而 SDK 侧传进 makeExtCaps 的 config 只有
+        //   appId/appSecret，`config.groupPrompt` 恒为 undefined ⇒ write() 之后 read() 读不到。
         read: (): string => {
           try {
             const gp = new SettingsReader().readGroupPrompt(ns, true);
             if (gp) return gp;
-          } catch { /* 读失败回退内存 */ }
+          } catch (err) { noteDeliver('groupPrompt.read(settings.yaml)', false, err); }
+          try {
+            const file = ownFile();
+            if (existsSync(file)) {
+              const parsed = JSON.parse(readFileSync(file, 'utf8')) as { groupPrompt?: unknown };
+              const gp = String(parsed?.groupPrompt ?? '').trim();
+              if (gp) return gp;
+            }
+          } catch (err) { noteDeliver('groupPrompt.read(own)', false, err); }
           return String((deps.config as { groupPrompt?: unknown } | undefined)?.groupPrompt ?? '').trim();
         },
         write: (text: string): boolean => {
           // ⚠️ 只写**插件自有存储**（绝不写 cordis.patch.yml —— 会触发热更新自反馈闭环）
+          const file = ownFile();
+          // ★ 区分「文件不存在」与「已有文件读不到」（兔子 Major）：
+          //   原来 catch 一律 cur={} ⇒ 临时 EBUSY/EACCES 时下标一行就把整个设置文件
+          //   （appId / appSecret / owners …）全抹掉。
+          let cur: Record<string, unknown> = {};
           try {
-            const file = nsPathsOf(dshHomePath(), ns, resolveProfileName()).file;
-            let cur: Record<string, unknown> = {};
-            try { if (existsSync(file)) cur = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>; } catch { cur = {}; }
-            cur.groupPrompt = String(text ?? '');
+            const raw = readFileSync(file, 'utf8');
+            const parsed = JSON.parse(raw) as unknown;
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+              noteDeliver('groupPrompt.write', false, new Error('自有设置文件根结构不是对象，拒绝覆盖'));
+              return false;
+            }
+            cur = parsed as Record<string, unknown>;
+          } catch (err) {
+            if ((err as { code?: string })?.code !== 'ENOENT') {
+              noteDeliver('groupPrompt.write(read)', false, err);
+              return false;
+            }
+          }
+          cur.groupPrompt = String(text ?? '');
+          let tmp = '';
+          let renamed = false;
+          try {
             mkdirSync(dirname(file), { recursive: true });
-            writeFileSync(file, JSON.stringify(cur, null, 2), 'utf8');
+            tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+            // 自有存储含 appSecret ⇒ 显式 0600
+            writeFileSync(tmp, JSON.stringify(cur, null, 2), { encoding: 'utf8', mode: 0o600 });
+            renameSync(tmp, file);
+            renamed = true;
             // 尽力触发热更新（kernel 就是插件的 cordis Context；拿不到就算了，下次重启生效）
             try {
               const k = deps.kernel as { emit?: (ev: string, ...args: unknown[]) => unknown } | undefined;
               if (k && typeof k.emit === 'function') k.emit('qqbot/settings-changed', ns);
             } catch { /* ignore */ }
             return true;
-          } catch { return false; }
+          } catch (err) {
+            noteDeliver('groupPrompt.write', false, err);
+            return false;
+          } finally {
+            if (tmp && !renamed) {
+              try { unlinkSync(tmp); } catch { /* ignore */ }
+            }
+          }
         },
       };
     })(),
@@ -728,19 +781,41 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
       const appId = String(deps.appId ?? '').trim();
       // 拿不到 dataRoot 或 appId ⇒ 能力不可用（存储按 appId 分文件，缺一个都拼不出路径）
       if (!dataRoot || !appId) return undefined;
-      const ns = String((deps.config as { settingsNs?: unknown } | undefined)?.settingsNs ?? '').trim() || DEFAULT_NS;
+      const ns = String(deps.settingsNs ?? (deps.config as { settingsNs?: unknown } | undefined)?.settingsNs ?? '').trim() || DEFAULT_NS;
       const inst = { appId, ns };
-      const keyOf = (scope: string, peerId: string): string =>
-        `qqbot:${appId}:${String(scope ?? '').trim()}:${String(peerId ?? '').trim()}`;
+      // ★ 参数校验（兔子 Minor）：只认 group/c2c，且 peerId 非空 —— 防脏键落盘
+      const keyOf = (scope: string, peerId: string): string => {
+        const sc = String(scope ?? '').trim();
+        const pid = String(peerId ?? '').trim();
+        if ((sc !== 'group' && sc !== 'c2c') || !pid) return '';
+        return `qqbot:${appId}:${sc}:${pid}`;
+      };
       return {
-        read: (scope: string, peerId: string) => getSessionPrompt(dataRoot, inst, keyOf(scope, peerId)),
-        write: (scope: string, peerId: string, opts: { mode: 'append' | 'override'; text: string; enabled?: boolean }) =>
-          setSessionPrompt(dataRoot, inst, keyOf(scope, peerId), {
+        read: (scope: string, peerId: string) => {
+          const k = keyOf(scope, peerId);
+          if (!k) return undefined;
+          return getSessionPrompt(dataRoot, inst, k);
+        },
+        write: (scope: string, peerId: string, opts: { mode: 'append' | 'override'; text: string; enabled?: boolean }) => {
+          const k = keyOf(scope, peerId);
+          if (!k) { noteDeliver('sessionPrompt.write', false, new Error(`参数非法 scope=${scope} peerId=${peerId}`)); return false; }
+          const ok = setSessionPrompt(dataRoot, inst, k, {
             mode: opts?.mode === 'override' ? 'override' : 'append',
             text: String(opts?.text ?? ''),
             enabled: opts?.enabled !== false,
-          }),
-        clear: (scope: string, peerId: string) => clearSessionPrompt(dataRoot, inst, keyOf(scope, peerId)),
+          });
+          if (!ok) noteDeliver('sessionPrompt.write', false, new Error('落盘失败（详见 session-prompt-store 日志）'));
+          return ok;
+        },
+        clear: (scope: string, peerId: string) => {
+          const k = keyOf(scope, peerId);
+          if (!k) { noteDeliver('sessionPrompt.clear', false, new Error(`参数非法 scope=${scope} peerId=${peerId}`)); return false; }
+          // 原本就不存在 ⇒ 不算失败（避免把"没配过"误报成存储异常）
+          const existed = !!getSessionPrompt(dataRoot, inst, k);
+          const ok = clearSessionPrompt(dataRoot, inst, k);
+          if (existed && !ok) noteDeliver('sessionPrompt.clear', false, new Error('落盘失败'));
+          return ok;
+        },
         list: () => listSessionPrompts(dataRoot, inst),
       };
     })(),

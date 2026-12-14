@@ -95,6 +95,8 @@ export interface ExtRunEnv {
     replyTarget?: unknown;
     /** bot 密钥（`api()` 自建 token 兜底用；给了 apiCall 就优先用 apiCall） */
     appSecret?: string;
+    /** ★ 2026-12-14：本实例的 settingsNs（扩展读写群守则要用它，否则会串到默认实例） */
+    settingsNs?: string;
     /** 带 token 的官方 API 调用（挂载点从 `manager.groupAdmin.apiCall` 取） */
     apiCall?: unknown;
     /** 插件自己的 cordis Context —— 统一能力包里的 `kernel`（"遥控器"） */

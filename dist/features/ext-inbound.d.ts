@@ -49,6 +49,8 @@ export interface ExtRunOptions {
     owners?: string[];
     /** bot 的 appId（`ctx.platform.mentioned` 的内容兜底扫描用，与 SDK mentionGate 同款判据） */
     appId?: string;
+    /** ★ 2026-12-14：本实例的 settingsNs（扩展读写群守则要用它，否则会串到默认实例） */
+    settingsNs?: string;
     /** 当前会话的发送器（发消息/发富媒体用） */
     sender?: unknown;
     /** 当前这条消息的回复目标（被动回复优先） */

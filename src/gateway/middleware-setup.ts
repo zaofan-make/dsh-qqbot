@@ -398,6 +398,7 @@ export async function setupMiddlewares(
     sender: ctx?.bot,
     replyTarget: ctx?.replyTarget,
     appSecret: config.appSecret,
+    settingsNs: config.settingsNs,   // ★ 本实例 ns（入站扩展读写群守则要用，否则串到默认实例）
     // ★ 2026-11-24（子代理审查 C2）：**必须 bind** —— 裸方法引用会让 this 丢失，
     //   调用时抛 `this.call is not a function`（实测 ctx.api 在 turnEnd 路径 100% 失败）。
     apiCall: (() => {
@@ -751,6 +752,7 @@ export async function setupMiddlewares(
         return makeExtCaps({
           dataRoot: dataRootOf(config),
           logger,
+          settingsNs: config.settingsNs,
           // ★ 2026-10-25：命令侧也必须能"点名唤醒"，否则 caps.wakeTo 恒返回 false。
           //   之前只有钩子侧（ext-hooks.ts）注入了 deps.wakeTo，命令调的 /companion test
           //   永远走"唤醒没送达"分支 —— makeExtCaps 总会给出 wakeTo 函数（所以"能力在"），

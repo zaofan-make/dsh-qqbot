@@ -84,6 +84,16 @@ export interface ExtCapsDeps {
     /** bot 凭证（api / appId / appSecret 用） */
     appId?: string;
     appSecret?: string;
+    /**
+     * ★ 2026-12-14 复审修（兔子 Major）：**本实例的 settingsNs**（`im-qqbot` / `im-qqbot-2` …）。
+     *
+     * 原来只从 `deps.config.settingsNs` 取，而多数构造入口（如 `channel-tools.ts`）传的
+     * `config` 只有 `{ appId, appSecret }` ⇒ 一律回落到 `im-qqbot` ⇒ 非默认实例的扩展
+     * 读写群守则 / 发 `qqbot/settings-changed` 全会打到**默认实例**。
+     *
+     * ⇒ 所有 `makeExtCaps()` 调用点都必须传它（`mgr.settingsNs` / `config.settingsNs`）。
+     */
+    settingsNs?: string;
     /** 主人 openid 列表（user.isOwner / owners） */
     owners?: string[];
     /** 当前会话的发送器与目标（没有 = 发送类能力不可用） */

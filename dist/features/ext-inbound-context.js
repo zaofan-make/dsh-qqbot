@@ -800,6 +800,7 @@ function decorate(ctx, s) {
             logger: s.env.logger,
             appId: s.env.appId,
             appSecret: s.env.appSecret,
+            settingsNs: s.env.settingsNs,
             owners: s.env.owners,
             sender: s.env.sender,
             replyTarget: s.env.replyTarget,

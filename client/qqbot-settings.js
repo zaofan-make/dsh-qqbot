@@ -4052,7 +4052,7 @@ function ensureV2Css() {
         api('group/target-groups', reqNs ? 'ns=' + encodeURIComponent(reqNs) : '')
           .then(function (d) {
             if (!d || !d.ok) return
-            if (state.ns !== reqNs) return
+            if ((state.ns || '') !== reqNs) return   // ⚠️ 不能写成 state.ns !== reqNs（undefined !== '' 会误丢合法回包）
             var _tgBefore = JSON.stringify(state.tgGroups || [])   // ★ 2026-12-13：数据没变就不重绘（原来每次都重绘 → 死循环）
             var host = Array.isArray(d.groups) ? d.groups : []
             var local = Array.isArray(state.tgGroups) ? state.tgGroups : []
@@ -4117,6 +4117,7 @@ function ensureV2Css() {
           if (d && d.ok && Array.isArray(d.hits) && d.hits.length) {
             state.detectedHit = d.hits[0]
             state.detectedHitNs = state.ns || ''   // ★ 记下命中时的账号归属（兔子 Major #1）
+            state.detectedHitSid = sid              // ★ 记下命中时的 Web 会话 id（兔子 Major：同账号切会话防串）
             cb(d.hits[0])
             return
           }
@@ -4209,6 +4210,13 @@ function ensureV2Css() {
       var targetNs = curNsForSp()
       var hitNs = String(hit.ns || state.detectedHitNs || '')
       if (hitNs && hitNs !== targetNs) return ''
+      // ★ 2026-12-14 复审修（兔子 Major）：同账号内切 Web 会话时，sessions.list 订阅
+      //   只刷新显隐、不更新 detectedHit ⇒ 账号校验照样过 ⇒ 会把 A 会话的 key 提交给 B。
+      //   ⇒ 比对"命中时的 SID"与"当前 SID"，不一致直接拒绝。
+      try {
+        var curSid = readCurrentSessionId()
+        if (state.detectedHitSid && curSid && state.detectedHitSid !== curSid) return ''
+      } catch (e2) { /* ignore */ }
       var appId = curAppIdForSp()
       if (!appId) return ''
       if (hit.appId && String(hit.appId) !== appId) return ''
@@ -4226,15 +4234,24 @@ function ensureV2Css() {
       return !!(sp && sp.loaded === true && key && sp.key === key && sp.ns === ns)
     }
     /**
-     * 当前会话的配置是否**已经成功读取过**。
+     * 记下正在编辑的草稿（按 ns + key 隔离）。
      *
-     * ★ 2026-12-14 复审修（兔子 Major #2）：GET 成功前 state.sessionPrompt 是 null，
-     *   单选框默认落到「跟随全局」；此时点保存会走 clearSessionPromptEntry() **发出 DELETE**
-     *   —— 把服务端可能存在的 override 直接删掉。必须等读到确定结果才允许写。
+     * ★ 2026-12-14 复审修（兔子 Minor）：`loadLocalModel()` / `loadGroups()` / `loadC2cs()`
+     *   异步完成后会调 `paintBody()` 重绘 —— 草稿只活在 DOM 里的话会被冲掉、退回已保存文本。
+     *   存进 state 后，渲染分支优先用它。
      */
-    function isSpReadyFor(key, ns) {
-      var sp = state.sessionPrompt
-      return !!(sp && sp.loaded === true && key && sp.key === key && sp.ns === ns)
+    function rememberSpDraft() {
+      if (!panel) return
+      var key = curSessionKeyForSp()
+      if (!key) return
+      var modeEl = panel.querySelector('input[name="dk-sp-mode"]:checked')
+      var textEl = panel.querySelector('#dk-sp-text')
+      state.spDraft = {
+        key: key,
+        ns: curNsForSp(),
+        mode: modeEl ? modeEl.value : 'append',
+        text: textEl ? String(textEl.value || '') : '',
+      }
     }
 
     /** 写 tip（红/绿分开）—— 每次都重新查 DOM，不缓存节点（面板会重绘） */
@@ -4364,6 +4381,7 @@ function ensureV2Css() {
                 if (cnt) cnt.textContent = String(d.entry.text || '').length + ' / ' + ((state.sessionPrompt && state.sessionPrompt.maxChars) || 2000) + ' 字'
               }
               setSpHint('✓ 已保存（下一回合生效）', false)
+              state.spDraft = null   // 已落盘 ⇒ 草稿作废（但保留用户继续编辑时新写的）
             } else {
               setSpHint('✗ 保存失败' + (d && d.error ? ': ' + d.error : ''), true)
             }
@@ -4387,6 +4405,7 @@ function ensureV2Css() {
             if (seq !== spReqSeq || curSessionKeyForSp() !== key || curNsForSp() !== reqNs) return
             if (d && d.ok) {
               state.sessionPrompt = { key: key, ns: reqNs, loaded: true, entry: null, maxChars: (state.sessionPrompt && state.sessionPrompt.maxChars) || 2000 }
+              state.spDraft = null
               syncSpDom('✓ 已恢复跟随全局', false, { syncText: true, syncMode: true })
             } else {
               setSpHint('✗ 恢复失败' + (d && d.error ? ': ' + d.error : ''), true)
@@ -5875,7 +5894,7 @@ function ensureV2Css() {
           state.ns = e.target.value; state.gid = ''; state.sendTo = ''; state.sendName = ''; state.wantPeer = null; state.msg = ''
           // ★ 2026-12-14 复审修（兔子 Major #1）：切账号必须清掉**命中归属**和 sp 状态 ——
           //   否则拿 B 的 appId 拼 A 的 peerId，保存会写进 B 的文件。
-          state.detectedHit = null; state.detectedHitNs = ''; state.sessionPrompt = null
+          state.detectedHit = null; state.detectedHitNs = ''; state.detectedHitSid = ''; state.sessionPrompt = null; state.spDraft = null
           // ★★ 4.4（第二版修正）：**切账号必须清空群管理状态** ——
           //   原来只清 gid/sendTo，而 qunLogged / qunGc / qunMembers 全留着 ⇒
           //   面板在 B 账号名下继续显示 A 的"已登录"、A 的群、A 的成员表；
@@ -6329,13 +6348,21 @@ function ensureV2Css() {
             //   否则从群 A 切到群 B 时，若 B 的 GET 还没回来（或失败），
             //   界面会一直显示 A 的守则 ⇒ 用户误点保存就把 A 的守则写到 B 上。
             var spKeyNow = curSessionKeyForSp()
-            var sp = (state.sessionPrompt && spKeyNow && state.sessionPrompt.key === spKeyNow && state.sessionPrompt.ns === curNsForSp()) ? state.sessionPrompt : null
+            var spNsNow = curNsForSp()
+            var sp = (state.sessionPrompt && spKeyNow && state.sessionPrompt.key === spKeyNow && state.sessionPrompt.ns === spNsNow) ? state.sessionPrompt : null
             var spMax = (sp && sp.maxChars) || 2000
             var spEntry = (sp && sp.entry) || null
             var spMode = (spEntry && spEntry.mode) === 'override' ? 'override' : 'append'
             var spText = (spEntry && typeof spEntry.text === 'string') ? spEntry.text : ''
             // ★ enabled:false 的条目后端实际走全局守则 ⇒ UI 必须显示为「跟随全局」（Gemini Major #3）
             var spFollow = !spEntry || spEntry.enabled === false
+            // ★ 优先用正在编辑的草稿（否则别的异步重绘会把用户的输入冲掉）
+            var spDraft = state.spDraft
+            if (spDraft && spKeyNow && spDraft.key === spKeyNow && spDraft.ns === spNsNow) {
+              spMode = (spDraft.mode === 'override') ? 'override' : 'append'
+              spText = String(spDraft.text || '')
+              spFollow = (spDraft.mode === 'follow')
+            }
             // 三选一：跟随全局 / 追加 / 覆盖
             body += '<div class="dk-row" style="gap:12px;flex-wrap:wrap;align-items:center;margin:4px 0">'
               + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:13px"><input type="radio" name="dk-sp-mode" value="follow"' + (spFollow ? ' checked' : '') + '>跟随全局</label>'
@@ -7059,13 +7086,14 @@ function ensureV2Css() {
             var cnt = panel.querySelector('#dk-sp-count')
             if (cnt) cnt.style.opacity = (mode === 'follow') ? '0.4' : '1'
           }
-          Array.prototype.forEach.call(radios, function (r) { r.onchange = function () { spModeVer += 1; sync() } })
+          Array.prototype.forEach.call(radios, function (r) { r.onchange = function () { spModeVer += 1; sync(); rememberSpDraft() } })
           sync()
         })()
         // 字数统计（保存时后端还会再截一次，这里只是让用户有感觉）
         var spText = panel.querySelector('#dk-sp-text')
         if (spText) spText.oninput = function () {
           spTextVer += 1   // ★ 记编辑版本（回包时据此决定要不要回填）
+          rememberSpDraft()
           var cnt = panel.querySelector('#dk-sp-count')
           var max = (state.sessionPrompt && state.sessionPrompt.maxChars) || 2000
           if (cnt) cnt.textContent = String(spText.value || '').length + ' / ' + max + ' 字'

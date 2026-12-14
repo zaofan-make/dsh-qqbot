@@ -4309,6 +4309,7 @@ export async function apply(ctx, opts) {
                                 logger: ctx.logger,
                                 appId: mgr?.config?.appId,
                                 appSecret: mgr?.config?.appSecret,
+                                settingsNs: mgr?.settingsNs, // ★ 本实例的 ns（非默认实例别串到 im-qqbot）
                                 owners: ownerWhitelistOf(mgr),
                                 // 2026-10-25：按 docs/extension-contract.md §2 补齐 user / peer 命名空间（见下方），
                                 //   并额外给一个**顶层 isOwner 布尔值** —— 这是最省事的判据，

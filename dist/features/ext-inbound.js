@@ -316,6 +316,7 @@ function runEnvOf(opts, logger) {
         ...(opts?.sender !== undefined ? { sender: opts.sender } : {}),
         ...(opts?.replyTarget !== undefined ? { replyTarget: opts.replyTarget } : {}),
         ...(opts?.appSecret ? { appSecret: String(opts.appSecret) } : {}),
+        ...(opts?.settingsNs ? { settingsNs: String(opts.settingsNs) } : {}), // ★ 本实例 ns（扩展读写群守则要用）
         ...(opts?.apiCall !== undefined ? { apiCall: opts.apiCall } : {}),
         ...(opts?.kernel !== undefined ? { kernel: opts.kernel } : {}),
         ...(opts?.resolveAgent ? { resolveAgent: opts.resolveAgent } : {}),

@@ -172,6 +172,8 @@ export interface ExtRunOptions {
   owners?: string[];
   /** bot 的 appId（`ctx.platform.mentioned` 的内容兜底扫描用，与 SDK mentionGate 同款判据） */
   appId?: string;
+    /** ★ 2026-12-14：本实例的 settingsNs（扩展读写群守则要用它，否则会串到默认实例） */
+    settingsNs?: string;
 
   // ── ★ 2026-10-12 主人定「能力面对齐」：统一能力包（features/ext-capabilities.ts）的输入 ──
   //    入站扩展要和另外四套（自定义命令 / 扩展工具 / botplay 卡片 / 启动钩子）拿到**同一套**
@@ -542,6 +544,7 @@ function runEnvOf(opts: ExtRunOptions | undefined, logger: Logger): ExtRunEnv {
     ...(opts?.sender !== undefined ? { sender: opts.sender } : {}),
     ...(opts?.replyTarget !== undefined ? { replyTarget: opts.replyTarget } : {}),
     ...(opts?.appSecret ? { appSecret: String(opts.appSecret) } : {}),
+    ...(opts?.settingsNs ? { settingsNs: String(opts.settingsNs) } : {}),   // ★ 本实例 ns（扩展读写群守则要用）
     ...(opts?.apiCall !== undefined ? { apiCall: opts.apiCall } : {}),
     ...(opts?.kernel !== undefined ? { kernel: opts.kernel } : {}),
     ...(opts?.resolveAgent ? { resolveAgent: opts.resolveAgent } : {}),

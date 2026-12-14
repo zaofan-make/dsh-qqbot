@@ -1245,6 +1245,7 @@ export async function bootstrapGateway(
         logger,
         appId: String(config.appId ?? ''),
         appSecret: String(config.appSecret ?? ''),
+        settingsNs: config.settingsNs,
         sender: sender as never,
         replyTarget,
         scope,

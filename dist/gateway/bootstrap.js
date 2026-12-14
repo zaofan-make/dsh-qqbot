@@ -1238,6 +1238,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                 logger,
                 appId: String(config.appId ?? ''),
                 appSecret: String(config.appSecret ?? ''),
+                settingsNs: config.settingsNs,
                 sender: sender,
                 replyTarget,
                 scope,
