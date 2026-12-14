@@ -34,6 +34,7 @@ import { offloadHistoryImages } from '../features/image-offload.js';
 import { replaceImagePathsInSurface } from '../features/image-path-surface.js';
 // ★ 2026-11-26：pre-step 兜底把 QQ 图片 URL 换成本地路径（后台下载完的在回合开始那一刻生效）
 import { lookupImagePath } from '../features/image-path-cache.js';
+import { composeRules, getSessionPrompt } from '../features/session-prompt-store.js';
 
 /**
  * 分段压缩（2026-11-06）：**边界每次现算** —— 取"最后一条 assistant/message 之后"，
@@ -2677,14 +2678,29 @@ export class SessionManager {
             }
           }
         } catch (e) { this.logger?.debug?.('[contextless] 统一交付异常(已忽略): ' + (e instanceof Error ? e.message : String(e))); }
-        const rules = this.readLiveGroupPromptForNs(ns);
+        const globalRules = this.readLiveGroupPromptForNs(ns);
+        // ★ 单会话群守则（2026-12-14 需求 B）：在全局守则之上叠一层会话级覆盖。
+        //   ⚠️ 只合并 `groupPrompt`，不动下面的 FIXED_CHANNEL_CONTEXT / refCtx ——
+        //      那两块是机器人基础渠道协议（@人语法 / 富媒体标记 / 引用写法），
+        //      覆盖掉会直接坏功能。
+        //   `recMemo` 提前到这里算：它和下面的小传注入用的是同一个 findByAgent 结果，
+        //      多算一次会多一次线性查找（pre-step 是热路径）。
+        const recMemo = agent ? this.findByAgent(agent as never) : undefined;
+        const sessionKeyForPrompt = String(recMemo?.sessionKey ?? '');
+        const sessionPromptEntry = sessionKeyForPrompt
+          ? getSessionPrompt(
+              this.resolveDataRootSmart(),
+              { appId: this.config.appId, ns },
+              sessionKeyForPrompt,
+            )
+          : undefined;
+        const rules = composeRules(globalRules, sessionPromptEntry);
         // 引用消息指令(2026-09-13 主人定): 开关关闭时不注入
         const refCtx = this.config.messageReference === false ? '' : REFERENCE_CONTEXT;
         // 群友小传(2026-09-13 主人定): 复用这条**已验证**的 pre-step 注入通道 ——
         //   ctx.systemPrompt.context() 那条在新宿主上没生效(无日志), 走这里最稳(群守则就是这么注入的)。
         //   TTL 90s: inbound 算好的那一行过期就自动不再注入。
         // ⚠️ 2026-11-10 修：小传按会话隔离 —— 只取**本会话**那一条，否则会串群
-        const recMemo = agent ? this.findByAgent(agent as never) : undefined;
         const memoKey = recMemo?.sessionKey ?? '';
         let memoLine = '';
         // ★ 2026-11-10 主人指正：**逐行判重**，不是拿整段的前 40 字符当指纹 ——
@@ -2807,7 +2823,13 @@ export class SessionManager {
         //   ⇒ 每个 pre-step 都重注整段群守则(~1910 字符)，副本作为 user/message 留在 surface
         //   里被长期重放，每步都在白烧 token。
         //   改用**群守则内容指纹**判重：内容没变就不再注；群守则改了会自动重注一次。
-        const rulesFp = (rules.trim() || FIXED_CHANNEL_CONTEXT.trim()).slice(0, 60);
+        // ★ 2026-12-14 修（需求 B · 单会话群守则）：
+        //   原来用 `rulesFp = (rules||FIXED).slice(0, 60)` 当指纹，有两个真问题：
+        //     ① **只截前 60 字符** ⇒ 用户改的是第 61 字之后的内容时，指纹不变 ⇒ 不会重注 ⇒ 改了不生效；
+        //     ② 正序 `some()` 在 **A→B→A 回退** 时会命中更早的 A ⇒ 跳过重注 ⇒
+        //        模型最后看到的是 B 而不是改回来的 A。
+        //   改成：拿**完整 text**（含 `<system-reminder>` 包装）与「最后一条」严格相等比对。
+        //   0 额外 token、支持改任意位置、支持 A→B→A 回退、老会话零重复注入。
         let skipGroupRules = false;   // 群守则已在上下文里 → 只跳过它，不影响智能提示注入
         // ★ 2026-10-01 正解：把「话题判断 + 备忘」拼进群守则这条 body —— 与它**共用同一套去重**
         //   （下面的 inBatch + surface 历史比对）。人家先前的独立注入靠 step/turn/时间窗判重，
@@ -2825,33 +2847,45 @@ export class SessionManager {
           content: [{ type: 'text', text }],
           source: { kind: 'qqbot:group-rules', form: 'instructions', ns },
         };
-        // 去重(靠 KV cache): 本次 messages 已含同 ns+同内容 → 不重复
-        const inBatch = dec.messages.some((m: unknown) => {
-          const mm = m as { source?: { kind?: string; ns?: string }; content?: { type?: string; text?: string }[] };
-          // ⚠️ 只比对固定部分（备忘会变），否则每轮都被判成'新内容'而重复注入
-              return mm?.source?.kind === 'qqbot:group-rules' && mm.source.ns === ns
-                && String(mm.content?.[0]?.text ?? '').includes(rulesFp);
-        });
+        // 去重(靠 KV cache): 本批 messages 里**最后一条**同 ns 的群守则与本次完全一致 → 不重复
+        //   ⚠️ 必须倒序 + 严格相等（见上面 2026-12-14 的说明）
+        const inBatch = (() => {
+          for (let i = dec.messages.length - 1; i >= 0; i -= 1) {
+            const mm = dec.messages[i] as {
+              source?: { kind?: string; ns?: string };
+              content?: { type?: string; text?: string }[];
+            };
+            if (mm?.source?.kind !== 'qqbot:group-rules') continue;
+            if (mm.source.ns !== ns) continue;
+            return String(mm.content?.[0]?.text ?? '') === text;
+          }
+          return false;
+        })();
         // ⚠️ dsh 0.1.6 起 `eventAt / snapshotEvents / ownEvents` 被标记 @deprecated（官方措辞：
         //    "既有逻辑可暂不迁移，但不允许新增调用"）。此处是 2026-09 就存在的**既有只读遍历**，
         //    故按官方说明保留；后续若要迁移，方向是 surface 投影 / 异步事件流。
         //    判空写法保证在旧宿主(无 eventAt)上也安全降级。
         if (!inBatch && agent?.session?.surface?.nodes && agent.session.eventAt) {
-          // 会话 surface 历史已有同 ns+同内容 → 靠 KV cache, 不重复注入
-          for (const seq of agent.session.surface.nodes) {
+          // 会话 surface 历史里**最后一条**同 ns 的群守则与本次完全一致 → 靠 KV cache, 不重复注入
+          //   ⚠️ 倒序 + 只比最后一条：正序会在 A→B→A 回退时命中旧 A
+          const seqs = agent.session.surface.nodes;
+          for (let i = seqs.length - 1; i >= 0; i -= 1) {
+            const seq = seqs[i];
+            if (seq === undefined) continue;   // noUncheckedIndexedAccess
             const ev = agent.session.eventAt(seq) as
               | { type?: string; data?: { source?: { kind?: string; ns?: string }; content?: { type?: string; text?: string }[] } }
               | undefined;
-            if (ev?.type === 'user/message'
-              && ev.data?.source?.kind === 'qqbot:group-rules'
-              && ev.data.source.ns === ns
-              && String(ev.data.content?.[0]?.text ?? '').includes(rulesFp)) {
+            if (ev?.type !== 'user/message') continue;
+            if (ev.data?.source?.kind !== 'qqbot:group-rules') continue;
+            if (ev.data.source.ns !== ns) continue;
+            // 找到最后一条群守则 —— 命中与否都在这里收手
+            if (String(ev.data.content?.[0]?.text ?? '') === text) {
               // ⚠️ 2026-10-01：原来这里直接 return decision —— 但群守则每轮都在，
               //   于是从第二回合起整轮注入都被吞掉（智能提示也跟着丢，实测"话题判断"事件恒为 0）。
               //   改为：只跳过群守则这一条，继续往下走（ctxSmartText 照常注入）。
               skipGroupRules = true;
-              break;
             }
+            break;
           }
         }
         if (inBatch) skipGroupRules = true;   // 同上：只跳过群守则那条
