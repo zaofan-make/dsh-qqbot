@@ -98,6 +98,8 @@ export interface RunStartupHooksOptions {
   appId?: string;
   /** bot 的 AppSecret（同上） */
   appSecret?: string;
+  /** ★ 2026-12-14：本实例的 settingsNs（`im-qqbot` / `im-qqbot-2` …）—— 扩展读写群守则要用它，否则会串到默认实例 */
+  settingsNs?: string;
   /**
    * ★★ 4.2（第二版修正）：本次启动的**代次标识**（bootstrapGateway 每次新建一个对象）。
    *
@@ -376,6 +378,7 @@ export async function runStartupHooks(opts: RunStartupHooksOptions): Promise<Hoo
         //   wakeTo：钩子没有“当前消息”，只能显式点名目标会话（见 RunStartupHooksOptions）。
         appId: opts.appId,
         appSecret: opts.appSecret,
+        settingsNs: opts.settingsNs,
         owners: opts.owners,
         wakeTo: opts.wakeTo,
       });

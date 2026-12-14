@@ -262,6 +262,7 @@ export async function runStartupHooks(opts) {
                 //   wakeTo：钩子没有“当前消息”，只能显式点名目标会话（见 RunStartupHooksOptions）。
                 appId: opts.appId,
                 appSecret: opts.appSecret,
+                settingsNs: opts.settingsNs,
                 owners: opts.owners,
                 wakeTo: opts.wakeTo,
             });

@@ -4052,7 +4052,7 @@ function ensureV2Css() {
         api('group/target-groups', reqNs ? 'ns=' + encodeURIComponent(reqNs) : '')
           .then(function (d) {
             if (!d || !d.ok) return
-            if ((state.ns || '') !== reqNs) return
+            if ((state.ns || '') !== reqNs) return   // ⚠️ 不能写成 state.ns !== reqNs（undefined !== '' 会误丢合法回包）
             var _tgBefore = JSON.stringify(state.tgGroups || [])   // ★ 2026-12-13：数据没变就不重绘（原来每次都重绘 → 死循环）
             var host = Array.isArray(d.groups) ? d.groups : []
             var local = Array.isArray(state.tgGroups) ? state.tgGroups : []
@@ -4116,6 +4116,8 @@ function ensureV2Css() {
         api('session-lookup', 'sessionId=' + encodeURIComponent(sid)).then(function (d) {
           if (d && d.ok && Array.isArray(d.hits) && d.hits.length) {
             state.detectedHit = d.hits[0]
+            state.detectedHitNs = state.ns || ''   // ★ 记下命中时的账号归属（兔子 Major #1）
+            state.detectedHitSid = sid              // ★ 记下命中时的 Web 会话 id（兔子 Major：同账号切会话防串）
             cb(d.hits[0])
             return
           }
@@ -4162,6 +4164,339 @@ function ensureV2Css() {
     //   否则 load 回来后只改了勾选，`segkeep/segscore` 的 disabled 还停在渲染时的旧状态
     //   （首次打开面板、会话已开分段压缩时，两个输入框是灰的，用户点不进去）。
     var syncCtxlessMode = null
+    // ── 📝 单会话群守则(2026-12-14 需求 B)────────────────────────────
+    //   存储在后端的 session-prompt-store（按 appId 分文件，多实例隔离）。
+    //   这里只负责：拼 sessionKey → 读 → 写 → 删。
+    /** 当前实例的 appId（用于拼 sessionKey；拿不到就空串） */
+    /**
+     * 本页操作的实例 ns。
+     *
+     * ★ 2026-12-14 复审修（Gemini Major）：原来 `curAppIdForSp()` 内部兜底了
+     *   `state.ns` 为空的情况（取唯一实例 / 'im-qqbot'），但三个请求函数发的却是
+     *   `var reqNs = curNsForSp()` —— **两处口径分叉**。
+     *   后果：只有一个启用实例且它不叫 'im-qqbot'（如只剩 im-qqbot-2）、而 state.ns
+     *   还没选中时，前端拿 im-qqbot-2 的 appId 拼 sessionKey，请求却传 ns=''，
+     *   后端会默认落回 'im-qqbot' ⇒ 要么 404，要么把 im-qqbot-2 的 key 写进 im-qqbot 的文件。
+     *   ⇒ 抽成这个函数，取 appId 和发请求**共用同一份 ns**。
+     */
+    function curNsForSp() {
+      var list = state.accts || []
+      return state.ns || (list.length === 1 && list[0] ? list[0].id : 'im-qqbot')
+    }
+    function curAppIdForSp() {
+      var list = state.accts || []
+      var targetNs = curNsForSp()
+      for (var i = 0; i < list.length; i += 1) {
+        if (list[i] && list[i].id === targetNs) {
+          var raw = String(list[i].appId || '').trim()
+          // ★ 环境变量占位值不能拿来拼 sessionKey（会拼出 qqbot:__FROM_ENV__:... 脏键）
+          //   已知边界：纯靠 QQBOT_APPID 跑的账号在这里会被判"无 appId"（UI 提示去配账号）。
+          if (!raw || raw === '__FROM_ENV__' || raw.indexOf('process.env') === 0) return ''
+          return raw
+        }
+      }
+      return ''
+    }
+    /**
+     * 当前会话的 sessionKey（`qqbot:${appId}:${scope}:${peerId}`）。
+     * ⚠️ 与后端 session-manager.ts:907 的拼法**必须完全一致** —— 否则读写的不是同一条记录。
+     */
+    function curSessionKeyForSp() {
+      var hit = state.detectedHit
+      if (!hit || !hit.peerId) return ''
+      // ★ 2026-12-14 复审修（兔子 Major #1）：先校验"命中归属"与"当前账号"一致。
+      //   切账号只改 state.ns、不清 detectedHit 时，会拿 B 的 appId 拼 A 的 peerId
+      //   ⇒ 保存直接写进 B 的会话配置文件，A 的配置纹丝不动。
+      var targetNs = curNsForSp()
+      var hitNs = String(hit.ns || state.detectedHitNs || '')
+      if (hitNs && hitNs !== targetNs) return ''
+      // ★ 2026-12-14 复审修（兔子 Major）：同账号内切 Web 会话时，sessions.list 订阅
+      //   只刷新显隐、不更新 detectedHit ⇒ 账号校验照样过 ⇒ 会把 A 会话的 key 提交给 B。
+      //   ⇒ 比对"命中时的 SID"与"当前 SID"，不一致直接拒绝。
+      try {
+        var curSid = readCurrentSessionId()
+        if (state.detectedHitSid && curSid && state.detectedHitSid !== curSid) return ''
+      } catch (e2) { /* ignore */ }
+      var appId = curAppIdForSp()
+      if (!appId) return ''
+      if (hit.appId && String(hit.appId) !== appId) return ''
+      return 'qqbot:' + appId + ':' + hit.scope + ':' + hit.peerId
+    }
+    /**
+     * 当前会话的配置是否**已经成功读取过**。
+     *
+     * ★ 2026-12-14 复审修（兔子 Major #2）：GET 成功前 state.sessionPrompt 是 null，
+     *   单选框默认落到「跟随全局」；此时点保存会走 clearSessionPromptEntry() **发出 DELETE**
+     *   —— 把服务端可能存在的 override 直接删掉。必须等读到确定结果才允许写。
+     */
+    function isSpReadyFor(key, ns) {
+      var sp = state.sessionPrompt
+      return !!(sp && sp.loaded === true && key && sp.key === key && sp.ns === ns)
+    }
+    /**
+     * 记下正在编辑的草稿（按 ns + key 隔离）。
+     *
+     * ★ 2026-12-14 复审修（兔子 Minor）：`loadLocalModel()` / `loadGroups()` / `loadC2cs()`
+     *   异步完成后会调 `paintBody()` 重绘 —— 草稿只活在 DOM 里的话会被冲掉、退回已保存文本。
+     *   存进 state 后，渲染分支优先用它。
+     */
+    /**
+     * 记下正在编辑的草稿（按 ns + key 隔离，**分别标脏**）。
+     *
+     * ★ 2026-12-14 复审修（兔子 Minor）：必须区分「改过模式」和「改过正文」——
+     *   首次 GET 还没回来时用户先点了「追加到全局」，若把尚未加载的空正文也当草稿，
+     *   就会拦住服务器正文 X 的回填，一点保存就拿空串把 X 覆盖了。
+     */
+    function rememberSpDraft(part) {
+      if (!panel) return
+      var key = curSessionKeyForSp()
+      if (!key) return
+      var ns = curNsForSp()
+      var prev = currentSpDraft(key, ns)
+      var next = prev
+        ? { key: key, ns: ns, modeDirty: !!prev.modeDirty, mode: prev.mode, textDirty: !!prev.textDirty, text: prev.text }
+        : { key: key, ns: ns, modeDirty: false, mode: 'append', textDirty: false, text: '' }
+      if (part === 'mode') {
+        var modeEl = panel.querySelector('input[name="dk-sp-mode"]:checked')
+        next.modeDirty = true
+        next.mode = modeEl ? modeEl.value : 'follow'
+      } else if (part === 'text') {
+        var textEl = panel.querySelector('#dk-sp-text')
+        next.textDirty = true
+        next.text = textEl ? String(textEl.value || '') : ''
+      }
+      state.spDraft = next
+    }
+
+    /** 取「命中当前 key + ns」的草稿（没有就 null）—— 兔子 Minor：多处判据统一走它 */
+    function currentSpDraft(key, ns) {
+      var d = state.spDraft
+      return (d && key && d.key === key && d.ns === ns) ? d : null
+    }
+    /** 写 tip（红/绿分开）—— 每次都重新查 DOM，不缓存节点（面板会重绘） */
+    function setSpHint(msg, isErr) {
+      var hint = panel ? panel.querySelector('#dk-sp-hint') : null
+      if (!hint) return
+      hint.style.color = isErr ? '#e03131' : '#2f9e44'
+      hint.textContent = msg
+    }
+    /** sp 请求序号：防止慢请求晚到覆盖新会话的状态（Gemini Major #2） */
+    /** 读序号：只用于丢弃过期的 GET（原来与写共用 ⇒ 后台重绘的 GET 会作废飞行中的 DELETE） */
+     var spLoadSeq = 0
+    /** 写序号：保存 / 删除共用 */
+     var spWriteSeq = 0
+    /** 渲染时暂存的正文（重绘后由 bindBodyEvents 用 .value 回填，避免首个换行被 textarea 吞掉） */
+     var spRenderText = ''
+    /**
+     * 纯 DOM 同步（**不碰 paintBody**）。
+     *
+     * ⚠️ 2026-12-14 复审修（Gemini P0）：原来 loadSessionPrompt / clearSessionPromptEntry
+     *   在回调里调 paintBody() —— 而 paintBody() 又会调 bindBodyEvents()，后者再调
+     *   loadSessionPrompt() ⇒ **无限循环请求 + 死命重绘 DOM**，输入框刚敲字就被刷空。
+     *   改成只同步 DOM：不失焦、不丢提示、也不触发重绘。
+     *
+     * @param hintText 传 undefined = 不动提示；传 '' = 清空
+     * @param isErr    true = 红字
+     */
+    function syncSpDom(hintText, isErr, opts) {
+      var opt = opts || {}
+      var syncText = opt.syncText !== false   // 默认 true；传 false = 不动 textarea
+      var syncMode = opt.syncMode !== false
+      if (!panel || !open || state.tab !== 'session' || (state.stTab || 'lm') !== 'sp') return
+      var key = curSessionKeyForSp()
+      // ★ 只渲染"当前会话"的那份 —— 否则从群 A 切到群 B 时会闪出 A 的守则
+      var sp = (state.sessionPrompt && state.sessionPrompt.key === key && state.sessionPrompt.ns === curNsForSp()) ? state.sessionPrompt : null
+      var max = (sp && sp.maxChars) || 2000
+      var entry = (sp && sp.entry) || null
+      // ★ enabled:false 的条目后端实际走全局守则 ⇒ UI 必须显示为「跟随全局」（否则欺骗用户）
+      var follow = !entry || entry.enabled === false
+      var mode = follow ? 'follow' : (entry.mode === 'override' ? 'override' : 'append')
+      var text = (entry && typeof entry.text === 'string') ? entry.text : ''
+
+      if (syncMode) {
+        Array.prototype.forEach.call(panel.querySelectorAll('input[name="dk-sp-mode"]'), function (r) {
+          r.checked = (r.value === mode)
+        })
+        var ta0 = panel.querySelector('#dk-sp-text')
+        if (ta0) ta0.disabled = follow
+      }
+      var ta = panel.querySelector('#dk-sp-text')
+      if (ta) {
+        if (syncText) ta.value = text
+        ta.maxLength = max
+      }
+      var cnt = panel.querySelector('#dk-sp-count')
+      if (cnt) {
+        // 字数按**框里真实内容**算（用户可能正在编辑）
+        cnt.textContent = String(ta ? ta.value : text).length + ' / ' + max + ' 字'
+        // ★ 兔子 Minor：按当前勾选的 radio 判，而不是服务端 follow（否则 syncMode=false 时字数区会莫名变灰）
+        var selNow = panel.querySelector('input[name="dk-sp-mode"]:checked')
+        cnt.style.opacity = (selNow && selNow.value === 'follow') ? '0.4' : '1'
+      }
+      // 保存按钮可用态（GET 回来前是 disabled）
+      var sb = panel.querySelector('#dk-sp-save')
+      if (sb) sb.disabled = !isSpReadyFor(key, curNsForSp())
+      if (hintText !== undefined) setSpHint(hintText, isErr)
+    }
+    /** 编辑版本号：GET/POST 回包时只对"用户没再改过"的控件回填（兔子 Minor #3） */
+    var spTextVer = 0
+    var spModeVer = 0
+    /** 同会话写操作串行队列：防止 POST 与 DELETE 服务端乱序（兔子 Minor #4） */
+    var spWriteChains = {}
+    function enqueueSpWrite(chainKey, task) {
+      var prev = spWriteChains[chainKey] || Promise.resolve()
+      var next = prev.catch(function () {}).then(task)
+      spWriteChains[chainKey] = next
+      next.catch(function () {}).then(function () {
+        if (spWriteChains[chainKey] === next) delete spWriteChains[chainKey]
+      })
+      return next
+    }
+    function loadSessionPrompt() {
+      var key = curSessionKeyForSp()
+      var reqNs = curNsForSp()
+      // ★ 兔子 Minor：**读写序号分开** —— 原来共用 spReqSeq，后台重绘触发的 GET
+      //   会把飞行中的 DELETE 响应作废，导致草稿不被清理、提示不更新。
+      var lSeq = ++spLoadSeq
+      var wSnap = spWriteSeq
+      // ★ 记下发起时的编辑版本 —— 回包时若用户已经改过，就别覆盖他的草稿
+      var snapText = spTextVer
+      var snapMode = spModeVer
+      if (!key) {
+        state.sessionPrompt = null
+        syncSpDom('✗ 需要先切到与 bot 的群/私聊（顶栏「当前会话」要命中，且账号要配好 appId）', true)
+        return
+      }
+      var q = 'ns=' + encodeURIComponent(reqNs) + '&sessionKey=' + encodeURIComponent(key)
+      // ★ 兔子 Minor：GET 要**等同一会话的写操作结算**再发 —— 否则可能读到写之前的旧值。
+      var chainKey = reqNs + '|' + key
+      var pending = spWriteChains[chainKey] || Promise.resolve()
+      pending.catch(function () {}).then(function () {
+        // 等待期间：有新的 GET / 有新的写 / 会话换了 / 账号换了 ⇒ 这次别发了
+        if (lSeq !== spLoadSeq || wSnap !== spWriteSeq || curSessionKeyForSp() !== key || curNsForSp() !== reqNs) return
+        // ★ 兔子 Minor：api() 在网络报错 / 非 JSON 时会 `.catch(() => null)` 返回 null ——
+        //   **不能**让它和"跳过过期请求"共用同一条 null 短路，否则读失败会被静默吞掉：
+        //   不报错、不清状态、保存按钮仍可点。⇒ 嵌进内层 .then，两种语义各自分明。
+        return api('session-prompt', q).then(function (d) {
+          // ★ 四重校验：读序号最新 + 写序号未变 + 会话没变 + 账号没变
+          if (lSeq !== spLoadSeq || wSnap !== spWriteSeq || curSessionKeyForSp() !== key || curNsForSp() !== reqNs) return
+          if (!d || d.error) {
+            state.sessionPrompt = null
+            setSpHint('✗ 读取失败: ' + ((d && d.error) || '未知错误'), true)
+            // ★ 兔子边界：二次进入页签且读失败时，按钮要保持灰（入口守卫挡住，但视觉别骗人）
+            var sbErr = panel ? panel.querySelector('#dk-sp-save') : null
+            if (sbErr) sbErr.disabled = true
+            return
+          }
+          state.sessionPrompt = { key: key, ns: reqNs, loaded: true, entry: d.entry || null, maxChars: d.maxChars || 2000 }
+          // ★ 分别按"正文脏 / 模式脏"判是否回填（兔子 Minor）：
+          //   只改过模式 ⇒ 仍应加载未编辑的正文；只改过正文 ⇒ 仍应加载服务端的模式。
+          var draft = currentSpDraft(key, reqNs)
+          var hintEl = panel ? panel.querySelector('#dk-sp-hint') : null
+          // ★ 兔子二阶细节：排在写后面的 GET 成功后，别把「✓ 已恢复跟随全局」「✓ 已保存」擦空
+          var keepOk = !!(hintEl && hintEl.textContent && hintEl.textContent.indexOf('✓') === 0)
+          syncSpDom(keepOk ? undefined : '', false, {
+            syncText: !(draft && draft.textDirty) && spTextVer === snapText,
+            syncMode: !(draft && draft.modeDirty) && spModeVer === snapMode,
+          })
+        })
+      }).catch(function () { /* ignore */ })
+    }
+    function saveSessionPromptEntry() {
+      var key = curSessionKeyForSp()
+      var reqNs = curNsForSp()
+      if (!key) { setSpHint('✗ 当前会话不是 QQ 会话', true); return }
+      // ★ 兔子 Major #2：没读到配置前不许写（否则会把未加载态当成「跟随全局」发 DELETE）
+      if (!isSpReadyFor(key, reqNs)) { setSpHint('✗ 尚未读取到当前会话配置，暂不能保存', true); return }
+      var modeEl = panel ? panel.querySelector('input[name="dk-sp-mode"]:checked') : null
+      var textEl = panel ? panel.querySelector('#dk-sp-text') : null
+      var mode = modeEl ? modeEl.value : 'follow'
+      var text = textEl ? String(textEl.value || '') : ''
+      if (mode === 'follow') { clearSessionPromptEntry(); return }
+      // ★ 写序号：写作废更早的 GET（但不作废别的写）
+      var wSeq = ++spWriteSeq
+      spLoadSeq += 1
+      var snapText = spTextVer
+      var snapMode = spModeVer
+      setSpHint('保存中…', false)
+      // ★ 串行队列：同一会话的写操作严格按发出顺序执行
+      enqueueSpWrite(reqNs + '|' + key, function () {
+        return apiPost('session-prompt', { ns: reqNs, sessionKey: key, mode: mode, text: text, enabled: true })
+          .then(function (d) {
+            if (wSeq !== spWriteSeq || curSessionKeyForSp() !== key || curNsForSp() !== reqNs) return
+            if (d && d.ok) {
+              state.sessionPrompt = { key: key, ns: reqNs, loaded: true, entry: d.entry || { mode: mode, text: text, enabled: true }, maxChars: (state.sessionPrompt && state.sessionPrompt.maxChars) || 2000 }
+              // ★ 回显后端真实落盘内容：只当"用户没再改过框"且"后端确实改了正文"时才回写
+              var ta = panel ? panel.querySelector('#dk-sp-text') : null
+              if (d.entry && ta && spTextVer === snapText && ta.value === text && d.entry.text !== text) {
+                ta.value = d.entry.text
+                var cnt = panel ? panel.querySelector('#dk-sp-count') : null
+                if (cnt) cnt.textContent = String(d.entry.text || '').length + ' / ' + ((state.sessionPrompt && state.sessionPrompt.maxChars) || 2000) + ' 字'
+              }
+              setSpHint('✓ 已保存（下一回合生效）', false)
+              // ★ 兔子 Minor：只在请求期间没再编辑时才作废草稿，否则会把新敲的字一起清掉
+              if (spTextVer === snapText && spModeVer === snapMode && currentSpDraft(key, reqNs)) state.spDraft = null
+            } else {
+              setSpHint('✗ 保存失败' + (d && d.error ? ': ' + d.error : ''), true)
+            }
+          }).catch(function () {
+            if (wSeq !== spWriteSeq || curSessionKeyForSp() !== key || curNsForSp() !== reqNs) return
+            setSpHint('✗ 网络异常', true)
+          })
+      })
+    }
+    function clearSessionPromptEntry() {
+      var key = curSessionKeyForSp()
+      var reqNs = curNsForSp()
+      if (!key) { setSpHint('✗ 当前会话不是 QQ 会话', true); return }
+      var wSeq = ++spWriteSeq
+      spLoadSeq += 1
+      var snapText = spTextVer
+      var snapMode = spModeVer
+      setSpHint('删除中…', false)
+      // ★ 串行队列：DELETE 会等前一个 POST 响应结束才发出
+      enqueueSpWrite(reqNs + '|' + key, function () {
+        return fetch('api/qqbot-settings/session-prompt?ns=' + encodeURIComponent(reqNs) + '&sessionKey=' + encodeURIComponent(key), { method: 'DELETE' })
+          .then(function (r) { return r.json().catch(function () { return null }) })
+          .then(function (d) {
+            if (wSeq !== spWriteSeq || curSessionKeyForSp() !== key || curNsForSp() !== reqNs) return
+            if (d && d.ok) {
+              // ★ 兔子 Minor：**先取旧基线**（下一行就把 entry 换成 null 了）
+              var prevEntry = (state.sessionPrompt && state.sessionPrompt.key === key && state.sessionPrompt.ns === reqNs)
+                ? state.sessionPrompt.entry : null
+              state.sessionPrompt = { key: key, ns: reqNs, loaded: true, entry: null, maxChars: (state.sessionPrompt && state.sessionPrompt.maxChars) || 2000 }
+              var edited = (spTextVer !== snapText || spModeVer !== snapMode)
+              if (!edited) {
+                if (currentSpDraft(key, reqNs)) state.spDraft = null
+              } else {
+                // ★ 兔子 Minor：DELETE 把基线换成了 null，而草稿可能只标了一半脏 ——
+                //   只改正文时 modeDirty=false，重绘会从 null 读成「跟随全局」并禁用输入框；
+                //   只切模式时 textDirty=false，未标脏的正文会被清空。
+                //   ⇒ 在这里把「旧基线 + 当前草稿」合成为**完整草稿**（两侧都标脏），
+                //     重绘后仍显示用户最后看到的模式与正文，文本保持可编辑。
+                var prevDraft = currentSpDraft(key, reqNs)
+                var prevFollow = !prevEntry || prevEntry.enabled === false
+                var baseMode = prevFollow ? 'follow' : (prevEntry.mode === 'override' ? 'override' : 'append')
+                var baseText = (prevEntry && typeof prevEntry.text === 'string') ? prevEntry.text : ''
+                state.spDraft = {
+                  key: key,
+                  ns: reqNs,
+                  modeDirty: true,
+                  mode: (prevDraft && prevDraft.modeDirty) ? prevDraft.mode : baseMode,
+                  textDirty: true,
+                  text: (prevDraft && prevDraft.textDirty) ? String(prevDraft.text || '') : baseText,
+                }
+              }
+              syncSpDom(edited ? '✓ 已恢复跟随全局（框内草稿未保存）' : '✓ 已恢复跟随全局', false, { syncText: !edited, syncMode: !edited })
+            } else {
+              setSpHint('✗ 恢复失败' + (d && d.error ? ': ' + d.error : ''), true)
+            }
+          }).catch(function () {
+            if (wSeq !== spWriteSeq || curSessionKeyForSp() !== key || curNsForSp() !== reqNs) return
+            setSpHint('✗ 网络异常', true)
+          })
+      })
+    }
     function loadCtxless() {
       var on = panel ? panel.querySelector('#dk-ctxless-on') : null
       // ⚠️ 绑定不在这里做 —— 面板每次重绘 DOM 都是新的，直接绑会"第二次按不动"。
@@ -5638,6 +5973,9 @@ function ensureV2Css() {
         h.querySelector('#dk-close').onclick = function () { closePanel(); ball.style.display = 'block' }
         h.querySelector('#dk-ns').onchange = function (e) {
           state.ns = e.target.value; state.gid = ''; state.sendTo = ''; state.sendName = ''; state.wantPeer = null; state.msg = ''
+          // ★ 2026-12-14 复审修（兔子 Major #1）：切账号必须清掉**命中归属**和 sp 状态 ——
+          //   否则拿 B 的 appId 拼 A 的 peerId，保存会写进 B 的文件。
+          state.detectedHit = null; state.detectedHitNs = ''; state.detectedHitSid = ''; state.sessionPrompt = null; state.spDraft = null
           // ★★ 4.4（第二版修正）：**切账号必须清空群管理状态** ——
           //   原来只清 gid/sendTo，而 qunLogged / qunGc / qunMembers 全留着 ⇒
           //   面板在 B 账号名下继续显示 A 的"已登录"、A 的群、A 的成员表；
@@ -5685,7 +6023,7 @@ function ensureV2Css() {
       function sessionSubTabs() {
         var st = state.stTab || 'lm'
         return '<div class="dk-row" style="gap:4px;margin:4px 0 6px;flex-wrap:wrap;border-bottom:1px dashed #e2d9ff;padding-bottom:6px">'
-          + [['lm', '🧠 智能回复'], ['cl', '🚫 无上下文'], ['blank', '📄 空白样板(备用)']]
+          + [['lm', '🧠 智能回复'], ['cl', '🚫 无上下文'], ['sp', '📝 群守则'], ['blank', '📄 空白样板(备用)']]
             .map(function (s) {
               return '<button class="dk-btn' + (st === s[0] ? ' on' : '') + '" data-sttab="' + s[0] + '">' + s[1] + '</button>'
             }).join('')
@@ -6080,6 +6418,59 @@ function ensureV2Css() {
               + '<span>备忘条数上限 <input type="number" id="dk-ctxless-memomax" min="1" max="500" value="' + ((state.ctxless && typeof state.ctxless.memoMax === 'number') ? state.ctxless.memoMax : 20) + '" style="width:60px"> 条</span>'
               + '<span style="font-size:12px;color:#888">（超出自动丢最旧的；AI 每轮的提示已要求它写精简）</span></div>'
             body += '<div class="dk-msg" style="line-height:1.5;color:#888">0 条 = 完全不带群消息(只剩系统规则 + 当前这句)。智能判断模式下条数不生效。开关存在插件数据目录, 重启不丢；<b>面板保存即时生效</b>，直接改文件则需重启。</div>'
+          } else if (st === 'sp') {
+            // ── 📝 单会话群守则(2026-12-14 需求 B): 每个会话单独生效 ──
+            //    全局 groupPrompt 在「设置 → QQ 机器人」里；这里只是在它上面叠一层会话级覆盖。
+            //    ⚠️ 只覆盖 groupPrompt，不动 FIXED_CHANNEL_CONTEXT / refCtx（渠道基础协议）。
+            var spHit = curHitLabel()
+            body += '<div class="dk-msg" style="line-height:1.6">给<b>本会话</b>单独设一份群守则：可以<b>追加</b>在全局守则后面，也可以<b>完全覆盖</b>它。没单独设置过的群照旧用全局那份。</div>'
+            body += '<div class="dk-msg" style="color:#888;font-size:12px;margin:2px 0 6px">作用对象: <b>' + esc(spHit) + '</b></div>'
+            // ★ 2026-12-14 复审修（Gemini Major #2）：只渲染**当前会话**那一份。
+            //   否则从群 A 切到群 B 时，若 B 的 GET 还没回来（或失败），
+            //   界面会一直显示 A 的守则 ⇒ 用户误点保存就把 A 的守则写到 B 上。
+            var spKeyNow = curSessionKeyForSp()
+            var spNsNow = curNsForSp()
+            var sp = (state.sessionPrompt && spKeyNow && state.sessionPrompt.key === spKeyNow && state.sessionPrompt.ns === spNsNow) ? state.sessionPrompt : null
+            var spMax = (sp && sp.maxChars) || 2000
+            var spEntry = (sp && sp.entry) || null
+            var spMode = (spEntry && spEntry.mode) === 'override' ? 'override' : 'append'
+            var spText = (spEntry && typeof spEntry.text === 'string') ? spEntry.text : ''
+            // ★ enabled:false 的条目后端实际走全局守则 ⇒ UI 必须显示为「跟随全局」（Gemini Major #3）
+            var spFollow = !spEntry || spEntry.enabled === false
+            // ★ 优先用正在编辑的草稿（否则别的异步重绘会把用户的输入冲掉）
+            var spDraft = state.spDraft
+            if (spDraft && spKeyNow && spDraft.key === spKeyNow && spDraft.ns === spNsNow) {
+              // ★ 兔子 Minor：分别按脏标记覆盖 —— 只改过模式时仍要显示服务端的正文
+              if (spDraft.modeDirty) {
+                spMode = (spDraft.mode === 'override') ? 'override' : 'append'
+                spFollow = (spDraft.mode === 'follow')
+              }
+              if (spDraft.textDirty) spText = String(spDraft.text || '')
+            }
+            // ★ 兔子 Minor：正文不放标签体（HTML 会吃掉 textarea 起始标签后的首个换行）
+            spRenderText = spText
+            // 三选一：跟随全局 / 追加 / 覆盖
+            body += '<div class="dk-row" style="gap:12px;flex-wrap:wrap;align-items:center;margin:4px 0">'
+              + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:13px"><input type="radio" name="dk-sp-mode" value="follow"' + (spFollow ? ' checked' : '') + '>跟随全局</label>'
+              + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:13px"><input type="radio" name="dk-sp-mode" value="append"' + (!spFollow && spMode === 'append' ? ' checked' : '') + '>追加到全局</label>'
+              + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:13px"><input type="radio" name="dk-sp-mode" value="override"' + (!spFollow && spMode === 'override' ? ' checked' : '') + '>完全覆盖全局</label>'
+              + '</div>'
+            body += '<div style="font-size:12px;color:#888;line-height:1.5;margin:2px 0 6px">'
+              + '<b>追加</b> = 全局守则 + 你写的这段（推荐：只补本群的特殊要求）；<br>'
+              + '<b>覆盖</b> = 只用你写的这段，全局守则对本群完全不生效（留空 = 本群不要群守则，渠道协议仍在）。'
+              + '</div>'
+            body += '<textarea class="qqs-txt" id="dk-sp-text" style="width:100%;box-sizing:border-box;min-height:110px;font-size:13px;line-height:1.6"'
+              + ' maxlength="' + spMax + '"'
+              + ' placeholder="例：本群是技术交流群，回答简洁，不要卖萌。不要主动发表情包。"'
+              + (spFollow ? ' disabled' : '') + '></textarea>'
+            body += '<div class="dk-row" style="gap:8px;align-items:center;margin:4px 0">'
+              + '<span class="dk-msg" id="dk-sp-count" style="color:#888;font-size:12px">' + spText.length + ' / ' + spMax + ' 字</span>'
+              + '<button class="dk-btn ok" id="dk-sp-save" style="margin-left:auto"' + (isSpReadyFor(spKeyNow, curNsForSp()) ? '' : ' disabled title="正在读取本会话配置…"') + '>💾 保存(本会话)</button>'
+              + '<button class="dk-btn" id="dk-sp-clear">🗑 恢复跟随全局</button>'
+              + '<span class="dk-msg" id="dk-sp-hint" style="color:#2f9e44"></span></div>'
+            body += '<div class="dk-msg" style="line-height:1.5;color:#888">存在插件数据目录（按机器人实例分文件，重启不丢）。'
+              + '<b>保存后下一个回合就生效</b> —— pre-step 的去重已改成「完整文本倒序比对」，'
+              + '老会话下一回合会自动重注新守则（只是不会改写已经发出去的历史消息）。</div>'
           } else if (st === 'blank') {
             body += '<div style="border:1px dashed #cfc7ee;border-radius:8px;padding:20px 14px;margin:8px 0;text-align:center;line-height:2">'
               + '<div style="font-size:15px;font-weight:700">📄 空白样板</div>'
@@ -6763,6 +7154,39 @@ function ensureV2Css() {
       }
 
       function bindBodyEvents() {
+        // ── 📝 单会话群守则（2026-12-14 需求 B）──
+        // 照抄本文件既有模式：paintBody() 渲染完 → bindBodyEvents() 统一绑事件。
+        var spSave = panel.querySelector('#dk-sp-save')
+        if (spSave) spSave.onclick = function () { saveSessionPromptEntry() }
+        var spClear = panel.querySelector('#dk-sp-clear')
+        if (spClear) spClear.onclick = function () { clearSessionPromptEntry() }
+        // 模式单选：切到「跟随全局」时禁用输入框并清字数提示（真正的删除由 save/clear 触发）
+        ;(function wireSpMode () {
+          var radios = panel.querySelectorAll('input[name="dk-sp-mode"]')
+          if (!radios || !radios.length) return
+          var sync = function () {
+            var sel = panel.querySelector('input[name="dk-sp-mode"]:checked')
+            var mode = sel ? sel.value : 'follow'
+            var ta = panel.querySelector('#dk-sp-text')
+            if (ta) ta.disabled = (mode === 'follow')
+            var cnt = panel.querySelector('#dk-sp-count')
+            if (cnt) cnt.style.opacity = (mode === 'follow') ? '0.4' : '1'
+          }
+          Array.prototype.forEach.call(radios, function (r) { r.onchange = function () { spModeVer += 1; sync(); rememberSpDraft('mode') } })
+          sync()
+        })()
+        // 字数统计（保存时后端还会再截一次，这里只是让用户有感觉）
+        var spText = panel.querySelector('#dk-sp-text')
+        // ★ 兔子 Minor：用 .value 回填正文，避免首个换行被 <textarea> 标签体吃掉
+        if (spText) spText.value = spRenderText
+        if (spText) spText.oninput = function () {
+          spTextVer += 1   // ★ 记编辑版本（回包时据此决定要不要回填）
+          rememberSpDraft('text')
+          var cnt = panel.querySelector('#dk-sp-count')
+          var max = (state.sessionPrompt && state.sessionPrompt.maxChars) || 2000
+          if (cnt) cnt.textContent = String(spText.value || '').length + ' / ' + max + ' 字'
+        }
+
         // ── 🚫 无上下文模式（2026-09-27）──
         // 照抄本文件既有模式：paintBody() 渲染完 → 调 bindBodyEvents() 统一绑事件
         // （DOM 每次重绘都是新的，所以必须绑在"渲染后"，而不是 loadCtxless 里）。
@@ -6825,6 +7249,7 @@ function ensureV2Css() {
           syncCtxlessMode = sync
         })()
         if (state.tab === 'session' && (state.stTab || 'lm') === 'cl') loadCtxless()
+        if (state.tab === 'session' && (state.stTab || 'lm') === 'sp') loadSessionPrompt()
         // 🔨 锤子 · 子标签 + 踢人页按钮（2026-10-02）
         panel.querySelectorAll('[data-hsub]').forEach(function (sb) {
           sb.onclick = function () {

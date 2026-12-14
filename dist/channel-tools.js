@@ -4002,6 +4002,74 @@ export async function apply(ctx, opts) {
         };
         const curSig = extSigOf(defs);
         const prevSig = extSigStore.get(ctx);
+        // ★★ 2026-12-15（反重力破案 · DSH 0.3 的 ToolStep.declares 引用恒等）：
+        //   0.3 每一步开头 AgentLoop 把 ctx.tools.getAll(agent) 捕获为 ToolStep，
+        //   之后模型调用时必须 `entries.get(name) === definition`（严格同一个对象引用）。
+        //   而 `hasConditional` 在 0.3 上恒 true（whenSupported=false + 有 enabled 工具）
+        //   ⇒ 每轮 mountChannelTools 都全量热替换（prev() 注销旧对象 → defineTool 新对象）
+        //   ⇒ 快照里的旧对象和注册表里的新对象对不上 ⇒ unknown tool。
+        //   ⇒ 逐工具签名：没变的工具**不碰**（引用恒定），只有该 .mjs 真改了才重建。
+        const extItemSigStore = (() => {
+            const g = globalThis;
+            const KEY = Symbol.for('im-qqbot.extToolItemSig');
+            let st = g[KEY];
+            if (!st) {
+                st = new WeakMap();
+                g[KEY] = st;
+            }
+            return st;
+        })();
+        // ★ 复审修（反重力 Major #1）：**计数器也必须挂 globalThis** ——
+        //   原来 `let extRegIdNext = 1` 是函数局部变量，每次进 mountChannelTools 都重置 ⇒
+        //   registry 重建后的新对象又拿到 id=1 ⇒ ar:<id> 与 setSig 的「重建检测」全废。
+        const extRegState = (() => {
+            const g = globalThis;
+            const KEY = Symbol.for('im-qqbot.extToolRegIds');
+            let st = g[KEY];
+            if (!st) {
+                st = { ids: new WeakMap(), next: 1 };
+                g[KEY] = st;
+            }
+            return st;
+        })();
+        const extRegIdOf = (r) => {
+            if (!r || typeof r !== 'object')
+                return 0;
+            let id = extRegState.ids.get(r);
+            if (!id) {
+                id = extRegState.next++;
+                extRegState.ids.set(r, id);
+            }
+            return id;
+        };
+        // ★ 复审修（兔子 Major + Gemini/反重力）：**注册通道 tag 必须进签名** ——
+        //   raw ↔ agent-registry 切换（或 registry 重建）要重新 register，否则缓存会跳过迁移
+        //   ⇒ reg.set() 报 unregistered tool ⇒ 整批条件工具被清空。
+        //   同时：description 取全文（不再截 40 字）、JSON.stringify 包 try/catch（防 schema 序列化异常炸掉循环）。
+        const extItemSigOf = (d, channelTag) => {
+            try {
+                return `${d.name}|${String(d.expose ?? '')}|${String(d.mtime ?? '')}|${String(d.description ?? '')}|${JSON.stringify(d.inputSchema ?? {})}|${channelTag}`;
+            }
+            catch {
+                return `${d.name}|${String(d.mtime ?? '')}|${channelTag}`;
+            }
+        };
+        /** AgentToolRegistry.set() 幂等：按 agent 记上次 names 签名（不变就跳过 set，避免每轮空刷） */
+        const extArSetSigStore = (() => {
+            const g = globalThis;
+            const KEY = Symbol.for('im-qqbot.extToolArSetSig');
+            let st = g[KEY];
+            if (!st) {
+                st = new WeakMap();
+                g[KEY] = st;
+            }
+            return st;
+        })();
+        let extItemSigs = extItemSigStore.get(ctx);
+        if (!extItemSigs) {
+            extItemSigs = new Map();
+            extItemSigStore.set(ctx, extItemSigs);
+        }
         // ★ 2026-11-14（主人实测：改完 lib / 重启后工具还是隐藏）：
         //   签名缓存只比 name/desc/schema —— `enabled` 是**运行时**判据（Key/provider 变了它就该变），
         //   不能参与"没变化就跳过"的短路，否则配置改了也不会重新求值。
@@ -4131,6 +4199,16 @@ export async function apply(ctx, opts) {
         // 记录新签名（注册过程中的个别失败不影响后续判定；只要 defs 不变就不再重试）
         if (curSig)
             extSigStore.set(ctx, curSig);
+        // ★ 复审修（反重力 Major #2）：0.3 的 AgentToolRegistry 若等到第 1 个条件工具注册时才创建，
+        //   那之前算的 channelTag 是 `ar:0`（getAgentToolRegistry 还没值）→ 第 2 轮变 `ar:1`。
+        //   ⇒ 第 1 个条件工具必然被误判「通道变了」而重建一次（又撞 ToolStep 引用恒等）。
+        //   ⇒ 循环前先把 registry 建出来（只有 0.3 且确有条件工具时才建）。
+        if (useAgentRegistry && defs.some((d) => typeof d.enabled === 'function')) {
+            try {
+                ensureAgentToolRegistry(ctx, agentRegistryCtor, (r) => ctx.tools.include(r));
+            }
+            catch { /* ignore：后面注册时还会再试 */ }
+        }
         for (const def of defs) {
             // ★ 2026-11-14（主人要求「没配 API 就不让 AI 看见这些工具」）：**条件可见**
             //   def.enabled(env) 返回 false ⇒ **不注册**（AI 完全看不见，不是"看得见但报错"）。
@@ -4187,6 +4265,7 @@ export async function apply(ctx, opts) {
                         }
                         catch { /* 旧句柄已失效 */ }
                         myDisposers.delete(def.name);
+                        extItemSigs.delete(def.name);
                     }
                     extDiag('条件隐藏(未启用): ' + def.name);
                     continue;
@@ -4206,6 +4285,7 @@ export async function apply(ctx, opts) {
                     }
                     catch { /* 旧句柄已失效 */ }
                     myDisposers.delete(def.name);
+                    extItemSigs.delete(def.name);
                     extDiag('回收旧注册(该工具已改为 expose:all): ' + def.name);
                 }
                 continue;
@@ -4220,6 +4300,20 @@ export async function apply(ctx, opts) {
                     continue;
                 }
                 // 同一个 ctx 再来一遍（热刷）= 更新已有工具：先摘掉我们自己上次注册的那份
+                // ★★ 2026-12-15（0.3 引用恒等）：逐工具签名没变 + 已注册 ⇒ **不碰**（不 prev、不 defineTool）
+                const isCond = typeof def.enabled === 'function';
+                const curRegForTag = (useAgentRegistry && isCond) ? getAgentToolRegistry(ctx) : undefined;
+                const channelTag = whenSupported
+                    ? (isCond ? 'when' : 'raw')
+                    : (useAgentRegistry && isCond ? `ar:${extRegIdOf(curRegForTag)}` : 'raw');
+                const itemSig = extItemSigOf(def, channelTag);
+                if (extItemSigs.get(scopedName) === itemSig && myDisposers.has(scopedName)) {
+                    // 条件工具在 0.3 分支仍需登记 pendingConditional（可见性每轮重算；set() 只换名字集合，不换对象）
+                    if (useAgentRegistry && isCond) {
+                        pendingConditional.push({ name: scopedName, def });
+                    }
+                    continue;
+                }
                 const prev = myDisposers.get(scopedName);
                 if (prev) {
                     try {
@@ -4227,6 +4321,7 @@ export async function apply(ctx, opts) {
                     }
                     catch { /* 旧句柄已失效，忽略 */ }
                     myDisposers.delete(scopedName);
+                    extItemSigs.delete(scopedName); // ★ 复审修：摘旧时顺带清签名
                     extDiag(`热替换: 先注销旧 ${def.name}`);
                 }
                 const tool = defineTool({
@@ -4309,6 +4404,7 @@ export async function apply(ctx, opts) {
                                 logger: ctx.logger,
                                 appId: mgr?.config?.appId,
                                 appSecret: mgr?.config?.appSecret,
+                                settingsNs: mgr?.settingsNs, // ★ 本实例的 ns（非默认实例别串到 im-qqbot）
                                 owners: ownerWhitelistOf(mgr),
                                 // 2026-10-25：按 docs/extension-contract.md §2 补齐 user / peer 命名空间（见下方），
                                 //   并额外给一个**顶层 isOwner 布尔值** —— 这是最省事的判据，
@@ -4444,6 +4540,7 @@ export async function apply(ctx, opts) {
                 // 收下 disposer —— 下次(热刷/重装配)靠它做同名替换，不然只能重启宿主
                 if (typeof dispose === 'function')
                     myDisposers.set(scopedName, dispose);
+                extItemSigs.set(def.name, itemSig);
                 ctx.logger?.info?.(`[channel-tools] 已注册扩展工具: ${scopedName}`);
                 diag(`扩展工具注册成功: ${def.name}`);
                 extDiag(`注册成功: ${def.name}`);
@@ -4471,6 +4568,7 @@ export async function apply(ctx, opts) {
                 if (isLatestAgentRegistryMount(ctx, mountAgent, gen)) {
                     try {
                         existing.set(mountAgent, []);
+                        extArSetSigStore.delete(mountAgent);
                     }
                     catch { /* 清空失败只能放弃 */ }
                 }
@@ -4500,8 +4598,15 @@ export async function apply(ctx, opts) {
                     extDiag(`AgentToolRegistry: 已有更新的挂载接管，本次跳过 set(${names.length} 个)`);
                 }
                 else {
-                    reg.set(mountAgent, names);
-                    extDiag(`AgentToolRegistry: set ${names.length}/${pendingConditional.length} 可见 (provider=${envForAgent.provider || '-'})`);
+                    // ★ 复审自查修：把 registry 实例 id 也拼进 set 签名 —— registry 重建后 id 变，
+                    //   否则 names 相同会幂等跳过 ⇒ 新 registry 里没 set 过该 agent ⇒ 条件工具全不可见。
+                    const setSig = extRegIdOf(reg) + '|' + names.join(',');
+                    const prevSetSig = extArSetSigStore.get(mountAgent);
+                    if (prevSetSig !== setSig) {
+                        reg.set(mountAgent, names);
+                        extArSetSigStore.set(mountAgent, setSig);
+                        extDiag(`AgentToolRegistry: set ${names.length}/${pendingConditional.length} 可见 (provider=${envForAgent.provider || '-'})`);
+                    }
                 }
             }
             catch (err) {
@@ -4514,6 +4619,7 @@ export async function apply(ctx, opts) {
                 //   旧集合里本该隐藏的工具会继续可见。仍是最新一代时显式清空（空数组不触发
                 //   "unregistered tool" 校验），严格 fail-closed。晚到的旧挂载不清，避免误清新状态。
                 if (reg && isLatestAgentRegistryMount(ctx, mountAgent, mountGen)) {
+                    extArSetSigStore.delete(mountAgent);
                     try {
                         reg.set(mountAgent, []);
                     }
@@ -4535,6 +4641,7 @@ export async function apply(ctx, opts) {
                 }
                 catch { /* 旧句柄已失效 */ }
                 myDisposers.delete(name);
+                extItemSigs?.delete(name);
                 extDiag('回收停用/删除的扩展工具: ' + name);
             }
         }

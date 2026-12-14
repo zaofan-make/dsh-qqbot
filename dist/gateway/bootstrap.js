@@ -1079,6 +1079,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                 // 与 bot 实例同一份凭证/白名单：钩子不必再让用户手填一份
                 appId: config.appId,
                 appSecret: config.appSecret,
+                settingsNs: config.settingsNs, // ★ 兔子 Outside-diff：钩子也要知道自己在哪个实例，否则群守则串到 im-qqbot
                 owners: config.groupAdmin?.owners?.map(String) ?? [],
                 wakeTo,
                 ownerToken: hookOwner,
@@ -1238,6 +1239,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                 logger,
                 appId: String(config.appId ?? ''),
                 appSecret: String(config.appSecret ?? ''),
+                settingsNs: config.settingsNs,
                 sender: sender,
                 replyTarget,
                 scope,

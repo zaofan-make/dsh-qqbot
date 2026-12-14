@@ -31,6 +31,7 @@ import { offloadHistoryImages } from '../features/image-offload.js';
 import { replaceImagePathsInSurface } from '../features/image-path-surface.js';
 // ★ 2026-11-26：pre-step 兜底把 QQ 图片 URL 换成本地路径（后台下载完的在回合开始那一刻生效）
 import { lookupImagePath } from '../features/image-path-cache.js';
+import { getSessionPrompt } from '../features/session-prompt-store.js';
 import { trimHistoryForContextless } from '../features/contextless-trim.js';
 import { memoForInject, setMemoMaxItems } from '../features/context-memo.js';
 import { traceContextless } from '../features/contextless-store.js';
@@ -2782,14 +2783,38 @@ export class SessionManager {
                 catch (e) {
                     this.logger?.debug?.('[contextless] 统一交付异常(已忽略): ' + (e instanceof Error ? e.message : String(e)));
                 }
-                const rules = this.readLiveGroupPromptForNs(ns);
+                const globalRules = this.readLiveGroupPromptForNs(ns);
+                // ★ 单会话群守则（2026-12-14 需求 B）：在全局守则之上叠一层会话级覆盖。
+                //   ⚠️ 只合并 `groupPrompt`，不动下面的 FIXED_CHANNEL_CONTEXT / refCtx ——
+                //      那两块是机器人基础渠道协议（@人语法 / 富媒体标记 / 引用写法），
+                //      覆盖掉会直接坏功能。
+                //   `recMemo` 提前到这里算：它和下面的小传注入用的是同一个 findByAgent 结果，
+                //      多算一次会多一次线性查找（pre-step 是热路径）。
+                const recMemo = agent ? this.findByAgent(agent) : undefined;
+                // ★ 2026-12-14 复审修（CodeRabbit）：宿主恢复的会话要兜底反查 sessionKey。
+                //   重启 / 空闲回收后由 `resumeHostAgent` 恢复的 QQ 会话**不在 this.sessions 里**，
+                //   `findByAgent` 返回 undefined ⇒ 已保存的 override/append 会静默失效、回落全局。
+                //   而后面 `isQqBoundSession` 仍能靠 `sessionKeyOfSession` 认出它（同一套反查），
+                //   所以这里也用同一个兜底；查不到归属仍返回空串（不影响"不读取会话配置"的语义）。
+                const sidForPrompt = String(agent?.session?.id ?? '');
+                const sessionKeyForPrompt = String(recMemo?.sessionKey || (sidForPrompt ? this.sessionKeyOfSession(sidForPrompt) : '') || '');
+                const sessionPromptEntry = sessionKeyForPrompt
+                    ? getSessionPrompt(this.resolveDataRootSmart(), { appId: this.config.appId, ns }, sessionKeyForPrompt)
+                    : undefined;
+                // ★ 2026-12-15 主人定（独立成块）：**追加模式**的单会话守则独立成块（照小传/智能压缩的写法），
+                //   **只有覆盖模式**才替换群守则 body 里的全局守则。
+                //   （composeRules 不再用于此处 —— 它会把 append 拼进全局守则 body，正是要拆掉的旧行为）
+                const sessionOn = !!(sessionPromptEntry && sessionPromptEntry.enabled);
+                const sessionMode = sessionOn ? sessionPromptEntry.mode : '';
+                const sessionText = sessionOn ? String(sessionPromptEntry.text ?? '').trim() : '';
+                const rules = (sessionMode === 'override') ? sessionText : String(globalRules ?? '').trim();
+                const sessionAppendText = (sessionMode === 'append') ? sessionText : '';
                 // 引用消息指令(2026-09-13 主人定): 开关关闭时不注入
                 const refCtx = this.config.messageReference === false ? '' : REFERENCE_CONTEXT;
                 // 群友小传(2026-09-13 主人定): 复用这条**已验证**的 pre-step 注入通道 ——
                 //   ctx.systemPrompt.context() 那条在新宿主上没生效(无日志), 走这里最稳(群守则就是这么注入的)。
                 //   TTL 90s: inbound 算好的那一行过期就自动不再注入。
                 // ⚠️ 2026-11-10 修：小传按会话隔离 —— 只取**本会话**那一条，否则会串群
-                const recMemo = agent ? this.findByAgent(agent) : undefined;
                 const memoKey = recMemo?.sessionKey ?? '';
                 let memoLine = '';
                 // ★ 2026-11-10 主人指正：**逐行判重**，不是拿整段的前 40 字符当指纹 ——
@@ -2929,8 +2954,13 @@ export class SessionManager {
                 //   ⇒ 每个 pre-step 都重注整段群守则(~1910 字符)，副本作为 user/message 留在 surface
                 //   里被长期重放，每步都在白烧 token。
                 //   改用**群守则内容指纹**判重：内容没变就不再注；群守则改了会自动重注一次。
-                const rulesFp = (rules.trim() || FIXED_CHANNEL_CONTEXT.trim()).slice(0, 60);
-                let skipGroupRules = false; // 群守则已在上下文里 → 只跳过它，不影响智能提示注入
+                // ★ 2026-12-14 修（需求 B · 单会话群守则）：
+                //   原来用 `rulesFp = (rules||FIXED).slice(0, 60)` 当指纹，有两个真问题：
+                //     ① **只截前 60 字符** ⇒ 用户改的是第 61 字之后的内容时，指纹不变 ⇒ 不会重注 ⇒ 改了不生效；
+                //     ② 正序 `some()` 在 **A→B→A 回退** 时会命中更早的 A ⇒ 跳过重注 ⇒
+                //        模型最后看到的是 B 而不是改回来的 A。
+                //   改成：拿**完整 text**（含 `<system-reminder>` 包装）与「最后一条」严格相等比对。
+                //   0 额外 token、支持改任意位置、支持 A→B→A 回退、老会话零重复注入。
                 // ★ 2026-10-01 正解：把「话题判断 + 备忘」拼进群守则这条 body —— 与它**共用同一套去重**
                 //   （下面的 inBatch + surface 历史比对）。人家先前的独立注入靠 step/turn/时间窗判重，
                 //   在"同回合多次请求"下全部失效（surface 要回合结束才提交），实测份数 2→3→5 只增不减。
@@ -2938,45 +2968,70 @@ export class SessionManager {
                 //   备忘会逐轮变化，所以下面的去重只比对固定部分（CTX_SMART_REMINDER），不受备忘影响。
                 // ⚠️ 2026-11-10 修：memoLine **不能拼进 body** —— body 会被"群守则已在上下文里"的去重整体跳过
                 //   （skipGroupRules），于是小传从此再也注不进去。小传单独成块，自己判自己的重。
-                const body = [FIXED_CHANNEL_CONTEXT.trim(), refCtx.trim(), rules.trim()].filter(Boolean).join('\n\n');
-                if (!body)
-                    return decision;
-                const text = `<system-reminder>\n${body}\n</system-reminder>`;
-                const desired = {
-                    role: 'user',
-                    id: randomUUID(),
-                    content: [{ type: 'text', text }],
-                    source: { kind: 'qqbot:group-rules', form: 'instructions', ns },
-                };
-                // 去重(靠 KV cache): 本次 messages 已含同 ns+同内容 → 不重复
-                const inBatch = dec.messages.some((m) => {
-                    const mm = m;
-                    // ⚠️ 只比对固定部分（备忘会变），否则每轮都被判成'新内容'而重复注入
-                    return mm?.source?.kind === 'qqbot:group-rules' && mm.source.ns === ns
-                        && String(mm.content?.[0]?.text ?? '').includes(rulesFp);
-                });
-                // ⚠️ dsh 0.1.6 起 `eventAt / snapshotEvents / ownEvents` 被标记 @deprecated（官方措辞：
-                //    "既有逻辑可暂不迁移，但不允许新增调用"）。此处是 2026-09 就存在的**既有只读遍历**，
-                //    故按官方说明保留；后续若要迁移，方向是 surface 投影 / 异步事件流。
-                //    判空写法保证在旧宿主(无 eventAt)上也安全降级。
-                if (!inBatch && agent?.session?.surface?.nodes && agent.session.eventAt) {
-                    // 会话 surface 历史已有同 ns+同内容 → 靠 KV cache, 不重复注入
-                    for (const seq of agent.session.surface.nodes) {
-                        const ev = agent.session.eventAt(seq);
-                        if (ev?.type === 'user/message'
-                            && ev.data?.source?.kind === 'qqbot:group-rules'
-                            && ev.data.source.ns === ns
-                            && String(ev.data.content?.[0]?.text ?? '').includes(rulesFp)) {
-                            // ⚠️ 2026-10-01：原来这里直接 return decision —— 但群守则每轮都在，
-                            //   于是从第二回合起整轮注入都被吞掉（智能提示也跟着丢，实测"话题判断"事件恒为 0）。
-                            //   改为：只跳过群守则这一条，继续往下走（ctxSmartText 照常注入）。
-                            skipGroupRules = true;
-                            break;
+                // ★ 2026-12-15 主人定：**三块独立、各自判重**（手册铁律：不同注入内容绝不共 use 同一条 body）：
+                //   · qqbot:channel-context = FIXED_CHANNEL_CONTEXT + refCtx（硬编码，几乎不变）
+                //   · qqbot:group-rules     = rules（全局守则；override 时已被单会话守则替换）
+                //   · qqbot:session-prompt  = **追加模式**的单会话守则（独立块，照小传/智能压缩那套写法）
+                const fixedBody = [FIXED_CHANNEL_CONTEXT.trim(), refCtx.trim()].filter(Boolean).join('\n\n');
+                const rulesBody = rules.trim();
+                const appendBody = sessionAppendText.trim();
+                /** 上下文里「同 kind 的最后一条」的文本（本批倒序 → surface 倒序）；没有则 '' */
+                const ctxLast = (kind) => {
+                    const dm = dec.messages ?? [];
+                    for (let i = dm.length - 1; i >= 0; i -= 1) {
+                        const mm = dm[i];
+                        if (mm?.source?.kind !== kind)
+                            continue;
+                        if (mm.source.ns !== ns)
+                            continue;
+                        return String(mm.content?.[0]?.text ?? '');
+                    }
+                    if (agent?.session?.surface?.nodes && agent.session.eventAt) {
+                        const seqs = agent.session.surface.nodes;
+                        for (let i = seqs.length - 1; i >= 0; i -= 1) {
+                            const seq = seqs[i];
+                            if (seq === undefined)
+                                continue;
+                            const ev = agent.session.eventAt(seq);
+                            if (ev?.type !== 'user/message')
+                                continue;
+                            if (ev.data?.source?.kind !== kind)
+                                continue;
+                            if (ev.data.source.ns !== ns)
+                                continue;
+                            return String(ev.data.content?.[0]?.text ?? '');
                         }
                     }
-                }
-                if (inBatch)
-                    skipGroupRules = true; // 同上：只跳过群守则那条
+                    return '';
+                };
+                const blockText = (b) => `<system-reminder>\n${b}\n</system-reminder>`;
+                const toBlock = (kind, t) => ({
+                    role: 'user',
+                    id: randomUUID(),
+                    content: [{ type: 'text', text: t }],
+                    source: { kind, form: 'instructions', ns },
+                });
+                // ★ 2026-12-15 复审修（兔子 Major + Gemini/反重力）：
+                //   三块拆开后「块变空」= 撤销，必须补一条**作废声明** ——
+                //   否则 append→跟随全局 / override 留空 / append→override 时，
+                //   历史里旧的守则块会被模型继续执行（拆块前靠合并 text 变化触发重注，拆后没了）。
+                //   声明用回同一个 kind；下回合 ctxLast === 它 → 自动跳过，只注一次。
+                const CLEAR_GROUP_RULES = blockText('（本会话已清空群守则 —— 后续不再执行此前注入的群守则；渠道基础协议（@人 / 富媒体 / 引用）仍然有效。）');
+                const CLEAR_SESSION_PROMPT = blockText('（本会话的附加群守则已取消 —— 后续不再执行此前注入的本会话附加守则。）');
+                const lastFixed = ctxLast('qqbot:channel-context');
+                const lastRules = ctxLast('qqbot:group-rules');
+                const lastAppend = ctxLast('qqbot:session-prompt');
+                const fixedText = fixedBody ? blockText(fixedBody) : '';
+                const rulesText = rulesBody ? blockText(rulesBody) : (lastRules ? CLEAR_GROUP_RULES : '');
+                const appendText = appendBody ? blockText(appendBody) : (lastAppend ? CLEAR_SESSION_PROMPT : '');
+                if (!fixedText && !rulesText && !appendText)
+                    return decision;
+                const skipFixed = !fixedText || lastFixed === fixedText;
+                const skipGroupRules = !rulesText || lastRules === rulesText;
+                const skipAppendPrompt = !appendText || lastAppend === appendText;
+                const fixedDesired = fixedText && !skipFixed ? toBlock('qqbot:channel-context', fixedText) : undefined;
+                const desired = rulesText && !skipGroupRules ? toBlock('qqbot:group-rules', rulesText) : undefined;
+                const appendDesired = appendText && !skipAppendPrompt ? toBlock('qqbot:session-prompt', appendText) : undefined;
                 // ⚠️ 2026-09-27 撤除：「无上下文模式」不能在这个钩子里实现 —— 这里 payload/decision 的 messages 是
                 //   "本步从收件箱取出的新消息"（见 dsh-agent runtime-types: "messages removed from the inbox for this step"），
                 //   不是"发给模型的完整上下文"。在此裁剪只会把用户刚发的话删掉（实测：模型只收到 system-reminder 后空转 abort）。
@@ -3346,14 +3401,19 @@ export class SessionManager {
                 //   （2026-11-28 更正：原注释说「ctxSmartText 在 web 会话里同样需要」—— 它现在也
                 //     gate 成 QQ-only 了，那句理由已不成立；但那三样仍不能提前 return。）
                 //   判据用 `isQqBoundSession`（已扛重启的版本）。
-                const wantGroupRules = isQqBoundSession && !skipGroupRules;
+                const wantFixed = isQqBoundSession && !skipFixed && !!fixedDesired;
+                const wantGroupRules = isQqBoundSession && !skipGroupRules && !!desired;
+                const wantAppendPrompt = isQqBoundSession && !skipAppendPrompt && !!appendDesired;
                 if (!wantGroupRules) {
-                    // ★ 2026-11-28（审核建议）：**"跳过"必须留下可判定的记录** —— 否则「按预期没注入」
-                    //   和「坏了」在日志里长得一模一样，没法验收。热路径（每 step 一次）⇒ debug（铁律 4），
-                    //   开 `DSH_QQBOT_DEBUG=1` 可见。
                     this.logger?.debug?.(`[inject-gate] 跳过群守则: qq=${isQqBoundSession} skip=${skipGroupRules} sid=${String(agent?.session?.id ?? '?').slice(0, 8)}`);
                 }
-                const entered = [..._baseMsgs.slice(0, _at2), ...(wantGroupRules ? [desired] : []), ...extraAll, ..._baseMsgs.slice(_at2)];
+                if (!wantFixed) {
+                    this.logger?.debug?.(`[inject-gate] 跳过渠道固定上下文: qq=${isQqBoundSession} skip=${skipFixed} sid=${String(agent?.session?.id ?? '?').slice(0, 8)}`);
+                }
+                if (!wantAppendPrompt) {
+                    this.logger?.debug?.(`[inject-gate] 跳过追加守则块: qq=${isQqBoundSession} skip=${skipAppendPrompt} sid=${String(agent?.session?.id ?? '?').slice(0, 8)}`);
+                }
+                const entered = [..._baseMsgs.slice(0, _at2), ...(wantFixed ? [fixedDesired] : []), ...(wantGroupRules ? [desired] : []), ...(wantAppendPrompt ? [appendDesired] : []), ...extraAll, ..._baseMsgs.slice(_at2)];
                 return { ...dec, messages: entered };
             }
             catch {
