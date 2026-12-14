@@ -22,6 +22,8 @@ export declare class SessionManager {
     private lastSetupCtx;
     /** 群守则热更新: 每次 system prompt 渲染现读 settings.yaml(SettingsReader fresh 模式) */
     private liveSettingsReader;
+    /** 需求 A · POC：工具 Schema 精简包装的 disposer（按 agentCtx 存；WeakMap ⇒ 多实例隔离 + 不泄漏） */
+    private readonly slimDisposers;
     /** 注入 QQ 通道发送能力(供通道工具)；bootstrap 调用 */
     /**
      * 取本实例的**真发送器**（bootstrap 里那个 QQBotSender：sendMedia / sendTuwenCard /
@@ -126,6 +128,11 @@ export declare class SessionManager {
      * @returns 'ok' | 'no-session' | 'no-preset' | 'recompose-failed'
      */
     switchPreset(scope: ChatScope, peerId: string, presetId: string): Promise<string>;
+    /**
+     * 需求 A · POC：刷新工具 Schema 精简包装（DSH_QQBOT_TOOL_SLIM=1 才生效）。
+     * 先拆旧的（own 层不受 restrict 过滤 —— 不拆会绕过新预设的限制），再按当前 getAll() 重新包。
+     */
+    private refreshToolSlim;
     /** 列出宿主可用 agent presets(供 /presets 命令; 失败返回空) */
     listPresets(): Promise<Array<{
         id: string;

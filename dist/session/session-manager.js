@@ -187,6 +187,8 @@ export class SessionManager {
     lastSetupCtx;
     /** 群守则热更新: 每次 system prompt 渲染现读 settings.yaml(SettingsReader fresh 模式) */
     liveSettingsReader;
+    /** 需求 A · POC：工具 Schema 精简包装的 disposer（按 agentCtx 存；WeakMap ⇒ 多实例隔离 + 不泄漏） */
+    slimDisposers = new WeakMap();
     /** 注入 QQ 通道发送能力(供通道工具)；bootstrap 调用 */
     /**
      * 取本实例的**真发送器**（bootstrap 里那个 QQBotSender：sendMedia / sendTuwenCard /
@@ -546,6 +548,11 @@ export class SessionManager {
                 return 'recompose-failed';
             }
             await presets.recompose(agentCtx, presetId);
+            // ★ 复审修（CodeRabbit Major）：recompose 之后必须刷新 slim ——
+            //   own 层不受新预设 restrict 过滤：不拆旧包装会绕过「新预设禁用 read」；
+            //   不重新包则从「禁 read」切回「允许 read」也不生效。
+            //   （顺序：先 prev() 摘旧的 → 再按新 getAll() 重包；recompose 抛错就走不到这）
+            this.refreshToolSlim(agentCtx);
             // 记录会话 preset 覆盖(重启后恢复同人格; 与 /new 一致)
             try {
                 this.modelResolver.setSessionPreset(key, presetId);
@@ -559,6 +566,39 @@ export class SessionManager {
         catch (err) {
             this.logger.warn(`switchPreset failed: key=${key} err=${err instanceof Error ? err.message : String(err)}`);
             return 'recompose-failed';
+        }
+    }
+    /**
+     * 需求 A · POC：刷新工具 Schema 精简包装（DSH_QQBOT_TOOL_SLIM=1 才生效）。
+     * 先拆旧的（own 层不受 restrict 过滤 —— 不拆会绕过新预设的限制），再按当前 getAll() 重新包。
+     */
+    refreshToolSlim(agentCtx) {
+        if (!agentCtx || typeof agentCtx !== 'object')
+            return;
+        const prev = this.slimDisposers.get(agentCtx);
+        if (prev) {
+            this.slimDisposers.delete(agentCtx);
+            try {
+                prev();
+            }
+            catch { /* 旧句柄已失效 */ }
+        }
+        if (process.env.DSH_QQBOT_TOOL_SLIM !== '1')
+            return;
+        try {
+            const dispose = applyToolSlim(agentCtx, {
+                logger: {
+                    info: (m) => this.logger.info('im-qqbot: ' + m),
+                    warn: (m) => this.logger.warn?.('im-qqbot: ' + m),
+                },
+            });
+            this.slimDisposers.set(agentCtx, dispose);
+            diagSm('tool-slim 已挂载(DSH_QQBOT_TOOL_SLIM=1)');
+        }
+        catch (e) {
+            const m = e instanceof Error ? e.message : String(e);
+            this.logger.warn?.(`im-qqbot: [slim] 挂载失败(跳过): ${m}`);
+            diagSm(`tool-slim 挂载失败: ${m}`);
         }
     }
     /** 列出宿主可用 agent presets(供 /presets 命令; 失败返回空) */
@@ -1016,22 +1056,9 @@ export class SessionManager {
                     diagSm('agentCtx 注册完成(mountChannelTools 正常返回)');
                     // ── 需求 A · POC：工具 Schema + guidance 精简（默认关；DSH_QQBOT_TOOL_SLIM=1 才开）──
                     //   在 mountChannelTools 之后挂：此时 getAll() 已含通道工具，且 restrict 已生效。
-                    if (process.env.DSH_QQBOT_TOOL_SLIM === '1') {
-                        try {
-                            applyToolSlim(agentCtx, {
-                                logger: {
-                                    info: (m) => this.logger.info('im-qqbot: ' + m),
-                                    warn: (m) => this.logger.warn?.('im-qqbot: ' + m),
-                                },
-                            });
-                            diagSm('tool-slim 已挂载(DSH_QQBOT_TOOL_SLIM=1)');
-                        }
-                        catch (e) {
-                            const m = e instanceof Error ? e.message : String(e);
-                            this.logger.warn?.(`im-qqbot: [slim] 挂载失败(跳过): ${m}`);
-                            diagSm(`tool-slim 挂载失败: ${m}`);
-                        }
-                    }
+                    //   ★ 复审修（CodeRabbit Major）：disposer 按 agentCtx 存下来（不能丢弃）——
+                    //     switchPreset 的 recompose 后要 refreshToolSlim：先拆旧再重包。
+                    this.refreshToolSlim(agentCtx);
                 }
                 catch (err) {
                     const msg = err instanceof Error ? err.message : String(err);

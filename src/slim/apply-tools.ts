@@ -92,41 +92,45 @@ export function applyToolSlim(agentCtx: unknown, opts: ApplyOptions): () => void
   const applied: string[] = []
   for (const tool of visible) {
     const name = tool?.name
-    const entry = name ? SLIM_TABLE[name] : undefined
+    // ★ 复审修（CodeRabbit Minor）：只读 SLIM_TABLE 的**自有属性** ——
+    //   工具名可能是 `constructor` / `toString`（扩展名只校验 /^[a-zA-Z0-9_-]+$/），
+    //   直接 SLIM_TABLE[name] 会命中 Object.prototype ⇒ entry.contract undefined ⇒ 抛错中断整批 + 漏 disposer。
+    const entry = name && Object.hasOwn(SLIM_TABLE, name) ? SLIM_TABLE[name] : undefined
     if (!entry) continue
 
-    // ⚠️ exec-host：getAll() 返回的副本可能带 origin 指向原始定义 —— 优先读 origin 的 schema 做校验
-    const base = (tool as { origin?: ToolLike }).origin ?? tool
-    if (!contractMatches(base, entry.contract)) {
-      opts.logger.warn(`[slim] ${name} 的参数契约与内置表不一致（宿主已更新），跳过精简`)
-      continue
-    }
-
-    // ⚠️ 坑 4：必须先剥离原 guidance —— 否则原 guidance 会被 ...rest 原样带进包装器，
-    //   「遮蔽后原 guidance 自动消失」就废了。
-    const { guidance: origGuidance, ...rest } = base
-    const wrapped: ToolLike = {
-      ...rest,
-      name,                       // 用 getAll 里的名字（万一带前缀，也按这个名字遮蔽）
-      description: entry.description,
-      parameters: slimParameters(base.parameters, entry.params),
-      ...(entry.guidance !== undefined
-        ? {
-            guidance: {
-              order: (origGuidance as { order?: unknown } | undefined)?.order ?? 'TOOL_READ',
-              text: entry.guidance,
-            },
-          }
-        : {}),
-    }
-
     try {
+      // ⚠️ exec-host：getAll() 返回的可能是 exec-host 包装后的副本（带 origin 指向原始定义）。
+      //   · 校验 / 读 parameters 用 base（origin ?? tool）
+      //   · 但**展开底座必须用 tool**（不能拿 origin 当底座）——
+      //     否则会把 exec-host 的 execute 包装（路由到宿主机/沙箱）剥掉，只剩 origin.execute。
+      const base = (tool as { origin?: ToolLike }).origin ?? tool
+      if (!contractMatches(base, entry.contract)) {
+        opts.logger.warn(`[slim] ${name} 的参数契约与内置表不一致（宿主已更新），跳过精简`)
+        continue
+      }
+
+      // ⚠️ 坑 4：必须先剥离原 guidance —— 否则原 guidance 会被 ...rest 原样带进包装器，
+      //   「遮蔽后原 guidance 自动消失」就废了。
+      const origGuidance = (tool.guidance ?? base.guidance) as { order?: unknown } | undefined
+      const { guidance: _dropped, ...toolRest } = tool
+      const wrapped: ToolLike = {
+        ...toolRest,
+        name,                       // 用 getAll 里的名字（万一带前缀，也按这个名字遮蔽）
+        description: entry.description,
+        parameters: slimParameters(base.parameters ?? tool.parameters, entry.params),
+        // order 沿用原 guidance 的（不再硬编码 'TOOL_READ' 兜底 —— 以后加别的工具不会串顺序）
+        ...(entry.guidance !== undefined && origGuidance?.order !== undefined
+          ? { guidance: { order: origGuidance.order, text: entry.guidance } }
+          : {}),
+      }
+
       // ⚠️ 坑 3：只用 register()，绝不调 setHosts()
       const d = tools.register(wrapped)
       if (typeof d === 'function') disposers.push(d as () => void)
       applied.push(name)
     } catch (e) {
-      opts.logger.warn(`[slim] ${name} 包装注册失败：${e instanceof Error ? e.message : String(e)}`)
+      // ★ 复审修：单工具异常隔离 —— 一个畸形工具不能拖垮整批（已挂的 disposer 仍在）
+      opts.logger.warn(`[slim] ${name} 精简失败（跳过该工具）：${e instanceof Error ? e.message : String(e)}`)
     }
   }
 

@@ -26,7 +26,7 @@ function fakeCtx(tools: unknown[]) {
   const ctx = {
     tools: {
       getAll: () => tools,
-      register: (t: unknown) => { registered.push(t); return () => { disposed.push(registered.length - 1) } },
+      register: (t: unknown) => { const idx = registered.length; registered.push(t); return () => { disposed.push(idx) } },
     },
   }
   return { ctx, registered, disposed }
@@ -83,5 +83,48 @@ describe('slim table (POC: read)', () => {
     const dispose = applyToolSlim(ctx, { logger: { info: () => {}, warn: () => {} } })
     dispose()
     expect(disposed.length).toBe(1)
+  })
+})
+
+describe('slim POC 复审补测', () => {
+  it('constructor 这类原型属性名不会命中 SLIM_TABLE，也不影响后面的 read', () => {
+    const ctorTool = { name: 'constructor', description: 'x', parameters: { type: 'object', properties: {} } }
+    const { ctx, registered } = fakeCtx([ctorTool, readTool()])
+    applyToolSlim(ctx, { logger: { info: () => {}, warn: () => {} } })
+    expect(registered.length).toBe(1)
+    expect((registered[0] as { name: string }).name).toBe('read')
+  })
+
+  it('省略 guidance ⇒ 包装器不带 guidance 字段（原 guidance 彻底剥离）', () => {
+    SLIM_TABLE['__slim_test_tool__'] = {
+      description: '测试工具。',
+      contract: { paramKeys: ['q'], required: [] },
+    }
+    try {
+      const t = {
+        name: '__slim_test_tool__',
+        description: 'orig desc',
+        parameters: { type: 'object', properties: { q: { type: 'string' } } },
+        guidance: { order: 'TOOL_READ', text: 'orig guidance' },
+        execute: async () => ({}),
+      }
+      const { ctx, registered } = fakeCtx([t])
+      applyToolSlim(ctx, { logger: { info: () => {}, warn: () => {} } })
+      expect(registered.length).toBe(1)
+      const w = registered[0] as Record<string, unknown>
+      expect('guidance' in w).toBe(false)
+      expect(w.description).toBe('测试工具。')
+    } finally {
+      delete SLIM_TABLE['__slim_test_tool__']
+    }
+  })
+
+  it('有 origin 时展开底座仍是 tool（保留 exec-host 的 execute 包装）', () => {
+    const origin = { ...readTool(), execute: 'origin-exec' }
+    const tool = { ...readTool(), execute: 'exec-host-exec', origin }
+    const { ctx, registered } = fakeCtx([tool])
+    applyToolSlim(ctx, { logger: { info: () => {}, warn: () => {} } })
+    expect(registered.length).toBe(1)
+    expect((registered[0] as { execute?: unknown }).execute).toBe('exec-host-exec')
   })
 })
