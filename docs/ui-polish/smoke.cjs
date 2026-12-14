@@ -78,15 +78,26 @@ const ok = (cond, label) => { console.log((cond ? 'PASS ' : 'FAIL ') + label); i
     await act(async () => { sw.click() })
     ok(!!document.querySelector('.qqs-savebar.dirty'), 'savebar appears after change')
     ok(/1 项未保存/.test(document.querySelector('.qqs-phead .qqs-pill').textContent), 'header pill shows 1 unsaved')
-    // click hint → must not toggle switch
+    // click hint → must not disturb the field's control
+    // ⚠️ 测试前提必须与真实 schema 一致（评审意见）：
+    //    当前设置页里**只有 radio 字段带 hint**（outboundMode / busySendMode），
+    //    bool 字段一个 hint 都没有 ⇒ 不存在「.qqs-frow-click 里有 .qqs-fhint」这种组合。
+    //    radio 走 FieldRowV2 的 `.qqs-fstack` 分支（label / hint / ctl 上下排），
+    //    所以这里改用 `.qqs-fstack .qqs-fhint` 做展开检查，并断言它不改变 radio 的选中值。
     const before = Object.keys(updates).length
-    const hintInSwitchRow = Array.from($('.qqs-frow-click .qqs-fhint'))[0]
-    // ★ 元素缺失本身就要判失败：否则误删 HintBlock 后这个断言被整个跳过，脚本仍然全绿
-    ok(!!hintInSwitchRow, 'hint element exists inside a clickable field row')
-    if (hintInSwitchRow) {
-      const s2 = hintInSwitchRow.closest('.qqs-frow').querySelector('.qqs-switch'); const c0 = s2.checked
-      await act(async () => { hintInSwitchRow.click() })
-      ok(s2.checked === c0 && !hintInSwitchRow.classList.contains('qqs-clamp1'), 'tapping hint expands it and does not flip switch')
+    const hintInStack = Array.from($('.qqs-fstack .qqs-fhint'))[0]
+    // 元素缺失本身就要判失败：否则误删 HintBlock 后这个断言被整个跳过，脚本仍然全绿
+    ok(!!hintInStack, 'hint element exists (radio field renders .qqs-fhint inside .qqs-fstack)')
+    if (hintInStack) {
+      const stack = hintInStack.closest('.qqs-fstack')
+      const checkedBefore = Array.from(stack.querySelectorAll('input[type=radio]')).map((r) => r.checked).join(',')
+      const clampedBefore = hintInStack.classList.contains('qqs-clamp1')
+      await act(async () => { hintInStack.click() })
+      const checkedAfter = Array.from(stack.querySelectorAll('input[type=radio]')).map((r) => r.checked).join(',')
+      ok(
+        hintInStack.classList.contains('qqs-clamp1') !== clampedBefore && checkedBefore === checkedAfter,
+        'tapping hint toggles expand and does not change the radio selection',
+      )
     }
     // save
     await act(async () => { document.querySelector('.qqs-btn-primary').click() })

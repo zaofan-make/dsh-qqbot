@@ -235,9 +235,20 @@ function apiInvalidate(prefix) {
   _epoch[prefix] = apiEpoch(prefix) + 1   // ★ 让所有**进行中**的旧 GET 作废（它们还会返回，但不再写缓存）
 }
 function apiPost(path, body) {
-  apiInvalidate(path.split('/')[0])            // 写操作：清缓存 + 作废进行中的旧读
+  var root = path.split('/')[0]
+  apiInvalidate(root)                          // 写入**开始**：清缓存 + 作废进行中的旧读
   return fetch('api/qqbot-settings/' + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}) })
-    .then(function (r) { return r.json().catch(function () { return null }) }).catch(function () { return null })
+    .then(function (r) { return r.json().catch(function () { return null }) })
+    .catch(function () { return null })
+    .then(function (res) {
+      // ★ 写入**结束**：再失效一次。
+      //   光在开始时失效不够 —— 一个 GET 如果在「POST 已发出、服务端还没写完」这段窗口里启动，
+      //   它会记下**新**代际（因为代际已经 +1 过了），等它返回时会把**写入前**的数据写进缓存。
+      //   之后再读就在 TTL 内看到旧值（如 group/target-groups 的 30s）。
+      //   所以写入落盘后再把这段时间窗里启动的读一并作废。
+      apiInvalidate(root)
+      return res
+    })
 }
 ```
 - 切换账号（`state.ns` 变化）时调用 `_cache.clear()` 并清空 `_epoch`（保留 reset 语义）。缓存键里本来就带 `ns=`，这一步只是保险。
