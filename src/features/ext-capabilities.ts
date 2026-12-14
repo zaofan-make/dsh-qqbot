@@ -707,22 +707,41 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
     //   会话级：按 appId 分文件存储（多实例隔离）
     groupPrompt: (() => {
       const ns = String(deps.settingsNs ?? (deps.config as { settingsNs?: unknown } | undefined)?.settingsNs ?? '').trim() || DEFAULT_NS;
-      /** 自有存储文件路径（`qqbot-settings/<profile>/<ns>.json`） */
-      const ownFile = (): string => nsPathsOf(dshHomePath(), ns, resolveProfileName()).file;
+      /** 自有存储路径：新布局 `qqbot-settings/<profile>/<ns>.json` + 老布局 `qqbot-settings/<ns>.json` */
+      const ownPaths = () => nsPathsOf(dshHomePath(), ns, resolveProfileName());
+      /**
+       * 读一个自有设置 JSON，**三态**返回。
+       *
+       * ★ 2026-12-14 复审修（兔子 Major）：必须区分「不存在」与「读/解析失败」——
+       *   前者可以空建，后者必须拒写（否则会把 appId/appSecret/owners 全抹掉）。
+       */
+      const readOwnObj = (p: string): { status: 'ok'; data: Record<string, unknown> } | { status: 'missing' } | { status: 'error'; err: unknown } => {
+        try {
+          const parsed = JSON.parse(readFileSync(p, 'utf8')) as unknown;
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            return { status: 'error', err: new Error('自有设置文件根结构不是对象') };
+          }
+          return { status: 'ok', data: parsed as Record<string, unknown> };
+        } catch (err) {
+          if ((err as { code?: string })?.code === 'ENOENT') return { status: 'missing' };
+          return { status: 'error', err };
+        }
+      };
       return {
-        // ★ 三层读取：settings.yaml 优先 → 自有存储 → 内存 config（兔子 Major）
-        //   原来是「settings.yaml → config」，而 SDK 侧传进 makeExtCaps 的 config 只有
-        //   appId/appSecret，`config.groupPrompt` 恒为 undefined ⇒ write() 之后 read() 读不到。
+        // ★ 三层读取：settings.yaml 优先 → 自有存储（新布局 → 老布局）→ 内存 config
         read: (): string => {
           try {
             const gp = new SettingsReader().readGroupPrompt(ns, true);
             if (gp) return gp;
           } catch (err) { noteDeliver('groupPrompt.read(settings.yaml)', false, err); }
           try {
-            const file = ownFile();
-            if (existsSync(file)) {
-              const parsed = JSON.parse(readFileSync(file, 'utf8')) as { groupPrompt?: unknown };
-              const gp = String(parsed?.groupPrompt ?? '').trim();
+            const { file, legacyFile } = ownPaths();
+            let r = readOwnObj(file);
+            // ★ 同源补漏（Gemini 抓出）：新布局没有时也要回退老布局，否则老用户 read() 恒空
+            if (r.status === 'missing' && legacyFile && legacyFile !== file) r = readOwnObj(legacyFile);
+            if (r.status === 'error') noteDeliver('groupPrompt.read(own)', false, r.err);
+            else if (r.status === 'ok') {
+              const gp = String((r.data as { groupPrompt?: unknown }).groupPrompt ?? '').trim();
               if (gp) return gp;
             }
           } catch (err) { noteDeliver('groupPrompt.read(own)', false, err); }
@@ -730,24 +749,32 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
         },
         write: (text: string): boolean => {
           // ⚠️ 只写**插件自有存储**（绝不写 cordis.patch.yml —— 会触发热更新自反馈闭环）
-          const file = ownFile();
-          // ★ 区分「文件不存在」与「已有文件读不到」（兔子 Major）：
-          //   原来 catch 一律 cur={} ⇒ 临时 EBUSY/EACCES 时下标一行就把整个设置文件
-          //   （appId / appSecret / owners …）全抹掉。
+          let file = '';
           let cur: Record<string, unknown> = {};
           try {
-            const raw = readFileSync(file, 'utf8');
-            const parsed = JSON.parse(raw) as unknown;
-            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-              noteDeliver('groupPrompt.write', false, new Error('自有设置文件根结构不是对象，拒绝覆盖'));
+            const paths = ownPaths();
+            file = paths.file;
+            const { legacyFile } = paths;
+            // ★ 2026-12-14 复审修（兔子 Major）：**新布局不存在时要先读老布局**。
+            //   否则「只改群守则」会用仅含 groupPrompt 的新文件遮蔽老文件里的
+            //   appId / appSecret / owners 等全部设置（新文件优先，老文件就失效了）。
+            const primary = readOwnObj(file);
+            if (primary.status === 'ok') {
+              cur = primary.data;
+            } else if (primary.status === 'error') {
+              noteDeliver('groupPrompt.write(read)', false, primary.err);
               return false;
+            } else if (legacyFile && legacyFile !== file) {
+              const lg = readOwnObj(legacyFile);
+              if (lg.status === 'ok') cur = lg.data;
+              else if (lg.status === 'error') {
+                noteDeliver('groupPrompt.write(read-legacy)', false, lg.err);
+                return false;
+              }
             }
-            cur = parsed as Record<string, unknown>;
           } catch (err) {
-            if ((err as { code?: string })?.code !== 'ENOENT') {
-              noteDeliver('groupPrompt.write(read)', false, err);
-              return false;
-            }
+            noteDeliver('groupPrompt.write(resolve)', false, err);
+            return false;
           }
           cur.groupPrompt = String(text ?? '');
           let tmp = '';
@@ -755,7 +782,7 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
           try {
             mkdirSync(dirname(file), { recursive: true });
             tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-            // 自有存储含 appSecret ⇒ 显式 0600
+            // 自有存储含 appSecret ⇒ 显式 0600（POSIX 生效，Windows 自动忽略，无副作用）
             writeFileSync(tmp, JSON.stringify(cur, null, 2), { encoding: 'utf8', mode: 0o600 });
             renameSync(tmp, file);
             renamed = true;

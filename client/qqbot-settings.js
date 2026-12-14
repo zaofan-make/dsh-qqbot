@@ -4254,6 +4254,11 @@ function ensureV2Css() {
       }
     }
 
+    /** 取「命中当前 key + ns」的草稿（没有就 null）—— 兔子 Minor：多处判据统一走它 */
+    function currentSpDraft(key, ns) {
+      var d = state.spDraft
+      return (d && key && d.key === key && d.ns === ns) ? d : null
+    }
     /** 写 tip（红/绿分开）—— 每次都重新查 DOM，不缓存节点（面板会重绘） */
     function setSpHint(msg, isErr) {
       var hint = panel ? panel.querySelector('#dk-sp-hint') : null
@@ -4305,7 +4310,9 @@ function ensureV2Css() {
       if (cnt) {
         // 字数按**框里真实内容**算（用户可能正在编辑）
         cnt.textContent = String(ta ? ta.value : text).length + ' / ' + max + ' 字'
-        cnt.style.opacity = follow ? '0.4' : '1'
+        // ★ 兔子 Minor：按当前勾选的 radio 判，而不是服务端 follow（否则 syncMode=false 时字数区会莫名变灰）
+        var selNow = panel.querySelector('input[name="dk-sp-mode"]:checked')
+        cnt.style.opacity = (selNow && selNow.value === 'follow') ? '0.4' : '1'
       }
       // 保存按钮可用态（GET 回来前是 disabled）
       var sb = panel.querySelector('#dk-sp-save')
@@ -4349,7 +4356,13 @@ function ensureV2Css() {
         }
         state.sessionPrompt = { key: key, ns: reqNs, loaded: true, entry: d.entry || null, maxChars: d.maxChars || 2000 }
         // ★ 只回填没被编辑过的控件（否则会把用户正在敲的字刷掉）
-        syncSpDom('', false, { syncText: spTextVer === snapText, syncMode: spModeVer === snapMode })
+        // ★ 2026-12-14 复审修（兔子 Minor）：当前 key+ns 有未落盘草稿时一律不回填 ——
+        //   否则 loadLocalModel() 重绘完再触发 GET，会把草稿刷回已保存的旧值。
+        var hasDraft = !!currentSpDraft(key, reqNs)
+        syncSpDom('', false, {
+          syncText: !hasDraft && spTextVer === snapText,
+          syncMode: !hasDraft && spModeVer === snapMode,
+        })
       }).catch(function () { /* ignore */ })
     }
     function saveSessionPromptEntry() {
@@ -4365,6 +4378,7 @@ function ensureV2Css() {
       if (mode === 'follow') { clearSessionPromptEntry(); return }
       var seq = ++spReqSeq
       var snapText = spTextVer
+      var snapMode = spModeVer
       setSpHint('保存中…', false)
       // ★ 串行队列：同一会话的写操作严格按发出顺序执行
       enqueueSpWrite(reqNs + '|' + key, function () {
@@ -4381,7 +4395,8 @@ function ensureV2Css() {
                 if (cnt) cnt.textContent = String(d.entry.text || '').length + ' / ' + ((state.sessionPrompt && state.sessionPrompt.maxChars) || 2000) + ' 字'
               }
               setSpHint('✓ 已保存（下一回合生效）', false)
-              state.spDraft = null   // 已落盘 ⇒ 草稿作废（但保留用户继续编辑时新写的）
+              // ★ 兔子 Minor：只在请求期间没再编辑时才作废草稿，否则会把新敲的字一起清掉
+              if (spTextVer === snapText && spModeVer === snapMode && currentSpDraft(key, reqNs)) state.spDraft = null
             } else {
               setSpHint('✗ 保存失败' + (d && d.error ? ': ' + d.error : ''), true)
             }
@@ -4396,6 +4411,8 @@ function ensureV2Css() {
       var reqNs = curNsForSp()
       if (!key) { setSpHint('✗ 当前会话不是 QQ 会话', true); return }
       var seq = ++spReqSeq
+      var snapText = spTextVer
+      var snapMode = spModeVer
       setSpHint('删除中…', false)
       // ★ 串行队列：DELETE 会等前一个 POST 响应结束才发出
       enqueueSpWrite(reqNs + '|' + key, function () {
@@ -4405,8 +4422,10 @@ function ensureV2Css() {
             if (seq !== spReqSeq || curSessionKeyForSp() !== key || curNsForSp() !== reqNs) return
             if (d && d.ok) {
               state.sessionPrompt = { key: key, ns: reqNs, loaded: true, entry: null, maxChars: (state.sessionPrompt && state.sessionPrompt.maxChars) || 2000 }
-              state.spDraft = null
-              syncSpDom('✓ 已恢复跟随全局', false, { syncText: true, syncMode: true })
+              // ★ 兔子 Minor：请求期间继续编辑过就别清草稿、也别回填
+              var edited = (spTextVer !== snapText || spModeVer !== snapMode)
+              if (!edited && currentSpDraft(key, reqNs)) state.spDraft = null
+              syncSpDom('✓ 已恢复跟随全局', false, { syncText: !edited, syncMode: !edited })
             } else {
               setSpHint('✗ 恢复失败' + (d && d.error ? ': ' + d.error : ''), true)
             }
