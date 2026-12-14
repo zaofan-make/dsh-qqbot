@@ -387,10 +387,10 @@ export function makeExtCaps(deps) {
                         noteDeliver('sessionPrompt.clear', false, new Error(`参数非法 scope=${scope} peerId=${peerId}`));
                         return false;
                     }
-                    // 原本就不存在 ⇒ 不算失败（避免把"没配过"误报成存储异常）
-                    const existed = !!getSessionPrompt(dataRoot, inst, k);
+                    // ★ 复审修（反重力 Minor）：clearSessionPrompt 在「原本就不存在」时返回 true，
+                    //   所以 !ok 就是真的失败（含「文件损坏 ⇒ getSessionPrompt 拿不到 existed」的情况）
                     const ok = clearSessionPrompt(dataRoot, inst, k);
-                    if (existed && !ok)
+                    if (!ok)
                         noteDeliver('sessionPrompt.clear', false, new Error('落盘失败'));
                     return ok;
                 },

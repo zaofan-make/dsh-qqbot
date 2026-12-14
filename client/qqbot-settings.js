@@ -4487,7 +4487,7 @@ function ensureV2Css() {
                   text: (prevDraft && prevDraft.textDirty) ? String(prevDraft.text || '') : baseText,
                 }
               }
-              syncSpDom('✓ 已恢复跟随全局', false, { syncText: !edited, syncMode: !edited })
+              syncSpDom(edited ? '✓ 已恢复跟随全局（框内草稿未保存）' : '✓ 已恢复跟随全局', false, { syncText: !edited, syncMode: !edited })
             } else {
               setSpHint('✗ 恢复失败' + (d && d.error ? ': ' + d.error : ''), true)
             }

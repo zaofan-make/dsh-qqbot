@@ -4019,7 +4019,51 @@ export async function apply(ctx, opts) {
             }
             return st;
         })();
-        const extItemSigOf = (d) => `${d.name}|${String(d.expose ?? '')}|${String(d.mtime ?? '')}|${String(d.description ?? '').slice(0, 40)}|${JSON.stringify(d.inputSchema ?? {})}`;
+        /** AgentToolRegistry 实例代次（registry 被 drop 重建后 id 会变） */
+        const extRegIds = (() => {
+            const g = globalThis;
+            const KEY = Symbol.for('im-qqbot.extToolRegIds');
+            let st = g[KEY];
+            if (!st) {
+                st = new WeakMap();
+                g[KEY] = st;
+            }
+            return st;
+        })();
+        let extRegIdNext = 1;
+        const extRegIdOf = (r) => {
+            if (!r || typeof r !== 'object')
+                return 0;
+            let id = extRegIds.get(r);
+            if (!id) {
+                id = extRegIdNext++;
+                extRegIds.set(r, id);
+            }
+            return id;
+        };
+        // ★ 复审修（兔子 Major + Gemini/反重力）：**注册通道 tag 必须进签名** ——
+        //   raw ↔ agent-registry 切换（或 registry 重建）要重新 register，否则缓存会跳过迁移
+        //   ⇒ reg.set() 报 unregistered tool ⇒ 整批条件工具被清空。
+        //   同时：description 取全文（不再截 40 字）、JSON.stringify 包 try/catch（防 schema 序列化异常炸掉循环）。
+        const extItemSigOf = (d, channelTag) => {
+            try {
+                return `${d.name}|${String(d.expose ?? '')}|${String(d.mtime ?? '')}|${String(d.description ?? '')}|${JSON.stringify(d.inputSchema ?? {})}|${channelTag}`;
+            }
+            catch {
+                return `${d.name}|${String(d.mtime ?? '')}|${channelTag}`;
+            }
+        };
+        /** AgentToolRegistry.set() 幂等：按 agent 记上次 names 签名（不变就跳过 set，避免每轮空刷） */
+        const extArSetSigStore = (() => {
+            const g = globalThis;
+            const KEY = Symbol.for('im-qqbot.extToolArSetSig');
+            let st = g[KEY];
+            if (!st) {
+                st = new WeakMap();
+                g[KEY] = st;
+            }
+            return st;
+        })();
         let extItemSigs = extItemSigStore.get(ctx);
         if (!extItemSigs) {
             extItemSigs = new Map();
@@ -4210,6 +4254,7 @@ export async function apply(ctx, opts) {
                         }
                         catch { /* 旧句柄已失效 */ }
                         myDisposers.delete(def.name);
+                        extItemSigs.delete(def.name);
                     }
                     extDiag('条件隐藏(未启用): ' + def.name);
                     continue;
@@ -4229,6 +4274,7 @@ export async function apply(ctx, opts) {
                     }
                     catch { /* 旧句柄已失效 */ }
                     myDisposers.delete(def.name);
+                    extItemSigs.delete(def.name);
                     extDiag('回收旧注册(该工具已改为 expose:all): ' + def.name);
                 }
                 continue;
@@ -4244,11 +4290,16 @@ export async function apply(ctx, opts) {
                 }
                 // 同一个 ctx 再来一遍（热刷）= 更新已有工具：先摘掉我们自己上次注册的那份
                 // ★★ 2026-12-15（0.3 引用恒等）：逐工具签名没变 + 已注册 ⇒ **不碰**（不 prev、不 defineTool）
-                const itemSig = extItemSigOf(def);
-                if (extItemSigs.get(def.name) === itemSig && myDisposers.has(scopedName)) {
+                const isCond = typeof def.enabled === 'function';
+                const curRegForTag = (useAgentRegistry && isCond) ? getAgentToolRegistry(ctx) : undefined;
+                const channelTag = whenSupported
+                    ? (isCond ? 'when' : 'raw')
+                    : (useAgentRegistry && isCond ? `ar:${extRegIdOf(curRegForTag)}` : 'raw');
+                const itemSig = extItemSigOf(def, channelTag);
+                if (extItemSigs.get(scopedName) === itemSig && myDisposers.has(scopedName)) {
                     // 条件工具在 0.3 分支仍需登记 pendingConditional（可见性每轮重算；set() 只换名字集合，不换对象）
-                    if (useAgentRegistry && typeof def.enabled === 'function') {
-                        pendingConditional.push({ name: def.name, def });
+                    if (useAgentRegistry && isCond) {
+                        pendingConditional.push({ name: scopedName, def });
                     }
                     continue;
                 }
@@ -4259,6 +4310,7 @@ export async function apply(ctx, opts) {
                     }
                     catch { /* 旧句柄已失效，忽略 */ }
                     myDisposers.delete(scopedName);
+                    extItemSigs.delete(scopedName); // ★ 复审修：摘旧时顺带清签名
                     extDiag(`热替换: 先注销旧 ${def.name}`);
                 }
                 const tool = defineTool({
@@ -4534,8 +4586,13 @@ export async function apply(ctx, opts) {
                     extDiag(`AgentToolRegistry: 已有更新的挂载接管，本次跳过 set(${names.length} 个)`);
                 }
                 else {
-                    reg.set(mountAgent, names);
-                    extDiag(`AgentToolRegistry: set ${names.length}/${pendingConditional.length} 可见 (provider=${envForAgent.provider || '-'})`);
+                    const setSig = names.join(',');
+                    const prevSetSig = extArSetSigStore.get(mountAgent);
+                    if (prevSetSig !== setSig) {
+                        reg.set(mountAgent, names);
+                        extArSetSigStore.set(mountAgent, setSig);
+                        extDiag(`AgentToolRegistry: set ${names.length}/${pendingConditional.length} 可见 (provider=${envForAgent.provider || '-'})`);
+                    }
                 }
             }
             catch (err) {

@@ -2861,10 +2861,9 @@ export class SessionManager {
         const fixedBody = [FIXED_CHANNEL_CONTEXT.trim(), refCtx.trim()].filter(Boolean).join('\n\n');
         const rulesBody = rules.trim();
         const appendBody = sessionAppendText.trim();
-        if (!fixedBody && !rulesBody && !appendBody) return decision;
 
-        /** 上下文里是否已有「同 kind 的最后一条 === text」（本批倒序 → surface 倒序） */
-        const ctxHas = (kind: string, t: string): boolean => {
+        /** 上下文里「同 kind 的最后一条」的文本（本批倒序 → surface 倒序）；没有则 '' */
+        const ctxLast = (kind: string): string => {
           const dm = dec.messages ?? [];
           for (let i = dm.length - 1; i >= 0; i -= 1) {
             const mm = dm[i] as {
@@ -2873,7 +2872,7 @@ export class SessionManager {
             };
             if (mm?.source?.kind !== kind) continue;
             if (mm.source.ns !== ns) continue;
-            return String(mm.content?.[0]?.text ?? '') === t;
+            return String(mm.content?.[0]?.text ?? '');
           }
           if (agent?.session?.surface?.nodes && agent.session.eventAt) {
             const seqs = agent.session.surface.nodes;
@@ -2886,10 +2885,10 @@ export class SessionManager {
               if (ev?.type !== 'user/message') continue;
               if (ev.data?.source?.kind !== kind) continue;
               if (ev.data.source.ns !== ns) continue;
-              return String(ev.data.content?.[0]?.text ?? '') === t;
+              return String(ev.data.content?.[0]?.text ?? '');
             }
           }
-          return false;
+          return '';
         };
         const blockText = (b: string): string => `<system-reminder>\n${b}\n</system-reminder>`;
         const toBlock = (kind: string, t: string): Record<string, unknown> => ({
@@ -2899,15 +2898,29 @@ export class SessionManager {
           source: { kind, form: 'instructions', ns },
         });
 
+        // ★ 2026-12-15 复审修（兔子 Major + Gemini/反重力）：
+        //   三块拆开后「块变空」= 撤销，必须补一条**作废声明** ——
+        //   否则 append→跟随全局 / override 留空 / append→override 时，
+        //   历史里旧的守则块会被模型继续执行（拆块前靠合并 text 变化触发重注，拆后没了）。
+        //   声明用回同一个 kind；下回合 ctxLast === 它 → 自动跳过，只注一次。
+        const CLEAR_GROUP_RULES = blockText('（本会话已清空群守则 —— 后续不再执行此前注入的群守则；渠道基础协议（@人 / 富媒体 / 引用）仍然有效。）');
+        const CLEAR_SESSION_PROMPT = blockText('（本会话的附加群守则已取消 —— 后续不再执行此前注入的本会话附加守则。）');
+
+        const lastFixed = ctxLast('qqbot:channel-context');
+        const lastRules = ctxLast('qqbot:group-rules');
+        const lastAppend = ctxLast('qqbot:session-prompt');
+
         const fixedText = fixedBody ? blockText(fixedBody) : '';
-        const rulesText = rulesBody ? blockText(rulesBody) : '';
-        const appendText = appendBody ? blockText(appendBody) : '';
-        const skipFixed = !fixedText || ctxHas('qqbot:channel-context', fixedText);
-        const skipGroupRules = !rulesText || ctxHas('qqbot:group-rules', rulesText);
-        const skipAppendPrompt = !appendText || ctxHas('qqbot:session-prompt', appendText);
-        const fixedDesired = fixedText ? toBlock('qqbot:channel-context', fixedText) : undefined;
-        const desired = rulesText ? toBlock('qqbot:group-rules', rulesText) : undefined;
-        const appendDesired = appendText ? toBlock('qqbot:session-prompt', appendText) : undefined;
+        const rulesText = rulesBody ? blockText(rulesBody) : (lastRules ? CLEAR_GROUP_RULES : '');
+        const appendText = appendBody ? blockText(appendBody) : (lastAppend ? CLEAR_SESSION_PROMPT : '');
+        if (!fixedText && !rulesText && !appendText) return decision;
+
+        const skipFixed = !fixedText || lastFixed === fixedText;
+        const skipGroupRules = !rulesText || lastRules === rulesText;
+        const skipAppendPrompt = !appendText || lastAppend === appendText;
+        const fixedDesired = fixedText && !skipFixed ? toBlock('qqbot:channel-context', fixedText) : undefined;
+        const desired = rulesText && !skipGroupRules ? toBlock('qqbot:group-rules', rulesText) : undefined;
+        const appendDesired = appendText && !skipAppendPrompt ? toBlock('qqbot:session-prompt', appendText) : undefined;
         // ⚠️ 2026-09-27 撤除：「无上下文模式」不能在这个钩子里实现 —— 这里 payload/decision 的 messages 是
         //   "本步从收件箱取出的新消息"（见 dsh-agent runtime-types: "messages removed from the inbox for this step"），
         //   不是"发给模型的完整上下文"。在此裁剪只会把用户刚发的话删掉（实测：模型只收到 system-reminder 后空转 abort）。
