@@ -4002,6 +4002,29 @@ export async function apply(ctx, opts) {
         };
         const curSig = extSigOf(defs);
         const prevSig = extSigStore.get(ctx);
+        // ★★ 2026-12-15（反重力破案 · DSH 0.3 的 ToolStep.declares 引用恒等）：
+        //   0.3 每一步开头 AgentLoop 把 ctx.tools.getAll(agent) 捕获为 ToolStep，
+        //   之后模型调用时必须 `entries.get(name) === definition`（严格同一个对象引用）。
+        //   而 `hasConditional` 在 0.3 上恒 true（whenSupported=false + 有 enabled 工具）
+        //   ⇒ 每轮 mountChannelTools 都全量热替换（prev() 注销旧对象 → defineTool 新对象）
+        //   ⇒ 快照里的旧对象和注册表里的新对象对不上 ⇒ unknown tool。
+        //   ⇒ 逐工具签名：没变的工具**不碰**（引用恒定），只有该 .mjs 真改了才重建。
+        const extItemSigStore = (() => {
+            const g = globalThis;
+            const KEY = Symbol.for('im-qqbot.extToolItemSig');
+            let st = g[KEY];
+            if (!st) {
+                st = new WeakMap();
+                g[KEY] = st;
+            }
+            return st;
+        })();
+        const extItemSigOf = (d) => `${d.name}|${String(d.expose ?? '')}|${String(d.mtime ?? '')}|${String(d.description ?? '').slice(0, 40)}|${JSON.stringify(d.inputSchema ?? {})}`;
+        let extItemSigs = extItemSigStore.get(ctx);
+        if (!extItemSigs) {
+            extItemSigs = new Map();
+            extItemSigStore.set(ctx, extItemSigs);
+        }
         // ★ 2026-11-14（主人实测：改完 lib / 重启后工具还是隐藏）：
         //   签名缓存只比 name/desc/schema —— `enabled` 是**运行时**判据（Key/provider 变了它就该变），
         //   不能参与"没变化就跳过"的短路，否则配置改了也不会重新求值。
@@ -4220,6 +4243,15 @@ export async function apply(ctx, opts) {
                     continue;
                 }
                 // 同一个 ctx 再来一遍（热刷）= 更新已有工具：先摘掉我们自己上次注册的那份
+                // ★★ 2026-12-15（0.3 引用恒等）：逐工具签名没变 + 已注册 ⇒ **不碰**（不 prev、不 defineTool）
+                const itemSig = extItemSigOf(def);
+                if (extItemSigs.get(def.name) === itemSig && myDisposers.has(scopedName)) {
+                    // 条件工具在 0.3 分支仍需登记 pendingConditional（可见性每轮重算；set() 只换名字集合，不换对象）
+                    if (useAgentRegistry && typeof def.enabled === 'function') {
+                        pendingConditional.push({ name: def.name, def });
+                    }
+                    continue;
+                }
                 const prev = myDisposers.get(scopedName);
                 if (prev) {
                     try {
@@ -4445,6 +4477,7 @@ export async function apply(ctx, opts) {
                 // 收下 disposer —— 下次(热刷/重装配)靠它做同名替换，不然只能重启宿主
                 if (typeof dispose === 'function')
                     myDisposers.set(scopedName, dispose);
+                extItemSigs.set(def.name, itemSig);
                 ctx.logger?.info?.(`[channel-tools] 已注册扩展工具: ${scopedName}`);
                 diag(`扩展工具注册成功: ${def.name}`);
                 extDiag(`注册成功: ${def.name}`);
@@ -4536,6 +4569,7 @@ export async function apply(ctx, opts) {
                 }
                 catch { /* 旧句柄已失效 */ }
                 myDisposers.delete(name);
+                extItemSigs?.delete(name);
                 extDiag('回收停用/删除的扩展工具: ' + name);
             }
         }
