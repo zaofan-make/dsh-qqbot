@@ -4019,25 +4019,26 @@ export async function apply(ctx, opts) {
             }
             return st;
         })();
-        /** AgentToolRegistry 实例代次（registry 被 drop 重建后 id 会变） */
-        const extRegIds = (() => {
+        // ★ 复审修（反重力 Major #1）：**计数器也必须挂 globalThis** ——
+        //   原来 `let extRegIdNext = 1` 是函数局部变量，每次进 mountChannelTools 都重置 ⇒
+        //   registry 重建后的新对象又拿到 id=1 ⇒ ar:<id> 与 setSig 的「重建检测」全废。
+        const extRegState = (() => {
             const g = globalThis;
             const KEY = Symbol.for('im-qqbot.extToolRegIds');
             let st = g[KEY];
             if (!st) {
-                st = new WeakMap();
+                st = { ids: new WeakMap(), next: 1 };
                 g[KEY] = st;
             }
             return st;
         })();
-        let extRegIdNext = 1;
         const extRegIdOf = (r) => {
             if (!r || typeof r !== 'object')
                 return 0;
-            let id = extRegIds.get(r);
+            let id = extRegState.ids.get(r);
             if (!id) {
-                id = extRegIdNext++;
-                extRegIds.set(r, id);
+                id = extRegState.next++;
+                extRegState.ids.set(r, id);
             }
             return id;
         };
@@ -4198,6 +4199,16 @@ export async function apply(ctx, opts) {
         // 记录新签名（注册过程中的个别失败不影响后续判定；只要 defs 不变就不再重试）
         if (curSig)
             extSigStore.set(ctx, curSig);
+        // ★ 复审修（反重力 Major #2）：0.3 的 AgentToolRegistry 若等到第 1 个条件工具注册时才创建，
+        //   那之前算的 channelTag 是 `ar:0`（getAgentToolRegistry 还没值）→ 第 2 轮变 `ar:1`。
+        //   ⇒ 第 1 个条件工具必然被误判「通道变了」而重建一次（又撞 ToolStep 引用恒等）。
+        //   ⇒ 循环前先把 registry 建出来（只有 0.3 且确有条件工具时才建）。
+        if (useAgentRegistry && defs.some((d) => typeof d.enabled === 'function')) {
+            try {
+                ensureAgentToolRegistry(ctx, agentRegistryCtor, (r) => ctx.tools.include(r));
+            }
+            catch { /* ignore：后面注册时还会再试 */ }
+        }
         for (const def of defs) {
             // ★ 2026-11-14（主人要求「没配 API 就不让 AI 看见这些工具」）：**条件可见**
             //   def.enabled(env) 返回 false ⇒ **不注册**（AI 完全看不见，不是"看得见但报错"）。
@@ -4557,6 +4568,7 @@ export async function apply(ctx, opts) {
                 if (isLatestAgentRegistryMount(ctx, mountAgent, gen)) {
                     try {
                         existing.set(mountAgent, []);
+                        extArSetSigStore.delete(mountAgent);
                     }
                     catch { /* 清空失败只能放弃 */ }
                 }
@@ -4607,6 +4619,7 @@ export async function apply(ctx, opts) {
                 //   旧集合里本该隐藏的工具会继续可见。仍是最新一代时显式清空（空数组不触发
                 //   "unregistered tool" 校验），严格 fail-closed。晚到的旧挂载不清，避免误清新状态。
                 if (reg && isLatestAgentRegistryMount(ctx, mountAgent, mountGen)) {
+                    extArSetSigStore.delete(mountAgent);
                     try {
                         reg.set(mountAgent, []);
                     }

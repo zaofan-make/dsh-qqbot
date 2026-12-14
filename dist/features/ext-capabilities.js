@@ -50,7 +50,7 @@ import { markTurnDispatched } from '../session/turn-activity.js';
 import { SettingsReader } from '../model/settings-reader.js';
 import { nsPathsOf, DEFAULT_NS } from './ns-guard.js';
 import { dshHomePath, resolveProfileName } from '../shared/utils.js';
-import { getSessionPrompt, setSessionPrompt, clearSessionPrompt, listSessionPrompts } from './session-prompt-store.js';
+import { getSessionPrompt, setSessionPrompt, listSessionPrompts } from './session-prompt-store.js';
 // ── 自带 token 管理（不依赖 groupAdmin 开关，第三方用户也能用）──────────────
 //   key = appId；value = { token, expireAt }。token 官方有效期 ~7200s，这里按 60s 余量提前过期。
 const tokenCache = new Map();
@@ -387,9 +387,11 @@ export function makeExtCaps(deps) {
                         noteDeliver('sessionPrompt.clear', false, new Error(`参数非法 scope=${scope} peerId=${peerId}`));
                         return false;
                     }
-                    // ★ 复审修（反重力 Minor）：clearSessionPrompt 在「原本就不存在」时返回 true，
-                    //   所以 !ok 就是真的失败（含「文件损坏 ⇒ getSessionPrompt 拿不到 existed」的情况）
-                    const ok = clearSessionPrompt(dataRoot, inst, k);
+                    // ★ 复审修（Gemini Minor，修正本鲸先前写反的注释）：
+                    //   `clearSessionPrompt` 在「原本就不存在」时返回 **false**（next.delete 为 false）——
+                    //   所以改用 `setSessionPrompt(..., undefined)` 走「清空」语义：
+                    //   它「本来就没有」时返回 true（无需落盘）、读/写失败才返回 false。
+                    const ok = setSessionPrompt(dataRoot, inst, k, undefined);
                     if (!ok)
                         noteDeliver('sessionPrompt.clear', false, new Error('落盘失败'));
                     return ok;
