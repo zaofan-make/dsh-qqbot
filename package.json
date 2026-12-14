@@ -22,6 +22,10 @@
       "types": "./dist/features/schedule-store.d.ts",
       "import": "./dist/features/schedule-store.js"
     },
+    "./session-prompt-store": {
+      "types": "./dist/features/session-prompt-store.d.ts",
+      "import": "./dist/features/session-prompt-store.js"
+    },
     "./client": "./client/qqbot-settings.js",
     "./session-registry": "./dist/features/session-registry.js"
   },

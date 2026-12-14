@@ -13,6 +13,13 @@ import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { getStickerStore } from '@zaofan/dsh-qqbot/sticker-store';
 import { getScheduleStore, findScheduleStoreByNs } from '@zaofan/dsh-qqbot/schedule-store';
+import {
+  getSessionPrompt,
+  setSessionPrompt,
+  clearSessionPrompt,
+  listSessionPrompts,
+  SESSION_PROMPT_MAX_CHARS,
+} from '@zaofan/dsh-qqbot/session-prompt-store';
 
 export const name = 'qqbot-settings';
 /**
@@ -808,6 +815,111 @@ export function apply(ctx) {
       nsConflict: conflict ? { writtenBy: conflict.prev, currentProfile: conflict.me } : null,
     });
   });
+
+  // ── 单会话群守则（2026-12-14 · 需求 B）────────────────────────────────
+  //
+  // 三个接口：
+  //   GET    ?ns=&sessionKey=   带 sessionKey → 单条；不带 → 列全部（管理页用）
+  //   POST   body{ns,sessionKey,mode,text,enabled}
+  //   DELETE ?ns=&sessionKey=
+  //
+  // ⚠️ 多实例隔离（MAINTAINER-NOTES §26.0）：
+  //   - `ns` **必须**能唯一匹配到实例；显式给了 ns 却匹配不上 ⇒ 404 拒绝，
+  //     绝不回退「第一个启用实例」（那样会把 A 的设置写进 B）。
+  //   - store 内部按 appId 分文件，所以即使两个实例共用 dataRoot 也不会互相读写。
+  /** ns → { dataRoot, inst }；找不到返回 null（fail-closed） */
+  function resolveSessionPromptTarget(ns) {
+    try {
+      const parsed = parsePatch();
+      const botsAll = (parsed && Array.isArray(parsed.bots)) ? parsed.bots : [];
+      const want = String(ns || '').trim();
+      const scoped = want ? botsAll.filter((b) => nsMatches(b, want)) : [];
+      // ★ 显式 ns 匹配不上 ⇒ 直接失败，不回退
+      if (want && scoped.length === 0) return null;
+      const bots = scoped.length ? scoped : botsAll.filter((x) => x && !x.disabled);
+      for (const b of bots) {
+        if (!b || b.disabled) continue;
+        const root = effectiveRootOf(b);
+        if (!root) continue;
+        const cfg = b.cfg || {};
+        // ★ 2026-12-14 复审修（Gemini + CodeRabbit 第二条）：
+        //   appId 必须**按运行时的同一套规则**解析，否则面板写的文件名和插件读的不一致。
+        //   运行时的规则见 src/index.ts:228 + src/shared/utils.ts:203-208 的 resolveEnv：
+        //     ① 自有存储 > patch（用户在设置页改账号只写自有存储）
+        //     ② patch 里的 YAML 标量可能带引号（`appId: "1905515836"`）⇒ 必须 yamlScalar 去引号，
+        //        否则 store 会把引号替换成下划线 ⇒ 写成 `_1905515836_.json`
+        //     ③ 值为空 / `__FROM_ENV__` / `process.env.*` ⇒ 回退读 QQBOT_APPID 环境变量
+        const id = yamlScalar(cfg.settingsNs) || yamlScalar(b.id) || '';
+        let own = {};
+        try { own = id ? (readOwnSettings(id) || {}) : {}; } catch { /* ignore */ }
+        const rawOwnAppId = String((own && own.appId) || '').trim();
+        const rawPatchAppId = String(yamlScalar(cfg.appId) || '').trim();
+        const rawAppId = rawOwnAppId || rawPatchAppId;
+        const appId = (!rawAppId || rawAppId === '__FROM_ENV__' || rawAppId.startsWith('process.env'))
+          ? String(process.env.QQBOT_APPID || '').trim()
+          : rawAppId;
+        return { dataRoot: root, inst: { appId, ns: id } };
+      }
+    } catch { /* ignore */ }
+    return null;
+  }
+
+  route(ctx, 'GET', '/api/qqbot-settings/session-prompt', async (req, res) => {
+    const u = new URL(req.url ?? '/', 'http://x');
+    const ns = u.searchParams.get('ns') || NS;
+    const sessionKey = String(u.searchParams.get('sessionKey') || '').trim();   // ★ 拒绝纯空白键
+    const t = resolveSessionPromptTarget(ns);
+    if (!t) return writeJson(res, 404, { error: 'no instance matches ns' });
+    if (!sessionKey) {
+      return writeJson(res, 200, {
+        list: listSessionPrompts(t.dataRoot, t.inst),
+        maxChars: SESSION_PROMPT_MAX_CHARS,
+        instance: { appId: t.inst.appId, ns: t.inst.ns },
+      });
+    }
+    writeJson(res, 200, {
+      entry: getSessionPrompt(t.dataRoot, t.inst, sessionKey) || null,
+      maxChars: SESSION_PROMPT_MAX_CHARS,
+      instance: { appId: t.inst.appId, ns: t.inst.ns },
+    });
+  });
+
+  route(ctx, 'POST', '/api/qqbot-settings/session-prompt', async (req, res) => {
+    const body = await readJsonBody(req);
+    if (!body || typeof body !== 'object') return writeJson(res, 400, { error: 'body must be JSON object' });
+    const ns = typeof body.ns === 'string' && body.ns ? body.ns : NS;
+    const sessionKey = String(body.sessionKey || '').trim();
+    if (!sessionKey) return writeJson(res, 400, { error: 'sessionKey required' });
+    const t = resolveSessionPromptTarget(ns);
+    if (!t) return writeJson(res, 404, { error: 'no instance matches ns' });
+    const mode = body.mode === 'override' ? 'override' : 'append';
+    const text = typeof body.text === 'string' ? body.text : '';
+    const enabled = body.enabled === true;
+    const ok = setSessionPrompt(t.dataRoot, t.inst, sessionKey, { mode, text, enabled });
+    // ★ 2026-12-14 复审修（Gemini Minor）：回显真实落盘内容 ——
+    //   超过 2000 字会被 store 截断，前端拿到 entry 就能立刻显示"实际存了多少"。
+    writeJson(res, ok ? 200 : 500, {
+      ok,
+      ...(ok ? { entry: getSessionPrompt(t.dataRoot, t.inst, sessionKey) || null } : {}),
+    });
+  });
+
+  route(ctx, 'DELETE', '/api/qqbot-settings/session-prompt', async (req, res) => {
+    const u = new URL(req.url ?? '/', 'http://x');
+    const ns = u.searchParams.get('ns') || NS;
+    const sessionKey = String(u.searchParams.get('sessionKey') || '').trim();
+    if (!sessionKey) return writeJson(res, 400, { error: 'sessionKey required' });
+    const t = resolveSessionPromptTarget(ns);
+    if (!t) return writeJson(res, 404, { error: 'no instance matches ns' });
+    const removed = clearSessionPrompt(t.dataRoot, t.inst, sessionKey);
+    // ★ 2026-12-14 复审修（Gemini Minor）：区分「本来就不存在」（removed=false 但成功）
+    //   与「写盘失败」（也应该失败）。store 现在两者都返回 false，所以这里再探一次：
+    //   删完还读得到 ⇒ 是写盘失败；读不到 ⇒ 本来就没有。
+    const stillThere = Boolean(getSessionPrompt(t.dataRoot, t.inst, sessionKey));
+    if (stillThere) return writeJson(res, 500, { ok: false, error: 'persist failed' });
+    writeJson(res, 200, { ok: true, removed });
+  });
+
   // ★ 2026-10-28：启动时把各实例自有存储里的 extMetaTool 同步到进程级标记。
   //   config 是启动快照（schema 默认 false），而用户可能早就勾了这个开关 —— 不同步的话，
   //   重启后开关看着是勾上的、插件却读不到（"勾了但没生效"）。
