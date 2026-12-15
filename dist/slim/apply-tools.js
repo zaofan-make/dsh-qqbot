@@ -25,7 +25,7 @@ const SLIM_WRAPPED = Symbol.for('im-qqbot.toolSlimWrapped');
 /**
  * L2 守卫：某工具名在 scope 下是否可见。
  * 1) tools.get(name, scope)（宿主同款判据）
- * 2) 回退扫 getAll(scope)：解包 origin 链比对 base.name；PrefixStyle（如 `local__bash`）按 `__name` 后缀认
+ * 2) 回退扫 getAll(scope)：解包 origin 链比对 base.name（PrefixStyle 会给前缀副本挂 origin，解包后即精确命中）
  */
 function visibleInScope(tools, name, scope) {
     try {
@@ -46,8 +46,6 @@ function visibleInScope(tools, name, scope) {
             }
             const n = b?.name;
             if (n === name)
-                return true;
-            if (typeof n === 'string' && n.endsWith('__' + name))
                 return true;
         }
     }

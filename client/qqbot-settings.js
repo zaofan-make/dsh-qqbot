@@ -499,7 +499,7 @@ window.__ModuleLoader__.load({
           { t: 'note', label: '【优雅执事】为您轻启这份文本文件，行号均已妥帖标明。' },
           { t: 'note', label: '【慵懒摆烂】顺手翻开文本扫一眼，带行号省得自己数。' },
           { t: 'note', label: '【高冷御姐】调取文本文件并附行号，速战速决。' },
-          { t: 'note', label: '💡 原理：① 省 token —— 内置 61 个工具的英文说明又长又啰嗦，精简后每轮少一大截；② 模型会对齐它看到的「工具说明」的说话风格 —— 工具说明是冷冰冰的英文说明书，它就容易被打回客服腔；换成某档性格的文风，它的回复也会跟着贴那个人设。' },
+          { t: 'note', label: '💡 原理：① 省 token —— DSH 内置工具（本版精简 22 个高频核心工具）的英文说明又长又啰嗦，精简后每轮少一大截；② 模型会对齐它看到的「工具说明」的说话风格 —— 工具说明是冷冰冰的英文说明书，它就容易被打回客服腔；换成某档性格的文风，它的回复也会跟着贴那个人设。' },
           { k: 'toolSlim.enabled', kw: '工具 精简 提示词 开关 省 token', t: 'bool', label: '开启工具提示词精简（默认关）：只对之后新开的 QQ 会话生效；已开的老会话继续用原版（保缓存一致）', def: false },
           {
             k: 'toolSlim.tone', kw: '性格 语气 风格 tone 极简 可爱 傲娇 执事 慵懒 御姐', t: 'radio', def: 'minimal',
@@ -6524,8 +6524,8 @@ function ensureV2Css() {
             var tlBase = tlDraft ? tlDraft.injectBaseTone : (tlChoice ? tlChoice.injectBaseTone !== false : true)
             body += '<div class="dk-msg" style="line-height:1.6">给<b>本会话</b>单独定「工具提示词精简」：可 <b>跟随全局</b>、<b>自定义</b>一档性格、或在本会话 <b>关掉</b>（用原版）。没单独设置过的会话照旧跟随全局。</div>'
             body += '<div class="dk-msg" style="color:#888;font-size:12px;margin:2px 0 6px">作用对象: <b>' + esc(curHitLabel()) + '</b></div>'
-            if (tlLoaded && !tlAvail) body += '<div class="dk-msg" style="color:#c23131">该机器人实例没有可用的 appId / ns，无法保存单会话精简设置。</div>'
-            if (!tlLoaded) body += '<div class="dk-msg" style="color:#888;font-size:12px">正在读取本会话配置…（读到前保存按钮是灰的）</div>'
+            body += '<div class="dk-msg" id="dk-tl-unavail" style="color:#c23131;display:' + (tlLoaded && !tlAvail ? 'block' : 'none') + '">该机器人实例没有可用的 appId / ns，无法保存单会话精简设置。</div>'
+            body += '<div class="dk-msg" id="dk-tl-loading" style="color:#888;font-size:12px;display:' + (tlLoaded ? 'none' : 'block') + '">正在读取本会话配置…（读到前保存按钮是灰的）</div>'
             body += '<div class="dk-row" style="gap:12px;flex-wrap:wrap;align-items:center;margin:4px 0">'
               + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:13px"><input type="radio" name="dk-tl-mode" value="follow"' + (tlMode === 'follow' ? ' checked' : '') + '> 跟随全局</label>'
               + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:13px"><input type="radio" name="dk-tl-mode" value="custom"' + (tlMode === 'custom' ? ' checked' : '') + '> 自定义</label>'
@@ -6547,7 +6547,7 @@ function ensureV2Css() {
             var tlDisabled = !tlLoaded || !tlAvail
             body += '<div class="dk-row" style="gap:8px;align-items:center;margin:4px 0">'
               + '<button class="dk-btn ok" id="dk-tl-save"' + (tlDisabled ? ' disabled' : '') + '>💾 保存</button>'
-              + '<button class="dk-btn" id="dk-tl-clear">🗑 恢复跟随全局</button>'
+              + '<button class="dk-btn" id="dk-tl-clear"' + (tlDisabled ? ' disabled' : '') + '>🗑 恢复跟随全局</button>'
               + '<span class="dk-msg" id="dk-tl-hint" style="color:#2f9e44"></span></div>'
             body += '<div class="dk-msg" style="line-height:1.5;color:#888">⚠️ 只对<b>新开</b>的会话生效：已存在的老会话（哪怕同群）保持它建档时的设置（不改它的缓存）。</div>'
           } else if (st === 'blank') {
@@ -7235,6 +7235,7 @@ function ensureV2Css() {
       // ── 🧩 单会话工具精简（需求 A 正式版）：跟「📝 群守则」同款保护（就绪锁 / 序号 / 写链 / 草稿）──
       var tlLoadSeq = 0
       var tlWriteSeq = 0
+      var tlEditVer = 0
       function tlDraftOf(key, ns) {
         var d = state.tlDraft
         return (d && d.key === key && d.ns === ns) ? d : null
@@ -7259,6 +7260,9 @@ function ensureV2Css() {
       function rememberTlDraft() {
         var key = curSessionKeyForSp(); var ns = curNsForSp()
         if (!key) return
+        var st = state.sessionSlim
+        if (!(st && st.key === key && st.ns === ns && st.loaded)) return   // ★ 复审修：读到之前不写草稿（占位默认值会盖掉远端真值）
+        tlEditVer += 1
         state.tlDraft = tlSnap(key, ns)
       }
       function applyTlModeEnabled() {
@@ -7285,12 +7289,21 @@ function ensureV2Css() {
         var b = panel.querySelector('#dk-tl-base'); if (b) b.checked = !!base
         var sb = panel.querySelector('#dk-tl-save')
         if (sb) sb.disabled = !(st && st.loaded) || st.available === false
+        var clr = panel.querySelector('#dk-tl-clear')
+        if (clr) clr.disabled = !(st && st.loaded) || st.available === false
+        var ld = panel.querySelector('#dk-tl-loading'); if (ld) ld.style.display = (st && st.loaded) ? 'none' : 'block'
+        var uv = panel.querySelector('#dk-tl-unavail'); if (uv) uv.style.display = (st && st.loaded && st.available === false) ? 'block' : 'none'
         applyTlModeEnabled()
       }
       function loadSessionSlim() {
         var key = curSessionKeyForSp(); var reqNs = curNsForSp()
         var lSeq = ++tlLoadSeq; var wSnap = tlWriteSeq
-        if (!key) { state.sessionSlim = null; return }
+        if (!key) {
+          state.sessionSlim = null
+          setTlHint('✗ 当前会话不是 QQ 会话', true)
+          syncSessionSlimDom()
+          return
+        }
         var q = 'ns=' + encodeURIComponent(reqNs) + '&sessionKey=' + encodeURIComponent(key)
         var chainKey = reqNs + '|' + key
         var pending = spWriteChains[chainKey] || Promise.resolve()
@@ -7306,9 +7319,15 @@ function ensureV2Css() {
               return
             }
             state.sessionSlim = { key: key, ns: reqNs, loaded: true, choice: d.choice || null, available: d.available !== false }
+            if (d.available === false) setTlHint('✗ 该实例没有可用的 appId / ns，无法保存', true)
             syncSessionSlimDom()
           })
-        }).catch(function () { /* ignore */ })
+        }).catch(function () {
+          if (lSeq !== tlLoadSeq || wSnap !== tlWriteSeq || curSessionKeyForSp() !== key || curNsForSp() !== reqNs) return
+          state.sessionSlim = null
+          setTlHint('✗ 网络错误', true)
+          syncSessionSlimDom()
+        })
       }
       function saveSessionSlim() {
         var key = curSessionKeyForSp(); var reqNs = curNsForSp()
@@ -7319,6 +7338,7 @@ function ensureV2Css() {
         var snap = tlSnap(key, reqNs)
         if (snap.mode === 'follow') { clearSessionSlim(); return }
         var choice = { enabled: snap.mode === 'custom', tone: snap.tone, toneScope: snap.toneScope, injectBaseTone: snap.injectBaseTone }
+        var snapVer = tlEditVer
         var wSeq = ++tlWriteSeq; tlLoadSeq += 1
         setTlHint('保存中…', false)
         enqueueSpWrite(reqNs + '|' + key, function () {
@@ -7326,17 +7346,22 @@ function ensureV2Css() {
             if (wSeq !== tlWriteSeq || curSessionKeyForSp() !== key || curNsForSp() !== reqNs) return
             if (!d || !d.ok) { setTlHint('✗ 保存失败' + (d && d.error ? ': ' + d.error : ''), true); return }
             state.sessionSlim = { key: key, ns: reqNs, loaded: true, choice: d.choice || choice, available: true }
-            state.tlDraft = null
+            var edited = (tlEditVer !== snapVer)
+            if (!edited) state.tlDraft = null   // ★ 复审修：写期间又改过 ⇒ 保留新草稿
             syncSessionSlimDom()
-            setTlHint('✓ 已保存（新会话生效）', false)
+            setTlHint(edited ? '✓ 已保存（新改动未保存）' : '✓ 已保存（新会话生效）', false)
           })
-        }).catch(function () { setTlHint('✗ 网络错误', true) })
+        }).catch(function () {
+          if (wSeq !== tlWriteSeq || curSessionKeyForSp() !== key || curNsForSp() !== reqNs) return
+          setTlHint('✗ 网络错误', true)
+        })
       }
       function clearSessionSlim() {
         var key = curSessionKeyForSp(); var reqNs = curNsForSp()
         if (!key) return
         var st = state.sessionSlim
         if (!(st && st.key === key && st.ns === reqNs && st.loaded)) { setTlHint('✗ 还没读到本会话配置，稍等或重进页签', true); return }
+        var snapVer = tlEditVer
         var wSeq = ++tlWriteSeq; tlLoadSeq += 1
         setTlHint('删除中…', false)
         enqueueSpWrite(reqNs + '|' + key, function () {
@@ -7346,11 +7371,15 @@ function ensureV2Css() {
               if (wSeq !== tlWriteSeq || curSessionKeyForSp() !== key || curNsForSp() !== reqNs) return
               if (!d || !d.ok) { setTlHint('✗ 删除失败', true); return }
               state.sessionSlim = { key: key, ns: reqNs, loaded: true, choice: null, available: true }
-              state.tlDraft = null
+              var edited = (tlEditVer !== snapVer)
+              if (!edited) state.tlDraft = null   // ★ 复审修：写期间又改过 ⇒ 保留新草稿
               syncSessionSlimDom()
-              setTlHint('✓ 已恢复跟随全局', false)
+              setTlHint(edited ? '✓ 已恢复（新改动未保存）' : '✓ 已恢复跟随全局', false)
             })
-        }).catch(function () { setTlHint('✗ 网络错误', true) })
+        }).catch(function () {
+          if (wSeq !== tlWriteSeq || curSessionKeyForSp() !== key || curNsForSp() !== reqNs) return
+          setTlHint('✗ 网络错误', true)
+        })
       }
 
       function bindBodyEvents() {

@@ -18,7 +18,7 @@
  *   兼容 POC 的旧记录：`{ "at": 173... }` ⇒ 视作 minimal / guidance / injectBaseTone:true。
  *
  * 三态读：只有 ENOENT 才可按空表建档；EACCES / EBUSY / EIO / JSON 损坏 ⇒ 拒写（否则会把别的会话抹光）。
- * 条目上限：MAX_BINDINGS = 2000（按 createdAt 留最新）。
+ * 不按时间淘汰（复审 CodeRabbit）：每条记录才 ~110 字节，绝不为了瘦身删掉仍可恢复会话的快照。
  */
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -32,9 +32,6 @@ export interface SlimBinding {
   createdAt: number;
 }
 export type SlimSessionTable = Record<string, SlimBinding>;
-
-/** 单文件最多保留多少条绑定 */
-export const SLIM_BINDINGS_MAX = 2000;
 
 const TONES: readonly string[] = ['minimal', 'cute', 'tsundere', 'butler', 'lazy', 'queen'];
 
@@ -121,11 +118,18 @@ export function readSlimBinding(file: string, sessionId: string, legacyFile?: st
     const cached = tableCache.get(file);
     if (cached && Object.prototype.hasOwnProperty.call(cached, sessionId)) return { status: 'found', binding: cached[sessionId] as SlimBinding };
   }
+  let legacyErr = false;
   if (legacyFile && legacyFile !== file) {
     const lr = readSlimSessionFile(legacyFile);
-    if (lr.status === 'ok' && Object.prototype.hasOwnProperty.call(lr.data, sessionId)) return { status: 'found', binding: lr.data[sessionId] as SlimBinding };
+    if (lr.status === 'ok') {
+      if (Object.prototype.hasOwnProperty.call(lr.data, sessionId)) return { status: 'found', binding: lr.data[sessionId] as SlimBinding };
+    } else if (lr.status === 'error') {
+      legacyErr = true;
+      const lc = tableCache.get(legacyFile);
+      if (lc && Object.prototype.hasOwnProperty.call(lc, sessionId)) return { status: 'found', binding: lc[sessionId] as SlimBinding };
+    }
   }
-  return r.status === 'error' ? { status: 'error' } : { status: 'missing' };
+  return (r.status === 'error' || legacyErr) ? { status: 'error' } : { status: 'missing' };
 }
 
 /** 该会话是否「建档时已启用精简」（自有属性判断，防原型名） */
@@ -166,16 +170,12 @@ export function markSlimSession(
     injectBaseTone: binding?.injectBaseTone !== false,
     createdAt: Date.now(),
   };
-  let keys = Object.keys(table);
-  if (keys.length > SLIM_BINDINGS_MAX) {
-    keys.sort((a, b) => ((table[b]?.createdAt ?? 0) - (table[a]?.createdAt ?? 0)));
-    for (const k of keys.slice(SLIM_BINDINGS_MAX)) delete table[k];
-  }
   const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
   try {
     mkdirSync(dirname(file), { recursive: true });
     writeFileSync(tmp, JSON.stringify(table, null, 2), 'utf8');
     renameSync(tmp, file);
+    tableCache.set(file, table); // ★ 复审修：写盘成功后同步刷新进程内缓存（EBUSY 兜底才有这一条）
     return true;
   } catch {
     try { rmSync(tmp, { force: true }); } catch { /* ignore */ }

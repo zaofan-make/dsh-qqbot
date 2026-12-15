@@ -35,14 +35,21 @@ export function resolveToolCopy(tone, toneScope, name) {
     const guidance = own?.guidance ?? base?.guidance;
     // ★ 复审修：full 模式按**字段**合并（{...minimal.params, ...own.params}）——
     //   原来整对象覆盖：某性格包少写一个参数键 ⇒ 那个参数就漏回宿主英文，而不是回落 minimal。
-    const params = toneScope === 'full'
-        ? ((own?.params || base?.params) ? { ...(base?.params ?? {}), ...(own?.params ?? {}) } : undefined)
-        : (base?.params ?? own?.params);
+    const params = toneScope === 'full' ? mergeParamDocs(base?.params, own?.params) : (base?.params ?? own?.params);
     return {
         description,
         ...(params ? { params } : {}),
         ...(guidance !== undefined ? { guidance } : {}),
     };
+}
+/**
+ * full 模式：参数说明按**字段**合并（own 优先，缺的回落 minimal）。
+ * 单独导出便于用受控夹具验证「缺键回落」（避免退回整对象覆盖时测试仍绿）。
+ */
+export function mergeParamDocs(base, own) {
+    if (!base && !own)
+        return undefined;
+    return { ...(base ?? {}), ...(own ?? {}) };
 }
 /** L2 独立 section 文案（缺项回落 minimal） */
 export function resolveSectionText(tone, sectionName) {

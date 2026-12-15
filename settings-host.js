@@ -24,6 +24,7 @@ import {
   getSlimChoice,
   setSlimChoice,
   clearSlimChoice,
+  readSlimChoiceFile,
   slimChoiceFile,
 } from '@zaofan/dsh-qqbot/slim-choice-store';
 
@@ -935,8 +936,14 @@ export function apply(ctx) {
     if (!t) return writeJson(res, 404, { error: 'no instance matches ns' });
     const file = slimChoiceFile(t.dataRoot, { appId: t.inst.appId, ns: t.inst.ns });
     if (!file) return writeJson(res, 200, { choice: null, available: false, instance: { appId: t.inst.appId, ns: t.inst.ns } });
+    // ★ 复审修（CodeRabbit）：读失败要回错误 —— 不能把损坏/不可读的文件展示成「跟随全局」
+    const r = readSlimChoiceFile(file);
+    if (r.status === 'error') return writeJson(res, 500, { error: 'read slim choices failed' });
+    const choice = (sessionKey && r.status === 'ok' && Object.prototype.hasOwnProperty.call(r.data, sessionKey))
+      ? r.data[sessionKey]
+      : null;
     writeJson(res, 200, {
-      choice: sessionKey ? (getSlimChoice(file, sessionKey) || null) : null,
+      choice,
       available: true,
       instance: { appId: t.inst.appId, ns: t.inst.ns },
     });

@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from 'vitest'
 import { contractMatches, slimParameters, applyToolSlim, scopeKeyOf } from './apply-tools.js'
 import { TOOL_CONTRACTS, SECTION_META } from './contracts.js'
-import { TONE_PACKS, resolveToolCopy, resolveSectionText, resolveBaseSection, isSlimTone } from './tones/index.js'
+import { TONE_PACKS, resolveToolCopy, resolveSectionText, resolveBaseSection, isSlimTone, mergeParamDocs } from './tones/index.js'
 
 function readTool() {
   return {
@@ -235,5 +235,19 @@ describe('复审修复回归（v1 → v2）', () => {
     // 用真实包验证：full 模式 params 字段级合并（read 6 档都有 file_path）
     const got = resolveToolCopy('cute', 'full', 'read')
     expect(got.params.file_path).toBeTruthy()
+  })
+})
+
+
+describe('mergeParamDocs（受控夹具：验证缺键回落，而不是整对象覆盖）', () => {
+  it('own 缺 offset ⇒ 保留 minimal 的 offset；own 的 file_path 优先', () => {
+    const base = { file_path: 'minimal 的路径说明', offset: 'minimal 的 offset 说明' }
+    const own = { file_path: 'cute 的路径说明' }
+    const merged = mergeParamDocs(base, own)!
+    expect(merged.file_path).toBe('cute 的路径说明')
+    expect(merged.offset).toBe('minimal 的 offset 说明')
+  })
+  it('两边都空 ⇒ undefined', () => {
+    expect(mergeParamDocs(undefined, undefined)).toBeUndefined()
   })
 })

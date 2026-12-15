@@ -3513,17 +3513,28 @@ export class SessionManager {
       //   只对**有快照**的会话传 setup；老会话保持原样（不传 setup）。
       let setup: ((agentCtx: Context) => Promise<void>) | undefined;
       try {
-        const binding = this.slimBindingOf(sessionId);
-        if (binding) {
-          const key = this.sessionKeyOfSession(sessionId);
-          const composed = await this.composePreset(key ? this.effectivePreset(key) : undefined);
-          if (composed.setup) setup = this.gateSetup(composed.setup, binding);
+        // ★ 复审修（CodeRabbit）：先用 sessionKeyOfSession 确认**归属本实例**，再读快照/生成 setup ——
+        //   否则旧共享快照里有 B 的会话时，A 会用自己的默认预设替 B 组装 setup（宿主会优先执行它）。
+        const key = this.sessionKeyOfSession(sessionId);
+        if (key) {
+          const binding = this.slimBindingOf(sessionId);
+          if (binding) {
+            const composed = await this.composePreset(this.effectivePreset(key));
+            if (composed.setup) setup = this.gateSetup(composed.setup, binding);
+          }
         }
       } catch { /* slim 绑定失败不连累恢复 */ }
-      const handle = await this.agents.resume({
-        resumeSessionId: sessionId,
-        ...(setup ? { setup } : {}),
-      }).catch(() => undefined);
+      let handle;
+      try {
+        handle = await this.agents.resume({
+          resumeSessionId: sessionId,
+          ...(setup ? { setup } : {}),
+        }).catch(() => undefined);
+      } finally {
+        // ★ 复审修：setup 写的是实例级 this.lastSetupCtx，恢复完必须清 ——
+        //   否则紧接着 getOrCreate 命中 live 分支时，会把上一个会话的 ctx 记进当前 record。
+        this.lastSetupCtx = undefined;
+      }
       if (!handle) return undefined;
       this.logger.info(`resumeHostAgent: session=${sessionId.slice(0, 8)}… ok`);
       return { agent: handle.agent };

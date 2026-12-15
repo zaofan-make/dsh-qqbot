@@ -6,8 +6,6 @@ export interface SlimBinding {
     createdAt: number;
 }
 export type SlimSessionTable = Record<string, SlimBinding>;
-/** 单文件最多保留多少条绑定 */
-export declare const SLIM_BINDINGS_MAX = 2000;
 /** 按实例分文件：`{dataRoot}/.qqbot/tool-slim-sessions/<safeId>.json`（id 空 ⇒ 退回老单文件，兼容） */
 export declare function slimSessionFile(dataRoot: string, inst?: {
     appId?: string;
