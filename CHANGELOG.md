@@ -1,3 +1,26 @@
+## 1.15.2 (2026-12-15)
+
+### 一句话：**root 归位** —— cordis 4.x 扩展工具适配 + 宿主工具漂移检测
+
+### ① 跨会话工具适配 cordis 4.x（DSH 0.3.0-rc.2）
+
+- `ctx.root` 在 cordis 4.x 变成需要 inject 的属性访问：裸读直接抛 `cannot get property "root" without inject`（不是 undefined）
+- 5 个示例工具统一改用 `rootOf(c)`：`Symbol.for('cordis.root')` 优先 → try 老 `.root` → 退回自身
+- 涉及：`session_create` / `session_children` / `session_send` / `session_watch` / `sessions_list`
+
+### ② 扩展契约补 cordis 4.x 取根 ctx 约定
+
+- `docs/extension-contract.md` §8.2：rootOf 写法 + 别只 try/catch `.root`（会静默落到非根 ctx）
+
+### ③ 宿主工具契约漂移检测（#146）
+
+- `src/slim/host-tools.snapshot.json`：21 个宿主工具的基线快照
+- `src/slim/host-tools-drift.test.ts`：离线契约一致 + 实时会话对比
+- `scripts/check-host-tools.mjs` + `npm run check:host-tools`（`--write` 刷新快照）
+
+### ④ 界面整容 P1/P2 实施文档 + 设置页冒烟脚本（#141）
+
+---
 ## 1.15.1 (2026-12-15)
 
 ### 一句话：**工具瘦身 · 人设不跑偏** —— 6 档性格工具提示词 + 每轮省 Token
