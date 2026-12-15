@@ -131,7 +131,7 @@ describe('QqUserQuestionsController — intent 特殊提问适配', () => {
     expect(rows[0]!.buttons).toHaveLength(2);
     expect(rows[1]!.buttons).toHaveLength(2);
     expect((rows[0]!.buttons[0]!.render_data as { style: number; label: string }).style).toBe(1);
-    expect((rows[0]!.buttons[0]!.render_data as { label: string }).label).toContain('本会话允许');
+    expect((rows[0]!.buttons[0]!.render_data as { label: string }).label).toBe('A. ✅ 本会话允许');
     expect((rows[0]!.buttons[1]!.render_data as { style: number }).style).toBe(0);
     expect((rows[0]!.buttons[0]!.action as { permission: { type: number; specify_user_ids: string[] } }).permission).toEqual({
       type: 0,
@@ -214,17 +214,33 @@ describe('QqUserQuestionsController — intent 特殊提问适配', () => {
     expect(sentCards).toHaveLength(0);
   });
 
-  it('私聊对方不在 owners 白名单内时，approval 题交回 Web', async () => {
-    const { agent, controller, sentCards } = makeEnv({
+  it('私聊只配了群 openid（与私聊 user_openid 命名空间不同）时：手动 blocking 正常发卡可批；auto-session 安全降级为 blocking', async () => {
+    const { agent, controller, sentCards, record } = makeEnv({
       scope: 'c2c',
-      targetId: 'other-user',
-      senderId: 'other-user',
-      owners: ['owner-1'],
+      targetId: 'c2c-user-openid',
+      senderId: 'c2c-user-openid',
+      turnSenderId: 'c2c-user-openid',
+      owners: ['group-member-openid-only'],
+      intentMode: 'auto-session',
     });
     const next = vi.fn(async () => ({ answers: [] }));
-    await controller.request({ agent, questions: [cuaAppAccessQuestion(true)] }, next);
-    expect(next).toHaveBeenCalledTimes(1);
-    expect(sentCards).toHaveLength(0);
+    let resolved: unknown = null;
+    const promise = controller.request({ agent, questions: [cuaAppAccessQuestion(true)] }, next).then((v) => { resolved = v; return v; });
+    await vi.advanceTimersByTimeAsync(0);
+
+    // 未在白名单的私聊 openid 不会自动放行，但会在私聊发卡由本人手动确认（不踢回 Web）
+    expect(next).not.toHaveBeenCalled();
+    expect(resolved).toBeNull();
+    expect(sentCards).toHaveLength(1);
+
+    const allowData = (sentCards[0]!.keyboard.content.rows[0]!.buttons[0]!.action as { data: string }).data;
+    await controller.handleInteraction({
+      data: { type: 11, resolved: { button_data: allowData } },
+      user_openid: 'c2c-user-openid',
+    }, record.replyTarget);
+    expect(await promise).toEqual({
+      answers: [{ id: 'cua-app-access', selected: ['Allow for this session'] }],
+    });
   });
 
   it('plan-review 强制 blocking、不受 auto-session 自动放行、且允许 /答 自由文本透传 custom', async () => {
@@ -345,7 +361,7 @@ describe('QqUserQuestionsController — intent 特殊提问适配', () => {
     expect((kb25.content.rows[4] as { buttons: unknown[] }).buttons).toHaveLength(5);
   });
 
-  it('parseQuestionAnswer 支持带空格英文原 label 与中文展示名整句匹配', () => {
+  it('parseQuestionAnswer 保留单字母/数字位置优先级，同时支持带空格英文原 label 与中文展示名整句匹配', () => {
     const opts = [
       { label: 'Allow for this session', displayLabel: '本会话允许' },
       { label: 'Deny', displayLabel: '拒绝' },
@@ -361,5 +377,117 @@ describe('QqUserQuestionsController — intent 特殊提问适配', () => {
       indices: [2],
       labels: ['Always allow'],
     });
+    // 位置选择优先于字面量（防 [{label:'B'},{label:'A'}] 时 /答 A 误选第二项）
+    expect(parseQuestionAnswer('A', { opts: [{ label: 'B' }, { label: 'A' }], multiSelect: false })).toEqual({
+      kind: 'option',
+      indices: [0],
+      labels: ['B'],
+    });
+    expect(parseQuestionAnswer('1', { opts: [{ label: '2' }, { label: '1' }], multiSelect: false })).toEqual({
+      kind: 'option',
+      indices: [0],
+      labels: ['2'],
+    });
+  });
+
+  it('普通题回归：async 模式仍立即回占位答案、保留抢答按钮、支持 /答 自由文本', async () => {
+    const { agent, controller, sentCards } = makeEnv({ mode: 'async', intentMode: 'blocking', senderId: 'user-a' });
+    const next = vi.fn();
+    const res = await controller.request({
+      agent,
+      questions: [{
+        id: 'normal-q1',
+        question: '今晚吃啥？',
+        options: [{ label: '火锅' }, { label: '烧烤' }],
+      }],
+    }, next) as { answers: Array<{ id: string; selected: string[]; custom?: string }> };
+
+    expect(next).not.toHaveBeenCalled();
+    expect(res.answers[0]!.selected).toEqual([]);
+    expect(res.answers[0]!.custom).toContain('已发出提问卡片');
+    // 单题普通提问仍有抢答按钮（首行 qc:）
+    expect(sentCards).toHaveLength(1);
+    expect(String(sentCards[0]!.keyboard.content.rows[0]!.buttons[0]!.id)).toMatch(/^qc:/);
+
+    // 自由文本 /答 正常结算为 custom
+    const ansRes = controller.answerByText({ scope: 'group', peerId: 'group-1', senderId: 'user-a', text: '去吃拉面吧' });
+    expect(ansRes.ok).toBe(true);
+    expect(ansRes.msg).toContain('去吃拉面吧');
+  });
+
+  it('handleInbound 先同步结算再 await 回执：挂起期间 Web 并发结算不能覆盖或被覆盖', async () => {
+    const { agent, controller, sender, record } = makeEnv({
+      scope: 'c2c',
+      targetId: 'owner-1',
+      senderId: 'owner-1',
+      owners: ['owner-1'],
+      mode: 'blocking',
+    });
+    let releaseReceipt!: () => void;
+    sender.sendMarkdown.mockImplementationOnce(() => new Promise<void>((r) => { releaseReceipt = r; }));
+
+    const promise = controller.request({
+      agent,
+      questions: [
+        cuaAppAccessQuestion(false),
+        { id: 'q2', question: '补充确认', options: [{ label: '好' }, { label: '算了' }] },
+      ],
+    }, vi.fn());
+    await vi.advanceTimersByTimeAsync(0);
+
+    const pendingKeys = controller.listPendingForWeb().map((p) => p.key);
+    expect(pendingKeys).toHaveLength(2);
+
+    // handleInbound 回答第 1 题（选 A = Allow for this session），在 await receipt 处挂起
+    const inboundTask = controller.handleInbound(
+      { kind: 'c2c', senderId: 'owner-1', content: 'A' },
+      record.replyTarget,
+    );
+    // 紧接着 Web 尝试拒绝第 1 题（下标 1 = Deny）→ 因为 handleInbound 已先同步结算，Web 应被判已过期，绝不会覆盖或被覆盖
+    const webRes = controller.decideByWeb(pendingKeys[0]!, 1);
+    expect(webRes.ok).toBe(false);
+
+    releaseReceipt();
+    expect(await inboundTask).toBe(true);
+
+    // 完成第 2 题
+    expect(controller.decideByWeb(pendingKeys[1]!, 0).ok).toBe(true);
+    const ans = await promise;
+    expect(ans).toEqual({
+      answers: [
+        { id: 'cua-app-access', selected: ['Allow for this session'] },
+        { id: 'q2', selected: ['好'] },
+      ],
+    });
+  });
+
+  it('同批混合题超时通知只列出未答且带有效 reject 的审批项，已答审批与普通题不误报', async () => {
+    const { agent, controller, sentTexts } = makeEnv({
+      owners: ['owner-1'],
+      timeoutMs: 10_000,
+    });
+    const promise = controller.request({
+      agent,
+      questions: [
+        cuaAppAccessQuestion(false),
+        { id: 'q-normal', question: '顺便问一句', options: [{ label: '行' }, { label: '不行' }] },
+      ],
+    }, vi.fn());
+    await vi.advanceTimersByTimeAsync(0);
+
+    // 先批准第 1 题 Edge 授权，让第 2 题普通问题超时
+    const r = controller.answerByText({ scope: 'group', peerId: 'group-1', senderId: 'owner-1', text: 'A' });
+    expect(r.ok).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    const ans = await promise;
+    expect(ans).toEqual({
+      answers: [
+        { id: 'cua-app-access', selected: ['Allow for this session'] },
+        { id: 'q-normal', selected: [] },
+      ],
+    });
+    // Edge 已批准，不应发送「已自动拒绝」通知
+    expect(sentTexts.some((t) => t.text.includes('已自动拒绝'))).toBe(false);
   });
 });

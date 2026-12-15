@@ -157,8 +157,6 @@ interface PendingGroup {
   };
   /** true = 后台档(async): 不 resolve 宿主, 答案改了投递回会话 */
   isAsync?: boolean;
-  /** 是否包含 approval 类 intent（超时时显式回 reject 并发提醒） */
-  hasApprovalIntent?: boolean;
   /** 幂等收尾保护（防超时/abort/作答竞态重复 resolve） */
   settled?: boolean;
 }
@@ -312,7 +310,10 @@ export function optionsKeyboard(item: PendingItem, token: string, ownerId?: stri
     : (perRow === 1 ? 24 : (perRow === 2 ? 16 : (perRow === 3 ? 12 : 8)));
 
   const buttons = shown.map((opt, idx) => {
-    const rawDisplay = opt.buttonLabel ?? `${LETTERS[idx] ?? String(idx + 1)}. ${String(opt.displayLabel ?? opt.label ?? '')}`;
+    const letter = LETTERS[idx] ?? String(idx + 1);
+    const rawDisplay = opt.buttonLabel
+      ? `${letter}. ${opt.buttonLabel}`
+      : `${letter}. ${String(opt.displayLabel ?? opt.label ?? '')}`;
     const label = rawDisplay.slice(0, labelCap);
     const visitedLabel = String(opt.visitedLabel ?? label).slice(0, labelCap);
     const style = opt.style ?? 1;
@@ -508,7 +509,22 @@ export function parseQuestionAnswer(raw: string, item: Pick<PendingItem, 'opts' 
   if (body === '') return null;
   const norm = (s: string): string => s.replace(/\s+/gu, '').toLowerCase();
 
-  // 先查整句是否完全匹配某个选项原文或中文展示名（避免带空格的英文 label 如 "Always allow" 被空格拆散）
+  // 先处理有效的单字母/纯数字位置选择（保卡片 A/B/1/2 顺序优先，例如选项为 [{label:'B'},{label:'A'}] 时 /答 A 选第 1 项）
+  const bodyUp = body.toUpperCase();
+  if (/^[A-Z]$/u.test(bodyUp)) {
+    const pos = LETTERS.indexOf(bodyUp);
+    if (pos >= 0 && pos < item.opts.length) {
+      return { kind: 'option', indices: [pos], labels: [String(item.opts[pos]?.label ?? '')] };
+    }
+  }
+  if (/^\d{1,2}$/u.test(body)) {
+    const n = Number(body);
+    if (n >= 1 && n <= item.opts.length) {
+      return { kind: 'option', indices: [n - 1], labels: [String(item.opts[n - 1]?.label ?? '')] };
+    }
+  }
+
+  // 再查整句是否完全匹配某个选项原文或中文展示名（支持带空格英文 label 如 "Allow for this session" / "Always allow"）
   const wholeIdx = item.opts.findIndex((o) => {
     const b = norm(body);
     return norm(String(o?.label ?? '')) === b || (o?.displayLabel ? norm(o.displayLabel) === b : false);
@@ -547,6 +563,29 @@ export function parseQuestionAnswer(raw: string, item: Pick<PendingItem, 'opts' 
   if (indices.length === 0) return { kind: 'custom', text };
   const picked = item.multiSelect ? indices : [indices[0]!];
   return { kind: 'option', indices: picked, labels: picked.map((i) => String(item.opts[i]?.label ?? '')) };
+}
+
+/**
+ * 从同会话挂起问题中选出本次文字/斜杠回答对应的目标题（优先 approval 授权题，防止遗留后台普通题抢走 /答 A 或 #1）：
+ *   - `#N xxx`：先在按 approval 优先排序的列表里找 index === N（approval 优先于普通题的 #N）
+ *   - 不带 `#N`：按 approval 优先、其次 index 升序取第一题
+ */
+function selectTargetItem(
+  items: PendingItem[],
+  raw: string,
+): { target?: PendingItem; body: string; wantIndex?: number } {
+  const ordered = items.slice().sort((a, b) => {
+    const pa = isApprovalIntent(a.intent) ? 0 : 1;
+    const pb = isApprovalIntent(b.intent) ? 0 : 1;
+    return pa !== pb ? pa - pb : a.index - b.index;
+  });
+  const seq = /^#\s*(\d{1,2})\s*([\s\S]*)$/u.exec(raw);
+  if (seq) {
+    const want = Number(seq[1]);
+    const body = String(seq[2] ?? '').trim();
+    return { target: ordered.find((p) => p.index === want), body, wantIndex: want };
+  }
+  return { target: ordered[0], body: raw };
 }
 
 export class QqUserQuestionsController {
@@ -685,24 +724,29 @@ export class QqUserQuestionsController {
         this.logger.warn('[qq-questions] 群聊收到 approval 授权题但未配置 groupAdmin.owners，为防路人越权审批已交回 Web 端');
         return next();
       }
-      if (isC2C && adminOwners.length > 0 && (!c2cPeer || !adminOwners.includes(c2cPeer))) {
-        this.logger.warn('[qq-questions] 私聊对方不在 groupAdmin.owners 内，approval 授权题已交回 Web 端');
-        return next();
-      }
-      const deciders = adminOwners.length > 0 ? adminOwners : (c2cPeer ? [c2cPeer] : []);
+      // ★ 复审修（M1 对齐 qq-approval.ts）：QQ 群聊的 member_openid 与私聊的 user_openid 命名空间不同，
+      //   若只配了群 openid，私聊用 owners 反筛会把主人自己的私聊审批全部踢回 Web。
+      //   因此手动审批口径与 qq-approval.ts 一致：私聊允许 [c2cPeer, ...adminOwners]；群聊严格仅认 adminOwners。
+      const deciders = isC2C
+        ? Array.from(new Set([c2cPeer, ...adminOwners].filter(Boolean)))
+        : adminOwners;
       if (deciders.length === 0) return next();
       allowedIds = new Set(deciders);
       owner = deciders[0]!;
 
-      // 可选档位 auto-session：仅当本回合确实由主人亲自触发，且每题都是有效 approval，才自动回「本会话允许」
-      // （绝不回 Always allow 避免永久写盘；群友触发或定时/后台唤醒一律降级为 blocking 等主人手批）
+      // 可选档位 auto-session：仅当本回合由白名单主人参与（私聊未配白名单时认私聊本人），且每题都是有效 approval，
+      // 才自动回「本会话允许」（绝不回 Always allow 避免永久写盘；路人/后台唤醒或私聊未入白名单均安全降级回 blocking）。
       const allApprovalValid = parsed.every((q) => {
         if (!isApprovalIntent(q.intent) || !q.intent.approve) return false;
         return q.opts.some((o) => o.label === (q.intent as QuestionIntentApproval).approve);
       });
       if (intentMode === 'auto-session' && allApprovalValid) {
         const turnSender = String(record.turnSenderId ?? '').trim();
-        const callerAuthorized = Boolean(turnSender) && allowedIds.has(turnSender);
+        const callerAuthorized = Boolean(turnSender) && (
+          adminOwners.length > 0
+            ? adminOwners.includes(turnSender)
+            : (isC2C && turnSender === c2cPeer)
+        );
         if (callerAuthorized) {
           const answers = parsed.map((q) => ({
             id: q.qid,
@@ -718,7 +762,7 @@ export class QqUserQuestionsController {
           } catch { /* ignore */ }
           return { answers };
         }
-        this.logger.info('[qq-questions] approval 触发源非主人实时回合（路人/后台唤醒），auto-session 自动降级为 blocking 人工审批');
+        this.logger.info('[qq-questions] approval 触发源非白名单主人实时回合（路人/后台唤醒/私聊 openid 未入白名单），auto-session 自动降级为 blocking 人工审批');
       }
       this.logger.info(`QQ approval-question deciders: ${deciders.map((x) => x.slice(0, 8) + '…').join(', ')}`);
     } else {
@@ -743,7 +787,6 @@ export class QqUserQuestionsController {
       keys: [],
       signal: req.signal,
       isAsync,
-      hasApprovalIntent: isApproval,
       record: record as unknown as PendingGroup['record'],
     };
     if (req.signal) {
@@ -831,42 +874,28 @@ export class QqUserQuestionsController {
     const items = [...this.pending.values()].filter((p) => p.peerKey === peerKey);
     if (items.length === 0) return false;
 
-    // 目标是哪一问: `#2 xxx` 指定第 2 问; 否则取序号最小的未答问题
+    // 目标是哪一问: `#2 xxx` 指定第 2 问; 否则优先匹配 approval 授权题、再按序号升序
     const sender = String(msg.senderId ?? '');
-    let target: PendingItem | undefined;
-    let body = text;
-    const seq = /^#\s*(\d{1,2})\s*([\s\S]*)$/u.exec(text);
-    if (seq) {
-      const want = Number(seq[1]);
-      body = String(seq[2] ?? '').trim();
-      target = items.find((p) => p.index === want);
-      if (!target) return false;
-      if (body === '') return false;
-    } else {
-      // 优先匹配等待中的 approval 授权题（防同会话遗留的旧后台提问抢走 /答 A）
-      target = items.slice().sort((a, b) => {
-        const pa = isApprovalIntent(a.intent) ? 0 : 1;
-        const pb = isApprovalIntent(b.intent) ? 0 : 1;
-        return pa !== pb ? pa - pb : a.index - b.index;
-      })[0];
-    }
-    if (!target) return false;
-    // 只认目标卡片有权作答的人(approval 仅认主人白名单; 普通题认 ownerId)
+    const { target, body } = selectTargetItem(items, text);
+    if (!target || body === '') return false;
+    // 只认目标卡片有权作答的人(approval 仅认允许审批者; 普通题认 ownerId)
     if (!isAllowedDecider(target, sender)) return false;
 
     const parsedAnswer = parseQuestionAnswer(body, target);
     if (!parsedAnswer) return false;
 
+    // ★ 复审修（CodeRabbit Major）：必须先同步 settleAnswer，再 await 发回执 ——
+    //   避免 await receipt 挂起期间被 Web 浮层先结算后又被旧 target 覆盖。
     if (parsedAnswer.kind === 'option') {
-      const shown = parsedAnswer.indices.map((i) => target!.opts[i]?.displayLabel || target!.opts[i]?.label || '').filter(Boolean);
-      await this.receipt(replyTarget, `已选择：${shown.join(' / ')}`);
+      const shown = parsedAnswer.indices.map((i) => target.opts[i]?.displayLabel || target.opts[i]?.label || '').filter(Boolean);
       this.settleAnswer(target, { selected: parsedAnswer.labels, by: sender });
+      await this.receipt(replyTarget, `已选择：${shown.join(' / ')}`);
       return true;
     }
     // ★ approval 授权题禁止把裸聊文字当 custom 结算（否则会被 CUA 直接判 denied）
     if (isApprovalIntent(target.intent)) return false;
-    await this.receipt(replyTarget, `已回复：${parsedAnswer.text}`);
     this.settleAnswer(target, { selected: [], custom: parsedAnswer.text, by: sender });
+    await this.receipt(replyTarget, `已回复：${parsedAnswer.text}`);
     return true;
   }
 
@@ -886,24 +915,12 @@ export class QqUserQuestionsController {
     const items = [...this.pending.values()].filter((p) => p.peerKey === peerKey);
     if (items.length === 0) return { ok: false, msg: '当前没有待回答的提问(可能已超时或被撤回)。' };
 
-    // `#2 xxx` 指定第 2 问; 否则取序号最小的未答项
+    // `#2 xxx` 指定第 2 问; 否则优先匹配 approval 授权题、再按序号升序
     const sender = String(args.senderId ?? '');
-    let target: PendingItem | undefined;
-    let body = raw;
-    const seq = /^#\s*(\d{1,2})\s*([\s\S]*)$/u.exec(raw);
-    if (seq) {
-      const want = Number(seq[1]);
-      body = String(seq[2] ?? '').trim();
-      target = items.find((p) => p.index === want);
-      if (!target) return { ok: false, msg: `没有第 ${want} 个待答提问(当前共 ${items.length} 个)。` };
+    const { target, body, wantIndex } = selectTargetItem(items, raw);
+    if (wantIndex !== undefined) {
+      if (!target) return { ok: false, msg: `没有第 ${wantIndex} 个待答提问(当前共 ${items.length} 个)。` };
       if (body === '') return { ok: false, msg: '请在 #N 后面写上你的选择' };
-    } else {
-      // 优先匹配等待中的 approval 授权题（防同会话遗留的旧后台提问抢走 /答 A）
-      target = items.slice().sort((a, b) => {
-        const pa = isApprovalIntent(a.intent) ? 0 : 1;
-        const pb = isApprovalIntent(b.intent) ? 0 : 1;
-        return pa !== pb ? pa - pb : a.index - b.index;
-      })[0];
     }
     if (!target) return { ok: false, msg: '当前没有待回答的提问。' };
 
@@ -1057,15 +1074,16 @@ export class QqUserQuestionsController {
     }
   }
 
-  /** 结算单个问题: 写进组, 该批全部答完 → 一次交回宿主 */
+  /** 结算单个问题: 写进组, 该批全部答完 → 一次交回宿主（幂等：已结算过的题不覆盖） */
   private settleAnswer(item: PendingItem, ans: { selected: string[]; custom?: string; by?: string }): void {
+    const group = item.group;
+    if (group.settled || group.answers.has(item.qid)) return;
     for (const [k, v] of this.pending) {
       if (v === item) {
         this.pending.delete(k);
         break;
       }
     }
-    const group = item.group;
     group.answers.set(item.qid, ans);
     if (group.answers.size >= group.qids.length) this.finishGroup(group, 'answered');
   }
@@ -1089,12 +1107,18 @@ export class QqUserQuestionsController {
       this.deliverAnswers(group);
       return;
     }
+    const autoRejectedApprovals: PendingItem[] = [];
+    const timedOutPlanReviews: PendingItem[] = [];
     const answers = group.qids.map((qid) => {
       const a = group.answers.get(qid);
       if (!a) {
         const it = (group.items ?? []).find((x) => x.qid === qid);
         if (it && isApprovalIntent(it.intent) && it.intent.reject && it.opts.some((o) => o.label === (it.intent as QuestionIntentApproval).reject)) {
+          autoRejectedApprovals.push(it);
           return { id: qid, selected: [it.intent.reject] };
+        }
+        if (it && it.intent?.kind === 'plan-review') {
+          timedOutPlanReviews.push(it);
         }
         return { id: qid, selected: [] };
       }
@@ -1102,12 +1126,17 @@ export class QqUserQuestionsController {
         ? { id: qid, selected: a.selected }
         : { id: qid, selected: a.selected, custom: a.custom };
     });
-    if (reason === 'timeout' && group.hasApprovalIntent && group.record?.replyTarget) {
-      const subj = (group.items ?? []).map((it) => {
-        if (isApprovalIntent(it.intent)) return String(it.intent.subject?.name || zhOr(it.intent.display?.question, it.question)).trim();
-        return it.question;
-      }).filter(Boolean).join('、');
-      void this.receipt(group.record.replyTarget, `⏱ 授权请求已超时，已自动拒绝：${subj || '操作授权'}`);
+    // ★ 复审修（CodeRabbit Minor）：超时通知只列出实际未答且带有效 intent.reject 的审批项，不把已答题或普通题混进来
+    if (reason === 'timeout' && group.record?.replyTarget) {
+      if (autoRejectedApprovals.length > 0) {
+        const subj = autoRejectedApprovals.map((it) => {
+          const ap = it.intent as QuestionIntentApproval;
+          return String(ap.subject?.name || zhOr(ap.display?.question, it.question)).trim();
+        }).filter(Boolean).join('、');
+        void this.receipt(group.record.replyTarget, `⏱ 授权请求已超时，已自动拒绝：${subj || '操作授权'}`);
+      } else if (timedOutPlanReviews.length > 0) {
+        void this.receipt(group.record.replyTarget, '⏱ 方案评审已超时，已自动取消。');
+      }
     }
     group.resolve({ answers });
   }

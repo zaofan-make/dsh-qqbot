@@ -445,11 +445,11 @@ window.__ModuleLoader__.load({
           {
             k: 'intentQuestionsMode', kw: '特殊提问 授权 审批 cua intent 放行 阻塞 plan 电脑 控制', t: 'radio', label: '特殊授权提问(CUA 电脑操作授权 / 方案评审):', def: 'blocking',
             options: [
-              { v: 'blocking', label: '必须人工确认(默认: 发 QQ 授权卡，仅主人可批，绝不后台跳过)' },
-              { v: 'auto-session', label: '默认放行·仅本会话(主人本人触发的 CUA 授权自动通过，不永久记住)' },
+              { v: 'blocking', label: '必须人工确认(默认: 发 QQ 授权卡，绝不后台跳过)' },
+              { v: 'auto-session', label: '默认放行·仅本会话(主人参与的回合自动通过 CUA，不永久记住)' },
               { v: 'web-only', label: '仅在 Web 端审批(QQ 不截胡，交回宿主原生弹窗)' },
             ],
-            hint: '带 intent 的授权题不能走后台占位(会被宿主当拒绝)。群聊里仅「主人白名单(groupAdmin.owners)」可审批；未配白名单或群友触发时会自动降级保护，绝不让路人越权放行。',
+            hint: '带 intent 的授权题不能走后台占位(会被宿主当拒绝)。超时沿用上方「审批等待秒数」。群聊仅认主人白名单(groupAdmin.owners，未配则交回 Web)；私聊可手动确认(若需私聊也自动放行，请把私聊 /bot-me 的 openid 一并填入白名单)。auto-session 仅对主人发起或中途插话参与的回合生效，路人/后台唤醒或方案评审仍需手批。',
           },
         ],
       },

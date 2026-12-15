@@ -145,8 +145,6 @@ interface PendingGroup {
     };
     /** true = 后台档(async): 不 resolve 宿主, 答案改了投递回会话 */
     isAsync?: boolean;
-    /** 是否包含 approval 类 intent（超时时显式回 reject 并发提醒） */
-    hasApprovalIntent?: boolean;
     /** 幂等收尾保护（防超时/abort/作答竞态重复 resolve） */
     settled?: boolean;
 }
@@ -292,7 +290,7 @@ export declare class QqUserQuestionsController {
     private receipt;
     /** 取消整组 pending 而不 resolve（用于双发送失败后把请求交还宿主 next()） */
     private cancelGroupWithoutResolve;
-    /** 结算单个问题: 写进组, 该批全部答完 → 一次交回宿主 */
+    /** 结算单个问题: 写进组, 该批全部答完 → 一次交回宿主（幂等：已结算过的题不覆盖） */
     private settleAnswer;
     /**
      * 该批提问收尾: 清定时器/监听 + 清理未答项的 pending + 按 qid 顺序组装宿主 answer。
