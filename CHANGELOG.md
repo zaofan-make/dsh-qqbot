@@ -1,3 +1,37 @@
+## 1.15.0 (2026-12-15)
+
+### 一句话：**千群千面** —— 每个群 / 私聊都能有自己的群守则
+
+### ① 单会话群守则（dock「📝 群守则」页签）
+
+- 悬浮球 → ⚙ 单会话设置 → 📝 群守则：跟随全局 / 追加到全局 / 完全覆盖全局（留空 = 该群不要群守则）
+- 改完**下一回合就生效**，老会话不用重开；清空 / 取消时旧守则收到一条**作废声明**，不再继续生效
+- 存 `{dataRoot}/.qqbot/session-prompts/<appId>.json`，按 appId 分文件、重启不丢
+
+### ② 三块独立注入（改一个群不重刷全家）
+
+- `qqbot:channel-context`（渠道基础协议）/ `qqbot:group-rules`（全局守则）/ `qqbot:session-prompt`（追加模式）
+- 各块独立去重（ctxLast 完整文本比对）；块变空发作废声明
+
+### ③ DSH 0.3 下扩展工具不再「unknown tool」
+
+- 根因：`ToolStep.declares` 要求同一个对象引用；0.3 下 hasConditional 恒 true ⇒ 每轮全量热替换
+- 修法：逐工具签名缓存（`extItemSigs`），没变的工具不碰（引用恒定）
+- 顺带：`channelTag`（when / ar:<registryId> / raw）、`extRegState`、`reg.set` 幂等、预建 AgentToolRegistry
+
+### ④ 扩展接口
+
+- `env.groupPrompt.read()/write()`（实例级）
+- `env.sessionPrompt.read()/write()/clear()/list()`（单会话级，按 appId 隔离）
+- 详见 `docs/extension-contract.md`
+
+### ⑤ 一堆稳的细节
+
+- 多账号 / 多群切换不再串台写错配置；加载完前锁保存防误删
+- 打字中途切子页 / 等保存时草稿不丢、首行换行不吞
+- 读写序号拆分（GET 不再作废飞着的 DELETE）；loadSessionPrompt 的 null 短路不再吞网络读失败
+
+---
 ## 1.14.0 (2026-12-13)
 
 ### 一句话：**界面整容** —— 暗色不再白块、手机上能点了、设置页从"满屏文字"改成图标列表

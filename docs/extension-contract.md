@@ -466,6 +466,34 @@ const seg = env.prevSegment?.();   // 没有快照时 undefined
 > 上面这张表 + `env.kernel.get('宿主服务名')` 已经覆盖绝大多数需求；
 > 缺什么请提 issue，我们会补成正式接口，而不是让你去摸内部文件。
 
+### 群守则读写：`env.groupPrompt` / `env.sessionPrompt`（2026-12-15 · 1.15.0 新增）
+
+群里有两层「群守则」：**实例级**（全局群守则）与**单会话级**（按群 / 私聊覆盖）。
+1.15.0 起扩展可以直接读写它们（不用去摸内部文件）。
+
+#### `env.groupPrompt` —— 实例级（全局）群守则
+
+| 用法 | 说明 |
+|---|---|
+| `env.groupPrompt.read()` → `string` | 读当前生效的全局群守则。取值顺序：`settings.yaml` 的 `<ns>.groupPrompt` 优先，没有再回退插件自有存储 |
+| `env.groupPrompt.write(text)` → `boolean` | 写插件自有存储（`qqbot-settings/<profile>/<ns>.json`）并尽力触发 `qqbot/settings-changed` 热更新；返回是否落盘成功 |
+
+> ⚠️ 如果 `settings.yaml` 里**也有** `groupPrompt`，它会优先覆盖你写的值 —— 这种情况请去宿主设置页改，或先清掉那边的值。
+
+#### `env.sessionPrompt` —— 单会话群守则（按 `scope` + `peerId`）
+
+| 用法 | 说明 |
+|---|---|
+| `env.sessionPrompt.read(scope, peerId)` → `SessionPromptEntry \| undefined` | 该会话的配置；没配过返回 `undefined` |
+| `env.sessionPrompt.write(scope, peerId, { mode, text, enabled? })` → `boolean` | 写入。`mode: 'append'` = 追加到全局；`'override'` = 完全覆盖全局（`text: ''` 或 `enabled:false` 等价于该会话不要群守则） |
+| `env.sessionPrompt.clear(scope, peerId)` → `boolean` | 删除该会话配置（恢复跟随全局） |
+| `env.sessionPrompt.list()` → `Array<{ sessionKey, entry }>` | 本实例全部会话配置 |
+
+- `scope` 只能是 `'group' | 'c2c'`；`peerId` 是群 openid / 用户 openid
+- `SessionPromptEntry` = `{ mode: 'append' | 'override'; text: string; enabled: boolean; updatedAt: number }`
+- 落盘：`{dataRoot}/.qqbot/session-prompts/<appId>.json`（**按 appId 分文件**，多实例隔离；`appId` / `ns` 都拿不到时整个能力不可用 → `undefined`）
+- ⚠️ 保存后**下一个回合**生效（已进历史的提示词不追溯改写）；pre-step 去重是「完整文本倒序比对」，下一回合会自动重注新守则
+- ⚠️ 清空 / 取消（`clear`、或改成 `override` 空串）时，历史里的旧守则会收到一条**作废声明**块，不再继续生效
 ### 入站扩展新增：`ctx.reply(text)` / `ctx.sessionId`（2026-11-11）
 
 以前入站扩展只有「改写 / 消灭 / 静默注入」，想在收到消息的当下**回一句**只能做成命令。
