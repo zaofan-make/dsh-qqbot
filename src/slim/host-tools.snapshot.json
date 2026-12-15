@@ -1,0 +1,229 @@
+{
+  "meta": {
+    "note": "宿主 DSH 0.3.0-rc.2 基础工具结构基线（只取**未精简**的会话：description 不含中文）。description 取最新观测；required 取最新口径；coreKeys = 同 required 口径会话里参数交集。宿主升级改了 description / 参数 ⇒ src/slim/host-tools-drift.test.ts 会红；刷新用 node scripts/check-host-tools.mjs --write。",
+    "dshVersion": "0.3.0-rc.2",
+    "capturedAt": "2026-12-15",
+    "sessionsScanned": 81
+  },
+  "tools": {
+    "read": {
+      "descriptionHash": "503506083db5",
+      "required": [
+        "file_path"
+      ],
+      "coreKeys": [
+        "file_path",
+        "limit",
+        "offset"
+      ]
+    },
+    "write": {
+      "descriptionHash": "d1d3a33de317",
+      "required": [
+        "content",
+        "file_path"
+      ],
+      "coreKeys": [
+        "content",
+        "file_path",
+        "justification",
+        "sandbox_permissions"
+      ]
+    },
+    "edit": {
+      "descriptionHash": "b33117ec5311",
+      "required": [
+        "file_path",
+        "new_string",
+        "old_string"
+      ],
+      "coreKeys": [
+        "file_path",
+        "justification",
+        "new_string",
+        "old_string",
+        "replace_all",
+        "sandbox_permissions"
+      ]
+    },
+    "apply_patch": {
+      "descriptionHash": "fd16a5e2a018",
+      "required": [
+        "input"
+      ],
+      "coreKeys": [
+        "input",
+        "justification",
+        "sandbox_permissions"
+      ]
+    },
+    "read_image": {
+      "descriptionHash": "4c4932bd0431",
+      "required": [
+        "file_path"
+      ],
+      "coreKeys": [
+        "file_path"
+      ]
+    },
+    "glob": {
+      "descriptionHash": "f90e7ff53dab",
+      "required": [
+        "pattern"
+      ],
+      "coreKeys": [
+        "path",
+        "pattern"
+      ]
+    },
+    "grep": {
+      "descriptionHash": "1d1ad0585b13",
+      "required": [
+        "pattern"
+      ],
+      "coreKeys": [
+        "include",
+        "path",
+        "pattern"
+      ]
+    },
+    "pwsh": {
+      "descriptionHash": "b6bf108ba6a6",
+      "required": [
+        "command",
+        "description"
+      ],
+      "coreKeys": [
+        "command",
+        "description",
+        "justification",
+        "run_in_background",
+        "sandbox_permissions",
+        "timeoutMs",
+        "workdir"
+      ]
+    },
+    "job_output": {
+      "descriptionHash": "87d812509121",
+      "required": [
+        "job_id"
+      ],
+      "coreKeys": [
+        "job_id",
+        "timeout_ms",
+        "wait"
+      ]
+    },
+    "job_list": {
+      "descriptionHash": "bec900631edd",
+      "required": [],
+      "coreKeys": []
+    },
+    "job_kill": {
+      "descriptionHash": "81662a8bcff9",
+      "required": [
+        "job_id"
+      ],
+      "coreKeys": [
+        "job_id",
+        "reason"
+      ]
+    },
+    "web_search": {
+      "descriptionHash": "4d83044159b7",
+      "required": [
+        "queries"
+      ],
+      "coreKeys": [
+        "queries"
+      ]
+    },
+    "web_fetch": {
+      "descriptionHash": "4e384fbaccd5",
+      "required": [
+        "url"
+      ],
+      "coreKeys": [
+        "url"
+      ]
+    },
+    "present": {
+      "descriptionHash": "98ebc4f6fcff",
+      "required": [
+        "files"
+      ],
+      "coreKeys": [
+        "files"
+      ]
+    },
+    "skill": {
+      "descriptionHash": "642c59b31729",
+      "required": [
+        "name"
+      ],
+      "coreKeys": [
+        "name"
+      ]
+    },
+    "ask_user_question": {
+      "descriptionHash": "67b0ac406eea",
+      "required": [
+        "questions"
+      ],
+      "coreKeys": [
+        "questions"
+      ]
+    },
+    "todo_write": {
+      "descriptionHash": "5468a46cc8aa",
+      "required": [
+        "todos"
+      ],
+      "coreKeys": [
+        "todos"
+      ]
+    },
+    "subagent": {
+      "descriptionHash": "be60266c5186",
+      "required": [
+        "description",
+        "prompt"
+      ],
+      "coreKeys": [
+        "description",
+        "prompt"
+      ]
+    },
+    "send_message": {
+      "descriptionHash": "9e6d9facbf3e",
+      "required": [
+        "agent",
+        "message"
+      ],
+      "coreKeys": [
+        "agent",
+        "message"
+      ]
+    },
+    "list_agents": {
+      "descriptionHash": "ff474cb57972",
+      "required": [],
+      "coreKeys": []
+    },
+    "schedule_create": {
+      "descriptionHash": "07b467ab3eea",
+      "required": [
+        "prompt",
+        "rrule",
+        "target",
+        "title"
+      ],
+      "coreKeys": [
+        "prompt",
+        "rrule",
+        "target",
+        "title"
+      ]
+    }
+  }
+}

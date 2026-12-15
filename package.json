@@ -41,7 +41,8 @@
     "lint": "eslint src/",
     "test": "vitest run",
     "clean": "rm -rf dist",
-    "ci:prepare-test-pkg": "node scripts/prepare-test-pkg.js"
+    "ci:prepare-test-pkg": "node scripts/prepare-test-pkg.js",
+    "check:host-tools": "node scripts/check-host-tools.mjs"
   },
   "repository": {
     "type": "git",
