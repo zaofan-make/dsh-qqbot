@@ -25,15 +25,14 @@ export declare class SessionManager {
     /** 需求 A · POC：工具 Schema 精简包装的 disposer（按 agentCtx 存；WeakMap ⇒ 多实例隔离 + 不泄漏） */
     private readonly slimDisposers;
     /**
-     * 需求 A · POC：setup 属于「**新建会话**」的 agentCtx。
+     * 需求 A · POC：本次 setup **允许挂**工具精简的 agentCtx（放行标记）。
      *
-     * 工具 Schema 一变，dsh-session-store 会把 	oolHistory 基线整个重置（同名工具 schema 文本
-     * 变化 ⇒
-  edeclared = true），随后请求顶层的 	ools 字段换新 ⇒ **老会话整条 KV 前缀缓存
-     * 一次性 miss 重算**（反重力按 0.3 源码实锤）。
-     * ⇒ 只对新会话挂精简；老会话 resume 不碰（兑现设计稿 §1.7「已开会话不生效」）。
+     * 判据在 getOrCreate：create = 开关开着；resume = 该 sessionId 有持久化建档记录。
+     * ⚠️ 不能用「内存里见过没有」判断新旧 —— 空闲回收 / 重启后 agentCtx 是新对象，
+     *   内存集合分不清「已按精简跑过的会话」vs「从未精简的老会话」，
+     *   会把新会话 resume 后丢回原版 read ⇒ 反向再打穿一次 KV 前缀缓存（反重力 Major 1）。
      */
-    private readonly freshAgents;
+    private readonly slimAgents;
     /** 注入 QQ 通道发送能力(供通道工具)；bootstrap 调用 */
     /**
      * 取本实例的**真发送器**（bootstrap 里那个 QQBotSender：sendMedia / sendTuwenCard /
@@ -139,10 +138,15 @@ export declare class SessionManager {
      */
     switchPreset(scope: ChatScope, peerId: string, presetId: string): Promise<string>;
     /**
-     * 需求 A · POC：把 setup 包一层「标记为新建会话」。
-     * 只给 create 路径用（resume 路径保持原样）—— 老会话的 KV 前缀缓存不能被工具 Schema 变更打穿。
+     * 需求 A · POC：给 setup 包一层「本会话允许挂工具精简」的放行标记。
+     * allow 判据在 getOrCreate：create = 开关开着；resume = 该 sessionId 有持久化建档记录。
+     * 不靠内存判断「新/旧」（空闲回收 / 重启后 ctx 是新对象，内存集合分不清 —— 反重力 Major 1）。
      */
-    private freshSetup;
+    private gateSetup;
+    /** 该 sessionId 建档时是否已启用精简（持久化记录；读失败按「没记录」= 不动老会话） */
+    private slimSessionAllowed;
+    /** 新建会话且开关开着 ⇒ 落盘记一笔（空闲回收 / 重启后 resume 据此续挂） */
+    private lockSlimSession;
     /**
      * 需求 A · POC：刷新工具 Schema 精简包装（DSH_QQBOT_TOOL_SLIM=1 才生效）。
      * 先拆旧的（own 层不受 restrict 过滤 —— 不拆会绕过新预设的限制），再按当前 getAll() 重新包。

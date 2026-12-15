@@ -154,3 +154,29 @@ describe('slim POC 复审补测', () => {
     expect(w.guidance?.text).toBe(SLIM_TABLE.read.guidance)
   })
 })
+
+describe('slim 反重力 Minor 加固', () => {
+  it('包装过的定义带 SLIM_WRAPPED 标记 ⇒ 再扫到直接跳过（防双包）', () => {
+    const marked = { ...readTool(), [Symbol.for('im-qqbot.toolSlimWrapped')]: true }
+    const { ctx, registered } = fakeCtx([marked])
+    applyToolSlim(ctx, { logger: { info: () => {}, warn: () => {} } })
+    expect(registered.length).toBe(0)
+  })
+
+  it('原 guidance 没有 order ⇒ 打 warn 且不写 guidance', () => {
+    const t = { ...readTool(), guidance: { text: 'no order here' } }
+    const { ctx, registered } = fakeCtx([t])
+    const warn = vi.fn()
+    applyToolSlim(ctx, { logger: { info: () => {}, warn } })
+    expect(warn).toHaveBeenCalled()
+    expect('guidance' in (registered[0] as Record<string, unknown>)).toBe(false)
+  })
+
+  it('slimParameters 只覆盖自有属性（constructor 这类名字不会被写）', () => {
+    const p = slimParameters(
+      { type: 'object', properties: { file_path: { type: 'string' } }, required: ['file_path'] },
+      { constructor: 'HACK' },
+    )!
+    expect(Object.hasOwn(p.properties!, 'constructor')).toBe(false)
+  })
+})

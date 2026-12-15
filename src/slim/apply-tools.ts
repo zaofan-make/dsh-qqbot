@@ -9,7 +9,10 @@
  *
  * POC 阶段：只在 DSH_QQBOT_TOOL_SLIM=1 时启用，且 SLIM_TABLE 里只有 read。
  */
-import { SLIM_TABLE, type ContractSpec } from './slim-table.js'
+import { SLIM_TABLE, type ContractSpec } from './slim-table.js';
+
+/** 防重入：包装过的定义打这个不可枚举标记；再被 applyToolSlim 扫到直接跳过 */
+const SLIM_WRAPPED = Symbol.for('im-qqbot.toolSlimWrapped');
 
 export interface ApplyOptions {
   logger: { info(m: string): void; warn(m: string): void }
@@ -60,6 +63,8 @@ export function slimParameters(
   if (!props) return params
   const outProps: Record<string, unknown> = { ...props }
   for (const [key, desc] of Object.entries(overrides)) {
+    // ★ Minor：只覆盖自有属性（与 SLIM_TABLE 的 Object.hasOwn 同口径，防原型名）
+    if (!Object.hasOwn(outProps, key)) continue;
     const field = outProps[key]
     if (field && typeof field === 'object' && !Array.isArray(field)) {
       outProps[key] = { ...(field as Record<string, unknown>), description: desc }
@@ -105,6 +110,8 @@ export function applyToolSlim(agentCtx: unknown, opts: ApplyOptions): () => void
       guard.add(base)
       base = base.origin as ToolLike
     }
+    // ★ 防重入（Minor）：本插件包装过的定义再被扫到（外部忘了先 dispose）⇒ 跳过，天然幂等
+    if ((base as unknown as Record<symbol, unknown>)[SLIM_WRAPPED] === true) continue
     const name = base?.name
     if (!name) continue
     // ★ 只读 SLIM_TABLE 的自有属性 —— `constructor` / `toString` 这类名字不能命中 Object.prototype
@@ -120,8 +127,13 @@ export function applyToolSlim(agentCtx: unknown, opts: ApplyOptions): () => void
 
       // ⚠️ 坑 4：必须先剥离原 guidance —— 否则原 guidance 会被 ...rest 原样带进包装器，
       //   「遮蔽后原 guidance 自动消失」就废了。
-      const origGuidance = base.guidance as { order?: unknown } | undefined
-      const { guidance: _dropped, ...baseRest } = base
+        const origGuidance = base.guidance as { order?: unknown } | undefined
+        // ★ Minor：有精简文案但原定义没有 order ⇒ 明确告警（否则 entry.guidance 静默蒸发）
+        if (entry.guidance !== undefined && origGuidance?.order === undefined) {
+          opts.logger.warn(`[slim] ${name} 原定义无 guidance.order，精简 guidance 未写入`)
+        }
+        // ★ Minor：显式剥掉 origin（防循环引用 / 外层指针残留进 wrapped）
+        const { guidance: _dropped, origin: _orig, ...baseRest } = base
       const wrapped: ToolLike = {
         ...baseRest,
         name,
@@ -133,6 +145,9 @@ export function applyToolSlim(agentCtx: unknown, opts: ApplyOptions): () => void
           ? { guidance: { ...origGuidance, text: entry.guidance } }
           : {}),
       }
+
+      // ★ 防重入：给包装后的定义打不可枚举标记
+      try { Object.defineProperty(wrapped, SLIM_WRAPPED, { value: true, enumerable: false }) } catch { /* ignore */ }
 
       // ⚠️ 坑 3：只用 register()，绝不调 setHosts()
       const d = tools.register(wrapped)
