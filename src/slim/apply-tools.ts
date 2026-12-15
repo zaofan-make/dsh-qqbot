@@ -47,7 +47,7 @@ interface ToolsLike {
 }
 
 interface SystemPromptLike {
-  section?: (s: { name: string; order: number; text: unknown }) => unknown
+  section?: (s: { name: string; order: number; text: unknown; interpolate?: boolean }) => unknown
   getSectionOrder?: (name: string) => number
 }
 
@@ -60,6 +60,29 @@ const SLIM_WRAPPED = Symbol.for('im-qqbot.toolSlimWrapped')
  * ⚠️ `tools.getAll()` 不带 scope 只读 unscoped 的 root（拿不到 agent 的工具表）——
  *    必须 `tools.getAll(scopeOf(ctx))`（宿主同样写法）。
  */
+/**
+ * L2 守卫：某工具名在 scope 下是否可见。
+ * 1) tools.get(name, scope)（宿主同款判据）
+ * 2) 回退扫 getAll(scope)：解包 origin 链比对 base.name；PrefixStyle（如 `local__bash`）按 `__name` 后缀认
+ */
+function visibleInScope(tools: ToolsLike | undefined, name: string, scope: unknown): boolean {
+  try {
+    if (typeof tools?.get === 'function' && tools.get(name, scope) !== undefined) return true
+  } catch { /* ignore */ }
+  try {
+    const all = tools && typeof tools.getAll === 'function' ? (tools.getAll(scope) as ToolLike[] | undefined) : undefined
+    if (!Array.isArray(all)) return false
+    for (const item of all) {
+      let b: ToolLike = item
+      const seen = new Set<unknown>()
+      while (b?.origin && typeof b.origin === 'object' && !seen.has(b)) { seen.add(b); b = b.origin as ToolLike }
+      const n = b?.name
+      if (n === name) return true
+      if (typeof n === 'string' && n.endsWith('__' + name)) return true
+    }
+  } catch { /* ignore */ }
+  return false
+}
 export function scopeKeyOf(ctx: unknown): unknown {
   try {
     for (let o = ctx as object | null; o && o !== Object.prototype; o = Object.getPrototypeOf(o)) {
@@ -81,7 +104,7 @@ export function contractMatches(tool: ToolLike, expected: ContractSpec): boolean
   const props = (tool?.parameters?.properties ?? {}) as Record<string, { type?: unknown; enum?: unknown }>
   const actualKeys = Object.keys(props)
   for (const k of expected.paramKeys) {
-    if (!(k in props)) return false
+    if (!Object.hasOwn(props, k)) return false
   }
   const allowed = new Set<string>([...expected.paramKeys, ...(expected.optional ?? [])])
   for (const k of actualKeys) if (!allowed.has(k)) return false
@@ -140,16 +163,22 @@ export function applyToolSlim(agentCtx: unknown, opts: ApplyOptions): () => void
   const tools = (agentCtx as { tools?: ToolsLike } | null | undefined)?.tools
   const disposers: Array<() => void> = []
 
+  const agentScope = scopeKeyOf(agentCtx)
+
   // ── L1：工具 Schema 遮蔽 ──────────────────────────────────────────────
   if (tools && typeof tools.getAll === 'function' && typeof tools.register === 'function') {
-    let visible: ToolLike[]
-    try {
-      // ★ getAll 必须传 scope（viewing scope = agent，宿主写 ctx.tools.getAll(scopeOf(ctx))）——
-      //   不传参只读 unscoped 的 root ⇒ 拿不到 agent 的工具表（空表 / 抛错）⇒ 0 个被匹配。
-      visible = (tools.getAll(scopeKeyOf(agentCtx)) ?? []) as ToolLike[]
-    } catch (e) {
-      opts.logger.warn(`[slim] 读取工具列表失败，跳过：${e instanceof Error ? e.message : String(e)}`)
-      visible = []
+    let visible: ToolLike[] = []
+    if (agentScope === undefined) {
+      // ★ 复审修：拿不到 scope 就**拒绝遮蔽** —— 绝不拿 undefined 去 getAll（那是 unscoped root，会绕过 restrict）
+      opts.logger.warn('[slim] 拿不到 agent scope（宿主 dsh-scope 内部变了？），跳过工具精简')
+    } else {
+      try {
+        // ★ getAll 必须传 scope（viewing scope = agent，宿主写 ctx.tools.getAll(scopeOf(ctx))）——
+        //   不传参只读 unscoped 的 root ⇒ 拿不到 agent 的工具表（空表 / 抛错）⇒ 0 个被匹配。
+        visible = (tools.getAll(agentScope) ?? []) as ToolLike[]
+      } catch (e) {
+        opts.logger.warn(`[slim] 读取工具列表失败，跳过：${e instanceof Error ? e.message : String(e)}`)
+      }
     }
 
     const applied: string[] = []
@@ -210,8 +239,10 @@ export function applyToolSlim(agentCtx: unknown, opts: ApplyOptions): () => void
 
   // ── L2 / L3：systemPrompt.section 覆盖 ───────────────────────────────
   const sp = (agentCtx as { systemPrompt?: SystemPromptLike } | null | undefined)?.systemPrompt
-  if (sp && typeof sp.section === 'function' && typeof sp.getSectionOrder === 'function') {
+  if (sp && typeof sp.section === 'function') {
     // L2：同名覆盖宿主独立指导段（text 回调动态查守卫工具是否可见 → 不可见返回 '' 防幽灵）
+    // ★ 复审修：L2 依赖 getSectionOrder；旧版 dsh-system-prompt 没有它 ⇒ 只跳过 L2，**别把 L3 也连坐**。
+    if (typeof sp.getSectionOrder === 'function') {
     for (const meta of SECTION_META) {
       const text = resolveSectionText(tone, meta.sectionName)
       if (text === undefined) continue
@@ -222,15 +253,12 @@ export function applyToolSlim(agentCtx: unknown, opts: ApplyOptions): () => void
         const d = sp.section({
           name: meta.sectionName,
           order,
+          interpolate: false, // ★ 静态中文段：不走 {{...}} 插值（宿主默认会插，未闭合会抛）
           text: (context: { scope?: unknown } | undefined) => {
             try {
-              const scope = context?.scope
-              const has = meta.guardTools.some((t) => {
-                try {
-                  if (typeof tools?.get === 'function') return tools.get(t, scope) !== undefined
-                  return true
-                } catch { return false }
-              })
+              // ★ 复审修：部分路径调 text() 可能不带 context.scope ⇒ 回退到 agentBuilder 的 scope
+              const scope = context?.scope ?? agentScope
+              const has = meta.guardTools.some((t) => visibleInScope(tools, t, scope))
               return has ? text : ''
             } catch { return '' }
           },
@@ -240,13 +268,14 @@ export function applyToolSlim(agentCtx: unknown, opts: ApplyOptions): () => void
         opts.logger.warn(`[slim] L2 section ${meta.sectionName} 挂载失败：${e instanceof Error ? e.message : String(e)}`)
       }
     }
+    }
     // L3：性格底色段（minimal 无；injectBaseTone=false 则不注）
     if (opts.injectBaseTone !== false) {
       const baseText = resolveBaseSection(tone)
       if (baseText) {
         try {
-          const baseOrder = (() => { try { return sp.getSectionOrder('DEPLOYMENT_PERSONA_PREFIX') } catch { return 0 } })()
-          const d = sp.section({ name: 'qqbot:tone-base', order: (Number.isFinite(baseOrder) ? baseOrder : 0) + 1, text: baseText })
+          const baseOrder = typeof sp.getSectionOrder === 'function' ? (() => { try { return sp.getSectionOrder('DEPLOYMENT_PERSONA_PREFIX') } catch { return 0 } })() : 0
+          const d = sp.section({ name: 'qqbot:tone-base', order: (Number.isFinite(baseOrder) ? baseOrder : 0) + 1, text: baseText, interpolate: false })
           if (typeof d === 'function') disposers.push(d as () => void)
         } catch (e) {
           opts.logger.warn(`[slim] L3 底色段挂载失败：${e instanceof Error ? e.message : String(e)}`)

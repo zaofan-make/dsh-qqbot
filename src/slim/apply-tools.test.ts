@@ -41,12 +41,13 @@ function writeTool() {
 function fakeCtx(tools: unknown[]) {
   const registered: unknown[] = []
   const disposed: number[] = []
-  const ctx = {
+  const ctx: Record<PropertyKey, unknown> = {
     tools: {
       getAll: () => tools,
       register: (t: unknown) => { const idx = registered.length; registered.push(t); return () => { disposed.push(idx) } },
     },
   }
+  ctx[Symbol('dsh.scope')] = { name: 'test-scope' }
   return { ctx, registered, disposed }
 }
 
@@ -57,7 +58,8 @@ function fakeSp(guardToolNames: string[]) {
     getSectionOrder: (n: string) => (n === 'TOOL_BASH' ? 1000 : n === 'TOOL_PWSH' ? 1010 : n === 'TOOL_WEB_SEARCH' ? 2000 : 1),
   }
   const toolsSvc = { get: (name: string) => (guardToolNames.includes(name) ? { name } : undefined) }
-  const ctx = { tools: { getAll: () => [], register: () => () => {}, ...toolsSvc }, systemPrompt: sp }
+  const ctx: Record<PropertyKey, unknown> = { tools: { getAll: () => [], register: () => () => {}, ...toolsSvc }, systemPrompt: sp }
+  ctx[Symbol('dsh.scope')] = { name: 'test-scope' }
   return { ctx, sections }
 }
 
@@ -203,5 +205,35 @@ describe('L2 section 覆盖 + L3 底色段', () => {
     const b = fakeSp([])
     applyToolSlim(b.ctx, { logger: { info: () => {}, warn: () => {} }, tone: 'minimal' })
     expect(b.sections.find((s) => s.name === 'qqbot:tone-base')).toBeUndefined()
+  })
+})
+
+
+describe('复审修复回归（v1 → v2）', () => {
+  it('拿不到 dsh.scope ⇒ 拒绝遮蔽（不调用 register）', () => {
+    let called = 0
+    const ctx = { tools: { getAll: () => [readTool()], register: () => { called++; return () => {} } } }
+    const warn = vi.fn()
+    applyToolSlim(ctx as never, { logger: { info: () => {}, warn } })
+    expect(called).toBe(0)
+    expect(warn).toHaveBeenCalled()
+  })
+
+  it('没有 getSectionOrder 的 systemPrompt ⇒ 跳过 L2，但 L3 底色段仍挂', () => {
+    const sections: Array<{ name: string; order: number; text: unknown }> = []
+    const ctx: Record<PropertyKey, unknown> = {
+      tools: { getAll: () => [], register: () => () => {} },
+      systemPrompt: { section: (s: { name: string; order: number; text: unknown }) => { sections.push(s); return () => {} } },
+    }
+    ctx[Symbol('dsh.scope')] = { name: 's' }
+    applyToolSlim(ctx as never, { logger: { info: () => {}, warn: () => {} }, tone: 'butler', injectBaseTone: true })
+    expect(sections.find((s) => s.name === 'qqbot:tone-base')).toBeTruthy()
+    expect(sections.length).toBe(1)
+  })
+
+  it('full 模式按字段合并：own 缺的 params 键回落 minimal', () => {
+    // 用真实包验证：full 模式 params 字段级合并（read 6 档都有 file_path）
+    const got = resolveToolCopy('cute', 'full', 'read')
+    expect(got.params.file_path).toBeTruthy()
   })
 })

@@ -24,12 +24,6 @@ export interface ToolLike {
     guidance?: unknown;
     [k: string]: unknown;
 }
-/**
- * 取 agentCtx 上的 dsh-scope key（`Symbol('dsh.scope')` 的值 —— 即 agent 对象）。
- * 宿主里：`this.scope = createScope(loopCtx, this); this.ctx = this.scope.ctx;`，`scopeOf(ctx)` 读的就是它。
- * ⚠️ `tools.getAll()` 不带 scope 只读 unscoped 的 root（拿不到 agent 的工具表）——
- *    必须 `tools.getAll(scopeOf(ctx))`（宿主同样写法）。
- */
 export declare function scopeKeyOf(ctx: unknown): unknown;
 /**
  * 契约校验（正式版：paramKeys 必须存在 + required 必须被 required + optional 白名单 + type/enum）。

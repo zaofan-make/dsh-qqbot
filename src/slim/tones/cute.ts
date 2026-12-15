@@ -72,13 +72,20 @@ export const TONE_CUTE: TonePack = {
         "timeoutMs": "最多等多久（毫秒）。",
         "workdir": "在哪儿跑（不填默认工作区）。",
         "sandbox_permissions": "需要的额外沙箱权限。",
-        "justification": "申请提权时写一句理由给用户看。"
+        "justification": "申请提权时写一句理由给用户看。",
+        "run_in_background": "要不要丢后台跑（true 会马上领个 job id 回来~）"
       }
     },
     "pwsh": {
       "description": "在 PowerShell 里跑一条命令，把输出和退出码带回来~",
       "params": {
-        "command": "要敲进 PowerShell 的命令。"
+        "description": "一句话说说这条命令干嘛用（给界面看）。",
+        "command": "要敲进 PowerShell 的命令。",
+        "timeoutMs": "最多等多久（毫秒）。",
+        "workdir": "在哪儿跑（不填默认工作区）。",
+        "sandbox_permissions": "需要的额外沙箱权限。",
+        "justification": "申请提权时写一句理由给用户看。",
+        "run_in_background": "要不要丢后台跑（true 会马上领个 job id 回来~）"
       }
     },
     "job_output": {

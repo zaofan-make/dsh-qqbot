@@ -69,13 +69,20 @@ export const TONE_QUEEN = {
                 "timeoutMs": "超时毫秒上限。",
                 "workdir": "执行目录（默认工作区）。",
                 "sandbox_permissions": "沙箱提权档位。",
-                "justification": "明确陈述提权必要性的一句话。"
+                "justification": "明确陈述提权必要性的一句话。",
+                "run_in_background": "是否后台执行（true 立即返回 job id）。"
             }
         },
         "pwsh": {
             "description": "执行 PowerShell 命令，回报输出与退出状态。",
             "params": {
-                "command": "待执行的 PowerShell 命令。"
+                "description": "精炼动宾短语（界面展示）。",
+                "command": "待执行的 PowerShell 命令。",
+                "timeoutMs": "超时毫秒上限。",
+                "workdir": "执行目录（默认工作区）。",
+                "sandbox_permissions": "沙箱提权档位。",
+                "justification": "明确陈述提权必要性的一句话。",
+                "run_in_background": "是否后台执行（true 立即返回 job id）。"
             }
         },
         "job_output": {

@@ -11,15 +11,20 @@
  *       resume 时按记录续挂（即使全局改了性格 / 关了开关，也按当年的快照续 —— 保缓存一致）；
  *       没记录的老会话不动。
  *
- * 文件：`{dataRoot}/.qqbot/tool-slim-sessions.json`
+ * 文件（复审 Major 3 修：按实例分文件，多账号共用 dataRoot 不再互相覆盖 / 并发 rename EBUSY）：
+ *   `{dataRoot}/.qqbot/tool-slim-sessions/<safeId>.json`（id = appId || ns）
+ *   读不到时可回退老单文件 `{dataRoot}/.qqbot/tool-slim-sessions.json`（POC 时代记录，兼容）
  *   { "<sessionId>": { "tone": "cute", "toneScope": "guidance", "injectBaseTone": true, "createdAt": ... } }
- * 兼容 POC 的旧记录：`{ "at": 173... }` ⇒ 视作 minimal / guidance / injectBaseTone:true。
+ *   兼容 POC 的旧记录：`{ "at": 173... }` ⇒ 视作 minimal / guidance / injectBaseTone:true。
  *
  * 三态读：只有 ENOENT 才可按空表建档；EACCES / EBUSY / EIO / JSON 损坏 ⇒ 拒写（否则会把别的会话抹光）。
+ * 条目上限：MAX_BINDINGS = 2000（按 createdAt 留最新）。
  */
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+/** 单文件最多保留多少条绑定 */
+export const SLIM_BINDINGS_MAX = 2000;
 const TONES = ['minimal', 'cute', 'tsundere', 'butler', 'lazy', 'queen'];
 function normBinding(v) {
     if (!v || typeof v !== 'object' || Array.isArray(v))
@@ -33,10 +38,20 @@ function normBinding(v) {
     const toneScope = o.toneScope === 'full' ? 'full' : 'guidance';
     return { tone, toneScope, injectBaseTone: o.injectBaseTone !== false, createdAt };
 }
-/** `{dataRoot}/.qqbot/tool-slim-sessions.json` */
-export function slimSessionFile(dataRoot) {
+/** 按实例分文件：`{dataRoot}/.qqbot/tool-slim-sessions/<safeId>.json`（id 空 ⇒ 退回老单文件，兼容） */
+export function slimSessionFile(dataRoot, inst) {
+    const id = String(inst?.appId || '').trim() || String(inst?.ns || '').trim();
+    if (!id)
+        return join(dataRoot, '.qqbot', 'tool-slim-sessions.json');
+    const safe = id.replace(/[^A-Za-z0-9_-]/g, '_');
+    return join(dataRoot, '.qqbot', 'tool-slim-sessions', `${safe}.json`);
+}
+/** POC 时代的单文件路径（只读回退用） */
+export function slimLegacySessionFile(dataRoot) {
     return join(dataRoot, '.qqbot', 'tool-slim-sessions.json');
 }
+/** 进程内缓存（按文件路径分桶）：瞬时 EBUSY / EACCES 时兜底 —— 读失败不等于「没记录」。 */
+const tableCache = new Map();
 /**
  * 三态读取（★ 复审修：不能把 I/O 失败和「文件不存在」混成 {}）：
  *   - ok      → 有内容
@@ -48,7 +63,7 @@ export function readSlimSessionFile(file) {
         const parsed = JSON.parse(readFileSync(file, 'utf8'));
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
             return { status: 'error' };
-        const out = {};
+        const out = Object.create(null);
         for (const [key, value] of Object.entries(parsed)) {
             if (!key)
                 continue;
@@ -56,6 +71,7 @@ export function readSlimSessionFile(file) {
             if (b)
                 out[key] = b;
         }
+        tableCache.set(file, out);
         return { status: 'ok', data: out };
     }
     catch (err) {
@@ -67,7 +83,33 @@ export function readSlimSessionFile(file) {
 /** 读表（失败 / 损坏 ⇒ 空表：宁可不挂，也不误挂） */
 export function readSlimSessions(file) {
     const r = readSlimSessionFile(file);
-    return r.status === 'ok' ? r.data : {};
+    return r.status === 'ok' ? r.data : Object.create(null);
+}
+/**
+ * 三态查某会话的建档快照（★ 复审修 CodeRabbit）：区分「没有记录」与「读取失败」。
+ * - found   → 找到（新文件 → 老单文件 legacy → 内存缓存 兜底）
+ * - missing → 确实没有（老会话）
+ * - error   → 读失败且缓存也没有（调用方应 warn，但为了不连累 QQ 聊天仍安全降级）
+ */
+export function readSlimBinding(file, sessionId, legacyFile) {
+    if (!sessionId)
+        return { status: 'missing' };
+    const r = readSlimSessionFile(file);
+    if (r.status === 'ok') {
+        if (Object.prototype.hasOwnProperty.call(r.data, sessionId))
+            return { status: 'found', binding: r.data[sessionId] };
+    }
+    else if (r.status === 'error') {
+        const cached = tableCache.get(file);
+        if (cached && Object.prototype.hasOwnProperty.call(cached, sessionId))
+            return { status: 'found', binding: cached[sessionId] };
+    }
+    if (legacyFile && legacyFile !== file) {
+        const lr = readSlimSessionFile(legacyFile);
+        if (lr.status === 'ok' && Object.prototype.hasOwnProperty.call(lr.data, sessionId))
+            return { status: 'found', binding: lr.data[sessionId] };
+    }
+    return r.status === 'error' ? { status: 'error' } : { status: 'missing' };
 }
 /** 该会话是否「建档时已启用精简」（自有属性判断，防原型名） */
 export function isSlimSession(file, sessionId) {
@@ -75,16 +117,24 @@ export function isSlimSession(file, sessionId) {
         return false;
     return Object.prototype.hasOwnProperty.call(readSlimSessions(file), sessionId);
 }
-/** 取该会话的建档快照（没有 ⇒ undefined） */
-export function getSlimBinding(file, sessionId) {
+/** 取该会话的建档快照（没有 ⇒ undefined）。传 legacyFile 时新文件没命中回退查老单文件。 */
+export function getSlimBinding(file, sessionId, legacyFile) {
     if (!sessionId)
         return undefined;
     const table = readSlimSessions(file);
-    return Object.prototype.hasOwnProperty.call(table, sessionId) ? table[sessionId] : undefined;
+    if (Object.prototype.hasOwnProperty.call(table, sessionId))
+        return table[sessionId];
+    if (legacyFile && legacyFile !== file) {
+        const legacy = readSlimSessions(legacyFile);
+        if (Object.prototype.hasOwnProperty.call(legacy, sessionId))
+            return legacy[sessionId];
+    }
+    return undefined;
 }
 /**
  * 记一笔（原子写；失败静默返回 false，调用方决定要不要打日志）。
  * ★ 读失败 ≠ 空表 —— 只有 ENOENT 才允许从空表建档；EACCES / EBUSY / EIO / 文件损坏一律拒写。
+ * ★ 超过 SLIM_BINDINGS_MAX 条 ⇒ 按 createdAt 留最新（防止长期运行无限膨胀）。
  */
 export function markSlimSession(file, sessionId, binding) {
     if (!sessionId)
@@ -92,13 +142,19 @@ export function markSlimSession(file, sessionId, binding) {
     const r = readSlimSessionFile(file);
     if (r.status === 'error')
         return false;
-    const table = r.status === 'ok' ? { ...r.data } : {};
+    const table = Object.assign(Object.create(null), r.status === 'ok' ? r.data : {});
     table[sessionId] = {
         tone: binding?.tone ?? 'minimal',
         toneScope: binding?.toneScope === 'full' ? 'full' : 'guidance',
         injectBaseTone: binding?.injectBaseTone !== false,
         createdAt: Date.now(),
     };
+    let keys = Object.keys(table);
+    if (keys.length > SLIM_BINDINGS_MAX) {
+        keys.sort((a, b) => ((table[b]?.createdAt ?? 0) - (table[a]?.createdAt ?? 0)));
+        for (const k of keys.slice(SLIM_BINDINGS_MAX))
+            delete table[k];
+    }
     const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
     try {
         mkdirSync(dirname(file), { recursive: true });

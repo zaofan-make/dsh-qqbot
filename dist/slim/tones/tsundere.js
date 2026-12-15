@@ -69,13 +69,20 @@ export const TONE_TSUNDERE = {
                 "timeoutMs": "最多忍它多少毫秒。",
                 "workdir": "目录（省了就用工作区）。",
                 "sandbox_permissions": "沙箱放宽档位。",
-                "justification": "提权时给用户一句像样的理由。"
+                "justification": "提权时给用户一句像样的理由。",
+                "run_in_background": "填 true 就丢后台，别杵着傻等！"
             }
         },
         "pwsh": {
             "description": "跑 PowerShell 命令——Windows 引号别写歪了害我重跑！",
             "params": {
-                "command": "PowerShell 命令，写清楚点。"
+                "description": "简短动宾说明（显示在界面上，别写废话）。",
+                "command": "PowerShell 命令，写清楚点。",
+                "timeoutMs": "最多忍它多少毫秒。",
+                "workdir": "目录（省了就用工作区）。",
+                "sandbox_permissions": "沙箱放宽档位。",
+                "justification": "提权时给用户一句像样的理由。",
+                "run_in_background": "填 true 就丢后台，别杵着傻等！"
             }
         },
         "job_output": {

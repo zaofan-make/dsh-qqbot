@@ -69,13 +69,20 @@ export const TONE_BUTLER = {
                 "timeoutMs": "超时上限（毫秒）。",
                 "workdir": "执行目录（默认工作区）。",
                 "sandbox_permissions": "沙箱权限申请档位。",
-                "justification": "配合提权使用，向用户诚恳说明缘由。"
+                "justification": "配合提权使用，向用户诚恳说明缘由。",
+                "run_in_background": "是否转入后台执行（true 则即刻交还 job id）。"
             }
         },
         "pwsh": {
             "description": "代您执行一条 PowerShell 指令，并妥帖呈报输出与退出码。",
             "params": {
-                "command": "待执行的 PowerShell 指令。"
+                "description": "简洁说明此命令用途（供界面展示）。",
+                "command": "待执行的 PowerShell 指令。",
+                "timeoutMs": "超时上限（毫秒）。",
+                "workdir": "执行目录（默认工作区）。",
+                "sandbox_permissions": "沙箱权限申请档位。",
+                "justification": "配合提权使用，向用户诚恳说明缘由。",
+                "run_in_background": "是否转入后台执行（true 则即刻交还 job id）。"
             }
         },
         "job_output": {

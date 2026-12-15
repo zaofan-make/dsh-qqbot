@@ -491,6 +491,15 @@ window.__ModuleLoader__.load({
         title: '工具提示词精简（分性格）',
         desc: '把 DSH 内置工具的英文提示词 / 指导段换成精简中文，可选 6 档性格语气。只对「新开」的 QQ 会话生效（老会话保持原版，不打穿它的缓存）；单个会话可在 dock「⚙ 单会话设置 → 🧩 工具精简」里单独覆盖（跟随全局 / 自定义）。',
         fields: [
+          { t: 'note', label: '🔍 效果对比：同一个 read 工具 —— 「原文」vs「6 档性格」的 description' },
+          { t: 'note', label: '【原文·英文】Read a UTF-8 text file and return line-numbered content.' },
+          { t: 'note', label: '【极简电报】读文本，返行号。' },
+          { t: 'note', label: '【元气软萌】翻开文本文件瞄一眼，行号都贴心标好啦！' },
+          { t: 'note', label: '【真·傲娇】勉为其难帮你把文本翻开，行号顺手标好了——才不是怕你找不着呢。' },
+          { t: 'note', label: '【优雅执事】为您轻启这份文本文件，行号均已妥帖标明。' },
+          { t: 'note', label: '【慵懒摆烂】顺手翻开文本扫一眼，带行号省得自己数。' },
+          { t: 'note', label: '【高冷御姐】调取文本文件并附行号，速战速决。' },
+          { t: 'note', label: '💡 原理：① 省 token —— 内置 61 个工具的英文说明又长又啰嗦，精简后每轮少一大截；② 模型会对齐它看到的「工具说明」的说话风格 —— 工具说明是冷冰冰的英文说明书，它就容易被打回客服腔；换成某档性格的文风，它的回复也会跟着贴那个人设。' },
           { k: 'toolSlim.enabled', kw: '工具 精简 提示词 开关 省 token', t: 'bool', label: '开启工具提示词精简（默认关）：只对之后新开的 QQ 会话生效；已开的老会话继续用原版（保缓存一致）', def: false },
           {
             k: 'toolSlim.tone', kw: '性格 语气 风格 tone 极简 可爱 傲娇 执事 慵懒 御姐', t: 'radio', def: 'minimal',
@@ -6004,7 +6013,7 @@ function ensureV2Css() {
           state.ns = e.target.value; state.gid = ''; state.sendTo = ''; state.sendName = ''; state.wantPeer = null; state.msg = ''
           // ★ 2026-12-14 复审修（兔子 Major #1）：切账号必须清掉**命中归属**和 sp 状态 ——
           //   否则拿 B 的 appId 拼 A 的 peerId，保存会写进 B 的文件。
-          state.detectedHit = null; state.detectedHitNs = ''; state.detectedHitSid = ''; state.sessionPrompt = null; state.spDraft = null
+          state.detectedHit = null; state.detectedHitNs = ''; state.detectedHitSid = ''; state.sessionPrompt = null; state.spDraft = null; state.sessionSlim = null; state.tlDraft = null
           // ★★ 4.4（第二版修正）：**切账号必须清空群管理状态** ——
           //   原来只清 gid/sendTo，而 qunLogged / qunGc / qunMembers 全留着 ⇒
           //   面板在 B 账号名下继续显示 A 的"已登录"、A 的群、A 的成员表；
@@ -6505,17 +6514,22 @@ function ensureV2Css() {
             var tlKeyNow = curSessionKeyForSp()
             var tlNsNow = curNsForSp()
             var tlState = (state.sessionSlim && state.sessionSlim.key === tlKeyNow && state.sessionSlim.ns === tlNsNow) ? state.sessionSlim : null
+            var tlLoaded = !!(tlState && tlState.loaded)
             var tlChoice = (tlState && tlState.choice) ? tlState.choice : null
             var tlAvail = !tlState || tlState.available !== false
-            body += '<div class="dk-msg" style="line-height:1.6">给<b>本会话</b>单独选一档「工具提示词精简」的性格。没单独设置过的会话照旧<b>跟随全局</b>（QQ 机器人设置页里那个开关 + 性格）。</div>'
+            var tlDraft = (state.tlDraft && state.tlDraft.key === tlKeyNow && state.tlDraft.ns === tlNsNow) ? state.tlDraft : null
+            var tlMode = tlDraft ? tlDraft.mode : (!tlChoice ? 'follow' : (tlChoice.enabled === false ? 'off' : 'custom'))
+            var tlTone = tlDraft ? tlDraft.tone : (tlChoice && tlChoice.tone ? tlChoice.tone : 'minimal')
+            var tlScope = tlDraft ? tlDraft.toneScope : (tlChoice && tlChoice.toneScope === 'full' ? 'full' : 'guidance')
+            var tlBase = tlDraft ? tlDraft.injectBaseTone : (tlChoice ? tlChoice.injectBaseTone !== false : true)
+            body += '<div class="dk-msg" style="line-height:1.6">给<b>本会话</b>单独定「工具提示词精简」：可 <b>跟随全局</b>、<b>自定义</b>一档性格、或在本会话 <b>关掉</b>（用原版）。没单独设置过的会话照旧跟随全局。</div>'
             body += '<div class="dk-msg" style="color:#888;font-size:12px;margin:2px 0 6px">作用对象: <b>' + esc(curHitLabel()) + '</b></div>'
-            if (!tlAvail) body += '<div class="dk-msg" style="color:#c23131">该机器人实例没有配置 appId，无法保存单会话精简设置。</div>'
-            var tlFollow = !tlChoice
-            var tlTone = tlChoice ? tlChoice.tone : 'minimal'
-            var tlScope = tlChoice ? tlChoice.toneScope : 'guidance'
+            if (tlLoaded && !tlAvail) body += '<div class="dk-msg" style="color:#c23131">该机器人实例没有可用的 appId / ns，无法保存单会话精简设置。</div>'
+            if (!tlLoaded) body += '<div class="dk-msg" style="color:#888;font-size:12px">正在读取本会话配置…（读到前保存按钮是灰的）</div>'
             body += '<div class="dk-row" style="gap:12px;flex-wrap:wrap;align-items:center;margin:4px 0">'
-              + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:13px"><input type="radio" name="dk-tl-mode" value="follow"' + (tlFollow ? ' checked' : '') + '> 跟随全局</label>'
-              + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:13px"><input type="radio" name="dk-tl-mode" value="custom"' + (!tlFollow ? ' checked' : '') + '> 自定义（本会话单独设）</label>'
+              + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:13px"><input type="radio" name="dk-tl-mode" value="follow"' + (tlMode === 'follow' ? ' checked' : '') + '> 跟随全局</label>'
+              + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:13px"><input type="radio" name="dk-tl-mode" value="custom"' + (tlMode === 'custom' ? ' checked' : '') + '> 自定义</label>'
+              + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:13px"><input type="radio" name="dk-tl-mode" value="off"' + (tlMode === 'off' ? ' checked' : '') + '> 关闭精简（本会话用原版）</label>'
               + '</div>'
             body += '<div style="font-size:12px;color:#888;line-height:1.5;margin:2px 0 4px">性格档位：</div>'
             body += '<div class="dk-row" style="gap:10px;flex-wrap:wrap;align-items:center;margin:2px 0">'
@@ -6527,8 +6541,12 @@ function ensureV2Css() {
               + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:13px"><input type="radio" name="dk-tl-scope" value="guidance"' + (tlScope === 'guidance' ? ' checked' : '') + '> 指导段分性格（参数说明极简）</label>'
               + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:13px"><input type="radio" name="dk-tl-scope" value="full"' + (tlScope === 'full' ? ' checked' : '') + '> 全套分性格</label>'
               + '</div>'
+            body += '<div class="dk-row" style="gap:8px;align-items:center;margin:2px 0">'
+              + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:13px"><input type="checkbox" id="dk-tl-base"' + (tlBase ? ' checked' : '') + '> 注入性格底色段</label>'
+              + '</div>'
+            var tlDisabled = !tlLoaded || !tlAvail
             body += '<div class="dk-row" style="gap:8px;align-items:center;margin:4px 0">'
-              + '<button class="dk-btn ok" id="dk-tl-save">💾 保存</button>'
+              + '<button class="dk-btn ok" id="dk-tl-save"' + (tlDisabled ? ' disabled' : '') + '>💾 保存</button>'
               + '<button class="dk-btn" id="dk-tl-clear">🗑 恢复跟随全局</button>'
               + '<span class="dk-msg" id="dk-tl-hint" style="color:#2f9e44"></span></div>'
             body += '<div class="dk-msg" style="line-height:1.5;color:#888">⚠️ 只对<b>新开</b>的会话生效：已存在的老会话（哪怕同群）保持它建档时的设置（不改它的缓存）。</div>'
@@ -7214,62 +7232,127 @@ function ensureV2Css() {
         }).catch(function (e) { state.qunLoading = false; state.qunMsg = '异常: ' + e.message; paintBody() })
       }
 
-      // ── 🧩 单会话工具精简（需求 A 正式版）：跟「📝 群守则」一样的 dock 单会话入口 ──
-      function loadSessionSlim() {
-        var key = curSessionKeyForSp()
-        var reqNs = curNsForSp()
-        if (!key) { state.sessionSlim = null; return }
-        api('session-slim', 'ns=' + encodeURIComponent(reqNs) + '&sessionKey=' + encodeURIComponent(key)).then(function (d) {
-          if (curSessionKeyForSp() !== key || curNsForSp() !== reqNs) return
-          state.sessionSlim = { key: key, ns: reqNs, choice: (d && d.choice) || null, available: !d || d.available !== false }
-          syncSessionSlimDom()
-        }).catch(function () { /* ignore */ })
+      // ── 🧩 单会话工具精简（需求 A 正式版）：跟「📝 群守则」同款保护（就绪锁 / 序号 / 写链 / 草稿）──
+      var tlLoadSeq = 0
+      var tlWriteSeq = 0
+      function tlDraftOf(key, ns) {
+        var d = state.tlDraft
+        return (d && d.key === key && d.ns === ns) ? d : null
+      }
+      function setTlHint(text, isErr) {
+        var h = panel ? panel.querySelector('#dk-tl-hint') : null
+        if (h) { h.style.color = isErr ? '#c23131' : '#2f9e44'; h.textContent = text }
+      }
+      function tlSnap(key, ns) {
+        var modeSel = panel ? panel.querySelector('input[name="dk-tl-mode"]:checked') : null
+        var toneSel = panel ? panel.querySelector('input[name="dk-tl-tone"]:checked') : null
+        var scopeSel = panel ? panel.querySelector('input[name="dk-tl-scope"]:checked') : null
+        var baseEl = panel ? panel.querySelector('#dk-tl-base') : null
+        return {
+          key: key, ns: ns,
+          mode: modeSel ? modeSel.value : 'follow',
+          tone: toneSel ? toneSel.value : 'minimal',
+          toneScope: (scopeSel && scopeSel.value === 'full') ? 'full' : 'guidance',
+          injectBaseTone: baseEl ? !!baseEl.checked : true,
+        }
+      }
+      function rememberTlDraft() {
+        var key = curSessionKeyForSp(); var ns = curNsForSp()
+        if (!key) return
+        state.tlDraft = tlSnap(key, ns)
+      }
+      function applyTlModeEnabled() {
+        if (!panel) return
+        var sel = panel.querySelector('input[name="dk-tl-mode"]:checked')
+        var follow = !sel || sel.value === 'follow' || sel.value === 'off'
+        Array.prototype.forEach.call(panel.querySelectorAll('input[name="dk-tl-tone"]'), function (r) { r.disabled = follow })
+        Array.prototype.forEach.call(panel.querySelectorAll('input[name="dk-tl-scope"]'), function (r) { r.disabled = follow })
+        var b = panel.querySelector('#dk-tl-base'); if (b) b.disabled = follow
       }
       function syncSessionSlimDom() {
         if (!panel || !open || state.tab !== 'session' || (state.stTab || 'lm') !== 'tl') return
-        var key = curSessionKeyForSp()
-        var st = (state.sessionSlim && state.sessionSlim.key === key) ? state.sessionSlim : null
+        var key = curSessionKeyForSp(); var nsNow = curNsForSp()
+        var st = (state.sessionSlim && state.sessionSlim.key === key && state.sessionSlim.ns === nsNow) ? state.sessionSlim : null
         var ch = (st && st.choice) || null
-        var follow = !ch
-        Array.prototype.forEach.call(panel.querySelectorAll('input[name="dk-tl-mode"]'), function (r) { r.checked = (r.value === (follow ? 'follow' : 'custom')) })
-        Array.prototype.forEach.call(panel.querySelectorAll('input[name="dk-tl-tone"]'), function (r) { r.checked = (r.value === (ch ? ch.tone : 'minimal')); r.disabled = follow })
-        Array.prototype.forEach.call(panel.querySelectorAll('input[name="dk-tl-scope"]'), function (r) { r.checked = (r.value === (ch ? ch.toneScope : 'guidance')); r.disabled = follow })
+        var draft = tlDraftOf(key, nsNow)
+        var mode = draft ? draft.mode : (!ch ? 'follow' : (ch.enabled === false ? 'off' : 'custom'))
+        var tone = draft ? draft.tone : (ch && ch.tone ? ch.tone : 'minimal')
+        var scope = draft ? draft.toneScope : (ch && ch.toneScope === 'full' ? 'full' : 'guidance')
+        var base = draft ? draft.injectBaseTone : (ch ? ch.injectBaseTone !== false : true)
+        Array.prototype.forEach.call(panel.querySelectorAll('input[name="dk-tl-mode"]'), function (r) { r.checked = (r.value === mode) })
+        Array.prototype.forEach.call(panel.querySelectorAll('input[name="dk-tl-tone"]'), function (r) { r.checked = (r.value === tone) })
+        Array.prototype.forEach.call(panel.querySelectorAll('input[name="dk-tl-scope"]'), function (r) { r.checked = (r.value === scope) })
+        var b = panel.querySelector('#dk-tl-base'); if (b) b.checked = !!base
+        var sb = panel.querySelector('#dk-tl-save')
+        if (sb) sb.disabled = !(st && st.loaded) || st.available === false
+        applyTlModeEnabled()
+      }
+      function loadSessionSlim() {
+        var key = curSessionKeyForSp(); var reqNs = curNsForSp()
+        var lSeq = ++tlLoadSeq; var wSnap = tlWriteSeq
+        if (!key) { state.sessionSlim = null; return }
+        var q = 'ns=' + encodeURIComponent(reqNs) + '&sessionKey=' + encodeURIComponent(key)
+        var chainKey = reqNs + '|' + key
+        var pending = spWriteChains[chainKey] || Promise.resolve()
+        pending.catch(function () {}).then(function () {
+          if (lSeq !== tlLoadSeq || wSnap !== tlWriteSeq || curSessionKeyForSp() !== key || curNsForSp() !== reqNs) return
+          return api('session-slim', q).then(function (d) {
+            if (lSeq !== tlLoadSeq || wSnap !== tlWriteSeq || curSessionKeyForSp() !== key || curNsForSp() !== reqNs) return
+            if (!d || d.error) {
+              state.sessionSlim = null
+              setTlHint('✗ 读取失败: ' + ((d && d.error) || '未知错误'), true)
+              var sbErr = panel ? panel.querySelector('#dk-tl-save') : null
+              if (sbErr) sbErr.disabled = true
+              return
+            }
+            state.sessionSlim = { key: key, ns: reqNs, loaded: true, choice: d.choice || null, available: d.available !== false }
+            syncSessionSlimDom()
+          })
+        }).catch(function () { /* ignore */ })
       }
       function saveSessionSlim() {
         var key = curSessionKeyForSp(); var reqNs = curNsForSp()
-        var hint = panel ? panel.querySelector('#dk-tl-hint') : null
-        if (!key) { if (hint) { hint.style.color = '#c23131'; hint.textContent = '✗ 当前会话不是 QQ 会话' } return }
-        var modeSel = panel.querySelector('input[name="dk-tl-mode"]:checked')
-        if (modeSel && modeSel.value === 'follow') { clearSessionSlim(); return }
-        var toneSel = panel.querySelector('input[name="dk-tl-tone"]:checked')
-        var scopeSel = panel.querySelector('input[name="dk-tl-scope"]:checked')
-        var choice = { enabled: true, tone: toneSel ? toneSel.value : 'minimal', toneScope: (scopeSel && scopeSel.value === 'full') ? 'full' : 'guidance', injectBaseTone: true }
-        if (hint) { hint.style.color = '#888'; hint.textContent = '保存中…' }
-        apiPost('session-slim', { ns: reqNs, sessionKey: key, choice: choice }).then(function (d) {
-          if (curSessionKeyForSp() !== key || curNsForSp() !== reqNs) return
-          var h = panel ? panel.querySelector('#dk-tl-hint') : null
-          if (!d || !d.ok) { if (h) { h.style.color = '#c23131'; h.textContent = '✗ 保存失败' } return }
-          state.sessionSlim = { key: key, ns: reqNs, choice: d.choice || choice, available: true }
-          syncSessionSlimDom()
-          if (h) { h.style.color = '#2f9e44'; h.textContent = '✓ 已保存（新会话生效）' }
-        }).catch(function () { if (hint) { hint.style.color = '#c23131'; hint.textContent = '✗ 网络错误' } })
+        if (!key) { setTlHint('✗ 当前会话不是 QQ 会话', true); return }
+        var st = state.sessionSlim
+        if (!(st && st.key === key && st.ns === reqNs && st.loaded)) { setTlHint('✗ 还没读到本会话配置，稍等或重进页签', true); return }
+        if (st.available === false) { setTlHint('✗ 该实例没有 appId / ns，无法保存', true); return }
+        var snap = tlSnap(key, reqNs)
+        if (snap.mode === 'follow') { clearSessionSlim(); return }
+        var choice = { enabled: snap.mode === 'custom', tone: snap.tone, toneScope: snap.toneScope, injectBaseTone: snap.injectBaseTone }
+        var wSeq = ++tlWriteSeq; tlLoadSeq += 1
+        setTlHint('保存中…', false)
+        enqueueSpWrite(reqNs + '|' + key, function () {
+          return apiPost('session-slim', { ns: reqNs, sessionKey: key, choice: choice }).then(function (d) {
+            if (wSeq !== tlWriteSeq || curSessionKeyForSp() !== key || curNsForSp() !== reqNs) return
+            if (!d || !d.ok) { setTlHint('✗ 保存失败' + (d && d.error ? ': ' + d.error : ''), true); return }
+            state.sessionSlim = { key: key, ns: reqNs, loaded: true, choice: d.choice || choice, available: true }
+            state.tlDraft = null
+            syncSessionSlimDom()
+            setTlHint('✓ 已保存（新会话生效）', false)
+          })
+        }).catch(function () { setTlHint('✗ 网络错误', true) })
       }
       function clearSessionSlim() {
         var key = curSessionKeyForSp(); var reqNs = curNsForSp()
-        var hint = panel ? panel.querySelector('#dk-tl-hint') : null
         if (!key) return
-        if (hint) { hint.style.color = '#888'; hint.textContent = '删除中…' }
-        fetch('api/qqbot-settings/session-slim?ns=' + encodeURIComponent(reqNs) + '&sessionKey=' + encodeURIComponent(key), { method: 'DELETE' })
-          .then(function (r) { return r.json().catch(function () { return null }) })
-          .then(function (d) {
-            if (curSessionKeyForSp() !== key || curNsForSp() !== reqNs) return
-            var h = panel ? panel.querySelector('#dk-tl-hint') : null
-            if (!d || !d.ok) { if (h) { h.style.color = '#c23131'; h.textContent = '✗ 删除失败' } return }
-            state.sessionSlim = { key: key, ns: reqNs, choice: null, available: true }
-            syncSessionSlimDom()
-            if (h) { h.style.color = '#2f9e44'; h.textContent = '✓ 已恢复跟随全局' }
-          }).catch(function () { if (hint) { hint.style.color = '#c23131'; hint.textContent = '✗ 网络错误' } })
+        var st = state.sessionSlim
+        if (!(st && st.key === key && st.ns === reqNs && st.loaded)) { setTlHint('✗ 还没读到本会话配置，稍等或重进页签', true); return }
+        var wSeq = ++tlWriteSeq; tlLoadSeq += 1
+        setTlHint('删除中…', false)
+        enqueueSpWrite(reqNs + '|' + key, function () {
+          return fetch('api/qqbot-settings/session-slim?ns=' + encodeURIComponent(reqNs) + '&sessionKey=' + encodeURIComponent(key), { method: 'DELETE' })
+            .then(function (r) { return r.json().catch(function () { return null }) })
+            .then(function (d) {
+              if (wSeq !== tlWriteSeq || curSessionKeyForSp() !== key || curNsForSp() !== reqNs) return
+              if (!d || !d.ok) { setTlHint('✗ 删除失败', true); return }
+              state.sessionSlim = { key: key, ns: reqNs, loaded: true, choice: null, available: true }
+              state.tlDraft = null
+              syncSessionSlimDom()
+              setTlHint('✓ 已恢复跟随全局', false)
+            })
+        }).catch(function () { setTlHint('✗ 网络错误', true) })
       }
+
       function bindBodyEvents() {
         // ── 📝 单会话群守则（2026-12-14 需求 B）──
         // 照抄本文件既有模式：paintBody() 渲染完 → bindBodyEvents() 统一绑事件。
@@ -7284,15 +7367,13 @@ function ensureV2Css() {
           var tlClear = panel.querySelector('#dk-tl-clear')
           if (tlClear) tlClear.onclick = function () { clearSessionSlim() }
           var tlModes = panel.querySelectorAll('input[name="dk-tl-mode"]')
-          if (!tlModes || !tlModes.length) return
-          var sync = function () {
-            var sel = panel.querySelector('input[name="dk-tl-mode"]:checked')
-            var follow = !sel || sel.value === 'follow'
-            Array.prototype.forEach.call(panel.querySelectorAll('input[name="dk-tl-tone"]'), function (r) { r.disabled = follow })
-            Array.prototype.forEach.call(panel.querySelectorAll('input[name="dk-tl-scope"]'), function (r) { r.disabled = follow })
-          }
-          Array.prototype.forEach.call(tlModes, function (r) { r.onchange = sync })
-          sync()
+          if (tlModes && tlModes.length) Array.prototype.forEach.call(tlModes, function (r) { r.onchange = function () { rememberTlDraft(); applyTlModeEnabled() } })
+          ;['dk-tl-tone', 'dk-tl-scope'].forEach(function (nm) {
+            Array.prototype.forEach.call(panel.querySelectorAll('input[name="' + nm + '"]'), function (r) { r.onchange = rememberTlDraft })
+          })
+          var tlBase = panel.querySelector('#dk-tl-base')
+          if (tlBase) tlBase.onchange = rememberTlDraft
+          applyTlModeEnabled()
         })()
         // 模式单选：切到「跟随全局」时禁用输入框并清字数提示（真正的删除由 save/clear 触发）
         ;(function wireSpMode () {

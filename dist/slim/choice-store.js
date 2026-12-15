@@ -11,9 +11,9 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 const TONES = ['minimal', 'cute', 'tsundere', 'butler', 'lazy', 'queen'];
-/** `{dataRoot}/.qqbot/slim-choices/<appId>.json`；appId 空 ⇒ 空串（fail-closed） */
-export function slimChoiceFile(dataRoot, appId) {
-    const id = String(appId || '').trim();
+/** `{dataRoot}/.qqbot/slim-choices/<safeId>.json` —— 口径同 sessionPromptFileOf：id = appId || ns；都空 ⇒ 空串（fail-closed）。★ 复审修 Major 2：两端必须传同一份 { appId, ns } */
+export function slimChoiceFile(dataRoot, inst) {
+    const id = String(inst?.appId || '').trim() || String(inst?.ns || '').trim();
     if (!id)
         return '';
     const safe = id.replace(/[^A-Za-z0-9_-]/g, '_');
@@ -37,7 +37,7 @@ export function readSlimChoiceFile(file) {
         const parsed = JSON.parse(readFileSync(file, 'utf8'));
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
             return { status: 'error' };
-        const out = {};
+        const out = Object.create(null);
         for (const [k, v] of Object.entries(parsed)) {
             const c = normChoice(v);
             if (k && c)
@@ -70,7 +70,7 @@ export function setSlimChoice(file, sessionKey, choice) {
     const r = readSlimChoiceFile(file);
     if (r.status === 'error')
         return false;
-    const table = r.status === 'ok' ? { ...r.data } : {};
+    const table = Object.assign(Object.create(null), r.status === 'ok' ? r.data : {});
     table[sessionKey] = normChoice(choice) ?? { enabled: true, tone: 'minimal', toneScope: 'guidance', injectBaseTone: true };
     const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
     try {
@@ -97,7 +97,7 @@ export function clearSlimChoice(file, sessionKey) {
         return true; // 本来就没有 → 幂等成功
     if (!Object.prototype.hasOwnProperty.call(r.data, sessionKey))
         return true;
-    const table = { ...r.data };
+    const table = Object.assign(Object.create(null), r.data);
     delete table[sessionKey];
     const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
     try {

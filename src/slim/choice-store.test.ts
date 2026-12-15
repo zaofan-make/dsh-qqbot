@@ -7,14 +7,14 @@ import { getSlimBinding, markSlimSession, readSlimSessions, slimSessionFile } fr
 
 function withTemp() {
   const dir = mkdtempSync(join(tmpdir(), 'qqbot-slim-choice-'))
-  return { dir, file: slimChoiceFile(dir, 'app-123'), cleanup: () => { try { rmSync(dir, { recursive: true, force: true }) } catch { /* ignore */ } } }
+  return { dir, file: slimChoiceFile(dir, { appId: 'app-123' }), cleanup: () => { try { rmSync(dir, { recursive: true, force: true }) } catch { /* ignore */ } } }
 }
 
 describe('choice-store（单会话工具精简选择）', () => {
   it('文件路径按 appId 分：空 appId ⇒ 空串（fail-closed）', () => {
-    expect(slimChoiceFile('/root', 'app-123').replace(/\\/g, '/')).toContain('.qqbot/slim-choices/app-123.json')
-    expect(slimChoiceFile('/root', '')).toBe('')
-    expect(slimChoiceFile('/root', 'a/b').split(String.fromCharCode(92)).join('/')).toContain('slim-choices/a_b.json')
+    expect(slimChoiceFile('/root', { appId: 'app-123' }).split(String.fromCharCode(92)).join('/')).toContain('.qqbot/slim-choices/app-123.json')
+    expect(slimChoiceFile('/root', {})).toBe('')
+    expect(slimChoiceFile('/root', { appId: 'a/b' }).split(String.fromCharCode(92)).join('/')).toContain('slim-choices/a_b.json')
   })
 
   it('没记录 ⇒ undefined；写一笔 ⇒ 读得到；再写另一会话会合并（不覆盖）', () => {

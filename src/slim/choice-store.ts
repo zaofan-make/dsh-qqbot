@@ -22,9 +22,9 @@ export type SlimChoiceTable = Record<string, SessionSlimChoice>;
 
 const TONES: readonly string[] = ['minimal', 'cute', 'tsundere', 'butler', 'lazy', 'queen'];
 
-/** `{dataRoot}/.qqbot/slim-choices/<appId>.json`；appId 空 ⇒ 空串（fail-closed） */
-export function slimChoiceFile(dataRoot: string, appId: string): string {
-  const id = String(appId || '').trim();
+/** `{dataRoot}/.qqbot/slim-choices/<safeId>.json` —— 口径同 sessionPromptFileOf：id = appId || ns；都空 ⇒ 空串（fail-closed）。★ 复审修 Major 2：两端必须传同一份 { appId, ns } */
+export function slimChoiceFile(dataRoot: string, inst?: { appId?: string; ns?: string }): string {
+  const id = String(inst?.appId || '').trim() || String(inst?.ns || '').trim();
   if (!id) return '';
   const safe = id.replace(/[^A-Za-z0-9_-]/g, '_');
   return join(dataRoot, '.qqbot', 'slim-choices', `${safe}.json`);
@@ -52,7 +52,7 @@ export function readSlimChoiceFile(file: string): SlimChoiceRead {
   try {
     const parsed = JSON.parse(readFileSync(file, 'utf8')) as unknown;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { status: 'error' };
-    const out: SlimChoiceTable = {};
+    const out: SlimChoiceTable = Object.create(null) as SlimChoiceTable;
     for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
       const c = normChoice(v);
       if (k && c) out[k] = c;
@@ -81,7 +81,7 @@ export function setSlimChoice(file: string, sessionKey: string, choice: SessionS
   if (!file || !sessionKey) return false;
   const r = readSlimChoiceFile(file);
   if (r.status === 'error') return false;
-  const table: SlimChoiceTable = r.status === 'ok' ? { ...r.data } : {};
+  const table: SlimChoiceTable = Object.assign(Object.create(null), r.status === 'ok' ? r.data : {});
   table[sessionKey] = normChoice(choice) ?? { enabled: true, tone: 'minimal', toneScope: 'guidance', injectBaseTone: true };
   const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
   try {
@@ -101,7 +101,7 @@ export function clearSlimChoice(file: string, sessionKey: string): boolean {
   if (r.status === 'error') return false;
   if (r.status === 'missing') return true; // 本来就没有 → 幂等成功
   if (!Object.prototype.hasOwnProperty.call(r.data, sessionKey)) return true;
-  const table: SlimChoiceTable = { ...r.data };
+  const table: SlimChoiceTable = Object.assign(Object.create(null), r.data);
   delete table[sessionKey];
   const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
   try {

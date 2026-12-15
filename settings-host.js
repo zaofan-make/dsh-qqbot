@@ -933,7 +933,7 @@ export function apply(ctx) {
     const sessionKey = String(u.searchParams.get('sessionKey') || '').trim();
     const t = resolveSessionPromptTarget(ns);
     if (!t) return writeJson(res, 404, { error: 'no instance matches ns' });
-    const file = slimChoiceFile(t.dataRoot, t.inst.appId || t.inst.ns || '');
+    const file = slimChoiceFile(t.dataRoot, { appId: t.inst.appId, ns: t.inst.ns });
     if (!file) return writeJson(res, 200, { choice: null, available: false, instance: { appId: t.inst.appId, ns: t.inst.ns } });
     writeJson(res, 200, {
       choice: sessionKey ? (getSlimChoice(file, sessionKey) || null) : null,
@@ -950,13 +950,16 @@ export function apply(ctx) {
     if (!sessionKey) return writeJson(res, 400, { error: 'sessionKey required' });
     const t = resolveSessionPromptTarget(ns);
     if (!t) return writeJson(res, 404, { error: 'no instance matches ns' });
-    const file = slimChoiceFile(t.dataRoot, t.inst.appId || t.inst.ns || '');
+    const file = slimChoiceFile(t.dataRoot, { appId: t.inst.appId, ns: t.inst.ns });
     if (!file) return writeJson(res, 400, { error: 'no appId for instance' });
     const ch = (body.choice && typeof body.choice === 'object') ? body.choice : null;
     if (!ch) return writeJson(res, 400, { error: 'choice required' });
+    const TONES = ['minimal', 'cute', 'tsundere', 'butler', 'lazy', 'queen'];
+    if (!TONES.includes(ch.tone)) return writeJson(res, 400, { error: 'invalid tone' });
+    if (ch.toneScope !== undefined && ch.toneScope !== 'guidance' && ch.toneScope !== 'full') return writeJson(res, 400, { error: 'invalid toneScope' });
     const ok = setSlimChoice(file, sessionKey, {
       enabled: ch.enabled !== false,
-      tone: String(ch.tone || 'minimal'),
+      tone: ch.tone,
       toneScope: ch.toneScope === 'full' ? 'full' : 'guidance',
       injectBaseTone: ch.injectBaseTone !== false,
     });
@@ -971,7 +974,7 @@ export function apply(ctx) {
     if (!sessionKey) return writeJson(res, 400, { error: 'sessionKey required' });
     const t = resolveSessionPromptTarget(ns);
     if (!t) return writeJson(res, 404, { error: 'no instance matches ns' });
-    const file = slimChoiceFile(t.dataRoot, t.inst.appId || t.inst.ns || '');
+    const file = slimChoiceFile(t.dataRoot, { appId: t.inst.appId, ns: t.inst.ns });
     if (!file) return writeJson(res, 400, { error: 'no appId for instance' });
     const ok = clearSlimChoice(file, sessionKey);
     if (!ok) return writeJson(res, 500, { ok: false, error: 'persist failed' });

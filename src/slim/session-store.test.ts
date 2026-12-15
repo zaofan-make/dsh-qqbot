@@ -68,3 +68,13 @@ describe('slim 复审修：读失败不覆盖原文件（三态读）', () => {
     } finally { t.cleanup() }
   })
 })
+
+describe('复审修复回归：按实例分文件 / legacy 回退 / 三态读', () => {
+  it('slimSessionFile 按 inst 分文件；无 inst 回老单文件', () => {
+    const a = slimSessionFile('/root', { appId: 'app-1' }).split(String.fromCharCode(92)).join('/')
+    const b = slimSessionFile('/root', { ns: 'im-qqbot-x' }).split(String.fromCharCode(92)).join('/')
+    expect(a).toContain('.qqbot/tool-slim-sessions/app-1.json')
+    expect(b).toContain('.qqbot/tool-slim-sessions/im-qqbot-x.json')
+    expect(slimSessionFile('/root').split(String.fromCharCode(92)).join('/')).toContain('.qqbot/tool-slim-sessions.json')
+  })
+})

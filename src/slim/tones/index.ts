@@ -41,7 +41,11 @@ export function resolveToolCopy(tone: SlimTone, toneScope: SlimToneScope, name: 
   if (!own && !base) return undefined
   const description = own?.description ?? base!.description
   const guidance = own?.guidance ?? base?.guidance
-  const params = toneScope === 'full' ? (own?.params ?? base?.params) : (base?.params ?? own?.params)
+  // ★ 复审修：full 模式按**字段**合并（{...minimal.params, ...own.params}）——
+  //   原来整对象覆盖：某性格包少写一个参数键 ⇒ 那个参数就漏回宿主英文，而不是回落 minimal。
+  const params = toneScope === 'full'
+    ? ((own?.params || base?.params) ? { ...(base?.params ?? {}), ...(own?.params ?? {}) } : undefined)
+    : (base?.params ?? own?.params)
   return {
     description,
     ...(params ? { params } : {}),

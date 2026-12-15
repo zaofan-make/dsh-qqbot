@@ -69,13 +69,20 @@ export const TONE_LAZY = {
                 "timeoutMs": "最多等几毫秒（别卡死）。",
                 "workdir": "跑的目录（懒得填就工作区）。",
                 "sandbox_permissions": "沙箱提权选项。",
-                "justification": "提权理由一句话带过。"
+                "justification": "提权理由一句话带过。",
+                "run_in_background": "懒得等就填 true，丢后台自己跑。"
             }
         },
         "pwsh": {
             "description": "丢条 PowerShell 命令跑着，完事把输出捎回来。",
             "params": {
-                "command": "PowerShell 命令。"
+                "description": "简短写句干嘛用（界面要看）。",
+                "command": "PowerShell 命令。",
+                "timeoutMs": "最多等几毫秒（别卡死）。",
+                "workdir": "跑的目录（懒得填就工作区）。",
+                "sandbox_permissions": "沙箱提权选项。",
+                "justification": "提权理由一句话带过。",
+                "run_in_background": "懒得等就填 true，丢后台自己跑。"
             }
         },
         "job_output": {

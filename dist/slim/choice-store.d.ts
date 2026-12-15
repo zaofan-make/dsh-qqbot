@@ -6,8 +6,11 @@ export interface SessionSlimChoice {
     injectBaseTone: boolean;
 }
 export type SlimChoiceTable = Record<string, SessionSlimChoice>;
-/** `{dataRoot}/.qqbot/slim-choices/<appId>.json`；appId 空 ⇒ 空串（fail-closed） */
-export declare function slimChoiceFile(dataRoot: string, appId: string): string;
+/** `{dataRoot}/.qqbot/slim-choices/<safeId>.json` —— 口径同 sessionPromptFileOf：id = appId || ns；都空 ⇒ 空串（fail-closed）。★ 复审修 Major 2：两端必须传同一份 { appId, ns } */
+export declare function slimChoiceFile(dataRoot: string, inst?: {
+    appId?: string;
+    ns?: string;
+}): string;
 export type SlimChoiceRead = {
     status: 'ok';
     data: SlimChoiceTable;

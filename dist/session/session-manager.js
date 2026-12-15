@@ -15,7 +15,8 @@
 import { randomUUID } from 'node:crypto';
 import { applyToolSlim } from '../slim/apply-tools.js';
 import { getSlimChoice, slimChoiceFile } from '../slim/choice-store.js';
-import { getSlimBinding, markSlimSession, slimSessionFile } from '../slim/session-store.js';
+import { isSlimTone } from '../slim/tones/index.js';
+import { markSlimSession, readSlimBinding, slimSessionFile, slimLegacySessionFile } from '../slim/session-store.js';
 import { deriveSessionIdFromKey } from '../shared/utils.js';
 import { resetTurnState, markTurnDispatched } from './turn-activity.js';
 import { rootOf } from '../shared/root-ctx.js';
@@ -597,13 +598,17 @@ export class SessionManager {
             await setup(agentCtx);
         };
     }
+    /** 实例标识（appId || ns）—— 与 settings-host / sessionPromptFileOf 同口径（复审 Major 2） */
+    slimInstId() {
+        return { appId: String(this.config.appId ?? ''), ns: this.settingsNs };
+    }
     /** 全局 toolSlim 配置（QQ 机器人设置页）；env DSH_QQBOT_TOOL_SLIM=1 兜底开 */
     globalSlimConfig() {
         const g = this.config.toolSlim;
         const envOn = process.env.DSH_QQBOT_TOOL_SLIM === '1';
         return {
             enabled: g?.enabled === true || envOn,
-            tone: g?.tone ?? 'minimal',
+            tone: isSlimTone(g?.tone) ? g.tone : 'minimal',
             toneScope: g?.toneScope === 'full' ? 'full' : 'guidance',
             injectBaseTone: g?.injectBaseTone !== false,
         };
@@ -611,7 +616,7 @@ export class SessionManager {
     /** 单会话选择（dock 单会话设置）。无记录 / 读失败 ⇒ undefined = 跟随全局 */
     slimChoiceOf(sessionKey) {
         try {
-            const file = slimChoiceFile(this.resolveDataRootSmart(), String(this.config.appId ?? ''));
+            const file = slimChoiceFile(this.resolveDataRootSmart(), this.slimInstId());
             if (!file)
                 return undefined;
             const c = getSlimChoice(file, sessionKey);
@@ -631,9 +636,15 @@ export class SessionManager {
     /** resume 的建档快照（没有 ⇒ undefined ⇒ 老会话不动；有 ⇒ 按当年快照续挂，不改缓存） */
     slimBindingOf(sessionId) {
         try {
-            const b = getSlimBinding(slimSessionFile(this.resolveDataRootSmart()), sessionId);
-            if (!b)
+            const root = this.resolveDataRootSmart();
+            const r = readSlimBinding(slimSessionFile(root, this.slimInstId()), sessionId, slimLegacySessionFile(root));
+            if (r.status === 'error') {
+                this.logger.warn?.(`im-qqbot: [slim] 读建档快照失败（按未绑定恢复，会话照常）：${sessionId}`);
                 return undefined;
+            }
+            if (r.status !== 'found')
+                return undefined;
+            const b = r.binding;
             return { enabled: true, tone: b.tone, toneScope: b.toneScope, injectBaseTone: b.injectBaseTone };
         }
         catch {
@@ -643,17 +654,31 @@ export class SessionManager {
     /** 新建会话且要挂精简 ⇒ 落盘记一笔（空闲回收 / 重启后 resume 据此续挂） */
     lockSlimSession(sessionId, plan) {
         if (!sessionId)
-            return;
+            return false;
         try {
-            if (!markSlimSession(slimSessionFile(this.resolveDataRootSmart()), sessionId, {
+            if (!markSlimSession(slimSessionFile(this.resolveDataRootSmart(), this.slimInstId()), sessionId, {
                 tone: plan.tone, toneScope: plan.toneScope, injectBaseTone: plan.injectBaseTone !== false,
             })) {
                 this.logger.warn?.(`im-qqbot: [slim] 会话精简快照落盘失败(影响重启后 resume): ${sessionId}`);
+                return false;
             }
+            return true;
         }
         catch (e) {
             this.logger.warn?.(`im-qqbot: [slim] 会话精简快照异常: ${e instanceof Error ? e.message : String(e)}`);
+            return false;
         }
+    }
+    /**
+     * 复审修（CodeRabbit）：快照落盘失败 ⇒ 立刻把这会话的 slim 撤掉（slimPlans 删 + 拆 already-挂的 L1/L2/L3）。
+     * 在发出第一条 LLM 请求之前就退回原版工具表 ⇒ 既零缓存打穿，又保证「磁盘没锁上 = 不算启用」。
+     */
+    rollbackSlim(agent) {
+        const ctx = agent?.ctx ?? agent;
+        if (!ctx || typeof ctx !== 'object')
+            return;
+        this.slimPlans.delete(ctx);
+        this.refreshToolSlim(ctx);
     }
     /** 刷新工具精简（先拆旧的 → 再按本 session 的 plan 重挂；无 plan ⇒ 只拆不挂） */
     refreshToolSlim(agentCtx) {
@@ -863,8 +888,8 @@ export class SessionManager {
         record.agentPreset = composed.agentPreset;
         record.lastActivity = Date.now();
         // ★ 复审修（反重力 Minor）：建档挪到身份校验通过、记录提交之后（被 superseded 的 fork 不留孤儿记录）
-        if (slimPlan)
-            this.lockSlimSession(childId, slimPlan);
+        if (slimPlan && composed.setup && !this.lockSlimSession(childId, slimPlan))
+            this.rollbackSlim(created.agent);
         // ★★ 2026-12-06（fork 移植 · "`/new` 之后整群静默"）：**换代必须清「回合内」状态**。
         //   旧档的 `turn/end` 到达时按旧 sessionId 查不到记录、整条被丢弃 ⇒ `turnActive` 永远为真
         //   ⇒ 新会话一出生就是"忙"的 ⇒ 之后每条消息都走 `inject` 塞队列、**不产生新回合**，
@@ -1349,8 +1374,8 @@ export class SessionManager {
                     handle = created;
                     this.logger.info(`created new session: key=${key} preset=${agentPreset ?? 'none'}`);
                     // 需求 A · POC：新建会话建档（开关开着才有意义）
-                    if (slimPlan)
-                        this.lockSlimSession(sessionId, slimPlan);
+                    if (slimPlan && composed.setup && !this.lockSlimSession(sessionId, slimPlan))
+                        this.rollbackSlim(created.agent);
                     // 记录配置指纹(create 用当前 cwd/preset; 下次配置变更据此弃旧开新)
                     try {
                         this.modelResolver.setSessionCfg(key, { cwd: wantCwd });
@@ -1391,8 +1416,8 @@ export class SessionManager {
                     handle = created2;
                     this.logger.info(`created new session(轮换后): key=${key} sessionId=${rotated} preset=${agentPreset ?? 'none'}`);
                     // 需求 A · POC：新建会话建档（轮换后的 id）
-                    if (slimPlan)
-                        this.lockSlimSession(rotated, slimPlan);
+                    if (slimPlan && composed.setup && !this.lockSlimSession(rotated, slimPlan))
+                        this.rollbackSlim(created2.agent);
                     try {
                         this.modelResolver.setSessionCfg(key, { cwd: wantCwd });
                     }
@@ -3607,8 +3632,23 @@ export class SessionManager {
             const agent = this.agents.get(sessionId);
             if (agent)
                 return { agent };
+            // ★ 复审修（CodeRabbit Outside-diff）：宿主恢复路径也必须按建档快照续挂 slim
+            //   （否则重启后经 session_wake / group-hub 先拉起来的会话会丢精简 ⇒ 反向打穿缓存）。
+            //   只对**有快照**的会话传 setup；老会话保持原样（不传 setup）。
+            let setup;
+            try {
+                const binding = this.slimBindingOf(sessionId);
+                if (binding) {
+                    const key = this.sessionKeyOfSession(sessionId);
+                    const composed = await this.composePreset(key ? this.effectivePreset(key) : undefined);
+                    if (composed.setup)
+                        setup = this.gateSetup(composed.setup, binding);
+                }
+            }
+            catch { /* slim 绑定失败不连累恢复 */ }
             const handle = await this.agents.resume({
                 resumeSessionId: sessionId,
+                ...(setup ? { setup } : {}),
             }).catch(() => undefined);
             if (!handle)
                 return undefined;

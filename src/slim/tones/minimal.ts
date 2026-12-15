@@ -71,13 +71,20 @@ export const TONE_MINIMAL: TonePack = {
         "timeoutMs": "超时毫秒。",
         "workdir": "工作目录（默工作区）。",
         "sandbox_permissions": "沙箱提权档。",
-        "justification": "提权理由（一句话）。"
+        "justification": "提权理由（一句话）。",
+        "run_in_background": "是否后台跑（true=立返 job id）。"
       }
     },
     "pwsh": {
       "description": "执行 PowerShell，返输出与退出码。",
       "params": {
-        "command": "PowerShell 命令。"
+        "description": "5~10字用途短语（UI 展示）。",
+        "command": "PowerShell 命令。",
+        "timeoutMs": "超时毫秒。",
+        "workdir": "工作目录（默工作区）。",
+        "sandbox_permissions": "沙箱提权档。",
+        "justification": "提权理由（一句话）。",
+        "run_in_background": "是否后台跑（true=立返 job id）。"
       }
     },
     "job_output": {

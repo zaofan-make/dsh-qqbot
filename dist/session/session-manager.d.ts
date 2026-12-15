@@ -143,6 +143,8 @@ export declare class SessionManager {
      *   · resume：slimBindingOf(sessionId)（建档快照；没有 ⇒ undefined ⇒ 不动老会话）
      */
     private gateSetup;
+    /** 实例标识（appId || ns）—— 与 settings-host / sessionPromptFileOf 同口径（复审 Major 2） */
+    private slimInstId;
     /** 全局 toolSlim 配置（QQ 机器人设置页）；env DSH_QQBOT_TOOL_SLIM=1 兜底开 */
     private globalSlimConfig;
     /** 单会话选择（dock 单会话设置）。无记录 / 读失败 ⇒ undefined = 跟随全局 */
@@ -153,6 +155,11 @@ export declare class SessionManager {
     private slimBindingOf;
     /** 新建会话且要挂精简 ⇒ 落盘记一笔（空闲回收 / 重启后 resume 据此续挂） */
     private lockSlimSession;
+    /**
+     * 复审修（CodeRabbit）：快照落盘失败 ⇒ 立刻把这会话的 slim 撤掉（slimPlans 删 + 拆 already-挂的 L1/L2/L3）。
+     * 在发出第一条 LLM 请求之前就退回原版工具表 ⇒ 既零缓存打穿，又保证「磁盘没锁上 = 不算启用」。
+     */
+    private rollbackSlim;
     /** 刷新工具精简（先拆旧的 → 再按本 session 的 plan 重挂；无 plan ⇒ 只拆不挂） */
     private refreshToolSlim;
     /** 列出宿主可用 agent presets(供 /presets 命令; 失败返回空) */
