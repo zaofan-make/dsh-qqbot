@@ -387,6 +387,22 @@ export const EditableConfigSchema = Schema.object({
     webTurnSilent: Schema.boolean().default(false).description('web 回合静默(出站模式的附加开关): 勾上后, 在 DSH 界面里发起的回合其正文块不发到 QQ(留在 DSH); 该回合中途 QQ 有人插话则从此全部放行; 图片/文件/工具调用不受影响'),
     archiveOnNewSession: Schema.boolean().default(true).description('开新档自动归档旧会话(默认开): /new、/bot-new、换模型 fork 出新档时, 把被取代的旧会话写进宿主「已归档」集合, 侧边栏不再堆僵尸档; 旧档仍可被 QQ 消息拉回'),
     sessionIdleTimeoutMin: Schema.number().min(0).max(1440).description('会话空闲多少**分钟**后回收(0=永不回收, 默认30); 面板可改, 优先于 sessionIdleTimeout(毫秒)'),
+    toolSlim: Schema.object({
+        enabled: Schema.boolean().default(false).description('精简 DSH 内置工具提示词与指导段（仅对新开 QQ 会话生效，不打穿老会话缓存）'),
+        tone: Schema.union([
+            Schema.const('minimal').description('极简电报（零情绪 / 最省 token / 技术群推荐）'),
+            Schema.const('cute').description('元气软萌（轻快亲昵 / 软萌底妆）'),
+            Schema.const('tsundere').description('真·傲娇（嘴硬心软 / 暗自把关）'),
+            Schema.const('butler').description('优雅执事（温文体贴 / 管家托底）'),
+            Schema.const('lazy').description('慵懒摆烂（慢悠悠怕麻烦 / 摸鱼猫系）'),
+            Schema.const('queen').description('高冷御姐（干脆果决 / 女王掌控）'),
+        ]).default('minimal').description('基础工具提示词的语气风格'),
+        toneScope: Schema.union([
+            Schema.const('guidance').description('仅工具指导与底色分性格，参数说明保持极简中性（推荐）'),
+            Schema.const('full').description('工具说明、参数说明与指导段全套分性格（强防人设漂移）'),
+        ]).default('guidance').description('性格语气的作用范围'),
+        injectBaseTone: Schema.boolean().default(true).description('注入一段简短的性格底色提示（非极简档生效，不写死口癖）'),
+    }).default({ enabled: false, tone: 'minimal', toneScope: 'guidance', injectBaseTone: true }).description('工具提示词精简 + 分性格基础提示词（需求 A · 仅新开 QQ 会话生效）'),
     botplayEvents: Schema.array(botplayEventSchema).default(DEMO_BOTPLAY_EVENTS).description('botplay 互动事件(dock🎮装配器编辑, 保存即热更; /botplay 触发发卡)'),
 });
 const ConfigSchemaRaw = Schema.object({

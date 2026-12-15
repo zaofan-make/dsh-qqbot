@@ -32,7 +32,7 @@ export declare class SessionManager {
      *   内存集合分不清「已按精简跑过的会话」vs「从未精简的老会话」，
      *   会把新会话 resume 后丢回原版 read ⇒ 反向再打穿一次 KV 前缀缓存（反重力 Major 1）。
      */
-    private readonly slimAgents;
+    private readonly slimPlans;
     /** 注入 QQ 通道发送能力(供通道工具)；bootstrap 调用 */
     /**
      * 取本实例的**真发送器**（bootstrap 里那个 QQBotSender：sendMedia / sendTuwenCard /
@@ -138,19 +138,32 @@ export declare class SessionManager {
      */
     switchPreset(scope: ChatScope, peerId: string, presetId: string): Promise<string>;
     /**
-     * 需求 A · POC：给 setup 包一层「本会话允许挂工具精简」的放行标记。
-     * allow 判据在 getOrCreate：create = 开关开着；resume = 该 sessionId 有持久化建档记录。
-     * 不靠内存判断「新/旧」（空闲回收 / 重启后 ctx 是新对象，内存集合分不清 —— 反重力 Major 1）。
+     * 需求 A 正式版：给 setup 包一层「本会话要挂的工具精简配置」（plan）。
+     *   · create：resolveSlimPlan(key)（单会话选择 > 全局 config.toolSlim）
+     *   · resume：slimBindingOf(sessionId)（建档快照；没有 ⇒ undefined ⇒ 不动老会话）
      */
     private gateSetup;
-    /** 该 sessionId 建档时是否已启用精简（持久化记录；读失败按「没记录」= 不动老会话） */
-    private slimSessionAllowed;
-    /** 新建会话且开关开着 ⇒ 落盘记一笔（空闲回收 / 重启后 resume 据此续挂） */
+    /** 实例标识（appId || ns）—— 与 settings-host / sessionPromptFileOf 同口径（复审 Major 2） */
+    private slimInstId;
+    /** 全局 toolSlim 配置（QQ 机器人设置页）；env DSH_QQBOT_TOOL_SLIM=1 兜底开 */
+    private globalSlimConfig;
+    /** 单会话选择（dock 单会话设置）。无记录 / 读失败 ⇒ undefined = 跟随全局 */
+    private slimChoiceOf;
+    /** 新会话生效配置：单会话选择 > 全局；enabled=false ⇒ undefined（不挂） */
+    private resolveSlimPlan;
+    /**
+     * resume 的建档快照（没有 ⇒ undefined ⇒ 老会话不动；有 ⇒ 按当年快照续挂，不改缓存）。
+     * allowLegacy=false 时**不查老共享单文件**（复审修：跨实例 hubSessionId 不能拿别实例的绑定）。
+     */
+    private slimBindingOf;
+    /** 新建会话且要挂精简 ⇒ 落盘记一笔（空闲回收 / 重启后 resume 据此续挂） */
     private lockSlimSession;
     /**
-     * 需求 A · POC：刷新工具 Schema 精简包装（DSH_QQBOT_TOOL_SLIM=1 才生效）。
-     * 先拆旧的（own 层不受 restrict 过滤 —— 不拆会绕过新预设的限制），再按当前 getAll() 重新包。
+     * 复审修（CodeRabbit）：快照落盘失败 ⇒ 立刻把这会话的 slim 撤掉（slimPlans 删 + 拆 already-挂的 L1/L2/L3）。
+     * 在发出第一条 LLM 请求之前就退回原版工具表 ⇒ 既零缓存打穿，又保证「磁盘没锁上 = 不算启用」。
      */
+    private rollbackSlim;
+    /** 刷新工具精简（先拆旧的 → 再按本 session 的 plan 重挂；无 plan ⇒ 只拆不挂） */
     private refreshToolSlim;
     /** 列出宿主可用 agent presets(供 /presets 命令; 失败返回空) */
     listPresets(): Promise<Array<{

@@ -1,20 +1,15 @@
-/**
- * 需求 A：工具 Schema + guidance 精简 —— 在 agent.ctx 上注册同名包装器，近层遮蔽原工具。
- *
- * 设计稿 §1.1 ~ §1.5、§1.7（四个坑）：
- *   坑 1 不能复活被 restrict() 禁用的工具 ⇒ 只遍历 `getAll()`（已应用 restrict）的结果
- *   坑 2 不在 include() 回调里查 getAll()（重入会抛 inclusionCycle）⇒ 只用 register()
- *   坑 3 绝不调 setHosts()（exec-host 已占用）
- *   坑 4 必须把原 guidance 从包装器上剥离 —— 否则「原 guidance 自动消失」失效
- *
- * POC 阶段：只在 DSH_QQBOT_TOOL_SLIM=1 时启用，且 SLIM_TABLE 里只有 read。
- */
-import { type ContractSpec } from './slim-table.js';
+import type { ContractSpec, SlimTone, SlimToneScope } from './types.js';
 export interface ApplyOptions {
     logger: {
         info(m: string): void;
         warn(m: string): void;
     };
+    /** 性格档位（默认 minimal） */
+    tone?: SlimTone;
+    /** 性格范围：guidance = 仅 description/guidance；full = 参数说明也换（默认 guidance） */
+    toneScope?: SlimToneScope;
+    /** 是否注入 L3 性格底色段（默认 true；minimal 档自然没有） */
+    injectBaseTone?: boolean;
 }
 /** 宿主 ToolDefinition 的本地最小面（不引宿主类型，避免 peer 版本耦合） */
 export interface ToolLike {
@@ -29,15 +24,13 @@ export interface ToolLike {
     guidance?: unknown;
     [k: string]: unknown;
 }
-/**
- * 取 agentCtx 上的 dsh-scope key（`Symbol('dsh.scope')` 的值 —— 即 agent 对象）。
- * 宿主里：`this.scope = createScope(loopCtx, this); this.ctx = this.scope.ctx;`
- * `scopeOf(ctx)` 读的就是这个 symbol。
- * ⚠️ `tools.getAll()` 不带 scope 只读 unscoped 的 root（拿不到 agent 的工具表）——
- *    必须 `tools.getAll(scopeOf(ctx))`（宿主同样写法）。
- */
 export declare function scopeKeyOf(ctx: unknown): unknown;
-/** 契约校验：只比「结构」（参数 key 集合 + required），不比文案。 */
+/**
+ * 契约校验（正式版：paramKeys 必须存在 + required 必须被 required + optional 白名单 + type/enum）。
+ * - paramKeys：这些参数 key 必须都在 properties 里（缺一个 ⇒ 宿主改结构了 ⇒ 不匹配）
+ * - optional：额外允许出现的 key（宿主按配置增减的 sandbox_permissions 等）；不给 = 不做额外限制
+ * - required：这些 key 必须在 required 数组里
+ */
 export declare function contractMatches(tool: ToolLike, expected: ContractSpec): boolean;
 /**
  * 只覆盖 description，不动 type / required / enum / 结构。
@@ -46,7 +39,7 @@ export declare function contractMatches(tool: ToolLike, expected: ContractSpec):
  */
 export declare function slimParameters(params: ToolLike['parameters'], overrides: Record<string, string> | undefined): ToolLike['parameters'];
 /**
- * 在 agent.ctx 上注册包装工具，遮蔽原工具（同名、own 层覆盖 inherited）。
+ * 在 agent.ctx 上挂：L1 包装器（tools）+ L2 section 覆盖（systemPrompt）+ L3 底色段。
  * 返回 disposer（会话结束 / 热切预设时调用）。
  */
 export declare function applyToolSlim(agentCtx: unknown, opts: ApplyOptions): () => void;
