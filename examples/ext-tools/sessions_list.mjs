@@ -8,7 +8,7 @@
  *   · ctx.workspaceRegistry  （@deepseek-ai/dsh-workspace）      —— 有序、持久的工作区项目列表
  *   · ctx.sessionQuery       （@deepseek-ai/dsh-session-query）  —— 列会话（最新在前）、过滤、trace
  * ⚠️ 取服务用 cordis 运行时 `ctx.get(name)`，不需要 inject（见 qqbot 的实测经验）；
- *   并且优先用 `ctx.root`（插件根作用域）—— 会话作用域的 ctx 会随会话切换而失效。
+ *   并且优先用根 ctx（rootOf(ctx)：Symbol.for('cordis.root') → 老版 ctx.root）—— 会话作用域的 ctx 会随会话切换而失效。
  *
  * 失败哲学：任何一个服务缺失都只降级、不报错中断 —— 把"哪些服务可用"如实报出来，
  *          方便在别的 DSH 版本上继续排查。
@@ -52,6 +52,19 @@ function safeGet(root, name) {
   try { return root.get(name); } catch { return undefined; }
 }
 
+/** 取 cordis 根 ctx（跨版本安全）。
+ *  cordis 4.x 起「属性访问」也要 inject：裸读 `ctx.root` 会抛
+ *  `cannot get property "root" without inject`（不是 undefined）。
+ *  新版根 ctx 在 Symbol.for('cordis.root') 上；老版才有 `.root`。
+ *  顺序：符号 → try 老字段 → 都拿不到就退回 ctx 自己。 */
+function rootOf(c) {
+  if (c === null || c === undefined) return c;
+  if (typeof c !== 'object' && typeof c !== 'function') return c;
+  try { const bySym = c[Symbol.for('cordis.root')]; if (bySym) return bySym; } catch { /* ignore */ }
+  try { const legacy = c.root; if (legacy) return legacy; } catch { /* 新版 cordis 未 inject：忽略 */ }
+  return c;
+}
+
 export default {
   name: 'sessions_list',
   description:
@@ -66,7 +79,7 @@ export default {
 
   async run(args = {}, env = {}) {
     const ctx = env?.ctx ?? null;
-    const root = ctx && typeof ctx === 'object' && ctx.root ? ctx.root : ctx;
+    const root = rootOf(ctx);
     if (!root || typeof root.get !== 'function') {
       return { ok: false, msg: '拿不到宿主 ctx（env.ctx 缺失或没有 .get）—— 本工具需要 expose:\'all\' 才能在跨通道环境里拿到宿主句柄' };
     }
