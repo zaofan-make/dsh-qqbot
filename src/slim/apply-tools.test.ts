@@ -119,12 +119,38 @@ describe('slim POC 复审补测', () => {
     }
   })
 
-  it('有 origin 时展开底座仍是 tool（保留 exec-host 的 execute 包装）', () => {
-    const origin = { ...readTool(), execute: 'origin-exec' }
-    const tool = { ...readTool(), execute: 'exec-host-exec', origin }
+  it('有 origin 链时一路解包到最底层（外层 ExecHostToolRegistry 会再包一次）', () => {
+    const base = { ...readTool(), execute: 'base-exec' }
+    const mid = { ...base, execute: 'mid-exec', origin: base }
+    const tool = { ...base, execute: 'outer-exec', origin: mid }
     const { ctx, registered } = fakeCtx([tool])
     applyToolSlim(ctx, { logger: { info: () => {}, warn: () => {} } })
     expect(registered.length).toBe(1)
-    expect((registered[0] as { execute?: unknown }).execute).toBe('exec-host-exec')
+    const w = registered[0] as { execute?: unknown; name?: string }
+    expect(w.execute).toBe('base-exec')
+    expect(w.name).toBe('read')
+  })
+
+  it('prefix 模式下同一工具的多个 host 副本只遮蔽一次（按 base.name 去重）', () => {
+    const base = readTool()
+    const copy1 = { ...base, name: 'local__read', origin: base }
+    const copy2 = { ...base, name: 'remote__read', origin: base }
+    const { ctx, registered } = fakeCtx([copy1, copy2])
+    applyToolSlim(ctx, { logger: { info: () => {}, warn: () => {} } })
+    expect(registered.length).toBe(1)
+    expect((registered[0] as { name: string }).name).toBe('read')
+  })
+
+  it('guidance 保留 section / retirement，只换 text', () => {
+    const t = {
+      ...readTool(),
+      guidance: { order: 'TOOL_READ', section: 'tool:read', retirement: 'bye', text: 'orig guidance' },
+    }
+    const { ctx, registered } = fakeCtx([t])
+    applyToolSlim(ctx, { logger: { info: () => {}, warn: () => {} } })
+    const w = registered[0] as { guidance?: Record<string, unknown> }
+    expect(w.guidance?.section).toBe('tool:read')
+    expect(w.guidance?.retirement).toBe('bye')
+    expect(w.guidance?.text).toBe(SLIM_TABLE.read.guidance)
   })
 })

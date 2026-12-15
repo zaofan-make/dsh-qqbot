@@ -64,36 +64,47 @@ export function applyToolSlim(agentCtx, opts) {
     }
     const disposers = [];
     const applied = [];
+    const seen = new Set();
     for (const tool of visible) {
-        const name = tool?.name;
-        // ★ 复审修（CodeRabbit Minor）：只读 SLIM_TABLE 的**自有属性** ——
-        //   工具名可能是 `constructor` / `toString`（扩展名只校验 /^[a-zA-Z0-9_-]+$/），
-        //   直接 SLIM_TABLE[name] 会命中 Object.prototype ⇒ entry.contract undefined ⇒ 抛错中断整批 + 漏 disposer。
-        const entry = name && Object.hasOwn(SLIM_TABLE, name) ? SLIM_TABLE[name] : undefined;
-        if (!entry)
+        // ⚠️ exec-host（反重力实锤 · Q4）：getAll() 返回的是**外层 ExecHostToolRegistry** 的副本
+        //   （可能带 host 前缀 / 已注入的 host 参数 / origin 链）；而 `agentCtx.tools.register()`
+        //   注册进的是**内层 NativeToolRegistry** —— 外层会对我们注册的定义**再包一次**。
+        //   ⇒ 必须一路解包到最底层原始定义（origin 链末端）当底座，否则：
+        //     ① 双重套娃（execute / render 被 wrap 两次）
+        //     ② ParameterStyle 冲突（已注入 host 参数的定义再 derive 会抛 ToolCompositionError）
+        //     ③ PrefixStyle 坏（拿 `local__read` 注册遮不住 `read`，还会变成 `local__local__read`）
+        let base = tool;
+        const guard = new Set();
+        while (base?.origin && typeof base.origin === 'object' && !guard.has(base)) {
+            guard.add(base);
+            base = base.origin;
+        }
+        const name = base?.name;
+        if (!name)
             continue;
+        // ★ 只读 SLIM_TABLE 的自有属性 —— `constructor` / `toString` 这类名字不能命中 Object.prototype
+        const entry = Object.hasOwn(SLIM_TABLE, name) ? SLIM_TABLE[name] : undefined;
+        if (!entry || seen.has(name))
+            continue;
+        seen.add(name);
         try {
-            // ⚠️ exec-host：getAll() 返回的可能是 exec-host 包装后的副本（带 origin 指向原始定义）。
-            //   · 校验 / 读 parameters 用 base（origin ?? tool）
-            //   · 但**展开底座必须用 tool**（不能拿 origin 当底座）——
-            //     否则会把 exec-host 的 execute 包装（路由到宿主机/沙箱）剥掉，只剩 origin.execute。
-            const base = tool.origin ?? tool;
             if (!contractMatches(base, entry.contract)) {
                 opts.logger.warn(`[slim] ${name} 的参数契约与内置表不一致（宿主已更新），跳过精简`);
                 continue;
             }
             // ⚠️ 坑 4：必须先剥离原 guidance —— 否则原 guidance 会被 ...rest 原样带进包装器，
             //   「遮蔽后原 guidance 自动消失」就废了。
-            const origGuidance = (tool.guidance ?? base.guidance);
-            const { guidance: _dropped, ...toolRest } = tool;
+            const origGuidance = base.guidance;
+            const { guidance: _dropped, ...baseRest } = base;
             const wrapped = {
-                ...toolRest,
-                name, // 用 getAll 里的名字（万一带前缀，也按这个名字遮蔽）
+                ...baseRest,
+                name,
                 description: entry.description,
-                parameters: slimParameters(base.parameters ?? tool.parameters, entry.params),
-                // order 沿用原 guidance 的（不再硬编码 'TOOL_READ' 兜底 —— 以后加别的工具不会串顺序）
+                parameters: slimParameters(base.parameters, entry.params),
+                // ★ 反重力 Q7：guidance 保留 order / section / retirement，只换 text ——
+                //   否则正式版包 `subagent`（section: DELEGATION_SECTION）会脱离原段落。
                 ...(entry.guidance !== undefined && origGuidance?.order !== undefined
-                    ? { guidance: { order: origGuidance.order, text: entry.guidance } }
+                    ? { guidance: { ...origGuidance, text: entry.guidance } }
                     : {}),
             };
             // ⚠️ 坑 3：只用 register()，绝不调 setHosts()

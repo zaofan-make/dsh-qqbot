@@ -218,6 +218,16 @@ export class SessionManager {
   private liveSettingsReader: SettingsReader | undefined;
   /** 需求 A · POC：工具 Schema 精简包装的 disposer（按 agentCtx 存；WeakMap ⇒ 多实例隔离 + 不泄漏） */
   private readonly slimDisposers = new WeakMap<object, () => void>();
+  /**
+   * 需求 A · POC：setup 属于「**新建会话**」的 agentCtx。
+   *
+   * 工具 Schema 一变，dsh-session-store 会把 	oolHistory 基线整个重置（同名工具 schema 文本
+   * 变化 ⇒ 
+edeclared = true），随后请求顶层的 	ools 字段换新 ⇒ **老会话整条 KV 前缀缓存
+   * 一次性 miss 重算**（反重力按 0.3 源码实锤）。
+   * ⇒ 只对新会话挂精简；老会话 resume 不碰（兑现设计稿 §1.7「已开会话不生效」）。
+   */
+  private readonly freshAgents = new WeakSet<object>();
 
   /** 注入 QQ 通道发送能力(供通道工具)；bootstrap 调用 */
   /**
@@ -608,6 +618,20 @@ export class SessionManager {
   }
 
   /**
+   * 需求 A · POC：把 setup 包一层「标记为新建会话」。
+   * 只给 create 路径用（resume 路径保持原样）—— 老会话的 KV 前缀缓存不能被工具 Schema 变更打穿。
+   */
+  private freshSetup(
+    setup?: (agentCtx: Context) => Promise<void> | void,
+  ): ((agentCtx: Context) => Promise<void>) | undefined {
+    if (!setup) return undefined;
+    return async (agentCtx: Context) => {
+      try { this.freshAgents.add(agentCtx as object); } catch { /* ignore */ }
+      await setup(agentCtx);
+    };
+  }
+
+  /**
    * 需求 A · POC：刷新工具 Schema 精简包装（DSH_QQBOT_TOOL_SLIM=1 才生效）。
    * 先拆旧的（own 层不受 restrict 过滤 —— 不拆会绕过新预设的限制），再按当前 getAll() 重新包。
    */
@@ -619,6 +643,8 @@ export class SessionManager {
       try { prev(); } catch { /* 旧句柄已失效 */ }
     }
     if (process.env.DSH_QQBOT_TOOL_SLIM !== '1') return;
+    // ★ 反重力 Q2：只对新会话挂 —— 老会话 resume 时改 Schema 会打穿它整条 KV 前缀缓存（一次性全价重算）。
+    if (!this.freshAgents.has(agentCtx as object)) return;
     try {
       const dispose = applyToolSlim(agentCtx as never, {
         logger: {
@@ -769,7 +795,7 @@ export class SessionManager {
         ...(composed.agentPreset ? { agentPreset: composed.agentPreset } : {}),
       },
       ...(route ? { agentOptions: this.toAgentOptions(route) } : {}),
-      ...(composed.setup ? { setup: composed.setup } : {}),
+      ...(composed.setup ? { setup: this.freshSetup(composed.setup) } : {}),
     });
 
     // ★ 2026-12-06（CodeRabbit Minor）：**写回前做身份校验**。
@@ -1271,7 +1297,7 @@ export class SessionManager {
               ...(agentPreset ? { agentPreset } : {}),
             },
             ...(route ? { agentOptions: this.toAgentOptions(route) } : {}),
-            ...(composed.setup ? { setup: composed.setup } : {}),
+            ...(composed.setup ? { setup: this.freshSetup(composed.setup) } : {}),
           });
           agent = created.agent;
           // ★ 2026-11-27：agentOptions 之外再显式写一次强度（新宿主按 agent.model.select 走每轮下发）
@@ -1300,7 +1326,7 @@ export class SessionManager {
               ...(agentPreset ? { agentPreset } : {}),
             },
             ...(route ? { agentOptions: this.toAgentOptions(route) } : {}),
-            ...(composed.setup ? { setup: composed.setup } : {}),
+            ...(composed.setup ? { setup: this.freshSetup(composed.setup) } : {}),
           });
           agent = created2.agent;
           this.applyModelRoute(agent, route, 'create-effort');

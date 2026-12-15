@@ -24,6 +24,16 @@ export declare class SessionManager {
     private liveSettingsReader;
     /** 需求 A · POC：工具 Schema 精简包装的 disposer（按 agentCtx 存；WeakMap ⇒ 多实例隔离 + 不泄漏） */
     private readonly slimDisposers;
+    /**
+     * 需求 A · POC：setup 属于「**新建会话**」的 agentCtx。
+     *
+     * 工具 Schema 一变，dsh-session-store 会把 	oolHistory 基线整个重置（同名工具 schema 文本
+     * 变化 ⇒
+  edeclared = true），随后请求顶层的 	ools 字段换新 ⇒ **老会话整条 KV 前缀缓存
+     * 一次性 miss 重算**（反重力按 0.3 源码实锤）。
+     * ⇒ 只对新会话挂精简；老会话 resume 不碰（兑现设计稿 §1.7「已开会话不生效」）。
+     */
+    private readonly freshAgents;
     /** 注入 QQ 通道发送能力(供通道工具)；bootstrap 调用 */
     /**
      * 取本实例的**真发送器**（bootstrap 里那个 QQBotSender：sendMedia / sendTuwenCard /
@@ -128,6 +138,11 @@ export declare class SessionManager {
      * @returns 'ok' | 'no-session' | 'no-preset' | 'recompose-failed'
      */
     switchPreset(scope: ChatScope, peerId: string, presetId: string): Promise<string>;
+    /**
+     * 需求 A · POC：把 setup 包一层「标记为新建会话」。
+     * 只给 create 路径用（resume 路径保持原样）—— 老会话的 KV 前缀缓存不能被工具 Schema 变更打穿。
+     */
+    private freshSetup;
     /**
      * 需求 A · POC：刷新工具 Schema 精简包装（DSH_QQBOT_TOOL_SLIM=1 才生效）。
      * 先拆旧的（own 层不受 restrict 过滤 —— 不拆会绕过新预设的限制），再按当前 getAll() 重新包。
