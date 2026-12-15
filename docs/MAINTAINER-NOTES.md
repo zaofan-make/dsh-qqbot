@@ -6033,3 +6033,90 @@ getAll(scope) {
 | 0.3 步骤级重算 | `agent-registry` 分支仍是挂载时求值；要恢复"每步按真实 provider 重算"得接步骤事件 |
 | `docs/UPGRADE-0.3.0.md` 未进 npm 包 | `package.json` 的 `files` 白名单没它，安装后看不到 |
 | UI P1/P2 | api2 请求合并、长列表虚拟滚动、成员窗口化、bundle 拆分 |
+
+---
+
+## §44 v1.15.0（PR #142 + #143）—— 单会话群守则 · 三块独立注入 · DSH 0.3「unknown tool」根治（2026-12-15）
+
+### 44.0 一句话
+
+每个群 / 私聊都能有自己的群守则（dock「📝 群守则」页签）；守则拆三块独立注入；0.3 下扩展工具 unknown tool 根治（逐工具签名缓存）；扩展拿到 groupPrompt / sessionPrompt 读写接口。
+
+### 44.1 单会话群守则（session-prompt-store，PR #142）
+
+- 文件：`{dataRoot}/.qqbot/session-prompts/<appId>.json`（按 appId 分文件；appId 与 ns 都空 ⇒ 空串 fail-closed，拒绝读写）
+- key：sessionKey = `qqbot:${appId}:${scope}:${peerId}`（复用现成 sessionKey，不发明新 key）
+- 条目：`{ mode: 'append' | 'override'; text; enabled; updatedAt }`；`SESSION_PROMPT_MAX_CHARS = 2000`
+- pre-step 合并：`mode === 'override'` ⇒ rules = 单会话 text；否则 rules = 全局 + 单会话 text
+- **`rulesFp` 60 字符截断 bug**：去重指纹以前只取前 60 字 ⇒ 改第 61 字之后的内容永不生效 ⇒ 改完整文本
+- 0.3 的 `ctx.root` 兼容（PR #142）
+- 写盘：原子写（tmp + rename）；读失败（EACCES/EIO）拒写（三态读）
+
+### 44.2 三块独立注入（db47de7）—— 「不同注入内容必须各自成块」
+
+原来 `[FIXED_CHANNEL_CONTEXT, refCtx, rules].join('\n')` 共用一条 `qqbot:group-rules` 的 body：
+改一次群守则，硬编码的渠道协议段就整块重注（白烧 token）。
+
+| 块 | source.kind | 内容 |
+|---|---|---|
+| 渠道基础协议 | `qqbot:channel-context` | FIXED_CHANNEL_CONTEXT + refCtx |
+| 全局群守则 | `qqbot:group-rules` | override 时被单会话 text 替换 |
+| 单会话追加守则 | `qqbot:session-prompt` | 追加模式的单会话守则（独立块） |
+
+- 判重：`ctxLast(kind)` —— 本批倒序 → surface 倒序，同 kind 最后一条严格相等才跳过
+- **块变空 ≠ 无事发生**：旧守则仍在历史里 ⇒ 必须发同 kind 的「作废声明」块
+  （`CLEAR_GROUP_RULES` / `CLEAR_SESSION_PROMPT`；文本固定，下回合 ctxLast 相等自动跳过，只注一次）
+  否则 append→跟随全局 / override 留空 / append→override 三种场景旧守则继续生效
+- 新会话（lastRules/lastAppend 空）不发作废块
+
+### 44.3 DSH 0.3 的 `ToolStep.declares` 引用恒等 —— 「unknown tool」根治
+
+- 0.3 每一模型步骤开始 `ToolStep.capture` 拍工具快照；之后调用必须 `entries.get(name) === def`（**同一个对象引用**）
+- 原来 `hasConditional = !whenSupported && defs.some(d => d.enabled)`：0.3 上 whenSupported=false 且有 enabled 工具 ⇒ **恒 true** ⇒ 签名缓存失效
+- ⇒ 每次 `agent/inbox/claimed` 的 `mountChannelTools` 都把全部扩展工具 `prev()` 注销 → `defineTool()` 新对象 ⇒ 快照里的旧对象对不上 ⇒ `unknown tool`
+- 修（逐工具签名缓存 `extItemSigs`）：
+  - `itemSig = name|expose|mtime|description(全文)|inputSchema|channelTag`
+  - 没变 + myDisposers.has(scopedName) ⇒ continue（不 prev、不 defineTool）→ 引用恒定
+  - `channelTag`: `when` / `ar:<registryId>` / `raw` —— 通道切换或 registry 重建必须重新 register（否则 reg.set 报 unregistered tool → fail-closed 清空整批条件工具）
+  - `extRegState = { ids: WeakMap, next }` 挂 globalThis（next 不能函数局部）
+  - 循环前预建 AgentToolRegistry（否则首个条件工具 id 为 ar:0 → 下轮 ar:1 ⇒ 必误重建）
+  - 清空路径（pendingConditional===0 / catch fail-closed）同步 delete extArSetSigStore
+  - `reg.set` 幂等：按 agent 记 `extRegIdOf(reg)|names.join(',')`
+
+### 44.4 扩展接口
+
+`env.groupPrompt.read()/write()`、`env.sessionPrompt.read()/write()/clear()/list()`（见 extension-contract §2）。
+
+### 44.5 发布 / 流程踩坑（全在真机实测撞的）
+
+- **dist 忘了编译**：`src/session/session-manager.ts` 在 #142 就改了，但 `dist/session/session-manager.js` 从没跟着编译 ⇒ 线上 `sessionPrompt`/`composeRules` 0 次出现 ⇒ 单会话守则永不生效 ⇒ **改 src 一定要重建对应的 dist 并提交**
+- **package.json exports 缺 `./session-prompt-store`** ⇒ import 解析失败 ⇒ 插件整体崩（dock 球消失、/api/qqbot-settings/* 404）
+- 部署三件套都要同步：`dist/` + `client/` + `package.json`
+- 版本号习惯：主人习惯 1.14.x 那种小数连号（别随手跳 1.15.0）
+
+### 44.6 待办
+
+- 正式版工具精简（PR #144 的 POC → 见 §45）
+- `settings-host.js` 冷缓存 EACCES 时 DELETE 误判（Outside-diff，留后续小 PR）
+
+---
+
+## §45 PR #144 POC —— 工具 Schema 精简（read 遮蔽）与 getAll(scope) 坑（2026-12-15）
+
+需求 A 的 POC：在 `agent.ctx.tools` 的 own 层 `register()` 同名包装器遮蔽原工具，只改 description / params 文案 + guidance。
+开关 `DSH_QQBOT_TOOL_SLIM=1`（默认关）；`SLIM_TABLE` 里 POC 只收 `read`。
+
+- 原理：`visible(scope)` 里 own 最后写 → 同名遮蔽；遮蔽后 `guidanceText` 的 `registered(name, scope) === tool` 不成立 → 原 guidance 自动消失
+- 四个坑：只遍历 `getAll()`（已 restrict，不复活被禁用的工具）；不用 `include()`；不调 `setHosts()`；**剥掉原 guidance**
+- **exec-host**：`getAll()` 返回的是外层 ExecHostToolRegistry 的副本；`register()` 进内层 NativeToolRegistry，外层还会再包一次
+  ⇒ 底座要一路解包到 origin 链末端（`while (base.origin) base = base.origin`）+ `Set` 按 `base.name` 去重
+- **只对新会话 + 持久化建档**：工具 Schema 一变 → dsh-session-store `redeclared=true` → 重置 toolHistory → 前缀缓存全面 miss（一次性）
+  ⇒ `{dataRoot}/.qqbot/tool-slim-sessions.json`（sessionId → {at}）；create 建档，resume 按记录续挂，无记录的老会话不动
+  - 三态读：只有 ENOENT 才从空表建档；EACCES/EBUSY/EIO/JSON 损坏一律拒写（否则会把别的会话抹掉）
+- **`tools.getAll(scope)` 必须传 scope（真机撞的！）**：
+  - 不传 scope ⇒ 只读 unscoped 的 root（拿不到 agent 的工具表）⇒ 0 个被匹配，**静默不生效**
+  - 宿主写法：`ctx.tools.getAll(scopeOf(ctx))`；agent 的 scope key 就是 agent 对象（`createScope(loopCtx, this)`）
+  - 我们的 `scopeKeyOf(ctx)`：沿原型链找 `Symbol('dsh.scope')` 的值
+  - ⚠️ 正式版：拿不到 scope 要拒绝遮蔽 + warn（别让 `getAll(undefined)` 绕过 restrict）
+- `switchPreset` 的 recompose 之后要刷新（own 层不受新 restrict 过滤）；recompose 不会换 agent.ctx、也不会重跑 setup（宿主源码实测）
+- 正式版还有：`tools/change` 监听（带重入锁 + 底座未变不换对象引用，防 0.3 ToolStep 失配）、契约补 type/enum、设置页开关、30 工具表、L2 systemPrompt.section、L3 性格底色（6 档）
