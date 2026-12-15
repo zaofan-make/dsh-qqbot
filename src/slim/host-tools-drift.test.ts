@@ -117,6 +117,8 @@ function readCleanHostSessions(): Array<{ file: string; tools: LiveTools }> {
         }
       }
       if (looksSlimmed(tools)) continue // 被 slim 改过的会话 → 跳过
+      // ★ 跳过「零基线工具」的会话（driftOf 返回空 ⇒ 会被误判成完全吻合）
+      if (!Object.keys(tools).some((n) => n in snap.tools)) continue
       out.push({ file: f, tools })
       if (out.length >= 8) break
     }

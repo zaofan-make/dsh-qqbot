@@ -19,7 +19,7 @@ import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from '
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { zstdDecompressSync } from 'node:zlib'
+import * as zlib from 'node:zlib' // ★ 用 namespace 导入：老 Node 没有 zstdDecompressSync 也不会在静态 import 阶段 SyntaxError
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, '..')
@@ -51,8 +51,9 @@ function findToolsArray(o, depth = 0) {
 }
 
 function toolsOfSession(file) {
+  if (typeof zlib.zstdDecompressSync !== 'function') return null
   try {
-    const out = zstdDecompressSync(readFileSync(file)).toString('utf8')
+    const out = zlib.zstdDecompressSync(readFileSync(file)).toString('utf8')
     for (const ln of out.split('\n')) {
       if (!ln.includes('"tools"')) continue
       try {
@@ -99,6 +100,10 @@ if (!existsSync(SESSIONS_DIR)) {
   console.error('✗ 找不到 DSH 会话目录: ' + SESSIONS_DIR)
   process.exit(2)
 }
+if (typeof zlib.zstdDecompressSync !== 'function') {
+  console.error('✗ 当前 Node 不支持 zlib.zstdDecompressSync（需要 Node >= 22.15）→ 无法读会话文件，退出')
+  process.exit(2)
+}
 
 if (WRITE) {
   // —— 多会话多数派 → 重写快照 ——
@@ -139,6 +144,11 @@ if (WRITE) {
     for (const o of same) core = core.filter((k) => o.keys.includes(k))
     tools[n] = { descriptionHash: latest.h, required: latest.req, coreKeys: core }
   }
+  const observed = Object.keys(tools).length
+  if (observed === 0) {
+    console.error('✗ 没有采集到任何有效工具观测（会话为空 / 不可解析 / 全是精简会话）→ 保留原快照，不覆盖')
+    process.exit(2)
+  }
   const next = {
     meta: {
       note: '宿主 DSH 基础工具结构基线（最近 40 个会话 header 多数派）。宿主升级改了 description / 参数结构 ⇒ src/slim/host-tools-drift.test.ts 会红；刷新用 node scripts/check-host-tools.mjs --write。',
@@ -149,7 +159,7 @@ if (WRITE) {
     tools,
   }
   writeFileSync(SNAP_PATH, JSON.stringify(next, null, 2) + '\n', 'utf8')
-  console.log(`✓ 快照已重写：${Object.keys(tools).length} 个工具（扫了 ${scanned} 个会话，多数派）`)
+  console.log(`✓ 快照已重写：${observed} 个工具（扫了 ${scanned} 个会话，多数派）`)
   console.log('  记得一并检查 src/slim/contracts.ts 与 src/slim/tones 的文案是否还匹配。')
   process.exit(0)
 }
@@ -189,6 +199,8 @@ for (const { f } of newestFiles(12)) {
   if (!arr) continue
   const m = mapTools(arr)
   if (looksSlimmed(m, snapNames)) continue
+  // ★ 跳过「零基线工具」的候选（driftOf 会返回空 ⇒ 被误判成完全吻合）
+  if (snapNames.filter((n) => m[n]).length === 0) continue
   cands.push({ f, m })
   if (cands.length >= 8) break
 }
