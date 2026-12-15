@@ -4,6 +4,8 @@ export interface SlimBinding {
     toneScope: SlimToneScope;
     injectBaseTone: boolean;
     createdAt: number;
+    /** 建档时的 QQ 会话 key（供 resumeHostAgent 在「被 /new 替换掉的历史随机会话」上还原预设） */
+    sessionKey?: string;
 }
 export type SlimSessionTable = Record<string, SlimBinding>;
 /** 按实例分文件：`{dataRoot}/.qqbot/tool-slim-sessions/<safeId>.json`（id 空 ⇒ 退回老单文件，兼容） */
@@ -52,11 +54,11 @@ export declare function getSlimBinding(file: string, sessionId: string, legacyFi
 /**
  * 记一笔（原子写；失败静默返回 false，调用方决定要不要打日志）。
  * ★ 读失败 ≠ 空表 —— 只有 ENOENT 才允许从空表建档；EACCES / EBUSY / EIO / 文件损坏一律拒写。
- * ★ 超过 SLIM_BINDINGS_MAX 条 ⇒ 按 createdAt 留最新（防止长期运行无限膨胀）。
  */
 export declare function markSlimSession(file: string, sessionId: string, binding?: {
     tone?: SlimTone;
     toneScope?: SlimToneScope;
     injectBaseTone?: boolean;
+    sessionKey?: string;
 }): boolean;
 //# sourceMappingURL=session-store.d.ts.map

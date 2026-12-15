@@ -7316,6 +7316,10 @@ function ensureV2Css() {
               setTlHint('✗ 读取失败: ' + ((d && d.error) || '未知错误'), true)
               var sbErr = panel ? panel.querySelector('#dk-tl-save') : null
               if (sbErr) sbErr.disabled = true
+              var clrErr = panel ? panel.querySelector('#dk-tl-clear') : null
+              if (clrErr) clrErr.disabled = true
+              var ldErr = panel ? panel.querySelector('#dk-tl-loading') : null
+              if (ldErr) ldErr.style.display = 'none'
               return
             }
             state.sessionSlim = { key: key, ns: reqNs, loaded: true, choice: d.choice || null, available: d.available !== false }

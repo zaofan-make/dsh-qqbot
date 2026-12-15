@@ -30,6 +30,8 @@ export interface SlimBinding {
   toneScope: SlimToneScope;
   injectBaseTone: boolean;
   createdAt: number;
+  /** 建档时的 QQ 会话 key（供 resumeHostAgent 在「被 /new 替换掉的历史随机会话」上还原预设） */
+  sessionKey?: string;
 }
 export type SlimSessionTable = Record<string, SlimBinding>;
 
@@ -44,7 +46,8 @@ function normBinding(v: unknown): SlimBinding | undefined {
   // 旧 POC 记录只有 { at } ⇒ 默认 minimal/guidance/injectBaseTone
   const tone: SlimTone = typeof o.tone === 'string' && TONES.includes(o.tone) ? (o.tone as SlimTone) : 'minimal';
   const toneScope: SlimToneScope = o.toneScope === 'full' ? 'full' : 'guidance';
-  return { tone, toneScope, injectBaseTone: o.injectBaseTone !== false, createdAt };
+  const sessionKey = typeof o.sessionKey === 'string' && o.sessionKey ? o.sessionKey : undefined;
+  return { tone, toneScope, injectBaseTone: o.injectBaseTone !== false, createdAt, ...(sessionKey ? { sessionKey } : {}) };
 }
 
 /** 按实例分文件：`{dataRoot}/.qqbot/tool-slim-sessions/<safeId>.json`（id 空 ⇒ 退回老单文件，兼容） */
@@ -153,12 +156,11 @@ export function getSlimBinding(file: string, sessionId: string, legacyFile?: str
 /**
  * 记一笔（原子写；失败静默返回 false，调用方决定要不要打日志）。
  * ★ 读失败 ≠ 空表 —— 只有 ENOENT 才允许从空表建档；EACCES / EBUSY / EIO / 文件损坏一律拒写。
- * ★ 超过 SLIM_BINDINGS_MAX 条 ⇒ 按 createdAt 留最新（防止长期运行无限膨胀）。
  */
 export function markSlimSession(
   file: string,
   sessionId: string,
-  binding?: { tone?: SlimTone; toneScope?: SlimToneScope; injectBaseTone?: boolean },
+  binding?: { tone?: SlimTone; toneScope?: SlimToneScope; injectBaseTone?: boolean; sessionKey?: string },
 ): boolean {
   if (!sessionId) return false;
   const r = readSlimSessionFile(file);
@@ -169,6 +171,7 @@ export function markSlimSession(
     toneScope: binding?.toneScope === 'full' ? 'full' : 'guidance',
     injectBaseTone: binding?.injectBaseTone !== false,
     createdAt: Date.now(),
+    ...(binding?.sessionKey ? { sessionKey: binding.sessionKey } : {}),
   };
   const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
   try {

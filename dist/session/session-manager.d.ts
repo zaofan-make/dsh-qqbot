@@ -151,7 +151,10 @@ export declare class SessionManager {
     private slimChoiceOf;
     /** 新会话生效配置：单会话选择 > 全局；enabled=false ⇒ undefined（不挂） */
     private resolveSlimPlan;
-    /** resume 的建档快照（没有 ⇒ undefined ⇒ 老会话不动；有 ⇒ 按当年快照续挂，不改缓存） */
+    /**
+     * resume 的建档快照（没有 ⇒ undefined ⇒ 老会话不动；有 ⇒ 按当年快照续挂，不改缓存）。
+     * allowLegacy=false 时**不查老共享单文件**（复审修：跨实例 hubSessionId 不能拿别实例的绑定）。
+     */
     private slimBindingOf;
     /** 新建会话且要挂精简 ⇒ 落盘记一笔（空闲回收 / 重启后 resume 据此续挂） */
     private lockSlimSession;
