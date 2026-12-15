@@ -6120,3 +6120,17 @@ getAll(scope) {
   - ⚠️ 正式版：拿不到 scope 要拒绝遮蔽 + warn（别让 `getAll(undefined)` 绕过 restrict）
 - `switchPreset` 的 recompose 之后要刷新（own 层不受新 restrict 过滤）；recompose 不会换 agent.ctx、也不会重跑 setup（宿主源码实测）
 - 正式版还有：`tools/change` 监听（带重入锁 + 底座未变不换对象引用，防 0.3 ToolStep 失配）、契约补 type/enum、设置页开关、30 工具表、L2 systemPrompt.section、L3 性格底色（6 档）
+
+---
+
+## §46 PR #145 需求 A 正式版 —— 6 档性格 · L1/L2/L3 · 全局 + dock 单会话（2026-12-15）
+
+- **6 档性格**：`src/slim/tones/{minimal,cute,tsundere,butler,lazy,queen}.ts`（22 工具 × description/params/guidance + 6 个 L2 + L3 底色段）；`tones/index.ts` 解析（缺项回落 minimal）
+- **toneScope**：`guidance` = 参数说明固定 minimal；`full` = 全套分性格
+- **L2 覆盖**：`agentCtx.systemPrompt.section({ name:'tool:bash' … , order: getSectionOrder('TOOL_BASH'), text: (ctx) => … })`；text 回调用 `ctx.scope` + `tools.get(name, scope)` 判 guard 可见性（不可见返 ''）
+- **L3**：`qqbot:tone-base`，order = `getSectionOrder('DEPLOYMENT_PERSONA_PREFIX') + 1`（=1）；minimal 不注
+- **契约**（`contracts.ts`）按本机 0.3.0-rc.2 实测重定：`paramKeys` 必存在 + `required` 严格相等 + `optional` 白名单（sandbox_permissions / justification / run_in_background …）
+- **配置**：`config.toolSlim { enabled, tone, toneScope, injectBaseTone }`；全局入口 = 设置页 FGROUPS 的 `slim` 组（⑪）；单会话入口 = dock 单会话 `tl` 页签（🧩 工具精简）
+- **单会话选择**：`choice-store.ts` → `{dataRoot}/.qqbot/slim-choices/<appId>.json`；`GET/POST/DELETE /api/qqbot-settings/session-slim`；exports 加 `./slim-choice-store`
+- **绑定**：`session-store` 的 `{at}` → `{tone,toneScope,injectBaseTone,createdAt}`（兼容旧 {at}）；`session-manager` 的 `slimAgents` WeakSet → `slimPlans` WeakMap
+- 真机待验：设置页勾开 + 选档 → 新会话 description；dock 单会话自定义；老会话不动
