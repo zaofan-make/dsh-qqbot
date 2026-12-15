@@ -272,7 +272,7 @@ handler 返回 `{ok:false,...}` 会原样透传，其它值包成 `{ok:true, dat
 | **凭证与扩展配置** | `env.appId` / `env.appSecret` / `env.owners`（命令侧另有 `ctx.config`） | 凭证与主人白名单直接读顶层 `env.appId`、`env.appSecret`、`env.owners`（统一能力包不暴露 `env.config`）；命令侧 `ctx.config` 包含该扩展自己的设置项（面板里填的值） |
 | **本会话 id** | `env.peerSessionId` | 本 QQ 会话对应的 **DSH 会话 id**（= `session/event` 里那个 `session.id`）。⚠️ **不是 `agent.id`** —— 跨会话回灌/引用回流判"父会话"用的正是它。v1.10.0 起提供；命令与按钮回调侧都能拿到（回调侧字面同值，直接读即可） |
 | 日志 | `env.log(...)` | 落插件 logger |
-| 内核句柄 | `env.kernel`（工具侧也叫 `env.ctx`） | **全权限"遥控器"**：`ctx.get('服务名')` / `ctx.on(...)` / `ctx.webServer.register(...)`。⚠️ 形状跟随 dsh 版本；`register` 返回的 disposer 要自己收尾。<br>**`env.kernel` / `env.ctx` / `env.caps.kernel` 是同一个对象**（1.13.43 起三个都保证存在；此前 `env.kernel` 只是文档写着、实际是 `undefined` —— 见 §变更记录） |
+| 内核句柄 | `env.kernel`（工具侧也叫 `env.ctx`） | **全权限"遥控器"**：`ctx.get('服务名')` / `ctx.on(...)` / `ctx.webServer.register(...)`。⚠️ 形状跟随 dsh 版本；`register` 返回的 disposer 要自己收尾。<br>**`env.kernel` / `env.ctx` / `env.caps.kernel` 是同一个对象**（1.13.43 起三个都保证存在；此前 `env.kernel` 只是文档写着、实际是 `undefined` —— 见 §变更记录） ⚠️ cordis 4.x 取根 ctx 用 `rootOf(ctx)`（`Symbol.for('cordis.root')` 优先，别裸读 `ctx.root` —— 见 §8.2） |
 | 宿主自重启 | `await env.restart()` | 复用内置 `/bot-restart`（自动识别启动命令、强补 `--no-open`）。默认**仅主人**（`env.user.isOwner === true`）可触发，被拒会记 `noteDeliver('restart', false, err)` 留痕；卡片按钮回调按点击者现场判定，回合外/后台唤醒默认 fail-closed 拒绝（若确需放开，传 `env.restart({ requireOwner: false })` 并自行做调用者校验） |
 | 回调按钮卡 | `env.registerInteractionCard({cardId, buttonIds, expireAt})` | 发**带回调按钮**的卡片必须先登记，否则点了没人认 |
 
@@ -1194,6 +1194,27 @@ table.cards = table.cards.filter(c => !(c.toolName === TOOL && c.cardId === card
 
 `caps.kernel` 就是插件自己的 cordis Context。拿到它，能力包做不到的事就能做了：
 
+> ⚠️ **cordis 4.x（DSH 0.3.0-rc.2 起）取「根 ctx」不能裸读 `ctx.root`**：
+> 未声明 inject 时读它会**直接抛** `cannot get property "root" without inject`（属性访问守卫，**不是** `undefined`，
+> 所以 `ctx.root ?? ctx` / `||` 的兜底根本不执行，整段调用直接崩）。
+> 新版根 ctx 挂在 **`Symbol.for('cordis.root')`** 上（`Context.root`）。取法 = 插件 `src/shared/root-ctx.ts` 的
+> `rootOf()`，示例工具里是内联的同名小函数：
+>
+> ```js
+> function rootOf(c) {
+>   if (c === null || c === undefined) return c;
+>   if (typeof c !== 'object' && typeof c !== 'function') return c;
+>   try { const bySym = c[Symbol.for('cordis.root')]; if (bySym) return bySym; } catch { /* ignore */ }
+>   try { const legacy = c.root; if (legacy) return legacy; } catch { /* 新版 cordis 未 inject：忽略 */ }
+>   return c;
+> }
+> const root = rootOf(env.ctx);
+> ```
+>
+> ⚠️ **别只写 `try { ctx.root } catch {}`**：新版上会静默落到**非根 ctx**（`get()` 还能用，但 `on()` 订阅、
+> `webServer.register()` 等会悄悄失效）——必须**符号优先**。
+> 已套用的示例：`session_create` / `session_children` / `session_send` / `session_watch` / `sessions_list`。
+
 > ⚠️ **四个入口，同一个对象**（1.13.43 起全部保证存在）：
 > 命令侧 `env.ctx` / `ctx.caps.kernel`，钩子侧 `env.kernel` / `env.ctx` / `env.caps.kernel` —— 都是它。
 >
@@ -1391,6 +1412,7 @@ LLM 该主动调用才做事        → tools/
 
 ## 10. 变更记录（契约相关）
 
+- **2026-12-15（PR #147）**：**cordis 4.x 取根 ctx 写法** —— 裸读 `ctx.root` 会抛 `cannot get property "root" without inject`（属性访问守卫，不是 undefined）；根 ctx 在 `Symbol.for('cordis.root')`。§8.2 补 `rootOf()` 约定与示例（`session_create` / `session_children` / `session_send` / `session_watch` / `sessions_list` 统一改用）。
 - **2026-12-06（v1.13.49 · PR #127）**：**群会话身份与主人权限收口 + 能力包边界加固** —— ① `env.owners` / `env.qq.owners` 与 `env.user.isOwner` 统一改读真源 `config.groupAdmin.owners`（修复此前读不存在的 `config.owners` 导致恒空/恒 `false`）；② `env.user.openid` / `env.user.isOwner` / `env.actorOpenid` 统一绑定当前回合归属者 `turnSenderId`（真人新开回合绑定发起人，回合中主人亲自插话可中途授意；绝不再沿用建会话者 `senderId`，合成/定时/后台唤醒与回合外调用一律 fail-closed，且文档明确统一能力包应读 `env.user.isOwner` 而非顶层 `env.isOwner` / `env.config.owners`）；③ `env.restart()` 拒绝分支补齐 `noteDeliver('restart', false, err)` 留痕，回合外调用按 fail-closed 拒绝（卡片按钮回调按点击者现场判定）；④ `env.appendWake()` 限定在当前 bot 实例边界内查表并防 `/new` 后陈旧句柄污染新会话。
 - **2026-12-02**：新增示例钩子 `examples/ext-hooks/data-root-guard.mjs`（用 `tools/pre-execute` 拦住"写数据根"的工具调用，读放行），配合 `wake-permission` 新增的 **`+protect` 档位后缀**（`workspace-write+protect` 等）。**三个会静默失败的坑**，写拦截类钩子必看：① `tools/pre-execute` 是 **waterfall**，必须 `return {kind:'deny',reason}`，写 `return;` 等于"不表态"→ 放行；② 入参字段是 **`exec.arguments`**，写成 `exec.args` 恒 `undefined` → 永远拿不到路径 → 永远不拦；③ 相对路径的解析基准是**实际工作目录**，只能用 **`ctx.get('workingDirectory').get(session)`** 读 —— 老的 `sessionProjections.stateOf(session, key)` 已 `@deprecated` 并移除，调它拿不到值还会静默回落 `session.header.cwd`（`cd` 之后就错，fail-open）；**拿不到实际目录时应拒绝相对路径，不许回落**。另注：沙箱只管写、**读完全不受限**，且没有"工作区内排除子目录"的机制，所以数据根建在工作区里时只能靠这类钩子兜；判定前两侧都应还原成**真实路径**（防工作区内预先存在的符号链接/junction 指向数据根），大小写只在大小写不敏感的平台归一；Windows 上**无盘符的根相对路径**（`\work\x`、`/work/x`）应一律拒绝 —— `path.isAbsolute()` 按**进程盘符**解析，而宿主写工具可能按**会话盘符**解析，两者不同就会漏，不知道谁补盘符就不要猜。
 - **2026-12-01**：**钩子 `env.kernel` 补齐**（社区 PR #105）—— `HookEnv` 的类型注释一直写着「`ctx` 等于 `caps.kernel`」，但 env 上从来没有 `kernel` 字段，于是照文档写 `env.kernel.get('llm')` 的钩子恒为 `undefined`、功能静默永不生效（装载正常、无 error、只是从没跑过）。现在补上别名 + 回归测试，并在 §8.2 澄清**四个入口（`env.ctx` / `env.kernel` / `env.caps.kernel` / `ctx.caps.kernel`）是同一个对象**。教训：**类型注释里写"等于 X"，就必须真的有那个字段**。
