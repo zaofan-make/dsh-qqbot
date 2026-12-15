@@ -791,9 +791,6 @@ export class SessionManager {
             ...(route ? { agentOptions: this.toAgentOptions(route) } : {}),
             ...(composed.setup ? { setup: this.gateSetup(composed.setup, process.env.DSH_QQBOT_TOOL_SLIM === '1') } : {}),
         });
-        // 需求 A · POC：fork 出来的新会话同样按「已启用精简」建档（空闲回收/重启后 resume 续挂）
-        if (process.env.DSH_QQBOT_TOOL_SLIM === '1')
-            this.lockSlimSession(childId);
         // ★ 2026-12-06（CodeRabbit Minor）：**写回前做身份校验**。
         //   await 期间这条记录可能已经被另一次 fork 取代（`/new` 超时 → 用户重试 → 那次先成功）。
         //   这时本次结果已经过时：写回会把用户看到的那次顶掉。**释放自己建的那份，什么都不改**。
@@ -828,6 +825,9 @@ export class SessionManager {
         record.handle = created;
         record.agentPreset = composed.agentPreset;
         record.lastActivity = Date.now();
+        // ★ 复审修（反重力 Minor）：建档挪到身份校验通过、记录提交之后（被 superseded 的 fork 不留孤儿记录）
+        if (process.env.DSH_QQBOT_TOOL_SLIM === '1')
+            this.lockSlimSession(childId);
         // ★★ 2026-12-06（fork 移植 · "`/new` 之后整群静默"）：**换代必须清「回合内」状态**。
         //   旧档的 `turn/end` 到达时按旧 sessionId 查不到记录、整条被丢弃 ⇒ `turnActive` 永远为真
         //   ⇒ 新会话一出生就是"忙"的 ⇒ 之后每条消息都走 `inject` 塞队列、**不产生新回合**，
