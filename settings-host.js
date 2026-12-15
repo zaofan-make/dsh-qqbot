@@ -20,6 +20,12 @@ import {
   listSessionPrompts,
   SESSION_PROMPT_MAX_CHARS,
 } from '@zaofan/dsh-qqbot/session-prompt-store';
+import {
+  getSlimChoice,
+  setSlimChoice,
+  clearSlimChoice,
+  slimChoiceFile,
+} from '@zaofan/dsh-qqbot/slim-choice-store';
 
 export const name = 'qqbot-settings';
 /**
@@ -920,6 +926,57 @@ export function apply(ctx) {
     writeJson(res, 200, { ok: true, removed });
   });
 
+  // ── 需求 A 正式版：单会话「工具精简」选择（dock 单会话设置）────────────────
+  route(ctx, 'GET', '/api/qqbot-settings/session-slim', async (req, res) => {
+    const u = new URL(req.url ?? '/', 'http://x');
+    const ns = u.searchParams.get('ns') || NS;
+    const sessionKey = String(u.searchParams.get('sessionKey') || '').trim();
+    const t = resolveSessionPromptTarget(ns);
+    if (!t) return writeJson(res, 404, { error: 'no instance matches ns' });
+    const file = slimChoiceFile(t.dataRoot, t.inst.appId || t.inst.ns || '');
+    if (!file) return writeJson(res, 200, { choice: null, available: false, instance: { appId: t.inst.appId, ns: t.inst.ns } });
+    writeJson(res, 200, {
+      choice: sessionKey ? (getSlimChoice(file, sessionKey) || null) : null,
+      available: true,
+      instance: { appId: t.inst.appId, ns: t.inst.ns },
+    });
+  });
+
+  route(ctx, 'POST', '/api/qqbot-settings/session-slim', async (req, res) => {
+    const body = await readJsonBody(req);
+    if (!body || typeof body !== 'object') return writeJson(res, 400, { error: 'body must be JSON object' });
+    const ns = typeof body.ns === 'string' && body.ns ? body.ns : NS;
+    const sessionKey = String(body.sessionKey || '').trim();
+    if (!sessionKey) return writeJson(res, 400, { error: 'sessionKey required' });
+    const t = resolveSessionPromptTarget(ns);
+    if (!t) return writeJson(res, 404, { error: 'no instance matches ns' });
+    const file = slimChoiceFile(t.dataRoot, t.inst.appId || t.inst.ns || '');
+    if (!file) return writeJson(res, 400, { error: 'no appId for instance' });
+    const ch = (body.choice && typeof body.choice === 'object') ? body.choice : null;
+    if (!ch) return writeJson(res, 400, { error: 'choice required' });
+    const ok = setSlimChoice(file, sessionKey, {
+      enabled: ch.enabled !== false,
+      tone: String(ch.tone || 'minimal'),
+      toneScope: ch.toneScope === 'full' ? 'full' : 'guidance',
+      injectBaseTone: ch.injectBaseTone !== false,
+    });
+    if (!ok) return writeJson(res, 500, { ok: false, error: 'persist failed' });
+    writeJson(res, 200, { ok: true, choice: getSlimChoice(file, sessionKey) || null });
+  });
+
+  route(ctx, 'DELETE', '/api/qqbot-settings/session-slim', async (req, res) => {
+    const u = new URL(req.url ?? '/', 'http://x');
+    const ns = u.searchParams.get('ns') || NS;
+    const sessionKey = String(u.searchParams.get('sessionKey') || '').trim();
+    if (!sessionKey) return writeJson(res, 400, { error: 'sessionKey required' });
+    const t = resolveSessionPromptTarget(ns);
+    if (!t) return writeJson(res, 404, { error: 'no instance matches ns' });
+    const file = slimChoiceFile(t.dataRoot, t.inst.appId || t.inst.ns || '');
+    if (!file) return writeJson(res, 400, { error: 'no appId for instance' });
+    const ok = clearSlimChoice(file, sessionKey);
+    if (!ok) return writeJson(res, 500, { ok: false, error: 'persist failed' });
+    writeJson(res, 200, { ok: true });
+  });
   // ★ 2026-10-28：启动时把各实例自有存储里的 extMetaTool 同步到进程级标记。
   //   config 是启动快照（schema 默认 false），而用户可能早就勾了这个开关 —— 不同步的话，
   //   重启后开关看着是勾上的、插件却读不到（"勾了但没生效"）。

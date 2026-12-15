@@ -1,0 +1,25 @@
+import type { SlimTone, SlimToneScope } from './types.js';
+export interface SessionSlimChoice {
+    enabled: boolean;
+    tone: SlimTone;
+    toneScope: SlimToneScope;
+    injectBaseTone: boolean;
+}
+export type SlimChoiceTable = Record<string, SessionSlimChoice>;
+/** `{dataRoot}/.qqbot/slim-choices/<appId>.json`；appId 空 ⇒ 空串（fail-closed） */
+export declare function slimChoiceFile(dataRoot: string, appId: string): string;
+export type SlimChoiceRead = {
+    status: 'ok';
+    data: SlimChoiceTable;
+} | {
+    status: 'missing';
+} | {
+    status: 'error';
+};
+export declare function readSlimChoiceFile(file: string): SlimChoiceRead;
+export declare function getSlimChoice(file: string, sessionKey: string): SessionSlimChoice | undefined;
+export declare function listSlimChoices(file: string): SlimChoiceTable;
+/** 写一笔（三态：读失败/损坏拒写；tmp+rename 原子写） */
+export declare function setSlimChoice(file: string, sessionKey: string, choice: SessionSlimChoice): boolean;
+export declare function clearSlimChoice(file: string, sessionKey: string): boolean;
+//# sourceMappingURL=choice-store.d.ts.map

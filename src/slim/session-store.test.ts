@@ -16,7 +16,8 @@ describe('slim 会话级持久化建档', () => {
       expect(isSlimSession(t.file, 'sid-1')).toBe(false)
       expect(markSlimSession(t.file, 'sid-1')).toBe(true)
       expect(isSlimSession(t.file, 'sid-1')).toBe(true)
-      expect(typeof readSlimSessions(t.file)['sid-1']?.at).toBe('number')
+      expect(typeof readSlimSessions(t.file)['sid-1']?.createdAt).toBe('number')
+      expect(readSlimSessions(t.file)['sid-1']?.tone).toBe('minimal')
     } finally { t.cleanup() }
   })
 

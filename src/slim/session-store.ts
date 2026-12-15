@@ -1,37 +1,55 @@
 /**
- * 需求 A · POC：工具精简的「会话级持久化锁定」。
+ * 需求 A 正式版：工具精简的「会话级持久化锁定」—— 按 sessionId 记该会话建档时的精简快照。
  *
- * 为什么不能用内存 WeakSet（反重力 Major 1 实锤）：
+ * 为什么不能只靠内存 WeakSet（反重力 Major 1 实锤）：
  *   - 空闲回收（idle evictor）会 `handle.dispose()` 释放 agentCtx；下次消息走 `agents.resume`，拿到的是新 ctx
  *   - DSH / 插件重启后同样全是新 ctx
- *   ⇒ 进程内 WeakSet 只分得清「本次进程刚建」vs「本次进程恢复」，
- *     分不清「已经按精简版跑过的会话」vs「从未精简的老会话」。
- *   后果：新会话被回收/重启后 resume ⇒ 不挂精简 ⇒ 工具表从精简版 read 退回宿主原版 read
- *         ⇒ 同名工具 Schema 文本变化 ⇒ `redeclared = true` ⇒ **反向再把整条 KV 前缀缓存打穿一次**，
- *         而且该会话从此永久失去精简。
+ *   ⇒ 只分得清「本次进程刚建」vs「本次进程恢复」，分不清「已经按精简版跑过的会话」vs「从未精简的老会话」。
+ *   后果：新会话被回收/重启后 resume ⇒ 不挂精简 ⇒ 工具表退回原版 ⇒ `redeclared = true` ⇒ 反向打穿 KV 前缀缓存。
  *
- * 所以：新建会话（且开关开着）时把 sessionId 落盘记一笔；
- *       resume 时按记录续挂（哪怕开关后来关了也续挂 —— 保住缓存一致性）；
- *       没记录的老会话不动（它的缓存本来就是原版 schema 建的）。
+ * 所以：新建会话（建档成功）时把 sessionId → 建档快照（tone / toneScope / injectBaseTone）落盘记一笔；
+ *       resume 时按记录续挂（即使全局改了性格 / 关了开关，也按当年的快照续 —— 保缓存一致）；
+ *       没记录的老会话不动。
  *
  * 文件：`{dataRoot}/.qqbot/tool-slim-sessions.json`
- *   { "<sessionId>": { "at": 1730000000000 }, ... }
+ *   { "<sessionId>": { "tone": "cute", "toneScope": "guidance", "injectBaseTone": true, "createdAt": ... } }
+ * 兼容 POC 的旧记录：`{ "at": 173... }` ⇒ 视作 minimal / guidance / injectBaseTone:true。
  *
- * 写盘：临时文件 + 原子替换；任何失败都吞掉（插件坏了不能连累聊天）。
+ * 三态读：只有 ENOENT 才可按空表建档；EACCES / EBUSY / EIO / JSON 损坏 ⇒ 拒写（否则会把别的会话抹光）。
  */
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import type { SlimTone, SlimToneScope } from './types.js';
 
-export interface SlimSessionRecord { at: number }
-export type SlimSessionTable = Record<string, SlimSessionRecord>;
+export interface SlimBinding {
+  tone: SlimTone;
+  toneScope: SlimToneScope;
+  injectBaseTone: boolean;
+  createdAt: number;
+}
+export type SlimSessionTable = Record<string, SlimBinding>;
+
+const TONES: readonly string[] = ['minimal', 'cute', 'tsundere', 'butler', 'lazy', 'queen'];
+
+function normBinding(v: unknown): SlimBinding | undefined {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
+  const o = v as Record<string, unknown>;
+  const createdAt = typeof o.createdAt === 'number' && Number.isFinite(o.createdAt)
+    ? o.createdAt
+    : (typeof o.at === 'number' && Number.isFinite(o.at) ? o.at : 0);
+  // 旧 POC 记录只有 { at } ⇒ 默认 minimal/guidance/injectBaseTone
+  const tone: SlimTone = typeof o.tone === 'string' && TONES.includes(o.tone) ? (o.tone as SlimTone) : 'minimal';
+  const toneScope: SlimToneScope = o.toneScope === 'full' ? 'full' : 'guidance';
+  return { tone, toneScope, injectBaseTone: o.injectBaseTone !== false, createdAt };
+}
 
 /** `{dataRoot}/.qqbot/tool-slim-sessions.json` */
 export function slimSessionFile(dataRoot: string): string {
   return join(dataRoot, '.qqbot', 'tool-slim-sessions.json');
 }
 
-export type SlimReadResult =
+export type SlimBindingRead =
   | { status: 'ok'; data: SlimSessionTable }
   | { status: 'missing' }
   | { status: 'error' };
@@ -42,15 +60,15 @@ export type SlimReadResult =
  *   - missing → ENOENT：允许从空表建档
  *   - error   → EACCES / EBUSY / EIO / JSON 损坏：**绝不能覆写**（否则其他会话的标记会被抹光）
  */
-export function readSlimSessionFile(file: string): SlimReadResult {
+export function readSlimSessionFile(file: string): SlimBindingRead {
   try {
     const parsed = JSON.parse(readFileSync(file, 'utf8')) as unknown;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { status: 'error' };
     const out: SlimSessionTable = {};
     for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
       if (!key) continue;
-      const at = (value as { at?: unknown } | null)?.at;
-      out[key] = { at: typeof at === 'number' && Number.isFinite(at) ? at : 0 };
+      const b = normBinding(value);
+      if (b) out[key] = b;
     }
     return { status: 'ok', data: out };
   } catch (err) {
@@ -71,18 +89,32 @@ export function isSlimSession(file: string, sessionId: string): boolean {
   return Object.prototype.hasOwnProperty.call(readSlimSessions(file), sessionId);
 }
 
+/** 取该会话的建档快照（没有 ⇒ undefined） */
+export function getSlimBinding(file: string, sessionId: string): SlimBinding | undefined {
+  if (!sessionId) return undefined;
+  const table = readSlimSessions(file);
+  return Object.prototype.hasOwnProperty.call(table, sessionId) ? table[sessionId] : undefined;
+}
+
 /**
  * 记一笔（原子写；失败静默返回 false，调用方决定要不要打日志）。
- * ★ 复审修（CodeRabbit + 反重力 Major）：读失败 ≠ 空表 ——
- *   只有 ENOENT 才允许从空表建档；EACCES / EBUSY / EIO / 文件损坏一律拒写，保留原文件。
+ * ★ 读失败 ≠ 空表 —— 只有 ENOENT 才允许从空表建档；EACCES / EBUSY / EIO / 文件损坏一律拒写。
  */
-export function markSlimSession(file: string, sessionId: string): boolean {
+export function markSlimSession(
+  file: string,
+  sessionId: string,
+  binding?: { tone?: SlimTone; toneScope?: SlimToneScope; injectBaseTone?: boolean },
+): boolean {
   if (!sessionId) return false;
   const r = readSlimSessionFile(file);
   if (r.status === 'error') return false;
   const table: SlimSessionTable = r.status === 'ok' ? { ...r.data } : {};
-  table[sessionId] = { at: Date.now() };
-  // ★ 复审修：tmp 文件名带 randomUUID（同毫秒并发建会话时不会撞名）
+  table[sessionId] = {
+    tone: binding?.tone ?? 'minimal',
+    toneScope: binding?.toneScope === 'full' ? 'full' : 'guidance',
+    injectBaseTone: binding?.injectBaseTone !== false,
+    createdAt: Date.now(),
+  };
   const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
   try {
     mkdirSync(dirname(file), { recursive: true });

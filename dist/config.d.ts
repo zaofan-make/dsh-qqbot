@@ -737,6 +737,16 @@ export interface ImQQBotConfig {
     warmSessionsOnStart?: boolean;
     /** 预热上限（默认 12）：每个预热都会真的创建一个 agent，避免几十个群拖慢启动 */
     warmMaxSessions?: number;
+    /**
+     * 需求 A 正式版：工具提示词精简 + 分性格基础提示词（默认关）。
+     * 只对**新开** QQ 会话生效（建档持久化锁定）；老会话保持原版，不打穿它的 KV 前缀缓存。
+     */
+    toolSlim?: {
+        enabled: boolean;
+        tone: 'minimal' | 'cute' | 'tsundere' | 'butler' | 'lazy' | 'queen';
+        toneScope: 'guidance' | 'full';
+        injectBaseTone: boolean;
+    };
     /** botplay 互动事件列表(运行时 live, 与 settings 同源) */
     botplayEvents: BotplayEventConfig[];
 }
