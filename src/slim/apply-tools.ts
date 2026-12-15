@@ -33,10 +33,27 @@ export interface ToolLike {
 }
 
 interface ToolsLike {
-  getAll?: () => unknown[]
+  getAll?: (scope?: unknown) => unknown[]
   register?: (t: unknown) => unknown
 }
 
+/**
+ * 取 agentCtx 上的 dsh-scope key（`Symbol('dsh.scope')` 的值 —— 即 agent 对象）。
+ * 宿主里：`this.scope = createScope(loopCtx, this); this.ctx = this.scope.ctx;`
+ * `scopeOf(ctx)` 读的就是这个 symbol。
+ * ⚠️ `tools.getAll()` 不带 scope 只读 unscoped 的 root（拿不到 agent 的工具表）——
+ *    必须 `tools.getAll(scopeOf(ctx))`（宿主同样写法）。
+ */
+export function scopeKeyOf(ctx: unknown): unknown {
+  try {
+    for (let o = ctx as object | null; o && o !== Object.prototype; o = Object.getPrototypeOf(o)) {
+      for (const sym of Object.getOwnPropertySymbols(o)) {
+        if (sym.description === 'dsh.scope') return (o as Record<symbol, unknown>)[sym];
+      }
+    }
+  } catch { /* ignore */ }
+  return undefined;
+}
 /** 契约校验：只比「结构」（参数 key 集合 + required），不比文案。 */
 export function contractMatches(tool: ToolLike, expected: ContractSpec): boolean {
   const props = tool?.parameters?.properties ?? {}
@@ -87,7 +104,9 @@ export function applyToolSlim(agentCtx: unknown, opts: ApplyOptions): () => void
   // ⚠️ 坑 1：必须用 getAll()（已应用 restrict）—— 绝不遍历 SLIM_TABLE 去注册（会复活被禁用的工具）
   let visible: ToolLike[]
   try {
-    visible = (tools.getAll() ?? []) as ToolLike[]
+    // ★ 修（真机实测）：getAll 必须传 scope（viewing scope = agent，宿主写 ctx.tools.getAll(scopeOf(ctx))）——
+    //   不传参只读 unscoped 的 root ⇒ 拿不到 agent 的工具表（空表 / 抛错）⇒ 0 个被匹配。
+    visible = (tools.getAll(scopeKeyOf(agentCtx)) ?? []) as ToolLike[]
   } catch (e) {
     opts.logger.warn(`[slim] 读取工具列表失败，跳过：${e instanceof Error ? e.message : String(e)}`)
     return () => {}

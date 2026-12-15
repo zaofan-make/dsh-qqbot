@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest'
-import { contractMatches, slimParameters, applyToolSlim } from './apply-tools.js'
+import { contractMatches, slimParameters, applyToolSlim, scopeKeyOf } from './apply-tools.js'
 import { SLIM_TABLE } from './slim-table.js'
 
 function readTool() {
@@ -178,5 +178,26 @@ describe('slim 反重力 Minor 加固', () => {
       { constructor: 'HACK' },
     )!
     expect(Object.hasOwn(p.properties!, 'constructor')).toBe(false)
+  })
+})
+
+describe('slim 真机实测修：getAll 要带 scope', () => {
+  it('scopeKeyOf 从 Symbol("dsh.scope") 读到 agent scope，并把它传给 getAll', () => {
+    const scopeKey = { name: 'agent-obj' }
+    const sym = Symbol('dsh.scope')
+    let gotScope: unknown
+    const ctx: Record<PropertyKey, unknown> = {
+      tools: {
+        getAll: (s: unknown) => { gotScope = s; return [readTool()] },
+        register: () => () => {},
+      },
+    }
+    ctx[sym] = scopeKey
+    applyToolSlim(ctx as never, { logger: { info: () => {}, warn: () => {} } })
+    expect(gotScope).toBe(scopeKey)
+  })
+
+  it('scopeKeyOf：没有该 symbol ⇒ undefined', () => {
+    expect(scopeKeyOf({ tools: {} })).toBeUndefined()
   })
 })
