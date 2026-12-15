@@ -6031,7 +6031,7 @@ getAll(scope) {
 | --- | --- |
 | 0.3 真机冒烟 | 本机 Node 24.18 < 要求的 24.22.3，**未实跑 0.3**；升级后优先验：会话创建/pre-step、工具调用与 `enabled`、审批卡片、`/bot-model` |
 | 0.3 步骤级重算 | `agent-registry` 分支仍是挂载时求值；要恢复"每步按真实 provider 重算"得接步骤事件 |
-| `docs/UPGRADE-0.3.0.md` 未进 npm 包 | `package.json` 的 `files` 白名单没它，安装后看不到 |
+| `docs/已完成/UPGRADE-0.3.0.md` 未进 npm 包 | `package.json` 的 `files` 白名单没它，安装后看不到 |
 | UI P1/P2 | api2 请求合并、长列表虚拟滚动、成员窗口化、bundle 拆分 |
 
 ---
