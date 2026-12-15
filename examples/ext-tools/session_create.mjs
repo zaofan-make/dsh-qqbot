@@ -35,6 +35,19 @@ async function loadWatchLib() {
   return import(v === '0' ? url.href : `${url.href}?v=${v}`);
 }
 
+/** 取 cordis 根 ctx（跨版本安全）。
+ *  cordis 4.x 起「属性访问」也要 inject：裸读 `ctx.root` 会抛
+ *  `cannot get property "root" without inject`（不是 undefined）。
+ *  新版根 ctx 在 Symbol.for('cordis.root') 上；老版才有 `.root`。
+ *  顺序：符号 → try 老字段 → 都拿不到就退回 ctx 自己。 */
+function rootOf(c) {
+  if (c === null || c === undefined) return c;
+  if (typeof c !== 'object' && typeof c !== 'function') return c;
+  try { const bySym = c[Symbol.for('cordis.root')]; if (bySym) return bySym; } catch { /* ignore */ }
+  try { const legacy = c.root; if (legacy) return legacy; } catch { /* 新版 cordis 未 inject：忽略 */ }
+  return c;
+}
+
 export default {
   name: 'session_create',
   // ★ 2026-10-12 主人定：父会话专用 ⇒ 只在 QQ 会话注册（子会话不可见）。
@@ -71,17 +84,10 @@ agent_preset: { type: 'string', description: '人设（agent 预设）：收**�
 
   async run(args = {}, env = {}) {
     const ctx = env?.ctx ?? null;
-    // ★ 2026-12-14 修（DSH 0.3.0-rc.2 兼容）：`ctx.root` 现在**需要显式 inject 声明**，
-    //   直接访问 getter 会抛 `cannot get property "root" without inject`（Cordis 4.x 的属性
-    //   访问守卫），**不是**返回 undefined。原来的三元表达式会让整个 run() 直接抛错
-    //   ⇒ 工具看起来"失效"（实测：list_models 报这句）。
-    //   改成 try/catch 拿：拿不到就退回 ctx 自己（它通常是插件作用域，get() 仍可用）。
-    let root = ctx;
-    try {
-      if (ctx && typeof ctx === 'object' && ctx.root) root = ctx.root;
-    } catch {
-      /* 0.3.0+ 未 inject：静默退回 ctx 本身 */
-    }
+    // ★ 2026-12-14 修（DSH 0.3.0-rc.2 / cordis 4.x 兼容）：裸读 `ctx.root` 会抛
+    //   `cannot get property "root" without inject`（属性访问守卫，不是 undefined）。
+    //   根 ctx 现在挂在 Symbol.for('cordis.root') 上 —— 用 rootOf(ctx)：符号 → try 老 .root → 退回自身。
+    const root = rootOf(ctx);
     if (!root?.get) return { ok: false, msg: '拿不到宿主 ctx（需要 expose:\'all\'）' };
 
     const me = String(env?.exec?.agent?.id ?? env?.exec?.sessionId ?? '').trim();

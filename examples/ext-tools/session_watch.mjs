@@ -44,6 +44,19 @@ function normMode(v) {
   return 1;
 }
 
+/** 取 cordis 根 ctx（跨版本安全）。
+ *  cordis 4.x 起「属性访问」也要 inject：裸读 `ctx.root` 会抛
+ *  `cannot get property "root" without inject`（不是 undefined）。
+ *  新版根 ctx 在 Symbol.for('cordis.root') 上；老版才有 `.root`。
+ *  顺序：符号 → try 老字段 → 都拿不到就退回 ctx 自己。 */
+function rootOf(c) {
+  if (c === null || c === undefined) return c;
+  if (typeof c !== 'object' && typeof c !== 'function') return c;
+  try { const bySym = c[Symbol.for('cordis.root')]; if (bySym) return bySym; } catch { /* ignore */ }
+  try { const legacy = c.root; if (legacy) return legacy; } catch { /* 新版 cordis 未 inject：忽略 */ }
+  return c;
+}
+
 export default {
   name: 'session_watch',
   // ★ 2026-10-12：**父会话专用**（"我作为父"去挂/摘回灌钩子）⇒ 不给子会话看。
@@ -62,7 +75,7 @@ export default {
 
   async run(args = {}, env = {}) {
     const ctx = env?.ctx ?? null;
-    const root = ctx && typeof ctx === 'object' && ctx.root ? ctx.root : ctx;
+    const root = rootOf(ctx);
     if (!root?.get) return { ok: false, msg: '拿不到宿主 ctx（需要 expose:\'all\'）' };
 
     const lib = await loadWatchLib();
