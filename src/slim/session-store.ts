@@ -30,8 +30,8 @@ export interface SlimBinding {
   toneScope: SlimToneScope;
   injectBaseTone: boolean;
   createdAt: number;
-  /** 建档时的 QQ 会话 key（供 resumeHostAgent 在「被 /new 替换掉的历史随机会话」上还原预设） */
-  sessionKey?: string;
+  /** 建档时实际生效的预设 ID（'' = 默认预设；undefined = 老快照没记录）—— 历史随机会话恢复时按它还原，不用可变的 sessionKey 反查 */
+  presetId?: string;
 }
 export type SlimSessionTable = Record<string, SlimBinding>;
 
@@ -46,8 +46,8 @@ function normBinding(v: unknown): SlimBinding | undefined {
   // 旧 POC 记录只有 { at } ⇒ 默认 minimal/guidance/injectBaseTone
   const tone: SlimTone = typeof o.tone === 'string' && TONES.includes(o.tone) ? (o.tone as SlimTone) : 'minimal';
   const toneScope: SlimToneScope = o.toneScope === 'full' ? 'full' : 'guidance';
-  const sessionKey = typeof o.sessionKey === 'string' && o.sessionKey ? o.sessionKey : undefined;
-  return { tone, toneScope, injectBaseTone: o.injectBaseTone !== false, createdAt, ...(sessionKey ? { sessionKey } : {}) };
+  const hasPreset = typeof o.presetId === 'string';
+  return { tone, toneScope, injectBaseTone: o.injectBaseTone !== false, createdAt, ...(hasPreset ? { presetId: o.presetId as string } : {}) };
 }
 
 /** 按实例分文件：`{dataRoot}/.qqbot/tool-slim-sessions/<safeId>.json`（id 空 ⇒ 退回老单文件，兼容） */
@@ -160,7 +160,7 @@ export function getSlimBinding(file: string, sessionId: string, legacyFile?: str
 export function markSlimSession(
   file: string,
   sessionId: string,
-  binding?: { tone?: SlimTone; toneScope?: SlimToneScope; injectBaseTone?: boolean; sessionKey?: string },
+  binding?: { tone?: SlimTone; toneScope?: SlimToneScope; injectBaseTone?: boolean; presetId?: string },
 ): boolean {
   if (!sessionId) return false;
   const r = readSlimSessionFile(file);
@@ -171,7 +171,7 @@ export function markSlimSession(
     toneScope: binding?.toneScope === 'full' ? 'full' : 'guidance',
     injectBaseTone: binding?.injectBaseTone !== false,
     createdAt: Date.now(),
-    ...(binding?.sessionKey ? { sessionKey: binding.sessionKey } : {}),
+    ...(binding?.presetId !== undefined ? { presetId: binding.presetId } : {}),
   };
   const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
   try {

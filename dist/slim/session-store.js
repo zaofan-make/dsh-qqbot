@@ -34,8 +34,8 @@ function normBinding(v) {
     // 旧 POC 记录只有 { at } ⇒ 默认 minimal/guidance/injectBaseTone
     const tone = typeof o.tone === 'string' && TONES.includes(o.tone) ? o.tone : 'minimal';
     const toneScope = o.toneScope === 'full' ? 'full' : 'guidance';
-    const sessionKey = typeof o.sessionKey === 'string' && o.sessionKey ? o.sessionKey : undefined;
-    return { tone, toneScope, injectBaseTone: o.injectBaseTone !== false, createdAt, ...(sessionKey ? { sessionKey } : {}) };
+    const hasPreset = typeof o.presetId === 'string';
+    return { tone, toneScope, injectBaseTone: o.injectBaseTone !== false, createdAt, ...(hasPreset ? { presetId: o.presetId } : {}) };
 }
 /** 按实例分文件：`{dataRoot}/.qqbot/tool-slim-sessions/<safeId>.json`（id 空 ⇒ 退回老单文件，兼容） */
 export function slimSessionFile(dataRoot, inst) {
@@ -155,7 +155,7 @@ export function markSlimSession(file, sessionId, binding) {
         toneScope: binding?.toneScope === 'full' ? 'full' : 'guidance',
         injectBaseTone: binding?.injectBaseTone !== false,
         createdAt: Date.now(),
-        ...(binding?.sessionKey ? { sessionKey: binding.sessionKey } : {}),
+        ...(binding?.presetId !== undefined ? { presetId: binding.presetId } : {}),
     };
     const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
     try {

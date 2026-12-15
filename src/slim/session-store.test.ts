@@ -80,15 +80,15 @@ describe('复审修复回归：按实例分文件 / legacy 回退 / 三态读', 
 })
 
 
-describe('sessionKey 快照（resumeHostAgent 还原预设用）', () => {
-  it('markSlimSession 存 sessionKey ⇒ readSlimBinding found 带回它', () => {
+describe('presetId 快照（resumeHostAgent 还原预设用）', () => {
+  it('markSlimSession 存 presetId ⇒ readSlimBinding found 带回它', () => {
     const dir = mkdtempSync(join(tmpdir(), 'qqbot-slim-sk-'))
     try {
       const file = slimSessionFile(dir, { appId: 'app-sk' })
-      expect(markSlimSession(file, 'sess-sk', { tone: 'cute', toneScope: 'full', injectBaseTone: true, sessionKey: 'qqbot:app-sk:group:peer1' })).toBe(true)
+      expect(markSlimSession(file, 'sess-sk', { tone: 'cute', toneScope: 'full', injectBaseTone: true, presetId: 'qqbot:app-sk:group:peer1' })).toBe(true)
       const r = readSlimBinding(file, 'sess-sk')
       expect(r.status).toBe('found')
-      if (r.status === 'found') expect(r.binding.sessionKey).toBe('qqbot:app-sk:group:peer1')
+      if (r.status === 'found') expect(r.binding.presetId).toBe('qqbot:app-sk:group:peer1')
     } finally { try { rmSync(dir, { recursive: true, force: true }) } catch { /* ignore */ } }
   })
 

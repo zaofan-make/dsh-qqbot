@@ -4,8 +4,8 @@ export interface SlimBinding {
     toneScope: SlimToneScope;
     injectBaseTone: boolean;
     createdAt: number;
-    /** 建档时的 QQ 会话 key（供 resumeHostAgent 在「被 /new 替换掉的历史随机会话」上还原预设） */
-    sessionKey?: string;
+    /** 建档时实际生效的预设 ID（'' = 默认预设；undefined = 老快照没记录）—— 历史随机会话恢复时按它还原，不用可变的 sessionKey 反查 */
+    presetId?: string;
 }
 export type SlimSessionTable = Record<string, SlimBinding>;
 /** 按实例分文件：`{dataRoot}/.qqbot/tool-slim-sessions/<safeId>.json`（id 空 ⇒ 退回老单文件，兼容） */
@@ -59,6 +59,6 @@ export declare function markSlimSession(file: string, sessionId: string, binding
     tone?: SlimTone;
     toneScope?: SlimToneScope;
     injectBaseTone?: boolean;
-    sessionKey?: string;
+    presetId?: string;
 }): boolean;
 //# sourceMappingURL=session-store.d.ts.map
