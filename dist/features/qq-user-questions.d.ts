@@ -31,21 +31,66 @@ import type { ReplyTarget } from '@tencent-connect/qqbot-nodejs';
 import type { QQBotSender } from '../transport/outbound-buffer.js';
 import type { SessionManager } from '../session/index.js';
 import type { Logger } from '../types.js';
+/** 宿主 intent 特殊提问（如 CUA 授权审批、Plan Review）的处理策略 */
+export type IntentQuestionsMode = 'blocking' | 'auto-session' | 'web-only';
+/** 宿主 AskUserQuestionIntent 本地最小面（不强绑宿主包版本） */
+export interface QuestionIntentApproval {
+    kind: 'approval';
+    approve: string;
+    reject: string;
+    remember?: {
+        approve: string;
+        reject: string;
+    };
+    subject?: {
+        name?: string;
+        icon?: string;
+    };
+    display?: {
+        question?: Record<string, string>;
+        detail?: Record<string, string>;
+        approve?: Record<string, string>;
+    };
+}
+export interface QuestionIntentPlanReview {
+    kind: 'plan-review';
+    approve: string;
+    callId?: string;
+}
+export type QuestionIntent = QuestionIntentApproval | QuestionIntentPlanReview | {
+    kind: string;
+    [k: string]: unknown;
+};
+export interface PendingOption {
+    /** 宿主期望回传的原始 label（selected 必须回传原值） */
+    label: string;
+    /** 仅用于展示的友好文案（如 CUA 授权选项的中文显示） */
+    displayLabel?: string;
+    /** 按钮展示文案（可带短图标） */
+    buttonLabel?: string;
+    /** 点击后按钮文案 */
+    visitedLabel?: string;
+    /** QQ 按钮样式：0 灰框 / 1 蓝框 */
+    style?: 0 | 1;
+}
 interface PendingItem {
     qid: string;
     question: string;
     header: string;
     detail: string;
-    opts: Array<{
-        label: string;
-    }>;
+    opts: PendingOption[];
     /** 发起者 openid(群=member_openid, c2c=user_openid); 回调/文字兜底都校验, 防止别人代答 */
     ownerId: string;
+    /** 允许作答的显式白名单集合（如 approval 授权题仅限主人白名单）；存在时优先于 ownerId 且 fail-closed */
+    allowedIds?: Set<string>;
+    /** 宿主附带的特殊提问意图（approval / plan-review 等） */
+    intent?: QuestionIntent;
     /**
      * 抢答许可(2026-09-30 主人定): 卡片上多一个「🙋 我来回答」按钮，
      * **所有人都能点**，点一次即把回答权**转移**给点的人（`ownerId` 被改写），
      * 之后原 owner 与其他人再点都会被拒。
      * 用途：机器人把问题问错人 / 被问的人不在 / 想让"谁先看到谁答"的场景。
+     * ⚠️ intent 特殊提问（尤其是 CUA 授权审批）强制禁用抢答。
      */
     claimable?: boolean;
     /** 是否已被抢走（抢到后置 true，第二个人再点会被明确拒绝） */
@@ -80,7 +125,7 @@ interface PendingGroup {
     keys: string[];
     signal?: AbortSignal;
     onAbort?: () => void;
-    /** 该批的问题项(后台档组装回执文案要 question/header) */
+    /** 该批的问题项(后台档组装回执文案 / 超时回退要 question/header/intent) */
     items?: PendingItem[];
     /**
      * 发起该批提问的会话记录(结构化类型, 后台档事后投递用)。
@@ -100,6 +145,10 @@ interface PendingGroup {
     };
     /** true = 后台档(async): 不 resolve 宿主, 答案改了投递回会话 */
     isAsync?: boolean;
+    /** 是否包含 approval 类 intent（超时时显式回 reject 并发提醒） */
+    hasApprovalIntent?: boolean;
+    /** 幂等收尾保护（防超时/abort/作答竞态重复 resolve） */
+    settled?: boolean;
 }
 /** Web 浮层看到的待办提问(去敏) */
 export interface WebPendingQuestion {
@@ -113,6 +162,20 @@ export interface WebPendingQuestion {
     }>;
     deadlineAt: number;
 }
+/**
+ * 选项按钮 keyboard（遵守 QQ 官方 API v2 最多 5 行 × 每行 5 个 = 25 按钮上限）：
+ *  - `intent.kind === 'approval'`：禁用抢答；按 2 列对称排版（2 选项 1×2、4 选项 2×2），蓝/灰框区分允许与拒绝；
+ *  - 普通/plan-review：≤ 可用行数（4 或 5）保持每行 1 个竖排；超出时自动切多列网格（最多 5 列），
+ *    带抢答按钮时最多 4×5=20 选项 + 1 行抢答 = 正好 5 行；
+ *  - permission：私聊（c2c）统一 type=2（QQ 端不认 type=0），群聊按 allowedIds / ownerId 填 specify_user_ids。
+ */
+export declare function optionsKeyboard(item: PendingItem, token: string, ownerId?: string): {
+    content: {
+        rows: unknown[];
+    };
+};
+/** 卡片/文字提示的正文 */
+export declare function promptOf(item: PendingItem, timeoutMs: number, forCard: boolean): string;
 /** 昵称 → openid 的解析器(群聊用; 数据源=本地群成员台账) */
 export interface QuestionOwnerResolver {
     /** 昵称 → openid(命中才返回; 同名取最近发言者, 包含匹配要求唯一) */
@@ -152,6 +215,13 @@ export declare class QqUserQuestionsController {
     private readonly modeProvider;
     /** openid → 昵称（2026-10-23 主人要求：回执显示谁答的要昵称，不是裸 openid）。拿不到就回落 openid。 */
     private readonly nameResolver?;
+    /**
+     * 宿主 intent 特殊提问（如 CUA 电脑操作授权、plan-review）处理策略（现读 live 热更）：
+     *   'blocking'     = 默认：强制阻塞等待人工确认（忽略 questionsMode='async'，绝不回占位答案）
+     *   'auto-session' = 仅对 approval 类且主人亲自触发的回合自动回「本会话允许」；其余自动降级回 blocking
+     *   'web-only'     = 不在 QQ 截胡，直接 next() 交还宿主原生 Web 浮层
+     */
+    private readonly intentModeProvider;
     private readonly pending;
     constructor(manager: SessionManager, sender: QQBotSender, logger: Logger, timeoutMsProvider: () => number, 
     /**
@@ -160,7 +230,15 @@ export declare class QqUserQuestionsController {
      */
     modeProvider?: () => 'async' | 'blocking', 
     /** openid → 昵称（2026-10-23 主人要求：回执显示谁答的要昵称，不是裸 openid）。拿不到就回落 openid。 */
-    nameResolver?: ((target: ReplyTarget, openid: string) => string) | undefined);
+    nameResolver?: ((target: ReplyTarget, openid: string) => string) | undefined, 
+    /**
+     * 宿主 intent 特殊提问（如 CUA 电脑操作授权、plan-review）处理策略（现读 live 热更）：
+     *   'blocking'     = 默认：强制阻塞等待人工确认（忽略 questionsMode='async'，绝不回占位答案）
+     *   'auto-session' = 仅对 approval 类且主人亲自触发的回合自动回「本会话允许」；其余自动降级回 blocking
+     *   'web-only'     = 不在 QQ 截胡，直接 next() 交还宿主原生 Web 浮层
+     */
+    intentModeProvider?: () => IntentQuestionsMode);
+    private safeAdminOwners;
     /**
      * 群成员昵称 → openid 解析器(2026-09-24 主人需求: 提问卡片支持"昵称匹配"指定收件人)。
      * 数据源 = 本地群成员台账 `{dataRoot}/表情包/group-members.jsonl`(在群里发过言/申请过入群的人);
@@ -212,11 +290,13 @@ export declare class QqUserQuestionsController {
     handleInteraction(event: unknown, replyTarget: ReplyTarget): Promise<boolean>;
     /** 回执(QQ 直发, 失败不影响结算) */
     private receipt;
+    /** 取消整组 pending 而不 resolve（用于双发送失败后把请求交还宿主 next()） */
+    private cancelGroupWithoutResolve;
     /** 结算单个问题: 写进组, 该批全部答完 → 一次交回宿主 */
     private settleAnswer;
     /**
      * 该批提问收尾: 清定时器/监听 + 清理未答项的 pending + 按 qid 顺序组装宿主 answer。
-     * 超时/取消时未答的问题给空答案(selected: []) —— 与宿主原语义一致。
+     * 超时/取消时：approval 题显式回 `[intent.reject]`（fail-closed）；普通题给空答案 `selected: []`。
      */
     private finishGroup;
     /**
@@ -228,9 +308,9 @@ export declare class QqUserQuestionsController {
      * 投递失败只记日志, 不影响 QQ 侧回执与结算(答案不会丢在磁盘上, 但也不会重投 —— 保留 pending 语义)。
      */
     private deliverAnswers;
-    /** Web 浮层拉取待办问题列表 */
+    /** Web 浮层拉取待办问题列表（approval 题展示友好中文，结算仍回传宿主原始 label） */
     listPendingForWeb(): WebPendingQuestion[];
-    /** Web 浮层点选项: key + 选项下标 → 与 QQ 按钮同源结算(先到先得) */
+    /** Web 浮层点选项: key + 选项下标 → 与 QQ 按钮同源结算(先到先得，selected 回传原 label) */
     decideByWeb(key: string, optIdx: number): {
         ok: boolean;
         msg: string;

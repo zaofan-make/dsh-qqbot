@@ -1117,7 +1117,10 @@ export async function bootstrapGateway(
     (target, openid) => {
       try { return botplayController?.memberName(target, openid) || ''; } catch { return ''; }
     },
-
+    // 宿主 intent 特殊提问(如 CUA 操作授权 / plan-review)策略(现读 live 热更, 默认 blocking)
+    () => (config.intentQuestionsMode === 'auto-session' || config.intentQuestionsMode === 'web-only'
+      ? config.intentQuestionsMode
+      : 'blocking'),
   );
   registerQuestionController(myNs, questionController);
   trackListener((ctx as unknown as {

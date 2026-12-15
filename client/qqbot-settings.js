@@ -436,11 +436,20 @@ window.__ModuleLoader__.load({
         desc: '她调用 ask_user_question 问你或群友时怎么等答案。后台提问=卡片发出去她就能接着聊天/干活, 对方答完之后答案会作为一条"提问卡片·回执"自动送回她的会话(她正忙→插进当前回合不打断; 她闲着→叫醒她接着处理), 超时没答也会收到一条"超时未答"的回执。阻塞等待=旧行为, 她的这一回合一直挂到对方作答或超时, 期间收不了新消息。',
         fields: [
           {
-            k: 'questionsMode', kw: '提问 卡片 等待 后台 阻塞 回执 答案', t: 'radio', label: '等待方式:', def: 'async',
+            k: 'questionsMode', kw: '提问 卡片 等待 后台 阻塞 回执 答案', t: 'radio', label: '普通提问等待方式:', def: 'async',
             options: [
               { v: 'async', label: '后台提问(推荐默认: 不卡她)' },
               { v: 'blocking', label: '阻塞等待(旧行为: 她会卡住)' },
             ],
+          },
+          {
+            k: 'intentQuestionsMode', kw: '特殊提问 授权 审批 cua intent 放行 阻塞 plan 电脑 控制', t: 'radio', label: '特殊授权提问(CUA 电脑操作授权 / 方案评审):', def: 'blocking',
+            options: [
+              { v: 'blocking', label: '必须人工确认(默认: 发 QQ 授权卡，仅主人可批，绝不后台跳过)' },
+              { v: 'auto-session', label: '默认放行·仅本会话(主人本人触发的 CUA 授权自动通过，不永久记住)' },
+              { v: 'web-only', label: '仅在 Web 端审批(QQ 不截胡，交回宿主原生弹窗)' },
+            ],
+            hint: '带 intent 的授权题不能走后台占位(会被宿主当拒绝)。群聊里仅「主人白名单(groupAdmin.owners)」可审批；未配白名单或群友触发时会自动降级保护，绝不让路人越权放行。',
           },
         ],
       },
@@ -1253,6 +1262,7 @@ window.__ModuleLoader__.load({
         if (typeof o.groupPrompt !== 'string') o.groupPrompt = DEFAULT_GROUP_PROMPT
         if (o.outboundMode === 'active' || typeof o.outboundMode !== 'string') o.outboundMode = 'adaptive'
         if (o.questionsMode !== 'blocking') o.questionsMode = 'async'
+        if (o.intentQuestionsMode !== 'auto-session' && o.intentQuestionsMode !== 'web-only') o.intentQuestionsMode = 'blocking'
         return o
       }
       function load() {

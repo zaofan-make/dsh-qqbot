@@ -719,6 +719,13 @@ export interface ImQQBotConfig {
      *   'blocking' = 旧行为: 工具挂起等对方作答(或超时)才继续 —— 期间她动不了。
      */
     questionsMode?: 'async' | 'blocking';
+    /**
+     * 宿主 intent 特殊提问（如 CUA 电脑操作授权审批、plan-review 方案评审）的处理方式(2026-12-15, 默认 blocking):
+     *   'blocking'     = 强制阻塞等人工确认（忽略 questionsMode='async'，绝不回占位答案导致 CUA 被判 denied）
+     *   'auto-session' = 仅对 approval 授权题且由主人本人实时发起的回合自动放行「本会话允许」；群友/后台唤醒或 plan-review 仍降级为 blocking
+     *   'web-only'     = 不在 QQ 截胡，直接交还宿主原生 Web 弹窗
+     */
+    intentQuestionsMode?: 'blocking' | 'auto-session' | 'web-only';
     /** 出站模式: adaptive=适配主动(默认) / detail=详细主动(adaptive + 工具调用/结果推送) / active=旧全主动(兼容) / passive=全被动回复 / silent=完全不出站 / nothink=完全不思考(仅设置页可配) */
     outboundMode?: 'adaptive' | 'active' | 'passive' | 'detail' | 'silent' | 'nothink';
     /**

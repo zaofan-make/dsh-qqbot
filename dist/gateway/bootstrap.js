@@ -1117,7 +1117,11 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
         catch {
             return '';
         }
-    });
+    }, 
+    // 宿主 intent 特殊提问(如 CUA 操作授权 / plan-review)策略(现读 live 热更, 默认 blocking)
+    () => (config.intentQuestionsMode === 'auto-session' || config.intentQuestionsMode === 'web-only'
+        ? config.intentQuestionsMode
+        : 'blocking'));
     registerQuestionController(myNs, questionController);
     trackListener(ctx.on('user-questions/request', (async (request, next) => {
         if (!enableUserQuestions)

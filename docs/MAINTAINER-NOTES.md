@@ -6134,3 +6134,18 @@ getAll(scope) {
 - **单会话选择**：`choice-store.ts` → `{dataRoot}/.qqbot/slim-choices/<appId>.json`；`GET/POST/DELETE /api/qqbot-settings/session-slim`；exports 加 `./slim-choice-store`
 - **绑定**：`session-store` 的 `{at}` → `{tone,toneScope,injectBaseTone,createdAt}`（兼容旧 {at}）；`session-manager` 的 `slimAgents` WeakSet → `slimPlans` WeakMap
 - 真机待验：设置页勾开 + 选档 → 新会话 description；dock 单会话自定义；老会话不动
+
+---
+
+## §47 宿主 `intent` 特殊提问（CUA 授权 / Plan Review）适配与 5×5 按钮排版（2026-12-15）
+
+**根因**：DSH 0.3 的 CUA 电脑操作授权（`cua-app-access` / `cua-system-input`）与 Plan Mode（`plan-review`）走的不是 `approval/request`，而是带 `intent` 字段的 `user-questions/request`。此前 `qq-user-questions.ts` 未识别 `intent`，在默认 `questionsMode='async'` 下发卡后立刻把占位答案（`selected: [], custom: '（已发出提问卡片…）'`）交回宿主 ⇒ CUA 当场判 `denied`，Plan Mode 把占位文案当用户修改意见喂回模型。
+
+**收口原则**：
+- **识别与阻塞**：任何 `questions[i].intent` 非空的提问**强制 `blocking`**（忽略 `questionsMode='async'`），且禁用「🙋 我来回答」抢答按钮；QQ 卡片+纯文本双失败时清 pending 并 `return next()` 交还宿主 Web 原生弹窗。
+- **配置 `intentQuestionsMode`（默认 `'blocking'`）**：
+  - `blocking`：发 QQ 授权卡（2×2 按钮 + 宿主自带 `intent.display.zh` 中文展示，结算仍回传原英文 `option.label`）+ 同步挂 qqbot Web 浮层，超时显式回 `[intent.reject]` 并发提醒；
+  - `auto-session`：仅当 `intent.kind === 'approval'` 且 `record.turnSenderId` 命中允许审批的主人时自动回 `[intent.approve]`（**仅本会话，绝不回 `Always allow`**）；群友触发、后台唤醒或 `plan-review` 一律降级为 `blocking`；
+  - `web-only`：直接 `return next()` 交回宿主原生 Web 弹窗。
+- **权限硬约束**：`intent.kind === 'approval'` 绝不用 `resolveCardOwner`；群聊仅 `groupAdmin.owners` 可批（未配白名单直接交回 `next()`，绝不退化成全员可点）；私聊配了白名单时同样仅放行主人；禁止把自由文本结算为 `custom`（防误判 `denied`）。
+- **按钮上限升级**：按官方 API v2 5 行 × 5 列 = 25 按钮上限，普通题 ≤4/5 项保持竖排，超出自动切多列网格（有抢答行时最多 4×5=20 项，无抢答 5×5=25 项）。
