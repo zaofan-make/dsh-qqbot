@@ -214,33 +214,54 @@ describe('QqUserQuestionsController — intent 特殊提问适配', () => {
     expect(sentCards).toHaveLength(0);
   });
 
-  it('私聊只配了群 openid（与私聊 user_openid 命名空间不同）时：手动 blocking 正常发卡可批；auto-session 安全降级为 blocking', async () => {
-    const { agent, controller, sentCards, record } = makeEnv({
+  it('私聊未在 groupAdmin.owners 白名单内（无关用户或未配私聊 openid）时，approval 题严格交回 Web，不发私聊审批卡', async () => {
+    const { agent, controller, sentCards } = makeEnv({
       scope: 'c2c',
-      targetId: 'c2c-user-openid',
-      senderId: 'c2c-user-openid',
-      turnSenderId: 'c2c-user-openid',
-      owners: ['group-member-openid-only'],
+      targetId: 'stranger-c2c-openid',
+      senderId: 'stranger-c2c-openid',
+      turnSenderId: 'stranger-c2c-openid',
+      owners: ['owner-group-openid'],
+      intentMode: 'blocking',
+    });
+    const next = vi.fn(async () => ({ answers: [{ id: 'cua-app-access', selected: ['Deny'] }] }));
+    const res = await controller.request({ agent, questions: [cuaAppAccessQuestion(true)] }, next);
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(sentCards).toHaveLength(0);
+    expect(res).toEqual({ answers: [{ id: 'cua-app-access', selected: ['Deny'] }] });
+  });
+
+  it('私聊已显式配置在 groupAdmin.owners 白名单内的主人，blocking 可手动审批且 auto-session 可自动放行（仅本会话）', async () => {
+    // 1) blocking：已确认私聊主人正常发卡并点按钮通过
+    const envBlock = makeEnv({
+      scope: 'c2c',
+      targetId: 'owner-c2c-openid',
+      senderId: 'owner-c2c-openid',
+      turnSenderId: 'owner-c2c-openid',
+      owners: ['owner-group-openid', 'owner-c2c-openid'],
+      intentMode: 'blocking',
+    });
+    const p = envBlock.controller.request({ agent: envBlock.agent, questions: [cuaAppAccessQuestion(true)] }, vi.fn());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(envBlock.sentCards).toHaveLength(1);
+    const allowData = (envBlock.sentCards[0]!.keyboard.content.rows[0]!.buttons[0]!.action as { data: string }).data;
+    await envBlock.controller.handleInteraction({
+      data: { type: 11, resolved: { button_data: allowData } },
+      user_openid: 'owner-c2c-openid',
+    }, envBlock.record.replyTarget);
+    expect(await p).toEqual({ answers: [{ id: 'cua-app-access', selected: ['Allow for this session'] }] });
+
+    // 2) auto-session：已确认私聊主人实时回合自动回「本会话允许」
+    const envAuto = makeEnv({
+      scope: 'c2c',
+      targetId: 'owner-c2c-openid',
+      senderId: 'owner-c2c-openid',
+      turnSenderId: 'owner-c2c-openid',
+      owners: ['owner-group-openid', 'owner-c2c-openid'],
       intentMode: 'auto-session',
     });
-    const next = vi.fn(async () => ({ answers: [] }));
-    let resolved: unknown = null;
-    const promise = controller.request({ agent, questions: [cuaAppAccessQuestion(true)] }, next).then((v) => { resolved = v; return v; });
-    await vi.advanceTimersByTimeAsync(0);
-
-    // 未在白名单的私聊 openid 不会自动放行，但会在私聊发卡由本人手动确认（不踢回 Web）
-    expect(next).not.toHaveBeenCalled();
-    expect(resolved).toBeNull();
-    expect(sentCards).toHaveLength(1);
-
-    const allowData = (sentCards[0]!.keyboard.content.rows[0]!.buttons[0]!.action as { data: string }).data;
-    await controller.handleInteraction({
-      data: { type: 11, resolved: { button_data: allowData } },
-      user_openid: 'c2c-user-openid',
-    }, record.replyTarget);
-    expect(await promise).toEqual({
-      answers: [{ id: 'cua-app-access', selected: ['Allow for this session'] }],
-    });
+    const autoAns = await envAuto.controller.request({ agent: envAuto.agent, questions: [cuaAppAccessQuestion(true)] }, vi.fn());
+    expect(autoAns).toEqual({ answers: [{ id: 'cua-app-access', selected: ['Allow for this session'] }] });
+    expect(envAuto.sentCards).toHaveLength(0);
   });
 
   it('plan-review 强制 blocking、不受 auto-session 自动放行、且允许 /答 自由文本透传 custom', async () => {

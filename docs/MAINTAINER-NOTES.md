@@ -6147,5 +6147,5 @@ getAll(scope) {
   - `blocking`：发 QQ 授权卡（2×2 按钮 + 宿主自带 `intent.display.zh` 中文展示，结算仍回传原英文 `option.label`）+ 同步挂 qqbot Web 浮层，超时显式回 `[intent.reject]` 并发提醒；
   - `auto-session`：仅当 `intent.kind === 'approval'` 且 `record.turnSenderId` 命中允许审批的主人时自动回 `[intent.approve]`（**仅本会话，绝不回 `Always allow`**）；群友触发、后台唤醒或 `plan-review` 一律降级为 `blocking`；
   - `web-only`：直接 `return next()` 交回宿主原生 Web 弹窗。
-- **权限硬约束**：`intent.kind === 'approval'` 绝不用 `resolveCardOwner`；群聊仅 `groupAdmin.owners` 可批（未配白名单直接交回 `next()`，绝不退化成全员可点）；私聊配了白名单时同样仅放行主人；禁止把自由文本结算为 `custom`（防误判 `denied`）。
+- **权限硬约束**：`intent.kind === 'approval'` 绝不用 `resolveCardOwner`，无论群聊还是私聊均严格仅认 `groupAdmin.owners`（未配置或私聊 `user_openid` 不在白名单内一律 fail-closed 交回 `next()` 给 Web 端，绝不把任意私聊用户加入审批白名单；群与私聊 openid 命名空间不同，需分别 `/bot-me` 加入白名单）；禁止把自由文本结算为 `custom`（防误判 `denied`）。
 - **按钮上限升级**：按官方 API v2 5 行 × 5 列 = 25 按钮上限，普通题 ≤4/5 项保持竖排，超出自动切多列网格（有抢答行时最多 4×5=20 项，无抢答 5×5=25 项）。

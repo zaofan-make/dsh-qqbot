@@ -546,24 +546,23 @@ export class QqUserQuestionsController {
         let owner = '';
         let allowedIds;
         if (isApproval) {
-            // ★ 安全硬约束（CUA 等高危操作授权）：绝不用 resolveCardOwner（会绑到路人群友），绝不开抢答！
+            // ★ 安全硬约束（CUA 等高危操作授权）：绝不用 resolveCardOwner，绝不开抢答；
+            //   无论群聊还是私聊，均严格仅认显式配置的主人白名单 groupAdmin.owners（对齐 commands/auth.ts）。
+            //   注意：QQ 群聊的 member_openid 与私聊的 user_openid 命名空间不同，无法凭未入白名单的私聊 openid 推定为主人；
+            //   未配置白名单或私聊对方不在白名单内 ⇒ fail-closed 交回宿主 Web 端审批。
             const adminOwners = this.safeAdminOwners();
-            if (!isC2C && adminOwners.length === 0) {
-                this.logger.warn('[qq-questions] 群聊收到 approval 授权题但未配置 groupAdmin.owners，为防路人越权审批已交回 Web 端');
+            if (adminOwners.length === 0) {
+                this.logger.warn('[qq-questions] 收到 approval 授权题但未配置 groupAdmin.owners，为防越权审批已交回 Web 端（请在群聊/私聊分别发 /bot-me 获取 openid 填入白名单）');
                 return next();
             }
-            // ★ 复审修（M1 对齐 qq-approval.ts）：QQ 群聊的 member_openid 与私聊的 user_openid 命名空间不同，
-            //   若只配了群 openid，私聊用 owners 反筛会把主人自己的私聊审批全部踢回 Web。
-            //   因此手动审批口径与 qq-approval.ts 一致：私聊允许 [c2cPeer, ...adminOwners]；群聊严格仅认 adminOwners。
-            const deciders = isC2C
-                ? Array.from(new Set([c2cPeer, ...adminOwners].filter(Boolean)))
-                : adminOwners;
-            if (deciders.length === 0)
+            if (isC2C && (!c2cPeer || !adminOwners.includes(c2cPeer))) {
+                this.logger.warn('[qq-questions] 私聊对方不在 groupAdmin.owners 内（注意：私聊 user_openid 与群 member_openid 不同，可在私聊发 /bot-me 加入白名单），approval 授权题已交回 Web 端');
                 return next();
-            allowedIds = new Set(deciders);
-            owner = deciders[0];
-            // 可选档位 auto-session：仅当本回合由白名单主人参与（私聊未配白名单时认私聊本人），且每题都是有效 approval，
-            // 才自动回「本会话允许」（绝不回 Always allow 避免永久写盘；路人/后台唤醒或私聊未入白名单均安全降级回 blocking）。
+            }
+            allowedIds = new Set(adminOwners);
+            owner = isC2C ? c2cPeer : adminOwners[0];
+            // 可选档位 auto-session：仅当本回合由白名单主人参与（record.turnSenderId 在白名单内），且每题都是有效 approval，
+            // 才自动回「本会话允许」（绝不回 Always allow 避免永久写盘；路人/后台唤醒一律安全降级回 blocking）。
             const allApprovalValid = parsed.every((q) => {
                 if (!isApprovalIntent(q.intent) || !q.intent.approve)
                     return false;
@@ -571,9 +570,7 @@ export class QqUserQuestionsController {
             });
             if (intentMode === 'auto-session' && allApprovalValid) {
                 const turnSender = String(record.turnSenderId ?? '').trim();
-                const callerAuthorized = Boolean(turnSender) && (adminOwners.length > 0
-                    ? adminOwners.includes(turnSender)
-                    : (isC2C && turnSender === c2cPeer));
+                const callerAuthorized = Boolean(turnSender) && allowedIds.has(turnSender);
                 if (callerAuthorized) {
                     const answers = parsed.map((q) => ({
                         id: q.qid,
@@ -590,9 +587,9 @@ export class QqUserQuestionsController {
                     catch { /* ignore */ }
                     return { answers };
                 }
-                this.logger.info('[qq-questions] approval 触发源非白名单主人实时回合（路人/后台唤醒/私聊 openid 未入白名单），auto-session 自动降级为 blocking 人工审批');
+                this.logger.info('[qq-questions] approval 触发源非白名单主人实时回合（路人/后台唤醒），auto-session 自动降级为 blocking 人工审批');
             }
-            this.logger.info(`QQ approval-question deciders: ${deciders.map((x) => x.slice(0, 8) + '…').join(', ')}`);
+            this.logger.info(`QQ approval-question deciders: ${adminOwners.map((x) => x.slice(0, 8) + '…').join(', ')}`);
         }
         else {
             // 卡片可点人: 从最近真人消息解析——被点名的最后一人(@)优先, 其次消息发送者壳, 回落会话发起者
