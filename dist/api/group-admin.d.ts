@@ -114,9 +114,14 @@ export declare class GroupAdminClient {
     private readonly devQuotaInflight;
     private readonly devQuotaReqGen;
     private readonly devQuotaGroupGen;
-    /** 无接口权限（11253/11703）端点级冷却，避免未进白名单的机器人逐群反复试探 */
+    /** 实例内全局单调递增代次序号：即使 Map 裁剪旧条目，新代次也绝不会与在途旧请求发生碰撞复用 */
+    private nextGenSeq;
+    /** 无接口权限（11253/11703）端点级冷却（30 分钟），避免未进白名单的机器人逐群反复试探 */
     private groupInfoDeniedUntil;
     private memberInfoDeniedUntil;
+    /** 429 限流端点级短冷却（60 秒），与 11253 权限拒绝严格分开，不把临时限流误判为 30 分钟无权限 */
+    private groupInfoRateLimitedUntil;
+    private memberInfoRateLimitedUntil;
     constructor(opts: GroupAdminOptions);
     private gate;
     private call;

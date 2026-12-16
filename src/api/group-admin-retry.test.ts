@@ -516,4 +516,74 @@ describe('GroupAdminClient 429/5xx 重试与 API v2 新能力', () => {
       vi.useRealTimers();
     }
   });
+
+  it('11253 与 429 严格分离：群 B 不被 429 拖成 30 分钟负缓存，且迟到成功不清除更新的 429 冷却', async () => {
+    vi.useFakeTimers();
+    try {
+      let resolveSlowB!: (res: Response) => void;
+      let phase = 1;
+      let memCallsG2 = 0;
+      vi.stubGlobal('fetch', vi.fn(async (url: string | URL) => {
+        const u = String(url);
+        if (u.includes('getAppAccessToken')) {
+          return new Response(JSON.stringify({ access_token: 'tk', expires_in: 7200 }), { status: 200 });
+        }
+        if (u.includes('/v2/groups/G_SLOW_B/info')) {
+          return await new Promise<Response>((r) => { resolveSlowB = r; });
+        }
+        if (u.includes('/v2/groups/G_RL_A/info')) {
+          return new Response(JSON.stringify({ code: 429, message: 'rate limit' }), {
+            status: 429,
+            headers: { 'retry-after': '0' },
+          });
+        }
+        if (u.includes('/v2/groups/G_AFTER_RL/info')) {
+          return new Response(JSON.stringify({ owner_openid: 'DEV_OK' }), { status: 200 });
+        }
+        if (u.includes('/v2/groups/G_MIX1/info') || u.includes('/v2/groups/G_MIX2/info')) {
+          return new Response(JSON.stringify({ code: 11253, message: 'no perm' }), { status: 403 });
+        }
+        if (u.includes('/v2/groups/G_MIX1/members/')) {
+          return new Response(JSON.stringify({ code: 429, message: 'rate limit' }), {
+            status: 429,
+            headers: { 'retry-after': '0' },
+          });
+        }
+        if (u.includes('/v2/groups/G_MIX2/members/')) {
+          memCallsG2 += 1;
+          return new Response(JSON.stringify({ member_role: phase >= 2 ? 'admin' : 'member' }), { status: 200 });
+        }
+        return new Response('{}', { status: 200 });
+      }));
+
+      // ① 迟到的成功响应不得清除请求期间新增的 429 冷却
+      const c1 = createClient();
+      const pSlowB = c1.probeDeveloperHighQuota('G_SLOW_B', 'DEV_OK');
+      await vi.waitFor(() => expect(typeof resolveSlowB).toBe('function'));
+      const pRlA = c1.probeDeveloperHighQuota('G_RL_A', 'DEV_OK');
+      await vi.runAllTimersAsync();
+      await pRlA;
+      // 此时 G_SLOW_B 才成功返回 → 不能清掉 G_RL_A 刚设的 60s 冷却
+      resolveSlowB(new Response(JSON.stringify({ owner_openid: 'DEV_OK' }), { status: 200 }));
+      expect(await pSlowB).toBe(true);
+      // 立即探 G_AFTER_RL：/info 仍处于冷却期内被跳过
+      expect(await c1.probeDeveloperHighQuota('G_AFTER_RL', 'DEV_OK')).toBe(false);
+
+      // ② /info=11253 + /members=429 时，G_MIX2 只缓存 60s（非 30 分钟），冷却后能重新探测成功
+      const c2 = createClient();
+      const pMix1 = c2.probeDeveloperHighQuota('G_MIX1', 'DEV_X');
+      await vi.runAllTimersAsync();
+      expect(await pMix1).toBe(false);
+      // 紧接着探 G_MIX2：/info 命中 11253 冷却，/members 命中 429 冷却 → 只缓 60s
+      expect(await c2.probeDeveloperHighQuota('G_MIX2', 'DEV_X')).toBe(false);
+      expect(memCallsG2).toBe(0);
+      // 61 秒后 /members 冷却和 G_MIX2 负缓存都过期 → 再次探测命中 admin
+      phase = 2;
+      await vi.advanceTimersByTimeAsync(61_000);
+      expect(await c2.probeDeveloperHighQuota('G_MIX2', 'DEV_X')).toBe(true);
+      expect(memCallsG2).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

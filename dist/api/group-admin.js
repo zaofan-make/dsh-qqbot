@@ -292,9 +292,14 @@ export class GroupAdminClient {
     devQuotaInflight = new Map();
     devQuotaReqGen = new Map();
     devQuotaGroupGen = new Map();
-    /** 无接口权限（11253/11703）端点级冷却，避免未进白名单的机器人逐群反复试探 */
+    /** 实例内全局单调递增代次序号：即使 Map 裁剪旧条目，新代次也绝不会与在途旧请求发生碰撞复用 */
+    nextGenSeq = 0;
+    /** 无接口权限（11253/11703）端点级冷却（30 分钟），避免未进白名单的机器人逐群反复试探 */
     groupInfoDeniedUntil = 0;
     memberInfoDeniedUntil = 0;
+    /** 429 限流端点级短冷却（60 秒），与 11253 权限拒绝严格分开，不把临时限流误判为 30 分钟无权限 */
+    groupInfoRateLimitedUntil = 0;
+    memberInfoRateLimitedUntil = 0;
     constructor(opts) {
         this.opts = opts;
         this.gates = Object.fromEntries(Object.entries(FEATURE_GATES).map(([k, v]) => [k, opts.featureOverrides?.[k] ?? v.open]));
@@ -625,8 +630,9 @@ export class GroupAdminClient {
         }
         let p = opts?.force ? undefined : this.botStateInflight.get(id);
         if (!p) {
-            const reqGen = (this.botStateReqGen.get(id) ?? 0) + 1;
+            const reqGen = ++this.nextGenSeq;
             this.botStateReqGen.set(id, reqGen);
+            pruneMapHead(this.botStateReqGen, DEV_QUOTA_CACHE_MAX);
             const req = this.call('GET', `/v2/groups/${encodeURIComponent(id)}/bot_state`).then((r) => {
                 // 仅允许当前最新代次的请求写入缓存，避免先发后到的旧请求覆盖 force 刷新结果
                 if (this.botStateReqGen.get(id) === reqGen) {
@@ -659,7 +665,7 @@ export class GroupAdminClient {
         const id = String(gid ?? '').trim();
         if (!id)
             return;
-        this.botStateReqGen.set(id, (this.botStateReqGen.get(id) ?? 0) + 1);
+        this.botStateReqGen.set(id, ++this.nextGenSeq);
         pruneMapHead(this.botStateReqGen, DEV_QUOTA_CACHE_MAX);
         this.botStateCache.delete(id);
         this.botStateInflight.delete(id);
@@ -692,66 +698,98 @@ export class GroupAdminClient {
         }
         let p = opts?.force ? undefined : this.devQuotaInflight.get(key);
         if (!p) {
-            const reqGen = (this.devQuotaReqGen.get(key) ?? 0) + 1;
+            const reqGen = ++this.nextGenSeq;
             this.devQuotaReqGen.set(key, reqGen);
             pruneMapHead(this.devQuotaReqGen, DEV_QUOTA_CACHE_MAX);
             const groupGen = this.devQuotaGroupGen.get(g) ?? 0;
             const req = (async () => {
                 let highQuota = false;
                 let definitive = false;
-                let allDenied = true;
+                let infoDenied = false;
+                let memberDenied = false;
+                let infoKnownOtherOwner = false;
+                let sawRateLimit = false;
                 // ① GET /v2/groups/{gid}/info（30 QPS）：2026-12-11 起含 owner_openid
-                if (opts?.force || Date.now() >= this.groupInfoDeniedUntil) {
+                const now1 = Date.now();
+                if (!opts?.force && now1 < this.groupInfoDeniedUntil) {
+                    infoDenied = true;
+                }
+                else if (!opts?.force && now1 < this.groupInfoRateLimitedUntil) {
+                    sawRateLimit = true;
+                }
+                else {
+                    const infoDeniedAtStart = this.groupInfoDeniedUntil;
+                    const infoRlAtStart = this.groupInfoRateLimitedUntil;
                     const infoRes = await this.getGroupInfo(g);
                     if (infoRes.ok) {
-                        this.groupInfoDeniedUntil = 0;
-                        allDenied = false;
+                        // 仅清除本次请求开始前已存在的旧冷却，绝不抹掉并发期间其它探测新增的冷却
+                        if (this.groupInfoDeniedUntil === infoDeniedAtStart)
+                            this.groupInfoDeniedUntil = 0;
+                        if (this.groupInfoRateLimitedUntil === infoRlAtStart)
+                            this.groupInfoRateLimitedUntil = 0;
                         const groupOwner = String(infoRes.data?.owner_openid ?? '').trim();
                         if (groupOwner && groupOwner === o) {
                             highQuota = true;
                             definitive = true;
                         }
+                        else if (groupOwner) {
+                            infoKnownOtherOwner = true;
+                        }
                     }
                     else if (BOT_STATE_DENIED_CODES.has(infoRes.err.code)) {
-                        this.groupInfoDeniedUntil = Date.now() + BOT_STATE_DENIED_TTL_MS;
+                        infoDenied = true;
+                        this.groupInfoDeniedUntil = Math.max(this.groupInfoDeniedUntil, Date.now() + BOT_STATE_DENIED_TTL_MS);
                     }
-                    else {
-                        if (infoRes.err.code === '429') {
-                            this.groupInfoDeniedUntil = Math.max(this.groupInfoDeniedUntil, Date.now() + BOT_STATE_FAIL_TTL_MS);
-                        }
-                        allDenied = false;
+                    else if (infoRes.err.code === '429') {
+                        sawRateLimit = true;
+                        this.groupInfoRateLimitedUntil = Math.max(this.groupInfoRateLimitedUntil, Date.now() + BOT_STATE_FAIL_TTL_MS);
                     }
                 }
                 // ② 未确认群主 → 试探 GET /v2/groups/{gid}/members/{ownerOpenid} 判 admin/owner
-                if (!highQuota && (opts?.force || Date.now() >= this.memberInfoDeniedUntil)) {
-                    const memRes = await this.call('GET', `/v2/groups/${encodeURIComponent(g)}/members/${encodeURIComponent(o)}`);
-                    if (memRes.ok) {
-                        this.memberInfoDeniedUntil = 0;
-                        allDenied = false;
-                        definitive = true;
-                        const role = String(memRes.data?.member_role ?? '').trim().toLowerCase();
-                        if (role === 'owner' || role === 'admin')
-                            highQuota = true;
+                if (!highQuota) {
+                    const now2 = Date.now();
+                    if (!opts?.force && now2 < this.memberInfoDeniedUntil) {
+                        memberDenied = true;
                     }
-                    else if (BOT_STATE_DENIED_CODES.has(memRes.err.code)) {
-                        this.memberInfoDeniedUntil = Date.now() + BOT_STATE_DENIED_TTL_MS;
+                    else if (!opts?.force && now2 < this.memberInfoRateLimitedUntil) {
+                        sawRateLimit = true;
                     }
                     else {
-                        if (memRes.err.code === '429') {
-                            this.memberInfoDeniedUntil = Math.max(this.memberInfoDeniedUntil, Date.now() + BOT_STATE_FAIL_TTL_MS);
+                        const memDeniedAtStart = this.memberInfoDeniedUntil;
+                        const memRlAtStart = this.memberInfoRateLimitedUntil;
+                        const memRes = await this.call('GET', `/v2/groups/${encodeURIComponent(g)}/members/${encodeURIComponent(o)}`);
+                        if (memRes.ok) {
+                            if (this.memberInfoDeniedUntil === memDeniedAtStart)
+                                this.memberInfoDeniedUntil = 0;
+                            if (this.memberInfoRateLimitedUntil === memRlAtStart)
+                                this.memberInfoRateLimitedUntil = 0;
+                            definitive = true;
+                            const role = String(memRes.data?.member_role ?? '').trim().toLowerCase();
+                            if (role === 'owner' || role === 'admin')
+                                highQuota = true;
+                        }
+                        else if (BOT_STATE_DENIED_CODES.has(memRes.err.code)) {
+                            memberDenied = true;
+                            this.memberInfoDeniedUntil = Math.max(this.memberInfoDeniedUntil, Date.now() + BOT_STATE_DENIED_TTL_MS);
+                        }
+                        else if (memRes.err.code === '429') {
+                            sawRateLimit = true;
+                            this.memberInfoRateLimitedUntil = Math.max(this.memberInfoRateLimitedUntil, Date.now() + BOT_STATE_FAIL_TTL_MS);
                         }
                         else if (MEMBER_NOT_FOUND_CODES.has(memRes.err.code)) {
                             // 明确不在该群 / 资源不存在 → 确凿负结果缓存 10 分钟，避免活跃群每 60s 反复打 30 QPM 的 /members
                             definitive = true;
                         }
-                        allDenied = false;
                     }
                 }
                 // 仅允许最新代次且未在期间被 GROUP_MEMBER_ROLE_CHANGE 失效的探测写缓存
                 if (this.devQuotaReqGen.get(key) === reqGen && (this.devQuotaGroupGen.get(g) ?? 0) === groupGen) {
-                    const ttl = definitive
+                    // 1) 确凿结论 或 /info 确认他人为群主且 /members 无白名单权限（非 429）→ 缓存 10 分钟，避免每 60s 空刷 /info
+                    // 2) 两端点均无白名单权限（11253/11703，且非 429 临时冷却）→ 缓存 30 分钟
+                    // 3) 429 或其它瞬时错误 → 仅缓存 60 秒以便端点恢复后尽快重探
+                    const ttl = definitive || (infoKnownOtherOwner && memberDenied && !sawRateLimit)
                         ? DEV_QUOTA_CACHE_TTL_MS
-                        : allDenied
+                        : (infoDenied && memberDenied && !sawRateLimit)
                             ? BOT_STATE_DENIED_TTL_MS
                             : BOT_STATE_FAIL_TTL_MS;
                     this.devQuotaCache.delete(key);
@@ -773,7 +811,7 @@ export class GroupAdminClient {
         const g = String(gid ?? '').trim();
         if (!g)
             return;
-        this.devQuotaGroupGen.set(g, (this.devQuotaGroupGen.get(g) ?? 0) + 1);
+        this.devQuotaGroupGen.set(g, ++this.nextGenSeq);
         pruneMapHead(this.devQuotaGroupGen, DEV_QUOTA_CACHE_MAX);
         const prefix = `${g}\u0000`;
         for (const k of this.devQuotaCache.keys()) {
@@ -795,16 +833,12 @@ export class GroupAdminClient {
         if (!g || !o)
             return;
         const key = `${g}\u0000${o}`;
-        this.devQuotaReqGen.set(key, (this.devQuotaReqGen.get(key) ?? 0) + 1);
+        this.devQuotaReqGen.set(key, ++this.nextGenSeq);
+        pruneMapHead(this.devQuotaReqGen, DEV_QUOTA_CACHE_MAX);
         this.devQuotaInflight.delete(key);
         this.devQuotaCache.delete(key);
         this.devQuotaCache.set(key, { highQuota: false, expireAt: Date.now() + BOT_STATE_DENIED_TTL_MS });
-        while (this.devQuotaCache.size > DEV_QUOTA_CACHE_MAX) {
-            const oldest = this.devQuotaCache.keys().next().value;
-            if (oldest === undefined)
-                break;
-            this.devQuotaCache.delete(oldest);
-        }
+        pruneMapHead(this.devQuotaCache, DEV_QUOTA_CACHE_MAX);
     }
     /**
      * 私聊「对方正在输入…」状态（POST /v2/users/{user_openid}/messages，msg_type=6 + input_notify）。

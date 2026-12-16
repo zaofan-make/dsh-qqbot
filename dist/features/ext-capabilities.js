@@ -51,7 +51,7 @@ import { SettingsReader } from '../model/settings-reader.js';
 import { nsPathsOf, DEFAULT_NS } from './ns-guard.js';
 import { dshHomePath, resolveProfileName } from '../shared/utils.js';
 import { getSessionPrompt, setSessionPrompt, listSessionPrompts } from './session-prompt-store.js';
-import { buildGatewayEventScope, registerGatewayEventListener } from './ext-gateway-events.js';
+import { buildGatewayEventScope, getActiveGatewayOwner, isGatewayOwnerActive, registerGatewayEventListener, } from './ext-gateway-events.js';
 // ── 自带 token 管理（不依赖 groupAdmin 开关，第三方用户也能用）──────────────
 //   key = appId；value = { token, expireAt }。token 官方有效期 ~7200s，这里按 60s 余量提前过期。
 const tokenCache = new Map();
@@ -98,6 +98,13 @@ export function makeExtCaps(deps) {
     const appId = String(deps.appId ?? '').trim();
     const appSecret = String(deps.appSecret ?? '');
     const actorOpenid = String(deps.actorOpenid ?? '');
+    // 签发本能力包时捕获当前实例网关代次：热重建/卸载后自动撤销旧能力包的延迟 onGatewayEvent / silentTo 权限
+    const issuedGwScope = buildGatewayEventScope({
+        settingsNs: deps.settingsNs ?? deps.config?.settingsNs,
+        appId,
+        dataRoot: deps.dataRoot,
+    });
+    const issuedGatewayOwner = getActiveGatewayOwner(issuedGwScope);
     /**
      * 主人判定：**优先采用调用方按「当前发言人」算好的结果**（2026-12-06 CodeRabbit Major）。
      *
@@ -925,8 +932,21 @@ export function makeExtCaps(deps) {
             // ② 兜底：经 session-registry 反查已活跃的会话记录，走 safeAppendUserMessage（回合安全、不唤醒）
             //    多实例隔离（§26.3/§26.4）：指定了 explicitNs 时严格只匹配该 settingsNs（不跨 ns 按 appId 借用其它实例）；
             //    无 explicitNs 时按 appId 匹配；仅剩 dataRoot 且命中多个实例时 fail-closed。
+            //    跨代防护：签发本能力包的网关代次若已卸载/热重建，拒绝向后继实例写入。
+            if (issuedGatewayOwner !== undefined && !isGatewayOwnerActive(issuedGwScope, issuedGatewayOwner)) {
+                noteDeliver('silentTo', false, new Error('签发本能力包的网关代次已卸载，拒绝跨代静默写入'));
+                return false;
+            }
             try {
-                const reg = await import('./session-registry.js');
+                // 先完成动态导入再查会话记录：确保「查到会话 → 调用 safeAppendUserMessage」之间零 await，防止 /new 换代误写旧会话
+                const [reg, hub] = await Promise.all([
+                    import('./session-registry.js'),
+                    import('./group-hub.js'),
+                ]);
+                if (issuedGatewayOwner !== undefined && !isGatewayOwnerActive(issuedGwScope, issuedGatewayOwner)) {
+                    noteDeliver('silentTo', false, new Error('签发本能力包的网关代次已卸载，拒绝跨代静默写入'));
+                    return false;
+                }
                 let rec;
                 const explicitNs = String(deps.settingsNs ?? deps.config?.settingsNs ?? '').trim();
                 const rawRoot = String(deps.dataRoot ?? '').trim();
@@ -973,7 +993,6 @@ export function makeExtCaps(deps) {
                     noteDeliver('silentTo', false, new Error(`未找到活跃会话 (${sc}:${pid})`));
                     return false;
                 }
-                const hub = await import('./group-hub.js');
                 const res = await hub.safeAppendUserMessage(rec.agent, t, logger ?? { info() { }, warn() { }, error() { }, debug() { } });
                 const ok = res === 'ok';
                 if (!ok)
@@ -1023,19 +1042,22 @@ export function makeExtCaps(deps) {
                     return () => { };
                 }
             }
-            const gwScope = buildGatewayEventScope({
-                settingsNs: deps.settingsNs ?? deps.config?.settingsNs,
-                appId,
-                dataRoot: deps.dataRoot,
-            });
-            if (!gwScope.settingsNs && !gwScope.appId && !gwScope.dataRoot) {
+            if (!issuedGwScope.settingsNs && !issuedGwScope.appId && !issuedGwScope.dataRoot) {
                 noteDeliver('onGatewayEvent', false, new Error('缺少实例标识（settingsNs/appId/dataRoot），无法订阅网关事件'));
                 return () => { };
             }
+            if (issuedGatewayOwner !== undefined && !isGatewayOwnerActive(issuedGwScope, issuedGatewayOwner)) {
+                noteDeliver('onGatewayEvent', false, new Error('签发本能力包的网关代次已卸载，拒绝延迟订阅'));
+                return () => { };
+            }
             try {
-                return registerGatewayEventListener(gwScope, types, wrappedHandler, {
+                return registerGatewayEventListener(issuedGwScope, types, wrappedHandler, {
                     logger,
                     label: selfNow() || kind || 'ext',
+                    ...(issuedGatewayOwner !== undefined ? { ownerToken: issuedGatewayOwner } : {}),
+                    onReject: (reason) => {
+                        noteDeliver('onGatewayEvent', false, new Error(reason));
+                    },
                 });
             }
             catch (err) {

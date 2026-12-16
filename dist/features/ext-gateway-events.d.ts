@@ -48,6 +48,10 @@ export declare const MAX_LISTENERS_PER_BUCKET = 128;
 export declare function resolveGatewayEventBucketKey(scope: GatewayEventScope | undefined): string;
 /** 登记指定实例当前活跃的网关代次（bootstrapGateway 启动时调用）。 */
 export declare function setActiveGatewayOwner(scope: GatewayEventScope, ownerToken: unknown): void;
+/** 读取指定实例当前活跃的网关代次（makeExtCaps 签发能力包时捕获，用于热重建后撤销旧能力包）。 */
+export declare function getActiveGatewayOwner(scope: GatewayEventScope): unknown;
+/** 判断指定代次是否仍是该实例当前活跃的网关代次。 */
+export declare function isGatewayOwnerActive(scope: GatewayEventScope, ownerToken: unknown): boolean;
 /**
  * 订阅指定实例的 QQ 网关 rawEvent。
  * @param scope 实例标识 `{ settingsNs, appId, dataRoot }`（或兼容单测的 dataRoot 字符串）
@@ -58,6 +62,7 @@ export declare function registerGatewayEventListener(scope: GatewayEventScope, t
     logger?: Logger;
     ownerToken?: unknown;
     label?: string;
+    onReject?: (reason: string) => void;
 }): () => void;
 /**
  * 将一条 QQ 网关 rawEvent 派发给当前实例的所有匹配扩展监听器。

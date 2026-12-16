@@ -392,13 +392,19 @@ export async function runStartupHooks(opts: RunStartupHooksOptions): Promise<Hoo
         handler: (eventType: string, data: unknown) => unknown | Promise<unknown>,
       ): (() => void) => {
         if (isOwnerDisposed(hk(opts.dataRoot), opts.ownerToken)) {
-          return () => { /* 本代已卸载，拒绝挂新监听 */ };
+          // 抛给外层 makeExtCaps.onGatewayEvent 的 try/catch，统一记录 noteDeliver('onGatewayEvent', false, err) 并返回 noop
+          throw new Error('本代启动钩子已卸载，拒绝注册新的网关事件监听');
         }
+        let rejectedReason = '';
         const off = registerGatewayEventListener(gwScope, types, handler, {
           logger,
           ownerToken: opts.ownerToken,
           label: f,
+          onReject: (reason) => { rejectedReason = reason; },
         });
+        if (rejectedReason) {
+          throw new Error(rejectedReason);
+        }
         registerDispose(off);
         return off;
       };

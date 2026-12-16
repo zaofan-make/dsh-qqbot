@@ -108,6 +108,19 @@ export function setActiveGatewayOwner(scope: GatewayEventScope, ownerToken: unkn
   else activeOwnerByKey.set(key, ownerToken);
 }
 
+/** 读取指定实例当前活跃的网关代次（makeExtCaps 签发能力包时捕获，用于热重建后撤销旧能力包）。 */
+export function getActiveGatewayOwner(scope: GatewayEventScope): unknown {
+  const key = resolveGatewayEventBucketKey(scope);
+  return key ? activeOwnerByKey.get(key) : undefined;
+}
+
+/** 判断指定代次是否仍是该实例当前活跃的网关代次。 */
+export function isGatewayOwnerActive(scope: GatewayEventScope, ownerToken: unknown): boolean {
+  if (ownerToken === undefined) return true;
+  const key = resolveGatewayEventBucketKey(scope);
+  return Boolean(key) && activeOwnerByKey.get(key) === ownerToken;
+}
+
 /**
  * 订阅指定实例的 QQ 网关 rawEvent。
  * @param scope 实例标识 `{ settingsNs, appId, dataRoot }`（或兼容单测的 dataRoot 字符串）
@@ -118,11 +131,12 @@ export function registerGatewayEventListener(
   scope: GatewayEventScope,
   types: string | string[],
   handler: GatewayEventHandler,
-  opts?: { logger?: Logger; ownerToken?: unknown; label?: string },
+  opts?: { logger?: Logger; ownerToken?: unknown; label?: string; onReject?: (reason: string) => void },
 ): () => void {
   const key = resolveGatewayEventBucketKey(scope);
   const parsed = parseTypes(types);
   if (!key || !parsed || typeof handler !== 'function') {
+    opts?.onReject?.('参数非法（缺少实例标识、事件名或 handler）');
     return () => { /* noop */ };
   }
   let set = buckets.get(key);
@@ -132,9 +146,9 @@ export function registerGatewayEventListener(
   }
   if (set.size >= MAX_LISTENERS_PER_BUCKET) {
     const tag = opts?.label ? `[ext-gw:${opts.label}]` : '[ext-gw]';
-    opts?.logger?.warn?.(
-      `${tag} 实例(${key}) 网关事件监听数已达上限 ${MAX_LISTENERS_PER_BUCKET}，拒绝继续注册（请检查是否漏调 off()）`,
-    );
+    const reason = `实例(${key}) 网关事件监听数已达上限 ${MAX_LISTENERS_PER_BUCKET}，拒绝继续注册（请检查是否漏调 off()）`;
+    opts?.logger?.warn?.(`${tag} ${reason}`);
+    opts?.onReject?.(reason);
     return () => { /* noop */ };
   }
   const effectiveOwner = opts?.ownerToken !== undefined ? opts.ownerToken : activeOwnerByKey.get(key);

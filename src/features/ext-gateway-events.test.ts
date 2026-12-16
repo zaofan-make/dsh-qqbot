@@ -6,6 +6,7 @@ import {
   buildGatewayEventScope,
   clearGatewayEventListeners,
   dispatchGatewayEvent,
+  MAX_LISTENERS_PER_BUCKET,
   registerGatewayEventListener,
   resolveGatewayEventBucketKey,
   setActiveGatewayOwner,
@@ -311,5 +312,50 @@ describe('caps.silentTo 与 hooks caps.onGatewayEvent 集成', () => {
     expect(resolveGatewayEventBucketKey(sCaps)).toBe('ns:im-qqbot');
     const s2 = buildGatewayEventScope({ settingsNs: 'im-qqbot-2', appId: '', dataRoot: 'D:\\a' });
     expect(resolveGatewayEventBucketKey(s2)).toBe('ns:im-qqbot-2');
+  });
+
+  it('网关换代后撤销旧非 hook 能力包的延迟订阅与静默写入权限，且达监听上限时写入 ext-deliver.log', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'qqbot-caps-stale-'));
+    dirs.push(dir);
+    const scope = { settingsNs: 'im-qqbot-stale-gen', appId: '190077', dataRoot: dir };
+    const gen1 = { gen: 1 };
+    const gen2 = { gen: 2 };
+    const hits: string[] = [];
+
+    setActiveGatewayOwner(scope, gen1);
+    const staleCaps = makeExtCaps({
+      settingsNs: scope.settingsNs,
+      appId: scope.appId,
+      dataRoot: dir,
+      logger: { info() {}, warn() {}, error() {}, debug() {} },
+    });
+
+    // 热重建切换到 gen2 并清理 gen1
+    setActiveGatewayOwner(scope, gen2);
+    clearGatewayEventListeners(scope, gen1);
+
+    // 旧能力包跨代尝试延迟订阅与静默写入 → 一律拒绝并留痕，不挂入 gen2
+    staleCaps.onGatewayEvent('GROUP_MEMBER_ROLE_CHANGE', () => { hits.push('stale'); });
+    expect(await staleCaps.silentTo('group', 'G1', 'stale write')).toBe(false);
+    dispatchGatewayEvent(scope, 'GROUP_MEMBER_ROLE_CHANGE', {});
+    expect(hits).toEqual([]);
+
+    // 新能力包打满监听上限后再注册一条 → 拒绝并写入 ext-deliver.log
+    const freshCaps = makeExtCaps({
+      settingsNs: scope.settingsNs,
+      appId: scope.appId,
+      dataRoot: dir,
+      logger: { info() {}, warn() {}, error() {}, debug() {} },
+    });
+    for (let i = 0; i < MAX_LISTENERS_PER_BUCKET; i++) {
+      freshCaps.onGatewayEvent('GROUP_MEMBER_ROLE_CHANGE', () => {});
+    }
+    freshCaps.onGatewayEvent('GROUP_MEMBER_ROLE_CHANGE', () => {});
+    clearGatewayEventListeners(scope);
+
+    const logContent = readFileSync(join(dir, '.qqbot', 'ext-deliver.log'), 'utf8');
+    expect(logContent).toContain('网关代次已卸载，拒绝延迟订阅');
+    expect(logContent).toContain('网关代次已卸载，拒绝跨代静默写入');
+    expect(logContent).toContain(`上限 ${MAX_LISTENERS_PER_BUCKET}`);
   });
 });

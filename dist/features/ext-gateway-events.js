@@ -65,6 +65,18 @@ export function setActiveGatewayOwner(scope, ownerToken) {
     else
         activeOwnerByKey.set(key, ownerToken);
 }
+/** 读取指定实例当前活跃的网关代次（makeExtCaps 签发能力包时捕获，用于热重建后撤销旧能力包）。 */
+export function getActiveGatewayOwner(scope) {
+    const key = resolveGatewayEventBucketKey(scope);
+    return key ? activeOwnerByKey.get(key) : undefined;
+}
+/** 判断指定代次是否仍是该实例当前活跃的网关代次。 */
+export function isGatewayOwnerActive(scope, ownerToken) {
+    if (ownerToken === undefined)
+        return true;
+    const key = resolveGatewayEventBucketKey(scope);
+    return Boolean(key) && activeOwnerByKey.get(key) === ownerToken;
+}
 /**
  * 订阅指定实例的 QQ 网关 rawEvent。
  * @param scope 实例标识 `{ settingsNs, appId, dataRoot }`（或兼容单测的 dataRoot 字符串）
@@ -75,6 +87,7 @@ export function registerGatewayEventListener(scope, types, handler, opts) {
     const key = resolveGatewayEventBucketKey(scope);
     const parsed = parseTypes(types);
     if (!key || !parsed || typeof handler !== 'function') {
+        opts?.onReject?.('参数非法（缺少实例标识、事件名或 handler）');
         return () => { };
     }
     let set = buckets.get(key);
@@ -84,7 +97,9 @@ export function registerGatewayEventListener(scope, types, handler, opts) {
     }
     if (set.size >= MAX_LISTENERS_PER_BUCKET) {
         const tag = opts?.label ? `[ext-gw:${opts.label}]` : '[ext-gw]';
-        opts?.logger?.warn?.(`${tag} 实例(${key}) 网关事件监听数已达上限 ${MAX_LISTENERS_PER_BUCKET}，拒绝继续注册（请检查是否漏调 off()）`);
+        const reason = `实例(${key}) 网关事件监听数已达上限 ${MAX_LISTENERS_PER_BUCKET}，拒绝继续注册（请检查是否漏调 off()）`;
+        opts?.logger?.warn?.(`${tag} ${reason}`);
+        opts?.onReject?.(reason);
         return () => { };
     }
     const effectiveOwner = opts?.ownerToken !== undefined ? opts.ownerToken : activeOwnerByKey.get(key);
