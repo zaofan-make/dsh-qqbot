@@ -20,11 +20,30 @@
  */
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { markTurnDispatched, healStuckTurn } from '../session/turn-activity.js';
-import { join } from 'node:path';
-import { dataRootOf } from '../gateway/data-root.js';
+import { stickerDirOf } from '../gateway/data-root.js';
 import { skipSilentAppend } from '../session/surface-guard.js';
-import { appendGroupMember, appendLedger, removeGroupMember } from './chat-ledger.js';
+import { appendGroupMember, appendLedger, removeGroupMemberAsync } from './chat-ledger.js';
 import { cleanInboundText } from '../shared/mention-clean.js';
+/** 群成员入群/退群代次表（防并发退群后，延迟返回的 getUserInfo 把已退群成员重新写回台账） */
+const MEMBER_GEN_MAX = 5000;
+const memberLifecycleGen = new Map();
+let memberLifecycleSeq = 0;
+function bumpMemberLifecycleGen(dataDir, gid, mid) {
+    const key = `${dataDir}\u0000${gid}\u0000${mid}`;
+    const next = ++memberLifecycleSeq;
+    memberLifecycleGen.delete(key);
+    memberLifecycleGen.set(key, next);
+    while (memberLifecycleGen.size > MEMBER_GEN_MAX) {
+        const oldest = memberLifecycleGen.keys().next().value;
+        if (oldest === undefined)
+            break;
+        memberLifecycleGen.delete(oldest);
+    }
+    return next;
+}
+function currentMemberLifecycleGen(dataDir, gid, mid) {
+    return memberLifecycleGen.get(`${dataDir}\u0000${gid}\u0000${mid}`);
+}
 /** 等待回合空闲的最长时间(宿主 whenIdle 正常秒回; 超时按 busy 放弃, 防止事件处理挂起) */
 const IDLE_WAIT_MS = 8_000;
 function tail(id, n = 6) {
@@ -296,9 +315,10 @@ export async function handleGroupMemberAddEvent(data, opts) {
         logger.warn?.(`[group-hub] member_add 事件缺字段: ${JSON.stringify(ev).slice(0, 200)}`);
         return false;
     }
+    const dataDir = joinDataDir(config);
+    const memberGen = bumpMemberLifecycleGen(dataDir, gid, mid);
     // 本地成员兜底名单与群消息同源: 记一条(名字留空, 之后群内发言会补上)
     try {
-        const dataDir = joinDataDir(config);
         appendGroupMember(dataDir, { ts: Date.now(), gid, mid, name: undefined });
     }
     catch { /* 台账失败不阻断 */ }
@@ -307,7 +327,7 @@ export async function handleGroupMemberAddEvent(data, opts) {
     //   才会有名字；这个新接口只要 openid 就能查 username，于是入群即可补全。
     //   之后他若改名，**发一次言台账就会更新**（读端后者覆盖前者），不用再管。
     try {
-        const ga = manager.groupAdmin;
+        const ga = manager.groupAdmin ?? manager.mediaApi;
         if (ga) {
             // ★ 2026-11-17 CodeRabbit：加**有界等待**。
             //   `GroupAdminClient.call` 里的 fetch 没设 signal/超时，官方接口要是迟迟不回，
@@ -320,21 +340,27 @@ export async function handleGroupMemberAddEvent(data, opts) {
             if (r === undefined) {
                 logger.debug?.(`[group-hub] member_add 查名字超时(3s)，跳过: ${mid}`);
             }
-            const userData = r && r.ok === true ? r.data : undefined;
-            const nm = cleanInboundText(userData?.username).trim();
-            const avatar = typeof userData?.avatar === 'string' && userData.avatar.trim() ? userData.avatar.trim() : undefined;
-            if (nm || avatar) {
-                appendGroupMember(joinDataDir(config), {
-                    ts: Date.now(),
-                    gid,
-                    mid,
-                    ...(nm ? { name: nm } : {}),
-                    ...(avatar ? { avatar } : {}),
-                });
-                logger.debug?.(`[group-hub] member_add 补资料: ${mid} → ${nm || '(无昵称)'}${avatar ? ' +avatar' : ''}`);
+            // 若等待 getUserInfo 期间同一成员已触发退群或新一轮入群，跳过旧查询回写，防复活已退群成员
+            if (currentMemberLifecycleGen(dataDir, gid, mid) !== memberGen) {
+                logger.debug?.(`[group-hub] member_add 补资料取消（成员代次已变更，可能已退群）: ${mid}`);
             }
-            else if (r !== undefined) {
-                logger.debug?.(`[group-hub] member_add 查名字无结果: ${mid} :: ${JSON.stringify(r?.err ?? '').slice(0, 160)}`);
+            else {
+                const userData = r && r.ok === true ? r.data : undefined;
+                const nm = cleanInboundText(userData?.username).trim();
+                const avatar = typeof userData?.avatar === 'string' && userData.avatar.trim() ? userData.avatar.trim() : undefined;
+                if (nm || avatar) {
+                    appendGroupMember(dataDir, {
+                        ts: Date.now(),
+                        gid,
+                        mid,
+                        ...(nm ? { name: nm } : {}),
+                        ...(avatar ? { avatar } : {}),
+                    });
+                    logger.debug?.(`[group-hub] member_add 补资料: ${mid} → ${nm || '(无昵称)'}${avatar ? ' +avatar' : ''}`);
+                }
+                else if (r !== undefined) {
+                    logger.debug?.(`[group-hub] member_add 查名字无结果: ${mid} :: ${JSON.stringify(r?.err ?? '').slice(0, 160)}`);
+                }
             }
         }
     }
@@ -421,8 +447,11 @@ export async function handleGroupMemberRemoveEvent(data, opts) {
         logger.warn?.(`[group-hub] member_remove 事件缺字段: ${JSON.stringify(ev).slice(0, 200)}`);
         return false;
     }
+    const dataDir = joinDataDir(config);
+    // 立即推进代次，阻止并发在途的 member_add getUserInfo 回调重新写回该成员
+    bumpMemberLifecycleGen(dataDir, gid, mid);
     try {
-        removeGroupMember(joinDataDir(config), gid, mid);
+        await removeGroupMemberAsync(dataDir, gid, mid);
     }
     catch { /* 台账清理失败不阻断 */ }
     await notifyGroupHub(manager, config, logger, {
@@ -431,6 +460,27 @@ export async function handleGroupMemberRemoveEvent(data, opts) {
         memberOpenid: mid,
         extra: ev.user_openid ? `user_openid ${ev.user_openid}` : undefined,
     });
+    return true;
+}
+/** FRIEND_ADD: 用户添加/重新添加机器人为好友 → 清除私聊台账 leftAt，恢复可投递状态 */
+export async function handleFriendAddEvent(data, opts) {
+    const { config, logger } = opts;
+    const ev = (data ?? {});
+    const uid = ev.openid;
+    if (!uid) {
+        logger.warn?.(`[group-hub] friend_add 事件缺 openid: ${JSON.stringify(ev).slice(0, 200)}`);
+        return false;
+    }
+    try {
+        appendLedger(joinDataDir(config), {
+            ts: Date.now(),
+            scope: 'c2c',
+            id: uid,
+            leftCleared: true,
+        });
+    }
+    catch { /* 台账失败不阻断 */ }
+    logger.info(`[group-hub] 好友已添加/恢复机器人 ${uid}，已清除 leftAt`);
     return true;
 }
 /** FRIEND_DEL: 用户删除机器人好友 → 标记私聊台账 leftAt */
@@ -513,10 +563,44 @@ export async function handleMsgReceiveEvent(data, scope, opts) {
     }
     return true;
 }
-/** 与 chat-ledger 同 dataDir(表情包目录)的取法: **dataRootOf(config)** + 表情包
- *  ⚠️ 2026-09-12 补漏: 原来写的是 `config.dataRoot || config.cwd` —— 未配 dataRoot 的实例会落到工作目录,
- *  而且不会走新的默认数据根(`{cwd}/dshqqbot`), 与其它模块分裂成两份台账。 */
+/**
+ * GROUP_BOT_PROACTIVE_MSG_CHANGE（2026-12-11 官方新增事件，intent 1<<25）：
+ * 群主或管理员开启/关闭机器人主动消息开关 → 同步写入 rejectAt / rejectCleared。
+ */
+export async function handleGroupBotProactiveMsgChangeEvent(data, opts) {
+    const { config, logger, manager } = opts;
+    const ev = (data ?? {});
+    const gid = ev.group_openid;
+    if (!gid || typeof ev.allow_proactive_msg !== 'boolean') {
+        logger.warn?.(`[group-hub] group_bot_proactive_msg_change 事件缺字段: ${JSON.stringify(ev).slice(0, 200)}`);
+        return false;
+    }
+    const now = Date.now();
+    try {
+        if (ev.allow_proactive_msg) {
+            appendLedger(joinDataDir(config), { ts: now, scope: 'group', id: gid, rejectCleared: true });
+        }
+        else {
+            appendLedger(joinDataDir(config), {
+                ts: now,
+                scope: 'group',
+                id: gid,
+                rejectAt: now,
+                rejectReason: 'GROUP_BOT_PROACTIVE_MSG_CHANGE',
+            });
+        }
+    }
+    catch { /* 台账失败不阻断 */ }
+    logger.info(`[group-hub] group ${gid} 主动消息开关变更为 ${ev.allow_proactive_msg ? '开启' : '关闭'}`);
+    await notifyGroupHub(manager, config, logger, {
+        kind: ev.allow_proactive_msg ? 'msg_receive' : 'msg_reject',
+        gid,
+        memberOpenid: ev.op_member_openid,
+    });
+    return true;
+}
+/** 与 chat-ledger / middleware-setup / scheduler 统一的台账目录（始终走 stickerDirOf(config)，支持自定义 sticker.dataDir） */
 export function joinDataDir(config) {
-    return join(dataRootOf(config), '表情包');
+    return stickerDirOf(config);
 }
 //# sourceMappingURL=group-hub.js.map

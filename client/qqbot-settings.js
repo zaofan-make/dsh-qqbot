@@ -493,6 +493,13 @@ window.__ModuleLoader__.load({
             def: 30,
           },
           {
+            k: 'highPassiveQuotaGroups', kw: '高配额 被动 50 48 群主 管理员 开发者 quota passive 群',
+            t: 'list',
+            label: '高被动配额群（开发者为群主/管理员的群 openid，逗号分隔；填 * 表示全部群；命中的群单 msg_id 被动上限放宽至 48 条，其余群保持 5 条）',
+            wide: true,
+            def: [],
+          },
+          {
             k: 'archiveOnNewSession', kw: '归档 旧会话 新档 new bot-new 换模型 侧边栏 僵尸档 workspace',
             t: 'bool', label: '开新档时自动归档旧会话（默认开）：/new、/bot-new、换模型 fork 出新档时，把被取代的旧会话写进宿主「已归档」，侧边栏不再堆僵尸档；旧档仍可被 QQ 消息拉回可见',
             def: true,

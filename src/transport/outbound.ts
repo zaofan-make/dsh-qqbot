@@ -376,34 +376,45 @@ class OutboundRouter {
   /** 私聊输入状态(msg_type=6)定时器与节流记录 */
   private readonly c2cTyping = new Map<string, { timer?: ReturnType<typeof setTimeout>; lastSentAt: number }>();
 
-  /** 安排一次私聊「对方正在输入…」提示（1.5s 延迟防短回复浪费，25s 节流防高频） */
-  private scheduleC2cTyping(record: SessionRecord): void {
-    if (this.config.c2cTypingNotify === false) return;
+  /** 判断当前会话此刻是否允许发送私聊 typing 通知（排期前与定时器触发前共用） */
+  private canSendC2cTyping(record: SessionRecord): boolean {
+    if (this.config.c2cTypingNotify === false) return false;
     const mode = this.config.outboundMode || 'adaptive';
-    if (mode === 'silent' || mode === 'nothink') return;
-    if (this.gateSilenced.has(record.sessionKey)) return;
+    if (mode === 'silent' || mode === 'nothink') return false;
+    if (this.gateSilenced.has(record.sessionKey)) return false;
     const rt = record.replyTarget;
-    if (rt.scope !== 'c2c' || !rt.targetId) return;
+    if (rt.scope !== 'c2c' || !rt.targetId) return false;
     if (this.config.webTurnSilent === true) {
       const qqActive = record.turnOrigin === 'qq'
         || record.interjectLifted === true
         || (typeof record.turnStartAt === 'number' && (record.lastInboundAt ?? 0) > record.turnStartAt);
-      if (!qqActive) return;
+      if (!qqActive) return false;
     }
-    const ga = this.manager.groupAdmin;
-    if (!ga || typeof ga.sendC2cInputNotify !== 'function') return;
+    return true;
+  }
+
+  /** 安排一次私聊「对方正在输入…」提示（1.5s 延迟防短回复浪费，25s 跨回合节流防高频） */
+  private scheduleC2cTyping(record: SessionRecord): void {
+    if (!this.canSendC2cTyping(record)) return;
+    // 优先复用 groupAdmin，未启用群管理时回退 mediaApi（通用消息 API 不受 groupAdmin.enabled 门控）
+    const api = this.manager.groupAdmin ?? this.manager.mediaApi;
+    if (!api || typeof api.sendC2cInputNotify !== 'function') return;
     const key = record.sessionKey;
     const st = this.c2cTyping.get(key) ?? { lastSentAt: 0 };
     if (st.timer !== undefined) return;
     if (Date.now() - st.lastSentAt < C2C_TYPING_THROTTLE_MS) return;
-    const targetId = rt.targetId;
-    const msgId = rt.msgId;
+    const targetId = record.replyTarget.targetId;
+    const msgId = record.replyTarget.msgId;
     const timer = setTimeout(() => {
       const cur = this.c2cTyping.get(key);
       if (!cur || cur.timer !== timer) return;
       cur.timer = undefined;
+      // 触发前重新核验热更配置与会话状态（防止 1.5s 延迟期间关闭开关或切为 silent）
+      if (!this.canSendC2cTyping(record)) return;
+      const liveApi = this.manager.groupAdmin ?? this.manager.mediaApi;
+      if (!liveApi || typeof liveApi.sendC2cInputNotify !== 'function') return;
       cur.lastSentAt = Date.now();
-      void ga.sendC2cInputNotify(targetId, 30, msgId).catch(() => undefined);
+      void liveApi.sendC2cInputNotify(targetId, 30, msgId).catch(() => undefined);
     }, C2C_TYPING_DELAY_MS);
     try { timer.unref?.(); } catch { /* 非 Node 定时器忽略 */ }
     st.timer = timer;
@@ -420,24 +431,28 @@ class OutboundRouter {
     }
   }
 
-  /** 回合结束：彻底清理私聊 typing 状态 */
+  /** 回合结束：取消待发定时器，保留尚在 25 秒节流期内的时间戳（过期条目直接删除） */
   private resetC2cTyping(sessionKey: string): void {
     this.clearC2cTypingTimer(sessionKey);
-    this.c2cTyping.delete(sessionKey);
+    const st = this.c2cTyping.get(sessionKey);
+    if (st && Date.now() - st.lastSentAt >= C2C_TYPING_THROTTLE_MS) {
+      this.c2cTyping.delete(sessionKey);
+    }
   }
 
-  /** 计算当前会话同一 msg_id 的被动回复上限（私聊 4 / 普通群 5 / 管理员或群主群 48） */
+  /**
+   * 计算当前会话同一 msg_id 的被动回复上限：
+   * - 私聊（c2c）：4 条（官方上限）
+   * - 群聊：默认 5 条；仅当该群在显式配置的 highPassiveQuotaGroups（或 '*'）中时放宽至 48 条
+   *   （官方 50 条资格取决于「机器人开发者是否为该群群主/管理员」，不能用机器人自身的 bot_state.member_role 代替）。
+   */
   private maxPassiveFor(record: SessionRecord): number {
     const rt = record.replyTarget;
     if (rt.scope === 'c2c') return ADAPTIVE_MAX_PASSIVE_C2C;
     if (rt.scope === 'group' && rt.targetId) {
-      const ga = this.manager.groupAdmin;
-      if (ga) {
-        const cached = typeof ga.peekBotState === 'function' ? ga.peekBotState(rt.targetId) : undefined;
-        if (cached === undefined && typeof ga.getBotState === 'function') {
-          // 异步后台预热 bot_state 缓存（5 分钟 TTL + singleflight），绝不阻塞发送
-          void ga.getBotState(rt.targetId).catch(() => undefined);
-        } else if (cached?.member_role === 'admin' || cached?.member_role === 'owner') {
+      const list = this.config.highPassiveQuotaGroups;
+      if (Array.isArray(list) && list.length > 0) {
+        if (list.includes('*') || list.includes(rt.targetId)) {
           return ADAPTIVE_MAX_PASSIVE_ADMIN;
         }
       }
@@ -1171,7 +1186,7 @@ const by = Array.from(new Set([...(byArr.length > 0 ? byArr : []), "turn-once"])
     // ② adaptiveState：**先删"早已过了主动判定窗口"的**，再按上限淘汰（并记水位）
     try {
       const now = Date.now();
-      // 5 分钟 = `ADAPTIVE_RECENT_MS`（过了这个窗口的配额本来就不再生效，删掉零风险）
+      // 58 分钟 = `ADAPTIVE_RECENT_MS`（过了这个窗口的配额本来就不再生效，删掉零风险）
       for (const [k, st] of this.adaptiveState) {
         if (now - st.at > ADAPTIVE_RECENT_MS) this.adaptiveState.delete(k);
       }
@@ -1182,6 +1197,19 @@ const by = Array.from(new Set([...(byArr.length > 0 ? byArr : []), "turn-once"])
         const evicted = this.adaptiveState.get(first);
         if (evicted) this.adaptiveEvictCutoffAt = Math.max(this.adaptiveEvictCutoffAt, evicted.at);
         this.adaptiveState.delete(first);
+      }
+      // ③ c2cTyping：回收已过 25s 节流窗口且无待发定时器的条目，防长跑无界增长
+      for (const [k, st] of this.c2cTyping) {
+        if (st.timer === undefined && now - st.lastSentAt >= C2C_TYPING_THROTTLE_MS) {
+          this.c2cTyping.delete(k);
+        }
+      }
+      while (this.c2cTyping.size > 500) {
+        const first = this.c2cTyping.keys().next().value;
+        if (first === undefined) break;
+        const evicted = this.c2cTyping.get(first);
+        if (evicted?.timer !== undefined) clearTimeout(evicted.timer);
+        this.c2cTyping.delete(first);
       }
     } catch { /* ignore */ }
   }

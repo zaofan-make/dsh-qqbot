@@ -169,11 +169,49 @@ export function ledgerPath(dataDir) {
 export function groupMembersPath(dataDir) {
     return join(dataDir, 'group-members.jsonl');
 }
+const PENDING_OVERLAY_MAX_PER_FILE = 2000;
+const pendingDeliveryOverlay = new Map();
+function recordPendingDeliveryOverlay(file, line) {
+    const key = `${line.scope}:${line.id}`;
+    let fileMap = pendingDeliveryOverlay.get(file);
+    if (!fileMap) {
+        fileMap = new Map();
+        pendingDeliveryOverlay.set(file, fileMap);
+    }
+    const cur = fileMap.get(key) ?? { ts: 0 };
+    const isLifecycleOnly = line.leftAt !== undefined || line.leftCleared === true || line.rejectAt !== undefined || line.rejectCleared === true;
+    if (typeof line.ts === 'number' && line.ts >= cur.ts)
+        cur.ts = line.ts;
+    if (line.unionGroupId)
+        cur.unionGroupId = line.unionGroupId;
+    if (line.leftAt !== undefined) {
+        cur.leftOp = { kind: 'set', at: line.leftAt };
+    }
+    else if (line.leftCleared === true || !isLifecycleOnly) {
+        cur.leftOp = { kind: 'clear' };
+    }
+    if (line.rejectAt !== undefined) {
+        cur.rejectOp = { kind: 'set', at: line.rejectAt, ...(line.rejectReason ? { reason: line.rejectReason } : {}) };
+    }
+    else if (line.rejectCleared === true) {
+        cur.rejectOp = { kind: 'clear' };
+    }
+    fileMap.delete(key);
+    fileMap.set(key, cur);
+    while (fileMap.size > PENDING_OVERLAY_MAX_PER_FILE) {
+        const oldest = fileMap.keys().next().value;
+        if (oldest === undefined)
+            break;
+        fileMap.delete(oldest);
+    }
+}
 /** 由 dsh-qqbot 侧写入(中间件); host 侧只读聚合 */
 export function appendLedger(dataDir, line) {
     try {
-        appendLine(ledgerPath(dataDir), JSON.stringify(line));
-        noteLedgerAppend(ledgerPath(dataDir));
+        const file = ledgerPath(dataDir);
+        recordPendingDeliveryOverlay(file, line);
+        appendLine(file, JSON.stringify(line));
+        noteLedgerAppend(file);
     }
     catch { /* 台账失败不影响主链 */ }
 }
@@ -311,11 +349,11 @@ export function aggregateKnownChats(lines, limit = 60) {
     const all = [...map.values()].sort((a, b) => b.lastSeen - a.lastSeen);
     return limit > 0 ? all.slice(0, limit) : all;
 }
-/** 台账投递状态索引缓存（按文件 mtime+size 失效，供 scheduler / 主动发送快速判重） */
 const deliveryStatusCache = new Map();
 /**
  * 查询某群/私聊的投递状态（是否已退群/删好友、是否关闭主动消息）。
- * 主动推送（如定时任务）前调用：命中 leftAt 或 rejectAt 直接跳过，避免空转重试与撞限频。
+ * 合并磁盘缓存与内存待写覆盖层：即使 appendLedger 的 WriteStream 尚未刷盘，
+ * 也能立即反映最新的退群/重入/恢复/拒收状态。
  */
 export function getChatDeliveryStatus(dataDir, scope, id) {
     const s = String(id ?? '').trim();
@@ -336,18 +374,55 @@ export function getChatDeliveryStatus(dataDir, scope, id) {
     else {
         index = new Map();
         for (const c of aggregateKnownChats(readLedger(dataDir), 0)) {
-            if (c.leftAt !== undefined || c.rejectAt !== undefined || c.unionGroupId) {
-                index.set(`${c.scope}:${c.id}`, {
-                    ...(c.leftAt !== undefined ? { leftAt: c.leftAt } : {}),
-                    ...(c.rejectAt !== undefined ? { rejectAt: c.rejectAt } : {}),
-                    ...(c.rejectReason ? { rejectReason: c.rejectReason } : {}),
-                    ...(c.unionGroupId ? { unionGroupId: c.unionGroupId } : {}),
-                });
-            }
+            index.set(`${c.scope}:${c.id}`, {
+                ...(c.leftAt !== undefined ? { leftAt: c.leftAt } : {}),
+                ...(c.rejectAt !== undefined ? { rejectAt: c.rejectAt } : {}),
+                ...(c.rejectReason ? { rejectReason: c.rejectReason } : {}),
+                ...(c.unionGroupId ? { unionGroupId: c.unionGroupId } : {}),
+                lastTs: c.lastSeen,
+            });
         }
         deliveryStatusCache.set(file, { key, index });
     }
-    return index.get(`${scope}:${s}`) ?? {};
+    const targetKey = `${scope}:${s}`;
+    const base = index.get(targetKey);
+    const out = {};
+    if (base) {
+        if (base.leftAt !== undefined)
+            out.leftAt = base.leftAt;
+        if (base.rejectAt !== undefined)
+            out.rejectAt = base.rejectAt;
+        if (base.rejectReason)
+            out.rejectReason = base.rejectReason;
+        if (base.unionGroupId)
+            out.unionGroupId = base.unionGroupId;
+    }
+    const fileOv = pendingDeliveryOverlay.get(file);
+    const ov = fileOv?.get(targetKey);
+    if (ov) {
+        if (base && base.lastTs > ov.ts) {
+            // 磁盘已包含更新的记录 → 回收过期内存覆盖
+            fileOv.delete(targetKey);
+        }
+        else {
+            if (ov.unionGroupId)
+                out.unionGroupId = ov.unionGroupId;
+            if (ov.leftOp?.kind === 'set')
+                out.leftAt = ov.leftOp.at;
+            else if (ov.leftOp?.kind === 'clear')
+                delete out.leftAt;
+            if (ov.rejectOp?.kind === 'set') {
+                out.rejectAt = ov.rejectOp.at;
+                if (ov.rejectOp.reason)
+                    out.rejectReason = ov.rejectOp.reason;
+            }
+            else if (ov.rejectOp?.kind === 'clear') {
+                delete out.rejectAt;
+                delete out.rejectReason;
+            }
+        }
+    }
+    return out;
 }
 /** 台账文件大小(给 host 状态用; 不存在返回 0) */
 export function ledgerSize(dataDir) {
@@ -358,8 +433,66 @@ export function ledgerSize(dataDir) {
         return 0;
     }
 }
+/** 按群成员文件串行化删除操作，防止并发删除与异步追加互相覆盖 */
+const memberRemoveQueue = new Map();
 /**
- * 移除某群某成员的本地记录(成员已退群/禁言无效时调用, 保持本地名单干净)。
+ * 异步安全移除某群某成员的本地记录：
+ * 先按文件串行化并等待已有 appendGroupMember 写流真正关闭刷盘，再同步读盘过滤并原子替换；
+ * 若等待关闭期间又有新追加发生，则重新刷盘后再读，避免覆盖并发写入的新成员记录。
+ */
+export async function removeGroupMemberAsync(dataDir, gid, mid) {
+    const p = groupMembersPath(dataDir);
+    const prev = memberRemoveQueue.get(p) ?? Promise.resolve();
+    const task = prev.catch(() => undefined).then(async () => {
+        for (let attempt = 0; attempt < 4; attempt += 1) {
+            const gen0 = appendGenOf(p);
+            const closed = await closeFileAsync(p);
+            if (!closed)
+                return;
+            if (appendGenOf(p) !== gen0 || hasActiveStream(p)) {
+                // 等待关流期间又有新追加，继续下一轮把新追加也刷盘再删，绝不覆盖新记录
+                continue;
+            }
+            try {
+                const raw = readFileSync(p, 'utf8');
+                const kept = [];
+                let removed = 0;
+                for (const l of raw.split('\n')) {
+                    const t = l.trim();
+                    if (!t)
+                        continue;
+                    try {
+                        const o = JSON.parse(t);
+                        if (o && o.gid === gid && o.mid === mid) {
+                            removed += 1;
+                            continue;
+                        }
+                    }
+                    catch { /* 坏行保留 */ }
+                    kept.push(l);
+                }
+                if (removed > 0) {
+                    writeTextAtomic(p, kept.length ? kept.join('\n') + '\n' : '');
+                    const hit = memberNameCache.get(p);
+                    if (hit)
+                        hit.index.delete(`${gid}\u0000${mid}`);
+                }
+            }
+            catch { /* 文件不存在等情况忽略 */ }
+            return;
+        }
+    });
+    memberRemoveQueue.set(p, task);
+    try {
+        await task;
+    }
+    finally {
+        if (memberRemoveQueue.get(p) === task)
+            memberRemoveQueue.delete(p);
+    }
+}
+/**
+ * 移除某群某成员的本地记录(同步版，保留兼容)。
  * 重写文件剔除该 gid+mid 的所有行; 文件不存在/无匹配则不动。
  */
 export function removeGroupMember(dataDir, gid, mid) {

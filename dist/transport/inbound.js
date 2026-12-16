@@ -187,7 +187,7 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
             if (hit)
                 m.senderName = hit;
         }
-        else if (typeof m.senderName === 'string' && m.senderName) {
+        if (typeof m.senderName === 'string' && m.senderName) {
             m.senderName = cleanInboundText(m.senderName).trim() || m.senderName;
         }
     }
@@ -1828,7 +1828,8 @@ function trimQuoteBlock(quotePart, dataRoot, msg, logger) {
 }
 /**
  * 结构化消息元素提取（API v2 message_type=101 并行消息 / 102 合并转发聊天记录）：
- * 从 msg_elements[] 提取文本并清洗 BiDi 不可见字符；若 msg.content 已包含相同内容则跳过防重复。
+ * 递归从 msg_elements[] 提取文本（支持 102 嵌套子元素，最多 6 层防环）并清洗 BiDi 不可见字符；
+ * 若 msg.content 已包含相同内容则跳过防重复。
  */
 export function extractStructuredMsgElements(msg) {
     if (msg.msgType !== 101 && msg.msgType !== 102)
@@ -1838,14 +1839,27 @@ export function extractStructuredMsgElements(msg) {
         return '';
     const baseContent = cleanInboundText(msg.content ?? '').trim();
     const items = [];
-    for (const el of els) {
-        const c = cleanInboundText(el?.content ?? '').trim();
-        if (!c)
-            continue;
-        if (baseContent && baseContent.includes(c))
-            continue;
-        items.push(c);
-    }
+    const seen = new Set();
+    const collect = (arr, depth) => {
+        if (depth > 6)
+            return;
+        for (const rawEl of arr) {
+            if (!rawEl || typeof rawEl !== 'object')
+                continue;
+            const el = rawEl;
+            if (typeof el.content === 'string') {
+                const c = cleanInboundText(el.content).trim();
+                if (c && !(baseContent && baseContent.includes(c)) && !seen.has(c)) {
+                    seen.add(c);
+                    items.push(c);
+                }
+            }
+            const nested = Array.isArray(el.msg_elements) ? el.msg_elements : Array.isArray(el.msgElements) ? el.msgElements : undefined;
+            if (nested && nested.length > 0)
+                collect(nested, depth + 1);
+        }
+    };
+    collect(els, 0);
     if (items.length === 0)
         return '';
     const tag = msg.msgType === 101 ? '[并行消息]' : '[合并转发聊天记录]';
@@ -2074,13 +2088,14 @@ function escapeFakeHistoryTag(text) {
  */
 function isNamesakeOfOwner(displayName, senderId, ownerOpenid, ownerName, ownerNick) {
     const oid = String(ownerOpenid ?? '').trim();
-    const onm = String(ownerName ?? '').trim();
-    const onk = String(ownerNick ?? '').trim();
+    // 在重名比较边界统一清洗 BiDi/零宽字符，保证实时消息与历史行均能正确附带身份消歧 openid
+    const onm = cleanInboundText(ownerName).trim();
+    const onk = cleanInboundText(ownerNick).trim();
     if (!oid || (!onm && !onk))
         return false; // 拿不到主人信息 → 不做判断
     if (String(senderId ?? '') === oid)
         return false; // 本尊，不用附
-    const d = String(displayName ?? '').trim();
+    const d = cleanInboundText(displayName).trim();
     if (!d)
         return false;
     // 账号名撞 / 群昵称撞 / 组合形态，都算撞名

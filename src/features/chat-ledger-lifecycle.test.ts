@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,7 +11,15 @@ import {
   readGroupMembers,
   readLedger,
   removeGroupMember,
+  removeGroupMemberAsync,
 } from './chat-ledger.js';
+import {
+  handleFriendAddEvent,
+  handleFriendDelEvent,
+  handleGroupBotProactiveMsgChangeEvent,
+  handleGroupMemberAddEvent,
+  handleGroupMemberRemoveEvent,
+} from './group-hub.js';
 import { closeFileAsync } from '../shared/async-append.js';
 
 describe('chat-ledger lifecycle & compaction', () => {
@@ -115,5 +123,88 @@ describe('chat-ledger lifecycle & compaction', () => {
       leftAt: t0,
       unionGroupId: 'UG_9',
     });
+  });
+
+  it('appendLedger 尚未刷盘时，getChatDeliveryStatus 立即反映最新拒收/恢复/退群状态', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'qqbot-ledger-pending-'));
+    dirs.push(dir);
+    const t0 = Date.now();
+
+    // 不调 closeFileAsync：验证内存待写覆盖层立即可见
+    appendLedger(dir, { ts: t0, scope: 'group', id: 'G_PEND', rejectAt: t0, rejectReason: 'GROUP_MSG_REJECT' });
+    expect(getChatDeliveryStatus(dir, 'group', 'G_PEND').rejectAt).toBe(t0);
+
+    appendLedger(dir, { ts: t0 + 1, scope: 'group', id: 'G_PEND', rejectCleared: true });
+    expect(getChatDeliveryStatus(dir, 'group', 'G_PEND').rejectAt).toBeUndefined();
+
+    appendLedger(dir, { ts: t0 + 2, scope: 'c2c', id: 'U_PEND', leftAt: t0 + 2 });
+    expect(getChatDeliveryStatus(dir, 'c2c', 'U_PEND').leftAt).toBe(t0 + 2);
+
+    appendLedger(dir, { ts: t0 + 3, scope: 'c2c', id: 'U_PEND', leftCleared: true });
+    expect(getChatDeliveryStatus(dir, 'c2c', 'U_PEND').leftAt).toBeUndefined();
+  });
+
+  it('removeGroupMemberAsync 等待未刷盘追加后再删除，且不丢失并发成员', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'qqbot-ledger-rm-async-'));
+    dirs.push(dir);
+    const t0 = Date.now();
+
+    // 不先 closeFileAsync，直接调 removeGroupMemberAsync
+    appendGroupMember(dir, { ts: t0, gid: 'G1', mid: 'M_DEL', name: 'Leaving' });
+    appendGroupMember(dir, { ts: t0 + 1, gid: 'G1', mid: 'M_KEEP', name: 'Staying' });
+    await removeGroupMemberAsync(dir, 'G1', 'M_DEL');
+
+    const members = readGroupMembers(dir, 'G1');
+    expect(members.map((m) => m.mid)).toEqual(['M_KEEP']);
+  });
+
+  it('group-hub 生命周期：自定义 sticker.dataDir + FRIEND_DEL/FRIEND_ADD + GROUP_BOT_PROACTIVE_MSG_CHANGE + 并发退群防复活', async () => {
+    const customDir = mkdtempSync(join(tmpdir(), 'qqbot-custom-sticker-'));
+    dirs.push(customDir);
+    const cfg = {
+      cwd: join(customDir, 'ignored-cwd'),
+      sticker: { dataDir: customDir },
+    } as never;
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+
+    // 1. FRIEND_DEL → FRIEND_ADD（写入 customDir，立即生效）
+    await handleFriendDelEvent({ openid: 'U_FRIEND' }, { config: cfg, logger });
+    expect(getChatDeliveryStatus(customDir, 'c2c', 'U_FRIEND').leftAt).toBeTypeOf('number');
+    await handleFriendAddEvent({ openid: 'U_FRIEND' }, { config: cfg, logger });
+    expect(getChatDeliveryStatus(customDir, 'c2c', 'U_FRIEND').leftAt).toBeUndefined();
+
+    // 2. GROUP_BOT_PROACTIVE_MSG_CHANGE（2026-12-11 新事件）
+    const fakeManager = { groupAdmin: undefined, mediaApi: undefined } as never;
+    await handleGroupBotProactiveMsgChangeEvent(
+      { group_openid: 'G_SW', allow_proactive_msg: false },
+      { config: cfg, logger, manager: fakeManager },
+    );
+    expect(getChatDeliveryStatus(customDir, 'group', 'G_SW').rejectAt).toBeTypeOf('number');
+    await handleGroupBotProactiveMsgChangeEvent(
+      { group_openid: 'G_SW', allow_proactive_msg: true },
+      { config: cfg, logger, manager: fakeManager },
+    );
+    expect(getChatDeliveryStatus(customDir, 'group', 'G_SW').rejectAt).toBeUndefined();
+
+    // 3. 并发入群 getUserInfo 延迟返回时，若期间已退群则不得复活成员
+    let resolveUserInfo!: (v: unknown) => void;
+    const slowMediaApi = {
+      getUserInfo: () => new Promise((r) => { resolveUserInfo = r; }),
+    };
+    const mgrWithSlowApi = { groupAdmin: undefined, mediaApi: slowMediaApi } as never;
+    const addPromise = handleGroupMemberAddEvent(
+      { group_openid: 'G_RACE', member_openid: 'M_RACE' },
+      { config: cfg, logger, manager: mgrWithSlowApi },
+    );
+    // 成员立刻退群
+    await handleGroupMemberRemoveEvent(
+      { group_openid: 'G_RACE', member_openid: 'M_RACE' },
+      { config: cfg, logger, manager: mgrWithSlowApi },
+    );
+    // 旧 getUserInfo 此时才返回
+    resolveUserInfo({ ok: true, data: { username: 'Ghost', avatar: 'https://g.png' } });
+    await addPromise;
+    await closeFileAsync(join(customDir, 'group-members.jsonl'));
+    expect(readGroupMembers(customDir, 'G_RACE')).toEqual([]);
   });
 });

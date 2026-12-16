@@ -17,12 +17,12 @@ export interface MentionLike {
 }
 
 /**
- * 清除 QQ 昵称/入站正文中的 Unicode 双向控制字符与零宽空格
- * （U+061C / U+200B / U+200E–U+200F / U+202A–U+202E / U+2066–U+206F）。
+ * 清除 QQ 昵称/入站正文中的 Unicode 双向控制字符与常见不可见零宽字符
+ * （U+00AD / U+061C / U+200B–U+200C / U+200E–U+200F / U+202A–U+202E / U+2060 / U+2066–U+206F / U+FEFF）。
  * 保留 U+200D（ZWJ），避免破坏复合 emoji（如 👨‍👩‍👧‍👦）。
  * 思路参考社区维护版 Bemly/dsh-plug（清洁室 TS 实现）。
  */
-const BIDI_AND_ZWSP_RE = /[\u061c\u200b\u200e\u200f\u202a-\u202e\u2066-\u206f]/g;
+const BIDI_AND_ZWSP_RE = /[\u00ad\u061c\u200b\u200c\u200e\u200f\u202a-\u202e\u2060\u2066-\u206f\ufeff]/g;
 
 export function cleanInboundText(text: string | undefined | null): string {
   return String(text ?? '').replace(BIDI_AND_ZWSP_RE, '');

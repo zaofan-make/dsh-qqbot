@@ -188,6 +188,9 @@ export interface BotGroupState {
 }
 
 const BOT_STATE_CACHE_TTL_MS = 5 * 60_000;
+const BOT_STATE_FAIL_TTL_MS = 60_000;
+const BOT_STATE_DENIED_TTL_MS = 30 * 60_000;
+const BOT_STATE_DENIED_CODES = new Set(['11253', '11703']);
 
 /** per-appId token 缓存(带过期提前刷新与并发单飞 + 429/5xx 退避重试) */
 class TokenCache {
@@ -275,8 +278,11 @@ export interface GroupAdminOptions {
 export class GroupAdminClient {
   private readonly tokens = new TokenCache();
   private readonly gates: Record<string, boolean>;
-  /** per-instance 机器人群内状态缓存（5 分钟 TTL，避免每条出站都查接口，且天然多实例隔离） */
-  private readonly botStateCache = new Map<string, { state: BotGroupState; expireAt: number }>();
+  /** per-instance 机器人群内状态缓存（成功 5 分钟 / 临时失败 60 秒 / 11253 无权限 30 分钟冷却） */
+  private readonly botStateCache = new Map<
+    string,
+    { ok: true; state: BotGroupState; expireAt: number } | { ok: false; err: { code: string; human: string }; expireAt: number }
+  >();
   private readonly botStateInflight = new Map<string, Promise<ApiResult<BotGroupState>>>();
 
   constructor(private readonly opts: GroupAdminOptions) {
@@ -291,13 +297,21 @@ export class GroupAdminClient {
     return { ok: false, err: { code: 'FEATURE_NOT_OPEN', human: g?.human ?? '该能力官方尚未开放, 等待公测' } };
   }
 
-  private async call<T>(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string, body?: unknown): Promise<ApiResult<T>> {
+  private async call<T>(
+    method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
+    path: string,
+    body?: unknown,
+    callOpts?: { maxRetries?: number },
+  ): Promise<ApiResult<T>> {
     // ★★ 4.3：**401 自动重试一次** + 鲁棒性 P1：**429/502/503/504 退避重试**。
     //   · 401/11244：用 `invalidate(expected)` 只作废本次用的 token 后立刻重发一次；
     //   · 429/502/503/504：仅对幂等/带 msg_seq 的请求（GET/DELETE/PUT 或含 msg_seq 的 POST）重试最多 3 次，
     //     优先遵从 Retry-After，否则 1s / 2s / 4s 退避（思路参考社区维护版 RrOrange/dsh-qqbot）。
-    const canRetryTransient = method === 'GET' || method === 'DELETE' || method === 'PUT'
-      || (method === 'POST' && body !== null && typeof body === 'object' && 'msg_seq' in (body as Record<string, unknown>));
+    const maxRetries = typeof callOpts?.maxRetries === 'number' ? Math.max(0, callOpts.maxRetries) : MAX_HTTP_RETRIES;
+    const canRetryTransient = maxRetries > 0 && (
+      method === 'GET' || method === 'DELETE' || method === 'PUT'
+      || (method === 'POST' && body !== null && typeof body === 'object' && 'msg_seq' in (body as Record<string, unknown>))
+    );
     let authRetried = false;
     let httpRetries = 0;
     for (;;) {
@@ -313,7 +327,7 @@ export class GroupAdminClient {
           // ★ 4.3：所有官方 API 调用都带超时（原来裸 fetch，网络卡住会把调用方一起挂住）
           signal: AbortSignal.timeout(15_000),
         });
-        if (!res.ok && RETRYABLE_HTTP_STATUSES.has(res.status) && canRetryTransient && httpRetries < MAX_HTTP_RETRIES) {
+        if (!res.ok && RETRYABLE_HTTP_STATUSES.has(res.status) && canRetryTransient && httpRetries < maxRetries) {
           const ra = parseRetryAfterMs(res.headers?.get?.('retry-after'));
           try { await res.body?.cancel(); } catch { /* ignore */ }
           const waitMs = computeRetryBackoffMs(httpRetries, ra);
@@ -611,30 +625,39 @@ export class GroupAdminClient {
     if (!id) return { ok: false, err: { code: 'INVALID_GID', human: '缺少 group_openid' } };
     if (!opts?.force) {
       const hit = this.botStateCache.get(id);
-      if (hit && Date.now() < hit.expireAt) return { ok: true, data: hit.state };
+      if (hit && Date.now() < hit.expireAt) {
+        return hit.ok ? { ok: true, data: hit.state } : { ok: false, err: hit.err };
+      }
     }
-    let p = this.botStateInflight.get(id);
+    let p = opts?.force ? undefined : this.botStateInflight.get(id);
     if (!p) {
-      p = this.call<BotGroupState>('GET', `/v2/groups/${encodeURIComponent(id)}/bot_state`).then((r) => {
+      const req = this.call<BotGroupState>('GET', `/v2/groups/${encodeURIComponent(id)}/bot_state`).then((r) => {
         if (r.ok) {
-          this.botStateCache.set(id, { state: r.data, expireAt: Date.now() + BOT_STATE_CACHE_TTL_MS });
+          this.botStateCache.set(id, { ok: true, state: r.data, expireAt: Date.now() + BOT_STATE_CACHE_TTL_MS });
+        } else {
+          // 负缓存冷却：无白名单权限（11253/11703）冷却 30 分钟，其他瞬时错误冷却 60 秒；force 可显式绕过
+          const ttl = BOT_STATE_DENIED_CODES.has(r.err.code) ? BOT_STATE_DENIED_TTL_MS : BOT_STATE_FAIL_TTL_MS;
+          this.botStateCache.set(id, { ok: false, err: r.err, expireAt: Date.now() + ttl });
         }
         return r;
-      }).finally(() => { this.botStateInflight.delete(id); });
-      this.botStateInflight.set(id, p);
+      }).finally(() => {
+        if (this.botStateInflight.get(id) === req) this.botStateInflight.delete(id);
+      });
+      this.botStateInflight.set(id, req);
+      p = req;
     }
     return p;
   }
 
-  /** 同步读取缓存中的群内机器人状态（出站热路径不阻塞）；未命中返回 undefined */
+  /** 同步读取缓存中的群内机器人状态（出站热路径不阻塞）；未命中或负缓存期返回 undefined */
   peekBotState(gid: string): BotGroupState | undefined {
     const hit = this.botStateCache.get(String(gid ?? '').trim());
-    return hit && Date.now() < hit.expireAt ? hit.state : undefined;
+    return hit && hit.ok && Date.now() < hit.expireAt ? hit.state : undefined;
   }
 
   /**
    * 私聊「对方正在输入…」状态（POST /v2/users/{user_openid}/messages，msg_type=6 + input_notify）。
-   * input_second 最长 60s；失败不抛，由调用方忽略即可。
+   * input_second 最长 60s；尽力通知型接口，不走 429/5xx 长时间退避重试。
    */
   async sendC2cInputNotify(userOpenid: string, inputSecond = 30, msgId?: string): Promise<ApiResult<Record<string, unknown>>> {
     const uid = String(userOpenid ?? '').trim();
@@ -646,19 +669,20 @@ export class GroupAdminClient {
       msg_seq: nextMsgSeq(),
     };
     if (msgId) body.msg_id = msgId;
-    return this.call('POST', `/v2/users/${encodeURIComponent(uid)}/messages`, body);
+    return this.call('POST', `/v2/users/${encodeURIComponent(uid)}/messages`, body, { maxRetries: 0 });
   }
 
   /**
    * 互动事件响应（PUT /interactions/{interaction_id}），支持透传官方 code=0..5：
    *   0=成功, 1=操作失败, 2=操作频繁, 3=重复操作, 4=没有权限, 5=仅管理员操作。
+   * 交互确认时效极短（约 3 秒），禁用退避重试以免拖过交互有效期。
    */
   async ackInteraction(interactionId: string, code: InteractionAckCode = 0): Promise<ApiResult<Record<string, unknown>>> {
     const rawId = String(interactionId ?? '').trim();
     if (!rawId) return { ok: false, err: { code: 'INVALID_ID', human: '缺少 interaction_id' } };
     // 官方文档提示：URL 中的 interaction_id 不带 "INTERACTION_CREATE:" 前缀
     const id = rawId.startsWith('INTERACTION_CREATE:') ? rawId.slice('INTERACTION_CREATE:'.length) : rawId;
-    return this.call('PUT', `/interactions/${encodeURIComponent(id)}`, { code });
+    return this.call('PUT', `/interactions/${encodeURIComponent(id)}`, { code }, { maxRetries: 0 });
   }
 
 }

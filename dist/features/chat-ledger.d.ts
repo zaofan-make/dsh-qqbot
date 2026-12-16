@@ -75,7 +75,8 @@ export interface AggregatedKnownChat {
 export declare function aggregateKnownChats(lines: KnownChatLine[], limit?: number): AggregatedKnownChat[];
 /**
  * 查询某群/私聊的投递状态（是否已退群/删好友、是否关闭主动消息）。
- * 主动推送（如定时任务）前调用：命中 leftAt 或 rejectAt 直接跳过，避免空转重试与撞限频。
+ * 合并磁盘缓存与内存待写覆盖层：即使 appendLedger 的 WriteStream 尚未刷盘，
+ * 也能立即反映最新的退群/重入/恢复/拒收状态。
  */
 export declare function getChatDeliveryStatus(dataDir: string, scope: 'group' | 'c2c', id: string): {
     leftAt?: number;
@@ -86,7 +87,13 @@ export declare function getChatDeliveryStatus(dataDir: string, scope: 'group' | 
 /** 台账文件大小(给 host 状态用; 不存在返回 0) */
 export declare function ledgerSize(dataDir: string): number;
 /**
- * 移除某群某成员的本地记录(成员已退群/禁言无效时调用, 保持本地名单干净)。
+ * 异步安全移除某群某成员的本地记录：
+ * 先按文件串行化并等待已有 appendGroupMember 写流真正关闭刷盘，再同步读盘过滤并原子替换；
+ * 若等待关闭期间又有新追加发生，则重新刷盘后再读，避免覆盖并发写入的新成员记录。
+ */
+export declare function removeGroupMemberAsync(dataDir: string, gid: string, mid: string): Promise<void>;
+/**
+ * 移除某群某成员的本地记录(同步版，保留兼容)。
  * 重写文件剔除该 gid+mid 的所有行; 文件不存在/无匹配则不动。
  */
 export declare function removeGroupMember(dataDir: string, gid: string, mid: string): void;

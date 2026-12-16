@@ -22,7 +22,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ImQQBotConfig, ScheduleTargetConfig } from '../config.js';
-import { dataRootOf } from '../gateway/data-root.js';
+import { dataRootOf, stickerDirOf } from '../gateway/data-root.js';
 import type { Logger } from '../types.js';
 import type { SessionManager } from '../session/index.js';
 import { handleInbound } from '../transport/inbound.js';
@@ -108,6 +108,8 @@ export function startScheduler(
     state.lastRun = {};
   }
   const inFlight = new Set<string>();
+  /** 本日已记录过的不可达跳过原因（taskId -> `${today}|${reason}`），防 30s 重复刷屏且不把 once/daily 永久标死 */
+  const skipNoted = new Map<string, string>();
 
   function persist(): void {
     try {
@@ -195,7 +197,7 @@ export function startScheduler(
     const catchUpMin = typeof config.schedulerCatchUpMin === 'number' && Number.isFinite(config.schedulerCatchUpMin)
       ? Math.max(0, Math.floor(config.schedulerCatchUpMin))
       : DEFAULT_SCHEDULER_CATCH_UP_MIN;
-    const ledgerDataDir = join(dataRootOf(config), '表情包');
+    const ledgerDataDir = stickerDirOf(config);
 
     for (const { target, task } of tasksNow) {
       // ★ 2026-11-01：支持「一次性」(kind='once')。
@@ -213,16 +215,22 @@ export function startScheduler(
       if (isOnce && state.lastRun[task.id] === 'DONE') continue; // 一次性已用掉
       if (inFlight.has(task.id)) continue; // 同分钟并发防重
 
-      // 若目标已退群/删好友或关闭主动消息，跳过触发（避免浪费 LLM 回合与撞平台限频）
+      // 若目标已退群/删好友或关闭主动消息，跳过触发（避免浪费 LLM 回合与撞平台限频）；
+      // 不写入 lastRun（避免 once 被永久消耗或当天恢复主动消息后无法补发），按天+原因去重记一次日志与 lastError。
       const scope = target.scope === 'c2c' ? 'c2c' : 'group';
       const skipCheck = shouldSkipScheduledTarget(ledgerDataDir, scope, target.targetId);
       if (skipCheck.skip) {
-        state.lastRun[task.id] = isOnce ? 'DONE' : today;
-        state.lastError = { taskId: task.id, at: now.toISOString(), message: skipCheck.reason ?? '目标不可达，跳过推送' };
-        persist();
-        logger.info(`[scheduler] skip task=${task.id} → ${scope}:${target.targetId}: ${skipCheck.reason}`);
+        const reason = skipCheck.reason ?? '目标不可达，跳过推送';
+        const sig = `${today}|${reason}`;
+        if (skipNoted.get(task.id) !== sig) {
+          skipNoted.set(task.id, sig);
+          state.lastError = { taskId: task.id, at: now.toISOString(), message: reason };
+          persist();
+          logger.info(`[scheduler] skip task=${task.id} → ${scope}:${target.targetId}: ${reason}`);
+        }
         continue;
       }
+      skipNoted.delete(task.id);
 
       inFlight.add(task.id);
       // 触发瞬间即记账(乐观) —— 宁可漏发也不重复打扰
@@ -234,8 +242,7 @@ export function startScheduler(
 
   const timer = setInterval(tick, TICK_MS);
   timer.unref?.();
-  // 启动后先跑一次: 若此刻正好命中某任务且今天没发过则触发;
-  // 错过的时刻不补发(准点触发, 避免新设任务被立即补发打扰), 等明天同一时刻。
+  // 启动后先跑一次: 命中当前时刻或在 catchUpMin 宽限窗内且今天未触发的任务会立刻补发（不跨午夜）。
   tick();
   const targetCount = (config.schedule?.targets ?? []).length;
   logger.info(`[scheduler] started (${targetCount} targets, state=${stateFile})`);

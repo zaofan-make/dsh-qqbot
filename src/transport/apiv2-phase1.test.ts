@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { extractStructuredMsgElements } from './inbound.js';
+import { buildUserMessage, extractStructuredMsgElements } from './inbound.js';
 import { createOutboundHandler, ADAPTIVE_MAX_PASSIVE_ADMIN, ADAPTIVE_MAX_PASSIVE_C2C } from './outbound.js';
 import type { SessionRecord } from '../session/types.js';
 import type { QQBotSender } from './outbound-buffer.js';
@@ -20,7 +20,10 @@ describe('inbound message_type=101/102 structured elements', () => {
       content: '',
       msgElements: [
         { content: 'Alice: 晚上吃啥' },
-        { content: 'Bob: 火锅' },
+        {
+          content: '',
+          msg_elements: [{ content: 'Bob: \u200b火锅' }],
+        },
       ],
     })).toBe('[合并转发聊天记录]\nAlice: 晚上吃啥\nBob: 火锅');
 
@@ -30,6 +33,23 @@ describe('inbound message_type=101/102 structured elements', () => {
       content: '回复',
       msgElements: [{ content: '被引用内容' }],
     })).toBe('');
+  });
+
+  it('主人名称含零宽字符时，isNamesakeOfOwner 仍能识别重名群友并附带消歧 openid', () => {
+    const out = buildUserMessage(
+      '你好',
+      '',
+      'IMPOSTOR_OPENID_123456',
+      'Alice\u200b',
+      true,
+      false,
+      '1216a',
+      undefined,
+      'OWNER_OPENID_999999',
+      'Alice\u200b',
+      '',
+    );
+    expect(out).toContain('IMPOSTOR_OPENID_123456');
   });
 });
 
@@ -102,7 +122,7 @@ describe('OutboundRouter API v2 Phase 1 (58m window / admin 48x / C2C typing)', 
     expect(sentTargets[1]?.msgId).toBeUndefined();
   });
 
-  it('群管理员角色放宽同一 msg_id 被动上限至 48 条；C2C 限制 4 条', async () => {
+  it('显式配置 highPassiveQuotaGroups 放宽同一 msg_id 被动上限至 48 条；未配置群限 5 条；C2C 限制 4 条', async () => {
     const { bot, sentTargets } = makeBotSpy();
     const rec = makeRecord({
       sessionKey: 'group:G_ADMIN',
@@ -110,12 +130,18 @@ describe('OutboundRouter API v2 Phase 1 (58m window / admin 48x / C2C typing)', 
     });
     const manager = {
       findBySessionId: () => rec,
-      groupAdmin: { peekBotState: () => ({ member_role: 'admin' }) },
+      groupAdmin: undefined,
     } as never;
     const handler = createOutboundHandler(
       manager,
       bot,
-      { outboundMode: 'adaptive', streaming: false, textChunkLimit: 2000, cwd: process.cwd() } as never,
+      {
+        outboundMode: 'adaptive',
+        streaming: false,
+        highPassiveQuotaGroups: ['G_ADMIN'],
+        textChunkLimit: 2000,
+        cwd: process.cwd(),
+      } as never,
       { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
     );
 
@@ -128,7 +154,7 @@ describe('OutboundRouter API v2 Phase 1 (58m window / admin 48x / C2C typing)', 
       });
     }
     await vi.waitFor(() => expect(sentTargets).toHaveLength(6), { timeout: 6000 });
-    // 普通群第 6 条就会去 msgId；管理员群前 6 条全部保持被动 msgId
+    // 普通群第 6 条就会去 msgId；显式高配额群前 6 条全部保持被动 msgId
     expect(sentTargets.every((t) => t.msgId === 'M_ADMIN')).toBe(true);
 
     // C2C 第 5 条起自动转主动（官方上限 4 条）
@@ -157,7 +183,7 @@ describe('OutboundRouter API v2 Phase 1 (58m window / admin 48x / C2C typing)', 
     expect(c2cSpy.sentTargets[4]?.msgId).toBeUndefined();
   }, 15_000);
 
-  it('私聊 tool/call 超过 1.5s 触发 input_notify；快速出正文或关开关不发送', () => {
+  it('私聊 typing 不受 groupAdmin.enabled 门控（回退 mediaApi）、跨回合保留 25s 节流、触发前复核热更开关', () => {
     vi.useFakeTimers();
     const sendC2cInputNotify = vi.fn(async () => ({ ok: true }));
     const rec = makeRecord({
@@ -169,8 +195,9 @@ describe('OutboundRouter API v2 Phase 1 (58m window / admin 48x / C2C typing)', 
     });
     const { bot } = makeBotSpy();
     const cfg = { outboundMode: 'adaptive', streaming: false, c2cTypingNotify: true, textChunkLimit: 2000, cwd: process.cwd() };
+    // groupAdmin 为 undefined（默认未开群管理），回退使用 mediaApi
     const handler = createOutboundHandler(
-      { findBySessionId: () => rec, groupAdmin: { sendC2cInputNotify } } as never,
+      { findBySessionId: () => rec, groupAdmin: undefined, mediaApi: { sendC2cInputNotify } } as never,
       bot,
       cfg as never,
       { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
@@ -187,7 +214,9 @@ describe('OutboundRouter API v2 Phase 1 (58m window / admin 48x / C2C typing)', 
     expect(sendC2cInputNotify).toHaveBeenCalledTimes(1);
     expect(sendC2cInputNotify).toHaveBeenCalledWith('U1', 30, 'M_C2C');
 
-    // 25s 内再次调工具被节流
+    // 回合很快结束，下一回合仍在 25s 节流期内 → 不应提前重发
+    handler({ header: { id: 'sess-c2c' } }, { type: 'turn/end', data: {} });
+    vi.advanceTimersByTime(2000);
     handler({ header: { id: 'sess-c2c' } }, {
       type: 'tool/call',
       data: { callId: 'c2', name: 'grep', arguments: '{}' },
@@ -195,24 +224,26 @@ describe('OutboundRouter API v2 Phase 1 (58m window / admin 48x / C2C typing)', 
     vi.advanceTimersByTime(2000);
     expect(sendC2cInputNotify).toHaveBeenCalledTimes(1);
 
-    // 回合结束重置；下一轮若在 1.5s 内开始流式正文则取消定时不发送
-    handler({ header: { id: 'sess-c2c' } }, { type: 'turn/end', data: {} });
+    // 过完 25s 节流期后排期，但 1.5s 内热更关闭 c2cTypingNotify → 触发前复核拦截，不发送
+    vi.advanceTimersByTime(25_000);
     handler({ header: { id: 'sess-c2c' } }, {
       type: 'tool/call',
       data: { callId: 'c3', name: 'read', arguments: '{}' },
     });
     vi.advanceTimersByTime(500);
-    handler.routeStreamFrame('sess-c2c', { kind: 'text-delta', attemptId: 'a1', text: '马上回复' });
-    vi.advanceTimersByTime(2000);
+    cfg.c2cTypingNotify = false;
+    vi.advanceTimersByTime(1500);
     expect(sendC2cInputNotify).toHaveBeenCalledTimes(1);
 
-    // 关掉开关不发送
-    cfg.c2cTypingNotify = false;
+    // 重新打开，若在 1.5s 内开始流式正文则取消定时不发送
+    cfg.c2cTypingNotify = true;
     handler({ header: { id: 'sess-c2c' } }, { type: 'turn/end', data: {} });
     handler({ header: { id: 'sess-c2c' } }, {
       type: 'tool/call',
       data: { callId: 'c4', name: 'read', arguments: '{}' },
     });
+    vi.advanceTimersByTime(500);
+    handler.routeStreamFrame('sess-c2c', { kind: 'text-delta', attemptId: 'a1', text: '马上回复' });
     vi.advanceTimersByTime(2000);
     expect(sendC2cInputNotify).toHaveBeenCalledTimes(1);
   });

@@ -73,7 +73,8 @@ export declare function buildQuoteBlock(quote: ResolvedQuote | undefined, sticke
 export declare function buildQuotePart(quote: ResolvedQuote | undefined, stickerDir: string): string;
 /**
  * 结构化消息元素提取（API v2 message_type=101 并行消息 / 102 合并转发聊天记录）：
- * 从 msg_elements[] 提取文本并清洗 BiDi 不可见字符；若 msg.content 已包含相同内容则跳过防重复。
+ * 递归从 msg_elements[] 提取文本（支持 102 嵌套子元素，最多 6 层防环）并清洗 BiDi 不可见字符；
+ * 若 msg.content 已包含相同内容则跳过防重复。
  */
 export declare function extractStructuredMsgElements(msg: {
     msgType?: number;
@@ -82,6 +83,8 @@ export declare function extractStructuredMsgElements(msg: {
         content?: string;
         msg_idx?: string;
         message_type?: number;
+        msg_elements?: unknown[];
+        msgElements?: unknown[];
     }>;
 }): string;
 /**

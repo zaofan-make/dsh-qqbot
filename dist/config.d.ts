@@ -297,6 +297,8 @@ export interface EditableConfig {
     c2cTypingNotify?: boolean;
     /** 每日定时任务宽限补发窗口（分钟，默认 30；0=仅准点触发，不跨午夜） */
     schedulerCatchUpMin?: number;
+    /** 开发者为群主/管理员的群 openid 白名单（填写 '*' 表示全部群）；命中的群放宽同一 msg_id 被动回复上限至 48 条（官方 50 条） */
+    highPassiveQuotaGroups?: string[];
     /** 插件数据根目录(可选; 缺省=cwd): 表情包/.qqbot/.qqbot-extensions 统一挂其下, 与工作区其他文件分离 */
     dataRoot?: string;
     behavior: BehaviorConfig;
@@ -528,6 +530,8 @@ export interface ImQQBotConfig {
     c2cTypingNotify?: boolean;
     /** 每日定时任务宽限补发窗口（分钟，默认 30；0=仅准点触发，不跨午夜） */
     schedulerCatchUpMin?: number;
+    /** 开发者为群主/管理员的群 openid 白名单（填写 '*' 表示全部群）；命中的群放宽同一 msg_id 被动回复上限至 48 条（官方 50 条） */
+    highPassiveQuotaGroups?: string[];
     /** 每会话最大闲置时长(ms)，超时自动回收 */
     sessionIdleTimeout: number;
     /**

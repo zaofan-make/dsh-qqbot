@@ -179,4 +179,50 @@ describe('GroupAdminClient 429/5xx 重试与 API v2 新能力', () => {
     });
     expect(typeof capturedBody.msg_seq).toBe('number');
   });
+
+  it('getBotState 失败（如 11253）进入负缓存冷却，不重复请求；force=true 可显式重试', async () => {
+    let calls = 0;
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL) => {
+      if (String(url).includes('getAppAccessToken')) {
+        return new Response(JSON.stringify({ access_token: 'tk', expires_in: 7200 }), { status: 200 });
+      }
+      calls += 1;
+      if (calls === 1) {
+        return new Response(JSON.stringify({ code: 11253, message: 'no permission' }), { status: 403 });
+      }
+      return new Response(JSON.stringify({ member_role: 'member' }), { status: 200 });
+    }));
+
+    const client = createClient();
+    const r1 = await client.getBotState('G_DENIED');
+    expect(r1.ok).toBe(false);
+    expect(calls).toBe(1);
+    expect(client.peekBotState('G_DENIED')).toBeUndefined();
+
+    // 冷却期内再次调用不发网络请求
+    const r2 = await client.getBotState('G_DENIED');
+    expect(r2.ok).toBe(false);
+    expect(calls).toBe(1);
+
+    // force=true 绕过冷却显式重试
+    const r3 = await client.getBotState('G_DENIED', { force: true });
+    expect(r3.ok).toBe(true);
+    expect(calls).toBe(2);
+  });
+
+  it('ackInteraction 遇 503 不做长时间退避重试（仅请求一次）', async () => {
+    let ackCalls = 0;
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL) => {
+      if (String(url).includes('getAppAccessToken')) {
+        return new Response(JSON.stringify({ access_token: 'tk', expires_in: 7200 }), { status: 200 });
+      }
+      ackCalls += 1;
+      return new Response('unavailable', { status: 503, headers: { 'retry-after': '0' } });
+    }));
+
+    const client = createClient();
+    const r = await client.ackInteraction('INTERACTION_CREATE:ix1', 3);
+    expect(r.ok).toBe(false);
+    expect(ackCalls).toBe(1);
+  });
 });

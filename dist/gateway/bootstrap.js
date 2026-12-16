@@ -27,7 +27,7 @@ import { setChannelBridge } from '../channel-tools.js';
 import { QqApprovalController, setApprovalDispatch, makeApprovalListener, registerApprovalController } from '../features/qq-approval.js';
 import { QqUserQuestionsController, registerQuestionController } from '../features/qq-user-questions.js';
 import { handleGroupJoinRequestEvent } from '../features/group-join-request.js';
-import { handleGroupMemberAddEvent, handleGroupAddRobotEvent, handleGroupDelRobotEvent, handleGroupMemberRemoveEvent, handleFriendDelEvent, handleMsgRejectEvent, handleMsgReceiveEvent, } from '../features/group-hub.js';
+import { handleGroupMemberAddEvent, handleGroupAddRobotEvent, handleGroupDelRobotEvent, handleGroupMemberRemoveEvent, handleFriendAddEvent, handleFriendDelEvent, handleMsgRejectEvent, handleMsgReceiveEvent, handleGroupBotProactiveMsgChangeEvent, } from '../features/group-hub.js';
 import { registerSessionManager, setBotOnline } from '../features/session-registry.js';
 import { BotplayController, registerBotplayController, setBotplayTriggerImpl, setBotplayCatalogImpl } from '../features/botplay.js';
 import { createCardCallbackController } from '../features/card-callback.js';
@@ -952,10 +952,24 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             });
             return;
         }
+        if (et === 'FRIEND_ADD') {
+            logger.info(`[group-hub] rawEvent FRIEND_ADD 到达`);
+            void handleFriendAddEvent(rawCtx.data, { config, logger }).catch((err) => {
+                logger.error(`[group-hub] friend_add 处理异常: ${err instanceof Error ? err.message : String(err)}`);
+            });
+            return;
+        }
         if (et === 'FRIEND_DEL') {
             logger.info(`[group-hub] rawEvent FRIEND_DEL 到达`);
             void handleFriendDelEvent(rawCtx.data, { config, logger }).catch((err) => {
                 logger.error(`[group-hub] friend_del 处理异常: ${err instanceof Error ? err.message : String(err)}`);
+            });
+            return;
+        }
+        if (et === 'GROUP_BOT_PROACTIVE_MSG_CHANGE') {
+            logger.info(`[group-hub] rawEvent GROUP_BOT_PROACTIVE_MSG_CHANGE 到达`);
+            void handleGroupBotProactiveMsgChangeEvent(rawCtx.data, { config, logger, manager }).catch((err) => {
+                logger.error(`[group-hub] group_bot_proactive_msg_change 处理异常: ${err instanceof Error ? err.message : String(err)}`);
             });
             return;
         }
@@ -1352,10 +1366,12 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             catch (err) {
                 logger.warn(`[qq-interaction] 处理异常: ${err instanceof Error ? err.message : String(err)}`);
             }
-            // 回应 loading(无论是否消费都要 ack; 非 0 状态码走 API v2 PUT /interactions/{id} 弹精准 toast)
+            // 回应 loading(无论是否消费都要 ack; 非 0 状态码走 API v2 PUT /interactions/{id} 弹精准 toast，
+            // 不受 groupAdmin.enabled 门控，优先复用 groupAdmin 否则回退 mediaApi)
             try {
-                if (ackCode !== 0 && manager.groupAdmin && ev.id) {
-                    const ackRes = await manager.groupAdmin.ackInteraction(ev.id, ackCode);
+                const ackApi = manager.groupAdmin ?? manager.mediaApi;
+                if (ackCode !== 0 && ackApi && ev.id) {
+                    const ackRes = await ackApi.ackInteraction(ev.id, ackCode);
                     if (!ackRes.ok) {
                         await bot.acknowledgeInteraction(ev.id);
                     }

@@ -663,6 +663,7 @@ async function installLiveSettings(ctx, live, logger, nsOverride) {
         streaming: live.streaming,
         c2cTypingNotify: live.c2cTypingNotify !== false,
         schedulerCatchUpMin: typeof live.schedulerCatchUpMin === 'number' && isFinite(live.schedulerCatchUpMin) ? live.schedulerCatchUpMin : 30,
+        highPassiveQuotaGroups: Array.isArray(live.highPassiveQuotaGroups) ? live.highPassiveQuotaGroups : [],
         dataRoot: live.dataRoot,
         behavior: live.behavior,
         sticker: {
@@ -790,6 +791,9 @@ async function installLiveSettings(ctx, live, logger, nsOverride) {
                 live.c2cTypingNotify = next.c2cTypingNotify;
             if (typeof next.schedulerCatchUpMin === 'number' && isFinite(next.schedulerCatchUpMin)) {
                 live.schedulerCatchUpMin = Math.min(720, Math.max(0, Math.floor(Number(next.schedulerCatchUpMin))));
+            }
+            if (Array.isArray(next.highPassiveQuotaGroups)) {
+                live.highPassiveQuotaGroups = next.highPassiveQuotaGroups.map((x) => String(x ?? '').trim()).filter(Boolean);
             }
             // ★ 2026-12-08（同 §1 第 2 条那个坑）：面板改了必须同步进 live，否则要重启才生效。
             //   注意 0 是合法值（永不回收），所以判是 number 而不是判 truthy。

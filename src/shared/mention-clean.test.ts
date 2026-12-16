@@ -48,9 +48,9 @@ describe('mentionsOthers — @ 的是别人（不是"没人@她"）', () => {
 });
 
 describe('cleanInboundText — 剥离 BiDi 与零宽字符（保留 Emoji ZWJ）', () => {
-  it('剥离常见 BiDi 方向覆盖与零宽空格，保留正常文本与复合 Emoji ZWJ', () => {
+  it('剥离常见 BiDi 方向覆盖与零宽字符（含 ZWNJ/WJ/BOM/SHY），保留正常文本与复合 Emoji ZWJ', () => {
     expect(cleanInboundText('\u200b/new\u200e')).toBe('/new');
-    expect(cleanInboundText('你好\u202e世界\u2066!\u2069')).toBe('你好世界!');
+    expect(cleanInboundText('\ufeff\u200c\u2060你好\u00ad\u202e世界\u2066!\u2069')).toBe('你好世界!');
     // 👨‍👩‍👧‍👦 含 \u200d (ZWJ)，必须完整保留
     expect(cleanInboundText('全家福 👨‍👩‍👧‍👦\u200b')).toBe('全家福 👨‍👩‍👧‍👦');
   });

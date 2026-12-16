@@ -99,7 +99,7 @@ export declare class GroupAdminClient {
     private readonly opts;
     private readonly tokens;
     private readonly gates;
-    /** per-instance 机器人群内状态缓存（5 分钟 TTL，避免每条出站都查接口，且天然多实例隔离） */
+    /** per-instance 机器人群内状态缓存（成功 5 分钟 / 临时失败 60 秒 / 11253 无权限 30 分钟冷却） */
     private readonly botStateCache;
     private readonly botStateInflight;
     constructor(opts: GroupAdminOptions);
@@ -248,16 +248,17 @@ export declare class GroupAdminClient {
     getBotState(gid: string, opts?: {
         force?: boolean;
     }): Promise<ApiResult<BotGroupState>>;
-    /** 同步读取缓存中的群内机器人状态（出站热路径不阻塞）；未命中返回 undefined */
+    /** 同步读取缓存中的群内机器人状态（出站热路径不阻塞）；未命中或负缓存期返回 undefined */
     peekBotState(gid: string): BotGroupState | undefined;
     /**
      * 私聊「对方正在输入…」状态（POST /v2/users/{user_openid}/messages，msg_type=6 + input_notify）。
-     * input_second 最长 60s；失败不抛，由调用方忽略即可。
+     * input_second 最长 60s；尽力通知型接口，不走 429/5xx 长时间退避重试。
      */
     sendC2cInputNotify(userOpenid: string, inputSecond?: number, msgId?: string): Promise<ApiResult<Record<string, unknown>>>;
     /**
      * 互动事件响应（PUT /interactions/{interaction_id}），支持透传官方 code=0..5：
      *   0=成功, 1=操作失败, 2=操作频繁, 3=重复操作, 4=没有权限, 5=仅管理员操作。
+     * 交互确认时效极短（约 3 秒），禁用退避重试以免拖过交互有效期。
      */
     ackInteraction(interactionId: string, code?: InteractionAckCode): Promise<ApiResult<Record<string, unknown>>>;
 }
