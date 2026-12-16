@@ -33,6 +33,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { join } from 'node:path';
 import type { QQBotSender } from '../transport/outbound-buffer.js';
 import type { SessionManager } from '../session/index.js';
+import type { InteractionAckCode } from '../api/group-admin.js';
 import type { Logger } from '../types.js';
 import { readGroupMembers } from './chat-ledger.js';
 
@@ -942,7 +943,11 @@ export class QqUserQuestionsController {
   }
 
   /** interaction 回调: data = q:<qid>:<token>:<idx> → 按选项 label 组 answer; 仅发起者本人可答 */
-  async handleInteraction(event: unknown, replyTarget: ReplyTarget): Promise<boolean> {
+  async handleInteraction(
+    event: unknown,
+    replyTarget: ReplyTarget,
+    onAckCode?: (code: InteractionAckCode) => void,
+  ): Promise<boolean> {
     const e = event as {
       data?: { type?: number; resolved?: { button_data?: string } };
       group_member_openid?: string;
@@ -964,10 +969,12 @@ export class QqUserQuestionsController {
       if (!cm) return false;
       const item = this.pending.get(`${cm[1]!}:${cm[2]!}`);
       if (!item) {
+        onAckCode?.(3);
         try { this.sender.sendMarkdown(replyTarget, '这个问题已经结束啦~').catch(() => undefined); } catch { /* ignore */ }
         return true;
       }
       if (!item.claimable) {
+        onAckCode?.(4);
         try { this.sender.sendMarkdown(replyTarget, '该问题不支持抢答哦~').catch(() => undefined); } catch { /* ignore */ }
         return true;
       }
@@ -980,6 +987,7 @@ export class QqUserQuestionsController {
       try { isAdmin = this.manager.adminOwners().includes(presser); } catch { isAdmin = false; }
       // 已被别人抢走 → 普通人明确拒绝；白名单直接夺回
       if (item.claimed && item.ownerId && item.ownerId !== presser && !isAdmin) {
+        onAckCode?.(3);
         try {
           this.sender.sendMarkdown(replyTarget, `手慢了～已经被 <@${item.ownerId}> 抢到啦`).catch(() => undefined);
         } catch { /* ignore */ }
@@ -987,6 +995,7 @@ export class QqUserQuestionsController {
       }
       // 自己已经是 owner（重复点）→ 友好提示
       if (item.ownerId === presser) {
+        onAckCode?.(3);
         try {
           this.sender.sendMarkdown(replyTarget, '你已经抢到啦，直接点下面的选项，或发 /答 A').catch(() => undefined);
         } catch { /* ignore */ }
@@ -1035,14 +1044,19 @@ export class QqUserQuestionsController {
     const idx = Number(m[3]);
     const key = `${qid}:${token}`;
     const item = this.pending.get(key);
-    if (!item) return false;
+    if (!item) {
+      onAckCode?.(3);
+      return false;
+    }
 
     // 防别人代答: approval 仅认主人白名单 allowedIds; 普通题认当前 ownerId（可能已被抢答改写）
     if (!isAllowedDecider(item, presser)) {
+      onAckCode?.(4);
       const denyTip = isApprovalIntent(item.intent) ? '这项操作授权仅限主人审批哦~' : '这个问题不是问你的哦~';
       try { this.sender.sendMarkdown(replyTarget, denyTip).catch(() => undefined); } catch { /* ignore */ }
       return true;
     }
+    onAckCode?.(0);
 
     const opt = item.opts[idx];
     const label = opt?.label ?? '';

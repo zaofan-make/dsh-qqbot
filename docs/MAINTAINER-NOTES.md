@@ -6149,3 +6149,30 @@ getAll(scope) {
   - `web-only`：直接 `return next()` 交回宿主原生 Web 弹窗。
 - **权限硬约束**：`intent.kind === 'approval'` 绝不用 `resolveCardOwner`，无论群聊还是私聊均严格仅认 `groupAdmin.owners`（未配置或私聊 `user_openid` 不在白名单内一律 fail-closed 交回 `next()` 给 Web 端，绝不把任意私聊用户加入审批白名单；群与私聊 openid 命名空间不同，需分别 `/bot-me` 加入白名单）；禁止把自由文本结算为 `custom`（防误判 `denied`）。
 - **按钮上限升级**：按官方 API v2 5 行 × 5 列 = 25 按钮上限，普通题 ≤4/5 项保持竖排，超出自动切多列网格（有抢答行时最多 4×5=20 项，无抢答 5×5=25 项）。
+
+---
+
+## §48 稳健性加固 + QQ 官方 API v2 Phase 1 + 社区 Bug 吸收（2026-12-16）
+
+### 48.1 稳健性加固（参考 `RrOrange/dsh-qqbot` 思路净室实现）
+- **定时任务宽限补发窗口**（`src/features/scheduler.ts`）：新增 `isDailyTaskDue(taskTime, now, catchUpMin)`，默认宽限 30 分钟（`config.schedulerCatchUpMin`，支持设置页热改，`0` = 严格准点），覆盖进程短重启、休眠唤醒与事件循环卡顿；严格不跨午夜，且 `lastRun` 落盘改走 `writeTextAtomic`。
+- **HTTP 429 / 5xx 退避重试**（`src/api/group-admin.ts`）：`TokenCache.get()`（最多 2 次）与 `GroupAdminClient.call()`（最多 3 次，仅限 `GET`/`DELETE`/`PUT` 或带 `msg_seq` 的幂等 `POST`）遇到 `429`/`502`/`503`/`504` 自动遵循 `Retry-After`（秒数或 HTTP-date，上限 30s）或 `1s/2s/4s` 指数退避；`TIMEOUT`/`NETWORK_ERROR` 维持快速失败。
+
+### 48.2 QQ 官方 API v2 Phase 1（对照本地 2026-12-16 官方文档）
+- **被动回复窗与高配额群**（`src/transport/outbound.ts` + `src/api/group-admin.ts`）：
+  - 被动回复有效窗从 5 分钟升级到 **58 分钟**（官方 60 分钟，留 2 分钟安全余量）；
+  - 官方 50 条配额资格取决于「机器人开发者是否为该群群主/管理员」（非机器人自身群角色），改由显式配置 `config.highPassiveQuotaGroups`（支持指定 `group_openid` 或 `'*'`）放宽至 **48 条**；私聊对齐官方 **4 条**，普通群维持 **5 条**；
+  - 新增 `GET /v2/groups/{group_openid}/bot_state`（`getBotState` / `peekBotState`，成功 5 分钟缓存 + singleflight；`11253`/`11703` 无权限负缓存冷却 30 分钟，其他失败冷却 60 秒，`force: true` 可绕过冷却）。
+- **私聊「对方正在输入…」**（`POST /v2/users/{openid}/messages` `msg_type=6`）：`config.c2cTypingNotify`（默认开，支持面板热改），优先复用 `manager.groupAdmin`、未启用群管理时回退 `manager.mediaApi`（不受 `groupAdmin.enabled` 门控）；思考或调用工具后延迟 1.5s 触发前再次复核热更配置与出站模式；回合结束取消待发定时器但保留 25s 节流时间戳并做有界回收。
+- **按钮交互精准 Toast**（`PUT /interactions/{interaction_id}` `{ code: 0..5 }`）：审批/提问按钮回调在过期/重复时回传 `code=3`，无权限时回传 `code=4`（优先复用 `groupAdmin` 否则回退 `mediaApi`；禁用重试避免拖过 3s 交互窗，自动剥离 `INTERACTION_CREATE:` 前缀，失败降级 SDK `acknowledgeInteraction`）。
+- **生命周期事件全接入 & 死群/拒收自动跳过**（`src/features/chat-ledger.ts` + `src/features/group-hub.ts` + `src/gateway/bootstrap.ts` + `settings-host.js`）：
+  - 接入 `GROUP_DEL_ROBOT`、`GROUP_MEMBER_REMOVE`、`FRIEND_ADD`、`FRIEND_DEL`、`GROUP_MSG_REJECT`/`RECEIVE`、`C2C_MSG_REJECT`/`RECEIVE` 以及 2026-12-11 新增的 `GROUP_BOT_PROACTIVE_MSG_CHANGE`，台账统一写入 `stickerDirOf(config)`（与 `middleware-setup.ts` / `scheduler.ts` / 设置页同源）；
+  - `getChatDeliveryStatus()` 叠加内存待写覆盖层，确保 `appendLedger` 异步写流尚未刷盘时调度器仍立即可见最新恢复/拒收/退群状态；
+  - `removeGroupMemberAsync()` 按文件串行化并等待写流刷盘后原子替换（并发新追加不丢失），同时 `handleGroupMemberAddEvent`/`RemoveEvent` 用代次守卫防止延迟返回的 `getUserInfo` 复活已退群成员；
+  - `compactLedgerLines()`、`settings-host.js` 的 `chatLedgerNames()` 与 `botplay.ts` 均保留最近非空昵称，不被无 `name` 生命周期行覆盖；
+  - `scheduler.ts` 触发前跳过不可达目标但不写入 `lastRun`（避免 `once` 被永久消耗或当天恢复后无法补发，改为按日+原因去重记一次 `lastError`），设置页下拉标注 `[已退群]` / `[已删好友]` / `[拒收主动]`。
+- **入站 `message_type=101/102` 结构化消息元素**（`src/transport/inbound.ts`）：`extractStructuredMsgElements()` 递归提取并行消息（101）和合并转发聊天记录（102）的嵌套 `msg_elements`（上限 6 层），并防止 `extractQuotedContent()` 将其误判为引用消息。
+
+### 48.3 社区衍生项目 Bug 排查与吸收
+- **Unicode BiDi / 零宽字符清洗**（参考 `Bemly/dsh-plug` AFL-3.0 定位，净室重写）：`src/shared/mention-clean.ts` 新增 `cleanInboundText()`，剥离 `[\u00ad\u061c\u200b\u200c\u200e\u200f\u202a-\u202e\u2060\u2066-\u206f\ufeff]`（保留 `\u200d` ZWJ 以兼容复合 Emoji），覆盖入站正文、昵称、群名片、台账、斜杠命令识别以及 `isNamesakeOfOwner` 主人重名比较边界。
+- **`wuwo1979/dsh-qqbot-muu`（MIT）历史注入隔离**：核实本仓 `src/gateway/middleware-setup.ts` 已将 `historyRecorder` 排在 `ext-inbound` 之前，无需重复改动。

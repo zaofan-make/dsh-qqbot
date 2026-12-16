@@ -30,6 +30,7 @@
 import type { ReplyTarget } from '@tencent-connect/qqbot-nodejs';
 import type { QQBotSender } from '../transport/outbound-buffer.js';
 import type { SessionManager } from '../session/index.js';
+import type { InteractionAckCode } from '../api/group-admin.js';
 import type { Logger } from '../types.js';
 /** 宿主 intent 特殊提问（如 CUA 授权审批、Plan Review）的处理策略 */
 export type IntentQuestionsMode = 'blocking' | 'auto-session' | 'web-only';
@@ -285,7 +286,7 @@ export declare class QqUserQuestionsController {
         msg: string;
     };
     /** interaction 回调: data = q:<qid>:<token>:<idx> → 按选项 label 组 answer; 仅发起者本人可答 */
-    handleInteraction(event: unknown, replyTarget: ReplyTarget): Promise<boolean>;
+    handleInteraction(event: unknown, replyTarget: ReplyTarget, onAckCode?: (code: InteractionAckCode) => void): Promise<boolean>;
     /** 回执(QQ 直发, 失败不影响结算) */
     private receipt;
     /** 取消整组 pending 而不 resolve（用于双发送失败后把请求交还宿主 next()） */

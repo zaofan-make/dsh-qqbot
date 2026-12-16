@@ -20,20 +20,66 @@
  */
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { markTurnDispatched, healStuckTurn } from '../session/turn-activity.js';
-import { join } from 'node:path';
-import { dataRootOf } from '../gateway/data-root.js';
+import { stickerDirOf } from '../gateway/data-root.js';
 import type { ImQQBotConfig } from '../config.js';
 import type { Logger } from '../types.js';
 import type { SessionManager } from '../session/index.js';
 import { skipSilentAppend } from '../session/surface-guard.js';
-import { appendGroupMember, appendLedger } from './chat-ledger.js';
+import { appendGroupMember, appendLedger, removeGroupMemberAsync } from './chat-ledger.js';
+import { cleanInboundText } from '../shared/mention-clean.js';
+
+/**
+ * 群成员在途操作生命周期令牌表：
+ * 为每个仍在等待 getUserInfo 或等待异步删盘的成员操作保留不会被容量淘汰的令牌；
+ * 同成员发生新的入群/退群事件时，立刻作废其旧令牌；操作结束或取消后释放，内存严格与在途数成正比。
+ */
+interface MemberLifecycleToken {
+  valid: boolean;
+}
+const activeMemberTokens = new Map<string, Set<MemberLifecycleToken>>();
+
+function acquireMemberLifecycleToken(
+  dataDir: string,
+  gid: string,
+  mid: string,
+): { isValid: () => boolean; release: () => void } {
+  const key = `${dataDir}\u0000${gid}\u0000${mid}`;
+  const prevSet = activeMemberTokens.get(key);
+  if (prevSet) {
+    for (const old of prevSet) old.valid = false;
+    prevSet.clear();
+  }
+  const tok: MemberLifecycleToken = { valid: true };
+  const set = prevSet ?? new Set<MemberLifecycleToken>();
+  set.add(tok);
+  activeMemberTokens.set(key, set);
+  let released = false;
+  return {
+    isValid: () => tok.valid,
+    release: () => {
+      if (released) return;
+      released = true;
+      set.delete(tok);
+      if (set.size === 0 && activeMemberTokens.get(key) === set) {
+        activeMemberTokens.delete(key);
+      }
+    },
+  };
+}
 
 /** 等待回合空闲的最长时间(宿主 whenIdle 正常秒回; 超时按 busy 放弃, 防止事件处理挂起) */
 const IDLE_WAIT_MS = 8_000;
 
 export interface HubNotice {
   /** 事件类型(文案前缀/分类用) */
-  kind: 'join_request' | 'member_add' | 'add_robot';
+  kind:
+    | 'join_request'
+    | 'member_add'
+    | 'add_robot'
+    | 'del_robot'
+    | 'member_remove'
+    | 'msg_reject'
+    | 'msg_receive';
   /** 群 openid */
   gid: string;
   /** 群内成员/操作者 openid(有则给) */
@@ -42,6 +88,8 @@ export interface HubNotice {
   name?: string;
   /** 额外说明(申请来源/验证/风险等) */
   extra?: string;
+  /** member_remove 专用：本地名单删除尚未立即落盘、已进入延迟重试队列时为 true */
+  removalPending?: boolean;
 }
 
 function tail(id: string | undefined, n = 6): string {
@@ -134,16 +182,37 @@ export async function notifyGroupHub(
   const ga = config.groupAdmin;
   if (!ga?.hubNotify || !ga.hubSessionId) return 'no-hub';
   try {
-    const lines = [`【群管·${ev.kind === 'join_request' ? '入群申请' : ev.kind === 'member_add' ? '新成员入群' : '机器人被拉入群'}】群 ${ev.gid}`];
+    const kindLabel: Record<HubNotice['kind'], string> = {
+      join_request: '入群申请',
+      member_add: '新成员入群',
+      add_robot: '机器人被拉入群',
+      del_robot: '机器人被移出群',
+      member_remove: '群成员退群',
+      msg_reject: '群关闭主动消息',
+      msg_receive: '群开启主动消息',
+    };
+    const lines = [`【群管·${kindLabel[ev.kind]}】群 ${ev.gid}`];
     if (ev.kind === 'join_request') {
       lines.push(`申请人: ${ev.name ?? '(未知昵称)'}(${tail(ev.memberOpenid)})`);
       if (ev.extra) lines.push(ev.extra);
       lines.push('可回复我处理(如: 查看入群申请 / 通过 / 拒绝)');
     } else if (ev.kind === 'member_add') {
       lines.push(`新成员 openid: ${ev.memberOpenid ?? '(未知)'}${ev.extra ? ' · ' + ev.extra : ''}`);
-    } else {
+    } else if (ev.kind === 'add_robot') {
       lines.push(`操作者: ${tail(ev.memberOpenid)}${ev.extra ? ' · ' + ev.extra : ''}`);
       lines.push('群台账已自动登记, 之后该群消息会持续累积。');
+    } else if (ev.kind === 'del_robot') {
+      lines.push(`操作者: ${tail(ev.memberOpenid)}${ev.extra ? ' · ' + ev.extra : ''}`);
+      lines.push('已标记该群为已退群状态，该群定时任务将自动跳过。');
+    } else if (ev.kind === 'member_remove') {
+      lines.push(`退群成员 openid: ${ev.memberOpenid ?? '(未知)'}${ev.extra ? ' · ' + ev.extra : ''}`);
+      lines.push(ev.removalPending ? '本地群成员名单清理已入队，待写流刷盘后完成。' : '已从本地群成员名单移除。');
+    } else if (ev.kind === 'msg_reject') {
+      lines.push(`操作者: ${tail(ev.memberOpenid)}${ev.extra ? ' · ' + ev.extra : ''}`);
+      lines.push('已标记该群关闭主动消息，该群定时任务将自动跳过。');
+    } else {
+      lines.push(`操作者: ${tail(ev.memberOpenid)}${ev.extra ? ' · ' + ev.extra : ''}`);
+      lines.push('已恢复该群主动消息状态。');
     }
     const text = lines.join('\n');
     // ① 本插件 QQ 会话表(宿主 QQ 会话 record)
@@ -300,9 +369,10 @@ export async function handleGroupMemberAddEvent(
     logger.warn?.(`[group-hub] member_add 事件缺字段: ${JSON.stringify(ev).slice(0, 200)}`);
     return false;
   }
+  const dataDir = joinDataDir(config);
+  const memberToken = acquireMemberLifecycleToken(dataDir, gid, mid);
   // 本地成员兜底名单与群消息同源: 记一条(名字留空, 之后群内发言会补上)
   try {
-    const dataDir = joinDataDir(config);
     appendGroupMember(dataDir, { ts: Date.now(), gid, mid, name: undefined });
   } catch { /* 台账失败不阻断 */ }
   // ★ 2026-11-17：用官方 `GET /v2/users/{openid}/info` 补一次名字。
@@ -310,7 +380,7 @@ export async function handleGroupMemberAddEvent(
   //   才会有名字；这个新接口只要 openid 就能查 username，于是入群即可补全。
   //   之后他若改名，**发一次言台账就会更新**（读端后者覆盖前者），不用再管。
   try {
-    const ga = manager.groupAdmin;
+    const ga = manager.groupAdmin ?? manager.mediaApi;
     if (ga) {
       // ★ 2026-11-17 CodeRabbit：加**有界等待**。
       //   `GroupAdminClient.call` 里的 fetch 没设 signal/超时，官方接口要是迟迟不回，
@@ -323,17 +393,32 @@ export async function handleGroupMemberAddEvent(
       if (r === undefined) {
         logger.debug?.(`[group-hub] member_add 查名字超时(3s)，跳过: ${mid}`);
       }
-      const nm = r && r.ok === true ? String((r.data as { username?: string })?.username ?? '').trim() : '';
-      if (nm) {
-        appendGroupMember(joinDataDir(config), { ts: Date.now(), gid, mid, name: nm });
-        logger.debug?.(`[group-hub] member_add 补名字: ${mid} → ${nm}`);
-      } else if (r !== undefined) {
-        logger.debug?.(`[group-hub] member_add 查名字无结果: ${mid} :: ${JSON.stringify((r as { err?: unknown })?.err ?? '').slice(0, 160)}`);
+      // 若等待 getUserInfo 期间同一成员已触发退群或新一轮入群，跳过旧查询回写，防复活已退群成员
+      if (!memberToken.isValid()) {
+        logger.debug?.(`[group-hub] member_add 补资料取消（成员代次已变更，可能已退群）: ${mid}`);
+      } else {
+        const userData = r && r.ok === true ? (r.data as { username?: string; avatar?: string } | undefined) : undefined;
+        const nm = cleanInboundText(userData?.username).trim();
+        const avatar = typeof userData?.avatar === 'string' && userData.avatar.trim() ? userData.avatar.trim() : undefined;
+        if (nm || avatar) {
+          appendGroupMember(dataDir, {
+            ts: Date.now(),
+            gid,
+            mid,
+            ...(nm ? { name: nm } : {}),
+            ...(avatar ? { avatar } : {}),
+          });
+          logger.debug?.(`[group-hub] member_add 补资料: ${mid} → ${nm || '(无昵称)'}${avatar ? ' +avatar' : ''}`);
+        } else if (r !== undefined) {
+          logger.debug?.(`[group-hub] member_add 查名字无结果: ${mid} :: ${JSON.stringify((r as { err?: unknown })?.err ?? '').slice(0, 160)}`);
+        }
       }
     }
   } catch (e) {
     // 查名字失败不影响入群流程（台账里仍有 openid）
     logger.debug?.(`[group-hub] member_add 查名字异常: ${e instanceof Error ? e.message : String(e)}`);
+  } finally {
+    memberToken.release();
   }
   await notifyGroupHub(manager, config, logger, {
     kind: 'member_add',
@@ -344,21 +429,35 @@ export async function handleGroupMemberAddEvent(
   return true;
 }
 
-/** GROUP_ADD_ROBOT: 机器人被拉进新群 → 记群台账(known-chats group 首见)+ hub 通知 */
+/** GROUP_ADD_ROBOT: 机器人被拉进新群 → 记群台账(known-chats group 首见 + 清除旧 leftAt)+ hub 通知 */
 export async function handleGroupAddRobotEvent(
   data: unknown,
   opts: { config: ImQQBotConfig; logger: Logger; manager: SessionManager },
 ): Promise<boolean> {
   const { config, logger, manager } = opts;
-  const ev = (data ?? {}) as { group_openid?: string; op_member_openid?: string; timestamp?: number };
+  const ev = (data ?? {}) as {
+    group_openid?: string;
+    op_member_openid?: string;
+    union_group_openid?: string;
+    timestamp?: number;
+  };
   const gid = ev.group_openid;
   if (!gid) {
     logger.warn?.(`[group-hub] add_robot 事件缺 group_openid: ${JSON.stringify(ev).slice(0, 200)}`);
     return false;
   }
+  const unionGroupId = typeof ev.union_group_openid === 'string' && ev.union_group_openid.trim()
+    ? ev.union_group_openid.trim()
+    : undefined;
   try {
     const dataDir = joinDataDir(config);
-    appendLedger(dataDir, { ts: Date.now(), scope: 'group', id: gid, name: undefined });
+    appendLedger(dataDir, {
+      ts: Date.now(),
+      scope: 'group',
+      id: gid,
+      leftCleared: true,
+      ...(unionGroupId ? { unionGroupId } : {}),
+    });
   } catch { /* 台账失败不阻断 */ }
   await notifyGroupHub(manager, config, logger, {
     kind: 'add_robot',
@@ -368,9 +467,239 @@ export async function handleGroupAddRobotEvent(
   return true;
 }
 
-/** 与 chat-ledger 同 dataDir(表情包目录)的取法: **dataRootOf(config)** + 表情包
- *  ⚠️ 2026-09-12 补漏: 原来写的是 `config.dataRoot || config.cwd` —— 未配 dataRoot 的实例会落到工作目录,
- *  而且不会走新的默认数据根(`{cwd}/dshqqbot`), 与其它模块分裂成两份台账。 */
+/** GROUP_DEL_ROBOT: 机器人被移出群 → 标记台账 leftAt（后续定时/主动推送自动跳过）+ hub 通知 */
+export async function handleGroupDelRobotEvent(
+  data: unknown,
+  opts: { config: ImQQBotConfig; logger: Logger; manager: SessionManager },
+): Promise<boolean> {
+  const { config, logger, manager } = opts;
+  const ev = (data ?? {}) as {
+    group_openid?: string;
+    op_member_openid?: string;
+    union_group_openid?: string;
+    timestamp?: number;
+  };
+  const gid = ev.group_openid;
+  if (!gid) {
+    logger.warn?.(`[group-hub] del_robot 事件缺 group_openid: ${JSON.stringify(ev).slice(0, 200)}`);
+    return false;
+  }
+  const unionGroupId = typeof ev.union_group_openid === 'string' && ev.union_group_openid.trim()
+    ? ev.union_group_openid.trim()
+    : undefined;
+  const now = Date.now();
+  try {
+    appendLedger(joinDataDir(config), {
+      ts: now,
+      scope: 'group',
+      id: gid,
+      leftAt: now,
+      ...(unionGroupId ? { unionGroupId } : {}),
+    });
+  } catch { /* 台账失败不阻断 */ }
+  logger.info(`[group-hub] 机器人被移出群 ${gid} (op=${ev.op_member_openid ?? '?'})，已标记 leftAt`);
+  await notifyGroupHub(manager, config, logger, {
+    kind: 'del_robot',
+    gid,
+    memberOpenid: ev.op_member_openid,
+  });
+  return true;
+}
+
+/** GROUP_MEMBER_REMOVE: 群成员退群/被移出 → 清理本地成员台账 + hub 通知 */
+export async function handleGroupMemberRemoveEvent(
+  data: unknown,
+  opts: { config: ImQQBotConfig; logger: Logger; manager: SessionManager },
+): Promise<boolean> {
+  const { config, logger, manager } = opts;
+  const ev = (data ?? {}) as { group_openid?: string; member_openid?: string; user_openid?: string; timestamp?: number };
+  const gid = ev.group_openid;
+  const mid = ev.member_openid;
+  if (!gid || !mid) {
+    logger.warn?.(`[group-hub] member_remove 事件缺字段: ${JSON.stringify(ev).slice(0, 200)}`);
+    return false;
+  }
+  const dataDir = joinDataDir(config);
+  // 立即签发在途令牌并作废旧令牌：既阻止并发在途的 member_add 回调复活成员，也防止队列中因容量淘汰而丢失删除资格
+  const removeToken = acquireMemberLifecycleToken(dataDir, gid, mid);
+  let removedConfirmed = false;
+  try {
+    removedConfirmed = await removeGroupMemberAsync(dataDir, gid, mid, {
+      isStillValid: () => removeToken.isValid(),
+      onSettled: () => removeToken.release(),
+    });
+  } catch {
+    removeToken.release();
+  }
+  await notifyGroupHub(manager, config, logger, {
+    kind: 'member_remove',
+    gid,
+    memberOpenid: mid,
+    extra: ev.user_openid ? `user_openid ${ev.user_openid}` : undefined,
+    removalPending: !removedConfirmed,
+  });
+  return true;
+}
+
+/** FRIEND_ADD: 用户添加/重新添加机器人为好友 → 清除私聊台账 leftAt，恢复可投递状态 */
+export async function handleFriendAddEvent(
+  data: unknown,
+  opts: { config: ImQQBotConfig; logger: Logger },
+): Promise<boolean> {
+  const { config, logger } = opts;
+  const ev = (data ?? {}) as { openid?: string; timestamp?: number };
+  const uid = ev.openid;
+  if (!uid) {
+    logger.warn?.(`[group-hub] friend_add 事件缺 openid: ${JSON.stringify(ev).slice(0, 200)}`);
+    return false;
+  }
+  try {
+    appendLedger(joinDataDir(config), {
+      ts: Date.now(),
+      scope: 'c2c',
+      id: uid,
+      leftCleared: true,
+    });
+  } catch { /* 台账失败不阻断 */ }
+  logger.info(`[group-hub] 好友已添加/恢复机器人 ${uid}，已清除 leftAt`);
+  return true;
+}
+
+/** FRIEND_DEL: 用户删除机器人好友 → 标记私聊台账 leftAt */
+export async function handleFriendDelEvent(
+  data: unknown,
+  opts: { config: ImQQBotConfig; logger: Logger },
+): Promise<boolean> {
+  const { config, logger } = opts;
+  const ev = (data ?? {}) as { openid?: string; timestamp?: number };
+  const uid = ev.openid;
+  if (!uid) {
+    logger.warn?.(`[group-hub] friend_del 事件缺 openid: ${JSON.stringify(ev).slice(0, 200)}`);
+    return false;
+  }
+  const now = Date.now();
+  try {
+    appendLedger(joinDataDir(config), {
+      ts: now,
+      scope: 'c2c',
+      id: uid,
+      leftAt: now,
+    });
+  } catch { /* 台账失败不阻断 */ }
+  logger.info(`[group-hub] 好友已删除机器人 ${uid}，已标记 leftAt`);
+  return true;
+}
+
+/** GROUP_MSG_REJECT / C2C_MSG_REJECT: 群或用户关闭机器人主动消息 → 标记台账 rejectAt */
+export async function handleMsgRejectEvent(
+  data: unknown,
+  scope: 'group' | 'c2c',
+  opts: { config: ImQQBotConfig; logger: Logger; manager: SessionManager },
+): Promise<boolean> {
+  const { config, logger, manager } = opts;
+  const ev = (data ?? {}) as { group_openid?: string; openid?: string; op_member_openid?: string; timestamp?: number };
+  const id = scope === 'group' ? ev.group_openid : ev.openid;
+  if (!id) {
+    logger.warn?.(`[group-hub] ${scope}_msg_reject 事件缺 id: ${JSON.stringify(ev).slice(0, 200)}`);
+    return false;
+  }
+  const now = Date.now();
+  try {
+    appendLedger(joinDataDir(config), {
+      ts: now,
+      scope,
+      id,
+      rejectAt: now,
+      rejectReason: scope === 'group' ? 'GROUP_MSG_REJECT' : 'C2C_MSG_REJECT',
+    });
+  } catch { /* 台账失败不阻断 */ }
+  logger.info(`[group-hub] ${scope} ${id} 关闭主动消息，已标记 rejectAt`);
+  if (scope === 'group') {
+    await notifyGroupHub(manager, config, logger, {
+      kind: 'msg_reject',
+      gid: id,
+      memberOpenid: ev.op_member_openid,
+    });
+  }
+  return true;
+}
+
+/** GROUP_MSG_RECEIVE / C2C_MSG_RECEIVE: 群或用户重新开启机器人主动消息 → 清除台账 rejectAt */
+export async function handleMsgReceiveEvent(
+  data: unknown,
+  scope: 'group' | 'c2c',
+  opts: { config: ImQQBotConfig; logger: Logger; manager: SessionManager },
+): Promise<boolean> {
+  const { config, logger, manager } = opts;
+  const ev = (data ?? {}) as { group_openid?: string; openid?: string; op_member_openid?: string; timestamp?: number };
+  const id = scope === 'group' ? ev.group_openid : ev.openid;
+  if (!id) {
+    logger.warn?.(`[group-hub] ${scope}_msg_receive 事件缺 id: ${JSON.stringify(ev).slice(0, 200)}`);
+    return false;
+  }
+  try {
+    appendLedger(joinDataDir(config), {
+      ts: Date.now(),
+      scope,
+      id,
+      rejectCleared: true,
+    });
+  } catch { /* 台账失败不阻断 */ }
+  logger.info(`[group-hub] ${scope} ${id} 开启主动消息，已清除 rejectAt`);
+  if (scope === 'group') {
+    await notifyGroupHub(manager, config, logger, {
+      kind: 'msg_receive',
+      gid: id,
+      memberOpenid: ev.op_member_openid,
+    });
+  }
+  return true;
+}
+
+/**
+ * GROUP_BOT_PROACTIVE_MSG_CHANGE（2026-12-11 官方新增事件，intent 1<<25）：
+ * 群主或管理员开启/关闭机器人主动消息开关 → 同步写入 rejectAt / rejectCleared。
+ */
+export async function handleGroupBotProactiveMsgChangeEvent(
+  data: unknown,
+  opts: { config: ImQQBotConfig; logger: Logger; manager: SessionManager },
+): Promise<boolean> {
+  const { config, logger, manager } = opts;
+  const ev = (data ?? {}) as {
+    group_openid?: string;
+    op_member_openid?: string;
+    allow_proactive_msg?: boolean;
+    timestamp?: number;
+  };
+  const gid = ev.group_openid;
+  if (!gid || typeof ev.allow_proactive_msg !== 'boolean') {
+    logger.warn?.(`[group-hub] group_bot_proactive_msg_change 事件缺字段: ${JSON.stringify(ev).slice(0, 200)}`);
+    return false;
+  }
+  const now = Date.now();
+  try {
+    if (ev.allow_proactive_msg) {
+      appendLedger(joinDataDir(config), { ts: now, scope: 'group', id: gid, rejectCleared: true });
+    } else {
+      appendLedger(joinDataDir(config), {
+        ts: now,
+        scope: 'group',
+        id: gid,
+        rejectAt: now,
+        rejectReason: 'GROUP_BOT_PROACTIVE_MSG_CHANGE',
+      });
+    }
+  } catch { /* 台账失败不阻断 */ }
+  logger.info(`[group-hub] group ${gid} 主动消息开关变更为 ${ev.allow_proactive_msg ? '开启' : '关闭'}`);
+  await notifyGroupHub(manager, config, logger, {
+    kind: ev.allow_proactive_msg ? 'msg_receive' : 'msg_reject',
+    gid,
+    memberOpenid: ev.op_member_openid,
+  });
+  return true;
+}
+
+/** 与 chat-ledger / middleware-setup / scheduler 统一的台账目录（始终走 stickerDirOf(config)，支持自定义 sticker.dataDir） */
 export function joinDataDir(config: ImQQBotConfig): string {
-  return join(dataRootOf(config), '表情包');
+  return stickerDirOf(config);
 }

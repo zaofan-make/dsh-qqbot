@@ -32,6 +32,90 @@ function ledgerKeyOf(o) {
 }
 /** 正在压缩的文件（防重入：压缩期间又攒满 200 条不叠加第二个压缩） */
 const compacting = new Set();
+/**
+ * 纯函数：把 known-chats.jsonl 或 group-members.jsonl 的多行按对象键合并压缩为每对象一行，
+ * 保留最新昵称、头像、unionGroupId 以及退群/拒收状态（不因最新一行是事件行而丢昵称，也不因压缩丢失状态）。
+ */
+export function compactLedgerLines(raw) {
+    const parsed = [];
+    for (const l of raw.split(NL)) {
+        const t = l.trim();
+        if (!t)
+            continue;
+        try {
+            const o = JSON.parse(t);
+            if (typeof o?.ts !== 'number')
+                continue;
+            parsed.push(o);
+        }
+        catch { /* 坏行跳过 */ }
+    }
+    if (parsed.length === 0)
+        return '';
+    // 仅在存在逆序 ts 时排序，正常 append-only 文件本身有序（O(n) 检查）
+    let outOfOrder = false;
+    for (let i = 1; i < parsed.length; i++) {
+        if (parsed[i].ts < parsed[i - 1].ts) {
+            outOfOrder = true;
+            break;
+        }
+    }
+    if (outOfOrder)
+        parsed.sort((a, b) => a.ts - b.ts);
+    const map = new Map();
+    for (const o of parsed) {
+        const key = ledgerKeyOf(o);
+        if (!key)
+            continue;
+        const isChat = typeof o.scope === 'string' && typeof o.id === 'string';
+        const cur = map.get(key);
+        if (isChat) {
+            const isLifecycleOnly = o.leftAt !== undefined || o.leftCleared === true || o.rejectAt !== undefined || o.rejectCleared === true;
+            const next = cur
+                ? { ...cur }
+                : { ts: o.ts, scope: o.scope, id: o.id };
+            if (o.ts >= (next.ts || 0))
+                next.ts = o.ts;
+            if (typeof o.name === 'string' && o.name)
+                next.name = o.name;
+            if (typeof o.unionGroupId === 'string' && o.unionGroupId)
+                next.unionGroupId = o.unionGroupId;
+            if (typeof o.leftAt === 'number') {
+                next.leftAt = o.leftAt;
+            }
+            else if (o.leftCleared === true || !isLifecycleOnly) {
+                delete next.leftAt;
+            }
+            delete next.leftCleared;
+            if (typeof o.rejectAt === 'number') {
+                next.rejectAt = o.rejectAt;
+                if (typeof o.rejectReason === 'string' && o.rejectReason)
+                    next.rejectReason = o.rejectReason;
+            }
+            else if (o.rejectCleared === true) {
+                delete next.rejectAt;
+                delete next.rejectReason;
+            }
+            delete next.rejectCleared;
+            map.set(key, next);
+        }
+        else {
+            const next = cur
+                ? { ...cur }
+                : { ts: o.ts, gid: o.gid, mid: o.mid };
+            if (o.ts >= (next.ts || 0))
+                next.ts = o.ts;
+            if (typeof o.name === 'string' && o.name)
+                next.name = o.name;
+            if (typeof o.avatar === 'string' && o.avatar)
+                next.avatar = o.avatar;
+            map.set(key, next);
+        }
+    }
+    if (map.size === 0)
+        return '';
+    return [...map.values()].map((o) => JSON.stringify(o)).join(NL) + NL;
+}
 async function compactLedgerFile(file) {
     if (compacting.has(file))
         return;
@@ -57,31 +141,9 @@ async function compactLedgerFile(file) {
         if (hasActiveStream(file))
             return;
         const raw = readFileSync(file, 'utf8');
-        const map = new Map();
-        for (const l of raw.split(NL)) {
-            const t = l.trim();
-            if (!t)
-                continue;
-            try {
-                const o = JSON.parse(t);
-                if (typeof o.ts !== 'number')
-                    continue;
-                const key = ledgerKeyOf(o);
-                if (!key)
-                    continue;
-                const cur = map.get(key);
-                if (!cur || o.ts > (cur.ts || 0))
-                    map.set(key, o);
-            }
-            catch { /* 坏行跳过 */ }
-        }
-        if (map.size === 0)
+        const out = compactLedgerLines(raw);
+        if (!out)
             return;
-        // ★ 2026-11-12（外部 AI 审查启发）：**不再每次全表 sort**。
-        //   压缩只需要"每个 key 留最新一条 + 稳定顺序"，而 jsonl 的物理顺序对读取方没有语义要求
-        //   （读取方一律按 ts 自己排）。Map 的插入顺序天然稳定，直接用即可，
-        //   省掉一次 O(n log n) —— 这条路径每 200 次追加会跑一次，人多的实例上能明显省。
-        const out = [...map.values()].map((o) => JSON.stringify(o)).join(NL) + NL;
         // ★ 4.5（第二版修正）：**用统一的原子写**（tmp + rename + EBUSY 重试 + finally 清理）——
         //   原来手写 tmp/rename，写失败会留 `.tmp-*` 垃圾，Windows 上也没重试。
         writeTextAtomic(file, out);
@@ -98,6 +160,7 @@ function noteLedgerAppend(file) {
     if (n >= COMPACT_EVERY)
         void compactLedgerFile(file);
 }
+import { cleanInboundText } from '../shared/mention-clean.js';
 /** 台账文件路径(与图库同 dataDir, host 侧可经 sticker store 推导) */
 export function ledgerPath(dataDir) {
     return join(dataDir, 'known-chats.jsonl');
@@ -106,11 +169,49 @@ export function ledgerPath(dataDir) {
 export function groupMembersPath(dataDir) {
     return join(dataDir, 'group-members.jsonl');
 }
+const PENDING_OVERLAY_MAX_PER_FILE = 2000;
+const pendingDeliveryOverlay = new Map();
+function recordPendingDeliveryOverlay(file, line) {
+    const key = `${line.scope}:${line.id}`;
+    let fileMap = pendingDeliveryOverlay.get(file);
+    if (!fileMap) {
+        fileMap = new Map();
+        pendingDeliveryOverlay.set(file, fileMap);
+    }
+    const cur = fileMap.get(key) ?? { ts: 0 };
+    const isLifecycleOnly = line.leftAt !== undefined || line.leftCleared === true || line.rejectAt !== undefined || line.rejectCleared === true;
+    if (typeof line.ts === 'number' && line.ts >= cur.ts)
+        cur.ts = line.ts;
+    if (line.unionGroupId)
+        cur.unionGroupId = line.unionGroupId;
+    if (line.leftAt !== undefined) {
+        cur.leftOp = { kind: 'set', at: line.leftAt };
+    }
+    else if (line.leftCleared === true || !isLifecycleOnly) {
+        cur.leftOp = { kind: 'clear' };
+    }
+    if (line.rejectAt !== undefined) {
+        cur.rejectOp = { kind: 'set', at: line.rejectAt, ...(line.rejectReason ? { reason: line.rejectReason } : {}) };
+    }
+    else if (line.rejectCleared === true) {
+        cur.rejectOp = { kind: 'clear' };
+    }
+    fileMap.delete(key);
+    fileMap.set(key, cur);
+    while (fileMap.size > PENDING_OVERLAY_MAX_PER_FILE) {
+        const oldest = fileMap.keys().next().value;
+        if (oldest === undefined)
+            break;
+        fileMap.delete(oldest);
+    }
+}
 /** 由 dsh-qqbot 侧写入(中间件); host 侧只读聚合 */
 export function appendLedger(dataDir, line) {
     try {
-        appendLine(ledgerPath(dataDir), JSON.stringify(line));
-        noteLedgerAppend(ledgerPath(dataDir));
+        const file = ledgerPath(dataDir);
+        recordPendingDeliveryOverlay(file, line);
+        appendLine(file, JSON.stringify(line));
+        noteLedgerAppend(file);
     }
     catch { /* 台账失败不影响主链 */ }
 }
@@ -132,7 +233,9 @@ export function appendGroupMember(dataDir, line) {
  */
 export function readGroupMembers(dataDir, gid, limit = 300) {
     try {
-        const raw = readFileSync(groupMembersPath(dataDir), 'utf8');
+        const file = groupMembersPath(dataDir);
+        const pendingForFile = pruneInvalidatedRemovals(file);
+        const raw = readFileSync(file, 'utf8');
         const map = new Map();
         for (const l of raw.split('\n')) {
             const t = l.trim();
@@ -144,16 +247,21 @@ export function readGroupMembers(dataDir, gid, limit = 300) {
                     continue;
                 if (gid && o.gid !== gid)
                     continue;
+                // 尚在待删队列且退群代次仍有效的成员不予返回（失效项已在上方 pruneInvalidatedRemovals 触发 onSettled 并清理）
+                if (pendingForFile?.has(`${o.gid}\u0000${o.mid}`))
+                    continue;
                 const key = `${o.gid}:${o.mid}`;
                 const cur = map.get(key);
                 if (!cur)
-                    map.set(key, { gid: o.gid, mid: o.mid, name: o.name, lastSeen: o.ts, count: 1 });
+                    map.set(key, { gid: o.gid, mid: o.mid, name: o.name, avatar: o.avatar, lastSeen: o.ts, count: 1 });
                 else {
                     cur.count += 1;
-                    if (o.ts > cur.lastSeen) {
+                    if (o.ts >= cur.lastSeen) {
                         cur.lastSeen = o.ts;
                         if (o.name)
                             cur.name = o.name;
+                        if (o.avatar)
+                            cur.avatar = o.avatar;
                     }
                 }
             }
@@ -178,7 +286,18 @@ export function readLedger(dataDir) {
             try {
                 const o = JSON.parse(t);
                 if (o && typeof o.id === 'string' && (o.scope === 'group' || o.scope === 'c2c')) {
-                    lines.push({ ts: typeof o.ts === 'number' ? o.ts : 0, scope: o.scope, id: o.id, name: typeof o.name === 'string' ? o.name : undefined });
+                    lines.push({
+                        ts: typeof o.ts === 'number' ? o.ts : 0,
+                        scope: o.scope,
+                        id: o.id,
+                        name: typeof o.name === 'string' ? o.name : undefined,
+                        ...(typeof o.unionGroupId === 'string' && o.unionGroupId ? { unionGroupId: o.unionGroupId } : {}),
+                        ...(typeof o.leftAt === 'number' ? { leftAt: o.leftAt } : {}),
+                        ...(o.leftCleared === true ? { leftCleared: true } : {}),
+                        ...(typeof o.rejectAt === 'number' ? { rejectAt: o.rejectAt } : {}),
+                        ...(typeof o.rejectReason === 'string' && o.rejectReason ? { rejectReason: o.rejectReason } : {}),
+                        ...(o.rejectCleared === true ? { rejectCleared: true } : {}),
+                    });
                 }
             }
             catch { /* 坏行跳过 */ }
@@ -190,27 +309,125 @@ export function readLedger(dataDir) {
     }
 }
 /**
- * 聚合"最近聊过的对象"(供下拉): 每对象保留最近 ts/最近昵称 + 消息数。
+ * 聚合"最近聊过的对象"(供下拉 + 主动推送前状态查询): 每对象保留最近 ts/最近昵称 + 消息数 + 退群/拒收状态。
  * c2c 优先展示昵称; group 无群名, name=该群最近发言者昵称。
  */
 export function aggregateKnownChats(lines, limit = 60) {
     const map = new Map();
-    for (const l of lines) {
+    const ordered = lines.slice().sort((a, b) => a.ts - b.ts);
+    for (const l of ordered) {
         const key = `${l.scope}:${l.id}`;
-        const cur = map.get(key);
+        const isLifecycleOnly = l.leftAt !== undefined || l.leftCleared === true || l.rejectAt !== undefined || l.rejectCleared === true;
+        let cur = map.get(key);
         if (!cur) {
-            map.set(key, { scope: l.scope, id: l.id, name: l.name, lastSeen: l.ts, count: 1 });
+            cur = { scope: l.scope, id: l.id, name: l.name, lastSeen: l.ts, count: isLifecycleOnly ? 0 : 1 };
+            map.set(key, cur);
         }
         else {
-            cur.count += 1;
-            if (l.ts > cur.lastSeen) {
+            if (!isLifecycleOnly)
+                cur.count += 1;
+            if (l.ts >= cur.lastSeen) {
                 cur.lastSeen = l.ts;
                 if (l.name)
                     cur.name = l.name; // group: 群名不可得, 用最近发言者昵称帮助辨认
             }
         }
+        if (l.unionGroupId)
+            cur.unionGroupId = l.unionGroupId;
+        if (l.leftAt !== undefined) {
+            cur.leftAt = l.leftAt;
+        }
+        else if (l.leftCleared === true || !isLifecycleOnly) {
+            // 重新入群或该群/好友又来了真实消息 ⇒ 自动恢复在群/好友状态
+            delete cur.leftAt;
+        }
+        if (l.rejectAt !== undefined) {
+            cur.rejectAt = l.rejectAt;
+            if (l.rejectReason)
+                cur.rejectReason = l.rejectReason;
+        }
+        else if (l.rejectCleared === true) {
+            delete cur.rejectAt;
+            delete cur.rejectReason;
+        }
     }
-    return [...map.values()].sort((a, b) => b.lastSeen - a.lastSeen).slice(0, limit);
+    const all = [...map.values()].sort((a, b) => b.lastSeen - a.lastSeen);
+    return limit > 0 ? all.slice(0, limit) : all;
+}
+const deliveryStatusCache = new Map();
+/**
+ * 查询某群/私聊的投递状态（是否已退群/删好友、是否关闭主动消息）。
+ * 合并磁盘缓存与内存待写覆盖层：即使 appendLedger 的 WriteStream 尚未刷盘，
+ * 也能立即反映最新的退群/重入/恢复/拒收状态。
+ */
+export function getChatDeliveryStatus(dataDir, scope, id) {
+    const s = String(id ?? '').trim();
+    if (!dataDir || !s)
+        return {};
+    const file = ledgerPath(dataDir);
+    let key = 'missing';
+    try {
+        const st = statSync(file);
+        key = `${st.mtimeMs}:${st.size}`;
+    }
+    catch { /* 尚无台账 */ }
+    const hit = deliveryStatusCache.get(file);
+    let index;
+    if (hit && hit.key === key) {
+        index = hit.index;
+    }
+    else {
+        index = new Map();
+        for (const c of aggregateKnownChats(readLedger(dataDir), 0)) {
+            index.set(`${c.scope}:${c.id}`, {
+                ...(c.leftAt !== undefined ? { leftAt: c.leftAt } : {}),
+                ...(c.rejectAt !== undefined ? { rejectAt: c.rejectAt } : {}),
+                ...(c.rejectReason ? { rejectReason: c.rejectReason } : {}),
+                ...(c.unionGroupId ? { unionGroupId: c.unionGroupId } : {}),
+                lastTs: c.lastSeen,
+            });
+        }
+        deliveryStatusCache.set(file, { key, index });
+    }
+    const targetKey = `${scope}:${s}`;
+    const base = index.get(targetKey);
+    const out = {};
+    if (base) {
+        if (base.leftAt !== undefined)
+            out.leftAt = base.leftAt;
+        if (base.rejectAt !== undefined)
+            out.rejectAt = base.rejectAt;
+        if (base.rejectReason)
+            out.rejectReason = base.rejectReason;
+        if (base.unionGroupId)
+            out.unionGroupId = base.unionGroupId;
+    }
+    const fileOv = pendingDeliveryOverlay.get(file);
+    const ov = fileOv?.get(targetKey);
+    if (ov) {
+        if (base && base.lastTs > ov.ts) {
+            // 磁盘已包含更新的记录 → 回收过期内存覆盖
+            fileOv.delete(targetKey);
+        }
+        else {
+            if (ov.unionGroupId)
+                out.unionGroupId = ov.unionGroupId;
+            if (ov.leftOp?.kind === 'set')
+                out.leftAt = ov.leftOp.at;
+            else if (ov.leftOp?.kind === 'clear')
+                delete out.leftAt;
+            if (ov.rejectOp?.kind === 'set') {
+                out.rejectAt = ov.rejectOp.at;
+                if (ov.rejectOp.reason)
+                    out.rejectReason = ov.rejectOp.reason;
+            }
+            else if (ov.rejectOp?.kind === 'clear') {
+                delete out.rejectAt;
+                delete out.rejectReason;
+            }
+        }
+    }
+    return out;
 }
 /** 台账文件大小(给 host 状态用; 不存在返回 0) */
 export function ledgerSize(dataDir) {
@@ -221,8 +438,160 @@ export function ledgerSize(dataDir) {
         return 0;
     }
 }
+/** 按群成员文件串行化删除操作，防止并发删除与异步追加互相覆盖 */
+const memberRemoveQueue = new Map();
+/** 尚未落盘完成的待删除成员集合（file -> `${gid}\0${mid}` -> 任务），重试耗尽或关流失败时保留并排期续删 */
+const pendingMemberRemovals = new Map();
+const memberRemoveRetryTimers = new Map();
+function pruneInvalidatedRemovals(p) {
+    const bucket = pendingMemberRemovals.get(p);
+    if (!bucket)
+        return undefined;
+    for (const [k, entry] of bucket) {
+        if (entry.isStillValid && !entry.isStillValid()) {
+            bucket.delete(k);
+            try {
+                entry.onSettled?.();
+            }
+            catch { /* ignore */ }
+        }
+    }
+    if (bucket.size === 0) {
+        pendingMemberRemovals.delete(p);
+        return undefined;
+    }
+    return bucket;
+}
+function scheduleDeferredMemberRemoval(p, delayMs = 250) {
+    if (memberRemoveRetryTimers.has(p))
+        return;
+    const timer = setTimeout(() => {
+        memberRemoveRetryTimers.delete(p);
+        void enqueueDrainMemberRemovals(p, Math.min(2000, delayMs * 2));
+    }, delayMs);
+    try {
+        timer.unref?.();
+    }
+    catch { /* ignore */ }
+    memberRemoveRetryTimers.set(p, timer);
+}
+function enqueueDrainMemberRemovals(p, nextDelayMs = 250) {
+    const prev = memberRemoveQueue.get(p) ?? Promise.resolve();
+    const task = prev.catch(() => undefined).then(async () => {
+        for (let attempt = 0; attempt < 4; attempt += 1) {
+            if (!pruneInvalidatedRemovals(p))
+                return;
+            const gen0 = appendGenOf(p);
+            const closed = await closeFileAsync(p);
+            const active = pruneInvalidatedRemovals(p);
+            if (!active)
+                return;
+            if (!closed || appendGenOf(p) !== gen0 || hasActiveStream(p)) {
+                // 关流失败或等待期间有新追加：继续尝试把最新追加一并刷盘后再过滤，绝不覆盖新记录
+                continue;
+            }
+            const deleteKeys = new Set(active.keys());
+            try {
+                const raw = readFileSync(p, 'utf8');
+                const kept = [];
+                let removed = 0;
+                for (const l of raw.split('\n')) {
+                    const t = l.trim();
+                    if (!t)
+                        continue;
+                    try {
+                        const o = JSON.parse(t);
+                        if (o && deleteKeys.has(`${o.gid}\u0000${o.mid}`)) {
+                            removed += 1;
+                            continue;
+                        }
+                    }
+                    catch { /* 坏行保留 */ }
+                    kept.push(l);
+                }
+                if (removed > 0) {
+                    writeTextAtomic(p, kept.length ? kept.join('\n') + '\n' : '');
+                    const hit = memberNameCache.get(p);
+                    if (hit) {
+                        for (const dk of deleteKeys)
+                            hit.index.delete(dk);
+                    }
+                }
+            }
+            catch (err) {
+                // ENOENT 视为文件尚不存在（已无目标记录）；其他 IO 错则保留待删并排期重试
+                if (err?.code !== 'ENOENT') {
+                    scheduleDeferredMemberRemoval(p, nextDelayMs);
+                    return;
+                }
+            }
+            // 仅清理本轮实际处理掉且未在期间被新请求覆盖的待删项
+            const curBucket = pendingMemberRemovals.get(p);
+            if (curBucket) {
+                for (const dk of deleteKeys) {
+                    const doneEntry = active.get(dk);
+                    if (curBucket.get(dk) === doneEntry) {
+                        curBucket.delete(dk);
+                        try {
+                            doneEntry?.onSettled?.();
+                        }
+                        catch { /* ignore */ }
+                    }
+                }
+                if (curBucket.size === 0)
+                    pendingMemberRemovals.delete(p);
+            }
+            return;
+        }
+        // 4 轮即时尝试期间持续有并发追加或关流失败：绝不丢弃待删除任务，安排后续延迟续删
+        if (pruneInvalidatedRemovals(p)) {
+            scheduleDeferredMemberRemoval(p, nextDelayMs);
+        }
+    });
+    memberRemoveQueue.set(p, task);
+    return task.finally(() => {
+        if (memberRemoveQueue.get(p) === task)
+            memberRemoveQueue.delete(p);
+    });
+}
 /**
- * 移除某群某成员的本地记录(成员已退群/禁言无效时调用, 保持本地名单干净)。
+ * 异步安全移除某群某成员的本地记录：
+ * - 先登记到待删表，按文件串行化等待已有写流刷盘后原子过滤替换；
+ * - 传入 `opts.isStillValid` 时在最终删除前复核退群代次，若成员已重新入群则保留其新记录；
+ * - 若因持续并发写入或关流失败未能立即完成，保留待删项并自动排期续删，返回 false（不谎报已删）。
+ * @returns true = 已确认完成清理（或因成员重新入群而无需删除）；false = 尚在待删队列等待续删
+ */
+export async function removeGroupMemberAsync(dataDir, gid, mid, opts) {
+    if (opts?.isStillValid && !opts.isStillValid()) {
+        try {
+            opts.onSettled?.();
+        }
+        catch { /* ignore */ }
+        return true;
+    }
+    const p = groupMembersPath(dataDir);
+    const key = `${gid}\u0000${mid}`;
+    let bucket = pendingMemberRemovals.get(p);
+    if (!bucket) {
+        bucket = new Map();
+        pendingMemberRemovals.set(p, bucket);
+    }
+    const prevEntry = bucket.get(key);
+    if (prevEntry) {
+        try {
+            prevEntry.onSettled?.();
+        }
+        catch { /* ignore */ }
+    }
+    const entry = { gid, mid, isStillValid: opts?.isStillValid, onSettled: opts?.onSettled };
+    bucket.set(key, entry);
+    await enqueueDrainMemberRemovals(p);
+    // 按成员键判断是否仍有待删任务（避免并发覆盖待删对象后误判已完成）
+    const stillPending = pendingMemberRemovals.get(p)?.has(key) === true;
+    return !stillPending;
+}
+/**
+ * 移除某群某成员的本地记录(同步版，保留兼容)。
  * 重写文件剔除该 gid+mid 的所有行; 文件不存在/无匹配则不动。
  */
 export function removeGroupMember(dataDir, gid, mid) {
@@ -319,15 +688,34 @@ export function chatLedgerRecorder(dataDir) {
         try {
             const msg = ctx.message;
             const now = Date.now();
+            const cleanName = cleanInboundText(msg.senderName).trim() || undefined;
+            const unionGroupId = typeof msg.raw?.union_group_openid === 'string' && msg.raw.union_group_openid.trim()
+                ? msg.raw.union_group_openid.trim()
+                : undefined;
+            const avatar = typeof msg.raw?.author?.avatar === 'string' && msg.raw.author.avatar.trim()
+                ? msg.raw.author.avatar.trim()
+                : undefined;
             if (msg.kind === 'group' && msg.groupOpenid) {
-                appendLedger(dataDir, { ts: now, scope: 'group', id: msg.groupOpenid, name: msg.senderName || undefined });
+                appendLedger(dataDir, {
+                    ts: now,
+                    scope: 'group',
+                    id: msg.groupOpenid,
+                    name: cleanName,
+                    ...(unionGroupId ? { unionGroupId } : {}),
+                });
                 // 群成员兜底名单(官方成员列表未开放): 每个发言者都记, 禁言面板按群聚合可"选人"
                 if (msg.senderId) {
-                    appendGroupMember(dataDir, { ts: now, gid: msg.groupOpenid, mid: msg.senderId, name: msg.senderName || undefined });
+                    appendGroupMember(dataDir, {
+                        ts: now,
+                        gid: msg.groupOpenid,
+                        mid: msg.senderId,
+                        name: cleanName,
+                        ...(avatar ? { avatar } : {}),
+                    });
                 }
             }
             else if ((msg.kind === 'c2c' || msg.kind === 'direct') && msg.senderId) {
-                appendLedger(dataDir, { ts: now, scope: 'c2c', id: msg.senderId, name: msg.senderName || undefined });
+                appendLedger(dataDir, { ts: now, scope: 'c2c', id: msg.senderId, name: cleanName });
             }
         }
         catch { /* 记录失败不影响主链 */ }

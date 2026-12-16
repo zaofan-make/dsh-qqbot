@@ -72,6 +72,22 @@ export type ApiResult<T> = {
  * 以致 AI 得自己猜怎么绕。
  */
 export declare function mapErrHuman(code: string | number, gateHuman?: string): string;
+/**
+ * 解析 HTTP `Retry-After` 响应头（支持秒数与 HTTP-date），返回应等待毫秒数；非法/缺失返回 undefined。
+ */
+export declare function parseRetryAfterMs(headerVal: string | null | undefined, nowMs?: number): number | undefined;
+/** 计算第 retryIdx 次（0 起）退避毫秒：Retry-After 优先，否则 1s / 2s / 4s 指数退避 */
+export declare function computeRetryBackoffMs(retryIdx: number, retryAfterMs?: number): number;
+/** 官方 PUT /interactions/{id} 支持的状态码：0=成功 1=操作失败 2=操作频繁 3=重复操作 4=没有权限 5=仅管理员操作 */
+export type InteractionAckCode = 0 | 1 | 2 | 3 | 4 | 5;
+/** 官方 GET /v2/groups/{group_openid}/bot_state 响应结构 */
+export interface BotGroupState {
+    member_openid?: string;
+    joined_at?: string;
+    allow_proactive_msg?: boolean;
+    recv_msg_setting?: 'all' | 'only_mention' | 'mention_and_context' | string;
+    member_role?: 'member' | 'admin' | 'owner' | string;
+}
 export interface GroupAdminOptions {
     appId: string;
     appSecret: string;
@@ -83,6 +99,11 @@ export declare class GroupAdminClient {
     private readonly opts;
     private readonly tokens;
     private readonly gates;
+    /** per-instance 机器人群内状态缓存（成功 5 分钟 / 临时失败 60 秒 / 11253 无权限 30 分钟冷却） */
+    private readonly botStateCache;
+    private readonly botStateInflight;
+    /** 每个群最新的 bot_state 请求代次，防止较早完成的旧请求覆盖较新 force 刷新结果 */
+    private readonly botStateReqGen;
     constructor(opts: GroupAdminOptions);
     private gate;
     private call;
@@ -221,6 +242,28 @@ export declare class GroupAdminClient {
      * @param msgId  发送成功时返回的 message_id
      */
     recallMessage(peerId: string, msgId: string, scope?: 'group' | 'c2c'): Promise<ApiResult<Record<string, unknown>>>;
+    /**
+     * 查询机器人在指定群内的状态（GET /v2/groups/{group_openid}/bot_state，30 QPM）。
+     * 返回 member_role（member/admin/owner）、recv_msg_setting、allow_proactive_msg；
+     * 内置 5 分钟实例级缓存与并发单飞。
+     */
+    getBotState(gid: string, opts?: {
+        force?: boolean;
+    }): Promise<ApiResult<BotGroupState>>;
+    /** 同步读取缓存中的群内机器人状态（出站热路径不阻塞）；未命中或负缓存期返回 undefined */
+    peekBotState(gid: string): BotGroupState | undefined;
+    /**
+     * 私聊「对方正在输入…」状态（POST /v2/users/{user_openid}/messages，msg_type=6 + input_notify）。
+     * input_second 最长 60s；尽力通知型接口，不走 429/5xx 长时间退避重试。
+     */
+    sendC2cInputNotify(userOpenid: string, inputSecond?: number, msgId?: string): Promise<ApiResult<Record<string, unknown>>>;
+    /**
+     * 互动事件响应（PUT /interactions/{interaction_id}），支持透传官方 code=0..5：
+     *   0=成功, 1=操作失败, 2=操作频繁, 3=重复操作, 4=没有权限, 5=仅管理员操作。
+     * 交互确认时效极短（约 3 秒）：禁用重试并设置 2.5s 总预算（覆盖令牌单飞等待、令牌重试与 PUT），
+     * 超时迅速返回 TIMEOUT 以便上层在有效期内启动 SDK 兜底。
+     */
+    ackInteraction(interactionId: string, code?: InteractionAckCode): Promise<ApiResult<Record<string, unknown>>>;
 }
 /** 工厂: 每实例一个 client(配置来自各 bot config.appId/appSecret) */
 export declare function createGroupAdmin(opts: GroupAdminOptions): GroupAdminClient;

@@ -25,6 +25,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import type { QQBotSender } from '../transport/outbound-buffer.js';
 import type { SessionManager } from '../session/index.js';
 import type { SessionRecord } from '../session/types.js';
+import type { InteractionAckCode } from '../api/group-admin.js';
 import type { Logger } from '../types.js';
 
 export type ApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable';
@@ -293,7 +294,11 @@ export class QqApprovalController {
    * 命中审批按钮 → 校验发起者本人 → settle + 回执。
    * @returns true = 已被审批消费(调用方无需其它处理)
    */
-  async handleInteraction(event: unknown, replyTarget: ReplyTarget): Promise<boolean> {
+  async handleInteraction(
+    event: unknown,
+    replyTarget: ReplyTarget,
+    onAckCode?: (code: InteractionAckCode) => void,
+  ): Promise<boolean> {
     const e = event as {
       data?: { type?: number; resolved?: { button_data?: string } };
       group_member_openid?: string;
@@ -305,6 +310,7 @@ export class QqApprovalController {
 
     const pending = this.pending.get(parsed.code);
     if (!pending) {
+      onAckCode?.(3);
       try { await this.sender.sendMarkdown(replyTarget, '该权限申请不存在或已过期。'); } catch { /* ignore */ }
       return true;
     }
@@ -313,10 +319,12 @@ export class QqApprovalController {
     const presserId = String(e.group_member_openid ?? e.user_openid ?? '');
     const allowed = this.allowedDeciders(pending.record);
     if (!presserId || !allowed.has(presserId)) {
+      onAckCode?.(4);
       this.logger.warn?.(`[qq-approval] 按钮被拒(非授权点击者): presser=${tail(presserId)} allowed=[${[...allowed].map((x) => tail(x)).join(', ')}] code=${parsed.code}`);
       try { await this.sender.sendMarkdown(replyTarget, '你无权处理这项权限申请。'); } catch { /* ignore */ }
       return true;
     }
+    onAckCode?.(0);
     this.settleWithReceipt(parsed.code, parsed.act === 'allow' ? 'allowed-once' : 'rejected', pending, replyTarget);
     return true;
   }

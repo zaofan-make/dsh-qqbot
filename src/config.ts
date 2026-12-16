@@ -314,6 +314,12 @@ export interface EditableConfig {
    *   既不被 dsh 设置系统认，也不会 sync 进 live config，永远走默认 false。
    */
   streaming?: boolean;
+  /** 私聊思考/调用工具超 1.5s 时推送「对方正在输入…」(msg_type=6，默认 true) */
+  c2cTypingNotify?: boolean;
+  /** 每日定时任务宽限补发窗口（分钟，默认 30；0=仅准点触发，不跨午夜） */
+  schedulerCatchUpMin?: number;
+  /** 开发者为群主/管理员的群 openid 白名单（填写 '*' 表示全部群）；命中的群放宽同一 msg_id 被动回复上限至 48 条（官方 50 条） */
+  highPassiveQuotaGroups?: string[];
   /** 插件数据根目录(可选; 缺省=cwd): 表情包/.qqbot/.qqbot-extensions 统一挂其下, 与工作区其他文件分离 */
   dataRoot?: string;
   behavior: BehaviorConfig;
@@ -816,6 +822,9 @@ const groupAdminSchema = Schema.object({
 /** Web 设置页可编辑项的 schema(behavior/sticker.gates/injectRules/groupPrompt/schedule) */
 export const EditableConfigSchema: Schema<EditableConfig> = Schema.object({
   streaming: Schema.boolean().default(false).description('私聊流式输出(默认关): 开了之后私聊回复逐字增量推送; 群聊始终不走流式; 装了出站扩展时自动回退静态发完整正文'),
+  c2cTypingNotify: Schema.boolean().default(true).description('私聊显示「对方正在输入…」(msg_type=6, 默认开): 思考或调用工具超过 1.5 秒时推送输入状态'),
+  schedulerCatchUpMin: Schema.number().min(0).max(720).default(30).description('每日定时任务宽限补发窗口(分钟, 默认30; 0=仅准点触发, 不跨午夜)'),
+  highPassiveQuotaGroups: Schema.array(Schema.string()).default([]).description('开发者为群主/管理员的高配额群 group_openid 列表（填 * 表示全部群；命中的群同一 msg_id 被动上限放宽至 48 条）'),
   dataRoot: Schema.string().description('插件数据根目录(可选; 缺省=cwd): 表情包/.qqbot/.qqbot-extensions 统一挂其下, 与工作区其他文件分离'),
   behavior: behaviorSchema,
   groupAdmin: groupAdminSchema,
@@ -928,6 +937,12 @@ export interface ImQQBotConfig {
   c2cShowBotAvatar?: boolean;
   /** 是否启用流式输出（群聊始终不启用） */
   streaming: boolean;
+  /** 私聊思考/调用工具超 1.5s 时推送「对方正在输入…」(msg_type=6，默认 true) */
+  c2cTypingNotify?: boolean;
+  /** 每日定时任务宽限补发窗口（分钟，默认 30；0=仅准点触发，不跨午夜） */
+  schedulerCatchUpMin?: number;
+  /** 开发者为群主/管理员的群 openid 白名单（填写 '*' 表示全部群）；命中的群放宽同一 msg_id 被动回复上限至 48 条（官方 50 条） */
+  highPassiveQuotaGroups?: string[];
   /** 每会话最大闲置时长(ms)，超时自动回收 */
   sessionIdleTimeout: number;
   /**
@@ -1177,6 +1192,9 @@ const ConfigSchemaRaw: Schema<ImQQBotConfig> = Schema.object({
   //   老用户实际上从来没吃到过流式（v2+ 不发 `assistant/chunk`，buffer 永远空）。
   //   默认 false = 升级后行为不变；想要的用户在面板里显式打开。
   streaming: Schema.boolean().default(false).description('是否启用私聊流式输出（默认关；群聊始终不启用）'),
+  c2cTypingNotify: Schema.boolean().default(true).description('私聊显示「对方正在输入…」（msg_type=6，默认开）'),
+  schedulerCatchUpMin: Schema.number().min(0).max(720).default(30).description('每日定时任务宽限补发窗口（分钟，默认 30；0=仅准点触发，不跨午夜）'),
+  highPassiveQuotaGroups: Schema.array(Schema.string()).default([]).description('开发者为群主/管理员的高配额群 group_openid 列表（填 * 表示全部群；命中的群同一 msg_id 被动上限放宽至 48 条）'),
   sessionIdleTimeout: Schema.number().default(30 * 60 * 1000).description('会话闲置超时(ms)'),
   archiveOnNewSession: Schema.boolean().default(true).description('开新档自动归档旧会话(默认开): /new、/bot-new、换模型 fork 出新档时, 把被取代的旧会话写进宿主「已归档」集合, 侧边栏不再堆僵尸档; 旧档仍可被 QQ 消息拉回'),
   sessionIdleTimeoutMin: Schema.number().min(0).max(1440).description('会话空闲多少**分钟**后回收(0=永不回收, 默认30); 面板可改, 优先于 sessionIdleTimeout(毫秒)'),

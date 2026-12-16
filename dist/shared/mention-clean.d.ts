@@ -14,6 +14,7 @@ export interface MentionLike {
     is_you?: boolean;
     is_bot?: boolean;
 }
+export declare function cleanInboundText(text: string | undefined | null): string;
 /**
  * 剥掉**行首连续的 @ 标记**（`<@openid>` / `<@!openid>`），用于斜杠命令识别。
  *

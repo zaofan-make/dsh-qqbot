@@ -1,9 +1,26 @@
+/**
+ * 纯函数：把 known-chats.jsonl 或 group-members.jsonl 的多行按对象键合并压缩为每对象一行，
+ * 保留最新昵称、头像、unionGroupId 以及退群/拒收状态（不因最新一行是事件行而丢昵称，也不因压缩丢失状态）。
+ */
+export declare function compactLedgerLines(raw: string): string;
 import type { MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
 export interface KnownChatLine {
     ts: number;
     scope: 'group' | 'c2c';
     id: string;
     name?: string;
+    /** 跨 AppID 同群标识（2026-11-16 官方新增 union_group_openid） */
+    unionGroupId?: string;
+    /** 退群/删好友时间戳（GROUP_DEL_ROBOT / FRIEND_DEL）；收到新消息或 GROUP_ADD_ROBOT 时清除 */
+    leftAt?: number;
+    /** 显式清除 leftAt（重新入群） */
+    leftCleared?: boolean;
+    /** 主动消息被关闭时间戳（GROUP_MSG_REJECT / C2C_MSG_REJECT） */
+    rejectAt?: number;
+    /** 拒收原因 */
+    rejectReason?: string;
+    /** 显式清除 rejectAt（GROUP_MSG_RECEIVE / C2C_MSG_RECEIVE 重新开启） */
+    rejectCleared?: boolean;
 }
 /** 群成员行(本地兜底名单: 官方成员列表未开放, 用"见过的发言者"近似) */
 export interface KnownGroupMember {
@@ -11,6 +28,8 @@ export interface KnownGroupMember {
     gid: string;
     mid: string;
     name?: string;
+    /** 2026-11-16 官方新增 author.avatar 或 /v2/users/{id}/info 头像 URL */
+    avatar?: string;
 }
 /** 台账文件路径(与图库同 dataDir, host 侧可经 sticker store 推导) */
 export declare function ledgerPath(dataDir: string): string;
@@ -32,26 +51,54 @@ export declare function readGroupMembers(dataDir: string, gid?: string, limit?: 
     gid: string;
     mid: string;
     name?: string;
+    avatar?: string;
     lastSeen: number;
     count: number;
 }>;
 /** host 侧读台账文件(不存在/坏行容错), 返回按 ts 升序的行 */
 export declare function readLedger(dataDir: string): KnownChatLine[];
-/**
- * 聚合"最近聊过的对象"(供下拉): 每对象保留最近 ts/最近昵称 + 消息数。
- * c2c 优先展示昵称; group 无群名, name=该群最近发言者昵称。
- */
-export declare function aggregateKnownChats(lines: KnownChatLine[], limit?: number): Array<{
+export interface AggregatedKnownChat {
     scope: 'group' | 'c2c';
     id: string;
     name?: string;
+    unionGroupId?: string;
+    leftAt?: number;
+    rejectAt?: number;
+    rejectReason?: string;
     lastSeen: number;
     count: number;
-}>;
+}
+/**
+ * 聚合"最近聊过的对象"(供下拉 + 主动推送前状态查询): 每对象保留最近 ts/最近昵称 + 消息数 + 退群/拒收状态。
+ * c2c 优先展示昵称; group 无群名, name=该群最近发言者昵称。
+ */
+export declare function aggregateKnownChats(lines: KnownChatLine[], limit?: number): AggregatedKnownChat[];
+/**
+ * 查询某群/私聊的投递状态（是否已退群/删好友、是否关闭主动消息）。
+ * 合并磁盘缓存与内存待写覆盖层：即使 appendLedger 的 WriteStream 尚未刷盘，
+ * 也能立即反映最新的退群/重入/恢复/拒收状态。
+ */
+export declare function getChatDeliveryStatus(dataDir: string, scope: 'group' | 'c2c', id: string): {
+    leftAt?: number;
+    rejectAt?: number;
+    rejectReason?: string;
+    unionGroupId?: string;
+};
 /** 台账文件大小(给 host 状态用; 不存在返回 0) */
 export declare function ledgerSize(dataDir: string): number;
 /**
- * 移除某群某成员的本地记录(成员已退群/禁言无效时调用, 保持本地名单干净)。
+ * 异步安全移除某群某成员的本地记录：
+ * - 先登记到待删表，按文件串行化等待已有写流刷盘后原子过滤替换；
+ * - 传入 `opts.isStillValid` 时在最终删除前复核退群代次，若成员已重新入群则保留其新记录；
+ * - 若因持续并发写入或关流失败未能立即完成，保留待删项并自动排期续删，返回 false（不谎报已删）。
+ * @returns true = 已确认完成清理（或因成员重新入群而无需删除）；false = 尚在待删队列等待续删
+ */
+export declare function removeGroupMemberAsync(dataDir: string, gid: string, mid: string, opts?: {
+    isStillValid?: () => boolean;
+    onSettled?: () => void;
+}): Promise<boolean>;
+/**
+ * 移除某群某成员的本地记录(同步版，保留兼容)。
  * 重写文件剔除该 gid+mid 的所有行; 文件不存在/无匹配则不动。
  */
 export declare function removeGroupMember(dataDir: string, gid: string, mid: string): void;

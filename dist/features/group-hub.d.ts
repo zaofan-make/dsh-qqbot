@@ -3,7 +3,7 @@ import type { Logger } from '../types.js';
 import type { SessionManager } from '../session/index.js';
 export interface HubNotice {
     /** 事件类型(文案前缀/分类用) */
-    kind: 'join_request' | 'member_add' | 'add_robot';
+    kind: 'join_request' | 'member_add' | 'add_robot' | 'del_robot' | 'member_remove' | 'msg_reject' | 'msg_receive';
     /** 群 openid */
     gid: string;
     /** 群内成员/操作者 openid(有则给) */
@@ -12,6 +12,8 @@ export interface HubNotice {
     name?: string;
     /** 额外说明(申请来源/验证/风险等) */
     extra?: string;
+    /** member_remove 专用：本地名单删除尚未立即落盘、已进入延迟重试队列时为 true */
+    removalPending?: boolean;
 }
 /**
  * 回合安全地把一条"模拟用户消息"append 进目标会话(web 流可见、不唤醒、不坏记录)。
@@ -49,14 +51,55 @@ export declare function handleGroupMemberAddEvent(data: unknown, opts: {
     logger: Logger;
     manager: SessionManager;
 }): Promise<boolean>;
-/** GROUP_ADD_ROBOT: 机器人被拉进新群 → 记群台账(known-chats group 首见)+ hub 通知 */
+/** GROUP_ADD_ROBOT: 机器人被拉进新群 → 记群台账(known-chats group 首见 + 清除旧 leftAt)+ hub 通知 */
 export declare function handleGroupAddRobotEvent(data: unknown, opts: {
     config: ImQQBotConfig;
     logger: Logger;
     manager: SessionManager;
 }): Promise<boolean>;
-/** 与 chat-ledger 同 dataDir(表情包目录)的取法: **dataRootOf(config)** + 表情包
- *  ⚠️ 2026-09-12 补漏: 原来写的是 `config.dataRoot || config.cwd` —— 未配 dataRoot 的实例会落到工作目录,
- *  而且不会走新的默认数据根(`{cwd}/dshqqbot`), 与其它模块分裂成两份台账。 */
+/** GROUP_DEL_ROBOT: 机器人被移出群 → 标记台账 leftAt（后续定时/主动推送自动跳过）+ hub 通知 */
+export declare function handleGroupDelRobotEvent(data: unknown, opts: {
+    config: ImQQBotConfig;
+    logger: Logger;
+    manager: SessionManager;
+}): Promise<boolean>;
+/** GROUP_MEMBER_REMOVE: 群成员退群/被移出 → 清理本地成员台账 + hub 通知 */
+export declare function handleGroupMemberRemoveEvent(data: unknown, opts: {
+    config: ImQQBotConfig;
+    logger: Logger;
+    manager: SessionManager;
+}): Promise<boolean>;
+/** FRIEND_ADD: 用户添加/重新添加机器人为好友 → 清除私聊台账 leftAt，恢复可投递状态 */
+export declare function handleFriendAddEvent(data: unknown, opts: {
+    config: ImQQBotConfig;
+    logger: Logger;
+}): Promise<boolean>;
+/** FRIEND_DEL: 用户删除机器人好友 → 标记私聊台账 leftAt */
+export declare function handleFriendDelEvent(data: unknown, opts: {
+    config: ImQQBotConfig;
+    logger: Logger;
+}): Promise<boolean>;
+/** GROUP_MSG_REJECT / C2C_MSG_REJECT: 群或用户关闭机器人主动消息 → 标记台账 rejectAt */
+export declare function handleMsgRejectEvent(data: unknown, scope: 'group' | 'c2c', opts: {
+    config: ImQQBotConfig;
+    logger: Logger;
+    manager: SessionManager;
+}): Promise<boolean>;
+/** GROUP_MSG_RECEIVE / C2C_MSG_RECEIVE: 群或用户重新开启机器人主动消息 → 清除台账 rejectAt */
+export declare function handleMsgReceiveEvent(data: unknown, scope: 'group' | 'c2c', opts: {
+    config: ImQQBotConfig;
+    logger: Logger;
+    manager: SessionManager;
+}): Promise<boolean>;
+/**
+ * GROUP_BOT_PROACTIVE_MSG_CHANGE（2026-12-11 官方新增事件，intent 1<<25）：
+ * 群主或管理员开启/关闭机器人主动消息开关 → 同步写入 rejectAt / rejectCleared。
+ */
+export declare function handleGroupBotProactiveMsgChangeEvent(data: unknown, opts: {
+    config: ImQQBotConfig;
+    logger: Logger;
+    manager: SessionManager;
+}): Promise<boolean>;
+/** 与 chat-ledger / middleware-setup / scheduler 统一的台账目录（始终走 stickerDirOf(config)，支持自定义 sticker.dataDir） */
 export declare function joinDataDir(config: ImQQBotConfig): string;
 //# sourceMappingURL=group-hub.d.ts.map

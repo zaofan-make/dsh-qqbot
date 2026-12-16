@@ -22,6 +22,7 @@
 import type { ReplyTarget } from '@tencent-connect/qqbot-nodejs';
 import type { QQBotSender } from '../transport/outbound-buffer.js';
 import type { SessionManager } from '../session/index.js';
+import type { InteractionAckCode } from '../api/group-admin.js';
 import type { Logger } from '../types.js';
 export type ApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable';
 /** dsh 宿主 approval/request 事件的请求形状(与本项目实际用到的字段) */
@@ -98,7 +99,7 @@ export declare class QqApprovalController {
      * 命中审批按钮 → 校验发起者本人 → settle + 回执。
      * @returns true = 已被审批消费(调用方无需其它处理)
      */
-    handleInteraction(event: unknown, replyTarget: ReplyTarget): Promise<boolean>;
+    handleInteraction(event: unknown, replyTarget: ReplyTarget, onAckCode?: (code: InteractionAckCode) => void): Promise<boolean>;
     /** settle + 留痕注入 + QQ 回执(按钮与文本两条路共用) */
     private settleWithReceipt;
     /** 结算: 清定时器/中止监听/pending 项并 resolve */

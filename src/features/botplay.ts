@@ -1039,7 +1039,9 @@ export class BotplayController {
           if (hit && hit.name) return hit.name;
         } else {
           const chats = readLedger(dataDir);
-          const hit = chats.filter((c) => c.scope === 'c2c' && c.id === presser).sort((a, b) => b.ts - a.ts)[0];
+          const hit = chats
+            .filter((c) => c.scope === 'c2c' && c.id === presser && Boolean(c.name))
+            .sort((a, b) => b.ts - a.ts)[0];
           if (hit && hit.name) return hit.name;
         }
       }

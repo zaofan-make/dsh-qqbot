@@ -1615,15 +1615,37 @@ export function apply(ctx) {
         scope: o.scope,
         id: o.id,
         name: typeof o.name === 'string' ? o.name : undefined,
-      }));
+        ...(typeof o.unionGroupId === 'string' && o.unionGroupId ? { unionGroupId: o.unionGroupId } : {}),
+        ...(typeof o.leftAt === 'number' ? { leftAt: o.leftAt } : {}),
+        ...(o.leftCleared === true ? { leftCleared: true } : {}),
+        ...(typeof o.rejectAt === 'number' ? { rejectAt: o.rejectAt } : {}),
+        ...(typeof o.rejectReason === 'string' && o.rejectReason ? { rejectReason: o.rejectReason } : {}),
+        ...(o.rejectCleared === true ? { rejectCleared: true } : {}),
+      })).sort((a, b) => a.ts - b.ts);
       const map = new Map();
       for (const l of lines) {
         const key = l.scope + ':' + l.id;
-        const cur = map.get(key);
-        if (!cur) map.set(key, { scope: l.scope, id: l.id, name: l.name, lastSeen: l.ts, count: 1 });
-        else {
-          cur.count += 1;
-          if (l.ts > cur.lastSeen) { cur.lastSeen = l.ts; if (l.name) cur.name = l.name; }
+        const isLifecycleOnly = l.leftAt !== undefined || l.leftCleared === true || l.rejectAt !== undefined || l.rejectCleared === true;
+        let cur = map.get(key);
+        if (!cur) {
+          cur = { scope: l.scope, id: l.id, name: l.name, lastSeen: l.ts, count: isLifecycleOnly ? 0 : 1 };
+          map.set(key, cur);
+        } else {
+          if (!isLifecycleOnly) cur.count += 1;
+          if (l.ts >= cur.lastSeen) { cur.lastSeen = l.ts; if (l.name) cur.name = l.name; }
+        }
+        if (l.unionGroupId) cur.unionGroupId = l.unionGroupId;
+        if (l.leftAt !== undefined) {
+          cur.leftAt = l.leftAt;
+        } else if (l.leftCleared === true || !isLifecycleOnly) {
+          delete cur.leftAt;
+        }
+        if (l.rejectAt !== undefined) {
+          cur.rejectAt = l.rejectAt;
+          if (l.rejectReason) cur.rejectReason = l.rejectReason;
+        } else if (l.rejectCleared === true) {
+          delete cur.rejectAt;
+          delete cur.rejectReason;
         }
       }
       const chats = [...map.values()].sort((a, b) => b.lastSeen - a.lastSeen).slice(0, 80);
@@ -3395,12 +3417,23 @@ export function apply(ctx) {
     return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-${hash.slice(12, 16)}-${hash.slice(16, 20)}-${hash.slice(20, 32)}`;
   }
   function chatLedgerNames(dataDir) {
-    const out = new Map(); // key=scope:id -> {name, ts}
+    const out = new Map(); // key=scope:id -> {name, ts, nameTs}
     // ★ 4.5③：走共享缓存（原实现每次整文件读 + 逐行 parse）
+    // 分别维护最大 ts 与最近非空 name，避免无 name 的生命周期行（退群/拒收/删好友等）覆盖已有昵称
     for (const o of knownChatsLinesOf(dataDir)) {
       const key = o.scope + ':' + o.id;
+      const ts = typeof o.ts === 'number' ? o.ts : 0;
+      const nm = typeof o.name === 'string' && o.name.trim() ? o.name.trim() : '';
       const cur = out.get(key);
-      if (!cur || (o.ts || 0) > cur.ts) out.set(key, { name: o.name || '', ts: o.ts || 0 });
+      if (!cur) {
+        out.set(key, { name: nm, ts, nameTs: nm ? ts : -1 });
+      } else {
+        if (ts > cur.ts) cur.ts = ts;
+        if (nm && ts >= cur.nameTs) {
+          cur.name = nm;
+          cur.nameTs = ts;
+        }
+      }
     }
     return out;
   }

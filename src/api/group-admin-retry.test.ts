@@ -1,0 +1,279 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { GroupAdminClient, parseRetryAfterMs, computeRetryBackoffMs } from './group-admin.js';
+
+function createClient(): GroupAdminClient {
+  return new GroupAdminClient({
+    appId: 'test-app',
+    appSecret: 'test-secret',
+    featureOverrides: { apiCall: true },
+  } as never);
+}
+
+describe('parseRetryAfterMs & computeRetryBackoffMs', () => {
+  it('解析数字秒数并限制上限 30s', () => {
+    expect(parseRetryAfterMs('2')).toBe(2000);
+    expect(parseRetryAfterMs('0')).toBe(0);
+    expect(parseRetryAfterMs('120')).toBe(30_000);
+    expect(parseRetryAfterMs('')).toBeUndefined();
+    expect(parseRetryAfterMs(null)).toBeUndefined();
+  });
+
+  it('解析 HTTP-date 格式的 Retry-After', () => {
+    const now = 1_700_000_000_000;
+    const future = new Date(now + 4000).toUTCString();
+    expect(parseRetryAfterMs(future, now)).toBe(4000);
+  });
+
+  it('Retry-After 优先于指数退避（1s/2s/4s）', () => {
+    expect(computeRetryBackoffMs(0, 3000)).toBe(3000);
+    expect(computeRetryBackoffMs(0, undefined)).toBe(1000);
+    expect(computeRetryBackoffMs(1, undefined)).toBe(2000);
+    expect(computeRetryBackoffMs(2, undefined)).toBe(4000);
+  });
+});
+
+describe('GroupAdminClient 429/5xx 重试与 API v2 新能力', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('GET 遇 429 + Retry-After: 0 后自动重试并成功', async () => {
+    let bizCalls = 0;
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL) => {
+      if (String(url).includes('getAppAccessToken')) {
+        return new Response(JSON.stringify({ access_token: 'tk', expires_in: 7200 }), { status: 200 });
+      }
+      bizCalls += 1;
+      if (bizCalls === 1) {
+        return new Response(JSON.stringify({ code: 429, message: 'rate limited' }), {
+          status: 429,
+          headers: { 'retry-after': '0' },
+        });
+      }
+      return new Response(JSON.stringify({ ok_data: 42 }), { status: 200 });
+    }));
+
+    const client = createClient();
+    const r = await client.apiCall('GET', '/v2/groups/g1/bot_state');
+    expect(r.ok).toBe(true);
+    expect(bizCalls).toBe(2);
+  });
+
+  it('非幂等 POST（无 msg_seq）遇 503 不重试；带 msg_seq 的 POST 允许重试', async () => {
+    let calls = 0;
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL) => {
+      if (String(url).includes('getAppAccessToken')) {
+        return new Response(JSON.stringify({ access_token: 'tk', expires_in: 7200 }), { status: 200 });
+      }
+      calls += 1;
+      return new Response(JSON.stringify({ message: 'unavailable' }), {
+        status: 503,
+        headers: { 'retry-after': '0' },
+      });
+    }));
+
+    const client = createClient();
+    const r1 = await client.apiCall('POST', '/v2/groups/g1/messages', { content: 'hi' });
+    expect(r1.ok).toBe(false);
+    expect(calls).toBe(1);
+
+    calls = 0;
+    const r2 = await client.apiCall('POST', '/v2/groups/g1/messages', { content: 'hi', msg_seq: 1 });
+    expect(r2.ok).toBe(false);
+    expect(calls).toBe(4); // 首次 + 3 次重试
+  });
+
+  it('TokenCache 遇 503 自动重试取 token', async () => {
+    let tkCalls = 0;
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL) => {
+      if (String(url).includes('getAppAccessToken')) {
+        tkCalls += 1;
+        if (tkCalls === 1) {
+          return new Response('busy', { status: 503, headers: { 'retry-after': '0' } });
+        }
+        return new Response(JSON.stringify({ access_token: 'tk2', expires_in: 7200 }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ member_role: 'admin' }), { status: 200 });
+    }));
+
+    const client = createClient();
+    const state = await client.getBotState('G_ADMIN');
+    expect(tkCalls).toBe(2);
+    expect(state.ok).toBe(true);
+    if (state.ok) expect(state.data.member_role).toBe('admin');
+  });
+
+  it('getBotState 缓存 + peekBotState 命中 + force 刷新', async () => {
+    let stateCalls = 0;
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL) => {
+      if (String(url).includes('getAppAccessToken')) {
+        return new Response(JSON.stringify({ access_token: 'tk', expires_in: 7200 }), { status: 200 });
+      }
+      stateCalls += 1;
+      return new Response(
+        JSON.stringify({ member_role: stateCalls === 1 ? 'member' : 'admin', allow_proactive_msg: true }),
+        { status: 200 },
+      );
+    }));
+
+    const client = createClient();
+    expect(client.peekBotState('G1')).toBeUndefined();
+    const s1 = await client.getBotState('G1');
+    expect(s1.ok).toBe(true);
+    if (s1.ok) expect(s1.data.member_role).toBe('member');
+    expect(client.peekBotState('G1')?.member_role).toBe('member');
+    // 命中缓存不再发请求
+    await client.getBotState('G1');
+    expect(stateCalls).toBe(1);
+    // force 刷新
+    const s2 = await client.getBotState('G1', { force: true });
+    expect(s2.ok).toBe(true);
+    if (s2.ok) expect(s2.data.member_role).toBe('admin');
+    expect(stateCalls).toBe(2);
+  });
+
+  it('ackInteraction 自动剥离 INTERACTION_CREATE: 前缀并发送 PUT + code', async () => {
+    let capturedUrl = '';
+    let capturedMethod = '';
+    let capturedBody = '';
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL, init?: RequestInit) => {
+      if (String(url).includes('getAppAccessToken')) {
+        return new Response(JSON.stringify({ access_token: 'tk', expires_in: 7200 }), { status: 200 });
+      }
+      capturedUrl = String(url);
+      capturedMethod = String(init?.method ?? '');
+      capturedBody = String(init?.body ?? '');
+      return new Response('{}', { status: 200 });
+    }));
+
+    const client = createClient();
+    const r = await client.ackInteraction('INTERACTION_CREATE:abc_123', 4);
+    expect(r.ok).toBe(true);
+    expect(capturedMethod).toBe('PUT');
+    expect(capturedUrl).toContain('/interactions/abc_123');
+    expect(capturedUrl).not.toContain('INTERACTION_CREATE');
+    expect(JSON.parse(capturedBody)).toEqual({ code: 4 });
+  });
+
+  it('sendC2cInputNotify 发送 msg_type=6 且限制 input_second 在 1..60', async () => {
+    let capturedUrl = '';
+    let capturedBody: Record<string, unknown> = {};
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL, init?: RequestInit) => {
+      if (String(url).includes('getAppAccessToken')) {
+        return new Response(JSON.stringify({ access_token: 'tk', expires_in: 7200 }), { status: 200 });
+      }
+      capturedUrl = String(url);
+      capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      return new Response('{}', { status: 200 });
+    }));
+
+    const client = createClient();
+    const r = await client.sendC2cInputNotify('USER_1', 99, 'MSG_1');
+    expect(r.ok).toBe(true);
+    expect(capturedUrl).toContain('/v2/users/USER_1/messages');
+    expect(capturedBody).toMatchObject({
+      msg_type: 6,
+      input_notify: { input_type: 1, input_second: 60 },
+      msg_id: 'MSG_1',
+    });
+    expect(typeof capturedBody.msg_seq).toBe('number');
+  });
+
+  it('getBotState 失败（如 11253）进入负缓存冷却，不重复请求；force=true 可显式重试', async () => {
+    let calls = 0;
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL) => {
+      if (String(url).includes('getAppAccessToken')) {
+        return new Response(JSON.stringify({ access_token: 'tk', expires_in: 7200 }), { status: 200 });
+      }
+      calls += 1;
+      if (calls === 1) {
+        return new Response(JSON.stringify({ code: 11253, message: 'no permission' }), { status: 403 });
+      }
+      return new Response(JSON.stringify({ member_role: 'member' }), { status: 200 });
+    }));
+
+    const client = createClient();
+    const r1 = await client.getBotState('G_DENIED');
+    expect(r1.ok).toBe(false);
+    expect(calls).toBe(1);
+    expect(client.peekBotState('G_DENIED')).toBeUndefined();
+
+    // 冷却期内再次调用不发网络请求
+    const r2 = await client.getBotState('G_DENIED');
+    expect(r2.ok).toBe(false);
+    expect(calls).toBe(1);
+
+    // force=true 绕过冷却显式重试
+    const r3 = await client.getBotState('G_DENIED', { force: true });
+    expect(r3.ok).toBe(true);
+    expect(calls).toBe(2);
+  });
+
+  it('ackInteraction 遇 503 不做长时间退避重试（仅请求一次）', async () => {
+    let ackCalls = 0;
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL) => {
+      if (String(url).includes('getAppAccessToken')) {
+        return new Response(JSON.stringify({ access_token: 'tk', expires_in: 7200 }), { status: 200 });
+      }
+      ackCalls += 1;
+      return new Response('unavailable', { status: 503, headers: { 'retry-after': '0' } });
+    }));
+
+    const client = createClient();
+    const r = await client.ackInteraction('INTERACTION_CREATE:ix1', 3);
+    expect(r.ok).toBe(false);
+    expect(ackCalls).toBe(1);
+  });
+
+  it('getBotState 旧请求晚于 force 刷新返回时，不覆盖最新缓存结果', async () => {
+    let resolveOld!: (res: Response) => void;
+    let callNo = 0;
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL) => {
+      if (String(url).includes('getAppAccessToken')) {
+        return new Response(JSON.stringify({ access_token: 'tk', expires_in: 7200 }), { status: 200 });
+      }
+      callNo += 1;
+      if (callNo === 1) {
+        return await new Promise<Response>((r) => { resolveOld = r; });
+      }
+      return new Response(JSON.stringify({ member_role: 'admin' }), { status: 200 });
+    }));
+
+    const client = createClient();
+    const oldReq = client.getBotState('G_RACE');
+    // 等待 oldReq 发出业务 fetch
+    await vi.waitFor(() => expect(callNo).toBe(1));
+    // 并发发起 force 刷新并先成功
+    const freshRes = await client.getBotState('G_RACE', { force: true });
+    expect(freshRes.ok).toBe(true);
+    expect(client.peekBotState('G_RACE')?.member_role).toBe('admin');
+
+    // 旧请求此时才返回 11253 失败 → 不得覆盖最新成功缓存
+    resolveOld(new Response(JSON.stringify({ code: 11253, message: 'old error' }), { status: 403 }));
+    await oldReq;
+    expect(client.peekBotState('G_RACE')?.member_role).toBe('admin');
+  });
+
+  it('ackInteraction 2.5s 总预算覆盖令牌重试等待，超时立即返回 TIMEOUT 供兜底', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal('fetch', vi.fn(async (url: string | URL) => {
+        if (String(url).includes('getAppAccessToken')) {
+          // 令牌接口返回 503 + Retry-After: 5，超过互动确认期限
+          return new Response('busy', { status: 503, headers: { 'retry-after': '5' } });
+        }
+        return new Response('{}', { status: 200 });
+      }));
+
+      const client = createClient();
+      const ackPromise = client.ackInteraction('INTERACTION_CREATE:ix_deadline', 4);
+      await vi.advanceTimersByTimeAsync(2600);
+      const res = await ackPromise;
+      expect(res.ok).toBe(false);
+      if (!res.ok) expect(res.err.code).toBe('TIMEOUT');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

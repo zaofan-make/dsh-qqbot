@@ -39,7 +39,18 @@ import { setChannelBridge } from '../channel-tools.js';
 import { QqApprovalController, setApprovalDispatch, makeApprovalListener, registerApprovalController } from '../features/qq-approval.js';
 import { QqUserQuestionsController, registerQuestionController } from '../features/qq-user-questions.js';
 import { handleGroupJoinRequestEvent } from '../features/group-join-request.js';
-import { handleGroupMemberAddEvent, handleGroupAddRobotEvent } from '../features/group-hub.js';
+import {
+  handleGroupMemberAddEvent,
+  handleGroupAddRobotEvent,
+  handleGroupDelRobotEvent,
+  handleGroupMemberRemoveEvent,
+  handleFriendAddEvent,
+  handleFriendDelEvent,
+  handleMsgRejectEvent,
+  handleMsgReceiveEvent,
+  handleGroupBotProactiveMsgChangeEvent,
+} from '../features/group-hub.js';
+import type { InteractionAckCode } from '../api/group-admin.js';
 import { registerSessionManager, setBotOnline } from '../features/session-registry.js';
 import { BotplayController, registerBotplayController, setBotplayTriggerImpl, setBotplayCatalogImpl } from '../features/botplay.js';
 import { createCardCallbackController } from '../features/card-callback.js';
@@ -948,6 +959,57 @@ export async function bootstrapGateway(
       void handleGroupAddRobotEvent(rawCtx.data, { config, logger, manager }).catch((err: unknown) => {
         logger.error(`[group-hub] add_robot 处理异常: ${err instanceof Error ? err.message : String(err)}`);
       });
+      return;
+    }
+    if (et === 'GROUP_DEL_ROBOT') {
+      logger.info(`[group-hub] rawEvent GROUP_DEL_ROBOT 到达`);
+      void handleGroupDelRobotEvent(rawCtx.data, { config, logger, manager }).catch((err: unknown) => {
+        logger.error(`[group-hub] del_robot 处理异常: ${err instanceof Error ? err.message : String(err)}`);
+      });
+      return;
+    }
+    if (et === 'GROUP_MEMBER_REMOVE') {
+      logger.info(`[group-hub] rawEvent GROUP_MEMBER_REMOVE 到达`);
+      void handleGroupMemberRemoveEvent(rawCtx.data, { config, logger, manager }).catch((err: unknown) => {
+        logger.error(`[group-hub] member_remove 处理异常: ${err instanceof Error ? err.message : String(err)}`);
+      });
+      return;
+    }
+    if (et === 'FRIEND_ADD') {
+      logger.info(`[group-hub] rawEvent FRIEND_ADD 到达`);
+      void handleFriendAddEvent(rawCtx.data, { config, logger }).catch((err: unknown) => {
+        logger.error(`[group-hub] friend_add 处理异常: ${err instanceof Error ? err.message : String(err)}`);
+      });
+      return;
+    }
+    if (et === 'FRIEND_DEL') {
+      logger.info(`[group-hub] rawEvent FRIEND_DEL 到达`);
+      void handleFriendDelEvent(rawCtx.data, { config, logger }).catch((err: unknown) => {
+        logger.error(`[group-hub] friend_del 处理异常: ${err instanceof Error ? err.message : String(err)}`);
+      });
+      return;
+    }
+    if (et === 'GROUP_BOT_PROACTIVE_MSG_CHANGE') {
+      logger.info(`[group-hub] rawEvent GROUP_BOT_PROACTIVE_MSG_CHANGE 到达`);
+      void handleGroupBotProactiveMsgChangeEvent(rawCtx.data, { config, logger, manager }).catch((err: unknown) => {
+        logger.error(`[group-hub] group_bot_proactive_msg_change 处理异常: ${err instanceof Error ? err.message : String(err)}`);
+      });
+      return;
+    }
+    if (et === 'GROUP_MSG_REJECT' || et === 'C2C_MSG_REJECT') {
+      const scope = et === 'GROUP_MSG_REJECT' ? 'group' : 'c2c';
+      logger.info(`[group-hub] rawEvent ${et} 到达`);
+      void handleMsgRejectEvent(rawCtx.data, scope, { config, logger, manager }).catch((err: unknown) => {
+        logger.error(`[group-hub] ${et} 处理异常: ${err instanceof Error ? err.message : String(err)}`);
+      });
+      return;
+    }
+    if (et === 'GROUP_MSG_RECEIVE' || et === 'C2C_MSG_RECEIVE') {
+      const scope = et === 'GROUP_MSG_RECEIVE' ? 'group' : 'c2c';
+      logger.info(`[group-hub] rawEvent ${et} 到达`);
+      void handleMsgReceiveEvent(rawCtx.data, scope, { config, logger, manager }).catch((err: unknown) => {
+        logger.error(`[group-hub] ${et} 处理异常: ${err instanceof Error ? err.message : String(err)}`);
+      });
     }
   });
 
@@ -1289,6 +1351,8 @@ export async function bootstrapGateway(
       if (ev?.data?.type !== 11) return; // 只处理消息按钮回调
       const target = replyTargetOfInteraction(ev, ctx, manager);
       let consumed = false;
+      let ackCode: InteractionAckCode = 0;
+      const setAckCode = (c: InteractionAckCode) => { ackCode = c; };
       try {
         if (presetSwitcher) {
           const scope = target.scope === 'group' ? 'group' : 'c2c';
@@ -1298,8 +1362,8 @@ export async function bootstrapGateway(
           const scope = target.scope === 'group' ? 'group' : 'c2c';
           consumed = await modelSwitcher.handleInteraction(ev, target, scope, target.targetId);
         }
-        if (!consumed && approvalController) consumed = await approvalController.handleInteraction(ev, target);
-        if (!consumed && questionController) consumed = await questionController.handleInteraction(ev, target);
+        if (!consumed && approvalController) consumed = await approvalController.handleInteraction(ev, target, setAckCode);
+        if (!consumed && questionController) consumed = await questionController.handleInteraction(ev, target, setAckCode);
         if (!consumed && botplayController) consumed = await botplayController.handleInteraction(ev, target);
         // 扩展工具按钮(2026-10-08): data=ext:<工具名>:<卡id>:<按钮id> → 派发给该工具的 onInteraction
         if (!consumed && extToolInteractionController) consumed = await extToolInteractionController.handleInteraction(ev, target);
@@ -1309,9 +1373,18 @@ export async function bootstrapGateway(
       } catch (err) {
         logger.warn(`[qq-interaction] 处理异常: ${err instanceof Error ? err.message : String(err)}`);
       }
-      // 回应 loading(无论是否消费都要 ack; 防客户端一直转圈)
+      // 回应 loading(无论是否消费都要 ack; 非 0 状态码走 API v2 PUT /interactions/{id} 弹精准 toast，
+      // 不受 groupAdmin.enabled 门控，优先复用 groupAdmin 否则回退 mediaApi)
       try {
-        await (bot as unknown as { acknowledgeInteraction(id: string): Promise<void> }).acknowledgeInteraction(ev.id ?? '');
+        const ackApi = manager.groupAdmin ?? manager.mediaApi;
+        if (ackCode !== 0 && ackApi && ev.id) {
+          const ackRes = await ackApi.ackInteraction(ev.id, ackCode);
+          if (!ackRes.ok) {
+            await (bot as unknown as { acknowledgeInteraction(id: string): Promise<void> }).acknowledgeInteraction(ev.id);
+          }
+        } else {
+          await (bot as unknown as { acknowledgeInteraction(id: string): Promise<void> }).acknowledgeInteraction(ev.id ?? '');
+        }
       } catch { /* ack 失败不致命 */ }
     }) as never);
     logger.info('[im-qqbot] interaction(按钮回调)分发就绪');

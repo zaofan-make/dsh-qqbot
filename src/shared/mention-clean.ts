@@ -17,6 +17,18 @@ export interface MentionLike {
 }
 
 /**
+ * 清除 QQ 昵称/入站正文中的 Unicode 双向控制字符与常见不可见零宽字符
+ * （U+00AD / U+061C / U+200B–U+200C / U+200E–U+200F / U+202A–U+202E / U+2060 / U+2066–U+206F / U+FEFF）。
+ * 保留 U+200D（ZWJ），避免破坏复合 emoji（如 👨‍👩‍👧‍👦）。
+ * 思路参考社区维护版 Bemly/dsh-plug（清洁室 TS 实现）。
+ */
+const BIDI_AND_ZWSP_RE = /[\u00ad\u061c\u200b\u200c\u200e\u200f\u202a-\u202e\u2060\u2066-\u206f\ufeff]/g;
+
+export function cleanInboundText(text: string | undefined | null): string {
+  return String(text ?? '').replace(BIDI_AND_ZWSP_RE, '');
+}
+
+/**
  * 剥掉**行首连续的 @ 标记**（`<@openid>` / `<@!openid>`），用于斜杠命令识别。
  *
  * ★ 2026-10-31（issue #36 + 群友实测截图）：
@@ -30,12 +42,12 @@ export interface MentionLike {
  *   - 参数内：命令参数解析时单独 strip（见 stripMentions）
  */
 export function stripLeadingMentions(text: string | undefined | null): string {
-  return String(text ?? '').replace(/^(?:\s*<@!?[^>]+>\s*)+/, '').trim();
+  return cleanInboundText(text).replace(/^(?:\s*<@!?[^>]+>\s*)+/, '').trim();
 }
 
 /** 剥掉**任意位置**的 @ 标记（用于命令参数，如人格 id 后面跟的 @） */
 export function stripMentions(text: string | undefined | null): string {
-  return String(text ?? '').replace(/<@!?[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  return cleanInboundText(text).replace(/<@!?[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
 export function replaceBotMention(
@@ -43,7 +55,7 @@ export function replaceBotMention(
   mentions?: MentionLike[] | null,
   wasMentioned?: boolean,
 ): string {
-  const text = String(content ?? '');
+  const text = cleanInboundText(content);
   if (!text) return text;
 
   // ① mentions 精确匹配(is_you → bot 自身 openid)

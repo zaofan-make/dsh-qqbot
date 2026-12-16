@@ -71,10 +71,15 @@ export function buildViolationNotice() {
 }
 /** 不展示给用户的轮次错误码（底层传输/网络错误，对用户无意义，且常被重试兜住） */
 const SILENT_TURN_ERROR_CODES = new Set(['STREAM_CLOSED']);
-/** 适配主动: 同一入站消息(msg_id)最多被动回复条数(QQ 回复同一消息上限 ~4-5 条), 超出自动转主动 */
-const ADAPTIVE_MAX_PASSIVE = 5;
-/** 适配主动: 「最近收到消息」判据(距上次入站活动 N ms 内才算; 过期旧 msg_id 不再被动引用, 防引用失效丢消息) */
-const ADAPTIVE_RECENT_MS = 5 * 60_000;
+/** 适配主动: 同一入站消息(msg_id)最多被动回复条数（QQ 官方 API v2：普通群 5 条，私聊 4 条，群管理员/群主 50 条） */
+export const ADAPTIVE_MAX_PASSIVE = 5;
+export const ADAPTIVE_MAX_PASSIVE_C2C = 4;
+export const ADAPTIVE_MAX_PASSIVE_ADMIN = 48;
+/** 适配主动: 「最近收到消息」判据（QQ 官方被动回复窗口已放宽至 60 分钟；留 2 分钟安全余量取 58 分钟） */
+export const ADAPTIVE_RECENT_MS = 58 * 60_000;
+/** 私聊「对方正在输入…」(msg_type=6) 延迟触发与节流间隔 */
+const C2C_TYPING_DELAY_MS = 1500;
+const C2C_TYPING_THROTTLE_MS = 25_000;
 /**
  * ★ 2026-11-24（社区补丁 Bemly/dsh-plug 指出，已吸收）：出站扩展的 caps 原来只有 `{ source, ...outboundExtCaps(_record, this.manager as never) }`，
  *   `ctx.appendWake` 从来没实现 —— 扩展 `annihilate()` 掉正文后**没有任何办法告知模型**，
@@ -181,6 +186,8 @@ class OutboundRouter {
                 const rec = this.manager.findBySessionId(agentId);
                 if (rec?.scope && rec?.peerId) {
                     reasonTarget = { scope: String(rec.scope), peerId: String(rec.peerId) };
+                    if (rec.replyTarget.scope === 'c2c')
+                        this.scheduleC2cTyping(rec);
                 }
             }
             catch { /* 查不到就不带 target：由扩展自己决定要不要发 */ }
@@ -221,6 +228,8 @@ class OutboundRouter {
                 if (this.buffers.get(agentId) === old)
                     this.buffers.delete(agentId);
             }
+            if (ownerRecord.replyTarget.scope === 'c2c')
+                this.scheduleC2cTyping(ownerRecord);
             return;
         }
         const cur = this.streamAttempt.get(agentId);
@@ -230,6 +239,7 @@ class OutboundRouter {
         //   导致 endReasoningTurn 误报"本回合有正文"。
         if (!delta.text)
             return;
+        this.clearC2cTypingTimer(ownerRecord.sessionKey);
         this.streamSawText.add(agentId);
         // ★★ 4.1 核心：v2+ 宿主只发 `agent/assistant-stream`（不再有 `assistant/chunk`），
         //   而 buffer 原来只在 `onChunk()`（旧事件）里建 ⇒ 流式永远建不起来。
@@ -316,11 +326,116 @@ class OutboundRouter {
         // present 声明的交付物投递器（2026-10-27）：宿主在 turn/end 前发 deliverables/presented
         this.deliverables = new DeliverablesDeliverer(bot, config, logger, (r) => this.resolveTarget(r));
     }
+    /** 私聊输入状态(msg_type=6)定时器与节流记录 */
+    c2cTyping = new Map();
+    /** 判断当前会话此刻是否允许发送私聊 typing 通知（排期前与定时器触发前共用） */
+    canSendC2cTyping(record) {
+        if (this.config.c2cTypingNotify === false)
+            return false;
+        const mode = this.config.outboundMode || 'adaptive';
+        if (mode === 'silent' || mode === 'nothink')
+            return false;
+        if (this.gateSilenced.has(record.sessionKey))
+            return false;
+        const rt = record.replyTarget;
+        if (rt.scope !== 'c2c' || !rt.targetId)
+            return false;
+        // 仅在近 58 分钟内有真实入站时才发 typing（防止定时/后台唤醒携带过期 msgId 撞平台错误）
+        if (Date.now() - (record.lastInboundAt || 0) > ADAPTIVE_RECENT_MS)
+            return false;
+        if (this.config.webTurnSilent === true) {
+            const qqActive = record.turnOrigin === 'qq'
+                || record.interjectLifted === true
+                || (typeof record.turnStartAt === 'number' && (record.lastInboundAt ?? 0) > record.turnStartAt);
+            if (!qqActive)
+                return false;
+        }
+        return true;
+    }
+    /** 安排一次私聊「对方正在输入…」提示（1.5s 延迟防短回复浪费，25s 跨回合节流防高频） */
+    scheduleC2cTyping(record) {
+        if (!this.canSendC2cTyping(record))
+            return;
+        // 优先复用 groupAdmin，未启用群管理时回退 mediaApi（通用消息 API 不受 groupAdmin.enabled 门控）
+        const api = this.manager.groupAdmin ?? this.manager.mediaApi;
+        if (!api || typeof api.sendC2cInputNotify !== 'function')
+            return;
+        const key = record.sessionKey;
+        const st = this.c2cTyping.get(key) ?? { lastSentAt: 0 };
+        if (st.timer !== undefined)
+            return;
+        if (Date.now() - st.lastSentAt < C2C_TYPING_THROTTLE_MS)
+            return;
+        const targetId = record.replyTarget.targetId;
+        const msgId = record.replyTarget.msgId;
+        const scheduledSessionId = record.sessionId;
+        const timer = setTimeout(() => {
+            const cur = this.c2cTyping.get(key);
+            if (!cur || cur.timer !== timer)
+                return;
+            cur.timer = undefined;
+            // 校验排期时的 sessionId 仍映射到当前同一 record（防 1.5s 内 /new 或 fork 换代后发旧通知并污染节流时间戳）
+            if (record.sessionId !== scheduledSessionId || this.manager.findBySessionId(scheduledSessionId) !== record)
+                return;
+            // 触发前重新核验热更配置与会话状态（防止 1.5s 延迟期间关闭开关或切为 silent）
+            if (!this.canSendC2cTyping(record))
+                return;
+            const liveApi = this.manager.groupAdmin ?? this.manager.mediaApi;
+            if (!liveApi || typeof liveApi.sendC2cInputNotify !== 'function')
+                return;
+            cur.lastSentAt = Date.now();
+            void liveApi.sendC2cInputNotify(targetId, 30, msgId).catch(() => undefined);
+        }, C2C_TYPING_DELAY_MS);
+        try {
+            timer.unref?.();
+        }
+        catch { /* 非 Node 定时器忽略 */ }
+        st.timer = timer;
+        this.c2cTyping.set(key, st);
+    }
+    /** 仅取消尚未发出的私聊 typing 定时器（正文已开始输出时调用） */
+    clearC2cTypingTimer(sessionKey) {
+        const st = this.c2cTyping.get(sessionKey);
+        if (!st)
+            return;
+        if (st.timer !== undefined) {
+            clearTimeout(st.timer);
+            st.timer = undefined;
+        }
+    }
+    /** 回合结束：取消待发定时器，保留尚在 25 秒节流期内的时间戳（过期条目直接删除） */
+    resetC2cTyping(sessionKey) {
+        this.clearC2cTypingTimer(sessionKey);
+        const st = this.c2cTyping.get(sessionKey);
+        if (st && Date.now() - st.lastSentAt >= C2C_TYPING_THROTTLE_MS) {
+            this.c2cTyping.delete(sessionKey);
+        }
+    }
+    /**
+     * 计算当前会话同一 msg_id 的被动回复上限：
+     * - 私聊（c2c）：4 条（官方上限）
+     * - 群聊：默认 5 条；仅当该群在显式配置的 highPassiveQuotaGroups（或 '*'）中时放宽至 48 条
+     *   （官方 50 条资格取决于「机器人开发者是否为该群群主/管理员」，不能用机器人自身的 bot_state.member_role 代替）。
+     */
+    maxPassiveFor(record) {
+        const rt = record.replyTarget;
+        if (rt.scope === 'c2c')
+            return ADAPTIVE_MAX_PASSIVE_C2C;
+        if (rt.scope === 'group' && rt.targetId) {
+            const list = this.config.highPassiveQuotaGroups;
+            if (Array.isArray(list) && list.length > 0) {
+                if (list.includes('*') || list.includes(rt.targetId)) {
+                    return ADAPTIVE_MAX_PASSIVE_ADMIN;
+                }
+            }
+        }
+        return ADAPTIVE_MAX_PASSIVE;
+    }
     /** 出站目标(每次实际发送前逐条调用, [RECALL] 除外):
-     *  passive → 一律带 msg_id 回复(其余行为不变; 唯一例外: 回合主回复正文块>5 时
-     *   第 6 块起转主动, 见 chunkTargetFn——2026-09-10 主人定);
-     *  adaptive(默认)/active → 智能: 最近 5 分钟内收到过消息
-     *  (lastActivity 新鲜)且同一条入站消息(msg_id)回复未超过 ADAPTIVE_MAX_PASSIVE 条 → 带 msg_id
+     *  passive → 一律带 msg_id 回复(其余行为不变; 唯一例外: 回合主回复正文块超被动上限时
+     *   最后一块转主动, 见 chunkTargetFn——2026-09-10 主人定);
+     *  adaptive(默认)/active → 智能: 最近 58 分钟内收到过消息(官方 60 分钟窗口)
+     *  且同一条入站消息(msg_id)回复未超过上限(私聊 4 / 普通群 5 / 管理员群 48) → 带 msg_id
      *  被动回复(有引用感); 超出/无近期入站(定时推送等) → 自动去 msg_id 转主动(防 QQ 吞/引用失效)。
      *  新入站消息(msg_id 变化)自动重置被动配额。 */
     resolveTarget(record) {
@@ -330,7 +445,7 @@ class OutboundRouter {
             return rt;
         if (!rt.msgId)
             return { scope: rt.scope, targetId: rt.targetId };
-        // 仅真实入站(QQ 收到消息)后 5 分钟内算「最近收到消息」; 定时注入不刷新 lastInboundAt → 直接主动
+        // 仅真实入站(QQ 收到消息)后 58 分钟内算「最近收到消息」; 定时注入不刷新 lastInboundAt → 直接主动
         const recent = Date.now() - (record.lastInboundAt || 0) <= ADAPTIVE_RECENT_MS;
         if (!recent)
             return { scope: rt.scope, targetId: rt.targetId };
@@ -338,7 +453,7 @@ class OutboundRouter {
         let st = this.adaptiveState.get(key);
         if (!st || st.msgId !== rt.msgId) {
             // ★ 4.1（第三版修正）：**被上限淘汰过、且当时仍有有效配额** → 保守直接转主动，
-            //   绝不重置配额（否则"第五次后转主动"规则失效，还会先失败一次）。
+            //   绝不重置配额（否则超上限转主动规则失效，还会先失败一次）。
             if ((record.lastInboundAt || 0) <= this.adaptiveEvictCutoffAt) {
                 return { scope: rt.scope, targetId: rt.targetId };
             }
@@ -346,11 +461,12 @@ class OutboundRouter {
             st = { msgId: rt.msgId, passiveCount: 0, at: Date.now() };
             this.adaptiveState.set(key, st);
         }
-        if (st.passiveCount < ADAPTIVE_MAX_PASSIVE) {
+        const maxPassive = this.maxPassiveFor(record);
+        if (st.passiveCount < maxPassive) {
             st.passiveCount += 1;
             return rt;
         }
-        // 已连续被动 5 条 → 本条起转主动(去掉 msg_id, 不再被 QQ 回复上限吞)
+        // 已用完被动回复上限 → 本条起转主动(去掉 msg_id, 不再被 QQ 回复上限吞)
         return { scope: rt.scope, targetId: rt.targetId };
     }
     /** 主动目标(去 msg_id 独立发送): 回合主回复正文块>5 时的收尾块用 */
@@ -376,7 +492,8 @@ class OutboundRouter {
     chunkTargetFn(record) {
         if ((this.config.outboundMode || 'adaptive') !== 'passive')
             return undefined;
-        return (i, total) => (total > 5 && i === total - 1) ? this.activeTarget(record) : this.resolveTarget(record);
+        const maxPassive = this.maxPassiveFor(record);
+        return (i, total) => (total > maxPassive && i === total - 1) ? this.activeTarget(record) : this.resolveTarget(record);
     }
     /** 记账(**生成侧**, 2026-09-10 修正): 每产生一块正文就登记, **与发送成败解耦**。
      *  ⚠️ 原实现挂在「发送成功之后」(sendRichOutbound 的 onBlockSent), 一旦 QQ 吞消息
@@ -567,9 +684,10 @@ class OutboundRouter {
         })();
         if ((this.config.outboundMode || 'adaptive') !== 'passive')
             return;
-        if (st.count <= 5 || !st.last.trim())
+        const maxPassive = this.maxPassiveFor(record);
+        if (st.count <= maxPassive || !st.last.trim())
             return;
-        void this.bot.sendMarkdown(this.activeTarget(record), st.last).then(() => this.logger.info(`im-qqbot: [passive 收尾] 回合正文 ${st.count} 块 > 5, 已把最后一块单独补发(主动)`), (err) => this.logger.warn(`im-qqbot: [passive 收尾] 最后一块补发失败: ${err instanceof Error ? err.message : String(err)}`));
+        void this.bot.sendMarkdown(this.activeTarget(record), st.last).then(() => this.logger.info(`im-qqbot: [passive 收尾] 回合正文 ${st.count} 块 > ${maxPassive}, 已把最后一块单独补发(主动)`), (err) => this.logger.warn(`im-qqbot: [passive 收尾] 最后一块补发失败: ${err instanceof Error ? err.message : String(err)}`));
     }
     /** 事件分发入口 */
     route(session, raw) {
@@ -698,6 +816,7 @@ class OutboundRouter {
         // 完全不思考(nothink)= QQ 入站根本不唤醒 LLM(见 inbound), 这里防御性兜底同样吞。
         const mode = this.config.outboundMode || 'adaptive';
         if (mode === 'silent' || mode === 'nothink') {
+            this.resetC2cTyping(record.sessionKey);
             // 丢弃累积的文本缓冲(不留残渣), 后续事件全部静默
             const silentBuf = this.buffers.get(session.header.id);
             if (silentBuf !== undefined) {
@@ -754,6 +873,7 @@ class OutboundRouter {
     }
     /** 流式文本增量：累积到会话 buffer */
     onChunk(sessionId, record, event) {
+        this.clearC2cTypingTimer(record.sessionKey);
         let buffer = this.buffers.get(sessionId);
         if (buffer === undefined)
             buffer = this.createBuffer(sessionId, record);
@@ -833,6 +953,7 @@ class OutboundRouter {
     onMessage(sessionId, record, event) {
         const buffer = this.buffers.get(sessionId);
         if (buffer !== undefined && buffer.text.trim()) {
+            this.clearC2cTypingTimer(record.sessionKey);
             // 记账放**生成侧**(不看发送成败): 这块正文已经产生了, 就该入账
             this.noteGenerated(record.sessionKey, record.replyTarget.msgId ?? '', buffer.text);
             void this.trackSend(record, buffer.flush());
@@ -856,6 +977,7 @@ class OutboundRouter {
         const fullText = textParts.join('\n');
         if (!fullText.trim())
             return;
+        this.clearC2cTypingTimer(record.sessionKey);
         this.noteGenerated(record.sessionKey, record.replyTarget.msgId ?? '', fullText);
         void this.trackSend(record, this.send(record, fullText, 'sendMarkdown', 'assistant/message'));
         this.buffers.delete(sessionId);
@@ -905,6 +1027,8 @@ class OutboundRouter {
             sessionKey: record.sessionKey,
             at: Date.now(),
         });
+        if (record.replyTarget.scope === 'c2c')
+            this.scheduleC2cTyping(record);
         // 2026-09-14: 工具参数里的中文也算"内心活动"（主人口径），攒着等 assistant/message 一起判
         try {
             const inner = extractInnerText(event.arguments);
@@ -994,7 +1118,7 @@ class OutboundRouter {
         // ② adaptiveState：**先删"早已过了主动判定窗口"的**，再按上限淘汰（并记水位）
         try {
             const now = Date.now();
-            // 5 分钟 = `ADAPTIVE_RECENT_MS`（过了这个窗口的配额本来就不再生效，删掉零风险）
+            // 58 分钟 = `ADAPTIVE_RECENT_MS`（过了这个窗口的配额本来就不再生效，删掉零风险）
             for (const [k, st] of this.adaptiveState) {
                 if (now - st.at > ADAPTIVE_RECENT_MS)
                     this.adaptiveState.delete(k);
@@ -1008,6 +1132,21 @@ class OutboundRouter {
                 if (evicted)
                     this.adaptiveEvictCutoffAt = Math.max(this.adaptiveEvictCutoffAt, evicted.at);
                 this.adaptiveState.delete(first);
+            }
+            // ③ c2cTyping：回收已过 25s 节流窗口且无待发定时器的条目，防长跑无界增长
+            for (const [k, st] of this.c2cTyping) {
+                if (st.timer === undefined && now - st.lastSentAt >= C2C_TYPING_THROTTLE_MS) {
+                    this.c2cTyping.delete(k);
+                }
+            }
+            while (this.c2cTyping.size > 500) {
+                const first = this.c2cTyping.keys().next().value;
+                if (first === undefined)
+                    break;
+                const evicted = this.c2cTyping.get(first);
+                if (evicted?.timer !== undefined)
+                    clearTimeout(evicted.timer);
+                this.c2cTyping.delete(first);
             }
         }
         catch { /* ignore */ }
@@ -1079,6 +1218,7 @@ class OutboundRouter {
         }
         this.gateSilenced.delete(_record.sessionKey);
         this.deliveredFiles.delete(_record.sessionKey);
+        this.resetC2cTyping(_record.sessionKey);
         // ★ 2026-11-05：回合结束 → 清掉"来源/因插话解除静默"两个标记，
         //   下一回合重新判定（web 回合继续静默，QQ 入站回合由 handleInbound 重新置 'qq'）。
         _record.turnOrigin = undefined;

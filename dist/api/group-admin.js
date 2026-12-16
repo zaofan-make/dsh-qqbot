@@ -76,9 +76,9 @@ export function mapErrHuman(code, gateHuman) {
         '403': '机器人缺少群管理员身份或未授权',
         '401': '访问凭证无效, 请刷新后重试',
         '11001': '接口或参数不正确(实测: 调用的 API 路径/字段写错时会返回它) —— 检查 URL 与参数, 不是网络问题',
-        // ── 消息发送类(2026-09-12 补: 每条都给"怎么办") ──
-        '304103': '被动回复的 msg_id 已过期(窗口 5 分钟): 去掉 msg_id 改**主动消息**, 或等群里有人先说一句',
-        '40034005': '回复的 msg_id 已过期(被动回复 5 分钟内有效): 改**主动消息**发送, 或让群里先有人说话',
+        // ── 消息发送类(2026-09-12 补; 2026-12-16 对齐官方 60 分钟被动窗) ──
+        '304103': '被动回复的 msg_id 已过期(官方窗口 60 分钟): 去掉 msg_id 改**主动消息**, 或等群里有人先说一句',
+        '40034005': '回复的 msg_id 已过期(被动回复 60 分钟内有效): 改**主动消息**发送, 或让群里先有人说话',
         '304036': '机器人没有 Markdown 模板权限: 改用 `type=text` 纯文本(或去 QQ 开放平台申请 Markdown 模板)',
         '40034008': 'markdown 参数里有空值: 每个模板参数都要有值',
         '40034009': 'markdown 参数里有换行符: 去掉参数中的换行',
@@ -99,71 +99,146 @@ export function mapErrHuman(code, gateHuman) {
     // 有些错误不是数字码而是官方 message 文本(如"被动回复时间或次数超过限制") → 关键词兜底, 同样给下一步
     if (!/^\d+$/u.test(c)) {
         if (/被动|回复.*(超|限)/u.test(c)) {
-            return `被动回复超限(同一条 msg_id 最多回 ~5 条 / 5 分钟窗口): 去掉 msg_id 改主动消息, 或隔 5 秒重试 · 原文: ${c}`;
+            return `被动回复超限(普通群 5 条 / 私聊 4 条 / 管理员群 50 条, 60 分钟窗口): 去掉 msg_id 改主动消息, 或隔 5 秒重试 · 原文: ${c}`;
         }
         if (/频|限流|太快|too\s*many/iu.test(c))
             return `触发频控, 等 5～10 秒再试 · 原文: ${c}`;
         if (/过期|expire/iu.test(c))
-            return `引用的消息已过期(被动回复 5 分钟窗口): 改用主动消息 · 原文: ${c}`;
+            return `引用的消息已过期(被动回复 60 分钟窗口): 改用主动消息 · 原文: ${c}`;
         if (/markdown|模板/iu.test(c))
             return `Markdown 模板问题: 改用 type=text 纯文本最稳 · 原文: ${c}`;
     }
     return `调用失败(错误码 ${c}), 请稍后重试`;
 }
-/** per-appId token 缓存(带过期提前刷新与并发单飞) */
+/** 可重试的瞬时 HTTP 状态码（429 限流 / 502-504 网关抖动） */
+const RETRYABLE_HTTP_STATUSES = new Set([429, 502, 503, 504]);
+const RETRY_BASE_MS = 1_000;
+const RETRY_MAX_MS = 4_000;
+const RETRY_AFTER_CAP_MS = 30_000;
+const MAX_HTTP_RETRIES = 3;
+/**
+ * 解析 HTTP `Retry-After` 响应头（支持秒数与 HTTP-date），返回应等待毫秒数；非法/缺失返回 undefined。
+ */
+export function parseRetryAfterMs(headerVal, nowMs = Date.now()) {
+    const s = String(headerVal ?? '').trim();
+    if (!s)
+        return undefined;
+    if (/^\d+(?:\.\d+)?$/.test(s)) {
+        const sec = Number(s);
+        if (!Number.isFinite(sec) || sec < 0)
+            return undefined;
+        return Math.min(RETRY_AFTER_CAP_MS, Math.round(sec * 1000));
+    }
+    const dateMs = Date.parse(s);
+    if (Number.isFinite(dateMs)) {
+        const diff = dateMs - nowMs;
+        return Math.min(RETRY_AFTER_CAP_MS, Math.max(0, diff));
+    }
+    return undefined;
+}
+/** 计算第 retryIdx 次（0 起）退避毫秒：Retry-After 优先，否则 1s / 2s / 4s 指数退避 */
+export function computeRetryBackoffMs(retryIdx, retryAfterMs) {
+    if (typeof retryAfterMs === 'number' && Number.isFinite(retryAfterMs) && retryAfterMs >= 0) {
+        return Math.min(RETRY_AFTER_CAP_MS, Math.round(retryAfterMs));
+    }
+    const exp = RETRY_BASE_MS * Math.pow(2, Math.max(0, retryIdx));
+    return Math.min(RETRY_MAX_MS, exp);
+}
+function sleepMs(ms) {
+    return ms <= 0 ? Promise.resolve() : new Promise((resolve) => setTimeout(resolve, ms));
+}
+const BOT_STATE_CACHE_TTL_MS = 5 * 60_000;
+const BOT_STATE_FAIL_TTL_MS = 60_000;
+const BOT_STATE_DENIED_TTL_MS = 30 * 60_000;
+const BOT_STATE_DENIED_CODES = new Set(['11253', '11703']);
+/** per-appId token 缓存(带过期提前刷新与并发单飞 + 429/5xx 退避重试) */
 class TokenCache {
     cache = new Map();
     inflight = new Map();
-    async get(appId, appSecret) {
+    async get(appId, appSecret, deadlineAt) {
         const hit = this.cache.get(appId);
         if (hit && Date.now() < hit.expireAt - 30_000)
             return hit.token;
+        const makeTimeoutErr = () => {
+            const e = new Error('getAppAccessToken deadline exceeded');
+            e.name = 'TimeoutError';
+            return e;
+        };
+        if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
+            throw makeTimeoutErr();
+        }
         let p = this.inflight.get(appId);
         if (!p) {
             p = (async () => {
-                const res = await fetch(TOKEN_URL, {
-                    method: 'POST',
-                    headers: { 'content-type': 'application/json' },
-                    body: JSON.stringify({ appId, clientSecret: appSecret }),
-                    // ★ 4.3：**必须有超时** —— 原来裸 fetch，网络卡住时这个 Promise 会一直挂着，
-                    //   而它还是 inflight 单飞的：后续所有调用都排队等它，整个群管理接口全部卡死。
-                    signal: AbortSignal.timeout(10_000),
-                });
-                // ★ 4.3：先看 HTTP 状态 —— 502/503 会返回 HTML，直接 res.json() 会抛 SyntaxError
-                if (!res.ok) {
-                    // 释放连接（不消费正文的话这条响应会占着 socket）
-                    try {
-                        await res.body?.cancel();
+                for (let retry = 0;; retry += 1) {
+                    const res = await fetch(TOKEN_URL, {
+                        method: 'POST',
+                        headers: { 'content-type': 'application/json' },
+                        body: JSON.stringify({ appId, clientSecret: appSecret }),
+                        // ★ 4.3：**必须有超时** —— 原来裸 fetch，网络卡住时这个 Promise 会一直挂着，
+                        //   而它还是 inflight 单飞的：后续所有调用都排队等它，整个群管理接口全部卡死。
+                        signal: AbortSignal.timeout(10_000),
+                    });
+                    if (!res.ok) {
+                        const ra = parseRetryAfterMs(res.headers?.get?.('retry-after'));
+                        // 释放连接（不消费正文的话这条响应会占着 socket）
+                        try {
+                            await res.body?.cancel();
+                        }
+                        catch { /* ignore */ }
+                        if (RETRYABLE_HTTP_STATUSES.has(res.status) && retry < 2) {
+                            await sleepMs(computeRetryBackoffMs(retry, ra));
+                            continue;
+                        }
+                        throw new Error(`getAppAccessToken HTTP ${res.status}`);
                     }
-                    catch { /* ignore */ }
-                    throw new Error(`getAppAccessToken HTTP ${res.status}`);
-                }
-                // ★ 4.3（第三版修正）：**不要用 `json().catch(() => ({}))`** ——
-                //   它会把正文读取的超时/中断也吞成 `{}`，于是 `call()` 的分类器看到的是
-                //   "getAppAccessToken 失败: 200"（NETWORK_ERROR），而不是真实的 TIMEOUT。
-                //   改成先 `text()`（传输异常原样上抛），只把 **JSON 解析失败**兜成 `{}`。
-                const rawText = await res.text();
-                let j = {};
-                if (rawText.trim() !== '') {
-                    try {
-                        j = JSON.parse(rawText);
+                    // ★ 4.3（第三版修正）：**不要用 `json().catch(() => ({}))`** ——
+                    //   它会把正文读取的超时/中断也吞成 `{}`，于是 `call()` 的分类器看到的是
+                    //   "getAppAccessToken 失败: 200"（NETWORK_ERROR），而不是真实的 TIMEOUT。
+                    //   改成先 `text()`（传输异常原样上抛），只把 **JSON 解析失败**兜成 `{}`。
+                    const rawText = await res.text();
+                    let j = {};
+                    if (rawText.trim() !== '') {
+                        try {
+                            j = JSON.parse(rawText);
+                        }
+                        catch {
+                            j = {};
+                        }
                     }
-                    catch {
-                        j = {};
+                    if (!j.access_token) {
+                        throw new Error(`getAppAccessToken 失败: ${j.code ?? res.status} ${j.message ?? ''}`);
                     }
+                    // ★ 4.3：expires_in 做有限正数校验（防平台返回字符串/负数把缓存算成"已过期"）
+                    const expSec = Number(j.expires_in);
+                    const ttl = Number.isFinite(expSec) && expSec > 0 ? expSec : 7200;
+                    this.cache.set(appId, { token: j.access_token, expireAt: Date.now() + ttl * 1000 });
+                    return j.access_token;
                 }
-                if (!j.access_token) {
-                    throw new Error(`getAppAccessToken 失败: ${j.code ?? res.status} ${j.message ?? ''}`);
-                }
-                // ★ 4.3：expires_in 做有限正数校验（防平台返回字符串/负数把缓存算成"已过期"）
-                const expSec = Number(j.expires_in);
-                const ttl = Number.isFinite(expSec) && expSec > 0 ? expSec : 7200;
-                this.cache.set(appId, { token: j.access_token, expireAt: Date.now() + ttl * 1000 });
-                return j.access_token;
             })().finally(() => this.inflight.delete(appId));
+            // 防止带 deadline 的调用提前放弃后，共享 inflight 失败触发 unhandledRejection
+            p.catch(() => undefined);
             this.inflight.set(appId, p);
         }
-        return p;
+        if (deadlineAt === undefined)
+            return p;
+        const remain = deadlineAt - Date.now();
+        if (remain <= 0)
+            throw makeTimeoutErr();
+        let timer;
+        try {
+            return await Promise.race([
+                p,
+                new Promise((_, reject) => {
+                    timer = setTimeout(() => reject(makeTimeoutErr()), remain);
+                    timer.unref?.();
+                }),
+            ]);
+        }
+        finally {
+            if (timer !== undefined)
+                clearTimeout(timer);
+        }
     }
     /**
      * ★★ 4.3：作废缓存（401 重试用）。
@@ -194,6 +269,11 @@ export class GroupAdminClient {
     opts;
     tokens = new TokenCache();
     gates;
+    /** per-instance 机器人群内状态缓存（成功 5 分钟 / 临时失败 60 秒 / 11253 无权限 30 分钟冷却） */
+    botStateCache = new Map();
+    botStateInflight = new Map();
+    /** 每个群最新的 bot_state 请求代次，防止较早完成的旧请求覆盖较新 force 刷新结果 */
+    botStateReqGen = new Map();
     constructor(opts) {
         this.opts = opts;
         this.gates = Object.fromEntries(Object.entries(FEATURE_GATES).map(([k, v]) => [k, opts.featureOverrides?.[k] ?? v.open]));
@@ -204,16 +284,26 @@ export class GroupAdminClient {
         const g = FEATURE_GATES[name];
         return { ok: false, err: { code: 'FEATURE_NOT_OPEN', human: g?.human ?? '该能力官方尚未开放, 等待公测' } };
     }
-    async call(method, path, body) {
-        // ★★ 4.3：**401 自动重试一次**。
-        //   原来 401 直接返回错误 —— 而 access_token 是有有效期的，
-        //   缓存里那个"还没到提前刷新窗口"的 token 一旦被平台提前作废（改密码/异地登录/平台侧回收），
-        //   之后**所有**群管理调用都会 401，直到缓存自然过期（最长 2 小时）才自愈。
-        //   重试时用 `invalidate(expected)` 只作废**本次用的那个** token —— 并发两个 401 时，
-        //   后到的那个不会把刚换好的新 token 也清掉（否则会抖动）。
-        for (let attempt = 0; attempt < 2; attempt += 1) {
+    async call(method, path, body, callOpts) {
+        // ★★ 4.3：**401 自动重试一次** + 鲁棒性 P1：**429/502/503/504 退避重试**。
+        //   · 401/11244：用 `invalidate(expected)` 只作废本次用的 token 后立刻重发一次；
+        //   · 429/502/503/504：仅对幂等/带 msg_seq 的请求（GET/DELETE/PUT 或含 msg_seq 的 POST）重试最多 3 次，
+        //     优先遵从 Retry-After，否则 1s / 2s / 4s 退避（思路参考社区维护版 RrOrange/dsh-qqbot）。
+        const maxRetries = typeof callOpts?.maxRetries === 'number' ? Math.max(0, callOpts.maxRetries) : MAX_HTTP_RETRIES;
+        const deadlineAt = typeof callOpts?.timeoutMs === 'number' && Number.isFinite(callOpts.timeoutMs)
+            ? Date.now() + Math.max(100, Math.round(callOpts.timeoutMs))
+            : undefined;
+        const canRetryTransient = maxRetries > 0 && (method === 'GET' || method === 'DELETE' || method === 'PUT'
+            || (method === 'POST' && body !== null && typeof body === 'object' && 'msg_seq' in body));
+        let authRetried = false;
+        let httpRetries = 0;
+        for (;;) {
             try {
-                const token = await this.tokens.get(this.opts.appId, this.opts.appSecret);
+                const token = await this.tokens.get(this.opts.appId, this.opts.appSecret, deadlineAt);
+                const remainMs = deadlineAt !== undefined ? deadlineAt - Date.now() : 15_000;
+                if (remainMs <= 0) {
+                    return { ok: false, err: { code: 'TIMEOUT', human: mapErrHuman('TIMEOUT') } };
+                }
                 const res = await fetch(`${API_BASE}${path}`, {
                     method,
                     headers: {
@@ -222,8 +312,23 @@ export class GroupAdminClient {
                     },
                     body: body === undefined ? undefined : JSON.stringify(body),
                     // ★ 4.3：所有官方 API 调用都带超时（原来裸 fetch，网络卡住会把调用方一起挂住）
-                    signal: AbortSignal.timeout(15_000),
+                    signal: AbortSignal.timeout(Math.min(15_000, Math.max(50, remainMs))),
                 });
+                if (!res.ok && RETRYABLE_HTTP_STATUSES.has(res.status) && canRetryTransient && httpRetries < maxRetries) {
+                    const ra = parseRetryAfterMs(res.headers?.get?.('retry-after'));
+                    try {
+                        await res.body?.cancel();
+                    }
+                    catch { /* ignore */ }
+                    const waitMs = computeRetryBackoffMs(httpRetries, ra);
+                    if (deadlineAt !== undefined && Date.now() + waitMs >= deadlineAt) {
+                        return { ok: false, err: { code: 'TIMEOUT', human: mapErrHuman('TIMEOUT') } };
+                    }
+                    httpRetries += 1;
+                    diag(`[group-admin] ${method} ${path} → HTTP ${res.status}, retry #${httpRetries} after ${waitMs}ms`);
+                    await sleepMs(waitMs);
+                    continue;
+                }
                 // ★★ 4.3（第二版修正）：**读正文用 text() 而不是 json().catch(() => ({}))** ——
                 //   15s 超时也会中止正文读取；原来 catch 成 `{}` 后 `res.ok` 为真 ⇒ 返回 ok:true，
                 //   而正文里的错误码根本没读到（broadcast 会把它当成功、不再重试该目标）。
@@ -237,14 +342,15 @@ export class GroupAdminClient {
                         j = {};
                     }
                 }
-                diag(`[group-admin] ${method} ${path} → ${res.status} code=${j.code ?? '-'} ${res.ok ? 'ok' : j.message ?? ''}${attempt > 0 ? ' (retry)' : ''}`);
+                diag(`[group-admin] ${method} ${path} → ${res.status} code=${j.code ?? '-'} ${res.ok ? 'ok' : j.message ?? ''}${authRetried || httpRetries > 0 ? ' (retry)' : ''}`);
                 if (res.ok && (j.code === undefined || j.code === 0)) {
                     return { ok: true, data: (j.data ?? j) };
                 }
                 const code = String(j.code ?? res.status);
                 // 401 / 11244（token 无效）→ 作废本次 token 再试一次
                 const isAuthErr = res.status === 401 || code === '401' || code === '11244';
-                if (isAuthErr && attempt === 0) {
+                if (isAuthErr && !authRetried) {
+                    authRetried = true;
                     try {
                         this.tokens.invalidate(this.opts.appId, token);
                     }
@@ -480,6 +586,84 @@ export class GroupAdminClient {
     async recallMessage(peerId, msgId, scope = 'group') {
         const base = scope === 'c2c' ? '/v2/users' : '/v2/groups';
         return this.call('DELETE', `${base}/${encodeURIComponent(peerId)}/messages/${encodeURIComponent(msgId)}`);
+    }
+    /**
+     * 查询机器人在指定群内的状态（GET /v2/groups/{group_openid}/bot_state，30 QPM）。
+     * 返回 member_role（member/admin/owner）、recv_msg_setting、allow_proactive_msg；
+     * 内置 5 分钟实例级缓存与并发单飞。
+     */
+    async getBotState(gid, opts) {
+        const id = String(gid ?? '').trim();
+        if (!id)
+            return { ok: false, err: { code: 'INVALID_GID', human: '缺少 group_openid' } };
+        if (!opts?.force) {
+            const hit = this.botStateCache.get(id);
+            if (hit && Date.now() < hit.expireAt) {
+                return hit.ok ? { ok: true, data: hit.state } : { ok: false, err: hit.err };
+            }
+        }
+        let p = opts?.force ? undefined : this.botStateInflight.get(id);
+        if (!p) {
+            const reqGen = (this.botStateReqGen.get(id) ?? 0) + 1;
+            this.botStateReqGen.set(id, reqGen);
+            const req = this.call('GET', `/v2/groups/${encodeURIComponent(id)}/bot_state`).then((r) => {
+                // 仅允许当前最新代次的请求写入缓存，避免先发后到的旧请求覆盖 force 刷新结果
+                if (this.botStateReqGen.get(id) === reqGen) {
+                    if (r.ok) {
+                        this.botStateCache.set(id, { ok: true, state: r.data, expireAt: Date.now() + BOT_STATE_CACHE_TTL_MS });
+                    }
+                    else {
+                        // 负缓存冷却：无白名单权限（11253/11703）冷却 30 分钟，其他瞬时错误冷却 60 秒；force 可显式绕过
+                        const ttl = BOT_STATE_DENIED_CODES.has(r.err.code) ? BOT_STATE_DENIED_TTL_MS : BOT_STATE_FAIL_TTL_MS;
+                        this.botStateCache.set(id, { ok: false, err: r.err, expireAt: Date.now() + ttl });
+                    }
+                }
+                return r;
+            }).finally(() => {
+                if (this.botStateInflight.get(id) === req)
+                    this.botStateInflight.delete(id);
+            });
+            this.botStateInflight.set(id, req);
+            p = req;
+        }
+        return p;
+    }
+    /** 同步读取缓存中的群内机器人状态（出站热路径不阻塞）；未命中或负缓存期返回 undefined */
+    peekBotState(gid) {
+        const hit = this.botStateCache.get(String(gid ?? '').trim());
+        return hit && hit.ok && Date.now() < hit.expireAt ? hit.state : undefined;
+    }
+    /**
+     * 私聊「对方正在输入…」状态（POST /v2/users/{user_openid}/messages，msg_type=6 + input_notify）。
+     * input_second 最长 60s；尽力通知型接口，不走 429/5xx 长时间退避重试。
+     */
+    async sendC2cInputNotify(userOpenid, inputSecond = 30, msgId) {
+        const uid = String(userOpenid ?? '').trim();
+        if (!uid)
+            return { ok: false, err: { code: 'INVALID_UID', human: '缺少 user_openid' } };
+        const sec = Math.max(1, Math.min(60, Math.round(inputSecond)));
+        const body = {
+            msg_type: 6,
+            input_notify: { input_type: 1, input_second: sec },
+            msg_seq: nextMsgSeq(),
+        };
+        if (msgId)
+            body.msg_id = msgId;
+        return this.call('POST', `/v2/users/${encodeURIComponent(uid)}/messages`, body, { maxRetries: 0 });
+    }
+    /**
+     * 互动事件响应（PUT /interactions/{interaction_id}），支持透传官方 code=0..5：
+     *   0=成功, 1=操作失败, 2=操作频繁, 3=重复操作, 4=没有权限, 5=仅管理员操作。
+     * 交互确认时效极短（约 3 秒）：禁用重试并设置 2.5s 总预算（覆盖令牌单飞等待、令牌重试与 PUT），
+     * 超时迅速返回 TIMEOUT 以便上层在有效期内启动 SDK 兜底。
+     */
+    async ackInteraction(interactionId, code = 0) {
+        const rawId = String(interactionId ?? '').trim();
+        if (!rawId)
+            return { ok: false, err: { code: 'INVALID_ID', human: '缺少 interaction_id' } };
+        // 官方文档提示：URL 中的 interaction_id 不带 "INTERACTION_CREATE:" 前缀
+        const id = rawId.startsWith('INTERACTION_CREATE:') ? rawId.slice('INTERACTION_CREATE:'.length) : rawId;
+        return this.call('PUT', `/interactions/${encodeURIComponent(id)}`, { code }, { maxRetries: 0, timeoutMs: 2500 });
     }
 }
 /** 工厂: 每实例一个 client(配置来自各 bot config.appId/appSecret) */
