@@ -102,10 +102,11 @@ export declare function handleGroupBotProactiveMsgChangeEvent(data: unknown, opt
 }): Promise<boolean>;
 /**
  * GROUP_MEMBER_ROLE_CHANGE（2026-12-11 官方新增事件，intent 1<<25）：
- * 群成员（含机器人自身或其他成员）角色变更 →
- *   1) 立即失效该群 bot_state 与开发者高配额缓存；
- *   2) 静默注入该群活跃会话上下文（不唤醒 LLM，下次发言即可感知身份变化）；
- *   3) 同步转发至群管 Hub（若该群本身即 Hub 群则不重复注入）。
+ * 群成员角色变更（当前 QQ 官方仅推送机器人自身，同时兼容未来可能扩展到其他群友）→
+ *   1) 通过 botState / bot-self.json / 一次按需 getBotState 精准判定是否为本机器人自身；
+ *   2) 立即失效该群 bot_state 与开发者高配额缓存；
+ *   3) 静默注入该群活跃会话上下文：机器人自身写「【你的身份变化】」，其他群友写「【群成员身份变更】群友名字」；
+ *   4) 同步转发至群管 Hub（若该群本身即 Hub 群且静默注入成功则不重复注入）。
  */
 export declare function handleGroupMemberRoleChangeEvent(data: unknown, opts: {
     config: ImQQBotConfig;

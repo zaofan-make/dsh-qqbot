@@ -27,21 +27,21 @@ function cacheFile(dataRoot: string): string {
 }
 
 /** 读磁盘缓存（含 /users/@me 的 avatar 与捡到的 openid） */
-export function loadBotSelf(dataRoot: string): { avatar?: string; openid?: string; username?: string } {
+export function loadBotSelf(dataRoot: string): { avatar?: string; openid?: string; username?: string; appId?: string } {
   try {
     const f = cacheFile(dataRoot);
     if (!existsSync(f)) return {};
     const o = JSON.parse(readFileSync(f, 'utf8'));
     if (o && typeof o === 'object') {
       if (o.avatar) cached = String(o.avatar);
-      return o as { avatar?: string; openid?: string; username?: string };
+      return o as { avatar?: string; openid?: string; username?: string; appId?: string };
     }
   } catch { /* ignore */ }
   return {};
 }
 
 /** 写磁盘缓存（合并写） */
-export function saveBotSelf(dataRoot: string, patch: { avatar?: string; openid?: string; username?: string }): void {
+export function saveBotSelf(dataRoot: string, patch: { avatar?: string; openid?: string; username?: string; appId?: string }): void {
   try {
     const f = cacheFile(dataRoot);
     mkdirSync(dirname(f), { recursive: true });

@@ -20,12 +20,13 @@
  */
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { markTurnDispatched, healStuckTurn } from '../session/turn-activity.js';
-import { stickerDirOf } from '../gateway/data-root.js';
+import { dataRootOf, stickerDirOf } from '../gateway/data-root.js';
 import type { ImQQBotConfig } from '../config.js';
 import type { Logger } from '../types.js';
 import type { SessionManager } from '../session/index.js';
 import { skipSilentAppend } from '../session/surface-guard.js';
 import { appendGroupMember, appendLedger, lookupGroupMemberName, removeGroupMemberAsync } from './chat-ledger.js';
+import { loadBotSelf, saveBotSelf } from './bot-avatar.js';
 import { cleanInboundText } from '../shared/mention-clean.js';
 
 /**
@@ -765,12 +766,45 @@ async function silentInjectGroupPeer(
   return safeAppendUserMessage(rec.agent, text, logger);
 }
 
+/** 从 botState 缓存或 {dataRoot}/.qqbot/bot-self.json 同步读取机器人自身 openid（多实例按 appId 校验防串台）。 */
+function peekKnownBotOpenid(manager: SessionManager, config: ImQQBotConfig, gid: string): string {
+  const fromState = String(
+    (manager.groupAdmin ?? manager.mediaApi)?.peekBotState?.(gid)?.member_openid ?? '',
+  ).trim();
+  if (fromState) return fromState;
+  try {
+    const root = dataRootOf(config);
+    if (!root) return '';
+    const self = loadBotSelf(root);
+    const myAppId = String(config.appId ?? '').trim();
+    if (self.appId && myAppId && self.appId !== myAppId) return '';
+    return String(self.openid ?? '').trim();
+  } catch {
+    return '';
+  }
+}
+
+/** 记住机器人自身 openid 到 {dataRoot}/.qqbot/bot-self.json（与私聊头像共用缓存，带上 appId 防多实例串台）。 */
+function rememberBotSelfOpenid(config: ImQQBotConfig, openid: string | undefined): void {
+  const id = String(openid ?? '').trim();
+  if (!id) return;
+  try {
+    const root = dataRootOf(config);
+    if (!root) return;
+    const myAppId = String(config.appId ?? '').trim();
+    const cur = loadBotSelf(root);
+    if (cur.openid === id && (!myAppId || cur.appId === myAppId)) return;
+    saveBotSelf(root, { openid: id, ...(myAppId ? { appId: myAppId } : {}) });
+  } catch { /* 持久化失败不阻断 */ }
+}
+
 /**
  * GROUP_MEMBER_ROLE_CHANGE（2026-12-11 官方新增事件，intent 1<<25）：
- * 群成员（含机器人自身或其他成员）角色变更 →
- *   1) 立即失效该群 bot_state 与开发者高配额缓存；
- *   2) 静默注入该群活跃会话上下文（不唤醒 LLM，下次发言即可感知身份变化）；
- *   3) 同步转发至群管 Hub（若该群本身即 Hub 群则不重复注入）。
+ * 群成员角色变更（当前 QQ 官方仅推送机器人自身，同时兼容未来可能扩展到其他群友）→
+ *   1) 通过 botState / bot-self.json / 一次按需 getBotState 精准判定是否为本机器人自身；
+ *   2) 立即失效该群 bot_state 与开发者高配额缓存；
+ *   3) 静默注入该群活跃会话上下文：机器人自身写「【你的身份变化】」，其他群友写「【群成员身份变更】群友名字」；
+ *   4) 同步转发至群管 Hub（若该群本身即 Hub 群且静默注入成功则不重复注入）。
  */
 export async function handleGroupMemberRoleChangeEvent(
   data: unknown,
@@ -792,27 +826,43 @@ export async function handleGroupMemberRoleChangeEvent(
     logger.warn?.(`[group-hub] member_role_change 事件缺字段: ${JSON.stringify(ev).slice(0, 200)}`);
     return false;
   }
-  // QQ 官方 API v2 规范与实测：GROUP_MEMBER_ROLE_CHANGE 仅在「本机器人」群内角色变更时触发。
-  // 不能依赖 botStateCache 预先命中：仅当已知 botState.member_openid 且明确不等于 mid
-  // （或无 admin_permissions 且本地群成员台账已记录为别的群友）时按普通成员展示；
-  // 其余情况一律明确写成「你（本机器人）」，让 LLM 第一眼就知道是自己变了身份。
-  const cachedBotOpenid = String(
-    (manager.groupAdmin ?? manager.mediaApi)?.peekBotState?.(gid)?.member_openid ?? '',
-  ).trim();
+  let knownBotOpenid = peekKnownBotOpenid(manager, config, gid);
   invalidateGroupApiCaches(manager, gid, { devQuota: true });
+  const hasBotPermsSnapshot = Array.isArray(ev.admin_permissions) && ev.admin_permissions.length > 0;
+  // 若内存与 bot-self.json 均未记录过本机器人 openid，顺手拉一次 getBotState 拿到权威 member_openid 并落盘
+  if (!knownBotOpenid) {
+    try {
+      const api = manager.groupAdmin ?? manager.mediaApi;
+      if (api && typeof api.getBotState === 'function') {
+        const st = await api.getBotState(gid);
+        const fetchedId = st.ok ? String(st.data?.member_openid ?? '').trim() : '';
+        if (fetchedId) {
+          knownBotOpenid = fetchedId;
+          rememberBotSelfOpenid(config, fetchedId);
+        }
+      }
+    } catch { /* 查不到则走下方兜底 */ }
+  }
+  if (!knownBotOpenid && hasBotPermsSnapshot) {
+    // 只有机器人自身被设管理员才会携带 admin_permissions 快照，顺手记住自身 openid
+    knownBotOpenid = mid;
+    rememberBotSelfOpenid(config, mid);
+  } else if (knownBotOpenid) {
+    rememberBotSelfOpenid(config, knownBotOpenid);
+  }
   const dataDir = joinDataDir(config);
   const ledgerName = cleanInboundText(lookupGroupMemberName(dataDir, gid, mid)).trim();
-  const hasBotPermsSnapshot = Array.isArray(ev.admin_permissions) && ev.admin_permissions.length > 0;
-  const isOtherMember = Boolean(
-    (cachedBotOpenid && mid !== cachedBotOpenid) ||
-    (!cachedBotOpenid && !hasBotPermsSnapshot && ledgerName),
-  );
+  // 有明确机器人 openid 时严格按 mid === knownBotOpenid 区分「自己 vs 其他群友」；
+  // 拿不到（如 getBotState 11253 且首次无缓存）时，按权限快照或台账兜底。
+  const isBotSelf = knownBotOpenid
+    ? mid === knownBotOpenid
+    : (hasBotPermsSnapshot || !ledgerName);
   const opDesc = ev.op_member_openid ? formatMemberLabel(dataDir, gid, ev.op_member_openid) : '(未知)';
   const prevRole = labelOf(ROLE_LABELS, ev.previous_member_role);
   const nextRole = labelOf(ROLE_LABELS, ev.member_role);
-  const headLine = isOtherMember
-    ? `【群成员身份变更】${ledgerName ? `${ledgerName}(${mid})` : mid} 由 ${prevRole} 变为 ${nextRole}（操作者: ${opDesc}）`
-    : `【机器人群内身份变更】你（本机器人，openid: ${mid}）在本群的身份由 ${prevRole} 变为 ${nextRole}（操作者: ${opDesc}）`;
+  const headLine = isBotSelf
+    ? `【你的身份变化】你在本群的身份由 ${prevRole} 变为 ${nextRole}（操作者: ${opDesc}）`
+    : `【群成员身份变更】${ledgerName ? `${ledgerName}(${mid})` : mid} 由 ${prevRole} 变为 ${nextRole}（操作者: ${opDesc}）`;
   const parts = [headLine];
   if (hasBotPermsSnapshot) {
     const perms = ev.admin_permissions!
@@ -822,7 +872,7 @@ export async function handleGroupMemberRoleChangeEvent(
   }
   const text = parts.join('\n');
   const peerRes = await silentInjectGroupPeer(manager, gid, text, logger);
-  logger.info(`[group-hub] member_role_change group=${gid} member=${tail(mid)} self=${!isOtherMember} ${String(ev.previous_member_role ?? '?')}→${String(ev.member_role ?? '?')} silent=${peerRes}`);
+  logger.info(`[group-hub] member_role_change group=${gid} member=${tail(mid)} self=${isBotSelf} ${String(ev.previous_member_role ?? '?')}→${String(ev.member_role ?? '?')} silent=${peerRes}`);
   // 仅当本群静默注入确实成功且本群即 Hub 群时才抑制重复投递；若活跃会话已回收（no-session），放行 notifyGroupHub 走恢复路径
   if (!(peerRes === 'ok' && (await isHubPeerOf(manager, config, 'group', gid)))) {
     await notifyGroupHub(manager, config, logger, {
@@ -856,6 +906,7 @@ export async function handleGroupBotPermissionChangeEvent(
     logger.warn?.(`[group-hub] bot_permission_change 事件缺 group_openid: ${JSON.stringify(ev).slice(0, 200)}`);
     return false;
   }
+  if (ev.bot_openid) rememberBotSelfOpenid(config, ev.bot_openid);
   invalidateGroupApiCaches(manager, gid, { devQuota: false });
   const dataDir = joinDataDir(config);
   const opDesc = ev.op_member_openid ? formatMemberLabel(dataDir, gid, ev.op_member_openid) : '(未知)';
@@ -898,6 +949,7 @@ export async function handleGroupBotRecvScopeChangeEvent(
     logger.warn?.(`[group-hub] bot_recv_scope_change 事件缺 group_openid: ${JSON.stringify(ev).slice(0, 200)}`);
     return false;
   }
+  if (ev.bot_openid) rememberBotSelfOpenid(config, ev.bot_openid);
   invalidateGroupApiCaches(manager, gid, { devQuota: false });
   const dataDir = joinDataDir(config);
   const opDesc = ev.op_member_openid ? formatMemberLabel(dataDir, gid, ev.op_member_openid) : '(未知)';

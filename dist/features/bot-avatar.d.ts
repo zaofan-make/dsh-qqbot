@@ -3,12 +3,14 @@ export declare function loadBotSelf(dataRoot: string): {
     avatar?: string;
     openid?: string;
     username?: string;
+    appId?: string;
 };
 /** 写磁盘缓存（合并写） */
 export declare function saveBotSelf(dataRoot: string, patch: {
     avatar?: string;
     openid?: string;
     username?: string;
+    appId?: string;
 }): void;
 /**
  * 用 appId + openid 拼 qlogo 头像（兜底路径）。
