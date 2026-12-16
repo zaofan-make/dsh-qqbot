@@ -363,4 +363,112 @@ describe('GroupAdminClient 429/5xx 重试与 API v2 新能力', () => {
     expect(client.peekBotState('G_INV')).toBeUndefined();
     expect(client.peekDeveloperHighQuota('G_INV', 'DEV_1')).toBeUndefined();
   });
+
+  it('invalidate 同步清除 inflight：在途未返回时发起新查询直接发新请求，不复用变更前陈旧请求', async () => {
+    let resolveOldInfo!: (res: Response) => void;
+    let infoCalls = 0;
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL) => {
+      const u = String(url);
+      if (u.includes('getAppAccessToken')) {
+        return new Response(JSON.stringify({ access_token: 'tk', expires_in: 7200 }), { status: 200 });
+      }
+      if (u.includes('/v2/groups/G_IF/info')) {
+        infoCalls += 1;
+        if (infoCalls === 1) return await new Promise<Response>((r) => { resolveOldInfo = r; });
+        return new Response(JSON.stringify({ owner_openid: 'DEV_IF' }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    }));
+
+    const client = createClient();
+    const pOld = client.probeDeveloperHighQuota('G_IF', 'DEV_IF');
+    await vi.waitFor(() => expect(infoCalls).toBe(1));
+
+    // 角色变化事件到达 → 清缓存与 inflight
+    client.invalidateDeveloperHighQuota('G_IF');
+
+    // 新查询不应附着在旧 pOld 上，而是立即发出第 2 次请求并写入新缓存
+    const fresh = await client.probeDeveloperHighQuota('G_IF', 'DEV_IF');
+    expect(infoCalls).toBe(2);
+    expect(fresh).toBe(true);
+    expect(client.peekDeveloperHighQuota('G_IF', 'DEV_IF')).toBe(true);
+
+    // 旧请求最后才返回 → 不得覆盖新缓存
+    resolveOldInfo(new Response(JSON.stringify({ owner_openid: 'OTHER' }), { status: 200 }));
+    await pOld;
+    expect(client.peekDeveloperHighQuota('G_IF', 'DEV_IF')).toBe(true);
+  });
+
+  it('/info 返回他人群主但 /members 瞬时失败时仅缓存 60 秒（非 10 分钟），61 秒后重新探测可恢复', async () => {
+    vi.useFakeTimers();
+    try {
+      let memCalls = 0;
+      vi.stubGlobal('fetch', vi.fn(async (url: string | URL) => {
+        const u = String(url);
+        if (u.includes('getAppAccessToken')) {
+          return new Response(JSON.stringify({ access_token: 'tk', expires_in: 7200 }), { status: 200 });
+        }
+        if (u.includes('/v2/groups/G_TMP/info')) {
+          return new Response(JSON.stringify({ owner_openid: 'OTHER_OWNER' }), { status: 200 });
+        }
+        if (u.includes('/v2/groups/G_TMP/members/DEV_ADMIN')) {
+          memCalls += 1;
+          if (memCalls === 1) {
+            // 非 11253 的瞬时失败（400/业务错误不走重试直接返回失败）
+            return new Response(JSON.stringify({ code: 500001, message: 'temp error' }), { status: 500 });
+          }
+          return new Response(JSON.stringify({ member_role: 'admin' }), { status: 200 });
+        }
+        return new Response('{}', { status: 200 });
+      }));
+
+      const client = createClient();
+      expect(await client.probeDeveloperHighQuota('G_TMP', 'DEV_ADMIN')).toBe(false);
+      // 30 秒仍在 60 秒临时负缓存期内
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(client.peekDeveloperHighQuota('G_TMP', 'DEV_ADMIN')).toBe(false);
+
+      // 61 秒后临时负缓存过期（绝不是 10 分钟），重探成功拿到 admin → true
+      await vi.advanceTimersByTimeAsync(31_000);
+      expect(client.peekDeveloperHighQuota('G_TMP', 'DEV_ADMIN')).toBeUndefined();
+      expect(await client.probeDeveloperHighQuota('G_TMP', 'DEV_ADMIN')).toBe(true);
+      expect(client.peekDeveloperHighQuota('G_TMP', 'DEV_ADMIN')).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('markDeveloperHighQuotaRejected 兜底降级：自动放宽被平台拒绝后立刻回落 false 并冷却 30 分钟，且阻止旧探测回写', async () => {
+    vi.useFakeTimers();
+    try {
+      let infoCalls = 0;
+      vi.stubGlobal('fetch', vi.fn(async (url: string | URL) => {
+        const u = String(url);
+        if (u.includes('getAppAccessToken')) {
+          return new Response(JSON.stringify({ access_token: 'tk', expires_in: 7200 }), { status: 200 });
+        }
+        infoCalls += 1;
+        return new Response(JSON.stringify({ owner_openid: 'NOT_DEV_OWNER' }), { status: 200 });
+      }));
+
+      const client = createClient();
+      expect(await client.probeDeveloperHighQuota('G_FALLBACK', 'NOT_DEV_OWNER')).toBe(true);
+      expect(client.peekDeveloperHighQuota('G_FALLBACK', 'NOT_DEV_OWNER')).toBe(true);
+
+      // 模拟第 6 条被动消息被平台以超限拒绝 → 立即降级回落 false
+      client.markDeveloperHighQuotaRejected('G_FALLBACK', 'NOT_DEV_OWNER');
+      expect(client.peekDeveloperHighQuota('G_FALLBACK', 'NOT_DEV_OWNER')).toBe(false);
+
+      // 冷却 30 分钟内不再重探，始终返回 false
+      await vi.advanceTimersByTimeAsync(15 * 60_000);
+      expect(await client.probeDeveloperHighQuota('G_FALLBACK', 'NOT_DEV_OWNER')).toBe(false);
+      expect(infoCalls).toBe(1);
+
+      // 过 30 分钟后冷却到期，允许重新探测
+      await vi.advanceTimersByTimeAsync(16 * 60_000);
+      expect(client.peekDeveloperHighQuota('G_FALLBACK', 'NOT_DEV_OWNER')).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

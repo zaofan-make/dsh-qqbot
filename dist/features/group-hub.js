@@ -602,7 +602,7 @@ export async function handleGroupBotProactiveMsgChangeEvent(data, opts) {
         return false;
     }
     const now = Date.now();
-    invalidateGroupApiCaches(manager, gid);
+    invalidateGroupApiCaches(manager, gid, { devQuota: false });
     try {
         if (ev.allow_proactive_msg) {
             appendLedger(joinDataDir(config), { ts: now, scope: 'group', id: gid, rejectCleared: true });
@@ -643,9 +643,10 @@ const RECV_SCOPE_LABELS = {
 };
 function labelOf(table, raw) {
     const k = String(raw ?? '').trim();
-    return table[k] ?? (k || '未知');
+    return Object.prototype.hasOwnProperty.call(table, k) ? table[k] : (k || '未知');
 }
-function invalidateGroupApiCaches(manager, gid) {
+function invalidateGroupApiCaches(manager, gid, opts) {
+    const clearDevQuota = opts?.devQuota !== false;
     for (const api of [manager.groupAdmin, manager.mediaApi]) {
         if (!api)
             continue;
@@ -653,10 +654,12 @@ function invalidateGroupApiCaches(manager, gid) {
             api.invalidateBotState?.(gid);
         }
         catch { /* ignore */ }
-        try {
-            api.invalidateDeveloperHighQuota?.(gid);
+        if (clearDevQuota) {
+            try {
+                api.invalidateDeveloperHighQuota?.(gid);
+            }
+            catch { /* ignore */ }
         }
-        catch { /* ignore */ }
     }
 }
 function formatMemberLabel(dataDir, gid, openid) {
@@ -692,9 +695,13 @@ export async function handleGroupMemberRoleChangeEvent(data, opts) {
         logger.warn?.(`[group-hub] member_role_change 事件缺字段: ${JSON.stringify(ev).slice(0, 200)}`);
         return false;
     }
-    invalidateGroupApiCaches(manager, gid);
+    // 先读取缓存中的机器人自身 openid 再清缓存，方便在上下文里显式标出「本机器人」
+    const cachedBotOpenid = String((manager.groupAdmin ?? manager.mediaApi)?.peekBotState?.(gid)?.member_openid ?? '').trim();
+    invalidateGroupApiCaches(manager, gid, { devQuota: true });
     const dataDir = joinDataDir(config);
-    const memberDesc = formatMemberLabel(dataDir, gid, mid);
+    const memberDesc = cachedBotOpenid && mid === cachedBotOpenid
+        ? `本机器人(${mid})`
+        : formatMemberLabel(dataDir, gid, mid);
     const opDesc = ev.op_member_openid ? formatMemberLabel(dataDir, gid, ev.op_member_openid) : '(未知)';
     const prevRole = labelOf(ROLE_LABELS, ev.previous_member_role);
     const nextRole = labelOf(ROLE_LABELS, ev.member_role);
@@ -708,7 +715,8 @@ export async function handleGroupMemberRoleChangeEvent(data, opts) {
     const text = parts.join('\n');
     const peerRes = await silentInjectGroupPeer(manager, gid, text, logger);
     logger.info(`[group-hub] member_role_change group=${gid} member=${tail(mid)} ${String(ev.previous_member_role ?? '?')}→${String(ev.member_role ?? '?')} silent=${peerRes}`);
-    if (!(await isHubPeerOf(manager, config, 'group', gid))) {
+    // 仅当本群静默注入确实成功且本群即 Hub 群时才抑制重复投递；若活跃会话已回收（no-session），放行 notifyGroupHub 走恢复路径
+    if (!(peerRes === 'ok' && (await isHubPeerOf(manager, config, 'group', gid)))) {
         await notifyGroupHub(manager, config, logger, {
             kind: 'member_role_change',
             gid,
@@ -730,7 +738,7 @@ export async function handleGroupBotPermissionChangeEvent(data, opts) {
         logger.warn?.(`[group-hub] bot_permission_change 事件缺 group_openid: ${JSON.stringify(ev).slice(0, 200)}`);
         return false;
     }
-    invalidateGroupApiCaches(manager, gid);
+    invalidateGroupApiCaches(manager, gid, { devQuota: false });
     const dataDir = joinDataDir(config);
     const opDesc = ev.op_member_openid ? formatMemberLabel(dataDir, gid, ev.op_member_openid) : '(未知)';
     const changeDesc = Array.isArray(ev.changes) && ev.changes.length > 0
@@ -739,7 +747,7 @@ export async function handleGroupBotPermissionChangeEvent(data, opts) {
     const text = `【机器人管理权限变更】${changeDesc}（操作者: ${opDesc}）`;
     const peerRes = await silentInjectGroupPeer(manager, gid, text, logger);
     logger.info(`[group-hub] bot_permission_change group=${gid} ${changeDesc} silent=${peerRes}`);
-    if (!(await isHubPeerOf(manager, config, 'group', gid))) {
+    if (!(peerRes === 'ok' && (await isHubPeerOf(manager, config, 'group', gid)))) {
         await notifyGroupHub(manager, config, logger, {
             kind: 'bot_permission_change',
             gid,
@@ -761,7 +769,7 @@ export async function handleGroupBotRecvScopeChangeEvent(data, opts) {
         logger.warn?.(`[group-hub] bot_recv_scope_change 事件缺 group_openid: ${JSON.stringify(ev).slice(0, 200)}`);
         return false;
     }
-    invalidateGroupApiCaches(manager, gid);
+    invalidateGroupApiCaches(manager, gid, { devQuota: false });
     const dataDir = joinDataDir(config);
     const opDesc = ev.op_member_openid ? formatMemberLabel(dataDir, gid, ev.op_member_openid) : '(未知)';
     const prev = labelOf(RECV_SCOPE_LABELS, ev.previous_recv_msg_setting);
@@ -769,7 +777,7 @@ export async function handleGroupBotRecvScopeChangeEvent(data, opts) {
     const text = `【机器人收消息范围变更】由 ${prev} 变为 ${next}（操作者: ${opDesc}）`;
     const peerRes = await silentInjectGroupPeer(manager, gid, text, logger);
     logger.info(`[group-hub] bot_recv_scope_change group=${gid} ${String(ev.previous_recv_msg_setting ?? '?')}→${String(ev.recv_msg_setting ?? '?')} silent=${peerRes}`);
-    if (!(await isHubPeerOf(manager, config, 'group', gid))) {
+    if (!(peerRes === 'ok' && (await isHubPeerOf(manager, config, 'group', gid)))) {
         await notifyGroupHub(manager, config, logger, {
             kind: 'bot_recv_scope_change',
             gid,

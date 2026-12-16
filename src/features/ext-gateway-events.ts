@@ -1,5 +1,5 @@
 /**
- * ext-gateway-events.ts — QQ 网关 rawEvent 扩展订阅总线（按实例 settingsNs + appId 隔离）
+ * ext-gateway-events.ts — QQ 网关 rawEvent 扩展订阅总线（按实例 settingsNs 隔离）
  *
  * 背景：QQ 官方新增事件（如 GROUP_MEMBER_ROLE_CHANGE / GROUP_BOT_PERMISSION_CHANGE 等）
  * 经 SDK `bot.on('rawEvent')` 透传到插件，此前扩展只能看到 DSH 宿主的 `session/event`，
@@ -8,10 +8,12 @@
  * 设计约束（遵循 docs/MAINTAINER-NOTES.md §26.3 多实例分桶铁律）：
  *  - **不以 `dataRoot` 作为主键**：同 profile 下多台机器人未单独配 `dataRoot` 时共用 `{cwd}/dshqqbot`，
  *    只按 `dataRoot` 分桶会导致 A 机器人的网关事件串到 B 机器人的扩展里；
- *  - 优先按 `settingsNs + appId` 组合键分桶（每实例天然唯一），仅在无 `settingsNs/appId` 的
- *    简单调用方/单测场景回退到规范化 `dataRoot`；
- *  - 支持 `ownerToken` 代次标识：网关重建/卸载时只清自己这一代，不误杀新网关刚挂上的监听；
- *  - 派发时先拍快照 + 逐个 try/catch + Promise 拒绝兜底，单个扩展异常绝不影响内置处理与其他扩展。
+ *  - 主键为实例级 `settingsNs`（全插件唯一实例槽，与 `session-registry` / `schedule-store` / `qq-approval` 同口径；
+ *    无 `settingsNs` 时回退 `appId`，再无则回退规范化 `dataRoot`），消除某侧漏传 `appId` 导致静默不同桶的风险；
+ *  - 支持 `ownerToken` 代次标识 + 活跃网关默认 `activeOwnerByKey`：即使 `tools/` / `commands/` / `inbound/` 等
+ *    非 hook 扩展未显式传 `ownerToken`，也会自动绑定当前网关代次并在热重建/卸载时统一回收；
+ *  - 单桶监听数上限保护（`MAX_LISTENERS_PER_BUCKET = 128`），防止扩展重复注册导致无界泄漏；
+ *  - 派发时先拍快照 + 每次调用前复核 `set.has(entry)`（防先执行者同步退订后者仍触发）+ 同步/异步异常隔离。
  */
 import type { Logger } from '../types.js';
 
@@ -19,7 +21,7 @@ export type GatewayEventHandler = (eventType: string, data: unknown) => unknown 
 
 /**
  * 实例隔离作用域：
- *  - 推荐传对象 `{ settingsNs, appId, dataRoot }`（主键为 `settingsNs + appId`，彻底防共享 dataRoot 串台）；
+ *  - 推荐传对象 `{ settingsNs, appId, dataRoot }`（主键 `settingsNs`，其次 `appId`，最后 `dataRoot`）；
  *  - 传纯字符串时视作 `{ dataRoot }`（兼容简单调用与单测）。
  */
 export type GatewayEventScope =
@@ -38,6 +40,9 @@ interface ListenerEntry {
   logger?: Logger;
 }
 
+/** 单实例桶允许挂接的最大监听器数（防御工具/入站扩展在每次触发时重复注册未退订导致泄漏） */
+export const MAX_LISTENERS_PER_BUCKET = 128;
+
 function normRoot(dataRoot: string | undefined): string {
   const raw = String(dataRoot ?? '').trim();
   if (!raw) return '';
@@ -45,7 +50,7 @@ function normRoot(dataRoot: string | undefined): string {
   return raw.replace(/[\\/]+/g, '/').replace(/\/+$/, '').toLowerCase();
 }
 
-/** 计算网关事件总线的实例分桶键（优先 settingsNs + appId，无实例标识时再回退 dataRoot）。 */
+/** 计算网关事件总线的实例分桶键（优先 settingsNs，其次 appId，最后 dataRoot）。 */
 export function resolveGatewayEventBucketKey(scope: GatewayEventScope | undefined): string {
   if (typeof scope === 'string') {
     const r = normRoot(scope);
@@ -53,10 +58,9 @@ export function resolveGatewayEventBucketKey(scope: GatewayEventScope | undefine
   }
   if (!scope || typeof scope !== 'object') return '';
   const ns = String(scope.settingsNs ?? '').trim();
+  if (ns) return `ns:${ns}`;
   const appId = String(scope.appId ?? '').trim();
-  if (ns || appId) {
-    return `inst:${ns}|${appId}`;
-  }
+  if (appId) return `app:${appId}`;
   const r = normRoot(scope.dataRoot);
   return r ? `root:${r}` : '';
 }
@@ -74,6 +78,16 @@ function parseTypes(types: string | string[]): Set<string> | '*' | null {
 }
 
 const buckets = new Map<string, Set<ListenerEntry>>();
+/** 当前活跃网关代次表：供 tools/commands/inbound 等非 hook 订阅自动绑进网关生命周期 */
+const activeOwnerByKey = new Map<string, unknown>();
+
+/** 登记指定实例当前活跃的网关代次（bootstrapGateway 启动时调用）。 */
+export function setActiveGatewayOwner(scope: GatewayEventScope, ownerToken: unknown): void {
+  const key = resolveGatewayEventBucketKey(scope);
+  if (!key) return;
+  if (ownerToken === undefined) activeOwnerByKey.delete(key);
+  else activeOwnerByKey.set(key, ownerToken);
+}
 
 /**
  * 订阅指定实例的 QQ 网关 rawEvent。
@@ -97,10 +111,18 @@ export function registerGatewayEventListener(
     set = new Set();
     buckets.set(key, set);
   }
+  if (set.size >= MAX_LISTENERS_PER_BUCKET) {
+    const tag = opts?.label ? `[ext-gw:${opts.label}]` : '[ext-gw]';
+    opts?.logger?.warn?.(
+      `${tag} 实例(${key}) 网关事件监听数已达上限 ${MAX_LISTENERS_PER_BUCKET}，拒绝继续注册（请检查是否漏调 off()）`,
+    );
+    return () => { /* noop */ };
+  }
+  const effectiveOwner = opts?.ownerToken !== undefined ? opts.ownerToken : activeOwnerByKey.get(key);
   const entry: ListenerEntry = {
     types: parsed,
     handler,
-    ownerToken: opts?.ownerToken,
+    ownerToken: effectiveOwner,
     label: opts?.label,
     logger: opts?.logger,
   };
@@ -134,6 +156,8 @@ export function dispatchGatewayEvent(
   const snapshot = [...set];
   let matched = 0;
   for (const entry of snapshot) {
+    // 防止同轮靠前的监听器同步退订了后续监听器，仍被旧快照触发
+    if (!set.has(entry)) continue;
     if (entry.types !== '*' && !entry.types.has(et)) continue;
     matched += 1;
     const log = entry.logger ?? logger;
@@ -154,11 +178,17 @@ export function dispatchGatewayEvent(
 
 /**
  * 清理指定实例的扩展网关监听器。
- * 传入 `ownerToken` 时仅清理归属该代次的监听（热重启防误杀新代）；不传则清理整个实例桶。
+ * 传入 `ownerToken` 时仅清理归属该代次的监听（热重启防误杀新代），并在活跃代次仍为该 token 时清除活跃登记；
+ * 不传则清理整个实例桶与活跃代次登记。
  */
 export function clearGatewayEventListeners(scope: GatewayEventScope, ownerToken?: unknown): number {
   const key = resolveGatewayEventBucketKey(scope);
   if (!key) return 0;
+  if (ownerToken === undefined) {
+    activeOwnerByKey.delete(key);
+  } else if (activeOwnerByKey.get(key) === ownerToken) {
+    activeOwnerByKey.delete(key);
+  }
   const set = buckets.get(key);
   if (!set || set.size === 0) return 0;
   if (ownerToken === undefined) {

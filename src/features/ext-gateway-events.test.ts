@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   clearGatewayEventListeners,
   dispatchGatewayEvent,
   registerGatewayEventListener,
+  setActiveGatewayOwner,
 } from './ext-gateway-events.js';
 import { makeExtCaps } from './ext-capabilities.js';
 import { disposeStartupHooks, runStartupHooks } from './ext-hooks.js';
@@ -224,5 +225,80 @@ describe('caps.silentTo 与 hooks caps.onGatewayEvent 集成', () => {
       off1();
       off2();
     }
+  });
+
+  it('非 hook 订阅自动继承活跃网关 ownerToken，热重建清理旧代不误伤新代；同批靠前监听退订后者不触发', () => {
+    const scope = { settingsNs: 'im-qqbot-gen-test', appId: '190099', dataRoot: 'D:\\tmp\\gen-test' };
+    const gen1 = { gen: 1 };
+    const gen2 = { gen: 2 };
+    const hits: string[] = [];
+
+    setActiveGatewayOwner(scope, gen1);
+    const caps1 = makeExtCaps({
+      settingsNs: scope.settingsNs,
+      appId: scope.appId,
+      dataRoot: scope.dataRoot,
+      logger: { info() {}, warn() {}, error() {}, debug() {} },
+    });
+    let offB: () => void = () => {};
+    caps1.onGatewayEvent('GROUP_MEMBER_ROLE_CHANGE', () => {
+      hits.push('g1-A');
+      offB(); // 同步退订同批后续监听 B
+    });
+    offB = caps1.onGatewayEvent('GROUP_MEMBER_ROLE_CHANGE', () => {
+      hits.push('g1-B');
+    });
+
+    dispatchGatewayEvent(scope, 'GROUP_MEMBER_ROLE_CHANGE', {});
+    expect(hits).toEqual(['g1-A']); // B 被同步退订后本轮不再触发
+
+    // 网关重建：登记 gen2 并拆除 gen1 → gen1 的非 hook 监听应自动清掉，gen2 保留
+    setActiveGatewayOwner(scope, gen2);
+    const caps2 = makeExtCaps({
+      settingsNs: scope.settingsNs,
+      appId: scope.appId,
+      dataRoot: scope.dataRoot,
+      logger: { info() {}, warn() {}, error() {}, debug() {} },
+    });
+    caps2.onGatewayEvent('GROUP_MEMBER_ROLE_CHANGE', () => { hits.push('g2'); });
+
+    clearGatewayEventListeners(scope, gen1);
+    dispatchGatewayEvent(scope, 'GROUP_MEMBER_ROLE_CHANGE', {});
+    expect(hits).toEqual(['g1-A', 'g2']);
+
+    clearGatewayEventListeners(scope);
+  });
+
+  it('silentTo 参数转换抛错与 onGatewayEvent 回调异常均返回降级结果并写入 ext-deliver.log', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'qqbot-caps-log-'));
+    dirs.push(dir);
+    const scope = { settingsNs: 'im-qqbot-log-test', appId: '190088', dataRoot: dir };
+    const caps = makeExtCaps({
+      settingsNs: scope.settingsNs,
+      appId: scope.appId,
+      dataRoot: dir,
+      logger: { info() {}, warn() {}, error() {}, debug() {} },
+    });
+
+    // ① 恶意对象 peerId.toString() 抛错 → 不 reject、返回 false 并留痕
+    const badPeer = { toString() { throw new Error('boom-peer'); } } as unknown as string;
+    expect(await caps.silentTo('group', badPeer, 'hello')).toBe(false);
+
+    // ② onGatewayEvent 回调同步抛错与异步 reject → 总线隔离且写入 ext-deliver.log
+    const off1 = caps.onGatewayEvent('GROUP_MEMBER_ROLE_CHANGE', () => { throw new Error('cb-sync-err'); });
+    const off2 = caps.onGatewayEvent('GROUP_MEMBER_ROLE_CHANGE', async () => { throw new Error('cb-async-err'); });
+    try {
+      dispatchGatewayEvent(scope, 'GROUP_MEMBER_ROLE_CHANGE', {});
+      await new Promise((r) => setTimeout(r, 30));
+    } finally {
+      off1();
+      off2();
+      clearGatewayEventListeners(scope);
+    }
+
+    const logContent = readFileSync(join(dir, '.qqbot', 'ext-deliver.log'), 'utf8');
+    expect(logContent).toContain('boom-peer');
+    expect(logContent).toContain('cb-sync-err');
+    expect(logContent).toContain('cb-async-err');
   });
 });

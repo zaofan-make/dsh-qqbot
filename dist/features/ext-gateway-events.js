@@ -1,3 +1,5 @@
+/** 单实例桶允许挂接的最大监听器数（防御工具/入站扩展在每次触发时重复注册未退订导致泄漏） */
+export const MAX_LISTENERS_PER_BUCKET = 128;
 function normRoot(dataRoot) {
     const raw = String(dataRoot ?? '').trim();
     if (!raw)
@@ -6,7 +8,7 @@ function normRoot(dataRoot) {
         return raw.replace(/\/+$/, '');
     return raw.replace(/[\\/]+/g, '/').replace(/\/+$/, '').toLowerCase();
 }
-/** 计算网关事件总线的实例分桶键（优先 settingsNs + appId，无实例标识时再回退 dataRoot）。 */
+/** 计算网关事件总线的实例分桶键（优先 settingsNs，其次 appId，最后 dataRoot）。 */
 export function resolveGatewayEventBucketKey(scope) {
     if (typeof scope === 'string') {
         const r = normRoot(scope);
@@ -15,10 +17,11 @@ export function resolveGatewayEventBucketKey(scope) {
     if (!scope || typeof scope !== 'object')
         return '';
     const ns = String(scope.settingsNs ?? '').trim();
+    if (ns)
+        return `ns:${ns}`;
     const appId = String(scope.appId ?? '').trim();
-    if (ns || appId) {
-        return `inst:${ns}|${appId}`;
-    }
+    if (appId)
+        return `app:${appId}`;
     const r = normRoot(scope.dataRoot);
     return r ? `root:${r}` : '';
 }
@@ -36,6 +39,18 @@ function parseTypes(types) {
     return out.size > 0 ? out : null;
 }
 const buckets = new Map();
+/** 当前活跃网关代次表：供 tools/commands/inbound 等非 hook 订阅自动绑进网关生命周期 */
+const activeOwnerByKey = new Map();
+/** 登记指定实例当前活跃的网关代次（bootstrapGateway 启动时调用）。 */
+export function setActiveGatewayOwner(scope, ownerToken) {
+    const key = resolveGatewayEventBucketKey(scope);
+    if (!key)
+        return;
+    if (ownerToken === undefined)
+        activeOwnerByKey.delete(key);
+    else
+        activeOwnerByKey.set(key, ownerToken);
+}
 /**
  * 订阅指定实例的 QQ 网关 rawEvent。
  * @param scope 实例标识 `{ settingsNs, appId, dataRoot }`（或兼容单测的 dataRoot 字符串）
@@ -53,10 +68,16 @@ export function registerGatewayEventListener(scope, types, handler, opts) {
         set = new Set();
         buckets.set(key, set);
     }
+    if (set.size >= MAX_LISTENERS_PER_BUCKET) {
+        const tag = opts?.label ? `[ext-gw:${opts.label}]` : '[ext-gw]';
+        opts?.logger?.warn?.(`${tag} 实例(${key}) 网关事件监听数已达上限 ${MAX_LISTENERS_PER_BUCKET}，拒绝继续注册（请检查是否漏调 off()）`);
+        return () => { };
+    }
+    const effectiveOwner = opts?.ownerToken !== undefined ? opts.ownerToken : activeOwnerByKey.get(key);
     const entry = {
         types: parsed,
         handler,
-        ownerToken: opts?.ownerToken,
+        ownerToken: effectiveOwner,
         label: opts?.label,
         logger: opts?.logger,
     };
@@ -87,6 +108,9 @@ export function dispatchGatewayEvent(scope, eventType, data, logger) {
     const snapshot = [...set];
     let matched = 0;
     for (const entry of snapshot) {
+        // 防止同轮靠前的监听器同步退订了后续监听器，仍被旧快照触发
+        if (!set.has(entry))
+            continue;
         if (entry.types !== '*' && !entry.types.has(et))
             continue;
         matched += 1;
@@ -108,12 +132,19 @@ export function dispatchGatewayEvent(scope, eventType, data, logger) {
 }
 /**
  * 清理指定实例的扩展网关监听器。
- * 传入 `ownerToken` 时仅清理归属该代次的监听（热重启防误杀新代）；不传则清理整个实例桶。
+ * 传入 `ownerToken` 时仅清理归属该代次的监听（热重启防误杀新代），并在活跃代次仍为该 token 时清除活跃登记；
+ * 不传则清理整个实例桶与活跃代次登记。
  */
 export function clearGatewayEventListeners(scope, ownerToken) {
     const key = resolveGatewayEventBucketKey(scope);
     if (!key)
         return 0;
+    if (ownerToken === undefined) {
+        activeOwnerByKey.delete(key);
+    }
+    else if (activeOwnerByKey.get(key) === ownerToken) {
+        activeOwnerByKey.delete(key);
+    }
     const set = buckets.get(key);
     if (!set || set.size === 0)
         return 0;

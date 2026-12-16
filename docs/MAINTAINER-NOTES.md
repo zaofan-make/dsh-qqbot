@@ -6186,8 +6186,9 @@ getAll(scope) {
   - 收到事件后立即失效 `manager.groupAdmin` 与 `manager.mediaApi` 两端该群的 `botState` 与开发者高配额探测缓存；
   - 通过 `safeAppendUserMessage()` 向该群活跃会话上下文**静默注入**一条可读提示（如 `【群成员身份变更】XXX 由 普通成员 变为 管理员（操作者: YYY）`，附管理员权限快照），不唤醒 LLM、不额外消耗 token；同时转发群管 Hub（若本群即 Hub 群则不重复注入）。
 - **`owners[0]` 自动探测 50→48 条高被动配额**（`src/api/group-admin.ts` + `src/transport/outbound.ts`）：
-  - 基于同机器人下同一用户的群 openid 与私聊 openid 相同的实测事实，`maxPassiveFor` 在显式配置 `highPassiveQuotaGroups` 未命中时，使用 `groupAdmin.owners[0]` 后台异步探测：先查 `GET /v2/groups/{gid}/info`（30 QPS）比对 `owner_openid`，再视权限试探 `GET /v2/groups/{gid}/members/{owner0}` 判 `owner`/`admin`；
-  - 具备端点级 `11253`/`11703` 30 分钟冷却、每群 10 分钟缓存、单飞防重、`devQuotaReqGen` + `devQuotaGroupGen` 防旧回包覆盖失效；收到 `GROUP_MEMBER_ROLE_CHANGE` 时实时失效。
+  - 基于同机器人下同一用户的群 openid 与私聊 openid 相同的实测事实，`maxPassiveFor` 在显式配置 `highPassiveQuotaGroups` 未命中时，默认把 `groupAdmin.owners[0]` 当作开发者后台异步探测：先查 `GET /v2/groups/{gid}/info`（30 QPS）比对 `owner_openid`，再视权限试探 `GET /v2/groups/{gid}/members/{owner0}` 判 `owner`/`admin`；
+  - **兜底防错**：若因 `owners[0]` 非开放平台开发者导致第 6 条被动回复撞平台超限被拒（`40034005`/`304023`/`304103` 等），`bootstrap.ts` 在去掉 `msgId` 主动重试保消息不丢的同时，立即调用 `markDeveloperHighQuotaRejected()` 将该群回落 5 条上限并冷却 30 分钟；
+  - 具备端点级 `11253`/`11703` 30 分钟冷却（成功回包自动复位冷却）、每群 10 分钟确凿缓存 / 60 秒临时失败缓存（仅确认群主或 `/members` 成功才标 `definitive`）、单飞防重、`devQuotaReqGen` + `devQuotaGroupGen` 防止旧响应覆写；收到 `GROUP_MEMBER_ROLE_CHANGE` 时同步清缓存与在途单飞表。
 - **扩展契约两大能力补齐**（`src/features/ext-gateway-events.ts` + `src/features/ext-capabilities.ts` + `src/features/ext-hooks.ts` + `src/gateway/bootstrap.ts`）：
-  - `caps.onGatewayEvent(types, handler)`：允许扩展按事件名/数组/`'*'` 订阅本实例的 QQ 网关 `rawEvent`（遵循 §26.3 多实例铁律，以 **`settingsNs + appId`** 为主键隔离——即使同 profile 多台机器人共享默认 `dataRoot` 也不串台；支持 `ownerToken` 换代清理、在 `hooks` 中自动挂进 `registerDispose`、单扩展同步/异步异常隔离）；
-  - `caps.silentTo(scope, peerId, text)`：向指定活跃 QQ 会话静默注入上下文（优先走宿主绑定的实例 manager，兜底查 `session-registry` 也优先按 `settingsNs`/`appId` 锁定且对同 `dataRoot` 多实例 fail-closed；回合安全、不唤醒 LLM，失败记 `noteDeliver('silentTo', false, err)`）。
+  - `caps.onGatewayEvent(types, handler)`：允许扩展按事件名/数组/`'*'` 订阅本实例的 QQ 网关 `rawEvent`（遵循 §26.3 多实例铁律，以 **`settingsNs`** 为主键隔离——即使同 profile 多台机器人共享默认 `dataRoot` 也不串台；通过 `setActiveGatewayOwner` 使非 hook 订阅也能随网关代次统一回收，并设单桶 128 条上限；回调异常写入 `noteDeliver` 并完全隔离）；
+  - `caps.silentTo(scope, peerId, text)`：向指定活跃 QQ 会话静默注入上下文（优先走宿主绑定的实例 manager，兜底查 `session-registry` 指定 `explicitNs` 时严格只匹配该命名空间不跨 ns 借用 `appId`，对同 `dataRoot` 多实例 fail-closed；参数异常与失败路径均记 `noteDeliver('silentTo', false, err)`）。

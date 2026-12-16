@@ -54,7 +54,7 @@ import {
   handleGroupBotRecvScopeChangeEvent,
   safeAppendUserMessage,
 } from '../features/group-hub.js';
-import { dispatchGatewayEvent, clearGatewayEventListeners } from '../features/ext-gateway-events.js';
+import { dispatchGatewayEvent, clearGatewayEventListeners, setActiveGatewayOwner } from '../features/ext-gateway-events.js';
 import type { InteractionAckCode } from '../api/group-admin.js';
 import { registerSessionManager, setBotOnline } from '../features/session-registry.js';
 import { BotplayController, registerBotplayController, setBotplayTriggerImpl, setBotplayCatalogImpl } from '../features/botplay.js';
@@ -185,12 +185,14 @@ export async function bootstrapGateway(
   } catch { /* ignore */ }
   // 实例标识(settingsNs), 全 bootstrap 共用: 注册表按 ns 隔离(B类修复 2026-09-11)
   const myNs = (config as { settingsNs?: string }).settingsNs?.trim() || 'im-qqbot';
-  // QQ 网关事件扩展总线实例作用域（§26.3：以 settingsNs + appId 为主键，避免共享 dataRoot 串台）
+  // QQ 网关事件扩展总线实例作用域（§26.3：以 settingsNs 为主键，避免共享 dataRoot 串台）
   const gwEventScope = {
     settingsNs: myNs,
     appId: String(config.appId ?? '').trim(),
     dataRoot: dataRootOf(config),
   };
+  // 登记本代活跃网关 ownerToken：使 tools/commands/inbound 等非 hook 订阅也能随本代网关拆除统一回收
+  setActiveGatewayOwner(gwEventScope, hookOwner);
   // ★ 2026-10-06 诊断日志总开关（默认关）：开了才写 {DSH_HOME|~/.dsh}/*.log。
   //   以前各功能各写各的、零上限（contextless-trace 涨到 25MB），现在统一走 shared/diag.ts。
   //   也可用环境变量 DSH_QQBOT_DIAG=1 临时打开。
@@ -673,6 +675,35 @@ export async function bootstrapGateway(
     );
   };
 
+  /**
+   * owners[0] 自动高配额兜底防错：
+   * 默认把 owners[0] 当开发者探测 50→48 条被动额度；若某群实际未获 50 条资格
+   * （例如 owners[0] 只是群管而非开放平台开发者），被动回复撞上限被拒时立刻回落 5 条并冷却 30 分钟。
+   */
+  const maybeDowngradeAutoHighQuota = (
+    target: { scope?: string; targetId?: string; msgId?: string },
+    errText: string,
+  ): void => {
+    if (target.scope !== 'group' || !target.targetId || !target.msgId) return;
+    if (!/(?:40034005|40054005|304023|304103|被动.*(?:上限|超限|次数|限制)|回复次数|passive.*limit|msg.*limit|exceed)/i.test(errText)) {
+      return;
+    }
+    const explicit = config.highPassiveQuotaGroups;
+    if (Array.isArray(explicit) && (explicit.includes('*') || explicit.includes(target.targetId))) {
+      return;
+    }
+    const owner0 = String(manager.adminOwners?.()?.[0] ?? '').trim();
+    if (!owner0) return;
+    const primaryApi = manager.groupAdmin ?? manager.mediaApi;
+    if (primaryApi?.peekDeveloperHighQuota?.(target.targetId, owner0) !== true) return;
+    for (const api of [manager.groupAdmin, manager.mediaApi]) {
+      try { api?.markDeveloperHighQuotaRejected?.(target.targetId, owner0); } catch { /* ignore */ }
+    }
+    logger.warn(
+      `[im-qqbot] 群 ${target.targetId} 基于 owners[0] 自动放宽的 48 条被动额度被平台拒绝(${errText}) → 已自动回落 5 条上限冷却 30 分钟（请确认 owners[0] 为机器人开发者本人，或显式配置 highPassiveQuotaGroups）`,
+    );
+  };
+
   const sender: QQBotSender = {
     sendMarkdown: async (target, content) => {
       // ★ 2026-12-06（审计 1.3）：`rawText` 必须提到 try 外面 —— catch 里的整条降级链
@@ -740,6 +771,7 @@ export async function bootstrapGateway(
         );
 
         // ── ① 被动回复锚点(msgId / eventId) 被拒 → 去掉锚点转主动重试 ────────
+        maybeDowngradeAutoHighQuota(target, firstErr);
         let plainTarget: typeof target = target;
         if (target.msgId || target.eventId) {
           if (triedPlainPassive) {
@@ -900,6 +932,7 @@ export async function bootstrapGateway(
         const firstErr = err instanceof Error ? err.message : String(err);
         // 表情包闸门是"我们自己不放"，重试没意义
         if (err instanceof StickerGateDenied) throw err;
+        maybeDowngradeAutoHighQuota(target, firstErr);
         // ★ 2026-12-08（CodeRabbit Outside diff）：**两种锚点都不存在**才算"本来就是主动"。
         //   交互回执（提问卡/扩展按钮）只有 `eventId`：被平台拒了也得走去锚点重试那条路，
         //   否则这里直接 throw —— 回执永远送不到，而且宿主侧只留一行"主动失败"，看不出来。
@@ -1176,12 +1209,14 @@ export async function bootstrapGateway(
       if (r.total > 0) {
         logger.info(`[im-qqbot] 启动钩子: ${r.total} 个（成功 ${r.ok} / 失败 ${r.failed} / 超时 ${r.timedOut}）`);
       }
-      // ★ 4.2：跑的过程中被拆了 → 立刻补一次清理（只清**自己这一代**，不误杀新网关）
+      // ★ 4.2：跑的过程中被拆了 → 立刻补一次清理（只清**自己这一代**，不误杀新网关；两处独立 try 互不阻断）
       if (gatewayDisposed && !disposedAtStart) {
         try {
           await hooks.disposeStartupHooks(logger, dataRootOf(config), hookOwner);
-          clearGatewayEventListeners(gwEventScope, hookOwner);
           logger.info('[im-qqbot] 启动钩子跑完时网关已拆 → 已补清理（本代）');
+        } catch { /* 清理失败只告警 */ }
+        try {
+          clearGatewayEventListeners(gwEventScope, hookOwner);
         } catch { /* 清理失败只告警 */ }
       }
     } catch (err) {

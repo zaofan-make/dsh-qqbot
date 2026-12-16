@@ -268,7 +268,7 @@ export declare class GroupAdminClient {
     }): Promise<ApiResult<BotGroupState>>;
     /** 同步读取缓存中的群内机器人状态（出站热路径不阻塞）；未命中或负缓存期返回 undefined */
     peekBotState(gid: string): BotGroupState | undefined;
-    /** 收到群状态/角色/权限变更事件时失效该群 bot_state 缓存并推进代次，防止在途旧响应回写 */
+    /** 收到群状态/角色/权限变更事件时失效该群 bot_state 缓存并推进代次，同时移除在途单飞防止复用到变更前请求 */
     invalidateBotState(gid: string): void;
     /** 同步读取缓存中的开发者群高配额资格（出站热路径不阻塞）；未命中或已过期返回 undefined */
     peekDeveloperHighQuota(gid: string, ownerOpenid: string): boolean | undefined;
@@ -281,8 +281,13 @@ export declare class GroupAdminClient {
     probeDeveloperHighQuota(gid: string, ownerOpenid: string, opts?: {
         force?: boolean;
     }): Promise<boolean>;
-    /** 收到 GROUP_MEMBER_ROLE_CHANGE 等事件时失效指定群的开发者高配额探测缓存 */
+    /** 收到 GROUP_MEMBER_ROLE_CHANGE 等事件时失效指定群的开发者高配额探测缓存与在途单飞 */
     invalidateDeveloperHighQuota(gid: string): void;
+    /**
+     * 兜底防错：当基于 owners[0] 自动放宽至 48 条后，平台实际以被动回复次数超限拒绝该群时，
+     * 立即将该群高配额探测结果降级为 false 并冷却 30 分钟（回落 5 条上限），防止 owners[0] 非开发者导致持续撞限。
+     */
+    markDeveloperHighQuotaRejected(gid: string, ownerOpenid: string): void;
     /**
      * 私聊「对方正在输入…」状态（POST /v2/users/{user_openid}/messages，msg_type=6 + input_notify）。
      * input_second 最长 60s；尽力通知型接口，不走 429/5xx 长时间退避重试。

@@ -269,6 +269,7 @@ describe('OutboundRouter API v2 Phase 1 (58m window / admin 48x / C2C typing)', 
     });
     let probed = false;
     const probeDeveloperHighQuota = vi.fn(async () => {
+      await Promise.resolve();
       probed = true;
       return true;
     });

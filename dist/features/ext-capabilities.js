@@ -883,11 +883,28 @@ export function makeExtCaps(deps) {
             }
         },
         silentTo: async (scope, peerId, text) => {
-            const t = String(text ?? '').trim();
-            const sc = scope === 'group' || scope === 'c2c' ? scope : '';
-            const pid = String(peerId ?? '').trim();
+            let t = '';
+            let sc = '';
+            let pid = '';
+            try {
+                t = String(text ?? '').trim();
+                sc = scope === 'group' || scope === 'c2c' ? scope : '';
+                pid = String(peerId ?? '').trim();
+            }
+            catch (err) {
+                warn('silentTo(args)', err);
+                noteDeliver('silentTo', false, err);
+                return false;
+            }
             if (!t || !sc || !pid) {
-                noteDeliver('silentTo', false, new Error(`参数非法 scope=${String(scope ?? '')} peerId=${pid || '(空)'}`));
+                let scopeDesc = '';
+                try {
+                    scopeDesc = String(scope ?? '');
+                }
+                catch {
+                    scopeDesc = '(不可序列化)';
+                }
+                noteDeliver('silentTo', false, new Error(`参数非法 scope=${scopeDesc} peerId=${pid || '(空)'}`));
                 return false;
             }
             // ① 宿主显式注入的优先（天然绑定当前实例 manager，绝不跨实例串台）
@@ -906,8 +923,8 @@ export function makeExtCaps(deps) {
                 }
             }
             // ② 兜底：经 session-registry 反查已活跃的会话记录，走 safeAppendUserMessage（回合安全、不唤醒）
-            //    多实例隔离（§26.3/§26.4）：优先按 settingsNs / appId 精确锁定实例；
-            //    仅剩 dataRoot 时若同 dataRoot 命中多个实例，遵循 fail-closed 绝不误投到其它机器人。
+            //    多实例隔离（§26.3/§26.4）：指定了 explicitNs 时严格只匹配该 settingsNs（不跨 ns 按 appId 借用其它实例）；
+            //    无 explicitNs 时按 appId 匹配；仅剩 dataRoot 且命中多个实例时 fail-closed。
             try {
                 const reg = await import('./session-registry.js');
                 let rec;
@@ -925,15 +942,14 @@ export function makeExtCaps(deps) {
                     }
                     if (!rec) {
                         const allMgrs = typeof reg.managersOf === 'function' ? reg.managersOf() : [];
-                        let ownMgr = allMgrs.find((m) => {
-                            const mAny = m;
-                            if (explicitNs && String(mAny.settingsNs ?? '') === explicitNs)
-                                return true;
-                            if (appId && String(mAny.config?.appId ?? '') === appId)
-                                return true;
-                            return false;
-                        });
-                        if (!ownMgr && !explicitNs && !appId && wantRoot) {
+                        let ownMgr;
+                        if (explicitNs) {
+                            ownMgr = allMgrs.find((m) => String(m.settingsNs ?? '') === explicitNs);
+                        }
+                        else if (appId) {
+                            ownMgr = allMgrs.find((m) => String(m.config?.appId ?? '') === appId);
+                        }
+                        else if (wantRoot) {
                             const byRoot = allMgrs.filter((m) => {
                                 const mAny = m;
                                 if (!mAny.dataRoot)
@@ -980,9 +996,26 @@ export function makeExtCaps(deps) {
                 noteDeliver('onGatewayEvent', false, new Error('types 不能为空'));
                 return () => { };
             }
+            // 两个注册出口共用包装器：回调同步抛错或异步 reject 均写入 ext-deliver.log，同时保留总线异常隔离
+            const wrappedHandler = (eventType, data) => {
+                try {
+                    const ret = handler(eventType, data);
+                    if (ret && typeof ret.then === 'function') {
+                        return Promise.resolve(ret).catch((err) => {
+                            noteDeliver(`onGatewayEvent:${eventType}`, false, err);
+                            throw err;
+                        });
+                    }
+                    return ret;
+                }
+                catch (err) {
+                    noteDeliver(`onGatewayEvent:${eventType}`, false, err);
+                    throw err;
+                }
+            };
             if (typeof deps.onGatewayEvent === 'function') {
                 try {
-                    return deps.onGatewayEvent(types, handler);
+                    return deps.onGatewayEvent(types, wrappedHandler);
                 }
                 catch (err) {
                     warn('onGatewayEvent(deps)', err);
@@ -998,7 +1031,7 @@ export function makeExtCaps(deps) {
                 return () => { };
             }
             try {
-                return registerGatewayEventListener({ settingsNs: effectiveNs, appId, dataRoot: rawRoot }, types, handler, {
+                return registerGatewayEventListener({ settingsNs: effectiveNs, appId, dataRoot: rawRoot }, types, wrappedHandler, {
                     logger,
                     label: selfNow() || kind || 'ext',
                 });

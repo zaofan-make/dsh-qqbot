@@ -643,13 +643,14 @@ export class GroupAdminClient {
         const hit = this.botStateCache.get(String(gid ?? '').trim());
         return hit && hit.ok && Date.now() < hit.expireAt ? hit.state : undefined;
     }
-    /** 收到群状态/角色/权限变更事件时失效该群 bot_state 缓存并推进代次，防止在途旧响应回写 */
+    /** 收到群状态/角色/权限变更事件时失效该群 bot_state 缓存并推进代次，同时移除在途单飞防止复用到变更前请求 */
     invalidateBotState(gid) {
         const id = String(gid ?? '').trim();
         if (!id)
             return;
         this.botStateReqGen.set(id, (this.botStateReqGen.get(id) ?? 0) + 1);
         this.botStateCache.delete(id);
+        this.botStateInflight.delete(id);
     }
     /** 同步读取缓存中的开发者群高配额资格（出站热路径不阻塞）；未命中或已过期返回 undefined */
     peekDeveloperHighQuota(gid, ownerOpenid) {
@@ -690,14 +691,11 @@ export class GroupAdminClient {
                 if (opts?.force || Date.now() >= this.groupInfoDeniedUntil) {
                     const infoRes = await this.getGroupInfo(g);
                     if (infoRes.ok) {
+                        this.groupInfoDeniedUntil = 0;
                         allDenied = false;
                         const groupOwner = String(infoRes.data?.owner_openid ?? '').trim();
                         if (groupOwner && groupOwner === o) {
                             highQuota = true;
-                            definitive = true;
-                        }
-                        else if (groupOwner) {
-                            // 已知群主是别人，尚需确认是否为管理员
                             definitive = true;
                         }
                     }
@@ -712,6 +710,7 @@ export class GroupAdminClient {
                 if (!highQuota && (opts?.force || Date.now() >= this.memberInfoDeniedUntil)) {
                     const memRes = await this.call('GET', `/v2/groups/${encodeURIComponent(g)}/members/${encodeURIComponent(o)}`);
                     if (memRes.ok) {
+                        this.memberInfoDeniedUntil = 0;
                         allDenied = false;
                         definitive = true;
                         const role = String(memRes.data?.member_role ?? '').trim().toLowerCase();
@@ -751,7 +750,7 @@ export class GroupAdminClient {
         }
         return p;
     }
-    /** 收到 GROUP_MEMBER_ROLE_CHANGE 等事件时失效指定群的开发者高配额探测缓存 */
+    /** 收到 GROUP_MEMBER_ROLE_CHANGE 等事件时失效指定群的开发者高配额探测缓存与在途单飞 */
     invalidateDeveloperHighQuota(gid) {
         const g = String(gid ?? '').trim();
         if (!g)
@@ -761,6 +760,31 @@ export class GroupAdminClient {
         for (const k of this.devQuotaCache.keys()) {
             if (k.startsWith(prefix))
                 this.devQuotaCache.delete(k);
+        }
+        for (const k of this.devQuotaInflight.keys()) {
+            if (k.startsWith(prefix))
+                this.devQuotaInflight.delete(k);
+        }
+    }
+    /**
+     * 兜底防错：当基于 owners[0] 自动放宽至 48 条后，平台实际以被动回复次数超限拒绝该群时，
+     * 立即将该群高配额探测结果降级为 false 并冷却 30 分钟（回落 5 条上限），防止 owners[0] 非开发者导致持续撞限。
+     */
+    markDeveloperHighQuotaRejected(gid, ownerOpenid) {
+        const g = String(gid ?? '').trim();
+        const o = String(ownerOpenid ?? '').trim();
+        if (!g || !o)
+            return;
+        const key = `${g}\u0000${o}`;
+        this.devQuotaReqGen.set(key, (this.devQuotaReqGen.get(key) ?? 0) + 1);
+        this.devQuotaInflight.delete(key);
+        this.devQuotaCache.delete(key);
+        this.devQuotaCache.set(key, { highQuota: false, expireAt: Date.now() + BOT_STATE_DENIED_TTL_MS });
+        while (this.devQuotaCache.size > DEV_QUOTA_CACHE_MAX) {
+            const oldest = this.devQuotaCache.keys().next().value;
+            if (oldest === undefined)
+                break;
+            this.devQuotaCache.delete(oldest);
         }
     }
     /**
