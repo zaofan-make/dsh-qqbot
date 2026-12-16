@@ -1119,6 +1119,13 @@ export interface ImQQBotConfig {
    *   'blocking' = 旧行为: 工具挂起等对方作答(或超时)才继续 —— 期间她动不了。
    */
   questionsMode?: 'async' | 'blocking';
+  /**
+   * 宿主 intent 特殊提问（如 CUA 电脑操作授权审批、plan-review 方案评审）的处理方式(2026-12-15, 默认 blocking):
+   *   'blocking'     = 强制阻塞等人工确认（忽略 questionsMode='async'，绝不回占位答案导致 CUA 被判 denied）
+   *   'auto-session' = 仅对 approval 授权题且由主人本人实时发起的回合自动放行「本会话允许」；群友/后台唤醒或 plan-review 仍降级为 blocking
+   *   'web-only'     = 不在 QQ 截胡，直接交还宿主原生 Web 弹窗
+   */
+  intentQuestionsMode?: 'blocking' | 'auto-session' | 'web-only';
   /** 出站模式: adaptive=适配主动(默认) / detail=详细主动(adaptive + 工具调用/结果推送) / active=旧全主动(兼容) / passive=全被动回复 / silent=完全不出站 / nothink=完全不思考(仅设置页可配) */
   outboundMode?: 'adaptive' | 'active' | 'passive' | 'detail' | 'silent' | 'nothink';
   /**
@@ -1272,6 +1279,7 @@ const ConfigSchemaRaw: Schema<ImQQBotConfig> = Schema.object({
   extMetaTool: Schema.boolean().default(true).description('扩展工具按需取用(默认开): 全局只挂一个 gain_qq_tools 元工具, 非 QQ 会话需要时自己领取(省 token); 关掉=所有 expose:all 扩展工具全量全局注册(老行为)'),
   approvalTimeoutMs: Schema.number().default(120000).description('QQ 权限申请超时(ms), 超时自动拒绝'),
   questionsMode: Schema.union(['async', 'blocking']).default('async').description('提问卡片怎么等答案: 后台(async, 默认)=卡片发出后工具立刻返回, 她能继续聊天/干活, 对方答完的答案会自动作为一条回执消息送回来(她忙就插进当前回合、空闲就唤醒她处理); 阻塞(blocking)=旧行为, 工具一直挂到对方作答或超时才继续(期间她动不了)'),
+  intentQuestionsMode: Schema.union(['blocking', 'auto-session', 'web-only']).default('blocking').description('宿主特殊提问(如 CUA 电脑操作授权、方案评审)的处理方式: 必须人工确认(blocking, 默认)=强制阻塞发 QQ 授权卡(仅主人可批, 不走后台占位); 默认放行·仅本会话(auto-session)=主人亲自触发的 CUA 授权自动回"本会话允许"(不永久记忆; 群友/后台唤醒或方案评审仍需手批); 仅 Web 端审批(web-only)=交回宿主 Web 弹窗'),
   outboundMode: Schema.union(['adaptive', 'detail', 'active', 'passive', 'silent', 'nothink']).default('adaptive').description('出站模式: 适配主动(默认)=收到新消息后前5次带msg_id被动回复, 超出/无新消息自动转主动(连发不受限); 详细主动=同适配主动 + 额外推送工具调用/工具结果到QQ(看进度, 消息更多); 被动=携带msg_id回复(连发受QQ回复同一消息上限); 完全不出站=思考但不发(静默); 完全不思考=QQ入站不唤醒LLM, 仅记录上下文(仅设置页可配, 防机器人自锁)'),
   webTurnSilent: Schema.boolean().default(false).description('web 回合静默(出站模式的附加开关): 勾上后, 在 DSH 界面里发起的回合其正文块不发到 QQ(留在 DSH); 该回合中途 QQ 有人插话则从此全部放行; 图片/文件/视频/语音与工具调用不受影响'),
   warmSessionsOnStart: Schema.boolean().default(true).description('启动时预热已知 QQ 会话(默认开): 网关起来后主动把已有会话建出来并注册扩展工具, 不用等一条入站消息; 关掉=老行为(必须等消息才恢复工具)'),

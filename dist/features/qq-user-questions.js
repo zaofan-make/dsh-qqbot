@@ -7,45 +7,173 @@ const BTN_PREFIX = 'q:';
 const CLAIM_PREFIX = 'qc:';
 /** 选项字母表(文字兜底按它映射) */
 const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
-/** QQ 卡片按钮上限: 最多 5 行, 每行 1 个选项 → 最多 5 个可点按钮 */
-const CARD_MAX_OPTIONS = 5;
+/** QQ 卡片按钮上限: 官方 API v2 最多 5 行 × 每行 5 个 = 25 个按钮 */
+const CARD_MAX_ROWS = 5;
+const CARD_MAX_COLS = 5;
 /** 单个问题的选项上限(超出交回宿主, 不接管) */
 const MAX_OPTIONS = 26;
 /** 单次提问最多接管几个问题(超出交回宿主) */
 const MAX_QUESTIONS = 5;
-/** 选项按钮 keyboard(每行1个=竖排, 字宽不截断; QQ 最多5行 → 最多5个按钮)
- *  label 带字母前缀(A. xxx) —— 与文字兜底/卡片正文的字母表对齐。
- *  permission: 群聊限定"发起对话者本人"可点(specify_user_ids=ownerId), 防群里其他人替你选 */
-function optionsKeyboard(item, token, ownerId) {
-    const shown = item.opts.slice(0, CARD_MAX_OPTIONS);
-    // ★ c2c(私聊)修复: QQ **私聊不下发 permission.type=0(指定用户)按钮** —— 客户端直接拦,
-    //   点击连 INTERACTION_CREATE 都不产生(2026-10-16 实测: 私聊里选项按钮点不动, 同一张卡上
-    //   硬编码 type=2 的抢答按钮却能点)。私聊本来只有对方一个人, 一律放成全员可点,
-    //   点击人校验由 handleInteraction 的 item.ownerId 兜底(见 "这个问题不是问你的哦~")。
-    const isC2C = String(item.peerKey ?? '').startsWith('c2c:');
-    const permission = (ownerId && !isC2C)
-        ? { type: 0, specify_user_ids: [ownerId] }
-        : { type: 2 };
-    const rows = shown.map((opt, idx) => {
-        const label = `${LETTERS[idx] ?? String(idx + 1)}. ${String(opt.label ?? '')}`.slice(0, 24);
+/** 解析宿主传入的 intent 字段（结构宽松，不抛异常） */
+function parseIntent(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+        return undefined;
+    const obj = raw;
+    const kind = typeof obj.kind === 'string' ? obj.kind.trim() : '';
+    if (!kind)
+        return undefined;
+    if (kind === 'approval') {
+        const approve = typeof obj.approve === 'string' ? obj.approve : '';
+        const reject = typeof obj.reject === 'string' ? obj.reject : '';
+        const remRaw = obj.remember && typeof obj.remember === 'object' ? obj.remember : undefined;
+        const remember = (remRaw && typeof remRaw.approve === 'string' && typeof remRaw.reject === 'string')
+            ? { approve: remRaw.approve, reject: remRaw.reject }
+            : undefined;
+        const subRaw = obj.subject && typeof obj.subject === 'object' ? obj.subject : undefined;
+        const subject = subRaw
+            ? {
+                ...(typeof subRaw.name === 'string' ? { name: subRaw.name } : {}),
+                ...(typeof subRaw.icon === 'string' ? { icon: subRaw.icon } : {}),
+            }
+            : undefined;
+        const dispRaw = obj.display && typeof obj.display === 'object' ? obj.display : undefined;
+        const strMap = (v) => {
+            if (!v || typeof v !== 'object' || Array.isArray(v))
+                return undefined;
+            const out = {};
+            for (const [k, val] of Object.entries(v)) {
+                if (typeof val === 'string')
+                    out[k] = val;
+            }
+            return Object.keys(out).length > 0 ? out : undefined;
+        };
+        const display = dispRaw
+            ? {
+                ...(strMap(dispRaw.question) ? { question: strMap(dispRaw.question) } : {}),
+                ...(strMap(dispRaw.detail) ? { detail: strMap(dispRaw.detail) } : {}),
+                ...(strMap(dispRaw.approve) ? { approve: strMap(dispRaw.approve) } : {}),
+            }
+            : undefined;
         return {
-            buttons: [{
-                    id: `${BTN_PREFIX}${item.qid}:${token}:${idx}`,
-                    render_data: { label, visited_label: label, style: 1 },
-                    action: {
-                        type: 1,
-                        permission,
-                        data: `${BTN_PREFIX}${item.qid}:${token}:${idx}`,
-                        unsupport_tips: '按钮不可用时, 发 /答 A (或 /答 你的回答)',
-                    },
-                }],
+            kind: 'approval',
+            approve,
+            reject,
+            ...(remember ? { remember } : {}),
+            ...(subject ? { subject } : {}),
+            ...(display ? { display } : {}),
+        };
+    }
+    if (kind === 'plan-review') {
+        return {
+            kind: 'plan-review',
+            approve: typeof obj.approve === 'string' ? obj.approve : '',
+            ...(typeof obj.callId === 'string' ? { callId: obj.callId } : {}),
+        };
+    }
+    return { ...obj, kind };
+}
+function isApprovalIntent(intent) {
+    return intent?.kind === 'approval';
+}
+/** 取中文优先的展示文案（display.zh > display['zh-CN'] > 原文） */
+function zhOr(map, fallback) {
+    const zh = map?.zh || map?.['zh-CN'] || map?.['zh-Hans'];
+    return (zh && zh.trim()) ? zh.trim() : fallback;
+}
+/** 给 approval 题的选项补中文展示与样式（⚠️ 绝不修改原始 label，selected 仍回传原英文） */
+function enrichOptions(rawOpts, intent) {
+    if (!isApprovalIntent(intent)) {
+        return rawOpts.map((o) => ({ label: o.label }));
+    }
+    const zhApprove = zhOr(intent.display?.approve, '本会话允许');
+    return rawOpts.map((o) => {
+        const label = o.label;
+        if (label === intent.approve) {
+            return { label, displayLabel: zhApprove, buttonLabel: `✅ ${zhApprove}`, visitedLabel: `✓ ${zhApprove}`, style: 1 };
+        }
+        if (label === intent.reject) {
+            return { label, displayLabel: '拒绝', buttonLabel: '❌ 拒绝', visitedLabel: '✓ 已拒绝', style: 0 };
+        }
+        if (intent.remember && label === intent.remember.approve) {
+            return { label, displayLabel: '始终允许', buttonLabel: '🔓 始终允许', visitedLabel: '✓ 始终允许', style: 1 };
+        }
+        if (intent.remember && label === intent.remember.reject) {
+            return { label, displayLabel: '始终拒绝', buttonLabel: '🚫 始终拒绝', visitedLabel: '✓ 始终拒绝', style: 0 };
+        }
+        return { label, displayLabel: label, buttonLabel: label, visitedLabel: label, style: 1 };
+    });
+}
+/** 统一作答者权限校验：approval 用显式白名单 allowedIds（fail-closed）；普通题沿用 ownerId */
+function isAllowedDecider(item, senderId) {
+    const s = String(senderId ?? '').trim();
+    if (item.allowedIds && item.allowedIds.size > 0) {
+        return s !== '' && item.allowedIds.has(s);
+    }
+    if (item.ownerId && s && s !== item.ownerId)
+        return false;
+    return true;
+}
+/** 卡片最多能放几个选项按钮（受 QQ 5×5=25 限制；带抢答行时留 1 行给抢答 → 4×5=20） */
+function maxCardOptionsFor(item) {
+    const hasClaim = !item.intent && Boolean(item.claimable && !item.claimed);
+    return (hasClaim ? CARD_MAX_ROWS - 1 : CARD_MAX_ROWS) * CARD_MAX_COLS;
+}
+/**
+ * 选项按钮 keyboard（遵守 QQ 官方 API v2 最多 5 行 × 每行 5 个 = 25 按钮上限）：
+ *  - `intent.kind === 'approval'`：禁用抢答；按 2 列对称排版（2 选项 1×2、4 选项 2×2），蓝/灰框区分允许与拒绝；
+ *  - 普通/plan-review：≤ 可用行数（4 或 5）保持每行 1 个竖排；超出时自动切多列网格（最多 5 列），
+ *    带抢答按钮时最多 4×5=20 选项 + 1 行抢答 = 正好 5 行；
+ *  - permission：私聊（c2c）统一 type=2（QQ 端不认 type=0），群聊按 allowedIds / ownerId 填 specify_user_ids。
+ */
+export function optionsKeyboard(item, token, ownerId) {
+    const isApproval = isApprovalIntent(item.intent);
+    const hasClaim = !item.intent && Boolean(item.claimable && !item.claimed);
+    const maxOptionRows = hasClaim ? CARD_MAX_ROWS - 1 : CARD_MAX_ROWS;
+    const maxShown = maxOptionRows * CARD_MAX_COLS;
+    const shown = item.opts.slice(0, maxShown);
+    // ★ c2c(私聊)修复: QQ **私聊不下发 permission.type=0(指定用户)按钮** —— 客户端直接拦,
+    //   点击连 INTERACTION_CREATE 都不产生(2026-10-16 实测)。私聊一律放成全员可点,
+    //   点击人校验由 handleInteraction 的 allowedIds / ownerId 兜底。
+    const isC2C = String(item.peerKey ?? '').startsWith('c2c:');
+    const specifyIds = (item.allowedIds && item.allowedIds.size > 0)
+        ? [...item.allowedIds]
+        : (ownerId ? [ownerId] : []);
+    const permission = (!isC2C && specifyIds.length > 0)
+        ? { type: 0, specify_user_ids: specifyIds }
+        : { type: 2 };
+    const perRow = isApproval
+        ? (shown.length <= 1 ? 1 : (shown.length <= 4 ? 2 : Math.min(CARD_MAX_COLS, Math.ceil(shown.length / maxOptionRows))))
+        : (shown.length <= maxOptionRows ? 1 : Math.min(CARD_MAX_COLS, Math.ceil(shown.length / maxOptionRows)));
+    const labelCap = isApproval
+        ? 20
+        : (perRow === 1 ? 24 : (perRow === 2 ? 16 : (perRow === 3 ? 12 : 8)));
+    const buttons = shown.map((opt, idx) => {
+        const letter = LETTERS[idx] ?? String(idx + 1);
+        const rawDisplay = opt.buttonLabel
+            ? `${letter}. ${opt.buttonLabel}`
+            : `${letter}. ${String(opt.displayLabel ?? opt.label ?? '')}`;
+        const label = rawDisplay.slice(0, labelCap);
+        const visitedLabel = String(opt.visitedLabel ?? label).slice(0, labelCap);
+        const style = opt.style ?? 1;
+        return {
+            id: `${BTN_PREFIX}${item.qid}:${token}:${idx}`,
+            render_data: { label, visited_label: visitedLabel, style },
+            action: {
+                type: 1,
+                permission,
+                data: `${BTN_PREFIX}${item.qid}:${token}:${idx}`,
+                unsupport_tips: isApproval
+                    ? '按钮不可用时, 发 /答 A（对应选项字母）'
+                    : '按钮不可用时, 发 /答 A (或 /答 你的回答)',
+            },
         };
     });
-    // ── 抢答按钮（2026-09-30 主人定）──────────────────────────────
-    //   放在最上面：**全员可点**（permission type 2）。谁先点谁把回答权抢走
-    //   （回调里改写 item.ownerId 并重发卡片），之后其他人再点只收到「已被 XXX 抢到」。
-    //   用途：机器人问错人 / 被问的人不在 / 想"谁先看到谁答"。
-    if (item.claimable && !item.claimed) {
+    const rows = [];
+    for (let i = 0; i < buttons.length; i += perRow) {
+        rows.push({ buttons: buttons.slice(i, i + perRow) });
+    }
+    // ── 抢答按钮（2026-09-30 主人定；intent 特殊提问禁用）────────────────────
+    if (hasClaim) {
         const claimLabel = '🙋 我来回答';
         rows.unshift({
             buttons: [{
@@ -64,22 +192,44 @@ function optionsKeyboard(item, token, ownerId) {
 }
 /** 选项字母表(卡片正文用): `A. xxx` 一行一个, 列全 */
 function optionsLines(opts, from = 0) {
-    return opts.map((o, i) => `${LETTERS[i] ?? String(i + 1)}. ${String(o?.label ?? '')}`).slice(from);
+    return opts.map((o, i) => {
+        const letter = LETTERS[i] ?? String(i + 1);
+        const disp = o?.displayLabel && o.displayLabel !== o.label
+            ? `${o.displayLabel}（${o.label}）`
+            : String(o?.label ?? '');
+        return `${letter}. ${disp}`;
+    }).slice(from);
 }
 /** 卡片/文字提示的正文 */
-function promptOf(item, timeoutMs, forCard) {
-    const header = item.header ? `**${item.header}**\n\n` : '';
+export function promptOf(item, timeoutMs, forCard) {
+    const sec = Math.ceil(timeoutMs / 1000);
+    if (isApprovalIntent(item.intent)) {
+        const subject = String(item.intent.subject?.name ?? '').trim();
+        const title = subject ? `🔐 **需要操作授权 · 「${subject}」**` : '🔐 **需要操作授权**';
+        const qText = zhOr(item.intent.display?.question, item.question);
+        const dText = zhOr(item.intent.display?.detail, item.detail);
+        const list = optionsLines(item.opts).map((l) => `  ${l}`).join('\n');
+        const tip = forCard
+            ? `⏱ ${sec} 秒内点下方按钮确认（超时将自动拒绝；点不动可发 \`/答 ${LETTERS[0] ?? 'A'}\`）`
+            : `⏱ ${sec} 秒内回复 \`/答 ${LETTERS[0] ?? 'A'}\` 确认（超时将自动拒绝）`;
+        return [title, qText, dText, list, tip].filter(Boolean).join('\n\n');
+    }
+    const headerText = item.intent?.kind === 'plan-review'
+        ? (item.header ? `📋 ${item.header}` : '📋 方案评审')
+        : item.header;
+    const header = headerText ? `**${headerText}**\n\n` : '';
     const detail = item.detail ? `\n\n${item.detail}` : '';
     const seq = item.total > 1 ? `（第 ${item.index}/${item.total} 问）` : '';
     const ask = `${header}❓ **${item.question}**${seq}${detail}`;
     const list = optionsLines(item.opts).map((l) => `  ${l}`).join('\n');
-    const point = forCard && item.opts.length <= CARD_MAX_OPTIONS
-        ? `⏱ ${Math.ceil(timeoutMs / 1000)} 秒内点下方按钮回答：`
-        : `⏱ ${Math.ceil(timeoutMs / 1000)} 秒内回答：`;
+    const maxShown = maxCardOptionsFor(item);
+    const point = forCard && item.opts.length <= maxShown
+        ? `⏱ ${sec} 秒内点下方按钮回答：`
+        : `⏱ ${sec} 秒内回答：`;
     const tips = [
         `按钮点不动或想自己打字时, 用斜杠回答: \`/答 ${LETTERS[0] ?? 'A'}\`` + (item.multiSelect ? '（多选 `/答 A,C`）' : ''),
         item.total > 1 ? `多个提问并存用 \`/答 #${item.index} 你的选择\`` : '',
-        item.opts.length > CARD_MAX_OPTIONS ? `选项超过 ${CARD_MAX_OPTIONS} 个, 第 ${CARD_MAX_OPTIONS + 1} 个起请用 \`/答 字母\` 选择` : '',
+        item.opts.length > maxShown ? `选项超过 ${maxShown} 个, 第 ${maxShown + 1} 个起请用 \`/答 字母\` 选择` : '',
         '想自由回答: `/答 你的话`（原样转给 AI）',
     ].filter(Boolean).join('；');
     return `${ask}\n\n${list}\n\n${point}\n（${tips}）`;
@@ -179,6 +329,31 @@ export function parseQuestionAnswer(raw, item) {
     if (text === '')
         return null;
     const body = text.replace(/^(选|选择|选择：|选：|答|答案[:：]?)\s*/u, '').trim();
+    if (body === '')
+        return null;
+    const norm = (s) => s.replace(/\s+/gu, '').toLowerCase();
+    // 先处理有效的单字母/纯数字位置选择（保卡片 A/B/1/2 顺序优先，例如选项为 [{label:'B'},{label:'A'}] 时 /答 A 选第 1 项）
+    const bodyUp = body.toUpperCase();
+    if (/^[A-Z]$/u.test(bodyUp)) {
+        const pos = LETTERS.indexOf(bodyUp);
+        if (pos >= 0 && pos < item.opts.length) {
+            return { kind: 'option', indices: [pos], labels: [String(item.opts[pos]?.label ?? '')] };
+        }
+    }
+    if (/^\d{1,2}$/u.test(body)) {
+        const n = Number(body);
+        if (n >= 1 && n <= item.opts.length) {
+            return { kind: 'option', indices: [n - 1], labels: [String(item.opts[n - 1]?.label ?? '')] };
+        }
+    }
+    // 再查整句是否完全匹配某个选项原文或中文展示名（支持带空格英文 label 如 "Allow for this session" / "Always allow"）
+    const wholeIdx = item.opts.findIndex((o) => {
+        const b = norm(body);
+        return norm(String(o?.label ?? '')) === b || (o?.displayLabel ? norm(o.displayLabel) === b : false);
+    });
+    if (wholeIdx >= 0) {
+        return { kind: 'option', indices: [wholeIdx], labels: [String(item.opts[wholeIdx]?.label ?? '')] };
+    }
     const tokens = body.split(/[,，、;；\s]+/u).filter((t) => t !== '');
     if (tokens.length === 0)
         return null;
@@ -194,9 +369,9 @@ export function parseQuestionAnswer(raw, item) {
             const n = Number(tok);
             return n >= 1 && n <= item.opts.length ? n - 1 : null;
         }
-        // ③ 与选项文字完全相同
-        const norm = (s) => s.replace(/\s+/gu, '').toLowerCase();
-        const i = item.opts.findIndex((o) => norm(String(o?.label ?? '')) === norm(tok));
+        // ③ 与选项文字或展示文案完全相同
+        const t = norm(tok);
+        const i = item.opts.findIndex((o) => norm(String(o?.label ?? '')) === t || (o?.displayLabel ? norm(o.displayLabel) === t : false));
         return i >= 0 ? i : null;
     };
     const indices = [];
@@ -212,6 +387,25 @@ export function parseQuestionAnswer(raw, item) {
     const picked = item.multiSelect ? indices : [indices[0]];
     return { kind: 'option', indices: picked, labels: picked.map((i) => String(item.opts[i]?.label ?? '')) };
 }
+/**
+ * 从同会话挂起问题中选出本次文字/斜杠回答对应的目标题（优先 approval 授权题，防止遗留后台普通题抢走 /答 A 或 #1）：
+ *   - `#N xxx`：先在按 approval 优先排序的列表里找 index === N（approval 优先于普通题的 #N）
+ *   - 不带 `#N`：按 approval 优先、其次 index 升序取第一题
+ */
+function selectTargetItem(items, raw) {
+    const ordered = items.slice().sort((a, b) => {
+        const pa = isApprovalIntent(a.intent) ? 0 : 1;
+        const pb = isApprovalIntent(b.intent) ? 0 : 1;
+        return pa !== pb ? pa - pb : a.index - b.index;
+    });
+    const seq = /^#\s*(\d{1,2})\s*([\s\S]*)$/u.exec(raw);
+    if (seq) {
+        const want = Number(seq[1]);
+        const body = String(seq[2] ?? '').trim();
+        return { target: ordered.find((p) => p.index === want), body, wantIndex: want };
+    }
+    return { target: ordered[0], body: raw };
+}
 export class QqUserQuestionsController {
     manager;
     sender;
@@ -219,6 +413,7 @@ export class QqUserQuestionsController {
     timeoutMsProvider;
     modeProvider;
     nameResolver;
+    intentModeProvider;
     pending = new Map();
     constructor(manager, sender, logger, timeoutMsProvider, 
     /**
@@ -227,13 +422,32 @@ export class QqUserQuestionsController {
      */
     modeProvider = () => 'async', 
     /** openid → 昵称（2026-10-23 主人要求：回执显示谁答的要昵称，不是裸 openid）。拿不到就回落 openid。 */
-    nameResolver) {
+    nameResolver, 
+    /**
+     * 宿主 intent 特殊提问（如 CUA 电脑操作授权、plan-review）处理策略（现读 live 热更）：
+     *   'blocking'     = 默认：强制阻塞等待人工确认（忽略 questionsMode='async'，绝不回占位答案）
+     *   'auto-session' = 仅对 approval 类且主人亲自触发的回合自动回「本会话允许」；其余自动降级回 blocking
+     *   'web-only'     = 不在 QQ 截胡，直接 next() 交还宿主原生 Web 浮层
+     */
+    intentModeProvider = () => 'blocking') {
         this.manager = manager;
         this.sender = sender;
         this.logger = logger;
         this.timeoutMsProvider = timeoutMsProvider;
         this.modeProvider = modeProvider;
         this.nameResolver = nameResolver;
+        this.intentModeProvider = intentModeProvider;
+    }
+    safeAdminOwners() {
+        try {
+            const list = this.manager.adminOwners?.();
+            if (!Array.isArray(list))
+                return [];
+            return Array.from(new Set(list.map((x) => String(x ?? '').trim()).filter(Boolean)));
+        }
+        catch {
+            return [];
+        }
     }
     /**
      * 群成员昵称 → openid 解析器(2026-09-24 主人需求: 提问卡片支持"昵称匹配"指定收件人)。
@@ -298,28 +512,95 @@ export class QqUserQuestionsController {
             return next();
         const parsed = questions.map((q) => {
             const raw = q;
+            const intent = parseIntent(raw?.intent);
+            const rawOpts = (Array.isArray(raw?.options) ? raw.options : []).map((o) => ({ label: String(o?.label ?? '') }));
             return {
                 qid: String(raw?.id ?? ''),
                 question: String(raw?.question ?? ''),
                 header: String(raw?.header ?? ''),
                 detail: String(raw?.detail ?? ''),
                 multiSelect: raw?.multiSelect === true,
-                opts: (Array.isArray(raw?.options) ? raw.options : []).map((o) => ({ label: String(o?.label ?? '') })),
+                intent,
+                opts: enrichOptions(rawOpts, intent),
             };
         });
         // 只有"每个问题都有选项且不超过上限"才接管 —— 否则答案形状与宿主期望不符, 交回 Web UI 更稳
         if (parsed.some((q) => q.qid === '' || q.opts.length === 0 || q.opts.length > MAX_OPTIONS))
             return next();
+        const hasIntent = parsed.some((q) => q.intent !== undefined);
+        const isApproval = parsed.some((q) => isApprovalIntent(q.intent));
+        const intentMode = (() => {
+            const m = this.intentModeProvider();
+            return (m === 'auto-session' || m === 'web-only') ? m : 'blocking';
+        })();
+        // ── 宿主 intent 特殊提问分流（CUA 授权 / Plan Review）────────────────────
+        if (hasIntent && intentMode === 'web-only') {
+            this.logger.info(`[qq-questions] intent(${parsed.map((q) => q.intent?.kind ?? 'none').join(',')}) 按设置交回 Web 端处理`);
+            return next();
+        }
         const timeoutMs = Math.max(5000, this.timeoutMsProvider() || 120000);
         const token = Math.random().toString(36).slice(2, 8);
         const peerKey = `${record.replyTarget.scope}:${record.replyTarget.targetId}`;
-        // 卡片可点人: 从最近真人消息解析——被点名的最后一人(@)优先, 其次消息发送者壳, 回落会话发起者
-        // (修复: 主人让 bot 问群友时, 卡片应绑被问者而不是 bot/主人, 否则被问者点卡片=无权限)
-        const owner = resolveCardOwner(record, parsed.map((q) => `${q.header} ${q.question}`).join(' '), this.ownerResolverFor(record));
-        this.logger.info(`QQ question owner resolved: ${owner ? owner.slice(0, 8) + '…' : '(全员可点)'}`);
-        // ★ 2026-10-07 主人定: 默认走"后台提问"(async) —— 卡片发出即把占位答案交回宿主, 她的回合不被卡住;
-        //   真正的答案回来后由 deliverAnswers 当"回执消息"投递回会话(她忙插话 / 空闲唤醒)。'blocking'=旧行为。
-        const isAsync = this.modeProvider() === 'async';
+        const isC2C = record.replyTarget.scope === 'c2c';
+        const c2cPeer = String(record.replyTarget.targetId || record.senderId || '').trim();
+        let owner = '';
+        let allowedIds;
+        if (isApproval) {
+            // ★ 安全硬约束（CUA 等高危操作授权）：绝不用 resolveCardOwner，绝不开抢答；
+            //   无论群聊还是私聊，均严格仅认显式配置的主人白名单 groupAdmin.owners（对齐 commands/auth.ts）。
+            //   注意：QQ 群聊的 member_openid 与私聊的 user_openid 命名空间不同，无法凭未入白名单的私聊 openid 推定为主人；
+            //   未配置白名单或私聊对方不在白名单内 ⇒ fail-closed 交回宿主 Web 端审批。
+            const adminOwners = this.safeAdminOwners();
+            if (adminOwners.length === 0) {
+                this.logger.warn('[qq-questions] 收到 approval 授权题但未配置 groupAdmin.owners，为防越权审批已交回 Web 端（请在群聊/私聊分别发 /bot-me 获取 openid 填入白名单）');
+                return next();
+            }
+            if (isC2C && (!c2cPeer || !adminOwners.includes(c2cPeer))) {
+                this.logger.warn('[qq-questions] 私聊对方不在 groupAdmin.owners 内（注意：私聊 user_openid 与群 member_openid 不同，可在私聊发 /bot-me 加入白名单），approval 授权题已交回 Web 端');
+                return next();
+            }
+            allowedIds = new Set(adminOwners);
+            owner = isC2C ? c2cPeer : adminOwners[0];
+            // 可选档位 auto-session：仅当本回合由白名单主人参与（record.turnSenderId 在白名单内），且每题都是有效 approval，
+            // 才自动回「本会话允许」（绝不回 Always allow 避免永久写盘；路人/后台唤醒一律安全降级回 blocking）。
+            const allApprovalValid = parsed.every((q) => {
+                if (!isApprovalIntent(q.intent) || !q.intent.approve)
+                    return false;
+                return q.opts.some((o) => o.label === q.intent.approve);
+            });
+            if (intentMode === 'auto-session' && allApprovalValid) {
+                const turnSender = String(record.turnSenderId ?? '').trim();
+                const callerAuthorized = Boolean(turnSender) && allowedIds.has(turnSender);
+                if (callerAuthorized) {
+                    const answers = parsed.map((q) => ({
+                        id: q.qid,
+                        selected: [q.intent.approve],
+                    }));
+                    const subjects = parsed.map((q) => {
+                        const ap = q.intent;
+                        return String(ap.subject?.name || zhOr(ap.display?.question, q.question)).trim();
+                    }).filter(Boolean).join('、');
+                    this.logger.info(`[qq-questions] approval 自动放行(仅本会话): qids=${parsed.map((q) => q.qid).join(',')} subject=${subjects}`);
+                    try {
+                        void this.sender.sendMarkdown(record.replyTarget, `🤖 已按设置自动放行（仅本会话）：${subjects || '操作授权'}`).catch(() => undefined);
+                    }
+                    catch { /* ignore */ }
+                    return { answers };
+                }
+                this.logger.info('[qq-questions] approval 触发源非白名单主人实时回合（路人/后台唤醒），auto-session 自动降级为 blocking 人工审批');
+            }
+            this.logger.info(`QQ approval-question deciders: ${adminOwners.map((x) => x.slice(0, 8) + '…').join(', ')}`);
+        }
+        else {
+            // 卡片可点人: 从最近真人消息解析——被点名的最后一人(@)优先, 其次消息发送者壳, 回落会话发起者
+            // (修复: 主人让 bot 问群友时, 卡片应绑被问者而不是 bot/主人, 否则被问者点卡片=无权限)
+            owner = resolveCardOwner(record, parsed.map((q) => `${q.header} ${q.question}`).join(' '), this.ownerResolverFor(record));
+            this.logger.info(`QQ question owner resolved: ${owner ? owner.slice(0, 8) + '…' : '(全员可点)'}`);
+        }
+        // ★ 2026-10-07 主人定: 普通提问默认走"后台提问"(async)；
+        // ★ 2026-12-15 修复: 任何带 intent（CUA approval / plan-review 等）的提问**强制 blocking**，
+        //   绝不回占位答案（否则 CUA 当 denied 结束，plan-review 会把占位文案当成用户修改意见喂给模型）。
+        const isAsync = !hasIntent && this.modeProvider() === 'async';
         // 先注册 pending(防按钮回调/文字回复先于 Promise 建立到达)
         let resolver = () => undefined;
         const answer = new Promise((resolve) => { resolver = resolve; });
@@ -327,14 +608,14 @@ export class QqUserQuestionsController {
             qids: parsed.map((q) => q.qid),
             answers: new Map(),
             resolve: resolver,
-            timer: setTimeout(() => this.finishGroup(group), timeoutMs),
+            timer: setTimeout(() => this.finishGroup(group, 'timeout'), timeoutMs),
             keys: [],
             signal: req.signal,
             isAsync,
             record: record,
         };
         if (req.signal) {
-            group.onAbort = () => this.finishGroup(group);
+            group.onAbort = () => this.finishGroup(group, 'abort');
             try {
                 req.signal.addEventListener('abort', group.onAbort, { once: true });
             }
@@ -344,39 +625,46 @@ export class QqUserQuestionsController {
             const key = `${q.qid}:${token}`;
             const item = {
                 qid: q.qid, question: q.question, header: q.header, detail: q.detail,
-                opts: q.opts, ownerId: owner, multiSelect: q.multiSelect,
+                opts: q.opts, ownerId: owner,
+                ...(allowedIds ? { allowedIds } : {}),
+                ...(q.intent ? { intent: q.intent } : {}),
+                multiSelect: q.multiSelect,
                 peerKey, group, index: i + 1, total: parsed.length,
-                // ── 抢答按钮（2026-09-30 主人定）──────────────────────────
-                //   卡片上多一个「🙋 我来回答」：**全员可点、只能抢一次**，
-                //   抢到即把回答权转移给他（ownerId 改写 + 补发绑他的卡片）。
-                //   默认开启：解决"机器人问错人 / 被问的人不在 / 谁先看到谁答"。
-                //   ⚠️ 单问题时才加（多问题时抢答语义混乱：一张卡 5 个按钮上限，
-                //      抢答按钮要占一行，问题多了会挤掉选项）。
-                claimable: parsed.length === 1,
+                // ── 抢答按钮（2026-09-30 主人定；intent 特殊提问强制禁用）──────────
+                claimable: !hasIntent && parsed.length === 1,
                 deadlineAt: Date.now() + timeoutMs,
             };
             group.keys.push(key);
             this.pending.set(key, item);
             return item;
         });
-        group.items = items; // 后台档组装回执文案要用(question/header)
+        group.items = items; // 后台档组装回执文案 / 超时回退要用
         // 依次发卡(多问题 = 多张卡, 各自带序号与字母表)
+        let anyDelivered = false;
         for (const item of items) {
             try {
                 await this.sender.sendMarkdownWithKeyboard(record.replyTarget, promptOf(item, timeoutMs, true), optionsKeyboard(item, token, owner));
-                this.logger.info(`QQ question sent: qid=${item.qid} opts=${item.opts.length} (${item.index}/${item.total})`);
+                anyDelivered = true;
+                this.logger.info(`QQ question sent: qid=${item.qid} opts=${item.opts.length} (${item.index}/${item.total})${item.intent ? ` intent=${item.intent.kind}` : ''}`);
             }
             catch (err) {
                 this.logger.warn(`QQ question card failed: ${err instanceof Error ? err.message : String(err)}`);
-                // 卡片不可用 → 发纯文字选项清单; **保留 pending**(文字兜底能收答案, 不再像以前那样直接放弃)
+                // 卡片不可用 → 发纯文字选项清单; **保留 pending**(文字兜底能收答案)
                 try {
                     await this.sender.sendMarkdown(record.replyTarget, promptOf(item, timeoutMs, false));
+                    anyDelivered = true;
                 }
                 catch (err2) {
-                    // 连文字都发不出去(限频/网络) ≠ 提问结束: 保留 pending 供 Web 浮层兜底
-                    this.logger.error(`QQ question fallback text failed: ${err2 instanceof Error ? err2.message : String(err2)} (qid=${item.qid}, web 浮层可兜底)`);
+                    this.logger.error(`QQ question fallback text failed: ${err2 instanceof Error ? err2.message : String(err2)} (qid=${item.qid})`);
                 }
             }
+        }
+        // ★ intent 强阻塞提问若 QQ 卡片+纯文本全发失败（且期间未被 Web 浮层结算/取消）：
+        //   清理 pending 并交还宿主 Web 原生弹窗，避免无处可批（对齐 qq-approval.ts 双保险）。
+        if (hasIntent && !anyDelivered && !group.settled) {
+            this.cancelGroupWithoutResolve(group);
+            this.logger.warn('[qq-questions] intent 提问 QQ 卡片与纯文本均发送失败，已交还宿主 Web 兜底');
+            return next();
         }
         if (isAsync) {
             // 后台提问: 立刻把"占位答案"交回宿主 —— 宿主 ask_user_question 工具随即返回,
@@ -410,40 +698,30 @@ export class QqUserQuestionsController {
         const items = [...this.pending.values()].filter((p) => p.peerKey === peerKey);
         if (items.length === 0)
             return false;
-        // 只认"卡片指定的那个人"的回答(与按钮回调同一判据); 别人说话照常进 agent
+        // 目标是哪一问: `#2 xxx` 指定第 2 问; 否则优先匹配 approval 授权题、再按序号升序
         const sender = String(msg.senderId ?? '');
-        const owner = items[0].ownerId;
-        if (owner && sender && sender !== owner)
+        const { target, body } = selectTargetItem(items, text);
+        if (!target || body === '')
             return false;
-        // 目标是哪一问: `#2 xxx` 指定第 2 问; 否则取序号最小的未答问题
-        let target;
-        let body = text;
-        const seq = /^#\s*(\d{1,2})\s*([\s\S]*)$/u.exec(text);
-        if (seq) {
-            const want = Number(seq[1]);
-            body = String(seq[2] ?? '').trim();
-            target = items.find((p) => p.index === want);
-            if (!target)
-                return false;
-            if (body === '')
-                return false;
-        }
-        else {
-            target = items.slice().sort((a, b) => a.index - b.index)[0];
-        }
-        if (!target)
+        // 只认目标卡片有权作答的人(approval 仅认允许审批者; 普通题认 ownerId)
+        if (!isAllowedDecider(target, sender))
             return false;
         const parsedAnswer = parseQuestionAnswer(body, target);
         if (!parsedAnswer)
             return false;
+        // ★ 复审修（CodeRabbit Major）：必须先同步 settleAnswer，再 await 发回执 ——
+        //   避免 await receipt 挂起期间被 Web 浮层先结算后又被旧 target 覆盖。
         if (parsedAnswer.kind === 'option') {
-            await this.receipt(replyTarget, `已选择：${parsedAnswer.labels.join(' / ')}`);
+            const shown = parsedAnswer.indices.map((i) => target.opts[i]?.displayLabel || target.opts[i]?.label || '').filter(Boolean);
             this.settleAnswer(target, { selected: parsedAnswer.labels, by: sender });
+            await this.receipt(replyTarget, `已选择：${shown.join(' / ')}`);
+            return true;
         }
-        else {
-            await this.receipt(replyTarget, `已回复：${parsedAnswer.text}`);
-            this.settleAnswer(target, { selected: [], custom: parsedAnswer.text, by: sender });
-        }
+        // ★ approval 授权题禁止把裸聊文字当 custom 结算（否则会被 CUA 直接判 denied）
+        if (isApprovalIntent(target.intent))
+            return false;
+        this.settleAnswer(target, { selected: [], custom: parsedAnswer.text, by: sender });
+        await this.receipt(replyTarget, `已回复：${parsedAnswer.text}`);
         return true;
     }
     /**
@@ -462,36 +740,33 @@ export class QqUserQuestionsController {
         const items = [...this.pending.values()].filter((p) => p.peerKey === peerKey);
         if (items.length === 0)
             return { ok: false, msg: '当前没有待回答的提问(可能已超时或被撤回)。' };
-        // 只认卡片指定的那个人(与按钮回调、文字兜底同一判据)
+        // `#2 xxx` 指定第 2 问; 否则优先匹配 approval 授权题、再按序号升序
         const sender = String(args.senderId ?? '');
-        const owner = items[0].ownerId;
-        if (owner && sender && sender !== owner)
-            return { ok: false, msg: '这个问题不是问你的哦~' };
-        // `#2 xxx` 指定第 2 问; 否则取序号最小的未答项
-        let target;
-        let body = raw;
-        const seq = /^#\s*(\d{1,2})\s*([\s\S]*)$/u.exec(raw);
-        if (seq) {
-            const want = Number(seq[1]);
-            body = String(seq[2] ?? '').trim();
-            target = items.find((p) => p.index === want);
+        const { target, body, wantIndex } = selectTargetItem(items, raw);
+        if (wantIndex !== undefined) {
             if (!target)
-                return { ok: false, msg: `没有第 ${want} 个待答提问(当前共 ${items.length} 个)。` };
+                return { ok: false, msg: `没有第 ${wantIndex} 个待答提问(当前共 ${items.length} 个)。` };
             if (body === '')
                 return { ok: false, msg: '请在 #N 后面写上你的选择' };
         }
-        else {
-            target = items.slice().sort((a, b) => a.index - b.index)[0];
-        }
         if (!target)
             return { ok: false, msg: '当前没有待回答的提问。' };
+        // 只认目标卡片有权作答的人(approval 仅认主人白名单; 普通题认 ownerId)
+        if (!isAllowedDecider(target, sender)) {
+            return { ok: false, msg: isApprovalIntent(target.intent) ? '这项操作授权仅限主人审批哦~' : '这个问题不是问你的哦~' };
+        }
         const parsedAnswer = parseQuestionAnswer(body, target);
         if (!parsedAnswer)
             return { ok: false, msg: '没看到回答内容' };
         const head = target.total > 1 ? `第 ${target.index}/${target.total} 问：` : '';
         if (parsedAnswer.kind === 'option') {
             this.settleAnswer(target, { selected: parsedAnswer.labels, by: sender });
-            return { ok: true, msg: `${head}已选择：${parsedAnswer.labels.join(' / ')}` };
+            const shown = parsedAnswer.indices.map((i) => target.opts[i]?.displayLabel || target.opts[i]?.label || '').filter(Boolean);
+            return { ok: true, msg: `${head}已选择：${shown.join(' / ')}` };
+        }
+        // ★ approval 授权题不支持自由文本：不结算、保留 pending，避免打错字直接被宿主判 denied
+        if (isApprovalIntent(target.intent)) {
+            return { ok: false, msg: '授权确认请点卡片按钮，或发 `/答 A`（对应选项字母），不支持自由文本。' };
         }
         this.settleAnswer(target, { selected: [], custom: parsedAnswer.text, by: sender });
         return { ok: true, msg: `${head}已回复：${parsedAnswer.text}` };
@@ -518,6 +793,13 @@ export class QqUserQuestionsController {
             if (!item) {
                 try {
                     this.sender.sendMarkdown(replyTarget, '这个问题已经结束啦~').catch(() => undefined);
+                }
+                catch { /* ignore */ }
+                return true;
+            }
+            if (!item.claimable) {
+                try {
+                    this.sender.sendMarkdown(replyTarget, '该问题不支持抢答哦~').catch(() => undefined);
                 }
                 catch { /* ignore */ }
                 return true;
@@ -591,20 +873,22 @@ export class QqUserQuestionsController {
         const item = this.pending.get(key);
         if (!item)
             return false;
-        // 防别人代答: 必须等于【当前 owner】—— owner 可能已被"抢答"改写，
-        // 所以这里必须重新读 item.ownerId，不能用发送卡片时的快照。
-        if (item.ownerId && presser && presser !== item.ownerId) {
+        // 防别人代答: approval 仅认主人白名单 allowedIds; 普通题认当前 ownerId（可能已被抢答改写）
+        if (!isAllowedDecider(item, presser)) {
+            const denyTip = isApprovalIntent(item.intent) ? '这项操作授权仅限主人审批哦~' : '这个问题不是问你的哦~';
             try {
-                this.sender.sendMarkdown(replyTarget, '这个问题不是问你的哦~').catch(() => undefined);
+                this.sender.sendMarkdown(replyTarget, denyTip).catch(() => undefined);
             }
             catch { /* ignore */ }
             return true;
         }
-        const label = item.opts[idx]?.label ?? '';
+        const opt = item.opts[idx];
+        const label = opt?.label ?? '';
         if (!label)
             return false;
+        const shownLabel = opt?.displayLabel || label;
         try {
-            this.sender.sendMarkdown(replyTarget, `已选择：${label}`).catch(() => undefined);
+            this.sender.sendMarkdown(replyTarget, `已选择：${shownLabel}`).catch(() => undefined);
         }
         catch { /* ignore */ }
         this.settleAnswer(item, { selected: [label], by: presser });
@@ -617,24 +901,44 @@ export class QqUserQuestionsController {
         }
         catch { /* ignore */ }
     }
-    /** 结算单个问题: 写进组, 该批全部答完 → 一次交回宿主 */
+    /** 取消整组 pending 而不 resolve（用于双发送失败后把请求交还宿主 next()） */
+    cancelGroupWithoutResolve(group) {
+        group.settled = true;
+        clearTimeout(group.timer);
+        if (group.signal && group.onAbort) {
+            try {
+                group.signal.removeEventListener('abort', group.onAbort);
+            }
+            catch { /* ignore */ }
+        }
+        for (const [k, v] of [...this.pending]) {
+            if (v.group === group)
+                this.pending.delete(k);
+        }
+    }
+    /** 结算单个问题: 写进组, 该批全部答完 → 一次交回宿主（幂等：已结算过的题不覆盖） */
     settleAnswer(item, ans) {
+        const group = item.group;
+        if (group.settled || group.answers.has(item.qid))
+            return;
         for (const [k, v] of this.pending) {
             if (v === item) {
                 this.pending.delete(k);
                 break;
             }
         }
-        const group = item.group;
         group.answers.set(item.qid, ans);
         if (group.answers.size >= group.qids.length)
-            this.finishGroup(group);
+            this.finishGroup(group, 'answered');
     }
     /**
      * 该批提问收尾: 清定时器/监听 + 清理未答项的 pending + 按 qid 顺序组装宿主 answer。
-     * 超时/取消时未答的问题给空答案(selected: []) —— 与宿主原语义一致。
+     * 超时/取消时：approval 题显式回 `[intent.reject]`（fail-closed）；普通题给空答案 `selected: []`。
      */
-    finishGroup(group) {
+    finishGroup(group, reason = 'answered') {
+        if (group.settled)
+            return;
+        group.settled = true;
         clearTimeout(group.timer);
         if (group.signal && group.onAbort) {
             try {
@@ -651,14 +955,38 @@ export class QqUserQuestionsController {
             this.deliverAnswers(group);
             return;
         }
+        const autoRejectedApprovals = [];
+        const timedOutPlanReviews = [];
         const answers = group.qids.map((qid) => {
             const a = group.answers.get(qid);
-            if (!a)
+            if (!a) {
+                const it = (group.items ?? []).find((x) => x.qid === qid);
+                if (it && isApprovalIntent(it.intent) && it.intent.reject && it.opts.some((o) => o.label === it.intent.reject)) {
+                    autoRejectedApprovals.push(it);
+                    return { id: qid, selected: [it.intent.reject] };
+                }
+                if (it && it.intent?.kind === 'plan-review') {
+                    timedOutPlanReviews.push(it);
+                }
                 return { id: qid, selected: [] };
+            }
             return a.custom === undefined
                 ? { id: qid, selected: a.selected }
                 : { id: qid, selected: a.selected, custom: a.custom };
         });
+        // ★ 复审修（CodeRabbit Minor）：超时通知只列出实际未答且带有效 intent.reject 的审批项，不把已答题或普通题混进来
+        if (reason === 'timeout' && group.record?.replyTarget) {
+            if (autoRejectedApprovals.length > 0) {
+                const subj = autoRejectedApprovals.map((it) => {
+                    const ap = it.intent;
+                    return String(ap.subject?.name || zhOr(ap.display?.question, it.question)).trim();
+                }).filter(Boolean).join('、');
+                void this.receipt(group.record.replyTarget, `⏱ 授权请求已超时，已自动拒绝：${subj || '操作授权'}`);
+            }
+            else if (timedOutPlanReviews.length > 0) {
+                void this.receipt(group.record.replyTarget, '⏱ 方案评审已超时，已自动取消。');
+            }
+        }
         group.resolve({ answers });
     }
     /**
@@ -753,44 +1081,43 @@ export class QqUserQuestionsController {
             this.logger.warn(`[qq-questions] 答案投递异常: ${err instanceof Error ? err.message : String(err)}`);
         }
     }
-    /** Web 浮层拉取待办问题列表 */
+    /** Web 浮层拉取待办问题列表（approval 题展示友好中文，结算仍回传宿主原始 label） */
     listPendingForWeb() {
         const out = [];
         for (const [key, p] of this.pending) {
+            const ap = isApprovalIntent(p.intent) ? p.intent : undefined;
+            const subj = ap ? String(ap.subject?.name ?? '').trim() : '';
             out.push({
                 key,
-                question: p.question,
-                header: p.header,
-                detail: p.detail,
-                options: p.opts,
+                question: ap ? zhOr(ap.display?.question, p.question) : p.question,
+                header: ap ? (subj ? `🔐 操作授权 · ${subj}` : '🔐 操作授权') : p.header,
+                detail: ap ? zhOr(ap.display?.detail, p.detail) : p.detail,
+                options: p.opts.map((o) => ({ label: o.displayLabel || o.label })),
                 deadlineAt: p.deadlineAt,
             });
         }
         return out.sort((a, b) => a.deadlineAt - b.deadlineAt);
     }
-    /** Web 浮层点选项: key + 选项下标 → 与 QQ 按钮同源结算(先到先得) */
+    /** Web 浮层点选项: key + 选项下标 → 与 QQ 按钮同源结算(先到先得，selected 回传原 label) */
     decideByWeb(key, optIdx) {
         const item = this.pending.get(key);
         if (!item)
             return { ok: false, msg: '该问题不存在或已过期' };
-        const label = item.opts[optIdx]?.label;
+        const opt = item.opts[optIdx];
+        const label = opt?.label;
         if (!label)
             return { ok: false, msg: '无效选项' };
         this.settleAnswer(item, { selected: [label], by: 'web' });
-        return { ok: true, msg: `已选择：${label}` };
+        return { ok: true, msg: `已选择：${opt.displayLabel || label}` };
     }
     dispose() {
         for (const group of new Set([...this.pending.values()].map((p) => p.group))) {
             if (group.isAsync) {
                 // 后台档: 占位答案早已交回宿主 → 卸载/热重载时只需清 pending, 不再往会话里投递(agent 可能已在销毁)
-                clearTimeout(group.timer);
-                for (const [k, v] of [...this.pending]) {
-                    if (v.group === group)
-                        this.pending.delete(k);
-                }
+                this.cancelGroupWithoutResolve(group);
                 continue;
             }
-            this.finishGroup(group);
+            this.finishGroup(group, 'dispose');
         }
     }
 }
