@@ -1,3 +1,33 @@
+## 1.15.3 (2026-12-16)
+
+### 一句话：**授权归你** —— CUA 操作授权 / 方案评审搬进 QQ 授权卡 + 5×5 按钮排版
+
+### ① 宿主 intent 特殊提问适配（CUA 操作授权 / Plan Review）
+
+- DSH 0.3 的 CUA 电脑操作授权（`cua-app-access` / `cua-system-input`）与 Plan Mode（`plan-review`）走的是带 `intent` 的 `user-questions/request`
+- 此前被当普通提问走 async 占位答案（`selected: []` + custom）→ CUA 判定为 denied
+- 现在 intent 题强制 blocking：发 QQ 授权卡等人选，绝不后台占位；禁用「🙋 我来回答」抢答
+- 授权卡用 `intent.display` 中文展示 + 2×2 按钮，结算回传原英文 `option.label`
+- 超时显式回 `[intent.reject]` 并发提醒
+- 权限：approval 题严格仅认 `groupAdmin.owners`（群聊 / 私聊都认；私聊要先在私聊发 `/bot-me` 入白名单），fail-closed 交回 Web
+
+### ② 新设置：`intentQuestionsMode`
+
+- `blocking`（默认）：必须人工确认（QQ 授权卡）
+- `auto-session`：默认放行·仅本会话（主人参与的回合自动通过 CUA，不永久记住）
+- `web-only`：仅在 Web 端审批（QQ 不截胡，交回宿主原生弹窗）
+
+### ③ 5×5 按钮排版
+
+- 按 QQ 官方按钮上限 5 行 × 5 列 = 25
+- 普通题 ≤5 项保持竖排；超出自动切多列网格（有抢答行最多 4×5=20，无抢答 5×5=25）
+- 修了旧版「5 选项 + 抢答 = 6 行」超限 bug
+
+### ④ 测试
+
+- 新增 `src/features/qq-user-questions.test.ts`（17 tests）
+
+---
 ## 1.15.2 (2026-12-15)
 
 ### 一句话：**root 归位** —— cordis 4.x 扩展工具适配 + 宿主工具漂移检测
