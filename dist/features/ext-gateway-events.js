@@ -1,3 +1,17 @@
+import { DEFAULT_NS } from './ns-guard.js';
+/**
+ * 统一构造网关事件实例作用域（bootstrap / ext-hooks / ext-capabilities 三处共用，防各处拼装飘移）：
+ *  - 有显式 `settingsNs` → 直接采用；
+ *  - 缺 `settingsNs` 但有 `appId` → 归一化为默认实例 `DEFAULT_NS`（`im-qqbot`）；
+ *  - 两者均空（仅单测/极简场景）→ 保留 `dataRoot` 兜底。
+ */
+export function buildGatewayEventScope(input) {
+    const rawNs = String(input.settingsNs ?? '').trim();
+    const appId = String(input.appId ?? '').trim();
+    const dataRoot = String(input.dataRoot ?? '').trim();
+    const settingsNs = rawNs || (appId ? DEFAULT_NS : '');
+    return { settingsNs, appId, dataRoot };
+}
 /** 单实例桶允许挂接的最大监听器数（防御工具/入站扩展在每次触发时重复注册未退订导致泄漏） */
 export const MAX_LISTENERS_PER_BUCKET = 128;
 function normRoot(dataRoot) {

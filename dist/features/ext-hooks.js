@@ -46,8 +46,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { EXT_HOOKS_SUBDIR } from './extension-store.js';
 import { makeExtCaps } from './ext-capabilities.js';
-import { registerGatewayEventListener } from './ext-gateway-events.js';
-import { DEFAULT_NS } from './ns-guard.js';
+import { buildGatewayEventScope, registerGatewayEventListener } from './ext-gateway-events.js';
 import { PLUGIN_VERSION } from '../shared/utils.js';
 /** 单钩子默认超时（ms）：超过就只告警放行，绝不拖住插件启动 */
 export const DEFAULT_HOOK_TIMEOUT_MS = 30_000;
@@ -266,11 +265,11 @@ export async function runStartupHooks(opts) {
                 }
                 registered.push(fn);
             };
-            const gwScope = {
-                settingsNs: String(opts.settingsNs ?? '').trim() || (opts.appId ? DEFAULT_NS : ''),
-                appId: String(opts.appId ?? '').trim(),
+            const gwScope = buildGatewayEventScope({
+                settingsNs: opts.settingsNs,
+                appId: opts.appId,
                 dataRoot,
-            };
+            });
             const onGatewayEvent = (types, handler) => {
                 if (isOwnerDisposed(hk(opts.dataRoot), opts.ownerToken)) {
                     return () => { };

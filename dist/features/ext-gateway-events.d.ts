@@ -27,6 +27,21 @@ export type GatewayEventScope = string | {
     appId?: string;
     dataRoot?: string;
 };
+/**
+ * 统一构造网关事件实例作用域（bootstrap / ext-hooks / ext-capabilities 三处共用，防各处拼装飘移）：
+ *  - 有显式 `settingsNs` → 直接采用；
+ *  - 缺 `settingsNs` 但有 `appId` → 归一化为默认实例 `DEFAULT_NS`（`im-qqbot`）；
+ *  - 两者均空（仅单测/极简场景）→ 保留 `dataRoot` 兜底。
+ */
+export declare function buildGatewayEventScope(input: {
+    settingsNs?: unknown;
+    appId?: unknown;
+    dataRoot?: unknown;
+}): {
+    settingsNs: string;
+    appId: string;
+    dataRoot: string;
+};
 /** 单实例桶允许挂接的最大监听器数（防御工具/入站扩展在每次触发时重复注册未退订导致泄漏） */
 export declare const MAX_LISTENERS_PER_BUCKET = 128;
 /** 计算网关事件总线的实例分桶键（优先 settingsNs，其次 appId，最后 dataRoot）。 */

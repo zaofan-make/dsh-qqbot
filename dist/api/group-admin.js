@@ -17,6 +17,17 @@ import { join } from 'node:path';
 /** 官方 access_token 端点(与 SDK token.ts 同源) */
 const TOKEN_URL = 'https://bots.qq.com/app/getAppAccessToken';
 const API_BASE = 'https://api.bot.qq.com';
+/** 成员不存在 / 资源不存在类 4xx 业务码：代表该用户不在本群，可作确凿负结果缓存 10 分钟，避免每 60s 重复打 /members */
+const MEMBER_NOT_FOUND_CODES = new Set(['404', '11254', '11255', '40011028']);
+/** Map 有界裁剪（FIFO 淘汰最老条目），防止长期运行多群场景下代次表无界增长 */
+function pruneMapHead(map, max) {
+    while (map.size > max) {
+        const oldest = map.keys().next().value;
+        if (oldest === undefined)
+            break;
+        map.delete(oldest);
+    }
+}
 /** 已知官方未开放(内邀中)的能力门控元数据 —— UI 据此渲染红条/灰态; 开放后删除对应项即可点亮 */
 export const FEATURE_GATES = {
     listMembers: { open: false, human: '获取群成员列表: 官方尚未开放(内邀中), 等待公测后自动可用' },
@@ -649,6 +660,7 @@ export class GroupAdminClient {
         if (!id)
             return;
         this.botStateReqGen.set(id, (this.botStateReqGen.get(id) ?? 0) + 1);
+        pruneMapHead(this.botStateReqGen, DEV_QUOTA_CACHE_MAX);
         this.botStateCache.delete(id);
         this.botStateInflight.delete(id);
     }
@@ -682,6 +694,7 @@ export class GroupAdminClient {
         if (!p) {
             const reqGen = (this.devQuotaReqGen.get(key) ?? 0) + 1;
             this.devQuotaReqGen.set(key, reqGen);
+            pruneMapHead(this.devQuotaReqGen, DEV_QUOTA_CACHE_MAX);
             const groupGen = this.devQuotaGroupGen.get(g) ?? 0;
             const req = (async () => {
                 let highQuota = false;
@@ -703,6 +716,9 @@ export class GroupAdminClient {
                         this.groupInfoDeniedUntil = Date.now() + BOT_STATE_DENIED_TTL_MS;
                     }
                     else {
+                        if (infoRes.err.code === '429') {
+                            this.groupInfoDeniedUntil = Math.max(this.groupInfoDeniedUntil, Date.now() + BOT_STATE_FAIL_TTL_MS);
+                        }
                         allDenied = false;
                     }
                 }
@@ -721,6 +737,13 @@ export class GroupAdminClient {
                         this.memberInfoDeniedUntil = Date.now() + BOT_STATE_DENIED_TTL_MS;
                     }
                     else {
+                        if (memRes.err.code === '429') {
+                            this.memberInfoDeniedUntil = Math.max(this.memberInfoDeniedUntil, Date.now() + BOT_STATE_FAIL_TTL_MS);
+                        }
+                        else if (MEMBER_NOT_FOUND_CODES.has(memRes.err.code)) {
+                            // 明确不在该群 / 资源不存在 → 确凿负结果缓存 10 分钟，避免活跃群每 60s 反复打 30 QPM 的 /members
+                            definitive = true;
+                        }
                         allDenied = false;
                     }
                 }
@@ -733,12 +756,7 @@ export class GroupAdminClient {
                             : BOT_STATE_FAIL_TTL_MS;
                     this.devQuotaCache.delete(key);
                     this.devQuotaCache.set(key, { highQuota, expireAt: Date.now() + ttl });
-                    while (this.devQuotaCache.size > DEV_QUOTA_CACHE_MAX) {
-                        const oldest = this.devQuotaCache.keys().next().value;
-                        if (oldest === undefined)
-                            break;
-                        this.devQuotaCache.delete(oldest);
-                    }
+                    pruneMapHead(this.devQuotaCache, DEV_QUOTA_CACHE_MAX);
                 }
                 return highQuota;
             })().finally(() => {
@@ -756,6 +774,7 @@ export class GroupAdminClient {
         if (!g)
             return;
         this.devQuotaGroupGen.set(g, (this.devQuotaGroupGen.get(g) ?? 0) + 1);
+        pruneMapHead(this.devQuotaGroupGen, DEV_QUOTA_CACHE_MAX);
         const prefix = `${g}\u0000`;
         for (const k of this.devQuotaCache.keys()) {
             if (k.startsWith(prefix))

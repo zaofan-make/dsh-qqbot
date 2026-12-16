@@ -16,6 +16,7 @@
  *  - 派发时先拍快照 + 每次调用前复核 `set.has(entry)`（防先执行者同步退订后者仍触发）+ 同步/异步异常隔离。
  */
 import type { Logger } from '../types.js';
+import { DEFAULT_NS } from './ns-guard.js';
 
 export type GatewayEventHandler = (eventType: string, data: unknown) => unknown | Promise<unknown>;
 
@@ -31,6 +32,24 @@ export type GatewayEventScope =
       appId?: string;
       dataRoot?: string;
     };
+
+/**
+ * 统一构造网关事件实例作用域（bootstrap / ext-hooks / ext-capabilities 三处共用，防各处拼装飘移）：
+ *  - 有显式 `settingsNs` → 直接采用；
+ *  - 缺 `settingsNs` 但有 `appId` → 归一化为默认实例 `DEFAULT_NS`（`im-qqbot`）；
+ *  - 两者均空（仅单测/极简场景）→ 保留 `dataRoot` 兜底。
+ */
+export function buildGatewayEventScope(input: {
+  settingsNs?: unknown;
+  appId?: unknown;
+  dataRoot?: unknown;
+}): { settingsNs: string; appId: string; dataRoot: string } {
+  const rawNs = String(input.settingsNs ?? '').trim();
+  const appId = String(input.appId ?? '').trim();
+  const dataRoot = String(input.dataRoot ?? '').trim();
+  const settingsNs = rawNs || (appId ? DEFAULT_NS : '');
+  return { settingsNs, appId, dataRoot };
+}
 
 interface ListenerEntry {
   types: Set<string> | '*';

@@ -3,9 +3,11 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  buildGatewayEventScope,
   clearGatewayEventListeners,
   dispatchGatewayEvent,
   registerGatewayEventListener,
+  resolveGatewayEventBucketKey,
   setActiveGatewayOwner,
 } from './ext-gateway-events.js';
 import { makeExtCaps } from './ext-capabilities.js';
@@ -300,5 +302,14 @@ describe('caps.silentTo 与 hooks caps.onGatewayEvent 集成', () => {
     expect(logContent).toContain('boom-peer');
     expect(logContent).toContain('cb-sync-err');
     expect(logContent).toContain('cb-async-err');
+  });
+
+  it('buildGatewayEventScope 对齐 bootstrap/hooks/caps 三端作用域且兼容带空白 appId', () => {
+    const sBoot = buildGatewayEventScope({ settingsNs: 'im-qqbot', appId: '190001', dataRoot: 'D:\\a' });
+    const sCaps = buildGatewayEventScope({ settingsNs: undefined, appId: ' 190001 ', dataRoot: 'D:\\a' });
+    expect(resolveGatewayEventBucketKey(sBoot)).toBe('ns:im-qqbot');
+    expect(resolveGatewayEventBucketKey(sCaps)).toBe('ns:im-qqbot');
+    const s2 = buildGatewayEventScope({ settingsNs: 'im-qqbot-2', appId: '', dataRoot: 'D:\\a' });
+    expect(resolveGatewayEventBucketKey(s2)).toBe('ns:im-qqbot-2');
   });
 });

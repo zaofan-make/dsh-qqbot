@@ -52,7 +52,7 @@ import { SettingsReader } from '../model/settings-reader.js';
 import { nsPathsOf, DEFAULT_NS } from './ns-guard.js';
 import { dshHomePath, resolveProfileName } from '../shared/utils.js';
 import { getSessionPrompt, setSessionPrompt, listSessionPrompts, type SessionPromptEntry } from './session-prompt-store.js';
-import { registerGatewayEventListener } from './ext-gateway-events.js';
+import { buildGatewayEventScope, registerGatewayEventListener } from './ext-gateway-events.js';
 
 /** 媒体类型（与 sender.sendMedia 的 kind 对齐） */
 export type ExtMediaKind = 'image' | 'voice' | 'video' | 'file';
@@ -615,7 +615,7 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
   const selfNow = (): string => String(deps.selfName ?? 'ext');
   const kind = String(deps.kind ?? 'ext');
   const owners = Array.isArray(deps.owners) ? deps.owners.map(String) : [];
-  const appId = String(deps.appId ?? '');
+  const appId = String(deps.appId ?? '').trim();
   const appSecret = String(deps.appSecret ?? '');
   const actorOpenid = String(deps.actorOpenid ?? '');
   /**
@@ -1418,15 +1418,17 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
           return () => { /* noop */ };
         }
       }
-      const rawNs = String(deps.settingsNs ?? (deps.config as { settingsNs?: unknown } | undefined)?.settingsNs ?? '').trim();
-      const effectiveNs = rawNs || (appId ? DEFAULT_NS : '');
-      const rawRoot = String(deps.dataRoot ?? '').trim();
-      if (!effectiveNs && !appId && !rawRoot) {
+      const gwScope = buildGatewayEventScope({
+        settingsNs: deps.settingsNs ?? (deps.config as { settingsNs?: unknown } | undefined)?.settingsNs,
+        appId,
+        dataRoot: deps.dataRoot,
+      });
+      if (!gwScope.settingsNs && !gwScope.appId && !gwScope.dataRoot) {
         noteDeliver('onGatewayEvent', false, new Error('缺少实例标识（settingsNs/appId/dataRoot），无法订阅网关事件'));
         return () => { /* noop */ };
       }
       try {
-        return registerGatewayEventListener({ settingsNs: effectiveNs, appId, dataRoot: rawRoot }, types, wrappedHandler, {
+        return registerGatewayEventListener(gwScope, types, wrappedHandler, {
           logger,
           label: selfNow() || kind || 'ext',
         });

@@ -471,4 +471,49 @@ describe('GroupAdminClient 429/5xx 重试与 API v2 新能力', () => {
       vi.useRealTimers();
     }
   });
+
+  it('/members 返回 40011028（不在群）视为确凿负结果缓存 10 分钟；遇 429 触发 60 秒端点冷却', async () => {
+    vi.useFakeTimers();
+    try {
+      let memCalls = 0;
+      vi.stubGlobal('fetch', vi.fn(async (url: string | URL) => {
+        const u = String(url);
+        if (u.includes('getAppAccessToken')) {
+          return new Response(JSON.stringify({ access_token: 'tk', expires_in: 7200 }), { status: 200 });
+        }
+        if (u.includes('/info')) {
+          return new Response(JSON.stringify({ owner_openid: 'OTHER' }), { status: 200 });
+        }
+        if (u.includes('/v2/groups/G_NOT_IN/members/')) {
+          memCalls += 1;
+          return new Response(JSON.stringify({ code: 40011028, message: 'member not found' }), { status: 404 });
+        }
+        if (u.includes('/members/')) {
+          memCalls += 1;
+          return new Response(JSON.stringify({ code: 429, message: 'rate limit' }), {
+            status: 429,
+            headers: { 'retry-after': '0' },
+          });
+        }
+        return new Response('{}', { status: 200 });
+      }));
+
+      const client = createClient();
+      // ① 40011028 缓存 10 分钟（5 分钟时仍命中 false，不会每 60s 重打）
+      expect(await client.probeDeveloperHighQuota('G_NOT_IN', 'DEV_1')).toBe(false);
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      expect(client.peekDeveloperHighQuota('G_NOT_IN', 'DEV_1')).toBe(false);
+      expect(memCalls).toBe(1);
+
+      // ② /members 触发 429 后进入 60s 端点冷却，其它群不再继续打 /members
+      const p429 = client.probeDeveloperHighQuota('G_RL1', 'DEV_1');
+      await vi.runAllTimersAsync();
+      expect(await p429).toBe(false);
+      const callsAfter429 = memCalls;
+      expect(await client.probeDeveloperHighQuota('G_RL2', 'DEV_1')).toBe(false);
+      expect(memCalls).toBe(callsAfter429);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

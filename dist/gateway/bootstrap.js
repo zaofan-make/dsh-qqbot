@@ -28,7 +28,7 @@ import { QqApprovalController, setApprovalDispatch, makeApprovalListener, regist
 import { QqUserQuestionsController, registerQuestionController } from '../features/qq-user-questions.js';
 import { handleGroupJoinRequestEvent } from '../features/group-join-request.js';
 import { handleGroupMemberAddEvent, handleGroupAddRobotEvent, handleGroupDelRobotEvent, handleGroupMemberRemoveEvent, handleFriendAddEvent, handleFriendDelEvent, handleMsgRejectEvent, handleMsgReceiveEvent, handleGroupBotProactiveMsgChangeEvent, handleGroupMemberRoleChangeEvent, handleGroupBotPermissionChangeEvent, handleGroupBotRecvScopeChangeEvent, safeAppendUserMessage, } from '../features/group-hub.js';
-import { dispatchGatewayEvent, clearGatewayEventListeners, setActiveGatewayOwner } from '../features/ext-gateway-events.js';
+import { buildGatewayEventScope, dispatchGatewayEvent, clearGatewayEventListeners, setActiveGatewayOwner } from '../features/ext-gateway-events.js';
 import { registerSessionManager, setBotOnline } from '../features/session-registry.js';
 import { BotplayController, registerBotplayController, setBotplayTriggerImpl, setBotplayCatalogImpl } from '../features/botplay.js';
 import { createCardCallbackController } from '../features/card-callback.js';
@@ -134,12 +134,12 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
     catch { /* ignore */ }
     // 实例标识(settingsNs), 全 bootstrap 共用: 注册表按 ns 隔离(B类修复 2026-09-11)
     const myNs = config.settingsNs?.trim() || 'im-qqbot';
-    // QQ 网关事件扩展总线实例作用域（§26.3：以 settingsNs 为主键，避免共享 dataRoot 串台）
-    const gwEventScope = {
+    // QQ 网关事件扩展总线实例作用域（§26.3：与 ext-hooks / ext-capabilities 共用 buildGatewayEventScope）
+    const gwEventScope = buildGatewayEventScope({
         settingsNs: myNs,
-        appId: String(config.appId ?? '').trim(),
+        appId: config.appId,
         dataRoot: dataRootOf(config),
-    };
+    });
     // 登记本代活跃网关 ownerToken：使 tools/commands/inbound 等非 hook 订阅也能随本代网关拆除统一回收
     setActiveGatewayOwner(gwEventScope, hookOwner);
     // ★ 2026-10-06 诊断日志总开关（默认关）：开了才写 {DSH_HOME|~/.dsh}/*.log。
