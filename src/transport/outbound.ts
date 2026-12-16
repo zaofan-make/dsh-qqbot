@@ -405,10 +405,13 @@ class OutboundRouter {
     if (Date.now() - st.lastSentAt < C2C_TYPING_THROTTLE_MS) return;
     const targetId = record.replyTarget.targetId;
     const msgId = record.replyTarget.msgId;
+    const scheduledSessionId = record.sessionId;
     const timer = setTimeout(() => {
       const cur = this.c2cTyping.get(key);
       if (!cur || cur.timer !== timer) return;
       cur.timer = undefined;
+      // 校验排期时的 sessionId 仍映射到当前同一 record（防 1.5s 内 /new 或 fork 换代后发旧通知并污染节流时间戳）
+      if (record.sessionId !== scheduledSessionId || this.manager.findBySessionId(scheduledSessionId) !== record) return;
       // 触发前重新核验热更配置与会话状态（防止 1.5s 延迟期间关闭开关或切为 silent）
       if (!this.canSendC2cTyping(record)) return;
       const liveApi = this.manager.groupAdmin ?? this.manager.mediaApi;

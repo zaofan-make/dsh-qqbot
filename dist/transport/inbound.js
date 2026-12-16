@@ -1839,18 +1839,27 @@ export function extractStructuredMsgElements(msg) {
         return '';
     const baseContent = cleanInboundText(msg.content ?? '').trim();
     const items = [];
-    const seen = new Set();
+    const seenMsgIdx = new Set();
+    const visited = new WeakSet();
     const collect = (arr, depth) => {
         if (depth > 6)
             return;
         for (const rawEl of arr) {
             if (!rawEl || typeof rawEl !== 'object')
                 continue;
+            if (visited.has(rawEl))
+                continue;
+            visited.add(rawEl);
             const el = rawEl;
+            const idxKey = typeof el.msg_idx === 'string' && el.msg_idx.trim() ? el.msg_idx.trim() : '';
+            if (idxKey) {
+                if (seenMsgIdx.has(idxKey))
+                    continue;
+                seenMsgIdx.add(idxKey);
+            }
             if (typeof el.content === 'string') {
                 const c = cleanInboundText(el.content).trim();
-                if (c && !(baseContent && baseContent.includes(c)) && !seen.has(c)) {
-                    seen.add(c);
+                if (c && !(baseContent && baseContent.includes(c))) {
                     items.push(c);
                 }
             }

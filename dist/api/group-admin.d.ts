@@ -102,6 +102,8 @@ export declare class GroupAdminClient {
     /** per-instance 机器人群内状态缓存（成功 5 分钟 / 临时失败 60 秒 / 11253 无权限 30 分钟冷却） */
     private readonly botStateCache;
     private readonly botStateInflight;
+    /** 每个群最新的 bot_state 请求代次，防止较早完成的旧请求覆盖较新 force 刷新结果 */
+    private readonly botStateReqGen;
     constructor(opts: GroupAdminOptions);
     private gate;
     private call;
@@ -258,7 +260,8 @@ export declare class GroupAdminClient {
     /**
      * 互动事件响应（PUT /interactions/{interaction_id}），支持透传官方 code=0..5：
      *   0=成功, 1=操作失败, 2=操作频繁, 3=重复操作, 4=没有权限, 5=仅管理员操作。
-     * 交互确认时效极短（约 3 秒），禁用退避重试以免拖过交互有效期。
+     * 交互确认时效极短（约 3 秒）：禁用重试并设置 2.5s 总预算（覆盖令牌单飞等待、令牌重试与 PUT），
+     * 超时迅速返回 TIMEOUT 以便上层在有效期内启动 SDK 兜底。
      */
     ackInteraction(interactionId: string, code?: InteractionAckCode): Promise<ApiResult<Record<string, unknown>>>;
 }

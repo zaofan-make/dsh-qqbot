@@ -12,6 +12,8 @@ export interface HubNotice {
     name?: string;
     /** 额外说明(申请来源/验证/风险等) */
     extra?: string;
+    /** member_remove 专用：本地名单删除尚未立即落盘、已进入延迟重试队列时为 true */
+    removalPending?: boolean;
 }
 /**
  * 回合安全地把一条"模拟用户消息"append 进目标会话(web 流可见、不唤醒、不坏记录)。

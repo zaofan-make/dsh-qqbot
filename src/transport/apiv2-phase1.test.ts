@@ -19,13 +19,18 @@ describe('inbound message_type=101/102 structured elements', () => {
       msgType: 102,
       content: '',
       msgElements: [
-        { content: 'Alice: 晚上吃啥' },
+        { msg_idx: 'm1', content: 'Alice: 晚上吃啥' },
         {
+          msg_idx: 'm2',
           content: '',
-          msg_elements: [{ content: 'Bob: \u200b火锅' }],
+          msg_elements: [
+            { msg_idx: 'm3', content: '同意' },
+            { msg_idx: 'm4', content: '\u200b同意' },
+            { msg_idx: 'm3', content: '同意' }, // 同 msg_idx 去重
+          ],
         },
       ],
-    })).toBe('[合并转发聊天记录]\nAlice: 晚上吃啥\nBob: 火锅');
+    })).toBe('[合并转发聊天记录]\nAlice: 晚上吃啥\n同意\n同意');
 
     // 普通消息(0)和引用消息(103)不走此通道
     expect(extractStructuredMsgElements({
@@ -235,7 +240,7 @@ describe('OutboundRouter API v2 Phase 1 (58m window / admin 48x / C2C typing)', 
     vi.advanceTimersByTime(1500);
     expect(sendC2cInputNotify).toHaveBeenCalledTimes(1);
 
-    // 重新打开，若在 1.5s 内开始流式正文则取消定时不发送
+    // 重新打开，若在 1.5s 内会话换代（fork / /new 改写 sessionId）则丢弃旧通知且不消耗 25s 节流
     cfg.c2cTypingNotify = true;
     handler({ header: { id: 'sess-c2c' } }, { type: 'turn/end', data: {} });
     handler({ header: { id: 'sess-c2c' } }, {
@@ -243,8 +248,16 @@ describe('OutboundRouter API v2 Phase 1 (58m window / admin 48x / C2C typing)', 
       data: { callId: 'c4', name: 'read', arguments: '{}' },
     });
     vi.advanceTimersByTime(500);
-    handler.routeStreamFrame('sess-c2c', { kind: 'text-delta', attemptId: 'a1', text: '马上回复' });
-    vi.advanceTimersByTime(2000);
+    rec.sessionId = 'sess-c2c-forked';
+    vi.advanceTimersByTime(1500);
     expect(sendC2cInputNotify).toHaveBeenCalledTimes(1);
+
+    // 换代后的新会话可立即正常触发 typing（未被旧会话无效通知占掉节流）
+    handler({ header: { id: 'sess-c2c-forked' } }, {
+      type: 'tool/call',
+      data: { callId: 'c5', name: 'read', arguments: '{}' },
+    });
+    vi.advanceTimersByTime(1600);
+    expect(sendC2cInputNotify).toHaveBeenCalledTimes(2);
   });
 });

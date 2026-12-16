@@ -152,10 +152,19 @@ describe('chat-ledger lifecycle & compaction', () => {
     // 不先 closeFileAsync，直接调 removeGroupMemberAsync
     appendGroupMember(dir, { ts: t0, gid: 'G1', mid: 'M_DEL', name: 'Leaving' });
     appendGroupMember(dir, { ts: t0 + 1, gid: 'G1', mid: 'M_KEEP', name: 'Staying' });
-    await removeGroupMemberAsync(dir, 'G1', 'M_DEL');
+    const confirmed = await removeGroupMemberAsync(dir, 'G1', 'M_DEL');
+    expect(confirmed).toBe(true);
 
     const members = readGroupMembers(dir, 'G1');
     expect(members.map((m) => m.mid)).toEqual(['M_KEEP']);
+
+    // 若成员在删除前重新入群（isStillValid 返回 false），保留重新入群的记录
+    let valid = true;
+    appendGroupMember(dir, { ts: t0 + 2, gid: 'G1', mid: 'M_REJOIN', name: 'BackAgain' });
+    valid = false;
+    await removeGroupMemberAsync(dir, 'G1', 'M_REJOIN', { isStillValid: () => valid });
+    await closeFileAsync(join(dir, 'group-members.jsonl'));
+    expect(readGroupMembers(dir, 'G1').map((m) => m.mid)).toContain('M_REJOIN');
   });
 
   it('group-hub 生命周期：自定义 sticker.dataDir + FRIEND_DEL/FRIEND_ADD + GROUP_BOT_PROACTIVE_MSG_CHANGE + 并发退群防复活', async () => {

@@ -155,10 +155,18 @@ const BOT_STATE_DENIED_CODES = new Set(['11253', '11703']);
 class TokenCache {
     cache = new Map();
     inflight = new Map();
-    async get(appId, appSecret) {
+    async get(appId, appSecret, deadlineAt) {
         const hit = this.cache.get(appId);
         if (hit && Date.now() < hit.expireAt - 30_000)
             return hit.token;
+        const makeTimeoutErr = () => {
+            const e = new Error('getAppAccessToken deadline exceeded');
+            e.name = 'TimeoutError';
+            return e;
+        };
+        if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
+            throw makeTimeoutErr();
+        }
         let p = this.inflight.get(appId);
         if (!p) {
             p = (async () => {
@@ -208,9 +216,29 @@ class TokenCache {
                     return j.access_token;
                 }
             })().finally(() => this.inflight.delete(appId));
+            // 防止带 deadline 的调用提前放弃后，共享 inflight 失败触发 unhandledRejection
+            p.catch(() => undefined);
             this.inflight.set(appId, p);
         }
-        return p;
+        if (deadlineAt === undefined)
+            return p;
+        const remain = deadlineAt - Date.now();
+        if (remain <= 0)
+            throw makeTimeoutErr();
+        let timer;
+        try {
+            return await Promise.race([
+                p,
+                new Promise((_, reject) => {
+                    timer = setTimeout(() => reject(makeTimeoutErr()), remain);
+                    timer.unref?.();
+                }),
+            ]);
+        }
+        finally {
+            if (timer !== undefined)
+                clearTimeout(timer);
+        }
     }
     /**
      * ★★ 4.3：作废缓存（401 重试用）。
@@ -244,6 +272,8 @@ export class GroupAdminClient {
     /** per-instance 机器人群内状态缓存（成功 5 分钟 / 临时失败 60 秒 / 11253 无权限 30 分钟冷却） */
     botStateCache = new Map();
     botStateInflight = new Map();
+    /** 每个群最新的 bot_state 请求代次，防止较早完成的旧请求覆盖较新 force 刷新结果 */
+    botStateReqGen = new Map();
     constructor(opts) {
         this.opts = opts;
         this.gates = Object.fromEntries(Object.entries(FEATURE_GATES).map(([k, v]) => [k, opts.featureOverrides?.[k] ?? v.open]));
@@ -260,13 +290,20 @@ export class GroupAdminClient {
         //   · 429/502/503/504：仅对幂等/带 msg_seq 的请求（GET/DELETE/PUT 或含 msg_seq 的 POST）重试最多 3 次，
         //     优先遵从 Retry-After，否则 1s / 2s / 4s 退避（思路参考社区维护版 RrOrange/dsh-qqbot）。
         const maxRetries = typeof callOpts?.maxRetries === 'number' ? Math.max(0, callOpts.maxRetries) : MAX_HTTP_RETRIES;
+        const deadlineAt = typeof callOpts?.timeoutMs === 'number' && Number.isFinite(callOpts.timeoutMs)
+            ? Date.now() + Math.max(100, Math.round(callOpts.timeoutMs))
+            : undefined;
         const canRetryTransient = maxRetries > 0 && (method === 'GET' || method === 'DELETE' || method === 'PUT'
             || (method === 'POST' && body !== null && typeof body === 'object' && 'msg_seq' in body));
         let authRetried = false;
         let httpRetries = 0;
         for (;;) {
             try {
-                const token = await this.tokens.get(this.opts.appId, this.opts.appSecret);
+                const token = await this.tokens.get(this.opts.appId, this.opts.appSecret, deadlineAt);
+                const remainMs = deadlineAt !== undefined ? deadlineAt - Date.now() : 15_000;
+                if (remainMs <= 0) {
+                    return { ok: false, err: { code: 'TIMEOUT', human: mapErrHuman('TIMEOUT') } };
+                }
                 const res = await fetch(`${API_BASE}${path}`, {
                     method,
                     headers: {
@@ -275,7 +312,7 @@ export class GroupAdminClient {
                     },
                     body: body === undefined ? undefined : JSON.stringify(body),
                     // ★ 4.3：所有官方 API 调用都带超时（原来裸 fetch，网络卡住会把调用方一起挂住）
-                    signal: AbortSignal.timeout(15_000),
+                    signal: AbortSignal.timeout(Math.min(15_000, Math.max(50, remainMs))),
                 });
                 if (!res.ok && RETRYABLE_HTTP_STATUSES.has(res.status) && canRetryTransient && httpRetries < maxRetries) {
                     const ra = parseRetryAfterMs(res.headers?.get?.('retry-after'));
@@ -564,14 +601,19 @@ export class GroupAdminClient {
         }
         let p = opts?.force ? undefined : this.botStateInflight.get(id);
         if (!p) {
+            const reqGen = (this.botStateReqGen.get(id) ?? 0) + 1;
+            this.botStateReqGen.set(id, reqGen);
             const req = this.call('GET', `/v2/groups/${encodeURIComponent(id)}/bot_state`).then((r) => {
-                if (r.ok) {
-                    this.botStateCache.set(id, { ok: true, state: r.data, expireAt: Date.now() + BOT_STATE_CACHE_TTL_MS });
-                }
-                else {
-                    // 负缓存冷却：无白名单权限（11253/11703）冷却 30 分钟，其他瞬时错误冷却 60 秒；force 可显式绕过
-                    const ttl = BOT_STATE_DENIED_CODES.has(r.err.code) ? BOT_STATE_DENIED_TTL_MS : BOT_STATE_FAIL_TTL_MS;
-                    this.botStateCache.set(id, { ok: false, err: r.err, expireAt: Date.now() + ttl });
+                // 仅允许当前最新代次的请求写入缓存，避免先发后到的旧请求覆盖 force 刷新结果
+                if (this.botStateReqGen.get(id) === reqGen) {
+                    if (r.ok) {
+                        this.botStateCache.set(id, { ok: true, state: r.data, expireAt: Date.now() + BOT_STATE_CACHE_TTL_MS });
+                    }
+                    else {
+                        // 负缓存冷却：无白名单权限（11253/11703）冷却 30 分钟，其他瞬时错误冷却 60 秒；force 可显式绕过
+                        const ttl = BOT_STATE_DENIED_CODES.has(r.err.code) ? BOT_STATE_DENIED_TTL_MS : BOT_STATE_FAIL_TTL_MS;
+                        this.botStateCache.set(id, { ok: false, err: r.err, expireAt: Date.now() + ttl });
+                    }
                 }
                 return r;
             }).finally(() => {
@@ -609,7 +651,8 @@ export class GroupAdminClient {
     /**
      * 互动事件响应（PUT /interactions/{interaction_id}），支持透传官方 code=0..5：
      *   0=成功, 1=操作失败, 2=操作频繁, 3=重复操作, 4=没有权限, 5=仅管理员操作。
-     * 交互确认时效极短（约 3 秒），禁用退避重试以免拖过交互有效期。
+     * 交互确认时效极短（约 3 秒）：禁用重试并设置 2.5s 总预算（覆盖令牌单飞等待、令牌重试与 PUT），
+     * 超时迅速返回 TIMEOUT 以便上层在有效期内启动 SDK 兜底。
      */
     async ackInteraction(interactionId, code = 0) {
         const rawId = String(interactionId ?? '').trim();
@@ -617,7 +660,7 @@ export class GroupAdminClient {
             return { ok: false, err: { code: 'INVALID_ID', human: '缺少 interaction_id' } };
         // 官方文档提示：URL 中的 interaction_id 不带 "INTERACTION_CREATE:" 前缀
         const id = rawId.startsWith('INTERACTION_CREATE:') ? rawId.slice('INTERACTION_CREATE:'.length) : rawId;
-        return this.call('PUT', `/interactions/${encodeURIComponent(id)}`, { code }, { maxRetries: 0 });
+        return this.call('PUT', `/interactions/${encodeURIComponent(id)}`, { code }, { maxRetries: 0, timeoutMs: 2500 });
     }
 }
 /** 工厂: 每实例一个 client(配置来自各 bot config.appId/appSecret) */

@@ -1917,16 +1917,23 @@ export function extractStructuredMsgElements(msg: {
   if (els.length === 0) return '';
   const baseContent = cleanInboundText(msg.content ?? '').trim();
   const items: string[] = [];
-  const seen = new Set<string>();
+  const seenMsgIdx = new Set<string>();
+  const visited = new WeakSet<object>();
   const collect = (arr: unknown[], depth: number): void => {
     if (depth > 6) return;
     for (const rawEl of arr) {
       if (!rawEl || typeof rawEl !== 'object') continue;
-      const el = rawEl as { content?: unknown; msg_elements?: unknown[]; msgElements?: unknown[] };
+      if (visited.has(rawEl)) continue;
+      visited.add(rawEl);
+      const el = rawEl as { content?: unknown; msg_idx?: unknown; msg_elements?: unknown[]; msgElements?: unknown[] };
+      const idxKey = typeof el.msg_idx === 'string' && el.msg_idx.trim() ? el.msg_idx.trim() : '';
+      if (idxKey) {
+        if (seenMsgIdx.has(idxKey)) continue;
+        seenMsgIdx.add(idxKey);
+      }
       if (typeof el.content === 'string') {
         const c = cleanInboundText(el.content).trim();
-        if (c && !(baseContent && baseContent.includes(c)) && !seen.has(c)) {
-          seen.add(c);
+        if (c && !(baseContent && baseContent.includes(c))) {
           items.push(c);
         }
       }

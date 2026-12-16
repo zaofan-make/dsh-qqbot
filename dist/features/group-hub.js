@@ -159,7 +159,7 @@ export async function notifyGroupHub(manager, config, logger, ev) {
         }
         else if (ev.kind === 'member_remove') {
             lines.push(`退群成员 openid: ${ev.memberOpenid ?? '(未知)'}${ev.extra ? ' · ' + ev.extra : ''}`);
-            lines.push('已从本地群成员名单移除。');
+            lines.push(ev.removalPending ? '本地群成员名单清理已入队，待写流刷盘后完成。' : '已从本地群成员名单移除。');
         }
         else if (ev.kind === 'msg_reject') {
             lines.push(`操作者: ${tail(ev.memberOpenid)}${ev.extra ? ' · ' + ev.extra : ''}`);
@@ -448,10 +448,13 @@ export async function handleGroupMemberRemoveEvent(data, opts) {
         return false;
     }
     const dataDir = joinDataDir(config);
-    // 立即推进代次，阻止并发在途的 member_add getUserInfo 回调重新写回该成员
-    bumpMemberLifecycleGen(dataDir, gid, mid);
+    // 立即推进代次：既阻止并发在途的 member_add getUserInfo 回调重新写回，也供异步删除在最终过滤前复核是否已被新入群取代
+    const removeGen = bumpMemberLifecycleGen(dataDir, gid, mid);
+    let removedConfirmed = false;
     try {
-        await removeGroupMemberAsync(dataDir, gid, mid);
+        removedConfirmed = await removeGroupMemberAsync(dataDir, gid, mid, {
+            isStillValid: () => currentMemberLifecycleGen(dataDir, gid, mid) === removeGen,
+        });
     }
     catch { /* 台账清理失败不阻断 */ }
     await notifyGroupHub(manager, config, logger, {
@@ -459,6 +462,7 @@ export async function handleGroupMemberRemoveEvent(data, opts) {
         gid,
         memberOpenid: mid,
         extra: ev.user_openid ? `user_openid ${ev.user_openid}` : undefined,
+        removalPending: !removedConfirmed,
     });
     return true;
 }

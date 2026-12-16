@@ -250,7 +250,9 @@ export function readGroupMembers(
   limit = 300,
 ): Array<{ gid: string; mid: string; name?: string; avatar?: string; lastSeen: number; count: number }> {
   try {
-    const raw = readFileSync(groupMembersPath(dataDir), 'utf8');
+    const file = groupMembersPath(dataDir);
+    const pendingForFile = pendingMemberRemovals.get(file);
+    const raw = readFileSync(file, 'utf8');
     const map = new Map<string, { gid: string; mid: string; name?: string; avatar?: string; lastSeen: number; count: number }>();
     for (const l of raw.split('\n')) {
       const t = l.trim();
@@ -259,6 +261,12 @@ export function readGroupMembers(
         const o = JSON.parse(t) as KnownGroupMember;
         if (!o || typeof o.mid !== 'string' || !o.mid || typeof o.gid !== 'string' || !o.gid) continue;
         if (gid && o.gid !== gid) continue;
+        // 尚在待删队列且退群代次仍有效的成员不予返回（代次已失效说明成员已重新入群，照常保留）
+        const pend = pendingForFile?.get(`${o.gid}\u0000${o.mid}`);
+        if (pend) {
+          if (!pend.isStillValid || pend.isStillValid()) continue;
+          pendingForFile!.delete(`${o.gid}\u0000${o.mid}`);
+        }
         const key = `${o.gid}:${o.mid}`;
         const cur = map.get(key);
         if (!cur) map.set(key, { gid: o.gid, mid: o.mid, name: o.name, avatar: o.avatar, lastSeen: o.ts, count: 1 });
@@ -453,24 +461,54 @@ export function ledgerSize(dataDir: string): number {
 
 /** 按群成员文件串行化删除操作，防止并发删除与异步追加互相覆盖 */
 const memberRemoveQueue = new Map<string, Promise<void>>();
+interface PendingMemberRemoval {
+  gid: string;
+  mid: string;
+  isStillValid?: () => boolean;
+}
+/** 尚未落盘完成的待删除成员集合（file -> `${gid}\0${mid}` -> 任务），重试耗尽或关流失败时保留并排期续删 */
+const pendingMemberRemovals = new Map<string, Map<string, PendingMemberRemoval>>();
+const memberRemoveRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
-/**
- * 异步安全移除某群某成员的本地记录：
- * 先按文件串行化并等待已有 appendGroupMember 写流真正关闭刷盘，再同步读盘过滤并原子替换；
- * 若等待关闭期间又有新追加发生，则重新刷盘后再读，避免覆盖并发写入的新成员记录。
- */
-export async function removeGroupMemberAsync(dataDir: string, gid: string, mid: string): Promise<void> {
-  const p = groupMembersPath(dataDir);
+function pruneInvalidatedRemovals(p: string): Map<string, PendingMemberRemoval> | undefined {
+  const bucket = pendingMemberRemovals.get(p);
+  if (!bucket) return undefined;
+  for (const [k, entry] of bucket) {
+    if (entry.isStillValid && !entry.isStillValid()) {
+      bucket.delete(k);
+    }
+  }
+  if (bucket.size === 0) {
+    pendingMemberRemovals.delete(p);
+    return undefined;
+  }
+  return bucket;
+}
+
+function scheduleDeferredMemberRemoval(p: string, delayMs = 250): void {
+  if (memberRemoveRetryTimers.has(p)) return;
+  const timer = setTimeout(() => {
+    memberRemoveRetryTimers.delete(p);
+    void enqueueDrainMemberRemovals(p, Math.min(2000, delayMs * 2));
+  }, delayMs);
+  try { timer.unref?.(); } catch { /* ignore */ }
+  memberRemoveRetryTimers.set(p, timer);
+}
+
+function enqueueDrainMemberRemovals(p: string, nextDelayMs = 250): Promise<void> {
   const prev = memberRemoveQueue.get(p) ?? Promise.resolve();
   const task = prev.catch(() => undefined).then(async () => {
     for (let attempt = 0; attempt < 4; attempt += 1) {
+      if (!pruneInvalidatedRemovals(p)) return;
       const gen0 = appendGenOf(p);
       const closed = await closeFileAsync(p);
-      if (!closed) return;
-      if (appendGenOf(p) !== gen0 || hasActiveStream(p)) {
-        // 等待关流期间又有新追加，继续下一轮把新追加也刷盘再删，绝不覆盖新记录
+      const active = pruneInvalidatedRemovals(p);
+      if (!active) return;
+      if (!closed || appendGenOf(p) !== gen0 || hasActiveStream(p)) {
+        // 关流失败或等待期间有新追加：继续尝试把最新追加一并刷盘后再过滤，绝不覆盖新记录
         continue;
       }
+      const deleteKeys = new Set<string>(active.keys());
       try {
         const raw = readFileSync(p, 'utf8');
         const kept: string[] = [];
@@ -480,25 +518,71 @@ export async function removeGroupMemberAsync(dataDir: string, gid: string, mid: 
           if (!t) continue;
           try {
             const o = JSON.parse(t) as KnownGroupMember;
-            if (o && o.gid === gid && o.mid === mid) { removed += 1; continue; }
+            if (o && deleteKeys.has(`${o.gid}\u0000${o.mid}`)) { removed += 1; continue; }
           } catch { /* 坏行保留 */ }
           kept.push(l);
         }
         if (removed > 0) {
           writeTextAtomic(p, kept.length ? kept.join('\n') + '\n' : '');
           const hit = memberNameCache.get(p);
-          if (hit) hit.index.delete(`${gid}\u0000${mid}`);
+          if (hit) {
+            for (const dk of deleteKeys) hit.index.delete(dk);
+          }
         }
-      } catch { /* 文件不存在等情况忽略 */ }
+      } catch (err) {
+        // ENOENT 视为文件尚不存在（已无目标记录）；其他 IO 错则保留待删并排期重试
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          scheduleDeferredMemberRemoval(p, nextDelayMs);
+          return;
+        }
+      }
+      // 仅清理本轮实际处理掉且未在期间被新请求覆盖的待删项
+      const curBucket = pendingMemberRemovals.get(p);
+      if (curBucket) {
+        for (const dk of deleteKeys) {
+          if (curBucket.get(dk) === active.get(dk)) curBucket.delete(dk);
+        }
+        if (curBucket.size === 0) pendingMemberRemovals.delete(p);
+      }
       return;
+    }
+    // 4 轮即时尝试期间持续有并发追加或关流失败：绝不丢弃待删除任务，安排后续延迟续删
+    if (pruneInvalidatedRemovals(p)) {
+      scheduleDeferredMemberRemoval(p, nextDelayMs);
     }
   });
   memberRemoveQueue.set(p, task);
-  try {
-    await task;
-  } finally {
+  return task.finally(() => {
     if (memberRemoveQueue.get(p) === task) memberRemoveQueue.delete(p);
+  });
+}
+
+/**
+ * 异步安全移除某群某成员的本地记录：
+ * - 先登记到待删表，按文件串行化等待已有写流刷盘后原子过滤替换；
+ * - 传入 `opts.isStillValid` 时在最终删除前复核退群代次，若成员已重新入群则保留其新记录；
+ * - 若因持续并发写入或关流失败未能立即完成，保留待删项并自动排期续删，返回 false（不谎报已删）。
+ * @returns true = 已确认完成清理（或因成员重新入群而无需删除）；false = 尚在待删队列等待续删
+ */
+export async function removeGroupMemberAsync(
+  dataDir: string,
+  gid: string,
+  mid: string,
+  opts?: { isStillValid?: () => boolean },
+): Promise<boolean> {
+  if (opts?.isStillValid && !opts.isStillValid()) return true;
+  const p = groupMembersPath(dataDir);
+  const key = `${gid}\u0000${mid}`;
+  let bucket = pendingMemberRemovals.get(p);
+  if (!bucket) {
+    bucket = new Map();
+    pendingMemberRemovals.set(p, bucket);
   }
+  const entry: PendingMemberRemoval = { gid, mid, isStillValid: opts?.isStillValid };
+  bucket.set(key, entry);
+  await enqueueDrainMemberRemovals(p);
+  const stillPending = pendingMemberRemovals.get(p)?.get(key) === entry;
+  return !stillPending;
 }
 
 /**

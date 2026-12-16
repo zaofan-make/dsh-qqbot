@@ -88,10 +88,14 @@ export declare function getChatDeliveryStatus(dataDir: string, scope: 'group' | 
 export declare function ledgerSize(dataDir: string): number;
 /**
  * 异步安全移除某群某成员的本地记录：
- * 先按文件串行化并等待已有 appendGroupMember 写流真正关闭刷盘，再同步读盘过滤并原子替换；
- * 若等待关闭期间又有新追加发生，则重新刷盘后再读，避免覆盖并发写入的新成员记录。
+ * - 先登记到待删表，按文件串行化等待已有写流刷盘后原子过滤替换；
+ * - 传入 `opts.isStillValid` 时在最终删除前复核退群代次，若成员已重新入群则保留其新记录；
+ * - 若因持续并发写入或关流失败未能立即完成，保留待删项并自动排期续删，返回 false（不谎报已删）。
+ * @returns true = 已确认完成清理（或因成员重新入群而无需删除）；false = 尚在待删队列等待续删
  */
-export declare function removeGroupMemberAsync(dataDir: string, gid: string, mid: string): Promise<void>;
+export declare function removeGroupMemberAsync(dataDir: string, gid: string, mid: string, opts?: {
+    isStillValid?: () => boolean;
+}): Promise<boolean>;
 /**
  * 移除某群某成员的本地记录(同步版，保留兼容)。
  * 重写文件剔除该 gid+mid 的所有行; 文件不存在/无匹配则不动。

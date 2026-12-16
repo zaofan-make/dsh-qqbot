@@ -225,4 +225,55 @@ describe('GroupAdminClient 429/5xx 重试与 API v2 新能力', () => {
     expect(r.ok).toBe(false);
     expect(ackCalls).toBe(1);
   });
+
+  it('getBotState 旧请求晚于 force 刷新返回时，不覆盖最新缓存结果', async () => {
+    let resolveOld!: (res: Response) => void;
+    let callNo = 0;
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL) => {
+      if (String(url).includes('getAppAccessToken')) {
+        return new Response(JSON.stringify({ access_token: 'tk', expires_in: 7200 }), { status: 200 });
+      }
+      callNo += 1;
+      if (callNo === 1) {
+        return await new Promise<Response>((r) => { resolveOld = r; });
+      }
+      return new Response(JSON.stringify({ member_role: 'admin' }), { status: 200 });
+    }));
+
+    const client = createClient();
+    const oldReq = client.getBotState('G_RACE');
+    // 等待 oldReq 发出业务 fetch
+    await vi.waitFor(() => expect(callNo).toBe(1));
+    // 并发发起 force 刷新并先成功
+    const freshRes = await client.getBotState('G_RACE', { force: true });
+    expect(freshRes.ok).toBe(true);
+    expect(client.peekBotState('G_RACE')?.member_role).toBe('admin');
+
+    // 旧请求此时才返回 11253 失败 → 不得覆盖最新成功缓存
+    resolveOld(new Response(JSON.stringify({ code: 11253, message: 'old error' }), { status: 403 }));
+    await oldReq;
+    expect(client.peekBotState('G_RACE')?.member_role).toBe('admin');
+  });
+
+  it('ackInteraction 2.5s 总预算覆盖令牌重试等待，超时立即返回 TIMEOUT 供兜底', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal('fetch', vi.fn(async (url: string | URL) => {
+        if (String(url).includes('getAppAccessToken')) {
+          // 令牌接口返回 503 + Retry-After: 5，超过互动确认期限
+          return new Response('busy', { status: 503, headers: { 'retry-after': '5' } });
+        }
+        return new Response('{}', { status: 200 });
+      }));
+
+      const client = createClient();
+      const ackPromise = client.ackInteraction('INTERACTION_CREATE:ix_deadline', 4);
+      await vi.advanceTimersByTimeAsync(2600);
+      const res = await ackPromise;
+      expect(res.ok).toBe(false);
+      if (!res.ok) expect(res.err.code).toBe('TIMEOUT');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
