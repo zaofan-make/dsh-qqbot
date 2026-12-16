@@ -72,6 +72,19 @@ export declare function buildQuoteBlock(quote: ResolvedQuote | undefined, sticke
  */
 export declare function buildQuotePart(quote: ResolvedQuote | undefined, stickerDir: string): string;
 /**
+ * 结构化消息元素提取（API v2 message_type=101 并行消息 / 102 合并转发聊天记录）：
+ * 从 msg_elements[] 提取文本并清洗 BiDi 不可见字符；若 msg.content 已包含相同内容则跳过防重复。
+ */
+export declare function extractStructuredMsgElements(msg: {
+    msgType?: number;
+    content?: string;
+    msgElements?: Array<{
+        content?: string;
+        msg_idx?: string;
+        message_type?: number;
+    }>;
+}): string;
+/**
  * Layer 3: 带发送者标签的用户消息
  * 引用消息功能开启时, 每条入站都带**短消息号**(msgRef, 形如 0913a; 群聊挂发送者标签, 私聊独立一行)
  * —— AI 想引用对方时在正文写 [rf:短号](2026-09-13 主人定: 短号省 token, 台账见 msg-index.ts)。

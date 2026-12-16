@@ -42,6 +42,12 @@ export interface SessionLike {
         id: string;
     };
 }
+/** 适配主动: 同一入站消息(msg_id)最多被动回复条数（QQ 官方 API v2：普通群 5 条，私聊 4 条，群管理员/群主 50 条） */
+export declare const ADAPTIVE_MAX_PASSIVE = 5;
+export declare const ADAPTIVE_MAX_PASSIVE_C2C = 4;
+export declare const ADAPTIVE_MAX_PASSIVE_ADMIN = 48;
+/** 适配主动: 「最近收到消息」判据（QQ 官方被动回复窗口已放宽至 60 分钟；留 2 分钟安全余量取 58 分钟） */
+export declare const ADAPTIVE_RECENT_MS: number;
 /** 剔除正文里"已被 present 直发"的那部分 [MEDIA:file|…] 标记 */
 export declare function stripDeliveredFileMarkers(text: string, delivered: Set<string> | undefined, cwd: string | undefined): string;
 /**

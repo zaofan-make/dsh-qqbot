@@ -38,10 +38,18 @@ Licensed under the Academic Free License version 3.0
 
 v1.12.12 及更早版本以 **MIT** 发布，该授权永久有效、不可撤回；本 NOTICE 不影响那些版本的使用者。
 
-## 贡献
+## 贡献与社区参考
 
 感谢本项目接收过的社区贡献（排名不分先后）：
 `kinokn`（#43 / #44 / #45）、`Chaos-Paradox`（#41）、`Cypas`（#23 / #27 / #31 相关讨论与修复）等。
 
 这些贡献在提交时按当时的 MIT 许可纳入；若其中任何作者对本次许可证变更（MIT → AFL-3.0）
 有异议，请开 issue 联系，我们会为该部分保留 MIT 声明或作相应处理。
+
+### 社区衍生项目思路参考（净室重写）
+
+以下改进在参考社区衍生项目的问题定位与设计思路后，按本项目架构净室重写实现（未直接拷贝外部代码）：
+
+- [`RrOrange/dsh-qqbot`](https://github.com/RrOrange/dsh-qqbot)：定时任务宽限补发窗口（catch-up window）与 HTTP 429/5xx `Retry-After` 退避重试等稳健性设计思路。
+- [`Bemly/dsh-plug`](https://github.com/Bemly/dsh-plug)（AFL-3.0）：入站文本与昵称中 Unicode BiDi / 零宽控制字符清洗（保留 ZWJ `\u200d` 以兼容复合 Emoji）的问题定位。
+- [`wuwo1979/dsh-qqbot-muu`](https://github.com/wuwo1979/dsh-qqbot-muu)（MIT）：历史记录注入隔离思路已于本仓 `middleware-setup.ts` 既定链序（`historyRecorder` 先于 `ext-inbound`）覆盖。

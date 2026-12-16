@@ -31,6 +31,72 @@ function ledgerKeyOf(o: { scope?: string; id?: string; gid?: string; mid?: strin
 }
 /** 正在压缩的文件（防重入：压缩期间又攒满 200 条不叠加第二个压缩） */
 const compacting = new Set<string>();
+/**
+ * 纯函数：把 known-chats.jsonl 或 group-members.jsonl 的多行按对象键合并压缩为每对象一行，
+ * 保留最新昵称、头像、unionGroupId 以及退群/拒收状态（不因最新一行是事件行而丢昵称，也不因压缩丢失状态）。
+ */
+export function compactLedgerLines(raw: string): string {
+  const parsed: Array<Record<string, unknown>> = [];
+  for (const l of raw.split(NL)) {
+    const t = l.trim();
+    if (!t) continue;
+    try {
+      const o = JSON.parse(t) as Record<string, unknown>;
+      if (typeof o?.ts !== 'number') continue;
+      parsed.push(o);
+    } catch { /* 坏行跳过 */ }
+  }
+  if (parsed.length === 0) return '';
+  // 仅在存在逆序 ts 时排序，正常 append-only 文件本身有序（O(n) 检查）
+  let outOfOrder = false;
+  for (let i = 1; i < parsed.length; i++) {
+    if ((parsed[i]!.ts as number) < (parsed[i - 1]!.ts as number)) { outOfOrder = true; break; }
+  }
+  if (outOfOrder) parsed.sort((a, b) => (a.ts as number) - (b.ts as number));
+
+  const map = new Map<string, Record<string, unknown>>();
+  for (const o of parsed) {
+    const key = ledgerKeyOf(o as { scope?: string; id?: string; gid?: string; mid?: string });
+    if (!key) continue;
+    const isChat = typeof o.scope === 'string' && typeof o.id === 'string';
+    const cur = map.get(key);
+    if (isChat) {
+      const isLifecycleOnly = o.leftAt !== undefined || o.leftCleared === true || o.rejectAt !== undefined || o.rejectCleared === true;
+      const next: Record<string, unknown> = cur
+        ? { ...cur }
+        : { ts: o.ts, scope: o.scope, id: o.id };
+      if ((o.ts as number) >= ((next.ts as number) || 0)) next.ts = o.ts;
+      if (typeof o.name === 'string' && o.name) next.name = o.name;
+      if (typeof o.unionGroupId === 'string' && o.unionGroupId) next.unionGroupId = o.unionGroupId;
+      if (typeof o.leftAt === 'number') {
+        next.leftAt = o.leftAt;
+      } else if (o.leftCleared === true || !isLifecycleOnly) {
+        delete next.leftAt;
+      }
+      delete next.leftCleared;
+      if (typeof o.rejectAt === 'number') {
+        next.rejectAt = o.rejectAt;
+        if (typeof o.rejectReason === 'string' && o.rejectReason) next.rejectReason = o.rejectReason;
+      } else if (o.rejectCleared === true) {
+        delete next.rejectAt;
+        delete next.rejectReason;
+      }
+      delete next.rejectCleared;
+      map.set(key, next);
+    } else {
+      const next: Record<string, unknown> = cur
+        ? { ...cur }
+        : { ts: o.ts, gid: o.gid, mid: o.mid };
+      if ((o.ts as number) >= ((next.ts as number) || 0)) next.ts = o.ts;
+      if (typeof o.name === 'string' && o.name) next.name = o.name;
+      if (typeof o.avatar === 'string' && o.avatar) next.avatar = o.avatar;
+      map.set(key, next);
+    }
+  }
+  if (map.size === 0) return '';
+  return [...map.values()].map((o) => JSON.stringify(o)).join(NL) + NL;
+}
+
 async function compactLedgerFile(file: string): Promise<void> {
   if (compacting.has(file)) return;
   compacting.add(file);
@@ -52,25 +118,8 @@ async function compactLedgerFile(file: string): Promise<void> {
     // 等待期间如果该文件又被 `appendLine` 重开了流 → 放弃本轮替换（绝不丢数据，下次再压）
     if (hasActiveStream(file)) return;
     const raw = readFileSync(file, 'utf8');
-    const map = new Map<string, unknown>();
-    for (const l of raw.split(NL)) {
-      const t = l.trim();
-      if (!t) continue;
-      try {
-        const o = JSON.parse(t) as { ts?: number; scope?: string; id?: string; gid?: string; mid?: string };
-        if (typeof o.ts !== 'number') continue;
-        const key = ledgerKeyOf(o);
-        if (!key) continue;
-        const cur = map.get(key) as { ts?: number } | undefined;
-        if (!cur || (o.ts as number) > (cur.ts || 0)) map.set(key, o);
-      } catch { /* 坏行跳过 */ }
-    }
-    if (map.size === 0) return;
-    // ★ 2026-11-12（外部 AI 审查启发）：**不再每次全表 sort**。
-    //   压缩只需要"每个 key 留最新一条 + 稳定顺序"，而 jsonl 的物理顺序对读取方没有语义要求
-    //   （读取方一律按 ts 自己排）。Map 的插入顺序天然稳定，直接用即可，
-    //   省掉一次 O(n log n) —— 这条路径每 200 次追加会跑一次，人多的实例上能明显省。
-    const out = [...map.values()].map((o) => JSON.stringify(o)).join(NL) + NL;
+    const out = compactLedgerLines(raw);
+    if (!out) return;
     // ★ 4.5（第二版修正）：**用统一的原子写**（tmp + rename + EBUSY 重试 + finally 清理）——
     //   原来手写 tmp/rename，写失败会留 `.tmp-*` 垃圾，Windows 上也没重试。
     writeTextAtomic(file, out);
@@ -85,12 +134,25 @@ function noteLedgerAppend(file: string): void {
   if (n >= COMPACT_EVERY) void compactLedgerFile(file);
 }
 import type { MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
+import { cleanInboundText } from '../shared/mention-clean.js';
 
 export interface KnownChatLine {
   ts: number;
   scope: 'group' | 'c2c';
   id: string;
   name?: string;
+  /** 跨 AppID 同群标识（2026-11-16 官方新增 union_group_openid） */
+  unionGroupId?: string;
+  /** 退群/删好友时间戳（GROUP_DEL_ROBOT / FRIEND_DEL）；收到新消息或 GROUP_ADD_ROBOT 时清除 */
+  leftAt?: number;
+  /** 显式清除 leftAt（重新入群） */
+  leftCleared?: boolean;
+  /** 主动消息被关闭时间戳（GROUP_MSG_REJECT / C2C_MSG_REJECT） */
+  rejectAt?: number;
+  /** 拒收原因 */
+  rejectReason?: string;
+  /** 显式清除 rejectAt（GROUP_MSG_RECEIVE / C2C_MSG_RECEIVE 重新开启） */
+  rejectCleared?: boolean;
 }
 
 /** 群成员行(本地兜底名单: 官方成员列表未开放, 用"见过的发言者"近似) */
@@ -99,6 +161,8 @@ export interface KnownGroupMember {
   gid: string;
   mid: string;
   name?: string;
+  /** 2026-11-16 官方新增 author.avatar 或 /v2/users/{id}/info 头像 URL */
+  avatar?: string;
 }
 
 /** 台账文件路径(与图库同 dataDir, host 侧可经 sticker store 推导) */
@@ -139,10 +203,10 @@ export function readGroupMembers(
   dataDir: string,
   gid?: string,
   limit = 300,
-): Array<{ gid: string; mid: string; name?: string; lastSeen: number; count: number }> {
+): Array<{ gid: string; mid: string; name?: string; avatar?: string; lastSeen: number; count: number }> {
   try {
     const raw = readFileSync(groupMembersPath(dataDir), 'utf8');
-    const map = new Map<string, { gid: string; mid: string; name?: string; lastSeen: number; count: number }>();
+    const map = new Map<string, { gid: string; mid: string; name?: string; avatar?: string; lastSeen: number; count: number }>();
     for (const l of raw.split('\n')) {
       const t = l.trim();
       if (!t) continue;
@@ -152,10 +216,14 @@ export function readGroupMembers(
         if (gid && o.gid !== gid) continue;
         const key = `${o.gid}:${o.mid}`;
         const cur = map.get(key);
-        if (!cur) map.set(key, { gid: o.gid, mid: o.mid, name: o.name, lastSeen: o.ts, count: 1 });
+        if (!cur) map.set(key, { gid: o.gid, mid: o.mid, name: o.name, avatar: o.avatar, lastSeen: o.ts, count: 1 });
         else {
           cur.count += 1;
-          if (o.ts > cur.lastSeen) { cur.lastSeen = o.ts; if (o.name) cur.name = o.name; }
+          if (o.ts >= cur.lastSeen) {
+            cur.lastSeen = o.ts;
+            if (o.name) cur.name = o.name;
+            if (o.avatar) cur.avatar = o.avatar;
+          }
         }
       } catch { /* 坏行跳过 */ }
     }
@@ -177,7 +245,18 @@ export function readLedger(dataDir: string): KnownChatLine[] {
       try {
         const o = JSON.parse(t) as KnownChatLine;
         if (o && typeof o.id === 'string' && (o.scope === 'group' || o.scope === 'c2c')) {
-          lines.push({ ts: typeof o.ts === 'number' ? o.ts : 0, scope: o.scope, id: o.id, name: typeof o.name === 'string' ? o.name : undefined });
+          lines.push({
+            ts: typeof o.ts === 'number' ? o.ts : 0,
+            scope: o.scope,
+            id: o.id,
+            name: typeof o.name === 'string' ? o.name : undefined,
+            ...(typeof o.unionGroupId === 'string' && o.unionGroupId ? { unionGroupId: o.unionGroupId } : {}),
+            ...(typeof o.leftAt === 'number' ? { leftAt: o.leftAt } : {}),
+            ...(o.leftCleared === true ? { leftCleared: true } : {}),
+            ...(typeof o.rejectAt === 'number' ? { rejectAt: o.rejectAt } : {}),
+            ...(typeof o.rejectReason === 'string' && o.rejectReason ? { rejectReason: o.rejectReason } : {}),
+            ...(o.rejectCleared === true ? { rejectCleared: true } : {}),
+          });
         }
       } catch { /* 坏行跳过 */ }
     }
@@ -187,29 +266,100 @@ export function readLedger(dataDir: string): KnownChatLine[] {
   }
 }
 
+export interface AggregatedKnownChat {
+  scope: 'group' | 'c2c';
+  id: string;
+  name?: string;
+  unionGroupId?: string;
+  leftAt?: number;
+  rejectAt?: number;
+  rejectReason?: string;
+  lastSeen: number;
+  count: number;
+}
+
 /**
- * 聚合"最近聊过的对象"(供下拉): 每对象保留最近 ts/最近昵称 + 消息数。
+ * 聚合"最近聊过的对象"(供下拉 + 主动推送前状态查询): 每对象保留最近 ts/最近昵称 + 消息数 + 退群/拒收状态。
  * c2c 优先展示昵称; group 无群名, name=该群最近发言者昵称。
  */
 export function aggregateKnownChats(
   lines: KnownChatLine[],
   limit = 60,
-): Array<{ scope: 'group' | 'c2c'; id: string; name?: string; lastSeen: number; count: number }> {
-  const map = new Map<string, { scope: 'group' | 'c2c'; id: string; name?: string; lastSeen: number; count: number }>();
-  for (const l of lines) {
+): AggregatedKnownChat[] {
+  const map = new Map<string, AggregatedKnownChat>();
+  const ordered = lines.slice().sort((a, b) => a.ts - b.ts);
+  for (const l of ordered) {
     const key = `${l.scope}:${l.id}`;
-    const cur = map.get(key);
+    const isLifecycleOnly = l.leftAt !== undefined || l.leftCleared === true || l.rejectAt !== undefined || l.rejectCleared === true;
+    let cur = map.get(key);
     if (!cur) {
-      map.set(key, { scope: l.scope, id: l.id, name: l.name, lastSeen: l.ts, count: 1 });
+      cur = { scope: l.scope, id: l.id, name: l.name, lastSeen: l.ts, count: isLifecycleOnly ? 0 : 1 };
+      map.set(key, cur);
     } else {
-      cur.count += 1;
-      if (l.ts > cur.lastSeen) {
+      if (!isLifecycleOnly) cur.count += 1;
+      if (l.ts >= cur.lastSeen) {
         cur.lastSeen = l.ts;
         if (l.name) cur.name = l.name; // group: 群名不可得, 用最近发言者昵称帮助辨认
       }
     }
+    if (l.unionGroupId) cur.unionGroupId = l.unionGroupId;
+    if (l.leftAt !== undefined) {
+      cur.leftAt = l.leftAt;
+    } else if (l.leftCleared === true || !isLifecycleOnly) {
+      // 重新入群或该群/好友又来了真实消息 ⇒ 自动恢复在群/好友状态
+      delete cur.leftAt;
+    }
+    if (l.rejectAt !== undefined) {
+      cur.rejectAt = l.rejectAt;
+      if (l.rejectReason) cur.rejectReason = l.rejectReason;
+    } else if (l.rejectCleared === true) {
+      delete cur.rejectAt;
+      delete cur.rejectReason;
+    }
   }
-  return [...map.values()].sort((a, b) => b.lastSeen - a.lastSeen).slice(0, limit);
+  const all = [...map.values()].sort((a, b) => b.lastSeen - a.lastSeen);
+  return limit > 0 ? all.slice(0, limit) : all;
+}
+
+/** 台账投递状态索引缓存（按文件 mtime+size 失效，供 scheduler / 主动发送快速判重） */
+const deliveryStatusCache = new Map<string, { key: string; index: Map<string, { leftAt?: number; rejectAt?: number; rejectReason?: string; unionGroupId?: string }> }>();
+
+/**
+ * 查询某群/私聊的投递状态（是否已退群/删好友、是否关闭主动消息）。
+ * 主动推送（如定时任务）前调用：命中 leftAt 或 rejectAt 直接跳过，避免空转重试与撞限频。
+ */
+export function getChatDeliveryStatus(
+  dataDir: string,
+  scope: 'group' | 'c2c',
+  id: string,
+): { leftAt?: number; rejectAt?: number; rejectReason?: string; unionGroupId?: string } {
+  const s = String(id ?? '').trim();
+  if (!dataDir || !s) return {};
+  const file = ledgerPath(dataDir);
+  let key = 'missing';
+  try {
+    const st = statSync(file);
+    key = `${st.mtimeMs}:${st.size}`;
+  } catch { /* 尚无台账 */ }
+  const hit = deliveryStatusCache.get(file);
+  let index: Map<string, { leftAt?: number; rejectAt?: number; rejectReason?: string; unionGroupId?: string }>;
+  if (hit && hit.key === key) {
+    index = hit.index;
+  } else {
+    index = new Map();
+    for (const c of aggregateKnownChats(readLedger(dataDir), 0)) {
+      if (c.leftAt !== undefined || c.rejectAt !== undefined || c.unionGroupId) {
+        index.set(`${c.scope}:${c.id}`, {
+          ...(c.leftAt !== undefined ? { leftAt: c.leftAt } : {}),
+          ...(c.rejectAt !== undefined ? { rejectAt: c.rejectAt } : {}),
+          ...(c.rejectReason ? { rejectReason: c.rejectReason } : {}),
+          ...(c.unionGroupId ? { unionGroupId: c.unionGroupId } : {}),
+        });
+      }
+    }
+    deliveryStatusCache.set(file, { key, index });
+  }
+  return index.get(`${scope}:${s}`) ?? {};
 }
 
 /** 台账文件大小(给 host 状态用; 不存在返回 0) */
@@ -306,16 +456,41 @@ export function resolveMentionNames(text: string, dataDir: string, gid?: string)
 export function chatLedgerRecorder(dataDir: string) {
   return async (ctx: MiddlewareContext, next: () => Promise<void>): Promise<void> => {
     try {
-      const msg = ctx.message as { kind?: string; senderId?: string; senderName?: string; groupOpenid?: string };
+      const msg = ctx.message as {
+        kind?: string;
+        senderId?: string;
+        senderName?: string;
+        groupOpenid?: string;
+        raw?: { union_group_openid?: string; author?: { avatar?: string } };
+      };
       const now = Date.now();
+      const cleanName = cleanInboundText(msg.senderName).trim() || undefined;
+      const unionGroupId = typeof msg.raw?.union_group_openid === 'string' && msg.raw.union_group_openid.trim()
+        ? msg.raw.union_group_openid.trim()
+        : undefined;
+      const avatar = typeof msg.raw?.author?.avatar === 'string' && msg.raw.author.avatar.trim()
+        ? msg.raw.author.avatar.trim()
+        : undefined;
       if (msg.kind === 'group' && msg.groupOpenid) {
-        appendLedger(dataDir, { ts: now, scope: 'group', id: msg.groupOpenid, name: msg.senderName || undefined });
+        appendLedger(dataDir, {
+          ts: now,
+          scope: 'group',
+          id: msg.groupOpenid,
+          name: cleanName,
+          ...(unionGroupId ? { unionGroupId } : {}),
+        });
         // 群成员兜底名单(官方成员列表未开放): 每个发言者都记, 禁言面板按群聚合可"选人"
         if (msg.senderId) {
-          appendGroupMember(dataDir, { ts: now, gid: msg.groupOpenid, mid: msg.senderId, name: msg.senderName || undefined });
+          appendGroupMember(dataDir, {
+            ts: now,
+            gid: msg.groupOpenid,
+            mid: msg.senderId,
+            name: cleanName,
+            ...(avatar ? { avatar } : {}),
+          });
         }
       } else if ((msg.kind === 'c2c' || msg.kind === 'direct') && msg.senderId) {
-        appendLedger(dataDir, { ts: now, scope: 'c2c', id: msg.senderId, name: msg.senderName || undefined });
+        appendLedger(dataDir, { ts: now, scope: 'c2c', id: msg.senderId, name: cleanName });
       }
     } catch { /* 记录失败不影响主链 */ }
     await next();

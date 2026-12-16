@@ -7,7 +7,7 @@
  *      后者是她该主动接话的常态，拿它扣分是错的（主人亲口纠正过）。
  */
 import { describe, expect, it } from 'vitest';
-import { replaceBotMention, mentionsOthers } from './mention-clean.js';
+import { cleanInboundText, replaceBotMention, mentionsOthers, stripLeadingMentions } from './mention-clean.js';
 
 const BOT = '49C7A1D43E0018DF6F5E9DAB9C823E28';
 const OTHER = 'FB3FB5B8A7B65973682C3CFEEEEFB14A';
@@ -44,5 +44,19 @@ describe('mentionsOthers — @ 的是别人（不是"没人@她"）', () => {
   it('平台细节：她被 @ 时 mentions 不含 bot 自身，所以只看 wasMentioned 就够', () => {
     // GROUP_AT_MESSAGE_CREATE 的 mentions 是"别人"的列表 —— 若不加 wasMentioned 判断就会被误扣
     expect(mentionsOthers([{ id: OTHER, is_you: false }], true)).toBe(false);
+  });
+});
+
+describe('cleanInboundText — 剥离 BiDi 与零宽字符（保留 Emoji ZWJ）', () => {
+  it('剥离常见 BiDi 方向覆盖与零宽空格，保留正常文本与复合 Emoji ZWJ', () => {
+    expect(cleanInboundText('\u200b/new\u200e')).toBe('/new');
+    expect(cleanInboundText('你好\u202e世界\u2066!\u2069')).toBe('你好世界!');
+    // 👨‍👩‍👧‍👦 含 \u200d (ZWJ)，必须完整保留
+    expect(cleanInboundText('全家福 👨‍👩‍👧‍👦\u200b')).toBe('全家福 👨‍👩‍👧‍👦');
+  });
+
+  it('stripLeadingMentions 会先清洗零宽/BiDi，防止阻断斜杠命令识别', () => {
+    expect(stripLeadingMentions(`<@${BOT}> \u200b/approve ABC123`)).toBe('/approve ABC123');
+    expect(stripLeadingMentions('\u200e\u200b/bot-me')).toBe('/bot-me');
   });
 });

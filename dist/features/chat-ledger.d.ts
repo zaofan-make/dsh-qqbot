@@ -1,9 +1,26 @@
+/**
+ * 纯函数：把 known-chats.jsonl 或 group-members.jsonl 的多行按对象键合并压缩为每对象一行，
+ * 保留最新昵称、头像、unionGroupId 以及退群/拒收状态（不因最新一行是事件行而丢昵称，也不因压缩丢失状态）。
+ */
+export declare function compactLedgerLines(raw: string): string;
 import type { MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
 export interface KnownChatLine {
     ts: number;
     scope: 'group' | 'c2c';
     id: string;
     name?: string;
+    /** 跨 AppID 同群标识（2026-11-16 官方新增 union_group_openid） */
+    unionGroupId?: string;
+    /** 退群/删好友时间戳（GROUP_DEL_ROBOT / FRIEND_DEL）；收到新消息或 GROUP_ADD_ROBOT 时清除 */
+    leftAt?: number;
+    /** 显式清除 leftAt（重新入群） */
+    leftCleared?: boolean;
+    /** 主动消息被关闭时间戳（GROUP_MSG_REJECT / C2C_MSG_REJECT） */
+    rejectAt?: number;
+    /** 拒收原因 */
+    rejectReason?: string;
+    /** 显式清除 rejectAt（GROUP_MSG_RECEIVE / C2C_MSG_RECEIVE 重新开启） */
+    rejectCleared?: boolean;
 }
 /** 群成员行(本地兜底名单: 官方成员列表未开放, 用"见过的发言者"近似) */
 export interface KnownGroupMember {
@@ -11,6 +28,8 @@ export interface KnownGroupMember {
     gid: string;
     mid: string;
     name?: string;
+    /** 2026-11-16 官方新增 author.avatar 或 /v2/users/{id}/info 头像 URL */
+    avatar?: string;
 }
 /** 台账文件路径(与图库同 dataDir, host 侧可经 sticker store 推导) */
 export declare function ledgerPath(dataDir: string): string;
@@ -32,22 +51,38 @@ export declare function readGroupMembers(dataDir: string, gid?: string, limit?: 
     gid: string;
     mid: string;
     name?: string;
+    avatar?: string;
     lastSeen: number;
     count: number;
 }>;
 /** host 侧读台账文件(不存在/坏行容错), 返回按 ts 升序的行 */
 export declare function readLedger(dataDir: string): KnownChatLine[];
-/**
- * 聚合"最近聊过的对象"(供下拉): 每对象保留最近 ts/最近昵称 + 消息数。
- * c2c 优先展示昵称; group 无群名, name=该群最近发言者昵称。
- */
-export declare function aggregateKnownChats(lines: KnownChatLine[], limit?: number): Array<{
+export interface AggregatedKnownChat {
     scope: 'group' | 'c2c';
     id: string;
     name?: string;
+    unionGroupId?: string;
+    leftAt?: number;
+    rejectAt?: number;
+    rejectReason?: string;
     lastSeen: number;
     count: number;
-}>;
+}
+/**
+ * 聚合"最近聊过的对象"(供下拉 + 主动推送前状态查询): 每对象保留最近 ts/最近昵称 + 消息数 + 退群/拒收状态。
+ * c2c 优先展示昵称; group 无群名, name=该群最近发言者昵称。
+ */
+export declare function aggregateKnownChats(lines: KnownChatLine[], limit?: number): AggregatedKnownChat[];
+/**
+ * 查询某群/私聊的投递状态（是否已退群/删好友、是否关闭主动消息）。
+ * 主动推送（如定时任务）前调用：命中 leftAt 或 rejectAt 直接跳过，避免空转重试与撞限频。
+ */
+export declare function getChatDeliveryStatus(dataDir: string, scope: 'group' | 'c2c', id: string): {
+    leftAt?: number;
+    rejectAt?: number;
+    rejectReason?: string;
+    unionGroupId?: string;
+};
 /** 台账文件大小(给 host 状态用; 不存在返回 0) */
 export declare function ledgerSize(dataDir: string): number;
 /**

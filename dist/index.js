@@ -661,6 +661,8 @@ async function installLiveSettings(ctx, live, logger, nsOverride) {
         // ★ 2026-12-10：entry 必须带上 live 当前值，否则首次 sync 会用 schema 默认 false
         //   把用户面板里存的 true 静默盖掉（本文件被这个坑咬过 N 次）。
         streaming: live.streaming,
+        c2cTypingNotify: live.c2cTypingNotify !== false,
+        schedulerCatchUpMin: typeof live.schedulerCatchUpMin === 'number' && isFinite(live.schedulerCatchUpMin) ? live.schedulerCatchUpMin : 30,
         dataRoot: live.dataRoot,
         behavior: live.behavior,
         sticker: {
@@ -784,6 +786,11 @@ async function installLiveSettings(ctx, live, logger, nsOverride) {
             //   `outbound.streamableNow()` 每回合实时读 `config.streaming`，所以这里同步就够了。
             if (typeof next.streaming === 'boolean')
                 live.streaming = next.streaming;
+            if (typeof next.c2cTypingNotify === 'boolean')
+                live.c2cTypingNotify = next.c2cTypingNotify;
+            if (typeof next.schedulerCatchUpMin === 'number' && isFinite(next.schedulerCatchUpMin)) {
+                live.schedulerCatchUpMin = Math.min(720, Math.max(0, Math.floor(Number(next.schedulerCatchUpMin))));
+            }
             // ★ 2026-12-08（同 §1 第 2 条那个坑）：面板改了必须同步进 live，否则要重启才生效。
             //   注意 0 是合法值（永不回收），所以判是 number 而不是判 truthy。
             if (typeof next.sessionIdleTimeoutMin === 'number' && isFinite(next.sessionIdleTimeoutMin)) {

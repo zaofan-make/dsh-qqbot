@@ -481,6 +481,18 @@ window.__ModuleLoader__.load({
             def: false,
           },
           {
+            k: 'c2cTypingNotify', kw: '正在输入 输入状态 typing input_notify 私聊 反馈 提示',
+            t: 'bool',
+            label: '私聊显示「对方正在输入…」（默认开）：私聊思考或调用工具超过 1.5 秒时推送输入状态，提升等待反馈；关掉则不发',
+            def: true,
+          },
+          {
+            k: 'schedulerCatchUpMin', kw: '定时 补发 宽限 窗口 错过 重启 休眠 scheduler catchup 分钟',
+            t: 'num',
+            label: '每日定时任务宽限补发窗口（分钟，默认 30；0=仅准点触发）：短重启/休眠唤醒/卡顿错过整分钟后，在今天窗口内仍可补发一次（不跨午夜）',
+            def: 30,
+          },
+          {
             k: 'archiveOnNewSession', kw: '归档 旧会话 新档 new bot-new 换模型 侧边栏 僵尸档 workspace',
             t: 'bool', label: '开新档时自动归档旧会话（默认开）：/new、/bot-new、换模型 fork 出新档时，把被取代的旧会话写进宿主「已归档」，侧边栏不再堆僵尸档；旧档仍可被 QQ 消息拉回可见',
             def: true,
@@ -2384,10 +2396,22 @@ window.__ModuleLoader__.load({
         fetch('api/qqbot-settings/known-chats' + qDD).then(function (r) { return r.json() }).catch(function () { return {} }),
         fetch('api/qqbot-settings/group/members_local' + qM).then(function (r) { return r.json() }).catch(function () { return {} }),
       ]).then(function (rs) {
-        var groups = ((rs[0] && rs[0].groups) || []).map(function (g) {
-          return { scope: 'group', id: g.gid, name: g.name || '', lastSeen: g.lastAt || 0, count: 0 }
-        })
         var known = ((rs[1] && rs[1].chats) || [])
+        var statusByKey = {}
+        known.forEach(function (c) {
+          if (c && c.scope && c.id) statusByKey[c.scope + ':' + c.id] = c
+        })
+        var fmtStatusTag = function (st, isGroup) {
+          if (!st) return ''
+          var tags = []
+          if (st.leftAt) tags.push(isGroup ? '[已退群]' : '[已删好友]')
+          if (st.rejectAt) tags.push('[拒收主动]')
+          return tags.length ? ' ' + tags.join('') : ''
+        }
+        var groups = ((rs[0] && rs[0].groups) || []).map(function (g) {
+          var st = statusByKey['group:' + g.gid]
+          return { scope: 'group', id: g.gid, name: (g.name || '') + fmtStatusTag(st, true), lastSeen: g.lastAt || 0, count: 0, leftAt: st && st.leftAt, rejectAt: st && st.rejectAt }
+        })
         // 成员表: mid -> 最近昵称(给私聊/无台账名时补名)
         var nameByMid = {}
         ;((rs[2] && rs[2].members) || []).forEach(function (m) {
@@ -2402,7 +2426,7 @@ window.__ModuleLoader__.load({
           if (c.scope !== 'c2c' || !c.id || seen[c.id]) return
           seen[c.id] = 1
           var nm = c.name || (nameByMid[c.id] && nameByMid[c.id].name) || ''
-          c2c.push({ scope: 'c2c', id: c.id, name: nm, lastSeen: c.lastSeen || 0, count: c.count || 0 })
+          c2c.push({ scope: 'c2c', id: c.id, name: nm + fmtStatusTag(c, false), lastSeen: c.lastSeen || 0, count: c.count || 0, leftAt: c.leftAt, rejectAt: c.rejectAt })
         })
         // 只列真·私聊过的人(known-chats scope=c2c): 群成员没有可私聊会话(dsh 一会话一对象),
         // 且群 member_openid 与 c2c openid 不同域, 补进来定时发私聊必失败 —— 不混入。

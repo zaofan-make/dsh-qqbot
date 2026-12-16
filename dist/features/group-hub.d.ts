@@ -3,7 +3,7 @@ import type { Logger } from '../types.js';
 import type { SessionManager } from '../session/index.js';
 export interface HubNotice {
     /** 事件类型(文案前缀/分类用) */
-    kind: 'join_request' | 'member_add' | 'add_robot';
+    kind: 'join_request' | 'member_add' | 'add_robot' | 'del_robot' | 'member_remove' | 'msg_reject' | 'msg_receive';
     /** 群 openid */
     gid: string;
     /** 群内成员/操作者 openid(有则给) */
@@ -49,8 +49,37 @@ export declare function handleGroupMemberAddEvent(data: unknown, opts: {
     logger: Logger;
     manager: SessionManager;
 }): Promise<boolean>;
-/** GROUP_ADD_ROBOT: 机器人被拉进新群 → 记群台账(known-chats group 首见)+ hub 通知 */
+/** GROUP_ADD_ROBOT: 机器人被拉进新群 → 记群台账(known-chats group 首见 + 清除旧 leftAt)+ hub 通知 */
 export declare function handleGroupAddRobotEvent(data: unknown, opts: {
+    config: ImQQBotConfig;
+    logger: Logger;
+    manager: SessionManager;
+}): Promise<boolean>;
+/** GROUP_DEL_ROBOT: 机器人被移出群 → 标记台账 leftAt（后续定时/主动推送自动跳过）+ hub 通知 */
+export declare function handleGroupDelRobotEvent(data: unknown, opts: {
+    config: ImQQBotConfig;
+    logger: Logger;
+    manager: SessionManager;
+}): Promise<boolean>;
+/** GROUP_MEMBER_REMOVE: 群成员退群/被移出 → 清理本地成员台账 + hub 通知 */
+export declare function handleGroupMemberRemoveEvent(data: unknown, opts: {
+    config: ImQQBotConfig;
+    logger: Logger;
+    manager: SessionManager;
+}): Promise<boolean>;
+/** FRIEND_DEL: 用户删除机器人好友 → 标记私聊台账 leftAt */
+export declare function handleFriendDelEvent(data: unknown, opts: {
+    config: ImQQBotConfig;
+    logger: Logger;
+}): Promise<boolean>;
+/** GROUP_MSG_REJECT / C2C_MSG_REJECT: 群或用户关闭机器人主动消息 → 标记台账 rejectAt */
+export declare function handleMsgRejectEvent(data: unknown, scope: 'group' | 'c2c', opts: {
+    config: ImQQBotConfig;
+    logger: Logger;
+    manager: SessionManager;
+}): Promise<boolean>;
+/** GROUP_MSG_RECEIVE / C2C_MSG_RECEIVE: 群或用户重新开启机器人主动消息 → 清除台账 rejectAt */
+export declare function handleMsgReceiveEvent(data: unknown, scope: 'group' | 'c2c', opts: {
     config: ImQQBotConfig;
     logger: Logger;
     manager: SessionManager;

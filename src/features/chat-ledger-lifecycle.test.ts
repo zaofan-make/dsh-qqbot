@@ -1,0 +1,119 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  aggregateKnownChats,
+  appendGroupMember,
+  appendLedger,
+  compactLedgerLines,
+  getChatDeliveryStatus,
+  readGroupMembers,
+  readLedger,
+  removeGroupMember,
+} from './chat-ledger.js';
+import { closeFileAsync } from '../shared/async-append.js';
+
+describe('chat-ledger lifecycle & compaction', () => {
+  const dirs: string[] = [];
+  afterEach(async () => {
+    for (const d of dirs.splice(0)) {
+      await closeFileAsync(join(d, 'known-chats.jsonl'));
+      await closeFileAsync(join(d, 'group-members.jsonl'));
+      try { rmSync(d, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  });
+
+  it('退群/重入群、拒收/开启主动、普通消息与 unionGroupId 聚合语义正确', () => {
+    const t0 = 1_700_000_000_000;
+    const aggregated = aggregateKnownChats([
+      { ts: t0, scope: 'group', id: 'G1', name: 'Alice', unionGroupId: 'UG_1' },
+      { ts: t0 + 100, scope: 'group', id: 'G1', rejectAt: t0 + 100, rejectReason: 'GROUP_MSG_REJECT' },
+      // 普通消息不清除 rejectAt（用户可以关主动消息但继续被动聊天）
+      { ts: t0 + 200, scope: 'group', id: 'G1', name: 'Bob' },
+      // 退群同时保留原 name 与 unionGroupId
+      { ts: t0 + 300, scope: 'group', id: 'G1', leftAt: t0 + 300 },
+    ]);
+    expect(aggregated).toHaveLength(1);
+    expect(aggregated[0]?.name).toBe('Bob');
+    expect(aggregated[0]?.unionGroupId).toBe('UG_1');
+    expect(aggregated[0]?.rejectAt).toBe(t0 + 100);
+    expect(aggregated[0]?.leftAt).toBe(t0 + 300);
+
+    // 重新入群 + 重新开启主动
+    const recovered = aggregateKnownChats([
+      { ts: t0, scope: 'group', id: 'G1', name: 'Alice', unionGroupId: 'UG_1' },
+      { ts: t0 + 100, scope: 'group', id: 'G1', leftAt: t0 + 100 },
+      { ts: t0 + 200, scope: 'group', id: 'G1', rejectAt: t0 + 200 },
+      { ts: t0 + 300, scope: 'group', id: 'G1', leftCleared: true },
+      { ts: t0 + 400, scope: 'group', id: 'G1', rejectCleared: true },
+    ]);
+    expect(recovered[0]?.leftAt).toBeUndefined();
+    expect(recovered[0]?.rejectAt).toBeUndefined();
+    expect(recovered[0]?.name).toBe('Alice');
+    expect(recovered[0]?.unionGroupId).toBe('UG_1');
+  });
+
+  it('compactLedgerLines 压缩时保留昵称、unionGroupId、头像和退群/拒收状态', () => {
+    const t0 = 1_700_000_000_000;
+    const chatRaw = [
+      JSON.stringify({ ts: t0, scope: 'group', id: 'G1', name: 'Alice', unionGroupId: 'UG_1' }),
+      JSON.stringify({ ts: t0 + 10, scope: 'group', id: 'G1', rejectAt: t0 + 10, rejectReason: 'GROUP_MSG_REJECT' }),
+      JSON.stringify({ ts: t0 + 20, scope: 'group', id: 'G1', leftAt: t0 + 20 }),
+    ].join('\n') + '\n';
+
+    const compacted = compactLedgerLines(chatRaw);
+    const lines = compacted.trim().split('\n').map((s) => JSON.parse(s) as Record<string, unknown>);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatchObject({
+      ts: t0 + 20,
+      scope: 'group',
+      id: 'G1',
+      name: 'Alice',
+      unionGroupId: 'UG_1',
+      rejectAt: t0 + 10,
+      rejectReason: 'GROUP_MSG_REJECT',
+      leftAt: t0 + 20,
+    });
+
+    const memberRaw = [
+      JSON.stringify({ ts: t0, gid: 'G1', mid: 'M1', name: 'Alice', avatar: 'https://a.png' }),
+      JSON.stringify({ ts: t0 + 50, gid: 'G1', mid: 'M1', name: 'Alice2' }),
+    ].join('\n') + '\n';
+    const compactedMem = compactLedgerLines(memberRaw);
+    const memLines = compactedMem.trim().split('\n').map((s) => JSON.parse(s) as Record<string, unknown>);
+    expect(memLines).toHaveLength(1);
+    expect(memLines[0]).toMatchObject({
+      ts: t0 + 50,
+      gid: 'G1',
+      mid: 'M1',
+      name: 'Alice2',
+      avatar: 'https://a.png',
+    });
+  });
+
+  it('磁盘读写：avatar / removeGroupMember / getChatDeliveryStatus', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'qqbot-ledger-lc-'));
+    dirs.push(dir);
+    const t0 = 1_700_000_000_000;
+
+    appendGroupMember(dir, { ts: t0, gid: 'G1', mid: 'M1', name: 'Alice', avatar: 'https://a.png' });
+    appendGroupMember(dir, { ts: t0 + 1, gid: 'G1', mid: 'M2', name: 'Bob' });
+    await closeFileAsync(join(dir, 'group-members.jsonl'));
+
+    const m1 = readGroupMembers(dir, 'G1');
+    expect(m1.find((x) => x.mid === 'M1')?.avatar).toBe('https://a.png');
+
+    removeGroupMember(dir, 'G1', 'M1');
+    const m2 = readGroupMembers(dir, 'G1');
+    expect(m2.map((x) => x.mid)).toEqual(['M2']);
+
+    appendLedger(dir, { ts: t0, scope: 'group', id: 'G9', unionGroupId: 'UG_9', leftAt: t0 });
+    await closeFileAsync(join(dir, 'known-chats.jsonl'));
+    expect(readLedger(dir)).toHaveLength(1);
+    expect(getChatDeliveryStatus(dir, 'group', 'G9')).toEqual({
+      leftAt: t0,
+      unionGroupId: 'UG_9',
+    });
+  });
+});

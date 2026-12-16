@@ -293,6 +293,10 @@ export interface EditableConfig {
      *   既不被 dsh 设置系统认，也不会 sync 进 live config，永远走默认 false。
      */
     streaming?: boolean;
+    /** 私聊思考/调用工具超 1.5s 时推送「对方正在输入…」(msg_type=6，默认 true) */
+    c2cTypingNotify?: boolean;
+    /** 每日定时任务宽限补发窗口（分钟，默认 30；0=仅准点触发，不跨午夜） */
+    schedulerCatchUpMin?: number;
     /** 插件数据根目录(可选; 缺省=cwd): 表情包/.qqbot/.qqbot-extensions 统一挂其下, 与工作区其他文件分离 */
     dataRoot?: string;
     behavior: BehaviorConfig;
@@ -520,6 +524,10 @@ export interface ImQQBotConfig {
     c2cShowBotAvatar?: boolean;
     /** 是否启用流式输出（群聊始终不启用） */
     streaming: boolean;
+    /** 私聊思考/调用工具超 1.5s 时推送「对方正在输入…」(msg_type=6，默认 true) */
+    c2cTypingNotify?: boolean;
+    /** 每日定时任务宽限补发窗口（分钟，默认 30；0=仅准点触发，不跨午夜） */
+    schedulerCatchUpMin?: number;
     /** 每会话最大闲置时长(ms)，超时自动回收 */
     sessionIdleTimeout: number;
     /**

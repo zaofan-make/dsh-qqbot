@@ -19,15 +19,54 @@
  *
  * ⚠️ 本地手改功能（fork 新增）：维护清单见工作区根《插件改动维护注意事项.md》。
  */
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { dataRootOf } from '../gateway/data-root.js';
 import { handleInbound } from '../transport/inbound.js';
+import { writeTextAtomic } from '../shared/debounced-json.js';
+import { getChatDeliveryStatus } from './chat-ledger.js';
 /** 轮询间隔: 30s(分钟级精度足够, 不会跳整分钟) */
 const TICK_MS = 30_000;
-/** 本地 HH:MM */
-function nowHHMM(d = new Date()) {
-    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+/** 每日定时任务默认补发宽限窗口（分钟）：覆盖事件循环卡顿、短重启、笔记本休眠唤醒 */
+export const DEFAULT_SCHEDULER_CATCH_UP_MIN = 30;
+/**
+ * 判断每日定时任务在 `now` 时刻是否到期（含宽限补发窗口，不跨午夜）。
+ * - `catchUpMin = 0`：退化为严格同分钟匹配。
+ * - `catchUpMin = 30`（默认）：只要今天已过设定时刻且距设定时刻 <= 30 分钟即视为到期。
+ * - 跨午夜（例如 23:55 设定的任务在次日 00:05）：`elapsedMin < 0`，不补发昨天任务。
+ */
+export function isDailyTaskDue(taskTime, now, catchUpMin = DEFAULT_SCHEDULER_CATCH_UP_MIN) {
+    const m = /^(\d{1,2}):(\d{2})$/.exec(String(taskTime ?? '').trim());
+    if (!m)
+        return false;
+    const hh = Number(m[1]);
+    const mm = Number(m[2]);
+    if (!Number.isInteger(hh) || !Number.isInteger(mm) || hh < 0 || hh > 23 || mm < 0 || mm > 59)
+        return false;
+    const targetMin = hh * 60 + mm;
+    const nowMin = now.getHours() * 60 + now.getMinutes();
+    const elapsedMin = nowMin - targetMin;
+    const windowMin = Number.isFinite(catchUpMin) ? Math.max(0, Math.floor(catchUpMin)) : DEFAULT_SCHEDULER_CATCH_UP_MIN;
+    return elapsedMin >= 0 && elapsedMin <= windowMin;
+}
+/**
+ * 查询定时任务目标是否已退群/删好友或关闭主动消息（源自 chat-ledger 生命周期事件）。
+ */
+export function shouldSkipScheduledTarget(dataDir, scope, targetId) {
+    const status = getChatDeliveryStatus(dataDir, scope, targetId);
+    if (status.leftAt !== undefined) {
+        return {
+            skip: true,
+            reason: scope === 'group' ? '机器人已不在该群（GROUP_DEL_ROBOT），跳过主动定时推送' : '对方已删除好友（FRIEND_DEL），跳过主动定时推送',
+        };
+    }
+    if (status.rejectAt !== undefined) {
+        return {
+            skip: true,
+            reason: scope === 'group' ? '该群已关闭机器人主动消息（GROUP_MSG_REJECT），跳过定时推送' : '对方已关闭机器人主动消息（C2C_MSG_REJECT），跳过定时推送',
+        };
+    }
+    return { skip: false };
 }
 function todayKey(d = new Date()) {
     const m = String(d.getMonth() + 1).padStart(2, '0');
@@ -53,7 +92,7 @@ export function startScheduler(manager, config, logger) {
     const inFlight = new Set();
     function persist() {
         try {
-            writeFileSync(stateFile, JSON.stringify(state, null, 1), 'utf8');
+            writeTextAtomic(stateFile, JSON.stringify(state, null, 1));
         }
         catch (err) {
             logger.warn?.(`[scheduler] state 落盘失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -126,12 +165,16 @@ export function startScheduler(manager, config, logger) {
         }
         if (tasksNow.length === 0)
             return;
-        const hhmm = nowHHMM();
-        const today = todayKey();
-        const nowMs = Date.now();
+        const now = new Date();
+        const today = todayKey(now);
+        const nowMs = now.getTime();
+        const catchUpMin = typeof config.schedulerCatchUpMin === 'number' && Number.isFinite(config.schedulerCatchUpMin)
+            ? Math.max(0, Math.floor(config.schedulerCatchUpMin))
+            : DEFAULT_SCHEDULER_CATCH_UP_MIN;
+        const ledgerDataDir = join(dataRootOf(config), '表情包');
         for (const { target, task } of tasksNow) {
             // ★ 2026-11-01：支持「一次性」(kind='once')。
-            //   · daily(默认/未填) —— 老行为：time 命中 + 今天没跑过
+            //   · daily(默认/未填) —— 命中设定时刻及之后 catchUpMin 分钟宽限窗（默认 30 分钟，不跨午夜）+ 今天没跑过
             //   · once          —— dueAt 到点（≤现在）且没跑过 ⇒ 触发一次
             //   触发后统一记进 lastRun：once 记 `DONE`（永不重复），daily 记日期。
             //   ⚠️ 不删配置行：面板上留着能看见"这条跑过了"，用户自己决定要不要删。
@@ -141,7 +184,7 @@ export function startScheduler(manager, config, logger) {
                     continue;
             }
             else {
-                if ((task.time ?? '') !== hhmm)
+                if (!isDailyTaskDue(task.time, now, catchUpMin))
                     continue;
             }
             if (state.lastRun[task.id] === today)
@@ -150,6 +193,16 @@ export function startScheduler(manager, config, logger) {
                 continue; // 一次性已用掉
             if (inFlight.has(task.id))
                 continue; // 同分钟并发防重
+            // 若目标已退群/删好友或关闭主动消息，跳过触发（避免浪费 LLM 回合与撞平台限频）
+            const scope = target.scope === 'c2c' ? 'c2c' : 'group';
+            const skipCheck = shouldSkipScheduledTarget(ledgerDataDir, scope, target.targetId);
+            if (skipCheck.skip) {
+                state.lastRun[task.id] = isOnce ? 'DONE' : today;
+                state.lastError = { taskId: task.id, at: now.toISOString(), message: skipCheck.reason ?? '目标不可达，跳过推送' };
+                persist();
+                logger.info(`[scheduler] skip task=${task.id} → ${scope}:${target.targetId}: ${skipCheck.reason}`);
+                continue;
+            }
             inFlight.add(task.id);
             // 触发瞬间即记账(乐观) —— 宁可漏发也不重复打扰
             state.lastRun[task.id] = isOnce ? 'DONE' : today;

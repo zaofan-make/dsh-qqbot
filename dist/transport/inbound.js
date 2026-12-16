@@ -13,7 +13,7 @@ import { clearGroupHistory } from '../features/history-store.js';
 import { traceContextless } from '../features/contextless-store.js';
 import { applyInjectRules } from './inject-rules.js';
 import { inferMediaKind, mediaKindLabel } from './media-kind.js';
-import { replaceBotMention, mentionsOthers } from '../shared/mention-clean.js';
+import { cleanInboundText, replaceBotMention, mentionsOthers } from '../shared/mention-clean.js';
 import { resolveMentionNames } from '../features/chat-ledger.js';
 import { MK, QUOTE_BEGIN_ALL, QUOTE_END_ALL, findFirstMarker, findLastMarker, escapeBlockMarkers, stripBlockMarkers } from './markers.js';
 import { dataRootOf, stickerDirOf } from '../gateway/data-root.js';
@@ -178,14 +178,17 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
     //   ⚠️ 群聊不用改 —— SDK 的群分支本来就 `senderName: ev.author.username`。
     try {
         const m = msg;
-        const officialName = String(m.raw?.author?.username ?? '').trim();
+        const officialName = cleanInboundText(m.raw?.author?.username).trim();
         if (officialName) {
             m.senderName = officialName;
         }
         else if (String(m.kind) === 'c2c' && m.senderId && (!m.senderName || m.senderName === m.senderId)) {
-            const hit = c2cNameOf(dataRootOf(config), m.senderId);
+            const hit = cleanInboundText(c2cNameOf(dataRootOf(config), m.senderId)).trim();
             if (hit)
                 m.senderName = hit;
+        }
+        else if (typeof m.senderName === 'string' && m.senderName) {
+            m.senderName = cleanInboundText(m.senderName).trim() || m.senderName;
         }
     }
     catch { /* 取名失败不影响主流程 */ }
@@ -1420,7 +1423,10 @@ ownerOpenid) {
 function buildUserContent(msg, state, logger, dataRoot) {
     const parts = [];
     // 2026-09-11 主人要求: 入站 @bot 长 openid 转短标记 @bot 省 token(精确按 mentions.is_you 替换)
-    const text = replaceBotMention((msg.content ?? '').trim(), msg.mentions, state.mention?.wasMentioned);
+    const rawText = replaceBotMention((msg.content ?? '').trim(), msg.mentions, state.mention?.wasMentioned);
+    // 2026-11-16 API v2: message_type=101(并行消息)/102(合并转发聊天记录) 的 msg_elements 正文拼入
+    const structuredExtra = extractStructuredMsgElements(msg);
+    const text = [rawText, structuredExtra].filter(Boolean).join('\n');
     if (text) {
         // ★ 2026-11-23（主人要求）：**链接不塞进上下文**。
         //   合并转发/聊天记录动辄 40+ 个 URL（每个 250 字符 ≈ 11k 字符），全进上下文纯烧 token。
@@ -1821,12 +1827,40 @@ function trimQuoteBlock(quotePart, dataRoot, msg, logger) {
     }
 }
 /**
+ * 结构化消息元素提取（API v2 message_type=101 并行消息 / 102 合并转发聊天记录）：
+ * 从 msg_elements[] 提取文本并清洗 BiDi 不可见字符；若 msg.content 已包含相同内容则跳过防重复。
+ */
+export function extractStructuredMsgElements(msg) {
+    if (msg.msgType !== 101 && msg.msgType !== 102)
+        return '';
+    const els = Array.isArray(msg.msgElements) ? msg.msgElements : [];
+    if (els.length === 0)
+        return '';
+    const baseContent = cleanInboundText(msg.content ?? '').trim();
+    const items = [];
+    for (const el of els) {
+        const c = cleanInboundText(el?.content ?? '').trim();
+        if (!c)
+            continue;
+        if (baseContent && baseContent.includes(c))
+            continue;
+        items.push(c);
+    }
+    if (items.length === 0)
+        return '';
+    const tag = msg.msgType === 101 ? '[并行消息]' : '[合并转发聊天记录]';
+    return `${tag}\n${items.join('\n')}`;
+}
+/**
  * 引用消息原文提取(2026-09-13 主人定): 收到引用消息(message_type=103)时,
  * msg_elements[] 里带被引用消息的原文; 只有标记没有内容时退化为引用索引提示。
+ * 注意：101(并行消息)/102(合并转发) 的 msg_elements 已由 extractStructuredMsgElements 消费，不当引用。
  */
 function extractQuotedContent(msg) {
+    if (msg.msgType === 101 || msg.msgType === 102)
+        return '';
     const els = Array.isArray(msg.msgElements) ? msg.msgElements : [];
-    const texts = els.map((e) => e?.content).filter((t) => Boolean(t));
+    const texts = els.map((e) => cleanInboundText(e?.content).trim()).filter(Boolean);
     if (texts.length > 0)
         return texts.join('\n');
     const ext = Array.isArray(msg.message_scene?.ext) ? msg.message_scene.ext : [];
@@ -1846,7 +1880,7 @@ function extractQuotedContent(msg) {
  */
 function memberNickOf(msg) {
     const raw = msg.raw;
-    const nick = String(raw?.author?.member_nickname ?? raw?.author?.memberNick ?? '').trim();
+    const nick = cleanInboundText(raw?.author?.member_nickname ?? raw?.author?.memberNick ?? '').trim();
     return nick || undefined;
 }
 /**
@@ -1932,10 +1966,11 @@ async function resolveOwnerDisplayName(manager, ownerOpenid, groupOpenid) {
  *   才逼出一堆"昵称防冒充"的补丁（轮子叠轮子）。openid 恢复常显后，这些全是多余的。
  */
 function withMemberNick(name, memberNick, senderId, senderName) {
-    const nick = String(memberNick ?? '').trim();
-    const base = String(name ?? '').trim();
+    const nick = cleanInboundText(memberNick).trim();
+    const base = cleanInboundText(name).trim();
+    const fallback = cleanInboundText(senderName).trim();
     if (!nick)
-        return base || senderName || '';
+        return base || fallback || '';
     if (!base || base === senderId)
         return nick;
     if (nick === base)

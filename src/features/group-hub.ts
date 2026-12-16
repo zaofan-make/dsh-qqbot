@@ -26,14 +26,22 @@ import type { ImQQBotConfig } from '../config.js';
 import type { Logger } from '../types.js';
 import type { SessionManager } from '../session/index.js';
 import { skipSilentAppend } from '../session/surface-guard.js';
-import { appendGroupMember, appendLedger } from './chat-ledger.js';
+import { appendGroupMember, appendLedger, removeGroupMember } from './chat-ledger.js';
+import { cleanInboundText } from '../shared/mention-clean.js';
 
 /** 等待回合空闲的最长时间(宿主 whenIdle 正常秒回; 超时按 busy 放弃, 防止事件处理挂起) */
 const IDLE_WAIT_MS = 8_000;
 
 export interface HubNotice {
   /** 事件类型(文案前缀/分类用) */
-  kind: 'join_request' | 'member_add' | 'add_robot';
+  kind:
+    | 'join_request'
+    | 'member_add'
+    | 'add_robot'
+    | 'del_robot'
+    | 'member_remove'
+    | 'msg_reject'
+    | 'msg_receive';
   /** 群 openid */
   gid: string;
   /** 群内成员/操作者 openid(有则给) */
@@ -134,16 +142,37 @@ export async function notifyGroupHub(
   const ga = config.groupAdmin;
   if (!ga?.hubNotify || !ga.hubSessionId) return 'no-hub';
   try {
-    const lines = [`【群管·${ev.kind === 'join_request' ? '入群申请' : ev.kind === 'member_add' ? '新成员入群' : '机器人被拉入群'}】群 ${ev.gid}`];
+    const kindLabel: Record<HubNotice['kind'], string> = {
+      join_request: '入群申请',
+      member_add: '新成员入群',
+      add_robot: '机器人被拉入群',
+      del_robot: '机器人被移出群',
+      member_remove: '群成员退群',
+      msg_reject: '群关闭主动消息',
+      msg_receive: '群开启主动消息',
+    };
+    const lines = [`【群管·${kindLabel[ev.kind]}】群 ${ev.gid}`];
     if (ev.kind === 'join_request') {
       lines.push(`申请人: ${ev.name ?? '(未知昵称)'}(${tail(ev.memberOpenid)})`);
       if (ev.extra) lines.push(ev.extra);
       lines.push('可回复我处理(如: 查看入群申请 / 通过 / 拒绝)');
     } else if (ev.kind === 'member_add') {
       lines.push(`新成员 openid: ${ev.memberOpenid ?? '(未知)'}${ev.extra ? ' · ' + ev.extra : ''}`);
-    } else {
+    } else if (ev.kind === 'add_robot') {
       lines.push(`操作者: ${tail(ev.memberOpenid)}${ev.extra ? ' · ' + ev.extra : ''}`);
       lines.push('群台账已自动登记, 之后该群消息会持续累积。');
+    } else if (ev.kind === 'del_robot') {
+      lines.push(`操作者: ${tail(ev.memberOpenid)}${ev.extra ? ' · ' + ev.extra : ''}`);
+      lines.push('已标记该群为已退群状态，该群定时/主动推送将自动跳过。');
+    } else if (ev.kind === 'member_remove') {
+      lines.push(`退群成员 openid: ${ev.memberOpenid ?? '(未知)'}${ev.extra ? ' · ' + ev.extra : ''}`);
+      lines.push('已从本地群成员名单移除。');
+    } else if (ev.kind === 'msg_reject') {
+      lines.push(`操作者: ${tail(ev.memberOpenid)}${ev.extra ? ' · ' + ev.extra : ''}`);
+      lines.push('已标记该群关闭主动消息，该群定时/主动推送将自动跳过。');
+    } else {
+      lines.push(`操作者: ${tail(ev.memberOpenid)}${ev.extra ? ' · ' + ev.extra : ''}`);
+      lines.push('已恢复该群主动消息状态。');
     }
     const text = lines.join('\n');
     // ① 本插件 QQ 会话表(宿主 QQ 会话 record)
@@ -323,10 +352,18 @@ export async function handleGroupMemberAddEvent(
       if (r === undefined) {
         logger.debug?.(`[group-hub] member_add 查名字超时(3s)，跳过: ${mid}`);
       }
-      const nm = r && r.ok === true ? String((r.data as { username?: string })?.username ?? '').trim() : '';
-      if (nm) {
-        appendGroupMember(joinDataDir(config), { ts: Date.now(), gid, mid, name: nm });
-        logger.debug?.(`[group-hub] member_add 补名字: ${mid} → ${nm}`);
+      const userData = r && r.ok === true ? (r.data as { username?: string; avatar?: string } | undefined) : undefined;
+      const nm = cleanInboundText(userData?.username).trim();
+      const avatar = typeof userData?.avatar === 'string' && userData.avatar.trim() ? userData.avatar.trim() : undefined;
+      if (nm || avatar) {
+        appendGroupMember(joinDataDir(config), {
+          ts: Date.now(),
+          gid,
+          mid,
+          ...(nm ? { name: nm } : {}),
+          ...(avatar ? { avatar } : {}),
+        });
+        logger.debug?.(`[group-hub] member_add 补资料: ${mid} → ${nm || '(无昵称)'}${avatar ? ' +avatar' : ''}`);
       } else if (r !== undefined) {
         logger.debug?.(`[group-hub] member_add 查名字无结果: ${mid} :: ${JSON.stringify((r as { err?: unknown })?.err ?? '').slice(0, 160)}`);
       }
@@ -344,27 +381,196 @@ export async function handleGroupMemberAddEvent(
   return true;
 }
 
-/** GROUP_ADD_ROBOT: 机器人被拉进新群 → 记群台账(known-chats group 首见)+ hub 通知 */
+/** GROUP_ADD_ROBOT: 机器人被拉进新群 → 记群台账(known-chats group 首见 + 清除旧 leftAt)+ hub 通知 */
 export async function handleGroupAddRobotEvent(
   data: unknown,
   opts: { config: ImQQBotConfig; logger: Logger; manager: SessionManager },
 ): Promise<boolean> {
   const { config, logger, manager } = opts;
-  const ev = (data ?? {}) as { group_openid?: string; op_member_openid?: string; timestamp?: number };
+  const ev = (data ?? {}) as {
+    group_openid?: string;
+    op_member_openid?: string;
+    union_group_openid?: string;
+    timestamp?: number;
+  };
   const gid = ev.group_openid;
   if (!gid) {
     logger.warn?.(`[group-hub] add_robot 事件缺 group_openid: ${JSON.stringify(ev).slice(0, 200)}`);
     return false;
   }
+  const unionGroupId = typeof ev.union_group_openid === 'string' && ev.union_group_openid.trim()
+    ? ev.union_group_openid.trim()
+    : undefined;
   try {
     const dataDir = joinDataDir(config);
-    appendLedger(dataDir, { ts: Date.now(), scope: 'group', id: gid, name: undefined });
+    appendLedger(dataDir, {
+      ts: Date.now(),
+      scope: 'group',
+      id: gid,
+      leftCleared: true,
+      ...(unionGroupId ? { unionGroupId } : {}),
+    });
   } catch { /* 台账失败不阻断 */ }
   await notifyGroupHub(manager, config, logger, {
     kind: 'add_robot',
     gid,
     memberOpenid: ev.op_member_openid,
   });
+  return true;
+}
+
+/** GROUP_DEL_ROBOT: 机器人被移出群 → 标记台账 leftAt（后续定时/主动推送自动跳过）+ hub 通知 */
+export async function handleGroupDelRobotEvent(
+  data: unknown,
+  opts: { config: ImQQBotConfig; logger: Logger; manager: SessionManager },
+): Promise<boolean> {
+  const { config, logger, manager } = opts;
+  const ev = (data ?? {}) as {
+    group_openid?: string;
+    op_member_openid?: string;
+    union_group_openid?: string;
+    timestamp?: number;
+  };
+  const gid = ev.group_openid;
+  if (!gid) {
+    logger.warn?.(`[group-hub] del_robot 事件缺 group_openid: ${JSON.stringify(ev).slice(0, 200)}`);
+    return false;
+  }
+  const unionGroupId = typeof ev.union_group_openid === 'string' && ev.union_group_openid.trim()
+    ? ev.union_group_openid.trim()
+    : undefined;
+  const now = Date.now();
+  try {
+    appendLedger(joinDataDir(config), {
+      ts: now,
+      scope: 'group',
+      id: gid,
+      leftAt: now,
+      ...(unionGroupId ? { unionGroupId } : {}),
+    });
+  } catch { /* 台账失败不阻断 */ }
+  logger.info(`[group-hub] 机器人被移出群 ${gid} (op=${ev.op_member_openid ?? '?'})，已标记 leftAt`);
+  await notifyGroupHub(manager, config, logger, {
+    kind: 'del_robot',
+    gid,
+    memberOpenid: ev.op_member_openid,
+  });
+  return true;
+}
+
+/** GROUP_MEMBER_REMOVE: 群成员退群/被移出 → 清理本地成员台账 + hub 通知 */
+export async function handleGroupMemberRemoveEvent(
+  data: unknown,
+  opts: { config: ImQQBotConfig; logger: Logger; manager: SessionManager },
+): Promise<boolean> {
+  const { config, logger, manager } = opts;
+  const ev = (data ?? {}) as { group_openid?: string; member_openid?: string; user_openid?: string; timestamp?: number };
+  const gid = ev.group_openid;
+  const mid = ev.member_openid;
+  if (!gid || !mid) {
+    logger.warn?.(`[group-hub] member_remove 事件缺字段: ${JSON.stringify(ev).slice(0, 200)}`);
+    return false;
+  }
+  try {
+    removeGroupMember(joinDataDir(config), gid, mid);
+  } catch { /* 台账清理失败不阻断 */ }
+  await notifyGroupHub(manager, config, logger, {
+    kind: 'member_remove',
+    gid,
+    memberOpenid: mid,
+    extra: ev.user_openid ? `user_openid ${ev.user_openid}` : undefined,
+  });
+  return true;
+}
+
+/** FRIEND_DEL: 用户删除机器人好友 → 标记私聊台账 leftAt */
+export async function handleFriendDelEvent(
+  data: unknown,
+  opts: { config: ImQQBotConfig; logger: Logger },
+): Promise<boolean> {
+  const { config, logger } = opts;
+  const ev = (data ?? {}) as { openid?: string; timestamp?: number };
+  const uid = ev.openid;
+  if (!uid) {
+    logger.warn?.(`[group-hub] friend_del 事件缺 openid: ${JSON.stringify(ev).slice(0, 200)}`);
+    return false;
+  }
+  const now = Date.now();
+  try {
+    appendLedger(joinDataDir(config), {
+      ts: now,
+      scope: 'c2c',
+      id: uid,
+      leftAt: now,
+    });
+  } catch { /* 台账失败不阻断 */ }
+  logger.info(`[group-hub] 好友已删除机器人 ${uid}，已标记 leftAt`);
+  return true;
+}
+
+/** GROUP_MSG_REJECT / C2C_MSG_REJECT: 群或用户关闭机器人主动消息 → 标记台账 rejectAt */
+export async function handleMsgRejectEvent(
+  data: unknown,
+  scope: 'group' | 'c2c',
+  opts: { config: ImQQBotConfig; logger: Logger; manager: SessionManager },
+): Promise<boolean> {
+  const { config, logger, manager } = opts;
+  const ev = (data ?? {}) as { group_openid?: string; openid?: string; op_member_openid?: string; timestamp?: number };
+  const id = scope === 'group' ? ev.group_openid : ev.openid;
+  if (!id) {
+    logger.warn?.(`[group-hub] ${scope}_msg_reject 事件缺 id: ${JSON.stringify(ev).slice(0, 200)}`);
+    return false;
+  }
+  const now = Date.now();
+  try {
+    appendLedger(joinDataDir(config), {
+      ts: now,
+      scope,
+      id,
+      rejectAt: now,
+      rejectReason: scope === 'group' ? 'GROUP_MSG_REJECT' : 'C2C_MSG_REJECT',
+    });
+  } catch { /* 台账失败不阻断 */ }
+  logger.info(`[group-hub] ${scope} ${id} 关闭主动消息，已标记 rejectAt`);
+  if (scope === 'group') {
+    await notifyGroupHub(manager, config, logger, {
+      kind: 'msg_reject',
+      gid: id,
+      memberOpenid: ev.op_member_openid,
+    });
+  }
+  return true;
+}
+
+/** GROUP_MSG_RECEIVE / C2C_MSG_RECEIVE: 群或用户重新开启机器人主动消息 → 清除台账 rejectAt */
+export async function handleMsgReceiveEvent(
+  data: unknown,
+  scope: 'group' | 'c2c',
+  opts: { config: ImQQBotConfig; logger: Logger; manager: SessionManager },
+): Promise<boolean> {
+  const { config, logger, manager } = opts;
+  const ev = (data ?? {}) as { group_openid?: string; openid?: string; op_member_openid?: string; timestamp?: number };
+  const id = scope === 'group' ? ev.group_openid : ev.openid;
+  if (!id) {
+    logger.warn?.(`[group-hub] ${scope}_msg_receive 事件缺 id: ${JSON.stringify(ev).slice(0, 200)}`);
+    return false;
+  }
+  try {
+    appendLedger(joinDataDir(config), {
+      ts: Date.now(),
+      scope,
+      id,
+      rejectCleared: true,
+    });
+  } catch { /* 台账失败不阻断 */ }
+  logger.info(`[group-hub] ${scope} ${id} 开启主动消息，已清除 rejectAt`);
+  if (scope === 'group') {
+    await notifyGroupHub(manager, config, logger, {
+      kind: 'msg_receive',
+      gid: id,
+      memberOpenid: ev.op_member_openid,
+    });
+  }
   return true;
 }
 
