@@ -313,7 +313,7 @@ export async function handleInbound(
       if (hit) m.senderName = hit;
     }
     if (typeof m.senderName === 'string' && m.senderName) {
-      m.senderName = cleanInboundText(m.senderName).trim() || m.senderName;
+      m.senderName = cleanInboundText(m.senderName).trim() || undefined;
     }
   } catch { /* 取名失败不影响主流程 */ }
 
@@ -1933,7 +1933,7 @@ export function extractStructuredMsgElements(msg: {
       }
       if (typeof el.content === 'string') {
         const c = cleanInboundText(el.content).trim();
-        if (c && !(baseContent && baseContent.includes(c))) {
+        if (c && c !== baseContent) {
           items.push(c);
         }
       }

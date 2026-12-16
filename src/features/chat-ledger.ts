@@ -251,7 +251,7 @@ export function readGroupMembers(
 ): Array<{ gid: string; mid: string; name?: string; avatar?: string; lastSeen: number; count: number }> {
   try {
     const file = groupMembersPath(dataDir);
-    const pendingForFile = pendingMemberRemovals.get(file);
+    const pendingForFile = pruneInvalidatedRemovals(file);
     const raw = readFileSync(file, 'utf8');
     const map = new Map<string, { gid: string; mid: string; name?: string; avatar?: string; lastSeen: number; count: number }>();
     for (const l of raw.split('\n')) {
@@ -261,12 +261,8 @@ export function readGroupMembers(
         const o = JSON.parse(t) as KnownGroupMember;
         if (!o || typeof o.mid !== 'string' || !o.mid || typeof o.gid !== 'string' || !o.gid) continue;
         if (gid && o.gid !== gid) continue;
-        // 尚在待删队列且退群代次仍有效的成员不予返回（代次已失效说明成员已重新入群，照常保留）
-        const pend = pendingForFile?.get(`${o.gid}\u0000${o.mid}`);
-        if (pend) {
-          if (!pend.isStillValid || pend.isStillValid()) continue;
-          pendingForFile!.delete(`${o.gid}\u0000${o.mid}`);
-        }
+        // 尚在待删队列且退群代次仍有效的成员不予返回（失效项已在上方 pruneInvalidatedRemovals 触发 onSettled 并清理）
+        if (pendingForFile?.has(`${o.gid}\u0000${o.mid}`)) continue;
         const key = `${o.gid}:${o.mid}`;
         const cur = map.get(key);
         if (!cur) map.set(key, { gid: o.gid, mid: o.mid, name: o.name, avatar: o.avatar, lastSeen: o.ts, count: 1 });

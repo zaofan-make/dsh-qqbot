@@ -384,6 +384,8 @@ class OutboundRouter {
     if (this.gateSilenced.has(record.sessionKey)) return false;
     const rt = record.replyTarget;
     if (rt.scope !== 'c2c' || !rt.targetId) return false;
+    // 仅在近 58 分钟内有真实入站时才发 typing（防止定时/后台唤醒携带过期 msgId 撞平台错误）
+    if (Date.now() - (record.lastInboundAt || 0) > ADAPTIVE_RECENT_MS) return false;
     if (this.config.webTurnSilent === true) {
       const qqActive = record.turnOrigin === 'qq'
         || record.interjectLifted === true

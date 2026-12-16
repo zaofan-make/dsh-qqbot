@@ -321,6 +321,9 @@ export class GroupAdminClient {
                     }
                     catch { /* ignore */ }
                     const waitMs = computeRetryBackoffMs(httpRetries, ra);
+                    if (deadlineAt !== undefined && Date.now() + waitMs >= deadlineAt) {
+                        return { ok: false, err: { code: 'TIMEOUT', human: mapErrHuman('TIMEOUT') } };
+                    }
                     httpRetries += 1;
                     diag(`[group-admin] ${method} ${path} → HTTP ${res.status}, retry #${httpRetries} after ${waitMs}ms`);
                     await sleepMs(waitMs);
@@ -638,7 +641,7 @@ export class GroupAdminClient {
         const uid = String(userOpenid ?? '').trim();
         if (!uid)
             return { ok: false, err: { code: 'INVALID_UID', human: '缺少 user_openid' } };
-        const sec = Math.max(5, Math.min(60, Math.round(inputSecond)));
+        const sec = Math.max(1, Math.min(60, Math.round(inputSecond)));
         const body = {
             msg_type: 6,
             input_notify: { input_type: 1, input_second: sec },
