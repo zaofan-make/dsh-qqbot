@@ -6182,9 +6182,9 @@ getAll(scope) {
 ## §49 PR #150 —— 2026-12-11 群身份/权限事件 + `owners[0]` 自动探测高配额 + 扩展网关事件与静默注入能力（2026-12-16）
 
 - **2026-12-11 群状态与权限事件闭环**（`src/features/group-hub.ts` + `src/gateway/bootstrap.ts`）：
-  - 接入 `GROUP_MEMBER_ROLE_CHANGE`（群成员/机器人角色变更）、`GROUP_BOT_PERMISSION_CHANGE`（机器人管理员权限变更）、`GROUP_BOT_RECV_SCOPE_CHANGE`（机器人收消息范围变更），均属 `1<<25` 基础订阅；
+  - 接入 `GROUP_MEMBER_ROLE_CHANGE`（实测 QQ 平台仅推送机器人自身在群内的角色变更）、`GROUP_BOT_PERMISSION_CHANGE`（机器人管理员权限变更）、`GROUP_BOT_RECV_SCOPE_CHANGE`（机器人收消息范围变更），均属 `1<<25` 基础订阅；
   - 收到事件后立即失效 `manager.groupAdmin` 与 `manager.mediaApi` 两端该群的 `botState` 与开发者高配额探测缓存；
-  - 通过 `safeAppendUserMessage()` 向该群活跃会话上下文**静默注入**一条可读提示（如 `【群成员身份变更】XXX 由 普通成员 变为 管理员（操作者: YYY）`，附管理员权限快照），不唤醒 LLM、不额外消耗 token；同时转发群管 Hub（若本群即 Hub 群则不重复注入）。
+  - 通过 `safeAppendUserMessage()` 向该群活跃会话上下文**静默注入**第一人称可读提示（如 `【机器人群内身份变更】你（本机器人，openid: ...）在本群的身份由 普通成员 变为 管理员（操作者: YYY）`，附管理员权限快照），无需依赖 `botState` 缓存预先命中即可让 LLM 明确知道是自己变了身份，且不唤醒 LLM、不额外消耗 token；同时转发群管 Hub（若本群即 Hub 群且静默注入成功则不重复注入）。
 - **`owners[0]` 自动探测 50→48 条高被动配额**（`src/api/group-admin.ts` + `src/transport/outbound.ts`）：
   - 基于同机器人下同一用户的群 openid 与私聊 openid 相同的实测事实，`maxPassiveFor` 在显式配置 `highPassiveQuotaGroups` 未命中时，默认把 `groupAdmin.owners[0]` 当作开发者后台异步探测：先查 `GET /v2/groups/{gid}/info`（30 QPS）比对 `owner_openid`，再视权限试探 `GET /v2/groups/{gid}/members/{owner0}` 判 `owner`/`admin`；
   - **兜底防错**：若因 `owners[0]` 非开放平台开发者导致第 6 条被动回复撞平台超限被拒（`40034005`/`304023`/`304103` 等），`bootstrap.ts` 在去掉 `msgId` 主动重试保消息不丢的同时，立即调用 `markDeveloperHighQuotaRejected()` 将该群回落 5 条上限并冷却 30 分钟；

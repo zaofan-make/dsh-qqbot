@@ -695,18 +695,25 @@ export async function handleGroupMemberRoleChangeEvent(data, opts) {
         logger.warn?.(`[group-hub] member_role_change 事件缺字段: ${JSON.stringify(ev).slice(0, 200)}`);
         return false;
     }
-    // 先读取缓存中的机器人自身 openid 再清缓存，方便在上下文里显式标出「本机器人」
+    // QQ 官方 API v2 规范与实测：GROUP_MEMBER_ROLE_CHANGE 仅在「本机器人」群内角色变更时触发。
+    // 不能依赖 botStateCache 预先命中：仅当已知 botState.member_openid 且明确不等于 mid
+    // （或无 admin_permissions 且本地群成员台账已记录为别的群友）时按普通成员展示；
+    // 其余情况一律明确写成「你（本机器人）」，让 LLM 第一眼就知道是自己变了身份。
     const cachedBotOpenid = String((manager.groupAdmin ?? manager.mediaApi)?.peekBotState?.(gid)?.member_openid ?? '').trim();
     invalidateGroupApiCaches(manager, gid, { devQuota: true });
     const dataDir = joinDataDir(config);
-    const memberDesc = cachedBotOpenid && mid === cachedBotOpenid
-        ? `本机器人(${mid})`
-        : formatMemberLabel(dataDir, gid, mid);
+    const ledgerName = cleanInboundText(lookupGroupMemberName(dataDir, gid, mid)).trim();
+    const hasBotPermsSnapshot = Array.isArray(ev.admin_permissions) && ev.admin_permissions.length > 0;
+    const isOtherMember = Boolean((cachedBotOpenid && mid !== cachedBotOpenid) ||
+        (!cachedBotOpenid && !hasBotPermsSnapshot && ledgerName));
     const opDesc = ev.op_member_openid ? formatMemberLabel(dataDir, gid, ev.op_member_openid) : '(未知)';
     const prevRole = labelOf(ROLE_LABELS, ev.previous_member_role);
     const nextRole = labelOf(ROLE_LABELS, ev.member_role);
-    const parts = [`【群成员身份变更】${memberDesc} 由 ${prevRole} 变为 ${nextRole}（操作者: ${opDesc}）`];
-    if (Array.isArray(ev.admin_permissions) && ev.admin_permissions.length > 0) {
+    const headLine = isOtherMember
+        ? `【群成员身份变更】${ledgerName ? `${ledgerName}(${mid})` : mid} 由 ${prevRole} 变为 ${nextRole}（操作者: ${opDesc}）`
+        : `【机器人群内身份变更】你（本机器人，openid: ${mid}）在本群的身份由 ${prevRole} 变为 ${nextRole}（操作者: ${opDesc}）`;
+    const parts = [headLine];
+    if (hasBotPermsSnapshot) {
         const perms = ev.admin_permissions
             .map((p) => `${labelOf(PERMISSION_LABELS, p?.permission)}=${p?.group_authorized ? '开' : '关'}`)
             .join(' / ');
@@ -714,7 +721,7 @@ export async function handleGroupMemberRoleChangeEvent(data, opts) {
     }
     const text = parts.join('\n');
     const peerRes = await silentInjectGroupPeer(manager, gid, text, logger);
-    logger.info(`[group-hub] member_role_change group=${gid} member=${tail(mid)} ${String(ev.previous_member_role ?? '?')}→${String(ev.member_role ?? '?')} silent=${peerRes}`);
+    logger.info(`[group-hub] member_role_change group=${gid} member=${tail(mid)} self=${!isOtherMember} ${String(ev.previous_member_role ?? '?')}→${String(ev.member_role ?? '?')} silent=${peerRes}`);
     // 仅当本群静默注入确实成功且本群即 Hub 群时才抑制重复投递；若活跃会话已回收（no-session），放行 notifyGroupHub 走恢复路径
     if (!(peerRes === 'ok' && (await isHubPeerOf(manager, config, 'group', gid)))) {
         await notifyGroupHub(manager, config, logger, {
@@ -744,7 +751,7 @@ export async function handleGroupBotPermissionChangeEvent(data, opts) {
     const changeDesc = Array.isArray(ev.changes) && ev.changes.length > 0
         ? ev.changes.map((c) => `${labelOf(PERMISSION_LABELS, c?.permission)}=${c?.enabled ? '开启' : '关闭'}`).join(' / ')
         : '(无明细)';
-    const text = `【机器人管理权限变更】${changeDesc}（操作者: ${opDesc}）`;
+    const text = `【机器人管理权限变更】你在本群的管理员权限已变更：${changeDesc}（操作者: ${opDesc}）`;
     const peerRes = await silentInjectGroupPeer(manager, gid, text, logger);
     logger.info(`[group-hub] bot_permission_change group=${gid} ${changeDesc} silent=${peerRes}`);
     if (!(peerRes === 'ok' && (await isHubPeerOf(manager, config, 'group', gid)))) {
@@ -774,7 +781,7 @@ export async function handleGroupBotRecvScopeChangeEvent(data, opts) {
     const opDesc = ev.op_member_openid ? formatMemberLabel(dataDir, gid, ev.op_member_openid) : '(未知)';
     const prev = labelOf(RECV_SCOPE_LABELS, ev.previous_recv_msg_setting);
     const next = labelOf(RECV_SCOPE_LABELS, ev.recv_msg_setting);
-    const text = `【机器人收消息范围变更】由 ${prev} 变为 ${next}（操作者: ${opDesc}）`;
+    const text = `【机器人收消息范围变更】你在本群的接收消息范围由 ${prev} 变为 ${next}（操作者: ${opDesc}）`;
     const peerRes = await silentInjectGroupPeer(manager, gid, text, logger);
     logger.info(`[group-hub] bot_recv_scope_change group=${gid} ${String(ev.previous_recv_msg_setting ?? '?')}→${String(ev.recv_msg_setting ?? '?')} silent=${peerRes}`);
     if (!(peerRes === 'ok' && (await isHubPeerOf(manager, config, 'group', gid)))) {

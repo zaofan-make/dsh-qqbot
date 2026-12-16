@@ -79,11 +79,11 @@ describe('2026-12-11 群身份/权限/收消息范围事件处理', () => {
     expect(invGaDev).toHaveBeenCalledWith('G_ROLE');
     expect(invMediaBot).toHaveBeenCalledWith('G_ROLE');
     expect(invMediaDev).toHaveBeenCalledWith('G_ROLE');
-    // 静默写入上下文，绝不触发 followup 唤醒
+    // 静默写入上下文，绝不触发 followup 唤醒；无 botState 缓存时也能明确告知 LLM 是「你（本机器人）」身份变更
     expect(followup).not.toHaveBeenCalled();
     expect(appended).toHaveLength(1);
     const text = JSON.stringify(appended[0]);
-    expect(text).toContain('【群成员身份变更】哈基米(M_TARGET) 由 普通成员 变为 管理员（操作者: 做早饭(M_OP)）');
+    expect(text).toContain('【机器人群内身份变更】你（本机器人，openid: M_TARGET）在本群的身份由 普通成员 变为 管理员（操作者: 做早饭(M_OP)）');
     expect(text).toContain('移除群成员=开');
     expect(text).toContain('@全体成员=关');
   });
@@ -177,6 +177,46 @@ describe('2026-12-11 群身份/权限/收消息范围事件处理', () => {
     expect(ok).toBe(true);
     expect(resumeHostAgent).toHaveBeenCalledWith('hub-sid-1');
     expect(resumedInjected).toHaveLength(1);
-    expect(JSON.stringify(resumedInjected[0])).toContain('本机器人(BOT_SELF_ID)');
+    expect(JSON.stringify(resumedInjected[0])).toContain('你（本机器人，openid: BOT_SELF_ID）');
+  });
+
+  it('无 botState 缓存且撤管理（无 admin_permissions）时，仍明确标注「你（本机器人）」', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'qqbot-role-demote-'));
+    dirs.push(dir);
+    appendGroupMember(dir, { ts: Date.now(), gid: 'G_D', mid: 'M_OP', name: '做早饭' });
+    await closeFileAsync(join(dir, 'group-members.jsonl'));
+
+    const appended: unknown[] = [];
+    const fakeAgent = {
+      whenIdle: async () => undefined,
+      session: {
+        log: [{ type: 'system/message', data: {} }],
+        append: (_type: string, data: unknown) => { appended.push(data); },
+      },
+    };
+    const manager = {
+      groupAdmin: { peekBotState: () => undefined, invalidateBotState: vi.fn(), invalidateDeveloperHighQuota: vi.fn() },
+      mediaApi: undefined,
+      findByPeer: (sc: string, pid: string) => (sc === 'group' && pid === 'G_D' ? { agent: fakeAgent } : undefined),
+      findBySessionId: () => undefined,
+      sessionIdFor: () => 'sid-other',
+    } as never;
+    const cfg = { cwd: dir, sticker: { dataDir: dir }, groupAdmin: { hubNotify: false } } as never;
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+
+    expect(await handleGroupMemberRoleChangeEvent(
+      {
+        group_openid: 'G_D',
+        member_openid: '49C7A1D43E0018DF6F5E9DAB9C823E28',
+        op_member_openid: 'M_OP',
+        previous_member_role: 'admin',
+        member_role: 'member',
+      },
+      { config: cfg, logger, manager },
+    )).toBe(true);
+    expect(appended).toHaveLength(1);
+    expect(JSON.stringify(appended[0])).toContain(
+      '【机器人群内身份变更】你（本机器人，openid: 49C7A1D43E0018DF6F5E9DAB9C823E28）在本群的身份由 管理员 变为 普通成员（操作者: 做早饭(M_OP)）',
+    );
   });
 });
