@@ -454,6 +454,10 @@ function pruneInvalidatedRemovals(p) {
     for (const [k, entry] of bucket) {
         if (entry.isStillValid && !entry.isStillValid()) {
             bucket.delete(k);
+            try {
+                entry.onSettled?.();
+            }
+            catch { /* ignore */ }
         }
     }
     if (bucket.size === 0) {
@@ -529,8 +533,14 @@ function enqueueDrainMemberRemovals(p, nextDelayMs = 250) {
             const curBucket = pendingMemberRemovals.get(p);
             if (curBucket) {
                 for (const dk of deleteKeys) {
-                    if (curBucket.get(dk) === active.get(dk))
+                    const doneEntry = active.get(dk);
+                    if (curBucket.get(dk) === doneEntry) {
                         curBucket.delete(dk);
+                        try {
+                            doneEntry?.onSettled?.();
+                        }
+                        catch { /* ignore */ }
+                    }
                 }
                 if (curBucket.size === 0)
                     pendingMemberRemovals.delete(p);
@@ -556,8 +566,13 @@ function enqueueDrainMemberRemovals(p, nextDelayMs = 250) {
  * @returns true = 已确认完成清理（或因成员重新入群而无需删除）；false = 尚在待删队列等待续删
  */
 export async function removeGroupMemberAsync(dataDir, gid, mid, opts) {
-    if (opts?.isStillValid && !opts.isStillValid())
+    if (opts?.isStillValid && !opts.isStillValid()) {
+        try {
+            opts.onSettled?.();
+        }
+        catch { /* ignore */ }
         return true;
+    }
     const p = groupMembersPath(dataDir);
     const key = `${gid}\u0000${mid}`;
     let bucket = pendingMemberRemovals.get(p);
@@ -565,10 +580,18 @@ export async function removeGroupMemberAsync(dataDir, gid, mid, opts) {
         bucket = new Map();
         pendingMemberRemovals.set(p, bucket);
     }
-    const entry = { gid, mid, isStillValid: opts?.isStillValid };
+    const prevEntry = bucket.get(key);
+    if (prevEntry) {
+        try {
+            prevEntry.onSettled?.();
+        }
+        catch { /* ignore */ }
+    }
+    const entry = { gid, mid, isStillValid: opts?.isStillValid, onSettled: opts?.onSettled };
     bucket.set(key, entry);
     await enqueueDrainMemberRemovals(p);
-    const stillPending = pendingMemberRemovals.get(p)?.get(key) === entry;
+    // 按成员键判断是否仍有待删任务（避免并发覆盖待删对象后误判已完成）
+    const stillPending = pendingMemberRemovals.get(p)?.has(key) === true;
     return !stillPending;
 }
 /**

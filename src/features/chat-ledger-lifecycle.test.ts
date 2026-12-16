@@ -20,6 +20,7 @@ import {
   handleGroupMemberAddEvent,
   handleGroupMemberRemoveEvent,
 } from './group-hub.js';
+import * as asyncAppend from '../shared/async-append.js';
 import { closeFileAsync } from '../shared/async-append.js';
 
 describe('chat-ledger lifecycle & compaction', () => {
@@ -158,13 +159,28 @@ describe('chat-ledger lifecycle & compaction', () => {
     const members = readGroupMembers(dir, 'G1');
     expect(members.map((m) => m.mid)).toEqual(['M_KEEP']);
 
-    // 若成员在删除前重新入群（isStillValid 返回 false），保留重新入群的记录
+    // 删除已入队并暂停在 closeFileAsync 期间，成员重新入群使旧代次失效 → 释放后必须保留新入群记录
     let valid = true;
-    appendGroupMember(dir, { ts: t0 + 2, gid: 'G1', mid: 'M_REJOIN', name: 'BackAgain' });
-    valid = false;
-    await removeGroupMemberAsync(dir, 'G1', 'M_REJOIN', { isStillValid: () => valid });
+    appendGroupMember(dir, { ts: t0 + 2, gid: 'G1', mid: 'M_REJOIN', name: 'OldRecord' });
     await closeFileAsync(join(dir, 'group-members.jsonl'));
-    expect(readGroupMembers(dir, 'G1').map((m) => m.mid)).toContain('M_REJOIN');
+    let releaseClose!: (ok: boolean) => void;
+    let closeEntered = false;
+    const realClose = asyncAppend.closeFileAsync;
+    const spy = vi.spyOn(asyncAppend, 'closeFileAsync').mockImplementationOnce(async (fp: string) => {
+      closeEntered = true;
+      await realClose(fp);
+      return await new Promise<boolean>((r) => { releaseClose = r; });
+    });
+    const rmPromise = removeGroupMemberAsync(dir, 'G1', 'M_REJOIN', { isStillValid: () => valid });
+    await vi.waitFor(() => expect(closeEntered).toBe(true));
+    // 删除已入队暂停中：成员重新入群，推进代次并追加新记录
+    valid = false;
+    appendGroupMember(dir, { ts: t0 + 3, gid: 'G1', mid: 'M_REJOIN', name: 'BackAgain' });
+    releaseClose(true);
+    await rmPromise;
+    spy.mockRestore();
+    await closeFileAsync(join(dir, 'group-members.jsonl'));
+    expect(readGroupMembers(dir, 'G1').find((m) => m.mid === 'M_REJOIN')?.name).toBe('BackAgain');
   });
 
   it('group-hub 生命周期：自定义 sticker.dataDir + FRIEND_DEL/FRIEND_ADD + GROUP_BOT_PROACTIVE_MSG_CHANGE + 并发退群防复活', async () => {

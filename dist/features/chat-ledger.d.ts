@@ -95,6 +95,7 @@ export declare function ledgerSize(dataDir: string): number;
  */
 export declare function removeGroupMemberAsync(dataDir: string, gid: string, mid: string, opts?: {
     isStillValid?: () => boolean;
+    onSettled?: () => void;
 }): Promise<boolean>;
 /**
  * 移除某群某成员的本地记录(同步版，保留兼容)。

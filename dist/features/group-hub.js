@@ -24,25 +24,32 @@ import { stickerDirOf } from '../gateway/data-root.js';
 import { skipSilentAppend } from '../session/surface-guard.js';
 import { appendGroupMember, appendLedger, removeGroupMemberAsync } from './chat-ledger.js';
 import { cleanInboundText } from '../shared/mention-clean.js';
-/** 群成员入群/退群代次表（防并发退群后，延迟返回的 getUserInfo 把已退群成员重新写回台账） */
-const MEMBER_GEN_MAX = 5000;
-const memberLifecycleGen = new Map();
-let memberLifecycleSeq = 0;
-function bumpMemberLifecycleGen(dataDir, gid, mid) {
+const activeMemberTokens = new Map();
+function acquireMemberLifecycleToken(dataDir, gid, mid) {
     const key = `${dataDir}\u0000${gid}\u0000${mid}`;
-    const next = ++memberLifecycleSeq;
-    memberLifecycleGen.delete(key);
-    memberLifecycleGen.set(key, next);
-    while (memberLifecycleGen.size > MEMBER_GEN_MAX) {
-        const oldest = memberLifecycleGen.keys().next().value;
-        if (oldest === undefined)
-            break;
-        memberLifecycleGen.delete(oldest);
+    const prevSet = activeMemberTokens.get(key);
+    if (prevSet) {
+        for (const old of prevSet)
+            old.valid = false;
+        prevSet.clear();
     }
-    return next;
-}
-function currentMemberLifecycleGen(dataDir, gid, mid) {
-    return memberLifecycleGen.get(`${dataDir}\u0000${gid}\u0000${mid}`);
+    const tok = { valid: true };
+    const set = prevSet ?? new Set();
+    set.add(tok);
+    activeMemberTokens.set(key, set);
+    let released = false;
+    return {
+        isValid: () => tok.valid,
+        release: () => {
+            if (released)
+                return;
+            released = true;
+            set.delete(tok);
+            if (set.size === 0 && activeMemberTokens.get(key) === set) {
+                activeMemberTokens.delete(key);
+            }
+        },
+    };
 }
 /** 等待回合空闲的最长时间(宿主 whenIdle 正常秒回; 超时按 busy 放弃, 防止事件处理挂起) */
 const IDLE_WAIT_MS = 8_000;
@@ -155,7 +162,7 @@ export async function notifyGroupHub(manager, config, logger, ev) {
         }
         else if (ev.kind === 'del_robot') {
             lines.push(`操作者: ${tail(ev.memberOpenid)}${ev.extra ? ' · ' + ev.extra : ''}`);
-            lines.push('已标记该群为已退群状态，该群定时/主动推送将自动跳过。');
+            lines.push('已标记该群为已退群状态，该群定时任务将自动跳过。');
         }
         else if (ev.kind === 'member_remove') {
             lines.push(`退群成员 openid: ${ev.memberOpenid ?? '(未知)'}${ev.extra ? ' · ' + ev.extra : ''}`);
@@ -163,7 +170,7 @@ export async function notifyGroupHub(manager, config, logger, ev) {
         }
         else if (ev.kind === 'msg_reject') {
             lines.push(`操作者: ${tail(ev.memberOpenid)}${ev.extra ? ' · ' + ev.extra : ''}`);
-            lines.push('已标记该群关闭主动消息，该群定时/主动推送将自动跳过。');
+            lines.push('已标记该群关闭主动消息，该群定时任务将自动跳过。');
         }
         else {
             lines.push(`操作者: ${tail(ev.memberOpenid)}${ev.extra ? ' · ' + ev.extra : ''}`);
@@ -316,7 +323,7 @@ export async function handleGroupMemberAddEvent(data, opts) {
         return false;
     }
     const dataDir = joinDataDir(config);
-    const memberGen = bumpMemberLifecycleGen(dataDir, gid, mid);
+    const memberToken = acquireMemberLifecycleToken(dataDir, gid, mid);
     // 本地成员兜底名单与群消息同源: 记一条(名字留空, 之后群内发言会补上)
     try {
         appendGroupMember(dataDir, { ts: Date.now(), gid, mid, name: undefined });
@@ -341,7 +348,7 @@ export async function handleGroupMemberAddEvent(data, opts) {
                 logger.debug?.(`[group-hub] member_add 查名字超时(3s)，跳过: ${mid}`);
             }
             // 若等待 getUserInfo 期间同一成员已触发退群或新一轮入群，跳过旧查询回写，防复活已退群成员
-            if (currentMemberLifecycleGen(dataDir, gid, mid) !== memberGen) {
+            if (!memberToken.isValid()) {
                 logger.debug?.(`[group-hub] member_add 补资料取消（成员代次已变更，可能已退群）: ${mid}`);
             }
             else {
@@ -367,6 +374,9 @@ export async function handleGroupMemberAddEvent(data, opts) {
     catch (e) {
         // 查名字失败不影响入群流程（台账里仍有 openid）
         logger.debug?.(`[group-hub] member_add 查名字异常: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    finally {
+        memberToken.release();
     }
     await notifyGroupHub(manager, config, logger, {
         kind: 'member_add',
@@ -448,15 +458,18 @@ export async function handleGroupMemberRemoveEvent(data, opts) {
         return false;
     }
     const dataDir = joinDataDir(config);
-    // 立即推进代次：既阻止并发在途的 member_add getUserInfo 回调重新写回，也供异步删除在最终过滤前复核是否已被新入群取代
-    const removeGen = bumpMemberLifecycleGen(dataDir, gid, mid);
+    // 立即签发在途令牌并作废旧令牌：既阻止并发在途的 member_add 回调复活成员，也防止队列中因容量淘汰而丢失删除资格
+    const removeToken = acquireMemberLifecycleToken(dataDir, gid, mid);
     let removedConfirmed = false;
     try {
         removedConfirmed = await removeGroupMemberAsync(dataDir, gid, mid, {
-            isStillValid: () => currentMemberLifecycleGen(dataDir, gid, mid) === removeGen,
+            isStillValid: () => removeToken.isValid(),
+            onSettled: () => removeToken.release(),
         });
     }
-    catch { /* 台账清理失败不阻断 */ }
+    catch {
+        removeToken.release();
+    }
     await notifyGroupHub(manager, config, logger, {
         kind: 'member_remove',
         gid,
