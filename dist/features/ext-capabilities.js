@@ -51,6 +51,7 @@ import { SettingsReader } from '../model/settings-reader.js';
 import { nsPathsOf, DEFAULT_NS } from './ns-guard.js';
 import { dshHomePath, resolveProfileName } from '../shared/utils.js';
 import { getSessionPrompt, setSessionPrompt, listSessionPrompts } from './session-prompt-store.js';
+import { registerGatewayEventListener } from './ext-gateway-events.js';
 // ── 自带 token 管理（不依赖 groupAdmin 开关，第三方用户也能用）──────────────
 //   key = appId；value = { token, expireAt }。token 官方有效期 ~7200s，这里按 60s 余量提前过期。
 const tokenCache = new Map();
@@ -879,6 +880,133 @@ export function makeExtCaps(deps) {
             catch (err) {
                 warn('wakeTo(registry)', err);
                 return false;
+            }
+        },
+        silentTo: async (scope, peerId, text) => {
+            const t = String(text ?? '').trim();
+            const sc = scope === 'group' || scope === 'c2c' ? scope : '';
+            const pid = String(peerId ?? '').trim();
+            if (!t || !sc || !pid) {
+                noteDeliver('silentTo', false, new Error(`参数非法 scope=${String(scope ?? '')} peerId=${pid || '(空)'}`));
+                return false;
+            }
+            // ① 宿主显式注入的优先（天然绑定当前实例 manager，绝不跨实例串台）
+            const fn = deps.silentTo;
+            if (typeof fn === 'function') {
+                try {
+                    const ok = (await fn(sc, pid, t)) === true;
+                    if (!ok)
+                        noteDeliver('silentTo', false, new Error(`目标会话不存在或静默注入未成功 (${sc}:${pid})`));
+                    return ok;
+                }
+                catch (err) {
+                    warn('silentTo(deps)', err);
+                    noteDeliver('silentTo', false, err);
+                    return false;
+                }
+            }
+            // ② 兜底：经 session-registry 反查已活跃的会话记录，走 safeAppendUserMessage（回合安全、不唤醒）
+            //    多实例隔离（§26.3/§26.4）：优先按 settingsNs / appId 精确锁定实例；
+            //    仅剩 dataRoot 时若同 dataRoot 命中多个实例，遵循 fail-closed 绝不误投到其它机器人。
+            try {
+                const reg = await import('./session-registry.js');
+                let rec;
+                const explicitNs = String(deps.settingsNs ?? deps.config?.settingsNs ?? '').trim();
+                const rawRoot = String(deps.dataRoot ?? '').trim();
+                const wantRoot = rawRoot
+                    ? (process.platform === 'win32'
+                        ? rawRoot.replace(/[\\/]+/g, '/').replace(/\/+$/, '').toLowerCase()
+                        : rawRoot.replace(/\/+$/, ''))
+                    : '';
+                const hasIdentity = Boolean(explicitNs || appId || wantRoot);
+                if (hasIdentity) {
+                    if (explicitNs && typeof reg.findRecordByPeerWeb === 'function') {
+                        rec = reg.findRecordByPeerWeb(explicitNs, sc, pid);
+                    }
+                    if (!rec) {
+                        const allMgrs = typeof reg.managersOf === 'function' ? reg.managersOf() : [];
+                        let ownMgr = allMgrs.find((m) => {
+                            const mAny = m;
+                            if (explicitNs && String(mAny.settingsNs ?? '') === explicitNs)
+                                return true;
+                            if (appId && String(mAny.config?.appId ?? '') === appId)
+                                return true;
+                            return false;
+                        });
+                        if (!ownMgr && !explicitNs && !appId && wantRoot) {
+                            const byRoot = allMgrs.filter((m) => {
+                                const mAny = m;
+                                if (!mAny.dataRoot)
+                                    return false;
+                                const mr = String(mAny.dataRoot).trim();
+                                const normMr = process.platform === 'win32'
+                                    ? mr.replace(/[\\/]+/g, '/').replace(/\/+$/, '').toLowerCase()
+                                    : mr.replace(/\/+$/, '');
+                                return normMr === wantRoot;
+                            });
+                            if (byRoot.length === 1)
+                                ownMgr = byRoot[0];
+                        }
+                        rec = ownMgr?.findByPeer(sc, pid);
+                    }
+                }
+                else {
+                    rec = reg.findManagerByPeer(sc, pid)?.findByPeer(sc, pid);
+                }
+                if (!rec?.agent) {
+                    noteDeliver('silentTo', false, new Error(`未找到活跃会话 (${sc}:${pid})`));
+                    return false;
+                }
+                const hub = await import('./group-hub.js');
+                const res = await hub.safeAppendUserMessage(rec.agent, t, logger ?? { info() { }, warn() { }, error() { }, debug() { } });
+                const ok = res === 'ok';
+                if (!ok)
+                    noteDeliver('silentTo', false, new Error(`safeAppendUserMessage=${res} (${sc}:${pid})`));
+                return ok;
+            }
+            catch (err) {
+                warn('silentTo(registry)', err);
+                noteDeliver('silentTo', false, err);
+                return false;
+            }
+        },
+        onGatewayEvent: (types, handler) => {
+            if (typeof handler !== 'function') {
+                noteDeliver('onGatewayEvent', false, new Error('handler 必须是函数'));
+                return () => { };
+            }
+            const list = Array.isArray(types) ? types : [types];
+            if (!list.some((x) => typeof x === 'string' && x.trim().length > 0)) {
+                noteDeliver('onGatewayEvent', false, new Error('types 不能为空'));
+                return () => { };
+            }
+            if (typeof deps.onGatewayEvent === 'function') {
+                try {
+                    return deps.onGatewayEvent(types, handler);
+                }
+                catch (err) {
+                    warn('onGatewayEvent(deps)', err);
+                    noteDeliver('onGatewayEvent', false, err);
+                    return () => { };
+                }
+            }
+            const rawNs = String(deps.settingsNs ?? deps.config?.settingsNs ?? '').trim();
+            const effectiveNs = rawNs || (appId ? DEFAULT_NS : '');
+            const rawRoot = String(deps.dataRoot ?? '').trim();
+            if (!effectiveNs && !appId && !rawRoot) {
+                noteDeliver('onGatewayEvent', false, new Error('缺少实例标识（settingsNs/appId/dataRoot），无法订阅网关事件'));
+                return () => { };
+            }
+            try {
+                return registerGatewayEventListener({ settingsNs: effectiveNs, appId, dataRoot: rawRoot }, types, handler, {
+                    logger,
+                    label: selfNow() || kind || 'ext',
+                });
+            }
+            catch (err) {
+                warn('onGatewayEvent', err);
+                noteDeliver('onGatewayEvent', false, err);
+                return () => { };
             }
         },
         canAppendSilent: () => canSilentlyAppend(deps.agent?.session),

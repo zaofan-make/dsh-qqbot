@@ -25,7 +25,7 @@ import type { ImQQBotConfig } from '../config.js';
 import type { Logger } from '../types.js';
 import type { SessionManager } from '../session/index.js';
 import { skipSilentAppend } from '../session/surface-guard.js';
-import { appendGroupMember, appendLedger, removeGroupMemberAsync } from './chat-ledger.js';
+import { appendGroupMember, appendLedger, lookupGroupMemberName, removeGroupMemberAsync } from './chat-ledger.js';
 import { cleanInboundText } from '../shared/mention-clean.js';
 
 /**
@@ -79,7 +79,10 @@ export interface HubNotice {
     | 'del_robot'
     | 'member_remove'
     | 'msg_reject'
-    | 'msg_receive';
+    | 'msg_receive'
+    | 'member_role_change'
+    | 'bot_permission_change'
+    | 'bot_recv_scope_change';
   /** 群 openid */
   gid: string;
   /** 群内成员/操作者 openid(有则给) */
@@ -190,6 +193,9 @@ export async function notifyGroupHub(
       member_remove: '群成员退群',
       msg_reject: '群关闭主动消息',
       msg_receive: '群开启主动消息',
+      member_role_change: '群成员身份变更',
+      bot_permission_change: '机器人管理权限变更',
+      bot_recv_scope_change: '机器人收消息范围变更',
     };
     const lines = [`【群管·${kindLabel[ev.kind]}】群 ${ev.gid}`];
     if (ev.kind === 'join_request') {
@@ -210,9 +216,12 @@ export async function notifyGroupHub(
     } else if (ev.kind === 'msg_reject') {
       lines.push(`操作者: ${tail(ev.memberOpenid)}${ev.extra ? ' · ' + ev.extra : ''}`);
       lines.push('已标记该群关闭主动消息，该群定时任务将自动跳过。');
-    } else {
+    } else if (ev.kind === 'msg_receive') {
       lines.push(`操作者: ${tail(ev.memberOpenid)}${ev.extra ? ' · ' + ev.extra : ''}`);
       lines.push('已恢复该群主动消息状态。');
+    } else {
+      if (ev.extra) lines.push(ev.extra);
+      else lines.push(`相关成员: ${ev.name ? `${ev.name}(${tail(ev.memberOpenid)})` : tail(ev.memberOpenid)}`);
     }
     const text = lines.join('\n');
     // ① 本插件 QQ 会话表(宿主 QQ 会话 record)
@@ -677,6 +686,7 @@ export async function handleGroupBotProactiveMsgChangeEvent(
     return false;
   }
   const now = Date.now();
+  invalidateGroupApiCaches(manager, gid);
   try {
     if (ev.allow_proactive_msg) {
       appendLedger(joinDataDir(config), { ts: now, scope: 'group', id: gid, rejectCleared: true });
@@ -696,6 +706,195 @@ export async function handleGroupBotProactiveMsgChangeEvent(
     gid,
     memberOpenid: ev.op_member_openid,
   });
+  return true;
+}
+
+const ROLE_LABELS: Record<string, string> = {
+  owner: '群主',
+  admin: '管理员',
+  member: '普通成员',
+};
+
+const PERMISSION_LABELS: Record<string, string> = {
+  remove_member: '移除群成员',
+  recall_others_message: '撤回他人消息',
+  at_all_members: '@全体成员',
+};
+
+const RECV_SCOPE_LABELS: Record<string, string> = {
+  all: '全部消息',
+  only_mention: '仅 @ 机器人',
+  mention_and_context: '@ 及上下文',
+};
+
+function labelOf(table: Record<string, string>, raw: unknown): string {
+  const k = String(raw ?? '').trim();
+  return table[k] ?? (k || '未知');
+}
+
+function invalidateGroupApiCaches(manager: SessionManager, gid: string): void {
+  for (const api of [manager.groupAdmin, manager.mediaApi]) {
+    if (!api) continue;
+    try { api.invalidateBotState?.(gid); } catch { /* ignore */ }
+    try { api.invalidateDeveloperHighQuota?.(gid); } catch { /* ignore */ }
+  }
+}
+
+function formatMemberLabel(dataDir: string, gid: string, openid: string | undefined): string {
+  const id = String(openid ?? '').trim();
+  if (!id) return '(未知)';
+  const nm = cleanInboundText(lookupGroupMemberName(dataDir, gid, id)).trim();
+  return nm ? `${nm}(${id})` : id;
+}
+
+/**
+ * 向指定群的活跃 QQ 会话静默注入一条系统提示（回合安全、不唤醒 LLM、不额外烧 token）。
+ * 若该群暂无活跃会话，返回 'no-session'（不强建空会话）。
+ */
+async function silentInjectGroupPeer(
+  manager: SessionManager,
+  gid: string,
+  text: string,
+  logger: Logger,
+): Promise<string> {
+  const rec = manager.findByPeer('group', gid);
+  if (!rec) return 'no-session';
+  return safeAppendUserMessage(rec.agent, text, logger);
+}
+
+/**
+ * GROUP_MEMBER_ROLE_CHANGE（2026-12-11 官方新增事件，intent 1<<25）：
+ * 群成员（含机器人自身或其他成员）角色变更 →
+ *   1) 立即失效该群 bot_state 与开发者高配额缓存；
+ *   2) 静默注入该群活跃会话上下文（不唤醒 LLM，下次发言即可感知身份变化）；
+ *   3) 同步转发至群管 Hub（若该群本身即 Hub 群则不重复注入）。
+ */
+export async function handleGroupMemberRoleChangeEvent(
+  data: unknown,
+  opts: { config: ImQQBotConfig; logger: Logger; manager: SessionManager },
+): Promise<boolean> {
+  const { config, logger, manager } = opts;
+  const ev = (data ?? {}) as {
+    group_openid?: string;
+    member_openid?: string;
+    op_member_openid?: string;
+    member_role?: string;
+    previous_member_role?: string;
+    admin_permissions?: Array<{ permission?: string; group_authorized?: boolean }>;
+    timestamp?: number;
+  };
+  const gid = String(ev.group_openid ?? '').trim();
+  const mid = String(ev.member_openid ?? '').trim();
+  if (!gid || !mid) {
+    logger.warn?.(`[group-hub] member_role_change 事件缺字段: ${JSON.stringify(ev).slice(0, 200)}`);
+    return false;
+  }
+  invalidateGroupApiCaches(manager, gid);
+  const dataDir = joinDataDir(config);
+  const memberDesc = formatMemberLabel(dataDir, gid, mid);
+  const opDesc = ev.op_member_openid ? formatMemberLabel(dataDir, gid, ev.op_member_openid) : '(未知)';
+  const prevRole = labelOf(ROLE_LABELS, ev.previous_member_role);
+  const nextRole = labelOf(ROLE_LABELS, ev.member_role);
+  const parts = [`【群成员身份变更】${memberDesc} 由 ${prevRole} 变为 ${nextRole}（操作者: ${opDesc}）`];
+  if (Array.isArray(ev.admin_permissions) && ev.admin_permissions.length > 0) {
+    const perms = ev.admin_permissions
+      .map((p) => `${labelOf(PERMISSION_LABELS, p?.permission)}=${p?.group_authorized ? '开' : '关'}`)
+      .join(' / ');
+    parts.push(`当前管理员权限快照：${perms}`);
+  }
+  const text = parts.join('\n');
+  const peerRes = await silentInjectGroupPeer(manager, gid, text, logger);
+  logger.info(`[group-hub] member_role_change group=${gid} member=${tail(mid)} ${String(ev.previous_member_role ?? '?')}→${String(ev.member_role ?? '?')} silent=${peerRes}`);
+  if (!(await isHubPeerOf(manager, config, 'group', gid))) {
+    await notifyGroupHub(manager, config, logger, {
+      kind: 'member_role_change',
+      gid,
+      memberOpenid: mid,
+      extra: text,
+    });
+  }
+  return true;
+}
+
+/**
+ * GROUP_BOT_PERMISSION_CHANGE（2026-12-11 官方新增事件，intent 1<<25）：
+ * 机器人管理员权限项变更 → 失效 bot_state 缓存 + 静默注入本群上下文 + 转发 Hub。
+ */
+export async function handleGroupBotPermissionChangeEvent(
+  data: unknown,
+  opts: { config: ImQQBotConfig; logger: Logger; manager: SessionManager },
+): Promise<boolean> {
+  const { config, logger, manager } = opts;
+  const ev = (data ?? {}) as {
+    group_openid?: string;
+    bot_openid?: string;
+    op_member_openid?: string;
+    changes?: Array<{ permission?: string; enabled?: boolean }>;
+    timestamp?: number;
+  };
+  const gid = String(ev.group_openid ?? '').trim();
+  if (!gid) {
+    logger.warn?.(`[group-hub] bot_permission_change 事件缺 group_openid: ${JSON.stringify(ev).slice(0, 200)}`);
+    return false;
+  }
+  invalidateGroupApiCaches(manager, gid);
+  const dataDir = joinDataDir(config);
+  const opDesc = ev.op_member_openid ? formatMemberLabel(dataDir, gid, ev.op_member_openid) : '(未知)';
+  const changeDesc = Array.isArray(ev.changes) && ev.changes.length > 0
+    ? ev.changes.map((c) => `${labelOf(PERMISSION_LABELS, c?.permission)}=${c?.enabled ? '开启' : '关闭'}`).join(' / ')
+    : '(无明细)';
+  const text = `【机器人管理权限变更】${changeDesc}（操作者: ${opDesc}）`;
+  const peerRes = await silentInjectGroupPeer(manager, gid, text, logger);
+  logger.info(`[group-hub] bot_permission_change group=${gid} ${changeDesc} silent=${peerRes}`);
+  if (!(await isHubPeerOf(manager, config, 'group', gid))) {
+    await notifyGroupHub(manager, config, logger, {
+      kind: 'bot_permission_change',
+      gid,
+      memberOpenid: ev.op_member_openid,
+      extra: text,
+    });
+  }
+  return true;
+}
+
+/**
+ * GROUP_BOT_RECV_SCOPE_CHANGE（2026-12-11 官方新增事件，intent 1<<25）：
+ * 机器人群内接收消息范围变更 → 失效 bot_state 缓存 + 静默注入本群上下文 + 转发 Hub。
+ */
+export async function handleGroupBotRecvScopeChangeEvent(
+  data: unknown,
+  opts: { config: ImQQBotConfig; logger: Logger; manager: SessionManager },
+): Promise<boolean> {
+  const { config, logger, manager } = opts;
+  const ev = (data ?? {}) as {
+    group_openid?: string;
+    bot_openid?: string;
+    op_member_openid?: string;
+    recv_msg_setting?: string;
+    previous_recv_msg_setting?: string;
+    timestamp?: number;
+  };
+  const gid = String(ev.group_openid ?? '').trim();
+  if (!gid) {
+    logger.warn?.(`[group-hub] bot_recv_scope_change 事件缺 group_openid: ${JSON.stringify(ev).slice(0, 200)}`);
+    return false;
+  }
+  invalidateGroupApiCaches(manager, gid);
+  const dataDir = joinDataDir(config);
+  const opDesc = ev.op_member_openid ? formatMemberLabel(dataDir, gid, ev.op_member_openid) : '(未知)';
+  const prev = labelOf(RECV_SCOPE_LABELS, ev.previous_recv_msg_setting);
+  const next = labelOf(RECV_SCOPE_LABELS, ev.recv_msg_setting);
+  const text = `【机器人收消息范围变更】由 ${prev} 变为 ${next}（操作者: ${opDesc}）`;
+  const peerRes = await silentInjectGroupPeer(manager, gid, text, logger);
+  logger.info(`[group-hub] bot_recv_scope_change group=${gid} ${String(ev.previous_recv_msg_setting ?? '?')}→${String(ev.recv_msg_setting ?? '?')} silent=${peerRes}`);
+  if (!(await isHubPeerOf(manager, config, 'group', gid))) {
+    await notifyGroupHub(manager, config, logger, {
+      kind: 'bot_recv_scope_change',
+      gid,
+      memberOpenid: ev.op_member_openid,
+      extra: text,
+    });
+  }
   return true;
 }
 

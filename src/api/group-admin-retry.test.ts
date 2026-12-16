@@ -276,4 +276,91 @@ describe('GroupAdminClient 429/5xx 重试与 API v2 新能力', () => {
       vi.useRealTimers();
     }
   });
+
+  it('probeDeveloperHighQuota：owner_openid 命中群主仅 1 次请求；非群主再查 members 命中 admin；11253 全端点冷却不重复打', async () => {
+    const urls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL) => {
+      const u = String(url);
+      if (u.includes('getAppAccessToken')) {
+        return new Response(JSON.stringify({ access_token: 'tk', expires_in: 7200 }), { status: 200 });
+      }
+      urls.push(u);
+      if (u.includes('/v2/groups/G_OWNER/info')) {
+        return new Response(JSON.stringify({ owner_openid: 'DEV_OPENID' }), { status: 200 });
+      }
+      if (u.includes('/v2/groups/G_ADMIN/info')) {
+        return new Response(JSON.stringify({ owner_openid: 'OTHER_OWNER' }), { status: 200 });
+      }
+      if (u.includes('/v2/groups/G_ADMIN/members/DEV_OPENID')) {
+        return new Response(JSON.stringify({ member_role: 'admin' }), { status: 200 });
+      }
+      if (u.includes('/v2/groups/G_DENY1/info') || u.includes('/v2/groups/G_DENY2/info')) {
+        return new Response(JSON.stringify({ owner_openid: 'OTHER_OWNER' }), { status: 200 });
+      }
+      if (u.includes('/members/DEV_OPENID')) {
+        return new Response(JSON.stringify({ code: 11253, message: 'no permission' }), { status: 403 });
+      }
+      return new Response('{}', { status: 200 });
+    }));
+
+    const client = createClient();
+
+    // ① 命中 owner_openid：仅请求 /info 一次，不打 /members
+    expect(await client.probeDeveloperHighQuota('G_OWNER', 'DEV_OPENID')).toBe(true);
+    expect(client.peekDeveloperHighQuota('G_OWNER', 'DEV_OPENID')).toBe(true);
+    expect(urls.filter((u) => u.includes('G_OWNER'))).toHaveLength(1);
+
+    // 命中缓存不再请求
+    expect(await client.probeDeveloperHighQuota('G_OWNER', 'DEV_OPENID')).toBe(true);
+    expect(urls.filter((u) => u.includes('G_OWNER'))).toHaveLength(1);
+
+    // ② 非群主 → 查 /members 命中 admin
+    expect(await client.probeDeveloperHighQuota('G_ADMIN', 'DEV_OPENID')).toBe(true);
+    expect(client.peekDeveloperHighQuota('G_ADMIN', 'DEV_OPENID')).toBe(true);
+    expect(urls.some((u) => u.includes('/v2/groups/G_ADMIN/members/DEV_OPENID'))).toBe(true);
+
+    // ③ /members 返回 11253 → 端点级冷却生效，换另一个群不再打 /members
+    expect(await client.probeDeveloperHighQuota('G_DENY1', 'DEV_OPENID')).toBe(false);
+    const memberCallsAfterDeny1 = urls.filter((u) => u.includes('/members/')).length;
+    expect(await client.probeDeveloperHighQuota('G_DENY2', 'DEV_OPENID')).toBe(false);
+    expect(urls.filter((u) => u.includes('/members/')).length).toBe(memberCallsAfterDeny1);
+  });
+
+  it('invalidateDeveloperHighQuota 与 invalidateBotState 立即清缓存并拦截在途旧请求写回', async () => {
+    let resolveBotState!: (res: Response) => void;
+    let resolveDevInfo!: (res: Response) => void;
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL) => {
+      const u = String(url);
+      if (u.includes('getAppAccessToken')) {
+        return new Response(JSON.stringify({ access_token: 'tk', expires_in: 7200 }), { status: 200 });
+      }
+      if (u.includes('/bot_state')) {
+        return await new Promise<Response>((r) => { resolveBotState = r; });
+      }
+      if (u.includes('/v2/groups/G_INV/info')) {
+        return await new Promise<Response>((r) => { resolveDevInfo = r; });
+      }
+      return new Response('{}', { status: 200 });
+    }));
+
+    const client = createClient();
+    const pState = client.getBotState('G_INV');
+    const pDev = client.probeDeveloperHighQuota('G_INV', 'DEV_1');
+    await vi.waitFor(() => {
+      expect(typeof resolveBotState).toBe('function');
+      expect(typeof resolveDevInfo).toBe('function');
+    });
+
+    // 在途期间角色变化事件触发失效
+    client.invalidateBotState('G_INV');
+    client.invalidateDeveloperHighQuota('G_INV');
+
+    // 旧响应随后到达 → 不得回写缓存
+    resolveBotState(new Response(JSON.stringify({ member_role: 'admin' }), { status: 200 }));
+    resolveDevInfo(new Response(JSON.stringify({ owner_openid: 'DEV_1' }), { status: 200 }));
+    await Promise.all([pState, pDev]);
+
+    expect(client.peekBotState('G_INV')).toBeUndefined();
+    expect(client.peekDeveloperHighQuota('G_INV', 'DEV_1')).toBeUndefined();
+  });
 });

@@ -113,6 +113,16 @@ export interface ExtCapsDeps {
      * 与 `appendWake` 同一条路，是**正常回合**（dsh 会先补人设），不是旁路注入。
      */
     wakeTo?: (scope: string, peerId: string, text: string) => Promise<boolean>;
+    /**
+     * ★ **按会话标识静默注入上下文**（不唤醒 LLM、不消耗 token、回合安全）。
+     * 由宿主（bootstrapGateway）注入，内部走 `safeAppendUserMessage(rec.agent, text, logger)`。
+     */
+    silentTo?: (scope: string, peerId: string, text: string) => Promise<boolean>;
+    /**
+     * ★ **订阅 QQ 网关 rawEvent**（如 `GROUP_MEMBER_ROLE_CHANGE` / `'*'`）。
+     * 钩子侧会自动绑定到 `registerDispose`，热重载/卸载不泄漏。
+     */
+    onGatewayEvent?: (types: string | string[], handler: (eventType: string, data: unknown) => unknown | Promise<unknown>) => () => void;
     /** 当前会话标识 + 称呼（peer / user 展示用） */
     scope?: string;
     peerId?: string;
@@ -529,6 +539,20 @@ export interface ExtCapabilities {
      * @returns 已投递 = true；目标会话不存在 / 宿主没接这能力 = false（不抛错）
      */
     wakeTo(scope: string, peerId: string, text: string): Promise<boolean>;
+    /**
+     * ★ **向指定 QQ 会话静默注入上下文**（回合安全、不唤醒 LLM、不额外消耗 token）。
+     * @param scope `"group"` 群 / `"c2c"` 私聊
+     * @param peerId 群 openid 或 用户 openid
+     * @param text 要静默写入该会话上下文的文本
+     * @returns 写入/排队成功 = true；目标会话不在或失败 = false（失败留痕到 ext-deliver.log，不抛错）
+     */
+    silentTo(scope: string, peerId: string, text: string): Promise<boolean>;
+    /**
+     * ★ **订阅本实例的 QQ 网关 rawEvent**（如 `GROUP_MEMBER_ROLE_CHANGE`、`GROUP_BOT_PERMISSION_CHANGE` 或 `'*'`）。
+     * 钩子中使用时会自动挂到 `registerDispose`，卸载/重载自动退订。
+     * @returns 幂等退订函数
+     */
+    onGatewayEvent(types: string | string[], handler: (eventType: string, data: unknown) => unknown | Promise<unknown>): () => void;
     /**
      * 把**当前回合**标记为 QQ 回合（2026-11-05 主人定，配合设置项 `webTurnSilent`）。
      *

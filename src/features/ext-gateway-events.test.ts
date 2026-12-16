@@ -1,0 +1,228 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  clearGatewayEventListeners,
+  dispatchGatewayEvent,
+  registerGatewayEventListener,
+} from './ext-gateway-events.js';
+import { makeExtCaps } from './ext-capabilities.js';
+import { disposeStartupHooks, runStartupHooks } from './ext-hooks.js';
+
+describe('ext-gateway-events 总线（实例隔离 / 代次清理 / 异常隔离）', () => {
+  const roots: string[] = [];
+  afterEach(() => {
+    for (const r of roots.splice(0)) clearGatewayEventListeners(r);
+  });
+
+  it('精确事件匹配、通配符 *、退订与多实例 dataRoot 隔离', () => {
+    const rA = 'D:\\tmp\\bot-a';
+    const rB = 'D:\\tmp\\bot-b';
+    roots.push(rA, rB);
+
+    const seenA: string[] = [];
+    const seenWild: string[] = [];
+    const seenB: string[] = [];
+
+    const offA = registerGatewayEventListener(rA, ['GROUP_MEMBER_ROLE_CHANGE'], (et) => { seenA.push(et); });
+    const offWild = registerGatewayEventListener(rA, '*', (et) => { seenWild.push(et); });
+    registerGatewayEventListener(rB, '*', (et) => { seenB.push(et); });
+
+    dispatchGatewayEvent(rA, 'GROUP_MEMBER_ROLE_CHANGE', { group_openid: 'G1' });
+    dispatchGatewayEvent(rA, 'FRIEND_ADD', { openid: 'U1' });
+    expect(seenA).toEqual(['GROUP_MEMBER_ROLE_CHANGE']);
+    expect(seenWild).toEqual(['GROUP_MEMBER_ROLE_CHANGE', 'FRIEND_ADD']);
+    expect(seenB).toEqual([]);
+
+    // 退订幂等，不影响其它监听
+    offA();
+    offA();
+    dispatchGatewayEvent(rA, 'GROUP_MEMBER_ROLE_CHANGE', { group_openid: 'G1' });
+    expect(seenA).toEqual(['GROUP_MEMBER_ROLE_CHANGE']);
+    expect(seenWild).toHaveLength(3);
+    offWild();
+  });
+
+  it('单个监听器同步抛错或异步 reject 不影响同批其它监听器', async () => {
+    const r = 'D:\\tmp\\bot-iso';
+    roots.push(r);
+    const warn = vi.fn();
+    const okCalls: string[] = [];
+
+    registerGatewayEventListener(r, 'GROUP_MEMBER_ROLE_CHANGE', () => { throw new Error('sync boom'); }, { logger: { info() {}, warn, error() {}, debug() {} }, label: 'bad-sync' });
+    registerGatewayEventListener(r, 'GROUP_MEMBER_ROLE_CHANGE', async () => { throw new Error('async boom'); }, { logger: { info() {}, warn, error() {}, debug() {} }, label: 'bad-async' });
+    registerGatewayEventListener(r, 'GROUP_MEMBER_ROLE_CHANGE', (et) => { okCalls.push(et); });
+
+    const matched = dispatchGatewayEvent(r, 'GROUP_MEMBER_ROLE_CHANGE', {});
+    expect(matched).toBe(3);
+    expect(okCalls).toEqual(['GROUP_MEMBER_ROLE_CHANGE']);
+    await new Promise((res) => setTimeout(res, 20));
+    expect(warn).toHaveBeenCalledTimes(2);
+  });
+
+  it('按 ownerToken 精准清理旧网关监听，不误伤新网关监听', () => {
+    const r = 'D:\\tmp\\bot-gen';
+    roots.push(r);
+    const oldTok = { gen: 1 };
+    const newTok = { gen: 2 };
+    const calls: string[] = [];
+
+    registerGatewayEventListener(r, 'GROUP_MEMBER_ROLE_CHANGE', () => { calls.push('old'); }, { ownerToken: oldTok });
+    registerGatewayEventListener(r, 'GROUP_MEMBER_ROLE_CHANGE', () => { calls.push('new'); }, { ownerToken: newTok });
+
+    expect(clearGatewayEventListeners(r, oldTok)).toBe(1);
+    dispatchGatewayEvent(r, 'GROUP_MEMBER_ROLE_CHANGE', {});
+    expect(calls).toEqual(['new']);
+  });
+
+  it('同 profile 多实例共享同一 dataRoot 时，按 settingsNs + appId 严格隔离不串台（§26.3）', () => {
+    const sharedRoot = 'D:\\tmp\\shared-cwd\\dshqqbot';
+    const scopeA = { settingsNs: 'im-qqbot-2', appId: '190001', dataRoot: sharedRoot };
+    const scopeB = { settingsNs: 'im-qqbot-3', appId: '190002', dataRoot: sharedRoot };
+    const seenA: string[] = [];
+    const seenB: string[] = [];
+
+    const offA = registerGatewayEventListener(scopeA, 'GROUP_MEMBER_ROLE_CHANGE', (_et, d) => {
+      seenA.push(String((d as { group_openid?: string })?.group_openid ?? ''));
+    });
+    const offB = registerGatewayEventListener(scopeB, 'GROUP_MEMBER_ROLE_CHANGE', (_et, d) => {
+      seenB.push(String((d as { group_openid?: string })?.group_openid ?? ''));
+    });
+
+    try {
+      dispatchGatewayEvent(scopeA, 'GROUP_MEMBER_ROLE_CHANGE', { group_openid: 'GA' });
+      dispatchGatewayEvent(scopeB, 'GROUP_MEMBER_ROLE_CHANGE', { group_openid: 'GB' });
+      expect(seenA).toEqual(['GA']);
+      expect(seenB).toEqual(['GB']);
+    } finally {
+      offA();
+      offB();
+    }
+  });
+});
+
+describe('caps.silentTo 与 hooks caps.onGatewayEvent 集成', () => {
+  const dirs: string[] = [];
+  afterEach(async () => {
+    for (const d of dirs.splice(0)) {
+      clearGatewayEventListeners(d);
+      try { rmSync(d, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  });
+
+  it('makeExtCaps.silentTo 走宿主注入实现且校验非法参数', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'qqbot-caps-silent-'));
+    dirs.push(dir);
+    const silentSpy = vi.fn(async () => true);
+    const caps = makeExtCaps({
+      dataRoot: dir,
+      silentTo: silentSpy,
+      logger: { info() {}, warn() {}, error() {}, debug() {} },
+    });
+
+    expect(await caps.silentTo('group', 'G1', '静默消息')).toBe(true);
+    expect(silentSpy).toHaveBeenCalledWith('group', 'G1', '静默消息');
+
+    // 非法 scope / 空内容直接返回 false 不调宿主
+    expect(await caps.silentTo('invalid', 'G1', 'hi')).toBe(false);
+    expect(await caps.silentTo('group', '', 'hi')).toBe(false);
+    expect(await caps.silentTo('group', 'G1', '   ')).toBe(false);
+    expect(silentSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('startup hook 通过 caps.onGatewayEvent 订阅 rawEvent + silentTo，且 disposeStartupHooks 自动退订', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'qqbot-hook-gw-'));
+    dirs.push(dir);
+    const hooksDir = join(dir, '.qqbot-extensions', 'hooks');
+    mkdirSync(hooksDir, { recursive: true });
+    writeFileSync(
+      join(hooksDir, 'role-watch.mjs'),
+      [
+        'export async function run(env) {',
+        '  env.caps.onGatewayEvent("GROUP_MEMBER_ROLE_CHANGE", async (et, data) => {',
+        '    await env.caps.silentTo("group", data.group_openid, `hook:${et}:${data.member_openid}:${data.member_role}`);',
+        '  });',
+        '  return "subscribed";',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const silentCalls: Array<[string, string, string]> = [];
+    const ownerToken = { id: 'gw-1' };
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+    const summary = await runStartupHooks({
+      dataRoot: dir,
+      logger,
+      ownerToken,
+      silentTo: async (sc, pid, text) => {
+        silentCalls.push([sc, pid, text]);
+        return true;
+      },
+    });
+    expect(summary.ok).toBe(1);
+
+    dispatchGatewayEvent(dir, 'GROUP_MEMBER_ROLE_CHANGE', {
+      group_openid: 'G_HOOK',
+      member_openid: 'M_1',
+      member_role: 'admin',
+    });
+    await vi.waitFor(() => expect(silentCalls).toHaveLength(1));
+    expect(silentCalls[0]).toEqual(['group', 'G_HOOK', 'hook:GROUP_MEMBER_ROLE_CHANGE:M_1:admin']);
+
+    // 卸载钩子后自动退订，后续事件不再触发
+    await disposeStartupHooks(logger, dir, ownerToken);
+    dispatchGatewayEvent(dir, 'GROUP_MEMBER_ROLE_CHANGE', {
+      group_openid: 'G_HOOK',
+      member_openid: 'M_2',
+      member_role: 'member',
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(silentCalls).toHaveLength(1);
+  });
+
+  it('makeExtCaps 默认实例（settingsNs 未显式传但有 appId）与 bootstrap 的 im-qqbot 作用域精确对齐且不与二号机串台', () => {
+    const sharedRoot = 'D:\\tmp\\shared-caps-root';
+    const seenDefault: string[] = [];
+    const seenSecond: string[] = [];
+
+    const capsDefault = makeExtCaps({
+      dataRoot: sharedRoot,
+      appId: '1900001',
+      // 模拟默认实例 middleware-setup / ext-inbound 未显式传 settingsNs
+      logger: { info() {}, warn() {}, error() {}, debug() {} },
+    });
+    const capsSecond = makeExtCaps({
+      dataRoot: sharedRoot,
+      settingsNs: 'im-qqbot-2',
+      appId: '1900002',
+      logger: { info() {}, warn() {}, error() {}, debug() {} },
+    });
+
+    const off1 = capsDefault.onGatewayEvent('GROUP_MEMBER_ROLE_CHANGE', (_et, d) => {
+      seenDefault.push(String((d as { member_openid?: string })?.member_openid ?? ''));
+    });
+    const off2 = capsSecond.onGatewayEvent('GROUP_MEMBER_ROLE_CHANGE', (_et, d) => {
+      seenSecond.push(String((d as { member_openid?: string })?.member_openid ?? ''));
+    });
+
+    try {
+      dispatchGatewayEvent(
+        { settingsNs: 'im-qqbot', appId: '1900001', dataRoot: sharedRoot },
+        'GROUP_MEMBER_ROLE_CHANGE',
+        { member_openid: 'M_DEFAULT' },
+      );
+      dispatchGatewayEvent(
+        { settingsNs: 'im-qqbot-2', appId: '1900002', dataRoot: sharedRoot },
+        'GROUP_MEMBER_ROLE_CHANGE',
+        { member_openid: 'M_SECOND' },
+      );
+      expect(seenDefault).toEqual(['M_DEFAULT']);
+      expect(seenSecond).toEqual(['M_SECOND']);
+    } finally {
+      off1();
+      off2();
+    }
+  });
+});

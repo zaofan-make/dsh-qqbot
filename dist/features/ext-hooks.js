@@ -46,6 +46,8 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { EXT_HOOKS_SUBDIR } from './extension-store.js';
 import { makeExtCaps } from './ext-capabilities.js';
+import { registerGatewayEventListener } from './ext-gateway-events.js';
+import { DEFAULT_NS } from './ns-guard.js';
 import { PLUGIN_VERSION } from '../shared/utils.js';
 /** 单钩子默认超时（ms）：超过就只告警放行，绝不拖住插件启动 */
 export const DEFAULT_HOOK_TIMEOUT_MS = 30_000;
@@ -250,6 +252,37 @@ export async function runStartupHooks(opts) {
             summary.total += 1;
             // 本钩子的清理收集器：registerDispose(fn) 与导出 dispose() 都进这里
             const registered = [];
+            const registerDispose = (fn) => {
+                if (typeof fn !== 'function')
+                    return;
+                // ★ 4.2（第三版修正）：**钩子运行期间**本代被卸载 → 立刻执行，别攒着等一个不会来的清理
+                if (isOwnerDisposed(hk(opts.dataRoot), opts.ownerToken)) {
+                    void Promise.resolve()
+                        .then(() => fn())
+                        .catch((err) => {
+                        logger.warn?.(`[ext-hook] ${f} 卸载后 registerDispose 清理失败(已忽略): ${err instanceof Error ? err.message : String(err)}`);
+                    });
+                    return;
+                }
+                registered.push(fn);
+            };
+            const gwScope = {
+                settingsNs: String(opts.settingsNs ?? '').trim() || (opts.appId ? DEFAULT_NS : ''),
+                appId: String(opts.appId ?? '').trim(),
+                dataRoot,
+            };
+            const onGatewayEvent = (types, handler) => {
+                if (isOwnerDisposed(hk(opts.dataRoot), opts.ownerToken)) {
+                    return () => { };
+                }
+                const off = registerGatewayEventListener(gwScope, types, handler, {
+                    logger,
+                    ownerToken: opts.ownerToken,
+                    label: f,
+                });
+                registerDispose(off);
+                return off;
+            };
             const caps = makeExtCaps({
                 dataRoot,
                 logger,
@@ -259,12 +292,15 @@ export async function runStartupHooks(opts) {
                 // ── 2026-10-13：钩子也要能“自报家门 + 自己开口” ─────────────────
                 //   凭证：钩子要发消息/换 token 时不该再让用户手填一份（与 bot 实例同一份）。
                 //   owners：钩子判断“这条要不要送给主人”时要看。
-                //   wakeTo：钩子没有“当前消息”，只能显式点名目标会话（见 RunStartupHooksOptions）。
+                //   wakeTo / silentTo：钩子没有“当前消息”，显式点名目标会话唤醒或静默注入。
+                //   onGatewayEvent：订阅本实例的 QQ 网关 rawEvent（已自动绑定 registerDispose）。
                 appId: opts.appId,
                 appSecret: opts.appSecret,
                 settingsNs: opts.settingsNs,
                 owners: opts.owners,
                 wakeTo: opts.wakeTo,
+                silentTo: opts.silentTo,
+                onGatewayEvent,
             });
             const env = {
                 ctx: opts.ctx,
@@ -274,24 +310,7 @@ export async function runStartupHooks(opts) {
                 logger,
                 dataRoot,
                 config: opts.config,
-                registerDispose: (fn) => {
-                    if (typeof fn !== 'function')
-                        return;
-                    // ★ 4.2（第三版修正）：**钩子运行期间**本代被卸载 → 立刻执行，别攒着等一个不会来的清理
-                    if (isOwnerDisposed(hk(opts.dataRoot), opts.ownerToken)) {
-                        // ★ 4.2（第四版修正）：**必须用 Promise 链** ——
-                        //   原来同步 `try/catch` 只兜得住"同步抛错"，而 `registerDispose(async () => { throw })`
-                        //   返回的 Promise 拒绝会被**静默丢弃**（Node 会打 UnhandledPromiseRejection，甚至退出）。
-                        //   与下面正常清理路径 `await fn()` 保持同一告警格式。
-                        void Promise.resolve()
-                            .then(() => fn())
-                            .catch((err) => {
-                            logger.warn?.(`[ext-hook] ${f} 卸载后 registerDispose 清理失败(已忽略): ${err instanceof Error ? err.message : String(err)}`);
-                        });
-                        return;
-                    }
-                    registered.push(fn);
-                },
+                registerDispose,
                 pluginVersion: PLUGIN_VERSION,
                 hookFile: abs,
                 caps,

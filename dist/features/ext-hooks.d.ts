@@ -63,6 +63,8 @@ export interface RunStartupHooksOptions {
      * 由 bootstrapGateway 注入；宿主不接时 caps.wakeTo() 恒返回 false（不抛错）。
      */
     wakeTo?: (scope: string, peerId: string, text: string) => Promise<boolean>;
+    /** ★ 向指定会话静默注入上下文（不唤醒 LLM）：(scope, peerId, text) => Promise<boolean> */
+    silentTo?: (scope: string, peerId: string, text: string) => Promise<boolean>;
 }
 /** 传给钩子的 env（写扩展时看到的就是这个） */
 export interface HookEnv {

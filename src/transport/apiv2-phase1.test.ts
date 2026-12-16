@@ -260,4 +260,47 @@ describe('OutboundRouter API v2 Phase 1 (58m window / admin 48x / C2C typing)', 
     vi.advanceTimersByTime(1600);
     expect(sendC2cInputNotify).toHaveBeenCalledTimes(2);
   });
+
+  it('未配置 highPassiveQuotaGroups 时，自动用 owners[0] 经 mediaApi 探测群主/管理员并放宽至 48 条被动额度', async () => {
+    const { bot, sentTargets } = makeBotSpy();
+    const rec = makeRecord({
+      sessionKey: 'group:G_DEV_AUTO',
+      replyTarget: { scope: 'group', targetId: 'G_DEV_AUTO', msgId: 'M_AUTO' },
+    });
+    let probed = false;
+    const probeDeveloperHighQuota = vi.fn(async () => {
+      probed = true;
+      return true;
+    });
+    const peekDeveloperHighQuota = vi.fn(() => (probed ? true : undefined));
+    // groupAdmin 为 undefined，验证走 mediaApi 回退且不受 groupAdmin.enabled 门控
+    const manager = {
+      findBySessionId: () => rec,
+      groupAdmin: undefined,
+      mediaApi: { peekDeveloperHighQuota, probeDeveloperHighQuota },
+      adminOwners: () => ['OWNER_0'],
+    } as never;
+    const handler = createOutboundHandler(
+      manager,
+      bot,
+      {
+        outboundMode: 'adaptive',
+        streaming: false,
+        textChunkLimit: 2000,
+        cwd: process.cwd(),
+      } as never,
+      { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+    );
+
+    // 第一条触发异步 probeDeveloperHighQuota，后续第 2..6 条命中 peek=true → 全部保持被动 msgId
+    for (let i = 0; i < 6; i++) {
+      handler({ header: { id: 'sess-1' } }, {
+        type: 'assistant/message',
+        data: { message: { content: [{ type: 'text', text: `自动探测第 ${i + 1} 条` }] } },
+      });
+    }
+    await vi.waitFor(() => expect(sentTargets).toHaveLength(6), { timeout: 6000 });
+    expect(probeDeveloperHighQuota).toHaveBeenCalledWith('G_DEV_AUTO', 'OWNER_0');
+    expect(sentTargets.every((t) => t.msgId === 'M_AUTO')).toBe(true);
+  }, 15_000);
 });
