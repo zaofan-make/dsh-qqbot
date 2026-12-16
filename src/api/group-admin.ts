@@ -18,6 +18,16 @@ import { join } from 'node:path';
 /** 官方 access_token 端点(与 SDK token.ts 同源) */
 const TOKEN_URL = 'https://bots.qq.com/app/getAppAccessToken';
 const API_BASE = 'https://api.bot.qq.com';
+/** 成员不存在 / 资源不存在类 4xx 业务码：代表该用户不在本群，可作确凿负结果缓存 10 分钟，避免每 60s 重复打 /members */
+const MEMBER_NOT_FOUND_CODES = new Set(['404', '11254', '11255', '40011028']);
+/** Map 有界裁剪（FIFO 淘汰最老条目），防止长期运行多群场景下代次表无界增长 */
+function pruneMapHead<K, V>(map: Map<K, V>, max: number): void {
+  while (map.size > max) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
 
 /** 已知官方未开放(内邀中)的能力门控元数据 —— UI 据此渲染红条/灰态; 开放后删除对应项即可点亮 */
 export const FEATURE_GATES: Record<string, { open: boolean; human: string }> = {
@@ -185,12 +195,16 @@ export interface BotGroupState {
   allow_proactive_msg?: boolean;
   recv_msg_setting?: 'all' | 'only_mention' | 'mention_and_context' | string;
   member_role?: 'member' | 'admin' | 'owner' | string;
+  /** 2026-12-11 官方新增：管理员权限项及群主授权状态 */
+  admin_permissions?: Array<{ permission?: string; group_authorized?: boolean }>;
 }
 
 const BOT_STATE_CACHE_TTL_MS = 5 * 60_000;
 const BOT_STATE_FAIL_TTL_MS = 60_000;
 const BOT_STATE_DENIED_TTL_MS = 30 * 60_000;
 const BOT_STATE_DENIED_CODES = new Set(['11253', '11703']);
+const DEV_QUOTA_CACHE_TTL_MS = 10 * 60_000;
+const DEV_QUOTA_CACHE_MAX = 1000;
 
 /** per-appId token 缓存(带过期提前刷新与并发单飞 + 429/5xx 退避重试) */
 class TokenCache {
@@ -310,6 +324,19 @@ export class GroupAdminClient {
   private readonly botStateInflight = new Map<string, Promise<ApiResult<BotGroupState>>>();
   /** 每个群最新的 bot_state 请求代次，防止较早完成的旧请求覆盖较新 force 刷新结果 */
   private readonly botStateReqGen = new Map<string, number>();
+  /** per-instance 开发者（owner[0]）群高配额探测缓存（成功 10 分钟 / 无权限冷却 30 分钟 / 临时失败 60 秒） */
+  private readonly devQuotaCache = new Map<string, { highQuota: boolean; expireAt: number }>();
+  private readonly devQuotaInflight = new Map<string, Promise<boolean>>();
+  private readonly devQuotaReqGen = new Map<string, number>();
+  private readonly devQuotaGroupGen = new Map<string, number>();
+  /** 实例内全局单调递增代次序号：即使 Map 裁剪旧条目，新代次也绝不会与在途旧请求发生碰撞复用 */
+  private nextGenSeq = 0;
+  /** 无接口权限（11253/11703）端点级冷却（30 分钟），避免未进白名单的机器人逐群反复试探 */
+  private groupInfoDeniedUntil = 0;
+  private memberInfoDeniedUntil = 0;
+  /** 429 限流端点级短冷却（60 秒），与 11253 权限拒绝严格分开，不把临时限流误判为 30 分钟无权限 */
+  private groupInfoRateLimitedUntil = 0;
+  private memberInfoRateLimitedUntil = 0;
 
   constructor(private readonly opts: GroupAdminOptions) {
     this.gates = Object.fromEntries(
@@ -539,10 +566,11 @@ export class GroupAdminClient {
     return this.call('GET', `/v2/groups/${encodeURIComponent(gid)}/restrict_chat_setting`);
   }
 
-  /** 获取群基本信息(群名/人数等; 11255=群不存在或已注销, 用于注册表有效性校验与显示群名) */
+  /** 获取群基本信息(群名/人数/群主 openid 等; 2026-12-11 起 30 QPS; 11255=群不存在或已注销) */
   async getGroupInfo(gid: string): Promise<ApiResult<{
     group_openid?: string; group_name?: string; group_finger_memo?: string;
     group_class_text?: string; group_tags?: string[]; group_member_num?: number;
+    union_group_openid?: string; owner_openid?: string; owner_union_openid?: string;
   }>> {
     return this.call('GET', `/v2/groups/${encodeURIComponent(gid)}/info`);
   }
@@ -667,8 +695,9 @@ export class GroupAdminClient {
     }
     let p = opts?.force ? undefined : this.botStateInflight.get(id);
     if (!p) {
-      const reqGen = (this.botStateReqGen.get(id) ?? 0) + 1;
+      const reqGen = ++this.nextGenSeq;
       this.botStateReqGen.set(id, reqGen);
+      pruneMapHead(this.botStateReqGen, DEV_QUOTA_CACHE_MAX);
       const req = this.call<BotGroupState>('GET', `/v2/groups/${encodeURIComponent(id)}/bot_state`).then((r) => {
         // 仅允许当前最新代次的请求写入缓存，避免先发后到的旧请求覆盖 force 刷新结果
         if (this.botStateReqGen.get(id) === reqGen) {
@@ -694,6 +723,170 @@ export class GroupAdminClient {
   peekBotState(gid: string): BotGroupState | undefined {
     const hit = this.botStateCache.get(String(gid ?? '').trim());
     return hit && hit.ok && Date.now() < hit.expireAt ? hit.state : undefined;
+  }
+
+  /** 收到群状态/角色/权限变更事件时失效该群 bot_state 缓存并推进代次，同时移除在途单飞防止复用到变更前请求 */
+  invalidateBotState(gid: string): void {
+    const id = String(gid ?? '').trim();
+    if (!id) return;
+    this.botStateReqGen.set(id, ++this.nextGenSeq);
+    pruneMapHead(this.botStateReqGen, DEV_QUOTA_CACHE_MAX);
+    this.botStateCache.delete(id);
+    this.botStateInflight.delete(id);
+  }
+
+  /** 同步读取缓存中的开发者群高配额资格（出站热路径不阻塞）；未命中或已过期返回 undefined */
+  peekDeveloperHighQuota(gid: string, ownerOpenid: string): boolean | undefined {
+    const g = String(gid ?? '').trim();
+    const o = String(ownerOpenid ?? '').trim();
+    if (!g || !o) return undefined;
+    const hit = this.devQuotaCache.get(`${g}\u0000${o}`);
+    return hit && Date.now() < hit.expireAt ? hit.highQuota : undefined;
+  }
+
+  /**
+   * 探测机器人开发者（白名单第一位 ownerOpenid）在指定群是否为群主/管理员（享受官方 50 条被动配额）：
+   * 1) 优先查 GET /v2/groups/{gid}/info（30 QPS）比对 owner_openid；
+   * 2) 非群主时再查 GET /v2/groups/{gid}/members/{ownerOpenid}（30 QPM）看 member_role；
+   * 均带端点级 11253 冷却（30 分钟）与每群缓存（10 分钟）及单飞防重。
+   */
+  async probeDeveloperHighQuota(gid: string, ownerOpenid: string, opts?: { force?: boolean }): Promise<boolean> {
+    const g = String(gid ?? '').trim();
+    const o = String(ownerOpenid ?? '').trim();
+    if (!g || !o) return false;
+    const key = `${g}\u0000${o}`;
+    if (!opts?.force) {
+      const hit = this.devQuotaCache.get(key);
+      if (hit && Date.now() < hit.expireAt) return hit.highQuota;
+    }
+    let p = opts?.force ? undefined : this.devQuotaInflight.get(key);
+    if (!p) {
+      const reqGen = ++this.nextGenSeq;
+      this.devQuotaReqGen.set(key, reqGen);
+      pruneMapHead(this.devQuotaReqGen, DEV_QUOTA_CACHE_MAX);
+      const groupGen = this.devQuotaGroupGen.get(g) ?? 0;
+      const req = (async (): Promise<boolean> => {
+        let highQuota = false;
+        let definitive = false;
+        let infoDenied = false;
+        let memberDenied = false;
+        let infoKnownOtherOwner = false;
+        let sawRateLimit = false;
+        // ① GET /v2/groups/{gid}/info（30 QPS）：2026-12-11 起含 owner_openid
+        const now1 = Date.now();
+        if (!opts?.force && now1 < this.groupInfoDeniedUntil) {
+          infoDenied = true;
+        } else if (!opts?.force && now1 < this.groupInfoRateLimitedUntil) {
+          sawRateLimit = true;
+        } else {
+          const infoDeniedAtStart = this.groupInfoDeniedUntil;
+          const infoRlAtStart = this.groupInfoRateLimitedUntil;
+          const infoRes = await this.getGroupInfo(g);
+          if (infoRes.ok) {
+            // 仅清除本次请求开始前已存在的旧冷却，绝不抹掉并发期间其它探测新增的冷却
+            if (this.groupInfoDeniedUntil === infoDeniedAtStart) this.groupInfoDeniedUntil = 0;
+            if (this.groupInfoRateLimitedUntil === infoRlAtStart) this.groupInfoRateLimitedUntil = 0;
+            const groupOwner = String(infoRes.data?.owner_openid ?? '').trim();
+            if (groupOwner && groupOwner === o) {
+              highQuota = true;
+              definitive = true;
+            } else if (groupOwner) {
+              infoKnownOtherOwner = true;
+            }
+          } else if (BOT_STATE_DENIED_CODES.has(infoRes.err.code)) {
+            infoDenied = true;
+            this.groupInfoDeniedUntil = Math.max(this.groupInfoDeniedUntil, Date.now() + BOT_STATE_DENIED_TTL_MS);
+          } else if (infoRes.err.code === '429') {
+            sawRateLimit = true;
+            this.groupInfoRateLimitedUntil = Math.max(this.groupInfoRateLimitedUntil, Date.now() + BOT_STATE_FAIL_TTL_MS);
+          }
+        }
+        // ② 未确认群主 → 试探 GET /v2/groups/{gid}/members/{ownerOpenid} 判 admin/owner
+        if (!highQuota) {
+          const now2 = Date.now();
+          if (!opts?.force && now2 < this.memberInfoDeniedUntil) {
+            memberDenied = true;
+          } else if (!opts?.force && now2 < this.memberInfoRateLimitedUntil) {
+            sawRateLimit = true;
+          } else {
+            const memDeniedAtStart = this.memberInfoDeniedUntil;
+            const memRlAtStart = this.memberInfoRateLimitedUntil;
+            const memRes = await this.call<MemberInfo>(
+              'GET',
+              `/v2/groups/${encodeURIComponent(g)}/members/${encodeURIComponent(o)}`,
+            );
+            if (memRes.ok) {
+              if (this.memberInfoDeniedUntil === memDeniedAtStart) this.memberInfoDeniedUntil = 0;
+              if (this.memberInfoRateLimitedUntil === memRlAtStart) this.memberInfoRateLimitedUntil = 0;
+              definitive = true;
+              const role = String(memRes.data?.member_role ?? '').trim().toLowerCase();
+              if (role === 'owner' || role === 'admin') highQuota = true;
+            } else if (BOT_STATE_DENIED_CODES.has(memRes.err.code)) {
+              memberDenied = true;
+              this.memberInfoDeniedUntil = Math.max(this.memberInfoDeniedUntil, Date.now() + BOT_STATE_DENIED_TTL_MS);
+            } else if (memRes.err.code === '429') {
+              sawRateLimit = true;
+              this.memberInfoRateLimitedUntil = Math.max(this.memberInfoRateLimitedUntil, Date.now() + BOT_STATE_FAIL_TTL_MS);
+            } else if (MEMBER_NOT_FOUND_CODES.has(memRes.err.code)) {
+              // 明确不在该群 / 资源不存在 → 确凿负结果缓存 10 分钟，避免活跃群每 60s 反复打 30 QPM 的 /members
+              definitive = true;
+            }
+          }
+        }
+        // 仅允许最新代次且未在期间被 GROUP_MEMBER_ROLE_CHANGE 失效的探测写缓存
+        if (this.devQuotaReqGen.get(key) === reqGen && (this.devQuotaGroupGen.get(g) ?? 0) === groupGen) {
+          // 1) 确凿结论 或 /info 确认他人为群主且 /members 无白名单权限（非 429）→ 缓存 10 分钟，避免每 60s 空刷 /info
+          // 2) 两端点均无白名单权限（11253/11703，且非 429 临时冷却）→ 缓存 30 分钟
+          // 3) 429 或其它瞬时错误 → 仅缓存 60 秒以便端点恢复后尽快重探
+          const ttl = definitive || (infoKnownOtherOwner && memberDenied && !sawRateLimit)
+            ? DEV_QUOTA_CACHE_TTL_MS
+            : (infoDenied && memberDenied && !sawRateLimit)
+              ? BOT_STATE_DENIED_TTL_MS
+              : BOT_STATE_FAIL_TTL_MS;
+          this.devQuotaCache.delete(key);
+          this.devQuotaCache.set(key, { highQuota, expireAt: Date.now() + ttl });
+          pruneMapHead(this.devQuotaCache, DEV_QUOTA_CACHE_MAX);
+        }
+        return highQuota;
+      })().finally(() => {
+        if (this.devQuotaInflight.get(key) === req) this.devQuotaInflight.delete(key);
+      });
+      this.devQuotaInflight.set(key, req);
+      p = req;
+    }
+    return p;
+  }
+
+  /** 收到 GROUP_MEMBER_ROLE_CHANGE 等事件时失效指定群的开发者高配额探测缓存与在途单飞 */
+  invalidateDeveloperHighQuota(gid: string): void {
+    const g = String(gid ?? '').trim();
+    if (!g) return;
+    this.devQuotaGroupGen.set(g, ++this.nextGenSeq);
+    pruneMapHead(this.devQuotaGroupGen, DEV_QUOTA_CACHE_MAX);
+    const prefix = `${g}\u0000`;
+    for (const k of this.devQuotaCache.keys()) {
+      if (k.startsWith(prefix)) this.devQuotaCache.delete(k);
+    }
+    for (const k of this.devQuotaInflight.keys()) {
+      if (k.startsWith(prefix)) this.devQuotaInflight.delete(k);
+    }
+  }
+
+  /**
+   * 兜底防错：当基于 owners[0] 自动放宽至 48 条后，平台实际以被动回复次数超限拒绝该群时，
+   * 立即将该群高配额探测结果降级为 false 并冷却 30 分钟（回落 5 条上限），防止 owners[0] 非开发者导致持续撞限。
+   */
+  markDeveloperHighQuotaRejected(gid: string, ownerOpenid: string): void {
+    const g = String(gid ?? '').trim();
+    const o = String(ownerOpenid ?? '').trim();
+    if (!g || !o) return;
+    const key = `${g}\u0000${o}`;
+    this.devQuotaReqGen.set(key, ++this.nextGenSeq);
+    pruneMapHead(this.devQuotaReqGen, DEV_QUOTA_CACHE_MAX);
+    this.devQuotaInflight.delete(key);
+    this.devQuotaCache.delete(key);
+    this.devQuotaCache.set(key, { highQuota: false, expireAt: Date.now() + BOT_STATE_DENIED_TTL_MS });
+    pruneMapHead(this.devQuotaCache, DEV_QUOTA_CACHE_MAX);
   }
 
   /**

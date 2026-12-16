@@ -27,7 +27,8 @@ import { setChannelBridge } from '../channel-tools.js';
 import { QqApprovalController, setApprovalDispatch, makeApprovalListener, registerApprovalController } from '../features/qq-approval.js';
 import { QqUserQuestionsController, registerQuestionController } from '../features/qq-user-questions.js';
 import { handleGroupJoinRequestEvent } from '../features/group-join-request.js';
-import { handleGroupMemberAddEvent, handleGroupAddRobotEvent, handleGroupDelRobotEvent, handleGroupMemberRemoveEvent, handleFriendAddEvent, handleFriendDelEvent, handleMsgRejectEvent, handleMsgReceiveEvent, handleGroupBotProactiveMsgChangeEvent, } from '../features/group-hub.js';
+import { handleGroupMemberAddEvent, handleGroupAddRobotEvent, handleGroupDelRobotEvent, handleGroupMemberRemoveEvent, handleFriendAddEvent, handleFriendDelEvent, handleMsgRejectEvent, handleMsgReceiveEvent, handleGroupBotProactiveMsgChangeEvent, handleGroupMemberRoleChangeEvent, handleGroupBotPermissionChangeEvent, handleGroupBotRecvScopeChangeEvent, safeAppendUserMessage, } from '../features/group-hub.js';
+import { buildGatewayEventScope, dispatchGatewayEvent, clearGatewayEventListeners, setActiveGatewayOwner } from '../features/ext-gateway-events.js';
 import { registerSessionManager, setBotOnline } from '../features/session-registry.js';
 import { BotplayController, registerBotplayController, setBotplayTriggerImpl, setBotplayCatalogImpl } from '../features/botplay.js';
 import { createCardCallbackController } from '../features/card-callback.js';
@@ -133,6 +134,14 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
     catch { /* ignore */ }
     // 实例标识(settingsNs), 全 bootstrap 共用: 注册表按 ns 隔离(B类修复 2026-09-11)
     const myNs = config.settingsNs?.trim() || 'im-qqbot';
+    // QQ 网关事件扩展总线实例作用域（§26.3：与 ext-hooks / ext-capabilities 共用 buildGatewayEventScope）
+    const gwEventScope = buildGatewayEventScope({
+        settingsNs: myNs,
+        appId: config.appId,
+        dataRoot: dataRootOf(config),
+    });
+    // 登记本代活跃网关 ownerToken：使 tools/commands/inbound 等非 hook 订阅也能随本代网关拆除统一回收
+    setActiveGatewayOwner(gwEventScope, hookOwner);
     // ★ 2026-10-06 诊断日志总开关（默认关）：开了才写 {DSH_HOME|~/.dsh}/*.log。
     //   以前各功能各写各的、零上限（contextless-trace 涨到 25MB），现在统一走 shared/diag.ts。
     //   也可用环境变量 DSH_QQBOT_DIAG=1 临时打开。
@@ -630,6 +639,35 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             /\[([^\]\n]+)\]\(https?:[^)\n]+\)/.test(t) ||
             /~~[^~\n]+~~/.test(t));
     };
+    /**
+     * owners[0] 自动高配额兜底防错：
+     * 默认把 owners[0] 当开发者探测 50→48 条被动额度；若某群实际未获 50 条资格
+     * （例如 owners[0] 只是群管而非开放平台开发者），被动回复撞上限被拒时立刻回落 5 条并冷却 30 分钟。
+     */
+    const maybeDowngradeAutoHighQuota = (target, errText) => {
+        if (target.scope !== 'group' || !target.targetId || !target.msgId)
+            return;
+        if (!/(?:40034005|40054005|304023|304103|被动.*(?:上限|超限|次数|限制)|回复次数|passive.*limit|msg.*limit|exceed)/i.test(errText)) {
+            return;
+        }
+        const explicit = config.highPassiveQuotaGroups;
+        if (Array.isArray(explicit) && (explicit.includes('*') || explicit.includes(target.targetId))) {
+            return;
+        }
+        const owner0 = String(manager.adminOwners?.()?.[0] ?? '').trim();
+        if (!owner0)
+            return;
+        const primaryApi = manager.groupAdmin ?? manager.mediaApi;
+        if (primaryApi?.peekDeveloperHighQuota?.(target.targetId, owner0) !== true)
+            return;
+        for (const api of [manager.groupAdmin, manager.mediaApi]) {
+            try {
+                api?.markDeveloperHighQuotaRejected?.(target.targetId, owner0);
+            }
+            catch { /* ignore */ }
+        }
+        logger.warn(`[im-qqbot] 群 ${target.targetId} 基于 owners[0] 自动放宽的 48 条被动额度被平台拒绝(${errText}) → 已自动回落 5 条上限冷却 30 分钟（请确认 owners[0] 为机器人开发者本人，或显式配置 highPassiveQuotaGroups）`);
+    };
     const sender = {
         sendMarkdown: async (target, content) => {
             // ★ 2026-12-06（审计 1.3）：`rawText` 必须提到 try 外面 —— catch 里的整条降级链
@@ -697,6 +735,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                 // 出站失败落盘（2026-10-08 加）：以后"某个会话发不出消息"能直接查这条日志，不用靠猜。
                 diagWrite('qqbot-send-diag', `[${new Date().toISOString()}] sendMarkdown 失败: scope=${target.scope} target=${String(target.targetId ?? '').slice(0, 12)}… msgId=${target.msgId ? `…${String(target.msgId).slice(-8)}` : '(无)'} eventId=${target.eventId ? `…${String(target.eventId).slice(-8)}` : '(无)'} err=${firstErr}`);
                 // ── ① 被动回复锚点(msgId / eventId) 被拒 → 去掉锚点转主动重试 ────────
+                maybeDowngradeAutoHighQuota(target, firstErr);
                 let plainTarget = target;
                 if (target.msgId || target.eventId) {
                     if (triedPlainPassive) {
@@ -866,6 +905,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                 // 表情包闸门是"我们自己不放"，重试没意义
                 if (err instanceof StickerGateDenied)
                     throw err;
+                maybeDowngradeAutoHighQuota(target, firstErr);
                 // ★ 2026-12-08（CodeRabbit Outside diff）：**两种锚点都不存在**才算"本来就是主动"。
                 //   交互回执（提问卡/扩展按钮）只有 `eventId`：被平台拒了也得走去锚点重试那条路，
                 //   否则这里直接 throw —— 回执永远送不到，而且宿主侧只留一行"主动失败"，看不出来。
@@ -922,72 +962,83 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             void handleGroupJoinRequestEvent(rawCtx.data, { sender, config, logger, manager }).catch((err) => {
                 logger.error(`[group-join] 事件处理异常: ${err instanceof Error ? err.message : String(err)}`);
             });
-            return;
         }
-        if (et === 'GROUP_MEMBER_ADD') {
+        else if (et === 'GROUP_MEMBER_ADD') {
             logger.info(`[group-hub] rawEvent GROUP_MEMBER_ADD 到达`);
             void handleGroupMemberAddEvent(rawCtx.data, { config, logger, manager }).catch((err) => {
                 logger.error(`[group-hub] member_add 处理异常: ${err instanceof Error ? err.message : String(err)}`);
             });
-            return;
         }
-        if (et === 'GROUP_ADD_ROBOT') {
+        else if (et === 'GROUP_ADD_ROBOT') {
             logger.info(`[group-hub] rawEvent GROUP_ADD_ROBOT 到达`);
             void handleGroupAddRobotEvent(rawCtx.data, { config, logger, manager }).catch((err) => {
                 logger.error(`[group-hub] add_robot 处理异常: ${err instanceof Error ? err.message : String(err)}`);
             });
-            return;
         }
-        if (et === 'GROUP_DEL_ROBOT') {
+        else if (et === 'GROUP_DEL_ROBOT') {
             logger.info(`[group-hub] rawEvent GROUP_DEL_ROBOT 到达`);
             void handleGroupDelRobotEvent(rawCtx.data, { config, logger, manager }).catch((err) => {
                 logger.error(`[group-hub] del_robot 处理异常: ${err instanceof Error ? err.message : String(err)}`);
             });
-            return;
         }
-        if (et === 'GROUP_MEMBER_REMOVE') {
+        else if (et === 'GROUP_MEMBER_REMOVE') {
             logger.info(`[group-hub] rawEvent GROUP_MEMBER_REMOVE 到达`);
             void handleGroupMemberRemoveEvent(rawCtx.data, { config, logger, manager }).catch((err) => {
                 logger.error(`[group-hub] member_remove 处理异常: ${err instanceof Error ? err.message : String(err)}`);
             });
-            return;
         }
-        if (et === 'FRIEND_ADD') {
+        else if (et === 'FRIEND_ADD') {
             logger.info(`[group-hub] rawEvent FRIEND_ADD 到达`);
             void handleFriendAddEvent(rawCtx.data, { config, logger }).catch((err) => {
                 logger.error(`[group-hub] friend_add 处理异常: ${err instanceof Error ? err.message : String(err)}`);
             });
-            return;
         }
-        if (et === 'FRIEND_DEL') {
+        else if (et === 'FRIEND_DEL') {
             logger.info(`[group-hub] rawEvent FRIEND_DEL 到达`);
             void handleFriendDelEvent(rawCtx.data, { config, logger }).catch((err) => {
                 logger.error(`[group-hub] friend_del 处理异常: ${err instanceof Error ? err.message : String(err)}`);
             });
-            return;
         }
-        if (et === 'GROUP_BOT_PROACTIVE_MSG_CHANGE') {
+        else if (et === 'GROUP_BOT_PROACTIVE_MSG_CHANGE') {
             logger.info(`[group-hub] rawEvent GROUP_BOT_PROACTIVE_MSG_CHANGE 到达`);
             void handleGroupBotProactiveMsgChangeEvent(rawCtx.data, { config, logger, manager }).catch((err) => {
                 logger.error(`[group-hub] group_bot_proactive_msg_change 处理异常: ${err instanceof Error ? err.message : String(err)}`);
             });
-            return;
         }
-        if (et === 'GROUP_MSG_REJECT' || et === 'C2C_MSG_REJECT') {
+        else if (et === 'GROUP_MEMBER_ROLE_CHANGE') {
+            logger.info(`[group-hub] rawEvent GROUP_MEMBER_ROLE_CHANGE 到达`);
+            void handleGroupMemberRoleChangeEvent(rawCtx.data, { config, logger, manager }).catch((err) => {
+                logger.error(`[group-hub] member_role_change 处理异常: ${err instanceof Error ? err.message : String(err)}`);
+            });
+        }
+        else if (et === 'GROUP_BOT_PERMISSION_CHANGE') {
+            logger.info(`[group-hub] rawEvent GROUP_BOT_PERMISSION_CHANGE 到达`);
+            void handleGroupBotPermissionChangeEvent(rawCtx.data, { config, logger, manager }).catch((err) => {
+                logger.error(`[group-hub] bot_permission_change 处理异常: ${err instanceof Error ? err.message : String(err)}`);
+            });
+        }
+        else if (et === 'GROUP_BOT_RECV_SCOPE_CHANGE') {
+            logger.info(`[group-hub] rawEvent GROUP_BOT_RECV_SCOPE_CHANGE 到达`);
+            void handleGroupBotRecvScopeChangeEvent(rawCtx.data, { config, logger, manager }).catch((err) => {
+                logger.error(`[group-hub] bot_recv_scope_change 处理异常: ${err instanceof Error ? err.message : String(err)}`);
+            });
+        }
+        else if (et === 'GROUP_MSG_REJECT' || et === 'C2C_MSG_REJECT') {
             const scope = et === 'GROUP_MSG_REJECT' ? 'group' : 'c2c';
             logger.info(`[group-hub] rawEvent ${et} 到达`);
             void handleMsgRejectEvent(rawCtx.data, scope, { config, logger, manager }).catch((err) => {
                 logger.error(`[group-hub] ${et} 处理异常: ${err instanceof Error ? err.message : String(err)}`);
             });
-            return;
         }
-        if (et === 'GROUP_MSG_RECEIVE' || et === 'C2C_MSG_RECEIVE') {
+        else if (et === 'GROUP_MSG_RECEIVE' || et === 'C2C_MSG_RECEIVE') {
             const scope = et === 'GROUP_MSG_RECEIVE' ? 'group' : 'c2c';
             logger.info(`[group-hub] rawEvent ${et} 到达`);
             void handleMsgReceiveEvent(rawCtx.data, scope, { config, logger, manager }).catch((err) => {
                 logger.error(`[group-hub] ${et} 处理异常: ${err instanceof Error ? err.message : String(err)}`);
             });
         }
+        // 统一转发给当前实例通过 caps.onGatewayEvent() 订阅的扩展监听（单个扩展异常完全隔离）
+        dispatchGatewayEvent(gwEventScope, et, rawCtx.data, logger);
     });
     // ── QQ 远程审批: ACP 模式接入(专家考古实证, 见 qq-approval.ts 头注) ──
     // ①dispatch: ownership(只处理本 bot 的 agent)+ enableApprovals 闸门;
@@ -1113,6 +1164,23 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                     return false;
                 }
             };
+            const silentTo = async (scope, peerId, text) => {
+                const sc = scope === 'c2c' ? 'c2c' : scope === 'group' ? 'group' : '';
+                const pid = String(peerId ?? '').trim();
+                const body = String(text ?? '').trim();
+                if (!sc || !pid || !body)
+                    return false;
+                try {
+                    const rec = manager.findByPeer(sc, pid);
+                    if (!rec)
+                        return false;
+                    return (await safeAppendUserMessage(rec.agent, body, logger)) === 'ok';
+                }
+                catch (err) {
+                    logger.warn?.(`[im-qqbot] silentTo 失败(已忽略): ${err instanceof Error ? err.message : String(err)}`);
+                    return false;
+                }
+            };
             // ★ 4.2：跑钩子期间可能已经被 dispose（保存设置重建网关）—— 那时钩子会**反向泄漏**
             //   （它刚注册的监听/定时器没人再清理）。所以这里先记下"开始跑"的时刻，跑完复查。
             const disposedAtStart = gatewayDisposed;
@@ -1130,19 +1198,24 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                 // 与 bot 实例同一份凭证/白名单：钩子不必再让用户手填一份
                 appId: config.appId,
                 appSecret: config.appSecret,
-                settingsNs: config.settingsNs, // ★ 兔子 Outside-diff：钩子也要知道自己在哪个实例，否则群守则串到 im-qqbot
+                settingsNs: myNs, // ★ 与 gwEventScope / 注册表同口径（保证默认实例也有明确 ns，不串台）
                 owners: config.groupAdmin?.owners?.map(String) ?? [],
                 wakeTo,
+                silentTo,
                 ownerToken: hookOwner,
             });
             if (r.total > 0) {
                 logger.info(`[im-qqbot] 启动钩子: ${r.total} 个（成功 ${r.ok} / 失败 ${r.failed} / 超时 ${r.timedOut}）`);
             }
-            // ★ 4.2：跑的过程中被拆了 → 立刻补一次清理（只清**自己这一代**，不误杀新网关）
+            // ★ 4.2：跑的过程中被拆了 → 立刻补一次清理（只清**自己这一代**，不误杀新网关；两处独立 try 互不阻断）
             if (gatewayDisposed && !disposedAtStart) {
                 try {
                     await hooks.disposeStartupHooks(logger, dataRootOf(config), hookOwner);
                     logger.info('[im-qqbot] 启动钩子跑完时网关已拆 → 已补清理（本代）');
+                }
+                catch { /* 清理失败只告警 */ }
+                try {
+                    clearGatewayEventListeners(gwEventScope, hookOwner);
                 }
                 catch { /* 清理失败只告警 */ }
             }
@@ -1586,6 +1659,10 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             catch (err) {
                 logger.warn?.(`[ext-hook] 清理启动钩子异常(已忽略): ${err instanceof Error ? err.message : String(err)}`);
             }
+            try {
+                clearGatewayEventListeners(gwEventScope, hookOwner);
+            }
+            catch { /* 忽略 */ }
             // ── 入站中间件扩展（ext-inbound，第五套扩展；2026-10-12）──────────────────────
             //    与启动钩子同一时机：卸载 / 宿主退出 / 保存连接设置后重建网关时，
             //    调各扩展可选导出的 dispose()，并把热重载入口摘掉（否则它会指向已经死掉的实例）。

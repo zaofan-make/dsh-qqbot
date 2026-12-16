@@ -448,8 +448,11 @@ class OutboundRouter {
   /**
    * 计算当前会话同一 msg_id 的被动回复上限：
    * - 私聊（c2c）：4 条（官方上限）
-   * - 群聊：默认 5 条；仅当该群在显式配置的 highPassiveQuotaGroups（或 '*'）中时放宽至 48 条
-   *   （官方 50 条资格取决于「机器人开发者是否为该群群主/管理员」，不能用机器人自身的 bot_state.member_role 代替）。
+   * - 群聊：
+   *   1) 显式配置 highPassiveQuotaGroups（含 '*'）命中 → 48 条（官方 50 条）；
+   *   2) 未显式配置但配置了主人白名单首位 owners[0] 时，异步探测其在该群是否为群主/管理员
+   *      （同机器人下群/私聊 openid 相同；命中缓存即放宽至 48 条，收到 GROUP_MEMBER_ROLE_CHANGE 实时失效）；
+   *   3) 其余默认 5 条。
    */
   private maxPassiveFor(record: SessionRecord): number {
     const rt = record.replyTarget;
@@ -459,6 +462,20 @@ class OutboundRouter {
       if (Array.isArray(list) && list.length > 0) {
         if (list.includes('*') || list.includes(rt.targetId)) {
           return ADAPTIVE_MAX_PASSIVE_ADMIN;
+        }
+      }
+      let owner0 = '';
+      try {
+        owner0 = String(this.manager.adminOwners?.()?.[0] ?? '').trim();
+      } catch { /* ignore */ }
+      if (owner0) {
+        const api = this.manager.groupAdmin ?? this.manager.mediaApi;
+        if (api && typeof api.peekDeveloperHighQuota === 'function') {
+          const hit = api.peekDeveloperHighQuota(rt.targetId, owner0);
+          if (hit === true) return ADAPTIVE_MAX_PASSIVE_ADMIN;
+          if (hit === undefined && typeof api.probeDeveloperHighQuota === 'function') {
+            void api.probeDeveloperHighQuota(rt.targetId, owner0).catch(() => undefined);
+          }
         }
       }
     }

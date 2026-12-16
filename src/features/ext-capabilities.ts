@@ -52,6 +52,12 @@ import { SettingsReader } from '../model/settings-reader.js';
 import { nsPathsOf, DEFAULT_NS } from './ns-guard.js';
 import { dshHomePath, resolveProfileName } from '../shared/utils.js';
 import { getSessionPrompt, setSessionPrompt, listSessionPrompts, type SessionPromptEntry } from './session-prompt-store.js';
+import {
+  buildGatewayEventScope,
+  getActiveGatewayOwner,
+  isGatewayOwnerActive,
+  registerGatewayEventListener,
+} from './ext-gateway-events.js';
 
 /** 媒体类型（与 sender.sendMedia 的 kind 对齐） */
 export type ExtMediaKind = 'image' | 'voice' | 'video' | 'file';
@@ -114,6 +120,19 @@ export interface ExtCapsDeps {
    * 与 `appendWake` 同一条路，是**正常回合**（dsh 会先补人设），不是旁路注入。
    */
   wakeTo?: (scope: string, peerId: string, text: string) => Promise<boolean>;
+  /**
+   * ★ **按会话标识静默注入上下文**（不唤醒 LLM、不消耗 token、回合安全）。
+   * 由宿主（bootstrapGateway）注入，内部走 `safeAppendUserMessage(rec.agent, text, logger)`。
+   */
+  silentTo?: (scope: string, peerId: string, text: string) => Promise<boolean>;
+  /**
+   * ★ **订阅 QQ 网关 rawEvent**（如 `GROUP_MEMBER_ROLE_CHANGE` / `'*'`）。
+   * 钩子侧会自动绑定到 `registerDispose`，热重载/卸载不泄漏。
+   */
+  onGatewayEvent?: (
+    types: string | string[],
+    handler: (eventType: string, data: unknown) => unknown | Promise<unknown>,
+  ) => () => void;
   /** 当前会话标识 + 称呼（peer / user 展示用） */
   scope?: string;
   peerId?: string;
@@ -476,6 +495,23 @@ export interface ExtCapabilities {
    */
   wakeTo(scope: string, peerId: string, text: string): Promise<boolean>;
   /**
+   * ★ **向指定 QQ 会话静默注入上下文**（回合安全、不唤醒 LLM、不额外消耗 token）。
+   * @param scope `"group"` 群 / `"c2c"` 私聊
+   * @param peerId 群 openid 或 用户 openid
+   * @param text 要静默写入该会话上下文的文本
+   * @returns 写入/排队成功 = true；目标会话不在或失败 = false（失败留痕到 ext-deliver.log，不抛错）
+   */
+  silentTo(scope: string, peerId: string, text: string): Promise<boolean>;
+  /**
+   * ★ **订阅本实例的 QQ 网关 rawEvent**（如 `GROUP_MEMBER_ROLE_CHANGE`、`GROUP_BOT_PERMISSION_CHANGE` 或 `'*'`）。
+   * 钩子中使用时会自动挂到 `registerDispose`，卸载/重载自动退订。
+   * @returns 幂等退订函数
+   */
+  onGatewayEvent(
+    types: string | string[],
+    handler: (eventType: string, data: unknown) => unknown | Promise<unknown>,
+  ): () => void;
+  /**
    * 把**当前回合**标记为 QQ 回合（2026-11-05 主人定，配合设置项 `webTurnSilent`）。
    *
    * 什么时候需要：你不用 `caps.wakeTo()`、而是**直接调宿主底层 API**注入消息
@@ -584,9 +620,16 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
   const selfNow = (): string => String(deps.selfName ?? 'ext');
   const kind = String(deps.kind ?? 'ext');
   const owners = Array.isArray(deps.owners) ? deps.owners.map(String) : [];
-  const appId = String(deps.appId ?? '');
+  const appId = String(deps.appId ?? '').trim();
   const appSecret = String(deps.appSecret ?? '');
   const actorOpenid = String(deps.actorOpenid ?? '');
+  // 签发本能力包时捕获当前实例网关代次：热重建/卸载后自动撤销旧能力包的延迟 onGatewayEvent / silentTo 权限
+  const issuedGwScope = buildGatewayEventScope({
+    settingsNs: deps.settingsNs ?? (deps.config as { settingsNs?: unknown } | undefined)?.settingsNs,
+    appId,
+    dataRoot: deps.dataRoot,
+  });
+  const issuedGatewayOwner = getActiveGatewayOwner(issuedGwScope);
   /**
    * 主人判定：**优先采用调用方按「当前发言人」算好的结果**（2026-12-06 CodeRabbit Major）。
    *
@@ -1259,6 +1302,168 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
         if (!m) return false;
         return (await m.injectToPeer(sc as never, pid, t, 'user')) === true;
       } catch (err) { warn('wakeTo(registry)', err); return false; }
+    },
+    silentTo: async (scope: string, peerId: string, text: string): Promise<boolean> => {
+      let t = '';
+      let sc: 'group' | 'c2c' | '' = '';
+      let pid = '';
+      try {
+        t = String(text ?? '').trim();
+        sc = scope === 'group' || scope === 'c2c' ? scope : '';
+        pid = String(peerId ?? '').trim();
+      } catch (err) {
+        warn('silentTo(args)', err);
+        noteDeliver('silentTo', false, err);
+        return false;
+      }
+      if (!t || !sc || !pid) {
+        let scopeDesc = '';
+        try { scopeDesc = String(scope ?? ''); } catch { scopeDesc = '(不可序列化)'; }
+        noteDeliver('silentTo', false, new Error(`参数非法 scope=${scopeDesc} peerId=${pid || '(空)'}`));
+        return false;
+      }
+      // ① 宿主显式注入的优先（天然绑定当前实例 manager，绝不跨实例串台）
+      const fn = deps.silentTo;
+      if (typeof fn === 'function') {
+        try {
+          const ok = (await fn(sc, pid, t)) === true;
+          if (!ok) noteDeliver('silentTo', false, new Error(`目标会话不存在或静默注入未成功 (${sc}:${pid})`));
+          return ok;
+        } catch (err) {
+          warn('silentTo(deps)', err);
+          noteDeliver('silentTo', false, err);
+          return false;
+        }
+      }
+      // ② 兜底：经 session-registry 反查已活跃的会话记录，走 safeAppendUserMessage（回合安全、不唤醒）
+      //    多实例隔离（§26.3/§26.4）：指定了 explicitNs 时严格只匹配该 settingsNs（不跨 ns 按 appId 借用其它实例）；
+      //    无 explicitNs 时按 appId 匹配；仅剩 dataRoot 且命中多个实例时 fail-closed。
+      //    跨代防护：签发本能力包的网关代次若已卸载/热重建，拒绝向后继实例写入。
+      if (issuedGatewayOwner !== undefined && !isGatewayOwnerActive(issuedGwScope, issuedGatewayOwner)) {
+        noteDeliver('silentTo', false, new Error('签发本能力包的网关代次已卸载，拒绝跨代静默写入'));
+        return false;
+      }
+      try {
+        // 先完成动态导入再查会话记录：确保「查到会话 → 调用 safeAppendUserMessage」之间零 await，防止 /new 换代误写旧会话
+        const [reg, hub] = await Promise.all([
+          import('./session-registry.js'),
+          import('./group-hub.js'),
+        ]);
+        if (issuedGatewayOwner !== undefined && !isGatewayOwnerActive(issuedGwScope, issuedGatewayOwner)) {
+          noteDeliver('silentTo', false, new Error('签发本能力包的网关代次已卸载，拒绝跨代静默写入'));
+          return false;
+        }
+        let rec: { agent?: unknown } | undefined;
+        const explicitNs = String(deps.settingsNs ?? (deps.config as { settingsNs?: unknown } | undefined)?.settingsNs ?? '').trim();
+        const rawRoot = String(deps.dataRoot ?? '').trim();
+        const wantRoot = rawRoot
+          ? (process.platform === 'win32'
+            ? rawRoot.replace(/[\\/]+/g, '/').replace(/\/+$/, '').toLowerCase()
+            : rawRoot.replace(/\/+$/, ''))
+          : '';
+        const hasIdentity = Boolean(explicitNs || appId || wantRoot);
+        if (hasIdentity) {
+          if (explicitNs && typeof reg.findRecordByPeerWeb === 'function') {
+            rec = reg.findRecordByPeerWeb(explicitNs, sc as never, pid);
+          }
+          if (!rec) {
+            const allMgrs = typeof reg.managersOf === 'function' ? reg.managersOf() : [];
+            let ownMgr: (typeof allMgrs)[number] | undefined;
+            if (explicitNs) {
+              ownMgr = allMgrs.find((m) => String((m as unknown as { settingsNs?: string }).settingsNs ?? '') === explicitNs);
+            } else if (appId) {
+              ownMgr = allMgrs.find((m) => String((m as unknown as { config?: { appId?: string } }).config?.appId ?? '') === appId);
+            } else if (wantRoot) {
+              const byRoot = allMgrs.filter((m) => {
+                const mAny = m as unknown as { dataRoot?: string };
+                if (!mAny.dataRoot) return false;
+                const mr = String(mAny.dataRoot).trim();
+                const normMr = process.platform === 'win32'
+                  ? mr.replace(/[\\/]+/g, '/').replace(/\/+$/, '').toLowerCase()
+                  : mr.replace(/\/+$/, '');
+                return normMr === wantRoot;
+              });
+              if (byRoot.length === 1) ownMgr = byRoot[0];
+            }
+            rec = ownMgr?.findByPeer(sc as never, pid);
+          }
+        } else {
+          rec = reg.findManagerByPeer(sc as never, pid)?.findByPeer(sc as never, pid);
+        }
+        if (!rec?.agent) {
+          noteDeliver('silentTo', false, new Error(`未找到活跃会话 (${sc}:${pid})`));
+          return false;
+        }
+        const res = await hub.safeAppendUserMessage(rec.agent as never, t, logger ?? { info() {}, warn() {}, error() {}, debug() {} });
+        const ok = res === 'ok';
+        if (!ok) noteDeliver('silentTo', false, new Error(`safeAppendUserMessage=${res} (${sc}:${pid})`));
+        return ok;
+      } catch (err) {
+        warn('silentTo(registry)', err);
+        noteDeliver('silentTo', false, err);
+        return false;
+      }
+    },
+    onGatewayEvent: (
+      types: string | string[],
+      handler: (eventType: string, data: unknown) => unknown | Promise<unknown>,
+    ): (() => void) => {
+      if (typeof handler !== 'function') {
+        noteDeliver('onGatewayEvent', false, new Error('handler 必须是函数'));
+        return () => { /* noop */ };
+      }
+      const list = Array.isArray(types) ? types : [types];
+      if (!list.some((x) => typeof x === 'string' && x.trim().length > 0)) {
+        noteDeliver('onGatewayEvent', false, new Error('types 不能为空'));
+        return () => { /* noop */ };
+      }
+      // 两个注册出口共用包装器：回调同步抛错或异步 reject 均写入 ext-deliver.log，同时保留总线异常隔离
+      const wrappedHandler = (eventType: string, data: unknown): unknown => {
+        try {
+          const ret = handler(eventType, data);
+          if (ret && typeof (ret as PromiseLike<unknown>).then === 'function') {
+            return Promise.resolve(ret).catch((err: unknown) => {
+              noteDeliver(`onGatewayEvent:${eventType}`, false, err);
+              throw err;
+            });
+          }
+          return ret;
+        } catch (err) {
+          noteDeliver(`onGatewayEvent:${eventType}`, false, err);
+          throw err;
+        }
+      };
+      if (typeof deps.onGatewayEvent === 'function') {
+        try {
+          return deps.onGatewayEvent(types, wrappedHandler);
+        } catch (err) {
+          warn('onGatewayEvent(deps)', err);
+          noteDeliver('onGatewayEvent', false, err);
+          return () => { /* noop */ };
+        }
+      }
+      if (!issuedGwScope.settingsNs && !issuedGwScope.appId && !issuedGwScope.dataRoot) {
+        noteDeliver('onGatewayEvent', false, new Error('缺少实例标识（settingsNs/appId/dataRoot），无法订阅网关事件'));
+        return () => { /* noop */ };
+      }
+      if (issuedGatewayOwner !== undefined && !isGatewayOwnerActive(issuedGwScope, issuedGatewayOwner)) {
+        noteDeliver('onGatewayEvent', false, new Error('签发本能力包的网关代次已卸载，拒绝延迟订阅'));
+        return () => { /* noop */ };
+      }
+      try {
+        return registerGatewayEventListener(issuedGwScope, types, wrappedHandler, {
+          logger,
+          label: selfNow() || kind || 'ext',
+          ...(issuedGatewayOwner !== undefined ? { ownerToken: issuedGatewayOwner } : {}),
+          onReject: (reason) => {
+            noteDeliver('onGatewayEvent', false, new Error(reason));
+          },
+        });
+      } catch (err) {
+        warn('onGatewayEvent', err);
+        noteDeliver('onGatewayEvent', false, err);
+        return () => { /* noop */ };
+      }
     },
     canAppendSilent: () => canSilentlyAppend(deps.agent?.session),
 

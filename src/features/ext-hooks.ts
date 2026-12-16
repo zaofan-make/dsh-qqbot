@@ -47,6 +47,7 @@ import { pathToFileURL } from 'node:url';
 import type { Logger } from '../types.js';
 import { EXT_HOOKS_SUBDIR } from './extension-store.js';
 import { makeExtCaps } from './ext-capabilities.js';
+import { buildGatewayEventScope, registerGatewayEventListener } from './ext-gateway-events.js';
 import { PLUGIN_VERSION } from '../shared/utils.js';
 
 /** 单钩子默认超时（ms）：超过就只告警放行，绝不拖住插件启动 */
@@ -118,6 +119,8 @@ export interface RunStartupHooksOptions {
    * 由 bootstrapGateway 注入；宿主不接时 caps.wakeTo() 恒返回 false（不抛错）。
    */
   wakeTo?: (scope: string, peerId: string, text: string) => Promise<boolean>;
+  /** ★ 向指定会话静默注入上下文（不唤醒 LLM）：(scope, peerId, text) => Promise<boolean> */
+  silentTo?: (scope: string, peerId: string, text: string) => Promise<boolean>;
 }
 
 /** 传给钩子的 env（写扩展时看到的就是这个） */
@@ -366,6 +369,45 @@ export async function runStartupHooks(opts: RunStartupHooksOptions): Promise<Hoo
 
       // 本钩子的清理收集器：registerDispose(fn) 与导出 dispose() 都进这里
       const registered: Array<() => unknown> = [];
+      const registerDispose = (fn: () => unknown | Promise<unknown>): void => {
+        if (typeof fn !== 'function') return;
+        // ★ 4.2（第三版修正）：**钩子运行期间**本代被卸载 → 立刻执行，别攒着等一个不会来的清理
+        if (isOwnerDisposed(hk(opts.dataRoot), opts.ownerToken)) {
+          void Promise.resolve()
+            .then(() => (fn as () => unknown)())
+            .catch((err) => {
+              logger.warn?.(`[ext-hook] ${f} 卸载后 registerDispose 清理失败(已忽略): ${err instanceof Error ? err.message : String(err)}`);
+            });
+          return;
+        }
+        registered.push(fn as () => unknown);
+      };
+      const gwScope = buildGatewayEventScope({
+        settingsNs: opts.settingsNs,
+        appId: opts.appId,
+        dataRoot,
+      });
+      const onGatewayEvent = (
+        types: string | string[],
+        handler: (eventType: string, data: unknown) => unknown | Promise<unknown>,
+      ): (() => void) => {
+        if (isOwnerDisposed(hk(opts.dataRoot), opts.ownerToken)) {
+          // 抛给外层 makeExtCaps.onGatewayEvent 的 try/catch，统一记录 noteDeliver('onGatewayEvent', false, err) 并返回 noop
+          throw new Error('本代启动钩子已卸载，拒绝注册新的网关事件监听');
+        }
+        let rejectedReason = '';
+        const off = registerGatewayEventListener(gwScope, types, handler, {
+          logger,
+          ownerToken: opts.ownerToken,
+          label: f,
+          onReject: (reason) => { rejectedReason = reason; },
+        });
+        if (rejectedReason) {
+          throw new Error(rejectedReason);
+        }
+        registerDispose(off);
+        return off;
+      };
       const caps = makeExtCaps({
         dataRoot,
         logger,
@@ -375,12 +417,15 @@ export async function runStartupHooks(opts: RunStartupHooksOptions): Promise<Hoo
         // ── 2026-10-13：钩子也要能“自报家门 + 自己开口” ─────────────────
         //   凭证：钩子要发消息/换 token 时不该再让用户手填一份（与 bot 实例同一份）。
         //   owners：钩子判断“这条要不要送给主人”时要看。
-        //   wakeTo：钩子没有“当前消息”，只能显式点名目标会话（见 RunStartupHooksOptions）。
+        //   wakeTo / silentTo：钩子没有“当前消息”，显式点名目标会话唤醒或静默注入。
+        //   onGatewayEvent：订阅本实例的 QQ 网关 rawEvent（已自动绑定 registerDispose）。
         appId: opts.appId,
         appSecret: opts.appSecret,
         settingsNs: opts.settingsNs,
         owners: opts.owners,
         wakeTo: opts.wakeTo,
+        silentTo: opts.silentTo,
+        onGatewayEvent,
       });
       const env: HookEnv = {
         ctx: opts.ctx,
@@ -390,23 +435,7 @@ export async function runStartupHooks(opts: RunStartupHooksOptions): Promise<Hoo
         logger,
         dataRoot,
         config: opts.config,
-        registerDispose: (fn) => {
-          if (typeof fn !== 'function') return;
-          // ★ 4.2（第三版修正）：**钩子运行期间**本代被卸载 → 立刻执行，别攒着等一个不会来的清理
-          if (isOwnerDisposed(hk(opts.dataRoot), opts.ownerToken)) {
-            // ★ 4.2（第四版修正）：**必须用 Promise 链** ——
-            //   原来同步 `try/catch` 只兜得住"同步抛错"，而 `registerDispose(async () => { throw })`
-            //   返回的 Promise 拒绝会被**静默丢弃**（Node 会打 UnhandledPromiseRejection，甚至退出）。
-            //   与下面正常清理路径 `await fn()` 保持同一告警格式。
-            void Promise.resolve()
-              .then(() => (fn as () => unknown)())
-              .catch((err) => {
-                logger.warn?.(`[ext-hook] ${f} 卸载后 registerDispose 清理失败(已忽略): ${err instanceof Error ? err.message : String(err)}`);
-              });
-            return;
-          }
-          registered.push(fn as () => unknown);
-        },
+        registerDispose,
         pluginVersion: PLUGIN_VERSION,
         hookFile: abs,
         caps,

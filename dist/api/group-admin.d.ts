@@ -87,6 +87,11 @@ export interface BotGroupState {
     allow_proactive_msg?: boolean;
     recv_msg_setting?: 'all' | 'only_mention' | 'mention_and_context' | string;
     member_role?: 'member' | 'admin' | 'owner' | string;
+    /** 2026-12-11 官方新增：管理员权限项及群主授权状态 */
+    admin_permissions?: Array<{
+        permission?: string;
+        group_authorized?: boolean;
+    }>;
 }
 export interface GroupAdminOptions {
     appId: string;
@@ -104,6 +109,19 @@ export declare class GroupAdminClient {
     private readonly botStateInflight;
     /** 每个群最新的 bot_state 请求代次，防止较早完成的旧请求覆盖较新 force 刷新结果 */
     private readonly botStateReqGen;
+    /** per-instance 开发者（owner[0]）群高配额探测缓存（成功 10 分钟 / 无权限冷却 30 分钟 / 临时失败 60 秒） */
+    private readonly devQuotaCache;
+    private readonly devQuotaInflight;
+    private readonly devQuotaReqGen;
+    private readonly devQuotaGroupGen;
+    /** 实例内全局单调递增代次序号：即使 Map 裁剪旧条目，新代次也绝不会与在途旧请求发生碰撞复用 */
+    private nextGenSeq;
+    /** 无接口权限（11253/11703）端点级冷却（30 分钟），避免未进白名单的机器人逐群反复试探 */
+    private groupInfoDeniedUntil;
+    private memberInfoDeniedUntil;
+    /** 429 限流端点级短冷却（60 秒），与 11253 权限拒绝严格分开，不把临时限流误判为 30 分钟无权限 */
+    private groupInfoRateLimitedUntil;
+    private memberInfoRateLimitedUntil;
     constructor(opts: GroupAdminOptions);
     private gate;
     private call;
@@ -187,7 +205,7 @@ export declare class GroupAdminClient {
     }): Promise<ApiResult<Record<string, never>>>;
     /** 查询群禁言状态(🟡 群管理员) */
     getMuteState(gid: string): Promise<ApiResult<MuteState>>;
-    /** 获取群基本信息(群名/人数等; 11255=群不存在或已注销, 用于注册表有效性校验与显示群名) */
+    /** 获取群基本信息(群名/人数/群主 openid 等; 2026-12-11 起 30 QPS; 11255=群不存在或已注销) */
     getGroupInfo(gid: string): Promise<ApiResult<{
         group_openid?: string;
         group_name?: string;
@@ -195,6 +213,9 @@ export declare class GroupAdminClient {
         group_class_text?: string;
         group_tags?: string[];
         group_member_num?: number;
+        union_group_openid?: string;
+        owner_openid?: string;
+        owner_union_openid?: string;
     }>>;
     /**
      * 设置群成员禁言(🟡 群管理员; 单次≤20 人; 只能操作普通成员, 不能禁群主/管理员/机器人; 最长 30 天)
@@ -252,6 +273,26 @@ export declare class GroupAdminClient {
     }): Promise<ApiResult<BotGroupState>>;
     /** 同步读取缓存中的群内机器人状态（出站热路径不阻塞）；未命中或负缓存期返回 undefined */
     peekBotState(gid: string): BotGroupState | undefined;
+    /** 收到群状态/角色/权限变更事件时失效该群 bot_state 缓存并推进代次，同时移除在途单飞防止复用到变更前请求 */
+    invalidateBotState(gid: string): void;
+    /** 同步读取缓存中的开发者群高配额资格（出站热路径不阻塞）；未命中或已过期返回 undefined */
+    peekDeveloperHighQuota(gid: string, ownerOpenid: string): boolean | undefined;
+    /**
+     * 探测机器人开发者（白名单第一位 ownerOpenid）在指定群是否为群主/管理员（享受官方 50 条被动配额）：
+     * 1) 优先查 GET /v2/groups/{gid}/info（30 QPS）比对 owner_openid；
+     * 2) 非群主时再查 GET /v2/groups/{gid}/members/{ownerOpenid}（30 QPM）看 member_role；
+     * 均带端点级 11253 冷却（30 分钟）与每群缓存（10 分钟）及单飞防重。
+     */
+    probeDeveloperHighQuota(gid: string, ownerOpenid: string, opts?: {
+        force?: boolean;
+    }): Promise<boolean>;
+    /** 收到 GROUP_MEMBER_ROLE_CHANGE 等事件时失效指定群的开发者高配额探测缓存与在途单飞 */
+    invalidateDeveloperHighQuota(gid: string): void;
+    /**
+     * 兜底防错：当基于 owners[0] 自动放宽至 48 条后，平台实际以被动回复次数超限拒绝该群时，
+     * 立即将该群高配额探测结果降级为 false 并冷却 30 分钟（回落 5 条上限），防止 owners[0] 非开发者导致持续撞限。
+     */
+    markDeveloperHighQuotaRejected(gid: string, ownerOpenid: string): void;
     /**
      * 私聊「对方正在输入…」状态（POST /v2/users/{user_openid}/messages，msg_type=6 + input_notify）。
      * input_second 最长 60s；尽力通知型接口，不走 429/5xx 长时间退避重试。

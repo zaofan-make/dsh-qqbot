@@ -3,7 +3,7 @@ import type { Logger } from '../types.js';
 import type { SessionManager } from '../session/index.js';
 export interface HubNotice {
     /** 事件类型(文案前缀/分类用) */
-    kind: 'join_request' | 'member_add' | 'add_robot' | 'del_robot' | 'member_remove' | 'msg_reject' | 'msg_receive';
+    kind: 'join_request' | 'member_add' | 'add_robot' | 'del_robot' | 'member_remove' | 'msg_reject' | 'msg_receive' | 'member_role_change' | 'bot_permission_change' | 'bot_recv_scope_change';
     /** 群 openid */
     gid: string;
     /** 群内成员/操作者 openid(有则给) */
@@ -96,6 +96,36 @@ export declare function handleMsgReceiveEvent(data: unknown, scope: 'group' | 'c
  * 群主或管理员开启/关闭机器人主动消息开关 → 同步写入 rejectAt / rejectCleared。
  */
 export declare function handleGroupBotProactiveMsgChangeEvent(data: unknown, opts: {
+    config: ImQQBotConfig;
+    logger: Logger;
+    manager: SessionManager;
+}): Promise<boolean>;
+/**
+ * GROUP_MEMBER_ROLE_CHANGE（2026-12-11 官方新增事件，intent 1<<25）：
+ * 群成员（含机器人自身或其他成员）角色变更 →
+ *   1) 立即失效该群 bot_state 与开发者高配额缓存；
+ *   2) 静默注入该群活跃会话上下文（不唤醒 LLM，下次发言即可感知身份变化）；
+ *   3) 同步转发至群管 Hub（若该群本身即 Hub 群则不重复注入）。
+ */
+export declare function handleGroupMemberRoleChangeEvent(data: unknown, opts: {
+    config: ImQQBotConfig;
+    logger: Logger;
+    manager: SessionManager;
+}): Promise<boolean>;
+/**
+ * GROUP_BOT_PERMISSION_CHANGE（2026-12-11 官方新增事件，intent 1<<25）：
+ * 机器人管理员权限项变更 → 失效 bot_state 缓存 + 静默注入本群上下文 + 转发 Hub。
+ */
+export declare function handleGroupBotPermissionChangeEvent(data: unknown, opts: {
+    config: ImQQBotConfig;
+    logger: Logger;
+    manager: SessionManager;
+}): Promise<boolean>;
+/**
+ * GROUP_BOT_RECV_SCOPE_CHANGE（2026-12-11 官方新增事件，intent 1<<25）：
+ * 机器人群内接收消息范围变更 → 失效 bot_state 缓存 + 静默注入本群上下文 + 转发 Hub。
+ */
+export declare function handleGroupBotRecvScopeChangeEvent(data: unknown, opts: {
     config: ImQQBotConfig;
     logger: Logger;
     manager: SessionManager;

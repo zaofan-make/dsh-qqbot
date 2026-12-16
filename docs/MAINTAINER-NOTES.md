@@ -6147,7 +6147,7 @@ getAll(scope) {
   - `blocking`：发 QQ 授权卡（2×2 按钮 + 宿主自带 `intent.display.zh` 中文展示，结算仍回传原英文 `option.label`）+ 同步挂 qqbot Web 浮层，超时显式回 `[intent.reject]` 并发提醒；
   - `auto-session`：仅当 `intent.kind === 'approval'` 且 `record.turnSenderId` 命中允许审批的主人时自动回 `[intent.approve]`（**仅本会话，绝不回 `Always allow`**）；群友触发、后台唤醒或 `plan-review` 一律降级为 `blocking`；
   - `web-only`：直接 `return next()` 交回宿主原生 Web 弹窗。
-- **权限硬约束**：`intent.kind === 'approval'` 绝不用 `resolveCardOwner`，无论群聊还是私聊均严格仅认 `groupAdmin.owners`（未配置或私聊 `user_openid` 不在白名单内一律 fail-closed 交回 `next()` 给 Web 端，绝不把任意私聊用户加入审批白名单；群与私聊 openid 命名空间不同，需分别 `/bot-me` 加入白名单）；禁止把自由文本结算为 `custom`（防误判 `denied`）。
+- **权限硬约束**：`intent.kind === 'approval'` 绝不用 `resolveCardOwner`，无论群聊还是私聊均严格仅认 `groupAdmin.owners`（未配置或私聊 `user_openid` 不在白名单内一律 fail-closed 交回 `next()` 给 Web 端，绝不把任意私聊用户加入审批白名单；注：经实测同机器人 AppID 下同一用户的群与私聊 openid 相同，跨机器人 AppID 仍相互隔离，切号或新增机器人需用 `/bot-me` 分别登记）；禁止把自由文本结算为 `custom`（防误判 `denied`）。
 - **按钮上限升级**：按官方 API v2 5 行 × 5 列 = 25 按钮上限，普通题 ≤4/5 项保持竖排，超出自动切多列网格（有抢答行时最多 4×5=20 项，无抢答 5×5=25 项）。
 
 ---
@@ -6176,3 +6176,19 @@ getAll(scope) {
 ### 48.3 社区衍生项目 Bug 排查与吸收
 - **Unicode BiDi / 零宽字符清洗**（参考 `Bemly/dsh-plug` AFL-3.0 定位，净室重写）：`src/shared/mention-clean.ts` 新增 `cleanInboundText()`，剥离 `[\u00ad\u061c\u200b\u200c\u200e\u200f\u202a-\u202e\u2060\u2066-\u206f\ufeff]`（保留 `\u200d` ZWJ 以兼容复合 Emoji），覆盖入站正文、昵称、群名片、台账、斜杠命令识别以及 `isNamesakeOfOwner` 主人重名比较边界。
 - **`wuwo1979/dsh-qqbot-muu`（MIT）历史注入隔离**：核实本仓 `src/gateway/middleware-setup.ts` 已将 `historyRecorder` 排在 `ext-inbound` 之前，无需重复改动。
+
+---
+
+## §49 PR #150 —— 2026-12-11 群身份/权限事件 + `owners[0]` 自动探测高配额 + 扩展网关事件与静默注入能力（2026-12-16）
+
+- **2026-12-11 群状态与权限事件闭环**（`src/features/group-hub.ts` + `src/gateway/bootstrap.ts`）：
+  - 接入 `GROUP_MEMBER_ROLE_CHANGE`（群成员/机器人角色变更）、`GROUP_BOT_PERMISSION_CHANGE`（机器人管理员权限变更）、`GROUP_BOT_RECV_SCOPE_CHANGE`（机器人收消息范围变更），均属 `1<<25` 基础订阅；
+  - 收到事件后立即失效 `manager.groupAdmin` 与 `manager.mediaApi` 两端该群的 `botState` 与开发者高配额探测缓存；
+  - 通过 `safeAppendUserMessage()` 向该群活跃会话上下文**静默注入**一条可读提示（如 `【群成员身份变更】XXX 由 普通成员 变为 管理员（操作者: YYY）`，附管理员权限快照），不唤醒 LLM、不额外消耗 token；同时转发群管 Hub（若本群即 Hub 群则不重复注入）。
+- **`owners[0]` 自动探测 50→48 条高被动配额**（`src/api/group-admin.ts` + `src/transport/outbound.ts`）：
+  - 基于同机器人下同一用户的群 openid 与私聊 openid 相同的实测事实，`maxPassiveFor` 在显式配置 `highPassiveQuotaGroups` 未命中时，默认把 `groupAdmin.owners[0]` 当作开发者后台异步探测：先查 `GET /v2/groups/{gid}/info`（30 QPS）比对 `owner_openid`，再视权限试探 `GET /v2/groups/{gid}/members/{owner0}` 判 `owner`/`admin`；
+  - **兜底防错**：若因 `owners[0]` 非开放平台开发者导致第 6 条被动回复撞平台超限被拒（`40034005`/`304023`/`304103` 等），`bootstrap.ts` 在去掉 `msgId` 主动重试保消息不丢的同时，立即调用 `markDeveloperHighQuotaRejected()` 将该群回落 5 条上限并冷却 30 分钟；
+  - 具备端点级 `11253`/`11703` 30 分钟冷却（成功回包自动复位冷却）、每群 10 分钟确凿缓存 / 60 秒临时失败缓存（仅确认群主或 `/members` 成功才标 `definitive`）、单飞防重、`devQuotaReqGen` + `devQuotaGroupGen` 防止旧响应覆写；收到 `GROUP_MEMBER_ROLE_CHANGE` 时同步清缓存与在途单飞表。
+- **扩展契约两大能力补齐**（`src/features/ext-gateway-events.ts` + `src/features/ext-capabilities.ts` + `src/features/ext-hooks.ts` + `src/gateway/bootstrap.ts`）：
+  - `caps.onGatewayEvent(types, handler)`：允许扩展按事件名/数组/`'*'` 订阅本实例的 QQ 网关 `rawEvent`（遵循 §26.3 多实例铁律，以 **`settingsNs`** 为主键隔离——即使同 profile 多台机器人共享默认 `dataRoot` 也不串台；通过 `setActiveGatewayOwner` 使非 hook 订阅也能随网关代次统一回收，并设单桶 128 条上限；回调异常写入 `noteDeliver` 并完全隔离）；
+  - `caps.silentTo(scope, peerId, text)`：向指定活跃 QQ 会话静默注入上下文（优先走宿主绑定的实例 manager，兜底查 `session-registry` 指定 `explicitNs` 时严格只匹配该命名空间不跨 ns 借用 `appId`，对同 `dataRoot` 多实例 fail-closed；参数异常与失败路径均记 `noteDeliver('silentTo', false, err)`）。
