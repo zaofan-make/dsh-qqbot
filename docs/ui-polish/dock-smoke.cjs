@@ -392,6 +392,13 @@ async function run() {
     assert.equal(panel.querySelector('#dk-bc-text'), draftElBefore, 'broadcast progress sync preserves #dk-bc-text DOM node');
     assert.equal(draftElBefore.value, '正在输入的第二批草稿', 'broadcast progress sync preserves typed draft text');
     assert.ok(panel.querySelector('#dk-bc-tasks').textContent.includes('已完成'), 'broadcast task list updated in place');
+    // 局部同步后，任务区内的 [data-bcrecall1] 撤回按钮仍可触发 POST group/broadcast/recall
+    const recallBtn = panel.querySelector('#dk-bc-tasks [data-bcrecall1]');
+    assert.ok(recallBtn, 'recall button rendered inside #dk-bc-tasks after in-place sync');
+    net.reset();
+    recallBtn.click();
+    await flushMicrotasks(8);
+    assert.ok((net.dump()['api/qqbot-settings/group/broadcast/recall'] || 0) >= 1, 'delegated [data-bcrecall1] works after syncBroadcastTasksDom');
     stB.bcDraft = null; stB.bcTasks = [];
   }
 
@@ -511,9 +518,12 @@ async function run() {
     };
     dock.loadJoins(true);
     await flushMicrotasks(8);
-    assert.ok(stBiz.joinsErrObj && stBiz.joinsErrObj.err === 'server', 'HTTP 200 ok:false sets joinsErrObj');
+    assert.ok(stBiz.joinsErrObj && stBiz.joinsErrObj.err === 'server' && stBiz.joinsErrObj.biz === true, 'HTTP 200 ok:false sets biz server joinsErrObj');
     if (mode === 'v2') {
-      assert.ok(panel.querySelector('#dk-join-list .qqs-state[data-kind="server"]'), 'v2 HTTP 200 ok:false renders server stateBox');
+      const boxBiz = panel.querySelector('#dk-join-list .qqs-state[data-kind="server"]');
+      assert.ok(boxBiz, 'v2 HTTP 200 ok:false renders server stateBox');
+      assert.ok(!boxBiz.textContent.includes('（200）'), 'biz error title does not show misleading (200)');
+      assert.ok(boxBiz.textContent.includes('qq api denied'), 'biz error shows server message');
     }
     fetchOverride = null;
 

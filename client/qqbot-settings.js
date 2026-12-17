@@ -4361,7 +4361,7 @@ function ensureV2Css() {
         var M = {
           network: ['📡', '连不上本机服务', '检查 DSH 是否还在运行'],
           auth: ['🔒', '登录状态已失效', '刷新页面后重试'],
-          server: ['⚠️', '服务出错了' + (o.status ? '（' + o.status + '）' : ''), '可以复制详情反馈给作者'],
+          server: ['⚠️', o.biz ? '请求未成功' : ('服务出错了' + (o.status ? '（' + o.status + '）' : '')), o.biz && o.sub ? o.sub : '可以复制详情反馈给作者'],
           noTarget: ['🎯', '还没选聊天对象', '在上方下拉框里选一个群或私聊'],
         }
         if (!QQS_V2) {
@@ -4386,6 +4386,19 @@ function ensureV2Css() {
           + (m[2] ? '<div class="qqs-state-s">' + esc(m[2]) + '</div>' : '')
           + (acts ? '<div class="qqs-state-act">' + acts + '</div>' : '')
           + '</div>'
+      }
+      function bizErrObj(d, fallbackMsg, path) {
+        var msg = (d && (d.error || (d.err && d.err.human) || d.msg)) || fallbackMsg || '查询失败'
+        return { ok: false, err: 'server', status: 0, biz: true, data: d, message: msg, url: 'api/qqbot-settings/' + path }
+      }
+      function errStateBox(errObj, path, v1Text) {
+        return stateBox(errObj.err, {
+          status: errObj.status,
+          biz: !!errObj.biz,
+          sub: errObj.biz ? errObj.message : '',
+          detail: errDetailOf(errObj, path),
+          v1Text: v1Text,
+        })
       }
       function errDetailOf(r, path) {
         if (!r) return path || ''
@@ -5593,7 +5606,7 @@ function ensureV2Css() {
         apiR('group/accounts', q, force ? { ttl: 0 } : undefined).then(function (r) {
           if (reqSeq !== _groupsReqSeq || (state.ns || '') !== reqNs) return
           if (!r.ok || !r.data || r.data.ok === false) {
-            state.groupsErrObj = !r.ok ? r : { ok: false, err: 'server', status: r.status || 200, data: r.data, message: (r.data && (r.data.error || r.data.msg)) || '查询群列表失败', url: 'api/qqbot-settings/group/accounts' }
+            state.groupsErrObj = !r.ok ? r : bizErrObj(r.data, '查询群列表失败', 'group/accounts')
             state.groups = []
             paintBody()
             return
@@ -5630,7 +5643,7 @@ function ensureV2Css() {
           if (reqSeq !== _c2csReqSeq || (state.ns || '') !== reqNs) return
           var r0 = resList[0], r1 = resList[1]
           if (!r0.ok || !r0.data || r0.data.ok === false) {
-            state.c2csErrObj = !r0.ok ? r0 : { ok: false, err: 'server', status: r0.status || 200, data: r0.data, message: (r0.data && (r0.data.error || r0.data.msg)) || '查询私聊台账失败', url: 'api/qqbot-settings/known-chats' }
+            state.c2csErrObj = !r0.ok ? r0 : bizErrObj(r0.data, '查询私聊台账失败', 'known-chats')
           } else {
             state.c2csErrObj = null
           }
@@ -5717,7 +5730,7 @@ function ensureV2Css() {
             ? state.c2csErrObj
             : (state.rosterScope === 'group' ? state.groupsErrObj : (state.groupsErrObj || state.c2csErrObj))
           if (rErr) {
-            box.innerHTML = stateBox(rErr.err, { status: rErr.status, detail: errDetailOf(rErr, 'group/accounts'), v1Text: '加载群组台账失败' })
+            box.innerHTML = errStateBox(rErr, 'group/accounts', '加载群组台账失败')
             return
           }
           var isEmptyAll = (state.rosterScope === 'all' && !String(state.rosterQ || '').trim())
@@ -6109,8 +6122,6 @@ function ensureV2Css() {
         var box = panel.querySelector('#dk-bc-tasks')
         if (!box) return false
         box.innerHTML = broadcastTasksHtml()
-        var refreshB = box.querySelector('#dk-bc-refresh')
-        if (refreshB) refreshB.onclick = function () { loadBroadcastTasks(true) }
         return true
       }
       function loadBroadcastTasks(advance, silent, targetNs) {
@@ -6126,6 +6137,7 @@ function ensureV2Css() {
           var tasks = (d && d.ok && Array.isArray(d.tasks)) ? d.tasks : null
           if (tasks && (state.ns || '') === reqNs) {
             state.bcTasks = tasks
+            state.bcTasksNs = reqNs
             // 纯 DOM 局部刷新任务列表，不整块 paintBody()，避免把台账/广播页正在输入的 #dk-bc-text 草稿和焦点冲掉
             if (silent !== true && open && (state.tab === 'broadcast' || state.tab === 'roster')) {
               if (!syncBroadcastTasksDom() && !state.bcDraft) paintBody()
@@ -6134,14 +6146,18 @@ function ensureV2Css() {
           return tasks
         }).catch(function () { return null }).then(function (tasks) { bcTaskLoading = false; return tasks })
       }
-      // 广播子页: 有活跃任务时自动推进(按发起账号绑定 ns，不串推其他账号；关 dock 后若仍有活跃任务仍继续推进；全部结束后自动摘除)
+      // 广播子页: 有活跃任务时自动推进(按发起账号绑定 ns 与快照归属，不串推其他账号；关 dock 后若仍有活跃任务仍继续推进；全部结束后自动摘除)
       function startBroadcastAdvance() {
         var advNs = state.ns || ''
         var tid = 'dock:broadcast:' + (advNs || 'default')
         if (qqsTicker.has(tid)) return
-        var lastTasks = Array.isArray(state.bcTasks) ? state.bcTasks.slice() : []
+        // 只消费属于本账号的 bcTasks 快照，防止切号后把旧账号 A 的活跃任务误当成 B 的活跃任务
+        var ownTasks = (state.bcTasksNs == null || state.bcTasksNs === '' || state.bcTasksNs === advNs) && Array.isArray(state.bcTasks)
+          ? state.bcTasks.slice() : []
+        if (!ownTasks.some(function (t) { return t.state === 'queued' || t.state === 'sending' })) return
+        var lastTasks = ownTasks
         qqsTicker.add(tid, 3000, function () {
-          var tasks = ((state.ns || '') === advNs && Array.isArray(state.bcTasks)) ? state.bcTasks : lastTasks
+          var tasks = ((state.ns || '') === advNs && state.bcTasksNs === advNs && Array.isArray(state.bcTasks)) ? state.bcTasks : lastTasks
           var active = tasks.some(function (t) { return t.state === 'queued' || t.state === 'sending' })
           if (!active) { qqsTicker.remove(tid); return Promise.resolve() }
           var needSync = open && (state.ns || '') === advNs && (state.tab === 'broadcast' || state.tab === 'roster')
@@ -6191,16 +6207,17 @@ function ensureV2Css() {
             })
           }).catch(function () { bcHint('❌ 创建异常') })
         }
-        var refreshB = panel.querySelector('#dk-bc-refresh')
-        if (refreshB) refreshB.onclick = function () { loadBroadcastTasks(true) }
         var tlist = panel.querySelector('#dk-bc-tasks')
         if (tlist) tlist.onclick = function (e) {
           var b = e.target
-          var cn = b.getAttribute && b.getAttribute('data-bccancel')
+          if (b && b.closest && b.closest('#dk-bc-refresh')) { loadBroadcastTasks(true); return }
+          var cnEl = b && b.closest ? b.closest('[data-bccancel]') : null
+          var cn = cnEl ? cnEl.getAttribute('data-bccancel') : (b && b.getAttribute && b.getAttribute('data-bccancel'))
           if (cn) { apiPost('group/broadcast/cancel', { ns: state.ns || undefined, task_id: cn }).then(function () { loadBroadcastTasks(true) }); return }
           // 逐目标撤回(2026-09-12 重做): 任务卡片里每个"已发出"的目标自带「↩ 撤回」按钮, 点一下直接撤 ——
           // 不再弹 window.prompt 让主人手填 peerId 后 6 位(旧交互隐蔽又别扭, 主人根本没找到过)。
-          var r1 = b.getAttribute && b.getAttribute('data-bcrecall1')
+          var r1El = b && b.closest ? b.closest('[data-bcrecall1]') : null
+          var r1 = r1El ? r1El.getAttribute('data-bcrecall1') : (b && b.getAttribute && b.getAttribute('data-bcrecall1'))
           if (r1) {
             var parts = String(r1).split('|')
             var t1 = (state.bcTasks || []).find(function (x) { return x.task_id === parts[0] })
@@ -6407,7 +6424,7 @@ function ensureV2Css() {
           if (reqSeq !== _joinsReqSeq || (state.ns || '') !== reqNs || (state.gid || '') !== reqGid) return
           var d = r.data
           if (!r.ok || !d || d.ok === false) {
-            state.joinsErrObj = !r.ok ? r : { ok: false, err: 'server', status: r.status || 200, data: d, message: (d && (d.error || (d.err && d.err.human) || d.msg)) || '查询入群申请失败', url: 'api/qqbot-settings/group/join_requests' }
+            state.joinsErrObj = !r.ok ? r : bizErrObj(d, '查询入群申请失败', 'group/join_requests')
             state.joins = []
             paintBody()
             return
@@ -6438,7 +6455,7 @@ function ensureV2Css() {
           if (reqSeq !== _mutesReqSeq || (state.ns || '') !== reqNs || (state.gid || '') !== reqGid) return
           var d = r.data
           if (!r.ok || !d || d.ok === false) {
-            state.mutesErrObj = !r.ok ? r : { ok: false, err: 'server', status: r.status || 200, data: d, message: (d && (d.error || (d.err && d.err.human) || d.msg)) || '查询禁言状态失败', url: 'api/qqbot-settings/group/mute_state' }
+            state.mutesErrObj = !r.ok ? r : bizErrObj(d, '查询禁言状态失败', 'group/mute_state')
             state.mutes = []
             paintBody()
             return
@@ -6452,7 +6469,7 @@ function ensureV2Css() {
           if (reqSeq !== _mutesReqSeq || (state.ns || '') !== reqNs || (state.gid || '') !== reqGid) return
           var d = r.data
           if (!r.ok || !d || d.ok === false) {
-            state.membersErrObj = !r.ok ? r : { ok: false, err: 'server', status: r.status || 200, data: d, message: (d && (d.error || (d.err && d.err.human) || d.msg)) || '查询成员列表失败', url: 'api/qqbot-settings/group/members_local' }
+            state.membersErrObj = !r.ok ? r : bizErrObj(d, '查询成员列表失败', 'group/members_local')
             state.members = []
             state.membersLoading = false
             paintBody()
@@ -6492,9 +6509,11 @@ function ensureV2Css() {
       function clearQunState() {
         try { qqsTicker.remove('dock:qun-poll') } catch (err) { /* ignore */ }
         _qunPollNs = ''
+        _qunMemReqSeq += 1
         state.qunLogged = null; state.qunUin = ''; state.qunGroups = []
         state.qunGc = ''; state.qunMembers = []; state.qunCount = 0
         state.qunQr = false; state.qunQrNs = ''; state.qunMsg = ''; state.qunBusy = false
+        state.qunLoading = false; state.qunMembersErrObj = null
       }
       function paintHead() {
         if (!panel || !open) return
@@ -6551,6 +6570,7 @@ function ensureV2Css() {
           apiClearCache()
           _mutesReqSeq += 1
           state.membersLoading = false
+          state.bcTasks = null; state.bcTasksNs = e.target.value || ''; state.bcDraft = null
           state.ns = e.target.value; state.gid = ''; state.sendTo = ''; state.sendName = ''; state.wantPeer = null; state.msg = ''
           // ★ 2026-12-14 复审修（兔子 Major #1）：切账号必须清掉**命中归属**和 sp 状态 ——
           //   否则拿 B 的 appId 拼 A 的 peerId，保存会写进 B 的文件。
@@ -7517,7 +7537,7 @@ function ensureV2Css() {
         if (!box) return
         if (state.members === null) { box.innerHTML = stateBox('loading', { v1Text: '加载中…' }); return }
         if (state.membersErrObj) {
-          box.innerHTML = stateBox(state.membersErrObj.err, { status: state.membersErrObj.status, detail: errDetailOf(state.membersErrObj, 'group/members_local'), v1Text: '加载成员列表失败' })
+          box.innerHTML = errStateBox(state.membersErrObj, 'group/members_local', '加载成员列表失败')
           return
         }
         if (state.members.length === 0) {
@@ -7618,7 +7638,7 @@ function ensureV2Css() {
         var ms = state.qunMembers || []
         if (state.qunLoading) { box.innerHTML = stateBox('loading', { v1Text: '加载中…' }); return }
         if (state.qunMembersErrObj) {
-          box.innerHTML = stateBox(state.qunMembersErrObj.err, { status: state.qunMembersErrObj.status, detail: errDetailOf(state.qunMembersErrObj, 'qun/members'), v1Text: state.qunMsg || '加载失败' })
+          box.innerHTML = errStateBox(state.qunMembersErrObj, 'qun/members', state.qunMsg || '加载失败')
           return
         }
         if (!ms.length) {
@@ -7781,7 +7801,7 @@ function ensureV2Css() {
           state.qunLoading = false
           var d = r.data
           if (!r.ok || !d || d.ok === false) {
-            state.qunMembersErrObj = !r.ok ? r : { ok: false, err: 'server', status: r.status || 200, data: d, message: (d && (d.error || d.msg)) || '加载失败', url: 'api/qqbot-settings/qun/members' }
+            state.qunMembersErrObj = !r.ok ? r : bizErrObj(d, '加载失败', 'qun/members')
             state.qunMembers = []
             state.qunMsg = !r.ok
               ? (r.err === 'network' ? '网络错误' : r.err === 'auth' ? '登录状态已失效' : ('加载失败（HTTP ' + r.status + '）'))
@@ -9457,7 +9477,7 @@ function ensureV2Css() {
         if (!state.gid) { box.innerHTML = stateBox('noTarget', { v1Text: '请先选择目标群' }); return }
         if (state.joins === null) { box.innerHTML = stateBox('loading', { v1Text: '加载中…' }); return }
         if (state.joinsErrObj) {
-          box.innerHTML = stateBox(state.joinsErrObj.err, { status: state.joinsErrObj.status, detail: errDetailOf(state.joinsErrObj, 'group/join_requests'), v1Text: '加载入群申请失败' })
+          box.innerHTML = errStateBox(state.joinsErrObj, 'group/join_requests', '加载入群申请失败')
           return
         }
         if (state.joins.length === 0) {
@@ -9487,7 +9507,7 @@ function ensureV2Css() {
         if (!state.gid) { box.innerHTML = stateBox('noTarget', { v1Text: '请先选择目标群' }); return }
         if (state.members === null) { box.innerHTML = stateBox('loading', { v1Text: '加载中…' }); return }
         if (state.membersErrObj) {
-          box.innerHTML = stateBox(state.membersErrObj.err, { status: state.membersErrObj.status, detail: errDetailOf(state.membersErrObj, 'group/members_local'), v1Text: '加载成员列表失败' })
+          box.innerHTML = errStateBox(state.membersErrObj, 'group/members_local', '加载成员列表失败')
           return
         }
         if (state.members.length === 0) {
@@ -9516,7 +9536,7 @@ function ensureV2Css() {
         if (!state.gid) { box.innerHTML = stateBox('noTarget', { v1Text: '请先选择目标群' }); return }
         if (state.mutes === null) { box.innerHTML = stateBox('loading', { v1Text: '加载中…' }); return }
         if (state.mutesErrObj) {
-          box.innerHTML = stateBox(state.mutesErrObj.err, { status: state.mutesErrObj.status, detail: errDetailOf(state.mutesErrObj, 'group/mute_state'), v1Text: '加载禁言列表失败' })
+          box.innerHTML = errStateBox(state.mutesErrObj, 'group/mute_state', '加载禁言列表失败')
           return
         }
         if (state.mutes.length === 0) {
@@ -9597,11 +9617,12 @@ function ensureV2Css() {
           state.ns = list[0].ns || ''
         }
         if (prevNs && prevNs !== (state.ns || '')) {
-          // 重查切到其他账号时同步清理旧账号的缓存、群管理扫码轮询和成员加载锁，避免旧注册占位
+          // 重查切到其他账号时同步清理旧账号的缓存、群管理扫码轮询、广播快照和成员加载锁，避免旧状态串到新账号
           apiClearCache()
           clearQunState()
           _mutesReqSeq += 1
           state.membersLoading = false
+          state.bcTasks = null; state.bcTasksNs = state.ns || ''; state.bcDraft = null
         }
         refreshAll(); paintHead(); paintDetect()
         // ★ 复审 C（补完）：ns 到这里才确定下来。首次 loadVisibility() 是在挂载时发的，
