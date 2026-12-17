@@ -1923,9 +1923,25 @@ export class SessionManager {
         }
         return lease.gen;
     }
-    /** 查询该会话是否仍处于有效的 5 分钟面板工具租约内（过期自动清理并返回 false） */
+    /** 查询该会话是否仍处于有效的 5 分钟面板工具租约内（过期自动清理并返回 false；用于拒绝新工具调用） */
     hasPanelToolForPeer(scope, peerId) {
         return this.getPanelToolLeaseGen(scope, peerId) > 0;
+    }
+    /** 查询该会话是否仍持有未过期或在途（inFlight > 0）的面板租约（供插话隔离与权限校验共用，跨到期点不提前解除隔离） */
+    hasActiveOrInFlightPanelLease(scope, peerId) {
+        const sc = scope === 'c2c' ? 'c2c' : 'group';
+        const pid = String(peerId ?? '').trim();
+        if (!pid)
+            return false;
+        const pk = `${sc}:${pid}`;
+        const lease = this.panelToolLeases.get(pk);
+        if (!lease)
+            return false;
+        if (lease.expiresAt <= Date.now() && lease.inFlight <= 0) {
+            this.panelToolLeases.delete(pk);
+            return false;
+        }
+        return true;
     }
     /** 进入一次 `qq_panel_manage` 调用：校验未过期后返回其租约代次并递增在途计数 */
     enterPanelToolCall(scope, peerId) {
@@ -1990,34 +2006,24 @@ export class SessionManager {
     }
     /**
      * 实时校验当前回合是否有权执行 `qq_panel_manage` 的远端读写操作（fail-closed）：
-     *  0. 首先校验 5 分钟滑动租约仍在有效期内（或在途代次有效）；
+     *  0. 首先校验 5 分钟滑动租约仍在有效期内或在途（`hasActiveOrInFlightPanelLease`）；
      *  1. 若绑定了 `boundSessionId`，必须与当前活跃会话 `rec.sessionId` 一致（防止被替换的旧档重新领取后借新会话授权）；
-     *  2. 当前活跃回合携带面板回合授权标记 `record.panelTurnAuthorized === true` 或 `turnSenderId ∈ owners` → 放行；
-     *  3. 其余（空 actor、定时任务、后台唤醒、普通群成员、白名单已移除、回合已结束）→ 一律拒绝。
+     *  2. 仅认回合启动时绑定的 `record.panelTurnAuthorized === true`（彻底杜绝普通群友回合中途被混合批次插话升级为面板特权回合）；
+     *  3. 其余（空 actor、定时任务、后台唤醒、普通群成员、回合已结束）→ 一律拒绝。
      */
     isPanelManageAuthorized(scope, peerId, boundSessionId) {
         const sc = scope === 'c2c' ? 'c2c' : 'group';
         const pid = String(peerId ?? '').trim();
         if (!pid)
             return false;
-        const lease = this.panelToolLeases.get(`${sc}:${pid}`);
-        if (!lease || (lease.expiresAt <= Date.now() && lease.inFlight <= 0)) {
-            if (lease && lease.inFlight <= 0)
-                this.panelToolLeases.delete(`${sc}:${pid}`);
+        if (!this.hasActiveOrInFlightPanelLease(sc, pid))
             return false;
-        }
         const rec = this.findByPeer(sc, pid);
         if (!rec)
             return false;
         if (boundSessionId && rec.sessionId && String(rec.sessionId) !== boundSessionId)
             return false;
-        if (rec.panelTurnAuthorized === true)
-            return true;
-        const owners = Array.isArray(this.config.groupAdmin?.owners)
-            ? this.config.groupAdmin.owners.map((x) => String(x ?? '').trim()).filter(Boolean)
-            : [];
-        const actor = String(rec.turnSenderId ?? '').trim();
-        return !!actor && owners.includes(actor);
+        return rec.panelTurnAuthorized === true;
     }
     /** 按会话启用一次 `qq_panel_manage` 工具并开启新一轮 5 分钟滑动租约（仅当会话已在内存并挂载成功时返回 true；否则登记待建会话时挂载并返回 false） */
     enablePanelToolForPeer(scope, peerId, ttlMs = SessionManager.PANEL_TOOL_IDLE_TTL_MS) {

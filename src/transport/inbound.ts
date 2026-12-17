@@ -553,6 +553,20 @@ export async function handleInbound(
 
   if (!agentBody) return;
 
+  // 检查本次 assembleAgentBody 实际汇入的群历史是否包含非主人正文（供面板特权回合的 inject 隔离使用）
+  const ownersWhitelist = Array.isArray(config.groupAdmin?.owners)
+    ? config.groupAdmin!.owners!.map((x) => String(x ?? '').trim()).filter(Boolean)
+    : [];
+  const historyHasNonOwner = scope === 'group' && Array.isArray(mwState.history) && mwState.history
+    .filter((h) => !h.messageId || h.messageId !== msg.messageId)
+    .some((h) => {
+      const sid = String(h?.senderId ?? '').trim();
+      return !sid || !ownersWhitelist.includes(sid);
+    });
+  const hasPanelLeaseLive = (): boolean =>
+    typeof (manager as { hasActiveOrInFlightPanelLease?: (sc: 'group' | 'c2c', p: string) => boolean }).hasActiveOrInFlightPanelLease === 'function'
+    && (manager as { hasActiveOrInFlightPanelLease: (sc: 'group' | 'c2c', p: string) => boolean }).hasActiveOrInFlightPanelLease(scope, peerId);
+
   // 条件注入规则(配置化): 消息含图/链接/自定义条件时追加 [系统提示]。
   // 含内置读图兜底(未配置 hasImage 规则时自动生效, 行为与旧写死版一致)。
   // ⚠️ 本地手改功能（曾被重编译冲掉），改完务必保持 src 与部署 dist 同步。
@@ -1316,10 +1330,11 @@ export async function handleInbound(
     //   理由：followup 进 next-turn 队列，而宿主 `claim()` 对 next-turn **每次只取 1 条**
     //   （next-step 才是全取）⇒ 同回合堆多条会被静默挤掉。inject 走的正是 next-step。
     //   语义对齐本仓库既有正确写法：src/features/qq-user-questions.ts 的「忙 → inject」那一档。
-    // 隔离护栏：正在运行面板特权回合（含 5 分钟租约期内主人回合）时，普通群友消息不走 inject（落入下方 followup 排队至下一回合）
-    const inPanelPrivNothink = record.panelTurnAuthorized === true
-      || (isCurrentTurnOwnerOrPanel(record) && typeof (manager as { hasPanelToolForPeer?: (sc: 'group' | 'c2c', p: string) => boolean }).hasPanelToolForPeer === 'function' && (manager as { hasPanelToolForPeer: (sc: 'group' | 'c2c', p: string) => boolean }).hasPanelToolForPeer(scope, peerId));
-    const skipNonOwnerInjectNothink = record.turnDispatched === true && inPanelPrivNothink && !panelAuth && !segOwnerOpenid;
+    // 隔离护栏：正在运行面板特权回合（含在途租约 inFlight > 0）时，只要本次注入内容（当前发言或汇入的群历史）含非主人正文，
+    // 跳过 inject 落入下方 followup 排到下一普通回合，纯主人消息（且历史无成员正文）仍可正常插话。
+    const inPanelPrivNothink = record.panelTurnAuthorized === true && hasPanelLeaseLive();
+    const injectHasNonOwnerNothink = !segOwnerOpenid || historyHasNonOwner;
+    const skipNonOwnerInjectNothink = record.turnDispatched === true && inPanelPrivNothink && !panelAuth && injectHasNonOwnerNothink;
     if (wasTurnActiveNothink && !skipNonOwnerInjectNothink && typeof record.agent.inject === 'function') {
       if (panelAuth) {
         setInboundResult(false, isCurrentTurnOwnerOrPanel(record) ? 'busy' : 'busy-non-owner');
@@ -1349,7 +1364,7 @@ export async function handleInbound(
   }
   // 紧贴 followup 同步绑定身份并置 turnDispatched（中间零 await）：
   //   · 仅真人消息才绑定发起人；scheduled/synthetic 后台伪入站一律清 undefined（fail-closed）；
-  //   · 若宿主当前已有回合在跑（hostBusy），面板配置任务拒绝排入下一回合队列（避免授权与消息错回合）。
+  //   · 面板授权严格在回合启动瞬间决定（中途 interject/inject 永不改写 panelTurnAuthorized）。
   const hostBusyNothink = record.turnDispatched === true;
   if (hostBusyNothink && panelAuth) {
     setInboundResult(false, isCurrentTurnOwnerOrPanel(record) ? 'busy' : 'busy-non-owner');
@@ -1357,7 +1372,8 @@ export async function handleInbound(
   }
   if (!hostBusyNothink) {
     record.turnSenderId = isHumanInbound ? String(msg.senderId ?? '') : undefined;
-    record.panelTurnAuthorized = panelAuth || segmentHasRecentOwner(segNothink);
+    const startByOwnerNothink = isHumanInbound && ownersWhitelist.includes(String(msg.senderId ?? '').trim());
+    record.panelTurnAuthorized = panelAuth || (hasPanelLeaseLive() && (startByOwnerNothink || segmentHasRecentOwner(segNothink)));
   }
   record.agent.followup(message);
   markTurnDispatched(record, Date.now(), { refresh: !hostBusyNothink });
@@ -1415,10 +1431,11 @@ export async function handleInbound(
   //   ⚠️ 判断要用「聚合之后」的实时状态，不能只看进来时存的 wasTurnActive ——
   //      buildAggregateBlocks 是 await，期间完全可能收到 turn/end 把 record.turnActive 置回 false；
   //      若那时仍走 inject，消息会躺在 next-step 里等下一次外部唤醒（等于漏回）。
-  // 隔离护栏：正在运行面板特权回合（含 5 分钟租约期内主人回合）时，普通群友消息不走 inject（落入下方 followup 排队至下一回合）
-  const inPanelPrivMain = record.panelTurnAuthorized === true
-    || (isCurrentTurnOwnerOrPanel(record) && typeof (manager as { hasPanelToolForPeer?: (sc: 'group' | 'c2c', p: string) => boolean }).hasPanelToolForPeer === 'function' && (manager as { hasPanelToolForPeer: (sc: 'group' | 'c2c', p: string) => boolean }).hasPanelToolForPeer(scope, peerId));
-  const skipNonOwnerInject = record.turnDispatched === true && inPanelPrivMain && !panelAuth && !segOwnerOpenid;
+  // 隔离护栏：正在运行面板特权回合（含在途租约 inFlight > 0）时，只要本次注入内容（当前发言或汇入的群历史）含非主人正文，
+  // 跳过 inject 落入下方 followup 排到下一普通回合，纯主人消息（且历史无成员正文）仍可正常插话。
+  const inPanelPrivMain = record.panelTurnAuthorized === true && hasPanelLeaseLive();
+  const injectHasNonOwner = !segOwnerOpenid || historyHasNonOwner;
+  const skipNonOwnerInject = record.turnDispatched === true && inPanelPrivMain && !panelAuth && injectHasNonOwner;
   if (wasTurnActive && record.turnActive === true && !skipNonOwnerInject && typeof record.agent.inject === 'function') {
     if (panelAuth) {
       setInboundResult(false, isCurrentTurnOwnerOrPanel(record) ? 'busy' : 'busy-non-owner');
@@ -1454,7 +1471,7 @@ export async function handleInbound(
   }
   // ★ 2026-12-06（CodeRabbit 第九/十轮 Major）：紧贴 followup 同步绑定身份并置 `turnDispatched=true`（中间零 await）：
   //   · 若宿主此刻确实空闲（`turnDispatched !== true`），仅真人消息绑定发起人，scheduled/synthetic 后台任务置 undefined；
-  //   · 若宿主当前已有回合在跑（`turnDispatched === true`），面板配置任务拒绝排入下一回合队列（避免授权与消息跨回合脱节）。
+  //   · 面板授权严格在回合启动瞬间决定（中途 interject/inject 永不改写 panelTurnAuthorized）。
   const hostBusy = record.turnDispatched === true;
   if (hostBusy && panelAuth) {
     setInboundResult(false, isCurrentTurnOwnerOrPanel(record) ? 'busy' : 'busy-non-owner');
@@ -1462,7 +1479,8 @@ export async function handleInbound(
   }
   if (!hostBusy) {
     record.turnSenderId = isHumanInbound ? String(msg.senderId ?? '') : undefined;
-    record.panelTurnAuthorized = panelAuth || segmentHasRecentOwner(segMain);
+    const startByOwner = isHumanInbound && ownersWhitelist.includes(String(msg.senderId ?? '').trim());
+    record.panelTurnAuthorized = panelAuth || (hasPanelLeaseLive() && (startByOwner || segmentHasRecentOwner(segMain)));
   }
   record.agent.followup(message);
   markTurnDispatched(record, Date.now(), { refresh: !hostBusy });

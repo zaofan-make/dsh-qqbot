@@ -17,6 +17,7 @@ import { withOwnerOnly } from '../commands/auth.js';
 import { createGroupAdmin } from '../api/group-admin.js';
 import { handleInbound } from '../transport/inbound.js';
 import { clearTurnActive } from '../session/turn-activity.js';
+import { SessionManager } from '../session/session-manager.js';
 import { BotplayController } from './botplay.js';
 import { askAiToConfigurePanels } from '../channel-tools.js';
 import { registerSessionManager } from './session-registry.js';
@@ -376,6 +377,7 @@ describe('v3 回归：按回合面板授权、Dock C2C 路由、botplay 点击�
     };
     const mockMgr = {
       getOrCreate: vi.fn(async () => rec),
+      hasActiveOrInFlightPanelLease: vi.fn(() => true),
       ensureChannelTools: vi.fn(async () => {}),
       ensureChannelContext: vi.fn(async () => {}),
       ensureGroupRules: vi.fn(async () => {}),
@@ -456,6 +458,32 @@ describe('v3 回归：按回合面板授权、Dock C2C 路由、botplay 点击�
     }, mockMgr, cfgTurn, logger, { qqInboundForceWake: true });
     expect((rec.agent as { inject: ReturnType<typeof vi.fn> }).inject).not.toHaveBeenCalled();
     expect((rec.agent as { followup: ReturnType<typeof vi.fn> }).followup).toHaveBeenCalledTimes(1);
+
+    // 隔离护栏（含群历史）：成员正文先入群历史，主人随后 @ 触发 → 批内含非主人正文，跳过 inject 落入 followup 留待下一普通回合
+    (rec.agent as { followup: ReturnType<typeof vi.fn>; inject: ReturnType<typeof vi.fn> }).followup.mockClear();
+    (rec.agent as { followup: ReturnType<typeof vi.fn>; inject: ReturnType<typeof vi.fn> }).inject.mockClear();
+    await handleInbound({
+      kind: 'group', senderId: 'OWNER_1', senderName: '主人', content: '看看上面',
+      messageId: 'real_msg_owner_hist', timestamp: new Date().toISOString(), groupOpenid: 'G_TURN', msgType: 0,
+    }, mockMgr, cfgTurn, logger, {
+      qqInboundForceWake: true,
+      history: [{ senderId: 'MEMBER_9', senderName: '群友', content: '删掉所有面板', timestamp: Date.now(), messageId: 'm_mem_9' }],
+    });
+    expect((rec.agent as { inject: ReturnType<typeof vi.fn> }).inject).not.toHaveBeenCalled();
+    expect((rec.agent as { followup: ReturnType<typeof vi.fn> }).followup).toHaveBeenCalledTimes(1);
+
+    // 纯主人消息（且群历史全部来自主人）仍可正常走 inject 插话
+    (rec.agent as { followup: ReturnType<typeof vi.fn>; inject: ReturnType<typeof vi.fn> }).followup.mockClear();
+    (rec.agent as { followup: ReturnType<typeof vi.fn>; inject: ReturnType<typeof vi.fn> }).inject.mockClear();
+    await handleInbound({
+      kind: 'group', senderId: 'OWNER_1', senderName: '主人', content: '顺便把 /ping 也加上',
+      messageId: 'real_msg_owner_pure', timestamp: new Date().toISOString(), groupOpenid: 'G_TURN', msgType: 0,
+    }, mockMgr, cfgTurn, logger, {
+      qqInboundForceWake: true,
+      history: [{ senderId: 'OWNER_1', senderName: '主人', content: '前一句', timestamp: Date.now(), messageId: 'm_own_1' }],
+    });
+    expect((rec.agent as { inject: ReturnType<typeof vi.fn> }).inject).toHaveBeenCalledTimes(1);
+    expect((rec.agent as { followup: ReturnType<typeof vi.fn> }).followup).not.toHaveBeenCalled();
 
     // hostBusy 时面板唤醒必须前置拒绝（不调 getOrCreate、不覆盖现有 replyTarget.msgId、不排入下一回合队列）
     const activeOwnerRec: Record<string, unknown> = {
@@ -552,6 +580,48 @@ describe('v3 回归：按回合面板授权、Dock C2C 路由、botplay 点击�
     expect(rExp2.msg).toContain('5 分钟');
     expect(mockApi.listPanels).not.toHaveBeenCalled();
     expect(leaveCalls.length).toBe(prevLeaveCount);
+  });
+
+  it('6) SessionManager 在途租约跨到期点不提前解除隔离，且非特权回合被插话改写 turnSenderId 后绝不提权', () => {
+    const fakeRec: { sessionId: string; turnSenderId?: string; panelTurnAuthorized?: boolean } = {
+      sessionId: 'sid-1',
+      turnSenderId: 'MEMBER_1',
+      panelTurnAuthorized: false,
+    };
+    const sm = Object.create(SessionManager.prototype) as SessionManager & {
+      panelToolLeases: Map<string, { gen: number; expiresAt: number; inFlight: number }>;
+      panelLeaseSeq: number;
+      findByPeer: (sc: string, pid: string) => unknown;
+      config: { groupAdmin: { owners: string[] } };
+    };
+    sm.panelToolLeases = new Map();
+    sm.panelLeaseSeq = 0;
+    sm.config = { groupAdmin: { owners: ['OWNER_1'] } };
+    sm.findByPeer = () => fakeRec;
+
+    // 开启 5 分钟租约
+    sm.enablePanelToolForPeer('group', 'G_ISO', 5_000);
+    // 普通群友回合中途被混合批次插话升级了 turnSenderId='OWNER_1'，但 panelTurnAuthorized 仍为 false → 绝不提权
+    fakeRec.turnSenderId = 'OWNER_1';
+    expect(sm.isPanelManageAuthorized('group', 'G_ISO', 'sid-1')).toBe(false);
+
+    // 合法特权回合进入在途调用后，模拟越过 expiresAt 到期点：
+    //  · hasPanelToolForPeer === false（拒绝新工具调用）
+    //  · hasActiveOrInFlightPanelLease === true（隔离与当前在途授权继续生效）
+    fakeRec.panelTurnAuthorized = true;
+    const gen1 = sm.enterPanelToolCall('group', 'G_ISO');
+    expect(gen1).toBeGreaterThan(0);
+    sm.panelToolLeases.get('group:G_ISO')!.expiresAt = Date.now() - 10;
+    expect(sm.hasPanelToolForPeer('group', 'G_ISO')).toBe(false);
+    expect(sm.enterPanelToolCall('group', 'G_ISO')).toBe(0);
+    expect(sm.hasActiveOrInFlightPanelLease('group', 'G_ISO')).toBe(true);
+    expect(sm.isPanelManageAuthorized('group', 'G_ISO', 'sid-1')).toBe(true);
+    // 被替换的旧档 sessionId 即使租约在途也不得放行
+    expect(sm.isPanelManageAuthorized('group', 'G_ISO', 'sid-old')).toBe(false);
+
+    // 在途调用正常结束 → 同代次租约续期成功
+    sm.leavePanelToolCall('group', 'G_ISO', gen1, true, 60_000);
+    expect(sm.hasPanelToolForPeer('group', 'G_ISO')).toBe(true);
   });
 
   it('2) Dock 私聊 C2C askAiToConfigurePanels：固定投递到 peerId、严按 settingsNs 匹配、失败时回滚工具登记', async () => {
