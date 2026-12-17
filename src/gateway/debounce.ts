@@ -556,21 +556,10 @@ export function debounceLayer(
           //      效果等同排队 —— 这是宿主 inject 的固有语义, 不是 bug。
           //   ⚠️ 插话是"即时补料"不是"派发回复": 不唤醒 ⇒ 不消耗群冷却, 也不在这里走冷却判断。
           if (busySendModeOf(config) === 'interject') {
-            // ★ 面板特权回合隔离：与 isPanelManageAuthorized 完全同源（panelTurnAuthorized === true 且租约有效或在途 inFlight > 0）。
-            //   含任意非主人消息的防抖批次跳过 interject，留在防抖队列等 turn/end 进入下一回合（不吞消息、不混入特权回合）。
-            const ownersForInterject = Array.isArray(config.groupAdmin?.owners)
-              ? config.groupAdmin!.owners!.map((x) => String(x ?? '').trim()).filter(Boolean)
-              : [];
-            const busyScope: 'group' | 'c2c' = fKind === 'group' ? 'group' : 'c2c';
-            const busyHasPanelLease = typeof (manager as { hasActiveOrInFlightPanelLease?: (sc: 'group' | 'c2c', p: string) => boolean }).hasActiveOrInFlightPanelLease === 'function'
-              && (manager as { hasActiveOrInFlightPanelLease: (sc: 'group' | 'c2c', p: string) => boolean }).hasActiveOrInFlightPanelLease(busyScope, recPeer);
-            const busyInPanelTurn = (busyRec as { panelTurnAuthorized?: boolean }).panelTurnAuthorized === true && busyHasPanelLease;
-            const batchHasNonOwner = pre.some((it) => {
-              const sid = String(it?.msg?.senderId ?? '').trim();
-              return !sid || !ownersForInterject.includes(sid);
-            });
+            // ★ 2026-12-18 主人定：主人在场不限制插话 —— 面板租约回合也不再把含群友消息的批次挡在插话之外
+            //   （群友消息不升级回合归属，见下方「仅主人发言才升级 turnSenderId」）。
             const _aggCfg = (config as { imageAggregate?: { enabled?: boolean; max?: number } }).imageAggregate;
-            if (!(busyInPanelTurn && batchHasNonOwner) && interjectBatch(busyRec as InterjectTarget, pre, logger, w.quoteByMsg, (() => { try { return stickerDirOf(config); } catch { return ''; } })(), {
+            if (interjectBatch(busyRec as InterjectTarget, pre, logger, w.quoteByMsg, (() => { try { return stickerDirOf(config); } catch { return ''; } })(), {
               enabled: _aggCfg?.enabled === true,
               max: typeof _aggCfg?.max === 'number' ? _aggCfg.max : 4,
             }, {

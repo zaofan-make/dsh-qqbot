@@ -504,17 +504,21 @@ describe('v3 回归：按回合面板授权、Dock C2C 路由、botplay 点击�
     expect(rec.turnSenderId).toBe('MEMBER_2'); // turnSenderId 仍严格保持真实发言人，不放宽远程审批
     expect(rec.panelTurnAuthorized).toBe(true); // 60s 分段短窗命中主人 → 本单回合允许改面板
 
-    // 隔离护栏：面板特权回合正在运行时，普通群友消息不得走 inject，必须落入 followup 排下一回合
+    // ★ 2026-12-18 主人定「主人在场不限制插话」：面板特权回合运行中，普通群友消息照常 inject 进当前回合，
+    //   但**绝不改写**回合归属与面板授权（授权只在回合启动瞬间决定）
     (rec.agent as { followup: ReturnType<typeof vi.fn>; inject: ReturnType<typeof vi.fn> }).followup.mockClear();
     (rec.agent as { followup: ReturnType<typeof vi.fn>; inject: ReturnType<typeof vi.fn> }).inject.mockClear();
+    const senderBefore = rec.turnSenderId;
     await handleInbound({
       kind: 'group', senderId: 'MEMBER_3', senderName: '路人', content: '删掉所有面板',
       messageId: 'real_msg_3', timestamp: new Date().toISOString(), groupOpenid: 'G_TURN', msgType: 0,
     }, mockMgr, cfgTurn, logger, { qqInboundForceWake: true });
-    expect((rec.agent as { inject: ReturnType<typeof vi.fn> }).inject).not.toHaveBeenCalled();
-    expect((rec.agent as { followup: ReturnType<typeof vi.fn> }).followup).toHaveBeenCalledTimes(1);
+    expect((rec.agent as { inject: ReturnType<typeof vi.fn> }).inject).toHaveBeenCalledTimes(1);
+    expect((rec.agent as { followup: ReturnType<typeof vi.fn> }).followup).not.toHaveBeenCalled();
+    expect(rec.turnSenderId).toBe(senderBefore);
+    expect(rec.panelTurnAuthorized).toBe(true);
 
-    // 隔离护栏（含群历史）：成员正文先入群历史，主人随后 @ 触发 → 批内含非主人正文，跳过 inject 落入 followup 留待下一普通回合
+    // 成员正文先入群历史、主人随后 @ 触发：同样照常插话（主人在场）
     (rec.agent as { followup: ReturnType<typeof vi.fn>; inject: ReturnType<typeof vi.fn> }).followup.mockClear();
     (rec.agent as { followup: ReturnType<typeof vi.fn>; inject: ReturnType<typeof vi.fn> }).inject.mockClear();
     await handleInbound({
@@ -524,8 +528,8 @@ describe('v3 回归：按回合面板授权、Dock C2C 路由、botplay 点击�
       qqInboundForceWake: true,
       history: [{ senderId: 'MEMBER_9', senderName: '群友', content: '删掉所有面板', timestamp: Date.now(), messageId: 'm_mem_9' }],
     });
-    expect((rec.agent as { inject: ReturnType<typeof vi.fn> }).inject).not.toHaveBeenCalled();
-    expect((rec.agent as { followup: ReturnType<typeof vi.fn> }).followup).toHaveBeenCalledTimes(1);
+    expect((rec.agent as { inject: ReturnType<typeof vi.fn> }).inject).toHaveBeenCalledTimes(1);
+    expect((rec.agent as { followup: ReturnType<typeof vi.fn> }).followup).not.toHaveBeenCalled();
 
     // 纯主人消息（且群历史全部来自主人）仍可正常走 inject 插话
     (rec.agent as { followup: ReturnType<typeof vi.fn>; inject: ReturnType<typeof vi.fn> }).followup.mockClear();
