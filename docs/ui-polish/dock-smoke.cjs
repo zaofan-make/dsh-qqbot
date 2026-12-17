@@ -32,38 +32,45 @@ function makeMockResponse(url, opts) {
   if (pathOnly.endsWith('/group/join-summary')) {
     return { ok: true, items: [{ ns: 'im-qqbot-2', pending: 2 }] };
   }
-  if (pathOnly.endsWith('/group/joins')) {
-    return { ok: true, items: [{ id: 'j1', group_openid: 'G1', user_openid: 'U1', nick: 'Alice', time: '2026-12-17T08:00:00Z' }] };
+  if (pathOnly.endsWith('/group/accounts')) {
+    return { ok: true, groups: [{ gid: 'G1', name: '测试群', from: 'ledger', lastAt: Date.now() }] };
+  }
+  if (pathOnly.endsWith('/group/join_requests') || pathOnly.endsWith('/group/joins')) {
+    return { ok: true, list: [{ member_openid: 'U1', username: 'Alice', apply_source: 'apply' }] };
   }
   if (pathOnly.endsWith('/group/target-groups')) {
-    return { ok: true, groups: [{ id: 'G1', name: '测试群', scope: 'group' }], c2cs: [{ id: 'C1', name: '主人私聊', scope: 'c2c' }] };
+    return { ok: true, groups: [{ id: 'tg1', name: '常用群', members: ['group:G1'] }] };
   }
-  if (pathOnly.endsWith('/group/chat')) {
+  if (pathOnly.endsWith('/chat/history') || pathOnly.endsWith('/group/chat')) {
     return {
       ok: true,
       items: [
-        { seq: 1, ts: Date.now() - 2000, dir: 'in', sender: '主人', text: '你好' },
-        { seq: 2, ts: Date.now() - 1000, dir: 'out', sender: '鲸鱼娘', text: '在呢～' },
+        { seq: 1, ts: Date.now() - 2000, role: 'user', sender: '主人', text: '你好' },
+        { seq: 2, ts: Date.now() - 1000, role: 'assistant', sender: '鲸鱼娘', text: '在呢～' },
       ],
-      more: false,
-      oldest: 1,
-      newest: 2,
+      hasMore: false,
     };
   }
-  if (pathOnly.endsWith('/group/mutes') || pathOnly.endsWith('/group/members')) {
-    return { ok: true, items: [{ mid: 'U1', name: '群友A' }] };
+  if (pathOnly.endsWith('/group/mute_state')) {
+    return { ok: true, data: { members: [] } };
+  }
+  if (pathOnly.endsWith('/group/members_local') || pathOnly.endsWith('/group/mutes') || pathOnly.endsWith('/group/members')) {
+    return { ok: true, members: [{ mid: 'U1', name: '群友A' }] };
+  }
+  if (pathOnly.endsWith('/known-chats')) {
+    return { ok: true, chats: [{ scope: 'c2c', id: 'C1', name: '主人私聊', lastSeen: Date.now(), count: 3 }] };
   }
   if (pathOnly.endsWith('/group/broadcast/list')) {
     return { ok: true, tasks: [] };
   }
   if (pathOnly.endsWith('/qun/status')) {
-    return { ok: true, loggedIn: false };
+    return { ok: true, logged: false };
   }
   if (pathOnly.endsWith('/approvals/pending')) {
     return { ok: true, items: [] };
   }
-  if (pathOnly.endsWith('/lookup')) {
-    return { ok: true, hit: { ns: 'im-qqbot-2', scope: 'group', peerId: 'G1', name: '测试群' } };
+  if (pathOnly.endsWith('/session-lookup') || pathOnly.endsWith('/lookup')) {
+    return { ok: true, hits: [{ ns: 'im-qqbot-2', scope: 'group', peerId: 'G1', name: '测试群' }] };
   }
   if (pathOnly.endsWith('/read')) {
     return { ok: true, value: { appId: '1905515836' }, revision: 1 };
@@ -109,7 +116,7 @@ async function run() {
   }
   async function flushMicrotasks(rounds = 8) {
     for (let i = 0; i < rounds; i++) {
-      await new Promise((r) => origSetTimeout(r, 0));
+      await new Promise((r) => setImmediate(r));
     }
   }
   async function advanceFakeTime(ms) {
@@ -282,6 +289,76 @@ async function run() {
   await advanceFakeTime(60_000);
   const openNet = net.dump();
   const openTotal = net.total();
+
+  // 5b. P1-2：请求合并 + 缓存 + POST 失效 + 500/401/network 三类 stateBox 区分
+  if (typeof dock.apiR === 'function') {
+    dock.apiClearCache();
+    net.reset();
+    const [a1, a2] = await Promise.all([dock.apiR('accounts'), dock.apiR('accounts')]);
+    assert.equal(a1.ok, true, 'apiR accounts #1 ok');
+    assert.equal(a2.ok, true, 'apiR accounts #2 ok');
+    const a3 = await dock.apiR('accounts');
+    assert.equal(a3.ok, true, 'apiR accounts cached ok');
+    assert.equal(net.dump()['api/qqbot-settings/accounts'], 1, 'inflight dedup + TTL cache = 1 fetch');
+    await dock.apiPost('accounts', { noop: 1 });
+    await dock.apiR('accounts');
+    assert.equal(net.dump()['api/qqbot-settings/accounts'], 3, 'POST invalidates cache (1 GET + 1 POST + 1 GET)');
+
+    // 500 → chat server error; 401 → join auth error; reject → mute network error
+    const st = dock.state();
+    st.ns = 'im-qqbot-2';
+    st.gid = 'G1';
+    st.sendScope = 'group';
+    fetchOverride = (url) => {
+      const u = String(url || '');
+      if (u.includes('chat/history')) {
+        return Promise.resolve({ ok: false, status: 500, json: () => Promise.resolve({ error: 'boom' }) });
+      }
+      if (u.includes('group/join_requests')) {
+        return Promise.resolve({ ok: false, status: 401, json: () => Promise.resolve({ error: 'unauth' }) });
+      }
+      if (u.includes('group/mute_state')) {
+        return Promise.reject(new Error('offline'));
+      }
+      const data = makeMockResponse(url);
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) });
+    };
+    dock.tab('chat');
+    st.chatItems = []; st.chatBusy = '';
+    dock.loadChat(true);
+    await flushMicrotasks(8);
+    const chatBox = panel.querySelector('#dk-chat-box');
+    if (mode === 'v2') {
+      assert.ok(chatBox && chatBox.querySelector('.qqs-state[data-kind="server"]'), 'v2 chat 500 renders server stateBox');
+      assert.ok(chatBox.querySelector('[data-act="copy-err"]'), 'v2 chat 500 has copy-err button');
+    } else {
+      assert.ok(chatBox && chatBox.querySelector('.dk-empty'), 'v1 chat 500 falls back to .dk-empty');
+    }
+
+    dock.tab('join');
+    dock.loadJoins(true);
+    await flushMicrotasks(8);
+    const joinBox = panel.querySelector('#dk-join-list');
+    if (mode === 'v2') {
+      assert.ok(joinBox && joinBox.querySelector('.qqs-state[data-kind="auth"]'), 'v2 join 401 renders auth stateBox');
+      assert.ok(joinBox.querySelector('[data-act="reload"]'), 'v2 join 401 has reload button');
+    } else {
+      assert.ok(joinBox && joinBox.querySelector('.dk-empty'), 'v1 join 401 falls back to .dk-empty');
+    }
+
+    dock.tab('mute');
+    st.hammerSub = 'mute';
+    dock.loadMutes(true);
+    await flushMicrotasks(8);
+    const muteBox = panel.querySelector('#dk-mute-list');
+    if (mode === 'v2') {
+      assert.ok(muteBox && muteBox.querySelector('.qqs-state[data-kind="network"]'), 'v2 mute reject renders network stateBox');
+      assert.ok(muteBox.querySelector('[data-act="retry"]'), 'v2 mute reject has retry button');
+    } else {
+      assert.ok(muteBox && muteBox.querySelector('.dk-empty'), 'v1 mute reject falls back to .dk-empty');
+    }
+    fetchOverride = null;
+  }
 
   // 6. 校验清理函数无异常 + qqsTicker 中无残留 dock:* 任务
   assert.ok(typeof win.__qqsDockCleanup === 'function', '__qqsDockCleanup exists');

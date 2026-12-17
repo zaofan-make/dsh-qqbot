@@ -118,6 +118,45 @@ window.__ModuleLoader__.load({
         h('div', { style: { fontSize: 34, marginBottom: 8, opacity: .5 } }, props.icon || '🕳'),
         h('div', { style: { fontSize: T.fsSm } }, props.text || '暂无数据'))
     }
+    // ★ P1-2：设置页统一错误/空态/骨架屏组件（与 dock 版 stateBox 共用 .qqs-state / .qqs-skel）
+    function StateBox(props) {
+      var kind = (props && props.kind) || 'empty'
+      var M = {
+        network: ['📡', '连不上本机服务', '检查 DSH 是否还在运行'],
+        auth: ['🔒', '登录状态已失效', '刷新页面后重试'],
+        server: ['⚠️', '服务出错了' + (props && props.status ? '（' + props.status + '）' : ''), '可以复制详情反馈给作者'],
+        noTarget: ['🎯', '还没选聊天对象', '在上方下拉框里选一个群或私聊'],
+      }
+      if (!QQS_V2) {
+        if (kind === 'loading') return h('div', { style: { padding: '24px 0', textAlign: 'center', color: T.text3, fontSize: T.fsSm } }, (props && props.v1Text) || '加载中…')
+        var fb = M[kind] || [(props && props.icon) || '📭', (props && (props.v1Text || props.title)) || '暂无数据', '']
+        return h(Empty, { icon: fb[0], text: fb[1] })
+      }
+      if (kind === 'loading') {
+        return h('div', { className: 'qqs-skel', 'data-kind': 'loading' }, h('i'), h('i'), h('i'))
+      }
+      var m = M[kind] || [(props && props.icon) || '📭', (props && props.title) || '这里还没有内容', (props && props.sub) || '']
+      var acts = []
+      if ((kind === 'network' || kind === 'server') && props && props.onRetry) {
+        acts.push(h(SButton, { key: 'retry', variant: 'primary', size: 'sm', onClick: props.onRetry }, '重试'))
+      }
+      if (kind === 'auth') {
+        acts.push(h(SButton, { key: 'reload', variant: 'primary', size: 'sm', onClick: function () { try { window.location.reload() } catch (e) {} } }, '刷新页面'))
+      }
+      if (kind === 'server' && props && props.detail) {
+        acts.push(h(SButton, { key: 'copy', size: 'sm', onClick: function () {
+          try { if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(String(props.detail)) } catch (e) {}
+        } }, '复制详情'))
+      }
+      if (props && props.action) {
+        acts.push(h(SButton, { key: 'act', variant: 'primary', size: 'sm', onClick: props.action.onClick }, props.action.label))
+      }
+      return h('div', { className: 'qqs-state', 'data-kind': kind },
+        h('div', { className: 'qqs-state-ic' }, m[0]),
+        h('div', { className: 'qqs-state-t' }, m[1]),
+        m[2] ? h('div', { className: 'qqs-state-s' }, m[2]) : null,
+        acts.length ? h('div', { className: 'qqs-state-act' }, acts) : null)
+    }
     // 简易表格: cols=[{key,title,width?,render?}], rows=[]; 空态走 Empty (深色适配)
     function DataTable(props) {
       var cols = props.cols || []
@@ -3603,6 +3642,17 @@ var QQS_V2_CSS = [
   '#qqs-dock-panel .dk-det .dk-det-hit{flex:1 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
   '#qqs-dock-panel .dk-det>span:first-child,#qqs-dock-panel .dk-det .dk-btn{flex:0 0 auto;white-space:nowrap}',
   '}',
+  // ⑨ P1-2：统一错误/空态/骨架屏组件（dock 与设置页共用）
+  '.qqs-state{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;padding:28px 16px;text-align:center}',
+  '.qqs-state-ic{font-size:28px;line-height:1.2}',
+  '.qqs-state-t{font-size:var(--qqs-fs-md,13px);font-weight:700;color:var(--qqs-text)}',
+  '.qqs-state-s{font-size:var(--qqs-fs-sm,12px);color:var(--qqs-text3);max-width:320px;line-height:1.5}',
+  '.qqs-state-act{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:6px}',
+  '.qqs-skel{padding:14px 12px;display:flex;flex-direction:column;gap:10px}',
+  '.qqs-skel i{display:block;height:12px;border-radius:6px;background:linear-gradient(90deg,var(--qqs-card-solid) 25%,var(--qqs-border-light) 50%,var(--qqs-card-solid) 75%);background-size:200% 100%;animation:qqs-shimmer 1.2s ease-in-out infinite}',
+  '.qqs-skel i:nth-child(2){width:82%}.qqs-skel i:nth-child(3){width:64%}',
+  '@keyframes qqs-shimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}',
+  '@media (prefers-reduced-motion:reduce){.qqs-skel i{animation:none!important;background:var(--qqs-card-solid)!important}}',
 ].join('')
 /** v2 样式层：注入一次，并始终保持在 <head> 末尾（每个 ensure*Css 之后都调一次，幂等） */
 function ensureV2Css() {
@@ -3991,6 +4041,40 @@ function ensureV2Css() {
         if (!panel) {
           panel = document.createElement('div')
           panel.id = 'qqs-dock-panel'
+          // ★ P1-2：统一错误状态框动作委托（重试 / 刷新页面 / 复制详情）
+          panel.addEventListener('click', function (e) {
+            var btn = e.target && e.target.closest ? e.target.closest('[data-act]') : null
+            if (!btn) return
+            var act = btn.getAttribute('data-act')
+            if (act === 'reload') {
+              try { window.location.reload() } catch (err) {}
+            } else if (act === 'copy-err') {
+              var det = btn.getAttribute('data-detail') || ''
+              try {
+                if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(det)
+                else {
+                  var ta = document.createElement('textarea'); ta.value = det; document.body.appendChild(ta); ta.select()
+                  try { document.execCommand('copy') } catch (eC) {}
+                  document.body.removeChild(ta)
+                }
+                btn.textContent = '已复制 ✓'
+              } catch (err) {}
+            } else if (act === 'retry') {
+              var tab = state.tab
+              if (tab === 'chat') {
+                apiInvalidate('chat'); state.chatErr = ''; state.chatErrObj = null; state.chatBusy = ''; loadChat(true)
+              } else if (tab === 'join') {
+                apiInvalidate('group'); state.joinsErrObj = null; loadJoins(true)
+              } else if (tab === 'mute') {
+                if (state.hammerSub === 'kick') { apiInvalidate('qun'); state.qunMembersErrObj = null; loadQunMembers(true) }
+                else { apiInvalidate('group'); state.mutesErrObj = null; state.membersErrObj = null; loadMutes(true) }
+              } else if (tab === 'roster' || tab === 'send') {
+                apiInvalidate('group'); apiInvalidate('known-chats'); state.rosterErrObj = null; refreshAll(true)
+              } else {
+                apiClearCache(); paintBody()
+              }
+            }
+          })
           document.body.appendChild(panel)
         }
         open = true
@@ -4050,13 +4134,105 @@ function ensureV2Css() {
       window.addEventListener('resize', onDockResize)
       window.addEventListener('orientationchange', onDockResize)
       function esc(v) { return String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;') }
-      function api(path, q) {
+      // ★ P1-2：请求合并（_inflight）+ 只读 GET 短期缓存（_cache）+ 代际防陈旧回填（_epoch）+ 结构化错误（apiR）
+      var _inflight = new Map(), _cache = new Map(), _lastErr = {}, _epoch = {}
+      var API_TTL = {
+        'accounts': 30e3,
+        'group/accounts': 30e3,
+        'group/target-groups': 30e3,
+        'visibility': 60e3,
+        'qun/members': 15e3,
+        'known-chats': 15e3,
+        'group/members_local': 15e3,
+        'session-lookup': 15e3,
+        // 绝对不能缓存（有副作用或需实时）：
+        //   group/broadcast/list（不带 noadvance=1 会推进群发任务）
+        //   qun/status / qun/poll / group/join-summary / chat/history / group/join_requests / group/mute_state
+      }
+      function apiEpoch(root) { return _epoch[root] || 0 }
+      function apiR(path, q, opt) {
         var url = 'api/qqbot-settings/' + path + (q ? '?' + q : '')
-        return fetch(url).then(function (r) { return r.json().catch(function () { return null }) }).catch(function () { return null })
+        var ttl = opt && opt.ttl != null ? opt.ttl : (API_TTL[path] || 0)
+        if (path === 'group/broadcast/list' && /(^|&)noadvance=1(&|$)/.test(q || '') === false) ttl = 0
+        var hit = _cache.get(url)
+        if (ttl && hit && Date.now() - hit.at < ttl) return Promise.resolve(hit.r)
+        if (_inflight.has(url)) return _inflight.get(url)
+        var root = path.split('/')[0]
+        var myEpoch = apiEpoch(root)
+        var p = fetch(url).then(function (res) {
+          return res.json().catch(function () { return null }).then(function (j) {
+            if (res.ok) return { ok: true, data: j, status: res.status }
+            return { ok: false, err: (res.status === 401 || res.status === 403) ? 'auth' : 'server', status: res.status, data: j, url: url }
+          })
+        }).catch(function (e) { return { ok: false, err: 'network', status: 0, message: e && e.message ? String(e.message) : '', url: url } })
+          .then(function (r) {
+            _inflight.delete(url)
+            if (r.ok && ttl && apiEpoch(root) === myEpoch) _cache.set(url, { at: Date.now(), r: r })
+            if (!r.ok) _lastErr[path] = r; else delete _lastErr[path]
+            return r
+          })
+        _inflight.set(url, p)
+        return p
+      }
+      function api(path, q, opt) {
+        return apiR(path, q, opt).then(function (r) { return r.ok ? r.data : null })
+      }
+      function apiInvalidate(prefix) {
+        var full = 'api/qqbot-settings/' + prefix
+        _cache.forEach(function (_, k) { if (k.indexOf(full) === 0) _cache.delete(k) })
+        _epoch[prefix] = apiEpoch(prefix) + 1
+      }
+      function apiClearCache() {
+        _cache.clear()
+        Object.keys(_epoch).forEach(function (k) { _epoch[k] = (_epoch[k] || 0) + 1 })
       }
       function apiPost(path, body) {
+        var root = path.split('/')[0]
+        apiInvalidate(root)
         return fetch('api/qqbot-settings/' + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}) })
-          .then(function (r) { return r.json().catch(function () { return null }) }).catch(function () { return null })
+          .then(function (r) { return r.json().catch(function () { return null }) })
+          .catch(function () { return null })
+          .then(function (res) {
+            apiInvalidate(root)
+            return res
+          })
+      }
+      // ★ P1-2：dock 统一状态框（v2 用 .qqs-state / .qqs-skel；v1 回退 .dk-empty 原文案）
+      function stateBox(kind, o) {
+        o = o || {}
+        var M = {
+          network: ['📡', '连不上本机服务', '检查 DSH 是否还在运行'],
+          auth: ['🔒', '登录状态已失效', '刷新页面后重试'],
+          server: ['⚠️', '服务出错了' + (o.status ? '（' + o.status + '）' : ''), '可以复制详情反馈给作者'],
+          noTarget: ['🎯', '还没选聊天对象', '在上方下拉框里选一个群或私聊'],
+        }
+        if (!QQS_V2) {
+          var fb = o.v1Text || (kind === 'loading' ? '加载中…' : ((M[kind] && M[kind][1]) || o.title || '暂无内容'))
+          return '<div class="dk-empty">' + esc(fb) + '</div>'
+        }
+        if (kind === 'loading') return '<div class="qqs-skel" data-kind="loading"><i></i><i></i><i></i></div>'
+        var m = M[kind] || [o.icon || '📭', o.title || '这里还没有内容', o.sub || '']
+        var acts = ''
+        if (kind === 'network') acts = '<button class="dk-btn" data-act="retry">重试</button>'
+        else if (kind === 'auth') acts = '<button class="dk-btn" data-act="reload">刷新页面</button>'
+        else if (kind === 'server') {
+          var detail = o.detail || (o.url ? (o.url + ' HTTP ' + (o.status || '')) : ('HTTP ' + (o.status || '')))
+          acts = '<button class="dk-btn" data-act="retry">重试</button>'
+            + '<button class="dk-btn" data-act="copy-err" data-detail="' + esc(detail) + '">复制详情</button>'
+        } else if (o.btn) {
+          acts = o.btn
+        }
+        return '<div class="qqs-state" data-kind="' + esc(kind) + '">'
+          + '<div class="qqs-state-ic">' + m[0] + '</div>'
+          + '<div class="qqs-state-t">' + esc(m[1]) + '</div>'
+          + (m[2] ? '<div class="qqs-state-s">' + esc(m[2]) + '</div>' : '')
+          + (acts ? '<div class="qqs-state-act">' + acts + '</div>' : '')
+          + '</div>'
+      }
+      function errDetailOf(r, path) {
+        if (!r) return path || ''
+        var msg = (r.data && (r.data.error || r.data.msg)) || r.message || ''
+        return (r.url || path || '') + ' status=' + (r.status || 0) + (msg ? ' ' + msg : '')
       }
       // ★ 4.5③：所有 qun/* 请求都带当前实例 ns —— 多账号下不带就会读写到"第一个启用实例"，
       //   踢人踢错号 / 退出登录清错凭据 / 二维码显示成别人家的。
@@ -5239,13 +5415,21 @@ function ensureV2Css() {
           else { var h7 = panel ? panel.querySelector('#dk-out-hint') : null; if (h7) h7.textContent = '保存失败: 无法读取当前设置' }
         }).catch(function () { var h8 = panel ? panel.querySelector('#dk-out-hint') : null; if (h8) h8.textContent = '保存失败: 读取异常' })
       }
-      function refreshAll() {
-        loadGroups(); loadC2cs()
+      function refreshAll(force) {
+        loadGroups(force); loadC2cs(force)
       }
-      function loadGroups() {
+      function loadGroups(force) {
         state.groups = []
+        state.rosterErrObj = null
         var q = state.ns ? 'ns=' + encodeURIComponent(state.ns) : ''
-        api('group/accounts', q).then(function (d) {
+        apiR('group/accounts', q, force ? { ttl: 0 } : undefined).then(function (r) {
+          if (!r.ok) {
+            state.rosterErrObj = r
+            state.groups = []
+            paintBody()
+            return
+          }
+          var d = r.data
           state.groups = (d && Array.isArray(d.groups) ? d.groups : []).map(function (g) { return { gid: g.gid, name: g.name || '', from: g.from || '', lastAt: (g && g.lastAt) || 0 } })
           // 期望目标(wantPeer)命中则选中它, 否则回落第一个
           var wantGid = (state.wantPeer && state.wantPeer.scope === 'group') ? state.wantPeer.peerId : ''
@@ -5256,7 +5440,7 @@ function ensureV2Css() {
           paintBody()
         })
       }
-      function loadC2cs() {
+      function loadC2cs(force) {
         var dd = curDataDir()
         state.c2cs = []
         if (!dd) { paintBody(); return }
@@ -5265,14 +5449,17 @@ function ensureV2Css() {
         //    且 dsh 里一个 QQ 会话只绑定一个对象, 仅群里见过的人没有可私聊会话 → 发不出去)。
         var qNs = state.ns ? ('?ns=' + encodeURIComponent(state.ns)) : ''
         var qDD = dd ? ('?dataDir=' + encodeURIComponent(dd)) : ''
+        var opt = force ? { ttl: 0 } : undefined
         Promise.all([
-          api('known-chats', qDD.replace('?', '')),
-          api('group/members_local', qNs.replace('?', '')),
-        ]).then(function (rs) {
-          var known = ((rs[0] && rs[0].chats) || [])
+          apiR('known-chats', qDD.replace('?', ''), opt),
+          apiR('group/members_local', qNs.replace('?', ''), opt),
+        ]).then(function (resList) {
+          var r0 = resList[0], r1 = resList[1]
+          if (!r0.ok && !state.groups.length) state.rosterErrObj = r0
+          var known = ((r0.ok && r0.data && r0.data.chats) || [])
           // 群成员表仅用于给同 id 的私聊对象补昵称(不同域通常不命中, 无副作用)
           var nameByMid = {}
-          ;((rs[1] && rs[1].members) || []).forEach(function (m) {
+          ;((r1.ok && r1.data && r1.data.members) || []).forEach(function (m) {
             if (m.mid && m.name) {
               var old = nameByMid[m.mid]
               if (!old || m.lastSeen > old.ts) nameByMid[m.mid] = { name: m.name, ts: m.lastSeen || 0 }
@@ -5348,7 +5535,17 @@ function ensureV2Css() {
         var stat = panel.querySelector('#dk-roster-stat')
         if (stat) stat.textContent = '共 ' + rows.length + ' 条 · 已选 ' + rosterSelN()
         if (!rows.length) {
-          box.innerHTML = '<div class="dk-empty">' + ((state.rosterScope === 'all' && !String(state.rosterQ || '').trim()) ? '没有会话记录: 机器人被拉进群/有人私聊过后会自动累积(仅这些对象可被直接投递)。' : '没有匹配项。') + '</div>'
+          if (state.rosterErrObj) {
+            box.innerHTML = stateBox(state.rosterErrObj.err, { status: state.rosterErrObj.status, detail: errDetailOf(state.rosterErrObj, 'group/accounts'), v1Text: '加载群组台账失败' })
+            return
+          }
+          var isEmptyAll = (state.rosterScope === 'all' && !String(state.rosterQ || '').trim())
+          box.innerHTML = stateBox('empty', {
+            icon: isEmptyAll ? '📇' : '🔍',
+            title: isEmptyAll ? '还没有会话记录' : '没有匹配项',
+            sub: isEmptyAll ? '机器人被拉进群或有人私聊过后会自动累积' : '换个关键词或切换筛选范围试试',
+            v1Text: isEmptyAll ? '没有会话记录: 机器人被拉进群/有人私聊过后会自动累积(仅这些对象可被直接投递)。' : '没有匹配项。',
+          })
           return
         }
         var html = ''
@@ -5380,7 +5577,7 @@ function ensureV2Css() {
         var ref = panel.querySelector('#dk-roster-refresh')
         if (ref) ref.onclick = function () {
           var q2 = panel.querySelector('#dk-roster-q'); if (q2) q2.value = ''
-          state.rosterQ = ''; refreshAll(); loadHubState()
+          state.rosterQ = ''; refreshAll(true); loadHubState()
         }
         var allB = panel.querySelector('#dk-roster-all')
         if (allB) allB.onclick = function () {
@@ -5995,11 +6192,18 @@ function ensureV2Css() {
           paintBody()
         })
       }
-      function loadJoins() {
-        state.joins = null; paintBody()
+      function loadJoins(force) {
+        state.joins = null; state.joinsErrObj = null; paintBody()
         if (!state.gid) { state.joins = []; paintBody(); return }
         var q = 'gid=' + encodeURIComponent(state.gid) + (state.ns ? '&ns=' + encodeURIComponent(state.ns) : '')
-        api('group/join_requests', q).then(function (d) {
+        apiR('group/join_requests', q, { ttl: 0 }).then(function (r) {
+          if (!r.ok) {
+            state.joinsErrObj = r
+            state.joins = []
+            paintBody()
+            return
+          }
+          var d = r.data
           state.joins = (d && d.ok && Array.isArray(d.list) ? d.list : []).map(function (j) { return { member_openid: j.member_openid, username: j.username || '(未知昵称)', verify: j.verify_human || (j.verify_info && (j.verify_info.verify_message || j.verify_info.method)) || '', risk: j.risk_tips || '', source: j.apply_source === 'invited' ? '被邀请' : '主动申请' } })
           paintBody()
         })
@@ -6011,19 +6215,34 @@ function ensureV2Css() {
         apiPost('group/approve', { ns: state.ns || undefined, gid: state.gid, member_openid: mid, op: op, reason: reason || '' }).then(function (d) {
           state.busy = ''
           state.msg = (d && (d.msg || (d.err && d.err.human))) || '审批结果未知'
-          refreshBadge(); loadJoins()
+          refreshBadge(); loadJoins(true)
         })
       }
-      function loadMutes() {
-        state.mutes = null; state.members = null; paintBody()
+      function loadMutes(force) {
+        state.mutes = null; state.members = null; state.mutesErrObj = null; state.membersErrObj = null; paintBody()
         if (!state.gid) { state.mutes = []; state.members = []; paintBody(); return }
         var q = 'gid=' + encodeURIComponent(state.gid) + (state.ns ? '&ns=' + encodeURIComponent(state.ns) : '')
-        api('group/mute_state', q).then(function (d) {
+        apiR('group/mute_state', q, { ttl: 0 }).then(function (r) {
+          if (!r.ok) {
+            state.mutesErrObj = r
+            state.mutes = []
+            paintBody()
+            return
+          }
+          var d = r.data
           var ms = (d && d.ok && d.data && Array.isArray(d.data.members) ? d.data.members : [])
           state.mutes = ms.map(function (m) { return { member_openid: m.member_openid, username: m.username || '', expire: m.mute_expire_at || '' } })
           paintBody()
         })
-        api('group/members_local', q).then(function (d) {
+        apiR('group/members_local', q, force ? { ttl: 0 } : undefined).then(function (r) {
+          if (!r.ok) {
+            state.membersErrObj = r
+            state.members = []
+            state.membersLoading = false
+            paintBody()
+            return
+          }
+          var d = r.data
           state.members = (d && d.ok && Array.isArray(d.members) ? d.members : []).map(function (m) { return { mid: m.mid, name: m.name || '' } })
           state.membersLoading = false
           paintBody()
@@ -6074,6 +6293,7 @@ function ensureV2Css() {
         if (fb) fb.onclick = function (e) { e.stopPropagation(); var fs = panel.classList.toggle('dk-full'); fb.textContent = fs ? '🗗' : '⛶'; setTimeout(layoutPanel, 0) }
         h.querySelector('#dk-close').onclick = function () { closePanel(); ball.style.display = 'block' }
         h.querySelector('#dk-ns').onchange = function (e) {
+          apiClearCache()
           state.ns = e.target.value; state.gid = ''; state.sendTo = ''; state.sendName = ''; state.wantPeer = null; state.msg = ''
           // ★ 2026-12-14 复审修（兔子 Major #1）：切账号必须清掉**命中归属**和 sp 状态 ——
           //   否则拿 B 的 appId 拼 A 的 peerId，保存会写进 B 的文件。
@@ -7038,9 +7258,13 @@ function ensureV2Css() {
       function renderApiKickList() {
         var box = panel.querySelector('#dk-apikick-list')
         if (!box) return
-        if (state.members === null) { box.innerHTML = '<div class="dk-empty">加载中…</div>'; return }
+        if (state.members === null) { box.innerHTML = stateBox('loading', { v1Text: '加载中…' }); return }
+        if (state.membersErrObj) {
+          box.innerHTML = stateBox(state.membersErrObj.err, { status: state.membersErrObj.status, detail: errDetailOf(state.membersErrObj, 'group/members_local'), v1Text: '加载成员列表失败' })
+          return
+        }
         if (state.members.length === 0) {
-          box.innerHTML = '<div class="dk-empty">名单是空的 —— 群友发言 / 入群后自动出现（官方成员列表未开放）</div>'
+          box.innerHTML = stateBox('empty', { icon: '👥', title: '名单是空的', sub: '群友发言 / 入群后自动出现（官方成员列表未开放）', v1Text: '名单是空的 —— 群友发言 / 入群后自动出现（官方成员列表未开放）' })
           return
         }
         // 搜索过滤（2026-11-17 主人要求：像「群成员信息」那样能搜）
@@ -7135,8 +7359,15 @@ function ensureV2Css() {
         var box = panel.querySelector('#dk-qun-member-list')
         if (!box) return
         var ms = state.qunMembers || []
-        if (state.qunLoading) { box.innerHTML = '<div class="dk-empty">加载中…</div>'; return }
-        if (!ms.length) { box.innerHTML = '<div class="dk-empty">还没有成员数据 —— 点「🔍 搜索成员」拉取</div>'; return }
+        if (state.qunLoading) { box.innerHTML = stateBox('loading', { v1Text: '加载中…' }); return }
+        if (state.qunMembersErrObj) {
+          box.innerHTML = stateBox(state.qunMembersErrObj.err, { status: state.qunMembersErrObj.status, detail: errDetailOf(state.qunMembersErrObj, 'qun/members'), v1Text: state.qunMsg || '加载失败' })
+          return
+        }
+        if (!ms.length) {
+          box.innerHTML = stateBox('empty', { icon: '🔍', title: '还没有成员数据', sub: '点「🔍 搜索成员」拉取当前群成员', v1Text: '还没有成员数据 —— 点「🔍 搜索成员」拉取' })
+          return
+        }
         box.innerHTML = ms.map(function (m) {
           return '<div style="display:flex;align-items:center;gap:8px;padding:4px 2px;border-bottom:1px solid #f0ebff">'
             + '<span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(m.nick || '(无昵称)') + '</span>'
@@ -7272,14 +7503,23 @@ function ensureV2Css() {
           loadQunMembers()
         }).catch(function (e) { state.qunMsg = '踢人异常: ' + e.message; paintBody() })
       }
-      function loadQunMembers() {
+      function loadQunMembers(force) {
         if (!state.qunGc) { state.qunMsg = '先选一个群'; paintBody(); return }
         state.qunLoading = true
+        state.qunMembersErrObj = null
         paintBody()
         // ⚠️ api(path, q) 的 q 是**字符串 query**，不是对象（传对象会变成 ?[object Object]）
         var qs = 'gc=' + encodeURIComponent(state.qunGc) + '&q=' + encodeURIComponent(state.qunKw || '') + (state.ns ? '&ns=' + encodeURIComponent(state.ns) : '')
-        api('qun/members', qs).then(function (d) {
+        apiR('qun/members', qs, force ? { ttl: 0 } : undefined).then(function (r) {
           state.qunLoading = false
+          if (!r.ok) {
+            state.qunMembersErrObj = r
+            state.qunMembers = []
+            state.qunMsg = r.err === 'network' ? '网络错误' : r.err === 'auth' ? '登录状态已失效' : ('加载失败（HTTP ' + r.status + '）')
+            paintBody()
+            return
+          }
+          var d = r.data
           if (d && d.ok) {
             state.qunMembers = d.members || []
             state.qunCount = d.count || 0
@@ -7708,9 +7948,9 @@ function ensureV2Css() {
         var snd = panel.querySelector('#dk-send')
         if (snd) snd.onclick = sendNow
         var rj = panel.querySelector('#dk-refresh-join')
-        if (rj) rj.onclick = loadJoins
+        if (rj) rj.onclick = function () { loadJoins(true) }
         var rm = panel.querySelector('#dk-refresh-mute')
-        if (rm) rm.onclick = loadMutes
+        if (rm) rm.onclick = function () { loadMutes(true) }
         var crf = panel.querySelector('#dk-chat-refresh')
         if (crf) crf.onclick = function () { state.chatItems = []; state.chatErr = ''; state.chatBusy = ''; loadChat(true) }
         var cbox = panel.querySelector('#dk-chat-box')
@@ -8171,10 +8411,11 @@ function ensureV2Css() {
       // reset=true 拉最新一页(清空重载); reset=false 用 chatOldest 加载更早并保持视口
       function loadChat(reset) {
         if (!state.ns) { renderChatList(); return }
-        if (!chatPeerReady()) { state.chatItems = []; state.chatMore = false; state.chatErr = '先选一个群/私聊目标'; renderChatList(); return }
+        if (!chatPeerReady()) { state.chatItems = []; state.chatMore = false; state.chatErr = '先选一个群/私聊目标'; state.chatErrObj = null; renderChatList(); return }
         if (state.chatBusy) return
         var mode = reset ? 'chat' : 'more'
         state.chatBusy = mode
+        state.chatErrObj = null
         if (reset) { state.chatItems = []; state.chatOldest = 0 }
         var box = document.getElementById('dk-chat-box')
         var keep = 0
@@ -8183,8 +8424,15 @@ function ensureV2Css() {
         var peerId = state.sendScope === 'c2c' ? state.sendTo : state.gid
         var q = 'ns=' + encodeURIComponent(state.ns) + '&scope=' + state.sendScope + '&peerId=' + encodeURIComponent(peerId) + '&limit=50'
         if (mode === 'more' && state.chatOldest > 0) q += '&beforeSeq=' + state.chatOldest
-        api('chat/history', q).then(function (d) {
+        apiR('chat/history', q, { ttl: 0 }).then(function (r) {
           state.chatBusy = ''
+          if (!r.ok) {
+            state.chatErrObj = r
+            state.chatErr = r.err === 'network' ? '网络错误' : r.err === 'auth' ? '登录状态已失效' : ('加载失败（HTTP ' + r.status + '）')
+            renderChatList()
+            return
+          }
+          var d = r.data
           try { state.chatDebug = (d && d.debug) || null } catch (e) { /* ignore */ }
           if (!d || !d.ok) { state.chatErr = (d && (d.error || d.msg)) || '加载失败'; renderChatList(); return }
           var list = (Array.isArray(d.items) ? d.items : []).filter(function (it) {
@@ -8199,6 +8447,7 @@ function ensureV2Css() {
           }
           state.chatMore = d.hasMore === true
           state.chatErr = ''
+          state.chatErrObj = null
           state.chatOldest = state.chatItems.length ? state.chatItems[0].seq : 0
           // 2026-10-01: 记住"已加载到的**最新事件 seq**" —— 滚轮增量刷新(loadChatNewer)的起点。
           //   ⚠️ 不能拿 d.tailSeq(= sess.seq = 下一个可用 seq): 正扫是 afterSeq+1 起, 记大会**漏一条/取不到**。
@@ -8209,6 +8458,7 @@ function ensureV2Css() {
         }).catch(function () {
           state.chatBusy = ''
           state.chatErr = '网络错误'
+          state.chatErrObj = { ok: false, err: 'network', status: 0, url: 'api/qqbot-settings/chat/history' }
           renderChatList()
         })
       }
@@ -8330,8 +8580,17 @@ function ensureV2Css() {
         if (!box) return
         updateChatStatus()
         if (!state.chatItems.length) {
-          var emptyTxt = state.chatErr || (!chatPeerReady() ? '先选一个群/私聊目标' : '还没有聊天记录(该目标暂无活跃会话)')
-          box.innerHTML = '<div class="dk-empty" style="padding:26px 0">' + esc(emptyTxt) + '</div>'
+          if (state.chatBusy) {
+            box.innerHTML = stateBox('loading', { v1Text: '加载中…' })
+          } else if (!chatPeerReady()) {
+            box.innerHTML = stateBox('noTarget', { v1Text: '先选一个群/私聊目标' })
+          } else if (state.chatErrObj) {
+            box.innerHTML = stateBox(state.chatErrObj.err, { status: state.chatErrObj.status, detail: errDetailOf(state.chatErrObj, 'chat/history'), v1Text: state.chatErr })
+          } else if (state.chatErr) {
+            box.innerHTML = stateBox('empty', { icon: '⚠️', title: state.chatErr, v1Text: state.chatErr })
+          } else {
+            box.innerHTML = stateBox('empty', { icon: '💬', title: '还没有聊天记录', sub: '该目标暂无活跃会话，发条消息开始聊天', v1Text: '还没有聊天记录(该目标暂无活跃会话)' })
+          }
           return
         }
         var html = ''
@@ -8830,8 +9089,16 @@ function ensureV2Css() {
         var box = panel.querySelector('#dk-join-list')
         if (!box) return
         var badgeEl = panel.querySelector('.dk-join-badge')
-        if (state.joins === null) { box.innerHTML = '<div class="dk-empty">加载中…</div>'; return }
-        if (state.joins.length === 0) { box.innerHTML = '<div class="dk-empty">当前没有待审批的入群申请 ✓</div>'; return }
+        if (!state.gid) { box.innerHTML = stateBox('noTarget', { v1Text: '请先选择目标群' }); return }
+        if (state.joins === null) { box.innerHTML = stateBox('loading', { v1Text: '加载中…' }); return }
+        if (state.joinsErrObj) {
+          box.innerHTML = stateBox(state.joinsErrObj.err, { status: state.joinsErrObj.status, detail: errDetailOf(state.joinsErrObj, 'group/join_requests'), v1Text: '加载入群申请失败' })
+          return
+        }
+        if (state.joins.length === 0) {
+          box.innerHTML = stateBox('empty', { icon: '✅', title: '当前没有待审批的入群申请', v1Text: '当前没有待审批的入群申请 ✓' })
+          return
+        }
         box.innerHTML = state.joins.map(function (j) {
           var busying = state.busy === 'ap-' + j.member_openid
           return '<div class="dk-item">'
@@ -8852,8 +9119,16 @@ function ensureV2Css() {
       function renderMemberList() {
         var box = panel.querySelector('#dk-member-list')
         if (!box) return
-        if (state.members === null) { box.innerHTML = '<div class="dk-empty">加载中…</div>'; return }
-        if (state.members.length === 0) { box.innerHTML = '<div class="dk-empty">暂无成员记录 —— 群友发言后自动出现(官方成员列表未开放)</div>'; return }
+        if (!state.gid) { box.innerHTML = stateBox('noTarget', { v1Text: '请先选择目标群' }); return }
+        if (state.members === null) { box.innerHTML = stateBox('loading', { v1Text: '加载中…' }); return }
+        if (state.membersErrObj) {
+          box.innerHTML = stateBox(state.membersErrObj.err, { status: state.membersErrObj.status, detail: errDetailOf(state.membersErrObj, 'group/members_local'), v1Text: '加载成员列表失败' })
+          return
+        }
+        if (state.members.length === 0) {
+          box.innerHTML = stateBox('empty', { icon: '👥', title: '暂无成员记录', sub: '群友发言后自动出现（官方成员列表未开放）', v1Text: '暂无成员记录 —— 群友发言后自动出现(官方成员列表未开放)' })
+          return
+        }
         box.innerHTML = state.members.map(function (m) {
           var busying = state.busy === 'm-' + m.mid
           return '<div class="dk-item">'
@@ -8873,8 +9148,16 @@ function ensureV2Css() {
       function renderMuteList() {
         var box = panel.querySelector('#dk-mute-list')
         if (!box) return
-        if (state.mutes === null) { box.innerHTML = '<div class="dk-empty">加载中…</div>'; return }
-        if (state.mutes.length === 0) { box.innerHTML = '<div class="dk-empty">没有正在禁言的成员</div>'; return }
+        if (!state.gid) { box.innerHTML = stateBox('noTarget', { v1Text: '请先选择目标群' }); return }
+        if (state.mutes === null) { box.innerHTML = stateBox('loading', { v1Text: '加载中…' }); return }
+        if (state.mutesErrObj) {
+          box.innerHTML = stateBox(state.mutesErrObj.err, { status: state.mutesErrObj.status, detail: errDetailOf(state.mutesErrObj, 'group/mute_state'), v1Text: '加载禁言列表失败' })
+          return
+        }
+        if (state.mutes.length === 0) {
+          box.innerHTML = stateBox('empty', { icon: '🔇', title: '没有正在禁言的成员', v1Text: '没有正在禁言的成员' })
+          return
+        }
         box.innerHTML = state.mutes.map(function (m) {
           var busying = state.busy === 'm-' + m.member_openid
           return '<div class="dk-item">'
@@ -8968,6 +9251,13 @@ function ensureV2Css() {
             panel: function () { return panel },
             isOpen: function () { return open },
             ticker: qqsTicker,
+            apiR: apiR,
+            apiPost: apiPost,
+            apiInvalidate: apiInvalidate,
+            apiClearCache: apiClearCache,
+            loadChat: loadChat,
+            loadJoins: loadJoins,
+            loadMutes: loadMutes,
           }
           if (typeof window.fetch === 'function' && !window.fetch.__qqsNetWrapped) {
             var _origFetch = window.fetch
