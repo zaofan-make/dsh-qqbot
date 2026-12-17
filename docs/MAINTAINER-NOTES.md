@@ -6252,7 +6252,7 @@ getAll(scope) {
     - `session/event` 签名是 `(session, event)`，会话 id 在 **`session.header.id`**（旧实现按单对象读，turn/end 从不命中 ⇒ 标记永久残留）。
     - 标记改为 `Map<sid, { at, turn }>`；撤销路径：turn/end（双保险）、QQ 空闲派发、`injectToPeer` / 出站 appendWake / 违规重试、pre-step 发现新回合无新界面直发、`TURN_STALE_MS` 惰性过期、`disposeAll`；另加**身份同源不变量**：内存有记录时 `turnSenderId` 必须仍是主人（或哨兵），任何后台路径复位归属即自动失效。
     - pre-step 只要本批有**未加过标记**的新 user-rpc 就授予（重放的旧消息不算）。**主人定：主人在场不限制插话** —— 同批混有群友消息、WebUI 插进群友正在跑的回合、群友插话进 Web 直发回合，都不额外拦截（群友插话不改回合归属，故不影响身份同源）。
-    - **同时撤销 §52 的面板租约插话隔离**（`debounce.ts` 的 `busyInPanelTurn && batchHasNonOwner`、`inbound.ts` 的 `skipNonOwnerInject*` / `historyHasNonOwner`）：面板特权回合里群友插话照常 inject。面板授权仍只在**回合启动瞬间**由发起人决定，群友插话不改 `turnSenderId` / `panelTurnAuthorized`，因此「群友先开回合、中途混入主人消息提权」的老漏洞（§52）仍是封死的；放开的只是「主人回合里群友能插话」。
+    - **同时撤销 §52 的面板租约插话隔离**（`debounce.ts` 的 `busyInPanelTurn && batchHasNonOwner`、`inbound.ts` 的 `skipNonOwnerInject*` / `historyHasNonOwner`）：面板特权回合里群友插话照常 inject。面板授权仍只在**回合启动瞬间**由发起人决定，群友插话不改 `turnSenderId` / `panelTurnAuthorized`，因此「群友先开回合、中途混入主人消息提权」的老漏洞（§52）仍是封死的；放开的只是「主人回合里群友能插话」。**口径：主人在场、AI 有判断力，理不理群友的话由他们决定，插件不替他们过滤；后续审查不要再把这类插话当越权报。**
 - **兼容新机器人 `GET /v2/menu` 返回合法空 JSON `{}`**（`src/api/group-admin.ts` + `settings-host.js`）：
   - **根因**：QQ 服务端（Go `omitempty`）对从未配过私聊底部菜单的机器人返回合法空 JSON `{}`。但此前 `GroupAdminClient` 遇到非 JSON/空正文也静默转成 `{ ok: true, data: {} }`，迫使 `settings-host.js` 把 `{}` 当成坏响应锁死新建与保存。
   - **修法**：`GroupAdminClient` 仅对**成功响应**（`res.ok`）的非 JSON / 原始值 JSON 返回 `INVALID_JSON`、`GET` 空正文返回 `EMPTY_BODY`；非 2xx 正文不可解析时沿用 `{}` 落到按状态码处理（401 作废 token 重试、保留真实状态码）；成功的顶层数组按 `{ data: [...] }` 承接。`settings-host.js` 只把合法 `{}` 或带合法 `menu`/`version` 的快照归一化，数组形态、非数字 version、无 menu/version 的未知对象一律锁定保存防覆盖。
