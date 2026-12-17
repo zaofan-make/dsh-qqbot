@@ -264,33 +264,39 @@ export function modelCommand({ manager, config }: CommandDeps): SlashCommand {
         const nsCmd = String((config as { settingsNs?: string }).settingsNs ?? '').trim() || 'im-qqbot';
         const resolvedProvider = hit.provider || provider;
         const pickInfo = { provider: resolvedProvider, model: hit.id, name: hit.name || hit.id };
+        // 只把 resolveCommandTarget 单独包在 try/catch 里；pickSessionSwitch / pickEffort 内部已尝试切换时抛出的
+        // 业务错误绝不能吞成"拿不到 target"，否则会重复调用 setModelOverride 2~3 次。
+        const safeResolveTarget = () => {
+          try {
+            const { target } = resolveCommandTarget(cmdCtx as never);
+            return target && target.targetId ? target : undefined;
+          } catch {
+            return undefined;
+          }
+        };
         if (explicitEffort) {
           const trySendSwitchCard = async (): Promise<string> => {
-            try {
-              const { target } = resolveCommandTarget(cmdCtx as never);
-              if (target && target.targetId) {
-                return await pickSessionSwitch(nsCmd, target, scope as 'group' | 'c2c', peerId, {
-                  ...pickInfo,
-                  effort: explicitEffort,
-                  requestedEffort: explicitEffort,
-                });
-              }
-            } catch { /* 拿不到 target 时由调用方回落直切 */ }
-            return '';
+            const target = safeResolveTarget();
+            if (!target) return '';
+            return await pickSessionSwitch(nsCmd, target, scope as 'group' | 'c2c', peerId, {
+              ...pickInfo,
+              effort: explicitEffort,
+              requestedEffort: explicitEffort,
+            });
           };
-          // 触发换会话分支时，先弹「是否换会话」选择卡片（用户可选新开子会话 / 全新空会话 / 原地切换 / 取消）
-          if (manager.willSwitchModelChangeSession?.(scope, peerId, { provider: resolvedProvider, model: hit.id }).willChange) {
-            const swMsg = await trySendSwitchCard();
-            if (swMsg) return swMsg;
-          }
           try {
+            // 触发换会话分支时，先弹「是否换会话」选择卡片（用户可选新开子会话 / 全新空会话 / 原地切换 / 取消）
+            if (manager.willSwitchModelChangeSession?.(scope, peerId, { provider: resolvedProvider, model: hit.id }).willChange) {
+              const swMsg = await trySendSwitchCard();
+              if (swMsg) return swMsg;
+            }
             let applied = await manager.setModelOverride(
               scope,
               peerId,
               { provider: resolvedProvider, model: hit.id, effort: explicitEffort },
               { confirmIfActive: true },
             );
-            // TOCTOU 复检：异步清洗期间出现了活跃会话 ⇒ 仍先发确认卡，卡片不可用才回落默认 fork
+            // TOCTOU 复检：异步清洗期间出现了活跃会话 ⇒ 仍先发确认卡，卡片不可用（无 target / 未接线）才回落默认 fork
             if (applied.modeUsed === 'confirm-needed') {
               const swMsg = await trySendSwitchCard();
               if (swMsg) return swMsg;
@@ -308,13 +314,11 @@ export function modelCommand({ manager, config }: CommandDeps): SlashCommand {
         }
         // ★ 2026-11-08：手动指定也走「两步」——先弹思考强度卡再落定（若触发换会话再弹换会话确认卡）
         try {
-          const { target } = resolveCommandTarget(cmdCtx as never);
-          if (target && target.targetId) {
+          const target = safeResolveTarget();
+          if (target) {
             const m2 = await pickEffort(nsCmd, target, scope as 'group' | 'c2c', peerId, pickInfo);
             if (m2) return m2;
           }
-        } catch { /* 拿不到 target 就直切 */ }
-        try {
           const applied = await manager.setModelOverride(scope, peerId, { provider: resolvedProvider, model: hit.id });
           return formatModelSwitchReceipt(pickInfo, applied);
         } catch (err) {

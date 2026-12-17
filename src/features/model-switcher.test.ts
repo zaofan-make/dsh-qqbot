@@ -132,7 +132,7 @@ describe('ModelSwitcherController「是否换会话」确认卡片与权限校�
         'group',
         'G1',
         { provider: 'deepseek-official', model: 'deepseek-flash' },
-        { mode: expectedMode },
+        { mode: expectedMode, expectedSessionId: 'sid-live-1' },
       );
       const receipt = String(sendMarkdown.mock.calls[0]?.[1] ?? '');
       expect(receipt).toContain(expectedText);
@@ -204,7 +204,7 @@ describe('ModelSwitcherController「是否换会话」确认卡片与权限校�
     );
     expect(okCodes).toEqual([]);
     expect(setModelOverride).toHaveBeenCalledWith(
-      'group', 'G_ISOLATE', { provider: 'provider-y', model: 'model-y' }, { mode: 'fork' },
+      'group', 'G_ISOLATE', { provider: 'provider-y', model: 'model-y' }, { mode: 'fork', expectedSessionId: 'sid-A' },
     );
 
     // ② 发新卡 Z，随后原会话 sid-A 被换代为 sid-B → 点 Z 必须被拦截(code=3)
@@ -285,7 +285,7 @@ describe('ModelSwitcherController「是否换会话」确认卡片与权限校�
       { sendDirectResult: true, noEffortOptions: true },
     );
     expect(failCard.setModelOverride).toHaveBeenCalledWith(
-      'group', 'G2', { provider: 'deepseek-official', model: 'deepseek-flash' }, { mode: 'fork' },
+      'group', 'G2', { provider: 'deepseek-official', model: 'deepseek-flash' }, { mode: 'fork', expectedSessionId: 'sid-live-1' },
     );
     expect(failCard.sendMarkdown).toHaveBeenCalledTimes(1);
     const fallbackText = String(failCard.sendMarkdown.mock.calls[0]?.[1] ?? '');
@@ -333,5 +333,53 @@ describe('ModelSwitcherController「是否换会话」确认卡片与权限校�
     });
     expect(res).toContain('切换方式确认卡片');
     expect(toctou.sendMarkdownWithKeyboard).toHaveBeenCalledTimes(1);
+  });
+
+  it('发卡失败时若请求已被新卡替换则终止回退不 fork；回执发送失败不把已提交切换标为 ackCode=1', async () => {
+    const target = { scope: 'group' as const, targetId: 'G4' };
+    // ① 请求 X 发卡挂起 → 期间发出请求 Y → X 发送失败 → X 必须跳过回退，不得调 setModelOverride！
+    let rejectFirstSend!: (err: Error) => void;
+    let sendCalls = 0;
+    const ctrlCase = makeController({ willChange: true, activeSessionId: 'sid-G4' });
+    ctrlCase.sendMarkdownWithKeyboard.mockImplementation(() => {
+      sendCalls += 1;
+      if (sendCalls === 1) {
+        return new Promise((_res, rej) => { rejectFirstSend = rej; });
+      }
+      return Promise.resolve();
+    });
+    const pX = ctrlCase.ctrl.confirmOrApplySwitch(target, 'group', 'G4', {
+      provider: 'provider-x',
+      model: 'model-x',
+      name: 'Model X',
+    });
+    await vi.waitFor(() => expect(sendCalls).toBe(1));
+    await ctrlCase.ctrl.confirmOrApplySwitch(target, 'group', 'G4', {
+      provider: 'provider-y',
+      model: 'model-y',
+      name: 'Model Y',
+    });
+    rejectFirstSend(new Error('network timeout'));
+    const xRes = await pX;
+    expect(xRes).toContain('已跳过执行');
+    expect(ctrlCase.setModelOverride).not.toHaveBeenCalled();
+
+    // ② setModelOverride 已提交成功但 sendMarkdown 回执发送失败 → 绝不标 ackCode=1，也不追加“切换失败”
+    const receiptFail = makeController({ willChange: true, activeSessionId: 'sid-G4' });
+    await receiptFail.ctrl.confirmOrApplySwitch(target, 'group', 'G4', {
+      provider: 'deepseek-official',
+      model: 'deepseek-flash',
+      name: 'DeepSeek Flash',
+    });
+    const forkData = extractButtonDataBySuffix(receiptFail.sendMarkdownWithKeyboard.mock.calls[0], ':fork');
+    receiptFail.sendMarkdown.mockRejectedValueOnce(new Error('qq send failed'));
+    const acks: InteractionAckCode[] = [];
+    await receiptFail.ctrl.handleInteraction(
+      { data: { type: 11, resolved: { button_data: forkData } }, group_member_openid: 'OWNER_1' },
+      target, 'group', 'G4', (c) => acks.push(c),
+    );
+    expect(receiptFail.setModelOverride).toHaveBeenCalledTimes(1);
+    expect(acks).toEqual([]);
+    expect(receiptFail.sendMarkdown).toHaveBeenCalledTimes(1);
   });
 });

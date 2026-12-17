@@ -148,12 +148,16 @@ export function formatModelSwitchReceipt(
   applied: {
     effort?: string;
     superseded?: boolean;
+    sessionChanged?: boolean;
     modeUsed?: ModelSwitchModeUsed;
     archiveRequested?: boolean;
     noCompletedTurnFallback?: boolean;
   },
   opts?: { requestedEffort?: string; noEffortOptions?: boolean; effortStale?: boolean },
 ): string {
+  if (applied.sessionChanged) {
+    return '⚠️ 当前会话已发生变化，本次切换确认已失效，请重新发 /model 选择。';
+  }
   if (applied.superseded) {
     return '⚠️ 本次模型切换已被更新的操作取代，未生效（请以当前会话模型为准）。';
   }
@@ -595,23 +599,46 @@ export class ModelSwitcherController {
       await this.sender.sendMarkdownWithKeyboard(target, lines.join('\n'), { content: { rows } });
       return '✅ 已发出切换方式确认卡片（请选择是否新开会话）';
     } catch (err) {
-      this.logger.warn?.(`[model-switcher] 切换方式卡片发送失败，按默认策略回落新开子会话: ${err instanceof Error ? err.message : String(err)}`);
+      this.logger.warn?.(`[model-switcher] 切换方式卡片发送失败: ${err instanceof Error ? err.message : String(err)}`);
       const peerKey = `${scope}:${peerId}`;
-      // 只清理本次失败的请求，避免误清并发覆盖的新确认卡
-      if (this.pendingSessionSwitch.get(peerKey)?.reqId === entry.reqId) {
-        this.pendingSessionSwitch.delete(peerKey);
+      // ★ 2026-12-17（CodeRabbit Major）：发卡失败回退默认 fork 前，必须校验本次请求仍拥有控制权且原会话未变；
+      //   若已被较新请求替换或原会话已换代，立即终止回退，绝不能把过期旧目标 fork 到新会话上！
+      const curPending = this.pendingSessionSwitch.get(peerKey);
+      const isStillCurrent = curPending?.reqId === entry.reqId && Date.now() - entry.createdAt <= PENDING_TTL_MS;
+      const liveSid = typeof this.manager.getActiveSessionId === 'function'
+        ? (this.manager.getActiveSessionId(scope, peerId) ?? '')
+        : '';
+      const sessionStillMatches = !entry.sourceSessionId || typeof this.manager.getActiveSessionId !== 'function' || liveSid === entry.sourceSessionId;
+      if (!isStillCurrent || !sessionStillMatches) {
+        if (curPending?.reqId === entry.reqId) {
+          this.pendingSessionSwitch.delete(peerKey);
+        }
+        const staleMsg = '⚠️ 切换方式确认卡片发送失败，且本次切换请求已被替换或原会话已变更，已跳过执行。';
+        if (sendDirectResult) {
+          try { await this.sender.sendMarkdown(target, staleMsg); } catch { /* ignore */ }
+        }
+        return staleMsg;
       }
-      const applied = await this.manager.setModelOverride(scope, peerId, {
-        provider: entry.provider,
-        model: entry.model,
-        ...(entry.effort ? { effort: entry.effort } : {}),
-      }, { mode: 'fork' });
+      this.pendingSessionSwitch.delete(peerKey);
+      const applied = await this.manager.setModelOverride(
+        scope,
+        peerId,
+        {
+          provider: entry.provider,
+          model: entry.model,
+          ...(entry.effort ? { effort: entry.effort } : {}),
+        },
+        {
+          mode: 'fork',
+          ...(entry.sourceSessionId ? { expectedSessionId: entry.sourceSessionId } : {}),
+        },
+      );
       const receipt = formatModelSwitchReceipt(entry, applied, {
         requestedEffort: entry.requestedEffort,
         noEffortOptions: entry.noEffortOptions,
         effortStale: entry.effortStale,
       });
-      const fallbackMsg = `⚠️ 切换方式确认卡片发送失败，已按默认方式（新开子会话）执行：\n${receipt}`;
+      const fallbackMsg = `⚠️ 切换方式确认卡片发送失败，已按默认方式继续处理：\n${receipt}`;
       if (sendDirectResult) {
         try { await this.sender.sendMarkdown(target, fallbackMsg); } catch { /* ignore */ }
       }
@@ -637,12 +664,22 @@ export class ModelSwitcherController {
     peerId: string,
     opts?: { sendDirectResult?: boolean },
   ): Promise<string> {
-    const pending = this.pendingEffort.get(`${scope}:${peerId}`);
-    if (!pending) return '没有待选强度的模型，先发 /model 选一个';
+    const peerKey = `${scope}:${peerId}`;
+    const pending = this.pendingEffort.get(peerKey);
+    if (!pending || Date.now() - pending.createdAt > PENDING_TTL_MS) {
+      if (pending) this.pendingEffort.delete(peerKey);
+      return '没有待选强度的模型，先发 /model 选一个';
+    }
     let efforts: string[] = [];
     try { efforts = await this.manager.listModelEfforts(pending.provider, pending.model); } catch { /* ignore */ }
+    // ★ 2026-12-17（CodeRabbit Minor）：await listModelEfforts 恢复后复检待选项仍是同一条且未过期，
+    //   避免慢查询覆盖用户并发发起的新模型选择或新确认卡。
+    if (this.pendingEffort.get(peerKey) !== pending || Date.now() - pending.createdAt > PENDING_TTL_MS) {
+      if (this.pendingEffort.get(peerKey) === pending) this.pendingEffort.delete(peerKey);
+      return '这次的选择已过期或已被新选择取代，请以最新操作为准。';
+    }
     if (!efforts.length) {
-      this.pendingEffort.delete(`${scope}:${peerId}`);
+      this.pendingEffort.delete(peerKey);
       return this.confirmOrApplySwitch(
         target,
         scope,
@@ -735,8 +772,9 @@ export class ModelSwitcherController {
         try { await this.sender.sendMarkdown(target, '❎ 已取消本次模型切换，保持当前会话不变。'); } catch { /* ignore */ }
         return true;
       }
+      let applied: Awaited<ReturnType<SessionManager['setModelOverride']>>;
       try {
-        const applied = await this.manager.setModelOverride(
+        applied = await this.manager.setModelOverride(
           scope,
           peerId,
           {
@@ -744,15 +782,11 @@ export class ModelSwitcherController {
             model: pending.model,
             ...(pending.effort ? { effort: pending.effort } : {}),
           },
-          { mode: swParsed.action },
+          {
+            mode: swParsed.action,
+            ...(pending.sourceSessionId ? { expectedSessionId: pending.sourceSessionId } : {}),
+          },
         );
-        const msg = formatModelSwitchReceipt(pending, applied, {
-          requestedEffort: pending.requestedEffort,
-          noEffortOptions: pending.noEffortOptions,
-          effortStale: pending.effortStale,
-        });
-        await this.sender.sendMarkdown(target, msg);
-        return true;
       } catch (err) {
         setAckCode?.(1);
         const reason = err instanceof Error ? err.message : String(err);
@@ -760,6 +794,22 @@ export class ModelSwitcherController {
         try { await this.sender.sendMarkdown(target, `⚠️ 切换失败：${reason}（可用 /model provider/model 重试）`); } catch { /* ignore */ }
         return true;
       }
+      if (applied.sessionChanged) {
+        setAckCode?.(3);
+      }
+      const msg = formatModelSwitchReceipt(pending, applied, {
+        requestedEffort: pending.requestedEffort,
+        noEffortOptions: pending.noEffortOptions,
+        effortStale: pending.effortStale,
+      });
+      // ★ 2026-12-17（CodeRabbit Minor）：回执发送异常与切换提交结果分离，
+      //   已成功提交的切换不因 QQ 回执发送失败而误标 ackCode=1 或追加“切换失败”误导文案。
+      try {
+        await this.sender.sendMarkdown(target, msg);
+      } catch (sendErr) {
+        this.logger.warn?.(`[model-switcher] 切换已提交但回执发送失败: ${sendErr instanceof Error ? sendErr.message : String(sendErr)}`);
+      }
+      return true;
     }
 
     // ── 第二步：思考强度卡片（2026-11-08）──
@@ -783,7 +833,7 @@ export class ModelSwitcherController {
           const curRoute = this.manager.getEffectiveModel(scope, peerId);
           if (curRoute && curRoute.provider === pending.provider && curRoute.model === pending.model) {
             this.pendingEffort.delete(peerKey);
-            await this.sender.sendMarkdown(target, `ℹ️ 当前已经是 ${pending.name} 了，没有做任何改动。`);
+            try { await this.sender.sendMarkdown(target, `ℹ️ 当前已经是 ${pending.name} 了，没有做任何改动。`); } catch { /* ignore */ }
             return true;
           }
           this.pendingEffort.delete(peerKey);
@@ -798,6 +848,13 @@ export class ModelSwitcherController {
         }
         let efforts: string[] = [];
         try { efforts = await this.manager.listModelEfforts(pending.provider, pending.model); } catch { /* ignore */ }
+        // ★ 2026-12-17（CodeRabbit Minor）：await listModelEfforts 后重新校验待选项仍是当前有效项
+        if (this.pendingEffort.get(peerKey) !== pending || Date.now() - pending.createdAt > PENDING_TTL_MS) {
+          if (this.pendingEffort.get(peerKey) === pending) this.pendingEffort.delete(peerKey);
+          setAckCode?.(3);
+          try { await this.sender.sendMarkdown(target, '这次的选择已过期，重新发 /model 选一次吧~'); } catch { /* ignore */ }
+          return true;
+        }
         const effort = efforts[effPick.idx];
         this.pendingEffort.delete(peerKey);
         if (!effort) {

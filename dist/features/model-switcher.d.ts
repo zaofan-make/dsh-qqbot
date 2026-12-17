@@ -36,6 +36,7 @@ export declare function formatModelSwitchReceipt(pick: {
 }, applied: {
     effort?: string;
     superseded?: boolean;
+    sessionChanged?: boolean;
     modeUsed?: ModelSwitchModeUsed;
     archiveRequested?: boolean;
     noCompletedTurnFallback?: boolean;

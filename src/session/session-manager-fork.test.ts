@@ -807,4 +807,139 @@ describe('SessionManager fork 三态与回合复位', () => {
       await manager.disposeAll();
     }
   });
+
+  it('并发入站 resume（含 already exists 冲突轮换）被延迟 mode=fresh 作废后，不覆盖新 ID F 且自动按 F 重试成功', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'qqbot-fresh-resume-race-'));
+    tmpDirs.push(dir);
+    let rejectOldResume!: (err: Error) => void;
+    let resumeCalls = 0;
+    const createdIds: string[] = [];
+    const ctx = {
+      get: () => undefined,
+      on: () => () => undefined,
+    };
+    const agents = {
+      get: () => undefined,
+      resume: vi.fn(({ resumeSessionId }: { resumeSessionId: string }) => {
+        resumeCalls += 1;
+        if (resumeCalls === 1) {
+          return new Promise((_res, rej) => { rejectOldResume = rej; });
+        }
+        return Promise.reject(new Error(`not stored: ${resumeSessionId}`));
+      }),
+      create: vi.fn(async ({ sessionId }: { sessionId: string }) => {
+        createdIds.push(sessionId);
+        // 第一次对旧 ID 的 create 撞 already exists，触发冲突轮换（旧实现会在代次校验前覆写 F！）
+        if (createdIds.length === 1) {
+          throw new Error(`session "${sessionId}" already exists`);
+        }
+        return { agent: makeAgent(sessionId), dispose: vi.fn(async () => undefined) };
+      }),
+    };
+    const manager = new SessionManager(
+      ctx as never,
+      agents as never,
+      { appId: 'app-fr', cwd: dir, dataRoot: dir, archiveOnNewSession: false } as never,
+      { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+    );
+    const key = 'qqbot:app-fr:group:g1';
+    const resolver = (manager as unknown as {
+      modelResolver: {
+        getSessionId: (k: string) => string | undefined;
+        getEffectiveRoute: (k: string, sid?: string) => unknown;
+      };
+    }).modelResolver;
+    try {
+      // ① 入站消息开始恢复旧会话 S，挂在 resume 上
+      const inboundPromise = manager.getOrCreate('group', 'g1', 'u1', { scope: 'group', targetId: 'g1' });
+      await vi.waitFor(() => expect(resumeCalls).toBe(1));
+
+      // ② 无活跃会话时用户选「全新空会话」→ 推进 epoch 并发布新 ID F 与目标模型
+      const deferredFresh = await manager.setModelOverride(
+        'group',
+        'g1',
+        { provider: 'openai', model: 'gpt-5' },
+        { mode: 'fresh' },
+      );
+      expect(deferredFresh.modeUsed).toBe('deferred');
+      const freshId = deferredFresh.sessionId!;
+      expect(freshId).toBeTruthy();
+
+      // ③ 旧恢复失败 → 旧 create 撞 already exists → 冲突轮换建 R → 代次检查丢弃 R → 自动按 F 重试创建成功！
+      rejectOldResume(new Error('corrupted old session'));
+      const rec = await inboundPromise;
+      expect(rec.sessionId).toBe(freshId);
+      expect(resolver.getSessionId(key)).toBe(freshId);
+      expect(resolver.getEffectiveRoute(key, freshId)).toMatchObject({ provider: 'openai', model: 'gpt-5' });
+    } finally {
+      await manager.disposeAll();
+    }
+  });
+
+  it('原地切换推进 routeEpoch 阻断在途旧分叉覆盖；expectedSessionId 校验拦截已换代确认；旧 options 宿主不因 effortCleared 被误拒', async () => {
+    let releaseFork!: () => void;
+    const forkGate = new Promise<void>((r) => { releaseFork = r; });
+    let createCalls = 0;
+    const { manager } = createHarness({
+      sessionsService: { fork: () => ({ events: [{ type: 'user/message' }] }) },
+      createAgent: async ({ sessionId }) => {
+        createCalls += 1;
+        if (createCalls === 1) await forkGate;
+        return { agent: makeAgent(sessionId), dispose: vi.fn(async () => undefined) };
+      },
+    });
+    const key = 'qqbot:app-test:group:g1';
+    const { record } = seedActiveSession(manager, key, 'sid-inplace-race');
+    try {
+      // ① 发起 fork A，卡在 create
+      const pForkA = manager.setModelOverride('group', 'g1', { provider: 'slow-p', model: 'slow-m' }, { mode: 'fork' });
+      await vi.waitFor(() => expect(createCalls).toBe(1));
+
+      // ② 在途期间执行原地切换 B → 成功后推进 routeEpoch
+      const inPlaceB = await manager.setModelOverride(
+        'group',
+        'g1',
+        { provider: 'fast-p', model: 'fast-m' },
+        { mode: 'in-place', expectedSessionId: 'sid-inplace-race' },
+      );
+      expect(inPlaceB.modeUsed).toBe('in-place');
+
+      // ③ 放行旧 fork A → 被 routeEpoch 判定 superseded，绝不顶掉原地切换 B
+      releaseFork();
+      const resA = await pForkA;
+      expect(resA.superseded).toBe(true);
+      expect(record.sessionId).toBe('sid-inplace-race');
+      expect(manager.getEffectiveModel('group', 'g1')).toMatchObject({ provider: 'fast-p', model: 'fast-m' });
+
+      // ④ expectedSessionId 不匹配 → 拒绝执行并返回 sessionChanged=true
+      const staleExpected = await manager.setModelOverride(
+        'group',
+        'g1',
+        { provider: 'other-p', model: 'other-m' },
+        { mode: 'in-place', expectedSessionId: 'sid-gone' },
+      );
+      expect(staleExpected.superseded).toBe(true);
+      expect(staleExpected.sessionChanged).toBe(true);
+
+      // ⑤ 旧版 options-only 宿主：当清洗器设置 effortCleared=true 且旧 options 无 reasoningEffort 时仍允许切换 provider/model
+      (record.agent as unknown as { model?: unknown; options?: { provider: string; model: string } }).model = undefined;
+      (record.agent as unknown as { options: { provider: string; model: string } }).options = {
+        provider: 'fast-p',
+        model: 'fast-m',
+      };
+      const legacyInPlace = await manager.setModelOverride(
+        'group',
+        'g1',
+        { provider: 'legacy-p', model: 'legacy-m', effortCleared: true },
+        { mode: 'in-place' },
+      );
+      expect(legacyInPlace.modeUsed).toBe('in-place');
+      expect((record.agent as unknown as { options: { provider: string; model: string } }).options).toMatchObject({
+        provider: 'legacy-p',
+        model: 'legacy-m',
+      });
+    } finally {
+      await manager.disposeAll();
+    }
+  });
 });

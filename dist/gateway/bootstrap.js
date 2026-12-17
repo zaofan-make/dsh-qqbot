@@ -1424,32 +1424,36 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             // 仅消息按钮回调（type=11 或缺省旧载荷）需要继续分发与回应；其他类型（反馈/清空/授权等）平台不要求回应
             if (itType !== undefined && itType !== 11)
                 return;
-            const target = replyTargetOfInteraction(ev, ctx, manager);
+            // 归一化事件副本：当顶层 type=11 但载荷省略 data.type 时补齐 data.type=11，避免下游仅认 data.type===11 的处理器漏收合法点击
+            const dispatchedEv = (itType === 11 && ev?.data && ev.data.type === undefined)
+                ? { ...ev, data: { ...ev.data, type: 11 } }
+                : ev;
+            const target = replyTargetOfInteraction(dispatchedEv, ctx, manager);
             let consumed = false;
             let ackCode = 0;
             const setAckCode = (c) => { ackCode = c; };
             try {
                 if (presetSwitcher) {
                     const scope = target.scope === 'group' ? 'group' : 'c2c';
-                    consumed = await presetSwitcher.handleInteraction(ev, target, scope, target.targetId);
+                    consumed = await presetSwitcher.handleInteraction(dispatchedEv, target, scope, target.targetId);
                 }
                 if (!consumed && modelSwitcher) {
                     const scope = target.scope === 'group' ? 'group' : 'c2c';
-                    consumed = await modelSwitcher.handleInteraction(ev, target, scope, target.targetId, setAckCode);
+                    consumed = await modelSwitcher.handleInteraction(dispatchedEv, target, scope, target.targetId, setAckCode);
                 }
                 if (!consumed && approvalController)
-                    consumed = await approvalController.handleInteraction(ev, target, setAckCode);
+                    consumed = await approvalController.handleInteraction(dispatchedEv, target, setAckCode);
                 if (!consumed && questionController)
-                    consumed = await questionController.handleInteraction(ev, target, setAckCode);
+                    consumed = await questionController.handleInteraction(dispatchedEv, target, setAckCode);
                 if (!consumed && botplayController)
-                    consumed = await botplayController.handleInteraction(ev, target);
+                    consumed = await botplayController.handleInteraction(dispatchedEv, target);
                 // 扩展工具按钮(2026-10-08): data=ext:<工具名>:<卡id>:<按钮id> → 派发给该工具的 onInteraction
                 if (!consumed && extToolInteractionController)
-                    consumed = await extToolInteractionController.handleInteraction(ev, target);
+                    consumed = await extToolInteractionController.handleInteraction(dispatchedEv, target);
                 // 自定义卡片(📝 卡片编辑器发的裸卡, data=bpk:<cardId>:<btnId>)兜底:
                 // 查 {dataRoot}/.qqbot/card-callbacks.json → 回文本 / 执行命令 / 跳转提示
                 if (!consumed && cardCallbackController)
-                    consumed = await cardCallbackController.handleInteraction(ev, target);
+                    consumed = await cardCallbackController.handleInteraction(dispatchedEv, target);
             }
             catch (err) {
                 logger.warn(`[qq-interaction] 处理异常: ${err instanceof Error ? err.message : String(err)}`);

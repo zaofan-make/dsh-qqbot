@@ -24,7 +24,10 @@ export declare class SessionManager {
     private sessions;
     /** 每会话 key 的换代单调代次（用于识别 await dispose/create 期间是否已被并发重建或替换） */
     private readonly sessionEpoch;
+    /** 每会话 key 的原地路由写入代次（用于给原地切换与在途分叉建立共同提交顺序，防止迟到分叉覆盖后来的原地切换） */
+    private readonly routeEpoch;
     private bumpEpoch;
+    private bumpRouteEpoch;
     private readonly evictor;
     private readonly modelResolver;
     /** QQ 通道发送能力(由 bootstrap 注入)；仅作为 qqChannel service 暴露给通道工具，不在此注册工具 */
@@ -141,8 +144,10 @@ export declare class SessionManager {
     setModelOverride(scope: ChatScope, peerId: string, inputRoute: ModelRoute, opts?: {
         mode?: ModelSwitchMode;
         confirmIfActive?: boolean;
+        expectedSessionId?: string;
     }): Promise<ModelRoute & {
         superseded?: boolean;
+        sessionChanged?: boolean;
         modeUsed?: ModelSwitchModeUsed;
         sessionId?: string;
         archiveRequested?: boolean;
