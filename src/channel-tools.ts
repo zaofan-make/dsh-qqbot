@@ -48,7 +48,8 @@ import { builtinMountGen, bumpBuiltinMountGen } from './shared/mount-gen.js';
 export { builtinMountGen, bumpBuiltinMountGen };
 import { makeExtCaps } from './features/ext-capabilities.js';
 import { readDisabledKeys } from './features/ext-packs.js';
-import { verifyHuman, groupRegistryPath } from './api/group-admin.js';
+import { verifyHuman, groupRegistryPath, type PanelRecord } from './api/group-admin.js';
+import { buildPanelGuidePrompt, getCommandCatalog } from './features/panel-manager.js';
 import { readGroupMembers } from './features/chat-ledger.js';
 import type { MsgKind } from './features/msg-recent.js';
 import { readMsgHistory, latestMsgHistory, historyDebug, latestGroupId } from './features/msg-history.js';
@@ -4525,6 +4526,79 @@ export async function askAiToWriteBotplayEvent(ns: string, scope: 'group' | 'c2c
   if (!prompt.trim()) return { ok: false, msg: '内部错误: 写作请求内容为空(请重试)' };
   // 借用既有的"伪造一条用户消息唤醒 AI"链路(与「让ai写样例库」完全同一条路, 不新开渠道)
   return askAiToWriteFakeMsg(ns, scope, peerId, 'botplay自定义事件', prompt);
+}
+
+/**
+ * Dock 单会话设置「🤖 让 AI 帮配指令面板」桥接出口（与 askAiToWriteSamples 同一条唤醒链路）：
+ *  1. 按需向当前会话注册 `qq_panel_manage` 工具（不污染其他会话）；
+ *  2. 拼装一次性指令面板指南（官方规则 + 已探测到的全部命令 + 已有面板快照 + 主人需求）；
+ *  3. 伪造一条用户消息直调 handleInbound 唤醒当前会话 AI。
+ */
+export async function askAiToConfigurePanels(
+  ns: string,
+  scope: 'group' | 'c2c',
+  peerId: string,
+  requirement?: string,
+): Promise<{ ok: boolean; msg: string }> {
+  try {
+    const managers = managersOf();
+    if (managers.length === 0) return { ok: false, msg: '还没有活跃的机器人实例' };
+    const nsOf = (m: unknown): string => String((m as { settingsNs?: string })?.settingsNs ?? '');
+    const mgr = managers.find((m) => nsOf(m) === ns) ?? managers[0];
+    if (!mgr) return { ok: false, msg: '找不到该机器人实例' };
+    if (!peerId) return { ok: false, msg: '请先在面板上方选一个群/私聊目标' };
+
+    const realNs = nsOf(mgr) || ns || 'im-qqbot';
+    const mgrAny = mgr as unknown as {
+      enablePanelToolForPeer?: (sc: 'group' | 'c2c', pid: string) => boolean;
+      mediaApi?: {
+        listPanels: (s: 'group' | 'c2c', o?: { limit?: number }) => Promise<{ ok: boolean; data?: { records?: PanelRecord[] } }>;
+        getPanel: (id: string) => Promise<{ ok: boolean; data?: PanelRecord }>;
+      };
+      groupAdmin?: {
+        listPanels: (s: 'group' | 'c2c', o?: { limit?: number }) => Promise<{ ok: boolean; data?: { records?: PanelRecord[] } }>;
+        getPanel: (id: string) => Promise<{ ok: boolean; data?: PanelRecord }>;
+      };
+    };
+    mgrAny.enablePanelToolForPeer?.(scope, peerId);
+
+    let existingPanels: PanelRecord[] | undefined;
+    const api = mgrAny.mediaApi ?? mgrAny.groupAdmin;
+    if (api) {
+      try {
+        const [gRes, cRes] = await Promise.all([
+          api.listPanels('group', { limit: 50 }),
+          api.listPanels('c2c', { limit: 50 }),
+        ]);
+        const list: PanelRecord[] = [];
+        if (gRes.ok && Array.isArray(gRes.data?.records)) list.push(...gRes.data.records);
+        if (cRes.ok && Array.isArray(cRes.data?.records)) list.push(...cRes.data.records);
+        const toDetail = list.filter((p) => p.scope === scope && p.target_type === 'specific').slice(0, 10);
+        await Promise.all(toDetail.map(async (p) => {
+          const det = await api.getPanel(p.panel_id);
+          if (det.ok && det.data) {
+            p.group_openids = det.data.group_openids;
+            p.user_openids = det.data.user_openids;
+          }
+        }));
+        existingPanels = list;
+      } catch {
+        /* 拉取失败不影响唤醒 */
+      }
+    }
+
+    const guide = buildPanelGuidePrompt({
+      ns: realNs,
+      scope,
+      peerId,
+      commands: getCommandCatalog(realNs),
+      existingPanels,
+      requirement: String(requirement ?? '').trim(),
+    });
+    return askAiToWriteFakeMsg(realNs, scope, peerId, '指令面板配置', guide);
+  } catch (e) {
+    return { ok: false, msg: `异常: ${e instanceof Error ? e.message : String(e)}` };
+  }
 }
 
 /** 每个 agentCtx 已注册的上下文工具 disposer（WeakMap：多会话互不影响） */

@@ -2880,6 +2880,574 @@ window.__ModuleLoader__.load({
         props && props.close ? h('button', { className: 'qqs-btn', onClick: props.close, style: { float: 'right', marginTop: 6 } }, '完成') : null)
     }
 
+    // ── 指令面板（/v2/panels）与私聊底部自定义菜单（/v2/menu）管理页 ──
+    function PanelsPage(props) {
+      var acct = props && props.acct
+      var ns = (acct && (acct.ns || acct.id)) || ''
+      var h = React.createElement
+      var useState = React.useState, useEffect = React.useEffect
+      var _a = useState(true), loading = _a[0], setLoading = _a[1]
+      var _b = useState(''), err = _b[0], setErr = _b[1]
+      var _c = useState(''), hint = _c[0], setHint = _c[1]
+      var _d = useState([]), panels = _d[0], setPanels = _d[1]
+      var _e = useState([]), commands = _e[0], setCommands = _e[1]
+      var _f = useState(false), cmdsLive = _f[0], setCmdsLive = _f[1]
+      var _g = useState('all'), scopeFilter = _g[0], setScopeFilter = _g[1]
+      var _h = useState(''), cmdQuery = _h[0], setCmdQuery = _h[1]
+      var _i = useState('all'), cmdSrc = _i[0], setCmdSrc = _i[1]
+      var _j = useState(null), draft = _j[0], setDraft = _j[1]
+      var _k = useState(false), saving = _k[0], setSaving = _k[1]
+      var _l = useState(''), delConfirm = _l[0], setDelConfirm = _l[1]
+      var _m = useState([]), knownGroups = _m[0], setKnownGroups = _m[1]
+      var _n = useState([]), knownC2cs = _n[0], setKnownC2cs = _n[1]
+      var _o = useState(''), targetPick = _o[0], setTargetPick = _o[1]
+      var _p = useState(false), targetBusy = _p[0], setTargetBusy = _p[1]
+      // 私聊全局底部菜单（/v2/menu）折叠区
+      var _q = useState(false), menuOpen = _q[0], setMenuOpen = _q[1]
+      var _r = useState({ version: 0, items: [] }), menuDraft = _r[0], setMenuDraft = _r[1]
+      var _s = useState(''), menuHint = _s[0], setMenuHint = _s[1]
+      var _t = useState(false), menuSaving = _t[0], setMenuSaving = _t[1]
+
+      function wlen(s) {
+        var n = 0, str = String(s || '')
+        for (var idx = 0; idx < str.length; idx++) n += str.charCodeAt(idx) > 0x7f ? 2 : 1
+        return n
+      }
+      function truncW(s, maxW) {
+        var out = '', n = 0, str = String(s || '').trim()
+        for (var idx = 0; idx < str.length; idx++) {
+          var w = str.charCodeAt(idx) > 0x7f ? 2 : 1
+          if (n + w > maxW) break
+          out += str[idx]; n += w
+        }
+        return out
+      }
+      function qNs() { return ns ? 'ns=' + encodeURIComponent(ns) : '' }
+      function proxyCall(method, path, body, query) {
+        return fetch('api/qqbot-settings/qq/proxy', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ ns: ns || undefined, method: method, path: path, body: body, query: query }),
+        }).then(function (r) { return r.json() })
+      }
+      function openPanelForEdit(rec) {
+        if (!rec) { setDraft(null); return }
+        setDraft({
+          isNew: false,
+          panel_id: rec.panel_id,
+          scope: rec.scope || 'group',
+          target_type: rec.target_type || 'specific',
+          remark: (rec.panel && rec.panel.remark) || '',
+          items: Array.isArray(rec.panel && rec.panel.items)
+            ? rec.panel.items.map(function (it) {
+                return {
+                  type: it.type === 'link' ? 'link' : 'command',
+                  name: String(it.name || ''),
+                  desc: String(it.desc || ''),
+                  only_admin: !!it.only_admin,
+                  link: String(it.link || ''),
+                }
+              })
+            : [],
+          group_openids: Array.isArray(rec.group_openids) ? rec.group_openids.slice() : [],
+          user_openids: Array.isArray(rec.user_openids) ? rec.user_openids.slice() : [],
+          version: rec.version || 0,
+        })
+        setTargetPick('')
+      }
+      function startNewPanel() {
+        if (panels.length >= 20) { setHint('⚠️ 已达官方上限 20 个指令面板，请先删除不需要的面板'); return }
+        setDraft({
+          isNew: true,
+          panel_id: '',
+          scope: scopeFilter === 'c2c' ? 'c2c' : 'group',
+          target_type: 'specific',
+          remark: '',
+          items: [],
+          group_openids: [],
+          user_openids: [],
+          version: 0,
+        })
+        setHint('')
+        setTargetPick('')
+      }
+      function loadAll(keepId) {
+        setLoading(true); setErr('')
+        var qs = qNs()
+        var pCmds = fetch('api/qqbot-settings/commands/list' + (qs ? '?' + qs : '')).then(function (r) { return r.json() }).catch(function () { return null })
+        var pOv = fetch('api/qqbot-settings/panels/overview?' + (qs ? qs + '&' : '') + 'scope=all&withTargets=1&withMenu=1').then(function (r) { return r.json() }).catch(function () { return null })
+        var pGrp = fetch('api/qqbot-settings/group/accounts' + (qs ? '?' + qs : '')).then(function (r) { return r.json() }).catch(function () { return null })
+        var pChat = fetch('api/qqbot-settings/known-chats' + (qs ? '?' + qs : '')).then(function (r) { return r.json() }).catch(function () { return null })
+        return Promise.all([pCmds, pOv, pGrp, pChat]).then(function (res) {
+          var cRes = res[0], ov = res[1], gr = res[2], kc = res[3]
+          if (cRes && cRes.ok && Array.isArray(cRes.commands)) {
+            setCommands(cRes.commands)
+            setCmdsLive(!!cRes.live)
+          }
+          if (gr && Array.isArray(gr.groups)) setKnownGroups(gr.groups)
+          if (kc && Array.isArray(kc.chats)) {
+            setKnownC2cs(kc.chats.filter(function (x) { return x && x.scope === 'c2c' }))
+          }
+          if (!ov || !ov.ok) {
+            setErr((ov && (ov.error || (ov.err && ov.err.human))) || '拉取指令面板失败（请确认机器人已配置 appId / appSecret）')
+            setPanels([])
+          } else {
+            var list = Array.isArray(ov.panels) ? ov.panels : []
+            setPanels(list)
+            if (ov.warnings && ov.warnings.length) setHint('⚠️ ' + ov.warnings.join('；'))
+            if (keepId) {
+              var found = null
+              list.forEach(function (x) { if (x.panel_id === keepId) found = x })
+              if (found) openPanelForEdit(found)
+            } else if (!draft && list.length > 0) {
+              openPanelForEdit(list[0])
+            }
+            if (ov.menu && ov.menu.menu && Array.isArray(ov.menu.menu.items)) {
+              setMenuDraft({ version: ov.menu.version || 0, items: JSON.parse(JSON.stringify(ov.menu.menu.items)) })
+            } else {
+              setMenuDraft({ version: (ov.menu && ov.menu.version) || 0, items: [] })
+            }
+          }
+          setLoading(false)
+        })
+      }
+      useEffect(function () { loadAll() }, [ns])
+
+      function updDraft(patch) { setDraft(function (cur) { return cur ? Object.assign({}, cur, patch) : cur }) }
+      function updItem(idx, patch) {
+        setDraft(function (cur) {
+          if (!cur) return cur
+          var next = cur.items.slice()
+          next[idx] = Object.assign({}, next[idx], patch)
+          return Object.assign({}, cur, { items: next })
+        })
+      }
+      function moveItem(idx, dir) {
+        setDraft(function (cur) {
+          if (!cur) return cur
+          var j = idx + dir
+          if (j < 0 || j >= cur.items.length) return cur
+          var next = cur.items.slice()
+          var tmp = next[idx]; next[idx] = next[j]; next[j] = tmp
+          return Object.assign({}, cur, { items: next })
+        })
+      }
+      function removeItem(idx) {
+        setDraft(function (cur) {
+          if (!cur) return cur
+          var next = cur.items.slice(); next.splice(idx, 1)
+          return Object.assign({}, cur, { items: next })
+        })
+      }
+      function addBlankItem(kind) {
+        if (!draft) return
+        if (draft.items.length >= 20) { setHint('⚠️ 单个面板最多 20 个元素'); return }
+        updDraft({
+          items: draft.items.concat([{
+            type: kind === 'link' ? 'link' : 'command',
+            name: kind === 'link' ? '链接' : '/',
+            desc: '',
+            only_admin: false,
+            link: kind === 'link' ? 'https://' : '',
+          }]),
+        })
+      }
+      function addDetectedCmd(c) {
+        if (!draft) {
+          setHint('请先新建或选择一个面板后再添加指令')
+          return
+        }
+        if (draft.items.length >= 20) { setHint('⚠️ 单个面板最多 20 个元素'); return }
+        var candidate = '/' + c.name
+        if (wlen(candidate) > 14 && Array.isArray(c.aliases)) {
+          for (var ai = 0; ai < c.aliases.length; ai++) {
+            if (wlen('/' + c.aliases[ai]) <= 14) { candidate = '/' + c.aliases[ai]; break }
+          }
+        }
+        var nameStr = truncW(candidate, 14)
+        var descStr = truncW(c.description || '', 30)
+        updDraft({
+          items: draft.items.concat([{
+            type: 'command',
+            name: nameStr,
+            desc: descStr,
+            only_admin: !!c.ownerOnly,
+            link: '',
+          }]),
+        })
+        setHint('已加入 ' + nameStr + (wlen('/' + c.name) > 14 ? '（原名超 14 字符，已自动选短名/截断，可手动微调）' : ''))
+      }
+      function validateAndBuildItems(list) {
+        if (!list.length) return { error: '请至少添加 1 个指令或链接' }
+        if (list.length > 20) return { error: '单个面板最多 20 个元素' }
+        var clean = []
+        for (var idx = 0; idx < list.length; idx++) {
+          var it = list[idx]
+          var nm = String(it.name || '').trim()
+          var ds = String(it.desc || '').trim()
+          if (!nm) return { error: '第 ' + (idx + 1) + ' 项名称不能为空' }
+          if (wlen(nm) > 14) return { error: '第 ' + (idx + 1) + ' 项「' + nm + '」超过 14 字符（约 7 汉字）' }
+          if (ds && wlen(ds) > 30) return { error: '第 ' + (idx + 1) + ' 项描述超过 30 字符（约 15 汉字）' }
+          var obj = { type: it.type === 'link' ? 'link' : 'command', name: nm }
+          if (ds) obj.desc = ds
+          if (it.only_admin) obj.only_admin = true
+          if (obj.type === 'link') {
+            var lk = String(it.link || '').trim()
+            if (!/^https:\/\//i.test(lk)) return { error: '第 ' + (idx + 1) + ' 项跳转链接必须以 https:// 开头' }
+            obj.link = lk
+          }
+          clean.push(obj)
+        }
+        return { items: clean }
+      }
+      function saveDraftPanel() {
+        if (!draft) return
+        var v = validateAndBuildItems(draft.items)
+        if (v.error) { setHint('⚠️ ' + v.error); return }
+        var remark = String(draft.remark || '').trim().slice(0, 255)
+        var panelBody = { items: v.items }
+        if (remark) panelBody.remark = remark
+        setSaving(true); setHint('正在同步到 QQ 服务端…')
+        var req
+        if (draft.isNew) {
+          var payload = { scope: draft.scope, target_type: draft.target_type, panel: panelBody }
+          if (draft.target_type === 'specific') {
+            if (draft.scope === 'group' && draft.group_openids.length) payload.group_openids = draft.group_openids.slice(0, 20)
+            if (draft.scope === 'c2c' && draft.user_openids.length) payload.user_openids = draft.user_openids.slice(0, 20)
+          }
+          req = proxyCall('POST', '/v2/panels', payload)
+        } else {
+          req = proxyCall('PUT', '/v2/panels/' + encodeURIComponent(draft.panel_id), { panel: panelBody })
+        }
+        req.then(function (r) {
+          setSaving(false)
+          if (!r || !r.ok) {
+            setHint('❌ 保存失败：' + ((r && r.err && r.err.human) || (r && r.error) || '未知错误'))
+            return
+          }
+          var newId = draft.isNew ? (r.data && r.data.panel_id) : draft.panel_id
+          setHint('✅ 已同步到 QQ' + (newId ? '（panel_id=' + newId + '）' : '') + (r.data && r.data.version ? ' · v' + r.data.version : ''))
+          loadAll(newId || undefined)
+        }).catch(function (e) {
+          setSaving(false); setHint('❌ 异常：' + e.message)
+        })
+      }
+      function deletePanelById(pid) {
+        setSaving(true); setHint('删除中…')
+        proxyCall('DELETE', '/v2/panels/' + encodeURIComponent(pid)).then(function (r) {
+          setSaving(false); setDelConfirm('')
+          if (!r || !r.ok) {
+            setHint('❌ 删除失败：' + ((r && r.err && r.err.human) || (r && r.error) || '未知错误'))
+            return
+          }
+          setHint('✅ 已删除面板 ' + pid)
+          if (draft && draft.panel_id === pid) setDraft(null)
+          loadAll()
+        }).catch(function (e) { setSaving(false); setHint('❌ 异常：' + e.message) })
+      }
+      function mutateTarget(op, targetId) {
+        if (!draft) return
+        var tid = String(targetId || '').trim()
+        if (!tid) return
+        var field = draft.scope === 'group' ? 'group_openids' : 'user_openids'
+        if (draft.isNew) {
+          var arr = (draft[field] || []).slice()
+          if (op === 'add' && arr.indexOf(tid) < 0) arr.push(tid)
+          if (op === 'del') arr = arr.filter(function (x) { return x !== tid })
+          var patch = {}; patch[field] = arr
+          updDraft(patch); setTargetPick('')
+          return
+        }
+        setTargetBusy(true)
+        var body = { op: op }; body[field] = [tid]
+        proxyCall('PUT', '/v2/panels/' + encodeURIComponent(draft.panel_id) + '/target', body).then(function (r) {
+          setTargetBusy(false)
+          if (!r || !r.ok) {
+            setHint('❌ ' + (op === 'add' ? '绑定' : '解绑') + '失败：' + ((r && r.err && r.err.human) || (r && r.error) || '未知'))
+            return
+          }
+          setHint('✅ 已' + (op === 'add' ? '绑定' : '移除') + '对象 …' + tid.slice(-6))
+          setTargetPick('')
+          loadAll(draft.panel_id)
+        }).catch(function (e) { setTargetBusy(false); setHint('❌ 异常：' + e.message) })
+      }
+      function saveMenuToQq() {
+        var raw = menuDraft.items || []
+        if (raw.length > 10) { setMenuHint('⚠️ 最多 10 个菜单项'); return }
+        var clean = []
+        for (var idx = 0; idx < raw.length; idx++) {
+          var it = raw[idx]
+          var nm = String(it.name || '').trim()
+          if (!nm || wlen(nm) > 10) { setMenuHint('⚠️ 第 ' + (idx + 1) + ' 项名称须 1~10 字符（约 5 汉字）'); return }
+          var obj = { name: nm, type: it.type || 'send_message' }
+          if (obj.type === 'send_message') {
+            if (!String(it.send_message || '').trim()) { setMenuHint('⚠️ 第 ' + (idx + 1) + ' 项缺少发送内容'); return }
+            obj.send_message = String(it.send_message).trim()
+          } else if (obj.type === 'link') {
+            if (!/^https:\/\//i.test(String(it.link || '').trim())) { setMenuHint('⚠️ 第 ' + (idx + 1) + ' 项链接须 https:// 开头'); return }
+            obj.link = String(it.link).trim()
+          } else if (obj.type === 'switch') {
+            var sid = String((it.switch && it.switch.switch_id) || '').trim()
+            if (!sid) { setMenuHint('⚠️ 第 ' + (idx + 1) + ' 项缺少 switch_id'); return }
+            obj.switch = { switch_id: sid, default: !!(it.switch && it.switch.default) }
+          } else if (obj.type === 'menu') {
+            var subs = Array.isArray(it.sub_menu_items) ? it.sub_menu_items : []
+            if (!subs.length || subs.length > 5) { setMenuHint('⚠️ 第 ' + (idx + 1) + ' 项折叠菜单需 1~5 个子项'); return }
+            obj.sub_menu_items = subs.map(function (sb) {
+              return sb.type === 'link'
+                ? { name: String(sb.name || '').trim(), type: 'link', link: String(sb.link || '').trim() }
+                : { name: String(sb.name || '').trim(), type: 'send_message', send_message: String(sb.send_message || '').trim() }
+            })
+          }
+          clean.push(obj)
+        }
+        setMenuSaving(true); setMenuHint('保存私聊菜单中…')
+        proxyCall('PUT', '/v2/menu', { menu: { items: clean } }).then(function (r) {
+          setMenuSaving(false)
+          if (!r || !r.ok) {
+            setMenuHint('❌ 保存失败：' + ((r && r.err && r.err.human) || (r && r.error) || '未知'))
+            return
+          }
+          setMenuHint('✅ 私聊底部菜单已保存到 QQ（v' + ((r.data && r.data.version) || '?') + '）')
+          if (r.data && r.data.version) setMenuDraft(function (m) { return Object.assign({}, m, { version: r.data.version }) })
+        }).catch(function (e) { setMenuSaving(false); setMenuHint('❌ 异常：' + e.message) })
+      }
+
+      var nameOfPeer = function (sc, pid) {
+        if (sc === 'group') {
+          for (var gi = 0; gi < knownGroups.length; gi++) {
+            if (knownGroups[gi] && (knownGroups[gi].id === pid || knownGroups[gi].gid === pid)) {
+              return knownGroups[gi].name || ('…' + pid.slice(-6))
+            }
+          }
+        } else {
+          for (var ci = 0; ci < knownC2cs.length; ci++) {
+            if (knownC2cs[ci] && (knownC2cs[ci].peerId === pid || knownC2cs[ci].id === pid)) return knownC2cs[ci].name || ('…' + pid.slice(-6))
+          }
+        }
+        return '…' + String(pid).slice(-6)
+      }
+      var visiblePanels = panels.filter(function (p) { return scopeFilter === 'all' || p.scope === scopeFilter })
+      var qLow = String(cmdQuery || '').trim().toLowerCase()
+      var filteredCmds = commands.filter(function (c) {
+        if (cmdSrc !== 'all' && c.source !== cmdSrc) return false
+        if (!qLow) return true
+        return (c.name || '').toLowerCase().indexOf(qLow) >= 0
+          || (c.description || '').toLowerCase().indexOf(qLow) >= 0
+          || (c.aliases || []).some(function (a) { return String(a).toLowerCase().indexOf(qLow) >= 0 })
+      })
+      var cardSt = { border: '1px solid var(--qqs-border,#e5e7eb)', borderRadius: 12, padding: 12, marginBottom: 12, background: 'var(--qqs-card,#fff)' }
+      var btnSt = { padding: '5px 10px', borderRadius: 8, border: '1px solid var(--qqs-border,#d1d5db)', background: 'var(--qqs-card,#fff)', color: 'var(--qqs-text,#171a21)', cursor: 'pointer', fontSize: 'var(--qqs-fs-sm,12px)' }
+      var btnOk = Object.assign({}, btnSt, { background: '#2563eb', color: '#fff', borderColor: '#2563eb', fontWeight: 600 })
+      var btnNo = Object.assign({}, btnSt, { color: '#dc2626', borderColor: '#fca5a5' })
+      var tagSt = function (bg, fg) { return { display: 'inline-block', padding: '1px 7px', borderRadius: 999, fontSize: 'var(--qqs-fs-xs,11px)', fontWeight: 600, background: bg, color: fg } }
+
+      return h('div', { style: { width: '100%' } },
+        h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, marginBottom: 8 } },
+          h('div', null,
+            h('h2', { style: { margin: 0, fontSize: 'var(--qqs-fs-xl,17px)' } }, '🎛️ 指令面板（QQ 官方 /v2/panels）'),
+            h('div', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: 'var(--qqs-text2,#666)', marginTop: 2 } },
+              '给群聊/私聊配置原生快捷指令入口：每机器人最多 20 个面板，每面板最多 20 项。specific 类型面板可在悬浮球「单会话设置 → 🎛 指令面板」一键绑定到具体群/私聊。')),
+          h('div', { style: { display: 'flex', gap: 6, alignItems: 'center' } },
+            h('span', { style: tagSt('#eef2ff', '#4338ca') }, '配额 ' + panels.length + ' / 20'),
+            h('button', { style: btnSt, disabled: loading, onClick: function () { loadAll(draft && !draft.isNew ? draft.panel_id : undefined) } }, loading ? '加载中…' : '🔄 刷新'),
+            h('button', { style: btnOk, disabled: panels.length >= 20, onClick: startNewPanel }, '➕ 新建指令面板'))),
+        err ? h('div', { style: { padding: '8px 10px', borderRadius: 8, background: '#fef2f2', color: '#b91c1c', fontSize: 'var(--qqs-fs-sm,12px)', marginBottom: 10 } }, '❌ ' + err) : null,
+        hint ? h('div', { style: { padding: '6px 10px', borderRadius: 8, background: '#f0fdf4', color: '#166534', fontSize: 'var(--qqs-fs-sm,12px)', marginBottom: 10 } }, hint) : null,
+
+        // ── 现有面板列表 ──
+        h('div', { style: cardSt },
+          h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', marginBottom: 8 } },
+            h('b', { style: { fontSize: 'var(--qqs-fs-md,13px)' } }, '已有指令面板'),
+            [['all', '全部 (' + panels.length + ')'], ['group', '👥 群聊 (' + panels.filter(function (x) { return x.scope === 'group' }).length + ')'], ['c2c', '👤 私聊 (' + panels.filter(function (x) { return x.scope === 'c2c' }).length + ')']].map(function (f) {
+              var on = scopeFilter === f[0]
+              return h('button', { key: f[0], style: on ? btnOk : btnSt, onClick: function () { setScopeFilter(f[0]) } }, f[1])
+            })),
+          visiblePanels.length === 0
+            ? h('div', { style: { padding: '14px 8px', textAlign: 'center', color: '#888', fontSize: 'var(--qqs-fs-sm,12px)' } },
+                loading ? '正在从 QQ 拉取指令面板…' : '暂无指令面板，点右上角「➕ 新建指令面板」开始配置。')
+            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+                visiblePanels.map(function (p) {
+                  var active = draft && !draft.isNew && draft.panel_id === p.panel_id
+                  var boundCount = p.target_type === 'specific'
+                    ? (p.scope === 'group' ? (p.group_openids || []).length : (p.user_openids || []).length) : 0
+                  return h('div', {
+                    key: p.panel_id,
+                    onClick: function () { openPanelForEdit(p) },
+                    style: {
+                      display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap',
+                      padding: '8px 10px', borderRadius: 10, cursor: 'pointer',
+                      border: '1px solid ' + (active ? '#2563eb' : 'var(--qqs-border,#e5e7eb)'),
+                      background: active ? '#eff6ff' : 'transparent',
+                    },
+                  },
+                    h('span', { style: tagSt(p.scope === 'group' ? '#dbeafe' : '#fce7f3', p.scope === 'group' ? '#1d4ed8' : '#be185d') }, p.scope === 'group' ? '群聊' : '私聊'),
+                    h('span', { style: tagSt(p.target_type === 'all' ? '#fef3c7' : '#dcfce7', p.target_type === 'all' ? '#92400e' : '#166534') }, p.target_type === 'all' ? '全局 all' : '指定 specific'),
+                    h('b', { style: { fontSize: 'var(--qqs-fs-md,13px)' } }, (p.panel && p.panel.remark) || '(未命名面板)'),
+                    h('span', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: '#6b7280', fontFamily: 'monospace' } }, p.panel_id),
+                    h('span', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: '#4b5563' } },
+                      ((p.panel && p.panel.items && p.panel.items.length) || 0) + '/20 项'
+                      + (p.target_type === 'specific' ? ' · 已绑 ' + boundCount + (p.scope === 'group' ? ' 群' : ' 人') : '')),
+                    h('span', { style: { flex: 1 } }),
+                    delConfirm === p.panel_id
+                      ? h('span', { onClick: function (e) { e.stopPropagation() }, style: { display: 'inline-flex', gap: 4 } },
+                          h('button', { style: btnNo, disabled: saving, onClick: function () { deletePanelById(p.panel_id) } }, '确认删除'),
+                          h('button', { style: btnSt, onClick: function () { setDelConfirm('') } }, '取消'))
+                      : h('button', { style: btnNo, onClick: function (e) { e.stopPropagation(); setDelConfirm(p.panel_id) } }, '🗑 删除'))
+                }))),
+
+        // ── 面板精细编辑器 ──
+        draft ? h('div', { style: cardSt },
+          h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, marginBottom: 10 } },
+            h('b', { style: { fontSize: 'var(--qqs-fs-md,14px)' } }, draft.isNew ? '✨ 新建指令面板' : '✏️ 编辑指令面板：' + draft.panel_id),
+            h('div', { style: { display: 'flex', gap: 6 } },
+              h('button', { style: btnOk, disabled: saving, onClick: saveDraftPanel }, saving ? '保存中…' : '💾 保存到 QQ'),
+              h('button', { style: btnSt, onClick: function () { setDraft(null) } }, '关闭编辑'))),
+          // 基础属性行
+          h('div', { style: { display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center', marginBottom: 10 } },
+            h('label', { style: { fontSize: 'var(--qqs-fs-sm,12px)' } }, '场景：',
+              h('select', { className: 'qqs-inp', disabled: !draft.isNew, value: draft.scope, onChange: function (e) { updDraft({ scope: e.target.value }) }, style: { marginLeft: 4 } },
+                h('option', { value: 'group' }, '👥 群聊 (group)'),
+                h('option', { value: 'c2c' }, '👤 私聊 (c2c)'))),
+            h('label', { style: { fontSize: 'var(--qqs-fs-sm,12px)' } }, '作用范围：',
+              h('select', { className: 'qqs-inp', disabled: !draft.isNew, value: draft.target_type, onChange: function (e) { updDraft({ target_type: e.target.value }) }, style: { marginLeft: 4 } },
+                h('option', { value: 'specific' }, '指定群/用户 (specific)'),
+                h('option', { value: 'all' }, '全场景生效 (all)'))),
+            h('label', { style: { fontSize: 'var(--qqs-fs-sm,12px)', flex: 1, minWidth: 200 } }, '面板备注：',
+              h('input', { className: 'qqs-inp', value: draft.remark, maxLength: 255, placeholder: '给开发/自己看，如：群友常用指令、老板运维面板', onChange: function (e) { updDraft({ remark: e.target.value }) }, style: { marginLeft: 4, width: '75%' } }))),
+
+          // 自动探测的斜杠命令挑选器
+          h('div', { style: { background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 10, padding: 10, marginBottom: 12 } },
+            h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', marginBottom: 6 } },
+              h('b', { style: { fontSize: 'var(--qqs-fs-sm,12px)' } }, '🔍 自动探测到的斜杠命令（' + commands.length + ' 个' + (cmdsLive ? ' · 实时在线' : ' · 离线扫描') + '）'),
+              [['all', '全部'], ['builtin', '内置'], ['extension', '扩展']].map(function (t) {
+                return h('button', { key: t[0], style: cmdSrc === t[0] ? btnOk : btnSt, onClick: function () { setCmdSrc(t[0]) } }, t[1])
+              }),
+              h('input', { className: 'qqs-inp', value: cmdQuery, placeholder: '搜命令名或描述…', onChange: function (e) { setCmdQuery(e.target.value) }, style: { flex: 1, minWidth: 140, padding: '3px 8px', fontSize: 'var(--qqs-fs-sm,12px)' } })),
+            h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 6, maxHeight: 160, overflowY: 'auto' } },
+              filteredCmds.length === 0
+                ? h('span', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: '#888' } }, '没有匹配的命令')
+                : filteredCmds.map(function (c) {
+                    return h('button', {
+                      key: c.source + ':' + c.name,
+                      title: (c.description || '') + (c.aliases && c.aliases.length ? '\n别名: ' + c.aliases.map(function (x) { return '/' + x }).join(', ') : ''),
+                      onClick: function () { addDetectedCmd(c) },
+                      style: {
+                        display: 'inline-flex', alignItems: 'center', gap: 4, padding: '4px 8px', borderRadius: 8,
+                        border: '1px solid #cbd5e1', background: '#fff', cursor: 'pointer', fontSize: 'var(--qqs-fs-xs,11px)',
+                      },
+                    },
+                      h('span', { style: { fontWeight: 700, color: '#1d4ed8' } }, '+ /' + c.name),
+                      h('span', { style: tagSt(c.source === 'extension' ? '#f3e8ff' : '#e0f2fe', c.source === 'extension' ? '#6b21a8' : '#0369a1') }, c.source === 'extension' ? '扩展' : '内置'),
+                      c.ownerOnly ? h('span', { style: tagSt('#fef3c7', '#92400e') }, '管') : null)
+                  }))),
+
+          // 面板元素列表（≤20）
+          h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 } },
+            h('b', { style: { fontSize: 'var(--qqs-fs-sm,13px)' } }, '面板元素（' + draft.items.length + ' / 20）'),
+            h('div', { style: { display: 'flex', gap: 6 } },
+              h('button', { style: btnSt, disabled: draft.items.length >= 20, onClick: function () { addBlankItem('command') } }, '➕ 添加指令'),
+              h('button', { style: btnSt, disabled: draft.items.length >= 20, onClick: function () { addBlankItem('link') } }, '🔗 添加链接'))),
+          draft.items.length === 0
+            ? h('div', { style: { padding: 12, textAlign: 'center', color: '#888', fontSize: 'var(--qqs-fs-sm,12px)', border: '1px dashed #cbd5e1', borderRadius: 8 } }, '还没有元素：点上方探测到的命令一键加入，或手动添加')
+            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+                draft.items.map(function (it, idx) {
+                  var nw = wlen(it.name), dw = wlen(it.desc)
+                  return h('div', { key: idx, style: { border: '1px solid #e2e8f0', borderRadius: 8, padding: 8, display: 'flex', flexDirection: 'column', gap: 6 } },
+                    h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' } },
+                      h('span', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: '#64748b', minWidth: 22 } }, '#' + (idx + 1)),
+                      h('select', { className: 'qqs-inp', value: it.type, onChange: function (e) { updItem(idx, { type: e.target.value }) }, style: { width: 86 } },
+                        h('option', { value: 'command' }, '指令'),
+                        h('option', { value: 'link' }, '链接')),
+                      h('input', { className: 'qqs-inp', value: it.name, placeholder: it.type === 'command' ? '/命令名(点击填入输入框)' : '链接标题', onChange: function (e) { updItem(idx, { name: e.target.value }) }, style: { width: 150, borderColor: nw > 14 ? '#dc2626' : undefined } }),
+                      h('span', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: nw > 14 ? '#dc2626' : '#64748b' } }, nw + '/14'),
+                      h('input', { className: 'qqs-inp', value: it.desc, placeholder: '简短描述(≤30字符/15汉字)', onChange: function (e) { updItem(idx, { desc: e.target.value }) }, style: { flex: 1, minWidth: 160, borderColor: dw > 30 ? '#dc2626' : undefined } }),
+                      h('span', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: dw > 30 ? '#dc2626' : '#64748b' } }, dw + '/30'),
+                      h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 'var(--qqs-fs-xs,12px)', cursor: 'pointer', whiteSpace: 'nowrap' } },
+                        h('input', { type: 'checkbox', checked: !!it.only_admin, onChange: function (e) { updItem(idx, { only_admin: e.target.checked }) } }),
+                        '仅管理员'),
+                      h('button', { style: btnSt, disabled: idx === 0, onClick: function () { moveItem(idx, -1) } }, '↑'),
+                      h('button', { style: btnSt, disabled: idx === draft.items.length - 1, onClick: function () { moveItem(idx, 1) } }, '↓'),
+                      h('button', { style: btnNo, onClick: function () { removeItem(idx) } }, '✕')),
+                    it.type === 'link'
+                      ? h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', paddingLeft: 26 } },
+                          h('span', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: '#64748b' } }, '链接 URL:'),
+                          h('input', { className: 'qqs-inp', value: it.link, placeholder: 'https://example.com（必须 https:// 开头）', onChange: function (e) { updItem(idx, { link: e.target.value }) }, style: { flex: 1 } }))
+                      : null)
+                })),
+
+          // specific 关联对象区
+          draft.target_type === 'specific'
+            ? h('div', { style: { marginTop: 12, paddingTop: 10, borderTop: '1px dashed #cbd5e1' } },
+                h('div', { style: { fontSize: 'var(--qqs-fs-sm,12px)', fontWeight: 700, marginBottom: 6 } },
+                  '🎯 生效目标（' + (draft.scope === 'group' ? '指定群' : '指定私聊用户') + '，已关联 ' + (draft.scope === 'group' ? draft.group_openids.length : draft.user_openids.length) + ' 个）'),
+                h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 6 } },
+                  (draft.scope === 'group' ? draft.group_openids : draft.user_openids).length === 0
+                    ? h('span', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: '#888' } }, '暂未绑定任何对象（可在下方添加，或在悬浮球「单会话设置 → 🎛 指令面板」一键绑定）')
+                    : (draft.scope === 'group' ? draft.group_openids : draft.user_openids).map(function (tid) {
+                        return h('span', { key: tid, style: { display: 'inline-flex', alignItems: 'center', gap: 4, padding: '2px 8px', borderRadius: 999, background: '#f1f5f9', fontSize: 'var(--qqs-fs-xs,11px)' } },
+                          nameOfPeer(draft.scope, tid) + ' (' + tid.slice(-6) + ')',
+                          h('button', { disabled: targetBusy, onClick: function () { mutateTarget('del', tid) }, style: { border: 'none', background: 'transparent', color: '#dc2626', cursor: 'pointer', padding: 0, fontWeight: 700 } }, '×'))
+                      })),
+                h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' } },
+                  h('select', { className: 'qqs-inp', value: targetPick, onChange: function (e) { setTargetPick(e.target.value) }, style: { minWidth: 200 } },
+                    h('option', { value: '' }, '从已知列表选择' + (draft.scope === 'group' ? '群' : '私聊') + '…'),
+                    (draft.scope === 'group' ? knownGroups : knownC2cs).map(function (it) {
+                      var pid = draft.scope === 'group' ? (it.id || it.gid) : (it.peerId || it.id)
+                      return h('option', { key: pid, value: pid }, (it.name || pid) + ' (' + String(pid).slice(-6) + ')')
+                    })),
+                  h('input', { className: 'qqs-inp', value: targetPick, placeholder: '或直接粘贴 openid', onChange: function (e) { setTargetPick(e.target.value) }, style: { width: 220 } }),
+                  h('button', { style: btnOk, disabled: targetBusy || !targetPick.trim(), onClick: function () { mutateTarget('add', targetPick) } }, draft.isNew ? '➕ 加入待绑定列表' : '➕ 立即绑定到 QQ')))
+            : null) : null,
+
+        // ── 可折叠：私聊全局自定义菜单（/v2/menu）──
+        h('div', { style: cardSt },
+          h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', cursor: 'pointer' }, onClick: function () { setMenuOpen(!menuOpen) } },
+            h('div', null,
+              h('b', { style: { fontSize: 'var(--qqs-fs-md,13px)' } }, (menuOpen ? '▾ ' : '▸ ') + '💬 私聊底部自定义菜单（/v2/menu · 仅私聊全局生效）'),
+              h('span', { style: { marginLeft: 8, fontSize: 'var(--qqs-fs-xs,11px)', color: '#6b7280' } }, (menuDraft.items || []).length + ' / 10 项 · v' + (menuDraft.version || 0)))),
+          menuOpen ? h('div', { style: { marginTop: 10 } },
+            h('div', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: '#666', marginBottom: 8 } },
+              '展示在私聊输入框底部，对所有私聊用户全局生效（最多 10 项，每项名称 ≤ 10 字符 / 5 汉字；频率限制 5 QPM）。'),
+            menuHint ? h('div', { style: { padding: '5px 8px', borderRadius: 6, background: '#f8fafc', fontSize: 'var(--qqs-fs-xs,12px)', marginBottom: 8 } }, menuHint) : null,
+            (menuDraft.items || []).map(function (mi, idx) {
+              return h('div', { key: idx, style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginBottom: 6, padding: 6, border: '1px solid #e2e8f0', borderRadius: 8 } },
+                h('select', { className: 'qqs-inp', value: mi.type || 'send_message', onChange: function (e) {
+                  var next = menuDraft.items.slice(); next[idx] = Object.assign({}, mi, { type: e.target.value }); setMenuDraft(Object.assign({}, menuDraft, { items: next }))
+                } },
+                  h('option', { value: 'send_message' }, '发送消息'),
+                  h('option', { value: 'link' }, '跳转链接'),
+                  h('option', { value: 'switch' }, '开关')),
+                h('input', { className: 'qqs-inp', value: mi.name || '', placeholder: '按钮名(≤10字符)', style: { width: 120 }, onChange: function (e) {
+                  var next = menuDraft.items.slice(); next[idx] = Object.assign({}, mi, { name: e.target.value }); setMenuDraft(Object.assign({}, menuDraft, { items: next }))
+                } }),
+                (mi.type || 'send_message') === 'send_message'
+                  ? h('input', { className: 'qqs-inp', value: mi.send_message || '', placeholder: '填入输入框的内容，如 /help', style: { flex: 1, minWidth: 160 }, onChange: function (e) {
+                      var next = menuDraft.items.slice(); next[idx] = Object.assign({}, mi, { send_message: e.target.value }); setMenuDraft(Object.assign({}, menuDraft, { items: next }))
+                    } })
+                  : mi.type === 'link'
+                    ? h('input', { className: 'qqs-inp', value: mi.link || '', placeholder: 'https://...', style: { flex: 1, minWidth: 160 }, onChange: function (e) {
+                        var next = menuDraft.items.slice(); next[idx] = Object.assign({}, mi, { link: e.target.value }); setMenuDraft(Object.assign({}, menuDraft, { items: next }))
+                      } })
+                    : h('span', { style: { display: 'inline-flex', gap: 6, flex: 1, alignItems: 'center' } },
+                        h('input', { className: 'qqs-inp', value: (mi.switch && mi.switch.switch_id) || '', placeholder: 'switch_id（如 search）', style: { width: 150 }, onChange: function (e) {
+                          var next = menuDraft.items.slice(); next[idx] = Object.assign({}, mi, { switch: Object.assign({}, mi.switch || {}, { switch_id: e.target.value }) }); setMenuDraft(Object.assign({}, menuDraft, { items: next }))
+                        } }),
+                        h('label', { style: { fontSize: 'var(--qqs-fs-xs,12px)' } },
+                          h('input', { type: 'checkbox', checked: !!(mi.switch && mi.switch.default), onChange: function (e) {
+                            var next = menuDraft.items.slice(); next[idx] = Object.assign({}, mi, { switch: Object.assign({}, mi.switch || {}, { default: e.target.checked }) }); setMenuDraft(Object.assign({}, menuDraft, { items: next }))
+                          } }), ' 默认开')),
+                h('button', { style: btnNo, onClick: function () {
+                  var next = menuDraft.items.slice(); next.splice(idx, 1); setMenuDraft(Object.assign({}, menuDraft, { items: next }))
+                } }, '✕'))
+            }),
+            h('div', { style: { display: 'flex', gap: 8, marginTop: 8 } },
+              h('button', { style: btnSt, disabled: (menuDraft.items || []).length >= 10, onClick: function () {
+                setMenuDraft(Object.assign({}, menuDraft, { items: (menuDraft.items || []).concat([{ name: '帮助', type: 'send_message', send_message: '/help' }]) }))
+              } }, '➕ 添加菜单项'),
+              h('button', { style: btnOk, disabled: menuSaving, onClick: saveMenuToQq }, menuSaving ? '保存中…' : '💾 保存私聊菜单到 QQ'))) : null))
+    }
+
     // ── 单入口壳: 设置 / 表情包图库 / 定时任务 三个胶囊 tab 页内切换 ──
     var TAB_KEY = 'qqs-home-tab'
     var ACCT_KEY = 'qqs-acct'
@@ -2962,6 +3530,7 @@ window.__ModuleLoader__.load({
       // key=账号: 切号即强制子页整页重挂(清掉旧账号 state, 全部重新拉取)
       var subKey = ac ? ac.id : 'main'
       var sub = tab === 'visibility' ? h(VisibilityPage, { key: subKey, acct: acctx })
+        : tab === 'panels' ? h(PanelsPage, { key: subKey, acct: acctx })
         : tab === 'extpanel' ? h('div', { className: 'qqs-extpanel-host' }, h(ExtPanel, { key: 'extpanel' }))
         : tab === 'gallery' ? h(GalleryPage, { key: subKey, close: props && props.close, acct: acctx })
         : tab === 'timers' ? h(TimersPage, { key: subKey, close: props && props.close, acct: acctx })
@@ -3052,7 +3621,7 @@ window.__ModuleLoader__.load({
           // 内置四页 + 扩展页签（2026-10-26）：扩展 tab 用青蓝色区分，放在最右边。
           // 容器从「四个 flex:1 平分」改成「按钮 flex:0 0 auto + 容器横向可滑」——
           // 否则扩展一多，按钮会被压成一条缝（这跟 .dk-tab 那套是同一个道理）。
-          [['settings', '设置', '#ff5d5d'], ['gallery', '表情包图库', '#ffd97a'], ['timers', '定时任务', '#5b9dff'], ['accounts', '账号与预设', '#b197fc'], ['visibility', '工具与界面', '#7dd3fc'], ['extpanel', '扩展功能', '#38bdf8']]
+          [['settings', '设置', '#ff5d5d'], ['gallery', '表情包图库', '#ffd97a'], ['timers', '定时任务', '#5b9dff'], ['accounts', '账号与预设', '#b197fc'], ['visibility', '工具与界面', '#7dd3fc'], ['panels', '指令面板', '#34d399'], ['extpanel', '扩展功能', '#38bdf8']]
             .concat(extTabs.map(function (x) { return ['ext:' + x.extId, x.title, '#38bdf8'] }))
             .map(function (t) {
             var on = tab === t[0]
@@ -3060,7 +3629,7 @@ window.__ModuleLoader__.load({
             var col = t[2]
             if (QQS_V2) {
               // v2：分段式页签（图标在上、短名在下），去掉霓虹发光胶囊
-              var HT = { settings: ['⚙️', '设置'], gallery: ['🖼️', '表情包'], timers: ['⏰', '定时'], accounts: ['👤', '账号'], visibility: ['🧰', '工具'], extpanel: ['🧩', '扩展'] }[t[0]] || ['🔌', t[1]]
+              var HT = { settings: ['⚙️', '设置'], gallery: ['🖼️', '表情包'], timers: ['⏰', '定时'], accounts: ['👤', '账号'], visibility: ['🧰', '工具'], panels: ['🎛️', '指令面板'], extpanel: ['🧩', '扩展'] }[t[0]] || ['🔌', t[1]]
               return h('button', { key: t[0], role: 'tab', 'aria-selected': on, title: t[1], className: 'qqs-htab' + (on ? ' on' : ''), onClick: function () { choose(t[0]) } },
                 h('span', { className: 'qqs-htab-ico' }, HT[0]),
                 h('span', { className: 'qqs-htab-txt' }, HT[1]),
@@ -6619,7 +7188,7 @@ function ensureV2Css() {
       function sessionSubTabs() {
         var st = state.stTab || 'lm'
         return '<div class="dk-row" style="gap:4px;margin:4px 0 6px;flex-wrap:wrap;border-bottom:1px dashed #e2d9ff;padding-bottom:6px">'
-          + [['lm', '🧠 智能回复'], ['cl', '🚫 无上下文'], ['sp', '📝 群守则'], ['tl', '🧩 工具精简'], ['blank', '📄 空白样板(备用)']]
+          + [['lm', '🧠 智能回复'], ['cl', '🚫 无上下文'], ['sp', '📝 群守则'], ['tl', '🧩 工具精简'], ['pm', '🎛 指令面板'], ['blank', '📄 空白样板(备用)']]
             .map(function (s) {
               return '<button class="dk-btn' + (st === s[0] ? ' on' : '') + '" data-sttab="' + s[0] + '">' + s[1] + '</button>'
             }).join('')
@@ -7112,6 +7681,67 @@ function ensureV2Css() {
               + '<button class="dk-btn" id="dk-tl-clear"' + (tlDisabled ? ' disabled' : '') + '>🗑 恢复跟随全局</button>'
               + '<span class="dk-msg" id="dk-tl-hint" style="color:#2f9e44"></span></div>'
             body += '<div class="dk-msg" style="line-height:1.5;color:#888">⚠️ 只对<b>新开</b>的会话生效：已存在的老会话（哪怕同群）保持它建档时的设置（不改它的缓存）。</div>'
+          } else if (st === 'pm') {
+            var pmTarget = curPeerForPm()
+            var pmScopeLabel = pmTarget.scope === 'c2c' ? '私聊' : '群聊'
+            var pmKeyNow = (curNsForSp() || '') + '|' + pmTarget.scope + '|' + (pmTarget.peerId || '')
+            var pmData = (state.dockPanels && state.dockPanels.key === pmKeyNow) ? state.dockPanels : null
+            var bsKeyNow = (curNsForSp() || '') + '|' + (pmTarget.peerId || '')
+            var bsData = (pmTarget.scope === 'group' && state.dockBotState && state.dockBotState.key === bsKeyNow) ? state.dockBotState : null
+            body += '<div class="dk-row" style="font-weight:700;font-size:var(--qqs-fs-md,13px);margin:4px 0 2px">🎛 本会话指令面板（specific 定向绑定）</div>'
+            body += '<div class="dk-row" style="gap:6px;align-items:center;flex-wrap:wrap">'
+              + '<span class="dk-msg" style="flex:1">作用对象：<b>' + esc(pmTarget.label) + '</b>（仅展示 <b>' + pmScopeLabel + '</b> 场景的 specific 面板）</span>'
+              + '<button class="dk-btn" id="dk-pm-refresh">🔄 刷新</button></div>'
+            // 群聊时同步展示本群机器人权限体检状态（与注入 AI 的 qqbot:session-kind 同源）
+            if (pmTarget.scope === 'group' && pmTarget.peerId) {
+              body += '<div style="background:#f8f6ff;border:1px solid #e6ddff;border-radius:8px;padding:6px 8px;margin:4px 0;font-size:var(--qqs-fs-xs,11px);line-height:1.6">'
+                + '<b>🩺 机器人本群状态：</b>'
+                + (bsData && bsData.state ? formatDockBotStateHtml(bsData.state) : (bsData && bsData.err ? '<span style="color:#c23131">' + esc(bsData.err) + '</span>' : '<span style="color:#888">读取中…</span>'))
+                + ' <button class="dk-btn" id="dk-pm-bs-refresh" style="padding:1px 6px;font-size:11px;margin-left:4px">刷新状态</button></div>'
+            }
+            if (!pmTarget.peerId) {
+              body += '<div class="dk-empty">未命中当前 QQ 会话：请把顶栏切到对应群/私聊，或先在聊天页选一个群。</div>'
+            } else if (!pmData || pmData.loading) {
+              body += '<div class="dk-empty">正在拉取 ' + pmScopeLabel + ' 指令面板…</div>'
+            } else if (pmData.err) {
+              body += '<div class="dk-empty" style="color:#c23131">❌ ' + esc(pmData.err) + '</div>'
+            } else {
+              var allScopePanels = (pmData.panels || []).filter(function (p) { return p && p.scope === pmTarget.scope })
+              var globalPanels = allScopePanels.filter(function (p) { return p.target_type === 'all' })
+              var specPanels = allScopePanels.filter(function (p) { return p.target_type === 'specific' })
+              if (globalPanels.length) {
+                body += '<div class="dk-msg" style="font-size:var(--qqs-fs-xs,11px);color:#6b7280;margin:2px 0">ℹ️ 当前有 ' + globalPanels.length + ' 个全局（all）' + pmScopeLabel + '面板默认生效：'
+                  + globalPanels.map(function (p) { return esc((p.panel && p.panel.remark) || p.panel_id) }).join('、') + '</div>'
+              }
+              if (!specPanels.length) {
+                body += '<div class="dk-empty">还没有 ' + pmScopeLabel + ' 的 specific 指令面板。<br>可到「QQ 机器人设置 → 🎛️ 指令面板」创建，或直接点下方「🤖 让 AI 帮配指令面板」。</div>'
+              } else {
+                body += '<div class="dk-list" style="max-height:28vh;margin:4px 0">'
+                specPanels.forEach(function (p) {
+                  var list = pmTarget.scope === 'group' ? (p.group_openids || []) : (p.user_openids || [])
+                  var bound = list.indexOf(pmTarget.peerId) >= 0
+                  var items = (p.panel && Array.isArray(p.panel.items)) ? p.panel.items : []
+                  var preview = items.slice(0, 6).map(function (it) { return esc(it.name) + (it.only_admin ? '(管)' : '') }).join(' · ') + (items.length > 6 ? ' …' : '')
+                  body += '<div class="dk-item" style="align-items:flex-start;gap:8px;padding:6px 8px;border:1px solid ' + (bound ? '#86efac' : '#ece8fb') + ';border-radius:8px;margin-bottom:4px;background:' + (bound ? '#f0fdf4' : 'transparent') + '">'
+                    + '<div style="flex:1;min-width:0">'
+                    + '<div style="font-weight:700;font-size:var(--qqs-fs-sm,12px)">' + esc((p.panel && p.panel.remark) || p.panel_id) + (bound ? ' <span style="color:#16a34a">✅ 已绑定本会话</span>' : '') + '</div>'
+                    + '<div style="font-size:var(--qqs-fs-xs,11px);color:#666;margin-top:2px">' + items.length + ' 项：' + (preview || '(空)') + '</div>'
+                    + '</div>'
+                    + '<button class="dk-btn ' + (bound ? 'no' : 'ok') + '" data-pmbind="' + esc(p.panel_id) + '" data-pmop="' + (bound ? 'del' : 'add') + '">' + (bound ? '取消绑定' : '➕ 绑定本会话') + '</button>'
+                    + '</div>'
+                })
+                body += '</div>'
+              }
+            }
+            body += '<div class="dk-msg" id="dk-pm-hint" style="color:#2f9e44;margin:2px 0"></div>'
+            body += '<div style="border-top:1px dashed #e2d9ff;margin-top:8px;padding-top:8px">'
+              + '<div class="dk-row" style="font-weight:700;font-size:var(--qqs-fs-sm,12px);color:#4a3a9f">🤖 让 AI 帮配指令面板（同时给本会话注册 qq_panel_manage 工具）</div>'
+              + '<div class="dk-row" style="margin:3px 0"><textarea id="dk-pm-req" rows="2" placeholder="可选：直接写需求（如：帮我给本群配个群友常用面板，含 /help /botplay /ping，管理员多加 /model）；留空则让 AI 先给出推荐方案。" style="flex:1;box-sizing:border-box;font-size:var(--qqs-fs-sm,12px);padding:5px 7px;border:1px solid #ddd;border-radius:6px;resize:vertical">' + esc(state.pmAiReq || '') + '</textarea></div>'
+              + '<div class="dk-row" style="gap:8px;align-items:center">'
+              + '<button class="dk-btn ok" id="dk-pm-ai">' + '🤖 让 AI 帮配指令面板</button>'
+              + '<span class="dk-msg" style="flex:1;font-size:var(--qqs-fs-xs,11px);color:#888">等效斜杠命令：群/私聊直接发 <code>/panel [需求]</code>（仅主人）</span></div>'
+              + '<div class="dk-msg" id="dk-pm-aihint" style="color:#2f9e44;margin:2px 0"></div>'
+              + '</div>'
           } else if (st === 'blank') {
             body += '<div style="border:1px dashed #cfc7ee;border-radius:8px;padding:20px 14px;margin:8px 0;text-align:center;line-height:2">'
               + '<div style="font-size:var(--qqs-fs-lg,15px);font-weight:700">📄 空白样板</div>'
@@ -7978,7 +8608,149 @@ function ensureV2Css() {
         })
       }
 
+      // ── 🎛 单会话指令面板（specific 定向绑定 + 群内状态体检 + 让 AI 帮配）──
+      var _pmReqSeq = 0
+      var _bsReqSeq = 0
+      function curPeerForPm() {
+        var hit = state.detectedHit
+        if (hit && hit.peerId) {
+          var sc = hit.scope === 'c2c' ? 'c2c' : 'group'
+          var nm = hit.name || ('…' + String(hit.peerId).slice(-6))
+          return { scope: sc, peerId: String(hit.peerId), label: (sc === 'c2c' ? '私聊「' : '群「') + nm + '」' }
+        }
+        var gid = ''
+        try { gid = curHitGid() || '' } catch (e) {}
+        if (!gid) gid = state.gid || ''
+        if (gid) return { scope: 'group', peerId: String(gid), label: '群「…' + String(gid).slice(-6) + '」' }
+        return { scope: 'group', peerId: '', label: '(未选中会话)' }
+      }
+      function formatDockBotStateHtml(s) {
+        if (!s || typeof s !== 'object') return ''
+        var roleMap = { owner: '群主', admin: '管理员', member: '普通成员' }
+        var recvMap = { all: '全量消息', only_mention: '仅@机器人', mention_and_context: '@及上下文' }
+        var permMap = { remove_member: '移除成员', recall_others_message: '撤回他人', at_all_members: '@全体' }
+        var parts = []
+        if (s.member_role) parts.push('角色=' + esc(roleMap[s.member_role] || s.member_role))
+        if (Array.isArray(s.admin_permissions) && s.admin_permissions.length) {
+          var ps = s.admin_permissions.map(function (p) {
+            return esc(permMap[p.permission] || p.permission) + '=' + (p.group_authorized ? '开' : '关')
+          })
+          parts.push('授权[' + ps.join(' / ') + ']')
+        }
+        if (s.recv_msg_setting) parts.push('收消息=' + esc(recvMap[s.recv_msg_setting] || s.recv_msg_setting))
+        if (typeof s.allow_proactive_msg === 'boolean') parts.push('主动推送=' + (s.allow_proactive_msg ? '开' : '关'))
+        return parts.join(' · ') || '已查询'
+      }
+      function loadDockPanels(force) {
+        var t = curPeerForPm()
+        var reqNs = curNsForSp()
+        var key = (reqNs || '') + '|' + t.scope + '|' + (t.peerId || '')
+        if (!t.peerId) return
+        if (!force && state.dockPanels && state.dockPanels.key === key && (state.dockPanels.loaded || state.dockPanels.loading)) return
+        var seq = ++_pmReqSeq
+        state.dockPanels = { key: key, loading: true, loaded: false, panels: [], err: '' }
+        var qs = (reqNs ? 'ns=' + encodeURIComponent(reqNs) + '&' : '') + 'scope=' + encodeURIComponent(t.scope) + '&withTargets=1'
+        fetch('api/qqbot-settings/panels/overview?' + qs).then(function (r) { return r.json() }).then(function (d) {
+          if (seq !== _pmReqSeq || curNsForSp() !== reqNs) return
+          if (!d || !d.ok) {
+            state.dockPanels = { key: key, loading: false, loaded: true, panels: [], err: (d && (d.error || (d.err && d.err.human))) || '拉取失败' }
+          } else {
+            state.dockPanels = { key: key, loading: false, loaded: true, panels: Array.isArray(d.panels) ? d.panels : [], err: '' }
+          }
+          if (open && state.tab === 'session' && (state.stTab || 'lm') === 'pm') paintBody()
+        }).catch(function (e) {
+          if (seq !== _pmReqSeq || curNsForSp() !== reqNs) return
+          state.dockPanels = { key: key, loading: false, loaded: true, panels: [], err: e.message || '网络异常' }
+          if (open && state.tab === 'session' && (state.stTab || 'lm') === 'pm') paintBody()
+        })
+      }
+      function loadDockBotState(force) {
+        var t = curPeerForPm()
+        if (t.scope !== 'group' || !t.peerId) return
+        var reqNs = curNsForSp()
+        var key = (reqNs || '') + '|' + t.peerId
+        if (!force && state.dockBotState && state.dockBotState.key === key && (state.dockBotState.loaded || state.dockBotState.loading)) return
+        var seq = ++_bsReqSeq
+        state.dockBotState = { key: key, loading: true, loaded: false, state: null, err: '' }
+        var qs = (reqNs ? 'ns=' + encodeURIComponent(reqNs) + '&' : '') + 'gid=' + encodeURIComponent(t.peerId) + (force ? '&force=1' : '')
+        fetch('api/qqbot-settings/group/bot-state?' + qs).then(function (r) { return r.json() }).then(function (d) {
+          if (seq !== _bsReqSeq || curNsForSp() !== reqNs) return
+          state.dockBotState = (d && d.ok && d.state)
+            ? { key: key, loading: false, loaded: true, state: d.state, err: '' }
+            : { key: key, loading: false, loaded: true, state: null, err: (d && d.error) || '暂不可查' }
+          if (open && state.tab === 'session' && (state.stTab || 'lm') === 'pm') paintBody()
+        }).catch(function () {
+          if (seq !== _bsReqSeq || curNsForSp() !== reqNs) return
+          state.dockBotState = { key: key, loading: false, loaded: true, state: null, err: '网络异常' }
+          if (open && state.tab === 'session' && (state.stTab || 'lm') === 'pm') paintBody()
+        })
+      }
+      function bindDockPanelsEvents() {
+        if (!panel) return
+        var refB = panel.querySelector('#dk-pm-refresh')
+        if (refB) refB.onclick = function () { loadDockPanels(true) }
+        var bsRefB = panel.querySelector('#dk-pm-bs-refresh')
+        if (bsRefB) bsRefB.onclick = function () { loadDockBotState(true) }
+        panel.querySelectorAll('[data-pmbind]').forEach(function (btn) {
+          btn.onclick = function () {
+            var pid = btn.getAttribute('data-pmbind')
+            var op = btn.getAttribute('data-pmop') || 'add'
+            var t = curPeerForPm()
+            var reqNs = curNsForSp()
+            var hEl = panel.querySelector('#dk-pm-hint')
+            if (!pid || !t.peerId) return
+            btn.disabled = true
+            if (hEl) { hEl.style.color = '#666'; hEl.textContent = (op === 'add' ? '绑定' : '解绑') + '中…' }
+            var body = { op: op }
+            if (t.scope === 'group') body.group_openids = [t.peerId]
+            else body.user_openids = [t.peerId]
+            fetch('api/qqbot-settings/qq/proxy', {
+              method: 'POST', headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ ns: reqNs || undefined, method: 'PUT', path: '/v2/panels/' + encodeURIComponent(pid) + '/target', body: body }),
+            }).then(function (r) { return r.json() }).then(function (d) {
+              if (!d || !d.ok) {
+                btn.disabled = false
+                if (hEl) { hEl.style.color = '#c23131'; hEl.textContent = '❌ 失败：' + ((d && d.err && d.err.human) || (d && d.error) || '未知') }
+                return
+              }
+              if (hEl) { hEl.style.color = '#2f9e44'; hEl.textContent = '✅ 已' + (op === 'add' ? '绑定到' : '从本会话解绑') }
+              loadDockPanels(true)
+            }).catch(function (e) {
+              btn.disabled = false
+              if (hEl) { hEl.style.color = '#c23131'; hEl.textContent = '❌ 异常：' + e.message }
+            })
+          }
+        })
+        var aiB = panel.querySelector('#dk-pm-ai')
+        if (aiB) aiB.onclick = function () {
+          var t = curPeerForPm()
+          var reqNs = curNsForSp()
+          var ah = panel.querySelector('#dk-pm-aihint')
+          var ta = panel.querySelector('#dk-pm-req')
+          var reqText = ta ? String(ta.value || '').trim() : String(state.pmAiReq || '').trim()
+          if (!t.peerId) { if (ah) { ah.style.color = '#c23131'; ah.textContent = '请先选中一个群或私聊会话' }; return }
+          aiB.disabled = true
+          if (ah) { ah.style.color = '#666'; ah.textContent = '正在给本会话注册面板工具并唤醒 AI…' }
+          fetch('api/qqbot-settings/panels/let-ai-configure', {
+            method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ ns: reqNs || undefined, scope: t.scope, peerId: t.peerId, requirement: reqText }),
+          }).then(function (r) { return r.json() }).then(function (d) {
+            aiB.disabled = false
+            if (ah) {
+              ah.style.color = (d && d.ok) ? '#2f9e44' : '#c23131'
+              ah.textContent = (d && d.ok) ? ('✓ ' + (d.msg || '已唤醒 AI')) : ('✗ ' + ((d && (d.msg || d.error)) || '唤醒失败'))
+            }
+          }).catch(function (e) {
+            aiB.disabled = false
+            if (ah) { ah.style.color = '#c23131'; ah.textContent = '✗ 异常：' + e.message }
+          })
+        }
+      }
+
       function bindBodyEvents() {
+        // ── 🎛 单会话指令面板绑定与 AI 唤醒 ──
+        var pmReq = panel.querySelector('#dk-pm-req')
+        if (pmReq) pmReq.oninput = function (e) { state.pmAiReq = e.target.value }
         // ── 📝 单会话群守则（2026-12-14 需求 B）──
         // 照抄本文件既有模式：paintBody() 渲染完 → bindBodyEvents() 统一绑事件。
         var spSave = panel.querySelector('#dk-sp-save')
@@ -8091,6 +8863,7 @@ function ensureV2Css() {
         if (state.tab === 'session' && (state.stTab || 'lm') === 'cl') loadCtxless()
         if (state.tab === 'session' && (state.stTab || 'lm') === 'sp') loadSessionPrompt()
         if (state.tab === 'session' && (state.stTab || 'lm') === 'tl') loadSessionSlim()
+        if (state.tab === 'session' && (state.stTab || 'lm') === 'pm') { bindDockPanelsEvents(); loadDockPanels(false); loadDockBotState(false) }
         // 🔨 锤子 · 子标签 + 踢人页按钮（2026-10-02）
         panel.querySelectorAll('[data-hsub]').forEach(function (sb) {
           sb.onclick = function () {

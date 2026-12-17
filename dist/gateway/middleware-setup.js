@@ -10,6 +10,7 @@ import { prefetchQuoteImages } from '../transport/quote-images.js';
 import { stickerCapture } from '../middleware/sticker-capture.js';
 import { getHistoryStore, historyGroupKey } from '../features/history-store.js';
 import { loadExtensionCommands } from '../features/extension-store.js';
+import { publishCommandCatalog } from '../features/panel-manager.js';
 import { registerExtCommandReloader, registerExtInboundReloader } from '../features/ext-reload.js';
 // ★ 2026-10-16 出站扩展（第六套扩展点）：配置 + 首次装载 + 给其他扩展用的"出站操控器"
 import { configureOutboundExtensions, installOutboundApi, reloadOutboundExtensions } from '../features/ext-outbound.js';
@@ -202,7 +203,8 @@ onDispose) {
     /** 重扫扩展目录 + 重建命令表；首次启动与热重载走同一条路，避免两套逻辑漂移 */
     const rebuildCommandTable = async () => {
         const ext = await loadExtensionCommands(dataRootOf(config), logger);
-        const all = [...buildCommandList({ manager, config }), ...ext];
+        const builtin = buildCommandList({ manager, config });
+        const all = [...builtin, ...ext];
         cmdList.length = 0;
         cmdList.push(...all);
         cmdMap.clear();
@@ -211,6 +213,7 @@ onDispose) {
             for (const n of names)
                 cmdMap.set(String(n).toLowerCase(), c);
         }
+        publishCommandCatalog(String(config.settingsNs ?? '').trim() || 'im-qqbot', builtin, ext);
         const names = Array.from(new Set(ext.flatMap((c) => (Array.isArray(c.name) ? c.name : [c.name])).map(String)));
         if (names.length > 0) {
             logger.info(`[im-qqbot] 用户扩展命令已加载: ${names.length} 个 → ${names.map((n) => '/' + n).join(', ')}`);

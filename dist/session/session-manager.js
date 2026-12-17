@@ -26,6 +26,7 @@ import { SessionId } from '@deepseek-ai/dsh-session';
 import { FIXED_CHANNEL_CONTEXT, REFERENCE_CONTEXT } from '../config.js';
 import { LATEX_HINT_BLOCK } from '../config.js';
 import { describeSessionKind, buildSessionKindHint } from '../features/session-kind.js';
+import { ensurePanelToolOnAgent } from '../features/panel-manager.js';
 import { takePendingMemo, recallLines } from '../features/people-memo.js';
 import { isContextlessActive, contextlessSmartOf, contextlessMemoMaxOf, contextlessWindowOf, getContextless, listContextless } from '../features/contextless-store.js';
 import { contextlessSegmentOf, contextlessSegmentKeepOf, contextlessSegmentScoreMinOf } from '../features/contextless-store.js';
@@ -1881,9 +1882,43 @@ export class SessionManager {
                 this.syncScopedToolsOnClaim(record.agent);
             }
             catch { /* 失败不影响建会话 */ }
+            try {
+                this.attachPanelToolIfEnabled(record);
+            }
+            catch { /* 失败不影响建会话 */ }
         }
         catch { /* 注册失败不影响建会话 */ }
         return record;
+    }
+    /** 已按需开启指令面板配置工具 `qq_panel_manage` 的会话（`${scope}:${peerId}`，不污染其他会话） */
+    panelToolPeers = new Set();
+    /** 按会话启用一次 `qq_panel_manage` 工具（由 Dock 按钮或 /panel 命令触发） */
+    enablePanelToolForPeer(scope, peerId) {
+        const sc = scope === 'c2c' ? 'c2c' : 'group';
+        const pid = String(peerId ?? '').trim();
+        if (!pid)
+            return false;
+        this.panelToolPeers.add(`${sc}:${pid}`);
+        const rec = this.findByPeer(sc, pid);
+        if (!rec)
+            return true; // 会话尚未建好，getOrCreate / claimed 时自动挂上
+        return this.attachPanelToolIfEnabled(rec);
+    }
+    attachPanelToolIfEnabled(rec, extraCtx) {
+        if (!rec)
+            return false;
+        const sc = rec.scope === 'c2c' ? 'c2c' : 'group';
+        const pid = String(rec.peerId ?? '').trim();
+        if (!pid || !this.panelToolPeers.has(`${sc}:${pid}`))
+            return false;
+        const ns = String(this.config.settingsNs ?? '').trim() || 'im-qqbot';
+        const agCtx = rec.agent?.ctx;
+        return ensurePanelToolOnAgent([extraCtx, agCtx, rec.agentCtx], {
+            ns,
+            scope: sc,
+            peerId: pid,
+            getApiClient: () => this.mediaApi ?? this.groupAdmin,
+        });
     }
     /**
      * 2026-09-11: 把 QQ 侧 override 路由应用到 agent.options。
@@ -2465,6 +2500,10 @@ export class SessionManager {
                     if (recC?.agentCtx && recC.agentCtx !== ctxC) {
                         void mountChannelTools(recC.agentCtx, { dataRoot: this.resolveDataRootSmart(), cwd: String(this.config.cwd ?? ''), config: this.config });
                     }
+                    try {
+                        this.attachPanelToolIfEnabled(recC, ctxC);
+                    }
+                    catch { /* ignore */ }
                 }
             }
             catch { /* ignore */ }
@@ -3846,13 +3885,22 @@ export class SessionManager {
                 if (this.config.sessionKindHint !== false && _kindParts) {
                     const KIND = 'qqbot:session-kind';
                     const info = describeSessionKind(dataRootOf(this.config), String(this.config.appId ?? ''), _kindParts.scope, _kindParts.peerId, recMemo ? recMemo.peerName : undefined);
+                    // 群聊同步附带缓存的 bot_state（角色 / 3 项管理员授权 / 收消息模式 / 主动推送）；
+                    // 未命中缓存时后台异步预取，绝不在当前回合等网络；权限事件到达时 bootstrap 会失效缓存自动刷新。
+                    if (info.kind === 'group') {
+                        const stateApi = this.mediaApi ?? this.groupAdmin;
+                        const cachedState = stateApi?.peekBotState?.(_kindParts.peerId);
+                        if (cachedState) {
+                            info.botState = cachedState;
+                        }
+                        else if (stateApi && typeof stateApi.getBotState === 'function') {
+                            void stateApi.getBotState(_kindParts.peerId).catch(() => undefined);
+                        }
+                    }
                     const _kindInBatch = dec.messages.some((m) => m?.source?.kind === KIND);
-                    // ★ 名字是**后来**才从 API 拿到的，首次注入往往是"群名未取到"。
-                    //   所以判重不只看"有没有注入过"，还要看**有没有注入过带名字的版本**：
-                    //   现在拿到名字了就再补一条（之后不再重复）。
-                    // ★ CodeRabbit：判重只看**最新一条**会话类型提示。
-                    //   名字变来变去（甲 → 乙 → 甲）时，扫任意一条命中会让"最新的乙"继续留在上下文里，
-                    //   模型看到的群名就是过期的。所以扫完全部，留下最后一条的文本再比。
+                    // ★ 名字与群内状态（bot_state）可能是异步预取或角色变更后才更新的。
+                    //   判重只看最新一条会话类型提示：只要当前生成的 desiredHint 文本与最新一条一致就不重复注，
+                    //   名字或群角色/权限发生变化时才补注一条（既保 Prefix Cache，又能让 AI 及时感知最新状态）。
                     let _lastHintText = '';
                     if (agent?.session?.surface?.nodes && agent.session.eventAt) {
                         for (const seq of agent.session.surface.nodes) {
@@ -3867,15 +3915,22 @@ export class SessionManager {
                                     : '';
                         }
                     }
-                    const need = info.name ? !_lastHintText.includes(info.name) : _lastHintText === '';
+                    const desiredHint = buildSessionKindHint(info);
+                    // 防缓存过期回退抖动：若上一条已包含群内状态且名字未变，仅因 5 分钟 TTL 过期暂时没拿到 botState 时不降级重注
+                    const onlyStateCacheExpired = _lastHintText !== ''
+                        && info.kind === 'group'
+                        && !info.botState
+                        && _lastHintText.includes('[群内状态]')
+                        && (!info.name || _lastHintText.includes(info.name));
+                    const need = !onlyStateCacheExpired && (_lastHintText === '' || !_lastHintText.includes(desiredHint));
                     if (!_kindInBatch && need) {
                         extraAll.push({
                             role: 'user',
                             id: randomUUID(),
-                            content: [{ type: 'text', text: `<system-reminder>` + String.fromCharCode(10) + buildSessionKindHint(info) + String.fromCharCode(10) + `</system-reminder>` }],
+                            content: [{ type: 'text', text: `<system-reminder>` + String.fromCharCode(10) + desiredHint + String.fromCharCode(10) + `</system-reminder>` }],
                             source: { kind: KIND, form: 'instructions', ns },
                         });
-                        this.logger?.info?.(`[会话类型] 注入 kind=${info.kind}${info.name ? ` name=「${info.name}」` : ' name=(未取到)'} key=${_kindKey}`);
+                        this.logger?.info?.(`[会话类型] 注入 kind=${info.kind}${info.name ? ` name=「${info.name}」` : ' name=(未取到)'}${info.botState?.member_role ? ` role=${info.botState.member_role}` : ''} key=${_kindKey}`);
                     }
                 }
                 // ★★ 2026-11-27（主人在 `game` 工作区的会话里发现整段群守则被注入）：

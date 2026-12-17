@@ -93,6 +93,83 @@ export interface BotGroupState {
         group_authorized?: boolean;
     }>;
 }
+/** 官方指令面板（/v2/panels）类型定义 */
+export type PanelScope = 'c2c' | 'group' | 'channel' | 'dm';
+export type PanelTargetType = 'all' | 'specific';
+export interface PanelItem {
+    type: 'command' | 'link';
+    /** 最多 14 字符（约 7 汉字）；type=command 时点击后填入聊天输入框 */
+    name: string;
+    /** 最多 30 字符（约 15 汉字） */
+    desc?: string;
+    /** true 时仅群/频道管理员可点击 */
+    only_admin?: boolean;
+    /** 仅 type=link 有效，必须 https:// 开头 */
+    link?: string;
+}
+export interface PanelConfig {
+    items: PanelItem[];
+    /** 开发者备注，最多 255 字符，不对用户展示 */
+    remark?: string;
+    version?: number;
+}
+export interface PanelRecord {
+    panel_id: string;
+    scope: PanelScope;
+    target_type: PanelTargetType;
+    panel: PanelConfig;
+    created_at?: string;
+    updated_at?: string;
+    version?: number;
+    user_openids?: string[];
+    group_openids?: string[];
+}
+export interface PanelListResult {
+    records: PanelRecord[];
+    next_cursor?: string;
+    is_end?: boolean;
+}
+/** 官方全局自定义菜单（/v2/menu，仅 C2C 全局生效）类型定义 */
+export interface MenuSubItem {
+    name: string;
+    type: 'send_message' | 'link';
+    send_message?: string;
+    link?: string;
+}
+export interface MenuSwitch {
+    switch_id: string;
+    default?: boolean;
+}
+export interface MenuItem {
+    name: string;
+    type: 'switch' | 'send_message' | 'link' | 'menu';
+    send_message?: string;
+    link?: string;
+    switch?: MenuSwitch;
+    sub_menu_items?: MenuSubItem[];
+}
+export interface MenuConfig {
+    items: MenuItem[];
+}
+export interface MenuResponse {
+    version?: number;
+    menu?: MenuConfig;
+}
+/** 官方 GET /v2/groups/{group_openid}/announces（2026-12-11 新增） */
+export interface GroupAnnouncement {
+    content?: string;
+    publish_time?: string;
+    pinned?: boolean;
+    publisher_openid?: string;
+    publisher_name?: string;
+    read_count?: number;
+    images?: string[];
+    type?: 'announcement' | 'instruction' | string;
+}
+export interface GroupAnnouncesResult {
+    announces: GroupAnnouncement[];
+    next_cursor?: string;
+}
 export interface GroupAdminOptions {
     appId: string;
     appSecret: string;
@@ -305,6 +382,49 @@ export declare class GroupAdminClient {
      * 超时迅速返回 TIMEOUT 以便上层在有效期内启动 SDK 兜底。
      */
     ackInteraction(interactionId: string, code?: InteractionAckCode): Promise<ApiResult<Record<string, unknown>>>;
+    /**
+     * 查询群公告列表（GET /v2/groups/{group_openid}/announces，2026-12-11 新增，30 QPS）。
+     * 返回公告与入群须知合并列表，支持 cursor 分页（limit 默认 10，最大 50）。
+     */
+    getGroupAnnounces(gid: string, opts?: {
+        cursor?: string;
+        limit?: number;
+    }): Promise<ApiResult<GroupAnnouncesResult>>;
+    /** 分页查询指定场景下的指令面板列表（GET /v2/panels，30 QPM） */
+    listPanels(scope: PanelScope, opts?: {
+        cursor?: string;
+        limit?: number;
+    }): Promise<ApiResult<PanelListResult>>;
+    /** 查询指令面板完整详情（含关联的 user_openids / group_openids，GET /v2/panels/{panel_id}，30 QPM） */
+    getPanel(panelId: string): Promise<ApiResult<PanelRecord>>;
+    /** 创建指令面板（POST /v2/panels，10 QPM；每 Bot 最多 20 个面板，每面板最多 20 项） */
+    createPanel(body: {
+        scope: PanelScope;
+        target_type?: PanelTargetType;
+        user_openids?: string[];
+        group_openids?: string[];
+        panel: PanelConfig;
+    }): Promise<ApiResult<{
+        panel_id: string;
+    }>>;
+    /** 修改指令面板内容与备注（PUT /v2/panels/{panel_id}，10 QPM；不影响已关联的群/用户列表） */
+    updatePanel(panelId: string, panel: PanelConfig): Promise<ApiResult<{
+        version?: number;
+    }>>;
+    /** 删除指令面板（DELETE /v2/panels/{panel_id}，10 QPM） */
+    deletePanel(panelId: string): Promise<ApiResult<Record<string, unknown>>>;
+    /** 增删 specific 指令面板关联的群/用户（PUT /v2/panels/{panel_id}/target，60 QPM；单次最多 20 个） */
+    updatePanelTargets(panelId: string, body: {
+        op: 'add' | 'del';
+        user_openids?: string[];
+        group_openids?: string[];
+    }): Promise<ApiResult<Record<string, unknown>>>;
+    /** 查询全局自定义菜单（GET /v2/menu，30 QPM，仅 C2C 全局生效） */
+    getMenu(): Promise<ApiResult<MenuResponse>>;
+    /** 修改全局自定义菜单（PUT /v2/menu，5 QPM，仅 C2C 全局生效，最多 10 项） */
+    updateMenu(menu: MenuConfig): Promise<ApiResult<{
+        version?: number;
+    }>>;
 }
 /** 工厂: 每实例一个 client(配置来自各 bot config.appId/appSecret) */
 export declare function createGroupAdmin(opts: GroupAdminOptions): GroupAdminClient;

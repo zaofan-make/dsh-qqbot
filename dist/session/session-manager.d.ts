@@ -299,6 +299,11 @@ export declare class SessionManager {
     getOrCreate(scope: ChatScope, peerId: string, senderId: string, replyTarget: ReplyTarget, opts?: {
         forceNew?: boolean;
     }): Promise<SessionRecord>;
+    /** 已按需开启指令面板配置工具 `qq_panel_manage` 的会话（`${scope}:${peerId}`，不污染其他会话） */
+    private readonly panelToolPeers;
+    /** 按会话启用一次 `qq_panel_manage` 工具（由 Dock 按钮或 /panel 命令触发） */
+    enablePanelToolForPeer(scope: 'group' | 'c2c', peerId: string): boolean;
+    private attachPanelToolIfEnabled;
     /**
      * 2026-09-11: 把 QQ 侧 override 路由应用到 agent.options。
      * 仅当 QQ 侧 /bot-model 明确设过 override 时调用(QQ 设置优先, 持久生效);

@@ -3066,30 +3066,176 @@ export function apply(ctx) {
     catch (e) { writeJson(res, 500, { error: String(e?.message ?? e) }); }
   });
 
-  // ── QQ 菜单/指令面板管理(2026-09-07): 经 QQBot.api 网关转发官方接口(v2/menu、v2/panels CRUD+target)。
-  //    面板=机器人在会话/群里的指令入口; 菜单=长按/下拉快捷菜单。白名单 path, 仅本机 loopback 可调。
+  // ── QQ 菜单/指令面板管理: 经 GroupAdminClient 转发官方接口(v2/menu、v2/panels CRUD+target)。
+  //    面板=机器人在会话/群里的指令入口; 菜单=私聊底部快捷菜单。白名单 path, 仅本机 loopback 可调。
   const QQ_API_PATH_RE = new RegExp('^/v2/(menu|panels)(/[A-Za-z0-9_-]+)?(/target)?$');
   route(ctx, 'POST', '/api/qqbot-settings/qq/proxy', async (req, res) => {
     const body = await readJsonBody(req);
     const ns = String(body?.ns ?? '');
     const method = String(body?.method ?? 'GET').toUpperCase();
     const path = String(body?.path ?? '');
-    if (!QQ_API_PATH_RE.test(path)) return writeJson(res, 400, { error: '仅支持 /v2/menu 与 /v2/panels 相关接口' });
-    if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) return writeJson(res, 400, { error: '不支持的方法' });
+    if (!QQ_API_PATH_RE.test(path)) return writeJson(res, 400, { ok: false, error: '仅支持 /v2/menu 与 /v2/panels 相关接口' });
+    if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) return writeJson(res, 400, { ok: false, error: '不支持的方法' });
     try {
       const gc = await groupClientOf(ns);
-      const apiG = gc && gc.client && gc.client.api;
-      if (!apiG || typeof apiG.get !== 'function') return writeJson(res, 400, { error: '找不到该账号实例(未配置/未连接)' });
-      const fn = apiG[method.toLowerCase()];
-      if (typeof fn !== 'function') return writeJson(res, 400, { error: '网关不支持 ' + method });
-      const out = (method === 'GET' || method === 'DELETE')
-        ? await fn(path, body && body.query)
-        : await fn(path, body && body.body);
-      writeJson(res, 200, out ?? { ok: true });
+      if (!gc || !gc.client || typeof gc.client.apiCall !== 'function') {
+        return writeJson(res, 400, { ok: false, error: '找不到该账号实例(未配置/缺少凭据)' });
+      }
+      let fullPath = path;
+      if (body && body.query && typeof body.query === 'object') {
+        const qs = new URLSearchParams();
+        for (const [k, v] of Object.entries(body.query)) {
+          if (v !== undefined && v !== null && String(v) !== '') qs.set(k, String(v));
+        }
+        const qStr = qs.toString();
+        if (qStr) fullPath += (fullPath.includes('?') ? '&' : '?') + qStr;
+      }
+      const r = await gc.client.apiCall(
+        method,
+        fullPath,
+        (method === 'GET' || method === 'DELETE') ? undefined : body?.body,
+      );
+      if (r && r.ok) {
+        return writeJson(res, 200, { ok: true, data: r.data ?? {} });
+      }
+      return writeJson(res, 200, { ok: false, err: r?.err || { code: 'QQ_API_ERROR', human: 'QQ 接口调用失败' } });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       const code = e && e.code;
       writeJson(res, 200, { ok: false, err: { code: code || 'QQ_API_ERROR', human: msg } });
+    }
+  });
+
+  // ── 探测当前实例全部斜杠命令（内置 + 扩展），供设置页指令面板挑选器使用 ──
+  route(ctx, 'GET', '/api/qqbot-settings/commands/list', async (req, res) => {
+    try {
+      const u = new URL(req.url ?? '/', 'http://x');
+      const ns = NSQ(u) || 'im-qqbot';
+      const sym = Symbol.for('dsh-qqbot.commandCatalog');
+      const map = globalThis[sym];
+      let commands = [];
+      let live = false;
+      if (map && typeof map.get === 'function') {
+        const hit = map.get(ns) || (map.size > 0 ? map.values().next().value : null);
+        if (Array.isArray(hit)) {
+          commands = hit.slice();
+          live = true;
+        }
+      }
+      // 若插件尚未连上网关发布目录，兜底扫描扩展命令目录文件名，避免页面全空
+      if (commands.length === 0) {
+        const bot = nsBot(ns);
+        const dr = (bot && bot.cfg && typeof bot.cfg.dataRoot === 'string' && bot.cfg.dataRoot) ? bot.cfg.dataRoot : ((bot && bot.cwd) || '');
+        const cmdDir = dr ? join(dr, '.qqbot-extensions', 'commands') : '';
+        if (cmdDir && existsSync(cmdDir)) {
+          try {
+            const files = readdirSync(cmdDir).filter((f) => /\.(mjs|js|cjs)$/i.test(f));
+            for (const f of files) {
+              const name = f.replace(/\.(mjs|js|cjs)$/i, '');
+              commands.push({ name, aliases: [], description: '扩展命令（连接后自动补全描述）', usage: '/' + name, source: 'extension', ownerOnly: false });
+            }
+          } catch { /* ignore */ }
+        }
+      }
+      writeJson(res, 200, { ok: true, ns, live, commands });
+    } catch (e) {
+      writeJson(res, 500, { ok: false, error: String((e && e.message) || e) });
+    }
+  });
+
+  // ── 指令面板总览（含可选 specific 绑定详情 & 私聊全局菜单）──
+  route(ctx, 'GET', '/api/qqbot-settings/panels/overview', async (req, res) => {
+    try {
+      const u = new URL(req.url ?? '/', 'http://x');
+      const ns = NSQ(u);
+      const scopeQ = (u.searchParams.get('scope') || 'all').trim();
+      const withTargets = u.searchParams.get('withTargets') === '1';
+      const withMenu = u.searchParams.get('withMenu') === '1';
+      const gc = await groupClientOf(ns);
+      if (!gc || !gc.client) return writeJson(res, 200, { ok: false, error: '找不到该账号实例(未配置/缺少凭据)' });
+      const scopes = (scopeQ === 'group' || scopeQ === 'c2c') ? [scopeQ] : ['group', 'c2c'];
+      const panels = [];
+      const warnings = [];
+      for (const sc of scopes) {
+        let cursor = '';
+        for (let page = 0; page < 5; page += 1) {
+          const r = await gc.client.listPanels(sc, { cursor, limit: 50 });
+          if (!r || !r.ok) {
+            warnings.push(sc + ': ' + ((r && r.err && r.err.human) || '拉取失败'));
+            break;
+          }
+          const recs = Array.isArray(r.data && r.data.records) ? r.data.records : [];
+          for (const rec of recs) panels.push(rec);
+          if (!r.data || r.data.is_end || !r.data.next_cursor) break;
+          cursor = String(r.data.next_cursor);
+        }
+      }
+      if (withTargets) {
+        const specs = panels.filter((p) => p && p.target_type === 'specific' && p.panel_id);
+        await Promise.all(specs.map(async (p) => {
+          try {
+            const det = await gc.client.getPanel(p.panel_id);
+            if (det && det.ok && det.data) {
+              p.user_openids = Array.isArray(det.data.user_openids) ? det.data.user_openids : [];
+              p.group_openids = Array.isArray(det.data.group_openids) ? det.data.group_openids : [];
+            }
+          } catch { /* 单面板详情拉取失败不影响列表 */ }
+        }));
+      }
+      let menu = null;
+      let menuErr = '';
+      if (withMenu) {
+        try {
+          const mr = await gc.client.getMenu();
+          if (mr && mr.ok) menu = mr.data || { version: 0, menu: { items: [] } };
+          else menuErr = (mr && mr.err && mr.err.human) || '拉取私聊菜单失败';
+        } catch (e) { menuErr = String((e && e.message) || e); }
+      }
+      if (panels.length === 0 && warnings.length > 0 && !withMenu) {
+        return writeJson(res, 200, { ok: false, error: warnings.join('；'), panels: [], maxPanels: 20 });
+      }
+      writeJson(res, 200, { ok: true, panels, total: panels.length, maxPanels: 20, warnings, menu, menuErr });
+    } catch (e) {
+      writeJson(res, 500, { ok: false, error: String((e && e.message) || e) });
+    }
+  });
+
+  // ── Dock 单会话设置「🤖 让 AI 帮配指令面板」：注册按会话工具 + 注入指南 + 唤醒 AI ──
+  route(ctx, 'POST', '/api/qqbot-settings/panels/let-ai-configure', async (req, res) => {
+    try {
+      const body = await readJsonBody(req);
+      const ns = String((body && body.ns) || '');
+      const scope = String((body && body.scope) || 'group') === 'c2c' ? 'c2c' : 'group';
+      const peerId = String((body && body.peerId) || '').trim();
+      const requirement = String((body && body.requirement) || '').trim();
+      const mod = await import('@zaofan/dsh-qqbot/channel-tools');
+      if (typeof mod.askAiToConfigurePanels !== 'function') {
+        return writeJson(res, 500, { ok: false, error: '线上插件还是旧版本(需重启宿主加载新代码)' });
+      }
+      const r = await mod.askAiToConfigurePanels(ns, scope, peerId, requirement);
+      writeJson(res, 200, r);
+    } catch (e) {
+      writeJson(res, 500, { ok: false, error: String((e && e.message) || e) });
+    }
+  });
+
+  // ── 群内机器人状态体检（GET /v2/groups/{gid}/bot_state，供 Dock 展示角色/权限/收消息/主动推送）──
+  route(ctx, 'GET', '/api/qqbot-settings/group/bot-state', async (req, res) => {
+    try {
+      const u = new URL(req.url ?? '/', 'http://x');
+      const ns = NSQ(u);
+      const gid = (u.searchParams.get('gid') || '').trim();
+      const force = u.searchParams.get('force') === '1';
+      if (!gid) return writeJson(res, 400, { ok: false, error: '缺少 gid' });
+      const gc = await groupClientOf(ns);
+      if (!gc || !gc.client || typeof gc.client.getBotState !== 'function') {
+        return writeJson(res, 200, { ok: false, error: '找不到该账号实例(未配置/缺少凭据)' });
+      }
+      const r = await gc.client.getBotState(gid, { force });
+      if (r && r.ok) return writeJson(res, 200, { ok: true, state: r.data });
+      return writeJson(res, 200, { ok: false, error: (r && r.err && r.err.human) || '查询群内状态失败', code: r && r.err && r.err.code });
+    } catch (e) {
+      writeJson(res, 500, { ok: false, error: String((e && e.message) || e) });
     }
   });
 

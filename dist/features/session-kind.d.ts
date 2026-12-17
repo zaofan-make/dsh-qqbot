@@ -16,6 +16,7 @@
  * （`source.kind = 'qqbot:session-kind'`；带 `qqbot:` 前缀是维护手册 §11.21 的硬要求，
  * 否则 dock 聊天视图会把注入内容当成对方说的话）。不拼进真实用户消息的 content。
  */
+import type { BotGroupState } from '../api/group-admin.js';
 /** `getGroupInfo` / `getUserInfo` 的最小形状（只用到这两个） */
 export interface SessionKindClient {
     getGroupInfo?: (gid: string) => Promise<{
@@ -53,6 +54,8 @@ export interface SessionKindInfo {
     name: string;
     /** 群 openid / 用户 openid */
     peerId: string;
+    /** 仅群聊：缓存的机器人群内状态（角色 / 管理员权限授权 / 收消息模式 / 主动推送开关） */
+    botState?: BotGroupState;
 }
 /**
  * 描述当前会话的渠道与名字（**同步**：缓存 → 历史文件兜底，绝不在回合里等网络）。
@@ -63,6 +66,8 @@ export interface SessionKindInfo {
  * @param peerName 入站消息自带的昵称（私聊 senderName / 群名片），优先级最高
  */
 export declare function describeSessionKind(dataRoot: string, botId: string, scope: string, peerId: string, peerName?: string): SessionKindInfo;
+/** 把缓存的 bot_state 压成一行简洁事实，便于 AI 直观知晓本群权限边界 */
+export declare function formatBotGroupStateLine(state: BotGroupState | undefined): string;
 /**
  * 拼注入正文（调用方包进 `<system-reminder>`，放进**独立**的 user/message 事件）。
  *

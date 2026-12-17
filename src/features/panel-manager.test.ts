@@ -1,0 +1,229 @@
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import {
+  publishCommandCatalog,
+  getCommandCatalog,
+  validatePanelItems,
+  validateMenuConfig,
+  buildPanelGuidePrompt,
+  ensurePanelToolOnAgent,
+  weightedCharLen,
+} from './panel-manager.js';
+import { buildSessionKindHint, formatBotGroupStateLine } from './session-kind.js';
+import { panelCommand } from '../commands/panel.js';
+import { withOwnerOnly } from '../commands/auth.js';
+import { createGroupAdmin } from '../api/group-admin.js';
+
+describe('session-kind 群内状态富化', () => {
+  it('群聊包含 bot_state 时输出角色、3 项管理员授权、收消息模式与主动推送', () => {
+    const line = formatBotGroupStateLine({
+      member_role: 'admin',
+      recv_msg_setting: 'only_mention',
+      allow_proactive_msg: true,
+      admin_permissions: [
+        { permission: 'remove_member', group_authorized: true },
+        { permission: 'recall_others_message', group_authorized: true },
+        { permission: 'at_all_members', group_authorized: false },
+      ],
+    });
+    expect(line).toBe('[群内状态] 本机角色=管理员（移除成员=开 / 撤回他人=开 / @全体=关） · 收消息=仅@机器人 · 主动推送=开');
+
+    const hint = buildSessionKindHint({
+      kind: 'group',
+      name: '群组管理',
+      peerId: '00112233BA1DDC6B',
+      botState: {
+        member_role: 'member',
+        recv_msg_setting: 'all',
+        allow_proactive_msg: false,
+      },
+    });
+    expect(hint).toContain('群名「群组管理」');
+    expect(hint).toContain('[群内状态] 本机角色=普通成员 · 收消息=全量消息 · 主动推送=关');
+    expect(hint).toContain('这是群聊');
+  });
+
+  it('无 botState 时保持原样格式不输出空行', () => {
+    const hint = buildSessionKindHint({ kind: 'group', name: '测试群', peerId: '1234567890' });
+    expect(hint).not.toContain('[群内状态]');
+    expect(hint.split('\n')).toHaveLength(2);
+  });
+});
+
+describe('panel-manager 命令探测与官方参数校验', () => {
+  it('publishCommandCatalog 合并内置与扩展命令并自动补齐 /stop 与 ownerOnly 标记', () => {
+    const list = publishCommandCatalog(
+      'ns-test-1',
+      [
+        { name: 'help', description: '查看帮助' },
+        { name: ['model', 'bot-model'], description: '切换模型', authorized: () => true },
+      ],
+      [
+        { name: ['键盘测试', 'kbtest'], description: '测试按钮键盘' },
+      ],
+    );
+    expect(list.map((c) => c.name)).toEqual(['help', 'model', '键盘测试', 'stop']);
+    expect(list.find((c) => c.name === 'model')?.ownerOnly).toBe(true);
+    expect(list.find((c) => c.name === '键盘测试')?.source).toBe('extension');
+    expect(getCommandCatalog('ns-test-1')).toHaveLength(4);
+  });
+
+  it('validatePanelItems 严格校验 20 项上限、14/30 字符宽与 https 链接', () => {
+    expect(weightedCharLen('查询天气')).toBe(8);
+    expect(weightedCharLen('/model')).toBe(6);
+
+    const ok = validatePanelItems([
+      { type: 'command', name: '/help', desc: '查看所有可用命令', only_admin: false },
+      { type: 'link', name: '官网', link: 'https://example.com', only_admin: true },
+    ]);
+    expect(ok.ok).toBe(true);
+
+    expect(validatePanelItems(Array.from({ length: 21 }, (_, i) => ({ type: 'command', name: `c${i}` }))).ok).toBe(false);
+    expect(validatePanelItems([{ type: 'command', name: '八个中文汉字超长了' }]).ok).toBe(false);
+    expect(validatePanelItems([{ type: 'link', name: '坏链', link: 'http://insecure.com' }]).ok).toBe(false);
+  });
+
+  it('validateMenuConfig 校验 10 项上限、10 字符名与子菜单限制', () => {
+    const ok = validateMenuConfig({
+      items: [
+        { name: '帮助', type: 'send_message', send_message: '/help' },
+        { name: '搜索', type: 'switch', switch: { switch_id: 'search', default: true } },
+        { name: '更多', type: 'menu', sub_menu_items: [{ name: '新会话', type: 'send_message', send_message: '/new' }] },
+      ],
+    });
+    expect(ok.ok).toBe(true);
+    expect(validateMenuConfig({ items: [{ name: '六个中文字超限', type: 'send_message', send_message: '/a' }] }).ok).toBe(false);
+    expect(validateMenuConfig({ items: [{ name: '空子单', type: 'menu', sub_menu_items: [] }] }).ok).toBe(false);
+  });
+});
+
+describe('按会话注册 qq_panel_manage 与 /panel 主人白名单门控', () => {
+  it('ensurePanelToolOnAgent 仅向当前会话注册一次，幂等且不污染其他会话', async () => {
+    publishCommandCatalog('ns-tool', [{ name: 'ping', description: '测活' }], []);
+    const registered: Array<{ name: string; execute: (args: unknown) => Promise<{ ok: boolean; msg: string }> }> = [];
+    const ctxA = { tools: { register: (t: unknown) => registered.push(t as never) } };
+    const ctxB = { tools: { register: vi.fn() } };
+
+    const mockApi = {
+      listPanels: vi.fn(async () => ({ ok: true as const, data: { records: [], is_end: true } })),
+      createPanel: vi.fn(async () => ({ ok: true as const, data: { panel_id: 'p_new_1' } })),
+      updatePanelTargets: vi.fn(async () => ({ ok: true as const, data: {} })),
+      getMenu: vi.fn(async () => ({ ok: true as const, data: { version: 2, menu: { items: [] } } })),
+    };
+
+    const env = { ns: 'ns-tool', scope: 'group' as const, peerId: 'G_100', getApiClient: () => mockApi as never };
+    expect(ensurePanelToolOnAgent([ctxA], env)).toBe(true);
+    expect(ensurePanelToolOnAgent([ctxA], env)).toBe(true);
+    expect(registered).toHaveLength(1);
+    expect(ctxB.tools.register).not.toHaveBeenCalled();
+
+    const tool = registered[0]!;
+    expect(tool.name).toBe('qq_panel_manage');
+
+    const rCmds = await tool.execute({ action: 'list_commands' });
+    expect(rCmds.ok).toBe(true);
+    expect(rCmds.msg).toContain('/ping');
+
+    const rCreate = await tool.execute({
+      action: 'create_panel',
+      scope: 'group',
+      target_type: 'specific',
+      remark: '群常用',
+      items: [{ type: 'command', name: '/ping', desc: '测试' }],
+    });
+    expect(rCreate.ok).toBe(true);
+    expect(rCreate.msg).toContain('p_new_1');
+
+    // bind_targets 省略 group_openids 时默认绑定当前会话群
+    const rBind = await tool.execute({ action: 'bind_targets', panel_id: 'p_new_1' });
+    expect(rBind.ok).toBe(true);
+    expect(mockApi.updatePanelTargets).toHaveBeenCalledWith('p_new_1', { op: 'add', group_openids: ['G_100'] });
+  });
+
+  it('/panel 仅允许白名单主人触发，命中后注册工具并返回唤醒指南', async () => {
+    publishCommandCatalog('ns-cmd', [{ name: 'help', description: '帮助' }], []);
+    const enablePanelToolForPeer = vi.fn(() => true);
+    const manager = {
+      enablePanelToolForPeer,
+      mediaApi: {
+        listPanels: vi.fn(async () => ({ ok: true as const, data: { records: [], is_end: true } })),
+        getPanel: vi.fn(),
+      },
+    } as never;
+
+    const cfgNoOwners = { settingsNs: 'ns-cmd', groupAdmin: { owners: [] } } as never;
+    const cmdNoOwners = withOwnerOnly(panelCommand({ manager, config: cfgNoOwners }), cfgNoOwners);
+    expect(typeof cmdNoOwners.authorized?.({ message: { senderId: 'U1' } } as never)).toBe('string');
+
+    const cfgWithOwner = { settingsNs: 'ns-cmd', groupAdmin: { owners: ['OWNER_1'] } } as never;
+    const cmd = withOwnerOnly(panelCommand({ manager, config: cfgWithOwner }), cfgWithOwner);
+    expect(typeof cmd.authorized?.({ message: { senderId: 'STRANGER' } } as never)).toBe('string');
+    expect(cmd.authorized?.({ message: { senderId: 'OWNER_1' } } as never)).toBe(true);
+
+    const res = await cmd.handler({
+      command: { raw: '帮我给这个群建个面板' },
+      message: { kind: 'group', groupOpenid: 'G_99', senderId: 'OWNER_1' },
+      replyTarget: { scope: 'group', targetId: 'G_99' },
+    } as never) as unknown as { wake?: { content?: string; senderName?: string } };
+
+    expect(enablePanelToolForPeer).toHaveBeenCalledWith('group', 'G_99');
+    expect(res?.wake?.senderName).toBe('指令面板配置');
+    expect(res?.wake?.content).toContain('qq_panel_manage');
+    expect(res?.wake?.content).toContain('帮我给这个群建个面板');
+    expect(res?.wake?.content).toContain('/help');
+  });
+
+  it('buildPanelGuidePrompt 清晰呈现已有面板与本群绑定标记', () => {
+    const prompt = buildPanelGuidePrompt({
+      ns: 'im-qqbot',
+      scope: 'group',
+      peerId: 'G_A',
+      commands: [{ name: 'help', aliases: [], description: '帮助', usage: '/help', source: 'builtin', ownerOnly: false }],
+      existingPanels: [{
+        panel_id: 'p_1',
+        scope: 'group',
+        target_type: 'specific',
+        panel: { remark: '管理群', items: [{ type: 'command', name: '/help' }] },
+        group_openids: ['G_A'],
+      }],
+    });
+    expect(prompt).toContain('★已绑定本群');
+    expect(prompt).toContain('管理群');
+  });
+});
+
+describe('GroupAdminClient panels / menu / announces 接口封装', () => {
+  const origFetch = globalThis.fetch;
+  afterEach(() => { globalThis.fetch = origFetch; });
+
+  it('正确拼装 URL 与请求体并翻译 40030021 错误码', async () => {
+    const calls: Array<{ url: string; method: string; body?: string }> = [];
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = String(init?.method ?? 'GET');
+      calls.push({ url, method, body: typeof init?.body === 'string' ? init.body : undefined });
+      if (url.includes('getAppAccessToken')) {
+        return new Response(JSON.stringify({ access_token: 'tok', expires_in: 7200 }), { status: 200 });
+      }
+      if (url.includes('/v2/panels/p_global/target')) {
+        return new Response(JSON.stringify({ code: 40030021, message: 'global panel' }), { status: 400 });
+      }
+      if (url.includes('/announces')) {
+        return new Response(JSON.stringify({ announces: [{ type: 'instruction', content: '入群须知' }], next_cursor: '' }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ records: [], is_end: true }), { status: 200 });
+    }) as never;
+
+    const api = createGroupAdmin({ appId: 'app1', appSecret: 'sec1' });
+    const rList = await api.listPanels('group', { limit: 20 });
+    expect(rList.ok).toBe(true);
+    expect(calls.some((c) => c.url.includes('/v2/panels?scope=group&limit=20'))).toBe(true);
+
+    const rAnn = await api.getGroupAnnounces('G_1', { limit: 10 });
+    expect(rAnn.ok).toBe(true);
+    if (rAnn.ok) expect(rAnn.data.announces[0]?.type).toBe('instruction');
+
+    const rErr = await api.updatePanelTargets('p_global', { op: 'add', group_openids: ['G_1'] });
+    expect(rErr.ok).toBe(false);
+    if (!rErr.ok) expect(rErr.err.human).toContain('target_type=all');
+  });
+});

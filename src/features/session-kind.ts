@@ -19,6 +19,7 @@
 
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import type { BotGroupState } from '../api/group-admin.js';
 
 
 /** `getGroupInfo` / `getUserInfo` 的最小形状（只用到这两个） */
@@ -137,6 +138,8 @@ export interface SessionKindInfo {
   name: string;
   /** 群 openid / 用户 openid */
   peerId: string;
+  /** 仅群聊：缓存的机器人群内状态（角色 / 管理员权限授权 / 收消息模式 / 主动推送开关） */
+  botState?: BotGroupState;
 }
 
 /**
@@ -235,6 +238,46 @@ function tail(id: string): string {
   return s.length > 8 ? s.slice(-8) : s;
 }
 
+const ROLE_CN: Record<string, string> = {
+  owner: '群主',
+  admin: '管理员',
+  member: '普通成员',
+};
+
+const RECV_SCOPE_CN: Record<string, string> = {
+  all: '全量消息',
+  only_mention: '仅@机器人',
+  mention_and_context: '@及上下文',
+};
+
+const ADMIN_PERM_CN: Record<string, string> = {
+  remove_member: '移除成员',
+  recall_others_message: '撤回他人',
+  at_all_members: '@全体',
+};
+
+/** 把缓存的 bot_state 压成一行简洁事实，便于 AI 直观知晓本群权限边界 */
+export function formatBotGroupStateLine(state: BotGroupState | undefined): string {
+  if (!state || typeof state !== 'object') return '';
+  const parts: string[] = [];
+  if (state.member_role) {
+    const roleLabel = ROLE_CN[state.member_role] ?? String(state.member_role);
+    const perms = Array.isArray(state.admin_permissions)
+      ? state.admin_permissions
+        .filter((p) => p && typeof p.permission === 'string')
+        .map((p) => `${ADMIN_PERM_CN[p.permission!] ?? p.permission}=${p.group_authorized ? '开' : '关'}`)
+      : [];
+    parts.push(perms.length > 0 ? `本机角色=${roleLabel}（${perms.join(' / ')}）` : `本机角色=${roleLabel}`);
+  }
+  if (state.recv_msg_setting) {
+    parts.push(`收消息=${RECV_SCOPE_CN[state.recv_msg_setting] ?? String(state.recv_msg_setting)}`);
+  }
+  if (typeof state.allow_proactive_msg === 'boolean') {
+    parts.push(`主动推送=${state.allow_proactive_msg ? '开' : '关'}`);
+  }
+  return parts.length > 0 ? `[群内状态] ${parts.join(' · ')}` : '';
+}
+
 /**
  * 拼注入正文（调用方包进 `<system-reminder>`，放进**独立**的 user/message 事件）。
  *
@@ -245,9 +288,13 @@ export function buildSessionKindHint(info: SessionKindInfo): string {
   const NL = String.fromCharCode(10);
   if (info.kind === 'group') {
     const namePart = info.name ? `群名「${info.name}」` : '群名未取到';
-    return `[当前会话] 渠道=QQ 群聊 · ${namePart} · 群 openid 尾号 ${tail(info.peerId)}`
-      + NL
-      + '这是群聊：发言会被群里所有人看到，别按私聊口吻假设。';
+    const stateLine = formatBotGroupStateLine(info.botState);
+    const lines = [
+      `[当前会话] 渠道=QQ 群聊 · ${namePart} · 群 openid 尾号 ${tail(info.peerId)}`,
+      ...(stateLine ? [stateLine] : []),
+      '这是群聊：发言会被群里所有人看到，别按私聊口吻假设。',
+    ];
+    return lines.join(NL);
   }
   const namePart = info.name ? `对方「${info.name}」` : '对方昵称未取到';
   return `[当前会话] 渠道=QQ 私聊 · ${namePart} · 用户 openid 尾号 ${tail(info.peerId)}`
