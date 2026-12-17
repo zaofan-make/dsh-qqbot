@@ -244,8 +244,30 @@ async function run() {
   mod.apply(fakeCtx);
   await flushMicrotasks(10);
 
-  // 1. 校验 settings.section slot 已注册
+  // 1. 校验 settings.section slot 已注册，并验证 React 组件挂载无异常（v2 注入 #qqs-ui-v2-css，v1 不注入）
   assert.ok(registeredSlots.has('settings.section'), 'settings.section registered');
+  const secReg = registeredSlots.get('settings.section');
+  assert.ok(secReg && typeof secReg.comp === 'function', 'settings.section component is a function');
+  const prevGlobalWin = global.window, prevGlobalDoc = global.document;
+  global.window = win; global.document = win.document;
+  const settingsRootEl = win.document.getElementById('settings-root');
+  const rRoot = ReactDOMClient.createRoot(settingsRootEl);
+  rRoot.render(React.createElement(secReg.comp, {}));
+  await flushMicrotasks(12);
+  assert.ok(settingsRootEl.innerHTML.trim().length > 0, 'SettingsPage mounted non-empty DOM');
+  const v2StyleEl = win.document.getElementById('qqs-ui-v2-css');
+  if (mode === 'v2') {
+    assert.ok(v2StyleEl && v2StyleEl.textContent.includes('.qqs-dt'), 'v2 style injected with P1-6 .qqs-dt');
+    assert.ok(v2StyleEl.textContent.includes('.qqs-sheet'), 'v2 style injected with P1-6 .qqs-sheet');
+    assert.ok(v2StyleEl.textContent.includes('.qqs-2col'), 'v2 style injected with P1-6 .qqs-2col');
+    assert.ok(v2StyleEl.textContent.includes('.qqs-state'), 'v2 style injected with P1-2 .qqs-state');
+    assert.ok(v2StyleEl.textContent.includes('--qqs-kb'), 'v2 style injected with P1-5 --qqs-kb');
+  } else {
+    assert.equal(v2StyleEl, null, 'v1 mode does NOT inject #qqs-ui-v2-css');
+  }
+  rRoot.unmount();
+  await flushMicrotasks(4);
+  global.window = prevGlobalWin; global.document = prevGlobalDoc;
 
   // 2. 校验 __qqsDockTest & __qqsNet 已就绪
   const dock = win.__qqsDockTest;

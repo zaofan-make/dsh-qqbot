@@ -165,16 +165,16 @@ window.__ModuleLoader__.load({
       var cols = props.cols || []
       var rows = props.rows || []
       if (rows.length === 0) return h(Empty, { text: props.emptyText || '暂无数据' })
-      return h('div', { style: { border: '1px solid #dde1e7', borderRadius: T.radius, overflow: 'hidden', background: T.card } },
+      return h('div', { className: 'qqs-dt', style: { border: '1px solid ' + V2('var(--qqs-border)', '#dde1e7'), borderRadius: T.radius, overflow: 'hidden', background: T.card } },
         h('table', { style: { width: '100%', borderCollapse: 'collapse', fontSize: T.fsSm } },
           h('thead', null, h('tr', { style: { background: T.cardHi } },
-            cols.map(function (c) { return h('th', { key: c.key, style: { padding: '8px 10px', textAlign: 'left', fontWeight: 600, color: T.text2, borderBottom: '1px solid #dde1e7', width: c.width || undefined } }, c.title) }))),
+            cols.map(function (c) { return h('th', { key: c.key, style: { padding: '8px 10px', textAlign: 'left', fontWeight: 600, color: T.text2, borderBottom: '1px solid ' + V2('var(--qqs-border)', '#dde1e7'), width: c.width || undefined } }, c.title) }))),
           h('tbody', null, rows.map(function (r, i) {
             return h('tr', { key: i, style: { background: i % 2 ? T.card : T.cardHi } },
               cols.map(function (c) {
                 var v = r[c.key]
                 var cell = c.render ? c.render(v, r) : (v === null || v === undefined ? '' : String(v))
-                return h('td', { key: c.key, style: { padding: '8px 10px', borderBottom: '1px solid #eef0f3', color: T.text } }, cell)
+                return h('td', { key: c.key, 'data-label': c.title || '', style: { padding: '8px 10px', borderBottom: '1px solid ' + V2('var(--qqs-border-light)', '#eef0f3'), color: T.text } }, cell)
               }))
           }))))
     }
@@ -189,10 +189,34 @@ window.__ModuleLoader__.load({
         }))
     }
 
+    // ★ P1-6：响应式媒体查询 hook（调用方必须在组件顶层无条件调用）
+    function useMedia(q) {
+      var [m, setM] = useState(function () {
+        try { return !!(typeof window !== 'undefined' && window.matchMedia && window.matchMedia(q).matches) } catch (e) { return false }
+      })
+      useEffect(function () {
+        var mq = null
+        try { mq = typeof window !== 'undefined' && window.matchMedia ? window.matchMedia(q) : null } catch (e) { mq = null }
+        if (!mq) return
+        setM(!!mq.matches)
+        var f = function () { setM(!!mq.matches) }
+        if (mq.addEventListener) mq.addEventListener('change', f)
+        else if (mq.addListener) mq.addListener(f)
+        return function () {
+          if (mq.removeEventListener) mq.removeEventListener('change', f)
+          else if (mq.removeListener) mq.removeListener(f)
+        }
+      }, [q])
+      return m
+    }
+
     // 可搜索选择器(选聊天对象用): 点击弹出候选浮层, 输入即过滤; 选中回调 onPick({scope,id,name})
     function TargetPicker(props) {
       var [open, setOpen] = useState(false)
       var [q, setQ] = useState('')
+      // ★ Hook 调用必须在顶层无条件执行，再与 QQS_V2 组合
+      var narrow = useMedia('(max-width:599px)')
+      var sheet = QQS_V2 && narrow
       var val = props.value || {}
       function cands() {
         var all = props.options || []
@@ -206,11 +230,33 @@ window.__ModuleLoader__.load({
       var sec = { fontSize: 'var(--qqs-fs-xs,10px)', color: T.text3, padding: '3px 6px 1px', fontWeight: 600 }
       var item = { cursor: 'pointer', padding: '4px 8px', borderRadius: 4, fontSize: T.fsSm, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }
       function pick(c) { setOpen(false); setQ(''); props.onPick && props.onPick({ scope: c.scope, id: c.id, name: c.name || '' }) }
+      function sheetItem(c, prefix) {
+        var nm = c.name || String(c.id || '')
+        var initCh = nm ? String(nm).slice(0, 1) : (prefix === 'g' ? '群' : '私')
+        var tail = String(c.id || '').length > 6 ? '…' + String(c.id).slice(-6) : String(c.id || '')
+        return h('div', { key: prefix + ':' + c.id, className: 'qqs-sheet-item', onClick: function () { pick(c) } },
+          h('span', { className: 'qqs-sheet-ava' }, initCh),
+          h('span', { className: 'qqs-sheet-name' }, nm),
+          h('span', { className: 'qqs-sheet-tail' }, tail))
+      }
       return h('div', { style: { position: 'relative', flex: 1, minWidth: 0 } },
         h('div', { className: 'qqs-picker', onClick: function () { setOpen(!open); setQ('') }, style: { cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 5, padding: '2px 8px', minHeight: 22, border: '1px solid ' + T.border, borderRadius: T.radius, background: T.card, fontSize: T.fsSm, color: label ? T.text : T.text3, userSelect: 'none' } },
           h('span', { style: { flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, label ? '『' + label + '』' : '(未选,点此搜索)'),
           h('span', { style: { fontSize: 'var(--qqs-fs-xs,10px)', color: T.text3 } }, '▾')),
-        open ? h('div', { style: { position: 'absolute', top: '100%', left: 0, zIndex: 60, minWidth: 250, marginTop: 2, background: T.card, border: '1px solid ' + T.border, borderRadius: T.radius, boxShadow: '0 6px 18px rgba(0,0,0,.12)', padding: 6 } },
+        open && sheet ? h('div', { className: 'qqs-sheet-mask', onClick: function () { setOpen(false) } },
+          h('div', { className: 'qqs-sheet', onClick: function (e) { e.stopPropagation() } },
+            h('div', { className: 'qqs-sheet-grip' }),
+            h('div', { className: 'qqs-sheet-head' },
+              h('span', { style: { fontWeight: 700, fontSize: 'var(--qqs-fs-lg,15px)' } }, '选择聊天对象'),
+              h('button', { type: 'button', className: 'qqs-modal-x', onClick: function () { setOpen(false) }, 'aria-label': '关闭' }, '✕')),
+            h('input', { className: 'qqs-inp qqs-sheet-search', autoFocus: true, placeholder: '搜群名 / 昵称 / ID…', value: q, onChange: function (e) { setQ(e.target.value) } }),
+            h('div', { className: 'qqs-sheet-list' },
+              gs.length + cs.length === 0 ? h('div', { style: { padding: '20px 6px', color: T.text3, fontSize: T.fsSm, textAlign: 'center' } }, '没有匹配的聊天') : null,
+              gs.length ? h('div', { className: 'qqs-sheet-sec' }, '群') : null,
+              gs.map(function (c) { return sheetItem(c, 'g') }),
+              cs.length ? h('div', { className: 'qqs-sheet-sec' }, '私聊') : null,
+              cs.map(function (c) { return sheetItem(c, 'c') })))) : null,
+        open && !sheet ? h('div', { style: { position: 'absolute', top: '100%', left: 0, zIndex: 60, minWidth: 250, marginTop: 2, background: T.card, border: '1px solid ' + T.border, borderRadius: T.radius, boxShadow: '0 6px 18px rgba(0,0,0,.12)', padding: 6 } },
           h('input', { className: 'qqs-inp', style: { width: '100%', boxSizing: 'border-box', padding: '3px 8px', marginBottom: 4, fontSize: T.fsSm }, autoFocus: true, placeholder: '搜群名 / 昵称 / ID…', value: q, onChange: function (e) { setQ(e.target.value) } }),
           gs.length + cs.length === 0 ? h('div', { style: { padding: '8px 6px', color: T.text3, fontSize: T.fsSm, textAlign: 'center' } }, '没有匹配的聊天') : null,
           gs.length ? h('div', { style: sec }, '群') : null,
@@ -1868,23 +1914,26 @@ window.__ModuleLoader__.load({
           body: JSON.stringify(Object.assign({ op: op, ids: [it.id], dataDir: lbDD || undefined }, extra || {})),
         }).then(function (r) { return r.json() }).then(function () { setSaved(op === 'tag' ? '已保存 ✓' : (op === 'promote' ? '已移入收藏 ✓' : '已送回收站 ✓')); props.onChanged && props.onChanged() }).catch(function (e) { setSaved('失败:' + e.message) })
       }
-      return h('div', { style: { position: 'fixed', inset: 0, background: '#000c', zIndex: 999, display: 'flex', alignItems: 'center', justifyContent: 'center' }, onClick: function () { props.onClose() } },
-        h('div', { className: 'qqs-modal', style: { background: '#22252e', borderRadius: 12, padding: 14, maxWidth: 560, width: '92%', maxHeight: '88vh', overflow: 'auto' }, onClick: function (e) { e.stopPropagation() } },
+      return h('div', { style: { position: 'fixed', inset: 0, background: V2('var(--qqs-overlay,#0009)', '#000c'), zIndex: 999, display: 'flex', alignItems: 'center', justifyContent: 'center' }, onClick: function () { props.onClose() } },
+        h('div', { className: 'qqs-modal', style: { background: V2('var(--qqs-panel)', '#22252e'), color: V2('var(--qqs-text)', '#e8e8e8'), borderRadius: 12, padding: 14, maxWidth: 560, width: '92%', maxHeight: '88vh', overflow: 'auto' }, onClick: function (e) { e.stopPropagation() } },
+          h('div', { className: 'qqs-modal-head' },
+            h('span', { style: { fontWeight: 700, fontSize: 'var(--qqs-fs-lg,15px)' } }, '表情详情'),
+            h('button', { type: 'button', className: 'qqs-modal-x', onClick: function () { props.onClose() }, 'aria-label': '关闭' }, '✕')),
           h('img', { src: API_IMG + encodeURIComponent(it.id) + (lbDD ? '&dataDir=' + encodeURIComponent(lbDD) : ''), style: { maxWidth: '100%', maxHeight: '46vh', borderRadius: 8, display: 'block', margin: '0 auto', objectFit: 'contain' } }),
-          h('p', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: '#999' } }, '图号 ' + it.id.slice(0, 8) + ' · ' + (LAYER_LABEL[it.layer] || it.layer) + ' · 用过 ' + (it.useCount || 0) + ' 次'),
+          h('p', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: V2('var(--qqs-text3)', '#999') } }, '图号 ' + it.id.slice(0, 8) + ' · ' + (LAYER_LABEL[it.layer] || it.layer) + ' · 用过 ' + (it.useCount || 0) + ' 次'),
           h('div', { style: { fontSize: 'var(--qqs-fs-md,13px)', margin: '4px 0' } }, '标签(逗号或空格分开都行,自动去重):'),
-          h('input', { className: 'qqs-inp', style: { width: '100%', padding: '4px 8px' }, value: tagsText, onChange: function (e) { setTagsText(e.target.value) } }),
+          h('input', { className: 'qqs-inp', style: { width: '100%', boxSizing: 'border-box', padding: '4px 8px' }, value: tagsText, onChange: function (e) { setTagsText(e.target.value) } }),
           h('div', { style: { fontSize: 'var(--qqs-fs-md,13px)', margin: '6px 0 2px' } }, '描述(一句话说明画面和适合场合):'),
-          h('textarea', { className: 'qqs-area', style: { width: '100%', minHeight: 54 }, value: desc, onChange: function (e) { setDesc(e.target.value) } }),
-          h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', margin: '6px 0', fontSize: 'var(--qqs-fs-sm,12px)', color: '#aaa' } },
+          h('textarea', { className: 'qqs-area', style: { width: '100%', boxSizing: 'border-box', minHeight: 54 }, value: desc, onChange: function (e) { setDesc(e.target.value) } }),
+          h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', margin: '6px 0', fontSize: 'var(--qqs-fs-sm,12px)', color: V2('var(--qqs-text3)', '#aaa') } },
             h('span', { style: { flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', direction: 'rtl', textAlign: 'left' } }, it.path || ''),
             h('button', { className: 'qqs-btn', style: { padding: '2px 8px', fontSize: 'var(--qqs-fs-sm,12px)' }, onClick: function () { try { navigator.clipboard.writeText(it.path || '').then(function () { setSaved('原路径已复制 ✓') }).catch(function () { setSaved('复制失败') }) } catch (e2) { setSaved('复制失败:' + e2.message) } } }, '复制原路径')),
-          h('div', { style: { marginTop: 8, display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' } },
+          h('div', { className: 'qqs-modal-foot', style: { marginTop: 8, display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' } },
             h('button', { className: 'qqs-btn', onClick: function () { doBatch('tag', { tags: tagsText.split(/[,，\s]+/).map(function (s) { return s.trim() }).filter(Boolean), desc: desc }) } }, '保存'),
             it.layer !== 'library' ? h('button', { className: 'qqs-btn', onClick: function () { doBatch('promote') } }, '移入收藏') : null,
             it.layer !== 'trash' ? h('button', { className: 'qqs-btn', onClick: function () { doBatch('trash') } }, '送回收站') : null,
             it.layer === 'trash' ? h('button', { className: 'qqs-btn', onClick: function () { doBatch('restore') } }, '恢复') : null,
-            saved ? h('span', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: '#2f9e44' } }, saved) : null,
+            saved ? h('span', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: V2('var(--qqs-success)', '#2f9e44') } }, saved) : null,
             h('button', { className: 'qqs-btn', onClick: function () { props.onClose() } }, '关闭'))))
     }
 
@@ -1925,14 +1974,16 @@ window.__ModuleLoader__.load({
           doImport({ files: filesArr })
         })
       }
-      return h('div', { style: { position: 'fixed', inset: 0, background: '#000c', zIndex: 999, display: 'flex', alignItems: 'center', justifyContent: 'center' }, onClick: function () { props.onClose() } },
-        h('div', { className: 'qqs-modal', style: { background: '#22252e', borderRadius: 12, padding: 14, maxWidth: 520, width: '92%' }, onClick: function (e) { e.stopPropagation() } },
-          h('h3', { style: { marginTop: 0 } }, '导入表情包'),
-          h('div', null,
+      return h('div', { style: { position: 'fixed', inset: 0, background: V2('var(--qqs-overlay,#0009)', '#000c'), zIndex: 999, display: 'flex', alignItems: 'center', justifyContent: 'center' }, onClick: function () { props.onClose() } },
+        h('div', { className: 'qqs-modal', style: { background: V2('var(--qqs-panel)', '#22252e'), color: V2('var(--qqs-text)', '#e8e8e8'), borderRadius: 12, padding: 14, maxWidth: 520, width: '92%' }, onClick: function (e) { e.stopPropagation() } },
+          h('div', { className: 'qqs-modal-head' },
+            h('h3', { style: { margin: 0 } }, '导入表情包'),
+            h('button', { type: 'button', className: 'qqs-modal-x', onClick: function () { props.onClose() }, 'aria-label': '关闭' }, '✕')),
+          h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' } },
             h('input', { className: 'qqs-inp', ref: fileInput, type: 'file', accept: 'image/*', multiple: true }),
-            h('button', { className: 'qqs-btn', style: { marginLeft: 8 }, onClick: pickFiles }, '上传所选图片')),
-          h('p', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: '#999' } }, '或粘贴每行一个：图片URL 或 电脑上的图片路径'),
-          h('textarea', { className: 'qqs-area', style: { width: '100%', minHeight: 70 }, value: text, placeholder: 'https://… 或 D:\\…\\xx.jpg', onChange: function (e) { setText(e.target.value) } }),
+            h('button', { className: 'qqs-btn', onClick: pickFiles }, '上传所选图片')),
+          h('p', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: V2('var(--qqs-text3)', '#999') } }, '或粘贴每行一个：图片URL 或 电脑上的图片路径'),
+          h('textarea', { className: 'qqs-area', style: { width: '100%', boxSizing: 'border-box', minHeight: 70 }, value: text, placeholder: 'https://… 或 D:\\…\\xx.jpg', onChange: function (e) { setText(e.target.value) } }),
           h('div', { style: { margin: '6px 0' } },
             h('button', { className: 'qqs-btn', onClick: function () {
               var lines = text.split('\n').map(function (s) { return s.trim() }).filter(Boolean)
@@ -1941,8 +1992,8 @@ window.__ModuleLoader__.load({
               doImport({ urls: urls, paths: paths })
             } }, '导入粘贴的内容')),
           fileMsg ? h('p', { style: { fontSize: 'var(--qqs-fs-sm,12px)' } }, fileMsg) : null,
-          result ? h('p', { style: { fontSize: 'var(--qqs-fs-md,13px)', color: '#2f9e44' } }, result) : null,
-          h('div', { style: { textAlign: 'right', marginTop: 8 } }, h('button', { className: 'qqs-btn', onClick: function () { props.onClose() } }, '关闭'))))
+          result ? h('p', { style: { fontSize: 'var(--qqs-fs-md,13px)', color: V2('var(--qqs-success)', '#2f9e44') } }, result) : null,
+          h('div', { className: 'qqs-modal-foot', style: { textAlign: 'right', marginTop: 8 } }, h('button', { className: 'qqs-btn', onClick: function () { props.onClose() } }, '关闭'))))
     }
 
     function GalleryPage(props) {
@@ -2662,7 +2713,7 @@ window.__ModuleLoader__.load({
           h('input', { className: 'qqs-inp', style: { flex: 1, minWidth: 120, padding: '3px 8px', border: '1px solid ' + T.border, borderRadius: T.radius }, placeholder: '搜对象 / 描述 / 时间…', value: search, onChange: function (e) { setSearch(e.target.value) } }),
           h(SButton, { variant: 'primary', size: 'sm', onClick: addRow }, '+ 添加一行')),
         // 表格头
-        h('div', { style: { display: 'flex', alignItems: 'center', background: T.cardHi, border: '1px solid #dde1e7', borderRadius: T.radius + ' ' + T.radius + ' 0 0', fontWeight: 700, fontSize: T.fsSm, color: T.text2 } },
+        h('div', { className: 'qqs-wake-head', style: { display: 'flex', alignItems: 'center', background: T.cardHi, border: '1px solid ' + V2('var(--qqs-border)', '#dde1e7'), borderRadius: T.radius + ' ' + T.radius + ' 0 0', fontWeight: 700, fontSize: T.fsSm, color: T.text2 } },
           h('div', { style: { width: 190, padding: '8px 10px' } }, '方式 / 时间'),
           h('div', { style: { flex: '1 1 26%', minWidth: 140, padding: '8px 10px' } }, '对象'),
           h('div', { style: { flex: '2 1 38%', minWidth: 160, padding: '8px 10px' } }, '任务描述'),
@@ -2676,7 +2727,7 @@ window.__ModuleLoader__.load({
           : shown.map(function (r, idx) {
             var tg = r.tg, tt = r.task
             var nm = chatLabelOf(tg.scope, tg.targetId)
-            return h('div', { key: tg.id + ':' + tt.id, style: { display: 'flex', alignItems: 'center', background: idx % 2 ? T.cardHi : '#ffffff', borderBottom: '1px solid #dde1e7', borderLeft: '1px solid #dde1e7', borderRight: '1px solid #dde1e7', fontSize: T.fsSm } },
+            return h('div', { key: tg.id + ':' + tt.id, className: 'qqs-wake-row', style: { display: 'flex', alignItems: 'center', background: idx % 2 ? T.cardHi : V2('var(--qqs-card)', '#ffffff'), borderBottom: '1px solid ' + V2('var(--qqs-border)', '#dde1e7'), borderLeft: '1px solid ' + V2('var(--qqs-border)', '#dde1e7'), borderRight: '1px solid ' + V2('var(--qqs-border)', '#dde1e7'), fontSize: T.fsSm } },
               // 方式 + 时间（2026-11-01：新增「一次性」，之前只能每天重复）
               //   daily → 顺手的时间输入 HH:MM；once → datetime-local，落到 dueAt(毫秒)
               h('div', { style: { width: 190, padding: '6px 8px', display: 'flex', gap: 4, alignItems: 'center' } },
@@ -2820,11 +2871,11 @@ window.__ModuleLoader__.load({
                   h('input', { className: 'qqs-cb', type: 'checkbox', checked: !!j.enabled, disabled: disabled, onChange: function (e) { act(j, { enabled: e.target.checked }, e.target.checked ? '已启用' : '已停用') } }),
                   ' ' + (j.enabled ? '启用中' : '已停用')),
                 h('button', { className: 'qqs-btn', disabled: disabled, style: { padding: '2px 8px', fontSize: T.fsSm }, onClick: function () { if (window.confirm('删除这条定时任务?')) act(j, {}, '已删除') } }, '删除')),
-              j.prompt ? h('div', { style: { fontSize: T.fsSm, color: '#cfd3dc', background: '#ffffff0a', border: '1px solid #ffffff14', borderRadius: T.radius, padding: '4px 8px', marginTop: 4, whiteSpace: 'pre-wrap', wordBreak: 'break-all' } }, j.prompt) : null)
+              j.prompt ? h('div', { style: { fontSize: T.fsSm, color: V2('var(--qqs-text2)', '#cfd3dc'), background: V2('var(--qqs-card-solid)', '#ffffff0a'), border: '1px solid ' + V2('var(--qqs-border-light)', '#ffffff14'), borderRadius: T.radius, padding: '4px 8px', marginTop: 4, whiteSpace: 'pre-wrap', wordBreak: 'break-all' } }, j.prompt) : null)
           }),
           msg ? h('p', { style: { fontSize: T.fsSm, color: T.success } }, msg) : null))
       return h('div', { style: { width: '100%', color: 'var(--qqs-text,#1f2329)' } },
-        h('div', { style: { display: 'flex', gap: 14, alignItems: 'flex-start', flexWrap: 'wrap' } }, leftCol, rightCol),
+        h('div', { className: 'qqs-2col', style: { display: 'flex', gap: 14, alignItems: 'flex-start', flexWrap: 'wrap' } }, leftCol, rightCol),
         props && props.close ? h('button', { className: 'qqs-btn', onClick: props.close, style: { float: 'right', marginTop: 6 } }, '完成') : null)
     }
 
@@ -3288,11 +3339,11 @@ window.__ModuleLoader__.load({
               h('span', { title: it.disabled ? '已停用' : (it.online ? '在线(绿点)' : '离线/未知(灰点)'), style: { width: 10, height: 10, borderRadius: '50%', display: 'inline-block', background: it.disabled ? '#adb5bd' : (it.online ? '#2f9e44' : '#ced4da'), boxShadow: it.online ? '0 0 0 3px rgba(47,158,68,.18)' : 'none', flex: '0 0 auto', marginLeft: 2 } }),
               h('button', { className: 'qqs-btn', onClick: function () { removeInst(i) }, style: { marginLeft: 'auto' } }, '删除')),
             (folded ? null : h('div', { style: { marginTop: 4 } },
-              inputRow('AppID: ', h('input', { className: 'qqs-inp', style: Object.assign({ width: 220 }, st), value: it.appId || '', onChange: function (e) { upd(i, { appId: e.target.value }) }, placeholder: '如 1234567890' })),
-            inputRow('AppSecret: ', h('input', { className: 'qqs-inp', type: 'password', style: Object.assign({ width: 320 }, st), value: (it.appSecret === SECRET_MASK || (!it.appSecret && it.hasSecret)) ? '' : (it.appSecret || ''), onChange: function (e) { upd(i, { appSecret: e.target.value }) }, placeholder: (it.hasSecret && !it._new) ? '已保存(留空/掩码=保留原值; 填新值=更换)' : '扫码绑定会自动填; 也可手动填(两个都要填全才不弹码)' })),
+              inputRow('AppID: ', h('input', { className: 'qqs-inp', style: Object.assign(V2({ width: '100%', maxWidth: 220 }, { width: 220 }), st), value: it.appId || '', onChange: function (e) { upd(i, { appId: e.target.value }) }, placeholder: '如 1234567890' })),
+            inputRow('AppSecret: ', h('input', { className: 'qqs-inp', type: 'password', style: Object.assign(V2({ width: '100%', maxWidth: 320 }, { width: 320 }), st), value: (it.appSecret === SECRET_MASK || (!it.appSecret && it.hasSecret)) ? '' : (it.appSecret || ''), onChange: function (e) { upd(i, { appSecret: e.target.value }) }, placeholder: (it.hasSecret && !it._new) ? '已保存(留空/掩码=保留原值; 填新值=更换)' : '扫码绑定会自动填; 也可手动填(两个都要填全才不弹码)' })),
             inputRow('Agent 预设(人格): ', (function () { if (presets.length === 0 && !selInvalid) {
                 return h('span', { className: 'qqs-inp', style: { display: 'inline-block', verticalAlign: 'middle', padding: '5px 10px', fontSize: 'var(--qqs-fs-sm,12px)', color: '#e8590c', background: 'var(--qqs-warn-bg,#fff5f0)', borderRadius: 6 } }, '⚠️ 还没有任何 Agent 预设——请在下方②新建/复制一个')
-              } return h('select', { className: 'qqs-inp', style: { width: 320, padding: '4px 8px' }, value: it.preset || '', onChange: function (e) { upd(i, { preset: e.target.value }) } }, opts.map(function (o) { return h('option', { key: o.id, value: o.id, style: selInvalid && o.id === it.preset ? { color: '#e03131' } : null }, o.label) })) })()),
+              } return h('select', { className: 'qqs-inp', style: Object.assign(V2({ width: '100%', maxWidth: 320 }, { width: 320 }), { padding: '4px 8px', boxSizing: 'border-box' }), value: it.preset || '', onChange: function (e) { upd(i, { preset: e.target.value }) } }, opts.map(function (o) { return h('option', { key: o.id, value: o.id, style: selInvalid && o.id === it.preset ? { color: '#e03131' } : null }, o.label) })) })()),
             inputRow('工作目录(各账号数据放这, 留空=默认): ', h('input', { className: 'qqs-inp', style: Object.assign({ width: '90%' }, st), value: it.cwd || '', onChange: function (e) { upd(i, { cwd: e.target.value }) }, placeholder: '如 D:\\bots\\二号机' })),
             (function () {
               var ws = (workspaces || []).filter(function (w) { return w.path && w.count > 0 })
@@ -3338,45 +3389,51 @@ window.__ModuleLoader__.load({
                 h('button', { className: 'qqs-btn', style: { padding: '2px 10px', fontSize: 'var(--qqs-fs-sm,12px)', borderColor: '#1971c299' }, onClick: function () { openPresetEditor(p) } }, '✏️ 人格'),
                 h('button', { className: 'qqs-btn', style: { padding: '2px 10px', fontSize: 'var(--qqs-fs-sm,12px)' }, onClick: function () { openPreset(p.id) } }, '📂 打开文件夹')))
           })),
-        copy ? h('div', { style: { position: 'fixed', inset: 0, background: '#000c', zIndex: 999, display: 'flex', alignItems: 'center', justifyContent: 'center' }, onClick: function () { if (!busy) setCopy(null) } },
-          h('div', { className: 'qqs-modal', style: { background: '#22252e', color: '#e8e8e8', borderRadius: 12, padding: 14, maxWidth: 460, width: '92%' }, onClick: function (e) { e.stopPropagation() } },
-            h('h3', { style: { marginTop: 0 } }, copy.fromStandard ? '从标准模式新建预设' : '复制预设: ' + copy.sourceId),
+        copy ? h('div', { style: { position: 'fixed', inset: 0, background: V2('var(--qqs-overlay,#0009)', '#000c'), zIndex: 999, display: 'flex', alignItems: 'center', justifyContent: 'center' }, onClick: function () { if (!busy) setCopy(null) } },
+          h('div', { className: 'qqs-modal', style: { background: V2('var(--qqs-panel)', '#22252e'), color: V2('var(--qqs-text)', '#e8e8e8'), borderRadius: 12, padding: 14, maxWidth: 460, width: '92%' }, onClick: function (e) { e.stopPropagation() } },
+            h('div', { className: 'qqs-modal-head' },
+              h('h3', { style: { margin: 0 } }, copy.fromStandard ? '从标准模式新建预设' : '复制预设: ' + copy.sourceId),
+              h('button', { type: 'button', className: 'qqs-modal-x', onClick: function () { if (!busy) setCopy(null) }, 'aria-label': '关闭' }, '✕')),
             inputRow('预设 id(=新文件夹名, 字母/数字开头, 可含 - _): ', h('input', { className: 'qqs-inp', style: { width: '100%', boxSizing: 'border-box' }, value: copyId, onChange: function (e) { setCopyId(e.target.value) }, placeholder: '如 my-girl-2' })),
             inputRow('人设名(显示用, 中文随意): ', h('input', { className: 'qqs-inp', style: { width: '100%', boxSizing: 'border-box' }, value: copyName, onChange: function (e) { setCopyName(e.target.value) }, placeholder: '如 我的二号人格' })),
-            h('div', { style: { textAlign: 'right', marginTop: 10 } },
+            h('div', { className: 'qqs-modal-foot', style: { textAlign: 'right', marginTop: 10 } },
               h('button', { className: 'qqs-btn', onClick: function () { if (!busy) setCopy(null) }, style: { marginRight: 8 } }, '取消'),
               h('button', { className: 'qqs-btn', onClick: doCopy, disabled: busy === 'copy' }, '生成新预设')))) : null,
-        editP ? h('div', { style: { position: 'fixed', inset: 0, background: '#000c', zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center' }, onClick: function () { if (!editBusy) setEditP(null) } },
-          h('div', { className: 'qqs-modal', style: { background: '#1f232b', color: '#e8e8e8', borderRadius: 12, padding: 14, maxWidth: 760, width: '94%', maxHeight: '88vh', display: 'flex', flexDirection: 'column' }, onClick: function (e) { e.stopPropagation() } },
-            h('h3', { style: { marginTop: 0 } }, '✏️ 人格编辑器 — ' + editP.name + ' (' + editP.id + ')'),
+        editP ? h('div', { style: { position: 'fixed', inset: 0, background: V2('var(--qqs-overlay,#0009)', '#000c'), zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center' }, onClick: function () { if (!editBusy) setEditP(null) } },
+          h('div', { className: 'qqs-modal', style: { background: V2('var(--qqs-panel)', '#1f232b'), color: V2('var(--qqs-text)', '#e8e8e8'), borderRadius: 12, padding: 14, maxWidth: 760, width: '94%', maxHeight: '88vh', display: 'flex', flexDirection: 'column' }, onClick: function (e) { e.stopPropagation() } },
+            h('div', { className: 'qqs-modal-head' },
+              h('h3', { style: { margin: 0 } }, '✏️ 人格编辑器 — ' + editP.name + ' (' + editP.id + ')'),
+              h('button', { type: 'button', className: 'qqs-modal-x', onClick: function () { if (!editBusy) setEditP(null) }, 'aria-label': '关闭' }, '✕')),
             h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', margin: '2px 0 6px', flexWrap: 'wrap' } },
               h('label', { style: { fontSize: 'var(--qqs-fs-md,13px)' } }, '文件: '),
               h('select', { className: 'qqs-inp', style: { padding: '4px 8px', color: 'var(--qqs-text,#1f2329)', maxWidth: 360 }, value: editFile, onChange: function (e) { pickEditFile(e.target.value) } },
                 editFiles.map(function (fl) { return h('option', { key: fl.name, value: fl.name }, fl.name + ' (' + Math.max(1, Math.ceil(fl.size / 1024)) + 'KB)') })),
-              h('span', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: editP.writable === false ? '#ffa94d' : '#7fd8a8' } }, editP.writable === false ? '🔒 只读(内置预设, 请先复制一份再改)' : (editP.writable ? '✅ 可编辑(你的副本)' : '⏳ 读取权限中…'))),
-            h('p', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: '#9fb0c9', margin: '2px 0 6px' } }, '提示: agent.cordis.yml 里 persona 插件 config.text 就是人设正文; 直接整文件编辑, 保存后新会话生效。'),
-            h('textarea', { className: 'qqs-inp', style: { width: '100%', boxSizing: 'border-box', flex: 1, minHeight: 300, fontFamily: 'ui-monospace,Consolas,monospace', fontSize: 'var(--qqs-fs-sm,12px)', lineHeight: 1.5, color: 'var(--qqs-text,#1f2329)', whiteSpace: 'pre', resize: 'vertical', background: '#fff' }, value: editContent, readOnly: editP.writable === false, spellCheck: false, onChange: function (e) { setEditContent(e.target.value) } }),
-            (editMsg ? h('p', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: '#ffa94d', margin: '4px 0' } }, editMsg) : null),
-            h('div', { style: { textAlign: 'right', marginTop: 8 } },
+              h('span', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: editP.writable === false ? V2('var(--qqs-warn)', '#ffa94d') : V2('var(--qqs-success)', '#7fd8a8') } }, editP.writable === false ? '🔒 只读(内置预设, 请先复制一份再改)' : (editP.writable ? '✅ 可编辑(你的副本)' : '⏳ 读取权限中…'))),
+            h('p', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: V2('var(--qqs-text3)', '#9fb0c9'), margin: '2px 0 6px' } }, '提示: agent.cordis.yml 里 persona 插件 config.text 就是人设正文; 直接整文件编辑, 保存后新会话生效。'),
+            h('textarea', { className: 'qqs-inp', style: { width: '100%', boxSizing: 'border-box', flex: 1, minHeight: 300, fontFamily: 'ui-monospace,Consolas,monospace', fontSize: 'var(--qqs-fs-sm,12px)', lineHeight: 1.5, color: 'var(--qqs-text,#1f2329)', whiteSpace: 'pre', resize: 'vertical', background: V2('var(--qqs-input)', '#fff') }, value: editContent, readOnly: editP.writable === false, spellCheck: false, onChange: function (e) { setEditContent(e.target.value) } }),
+            (editMsg ? h('p', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: V2('var(--qqs-warn)', '#ffa94d'), margin: '4px 0' } }, editMsg) : null),
+            h('div', { className: 'qqs-modal-foot', style: { textAlign: 'right', marginTop: 8 } },
               h('button', { className: 'qqs-btn', onClick: function () { if (!editBusy) setEditP(null) }, style: { marginRight: 8 } }, '关闭'),
               (editP.writable === false ? null : h('button', { className: 'qqs-btn', onClick: saveEditFile, disabled: editBusy || editP.writable === undefined, style: { borderColor: '#2f9e4499', color: 'var(--qqs-text,#171a21)' } }, editBusy ? '保存中…' : '💾 保存')))))
         : null,
-        bind ? h('div', { style: { position: 'fixed', inset: 0, background: '#000c', zIndex: 999, display: 'flex', alignItems: 'center', justifyContent: 'center' } },
-          h('div', { className: 'qqs-modal', style: { background: '#22252e', color: '#e8e8e8', borderRadius: 12, padding: 14, maxWidth: 620, width: '94%' }, onClick: function (e) { e.stopPropagation() } },
-            h('h3', { style: { marginTop: 0 } }, bind.status === 'error' ? '绑定失败' : '扫码绑定 QQ 机器人'),
+        bind ? h('div', { style: { position: 'fixed', inset: 0, background: V2('var(--qqs-overlay,#0009)', '#000c'), zIndex: 999, display: 'flex', alignItems: 'center', justifyContent: 'center' } },
+          h('div', { className: 'qqs-modal', style: { background: V2('var(--qqs-panel)', '#22252e'), color: V2('var(--qqs-text)', '#e8e8e8'), borderRadius: 12, padding: 14, maxWidth: 620, width: '94%' }, onClick: function (e) { e.stopPropagation() } },
+            h('div', { className: 'qqs-modal-head' },
+              h('h3', { style: { margin: 0 } }, bind.status === 'error' ? '绑定失败' : '扫码绑定 QQ 机器人'),
+              h('button', { type: 'button', className: 'qqs-modal-x', onClick: cancelBind, 'aria-label': '关闭' }, '✕')),
             bind.status === 'error'
-              ? h('p', { style: { color: '#ffa94d' } }, '失败: ' + (bind.error || '未知'))
+              ? h('p', { style: { color: V2('var(--qqs-warn)', '#ffa94d') } }, '失败: ' + (bind.error || '未知'))
               : h('div', null,
-                h('p', { style: { fontSize: 'var(--qqs-fs-md,13px)', color: '#cfd3dc' } }, '这个授权页只认「手机 QQ」打开(终端启动时是拿手机扫屏幕上的码 = 同一个链接)。请照做:'),
-                h('ol', { style: { fontSize: 'var(--qqs-fs-md,13px)', color: '#cfd3dc', margin: '4px 0 8px', paddingLeft: 20 } },
+                h('p', { style: { fontSize: 'var(--qqs-fs-md,13px)', color: V2('var(--qqs-text2)', '#cfd3dc') } }, '这个授权页只认「手机 QQ」打开(终端启动时是拿手机扫屏幕上的码 = 同一个链接)。请照做:'),
+                h('ol', { style: { fontSize: 'var(--qqs-fs-md,13px)', color: V2('var(--qqs-text2)', '#cfd3dc'), margin: '4px 0 8px', paddingLeft: 20 } },
                   h('li', null, '点「复制链接」，把链接发到手机 QQ(如发给"文件传输助手")'),
                   h('li', null, '在手机 QQ 里点开链接，按页面提示完成机器人绑定(没有第二个机器人，就在页面里选/建一个)'),
                   h('li', null, '完成后本页自动收到并填好 AppID/AppSecret')),
-                h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', background: '#ffffff12', border: '1px solid #ffffff26', borderRadius: 8, padding: '6px 8px' } },
-                  h('span', { style: { flex: 1, fontSize: 'var(--qqs-fs-xs,11px)', color: '#9fb0c9', wordBreak: 'break-all', maxHeight: 60, overflow: 'auto' } }, bind.url),
+                h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', background: V2('var(--qqs-card-solid)', '#ffffff12'), border: '1px solid ' + V2('var(--qqs-border)', '#ffffff26'), borderRadius: 8, padding: '6px 8px' } },
+                  h('span', { style: { flex: 1, fontSize: 'var(--qqs-fs-xs,11px)', color: V2('var(--qqs-text3)', '#9fb0c9'), wordBreak: 'break-all', maxHeight: 60, overflow: 'auto' } }, bind.url),
                   h('button', { className: 'qqs-btn', onClick: function () { try { navigator.clipboard.writeText(bind.url).then(function () { setBind(function (o) { return o ? Object.assign({}, o, { copied: true }) : o }) }).catch(function () {}) } catch (e) {} } }, bind.copied ? '已复制 ✓' : '复制链接')),
-                h('p', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: '#8a97ad' } }, '提示: 二维码内容就是这个链接——手机 QQ 扫电脑屏的码 = 在手机 QQ 里点开它, 效果相同。等待中…(过期会自动刷新, 重新复制最新链接即可)')),
-            h('div', { style: { textAlign: 'right', marginTop: 8 } },
+                h('p', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: V2('var(--qqs-text3)', '#8a97ad') } }, '提示: 二维码内容就是这个链接——手机 QQ 扫电脑屏的码 = 在手机 QQ 里点开它, 效果相同。等待中…(过期会自动刷新, 重新复制最新链接即可)')),
+            h('div', { className: 'qqs-modal-foot', style: { textAlign: 'right', marginTop: 8 } },
               h('button', { className: 'qqs-btn', onClick: cancelBind }, '取消绑定')))) : null,
         msg ? h('p', { style: { fontSize: 'var(--qqs-fs-md,13px)', color: '#1d7a31', fontWeight: 600 } }, msg) : null,
         props && props.close ? h('button', { className: 'qqs-btn', onClick: props.close, style: { float: 'right', marginTop: 6 } }, '完成') : null)
@@ -3663,6 +3720,39 @@ var QQS_V2_CSS = [
   '@media (prefers-reduced-motion:reduce){.qqs-skel i{animation:none!important;background:var(--qqs-card-solid)!important}}',
   // ⑩ P1-4：聊天长列表屏幕外跳过布局绘制
   '#qqs-dock-panel .dk-crow{content-visibility:auto;contain-intrinsic-size:auto 72px}',
+  // ⑪ P1-6：窄屏布局（表格变卡片 / 弹窗全屏 + 标题栏 + 吸底按钮 / 选择器底部抽屉 / 定时页单栏与行堆叠）
+  '.qqs-modal-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px}',
+  '.qqs-modal-x{flex:none;width:36px;height:36px;min-width:36px;min-height:36px;border:none;border-radius:8px;background:transparent;color:var(--qqs-text2);font-size:18px;line-height:1;cursor:pointer;display:inline-flex;align-items:center;justify-content:center}',
+  '@media (hover:hover){.qqs-modal-x:hover{background:var(--qqs-card-solid);color:var(--qqs-text)}}',
+  '.qqs-sheet-mask{position:fixed;inset:0;z-index:1100;background:var(--qqs-overlay,#0009);display:flex;align-items:flex-end;justify-content:center}',
+  '.qqs-sheet{width:100%;max-height:75dvh;background:var(--qqs-panel);color:var(--qqs-text);border-radius:16px 16px 0 0;padding:8px 14px calc(12px + env(safe-area-inset-bottom,0px));box-sizing:border-box;display:flex;flex-direction:column;gap:8px;box-shadow:var(--qqs-shadow-2)}',
+  '.qqs-sheet-grip{width:40px;height:5px;border-radius:3px;background:var(--qqs-border);margin:2px auto 0}',
+  '.qqs-sheet-head{display:flex;align-items:center;justify-content:space-between;gap:8px}',
+  '.qqs-sheet-search{width:100%!important;box-sizing:border-box;min-height:44px;font-size:16px!important;padding:8px 12px!important}',
+  '.qqs-sheet-list{flex:1;overflow:auto;-webkit-overflow-scrolling:touch}',
+  '.qqs-sheet-sec{font-size:var(--qqs-fs-xs,12px);color:var(--qqs-text3);font-weight:700;padding:8px 4px 4px}',
+  '.qqs-sheet-item{display:flex;align-items:center;gap:10px;min-height:48px;padding:6px 8px;border-radius:10px;cursor:pointer;box-sizing:border-box}',
+  '.qqs-sheet-item:active{background:var(--qqs-primary-bg)}',
+  '.qqs-sheet-ava{flex:none;width:32px;height:32px;border-radius:50%;background:var(--qqs-primary-bg);color:var(--qqs-primary-fg);font-weight:700;font-size:var(--qqs-fs-sm,13px);display:inline-flex;align-items:center;justify-content:center}',
+  '.qqs-sheet-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--qqs-fs-md,14px);color:var(--qqs-text)}',
+  '.qqs-sheet-tail{flex:none;font-size:var(--qqs-fs-xs,12px);color:var(--qqs-text3);font-family:ui-monospace,Consolas,monospace}',
+  '@media (max-width:599px){',
+  '.qqs-modal-x{width:44px;height:44px;min-width:44px;min-height:44px}',
+  '.qqs-dt{border:none!important;background:transparent!important}',
+  '.qqs-dt table,.qqs-dt tbody,.qqs-dt tr,.qqs-dt td{display:block!important;width:100%!important;box-sizing:border-box}',
+  '.qqs-dt thead{display:none}',
+  '.qqs-dt tr{border:1px solid var(--qqs-border);border-radius:var(--qqs-r-md,10px);margin:0 0 10px;padding:6px 12px;background:var(--qqs-card)!important}',
+  '.qqs-dt td{display:flex!important;justify-content:space-between;align-items:center;gap:12px;padding:8px 0!important;border-bottom:1px solid var(--qqs-border-light)!important}',
+  '.qqs-dt td:last-child{border-bottom:none!important}',
+  '.qqs-dt td::before{content:attr(data-label);color:var(--qqs-text3);font-size:var(--qqs-fs-sm,12px);flex:none}',
+  '.qqs-modal{position:fixed!important;inset:0!important;max-width:none!important;width:100%!important;max-height:none!important;height:100dvh;border-radius:0!important;display:flex!important;flex-direction:column;padding:calc(12px + env(safe-area-inset-top,0px)) 16px calc(12px + env(safe-area-inset-bottom,0px))!important;overflow:auto;box-sizing:border-box}',
+  '.qqs-modal .qqs-modal-foot{position:sticky;bottom:0;background:inherit;padding-top:10px;margin-top:auto!important;display:flex!important;gap:10px;flex-wrap:wrap}',
+  '.qqs-modal .qqs-modal-foot>*{flex:1;min-height:44px;margin-right:0!important}',
+  '.qqs-2col>*{flex:1 1 100%!important;min-width:0!important;max-width:none!important}',
+  '.qqs-wake-head{display:none!important}',
+  '.qqs-wake-row{flex-wrap:wrap!important;padding:8px 10px!important;gap:6px;border-radius:var(--qqs-r-md,10px);margin-bottom:8px;border:1px solid var(--qqs-border)!important}',
+  '.qqs-wake-row>div{width:auto!important;min-width:0!important;flex:1 1 100%!important;padding:2px 0!important;text-align:left!important}',
+  '}',
 ].join('')
 /** v2 样式层：注入一次，并始终保持在 <head> 末尾（每个 ensure*Css 之后都调一次，幂等） */
 function ensureV2Css() {
@@ -10305,16 +10395,18 @@ function ensureV2Css() {
       }) : list
 
       return h('div', null,
-        h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, marginBottom: 12 } },
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, marginBottom: 12, flexWrap: 'wrap' } },
           h('input', {
-            style: {
-              width: 320, maxWidth: '50%', boxSizing: 'border-box',
-              padding: '7px 12px', fontSize: 'var(--qqs-fs-sm,12.5px)', borderRadius: 16,
-              border: '1px solid var(--dsw-alias-border, var(--qqs-border,#45454c))',
-              background: 'var(--dsw-alias-bg-primary, var(--qqs-card,#252528))',
-              color: 'var(--dsw-alias-text-primary, var(--qqs-text,#e8e8ea))',
-              colorScheme: 'dark', outline: 'none',
-            },
+            style: Object.assign(
+              V2({ width: '100%', maxWidth: 320, flex: '1 1 200px' }, { width: 320, maxWidth: '50%' }),
+              {
+                boxSizing: 'border-box',
+                padding: '7px 12px', fontSize: 'var(--qqs-fs-sm,12.5px)', borderRadius: 16,
+                border: '1px solid var(--dsw-alias-border, var(--qqs-border,#45454c))',
+                background: 'var(--dsw-alias-bg-primary, var(--qqs-card,#252528))',
+                color: 'var(--dsw-alias-text-primary, var(--qqs-text,#e8e8ea))',
+                colorScheme: 'dark', outline: 'none',
+              }),
             className: 'qqs-mk-search',
             placeholder: '搜索插件名 / 作者 / 标签…',
             value: search,
@@ -10330,7 +10422,9 @@ function ensureV2Css() {
           h('span', { style: { fontSize: 'var(--qqs-fs-xs,11.5px)', color: 'var(--qqs-text3,#a8a8b2)' } }, '代理'),
           h('input', {
             className: 'qqs-mk-search qqs-mk-proxy',
-            style: { width: 280, maxWidth: '50%', padding: '6px 11px', fontSize: 'var(--qqs-fs-sm,12px)', borderRadius: 14 },
+            style: Object.assign(
+              V2({ width: '100%', maxWidth: 280, flex: '1 1 180px' }, { width: 280, maxWidth: '50%' }),
+              { boxSizing: 'border-box', padding: '6px 11px', fontSize: 'var(--qqs-fs-sm,12px)', borderRadius: 14 }),
             placeholder: 'http://127.0.0.1:29290（留空=直连）',
             value: proxyInput,
             onChange: function (e) { setProxyInput(e.target.value) },
