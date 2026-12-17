@@ -6192,3 +6192,17 @@ getAll(scope) {
 - **扩展契约两大能力补齐**（`src/features/ext-gateway-events.ts` + `src/features/ext-capabilities.ts` + `src/features/ext-hooks.ts` + `src/gateway/bootstrap.ts`）：
   - `caps.onGatewayEvent(types, handler)`：允许扩展按事件名/数组/`'*'` 订阅本实例的 QQ 网关 `rawEvent`（遵循 §26.3 多实例铁律，以 **`settingsNs`** 为主键隔离——即使同 profile 多台机器人共享默认 `dataRoot` 也不串台；通过 `setActiveGatewayOwner` 使非 hook 订阅也能随网关代次统一回收，并设单桶 128 条上限；回调异常写入 `noteDeliver` 并完全隔离）；
   - `caps.silentTo(scope, peerId, text)`：向指定活跃 QQ 会话静默注入上下文（优先走宿主绑定的实例 manager，兜底查 `session-registry` 指定 `explicitNs` 时严格只匹配该命名空间不跨 ns 借用 `appId`，对同 `dataRoot` 多实例 fail-closed；参数异常与失败路径均记 `noteDeliver('silentTo', false, err)`）。
+
+---
+
+## §50 DSH 0.3 会话分叉修复 + `/model` 切换方式确认卡片 + 快捷菜单 ack（2026-12-17）
+
+- **修复 DSH 0.3 下跨服务商/换模型不 fork 新会话的真 Bug**（`src/session/session-manager.ts` + `src/session/types.ts`）：
+  - **根因**：DSH 0.3 的 `ctx.get('sessions')`（`dsh-session-store`）移除了旧版 `.fork()` 方法；原先 `forkCurrentSession(..., inherit=true)` 调 `sessionsService.fork(record.agent.session)` 必抛 `TypeError`，落进 `degraded` 分支沿用原 `sessionId`，导致跨服务商（如 `opencode/deepseek-flash` → `deepseek-official/deepseek-flash`）换模型根本没有 fork 新子会话。
+  - **修法**：优先走 DSH 0.3 正统分叉链：`sessions.flush` → `sessionQuery.observeSession(sessionId)` → `latestCompletedPrefixBoundary(events)` → `observed.data.fork(childId, { at, meta })` → `agents.createFromData(childData, ...)`（保留 DSH 0.2 `sessions.fork` 兼容），并在子会话创建后显式调 `applyModelRoute`（`agent.model.select`）覆盖可能继承自父会话的旧 `model/select` 记录；同时修复 `applyModelRoute` 在跨模型/跨服务商切换时误继承旧模型 `reasoningEffort` 的隐患。
+- **`/model` 触发换会话分支时弹出「是否换会话」选择卡片**（`src/features/model-switcher.ts` + `src/commands/model.ts` + `src/gateway/bootstrap.ts`）：
+  - 活跃会话切换不同服务商或不同模型时，不再静默决定，先发 `msw:*` 确认卡片让用户四选一：`🔀 新开子会话(保留历史)`（默认推荐，`mode='fork'`）/ `⚡ 原地切换(不换会话)`（`mode='in-place'`）/ `🆕 全新空会话(清历史)`（`mode='fresh'`）/ `✖ 取消`；跨服务商附带提醒文案；无活跃会话或同模型仅改思考强度时仍直切不打扰。
+  - 待选状态 `pendingEffort` / `pendingSessionSwitch` 收归控制器实例私有 Map（消除多实例串台），按钮回调接入 `setAckCode`（非主人 `code=4`、过期 `code=3`），并在 `dispose` 时同步摘除实例注册表。
+- **吸收上游 `tencent-connect/dsh-qqbot`（MIT）`ae81be77` 两项体验改进**：
+  - `src/gateway/bootstrap.ts`：`interaction` 监听兼容 `ev.type ?? ev.data?.type`，收到 `type=12`（单聊快捷菜单回调）立即 `acknowledgeInteraction` 消除客户端转圈；
+  - `src/features/qq-user-questions.ts`：单选提问/审批按钮加上固定短值 `group_id: 'question'`（多选不加、绝不拼长题号），点选后其余选项自动变灰。

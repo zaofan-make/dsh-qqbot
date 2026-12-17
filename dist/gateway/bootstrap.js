@@ -36,7 +36,7 @@ import { createExtToolInteractionController } from '../features/ext-tool-interac
 import { makeExtCaps } from '../features/ext-capabilities.js';
 import { readBotplayEvents } from '../features/botplay-store.js';
 import { PresetSwitcherController, setPresetCardImpl } from '../features/preset-switcher.js';
-import { ModelSwitcherController, setModelCardImpl, setEffortPickerImpl } from '../features/model-switcher.js';
+import { ModelSwitcherController, setModelCardImpl, setEffortPickerImpl, setSessionSwitchPickerImpl } from '../features/model-switcher.js';
 import { registerMemStats } from '../features/mem-stats.js';
 import { imagePathCacheSize } from '../features/image-path-cache.js';
 import { buildCommandList } from '../commands/index.js';
@@ -1308,6 +1308,8 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
     setModelCardImpl(myNs, (target, scope, peerId, page) => modelSwitcher.sendCard(target, scope, peerId, page ?? 0));
     // 2026-11-08：命令侧手动指定模型后，也要接着弹「思考强度」卡
     setEffortPickerImpl(myNs, (target, scope, peerId, pick) => modelSwitcher.beginEffortPick(target, scope, peerId, pick));
+    // 2026-12-17：带显式 effort 且会触发换会话分支时，弹「是否换会话」确认卡
+    setSessionSwitchPickerImpl(myNs, (target, scope, peerId, pick) => modelSwitcher.confirmOrApplySwitch(target, scope, peerId, pick));
     // 指令型按钮(Phase2): 点击后执行斜杠命令(不经 AI)。复用 buildCommandList 的 handler,
     // 模拟一个最小命令 ctx(command 名称/空参 + 消息壳), 返回 handler 结果文本。
     // 指令型按钮(Phase2): 点击后执行斜杠命令(不经 AI)。复用 buildCommandList 的 handler,
@@ -1403,12 +1405,25 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             const ev = event;
             // 诊断落盘(排查按钮回调是否到达; ~/.dsh/botplay-diag.log)
             try {
-                const line = `[${new Date().toISOString()}] interaction id=${ev?.id ?? '?'} type=${ev?.data?.type ?? '?'} btn=${ev?.data?.resolved?.button_data ?? '(none)'} group_member=${event.group_member_openid ?? ''} user=${event.user_openid ?? ''}`;
+                const line = `[${new Date().toISOString()}] interaction id=${ev?.id ?? '?'} type=${ev?.type ?? ev?.data?.type ?? '?'} btn=${ev?.data?.resolved?.button_data ?? '(none)'} group_member=${event.group_member_openid ?? ''} user=${event.user_openid ?? ''}`;
                 diagWrite('botplay-diag', line);
             }
             catch { /* 诊断失败忽略 */ }
-            if (ev?.data?.type !== 11)
-                return; // 只处理消息按钮回调
+            const itType = ev?.type ?? ev?.data?.type;
+            // 单聊快捷菜单回调（type=12，参考上游 ae81be77）：平台要求立即回应，否则客户端一直转圈到超时
+            if (itType === 12) {
+                try {
+                    if (ev?.id) {
+                        await bot.acknowledgeInteraction(ev.id);
+                    }
+                    logger.debug?.(`[qq-interaction] 已回应单聊快捷菜单回调 id=${ev?.id ?? '?'}`);
+                }
+                catch { /* ack 失败不致命 */ }
+                return;
+            }
+            // 仅消息按钮回调（type=11 或缺省旧载荷）需要继续分发与回应；其他类型（反馈/清空/授权等）平台不要求回应
+            if (itType !== undefined && itType !== 11)
+                return;
             const target = replyTargetOfInteraction(ev, ctx, manager);
             let consumed = false;
             let ackCode = 0;
@@ -1420,7 +1435,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                 }
                 if (!consumed && modelSwitcher) {
                     const scope = target.scope === 'group' ? 'group' : 'c2c';
-                    consumed = await modelSwitcher.handleInteraction(ev, target, scope, target.targetId);
+                    consumed = await modelSwitcher.handleInteraction(ev, target, scope, target.targetId, setAckCode);
                 }
                 if (!consumed && approvalController)
                     consumed = await approvalController.handleInteraction(ev, target, setAckCode);
@@ -1630,6 +1645,9 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             registerBotplayController(myNs, undefined);
             setBotplayTriggerImpl(myNs, undefined);
             setBotplayCatalogImpl(myNs, undefined);
+            setModelCardImpl(myNs, undefined);
+            setEffortPickerImpl(myNs, undefined);
+            setSessionSwitchPickerImpl(myNs, undefined);
             registerSessionManager(myNs, undefined);
             approvalController?.dispose();
             questionController?.dispose();

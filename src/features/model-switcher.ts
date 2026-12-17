@@ -14,6 +14,8 @@
  */
 import type { QQBotSender } from '../transport/outbound-buffer.js';
 import type { SessionManager } from '../session/session-manager.js';
+import type { ModelSwitchMode, ModelSwitchModeUsed } from '../session/types.js';
+import type { InteractionAckCode } from '../api/group-admin.js';
 
 /** 按钮回调数据前缀 */
 const BTN_PREFIX = 'mdl:';
@@ -23,9 +25,26 @@ const BTN_PREFIX = 'mdl:';
  * data 形如 `eff:<idx>` / `eff:skip`
  */
 const EFF_PREFIX = 'eff:';
+/**
+ * 第三步（换会话确认卡片，2026-12-17 主人要求）：
+ * 当切换目标与当前活跃会话的服务商或模型不同、会触发换会话分支时，
+ * 弹出选择卡片由用户决定「新开子会话（保留上下文） / 全新空会话 / 当前会话原地切换 / 取消」。
+ * data 形如 `msw:fork` / `msw:fresh` / `msw:inplace` / `msw:cancel`
+ */
+const MSW_PREFIX = 'msw:';
 
-/** 等待"选强度"的模型（key = `${scope}:${peerId}`） */
-const pendingEffort = new Map<string, { provider: string; model: string; name: string }>();
+/** 切换方式确认卡片选项（含 cancel） */
+export type SessionSwitchButtonAction = ModelSwitchMode | 'cancel';
+
+/** 待确认切换方式的模型选型 */
+export interface PendingModelSwitch {
+  provider: string;
+  model: string;
+  name: string;
+  effort?: string;
+  /** 仅用于回执展示用户显式点选但被模型清洗掉时的原始请求档位 */
+  requestedEffort?: string;
+}
 /**
  * 布局照 `/子会话` 的模型选择卡（主人 2026-10-30 指定参考）：
  *   每行 **5 个**，最多 **4 行**选项（=20 个/页），第 5 行留给翻页导航；
@@ -69,10 +88,7 @@ export async function sendModelCard(
   return impl(target, scope, peerId, page);
 }
 
-/**
- * 解析思考强度卡片的按钮 data：`eff:<idx>` 或 `eff:skip`。
- * @returns idx / 'skip' / null（不是强度卡）
- */
+/** 解析思考强度卡片的按钮 data：`eff:<idx>` 或 `eff:skip`。 */
 export function parseEffortButton(data: string | undefined): { idx: number } | 'skip' | null {
   if (!data || !data.startsWith(EFF_PREFIX)) return null;
   const key = data.slice(EFF_PREFIX.length);
@@ -81,7 +97,61 @@ export function parseEffortButton(data: string | undefined): { idx: number } | '
   return Number.isInteger(idx) && idx >= 0 ? { idx } : null;
 }
 
-/** 解析按钮 data：`mdl:<page>:<idx|prev|next>` */
+/** 解析「切换方式」确认卡片的按钮 data：`msw:fork|fresh|inplace|cancel`。 */
+export function parseSessionSwitchButton(data: string | undefined): SessionSwitchButtonAction | null {
+  if (!data || !data.startsWith(MSW_PREFIX)) return null;
+  const key = data.slice(MSW_PREFIX.length);
+  if (key === 'fork') return 'fork';
+  if (key === 'fresh') return 'fresh';
+  if (key === 'inplace') return 'in-place';
+  if (key === 'cancel') return 'cancel';
+  return null;
+}
+
+/** 根据实际执行结果构造诚实、清晰的模型切换回执文案 */
+export function formatModelSwitchReceipt(
+  pick: { provider: string; model: string; name: string },
+  applied: { effort?: string; superseded?: boolean; modeUsed?: ModelSwitchModeUsed },
+  opts?: { requestedEffort?: string; noEffortOptions?: boolean; effortStale?: boolean },
+): string {
+  if (applied.superseded) {
+    return '⚠️ 本次模型切换已被更新的操作取代，未生效（请以当前会话模型为准）。';
+  }
+  if (applied.modeUsed === 'unchanged') {
+    return `ℹ️ 当前已经是 ${pick.name}（${pick.provider}）了，没有做任何改动。`;
+  }
+  let effortLine = '';
+  if (applied.effort) {
+    effortLine = `思考强度：${applied.effort}`;
+  } else if (opts?.requestedEffort) {
+    effortLine = `思考强度：（该模型不支持 "${opts.requestedEffort}"，已不设档位）`;
+  } else if (opts?.noEffortOptions) {
+    effortLine = '思考强度：（该模型没有可选的档位，未设置）';
+  } else {
+    effortLine = '思考强度：模型默认档';
+  }
+  const modeLine = (() => {
+    switch (applied.modeUsed) {
+      case 'fork':
+        return '🔀 已新开子会话（保留上下文，旧会话已归档），立即生效。';
+      case 'fresh':
+        return '🆕 已开启全新空会话（清空上下文，旧会话已归档），立即生效。';
+      case 'in-place':
+        return '⚡ 已在当前会话原地切换（未新开会话），下轮生效。';
+      case 'effort-only':
+        return '🧠 已在当前会话原地更新思考强度（未新开会话），下轮生效。';
+      case 'deferred':
+        return '💾 偏好已保存（当前无活跃会话，下次对话自动生效）。';
+      case 'degraded':
+        return '⚠️ 宿主未能创建子会话，已降级保存偏好并释放旧句柄（下次对话生效）。';
+      default:
+        return '立即生效，对话上下文保留。';
+    }
+  })();
+  const extra = opts?.effortStale ? '\n（你点的那个档位已不在列表里了）' : '';
+  return `✅ 模型已切换: ${pick.name}（\`${pick.provider}\`）\n${effortLine}\n${modeLine}${extra}`;
+}
+
 /** 「发思考强度卡片」的实现登记表（按实例 ns），给命令侧复用 */
 type EffortPickerImpl = (
   target: Parameters<QQBotSender['sendMarkdownWithKeyboard']>[0],
@@ -92,8 +162,9 @@ type EffortPickerImpl = (
 const effortPickerImpls = new Map<string, EffortPickerImpl>();
 
 /** bootstrap 装配期调用：把 controller 的强度卡片挂到实例 ns 上 */
-export function setEffortPickerImpl(ns: string, impl: EffortPickerImpl): void {
-  effortPickerImpls.set(ns, impl);
+export function setEffortPickerImpl(ns: string, impl: EffortPickerImpl | undefined): void {
+  if (impl) effortPickerImpls.set(ns, impl);
+  else effortPickerImpls.delete(ns);
 }
 
 /**
@@ -111,6 +182,39 @@ export async function pickEffort(
   if (!impl) {
     if (effortPickerImpls.size === 1) return (effortPickerImpls.values().next().value as EffortPickerImpl)(target, scope, peerId, pick);
     return '思考强度卡片未就绪（宿主未接线），可用 /bot-model provider/model effort 直接指定';
+  }
+  return impl(target, scope, peerId, pick);
+}
+
+/** 「发切换方式确认卡片（是否换会话）」的实现登记表（按实例 ns），给命令侧带 effort 直切时复用 */
+type SessionSwitchPickerImpl = (
+  target: Parameters<QQBotSender['sendMarkdownWithKeyboard']>[0],
+  scope: 'group' | 'c2c',
+  peerId: string,
+  pick: PendingModelSwitch,
+) => Promise<string>;
+const sessionSwitchPickerImpls = new Map<string, SessionSwitchPickerImpl>();
+
+/** bootstrap 装配期调用：把 controller 的换会话确认卡挂到实例 ns 上 */
+export function setSessionSwitchPickerImpl(ns: string, impl: SessionSwitchPickerImpl | undefined): void {
+  if (impl) sessionSwitchPickerImpls.set(ns, impl);
+  else sessionSwitchPickerImpls.delete(ns);
+}
+
+/** 命令侧入口：带显式 effort 且会触发换会话时，先弹切换方式确认卡 */
+export async function pickSessionSwitch(
+  ns: string,
+  target: Parameters<QQBotSender['sendMarkdownWithKeyboard']>[0],
+  scope: 'group' | 'c2c',
+  peerId: string,
+  pick: PendingModelSwitch,
+): Promise<string> {
+  const impl = sessionSwitchPickerImpls.get(ns);
+  if (!impl) {
+    if (sessionSwitchPickerImpls.size === 1) {
+      return (sessionSwitchPickerImpls.values().next().value as SessionSwitchPickerImpl)(target, scope, peerId, pick);
+    }
+    return '';
   }
   return impl(target, scope, peerId, pick);
 }
@@ -180,6 +284,10 @@ function modelKeyboard(
 }
 
 export class ModelSwitcherController {
+  /** 按控制器实例隔离待选状态（多实例零串台） */
+  private readonly pendingEffort = new Map<string, { provider: string; model: string; name: string }>();
+  private readonly pendingSessionSwitch = new Map<string, PendingModelSwitch>();
+
   /**
    * 取**全部**服务商的模型，按 provider 分组排序（照 `/子会话` 的做法）。
    *
@@ -271,8 +379,103 @@ export class ModelSwitcherController {
     peerId: string,
     pick: { provider: string; model: string; name: string },
   ): Promise<string> {
-    pendingEffort.set(`${scope}:${peerId}`, pick);
+    this.pendingEffort.set(`${scope}:${peerId}`, pick);
     return this.sendEffortCard(target, scope, peerId);
+  }
+
+  /**
+   * 命令侧 / 卡片侧统一收口：若目标模型会触发换会话分支（活跃会话且服务商或模型改变），
+   * 先弹「是否换会话」选择卡片；否则直接应用切换。
+   */
+  async confirmOrApplySwitch(
+    target: Parameters<QQBotSender['sendMarkdownWithKeyboard']>[0],
+    scope: 'group' | 'c2c',
+    peerId: string,
+    pick: PendingModelSwitch,
+    opts?: { sendDirectResult?: boolean; noEffortOptions?: boolean; effortStale?: boolean },
+  ): Promise<string> {
+    const peerKey = `${scope}:${peerId}`;
+    const check = this.manager.willSwitchModelChangeSession?.(scope, peerId, {
+      provider: pick.provider,
+      model: pick.model,
+    });
+    if (check?.willChange) {
+      this.pendingSessionSwitch.set(peerKey, pick);
+      return this.sendSessionSwitchCard(target, scope, peerId, pick, check.crossProvider, check.current);
+    }
+    this.pendingSessionSwitch.delete(peerKey);
+    const applied = await this.manager.setModelOverride(scope, peerId, {
+      provider: pick.provider,
+      model: pick.model,
+      ...(pick.effort ? { effort: pick.effort } : {}),
+    });
+    const resultMsg = formatModelSwitchReceipt(pick, applied, {
+      requestedEffort: pick.requestedEffort,
+      noEffortOptions: opts?.noEffortOptions,
+      effortStale: opts?.effortStale,
+    });
+    if (opts?.sendDirectResult) {
+      try { await this.sender.sendMarkdown(target, resultMsg); } catch { /* ignore */ }
+    }
+    return resultMsg;
+  }
+
+  /** 发「是否换会话」选择卡片（触发换会话分支时弹出） */
+  private async sendSessionSwitchCard(
+    target: Parameters<QQBotSender['sendMarkdownWithKeyboard']>[0],
+    scope: 'group' | 'c2c',
+    peerId: string,
+    pick: PendingModelSwitch,
+    crossProvider: boolean,
+    current?: { provider: string; model: string; effort?: string },
+  ): Promise<string> {
+    const mk = (label: string, data: string, style: number) => ({
+      id: data,
+      group_id: 'model-sw',
+      render_data: { label: label.slice(0, 24), visited_label: label.slice(0, 24), style },
+      action: { type: 1, permission: { type: 2 }, data, unsupport_tips: '请重新发 /model 操作' },
+    });
+    const rows = [
+      {
+        buttons: [
+          mk('🔀 新开子会话(保留历史)', `${MSW_PREFIX}fork`, 1),
+          mk('⚡ 原地切换(不换会话)', `${MSW_PREFIX}inplace`, 0),
+        ],
+      },
+      {
+        buttons: [
+          mk('🆕 全新空会话(清历史)', `${MSW_PREFIX}fresh`, 0),
+          mk('✖ 取消', `${MSW_PREFIX}cancel`, 0),
+        ],
+      },
+    ];
+    const curLabel = current ? `${current.provider}/${current.model}` : '当前会话模型';
+    const lines = [
+      '### 🔀 是否新开会话切换模型？',
+      '',
+      `**当前:** \`${curLabel}\``,
+      `**目标:** **${pick.name}** · \`${pick.provider}\`${pick.effort ? `（思考强度: \`${pick.effort}\`）` : ''}`,
+      ...(crossProvider
+        ? ['', `> ⚠️ 跨服务商切换（\`${current?.provider ?? '?'}\` → \`${pick.provider}\`），建议「**新开子会话**」或「**全新空会话**」，避免不同服务商上下文/缓存不兼容。`]
+        : []),
+      '',
+      '- **新开子会话**：fork 保留当前上下文，旧会话自动归档（推荐）',
+      '- **原地切换**：留在当前会话直接换模型，不新建子会话',
+      '- **全新空会话**：不带旧上下文开新档，旧会话自动归档',
+    ];
+    try {
+      await this.sender.sendMarkdownWithKeyboard(target, lines.join('\n'), { content: { rows } });
+      return '✅ 已发出切换方式确认卡片（请选择是否新开会话）';
+    } catch (err) {
+      this.logger.warn?.(`[model-switcher] 切换方式卡片发送失败，自动回落新开子会话: ${err instanceof Error ? err.message : String(err)}`);
+      this.pendingSessionSwitch.delete(`${scope}:${peerId}`);
+      const applied = await this.manager.setModelOverride(scope, peerId, {
+        provider: pick.provider,
+        model: pick.model,
+        ...(pick.effort ? { effort: pick.effort } : {}),
+      }, { mode: 'fork' });
+      return formatModelSwitchReceipt(pick, applied, { requestedEffort: pick.requestedEffort });
+    }
   }
 
   /**
@@ -293,31 +496,19 @@ export class ModelSwitcherController {
     peerId: string,
     opts?: { sendDirectResult?: boolean },
   ): Promise<string> {
-    const pending = pendingEffort.get(`${scope}:${peerId}`);
+    const pending = this.pendingEffort.get(`${scope}:${peerId}`);
     if (!pending) return '没有待选强度的模型，先发 /model 选一个';
-    // ★ 2026-11-29：**按这个模型真实支持的档位列**，别再拿全局兜底糊上去。
-    //   原来调 `listReasoningEfforts()` → `llm.reasoningEfforts?.()`，而那个方法在宿主门面里
-    //   **不存在**（0 命中）⇒ 永远回落 ['off','low','high','max'] ⇒ **不管什么模型卡片都列这四档**。
-    //   用户实测：火山豆包压根没配思考档位，卡片照样列。
     let efforts: string[] = [];
     try { efforts = await this.manager.listModelEfforts(pending.provider, pending.model); } catch { /* ignore */ }
     if (!efforts.length) {
-      // ★ 该模型没有可选档位 ⇒ **直接切换模型**，不再走"选档"这一步。
-      //   ⚠️ 2026-11-29 修：原来这里只 `return `ℹ️ 没有可选的思考档位…`` 就结束了，
-      //   模型压根没切 —— 用户实测「选了火山豆包，没弹卡片，但也没切换模型」。
-      //   没有档位可选 ≠ 不能切模型，这是两件事。
-      pendingEffort.delete(`${scope}:${peerId}`);
-      const applied = await this.manager.setModelOverride(scope, peerId, {
-        provider: pending.provider,
-        model: pending.model,
-      });
-      const resultMsg = applied.superseded
-        ? '⚠️ 本次模型切换已被更新的操作取代，未生效（请以当前会话模型为准）。'
-        : `✅ 模型已切换: ${pending.name}\n${applied.effort ? `思考强度：${applied.effort}` : '思考强度：（该模型没有可选的档位，未设置）'}\n立即生效，对话上下文保留。`;
-      if (opts?.sendDirectResult) {
-        try { await this.sender.sendMarkdown(target, resultMsg); } catch { /* ignore */ }
-      }
-      return resultMsg;
+      this.pendingEffort.delete(`${scope}:${peerId}`);
+      return this.confirmOrApplySwitch(
+        target,
+        scope,
+        peerId,
+        { provider: pending.provider, model: pending.model, name: pending.name },
+        { sendDirectResult: opts?.sendDirectResult, noEffortOptions: true },
+      );
     }
     const mk = (label: string, data: string, style: number) => ({
       id: data,
@@ -346,91 +537,127 @@ export class ModelSwitcherController {
     }
   }
 
-  /** interaction 回调：`mdl:<page>:<idx|prev|next>`。@returns true=已消费 */
+  /** interaction 回调：`mdl:*` / `eff:*` / `msw:*`。@returns true=已消费 */
   async handleInteraction(
     event: unknown,
     target: Parameters<QQBotSender['sendMarkdownWithKeyboard']>[0],
     scope: 'group' | 'c2c',
     peerId: string,
+    setAckCode?: (code: InteractionAckCode) => void,
   ): Promise<boolean> {
     const e = event as {
+      type?: number;
       data?: { type?: number; resolved?: { button_data?: string } };
       group_member_openid?: string;
       user_openid?: string;
     };
-    if (e?.data?.type !== 11) return false;
+    const itType = e?.type ?? e?.data?.type;
+    if (itType !== undefined && itType !== 11) return false;
+    const peerKey = `${scope}:${peerId}`;
 
-    // ── 第二步：思考强度卡片（2026-11-08）──
-    const effPick = parseEffortButton(e.data.resolved?.button_data);
-    if (effPick !== null) {
-      const gateE = this.clickerAllowed(e);
-      if (!gateE.ok) {
+    // ── 第三步：是否换会话确认卡片（2026-12-17）──
+    const swAction = parseSessionSwitchButton(e.data?.resolved?.button_data);
+    if (swAction !== null) {
+      const gateSw = this.clickerAllowed(e);
+      if (!gateSw.ok) {
+        setAckCode?.(4);
         try { await this.sender.sendMarkdown(target, '⚠️ 切模型只有主人能点哦。'); } catch { /* ignore */ }
         return true;
       }
-      const pending = pendingEffort.get(`${scope}:${peerId}`);
+      const pending = this.pendingSessionSwitch.get(peerKey);
       if (!pending) {
+        setAckCode?.(3);
+        try { await this.sender.sendMarkdown(target, '这次切换确认已过期，重新发 /model 选一次吧~'); } catch { /* ignore */ }
+        return true;
+      }
+      this.pendingSessionSwitch.delete(peerKey);
+      if (swAction === 'cancel') {
+        try { await this.sender.sendMarkdown(target, '❎ 已取消本次模型切换，保持当前会话不变。'); } catch { /* ignore */ }
+        return true;
+      }
+      try {
+        const applied = await this.manager.setModelOverride(
+          scope,
+          peerId,
+          {
+            provider: pending.provider,
+            model: pending.model,
+            ...(pending.effort ? { effort: pending.effort } : {}),
+          },
+          { mode: swAction },
+        );
+        const msg = formatModelSwitchReceipt(pending, applied, {
+          requestedEffort: pending.requestedEffort,
+        });
+        await this.sender.sendMarkdown(target, msg);
+        return true;
+      } catch (err) {
+        this.logger.warn?.(`[model-switcher] 切换方式回调异常: ${err instanceof Error ? err.message : String(err)}`);
+        try { await this.sender.sendMarkdown(target, '⚠️ 切换失败，可用 /model provider/model 重试'); } catch { /* ignore */ }
+        return true;
+      }
+    }
+
+    // ── 第二步：思考强度卡片（2026-11-08）──
+    const effPick = parseEffortButton(e.data?.resolved?.button_data);
+    if (effPick !== null) {
+      const gateE = this.clickerAllowed(e);
+      if (!gateE.ok) {
+        setAckCode?.(4);
+        try { await this.sender.sendMarkdown(target, '⚠️ 切模型只有主人能点哦。'); } catch { /* ignore */ }
+        return true;
+      }
+      const pending = this.pendingEffort.get(peerKey);
+      if (!pending) {
+        setAckCode?.(3);
         await this.sender.sendMarkdown(target, '这次的选择已过期，重新发 /model 选一次吧~');
         return true;
       }
       try {
-        // 已经是这个模型（且这次不改强度）→ 不 fork、不折腾，直接回一句
         if (effPick === 'skip') {
           const curRoute = this.manager.getEffectiveModel(scope, peerId);
           if (curRoute && curRoute.provider === pending.provider && curRoute.model === pending.model) {
-            pendingEffort.delete(`${scope}:${peerId}`);
+            this.pendingEffort.delete(peerKey);
             await this.sender.sendMarkdown(target, `ℹ️ 当前已经是 ${pending.name} 了，没有做任何改动。`);
             return true;
           }
-        }
-        if (effPick === 'skip') {
-          const appliedSkip = await this.manager.setModelOverride(scope, peerId, { provider: pending.provider, model: pending.model });
-          pendingEffort.delete(`${scope}:${peerId}`);
-          if (appliedSkip.superseded) {
-            await this.sender.sendMarkdown(target, '⚠️ 本次模型切换已被更新的操作取代，未生效（请以当前会话模型为准）。');
-            return true;
-          }
-          await this.sender.sendMarkdown(target, `✅ 模型已切换: ${pending.name}
-思考强度：模型默认档`);
+          this.pendingEffort.delete(peerKey);
+          await this.confirmOrApplySwitch(
+            target,
+            scope,
+            peerId,
+            { provider: pending.provider, model: pending.model, name: pending.name },
+            { sendDirectResult: true },
+          );
           return true;
         }
-        // ⚠️ 必须和 `sendEffortCard` 用**同一份列表**（同一个模型的真实档位），
-        //   否则按钮下标对不上 —— 原来一个按模型、一个按全局兜底，列表长度一变就错位。
         let efforts: string[] = [];
         try { efforts = await this.manager.listModelEfforts(pending.provider, pending.model); } catch { /* ignore */ }
         const effort = efforts[effPick.idx];
+        this.pendingEffort.delete(peerKey);
         if (!effort) {
-          // 列表变了（能力被重新拉取 / 配置改过）⇒ 照样把模型切过去，
-          // 别让用户卡在"点了一下什么也没发生"。档位交给下一次重新评估。
-          pendingEffort.delete(`${scope}:${peerId}`);
-          const appliedFallback = await this.manager.setModelOverride(scope, peerId, {
+          await this.confirmOrApplySwitch(
+            target,
+            scope,
+            peerId,
+            { provider: pending.provider, model: pending.model, name: pending.name },
+            { sendDirectResult: true, effortStale: true },
+          );
+          return true;
+        }
+        await this.confirmOrApplySwitch(
+          target,
+          scope,
+          peerId,
+          {
             provider: pending.provider,
             model: pending.model,
-          });
-          if (appliedFallback.superseded) {
-            await this.sender.sendMarkdown(target, '⚠️ 本次模型切换已被更新的操作取代，未生效（请以当前会话模型为准）。');
-            return true;
-          }
-          const line = appliedFallback.effort
-            ? `思考强度：${appliedFallback.effort}`
-            : '思考强度：（该模型没有可选的档位，未设置）';
-          await this.sender.sendMarkdown(target, `✅ 模型已切换: ${pending.name}\n${line}\n（你点的那个档位已不在列表里了）`);
-          return true;
-        }
-        // ★ 2026-11-29：回执要**如实** —— 这张卡片列的是全量兜底档位
-        //   （`listReasoningEfforts()` 问的 `llm.reasoningEfforts()` 在宿主门面里不存在），
-        //   用户完全可能点到一个该模型不支持的档；`setModelOverride` 会把它清掉，
-        //   这时候再回「思考强度：xxx / 已生效」就是假回执。
-        const applied = await this.manager.setModelOverride(scope, peerId, { provider: pending.provider, model: pending.model, effort });
-        pendingEffort.delete(`${scope}:${peerId}`);
-        if (applied.superseded) {
-          await this.sender.sendMarkdown(target, '⚠️ 本次模型切换已被更新的操作取代，未生效（请以当前会话模型为准）。');
-          return true;
-        }
-        const effortLine = applied.effort
-          ? `思考强度：${applied.effort}\n立即生效，对话上下文保留。`
-          : `思考强度：（该模型不支持 "${effort}"，已不设档位）\n立即生效，对话上下文保留。`;
-        await this.sender.sendMarkdown(target, `✅ 模型已切换: ${pending.name}\n${effortLine}`);
+            name: pending.name,
+            effort,
+            requestedEffort: effort,
+          },
+          { sendDirectResult: true },
+        );
         return true;
       } catch (err) {
         this.logger.warn?.(`[model-switcher] 强度回调异常: ${err instanceof Error ? err.message : String(err)}`);
@@ -439,12 +666,12 @@ export class ModelSwitcherController {
       }
     }
 
-    const parsed = parseModelButton(e.data.resolved?.button_data);
+    const parsed = parseModelButton(e.data?.resolved?.button_data);
     if (parsed === null) return false;
 
-    // ★ 2026-10-30 主人要求「选择模型同样只能白名单」：卡片可能被转发，不能只看"谁发的卡"
     const gate = this.clickerAllowed(e);
     if (!gate.ok) {
+      setAckCode?.(4);
       this.logger.warn?.(`[model-switcher] 按钮被拒（非白名单点击者）: ${gate.who.slice(0, 8)}…`);
       try { await this.sender.sendMarkdown(target, '⚠️ 切模型只有主人能点哦。'); } catch { /* ignore */ }
       return true;
@@ -455,27 +682,25 @@ export class ModelSwitcherController {
       const pages = Math.max(1, Math.ceil(models.length / PER_PAGE));
 
       if (parsed === 'prev') {
-        await this.sendCard(target, scope, peerId, Math.max(0, pageOfData(e.data.resolved?.button_data) - 1));
+        await this.sendCard(target, scope, peerId, Math.max(0, pageOfData(e.data?.resolved?.button_data) - 1));
         return true;
       }
       if (parsed === 'next') {
-        await this.sendCard(target, scope, peerId, Math.min(pageOfData(e.data.resolved?.button_data) + 1, pages - 1));
+        await this.sendCard(target, scope, peerId, Math.min(pageOfData(e.data?.resolved?.button_data) + 1, pages - 1));
         return true;
       }
 
       const pick = models[parsed.page * PER_PAGE + parsed.idx];
       if (!pick) {
+        setAckCode?.(3);
         await this.sender.sendMarkdown(target, '这个模型已不在列表里了，重新发 /model 刷一下卡片~');
         return true;
       }
-      // ★ 2026-11-08：选完模型先别切 —— 第二步让主人挑思考强度（也可跳过用默认）
-      pendingEffort.set(`${scope}:${peerId}`, {
+      this.pendingEffort.set(peerKey, {
         provider: pick.provider,
         model: pick.id,
         name: pick.name || pick.id,
       });
-      // ★ 2026-12-06（CodeRabbit 第八轮 Minor）：无可选档位时直接切完模型，把结果（成功或 superseded）发给用户；
-      //   有可选档位时只发强度卡片，不发多余状态文本。
       await this.sendEffortCard(target, scope, peerId, { sendDirectResult: true });
       return true;
     } catch (err) {

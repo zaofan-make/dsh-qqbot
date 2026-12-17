@@ -358,4 +358,159 @@ describe('SessionManager fork 三态与回合复位', () => {
       await manager.disposeAll();
     }
   });
+
+  it('DSH 0.3（sessions 无 .fork()）：走 sessionQuery.observeSession → data.fork → agents.createFromData，跨服务商同名模型正确 fork 新子会话并写入新 model.select', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'qqbot-fork-dsh03-'));
+    const selectCalls: unknown[] = [];
+    const dataForkCalls: Array<{ childId: string; opts: unknown }> = [];
+    const observeDispose = vi.fn();
+    const flushMock = vi.fn(async () => undefined);
+    const createFromDataMock = vi.fn(async (_childData: unknown, _opts: unknown) => {
+      const childAgent = {
+        id: 'agent-child',
+        session: { id: 'child-sid', events: [] },
+        model: {
+          current: () => ({ provider: 'opencode', model: 'deepseek-flash', reasoningEffort: 'xhigh' }),
+          select: (sel: unknown) => { selectCalls.push(sel); },
+        },
+        followup: vi.fn(),
+        inject: vi.fn(),
+        cancel: vi.fn(),
+        whenIdle: async () => undefined,
+      };
+      return { agent: childAgent, dispose: vi.fn(async () => undefined) };
+    });
+
+    const ctx = {
+      get: (name: string) => {
+        if (name === 'sessions') return { flush: flushMock }; // DSH 0.3 无 .fork()
+        if (name === 'sessionQuery') {
+          return {
+            observeSession: vi.fn(async () => ({
+              events: [
+                { seq: 0, type: 'system/message' },
+                { seq: 1, type: 'user/message' },
+                { seq: 2, type: 'assistant/message' },
+                { seq: 3, type: 'turn/end' },
+                { seq: 4, type: 'session/title' },
+              ],
+              data: {
+                fork: vi.fn(async (cid: string, opts: unknown) => {
+                  dataForkCalls.push({ childId: cid, opts });
+                  return { forkedChildId: cid };
+                }),
+              },
+              [Symbol.dispose]: observeDispose,
+            })),
+          };
+        }
+        return undefined;
+      },
+      on: () => () => undefined,
+    };
+
+    const manager = new SessionManager(
+      ctx as never,
+      {
+        get: () => undefined,
+        resume: vi.fn(),
+        create: vi.fn(),
+        createFromData: createFromDataMock,
+      } as never,
+      { appId: 'app-03', cwd: dir, dataRoot: dir, archiveOnNewSession: false } as never,
+      { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+    );
+
+    const key = 'qqbot:app-03:group:g1';
+    const oldHandle = { dispose: vi.fn(async () => undefined) };
+    const oldRecord = {
+      sessionKey: key,
+      sessionId: 'old-opencode-sid',
+      agent: {
+        id: 'agent-old',
+        session: { id: 'old-opencode-sid', events: [] },
+        model: {
+          current: () => ({ provider: 'opencode', model: 'deepseek-flash', reasoningEffort: 'xhigh' }),
+          select: vi.fn(),
+        },
+        followup: vi.fn(),
+        inject: vi.fn(),
+        cancel: vi.fn(),
+        whenIdle: async () => undefined,
+      },
+      handle: oldHandle,
+      replyTarget: { scope: 'group', targetId: 'g1' },
+      scope: 'group',
+      peerId: 'g1',
+      senderId: 'u1',
+      lastActivity: Date.now(),
+    };
+    (manager as unknown as { sessions: Map<string, unknown> }).sessions.set(key, oldRecord);
+
+    try {
+      const check = manager.willSwitchModelChangeSession('group', 'g1', {
+        provider: 'deepseek-official',
+        model: 'deepseek-flash',
+      });
+      expect(check.willChange).toBe(true);
+      expect(check.crossProvider).toBe(true);
+
+      const applied = await manager.setModelOverride('group', 'g1', {
+        provider: 'deepseek-official',
+        model: 'deepseek-flash',
+      });
+      expect(applied.modeUsed).toBe('fork');
+      expect(oldRecord.sessionId).not.toBe('old-opencode-sid');
+      expect(flushMock).toHaveBeenCalledTimes(1);
+      expect(observeDispose).toHaveBeenCalledTimes(1);
+      expect(dataForkCalls).toHaveLength(1);
+      expect((dataForkCalls[0]!.opts as { at: number }).at).toBe(4);
+      expect(createFromDataMock).toHaveBeenCalledTimes(1);
+      expect(selectCalls).toHaveLength(1);
+      expect(selectCalls[0]).toEqual({ provider: 'deepseek-official', model: 'deepseek-flash' });
+    } finally {
+      await manager.disposeAll();
+      try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  });
+
+  it('setModelOverride 支持 mode=in-place 原地切换（不 fork）与 mode=fresh 全新空会话', async () => {
+    const { manager, agents } = createHarness({
+      sessionsService: { fork: () => ({ events: [{ type: 'user/message' }] }) },
+    });
+    const key = 'qqbot:app-test:group:g1';
+    const { record } = seedActiveSession(manager, key, 'sid-origin');
+    const selectSpy = vi.fn();
+    (record.agent as unknown as { model: unknown }).model = {
+      current: () => ({ provider: 'opencode', model: 'deepseek-flash', reasoningEffort: 'high' }),
+      select: selectSpy,
+    };
+
+    try {
+      const inPlace = await manager.setModelOverride(
+        'group',
+        'g1',
+        { provider: 'deepseek-official', model: 'deepseek-flash' },
+        { mode: 'in-place' },
+      );
+      expect(inPlace.modeUsed).toBe('in-place');
+      expect(record.sessionId).toBe('sid-origin');
+      expect(agents.create).not.toHaveBeenCalled();
+      expect(selectSpy).toHaveBeenCalledWith({ provider: 'deepseek-official', model: 'deepseek-flash' });
+
+      const fresh = await manager.setModelOverride(
+        'group',
+        'g1',
+        { provider: 'deepseek-official', model: 'deepseek-chat' },
+        { mode: 'fresh' },
+      );
+      expect(fresh.modeUsed).toBe('fresh');
+      expect(record.sessionId).not.toBe('sid-origin');
+      expect(agents.create).toHaveBeenCalledTimes(1);
+      const createArg = (agents.create.mock.calls[0]?.[0] ?? {}) as { seed?: unknown };
+      expect(createArg.seed).toBeUndefined();
+    } finally {
+      await manager.disposeAll();
+    }
+  });
 });

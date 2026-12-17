@@ -1,5 +1,5 @@
 import { getScopePeer, sendMarkdownChunked } from '../shared/index.js';
-import { sendModelCard, pickEffort } from '../features/model-switcher.js';
+import { sendModelCard, pickEffort, pickSessionSwitch, formatModelSwitchReceipt } from '../features/model-switcher.js';
 import { resolveCommandTarget } from '../features/botplay.js';
 export function modelCommand({ manager, config }) {
     return {
@@ -244,35 +244,41 @@ export function modelCommand({ manager, config }) {
                 return `⚠️ 没有这个模型: ${provider}/${model}${tip}\n${cardMsg || '可用 /bot-model 不带参数查看全部可选模型'}`;
             }
             // 思考强度已在上面（校验模型之前）拆出来了
+            const nsCmd = String(config.settingsNs ?? '').trim() || 'im-qqbot';
             if (explicitEffort) {
-                // ★ 2026-11-29：回执必须**如实** —— setModelOverride 会按宿主真实能力清洗档位，
-                //   原来这里无条件回 "思考强度: xxx / 已生效"，可那句档位可能已经被丢掉了
-                //   （模型不支持），用户按假回执去排查只会更困惑。
-                const applied = await manager.setModelOverride(scope, peerId, { provider, model: hit.id, effort: explicitEffort });
-                if (applied.superseded) {
-                    return '⚠️ 本次模型切换已被更新的操作取代，未生效（请以当前会话模型为准）。';
+                // 触发换会话分支时，先弹「是否换会话」选择卡片（用户可选新开子会话 / 全新空会话 / 原地切换 / 取消）
+                if (manager.willSwitchModelChangeSession?.(scope, peerId, { provider, model: hit.id }).willChange) {
+                    try {
+                        const { target } = resolveCommandTarget(cmdCtx);
+                        if (target && target.targetId) {
+                            const swMsg = await pickSessionSwitch(nsCmd, target, scope, peerId, {
+                                provider,
+                                model: hit.id,
+                                name: hit.name || hit.id,
+                                effort: explicitEffort,
+                                requestedEffort: explicitEffort,
+                            });
+                            if (swMsg)
+                                return swMsg;
+                        }
+                    }
+                    catch { /* 拿不到 target 就直切 */ }
                 }
-                const effortLine = applied.effort
-                    ? '思考强度: ' + applied.effort
-                    : '思考强度: （该模型不支持 "' + explicitEffort + '"，已不设档位）';
-                return '✅ 模型已切换: ' + provider + '/' + model + '\n' + effortLine + '\n立即生效，对话上下文保留。';
+                const applied = await manager.setModelOverride(scope, peerId, { provider, model: hit.id, effort: explicitEffort });
+                return formatModelSwitchReceipt({ provider, model: hit.id, name: hit.name || hit.id }, applied, { requestedEffort: explicitEffort });
             }
-            // ★ 2026-11-08：手动指定也走「两步」——先弹思考强度卡再落定
-            const nsEff = String(config.settingsNs ?? '').trim() || 'im-qqbot';
+            // ★ 2026-11-08：手动指定也走「两步」——先弹思考强度卡再落定（若触发换会话再弹换会话确认卡）
             try {
                 const { target } = resolveCommandTarget(cmdCtx);
                 if (target && target.targetId) {
-                    const m2 = await pickEffort(nsEff, target, scope, peerId, { provider, model: hit.id, name: hit.name || hit.id });
+                    const m2 = await pickEffort(nsCmd, target, scope, peerId, { provider, model: hit.id, name: hit.name || hit.id });
                     if (m2)
                         return m2;
                 }
             }
             catch { /* 拿不到 target 就直切 */ }
             const applied = await manager.setModelOverride(scope, peerId, { provider, model: hit.id });
-            if (applied.superseded) {
-                return '⚠️ 本次模型切换已被更新的操作取代，未生效（请以当前会话模型为准）。';
-            }
-            return '✅ 模型已切换: ' + provider + '/' + model + '\n立即生效，对话上下文保留。';
+            return formatModelSwitchReceipt({ provider, model: hit.id, name: hit.name || hit.id }, applied);
         },
     };
 }

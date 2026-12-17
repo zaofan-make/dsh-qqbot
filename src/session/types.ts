@@ -62,7 +62,29 @@ export interface DshAgentRegistry {
     agentOptions?: { provider?: string; model?: string };
     setup?: AgentSetup;
   }): Promise<DshAgentHandle>;
+  /** DSH 0.3：基于已获取的 SessionData（如 data.fork() 产物）创建 agent */
+  createFromData?(
+    data: unknown,
+    options: {
+      mode: 'create' | 'restore';
+      agentOptions?: { provider?: string; model?: string };
+      setup?: AgentSetup;
+    },
+  ): Promise<DshAgentHandle>;
 }
+
+/** `/model` 切换模式：fork=新开子会话保留上下文（默认）| in-place=当前会话原地切换 | fresh=全新空会话 */
+export type ModelSwitchMode = 'fork' | 'in-place' | 'fresh';
+
+/** `setModelOverride` 实际采用的切换结果 */
+export type ModelSwitchModeUsed =
+  | 'unchanged'
+  | 'effort-only'
+  | 'in-place'
+  | 'fork'
+  | 'fresh'
+  | 'deferred'
+  | 'degraded';
 
 /** agent-presets 服务接口（可选，部署中可能没有） */
 export interface AgentPresetsLike {
