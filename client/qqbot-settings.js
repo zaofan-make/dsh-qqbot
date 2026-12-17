@@ -8937,6 +8937,42 @@ function ensureV2Css() {
       loadAccts()
       // 首次自动展开?不——保持球形态(审批/提问仍走打断弹出)。主人点开才展开。
       closePanel()
+      // ★ P1-0（仅 qqs-debug=1 时启用）：暴露 dock 冒烟测试钩子与按路径网络计数，供自动化验收与优化前后对比
+      try {
+        if (typeof localStorage !== 'undefined' && localStorage.getItem('qqs-debug') === '1') {
+          window.__qqsDockTest = {
+            open: function () { if (!open) togglePanel() },
+            close: function () { closePanel() },
+            tab: function (t) { state.tab = t; paintBody() },
+            paint: function () { paintBody() },
+            state: function () { return state },
+            panel: function () { return panel },
+            isOpen: function () { return open },
+          }
+          if (typeof window.fetch === 'function' && !window.fetch.__qqsNetWrapped) {
+            var _origFetch = window.fetch
+            var _counts = {}
+            var _wrapped = function (input, init) {
+              try {
+                var rawUrl = typeof input === 'string' ? input : (input && input.url ? String(input.url) : '')
+                var key = rawUrl.split('?')[0] || '(unknown)'
+                _counts[key] = (_counts[key] || 0) + 1
+              } catch (eN) {}
+              return _origFetch.apply(this, arguments)
+            }
+            _wrapped.__qqsNetWrapped = true
+            _wrapped.__qqsOrigFetch = _origFetch
+            window.fetch = _wrapped
+            window.__qqsNet = {
+              reset: function () { _counts = {} },
+              dump: function () { return Object.assign({}, _counts) },
+              total: function () {
+                return Object.keys(_counts).reduce(function (s, k) { return s + (_counts[k] || 0) }, 0)
+              },
+            }
+          }
+        }
+      } catch (eDbg) {}
     }
 
 
