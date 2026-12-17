@@ -2,6 +2,21 @@ import { type WakeOrigin } from '../features/ext-inbound.js';
 import type { SessionManager } from '../session/index.js';
 import type { ImQQBotConfig } from '../config.js';
 import type { Logger } from '../types.js';
+/**
+ * 统一读取消息的 `message_scene.ext` 字符串数组（2026-12-18 修）：
+ *   `@tencent-connect/qqbot-nodejs` SDK 解码后的消息对象上是驼峰 `msg.messageScene.ext`，
+ *   而旧代码只读蛇形 `msg.message_scene.ext`，导致实机引用兜底（ref_msg_idx）永远读空。
+ *   按 `messageScene.ext` → `message_scene.ext` → `raw.message_scene.ext` → `raw.messageScene.ext` 顺次提取。
+ */
+export declare function extractMessageSceneExt(msg: {
+    messageScene?: {
+        ext?: unknown;
+    };
+    message_scene?: {
+        ext?: unknown;
+    };
+    raw?: unknown;
+} | null | undefined): string[];
 export interface ResolvedQuote {
     /** SDK 给的被引用消息索引（msg_idx）—— 本地台账回查用 */
     refKey?: string;

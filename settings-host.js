@@ -7854,15 +7854,15 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
       try {
         const mod = await import('./dist/features/ext-reload.js');
         if (typeof mod.reloadExtCommands === 'function') {
-          const r = await mod.reloadExtCommands();
+          const r = await mod.reloadExtCommands(dataRoot);
           reloaded.commands = (r && r.error) ? ('失败: ' + r.error) : ((r && r.names) ? r.names.length + ' 个' : 'ok');
         }
         if (typeof mod.reloadExtInbound === 'function') {
-          const r = await mod.reloadExtInbound();
+          const r = await mod.reloadExtInbound(dataRoot);
           reloaded.inbound = (r && r.error) ? ('失败: ' + r.error) : 'ok';
         }
         if (typeof mod.reloadExtOutbound === 'function') {
-          const r = await mod.reloadExtOutbound();
+          const r = await mod.reloadExtOutbound(dataRoot);
           reloaded.outbound = (r && r.error) ? ('失败: ' + r.error) : 'ok';
         }
       } catch (e) {
@@ -7872,13 +7872,29 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
       // 工具注册表归 SessionManager，只能借 middleware-setup 登记在 globalThis 的 reloader
       try {
         const reg = globalThis.__qqbotReloaders;
-        const fn = reg instanceof Map ? (reg.get(dataRoot) || [...reg.values()][0]) : undefined;
+        const normRoot = (p) => {
+          const s = String(p || '');
+          if (process.platform !== 'win32') return s.replace(/\/+$/, '');
+          return s.replace(/[\\/]+/g, '/').replace(/\/+$/, '').toLowerCase();
+        };
+        let fn;
+        if (reg instanceof Map) {
+          fn = reg.get(dataRoot);
+          if (typeof fn !== 'function') {
+            const want = normRoot(dataRoot);
+            for (const [k, v] of reg.entries()) {
+              if (normRoot(k) === want && typeof v === 'function') { fn = v; break; }
+            }
+          }
+          // 单实例时兼容回退；多实例绝不乱挑别的实例
+          if (typeof fn !== 'function' && reg.size === 1) fn = [...reg.values()][0];
+        }
         if (typeof fn === 'function') {
           const summary = await fn();
           reloaded.tools = '已重载';
           reloaded.toolsSummary = String(summary || '').slice(0, 300);
         } else {
-          reloaded.tools = '需 /tools-reload（没找到 reloader）';
+          reloaded.tools = '需 /tools-reload（没找到对应实例的 reloader）';
         }
       } catch (e) {
         reloaded.tools = '失败: ' + String((e && e.message) || e);

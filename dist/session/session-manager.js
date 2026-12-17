@@ -2346,14 +2346,17 @@ export class SessionManager {
         }
         // 2026-10-12 主人定：命令表也要一起热重载（此前扩展命令改了必须重启插件才生效）。
         //   放在"有没有活动会话"判断**之前** —— 没有任何会话时，命令照样能刷。
-        // ★ 2026-10-27：传本实例的 dataRoot —— 否则会刷到别的实例的命令表
-        const cmdLine = describeExtCommandReload(await reloadExtCommands(this.dataRoot));
+        // ★ 2026-10-27 / 2026-12-18：三套热重载都必须传本实例的 dataRoot ——
+        //   此前只有 commands 传了 dataRoot，inbound / outbound 漏传，多实例并跑时 /tools-reload 会报
+        //   「入站扩展表尚未注册(已注册 2 个)」或刷错出站桶。
+        const dr = this.dataRoot;
+        const cmdLine = describeExtCommandReload(await reloadExtCommands(dr));
         // 2026-10-12 追加：入站中间件扩展（`.qqbot-extensions/inbound/*.mjs`）同一时机一起重扫。
         //   挂载点是个"现读可变列表"的代理，重扫只是换内容 ⇒ **不重启即生效**，不用另加一条热刷入口。
-        const inboundLine = describeExtInboundReload(await reloadExtInbound());
+        const inboundLine = describeExtInboundReload(await reloadExtInbound(dr));
         // 2026-10-16 追加：**出站**中间件扩展（`.qqbot-extensions/outbound/*.mjs`）同一时机一起重扫。
         //   链读的是模块级 `loaded` 列表 ⇒ 重扫只是换内容，**不重启即生效**，不用另加热刷入口。
-        const outboundLine = describeExtOutboundReload(await reloadExtOutbound());
+        const outboundLine = describeExtOutboundReload(await reloadExtOutbound(dr));
         const extLines = `${cmdLine}\n${inboundLine}\n${outboundLine}`;
         if (targets.length === 0) {
             return `当前没有活动会话可热刷(先随便发条消息让会话跑起来, 再试 /tools-reload)\n${extLines}`;

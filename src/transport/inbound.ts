@@ -69,8 +69,40 @@ interface ProcessedMessage {
   /** 引用消息(message_type=103): 被引用消息原文(2026-09-13 引用消息功能) */
   messageType?: number;
   msgElements?: Array<{ content?: string; msg_idx?: string; message_type?: number }>;
+  /** SDK 解码后的场景扩展字段（驼峰 messageScene.ext，含 ref_msg_idx= / msg_idx= / 私聊开关 <switch_id>=1） */
+  messageScene?: { ext?: string[] };
+  /** 兼容旧蛇形结构与测试桩 */
   message_scene?: { ext?: string[] };
   [key: string]: unknown;
+}
+
+/**
+ * 统一读取消息的 `message_scene.ext` 字符串数组（2026-12-18 修）：
+ *   `@tencent-connect/qqbot-nodejs` SDK 解码后的消息对象上是驼峰 `msg.messageScene.ext`，
+ *   而旧代码只读蛇形 `msg.message_scene.ext`，导致实机引用兜底（ref_msg_idx）永远读空。
+ *   按 `messageScene.ext` → `message_scene.ext` → `raw.message_scene.ext` → `raw.messageScene.ext` 顺次提取。
+ */
+export function extractMessageSceneExt(msg: {
+  messageScene?: { ext?: unknown };
+  message_scene?: { ext?: unknown };
+  raw?: unknown;
+} | null | undefined): string[] {
+  if (!msg || typeof msg !== 'object') return [];
+  const raw = msg.raw && typeof msg.raw === 'object'
+    ? (msg.raw as { message_scene?: { ext?: unknown }; messageScene?: { ext?: unknown } })
+    : undefined;
+  const candidates = [
+    msg.messageScene?.ext,
+    msg.message_scene?.ext,
+    raw?.message_scene?.ext,
+    raw?.messageScene?.ext,
+  ];
+  for (const c of candidates) {
+    if (Array.isArray(c) && c.length > 0) {
+      return c.filter((x): x is string => typeof x === 'string');
+    }
+  }
+  return [];
 }
 
 export interface ResolvedQuote {
@@ -1553,7 +1585,7 @@ function assembleAgentBody(
     //   纯图片消息"永远是空的（QQ 那边只给一个空表情标签，没有任何媒体标识）。
     //   被引用消息的索引藏在 `message_scene.ext` 的 `ref_msg_idx=` 里。
     //   台账天然支持**多图 + 文本混合**（imgs 是数组，逐张出行）。
-    const _ext = Array.isArray(msg.message_scene?.ext) ? msg.message_scene.ext : [];
+    const _ext = extractMessageSceneExt(msg);
     const _refRaw = _ext.find((x) => typeof x === 'string' && x.startsWith('ref_msg_idx='));
     const refIdx = typeof _refRaw === 'string' ? _refRaw.slice('ref_msg_idx='.length).trim() : '';
     if (refIdx) {
@@ -2082,7 +2114,7 @@ function extractQuotedContent(msg: ProcessedMessage): string {
   const els = Array.isArray(msg.msgElements) ? msg.msgElements : [];
   const texts = els.map((e) => cleanInboundText(e?.content).trim()).filter(Boolean);
   if (texts.length > 0) return texts.join('\n');
-  const ext = Array.isArray(msg.message_scene?.ext) ? msg.message_scene.ext : [];
+  const ext = extractMessageSceneExt(msg);
   const refIdx = ext.find((x) => typeof x === 'string' && x.startsWith('ref_msg_idx='));
   if (refIdx) return `(被引用消息索引: ${refIdx.slice('ref_msg_idx='.length)})`;
   return '';
