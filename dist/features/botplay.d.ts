@@ -96,9 +96,9 @@ export declare class BotplayController {
     ledgerDataDirGetter: () => string, 
     /** 数据根 getter(2026-10-05: 自定义事件模块放 {dataRoot}/.qqbot-extensions/botplay/) */
     dataRootGetter?: () => string);
-    /** 指令型按钮执行器(bootstrap 注入: 执行斜杠命令并返回文本) */
+    /** 指令型按钮执行器(bootstrap 注入: 执行斜杠命令并返回文本，第三参为点击者 openid) */
     private commandExecutor;
-    setCommandExecutor(fn: ((cmdName: string, target: ReplyTarget) => Promise<string>) | undefined): void;
+    setCommandExecutor(fn: ((cmdName: string, target: ReplyTarget, actorOpenid?: string) => Promise<string>) | undefined): void;
     /** API 兜底查到的昵称缓存：`${peerId}|${openid}` → name */
     private readonly memberNameApiCache;
     /** 正在后台查的 key（防同一人并发重复查） */

@@ -3067,8 +3067,8 @@ export function apply(ctx) {
   });
 
   // ── QQ 菜单/指令面板管理: 经 GroupAdminClient 转发官方接口(v2/menu、v2/panels CRUD+target)。
-  //    面板=机器人在会话/群里的指令入口; 菜单=私聊底部快捷菜单。白名单 path, 仅本机 loopback 可调。
-  const QQ_API_PATH_RE = new RegExp('^/v2/(menu|panels(/[^/?#]+)?(/target)?)$');
+  //    面板=机器人在会话/群里的指令入口; 菜单=私聊底部快捷菜单。严格白名单（防 .. 穿越与无 id 的 /panels/target），仅本机 loopback 可调。
+  const QQ_API_PATH_RE = /^\/v2\/(?:menu|panels(?:\/(?!target(?:\/|$))[A-Za-z0-9_-]+(?:\/target)?)?)$/;
   route(ctx, 'POST', '/api/qqbot-settings/qq/proxy', async (req, res) => {
     const body = await readJsonBody(req);
     const ns = String(body?.ns ?? '');
@@ -3106,14 +3106,30 @@ export function apply(ctx) {
     }
   });
 
+  /**
+   * 按配置表解析账号身份（仅用于定位 settingsNs 与 dataRoot，**不**校验 YAML 里是否明文写了 appId/appSecret），
+   * 避免仅通过 QQBOT_APPID/QQBOT_SECRET 环境变量配置凭据的运行实例被误拒，并统一经 yamlScalar 去除引号。
+   */
+  function resolveConfiguredBotNs(rawNs) {
+    const clean = yamlScalar(rawNs);
+    const { bots } = parsePatch();
+    const want = clean || 'im-qqbot';
+    const hit = bots.find((b) => nsMatches(b, want));
+    if (hit) {
+      const targetNs = yamlScalar(hit.cfg && hit.cfg.settingsNs) || yamlScalar(hit.id) || want;
+      return { found: true, ns: targetNs, dataRoot: effectiveRootOf(hit) };
+    }
+    return { found: false, ns: clean || 'im-qqbot', dataRoot: '' };
+  }
+
   // ── 探测当前实例全部斜杠命令（内置 + 扩展），供设置页指令面板挑选器使用 ──
-  // 严格按归一化后的 settingsNs 精确查找，绝不回退到其他账号的命令目录
+  // 严格按归一化（去 YAML 引号）后的 settingsNs 精确查找，绝不回退到其他账号的命令目录
   route(ctx, 'GET', '/api/qqbot-settings/commands/list', async (req, res) => {
     try {
       const u = new URL(req.url ?? '/', 'http://x');
       const rawNs = NSQ(u);
-      const bot = nsBot(rawNs);
-      const targetNs = String((bot && bot.cfg && bot.cfg.settingsNs) || (bot && bot.ns) || rawNs || 'im-qqbot').trim();
+      const resolved = resolveConfiguredBotNs(rawNs);
+      const targetNs = resolved.ns;
       const sym = Symbol.for('dsh-qqbot.commandCatalog');
       const map = globalThis[sym];
       let commands = [];
@@ -3127,7 +3143,7 @@ export function apply(ctx) {
       }
       // 仅扫描本账号自己的扩展命令目录（含 extension-packs/*/commands），绝不借用其他账号目录
       if (commands.length === 0) {
-        const dr = (bot && bot.cfg && typeof bot.cfg.dataRoot === 'string' && bot.cfg.dataRoot) ? bot.cfg.dataRoot : ((bot && bot.cwd) || '');
+        const dr = resolved.dataRoot || '';
         const seen = new Set();
         const scanDir = (dir) => {
           if (!dir || !existsSync(dir)) return;
@@ -3178,14 +3194,16 @@ export function apply(ctx) {
         let scOk = false;
         for (let page = 0; page < 5; page += 1) {
           const r = await gc.client.listPanels(sc, { cursor, limit: 50 });
-          if (!r || !r.ok) {
-            warnings.push(sc + ': ' + ((r && r.err && r.err.human) || '拉取失败'));
+          const validPage = !!(r && r.ok && r.data && (Array.isArray(r.data.records) || r.data.is_end === true));
+          if (!validPage) {
+            warnings.push(sc + ': ' + ((r && !r.ok && r.err && r.err.human) || '拉取失败（返回缺少 records 数据）'));
+            scOk = false;
             break;
           }
           scOk = true;
-          const recs = Array.isArray(r.data && r.data.records) ? r.data.records : [];
+          const recs = Array.isArray(r.data.records) ? r.data.records : [];
           for (const rec of recs) panels.push(rec);
-          if (!r.data || r.data.is_end || !r.data.next_cursor) break;
+          if (r.data.is_end || !r.data.next_cursor) break;
           cursor = String(r.data.next_cursor);
         }
         if (scOk) okScopes += 1;
@@ -3219,8 +3237,15 @@ export function apply(ctx) {
       if (withMenu) {
         try {
           const mr = await gc.client.getMenu();
-          if (mr && mr.ok) menu = mr.data || { version: 0, menu: { items: [] } };
-          else menuErr = (mr && mr.err && mr.err.human) || '拉取私聊菜单失败';
+          const hasValidMenu = !!(
+            mr && mr.ok && mr.data && typeof mr.data === 'object'
+            && ((mr.data.menu && Array.isArray(mr.data.menu.items)) || typeof mr.data.version === 'number')
+          );
+          if (hasValidMenu) {
+            menu = mr.data;
+          } else {
+            menuErr = (mr && !mr.ok && mr.err && mr.err.human) || '拉取私聊菜单返回数据不完整（非有效 JSON），已禁用保存防覆盖';
+          }
         } catch (e) { menuErr = String((e && e.message) || e); }
       }
       if (okScopes === 0 && warnings.length > 0) {
@@ -3232,16 +3257,13 @@ export function apply(ctx) {
     }
   });
 
-  // ── Dock 单会话设置「🤖 让 AI 帮配指令面板」：先归一化 settingsNs 再精确匹配运行实例 ──
+  // ── Dock 单会话设置「🤖 让 AI 帮配指令面板」：与凭据文件解耦（支持环境变量部署），先去引号归一化 settingsNs 再交由运行时精确匹配 ──
   route(ctx, 'POST', '/api/qqbot-settings/panels/let-ai-configure', async (req, res) => {
     try {
       const body = await readJsonBody(req);
-      const rawNs = String((body && body.ns) || '').trim();
-      const bot = nsBot(rawNs);
-      if (rawNs && !bot) {
-        return writeJson(res, 200, { ok: false, error: '找不到指定的机器人账号配置「' + rawNs + '」' });
-      }
-      const targetNs = String((bot && bot.cfg && bot.cfg.settingsNs) || (bot && bot.ns) || rawNs || '').trim();
+      const rawNs = yamlScalar((body && body.ns) || '');
+      const resolved = rawNs ? resolveConfiguredBotNs(rawNs) : null;
+      const targetNs = resolved ? resolved.ns : '';
       const scope = String((body && body.scope) || 'group') === 'c2c' ? 'c2c' : 'group';
       const peerId = String((body && body.peerId) || '').trim();
       const requirement = String((body && body.requirement) || '').trim();

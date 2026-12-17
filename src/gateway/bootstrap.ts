@@ -1340,6 +1340,7 @@ export async function bootstrapGateway(
       bot: { sendMarkdown: async (t: unknown, c: string) => sender.sendMarkdown((t as Parameters<typeof sender.sendMarkdown>[0]) || target, c) },
     } as never;
     // 与文本斜杠命令（middleware-setup.ts:706）保持同一 authorized 主人白名单门控
+    let cmdAuthPassed = false;
     const authFn = (cmd as { authorized?: (c: unknown) => boolean | string }).authorized;
     if (typeof authFn === 'function') {
       let auth: boolean | string = false;
@@ -1347,11 +1348,12 @@ export async function bootstrapGateway(
       if (auth !== true) {
         return typeof auth === 'string' ? auth : '⚠️ 无权限执行此命令';
       }
+      cmdAuthPassed = true;
     }
     const result = await cmd.handler(fakeCtx as never);
     if (typeof result === 'string') return result;
     if (result && typeof result === 'object') {
-      const r = result as { kind?: string; content?: string; wake?: { content?: string; senderName?: string } };
+      const r = result as { kind?: string; content?: string; wake?: { content?: string; senderName?: string; panelAuthorized?: boolean; hadToolBefore?: boolean } };
       if (r.kind === 'text' && r.content) return r.content;
       const wText = typeof r.wake?.content === 'string' ? r.wake.content.trim() : '';
       if (wText) {
@@ -1361,19 +1363,29 @@ export async function bootstrapGateway(
         const scope = target.scope === 'c2c' ? 'c2c' : 'group';
         const peerId = String(target.targetId ?? '').trim();
         if (!peerId) return '⚠️ 无法定位目标会话，未唤醒 AI。';
+        const grantPanelTurn = cmdAuthPassed && r.wake?.panelAuthorized === true && (cmdName === 'panel' || cmdName === '指令面板');
+        const inboundResult: { dispatched: boolean; reason?: string } = { dispatched: false };
         await handleInbound({
           kind: scope,
-          senderId: String(actorOpenid ?? '') || (scope === 'c2c' ? peerId : ''),
+          senderId: scope === 'c2c' ? peerId : String(actorOpenid ?? ''),
           senderName: String(r.wake?.senderName || '指令按钮'),
           content: wText,
-          messageId: target.msgId || '',
+          messageId: '',
           timestamp: new Date().toISOString(),
           groupOpenid: scope === 'group' ? peerId : undefined,
           msgType: 0,
         }, manager, config, logger, {
           qqInboundForceWake: true,
-          qqInboundForceWakeReason: 'button-command',
+          qqInboundForceWakeReason: grantPanelTurn ? 'panel-button' : 'button-command',
+          ...(grantPanelTurn ? { qqInboundPanelAuthorized: true } : {}),
+          qqInboundResult: inboundResult,
         });
+        if (!inboundResult.dispatched) {
+          if (grantPanelTurn && !r.wake?.hadToolBefore) manager.revokePanelToolForPeer(scope, peerId);
+          return inboundResult.reason === 'busy-non-owner'
+            ? '⚠️ 当前会话正在处理其他成员的对话，请等本轮结束后再点此按钮。'
+            : `⚠️ 唤醒 AI 处理指令失败（${inboundResult.reason || '未派发'}），请稍后重试。`;
+        }
         return '✅ 已唤醒 AI 处理指令，请稍候…';
       }
     }

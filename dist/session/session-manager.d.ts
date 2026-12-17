@@ -299,18 +299,19 @@ export declare class SessionManager {
     }): Promise<SessionRecord>;
     /** 已按需开启指令面板配置工具 `qq_panel_manage` 的会话（`${scope}:${peerId}`，不污染其他会话） */
     private readonly panelToolPeers;
-    /** Dock 本机回环按钮显式发起的一次性受信任面板配置窗口（`${scope}:${peerId}` → 过期时间戳，供未填 owners 时放行本次 Dock 回合，且非主人 QQ 发言即失效） */
-    private readonly panelDockTrustUntil;
-    /** 标记本机 Dock 设置页刚为该会话发起了受信任的面板配置唤醒（有效期 5 分钟） */
-    markPanelDockTrusted(scope: 'group' | 'c2c', peerId: string, ttlMs?: number): void;
+    /** 查询该会话是否已登记按需开启 `qq_panel_manage` */
+    hasPanelToolForPeer(scope: 'group' | 'c2c', peerId: string): boolean;
+    /** 回滚刚登记但唤醒失败的面板工具记录 */
+    revokePanelToolForPeer(scope: 'group' | 'c2c', peerId: string): void;
     /**
-     * 实时校验当前回合是否有权执行 `qq_panel_manage` 的远端读写操作（fail-closed）：
-     *  1. 当前回合触发者 `record.turnSenderId` 属于实时 `config.groupAdmin.owners` 白名单 → 放行；
-     *  2. 若为本机 Dock 按钮刚刚唤醒的受信任回合（`turnSenderId` 未被普通群友占领且未过期）→ 放行；
-     *  3. 其余（普通群成员、白名单已移除、回合外/未知身份）→ 一律拒绝。
+     * 实时校验当前回合是否有权执行 `qq_panel_manage` 的远端读写操作（严格单回合 fail-closed）：
+     *  1. 当前活跃回合携带已验证的面板回合授权标记 `record.panelTurnAuthorized === true`
+     *     （仅由 Dock 按钮或主人 `/panel` 文本/按钮在真正派发那一刻写入，回合结束/换代/新普通回合一律归零）→ 放行；
+     *  2. 或当前回合触发者 `record.turnSenderId` 非空且属于实时 `config.groupAdmin.owners` 白名单 → 放行；
+     *  3. 其余（空 actor、定时任务、后台唤醒、普通群成员、白名单已移除、回合已结束）→ 一律拒绝。
      */
     isPanelManageAuthorized(scope: 'group' | 'c2c', peerId: string): boolean;
-    /** 按会话启用一次 `qq_panel_manage` 工具（由 Dock 按钮或 /panel 命令触发） */
+    /** 按会话启用一次 `qq_panel_manage` 工具（仅当会话已在内存并挂载成功时返回 true；否则登记待建会话时挂载并返回 false） */
     enablePanelToolForPeer(scope: 'group' | 'c2c', peerId: string): boolean;
     private attachPanelToolIfEnabled;
     /**

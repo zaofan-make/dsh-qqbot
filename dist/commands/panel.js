@@ -13,6 +13,9 @@ export function panelCommand({ manager, config, logger }) {
             if (auth !== true) {
                 return typeof auth === 'string' ? auth : '⚠️ 这个命令只有主人能用。';
             }
+            if (config.outboundMode === 'nothink') {
+                return '⚠️ 当前账号处于 nothink（不思考）模式，无法唤醒 AI 配置指令面板；请先切换出站模式后重试。';
+            }
             const requirement = String(cmdCtx.command?.raw ?? '').trim();
             const ns = String(config.settingsNs ?? '').trim() || 'im-qqbot';
             const { target } = resolveCommandTarget(cmdCtx);
@@ -20,7 +23,8 @@ export function panelCommand({ manager, config, logger }) {
             const peerId = String(target.targetId ?? '').trim();
             if (!peerId)
                 return '⚠️ 无法识别当前会话，请在群聊或私聊中使用 `/panel`。';
-            // 为本会话开启按需面板配置工具（若会话已在内存会立即挂上，否则在本次唤醒建会话时自动挂上）
+            // 为本会话开启按需面板配置工具（先记此前状态，便于唤醒失败时由调度层回滚）
+            const hadToolBefore = typeof manager.hasPanelToolForPeer === 'function' ? manager.hasPanelToolForPeer(scope, peerId) : false;
             manager.enablePanelToolForPeer(scope, peerId);
             // 拉取现有面板快照放进一次性引导；严格区分「查询失败」与「成功返回空列表」
             let existingPanels;
@@ -34,21 +38,23 @@ export function panelCommand({ manager, config, logger }) {
                     ]);
                     const list = [];
                     const fails = [];
-                    if (gRes.ok) {
+                    const gValid = gRes.ok && (Array.isArray(gRes.data?.records) || gRes.data?.is_end === true);
+                    const cValid = cRes.ok && (Array.isArray(cRes.data?.records) || cRes.data?.is_end === true);
+                    if (gValid) {
                         if (Array.isArray(gRes.data?.records))
                             list.push(...gRes.data.records);
                     }
                     else {
-                        fails.push(`群聊面板查询失败(${gRes.err.human})`);
+                        fails.push(`群聊面板查询失败(${gRes.ok ? '返回缺少 records 数组' : gRes.err.human})`);
                     }
-                    if (cRes.ok) {
+                    if (cValid) {
                         if (Array.isArray(cRes.data?.records))
                             list.push(...cRes.data.records);
                     }
                     else {
-                        fails.push(`私聊面板查询失败(${cRes.err.human})`);
+                        fails.push(`私聊面板查询失败(${cRes.ok ? '返回缺少 records 数组' : cRes.err.human})`);
                     }
-                    if (!gRes.ok && !cRes.ok) {
+                    if (!gValid && !cValid) {
                         existingPanels = undefined;
                         panelsFetchNote = `现有面板拉取失败（${fails.join('；')}），当前配置未知，请先调用 qq_panel_manage(action="list_panels") 核实，切勿假设当前无面板。`;
                     }
@@ -87,11 +93,14 @@ export function panelCommand({ manager, config, logger }) {
                 panelsFetchNote,
                 requirement,
             });
-            // 由 middleware-setup.ts:874-888 与 bootstrap.ts runButtonCommand 统一消费 { wake } 唤醒本会话 AI
+            // 由 middleware-setup.ts 与 bootstrap.ts runButtonCommand 统一消费 { wake } 唤醒本会话 AI
+            // panelAuthorized: true 仅在调度层确认 cmd.authorized 已通过且命令为内置 /panel 时生效
             return {
                 wake: {
                     content: guide,
                     senderName: '指令面板配置',
+                    panelAuthorized: true,
+                    hadToolBefore,
                 },
             };
         },

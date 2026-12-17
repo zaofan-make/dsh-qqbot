@@ -36,6 +36,7 @@ import { stickerCapture } from '../middleware/sticker-capture.js';
 import { getHistoryStore, historyGroupKey } from '../features/history-store.js';
 import { loadExtensionCommands } from '../features/extension-store.js';
 import { publishCommandCatalog } from '../features/panel-manager.js';
+import { handleInbound } from '../transport/inbound.js';
 import { registerExtCommandReloader, registerExtInboundReloader, type ExtCommandReloadResult } from '../features/ext-reload.js';
 // ★ 2026-10-16 出站扩展（第六套扩展点）：配置 + 首次装载 + 给其他扩展用的"出站操控器"
 import { configureOutboundExtensions, installOutboundApi, reloadOutboundExtensions } from '../features/ext-outbound.js';
@@ -705,6 +706,7 @@ export async function setupMiddlewares(
     //   ② 下面这套自建分发（直接 cmd.handler）。② 以前完全不看 authorized，
     //   于是白名单外的用户照样触发了 handler（卡片就发出去了）。
     //   这里补上同一口径的检查，与 slash-command.js 的 `if (auth !== true) { 发提示 + stop }` 一致。
+    let cmdAuthPassed = false;
     {
       const authFn = (cmd as { authorized?: (c: unknown) => boolean | string }).authorized;
       if (typeof authFn === 'function') {
@@ -716,6 +718,7 @@ export async function setupMiddlewares(
           if (typeof ctx.stop === 'function') { ctx.stop('command:unauthorized:' + name); return; }
           return next();
         }
+        cmdAuthPassed = true;
       }
     }
 
@@ -874,15 +877,43 @@ export async function setupMiddlewares(
       // 扩展命令可返回 { wake: { content, senderName? } } → 请把一条合成消息交给聚合层唤醒 AI
       // (2026-09-12: /资源 未命中用; 与真人消息同窗口聚合, 人多不会各开一回合)
       try {
-        const wk = (result as { wake?: { content?: string; senderName?: string } } | null)?.wake;
+        const wk = (result as { wake?: { content?: string; senderName?: string; panelAuthorized?: boolean; hadToolBefore?: boolean } } | null)?.wake;
         const wText = typeof wk?.content === 'string' ? wk.content.trim() : '';
         if (wText) {
           const m0 = (ctx.message ?? {}) as Record<string, unknown>;
           const k0 = String(m0.kind ?? '');
           const pid = k0 === 'group' ? String(m0.groupOpenid ?? m0.senderId ?? '') : String(m0.senderId ?? '');
           if ((k0 === 'group' || k0 === 'c2c') && pid) {
-            const ok = injectSynthetic(k0 as 'group' | 'c2c', pid, wText, { senderName: wk?.senderName }, manager);
-            ctx.log?.info?.(`[qqbot-cmd] ${name} wake → ${ok ? '已交聚合层' : '无可用聚合实例'}`);
+            const isVerifiedPanelCmd = cmdAuthPassed && wk?.panelAuthorized === true && (name === 'panel' || name === '指令面板');
+            if (isVerifiedPanelCmd) {
+              // 主人 /panel 命令：直连 handleInbound 并把单回合面板权限严格绑定到本次实际派发的回合
+              const inboundResult: { dispatched: boolean; reason?: string } = { dispatched: false };
+              await handleInbound({
+                kind: k0 as 'group' | 'c2c',
+                senderId: k0 === 'c2c' ? pid : String(m0.senderId ?? ''),
+                senderName: String(wk?.senderName || '指令面板配置'),
+                content: wText,
+                messageId: '',
+                timestamp: new Date().toISOString(),
+                groupOpenid: k0 === 'group' ? pid : undefined,
+                msgType: 0,
+              }, manager, config, logger, {
+                qqInboundForceWake: true,
+                qqInboundForceWakeReason: 'panel-command',
+                qqInboundPanelAuthorized: true,
+                qqInboundResult: inboundResult,
+              });
+              if (!inboundResult.dispatched) {
+                if (!wk?.hadToolBefore) manager.revokePanelToolForPeer(k0 as 'group' | 'c2c', pid);
+                const errTip = inboundResult.reason === 'busy-non-owner'
+                  ? '⚠️ 当前群正在处理其他成员的对话，请等当前回合结束后再发 `/panel`。'
+                  : `⚠️ 唤醒 AI 配置指令面板失败（${inboundResult.reason || '未派发'}），未授予面板权限。`;
+                try { await ctx.bot?.sendText(ctx.replyTarget, errTip); } catch { /* ignore */ }
+              }
+            } else {
+              const ok = injectSynthetic(k0 as 'group' | 'c2c', pid, wText, { senderName: wk?.senderName }, manager);
+              ctx.log?.info?.(`[qqbot-cmd] ${name} wake → ${ok ? '已交聚合层' : '无可用聚合实例'}`);
+            }
           }
         }
       } catch { /* wake 失败不影响命令本身 */ }

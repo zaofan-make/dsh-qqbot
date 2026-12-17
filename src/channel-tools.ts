@@ -4549,9 +4549,9 @@ export async function askAiToConfigurePanels(
     const managers = managersOf();
     if (managers.length === 0) return { ok: false, msg: '还没有活跃的机器人实例' };
     const nsOf = (m: unknown): string => String((m as { settingsNs?: string })?.settingsNs ?? '').trim();
-    const appIdOf = (m: unknown): string => String((m as { config?: { appId?: string } })?.config?.appId ?? '').trim();
+    // 严格按 settingsNs 精确匹配运行实例，绝不将 AppID 混作命名空间，避免数字命名空间撞车
     const mgr = reqNs
-      ? managers.find((m) => nsOf(m) === reqNs || (appIdOf(m) && appIdOf(m) === reqNs))
+      ? managers.find((m) => nsOf(m) === reqNs)
       : (managers.length === 1 ? managers[0] : undefined);
     if (!mgr) {
       return {
@@ -4571,14 +4571,15 @@ export async function askAiToConfigurePanels(
 
     const realNs = nsOf(mgr) || reqNs || 'im-qqbot';
     const mgrAny = mgr as unknown as {
+      hasPanelToolForPeer?: (sc: 'group' | 'c2c', p: string) => boolean;
       enablePanelToolForPeer?: (sc: 'group' | 'c2c', p: string) => boolean;
-      markPanelDockTrusted?: (sc: 'group' | 'c2c', p: string) => void;
+      revokePanelToolForPeer?: (sc: 'group' | 'c2c', p: string) => void;
       mediaApi?: {
-        listPanels: (s: 'group' | 'c2c', o?: { limit?: number }) => Promise<{ ok: boolean; data?: { records?: PanelRecord[] }; err?: { human?: string } }>;
+        listPanels: (s: 'group' | 'c2c', o?: { limit?: number }) => Promise<{ ok: boolean; data?: { records?: PanelRecord[]; is_end?: boolean }; err?: { human?: string } }>;
         getPanel: (id: string) => Promise<{ ok: boolean; data?: PanelRecord }>;
       };
       groupAdmin?: {
-        listPanels: (s: 'group' | 'c2c', o?: { limit?: number }) => Promise<{ ok: boolean; data?: { records?: PanelRecord[] }; err?: { human?: string } }>;
+        listPanels: (s: 'group' | 'c2c', o?: { limit?: number }) => Promise<{ ok: boolean; data?: { records?: PanelRecord[]; is_end?: boolean }; err?: { human?: string } }>;
         getPanel: (id: string) => Promise<{ ok: boolean; data?: PanelRecord }>;
       };
     };
@@ -4594,17 +4595,19 @@ export async function askAiToConfigurePanels(
         ]);
         const list: PanelRecord[] = [];
         const fails: string[] = [];
-        if (gRes.ok) {
+        const gValid = gRes.ok && (Array.isArray(gRes.data?.records) || gRes.data?.is_end === true);
+        const cValid = cRes.ok && (Array.isArray(cRes.data?.records) || cRes.data?.is_end === true);
+        if (gValid) {
           if (Array.isArray(gRes.data?.records)) list.push(...gRes.data.records);
         } else {
-          fails.push(`群聊面板查询失败(${gRes.err?.human ?? '未知'})`);
+          fails.push(`群聊面板查询失败(${gRes.ok ? '返回缺少 records 数组' : (gRes.err?.human ?? '未知')})`);
         }
-        if (cRes.ok) {
+        if (cValid) {
           if (Array.isArray(cRes.data?.records)) list.push(...cRes.data.records);
         } else {
-          fails.push(`私聊面板查询失败(${cRes.err?.human ?? '未知'})`);
+          fails.push(`私聊面板查询失败(${cRes.ok ? '返回缺少 records 数组' : (cRes.err?.human ?? '未知')})`);
         }
-        if (!gRes.ok && !cRes.ok) {
+        if (!gValid && !cValid) {
           existingPanels = undefined;
           panelsFetchNote = `现有面板拉取失败（${fails.join('；')}），当前配置未知，请先调用 qq_panel_manage(action="list_panels") 核实，切勿假设当前无面板。`;
         } else {
@@ -4630,12 +4633,12 @@ export async function askAiToConfigurePanels(
       }
     }
 
-    // 确认运行实例仍在线后再登记按会话工具与一次性 Dock 信任窗口
+    // 确认运行实例仍在线后再登记按会话工具，并把单回合面板授权严格绑定到本次实际派发的回合
     if (!managersOf().includes(mgr)) {
       return { ok: false, msg: `实例「${realNs}」在准备期间已下线，已中止唤醒` };
     }
+    const hadToolBefore = mgrAny.hasPanelToolForPeer?.(scope, pid) === true;
     const toolEnabled = mgrAny.enablePanelToolForPeer?.(scope, pid) === true;
-    mgrAny.markPanelDockTrusted?.(scope, pid);
 
     const guide = buildPanelGuidePrompt({
       ns: realNs,
@@ -4653,9 +4656,10 @@ export async function askAiToConfigurePanels(
     const now = new Date();
     const pad = (n: number): string => String(n).padStart(2, '0');
     const ts = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
+    // 私聊 senderId 必须固定为所选对象的 pid（peerOfMessage 靠 senderId 定位私聊目标），绝不能用 owners[0] 替代！
     const fakeMsg = {
       kind: scope,
-      senderId: owners[0] || (scope === 'c2c' ? pid : 'master'),
+      senderId: scope === 'c2c' ? pid : (owners[0] || 'master'),
       senderName: '指令面板配置',
       content: `[面板任务 ${ts}] ${guide}`,
       messageId: '',
@@ -4666,10 +4670,25 @@ export async function askAiToConfigurePanels(
     };
     const noop = (): void => {};
     const logger = { info: noop, warn: noop, debug: noop, error: noop } as unknown as Parameters<typeof handleInbound>[3];
-    await handleInbound(fakeMsg, mgr, cfg as Parameters<typeof handleInbound>[2], logger, {
-      qqInboundForceWake: true,
-      qqInboundForceWakeReason: 'panel-task',
-    });
+    const inboundResult: { dispatched: boolean; reason?: string } = { dispatched: false };
+    try {
+      await handleInbound(fakeMsg, mgr, cfg as Parameters<typeof handleInbound>[2], logger, {
+        qqInboundForceWake: true,
+        qqInboundForceWakeReason: 'panel-task',
+        qqInboundPanelAuthorized: true,
+        qqInboundResult: inboundResult,
+      });
+    } catch (err) {
+      if (!hadToolBefore) mgrAny.revokePanelToolForPeer?.(scope, pid);
+      throw err;
+    }
+    if (!inboundResult.dispatched) {
+      if (!hadToolBefore) mgrAny.revokePanelToolForPeer?.(scope, pid);
+      const reasonMsg = inboundResult.reason === 'busy-non-owner'
+        ? '当前会话正在处理其他成员的对话，请等本轮结束后再点「让 AI 帮配」'
+        : `未能派发到目标会话（${inboundResult.reason || '会话未就绪'}），已取消本次面板授权`;
+      return { ok: false, toolEnabled: false, msg: reasonMsg };
+    }
     return {
       ok: true,
       toolEnabled,

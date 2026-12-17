@@ -41,6 +41,7 @@ export function clearTurnActive(record) {
     record.turnActiveAt = undefined;
     record.turnProgressAt = undefined;
     record.turnSenderId = undefined;
+    record.panelTurnAuthorized = false;
 }
 /**
  * 把一整组「回合内」状态清干净。

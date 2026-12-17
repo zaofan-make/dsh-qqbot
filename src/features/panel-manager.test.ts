@@ -1,4 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import {
   publishCommandCatalog,
   getCommandCatalog,
@@ -12,6 +14,12 @@ import { buildSessionKindHint, formatBotGroupStateLine } from './session-kind.js
 import { panelCommand } from '../commands/panel.js';
 import { withOwnerOnly } from '../commands/auth.js';
 import { createGroupAdmin } from '../api/group-admin.js';
+import { handleInbound } from '../transport/inbound.js';
+import { clearTurnActive } from '../session/turn-activity.js';
+import { BotplayController } from './botplay.js';
+import { askAiToConfigurePanels } from '../channel-tools.js';
+import { registerSessionManager } from './session-registry.js';
+import { noteSegmentItem } from './segment-ledger.js';
 
 describe('session-kind 群内状态富化', () => {
   it('群聊包含 bot_state 时输出角色、3 项管理员授权、收消息模式与主动推送', () => {
@@ -316,5 +324,244 @@ describe('GroupAdminClient panels / menu / announces 接口封装', () => {
     const rErrParam = await api.updatePanelTargets('p_bad_param', { op: 'add', group_openids: ['G_1'] });
     expect(rErrParam.ok).toBe(false);
     if (!rErrParam.ok) expect(rErrParam.err.human).toContain('参数错误');
+  });
+});
+
+describe('v3 回归：按回合面板授权、Dock C2C 路由、botplay 点击者传递与代理白名单正则', () => {
+  it('1) /panel nothink 拦截 & 缺 records 响应不误报空面板 & 单回合授权在 turn/end 后失效且不污染忙碌非主人回合', async () => {
+    // nothink 模式下在登记工具前直接拒绝
+    const enableFn = vi.fn(() => true);
+    const nothinkCfg = { settingsNs: 'ns-nt', outboundMode: 'nothink', groupAdmin: { owners: ['OWNER_1'] } } as never;
+    const cmdNt = withOwnerOnly(panelCommand({ manager: { enablePanelToolForPeer: enableFn } as never, config: nothinkCfg }), nothinkCfg);
+    const ntRes = await cmdNt.handler({
+      command: { raw: '' },
+      message: { kind: 'group', groupOpenid: 'G_NT', senderId: 'OWNER_1' },
+      replyTarget: { scope: 'group', targetId: 'G_NT' },
+    } as never);
+    expect(typeof ntRes).toBe('string');
+    expect(String(ntRes)).toContain('nothink');
+    expect(enableFn).not.toHaveBeenCalled();
+
+    // 空白/非 JSON 200 转成的 { ok: true, data: {} }（无 records、无 is_end）不得误报 0 面板
+    const emptyDataMgr = {
+      enablePanelToolForPeer: vi.fn(() => true),
+      hasPanelToolForPeer: vi.fn(() => false),
+      mediaApi: {
+        listPanels: vi.fn(async () => ({ ok: true as const, data: {} })),
+        getPanel: vi.fn(),
+      },
+    } as never;
+    const cfgOk = { settingsNs: 'ns-blank', groupAdmin: { owners: ['OWNER_1'] } } as never;
+    const cmdBlank = withOwnerOnly(panelCommand({ manager: emptyDataMgr, config: cfgOk }), cfgOk);
+    const blankRes = await cmdBlank.handler({
+      command: { raw: '' },
+      message: { kind: 'group', groupOpenid: 'G_B', senderId: 'OWNER_1' },
+      replyTarget: { scope: 'group', targetId: 'G_B' },
+    } as never) as unknown as { wake?: { content?: string; panelAuthorized?: boolean } };
+    expect(blankRes?.wake?.panelAuthorized).toBe(true);
+    expect(blankRes?.wake?.content).toContain('拉取失败');
+    expect(blankRes?.wake?.content).not.toContain('（当前尚未创建任何面板）');
+
+    // 端到端 handleInbound：空闲群带 qqInboundPanelAuthorized=true 派发后获得单回合授权，clearTurnActive 后立即失效
+    const rec: Record<string, unknown> = {
+      sessionKey: 'qqbot:app1:group:G_TURN',
+      scope: 'group',
+      peerId: 'G_TURN',
+      turnActive: false,
+      turnDispatched: false,
+      turnSenderId: undefined,
+      panelTurnAuthorized: false,
+      agent: { followup: vi.fn(), inject: vi.fn() },
+    };
+    const mockMgr = {
+      getOrCreate: vi.fn(async () => rec),
+      ensureChannelTools: vi.fn(async () => {}),
+      ensureChannelContext: vi.fn(async () => {}),
+      ensureGroupRules: vi.fn(async () => {}),
+    } as never;
+    const cfgTurn = { appId: 'app1', appSecret: 'sec1', settingsNs: 'ns-turn', groupAdmin: { owners: ['OWNER_1'] } } as never;
+    const noop = () => {};
+    const logger = { info: noop, warn: noop, debug: noop, error: noop } as never;
+
+    const r1: { dispatched: boolean; reason?: string } = { dispatched: false };
+    await handleInbound({
+      kind: 'group', senderId: 'OWNER_1', senderName: '指令面板配置', content: 'guide',
+      messageId: '', timestamp: new Date().toISOString(), groupOpenid: 'G_TURN', msgType: 0,
+    }, mockMgr, cfgTurn, logger, {
+      qqInboundForceWake: true, qqInboundForceWakeReason: 'panel-command',
+      qqInboundPanelAuthorized: true, qqInboundResult: r1,
+    });
+    expect(r1.dispatched).toBe(true);
+    expect(rec.panelTurnAuthorized).toBe(true);
+    // 合成唤醒不伪造 turnSenderId，严格靠 panelTurnAuthorized 授权
+    expect(rec.turnSenderId).toBeUndefined();
+
+    // 回合结束 clearTurnActive → 授权立刻撤销，空 actor 后台回合绝不再拥有权限
+    clearTurnActive(rec as never);
+    expect(rec.panelTurnAuthorized).toBe(false);
+    expect(rec.turnSenderId).toBeUndefined();
+
+    // 忙回合隔离红线：若当前正在跑普通群友回合，面板唤醒必须被拒绝且不得设置 panelTurnAuthorized
+    rec.turnActive = true;
+    rec.turnDispatched = true;
+    rec.turnActiveAt = Date.now();
+    rec.turnSenderId = 'STRANGER_99';
+    rec.panelTurnAuthorized = false;
+    (rec.agent as { followup: ReturnType<typeof vi.fn>; inject: ReturnType<typeof vi.fn> }).followup.mockClear();
+    (rec.agent as { followup: ReturnType<typeof vi.fn>; inject: ReturnType<typeof vi.fn> }).inject.mockClear();
+
+    const rBusy: { dispatched: boolean; reason?: string } = { dispatched: false };
+    await handleInbound({
+      kind: 'group', senderId: 'OWNER_1', senderName: '指令面板配置', content: 'guide',
+      messageId: '', timestamp: new Date().toISOString(), groupOpenid: 'G_TURN', msgType: 0,
+    }, mockMgr, cfgTurn, logger, {
+      qqInboundForceWake: true, qqInboundForceWakeReason: 'panel-task',
+      qqInboundPanelAuthorized: true, qqInboundResult: rBusy,
+    });
+    expect(rBusy.dispatched).toBe(false);
+    expect(rBusy.reason).toBe('busy-non-owner');
+    expect(rec.panelTurnAuthorized).toBe(false);
+    expect((rec.agent as { followup: ReturnType<typeof vi.fn> }).followup).not.toHaveBeenCalled();
+    expect((rec.agent as { inject: ReturnType<typeof vi.fn> }).inject).not.toHaveBeenCalled();
+
+    // 分段台账短时间窗：主人未 @ 机器人先提了需求，随后群友 @ 机器人触发真人回合 → 本单回合允许 panelTurnAuthorized，turn/end 即清零
+    clearTurnActive(rec as never);
+    noteSegmentItem('group:G_TURN', { id: 'm_owner_1', s: 'OWNER_1', n: '主人', t: Date.now(), k: 'text', x: '帮我改下指令面板' }, true);
+    const rSeg: { dispatched: boolean; reason?: string } = { dispatched: false };
+    await handleInbound({
+      kind: 'group', senderId: 'MEMBER_2', senderName: '群友', content: '哈哈',
+      messageId: 'real_msg_2', timestamp: new Date().toISOString(), groupOpenid: 'G_TURN', msgType: 0,
+    }, mockMgr, cfgTurn, logger, { qqInboundForceWake: true, qqInboundResult: rSeg });
+    expect(rSeg.dispatched).toBe(true);
+    expect(rec.turnSenderId).toBe('MEMBER_2'); // turnSenderId 仍严格保持真实发言人，不放宽远程审批
+    expect(rec.panelTurnAuthorized).toBe(true); // 分段台账短窗命中主人 → 本单回合允许改面板
+    clearTurnActive(rec as never);
+    expect(rec.panelTurnAuthorized).toBe(false);
+  });
+
+  it('2) Dock 私聊 C2C askAiToConfigurePanels：固定投递到 peerId、严按 settingsNs 匹配、失败时回滚工具登记', async () => {
+    let seenPeerId = '';
+    let seenSenderId = '';
+    let throwCreate = false;
+    const rec: Record<string, unknown> = {
+      sessionKey: 'qqbot:999999:c2c:USER_P',
+      scope: 'c2c',
+      peerId: 'USER_P',
+      turnActive: false,
+      turnDispatched: false,
+      turnSenderId: undefined,
+      panelTurnAuthorized: false,
+      agent: { followup: vi.fn(), inject: vi.fn() },
+    };
+    const enabledPeers = new Set<string>();
+    const mgrA = {
+      settingsNs: 'ns-real-a',
+      config: { appId: '100001', appSecret: 'secA', settingsNs: 'ns-real-a', groupAdmin: { owners: ['OWNER_1'] } },
+      hasPanelToolForPeer: (sc: string, p: string) => enabledPeers.has(`${sc}:${p}`),
+      enablePanelToolForPeer: (sc: string, p: string) => { enabledPeers.add(`${sc}:${p}`); return true; },
+      revokePanelToolForPeer: (sc: string, p: string) => { enabledPeers.delete(`${sc}:${p}`); },
+      mediaApi: {
+        listPanels: vi.fn(async () => ({ ok: true as const, data: { records: [], is_end: true } })),
+        getPanel: vi.fn(),
+      },
+      getOrCreate: vi.fn(async (_sc: string, pid: string, sid: string) => {
+        if (throwCreate) throw new Error('cwd migration failed');
+        seenPeerId = pid;
+        seenSenderId = sid;
+        return rec;
+      }),
+      ensureChannelTools: vi.fn(async () => {}),
+      ensureChannelContext: vi.fn(async () => {}),
+      ensureGroupRules: vi.fn(async () => {}),
+    } as never;
+
+    registerSessionManager('ns-real-a', mgrA);
+    try {
+      // 严禁把 AppID 当成命名空间命中实例 A
+      const rWrongNs = await askAiToConfigurePanels('100001', 'c2c', 'USER_P');
+      expect(rWrongNs.ok).toBe(false);
+
+      // 正确命名空间 + C2C 目标 USER_P（即使 owners[0] === 'OWNER_1'，也必须投递给 USER_P！）
+      const rOk = await askAiToConfigurePanels('ns-real-a', 'c2c', 'USER_P', '配置常用命令');
+      expect(rOk.ok).toBe(true);
+      expect(seenPeerId).toBe('USER_P');
+      expect(seenSenderId).toBe('USER_P');
+      expect(rec.panelTurnAuthorized).toBe(true);
+
+      // getOrCreate 抛错时必须返回 ok: false 并回滚新登记的 panelToolPeers
+      enabledPeers.clear();
+      clearTurnActive(rec as never);
+      throwCreate = true;
+      const rFail = await askAiToConfigurePanels('ns-real-a', 'c2c', 'USER_P2');
+      expect(rFail.ok).toBe(false);
+      expect(enabledPeers.has('c2c:USER_P2')).toBe(false);
+    } finally {
+      registerSessionManager('ns-real-a', undefined);
+    }
+  });
+
+  it('3) BotplayController command 按钮正确把点击者 presser 传给 commandExecutor 第三参', async () => {
+    const sent: string[] = [];
+    const sender = {
+      sendMarkdown: vi.fn(async (_t: unknown, txt: string) => { sent.push(txt); }),
+    } as never;
+    const ctrl = new BotplayController(
+      {} as never,
+      sender,
+      { info: () => {}, warn: () => {}, debug: () => {}, error: () => {} } as never,
+      () => [{ id: 'ev1', name: '管理卡', trigger: 't', buttons: [{ id: 'b1', label: '切模型', botAction: { type: 'command', text: 'model' } }] }] as never,
+      () => ['OWNER_1'],
+      () => '',
+    );
+    const execCalls: Array<{ cmd: string; actor?: string }> = [];
+    ctrl.setCommandExecutor(async (cmd, _target, actor) => {
+      execCalls.push({ cmd, actor });
+      return actor === 'OWNER_1' ? 'OK_OWNER' : 'DENIED';
+    });
+    // 借助内部 cards 放一张有效卡模拟点击
+    (ctrl as unknown as { cards: Map<string, unknown> }).cards.set('card1', {
+      cardId: 'card1',
+      eventId: 'ev1',
+      eventName: '管理卡',
+      expireAt: Date.now() + 60_000,
+      remainClicks: 5,
+      perm: { type: 'all' },
+      buttons: [{ id: 'b1', label: '切模型', botAction: { type: 'command', text: '/model' } }],
+    });
+
+    await ctrl.handleInteraction({
+      id: 'i1',
+      group_member_openid: 'OWNER_1',
+      data: { type: 11, resolved: { button_data: 'bp:card1:b1' } },
+    }, { scope: 'group', targetId: 'G_1' });
+    await ctrl.handleInteraction({
+      id: 'i2',
+      group_member_openid: 'STRANGER',
+      data: { type: 11, resolved: { button_data: 'bp:card1:b1' } },
+    }, { scope: 'group', targetId: 'G_1' });
+    expect(execCalls).toEqual([
+      { cmd: 'model', actor: 'OWNER_1' },
+      { cmd: 'model', actor: 'STRANGER' },
+    ]);
+    expect(sent).toContain('OK_OWNER');
+    expect(sent).toContain('DENIED');
+  });
+
+  it('4) settings-host.js QQ_API_PATH_RE 严格拦截路径穿越与无 panel_id 的 /v2/panels/target', () => {
+    const src = readFileSync(resolve(process.cwd(), 'settings-host.js'), 'utf8');
+    const m = src.match(/const QQ_API_PATH_RE = (\/.*\/);/);
+    expect(m).toBeTruthy();
+    const re = new RegExp(m![1]!.slice(1, -1));
+    expect(re.test('/v2/menu')).toBe(true);
+    expect(re.test('/v2/panels')).toBe(true);
+    expect(re.test('/v2/panels/panel_abc-123')).toBe(true);
+    expect(re.test('/v2/panels/panel_abc-123/target')).toBe(true);
+    // 必须全部拦截
+    expect(re.test('/v2/panels/..')).toBe(false);
+    expect(re.test('/v2/panels/../menu')).toBe(false);
+    expect(re.test('/v2/panels/.')).toBe(false);
+    expect(re.test('/v2/panels/target')).toBe(false);
+    expect(re.test('/v2/panels/a/b')).toBe(false);
+    expect(re.test('/v2/groups/123/info')).toBe(false);
   });
 });

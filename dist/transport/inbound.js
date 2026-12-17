@@ -165,6 +165,43 @@ async function callWakeHooks(args) {
 export async function handleInbound(rawMsg, manager, config, logger, state) {
     const msg = rawMsg;
     const mwState = (state ?? {});
+    const panelAuth = mwState.qqInboundPanelAuthorized === true;
+    const setInboundResult = (dispatched, reason) => {
+        if (mwState.qqInboundResult && typeof mwState.qqInboundResult === 'object') {
+            mwState.qqInboundResult.dispatched = dispatched;
+            if (reason !== undefined)
+                mwState.qqInboundResult.reason = reason;
+        }
+    };
+    const isCurrentTurnOwnerOrPanel = (rec) => {
+        if (rec.panelTurnAuthorized === true)
+            return true;
+        const actor = String(rec.turnSenderId ?? '').trim();
+        if (!actor)
+            return false;
+        const os = Array.isArray(config.groupAdmin?.owners)
+            ? config.groupAdmin.owners.map((x) => String(x ?? '').trim()).filter(Boolean)
+            : [];
+        return os.includes(actor);
+    };
+    /**
+     * 分段台账短时间窗判定（与 wake-permission.mjs 同源）：
+     * 仅对真人 QQ 入站唤醒（isHumanInbound）生效：若本段刚定格的消息里最近 5 分钟 & 最近 20 条内
+     * 存在白名单主人的非机器人发言（例如主人没 @ 机器人先提了面板需求，随后群友 @ 机器人触发回合），
+     * 为本单回合授予 `panelTurnAuthorized`（turn/end 即失效；定时/合成/后台任务永不进入）。
+     */
+    const segmentHasRecentOwner = (seg) => {
+        if (!isHumanInbound || !seg || !Array.isArray(seg.items) || seg.items.length === 0)
+            return false;
+        const os = Array.isArray(config.groupAdmin?.owners)
+            ? config.groupAdmin.owners.map((x) => String(x ?? '').trim()).filter(Boolean)
+            : [];
+        if (os.length === 0)
+            return false;
+        const cutoff = Date.now() - 5 * 60_000;
+        const recent = seg.items.filter((it) => it && it.me !== true && Number.isFinite(Number(it.t)) && Number(it.t) >= cutoff).slice(-20);
+        return recent.some((it) => os.includes(String(it.s ?? '').trim()));
+    };
     // ★ 2026-10-30：私聊昵称兜底（放在这里，不放 bot.on('message')）。
     //   原因：**私聊消息不走 message 处理器** —— debounce 层聚合后直接调 handleInbound
     //   （debounce.ts:638 `flush(c2c …) → handleInbound`），在 message 里加等于永远不执行
@@ -478,7 +515,9 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
         record = await manager.getOrCreate(scope, peerId, msg.senderId, replyTarget);
     }
     catch (err) {
-        logger.error(`ERROR creating session: ${err instanceof Error ? err.message : String(err)}`);
+        const errMsg = err instanceof Error ? err.message : String(err);
+        logger.error(`ERROR creating session: ${errMsg}`);
+        setInboundResult(false, errMsg);
         return;
     }
     // ── 工具自愈：setup 竞态漏装时补注册通道工具(幂等,几乎零开销) ──
@@ -1156,6 +1195,7 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
                 if (scope === 'group') {
                     clearGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId);
                 }
+                setInboundResult(false, 'nothink');
                 return;
             }
             catch (err) {
@@ -1178,6 +1218,11 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
         }
         // ★ issue #90：先记下进来时回合是否已在跑 —— 必须在下面置 true 之前，置完就判断不出来了
         const wasTurnActiveNothink = record.turnActive === true;
+        // 忙回合隔离红线：若当前正在跑非主人回合，面板配置任务绝不注入也不顺手提权
+        if (wasTurnActiveNothink && panelAuth && !isCurrentTurnOwnerOrPanel(record)) {
+            setInboundResult(false, 'busy-non-owner');
+            return;
+        }
         // ★ 2026-12-06（fork 移植）：置位统一走 markTurnActive —— 它会同时记下 turnActiveAt，
         //   否则 turn/end 一丢这个标记就永远为真、该会话彻底哑掉（只能重启救）。
         //   ⚠️ 此处仅预占位 `turnActive`（不写 `turnSenderId`），避免后续 `await callWakeHooks` 期间
@@ -1188,10 +1233,19 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
         //   （next-step 才是全取）⇒ 同回合堆多条会被静默挤掉。inject 走的正是 next-step。
         //   语义对齐本仓库既有正确写法：src/features/qq-user-questions.ts 的「忙 → inject」那一档。
         if (wasTurnActiveNothink && typeof record.agent.inject === 'function') {
-            // 主人亲自插话进当前回合时允许中途提权（主人在场授意）；非主人插话不改回合归属。
-            if (segOwnerOpenid)
+            if (panelAuth) {
+                if (!isCurrentTurnOwnerOrPanel(record)) {
+                    setInboundResult(false, 'busy-non-owner');
+                    return;
+                }
+                record.panelTurnAuthorized = true;
+            }
+            else if (segOwnerOpenid) {
+                // 主人亲自插话进当前回合时允许中途提权（主人在场授意）；非主人插话不改回合归属。
                 record.turnSenderId = segOwnerOpenid;
+            }
             record.agent.inject(message);
+            setInboundResult(true);
             logger.debug(`→ inject sent(回合中, nothink 兜底): key=${scope}:${peerId}`);
             return;
         }
@@ -1211,12 +1265,22 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
         }
         // 紧贴 followup 同步绑定身份并置 turnDispatched（中间零 await）：
         //   · 仅真人消息才绑定发起人；scheduled/synthetic 后台伪入站一律清 undefined（fail-closed）；
-        //   · 若期间已有回合抢先发车，绝不覆写其身份。
+        //   · 若期间已有非主人回合抢先发车，面板配置任务拒绝派发且绝不污染正在运行的回合。
         const hostBusyNothink = record.turnDispatched === true;
-        if (!hostBusyNothink)
+        if (hostBusyNothink && panelAuth && !isCurrentTurnOwnerOrPanel(record)) {
+            setInboundResult(false, 'busy-non-owner');
+            return;
+        }
+        if (!hostBusyNothink) {
             record.turnSenderId = isHumanInbound ? String(msg.senderId ?? '') : undefined;
+            record.panelTurnAuthorized = panelAuth || segmentHasRecentOwner(segNothink);
+        }
+        else if (panelAuth) {
+            record.panelTurnAuthorized = true;
+        }
         record.agent.followup(message);
         markTurnDispatched(record, Date.now(), { refresh: !hostBusyNothink });
+        setInboundResult(true);
         logger.debug(`→ followup sent(nothink 兜底): key=${scope}:${peerId}`);
         return;
     }
@@ -1230,6 +1294,11 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
         catch { /* ignore */ }
     }
     const wasTurnActive = record.turnActive === true;
+    // 忙回合隔离红线：若当前正在跑非主人回合，面板配置任务绝不注入也不顺手提权
+    if (wasTurnActive && panelAuth && !isCurrentTurnOwnerOrPanel(record)) {
+        setInboundResult(false, 'busy-non-owner');
+        return;
+    }
     // 置回合活跃(消息聚合, 2026-09-07): followup 发出即算回合开始, debounce 见忙攒消息; turn/end 由 outbound 复位
     // ★ 2026-12-06（fork 移植）：走 markTurnActive，顺带记 turnActiveAt（超时自愈的依据）。
     //   ⚠️ 此处仅预占位 `turnActive`（不写 `turnSenderId`），真正绑定推迟到 `followup` 前一微秒，
@@ -1267,11 +1336,20 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
     //      buildAggregateBlocks 是 await，期间完全可能收到 turn/end 把 record.turnActive 置回 false；
     //      若那时仍走 inject，消息会躺在 next-step 里等下一次外部唤醒（等于漏回）。
     if (wasTurnActive && record.turnActive === true && typeof record.agent.inject === 'function') {
-        // ★ 主人定：主人在场亲自插话进当前回合（inject）允许中途提权，便于多步回合中授权；
-        //   非主人插话及不进当前回合的静默旁观/低分拦截绝不改写 turnSenderId。
-        if (segOwnerOpenid)
+        if (panelAuth) {
+            if (!isCurrentTurnOwnerOrPanel(record)) {
+                setInboundResult(false, 'busy-non-owner');
+                return;
+            }
+            record.panelTurnAuthorized = true;
+        }
+        else if (segOwnerOpenid) {
+            // ★ 主人定：主人在场亲自插话进当前回合（inject）允许中途提权，便于多步回合中授权；
+            //   非主人插话及不进当前回合的静默旁观/低分拦截绝不改写 turnSenderId。
             record.turnSenderId = segOwnerOpenid;
+        }
         record.agent.inject(message);
+        setInboundResult(true);
         logger.debug(`→ inject sent(回合中): key=${scope}:${peerId}`);
         // 插话分支提前 return，别漏掉群历史缓存清理：否则这批内容下次还会被当 [历史] 再打包一遍。
         if (scope === 'group') {
@@ -1295,12 +1373,23 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
     }
     // ★ 2026-12-06（CodeRabbit 第九/十轮 Major）：紧贴 followup 同步绑定身份并置 `turnDispatched=true`（中间零 await）：
     //   · 若宿主此刻确实空闲（`turnDispatched !== true`），仅真人消息绑定发起人，scheduled/synthetic 后台任务置 undefined；
-    //   · 若 `await` 期间已有后台回合抢先发车（`turnDispatched === true`），绝不覆写正在运行的回合身份。
+    //   · 同时将 `panelTurnAuthorized` 严格绑定到本次实际派发回合（普通非面板回合一律归零 false）；
+    //   · 若 `await` 期间已有非主人回合抢先发车，面板配置任务拒绝派发且绝不覆写正在运行的回合身份。
     const hostBusy = record.turnDispatched === true;
-    if (!hostBusy)
+    if (hostBusy && panelAuth && !isCurrentTurnOwnerOrPanel(record)) {
+        setInboundResult(false, 'busy-non-owner');
+        return;
+    }
+    if (!hostBusy) {
         record.turnSenderId = isHumanInbound ? String(msg.senderId ?? '') : undefined;
+        record.panelTurnAuthorized = panelAuth || segmentHasRecentOwner(segMain);
+    }
+    else if (panelAuth) {
+        record.panelTurnAuthorized = true;
+    }
     record.agent.followup(message);
     markTurnDispatched(record, Date.now(), { refresh: !hostBusy });
+    setInboundResult(true);
     logger.debug(`→ followup sent: key=${scope}:${peerId}`);
     // 群消息回复后清空历史缓存（避免下次 @ 时重复组包，对齐 openclaw-qqbot dispatch）
     if (scope === 'group') {

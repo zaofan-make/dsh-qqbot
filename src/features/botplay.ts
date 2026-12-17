@@ -252,9 +252,9 @@ export class BotplayController {
     private readonly dataRootGetter: () => string = () => '',
   ) {}
 
-  /** 指令型按钮执行器(bootstrap 注入: 执行斜杠命令并返回文本) */
-  private commandExecutor: ((cmdName: string, target: ReplyTarget) => Promise<string>) | undefined;
-  setCommandExecutor(fn: ((cmdName: string, target: ReplyTarget) => Promise<string>) | undefined): void {
+  /** 指令型按钮执行器(bootstrap 注入: 执行斜杠命令并返回文本，第三参为点击者 openid) */
+  private commandExecutor: ((cmdName: string, target: ReplyTarget, actorOpenid?: string) => Promise<string>) | undefined;
+  setCommandExecutor(fn: ((cmdName: string, target: ReplyTarget, actorOpenid?: string) => Promise<string>) | undefined): void {
     this.commandExecutor = fn;
   }
 
@@ -918,7 +918,7 @@ export class BotplayController {
       const cmdName = String(btn.botAction?.text ?? '').trim().replace(/^\//, '');
       if (cmdName && this.commandExecutor) {
         try {
-          const text = await this.commandExecutor(cmdName, replyTarget);
+          const text = await this.commandExecutor(cmdName, replyTarget, presser);
           if (text && text.trim()) await this.safeReply(replyTarget, text);
         } catch (err) {
           this.logger.warn(`[botplay] command 执行失败 ${cmdName}: ${err instanceof Error ? err.message : String(err)}`);
