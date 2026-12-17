@@ -436,14 +436,7 @@ onDispose) {
                         const busyScope = fKind === 'group' ? 'group' : 'c2c';
                         const busyHasPanelLease = typeof manager.hasActiveOrInFlightPanelLease === 'function'
                             && manager.hasActiveOrInFlightPanelLease(busyScope, recPeer);
-                        const busyInPanelTurn = (busyRec.panelTurnAuthorized === true && busyHasPanelLease)
-                            // ★ 2026-12-18（PR #154 复审 Major）：DSH Web 直发主人回合同样隔离非主人插话
-                            || (() => {
-                                const sid = String(busyRec.sessionId ?? '').trim();
-                                return !!sid
-                                    && typeof manager.isWebDirectTurn === 'function'
-                                    && manager.isWebDirectTurn(sid);
-                            })();
+                        const busyInPanelTurn = busyRec.panelTurnAuthorized === true && busyHasPanelLease;
                         const batchHasNonOwner = pre.some((it) => {
                             const sid = String(it?.msg?.senderId ?? '').trim();
                             return !sid || !ownersForInterject.includes(sid);

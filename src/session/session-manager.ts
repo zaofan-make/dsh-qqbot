@@ -3804,12 +3804,9 @@ export class SessionManager {
         if (isQqBoundSession) {
           const DIRECT_MARK = '【主人在 DSH 宿主界面直接发送】';
           let marked = 0;
-          // ★ 2026-12-18（PR #154 复审 Major）：判定收紧 ——
-          //   · freshWebDirect：本批里**还没加过 DIRECT_MARK** 的 user-rpc 消息数（重试/重放带入的旧消息不算）；
-          //   · plainUserCount：本批里普通 `source.kind==='user'`（QQ 入站 / 插话 / 后台注入）消息数。
-          //   只有「有新的界面直发 且 本批不混入任何普通用户消息」才授予本回合主人权限。
+          // ★ 2026-12-18：freshWebDirect = 本批里**还没加过 DIRECT_MARK** 的 user-rpc 消息数（重试/重放带入的旧消息不算）。
+          //   主人定：主人在场就不限制插话 —— 同批混有群友消息、或插进别人正在跑的回合，都照样按界面直发处理。
           let freshWebDirect = 0;
-          let plainUserCount = 0;
           try {
             dec.messages = dec.messages.map((m: unknown) => {
               const mm = m as {
@@ -3820,8 +3817,7 @@ export class SessionManager {
               if (!mm || mm.role !== 'user') return m;
               // ★ 只认「界面直发」：宿主 user-rpc 变体（kind=user ＋ rpcId 字符串）。
               //   QQ 入站 / 群守则 / 小传 / 提问回执 / 定时任务注入 都不是这个形状 ⇒ 一律不动。
-              if (mm.source?.kind !== 'user') return m;
-              if (typeof mm.source.rpcId !== 'string') { plainUserCount++; return m; }
+              if (mm.source?.kind !== 'user' || typeof mm.source.rpcId !== 'string') return m;
               const alreadyMarked = Array.isArray(mm.content)
                 && mm.content.some((c) => c?.type === 'text' && typeof c.text === 'string' && c.text.startsWith(DIRECT_MARK));
               if (!alreadyMarked) freshWebDirect++;
@@ -3846,30 +3842,21 @@ export class SessionManager {
             // ★ 2026-12-18 主人定：Web 直发本质是「这句话是主人在自己机器上打的」，**不依赖主人白名单**。
             //   配了 owners 时归属记为 owners[0]；没配时记为哨兵 WEB_DIRECT_ACTOR（仅用于「本回合仍是界面直发」的同源校验）。
             const actorId = ownerId || WEB_DIRECT_ACTOR;
-            // 正在跑的是「别人的回合」（普通群友 / 后台唤醒已发车）时，主人在 WebUI 插话**不提权**：
-            //   否则该回合上下文里非主人的指令会借主人在场升级成主人权限（CWE-863）。消息本身照样加「主人直发」标记。
-            const runningForeignTurn = !!recMemo
-              && recMemo.turnDispatched === true
-              && !this.isWebDirectTurn(sidDirect)
-              && !(recMemo.turnSenderId && (ownersDirect.includes(String(recMemo.turnSenderId)) || recMemo.turnSenderId === WEB_DIRECT_ACTOR));
-            if (sidDirect && freshWebDirect > 0 && plainUserCount === 0 && !runningForeignTurn) {
+            if (sidDirect && freshWebDirect > 0) {
               this.markWebDirectTurn(sidDirect, turnNo);
               if (recMemo) {
-                // 身份与权限同源：本回合归属一律改绑主人（或哨兵），绝不保留普通群友 openid（防 openid/isOwner 分裂）
+                // 身份与权限同源：本回合归属改绑主人（或哨兵），与 QQ 侧「主人亲自插话即中途授意」同口径（防 openid/isOwner 分裂）
                 recMemo.turnSenderId = actorId;
                 if (this.hasActiveOrInFlightPanelLease(recMemo.scope, recMemo.peerId)) {
                   recMemo.panelTurnAuthorized = true;
                 }
-                // 先占位「宿主已发车」，让并发 QQ 入站走 hostBusy/插话隔离，而不是把 Web 回合当空闲清掉
+                // 先占位「宿主已发车」：并发 QQ 入站走插话（inject）进当前回合，而不是把 Web 回合当空闲清掉标记
                 if (recMemo.turnDispatched !== true) markTurnDispatched(recMemo, Date.now());
               }
             } else if (sidDirect && this.webDirectTurnSessions.has(sidDirect)) {
               const ent = this.webDirectTurnSessions.get(sidDirect)!;
               const newTurn = turnNo !== undefined && ent.turn !== undefined && turnNo !== ent.turn;
-              if (plainUserCount > 0 && freshWebDirect > 0) {
-                // 界面直发与普通用户消息混批：不能确认整批都是主人 ⇒ 撤销
-                this.clearWebDirectTurn(sidDirect);
-              } else if (newTurn) {
+              if (newTurn) {
                 // 已进入新回合却没有新的界面直发（后台唤醒 / 其它 followup 路径）⇒ 撤销
                 this.clearWebDirectTurn(sidDirect);
               } else {
