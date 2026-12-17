@@ -63,8 +63,11 @@ describe('panel-manager 命令探测与官方参数校验', () => {
     );
     expect(list.map((c) => c.name)).toEqual(['help', 'model', '键盘测试', 'stop']);
     expect(list.find((c) => c.name === 'model')?.ownerOnly).toBe(true);
+    expect(list.find((c) => c.name === 'help')?.ownerOnly).toBe(false);
     expect(list.find((c) => c.name === '键盘测试')?.source).toBe('extension');
     expect(getCommandCatalog('ns-test-1')).toHaveLength(4);
+    // 多实例隔离：未发布过的 ns 不能回退读取其他实例目录
+    expect(getCommandCatalog('ns-other-unregistered')).toEqual([]);
   });
 
   it('validatePanelItems 严格校验 20 项上限、14/30 字符宽与 https 链接', () => {
@@ -93,6 +96,11 @@ describe('panel-manager 命令探测与官方参数校验', () => {
     expect(ok.ok).toBe(true);
     expect(validateMenuConfig({ items: [{ name: '六个中文字超限', type: 'send_message', send_message: '/a' }] }).ok).toBe(false);
     expect(validateMenuConfig({ items: [{ name: '空子单', type: 'menu', sub_menu_items: [] }] }).ok).toBe(false);
+    // 明确允许 items: [] 清空，但拒绝缺失或非数组的 items
+    expect(validateMenuConfig({ items: [] }).ok).toBe(true);
+    expect(validateMenuConfig({} as never).ok).toBe(false);
+    expect(validateMenuConfig(null as never).ok).toBe(false);
+    expect(validateMenuConfig({ items: 'bad' } as never).ok).toBe(false);
   });
 });
 
@@ -137,6 +145,52 @@ describe('按会话注册 qq_panel_manage 与 /panel 主人白名单门控', () 
     const rBind = await tool.execute({ action: 'bind_targets', panel_id: 'p_new_1' });
     expect(rBind.ok).toBe(true);
     expect(mockApi.updatePanelTargets).toHaveBeenCalledWith('p_new_1', { op: 'add', group_openids: ['G_100'] });
+
+    // create_panel 超过 20 个初始目标必须明确拒绝而不是静默截断
+    const tooMany = Array.from({ length: 21 }, (_, i) => `G_${i}`);
+    const rTooMany = await tool.execute({
+      action: 'create_panel',
+      scope: 'group',
+      target_type: 'specific',
+      items: [{ type: 'command', name: '/ping' }],
+      group_openids: tooMany,
+    });
+    expect(rTooMany.ok).toBe(false);
+    expect(rTooMany.msg).toContain('20');
+  });
+
+  it('qq_panel_manage 实时权限门控：未授权时拒绝远端 QQ 面板/菜单操作，仅允许 list_commands', async () => {
+    publishCommandCatalog('ns-auth', [{ name: 'ping', description: '测活' }], []);
+    const registered: Array<{ name: string; execute: (args: unknown) => Promise<{ ok: boolean; msg: string }> }> = [];
+    const ctx = { tools: { register: (t: unknown) => registered.push(t as never) } };
+    const mockApi = {
+      listPanels: vi.fn(async () => ({ ok: true as const, data: { records: [], is_end: true } })),
+      createPanel: vi.fn(async () => ({ ok: true as const, data: { panel_id: 'p_x' } })),
+    };
+    let allow = false;
+    ensurePanelToolOnAgent([ctx], {
+      ns: 'ns-auth',
+      scope: 'group',
+      peerId: 'G_AUTH',
+      getApiClient: () => mockApi as never,
+      isAuthorized: () => allow,
+    });
+    const tool = registered[0]!;
+
+    // list_commands 允许只读查看
+    expect((await tool.execute({ action: 'list_commands' })).ok).toBe(true);
+
+    // 远端接口被门控拦截且不发请求
+    const rDenied = await tool.execute({ action: 'list_panels' });
+    expect(rDenied.ok).toBe(false);
+    expect(rDenied.msg).toContain('权限拒绝');
+    expect(mockApi.listPanels).not.toHaveBeenCalled();
+
+    // 授权放行后可正常调用（未传 scope 默认同时查询 group + c2c 两个场景）
+    allow = true;
+    const rAllowed = await tool.execute({ action: 'list_panels' });
+    expect(rAllowed.ok).toBe(true);
+    expect(mockApi.listPanels).toHaveBeenCalledTimes(2);
   });
 
   it('/panel 仅允许白名单主人触发，命中后注册工具并返回唤醒指南', async () => {
@@ -170,6 +224,36 @@ describe('按会话注册 qq_panel_manage 与 /panel 主人白名单门控', () 
     expect(res?.wake?.content).toContain('qq_panel_manage');
     expect(res?.wake?.content).toContain('帮我给这个群建个面板');
     expect(res?.wake?.content).toContain('/help');
+
+    // 防御性校验：即使绕过 authorized 直接调用 handler，非主人也被拒绝且不注册工具
+    enablePanelToolForPeer.mockClear();
+    const deniedRes = await cmd.handler({
+      command: { raw: '' },
+      message: { kind: 'group', groupOpenid: 'G_99', senderId: 'STRANGER' },
+      replyTarget: { scope: 'group', targetId: 'G_99' },
+    } as never);
+    expect(typeof deniedRes).toBe('string');
+    expect(enablePanelToolForPeer).not.toHaveBeenCalled();
+  });
+
+  it('/panel 拉取现有面板失败时，在指南中明确标注失败原因而非误报 0 个面板', async () => {
+    publishCommandCatalog('ns-fail', [{ name: 'help', description: '帮助' }], []);
+    const manager = {
+      enablePanelToolForPeer: vi.fn(() => true),
+      mediaApi: {
+        listPanels: vi.fn(async () => ({ ok: false as const, err: { human: '网络超时' } })),
+        getPanel: vi.fn(),
+      },
+    } as never;
+    const cfg = { settingsNs: 'ns-fail', groupAdmin: { owners: ['OWNER_1'] } } as never;
+    const cmd = withOwnerOnly(panelCommand({ manager, config: cfg }), cfg);
+    const res = await cmd.handler({
+      command: { raw: '' },
+      message: { kind: 'group', groupOpenid: 'G_99', senderId: 'OWNER_1' },
+      replyTarget: { scope: 'group', targetId: 'G_99' },
+    } as never) as unknown as { wake?: { content?: string } };
+    expect(res?.wake?.content).toContain('拉取失败');
+    expect(res?.wake?.content).not.toContain('（当前尚未创建任何面板）');
   });
 
   it('buildPanelGuidePrompt 清晰呈现已有面板与本群绑定标记', () => {
@@ -207,6 +291,9 @@ describe('GroupAdminClient panels / menu / announces 接口封装', () => {
       if (url.includes('/v2/panels/p_global/target')) {
         return new Response(JSON.stringify({ code: 40030021, message: 'global panel' }), { status: 400 });
       }
+      if (url.includes('/v2/panels/p_bad_param/target')) {
+        return new Response(JSON.stringify({ code: 40030001, message: 'bad param' }), { status: 400 });
+      }
       if (url.includes('/announces')) {
         return new Response(JSON.stringify({ announces: [{ type: 'instruction', content: '入群须知' }], next_cursor: '' }), { status: 200 });
       }
@@ -225,5 +312,9 @@ describe('GroupAdminClient panels / menu / announces 接口封装', () => {
     const rErr = await api.updatePanelTargets('p_global', { op: 'add', group_openids: ['G_1'] });
     expect(rErr.ok).toBe(false);
     if (!rErr.ok) expect(rErr.err.human).toContain('target_type=all');
+
+    const rErrParam = await api.updatePanelTargets('p_bad_param', { op: 'add', group_openids: ['G_1'] });
+    expect(rErrParam.ok).toBe(false);
+    if (!rErrParam.ok) expect(rErrParam.err.human).toContain('参数错误');
   });
 });

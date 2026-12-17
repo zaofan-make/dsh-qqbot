@@ -8,5 +8,5 @@
  */
 import type { SlashCommand } from '@tencent-connect/qqbot-nodejs';
 import type { CommandDeps } from './types.js';
-export declare function panelCommand({ manager, config }: CommandDeps): SlashCommand;
+export declare function panelCommand({ manager, config, logger }: CommandDeps): SlashCommand;
 //# sourceMappingURL=panel.d.ts.map

@@ -1326,7 +1326,7 @@ export async function bootstrapGateway(
   //    （签到、按人统计这类场景全部做不了）。交互事件里本来就有点击者 openid
   //    （`group_member_openid` / `user_openid`），这里补成可选第三参 `actorOpenid`。
   const runButtonCommand = async (cmdName: string, target: ReplyTarget, actorOpenid?: string): Promise<string> => {
-    const cmdList = buildCommandList({ manager, config });
+    const cmdList = buildCommandList({ manager, config, logger });
     const cmd = cmdList.find((c) => (Array.isArray(c.name) ? c.name : [c.name]).map(String).includes(cmdName));
     if (!cmd) return `未知指令「${cmdName}」(指令型按钮可用的: ${cmdList.filter((c) => !(c as { hidden?: boolean }).hidden).map((c) => (Array.isArray(c.name) ? c.name[0] : c.name)).join(', ')})`;
     const fakeCtx = {
@@ -1339,11 +1339,43 @@ export async function bootstrapGateway(
       // 部分命令(如 /bot-help)直接经 cmdCtx.bot.sendMarkdown 分段发消息 → 桥到真实 sender
       bot: { sendMarkdown: async (t: unknown, c: string) => sender.sendMarkdown((t as Parameters<typeof sender.sendMarkdown>[0]) || target, c) },
     } as never;
+    // 与文本斜杠命令（middleware-setup.ts:706）保持同一 authorized 主人白名单门控
+    const authFn = (cmd as { authorized?: (c: unknown) => boolean | string }).authorized;
+    if (typeof authFn === 'function') {
+      let auth: boolean | string = false;
+      try { auth = authFn(fakeCtx); } catch { auth = false; }
+      if (auth !== true) {
+        return typeof auth === 'string' ? auth : '⚠️ 无权限执行此命令';
+      }
+    }
     const result = await cmd.handler(fakeCtx as never);
     if (typeof result === 'string') return result;
     if (result && typeof result === 'object') {
-      const r = result as { kind?: string; content?: string };
+      const r = result as { kind?: string; content?: string; wake?: { content?: string; senderName?: string } };
       if (r.kind === 'text' && r.content) return r.content;
+      const wText = typeof r.wake?.content === 'string' ? r.wake.content.trim() : '';
+      if (wText) {
+        if ((config as { outboundMode?: string }).outboundMode === 'nothink') {
+          return '⚠️ 当前账号处于 nothink（不思考）模式，未唤醒 AI 处理该指令。';
+        }
+        const scope = target.scope === 'c2c' ? 'c2c' : 'group';
+        const peerId = String(target.targetId ?? '').trim();
+        if (!peerId) return '⚠️ 无法定位目标会话，未唤醒 AI。';
+        await handleInbound({
+          kind: scope,
+          senderId: String(actorOpenid ?? '') || (scope === 'c2c' ? peerId : ''),
+          senderName: String(r.wake?.senderName || '指令按钮'),
+          content: wText,
+          messageId: target.msgId || '',
+          timestamp: new Date().toISOString(),
+          groupOpenid: scope === 'group' ? peerId : undefined,
+          msgType: 0,
+        }, manager, config, logger, {
+          qqInboundForceWake: true,
+          qqInboundForceWakeReason: 'button-command',
+        });
+        return '✅ 已唤醒 AI 处理指令，请稍候…';
+      }
     }
     return '';
   };

@@ -41,21 +41,6 @@ function catalogMap(): Map<string, CommandCatalogEntry[]> {
   return g[CATALOG_KEY]!;
 }
 
-/** 仅主人使用的内置命令名集合（供自动推荐 only_admin 使用） */
-const OWNER_HINT_NAMES = new Set([
-  'preset',
-  'model',
-  'bot-model',
-  'bot-restart',
-  'bot-exit',
-  'tools-reload',
-  'perm',
-  'permission',
-  'outmode',
-  'panel',
-  '指令面板',
-]);
-
 function normalizeCommandEntry(
   raw: unknown,
   source: 'builtin' | 'extension',
@@ -74,11 +59,8 @@ function normalizeCommandEntry(
   if (names.length === 0) return null;
   const primary = names[0]!;
   const aliases = Array.from(new Set(names.slice(1)));
-  const ownerOnly = Boolean(
-    c.ownerOnly
-    || typeof c.authorized === 'function'
-    || names.some((n) => OWNER_HINT_NAMES.has(n.toLowerCase())),
-  );
+  // 严格按真实门控判定（authorized 回调或显式 ownerOnly），不再手写猜测名册
+  const ownerOnly = Boolean(c.ownerOnly || typeof c.authorized === 'function');
   return {
     name: primary,
     aliases,
@@ -125,14 +107,13 @@ export function publishCommandCatalog(
   return out;
 }
 
-/** 读取指定实例当前已探测到的命令目录（空时回退任意已发布实例） */
+/** 读取指定实例当前已探测到的命令目录（严格按 settingsNs 精确匹配，绝不跨实例回退） */
 export function getCommandCatalog(ns?: string): CommandCatalogEntry[] {
   const map = catalogMap();
-  const key = String(ns || '').trim() || 'im-qqbot';
+  const key = String(ns || '').trim();
+  if (!key) return [];
   const exact = map.get(key);
-  if (exact) return exact.slice();
-  const first = map.values().next().value;
-  return Array.isArray(first) ? first.slice() : [];
+  return Array.isArray(exact) ? exact.slice() : [];
 }
 
 /** 按官方口径计算字符宽（1 个非 ASCII 汉字算 2 字符，ASCII 算 1） */
@@ -180,8 +161,14 @@ export function validatePanelItems(rawItems: unknown): { ok: true; items: PanelI
 }
 
 export function validateMenuConfig(rawMenu: unknown): { ok: true; menu: MenuConfig } | { ok: false; error: string } {
-  const m = (rawMenu && typeof rawMenu === 'object' ? rawMenu : {}) as { items?: unknown };
-  const rawItems = Array.isArray(m.items) ? m.items : [];
+  if (!rawMenu || typeof rawMenu !== 'object' || Array.isArray(rawMenu)) {
+    return { ok: false, error: '缺少有效的 menu 对象（清空菜单请显式传 { items: [] }）' };
+  }
+  const m = rawMenu as { items?: unknown };
+  if (!Array.isArray(m.items)) {
+    return { ok: false, error: 'menu.items 必须是数组（清空菜单请显式传 items: []，禁止省略或传非数组）' };
+  }
+  const rawItems = m.items;
   if (rawItems.length > 10) return { ok: false, error: `自定义菜单最多 10 项（当前 ${rawItems.length} 项）` };
   const items: MenuItem[] = [];
   for (let i = 0; i < rawItems.length; i += 1) {
@@ -248,6 +235,7 @@ export function buildPanelGuidePrompt(opts: {
   peerId: string;
   commands: CommandCatalogEntry[];
   existingPanels?: PanelRecord[];
+  panelsFetchNote?: string;
   requirement?: string;
 }): string {
   const builtin = opts.commands.filter((c) => c.source === 'builtin');
@@ -276,21 +264,29 @@ export function buildPanelGuidePrompt(opts: {
   ];
   if (Array.isArray(opts.existingPanels)) {
     lines.push('', `【当前已存在的指令面板（共 ${opts.existingPanels.length} / 20 个）】`);
+    if (opts.panelsFetchNote) lines.push(`  ⚠️ ${opts.panelsFetchNote}`);
     if (opts.existingPanels.length === 0) {
-      lines.push('  （暂无，可以直接创建）');
+      lines.push(opts.panelsFetchNote ? '  （拉取不完整，请先用 qq_panel_manage 核实）' : '  （暂无，可以直接创建）');
     } else {
       for (const p of opts.existingPanels) {
         const title = p.panel?.remark || p.panel_id;
         const cnt = Array.isArray(p.panel?.items) ? p.panel.items.length : 0;
         const bound = p.target_type === 'specific'
           ? (p.scope === 'group'
-            ? (p.group_openids?.includes(opts.peerId) ? ' · ★已绑定本群' : ` · 已绑 ${p.group_openids?.length ?? 0} 群`)
-            : (p.user_openids?.includes(opts.peerId) ? ' · ★已绑定本私聊' : ` · 已绑 ${p.user_openids?.length ?? 0} 人`))
+            ? (Array.isArray(p.group_openids)
+              ? (p.group_openids.includes(opts.peerId) ? ' · ★已绑定本群' : ` · 已绑 ${p.group_openids.length} 群`)
+              : ' · 绑定名单待查')
+            : (Array.isArray(p.user_openids)
+              ? (p.user_openids.includes(opts.peerId) ? ' · ★已绑定本私聊' : ` · 已绑 ${p.user_openids.length} 人`)
+              : ' · 绑定名单待查'))
           : '';
         lines.push(`  · [${p.scope}/${p.target_type}] ${title}（id=${p.panel_id}，${cnt} 项${bound}）`);
       }
     }
+  } else if (opts.panelsFetchNote) {
+    lines.push('', '【当前已存在的指令面板】', `  ⚠️ ${opts.panelsFetchNote}`);
   }
+  lines.push('（说明：本工具仅注册在当前会话；任何读写远端面板/菜单的操作都会实时校验当前回合是否由主人或本机设置面板触发。）');
   lines.push('');
   if (opts.requirement && opts.requirement.trim()) {
     lines.push(`【主人具体需求】${opts.requirement.trim()}`);
@@ -306,6 +302,8 @@ export interface PanelToolContext {
   scope: 'group' | 'c2c';
   peerId: string;
   getApiClient: () => GroupAdminClient | undefined;
+  /** 实时校验当前回合是否有权读写本机器人的指令面板/私聊菜单（fail-closed） */
+  isAuthorized?: () => boolean;
 }
 
 /** 构造可按会话注册一次的 `qq_panel_manage` 工具 */
@@ -313,7 +311,7 @@ export function createPanelManageTool(env: PanelToolContext) {
   return defineTool({
     name: 'qq_panel_manage',
     description:
-      '管理 QQ 机器人的指令面板（/v2/panels，支持群聊/私聊、all/specific、最多 20 面板 × 20 项）和私聊底部自定义菜单（/v2/menu，仅 C2C 全局生效），以及探测当前机器人全部内置和扩展斜杠命令。',
+      '【仅主人明确要求时调用】管理 QQ 机器人的指令面板（/v2/panels，支持群聊/私聊、all/specific、最多 20 面板 × 20 项）和私聊底部自定义菜单（/v2/menu，仅 C2C 全局生效），以及探测当前机器人全部内置和扩展斜杠命令。普通群友请求一律拒绝。',
     parameters: {
       action: {
         type: 'string',
@@ -404,6 +402,14 @@ export function createPanelManageTool(env: PanelToolContext) {
         };
       }
 
+      // 除 list_commands 外，所有远端面板/菜单读写操作均实时校验当前回合是否由白名单主人（或本机设置面板）触发（fail-closed）
+      if (typeof env.isAuthorized === 'function' && !env.isAuthorized()) {
+        return {
+          ok: false,
+          msg: '⚠️ 权限拒绝：指令面板与私聊菜单操作仅允许白名单主人（或本机设置面板触发的回合）执行，普通群成员的请求已拦截。',
+        };
+      }
+
       const api = env.getApiClient();
       if (!api) return { ok: false, msg: '当前机器人 API 客户端未就绪（缺少 appId/appSecret）' };
 
@@ -471,9 +477,17 @@ export function createPanelManageTool(env: PanelToolContext) {
         const body: Parameters<GroupAdminClient['createPanel']>[0] = { scope: sc, target_type: tt, panel };
         if (tt === 'specific') {
           if (sc === 'group' && Array.isArray(a.group_openids) && a.group_openids.length > 0) {
-            body.group_openids = a.group_openids.map((x) => String(x).trim()).filter(Boolean).slice(0, 20);
+            const gids = Array.from(new Set(a.group_openids.map((x) => String(x).trim()).filter(Boolean)));
+            if (gids.length > 20) {
+              return { ok: false, msg: `单次最多绑定 20 个群（收到 ${gids.length} 个），请先创建或先绑前 20 个后再分批调用 bind_targets` };
+            }
+            if (gids.length > 0) body.group_openids = gids;
           } else if (sc === 'c2c' && Array.isArray(a.user_openids) && a.user_openids.length > 0) {
-            body.user_openids = a.user_openids.map((x) => String(x).trim()).filter(Boolean).slice(0, 20);
+            const uids = Array.from(new Set(a.user_openids.map((x) => String(x).trim()).filter(Boolean)));
+            if (uids.length > 20) {
+              return { ok: false, msg: `单次最多绑定 20 个私聊用户（收到 ${uids.length} 个），请先创建或先绑前 20 个后再分批调用 bind_targets` };
+            }
+            if (uids.length > 0) body.user_openids = uids;
           }
         }
         const r = await api.createPanel(body);

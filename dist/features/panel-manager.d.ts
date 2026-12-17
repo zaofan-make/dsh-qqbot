@@ -12,7 +12,7 @@ export interface CommandCatalogEntry {
 }
 /** 由 middleware-setup 在首次启动及热重载命令表时发布本实例命令目录 */
 export declare function publishCommandCatalog(ns: string, builtinCmds: unknown[], extCmds: unknown[]): CommandCatalogEntry[];
-/** 读取指定实例当前已探测到的命令目录（空时回退任意已发布实例） */
+/** 读取指定实例当前已探测到的命令目录（严格按 settingsNs 精确匹配，绝不跨实例回退） */
 export declare function getCommandCatalog(ns?: string): CommandCatalogEntry[];
 /** 按官方口径计算字符宽（1 个非 ASCII 汉字算 2 字符，ASCII 算 1） */
 export declare function weightedCharLen(s: string): number;
@@ -37,6 +37,7 @@ export declare function buildPanelGuidePrompt(opts: {
     peerId: string;
     commands: CommandCatalogEntry[];
     existingPanels?: PanelRecord[];
+    panelsFetchNote?: string;
     requirement?: string;
 }): string;
 export interface PanelToolContext {
@@ -44,6 +45,8 @@ export interface PanelToolContext {
     scope: 'group' | 'c2c';
     peerId: string;
     getApiClient: () => GroupAdminClient | undefined;
+    /** 实时校验当前回合是否有权读写本机器人的指令面板/私聊菜单（fail-closed） */
+    isAuthorized?: () => boolean;
 }
 /** 构造可按会话注册一次的 `qq_panel_manage` 工具 */
 export declare function createPanelManageTool(env: PanelToolContext): import("@deepseek-ai/dsh-tools").ToolDefinition;

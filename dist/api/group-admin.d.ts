@@ -226,7 +226,7 @@ export declare class GroupAdminClient {
      *   未开放的接口会走官方错误码（如 11253），调用方自己看 err.code 判定。
      *   path 也不做白名单（模块是主人自己写的代码，沙箱边界不在这一层）。
      */
-    apiCall(method: 'GET' | 'POST' | 'PATCH' | 'DELETE', path: string, body?: unknown): Promise<ApiResult<unknown>>;
+    apiCall(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string, body?: unknown): Promise<ApiResult<unknown>>;
     /**
      * 获取用户基本信息（2026-11-17 官方新增）
      *

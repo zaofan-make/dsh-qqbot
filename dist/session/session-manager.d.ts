@@ -32,8 +32,6 @@ export declare class SessionManager {
     private readonly modelResolver;
     /** QQ 通道发送能力(由 bootstrap 注入)；仅作为 qqChannel service 暴露给通道工具，不在此注册工具 */
     private channelSender;
-    /** 最近一次 setup 收到的 agent ctx(工具自愈用；getOrCreate 完成后读走并清空) */
-    private lastSetupCtx;
     /** 群守则热更新: 每次 system prompt 渲染现读 settings.yaml(SettingsReader fresh 模式) */
     private liveSettingsReader;
     /** 需求 A · POC：工具 Schema 精简包装的 disposer（按 agentCtx 存；WeakMap ⇒ 多实例隔离 + 不泄漏） */
@@ -301,6 +299,17 @@ export declare class SessionManager {
     }): Promise<SessionRecord>;
     /** 已按需开启指令面板配置工具 `qq_panel_manage` 的会话（`${scope}:${peerId}`，不污染其他会话） */
     private readonly panelToolPeers;
+    /** Dock 本机回环按钮显式发起的一次性受信任面板配置窗口（`${scope}:${peerId}` → 过期时间戳，供未填 owners 时放行本次 Dock 回合，且非主人 QQ 发言即失效） */
+    private readonly panelDockTrustUntil;
+    /** 标记本机 Dock 设置页刚为该会话发起了受信任的面板配置唤醒（有效期 5 分钟） */
+    markPanelDockTrusted(scope: 'group' | 'c2c', peerId: string, ttlMs?: number): void;
+    /**
+     * 实时校验当前回合是否有权执行 `qq_panel_manage` 的远端读写操作（fail-closed）：
+     *  1. 当前回合触发者 `record.turnSenderId` 属于实时 `config.groupAdmin.owners` 白名单 → 放行；
+     *  2. 若为本机 Dock 按钮刚刚唤醒的受信任回合（`turnSenderId` 未被普通群友占领且未过期）→ 放行；
+     *  3. 其余（普通群成员、白名单已移除、回合外/未知身份）→ 一律拒绝。
+     */
+    isPanelManageAuthorized(scope: 'group' | 'c2c', peerId: string): boolean;
     /** 按会话启用一次 `qq_panel_manage` 工具（由 Dock 按钮或 /panel 命令触发） */
     enablePanelToolForPeer(scope: 'group' | 'c2c', peerId: string): boolean;
     private attachPanelToolIfEnabled;

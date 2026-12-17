@@ -213,14 +213,16 @@ export declare function askAiToWriteBotplayEvent(ns: string, scope: 'group' | 'c
     msg: string;
 }>;
 /**
- * Dock 单会话设置「🤖 让 AI 帮配指令面板」桥接出口（与 askAiToWriteSamples 同一条唤醒链路）：
- *  1. 按需向当前会话注册 `qq_panel_manage` 工具（不污染其他会话）；
- *  2. 拼装一次性指令面板指南（官方规则 + 已探测到的全部命令 + 已有面板快照 + 主人需求）；
- *  3. 伪造一条用户消息直调 handleInbound 唤醒当前会话 AI。
+ * Dock 单会话设置「🤖 让 AI 帮配指令面板」桥接出口：
+ *  1. 严格精确匹配目标运行实例（绝不回退 managers[0] 串打其他账号）；
+ *  2. 前置检查 outboundMode === 'nothink'，避免未唤醒却误报成功；
+ *  3. 按需向当前会话注册 `qq_panel_manage` 工具并授予一次性 Dock 回合信任；
+ *  4. 拼装一次性指令面板指南（区分查询失败与真实空列表）并复用同一经过验证的 mgr 唤醒 AI。
  */
 export declare function askAiToConfigurePanels(ns: string, scope: 'group' | 'c2c', peerId: string, requirement?: string): Promise<{
     ok: boolean;
     msg: string;
+    toolEnabled?: boolean;
 }>;
 /**
  * 这个工具在**当前配置**下是否可见。

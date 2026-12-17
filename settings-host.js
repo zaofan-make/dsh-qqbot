@@ -3068,14 +3068,14 @@ export function apply(ctx) {
 
   // ── QQ 菜单/指令面板管理: 经 GroupAdminClient 转发官方接口(v2/menu、v2/panels CRUD+target)。
   //    面板=机器人在会话/群里的指令入口; 菜单=私聊底部快捷菜单。白名单 path, 仅本机 loopback 可调。
-  const QQ_API_PATH_RE = new RegExp('^/v2/(menu|panels)(/[A-Za-z0-9_-]+)?(/target)?$');
+  const QQ_API_PATH_RE = new RegExp('^/v2/(menu|panels(/[^/?#]+)?(/target)?)$');
   route(ctx, 'POST', '/api/qqbot-settings/qq/proxy', async (req, res) => {
     const body = await readJsonBody(req);
     const ns = String(body?.ns ?? '');
     const method = String(body?.method ?? 'GET').toUpperCase();
     const path = String(body?.path ?? '');
     if (!QQ_API_PATH_RE.test(path)) return writeJson(res, 400, { ok: false, error: '仅支持 /v2/menu 与 /v2/panels 相关接口' });
-    if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) return writeJson(res, 400, { ok: false, error: '不支持的方法' });
+    if (!['GET', 'POST', 'PUT', 'DELETE'].includes(method)) return writeJson(res, 400, { ok: false, error: '不支持的方法' });
     try {
       const gc = await groupClientOf(ns);
       if (!gc || !gc.client || typeof gc.client.apiCall !== 'function') {
@@ -3107,37 +3107,53 @@ export function apply(ctx) {
   });
 
   // ── 探测当前实例全部斜杠命令（内置 + 扩展），供设置页指令面板挑选器使用 ──
+  // 严格按归一化后的 settingsNs 精确查找，绝不回退到其他账号的命令目录
   route(ctx, 'GET', '/api/qqbot-settings/commands/list', async (req, res) => {
     try {
       const u = new URL(req.url ?? '/', 'http://x');
-      const ns = NSQ(u) || 'im-qqbot';
+      const rawNs = NSQ(u);
+      const bot = nsBot(rawNs);
+      const targetNs = String((bot && bot.cfg && bot.cfg.settingsNs) || (bot && bot.ns) || rawNs || 'im-qqbot').trim();
       const sym = Symbol.for('dsh-qqbot.commandCatalog');
       const map = globalThis[sym];
       let commands = [];
       let live = false;
       if (map && typeof map.get === 'function') {
-        const hit = map.get(ns) || (map.size > 0 ? map.values().next().value : null);
+        const hit = map.get(targetNs);
         if (Array.isArray(hit)) {
           commands = hit.slice();
           live = true;
         }
       }
-      // 若插件尚未连上网关发布目录，兜底扫描扩展命令目录文件名，避免页面全空
+      // 仅扫描本账号自己的扩展命令目录（含 extension-packs/*/commands），绝不借用其他账号目录
       if (commands.length === 0) {
-        const bot = nsBot(ns);
         const dr = (bot && bot.cfg && typeof bot.cfg.dataRoot === 'string' && bot.cfg.dataRoot) ? bot.cfg.dataRoot : ((bot && bot.cwd) || '');
-        const cmdDir = dr ? join(dr, '.qqbot-extensions', 'commands') : '';
-        if (cmdDir && existsSync(cmdDir)) {
+        const seen = new Set();
+        const scanDir = (dir) => {
+          if (!dir || !existsSync(dir)) return;
           try {
-            const files = readdirSync(cmdDir).filter((f) => /\.(mjs|js|cjs)$/i.test(f));
+            const files = readdirSync(dir).filter((f) => /\.(mjs|js|cjs)$/i.test(f));
             for (const f of files) {
               const name = f.replace(/\.(mjs|js|cjs)$/i, '');
-              commands.push({ name, aliases: [], description: '扩展命令（连接后自动补全描述）', usage: '/' + name, source: 'extension', ownerOnly: false });
+              if (seen.has(name.toLowerCase())) continue;
+              seen.add(name.toLowerCase());
+              commands.push({ name, aliases: [], description: '扩展命令（离线扫描，连接后补全描述）', usage: '/' + name, source: 'extension', ownerOnly: false });
             }
           } catch { /* ignore */ }
+        };
+        if (dr) {
+          scanDir(join(dr, '.qqbot-extensions', 'commands'));
+          const packsDir = join(dr, 'extension-packs');
+          if (existsSync(packsDir)) {
+            try {
+              for (const ent of readdirSync(packsDir)) {
+                scanDir(join(packsDir, ent, 'commands'));
+              }
+            } catch { /* ignore */ }
+          }
         }
       }
-      writeJson(res, 200, { ok: true, ns, live, commands });
+      writeJson(res, 200, { ok: true, ns: targetNs, live, commands });
     } catch (e) {
       writeJson(res, 500, { ok: false, error: String((e && e.message) || e) });
     }
@@ -3156,31 +3172,47 @@ export function apply(ctx) {
       const scopes = (scopeQ === 'group' || scopeQ === 'c2c') ? [scopeQ] : ['group', 'c2c'];
       const panels = [];
       const warnings = [];
+      let okScopes = 0;
       for (const sc of scopes) {
         let cursor = '';
+        let scOk = false;
         for (let page = 0; page < 5; page += 1) {
           const r = await gc.client.listPanels(sc, { cursor, limit: 50 });
           if (!r || !r.ok) {
             warnings.push(sc + ': ' + ((r && r.err && r.err.human) || '拉取失败'));
             break;
           }
+          scOk = true;
           const recs = Array.isArray(r.data && r.data.records) ? r.data.records : [];
           for (const rec of recs) panels.push(rec);
           if (!r.data || r.data.is_end || !r.data.next_cursor) break;
           cursor = String(r.data.next_cursor);
         }
+        if (scOk) okScopes += 1;
       }
       if (withTargets) {
         const specs = panels.filter((p) => p && p.target_type === 'specific' && p.panel_id);
-        await Promise.all(specs.map(async (p) => {
-          try {
-            const det = await gc.client.getPanel(p.panel_id);
-            if (det && det.ok && det.data) {
-              p.user_openids = Array.isArray(det.data.user_openids) ? det.data.user_openids : [];
-              p.group_openids = Array.isArray(det.data.group_openids) ? det.data.group_openids : [];
+        // 限并发 4 避免大量 specific 面板同时拉取撞 30 QPM 429，且显式标记每个面板详情是否成功读取
+        for (let i = 0; i < specs.length; i += 4) {
+          await Promise.all(specs.slice(i, i + 4).map(async (p) => {
+            try {
+              const det = await gc.client.getPanel(p.panel_id);
+              if (det && det.ok && det.data) {
+                p.user_openids = Array.isArray(det.data.user_openids) ? det.data.user_openids : [];
+                p.group_openids = Array.isArray(det.data.group_openids) ? det.data.group_openids : [];
+                p._targetsOk = true;
+              } else {
+                p._targetsOk = false;
+                p._targetsErr = (det && det.err && det.err.human) || '绑定详情拉取失败';
+                warnings.push('面板 ' + p.panel_id + ' 绑定详情拉取失败: ' + p._targetsErr);
+              }
+            } catch (e) {
+              p._targetsOk = false;
+              p._targetsErr = String((e && e.message) || e);
+              warnings.push('面板 ' + p.panel_id + ' 绑定详情异常: ' + p._targetsErr);
             }
-          } catch { /* 单面板详情拉取失败不影响列表 */ }
-        }));
+          }));
+        }
       }
       let menu = null;
       let menuErr = '';
@@ -3191,8 +3223,8 @@ export function apply(ctx) {
           else menuErr = (mr && mr.err && mr.err.human) || '拉取私聊菜单失败';
         } catch (e) { menuErr = String((e && e.message) || e); }
       }
-      if (panels.length === 0 && warnings.length > 0 && !withMenu) {
-        return writeJson(res, 200, { ok: false, error: warnings.join('；'), panels: [], maxPanels: 20 });
+      if (okScopes === 0 && warnings.length > 0) {
+        return writeJson(res, 200, { ok: false, error: warnings.join('；'), panels: [], total: 0, maxPanels: 20, warnings, menu, menuErr });
       }
       writeJson(res, 200, { ok: true, panels, total: panels.length, maxPanels: 20, warnings, menu, menuErr });
     } catch (e) {
@@ -3200,11 +3232,16 @@ export function apply(ctx) {
     }
   });
 
-  // ── Dock 单会话设置「🤖 让 AI 帮配指令面板」：注册按会话工具 + 注入指南 + 唤醒 AI ──
+  // ── Dock 单会话设置「🤖 让 AI 帮配指令面板」：先归一化 settingsNs 再精确匹配运行实例 ──
   route(ctx, 'POST', '/api/qqbot-settings/panels/let-ai-configure', async (req, res) => {
     try {
       const body = await readJsonBody(req);
-      const ns = String((body && body.ns) || '');
+      const rawNs = String((body && body.ns) || '').trim();
+      const bot = nsBot(rawNs);
+      if (rawNs && !bot) {
+        return writeJson(res, 200, { ok: false, error: '找不到指定的机器人账号配置「' + rawNs + '」' });
+      }
+      const targetNs = String((bot && bot.cfg && bot.cfg.settingsNs) || (bot && bot.ns) || rawNs || '').trim();
       const scope = String((body && body.scope) || 'group') === 'c2c' ? 'c2c' : 'group';
       const peerId = String((body && body.peerId) || '').trim();
       const requirement = String((body && body.requirement) || '').trim();
@@ -3212,7 +3249,7 @@ export function apply(ctx) {
       if (typeof mod.askAiToConfigurePanels !== 'function') {
         return writeJson(res, 500, { ok: false, error: '线上插件还是旧版本(需重启宿主加载新代码)' });
       }
-      const r = await mod.askAiToConfigurePanels(ns, scope, peerId, requirement);
+      const r = await mod.askAiToConfigurePanels(targetNs, scope, peerId, requirement);
       writeJson(res, 200, r);
     } catch (e) {
       writeJson(res, 500, { ok: false, error: String((e && e.message) || e) });
@@ -3472,11 +3509,23 @@ export function apply(ctx) {
     const cfgMerged = { ...m, dataRoot: m.dataRoot || cwd };
     return { id, appId, appSecret, cwd, ns: id, cfg: cfgMerged };
   }
+  /** 按 (id, appId, appSecret) 缓存 GroupAdminClient，复用 TokenCache 与 5 分钟 bot_state 缓存 */
+  const GROUP_CLIENT_CACHE = new Map();
   async function groupClientOf(ns) {
     const bot = nsBot(ns);
     if (!bot) return null;
-    const mod = await import('./dist/api/group-admin.js');
-    return { bot, client: mod.createGroupAdmin({ appId: bot.appId, appSecret: bot.appSecret }) };
+    const ck = `${bot.id}\u0000${bot.appId}\u0000${bot.appSecret}`;
+    let client = GROUP_CLIENT_CACHE.get(ck);
+    if (!client) {
+      const mod = await import('./dist/api/group-admin.js');
+      client = mod.createGroupAdmin({ appId: bot.appId, appSecret: bot.appSecret });
+      if (GROUP_CLIENT_CACHE.size >= 16) {
+        const first = GROUP_CLIENT_CACHE.keys().next().value;
+        if (first !== undefined) GROUP_CLIENT_CACHE.delete(first);
+      }
+      GROUP_CLIENT_CACHE.set(ck, client);
+    }
+    return { bot, client };
   }
   /** 已判定「群不存在」的 gid → 判定时刻（死群退避用，24h TTL；内存即可，重启重探一次） */
   const DEAD_GROUP_CACHE = new Map();

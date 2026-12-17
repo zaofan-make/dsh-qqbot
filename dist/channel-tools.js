@@ -4782,26 +4782,45 @@ export async function askAiToWriteBotplayEvent(ns, scope, peerId) {
     return askAiToWriteFakeMsg(ns, scope, peerId, 'botplay自定义事件', prompt);
 }
 /**
- * Dock 单会话设置「🤖 让 AI 帮配指令面板」桥接出口（与 askAiToWriteSamples 同一条唤醒链路）：
- *  1. 按需向当前会话注册 `qq_panel_manage` 工具（不污染其他会话）；
- *  2. 拼装一次性指令面板指南（官方规则 + 已探测到的全部命令 + 已有面板快照 + 主人需求）；
- *  3. 伪造一条用户消息直调 handleInbound 唤醒当前会话 AI。
+ * Dock 单会话设置「🤖 让 AI 帮配指令面板」桥接出口：
+ *  1. 严格精确匹配目标运行实例（绝不回退 managers[0] 串打其他账号）；
+ *  2. 前置检查 outboundMode === 'nothink'，避免未唤醒却误报成功；
+ *  3. 按需向当前会话注册 `qq_panel_manage` 工具并授予一次性 Dock 回合信任；
+ *  4. 拼装一次性指令面板指南（区分查询失败与真实空列表）并复用同一经过验证的 mgr 唤醒 AI。
  */
 export async function askAiToConfigurePanels(ns, scope, peerId, requirement) {
     try {
+        const reqNs = String(ns ?? '').trim();
+        const pid = String(peerId ?? '').trim();
+        if (!pid)
+            return { ok: false, msg: '请先在面板上方选一个群/私聊目标' };
         const managers = managersOf();
         if (managers.length === 0)
             return { ok: false, msg: '还没有活跃的机器人实例' };
-        const nsOf = (m) => String(m?.settingsNs ?? '');
-        const mgr = managers.find((m) => nsOf(m) === ns) ?? managers[0];
-        if (!mgr)
-            return { ok: false, msg: '找不到该机器人实例' };
-        if (!peerId)
-            return { ok: false, msg: '请先在面板上方选一个群/私聊目标' };
-        const realNs = nsOf(mgr) || ns || 'im-qqbot';
+        const nsOf = (m) => String(m?.settingsNs ?? '').trim();
+        const appIdOf = (m) => String(m?.config?.appId ?? '').trim();
+        const mgr = reqNs
+            ? managers.find((m) => nsOf(m) === reqNs || (appIdOf(m) && appIdOf(m) === reqNs))
+            : (managers.length === 1 ? managers[0] : undefined);
+        if (!mgr) {
+            return {
+                ok: false,
+                msg: `找不到运行中的机器人实例「${reqNs || '(未指定)'}」（可能已停用或未连接），已拒绝由其他账号代办`,
+            };
+        }
+        const cfg = mgr.config;
+        if (!cfg)
+            return { ok: false, msg: '该实例配置未就绪' };
+        if (cfg.outboundMode === 'nothink') {
+            return {
+                ok: false,
+                msg: '当前账号处于 nothink（不思考）模式，未启用工具也未唤醒 AI；请先切换出站模式后重试',
+            };
+        }
+        const realNs = nsOf(mgr) || reqNs || 'im-qqbot';
         const mgrAny = mgr;
-        mgrAny.enablePanelToolForPeer?.(scope, peerId);
         let existingPanels;
+        let panelsFetchNote;
         const api = mgrAny.mediaApi ?? mgrAny.groupAdmin;
         if (api) {
             try {
@@ -4810,36 +4829,97 @@ export async function askAiToConfigurePanels(ns, scope, peerId, requirement) {
                     api.listPanels('c2c', { limit: 50 }),
                 ]);
                 const list = [];
-                if (gRes.ok && Array.isArray(gRes.data?.records))
-                    list.push(...gRes.data.records);
-                if (cRes.ok && Array.isArray(cRes.data?.records))
-                    list.push(...cRes.data.records);
-                const toDetail = list.filter((p) => p.scope === scope && p.target_type === 'specific').slice(0, 10);
-                await Promise.all(toDetail.map(async (p) => {
-                    const det = await api.getPanel(p.panel_id);
-                    if (det.ok && det.data) {
-                        p.group_openids = det.data.group_openids;
-                        p.user_openids = det.data.user_openids;
-                    }
-                }));
-                existingPanels = list;
+                const fails = [];
+                if (gRes.ok) {
+                    if (Array.isArray(gRes.data?.records))
+                        list.push(...gRes.data.records);
+                }
+                else {
+                    fails.push(`群聊面板查询失败(${gRes.err?.human ?? '未知'})`);
+                }
+                if (cRes.ok) {
+                    if (Array.isArray(cRes.data?.records))
+                        list.push(...cRes.data.records);
+                }
+                else {
+                    fails.push(`私聊面板查询失败(${cRes.err?.human ?? '未知'})`);
+                }
+                if (!gRes.ok && !cRes.ok) {
+                    existingPanels = undefined;
+                    panelsFetchNote = `现有面板拉取失败（${fails.join('；')}），当前配置未知，请先调用 qq_panel_manage(action="list_panels") 核实，切勿假设当前无面板。`;
+                }
+                else {
+                    const toDetail = list.filter((p) => p.scope === scope && p.target_type === 'specific').slice(0, 10);
+                    let detailFails = 0;
+                    await Promise.all(toDetail.map(async (p) => {
+                        const det = await api.getPanel(p.panel_id);
+                        if (det.ok && det.data) {
+                            p.group_openids = det.data.group_openids;
+                            p.user_openids = det.data.user_openids;
+                        }
+                        else {
+                            detailFails += 1;
+                        }
+                    }));
+                    existingPanels = list;
+                    const notes = [...fails];
+                    if (detailFails > 0)
+                        notes.push(`${detailFails} 个 specific 面板的绑定详情未拉取到`);
+                    if (notes.length > 0)
+                        panelsFetchNote = `快照不完整（${notes.join('；')}），修改前请用 qq_panel_manage 核实。`;
+                }
             }
-            catch {
-                /* 拉取失败不影响唤醒 */
+            catch (err) {
+                existingPanels = undefined;
+                panelsFetchNote = `拉取现有面板异常（${err instanceof Error ? err.message : String(err)}），现有配置未知，请先调用 qq_panel_manage(action="list_panels") 核实。`;
             }
         }
+        // 确认运行实例仍在线后再登记按会话工具与一次性 Dock 信任窗口
+        if (!managersOf().includes(mgr)) {
+            return { ok: false, msg: `实例「${realNs}」在准备期间已下线，已中止唤醒` };
+        }
+        const toolEnabled = mgrAny.enablePanelToolForPeer?.(scope, pid) === true;
+        mgrAny.markPanelDockTrusted?.(scope, pid);
         const guide = buildPanelGuidePrompt({
             ns: realNs,
             scope,
-            peerId,
+            peerId: pid,
             commands: getCommandCatalog(realNs),
             existingPanels,
+            panelsFetchNote,
             requirement: String(requirement ?? '').trim(),
         });
-        return askAiToWriteFakeMsg(realNs, scope, peerId, '指令面板配置', guide);
+        const owners = Array.isArray(cfg.groupAdmin?.owners)
+            ? cfg.groupAdmin.owners.map((x) => String(x ?? '').trim()).filter(Boolean)
+            : [];
+        const now = new Date();
+        const pad = (n) => String(n).padStart(2, '0');
+        const ts = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
+        const fakeMsg = {
+            kind: scope,
+            senderId: owners[0] || (scope === 'c2c' ? pid : 'master'),
+            senderName: '指令面板配置',
+            content: `[面板任务 ${ts}] ${guide}`,
+            messageId: '',
+            timestamp: now.toISOString(),
+            groupOpenid: scope === 'group' ? pid : undefined,
+            msgType: 0,
+            attachments: undefined,
+        };
+        const noop = () => { };
+        const logger = { info: noop, warn: noop, debug: noop, error: noop };
+        await handleInbound(fakeMsg, mgr, cfg, logger, {
+            qqInboundForceWake: true,
+            qqInboundForceWakeReason: 'panel-task',
+        });
+        return {
+            ok: true,
+            toolEnabled,
+            msg: `已为实例「${realNs}」的${scope === 'group' ? '群' : '私聊'} …${pid.slice(-6)} ${toolEnabled ? '启用 qq_panel_manage 工具' : '登记工具（将在建会话时挂载）'}并唤醒 AI 回合 ✧`,
+        };
     }
     catch (e) {
-        return { ok: false, msg: `异常: ${e instanceof Error ? e.message : String(e)}` };
+        return { ok: false, msg: `唤醒异常（若此前已登记工具，下次该会话由主人触发仍可用）: ${e instanceof Error ? e.message : String(e)}` };
     }
 }
 /** 每个 agentCtx 已注册的上下文工具 disposer（WeakMap：多会话互不影响） */

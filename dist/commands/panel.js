@@ -1,11 +1,18 @@
+import { ownerOnlyAuth } from './auth.js';
 import { resolveCommandTarget } from '../features/botplay.js';
 import { buildPanelGuidePrompt, getCommandCatalog } from '../features/panel-manager.js';
-export function panelCommand({ manager, config }) {
+export function panelCommand({ manager, config, logger }) {
+    const checkOwner = ownerOnlyAuth(config, logger);
     return {
         name: ['panel', '指令面板'],
         description: '开启本会话的 AI 指令面板配置助手（按需注册面板工具并注入规则与命令清单，仅主人）',
         usage: '/panel [具体配置需求]',
         handler: async (cmdCtx) => {
+            // 防御性纵深校验：即使命令经自定义按钮或其它路径直调 handler，也必须在任何副作用之前完成主人白名单核验
+            const auth = checkOwner(cmdCtx);
+            if (auth !== true) {
+                return typeof auth === 'string' ? auth : '⚠️ 这个命令只有主人能用。';
+            }
             const requirement = String(cmdCtx.command?.raw ?? '').trim();
             const ns = String(config.settingsNs ?? '').trim() || 'im-qqbot';
             const { target } = resolveCommandTarget(cmdCtx);
@@ -15,8 +22,9 @@ export function panelCommand({ manager, config }) {
                 return '⚠️ 无法识别当前会话，请在群聊或私聊中使用 `/panel`。';
             // 为本会话开启按需面板配置工具（若会话已在内存会立即挂上，否则在本次唤醒建会话时自动挂上）
             manager.enablePanelToolForPeer(scope, peerId);
-            // 尽量拉取现有面板快照放进一次性引导，失败不阻塞
+            // 拉取现有面板快照放进一次性引导；严格区分「查询失败」与「成功返回空列表」
             let existingPanels;
+            let panelsFetchNote;
             const api = manager.mediaApi ?? manager.groupAdmin;
             if (api) {
                 try {
@@ -25,23 +33,49 @@ export function panelCommand({ manager, config }) {
                         api.listPanels('c2c', { limit: 50 }),
                     ]);
                     const list = [];
-                    if (gRes.ok && Array.isArray(gRes.data?.records))
-                        list.push(...gRes.data.records);
-                    if (cRes.ok && Array.isArray(cRes.data?.records))
-                        list.push(...cRes.data.records);
-                    // 仅对与本会话同场景的 specific 面板补查绑定状态（最多 10 个，防拖慢命令响应）
-                    const toDetail = list.filter((p) => p.scope === scope && p.target_type === 'specific').slice(0, 10);
-                    await Promise.all(toDetail.map(async (p) => {
-                        const det = await api.getPanel(p.panel_id);
-                        if (det.ok && det.data) {
-                            p.group_openids = det.data.group_openids;
-                            p.user_openids = det.data.user_openids;
-                        }
-                    }));
-                    existingPanels = list;
+                    const fails = [];
+                    if (gRes.ok) {
+                        if (Array.isArray(gRes.data?.records))
+                            list.push(...gRes.data.records);
+                    }
+                    else {
+                        fails.push(`群聊面板查询失败(${gRes.err.human})`);
+                    }
+                    if (cRes.ok) {
+                        if (Array.isArray(cRes.data?.records))
+                            list.push(...cRes.data.records);
+                    }
+                    else {
+                        fails.push(`私聊面板查询失败(${cRes.err.human})`);
+                    }
+                    if (!gRes.ok && !cRes.ok) {
+                        existingPanels = undefined;
+                        panelsFetchNote = `现有面板拉取失败（${fails.join('；')}），当前配置未知，请先调用 qq_panel_manage(action="list_panels") 核实，切勿假设当前无面板。`;
+                    }
+                    else {
+                        const toDetail = list.filter((p) => p.scope === scope && p.target_type === 'specific').slice(0, 10);
+                        let detailFails = 0;
+                        await Promise.all(toDetail.map(async (p) => {
+                            const det = await api.getPanel(p.panel_id);
+                            if (det.ok && det.data) {
+                                p.group_openids = det.data.group_openids;
+                                p.user_openids = det.data.user_openids;
+                            }
+                            else {
+                                detailFails += 1;
+                            }
+                        }));
+                        existingPanels = list;
+                        const notes = [...fails];
+                        if (detailFails > 0)
+                            notes.push(`${detailFails} 个 specific 面板的绑定详情未拉取到`);
+                        if (notes.length > 0)
+                            panelsFetchNote = `快照不完整（${notes.join('；')}），修改前请用 qq_panel_manage 核实。`;
+                    }
                 }
-                catch {
-                    /* 拉取失败不影响引导，AI 仍可用 qq_panel_manage 现场查 */
+                catch (err) {
+                    existingPanels = undefined;
+                    panelsFetchNote = `拉取现有面板异常（${err instanceof Error ? err.message : String(err)}），现有配置未知，请先调用 qq_panel_manage(action="list_panels") 核实。`;
                 }
             }
             const guide = buildPanelGuidePrompt({
@@ -50,8 +84,10 @@ export function panelCommand({ manager, config }) {
                 peerId,
                 commands: getCommandCatalog(ns),
                 existingPanels,
+                panelsFetchNote,
                 requirement,
             });
+            // 由 middleware-setup.ts:874-888 与 bootstrap.ts runButtonCommand 统一消费 { wake } 唤醒本会话 AI
             return {
                 wake: {
                     content: guide,

@@ -131,6 +131,7 @@ export function mapErrHuman(code: string | number, gateHuman?: string): string {
     '40034004': '富媒体转存失败(平台没能下载你的 URL): 换可直连的直链, 或改用本地文件上传后重试',
     '304080': 'file_info 无效/已过期: 重新上传文件再发(带 ttl)',
     '304064': '订阅消息未授权: 需用户先授权订阅',
+    '40030001': '指令面板/菜单参数错误: 检查字段格式、类型和长度限制',
     '40030006': '指令面板不存在: 检查 panel_id 是否已被删除',
     '40030008': 'URL 格式错误: 链接必须以 https:// 开头',
     '40030009': '指令面板操作进行中(并发冲突): 稍等 1~2 秒重试',
@@ -572,7 +573,7 @@ export class GroupAdminClient {
    *   未开放的接口会走官方错误码（如 11253），调用方自己看 err.code 判定。
    *   path 也不做白名单（模块是主人自己写的代码，沙箱边界不在这一层）。
    */
-  async apiCall(method: 'GET' | 'POST' | 'PATCH' | 'DELETE', path: string, body?: unknown): Promise<ApiResult<unknown>> {
+  async apiCall(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string, body?: unknown): Promise<ApiResult<unknown>> {
     const p = String(path || '').trim();
     if (!p.startsWith('/')) {
       return { ok: false, err: { code: 'BAD_PATH', human: 'path 必须以 / 开头（不含 host），例如 /v2/groups/{gid}/members/{mid}' } };

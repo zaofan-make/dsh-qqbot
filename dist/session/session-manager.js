@@ -229,8 +229,6 @@ export class SessionManager {
     modelResolver;
     /** QQ 通道发送能力(由 bootstrap 注入)；仅作为 qqChannel service 暴露给通道工具，不在此注册工具 */
     channelSender;
-    /** 最近一次 setup 收到的 agent ctx(工具自愈用；getOrCreate 完成后读走并清空) */
-    lastSetupCtx;
     /** 群守则热更新: 每次 system prompt 渲染现读 settings.yaml(SettingsReader fresh 模式) */
     liveSettingsReader;
     /** 需求 A · POC：工具 Schema 精简包装的 disposer（按 agentCtx 存；WeakMap ⇒ 多实例隔离 + 不泄漏） */
@@ -1435,7 +1433,6 @@ export class SessionManager {
         const provideChannel = this.channelSender === undefined
             ? undefined
             : (agentCtx) => {
-                this.lastSetupCtx = agentCtx;
                 try {
                     agentCtx.provide?.('qqChannel', {
                         manager: this,
@@ -1629,6 +1626,18 @@ export class SessionManager {
         let handle;
         let agentPreset;
         let createdInWantCwd = false;
+        // 每次 getOrCreate 调用私有的 setup ctx 捕获，避免并发建会话交错写坏实例级共享字段（CWE-362）
+        let localSetupCtx;
+        const captureSetup = (baseSetup, slim) => {
+            if (!baseSetup)
+                return undefined;
+            const gated = this.gateSetup(baseSetup, slim);
+            return async (agentCtx) => {
+                localSetupCtx = agentCtx;
+                if (gated)
+                    await gated(agentCtx);
+            };
+        };
         const live = this.agents.get(sessionId);
         if (live) {
             agent = live;
@@ -1651,7 +1660,7 @@ export class SessionManager {
                 const resumed = await this.agents.resume({
                     resumeSessionId: sessionId,
                     ...(resumeRoute ? { agentOptions: this.toAgentOptions(resumeRoute) } : {}),
-                    ...(composed.setup ? { setup: this.gateSetup(composed.setup, this.slimBindingOf(sessionId)) } : {}),
+                    ...(composed.setup ? { setup: captureSetup(composed.setup, this.slimBindingOf(sessionId)) } : {}),
                 });
                 agent = resumed.agent;
                 handle = resumed;
@@ -1676,6 +1685,7 @@ export class SessionManager {
                 const resumeMsg = resumeErr instanceof Error ? resumeErr.message : String(resumeErr);
                 this.logger.warn(`resume 失败(改走 create): key=${key} sessionId=${sessionId} err=${resumeMsg}`);
                 try {
+                    localSetupCtx = undefined;
                     const created = await this.agents.create({
                         sessionId,
                         meta: {
@@ -1683,7 +1693,7 @@ export class SessionManager {
                             ...(agentPreset ? { agentPreset } : {}),
                         },
                         ...(route ? { agentOptions: this.toAgentOptions(route) } : {}),
-                        ...(composed.setup ? { setup: this.gateSetup(composed.setup, slimPlan) } : {}),
+                        ...(composed.setup ? { setup: captureSetup(composed.setup, slimPlan) } : {}),
                     });
                     agent = created.agent;
                     // ★ 2026-11-27：agentOptions 之外再显式写一次强度（新宿主按 agent.model.select 走每轮下发）
@@ -1711,6 +1721,7 @@ export class SessionManager {
                     //   **禁止**在代次检查前写入 modelResolver.setSessionId —— 否则并发的延迟 fresh 切模型
                     //   已确认的新会话 ID F 会被过期恢复覆写丢失！代次检查通过后会在提交处统一发布。
                     sessionId = rotated;
+                    localSetupCtx = undefined;
                     const created2 = await this.agents.create({
                         sessionId: rotated,
                         meta: {
@@ -1718,7 +1729,7 @@ export class SessionManager {
                             ...(agentPreset ? { agentPreset } : {}),
                         },
                         ...(route ? { agentOptions: this.toAgentOptions(route) } : {}),
-                        ...(composed.setup ? { setup: this.gateSetup(composed.setup, slimPlan) } : {}),
+                        ...(composed.setup ? { setup: captureSetup(composed.setup, slimPlan) } : {}),
                     });
                     agent = created2.agent;
                     this.applyModelRoute(agent, route, 'create-effort');
@@ -1734,6 +1745,7 @@ export class SessionManager {
         // ★ 2026-11-15（CodeRabbit）：**新档确实建成功了，这时才归档旧档**。
         // ★★ 4.2（第二版修正）：归档挪到**代次校验通过之后**（见下）——
         //   否则一个被判过期的 forceNew 仍会把正在用的旧档归档。
+        const ownAgentCtx = localSetupCtx ?? (agent?.ctx);
         const record = {
             sessionKey: key,
             sessionId,
@@ -1745,11 +1757,10 @@ export class SessionManager {
             senderId,
             lastActivity: Date.now(),
             agentPreset,
-            // 自愈用：setup 若正常跑到 channelSetup，此处拿到 agent ctx 且标记已装载
-            agentCtx: this.lastSetupCtx,
-            channelToolsReady: this.lastSetupCtx?.[CTX_TOOLS_READY] === true,
+            // 自愈用：使用本次创建私有的 localSetupCtx（不再读跨 await 共享的 lastSetupCtx）
+            agentCtx: ownAgentCtx,
+            channelToolsReady: ownAgentCtx?.[CTX_TOOLS_READY] === true,
         };
-        this.lastSetupCtx = undefined;
         // ★★ 4.2：**写回前先核对代次**（详见 entryEpoch 注释）。
         //   不一致 ⇒ 本次创建已过期：拆掉自己建的句柄，返回当前在册的那份（绝不覆盖）。
         const curEpoch = this.sessionEpoch.get(key) ?? 0;
@@ -1892,6 +1903,48 @@ export class SessionManager {
     }
     /** 已按需开启指令面板配置工具 `qq_panel_manage` 的会话（`${scope}:${peerId}`，不污染其他会话） */
     panelToolPeers = new Set();
+    /** Dock 本机回环按钮显式发起的一次性受信任面板配置窗口（`${scope}:${peerId}` → 过期时间戳，供未填 owners 时放行本次 Dock 回合，且非主人 QQ 发言即失效） */
+    panelDockTrustUntil = new Map();
+    /** 标记本机 Dock 设置页刚为该会话发起了受信任的面板配置唤醒（有效期 5 分钟） */
+    markPanelDockTrusted(scope, peerId, ttlMs = 5 * 60_000) {
+        const sc = scope === 'c2c' ? 'c2c' : 'group';
+        const pid = String(peerId ?? '').trim();
+        if (!pid)
+            return;
+        this.panelDockTrustUntil.set(`${sc}:${pid}`, Date.now() + Math.max(10_000, ttlMs));
+    }
+    /**
+     * 实时校验当前回合是否有权执行 `qq_panel_manage` 的远端读写操作（fail-closed）：
+     *  1. 当前回合触发者 `record.turnSenderId` 属于实时 `config.groupAdmin.owners` 白名单 → 放行；
+     *  2. 若为本机 Dock 按钮刚刚唤醒的受信任回合（`turnSenderId` 未被普通群友占领且未过期）→ 放行；
+     *  3. 其余（普通群成员、白名单已移除、回合外/未知身份）→ 一律拒绝。
+     */
+    isPanelManageAuthorized(scope, peerId) {
+        const sc = scope === 'c2c' ? 'c2c' : 'group';
+        const pid = String(peerId ?? '').trim();
+        if (!pid)
+            return false;
+        const owners = Array.isArray(this.config.groupAdmin?.owners)
+            ? this.config.groupAdmin.owners.map((x) => String(x ?? '').trim()).filter(Boolean)
+            : [];
+        const rec = this.findByPeer(sc, pid);
+        const actor = String(rec?.turnSenderId ?? '').trim();
+        if (actor && owners.includes(actor))
+            return true;
+        const pk = `${sc}:${pid}`;
+        const trustUntil = this.panelDockTrustUntil.get(pk) ?? 0;
+        if (trustUntil > Date.now()) {
+            // 若已有非白名单真人占领本回合（actor 存在且非 'master' 且不在 owners），立即撤销 Dock 信任并拒绝
+            if (actor && actor !== 'master' && !owners.includes(actor)) {
+                this.panelDockTrustUntil.delete(pk);
+                return false;
+            }
+            return true;
+        }
+        if (trustUntil > 0)
+            this.panelDockTrustUntil.delete(pk);
+        return false;
+    }
     /** 按会话启用一次 `qq_panel_manage` 工具（由 Dock 按钮或 /panel 命令触发） */
     enablePanelToolForPeer(scope, peerId) {
         const sc = scope === 'c2c' ? 'c2c' : 'group';
@@ -1913,11 +1966,14 @@ export class SessionManager {
             return false;
         const ns = String(this.config.settingsNs ?? '').trim() || 'im-qqbot';
         const agCtx = rec.agent?.ctx;
-        return ensurePanelToolOnAgent([extraCtx, agCtx, rec.agentCtx], {
+        // 严格确保只向属于本 agent 的 ctx 注册（若 agCtx 已知且与 rec.agentCtx 不同，不往可疑旧 ctx 写）
+        const safeRecCtx = (!agCtx || rec.agentCtx === agCtx) ? rec.agentCtx : undefined;
+        return ensurePanelToolOnAgent([extraCtx, agCtx, safeRecCtx], {
             ns,
             scope: sc,
             peerId: pid,
             getApiClient: () => this.mediaApi ?? this.groupAdmin,
+            isAuthorized: () => this.isPanelManageAuthorized(sc, pid),
         });
     }
     /**
@@ -2501,7 +2557,20 @@ export class SessionManager {
                         void mountChannelTools(recC.agentCtx, { dataRoot: this.resolveDataRootSmart(), cwd: String(this.config.cwd ?? ''), config: this.config });
                     }
                     try {
-                        this.attachPanelToolIfEnabled(recC, ctxC);
+                        if (recC) {
+                            this.attachPanelToolIfEnabled(recC, ctxC);
+                        }
+                        else if (sidC) {
+                            // 空闲回收后经宿主 WebUI 恢复的会话不在 this.sessions 中：按 sessionId 反查本实例 sessionKey 恢复面板工具
+                            const skC = this.sessionKeyOfSession(sidC);
+                            const km = /^qqbot:[^:]+:(group|c2c):(.+)$/.exec(skC);
+                            if (km) {
+                                const peerC = String(km[2] ?? '').replace(/@[0-9a-f-]{8,}$/i, '');
+                                if (peerC) {
+                                    this.attachPanelToolIfEnabled({ scope: km[1], peerId: peerC, agent: agent0 }, ctxC);
+                                }
+                            }
+                        }
                     }
                     catch { /* ignore */ }
                 }
@@ -3916,13 +3985,21 @@ export class SessionManager {
                         }
                     }
                     const desiredHint = buildSessionKindHint(info);
-                    // 防缓存过期回退抖动：若上一条已包含群内状态且名字未变，仅因 5 分钟 TTL 过期暂时没拿到 botState 时不降级重注
+                    // 防缓存过期回退抖动：
+                    //  ① 若上一条已包含群内状态且名字未变，仅因 5 分钟 TTL 过期暂时没拿到 botState 时不降级重注；
+                    //  ② 若上一条已包含真实群名（群名「…），仅因 30 分钟群名缓存过期暂时 info.name='' 时不降级重注「群名未取到」。
+                    const stateLineNow = info.botState ? desiredHint.split('\n').find((l) => l.startsWith('[群内状态]')) ?? '' : '';
                     const onlyStateCacheExpired = _lastHintText !== ''
                         && info.kind === 'group'
                         && !info.botState
                         && _lastHintText.includes('[群内状态]')
                         && (!info.name || _lastHintText.includes(info.name));
-                    const need = !onlyStateCacheExpired && (_lastHintText === '' || !_lastHintText.includes(desiredHint));
+                    const onlyNameCacheExpired = _lastHintText !== ''
+                        && info.kind === 'group'
+                        && !info.name
+                        && _lastHintText.includes('群名「')
+                        && (!stateLineNow || _lastHintText.includes(stateLineNow));
+                    const need = !onlyStateCacheExpired && !onlyNameCacheExpired && (_lastHintText === '' || !_lastHintText.includes(desiredHint));
                     if (!_kindInBatch && need) {
                         extraAll.push({
                             role: 'user',
@@ -4040,18 +4117,10 @@ export class SessionManager {
                 }
             }
             catch { /* slim 绑定失败不连累恢复 */ }
-            let handle;
-            try {
-                handle = await this.agents.resume({
-                    resumeSessionId: sessionId,
-                    ...(setup ? { setup } : {}),
-                }).catch(() => undefined);
-            }
-            finally {
-                // ★ 复审修：setup 写的是实例级 this.lastSetupCtx，恢复完必须清 ——
-                //   否则紧接着 getOrCreate 命中 live 分支时，会把上一个会话的 ctx 记进当前 record。
-                this.lastSetupCtx = undefined;
-            }
+            const handle = await this.agents.resume({
+                resumeSessionId: sessionId,
+                ...(setup ? { setup } : {}),
+            }).catch(() => undefined);
             if (!handle)
                 return undefined;
             this.logger.info(`resumeHostAgent: session=${sessionId.slice(0, 8)}… ok`);
