@@ -2911,7 +2911,8 @@ window.__ModuleLoader__.load({
       var _t = useState(false), menuSaving = _t[0], setMenuSaving = _t[1]
       var loadSeqRef = React.useRef(0)
       var draftUidRef = React.useRef(0)
-      var menuLoadedRef = React.useRef(false)
+      // 独立记录「当前账号的菜单草稿是否已建立过有效基线」：后续某次刷新读取失败只锁保存（menuLoaded=false），不清除基线标记，防下次刷新误覆盖用户草稿
+      var menuHasBaselineRef = React.useRef(false)
       var aliveRef = React.useRef(true)
       useEffect(function () {
         aliveRef.current = true
@@ -3038,13 +3039,12 @@ window.__ModuleLoader__.load({
             setErr((ov && (ov.error || (ov.err && ov.err.human))) || '拉取指令面板失败（请确认机器人已配置 appId / appSecret）')
             setPanels([])
             if (!menuDec.ok) {
-              menuLoadedRef.current = false
               setMenuLoaded(false)
               setMenuLoadErr(menuDec.err)
             } else {
-              // 若此前菜单从未拿到有效基线，即使 preserveDraft=true 也必须先初始化菜单草稿再解锁保存，防空草稿误覆写线上菜单
-              var needInitMenuErr = !preserveDraft || !menuLoadedRef.current
-              menuLoadedRef.current = true
+              // 仅在草稿从未取得基线（或非 preserveDraft）时才初始化菜单草稿，避免一次网络抖动后下次刷新冲掉用户编辑
+              var needInitMenuErr = !preserveDraft || !menuHasBaselineRef.current
+              menuHasBaselineRef.current = true
               setMenuLoaded(true); setMenuLoadErr('')
               if (needInitMenuErr) setMenuDraft({ version: menuDec.version, items: menuDec.items })
             }
@@ -3062,14 +3062,13 @@ window.__ModuleLoader__.load({
                 setDraft(function (cur) { return cur ? cur : buildDraftFromRec(list[0]) })
               }
             }
-            // 与失败分支共用同一解码校验与基线初始化守卫：只有拿到有效基线后才解锁保存
+            // 与失败分支共用同一解码校验与基线守卫：读取失败只禁用保存，不抹掉已有基线标记
             if (!menuDec.ok) {
-              menuLoadedRef.current = false
               setMenuLoaded(false)
               setMenuLoadErr(menuDec.err)
             } else {
-              var needInitMenuOk = !preserveDraft || !menuLoadedRef.current
-              menuLoadedRef.current = true
+              var needInitMenuOk = !preserveDraft || !menuHasBaselineRef.current
+              menuHasBaselineRef.current = true
               setMenuLoaded(true); setMenuLoadErr('')
               if (needInitMenuOk) setMenuDraft({ version: menuDec.version, items: menuDec.items })
             }
@@ -3077,7 +3076,7 @@ window.__ModuleLoader__.load({
           setLoading(false)
         })
       }
-      useEffect(function () { loadAll() }, [ns])
+      useEffect(function () { menuHasBaselineRef.current = false; loadAll() }, [ns])
 
       function updDraft(patch) { setDraft(function (cur) { return cur ? Object.assign({}, cur, patch) : cur }) }
       function updItem(idx, patch) {
@@ -5320,7 +5319,14 @@ function ensureV2Css() {
       function lookupCurrentSession(cb) {
         var sid = readCurrentSessionId()
         var reqNs = state.ns || ''
-        if (!sid) { cb(null, { ok: true, stale: false }); return }
+        if (!sid) {
+          // 当前 Web 无活跃会话时清掉旧命中，防止 saveCtxless / pm 沿用上一个会话的 detectedHit
+          state.detectedHit = null
+          state.detectedHitSid = ''
+          state.detectedHitNs = ''
+          cb(null, { ok: true, stale: false })
+          return
+        }
         var seq = ++_lookupSessionSeq
         api('session-lookup', 'sessionId=' + encodeURIComponent(sid)).then(function (d) {
           var curSidNow = ''
@@ -5787,7 +5793,11 @@ function ensureV2Css() {
       // ⚠️ 保存前先刷新"当前会话命中"（2026-09-27）：detectedHit 只在面板打开时刷过一次，
       //    切 web 会话后不更新 → 会把状态存到"上一个会话所在的群"上（表现为"换会话也显示勾选"）。
       if (hint) hint.textContent = '读取当前会话…'
-      lookupCurrentSession(function () {
+      lookupCurrentSession(function (_hit, meta) {
+        if (meta && !meta.ok) {
+          if (hint) hint.textContent = meta.stale ? '当前会话已切换，已取消本次保存，请重试' : '识别当前会话失败，未写入设置，请重试'
+          return
+        }
         var key = ctxlessKey()
         if (!key) { if (hint) hint.textContent = '未命中 QQ 会话 —— 先和 bot 在群里或私聊里聊一句（让它成为活跃会话），再回来保存'; return }
         // 2026-10-01: 模式单选 → smart；smart=true 时 window 不生效（互斥）

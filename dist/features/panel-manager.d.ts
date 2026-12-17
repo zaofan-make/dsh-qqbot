@@ -40,7 +40,7 @@ export declare function buildPanelGuidePrompt(opts: {
     panelsFetchNote?: string;
     requirement?: string;
 }): string;
-/** 校验 listPanels 返回体是否为有效列表（显式 records 数组或 is_end: true；拦截空白/非 JSON 200 转成的 {}） */
+/** 校验 listPanels 返回体是否为有效列表（显式 records 数组，或 records 缺失且 is_end: true；拦截损坏的非数组 records 或空白 HTTP 200 {}） */
 export declare function isValidPanelListResult(r: {
     ok?: boolean;
     data?: {
@@ -63,10 +63,14 @@ export interface PanelToolContext {
     getApiClient: () => GroupAdminClient | undefined;
     /** 实时校验当前回合是否有权读写本机器人的指令面板/私聊菜单（fail-closed） */
     isAuthorized?: () => boolean;
-    /** 校验 5 分钟滑动租约是否仍有效；过期后本工具全部动作（含 list_commands）永久禁用直至重新触发 */
+    /** 兼容旧调用方：校验 5 分钟滑动租约是否仍有效 */
     isLeaseActive?: () => boolean;
-    /** 每次工具调用结束后重置 5 分钟空闲计时器 */
+    /** 兼容旧调用方：每次有效调用完成后重置 5 分钟空闲计时器 */
     touchLease?: () => void;
+    /** 进入工具调用时获取并锁定当前租约代次（>0 表示有效并记入在途计数；0 表示已过期拒绝） */
+    enterLeaseCall?: () => number;
+    /** 离开工具调用时释放指定代次的在途计数，并在 shouldExtend=true 时仅续期同一代次租约 */
+    leaveLeaseCall?: (gen: number, shouldExtend: boolean) => void;
 }
 /** 构造可按会话注册一次的 `qq_panel_manage` 工具 */
 export declare function createPanelManageTool(env: PanelToolContext): import("@deepseek-ai/dsh-tools").ToolDefinition;

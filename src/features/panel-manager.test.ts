@@ -9,6 +9,7 @@ import {
   buildPanelGuidePrompt,
   ensurePanelToolOnAgent,
   weightedCharLen,
+  isValidPanelListResult,
 } from './panel-manager.js';
 import { buildSessionKindHint, formatBotGroupStateLine } from './session-kind.js';
 import { panelCommand } from '../commands/panel.js';
@@ -456,20 +457,23 @@ describe('v3 回归：按回合面板授权、Dock C2C 路由、botplay 点击�
     expect((rec.agent as { inject: ReturnType<typeof vi.fn> }).inject).not.toHaveBeenCalled();
     expect((rec.agent as { followup: ReturnType<typeof vi.fn> }).followup).toHaveBeenCalledTimes(1);
 
-    // hostBusy 时面板唤醒若未走 inject（如无 inject 能力）必须拒绝排入下一回合队列，避免消息与授权错回合
-    const noInjectRec: Record<string, unknown> = {
+    // hostBusy 时面板唤醒必须前置拒绝（不调 getOrCreate、不覆盖现有 replyTarget.msgId、不排入下一回合队列）
+    const activeOwnerRec: Record<string, unknown> = {
       sessionKey: 'qqbot:app1:group:G_NOINJ',
       scope: 'group',
       peerId: 'G_NOINJ',
+      replyTarget: { scope: 'group', targetId: 'G_NOINJ', msgId: 'KEEP_ANCHOR_123' },
       turnActive: true,
       turnDispatched: true,
       turnActiveAt: Date.now(),
       turnSenderId: 'OWNER_1',
-      panelTurnAuthorized: true,
-      agent: { followup: vi.fn() },
+      panelTurnAuthorized: false,
+      agent: { followup: vi.fn(), inject: vi.fn() },
     };
+    const getOrCreateNoInj = vi.fn(async () => activeOwnerRec);
     const mockMgrNoInj = {
-      getOrCreate: vi.fn(async () => noInjectRec),
+      findByPeer: vi.fn(() => activeOwnerRec),
+      getOrCreate: getOrCreateNoInj,
       ensureChannelTools: vi.fn(async () => {}),
       ensureChannelContext: vi.fn(async () => {}),
       ensureGroupRules: vi.fn(async () => {}),
@@ -484,47 +488,62 @@ describe('v3 回归：按回合面板授权、Dock C2C 路由、botplay 点击�
     });
     expect(rHostBusy.dispatched).toBe(false);
     expect(rHostBusy.reason).toBe('busy');
-    expect((noInjectRec.agent as { followup: ReturnType<typeof vi.fn> }).followup).not.toHaveBeenCalled();
+    expect(getOrCreateNoInj).not.toHaveBeenCalled();
+    expect((activeOwnerRec.replyTarget as { msgId?: string }).msgId).toBe('KEEP_ANCHOR_123');
+    expect((activeOwnerRec.agent as { followup: ReturnType<typeof vi.fn> }).followup).not.toHaveBeenCalled();
+    expect((activeOwnerRec.agent as { inject: ReturnType<typeof vi.fn> }).inject).not.toHaveBeenCalled();
 
     clearTurnActive(rec as never);
     expect(rec.panelTurnAuthorized).toBe(false);
   });
 
-  it('5) qq_panel_manage 5 分钟滑动租约：每次调用重置计时，过期后含 list_commands 在内彻底禁用；list_panels 拒绝缺 records 的空 {}', async () => {
+  it('5) qq_panel_manage 5 分钟滑动租约代次控制：未授权 list_commands 不续期、跨代不误续、损坏 records 被拒', async () => {
+    expect(isValidPanelListResult({ ok: true, data: { records: [] } })).toBe(true);
+    expect(isValidPanelListResult({ ok: true, data: { is_end: true } })).toBe(true);
+    expect(isValidPanelListResult({ ok: true, data: { records: 'bad', is_end: true } })).toBe(false);
+    expect(isValidPanelListResult({ ok: true, data: {} })).toBe(false);
+
     publishCommandCatalog('ns-ttl', [{ name: 'ping', description: '测活' }], []);
     const registered: Array<{ name: string; execute: (args: unknown) => Promise<{ ok: boolean; msg: string }> }> = [];
     const ctx = { tools: { register: (t: unknown) => registered.push(t as never) } };
-    let leaseActive = true;
-    const touchLease = vi.fn();
+    let curGen = 1;
+    let authed = false;
+    const leaveCalls: Array<{ gen: number; ext: boolean }> = [];
     const mockApi = {
-      listPanels: vi.fn(async () => ({ ok: true as const, data: {} })),
+      listPanels: vi.fn(async () => ({ ok: true as const, data: { records: 'corrupted' as unknown as [], is_end: true } })),
     };
     ensurePanelToolOnAgent([ctx], {
       ns: 'ns-ttl',
       scope: 'group',
       peerId: 'G_TTL',
       getApiClient: () => mockApi as never,
-      isAuthorized: () => true,
-      isLeaseActive: () => leaseActive,
-      touchLease,
+      isAuthorized: () => authed,
+      enterLeaseCall: () => curGen,
+      leaveLeaseCall: (gen, ext) => { leaveCalls.push({ gen, ext }); },
     });
     const tool = registered[0]!;
 
-    // 有效期内调用 list_commands 成功并触发 touchLease 重置 5 分钟计时器
-    const r1 = await tool.execute({ action: 'list_commands' });
-    expect(r1.ok).toBe(true);
-    expect(touchLease).toHaveBeenCalledTimes(1);
+    // 未授权回合调 list_commands：允许只读，但绝不续期（shouldExtend === false）
+    const rUnauthCmd = await tool.execute({ action: 'list_commands' });
+    expect(rUnauthCmd.ok).toBe(true);
+    expect(leaveCalls).toEqual([{ gen: 1, ext: false }]);
 
-    // list_panels 收到缺少 records 且无 is_end 的空 {} 时必须报错而不是谎称 0 个面板
-    const rBlank = await tool.execute({ action: 'list_panels' });
-    expect(rBlank.ok).toBe(false);
-    expect(rBlank.msg).toContain('缺少 records');
-    expect(touchLease).toHaveBeenCalledTimes(2);
+    // 授权回合调 list_commands：正常续期（shouldExtend === true）
+    authed = true;
+    const rAuthCmd = await tool.execute({ action: 'list_commands' });
+    expect(rAuthCmd.ok).toBe(true);
+    expect(leaveCalls[1]).toEqual({ gen: 1, ext: true });
 
-    // 超过 5 分钟过期后：全部动作（包括 list_commands）彻底拒绝且不发请求、不再重置计时器
-    leaseActive = false;
+    // list_panels 收到损坏非数组 records（即使 is_end: true）必须报错而不是谎称 0 个面板
+    const rCorrupt = await tool.execute({ action: 'list_panels' });
+    expect(rCorrupt.ok).toBe(false);
+    expect(rCorrupt.msg).toContain('缺少 records');
+    expect(leaveCalls[2]).toEqual({ gen: 1, ext: true });
+
+    // 租约过期（enterLeaseCall 返回 0）：全部动作（含 list_commands）彻底拒绝且不发请求
+    curGen = 0;
     mockApi.listPanels.mockClear();
-    touchLease.mockClear();
+    const prevLeaveCount = leaveCalls.length;
     const rExp1 = await tool.execute({ action: 'list_commands' });
     expect(rExp1.ok).toBe(false);
     expect(rExp1.msg).toContain('5 分钟');
@@ -532,7 +551,7 @@ describe('v3 回归：按回合面板授权、Dock C2C 路由、botplay 点击�
     expect(rExp2.ok).toBe(false);
     expect(rExp2.msg).toContain('5 分钟');
     expect(mockApi.listPanels).not.toHaveBeenCalled();
-    expect(touchLease).not.toHaveBeenCalled();
+    expect(leaveCalls.length).toBe(prevLeaveCount);
   });
 
   it('2) Dock 私聊 C2C askAiToConfigurePanels：固定投递到 peerId、严按 settingsNs 匹配、失败时回滚工具登记', async () => {

@@ -1353,7 +1353,7 @@ export async function bootstrapGateway(
     const result = await cmd.handler(fakeCtx as never);
     if (typeof result === 'string') return result;
     if (result && typeof result === 'object') {
-      const r = result as { kind?: string; content?: string; wake?: { content?: string; senderName?: string; panelAuthorized?: boolean; hadToolBefore?: boolean } };
+      const r = result as { kind?: string; content?: string; wake?: { content?: string; senderName?: string; panelAuthorized?: boolean; hadToolBefore?: boolean; leaseGen?: number } };
       if (r.kind === 'text' && r.content) return r.content;
       const wText = typeof r.wake?.content === 'string' ? r.wake.content.trim() : '';
       if (wText) {
@@ -1386,7 +1386,7 @@ export async function bootstrapGateway(
           inboundResult.reason = wakeErr instanceof Error ? wakeErr.message : String(wakeErr);
         }
         if (!inboundResult.dispatched) {
-          if (grantPanelTurn && !r.wake?.hadToolBefore) manager.revokePanelToolForPeer(scope, peerId);
+          if (grantPanelTurn && !r.wake?.hadToolBefore) manager.revokePanelToolForPeer(scope, peerId, r.wake?.leaseGen);
           return inboundResult.reason === 'busy-non-owner' || inboundResult.reason === 'busy'
             ? '⚠️ 当前会话正忙，请等本轮结束后再点此按钮。'
             : `⚠️ 唤醒 AI 处理指令失败（${inboundResult.reason || '未派发'}），请稍后重试。`;

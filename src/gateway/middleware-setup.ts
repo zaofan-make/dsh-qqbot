@@ -877,7 +877,7 @@ export async function setupMiddlewares(
       // 扩展命令可返回 { wake: { content, senderName? } } → 请把一条合成消息交给聚合层唤醒 AI
       // (2026-09-12: /资源 未命中用; 与真人消息同窗口聚合, 人多不会各开一回合)
       try {
-        const wk = (result as { wake?: { content?: string; senderName?: string; panelAuthorized?: boolean; hadToolBefore?: boolean } } | null)?.wake;
+        const wk = (result as { wake?: { content?: string; senderName?: string; panelAuthorized?: boolean; hadToolBefore?: boolean; leaseGen?: number } } | null)?.wake;
         const wText = typeof wk?.content === 'string' ? wk.content.trim() : '';
         if (wText) {
           const m0 = (ctx.message ?? {}) as Record<string, unknown>;
@@ -909,7 +909,7 @@ export async function setupMiddlewares(
                 inboundResult.reason = wakeErr instanceof Error ? wakeErr.message : String(wakeErr);
               }
               if (!inboundResult.dispatched) {
-                if (!wk?.hadToolBefore) manager.revokePanelToolForPeer(k0 as 'group' | 'c2c', pid);
+                if (!wk?.hadToolBefore) manager.revokePanelToolForPeer(k0 as 'group' | 'c2c', pid, wk?.leaseGen);
                 const errTip = inboundResult.reason === 'busy-non-owner' || inboundResult.reason === 'busy'
                   ? '⚠️ 当前会话正忙，请等当前回合结束后再发 `/panel`。'
                   : `⚠️ 唤醒 AI 配置指令面板失败（${inboundResult.reason || '未派发'}），未授予面板权限。`;

@@ -23,9 +23,10 @@ export function panelCommand({ manager, config, logger }) {
             const peerId = String(target.targetId ?? '').trim();
             if (!peerId)
                 return '⚠️ 无法识别当前会话，请在群聊或私聊中使用 `/panel`。';
-            // 为本会话开启按需面板配置工具（先记此前状态，便于唤醒失败时由调度层回滚）
+            // 为本会话开启按需面板配置工具（记录本次租约代次，唤醒失败时仅回滚同代次租约）
             const hadToolBefore = typeof manager.hasPanelToolForPeer === 'function' ? manager.hasPanelToolForPeer(scope, peerId) : false;
             manager.enablePanelToolForPeer(scope, peerId);
+            const leaseGen = typeof manager.getPanelToolLeaseGen === 'function' ? manager.getPanelToolLeaseGen(scope, peerId) : undefined;
             // 拉取现有面板快照放进一次性引导；严格区分「查询失败」与「成功返回空列表」
             let existingPanels;
             let panelsFetchNote;
@@ -101,6 +102,7 @@ export function panelCommand({ manager, config, logger }) {
                     senderName: '指令面板配置',
                     panelAuthorized: true,
                     hadToolBefore,
+                    leaseGen,
                 },
             };
         },

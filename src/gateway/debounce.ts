@@ -556,8 +556,23 @@ export function debounceLayer(
           //      效果等同排队 —— 这是宿主 inject 的固有语义, 不是 bug。
           //   ⚠️ 插话是"即时补料"不是"派发回复": 不唤醒 ⇒ 不消耗群冷却, 也不在这里走冷却判断。
           if (busySendModeOf(config) === 'interject') {
+            // ★ 面板特权回合隔离：若当前会话正在执行面板特权回合（panelTurnAuthorized 或租约期内主人回合），
+            //   且本批防抖消息里包含任意非主人消息，跳过 interject 留在防抖队列等 turn/end 进入下一回合（不吞消息、不混入特权回合）。
+            const ownersForInterject = Array.isArray(config.groupAdmin?.owners)
+              ? config.groupAdmin!.owners!.map((x) => String(x ?? '').trim()).filter(Boolean)
+              : [];
+            const busyActor = String((busyRec as { turnSenderId?: string }).turnSenderId ?? '').trim();
+            const busyScope: 'group' | 'c2c' = fKind === 'group' ? 'group' : 'c2c';
+            const busyHasPanelLease = typeof (manager as { hasPanelToolForPeer?: (sc: 'group' | 'c2c', p: string) => boolean }).hasPanelToolForPeer === 'function'
+              && (manager as { hasPanelToolForPeer: (sc: 'group' | 'c2c', p: string) => boolean }).hasPanelToolForPeer(busyScope, recPeer);
+            const busyInPanelTurn = (busyRec as { panelTurnAuthorized?: boolean }).panelTurnAuthorized === true
+              || (busyHasPanelLease && !!busyActor && ownersForInterject.includes(busyActor));
+            const batchHasNonOwner = pre.some((it) => {
+              const sid = String(it?.msg?.senderId ?? '').trim();
+              return !sid || !ownersForInterject.includes(sid);
+            });
             const _aggCfg = (config as { imageAggregate?: { enabled?: boolean; max?: number } }).imageAggregate;
-            if (interjectBatch(busyRec as InterjectTarget, pre, logger, w.quoteByMsg, (() => { try { return stickerDirOf(config); } catch { return ''; } })(), {
+            if (!(busyInPanelTurn && batchHasNonOwner) && interjectBatch(busyRec as InterjectTarget, pre, logger, w.quoteByMsg, (() => { try { return stickerDirOf(config); } catch { return ''; } })(), {
               enabled: _aggCfg?.enabled === true,
               max: typeof _aggCfg?.max === 'number' ? _aggCfg.max : 4,
             }, {

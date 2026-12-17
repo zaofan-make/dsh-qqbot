@@ -4882,6 +4882,7 @@ export async function askAiToConfigurePanels(ns, scope, peerId, requirement) {
         }
         const hadToolBefore = mgrAny.hasPanelToolForPeer?.(scope, pid) === true;
         const toolEnabled = mgrAny.enablePanelToolForPeer?.(scope, pid) === true;
+        const leaseGen = mgrAny.getPanelToolLeaseGen?.(scope, pid);
         const guide = buildPanelGuidePrompt({
             ns: realNs,
             scope,
@@ -4922,12 +4923,12 @@ export async function askAiToConfigurePanels(ns, scope, peerId, requirement) {
         }
         catch (err) {
             if (!hadToolBefore)
-                mgrAny.revokePanelToolForPeer?.(scope, pid);
+                mgrAny.revokePanelToolForPeer?.(scope, pid, leaseGen);
             throw err;
         }
         if (!inboundResult.dispatched) {
             if (!hadToolBefore)
-                mgrAny.revokePanelToolForPeer?.(scope, pid);
+                mgrAny.revokePanelToolForPeer?.(scope, pid, leaseGen);
             const reasonMsg = (inboundResult.reason === 'busy-non-owner' || inboundResult.reason === 'busy')
                 ? '当前会话正忙，请等本轮结束后再点「让 AI 帮配」'
                 : `未能派发到目标会话（${inboundResult.reason || '会话未就绪'}），已取消本次面板授权`;

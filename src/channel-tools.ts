@@ -4572,8 +4572,9 @@ export async function askAiToConfigurePanels(
     const realNs = nsOf(mgr) || reqNs || 'im-qqbot';
     const mgrAny = mgr as unknown as {
       hasPanelToolForPeer?: (sc: 'group' | 'c2c', p: string) => boolean;
+      getPanelToolLeaseGen?: (sc: 'group' | 'c2c', p: string) => number;
       enablePanelToolForPeer?: (sc: 'group' | 'c2c', p: string) => boolean;
-      revokePanelToolForPeer?: (sc: 'group' | 'c2c', p: string) => void;
+      revokePanelToolForPeer?: (sc: 'group' | 'c2c', p: string, expectedGen?: number) => void;
       mediaApi?: {
         listPanels: (s: 'group' | 'c2c', o?: { limit?: number }) => Promise<{ ok: boolean; data?: { records?: PanelRecord[]; is_end?: boolean }; err?: { human?: string } }>;
         getPanel: (id: string) => Promise<{ ok: boolean; data?: PanelRecord }>;
@@ -4639,6 +4640,7 @@ export async function askAiToConfigurePanels(
     }
     const hadToolBefore = mgrAny.hasPanelToolForPeer?.(scope, pid) === true;
     const toolEnabled = mgrAny.enablePanelToolForPeer?.(scope, pid) === true;
+    const leaseGen = mgrAny.getPanelToolLeaseGen?.(scope, pid);
 
     const guide = buildPanelGuidePrompt({
       ns: realNs,
@@ -4679,11 +4681,11 @@ export async function askAiToConfigurePanels(
         qqInboundResult: inboundResult,
       });
     } catch (err) {
-      if (!hadToolBefore) mgrAny.revokePanelToolForPeer?.(scope, pid);
+      if (!hadToolBefore) mgrAny.revokePanelToolForPeer?.(scope, pid, leaseGen);
       throw err;
     }
     if (!inboundResult.dispatched) {
-      if (!hadToolBefore) mgrAny.revokePanelToolForPeer?.(scope, pid);
+      if (!hadToolBefore) mgrAny.revokePanelToolForPeer?.(scope, pid, leaseGen);
       const reasonMsg = (inboundResult.reason === 'busy-non-owner' || inboundResult.reason === 'busy')
         ? '当前会话正忙，请等本轮结束后再点「让 AI 帮配」'
         : `未能派发到目标会话（${inboundResult.reason || '会话未就绪'}），已取消本次面板授权`;

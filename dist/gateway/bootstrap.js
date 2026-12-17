@@ -1391,7 +1391,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                 }
                 if (!inboundResult.dispatched) {
                     if (grantPanelTurn && !r.wake?.hadToolBefore)
-                        manager.revokePanelToolForPeer(scope, peerId);
+                        manager.revokePanelToolForPeer(scope, peerId, r.wake?.leaseGen);
                     return inboundResult.reason === 'busy-non-owner' || inboundResult.reason === 'busy'
                         ? '⚠️ 当前会话正忙，请等本轮结束后再点此按钮。'
                         : `⚠️ 唤醒 AI 处理指令失败（${inboundResult.reason || '未派发'}），请稍后重试。`;

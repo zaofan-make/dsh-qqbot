@@ -273,9 +273,9 @@ export function buildPanelGuidePrompt(opts) {
     }
     return lines.join('\n');
 }
-/** 校验 listPanels 返回体是否为有效列表（显式 records 数组或 is_end: true；拦截空白/非 JSON 200 转成的 {}） */
+/** 校验 listPanels 返回体是否为有效列表（显式 records 数组，或 records 缺失且 is_end: true；拦截损坏的非数组 records 或空白 HTTP 200 {}） */
 export function isValidPanelListResult(r) {
-    return !!(r && r.ok === true && r.data && (Array.isArray(r.data.records) || r.data.is_end === true));
+    return !!(r && r.ok === true && r.data && (Array.isArray(r.data.records) || (r.data.records === undefined && r.data.is_end === true)));
 }
 /** 构造可按会话注册一次的 `qq_panel_manage` 工具 */
 export function createPanelManageTool(env) {
@@ -356,8 +356,18 @@ export function createPanelManageTool(env) {
             render: (_a, v) => [{ type: 'text', text: String(v?.msg ?? '') }],
         },
         async execute(rawArgs) {
-            // 5 分钟滑动失效守卫：超时后本工具彻底不可用，必须由主人在 Dock 或通过 /panel 重新触发注册
-            if (typeof env.isLeaseActive === 'function' && !env.isLeaseActive()) {
+            // 5 分钟滑动失效守卫（带代次与在途计数）：超时后本工具彻底不可用，必须由主人在 Dock 或通过 /panel 重新触发注册
+            let leaseGen = 0;
+            if (typeof env.enterLeaseCall === 'function') {
+                leaseGen = env.enterLeaseCall();
+                if (leaseGen <= 0) {
+                    return {
+                        ok: false,
+                        msg: '⏰ 指令面板配置工具已超过 5 分钟未使用并自动失效，请由主人重新在悬浮球「单会话设置 → 🎛 指令面板」点击「🤖 让 AI 帮配指令面板」或发送 /panel 再次开启。',
+                    };
+                }
+            }
+            else if (typeof env.isLeaseActive === 'function' && !env.isLeaseActive()) {
                 return {
                     ok: false,
                     msg: '⏰ 指令面板配置工具已超过 5 分钟未使用并自动失效，请由主人重新在悬浮球「单会话设置 → 🎛 指令面板」点击「🤖 让 AI 帮配指令面板」或发送 /panel 再次开启。',
@@ -371,7 +381,8 @@ export function createPanelManageTool(env) {
                     const lines = cmds.map((c) => `/${c.name}${c.aliases.length ? ` (${c.aliases.map((x) => '/' + x).join(', ')})` : ''} [${c.source}${c.ownerOnly ? ', 仅管理' : ''}] ${c.description}`);
                     return {
                         ok: true,
-                        touched: true,
+                        // 未授权回合即便只读了命令清单，也绝不延长 5 分钟租约
+                        touched: typeof env.isAuthorized !== 'function' || env.isAuthorized(),
                         msg: `共探测到 ${cmds.length} 个斜杠命令（内置 ${cmds.filter((c) => c.source === 'builtin').length} + 扩展 ${cmds.filter((c) => c.source === 'extension').length}）：\n${lines.join('\n')}`,
                     };
                 }
@@ -564,15 +575,26 @@ export function createPanelManageTool(env) {
                 })();
                 return { ok: inner.ok, msg: inner.msg, touched: true };
             };
-            const res = await run();
-            // 每次有效工具调用完成后重置 5 分钟滑动空闲计时器
-            if (res.touched) {
-                try {
-                    env.touchLease?.();
-                }
-                catch { /* ignore */ }
+            let shouldExtend = false;
+            try {
+                const res = await run();
+                shouldExtend = res.touched;
+                return { ok: res.ok, msg: res.msg };
             }
-            return { ok: res.ok, msg: res.msg };
+            finally {
+                if (leaseGen > 0 && typeof env.leaveLeaseCall === 'function') {
+                    try {
+                        env.leaveLeaseCall(leaseGen, shouldExtend);
+                    }
+                    catch { /* ignore */ }
+                }
+                else if (shouldExtend) {
+                    try {
+                        env.touchLease?.();
+                    }
+                    catch { /* ignore */ }
+                }
+            }
         },
     });
 }

@@ -3114,13 +3114,18 @@ export function apply(ctx) {
     const clean = yamlScalar(rawNs);
     const { bots } = parsePatch();
     const want = clean || 'im-qqbot';
-    // 先按精确 id 匹配（与 nsBot / qq/proxy 保持一致），未命中再按 settingsNs 匹配，避免靠前账号覆盖后面账号
-    const hit = bots.find((b) => yamlScalar(b.id) === want) || bots.find((b) => nsMatches(b, want));
+    // 严格校验：若 id 与 settingsNs 分别命中不同账号，或有多个账号共享同一 settingsNs，直接判为歧义拒绝
+    const idHit = bots.find((b) => yamlScalar(b.id) === want);
+    const nsHits = bots.filter((b) => yamlScalar(b.cfg && b.cfg.settingsNs) === want);
+    if ((idHit && nsHits.some((b) => b !== idHit)) || nsHits.length > 1) {
+      return { found: false, ambiguous: true, ns: want, dataRoot: '' };
+    }
+    const hit = idHit || nsHits[0];
     if (hit) {
       const targetNs = yamlScalar(hit.cfg && hit.cfg.settingsNs) || yamlScalar(hit.id) || want;
-      return { found: true, ns: targetNs, dataRoot: effectiveRootOf(hit) };
+      return { found: true, ambiguous: false, ns: targetNs, dataRoot: effectiveRootOf(hit) };
     }
-    return { found: false, ns: clean || 'im-qqbot', dataRoot: '' };
+    return { found: false, ambiguous: false, ns: clean || 'im-qqbot', dataRoot: '' };
   }
 
   // ── 探测当前实例全部斜杠命令（内置 + 扩展），供设置页指令面板挑选器使用 ──
@@ -3130,6 +3135,9 @@ export function apply(ctx) {
       const u = new URL(req.url ?? '/', 'http://x');
       const rawNs = NSQ(u);
       const resolved = resolveConfiguredBotNs(rawNs);
+      if (resolved.ambiguous) {
+        return writeJson(res, 200, { ok: false, error: '实例标识「' + resolved.ns + '」同时命中多个不同账号配置（id 与 settingsNs 冲突），已拒绝查询', commands: [] });
+      }
       const targetNs = resolved.ns;
       const sym = Symbol.for('dsh-qqbot.commandCatalog');
       const map = globalThis[sym];
@@ -3195,7 +3203,7 @@ export function apply(ctx) {
         let scOk = false;
         for (let page = 0; page < 5; page += 1) {
           const r = await gc.client.listPanels(sc, { cursor, limit: 50 });
-          const validPage = !!(r && r.ok && r.data && (Array.isArray(r.data.records) || r.data.is_end === true));
+          const validPage = !!(r && r.ok && r.data && (Array.isArray(r.data.records) || (r.data.records === undefined && r.data.is_end === true)));
           if (!validPage) {
             warnings.push(sc + ': ' + ((r && !r.ok && r.err && r.err.human) || '拉取失败（返回缺少 records 数据）'));
             scOk = false;
@@ -3264,6 +3272,9 @@ export function apply(ctx) {
       const body = await readJsonBody(req);
       const rawNs = yamlScalar((body && body.ns) || '');
       const resolved = rawNs ? resolveConfiguredBotNs(rawNs) : null;
+      if (resolved && resolved.ambiguous) {
+        return writeJson(res, 200, { ok: false, error: '实例标识「' + resolved.ns + '」同时命中多个不同账号配置（id 与 settingsNs 冲突），已拒绝执行' });
+      }
       const targetNs = resolved ? resolved.ns : '';
       const scope = String((body && body.scope) || 'group') === 'c2c' ? 'c2c' : 'group';
       const peerId = String((body && body.peerId) || '').trim();

@@ -622,6 +622,20 @@ export async function handleInbound(
 
   logger.debug(`Processing: scope=${scope} peerId=${peerId} body="${agentBody.slice(0, 200)}"`);
 
+  // ── 面板唤醒前置判忙（在 getOrCreate 之前拦截，避免覆盖当前活跃回合的 replyTarget.msgId）──
+  if (panelAuth) {
+    const existing = typeof (manager as { findByPeer?: (sc: 'group' | 'c2c', p: string) => unknown }).findByPeer === 'function'
+      ? (manager as { findByPeer: (sc: 'group' | 'c2c', p: string) => { turnActive?: boolean; turnDispatched?: boolean; turnSenderId?: string; panelTurnAuthorized?: boolean } | undefined }).findByPeer(scope, peerId)
+      : undefined;
+    if (existing) {
+      healStuckTurn(existing as never);
+      if (existing.turnActive === true || existing.turnDispatched === true) {
+        setInboundResult(false, isCurrentTurnOwnerOrPanel(existing) ? 'busy' : 'busy-non-owner');
+        return;
+      }
+    }
+  }
+
   // ── 获取或创建会话 ──
   let record;
   try {
@@ -1288,9 +1302,9 @@ export async function handleInbound(
     }
     // ★ issue #90：先记下进来时回合是否已在跑 —— 必须在下面置 true 之前，置完就判断不出来了
     const wasTurnActiveNothink = record.turnActive === true;
-    // 忙回合隔离红线：若当前正在跑非主人回合，面板配置任务绝不注入也不顺手提权
-    if (wasTurnActiveNothink && panelAuth && !isCurrentTurnOwnerOrPanel(record)) {
-      setInboundResult(false, 'busy-non-owner');
+    // 忙回合隔离红线：只要当前已有回合在跑（无论主人或非主人），面板配置任务统一拒绝，避免混入正在执行的回合或错回合排队
+    if ((wasTurnActiveNothink || record.turnDispatched === true) && panelAuth) {
+      setInboundResult(false, isCurrentTurnOwnerOrPanel(record) ? 'busy' : 'busy-non-owner');
       return;
     }
     // ★ 2026-12-06（fork 移植）：置位统一走 markTurnActive —— 它会同时记下 turnActiveAt，
@@ -1302,16 +1316,16 @@ export async function handleInbound(
     //   理由：followup 进 next-turn 队列，而宿主 `claim()` 对 next-turn **每次只取 1 条**
     //   （next-step 才是全取）⇒ 同回合堆多条会被静默挤掉。inject 走的正是 next-step。
     //   语义对齐本仓库既有正确写法：src/features/qq-user-questions.ts 的「忙 → inject」那一档。
-    // 隔离护栏：正在运行主人/面板特权回合时，普通群友消息不走 inject（落入下方 followup 排队至下一回合）
-    const skipNonOwnerInjectNothink = record.turnDispatched === true && record.panelTurnAuthorized === true && !panelAuth && !segOwnerOpenid;
+    // 隔离护栏：正在运行面板特权回合（含 5 分钟租约期内主人回合）时，普通群友消息不走 inject（落入下方 followup 排队至下一回合）
+    const inPanelPrivNothink = record.panelTurnAuthorized === true
+      || (isCurrentTurnOwnerOrPanel(record) && typeof (manager as { hasPanelToolForPeer?: (sc: 'group' | 'c2c', p: string) => boolean }).hasPanelToolForPeer === 'function' && (manager as { hasPanelToolForPeer: (sc: 'group' | 'c2c', p: string) => boolean }).hasPanelToolForPeer(scope, peerId));
+    const skipNonOwnerInjectNothink = record.turnDispatched === true && inPanelPrivNothink && !panelAuth && !segOwnerOpenid;
     if (wasTurnActiveNothink && !skipNonOwnerInjectNothink && typeof record.agent.inject === 'function') {
       if (panelAuth) {
-        if (!isCurrentTurnOwnerOrPanel(record)) {
-          setInboundResult(false, 'busy-non-owner');
-          return;
-        }
-        record.panelTurnAuthorized = true;
-      } else if (segOwnerOpenid) {
+        setInboundResult(false, isCurrentTurnOwnerOrPanel(record) ? 'busy' : 'busy-non-owner');
+        return;
+      }
+      if (segOwnerOpenid) {
         // 主人亲自插话进当前回合时允许中途提权（主人在场授意）；非主人插话不改回合归属。
         record.turnSenderId = segOwnerOpenid;
       }
@@ -1359,9 +1373,9 @@ export async function handleInbound(
     try { console.warn('[turn] 卡死标记已自愈 key=' + record.sessionKey + '（turn/end 丢失？）'); } catch { /* ignore */ }
   }
   const wasTurnActive = record.turnActive === true;
-  // 忙回合隔离红线：若当前正在跑非主人回合，面板配置任务绝不注入也不顺手提权
-  if (wasTurnActive && panelAuth && !isCurrentTurnOwnerOrPanel(record)) {
-    setInboundResult(false, 'busy-non-owner');
+  // 忙回合隔离红线：只要当前已有回合在跑（无论主人或非主人），面板配置任务统一拒绝，避免混入正在执行的回合或错回合排队
+  if ((wasTurnActive || record.turnDispatched === true) && panelAuth) {
+    setInboundResult(false, isCurrentTurnOwnerOrPanel(record) ? 'busy' : 'busy-non-owner');
     return;
   }
   // 置回合活跃(消息聚合, 2026-09-07): followup 发出即算回合开始, debounce 见忙攒消息; turn/end 由 outbound 复位
@@ -1401,16 +1415,16 @@ export async function handleInbound(
   //   ⚠️ 判断要用「聚合之后」的实时状态，不能只看进来时存的 wasTurnActive ——
   //      buildAggregateBlocks 是 await，期间完全可能收到 turn/end 把 record.turnActive 置回 false；
   //      若那时仍走 inject，消息会躺在 next-step 里等下一次外部唤醒（等于漏回）。
-  // 隔离护栏：正在运行面板特权回合时，普通群友消息不走 inject（落入下方 followup 排队至下一回合）
-  const skipNonOwnerInject = record.turnDispatched === true && record.panelTurnAuthorized === true && !panelAuth && !segOwnerOpenid;
+  // 隔离护栏：正在运行面板特权回合（含 5 分钟租约期内主人回合）时，普通群友消息不走 inject（落入下方 followup 排队至下一回合）
+  const inPanelPrivMain = record.panelTurnAuthorized === true
+    || (isCurrentTurnOwnerOrPanel(record) && typeof (manager as { hasPanelToolForPeer?: (sc: 'group' | 'c2c', p: string) => boolean }).hasPanelToolForPeer === 'function' && (manager as { hasPanelToolForPeer: (sc: 'group' | 'c2c', p: string) => boolean }).hasPanelToolForPeer(scope, peerId));
+  const skipNonOwnerInject = record.turnDispatched === true && inPanelPrivMain && !panelAuth && !segOwnerOpenid;
   if (wasTurnActive && record.turnActive === true && !skipNonOwnerInject && typeof record.agent.inject === 'function') {
     if (panelAuth) {
-      if (!isCurrentTurnOwnerOrPanel(record)) {
-        setInboundResult(false, 'busy-non-owner');
-        return;
-      }
-      record.panelTurnAuthorized = true;
-    } else if (segOwnerOpenid) {
+      setInboundResult(false, isCurrentTurnOwnerOrPanel(record) ? 'busy' : 'busy-non-owner');
+      return;
+    }
+    if (segOwnerOpenid) {
       // ★ 主人定：主人在场亲自插话进当前回合（inject）允许中途提权，便于多步回合中授权；
       //   非主人插话及不进当前回合的静默旁观/低分拦截绝不改写 turnSenderId。
       record.turnSenderId = segOwnerOpenid;

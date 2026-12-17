@@ -1958,59 +1958,110 @@ export class SessionManager {
 
   /** `qq_panel_manage` 滑动空闲过期时间：5 分钟无调用即永久失效，需主人再次通过 Dock 或 /panel 触发注册 */
   static readonly PANEL_TOOL_IDLE_TTL_MS = 5 * 60_000;
-  /** 已按需开启指令面板配置工具 `qq_panel_manage` 的会话（`${scope}:${peerId}`，不污染其他会话） */
-  private readonly panelToolPeers = new Set<string>();
-  /** 每个会话 `qq_panel_manage` 的滑动到期时间戳（每次调用完重置为 now + 5min，到期后彻底不可用） */
-  private readonly panelToolExpiresAt = new Map<string, number>();
+  /** 按会话记录的面板工具滑动租约（带单调代次 gen 与在途计数 inFlight，防并发回滚误删与跨代误续期） */
+  private readonly panelToolLeases = new Map<string, { gen: number; expiresAt: number; inFlight: number }>();
+  private panelLeaseSeq = 0;
+
+  /** 获取当前有效租约代次（>0 表示未过期；过期且无在途调用时自动清理并返回 0） */
+  getPanelToolLeaseGen(scope: 'group' | 'c2c', peerId: string): number {
+    const sc: 'group' | 'c2c' = scope === 'c2c' ? 'c2c' : 'group';
+    const pid = String(peerId ?? '').trim();
+    if (!pid) return 0;
+    const pk = `${sc}:${pid}`;
+    const lease = this.panelToolLeases.get(pk);
+    if (!lease) return 0;
+    if (lease.expiresAt <= Date.now()) {
+      if (lease.inFlight <= 0) this.panelToolLeases.delete(pk);
+      return 0;
+    }
+    return lease.gen;
+  }
 
   /** 查询该会话是否仍处于有效的 5 分钟面板工具租约内（过期自动清理并返回 false） */
   hasPanelToolForPeer(scope: 'group' | 'c2c', peerId: string): boolean {
-    const sc: 'group' | 'c2c' = scope === 'c2c' ? 'c2c' : 'group';
-    const pid = String(peerId ?? '').trim();
-    if (!pid) return false;
-    const pk = `${sc}:${pid}`;
-    if (!this.panelToolPeers.has(pk)) return false;
-    const exp = this.panelToolExpiresAt.get(pk) ?? 0;
-    if (exp <= Date.now()) {
-      this.panelToolPeers.delete(pk);
-      this.panelToolExpiresAt.delete(pk);
-      return false;
-    }
-    return true;
+    return this.getPanelToolLeaseGen(scope, peerId) > 0;
   }
 
-  /** 每次 `qq_panel_manage` 调用完成后重置 5 分钟滑动计时器 */
+  /** 进入一次 `qq_panel_manage` 调用：校验未过期后返回其租约代次并递增在途计数 */
+  enterPanelToolCall(scope: 'group' | 'c2c', peerId: string): number {
+    const sc: 'group' | 'c2c' = scope === 'c2c' ? 'c2c' : 'group';
+    const pid = String(peerId ?? '').trim();
+    if (!pid) return 0;
+    const pk = `${sc}:${pid}`;
+    const lease = this.panelToolLeases.get(pk);
+    if (!lease) return 0;
+    if (lease.expiresAt <= Date.now()) {
+      if (lease.inFlight <= 0) this.panelToolLeases.delete(pk);
+      return 0;
+    }
+    lease.inFlight += 1;
+    return lease.gen;
+  }
+
+  /** 离开一次 `qq_panel_manage` 调用：释放指定代次的在途计数，且仅当仍为同一代次租约时续期 5 分钟 */
+  leavePanelToolCall(
+    scope: 'group' | 'c2c',
+    peerId: string,
+    expectedGen: number,
+    shouldExtend: boolean,
+    ttlMs = SessionManager.PANEL_TOOL_IDLE_TTL_MS,
+  ): void {
+    const sc: 'group' | 'c2c' = scope === 'c2c' ? 'c2c' : 'group';
+    const pid = String(peerId ?? '').trim();
+    if (!pid || expectedGen <= 0) return;
+    const pk = `${sc}:${pid}`;
+    const lease = this.panelToolLeases.get(pk);
+    if (!lease || lease.gen !== expectedGen) return;
+    lease.inFlight = Math.max(0, lease.inFlight - 1);
+    if (shouldExtend) {
+      lease.expiresAt = Date.now() + Math.max(1_000, ttlMs);
+    } else if (lease.expiresAt <= Date.now() && lease.inFlight <= 0) {
+      this.panelToolLeases.delete(pk);
+    }
+  }
+
+  /** 每次 `qq_panel_manage` 调用完成后重置 5 分钟滑动计时器（兼容旧调用方） */
   touchPanelToolLease(scope: 'group' | 'c2c', peerId: string, ttlMs = SessionManager.PANEL_TOOL_IDLE_TTL_MS): void {
     const sc: 'group' | 'c2c' = scope === 'c2c' ? 'c2c' : 'group';
     const pid = String(peerId ?? '').trim();
-    if (!pid || !this.hasPanelToolForPeer(sc, pid)) return;
-    this.panelToolExpiresAt.set(`${sc}:${pid}`, Date.now() + Math.max(1_000, ttlMs));
+    if (!pid) return;
+    const lease = this.panelToolLeases.get(`${sc}:${pid}`);
+    if (!lease || lease.expiresAt <= Date.now()) return;
+    lease.expiresAt = Date.now() + Math.max(1_000, ttlMs);
   }
 
-  /** 回滚刚登记但唤醒失败的面板工具记录 */
-  revokePanelToolForPeer(scope: 'group' | 'c2c', peerId: string): void {
+  /** 回滚刚登记但唤醒失败的面板工具租约（传入 expectedGen 时仅撤回同代次租约，绝不误删并发新请求刷新的租约） */
+  revokePanelToolForPeer(scope: 'group' | 'c2c', peerId: string, expectedGen?: number): void {
     const sc: 'group' | 'c2c' = scope === 'c2c' ? 'c2c' : 'group';
     const pid = String(peerId ?? '').trim();
     if (!pid) return;
     const pk = `${sc}:${pid}`;
-    this.panelToolPeers.delete(pk);
-    this.panelToolExpiresAt.delete(pk);
+    if (expectedGen !== undefined) {
+      const cur = this.panelToolLeases.get(pk);
+      if (!cur || cur.gen !== expectedGen) return;
+    }
+    this.panelToolLeases.delete(pk);
   }
 
   /**
    * 实时校验当前回合是否有权执行 `qq_panel_manage` 的远端读写操作（fail-closed）：
-   *  0. 首先校验 5 分钟滑动租约仍在有效期内（过期即永久禁用，必须由主人重新从 Dock 或 /panel 开启）；
-   *  1. 当前活跃回合携带面板回合授权标记 `record.panelTurnAuthorized === true` → 放行；
-   *  2. 或当前回合触发者 `record.turnSenderId` 非空且属于实时 `config.groupAdmin.owners` 白名单 → 放行；
+   *  0. 首先校验 5 分钟滑动租约仍在有效期内（或在途代次有效）；
+   *  1. 若绑定了 `boundSessionId`，必须与当前活跃会话 `rec.sessionId` 一致（防止被替换的旧档重新领取后借新会话授权）；
+   *  2. 当前活跃回合携带面板回合授权标记 `record.panelTurnAuthorized === true` 或 `turnSenderId ∈ owners` → 放行；
    *  3. 其余（空 actor、定时任务、后台唤醒、普通群成员、白名单已移除、回合已结束）→ 一律拒绝。
    */
-  isPanelManageAuthorized(scope: 'group' | 'c2c', peerId: string): boolean {
+  isPanelManageAuthorized(scope: 'group' | 'c2c', peerId: string, boundSessionId?: string): boolean {
     const sc: 'group' | 'c2c' = scope === 'c2c' ? 'c2c' : 'group';
     const pid = String(peerId ?? '').trim();
     if (!pid) return false;
-    if (!this.hasPanelToolForPeer(sc, pid)) return false;
-    const rec = this.findByPeer(sc, pid) as { turnSenderId?: string; panelTurnAuthorized?: boolean } | undefined;
+    const lease = this.panelToolLeases.get(`${sc}:${pid}`);
+    if (!lease || (lease.expiresAt <= Date.now() && lease.inFlight <= 0)) {
+      if (lease && lease.inFlight <= 0) this.panelToolLeases.delete(`${sc}:${pid}`);
+      return false;
+    }
+    const rec = this.findByPeer(sc, pid) as { sessionId?: string; turnSenderId?: string; panelTurnAuthorized?: boolean } | undefined;
     if (!rec) return false;
+    if (boundSessionId && rec.sessionId && String(rec.sessionId) !== boundSessionId) return false;
     if (rec.panelTurnAuthorized === true) return true;
     const owners = Array.isArray(this.config.groupAdmin?.owners)
       ? this.config.groupAdmin!.owners!.map((x) => String(x ?? '').trim()).filter(Boolean)
@@ -2019,27 +2070,28 @@ export class SessionManager {
     return !!actor && owners.includes(actor);
   }
 
-  /** 按会话启用一次 `qq_panel_manage` 工具并开启 5 分钟滑动租约（仅当会话已在内存并挂载成功时返回 true；否则登记待建会话时挂载并返回 false） */
+  /** 按会话启用一次 `qq_panel_manage` 工具并开启新一轮 5 分钟滑动租约（仅当会话已在内存并挂载成功时返回 true；否则登记待建会话时挂载并返回 false） */
   enablePanelToolForPeer(scope: 'group' | 'c2c', peerId: string, ttlMs = SessionManager.PANEL_TOOL_IDLE_TTL_MS): boolean {
     const sc: 'group' | 'c2c' = scope === 'c2c' ? 'c2c' : 'group';
     const pid = String(peerId ?? '').trim();
     if (!pid) return false;
     const pk = `${sc}:${pid}`;
-    this.panelToolPeers.add(pk);
-    this.panelToolExpiresAt.set(pk, Date.now() + Math.max(1_000, ttlMs));
+    const gen = ++this.panelLeaseSeq;
+    this.panelToolLeases.set(pk, { gen, expiresAt: Date.now() + Math.max(1_000, ttlMs), inFlight: 0 });
     const rec = this.findByPeer(sc, pid);
     if (!rec) return false; // 会话尚未建好，getOrCreate / claimed 时自动挂上
     return this.attachPanelToolIfEnabled(rec);
   }
 
   private attachPanelToolIfEnabled(
-    rec: { scope?: string; peerId?: string; agent?: unknown; agentCtx?: unknown } | undefined,
+    rec: { scope?: string; peerId?: string; sessionId?: string; agent?: unknown; agentCtx?: unknown } | undefined,
     extraCtx?: unknown,
   ): boolean {
     if (!rec) return false;
     const sc: 'group' | 'c2c' = rec.scope === 'c2c' ? 'c2c' : 'group';
     const pid = String(rec.peerId ?? '').trim();
     if (!pid || !this.hasPanelToolForPeer(sc, pid)) return false;
+    const boundSessionId = String(rec.sessionId ?? '').trim() || undefined;
     const ns = String(this.config.settingsNs ?? '').trim() || 'im-qqbot';
     const agCtx = (rec.agent as { ctx?: unknown } | undefined)?.ctx;
     // 严格确保只向属于本 agent 的 ctx 注册（若 agCtx 已知且与 rec.agentCtx 不同，不往可疑旧 ctx 写）
@@ -2049,9 +2101,9 @@ export class SessionManager {
       scope: sc,
       peerId: pid,
       getApiClient: () => this.mediaApi ?? this.groupAdmin,
-      isLeaseActive: () => this.hasPanelToolForPeer(sc, pid),
-      touchLease: () => this.touchPanelToolLease(sc, pid),
-      isAuthorized: () => this.isPanelManageAuthorized(sc, pid),
+      enterLeaseCall: () => this.enterPanelToolCall(sc, pid),
+      leaveLeaseCall: (gen, shouldExtend) => this.leavePanelToolCall(sc, pid, gen, shouldExtend),
+      isAuthorized: () => this.isPanelManageAuthorized(sc, pid, boundSessionId),
     });
   }
 
@@ -2627,8 +2679,8 @@ export class SessionManager {
               const km = /^qqbot:[^:]+:(group|c2c):(.+)$/.exec(skC);
               if (km) {
                 const peerC = String(km[2] ?? '').replace(/@[0-9a-f-]{8,}$/i, '');
-                if (peerC) {
-                  this.attachPanelToolIfEnabled({ scope: km[1], peerId: peerC, agent: agent0 }, ctxC);
+                if (peerC && this.currentSessionId(skC) === sidC) {
+                  this.attachPanelToolIfEnabled({ scope: km[1], peerId: peerC, sessionId: sidC, agent: agent0 }, ctxC);
                 }
               }
             }

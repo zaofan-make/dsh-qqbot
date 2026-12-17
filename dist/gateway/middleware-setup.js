@@ -900,7 +900,7 @@ onDispose) {
                             }
                             if (!inboundResult.dispatched) {
                                 if (!wk?.hadToolBefore)
-                                    manager.revokePanelToolForPeer(k0, pid);
+                                    manager.revokePanelToolForPeer(k0, pid, wk?.leaseGen);
                                 const errTip = inboundResult.reason === 'busy-non-owner' || inboundResult.reason === 'busy'
                                     ? '⚠️ 当前会话正忙，请等当前回合结束后再发 `/panel`。'
                                     : `⚠️ 唤醒 AI 配置指令面板失败（${inboundResult.reason || '未派发'}），未授予面板权限。`;
