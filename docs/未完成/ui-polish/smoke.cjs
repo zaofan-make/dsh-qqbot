@@ -28,6 +28,8 @@ w.fetch = function (url, opts) {
   if (url.includes('stickers')) return resp({ total: 494 })
   if (url.includes('timers')) return resp({ jobs: [{ id: 'job-1', enabled: true, at: '08:30', prompt: 'test' }] })
   if (url.includes('ext-ui/list')) return resp({ ok: true, items: [] })
+  if (url.includes('commands/list')) return resp({ ok: true, live: true, commands: [{ name: 'help', aliases: [], description: '帮助', usage: '/help', source: 'builtin', ownerOnly: false }] })
+  if (url.includes('panels/overview')) return resp({ ok: true, panels: [], total: 0, maxPanels: 20, menu: { version: 0, menu: { items: [] } } })
   return resp({})
 }
 global.fetch = w.fetch
@@ -61,7 +63,7 @@ const ok = (cond, label) => { console.log((cond ? 'PASS ' : 'FAIL ') + label); i
   if (!wantV1) {
     ok(v2css, 'v2 stylesheet injected')
     ok($('.qqs-acct').length === 1, 'account card rendered')
-    ok($('.qqs-htab').length === 6, 'segmented home tabs = 6 (got ' + $('.qqs-htab').length + ')')
+    ok($('.qqs-htab').length === 7, 'segmented home tabs = 7 (got ' + $('.qqs-htab').length + ')')
     ok(/494/.test(($('.qqs-htab-badge')[0] || {}).textContent || ''), 'gallery badge 494 → ' + Array.from($('.qqs-htab-badge')).map((x) => x.textContent))
     ok($('.qqs-gcard').length >= 8, 'group cards = ' + $('.qqs-gcard').length)
     ok($('.qqs-gcard.open').length === 0, 'all groups collapsed by default')
@@ -117,6 +119,9 @@ const ok = (cond, label) => { console.log((cond ? 'PASS ' : 'FAIL ') + label); i
     for (let i = 0; i < 5; i++) await act(async () => { await tick() })
     ok($('.qqs-htab.on')[0] === $('.qqs-htab')[2], 'home tab switch works (timers)')
     await act(async () => { $('.qqs-htab')[5].click() })
+    for (let i = 0; i < 6; i++) await act(async () => { await tick() })
+    ok(document.body.textContent.includes('指令面板（QQ 官方 /v2/panels）'), 'panels tab renders PanelsPage')
+    await act(async () => { $('.qqs-htab')[6].click() })
     for (let i = 0; i < 8; i++) await act(async () => { await tick() })
     const xp = document.querySelector('.qqs-extpanel-host')
     ok(!!xp && xp.textContent.length > 0, 'entry A: 扩展 tab renders ExtPanel (' + (xp ? xp.textContent.replace(/\s+/g, ' ').slice(0, 60) : 'none') + ')')

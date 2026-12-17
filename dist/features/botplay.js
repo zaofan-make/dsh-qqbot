@@ -183,7 +183,7 @@ export class BotplayController {
         this.ledgerDataDirGetter = ledgerDataDirGetter;
         this.dataRootGetter = dataRootGetter;
     }
-    /** 指令型按钮执行器(bootstrap 注入: 执行斜杠命令并返回文本) */
+    /** 指令型按钮执行器(bootstrap 注入: 执行斜杠命令并返回文本，第三参为点击者 openid) */
     commandExecutor;
     setCommandExecutor(fn) {
         this.commandExecutor = fn;
@@ -922,7 +922,7 @@ export class BotplayController {
             const cmdName = String(btn.botAction?.text ?? '').trim().replace(/^\//, '');
             if (cmdName && this.commandExecutor) {
                 try {
-                    const text = await this.commandExecutor(cmdName, replyTarget);
+                    const text = await this.commandExecutor(cmdName, replyTarget, presser);
                     if (text && text.trim())
                         await this.safeReply(replyTarget, text);
                 }

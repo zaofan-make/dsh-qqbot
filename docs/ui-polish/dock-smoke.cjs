@@ -63,6 +63,15 @@ function makeMockResponse(url, opts) {
   if (pathOnly.endsWith('/group/broadcast/list')) {
     return { ok: true, tasks: [] };
   }
+  if (pathOnly.endsWith('/panels/overview')) {
+    return { ok: true, panels: [], total: 0, maxPanels: 20, menu: { version: 0, menu: { items: [] } } };
+  }
+  if (pathOnly.endsWith('/commands/list')) {
+    return { ok: true, live: true, commands: [{ name: 'help', aliases: [], description: '帮助', usage: '/help', source: 'builtin', ownerOnly: false }] };
+  }
+  if (pathOnly.endsWith('/group/bot-state')) {
+    return { ok: true, state: { member_role: 'admin', recv_msg_setting: 'only_mention', allow_proactive_msg: true, admin_permissions: [] } };
+  }
   if (pathOnly.endsWith('/qun/status')) {
     return { ok: true, logged: false };
   }

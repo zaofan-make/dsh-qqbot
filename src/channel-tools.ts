@@ -48,7 +48,8 @@ import { builtinMountGen, bumpBuiltinMountGen } from './shared/mount-gen.js';
 export { builtinMountGen, bumpBuiltinMountGen };
 import { makeExtCaps } from './features/ext-capabilities.js';
 import { readDisabledKeys } from './features/ext-packs.js';
-import { verifyHuman, groupRegistryPath } from './api/group-admin.js';
+import { verifyHuman, groupRegistryPath, type PanelRecord } from './api/group-admin.js';
+import { buildPanelGuidePrompt, getCommandCatalog, isValidPanelListResult } from './features/panel-manager.js';
 import { readGroupMembers } from './features/chat-ledger.js';
 import type { MsgKind } from './features/msg-recent.js';
 import { readMsgHistory, latestMsgHistory, historyDebug, latestGroupId } from './features/msg-history.js';
@@ -4525,6 +4526,179 @@ export async function askAiToWriteBotplayEvent(ns: string, scope: 'group' | 'c2c
   if (!prompt.trim()) return { ok: false, msg: '内部错误: 写作请求内容为空(请重试)' };
   // 借用既有的"伪造一条用户消息唤醒 AI"链路(与「让ai写样例库」完全同一条路, 不新开渠道)
   return askAiToWriteFakeMsg(ns, scope, peerId, 'botplay自定义事件', prompt);
+}
+
+/**
+ * Dock 单会话设置「🤖 让 AI 帮配指令面板」桥接出口：
+ *  1. 严格精确匹配目标运行实例（绝不回退 managers[0] 串打其他账号）；
+ *  2. 前置检查 outboundMode === 'nothink'，避免未唤醒却误报成功；
+ *  3. 按需向当前会话注册 `qq_panel_manage` 工具并授予一次性 Dock 回合信任；
+ *  4. 拼装一次性指令面板指南（区分查询失败与真实空列表）并复用同一经过验证的 mgr 唤醒 AI。
+ */
+export async function askAiToConfigurePanels(
+  ns: string,
+  scope: 'group' | 'c2c',
+  peerId: string,
+  requirement?: string,
+): Promise<{ ok: boolean; msg: string; toolEnabled?: boolean }> {
+  try {
+    const reqNs = String(ns ?? '').trim();
+    const pid = String(peerId ?? '').trim();
+    if (!pid) return { ok: false, msg: '请先在面板上方选一个群/私聊目标' };
+
+    const managers = managersOf();
+    if (managers.length === 0) return { ok: false, msg: '还没有活跃的机器人实例' };
+    const nsOf = (m: unknown): string => String((m as { settingsNs?: string })?.settingsNs ?? '').trim();
+    // 严格按 settingsNs 精确匹配运行实例，绝不将 AppID 混作命名空间，避免数字命名空间撞车
+    const mgr = reqNs
+      ? managers.find((m) => nsOf(m) === reqNs)
+      : (managers.length === 1 ? managers[0] : undefined);
+    if (!mgr) {
+      return {
+        ok: false,
+        msg: `找不到运行中的机器人实例「${reqNs || '(未指定)'}」（可能已停用或未连接），已拒绝由其他账号代办`,
+      };
+    }
+
+    const cfg = (mgr as unknown as { config?: { outboundMode?: string; groupAdmin?: { owners?: string[] } } }).config;
+    if (!cfg) return { ok: false, msg: '该实例配置未就绪' };
+    if (cfg.outboundMode === 'nothink') {
+      return {
+        ok: false,
+        msg: '当前账号处于 nothink（不思考）模式，未启用工具也未唤醒 AI；请先切换出站模式后重试',
+      };
+    }
+
+    const realNs = nsOf(mgr) || reqNs || 'im-qqbot';
+    const mgrAny = mgr as unknown as {
+      hasPanelToolForPeer?: (sc: 'group' | 'c2c', p: string) => boolean;
+      getPanelToolLeaseGen?: (sc: 'group' | 'c2c', p: string) => number;
+      enablePanelToolForPeer?: (sc: 'group' | 'c2c', p: string) => boolean;
+      revokePanelToolForPeer?: (sc: 'group' | 'c2c', p: string, expectedGen?: number) => void;
+      mediaApi?: {
+        listPanels: (s: 'group' | 'c2c', o?: { limit?: number }) => Promise<{ ok: boolean; data?: { records?: PanelRecord[]; is_end?: boolean }; err?: { human?: string } }>;
+        getPanel: (id: string) => Promise<{ ok: boolean; data?: PanelRecord }>;
+      };
+      groupAdmin?: {
+        listPanels: (s: 'group' | 'c2c', o?: { limit?: number }) => Promise<{ ok: boolean; data?: { records?: PanelRecord[]; is_end?: boolean }; err?: { human?: string } }>;
+        getPanel: (id: string) => Promise<{ ok: boolean; data?: PanelRecord }>;
+      };
+    };
+
+    let existingPanels: PanelRecord[] | undefined;
+    let panelsFetchNote: string | undefined;
+    const api = mgrAny.mediaApi ?? mgrAny.groupAdmin;
+    if (api) {
+      try {
+        const [gRes, cRes] = await Promise.all([
+          api.listPanels('group', { limit: 50 }),
+          api.listPanels('c2c', { limit: 50 }),
+        ]);
+        const list: PanelRecord[] = [];
+        const fails: string[] = [];
+        const gValid = isValidPanelListResult(gRes);
+        const cValid = isValidPanelListResult(cRes);
+        if (gValid) {
+          if (Array.isArray(gRes.data?.records)) list.push(...gRes.data.records);
+        } else {
+          fails.push(`群聊面板查询失败(${gRes.ok ? '返回缺少 records 数组' : (gRes.err?.human ?? '未知')})`);
+        }
+        if (cValid) {
+          if (Array.isArray(cRes.data?.records)) list.push(...cRes.data.records);
+        } else {
+          fails.push(`私聊面板查询失败(${cRes.ok ? '返回缺少 records 数组' : (cRes.err?.human ?? '未知')})`);
+        }
+        if (!gValid && !cValid) {
+          existingPanels = undefined;
+          panelsFetchNote = `现有面板拉取失败（${fails.join('；')}），当前配置未知，请先调用 qq_panel_manage(action="list_panels") 核实，切勿假设当前无面板。`;
+        } else {
+          const toDetail = list.filter((p) => p.scope === scope && p.target_type === 'specific').slice(0, 10);
+          let detailFails = 0;
+          await Promise.all(toDetail.map(async (p) => {
+            const det = await api.getPanel(p.panel_id);
+            if (det.ok && det.data) {
+              p.group_openids = det.data.group_openids;
+              p.user_openids = det.data.user_openids;
+            } else {
+              detailFails += 1;
+            }
+          }));
+          existingPanels = list;
+          const notes = [...fails];
+          if (detailFails > 0) notes.push(`${detailFails} 个 specific 面板的绑定详情未拉取到`);
+          if (notes.length > 0) panelsFetchNote = `快照不完整（${notes.join('；')}），修改前请用 qq_panel_manage 核实。`;
+        }
+      } catch (err) {
+        existingPanels = undefined;
+        panelsFetchNote = `拉取现有面板异常（${err instanceof Error ? err.message : String(err)}），现有配置未知，请先调用 qq_panel_manage(action="list_panels") 核实。`;
+      }
+    }
+
+    // 确认运行实例仍在线后再登记按会话工具，并把单回合面板授权严格绑定到本次实际派发的回合
+    if (!managersOf().includes(mgr)) {
+      return { ok: false, msg: `实例「${realNs}」在准备期间已下线，已中止唤醒` };
+    }
+    const hadToolBefore = mgrAny.hasPanelToolForPeer?.(scope, pid) === true;
+    const toolEnabled = mgrAny.enablePanelToolForPeer?.(scope, pid) === true;
+    const leaseGen = mgrAny.getPanelToolLeaseGen?.(scope, pid);
+
+    const guide = buildPanelGuidePrompt({
+      ns: realNs,
+      scope,
+      peerId: pid,
+      commands: getCommandCatalog(realNs),
+      existingPanels,
+      panelsFetchNote,
+      requirement: String(requirement ?? '').trim(),
+    });
+
+    const owners = Array.isArray(cfg.groupAdmin?.owners)
+      ? cfg.groupAdmin!.owners!.map((x) => String(x ?? '').trim()).filter(Boolean)
+      : [];
+    const now = new Date();
+    const pad = (n: number): string => String(n).padStart(2, '0');
+    const ts = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
+    // 私聊 senderId 必须固定为所选对象的 pid（peerOfMessage 靠 senderId 定位私聊目标），绝不能用 owners[0] 替代！
+    const fakeMsg = {
+      kind: scope,
+      senderId: scope === 'c2c' ? pid : (owners[0] || 'master'),
+      senderName: '指令面板配置',
+      content: `[面板任务 ${ts}] ${guide}`,
+      messageId: '',
+      timestamp: now.toISOString(),
+      groupOpenid: scope === 'group' ? pid : undefined,
+      msgType: 0,
+      attachments: undefined,
+    };
+    const noop = (): void => {};
+    const logger = { info: noop, warn: noop, debug: noop, error: noop } as unknown as Parameters<typeof handleInbound>[3];
+    const inboundResult: { dispatched: boolean; reason?: string } = { dispatched: false };
+    try {
+      await handleInbound(fakeMsg, mgr, cfg as Parameters<typeof handleInbound>[2], logger, {
+        qqInboundForceWake: true,
+        qqInboundForceWakeReason: 'panel-task',
+        qqInboundPanelAuthorized: true,
+        qqInboundResult: inboundResult,
+      });
+    } catch (err) {
+      if (!hadToolBefore) mgrAny.revokePanelToolForPeer?.(scope, pid, leaseGen);
+      throw err;
+    }
+    if (!inboundResult.dispatched) {
+      if (!hadToolBefore) mgrAny.revokePanelToolForPeer?.(scope, pid, leaseGen);
+      const reasonMsg = (inboundResult.reason === 'busy-non-owner' || inboundResult.reason === 'busy')
+        ? '当前会话正忙，请等本轮结束后再点「让 AI 帮配」'
+        : `未能派发到目标会话（${inboundResult.reason || '会话未就绪'}），已取消本次面板授权`;
+      return { ok: false, toolEnabled: false, msg: reasonMsg };
+    }
+    return {
+      ok: true,
+      toolEnabled,
+      msg: `已为实例「${realNs}」的${scope === 'group' ? '群' : '私聊'} …${pid.slice(-6)} ${toolEnabled ? '启用 qq_panel_manage 工具' : '登记工具（将在建会话时挂载）'}并唤醒 AI 回合 ✧`,
+    };
+  } catch (e) {
+    return { ok: false, msg: `唤醒异常（若此前已登记工具，下次该会话由主人触发仍可用）: ${e instanceof Error ? e.message : String(e)}` };
+  }
 }
 
 /** 每个 agentCtx 已注册的上下文工具 disposer（WeakMap：多会话互不影响） */

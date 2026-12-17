@@ -131,6 +131,20 @@ export function mapErrHuman(code: string | number, gateHuman?: string): string {
     '40034004': '富媒体转存失败(平台没能下载你的 URL): 换可直连的直链, 或改用本地文件上传后重试',
     '304080': 'file_info 无效/已过期: 重新上传文件再发(带 ttl)',
     '304064': '订阅消息未授权: 需用户先授权订阅',
+    '40030001': '指令面板/菜单参数错误: 检查字段格式、类型和长度限制',
+    '40030006': '指令面板不存在: 检查 panel_id 是否已被删除',
+    '40030008': 'URL 格式错误: 链接必须以 https:// 开头',
+    '40030009': '指令面板操作进行中(并发冲突): 稍等 1~2 秒重试',
+    '40030011': '生效场景不合法: scope 仅支持 c2c / group / channel / dm',
+    '40030012': '生效范围不合法: target_type 仅支持 all / specific(频道仅支持 all)',
+    '40030013': '超出数量限制: 每机器人最多 20 个面板、每面板最多 20 项、单次最多绑定 20 个目标、自定义菜单最多 10 项',
+    '40030014': '菜单类型不合法: 仅支持 switch / send_message / link / menu',
+    '40030015': '面板元素类型不合法: 仅支持 command / link',
+    '40030016': '必填字段缺失: 检查面板/菜单必填项',
+    '40030017': '操作类型不合法: op 仅支持 add / del',
+    '40030018': '当前场景不支持此操作: 检查 scope 与目标字段是否匹配',
+    '40030020': '内容存在安全风险: 请修改面板/菜单文案后重试',
+    '40030021': '全局面板(target_type=all)不支持绑定指定群/用户: 请改用 specific 面板',
   };
   const hit = table[c] ?? table[String(Number(c))];
   if (hit) return hit;
@@ -197,6 +211,95 @@ export interface BotGroupState {
   member_role?: 'member' | 'admin' | 'owner' | string;
   /** 2026-12-11 官方新增：管理员权限项及群主授权状态 */
   admin_permissions?: Array<{ permission?: string; group_authorized?: boolean }>;
+}
+
+/** 官方指令面板（/v2/panels）类型定义 */
+export type PanelScope = 'c2c' | 'group' | 'channel' | 'dm';
+export type PanelTargetType = 'all' | 'specific';
+
+export interface PanelItem {
+  type: 'command' | 'link';
+  /** 最多 14 字符（约 7 汉字）；type=command 时点击后填入聊天输入框 */
+  name: string;
+  /** 最多 30 字符（约 15 汉字） */
+  desc?: string;
+  /** true 时仅群/频道管理员可点击 */
+  only_admin?: boolean;
+  /** 仅 type=link 有效，必须 https:// 开头 */
+  link?: string;
+}
+
+export interface PanelConfig {
+  items: PanelItem[];
+  /** 开发者备注，最多 255 字符，不对用户展示 */
+  remark?: string;
+  version?: number;
+}
+
+export interface PanelRecord {
+  panel_id: string;
+  scope: PanelScope;
+  target_type: PanelTargetType;
+  panel: PanelConfig;
+  created_at?: string;
+  updated_at?: string;
+  version?: number;
+  user_openids?: string[];
+  group_openids?: string[];
+}
+
+export interface PanelListResult {
+  records: PanelRecord[];
+  next_cursor?: string;
+  is_end?: boolean;
+}
+
+/** 官方全局自定义菜单（/v2/menu，仅 C2C 全局生效）类型定义 */
+export interface MenuSubItem {
+  name: string;
+  type: 'send_message' | 'link';
+  send_message?: string;
+  link?: string;
+}
+
+export interface MenuSwitch {
+  switch_id: string;
+  default?: boolean;
+}
+
+export interface MenuItem {
+  name: string;
+  type: 'switch' | 'send_message' | 'link' | 'menu';
+  send_message?: string;
+  link?: string;
+  switch?: MenuSwitch;
+  sub_menu_items?: MenuSubItem[];
+}
+
+export interface MenuConfig {
+  items: MenuItem[];
+}
+
+export interface MenuResponse {
+  version?: number;
+  menu?: MenuConfig;
+}
+
+/** 官方 GET /v2/groups/{group_openid}/announces（2026-12-11 新增） */
+export interface GroupAnnouncement {
+  content?: string;
+  publish_time?: string;
+  pinned?: boolean;
+  publisher_openid?: string;
+  publisher_name?: string;
+  read_count?: number;
+  images?: string[];
+  type?: 'announcement' | 'instruction' | string;
+}
+
+export interface GroupAnnouncesResult {
+  announces: GroupAnnouncement[];
+  next_cursor?: string;
 }
 
 const BOT_STATE_CACHE_TTL_MS = 5 * 60_000;
@@ -470,7 +573,7 @@ export class GroupAdminClient {
    *   未开放的接口会走官方错误码（如 11253），调用方自己看 err.code 判定。
    *   path 也不做白名单（模块是主人自己写的代码，沙箱边界不在这一层）。
    */
-  async apiCall(method: 'GET' | 'POST' | 'PATCH' | 'DELETE', path: string, body?: unknown): Promise<ApiResult<unknown>> {
+  async apiCall(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string, body?: unknown): Promise<ApiResult<unknown>> {
     const p = String(path || '').trim();
     if (!p.startsWith('/')) {
       return { ok: false, err: { code: 'BAD_PATH', human: 'path 必须以 / 开头（不含 host），例如 /v2/groups/{gid}/members/{mid}' } };
@@ -918,6 +1021,94 @@ export class GroupAdminClient {
     // 官方文档提示：URL 中的 interaction_id 不带 "INTERACTION_CREATE:" 前缀
     const id = rawId.startsWith('INTERACTION_CREATE:') ? rawId.slice('INTERACTION_CREATE:'.length) : rawId;
     return this.call('PUT', `/interactions/${encodeURIComponent(id)}`, { code }, { maxRetries: 0, timeoutMs: 2500 });
+  }
+
+  /**
+   * 查询群公告列表（GET /v2/groups/{group_openid}/announces，2026-12-11 新增，30 QPS）。
+   * 返回公告与入群须知合并列表，支持 cursor 分页（limit 默认 10，最大 50）。
+   */
+  async getGroupAnnounces(
+    gid: string,
+    opts?: { cursor?: string; limit?: number },
+  ): Promise<ApiResult<GroupAnnouncesResult>> {
+    const id = String(gid ?? '').trim();
+    if (!id) return { ok: false, err: { code: 'INVALID_GID', human: '缺少 group_openid' } };
+    const qs = new URLSearchParams();
+    if (opts?.cursor) qs.set('cursor', String(opts.cursor));
+    if (opts?.limit !== undefined && Number.isFinite(opts.limit)) {
+      qs.set('limit', String(Math.max(1, Math.min(50, Math.round(opts.limit)))));
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.call<GroupAnnouncesResult>('GET', `/v2/groups/${encodeURIComponent(id)}/announces${suffix}`);
+  }
+
+  // ── 指令面板（/v2/panels）与全局自定义菜单（/v2/menu）────────────────────
+
+  /** 分页查询指定场景下的指令面板列表（GET /v2/panels，30 QPM） */
+  async listPanels(
+    scope: PanelScope,
+    opts?: { cursor?: string; limit?: number },
+  ): Promise<ApiResult<PanelListResult>> {
+    const sc = String(scope ?? '').trim();
+    if (!sc) return { ok: false, err: { code: 'INVALID_SCOPE', human: '缺少 scope（c2c/group/channel/dm）' } };
+    const qs = new URLSearchParams({ scope: sc });
+    if (opts?.cursor) qs.set('cursor', String(opts.cursor));
+    if (opts?.limit !== undefined && Number.isFinite(opts.limit)) {
+      qs.set('limit', String(Math.max(1, Math.min(50, Math.round(opts.limit)))));
+    }
+    return this.call<PanelListResult>('GET', `/v2/panels?${qs.toString()}`);
+  }
+
+  /** 查询指令面板完整详情（含关联的 user_openids / group_openids，GET /v2/panels/{panel_id}，30 QPM） */
+  async getPanel(panelId: string): Promise<ApiResult<PanelRecord>> {
+    const id = String(panelId ?? '').trim();
+    if (!id) return { ok: false, err: { code: 'INVALID_PANEL_ID', human: '缺少 panel_id' } };
+    return this.call<PanelRecord>('GET', `/v2/panels/${encodeURIComponent(id)}`);
+  }
+
+  /** 创建指令面板（POST /v2/panels，10 QPM；每 Bot 最多 20 个面板，每面板最多 20 项） */
+  async createPanel(body: {
+    scope: PanelScope;
+    target_type?: PanelTargetType;
+    user_openids?: string[];
+    group_openids?: string[];
+    panel: PanelConfig;
+  }): Promise<ApiResult<{ panel_id: string }>> {
+    return this.call<{ panel_id: string }>('POST', '/v2/panels', body);
+  }
+
+  /** 修改指令面板内容与备注（PUT /v2/panels/{panel_id}，10 QPM；不影响已关联的群/用户列表） */
+  async updatePanel(panelId: string, panel: PanelConfig): Promise<ApiResult<{ version?: number }>> {
+    const id = String(panelId ?? '').trim();
+    if (!id) return { ok: false, err: { code: 'INVALID_PANEL_ID', human: '缺少 panel_id' } };
+    return this.call<{ version?: number }>('PUT', `/v2/panels/${encodeURIComponent(id)}`, { panel });
+  }
+
+  /** 删除指令面板（DELETE /v2/panels/{panel_id}，10 QPM） */
+  async deletePanel(panelId: string): Promise<ApiResult<Record<string, unknown>>> {
+    const id = String(panelId ?? '').trim();
+    if (!id) return { ok: false, err: { code: 'INVALID_PANEL_ID', human: '缺少 panel_id' } };
+    return this.call<Record<string, unknown>>('DELETE', `/v2/panels/${encodeURIComponent(id)}`);
+  }
+
+  /** 增删 specific 指令面板关联的群/用户（PUT /v2/panels/{panel_id}/target，60 QPM；单次最多 20 个） */
+  async updatePanelTargets(
+    panelId: string,
+    body: { op: 'add' | 'del'; user_openids?: string[]; group_openids?: string[] },
+  ): Promise<ApiResult<Record<string, unknown>>> {
+    const id = String(panelId ?? '').trim();
+    if (!id) return { ok: false, err: { code: 'INVALID_PANEL_ID', human: '缺少 panel_id' } };
+    return this.call<Record<string, unknown>>('PUT', `/v2/panels/${encodeURIComponent(id)}/target`, body);
+  }
+
+  /** 查询全局自定义菜单（GET /v2/menu，30 QPM，仅 C2C 全局生效） */
+  async getMenu(): Promise<ApiResult<MenuResponse>> {
+    return this.call<MenuResponse>('GET', '/v2/menu');
+  }
+
+  /** 修改全局自定义菜单（PUT /v2/menu，5 QPM，仅 C2C 全局生效，最多 10 项） */
+  async updateMenu(menu: MenuConfig): Promise<ApiResult<{ version?: number }>> {
+    return this.call<{ version?: number }>('PUT', '/v2/menu', { menu });
   }
 
 }

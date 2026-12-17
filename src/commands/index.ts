@@ -17,6 +17,7 @@ import { permissionCommand } from './permission.js';
 import { botplayCommand } from './botplay.js';
 import { injectCommand } from './inject.js';
 import { botRestartCommand, botExitCommand } from './exit.js';
+import { panelCommand } from './panel.js';
 import { withOwnerOnly } from './auth.js';
 
 /**
@@ -65,6 +66,8 @@ export function buildCommandList(deps: CommandDeps): SlashCommand[] {
     stopCommand(),
     // 开发: 工具热刷新
     toolsReloadCommand(deps),
+    // 指令面板 AI 助手: 按需给本会话注册 qq_panel_manage 工具并注入配置指南(仅主人)
+    withOwnerOnly(panelCommand(deps), deps.config, deps.logger),
   ];
 
   // help 需要访问完整列表（含自身），通过闭包惰性引用

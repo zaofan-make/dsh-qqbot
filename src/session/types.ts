@@ -127,6 +127,12 @@ export interface SessionRecord {
    *      （不维护与宿主平行的影子 FIFO 队列，避免任何溢出、漏登记或异步乱序错配提权）。
    */
   turnSenderId?: string;
+  /**
+   * 本回合是否为已验证的指令面板配置回合（仅由 Dock `askAiToConfigurePanels`、主人 `/panel` 文本或按钮命令
+   * 在真正派发回合那一刻同步置 `true`；回合结束 `clearTurnActive`、取消、换代 `/new`/`fork`、
+   * 后台定时 `injectToPeer`、或新开普通非面板回合时一律归零 `false`，严格单回合绑定，永不泄漏给后续回合）。
+   */
+  panelTurnAuthorized?: boolean;
   /** LLM 回合进行中标记: 入站预占位或出站事件期间=true, turn/end 复位 → debounce 见它忙就把新消息全攒着 */
   turnActive?: boolean;
   /**

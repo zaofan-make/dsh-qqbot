@@ -30,6 +30,7 @@ import type { ImQQBotConfig } from '../config.js';
 import { FIXED_CHANNEL_CONTEXT, REFERENCE_CONTEXT } from '../config.js';
 import { LATEX_HINT_BLOCK } from '../config.js';
 import { describeSessionKind, buildSessionKindHint } from '../features/session-kind.js';
+import { ensurePanelToolOnAgent } from '../features/panel-manager.js';
 import { takePendingMemo, recallLines } from '../features/people-memo.js';
 import { isContextlessActive, contextlessSmartOf, contextlessMemoMaxOf, contextlessWindowOf, getContextless, listContextless } from '../features/contextless-store.js';
 import { contextlessSegmentOf, contextlessSegmentKeepOf, contextlessSegmentScoreMinOf } from '../features/contextless-store.js';
@@ -261,8 +262,6 @@ export class SessionManager {
   private readonly modelResolver: ModelResolver;
   /** QQ 通道发送能力(由 bootstrap 注入)；仅作为 qqChannel service 暴露给通道工具，不在此注册工具 */
   private channelSender: QQBotSender | undefined;
-  /** 最近一次 setup 收到的 agent ctx(工具自愈用；getOrCreate 完成后读走并清空) */
-  private lastSetupCtx: Context | undefined;
   /** 群守则热更新: 每次 system prompt 渲染现读 settings.yaml(SettingsReader fresh 模式) */
   private liveSettingsReader: SettingsReader | undefined;
   /** 需求 A · POC：工具 Schema 精简包装的 disposer（按 agentCtx 存；WeakMap ⇒ 多实例隔离 + 不泄漏） */
@@ -1508,7 +1507,6 @@ export class SessionManager {
       this.channelSender === undefined
         ? undefined
         : (agentCtx: Context) => {
-            this.lastSetupCtx = agentCtx;
             try {
               (agentCtx as { provide?: (n: string, v: unknown) => unknown }).provide?.('qqChannel', {
                 manager: this,
@@ -1699,6 +1697,19 @@ export class SessionManager {
     let handle: DshAgentHandle | undefined;
     let agentPreset: string | undefined;
     let createdInWantCwd = false;
+    // 每次 getOrCreate 调用私有的 setup ctx 捕获，避免并发建会话交错写坏实例级共享字段（CWE-362）
+    let localSetupCtx: Context | undefined;
+    const captureSetup = (
+      baseSetup: ((agentCtx: Context) => void | Promise<void>) | undefined,
+      slim: Parameters<SessionManager['gateSetup']>[1],
+    ): ((agentCtx: Context) => void | Promise<void>) | undefined => {
+      if (!baseSetup) return undefined;
+      const gated = this.gateSetup(baseSetup, slim);
+      return async (agentCtx: Context): Promise<void> => {
+        localSetupCtx = agentCtx;
+        if (gated) await gated(agentCtx);
+      };
+    };
 
     const live = this.agents.get(sessionId);
     if (live) {
@@ -1721,7 +1732,7 @@ export class SessionManager {
         const resumed = await this.agents.resume({
           resumeSessionId: sessionId,
           ...(resumeRoute ? { agentOptions: this.toAgentOptions(resumeRoute) } : {}),
-          ...(composed.setup ? { setup: this.gateSetup(composed.setup, this.slimBindingOf(sessionId)) } : {}),
+          ...(composed.setup ? { setup: captureSetup(composed.setup, this.slimBindingOf(sessionId)) } : {}),
         });
         agent = resumed.agent;
         handle = resumed;
@@ -1742,6 +1753,7 @@ export class SessionManager {
         const resumeMsg = resumeErr instanceof Error ? resumeErr.message : String(resumeErr);
         this.logger.warn(`resume 失败(改走 create): key=${key} sessionId=${sessionId} err=${resumeMsg}`);
         try {
+          localSetupCtx = undefined;
           const created = await this.agents.create({
             sessionId,
             meta: {
@@ -1749,7 +1761,7 @@ export class SessionManager {
               ...(agentPreset ? { agentPreset } : {}),
             },
             ...(route ? { agentOptions: this.toAgentOptions(route) } : {}),
-            ...(composed.setup ? { setup: this.gateSetup(composed.setup, slimPlan) } : {}),
+            ...(composed.setup ? { setup: captureSetup(composed.setup, slimPlan) } : {}),
           });
           agent = created.agent;
           // ★ 2026-11-27：agentOptions 之外再显式写一次强度（新宿主按 agent.model.select 走每轮下发）
@@ -1771,6 +1783,7 @@ export class SessionManager {
           //   **禁止**在代次检查前写入 modelResolver.setSessionId —— 否则并发的延迟 fresh 切模型
           //   已确认的新会话 ID F 会被过期恢复覆写丢失！代次检查通过后会在提交处统一发布。
           sessionId = rotated;
+          localSetupCtx = undefined;
           const created2 = await this.agents.create({
             sessionId: rotated,
             meta: {
@@ -1778,7 +1791,7 @@ export class SessionManager {
               ...(agentPreset ? { agentPreset } : {}),
             },
             ...(route ? { agentOptions: this.toAgentOptions(route) } : {}),
-            ...(composed.setup ? { setup: this.gateSetup(composed.setup, slimPlan) } : {}),
+            ...(composed.setup ? { setup: captureSetup(composed.setup, slimPlan) } : {}),
           });
           agent = created2.agent;
           this.applyModelRoute(agent, route, 'create-effort');
@@ -1795,6 +1808,7 @@ export class SessionManager {
     // ★★ 4.2（第二版修正）：归档挪到**代次校验通过之后**（见下）——
     //   否则一个被判过期的 forceNew 仍会把正在用的旧档归档。
 
+    const ownAgentCtx = localSetupCtx ?? ((agent as { ctx?: Context } | undefined)?.ctx);
     const record: SessionRecord = {
       sessionKey: key,
       sessionId,
@@ -1806,11 +1820,10 @@ export class SessionManager {
       senderId,
       lastActivity: Date.now(),
       agentPreset,
-      // 自愈用：setup 若正常跑到 channelSetup，此处拿到 agent ctx 且标记已装载
-      agentCtx: this.lastSetupCtx,
-      channelToolsReady: (this.lastSetupCtx as unknown as { [k: symbol]: unknown } | undefined)?.[CTX_TOOLS_READY] === true,
+      // 自愈用：使用本次创建私有的 localSetupCtx（不再读跨 await 共享的 lastSetupCtx）
+      agentCtx: ownAgentCtx,
+      channelToolsReady: (ownAgentCtx as unknown as { [k: symbol]: unknown } | undefined)?.[CTX_TOOLS_READY] === true,
     };
-    this.lastSetupCtx = undefined;
 
     // ★★ 4.2：**写回前先核对代次**（详见 entryEpoch 注释）。
     //   不一致 ⇒ 本次创建已过期：拆掉自己建的句柄，返回当前在册的那份（绝不覆盖）。
@@ -1935,11 +1948,169 @@ export class SessionManager {
       //   不碰 context_compact/drop/memo —— 那三个原先只在 agent/inbox/claimed 注册，
       //   而"建会话"不是消息 claim ⇒ 事件不触发 ⇒ 工具永远不挂到重启。这里同点位补一次。
       try { this.syncScopedToolsOnClaim(record.agent); } catch { /* 失败不影响建会话 */ }
+      try { this.attachPanelToolIfEnabled(record); } catch { /* 失败不影响建会话 */ }
     } catch { /* 注册失败不影响建会话 */ }
 
 
 
     return record;
+  }
+
+  /** `qq_panel_manage` 滑动空闲过期时间：5 分钟无调用即永久失效，需主人再次通过 Dock 或 /panel 触发注册 */
+  static readonly PANEL_TOOL_IDLE_TTL_MS = 5 * 60_000;
+  /** 按会话记录的面板工具滑动租约（带单调代次 gen 与在途计数 inFlight，防并发回滚误删与跨代误续期） */
+  private readonly panelToolLeases = new Map<string, { gen: number; expiresAt: number; inFlight: number }>();
+  private panelLeaseSeq = 0;
+
+  /** 获取当前有效租约代次（>0 表示未过期；过期且无在途调用时自动清理并返回 0） */
+  getPanelToolLeaseGen(scope: 'group' | 'c2c', peerId: string): number {
+    const sc: 'group' | 'c2c' = scope === 'c2c' ? 'c2c' : 'group';
+    const pid = String(peerId ?? '').trim();
+    if (!pid) return 0;
+    const pk = `${sc}:${pid}`;
+    const lease = this.panelToolLeases.get(pk);
+    if (!lease) return 0;
+    if (lease.expiresAt <= Date.now()) {
+      if (lease.inFlight <= 0) this.panelToolLeases.delete(pk);
+      return 0;
+    }
+    return lease.gen;
+  }
+
+  /** 查询该会话是否仍处于有效的 5 分钟面板工具租约内（过期自动清理并返回 false；用于拒绝新工具调用） */
+  hasPanelToolForPeer(scope: 'group' | 'c2c', peerId: string): boolean {
+    return this.getPanelToolLeaseGen(scope, peerId) > 0;
+  }
+
+  /** 查询该会话是否仍持有未过期或在途（inFlight > 0）的面板租约（供插话隔离与权限校验共用，跨到期点不提前解除隔离） */
+  hasActiveOrInFlightPanelLease(scope: 'group' | 'c2c', peerId: string): boolean {
+    const sc: 'group' | 'c2c' = scope === 'c2c' ? 'c2c' : 'group';
+    const pid = String(peerId ?? '').trim();
+    if (!pid) return false;
+    const pk = `${sc}:${pid}`;
+    const lease = this.panelToolLeases.get(pk);
+    if (!lease) return false;
+    if (lease.expiresAt <= Date.now() && lease.inFlight <= 0) {
+      this.panelToolLeases.delete(pk);
+      return false;
+    }
+    return true;
+  }
+
+  /** 进入一次 `qq_panel_manage` 调用：校验未过期后返回其租约代次并递增在途计数 */
+  enterPanelToolCall(scope: 'group' | 'c2c', peerId: string): number {
+    const sc: 'group' | 'c2c' = scope === 'c2c' ? 'c2c' : 'group';
+    const pid = String(peerId ?? '').trim();
+    if (!pid) return 0;
+    const pk = `${sc}:${pid}`;
+    const lease = this.panelToolLeases.get(pk);
+    if (!lease) return 0;
+    if (lease.expiresAt <= Date.now()) {
+      if (lease.inFlight <= 0) this.panelToolLeases.delete(pk);
+      return 0;
+    }
+    lease.inFlight += 1;
+    return lease.gen;
+  }
+
+  /** 离开一次 `qq_panel_manage` 调用：释放指定代次的在途计数，且仅当仍为同一代次租约时续期 5 分钟 */
+  leavePanelToolCall(
+    scope: 'group' | 'c2c',
+    peerId: string,
+    expectedGen: number,
+    shouldExtend: boolean,
+    ttlMs = SessionManager.PANEL_TOOL_IDLE_TTL_MS,
+  ): void {
+    const sc: 'group' | 'c2c' = scope === 'c2c' ? 'c2c' : 'group';
+    const pid = String(peerId ?? '').trim();
+    if (!pid || expectedGen <= 0) return;
+    const pk = `${sc}:${pid}`;
+    const lease = this.panelToolLeases.get(pk);
+    if (!lease || lease.gen !== expectedGen) return;
+    lease.inFlight = Math.max(0, lease.inFlight - 1);
+    if (shouldExtend) {
+      lease.expiresAt = Date.now() + Math.max(1_000, ttlMs);
+    } else if (lease.expiresAt <= Date.now() && lease.inFlight <= 0) {
+      this.panelToolLeases.delete(pk);
+    }
+  }
+
+  /** 每次 `qq_panel_manage` 调用完成后重置 5 分钟滑动计时器（兼容旧调用方） */
+  touchPanelToolLease(scope: 'group' | 'c2c', peerId: string, ttlMs = SessionManager.PANEL_TOOL_IDLE_TTL_MS): void {
+    const sc: 'group' | 'c2c' = scope === 'c2c' ? 'c2c' : 'group';
+    const pid = String(peerId ?? '').trim();
+    if (!pid) return;
+    const lease = this.panelToolLeases.get(`${sc}:${pid}`);
+    if (!lease || lease.expiresAt <= Date.now()) return;
+    lease.expiresAt = Date.now() + Math.max(1_000, ttlMs);
+  }
+
+  /** 回滚刚登记但唤醒失败的面板工具租约（传入 expectedGen 时仅撤回同代次租约，绝不误删并发新请求刷新的租约） */
+  revokePanelToolForPeer(scope: 'group' | 'c2c', peerId: string, expectedGen?: number): void {
+    const sc: 'group' | 'c2c' = scope === 'c2c' ? 'c2c' : 'group';
+    const pid = String(peerId ?? '').trim();
+    if (!pid) return;
+    const pk = `${sc}:${pid}`;
+    if (expectedGen !== undefined) {
+      const cur = this.panelToolLeases.get(pk);
+      if (!cur || cur.gen !== expectedGen) return;
+    }
+    this.panelToolLeases.delete(pk);
+  }
+
+  /**
+   * 实时校验当前回合是否有权执行 `qq_panel_manage` 的远端读写操作（fail-closed）：
+   *  0. 首先校验 5 分钟滑动租约仍在有效期内或在途（`hasActiveOrInFlightPanelLease`）；
+   *  1. 若绑定了 `boundSessionId`，必须与当前活跃会话 `rec.sessionId` 一致（防止被替换的旧档重新领取后借新会话授权）；
+   *  2. 仅认回合启动时绑定的 `record.panelTurnAuthorized === true`（彻底杜绝普通群友回合中途被混合批次插话升级为面板特权回合）；
+   *  3. 其余（空 actor、定时任务、后台唤醒、普通群成员、回合已结束）→ 一律拒绝。
+   */
+  isPanelManageAuthorized(scope: 'group' | 'c2c', peerId: string, boundSessionId?: string): boolean {
+    const sc: 'group' | 'c2c' = scope === 'c2c' ? 'c2c' : 'group';
+    const pid = String(peerId ?? '').trim();
+    if (!pid) return false;
+    if (!this.hasActiveOrInFlightPanelLease(sc, pid)) return false;
+    const rec = this.findByPeer(sc, pid) as { sessionId?: string; panelTurnAuthorized?: boolean } | undefined;
+    if (!rec) return false;
+    if (boundSessionId && rec.sessionId && String(rec.sessionId) !== boundSessionId) return false;
+    return rec.panelTurnAuthorized === true;
+  }
+
+  /** 按会话启用一次 `qq_panel_manage` 工具并开启新一轮 5 分钟滑动租约（仅当会话已在内存并挂载成功时返回 true；否则登记待建会话时挂载并返回 false） */
+  enablePanelToolForPeer(scope: 'group' | 'c2c', peerId: string, ttlMs = SessionManager.PANEL_TOOL_IDLE_TTL_MS): boolean {
+    const sc: 'group' | 'c2c' = scope === 'c2c' ? 'c2c' : 'group';
+    const pid = String(peerId ?? '').trim();
+    if (!pid) return false;
+    const pk = `${sc}:${pid}`;
+    const gen = ++this.panelLeaseSeq;
+    this.panelToolLeases.set(pk, { gen, expiresAt: Date.now() + Math.max(1_000, ttlMs), inFlight: 0 });
+    const rec = this.findByPeer(sc, pid);
+    if (!rec) return false; // 会话尚未建好，getOrCreate / claimed 时自动挂上
+    return this.attachPanelToolIfEnabled(rec);
+  }
+
+  private attachPanelToolIfEnabled(
+    rec: { scope?: string; peerId?: string; sessionId?: string; agent?: unknown; agentCtx?: unknown } | undefined,
+    extraCtx?: unknown,
+  ): boolean {
+    if (!rec) return false;
+    const sc: 'group' | 'c2c' = rec.scope === 'c2c' ? 'c2c' : 'group';
+    const pid = String(rec.peerId ?? '').trim();
+    if (!pid || !this.hasPanelToolForPeer(sc, pid)) return false;
+    const boundSessionId = String(rec.sessionId ?? '').trim() || undefined;
+    const ns = String(this.config.settingsNs ?? '').trim() || 'im-qqbot';
+    const agCtx = (rec.agent as { ctx?: unknown } | undefined)?.ctx;
+    // 严格确保只向属于本 agent 的 ctx 注册（若 agCtx 已知且与 rec.agentCtx 不同，不往可疑旧 ctx 写）
+    const safeRecCtx = (!agCtx || rec.agentCtx === agCtx) ? rec.agentCtx : undefined;
+    return ensurePanelToolOnAgent([extraCtx, agCtx, safeRecCtx], {
+      ns,
+      scope: sc,
+      peerId: pid,
+      getApiClient: () => this.mediaApi ?? this.groupAdmin,
+      enterLeaseCall: () => this.enterPanelToolCall(sc, pid),
+      leaveLeaseCall: (gen, shouldExtend) => this.leavePanelToolCall(sc, pid, gen, shouldExtend),
+      isAuthorized: () => this.isPanelManageAuthorized(sc, pid, boundSessionId),
+    });
   }
 
   /**
@@ -2505,6 +2676,21 @@ export class SessionManager {
           if (recC?.agentCtx && recC.agentCtx !== ctxC) {
             void mountChannelTools(recC.agentCtx as never, { dataRoot: this.resolveDataRootSmart(), cwd: String(this.config.cwd ?? ''), config: this.config });
           }
+          try {
+            if (recC) {
+              this.attachPanelToolIfEnabled(recC as never, ctxC);
+            } else if (sidC) {
+              // 空闲回收后经宿主 WebUI 恢复的会话不在 this.sessions 中：按 sessionId 反查本实例 sessionKey 恢复面板工具
+              const skC = this.sessionKeyOfSession(sidC);
+              const km = /^qqbot:[^:]+:(group|c2c):(.+)$/.exec(skC);
+              if (km) {
+                const peerC = String(km[2] ?? '').replace(/@[0-9a-f-]{8,}$/i, '');
+                if (peerC && this.currentSessionId(skC) === sidC) {
+                  this.attachPanelToolIfEnabled({ scope: km[1], peerId: peerC, sessionId: sidC, agent: agent0 }, ctxC);
+                }
+              }
+            }
+          } catch { /* ignore */ }
         }
       } catch { /* ignore */ }
     });
@@ -3783,14 +3969,22 @@ export class SessionManager {
             _kindParts.peerId,
             recMemo ? (recMemo as { peerName?: string }).peerName : undefined,
           );
+          // 群聊同步附带缓存的 bot_state（角色 / 3 项管理员授权 / 收消息模式 / 主动推送）；
+          // 未命中缓存时后台异步预取，绝不在当前回合等网络；权限事件到达时 bootstrap 会失效缓存自动刷新。
+          if (info.kind === 'group') {
+            const stateApi = this.mediaApi ?? this.groupAdmin;
+            const cachedState = stateApi?.peekBotState?.(_kindParts.peerId);
+            if (cachedState) {
+              info.botState = cachedState;
+            } else if (stateApi && typeof stateApi.getBotState === 'function') {
+              void stateApi.getBotState(_kindParts.peerId).catch(() => undefined);
+            }
+          }
           const _kindInBatch = (dec.messages as unknown[]).some((m) =>
             (m as { source?: { kind?: string } } | undefined)?.source?.kind === KIND);
-          // ★ 名字是**后来**才从 API 拿到的，首次注入往往是"群名未取到"。
-          //   所以判重不只看"有没有注入过"，还要看**有没有注入过带名字的版本**：
-          //   现在拿到名字了就再补一条（之后不再重复）。
-          // ★ CodeRabbit：判重只看**最新一条**会话类型提示。
-          //   名字变来变去（甲 → 乙 → 甲）时，扫任意一条命中会让"最新的乙"继续留在上下文里，
-          //   模型看到的群名就是过期的。所以扫完全部，留下最后一条的文本再比。
+          // ★ 名字与群内状态（bot_state）可能是异步预取或角色变更后才更新的。
+          //   判重只看最新一条会话类型提示：只要当前生成的 desiredHint 文本与最新一条一致就不重复注，
+          //   名字或群角色/权限发生变化时才补注一条（既保 Prefix Cache，又能让 AI 及时感知最新状态）。
           let _lastHintText = '';
           if (agent?.session?.surface?.nodes && agent.session.eventAt) {
             for (const seq of agent.session.surface.nodes) {
@@ -3806,15 +4000,30 @@ export class SessionManager {
                   : '';
             }
           }
-          const need = info.name ? !_lastHintText.includes(info.name) : _lastHintText === '';
+          const desiredHint = buildSessionKindHint(info);
+          // 防缓存过期回退抖动：
+          //  ① 若上一条已包含群内状态且名字未变，仅因 5 分钟 TTL 过期暂时没拿到 botState 时不降级重注；
+          //  ② 若上一条已包含真实群名（群名「…），仅因 30 分钟群名缓存过期暂时 info.name='' 时不降级重注「群名未取到」。
+          const stateLineNow = info.botState ? desiredHint.split('\n').find((l) => l.startsWith('[群内状态]')) ?? '' : '';
+          const onlyStateCacheExpired = _lastHintText !== ''
+            && info.kind === 'group'
+            && !info.botState
+            && _lastHintText.includes('[群内状态]')
+            && (!info.name || _lastHintText.includes(`群名「${info.name}」`));
+          const onlyNameCacheExpired = _lastHintText !== ''
+            && info.kind === 'group'
+            && !info.name
+            && _lastHintText.includes('群名「')
+            && (!stateLineNow || _lastHintText.includes(stateLineNow));
+          const need = !onlyStateCacheExpired && !onlyNameCacheExpired && (_lastHintText === '' || !_lastHintText.includes(desiredHint));
           if (!_kindInBatch && need) {
             extraAll.push({
               role: 'user',
               id: randomUUID(),
-              content: [{ type: 'text', text: `<system-reminder>` + String.fromCharCode(10) + buildSessionKindHint(info) + String.fromCharCode(10) + `</system-reminder>` }],
+              content: [{ type: 'text', text: `<system-reminder>` + String.fromCharCode(10) + desiredHint + String.fromCharCode(10) + `</system-reminder>` }],
               source: { kind: KIND, form: 'instructions', ns },
             });
-            this.logger?.info?.(`[会话类型] 注入 kind=${info.kind}${info.name ? ` name=「${info.name}」` : ' name=(未取到)'} key=${_kindKey}`);
+            this.logger?.info?.(`[会话类型] 注入 kind=${info.kind}${info.name ? ` name=「${info.name}」` : ' name=(未取到)'}${info.botState?.member_role ? ` role=${info.botState.member_role}` : ''} key=${_kindKey}`);
           }
         }
         // ★★ 2026-11-27（主人在 `game` 工作区的会话里发现整段群守则被注入）：
@@ -3913,17 +4122,10 @@ export class SessionManager {
           }
         }
       } catch { /* slim 绑定失败不连累恢复 */ }
-      let handle;
-      try {
-        handle = await this.agents.resume({
-          resumeSessionId: sessionId,
-          ...(setup ? { setup } : {}),
-        }).catch(() => undefined);
-      } finally {
-        // ★ 复审修：setup 写的是实例级 this.lastSetupCtx，恢复完必须清 ——
-        //   否则紧接着 getOrCreate 命中 live 分支时，会把上一个会话的 ctx 记进当前 record。
-        this.lastSetupCtx = undefined;
-      }
+      const handle = await this.agents.resume({
+        resumeSessionId: sessionId,
+        ...(setup ? { setup } : {}),
+      }).catch(() => undefined);
       if (!handle) return undefined;
       this.logger.info(`resumeHostAgent: session=${sessionId.slice(0, 8)}… ok`);
       return { agent: handle.agent };
@@ -4010,7 +4212,10 @@ export class SessionManager {
       // ★ 2026-12-06（CodeRabbit 第八/九轮 Major）：定时/跨会话注入不赋予主人身份，
       //   按宿主真实发车标记 `turnDispatched` 判忙，投递后同步置 `turnDispatched=true`。
       const hostBusy = record.turnDispatched === true;
-      if (!hostBusy) record.turnSenderId = undefined;
+      if (!hostBusy) {
+        record.turnSenderId = undefined;
+        record.panelTurnAuthorized = false;
+      }
       record.agent.followup(message);
       markTurnDispatched(record, Date.now(), { refresh: !hostBusy });
       record.lastActivity = Date.now();

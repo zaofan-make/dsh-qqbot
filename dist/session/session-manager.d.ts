@@ -32,8 +32,6 @@ export declare class SessionManager {
     private readonly modelResolver;
     /** QQ 通道发送能力(由 bootstrap 注入)；仅作为 qqChannel service 暴露给通道工具，不在此注册工具 */
     private channelSender;
-    /** 最近一次 setup 收到的 agent ctx(工具自愈用；getOrCreate 完成后读走并清空) */
-    private lastSetupCtx;
     /** 群守则热更新: 每次 system prompt 渲染现读 settings.yaml(SettingsReader fresh 模式) */
     private liveSettingsReader;
     /** 需求 A · POC：工具 Schema 精简包装的 disposer（按 agentCtx 存；WeakMap ⇒ 多实例隔离 + 不泄漏） */
@@ -299,6 +297,36 @@ export declare class SessionManager {
     getOrCreate(scope: ChatScope, peerId: string, senderId: string, replyTarget: ReplyTarget, opts?: {
         forceNew?: boolean;
     }): Promise<SessionRecord>;
+    /** `qq_panel_manage` 滑动空闲过期时间：5 分钟无调用即永久失效，需主人再次通过 Dock 或 /panel 触发注册 */
+    static readonly PANEL_TOOL_IDLE_TTL_MS: number;
+    /** 按会话记录的面板工具滑动租约（带单调代次 gen 与在途计数 inFlight，防并发回滚误删与跨代误续期） */
+    private readonly panelToolLeases;
+    private panelLeaseSeq;
+    /** 获取当前有效租约代次（>0 表示未过期；过期且无在途调用时自动清理并返回 0） */
+    getPanelToolLeaseGen(scope: 'group' | 'c2c', peerId: string): number;
+    /** 查询该会话是否仍处于有效的 5 分钟面板工具租约内（过期自动清理并返回 false；用于拒绝新工具调用） */
+    hasPanelToolForPeer(scope: 'group' | 'c2c', peerId: string): boolean;
+    /** 查询该会话是否仍持有未过期或在途（inFlight > 0）的面板租约（供插话隔离与权限校验共用，跨到期点不提前解除隔离） */
+    hasActiveOrInFlightPanelLease(scope: 'group' | 'c2c', peerId: string): boolean;
+    /** 进入一次 `qq_panel_manage` 调用：校验未过期后返回其租约代次并递增在途计数 */
+    enterPanelToolCall(scope: 'group' | 'c2c', peerId: string): number;
+    /** 离开一次 `qq_panel_manage` 调用：释放指定代次的在途计数，且仅当仍为同一代次租约时续期 5 分钟 */
+    leavePanelToolCall(scope: 'group' | 'c2c', peerId: string, expectedGen: number, shouldExtend: boolean, ttlMs?: number): void;
+    /** 每次 `qq_panel_manage` 调用完成后重置 5 分钟滑动计时器（兼容旧调用方） */
+    touchPanelToolLease(scope: 'group' | 'c2c', peerId: string, ttlMs?: number): void;
+    /** 回滚刚登记但唤醒失败的面板工具租约（传入 expectedGen 时仅撤回同代次租约，绝不误删并发新请求刷新的租约） */
+    revokePanelToolForPeer(scope: 'group' | 'c2c', peerId: string, expectedGen?: number): void;
+    /**
+     * 实时校验当前回合是否有权执行 `qq_panel_manage` 的远端读写操作（fail-closed）：
+     *  0. 首先校验 5 分钟滑动租约仍在有效期内或在途（`hasActiveOrInFlightPanelLease`）；
+     *  1. 若绑定了 `boundSessionId`，必须与当前活跃会话 `rec.sessionId` 一致（防止被替换的旧档重新领取后借新会话授权）；
+     *  2. 仅认回合启动时绑定的 `record.panelTurnAuthorized === true`（彻底杜绝普通群友回合中途被混合批次插话升级为面板特权回合）；
+     *  3. 其余（空 actor、定时任务、后台唤醒、普通群成员、回合已结束）→ 一律拒绝。
+     */
+    isPanelManageAuthorized(scope: 'group' | 'c2c', peerId: string, boundSessionId?: string): boolean;
+    /** 按会话启用一次 `qq_panel_manage` 工具并开启新一轮 5 分钟滑动租约（仅当会话已在内存并挂载成功时返回 true；否则登记待建会话时挂载并返回 false） */
+    enablePanelToolForPeer(scope: 'group' | 'c2c', peerId: string, ttlMs?: number): boolean;
+    private attachPanelToolIfEnabled;
     /**
      * 2026-09-11: 把 QQ 侧 override 路由应用到 agent.options。
      * 仅当 QQ 侧 /bot-model 明确设过 override 时调用(QQ 设置优先, 持久生效);

@@ -160,7 +160,10 @@ function outboundExtCaps(
         // 后台/出站扩展唤醒不赋予主人身份：按宿主真实发车标记 `turnDispatched` 判忙
         const rec = record as SessionRecord | undefined;
         const hostBusy = rec?.turnDispatched === true;
-        if (rec && !hostBusy) rec.turnSenderId = undefined;
+        if (rec && !hostBusy) {
+          rec.turnSenderId = undefined;
+          rec.panelTurnAuthorized = false;
+        }
         // createUserMessage 自带稳定 id（签名禁止外部传 id），不会让 dsh-session 校验 corrupt
         agent.followup(createUserMessage({ content: [{ type: 'text', text: t }], source: { kind: 'user' } }));
         if (rec) markTurnDispatched(rec, Date.now(), { refresh: !hostBusy });
@@ -1345,7 +1348,10 @@ const by = Array.from(new Set([...(byArr.length > 0 ? byArr : []), "turn-once"])
         else if (typeof ag?.inject === 'function') ag.inject(message);
         else if (typeof ag?.followup === 'function') {
           const hostBusy = record.turnDispatched === true;
-          if (!hostBusy) record.turnSenderId = undefined;
+          if (!hostBusy) {
+            record.turnSenderId = undefined;
+            record.panelTurnAuthorized = false;
+          }
           ag.followup(message);
           markTurnDispatched(record, Date.now(), { refresh: !hostBusy });
         }

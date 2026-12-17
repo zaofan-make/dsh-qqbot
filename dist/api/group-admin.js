@@ -103,6 +103,20 @@ export function mapErrHuman(code, gateHuman) {
         '40034004': '富媒体转存失败(平台没能下载你的 URL): 换可直连的直链, 或改用本地文件上传后重试',
         '304080': 'file_info 无效/已过期: 重新上传文件再发(带 ttl)',
         '304064': '订阅消息未授权: 需用户先授权订阅',
+        '40030001': '指令面板/菜单参数错误: 检查字段格式、类型和长度限制',
+        '40030006': '指令面板不存在: 检查 panel_id 是否已被删除',
+        '40030008': 'URL 格式错误: 链接必须以 https:// 开头',
+        '40030009': '指令面板操作进行中(并发冲突): 稍等 1~2 秒重试',
+        '40030011': '生效场景不合法: scope 仅支持 c2c / group / channel / dm',
+        '40030012': '生效范围不合法: target_type 仅支持 all / specific(频道仅支持 all)',
+        '40030013': '超出数量限制: 每机器人最多 20 个面板、每面板最多 20 项、单次最多绑定 20 个目标、自定义菜单最多 10 项',
+        '40030014': '菜单类型不合法: 仅支持 switch / send_message / link / menu',
+        '40030015': '面板元素类型不合法: 仅支持 command / link',
+        '40030016': '必填字段缺失: 检查面板/菜单必填项',
+        '40030017': '操作类型不合法: op 仅支持 add / del',
+        '40030018': '当前场景不支持此操作: 检查 scope 与目标字段是否匹配',
+        '40030020': '内容存在安全风险: 请修改面板/菜单文案后重试',
+        '40030021': '全局面板(target_type=all)不支持绑定指定群/用户: 请改用 specific 面板',
     };
     const hit = table[c] ?? table[String(Number(c))];
     if (hit)
@@ -871,6 +885,77 @@ export class GroupAdminClient {
         // 官方文档提示：URL 中的 interaction_id 不带 "INTERACTION_CREATE:" 前缀
         const id = rawId.startsWith('INTERACTION_CREATE:') ? rawId.slice('INTERACTION_CREATE:'.length) : rawId;
         return this.call('PUT', `/interactions/${encodeURIComponent(id)}`, { code }, { maxRetries: 0, timeoutMs: 2500 });
+    }
+    /**
+     * 查询群公告列表（GET /v2/groups/{group_openid}/announces，2026-12-11 新增，30 QPS）。
+     * 返回公告与入群须知合并列表，支持 cursor 分页（limit 默认 10，最大 50）。
+     */
+    async getGroupAnnounces(gid, opts) {
+        const id = String(gid ?? '').trim();
+        if (!id)
+            return { ok: false, err: { code: 'INVALID_GID', human: '缺少 group_openid' } };
+        const qs = new URLSearchParams();
+        if (opts?.cursor)
+            qs.set('cursor', String(opts.cursor));
+        if (opts?.limit !== undefined && Number.isFinite(opts.limit)) {
+            qs.set('limit', String(Math.max(1, Math.min(50, Math.round(opts.limit)))));
+        }
+        const suffix = qs.toString() ? `?${qs.toString()}` : '';
+        return this.call('GET', `/v2/groups/${encodeURIComponent(id)}/announces${suffix}`);
+    }
+    // ── 指令面板（/v2/panels）与全局自定义菜单（/v2/menu）────────────────────
+    /** 分页查询指定场景下的指令面板列表（GET /v2/panels，30 QPM） */
+    async listPanels(scope, opts) {
+        const sc = String(scope ?? '').trim();
+        if (!sc)
+            return { ok: false, err: { code: 'INVALID_SCOPE', human: '缺少 scope（c2c/group/channel/dm）' } };
+        const qs = new URLSearchParams({ scope: sc });
+        if (opts?.cursor)
+            qs.set('cursor', String(opts.cursor));
+        if (opts?.limit !== undefined && Number.isFinite(opts.limit)) {
+            qs.set('limit', String(Math.max(1, Math.min(50, Math.round(opts.limit)))));
+        }
+        return this.call('GET', `/v2/panels?${qs.toString()}`);
+    }
+    /** 查询指令面板完整详情（含关联的 user_openids / group_openids，GET /v2/panels/{panel_id}，30 QPM） */
+    async getPanel(panelId) {
+        const id = String(panelId ?? '').trim();
+        if (!id)
+            return { ok: false, err: { code: 'INVALID_PANEL_ID', human: '缺少 panel_id' } };
+        return this.call('GET', `/v2/panels/${encodeURIComponent(id)}`);
+    }
+    /** 创建指令面板（POST /v2/panels，10 QPM；每 Bot 最多 20 个面板，每面板最多 20 项） */
+    async createPanel(body) {
+        return this.call('POST', '/v2/panels', body);
+    }
+    /** 修改指令面板内容与备注（PUT /v2/panels/{panel_id}，10 QPM；不影响已关联的群/用户列表） */
+    async updatePanel(panelId, panel) {
+        const id = String(panelId ?? '').trim();
+        if (!id)
+            return { ok: false, err: { code: 'INVALID_PANEL_ID', human: '缺少 panel_id' } };
+        return this.call('PUT', `/v2/panels/${encodeURIComponent(id)}`, { panel });
+    }
+    /** 删除指令面板（DELETE /v2/panels/{panel_id}，10 QPM） */
+    async deletePanel(panelId) {
+        const id = String(panelId ?? '').trim();
+        if (!id)
+            return { ok: false, err: { code: 'INVALID_PANEL_ID', human: '缺少 panel_id' } };
+        return this.call('DELETE', `/v2/panels/${encodeURIComponent(id)}`);
+    }
+    /** 增删 specific 指令面板关联的群/用户（PUT /v2/panels/{panel_id}/target，60 QPM；单次最多 20 个） */
+    async updatePanelTargets(panelId, body) {
+        const id = String(panelId ?? '').trim();
+        if (!id)
+            return { ok: false, err: { code: 'INVALID_PANEL_ID', human: '缺少 panel_id' } };
+        return this.call('PUT', `/v2/panels/${encodeURIComponent(id)}/target`, body);
+    }
+    /** 查询全局自定义菜单（GET /v2/menu，30 QPM，仅 C2C 全局生效） */
+    async getMenu() {
+        return this.call('GET', '/v2/menu');
+    }
+    /** 修改全局自定义菜单（PUT /v2/menu，5 QPM，仅 C2C 全局生效，最多 10 项） */
+    async updateMenu(menu) {
+        return this.call('PUT', '/v2/menu', { menu });
     }
 }
 /** 工厂: 每实例一个 client(配置来自各 bot config.appId/appSecret) */
