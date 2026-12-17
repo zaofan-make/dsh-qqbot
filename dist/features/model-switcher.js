@@ -1,3 +1,18 @@
+/**
+ * 模型切换卡片(2026-10-30)：`/model`、`/bot-model` 不带参数**或参数不是已存在的模型**时，
+ * 发一张带按钮的卡片让主人点选，而不是回一行干巴巴的"用法: /xxx provider/model"。
+ *
+ * 结构完全照 `features/preset-switcher.ts`（主人要求"参考扩展命令/子会话"那套）：
+ *   · 每行 2 个按钮、最多 4 行 = 8 个/页，第 5 行留给翻页导航（QQ 按钮最多 5 行）
+ *   · 按钮 data = `mdl:<page>:<idx>`
+ *   · interaction（INTERACTION_CREATE type=11）解析后直接调 manager.setModelOverride
+ *
+ * ⚠️ 为什么要做这个（主人原话）：
+ *   「参数不对，指的是没有对应的模型，以前没输入错误参数也能"换模型"，但实际上 api 报错」
+ *   —— 以前 `setModelOverride` 不校验模型存不存在，传个瞎写的 model 也回"✅ 已切换"，
+ *   直到下一句话真的去调 API 才炸。现在改成：**校验不通过就发卡片**，让用户点真实的模型。
+ */
+import { randomBytes } from 'node:crypto';
 /** 按钮回调数据前缀 */
 const BTN_PREFIX = 'mdl:';
 /**
@@ -10,9 +25,12 @@ const EFF_PREFIX = 'eff:';
  * 第三步（换会话确认卡片，2026-12-17 主人要求）：
  * 当切换目标与当前活跃会话的服务商或模型不同、会触发换会话分支时，
  * 弹出选择卡片由用户决定「新开子会话（保留上下文） / 全新空会话 / 当前会话原地切换 / 取消」。
- * data 形如 `msw:fork` / `msw:fresh` / `msw:inplace` / `msw:cancel`
+ * data 形如 `msw:<reqId>:fork` / `msw:<reqId>:fresh` / `msw:<reqId>:inplace` / `msw:<reqId>:cancel`
  */
 const MSW_PREFIX = 'msw:';
+/** 待确认卡片有效期（10 分钟）与最大缓存条数（防长跑闲置卡片累积） */
+const PENDING_TTL_MS = 10 * 60_000;
+const MAX_PENDING_ENTRIES = 512;
 /**
  * 布局照 `/子会话` 的模型选择卡（主人 2026-10-30 指定参考）：
  *   每行 **5 个**，最多 **4 行**选项（=20 个/页），第 5 行留给翻页导航；
@@ -27,10 +45,15 @@ const LETTERS = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M'
 /** 按 ns 注册（多实例：不能只用模块级单例，否则实例间互相覆盖 —— preset-switcher 踩过） */
 const modelCardImpls = new Map();
 export function setModelCardImpl(ns, impl) {
-    if (impl)
+    if (impl) {
         modelCardImpls.set(ns, impl);
-    else
-        modelCardImpls.delete(ns);
+        return () => {
+            if (modelCardImpls.get(ns) === impl)
+                modelCardImpls.delete(ns);
+        };
+    }
+    modelCardImpls.delete(ns);
+    return () => { };
 }
 /** 命令层调用：发模型选择卡片 */
 export async function sendModelCard(ns, target, scope, peerId, page = 0) {
@@ -52,19 +75,24 @@ export function parseEffortButton(data) {
     const idx = Number(key);
     return Number.isInteger(idx) && idx >= 0 ? { idx } : null;
 }
-/** 解析「切换方式」确认卡片的按钮 data：`msw:fork|fresh|inplace|cancel`。 */
+/** 解析「切换方式」确认卡片的按钮 data：`msw:<reqId>:fork|fresh|inplace|cancel`。 */
 export function parseSessionSwitchButton(data) {
     if (!data || !data.startsWith(MSW_PREFIX))
         return null;
-    const key = data.slice(MSW_PREFIX.length);
+    const parts = data.slice(MSW_PREFIX.length).split(':');
+    if (parts.length !== 2)
+        return null;
+    const [reqId, key] = parts;
+    if (!reqId || !/^[a-z0-9]{4,16}$/i.test(reqId))
+        return null;
     if (key === 'fork')
-        return 'fork';
+        return { reqId, action: 'fork' };
     if (key === 'fresh')
-        return 'fresh';
+        return { reqId, action: 'fresh' };
     if (key === 'inplace')
-        return 'in-place';
+        return { reqId, action: 'in-place' };
     if (key === 'cancel')
-        return 'cancel';
+        return { reqId, action: 'cancel' };
     return null;
 }
 /** 根据实际执行结果构造诚实、清晰的模型切换回执文案 */
@@ -88,12 +116,16 @@ export function formatModelSwitchReceipt(pick, applied, opts) {
     else {
         effortLine = '思考强度：模型默认档';
     }
+    const archiveSuffix = applied.archiveRequested ? '，旧会话已发起归档' : '';
     const modeLine = (() => {
         switch (applied.modeUsed) {
             case 'fork':
-                return '🔀 已新开子会话（保留上下文，旧会话已归档），立即生效。';
+                return `🔀 已新开子会话（保留上下文${archiveSuffix}），立即生效。`;
             case 'fresh':
-                return '🆕 已开启全新空会话（清空上下文，旧会话已归档），立即生效。';
+                if (applied.noCompletedTurnFallback) {
+                    return `🆕 当前会话尚无已完成回合，已开启全新空会话（未继承历史${archiveSuffix}），立即生效。`;
+                }
+                return `🆕 已开启全新空会话（清空上下文${archiveSuffix}），立即生效。`;
             case 'in-place':
                 return '⚡ 已在当前会话原地切换（未新开会话），下轮生效。';
             case 'effort-only':
@@ -110,12 +142,17 @@ export function formatModelSwitchReceipt(pick, applied, opts) {
     return `✅ 模型已切换: ${pick.name}（\`${pick.provider}\`）\n${effortLine}\n${modeLine}${extra}`;
 }
 const effortPickerImpls = new Map();
-/** bootstrap 装配期调用：把 controller 的强度卡片挂到实例 ns 上 */
+/** bootstrap 装配期调用：把 controller 的强度卡片挂到实例 ns 上（返回按引用校验的注销闭包） */
 export function setEffortPickerImpl(ns, impl) {
-    if (impl)
+    if (impl) {
         effortPickerImpls.set(ns, impl);
-    else
-        effortPickerImpls.delete(ns);
+        return () => {
+            if (effortPickerImpls.get(ns) === impl)
+                effortPickerImpls.delete(ns);
+        };
+    }
+    effortPickerImpls.delete(ns);
+    return () => { };
 }
 /**
  * 命令侧入口：手动 `/bot-model provider/model` 选定后用这个**接着弹强度卡**，
@@ -124,25 +161,30 @@ export function setEffortPickerImpl(ns, impl) {
 export async function pickEffort(ns, target, scope, peerId, pick) {
     const impl = effortPickerImpls.get(ns);
     if (!impl) {
-        if (effortPickerImpls.size === 1)
+        if (!ns && effortPickerImpls.size === 1)
             return effortPickerImpls.values().next().value(target, scope, peerId, pick);
         return '思考强度卡片未就绪（宿主未接线），可用 /bot-model provider/model effort 直接指定';
     }
     return impl(target, scope, peerId, pick);
 }
 const sessionSwitchPickerImpls = new Map();
-/** bootstrap 装配期调用：把 controller 的换会话确认卡挂到实例 ns 上 */
+/** bootstrap 装配期调用：把 controller 的换会话确认卡挂到实例 ns 上（返回按引用校验的注销闭包） */
 export function setSessionSwitchPickerImpl(ns, impl) {
-    if (impl)
+    if (impl) {
         sessionSwitchPickerImpls.set(ns, impl);
-    else
-        sessionSwitchPickerImpls.delete(ns);
+        return () => {
+            if (sessionSwitchPickerImpls.get(ns) === impl)
+                sessionSwitchPickerImpls.delete(ns);
+        };
+    }
+    sessionSwitchPickerImpls.delete(ns);
+    return () => { };
 }
-/** 命令侧入口：带显式 effort 且会触发换会话时，先弹切换方式确认卡 */
+/** 命令侧入口：带显式 effort 且会触发换会话时，先弹切换方式确认卡（按 ns 严格隔离，未命中 fail-closed） */
 export async function pickSessionSwitch(ns, target, scope, peerId, pick) {
     const impl = sessionSwitchPickerImpls.get(ns);
     if (!impl) {
-        if (sessionSwitchPickerImpls.size === 1) {
+        if (!ns && sessionSwitchPickerImpls.size === 1) {
             return sessionSwitchPickerImpls.values().next().value(target, scope, peerId, pick);
         }
         return '';
@@ -217,9 +259,22 @@ export class ModelSwitcherController {
     sender;
     logger;
     owners;
-    /** 按控制器实例隔离待选状态（多实例零串台） */
+    /** 按控制器实例隔离待选状态（多实例零串台，带过期与上限裁剪） */
     pendingEffort = new Map();
     pendingSessionSwitch = new Map();
+    prunePending(map) {
+        const now = Date.now();
+        for (const [k, v] of map.entries()) {
+            if (now - v.createdAt > PENDING_TTL_MS)
+                map.delete(k);
+        }
+        while (map.size > MAX_PENDING_ENTRIES) {
+            const oldest = map.keys().next().value;
+            if (oldest === undefined)
+                break;
+            map.delete(oldest);
+        }
+    }
     /**
      * 取**全部**服务商的模型，按 provider 分组排序（照 `/子会话` 的做法）。
      *
@@ -239,12 +294,12 @@ export class ModelSwitcherController {
         this.logger = logger;
         this.owners = owners;
     }
-    /** 点击者是否有权（白名单为空 ⇒ 放行到"提示去配置"那一步，与命令侧一致） */
+    /** 点击者是否有权（白名单为空时 fail-closed 拒绝，与命令侧 src/commands/auth.ts 一致） */
     clickerAllowed(ev) {
         const who = String(ev?.group_member_openid ?? ev?.user_openid ?? '').trim();
         const list = this.owners().map((x) => String(x ?? '').trim()).filter(Boolean);
         if (list.length === 0)
-            return { ok: true, who }; // 没配名单：交给命令侧那套提示
+            return { ok: false, who };
         return { ok: !!who && list.includes(who), who };
     }
     /** 发模型选择卡片（某页）。返回给人看的摘要文本。 */
@@ -297,14 +352,17 @@ export class ModelSwitcherController {
             return '⚠️ 卡片发送失败，请直接用 /bot-model provider/model 指定';
         }
     }
-    /** 命令侧：外部选定模型后，登记 pending 并发强度卡 */
+    /** 命令侧：外部选定模型后，登记 pending 并发强度卡（同时清旧换会话待确认项） */
     async beginEffortPick(target, scope, peerId, pick) {
-        this.pendingEffort.set(`${scope}:${peerId}`, pick);
+        const peerKey = `${scope}:${peerId}`;
+        this.pendingSessionSwitch.delete(peerKey);
+        this.prunePending(this.pendingEffort);
+        this.pendingEffort.set(peerKey, { ...pick, createdAt: Date.now() });
         return this.sendEffortCard(target, scope, peerId);
     }
     /**
      * 命令侧 / 卡片侧统一收口：若目标模型会触发换会话分支（活跃会话且服务商或模型改变），
-     * 先弹「是否换会话」选择卡片；否则直接应用切换。
+     * 先弹「是否换会话」选择卡片；否则直接应用切换（含 TOCTOU 复检：若等待清洗期间出现了新活跃会话仍转弹确认卡）。
      */
     async confirmOrApplySwitch(target, scope, peerId, pick, opts) {
         const peerKey = `${scope}:${peerId}`;
@@ -313,15 +371,18 @@ export class ModelSwitcherController {
             model: pick.model,
         });
         if (check?.willChange) {
-            this.pendingSessionSwitch.set(peerKey, pick);
-            return this.sendSessionSwitchCard(target, scope, peerId, pick, check.crossProvider, check.current);
+            return this.enqueueAndSendSessionSwitchCard(target, scope, peerId, pick, check.crossProvider, check.current, check.sessionId ?? this.manager.getActiveSessionId?.(scope, peerId) ?? '', opts);
         }
         this.pendingSessionSwitch.delete(peerKey);
         const applied = await this.manager.setModelOverride(scope, peerId, {
             provider: pick.provider,
             model: pick.model,
             ...(pick.effort ? { effort: pick.effort } : {}),
-        });
+        }, { confirmIfActive: true });
+        // TOCTOU 兜底：预检时无活跃会话，但在异步 sanitizeRouteAsync 期间有入站消息建起了新会话 ⇒ 仍弹确认卡
+        if (applied.modeUsed === 'confirm-needed') {
+            return this.enqueueAndSendSessionSwitchCard(target, scope, peerId, pick, Boolean(applied.crossProvider), applied.current, applied.sessionId ?? this.manager.getActiveSessionId?.(scope, peerId) ?? '', opts);
+        }
         const resultMsg = formatModelSwitchReceipt(pick, applied, {
             requestedEffort: pick.requestedEffort,
             noEffortOptions: opts?.noEffortOptions,
@@ -335,55 +396,91 @@ export class ModelSwitcherController {
         }
         return resultMsg;
     }
+    async enqueueAndSendSessionSwitchCard(target, scope, peerId, pick, crossProvider, current, sourceSessionId, opts) {
+        const peerKey = `${scope}:${peerId}`;
+        this.pendingEffort.delete(peerKey);
+        this.prunePending(this.pendingSessionSwitch);
+        const entry = {
+            ...pick,
+            reqId: randomBytes(4).toString('hex'),
+            sourceSessionId,
+            createdAt: Date.now(),
+            ...(opts?.noEffortOptions ? { noEffortOptions: true } : {}),
+            ...(opts?.effortStale ? { effortStale: true } : {}),
+        };
+        this.pendingSessionSwitch.set(peerKey, entry);
+        return this.sendSessionSwitchCard(target, scope, peerId, entry, crossProvider, current, opts?.sendDirectResult);
+    }
     /** 发「是否换会话」选择卡片（触发换会话分支时弹出） */
-    async sendSessionSwitchCard(target, scope, peerId, pick, crossProvider, current) {
-        const mk = (label, data, style) => ({
-            id: data,
-            group_id: 'model-sw',
-            render_data: { label: label.slice(0, 24), visited_label: label.slice(0, 24), style },
-            action: { type: 1, permission: { type: 2 }, data, unsupport_tips: '请重新发 /model 操作' },
-        });
+    async sendSessionSwitchCard(target, scope, peerId, entry, crossProvider, current, sendDirectResult) {
+        const mk = (label, actionKey, style) => {
+            const data = `${MSW_PREFIX}${entry.reqId}:${actionKey}`;
+            return {
+                id: data,
+                group_id: 'model-sw',
+                render_data: { label: label.slice(0, 24), visited_label: label.slice(0, 24), style },
+                action: { type: 1, permission: { type: 2 }, data, unsupport_tips: '请重新发 /model 操作' },
+            };
+        };
         const rows = [
             {
                 buttons: [
-                    mk('🔀 新开子会话(保留历史)', `${MSW_PREFIX}fork`, 1),
-                    mk('⚡ 原地切换(不换会话)', `${MSW_PREFIX}inplace`, 0),
+                    mk('🔀 新开子会话(保留历史)', 'fork', 1),
+                    mk('⚡ 原地切换(不换会话)', 'inplace', 0),
                 ],
             },
             {
                 buttons: [
-                    mk('🆕 全新空会话(清历史)', `${MSW_PREFIX}fresh`, 0),
-                    mk('✖ 取消', `${MSW_PREFIX}cancel`, 0),
+                    mk('🆕 全新空会话(清历史)', 'fresh', 0),
+                    mk('✖ 取消', 'cancel', 0),
                 ],
             },
         ];
+        const archiveEnabled = this.manager.isArchiveOnNewSessionEnabled?.() !== false;
+        const archiveNote = archiveEnabled ? '，旧会话将发起归档' : '';
         const curLabel = current ? `${current.provider}/${current.model}` : '当前会话模型';
         const lines = [
             '### 🔀 是否新开会话切换模型？',
             '',
             `**当前:** \`${curLabel}\``,
-            `**目标:** **${pick.name}** · \`${pick.provider}\`${pick.effort ? `（思考强度: \`${pick.effort}\`）` : ''}`,
+            `**目标:** **${entry.name}** · \`${entry.provider}\`${entry.effort ? `（思考强度: \`${entry.effort}\`）` : ''}`,
             ...(crossProvider
-                ? ['', `> ⚠️ 跨服务商切换（\`${current?.provider ?? '?'}\` → \`${pick.provider}\`），建议「**新开子会话**」或「**全新空会话**」，避免不同服务商上下文/缓存不兼容。`]
+                ? ['', `> ⚠️ 跨服务商切换（\`${current?.provider ?? '?'}\` → \`${entry.provider}\`），建议「**新开子会话**」或「**全新空会话**」，避免不同服务商上下文/缓存不兼容。`]
                 : []),
             '',
-            '- **新开子会话**：fork 保留当前上下文，旧会话自动归档（推荐）',
+            `- **新开子会话**：fork 保留当前上下文${archiveNote}（推荐）`,
             '- **原地切换**：留在当前会话直接换模型，不新建子会话',
-            '- **全新空会话**：不带旧上下文开新档，旧会话自动归档',
+            `- **全新空会话**：不带旧上下文开新档${archiveNote}`,
         ];
         try {
             await this.sender.sendMarkdownWithKeyboard(target, lines.join('\n'), { content: { rows } });
             return '✅ 已发出切换方式确认卡片（请选择是否新开会话）';
         }
         catch (err) {
-            this.logger.warn?.(`[model-switcher] 切换方式卡片发送失败，自动回落新开子会话: ${err instanceof Error ? err.message : String(err)}`);
-            this.pendingSessionSwitch.delete(`${scope}:${peerId}`);
+            this.logger.warn?.(`[model-switcher] 切换方式卡片发送失败，按默认策略回落新开子会话: ${err instanceof Error ? err.message : String(err)}`);
+            const peerKey = `${scope}:${peerId}`;
+            // 只清理本次失败的请求，避免误清并发覆盖的新确认卡
+            if (this.pendingSessionSwitch.get(peerKey)?.reqId === entry.reqId) {
+                this.pendingSessionSwitch.delete(peerKey);
+            }
             const applied = await this.manager.setModelOverride(scope, peerId, {
-                provider: pick.provider,
-                model: pick.model,
-                ...(pick.effort ? { effort: pick.effort } : {}),
+                provider: entry.provider,
+                model: entry.model,
+                ...(entry.effort ? { effort: entry.effort } : {}),
             }, { mode: 'fork' });
-            return formatModelSwitchReceipt(pick, applied, { requestedEffort: pick.requestedEffort });
+            const receipt = formatModelSwitchReceipt(entry, applied, {
+                requestedEffort: entry.requestedEffort,
+                noEffortOptions: entry.noEffortOptions,
+                effortStale: entry.effortStale,
+            });
+            const fallbackMsg = `⚠️ 切换方式确认卡片发送失败，已按默认方式（新开子会话）执行：\n${receipt}`;
+            if (sendDirectResult) {
+                try {
+                    await this.sender.sendMarkdown(target, fallbackMsg);
+                }
+                catch { /* ignore */ }
+            }
+            return fallbackMsg;
         }
     }
     /**
@@ -446,8 +543,8 @@ export class ModelSwitcherController {
             return false;
         const peerKey = `${scope}:${peerId}`;
         // ── 第三步：是否换会话确认卡片（2026-12-17）──
-        const swAction = parseSessionSwitchButton(e.data?.resolved?.button_data);
-        if (swAction !== null) {
+        const swParsed = parseSessionSwitchButton(e.data?.resolved?.button_data);
+        if (swParsed !== null) {
             const gateSw = this.clickerAllowed(e);
             if (!gateSw.ok) {
                 setAckCode?.(4);
@@ -458,7 +555,14 @@ export class ModelSwitcherController {
                 return true;
             }
             const pending = this.pendingSessionSwitch.get(peerKey);
-            if (!pending) {
+            const expired = !pending
+                || pending.reqId !== swParsed.reqId
+                || Date.now() - pending.createdAt > PENDING_TTL_MS;
+            if (expired) {
+                // 只有命中当前待确认项（超时）时才删；旧卡 reqId 不匹配绝不误删更新的待确认项！
+                if (pending && pending.reqId === swParsed.reqId) {
+                    this.pendingSessionSwitch.delete(peerKey);
+                }
                 setAckCode?.(3);
                 try {
                     await this.sender.sendMarkdown(target, '这次切换确认已过期，重新发 /model 选一次吧~');
@@ -466,8 +570,23 @@ export class ModelSwitcherController {
                 catch { /* ignore */ }
                 return true;
             }
+            // 校验原会话是否已换代（若活跃会话已变或已消失，旧确认卡不得再执行到别的会话上）
+            if (pending.sourceSessionId && typeof this.manager.getActiveSessionId === 'function') {
+                const liveSid = this.manager.getActiveSessionId(scope, peerId) ?? '';
+                if (liveSid !== pending.sourceSessionId) {
+                    if (this.pendingSessionSwitch.get(peerKey)?.reqId === pending.reqId) {
+                        this.pendingSessionSwitch.delete(peerKey);
+                    }
+                    setAckCode?.(3);
+                    try {
+                        await this.sender.sendMarkdown(target, '当前会话已发生变化，这次切换确认已失效，重新发 /model 选一次吧~');
+                    }
+                    catch { /* ignore */ }
+                    return true;
+                }
+            }
             this.pendingSessionSwitch.delete(peerKey);
-            if (swAction === 'cancel') {
+            if (swParsed.action === 'cancel') {
                 try {
                     await this.sender.sendMarkdown(target, '❎ 已取消本次模型切换，保持当前会话不变。');
                 }
@@ -479,17 +598,21 @@ export class ModelSwitcherController {
                     provider: pending.provider,
                     model: pending.model,
                     ...(pending.effort ? { effort: pending.effort } : {}),
-                }, { mode: swAction });
+                }, { mode: swParsed.action });
                 const msg = formatModelSwitchReceipt(pending, applied, {
                     requestedEffort: pending.requestedEffort,
+                    noEffortOptions: pending.noEffortOptions,
+                    effortStale: pending.effortStale,
                 });
                 await this.sender.sendMarkdown(target, msg);
                 return true;
             }
             catch (err) {
-                this.logger.warn?.(`[model-switcher] 切换方式回调异常: ${err instanceof Error ? err.message : String(err)}`);
+                setAckCode?.(1);
+                const reason = err instanceof Error ? err.message : String(err);
+                this.logger.warn?.(`[model-switcher] 切换方式回调异常: ${reason}`);
                 try {
-                    await this.sender.sendMarkdown(target, '⚠️ 切换失败，可用 /model provider/model 重试');
+                    await this.sender.sendMarkdown(target, `⚠️ 切换失败：${reason}（可用 /model provider/model 重试）`);
                 }
                 catch { /* ignore */ }
                 return true;
@@ -508,9 +631,14 @@ export class ModelSwitcherController {
                 return true;
             }
             const pending = this.pendingEffort.get(peerKey);
-            if (!pending) {
+            if (!pending || Date.now() - pending.createdAt > PENDING_TTL_MS) {
+                if (pending)
+                    this.pendingEffort.delete(peerKey);
                 setAckCode?.(3);
-                await this.sender.sendMarkdown(target, '这次的选择已过期，重新发 /model 选一次吧~');
+                try {
+                    await this.sender.sendMarkdown(target, '这次的选择已过期，重新发 /model 选一次吧~');
+                }
+                catch { /* ignore */ }
                 return true;
             }
             try {
@@ -546,8 +674,12 @@ export class ModelSwitcherController {
                 return true;
             }
             catch (err) {
+                setAckCode?.(1);
                 this.logger.warn?.(`[model-switcher] 强度回调异常: ${err instanceof Error ? err.message : String(err)}`);
-                await this.sender.sendMarkdown(target, '⚠️ 应用失败，可用 /model provider/model 重试');
+                try {
+                    await this.sender.sendMarkdown(target, '⚠️ 应用失败，可用 /model provider/model 重试');
+                }
+                catch { /* ignore */ }
                 return true;
             }
         }
@@ -581,17 +713,24 @@ export class ModelSwitcherController {
                 await this.sender.sendMarkdown(target, '这个模型已不在列表里了，重新发 /model 刷一下卡片~');
                 return true;
             }
+            this.pendingSessionSwitch.delete(peerKey);
+            this.prunePending(this.pendingEffort);
             this.pendingEffort.set(peerKey, {
                 provider: pick.provider,
                 model: pick.id,
                 name: pick.name || pick.id,
+                createdAt: Date.now(),
             });
             await this.sendEffortCard(target, scope, peerId, { sendDirectResult: true });
             return true;
         }
         catch (err) {
+            setAckCode?.(1);
             this.logger.warn?.(`[model-switcher] 回调异常: ${err instanceof Error ? err.message : String(err)}`);
-            await this.sender.sendMarkdown(target, '⚠️ 切换异常，请重试或 /bot-model provider/model 手动切换');
+            try {
+                await this.sender.sendMarkdown(target, '⚠️ 切换异常，请重试或 /bot-model provider/model 手动切换');
+            }
+            catch { /* ignore */ }
             return true;
         }
     }

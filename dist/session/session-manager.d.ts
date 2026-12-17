@@ -114,11 +114,15 @@ export declare class SessionManager {
      */
     listReasoningEfforts(): Promise<string[]>;
     getEffectiveModel(scope: ChatScope, peerId: string): ModelRoute | undefined;
+    /** 当前实例是否开启「开新会话时归档旧会话」（默认开） */
+    isArchiveOnNewSessionEnabled(): boolean;
+    /** 读取当前活跃会话 ID（无活跃会话返回 undefined） */
+    getActiveSessionId(scope: ChatScope, peerId: string): string | undefined;
     /**
      * 预判切到目标模型时是否会触发「换会话（fork/新开）」分支（给 `/model` 弹切换方式确认卡片用）：
      * - 无活跃会话 → 不会换会话（直接存偏好）；
      * - 同服务商且同模型（仅改思考强度或无变化）→ 不会换会话（直接原地更新）；
-     * - 活跃会话且服务商或模型发生变化 → 会触发换会话分支，且标注是否跨服务商。
+     * - 活跃会话且服务商或模型发生变化 → 会触发换会话分支，且标注是否跨服务商与当前会话 ID。
      */
     willSwitchModelChangeSession(scope: ChatScope, peerId: string, target: {
         provider: string;
@@ -127,6 +131,7 @@ export declare class SessionManager {
         willChange: boolean;
         crossProvider: boolean;
         current?: ModelRoute;
+        sessionId?: string;
     };
     /**
      * 切换模型（默认 fork 新开子会话保留上下文；支持显式 mode='in-place' 原地切换或 'fresh' 全新空会话）。
@@ -135,10 +140,15 @@ export declare class SessionManager {
      */
     setModelOverride(scope: ChatScope, peerId: string, inputRoute: ModelRoute, opts?: {
         mode?: ModelSwitchMode;
+        confirmIfActive?: boolean;
     }): Promise<ModelRoute & {
         superseded?: boolean;
         modeUsed?: ModelSwitchModeUsed;
         sessionId?: string;
+        archiveRequested?: boolean;
+        noCompletedTurnFallback?: boolean;
+        current?: ModelRoute;
+        crossProvider?: boolean;
     }>;
     /**
      * 开新会话(2026-09-08 修 /bot-new 假实现; 同日加 preset 切换):

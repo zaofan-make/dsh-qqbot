@@ -469,26 +469,36 @@ export class SessionManager {
     return this.modelResolver.getEffectiveRoute(key, sid);
   }
 
+  /** 当前实例是否开启「开新会话时归档旧会话」（默认开） */
+  isArchiveOnNewSessionEnabled(): boolean {
+    return this.config.archiveOnNewSession !== false;
+  }
+
+  /** 读取当前活跃会话 ID（无活跃会话返回 undefined） */
+  getActiveSessionId(scope: ChatScope, peerId: string): string | undefined {
+    return this.sessions.get(this.sessionKey(scope, peerId))?.sessionId;
+  }
+
   /**
    * 预判切到目标模型时是否会触发「换会话（fork/新开）」分支（给 `/model` 弹切换方式确认卡片用）：
    * - 无活跃会话 → 不会换会话（直接存偏好）；
    * - 同服务商且同模型（仅改思考强度或无变化）→ 不会换会话（直接原地更新）；
-   * - 活跃会话且服务商或模型发生变化 → 会触发换会话分支，且标注是否跨服务商。
+   * - 活跃会话且服务商或模型发生变化 → 会触发换会话分支，且标注是否跨服务商与当前会话 ID。
    */
   willSwitchModelChangeSession(
     scope: ChatScope,
     peerId: string,
     target: { provider: string; model: string },
-  ): { willChange: boolean; crossProvider: boolean; current?: ModelRoute } {
+  ): { willChange: boolean; crossProvider: boolean; current?: ModelRoute; sessionId?: string } {
     const key = this.sessionKey(scope, peerId);
     const record = this.sessions.get(key);
     const current = this.getEffectiveModel(scope, peerId);
     if (!record) return { willChange: false, crossProvider: false, current };
     if (current && current.provider === target.provider && current.model === target.model) {
-      return { willChange: false, crossProvider: false, current };
+      return { willChange: false, crossProvider: false, current, sessionId: record.sessionId };
     }
     const crossProvider = Boolean(current && current.provider !== target.provider);
-    return { willChange: true, crossProvider, current };
+    return { willChange: true, crossProvider, current, sessionId: record.sessionId };
   }
 
   /**
@@ -500,8 +510,18 @@ export class SessionManager {
     scope: ChatScope,
     peerId: string,
     inputRoute: ModelRoute,
-    opts?: { mode?: ModelSwitchMode },
-  ): Promise<ModelRoute & { superseded?: boolean; modeUsed?: ModelSwitchModeUsed; sessionId?: string }> {
+    opts?: { mode?: ModelSwitchMode; confirmIfActive?: boolean },
+  ): Promise<
+    ModelRoute & {
+      superseded?: boolean;
+      modeUsed?: ModelSwitchModeUsed;
+      sessionId?: string;
+      archiveRequested?: boolean;
+      noCompletedTurnFallback?: boolean;
+      current?: ModelRoute;
+      crossProvider?: boolean;
+    }
+  > {
     const key = this.sessionKey(scope, peerId);
     const mode: ModelSwitchMode = opts?.mode ?? 'fork';
     // ★ 2026-11-29（CodeRabbit 严重）：**写路径也必须清洗档位**。
@@ -509,9 +529,13 @@ export class SessionManager {
 
     const record = this.sessions.get(key);
     if (!record) {
-      // 无活跃会话：fresh 时轮换全新 sessionId，否则挂到当前/派生 sessionId(下次 create/resume 会命中)
+      // 无活跃会话：fresh 时轮换全新 sessionId 并推进代次（使正在进行的旧会话 resume 失效并按新 ID 重试），
+      // 否则挂到当前/派生 sessionId(下次 create/resume 会命中)
       const sid = mode === 'fresh' ? SessionId(randomUUID()) : this.currentSessionId(key);
-      if (mode === 'fresh') this.modelResolver.setSessionId(key, sid);
+      if (mode === 'fresh') {
+        this.bumpEpoch(key);
+        this.modelResolver.setSessionId(key, sid);
+      }
       this.modelResolver.setOverride(key, sid, route);
       this.logger.info(`model pref saved (no active session, mode=${mode}): key=${key} sid=${sid} → ${route.provider}/${route.model}`);
       return { ...route, modeUsed: 'deferred', sessionId: sid };
@@ -521,26 +545,43 @@ export class SessionManager {
     //   仅"思考强度"变化也不 fork —— 强度是随请求下发的，改活动 agent 的选择即可。
     const cur = this.getEffectiveModel(scope, peerId);
     if (mode !== 'fresh' && cur && cur.provider === route.provider && cur.model === route.model) {
-      const sameEffort = (cur.effort ?? '') === (route.effort ?? '');
-      if (sameEffort) {
-        this.logger.info(`model pref unchanged: key=${key} → ${route.provider}/${route.model}${route.effort ? ` effort=${route.effort}` : ''}`);
-        return { ...route, modeUsed: 'unchanged', sessionId: record.sessionId };
+      // 未显式指定新档位且未请求清档 → 沿用当前档位，视为无改动（避免误报 effort-only）
+      const noEffortChange = (!route.effort && !route.effortCleared)
+        || (route.effortCleared && !cur.effort)
+        || (Boolean(route.effort) && (cur.effort ?? '') === route.effort);
+      if (noEffortChange) {
+        this.logger.info(`model pref unchanged: key=${key} → ${route.provider}/${route.model}${cur.effort ? ` effort=${cur.effort}` : ''}`);
+        return { ...route, ...(cur.effort ? { effort: cur.effort } : {}), modeUsed: 'unchanged', sessionId: record.sessionId };
       }
-      if (this.applyModelRoute(record.agent, route, 'effort-only')) {
-        this.modelResolver.setOverride(key, record.sessionId, route);
-        this.logger.info(`model effort updated (no fork): key=${key} effort=${route.effort}`);
-        return { ...route, modeUsed: 'effort-only', sessionId: record.sessionId };
+      if (!this.applyModelRoute(record.agent, route, 'effort-only')) {
+        throw new Error(`当前宿主不支持原地修改思考强度（${route.provider}/${route.model}），原会话未修改`);
       }
+      this.modelResolver.setOverride(key, record.sessionId, route);
+      this.logger.info(`model effort updated (no fork): key=${key} effort=${route.effort ?? 'default'}`);
+      return { ...route, modeUsed: 'effort-only', sessionId: record.sessionId };
+    }
+
+    // ★ TOCTOU 复检：异步 sanitizeRouteAsync 期间若出现了新的活跃会话且调用方未指定切换模式，
+    //   不跳过确认卡直接 fork，而是把 'confirm-needed' 交回调用方弹出切换方式确认卡。
+    if (opts?.confirmIfActive && !opts?.mode) {
+      return {
+        ...route,
+        modeUsed: 'confirm-needed',
+        sessionId: record.sessionId,
+        current: cur,
+        crossProvider: Boolean(cur && cur.provider !== route.provider),
+      };
     }
 
     // 原地切换模式（用户明确在卡片选了「当前会话原地切换」）：直接写 agent.model.select，不 fork 不换 sessionId
+    // 写入失败时必须报错而非静默保存覆盖或偷偷 fork
     if (mode === 'in-place') {
-      if (this.applyModelRoute(record.agent, route, 'in-place')) {
-        this.modelResolver.setOverride(key, record.sessionId, route);
-        this.logger.info(`model switched in-place: key=${key} sid=${record.sessionId} → ${route.provider}/${route.model}`);
-        return { ...route, modeUsed: 'in-place', sessionId: record.sessionId };
+      if (!this.applyModelRoute(record.agent, route, 'in-place')) {
+        throw new Error(`宿主未能原地切换模型（${route.provider}/${route.model}），原会话未修改`);
       }
-      this.logger.warn(`in-place model switch unavailable, falling back to fork: key=${key}`);
+      this.modelResolver.setOverride(key, record.sessionId, route);
+      this.logger.info(`model switched in-place: key=${key} sid=${record.sessionId} → ${route.provider}/${route.model}`);
+      return { ...route, modeUsed: 'in-place', sessionId: record.sessionId };
     }
 
     // fork 旧会话历史作为子会话（mode='fork'）或全新空会话（mode='fresh'）
@@ -549,13 +590,26 @@ export class SessionManager {
     // fork 后 record.sessionId = childId；override 挂到新会话(会话级绑定)
     if (forkResult.status === 'committed') {
       this.modelResolver.setOverride(key, record.sessionId, route);
-      this.logger.info(`model pref saved (${inherit ? 'forked' : 'fresh'}): key=${key} sid=${record.sessionId} → ${route.provider}/${route.model}`);
-      return { ...route, modeUsed: inherit ? 'fork' : 'fresh', sessionId: record.sessionId };
+      const actualMode: ModelSwitchModeUsed = forkResult.inheritedHistory ? 'fork' : 'fresh';
+      const noCompletedTurnFallback = inherit && !forkResult.inheritedHistory;
+      this.logger.info(
+        `model pref saved (${actualMode}${noCompletedTurnFallback ? '/no-completed-turn' : ''}): key=${key} sid=${record.sessionId} → ${route.provider}/${route.model}`,
+      );
+      return {
+        ...route,
+        modeUsed: actualMode,
+        sessionId: record.sessionId,
+        archiveRequested: forkResult.archiveRequested,
+        ...(noCompletedTurnFallback ? { noCompletedTurnFallback: true } : {}),
+      };
     }
     if (forkResult.status === 'degraded') {
       this.modelResolver.setOverride(key, forkResult.sessionId, route);
-      this.logger.info(`model pref saved (degraded fork): key=${key} sid=${forkResult.sessionId} → ${route.provider}/${route.model}`);
+      this.logger.info(`model pref saved (degraded ${inherit ? 'fork' : 'fresh'}): key=${key} sid=${forkResult.sessionId} → ${route.provider}/${route.model}`);
       return { ...route, modeUsed: 'degraded', sessionId: forkResult.sessionId };
+    }
+    if (forkResult.status === 'route-failed') {
+      throw new Error(`新子会话写入模型路由失败（${route.provider}/${route.model}），已释放子会话并保持原会话不变`);
     }
     // 'superseded'：明确通知调用方本次切换已被更新操作取代，未生效
     return { ...route, superseded: true };
@@ -620,8 +674,9 @@ export class SessionManager {
       ?? this.modelResolver.getEffectiveRoute(key, record.sessionId);
     const forkResult = await this.forkCurrentSession(key, record, route, inherit, presetId);
     // 顺手记进 override（绑到 fork 后的新 sessionId）—— 不然下次 fork / 重启还会掉回默认
-    // ★ 同上：区分三态 —— 'superseded'（并发被取代）直接透传给命令层，不落盘 preset/route，避免向用户假报切换成功
+    // ★ 同上：区分状态 —— 'superseded'（并发被取代）直接透传；'route-failed' 返回 failed
     if (forkResult.status === 'superseded') return 'superseded';
+    if (forkResult.status === 'route-failed') return 'failed';
     if (route) {
       if (forkResult.status === 'committed') {
         try { this.modelResolver.setOverride(key, record.sessionId, route); } catch { /* ignore */ }
@@ -901,29 +956,66 @@ export class SessionManager {
     route: ModelRoute | undefined,
     inherit: boolean,
     presetOverride?: string,
-  ): Promise<{ status: 'committed' } | { status: 'superseded' } | { status: 'degraded'; sessionId: string }> {
+  ): Promise<
+    | { status: 'committed'; inheritedHistory: boolean; archiveRequested: boolean }
+    | { status: 'superseded' }
+    | { status: 'degraded'; sessionId: string }
+    | { status: 'route-failed' }
+  > {
     const myEpoch = this.bumpEpoch(key);
+    const oldAgent = record.agent;
+    const oldHandle = record.handle;
+    const forkStartSessionId = String(record.sessionId ?? '');
     const degradeTargetSid = this.currentSessionId(key);
+    const childId = SessionId(randomUUID());
+
+    /** 校验原记录是否已被并发胜出方替换（用于成功路径早退，允许先完成者胜出） */
+    const isAlreadyReplaced = (): boolean => (
+      this.sessions.get(key) !== record
+      || String(record.sessionId ?? '') !== forkStartSessionId
+    );
+    /** 校验是否已失去清理权限（用于失败降级前同步阻断：既含已被替换，也含更新操作已在途） */
+    const isSupersededForDispose = (): boolean => (
+      this.sessionEpoch.get(key) !== myEpoch
+      || isAlreadyReplaced()
+    );
+
     const degradeToDispose = async (reason: string): Promise<{ status: 'superseded' } | { status: 'degraded'; sessionId: string }> => {
+      // ★ 2026-12-17（Gemini Major #1 + CodeRabbit）：删除/取消/释放之前**同步**校验所有权，
+      //   避免异步 observeSession/data.fork/createFromData 失败时误杀已抢先提交的新会话！
+      if (isSupersededForDispose()) {
+        this.logger.warn(`${reason}（已被并发换代取代，跳过清理）`);
+        return { status: 'superseded' };
+      }
       this.logger.warn(reason);
       this.sessions.delete(key);
-      record.agent.cancel({ kind: 'user' });
-      await record.handle.dispose().catch(() => {});
+      try { oldAgent.cancel({ kind: 'user' }); } catch { /* ignore */ }
+      await oldHandle.dispose().catch(() => {});
       // ★ 2026-12-06（CodeRabbit 第六轮 Minor）：await dispose 期间若已有新会话重建/换代，
       //   判定为 superseded，绝不把旧请求的偏好写进新会话。
       if (this.sessionEpoch.get(key) !== myEpoch || this.sessions.has(key) || this.currentSessionId(key) !== degradeTargetSid) {
         return { status: 'superseded' };
       }
+      // ★ 2026-12-17（CodeRabbit Architecture #2）：用户明确选「全新空会话（inherit=false）」时，
+      //   降级也不能把新模型绑定回旧会话 ID（否则下次恢复旧档会把旧历史喂给新服务商）⇒ 轮换新 childId！
+      let finalSid = degradeTargetSid;
+      if (!inherit) {
+        this.bumpEpoch(key);
+        this.modelResolver.setSessionId(key, childId);
+        finalSid = childId;
+      }
       if (presetOverride) {
         try { this.modelResolver.setSessionPreset(key, presetOverride); } catch { /* ignore */ }
       }
-      return { status: 'degraded', sessionId: degradeTargetSid };
+      return { status: 'degraded', sessionId: finalSid };
     };
 
     const sessionsService = this.getSessionsService();
-    const forkStartSessionId = String(record.sessionId ?? '');
-    const childId = SessionId(randomUUID());
     const composed = await this.composePreset(presetOverride ?? this.effectivePreset(key));
+    if (isAlreadyReplaced()) {
+      this.logger.warn(`fork 在 composePreset 期间已被并发替换，提前放弃: key=${key}`);
+      return { status: 'superseded' };
+    }
     const slimPlan = this.resolveSlimPlan(key);
     const targetCwd = absCwdOf(this.config.cwd) || process.cwd();
 
@@ -931,14 +1023,23 @@ export class SessionManager {
     let inheritedHistory = false;
 
     if (inherit) {
-      // ① DSH 0.3 正统分叉路径：sessionQuery.observeSession → observed.data.fork(childId, { at, meta }) → agents.createFromData
+      // ① DSH 0.3 正统分叉路径：sessionQuery.observeSession({ projectionMode: 'none' })
+      //    → persistedEventCount 截断 + latestCompletedPrefixBoundary
+      //    → observed.data.fork(childId, { at, meta }) → agents.createFromData
       //    （DSH 0.3 的 ctx.get('sessions') 已移除 .fork()，旧路必抛错导致换模型永远降级不 fork）
       const sessionQuery = (() => {
         try {
           return this.ctx.get('sessionQuery') as {
-            observeSession?: (id: string) => Promise<{
+            observeSession?: (
+              id: string,
+              options?: { projectionMode?: 'all' | 'none' },
+            ) => Promise<{
               events?: readonly { seq?: number; type?: string; surfaceOp?: string }[];
-              data?: { fork?: (cid: string, opts: { at: number; meta?: Record<string, unknown> }) => Promise<unknown> };
+              persistedEventCount?: number;
+              data?: {
+                persistedEventCount?: number;
+                fork?: (cid: string, opts: { at: number; meta?: Record<string, unknown> }) => Promise<unknown>;
+              };
               [Symbol.dispose]?: () => void;
             }>;
           } | undefined;
@@ -946,47 +1047,77 @@ export class SessionManager {
           return undefined;
         }
       })();
+      let fallbackToLegacyFork = false;
       if (typeof sessionQuery?.observeSession === 'function' && typeof this.agents.createFromData === 'function') {
         try {
-          // 先刷盘，确保最后几条事件已持久化进源数据
+          // 若宿主暴露了 flush，先刷盘减少未落盘尾部事件；失败记 debug 并继续观察
           const flushable = sessionsService as unknown as { flush?: (s: unknown) => Promise<void> } | undefined;
           if (typeof flushable?.flush === 'function') {
-            await flushable.flush(record.agent.session).catch(() => {});
+            await flushable.flush(oldAgent.session).catch((err: unknown) => {
+              this.logger.debug?.(`fork: flush(session) 失败（继续 observe）: ${err instanceof Error ? err.message : String(err)}`);
+            });
           }
-          const observed = await sessionQuery.observeSession(record.sessionId);
+          if (isAlreadyReplaced()) return { status: 'superseded' };
+          const observed = await sessionQuery.observeSession(forkStartSessionId, { projectionMode: 'none' });
           try {
-            const boundary = latestCompletedPrefixBoundary(observed.events);
-            if (
-              boundary !== undefined
-              && observed.events?.[boundary]?.seq === boundary
-              && typeof observed.data?.fork === 'function'
-            ) {
+            if (isAlreadyReplaced()) return { status: 'superseded' };
+            // ★ DSH 0.3 `session-fork-stored-cut` 前瞻兼容：
+            //   冷读取补出的内存 `interrupted` turn/end 位于 persistedEventCount 之后，下版本 data.fork 会以 INVALID_BOUNDARY 拒绝；
+            //   先按 persistedEventCount 截断再算最近已完成回合边界，彻底杜绝越界。
+            const persistedCount = typeof observed.persistedEventCount === 'number'
+              ? observed.persistedEventCount
+              : (typeof observed.data?.persistedEventCount === 'number' ? observed.data.persistedEventCount : undefined);
+            const persistedEvents = typeof persistedCount === 'number'
+              ? observed.events?.slice(0, Math.max(0, persistedCount))
+              : observed.events;
+            const boundary = latestCompletedPrefixBoundary(persistedEvents);
+
+            if (boundary !== undefined && typeof observed.data?.fork === 'function') {
               const childData = await observed.data.fork(childId, {
                 at: boundary,
                 meta: {
                   cwd: targetCwd,
-                  parentSession: record.sessionId,
+                  parentSession: forkStartSessionId,
                   ...(composed.agentPreset ? { agentPreset: composed.agentPreset } : {}),
                 },
               });
-              created = await this.agents.createFromData(childData, {
-                mode: 'create',
-                ...(route ? { agentOptions: this.toAgentOptions(route) } : {}),
-                ...(composed.setup ? { setup: this.gateSetup(composed.setup, slimPlan) } : {}),
-              });
+              try {
+                created = await this.agents.createFromData(childData, {
+                  mode: 'create',
+                  ...(route ? { agentOptions: this.toAgentOptions(route) } : {}),
+                  ...(composed.setup ? { setup: this.gateSetup(composed.setup, slimPlan) } : {}),
+                });
+              } catch (createErr) {
+                try {
+                  const disposable = childData as { [Symbol.dispose]?: () => void; dispose?: () => void } | undefined;
+                  if (typeof disposable?.[Symbol.dispose] === 'function') disposable[Symbol.dispose]!();
+                  else disposable?.dispose?.();
+                } catch { /* ignore */ }
+                throw createErr;
+              }
               inheritedHistory = true;
+            } else if (boundary !== undefined) {
+              // 有已完成历史，但 observed.data.fork 缺失 ⇒ 绝不静默清空历史！尝试回落旧 sessionsService.fork 或降级
+              this.logger.warn(
+                `fork: observed.data.fork 不可用（type=${typeof observed.data?.fork}, boundary=${boundary}），拒绝静默清历史，尝试回落旧分叉路径 key=${key}`,
+              );
+              fallbackToLegacyFork = true;
             } else {
-              // 尚无已完成的回合（空会话/首轮未完成）→ 直接新建全新子会话 childId，不降级成不 fork
+              // 确无已完成回合（空会话 / 首轮尚未结束）→ 新建全新空白子会话，并如实标记 inheritedHistory = false
+              this.logger.warn(
+                `fork: 当前会话尚无已落盘的已完成回合（events=${observed.events?.length ?? 0}, persisted=${persistedCount ?? 'all'}），改建全新空白子会话 key=${key} child=${childId}`,
+              );
               created = await this.agents.create({
                 sessionId: childId,
                 meta: {
                   cwd: targetCwd,
-                  parentSession: record.sessionId,
+                  parentSession: forkStartSessionId,
                   ...(composed.agentPreset ? { agentPreset: composed.agentPreset } : {}),
                 },
                 ...(route ? { agentOptions: this.toAgentOptions(route) } : {}),
                 ...(composed.setup ? { setup: this.gateSetup(composed.setup, slimPlan) } : {}),
               });
+              inheritedHistory = false;
             }
           } finally {
             try { observed[Symbol.dispose]?.(); } catch { /* ignore */ }
@@ -994,29 +1125,35 @@ export class SessionManager {
         } catch (err) {
           return degradeToDispose(`DSH 0.3 fork failed, fallback to dispose: key=${key} err=${err instanceof Error ? err.message : String(err)}`);
         }
-      } else if (sessionsService && typeof sessionsService.fork === 'function') {
-        // ② DSH 0.2 兼容路径：sessionsService.fork(session).events → agents.create({ seed })
-        let seed: readonly unknown[];
-        try {
-          seed = sessionsService.fork(record.agent.session).events;
-        } catch (err) {
-          return degradeToDispose(`fork failed, fallback to dispose: key=${key} err=${err instanceof Error ? err.message : String(err)}`);
-        }
-        created = await this.agents.create({
-          sessionId: childId,
-          seed,
-          meta: {
-            cwd: targetCwd,
-            parentSession: record.sessionId,
-            seedLength: seed.length,
-            ...(composed.agentPreset ? { agentPreset: composed.agentPreset } : {}),
-          },
-          ...(route ? { agentOptions: this.toAgentOptions(route) } : {}),
-          ...(composed.setup ? { setup: this.gateSetup(composed.setup, slimPlan) } : {}),
-        });
-        inheritedHistory = true;
       } else {
-        return degradeToDispose(`fork unavailable (neither DSH 0.3 sessionQuery+createFromData nor legacy sessions.fork), fallback to dispose: key=${key}`);
+        fallbackToLegacyFork = true;
+      }
+
+      if (fallbackToLegacyFork) {
+        if (sessionsService && typeof sessionsService.fork === 'function') {
+          // ② DSH 0.2 兼容路径：sessionsService.fork(session).events → agents.create({ seed })
+          let seed: readonly unknown[];
+          try {
+            seed = sessionsService.fork(oldAgent.session).events;
+          } catch (err) {
+            return degradeToDispose(`fork failed, fallback to dispose: key=${key} err=${err instanceof Error ? err.message : String(err)}`);
+          }
+          created = await this.agents.create({
+            sessionId: childId,
+            seed,
+            meta: {
+              cwd: targetCwd,
+              parentSession: forkStartSessionId,
+              seedLength: seed.length,
+              ...(composed.agentPreset ? { agentPreset: composed.agentPreset } : {}),
+            },
+            ...(route ? { agentOptions: this.toAgentOptions(route) } : {}),
+            ...(composed.setup ? { setup: this.gateSetup(composed.setup, slimPlan) } : {}),
+          });
+          inheritedHistory = true;
+        } else {
+          return degradeToDispose(`fork unavailable (neither DSH 0.3 sessionQuery+createFromData nor legacy sessions.fork), fallback to dispose: key=${key}`);
+        }
       }
     } else {
       // inherit === false（/new 全新空档或 mode='fresh'）：不依赖 sessions.fork，但仍需 sessions 服务就绪
@@ -1027,7 +1164,7 @@ export class SessionManager {
         sessionId: childId,
         meta: {
           cwd: targetCwd,
-          parentSession: record.sessionId,
+          parentSession: forkStartSessionId,
           ...(composed.agentPreset ? { agentPreset: composed.agentPreset } : {}),
         },
         ...(route ? { agentOptions: this.toAgentOptions(route) } : {}),
@@ -1047,10 +1184,19 @@ export class SessionManager {
       return { status: 'superseded' };
     }
 
-    // ★ 2026-12-17（DSH 0.3 关键修复）：fork 继承的历史里可能带有旧会话的 `model/select` 事件，
+    // ★ 2026-12-17（DSH 0.3 关键修复 + CodeRabbit）：fork 继承的历史里可能带有旧会话的 `model/select` 事件，
     //   宿主读取模型时会话记录优先于 `agentOptions` ⇒ 必须显式调一次 `applyModelRoute` 把新路由写进子会话记录！
+    //   若宿主提供受控选型接口（agent.model.select）且继承历史的子会话写入路由失败，
+    //   绝不替换活动记录或释放父会话句柄，直接释放子会话并返回 route-failed。
     if (route) {
-      try { this.applyModelRoute(created.agent, route, inherit ? 'fork' : 'fresh'); } catch { /* fail-soft */ }
+      const hasControlledModel = typeof (created.agent as { model?: { select?: unknown } }).model?.select === 'function';
+      const routed = this.applyModelRoute(created.agent, route, inheritedHistory ? 'fork' : 'fresh');
+      if (!routed && inheritedHistory && hasControlledModel) {
+        this.logger.warn(`fork: 子会话模型路由写入失败，释放子会话并保留父会话 key=${key} child=${childId}`);
+        try { created.agent.cancel({ kind: 'user' }); } catch { /* ignore */ }
+        await created.dispose().catch(() => {});
+        return { status: 'route-failed' };
+      }
     }
 
     this.bumpEpoch(key);
@@ -1062,12 +1208,9 @@ export class SessionManager {
     }
 
     // ★ 2026-11-15（CodeRabbit）：**在 await 之后、替换记录之前**读旧 id。
-    //   原来放在函数最开头 —— 但 `forkCurrentSession` 前面有 `agents.create` 这个 await，
-    //   两个重叠的 fork 会在 await 前都读到同一个 A：后一个把前一个创建的 B 顶掉时，
-    //   B 永远没被归档。放到这里，每次替换都能归档"当前实际被替换的那个"。
     const preForkSessionId = String(record.sessionId ?? '');
 
-    const oldHandle = record.handle;
+    const committedOldHandle = record.handle;
     record.sessionId = childId;
     record.agent = created.agent;
     record.handle = created;
@@ -1075,38 +1218,23 @@ export class SessionManager {
     record.lastActivity = Date.now();
     // ★ 复审修（反重力 Minor）：建档挪到身份校验通过、记录提交之后（被 superseded 的 fork 不留孤儿记录）
     if (slimPlan && composed.setup && !this.lockSlimSession(childId, slimPlan, composed.agentPreset ?? '')) this.rollbackSlim(created.agent);
-    // ★★ 2026-12-06（fork 移植 · "`/new` 之后整群静默"）：**换代必须清「回合内」状态**。
-    //   旧档的 `turn/end` 到达时按旧 sessionId 查不到记录、整条被丢弃 ⇒ `turnActive` 永远为真
-    //   ⇒ 新会话一出生就是"忙"的 ⇒ 之后每条消息都走 `inject` 塞队列、**不产生新回合**，
-    //   该群彻底哑掉（只有重启能救）。`resetTurnState` 把回合标记/输入来源/插话计数/回合起点
-    //   一次清干净。
-    //   ⚠️ 传 `keepOrigin`：`turnOrigin` / `turnStartAt` 描述的是「本回合从哪来」，与「新会话忙不忙」
-    //   无关；全量清会在"活回合中途 fork"时让 `qqActiveThisTurn` 变 false、吞掉该回合此后的正文。
-    //   今天所有 fork 入口都不在活回合内，这里是给未来上保险（详见 turn-activity.ts）。
     resetTurnState(record, { keepOrigin: true });
 
     // ★★ 2026-11-25：/bot-new 换 agent 也不经 claimed/pre-step ⇒ 补一次 scoped 注册。
     try { this.syncScopedToolsOnClaim(created.agent); } catch { /* ignore */ }
 
-    void oldHandle.dispose().catch(() => {});
+    void committedOldHandle.dispose().catch(() => {});
     void attachSessionToWorkspaceWithRetry(this.ctx, this.config.cwd, childId, this.logger, {
-      // 这个 childId 已经被下一次 fork/new 取代的话，别再挂、更别反归档（会撤销别人的自动归档）
-      //
-      // ★ 2026-11-15（CodeRabbit 第二轮）：**必须看 this.sessions 里的活动记录**，
-      //   不能用 `currentSessionId(key)` —— resolver 的 sessionId 映射会被
-      //   `clearModelOverride` 清掉（那时活动记录还活着），清掉后 currentSessionId
-      //   回落成派生 id，就会把这个**仍在用的会话**误判成过期：挂载重试被中止、
-      //   已完成挂载的也会跳过反归档。
       isStale: () => {
         const rec = this.sessions.get(key);
-        if (!rec) return true;                       // 记录没了 = 确实失效
+        if (!rec) return true;
         return String(rec.sessionId ?? '') !== childId;
       },
     });
     // ★ 2026-11-15（群友提的补丁）：新档建好后，把**被取代的旧档**收进「已归档」，
-    //   侧边栏不再堆僵尸档。fail-soft + 幂等（见 archiveSessionDurably 注释）；
     //   开关 `archiveOnNewSession` 默认开，关掉就恢复原行为。
-    if (preForkSessionId && preForkSessionId !== childId && this.config.archiveOnNewSession !== false) {
+    const archiveRequested = Boolean(preForkSessionId && preForkSessionId !== childId && this.config.archiveOnNewSession !== false);
+    if (archiveRequested) {
       void archiveSessionDurably(this.ctx, preForkSessionId, this.logger);
     }
     // ★ C4：不继承历史的新会话换代时，清掉属于旧会话的压缩登记与摘要残留
@@ -1117,7 +1245,7 @@ export class SessionManager {
       } catch { /* ignore */ }
     }
     this.logger.info(`forked session: key=${key} → ${childId} ${inheritedHistory ? '(继承历史)' : '(全新空档, 旧会话存档为 parent)'} route=${route ? `${route.provider}/${route.model}` : 'session-own'}`);
-    return { status: 'committed' };
+    return { status: 'committed', inheritedHistory, archiveRequested };
   }
 
   clearModelOverride(scope: ChatScope, peerId: string): void {
@@ -1655,6 +1783,13 @@ export class SessionManager {
         latestRec.lastActivity = Date.now();
         return latestRec;
       }
+      // ★ 2026-12-17（CodeRabbit）：延迟空档切换（fresh）在无活跃会话时推进了代次并轮换了新 sessionId；
+      //   若入站恢复恰好被其作废，直接按新 sessionId 重试一次（限 1 次，防无限递归），不落入错误分支。
+      const nextSid = this.currentSessionId(key);
+      if (!(opts as { _epochRetry?: boolean } | undefined)?._epochRetry && nextSid && nextSid !== sessionId) {
+        this.logger.info(`getOrCreate: 并发轮换到新 sessionId=${nextSid}，按新 ID 重试恢复 key=${key}`);
+        return this.getOrCreate(scope, peerId, senderId, replyTarget, { ...opts, _epochRetry: true } as typeof opts);
+      }
       throw new Error(`getOrCreate: 并发换代后当前会话已不存在（${entryEpoch} → ${curEpoch}）key=${key}`);
     }
 
@@ -1847,42 +1982,50 @@ export class SessionManager {
     };
 
     // ① 新宿主：AgentModel 实例（**方法**，不是属性！）
-    try {
-      const m = a.model as unknown as {
-        current?: () => { provider?: string; model?: string; reasoningEffort?: string } | undefined;
-        select?: (sel: unknown) => void;
-      } | undefined;
-      if (m && typeof m.current === 'function' && typeof m.select === 'function') {
+    //    宿主提供受控选型接口时，select() 失败必须直接返回 false，禁止回落 options（options 不会改变 current()）。
+    const m = a.model as unknown as {
+      current?: () => { provider?: string; model?: string; reasoningEffort?: string } | undefined;
+      select?: (sel: unknown) => void;
+    } | undefined;
+    if (m && typeof m.current === 'function' && typeof m.select === 'function') {
+      try {
         const cur = m.current();
         const sameModel = Boolean(cur && cur.provider === route.provider && cur.model === route.model);
-        const next = { ...(cur ?? {}), provider: route.provider, model: route.model } as Record<string, unknown>;
+        const next: { provider: string; model: string; reasoningEffort?: string } = {
+          provider: route.provider,
+          model: route.model,
+        };
         if (route.effort) {
           next.reasoningEffort = route.effort;
-        } else if (route.effortCleared || !sameModel) {
-          // 显式清空档位，或切换到了不同服务商/不同模型时，绝不把旧模型的 reasoningEffort 错粘到新模型上
-          delete next.reasoningEffort;
-        } else if (cur?.reasoningEffort) {
+        } else if (!route.effortCleared && sameModel && cur?.reasoningEffort) {
+          // 同模型且未显式清档时保留原思考强度；跨服务商/跨模型或显式清档时不带旧 reasoningEffort
           next.reasoningEffort = cur.reasoningEffort;
         }
 
-        const sameEffort = (cur?.reasoningEffort ?? '') === (String(next.reasoningEffort ?? ''));
+        const sameEffort = (cur?.reasoningEffort ?? '') === (next.reasoningEffort ?? '');
         if (sameModel && sameEffort) return true;
         m.select(next);
         this.logger.info(
           `getOrCreate: ${label} 模型覆盖(agent.model.select) ${cur?.provider ?? '?'}/${cur?.model ?? '?'} -> ${route.provider}/${route.model}`,
         );
         return true;
+      } catch (err) {
+        this.logger.warn(
+          `getOrCreate: ${label} agent.model.select 失败: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        return false;
       }
-    } catch (err) {
-      this.logger.warn(
-        `getOrCreate: ${label} agent.model 选择失败，回落 options: ${err instanceof Error ? err.message : String(err)}`,
-      );
     }
 
-    // ② 旧宿主：直接改 options（原行为）
+    // ② 旧宿主（缺少 agent.model.select 受控接口）：直接改 options
+    //    旧版 options 无法写入 reasoningEffort，若请求包含强度变更/清档则返回 false
+    if (route.effort || route.effortCleared) {
+      this.logger.warn(`getOrCreate: ${label} 旧版 options 路径无法写入思考强度变更: ${route.provider}/${route.model}`);
+      return false;
+    }
     const liveOpts = a.options;
     if (!liveOpts) {
-      this.logger.warn(`getOrCreate: ${label} 无法应用模型路由（agent 既无 model 也无 options）: ${route.provider}/${route.model}`);
+      this.logger.warn(`getOrCreate: ${label} 无法应用模型路由（agent 既无 model.select 也无 options）: ${route.provider}/${route.model}`);
       return false;
     }
     if (liveOpts.provider !== route.provider || liveOpts.model !== route.model) {

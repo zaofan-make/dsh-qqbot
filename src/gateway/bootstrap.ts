@@ -1311,11 +1311,11 @@ export async function bootstrapGateway(
   // 2026-10-30：模型切换卡片（/model、/bot-model 无参或参数不是已存在的模型时发）
   const modelSwitcher = new ModelSwitcherController(manager, sender, logger, () =>
     (Array.isArray(config.groupAdmin?.owners) ? config.groupAdmin!.owners!.map(String) : []));
-  setModelCardImpl(myNs, (target, scope, peerId, page) => modelSwitcher.sendCard(target, scope, peerId, page ?? 0));
+  const offModelCardImpl = setModelCardImpl(myNs, (target, scope, peerId, page) => modelSwitcher.sendCard(target, scope, peerId, page ?? 0));
   // 2026-11-08：命令侧手动指定模型后，也要接着弹「思考强度」卡
-  setEffortPickerImpl(myNs, (target, scope, peerId, pick) => modelSwitcher.beginEffortPick(target, scope, peerId, pick));
+  const offEffortPickerImpl = setEffortPickerImpl(myNs, (target, scope, peerId, pick) => modelSwitcher.beginEffortPick(target, scope, peerId, pick));
   // 2026-12-17：带显式 effort 且会触发换会话分支时，弹「是否换会话」确认卡
-  setSessionSwitchPickerImpl(myNs, (target, scope, peerId, pick) => modelSwitcher.confirmOrApplySwitch(target, scope, peerId, pick));
+  const offSessionSwitchPickerImpl = setSessionSwitchPickerImpl(myNs, (target, scope, peerId, pick) => modelSwitcher.confirmOrApplySwitch(target, scope, peerId, pick));
   // 指令型按钮(Phase2): 点击后执行斜杠命令(不经 AI)。复用 buildCommandList 的 handler,
   // 模拟一个最小命令 ctx(command 名称/空参 + 消息壳), 返回 handler 结果文本。
   // 指令型按钮(Phase2): 点击后执行斜杠命令(不经 AI)。复用 buildCommandList 的 handler,
@@ -1615,9 +1615,9 @@ export async function bootstrapGateway(
         registerBotplayController(myNs, undefined);
         setBotplayTriggerImpl(myNs, undefined);
         setBotplayCatalogImpl(myNs, undefined);
-        setModelCardImpl(myNs, undefined);
-        setEffortPickerImpl(myNs, undefined);
-        setSessionSwitchPickerImpl(myNs, undefined);
+        offModelCardImpl();
+        offEffortPickerImpl();
+        offSessionSwitchPickerImpl();
         registerSessionManager(myNs, undefined);
         approvalController?.dispose();
         questionController?.dispose();

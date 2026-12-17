@@ -6199,10 +6199,16 @@ getAll(scope) {
 
 - **修复 DSH 0.3 下跨服务商/换模型不 fork 新会话的真 Bug**（`src/session/session-manager.ts` + `src/session/types.ts`）：
   - **根因**：DSH 0.3 的 `ctx.get('sessions')`（`dsh-session-store`）移除了旧版 `.fork()` 方法；原先 `forkCurrentSession(..., inherit=true)` 调 `sessionsService.fork(record.agent.session)` 必抛 `TypeError`，落进 `degraded` 分支沿用原 `sessionId`，导致跨服务商（如 `opencode/deepseek-flash` → `deepseek-official/deepseek-flash`）换模型根本没有 fork 新子会话。
-  - **修法**：优先走 DSH 0.3 正统分叉链：`sessions.flush` → `sessionQuery.observeSession(sessionId)` → `latestCompletedPrefixBoundary(events)` → `observed.data.fork(childId, { at, meta })` → `agents.createFromData(childData, ...)`（保留 DSH 0.2 `sessions.fork` 兼容），并在子会话创建后显式调 `applyModelRoute`（`agent.model.select`）覆盖可能继承自父会话的旧 `model/select` 记录；同时修复 `applyModelRoute` 在跨模型/跨服务商切换时误继承旧模型 `reasoningEffort` 的隐患。
+  - **修法**：优先走 DSH 0.3 正统分叉链：`sessions.flush` → `sessionQuery.observeSession(sessionId, { projectionMode: 'none' })` → 先按 `persistedEventCount` 截断（兼容 DSH 0.3 `session-fork-stored-cut`，不越界选到冷读补出的内存 `interrupted` `turn/end`）再算 `latestCompletedPrefixBoundary(persistedEvents)` → `observed.data.fork(childId, { at, meta })` → `agents.createFromData(childData, ...)`（`createFromData` 失败释放 `childData`；保留 DSH 0.2 `sessions.fork` 兼容）。
+  - **严格语义与并发防御**：
+    - `degradeToDispose` 删除/取消/释放旧句柄前先同步校验代次、活动记录与 `forkStartSessionId`，并发换代时绝不误杀胜出会话；
+    - 确无已完成回合（`boundary === undefined`）新建空白子会话并如实回报 `modeUsed: 'fresh'` + `noCompletedTurnFallback: true`；有已完成回合但缺 `observed.data.fork` 时拒绝静默清历史；
+    - `applyModelRoute` 在宿主提供 `agent.model.select` 时严格校验失败即返回 `false`（不回落 `options`），跨模型/跨服务商彻底剥离旧 `reasoningEffort`；继承历史的子会话若写入路由失败则释放子会话并保持父会话不变；
+    - `mode='fresh'` 降级或无活跃会话时轮换新 `sessionId` 并推进代次（使并发旧会话 resume 失效后按新 ID 重试），绝不把新路由绑回旧历史会话。
 - **`/model` 触发换会话分支时弹出「是否换会话」选择卡片**（`src/features/model-switcher.ts` + `src/commands/model.ts` + `src/gateway/bootstrap.ts`）：
-  - 活跃会话切换不同服务商或不同模型时，不再静默决定，先发 `msw:*` 确认卡片让用户四选一：`🔀 新开子会话(保留历史)`（默认推荐，`mode='fork'`）/ `⚡ 原地切换(不换会话)`（`mode='in-place'`）/ `🆕 全新空会话(清历史)`（`mode='fresh'`）/ `✖ 取消`；跨服务商附带提醒文案；无活跃会话或同模型仅改思考强度时仍直切不打扰。
-  - 待选状态 `pendingEffort` / `pendingSessionSwitch` 收归控制器实例私有 Map（消除多实例串台），按钮回调接入 `setAckCode`（非主人 `code=4`、过期 `code=3`），并在 `dispose` 时同步摘除实例注册表。
+  - 活跃会话切换不同服务商或不同模型时，先发 `msw:<reqId>:fork|inplace|fresh|cancel` 确认卡片四选一（含异步 `sanitizeRouteAsync` 后的 `confirm-needed` TOCTOU 复检）；跨服务商附带提醒文案；归档提示严格受 `archiveOnNewSession` 控制并诚实表述为「将发起归档 / 已发起归档」。
+  - **发卡失败回落策略**：考虑到部分 QQ 机器人未开通自定义键盘权限或临时发卡失败，`sendSessionSwitchCard` 发送失败时按默认方式回落 `mode='fork'`（避免无键盘权限用户完全无法换模型），并通过 `sendDirectResult` 显式补发带失败说明与完整档位提示的文本回执。
+  - **安全与多实例隔离**：每张确认卡带独立 `reqId` 并绑定 `sourceSessionId`（旧卡点击不误消费/误取消新请求，原会话换代即失效返回 `code=3`）；待选 Map 收归控制器实例并带 10 分钟 TTL 与上限裁剪；`clickerAllowed` 在 `owners` 为空时 fail-closed 返回 `code=4`；`pickSessionSwitch` 按 `ns` 严格隔离且 `bootstrap.ts` 卸载按引用注销闭包。
 - **吸收上游 `tencent-connect/dsh-qqbot`（MIT）`ae81be77` 两项体验改进**：
   - `src/gateway/bootstrap.ts`：`interaction` 监听兼容 `ev.type ?? ev.data?.type`，收到 `type=12`（单聊快捷菜单回调）立即 `acknowledgeInteraction` 消除客户端转圈；
   - `src/features/qq-user-questions.ts`：单选提问/审批按钮加上固定短值 `group_id: 'question'`（多选不加、绝不拼长题号），点选后其余选项自动变灰。

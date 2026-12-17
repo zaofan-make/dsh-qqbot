@@ -245,40 +245,61 @@ export function modelCommand({ manager, config }) {
             }
             // 思考强度已在上面（校验模型之前）拆出来了
             const nsCmd = String(config.settingsNs ?? '').trim() || 'im-qqbot';
+            const resolvedProvider = hit.provider || provider;
+            const pickInfo = { provider: resolvedProvider, model: hit.id, name: hit.name || hit.id };
             if (explicitEffort) {
-                // 触发换会话分支时，先弹「是否换会话」选择卡片（用户可选新开子会话 / 全新空会话 / 原地切换 / 取消）
-                if (manager.willSwitchModelChangeSession?.(scope, peerId, { provider, model: hit.id }).willChange) {
+                const trySendSwitchCard = async () => {
                     try {
                         const { target } = resolveCommandTarget(cmdCtx);
                         if (target && target.targetId) {
-                            const swMsg = await pickSessionSwitch(nsCmd, target, scope, peerId, {
-                                provider,
-                                model: hit.id,
-                                name: hit.name || hit.id,
+                            return await pickSessionSwitch(nsCmd, target, scope, peerId, {
+                                ...pickInfo,
                                 effort: explicitEffort,
                                 requestedEffort: explicitEffort,
                             });
-                            if (swMsg)
-                                return swMsg;
                         }
                     }
-                    catch { /* 拿不到 target 就直切 */ }
+                    catch { /* 拿不到 target 时由调用方回落直切 */ }
+                    return '';
+                };
+                // 触发换会话分支时，先弹「是否换会话」选择卡片（用户可选新开子会话 / 全新空会话 / 原地切换 / 取消）
+                if (manager.willSwitchModelChangeSession?.(scope, peerId, { provider: resolvedProvider, model: hit.id }).willChange) {
+                    const swMsg = await trySendSwitchCard();
+                    if (swMsg)
+                        return swMsg;
                 }
-                const applied = await manager.setModelOverride(scope, peerId, { provider, model: hit.id, effort: explicitEffort });
-                return formatModelSwitchReceipt({ provider, model: hit.id, name: hit.name || hit.id }, applied, { requestedEffort: explicitEffort });
+                try {
+                    let applied = await manager.setModelOverride(scope, peerId, { provider: resolvedProvider, model: hit.id, effort: explicitEffort }, { confirmIfActive: true });
+                    // TOCTOU 复检：异步清洗期间出现了活跃会话 ⇒ 仍先发确认卡，卡片不可用才回落默认 fork
+                    if (applied.modeUsed === 'confirm-needed') {
+                        const swMsg = await trySendSwitchCard();
+                        if (swMsg)
+                            return swMsg;
+                        applied = await manager.setModelOverride(scope, peerId, { provider: resolvedProvider, model: hit.id, effort: explicitEffort }, { mode: 'fork' });
+                    }
+                    return formatModelSwitchReceipt(pickInfo, applied, { requestedEffort: explicitEffort });
+                }
+                catch (err) {
+                    return `⚠️ 切换模型失败：${err instanceof Error ? err.message : String(err)}`;
+                }
             }
             // ★ 2026-11-08：手动指定也走「两步」——先弹思考强度卡再落定（若触发换会话再弹换会话确认卡）
             try {
                 const { target } = resolveCommandTarget(cmdCtx);
                 if (target && target.targetId) {
-                    const m2 = await pickEffort(nsCmd, target, scope, peerId, { provider, model: hit.id, name: hit.name || hit.id });
+                    const m2 = await pickEffort(nsCmd, target, scope, peerId, pickInfo);
                     if (m2)
                         return m2;
                 }
             }
             catch { /* 拿不到 target 就直切 */ }
-            const applied = await manager.setModelOverride(scope, peerId, { provider, model: hit.id });
-            return formatModelSwitchReceipt({ provider, model: hit.id, name: hit.name || hit.id }, applied);
+            try {
+                const applied = await manager.setModelOverride(scope, peerId, { provider: resolvedProvider, model: hit.id });
+                return formatModelSwitchReceipt(pickInfo, applied);
+            }
+            catch (err) {
+                return `⚠️ 切换模型失败：${err instanceof Error ? err.message : String(err)}`;
+            }
         },
     };
 }

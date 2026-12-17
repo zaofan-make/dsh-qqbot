@@ -84,7 +84,8 @@ export type ModelSwitchModeUsed =
   | 'fork'
   | 'fresh'
   | 'deferred'
-  | 'degraded';
+  | 'degraded'
+  | 'confirm-needed';
 
 /** agent-presets 服务接口（可选，部署中可能没有） */
 export interface AgentPresetsLike {
