@@ -285,7 +285,10 @@ describe('ModelSwitcherController「是否换会话」确认卡片与权限校�
       { sendDirectResult: true, noEffortOptions: true },
     );
     expect(failCard.setModelOverride).toHaveBeenCalledWith(
-      'group', 'G2', { provider: 'deepseek-official', model: 'deepseek-flash' }, { mode: 'fork', expectedSessionId: 'sid-live-1' },
+      'group',
+      'G2',
+      { provider: 'deepseek-official', model: 'deepseek-flash' },
+      expect.objectContaining({ mode: 'fork', expectedSessionId: 'sid-live-1', isStillValid: expect.any(Function) }),
     );
     expect(failCard.sendMarkdown).toHaveBeenCalledTimes(1);
     const fallbackText = String(failCard.sendMarkdown.mock.calls[0]?.[1] ?? '');
@@ -381,5 +384,24 @@ describe('ModelSwitcherController「是否换会话」确认卡片与权限校�
     expect(receiptFail.setModelOverride).toHaveBeenCalledTimes(1);
     expect(acks).toEqual([]);
     expect(receiptFail.sendMarkdown).toHaveBeenCalledTimes(1);
+
+    // ③ 确认操作被并发 /new 取代（superseded: true）→ 必须返回失效码 ackCode=3
+    const supCase = makeController({
+      willChange: true,
+      activeSessionId: 'sid-G4',
+      setModelOverrideImpl: async () => ({ provider: 'deepseek-official', model: 'deepseek-flash', superseded: true }),
+    });
+    await supCase.ctrl.confirmOrApplySwitch(target, 'group', 'G4', {
+      provider: 'deepseek-official',
+      model: 'deepseek-flash',
+      name: 'DeepSeek Flash',
+    });
+    const supBtn = extractButtonDataBySuffix(supCase.sendMarkdownWithKeyboard.mock.calls[0], ':fork');
+    const supAcks: InteractionAckCode[] = [];
+    await supCase.ctrl.handleInteraction(
+      { data: { type: 11, resolved: { button_data: supBtn } }, group_member_openid: 'OWNER_1' },
+      target, 'group', 'G4', (c) => supAcks.push(c),
+    );
+    expect(supAcks).toEqual([3]);
   });
 });

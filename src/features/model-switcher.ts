@@ -65,6 +65,7 @@ interface PendingEffortEntry {
 
 interface PendingModelSwitchEntry extends PendingModelSwitch {
   reqId: string;
+  seq: number;
   sourceSessionId: string;
   createdAt: number;
   noEffortOptions?: boolean;
@@ -347,6 +348,18 @@ export class ModelSwitcherController {
   /** 按控制器实例隔离待选状态（多实例零串台，带过期与上限裁剪） */
   private readonly pendingEffort = new Map<string, PendingEffortEntry>();
   private readonly pendingSessionSwitch = new Map<string, PendingModelSwitchEntry>();
+  /** 按 peerKey 单调递增的切换请求序号（防发卡失败回退在 sanitizeRouteAsync 期间被新请求取代后仍执行旧分叉） */
+  private readonly switchSeq = new Map<string, number>();
+
+  private bumpSwitchSeq(peerKey: string): number {
+    const next = (this.switchSeq.get(peerKey) ?? 0) + 1;
+    this.switchSeq.set(peerKey, next);
+    if (this.switchSeq.size > MAX_PENDING_ENTRIES * 2) {
+      const oldest = this.switchSeq.keys().next().value;
+      if (oldest !== undefined && oldest !== peerKey) this.switchSeq.delete(oldest);
+    }
+    return next;
+  }
 
   private prunePending<T extends { createdAt: number }>(map: Map<string, T>): void {
     const now = Date.now();
@@ -452,6 +465,7 @@ export class ModelSwitcherController {
     pick: { provider: string; model: string; name: string },
   ): Promise<string> {
     const peerKey = `${scope}:${peerId}`;
+    this.bumpSwitchSeq(peerKey);
     this.pendingSessionSwitch.delete(peerKey);
     this.prunePending(this.pendingEffort);
     this.pendingEffort.set(peerKey, { ...pick, createdAt: Date.now() });
@@ -532,11 +546,13 @@ export class ModelSwitcherController {
     opts?: { sendDirectResult?: boolean; noEffortOptions?: boolean; effortStale?: boolean },
   ): Promise<string> {
     const peerKey = `${scope}:${peerId}`;
+    const seq = this.bumpSwitchSeq(peerKey);
     this.pendingEffort.delete(peerKey);
     this.prunePending(this.pendingSessionSwitch);
     const entry: PendingModelSwitchEntry = {
       ...pick,
       reqId: randomBytes(4).toString('hex'),
+      seq,
       sourceSessionId,
       createdAt: Date.now(),
       ...(opts?.noEffortOptions ? { noEffortOptions: true } : {}),
@@ -631,6 +647,7 @@ export class ModelSwitcherController {
         {
           mode: 'fork',
           ...(entry.sourceSessionId ? { expectedSessionId: entry.sourceSessionId } : {}),
+          isStillValid: () => this.switchSeq.get(peerKey) === entry.seq,
         },
       );
       const receipt = formatModelSwitchReceipt(entry, applied, {
@@ -794,7 +811,7 @@ export class ModelSwitcherController {
         try { await this.sender.sendMarkdown(target, `⚠️ 切换失败：${reason}（可用 /model provider/model 重试）`); } catch { /* ignore */ }
         return true;
       }
-      if (applied.sessionChanged) {
+      if (applied.sessionChanged || applied.superseded) {
         setAckCode?.(3);
       }
       const msg = formatModelSwitchReceipt(pending, applied, {
@@ -919,6 +936,7 @@ export class ModelSwitcherController {
         await this.sender.sendMarkdown(target, '这个模型已不在列表里了，重新发 /model 刷一下卡片~');
         return true;
       }
+      this.bumpSwitchSeq(peerKey);
       this.pendingSessionSwitch.delete(peerKey);
       this.prunePending(this.pendingEffort);
       this.pendingEffort.set(peerKey, {

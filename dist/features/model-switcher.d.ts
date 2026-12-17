@@ -81,6 +81,9 @@ export declare class ModelSwitcherController {
     /** 按控制器实例隔离待选状态（多实例零串台，带过期与上限裁剪） */
     private readonly pendingEffort;
     private readonly pendingSessionSwitch;
+    /** 按 peerKey 单调递增的切换请求序号（防发卡失败回退在 sanitizeRouteAsync 期间被新请求取代后仍执行旧分叉） */
+    private readonly switchSeq;
+    private bumpSwitchSeq;
     private prunePending;
     /**
      * 取**全部**服务商的模型，按 provider 分组排序（照 `/子会话` 的做法）。

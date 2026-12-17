@@ -467,6 +467,11 @@ export class SessionManager {
         const mode = opts?.mode ?? 'fork';
         // ★ 2026-11-29（CodeRabbit 严重）：**写路径也必须清洗档位**。
         const route = await this.modelResolver.sanitizeRouteAsync(inputRoute);
+        // ★ 2026-12-17（CodeRabbit Minor）：发卡失败回退等异步调用在 sanitizeRouteAsync 后复检请求是否仍归属本操作
+        if (typeof opts?.isStillValid === 'function' && !opts.isStillValid()) {
+            this.logger.warn(`setModelOverride: 请求在异步路由清洗期间已被更新请求替换，跳过写入 key=${key}`);
+            return { ...route, superseded: true };
+        }
         const record = this.sessions.get(key);
         // ★ 2026-12-17（CodeRabbit Major）：确认卡 / 发卡回退传入了授权时的 sourceSessionId；
         //   在异步 sanitizeRouteAsync 完成后、进入任何写入分支前再次校验，若原会话已消失或换代则拒绝执行。
@@ -585,6 +590,7 @@ export class SessionManager {
             const replyTarget = fallback?.replyTarget ?? { scope, targetId: peerId };
             try {
                 await this.getOrCreate(scope, peerId, fallback?.senderId ?? '', replyTarget, { forceNew: true });
+                this.lastCreateError = '';
                 this.logger.info(`startNewSession: 无活跃记录 → 已另起新档 key=${key}${presetId ? ` preset=${presetId}` : ''}`);
                 return 'rotated';
             }
@@ -613,11 +619,16 @@ export class SessionManager {
             ?? this.modelResolver.getEffectiveRoute(key, record.sessionId);
         const forkResult = await this.forkCurrentSession(key, record, route, inherit, presetId);
         // 顺手记进 override（绑到 fork 后的新 sessionId）—— 不然下次 fork / 重启还会掉回默认
-        // ★ 同上：区分状态 —— 'superseded'（并发被取代）直接透传；'route-failed' 返回 failed
+        // ★ 同上：区分状态 —— 'superseded'（并发被取代）直接透传；'route-failed' 写入本次原因再返回 failed
         if (forkResult.status === 'superseded')
             return 'superseded';
-        if (forkResult.status === 'route-failed')
+        if (forkResult.status === 'route-failed') {
+            this.lastCreateError = route
+                ? `新子会话写入模型路由失败（${route.provider}/${route.model}），已保留原会话不变`
+                : '新子会话写入模型路由失败，已保留原会话不变';
             return 'failed';
+        }
+        this.lastCreateError = '';
         if (route) {
             if (forkResult.status === 'committed') {
                 try {
@@ -1527,15 +1538,24 @@ export class SessionManager {
                 }
                 if (migRes.status === 'superseded') {
                     const latest = this.sessions.get(key);
-                    if (latest) {
+                    // 仅当已被并发迁移到 wantCwd 才放行；若只是被同会话原地模型切换顶掉（仍在旧 cwd），拒绝投递到旧目录
+                    if (latest && this.modelResolver.getSessionCfg(key)?.cwd === wantCwd) {
                         latest.replyTarget = replyTarget;
                         latest.lastActivity = Date.now();
                         return latest;
                     }
+                    if (latest) {
+                        throw new Error(`getOrCreate: cwd 热迁移被同会话操作取代，当前会话仍在旧工作目录，中止投递 key=${key}`);
+                    }
                 }
                 // degraded（旧句柄已释放且 sessions 已删）或 superseded 后无活动记录：
-                // 刷新入口代次，落入下方按新 wantCwd 正常创建/恢复
-                entryEpoch = this.sessionEpoch.get(key) ?? 0;
+                // 轮换新 sessionId 并清除旧 cwd 指纹，确保下方按 wantCwd 新建会话（绝不 resume 旧目录会话）
+                try {
+                    this.modelResolver.setSessionId(key, SessionId(randomUUID()));
+                    this.modelResolver.clearSessionCfg(key);
+                }
+                catch { /* ignore */ }
+                entryEpoch = this.bumpEpoch(key);
             }
             else {
                 this.logger.info(`getOrCreate: cwd 已变更且无活跃会话, 弃旧开新: key=${key} old=${prevCfg.cwd ?? '(未记录)'} new=${wantCwd}(旧会话文件保留)`);
@@ -1607,6 +1627,7 @@ export class SessionManager {
         let agent;
         let handle;
         let agentPreset;
+        let createdInWantCwd = false;
         const live = this.agents.get(sessionId);
         if (live) {
             agent = live;
@@ -1667,6 +1688,7 @@ export class SessionManager {
                     // ★ 2026-11-27：agentOptions 之外再显式写一次强度（新宿主按 agent.model.select 走每轮下发）
                     this.applyModelRoute(agent, route, 'create-effort');
                     handle = created;
+                    createdInWantCwd = true;
                     this.logger.info(`created new session: key=${key} preset=${agentPreset ?? 'none'}`);
                     // 需求 A · POC：新建会话建档（开关开着才有意义）
                     if (slimPlan && composed.setup && !this.lockSlimSession(sessionId, slimPlan, composed.agentPreset ?? ''))
@@ -1700,6 +1722,7 @@ export class SessionManager {
                     agent = created2.agent;
                     this.applyModelRoute(agent, route, 'create-effort');
                     handle = created2;
+                    createdInWantCwd = true;
                     this.logger.info(`created new session(轮换后): key=${key} sessionId=${rotated} preset=${agentPreset ?? 'none'}`);
                     // 需求 A · POC：新建会话建档（轮换后的 id）
                     if (slimPlan && composed.setup && !this.lockSlimSession(rotated, slimPlan, composed.agentPreset ?? ''))
@@ -1804,7 +1827,11 @@ export class SessionManager {
             if (this.modelResolver.getSessionId(key) !== sessionId) {
                 this.modelResolver.setSessionId(key, sessionId);
             }
-            this.modelResolver.setSessionCfg(key, { cwd: wantCwd });
+            // 仅在本次确按 wantCwd 新建了会话、或此前从未记录过 cwd 指纹时写入 wantCwd，
+            // 避免给 resume 出来的旧目录会话错误盖上新 cwd 指纹。
+            if (createdInWantCwd || !this.modelResolver.getSessionCfg(key)?.cwd) {
+                this.modelResolver.setSessionCfg(key, { cwd: wantCwd });
+            }
         }
         catch { /* ignore */ }
         // 修复侧边栏归属(上游 PR #21 移植): 创建/恢复会话后挂到 cwd 对应工作区分组,

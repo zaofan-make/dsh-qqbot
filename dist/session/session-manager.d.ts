@@ -145,6 +145,8 @@ export declare class SessionManager {
         mode?: ModelSwitchMode;
         confirmIfActive?: boolean;
         expectedSessionId?: string;
+        /** 可选请求归属守卫：在异步 sanitizeRouteAsync 结束后复检，返回 false 即视为已被更新请求取代 */
+        isStillValid?: () => boolean;
     }): Promise<ModelRoute & {
         superseded?: boolean;
         sessionChanged?: boolean;
