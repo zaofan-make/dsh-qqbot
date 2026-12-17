@@ -3632,8 +3632,12 @@ var QQS_V2_CSS = [
   '.qqs-ext button{white-space:nowrap}',
   '.qqs-ext-tabs{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;-webkit-overflow-scrolling:touch}.qqs-ext-tabs::-webkit-scrollbar{display:none}.qqs-ext-tabs>button{flex:0 0 auto}',
   '@media (max-width:599px){.qqs-ext{padding:12px!important}.qqs-mk-proxy{max-width:none!important;flex:1 1 160px}}',
+  '#qqs-dock-panel .dk-grip{display:none}',
   '@media (max-width:599px){',
-  '#qqs-dock-panel:not(.dk-full){left:0!important;right:0!important;bottom:0!important;top:auto!important;width:100%!important;max-width:100%!important;max-height:85vh!important;max-height:85dvh!important;border-radius:16px 16px 0 0!important;border-bottom:none!important}',
+  '#qqs-dock-panel:not(.dk-full){left:0!important;right:0!important;bottom:var(--qqs-kb,0px)!important;top:auto!important;width:100%!important;max-width:100%!important;max-height:calc(85vh - var(--qqs-kb,0px))!important;max-height:calc(85dvh - var(--qqs-kb,0px))!important;border-radius:16px 16px 0 0!important;border-bottom:none!important;transform:translateY(var(--qqs-sheet-dy,0px));transition:transform .18s ease-out}',
+  '#qqs-dock-panel.dk-dragging{transition:none!important}',
+  '#qqs-dock-panel:not(.dk-full) .dk-grip{display:flex;flex:1 0 100%;justify-content:center;align-items:center;padding:6px 0 4px;margin:-4px 0 2px;touch-action:none;cursor:grab}',
+  '#qqs-dock-panel:not(.dk-full) .dk-grip::before{content:"";width:40px;height:5px;border-radius:3px;background:var(--qqs-border)}',
   '#qqs-dock-panel:not(.dk-full) .dk-b{padding-bottom:calc(10px + env(safe-area-inset-bottom,0px))}',
   '#qqs-dock-panel .dk-h{flex-wrap:wrap;row-gap:6px;padding:8px 10px}',
   '#qqs-dock-panel .dk-h .dk-title{white-space:nowrap;flex:0 0 auto}',
@@ -4104,7 +4108,9 @@ function ensureV2Css() {
         ball.style.display = 'none'
         panel.style.display = 'flex'
         panel.style.left = 'auto'; panel.style.top = 'auto'; panel.style.right = 'auto'; panel.style.bottom = 'auto'
+        try { panel.style.setProperty('--qqs-sheet-dy', '0px') } catch (e) {}
         renderPanel()
+        try { onVV() } catch (e) {}
         // 等一帧内容渲染完再定位(offsetWidth/offsetHeight 才准确)
         setTimeout(layoutPanel, 0)
       }
@@ -4141,6 +4147,27 @@ function ensureV2Css() {
       }
       window.addEventListener('resize', onDockResize)
       window.addEventListener('orientationchange', onDockResize)
+      // ★ P1-5：手机软键盘避让（adjustPan / 悬浮键盘时 visualViewport.height 缩小，同步写入 --qqs-kb）
+      var onVV = function () {
+        try {
+          var vv = window.visualViewport
+          if (!vv || !panel || !open) return
+          var kb = Math.max(0, Math.round(window.innerHeight - vv.height - (vv.offsetTop || 0)))
+          panel.style.setProperty('--qqs-kb', kb + 'px')
+          if (kb > 0) {
+            var c = panel.querySelector('.dk-composer')
+            if (c && document.activeElement && c.contains(document.activeElement) && typeof c.scrollIntoView === 'function') {
+              c.scrollIntoView({ block: 'nearest' })
+            }
+          }
+        } catch (e) { /* ignore */ }
+      }
+      try {
+        if (window.visualViewport) {
+          window.visualViewport.addEventListener('resize', onVV)
+          window.visualViewport.addEventListener('scroll', onVV)
+        }
+      } catch (e) { /* ignore */ }
       function esc(v) { return String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;') }
       // ★ P1-2：请求合并（_inflight）+ 只读 GET 短期缓存（_cache）+ 代际防陈旧回填（_epoch）+ 结构化错误（apiR）
       var _inflight = new Map(), _cache = new Map(), _lastErr = {}, _epoch = {}
@@ -4275,6 +4302,12 @@ function ensureV2Css() {
           try { document.removeEventListener('keydown', onDockKeydown) } catch (e) {}
           try { document.removeEventListener('mousedown', onDockMousedown) } catch (e) {}
           try { window.removeEventListener('resize', onDockResize); window.removeEventListener('orientationchange', onDockResize) } catch (e) {}
+          try {
+            if (window.visualViewport) {
+              window.visualViewport.removeEventListener('resize', onVV)
+              window.visualViewport.removeEventListener('scroll', onVV)
+            }
+          } catch (e) {}
         }
       } catch (e) {}
 
@@ -6283,7 +6316,8 @@ function ensureV2Css() {
         var h = panel.querySelector('.dk-h')
         if (!h) return
         var opts = state.accts.map(function (a) { return '<option value="' + esc(a.ns) + '"' + (a.ns === state.ns ? ' selected' : '') + '>' + esc(a.ns) + (a.appId ? ' (' + a.appId + ')' : '') + (a.disabled ? ' [停用]' : '') + '</option>' }).join('')
-        h.innerHTML = '<span class="dk-title">🛡 QQ 群管理台</span>'
+        h.innerHTML = (QQS_V2 ? '<div class="dk-grip" aria-label="下拉收起"></div>' : '')
+          + '<span class="dk-title">🛡 QQ 群管理台</span>'
           + '<select class="qqs-sel" id="dk-ns" style="max-width:220px">' + (opts || '<option value="">无账号(去账号页添加)</option>') + '</select>'
           + '<span class="dk-sp" style="flex:1"></span>'
           + '<span class="dk-msg" id="dk-headmsg" style="color:#888;font-size:var(--qqs-fs-sm,12px)">直连 QQ 官方 · 面板操作 = 主人直发</span>'
@@ -6291,6 +6325,32 @@ function ensureV2Css() {
           + (qqsPluginNav() ? '<button class="dk-btn" id="dk-extnav" title="扩展功能（打开设置页「扩展」页签）">🧩</button>' : '')
           + '<button class="dk-btn" id="dk-full" title="全屏/还原">⛶</button>'
           + '<button class="dk-btn" id="dk-close" title="收回成球">➖</button>'
+        // ★ P1-5：窄屏抽屉拖拽条（仅 .dk-grip 响应下拉手势，不影响标题栏下拉框和按钮）
+        var grip = h.querySelector('.dk-grip')
+        if (grip) {
+          var _gDrag = null
+          grip.addEventListener('pointerdown', function (e) {
+            if (e.button && e.button !== 0) return
+            _gDrag = { y0: e.clientY, dy: 0, id: e.pointerId }
+            panel.classList.add('dk-dragging')
+            try { if (grip.setPointerCapture) grip.setPointerCapture(e.pointerId) } catch (err) {}
+          })
+          grip.addEventListener('pointermove', function (e) {
+            if (!_gDrag || (e.pointerId != null && _gDrag.id != null && e.pointerId !== _gDrag.id)) return
+            _gDrag.dy = Math.max(0, Math.round(e.clientY - _gDrag.y0))
+            panel.style.setProperty('--qqs-sheet-dy', _gDrag.dy + 'px')
+          })
+          var _gEnd = function (cancel) {
+            if (!_gDrag) return
+            var dy = _gDrag.dy
+            _gDrag = null
+            panel.classList.remove('dk-dragging')
+            panel.style.setProperty('--qqs-sheet-dy', '0px')
+            if (!cancel && dy > 120) { closePanel(); ball.style.display = 'block' }
+          }
+          grip.addEventListener('pointerup', function () { _gEnd(false) })
+          grip.addEventListener('pointercancel', function () { _gEnd(true) })
+        }
         var xb = h.querySelector('#dk-extnav')
         if (xb) xb.onclick = function (e) {
           e.stopPropagation()
@@ -9346,6 +9406,7 @@ function ensureV2Css() {
             loadJoins: loadJoins,
             loadMutes: loadMutes,
             trimChatBySeq: trimChatBySeq,
+            onVV: onVV,
           }
           if (typeof window.fetch === 'function' && !window.fetch.__qqsNetWrapped) {
             var _origFetch = window.fetch

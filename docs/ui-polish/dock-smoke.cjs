@@ -431,6 +431,41 @@ async function run() {
     fetchOverride = null;
   }
 
+  // 5d. P1-5：软键盘避让 visualViewport (--qqs-kb) 与抽屉拖拽条 (.dk-grip)
+  if (typeof dock.onVV === 'function') {
+    const origVV = win.visualViewport;
+    win.innerHeight = 800;
+    win.visualViewport = { height: 500, offsetTop: 0, addEventListener() {}, removeEventListener() {} };
+    dock.onVV();
+    assert.equal(panel.style.getPropertyValue('--qqs-kb'), '300px', 'onVV sets --qqs-kb = 300px');
+    win.visualViewport = { height: 800, offsetTop: 0, addEventListener() {}, removeEventListener() {} };
+    dock.onVV();
+    assert.equal(panel.style.getPropertyValue('--qqs-kb'), '0px', 'onVV resets --qqs-kb = 0px');
+    win.visualViewport = origVV;
+
+    const grip = panel.querySelector('.dk-grip');
+    if (mode === 'v2') {
+      assert.ok(grip, 'v2 dock head has .dk-grip');
+      // 模拟下拉 80px → 不关闭且回弹 0px
+      const mkEv = (type, y) => { const e = new win.Event(type, { bubbles: true }); e.clientY = y; e.pointerId = 1; e.button = 0; return e; };
+      grip.dispatchEvent(mkEv('pointerdown', 100));
+      grip.dispatchEvent(mkEv('pointermove', 180));
+      assert.equal(panel.style.getPropertyValue('--qqs-sheet-dy'), '80px', 'grip tracks drag dy');
+      grip.dispatchEvent(mkEv('pointerup', 180));
+      assert.equal(dock.isOpen(), true, 'drag <= 120px keeps dock open');
+      assert.equal(panel.style.getPropertyValue('--qqs-sheet-dy'), '0px', 'drag <= 120px snaps back');
+      // 模拟下拉 150px → 关闭面板
+      grip.dispatchEvent(mkEv('pointerdown', 100));
+      grip.dispatchEvent(mkEv('pointermove', 250));
+      grip.dispatchEvent(mkEv('pointerup', 250));
+      assert.equal(dock.isOpen(), false, 'drag > 120px closes dock');
+      dock.open();
+      await advanceFakeTime(20);
+    } else {
+      assert.equal(grip, null, 'v1 dock head has no .dk-grip');
+    }
+  }
+
   // 6. 校验清理函数无异常 + qqsTicker 中无残留 dock:* 任务
   assert.ok(typeof win.__qqsDockCleanup === 'function', '__qqsDockCleanup exists');
   win.__qqsDockCleanup();
