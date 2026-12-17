@@ -15,12 +15,12 @@ window.__ModuleLoader__.load({
     var READ = 'api/qqbot-settings/read'
     var UPDATE = 'api/qqbot-settings/update'
 
-    var labelStyle = { display: 'block', margin: '6px 0', fontSize: 13 }
+    var labelStyle = { display: 'block', margin: '6px 0', fontSize: 'var(--qqs-fs-md,13px)' }
     var inputStyle = { marginLeft: 8, padding: '2px 6px', border: '1px solid #8884', borderRadius: 4, background: 'transparent', color: 'inherit', width: 110 }
     var wideStyle = { ...inputStyle, width: 260 }
     var fullStyle = { ...inputStyle, width: '92%', display: 'block', margin: '4px 0 8px' }
     var boxStyle = { border: '1px solid var(--qqs-border,#e5e6eb)', borderRadius: 8, padding: '10px 14px 12px', margin: '8px 0', background: 'var(--qqs-card,#fff)' }
-    var sectionTitle = { fontWeight: 600, margin: '10px 0 4px', fontSize: 14, color: 'var(--qqs-text,#1f2329)' }
+    var sectionTitle = { fontWeight: 600, margin: '10px 0 4px', fontSize: 'var(--qqs-fs-lg,14px)', color: 'var(--qqs-text,#1f2329)' }
 
     // ── 迷你设计系统(2026-09-05 专家团定稿; 深色柔和适配宿主, 不刺眼) ──
     // 宿主 dsh web 为深色主题 → 卡片用半透明深色、文字浅色、主色用低饱和紫(贴合 #9775fa 系)
@@ -87,14 +87,17 @@ window.__ModuleLoader__.load({
       // v2：字号走 token —— 鼠标端与 v1 一致(13/12/14)，触控端(pointer:coarse)整体上调一档(14/13/16)
       fs: V2('var(--qqs-fs-md,13px)', 13), fsSm: V2('var(--qqs-fs-sm,12px)', 12), fsTitle: V2('var(--qqs-fs-lg,14px)', 14),
     }
-    var pageBg = { background: T.bg, borderRadius: T.radiusLg, padding: '12px 16px', minHeight: 300 }
+    var pageBg = { background: T.bg, borderRadius: T.radiusLg, padding: V2('var(--qqs-pad-page,14px 16px)', '12px 16px'), minHeight: 300 }
     var card = { background: T.card, border: '1px solid ' + T.border, borderRadius: T.radius }
     function btnStyle(variant, size) {
       var base = {
         border: '1px solid ' + T.border, borderRadius: T.radius, cursor: 'pointer', font: 'inherit',
-        padding: size === 'sm' ? '2px 10px' : '4px 14px', fontSize: size === 'sm' ? 12 : 13, lineHeight: '20px', whiteSpace: 'nowrap',
+        padding: V2(size === 'sm' ? '4px 12px' : '6px 16px', size === 'sm' ? '2px 10px' : '4px 14px'),
+        fontSize: size === 'sm' ? 'var(--qqs-fs-sm,12px)' : 'var(--qqs-fs-md,13px)',
+        lineHeight: '20px', whiteSpace: 'nowrap',
         transition: 'background .15s, border-color .15s, color .15s',
       }
+      if (QQS_V2) base.minHeight = 'var(--qqs-hit,30px)'
       if (variant === 'primary') return { ...base, background: T.primaryBg, color: 'var(--qqs-primary-fg,#6b5ae6)', borderColor: T.primaryBorder, fontWeight: 600 }
       if (variant === 'danger') return { ...base, background: T.dangerBg, color: T.danger, borderColor: '#f7656044', fontWeight: 600 }
       if (variant === 'ghost') return { ...base, background: 'transparent', color: T.text2 }
@@ -108,7 +111,7 @@ window.__ModuleLoader__.load({
       var m = { info: [T.primaryBg, T.primary], danger: [T.dangerBg, T.danger], success: [T.successBg, T.success], warn: [T.warnBg, T.warn] }[props.tone || 'info'] || [T.primaryBg, T.primary]
       var icon = props.tone === 'danger' ? '!' : props.tone === 'success' ? '✓' : props.tone === 'warn' ? '⚠' : 'i'
       return h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, background: m[0], border: '1px solid ' + m[1] + '44', borderRadius: T.radius, padding: '6px 12px', margin: '8px 0', fontSize: T.fsSm } },
-        h('span', { style: { flexShrink: 0, width: 18, height: 18, borderRadius: '50%', background: m[1], color: '#fff', textAlign: 'center', lineHeight: '18px', fontSize: 11, fontWeight: 700 } }, icon),
+        h('span', { style: { flexShrink: 0, width: 18, height: 18, borderRadius: '50%', background: m[1], color: '#fff', textAlign: 'center', lineHeight: '18px', fontSize: 'var(--qqs-fs-xs,11px)', fontWeight: 700 } }, icon),
         h('span', { style: { flex: 1, color: m[1] } }, props.children),
         props.action ? h(SButton, { variant: props.tone === 'danger' ? 'danger' : 'primary', size: 'sm', onClick: props.action.onClick }, props.action.label) : null)
     }
@@ -182,7 +185,7 @@ window.__ModuleLoader__.load({
           var on = it.key === props.value
           return h('div', { key: it.key, className: 'qqs-tab-item', onClick: function () { props.onChange && props.onChange(it.key) }, style: { cursor: 'pointer', padding: '8px 14px', fontSize: T.fsSm, color: on ? T.primary : T.text2, fontWeight: on ? 600 : 400, borderBottom: on ? '2px solid ' + T.primary : '2px solid transparent', marginBottom: -1, display: 'flex', alignItems: 'center', gap: 6 } },
             it.label,
-            it.badge > 0 ? h('span', { style: { background: T.danger, color: '#fff', borderRadius: 9, padding: '0 6px', fontSize: 11, lineHeight: '16px', fontWeight: 700 } }, it.badge) : null)
+            it.badge > 0 ? h('span', { style: { background: T.danger, color: '#fff', borderRadius: 9, padding: '0 6px', fontSize: 'var(--qqs-fs-xs,11px)', lineHeight: '16px', fontWeight: 700 } }, it.badge) : null)
         }))
     }
 
@@ -200,13 +203,13 @@ window.__ModuleLoader__.load({
       var gs = cands().filter(function (c) { return c.scope === 'group' })
       var cs = cands().filter(function (c) { return c.scope === 'c2c' })
       var label = val.name || (val.targetId ? String(val.targetId).slice(0, 8) : '')
-      var sec = { fontSize: 10, color: T.text3, padding: '3px 6px 1px', fontWeight: 600 }
+      var sec = { fontSize: 'var(--qqs-fs-xs,10px)', color: T.text3, padding: '3px 6px 1px', fontWeight: 600 }
       var item = { cursor: 'pointer', padding: '4px 8px', borderRadius: 4, fontSize: T.fsSm, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }
       function pick(c) { setOpen(false); setQ(''); props.onPick && props.onPick({ scope: c.scope, id: c.id, name: c.name || '' }) }
       return h('div', { style: { position: 'relative', flex: 1, minWidth: 0 } },
         h('div', { className: 'qqs-picker', onClick: function () { setOpen(!open); setQ('') }, style: { cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 5, padding: '2px 8px', minHeight: 22, border: '1px solid ' + T.border, borderRadius: T.radius, background: T.card, fontSize: T.fsSm, color: label ? T.text : T.text3, userSelect: 'none' } },
           h('span', { style: { flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, label ? '『' + label + '』' : '(未选,点此搜索)'),
-          h('span', { style: { fontSize: 10, color: T.text3 } }, '▾')),
+          h('span', { style: { fontSize: 'var(--qqs-fs-xs,10px)', color: T.text3 } }, '▾')),
         open ? h('div', { style: { position: 'absolute', top: '100%', left: 0, zIndex: 60, minWidth: 250, marginTop: 2, background: T.card, border: '1px solid ' + T.border, borderRadius: T.radius, boxShadow: '0 6px 18px rgba(0,0,0,.12)', padding: 6 } },
           h('input', { className: 'qqs-inp', style: { width: '100%', boxSizing: 'border-box', padding: '3px 8px', marginBottom: 4, fontSize: T.fsSm }, autoFocus: true, placeholder: '搜群名 / 昵称 / ID…', value: q, onChange: function (e) { setQ(e.target.value) } }),
           gs.length + cs.length === 0 ? h('div', { style: { padding: '8px 6px', color: T.text3, fontSize: T.fsSm, textAlign: 'center' } }, '没有匹配的聊天') : null,
@@ -369,7 +372,7 @@ window.__ModuleLoader__.load({
           {
             t: 'custom', render: function (ctx) {
               return h('button', {
-                className: 'qqs-btn', style: { padding: '2px 10px', fontSize: 12 },
+                className: 'qqs-btn', style: { padding: '2px 10px', fontSize: 'var(--qqs-fs-sm,12px)' },
                 onClick: function () { ctx.set('groupPrompt', DEFAULT_GROUP_PROMPT) },
               }, '恢复默认守则(表情包礼仪, 点下方「保存」生效)')
             }
@@ -735,7 +738,7 @@ window.__ModuleLoader__.load({
       if (f.t === 'radio') {
         return h('span', { style: { display: 'inline-flex', gap: 14, flexWrap: 'wrap', alignItems: 'center' } },
           (f.options || []).map(function (o) {
-            return h('label', { key: o.v, style: { display: 'inline-flex', gap: 5, alignItems: 'center', fontSize: 12, color: T.text2, cursor: 'pointer' } },
+            return h('label', { key: o.v, style: { display: 'inline-flex', gap: 5, alignItems: 'center', fontSize: 'var(--qqs-fs-sm,12px)', color: T.text2, cursor: 'pointer' } },
               h('input', { type: 'radio', name: 'qqs-f-' + f.k, checked: String(val) === o.v, onChange: function () { ctx.set(f.k, o.v) } }),
               o.label)
           }))
@@ -757,14 +760,14 @@ window.__ModuleLoader__.load({
         }, txt)
       }
       if (txt.length <= 110) {
-        return h('div', { style: { fontSize: 12, color: T.text3, margin: '2px 0 4px', lineHeight: 1.7, whiteSpace: 'pre-wrap' } }, txt)
+        return h('div', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: T.text3, margin: '2px 0 4px', lineHeight: 1.7, whiteSpace: 'pre-wrap' } }, txt)
       }
       return h('div', { style: { margin: '2px 0 4px' } },
         h('span', {
           onClick: function () { setOpen(!open) },
-          style: { fontSize: 12, color: T.primary, cursor: 'pointer', userSelect: 'none' },
+          style: { fontSize: 'var(--qqs-fs-sm,12px)', color: T.primary, cursor: 'pointer', userSelect: 'none' },
         }, open ? '▾ 收起说明' : 'ⓘ 说明(点开)'),
-        open ? h('div', { style: { fontSize: 12, color: T.text3, marginTop: 3, lineHeight: 1.75, whiteSpace: 'pre-wrap' } }, txt) : null)
+        open ? h('div', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: T.text3, marginTop: 3, lineHeight: 1.75, whiteSpace: 'pre-wrap' } }, txt) : null)
     }
 
     /** 分组介绍（长的收成一行 + 展开） */
@@ -775,7 +778,7 @@ window.__ModuleLoader__.load({
       if (QQS_V2) {
         return h('div', { className: 'qqs-gdesc' + (open ? '' : ' qqs-clamp2'), onClick: function () { setOpen(!open) }, title: open ? '' : '点开看完整介绍' }, txt)
       }
-      var st = { fontSize: 12, color: T.text3, lineHeight: 1.75, background: T.cardHi, border: '1px solid ' + T.borderLight, borderRadius: T.radius, padding: '6px 10px', margin: '0 0 8px' }
+      var st = { fontSize: 'var(--qqs-fs-sm,12px)', color: T.text3, lineHeight: 1.75, background: T.cardHi, border: '1px solid ' + T.borderLight, borderRadius: T.radius, padding: '6px 10px', margin: '0 0 8px' }
       if (txt.length <= 120) return h('div', { style: st }, txt)
       return h('div', { style: st },
         open ? txt : (txt.slice(0, 108) + '…'),
@@ -805,10 +808,10 @@ window.__ModuleLoader__.load({
       if (QQS_V2) return h(FieldRowV2, props)
       var f = props.f, ctx = props.ctx, val = fieldVal(ctx.cfg, f)
       var ctrl = renderControl(f, val, ctx)
-      var badge = props.sem ? h('span', { style: { fontSize: 11, color: T.primary, background: T.primaryBg, borderRadius: 999, padding: '0 6px', marginLeft: 6, whiteSpace: 'nowrap' } }, Math.round(props.sem * 100) + '% 匹配') : null
-      var lstyle = { fontSize: 13, color: T.text, lineHeight: 1.65 }
+      var badge = props.sem ? h('span', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: T.primary, background: T.primaryBg, borderRadius: 999, padding: '0 6px', marginLeft: 6, whiteSpace: 'nowrap' } }, Math.round(props.sem * 100) + '% 匹配') : null
+      var lstyle = { fontSize: 'var(--qqs-fs-md,13px)', color: T.text, lineHeight: 1.65 }
       var body
-      if (f.t === 'note') return h('div', { style: { fontSize: 12, color: T.text2, margin: '12px 0 2px', lineHeight: 1.7, fontWeight: 600 } }, f.label)
+      if (f.t === 'note') return h('div', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: T.text2, margin: '12px 0 2px', lineHeight: 1.7, fontWeight: 600 } }, f.label)
       if (f.t === 'custom') body = h('div', { style: { margin: '8px 0' } }, ctrl)
       else if (f.t === 'bool') {
         body = h('label', { style: { display: 'flex', alignItems: 'flex-start', gap: 8, margin: '6px 0', cursor: 'pointer' } },
@@ -1179,7 +1182,7 @@ window.__ModuleLoader__.load({
             new Function('qqbotExt', 'shadowRoot', res[2])(api, sr)
           } catch (e) {
             var d = document.createElement('div')
-            d.style.cssText = 'color:#c33;font-size:12px;padding:6px 0'
+            d.style.cssText = 'color:#c33;font-size:var(--qqs-fs-sm,12px);padding:6px 0'
             d.textContent = '卡片脚本出错: ' + (e && e.message ? e.message : e)
             sr.appendChild(d)
           }
@@ -1457,10 +1460,10 @@ window.__ModuleLoader__.load({
           onClick: function () { setFolded(function (m) { var n = Object.assign({}, m); n[g.id] = !m[g.id]; return n }) },
           style: { display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', padding: '10px 14px', borderBottom: isFolded ? 'none' : '1px solid ' + T.borderLight, userSelect: 'none' },
         },
-          h('span', { style: { fontSize: 14, fontWeight: 700, color: T.text } }, g.icon + ' ' + g.title),
+          h('span', { style: { fontSize: 'var(--qqs-fs-lg,14px)', fontWeight: 700, color: T.text } }, g.icon + ' ' + g.title),
           h('span', { style: { flex: 1 } }),
-          !qq && (g.fields || []).length > 0 ? h('span', { style: { fontSize: 12, color: T.text3 } }, ((g.fields || []).length) + ' 项') : null,
-          h('span', { style: { fontSize: 12, color: T.text3 } }, isFolded ? '▸' : '▾'))
+          !qq && (g.fields || []).length > 0 ? h('span', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: T.text3 } }, ((g.fields || []).length) + ' 项') : null,
+          h('span', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: T.text3 } }, isFolded ? '▸' : '▾'))
         return h('div', { key: g.id, id: 'qqs-g-' + g.id, style: { background: T.card, border: '1px solid ' + T.border, borderRadius: T.radiusLg, marginBottom: 12, overflow: 'hidden' } },
           header,
           isFolded ? null : h('div', { style: { padding: '10px 14px 14px' } },
@@ -1472,34 +1475,34 @@ window.__ModuleLoader__.load({
         FGROUPS.map(function (g) {
           return h('span', {
             key: g.id, onClick: function () { jump(g.id) },
-            style: { fontSize: 12, color: T.text2, background: T.cardHi, border: '1px solid ' + T.border, borderRadius: 999, padding: '3px 10px', cursor: 'pointer', whiteSpace: 'nowrap' },
+            style: { fontSize: 'var(--qqs-fs-sm,12px)', color: T.text2, background: T.cardHi, border: '1px solid ' + T.border, borderRadius: 999, padding: '3px 10px', cursor: 'pointer', whiteSpace: 'nowrap' },
           }, GSHORT[g.id] || (g.icon + ' ' + g.title))
         }))
 
       var toolbar = h('div', { style: { margin: '0 0 10px' } },
         h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 6 } },
-        h('span', { style: { fontSize: 11, color: T.text3, flexShrink: 0 } }, '精确'),
+        h('span', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: T.text3, flexShrink: 0 } }, '精确'),
         h('input', {
           className: 'qqs-inp', placeholder: '🔍 精确搜索：字面匹配 名称 / 说明 / 键名（如"间隔""审批"）',
           style: { flex: 1, minWidth: 180, padding: '5px 10px', border: '1px solid ' + T.border, borderRadius: T.radius, background: T.card },
           value: q, onChange: function (e) { setQ(e.target.value) },
         }),
-        q ? h('span', { onClick: function () { setQ('') }, style: { fontSize: 12, color: T.text3, cursor: 'pointer' } }, '清空') : null,
+        q ? h('span', { onClick: function () { setQ('') }, style: { fontSize: 'var(--qqs-fs-sm,12px)', color: T.text3, cursor: 'pointer' } }, '清空') : null,
         dirtyN
-          ? h('span', { style: { fontSize: 12, color: T.warn, fontWeight: 700, whiteSpace: 'nowrap' } }, '● 有未保存改动(' + dirtyN + ')')
-          : h('span', { style: { fontSize: 12, color: T.success, whiteSpace: 'nowrap' } }, '✓ 已同步'),
-        msg ? h('span', { style: { fontSize: 12, color: T.text2, whiteSpace: 'nowrap' } }, msg) : null,
+          ? h('span', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: T.warn, fontWeight: 700, whiteSpace: 'nowrap' } }, '● 有未保存改动(' + dirtyN + ')')
+          : h('span', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: T.success, whiteSpace: 'nowrap' } }, '✓ 已同步'),
+        msg ? h('span', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: T.text2, whiteSpace: 'nowrap' } }, msg) : null,
         h(SButton, { variant: 'primary', onClick: doSave }, dirtyN ? ('保存(' + dirtyN + ')') : '保存'),
         h(SButton, { variant: 'ghost', onClick: load }, '放弃修改')),
         h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
-          h('span', { style: { fontSize: 11, color: T.text3, flexShrink: 0 } }, '模糊'),
+          h('span', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: T.text3, flexShrink: 0 } }, '模糊'),
           h('input', {
             className: 'qqs-inp', placeholder: '🧠 语义搜索：说人话也行（"回复太慢""图刷屏""踢人""进群申请"）',
             style: { flex: 1, minWidth: 180, padding: '5px 10px', border: '1px solid ' + T.border, borderRadius: T.radius, background: T.card },
             value: q2, onChange: function (e) { setQ2(e.target.value) },
           }),
-          q2 ? h('span', { onClick: function () { setQ2('') }, style: { fontSize: 12, color: T.text3, cursor: 'pointer' } }, '清空') : null,
-          h('span', { style: { fontSize: 11, color: T.text3, whiteSpace: 'nowrap' } }, '程序算的相似度 · 本地即时')))
+          q2 ? h('span', { onClick: function () { setQ2('') }, style: { fontSize: 'var(--qqs-fs-sm,12px)', color: T.text3, cursor: 'pointer' } }, '清空') : null,
+          h('span', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: T.text3, whiteSpace: 'nowrap' } }, '程序算的相似度 · 本地即时')))
 
       // ── 扩展 UI 卡片（2026-10-26）─────────────────────────────────────────
       //   扩展在 {dataRoot}/.qqbot-extensions/ui/<id>/ 放 card.html / card.css / card.js，
@@ -1594,14 +1597,14 @@ window.__ModuleLoader__.load({
 
       return h('div', { style: { maxWidth: 720 } },
         h('h2', { style: { margin: '0 0 6px' } }, 'QQ 机器人设置'),
-        h('p', { style: { fontSize: 12, color: T.text3, margin: '0 0 10px' } }, '改完点「保存」立刻生效(不用重启)。看不懂的项放着别动就行;想恢复"不限制"就把数字填 0、勾选取消、列表清空。只提交你改过的字段——没碰的项不会被动。'),
+        h('p', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: T.text3, margin: '0 0 10px' } }, '改完点「保存」立刻生效(不用重启)。看不懂的项放着别动就行;想恢复"不限制"就把数字填 0、勾选取消、列表清空。只提交你改过的字段——没碰的项不会被动。'),
         toolbar,
         chips,
         visible.length ? visible : h(Empty, { icon: '🔍', text: '没有匹配「' + q + '」的设置项' }),
         h('div', { style: { margin: '14px 0', display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
           h(SButton, { variant: 'primary', onClick: doSave }, dirtyN ? ('保存(' + dirtyN + ' 项改动)') : '保存'),
           h(SButton, { variant: 'ghost', onClick: load }, '放弃修改(重新读取)'),
-          msg ? h('span', { style: { fontSize: 13, color: T.text2 } }, msg) : null,
+          msg ? h('span', { style: { fontSize: 'var(--qqs-fs-md,13px)', color: T.text2 } }, msg) : null,
           close ? h(SButton, { variant: 'ghost', onClick: close }, '完成') : null),
         // ★ 2026-10-27：这里原来挂 #qqs-ext-cards（内嵌卡片），已改为顶栏页签，容器不需要了
         null)
@@ -1809,9 +1812,9 @@ window.__ModuleLoader__.load({
               }))
         body = mute === null ? h(Empty, { icon: '⏳', text: '加载中…' })
           : h('div', null,
-            h('div', { style: { fontWeight: 700, fontSize: 13, margin: '10px 0 4px' } }, '① 选择成员禁言'),
+            h('div', { style: { fontWeight: 700, fontSize: 'var(--qqs-fs-md,13px)', margin: '10px 0 4px' } }, '① 选择成员禁言'),
             pickList,
-            h('div', { style: { fontWeight: 700, fontSize: 13, margin: '14px 0 4px' } }, '② 正在禁言中(官方状态)'),
+            h('div', { style: { fontWeight: 700, fontSize: 'var(--qqs-fs-md,13px)', margin: '14px 0 4px' } }, '② 正在禁言中(官方状态)'),
             h(StatusBar, { tone: 'info' }, '全员禁言: ' + (muteMode === 'always' ? '常开' : muteMode === 'schedule' ? '定时' : '关闭') + ' —— 只能操作普通成员, 群主/管理员不可禁。'),
             h(DataTable, { cols: muteCols, rows: muteRows, emptyText: '没有正在禁言的成员' }))
       } else if (tab === 'members') {
@@ -1824,7 +1827,7 @@ window.__ModuleLoader__.load({
         ]
         body = h('div', null,
           h(StatusBar, { tone: 'danger', action: { label: '去开放平台申请', onClick: function () { window.open('https://q.qq.com', '_blank') } } }, '官方"群成员列表"接口尚未开放 —— 下方为本地兜底名单(机器人见过的发言者), 仅用于帮你认人。'),
-          h('div', { style: { fontWeight: 700, fontSize: 13, margin: '10px 0 4px' } }, '本地成员清单(机器人见过的)'),
+          h('div', { style: { fontWeight: 700, fontSize: 'var(--qqs-fs-md,13px)', margin: '10px 0 4px' } }, '本地成员清单(机器人见过的)'),
           h(DataTable, { cols: memCols, rows: memRows, emptyText: '暂无记录 —— 群友发言后自动出现' }))
       }
 
@@ -1868,20 +1871,20 @@ window.__ModuleLoader__.load({
       return h('div', { style: { position: 'fixed', inset: 0, background: '#000c', zIndex: 999, display: 'flex', alignItems: 'center', justifyContent: 'center' }, onClick: function () { props.onClose() } },
         h('div', { className: 'qqs-modal', style: { background: '#22252e', borderRadius: 12, padding: 14, maxWidth: 560, width: '92%', maxHeight: '88vh', overflow: 'auto' }, onClick: function (e) { e.stopPropagation() } },
           h('img', { src: API_IMG + encodeURIComponent(it.id) + (lbDD ? '&dataDir=' + encodeURIComponent(lbDD) : ''), style: { maxWidth: '100%', maxHeight: '46vh', borderRadius: 8, display: 'block', margin: '0 auto', objectFit: 'contain' } }),
-          h('p', { style: { fontSize: 12, color: '#999' } }, '图号 ' + it.id.slice(0, 8) + ' · ' + (LAYER_LABEL[it.layer] || it.layer) + ' · 用过 ' + (it.useCount || 0) + ' 次'),
-          h('div', { style: { fontSize: 13, margin: '4px 0' } }, '标签(逗号或空格分开都行,自动去重):'),
+          h('p', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: '#999' } }, '图号 ' + it.id.slice(0, 8) + ' · ' + (LAYER_LABEL[it.layer] || it.layer) + ' · 用过 ' + (it.useCount || 0) + ' 次'),
+          h('div', { style: { fontSize: 'var(--qqs-fs-md,13px)', margin: '4px 0' } }, '标签(逗号或空格分开都行,自动去重):'),
           h('input', { className: 'qqs-inp', style: { width: '100%', padding: '4px 8px' }, value: tagsText, onChange: function (e) { setTagsText(e.target.value) } }),
-          h('div', { style: { fontSize: 13, margin: '6px 0 2px' } }, '描述(一句话说明画面和适合场合):'),
+          h('div', { style: { fontSize: 'var(--qqs-fs-md,13px)', margin: '6px 0 2px' } }, '描述(一句话说明画面和适合场合):'),
           h('textarea', { className: 'qqs-area', style: { width: '100%', minHeight: 54 }, value: desc, onChange: function (e) { setDesc(e.target.value) } }),
-          h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', margin: '6px 0', fontSize: 12, color: '#aaa' } },
+          h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', margin: '6px 0', fontSize: 'var(--qqs-fs-sm,12px)', color: '#aaa' } },
             h('span', { style: { flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', direction: 'rtl', textAlign: 'left' } }, it.path || ''),
-            h('button', { className: 'qqs-btn', style: { padding: '2px 8px', fontSize: 12 }, onClick: function () { try { navigator.clipboard.writeText(it.path || '').then(function () { setSaved('原路径已复制 ✓') }).catch(function () { setSaved('复制失败') }) } catch (e2) { setSaved('复制失败:' + e2.message) } } }, '复制原路径')),
+            h('button', { className: 'qqs-btn', style: { padding: '2px 8px', fontSize: 'var(--qqs-fs-sm,12px)' }, onClick: function () { try { navigator.clipboard.writeText(it.path || '').then(function () { setSaved('原路径已复制 ✓') }).catch(function () { setSaved('复制失败') }) } catch (e2) { setSaved('复制失败:' + e2.message) } } }, '复制原路径')),
           h('div', { style: { marginTop: 8, display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' } },
             h('button', { className: 'qqs-btn', onClick: function () { doBatch('tag', { tags: tagsText.split(/[,，\s]+/).map(function (s) { return s.trim() }).filter(Boolean), desc: desc }) } }, '保存'),
             it.layer !== 'library' ? h('button', { className: 'qqs-btn', onClick: function () { doBatch('promote') } }, '移入收藏') : null,
             it.layer !== 'trash' ? h('button', { className: 'qqs-btn', onClick: function () { doBatch('trash') } }, '送回收站') : null,
             it.layer === 'trash' ? h('button', { className: 'qqs-btn', onClick: function () { doBatch('restore') } }, '恢复') : null,
-            saved ? h('span', { style: { fontSize: 12, color: '#2f9e44' } }, saved) : null,
+            saved ? h('span', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: '#2f9e44' } }, saved) : null,
             h('button', { className: 'qqs-btn', onClick: function () { props.onClose() } }, '关闭'))))
     }
 
@@ -1928,7 +1931,7 @@ window.__ModuleLoader__.load({
           h('div', null,
             h('input', { className: 'qqs-inp', ref: fileInput, type: 'file', accept: 'image/*', multiple: true }),
             h('button', { className: 'qqs-btn', style: { marginLeft: 8 }, onClick: pickFiles }, '上传所选图片')),
-          h('p', { style: { fontSize: 12, color: '#999' } }, '或粘贴每行一个：图片URL 或 电脑上的图片路径'),
+          h('p', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: '#999' } }, '或粘贴每行一个：图片URL 或 电脑上的图片路径'),
           h('textarea', { className: 'qqs-area', style: { width: '100%', minHeight: 70 }, value: text, placeholder: 'https://… 或 D:\\…\\xx.jpg', onChange: function (e) { setText(e.target.value) } }),
           h('div', { style: { margin: '6px 0' } },
             h('button', { className: 'qqs-btn', onClick: function () {
@@ -1937,8 +1940,8 @@ window.__ModuleLoader__.load({
               var paths = lines.filter(function (x) { return !/^https?:\/\//i.test(x) })
               doImport({ urls: urls, paths: paths })
             } }, '导入粘贴的内容')),
-          fileMsg ? h('p', { style: { fontSize: 12 } }, fileMsg) : null,
-          result ? h('p', { style: { fontSize: 13, color: '#2f9e44' } }, result) : null,
+          fileMsg ? h('p', { style: { fontSize: 'var(--qqs-fs-sm,12px)' } }, fileMsg) : null,
+          result ? h('p', { style: { fontSize: 'var(--qqs-fs-md,13px)', color: '#2f9e44' } }, result) : null,
           h('div', { style: { textAlign: 'right', marginTop: 8 } }, h('button', { className: 'qqs-btn', onClick: function () { props.onClose() } }, '关闭'))))
     }
 
@@ -2024,12 +2027,12 @@ window.__ModuleLoader__.load({
             return h('button', { className: 'qqs-btn', key: p[0], style: { padding: '3px 10px', fontWeight: layer === p[0] ? 700 : 400 }, onClick: function () { setLayer(p[0]) } }, p[1])
           }),
           h('input', { className: 'qqs-inp', placeholder: '搜标签/描述…', value: q, style: { flex: 1, minWidth: 140 }, onChange: function (e) { setQ(e.target.value) } }),
-          h('label', { style: { fontSize: 13, whiteSpace: 'nowrap' } }, h('input', { className: 'qqs-cb', type: 'checkbox', checked: untagged, onChange: function (e) { setUntagged(e.target.checked) } }), ' 只看没打标的'),
+          h('label', { style: { fontSize: 'var(--qqs-fs-md,13px)', whiteSpace: 'nowrap' } }, h('input', { className: 'qqs-cb', type: 'checkbox', checked: untagged, onChange: function (e) { setUntagged(e.target.checked) } }), ' 只看没打标的'),
           h('button', { className: 'qqs-btn', onClick: function () { setImp(true) } }, '导入'),
           // ★ 4.4：必须包一层 —— 原来 onClick: load 会把 React 点击事件对象当 quiet 传进去，
           //   而 quiet 为真时失败分支不报错、也不清勾选，用户点刷新会觉得什么都没发生。
           h('button', { className: 'qqs-btn', onClick: function () { load(false) } }, '刷新')),
-        h('p', { style: { fontSize: 12, color: 'var(--qqs-text2,#888)' } }, '共 ' + items.length + ' 张。点图看大图并编辑标签/描述;勾选后底部批量操作。'),
+        h('p', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: 'var(--qqs-text2,#888)' } }, '共 ' + items.length + ' 张。点图看大图并编辑标签/描述;勾选后底部批量操作。'),
         items.length === 0 ? h('p', { style: { color: 'var(--qqs-text2,#888)', padding: 20, textAlign: 'center' } }, '这里还没有图' + (untagged ? '(没有未打标的图了 🎉)' : '，点右上角「导入」或等群里发图自动收藏')) : null,
         h('div', { ref: gridRef, onMouseDown: onGridDown, style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill,minmax(104px,1fr))', gap: 14, padding: 14, userSelect: 'none', cursor: 'crosshair', minHeight: 120 } },
           items.map(function (it) {
@@ -2037,19 +2040,19 @@ window.__ModuleLoader__.load({
             return h('div', { key: it.id, 'data-sel-card': true, className: 'qqs-card', style: { position: 'relative', border: '1px solid ' + (on ? '#2f9e44' : '#8883'), borderRadius: 8, overflow: 'hidden', cursor: 'pointer' }, onClick: function () { if (suppressRef.current) return; setBox(it) } },
               h('img', { src: API_IMG + encodeURIComponent(it.id) + (DD ? '&dataDir=' + encodeURIComponent(DD) : ''), style: { width: '100%', height: 104, objectFit: 'cover', display: 'block' } }),
               h('input', { className: 'qqs-cb', type: 'checkbox', checked: on, style: { position: 'absolute', left: 4, top: 4 }, onClick: function (e) { e.stopPropagation(); toggle(it.id) } }),
-              it.tags && it.tags.length ? h('span', { style: { position: 'absolute', left: 4, bottom: 2, fontSize: 10, color: '#fff', background: '#0009', borderRadius: 4, padding: '0 4px', maxWidth: '80%', overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis' } }, it.tags[0]) : null,
-              it.layer === 'library' ? h('span', { style: { position: 'absolute', right: 4, bottom: 2, fontSize: 10, color: '#ffd43b' } }, '★') : null,
-              it.layer === 'trash' ? h('span', { style: { position: 'absolute', right: 4, bottom: 2, fontSize: 10, color: '#ffa94d' } }, '回收站') : null)
+              it.tags && it.tags.length ? h('span', { style: { position: 'absolute', left: 4, bottom: 2, fontSize: 'var(--qqs-fs-xs,10px)', color: '#fff', background: '#0009', borderRadius: 4, padding: '0 4px', maxWidth: '80%', overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis' } }, it.tags[0]) : null,
+              it.layer === 'library' ? h('span', { style: { position: 'absolute', right: 4, bottom: 2, fontSize: 'var(--qqs-fs-xs,10px)', color: '#ffd43b' } }, '★') : null,
+              it.layer === 'trash' ? h('span', { style: { position: 'absolute', right: 4, bottom: 2, fontSize: 'var(--qqs-fs-xs,10px)', color: '#ffa94d' } }, '回收站') : null)
           })),
         h('div', { style: { height: 120, cursor: 'crosshair', userSelect: 'none' } }),
         sel.length ? h('div', { style: { position: 'sticky', bottom: 8, marginTop: 10, background: 'rgba(255,255,255,.86)', border: '1px solid #00000030', borderRadius: 12, padding: '8px 12px', display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', boxShadow: '0 6px 22px rgba(0,0,0,.18)', backdropFilter: 'blur(4px)' } },
           h('span', { style: { fontWeight: 800, color: 'var(--qqs-text,#171a21)' } }, '已选 ' + sel.length + ' 张'),
-          layer !== 'trash' ? h('button', { onClick: function () { batch('promote') }, style: { font: 'inherit', cursor: 'pointer', padding: '4px 12px', borderRadius: 9, border: '1px solid #2f9e4499', background: 'rgba(47,158,68,.12)', color: '#1d7a31', fontWeight: 700, fontSize: 13 } }, '移入收藏 ★') : null,
-          layer !== 'trash' ? h('button', { onClick: function () { batch('trash') }, style: { font: 'inherit', cursor: 'pointer', padding: '4px 12px', borderRadius: 9, border: '1px solid #e8590c99', background: 'rgba(232,89,12,.12)', color: '#c2450a', fontWeight: 700, fontSize: 13 } }, '送回收站') : null,
-          layer === 'trash' ? h('button', { onClick: function () { batch('restore') }, style: { font: 'inherit', cursor: 'pointer', padding: '4px 12px', borderRadius: 9, border: '1px solid #2f9e4499', background: 'rgba(47,158,68,.12)', color: '#1d7a31', fontWeight: 700, fontSize: 13 } }, '恢复') : null,
-          h('button', { onClick: function () { setSel([]) }, style: { font: 'inherit', cursor: 'pointer', padding: '4px 12px', borderRadius: 9, border: '1px solid #00000030', background: 'rgba(255,255,255,.7)', color: 'var(--qqs-text,#444)', fontWeight: 600, fontSize: 13 } }, '取消')) : null,
+          layer !== 'trash' ? h('button', { onClick: function () { batch('promote') }, style: { font: 'inherit', cursor: 'pointer', padding: '4px 12px', borderRadius: 9, border: '1px solid #2f9e4499', background: 'rgba(47,158,68,.12)', color: '#1d7a31', fontWeight: 700, fontSize: 'var(--qqs-fs-md,13px)' } }, '移入收藏 ★') : null,
+          layer !== 'trash' ? h('button', { onClick: function () { batch('trash') }, style: { font: 'inherit', cursor: 'pointer', padding: '4px 12px', borderRadius: 9, border: '1px solid #e8590c99', background: 'rgba(232,89,12,.12)', color: '#c2450a', fontWeight: 700, fontSize: 'var(--qqs-fs-md,13px)' } }, '送回收站') : null,
+          layer === 'trash' ? h('button', { onClick: function () { batch('restore') }, style: { font: 'inherit', cursor: 'pointer', padding: '4px 12px', borderRadius: 9, border: '1px solid #2f9e4499', background: 'rgba(47,158,68,.12)', color: '#1d7a31', fontWeight: 700, fontSize: 'var(--qqs-fs-md,13px)' } }, '恢复') : null,
+          h('button', { onClick: function () { setSel([]) }, style: { font: 'inherit', cursor: 'pointer', padding: '4px 12px', borderRadius: 9, border: '1px solid #00000030', background: 'rgba(255,255,255,.7)', color: 'var(--qqs-text,#444)', fontWeight: 600, fontSize: 'var(--qqs-fs-md,13px)' } }, '取消')) : null,
         mq ? h('div', { style: { position: 'fixed', left: mq.x0, top: mq.y0, width: Math.max(0, mq.x1 - mq.x0), height: Math.max(0, mq.y1 - mq.y0), border: '1px dashed #5b9dff', background: '#5b9dff22', pointerEvents: 'none', zIndex: 500 } }) : null,
-        msg ? h('p', { style: { fontSize: 13, color: '#2f9e44' } }, msg) : null,
+        msg ? h('p', { style: { fontSize: 'var(--qqs-fs-md,13px)', color: '#2f9e44' } }, msg) : null,
         box ? h(Lightbox, { item: box, storeDir: DD || undefined, onClose: function () { setBox(null); load() }, onChanged: load }) : null,
         imp ? h(ImportPanel, { storeDir: DD || undefined, onClose: function () { setImp(false); load() } }) : null)
     }
@@ -2223,7 +2226,7 @@ window.__ModuleLoader__.load({
 
       // ★ 审核 P1-6：读失败要看得见（原来那句「读取配置中…」把错误信息也一起挡住了）
       if (!cfg) {
-        return h('div', { style: { padding: 20, fontSize: 13 } },
+        return h('div', { style: { padding: 20, fontSize: 'var(--qqs-fs-md,13px)' } },
           h('div', { style: { color: T.text2, marginBottom: 10 } }, msg || '读取配置中…'),
           h(SButton, { variant: 'ghost', onClick: load }, '重试读取'))
       }
@@ -2232,33 +2235,33 @@ window.__ModuleLoader__.load({
         var on = isOn(bucket, cls, name)
         return h('label', {
           key: bucket + ':' + name,
-          style: { display: 'flex', alignItems: 'center', gap: 8, padding: '5px 8px', fontSize: 13, cursor: 'pointer', borderRadius: 8,
+          style: { display: 'flex', alignItems: 'center', gap: 8, padding: '5px 8px', fontSize: 'var(--qqs-fs-md,13px)', cursor: 'pointer', borderRadius: 8,
                    background: on ? 'transparent' : 'rgba(0,0,0,.03)' },
         },
           h('input', { type: 'checkbox', checked: on, onChange: function (e) { setOne(bucket, name, e.target.checked) } }),
           h('span', { style: { color: on ? T.text : T.text2 } }, label || name),
-          h('span', { style: { fontSize: 11, color: T.text2, marginLeft: 'auto', fontFamily: 'monospace' } }, name))
+          h('span', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: T.text2, marginLeft: 'auto', fontFamily: 'monospace' } }, name))
       }
       function classBlock(bucket, cls, cfgDef) {
         var members = (cfgDef.tools || cfgDef.tabs || []).map(function (x) { return x[0] })
         var st = classState(bucket, cls, members)
         return h('div', { key: bucket + ':' + cls, style: { border: '1px solid rgba(0,0,0,.08)', borderRadius: 12, margin: '10px 0', overflow: 'hidden' } },
           h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, padding: '9px 12px', background: 'rgba(125,211,252,.10)' } },
-            h('label', { style: { display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontWeight: 700, fontSize: 14 } },
+            h('label', { style: { display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', fontWeight: 700, fontSize: 'var(--qqs-fs-lg,14px)' } },
               h('input', {
                 type: 'checkbox', checked: st.all,
                 onChange: function (e) { setClass(bucket, cls, members, e.target.checked) },
               }),
               cfgDef.label),
-            h('span', { style: { fontSize: 11, color: T.text2 } }, st.all ? '全部显示' : (st.none ? '全部隐藏' : ('已隐藏 ' + (st.total - st.on) + ' 个'))),
-            h('span', { style: { fontSize: 11, color: T.text2, marginLeft: 'auto' } }, cfgDef.desc || '')),
+            h('span', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: T.text2 } }, st.all ? '全部显示' : (st.none ? '全部隐藏' : ('已隐藏 ' + (st.total - st.on) + ' 个'))),
+            h('span', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: T.text2, marginLeft: 'auto' } }, cfgDef.desc || '')),
           h('div', { style: { padding: '6px 8px 10px' } },
             (cfgDef.tools || cfgDef.tabs || []).map(function (x) { return row(bucket, cls, x[0], x[1]) })))
       }
 
       return h('div', null,
         h('h2', null, '工具与界面'),
-        h('div', { style: { fontSize: 12, color: T.text2, lineHeight: 1.7, margin: '0 0 10px' } },
+        h('div', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: T.text2, lineHeight: 1.7, margin: '0 0 10px' } },
           '决定「AI 能用哪些工具」和「悬浮球里显示哪些标签」。',
           h('br'), '· 关掉的工具不会注册 —— AI 完全看不见，它的说明也不再每轮占 context。',
           h('br'), '· 悬浮球本身不会消失（它还是容器），只是隐藏里面的标签；',
@@ -2268,12 +2271,12 @@ window.__ModuleLoader__.load({
         h('div', { style: { display: 'flex', gap: 8, margin: '12px 0 4px' } },
           h(SButton, { variant: 'primary', onClick: doSave }, dirty ? ('保存(' + dirty + ' 项)') : '保存'),
           h(SButton, { variant: 'ghost', onClick: load }, '放弃修改'),
-          msg ? h('span', { style: { fontSize: 12, color: T.text2, alignSelf: 'center' } }, msg) : null),
+          msg ? h('span', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: T.text2, alignSelf: 'center' } }, msg) : null),
         h('h3', { style: { margin: '16px 0 2px' } }, '工具可见性（32 个）'),
         TOOL_CLASSES.map(function (c) { return classBlock('tools', c.key, c) }),
         h('h3', { style: { margin: '20px 0 2px' } }, '悬浮球标签'),
         DOCK_CLASSES.map(function (c) { return classBlock('dock', c.key, c) }),
-        h('div', { style: { fontSize: 12, color: T.text2, margin: '10px 0 20px', padding: '8px 10px', background: 'rgba(0,0,0,.03)', borderRadius: 8 } },
+        h('div', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: T.text2, margin: '10px 0 20px', padding: '8px 10px', background: 'rgba(0,0,0,.03)', borderRadius: 8 } },
           '💡 自定义扩展的标签（' , h('code', null, '__qqsDockTabs'),
           '）始终显示 —— 它们是你自己装的，不跟内置标签一起隐藏。'),
         h(ExampleSyncSection, { ns: ns, acct: props && props.acct }))
@@ -2406,8 +2409,8 @@ window.__ModuleLoader__.load({
       return h('div', { style: { marginTop: 22, paddingTop: 16, borderTop: '1px solid rgba(0,0,0,.08)' } },
         h('h3', { style: { margin: '0 0 6px' } },
           '扩展示例自动更新（覆盖铺设）',
-          data && data.pkgVersion ? h('span', { style: { fontSize: 12, fontWeight: 500, color: T.text2, marginLeft: 8 } }, '包版本 v' + data.pkgVersion) : null),
-        h('div', { style: { fontSize: 12, color: T.text2, lineHeight: 1.7, margin: '0 0 10px' } },
+          data && data.pkgVersion ? h('span', { style: { fontSize: 'var(--qqs-fs-sm,12px)', fontWeight: 500, color: T.text2, marginLeft: 8 } }, '包版本 v' + data.pkgVersion) : null),
+        h('div', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: T.text2, lineHeight: 1.7, margin: '0 0 10px' } },
           '检测当前版本 ', h('code', null, 'examples/'), ' 目录中的所有扩展示例，默认', h('strong', null, '全部不勾选'), '（绝不擅自覆盖你改过的文件）。',
           h('br'), '· 勾选并保存后，下次插件更新重启时会自动把已勾选项覆盖铺设到当前机器人（', h('strong', null, acctId), '）。',
           h('br'), '· 点「立即覆盖更新」会马上把已勾选的示例覆盖写入下方目标扩展目录。',
@@ -2418,9 +2421,9 @@ window.__ModuleLoader__.load({
           outdatedCnt > 0 ? h(SButton, { variant: 'ghost', disabled: busy, onClick: pickOutdated }, '勾选有更新(' + outdatedCnt + ')') : null,
           curIds.length > 0 ? h(SButton, { variant: 'ghost', disabled: busy, onClick: clearAll }, '全不选') : null,
           h(SButton, { variant: 'ghost', disabled: busy, onClick: function () { loadExamples(false) } }, '刷新检测')),
-        err ? h('div', { style: { fontSize: 12, color: '#dc2626', margin: '6px 0' } }, '✗ ', err) : null,
-        msg ? h('div', { style: { fontSize: 12, color: T.text2, margin: '6px 0' } }, msg) : null,
-        !data && !err ? h('div', { style: { fontSize: 12, color: T.text2, padding: '8px 0' } }, '正在扫描当前版本 examples 目录…') : null,
+        err ? h('div', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: '#dc2626', margin: '6px 0' } }, '✗ ', err) : null,
+        msg ? h('div', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: T.text2, margin: '6px 0' } }, msg) : null,
+        !data && !err ? h('div', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: T.text2, padding: '8px 0' } }, '正在扫描当前版本 examples 目录…') : null,
         cats.map(function (cat) {
           var list = items.filter(function (it) { return it.category === cat.key })
           var selectable = list.filter(function (it) { return !it.packed })
@@ -2428,23 +2431,23 @@ window.__ModuleLoader__.load({
           var allOn = selectable.length > 0 && selCount === selectable.length
           return h('div', { key: 'excat:' + cat.key, style: { border: '1px solid rgba(0,0,0,.08)', borderRadius: 12, margin: '10px 0', overflow: 'hidden' } },
             h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, padding: '9px 12px', background: 'rgba(125,211,252,.10)' } },
-              h('label', { style: { display: 'flex', alignItems: 'center', gap: 8, cursor: selectable.length ? 'pointer' : 'default', fontWeight: 700, fontSize: 14 } },
+              h('label', { style: { display: 'flex', alignItems: 'center', gap: 8, cursor: selectable.length ? 'pointer' : 'default', fontWeight: 700, fontSize: 'var(--qqs-fs-lg,14px)' } },
                 h('input', { type: 'checkbox', checked: allOn, disabled: !selectable.length, onChange: function (e) { toggleCat(list, e.target.checked) } }),
                 cat.label),
-              h('span', { style: { fontSize: 11, color: T.text2 } }, selCount ? ('已勾选 ' + selCount + '/' + selectable.length) : ('未勾选（共 ' + list.length + ' 个）')),
-              h('span', { style: { fontSize: 11, color: T.text2, marginLeft: 'auto' } }, cat.desc || '')),
+              h('span', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: T.text2 } }, selCount ? ('已勾选 ' + selCount + '/' + selectable.length) : ('未勾选（共 ' + list.length + ' 个）')),
+              h('span', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: T.text2, marginLeft: 'auto' } }, cat.desc || '')),
             h('div', { style: { padding: '6px 8px 10px' } },
               list.map(function (it) {
                 var on = !!sel[it.id]
                 var b = badgeStyle(it.status, it.packed)
                 return h('label', {
                   key: it.id,
-                  style: { display: 'flex', alignItems: 'center', gap: 8, padding: '5px 8px', fontSize: 13, cursor: it.packed ? 'not-allowed' : 'pointer', borderRadius: 8, opacity: it.packed ? 0.6 : 1, background: on ? 'rgba(56,189,248,.08)' : 'transparent' },
+                  style: { display: 'flex', alignItems: 'center', gap: 8, padding: '5px 8px', fontSize: 'var(--qqs-fs-md,13px)', cursor: it.packed ? 'not-allowed' : 'pointer', borderRadius: 8, opacity: it.packed ? 0.6 : 1, background: on ? 'rgba(56,189,248,.08)' : 'transparent' },
                 },
                   h('input', { type: 'checkbox', checked: on, disabled: !!it.packed, onChange: function (e) { toggleOne(it.id, e.target.checked) } }),
-                  h('span', { style: { fontFamily: 'monospace', fontSize: 12, fontWeight: 600, color: T.text, whiteSpace: 'nowrap' } }, it.relPath),
-                  h('span', { style: { fontSize: 11, padding: '1px 6px', borderRadius: 6, background: b.bg, color: b.fg, whiteSpace: 'nowrap', flexShrink: 0 } }, b.text),
-                  it.summary ? h('span', { style: { fontSize: 11, color: T.text2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginLeft: 'auto', maxWidth: '48%' }, title: it.summary }, it.summary) : null)
+                  h('span', { style: { fontFamily: 'monospace', fontSize: 'var(--qqs-fs-sm,12px)', fontWeight: 600, color: T.text, whiteSpace: 'nowrap' } }, it.relPath),
+                  h('span', { style: { fontSize: 'var(--qqs-fs-xs,11px)', padding: '1px 6px', borderRadius: 6, background: b.bg, color: b.fg, whiteSpace: 'nowrap', flexShrink: 0 } }, b.text),
+                  it.summary ? h('span', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: T.text2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginLeft: 'auto', maxWidth: '48%' }, title: it.summary }, it.summary) : null)
               })))
         }))
     }
@@ -2702,7 +2705,7 @@ window.__ModuleLoader__.load({
                   ? h('input', {
                       type: 'datetime-local',
                       className: 'qqs-inp',
-                      style: { flex: 1, minWidth: 0, padding: '1px 4px', border: '1px solid ' + T.border, borderRadius: T.radius, fontSize: 11 },
+                      style: { flex: 1, minWidth: 0, padding: '1px 4px', border: '1px solid ' + T.border, borderRadius: T.radius, fontSize: 'var(--qqs-fs-xs,11px)' },
                       value: (function () {
                         if (!tt.dueAt) return ''
                         var d = new Date(tt.dueAt)
@@ -2718,7 +2721,7 @@ window.__ModuleLoader__.load({
                   : h('input', { className: 'qqs-inp', style: { width: 62, padding: '2px 6px', border: '1px solid ' + T.border, borderRadius: T.radius }, value: sv(tt.time), placeholder: '09:00', onChange: function (e) { patchTask(r.ti, tt.id, { time: e.target.value }) } })),
               // 对象: 类型小标 + 可搜索选择器(点击弹出, 输入过滤; 每行独立, 互不牵连)
               h('div', { style: { flex: '1 1 26%', minWidth: 150, padding: '6px 8px', display: 'flex', gap: 4, alignItems: 'center' } },
-                h('span', { style: { flexShrink: 0, fontSize: 10, padding: '0 5px', borderRadius: 4, color: '#fff', background: tg.scope === 'c2c' ? T.primary : T.primary2 } }, tg.scope === 'c2c' ? '私' : '群'),
+                h('span', { style: { flexShrink: 0, fontSize: 'var(--qqs-fs-xs,10px)', padding: '0 5px', borderRadius: 4, color: '#fff', background: tg.scope === 'c2c' ? T.primary : T.primary2 } }, tg.scope === 'c2c' ? '私' : '群'),
                 h(TargetPicker, { value: { scope: tg.scope, targetId: tg.targetId, name: nm }, options: knownChats || [], onPick: function (c) { pickObject(r, c) } })),
               // 描述
               h('div', { style: { flex: '2 1 38%', minWidth: 160, padding: '6px 8px' } },
@@ -2728,7 +2731,7 @@ window.__ModuleLoader__.load({
                 h('input', { type: 'checkbox', checked: !!tt.enabled, onChange: function (e) { patchTask(r.ti, tt.id, { enabled: e.target.checked }) } })),
               // 删除
               h('div', { style: { width: 56, padding: '6px 8px', textAlign: 'center' } },
-                h('button', { className: 'qqs-btn', style: { padding: '1px 8px', fontSize: 11, color: T.danger, background: 'transparent', border: 'none', cursor: 'pointer' }, onClick: function () { if (window.confirm('删除这一行?')) rmRow(r.ti, tt.id) } }, '✕')),
+                h('button', { className: 'qqs-btn', style: { padding: '1px 8px', fontSize: 'var(--qqs-fs-xs,11px)', color: T.danger, background: 'transparent', border: 'none', cursor: 'pointer' }, onClick: function () { if (window.confirm('删除这一行?')) rmRow(r.ti, tt.id) } }, '✕')),
             )
           }),
         h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', margin: '10px 0 2px' } },
@@ -2786,18 +2789,18 @@ window.__ModuleLoader__.load({
         return (scope === 'c2c' ? '私聊 · ' : '群聊 · ') + nm
       }
       function chip(kind) {
-        return h('span', { style: { fontSize: 11, padding: '1px 8px', borderRadius: 999, color: '#fff', background: kind === 'daily' ? '#2f9e44' : '#4d7cfe', whiteSpace: 'nowrap' } },
+        return h('span', { style: { fontSize: 'var(--qqs-fs-xs,11px)', padding: '1px 8px', borderRadius: 999, color: '#fff', background: kind === 'daily' ? '#2f9e44' : '#4d7cfe', whiteSpace: 'nowrap' } },
           kind === 'daily' ? '每天' : '一次性')
       }
       // 左右分栏: 左=定时唤醒(编辑), 右=已安排的定时提醒(开关/删除)——有效利用横向空间
       var leftCol = h('div', { style: { flex: '1 1 44%', minWidth: 280, maxWidth: 560 } },
-        h('div', { style: { ...card, padding: '10px 14px' } },
-          h('div', { style: { fontWeight: 700, fontSize: 13 } }, '① 定时唤醒(每天到点,让她主动去群/私聊开口)'),
+        h('div', { style: { ...card, padding: V2('var(--qqs-pad-card,10px 14px)', '10px 14px') } },
+          h('div', { style: { fontWeight: 700, fontSize: 'var(--qqs-fs-md,13px)' } }, '① 定时唤醒(每天到点,让她主动去群/私聊开口)'),
           h('p', { style: { fontSize: T.fsSm, color: T.text3 } }, '每个群/人一组,下面可加多个时刻。不用记号码——点「选聊天对象」挑见过的就行(群显示真名/人显示昵称)。改完点「保存」。'),
           h(WakeEditor, { acct: props.acct })))
       var rightCol = h('div', { style: { flex: '1 1 44%', minWidth: 280 } },
-        h('div', { style: { ...card, padding: '10px 14px' } },
-          h('div', { style: { fontWeight: 700, fontSize: 13 } }, '② 她答应你的定时提醒(在 QQ 里说一声就能建)'),
+        h('div', { style: { ...card, padding: V2('var(--qqs-pad-card,10px 14px)', '10px 14px') } },
+          h('div', { style: { fontWeight: 700, fontSize: 'var(--qqs-fs-md,13px)' } }, '② 她答应你的定时提醒(在 QQ 里说一声就能建)'),
           h('p', { style: { fontSize: T.fsSm, color: T.text3 } }, '这些是她在 QQ 里应你要求安排的提醒。这里只管看/开关/删除;一次性到点自动消失。'),
           jobs === null ? h('p', { style: { fontSize: T.fsSm, color: T.text3 }, padding: 10 }, '加载中…') : null,
           jobs !== null && jobs.length === 0 ? h('p', { style: { color: 'var(--qqs-text2,#888)', padding: 14, textAlign: 'center', fontSize: T.fsSm } }, '还没有这类提醒。去 QQ 里让她安排一个,就会出现在这里。') : null,
@@ -2894,7 +2897,7 @@ window.__ModuleLoader__.load({
       function choose(t) { setTab(t); try { localStorage.setItem(TAB_KEY, t) } catch (e) {} }
       function chooseAcct(id) { setAcctId(id); try { localStorage.setItem(ACCT_KEY, id) } catch (e) {} }
       function badge(n) {
-        return n > 0 ? h('span', { style: { background: '#ff6b6b', color: '#fff', borderRadius: 9, padding: '0 6px', fontSize: 11, lineHeight: '16px', display: 'inline-block', fontWeight: 700, flexShrink: 0 } }, n) : null
+        return n > 0 ? h('span', { style: { background: '#ff6b6b', color: '#fff', borderRadius: 9, padding: '0 6px', fontSize: 'var(--qqs-fs-xs,11px)', lineHeight: '16px', display: 'inline-block', fontWeight: 700, flexShrink: 0 } }, n) : null
       }
       var ac = currentAcct()
       // 传给按账号视图的上下文: 设置按 ns, 图库按 dataDir, 定时按 schedDir
@@ -2939,16 +2942,16 @@ window.__ModuleLoader__.load({
               '📁 ' + (function (p) { var s = String(p).split(/[\\/]/).filter(Boolean); return s.length > 2 ? '…/' + s.slice(-2).join('/') : String(p) })(ac.dataDir)) : null),
           ac ? h('span', { className: 'qqs-pill ' + (ac.disabled ? 'warn' : 'ok') }, ac.disabled ? '已停用' : '启用中') : null) :
         h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', margin: '2px 0 10px', padding: '6px 10px', border: '1px solid #b197fc55', borderRadius: 12, background: 'linear-gradient(90deg,#b197fc22,#b197fc0a)', color: 'var(--qqs-text,#1f2329)' } },
-          h('span', { style: { fontSize: 13, fontWeight: 800, color: 'var(--qqs-text,#171a21)', whiteSpace: 'nowrap' } }, '🤖 正在查看:'),
+          h('span', { style: { fontSize: 'var(--qqs-fs-md,13px)', fontWeight: 800, color: 'var(--qqs-text,#171a21)', whiteSpace: 'nowrap' } }, '🤖 正在查看:'),
           accts && accts.length > 0
             ? h('select', { className: 'qqs-inp', style: { padding: '4px 8px', fontWeight: 700 }, value: ac ? ac.id : '', onChange: function (e) { chooseAcct(e.target.value) } },
               accts.map(function (a) {
                 return h('option', { key: a.id, value: a.id }, a.id + (a.appId ? ' (AppID ' + a.appId + ')' : '') + (a.disabled ? ' [停用]' : ''))
               }))
-            : h('span', { style: { fontSize: 13, color: 'var(--qqs-text2,#888)' } }, '无账号… 去「账号与预设」添加'),
-          ac ? h('span', { style: { fontSize: 12, color: '#6d28d9', whiteSpace: 'nowrap' } }, ac.dataDir ? '数据目录: ' + ac.dataDir : '') : null,
+            : h('span', { style: { fontSize: 'var(--qqs-fs-md,13px)', color: 'var(--qqs-text2,#888)' } }, '无账号… 去「账号与预设」添加'),
+          ac ? h('span', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: '#6d28d9', whiteSpace: 'nowrap' } }, ac.dataDir ? '数据目录: ' + ac.dataDir : '') : null,
           h('span', { style: { flex: 1 } }),
-          h('span', { style: { fontSize: 12, color: '#8a97ad' } }, '设置/图库/定时 都跟随上面选的机器人')),
+          h('span', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: '#8a97ad' } }, '设置/图库/定时 都跟随上面选的机器人')),
         // ★ 2026-10-26 修「页签条不能横滑」：原来把 `position:sticky` 和 `overflow-x:auto`
         //   放在**同一个元素**上 —— sticky 会创建新的格式化上下文，导致滚动容器的
         //   scrollWidth 计算异常（看着溢出、实际判定为没溢出），于是滚不动。
@@ -3014,7 +3017,7 @@ window.__ModuleLoader__.load({
             return h('button', { key: t[0], onClick: function () { choose(t[0]) },
               style: {
                 flex: '0 0 auto', minWidth: 104, cursor: 'pointer', font: 'inherit',
-                color: 'var(--qqs-text,#171a21)', fontSize: 14, textAlign: 'center',
+                color: 'var(--qqs-text,#171a21)', fontSize: 'var(--qqs-fs-lg,14px)', textAlign: 'center',
                 whiteSpace: 'nowrap', padding: '9px 14px', borderRadius: 14,
                 border: '1px solid ' + (on ? col : col + 'a6'),
                 background: 'linear-gradient(165deg,' + col + (on ? '66' : '40') + ',' + col + (on ? '1f' : '14') + ')',
@@ -3039,7 +3042,7 @@ window.__ModuleLoader__.load({
     var SECRET_MASK = '********'
     var PRESET_HINT = '想改人设：点预设卡片「打开文件夹」，编辑里面 agent.cordis.yml —— persona 插件 config.text 那段就是人设正文(改完保存并重启 dsh 生效)；preset.yml 的 name 是预设显示名。做新人格：选一个预设点「复制」，填「预设 id」(=文件夹名,字母/数字开头,可含 - _) 和「人设名」(中文随意)，保存后自动生成新预设文件夹。'
     function inputRow(label, node) {
-      return h('label', { style: { display: 'block', margin: '5px 0', fontSize: 13 } }, label, node)
+      return h('label', { style: { display: 'block', margin: '5px 0', fontSize: 'var(--qqs-fs-md,13px)' } }, label, node)
     }
     function AccountsPage(props) {
       var [insts, setInsts] = useState(null)
@@ -3262,9 +3265,9 @@ window.__ModuleLoader__.load({
         h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 } },
           h('h2', { style: { margin: 0 } }, '账号与预设'),
           h('div', { style: { display: 'flex', gap: 6, alignItems: 'center' } },
-            h('button', { className: 'qqs-btn', title: '保存账号配置(保存后重启生效)', onClick: save, disabled: busy === 'save', style: { fontSize: 16, padding: '4px 12px', lineHeight: '20px' } }, '💾'),
-            h('button', { className: 'qqs-btn', title: '重新读取(放弃未保存的修改)', onClick: function () { load() }, style: { fontSize: 16, padding: '4px 12px', lineHeight: '20px' } }, '🔄'))),
-        h('p', { style: { fontSize: 12, color: 'var(--qqs-text2,#888)' } }, '一个 QQ 机器人 = 一个账号实例(AppID/AppSecret)。想同时开几个机器人就加几个实例，每个可以配不同的 agent 预设(人格)与工作目录(各人各数据,不串)。⚠️ appSecret 会明文存在本机 cordis.patch.yml(改前自动备份 .bak)，别把配置文件传上网。'),
+            h('button', { className: 'qqs-btn', title: '保存账号配置(保存后重启生效)', onClick: save, disabled: busy === 'save', style: { fontSize: 'var(--qqs-fs-xl,16px)', padding: '4px 12px', lineHeight: '20px' } }, '💾'),
+            h('button', { className: 'qqs-btn', title: '重新读取(放弃未保存的修改)', onClick: function () { load() }, style: { fontSize: 'var(--qqs-fs-xl,16px)', padding: '4px 12px', lineHeight: '20px' } }, '🔄'))),
+        h('p', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: 'var(--qqs-text2,#888)' } }, '一个 QQ 机器人 = 一个账号实例(AppID/AppSecret)。想同时开几个机器人就加几个实例，每个可以配不同的 agent 预设(人格)与工作目录(各人各数据,不串)。⚠️ appSecret 会明文存在本机 cordis.patch.yml(改前自动备份 .bak)，别把配置文件传上网。'),
         h('div', { style: sectionTitle }, '① 机器人账号(改完点保存, 重启生效)'),
         (insts === null ? h('p', null, '加载中…') : null),
         (insts || []).map(function (it, i) {
@@ -3277,10 +3280,10 @@ window.__ModuleLoader__.load({
           var folded = collapsed[it.id] !== undefined ? !!collapsed[it.id] : (!it._new && !it._bound)
           return h('div', { key: it.id, style: { border: '1px solid ' + (it.disabled ? '#ffa94d66' : '#00000026'), borderRadius: 10, padding: '8px 12px', margin: '8px 0', background: 'var(--qqs-card-hi,#fafafa)', color: 'var(--qqs-text,#1f2329)' } },
             h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
-              h('button', { className: 'qqs-btn', title: folded ? '展开设置' : '收起设置', onClick: function () { toggleCollapse(it.id) }, style: { padding: '1px 7px', fontSize: 13, lineHeight: '16px', background: '#0000000d', borderColor: '#00000026' } }, folded ? '▸' : '▾'),
+              h('button', { className: 'qqs-btn', title: folded ? '展开设置' : '收起设置', onClick: function () { toggleCollapse(it.id) }, style: { padding: '1px 7px', fontSize: 'var(--qqs-fs-md,13px)', lineHeight: '16px', background: '#0000000d', borderColor: '#00000026' } }, folded ? '▸' : '▾'),
               h('span', { style: { fontWeight: 800, color: 'var(--qqs-text,#171a21)', cursor: 'pointer', userSelect: 'none' }, onClick: function () { toggleCollapse(it.id) } }, it._bound ? '📱 扫码绑定' : (it._new ? '🆕 新账号' : '🤖 账号')),
               h('input', { className: 'qqs-inp', style: Object.assign({ width: 170 }, st), value: it.id, disabled: !it._new && !it._bound, onChange: function (e) { upd(i, { id: e.target.value }) }, placeholder: '实例 id(如 im-qqbot-2)' }),
-              h('label', { style: { fontSize: 13, whiteSpace: 'nowrap' } },
+              h('label', { style: { fontSize: 'var(--qqs-fs-md,13px)', whiteSpace: 'nowrap' } },
                 h('input', { className: 'qqs-cb', type: 'checkbox', checked: !it.disabled, onChange: function (e) { upd(i, { disabled: !e.target.checked }) } }), ' 启用'),
               h('span', { title: it.disabled ? '已停用' : (it.online ? '在线(绿点)' : '离线/未知(灰点)'), style: { width: 10, height: 10, borderRadius: '50%', display: 'inline-block', background: it.disabled ? '#adb5bd' : (it.online ? '#2f9e44' : '#ced4da'), boxShadow: it.online ? '0 0 0 3px rgba(47,158,68,.18)' : 'none', flex: '0 0 auto', marginLeft: 2 } }),
               h('button', { className: 'qqs-btn', onClick: function () { removeInst(i) }, style: { marginLeft: 'auto' } }, '删除')),
@@ -3288,52 +3291,52 @@ window.__ModuleLoader__.load({
               inputRow('AppID: ', h('input', { className: 'qqs-inp', style: Object.assign({ width: 220 }, st), value: it.appId || '', onChange: function (e) { upd(i, { appId: e.target.value }) }, placeholder: '如 1234567890' })),
             inputRow('AppSecret: ', h('input', { className: 'qqs-inp', type: 'password', style: Object.assign({ width: 320 }, st), value: (it.appSecret === SECRET_MASK || (!it.appSecret && it.hasSecret)) ? '' : (it.appSecret || ''), onChange: function (e) { upd(i, { appSecret: e.target.value }) }, placeholder: (it.hasSecret && !it._new) ? '已保存(留空/掩码=保留原值; 填新值=更换)' : '扫码绑定会自动填; 也可手动填(两个都要填全才不弹码)' })),
             inputRow('Agent 预设(人格): ', (function () { if (presets.length === 0 && !selInvalid) {
-                return h('span', { className: 'qqs-inp', style: { display: 'inline-block', verticalAlign: 'middle', padding: '5px 10px', fontSize: 12, color: '#e8590c', background: 'var(--qqs-warn-bg,#fff5f0)', borderRadius: 6 } }, '⚠️ 还没有任何 Agent 预设——请在下方②新建/复制一个')
+                return h('span', { className: 'qqs-inp', style: { display: 'inline-block', verticalAlign: 'middle', padding: '5px 10px', fontSize: 'var(--qqs-fs-sm,12px)', color: '#e8590c', background: 'var(--qqs-warn-bg,#fff5f0)', borderRadius: 6 } }, '⚠️ 还没有任何 Agent 预设——请在下方②新建/复制一个')
               } return h('select', { className: 'qqs-inp', style: { width: 320, padding: '4px 8px' }, value: it.preset || '', onChange: function (e) { upd(i, { preset: e.target.value }) } }, opts.map(function (o) { return h('option', { key: o.id, value: o.id, style: selInvalid && o.id === it.preset ? { color: '#e03131' } : null }, o.label) })) })()),
             inputRow('工作目录(各账号数据放这, 留空=默认): ', h('input', { className: 'qqs-inp', style: Object.assign({ width: '90%' }, st), value: it.cwd || '', onChange: function (e) { upd(i, { cwd: e.target.value }) }, placeholder: '如 D:\\bots\\二号机' })),
             (function () {
               var ws = (workspaces || []).filter(function (w) { return w.path && w.count > 0 })
               if (ws.length === 0) return null
-              return h('div', { style: { margin: '2px 0 4px', fontSize: 12, color: 'var(--qqs-text,#555)' } },
+              return h('div', { style: { margin: '2px 0 4px', fontSize: 'var(--qqs-fs-sm,12px)', color: 'var(--qqs-text,#555)' } },
                 '📁 已有 dsh 会话的工作区(点选填入上方): ',
                 ws.map(function (w) {
-                  return h('button', { key: w.dir, className: 'qqs-btn', style: { fontSize: 11, padding: '1px 8px', margin: '2px 4px 2px 0' }, onClick: function () { upd(i, { cwd: w.path }) } },
+                  return h('button', { key: w.dir, className: 'qqs-btn', style: { fontSize: 'var(--qqs-fs-xs,11px)', padding: '1px 8px', margin: '2px 4px 2px 0' }, onClick: function () { upd(i, { cwd: w.path }) } },
                     (w.path.length > 46 ? w.path.slice(0, 43) + '…' : w.path) + ' (' + w.count + ')')
                 }))
            })())))
         }),
         h('div', { style: { position: 'relative', display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', margin: '8px 0' } },
           h('button', { className: 'qqs-btn', onClick: function () { setAddMenu(!addMenu) }, style: { borderColor: '#b197fc99', color: 'var(--qqs-text,#171a21)', fontWeight: 700 } }, addMenu ? '✕ 关闭' : '➕ 添加账号'),
-          h('span', { style: { fontSize: 12, color: 'var(--qqs-text2,#888)' } }, '点加号选: 扫码绑定 或 手动填凭据'),
+          h('span', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: 'var(--qqs-text2,#888)' } }, '点加号选: 扫码绑定 或 手动填凭据'),
           (addMenu
             ? h('div', { style: { position: 'absolute', top: '100%', left: 0, marginTop: 6, zIndex: 60, minWidth: 280, background: 'var(--qqs-card,#fff)', border: '1px solid var(--qqs-border,#d9c6ff)', borderRadius: 10, boxShadow: '0 10px 28px rgba(60,40,140,.18)', padding: 6, display: 'flex', flexDirection: 'column', gap: 4 } },
                 h('button', { className: 'qqs-btn', style: { display: 'flex', alignItems: 'center', gap: 10, textAlign: 'left', padding: '8px 10px', justifyContent: 'flex-start', background: 'var(--qqs-card-hi,#f3f0ff)', borderColor: 'var(--qqs-border,#d0bfff)' }, onClick: function () { setAddMenu(false); startBind() } },
-                  h('span', { style: { fontSize: 20 } }, '📱'),
+                  h('span', { style: { fontSize: 'var(--qqs-fs-xl,20px)' } }, '📱'),
                   h('span', null,
                     h('b', { style: { color: 'var(--qqs-text,#171a21)' } }, '扫码绑定新机器人'),
-                    h('div', { style: { fontSize: 11, color: 'var(--qqs-text2,#777)' } }, '推荐 — 手机 QQ 扫码自动填凭据'))),
+                    h('div', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: 'var(--qqs-text2,#777)' } }, '推荐 — 手机 QQ 扫码自动填凭据'))),
                 h('button', { className: 'qqs-btn', style: { display: 'flex', alignItems: 'center', gap: 10, textAlign: 'left', padding: '8px 10px', justifyContent: 'flex-start' }, onClick: function () { setAddMenu(false); addBlank() } },
-                  h('span', { style: { fontSize: 20 } }, '✍️'),
+                  h('span', { style: { fontSize: 'var(--qqs-fs-xl,20px)' } }, '✍️'),
                   h('span', null,
                     h('b', { style: { color: 'var(--qqs-text,#171a21)' } }, '手动新建账号'),
-                    h('div', { style: { fontSize: 11, color: 'var(--qqs-text2,#777)' } }, '自己填写 AppID / AppSecret'))))
+                    h('div', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: 'var(--qqs-text2,#777)' } }, '自己填写 AppID / AppSecret'))))
             : null)),
         h('div', { style: { ...sectionTitle, marginTop: 16, display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } },
           '② Agent 预设(人格库)',
-          h('button', { className: 'qqs-btn', style: { fontSize: 12, padding: '2px 10px', borderColor: '#2b8a3e99', color: 'var(--qqs-text,#171a21)' }, onClick: function () { setCopy({ fromStandard: true, sourceId: 'standard' }); setCopyId(''); setCopyName('') } }, '➕ 从标准模式新建(带QQ工具)')),
-        h('p', { style: { fontSize: 12, color: 'var(--qqs-text2,#888)' } }, PRESET_HINT),
-        h('p', { style: { fontSize: 12, color: 'var(--qqs-text,#364fc7)', background: 'var(--qqs-preset-bg,#edf2ff)', borderRadius: 6, padding: '6px 10px' } }, '💡 QQ 工具(send_media/发图等)现在由机器人会话自动挂载(2026-09-06 起), 不再依赖预设是否带标记——任意预设都能在 QQ 用; 「从标准模式新建」的副本仍会自带标记供识别。'),
+          h('button', { className: 'qqs-btn', style: { fontSize: 'var(--qqs-fs-sm,12px)', padding: '2px 10px', borderColor: '#2b8a3e99', color: 'var(--qqs-text,#171a21)' }, onClick: function () { setCopy({ fromStandard: true, sourceId: 'standard' }); setCopyId(''); setCopyName('') } }, '➕ 从标准模式新建(带QQ工具)')),
+        h('p', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: 'var(--qqs-text2,#888)' } }, PRESET_HINT),
+        h('p', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: 'var(--qqs-text,#364fc7)', background: 'var(--qqs-preset-bg,#edf2ff)', borderRadius: 6, padding: '6px 10px' } }, '💡 QQ 工具(send_media/发图等)现在由机器人会话自动挂载(2026-09-06 起), 不再依赖预设是否带标记——任意预设都能在 QQ 用; 「从标准模式新建」的副本仍会自带标记供识别。'),
         h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill,minmax(190px,1fr))', gap: 10, margin: '8px 0' } },
           presets.map(function (p) {
             return h('div', { key: p.id, style: { border: '1px solid var(--qqs-preset-border,#c7dbff)', borderRadius: 10, padding: '10px 12px', background: 'var(--qqs-preset-bg,#eef4ff)' } },
               h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
                 h('span', { style: { fontWeight: 800, color: 'var(--qqs-text,#171a21)' } }, p.name),
-                h('span', { style: { fontSize: 10, padding: '1px 6px', borderRadius: 8, color: '#fff', background: p.hasChannelTools ? '#2b8a3e' : '#5b9dff' } }, p.hasChannelTools ? 'QQ工具' : '会话自动挂载')),
-              h('div', { style: { fontSize: 12, color: 'var(--qqs-text2,#666)', margin: '4px 0' } }, 'id=' + p.id),
+                h('span', { style: { fontSize: 'var(--qqs-fs-xs,10px)', padding: '1px 6px', borderRadius: 8, color: '#fff', background: p.hasChannelTools ? '#2b8a3e' : '#5b9dff' } }, p.hasChannelTools ? 'QQ工具' : '会话自动挂载')),
+              h('div', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: 'var(--qqs-text2,#666)', margin: '4px 0' } }, 'id=' + p.id),
               h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
-                h('button', { className: 'qqs-btn', style: { padding: '2px 10px', fontSize: 12 }, onClick: function () { setCopy({ sourceId: p.id }); setCopyId(''); setCopyName('') } }, '复制'),
-                h('button', { className: 'qqs-btn', style: { padding: '2px 10px', fontSize: 12, borderColor: '#1971c299' }, onClick: function () { openPresetEditor(p) } }, '✏️ 人格'),
-                h('button', { className: 'qqs-btn', style: { padding: '2px 10px', fontSize: 12 }, onClick: function () { openPreset(p.id) } }, '📂 打开文件夹')))
+                h('button', { className: 'qqs-btn', style: { padding: '2px 10px', fontSize: 'var(--qqs-fs-sm,12px)' }, onClick: function () { setCopy({ sourceId: p.id }); setCopyId(''); setCopyName('') } }, '复制'),
+                h('button', { className: 'qqs-btn', style: { padding: '2px 10px', fontSize: 'var(--qqs-fs-sm,12px)', borderColor: '#1971c299' }, onClick: function () { openPresetEditor(p) } }, '✏️ 人格'),
+                h('button', { className: 'qqs-btn', style: { padding: '2px 10px', fontSize: 'var(--qqs-fs-sm,12px)' }, onClick: function () { openPreset(p.id) } }, '📂 打开文件夹')))
           })),
         copy ? h('div', { style: { position: 'fixed', inset: 0, background: '#000c', zIndex: 999, display: 'flex', alignItems: 'center', justifyContent: 'center' }, onClick: function () { if (!busy) setCopy(null) } },
           h('div', { className: 'qqs-modal', style: { background: '#22252e', color: '#e8e8e8', borderRadius: 12, padding: 14, maxWidth: 460, width: '92%' }, onClick: function (e) { e.stopPropagation() } },
@@ -3347,13 +3350,13 @@ window.__ModuleLoader__.load({
           h('div', { className: 'qqs-modal', style: { background: '#1f232b', color: '#e8e8e8', borderRadius: 12, padding: 14, maxWidth: 760, width: '94%', maxHeight: '88vh', display: 'flex', flexDirection: 'column' }, onClick: function (e) { e.stopPropagation() } },
             h('h3', { style: { marginTop: 0 } }, '✏️ 人格编辑器 — ' + editP.name + ' (' + editP.id + ')'),
             h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', margin: '2px 0 6px', flexWrap: 'wrap' } },
-              h('label', { style: { fontSize: 13 } }, '文件: '),
+              h('label', { style: { fontSize: 'var(--qqs-fs-md,13px)' } }, '文件: '),
               h('select', { className: 'qqs-inp', style: { padding: '4px 8px', color: 'var(--qqs-text,#1f2329)', maxWidth: 360 }, value: editFile, onChange: function (e) { pickEditFile(e.target.value) } },
                 editFiles.map(function (fl) { return h('option', { key: fl.name, value: fl.name }, fl.name + ' (' + Math.max(1, Math.ceil(fl.size / 1024)) + 'KB)') })),
-              h('span', { style: { fontSize: 12, color: editP.writable === false ? '#ffa94d' : '#7fd8a8' } }, editP.writable === false ? '🔒 只读(内置预设, 请先复制一份再改)' : (editP.writable ? '✅ 可编辑(你的副本)' : '⏳ 读取权限中…'))),
-            h('p', { style: { fontSize: 12, color: '#9fb0c9', margin: '2px 0 6px' } }, '提示: agent.cordis.yml 里 persona 插件 config.text 就是人设正文; 直接整文件编辑, 保存后新会话生效。'),
-            h('textarea', { className: 'qqs-inp', style: { width: '100%', boxSizing: 'border-box', flex: 1, minHeight: 300, fontFamily: 'ui-monospace,Consolas,monospace', fontSize: 12, lineHeight: 1.5, color: 'var(--qqs-text,#1f2329)', whiteSpace: 'pre', resize: 'vertical', background: '#fff' }, value: editContent, readOnly: editP.writable === false, spellCheck: false, onChange: function (e) { setEditContent(e.target.value) } }),
-            (editMsg ? h('p', { style: { fontSize: 12, color: '#ffa94d', margin: '4px 0' } }, editMsg) : null),
+              h('span', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: editP.writable === false ? '#ffa94d' : '#7fd8a8' } }, editP.writable === false ? '🔒 只读(内置预设, 请先复制一份再改)' : (editP.writable ? '✅ 可编辑(你的副本)' : '⏳ 读取权限中…'))),
+            h('p', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: '#9fb0c9', margin: '2px 0 6px' } }, '提示: agent.cordis.yml 里 persona 插件 config.text 就是人设正文; 直接整文件编辑, 保存后新会话生效。'),
+            h('textarea', { className: 'qqs-inp', style: { width: '100%', boxSizing: 'border-box', flex: 1, minHeight: 300, fontFamily: 'ui-monospace,Consolas,monospace', fontSize: 'var(--qqs-fs-sm,12px)', lineHeight: 1.5, color: 'var(--qqs-text,#1f2329)', whiteSpace: 'pre', resize: 'vertical', background: '#fff' }, value: editContent, readOnly: editP.writable === false, spellCheck: false, onChange: function (e) { setEditContent(e.target.value) } }),
+            (editMsg ? h('p', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: '#ffa94d', margin: '4px 0' } }, editMsg) : null),
             h('div', { style: { textAlign: 'right', marginTop: 8 } },
               h('button', { className: 'qqs-btn', onClick: function () { if (!editBusy) setEditP(null) }, style: { marginRight: 8 } }, '关闭'),
               (editP.writable === false ? null : h('button', { className: 'qqs-btn', onClick: saveEditFile, disabled: editBusy || editP.writable === undefined, style: { borderColor: '#2f9e4499', color: 'var(--qqs-text,#171a21)' } }, editBusy ? '保存中…' : '💾 保存')))))
@@ -3364,18 +3367,18 @@ window.__ModuleLoader__.load({
             bind.status === 'error'
               ? h('p', { style: { color: '#ffa94d' } }, '失败: ' + (bind.error || '未知'))
               : h('div', null,
-                h('p', { style: { fontSize: 13, color: '#cfd3dc' } }, '这个授权页只认「手机 QQ」打开(终端启动时是拿手机扫屏幕上的码 = 同一个链接)。请照做:'),
-                h('ol', { style: { fontSize: 13, color: '#cfd3dc', margin: '4px 0 8px', paddingLeft: 20 } },
+                h('p', { style: { fontSize: 'var(--qqs-fs-md,13px)', color: '#cfd3dc' } }, '这个授权页只认「手机 QQ」打开(终端启动时是拿手机扫屏幕上的码 = 同一个链接)。请照做:'),
+                h('ol', { style: { fontSize: 'var(--qqs-fs-md,13px)', color: '#cfd3dc', margin: '4px 0 8px', paddingLeft: 20 } },
                   h('li', null, '点「复制链接」，把链接发到手机 QQ(如发给"文件传输助手")'),
                   h('li', null, '在手机 QQ 里点开链接，按页面提示完成机器人绑定(没有第二个机器人，就在页面里选/建一个)'),
                   h('li', null, '完成后本页自动收到并填好 AppID/AppSecret')),
                 h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', background: '#ffffff12', border: '1px solid #ffffff26', borderRadius: 8, padding: '6px 8px' } },
-                  h('span', { style: { flex: 1, fontSize: 11, color: '#9fb0c9', wordBreak: 'break-all', maxHeight: 60, overflow: 'auto' } }, bind.url),
+                  h('span', { style: { flex: 1, fontSize: 'var(--qqs-fs-xs,11px)', color: '#9fb0c9', wordBreak: 'break-all', maxHeight: 60, overflow: 'auto' } }, bind.url),
                   h('button', { className: 'qqs-btn', onClick: function () { try { navigator.clipboard.writeText(bind.url).then(function () { setBind(function (o) { return o ? Object.assign({}, o, { copied: true }) : o }) }).catch(function () {}) } catch (e) {} } }, bind.copied ? '已复制 ✓' : '复制链接')),
-                h('p', { style: { fontSize: 11, color: '#8a97ad' } }, '提示: 二维码内容就是这个链接——手机 QQ 扫电脑屏的码 = 在手机 QQ 里点开它, 效果相同。等待中…(过期会自动刷新, 重新复制最新链接即可)')),
+                h('p', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: '#8a97ad' } }, '提示: 二维码内容就是这个链接——手机 QQ 扫电脑屏的码 = 在手机 QQ 里点开它, 效果相同。等待中…(过期会自动刷新, 重新复制最新链接即可)')),
             h('div', { style: { textAlign: 'right', marginTop: 8 } },
               h('button', { className: 'qqs-btn', onClick: cancelBind }, '取消绑定')))) : null,
-        msg ? h('p', { style: { fontSize: 13, color: '#1d7a31', fontWeight: 600 } }, msg) : null,
+        msg ? h('p', { style: { fontSize: 'var(--qqs-fs-md,13px)', color: '#1d7a31', fontWeight: 600 } }, msg) : null,
         props && props.close ? h('button', { className: 'qqs-btn', onClick: props.close, style: { float: 'right', marginTop: 6 } }, '完成') : null)
     }
 
@@ -3419,7 +3422,7 @@ var QQS_V2_CSS = [
   '--qqs-warn:#b86200;--qqs-warn-bg:#d9770614;--qqs-warn-border:#d9770640;',
   '--qqs-text3:#6b7280;--qqs-chat-bg:#f5f6f8;--qqs-scroll:#d3d7dd;--qqs-link:#1a66d6;',
   '--qqs-file-bg:#f0f6ff;--qqs-file-border:#cfe0fa;--qqs-file-fg:#2b6bd8;--qqs-at-hover:#eef3ff;',
-  '--qqs-fs-xs:11px;--qqs-fs-sm:12px;--qqs-fs-md:13px;--qqs-fs-lg:14px;--qqs-fs-xl:16px;',
+  '--qqs-fs-xs:12px;--qqs-fs-sm:12.5px;--qqs-fs-md:13px;--qqs-fs-lg:15px;--qqs-fs-xl:18px;--qqs-hit:30px;--qqs-pad-page:14px 16px;--qqs-pad-card:10px 14px;',
   '--qqs-focus:0 0 0 3px #6b5ae640;--qqs-shadow-2:0 12px 40px rgba(42,30,122,.18);--qqs-overlay:#0009;--qqs-switch-off:#c9ced6}',
   'body[data-ds-dark-theme]{--qqs-primary-fg:#b4a9ff;--qqs-primary-bg:#6b5ae633;--qqs-primary-border:#6b5ae6a6;',
   '--qqs-danger:#ff6b6f;--qqs-danger-bg:#ff6b6f1f;--qqs-danger-border:#ff6b6f55;',
@@ -3428,7 +3431,8 @@ var QQS_V2_CSS = [
   '--qqs-text3:#9aa3b2;--qqs-chat-bg:#1b2029;--qqs-scroll:#3a4152;--qqs-link:#7cb4ff;',
   '--qqs-file-bg:#1e2b3f;--qqs-file-border:#2f4463;--qqs-file-fg:#8ab8ff;--qqs-at-hover:#2b3140;',
   '--qqs-focus:0 0 0 3px #6b5ae680;--qqs-shadow-2:0 12px 40px rgba(0,0,0,.55);--qqs-overlay:#000b;--qqs-switch-off:#4a5163}',
-  '@media (pointer:coarse){body{--qqs-fs-xs:12px;--qqs-fs-sm:13px;--qqs-fs-md:14px;--qqs-fs-lg:16px;--qqs-fs-xl:18px}}',
+  '@media (pointer:coarse){body{--qqs-fs-xs:13px;--qqs-fs-sm:13px;--qqs-fs-md:14px;--qqs-fs-lg:16px;--qqs-fs-xl:19px;--qqs-hit:44px}}',
+  '@media (max-width:599px){body{--qqs-pad-page:10px 10px;--qqs-pad-card:10px 12px}}',
 
   // ② 通用控件：品牌色 + 焦点环（鼠标端尺寸不变）
   '.qqs-btn:focus-visible{outline:none;box-shadow:var(--qqs-focus)}',
@@ -3732,7 +3736,7 @@ function ensureV2Css() {
         show('ap', '⚠️ DSH 权限申请',
           '<div class="ap-b"><div class="ap-t">工具：' + esc(ap.toolName || '?')
           + '</div>' + (ap.reason ? '<div class="ap-r">' + esc(ap.reason) + '</div>' : '')
-          + '<div style="font-size:11px;color:#999">' + esc(ap.ownerHint || '') + ' · ' + fmtDeadline(ap.deadlineAt) + ' 后自动拒绝 · 共 ' + list.length + ' 条</div></div>',
+          + '<div style="font-size:var(--qqs-fs-xs,11px);color:#999">' + esc(ap.ownerHint || '') + ' · ' + fmtDeadline(ap.deadlineAt) + ' 后自动拒绝 · 共 ' + list.length + ' 条</div></div>',
           '<div class="ap-a">'
           + '<button class="ap-ok" data-act="allow">✅ 允许</button>'
           + '<button class="ap-no" data-act="deny">❌ 拒绝</button>'
@@ -3775,7 +3779,7 @@ function ensureV2Css() {
           '<div class="ap-b">' + (q.header ? '<div class="ap-t">' + esc(q.header) + '</div>' : '')
           + '<div class="ap-t">' + esc(q.question || '') + '</div>'
           + (q.detail ? '<div class="ap-r">' + esc(q.detail) + '</div>' : '')
-          + '<div style="font-size:11px;color:#999">' + fmtDeadline(q.deadlineAt) + ' 后失效 · 共 ' + list.length + ' 条</div></div>',
+          + '<div style="font-size:var(--qqs-fs-xs,11px);color:#999">' + fmtDeadline(q.deadlineAt) + ' 后失效 · 共 ' + list.length + ' 条</div></div>',
           '<div class="ap-a" style="flex-direction:column;align-items:stretch">' + optBtns + '</div>')
         bindQsButtons(q)
       }
@@ -4902,7 +4906,7 @@ function ensureV2Css() {
           var tt = new Date(it.ts || 0)
           var hh = ('0' + tt.getHours()).slice(-2) + ':' + ('0' + tt.getMinutes()).slice(-2) + ':' + ('0' + tt.getSeconds()).slice(-2)
           var col = it.worth ? '#2f9e44' : '#c23131'
-          out += '<div style="padding:4px 8px;border-bottom:1px solid #f5f5f5;font-size:12px">'
+          out += '<div style="padding:4px 8px;border-bottom:1px solid #f5f5f5;font-size:var(--qqs-fs-sm,12px)">'
             + '<span style="color:#999">' + hh + '</span> '
             // 显示"判定真正用的那个分"：优先 scoreAdj（好感偏移 / 加权综合后的结果），没有才退回原始分；
             // 两者都没有（纯图、且窗口里也没人说过话）才显示 📷
@@ -4945,11 +4949,11 @@ function ensureV2Css() {
             + (it.agg && !it.aggWeighted ? ' <span style="color:#e8590c" title="聚合了 ' + it.agg + ' 条消息, 取其中最高分">[合' + it.agg + ']</span>' : '')
             + ' <span style="color:#555">' + esc(String(it.sender || '?')) + ':</span> '
             + esc(String(it.text || '').slice(0, 56))
-            + '<div style="color:#bbb;font-size:11px;margin-left:14px">近邻: ' + esc((it.top || []).join(' · ')) + '</div>'
+            + '<div style="color:#bbb;font-size:var(--qqs-fs-xs,11px);margin-left:14px">近邻: ' + esc((it.top || []).join(' · ')) + '</div>'
             + '</div>'
         })
         out += '</div>'
-        out += '<div class="dk-msg" style="font-size:11px;color:#888">共 ' + (vs.total || 0) + ' 条 · 明细文件: {数据根}/.qqbot/value-scores.jsonl</div>'
+        out += '<div class="dk-msg" style="font-size:var(--qqs-fs-xs,11px);color:#888">共 ' + (vs.total || 0) + ' 条 · 明细文件: {数据根}/.qqbot/value-scores.jsonl</div>'
         return out
       }
       // 局部刷新评分列表(不调 paintBody → 不闪、不打断滚动、不丢输入框焦点)
@@ -4975,7 +4979,7 @@ function ensureV2Css() {
       var AFF_COLS = { n: 20, aff: 76, att: 92, why: 104, act: 150 };
       function affinityHeadHtml() {
         var s = function (w, t) { return '<span style="flex:0 0 ' + w + 'px">' + t + '</span>' }
-        return '<div style="display:flex;gap:8px;align-items:center;font-size:11px;color:#adb5bd;padding-bottom:3px;border-bottom:1px solid #e9ecef">'
+        return '<div style="display:flex;gap:8px;align-items:center;font-size:var(--qqs-fs-xs,11px);color:#adb5bd;padding-bottom:3px;border-bottom:1px solid #e9ecef">'
           + '<span style="flex:0 0 ' + AFF_COLS.n + 'px;text-align:right">#</span>'
           + '<span style="flex:1 1 auto;min-width:0">群友</span>'
           + s(AFF_COLS.aff, '熟识度') + s(AFF_COLS.att, '好感度') + s(AFF_COLS.why, '这次') + s(AFF_COLS.act, '活跃')
@@ -5007,10 +5011,10 @@ function ensureV2Css() {
           + (marks.length ? marks.join(' ') : '<span style="color:#ced4da">—</span>') + '</span>'
         var actTip = '来过 ' + (x.reviews || 0) + ' 天 · 消息 ' + x.msgs + ' · 被点名 ' + x.mentions + ' 次 · 接她的话 ' + x.replies + ' 次'
           + (age < 120 ? ' · 最近 ' + age + ' 分钟前' : '')
-        var actCell = '<span style="flex:0 0 ' + AFF_COLS.act + 'px;color:#adb5bd;font-size:11px" title="' + esc(actTip) + '">'
+        var actCell = '<span style="flex:0 0 ' + AFF_COLS.act + 'px;color:#adb5bd;font-size:var(--qqs-fs-xs,11px)" title="' + esc(actTip) + '">'
           + '📅' + (x.reviews || 0) + ' 💬' + x.msgs + ' 📣' + x.mentions + ' ↩' + x.replies
           + (age < 120 ? ' <span style="color:#868e96">🕐' + age + '分</span>' : '') + '</span>'
-        return '<div style="display:flex;gap:8px;align-items:center;font-size:12px;color:#495057;padding:2px 0;border-bottom:1px dashed #f1f3f5">'
+        return '<div style="display:flex;gap:8px;align-items:center;font-size:var(--qqs-fs-sm,12px);color:#495057;padding:2px 0;border-bottom:1px dashed #f1f3f5">'
           + '<span style="flex:0 0 ' + AFF_COLS.n + 'px;text-align:right;color:#adb5bd">' + (i + 1) + '</span>'
           + '<span style="flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#343a40" title="' + esc(x.key) + '">' + esc(x.name || x.key) + '</span>'
           + affCell + aCell + whyCell + actCell + '</div>'
@@ -5560,8 +5564,8 @@ function ensureV2Css() {
           html += '<label class="dk-item" style="cursor:pointer;background:' + (on ? '#f1ecff' : 'transparent') + '">'
             + '<input type="checkbox" data-rkey="' + r.key + '"' + (on ? ' checked' : '') + ' style="accent-color:#7c6cf0;flex:none">'
             + '<span style="flex:1;min-width:0;display:flex;gap:6px;align-items:baseline;flex-wrap:wrap"><b>' + esc(nm) + '</b>'
-            + '<span style="color:#aaa;font-size:11px">' + (r.scope === 'group' ? '👥 群' : '👤 私聊') + ' · ' + esc(tail) + '</span></span>'
-            + '<span style="color:#9aa0a8;font-size:11px;flex:none">' + fmtRosterTime(r.lastSeen) + '</span></label>'
+            + '<span style="color:#aaa;font-size:var(--qqs-fs-xs,11px)">' + (r.scope === 'group' ? '👥 群' : '👤 私聊') + ' · ' + esc(tail) + '</span></span>'
+            + '<span style="color:#9aa0a8;font-size:var(--qqs-fs-xs,11px);flex:none">' + fmtRosterTime(r.lastSeen) + '</span></label>'
         })
         box.innerHTML = html
       }
@@ -6029,16 +6033,16 @@ function ensureV2Css() {
           var t = line.trim()
           if (t === '') { closeList(); closeTable(); html += '<div style="height:6px"></div>'; return }
           if (/^```/.test(t)) return
-          if (/^\u0000CODE\d+\u0000$/.test(t)) { closeList(); closeTable(); var i = parseInt(t.replace(/\D/g, ''), 10); html += '<pre style="background:#f6f8fa;border-radius:4px;padding:6px;font-size:11px;overflow:auto;margin:2px 0">' + mdEscapeHtml(codeBlocks[i]) + '</pre>'; return }
+          if (/^\u0000CODE\d+\u0000$/.test(t)) { closeList(); closeTable(); var i = parseInt(t.replace(/\D/g, ''), 10); html += '<pre style="background:#f6f8fa;border-radius:4px;padding:6px;font-size:var(--qqs-fs-xs,11px);overflow:auto;margin:2px 0">' + mdEscapeHtml(codeBlocks[i]) + '</pre>'; return }
           var inline = function (x) {
             x = x.replace(/!\[([^\]]*)\]\(([^)\s]+)(?: #(\d+)px #(\d+)px)?\)/g, function (_, alt, url, w, h) { var st = w ? ' style="width:' + w + 'px;height:' + (h || 'auto') + 'px"' : ''; return '<img src="' + mdEscapeHtml(url) + '" alt="' + mdEscapeHtml(alt || '') + '"' + st + ' style="max-width:100%;border-radius:6px;margin:2px 0">' })
             x = x.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, '<a href="' + '$2' + '" target="_blank" style="color:#4b7bec">$1</a>')
             x = x.replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>').replace(/\*([^*]+)\*/g, '<i>$1</i>').replace(/`([^`]+)`/g, '<code style="background:#f1f3f5;border-radius:3px;padding:0 3px">$1</code>')
             return x
           }
-          if (/^###\s+/.test(t)) { closeList(); closeTable(); html += '<div style="font-weight:700;font-size:13px;margin:4px 0 2px">' + inline(t.replace(/^###\s+/, '')) + '</div>' }
-          else if (/^##\s+/.test(t)) { closeList(); closeTable(); html += '<div style="font-weight:700;font-size:15px;margin:4px 0 2px">' + inline(t.replace(/^##\s+/, '')) + '</div>' }
-          else if (/^#\s+/.test(t)) { closeList(); closeTable(); html += '<div style="font-weight:700;font-size:17px;margin:4px 0 2px">' + inline(t.replace(/^#\s+/, '')) + '</div>' }
+          if (/^###\s+/.test(t)) { closeList(); closeTable(); html += '<div style="font-weight:700;font-size:var(--qqs-fs-md,13px);margin:4px 0 2px">' + inline(t.replace(/^###\s+/, '')) + '</div>' }
+          else if (/^##\s+/.test(t)) { closeList(); closeTable(); html += '<div style="font-weight:700;font-size:var(--qqs-fs-lg,15px);margin:4px 0 2px">' + inline(t.replace(/^##\s+/, '')) + '</div>' }
+          else if (/^#\s+/.test(t)) { closeList(); closeTable(); html += '<div style="font-weight:700;font-size:var(--qqs-fs-xl,17px);margin:4px 0 2px">' + inline(t.replace(/^#\s+/, '')) + '</div>' }
           else if (/^>\s*/.test(t)) { closeList(); closeTable(); html += '<div style="border-left:3px solid #4b7bec;padding:2px 8px;color:#666;background:#f4f7ff;border-radius:0 4px 4px 0;margin:2px 0">' + inline(t.replace(/^>\s*/, '')) + '</div>' }
           else if (/^[-*]\s+/.test(t)) { closeTable(); if (!inList) { inList = true; html += '<ul style="margin:2px 0;padding-left:18px">' } html += '<li>' + inline(t.replace(/^[-*]\s+/, '')) + '</li>' }
           else if (/^\d+\.\s+/.test(t)) { closeTable(); if (!inList) { inList = true; html += '<ul style="margin:2px 0;padding-left:18px">' } html += '<li>' + inline(t.replace(/^\d+\.\s+/, '')) + '</li>' }
@@ -6046,7 +6050,7 @@ function ensureV2Css() {
             closeList()
             var cells = t.replace(/^\||\|$/g, '').split('|').map(function (c) { return c.trim() })
             if (/^[-:]+$/.test(cells.join('')) && table.length) { return } // 分隔行跳过
-            if (!inTable) { inTable = true; table = []; html += '<table style="border-collapse:collapse;font-size:11px;margin:2px 0"><tr>' }
+            if (!inTable) { inTable = true; table = []; html += '<table style="border-collapse:collapse;font-size:var(--qqs-fs-xs,11px);margin:2px 0"><tr>' }
             html += '<tr>' + cells.map(function (c) { return '<td style="border:1px solid #dde;padding:2px 6px">' + inline(c) + '</td>' }).join('') + '</tr>'
           }
           else { closeList(); closeTable(); html += '<div style="margin:2px 0">' + inline(t) + '</div>' }
@@ -6282,7 +6286,7 @@ function ensureV2Css() {
         h.innerHTML = '<span class="dk-title">🛡 QQ 群管理台</span>'
           + '<select class="qqs-sel" id="dk-ns" style="max-width:220px">' + (opts || '<option value="">无账号(去账号页添加)</option>') + '</select>'
           + '<span class="dk-sp" style="flex:1"></span>'
-          + '<span class="dk-msg" id="dk-headmsg" style="color:#888;font-size:12px">直连 QQ 官方 · 面板操作 = 主人直发</span>'
+          + '<span class="dk-msg" id="dk-headmsg" style="color:#888;font-size:var(--qqs-fs-sm,12px)">直连 QQ 官方 · 面板操作 = 主人直发</span>'
           // ★ 2026-12-13 入口 B：手机上会话页签「QQ 扩展功能」点不到 → 这里直达设置页「扩展」页签（拿不到 pluginNavigation 就不显示）
           + (qqsPluginNav() ? '<button class="dk-btn" id="dk-extnav" title="扩展功能（打开设置页「扩展」页签）">🧩</button>' : '')
           + '<button class="dk-btn" id="dk-full" title="全屏/还原">⛶</button>'
@@ -6361,24 +6365,24 @@ function ensureV2Css() {
         var out = '<div style="border:1px solid #d3f0d3;border-radius:8px;padding:6px 8px;margin:6px 0;background:#f6fdf6">'
         if (state.bcDraft) {
           var bc = state.bcDraft
-          out += '<div class="dk-row"><b style="font-size:13px">🚀 群发确认(M3)</b>'
-            + '<span class="dk-msg" style="flex:1;text-align:right;color:#666;font-size:11px">' + bc.targets.length + ' 个目标</span></div>'
-          out += '<textarea class="qqs-txt" id="dk-bc-text" style="width:100%;box-sizing:border-box;min-height:64px;font-size:12px;margin:2px 0" placeholder="要群发的内容…">' + esc(bc.text) + '</textarea>'
+          out += '<div class="dk-row"><b style="font-size:var(--qqs-fs-md,13px)">🚀 群发确认(M3)</b>'
+            + '<span class="dk-msg" style="flex:1;text-align:right;color:#666;font-size:var(--qqs-fs-xs,11px)">' + bc.targets.length + ' 个目标</span></div>'
+          out += '<textarea class="qqs-txt" id="dk-bc-text" style="width:100%;box-sizing:border-box;min-height:64px;font-size:var(--qqs-fs-sm,12px);margin:2px 0" placeholder="要群发的内容…">' + esc(bc.text) + '</textarea>'
           out += '<div class="dk-item" style="border:1px solid #eef7ee;border-radius:6px;margin:1px 0;padding:3px 6px;max-height:14vh;overflow:auto">'
           bc.targets.forEach(function (t2) {
-            out += '<div style="font-size:11px;color:#555;line-height:1.5">' + (t2.scope === 'group' ? '👥' : '👤') + ' ' + esc(t2.name || String(t2.peerId).slice(0, 12)) + ' <span style="color:#aaa">…' + esc(String(t2.peerId).slice(-6)) + '</span></div>'
+            out += '<div style="font-size:var(--qqs-fs-xs,11px);color:#555;line-height:1.5">' + (t2.scope === 'group' ? '👥' : '👤') + ' ' + esc(t2.name || String(t2.peerId).slice(0, 12)) + ' <span style="color:#aaa">…' + esc(String(t2.peerId).slice(-6)) + '</span></div>'
           })
           out += '</div>'
           out += '<div class="dk-row" style="gap:8px">'
             + '<button class="dk-btn no" id="dk-bc-cancel">✕ 取消</button>'
             + '<button class="dk-btn ok" id="dk-bc-confirm">✅ 确认群发(发 ' + bc.targets.length + ' 个目标)</button>'
-            + '<span class="dk-msg" style="flex:1;text-align:right;font-size:11px;color:#c23131">⚠️ 高影响操作: 发送后 2 分钟内可逐目标撤回</span></div>'
+            + '<span class="dk-msg" style="flex:1;text-align:right;font-size:var(--qqs-fs-xs,11px);color:#c23131">⚠️ 高影响操作: 发送后 2 分钟内可逐目标撤回</span></div>'
         }
         // 反馈行(2026-09-12 修): bcHint() 一直在找 `#dk-bc-hint`, 但本面板从未渲染过这个元素
         // → 点「确认群发」后界面**零反馈**(消息其实已经发出去了, 主人以为没反应/是 bug)。
-        out += '<div class="dk-row"><span class="dk-msg" id="dk-bc-hint" style="color:#2f9e44;font-size:12px;margin:2px 0"></span></div>'
+        out += '<div class="dk-row"><span class="dk-msg" id="dk-bc-hint" style="color:#2f9e44;font-size:var(--qqs-fs-sm,12px);margin:2px 0"></span></div>'
         if (state.bcTasks && state.bcTasks.length) {
-          out += '<div class="dk-row"><b style="font-size:12px">📋 群发任务</b>'
+          out += '<div class="dk-row"><b style="font-size:var(--qqs-fs-sm,12px)">📋 群发任务</b>'
             + '<button class="dk-btn" id="dk-bc-refresh" style="margin-left:auto">🔄 刷新进度</button></div>'
           state.bcTasks.forEach(function (tk) {
             var stc = { draft: '#888', queued: '#1971c2', sending: '#f08c00', partial_failed: '#e03131', done: '#2f9e44', cancelled: '#868e96' }[tk.state] || '#888'
@@ -6391,18 +6395,18 @@ function ensureV2Css() {
             }
             out += '<div class="dk-item" style="border:1px solid #eee;border-radius:6px;margin:2px 0;padding:4px 6px;display:block">'
               + '<div style="display:flex;align-items:center;gap:6px">'
-              + '<span style="font-size:11px;font-weight:700;color:' + stc + '">' + ({ draft: '草稿', queued: '排队中', sending: '发送中', partial_failed: '部分失败', done: '已完成', cancelled: '已中止' }[tk.state] || tk.state) + '</span>'
-              + '<span style="flex:1;font-size:11px;color:#555;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"> ' + esc(String(tk.payload.content || '').slice(0, 30)) + '</span>'
-              + '<span style="font-size:11px;color:#666">' + okN + '/' + tk.targets.length + (left ? ' · ' + left : '') + '</span>'
+              + '<span style="font-size:var(--qqs-fs-xs,11px);font-weight:700;color:' + stc + '">' + ({ draft: '草稿', queued: '排队中', sending: '发送中', partial_failed: '部分失败', done: '已完成', cancelled: '已中止' }[tk.state] || tk.state) + '</span>'
+              + '<span style="flex:1;font-size:var(--qqs-fs-xs,11px);color:#555;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"> ' + esc(String(tk.payload.content || '').slice(0, 30)) + '</span>'
+              + '<span style="font-size:var(--qqs-fs-xs,11px);color:#666">' + okN + '/' + tk.targets.length + (left ? ' · ' + left : '') + '</span>'
               + (tk.state === 'queued' || tk.state === 'sending' ? '<button class="dk-btn no" data-bccancel="' + esc(tk.task_id) + '" style="margin-left:6px">⏹ 中止</button>' : '')
               + '</div>'
             // 逐目标明细 + 该目标的「↩ 撤回」(2026-09-12): 谁发出去了、谁失败了、谁能撤, 一眼看清
             tk.targets.forEach(function (t2) {
               var r2 = tk.results && tk.results[t2.peerId]
               var mark = !r2 ? '⏳ 待发' : (r2.ok ? '✅ 已发' : ('❌ ' + esc(String(r2.err || '失败'))))
-              out += '<div style="display:flex;align-items:center;gap:6px;font-size:11px;color:#555;padding-left:6px">'
+              out += '<div style="display:flex;align-items:center;gap:6px;font-size:var(--qqs-fs-xs,11px);color:#555;padding-left:6px">'
                 + '<span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + (t2.scope === 'group' ? '👥' : '👤') + ' ' + esc(t2.name || String(t2.peerId).slice(0, 12)) + ' <span style="color:#aaa">…' + esc(String(t2.peerId).slice(-4)) + '</span> ' + mark + '</span>'
-                + (r2 && r2.ok ? '<button class="dk-btn no" data-bcrecall1="' + esc(tk.task_id) + '|' + esc(t2.peerId) + '" style="font-size:11px">↩ 撤回</button>' : '')
+                + (r2 && r2.ok ? '<button class="dk-btn no" data-bcrecall1="' + esc(tk.task_id) + '|' + esc(t2.peerId) + '" style="font-size:var(--qqs-fs-xs,11px)">↩ 撤回</button>' : '')
                 + '</div>'
             })
             out += '</div>'
@@ -6479,7 +6483,7 @@ function ensureV2Css() {
         var tabs = '<div class="dk-tab">'
           + (dockOn('roster', 'group') ? '<button data-t="roster" class="' + (state.tab === 'roster' ? 'on' : '') + '">📇 群组管理</button>' : '')
           + (dockOn('chat', 'base') ? '<button data-t="chat" class="' + (state.tab === 'chat' ? 'on' : '') + '">💬 聊天</button>' : '')
-          + (dockOn('join', 'group') ? '<button data-t="join" class="' + (state.tab === 'join' ? 'on' : '') + '">📥 入群审批<span class="dk-join-badge" style="display:none;background:#ff4d4f;color:#fff;border-radius:8px;font-size:11px;padding:0 5px;margin-left:4px">0</span></button>' : '')
+          + (dockOn('join', 'group') ? '<button data-t="join" class="' + (state.tab === 'join' ? 'on' : '') + '">📥 入群审批<span class="dk-join-badge" style="display:none;background:#ff4d4f;color:#fff;border-radius:8px;font-size:var(--qqs-fs-xs,11px);padding:0 5px;margin-left:4px">0</span></button>' : '')
           + (dockOn('mute', 'group') ? '<button data-t="mute" class="' + (state.tab === 'mute' ? 'on' : '') + '">🔨 锤子</button>' : '')
           + (dockOn('out', 'base') ? '<button data-t="out" class="' + (state.tab === 'out' ? 'on' : '') + '">⚙️ 出站</button>' : '')
           + (dockOn('send', 'cross') ? '<button data-t="send" class="' + (['send','broadcast','bp','card'].indexOf(state.tab) >= 0 ? 'on' : '') + '">📤 群发</button>' : '')
@@ -6503,12 +6507,12 @@ function ensureV2Css() {
           // 🎯 选目标(2026-09-10 主人要求): 把原「发送消息」改成勾选式的目标选择器,
           // 分组(群/私聊)+搜索, 与「📇 群组管理」共用同一份勾选(state.rosterSel) → 供 📢 广播 群发。
           body += sendSubTabs()
-          body += '<div class="dk-row" style="font-weight:700;font-size:13px;margin:4px 0 2px">🎯 选目标(勾选后到「📢 广播」群发)</div>'
+          body += '<div class="dk-row" style="font-weight:700;font-size:var(--qqs-fs-md,13px);margin:4px 0 2px">🎯 选目标(勾选后到「📢 广播」群发)</div>'
           body += '<div class="dk-row"><span class="dk-msg" style="flex:1;line-height:1.5">勾选要群发的 <b>👥群 / 👤私聊</b> 对象(与「📇 群组管理」共用同一份勾选)。可用 <b>🗂 分组</b> 把常用目标归组(仿 QQ 分组), 选好切到 <b>📢 广播</b> 发送。</span></div>'
           // 🗂 分组栏(仿 QQ 下拉分组 + 编辑, 2026-09-10 主人要求)
           var tg = (state.tgGroups || []).filter(function (g2) { return g2 && g2.id })
           body += '<div class="dk-row" style="gap:6px;margin:2px 0;flex-wrap:wrap">'
-            + '<span style="font-size:12px;color:#666;flex:none">🗂 分组:</span>'
+            + '<span style="font-size:var(--qqs-fs-sm,12px);color:#666;flex:none">🗂 分组:</span>'
             + '<select class="qqs-sel" id="dk-tg-sel" style="min-width:140px">'
             + '<option value="">全部目标</option>'
             + tg.map(function (g2) { return '<option value="' + esc(g2.id) + '"' + (state.tgCur === g2.id ? ' selected' : '') + '>' + esc(g2.name || g2.id) + '（' + ((g2.members || []).length) + '）</option>' }).join('')
@@ -6521,16 +6525,16 @@ function ensureV2Css() {
             + '<button class="dk-btn ok" id="dk-tg-add"' + (state.tgCur ? '' : ' disabled') + ' title="把上面勾选的目标加入当前分组">➕ 勾选的加入本组</button>'
             + '<button class="dk-btn" id="dk-tg-remove"' + (state.tgCur ? '' : ' disabled') + ' title="把勾选的从当前分组移出">➖ 从本组移出</button>'
             + '<button class="dk-btn" id="dk-tg-pickall"' + (state.tgCur ? '' : ' disabled') + ' title="勾选当前分组的全部成员">☑ 选中本组</button>'
-            + '<span class="dk-msg" style="font-size:11px;color:#888">分组已存到 host(与 AI 共用): 直接说"发给【分组名】"即可群发</span>'
+            + '<span class="dk-msg" style="font-size:var(--qqs-fs-xs,11px);color:#888">分组已存到 host(与 AI 共用): 直接说"发给【分组名】"即可群发</span>'
             + '</div>'
           body += '<div class="dk-row">范围: '
-            + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:12px"><input type="radio" name="dk-rscope" value="all"' + (state.rosterScope === 'all' ? ' checked' : '') + '> 全部</label>'
-            + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:12px"><input type="radio" name="dk-rscope" value="c2c"' + (state.rosterScope === 'c2c' ? ' checked' : '') + '> 👤 私聊过的人</label>'
-            + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:12px"><input type="radio" name="dk-rscope" value="group"' + (state.rosterScope === 'group' ? ' checked' : '') + '> 👥 群</label>'
+            + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:var(--qqs-fs-sm,12px)"><input type="radio" name="dk-rscope" value="all"' + (state.rosterScope === 'all' ? ' checked' : '') + '> 全部</label>'
+            + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:var(--qqs-fs-sm,12px)"><input type="radio" name="dk-rscope" value="c2c"' + (state.rosterScope === 'c2c' ? ' checked' : '') + '> 👤 私聊过的人</label>'
+            + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:var(--qqs-fs-sm,12px)"><input type="radio" name="dk-rscope" value="group"' + (state.rosterScope === 'group' ? ' checked' : '') + '> 👥 群</label>'
             + '<span style="flex:1"></span>'
             + '<button class="dk-btn" id="dk-roster-refresh" title="重新拉取群注册表+聊天台账">🔄 刷新</button></div>'
           body += '<div class="dk-row" style="margin:2px 0 4px">'
-            + '<input class="qqs-txt" id="dk-roster-q" placeholder="🔍 搜群名/昵称/ID…" value="' + esc(state.rosterQ || '') + '" style="flex:1;box-sizing:border-box;font-size:12px;padding:4px 8px">'
+            + '<input class="qqs-txt" id="dk-roster-q" placeholder="🔍 搜群名/昵称/ID…" value="' + esc(state.rosterQ || '') + '" style="flex:1;box-sizing:border-box;font-size:var(--qqs-fs-sm,12px);padding:4px 8px">'
             + '<span class="dk-msg" id="dk-roster-stat" style="white-space:nowrap"></span></div>'
           body += '<div class="dk-row" style="margin:0 0 4px">'
             + '<button class="dk-btn" id="dk-roster-all">全选(当前范围)</button>'
@@ -6543,7 +6547,7 @@ function ensureV2Css() {
             + '<label style="display:inline-flex;align-items:center;gap:4px"><input type="radio" name="dk-scope" value="group"' + (state.sendScope !== 'c2c' ? ' checked' : '') + '> 群聊</label> '
             + '<label style="display:inline-flex;align-items:center;gap:4px"><input type="radio" name="dk-scope" value="c2c"' + (state.sendScope === 'c2c' ? ' checked' : '') + '> 私聊</label></div>'
           body += '<div class="dk-row" style="margin:2px 0 4px">'
-            + '<input class="qqs-txt" id="dk-target-search" placeholder="' + (state.sendScope === 'c2c' ? '🔍 搜私聊对象(昵称/ID)…' : '🔍 搜群(备注/昵称/ID)…') + '" value="' + esc(state.targetQ || '') + '" style="width:100%;box-sizing:border-box;font-size:12px;padding:4px 8px">'
+            + '<input class="qqs-txt" id="dk-target-search" placeholder="' + (state.sendScope === 'c2c' ? '🔍 搜私聊对象(昵称/ID)…' : '🔍 搜群(备注/昵称/ID)…') + '" value="' + esc(state.targetQ || '') + '" style="width:100%;box-sizing:border-box;font-size:var(--qqs-fs-sm,12px);padding:4px 8px">'
             + '<span class="dk-msg" id="dk-target-count"></span></div>'
           var chatTargetSel = state.sendScope === 'c2c'
             ? '<select class="qqs-sel" id="dk-c2c" style="min-width:220px">' + (c2cOpts || '<option value="">暂无私聊对象</option>') + '</select>'
@@ -6589,9 +6593,9 @@ function ensureV2Css() {
             body += '<div class="dk-row">目标群: ' + groupSelHtml
               + '<button class="dk-btn" id="dk-refresh-mute">🔄 刷新</button></div>'
             body += '<div class="dk-msg">全员禁言: 官方接口未开放 · 只能操作普通成员(群主/管理员不可禁)</div>'
-            body += '<div style="font-weight:700;font-size:13px;margin:8px 0 4px">① 禁言成员(机器人见过的)</div>'
+            body += '<div style="font-weight:700;font-size:var(--qqs-fs-md,13px);margin:8px 0 4px">① 禁言成员(机器人见过的)</div>'
             body += '<div class="dk-list" id="dk-member-list"></div>'
-            body += '<div style="font-weight:700;font-size:13px;margin:8px 0 4px">② 正在禁言中</div>'
+            body += '<div style="font-weight:700;font-size:var(--qqs-fs-md,13px);margin:8px 0 4px">② 正在禁言中</div>'
             body += '<div class="dk-list" id="dk-mute-list"></div>'
           } else if (hsub === 'kick') {
             body += hammerKickHtml()
@@ -6601,42 +6605,42 @@ function ensureV2Css() {
             body += hammerAutoRecallHtml()
           }
         } else if (state.tab === 'roster') {
-          body += '<div class="dk-row" style="font-weight:700;font-size:13px;margin:2px 0">📇 会话台账:机器人聊过的对象</div>'
+          body += '<div class="dk-row" style="font-weight:700;font-size:var(--qqs-fs-md,13px);margin:2px 0">📇 会话台账:机器人聊过的对象</div>'
           body += '<div class="dk-row"><span class="dk-msg" style="flex:1;line-height:1.5">👤 = 私聊过的人(有 c2c 会话,可直接发消息) · 👥 = 群(群成员≠私聊对象: 群里见过≠能私聊,只能群内@)</span></div>'
           body += '<div style="border:1px solid #e2d9ff;border-radius:8px;padding:6px 8px;margin:2px 0 6px;background:#faf8ff">'
-            + '<div class="dk-row" style="margin:0"><b style="font-size:13px">🎯 群组管理器(M2)</b>'
+            + '<div class="dk-row" style="margin:0"><b style="font-size:var(--qqs-fs-md,13px)">🎯 群组管理器(M2)</b>'
             + '<span class="dk-msg" style="flex:1" id="dk-hub-status">' + hubStatusText() + '</span>'
             + '<button class="dk-btn ok" id="dk-hub-set"' + (state.hubBusy ? ' disabled' : '') + ' title="把当前 web 会话设为群组管理器: 各群群事件(入群申请/新成员加入/被拉群)将汇总注入此会话">📌 设为本会话</button>'
             + '<button class="dk-btn" id="dk-hub-clear"' + (state.hubSid ? '' : ' disabled') + '>取消</button></div>'
             + '<div class="dk-msg" id="dk-hub-hint" style="color:#2f9e44"></div></div>'
           // ⚙ 群组设置(热更新): 群管理开关 + 入群申请轮询 —— 集中在此, 保存即 live 生效
           body += '<div style="border:1px solid #e2d9ff;border-radius:8px;padding:6px 8px;margin:2px 0 6px;background:#faf8ff">'
-            + '<div class="dk-row" style="margin:0"><b style="font-size:13px">⚙ 群组设置(热更新)</b>'
+            + '<div class="dk-row" style="margin:0"><b style="font-size:var(--qqs-fs-md,13px)">⚙ 群组设置(热更新)</b>'
             + '<span class="dk-msg" style="flex:1" id="dk-ga-hint"></span></div>'
             + '<div class="dk-row" style="gap:8px;flex-wrap:wrap">'
-            + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:12px"><input type="checkbox" id="dk-ga-enabled"' + (state.gaEnabled ? ' checked' : '') + '> 群管理</label>'
-  + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:12px" title="实时接收入群申请事件(GROUP_JOIN_REQUEST)；需先在 QQ 开放平台开通该事件，否则机器人会连不上；打开后需重启生效"><input type="checkbox" id="dk-ga-watch"' + (state.gaWatch ? ' checked' : '') + '>实时入群事件(需平台开通·重启生效)</label>'
-            + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:12px"><input type="checkbox" id="dk-ga-poll"' + (state.gaPoll ? ' checked' : '') + '> 轮询审批</label>'
-            + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:12px"><input type="checkbox" id="dk-ga-pollwake"' + (state.gaPollWake ? ' checked' : '') + '> 唤醒AI</label>'
-            + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:12px"><input type="checkbox" id="dk-ga-hubnotify"' + (state.gaHubNotify ? ' checked' : '') + '> 注入群管会话</label>'
-            + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:12px" title="取消勾选=只注入群组管理器会话, 普通群会话不再收到审批提醒"><input type="checkbox" id="dk-ga-notifygroup"' + (state.gaNotifyGroup ? ' checked' : '') + '> 通知普通群</label>'
-            + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:12px" title="唤醒申请所在群会话的AI处理审批(与「唤醒AI」分开设置, 2026-09-11 主人要求)"><input type="checkbox" id="dk-ga-wakegroup"' + (state.gaWakeGroup ? ' checked' : '') + '> 唤醒普通群AI</label>'
+            + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:var(--qqs-fs-sm,12px)"><input type="checkbox" id="dk-ga-enabled"' + (state.gaEnabled ? ' checked' : '') + '> 群管理</label>'
+  + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:var(--qqs-fs-sm,12px)" title="实时接收入群申请事件(GROUP_JOIN_REQUEST)；需先在 QQ 开放平台开通该事件，否则机器人会连不上；打开后需重启生效"><input type="checkbox" id="dk-ga-watch"' + (state.gaWatch ? ' checked' : '') + '>实时入群事件(需平台开通·重启生效)</label>'
+            + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:var(--qqs-fs-sm,12px)"><input type="checkbox" id="dk-ga-poll"' + (state.gaPoll ? ' checked' : '') + '> 轮询审批</label>'
+            + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:var(--qqs-fs-sm,12px)"><input type="checkbox" id="dk-ga-pollwake"' + (state.gaPollWake ? ' checked' : '') + '> 唤醒AI</label>'
+            + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:var(--qqs-fs-sm,12px)"><input type="checkbox" id="dk-ga-hubnotify"' + (state.gaHubNotify ? ' checked' : '') + '> 注入群管会话</label>'
+            + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:var(--qqs-fs-sm,12px)" title="取消勾选=只注入群组管理器会话, 普通群会话不再收到审批提醒"><input type="checkbox" id="dk-ga-notifygroup"' + (state.gaNotifyGroup ? ' checked' : '') + '> 通知普通群</label>'
+            + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:var(--qqs-fs-sm,12px)" title="唤醒申请所在群会话的AI处理审批(与「唤醒AI」分开设置, 2026-09-11 主人要求)"><input type="checkbox" id="dk-ga-wakegroup"' + (state.gaWakeGroup ? ' checked' : '') + '> 唤醒普通群AI</label>'
             + '</div>'
             + '<div class="dk-row" style="gap:8px;flex-wrap:wrap">'
-            + '<span style="font-size:12px;color:#666;display:inline-flex;align-items:center;gap:4px">间隔 <input type="number" id="dk-ga-interval" min="1" value="' + (state.gaInterval || 5) + '" style="width:52px;font-size:12px;padding:2px 4px"> 分钟</span>'
-            + '<span style="font-size:12px;color:#666;display:inline-flex;align-items:center;gap:4px">攒够<input type="number" id="dk-ga-mincount" min="1" value="' + (state.gaMinCount || 1) + '" style="width:44px;font-size:12px;padding:2px 4px">个才提醒</span>'
+            + '<span style="font-size:var(--qqs-fs-sm,12px);color:#666;display:inline-flex;align-items:center;gap:4px">间隔 <input type="number" id="dk-ga-interval" min="1" value="' + (state.gaInterval || 5) + '" style="width:52px;font-size:var(--qqs-fs-sm,12px);padding:2px 4px"> 分钟</span>'
+            + '<span style="font-size:var(--qqs-fs-sm,12px);color:#666;display:inline-flex;align-items:center;gap:4px">攒够<input type="number" id="dk-ga-mincount" min="1" value="' + (state.gaMinCount || 1) + '" style="width:44px;font-size:var(--qqs-fs-sm,12px);padding:2px 4px">个才提醒</span>'
             + '<button class="dk-btn ok" id="dk-ga-save" style="margin-left:auto">💾 保存设置</button>'
             + '</div>'
             + '<div class="dk-msg" style="line-height:1.5;color:#888">轮询=定时拉各群审批列表, 有新增就唤醒AI提醒你(默认1个也报, 不攒死); 大量申请靠轮询周期自然攒批。保存即热更新, 不用重启。</div>'
             + '</div>'
           body += '<div class="dk-row">范围: '
-            + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:12px"><input type="radio" name="dk-rscope" value="all"' + (state.rosterScope === 'all' ? ' checked' : '') + '> 全部</label>'
-            + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:12px"><input type="radio" name="dk-rscope" value="c2c"' + (state.rosterScope === 'c2c' ? ' checked' : '') + '> 👤 私聊过的人</label>'
-            + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:12px"><input type="radio" name="dk-rscope" value="group"' + (state.rosterScope === 'group' ? ' checked' : '') + '> 👥 群</label>'
+            + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:var(--qqs-fs-sm,12px)"><input type="radio" name="dk-rscope" value="all"' + (state.rosterScope === 'all' ? ' checked' : '') + '> 全部</label>'
+            + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:var(--qqs-fs-sm,12px)"><input type="radio" name="dk-rscope" value="c2c"' + (state.rosterScope === 'c2c' ? ' checked' : '') + '> 👤 私聊过的人</label>'
+            + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:var(--qqs-fs-sm,12px)"><input type="radio" name="dk-rscope" value="group"' + (state.rosterScope === 'group' ? ' checked' : '') + '> 👥 群</label>'
             + '<span style="flex:1"></span>'
             + '<button class="dk-btn" id="dk-roster-refresh" title="重新拉取群注册表+聊天台账">🔄 刷新</button></div>'
           body += '<div class="dk-row" style="margin:2px 0 4px">'
-            + '<input class="qqs-txt" id="dk-roster-q" placeholder="🔍 搜昵称/群名/ID…" value="' + esc(state.rosterQ || '') + '" style="flex:1;box-sizing:border-box;font-size:12px;padding:4px 8px">'
+            + '<input class="qqs-txt" id="dk-roster-q" placeholder="🔍 搜昵称/群名/ID…" value="' + esc(state.rosterQ || '') + '" style="flex:1;box-sizing:border-box;font-size:var(--qqs-fs-sm,12px);padding:4px 8px">'
             + '<span class="dk-msg" id="dk-roster-stat" style="white-space:nowrap"></span></div>'
           body += '<div class="dk-row" style="margin:0 0 4px">'
             + '<button class="dk-btn" id="dk-roster-all">全选(当前范围)</button>'
@@ -6644,14 +6648,14 @@ function ensureV2Css() {
             + '<span class="dk-msg" style="flex:1;text-align:right;color:#2f9e44">已选 ' + rosterSelN() + ' 个</span>'
             + '<button class="dk-btn ok" id="dk-roster-send">🚀 群发勾选项</button>'
             + '<button class="dk-btn no" id="dk-roster-recall" title="撤回这些目标最近一条广播消息(2 分钟内有效); 不用去任务列表翻 task_id">↩ 撤回勾选项最近消息</button></div>'
-          body += '<div class="dk-row"><span class="dk-msg" id="dk-roster-hint" style="color:#2f9e44;font-size:12px"></span></div>'
+          body += '<div class="dk-row"><span class="dk-msg" id="dk-roster-hint" style="color:#2f9e44;font-size:var(--qqs-fs-sm,12px)"></span></div>'
           body += '<div class="dk-list" id="dk-roster-list"></div>'
           // ── M3 群发面板(与「📤 群发 · 广播」子页共用, 2026-09-10 抽成 broadcastPanel) ──
           body += broadcastPanel()
         } else if (state.tab === 'broadcast') {
           // 📢 广播子页(2026-09-10 主人要求: 群发并入「📤 群发」主标签; 目标复用 📇群组管理 的勾选)
           body += sendSubTabs()
-          body += '<div class="dk-row" style="font-weight:700;font-size:13px;margin:4px 0 2px">📢 群发广播</div>'
+          body += '<div class="dk-row" style="font-weight:700;font-size:var(--qqs-fs-md,13px);margin:4px 0 2px">📢 群发广播</div>'
           var btg = rosterSelectedTargets()
           body += '<div class="dk-row"><span class="dk-msg" style="flex:1;line-height:1.5">目标来自「📇 群组管理」里勾选的对象(当前已选 <b>' + btg.length + '</b> 个)。群发<b>一律二次确认</b>, 发送后 2 分钟内可逐目标撤回; 任务后台串行推进(天然限频)。</span></div>'
           body += '<div class="dk-row" style="gap:6px;flex-wrap:wrap">'
@@ -6659,11 +6663,11 @@ function ensureV2Css() {
             + '<button class="dk-btn ok" id="dk-roster-send"' + (btg.length ? '' : ' disabled') + ' title="把勾选的目标纳入群发">🚀 群发勾选项</button>'
             + '<button class="dk-btn no" id="dk-roster-recall" title="撤回这些目标最近一条广播消息(2 分钟内有效)">↩ 撤回勾选项最近消息</button>'
             + '</div>'
-          body += '<div class="dk-row"><span class="dk-msg" id="dk-roster-hint" style="color:#2f9e44;font-size:12px"></span></div>'
+          body += '<div class="dk-row"><span class="dk-msg" id="dk-roster-hint" style="color:#2f9e44;font-size:var(--qqs-fs-sm,12px)"></span></div>'
           if (btg.length) {
             body += '<div class="dk-item" style="border:1px solid #eef7ee;border-radius:6px;margin:4px 0;padding:3px 6px;max-height:16vh;overflow:auto">'
             btg.forEach(function (t2) {
-              body += '<div style="font-size:11px;color:#555;line-height:1.5">' + (t2.scope === 'group' ? '👥' : '👤') + ' ' + esc(t2.name || String(t2.peerId).slice(0, 12)) + ' <span style="color:#aaa">…' + esc(String(t2.peerId).slice(-6)) + '</span></div>'
+              body += '<div style="font-size:var(--qqs-fs-xs,11px);color:#555;line-height:1.5">' + (t2.scope === 'group' ? '👥' : '👤') + ' ' + esc(t2.name || String(t2.peerId).slice(0, 12)) + ' <span style="color:#aaa">…' + esc(String(t2.peerId).slice(-6)) + '</span></div>'
             })
             body += '</div>'
           }
@@ -6671,22 +6675,22 @@ function ensureV2Css() {
         } else if (state.tab === 'out') {
           var om = state.outMode || 'adaptive'
           if (om === 'nothink') body += '<div class="dk-msg" style="color:#c23131;margin:2px 0">⚠️ 当前为「完全不思考」(设置页开启): QQ 入站不唤醒 AI。发 /outmode adaptive 可唤醒。</div>'
-          body += '<div class="dk-row" style="font-weight:700;font-size:13px;margin:4px 0 2px">⇄ 出站方式(保存即热更新,不用重启)</div>'
+          body += '<div class="dk-row" style="font-weight:700;font-size:var(--qqs-fs-md,13px);margin:4px 0 2px">⇄ 出站方式(保存即热更新,不用重启)</div>'
           body += '<div class="dk-row">'
-            + ['adaptive','detail','passive','silent'].map(function (m2) { return '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:12px;color:#333"><input type="radio" name="dk-outmode" value="' + m2 + '"' + (om === m2 ? ' checked' : '') + '> ' + (m2==='adaptive' ? '适配主动(推荐默认)' : (m2==='detail' ? '详细主动(连工具调用一起推)' : (m2==='passive' ? '被动(只回最后一句)' : '完全不出站(静默)'))) + '</label>' }).join('')
+            + ['adaptive','detail','passive','silent'].map(function (m2) { return '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:var(--qqs-fs-sm,12px);color:#333"><input type="radio" name="dk-outmode" value="' + m2 + '"' + (om === m2 ? ' checked' : '') + '> ' + (m2==='adaptive' ? '适配主动(推荐默认)' : (m2==='detail' ? '详细主动(连工具调用一起推)' : (m2==='passive' ? '被动(只回最后一句)' : '完全不出站(静默)'))) + '</label>' }).join('')
             + '</div>'
           body += '<div class="dk-msg" style="line-height:1.6">适配主动=和QQ有关的会话回复都发到QQ: 刚收到真人消息时前5条带引用回你(能看到回的是哪句), 第6条起自动转独立新消息, 连发不被QQ吞; 定时/后台等没有新真人消息的主动推送也走独立消息。'
           body += '详细主动=聊天行为与适配主动完全一样, 但额外把 AI 的工具调用(🔧 工具调用)与工具结果也推到 QQ —— 能在 QQ 上看她正在干什么; 消息会明显变多, 看完记得切回适配主动。'
           body += '被动=始终以「回复你那条」发出, 连发约4~5条后会被QQ吞掉。完全不出站=本机静默, 不向QQ发任何回复(AI 可用工具随时切回)。本开关对纯web(没绑QQ)的会话不生效。</div>'
           // ★ 2026-11-05（主人定）：**web 回合静默**（出站方式的附加勾选，只放这里）
           body += '<div class="dk-row" style="margin-top:8px;padding-top:6px;border-top:1px dashed #e3e6ea">'
-            + '<label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:#333">'
+            + '<label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:var(--qqs-fs-sm,12px);color:#333">'
             + '<input type="checkbox" id="dk-websilent"' + (state.webSilent ? ' checked' : '') + '> '
             + '<b>web 回合静默</b>（附加开关，不管上面选哪种）</label>'
             + '</div>'
           body += '<div class="dk-msg" style="line-height:1.6;color:#666">勾上后：只有「由 QQ 消息触发」的回合才把正文发到 QQ；你在 web／桌面界面里打的字，正文只留在 DSH，群里看不到。'
             + '例外：① 该回合中途 QQ 有人<b>插话</b> → 从插话那步起<b>全部放行</b>直到回合结束；② <b>图片／文件／视频／语音与工具调用不受影响</b>，照常发。</div>'
-          body += '<div class="dk-msg" style="line-height:1.6;color:#999;font-size:11px">注：例外①只在会出站的模式下成立（适配主动／详细主动／被动）。'
+          body += '<div class="dk-msg" style="line-height:1.6;color:#999;font-size:var(--qqs-fs-xs,11px)">注：例外①只在会出站的模式下成立（适配主动／详细主动／被动）。'
             + '<b>完全不出站</b>与<b>完全不思考</b>这两档本身就不往 QQ 发东西，插话放行对它们没有意义。</div>'
           body += '<span class="dk-msg" id="dk-out-hint" style="color:#2f9e44;margin:4px 0"></span>'
         } else if (String(state.tab || '').indexOf('ext:') === 0) {
@@ -6703,14 +6707,14 @@ function ensureV2Css() {
             //    开启后该会话每轮**丢掉历史对话**(系统规则照旧)，只带「@ 之前 N 条群消息」。
             var ctxHit = curHitLabel()
             body += '<div class="dk-msg" style="line-height:1.6">开启后, 本会话每轮<b>不继承历史对话</b>(系统规则照旧), 只带上「@ 之前 N 条群消息」—— 群聊省 token 的利器。</div>'
-            body += '<div class="dk-msg" style="color:#888;font-size:12px;margin:2px 0 6px">作用对象: <b>' + (ctxHit || '（当前会话不是 QQ 会话）') + '</b></div>'
+            body += '<div class="dk-msg" style="color:#888;font-size:var(--qqs-fs-sm,12px);margin:2px 0 6px">作用对象: <b>' + (ctxHit || '（当前会话不是 QQ 会话）') + '</b></div>'
             var _smartOn = !!(state.ctxless && (state.ctxless.smart === true || (state.ctxless.smartInherited && state.ctxless.globalSmart)))
             var _segOn = !!(state.ctxless && state.ctxless.segment === true)
             var _segKeep = (state.ctxless && typeof state.ctxless.segmentKeep === 'number') ? state.ctxless.segmentKeep : 3
             var _segScore = (state.ctxless && typeof state.ctxless.segmentScoreMin === 'number') ? state.ctxless.segmentScoreMin : 0
             var _winVal = (state.ctxless && typeof state.ctxless.window === 'number') ? state.ctxless.window : 5
             body += '<div class="dk-row" style="gap:8px;flex-wrap:wrap;align-items:center">'
-              + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:13px"><input type="checkbox" id="dk-ctxless-on"' + (state.ctxless && state.ctxless.enabled ? ' checked' : '') + '>无上下文模式</label>'
+              + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:var(--qqs-fs-md,13px)"><input type="checkbox" id="dk-ctxless-on"' + (state.ctxless && state.ctxless.enabled ? ' checked' : '') + '>无上下文模式</label>'
               + '<button class="dk-btn ok" id="dk-ctxless-save" style="margin-left:auto">💾 保存(本会话)</button>'
               + '<span class="dk-msg" id="dk-ctxless-hint" style="color:#2f9e44"></span></div>'
             // ★ 2026-11-08 主人定：**分段压缩 与 智能判断 可以共存**（一个是"只压尾巴"，一个是"整段压/丢"，
@@ -6718,28 +6722,28 @@ function ensureV2Css() {
             var _winOn = !_smartOn && !_segOn
             body += '<div style="margin:4px 0 0 22px;display:flex;flex-direction:column;gap:8px">'
               // ① 按条数保留（独占）
-              + '<label style="display:flex;align-items:flex-start;gap:6px;cursor:pointer;font-size:13px">'
+              + '<label style="display:flex;align-items:flex-start;gap:6px;cursor:pointer;font-size:var(--qqs-fs-md,13px)">'
                 + '<input type="checkbox" id="dk-ctxless-win-on"' + (_winOn ? ' checked' : '') + ' style="margin-top:3px">'
-                + '<span>按条数保留&nbsp;<span style="font-size:12px;color:#666">带 @ 前 <input type="number" id="dk-ctxless-win" min="0" value="' + _winVal + '"' + (_winOn ? '' : ' disabled') + ' style="width:56px"> 条</span>'
-                + '<div style="font-size:12px;color:#888;line-height:1.4">不管在聊什么，每轮都只带「@ 前 N 条」。简单、可预期；但<b>同一话题接着聊可能断片</b>，<b>换了话题又会多带</b>。<b>与下面方框互斥。</b></div></span></label>'
+                + '<span>按条数保留&nbsp;<span style="font-size:var(--qqs-fs-sm,12px);color:#666">带 @ 前 <input type="number" id="dk-ctxless-win" min="0" value="' + _winVal + '"' + (_winOn ? '' : ' disabled') + ' style="width:56px"> 条</span>'
+                + '<div style="font-size:var(--qqs-fs-sm,12px);color:#888;line-height:1.4">不管在聊什么，每轮都只带「@ 前 N 条」。简单、可预期；但<b>同一话题接着聊可能断片</b>，<b>换了话题又会多带</b>。<b>与下面方框互斥。</b></div></span></label>'
               // ② 方框：智能判断 + 分段压缩（可同时勾）
               + '<div style="border:1px solid #d9d2f5;border-radius:8px;padding:8px 10px;display:flex;flex-direction:column;gap:8px">'
-                + '<div style="font-size:12px;color:#7a6fb0">下面两项<b>可以同时开</b>（做的是不同的事）；<b>与上面的「按条数保留」互斥</b>。</div>'
-                + '<label style="display:flex;align-items:flex-start;gap:6px;cursor:pointer;font-size:13px">'
+                + '<div style="font-size:var(--qqs-fs-sm,12px);color:#7a6fb0">下面两项<b>可以同时开</b>（做的是不同的事）；<b>与上面的「按条数保留」互斥</b>。</div>'
+                + '<label style="display:flex;align-items:flex-start;gap:6px;cursor:pointer;font-size:var(--qqs-fs-md,13px)">'
                   + '<input type="checkbox" id="dk-ctxless-smart"' + (_smartOn ? ' checked' : '') + ' style="margin-top:3px">'
                   + '<span>智能判断'
-                  + '<div style="font-size:12px;color:#888;line-height:1.4">由 AI <b>每轮自己判断话题是否结束</b>：结束了它就压缩旧历史（可留最近几条）或整段丢弃，<b>只留下自己总结的要点</b> —— 省 token 最狠，也不容易断片。要点存在独立文件里，<b>压缩永远碰不到</b>。</div></span></label>'
-                + '<label style="display:flex;align-items:flex-start;gap:6px;cursor:pointer;font-size:13px">'
+                  + '<div style="font-size:var(--qqs-fs-sm,12px);color:#888;line-height:1.4">由 AI <b>每轮自己判断话题是否结束</b>：结束了它就压缩旧历史（可留最近几条）或整段丢弃，<b>只留下自己总结的要点</b> —— 省 token 最狠，也不容易断片。要点存在独立文件里，<b>压缩永远碰不到</b>。</div></span></label>'
+                + '<label style="display:flex;align-items:flex-start;gap:6px;cursor:pointer;font-size:var(--qqs-fs-md,13px)">'
                   + '<input type="checkbox" id="dk-ctxless-segment"' + (_segOn ? ' checked' : '') + ' style="margin-top:3px">'
                   + '<span>分段压缩（保住缓存）'
-                  + '<div style="font-size:12px;color:#888;line-height:1.4">消息照常入站，<b>只压「上回合结束 → 本回合开始」这一段</b>：保留最近 <input type="number" id="dk-ctxless-segkeep" min="1" max="50" value="' + _segKeep + '"' + (_segOn ? '' : ' disabled') + ' style="width:56px"> 条，更旧的压成一行占位。<b>更早的历史一个字都不动</b> —— 前缀不变，缓存照样命中，这才是真省。'
+                  + '<div style="font-size:var(--qqs-fs-sm,12px);color:#888;line-height:1.4">消息照常入站，<b>只压「上回合结束 → 本回合开始」这一段</b>：保留最近 <input type="number" id="dk-ctxless-segkeep" min="1" max="50" value="' + _segKeep + '"' + (_segOn ? '' : ' disabled') + ' style="width:56px"> 条，更旧的压成一行占位。<b>更早的历史一个字都不动</b> —— 前缀不变，缓存照样命中，这才是真省。'
                   + '<div style="margin-top:4px">价值分 ≥ <input type="number" id="dk-ctxless-segscore" min="0" max="1" step="0.01" value="' + _segScore + '"' + (_segOn ? '' : ' disabled') + ' style="width:64px"> 的也保留（0 = 关闭；复用入站时的价值评分）</div></div></span></label>'
               + '</div>'
               + '</div>'
             // 备忘条数上限（面板可设；超出自动丢最旧）
-            body += '<div class="dk-row" style="gap:6px;align-items:center;margin:4px 0 2px 22px;font-size:13px">'
+            body += '<div class="dk-row" style="gap:6px;align-items:center;margin:4px 0 2px 22px;font-size:var(--qqs-fs-md,13px)">'
               + '<span>备忘条数上限 <input type="number" id="dk-ctxless-memomax" min="1" max="500" value="' + ((state.ctxless && typeof state.ctxless.memoMax === 'number') ? state.ctxless.memoMax : 20) + '" style="width:60px"> 条</span>'
-              + '<span style="font-size:12px;color:#888">（超出自动丢最旧的；AI 每轮的提示已要求它写精简）</span></div>'
+              + '<span style="font-size:var(--qqs-fs-sm,12px);color:#888">（超出自动丢最旧的；AI 每轮的提示已要求它写精简）</span></div>'
             body += '<div class="dk-msg" style="line-height:1.5;color:#888">0 条 = 完全不带群消息(只剩系统规则 + 当前这句)。智能判断模式下条数不生效。开关存在插件数据目录, 重启不丢；<b>面板保存即时生效</b>，直接改文件则需重启。</div>'
           } else if (st === 'sp') {
             // ── 📝 单会话群守则(2026-12-14 需求 B): 每个会话单独生效 ──
@@ -6747,7 +6751,7 @@ function ensureV2Css() {
             //    ⚠️ 只覆盖 groupPrompt，不动 FIXED_CHANNEL_CONTEXT / refCtx（渠道基础协议）。
             var spHit = curHitLabel()
             body += '<div class="dk-msg" style="line-height:1.6">给<b>本会话</b>单独设一份群守则：可以<b>追加</b>在全局守则后面，也可以<b>完全覆盖</b>它。没单独设置过的群照旧用全局那份。</div>'
-            body += '<div class="dk-msg" style="color:#888;font-size:12px;margin:2px 0 6px">作用对象: <b>' + esc(spHit) + '</b></div>'
+            body += '<div class="dk-msg" style="color:#888;font-size:var(--qqs-fs-sm,12px);margin:2px 0 6px">作用对象: <b>' + esc(spHit) + '</b></div>'
             // ★ 2026-12-14 复审修（Gemini Major #2）：只渲染**当前会话**那一份。
             //   否则从群 A 切到群 B 时，若 B 的 GET 还没回来（或失败），
             //   界面会一直显示 A 的守则 ⇒ 用户误点保存就把 A 的守则写到 B 上。
@@ -6774,20 +6778,20 @@ function ensureV2Css() {
             spRenderText = spText
             // 三选一：跟随全局 / 追加 / 覆盖
             body += '<div class="dk-row" style="gap:12px;flex-wrap:wrap;align-items:center;margin:4px 0">'
-              + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:13px"><input type="radio" name="dk-sp-mode" value="follow"' + (spFollow ? ' checked' : '') + '>跟随全局</label>'
-              + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:13px"><input type="radio" name="dk-sp-mode" value="append"' + (!spFollow && spMode === 'append' ? ' checked' : '') + '>追加到全局</label>'
-              + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:13px"><input type="radio" name="dk-sp-mode" value="override"' + (!spFollow && spMode === 'override' ? ' checked' : '') + '>完全覆盖全局</label>'
+              + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:var(--qqs-fs-md,13px)"><input type="radio" name="dk-sp-mode" value="follow"' + (spFollow ? ' checked' : '') + '>跟随全局</label>'
+              + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:var(--qqs-fs-md,13px)"><input type="radio" name="dk-sp-mode" value="append"' + (!spFollow && spMode === 'append' ? ' checked' : '') + '>追加到全局</label>'
+              + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:var(--qqs-fs-md,13px)"><input type="radio" name="dk-sp-mode" value="override"' + (!spFollow && spMode === 'override' ? ' checked' : '') + '>完全覆盖全局</label>'
               + '</div>'
-            body += '<div style="font-size:12px;color:#888;line-height:1.5;margin:2px 0 6px">'
+            body += '<div style="font-size:var(--qqs-fs-sm,12px);color:#888;line-height:1.5;margin:2px 0 6px">'
               + '<b>追加</b> = 全局守则 + 你写的这段（推荐：只补本群的特殊要求）；<br>'
               + '<b>覆盖</b> = 只用你写的这段，全局守则对本群完全不生效（留空 = 本群不要群守则，渠道协议仍在）。'
               + '</div>'
-            body += '<textarea class="qqs-txt" id="dk-sp-text" style="width:100%;box-sizing:border-box;min-height:110px;font-size:13px;line-height:1.6"'
+            body += '<textarea class="qqs-txt" id="dk-sp-text" style="width:100%;box-sizing:border-box;min-height:110px;font-size:var(--qqs-fs-md,13px);line-height:1.6"'
               + ' maxlength="' + spMax + '"'
               + ' placeholder="例：本群是技术交流群，回答简洁，不要卖萌。不要主动发表情包。"'
               + (spFollow ? ' disabled' : '') + '></textarea>'
             body += '<div class="dk-row" style="gap:8px;align-items:center;margin:4px 0">'
-              + '<span class="dk-msg" id="dk-sp-count" style="color:#888;font-size:12px">' + spText.length + ' / ' + spMax + ' 字</span>'
+              + '<span class="dk-msg" id="dk-sp-count" style="color:#888;font-size:var(--qqs-fs-sm,12px)">' + spText.length + ' / ' + spMax + ' 字</span>'
               + '<button class="dk-btn ok" id="dk-sp-save" style="margin-left:auto"' + (isSpReadyFor(spKeyNow, curNsForSp()) ? '' : ' disabled title="正在读取本会话配置…"') + '>💾 保存(本会话)</button>'
               + '<button class="dk-btn" id="dk-sp-clear">🗑 恢复跟随全局</button>'
               + '<span class="dk-msg" id="dk-sp-hint" style="color:#2f9e44"></span></div>'
@@ -6808,26 +6812,26 @@ function ensureV2Css() {
             var tlScope = tlDraft ? tlDraft.toneScope : (tlChoice && tlChoice.toneScope === 'full' ? 'full' : 'guidance')
             var tlBase = tlDraft ? tlDraft.injectBaseTone : (tlChoice ? tlChoice.injectBaseTone !== false : true)
             body += '<div class="dk-msg" style="line-height:1.6">给<b>本会话</b>单独定「工具提示词精简」：可 <b>跟随全局</b>、<b>自定义</b>一档性格、或在本会话 <b>关掉</b>（用原版）。没单独设置过的会话照旧跟随全局。</div>'
-            body += '<div class="dk-msg" style="color:#888;font-size:12px;margin:2px 0 6px">作用对象: <b>' + esc(curHitLabel()) + '</b></div>'
+            body += '<div class="dk-msg" style="color:#888;font-size:var(--qqs-fs-sm,12px);margin:2px 0 6px">作用对象: <b>' + esc(curHitLabel()) + '</b></div>'
             body += '<div class="dk-msg" id="dk-tl-unavail" style="color:#c23131;display:' + (tlLoaded && !tlAvail ? 'block' : 'none') + '">该机器人实例没有可用的 appId / ns，无法保存单会话精简设置。</div>'
-            body += '<div class="dk-msg" id="dk-tl-loading" style="color:#888;font-size:12px;display:' + (tlLoaded ? 'none' : 'block') + '">正在读取本会话配置…（读到前保存按钮是灰的）</div>'
+            body += '<div class="dk-msg" id="dk-tl-loading" style="color:#888;font-size:var(--qqs-fs-sm,12px);display:' + (tlLoaded ? 'none' : 'block') + '">正在读取本会话配置…（读到前保存按钮是灰的）</div>'
             body += '<div class="dk-row" style="gap:12px;flex-wrap:wrap;align-items:center;margin:4px 0">'
-              + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:13px"><input type="radio" name="dk-tl-mode" value="follow"' + (tlMode === 'follow' ? ' checked' : '') + '> 跟随全局</label>'
-              + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:13px"><input type="radio" name="dk-tl-mode" value="custom"' + (tlMode === 'custom' ? ' checked' : '') + '> 自定义</label>'
-              + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:13px"><input type="radio" name="dk-tl-mode" value="off"' + (tlMode === 'off' ? ' checked' : '') + '> 关闭精简（本会话用原版）</label>'
+              + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:var(--qqs-fs-md,13px)"><input type="radio" name="dk-tl-mode" value="follow"' + (tlMode === 'follow' ? ' checked' : '') + '> 跟随全局</label>'
+              + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:var(--qqs-fs-md,13px)"><input type="radio" name="dk-tl-mode" value="custom"' + (tlMode === 'custom' ? ' checked' : '') + '> 自定义</label>'
+              + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:var(--qqs-fs-md,13px)"><input type="radio" name="dk-tl-mode" value="off"' + (tlMode === 'off' ? ' checked' : '') + '> 关闭精简（本会话用原版）</label>'
               + '</div>'
-            body += '<div style="font-size:12px;color:#888;line-height:1.5;margin:2px 0 4px">性格档位：</div>'
+            body += '<div style="font-size:var(--qqs-fs-sm,12px);color:#888;line-height:1.5;margin:2px 0 4px">性格档位：</div>'
             body += '<div class="dk-row" style="gap:10px;flex-wrap:wrap;align-items:center;margin:2px 0">'
             ;[['minimal', '极简电报'], ['cute', '元气软萌'], ['tsundere', '真·傲娇'], ['butler', '优雅执事'], ['lazy', '慵懒摆烂'], ['queen', '高冷御姐']].forEach(function (it) {
-              body += '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:13px"><input type="radio" name="dk-tl-tone" value="' + it[0] + '"' + (tlTone === it[0] ? ' checked' : '') + '> ' + it[1] + '</label>'
+              body += '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:var(--qqs-fs-md,13px)"><input type="radio" name="dk-tl-tone" value="' + it[0] + '"' + (tlTone === it[0] ? ' checked' : '') + '> ' + it[1] + '</label>'
             })
             body += '</div>'
             body += '<div class="dk-row" style="gap:10px;flex-wrap:wrap;align-items:center;margin:2px 0">'
-              + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:13px"><input type="radio" name="dk-tl-scope" value="guidance"' + (tlScope === 'guidance' ? ' checked' : '') + '> 指导段分性格（参数说明极简）</label>'
-              + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:13px"><input type="radio" name="dk-tl-scope" value="full"' + (tlScope === 'full' ? ' checked' : '') + '> 全套分性格</label>'
+              + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:var(--qqs-fs-md,13px)"><input type="radio" name="dk-tl-scope" value="guidance"' + (tlScope === 'guidance' ? ' checked' : '') + '> 指导段分性格（参数说明极简）</label>'
+              + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:var(--qqs-fs-md,13px)"><input type="radio" name="dk-tl-scope" value="full"' + (tlScope === 'full' ? ' checked' : '') + '> 全套分性格</label>'
               + '</div>'
             body += '<div class="dk-row" style="gap:8px;align-items:center;margin:2px 0">'
-              + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:13px"><input type="checkbox" id="dk-tl-base"' + (tlBase ? ' checked' : '') + '> 注入性格底色段</label>'
+              + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:var(--qqs-fs-md,13px)"><input type="checkbox" id="dk-tl-base"' + (tlBase ? ' checked' : '') + '> 注入性格底色段</label>'
               + '</div>'
             var tlDisabled = !tlLoaded || !tlAvail
             body += '<div class="dk-row" style="gap:8px;align-items:center;margin:4px 0">'
@@ -6837,8 +6841,8 @@ function ensureV2Css() {
             body += '<div class="dk-msg" style="line-height:1.5;color:#888">⚠️ 只对<b>新开</b>的会话生效：已存在的老会话（哪怕同群）保持它建档时的设置（不改它的缓存）。</div>'
           } else if (st === 'blank') {
             body += '<div style="border:1px dashed #cfc7ee;border-radius:8px;padding:20px 14px;margin:8px 0;text-align:center;line-height:2">'
-              + '<div style="font-size:15px;font-weight:700">📄 空白样板</div>'
-              + '<div style="font-size:12px;color:#888">这块先空着 —— 以后要加"每个会话单独生效"的设置, 照这个子标签加就行。<br>'
+              + '<div style="font-size:var(--qqs-fs-lg,15px);font-weight:700">📄 空白样板</div>'
+              + '<div style="font-size:var(--qqs-fs-sm,12px);color:#888">这块先空着 —— 以后要加"每个会话单独生效"的设置, 照这个子标签加就行。<br>'
               + '(做法: 加一个子标签值 + 一段渲染分支 + 需要的 host API, 就能长出一个新的子页)</div>'
               + '</div>'
           } else {
@@ -6863,18 +6867,18 @@ function ensureV2Css() {
             var fbV = (lmCfg.lexicalFallback === true) || (lm.lexicalFallback === true)
             var onV = (typeof ov.enabled === 'boolean') ? ov.enabled
               : ((typeof lmCfg.enabled === 'boolean') ? lmCfg.enabled : (lm.enabled !== false))
-            body += '<div class="dk-row" style="font-weight:700;font-size:13px;margin:10px 0 2px">🧠 智能回复（本地小模型） · bge-small-zh-v1.5</div>'
+            body += '<div class="dk-row" style="font-weight:700;font-size:var(--qqs-fs-md,13px);margin:10px 0 2px">🧠 智能回复（本地小模型） · bge-small-zh-v1.5</div>'
             // 本会话标识 + 继承状态(让"单会话"名副其实: 一眼看出这套值是谁的)
             body += '<div class="dk-row" style="gap:8px;align-items:center;flex-wrap:wrap;margin:0 0 4px">'
-              + '<span class="dk-msg" style="font-size:12px;color:#7c6bd6">本会话: ' + esc(curHitLabel()) + '</span>'
-              + '<span class="dk-msg" style="font-size:11px;color:' + (hasOv ? '#2f9e44' : '#999') + '">'
+              + '<span class="dk-msg" style="font-size:var(--qqs-fs-sm,12px);color:#7c6bd6">本会话: ' + esc(curHitLabel()) + '</span>'
+              + '<span class="dk-msg" style="font-size:var(--qqs-fs-xs,11px);color:' + (hasOv ? '#2f9e44' : '#999') + '">'
               + (hasOv ? '✔ 已单独设置' : '（暂用账号默认）') + '</span>'
-              + (hasOv ? '<button class="dk-btn" id="dk-lm-reset" style="font-size:11px;padding:1px 6px" title="删除本会话的单独设置, 恢复继承账号默认">↩ 恢复继承</button>' : '')
+              + (hasOv ? '<button class="dk-btn" id="dk-lm-reset" style="font-size:var(--qqs-fs-xs,11px);padding:1px 6px" title="删除本会话的单独设置, 恢复继承账号默认">↩ 恢复继承</button>' : '')
               + '</div>'
             body += '<div class="dk-row" style="gap:8px;flex-wrap:wrap;align-items:center">'
-              + '<label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;cursor:pointer"><input type="checkbox" id="dk-lm-on"' + (onV ? ' checked' : '') + '> 启用智能回复(省 token)</label>'
-              + '<label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;cursor:pointer" title="本地小模型跑不起来时(例如安卓缺 ONNX 原生后端)的兜底: 用纯程序按字符 n-gram 算向量 —— 零依赖、微秒级; 只衡量字面相似(不是真语义), 门槛建议先用「只记录」观察"><input type="checkbox" id="dk-lm-fb"' + (fbV ? ' checked' : '') + '> 🧮 程序兜底(不依赖小模型)</label>'
-              + '<span class="dk-msg" style="font-size:12px;color:' + (lm.available ? '#2f9e44' : '#c23131') + '">' + esc(lmState) + '</span>'
+              + '<label style="display:inline-flex;align-items:center;gap:4px;font-size:var(--qqs-fs-sm,12px);cursor:pointer"><input type="checkbox" id="dk-lm-on"' + (onV ? ' checked' : '') + '> 启用智能回复(省 token)</label>'
+              + '<label style="display:inline-flex;align-items:center;gap:4px;font-size:var(--qqs-fs-sm,12px);cursor:pointer" title="本地小模型跑不起来时(例如安卓缺 ONNX 原生后端)的兜底: 用纯程序按字符 n-gram 算向量 —— 零依赖、微秒级; 只衡量字面相似(不是真语义), 门槛建议先用「只记录」观察"><input type="checkbox" id="dk-lm-fb"' + (fbV ? ' checked' : '') + '> 🧮 程序兜底(不依赖小模型)</label>'
+              + '<span class="dk-msg" style="font-size:var(--qqs-fs-sm,12px);color:' + (lm.available ? '#2f9e44' : '#c23131') + '">' + esc(lmState) + '</span>'
               + '</div>'
             body += '<div class="dk-row" style="gap:6px;margin:4px 0;flex-wrap:wrap">'
               + '<input class="qqs-inp" id="dk-lm-dir" style="flex:1;min-width:200px" placeholder="模型目录(留空=默认 ~/.dsh/models/bge-small-zh)" value="' + esc(lm.modelDir || '') + '">'
@@ -6884,11 +6888,11 @@ function ensureV2Css() {
               + '</div>'
             // 评分模式 + 门槛(2026-09-13): off=不评分 / log=只记录(默认观察期) / block=低分不唤醒
             body += '<div class="dk-row" style="gap:8px;flex-wrap:wrap;align-items:center;margin:6px 0 2px">'
-              + '<span style="font-size:12px;color:#666">评分模式:</span>'
+              + '<span style="font-size:var(--qqs-fs-sm,12px);color:#666">评分模式:</span>'
               + [['off', '不评分'], ['log', '只记录(先观察)'], ['block', '低分不唤醒']].map(function (m2) {
-                return '<label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;cursor:pointer"><input type="radio" name="dk-lm-gate" value="' + m2[0] + '"' + (gateV === m2[0] ? ' checked' : '') + '> ' + m2[1] + '</label>'
+                return '<label style="display:inline-flex;align-items:center;gap:4px;font-size:var(--qqs-fs-sm,12px);cursor:pointer"><input type="radio" name="dk-lm-gate" value="' + m2[0] + '"' + (gateV === m2[0] ? ' checked' : '') + '> ' + m2[1] + '</label>'
               }).join('')
-              + '<span style="font-size:12px;color:#666">门槛:</span>'
+              + '<span style="font-size:var(--qqs-fs-sm,12px);color:#666">门槛:</span>'
               + '<input class="qqs-inp" id="dk-lm-min" type="number" step="0.01" min="0" max="1" style="width:78px" value="' + minV + '">'
               + '</div>'
             // 🎬 附件唤醒开关（2026-09-15 主人定）：按类型决定"是否**无视分数**直接唤醒"
@@ -6902,10 +6906,10 @@ function ensureV2Css() {
               var apCfg = ((lmCfg && lmCfg.attachmentPassthrough) || lm.attachmentPassthrough || {})
               var apDef = { image: true, video: false, voice: false, file: false }
               body += '<div class="dk-row" style="gap:12px;flex-wrap:wrap;align-items:center;margin:4px 0 2px">'
-                + '<span style="font-size:12px;color:#666" title="勾上的类型：不管分数都唤醒她；没勾的按评分判（没文字就没分 → 不唤醒）">附件唤醒:</span>'
+                + '<span style="font-size:var(--qqs-fs-sm,12px);color:#666" title="勾上的类型：不管分数都唤醒她；没勾的按评分判（没文字就没分 → 不唤醒）">附件唤醒:</span>'
                 + [['image', '🖼 图片'], ['video', '🎬 视频'], ['voice', '🎤 语音'], ['file', '📎 文件']].map(function (k) {
                     var on = apCfg[k[0]] === undefined ? apDef[k[0]] : apCfg[k[0]] === true
-                    return '<label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;cursor:pointer"><input type="checkbox" class="dk-lm-ap" data-kind="' + k[0] + '"' + (on ? ' checked' : '') + '> ' + k[1] + '</label>'
+                    return '<label style="display:inline-flex;align-items:center;gap:4px;font-size:var(--qqs-fs-sm,12px);cursor:pointer"><input type="checkbox" class="dk-lm-ap" data-kind="' + k[0] + '"' + (on ? ' checked' : '') + '> ' + k[1] + '</label>'
                   }).join('')
                 + '</div>'
             }
@@ -6913,40 +6917,40 @@ function ensureV2Css() {
             // 📊 最近评分(观察期): 让主人直接看到"她是怎么被叫醒的"
             // 2026-09-13 二次修: 列表抽成 scoreListHtml + 独立 div, 由 refreshScoreList 做**局部刷新**
             // (只换这个 div 的内容, 不整块 paintBody) → 既不闪, 又能自动更新。
-            body += '<div class="dk-row" style="font-weight:700;font-size:13px;margin:10px 0 2px;gap:8px;align-items:center;flex-wrap:wrap">'
+            body += '<div class="dk-row" style="font-weight:700;font-size:var(--qqs-fs-md,13px);margin:10px 0 2px;gap:8px;align-items:center;flex-wrap:wrap">'
               + '<span>📊 最近评分(观察期)</span>'
-              + '<button class="dk-btn" id="dk-vs-view-toggle" style="font-size:12px;padding:1px 8px">' + (state.vsViewOpen ? '收起' : '展开') + '</button>'
-              + '<span class="dk-msg" style="font-size:11px;color:#7c6bd6" id="dk-vs-scope">' + esc(curHitLabel()) + '</span>'
-              + '<button class="dk-btn" id="dk-vs-reload" style="font-size:12px;padding:1px 8px">🔄 刷新</button>'
-              + '<span class="dk-msg" style="font-size:11px;color:#999">每 10 秒自动更新</span>'
+              + '<button class="dk-btn" id="dk-vs-view-toggle" style="font-size:var(--qqs-fs-sm,12px);padding:1px 8px">' + (state.vsViewOpen ? '收起' : '展开') + '</button>'
+              + '<span class="dk-msg" style="font-size:var(--qqs-fs-xs,11px);color:#7c6bd6" id="dk-vs-scope">' + esc(curHitLabel()) + '</span>'
+              + '<button class="dk-btn" id="dk-vs-reload" style="font-size:var(--qqs-fs-sm,12px);padding:1px 8px">🔄 刷新</button>'
+              + '<span class="dk-msg" style="font-size:var(--qqs-fs-xs,11px);color:#999">每 10 秒自动更新</span>'
               + '</div>'
             body += '<div id="dk-vs-box" style="display:' + (state.vsViewOpen ? 'block' : 'none') + '">' + scoreListHtml(state.valueScores) + '</div>'
             // 💗 熟识度(她记你多牢) + 好感度(她对你什么态度) —— 两个维度分两列, 别混
             //   熟识度: {dataRoot}/.qqbot/affinity.json ｜ 好感度: {dataRoot}/.qqbot/attitude.json
-            body += '<div class="dk-row" style="font-weight:700;font-size:13px;margin:10px 0 2px;gap:8px;align-items:center;flex-wrap:wrap">'
+            body += '<div class="dk-row" style="font-weight:700;font-size:var(--qqs-fs-md,13px);margin:10px 0 2px;gap:8px;align-items:center;flex-wrap:wrap">'
               + '<span>🧠 熟识度(记你多牢) ｜ 💗 好感度(对你什么态度)(观察期·只统计)</span>'
-              + '<button class="dk-btn" id="dk-aff-export" style="font-size:12px;padding:1px 8px" title="导成 Excel（三张表：熟识度 / 好感度 / 口径说明），可以直接转发给别人">📊 导出 Excel</button>'
-              + '<button class="dk-btn" id="dk-aff-toggle" style="font-size:12px;padding:1px 8px">' + (state.affOpen ? '收起' : '展开') + '</button>'
+              + '<button class="dk-btn" id="dk-aff-export" style="font-size:var(--qqs-fs-sm,12px);padding:1px 8px" title="导成 Excel（三张表：熟识度 / 好感度 / 口径说明），可以直接转发给别人">📊 导出 Excel</button>'
+              + '<button class="dk-btn" id="dk-aff-toggle" style="font-size:var(--qqs-fs-sm,12px);padding:1px 8px">' + (state.affOpen ? '收起' : '展开') + '</button>'
               + '</div>'
             // 分列 + 图标(2026-09-14): 注意这里**不能**再加 white-space:pre-wrap —— 现在是逐行的 flex 布局 HTML
-            body += '<div class="dk-msg" id="dk-aff-box" style="font-size:12px;color:#666;display:' + (state.affOpen ? 'block' : 'none') + '">' + (state.affHtml || '加载中…') + '</div>'
+            body += '<div class="dk-msg" id="dk-aff-box" style="font-size:var(--qqs-fs-sm,12px);color:#666;display:' + (state.affOpen ? 'block' : 'none') + '">' + (state.affHtml || '加载中…') + '</div>'
             // ✍️ 样例库编辑(2026-09-13 主人问"哪里写样本"): 直接改 jsonl, 保存后下一条消息生效
-            body += '<div class="dk-row" style="font-weight:700;font-size:13px;margin:12px 0 2px;gap:8px;align-items:center;flex-wrap:wrap">'
+            body += '<div class="dk-row" style="font-weight:700;font-size:var(--qqs-fs-md,13px);margin:12px 0 2px;gap:8px;align-items:center;flex-wrap:wrap">'
               + '<span>✍️ 样例库(决定她的开口标准)</span>'
-              + '<button class="dk-btn" id="dk-vs-edit-toggle" style="font-size:12px;padding:1px 8px">' + (state.vsOpen ? '收起' : '展开编辑') + '</button>'
-              + '<button class="dk-btn ok" id="dk-vs-aiwrite" style="font-size:12px;padding:1px 8px" title="模拟一条用户消息唤醒她, 让她自己读聊天记录写样例(样例库位置+写法一起发过去)">🤖 让ai写(有聊天记录最好)</button>'
-              + '<span class="dk-msg" style="font-size:11px;color:#999" id="dk-vs-stat"></span>'
+              + '<button class="dk-btn" id="dk-vs-edit-toggle" style="font-size:var(--qqs-fs-sm,12px);padding:1px 8px">' + (state.vsOpen ? '收起' : '展开编辑') + '</button>'
+              + '<button class="dk-btn ok" id="dk-vs-aiwrite" style="font-size:var(--qqs-fs-sm,12px);padding:1px 8px" title="模拟一条用户消息唤醒她, 让她自己读聊天记录写样例(样例库位置+写法一起发过去)">🤖 让ai写(有聊天记录最好)</button>'
+              + '<span class="dk-msg" style="font-size:var(--qqs-fs-xs,11px);color:#999" id="dk-vs-stat"></span>'
               + '</div>'
             body += '<div id="dk-vs-editor" style="display:' + (state.vsOpen ? 'block' : 'none') + '">'
-              + '<textarea class="qqs-area" id="dk-vs-text" style="width:100%;min-height:170px;font-family:monospace;font-size:11px" placeholder=\'一行一条 JSON: {"m":"群消息文本","y":1}   (y=1 她会想接话 / y=0 她不会理)\'></textarea>'
+              + '<textarea class="qqs-area" id="dk-vs-text" style="width:100%;min-height:170px;font-family:monospace;font-size:var(--qqs-fs-xs,11px)" placeholder=\'一行一条 JSON: {"m":"群消息文本","y":1}   (y=1 她会想接话 / y=0 她不会理)\'></textarea>'
               + '<div class="dk-row" style="gap:6px;margin-top:4px;align-items:center;flex-wrap:wrap">'
               + '<button class="dk-btn ok" id="dk-vs-save">💾 保存样例库</button>'
               + '<span class="dk-msg" id="dk-vs-hint" style="color:#2f9e44"></span>'
               + '</div>'
-              + '<div class="dk-msg" style="font-size:11px;color:#888;line-height:1.6">一行一条 JSON。保存后<b>下一条群消息</b>就按新样例判断(自动重载, 约 0.3 秒)。'
+              + '<div class="dk-msg" style="font-size:var(--qqs-fs-xs,11px);color:#888;line-height:1.6">一行一条 JSON。保存后<b>下一条群消息</b>就按新样例判断(自动重载, 约 0.3 秒)。'
               + '想让她自己学 —— 群里说一句「<b>从最近的聊天记录总结一批样本</b>」, 她会读真实聊天记录提炼后写进来 ✧</div>'
               + '</div>'
-            body += '<div class="dk-msg" style="font-size:12px;color:#888;line-height:1.6">'
+            body += '<div class="dk-msg" style="font-size:var(--qqs-fs-sm,12px);color:#888;line-height:1.6">'
               + (lm.available
                 ? '模型加载是懒加载: 第一次用到(有群消息需要评分)才载入, 约 0.3 秒, 之后常驻内存(~150MB)。'
                 : '点「⬇️ 下载模型」自动拉取(约 23MB, hf-mirror 优先/官方兜底, 1~2 分钟); 也可以自己下载后放进上面目录: '
@@ -6957,7 +6961,7 @@ function ensureV2Css() {
         } else if (state.tab === 'card') {
           // 📝 自定义 markdown 卡片(2026-09-10): 源码 + 实时预览 + 按钮配置 → 发送到选中群/私聊
           body += sendSubTabs()
-          body += '<div class="dk-row" style="font-weight:700;font-size:13px;margin:4px 0 2px">📝 Markdown 卡片编辑器(自定义互动卡)</div>'
+          body += '<div class="dk-row" style="font-weight:700;font-size:var(--qqs-fs-md,13px);margin:4px 0 2px">📝 Markdown 卡片编辑器(自定义互动卡)</div>'
           body += '<div class="dk-row"><span class="dk-msg" style="flex:1;line-height:1.5">写 markdown(支持 <b>![图 #宽px #高px](网络图URL)</b> 嵌图) → 加按钮(每行一个, 格式 <b>文字|指令</b> 或 <b>文字|url|跳转</b>) → 选目标发送。markdown 图只能用<b>公网直链图</b>(带扩展名/有 Content-Length 的图床最稳)。</span></div>'
           // 目标: 群 + 私聊(c2c: 前缀) + 搜索过滤(2026-09-10 主人要求)
           // ⚠️ 字段名: 群对象用 gid(state.groups = {gid,name,from,lastAt}), 私聊对象用 id(state.c2cs)。
@@ -6979,16 +6983,16 @@ function ensureV2Css() {
           body += cTargets.map(function (t) { return '<option value="' + esc(t.v) + '"' + (t.v === state.cardGid ? ' selected' : '') + '>' + esc(t.n) + '</option>' }).join('')
             || '<option value="">(无可选目标)</option>'
           body += '</select>'
-            + '<input class="qqs-txt" id="dk-card-q" placeholder="🔍 搜群/私聊…" value="' + esc(state.cardQ || '') + '" style="width:120px;font-size:12px;padding:3px 6px">'
+            + '<input class="qqs-txt" id="dk-card-q" placeholder="🔍 搜群/私聊…" value="' + esc(state.cardQ || '') + '" style="width:120px;font-size:var(--qqs-fs-sm,12px);padding:3px 6px">'
             + '</div>'
           body += '<div style="display:flex;gap:6px;margin:2px 0">'
-            + '<textarea id="dk-card-md" placeholder="# 标题&#10;&#10;正文 **加粗**&#10;&#10;![图 #208px #160px](https://example.com/img.png)" style="flex:1;min-height:140px;font-size:12px;font-family:monospace;box-sizing:border-box;padding:6px;border:1px solid #ddd;border-radius:6px;resize:vertical">' + esc(state.cardMd) + '</textarea>'
-            + '<div id="dk-card-preview" style="flex:1;min-height:140px;max-height:200px;overflow:auto;border:1px dashed #c9d8ff;border-radius:6px;padding:6px;font-size:12px;background:#fafbff;box-sizing:border-box"></div>'
+            + '<textarea id="dk-card-md" placeholder="# 标题&#10;&#10;正文 **加粗**&#10;&#10;![图 #208px #160px](https://example.com/img.png)" style="flex:1;min-height:140px;font-size:var(--qqs-fs-sm,12px);font-family:monospace;box-sizing:border-box;padding:6px;border:1px solid #ddd;border-radius:6px;resize:vertical">' + esc(state.cardMd) + '</textarea>'
+            + '<div id="dk-card-preview" style="flex:1;min-height:140px;max-height:200px;overflow:auto;border:1px dashed #c9d8ff;border-radius:6px;padding:6px;font-size:var(--qqs-fs-sm,12px);background:#fafbff;box-sizing:border-box"></div>'
             + '</div>'
-          body += '<div class="dk-row" style="gap:6px;margin:2px 0 0"><span style="font-size:12px;color:#888;flex:none">按钮:</span>'
-            + '<textarea id="dk-card-btns" placeholder="每行一个: 文字|内容|类型&#10;先回文本: ✅ 签到|✅ 签到成功 +1 🎉&#10;执行命令: 查天气|/weather|cmd&#10;跳转链接: 🔗官网|https://qq.com|url" style="flex:1;min-height:72px;font-size:12px;font-family:monospace;box-sizing:border-box;padding:6px;border:1px solid #ddd;border-radius:6px;resize:vertical">' + esc(state.cardBtns) + '</textarea></div>'
+          body += '<div class="dk-row" style="gap:6px;margin:2px 0 0"><span style="font-size:var(--qqs-fs-sm,12px);color:#888;flex:none">按钮:</span>'
+            + '<textarea id="dk-card-btns" placeholder="每行一个: 文字|内容|类型&#10;先回文本: ✅ 签到|✅ 签到成功 +1 🎉&#10;执行命令: 查天气|/weather|cmd&#10;跳转链接: 🔗官网|https://qq.com|url" style="flex:1;min-height:72px;font-size:var(--qqs-fs-sm,12px);font-family:monospace;box-sizing:border-box;padding:6px;border:1px solid #ddd;border-radius:6px;resize:vertical">' + esc(state.cardBtns) + '</textarea></div>'
           // 常显格式说明(2026-09-10 主人要求: 文本怎么写按钮要有说明; 三型动作 2026-09-10 晚扩充)
-          body += '<div class="dk-msg" style="font-size:11px;line-height:1.6;color:#666;background:#f8f6ff;border:1px solid #eee7ff;border-radius:6px;padding:4px 8px;margin:2px 0">'
+          body += '<div class="dk-msg" style="font-size:var(--qqs-fs-xs,11px);line-height:1.6;color:#666;background:#f8f6ff;border:1px solid #eee7ff;border-radius:6px;padding:4px 8px;margin:2px 0">'
             + '<b>按钮写法</b>(上面框里一行一个, 竖线 <code>|</code> 分隔, 第三段可省):<br>'
             + '· <b>回文本</b> — <code>文字|要回的文本</code>　例: <code>✅ 签到|✅ 签到成功 +1 🎉</code>(点击后机器人直接回这句, 不吵 AI)<br>'
             + '· <b>执行命令</b> — <code>文字|/指令</code>　例: <code>查天气|/weather</code>(点击后执行该斜杠命令)<br>'
@@ -6999,11 +7003,11 @@ function ensureV2Css() {
             + '<button class="dk-btn ok" id="dk-card-send"' + (state.cardBusy ? ' disabled' : '') + '>🚀 发送卡片</button>'
             + '<button class="dk-btn" id="dk-card-save"' + (state.cardBusy ? ' disabled' : '') + '>💾 存为事件</button>'
             + '<button class="dk-btn" id="dk-card-broadcast"' + (state.cardBusy ? ' disabled' : '') + ' title="群发到「🎯 选目标」里勾选的全部目标(二次确认)">📤 群发到勾选目标(' + rosterSelN() + ')</button>'
-            + '<span class="dk-msg" style="flex:1;text-align:right;font-size:11px;color:#888">最多 25 按钮(5行×5列)</span></div>'
+            + '<span class="dk-msg" style="flex:1;text-align:right;font-size:var(--qqs-fs-xs,11px);color:#888">最多 25 按钮(5行×5列)</span></div>'
           body += '<div class="dk-msg" id="dk-card-hint" style="color:#2f9e44;margin:2px 0"></div>'
         } else if (state.tab === 'bp') {
           body += sendSubTabs()
-          body += '<div class="dk-row" style="font-weight:700;font-size:13px;margin:4px 0 2px">🎮 互动事件装配器(/botplay 触发)</div>'
+          body += '<div class="dk-row" style="font-weight:700;font-size:var(--qqs-fs-md,13px);margin:4px 0 2px">🎮 互动事件装配器(/botplay 触发)</div>'
           body += '<div class="dk-row"><span class="dk-msg" style="flex:1">定义事件与按钮 → 保存即热更 → QQ 里发 <b>/botplay 事件名</b> 发卡。点击按钮走 bot 行为(回文本等)并可选影响 AI。</span></div>'
           // 事件列表
           body += '<div class="dk-list" id="dk-bp-list" style="max-height:16vh">'
@@ -7018,7 +7022,7 @@ function ensureV2Css() {
             var extSt = isExt ? bpExtOf(ev.file) : null
             var extBad = extSt && extSt.error
             body += '<div class="dk-item" style="cursor:pointer;background:' + (sel ? '#f1ecff' : 'transparent') + '" data-bpidx="' + i + '">'
-              + '<span style="flex:1"><b>' + (isExt ? '🤖 ' : '') + esc(ev.name || '(未命名)') + '</b> <span style="color:#888;font-size:11px">/ ' + esc(ev.id || '?') + ' · ' + (isExt
+              + '<span style="flex:1"><b>' + (isExt ? '🤖 ' : '') + esc(ev.name || '(未命名)') + '</b> <span style="color:#888;font-size:var(--qqs-fs-xs,11px)">/ ' + esc(ev.id || '?') + ' · ' + (isExt
                 ? ('AI 模块 ' + esc(String(ev.file)) + (extSt ? (extSt.exists === false ? ' <b style="color:#e03131">文件缺失</b>' : (extBad ? ' <b style="color:#e03131">加载失败</b>' : ' <b style="color:#2f9e44">OK</b>')) : ''))
                 : (btnN + ' 按钮·每行' + rowc.per + ' → ' + rowc.rows + '行' + (overL ? ' <b style="color:#e03131">⚠超限</b>' : ''))) + ' · ' + (ev.perm && ev.perm.type ? esc(ev.perm.type) : 'all') + ' · ' + (ev.expireSec || 600) + 's</span></span>'
               + '<button class="dk-btn" data-bp2card="' + i + '" title="把此事件的卡片预设(正文+按钮)复制进「📝 卡片」编辑器">📋</button>'
@@ -7032,12 +7036,12 @@ function ensureV2Css() {
           // 它按契约把模块写进 {dataRoot}/.qqbot-extensions/botplay/ 并登记事件。
           // 走面板既有的"用户代你发送/唤醒 AI"通道(与「让ai写样例库」同一条路, 不新开渠道)。
           body += '<div style="border-top:1px dashed #e2d9ff;margin-top:8px;padding-top:8px">'
-          body += '<div class="dk-row" style="font-weight:700;font-size:13px;margin:2px 0 2px;color:#4a3a9f">🤖 让 AI 写自定义事件</div>'
-          body += '<div class="dk-row"><span class="dk-msg" style="flex:1;font-size:11px;color:#777">直接用大白话描述你想要的互动事件(谁点、点了干什么、谁能点、要不要统计…)，'
+          body += '<div class="dk-row" style="font-weight:700;font-size:var(--qqs-fs-md,13px);margin:2px 0 2px;color:#4a3a9f">🤖 让 AI 写自定义事件</div>'
+          body += '<div class="dk-row"><span class="dk-msg" style="flex:1;font-size:var(--qqs-fs-xs,11px);color:#777">直接用大白话描述你想要的互动事件(谁点、点了干什么、谁能点、要不要统计…)，'
             + '点下面按钮就会把你的需求 + QQ 官方接口文档 + 自定义事件契约一起发给<b>当前会话的 AI</b>，由它写成一个模块并登记成 botplay 事件。</span></div>'
-          body += '<div class="dk-row" style="align-items:flex-start"><textarea id="dk-bp-req" placeholder="例：我要一个签到人数统计。按钮1 签到，所有人都能点，每人只能点一次；按钮2 结束，只有我能点。我点结束后 bot 在群里发消息，列出签到人数和所有签到者的名字。" style="flex:1;min-height:72px;font-size:12px;font-family:inherit;box-sizing:border-box;padding:6px;border:1px solid #ddd;border-radius:6px;resize:vertical">' + esc(state.bpReq || '') + '</textarea></div>'
+          body += '<div class="dk-row" style="align-items:flex-start"><textarea id="dk-bp-req" placeholder="例：我要一个签到人数统计。按钮1 签到，所有人都能点，每人只能点一次；按钮2 结束，只有我能点。我点结束后 bot 在群里发消息，列出签到人数和所有签到者的名字。" style="flex:1;min-height:72px;font-size:var(--qqs-fs-sm,12px);font-family:inherit;box-sizing:border-box;padding:6px;border:1px solid #ddd;border-radius:6px;resize:vertical">' + esc(state.bpReq || '') + '</textarea></div>'
           body += '<div class="dk-row"><button class="dk-btn ok" id="dk-bp-aiwrite">🤖 让 AI 写</button>'
-            + '<span class="dk-msg" style="flex:1;font-size:11px;color:#888">'
+            + '<span class="dk-msg" style="flex:1;font-size:var(--qqs-fs-xs,11px);color:#888">'
             + (state.detectedHit && state.detectedHit.peerId
               ? ('目标: ' + (state.detectedHit.scope === 'group' ? '群' : '私聊') + '「' + esc(state.detectedHit.name || state.detectedHit.peerId.slice(-6)) + '」(顶栏「当前会话」)')
               : '⚠ 请先把顶栏「当前会话」切到与 bot 的群/私聊 —— 不然不知道把需求发给谁')
@@ -7054,10 +7058,10 @@ function ensureV2Css() {
               var st = bpExtOf(D.file)
               var mt = st && st.exists && st.mtime ? new Date(st.mtime) : null
               var mtStr = mt ? (mt.getFullYear() + '-' + String(mt.getMonth() + 1).padStart(2, '0') + '-' + String(mt.getDate()).padStart(2, '0') + ' ' + String(mt.getHours()).padStart(2, '0') + ':' + String(mt.getMinutes()).padStart(2, '0') + ':' + String(mt.getSeconds()).padStart(2, '0')) : ''
-              body += '<div style="font-weight:700;font-size:12px;margin:2px 0 4px;color:#4a3a9f">🤖 自定义事件（由 AI 写的模块驱动）</div>'
-              body += '<div class="dk-row"><span class="dk-msg" style="flex:1;font-size:12px;color:#555">此事件由 AI 编写的 JS 模块驱动，编辑器不适用。'
+              body += '<div style="font-weight:700;font-size:var(--qqs-fs-sm,12px);margin:2px 0 4px;color:#4a3a9f">🤖 自定义事件（由 AI 写的模块驱动）</div>'
+              body += '<div class="dk-row"><span class="dk-msg" style="flex:1;font-size:var(--qqs-fs-sm,12px);color:#555">此事件由 AI 编写的 JS 模块驱动，编辑器不适用。'
                 + '模块文件位于数据根下的 .qqbot-extensions 目录（插件升级/重装不会覆盖）。</span></div>'
-              body += '<div class="dk-row"><span class="dk-msg" style="flex:1;font-size:11px;color:#333;word-break:break-all">'
+              body += '<div class="dk-row"><span class="dk-msg" style="flex:1;font-size:var(--qqs-fs-xs,11px);color:#333;word-break:break-all">'
                 + '<b>事件名</b> ' + esc(D.name || '(未命名)') + '　<b>id</b> ' + esc(D.id || '?') + '<br>'
                 + '<b>模块文件</b> <code>' + esc(pickPath(st && st.path, state) || '(路径待取)') + '</code><br>'
                 + '<b>状态</b> ' + (st
@@ -7069,44 +7073,44 @@ function ensureV2Css() {
                   : '(插件未就绪或正在读取…)')
                 + '</span></div>'
               // 加载失败 / 目录不存在 / 插件未就绪 的错误摘要(红色)
-              if (st && st.error) body += '<div class="dk-msg" style="color:#e03131;font-size:11px;word-break:break-all">✗ 模块加载失败: ' + esc(st.error) + '</div>'
-              if (state.bpExt && state.bpExt.dirExists === false && state.bpExt.dir) body += '<div class="dk-msg" style="color:#e8590c;font-size:11px">⚠ 扩展目录还不存在: ' + esc(state.bpExt.dir) + '（让 AI 写一个模块时它会自动创建）</div>'
-              if (state.bpExt && state.bpExt.note) body += '<div class="dk-msg" style="color:#e8590c;font-size:11px">⚠ ' + esc(state.bpExt.note) + '</div>'
+              if (st && st.error) body += '<div class="dk-msg" style="color:#e03131;font-size:var(--qqs-fs-xs,11px);word-break:break-all">✗ 模块加载失败: ' + esc(st.error) + '</div>'
+              if (state.bpExt && state.bpExt.dirExists === false && state.bpExt.dir) body += '<div class="dk-msg" style="color:#e8590c;font-size:var(--qqs-fs-xs,11px)">⚠ 扩展目录还不存在: ' + esc(state.bpExt.dir) + '（让 AI 写一个模块时它会自动创建）</div>'
+              if (state.bpExt && state.bpExt.note) body += '<div class="dk-msg" style="color:#e8590c;font-size:var(--qqs-fs-xs,11px)">⚠ ' + esc(state.bpExt.note) + '</div>'
               body += '<div class="dk-row" style="gap:8px">'
                 + '<button class="dk-btn ok" id="dk-bp-extreload"' + (state.bpExtBusy ? ' disabled' : '') + ' title="热重载模块: 清掉插件内存里的缓存, 下次发卡/点击就用新代码(不用重启宿主)">🔄 重载模块</button>'
                 + '<button class="dk-btn" id="dk-bp-extsrc" title="读取该模块源码(在下面文本域里显示, 可全选复制)">📄 查看源码</button>'
                 + '<button class="dk-btn" id="dk-bp-extdir" title="把扩展目录路径复制到剪贴板(方便用编辑器/VSCode 打开)">📁 复制路径</button>'
                 + '</div>'
-              body += '<div class="dk-msg" id="dk-bp-exthint" style="color:#2f9e44;font-size:11px;margin:2px 0">' + esc(state.bpExtBusy || '') + '</div>'
+              body += '<div class="dk-msg" id="dk-bp-exthint" style="color:#2f9e44;font-size:var(--qqs-fs-xs,11px);margin:2px 0">' + esc(state.bpExtBusy || '') + '</div>'
               if (state.bpSrcText !== undefined && state.bpSrcText !== null) {
-                body += '<div class="dk-row" style="align-items:flex-start"><textarea id="dk-bp-src" readonly style="flex:1;min-height:150px;font-size:11px;font-family:monospace;box-sizing:border-box;padding:6px;border:1px solid #ddd;border-radius:6px;resize:vertical">' + esc(state.bpSrcText) + '</textarea></div>'
-                body += '<div class="dk-row"><span class="dk-msg" style="flex:1;font-size:11px;color:#888">' + esc(state.bpSrcPath || '') + '　(只读; 想改就让 AI 改, 或自己用编辑器打开)</span><button class="dk-btn" id="dk-bp-srcclose">收起</button></div>'
+                body += '<div class="dk-row" style="align-items:flex-start"><textarea id="dk-bp-src" readonly style="flex:1;min-height:150px;font-size:var(--qqs-fs-xs,11px);font-family:monospace;box-sizing:border-box;padding:6px;border:1px solid #ddd;border-radius:6px;resize:vertical">' + esc(state.bpSrcText) + '</textarea></div>'
+                body += '<div class="dk-row"><span class="dk-msg" style="flex:1;font-size:var(--qqs-fs-xs,11px);color:#888">' + esc(state.bpSrcPath || '') + '　(只读; 想改就让 AI 改, 或自己用编辑器打开)</span><button class="dk-btn" id="dk-bp-srcclose">收起</button></div>'
               }
-              body += '<div class="dk-row"><span class="dk-msg" style="flex:1;font-size:11px;color:#777">想让这个事件回到普通编辑器？把事件 JSON 里的 <code>file</code> 字段删掉即可（或让 AI 改）。</span></div>'
+              body += '<div class="dk-row"><span class="dk-msg" style="flex:1;font-size:var(--qqs-fs-xs,11px);color:#777">想让这个事件回到普通编辑器？把事件 JSON 里的 <code>file</code> 字段删掉即可（或让 AI 改）。</span></div>'
               body += '<div class="dk-row"><button class="dk-btn" id="dk-bp-extevents" title="打开 botplay-events.json 所在目录路径(复制到剪贴板)">📋 复制事件文件路径</button>'
-                + '<span class="dk-msg" style="flex:1;font-size:11px;color:#888">事件登记: botplay-events.json 里的 <code>' + esc(D.id || '?') + '</code> → file <code>' + esc(String(D.file)) + '</code></span></div>'
+                + '<span class="dk-msg" style="flex:1;font-size:var(--qqs-fs-xs,11px);color:#888">事件登记: botplay-events.json 里的 <code>' + esc(D.id || '?') + '</code> → file <code>' + esc(String(D.file)) + '</code></span></div>'
               body += '</div>'
             } else {
-            body += '<div class="dk-row"><label style="font-size:12px;color:#555;width:56px">事件名</label><input class="qqs-txt" id="dk-bp-name" value="' + esc(D.name) + '" style="flex:1" placeholder="如: 签到"></div>'
-            body += '<div class="dk-row"><label style="font-size:12px;color:#555;width:56px">id</label><input class="qqs-txt" id="dk-bp-id" value="' + esc(D.id) + '" style="flex:1" placeholder="英文/数字/_- (触发用)"></div>'
-            body += '<div class="dk-row" style="align-items:flex-start"><label style="font-size:12px;color:#555;width:56px;padding-top:4px">卡片正文</label>'
-              + '<textarea id="dk-bp-content" placeholder="markdown 模板(可嵌网络图 ![text #宽px #高px](url)); 留空=默认模板(## 🎮 事件名 + 引导)。支持 {name} 占位。" style="flex:1;min-height:64px;font-size:12px;font-family:monospace;box-sizing:border-box;padding:6px;border:1px solid #ddd;border-radius:6px;resize:vertical">' + esc(D.contentText || '') + '</textarea></div>'
-            body += '<div class="dk-row"><label style="font-size:12px;color:#555;width:56px">权限</label>'
+            body += '<div class="dk-row"><label style="font-size:var(--qqs-fs-sm,12px);color:#555;width:56px">事件名</label><input class="qqs-txt" id="dk-bp-name" value="' + esc(D.name) + '" style="flex:1" placeholder="如: 签到"></div>'
+            body += '<div class="dk-row"><label style="font-size:var(--qqs-fs-sm,12px);color:#555;width:56px">id</label><input class="qqs-txt" id="dk-bp-id" value="' + esc(D.id) + '" style="flex:1" placeholder="英文/数字/_- (触发用)"></div>'
+            body += '<div class="dk-row" style="align-items:flex-start"><label style="font-size:var(--qqs-fs-sm,12px);color:#555;width:56px;padding-top:4px">卡片正文</label>'
+              + '<textarea id="dk-bp-content" placeholder="markdown 模板(可嵌网络图 ![text #宽px #高px](url)); 留空=默认模板(## 🎮 事件名 + 引导)。支持 {name} 占位。" style="flex:1;min-height:64px;font-size:var(--qqs-fs-sm,12px);font-family:monospace;box-sizing:border-box;padding:6px;border:1px solid #ddd;border-radius:6px;resize:vertical">' + esc(D.contentText || '') + '</textarea></div>'
+            body += '<div class="dk-row"><label style="font-size:var(--qqs-fs-sm,12px);color:#555;width:56px">权限</label>'
               + '<select class="qqs-sel" id="dk-bp-perm">' + ['all','triggerer','owner','users'].map(function (p) { return '<option value="' + p + '"' + (D.perm && D.perm.type === p ? ' selected' : '') + '>' + ({ all: '所有人', triggerer: '仅触发者本人(推荐)', owner: '主人白名单', users: '指定openid' }[p]) + '</option>' }).join('') + '</select>'
               + (D.perm && D.perm.type === 'users'
                 ? '<input class="qqs-txt" id="dk-bp-users" value="' + esc(((D.perm.userIds) || []).join(', ')) + '" placeholder="指定 openid(逗号分隔)" style="flex:1;min-width:160px">'
                 : '')
-              + '<label style="font-size:12px;color:#555">有效期(s)</label><input class="qqs-txt" id="dk-bp-expire" type="number" min="30" value="' + (D.expireSec || 600) + '" style="width:70px">'
-              + '<label style="font-size:12px;color:#555">总次数(0不限)</label><input class="qqs-txt" id="dk-bp-max" type="number" min="0" value="' + (D.maxClicks || 0) + '" style="width:60px">'
-              + '<label style="font-size:12px;color:#555">每行按钮</label><input class="qqs-txt" id="dk-bp-perrow" type="number" min="1" max="5" value="' + (D.buttonsPerRow || 1) + '" style="width:50px" title="每行几个按钮(1~5); QQ 键盘≤5行×每行≤5, 行数=按钮数÷每行"></div>'
+              + '<label style="font-size:var(--qqs-fs-sm,12px);color:#555">有效期(s)</label><input class="qqs-txt" id="dk-bp-expire" type="number" min="30" value="' + (D.expireSec || 600) + '" style="width:70px">'
+              + '<label style="font-size:var(--qqs-fs-sm,12px);color:#555">总次数(0不限)</label><input class="qqs-txt" id="dk-bp-max" type="number" min="0" value="' + (D.maxClicks || 0) + '" style="width:60px">'
+              + '<label style="font-size:var(--qqs-fs-sm,12px);color:#555">每行按钮</label><input class="qqs-txt" id="dk-bp-perrow" type="number" min="1" max="5" value="' + (D.buttonsPerRow || 1) + '" style="width:50px" title="每行几个按钮(1~5); QQ 键盘≤5行×每行≤5, 行数=按钮数÷每行"></div>'
             var rowc2 = bpRowCount(D)
-            body += '<div style="font-weight:700;font-size:12px;margin:6px 0 2px;color:#4a3a9f">按钮 <span id="dk-bp-layout" style="font-weight:400;color:' + (rowc2.rows > 5 ? '#e03131' : '#2f9e44') + '">共 ' + rowc2.n + ' 个 · 每行 ' + rowc2.per + ' 个 → ' + rowc2.rows + ' 行' + (rowc2.rows > 5 ? '(超 QQ 上限 5 行, 发卡会报错!)' : '(≤5 行 ✅)') + '</span></div>'
+            body += '<div style="font-weight:700;font-size:var(--qqs-fs-sm,12px);margin:6px 0 2px;color:#4a3a9f">按钮 <span id="dk-bp-layout" style="font-weight:400;color:' + (rowc2.rows > 5 ? '#e03131' : '#2f9e44') + '">共 ' + rowc2.n + ' 个 · 每行 ' + rowc2.per + ' 个 → ' + rowc2.rows + ' 行' + (rowc2.rows > 5 ? '(超 QQ 上限 5 行, 发卡会报错!)' : '(≤5 行 ✅)') + '</span></div>'
             ;(D.buttons || []).forEach(function (b, bi) {
               var bt = (b.botAction && b.botAction.type) || 'reply_text'
               var md = (b.llmEffect && b.llmEffect.mode) || 'no_append'
               var ctx = (b.llmEffect && b.llmEffect.contextText) || ''
               // 视觉隔离: 每加一个按钮, 与上一个之间加一条虚线 + 按钮序号, 一眼分清几组配置
-              body += '<div style="font-size:11px;color:#8b7cc7;margin:' + (bi > 0 ? '6px 0 0' : '2px 0 0') + '">── 按钮 ' + (bi + 1) + '</div>'
+              body += '<div style="font-size:var(--qqs-fs-xs,11px);color:#8b7cc7;margin:' + (bi > 0 ? '6px 0 0' : '2px 0 0') + '">── 按钮 ' + (bi + 1) + '</div>'
               body += '<div class="dk-item" style="border:1px solid #f0ecff;border-radius:8px;margin:1px 0;padding:4px 6px">'
                 + '<input class="qqs-txt" data-bplabel="' + bi + '" value="' + esc(b.label) + '" placeholder="按钮文字" style="flex:1;min-width:90px">'
                 + '<select class="qqs-sel" data-bpact="' + bi + '">' + ['reply_text','jump_url','callback','command'].map(function (t) { return '<option value="' + t + '"' + (bt === t ? ' selected' : '') + '>' + ({ reply_text: '回文本', jump_url: '跳链接', callback: '仅结算', command: '执行命令' }[t]) + '</option>' }).join('') + '</select>'
@@ -7179,23 +7183,23 @@ function ensureV2Css() {
       function hammerAutoRecallHtml() {
         var kinds = [['text', '文本'], ['image', '图片'], ['voice', '语音'], ['video', '视频'], ['file', '文件']]
         var box = kinds.map(function (k) {
-          return '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:12px"><input type="checkbox" id="dk-ar-k-' + k[0] + '"' + (state.arKinds.indexOf(k[0]) >= 0 ? ' checked' : '') + '> ' + k[1] + '</label>'
+          return '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:var(--qqs-fs-sm,12px)"><input type="checkbox" id="dk-ar-k-' + k[0] + '"' + (state.arKinds.indexOf(k[0]) >= 0 ? ' checked' : '') + '> ' + k[1] + '</label>'
         }).join('')
         return '<div class="dk-row" style="gap:8px;flex-wrap:wrap">'
-          + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:12px"><input type="checkbox" id="dk-ar-on"' + (state.arOn ? ' checked' : '') + '> 启用自动撤回</label>'
-          + '<span style="font-size:12px;color:#666">命中后:</span>'
-          + '<select id="dk-ar-mode" style="font-size:12px;padding:2px 4px">'
+          + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:var(--qqs-fs-sm,12px)"><input type="checkbox" id="dk-ar-on"' + (state.arOn ? ' checked' : '') + '> 启用自动撤回</label>'
+          + '<span style="font-size:var(--qqs-fs-sm,12px);color:#666">命中后:</span>'
+          + '<select id="dk-ar-mode" style="font-size:var(--qqs-fs-sm,12px);padding:2px 4px">'
           + '<option value="keep"' + (state.arMode !== 'drop' ? ' selected' : '') + '>仍进 AI（只撤回聊天记录）</option>'
           + '<option value="drop"' + (state.arMode === 'drop' ? ' selected' : '') + '>直接吞掉（AI 也不看）</option>'
           + '</select>'
-          + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:12px" title="只记日志, 不真撤"><input type="checkbox" id="dk-ar-dry"' + (state.arDry ? ' checked' : '') + '> 演练</label>'
+          + '<label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:var(--qqs-fs-sm,12px)" title="只记日志, 不真撤"><input type="checkbox" id="dk-ar-dry"' + (state.arDry ? ' checked' : '') + '> 演练</label>'
           + '</div>'
-          + '<div style="font-weight:700;font-size:13px;margin:8px 0 4px">① 关键词（一行一个，命中任一即撤）</div>'
-          + '<textarea id="dk-ar-kws" rows="4" style="width:100%;box-sizing:border-box;font-size:12px;padding:6px;border:1px solid #e2d9ff;border-radius:6px" placeholder="例如：加我微信">' + esc(state.arKws || '') + '</textarea>'
-          + '<div style="font-weight:700;font-size:13px;margin:8px 0 4px">② 按附件类型（勾上=这类消息直接被撤）</div>'
+          + '<div style="font-weight:700;font-size:var(--qqs-fs-md,13px);margin:8px 0 4px">① 关键词（一行一个，命中任一即撤）</div>'
+          + '<textarea id="dk-ar-kws" rows="4" style="width:100%;box-sizing:border-box;font-size:var(--qqs-fs-sm,12px);padding:6px;border:1px solid #e2d9ff;border-radius:6px" placeholder="例如：加我微信">' + esc(state.arKws || '') + '</textarea>'
+          + '<div style="font-weight:700;font-size:var(--qqs-fs-md,13px);margin:8px 0 4px">② 按附件类型（勾上=这类消息直接被撤）</div>'
           + '<div class="dk-row" style="gap:10px;flex-wrap:wrap">' + box + '</div>'
           + '<div class="dk-row" style="gap:8px;margin-top:8px;align-items:center">'
-          + '<span style="font-size:12px;color:#666">顺带禁言 <input type="number" id="dk-ar-mute" min="0" value="' + (state.arMute || 0) + '" style="width:64px;font-size:12px;padding:2px 4px"> 秒（0=不禁言）</span>'
+          + '<span style="font-size:var(--qqs-fs-sm,12px);color:#666">顺带禁言 <input type="number" id="dk-ar-mute" min="0" value="' + (state.arMute || 0) + '" style="width:64px;font-size:var(--qqs-fs-sm,12px);padding:2px 4px"> 秒（0=不禁言）</span>'
           + '<button class="dk-btn ok" id="dk-ar-save" style="margin-left:auto">💾 保存</button>'
           + '</div>'
           + '<div class="dk-msg" style="line-height:1.5;color:#888">执行点在「入站扩展之后」：选"仍进 AI"=扩展与 AI 都照常收到、只是聊天记录里消失；选"直接吞掉"=扩展照常执行、但这条不进 AI。机器人需为群管理员，且官方撤回窗口只有 2 分钟。</div>'
@@ -7228,8 +7232,8 @@ function ensureV2Css() {
           + '名单是<b>台账里见过的人</b>（发过言 / 入过群）；要全量名单和 QQ 号，去「群成员信息」扫码拉。'
           + '</div>'
         out += '<div class="dk-row" style="gap:6px;align-items:center">'
-          + '<span style="font-size:12px;color:#666">目标群:</span>'
-          + '<span style="font-size:13px;font-weight:600">' + esc(apiKickGroupLabel()) + '</span>'
+          + '<span style="font-size:var(--qqs-fs-sm,12px);color:#666">目标群:</span>'
+          + '<span style="font-size:var(--qqs-fs-md,13px);font-weight:600">' + esc(apiKickGroupLabel()) + '</span>'
           + '<span style="flex:1"></span>'
           + '<input class="qqs-txt" id="dk-apikick-kw" placeholder="🔍 名字或 openid（留空=全部，' + ((state.members || []).length) + ' 人）" '
           + 'value="' + esc(state.apiKickKw || '') + '" style="width:250px">'
@@ -7238,13 +7242,13 @@ function ensureV2Css() {
         out += '<div class="dk-list" id="dk-apikick-list"></div>'
         out += '<div class="dk-msg" id="dk-apikick-msg" style="flex:1;line-height:1.5;color:#2f9e44">' + esc(state.apiKickMsg || '') + '</div>'
         out += '<details' + (state.apiKickOpen || String(state.apiKickIds || '').trim() ? ' open' : '') + ' style="margin-top:6px">'
-          + '<summary style="cursor:pointer;font-size:12px;color:#666">'
+          + '<summary style="cursor:pointer;font-size:var(--qqs-fs-sm,12px);color:#666">'
           + '批量踢（点上面的「➕ 加入」会自动追加到这里）'
           + (String(state.apiKickIds || '').trim() ? ' · <b style="color:#d6336c">已选 '
             + String(state.apiKickIds || '').split(/[\s,，、]+/).filter(Boolean).length + ' 个</b>' : '')
           + '</summary>'
           + '<textarea class="qqs-txt" id="dk-apikick-ids" placeholder="每行一个 member_openid，或用空格/逗号分隔（最多 20 个）" '
-          + 'style="width:100%;min-height:64px;font-size:12px;margin:4px 0">' + esc(state.apiKickIds || '') + '</textarea>'
+          + 'style="width:100%;min-height:64px;font-size:var(--qqs-fs-sm,12px);margin:4px 0">' + esc(state.apiKickIds || '') + '</textarea>'
           + '<div class="dk-row" style="gap:6px;align-items:center">'
           + '<button class="dk-btn no" id="dk-apikick-go"' + (state.apiKickBusy ? ' disabled' : '') + '>'
           + (state.apiKickBusy ? '⏳ 提交中…' : '🥾 批量移除') + '</button>'
@@ -7348,7 +7352,7 @@ function ensureV2Css() {
             + esc(g.gn || g.gc) + '（' + esc(g.role || '') + '）</option>'
         }).join('')
         var out = '<div class="dk-row" style="gap:6px;flex-wrap:wrap;align-items:center">'
-          + '<span style="font-size:12px;color:#666">群:</span>'
+          + '<span style="font-size:var(--qqs-fs-sm,12px);color:#666">群:</span>'
           + '<select class="qqs-sel" id="dk-qun-gc" style="min-width:200px">' + (opts || '<option value="">（没有可管理的群）</option>') + '</select>'
           + '<input class="qqs-txt" id="dk-qun-kw" placeholder="uin 或昵称（留空=全量）" value="' + esc(state.qunKw || '') + '" style="width:170px">'
           + '<button class="dk-btn" id="dk-qun-search">🔍 搜索成员</button>'
@@ -7375,7 +7379,7 @@ function ensureV2Css() {
         box.innerHTML = ms.map(function (m) {
           return '<div style="display:flex;align-items:center;gap:8px;padding:4px 2px;border-bottom:1px solid #f0ebff">'
             + '<span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(m.nick || '(无昵称)') + '</span>'
-            + '<span style="flex:none;font-family:monospace;font-size:11px;color:#888">' + esc(m.uin) + '</span>'
+            + '<span style="flex:none;font-family:monospace;font-size:var(--qqs-fs-xs,11px);color:#888">' + esc(m.uin) + '</span>'
             + '<button class="dk-btn no" style="flex:none" data-kick="' + esc(m.uin) + '" data-knick="' + esc(m.nick || '') + '">👢 踢</button>'
             + '</div>'
         }).join('')
@@ -8839,7 +8843,7 @@ function ensureV2Css() {
         while ((m = re.exec(src)) !== null) {
           if (m.index > last) parts.push('<div>' + linkifyText(esc(mdPlain(src.slice(last, m.index)))) + '</div>')
           var q = (m[1] || '').replace(/^\s*\n/, '').replace(/\n\s*$/, '')
-          parts.push('<div style="border-left:3px solid #5b7cfa;background:rgba(91,124,250,.10);padding:5px 9px;margin:2px 0 7px;border-radius:6px;color:#9fb0ff;font-size:12px;white-space:pre-wrap">↩ ' + linkifyText(esc(mdPlain(q))) + '</div>')
+          parts.push('<div style="border-left:3px solid #5b7cfa;background:rgba(91,124,250,.10);padding:5px 9px;margin:2px 0 7px;border-radius:6px;color:#9fb0ff;font-size:var(--qqs-fs-sm,12px);white-space:pre-wrap">↩ ' + linkifyText(esc(mdPlain(q))) + '</div>')
           last = m.index + m[0].length
         }
         if (last < src.length) parts.push('<div>' + linkifyText(esc(mdPlain(src.slice(last)))) + '</div>')
@@ -9185,9 +9189,9 @@ function ensureV2Css() {
           var busying = state.busy === 'ap-' + j.member_openid
           return '<div class="dk-item">'
             + '<span style="font-weight:600">' + esc(j.username) + '</span>'
-            + '<span style="color:#999;font-size:12px">' + esc(j.source) + '</span>'
-            + (j.verify ? '<span style="color:#666;font-size:12px">验证: ' + esc(j.verify) + '</span>' : '')
-            + (j.risk ? '<span style="color:#c23131;font-size:12px">⚠ ' + esc(j.risk) + '</span>' : '')
+            + '<span style="color:#999;font-size:var(--qqs-fs-sm,12px)">' + esc(j.source) + '</span>'
+            + (j.verify ? '<span style="color:#666;font-size:var(--qqs-fs-sm,12px)">验证: ' + esc(j.verify) + '</span>' : '')
+            + (j.risk ? '<span style="color:#c23131;font-size:var(--qqs-fs-sm,12px)">⚠ ' + esc(j.risk) + '</span>' : '')
             + '<span style="flex:1"></span>'
             + '<button class="dk-btn ok" data-ap="approve" data-mid="' + esc(j.member_openid) + '"' + (busying ? ' disabled' : '') + '>' + (busying ? '处理中…' : '通过') + '</button>'
             + '<button class="dk-btn no" data-ap="decline" data-mid="' + esc(j.member_openid) + '"' + (busying ? ' disabled' : '') + '>拒绝</button>'
@@ -9216,7 +9220,7 @@ function ensureV2Css() {
           return '<div class="dk-item">'
             + '<span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(m.name || '(未知名)') + ' · ' + esc(String(m.mid).slice(0, 10)) + '…</span>'
             + '<input class="qqs-txt" data-min="' + esc(m.mid) + '" type="number" min="1" value="' + esc(state.muteSecs) + '" style="width:64px">'
-            + '<span style="color:#999;font-size:12px">分钟</span>'
+            + '<span style="color:#999;font-size:var(--qqs-fs-sm,12px)">分钟</span>'
             + '<button class="dk-btn no" data-mute="' + esc(m.mid) + '"' + (busying ? ' disabled' : '') + '>' + (busying ? '处理中…' : '禁言') + '</button>'
             + '</div>'
         }).join('')
@@ -9244,7 +9248,7 @@ function ensureV2Css() {
           var busying = state.busy === 'm-' + m.member_openid
           return '<div class="dk-item">'
             + '<span style="flex:1">' + esc(m.username || String(m.member_openid).slice(0, 12)) + '</span>'
-            + '<span style="color:#999;font-size:12px">至 ' + esc(String(m.expire || '').replace('T', ' ').slice(0, 16)) + '</span>'
+            + '<span style="color:#999;font-size:var(--qqs-fs-sm,12px)">至 ' + esc(String(m.expire || '').replace('T', ' ').slice(0, 16)) + '</span>'
             + '<button class="dk-btn" data-um="' + esc(m.member_openid) + '"' + (busying ? ' disabled' : '') + '>' + (busying ? '处理中…' : '解除') + '</button>'
             + '</div>'
         }).join('')
@@ -9272,12 +9276,12 @@ function ensureV2Css() {
         if (hit) {
           hitTxt = (hit.scope === 'group' ? '群「' : '私聊「') + esc((hit.name || '') + '」' + (hit.ns ? ' [' + hit.ns + ']' : '')) + (hit.peerId ? ' · ' + hit.peerId.slice(0, 10) + '…' : '')
         }
-        d.innerHTML = '<div class="dk-det" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:6px 14px;background:#f4f0ff;border-bottom:1px solid #efe8ff;font-size:12px;color:#4a3a9f">'
+        d.innerHTML = '<div class="dk-det" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:6px 14px;background:#f4f0ff;border-bottom:1px solid #efe8ff;font-size:var(--qqs-fs-sm,12px);color:#4a3a9f">'
           + '<span style="font-weight:700">📡 当前会话</span>'
           + '<span class="dk-det-src" style="color:#666">来源:' + esc(srcLbl) + '</span>'
-          + (sids ? '<code class="dk-sid" style="font-size:11px;background:#fff;border:1px solid #e3d9ff;border-radius:5px;padding:1px 6px">' + esc(sids.slice(0, 36)) + (sids.length > 36 ? '…' : '') + '</code>' : '<span style="color:#999">(无)</span>')
+          + (sids ? '<code class="dk-sid" style="font-size:var(--qqs-fs-xs,11px);background:#fff;border:1px solid #e3d9ff;border-radius:5px;padding:1px 6px">' + esc(sids.slice(0, 36)) + (sids.length > 36 ? '…' : '') + '</code>' : '<span style="color:#999">(无)</span>')
           + '<span class="dk-det-hit" style="color:#2f9e44">→ ' + hitTxt + '</span>'
-          + '<button class="dk-btn" id="dk-redetect" style="padding:1px 8px;font-size:11px;margin-left:auto">🔄 重查</button>'
+          + '<button class="dk-btn" id="dk-redetect" style="padding:1px 8px;font-size:var(--qqs-fs-xs,11px);margin-left:auto">🔄 重查</button>'
           + '</div>'
         var btn = d.querySelector('#dk-redetect')
         if (btn) btn.onclick = function () { reDetectAndSelect() }
@@ -9707,29 +9711,29 @@ function ensureV2Css() {
         // ★ 2026-11-16 主人要求：加一段「怎么写扩展」的提醒（可折叠，默认收起）
         h('details', {
           className: 'qqs-ext-tip',
-          style: { margin: '0 0 12px', padding: '10px 12px', border: '1px solid var(--border-weak, #e5e5e5)', borderRadius: 8, background: 'var(--bg-weak, #fafafa)', fontSize: 12.5, lineHeight: 1.7 },
+          style: { margin: '0 0 12px', padding: '10px 12px', border: '1px solid var(--border-weak, #e5e5e5)', borderRadius: 8, background: 'var(--bg-weak, #fafafa)', fontSize: 'var(--qqs-fs-sm,12.5px)', lineHeight: 1.7 },
         },
           h('summary', { style: { cursor: 'pointer', fontWeight: 600, outline: 'none' } },
             '🧩 想要什么功能？先看看能不能自己写个扩展（契约 / 写法 / 上传）'),
           h('div', { style: { marginTop: 8, opacity: .92 } },
             h('div', null, h('b', null, '为什么写：'), '不用改插件本体，就能给它加工具、加斜杠命令、改写她发出去的话、接事件钩子。'),
-            h('div', null, h('b', null, '契约在哪：'), h('code', { style: { fontSize: 11.5 } }, 'docs/extension-contract.md'), ' —— 每个扩展点的 ctx 上有什么、能调什么、哪些必须同步返回、坑在哪，全在里面。'),
+            h('div', null, h('b', null, '契约在哪：'), h('code', { style: { fontSize: 'var(--qqs-fs-xs,11.5px)' } }, 'docs/extension-contract.md'), ' —— 每个扩展点的 ctx 上有什么、能调什么、哪些必须同步返回、坑在哪，全在里面。'),
             h('div', null, h('b', null, '写一个：'), '单个 .mjs 文件，默认导出对象即可：'),
-            h('div', { style: { margin: '2px 0 2px 12px', fontFamily: 'monospace', fontSize: 11.5, opacity: .85 } },
+            h('div', { style: { margin: '2px 0 2px 12px', fontFamily: 'monospace', fontSize: 'var(--qqs-fs-xs,11.5px)', opacity: .85 } },
               "export default { name: 'my-ext', async execute(args) { return { ok: true, msg: 'hi' } } }"),
             h('div', null, h('b', null, '放到哪：'), '内置目录下的 tools / commands / inbound / outbound / hooks / botplay 子目录，丢进去点「刷新」即生效，不用重启。完整例子见 ',
-              h('code', { style: { fontSize: 11.5 } }, 'examples/'), '。'),
+              h('code', { style: { fontSize: 'var(--qqs-fs-xs,11.5px)' } }, 'examples/'), '。'),
             h('div', null, h('b', null, '想分享给别人：'), '整理成一个包目录（加 ',
-              h('code', { style: { fontSize: 11.5 } }, 'qqbot-pack.json'), ' 和封面），提到 ',
-              h('code', { style: { fontSize: 11.5 } }, 'zaofan-make/dsh-qqbot-plugins'), ' 的 ',
-              h('code', { style: { fontSize: 11.5 } }, 'packs/'), ' 下；合并后「市场」里就能搜到、点一下装。'),
+              h('code', { style: { fontSize: 'var(--qqs-fs-xs,11.5px)' } }, 'qqbot-pack.json'), ' 和封面），提到 ',
+              h('code', { style: { fontSize: 'var(--qqs-fs-xs,11.5px)' } }, 'zaofan-make/dsh-qqbot-plugins'), ' 的 ',
+              h('code', { style: { fontSize: 'var(--qqs-fs-xs,11.5px)' } }, 'packs/'), ' 下；合并后「市场」里就能搜到、点一下装。'),
           )),
 
         // 路径提示
         h('div', { style: S.pathBox },
           h('div', { style: S.pathRow }, h('span', { style: S.pathKey }, '当前工作区'), h('code', { style: S.code }, (data.workspaceCwd || curWorkspaceCwd() || '（未识别，回退到默认数据根）'),
             data.workspaceFrom && data.workspaceFrom !== 'default'
-              ? h('span', { style: { fontSize: 10.5, opacity: .6, marginLeft: 6 } }, 'via ' + data.workspaceFrom)
+              ? h('span', { style: { fontSize: 'var(--qqs-fs-xs,10.5px)', opacity: .6, marginLeft: 6 } }, 'via ' + data.workspaceFrom)
               : null)),
           h('div', { style: S.pathRow }, h('span', { style: S.pathKey }, '内置目录'), h('code', { style: S.code }, data.builtinRoot || '—')),
           h('div', { style: S.pathRow }, h('span', { style: S.pathKey }, '扩展包目录'), h('code', { style: S.code }, data.packsRoot || '—'))),
@@ -10021,7 +10025,7 @@ function ensureV2Css() {
             value: filter,
             onChange: function (e) { setFilter(e.target.value) },
           }),
-          h('span', { style: { fontSize: 11.5, color: 'var(--dsw-alias-text-secondary, var(--qqs-text3,#9a9aa0))' } },
+          h('span', { style: { fontSize: 'var(--qqs-fs-xs,11.5px)', color: 'var(--dsw-alias-text-secondary, var(--qqs-text3,#9a9aa0))' } },
             shown.length + ' / ' + rows.length + ' 个扩展')),
 
         shown.length === 0
@@ -10032,21 +10036,21 @@ function ensureV2Css() {
                   // 名字
                   h('span', { style: { fontWeight: 500, minWidth: 150, opacity: r.disabled ? 0.5 : 1 } }, r.id),
                   // 类型
-                  h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-text-secondary, var(--qqs-text3,#9a9aa0))', minWidth: 68 } }, r.kindLabel || ''),
+                  h('span', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: 'var(--dsw-alias-text-secondary, var(--qqs-text3,#9a9aa0))', minWidth: 68 } }, r.kindLabel || ''),
                   // 来源
                   h('span', { style: Object.assign({}, S.settingFrom, r.isPack ? { border: '1px solid ' + 'var(--dsw-alias-accent, var(--qqs-primary,#6b5ae6))' } : {}) }, r.from),
                   // 已配置标记
-                  r.hasSettings ? h('span', { style: { fontSize: 10.5, color: 'var(--dsw-alias-accent, var(--qqs-primary,#6b5ae6))' } }, '⚙ ' + (r.settingsTitle || '可配置')) : null,
+                  r.hasSettings ? h('span', { style: { fontSize: 'var(--qqs-fs-xs,10.5px)', color: 'var(--dsw-alias-accent, var(--qqs-primary,#6b5ae6))' } }, '⚙ ' + (r.settingsTitle || '可配置')) : null,
                   // 右侧操作
                   h('span', { style: { marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 8 } },
                     r.hasSettings
                       ? h('button', {
-                          style: { padding: '3px 12px', fontSize: 12, borderRadius: 5, border: '1px solid var(--dsw-alias-accent, var(--qqs-primary,#6b5ae6))', background: 'transparent', color: 'inherit', cursor: 'pointer' },
+                          style: { padding: '3px 12px', fontSize: 'var(--qqs-fs-sm,12px)', borderRadius: 5, border: '1px solid var(--dsw-alias-accent, var(--qqs-primary,#6b5ae6))', background: 'transparent', color: 'inherit', cursor: 'pointer' },
                           onClick: function () { onOpen({ kind: r.kind, file: r.name }) },
                         }, '设置')
-                      : h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-text-secondary, var(--qqs-text3,#9a9aa0))' } }, '—'),
+                      : h('span', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: 'var(--dsw-alias-text-secondary, var(--qqs-text3,#9a9aa0))' } }, '—'),
                     // 启停开关
-                    h('label', { style: { display: 'flex', alignItems: 'center', gap: 5, fontSize: 11.5, cursor: toggling ? 'wait' : 'pointer', opacity: toggling ? 0.6 : 1 } },
+                    h('label', { style: { display: 'flex', alignItems: 'center', gap: 5, fontSize: 'var(--qqs-fs-xs,11.5px)', cursor: toggling ? 'wait' : 'pointer', opacity: toggling ? 0.6 : 1 } },
                       h('input', {
                         type: 'checkbox',
                         checked: !r.disabled,
@@ -10162,22 +10166,22 @@ function ensureV2Css() {
         '.qqs-mk-cover{width:100%;aspect-ratio:4/3;object-fit:contain;display:block;'
           + 'box-sizing:border-box;padding:10px;background:#f4f5f8;border-radius:6px;}',
         '.qqs-mk-cover-ph{width:100%;aspect-ratio:4/3;display:flex;align-items:center;justify-content:center;'
-          + 'box-sizing:border-box;padding:10px;font-size:12px;color:#8a919c;background:#f4f5f8;border-radius:6px;}',
+          + 'box-sizing:border-box;padding:10px;font-size:var(--qqs-fs-sm,12px);color:#8a919c;background:#f4f5f8;border-radius:6px;}',
 
         /* ── 标题行 ── */
         '.qqs-mk-head{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;padding:10px 0 8px;}',
-        '.qqs-mk-name{font-size:14.5px;font-weight:600;color:#1f2329;}',
-        '.qqs-mk-meta{font-size:11.5px;color:#8a919c;}',
+        '.qqs-mk-name{font-size:var(--qqs-fs-lg,14.5px);font-weight:600;color:#1f2329;}',
+        '.qqs-mk-meta{font-size:var(--qqs-fs-xs,11.5px);color:#8a919c;}',
 
         /* ── 描述 ── */
-        '.qqs-mk-desc{font-size:12.5px;line-height:1.65;color:#5a6270;flex:1 1 auto;'
+        '.qqs-mk-desc{font-size:var(--qqs-fs-sm,12.5px);line-height:1.65;color:#5a6270;flex:1 1 auto;'
           + 'display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;margin:0 0 8px 0;}',
 
         /* ── 标签 ── */
-        '.qqs-mk-tag{font-size:10.5px;padding:1px 7px;border-radius:4px;border:1px solid #e2e5ea;color:#5a6270;}',
+        '.qqs-mk-tag{font-size:var(--qqs-fs-xs,10.5px);padding:1px 7px;border-radius:4px;border:1px solid #e2e5ea;color:#5a6270;}',
 
         /* ── 按钮 ── */
-        '.qqs-mk-btn{padding:4px 14px;font-size:12px;border-radius:5px;border:1px solid #7c6cf0;'
+        '.qqs-mk-btn{padding:4px 14px;font-size:var(--qqs-fs-sm,12px);border-radius:5px;border:1px solid #7c6cf0;'
           + 'background:#7c6cf0;color:#fff!important;cursor:pointer;flex:0 0 auto;}',
         '.qqs-mk-btn:hover{background:#6b5ae6;}',
         '.qqs-mk-btn:disabled{opacity:.55;cursor:default;}',
@@ -10185,11 +10189,11 @@ function ensureV2Css() {
         /* ── 卡片底部「作者说明」链接（2026-10-25）──
            一键跳到 GitHub 上这个包的目录，看作者自己写的 README。
            用 <a target=_blank>，DSH 的 Electron 壳会交给系统浏览器打开。 */
-        '.qqs-mk-link{display:inline-block;margin-top:10px;font-size:11.5px;line-height:1.4;'
+        '.qqs-mk-link{display:inline-block;margin-top:10px;font-size:var(--qqs-fs-xs,11.5px);line-height:1.4;'
           + 'color:#7c6cf0!important;text-decoration:none;border-bottom:1px dashed rgba(124,108,240,.4);'
           + 'padding-bottom:1px;width:fit-content;cursor:pointer;}',
         '.qqs-mk-link:hover{color:#5b4fd6!important;border-bottom-color:#5b4fd6;border-bottom-style:solid;}',
-        '.qqs-mk-ghost{padding:4px 14px;font-size:12px;border-radius:5px;border:1px solid #d0d5dd;'
+        '.qqs-mk-ghost{padding:4px 14px;font-size:var(--qqs-fs-sm,12px);border-radius:5px;border:1px solid #d0d5dd;'
           + 'background:#ffffff;color:#1f2329!important;cursor:pointer;flex:0 0 auto;}',
         '.qqs-mk-ghost:hover{border-color:#7c6cf0;color:#6b5ae6!important;}',
 
@@ -10207,12 +10211,12 @@ function ensureV2Css() {
       var S2 = {
         card: { border: '1px solid var(--dsw-alias-border, var(--qqs-border,#3a3a40))', borderRadius: 10, overflow: 'hidden', padding: '0 0 14px 0', display: 'flex', flexDirection: 'column', gap: 8, height: '100%', boxSizing: 'border-box', background: 'var(--dsw-alias-bg-primary, var(--qqs-card,#252528))' },
         cardHead: { display: 'flex', alignItems: 'baseline', gap: 9, flexWrap: 'wrap', padding: '12px 16px 8px', borderBottom: '1px solid var(--dsw-alias-border, var(--qqs-border,#3a3a40))' },
-        cardName: { fontSize: 13.5, fontWeight: 600 },
-        cardVer: { fontSize: 11 },
-        cardDesc: { fontSize: 12, lineHeight: 1.6, margin: '0 16px', display: '-webkit-box', WebkitLineClamp: 3, WebkitBoxOrient: 'vertical', overflow: 'hidden' },
-        tag: { fontSize: 10.5, padding: '1px 7px', borderRadius: 4, border: '1px solid var(--dsw-alias-border, var(--qqs-border,#3a3a40))', color: 'var(--dsw-alias-text-secondary, var(--qqs-text3,#9a9aa0))' },
-        btnInstall: { padding: '4px 14px', fontSize: 12, borderRadius: 5, border: '1px solid var(--dsw-alias-accent, var(--qqs-primary,#6b5ae6))', background: 'var(--dsw-alias-accent, var(--qqs-primary,#6b5ae6))', color: '#fff', cursor: 'pointer' },
-        btnGhost: { padding: '4px 14px', fontSize: 12, borderRadius: 5, border: '1px solid var(--dsw-alias-border, var(--qqs-border,#3a3a40))', background: 'transparent', color: 'inherit', cursor: 'pointer' },
+        cardName: { fontSize: 'var(--qqs-fs-md,13.5px)', fontWeight: 600 },
+        cardVer: { fontSize: 'var(--qqs-fs-xs,11px)' },
+        cardDesc: { fontSize: 'var(--qqs-fs-sm,12px)', lineHeight: 1.6, margin: '0 16px', display: '-webkit-box', WebkitLineClamp: 3, WebkitBoxOrient: 'vertical', overflow: 'hidden' },
+        tag: { fontSize: 'var(--qqs-fs-xs,10.5px)', padding: '1px 7px', borderRadius: 4, border: '1px solid var(--dsw-alias-border, var(--qqs-border,#3a3a40))', color: 'var(--dsw-alias-text-secondary, var(--qqs-text3,#9a9aa0))' },
+        btnInstall: { padding: '4px 14px', fontSize: 'var(--qqs-fs-sm,12px)', borderRadius: 5, border: '1px solid var(--dsw-alias-accent, var(--qqs-primary,#6b5ae6))', background: 'var(--dsw-alias-accent, var(--qqs-primary,#6b5ae6))', color: '#fff', cursor: 'pointer' },
+        btnGhost: { padding: '4px 14px', fontSize: 'var(--qqs-fs-sm,12px)', borderRadius: 5, border: '1px solid var(--dsw-alias-border, var(--qqs-border,#3a3a40))', background: 'transparent', color: 'inherit', cursor: 'pointer' },
       }
       if (loading) return h('div', { style: S.hint }, '正在读取市场索引…')
       var err = market && market.indexErr
@@ -10244,7 +10248,7 @@ function ensureV2Css() {
           h('input', {
             style: {
               width: 320, maxWidth: '50%', boxSizing: 'border-box',
-              padding: '7px 12px', fontSize: 12.5, borderRadius: 16,
+              padding: '7px 12px', fontSize: 'var(--qqs-fs-sm,12.5px)', borderRadius: 16,
               border: '1px solid var(--dsw-alias-border, var(--qqs-border,#45454c))',
               background: 'var(--dsw-alias-bg-primary, var(--qqs-card,#252528))',
               color: 'var(--dsw-alias-text-primary, var(--qqs-text,#e8e8ea))',
@@ -10255,17 +10259,17 @@ function ensureV2Css() {
             value: search,
             onChange: function (e) { setSearch(e.target.value) },
           }),
-          h('span', { style: { fontSize: 11.5, color: 'var(--qqs-text3,#a8a8b2)' } },
+          h('span', { style: { fontSize: 'var(--qqs-fs-xs,11.5px)', color: 'var(--qqs-text3,#a8a8b2)' } },
             shown.length + ' / ' + list.length + ' 个插件'),
-          h('span', { style: { marginLeft: 'auto', fontSize: 11, color: 'var(--qqs-text3,#a8a8b2)' } },
+          h('span', { style: { marginLeft: 'auto', fontSize: 'var(--qqs-fs-xs,11px)', color: 'var(--qqs-text3,#a8a8b2)' } },
             '已知 ' + installed.length + ' 个已安装')),
 
         // 代理配置（墙内访问 GitHub 需要）
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12, flexWrap: 'wrap' } },
-          h('span', { style: { fontSize: 11.5, color: 'var(--qqs-text3,#a8a8b2)' } }, '代理'),
+          h('span', { style: { fontSize: 'var(--qqs-fs-xs,11.5px)', color: 'var(--qqs-text3,#a8a8b2)' } }, '代理'),
           h('input', {
             className: 'qqs-mk-search qqs-mk-proxy',
-            style: { width: 280, maxWidth: '50%', padding: '6px 11px', fontSize: 12, borderRadius: 14 },
+            style: { width: 280, maxWidth: '50%', padding: '6px 11px', fontSize: 'var(--qqs-fs-sm,12px)', borderRadius: 14 },
             placeholder: 'http://127.0.0.1:29290（留空=直连）',
             value: proxyInput,
             onChange: function (e) { setProxyInput(e.target.value) },
@@ -10277,9 +10281,9 @@ function ensureV2Css() {
             onClick: onSaveProxy,
           }, savingProxy ? '保存中…' : '保存并重试'),
           market && market.proxy
-            ? h('span', { style: { fontSize: 11, color: '#7ec87e' } }, '当前：' + market.proxy)
-            : h('span', { style: { fontSize: 11, color: 'var(--qqs-text3,#a8a8b2)' } }, '当前：直连'),
-          err ? h('span', { style: { fontSize: 11, color: '#e07a7a', marginLeft: 'auto' } }, '索引读取失败') : null),
+            ? h('span', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: '#7ec87e' } }, '当前：' + market.proxy)
+            : h('span', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: 'var(--qqs-text3,#a8a8b2)' } }, '当前：直连'),
+          err ? h('span', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: '#e07a7a', marginLeft: 'auto' } }, '索引读取失败') : null),
 
         err ? h('div', { style: S.errBox }, '索引读取失败：' + err) : null,
 
@@ -10429,47 +10433,47 @@ function ensureV2Css() {
       return {
         wrap: { padding: '18px 22px', height: '100%', overflow: 'auto', boxSizing: 'border-box', color: C.text },
         head: { display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', marginBottom: 16 },
-        title: { fontSize: 19, fontWeight: 600, marginBottom: 4 },
-        sub: { fontSize: 12.5, color: C.sub },
-        btn: { padding: '4px 12px', fontSize: 12.5, borderRadius: 6, border: '1px solid ' + C.border, background: 'transparent', color: 'inherit', cursor: 'pointer' },
+        title: { fontSize: 'var(--qqs-fs-xl,19px)', fontWeight: 600, marginBottom: 4 },
+        sub: { fontSize: 'var(--qqs-fs-sm,12.5px)', color: C.sub },
+        btn: { padding: '4px 12px', fontSize: 'var(--qqs-fs-sm,12.5px)', borderRadius: 6, border: '1px solid ' + C.border, background: 'transparent', color: 'inherit', cursor: 'pointer' },
         stats: { display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 12, marginBottom: 14 },
         statCard: { border: '1px solid ' + C.border, borderRadius: 10, padding: '12px 14px', background: C.bg2 },
         statNum: { fontSize: 24, fontWeight: 600, lineHeight: 1.2 },
-        statLabel: { fontSize: 12.5, marginTop: 2 },
-        statHint: { fontSize: 11.5, color: C.sub, marginTop: 2 },
-        pathBox: { border: '1px solid ' + C.border, borderRadius: 10, padding: '10px 14px', marginBottom: 14, fontSize: 12 },
+        statLabel: { fontSize: 'var(--qqs-fs-sm,12.5px)', marginTop: 2 },
+        statHint: { fontSize: 'var(--qqs-fs-xs,11.5px)', color: C.sub, marginTop: 2 },
+        pathBox: { border: '1px solid ' + C.border, borderRadius: 10, padding: '10px 14px', marginBottom: 14, fontSize: 'var(--qqs-fs-sm,12px)' },
         pathRow: { display: 'flex', gap: 10, alignItems: 'baseline', padding: '3px 0' },
-        pathKey: { color: C.sub, minWidth: 68, fontSize: 12 },
-        code: { fontFamily: 'ui-monospace, Consolas, monospace', fontSize: 11.5, wordBreak: 'break-all', opacity: .85 },
+        pathKey: { color: C.sub, minWidth: 68, fontSize: 'var(--qqs-fs-sm,12px)' },
+        code: { fontFamily: 'ui-monospace, Consolas, monospace', fontSize: 'var(--qqs-fs-xs,11.5px)', wordBreak: 'break-all', opacity: .85 },
         tabs: { display: 'flex', gap: 6, marginBottom: 14, borderBottom: '1px solid ' + C.border, paddingBottom: 8 },
-        tabOn: { padding: '5px 14px', fontSize: 13, borderRadius: 6, border: '1px solid ' + C.accent, background: C.accent, color: '#fff', cursor: 'pointer' },
-        tabOff: { padding: '5px 14px', fontSize: 13, borderRadius: 6, border: '1px solid ' + C.border, background: 'transparent', color: 'inherit', cursor: 'pointer' },
-        tabCount: { opacity: .75, fontSize: 11.5 },
+        tabOn: { padding: '5px 14px', fontSize: 'var(--qqs-fs-md,13px)', borderRadius: 6, border: '1px solid ' + C.accent, background: C.accent, color: '#fff', cursor: 'pointer' },
+        tabOff: { padding: '5px 14px', fontSize: 'var(--qqs-fs-md,13px)', borderRadius: 6, border: '1px solid ' + C.border, background: 'transparent', color: 'inherit', cursor: 'pointer' },
+        tabCount: { opacity: .75, fontSize: 'var(--qqs-fs-xs,11.5px)' },
         group: { border: '1px solid ' + C.border, borderRadius: 10, padding: '14px 16px', marginBottom: 12 },
         groupHead: { marginBottom: 10, display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap' },
-        groupTitle: { fontSize: 14.5, fontWeight: 600 },
-        groupSub: { fontSize: 11.5, color: C.sub, wordBreak: 'break-all' },
+        groupTitle: { fontSize: 'var(--qqs-fs-lg,14.5px)', fontWeight: 600 },
+        groupSub: { fontSize: 'var(--qqs-fs-xs,11.5px)', color: C.sub, wordBreak: 'break-all' },
         kindBlock: { marginBottom: 10 },
         kindHead: { display: 'flex', alignItems: 'center', gap: 6, marginBottom: 5 },
-        kindIcon: { fontSize: 12.5 },
-        kindLabel: { fontSize: 12.5, fontWeight: 500 },
-        kindCount: { fontSize: 11, color: C.sub, background: C.bg2, borderRadius: 9, padding: '0 6px' },
-        kindHint: { fontSize: 11, color: C.sub, marginLeft: 2 },
+        kindIcon: { fontSize: 'var(--qqs-fs-sm,12.5px)' },
+        kindLabel: { fontSize: 'var(--qqs-fs-sm,12.5px)', fontWeight: 500 },
+        kindCount: { fontSize: 'var(--qqs-fs-xs,11px)', color: C.sub, background: C.bg2, borderRadius: 9, padding: '0 6px' },
+        kindHint: { fontSize: 'var(--qqs-fs-xs,11px)', color: C.sub, marginLeft: 2 },
         chipWrap: { display: 'flex', flexWrap: 'wrap', gap: 5 },
-        chip: { fontSize: 11.5, padding: '2px 8px', borderRadius: 5, border: '1px solid ' + C.border, background: C.bg2 },
-        chipWithGear: { fontSize: 11.5, padding: '2px 8px', borderRadius: 5, border: '1px solid ' + C.accent, background: 'transparent' },
-        gear: { opacity: .8, fontSize: 10.5 },
+        chip: { fontSize: 'var(--qqs-fs-xs,11.5px)', padding: '2px 8px', borderRadius: 5, border: '1px solid ' + C.border, background: C.bg2 },
+        chipWithGear: { fontSize: 'var(--qqs-fs-xs,11.5px)', padding: '2px 8px', borderRadius: 5, border: '1px solid ' + C.accent, background: 'transparent' },
+        gear: { opacity: .8, fontSize: 'var(--qqs-fs-xs,10.5px)' },
         settingsList: { display: 'flex', flexDirection: 'column', gap: 6 },
-        settingRow: { display: 'flex', alignItems: 'baseline', gap: 10, border: '1px solid ' + C.border, borderRadius: 8, padding: '8px 12px', fontSize: 12.5 },
+        settingRow: { display: 'flex', alignItems: 'baseline', gap: 10, border: '1px solid ' + C.border, borderRadius: 8, padding: '8px 12px', fontSize: 'var(--qqs-fs-sm,12.5px)' },
         settingTitle: { fontWeight: 500 },
-        settingFrom: { fontSize: 11, color: C.sub, background: C.bg2, borderRadius: 4, padding: '1px 6px' },
-        settingId: { fontSize: 11, color: C.sub, fontFamily: 'ui-monospace, Consolas, monospace', marginLeft: 'auto' },
-        empty: { fontSize: 12.5, color: 'var(--dsw-alias-text-secondary, var(--qqs-text3,#9a9aa0))', padding: '18px 4px', lineHeight: 1.7 },
-        emptyHint: { fontSize: 11.5, opacity: .8, marginTop: 4 },
-        hint: { fontSize: 12.5, color: C.sub, padding: 20 },
-        errBox: { fontSize: 12.5, color: '#c33', padding: '10px 12px', border: '1px solid #c335', borderRadius: 8, marginBottom: 10 },
+        settingFrom: { fontSize: 'var(--qqs-fs-xs,11px)', color: C.sub, background: C.bg2, borderRadius: 4, padding: '1px 6px' },
+        settingId: { fontSize: 'var(--qqs-fs-xs,11px)', color: C.sub, fontFamily: 'ui-monospace, Consolas, monospace', marginLeft: 'auto' },
+        empty: { fontSize: 'var(--qqs-fs-sm,12.5px)', color: 'var(--dsw-alias-text-secondary, var(--qqs-text3,#9a9aa0))', padding: '18px 4px', lineHeight: 1.7 },
+        emptyHint: { fontSize: 'var(--qqs-fs-xs,11.5px)', opacity: .8, marginTop: 4 },
+        hint: { fontSize: 'var(--qqs-fs-sm,12.5px)', color: C.sub, padding: 20 },
+        errBox: { fontSize: 'var(--qqs-fs-sm,12.5px)', color: '#c33', padding: '10px 12px', border: '1px solid #c335', borderRadius: 8, marginBottom: 10 },
         // ── 扩展设置弹层（2026-10-24）──
-        chipClickable: { fontSize: 11.5, padding: '2px 8px', borderRadius: 5, border: '1px solid ' + C.accent, background: 'transparent', cursor: 'pointer' },
+        chipClickable: { fontSize: 'var(--qqs-fs-xs,11.5px)', padding: '2px 8px', borderRadius: 5, border: '1px solid ' + C.accent, background: 'transparent', cursor: 'pointer' },
         // 2026-10-24 修「安卓上扩展自定义设置界面被截断、填不了」：
         //   原来是 minWidth:460 —— 手机视口只有 360~400px，盒子硬撑到 460 就横向溢出，
         //   右半边（输入框 / 保存按钮）直接被切掉。
@@ -10478,18 +10482,18 @@ function ensureV2Css() {
         modalMask: { position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, width: '100vw', height: '100vh', background: 'rgba(0,0,0,.45)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 12, boxSizing: 'border-box', zIndex: 2147483000 },
         modalBox: { background: 'var(--dsw-alias-bg-primary, var(--qqs-card,#252528))', color: 'var(--dsw-alias-text-primary, var(--qqs-text,#e8e8ea))', colorScheme: 'dark', borderRadius: 12, padding: '18px 20px', minWidth: 0, width: '100%', maxWidth: 640, maxHeight: 'calc(100vh - 24px)', overflow: 'auto', boxSizing: 'border-box', boxShadow: '0 16px 56px rgba(0,0,0,.5)', border: '1px solid ' + C.border },
         modalHead: { display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', marginBottom: 14, gap: 12 },
-        modalTitle: { fontSize: 15.5, fontWeight: 600, color: 'var(--dsw-alias-text-primary, var(--qqs-text,#e8e8ea))' },
-        modalSub: { fontSize: 11.5, color: C.sub, marginTop: 3, fontFamily: 'ui-monospace, Consolas, monospace', wordBreak: 'break-all' },
+        modalTitle: { fontSize: 'var(--qqs-fs-lg,15.5px)', fontWeight: 600, color: 'var(--dsw-alias-text-primary, var(--qqs-text,#e8e8ea))' },
+        modalSub: { fontSize: 'var(--qqs-fs-xs,11.5px)', color: C.sub, marginTop: 3, fontFamily: 'ui-monospace, Consolas, monospace', wordBreak: 'break-all' },
         modalFoot: { display: 'flex', alignItems: 'center', gap: 12, marginTop: 18, paddingTop: 14, borderTop: '1px solid ' + C.border },
         field: { marginBottom: 14 },
-        fieldLabel: { fontSize: 12.5, marginBottom: 6, display: 'flex', alignItems: 'center', gap: 6 },
-        fieldHint: { fontSize: 11, color: C.sub, marginTop: 4 },
-        fieldInput: { width: '100%', boxSizing: 'border-box', padding: '7px 10px', fontSize: 12.5, borderRadius: 6, border: '1px solid ' + C.border, background: 'var(--dsw-alias-bg-primary, var(--qqs-card,#252528))', color: 'var(--dsw-alias-text-primary, var(--qqs-text,#e8e8ea))', fontFamily: 'inherit', colorScheme: 'dark' },
-        secretTag: { fontSize: 10, color: C.sub, background: C.bg2, borderRadius: 4, padding: '1px 5px', fontWeight: 400 },
-        btnPrimary: { padding: '7px 18px', fontSize: 13, borderRadius: 6, border: '1px solid ' + C.accent, background: C.accent, color: '#fff', cursor: 'pointer' },
-        savedMsg: { fontSize: 12, color: '#4a4' },
-        errMsg: { fontSize: 12, color: '#e55' },
-        cfgPath: { fontSize: 11, color: C.sub, marginTop: 16, paddingTop: 12, borderTop: '1px solid ' + C.border, wordBreak: 'break-all' },
+        fieldLabel: { fontSize: 'var(--qqs-fs-sm,12.5px)', marginBottom: 6, display: 'flex', alignItems: 'center', gap: 6 },
+        fieldHint: { fontSize: 'var(--qqs-fs-xs,11px)', color: C.sub, marginTop: 4 },
+        fieldInput: { width: '100%', boxSizing: 'border-box', padding: '7px 10px', fontSize: 'var(--qqs-fs-sm,12.5px)', borderRadius: 6, border: '1px solid ' + C.border, background: 'var(--dsw-alias-bg-primary, var(--qqs-card,#252528))', color: 'var(--dsw-alias-text-primary, var(--qqs-text,#e8e8ea))', fontFamily: 'inherit', colorScheme: 'dark' },
+        secretTag: { fontSize: 'var(--qqs-fs-xs,10px)', color: C.sub, background: C.bg2, borderRadius: 4, padding: '1px 5px', fontWeight: 400 },
+        btnPrimary: { padding: '7px 18px', fontSize: 'var(--qqs-fs-md,13px)', borderRadius: 6, border: '1px solid ' + C.accent, background: C.accent, color: '#fff', cursor: 'pointer' },
+        savedMsg: { fontSize: 'var(--qqs-fs-sm,12px)', color: '#4a4' },
+        errMsg: { fontSize: 'var(--qqs-fs-sm,12px)', color: '#e55' },
+        cfgPath: { fontSize: 'var(--qqs-fs-xs,11px)', color: C.sub, marginTop: 16, paddingTop: 12, borderTop: '1px solid ' + C.border, wordBreak: 'break-all' },
       }
     }
 
