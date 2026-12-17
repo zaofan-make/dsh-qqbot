@@ -23,6 +23,9 @@ function makeMockResponse(url, opts) {
   const pathOnly = String(url || '').split('?')[0].replace(/^\/+/, '');
   const method = (opts && opts.method) || 'GET';
   if (method === 'POST') return { ok: true };
+  if (pathOnly.endsWith('/group/accounts')) {
+    return { ok: true, groups: [{ gid: 'G1', name: '测试群', from: 'ledger', lastAt: Date.now() }] };
+  }
   if (pathOnly.endsWith('/accounts')) {
     return { ok: true, instances: [{ ns: 'im-qqbot-2', appId: '1905515836', disabled: false, name: 'TestBot' }] };
   }
@@ -31,9 +34,6 @@ function makeMockResponse(url, opts) {
   }
   if (pathOnly.endsWith('/group/join-summary')) {
     return { ok: true, items: [{ ns: 'im-qqbot-2', pending: 2 }] };
-  }
-  if (pathOnly.endsWith('/group/accounts')) {
-    return { ok: true, groups: [{ gid: 'G1', name: '测试群', from: 'ledger', lastAt: Date.now() }] };
   }
   if (pathOnly.endsWith('/group/join_requests') || pathOnly.endsWith('/group/joins')) {
     return { ok: true, list: [{ member_openid: 'U1', username: 'Alice', apply_source: 'apply' }] };
@@ -66,7 +66,10 @@ function makeMockResponse(url, opts) {
   if (pathOnly.endsWith('/qun/status')) {
     return { ok: true, logged: false };
   }
-  if (pathOnly.endsWith('/approvals/pending')) {
+  if (pathOnly.endsWith('/qun/poll')) {
+    return { ok: true, logged: true, uin: '10086' };
+  }
+  if (pathOnly.endsWith('/approval/pending') || pathOnly.endsWith('/approvals/pending')) {
     return { ok: true, items: [] };
   }
   if (pathOnly.endsWith('/session-lookup') || pathOnly.endsWith('/lookup')) {
@@ -98,7 +101,6 @@ async function run() {
   let fakeNow = Date.now();
   let nextTimerId = 1;
   const timers = new Map();
-  const origSetTimeout = global.setTimeout;
 
   function fakeSetTimeout(fn, delay) {
     const id = nextTimerId++;
@@ -281,20 +283,25 @@ async function run() {
   const closedNet = net.dump();
   const closedTotal = net.total();
 
-  // 4. 打开 dock，逐页签切换冒烟 + 校验 scrollTop 保留
+  // 4. 打开 dock，逐页签切换冒烟 + 校验群列表夹具实际生效（G1）+ scrollTop 保留
   net.reset();
   dock.open();
   await advanceFakeTime(50);
   const panel = dock.panel();
   assert.ok(panel, 'dock panel created');
+  assert.ok(dock.state().groups.some((g) => g.gid === 'G1'), 'group/accounts fixture loaded G1 into state.groups');
 
-  const tabs = ['chat', 'roster', 'join', 'hammer', 'out', 'session', 'send', 'broadcast', 'card', 'bp'];
+  const tabs = ['chat', 'roster', 'join', 'mute', 'out', 'session', 'send', 'broadcast', 'card', 'bp'];
   const tabResults = [];
   for (const t of tabs) {
     dock.tab(t);
     await advanceFakeTime(30);
     const body = panel.querySelector('.dk-b');
     assert.ok(body && body.innerHTML.trim().length > 0, `tab "${t}" rendered non-empty .dk-b`);
+    if (t === 'mute') {
+      assert.ok(panel.querySelector('[data-hsub="kick"]'), 'mute tab renders hammer sub-tabs');
+      assert.ok(panel.querySelector('#dk-refresh-mute'), 'mute tab renders #dk-refresh-mute');
+    }
     // 同页签重绘保留 scrollTop（v2 特性，v1 也不抛错）
     body.scrollTop = 120;
     dock.paint();
@@ -302,6 +309,45 @@ async function run() {
     const bodyAfter = panel.querySelector('.dk-b');
     const kept = bodyAfter ? bodyAfter.scrollTop : -1;
     tabResults.push(`${t}:PASS(scroll=${kept})`);
+  }
+
+  // 4b. 回归校验：锤子「群成员信息(kick)」扫码轮询 dock:qun-poll 实际发出 qun/poll 并自动登录
+  if (typeof dock.startQunPoll === 'function') {
+    const stQ = dock.state();
+    stQ.tab = 'mute';
+    stQ.hammerSub = 'kick';
+    stQ.qunLogged = false;
+    stQ.qunQr = true;
+    dock.paint();
+    fetchOverride = (url) => {
+      const u = String(url || '');
+      if (u.includes('qun/poll') || u.includes('qun/status')) {
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, logged: true, uin: '10086', groups: [] }) });
+      }
+      const data = makeMockResponse(url);
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) });
+    };
+    net.reset();
+    dock.startQunPoll();
+    await advanceFakeTime(3500);
+    fetchOverride = null;
+    assert.ok((net.dump()['api/qqbot-settings/qun/poll'] || 0) >= 1, 'dock:qun-poll fires qun/poll on mute/kick');
+    assert.equal(stQ.qunLogged, true, 'dock:qun-poll transitions to logged=true');
+    assert.equal(dock.ticker.has('dock:qun-poll'), false, 'dock:qun-poll self-removes after login');
+  }
+
+  // 4c. 回归校验：dock:broadcast 后台推进时在 chat 页签不重绘 chat，且任务完成后自动摘除
+  if (typeof dock.startBroadcastAdvance === 'function') {
+    const stB = dock.state();
+    stB.bcTasks = [{ task_id: 't1', state: 'sending', targets: [], results: {}, payload: { content: 'hi' } }];
+    dock.tab('chat');
+    await advanceFakeTime(30);
+    net.reset();
+    dock.startBroadcastAdvance();
+    await advanceFakeTime(4500);
+    assert.ok((net.dump()['api/qqbot-settings/group/broadcast/list'] || 0) >= 1, 'dock:broadcast advances active task');
+    assert.equal(net.dump()['api/qqbot-settings/chat/history'] || 0, 0, 'dock:broadcast does NOT repaint chat tab');
+    assert.equal(dock.ticker.has('dock:broadcast'), false, 'dock:broadcast self-removes once tasks finish');
   }
 
   // 5. 测「dock 打开停留 60 秒」网络计数
@@ -325,6 +371,89 @@ async function run() {
     await dock.apiPost('accounts', { noop: 1 });
     await dock.apiR('accounts');
     assert.equal(net.dump()['api/qqbot-settings/accounts'], 3, 'POST invalidates cache (1 GET + 1 POST + 1 GET)');
+
+    // 回归：apiClearCache() 必须作废未登记在 _epoch 里的首轮在途 GET
+    let resolveVis;
+    let visCalls = 0;
+    fetchOverride = (url) => {
+      if (String(url).includes('visibility')) {
+        visCalls++;
+        if (visCalls === 1) {
+          return new Promise((res) => { resolveVis = () => res({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, v: 'old' }) }); });
+        }
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, v: 'new' }) });
+      }
+      const data = makeMockResponse(url);
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) });
+    };
+    const pOldVis = dock.apiR('visibility');
+    dock.apiClearCache();
+    resolveVis();
+    await pOldVis;
+    const pNewVis = await dock.apiR('visibility');
+    assert.equal(visCalls, 2, 'apiClearCache prevents unrecorded-root in-flight GET from poisoning cache');
+    assert.equal(pNewVis.data.v, 'new', 'fresh visibility fetched after apiClearCache');
+
+    // 回归：写操作后立刻 GET 不得复用写前在途 Promise；且 HTTP 200 ok:false 不入缓存
+    let resolvePreWrite;
+    let memCalls = 0;
+    fetchOverride = (url, opts) => {
+      const u = String(url || '');
+      if (opts && opts.method === 'POST') return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true }) });
+      if (u.includes('group/members_local')) {
+        memCalls++;
+        if (memCalls === 1) {
+          return new Promise((res) => { resolvePreWrite = () => res({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, members: [{ mid: 'OLD' }] }) }); });
+        }
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, members: [{ mid: 'NEW' }] }) });
+      }
+      if (u.includes('qun/members')) {
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: false, error: 'cookie expired' }) });
+      }
+      const data = makeMockResponse(url);
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) });
+    };
+    const pPre = dock.apiR('group/members_local', 'gid=G1');
+    const pPost = dock.apiPost('group/mute', { gid: 'G1' });
+    const pAfter = dock.apiR('group/members_local', 'gid=G1', { ttl: 0 });
+    assert.notEqual(pPre, pAfter, 'post-write GET must NOT join pre-write in-flight promise');
+    resolvePreWrite();
+    const [rPre, , rAfter] = await Promise.all([pPre, pPost, pAfter]);
+    assert.equal(rPre.data.members[0].mid, 'OLD');
+    assert.equal(rAfter.data.members[0].mid, 'NEW');
+    net.reset();
+    await dock.apiR('qun/members', 'gc=1');
+    await dock.apiR('qun/members', 'gc=1');
+    assert.equal(net.dump()['api/qqbot-settings/qun/members'], 2, 'HTTP 200 ok:false must NOT be cached');
+    fetchOverride = null;
+
+    // 回归：loadJoins 切群后旧请求失败不得覆盖新群成功列表
+    let resolveJoinA;
+    const stJ = dock.state();
+    stJ.ns = 'im-qqbot-2';
+    dock.tab('join');
+    fetchOverride = (url) => {
+      const u = String(url || '');
+      if (u.includes('gid=GA')) {
+        return new Promise((res) => { resolveJoinA = () => res({ ok: false, status: 500, json: () => Promise.resolve({ error: 'old-fail' }) }); });
+      }
+      if (u.includes('gid=GB')) {
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, list: [{ member_openid: 'UB', username: 'Bob', apply_source: 'apply' }] }) });
+      }
+      const data = makeMockResponse(url);
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) });
+    };
+    stJ.gid = 'GA';
+    dock.loadJoins(true);
+    stJ.gid = 'GB';
+    dock.loadJoins(true);
+    await flushMicrotasks(8);
+    resolveJoinA();
+    await flushMicrotasks(8);
+    assert.equal(stJ.joinsErrObj, null, 'stale group A error ignored after group B succeeded');
+    assert.equal(stJ.joins.length, 1, 'group B joins preserved');
+    assert.equal(stJ.joins[0].username, 'Bob');
+    fetchOverride = null;
 
     // 500 → chat server error; 401 → join auth error; reject → mute network error
     const st = dock.state();
@@ -445,11 +574,25 @@ async function run() {
     }
     assert.ok(chatBox2.children.length <= 502, `after paging up, chat DOM children <= 502 (got ${chatBox2.children.length})`);
     assert.equal(st.chatHasNewer, true, 'chatHasNewer set after trimming newest end');
-    // 在底部触发 loadChatNewer，验证从最旧端裁剪并更新 chatOldest
+    // 回归：不在底部且 chatHasNewer 已为 true 时，loadChatNewer 不得裁剪或拽回底部
+    const oldestBeforeMid = st.chatOldest;
+    const lastSeqBeforeMid = st.chatItems[st.chatItems.length - 1].seq;
+    Object.defineProperty(chatBox2, 'scrollHeight', { configurable: true, value: 5000 });
+    Object.defineProperty(chatBox2, 'clientHeight', { configurable: true, value: 300 });
+    chatBox2.scrollTop = 1000;
+    dock.loadChatNewer();
+    await flushMicrotasks(8);
+    assert.equal(st.chatOldest, oldestBeforeMid, 'not-at-bottom loadChatNewer keeps chatOldest intact');
+    assert.equal(st.chatItems[st.chatItems.length - 1].seq, lastSeqBeforeMid, 'not-at-bottom loadChatNewer keeps items intact');
+    assert.equal(chatBox2.scrollTop, 1000, 'not-at-bottom loadChatNewer preserves scrollTop');
+    // 回到顶部→滑到底部再触发 loadChatNewer，验证从最旧端裁剪并推进 chatOldest 和尾部 seq
+    chatBox2.scrollTop = 4700;
     dock.loadChatNewer();
     await flushMicrotasks(8);
     assert.ok(st.chatItems.length <= 500, 'chatItems <= 500 after loadChatNewer');
     assert.equal(st.chatOldest, st.chatItems[0].seq, 'chatOldest updated to first retained seq');
+    assert.ok(st.chatOldest > oldestBeforeMid, `at-bottom loadChatNewer advances chatOldest (${oldestBeforeMid} -> ${st.chatOldest})`);
+    assert.ok(st.chatItems[st.chatItems.length - 1].seq > lastSeqBeforeMid, 'at-bottom loadChatNewer advances tail seq');
     fetchOverride = null;
   }
 
@@ -457,10 +600,14 @@ async function run() {
   if (typeof dock.onVV === 'function') {
     const origVV = win.visualViewport;
     win.innerHeight = 800;
-    win.visualViewport = { height: 500, offsetTop: 0, addEventListener() {}, removeEventListener() {} };
+    win.visualViewport = { height: 500, offsetTop: 0, scale: 1, addEventListener() {}, removeEventListener() {} };
     dock.onVV();
     assert.equal(panel.style.getPropertyValue('--qqs-kb'), '300px', 'onVV sets --qqs-kb = 300px');
-    win.visualViewport = { height: 800, offsetTop: 0, addEventListener() {}, removeEventListener() {} };
+    // 回归：双指缩放（scale !== 1）不得误判为软键盘
+    win.visualViewport = { height: 500, offsetTop: 0, scale: 1.8, addEventListener() {}, removeEventListener() {} };
+    dock.onVV();
+    assert.equal(panel.style.getPropertyValue('--qqs-kb'), '0px', 'onVV ignores pinch-zoom scale > 1');
+    win.visualViewport = { height: 800, offsetTop: 0, scale: 1, addEventListener() {}, removeEventListener() {} };
     dock.onVV();
     assert.equal(panel.style.getPropertyValue('--qqs-kb'), '0px', 'onVV resets --qqs-kb = 0px');
     win.visualViewport = origVV;

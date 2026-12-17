@@ -62,6 +62,7 @@ window.__ModuleLoader__.load({
           tasks[id] = { every: every, run: run, when: when || null, last: Date.now(), busy: false }
           ensure()
         },
+        has: function (id) { return !!tasks[id] },
         remove: function (id) {
           delete tasks[id]
           if (!Object.keys(tasks).length && timer) { clearInterval(timer); timer = 0 }
@@ -121,7 +122,7 @@ window.__ModuleLoader__.load({
         h('div', { style: { fontSize: 34, marginBottom: 8, opacity: .5 } }, props.icon || '🕳'),
         h('div', { style: { fontSize: T.fsSm } }, props.text || '暂无数据'))
     }
-    // ★ P1-2：设置页统一错误/空态/骨架屏组件（与 dock 版 stateBox 共用 .qqs-state / .qqs-skel）
+    // ★ P1-2：设置页统一错误/空态/骨架屏组件（与 dock 版 stateBox 共用 .qqs-state / .qqs-skel；供 P2 设置页各子页错误态接入复用）
     function StateBox(props) {
       var kind = (props && props.kind) || 'empty'
       var M = {
@@ -232,7 +233,7 @@ window.__ModuleLoader__.load({
       function pick(c) { setOpen(false); setQ(''); props.onPick && props.onPick({ scope: c.scope, id: c.id, name: c.name || '' }) }
       function sheetItem(c, prefix) {
         var nm = c.name || String(c.id || '')
-        var initCh = nm ? String(nm).slice(0, 1) : (prefix === 'g' ? '群' : '私')
+        var initCh = nm ? (Array.from(String(nm))[0] || (prefix === 'g' ? '群' : '私')) : (prefix === 'g' ? '群' : '私')
         var tail = String(c.id || '').length > 6 ? '…' + String(c.id).slice(-6) : String(c.id || '')
         return h('div', { key: prefix + ':' + c.id, className: 'qqs-sheet-item', onClick: function () { pick(c) } },
           h('span', { className: 'qqs-sheet-ava' }, initCh),
@@ -1916,9 +1917,9 @@ window.__ModuleLoader__.load({
       }
       return h('div', { style: { position: 'fixed', inset: 0, background: V2('var(--qqs-overlay,#0009)', '#000c'), zIndex: 999, display: 'flex', alignItems: 'center', justifyContent: 'center' }, onClick: function () { props.onClose() } },
         h('div', { className: 'qqs-modal', style: { background: V2('var(--qqs-panel)', '#22252e'), color: V2('var(--qqs-text)', '#e8e8e8'), borderRadius: 12, padding: 14, maxWidth: 560, width: '92%', maxHeight: '88vh', overflow: 'auto' }, onClick: function (e) { e.stopPropagation() } },
-          h('div', { className: 'qqs-modal-head' },
+          QQS_V2 ? h('div', { className: 'qqs-modal-head' },
             h('span', { style: { fontWeight: 700, fontSize: 'var(--qqs-fs-lg,15px)' } }, '表情详情'),
-            h('button', { type: 'button', className: 'qqs-modal-x', onClick: function () { props.onClose() }, 'aria-label': '关闭' }, '✕')),
+            h('button', { type: 'button', className: 'qqs-modal-x', onClick: function () { props.onClose() }, 'aria-label': '关闭' }, '✕')) : null,
           h('img', { src: API_IMG + encodeURIComponent(it.id) + (lbDD ? '&dataDir=' + encodeURIComponent(lbDD) : ''), style: { maxWidth: '100%', maxHeight: '46vh', borderRadius: 8, display: 'block', margin: '0 auto', objectFit: 'contain' } }),
           h('p', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: V2('var(--qqs-text3)', '#999') } }, '图号 ' + it.id.slice(0, 8) + ' · ' + (LAYER_LABEL[it.layer] || it.layer) + ' · 用过 ' + (it.useCount || 0) + ' 次'),
           h('div', { style: { fontSize: 'var(--qqs-fs-md,13px)', margin: '4px 0' } }, '标签(逗号或空格分开都行,自动去重):'),
@@ -1976,9 +1977,9 @@ window.__ModuleLoader__.load({
       }
       return h('div', { style: { position: 'fixed', inset: 0, background: V2('var(--qqs-overlay,#0009)', '#000c'), zIndex: 999, display: 'flex', alignItems: 'center', justifyContent: 'center' }, onClick: function () { props.onClose() } },
         h('div', { className: 'qqs-modal', style: { background: V2('var(--qqs-panel)', '#22252e'), color: V2('var(--qqs-text)', '#e8e8e8'), borderRadius: 12, padding: 14, maxWidth: 520, width: '92%' }, onClick: function (e) { e.stopPropagation() } },
-          h('div', { className: 'qqs-modal-head' },
+          QQS_V2 ? h('div', { className: 'qqs-modal-head' },
             h('h3', { style: { margin: 0 } }, '导入表情包'),
-            h('button', { type: 'button', className: 'qqs-modal-x', onClick: function () { props.onClose() }, 'aria-label': '关闭' }, '✕')),
+            h('button', { type: 'button', className: 'qqs-modal-x', onClick: function () { props.onClose() }, 'aria-label': '关闭' }, '✕')) : h('h3', { style: { marginTop: 0 } }, '导入表情包'),
           h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' } },
             h('input', { className: 'qqs-inp', ref: fileInput, type: 'file', accept: 'image/*', multiple: true }),
             h('button', { className: 'qqs-btn', onClick: pickFiles }, '上传所选图片')),
@@ -3391,9 +3392,10 @@ window.__ModuleLoader__.load({
           })),
         copy ? h('div', { style: { position: 'fixed', inset: 0, background: V2('var(--qqs-overlay,#0009)', '#000c'), zIndex: 999, display: 'flex', alignItems: 'center', justifyContent: 'center' }, onClick: function () { if (!busy) setCopy(null) } },
           h('div', { className: 'qqs-modal', style: { background: V2('var(--qqs-panel)', '#22252e'), color: V2('var(--qqs-text)', '#e8e8e8'), borderRadius: 12, padding: 14, maxWidth: 460, width: '92%' }, onClick: function (e) { e.stopPropagation() } },
-            h('div', { className: 'qqs-modal-head' },
+            QQS_V2 ? h('div', { className: 'qqs-modal-head' },
               h('h3', { style: { margin: 0 } }, copy.fromStandard ? '从标准模式新建预设' : '复制预设: ' + copy.sourceId),
-              h('button', { type: 'button', className: 'qqs-modal-x', onClick: function () { if (!busy) setCopy(null) }, 'aria-label': '关闭' }, '✕')),
+              h('button', { type: 'button', className: 'qqs-modal-x', onClick: function () { if (!busy) setCopy(null) }, 'aria-label': '关闭' }, '✕'))
+              : h('h3', { style: { marginTop: 0 } }, copy.fromStandard ? '从标准模式新建预设' : '复制预设: ' + copy.sourceId),
             inputRow('预设 id(=新文件夹名, 字母/数字开头, 可含 - _): ', h('input', { className: 'qqs-inp', style: { width: '100%', boxSizing: 'border-box' }, value: copyId, onChange: function (e) { setCopyId(e.target.value) }, placeholder: '如 my-girl-2' })),
             inputRow('人设名(显示用, 中文随意): ', h('input', { className: 'qqs-inp', style: { width: '100%', boxSizing: 'border-box' }, value: copyName, onChange: function (e) { setCopyName(e.target.value) }, placeholder: '如 我的二号人格' })),
             h('div', { className: 'qqs-modal-foot', style: { textAlign: 'right', marginTop: 10 } },
@@ -3401,16 +3403,17 @@ window.__ModuleLoader__.load({
               h('button', { className: 'qqs-btn', onClick: doCopy, disabled: busy === 'copy' }, '生成新预设')))) : null,
         editP ? h('div', { style: { position: 'fixed', inset: 0, background: V2('var(--qqs-overlay,#0009)', '#000c'), zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center' }, onClick: function () { if (!editBusy) setEditP(null) } },
           h('div', { className: 'qqs-modal', style: { background: V2('var(--qqs-panel)', '#1f232b'), color: V2('var(--qqs-text)', '#e8e8e8'), borderRadius: 12, padding: 14, maxWidth: 760, width: '94%', maxHeight: '88vh', display: 'flex', flexDirection: 'column' }, onClick: function (e) { e.stopPropagation() } },
-            h('div', { className: 'qqs-modal-head' },
+            QQS_V2 ? h('div', { className: 'qqs-modal-head' },
               h('h3', { style: { margin: 0 } }, '✏️ 人格编辑器 — ' + editP.name + ' (' + editP.id + ')'),
-              h('button', { type: 'button', className: 'qqs-modal-x', onClick: function () { if (!editBusy) setEditP(null) }, 'aria-label': '关闭' }, '✕')),
+              h('button', { type: 'button', className: 'qqs-modal-x', onClick: function () { if (!editBusy) setEditP(null) }, 'aria-label': '关闭' }, '✕'))
+              : h('h3', { style: { marginTop: 0 } }, '✏️ 人格编辑器 — ' + editP.name + ' (' + editP.id + ')'),
             h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', margin: '2px 0 6px', flexWrap: 'wrap' } },
               h('label', { style: { fontSize: 'var(--qqs-fs-md,13px)' } }, '文件: '),
               h('select', { className: 'qqs-inp', style: { padding: '4px 8px', color: 'var(--qqs-text,#1f2329)', maxWidth: 360 }, value: editFile, onChange: function (e) { pickEditFile(e.target.value) } },
                 editFiles.map(function (fl) { return h('option', { key: fl.name, value: fl.name }, fl.name + ' (' + Math.max(1, Math.ceil(fl.size / 1024)) + 'KB)') })),
               h('span', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: editP.writable === false ? V2('var(--qqs-warn)', '#ffa94d') : V2('var(--qqs-success)', '#7fd8a8') } }, editP.writable === false ? '🔒 只读(内置预设, 请先复制一份再改)' : (editP.writable ? '✅ 可编辑(你的副本)' : '⏳ 读取权限中…'))),
             h('p', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: V2('var(--qqs-text3)', '#9fb0c9'), margin: '2px 0 6px' } }, '提示: agent.cordis.yml 里 persona 插件 config.text 就是人设正文; 直接整文件编辑, 保存后新会话生效。'),
-            h('textarea', { className: 'qqs-inp', style: { width: '100%', boxSizing: 'border-box', flex: 1, minHeight: 300, fontFamily: 'ui-monospace,Consolas,monospace', fontSize: 'var(--qqs-fs-sm,12px)', lineHeight: 1.5, color: 'var(--qqs-text,#1f2329)', whiteSpace: 'pre', resize: 'vertical', background: V2('var(--qqs-input)', '#fff') }, value: editContent, readOnly: editP.writable === false, spellCheck: false, onChange: function (e) { setEditContent(e.target.value) } }),
+            h('textarea', { className: 'qqs-inp', style: { width: '100%', boxSizing: 'border-box', flex: 1, minHeight: 300, fontFamily: 'ui-monospace,Consolas,monospace', fontSize: 'var(--qqs-fs-sm,12px)', lineHeight: 1.5, color: 'var(--qqs-text,#1f2329)', whiteSpace: 'pre', resize: 'vertical', background: V2('var(--qqs-input, var(--qqs-card-solid, #fff))', '#fff') }, value: editContent, readOnly: editP.writable === false, spellCheck: false, onChange: function (e) { setEditContent(e.target.value) } }),
             (editMsg ? h('p', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: V2('var(--qqs-warn)', '#ffa94d'), margin: '4px 0' } }, editMsg) : null),
             h('div', { className: 'qqs-modal-foot', style: { textAlign: 'right', marginTop: 8 } },
               h('button', { className: 'qqs-btn', onClick: function () { if (!editBusy) setEditP(null) }, style: { marginRight: 8 } }, '关闭'),
@@ -3418,9 +3421,10 @@ window.__ModuleLoader__.load({
         : null,
         bind ? h('div', { style: { position: 'fixed', inset: 0, background: V2('var(--qqs-overlay,#0009)', '#000c'), zIndex: 999, display: 'flex', alignItems: 'center', justifyContent: 'center' } },
           h('div', { className: 'qqs-modal', style: { background: V2('var(--qqs-panel)', '#22252e'), color: V2('var(--qqs-text)', '#e8e8e8'), borderRadius: 12, padding: 14, maxWidth: 620, width: '94%' }, onClick: function (e) { e.stopPropagation() } },
-            h('div', { className: 'qqs-modal-head' },
+            QQS_V2 ? h('div', { className: 'qqs-modal-head' },
               h('h3', { style: { margin: 0 } }, bind.status === 'error' ? '绑定失败' : '扫码绑定 QQ 机器人'),
-              h('button', { type: 'button', className: 'qqs-modal-x', onClick: cancelBind, 'aria-label': '关闭' }, '✕')),
+              h('button', { type: 'button', className: 'qqs-modal-x', onClick: cancelBind, 'aria-label': '关闭' }, '✕'))
+              : h('h3', { style: { marginTop: 0 } }, bind.status === 'error' ? '绑定失败' : '扫码绑定 QQ 机器人'),
             bind.status === 'error'
               ? h('p', { style: { color: V2('var(--qqs-warn)', '#ffa94d') } }, '失败: ' + (bind.error || '未知'))
               : h('div', null,
@@ -3479,7 +3483,7 @@ var QQS_V2_CSS = [
   '--qqs-warn:#b86200;--qqs-warn-bg:#d9770614;--qqs-warn-border:#d9770640;',
   '--qqs-text3:#6b7280;--qqs-chat-bg:#f5f6f8;--qqs-scroll:#d3d7dd;--qqs-link:#1a66d6;',
   '--qqs-file-bg:#f0f6ff;--qqs-file-border:#cfe0fa;--qqs-file-fg:#2b6bd8;--qqs-at-hover:#eef3ff;',
-  '--qqs-fs-xs:12px;--qqs-fs-sm:12.5px;--qqs-fs-md:13px;--qqs-fs-lg:15px;--qqs-fs-xl:18px;--qqs-hit:30px;--qqs-pad-page:14px 16px;--qqs-pad-card:10px 14px;',
+  '--qqs-fs-xs:12px;--qqs-fs-sm:12.5px;--qqs-fs-md:13px;--qqs-fs-lg:15px;--qqs-fs-xl:18px;--qqs-hit:30px;--qqs-r-md:10px;--qqs-pad-page:14px 16px;--qqs-pad-card:10px 14px;',
   '--qqs-focus:0 0 0 3px #6b5ae640;--qqs-shadow-2:0 12px 40px rgba(42,30,122,.18);--qqs-overlay:#0009;--qqs-switch-off:#c9ced6}',
   'body[data-ds-dark-theme]{--qqs-primary-fg:#b4a9ff;--qqs-primary-bg:#6b5ae633;--qqs-primary-border:#6b5ae6a6;',
   '--qqs-danger:#ff6b6f;--qqs-danger-bg:#ff6b6f1f;--qqs-danger-border:#ff6b6f55;',
@@ -3691,7 +3695,7 @@ var QQS_V2_CSS = [
   '@media (max-width:599px){.qqs-ext{padding:12px!important}.qqs-mk-proxy{max-width:none!important;flex:1 1 160px}}',
   '#qqs-dock-panel .dk-grip{display:none}',
   '@media (max-width:599px){',
-  '#qqs-dock-panel:not(.dk-full){left:0!important;right:0!important;bottom:var(--qqs-kb,0px)!important;top:auto!important;width:100%!important;max-width:100%!important;max-height:calc(85vh - var(--qqs-kb,0px))!important;max-height:calc(85dvh - var(--qqs-kb,0px))!important;border-radius:16px 16px 0 0!important;border-bottom:none!important;transform:translateY(var(--qqs-sheet-dy,0px));transition:transform .18s ease-out}',
+  '#qqs-dock-panel:not(.dk-full){left:0!important;right:0!important;bottom:var(--qqs-kb,0px)!important;top:auto!important;width:100%!important;max-width:100%!important;max-height:max(120px,calc(85vh - var(--qqs-kb,0px)))!important;max-height:max(120px,calc(85dvh - var(--qqs-kb,0px)))!important;border-radius:16px 16px 0 0!important;border-bottom:none!important;transform:translateY(var(--qqs-sheet-dy,0px));transition:transform .18s ease-out}',
   '#qqs-dock-panel.dk-dragging{transition:none!important}',
   '#qqs-dock-panel:not(.dk-full) .dk-grip{display:flex;flex:1 0 100%;justify-content:center;align-items:center;padding:6px 0 4px;margin:-4px 0 2px;touch-action:none;cursor:grab}',
   '#qqs-dock-panel:not(.dk-full) .dk-grip::before{content:"";width:40px;height:5px;border-radius:3px;background:var(--qqs-border)}',
@@ -3725,7 +3729,7 @@ var QQS_V2_CSS = [
   '.qqs-modal-x{flex:none;width:36px;height:36px;min-width:36px;min-height:36px;border:none;border-radius:8px;background:transparent;color:var(--qqs-text2);font-size:18px;line-height:1;cursor:pointer;display:inline-flex;align-items:center;justify-content:center}',
   '@media (hover:hover){.qqs-modal-x:hover{background:var(--qqs-card-solid);color:var(--qqs-text)}}',
   '.qqs-sheet-mask{position:fixed;inset:0;z-index:1100;background:var(--qqs-overlay,#0009);display:flex;align-items:flex-end;justify-content:center}',
-  '.qqs-sheet{width:100%;max-height:75dvh;background:var(--qqs-panel);color:var(--qqs-text);border-radius:16px 16px 0 0;padding:8px 14px calc(12px + env(safe-area-inset-bottom,0px));box-sizing:border-box;display:flex;flex-direction:column;gap:8px;box-shadow:var(--qqs-shadow-2)}',
+  '.qqs-sheet{width:100%;max-height:75vh;max-height:75dvh;background:var(--qqs-panel);color:var(--qqs-text);border-radius:16px 16px 0 0;padding:8px 14px calc(12px + env(safe-area-inset-bottom,0px));box-sizing:border-box;display:flex;flex-direction:column;gap:8px;box-shadow:var(--qqs-shadow-2)}',
   '.qqs-sheet-grip{width:40px;height:5px;border-radius:3px;background:var(--qqs-border);margin:2px auto 0}',
   '.qqs-sheet-head{display:flex;align-items:center;justify-content:space-between;gap:8px}',
   '.qqs-sheet-search{width:100%!important;box-sizing:border-box;min-height:44px;font-size:16px!important;padding:8px 12px!important}',
@@ -3742,10 +3746,10 @@ var QQS_V2_CSS = [
   '.qqs-dt table,.qqs-dt tbody,.qqs-dt tr,.qqs-dt td{display:block!important;width:100%!important;box-sizing:border-box}',
   '.qqs-dt thead{display:none}',
   '.qqs-dt tr{border:1px solid var(--qqs-border);border-radius:var(--qqs-r-md,10px);margin:0 0 10px;padding:6px 12px;background:var(--qqs-card)!important}',
-  '.qqs-dt td{display:flex!important;justify-content:space-between;align-items:center;gap:12px;padding:8px 0!important;border-bottom:1px solid var(--qqs-border-light)!important}',
+  '.qqs-dt td{display:flex!important;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px 12px;padding:8px 0!important;border-bottom:1px solid var(--qqs-border-light)!important}',
   '.qqs-dt td:last-child{border-bottom:none!important}',
   '.qqs-dt td::before{content:attr(data-label);color:var(--qqs-text3);font-size:var(--qqs-fs-sm,12px);flex:none}',
-  '.qqs-modal{position:fixed!important;inset:0!important;max-width:none!important;width:100%!important;max-height:none!important;height:100dvh;border-radius:0!important;display:flex!important;flex-direction:column;padding:calc(12px + env(safe-area-inset-top,0px)) 16px calc(12px + env(safe-area-inset-bottom,0px))!important;overflow:auto;box-sizing:border-box}',
+  '.qqs-modal{position:fixed!important;inset:0!important;max-width:none!important;width:100%!important;max-height:none!important;height:100vh;height:100dvh;border-radius:0!important;display:flex!important;flex-direction:column;padding:calc(12px + env(safe-area-inset-top,0px)) 16px calc(12px + env(safe-area-inset-bottom,0px))!important;overflow:auto;box-sizing:border-box}',
   '.qqs-modal .qqs-modal-foot{position:sticky;bottom:0;background:inherit;padding-top:10px;margin-top:auto!important;display:flex!important;gap:10px;flex-wrap:wrap}',
   '.qqs-modal .qqs-modal-foot>*{flex:1;min-height:44px;margin-right:0!important}',
   '.qqs-2col>*{flex:1 1 100%!important;min-width:0!important;max-width:none!important}',
@@ -4127,6 +4131,10 @@ function ensureV2Css() {
         //   它们还在每 10s / 1.5s / N 秒地打接口、改已经不存在的节点（纯白跑 + 占请求）。
         //   `state.lmBusy` 也要复位，否则重开面板时防重入锁还锁着 → 评分区一直"加载中"。
         try {
+          if (panel) {
+            panel.classList.remove('dk-dragging')
+            panel.style.setProperty('--qqs-sheet-dy', '0px')
+          }
           qqsTicker.remove('dock:scores')
           qqsTicker.remove('dock:qun-poll')
           if (state.lmReloadTimer) { clearTimeout(state.lmReloadTimer); state.lmReloadTimer = null }
@@ -4141,9 +4149,9 @@ function ensureV2Css() {
         if (!panel) {
           panel = document.createElement('div')
           panel.id = 'qqs-dock-panel'
-          // ★ P1-2：统一错误状态框动作委托（重试 / 刷新页面 / 复制详情）
+          // ★ P1-2：统一错误状态框动作委托（仅限 .qqs-state 内按钮，避免未来与面板其他 data-act 冲突）
           panel.addEventListener('click', function (e) {
-            var btn = e.target && e.target.closest ? e.target.closest('[data-act]') : null
+            var btn = e.target && e.target.closest ? e.target.closest('.qqs-state [data-act]') : null
             if (!btn) return
             var act = btn.getAttribute('data-act')
             if (act === 'reload') {
@@ -4197,6 +4205,7 @@ function ensureV2Css() {
         lastBallRect = { left: wr.left, top: wr.top, right: wr.right, bottom: wr.bottom, width: wr.width, height: wr.height }
         ball.style.display = 'none'
         panel.style.display = 'flex'
+        panel.classList.remove('dk-dragging')
         panel.style.left = 'auto'; panel.style.top = 'auto'; panel.style.right = 'auto'; panel.style.bottom = 'auto'
         try { panel.style.setProperty('--qqs-sheet-dy', '0px') } catch (e) {}
         renderPanel()
@@ -4237,11 +4246,15 @@ function ensureV2Css() {
       }
       window.addEventListener('resize', onDockResize)
       window.addEventListener('orientationchange', onDockResize)
-      // ★ P1-5：手机软键盘避让（adjustPan / 悬浮键盘时 visualViewport.height 缩小，同步写入 --qqs-kb）
+      // ★ P1-5：手机软键盘避让（adjustPan / 悬浮键盘时 visualViewport.height 缩小，同步写入 --qqs-kb；忽略双指缩放）
       var onVV = function () {
         try {
           var vv = window.visualViewport
           if (!vv || !panel || !open) return
+          if (vv.scale && Math.abs(vv.scale - 1) > 0.05) {
+            panel.style.setProperty('--qqs-kb', '0px')
+            return
+          }
           var kb = Math.max(0, Math.round(window.innerHeight - vv.height - (vv.offsetTop || 0)))
           panel.style.setProperty('--qqs-kb', kb + 'px')
           if (kb > 0) {
@@ -4259,8 +4272,8 @@ function ensureV2Css() {
         }
       } catch (e) { /* ignore */ }
       function esc(v) { return String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;') }
-      // ★ P1-2：请求合并（_inflight）+ 只读 GET 短期缓存（_cache）+ 代际防陈旧回填（_epoch）+ 结构化错误（apiR）
-      var _inflight = new Map(), _cache = new Map(), _lastErr = {}, _epoch = {}
+      // ★ P1-2：请求合并（_inflight，带代际隔离）+ 只读 GET 短期缓存（_cache）+ 全局/分根代际防陈旧回填 + 结构化错误（apiR）
+      var _inflight = new Map(), _cache = new Map(), _lastErr = {}, _epoch = {}, _globalEpoch = 0
       var API_TTL = {
         'accounts': 30e3,
         'group/accounts': 30e3,
@@ -4275,15 +4288,27 @@ function ensureV2Css() {
         //   qun/status / qun/poll / group/join-summary / chat/history / group/join_requests / group/mute_state
       }
       function apiEpoch(root) { return _epoch[root] || 0 }
+      function cloneCachedRes(r) {
+        if (!r || !r.data || typeof r.data !== 'object') return r
+        try { return Object.assign({}, r, { data: JSON.parse(JSON.stringify(r.data)) }) } catch (e) { return r }
+      }
+      function matchApiPrefix(url, prefix) {
+        var full = 'api/qqbot-settings/' + prefix
+        return url === full || url.indexOf(full + '?') === 0 || url.indexOf(full + '/') === 0
+      }
       function apiR(path, q, opt) {
         var url = 'api/qqbot-settings/' + path + (q ? '?' + q : '')
         var ttl = opt && opt.ttl != null ? opt.ttl : (API_TTL[path] || 0)
         if (path === 'group/broadcast/list' && /(^|&)noadvance=1(&|$)/.test(q || '') === false) ttl = 0
-        var hit = _cache.get(url)
-        if (ttl && hit && Date.now() - hit.at < ttl) return Promise.resolve(hit.r)
-        if (_inflight.has(url)) return _inflight.get(url)
-        var root = path.split('/')[0]
+        var root = String(path || '').split('/')[0]
         var myEpoch = apiEpoch(root)
+        var myGlobalEpoch = _globalEpoch
+        var hit = _cache.get(url)
+        if (ttl && hit && Date.now() - hit.at < ttl) return Promise.resolve(cloneCachedRes(hit.r))
+        var inf = _inflight.get(url)
+        // 只复用同代际的在途请求：写操作/切账号后的刷新绝不合并到写前旧 Promise
+        if (inf && inf.epoch === myEpoch && inf.gEpoch === myGlobalEpoch) return inf.p
+        var entry = { p: null, epoch: myEpoch, gEpoch: myGlobalEpoch }
         var p = fetch(url).then(function (res) {
           return res.json().catch(function () { return null }).then(function (j) {
             if (res.ok) return { ok: true, data: j, status: res.status }
@@ -4291,24 +4316,32 @@ function ensureV2Css() {
           })
         }).catch(function (e) { return { ok: false, err: 'network', status: 0, message: e && e.message ? String(e.message) : '', url: url } })
           .then(function (r) {
-            _inflight.delete(url)
-            if (r.ok && ttl && apiEpoch(root) === myEpoch) _cache.set(url, { at: Date.now(), r: r })
+            if (_inflight.get(url) === entry) _inflight.delete(url)
+            // 仅 HTTP ok、JSON 解析成功、业务未显式 ok:false、且局部与全局代际均未变化时回填缓存
+            if (r.ok && r.data != null && r.data.ok !== false && ttl && apiEpoch(root) === myEpoch && _globalEpoch === myGlobalEpoch) {
+              _cache.set(url, { at: Date.now(), r: cloneCachedRes(r) })
+            }
             if (!r.ok) _lastErr[path] = r; else delete _lastErr[path]
             return r
           })
-        _inflight.set(url, p)
+        entry.p = p
+        _inflight.set(url, entry)
         return p
       }
       function api(path, q, opt) {
         return apiR(path, q, opt).then(function (r) { return r.ok ? r.data : null })
       }
       function apiInvalidate(prefix) {
-        var full = 'api/qqbot-settings/' + prefix
-        _cache.forEach(function (_, k) { if (k.indexOf(full) === 0) _cache.delete(k) })
-        _epoch[prefix] = apiEpoch(prefix) + 1
+        var pfx = String(prefix || '')
+        var root = pfx.split('/')[0]
+        _cache.forEach(function (_, k) { if (matchApiPrefix(k, pfx)) _cache.delete(k) })
+        _inflight.forEach(function (_, k) { if (matchApiPrefix(k, pfx)) _inflight.delete(k) })
+        _epoch[root] = apiEpoch(root) + 1
       }
       function apiClearCache() {
         _cache.clear()
+        _inflight.clear()
+        _globalEpoch += 1
         Object.keys(_epoch).forEach(function (k) { _epoch[k] = (_epoch[k] || 0) + 1 })
       }
       function apiPost(path, body) {
@@ -5263,8 +5296,10 @@ function ensureV2Css() {
         ]).then(function () { return loadAffinity() })
           .then(function () { state.lmBusy = false; if (open && state.tab === 'session') paintBody() })
           .catch(function () { state.lmBusy = false; if (open && state.tab === 'session') paintBody() })
-        // 每 10 秒局部刷新一次评分列表(只换 #dk-vs-box 内容, 不整块重绘 → 不闪；经 qqsTicker 统一调度)
-        qqsTicker.add('dock:scores', 10000, refreshScoreList, function () { return open && state.tab === 'session' })
+        // 每 10 秒局部刷新一次评分列表(只换 #dk-vs-box 内容, 不整块重绘 → 不闪；经 qqsTicker 统一调度，已注册时不重置倒计时)
+        if (!qqsTicker.has('dock:scores')) {
+          qqsTicker.add('dock:scores', 10000, refreshScoreList, function () { return open && state.tab === 'session' })
+        }
         if (state.vsOpen) loadValueSamplesEditor()   // 重绘后把编辑区内容补回来(展开状态已存 state)
       }
       // 保存(全量 patch 合并: settings update 是全量语义, 不能只发单字段)
@@ -5546,20 +5581,25 @@ function ensureV2Css() {
           else { var h7 = panel ? panel.querySelector('#dk-out-hint') : null; if (h7) h7.textContent = '保存失败: 无法读取当前设置' }
         }).catch(function () { var h8 = panel ? panel.querySelector('#dk-out-hint') : null; if (h8) h8.textContent = '保存失败: 读取异常' })
       }
+      var _groupsReqSeq = 0, _c2csReqSeq = 0, _joinsReqSeq = 0, _mutesReqSeq = 0, _qunMemReqSeq = 0
       function refreshAll(force) {
         loadGroups(force); loadC2cs(force)
       }
       function loadGroups(force) {
+        var reqSeq = ++_groupsReqSeq
+        var reqNs = state.ns || ''
         state.groups = []
         state.rosterErrObj = null
-        var q = state.ns ? 'ns=' + encodeURIComponent(state.ns) : ''
+        var q = reqNs ? 'ns=' + encodeURIComponent(reqNs) : ''
         apiR('group/accounts', q, force ? { ttl: 0 } : undefined).then(function (r) {
+          if (reqSeq !== _groupsReqSeq || (state.ns || '') !== reqNs) return
           if (!r.ok) {
             state.rosterErrObj = r
             state.groups = []
             paintBody()
             return
           }
+          state.rosterErrObj = null
           var d = r.data
           state.groups = (d && Array.isArray(d.groups) ? d.groups : []).map(function (g) { return { gid: g.gid, name: g.name || '', from: g.from || '', lastAt: (g && g.lastAt) || 0 } })
           // 期望目标(wantPeer)命中则选中它, 否则回落第一个
@@ -5572,21 +5612,25 @@ function ensureV2Css() {
         })
       }
       function loadC2cs(force) {
+        var reqSeq = ++_c2csReqSeq
+        var reqNs = state.ns || ''
         var dd = curDataDir()
         state.c2cs = []
         if (!dd) { paintBody(); return }
         // 目标候选 = 真·私聊台账(known-chats scope=c2c, 即"与该机器人私聊过/开过会话"的人)。
         // ⚠️ 不能混入 group-members(群成员≠私聊对象: 群 member_openid 与 c2c openid 不同域,
         //    且 dsh 里一个 QQ 会话只绑定一个对象, 仅群里见过的人没有可私聊会话 → 发不出去)。
-        var qNs = state.ns ? ('?ns=' + encodeURIComponent(state.ns)) : ''
+        var qNs = reqNs ? ('?ns=' + encodeURIComponent(reqNs)) : ''
         var qDD = dd ? ('?dataDir=' + encodeURIComponent(dd)) : ''
         var opt = force ? { ttl: 0 } : undefined
         Promise.all([
           apiR('known-chats', qDD.replace('?', ''), opt),
           apiR('group/members_local', qNs.replace('?', ''), opt),
         ]).then(function (resList) {
+          if (reqSeq !== _c2csReqSeq || (state.ns || '') !== reqNs) return
           var r0 = resList[0], r1 = resList[1]
           if (!r0.ok && !state.groups.length) state.rosterErrObj = r0
+          else if (r0.ok) state.rosterErrObj = null
           var known = ((r0.ok && r0.data && r0.data.chats) || [])
           // 群成员表仅用于给同 id 的私聊对象补昵称(不同域通常不命中, 无副作用)
           var nameByMid = {}
@@ -6065,20 +6109,25 @@ function ensureV2Css() {
         return api('group/broadcast/list', qParts.join('&')).then(function (d) {
           if (d && d.ok && Array.isArray(d.tasks)) {
             state.bcTasks = d.tasks
-            if (silent !== true) paintBody()
+            // 仅在群发/台账页签可见时重绘，避免后台推进任务时每 3s 重建聊天/其他页签 DOM
+            if (silent !== true && open && (state.tab === 'broadcast' || state.tab === 'roster')) paintBody()
           }
         }).catch(function () {}).then(function () { bcTaskLoading = false })
       }
-      // 广播子页: 有活跃任务时自动推进(每 3s 一次, 直到无 queued/sending；关 dock 后若仍有活跃任务仍继续推进)
+      // 广播子页: 有活跃任务时自动推进(每 3s 一次, 直到无 queued/sending；关 dock 后若仍有活跃任务仍继续推进；全部结束后自动摘除)
       function startBroadcastAdvance() {
+        if (qqsTicker.has('dock:broadcast')) return
         qqsTicker.add('dock:broadcast', 3000, function () {
           var tasks = state.bcTasks || []
           var active = tasks.some(function (t) { return t.state === 'queued' || t.state === 'sending' })
           if (!active) { qqsTicker.remove('dock:broadcast'); return Promise.resolve() }
-          return loadBroadcastTasks(true, false)
-        }, function () {
-          var tasks = state.bcTasks || []
-          return tasks.some(function (t) { return t.state === 'queued' || t.state === 'sending' })
+          var needPaint = open && (state.tab === 'broadcast' || state.tab === 'roster')
+          return loadBroadcastTasks(true, !needPaint).then(function () {
+            var next = state.bcTasks || []
+            if (!next.some(function (t) { return t.state === 'queued' || t.state === 'sending' })) {
+              qqsTicker.remove('dock:broadcast')
+            }
+          })
         })
       }
       function bindBroadcastEvents() {
@@ -6324,16 +6373,21 @@ function ensureV2Css() {
         })
       }
       function loadJoins(force) {
+        var reqSeq = ++_joinsReqSeq
+        var reqNs = state.ns || ''
+        var reqGid = state.gid || ''
         state.joins = null; state.joinsErrObj = null; paintBody()
-        if (!state.gid) { state.joins = []; paintBody(); return }
-        var q = 'gid=' + encodeURIComponent(state.gid) + (state.ns ? '&ns=' + encodeURIComponent(state.ns) : '')
+        if (!reqGid) { state.joins = []; paintBody(); return }
+        var q = 'gid=' + encodeURIComponent(reqGid) + (reqNs ? '&ns=' + encodeURIComponent(reqNs) : '')
         apiR('group/join_requests', q, { ttl: 0 }).then(function (r) {
+          if (reqSeq !== _joinsReqSeq || (state.ns || '') !== reqNs || (state.gid || '') !== reqGid) return
           if (!r.ok) {
             state.joinsErrObj = r
             state.joins = []
             paintBody()
             return
           }
+          state.joinsErrObj = null
           var d = r.data
           state.joins = (d && d.ok && Array.isArray(d.list) ? d.list : []).map(function (j) { return { member_openid: j.member_openid, username: j.username || '(未知昵称)', verify: j.verify_human || (j.verify_info && (j.verify_info.verify_message || j.verify_info.method)) || '', risk: j.risk_tips || '', source: j.apply_source === 'invited' ? '被邀请' : '主动申请' } })
           paintBody()
@@ -6350,22 +6404,28 @@ function ensureV2Css() {
         })
       }
       function loadMutes(force) {
+        var reqSeq = ++_mutesReqSeq
+        var reqNs = state.ns || ''
+        var reqGid = state.gid || ''
         state.mutes = null; state.members = null; state.mutesErrObj = null; state.membersErrObj = null; paintBody()
-        if (!state.gid) { state.mutes = []; state.members = []; paintBody(); return }
-        var q = 'gid=' + encodeURIComponent(state.gid) + (state.ns ? '&ns=' + encodeURIComponent(state.ns) : '')
+        if (!reqGid) { state.mutes = []; state.members = []; paintBody(); return }
+        var q = 'gid=' + encodeURIComponent(reqGid) + (reqNs ? '&ns=' + encodeURIComponent(reqNs) : '')
         apiR('group/mute_state', q, { ttl: 0 }).then(function (r) {
+          if (reqSeq !== _mutesReqSeq || (state.ns || '') !== reqNs || (state.gid || '') !== reqGid) return
           if (!r.ok) {
             state.mutesErrObj = r
             state.mutes = []
             paintBody()
             return
           }
+          state.mutesErrObj = null
           var d = r.data
           var ms = (d && d.ok && d.data && Array.isArray(d.data.members) ? d.data.members : [])
           state.mutes = ms.map(function (m) { return { member_openid: m.member_openid, username: m.username || '', expire: m.mute_expire_at || '' } })
           paintBody()
         })
         apiR('group/members_local', q, force ? { ttl: 0 } : undefined).then(function (r) {
+          if (reqSeq !== _mutesReqSeq || (state.ns || '') !== reqNs || (state.gid || '') !== reqGid) return
           if (!r.ok) {
             state.membersErrObj = r
             state.members = []
@@ -6373,11 +6433,13 @@ function ensureV2Css() {
             paintBody()
             return
           }
+          state.membersErrObj = null
           var d = r.data
           state.members = (d && d.ok && Array.isArray(d.members) ? d.members : []).map(function (m) { return { mid: m.mid, name: m.name || '' } })
           state.membersLoading = false
           paintBody()
         }).catch(function () {
+          if (reqSeq !== _mutesReqSeq || (state.ns || '') !== reqNs || (state.gid || '') !== reqGid) return
           state.membersLoading = false
           paintBody()
         })
@@ -6421,6 +6483,7 @@ function ensureV2Css() {
           var _gDrag = null
           grip.addEventListener('pointerdown', function (e) {
             if (e.button && e.button !== 0) return
+            e.stopPropagation()
             _gDrag = { y0: e.clientY, dy: 0, id: e.pointerId }
             panel.classList.add('dk-dragging')
             try { if (grip.setPointerCapture) grip.setPointerCapture(e.pointerId) } catch (err) {}
@@ -6430,16 +6493,17 @@ function ensureV2Css() {
             _gDrag.dy = Math.max(0, Math.round(e.clientY - _gDrag.y0))
             panel.style.setProperty('--qqs-sheet-dy', _gDrag.dy + 'px')
           })
-          var _gEnd = function (cancel) {
+          var _gEnd = function (e, cancel) {
             if (!_gDrag) return
+            if (e && e.pointerId != null && _gDrag.id != null && e.pointerId !== _gDrag.id) return
             var dy = _gDrag.dy
             _gDrag = null
             panel.classList.remove('dk-dragging')
             panel.style.setProperty('--qqs-sheet-dy', '0px')
             if (!cancel && dy > 120) { closePanel(); ball.style.display = 'block' }
           }
-          grip.addEventListener('pointerup', function () { _gEnd(false) })
-          grip.addEventListener('pointercancel', function () { _gEnd(true) })
+          grip.addEventListener('pointerup', function (e) { _gEnd(e, false) })
+          grip.addEventListener('pointercancel', function (e) { _gEnd(e, true) })
         }
         var xb = h.querySelector('#dk-extnav')
         if (xb) xb.onclick = function (e) {
@@ -6571,7 +6635,7 @@ function ensureV2Css() {
           qqsTicker.remove('dock:scores')
           if (state.lmReloadTimer) { clearTimeout(state.lmReloadTimer); state.lmReloadTimer = null }
         }
-        if (state.tab !== 'hammer') {
+        if (state.tab !== 'mute' || state.hammerSub !== 'kick') {
           qqsTicker.remove('dock:qun-poll')
         }
         // 让模块级的 ensureDockExtTabs 能触发重绘（它拿不到这个闭包）
@@ -7579,6 +7643,7 @@ function ensureV2Css() {
       }
       function startQunPoll() {
         var pollNs = state.ns
+        if (qqsTicker.has('dock:qun-poll')) return
         qqsTicker.add('dock:qun-poll', 2500, function () {
           // ★ 4.4：账号已切走 → 立刻停轮询（否则 A 的扫码结果写进 B 的状态）
           if (state.ns !== pollNs || !state.qunQr) {
@@ -7594,7 +7659,7 @@ function ensureV2Css() {
               loadQunStatus(false); paintBody()
             }
           }).catch(function () { /* ignore */ })
-        }, function () { return open && state.tab === 'hammer' && state.qunQr && state.ns === pollNs })
+        }, function () { return open && state.tab === 'mute' && state.hammerSub === 'kick' && state.qunQr && state.ns === pollNs })
       }
       /**
        * 🥾 官方踢人的提交（2026-11-17）
@@ -7663,12 +7728,16 @@ function ensureV2Css() {
       }
       function loadQunMembers(force) {
         if (!state.qunGc) { state.qunMsg = '先选一个群'; paintBody(); return }
+        var reqSeq = ++_qunMemReqSeq
+        var reqNs = state.ns || ''
+        var reqGc = state.qunGc
         state.qunLoading = true
         state.qunMembersErrObj = null
         paintBody()
         // ⚠️ api(path, q) 的 q 是**字符串 query**，不是对象（传对象会变成 ?[object Object]）
-        var qs = 'gc=' + encodeURIComponent(state.qunGc) + '&q=' + encodeURIComponent(state.qunKw || '') + (state.ns ? '&ns=' + encodeURIComponent(state.ns) : '')
+        var qs = 'gc=' + encodeURIComponent(reqGc) + '&q=' + encodeURIComponent(state.qunKw || '') + (reqNs ? '&ns=' + encodeURIComponent(reqNs) : '')
         apiR('qun/members', qs, force ? { ttl: 0 } : undefined).then(function (r) {
+          if (reqSeq !== _qunMemReqSeq || (state.ns || '') !== reqNs || state.qunGc !== reqGc) return
           state.qunLoading = false
           if (!r.ok) {
             state.qunMembersErrObj = r
@@ -7677,6 +7746,7 @@ function ensureV2Css() {
             paintBody()
             return
           }
+          state.qunMembersErrObj = null
           var d = r.data
           if (d && d.ok) {
             state.qunMembers = d.members || []
@@ -7687,7 +7757,10 @@ function ensureV2Css() {
             state.qunMsg = (d && d.error) || '加载失败'
           }
           paintBody()
-        }).catch(function (e) { state.qunLoading = false; state.qunMsg = '异常: ' + e.message; paintBody() })
+        }).catch(function (e) {
+          if (reqSeq !== _qunMemReqSeq || (state.ns || '') !== reqNs || state.qunGc !== reqGc) return
+          state.qunLoading = false; state.qunMsg = '异常: ' + e.message; paintBody()
+        })
       }
 
       // ── 🧩 单会话工具精简（需求 A 正式版）：跟「📝 群守则」同款保护（就绪锁 / 序号 / 写链 / 草稿）──
@@ -8612,7 +8685,15 @@ function ensureV2Css() {
         if (reset) { state.chatItems = []; state.chatOldest = 0; state.chatHasNewer = false }
         var box = document.getElementById('dk-chat-box')
         var keep = 0
-        if (box && mode === 'more') keep = box.scrollHeight - box.scrollTop
+        var anchorInfo = null
+        if (box && mode === 'more') {
+          keep = box.scrollHeight - box.scrollTop
+          var prevFirstSeq = state.chatItems.length ? state.chatItems[0].seq : 0
+          if (prevFirstSeq) {
+            var aEl = box.querySelector('.dk-crow[data-seq="' + String(prevFirstSeq) + '"]')
+            anchorInfo = { seq: prevFirstSeq, offset: aEl ? (aEl.offsetTop - box.scrollTop) : 0, prepended: 0, trimmed: false }
+          }
+        }
         renderChatList() // 立即显示加载态
         var peerId = state.sendScope === 'c2c' ? state.sendTo : state.gid
         var q = 'ns=' + encodeURIComponent(state.ns) + '&scope=' + state.sendScope + '&peerId=' + encodeURIComponent(peerId) + '&limit=50'
@@ -8634,10 +8715,12 @@ function ensureV2Css() {
           if (mode === 'more') {
             var have = {}
             state.chatItems.forEach(function (x) { have[x.seq] = 1 })
-            var merged = list.filter(function (x) { return !have[x.seq] }).concat(state.chatItems)
+            var prep = list.filter(function (x) { return !have[x.seq] })
+            var merged = prep.concat(state.chatItems)
             var tr = trimChatBySeq(merged, CHAT_CAP, 'newest')
             state.chatItems = tr.items
             if (tr.trimmed) state.chatHasNewer = true
+            if (anchorInfo) { anchorInfo.prepended = prep.length; anchorInfo.trimmed = tr.trimmed }
           } else {
             var tr0 = trimChatBySeq(list, CHAT_CAP, 'oldest')
             state.chatItems = tr0.items
@@ -8653,7 +8736,7 @@ function ensureV2Css() {
           var _maxSeq = 0
           state.chatItems.forEach(function (x) { var n = Number(x.seq); if (n > _maxSeq) _maxSeq = n })
           state.chatNewest = _maxSeq
-          renderChatList(mode === 'more' ? keep : null)
+          renderChatList(mode === 'more' ? keep : null, mode === 'more' ? anchorInfo : null)
         }).catch(function () {
           state.chatBusy = ''
           state.chatErr = '网络错误'
@@ -8742,7 +8825,7 @@ function ensureV2Css() {
             return '<img class="dk-img" loading="lazy" data-lb="' + esc(u) + '"' + (fbs.length ? ' data-fb="' + esc(JSON.stringify(fbs)) + '"' : '') + ' src="' + esc(u) + '" referrerpolicy="no-referrer" alt="[图片]">'
           }).join('')
           var txt = it.text ? chatRenderText(it.text) : ''
-          return '<div class="dk-crow ' + (isOut ? 'out' : 'in') + '">'
+          return '<div class="dk-crow ' + (isOut ? 'out' : 'in') + '" data-seq="' + esc(it.seq) + '">'
             + '<div class="dk-ava">' + ava + '</div>'
             + '<div class="dk-cmain">'
             + '<div class="dk-cmeta">' + meta + '</div>'
@@ -8779,9 +8862,10 @@ function ensureV2Css() {
           img.outerHTML = '<span style="color:#888">[图加载失败]</span>'
         }, true)
       }
-      function renderChatList(keepScrollOffset) {
+      function renderChatList(keepScrollOffset, anchorInfo) {
         var box = document.getElementById('dk-chat-box')
         if (!box) return
+        bindChatImgs(box)
         updateChatStatus()
         if (!state.chatItems.length) {
           if (state.chatBusy) {
@@ -8804,7 +8888,6 @@ function ensureV2Css() {
           ? '<div class="dk-chat-bottom">↓ 继续加载更新的消息</div>'
           : '<div class="dk-chat-bottom">—— 会话尾部 · ' + esc(chatPeerName()) + ' ——</div>'
         box.innerHTML = html
-        bindChatImgs(box)
         // 滚动: 刷新/切目标 → 滚到底; 上滚加载更早 → 保持视口
         if (keepScrollOffset == null) {
           // 2026-10-01 主人实测「打开 dock 显示的不是最新消息」：
@@ -8873,7 +8956,14 @@ function ensureV2Css() {
           setTimeout(stickBottom, 1200)
           setTimeout(stickBottom, 2500)
         }
-        else box.scrollTop = box.scrollHeight - keepScrollOffset
+        else if (anchorInfo && anchorInfo.trimmed && anchorInfo.seq) {
+          var newA = box.querySelector('.dk-crow[data-seq="' + String(anchorInfo.seq) + '"]')
+          if (newA && newA.offsetTop > 0) box.scrollTop = Math.max(0, newA.offsetTop - (anchorInfo.offset || 0))
+          else if (anchorInfo.prepended > 0 && box.scrollHeight > 0 && state.chatItems.length > 0) {
+            box.scrollTop = Math.round((anchorInfo.prepended / state.chatItems.length) * box.scrollHeight)
+          } else box.scrollTop = Math.max(0, box.scrollHeight - keepScrollOffset)
+        }
+        else box.scrollTop = Math.max(0, box.scrollHeight - keepScrollOffset)
         // 「↓ 最新」按钮：渲染即贴底 ⇒ 默认收起；并按输入框实际高度重新定位
         //   （全屏 / 小屏 / textarea 变高时都不会压住输入区）
         try {
@@ -8913,7 +9003,8 @@ function ensureV2Css() {
         api('chat/history', q).then(function (d) {
           state.chatBusy = ''
           if (!d || !d.ok) { updateChatStatus(); return }
-          var list = (Array.isArray(d.items) ? d.items : []).filter(function (it) {
+          var rawItems = Array.isArray(d.items) ? d.items : []
+          var list = rawItems.filter(function (it) {
             return it && ((typeof it.text === 'string' && it.text) || (Array.isArray(it.images) && it.images.length))
           })
           // 去重键含 seq+方向+正文前缀 —— 群历史打包块里多条共用同一 seq, 只按 seq 去重会误删
@@ -8927,12 +9018,13 @@ function ensureV2Css() {
           var fresh = list.filter(function (x) {
             return !have[keyOf(x)] && (Number(x.time) || 0) >= _tailT
           })
+          var reachedTail = d.hasMore !== true && rawItems.length < 100
           if (fresh.length) {
             var boxNow = document.getElementById('dk-chat-box')
             var atBottom = !boxNow || (boxNow.scrollHeight - boxNow.scrollTop - boxNow.clientHeight) <= 40
             if (state.chatItems.length + fresh.length > CHAT_CAP) {
-              if (!atBottom && !state.chatHasNewer) {
-                // 用户不在底部且会超上限：不打断阅读位置，仅标记有新消息并亮起「↓ 最新」按钮
+              if (!atBottom) {
+                // 只要用户不在底部，无论 chatHasNewer 是否已为 true 都保护当前阅读位置，仅提示「↓ 最新」
                 state.chatHasNewer = true
                 try { var jbN = document.getElementById('dk-jump-latest'); if (jbN) jbN.classList.add('on') } catch (eJ) {}
                 updateChatStatus()
@@ -8945,7 +9037,7 @@ function ensureV2Css() {
                 // ★ 必须把 chatOldest 更新为保留列表首条 seq，否则后续上翻会用旧游标跳过区间
                 state.chatOldest = state.chatItems.length ? state.chatItems[0].seq : 0
               }
-              if (d.hasMore !== true && fresh.length < 100) state.chatHasNewer = false
+              if (reachedTail) state.chatHasNewer = false
               var _maxN = 0
               state.chatItems.forEach(function (x) { var n = Number(x.seq); if (n > _maxN) _maxN = n })
               state.chatNewest = _maxN
@@ -8954,9 +9046,9 @@ function ensureV2Css() {
               return
             }
             state.chatItems = state.chatItems.concat(fresh)
-            if (d.hasMore !== true && fresh.length < 100) state.chatHasNewer = false
+            if (reachedTail) state.chatHasNewer = false
             appendChatRows(fresh)          // ★ 增量追加: 不重绘、不闪、不跳位置
-          } else if (state.chatHasNewer) {
+          } else if (state.chatHasNewer && reachedTail) {
             state.chatHasNewer = false
             var tailEl = document.querySelector('#dk-chat-box .dk-chat-bottom')
             if (tailEl) tailEl.textContent = '—— 会话尾部 · ' + chatPeerName() + ' ——'
@@ -9495,6 +9587,8 @@ function ensureV2Css() {
             loadChatNewer: loadChatNewer,
             loadJoins: loadJoins,
             loadMutes: loadMutes,
+            startQunPoll: startQunPoll,
+            startBroadcastAdvance: startBroadcastAdvance,
             trimChatBySeq: trimChatBySeq,
             onVV: onVV,
           }
