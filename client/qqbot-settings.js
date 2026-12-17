@@ -6138,6 +6138,10 @@ function ensureV2Css() {
           if (tasks && (state.ns || '') === reqNs) {
             state.bcTasks = tasks
             state.bcTasksNs = reqNs
+            // 新快照包含活动任务时按需启动轮询（避免确认新广播时 startBroadcastAdvance 读到旧 done 快照提前返回）
+            if (tasks.some(function (t) { return t.state === 'queued' || t.state === 'sending' })) {
+              startBroadcastAdvance()
+            }
             // 纯 DOM 局部刷新任务列表，不整块 paintBody()，避免把台账/广播页正在输入的 #dk-bc-text 草稿和焦点冲掉
             if (silent !== true && open && (state.tab === 'broadcast' || state.tab === 'roster')) {
               if (!syncBroadcastTasksDom() && !state.bcDraft) paintBody()
@@ -7267,12 +7271,12 @@ function ensureV2Css() {
             + '· <b>执行命令</b> — <code>文字|/指令</code>　例: <code>查天气|/weather</code>(点击后执行该斜杠命令)<br>'
             + '· <b>跳转链接</b> — <code>文字|网址</code>　例: <code>🔗官网|https://qq.com</code>(点击直接跳网页)<br>'
             + '· 想写死类型就加第三段: <code>|text</code>(回文本) / <code>|cmd</code>(命令) / <code>|url</code>(跳转)<br>'
-            + '· 每行一个按钮, 最多 25 个(5行×5列, 由"每行按钮"控制布局)</div>'
+            + '· 每行一个按钮, 最多 50 个(5行×10列, 超过 5 个自动按最多 10 列折行; 10列时按钮极窄建议每键仅填1字)</div>'
           body += '<div class="dk-row" style="gap:8px">'
             + '<button class="dk-btn ok" id="dk-card-send"' + (state.cardBusy ? ' disabled' : '') + '>🚀 发送卡片</button>'
             + '<button class="dk-btn" id="dk-card-save"' + (state.cardBusy ? ' disabled' : '') + '>💾 存为事件</button>'
             + '<button class="dk-btn" id="dk-card-broadcast"' + (state.cardBusy ? ' disabled' : '') + ' title="群发到「🎯 选目标」里勾选的全部目标(二次确认)">📤 群发到勾选目标(' + rosterSelN() + ')</button>'
-            + '<span class="dk-msg" style="flex:1;text-align:right;font-size:var(--qqs-fs-xs,11px);color:#888">最多 25 按钮(5行×5列)</span></div>'
+            + '<span class="dk-msg" style="flex:1;text-align:right;font-size:var(--qqs-fs-xs,11px);color:#888">最多 50 按钮(5行×10列)</span></div>'
           body += '<div class="dk-msg" id="dk-card-hint" style="color:#2f9e44;margin:2px 0"></div>'
         } else if (state.tab === 'bp') {
           body += sendSubTabs()
@@ -7371,7 +7375,7 @@ function ensureV2Css() {
                 : '')
               + '<label style="font-size:var(--qqs-fs-sm,12px);color:#555">有效期(s)</label><input class="qqs-txt" id="dk-bp-expire" type="number" min="30" value="' + (D.expireSec || 600) + '" style="width:70px">'
               + '<label style="font-size:var(--qqs-fs-sm,12px);color:#555">总次数(0不限)</label><input class="qqs-txt" id="dk-bp-max" type="number" min="0" value="' + (D.maxClicks || 0) + '" style="width:60px">'
-              + '<label style="font-size:var(--qqs-fs-sm,12px);color:#555">每行按钮</label><input class="qqs-txt" id="dk-bp-perrow" type="number" min="1" max="5" value="' + (D.buttonsPerRow || 1) + '" style="width:50px" title="每行几个按钮(1~5); QQ 键盘≤5行×每行≤5, 行数=按钮数÷每行"></div>'
+              + '<label style="font-size:var(--qqs-fs-sm,12px);color:#555">每行按钮</label><input class="qqs-txt" id="dk-bp-perrow" type="number" min="1" max="10" value="' + (D.buttonsPerRow || 1) + '" style="width:50px" title="每行几个按钮(1~10); QQ 键盘≤5行×每行≤10(10列时字会被截断, 建议每键仅填1字), 行数=按钮数÷每行"></div>'
             var rowc2 = bpRowCount(D)
             body += '<div style="font-weight:700;font-size:var(--qqs-fs-sm,12px);margin:6px 0 2px;color:#4a3a9f">按钮 <span id="dk-bp-layout" style="font-weight:400;color:' + (rowc2.rows > 5 ? '#e03131' : '#2f9e44') + '">共 ' + rowc2.n + ' 个 · 每行 ' + rowc2.per + ' 个 → ' + rowc2.rows + ' 行' + (rowc2.rows > 5 ? '(超 QQ 上限 5 行, 发卡会报错!)' : '(≤5 行 ✅)') + '</span></div>'
             ;(D.buttons || []).forEach(function (b, bi) {
@@ -7392,7 +7396,7 @@ function ensureV2Css() {
                 + '<input class="qqs-txt" data-bpctx="' + bi + '" value="' + esc(ctx) + '" placeholder="(记录/唤醒AI时)对AI说的话, 支持 {name} 事件名 {label} 按钮名; 空=默认" style="width:calc(100% - 8px);box-sizing:border-box;margin:0 0 2px 4px">'
             })
             body += '<div class="dk-row"><button class="dk-btn" id="dk-bp-addbtn">➕ 加按钮</button>'
-              + '<span class="dk-msg" id="dk-bp-addmsg">每行 ' + rowc2.per + ' 个 × 最多 5 行 = 上限 ' + (rowc2.per * 5) + ' 个(QQ 键盘: ≤5行 × 每行≤5)</span></div>'
+              + '<span class="dk-msg" id="dk-bp-addmsg">每行 ' + rowc2.per + ' 个 × 最多 5 行 = 上限 ' + (rowc2.per * 5) + ' 个(QQ 键盘: ≤5行 × 每行≤10, 10列建议每键仅填1字)</span></div>'
             body += '</div>'
             }
           }
@@ -8434,7 +8438,7 @@ function ensureV2Css() {
         var bpMax = panel.querySelector('#dk-bp-max')
         if (bpMax) bpMax.oninput = function (e) { state.bpDraft.maxClicks = Math.max(0, Number(e.target.value) || 0) }
         var bpPerRow = panel.querySelector('#dk-bp-perrow')
-        if (bpPerRow) bpPerRow.oninput = function (e) { state.bpDraft.buttonsPerRow = Math.max(1, Math.min(5, Math.round(Number(e.target.value)) || 1)); bpLayoutHint() }
+        if (bpPerRow) bpPerRow.oninput = function (e) { state.bpDraft.buttonsPerRow = Math.max(1, Math.min(10, Math.round(Number(e.target.value)) || 1)); bpLayoutHint() }
         // 按钮行编辑(label/botAction.type/llmEffect.mode/删除/回复文本/对AI说的话)
         var bpBtns = panel.querySelectorAll('[data-bplabel]')
         bpBtns.forEach(function (inp) {
@@ -8494,7 +8498,7 @@ function ensureV2Css() {
         })
         var bpAddBtn = panel.querySelector('#dk-bp-addbtn')
         if (bpAddBtn) bpAddBtn.onclick = function () {
-          var cap = Math.max(1, Math.min(5, Math.round(Number(state.bpDraft.buttonsPerRow)) || 1)) * 5
+          var cap = Math.max(1, Math.min(10, Math.round(Number(state.bpDraft.buttonsPerRow)) || 1)) * 5
           if (state.bpDraft.buttons.length >= cap) return
           state.bpDraft.buttons.push({ id: 'b' + (state.bpDraft.buttons.length + 1), label: '按钮', botAction: { type: 'reply_text', text: '' }, llmEffect: { mode: 'no_append', contextText: '' } })
           paintBody()
@@ -8595,9 +8599,9 @@ function ensureV2Css() {
           })
           .catch(function (e) { if (h) h.textContent = '异常: ' + e.message })
       }
-      // QQ 键盘布局限制(官方 API): 键盘最多 5 行 × 每行最多 5 个按钮 → 行数=ceil(按钮数/每行数)≤5 才合法
+      // QQ 键盘布局限制(实测): 键盘最多 5 行 × 每行最多 10 个按钮(10列时字会被截断, 建议每键仅填1字) → 行数=ceil(按钮数/每行数)≤5 才合法
       function bpRowCount(ev) {
-        var per = Math.max(1, Math.min(5, Math.round(Number(ev.buttonsPerRow)) || 1))
+        var per = Math.max(1, Math.min(10, Math.round(Number(ev.buttonsPerRow)) || 1))
         var n = (ev.buttons || []).length
         return { n: n, per: per, rows: Math.ceil(n / per) }
       }
@@ -9654,6 +9658,7 @@ function ensureV2Css() {
             loadJoins: loadJoins,
             loadMutes: loadMutes,
             startQunPoll: startQunPoll,
+            loadBroadcastTasks: loadBroadcastTasks,
             startBroadcastAdvance: startBroadcastAdvance,
             trimChatBySeq: trimChatBySeq,
             onVV: onVV,

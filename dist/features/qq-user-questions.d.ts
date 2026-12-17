@@ -162,10 +162,11 @@ export interface WebPendingQuestion {
     deadlineAt: number;
 }
 /**
- * 选项按钮 keyboard（遵守 QQ 官方 API v2 最多 5 行 × 每行 5 个 = 25 按钮上限）：
+ * 选项按钮 keyboard（遵守 QQ 实测上限 最多 5 行 × 每行 10 个 = 50 按钮）：
  *  - `intent.kind === 'approval'`：禁用抢答；按 2 列对称排版（2 选项 1×2、4 选项 2×2），蓝/灰框区分允许与拒绝；
- *  - 普通/plan-review：≤ 可用行数（4 或 5）保持每行 1 个竖排；超出时自动切多列网格（最多 5 列），
- *    带抢答按钮时最多 4×5=20 选项 + 1 行抢答 = 正好 5 行；
+ *  - 普通/plan-review：≤ 可用行数（4 或 5）保持每行 1 个竖排；超出时自动切多列网格（最多 10 列，
+ *    超过 5 列时按钮宽度极窄仅显示单字符序号/字母，避免截断看不见），
+ *    带抢答按钮时最多 4×10=40 选项 + 1 行抢答 = 正好 5 行（可覆盖全部 26 个 A~Z 选项）；
  *  - permission：私聊（c2c）统一 type=2（QQ 端不认 type=0），群聊按 allowedIds / ownerId 填 specify_user_ids。
  */
 export declare function optionsKeyboard(item: PendingItem, token: string, ownerId?: string): {

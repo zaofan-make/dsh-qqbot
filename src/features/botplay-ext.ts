@@ -74,7 +74,7 @@ export interface BotplayExtButton {
 export interface BotplayExtCard {
   contentText: string;
   buttons: BotplayExtButton[];
-  /** 每行按钮数(1~5; 空=用事件配置里的 buttonsPerRow) */
+  /** 每行按钮数(1~10; 空=用事件配置里的 buttonsPerRow; 10列时按钮宽度极窄建议每键仅填1字) */
   buttonsPerRow?: number;
 }
 

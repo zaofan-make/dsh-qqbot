@@ -361,25 +361,29 @@ describe('QqUserQuestionsController — intent 特殊提问适配', () => {
     expect(ans).toEqual({ answers: [{ id: 'cua-app-access', selected: ['Always allow'] }] });
   });
 
-  it('多按钮网格排版：普通题 12 选项带抢答时排 4×5 网格 + 1 行抢答 = 不超过 5 行；25 选项不带抢答排满 5×5', () => {
+  it('多按钮网格排版：支持放宽后的 5×10 上限（22 选项带抢答排 4×6 + 1 行抢答 = 5 行，>5 列退化为单字母；26 选项无抢答排 5×6 全覆盖）', () => {
     const makeOpts = (n: number) => Array.from({ length: n }, (_, i) => ({ label: `选项${i + 1}` }));
     const kbClaim = optionsKeyboard({
       qid: 'q1', question: '挑一个', header: '', detail: '',
       opts: makeOpts(22), ownerId: 'u1', claimable: true, multiSelect: false,
       peerKey: 'group:g1', group: {} as never, index: 1, total: 1, deadlineAt: Date.now() + 60_000,
     }, 'tok', 'u1');
-    // 1 行抢答 + 4 行选项（每行 5 个 = 20 个，截断到 20 不超 5 行）
+    // 1 行抢答 + 4 行选项（ceil(22/4)=6 列，全部 22 选项均放进按钮且不超 5 行；>5 列时按钮文案仅单字母防截断）
     expect(kbClaim.content.rows).toHaveLength(5);
     expect((kbClaim.content.rows[0] as { buttons: unknown[] }).buttons).toHaveLength(1);
-    expect((kbClaim.content.rows[1] as { buttons: unknown[] }).buttons).toHaveLength(5);
+    const row1Btns = (kbClaim.content.rows[1] as { buttons: Array<{ render_data: { label: string } }> }).buttons;
+    expect(row1Btns).toHaveLength(6);
+    expect(row1Btns[0].render_data.label).toBe('A');
 
-    const kb25 = optionsKeyboard({
+    const kb26 = optionsKeyboard({
       qid: 'q2', question: '挑一个', header: '', detail: '',
-      opts: makeOpts(25), ownerId: 'u1', claimable: false, multiSelect: false,
+      opts: makeOpts(26), ownerId: 'u1', claimable: false, multiSelect: false,
       peerKey: 'group:g1', group: {} as never, index: 1, total: 1, deadlineAt: Date.now() + 60_000,
     }, 'tok', 'u1');
-    expect(kb25.content.rows).toHaveLength(5);
-    expect((kb25.content.rows[4] as { buttons: unknown[] }).buttons).toHaveLength(5);
+    // 26 个选项：ceil(26/5)=6 列 × 5 行（前 4 行 6 列 + 第 5 行 2 列），A~Z 全部覆盖
+    expect(kb26.content.rows).toHaveLength(5);
+    expect((kb26.content.rows[0] as { buttons: unknown[] }).buttons).toHaveLength(6);
+    expect((kb26.content.rows[4] as { buttons: unknown[] }).buttons).toHaveLength(2);
   });
 
   it('parseQuestionAnswer 保留单字母/数字位置优先级，同时支持带空格英文原 label 与中文展示名整句匹配', () => {

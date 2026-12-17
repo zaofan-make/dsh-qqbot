@@ -201,7 +201,7 @@ export interface BotplayEventConfig {
     maxClicks?: number;
     /** 发卡后有效期(秒): 超时按钮不再受理 */
     expireSec?: number;
-    /** 每行几个按钮(Phase2: 1~5, 默认1=竖排; QQ 上限 5行×5钮) */
+    /** 每行几个按钮(Phase2: 1~10, 默认1=竖排; QQ 实测上限 5行×10列, 10列时每键建议仅填1字) */
     buttonsPerRow?: number;
     /** 权限自定义(默认 all; triggerer=仅触发者本人) */
     perm?: {

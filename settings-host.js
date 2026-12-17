@@ -4300,7 +4300,8 @@ export function apply(ctx) {
     } catch { /* 写失败只影响按钮回调, 不阻断发卡 */ }
   }
   function buildCardKeyboardFromPairs(dataRoot, pairs, meta) {
-    const list = (Array.isArray(pairs) ? pairs : []).filter(b => b && b.label).slice(0, 25);
+    // QQ 实测上限 5 行 × 每行 10 列 = 50 键（≤5 个保持每行 1 个竖排；>5 个自动折成最多 10 列确保 ≤5 行）
+    const list = (Array.isArray(pairs) ? pairs : []).filter(b => b && b.label).slice(0, 50);
     if (!list.length) return undefined;
     const cardId = 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
     const buttons = list.map((b, i) => ({
@@ -4309,18 +4310,21 @@ export function apply(ctx) {
       action: b.action === 'url' ? 'url' : (b.action === 'cmd' ? 'cmd' : 'text'),
       payload: String(b.payload == null ? '' : b.payload),
     }));
-    const rows = buttons.map(b => ({
-      buttons: [{
-        id: b.id,
-        render_data: { label: b.label, style: 1 },
-        action: {
-          type: b.action === 'url' ? 0 : 1, // 0=跳转 1=回调
-          permission: { type: 2 },
-          data: 'bpk:' + cardId + ':' + b.id,
-          unsupport_tips: '请在支持的客户端点击',
-        },
-      }],
-    }));
+    const perRow = buttons.length <= 5 ? 1 : Math.min(10, Math.ceil(buttons.length / 5));
+    const mkBtn = b => ({
+      id: b.id,
+      render_data: { label: b.label, style: 1 },
+      action: {
+        type: b.action === 'url' ? 0 : 1, // 0=跳转 1=回调
+        permission: { type: 2 },
+        data: 'bpk:' + cardId + ':' + b.id,
+        unsupport_tips: '请在支持的客户端点击',
+      },
+    });
+    const rows = [];
+    for (let i = 0; i < buttons.length; i += perRow) {
+      rows.push({ buttons: buttons.slice(i, i + perRow).map(mkBtn) });
+    }
     writeCardCallbacks(dataRoot, {
       cardId,
       buttons,

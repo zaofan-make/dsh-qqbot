@@ -236,7 +236,7 @@ export declare class GroupAdminClient {
      * 向群发送自定义 markdown 卡片(带可选 keyboard 按钮)(2026-09-10 主人实测验证:
      * markdown 嵌网络图+按钮可渲染, 按钮 type:2 点击后 data 以指令消息回到群里)。
      * keyboard 结构: { content: { rows: [{ buttons: [{ id, render_data:{label,style}, action:{type,permission,data,enter} }] }] } }
-     * 官方限制: 最多 5 行 × 每行 5 按钮 = 25 个; 超限报 40034029。
+     * 实测限制: 最多 5 行 × 每行 10 按钮 = 50 个（10 列时宽度很窄，每键建议仅填 1 字）; 超限报 40034029。
      * @returns 消息 id
      */
     sendGroupCard(gid: string, markdown: string, keyboard?: Record<string, unknown>): Promise<ApiResult<{

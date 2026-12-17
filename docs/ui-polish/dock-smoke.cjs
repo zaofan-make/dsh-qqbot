@@ -399,6 +399,48 @@ async function run() {
     recallBtn.click();
     await flushMicrotasks(8);
     assert.ok((net.dump()['api/qqbot-settings/group/broadcast/recall'] || 0) >= 1, 'delegated [data-bcrecall1] works after syncBroadcastTasksDom');
+
+    // 回归：已有历史 done 任务时确认新一轮广播（先异步 loadBroadcastTasks 再同步 startBroadcastAdvance），
+    // 新快照返回 sending 后必须由 loadBroadcastTasks 补启轮询且保持纯 DOM 局部同步（不重绘整块）
+    if (typeof dock.loadBroadcastTasks === 'function') {
+      stB.bcDraft = null;
+      stB.bcTasks = [{ task_id: 'old-done', state: 'done', targets: [{ scope: 'group', peerId: 'G1', name: '测试群' }], results: { G1: { ok: true } }, payload: { content: 'old' } }];
+      stB.bcTasksNs = stB.ns || '';
+      dock.tab('broadcast');
+      await advanceFakeTime(30);
+      assert.equal(dock.ticker.has(bcTid), false, 'done-only history keeps broadcast ticker idle');
+      const tasksBoxBefore = panel.querySelector('#dk-bc-tasks');
+      assert.ok(tasksBoxBefore, '#dk-bc-tasks exists before new broadcast confirmation');
+      let resolveNewSnap;
+      fetchOverride = (url) => {
+        if (String(url).includes('group/broadcast/list')) {
+          return new Promise((res) => {
+            resolveNewSnap = () => res({
+              ok: true, status: 200,
+              json: () => Promise.resolve({
+                ok: true,
+                tasks: [
+                  { task_id: 't3', state: 'sending', targets: [{ scope: 'group', peerId: 'G1', name: '测试群' }], results: {}, payload: { content: 'batch2' } },
+                  { task_id: 'old-done', state: 'done', targets: [{ scope: 'group', peerId: 'G1', name: '测试群' }], results: { G1: { ok: true } }, payload: { content: 'old' } },
+                ],
+              }),
+            });
+          });
+        }
+        const data = makeMockResponse(url);
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) });
+      };
+      const pLoadNew = dock.loadBroadcastTasks(true);
+      dock.startBroadcastAdvance();
+      assert.equal(dock.ticker.has(bcTid), false, 'sync startBroadcastAdvance skips while snapshot still only has done');
+      resolveNewSnap();
+      await pLoadNew;
+      assert.equal(dock.ticker.has(bcTid), true, 'loadBroadcastTasks starts ticker once active snapshot arrives');
+      assert.equal(panel.querySelector('#dk-bc-tasks'), tasksBoxBefore, 'active snapshot syncs #dk-bc-tasks in place without repainting whole body');
+      assert.ok(tasksBoxBefore.textContent.includes('batch2'), '#dk-bc-tasks reflects new active batch');
+      fetchOverride = null;
+      dock.ticker.remove(bcTid);
+    }
     stB.bcDraft = null; stB.bcTasks = [];
   }
 
