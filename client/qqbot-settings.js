@@ -4177,7 +4177,7 @@ function ensureV2Css() {
                 if (state.hammerSub === 'kick') { apiInvalidate('qun'); state.qunMembersErrObj = null; loadQunMembers(true) }
                 else { apiInvalidate('group'); state.mutesErrObj = null; state.membersErrObj = null; loadMutes(true) }
               } else if (tab === 'roster' || tab === 'send') {
-                apiInvalidate('group'); apiInvalidate('known-chats'); state.rosterErrObj = null; refreshAll(true)
+                apiInvalidate('group'); apiInvalidate('known-chats'); state.groupsErrObj = null; state.c2csErrObj = null; refreshAll(true)
               } else {
                 apiClearCache(); paintBody()
               }
@@ -4417,10 +4417,9 @@ function ensureV2Css() {
         window.__qqsDockCleanup = function () {
           try { closePanel() } catch (e) {}
           try {
-            qqsTicker.remove('dock:badge')
-            qqsTicker.remove('dock:scores')
-            qqsTicker.remove('dock:broadcast')
-            qqsTicker.remove('dock:qun-poll')
+            Object.keys(qqsTicker._tasks || {}).forEach(function (k) {
+              if (k.indexOf('dock:') === 0) qqsTicker.remove(k)
+            })
           } catch (e) {}
           try { document.removeEventListener('keydown', onDockKeydown) } catch (e) {}
           try { document.removeEventListener('mousedown', onDockMousedown) } catch (e) {}
@@ -5589,17 +5588,17 @@ function ensureV2Css() {
         var reqSeq = ++_groupsReqSeq
         var reqNs = state.ns || ''
         state.groups = []
-        state.rosterErrObj = null
+        state.groupsErrObj = null
         var q = reqNs ? 'ns=' + encodeURIComponent(reqNs) : ''
         apiR('group/accounts', q, force ? { ttl: 0 } : undefined).then(function (r) {
           if (reqSeq !== _groupsReqSeq || (state.ns || '') !== reqNs) return
-          if (!r.ok) {
-            state.rosterErrObj = r
+          if (!r.ok || !r.data || r.data.ok === false) {
+            state.groupsErrObj = !r.ok ? r : { ok: false, err: 'server', status: r.status || 200, data: r.data, message: (r.data && (r.data.error || r.data.msg)) || '查询群列表失败', url: 'api/qqbot-settings/group/accounts' }
             state.groups = []
             paintBody()
             return
           }
-          state.rosterErrObj = null
+          state.groupsErrObj = null
           var d = r.data
           state.groups = (d && Array.isArray(d.groups) ? d.groups : []).map(function (g) { return { gid: g.gid, name: g.name || '', from: g.from || '', lastAt: (g && g.lastAt) || 0 } })
           // 期望目标(wantPeer)命中则选中它, 否则回落第一个
@@ -5616,6 +5615,7 @@ function ensureV2Css() {
         var reqNs = state.ns || ''
         var dd = curDataDir()
         state.c2cs = []
+        state.c2csErrObj = null
         if (!dd) { paintBody(); return }
         // 目标候选 = 真·私聊台账(known-chats scope=c2c, 即"与该机器人私聊过/开过会话"的人)。
         // ⚠️ 不能混入 group-members(群成员≠私聊对象: 群 member_openid 与 c2c openid 不同域,
@@ -5629,8 +5629,11 @@ function ensureV2Css() {
         ]).then(function (resList) {
           if (reqSeq !== _c2csReqSeq || (state.ns || '') !== reqNs) return
           var r0 = resList[0], r1 = resList[1]
-          if (!r0.ok && !state.groups.length) state.rosterErrObj = r0
-          else if (r0.ok) state.rosterErrObj = null
+          if (!r0.ok || !r0.data || r0.data.ok === false) {
+            state.c2csErrObj = !r0.ok ? r0 : { ok: false, err: 'server', status: r0.status || 200, data: r0.data, message: (r0.data && (r0.data.error || r0.data.msg)) || '查询私聊台账失败', url: 'api/qqbot-settings/known-chats' }
+          } else {
+            state.c2csErrObj = null
+          }
           var known = ((r0.ok && r0.data && r0.data.chats) || [])
           // 群成员表仅用于给同 id 的私聊对象补昵称(不同域通常不命中, 无副作用)
           var nameByMid = {}
@@ -5710,8 +5713,11 @@ function ensureV2Css() {
         var stat = panel.querySelector('#dk-roster-stat')
         if (stat) stat.textContent = '共 ' + rows.length + ' 条 · 已选 ' + rosterSelN()
         if (!rows.length) {
-          if (state.rosterErrObj) {
-            box.innerHTML = stateBox(state.rosterErrObj.err, { status: state.rosterErrObj.status, detail: errDetailOf(state.rosterErrObj, 'group/accounts'), v1Text: '加载群组台账失败' })
+          var rErr = state.rosterScope === 'c2c'
+            ? state.c2csErrObj
+            : (state.rosterScope === 'group' ? state.groupsErrObj : (state.groupsErrObj || state.c2csErrObj))
+          if (rErr) {
+            box.innerHTML = stateBox(rErr.err, { status: rErr.status, detail: errDetailOf(rErr, 'group/accounts'), v1Text: '加载群组台账失败' })
             return
           }
           var isEmptyAll = (state.rosterScope === 'all' && !String(state.rosterQ || '').trim())
@@ -6098,34 +6104,52 @@ function ensureV2Css() {
        * 现: ①防重入(bcTaskLoading); ②silent=true 时只更新 state 不重绘(paintBody 内一律用 silent)。
        */
       var bcTaskLoading = false
-      function loadBroadcastTasks(advance, silent) {
+      function syncBroadcastTasksDom() {
+        if (!panel || !open) return false
+        var box = panel.querySelector('#dk-bc-tasks')
+        if (!box) return false
+        box.innerHTML = broadcastTasksHtml()
+        var refreshB = box.querySelector('#dk-bc-refresh')
+        if (refreshB) refreshB.onclick = function () { loadBroadcastTasks(true) }
+        return true
+      }
+      function loadBroadcastTasks(advance, silent, targetNs) {
         // advance=true 是"推进任务"(会真的发消息), 必须执行, 不被防重入挡
         // (2026-09-10 修复: 原实现一律挡, paintBody 的静默请求在飞时用户点"确认群发"会被吞 → 任务一直 queued 发不出去)
-        if (bcTaskLoading && !advance) return
+        if (bcTaskLoading && !advance) return Promise.resolve(null)
         bcTaskLoading = true
+        var reqNs = targetNs != null ? String(targetNs) : (state.ns || '')
         var qParts = []
-        if (state.ns) qParts.push('ns=' + encodeURIComponent(state.ns))
+        if (reqNs) qParts.push('ns=' + encodeURIComponent(reqNs))
         if (!advance) qParts.push('noadvance=1')
         return api('group/broadcast/list', qParts.join('&')).then(function (d) {
-          if (d && d.ok && Array.isArray(d.tasks)) {
-            state.bcTasks = d.tasks
-            // 仅在群发/台账页签可见时重绘，避免后台推进任务时每 3s 重建聊天/其他页签 DOM
-            if (silent !== true && open && (state.tab === 'broadcast' || state.tab === 'roster')) paintBody()
+          var tasks = (d && d.ok && Array.isArray(d.tasks)) ? d.tasks : null
+          if (tasks && (state.ns || '') === reqNs) {
+            state.bcTasks = tasks
+            // 纯 DOM 局部刷新任务列表，不整块 paintBody()，避免把台账/广播页正在输入的 #dk-bc-text 草稿和焦点冲掉
+            if (silent !== true && open && (state.tab === 'broadcast' || state.tab === 'roster')) {
+              if (!syncBroadcastTasksDom() && !state.bcDraft) paintBody()
+            }
           }
-        }).catch(function () {}).then(function () { bcTaskLoading = false })
+          return tasks
+        }).catch(function () { return null }).then(function (tasks) { bcTaskLoading = false; return tasks })
       }
-      // 广播子页: 有活跃任务时自动推进(每 3s 一次, 直到无 queued/sending；关 dock 后若仍有活跃任务仍继续推进；全部结束后自动摘除)
+      // 广播子页: 有活跃任务时自动推进(按发起账号绑定 ns，不串推其他账号；关 dock 后若仍有活跃任务仍继续推进；全部结束后自动摘除)
       function startBroadcastAdvance() {
-        if (qqsTicker.has('dock:broadcast')) return
-        qqsTicker.add('dock:broadcast', 3000, function () {
-          var tasks = state.bcTasks || []
+        var advNs = state.ns || ''
+        var tid = 'dock:broadcast:' + (advNs || 'default')
+        if (qqsTicker.has(tid)) return
+        var lastTasks = Array.isArray(state.bcTasks) ? state.bcTasks.slice() : []
+        qqsTicker.add(tid, 3000, function () {
+          var tasks = ((state.ns || '') === advNs && Array.isArray(state.bcTasks)) ? state.bcTasks : lastTasks
           var active = tasks.some(function (t) { return t.state === 'queued' || t.state === 'sending' })
-          if (!active) { qqsTicker.remove('dock:broadcast'); return Promise.resolve() }
-          var needPaint = open && (state.tab === 'broadcast' || state.tab === 'roster')
-          return loadBroadcastTasks(true, !needPaint).then(function () {
-            var next = state.bcTasks || []
-            if (!next.some(function (t) { return t.state === 'queued' || t.state === 'sending' })) {
-              qqsTicker.remove('dock:broadcast')
+          if (!active) { qqsTicker.remove(tid); return Promise.resolve() }
+          var needSync = open && (state.ns || '') === advNs && (state.tab === 'broadcast' || state.tab === 'roster')
+          return Promise.resolve(loadBroadcastTasks(true, !needSync, advNs)).then(function (next) {
+            if (Array.isArray(next)) lastTasks = next
+            var cur = Array.isArray(next) ? next : lastTasks
+            if (!cur.some(function (t) { return t.state === 'queued' || t.state === 'sending' })) {
+              qqsTicker.remove(tid)
             }
           })
         })
@@ -6381,15 +6405,15 @@ function ensureV2Css() {
         var q = 'gid=' + encodeURIComponent(reqGid) + (reqNs ? '&ns=' + encodeURIComponent(reqNs) : '')
         apiR('group/join_requests', q, { ttl: 0 }).then(function (r) {
           if (reqSeq !== _joinsReqSeq || (state.ns || '') !== reqNs || (state.gid || '') !== reqGid) return
-          if (!r.ok) {
-            state.joinsErrObj = r
+          var d = r.data
+          if (!r.ok || !d || d.ok === false) {
+            state.joinsErrObj = !r.ok ? r : { ok: false, err: 'server', status: r.status || 200, data: d, message: (d && (d.error || (d.err && d.err.human) || d.msg)) || '查询入群申请失败', url: 'api/qqbot-settings/group/join_requests' }
             state.joins = []
             paintBody()
             return
           }
           state.joinsErrObj = null
-          var d = r.data
-          state.joins = (d && d.ok && Array.isArray(d.list) ? d.list : []).map(function (j) { return { member_openid: j.member_openid, username: j.username || '(未知昵称)', verify: j.verify_human || (j.verify_info && (j.verify_info.verify_message || j.verify_info.method)) || '', risk: j.risk_tips || '', source: j.apply_source === 'invited' ? '被邀请' : '主动申请' } })
+          state.joins = (Array.isArray(d.list) ? d.list : []).map(function (j) { return { member_openid: j.member_openid, username: j.username || '(未知昵称)', verify: j.verify_human || (j.verify_info && (j.verify_info.verify_message || j.verify_info.method)) || '', risk: j.risk_tips || '', source: j.apply_source === 'invited' ? '被邀请' : '主动申请' } })
           paintBody()
         })
       }
@@ -6408,34 +6432,34 @@ function ensureV2Css() {
         var reqNs = state.ns || ''
         var reqGid = state.gid || ''
         state.mutes = null; state.members = null; state.mutesErrObj = null; state.membersErrObj = null; paintBody()
-        if (!reqGid) { state.mutes = []; state.members = []; paintBody(); return }
+        if (!reqGid) { state.mutes = []; state.members = []; state.membersLoading = false; paintBody(); return }
         var q = 'gid=' + encodeURIComponent(reqGid) + (reqNs ? '&ns=' + encodeURIComponent(reqNs) : '')
         apiR('group/mute_state', q, { ttl: 0 }).then(function (r) {
           if (reqSeq !== _mutesReqSeq || (state.ns || '') !== reqNs || (state.gid || '') !== reqGid) return
-          if (!r.ok) {
-            state.mutesErrObj = r
+          var d = r.data
+          if (!r.ok || !d || d.ok === false) {
+            state.mutesErrObj = !r.ok ? r : { ok: false, err: 'server', status: r.status || 200, data: d, message: (d && (d.error || (d.err && d.err.human) || d.msg)) || '查询禁言状态失败', url: 'api/qqbot-settings/group/mute_state' }
             state.mutes = []
             paintBody()
             return
           }
           state.mutesErrObj = null
-          var d = r.data
-          var ms = (d && d.ok && d.data && Array.isArray(d.data.members) ? d.data.members : [])
+          var ms = (d.data && Array.isArray(d.data.members) ? d.data.members : [])
           state.mutes = ms.map(function (m) { return { member_openid: m.member_openid, username: m.username || '', expire: m.mute_expire_at || '' } })
           paintBody()
         })
         apiR('group/members_local', q, force ? { ttl: 0 } : undefined).then(function (r) {
           if (reqSeq !== _mutesReqSeq || (state.ns || '') !== reqNs || (state.gid || '') !== reqGid) return
-          if (!r.ok) {
-            state.membersErrObj = r
+          var d = r.data
+          if (!r.ok || !d || d.ok === false) {
+            state.membersErrObj = !r.ok ? r : { ok: false, err: 'server', status: r.status || 200, data: d, message: (d && (d.error || (d.err && d.err.human) || d.msg)) || '查询成员列表失败', url: 'api/qqbot-settings/group/members_local' }
             state.members = []
             state.membersLoading = false
             paintBody()
             return
           }
           state.membersErrObj = null
-          var d = r.data
-          state.members = (d && d.ok && Array.isArray(d.members) ? d.members : []).map(function (m) { return { mid: m.mid, name: m.name || '' } })
+          state.members = (Array.isArray(d.members) ? d.members : []).map(function (m) { return { mid: m.mid, name: m.name || '' } })
           state.membersLoading = false
           paintBody()
         }).catch(function () {
@@ -6463,6 +6487,15 @@ function ensureV2Css() {
         })
       }
 
+      /** 清空群管理（登录态/群/成员/二维码/轮询）；提升到 startQqDock 作用域供下拉切换与重查切账号共用 */
+      var _qunPollNs = ''
+      function clearQunState() {
+        try { qqsTicker.remove('dock:qun-poll') } catch (err) { /* ignore */ }
+        _qunPollNs = ''
+        state.qunLogged = null; state.qunUin = ''; state.qunGroups = []
+        state.qunGc = ''; state.qunMembers = []; state.qunCount = 0
+        state.qunQr = false; state.qunQrNs = ''; state.qunMsg = ''; state.qunBusy = false
+      }
       function paintHead() {
         if (!panel || !open) return
         var h = panel.querySelector('.dk-h')
@@ -6516,6 +6549,8 @@ function ensureV2Css() {
         h.querySelector('#dk-close').onclick = function () { closePanel(); ball.style.display = 'block' }
         h.querySelector('#dk-ns').onchange = function (e) {
           apiClearCache()
+          _mutesReqSeq += 1
+          state.membersLoading = false
           state.ns = e.target.value; state.gid = ''; state.sendTo = ''; state.sendName = ''; state.wantPeer = null; state.msg = ''
           // ★ 2026-12-14 复审修（兔子 Major #1）：切账号必须清掉**命中归属**和 sp 状态 ——
           //   否则拿 B 的 appId 拼 A 的 peerId，保存会写进 B 的文件。
@@ -6526,13 +6561,6 @@ function ensureV2Css() {
           //   更危险的是踢人请求会提交 **B 的 ns + A 的群号**（B 已登录时以 B 的身份踢人）。
           clearQunState()
           refreshAll(); paintHead()
-        }
-        /** 清空群管理（登录态/群/成员/二维码/轮询） */
-        function clearQunState() {
-          try { qqsTicker.remove('dock:qun-poll') } catch (err) { /* ignore */ }
-          state.qunLogged = null; state.qunUin = ''; state.qunGroups = []
-          state.qunGc = ''; state.qunMembers = []; state.qunCount = 0
-          state.qunQr = false; state.qunMsg = ''; state.qunBusy = false
         }
       }
       function applyTargetFilter(panel, state) {
@@ -6573,6 +6601,39 @@ function ensureV2Css() {
             }).join('')
           + '</div>'
       }
+      function broadcastTasksHtml() {
+        if (!(state.bcTasks && state.bcTasks.length)) return ''
+        var out = '<div class="dk-row"><b style="font-size:var(--qqs-fs-sm,12px)">📋 群发任务</b>'
+          + '<button class="dk-btn" id="dk-bc-refresh" style="margin-left:auto">🔄 刷新进度</button></div>'
+        state.bcTasks.forEach(function (tk) {
+          var stc = { draft: '#888', queued: '#1971c2', sending: '#f08c00', partial_failed: '#e03131', done: '#2f9e44', cancelled: '#868e96' }[tk.state] || '#888'
+          var okN = tk.targets.filter(function (t2) { return tk.results[t2.peerId] && tk.results[t2.peerId].ok }).length
+          // 2 分钟撤回窗口(以服务端为准): 从任务完成时刻起算的剩余秒数
+          var left = ''
+          if ((tk.state === 'done' || tk.state === 'partial_failed') && tk.done_at) {
+            var sec = Math.floor((tk.done_at + 120000 - Date.now()) / 1000)
+            left = sec > 0 ? ('可撤 ' + sec + 's') : '已过撤回窗口'
+          }
+          out += '<div class="dk-item" style="border:1px solid #eee;border-radius:6px;margin:2px 0;padding:4px 6px;display:block">'
+            + '<div style="display:flex;align-items:center;gap:6px">'
+            + '<span style="font-size:var(--qqs-fs-xs,11px);font-weight:700;color:' + stc + '">' + ({ draft: '草稿', queued: '排队中', sending: '发送中', partial_failed: '部分失败', done: '已完成', cancelled: '已中止' }[tk.state] || tk.state) + '</span>'
+            + '<span style="flex:1;font-size:var(--qqs-fs-xs,11px);color:#555;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"> ' + esc(String(tk.payload.content || '').slice(0, 30)) + '</span>'
+            + '<span style="font-size:var(--qqs-fs-xs,11px);color:#666">' + okN + '/' + tk.targets.length + (left ? ' · ' + left : '') + '</span>'
+            + (tk.state === 'queued' || tk.state === 'sending' ? '<button class="dk-btn no" data-bccancel="' + esc(tk.task_id) + '" style="margin-left:6px">⏹ 中止</button>' : '')
+            + '</div>'
+          // 逐目标明细 + 该目标的「↩ 撤回」(2026-09-12): 谁发出去了、谁失败了、谁能撤, 一眼看清
+          tk.targets.forEach(function (t2) {
+            var r2 = tk.results && tk.results[t2.peerId]
+            var mark = !r2 ? '⏳ 待发' : (r2.ok ? '✅ 已发' : ('❌ ' + esc(String(r2.err || '失败'))))
+            out += '<div style="display:flex;align-items:center;gap:6px;font-size:var(--qqs-fs-xs,11px);color:#555;padding-left:6px">'
+              + '<span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + (t2.scope === 'group' ? '👥' : '👤') + ' ' + esc(t2.name || String(t2.peerId).slice(0, 12)) + ' <span style="color:#aaa">…' + esc(String(t2.peerId).slice(-4)) + '</span> ' + mark + '</span>'
+              + (r2 && r2.ok ? '<button class="dk-btn no" data-bcrecall1="' + esc(tk.task_id) + '|' + esc(t2.peerId) + '" style="font-size:var(--qqs-fs-xs,11px)">↩ 撤回</button>' : '')
+              + '</div>'
+          })
+          out += '</div>'
+        })
+        return out
+      }
       // 🚀 M3 群发面板(确认草稿 + 任务列表); 「📇群组管理」与「📤群发·广播」共用(2026-09-10 抽函数)
       function broadcastPanel() {
         if (!state.bcDraft && !(state.bcTasks && state.bcTasks.length)) return ''
@@ -6595,37 +6656,7 @@ function ensureV2Css() {
         // 反馈行(2026-09-12 修): bcHint() 一直在找 `#dk-bc-hint`, 但本面板从未渲染过这个元素
         // → 点「确认群发」后界面**零反馈**(消息其实已经发出去了, 主人以为没反应/是 bug)。
         out += '<div class="dk-row"><span class="dk-msg" id="dk-bc-hint" style="color:#2f9e44;font-size:var(--qqs-fs-sm,12px);margin:2px 0"></span></div>'
-        if (state.bcTasks && state.bcTasks.length) {
-          out += '<div class="dk-row"><b style="font-size:var(--qqs-fs-sm,12px)">📋 群发任务</b>'
-            + '<button class="dk-btn" id="dk-bc-refresh" style="margin-left:auto">🔄 刷新进度</button></div>'
-          state.bcTasks.forEach(function (tk) {
-            var stc = { draft: '#888', queued: '#1971c2', sending: '#f08c00', partial_failed: '#e03131', done: '#2f9e44', cancelled: '#868e96' }[tk.state] || '#888'
-            var okN = tk.targets.filter(function (t2) { return tk.results[t2.peerId] && tk.results[t2.peerId].ok }).length
-            // 2 分钟撤回窗口(以服务端为准): 从任务完成时刻起算的剩余秒数
-            var left = ''
-            if ((tk.state === 'done' || tk.state === 'partial_failed') && tk.done_at) {
-              var sec = Math.floor((tk.done_at + 120000 - Date.now()) / 1000)
-              left = sec > 0 ? ('可撤 ' + sec + 's') : '已过撤回窗口'
-            }
-            out += '<div class="dk-item" style="border:1px solid #eee;border-radius:6px;margin:2px 0;padding:4px 6px;display:block">'
-              + '<div style="display:flex;align-items:center;gap:6px">'
-              + '<span style="font-size:var(--qqs-fs-xs,11px);font-weight:700;color:' + stc + '">' + ({ draft: '草稿', queued: '排队中', sending: '发送中', partial_failed: '部分失败', done: '已完成', cancelled: '已中止' }[tk.state] || tk.state) + '</span>'
-              + '<span style="flex:1;font-size:var(--qqs-fs-xs,11px);color:#555;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"> ' + esc(String(tk.payload.content || '').slice(0, 30)) + '</span>'
-              + '<span style="font-size:var(--qqs-fs-xs,11px);color:#666">' + okN + '/' + tk.targets.length + (left ? ' · ' + left : '') + '</span>'
-              + (tk.state === 'queued' || tk.state === 'sending' ? '<button class="dk-btn no" data-bccancel="' + esc(tk.task_id) + '" style="margin-left:6px">⏹ 中止</button>' : '')
-              + '</div>'
-            // 逐目标明细 + 该目标的「↩ 撤回」(2026-09-12): 谁发出去了、谁失败了、谁能撤, 一眼看清
-            tk.targets.forEach(function (t2) {
-              var r2 = tk.results && tk.results[t2.peerId]
-              var mark = !r2 ? '⏳ 待发' : (r2.ok ? '✅ 已发' : ('❌ ' + esc(String(r2.err || '失败'))))
-              out += '<div style="display:flex;align-items:center;gap:6px;font-size:var(--qqs-fs-xs,11px);color:#555;padding-left:6px">'
-                + '<span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + (t2.scope === 'group' ? '👥' : '👤') + ' ' + esc(t2.name || String(t2.peerId).slice(0, 12)) + ' <span style="color:#aaa">…' + esc(String(t2.peerId).slice(-4)) + '</span> ' + mark + '</span>'
-                + (r2 && r2.ok ? '<button class="dk-btn no" data-bcrecall1="' + esc(tk.task_id) + '|' + esc(t2.peerId) + '" style="font-size:var(--qqs-fs-xs,11px)">↩ 撤回</button>' : '')
-                + '</div>'
-            })
-            out += '</div>'
-          })
-        }
+        out += '<div id="dk-bc-tasks">' + broadcastTasksHtml() + '</div>'
         out += '</div>'
         return out
       }
@@ -6637,6 +6668,10 @@ function ensureV2Css() {
         }
         if (state.tab !== 'mute' || state.hammerSub !== 'kick') {
           qqsTicker.remove('dock:qun-poll')
+          _qunPollNs = ''
+        } else if (state.qunQr && !state.qunLogged && state.qunQrNs === (state.ns || '')) {
+          // 切回「群成员信息」或重开 Dock 时，若当前账号二维码仍在等待扫描，恢复轮询
+          startQunPoll()
         }
         // 让模块级的 ensureDockExtTabs 能触发重绘（它拿不到这个闭包）
         try { window.__qqsPaintBody = paintBody } catch (e) { /* ignore */ }
@@ -7636,30 +7671,35 @@ function ensureV2Css() {
             return
           }
           state.qunQr = !!(d && d.needScan)
+          state.qunQrNs = state.qunQr ? (reqNs || '') : ''
           state.qunMsg = (d && d.msg) || (state.qunQr ? '' : '没能生成二维码')
           paintBody()
           if (state.qunQr) startQunPoll()
         }).catch(function (e) { if (state.ns !== reqNs) return; state.qunBusy = false; state.qunMsg = '异常: ' + e.message; paintBody() })
       }
       function startQunPoll() {
-        var pollNs = state.ns
-        if (qqsTicker.has('dock:qun-poll')) return
+        var pollNs = state.ns || ''
+        if (qqsTicker.has('dock:qun-poll') && _qunPollNs === pollNs) return
+        qqsTicker.remove('dock:qun-poll')
+        _qunPollNs = pollNs
         qqsTicker.add('dock:qun-poll', 2500, function () {
           // ★ 4.4：账号已切走 → 立刻停轮询（否则 A 的扫码结果写进 B 的状态）
-          if (state.ns !== pollNs || !state.qunQr) {
+          if ((state.ns || '') !== pollNs || !state.qunQr) {
             qqsTicker.remove('dock:qun-poll')
+            if (_qunPollNs === pollNs) _qunPollNs = ''
             return Promise.resolve()
           }
           return api('qun/poll', nsQ()).then(function (d) {
-            if (state.ns !== pollNs) return
+            if ((state.ns || '') !== pollNs) return
             if (d && d.logged) {
               qqsTicker.remove('dock:qun-poll')
+              if (_qunPollNs === pollNs) _qunPollNs = ''
               state.qunLogged = true; state.qunUin = d.uin || ''
-              state.qunQr = false; state.qunMsg = '✅ 登录成功'
+              state.qunQr = false; state.qunQrNs = ''; state.qunMsg = '✅ 登录成功'
               loadQunStatus(false); paintBody()
             }
           }).catch(function () { /* ignore */ })
-        }, function () { return open && state.tab === 'mute' && state.hammerSub === 'kick' && state.qunQr && state.ns === pollNs })
+        }, function () { return open && state.tab === 'mute' && state.hammerSub === 'kick' && state.qunQr && (state.ns || '') === pollNs })
       }
       /**
        * 🥾 官方踢人的提交（2026-11-17）
@@ -7739,23 +7779,20 @@ function ensureV2Css() {
         apiR('qun/members', qs, force ? { ttl: 0 } : undefined).then(function (r) {
           if (reqSeq !== _qunMemReqSeq || (state.ns || '') !== reqNs || state.qunGc !== reqGc) return
           state.qunLoading = false
-          if (!r.ok) {
-            state.qunMembersErrObj = r
+          var d = r.data
+          if (!r.ok || !d || d.ok === false) {
+            state.qunMembersErrObj = !r.ok ? r : { ok: false, err: 'server', status: r.status || 200, data: d, message: (d && (d.error || d.msg)) || '加载失败', url: 'api/qqbot-settings/qun/members' }
             state.qunMembers = []
-            state.qunMsg = r.err === 'network' ? '网络错误' : r.err === 'auth' ? '登录状态已失效' : ('加载失败（HTTP ' + r.status + '）')
+            state.qunMsg = !r.ok
+              ? (r.err === 'network' ? '网络错误' : r.err === 'auth' ? '登录状态已失效' : ('加载失败（HTTP ' + r.status + '）'))
+              : ((d && (d.error || d.msg)) || '加载失败')
             paintBody()
             return
           }
           state.qunMembersErrObj = null
-          var d = r.data
-          if (d && d.ok) {
-            state.qunMembers = d.members || []
-            state.qunCount = d.count || 0
-            state.qunMsg = '共拉取 ' + state.qunMembers.length + ' 人' + (d.note ? '（' + d.note + '）' : '')
-          } else {
-            state.qunMembers = []
-            state.qunMsg = (d && d.error) || '加载失败'
-          }
+          state.qunMembers = d.members || []
+          state.qunCount = d.count || 0
+          state.qunMsg = '共拉取 ' + state.qunMembers.length + ' 人' + (d.note ? '（' + d.note + '）' : '')
           paintBody()
         }).catch(function (e) {
           if (reqSeq !== _qunMemReqSeq || (state.ns || '') !== reqNs || state.qunGc !== reqGc) return
@@ -9548,6 +9585,7 @@ function ensureV2Css() {
         })
       }
       function applyHit(hit, list) {
+        var prevNs = state.ns || ''
         if (hit && list.length) {
           state.ns = hit.ns || list[0].ns || ''
           state.wantPeer = { scope: hit.scope, peerId: hit.peerId }
@@ -9557,6 +9595,13 @@ function ensureV2Css() {
           // 反查不到（例如切到了非 QQ 会话）→ 回落到第一个【真实例】，
           // ⚠️ 绝不能落到幽灵实例，否则整个面板会显示成默认值。
           state.ns = list[0].ns || ''
+        }
+        if (prevNs && prevNs !== (state.ns || '')) {
+          // 重查切到其他账号时同步清理旧账号的缓存、群管理扫码轮询和成员加载锁，避免旧注册占位
+          apiClearCache()
+          clearQunState()
+          _mutesReqSeq += 1
+          state.membersLoading = false
         }
         refreshAll(); paintHead(); paintDetect()
         // ★ 复审 C（补完）：ns 到这里才确定下来。首次 loadVisibility() 是在挂载时发的，

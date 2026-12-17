@@ -311,14 +311,23 @@ async function run() {
     tabResults.push(`${t}:PASS(scroll=${kept})`);
   }
 
-  // 4b. 回归校验：锤子「群成员信息(kick)」扫码轮询 dock:qun-poll 实际发出 qun/poll 并自动登录
+  // 4b. 回归校验：锤子「群成员信息(kick)」扫码轮询 dock:qun-poll 实际发出 qun/poll 并自动登录；离开再切回可恢复等待中的扫码轮询
   if (typeof dock.startQunPoll === 'function') {
     const stQ = dock.state();
     stQ.tab = 'mute';
     stQ.hammerSub = 'kick';
     stQ.qunLogged = false;
     stQ.qunQr = true;
+    stQ.qunQrNs = stQ.ns || '';
     dock.paint();
+    assert.equal(dock.ticker.has('dock:qun-poll'), true, 'entering mute/kick with pending QR starts/resumes dock:qun-poll');
+    // 切到禁言再切回 kick → 离开停止，切回自动恢复
+    stQ.hammerSub = 'mute';
+    dock.paint();
+    assert.equal(dock.ticker.has('dock:qun-poll'), false, 'leaving kick stops dock:qun-poll');
+    stQ.hammerSub = 'kick';
+    dock.paint();
+    assert.equal(dock.ticker.has('dock:qun-poll'), true, 'returning to kick resumes dock:qun-poll');
     fetchOverride = (url) => {
       const u = String(url || '');
       if (u.includes('qun/poll') || u.includes('qun/status')) {
@@ -328,7 +337,6 @@ async function run() {
       return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) });
     };
     net.reset();
-    dock.startQunPoll();
     await advanceFakeTime(3500);
     fetchOverride = null;
     assert.ok((net.dump()['api/qqbot-settings/qun/poll'] || 0) >= 1, 'dock:qun-poll fires qun/poll on mute/kick');
@@ -336,18 +344,55 @@ async function run() {
     assert.equal(dock.ticker.has('dock:qun-poll'), false, 'dock:qun-poll self-removes after login');
   }
 
-  // 4c. 回归校验：dock:broadcast 后台推进时在 chat 页签不重绘 chat，且任务完成后自动摘除
+  // 4c. 回归校验：dock:broadcast 后台推进时在 chat 页签不替换聊天 DOM；在 roster 页签纯 DOM 同步保留草稿文本框与正文；任务完成后自动摘除
   if (typeof dock.startBroadcastAdvance === 'function') {
     const stB = dock.state();
+    const bcTid = 'dock:broadcast:' + (stB.ns || 'default');
     stB.bcTasks = [{ task_id: 't1', state: 'sending', targets: [], results: {}, payload: { content: 'hi' } }];
     dock.tab('chat');
     await advanceFakeTime(30);
+    const chatBoxBefore = panel.querySelector('#dk-chat-box');
+    assert.ok(chatBoxBefore, '#dk-chat-box exists before broadcast advance');
     net.reset();
     dock.startBroadcastAdvance();
     await advanceFakeTime(4500);
     assert.ok((net.dump()['api/qqbot-settings/group/broadcast/list'] || 0) >= 1, 'dock:broadcast advances active task');
-    assert.equal(net.dump()['api/qqbot-settings/chat/history'] || 0, 0, 'dock:broadcast does NOT repaint chat tab');
-    assert.equal(dock.ticker.has('dock:broadcast'), false, 'dock:broadcast self-removes once tasks finish');
+    assert.equal(panel.querySelector('#dk-chat-box'), chatBoxBefore, 'dock:broadcast does NOT replace #dk-chat-box DOM');
+    assert.equal(net.dump()['api/qqbot-settings/chat/history'] || 0, 0, 'dock:broadcast does NOT trigger chat/history');
+    assert.equal(dock.ticker.has(bcTid), false, 'dock:broadcast self-removes once tasks finish');
+
+    // 在 roster 页签开着第二批草稿时，后台推进任务进度只能纯 DOM 更新 #dk-bc-tasks，不得重建 #dk-bc-text
+    let bcStep = 0;
+    fetchOverride = (url) => {
+      if (String(url).includes('group/broadcast/list')) {
+        bcStep++;
+        const done = !String(url).includes('noadvance=1');
+        return Promise.resolve({
+          ok: true, status: 200,
+          json: () => Promise.resolve({
+            ok: true,
+            tasks: [{ task_id: 't2', state: done ? 'done' : 'sending', targets: [{ scope: 'group', peerId: 'G1', name: '测试群' }], results: done ? { G1: { ok: true } } : {}, payload: { content: 'batch1' } }],
+          }),
+        });
+      }
+      const data = makeMockResponse(url);
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) });
+    };
+    stB.bcDraft = { targets: [{ scope: 'group', peerId: 'G1', name: '测试群' }], text: '' };
+    stB.bcTasks = [{ task_id: 't2', state: 'sending', targets: [{ scope: 'group', peerId: 'G1', name: '测试群' }], results: {}, payload: { content: 'batch1' } }];
+    dock.tab('roster');
+    await advanceFakeTime(30);
+    const draftElBefore = panel.querySelector('#dk-bc-text');
+    assert.ok(draftElBefore, '#dk-bc-text exists on roster tab');
+    draftElBefore.value = '正在输入的第二批草稿';
+    dock.startBroadcastAdvance();
+    await advanceFakeTime(4500);
+    fetchOverride = null;
+    assert.ok(bcStep >= 1, 'broadcast advance request fired');
+    assert.equal(panel.querySelector('#dk-bc-text'), draftElBefore, 'broadcast progress sync preserves #dk-bc-text DOM node');
+    assert.equal(draftElBefore.value, '正在输入的第二批草稿', 'broadcast progress sync preserves typed draft text');
+    assert.ok(panel.querySelector('#dk-bc-tasks').textContent.includes('已完成'), 'broadcast task list updated in place');
+    stB.bcDraft = null; stB.bcTasks = [];
   }
 
   // 5. 测「dock 打开停留 60 秒」网络计数
@@ -425,6 +470,51 @@ async function run() {
     await dock.apiR('qun/members', 'gc=1');
     await dock.apiR('qun/members', 'gc=1');
     assert.equal(net.dump()['api/qqbot-settings/qun/members'], 2, 'HTTP 200 ok:false must NOT be cached');
+
+    // 回归：独立验证 POST 结算后的二次失效 —— POST 未完成期间写入缓存的 OLD，在 POST 结算后必须重新拉取 NEW
+    let resolvePendingPost;
+    let tgCalls = 0;
+    fetchOverride = (url, opts) => {
+      const u = String(url || '');
+      if (opts && opts.method === 'POST' && u.includes('group/target-groups')) {
+        return new Promise((res) => { resolvePendingPost = () => res({ ok: true, status: 200, json: () => Promise.resolve({ ok: true }) }); });
+      }
+      if (u.includes('group/target-groups')) {
+        tgCalls++;
+        const ver = tgCalls === 1 ? 'OLD' : 'NEW';
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, groups: [{ id: ver, name: ver, members: [] }] }) });
+      }
+      const data = makeMockResponse(url);
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) });
+    };
+    dock.apiClearCache();
+    const pPendingPost = dock.apiPost('group/target-groups', { groups: [] });
+    const rDuringPost = await dock.apiR('group/target-groups', 'ns=im-qqbot-2');
+    assert.equal(rDuringPost.data.groups[0].id, 'OLD', 'GET during pending POST receives OLD');
+    resolvePendingPost();
+    await pPendingPost;
+    const rAfterPost = await dock.apiR('group/target-groups', 'ns=im-qqbot-2');
+    assert.equal(tgCalls, 2, 'POST settle invalidates cache populated during in-flight POST');
+    assert.equal(rAfterPost.data.groups[0].id, 'NEW', 'GET after POST settle fetches NEW');
+    fetchOverride = null;
+
+    // 回归：HTTP 200 业务失败 { ok: false, error } 显示错误态而非空列表
+    const stBiz = dock.state();
+    stBiz.ns = 'im-qqbot-2'; stBiz.gid = 'G1';
+    dock.tab('join');
+    fetchOverride = (url) => {
+      if (String(url).includes('group/join_requests')) {
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: false, error: 'qq api denied' }) });
+      }
+      const data = makeMockResponse(url);
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) });
+    };
+    dock.loadJoins(true);
+    await flushMicrotasks(8);
+    assert.ok(stBiz.joinsErrObj && stBiz.joinsErrObj.err === 'server', 'HTTP 200 ok:false sets joinsErrObj');
+    if (mode === 'v2') {
+      assert.ok(panel.querySelector('#dk-join-list .qqs-state[data-kind="server"]'), 'v2 HTTP 200 ok:false renders server stateBox');
+    }
     fetchOverride = null;
 
     // 回归：loadJoins 切群后旧请求失败不得覆盖新群成功列表
