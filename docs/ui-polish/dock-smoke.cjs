@@ -283,10 +283,14 @@ async function run() {
   const openNet = net.dump();
   const openTotal = net.total();
 
-  // 6. 校验清理函数无异常
+  // 6. 校验清理函数无异常 + qqsTicker 中无残留 dock:* 任务
   assert.ok(typeof win.__qqsDockCleanup === 'function', '__qqsDockCleanup exists');
   win.__qqsDockCleanup();
   assert.equal(dock.isOpen(), false, 'dock closed after cleanup');
+  if (dock.ticker && dock.ticker._tasks) {
+    const leftover = Object.keys(dock.ticker._tasks).filter((k) => k.startsWith('dock:'));
+    assert.deepEqual(leftover, [], 'no dock:* tasks left in qqsTicker after cleanup');
+  }
 
   console.log(`[dock-smoke:${mode}] PASS`);
   console.log(`  tabs: ${tabResults.join(', ')}`);

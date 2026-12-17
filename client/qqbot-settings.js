@@ -33,6 +33,43 @@ window.__ModuleLoader__.load({
     // 宿主 pluginNavigation 服务（apply 里取一次）；只有带 openBundle 方法才算可用
     var _qqsPluginNav = null
     function qqsPluginNav() { return (_qqsPluginNav && typeof _qqsPluginNav.openBundle === 'function') ? _qqsPluginNav : null }
+    // ★ P1-3 统一定时器调度器：所有常驻/页签轮询共用一个 1s 主心跳；
+    //   页面不可见时全部暂停，切回前台立即补跑；上一轮 Promise 未 settle 则跳过本轮防堆积。
+    var qqsTicker = (function () {
+      var tasks = {}, timer = 0
+      function tick() {
+        var now = Date.now()
+        try { if (document.hidden) return } catch (e) {}
+        Object.keys(tasks).forEach(function (id) {
+          var t = tasks[id]
+          if (!t || t.busy || now - t.last < t.every) return
+          if (t.when && !t.when()) return
+          t.last = now; t.busy = true
+          Promise.resolve().then(t.run).catch(function () {}).then(function () { if (tasks[id] === t) t.busy = false })
+        })
+      }
+      function ensure() { if (!timer) timer = setInterval(tick, 1000) }
+      try {
+        document.addEventListener('visibilitychange', function () {
+          if (!document.hidden) {
+            Object.keys(tasks).forEach(function (id) { tasks[id].last = 0 })
+            tick()
+          }
+        })
+      } catch (e) {}
+      return {
+        add: function (id, every, run, when) {
+          tasks[id] = { every: every, run: run, when: when || null, last: Date.now(), busy: false }
+          ensure()
+        },
+        remove: function (id) {
+          delete tasks[id]
+          if (!Object.keys(tasks).length && timer) { clearInterval(timer); timer = 0 }
+        },
+        kick: function (id) { if (tasks[id]) tasks[id].last = 0 },
+        _tasks: tasks,
+      }
+    })()
     var T = {
       // 2026-10-22 P0：结构色改走 CSS token（定义在 QQS_THEME_CSS，宿主切 body[data-ds-dark-theme] 时自动变）
       // 每个 var 都带亮色回退：变量表没加载时回退亮色，绝不出现 unset/透明
@@ -1914,7 +1951,7 @@ window.__ModuleLoader__.load({
       function load(quiet) {
         // 回收站层必须带 includeTrash=1, 否则 queryAll 默认滤掉 trash(既有坑: 回收站一直显示空)
         var url = API_LIST + '?layer=' + encodeURIComponent(layer) + (layer === 'trash' ? '&includeTrash=1' : '') + (untagged ? '&untagged=1' : '') + '&q=' + encodeURIComponent(q) + (DD ? '&dataDir=' + encodeURIComponent(DD) : '')
-        fetch(url).then(function (r) { return r.json() }).then(function (d) {
+        return fetch(url).then(function (r) { return r.json() }).then(function (d) {
           if (d && Array.isArray(d.items)) {
             setItems(d.items)
             if (!quiet) setSel([])
@@ -1922,14 +1959,10 @@ window.__ModuleLoader__.load({
         }).catch(function (e) { if (!quiet) setMsg('加载失败:' + e.message) })
       }
       useEffect(function () { load(true) }, [layer, untagged, q])
-      // 自动刷新: 后台机器人持续收藏/改动时, 页面每 6 秒同步一次(不打断勾选)
+      // 自动刷新: 后台机器人持续收藏/改动时, 经 qqsTicker 每 15 秒同步一次(页面不可见自动暂停)
       useEffect(function () {
-        // ★ 2026-11-13：页面不可见时不刷新（原来 6s 一次，切到后台也在拉）
-        var t = setInterval(function () {
-          try { if (document.hidden) return } catch (e) { /* ignore */ }
-          load(true)
-        }, 15000)
-        return function () { clearInterval(t) }
+        qqsTicker.add('gallery:sync', 15000, function () { return load(true) })
+        return function () { qqsTicker.remove('gallery:sync') }
       }, [layer, untagged, q])
 
       function toggle(id) { setSel(function (s) { return s.includes(id) ? s.filter(function (x) { return x !== id }) : s.concat(id) }) }
@@ -3714,9 +3747,9 @@ function ensureV2Css() {
       }
 
       function poll() {
-        if (busy) return
+        if (busy) return Promise.resolve()
         try {
-          Promise.all([
+          return Promise.all([
             fetch('api/qqbot-settings/approval/pending').then(function (r) { return r.json().catch(function () { return null }) }).catch(function () { return null }),
             fetch('api/qqbot-settings/questions/pending').then(function (r) { return r.json().catch(function () { return null }) }).catch(function () { return null }),
           ]).then(function (rs) {
@@ -3730,22 +3763,11 @@ function ensureV2Css() {
             curAp = null
             curQs = null
           }).catch(function () {})
-        } catch (e) {}
+        } catch (e) { return Promise.resolve() }
       }
       poll()
-      // ★ 2026-11-13（主人实测：上传图片时页面卡、对话框转圈）：
-      //   这里原来 **每 2 秒** 拉两次接口（审批 + 提问）并重渲染 DOM，
-      //   大上传/大重渲染期间会和主线程抢时间。现在：
-      //   ① 间隔 2s → **10s**（审批不是秒级需求，晚 8 秒完全可接受）
-      //   ② 页面不可见（切标签/最小化）时**直接不轮询**
-      //   ③ 上一次还没回来就跳过本次（避免请求堆积）
-      var _pollBusy = false
-      setInterval(function () {
-        try { if (document.hidden) return } catch (e) { /* ignore */ }
-        if (_pollBusy) return
-        _pollBusy = true
-        try { poll() } finally { setTimeout(function () { _pollBusy = false }, 3000) }
-      }, 10000)
+      // ★ P1-3：统一迁入 qqsTicker（10s 常驻；页面不可见暂停 + Promise 防重入）
+      qqsTicker.add('approval:poll', 10000, poll)
     }
 
     // ══ 群管理悬浮球 dock(可拖拽; 点开=群管理悬浮台; 关闭收回成球) ══
@@ -3955,10 +3977,9 @@ function ensureV2Css() {
         //   它们还在每 10s / 1.5s / N 秒地打接口、改已经不存在的节点（纯白跑 + 占请求）。
         //   `state.lmBusy` 也要复位，否则重开面板时防重入锁还锁着 → 评分区一直"加载中"。
         try {
-          if (state.lmTimer) { clearInterval(state.lmTimer); state.lmTimer = null }
+          qqsTicker.remove('dock:scores')
+          qqsTicker.remove('dock:qun-poll')
           if (state.lmReloadTimer) { clearTimeout(state.lmReloadTimer); state.lmReloadTimer = null }
-          if (state.bcAdvTimer) { clearInterval(state.bcAdvTimer); state.bcAdvTimer = null }
-          if (state.qunPollTimer) { clearInterval(state.qunPollTimer); state.qunPollTimer = null }
           state.lmBusy = false
         } catch (e) { /* ignore */ }
       }
@@ -4043,7 +4064,7 @@ function ensureV2Css() {
       function nsBody(extra) { return Object.assign({ ns: state.ns || '' }, extra || {}) }
       // ── 红点: 入群申请待审汇总(各实例 pending 数之和, 不弹窗) ──
       function refreshBadge() {
-        api('group/join-summary').then(function (d) {
+        return api('group/join-summary').then(function (d) {
           if (!d || !d.ok || !Array.isArray(d.items)) return
           var n = 0
           d.items.forEach(function (it) { n += (it.pending || 0) })
@@ -4056,15 +4077,17 @@ function ensureV2Css() {
         })
       }
       refreshBadge()
-      // ★ 2026-11-13：10s → 30s，页面不可见时不拉（红点晚 20 秒刷新没人有感觉）
-      var badgeTimer = setInterval(function () {
-        try { if (document.hidden) return } catch (e) { /* ignore */ }
-        refreshBadge()
-      }, 30000)
+      // ★ P1-3：统一迁入 qqsTicker（30s 常驻；页面不可见暂停）
+      qqsTicker.add('dock:badge', 30000, refreshBadge)
       try {
         window.__qqsDockCleanup = function () {
           try { closePanel() } catch (e) {}
-          try { clearInterval(badgeTimer) } catch (e) {}
+          try {
+            qqsTicker.remove('dock:badge')
+            qqsTicker.remove('dock:scores')
+            qqsTicker.remove('dock:broadcast')
+            qqsTicker.remove('dock:qun-poll')
+          } catch (e) {}
           try { document.removeEventListener('keydown', onDockKeydown) } catch (e) {}
           try { document.removeEventListener('mousedown', onDockMousedown) } catch (e) {}
           try { window.removeEventListener('resize', onDockResize); window.removeEventListener('orientationchange', onDockResize) } catch (e) {}
@@ -4838,10 +4861,10 @@ function ensureV2Css() {
       }
       function refreshScoreList() {
         if (!open || state.tab !== 'session') {
-          if (state.lmTimer) { clearInterval(state.lmTimer); state.lmTimer = null }
-          return
+          qqsTicker.remove('dock:scores')
+          return Promise.resolve()
         }
-        fetch('api/qqbot-settings/value-scores' + scoreQuery())
+        return fetch('api/qqbot-settings/value-scores' + scoreQuery())
           .then(function (r) { return r.json() })
           .then(function (d) {
             var next = d && d.ok ? d : { items: [], total: 0 }
@@ -4933,9 +4956,8 @@ function ensureV2Css() {
         ]).then(function () { return loadAffinity() })
           .then(function () { state.lmBusy = false; if (open && state.tab === 'session') paintBody() })
           .catch(function () { state.lmBusy = false; if (open && state.tab === 'session') paintBody() })
-        // 每 10 秒局部刷新一次评分列表(只换 #dk-vs-box 内容, 不整块重绘 → 不闪)
-        if (state.lmTimer) clearInterval(state.lmTimer)
-        state.lmTimer = setInterval(refreshScoreList, 10000)
+        // 每 10 秒局部刷新一次评分列表(只换 #dk-vs-box 内容, 不整块重绘 → 不闪；经 qqsTicker 统一调度)
+        qqsTicker.add('dock:scores', 10000, refreshScoreList, function () { return open && state.tab === 'session' })
         if (state.vsOpen) loadValueSamplesEditor()   // 重绘后把编辑区内容补回来(展开状态已存 state)
       }
       // 保存(全量 patch 合并: settings update 是全量语义, 不能只发单字段)
@@ -5712,23 +5734,24 @@ function ensureV2Css() {
         var qParts = []
         if (state.ns) qParts.push('ns=' + encodeURIComponent(state.ns))
         if (!advance) qParts.push('noadvance=1')
-        api('group/broadcast/list', qParts.join('&')).then(function (d) {
+        return api('group/broadcast/list', qParts.join('&')).then(function (d) {
           if (d && d.ok && Array.isArray(d.tasks)) {
             state.bcTasks = d.tasks
             if (silent !== true) paintBody()
           }
         }).catch(function () {}).then(function () { bcTaskLoading = false })
       }
-      // 广播子页: 有活跃任务时自动推进(每 3s 一次, 直到无 queued/sending) —— 2026-09-10
-      // 任务推进靠 list 请求驱动(host 侧串行 advanceTask 天然限频), 所以必须有节奏地拉取
+      // 广播子页: 有活跃任务时自动推进(每 3s 一次, 直到无 queued/sending；关 dock 后若仍有活跃任务仍继续推进)
       function startBroadcastAdvance() {
-        if (state.bcAdvTimer) return
-        state.bcAdvTimer = setInterval(function () {
+        qqsTicker.add('dock:broadcast', 3000, function () {
           var tasks = state.bcTasks || []
           var active = tasks.some(function (t) { return t.state === 'queued' || t.state === 'sending' })
-          if (!active) { clearInterval(state.bcAdvTimer); state.bcAdvTimer = null; return }
-          loadBroadcastTasks(true, false)
-        }, 3000)
+          if (!active) { qqsTicker.remove('dock:broadcast'); return Promise.resolve() }
+          return loadBroadcastTasks(true, false)
+        }, function () {
+          var tasks = state.bcTasks || []
+          return tasks.some(function (t) { return t.state === 'queued' || t.state === 'sending' })
+        })
       }
       function bindBroadcastEvents() {
         if (!panel) return
@@ -6064,7 +6087,7 @@ function ensureV2Css() {
         }
         /** 清空群管理（登录态/群/成员/二维码/轮询） */
         function clearQunState() {
-          try { if (state.qunPollTimer) { clearInterval(state.qunPollTimer); state.qunPollTimer = null } } catch (err) { /* ignore */ }
+          try { qqsTicker.remove('dock:qun-poll') } catch (err) { /* ignore */ }
           state.qunLogged = null; state.qunUin = ''; state.qunGroups = []
           state.qunGc = ''; state.qunMembers = []; state.qunCount = 0
           state.qunQr = false; state.qunMsg = ''; state.qunBusy = false
@@ -6167,14 +6190,11 @@ function ensureV2Css() {
       function paintBody() {
         if (!panel || !open) return
         if (state.tab !== 'session') {
-          if (state.lmTimer) { clearInterval(state.lmTimer); state.lmTimer = null }
+          qqsTicker.remove('dock:scores')
           if (state.lmReloadTimer) { clearTimeout(state.lmReloadTimer); state.lmReloadTimer = null }
         }
-        if (state.tab !== 'hammer' && state.qunPollTimer) {
-          clearInterval(state.qunPollTimer); state.qunPollTimer = null
-        }
-        if (state.tab !== 'broadcast' && state.bcAdvTimer) {
-          clearInterval(state.bcAdvTimer); state.bcAdvTimer = null
+        if (state.tab !== 'hammer') {
+          qqsTicker.remove('dock:qun-poll')
         }
         // 让模块级的 ensureDockExtTabs 能触发重绘（它拿不到这个闭包）
         try { window.__qqsPaintBody = paintBody } catch (e) { /* ignore */ }
@@ -7169,24 +7189,23 @@ function ensureV2Css() {
         }).catch(function (e) { if (state.ns !== reqNs) return; state.qunBusy = false; state.qunMsg = '异常: ' + e.message; paintBody() })
       }
       function startQunPoll() {
-        if (state.qunPollTimer) return
         var pollNs = state.ns
-        state.qunPollTimer = setInterval(function () {
+        qqsTicker.add('dock:qun-poll', 2500, function () {
           // ★ 4.4：账号已切走 → 立刻停轮询（否则 A 的扫码结果写进 B 的状态）
-          if (state.ns !== pollNs) {
-            clearInterval(state.qunPollTimer); state.qunPollTimer = null
-            return
+          if (state.ns !== pollNs || !state.qunQr) {
+            qqsTicker.remove('dock:qun-poll')
+            return Promise.resolve()
           }
-          api('qun/poll', nsQ()).then(function (d) {
+          return api('qun/poll', nsQ()).then(function (d) {
             if (state.ns !== pollNs) return
             if (d && d.logged) {
-              clearInterval(state.qunPollTimer); state.qunPollTimer = null
+              qqsTicker.remove('dock:qun-poll')
               state.qunLogged = true; state.qunUin = d.uin || ''
               state.qunQr = false; state.qunMsg = '✅ 登录成功'
               loadQunStatus(false); paintBody()
             }
           }).catch(function () { /* ignore */ })
-        }, 2500)
+        }, function () { return open && state.tab === 'hammer' && state.qunQr && state.ns === pollNs })
       }
       /**
        * 🥾 官方踢人的提交（2026-11-17）
@@ -8948,6 +8967,7 @@ function ensureV2Css() {
             state: function () { return state },
             panel: function () { return panel },
             isOpen: function () { return open },
+            ticker: qqsTicker,
           }
           if (typeof window.fetch === 'function' && !window.fetch.__qqsNetWrapped) {
             var _origFetch = window.fetch
