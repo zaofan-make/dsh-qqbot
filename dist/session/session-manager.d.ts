@@ -302,6 +302,14 @@ export declare class SessionManager {
     /** 按会话记录的面板工具滑动租约（带单调代次 gen 与在途计数 inFlight，防并发回滚误删与跨代误续期） */
     private readonly panelToolLeases;
     private panelLeaseSeq;
+    /** 本回合由主人在 DSH 宿主 WebUI 直接打字触发的会话 ID（source.kind==='user' && typeof source.rpcId==='string'；turn/end 或新 QQ 入站回合即清） */
+    private readonly webDirectTurnSessions;
+    /** 标记某会话当前回合为主人在 DSH 宿主界面直接发送 */
+    markWebDirectTurn(sessionId: string): void;
+    /** 清除 DSH 宿主界面直发回合标记（turn/end 或新 QQ 入站回合开始时调用） */
+    clearWebDirectTurn(sessionId: string): void;
+    /** 查询某会话当前回合是否为主人在 DSH 宿主界面直接发送 */
+    isWebDirectTurn(sessionId: string): boolean;
     /** 获取当前有效租约代次（>0 表示未过期；过期且无在途调用时自动清理并返回 0） */
     getPanelToolLeaseGen(scope: 'group' | 'c2c', peerId: string): number;
     /** 查询该会话是否仍处于有效的 5 分钟面板工具租约内（过期自动清理并返回 false；用于拒绝新工具调用） */

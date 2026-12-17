@@ -4387,10 +4387,19 @@ export async function apply(ctx, opts) {
                             // ★ 2026-12-06（审计 1.7④ + DSH P1 + 主人定）：
                             //   身份（user.openid / senderOpenid / openid / actorOpenid）与权限（isOwner / user.isOwner）
                             //   统一绑定 `record.turnSenderId`（当前回合归属者：新开回合的发起人，或回合中主人亲自 inject 授意），
-                            //   绝不再拿建会话者 `senderId` 兜底，避免 `env.owners.includes(env.user.openid)` 与 `env.user.isOwner` 互相打架。
+                            //   以及主人在 DSH 宿主界面直发（`source.kind==='user' && typeof source.rpcId==='string'`，`isWebDirectTurn`）。
                             //   缺失时 fail-closed（openid=undefined, isOwner=false）并留痕。
-                            const turnActorOpenid = recAny?.turnSenderId ? String(recAny.turnSenderId) : undefined;
+                            const execSid = String(exec.agent?.session?.id ?? recAny?.sessionId ?? '');
+                            const isWebDirect = !!execSid
+                                && typeof mgr?.isWebDirectTurn === 'function'
+                                && mgr.isWebDirectTurn(execSid);
+                            const ownersForTool = ownerWhitelistOf(mgr);
+                            const turnActorOpenid = recAny?.turnSenderId
+                                ? String(recAny.turnSenderId)
+                                : (isWebDirect && ownersForTool[0] ? ownersForTool[0] : undefined);
                             const turnIsOwner = (() => {
+                                if (isWebDirect)
+                                    return true;
                                 if (!turnActorOpenid) {
                                     try {
                                         diagWrite('qqbot-extglob', '[isOwner] record.turnSenderId 缺失，按 false 处理（非 QQ 回合或无发言人）');
@@ -4398,7 +4407,7 @@ export async function apply(ctx, opts) {
                                     catch { /* ignore */ }
                                     return false;
                                 }
-                                return ownerWhitelistOf(mgr).includes(turnActorOpenid);
+                                return ownersForTool.includes(turnActorOpenid);
                             })();
                             const caps = makeExtCaps({
                                 dataRoot: extRoot,

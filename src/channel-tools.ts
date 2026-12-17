@@ -4140,21 +4140,29 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
                 groupAdmin?: { apiCall?: (m: 'GET' | 'POST' | 'PATCH' | 'DELETE', p: string, b?: unknown) => Promise<unknown> };
               } | undefined;
               const recAny = sess?.rec as unknown as {
-                scope?: string; peerId?: string; senderId?: string; turnSenderId?: string; agent?: unknown; replyTarget?: unknown;
+                scope?: string; peerId?: string; sessionId?: string; senderId?: string; turnSenderId?: string; agent?: unknown; replyTarget?: unknown;
               } | undefined;
               const ga = mgr?.groupAdmin;
               // ★ 2026-12-06（审计 1.7④ + DSH P1 + 主人定）：
               //   身份（user.openid / senderOpenid / openid / actorOpenid）与权限（isOwner / user.isOwner）
               //   统一绑定 `record.turnSenderId`（当前回合归属者：新开回合的发起人，或回合中主人亲自 inject 授意），
-              //   绝不再拿建会话者 `senderId` 兜底，避免 `env.owners.includes(env.user.openid)` 与 `env.user.isOwner` 互相打架。
+              //   以及主人在 DSH 宿主界面直发（`source.kind==='user' && typeof source.rpcId==='string'`，`isWebDirectTurn`）。
               //   缺失时 fail-closed（openid=undefined, isOwner=false）并留痕。
-              const turnActorOpenid = recAny?.turnSenderId ? String(recAny.turnSenderId) : undefined;
+              const execSid = String((exec.agent as { session?: { id?: string } } | undefined)?.session?.id ?? recAny?.sessionId ?? '');
+              const isWebDirect = !!execSid
+                && typeof (mgr as { isWebDirectTurn?: (sid: string) => boolean } | undefined)?.isWebDirectTurn === 'function'
+                && (mgr as { isWebDirectTurn: (sid: string) => boolean }).isWebDirectTurn(execSid);
+              const ownersForTool = ownerWhitelistOf(mgr);
+              const turnActorOpenid = recAny?.turnSenderId
+                ? String(recAny.turnSenderId)
+                : (isWebDirect && ownersForTool[0] ? ownersForTool[0] : undefined);
               const turnIsOwner = (() => {
+                if (isWebDirect) return true;
                 if (!turnActorOpenid) {
                   try { diagWrite('qqbot-extglob', '[isOwner] record.turnSenderId 缺失，按 false 处理（非 QQ 回合或无发言人）'); } catch { /* ignore */ }
                   return false;
                 }
-                return ownerWhitelistOf(mgr).includes(turnActorOpenid);
+                return ownersForTool.includes(turnActorOpenid);
               })();
               const caps = makeExtCaps({
                 dataRoot: extRoot,

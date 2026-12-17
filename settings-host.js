@@ -3246,14 +3246,22 @@ export function apply(ctx) {
       if (withMenu) {
         try {
           const mr = await gc.client.getMenu();
-          const hasValidMenu = !!(
-            mr && mr.ok && mr.data && typeof mr.data === 'object'
-            && ((mr.data.menu && Array.isArray(mr.data.menu.items)) || typeof mr.data.version === 'number')
-          );
-          if (hasValidMenu) {
-            menu = mr.data;
+          if (mr && mr.ok && mr.data && typeof mr.data === 'object') {
+            // GroupAdminClient 已拦截空正文与非 JSON 响应；此处合法空 JSON `{}` 表示新机器人尚未配置过菜单（Go omitempty）
+            const badMenuObj = mr.data.menu !== undefined && (!mr.data.menu || typeof mr.data.menu !== 'object');
+            const badItems = mr.data.menu && mr.data.menu.items !== undefined && !Array.isArray(mr.data.menu.items);
+            if (badMenuObj || badItems) {
+              menuErr = '拉取私聊菜单返回结构异常，已禁用保存防覆盖';
+            } else {
+              menu = {
+                version: typeof mr.data.version === 'number' ? mr.data.version : 0,
+                menu: {
+                  items: (mr.data.menu && Array.isArray(mr.data.menu.items)) ? mr.data.menu.items : [],
+                },
+              };
+            }
           } else {
-            menuErr = (mr && !mr.ok && mr.err && mr.err.human) || '拉取私聊菜单返回数据不完整（非有效 JSON），已禁用保存防覆盖';
+            menuErr = (mr && !mr.ok && mr.err && mr.err.human) || '拉取私聊菜单失败';
           }
         } catch (e) { menuErr = String((e && e.message) || e); }
       }

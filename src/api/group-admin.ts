@@ -505,10 +505,27 @@ export class GroupAdminClient {
         // ★★ 4.3（第二版修正）：**读正文用 text() 而不是 json().catch(() => ({}))** ——
         //   15s 超时也会中止正文读取；原来 catch 成 `{}` 后 `res.ok` 为真 ⇒ 返回 ok:true，
         //   而正文里的错误码根本没读到（broadcast 会把它当成功、不再重试该目标）。
+        // ★ 2026-12-17：非 JSON 响应或 GET 空正文必须显式报错（ok:false），不再静默转成 `{}`，
+        //   这样 QQ Go 后端对「从未配过菜单的新机器人」返回的合法空 JSON `{}` 就能放心识别为“当前尚无菜单”。
         const rawText = await res.text();
+        const trimmed = rawText.trim();
         let j: { code?: number | string; message?: string; data?: unknown } & Record<string, unknown> = {};
-        if (rawText.trim() !== '') {
-          try { j = JSON.parse(rawText) as typeof j; } catch { j = {}; }
+        if (trimmed !== '') {
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(trimmed);
+          } catch {
+            diag(`[group-admin] ${method} ${path} → ${res.status} INVALID_JSON`);
+            return { ok: false, err: { code: 'INVALID_JSON', human: 'QQ 接口返回非 JSON 响应' } };
+          }
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            diag(`[group-admin] ${method} ${path} → ${res.status} INVALID_JSON_TYPE`);
+            return { ok: false, err: { code: 'INVALID_JSON', human: 'QQ 接口返回非对象 JSON 响应' } };
+          }
+          j = parsed as typeof j;
+        } else if (method === 'GET' && res.ok) {
+          diag(`[group-admin] ${method} ${path} → ${res.status} EMPTY_BODY`);
+          return { ok: false, err: { code: 'EMPTY_BODY', human: 'QQ 接口返回空正文' } };
         }
         diag(`[group-admin] ${method} ${path} → ${res.status} code=${j.code ?? '-'} ${res.ok ? 'ok' : j.message ?? ''}${authRetried || httpRetries > 0 ? ' (retry)' : ''}`);
         if (res.ok && (j.code === undefined || j.code === 0)) {

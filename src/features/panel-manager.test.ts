@@ -304,6 +304,15 @@ describe('GroupAdminClient panels / menu / announces 接口封装', () => {
       if (url.includes('/v2/panels/p_bad_param/target')) {
         return new Response(JSON.stringify({ code: 40030001, message: 'bad param' }), { status: 400 });
       }
+      if (url.includes('/v2/menu') && url.includes('?empty')) {
+        return new Response('', { status: 200 });
+      }
+      if (url.includes('/v2/menu') && url.includes('?badjson')) {
+        return new Response('not-json-<html>', { status: 200 });
+      }
+      if (url.includes('/v2/menu')) {
+        return new Response('{}', { status: 200 });
+      }
       if (url.includes('/announces')) {
         return new Response(JSON.stringify({ announces: [{ type: 'instruction', content: '入群须知' }], next_cursor: '' }), { status: 200 });
       }
@@ -326,6 +335,14 @@ describe('GroupAdminClient panels / menu / announces 接口封装', () => {
     const rErrParam = await api.updatePanelTargets('p_bad_param', { op: 'add', group_openids: ['G_1'] });
     expect(rErrParam.ok).toBe(false);
     if (!rErrParam.ok) expect(rErrParam.err.human).toContain('参数错误');
+
+    // 新机器人 GET /v2/menu 返回合法空 JSON `{}` 应放行；空正文或非 JSON 必须报 ok: false
+    const rMenuNew = await api.getMenu();
+    expect(rMenuNew.ok).toBe(true);
+    const rMenuEmpty = await api.apiCall('GET', '/v2/menu?empty');
+    expect(rMenuEmpty.ok).toBe(false);
+    const rMenuBadJson = await api.apiCall('GET', '/v2/menu?badjson');
+    expect(rMenuBadJson.ok).toBe(false);
   });
 });
 
@@ -591,11 +608,13 @@ describe('v3 回归：按回合面板授权、Dock C2C 路由、botplay 点击�
     const sm = Object.create(SessionManager.prototype) as SessionManager & {
       panelToolLeases: Map<string, { gen: number; expiresAt: number; inFlight: number }>;
       panelLeaseSeq: number;
+      webDirectTurnSessions: Set<string>;
       findByPeer: (sc: string, pid: string) => unknown;
       config: { groupAdmin: { owners: string[] } };
     };
     sm.panelToolLeases = new Map();
     sm.panelLeaseSeq = 0;
+    sm.webDirectTurnSessions = new Set();
     sm.config = { groupAdmin: { owners: ['OWNER_1'] } };
     sm.findByPeer = () => fakeRec;
 
@@ -622,6 +641,21 @@ describe('v3 回归：按回合面板授权、Dock C2C 路由、botplay 点击�
     // 在途调用正常结束 → 同代次租约续期成功
     sm.leavePanelToolCall('group', 'G_ISO', gen1, true, 60_000);
     expect(sm.hasPanelToolForPeer('group', 'G_ISO')).toBe(true);
+
+    // 主人在 DSH 宿主界面直发回合（webDirectTurnSessions）：即使未走 QQ 入站、甚至会话不在 this.sessions 中，租约期内也放行；turn/end 清空后立即拒绝
+    fakeRec.panelTurnAuthorized = false;
+    sm.markWebDirectTurn('sid-1');
+    expect(sm.isWebDirectTurn('sid-1')).toBe(true);
+    expect(sm.isPanelManageAuthorized('group', 'G_ISO', 'sid-1')).toBe(true);
+    // 被替换旧档仍拒绝
+    expect(sm.isPanelManageAuthorized('group', 'G_ISO', 'sid-old')).toBe(false);
+    // 空闲回收/重启后不在 this.sessions 中的 WebUI 直发会话同样放行
+    sm.findByPeer = () => undefined;
+    expect(sm.isPanelManageAuthorized('group', 'G_ISO', 'sid-1')).toBe(true);
+    // turn/end 清除后立刻失效
+    sm.clearWebDirectTurn('sid-1');
+    expect(sm.isWebDirectTurn('sid-1')).toBe(false);
+    expect(sm.isPanelManageAuthorized('group', 'G_ISO', 'sid-1')).toBe(false);
   });
 
   it('2) Dock 私聊 C2C askAiToConfigurePanels：固定投递到 peerId、严按 settingsNs 匹配、失败时回滚工具登记', async () => {

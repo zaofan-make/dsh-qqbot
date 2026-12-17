@@ -1906,6 +1906,25 @@ export class SessionManager {
     /** 按会话记录的面板工具滑动租约（带单调代次 gen 与在途计数 inFlight，防并发回滚误删与跨代误续期） */
     panelToolLeases = new Map();
     panelLeaseSeq = 0;
+    /** 本回合由主人在 DSH 宿主 WebUI 直接打字触发的会话 ID（source.kind==='user' && typeof source.rpcId==='string'；turn/end 或新 QQ 入站回合即清） */
+    webDirectTurnSessions = new Set();
+    /** 标记某会话当前回合为主人在 DSH 宿主界面直接发送 */
+    markWebDirectTurn(sessionId) {
+        const sid = String(sessionId ?? '').trim();
+        if (sid)
+            this.webDirectTurnSessions.add(sid);
+    }
+    /** 清除 DSH 宿主界面直发回合标记（turn/end 或新 QQ 入站回合开始时调用） */
+    clearWebDirectTurn(sessionId) {
+        const sid = String(sessionId ?? '').trim();
+        if (sid)
+            this.webDirectTurnSessions.delete(sid);
+    }
+    /** 查询某会话当前回合是否为主人在 DSH 宿主界面直接发送 */
+    isWebDirectTurn(sessionId) {
+        const sid = String(sessionId ?? '').trim();
+        return !!sid && this.webDirectTurnSessions.has(sid);
+    }
     /** 获取当前有效租约代次（>0 表示未过期；过期且无在途调用时自动清理并返回 0） */
     getPanelToolLeaseGen(scope, peerId) {
         const sc = scope === 'c2c' ? 'c2c' : 'group';
@@ -2019,11 +2038,15 @@ export class SessionManager {
         if (!this.hasActiveOrInFlightPanelLease(sc, pid))
             return false;
         const rec = this.findByPeer(sc, pid);
-        if (!rec)
-            return false;
-        if (boundSessionId && rec.sessionId && String(rec.sessionId) !== boundSessionId)
-            return false;
-        return rec.panelTurnAuthorized === true;
+        if (rec) {
+            if (boundSessionId && rec.sessionId && String(rec.sessionId) !== boundSessionId)
+                return false;
+            if (rec.panelTurnAuthorized === true)
+                return true;
+            return !!rec.sessionId && this.webDirectTurnSessions.has(String(rec.sessionId));
+        }
+        // 空闲回收/重启后直接在 DSH 宿主 WebUI 恢复并打字的回合（会话不在 this.sessions 中）
+        return !!boundSessionId && this.webDirectTurnSessions.has(boundSessionId);
     }
     /** 按会话启用一次 `qq_panel_manage` 工具并开启新一轮 5 分钟滑动租约（仅当会话已在内存并挂载成功时返回 true；否则登记待建会话时挂载并返回 false） */
     enablePanelToolForPeer(scope, peerId, ttlMs = SessionManager.PANEL_TOOL_IDLE_TTL_MS) {
@@ -2525,6 +2548,17 @@ export class SessionManager {
             }
             catch { /* 挂不上就算了（宿主版本差异），不影响主链 */ }
         };
+        onHost('session/event', (payload) => {
+            if (this.disposed || this.webDirectTurnSessions.size === 0)
+                return;
+            try {
+                const p = payload;
+                if (p?.event?.type === 'turn/end' && p.sessionId) {
+                    this.webDirectTurnSessions.delete(String(p.sessionId));
+                }
+            }
+            catch { /* ignore */ }
+        });
         onHost('agent/created', (payload) => {
             if (this.disposed)
                 return; // ★ 4.2：已拆实例不再处理（防已入队的同步派发触发死实例）
@@ -3795,6 +3829,7 @@ export class SessionManager {
                 if (isQqBoundSession) {
                     const DIRECT_MARK = '【主人在 DSH 宿主界面直接发送】';
                     let marked = 0;
+                    let hasWebDirect = false;
                     try {
                         dec.messages = dec.messages.map((m) => {
                             const mm = m;
@@ -3804,6 +3839,7 @@ export class SessionManager {
                             //   QQ 入站 / 群守则 / 小传 / 提问回执 / 定时任务注入 都不是这个形状 ⇒ 一律不动。
                             if (mm.source?.kind !== 'user' || typeof mm.source.rpcId !== 'string')
                                 return m;
+                            hasWebDirect = true;
                             if (!Array.isArray(mm.content))
                                 return m;
                             const i = mm.content.findIndex((c) => c?.type === 'text' && typeof c.text === 'string' && !c.text.startsWith(DIRECT_MARK));
@@ -3815,6 +3851,23 @@ export class SessionManager {
                             marked++;
                             return { ...mm, content: nc };
                         });
+                        // ★ 主人在 DSH 宿主界面直接发送的回合：放行本回合主人权限（含扩展 env.isOwner 与租约期内的 qq_panel_manage），turn/end 即失效
+                        if (hasWebDirect) {
+                            const sidDirect = String(agent?.session?.id ?? '').trim();
+                            if (sidDirect)
+                                this.markWebDirectTurn(sidDirect);
+                            if (recMemo) {
+                                const ownersDirect = Array.isArray(this.config.groupAdmin?.owners)
+                                    ? this.config.groupAdmin.owners.map((x) => String(x ?? '').trim()).filter(Boolean)
+                                    : [];
+                                if (!recMemo.turnSenderId && ownersDirect[0]) {
+                                    recMemo.turnSenderId = ownersDirect[0];
+                                }
+                                if (this.hasActiveOrInFlightPanelLease(recMemo.scope, recMemo.peerId)) {
+                                    recMemo.panelTurnAuthorized = true;
+                                }
+                            }
+                        }
                         if (marked > 0) {
                             const sidNow = String(agent?.session?.id ?? '?');
                             this.logger?.info?.(`[web-direct] 已给 ${marked} 条界面直发消息加"主人直发"标记 (session=${sidNow})`);

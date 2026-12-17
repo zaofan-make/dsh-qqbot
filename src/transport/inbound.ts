@@ -1371,6 +1371,9 @@ export async function handleInbound(
     return;
   }
   if (!hostBusyNothink) {
+    if (record.sessionId && typeof (manager as { clearWebDirectTurn?: (sid: string) => void }).clearWebDirectTurn === 'function') {
+      (manager as { clearWebDirectTurn: (sid: string) => void }).clearWebDirectTurn(String(record.sessionId));
+    }
     record.turnSenderId = isHumanInbound ? String(msg.senderId ?? '') : undefined;
     const startByOwnerNothink = isHumanInbound && ownersWhitelist.includes(String(msg.senderId ?? '').trim());
     record.panelTurnAuthorized = panelAuth || (hasPanelLeaseLive() && (startByOwnerNothink || segmentHasRecentOwner(segNothink)));
@@ -1478,6 +1481,9 @@ export async function handleInbound(
     return;
   }
   if (!hostBusy) {
+    if (record.sessionId && typeof (manager as { clearWebDirectTurn?: (sid: string) => void }).clearWebDirectTurn === 'function') {
+      (manager as { clearWebDirectTurn: (sid: string) => void }).clearWebDirectTurn(String(record.sessionId));
+    }
     record.turnSenderId = isHumanInbound ? String(msg.senderId ?? '') : undefined;
     const startByOwner = isHumanInbound && ownersWhitelist.includes(String(msg.senderId ?? '').trim());
     record.panelTurnAuthorized = panelAuth || (hasPanelLeaseLive() && (startByOwner || segmentHasRecentOwner(segMain)));
