@@ -360,6 +360,77 @@ async function run() {
     fetchOverride = null;
   }
 
+  // 5c. P1-4：聊天长列表按 seq 分组裁剪（≤ 500 + 2）、chatOldest 同步更新与图片委托
+  if (typeof dock.trimChatBySeq === 'function') {
+    // 同 seq 多行不可被拆开
+    const grouped = [];
+    for (let s = 1; s <= 102; s++) {
+      for (let k = 0; k < 5; k++) grouped.push({ seq: s, time: s * 1000 + k, dir: 'in', sender: 'U', text: `m-${s}-${k}` });
+    }
+    const tNew = dock.trimChatBySeq(grouped, 500, 'newest');
+    assert.equal(tNew.trimmed, true, 'trim newest triggered');
+    assert.ok(tNew.items.length <= 500, 'trim newest <= 500');
+    const lastSeq = tNew.items[tNew.items.length - 1].seq;
+    assert.equal(tNew.items.filter((x) => x.seq === lastSeq).length, 5, 'boundary seq group kept intact (newest)');
+
+    const tOld = dock.trimChatBySeq(grouped, 500, 'oldest');
+    assert.equal(tOld.trimmed, true, 'trim oldest triggered');
+    assert.ok(tOld.items.length <= 500, 'trim oldest <= 500');
+    const firstSeq = tOld.items[0].seq;
+    assert.equal(tOld.items.filter((x) => x.seq === firstSeq).length, 5, 'boundary seq group kept intact (oldest)');
+
+    // 模拟 2000 条消息分页上翻 + 下滑续拉
+    const st = dock.state();
+    st.ns = 'im-qqbot-2'; st.gid = 'G1'; st.sendScope = 'group';
+    const all2000 = Array.from({ length: 2000 }, (_, i) => ({
+      seq: i + 1, time: 1700000000000 + (i + 1) * 1000, dir: i % 2 ? 'out' : 'in', sender: 'U', text: 'msg #' + (i + 1),
+    }));
+    fetchOverride = (url) => {
+      const u = String(url || '');
+      if (u.includes('chat/history')) {
+        const qs = new URLSearchParams(u.split('?')[1] || '');
+        const beforeSeq = Number(qs.get('beforeSeq') || 0);
+        const afterSeq = Number(qs.get('afterSeq') || 0);
+        let slice;
+        let hasMore = false;
+        if (beforeSeq > 0) {
+          const older = all2000.filter((x) => x.seq < beforeSeq);
+          slice = older.slice(-150);
+          hasMore = older.length > slice.length;
+        } else if (afterSeq > 0) {
+          const newer = all2000.filter((x) => x.seq > afterSeq);
+          slice = newer.slice(0, 100);
+          hasMore = newer.length > slice.length;
+        } else {
+          slice = all2000.slice(-500);
+          hasMore = true;
+        }
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, items: slice, hasMore }) });
+      }
+      const data = makeMockResponse(url);
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) });
+    };
+    dock.tab('chat');
+    st.chatItems = []; st.chatBusy = '';
+    dock.loadChat(true);
+    await flushMicrotasks(8);
+    const chatBox2 = panel.querySelector('#dk-chat-box');
+    assert.ok(chatBox2 && chatBox2.children.length <= 502, `initial chat DOM children <= 502 (got ${chatBox2 && chatBox2.children.length})`);
+    // 连续上翻 3 次
+    for (let p = 0; p < 3; p++) {
+      dock.loadChat(false);
+      await flushMicrotasks(8);
+    }
+    assert.ok(chatBox2.children.length <= 502, `after paging up, chat DOM children <= 502 (got ${chatBox2.children.length})`);
+    assert.equal(st.chatHasNewer, true, 'chatHasNewer set after trimming newest end');
+    // 在底部触发 loadChatNewer，验证从最旧端裁剪并更新 chatOldest
+    dock.loadChatNewer();
+    await flushMicrotasks(8);
+    assert.ok(st.chatItems.length <= 500, 'chatItems <= 500 after loadChatNewer');
+    assert.equal(st.chatOldest, st.chatItems[0].seq, 'chatOldest updated to first retained seq');
+    fetchOverride = null;
+  }
+
   // 6. 校验清理函数无异常 + qqsTicker 中无残留 dock:* 任务
   assert.ok(typeof win.__qqsDockCleanup === 'function', '__qqsDockCleanup exists');
   win.__qqsDockCleanup();

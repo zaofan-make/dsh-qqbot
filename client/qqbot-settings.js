@@ -3653,6 +3653,8 @@ var QQS_V2_CSS = [
   '.qqs-skel i:nth-child(2){width:82%}.qqs-skel i:nth-child(3){width:64%}',
   '@keyframes qqs-shimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}',
   '@media (prefers-reduced-motion:reduce){.qqs-skel i{animation:none!important;background:var(--qqs-card-solid)!important}}',
+  // ⑩ P1-4：聊天长列表屏幕外跳过布局绘制
+  '#qqs-dock-panel .dk-crow{content-visibility:auto;contain-intrinsic-size:auto 72px}',
 ].join('')
 /** v2 样式层：注入一次，并始终保持在 <head> 末尾（每个 ensure*Css 之后都调一次，幂等） */
 function ensureV2Css() {
@@ -4088,7 +4090,9 @@ function ensureV2Css() {
           state.chatItems = []
           state.chatOldest = 0
           state.chatNewest = 0
+          state.chatHasNewer = false
           state.chatErr = ''
+          state.chatErrObj = null
         } catch (e) { /* ignore */ }
         // 先量球位置(隐藏前), 再隐藏球
         var wr = wrap.getBoundingClientRect()
@@ -7959,23 +7963,29 @@ function ensureV2Css() {
         var jumpLatest = function () {
           var b = panel.querySelector('#dk-chat-box')
           var jb = panel.querySelector('#dk-jump-latest')
-          if (b) { b.scrollTop = b.scrollHeight }
           if (jb) jb.classList.remove('on')
+          if (state.tab === 'chat' && state.chatHasNewer && !state.chatBusy) {
+            state.chatHasNewer = false
+            loadChat(true)
+            return
+          }
+          if (b) { b.scrollTop = b.scrollHeight }
           if (state.tab === 'chat' && !state.chatBusy) { try { loadChatNewer() } catch (e) { /* 还没加载过也没关系 */ } }
         }
         var syncJumpLatest = function (b) {
           try {
             var jb = panel.querySelector('#dk-jump-latest')
             if (!jb || !b) return
-            if ((b.scrollHeight - b.scrollTop - b.clientHeight) > 40) jb.classList.add('on')
+            if (state.chatHasNewer || (b.scrollHeight - b.scrollTop - b.clientHeight) > 40) jb.classList.add('on')
             else jb.classList.remove('on')
           } catch (e) { /* ignore */ }
         }
         if (cbox) cbox.onscroll = function () {
           // ⚠️ 必须放在下面的 early return **之前** —— 否则 tab 不是 chat / 加载中就永远不显示按钮
           syncJumpLatest(cbox)
-          if (state.tab !== 'chat' || !state.chatMore || state.chatBusy) return
-          if (cbox.scrollTop <= 4) loadChat(false) // 顶部 → 加载更早
+          if (state.tab !== 'chat' || state.chatBusy) return
+          if (state.chatMore && cbox.scrollTop <= 4) { loadChat(false); return } // 顶部 → 加载更早
+          if (state.chatHasNewer && (cbox.scrollHeight - cbox.scrollTop - cbox.clientHeight) <= 12) { loadChatNewer() } // 底部且曾裁掉较新端 → 续拉更新
         }
         var jbtn = panel.querySelector('#dk-jump-latest')
         if (jbtn) jbtn.onclick = jumpLatest
@@ -8408,15 +8418,44 @@ function ensureV2Css() {
         if (d.toDateString() === now.toDateString()) return hm
         return (d.getMonth() + 1) + '/' + d.getDate() + ' ' + hm
       }
+      // ★ P1-4：聊天 DOM 上限与按 seq 整组裁剪（绝不拆开同 seq 多行，防止 afterSeq/beforeSeq 游标永久跳过）
+      var CHAT_CAP = 500
+      function groupChatBySeq(items) {
+        var groups = []
+        for (var i = 0; i < items.length; i++) {
+          var it = items[i]
+          var s = it ? it.seq : undefined
+          if (groups.length && groups[groups.length - 1].seq === s) groups[groups.length - 1].rows.push(it)
+          else groups.push({ seq: s, rows: [it] })
+        }
+        return groups
+      }
+      function trimChatBySeq(items, cap, dropEnd) {
+        if (!Array.isArray(items) || items.length <= cap) return { items: items || [], trimmed: false }
+        var groups = groupChatBySeq(items)
+        var total = items.length
+        var trimmed = false
+        while (total > cap && groups.length > 1) {
+          var dropped = (dropEnd === 'oldest') ? groups.shift() : groups.pop()
+          total -= dropped.rows.length
+          trimmed = true
+        }
+        if (!trimmed) return { items: items, trimmed: false }
+        var out = []
+        for (var j = 0; j < groups.length; j++) {
+          for (var k = 0; k < groups[j].rows.length; k++) out.push(groups[j].rows[k])
+        }
+        return { items: out, trimmed: true }
+      }
       // reset=true 拉最新一页(清空重载); reset=false 用 chatOldest 加载更早并保持视口
       function loadChat(reset) {
         if (!state.ns) { renderChatList(); return }
-        if (!chatPeerReady()) { state.chatItems = []; state.chatMore = false; state.chatErr = '先选一个群/私聊目标'; state.chatErrObj = null; renderChatList(); return }
+        if (!chatPeerReady()) { state.chatItems = []; state.chatMore = false; state.chatHasNewer = false; state.chatErr = '先选一个群/私聊目标'; state.chatErrObj = null; renderChatList(); return }
         if (state.chatBusy) return
         var mode = reset ? 'chat' : 'more'
         state.chatBusy = mode
         state.chatErrObj = null
-        if (reset) { state.chatItems = []; state.chatOldest = 0 }
+        if (reset) { state.chatItems = []; state.chatOldest = 0; state.chatHasNewer = false }
         var box = document.getElementById('dk-chat-box')
         var keep = 0
         if (box && mode === 'more') keep = box.scrollHeight - box.scrollTop
@@ -8441,9 +8480,15 @@ function ensureV2Css() {
           if (mode === 'more') {
             var have = {}
             state.chatItems.forEach(function (x) { have[x.seq] = 1 })
-            state.chatItems = list.filter(function (x) { return !have[x.seq] }).concat(state.chatItems)
+            var merged = list.filter(function (x) { return !have[x.seq] }).concat(state.chatItems)
+            var tr = trimChatBySeq(merged, CHAT_CAP, 'newest')
+            state.chatItems = tr.items
+            if (tr.trimmed) state.chatHasNewer = true
           } else {
-            state.chatItems = list
+            var tr0 = trimChatBySeq(list, CHAT_CAP, 'oldest')
+            state.chatItems = tr0.items
+            state.chatHasNewer = false
+            if (tr0.trimmed) d.hasMore = true
           }
           state.chatMore = d.hasMore === true
           state.chatErr = ''
@@ -8552,28 +8597,33 @@ function ensureV2Css() {
             + '</div>'
         }
       }
-      // 2026-10-01: 图片交互绑定抽成函数(增量追加的新节点也要绑; 属性赋值 → 幂等)
+      // ★ P1-4：改为在容器上单次事件委托（click / contextmenu / capture error），避免每次渲染 O(N) 重绑全部图片
       function bindChatImgs(root) {
-        if (!root) return
-        // 图片: 单击/右键 → 灯箱放大(右键不再弹浏览器菜单, 避免误触发 onerror 变加载失败)
-        root.querySelectorAll('img.dk-img').forEach(function (img) {
-          var lbOf = function () { return img.getAttribute('data-lb') || img.src }
-          img.onclick = function (e) { e.preventDefault(); e.stopPropagation(); openLightbox(lbOf()) }
-          img.oncontextmenu = function (e) { e.preventDefault(); e.stopPropagation(); openLightbox(lbOf()) }
-          // 加载失败 → 按兜底链依次重试(QQ 链接 → 图库 id 链接) ② 全都失败才灰字提示
-          img.onerror = function () {
-            var list = []
-            try { list = JSON.parse(img.getAttribute('data-fb') || '[]') || [] } catch (e) { list = [] }
-            var i = Number(img.getAttribute('data-fbi') || '0')
-            if (Array.isArray(list) && i < list.length) {
-              img.setAttribute('data-fbi', String(i + 1))
-              img.setAttribute('data-lb', String(list[i]))
-              img.src = String(list[i])
-              return
-            }
-            img.outerHTML = '<span style="color:#888">[图加载失败]</span>'
+        if (!root || root.__qqsImgDelegated) return
+        root.__qqsImgDelegated = true
+        var onImgOpen = function (e) {
+          var img = e.target && e.target.closest ? e.target.closest('img.dk-img') : null
+          if (!img || !root.contains(img)) return
+          e.preventDefault(); e.stopPropagation()
+          openLightbox(img.getAttribute('data-lb') || img.src)
+        }
+        root.addEventListener('click', onImgOpen)
+        root.addEventListener('contextmenu', onImgOpen)
+        // 加载失败 → 捕获阶段拦截 img error，按兜底链依次重试(QQ 链接 → 图库 id 链接)，全败才灰字提示
+        root.addEventListener('error', function (e) {
+          var img = e.target
+          if (!img || img.tagName !== 'IMG' || !img.classList || !img.classList.contains('dk-img')) return
+          var list = []
+          try { list = JSON.parse(img.getAttribute('data-fb') || '[]') || [] } catch (err) { list = [] }
+          var i = Number(img.getAttribute('data-fbi') || '0')
+          if (Array.isArray(list) && i < list.length) {
+            img.setAttribute('data-fbi', String(i + 1))
+            img.setAttribute('data-lb', String(list[i]))
+            img.src = String(list[i])
+            return
           }
-        })
+          img.outerHTML = '<span style="color:#888">[图加载失败]</span>'
+        }, true)
       }
       function renderChatList(keepScrollOffset) {
         var box = document.getElementById('dk-chat-box')
@@ -8596,7 +8646,9 @@ function ensureV2Css() {
         var html = ''
         if (state.chatMore) html += '<div class="dk-chat-top">↑ 上滑加载更早消息</div>'
         html += state.chatItems.map(chatRowHTML).join('')
-        html += '<div class="dk-chat-bottom">—— 会话尾部 · ' + esc(chatPeerName()) + ' ——</div>'
+        html += state.chatHasNewer
+          ? '<div class="dk-chat-bottom">↓ 继续加载更新的消息</div>'
+          : '<div class="dk-chat-bottom">—— 会话尾部 · ' + esc(chatPeerName()) + ' ——</div>'
         box.innerHTML = html
         bindChatImgs(box)
         // 滚动: 刷新/切目标 → 滚到底; 上滚加载更早 → 保持视口
@@ -8722,8 +8774,38 @@ function ensureV2Css() {
             return !have[keyOf(x)] && (Number(x.time) || 0) >= _tailT
           })
           if (fresh.length) {
+            var boxNow = document.getElementById('dk-chat-box')
+            var atBottom = !boxNow || (boxNow.scrollHeight - boxNow.scrollTop - boxNow.clientHeight) <= 40
+            if (state.chatItems.length + fresh.length > CHAT_CAP) {
+              if (!atBottom && !state.chatHasNewer) {
+                // 用户不在底部且会超上限：不打断阅读位置，仅标记有新消息并亮起「↓ 最新」按钮
+                state.chatHasNewer = true
+                try { var jbN = document.getElementById('dk-jump-latest'); if (jbN) jbN.classList.add('on') } catch (eJ) {}
+                updateChatStatus()
+                return
+              }
+              var trN = trimChatBySeq(state.chatItems.concat(fresh), CHAT_CAP, 'oldest')
+              state.chatItems = trN.items
+              if (trN.trimmed) {
+                state.chatMore = true
+                // ★ 必须把 chatOldest 更新为保留列表首条 seq，否则后续上翻会用旧游标跳过区间
+                state.chatOldest = state.chatItems.length ? state.chatItems[0].seq : 0
+              }
+              if (d.hasMore !== true && fresh.length < 100) state.chatHasNewer = false
+              var _maxN = 0
+              state.chatItems.forEach(function (x) { var n = Number(x.seq); if (n > _maxN) _maxN = n })
+              state.chatNewest = _maxN
+              renderChatList()
+              updateChatStatus()
+              return
+            }
             state.chatItems = state.chatItems.concat(fresh)
+            if (d.hasMore !== true && fresh.length < 100) state.chatHasNewer = false
             appendChatRows(fresh)          // ★ 增量追加: 不重绘、不闪、不跳位置
+          } else if (state.chatHasNewer) {
+            state.chatHasNewer = false
+            var tailEl = document.querySelector('#dk-chat-box .dk-chat-bottom')
+            if (tailEl) tailEl.textContent = '—— 会话尾部 · ' + chatPeerName() + ' ——'
           }
           // 已加载位置 = 列表里最大的事件 seq（同 ①：不能用 tailSeq）
           state.chatItems.forEach(function (x) { var n = Number(x.seq); if (n > state.chatNewest) state.chatNewest = n })
@@ -9256,8 +9338,10 @@ function ensureV2Css() {
             apiInvalidate: apiInvalidate,
             apiClearCache: apiClearCache,
             loadChat: loadChat,
+            loadChatNewer: loadChatNewer,
             loadJoins: loadJoins,
             loadMutes: loadMutes,
+            trimChatBySeq: trimChatBySeq,
           }
           if (typeof window.fetch === 'function' && !window.fetch.__qqsNetWrapped) {
             var _origFetch = window.fetch
