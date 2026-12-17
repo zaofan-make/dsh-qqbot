@@ -157,6 +157,8 @@ export function optionsKeyboard(item, token, ownerId) {
         const style = opt.style ?? 1;
         return {
             id: `${BTN_PREFIX}${item.qid}:${token}:${idx}`,
+            // 单选互斥变灰（上游 ae81be77 实测验证）：必须用固定短字符串，绝不能拼接长题号否则会被 QQ 平台拒收
+            ...(!item.multiSelect ? { group_id: 'question' } : {}),
             render_data: { label, visited_label: visitedLabel, style },
             action: {
                 type: 1,

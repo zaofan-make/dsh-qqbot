@@ -2,9 +2,20 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { ChatScope, Logger, ReplyTarget } from '../types.js';
 import type { ImQQBotConfig } from '../config.js';
 import type { ModelRoute, ModelEntry } from '../model/types.js';
-import type { DshAgent, DshAgentRegistry, SessionRecord, SessionStatus, TokenUsageStats } from './types.js';
+import type { DshAgent, DshAgentRegistry, ModelSwitchMode, ModelSwitchModeUsed, SessionRecord, SessionStatus, TokenUsageStats } from './types.js';
 import type { QQBotSender } from '../transport/outbound-buffer.js';
 import { createGroupAdmin } from '../api/group-admin.js';
+/**
+ * DSH 0.3 `data.fork(childId, { at })` 的安全分叉边界计算（对齐 dsh-api-session-controller）：
+ * 取最后一个已完成的 `turn/end`，向后吞掉不启动新回合的尾随元数据事件，
+ * 遇到新 `turn/start` / `user/message(surfaceOp='append')` / `agent/inbox/spliced` 即停。
+ * 无已完成回合时返回 undefined。
+ */
+export declare function latestCompletedPrefixBoundary(events: readonly {
+    seq?: number;
+    type?: string;
+    surfaceOp?: string;
+}[] | undefined): number | undefined;
 export declare class SessionManager {
     private readonly ctx;
     private readonly agents;
@@ -13,7 +24,10 @@ export declare class SessionManager {
     private sessions;
     /** 每会话 key 的换代单调代次（用于识别 await dispose/create 期间是否已被并发重建或替换） */
     private readonly sessionEpoch;
+    /** 每会话 key 的原地路由写入代次（用于给原地切换与在途分叉建立共同提交顺序，防止迟到分叉覆盖后来的原地切换） */
+    private readonly routeEpoch;
     private bumpEpoch;
+    private bumpRouteEpoch;
     private readonly evictor;
     private readonly modelResolver;
     /** QQ 通道发送能力(由 bootstrap 注入)；仅作为 qqChannel service 暴露给通道工具，不在此注册工具 */
@@ -103,13 +117,45 @@ export declare class SessionManager {
      */
     listReasoningEfforts(): Promise<string[]>;
     getEffectiveModel(scope: ChatScope, peerId: string): ModelRoute | undefined;
+    /** 当前实例是否开启「开新会话时归档旧会话」（默认开） */
+    isArchiveOnNewSessionEnabled(): boolean;
+    /** 读取当前活跃会话 ID（无活跃会话返回 undefined） */
+    getActiveSessionId(scope: ChatScope, peerId: string): string | undefined;
     /**
-     * 切换模型（fork + 重建，对齐 dsh-TUI 的 switchModel）
+     * 预判切到目标模型时是否会触发「换会话（fork/新开）」分支（给 `/model` 弹切换方式确认卡片用）：
+     * - 无活跃会话 → 不会换会话（直接存偏好）；
+     * - 同服务商且同模型（仅改思考强度或无变化）→ 不会换会话（直接原地更新）；
+     * - 活跃会话且服务商或模型发生变化 → 会触发换会话分支，且标注是否跨服务商与当前会话 ID。
+     */
+    willSwitchModelChangeSession(scope: ChatScope, peerId: string, target: {
+        provider: string;
+        model: string;
+    }): {
+        willChange: boolean;
+        crossProvider: boolean;
+        current?: ModelRoute;
+        sessionId?: string;
+    };
+    /**
+     * 切换模型（默认 fork 新开子会话保留上下文；支持显式 mode='in-place' 原地切换或 'fresh' 全新空会话）。
      * ⚠️ 2026-09-11 主人定: 模型偏好改为绑定会话(sessionId)——override 存到 fork 后的
      *    新会话 id, 使新会话/新档不再继承 peer 级旧偏好(修复"新建会话默认火山")。
      */
-    setModelOverride(scope: ChatScope, peerId: string, inputRoute: ModelRoute): Promise<ModelRoute & {
+    setModelOverride(scope: ChatScope, peerId: string, inputRoute: ModelRoute, opts?: {
+        mode?: ModelSwitchMode;
+        confirmIfActive?: boolean;
+        expectedSessionId?: string;
+        /** 可选请求归属守卫：在异步 sanitizeRouteAsync 结束后复检，返回 false 即视为已被更新请求取代 */
+        isStillValid?: () => boolean;
+    }): Promise<ModelRoute & {
         superseded?: boolean;
+        sessionChanged?: boolean;
+        modeUsed?: ModelSwitchModeUsed;
+        sessionId?: string;
+        archiveRequested?: boolean;
+        noCompletedTurnFallback?: boolean;
+        current?: ModelRoute;
+        crossProvider?: boolean;
     }>;
     /**
      * 开新会话(2026-09-08 修 /bot-new 假实现; 同日加 preset 切换):
