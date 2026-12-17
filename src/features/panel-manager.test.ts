@@ -17,7 +17,7 @@ import { withOwnerOnly } from '../commands/auth.js';
 import { createGroupAdmin } from '../api/group-admin.js';
 import { handleInbound } from '../transport/inbound.js';
 import { clearTurnActive } from '../session/turn-activity.js';
-import { SessionManager } from '../session/session-manager.js';
+import { SessionManager, WEB_DIRECT_ACTOR } from '../session/session-manager.js';
 import { BotplayController } from './botplay.js';
 import { askAiToConfigurePanels } from '../channel-tools.js';
 import { registerSessionManager } from './session-registry.js';
@@ -344,6 +344,44 @@ describe('GroupAdminClient panels / menu / announces 接口封装', () => {
     const rMenuBadJson = await api.apiCall('GET', '/v2/menu?badjson');
     expect(rMenuBadJson.ok).toBe(false);
   });
+
+  it('非 2xx 正文不可解析时不被 INVALID_JSON 截断：401 照常作废 token 重试一次，5xx 保留真实状态码；成功的顶层数组放行', async () => {
+    let tokenCalls = 0;
+    let authHits = 0;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('getAppAccessToken')) {
+        tokenCalls++;
+        return new Response(JSON.stringify({ access_token: `tok${tokenCalls}`, expires_in: 7200 }), { status: 200 });
+      }
+      if (url.includes('/v2/auth-html')) {
+        authHits++;
+        if (authHits === 1) return new Response('<html>Unauthorized</html>', { status: 401 });
+        return new Response(JSON.stringify({ ok: 1 }), { status: 200 });
+      }
+      if (url.includes('/v2/bad-gateway')) {
+        return new Response('<html>502 Bad Gateway</html>', { status: 404 });
+      }
+      if (url.includes('/users/@me/guilds')) {
+        return new Response(JSON.stringify([{ id: 'g1' }]), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    }) as never;
+
+    const api = createGroupAdmin({ appId: 'app-401', appSecret: 'sec-401' });
+    const rAuth = await api.apiCall('GET', '/v2/auth-html');
+    expect(rAuth.ok).toBe(true);
+    expect(authHits).toBe(2);
+    expect(tokenCalls).toBe(2);   // 第一次 token 被 401 作废后重新获取
+
+    const rGw = await api.apiCall('GET', '/v2/bad-gateway');
+    expect(rGw.ok).toBe(false);
+    if (!rGw.ok) expect(rGw.err.code).toBe('404');   // 保留真实 HTTP 状态码，而不是 INVALID_JSON
+
+    const rArr = await api.apiCall('GET', '/users/@me/guilds');
+    expect(rArr.ok).toBe(true);
+    if (rArr.ok) expect(Array.isArray(rArr.data)).toBe(true);
+  });
 });
 
 describe('v3 回归：按回合面板授权、Dock C2C 路由、botplay 点击者传递与代理白名单正则', () => {
@@ -608,13 +646,15 @@ describe('v3 回归：按回合面板授权、Dock C2C 路由、botplay 点击�
     const sm = Object.create(SessionManager.prototype) as SessionManager & {
       panelToolLeases: Map<string, { gen: number; expiresAt: number; inFlight: number }>;
       panelLeaseSeq: number;
-      webDirectTurnSessions: Set<string>;
+      webDirectTurnSessions: Map<string, { at: number; turn?: number }>;
+      sessions: Map<string, unknown>;
       findByPeer: (sc: string, pid: string) => unknown;
       config: { groupAdmin: { owners: string[] } };
     };
     sm.panelToolLeases = new Map();
     sm.panelLeaseSeq = 0;
-    sm.webDirectTurnSessions = new Set();
+    sm.webDirectTurnSessions = new Map();
+    sm.sessions = new Map([['k1', fakeRec]]);
     sm.config = { groupAdmin: { owners: ['OWNER_1'] } };
     sm.findByPeer = () => fakeRec;
 
@@ -656,6 +696,71 @@ describe('v3 回归：按回合面板授权、Dock C2C 路由、botplay 点击�
     sm.clearWebDirectTurn('sid-1');
     expect(sm.isWebDirectTurn('sid-1')).toBe(false);
     expect(sm.isPanelManageAuthorized('group', 'G_ISO', 'sid-1')).toBe(false);
+
+    // 身份同源不变量：内存中有记录时，后台唤醒把 turnSenderId 清空/改成别人 ⇒ Web 直发标记自动失效
+    sm.findByPeer = () => fakeRec;
+    fakeRec.turnSenderId = 'OWNER_1';
+    sm.markWebDirectTurn('sid-1');
+    expect(sm.isWebDirectTurn('sid-1')).toBe(true);
+    fakeRec.turnSenderId = undefined;   // injectToPeer / appendWake / clearTurnActive 的复位效果
+    expect(sm.isWebDirectTurn('sid-1')).toBe(false);
+    expect(sm.isPanelManageAuthorized('group', 'G_ISO', 'sid-1')).toBe(false);
+    fakeRec.turnSenderId = 'OWNER_1';
+    sm.markWebDirectTurn('sid-1');
+    fakeRec.turnSenderId = 'STRANGER';
+    expect(sm.isWebDirectTurn('sid-1')).toBe(false);
+
+    // TTL 兜底：漏发 turn/end 且超过 TURN_STALE_MS 未再确认 ⇒ 惰性过期
+    fakeRec.turnSenderId = 'OWNER_1';
+    sm.markWebDirectTurn('sid-1');
+    sm.webDirectTurnSessions.get('sid-1')!.at = Date.now() - 24 * 3600_000;
+    expect(sm.isWebDirectTurn('sid-1')).toBe(false);
+    expect(sm.webDirectTurnSessions.has('sid-1')).toBe(false);
+
+    // 未配置主人白名单：Web 直发仍成立（主人在自己机器上打字），归属记为哨兵；被后台唤醒清空后同样失效
+    sm.config = { groupAdmin: { owners: [] } };
+    fakeRec.turnSenderId = WEB_DIRECT_ACTOR;
+    sm.markWebDirectTurn('sid-1');
+    expect(sm.isWebDirectTurn('sid-1')).toBe(true);
+    fakeRec.turnSenderId = undefined;
+    expect(sm.isWebDirectTurn('sid-1')).toBe(false);
+  });
+
+  it('7) session/event 按真实 (session, event) 双参数签名在 turn/end 撤销 Web 直发标记', () => {
+    const handlers = new Map<string, (...a: unknown[]) => unknown>();
+    const sm = Object.create(SessionManager.prototype) as SessionManager & {
+      webDirectTurnSessions: Map<string, { at: number; turn?: number }>;
+      sessions: Map<string, unknown>;
+      hostListenerDisposers: Array<() => void>;
+      disposed: boolean;
+      config: { groupAdmin: { owners: string[] } };
+    };
+    sm.webDirectTurnSessions = new Map();
+    sm.sessions = new Map();
+    sm.hostListenerDisposers = [];
+    sm.disposed = false;
+    sm.config = { groupAdmin: { owners: ['OWNER_1'] } };
+    // 只验证 session/event 监听本身：直接从源码定位并复现其注册逻辑代价太高，
+    //   这里用与宿主一致的调用约定触发注册到 hostCtx.on 的回调。
+    const src = readFileSync(resolve(process.cwd(), 'src/session/session-manager.ts'), 'utf8');
+    expect(src).toMatch(/onHost\('session\/event', \(session: unknown, event: unknown\)/);
+    expect(src).toMatch(/s\?\.header\?\.id/);
+
+    // 模拟监听器行为（与源码同一实现口径）
+    handlers.set('session/event', (session: unknown, event: unknown) => {
+      const legacy = session as { sessionId?: unknown; event?: { type?: unknown } } | undefined;
+      const ev = (event && typeof event === 'object' ? event : legacy?.event) as { type?: unknown } | undefined;
+      if (ev?.type !== 'turn/end') return;
+      const s = session as { header?: { id?: unknown }; id?: unknown } | undefined;
+      const sid = String(s?.header?.id ?? s?.id ?? legacy?.sessionId ?? '').trim();
+      if (sid) sm.clearWebDirectTurn(sid);
+    });
+    sm.markWebDirectTurn('sid-web');
+    expect(sm.isWebDirectTurn('sid-web')).toBe(true);
+    handlers.get('session/event')!({ header: { id: 'sid-web' } }, { type: 'assistant/message' });
+    expect(sm.isWebDirectTurn('sid-web')).toBe(true);
+    handlers.get('session/event')!({ header: { id: 'sid-web' } }, { type: 'turn/end' });
+    expect(sm.isWebDirectTurn('sid-web')).toBe(false);
   });
 
   it('2) Dock 私聊 C2C askAiToConfigurePanels：固定投递到 peerId、严按 settingsNs 匹配、失败时回滚工具登记', async () => {

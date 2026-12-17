@@ -564,7 +564,14 @@ export function debounceLayer(
             const busyScope: 'group' | 'c2c' = fKind === 'group' ? 'group' : 'c2c';
             const busyHasPanelLease = typeof (manager as { hasActiveOrInFlightPanelLease?: (sc: 'group' | 'c2c', p: string) => boolean }).hasActiveOrInFlightPanelLease === 'function'
               && (manager as { hasActiveOrInFlightPanelLease: (sc: 'group' | 'c2c', p: string) => boolean }).hasActiveOrInFlightPanelLease(busyScope, recPeer);
-            const busyInPanelTurn = (busyRec as { panelTurnAuthorized?: boolean }).panelTurnAuthorized === true && busyHasPanelLease;
+            const busyInPanelTurn = ((busyRec as { panelTurnAuthorized?: boolean }).panelTurnAuthorized === true && busyHasPanelLease)
+              // ★ 2026-12-18（PR #154 复审 Major）：DSH Web 直发主人回合同样隔离非主人插话
+              || (() => {
+                const sid = String((busyRec as { sessionId?: string }).sessionId ?? '').trim();
+                return !!sid
+                  && typeof (manager as { isWebDirectTurn?: (s: string) => boolean }).isWebDirectTurn === 'function'
+                  && (manager as { isWebDirectTurn: (s: string) => boolean }).isWebDirectTurn(sid);
+              })();
             const batchHasNonOwner = pre.some((it) => {
               const sid = String(it?.msg?.senderId ?? '').trim();
               return !sid || !ownersForInterject.includes(sid);

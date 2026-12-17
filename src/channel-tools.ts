@@ -4149,13 +4149,16 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
               //   以及主人在 DSH 宿主界面直发（`source.kind==='user' && typeof source.rpcId==='string'`，`isWebDirectTurn`）。
               //   缺失时 fail-closed（openid=undefined, isOwner=false）并留痕。
               const execSid = String((exec.agent as { session?: { id?: string } } | undefined)?.session?.id ?? recAny?.sessionId ?? '');
+              const ownersForTool = ownerWhitelistOf(mgr);
+              // ★ 2026-12-18：Web 直发 = 主人在自己机器上打字，**不依赖主人白名单**即判 isOwner；
+              //   身份与权限同源 —— 命中时 openid 取 owners[0]（没配则为空），不再沿用可能残留的普通群友 turnSenderId。
               const isWebDirect = !!execSid
                 && typeof (mgr as { isWebDirectTurn?: (sid: string) => boolean } | undefined)?.isWebDirectTurn === 'function'
                 && (mgr as { isWebDirectTurn: (sid: string) => boolean }).isWebDirectTurn(execSid);
-              const ownersForTool = ownerWhitelistOf(mgr);
-              const turnActorOpenid = recAny?.turnSenderId
-                ? String(recAny.turnSenderId)
-                : (isWebDirect && ownersForTool[0] ? ownersForTool[0] : undefined);
+              const rawTurnSender = recAny?.turnSenderId ? String(recAny.turnSenderId) : '';
+              const turnActorOpenid = isWebDirect
+                ? (ownersForTool[0] || undefined)
+                : (rawTurnSender && rawTurnSender !== '__dsh_web_direct__' ? rawTurnSender : undefined);
               const turnIsOwner = (() => {
                 if (isWebDirect) return true;
                 if (!turnActorOpenid) {

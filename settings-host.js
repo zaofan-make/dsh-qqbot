@@ -3246,20 +3246,32 @@ export function apply(ctx) {
       if (withMenu) {
         try {
           const mr = await gc.client.getMenu();
-          if (mr && mr.ok && mr.data && typeof mr.data === 'object') {
-            // GroupAdminClient 已拦截空正文与非 JSON 响应；此处合法空 JSON `{}` 表示新机器人尚未配置过菜单（Go omitempty）
-            const badMenuObj = mr.data.menu !== undefined && (!mr.data.menu || typeof mr.data.menu !== 'object');
-            const badItems = mr.data.menu && mr.data.menu.items !== undefined && !Array.isArray(mr.data.menu.items);
-            if (badMenuObj || badItems) {
+          const isPlainObj = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
+          if (mr && mr.ok && isPlainObj(mr.data)) {
+            // GroupAdminClient 已拦截空正文与非 JSON 响应；此处只承认两类「已知状态」：
+            //   ① 合法空 JSON `{}`（新机器人尚未配置过菜单，Go omitempty）；
+            //   ② 带 `menu`（纯对象，items 为数组或省略）和/或 `version`（有限数字）的正常快照。
+            // ★ 2026-12-18（PR #154 复审）：数组形态（`[]` / `{ menu: [] }`）、非数字 version、
+            //   以及既无 menu 也无 version 却带其它字段的对象，一律视为「无法确认线上状态」并锁定保存，
+            //   绝不归一化成空菜单（客户端保存是整份覆盖的 PUT，误判会清掉线上已有菜单）。
+            const d = mr.data;
+            const keys = Object.keys(d);
+            const badMenuObj = d.menu !== undefined && !isPlainObj(d.menu);
+            const badItems = isPlainObj(d.menu) && d.menu.items !== undefined && !Array.isArray(d.menu.items);
+            const badVersion = d.version !== undefined && (typeof d.version !== 'number' || !Number.isFinite(d.version));
+            const unknownShape = keys.length > 0 && d.menu === undefined && d.version === undefined;
+            if (badMenuObj || badItems || badVersion || unknownShape) {
               menuErr = '拉取私聊菜单返回结构异常，已禁用保存防覆盖';
             } else {
               menu = {
-                version: typeof mr.data.version === 'number' ? mr.data.version : 0,
+                version: typeof d.version === 'number' ? d.version : 0,
                 menu: {
-                  items: (mr.data.menu && Array.isArray(mr.data.menu.items)) ? mr.data.menu.items : [],
+                  items: (isPlainObj(d.menu) && Array.isArray(d.menu.items)) ? d.menu.items : [],
                 },
               };
             }
+          } else if (mr && mr.ok) {
+            menuErr = '拉取私聊菜单返回结构异常，已禁用保存防覆盖';
           } else {
             menuErr = (mr && !mr.ok && mr.err && mr.err.human) || '拉取私聊菜单失败';
           }
@@ -7848,56 +7860,71 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
 
       // ★ 2026-10-24：立刻热重载，不用重启宿主
       //   ext-reload.ts 是项目里现成的重载注册表（middleware-setup 启动时注册了各 reloader），
-      //   走它就不用自己碰 manager/闭包。工具（tools/）由 SessionManager.reloadAllChannelTools
-      //   负责，这里够不到，所以 tools 的启停仍需 /tools-reload 或重启（回执里说明）。
+      //   走它就不用自己碰 manager/闭包。工具（tools/）由 SessionManager.reloadAllChannelTools 负责。
+      // ★ 2026-12-18（PR #154 复审）：
+      //   ① 注册表的 key 是运行时 `dataRootOf()` 解析出的**绝对路径**，这里必须先 `resolve()`，
+      //      否则配置里写相对 dataRoot 时命令/入站重载按原样查找必然失败；
+      //   ② 找到本实例的整体重载器时**只调它一次**（它内部已按本实例 dataRoot 依次重载命令/入站/出站 + 工具），
+      //      不再先单刷三套再整体刷一遍（每次点开关都重复热加载两次）；找不到时才回落单独刷三套。
+      const absRoot = resolve(String(dataRoot));
       const reloaded = { commands: '', inbound: '', outbound: '', tools: '' };
-      try {
-        const mod = await import('./dist/features/ext-reload.js');
-        if (typeof mod.reloadExtCommands === 'function') {
-          const r = await mod.reloadExtCommands(dataRoot);
-          reloaded.commands = (r && r.error) ? ('失败: ' + r.error) : ((r && r.names) ? r.names.length + ' 个' : 'ok');
-        }
-        if (typeof mod.reloadExtInbound === 'function') {
-          const r = await mod.reloadExtInbound(dataRoot);
-          reloaded.inbound = (r && r.error) ? ('失败: ' + r.error) : 'ok';
-        }
-        if (typeof mod.reloadExtOutbound === 'function') {
-          const r = await mod.reloadExtOutbound(dataRoot);
-          reloaded.outbound = (r && r.error) ? ('失败: ' + r.error) : 'ok';
-        }
-      } catch (e) {
-        reloaded.error = String((e && e.message) || e);
-      }
-
-      // 工具注册表归 SessionManager，只能借 middleware-setup 登记在 globalThis 的 reloader
+      const normRoot = (p) => {
+        const s = resolve(String(p || ''));
+        if (process.platform !== 'win32') return s.replace(/\/+$/, '');
+        return s.replace(/[\\/]+/g, '/').replace(/\/+$/, '').toLowerCase();
+      };
+      let toolReloader;
       try {
         const reg = globalThis.__qqbotReloaders;
-        const normRoot = (p) => {
-          const s = String(p || '');
-          if (process.platform !== 'win32') return s.replace(/\/+$/, '');
-          return s.replace(/[\\/]+/g, '/').replace(/\/+$/, '').toLowerCase();
-        };
-        let fn;
         if (reg instanceof Map) {
-          fn = reg.get(dataRoot);
-          if (typeof fn !== 'function') {
-            const want = normRoot(dataRoot);
-            for (const [k, v] of reg.entries()) {
-              if (normRoot(k) === want && typeof v === 'function') { fn = v; break; }
-            }
+          const want = normRoot(absRoot);
+          for (const [k, v] of reg.entries()) {
+            if (typeof v === 'function' && k && normRoot(k) === want) { toolReloader = v; break; }
           }
           // 单实例时兼容回退；多实例绝不乱挑别的实例
-          if (typeof fn !== 'function' && reg.size === 1) fn = [...reg.values()][0];
+          if (typeof toolReloader !== 'function' && reg.size === 1) {
+            const only = [...reg.values()][0];
+            if (typeof only === 'function') toolReloader = only;
+          }
         }
-        if (typeof fn === 'function') {
-          const summary = await fn();
+      } catch { /* ignore */ }
+
+      if (typeof toolReloader === 'function') {
+        try {
+          const summary = String((await toolReloader()) || '');
+          const pick = (prefix) => {
+            const line = summary.split(/\r?\n/).find((l) => l.startsWith(prefix));
+            if (!line) return 'ok';
+            const body = line.slice(prefix.length).trim();
+            return /尚未注册|失败/.test(body) ? ('失败: ' + body) : body;
+          };
+          reloaded.commands = pick('扩展命令:');
+          reloaded.inbound = pick('入站扩展:');
+          reloaded.outbound = pick('出站扩展:');
           reloaded.tools = '已重载';
-          reloaded.toolsSummary = String(summary || '').slice(0, 300);
-        } else {
-          reloaded.tools = '需 /tools-reload（没找到对应实例的 reloader）';
+          reloaded.toolsSummary = summary.slice(0, 300);
+        } catch (e) {
+          reloaded.tools = '失败: ' + String((e && e.message) || e);
         }
-      } catch (e) {
-        reloaded.tools = '失败: ' + String((e && e.message) || e);
+      } else {
+        try {
+          const mod = await import('./dist/features/ext-reload.js');
+          if (typeof mod.reloadExtCommands === 'function') {
+            const r = await mod.reloadExtCommands(absRoot);
+            reloaded.commands = (r && r.error) ? ('失败: ' + r.error) : ((r && r.names) ? r.names.length + ' 个' : 'ok');
+          }
+          if (typeof mod.reloadExtInbound === 'function') {
+            const r = await mod.reloadExtInbound(absRoot);
+            reloaded.inbound = (r && r.error) ? ('失败: ' + r.error) : 'ok';
+          }
+          if (typeof mod.reloadExtOutbound === 'function') {
+            const r = await mod.reloadExtOutbound(absRoot);
+            reloaded.outbound = (r && r.error) ? ('失败: ' + r.error) : 'ok';
+          }
+        } catch (e) {
+          reloaded.error = String((e && e.message) || e);
+        }
+        reloaded.tools = '需 /tools-reload（没找到对应实例的 reloader）';
       }
 
       writeJson(res, 200, { ok: true, key, enabled, disabled: [...set], reloaded });

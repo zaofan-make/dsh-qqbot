@@ -1,3 +1,8 @@
+/**
+ * DSH 宿主界面直发回合在**未配置主人白名单**时写入 `record.turnSenderId` 的哨兵值。
+ * 只用于「本回合仍是界面直发」的同源校验；不是任何真实 openid（扩展拿到的 `env.user.openid` 为空）。
+ */
+export declare const WEB_DIRECT_ACTOR = "__dsh_web_direct__";
 import type { Context } from '@deepseek-ai/cordis';
 import type { ChatScope, Logger, ReplyTarget } from '../types.js';
 import type { ImQQBotConfig } from '../config.js';
@@ -302,14 +307,24 @@ export declare class SessionManager {
     /** 按会话记录的面板工具滑动租约（带单调代次 gen 与在途计数 inFlight，防并发回滚误删与跨代误续期） */
     private readonly panelToolLeases;
     private panelLeaseSeq;
-    /** 本回合由主人在 DSH 宿主 WebUI 直接打字触发的会话 ID（source.kind==='user' && typeof source.rpcId==='string'；turn/end 或新 QQ 入站回合即清） */
+    /**
+     * 本回合由主人在 DSH 宿主 WebUI 直接打字触发的会话（source.kind==='user' && typeof source.rpcId==='string'）。
+     * 值：`at` = 最近一次确认（标记 / 同回合后续 step）的时间戳；`turn` = 标记时的宿主回合号（拿不到为 undefined）。
+     *
+     * ★ 2026-12-18（PR #154 复审 Major）撤销路径（任一命中即清）：
+     *   ① 宿主 `session/event`（`(session, event)` 双参数）的 `turn/end`；
+     *   ② outbound 的 `turn/end` 复位、QQ 空闲入站派发、`injectToPeer` / 出站 appendWake / 违规重试等后台唤醒；
+     *   ③ `agent/pre-step` 发现**已进入新回合且本批没有新的界面直发消息**（兜住其它所有 followup 路径）；
+     *   ④ 超过 `TURN_STALE_MS`（与 healStuckTurn 同口径）未再确认 → 惰性过期；
+     *   ⑤ `disposeAll()`。
+     */
     private readonly webDirectTurnSessions;
-    /** 标记某会话当前回合为主人在 DSH 宿主界面直接发送 */
-    markWebDirectTurn(sessionId: string): void;
-    /** 清除 DSH 宿主界面直发回合标记（turn/end 或新 QQ 入站回合开始时调用） */
-    clearWebDirectTurn(sessionId: string): void;
-    /** 查询某会话当前回合是否为主人在 DSH 宿主界面直接发送 */
-    isWebDirectTurn(sessionId: string): boolean;
+    /** 标记某会话当前回合为主人在 DSH 宿主界面直接发送（由 pre-step 调用；不要求配置主人白名单） */
+    markWebDirectTurn(sessionId: string, turn?: number): void;
+    /** 清除 DSH 宿主界面直发回合标记 */
+    clearWebDirectTurn(sessionId: string | undefined): void;
+    /** 查询某会话当前回合是否为主人在 DSH 宿主界面直接发送（过期惰性清理，fail-closed） */
+    isWebDirectTurn(sessionId: string | undefined): boolean;
     /** 获取当前有效租约代次（>0 表示未过期；过期且无在途调用时自动清理并返回 0） */
     getPanelToolLeaseGen(scope: 'group' | 'c2c', peerId: string): number;
     /** 查询该会话是否仍处于有效的 5 分钟面板工具租约内（过期自动清理并返回 false；用于拒绝新工具调用） */

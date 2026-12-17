@@ -911,7 +911,7 @@ export default {
 };
 ```
 
-**② 入站扩展**：`{数据根}/.qqbot-extensions/inbound/switch-watch.mjs`（识别 `messageScene.ext` 中的 `<switch_id>=1`，给普通消息开头拼上对应中文标签）
+**② 入站扩展**：`{数据根}/.qqbot-extensions/inbound/switch-watch.mjs`（识别 `messageScene.ext` 中的 `<switch_id>=1`，给普通消息开头拼上对应中文标签；按 `ctx.isOwner` 区分「主人 / 用户」措辞——私聊菜单对所有私聊用户全局生效，陌生人也能拨开关）
 
 ```js
 import { readFileSync, existsSync } from 'node:fs';
@@ -932,10 +932,12 @@ function readEnabled() {
   } catch { return false; }
 }
 
-/** 优先读 SDK 驼峰 messageScene.ext，同时兼容蛇形与 raw */
+/** 优先读 SDK 驼峰 messageScene.ext，同时兼容蛇形与 raw（先过滤出字符串再判空） */
 function extOf(msg) {
   for (const c of [msg?.messageScene?.ext, msg?.message_scene?.ext, msg?.raw?.message_scene?.ext, msg?.raw?.messageScene?.ext]) {
-    if (Array.isArray(c) && c.length > 0) return c;
+    if (!Array.isArray(c)) continue;
+    const strs = c.filter((x) => typeof x === 'string');
+    if (strs.length > 0) return strs;
   }
   return [];
 }
@@ -956,9 +958,12 @@ export async function onInbound(ctx, next) {
     const marks = switchMarkers(extOf(msg));
     const raw = String(msg.content ?? '');
     if (marks.length > 0 && !looksLikeSlashCommand(raw)) {
+      // ★ 私聊底部菜单对**所有私聊用户**全局生效：必须按发送者身份区分措辞，
+      //   否则陌生人打开开关也会被拼成「主人打开了…」，误导模型信任其身份。
+      const who = ctx.isOwner === true ? '主人' : '用户';
       const pref = marks
         .map((m) => m.slice(0, -2))
-        .map((id) => `【主人打开了${SWITCH_LABELS[id] || id}】`)
+        .map((id) => `【${who}打开了${SWITCH_LABELS[id] || id}】`)
         .join('');
       if (!raw.startsWith(pref)) {
         ctx.rewrite({ text: pref + raw, reason: '私聊菜单开关状态' });

@@ -6247,12 +6247,18 @@ getAll(scope) {
 - **DSH 宿主 Web/桌面界面直接发送回合放行主人权限**（`src/session/session-manager.ts` + `src/channel-tools.ts` + `src/transport/inbound.ts`）：
   - **问题**：主人在 DSH WebUI 里直接给 QQ 绑定会话发消息（`agent/pre-step` 中由宿主标为 `source.kind === 'user' && typeof source.rpcId === 'string'`，即「【主人在 DSH 宿主界面直接发送】」）时，未设置主人回合态，导致 `qq_panel_manage` 和扩展工具的 `env.user.isOwner` 均被当成非主人拒绝。
   - **修法**：在 `SessionManager` 维护 `webDirectTurnSessions` 集合；`agent/pre-step` 命中 `user-rpc` 时标记该会话为 Web 直发主人回合（面板租约期内同步置 `panelTurnAuthorized = true` 并回填 `turnSenderId`），扩展工具 `env.user.isOwner` 同步放行；在 `session/event` 的 `turn/end` 以及下一次 QQ 入站回合派发时自动清除，绝不泄漏到后续群友回合。
+  - **复审收口（PR #154 v2）**：
+    - Web 直发 = 主人在自己机器上打字，**不依赖主人白名单**；配了 owners 时归属记 `owners[0]`，没配时记哨兵 `WEB_DIRECT_ACTOR`（扩展 `env.user.openid` 为空、`isOwner` 为真）。
+    - `session/event` 签名是 `(session, event)`，会话 id 在 **`session.header.id`**（旧实现按单对象读，turn/end 从不命中 ⇒ 标记永久残留）。
+    - 标记改为 `Map<sid, { at, turn }>`；撤销路径：turn/end（双保险）、QQ 空闲派发、`injectToPeer` / 出站 appendWake / 违规重试、pre-step 发现新回合无新界面直发、`TURN_STALE_MS` 惰性过期、`disposeAll`；另加**身份同源不变量**：内存有记录时 `turnSenderId` 必须仍是主人（或哨兵），任何后台路径复位归属即自动失效。
+    - pre-step 只在「本批有未加标记的新 user-rpc 且不混普通 `kind:'user'` 消息」时授予；普通群友/后台回合已发车时 WebUI 插话不提权（消息仍加「主人直发」标记）。
+    - debounce / inbound 的非主人插话隔离同时覆盖 Web 直发回合。
 - **兼容新机器人 `GET /v2/menu` 返回合法空 JSON `{}`**（`src/api/group-admin.ts` + `settings-host.js`）：
   - **根因**：QQ 服务端（Go `omitempty`）对从未配过私聊底部菜单的机器人返回合法空 JSON `{}`。但此前 `GroupAdminClient` 遇到非 JSON/空正文也静默转成 `{ ok: true, data: {} }`，迫使 `settings-host.js` 把 `{}` 当成坏响应锁死新建与保存。
-  - **修法**：`GroupAdminClient` 显式拒绝非 JSON / 非对象 JSON（`INVALID_JSON`）以及 `GET` 的 HTTP 200 空正文（`EMPTY_BODY`），不再静默转 `{}`；`settings-host.js` 将合法 `{}` 归一化为 `{ version: 0, menu: { items: [] } }` 放开新建与保存，真实网络错/结构异常仍锁定防覆盖。
+  - **修法**：`GroupAdminClient` 仅对**成功响应**（`res.ok`）的非 JSON / 原始值 JSON 返回 `INVALID_JSON`、`GET` 空正文返回 `EMPTY_BODY`；非 2xx 正文不可解析时沿用 `{}` 落到按状态码处理（401 作废 token 重试、保留真实状态码）；成功的顶层数组按 `{ data: [...] }` 承接。`settings-host.js` 只把合法 `{}` 或带合法 `menu`/`version` 的快照归一化，数组形态、非数字 version、无 menu/version 的未知对象一律锁定保存防覆盖。
 - **修复多实例下 `/tools-reload` 与设置页 `ext-toggle` 漏传 `dataRoot`（§11.24 / §26.0 铁律再犯）**（`src/session/session-manager.ts` + `src/gateway/middleware-setup.ts` + `settings-host.js`）：
   - **根因**：`SessionManager.reloadAllChannelTools()` 只给 `reloadExtCommands(dr)` 传了 `dataRoot`，`reloadExtInbound()` 与 `reloadExtOutbound()` 漏传参数；同时 `settings-host.js` 的 `POST /api/qqbot-settings/ext-toggle` 三套全漏传 `dataRoot`，且查 `globalThis.__qqbotReloaders` 时直接回退 `[...reg.values()][0]`；`middleware-setup.ts` 启动时 `reloadOutboundExtensions()` 也漏传 `dataRootOf(config)`。双实例并跑时 `/tools-reload` 会报「入站扩展表尚未注册（已注册 2 个）」导致入站扩展改完永远热重载不进去。
-  - **修法**：上述 4 处全部显式透传本实例 `dataRoot`；`settings-host.js` 按平台归一化路径匹配 `__qqbotReloaders`，仅在 `reg.size === 1` 时兼容回退。
+  - **修法**：上述 4 处全部显式透传本实例 `dataRoot`；`settings-host.js` 先 `resolve()` 成绝对路径再按平台归一化匹配 `__qqbotReloaders`，找到本实例整体重载器时只调一次（不再三套各刷一遍后又整体刷一遍），找不到才回落单刷三套；仅在 `reg.size === 1` 时兼容回退。
 - **修复 `inbound.ts` 蛇形 `message_scene.ext` 漏读 SDK 驼峰 `messageScene.ext`**（`src/transport/inbound.ts`）：
   - `@tencent-connect/qqbot-nodejs` SDK 解码后的消息对象上是驼峰 `msg.messageScene?.ext`，此前 `inbound.ts` 仅读 `msg.message_scene?.ext`，导致实机纯图引用兜底（`ref_msg_idx=`）一直读空。新增 `extractMessageSceneExt()` 按 `messageScene.ext` → `message_scene.ext` → `raw.message_scene.ext` → `raw.messageScene.ext` 顺次提取。
 - **QQ 私聊底部菜单 `type: 'switch'` 实测机制（已写入 `docs/extension-contract.md` 双件套案例）**：

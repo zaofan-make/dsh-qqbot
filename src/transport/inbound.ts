@@ -98,9 +98,9 @@ export function extractMessageSceneExt(msg: {
     raw?.messageScene?.ext,
   ];
   for (const c of candidates) {
-    if (Array.isArray(c) && c.length > 0) {
-      return c.filter((x): x is string => typeof x === 'string');
-    }
+    if (!Array.isArray(c)) continue;
+    const strs = c.filter((x): x is string => typeof x === 'string');
+    if (strs.length > 0) return strs;
   }
   return [];
 }
@@ -694,6 +694,14 @@ export async function handleInbound(
   }
 
   // ── 工具自愈：setup 竞态漏装时补注册通道工具(幂等,几乎零开销) ──
+  // ★ 2026-12-18（PR #154 复审 Major）：DSH Web 直发主人回合进行中，同样纳入「非主人插话隔离」——
+  //   该回合扩展工具 env.user.isOwner === true，普通群友正文不得 inject 进去（落到 followup 排下一普通回合）。
+  const webDirectLive = (): boolean => {
+    const sid = String((record as { sessionId?: string } | undefined)?.sessionId ?? '').trim();
+    return !!sid
+      && typeof (manager as { isWebDirectTurn?: (s: string) => boolean }).isWebDirectTurn === 'function'
+      && (manager as { isWebDirectTurn: (s: string) => boolean }).isWebDirectTurn(sid);
+  };
   try {
     await manager.ensureChannelTools(record);
   } catch (err) {
@@ -1364,7 +1372,7 @@ export async function handleInbound(
     //   语义对齐本仓库既有正确写法：src/features/qq-user-questions.ts 的「忙 → inject」那一档。
     // 隔离护栏：正在运行面板特权回合（含在途租约 inFlight > 0）时，只要本次注入内容（当前发言或汇入的群历史）含非主人正文，
     // 跳过 inject 落入下方 followup 排到下一普通回合，纯主人消息（且历史无成员正文）仍可正常插话。
-    const inPanelPrivNothink = record.panelTurnAuthorized === true && hasPanelLeaseLive();
+    const inPanelPrivNothink = (record.panelTurnAuthorized === true && hasPanelLeaseLive()) || webDirectLive();
     const injectHasNonOwnerNothink = !segOwnerOpenid || historyHasNonOwner;
     const skipNonOwnerInjectNothink = record.turnDispatched === true && inPanelPrivNothink && !panelAuth && injectHasNonOwnerNothink;
     if (wasTurnActiveNothink && !skipNonOwnerInjectNothink && typeof record.agent.inject === 'function') {
@@ -1468,7 +1476,7 @@ export async function handleInbound(
   //      若那时仍走 inject，消息会躺在 next-step 里等下一次外部唤醒（等于漏回）。
   // 隔离护栏：正在运行面板特权回合（含在途租约 inFlight > 0）时，只要本次注入内容（当前发言或汇入的群历史）含非主人正文，
   // 跳过 inject 落入下方 followup 排到下一普通回合，纯主人消息（且历史无成员正文）仍可正常插话。
-  const inPanelPrivMain = record.panelTurnAuthorized === true && hasPanelLeaseLive();
+  const inPanelPrivMain = (record.panelTurnAuthorized === true && hasPanelLeaseLive()) || webDirectLive();
   const injectHasNonOwner = !segOwnerOpenid || historyHasNonOwner;
   const skipNonOwnerInject = record.turnDispatched === true && inPanelPrivMain && !panelAuth && injectHasNonOwner;
   if (wasTurnActive && record.turnActive === true && !skipNonOwnerInject && typeof record.agent.inject === 'function') {
