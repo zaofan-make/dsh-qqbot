@@ -2911,6 +2911,7 @@ window.__ModuleLoader__.load({
       var _t = useState(false), menuSaving = _t[0], setMenuSaving = _t[1]
       var loadSeqRef = React.useRef(0)
       var draftUidRef = React.useRef(0)
+      var menuLoadedRef = React.useRef(false)
       var aliveRef = React.useRef(true)
       useEffect(function () {
         aliveRef.current = true
@@ -3037,11 +3038,15 @@ window.__ModuleLoader__.load({
             setErr((ov && (ov.error || (ov.err && ov.err.human))) || '拉取指令面板失败（请确认机器人已配置 appId / appSecret）')
             setPanels([])
             if (!menuDec.ok) {
+              menuLoadedRef.current = false
               setMenuLoaded(false)
               setMenuLoadErr(menuDec.err)
             } else {
+              // 若此前菜单从未拿到有效基线，即使 preserveDraft=true 也必须先初始化菜单草稿再解锁保存，防空草稿误覆写线上菜单
+              var needInitMenuErr = !preserveDraft || !menuLoadedRef.current
+              menuLoadedRef.current = true
               setMenuLoaded(true); setMenuLoadErr('')
-              if (!preserveDraft) setMenuDraft({ version: menuDec.version, items: menuDec.items })
+              if (needInitMenuErr) setMenuDraft({ version: menuDec.version, items: menuDec.items })
             }
           } else {
             var list = Array.isArray(ov.panels) ? ov.panels : []
@@ -3057,13 +3062,16 @@ window.__ModuleLoader__.load({
                 setDraft(function (cur) { return cur ? cur : buildDraftFromRec(list[0]) })
               }
             }
-            // 与失败分支共用同一解码校验：只有拿到有效 items 数组或明确 version 才解锁保存
+            // 与失败分支共用同一解码校验与基线初始化守卫：只有拿到有效基线后才解锁保存
             if (!menuDec.ok) {
+              menuLoadedRef.current = false
               setMenuLoaded(false)
               setMenuLoadErr(menuDec.err)
             } else {
+              var needInitMenuOk = !preserveDraft || !menuLoadedRef.current
+              menuLoadedRef.current = true
               setMenuLoaded(true); setMenuLoadErr('')
-              if (!preserveDraft) setMenuDraft({ version: menuDec.version, items: menuDec.items })
+              if (needInitMenuOk) setMenuDraft({ version: menuDec.version, items: menuDec.items })
             }
           }
           setLoading(false)
@@ -3194,11 +3202,20 @@ window.__ModuleLoader__.load({
             return
           }
           var newId = wasNew ? (r.data && r.data.panel_id) : origPid
-          // 按草稿 _uid 关联回填，仅当用户当前仍在编辑同一份新建草稿时才回填 panel_id，绝不串写到其他草稿
+          // 按草稿 _uid 关联回填，并从提交快照回填已落盘的 scope/target_type/初始绑定名单，保留用户对正文/备注的继续编辑
           if (wasNew && newId) {
             setDraft(function (cur) {
               if (!cur || cur._uid !== reqUid) return cur
-              return Object.assign({}, cur, { isNew: false, panel_id: newId, targetsOk: true, targetsErr: '' })
+              return Object.assign({}, cur, {
+                isNew: false,
+                panel_id: newId,
+                scope: payload.scope,
+                target_type: payload.target_type,
+                group_openids: Array.isArray(payload.group_openids) ? payload.group_openids.slice() : [],
+                user_openids: Array.isArray(payload.user_openids) ? payload.user_openids.slice() : [],
+                targetsOk: true,
+                targetsErr: '',
+              })
             })
           }
           setHint('✅ 已同步到 QQ' + (newId ? '（panel_id=' + newId + '）' : '') + (r.data && r.data.version ? ' · v' + r.data.version : ''))
@@ -3430,14 +3447,14 @@ window.__ModuleLoader__.load({
             h('div', { style: { display: 'flex', gap: 6 } },
               h('button', { style: btnOk, disabled: saving, onClick: saveDraftPanel }, saving ? '保存中…' : '💾 保存到 QQ'),
               h('button', { style: btnSt, onClick: function () { setDraft(null) } }, '关闭编辑'))),
-          // 基础属性行
+          // 基础属性行（创建提交在途同样锁定场景与作用范围，防止回包前切场景导致 panel_id 与 scope 错配）
           h('div', { style: { display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center', marginBottom: 10 } },
             h('label', { style: { fontSize: 'var(--qqs-fs-sm,12px)' } }, '场景：',
-              h('select', { className: 'qqs-inp', disabled: !draft.isNew, value: draft.scope, onChange: function (e) { updDraft({ scope: e.target.value }) }, style: { marginLeft: 4 } },
+              h('select', { className: 'qqs-inp', disabled: !draft.isNew || saving, value: draft.scope, onChange: function (e) { updDraft({ scope: e.target.value }) }, style: { marginLeft: 4 } },
                 h('option', { value: 'group' }, '👥 群聊 (group)'),
                 h('option', { value: 'c2c' }, '👤 私聊 (c2c)'))),
             h('label', { style: { fontSize: 'var(--qqs-fs-sm,12px)' } }, '作用范围：',
-              h('select', { className: 'qqs-inp', disabled: !draft.isNew, value: draft.target_type, onChange: function (e) { updDraft({ target_type: e.target.value }) }, style: { marginLeft: 4 } },
+              h('select', { className: 'qqs-inp', disabled: !draft.isNew || saving, value: draft.target_type, onChange: function (e) { updDraft({ target_type: e.target.value }) }, style: { marginLeft: 4 } },
                 h('option', { value: 'specific' }, '指定群/用户 (specific)'),
                 h('option', { value: 'all' }, '全场景生效 (all)'))),
             h('label', { style: { fontSize: 'var(--qqs-fs-sm,12px)', flex: 1, minWidth: 200 } }, '面板备注：',
@@ -3521,17 +3538,17 @@ window.__ModuleLoader__.load({
                       : (draft.scope === 'group' ? draft.group_openids : draft.user_openids).map(function (tid) {
                           return h('span', { key: tid, style: { display: 'inline-flex', alignItems: 'center', gap: 4, padding: '2px 8px', borderRadius: 999, background: 'var(--qqs-card-hi,#f1f5f9)', fontSize: 'var(--qqs-fs-xs,11px)' } },
                             nameOfPeer(draft.scope, tid) + ' (' + tid.slice(-6) + ')',
-                            h('button', { disabled: targetBusy, onClick: function () { mutateTarget('del', tid) }, style: { border: 'none', background: 'transparent', color: '#dc2626', cursor: 'pointer', padding: 0, fontWeight: 700 } }, '×'))
+                            h('button', { disabled: targetBusy || (draft.isNew && saving), onClick: function () { mutateTarget('del', tid) }, style: { border: 'none', background: 'transparent', color: '#dc2626', cursor: 'pointer', padding: 0, fontWeight: 700 } }, '×'))
                         }))),
                 h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' } },
-                  h('select', { className: 'qqs-inp', disabled: draft.targetsOk === false, value: targetPick, onChange: function (e) { setTargetPick(e.target.value) }, style: { minWidth: 200 } },
+                  h('select', { className: 'qqs-inp', disabled: draft.targetsOk === false || (draft.isNew && saving), value: targetPick, onChange: function (e) { setTargetPick(e.target.value) }, style: { minWidth: 200 } },
                     h('option', { value: '' }, '从已知列表选择' + (draft.scope === 'group' ? '群' : '私聊') + '…'),
                     (draft.scope === 'group' ? knownGroups : knownC2cs).map(function (it) {
                       var pid = draft.scope === 'group' ? (it.id || it.gid) : (it.peerId || it.id)
                       return h('option', { key: pid, value: pid }, (it.name || pid) + ' (' + String(pid).slice(-6) + ')')
                     })),
-                  h('input', { className: 'qqs-inp', disabled: draft.targetsOk === false, value: targetPick, placeholder: '或直接粘贴 openid', onChange: function (e) { setTargetPick(e.target.value) }, style: { width: 220 } }),
-                  h('button', { style: btnOk, disabled: targetBusy || draft.targetsOk === false || !targetPick.trim(), onClick: function () { mutateTarget('add', targetPick) } }, draft.isNew ? '➕ 加入待绑定列表' : '➕ 立即绑定到 QQ')))
+                  h('input', { className: 'qqs-inp', disabled: draft.targetsOk === false || (draft.isNew && saving), value: targetPick, placeholder: '或直接粘贴 openid', onChange: function (e) { setTargetPick(e.target.value) }, style: { width: 220 } }),
+                  h('button', { style: btnOk, disabled: targetBusy || (draft.isNew && saving) || draft.targetsOk === false || !targetPick.trim(), onClick: function () { mutateTarget('add', targetPick) } }, draft.isNew ? '➕ 加入待绑定列表' : '➕ 立即绑定到 QQ')))
             : null) : null,
 
         // ── 可折叠：私聊全局自定义菜单（/v2/menu）──
@@ -5299,20 +5316,40 @@ function ensureV2Css() {
         state.detected = { src: 'none', sid: '', title: '' }
         return ''
       }
+      var _lookupSessionSeq = 0
       function lookupCurrentSession(cb) {
         var sid = readCurrentSessionId()
-        if (!sid) { cb(null); return }
+        var reqNs = state.ns || ''
+        if (!sid) { cb(null, { ok: true, stale: false }); return }
+        var seq = ++_lookupSessionSeq
         api('session-lookup', 'sessionId=' + encodeURIComponent(sid)).then(function (d) {
-          if (d && d.ok && Array.isArray(d.hits) && d.hits.length) {
+          var curSidNow = ''
+          try { curSidNow = readCurrentSessionId() || '' } catch (e) {}
+          // 丢弃旧请求回包：在改写共享 state.detectedHit 之前先校验 seq / SID / 账号，防切会话串写
+          if (seq !== _lookupSessionSeq || curSidNow !== sid || (state.ns || '') !== reqNs) {
+            cb(null, { ok: false, stale: true })
+            return
+          }
+          if (!d || !d.ok) {
+            cb(null, { ok: false, stale: false })
+            return
+          }
+          if (Array.isArray(d.hits) && d.hits.length) {
             state.detectedHit = d.hits[0]
             state.detectedHitNs = state.ns || ''   // ★ 记下命中时的账号归属（兔子 Major #1）
             state.detectedHitSid = sid              // ★ 记下命中时的 Web 会话 id（兔子 Major：同账号切会话防串）
-            cb(d.hits[0])
+            cb(d.hits[0], { ok: true, stale: false })
             return
           }
           state.detectedHit = null
-          cb(null)
-        }).catch(function () { state.detectedHit = null; cb(null) })
+          state.detectedHitSid = sid
+          cb(null, { ok: true, stale: false })
+        }).catch(function () {
+          var curSidNow = ''
+          try { curSidNow = readCurrentSessionId() || '' } catch (e) {}
+          var stale = seq !== _lookupSessionSeq || curSidNow !== sid || (state.ns || '') !== reqNs
+          cb(null, { ok: false, stale: stale })
+        })
       }
       function curDataDir() {
         var ac = null; state.accts.forEach(function (a) { if (a.ns === state.ns) ac = a })
@@ -7863,11 +7900,12 @@ function ensureV2Css() {
             body += '<div id="dk-pm-bs">' + renderDockBotStateBoxHtml(pmTarget) + '</div>'
             body += '<div id="dk-pm-body">' + renderDockPanelsBodyHtml(pmTarget) + '</div>'
             body += '<div class="dk-msg" id="dk-pm-hint" style="color:' + (bindErrNow ? '#c23131' : '#2f9e44') + ';margin:2px 0">' + esc(bindMsgNow) + '</div>'
+            var aiReqNow = (state.pmAiReqByKey && state.pmAiReqByKey[pmKeyNow]) || ''
             body += '<div style="border-top:1px dashed #e2d9ff;margin-top:8px;padding-top:8px">'
               + '<div class="dk-row" style="font-weight:700;font-size:var(--qqs-fs-sm,12px);color:#4a3a9f">🤖 让 AI 帮配指令面板（同时给本会话注册 qq_panel_manage 工具）</div>'
-              + '<div class="dk-row" style="margin:3px 0"><textarea id="dk-pm-req" rows="2" placeholder="可选：直接写需求（如：帮我给本群配个群友常用面板，含 /help /botplay /ping，管理员多加 /model）；留空则让 AI 先给出推荐方案。" style="flex:1;box-sizing:border-box;font-size:var(--qqs-fs-sm,12px);padding:5px 7px;border:1px solid #ddd;border-radius:6px;resize:vertical">' + esc(state.pmAiReq || '') + '</textarea></div>'
+              + '<div class="dk-row" style="margin:3px 0"><textarea id="dk-pm-req" data-pmkey="' + esc(pmKeyNow) + '" rows="2" placeholder="可选：直接写需求（如：帮我给本群配个群友常用面板，含 /help /botplay /ping，管理员多加 /model）；留空则让 AI 先给出推荐方案。" style="flex:1;box-sizing:border-box;font-size:var(--qqs-fs-sm,12px);padding:5px 7px;border:1px solid #ddd;border-radius:6px;resize:vertical">' + esc(aiReqNow) + '</textarea></div>'
               + '<div class="dk-row" style="gap:8px;align-items:center">'
-              + '<button class="dk-btn ok" id="dk-pm-ai"' + ((!pmTarget.peerId || pmTarget.stale || aiBusyNow) ? ' disabled' : '') + '>' + (aiBusyNow ? '唤醒中…' : '🤖 让 AI 帮配指令面板') + '</button>'
+              + '<button class="dk-btn ok" id="dk-pm-ai"' + ((!pmTarget.peerId || pmTarget.stale || pmTarget.nsMismatch || pmTarget.lookupErr || aiBusyNow) ? ' disabled' : '') + '>' + (aiBusyNow ? '唤醒中…' : '🤖 让 AI 帮配指令面板') + '</button>'
               + '<span class="dk-msg" style="flex:1;font-size:var(--qqs-fs-xs,11px);color:#888">等效斜杠命令：群/私聊直接发 <code>/panel [需求]</code>（仅主人）</span></div>'
               + '<div class="dk-msg" id="dk-pm-aihint" style="color:' + (aiErrNow ? '#c23131' : '#2f9e44') + ';margin:2px 0">' + esc(aiMsgNow) + '</div>'
               + '</div>'
@@ -8745,6 +8783,7 @@ function ensureV2Css() {
       var _pmBindSeq = 0
       var _pmAiSeq = 0
       var _pmLookupDoneKey = ''
+      var _pmLookupErrKey = ''
       var _pmLookupInFlightKey = ''
       function curPeerForPm() {
         var targetNs = curNsForSp()
@@ -8752,34 +8791,31 @@ function ensureV2Css() {
         try { curSid = readCurrentSessionId() || '' } catch (e) {}
         var lkKey = targetNs + '|' + curSid
         var hit = state.detectedHit
-        var sidMismatch = !!(curSid && state.detectedHitSid !== curSid)
-        if (hit && hit.peerId) {
-          if (sidMismatch) {
-            if (_pmLookupDoneKey !== lkKey) {
-              return { scope: 'group', peerId: '', stale: true, nsMismatch: false, sid: curSid, label: '正在重新识别当前会话…' }
+        // 只要 Web 当前打开了具体会话 curSid，就绝不回退到聊天页手动选中的 state.gid（防重查在途误操作错群）
+        if (curSid) {
+          if (hit && hit.peerId && state.detectedHitSid === curSid) {
+            var hitNs = String(hit.ns || state.detectedHitNs || '')
+            if (hitNs && targetNs && hitNs !== targetNs) {
+              return { scope: 'group', peerId: '', stale: false, nsMismatch: true, lookupErr: false, hitNs: hitNs, sid: curSid, label: '当前会话属于账号「' + hitNs + '」' }
             }
-            return { scope: 'group', peerId: '', stale: false, nsMismatch: false, sid: curSid, label: '(当前为非 QQ 会话)' }
+            var sc = hit.scope === 'c2c' ? 'c2c' : 'group'
+            var nm = hit.name || ('…' + String(hit.peerId).slice(-6))
+            return { scope: sc, peerId: String(hit.peerId), stale: false, nsMismatch: false, lookupErr: false, sid: curSid, label: (sc === 'c2c' ? '私聊「' : '群「') + nm + '」' }
           }
-          var hitNs = String(hit.ns || state.detectedHitNs || '')
-          if (hitNs && targetNs && hitNs !== targetNs) {
-            return { scope: 'group', peerId: '', stale: false, nsMismatch: true, hitNs: hitNs, sid: curSid, label: '当前会话属于账号「' + hitNs + '」' }
+          if (_pmLookupErrKey === lkKey) {
+            return { scope: 'group', peerId: '', stale: false, nsMismatch: false, lookupErr: true, sid: curSid, label: '(识别当前会话失败)' }
           }
-          var sc = hit.scope === 'c2c' ? 'c2c' : 'group'
-          var nm = hit.name || ('…' + String(hit.peerId).slice(-6))
-          return { scope: sc, peerId: String(hit.peerId), stale: false, nsMismatch: false, sid: curSid, label: (sc === 'c2c' ? '私聊「' : '群「') + nm + '」' }
-        }
-        // Web 当前有选中会话但尚未完成识别时，不得回退到旧 state.gid；每个 (ns, sid) 最多自动查一次
-        if (curSid && state.detectedHitSid !== curSid) {
           if (_pmLookupDoneKey !== lkKey) {
-            return { scope: 'group', peerId: '', stale: true, nsMismatch: false, sid: curSid, label: '正在识别当前会话…' }
+            return { scope: 'group', peerId: '', stale: true, nsMismatch: false, lookupErr: false, sid: curSid, label: '正在识别当前会话…' }
           }
-          return { scope: 'group', peerId: '', stale: false, nsMismatch: false, sid: curSid, label: '(当前为非 QQ 会话)' }
+          return { scope: 'group', peerId: '', stale: false, nsMismatch: false, lookupErr: false, sid: curSid, label: '(当前为非 QQ 会话)' }
         }
+        // 仅当 Web 当前未打开任何会话（!curSid）时，才回退到聊天页选中的群
         var gid = ''
         try { gid = curHitGid() || '' } catch (e) {}
         if (!gid) gid = state.gid || ''
-        if (gid) return { scope: 'group', peerId: String(gid), stale: false, nsMismatch: false, sid: curSid, label: '群「…' + String(gid).slice(-6) + '」' }
-        return { scope: 'group', peerId: '', stale: false, nsMismatch: false, sid: curSid, label: '(未选中会话)' }
+        if (gid) return { scope: 'group', peerId: String(gid), stale: false, nsMismatch: false, lookupErr: false, sid: '', label: '群「…' + String(gid).slice(-6) + '」' }
+        return { scope: 'group', peerId: '', stale: false, nsMismatch: false, lookupErr: false, sid: '', label: '(未选中会话)' }
       }
       function pmSessionKeyOf(nsVal, target) {
         return (nsVal || '') + '|' + (target.scope || 'group') + '|' + (target.peerId || '')
@@ -8818,6 +8854,9 @@ function ensureV2Css() {
         var busyPid = targetBindBusy ? state.pmBindBusy.pid : ''
         if (pmTarget.stale) {
           return '<div class="dk-empty">正在识别当前 Web 会话与账号归属，识别完成后自动加载面板…</div>'
+        }
+        if (pmTarget.lookupErr) {
+          return '<div class="dk-empty" style="color:#c23131">⚠️ 识别当前会话失败（网络或宿主暂不可达），请点上方「🔄 刷新」重试。</div>'
         }
         if (pmTarget.nsMismatch) {
           return '<div class="dk-empty">当前 Web 会话属于账号「<b>' + esc(pmTarget.hitNs || '') + '</b>」，与顶部选中的账号不一致；请把顶部下拉框切回对应账号，或切换到本账号的会话。</div>'
@@ -8859,7 +8898,7 @@ function ensureV2Css() {
               + '</div>'
               + (!targetsKnown
                 ? '<button class="dk-btn" disabled title="详情拉取失败，无法确认当前是否已绑定">状态未知</button>'
-                : '<button class="dk-btn ' + (bound ? 'no' : 'ok') + '" data-pmbind="' + esc(p.panel_id) + '" data-pmop="' + (bound ? 'del' : 'add') + '"' + (targetBindBusy ? ' disabled' : '') + '>' + (isBusy ? '处理中…' : (bound ? '取消绑定' : '➕ 绑定本会话')) + '</button>')
+                : '<button class="dk-btn ' + (bound ? 'no' : 'ok') + '" data-pmbind="' + esc(p.panel_id) + '" data-pmop="' + (bound ? 'del' : 'add') + '" data-pmkey="' + esc(pmKeyNow) + '"' + (targetBindBusy ? ' disabled' : '') + '>' + (isBusy ? '处理中…' : (bound ? '取消绑定' : '➕ 绑定本会话')) + '</button>')
               + '</div>'
           })
           html += '</div>'
@@ -8885,34 +8924,54 @@ function ensureV2Css() {
         var aiB = panel.querySelector('#dk-pm-ai')
         var aiBusyNow = !!(state.pmAiBusy && state.pmAiBusy.key === pmKeyNow && state.pmAiBusy.busy)
         if (aiB) {
-          aiB.disabled = !t.peerId || !!t.stale || !!t.nsMismatch || aiBusyNow
+          aiB.disabled = !t.peerId || !!t.stale || !!t.nsMismatch || !!t.lookupErr || aiBusyNow
           aiB.textContent = aiBusyNow ? '唤醒中…' : '🤖 让 AI 帮配指令面板'
         }
+        // 按账号+会话键隔离 AI 配置需求草稿：仅在真正切换目标会话时才同步 textarea.value，同会话刷新绝不打断输入光标与拼音
+        var reqTa = panel.querySelector('#dk-pm-req')
+        if (reqTa && reqTa.getAttribute('data-pmkey') !== pmKeyNow) {
+          reqTa.setAttribute('data-pmkey', pmKeyNow)
+          reqTa.value = (state.pmAiReqByKey && state.pmAiReqByKey[pmKeyNow]) || ''
+        }
         var ah = panel.querySelector('#dk-pm-aihint')
-        if (ah && state.pmAiBusy && state.pmAiBusy.key === pmKeyNow) {
-          ah.style.color = state.pmAiBusy.err ? '#c23131' : '#2f9e44'
-          ah.textContent = state.pmAiBusy.msg || ''
+        if (ah) {
+          if (state.pmAiBusy && state.pmAiBusy.key === pmKeyNow) {
+            ah.style.color = state.pmAiBusy.err ? '#c23131' : '#2f9e44'
+            ah.textContent = state.pmAiBusy.msg || ''
+          } else {
+            ah.textContent = ''
+          }
         }
         var hEl = panel.querySelector('#dk-pm-hint')
-        if (hEl && state.pmBindMsg && state.pmBindMsg.key === pmKeyNow) {
-          hEl.style.color = state.pmBindMsg.err ? '#c23131' : '#2f9e44'
-          hEl.textContent = state.pmBindMsg.msg || ''
+        if (hEl) {
+          if (state.pmBindMsg && state.pmBindMsg.key === pmKeyNow) {
+            hEl.style.color = state.pmBindMsg.err ? '#c23131' : '#2f9e44'
+            hEl.textContent = state.pmBindMsg.msg || ''
+          } else {
+            hEl.textContent = ''
+          }
         }
       }
       function ensureFreshPmIdentity() {
         var t = curPeerForPm()
         if (!t.stale) return t
         var reqKey = curNsForSp() + '|' + (t.sid || '')
-        if (_pmLookupInFlightKey === reqKey || _pmLookupDoneKey === reqKey) return t
+        if (_pmLookupInFlightKey === reqKey || _pmLookupDoneKey === reqKey || _pmLookupErrKey === reqKey) return t
         _pmLookupInFlightKey = reqKey
-        // 复用实际的 lookupCurrentSession（绝不调用 paintBody()，避免打断输入焦点；每个 (ns,sid) 最多自动查一次）
-        lookupCurrentSession(function () {
+        // 复用带请求序号与会话校验的 lookupCurrentSession（绝不调 paintBody()；网络失败记为 lookupErr 而非非 QQ 会话）
+        lookupCurrentSession(function (_hit, meta) {
           if (_pmLookupInFlightKey === reqKey) _pmLookupInFlightKey = ''
-          _pmLookupDoneKey = reqKey
+          if (meta && meta.stale) return
+          if (meta && meta.ok) {
+            _pmLookupDoneKey = reqKey
+            if (_pmLookupErrKey === reqKey) _pmLookupErrKey = ''
+          } else {
+            _pmLookupErrKey = reqKey
+          }
           if (open && state.tab === 'session' && (state.stTab || 'lm') === 'pm') {
             syncDockPanelsDom(); syncDockBotStateDom()
             var nextT = curPeerForPm()
-            if (!nextT.stale && !nextT.nsMismatch && nextT.peerId) {
+            if (!nextT.stale && !nextT.nsMismatch && !nextT.lookupErr && nextT.peerId) {
               loadDockPanels(false); loadDockBotState(false)
             }
           }
@@ -8975,7 +9034,7 @@ function ensureV2Css() {
       function bindDockPanelsEvents() {
         if (!panel) return
         var refB = panel.querySelector('#dk-pm-refresh')
-        if (refB) refB.onclick = function () { _pmLookupDoneKey = ''; loadDockPanels(true); loadDockBotState(true) }
+        if (refB) refB.onclick = function () { _pmLookupDoneKey = ''; _pmLookupErrKey = ''; loadDockPanels(true); loadDockBotState(true) }
         var bsBox = panel.querySelector('#dk-pm-bs')
         if (bsBox) bsBox.onclick = function (e) {
           var tgt = e && e.target
@@ -8989,10 +9048,13 @@ function ensureV2Css() {
           if (!btn || btn.disabled) return
           var pid = btn.getAttribute('data-pmbind')
           var op = btn.getAttribute('data-pmop') || 'add'
+          var btnKey = btn.getAttribute('data-pmkey') || ''
           var t = ensureFreshPmIdentity()
-          if (t.stale || t.nsMismatch || !pid || !t.peerId) return
+          if (t.stale || t.nsMismatch || t.lookupErr || !pid || !t.peerId) { syncDockPanelsDom(); return }
           var reqNs = curNsForSp()
           var reqKey = pmSessionKeyOf(reqNs, t)
+          // 核对按钮渲染目标与当前目标一致，防止切换会话瞬间误操作旧按钮
+          if (btnKey && btnKey !== reqKey) { syncDockPanelsDom(); return }
           // 同目标会话内串行互斥：已有写操作在途时拒绝并发点击，防撞 QQ 并发锁与状态覆盖
           if (state.pmBindBusy && state.pmBindBusy.key === reqKey) return
           var bSeq = ++_pmBindSeq
@@ -9030,13 +9092,14 @@ function ensureV2Css() {
           var t = ensureFreshPmIdentity()
           var reqNs = curNsForSp()
           var reqKey = pmSessionKeyOf(reqNs, t)
-          if (t.stale || t.nsMismatch || !t.peerId) {
-            state.pmAiBusy = { key: reqKey, busy: false, err: true, msg: t.nsMismatch ? '当前会话属于另一账号，请先切换顶栏账号' : (t.stale ? '正在识别当前会话，请稍候重试' : '请先选中一个群或私聊会话') }
+          if (t.stale || t.nsMismatch || t.lookupErr || !t.peerId) {
+            state.pmAiBusy = { key: reqKey, busy: false, err: true, msg: t.nsMismatch ? '当前会话属于另一账号，请先切换顶栏账号' : (t.lookupErr ? '识别当前会话失败，请先点刷新重试' : (t.stale ? '正在识别当前会话，请稍候重试' : '请先选中一个群或私聊会话')) }
             syncDockPanelsDom()
             return
           }
           var ta = panel.querySelector('#dk-pm-req')
-          var reqText = ta ? String(ta.value || '').trim() : String(state.pmAiReq || '').trim()
+          var taMatches = !!(ta && ta.getAttribute('data-pmkey') === reqKey)
+          var reqText = taMatches ? String(ta.value || '').trim() : String((state.pmAiReqByKey && state.pmAiReqByKey[reqKey]) || '').trim()
           var aSeq = ++_pmAiSeq
           state.pmAiBusy = { key: reqKey, busy: true, err: false, msg: '正在给本会话注册面板工具并唤醒 AI…' }
           syncDockPanelsDom()
@@ -9061,9 +9124,13 @@ function ensureV2Css() {
       }
 
       function bindBodyEvents() {
-        // ── 🎛 单会话指令面板绑定与 AI 唤醒 ──
+        // ── 🎛 单会话指令面板绑定与 AI 唤醒（按账号+会话键保存草稿，切换会话绝不串需求）──
         var pmReq = panel.querySelector('#dk-pm-req')
-        if (pmReq) pmReq.oninput = function (e) { state.pmAiReq = e.target.value }
+        if (pmReq) pmReq.oninput = function (e) {
+          var k = pmReq.getAttribute('data-pmkey') || pmSessionKeyOf(curNsForSp(), curPeerForPm())
+          if (!state.pmAiReqByKey || typeof state.pmAiReqByKey !== 'object') state.pmAiReqByKey = {}
+          state.pmAiReqByKey[k] = e.target.value
+        }
         // ── 📝 单会话群守则（2026-12-14 需求 B）──
         // 照抄本文件既有模式：paintBody() 渲染完 → bindBodyEvents() 统一绑事件。
         var spSave = panel.querySelector('#dk-sp-save')

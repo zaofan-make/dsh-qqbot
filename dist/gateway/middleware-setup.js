@@ -877,26 +877,32 @@ onDispose) {
                         if (isVerifiedPanelCmd) {
                             // 主人 /panel 命令：直连 handleInbound 并把单回合面板权限严格绑定到本次实际派发的回合
                             const inboundResult = { dispatched: false };
-                            await handleInbound({
-                                kind: k0,
-                                senderId: k0 === 'c2c' ? pid : String(m0.senderId ?? ''),
-                                senderName: String(wk?.senderName || '指令面板配置'),
-                                content: wText,
-                                messageId: '',
-                                timestamp: new Date().toISOString(),
-                                groupOpenid: k0 === 'group' ? pid : undefined,
-                                msgType: 0,
-                            }, manager, config, logger, {
-                                qqInboundForceWake: true,
-                                qqInboundForceWakeReason: 'panel-command',
-                                qqInboundPanelAuthorized: true,
-                                qqInboundResult: inboundResult,
-                            });
+                            try {
+                                await handleInbound({
+                                    kind: k0,
+                                    senderId: k0 === 'c2c' ? pid : String(m0.senderId ?? ''),
+                                    senderName: String(wk?.senderName || '指令面板配置'),
+                                    content: wText,
+                                    messageId: '',
+                                    timestamp: new Date().toISOString(),
+                                    groupOpenid: k0 === 'group' ? pid : undefined,
+                                    msgType: 0,
+                                }, manager, config, logger, {
+                                    qqInboundForceWake: true,
+                                    qqInboundForceWakeReason: 'panel-command',
+                                    qqInboundPanelAuthorized: true,
+                                    qqInboundResult: inboundResult,
+                                });
+                            }
+                            catch (wakeErr) {
+                                inboundResult.dispatched = false;
+                                inboundResult.reason = wakeErr instanceof Error ? wakeErr.message : String(wakeErr);
+                            }
                             if (!inboundResult.dispatched) {
                                 if (!wk?.hadToolBefore)
                                     manager.revokePanelToolForPeer(k0, pid);
-                                const errTip = inboundResult.reason === 'busy-non-owner'
-                                    ? '⚠️ 当前群正在处理其他成员的对话，请等当前回合结束后再发 `/panel`。'
+                                const errTip = inboundResult.reason === 'busy-non-owner' || inboundResult.reason === 'busy'
+                                    ? '⚠️ 当前会话正忙，请等当前回合结束后再发 `/panel`。'
                                     : `⚠️ 唤醒 AI 配置指令面板失败（${inboundResult.reason || '未派发'}），未授予面板权限。`;
                                 try {
                                     await ctx.bot?.sendText(ctx.replyTarget, errTip);

@@ -1901,25 +1901,51 @@ export class SessionManager {
         catch { /* 注册失败不影响建会话 */ }
         return record;
     }
+    /** `qq_panel_manage` 滑动空闲过期时间：5 分钟无调用即永久失效，需主人再次通过 Dock 或 /panel 触发注册 */
+    static PANEL_TOOL_IDLE_TTL_MS = 5 * 60_000;
     /** 已按需开启指令面板配置工具 `qq_panel_manage` 的会话（`${scope}:${peerId}`，不污染其他会话） */
     panelToolPeers = new Set();
-    /** 查询该会话是否已登记按需开启 `qq_panel_manage` */
+    /** 每个会话 `qq_panel_manage` 的滑动到期时间戳（每次调用完重置为 now + 5min，到期后彻底不可用） */
+    panelToolExpiresAt = new Map();
+    /** 查询该会话是否仍处于有效的 5 分钟面板工具租约内（过期自动清理并返回 false） */
     hasPanelToolForPeer(scope, peerId) {
         const sc = scope === 'c2c' ? 'c2c' : 'group';
         const pid = String(peerId ?? '').trim();
-        return !!pid && this.panelToolPeers.has(`${sc}:${pid}`);
+        if (!pid)
+            return false;
+        const pk = `${sc}:${pid}`;
+        if (!this.panelToolPeers.has(pk))
+            return false;
+        const exp = this.panelToolExpiresAt.get(pk) ?? 0;
+        if (exp <= Date.now()) {
+            this.panelToolPeers.delete(pk);
+            this.panelToolExpiresAt.delete(pk);
+            return false;
+        }
+        return true;
+    }
+    /** 每次 `qq_panel_manage` 调用完成后重置 5 分钟滑动计时器 */
+    touchPanelToolLease(scope, peerId, ttlMs = SessionManager.PANEL_TOOL_IDLE_TTL_MS) {
+        const sc = scope === 'c2c' ? 'c2c' : 'group';
+        const pid = String(peerId ?? '').trim();
+        if (!pid || !this.hasPanelToolForPeer(sc, pid))
+            return;
+        this.panelToolExpiresAt.set(`${sc}:${pid}`, Date.now() + Math.max(1_000, ttlMs));
     }
     /** 回滚刚登记但唤醒失败的面板工具记录 */
     revokePanelToolForPeer(scope, peerId) {
         const sc = scope === 'c2c' ? 'c2c' : 'group';
         const pid = String(peerId ?? '').trim();
-        if (pid)
-            this.panelToolPeers.delete(`${sc}:${pid}`);
+        if (!pid)
+            return;
+        const pk = `${sc}:${pid}`;
+        this.panelToolPeers.delete(pk);
+        this.panelToolExpiresAt.delete(pk);
     }
     /**
-     * 实时校验当前回合是否有权执行 `qq_panel_manage` 的远端读写操作（严格单回合 fail-closed）：
-     *  1. 当前活跃回合携带已验证的面板回合授权标记 `record.panelTurnAuthorized === true`
-     *     （仅由 Dock 按钮或主人 `/panel` 文本/按钮在真正派发那一刻写入，回合结束/换代/新普通回合一律归零）→ 放行；
+     * 实时校验当前回合是否有权执行 `qq_panel_manage` 的远端读写操作（fail-closed）：
+     *  0. 首先校验 5 分钟滑动租约仍在有效期内（过期即永久禁用，必须由主人重新从 Dock 或 /panel 开启）；
+     *  1. 当前活跃回合携带面板回合授权标记 `record.panelTurnAuthorized === true` → 放行；
      *  2. 或当前回合触发者 `record.turnSenderId` 非空且属于实时 `config.groupAdmin.owners` 白名单 → 放行；
      *  3. 其余（空 actor、定时任务、后台唤醒、普通群成员、白名单已移除、回合已结束）→ 一律拒绝。
      */
@@ -1927,6 +1953,8 @@ export class SessionManager {
         const sc = scope === 'c2c' ? 'c2c' : 'group';
         const pid = String(peerId ?? '').trim();
         if (!pid)
+            return false;
+        if (!this.hasPanelToolForPeer(sc, pid))
             return false;
         const rec = this.findByPeer(sc, pid);
         if (!rec)
@@ -1939,13 +1967,15 @@ export class SessionManager {
         const actor = String(rec.turnSenderId ?? '').trim();
         return !!actor && owners.includes(actor);
     }
-    /** 按会话启用一次 `qq_panel_manage` 工具（仅当会话已在内存并挂载成功时返回 true；否则登记待建会话时挂载并返回 false） */
-    enablePanelToolForPeer(scope, peerId) {
+    /** 按会话启用一次 `qq_panel_manage` 工具并开启 5 分钟滑动租约（仅当会话已在内存并挂载成功时返回 true；否则登记待建会话时挂载并返回 false） */
+    enablePanelToolForPeer(scope, peerId, ttlMs = SessionManager.PANEL_TOOL_IDLE_TTL_MS) {
         const sc = scope === 'c2c' ? 'c2c' : 'group';
         const pid = String(peerId ?? '').trim();
         if (!pid)
             return false;
-        this.panelToolPeers.add(`${sc}:${pid}`);
+        const pk = `${sc}:${pid}`;
+        this.panelToolPeers.add(pk);
+        this.panelToolExpiresAt.set(pk, Date.now() + Math.max(1_000, ttlMs));
         const rec = this.findByPeer(sc, pid);
         if (!rec)
             return false; // 会话尚未建好，getOrCreate / claimed 时自动挂上
@@ -1956,7 +1986,7 @@ export class SessionManager {
             return false;
         const sc = rec.scope === 'c2c' ? 'c2c' : 'group';
         const pid = String(rec.peerId ?? '').trim();
-        if (!pid || !this.panelToolPeers.has(`${sc}:${pid}`))
+        if (!pid || !this.hasPanelToolForPeer(sc, pid))
             return false;
         const ns = String(this.config.settingsNs ?? '').trim() || 'im-qqbot';
         const agCtx = rec.agent?.ctx;
@@ -1967,6 +1997,8 @@ export class SessionManager {
             scope: sc,
             peerId: pid,
             getApiClient: () => this.mediaApi ?? this.groupAdmin,
+            isLeaseActive: () => this.hasPanelToolForPeer(sc, pid),
+            touchLease: () => this.touchPanelToolLease(sc, pid),
             isAuthorized: () => this.isPanelManageAuthorized(sc, pid),
         });
     }

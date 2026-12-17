@@ -40,6 +40,22 @@ export declare function buildPanelGuidePrompt(opts: {
     panelsFetchNote?: string;
     requirement?: string;
 }): string;
+/** 校验 listPanels 返回体是否为有效列表（显式 records 数组或 is_end: true；拦截空白/非 JSON 200 转成的 {}） */
+export declare function isValidPanelListResult(r: {
+    ok?: boolean;
+    data?: {
+        records?: unknown;
+        is_end?: unknown;
+        next_cursor?: unknown;
+    };
+} | null | undefined): r is {
+    ok: true;
+    data: {
+        records?: PanelRecord[];
+        is_end?: boolean;
+        next_cursor?: string;
+    };
+};
 export interface PanelToolContext {
     ns: string;
     scope: 'group' | 'c2c';
@@ -47,6 +63,10 @@ export interface PanelToolContext {
     getApiClient: () => GroupAdminClient | undefined;
     /** 实时校验当前回合是否有权读写本机器人的指令面板/私聊菜单（fail-closed） */
     isAuthorized?: () => boolean;
+    /** 校验 5 分钟滑动租约是否仍有效；过期后本工具全部动作（含 list_commands）永久禁用直至重新触发 */
+    isLeaseActive?: () => boolean;
+    /** 每次工具调用结束后重置 5 分钟空闲计时器 */
+    touchLease?: () => void;
 }
 /** 构造可按会话注册一次的 `qq_panel_manage` 工具 */
 export declare function createPanelManageTool(env: PanelToolContext): import("@deepseek-ai/dsh-tools").ToolDefinition;

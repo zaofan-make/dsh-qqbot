@@ -1368,26 +1368,32 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                     return '⚠️ 无法定位目标会话，未唤醒 AI。';
                 const grantPanelTurn = cmdAuthPassed && r.wake?.panelAuthorized === true && (cmdName === 'panel' || cmdName === '指令面板');
                 const inboundResult = { dispatched: false };
-                await handleInbound({
-                    kind: scope,
-                    senderId: scope === 'c2c' ? peerId : String(actorOpenid ?? ''),
-                    senderName: String(r.wake?.senderName || '指令按钮'),
-                    content: wText,
-                    messageId: '',
-                    timestamp: new Date().toISOString(),
-                    groupOpenid: scope === 'group' ? peerId : undefined,
-                    msgType: 0,
-                }, manager, config, logger, {
-                    qqInboundForceWake: true,
-                    qqInboundForceWakeReason: grantPanelTurn ? 'panel-button' : 'button-command',
-                    ...(grantPanelTurn ? { qqInboundPanelAuthorized: true } : {}),
-                    qqInboundResult: inboundResult,
-                });
+                try {
+                    await handleInbound({
+                        kind: scope,
+                        senderId: scope === 'c2c' ? peerId : String(actorOpenid ?? ''),
+                        senderName: String(r.wake?.senderName || '指令按钮'),
+                        content: wText,
+                        messageId: '',
+                        timestamp: new Date().toISOString(),
+                        groupOpenid: scope === 'group' ? peerId : undefined,
+                        msgType: 0,
+                    }, manager, config, logger, {
+                        qqInboundForceWake: true,
+                        qqInboundForceWakeReason: grantPanelTurn ? 'panel-button' : 'button-command',
+                        ...(grantPanelTurn ? { qqInboundPanelAuthorized: true } : {}),
+                        qqInboundResult: inboundResult,
+                    });
+                }
+                catch (wakeErr) {
+                    inboundResult.dispatched = false;
+                    inboundResult.reason = wakeErr instanceof Error ? wakeErr.message : String(wakeErr);
+                }
                 if (!inboundResult.dispatched) {
                     if (grantPanelTurn && !r.wake?.hadToolBefore)
                         manager.revokePanelToolForPeer(scope, peerId);
-                    return inboundResult.reason === 'busy-non-owner'
-                        ? '⚠️ 当前会话正在处理其他成员的对话，请等本轮结束后再点此按钮。'
+                    return inboundResult.reason === 'busy-non-owner' || inboundResult.reason === 'busy'
+                        ? '⚠️ 当前会话正忙，请等本轮结束后再点此按钮。'
                         : `⚠️ 唤醒 AI 处理指令失败（${inboundResult.reason || '未派发'}），请稍后重试。`;
                 }
                 return '✅ 已唤醒 AI 处理指令，请稍候…';

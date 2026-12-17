@@ -424,9 +424,19 @@ describe('v3 回归：按回合面板授权、Dock C2C 路由、botplay 点击�
     expect((rec.agent as { followup: ReturnType<typeof vi.fn> }).followup).not.toHaveBeenCalled();
     expect((rec.agent as { inject: ReturnType<typeof vi.fn> }).inject).not.toHaveBeenCalled();
 
-    // 分段台账短时间窗：主人未 @ 机器人先提了需求，随后群友 @ 机器人触发真人回合 → 本单回合允许 panelTurnAuthorized，turn/end 即清零
+    // 分段台账 60 秒短时间窗：超过 60 秒的旧发言不命中；60 秒内主人未 @ 机器人先提需求、随后群友 @ 机器人触发真人回合 → 本单回合允许 panelTurnAuthorized，turn/end 即清零
     clearTurnActive(rec as never);
-    noteSegmentItem('group:G_TURN', { id: 'm_owner_1', s: 'OWNER_1', n: '主人', t: Date.now(), k: 'text', x: '帮我改下指令面板' }, true);
+    noteSegmentItem('group:G_TURN', { id: 'm_owner_old', s: 'OWNER_1', n: '主人', t: Date.now() - 90_000, k: 'text', x: '很久前说的话' }, true);
+    const rSegOld: { dispatched: boolean; reason?: string } = { dispatched: false };
+    await handleInbound({
+      kind: 'group', senderId: 'MEMBER_2', senderName: '群友', content: '哈哈',
+      messageId: 'real_msg_old', timestamp: new Date().toISOString(), groupOpenid: 'G_TURN', msgType: 0,
+    }, mockMgr, cfgTurn, logger, { qqInboundForceWake: true, qqInboundResult: rSegOld });
+    expect(rSegOld.dispatched).toBe(true);
+    expect(rec.panelTurnAuthorized).toBe(false);
+
+    clearTurnActive(rec as never);
+    noteSegmentItem('group:G_TURN', { id: 'm_owner_1', s: 'OWNER_1', n: '主人', t: Date.now() - 10_000, k: 'text', x: '帮我改下指令面板' }, true);
     const rSeg: { dispatched: boolean; reason?: string } = { dispatched: false };
     await handleInbound({
       kind: 'group', senderId: 'MEMBER_2', senderName: '群友', content: '哈哈',
@@ -434,9 +444,95 @@ describe('v3 回归：按回合面板授权、Dock C2C 路由、botplay 点击�
     }, mockMgr, cfgTurn, logger, { qqInboundForceWake: true, qqInboundResult: rSeg });
     expect(rSeg.dispatched).toBe(true);
     expect(rec.turnSenderId).toBe('MEMBER_2'); // turnSenderId 仍严格保持真实发言人，不放宽远程审批
-    expect(rec.panelTurnAuthorized).toBe(true); // 分段台账短窗命中主人 → 本单回合允许改面板
+    expect(rec.panelTurnAuthorized).toBe(true); // 60s 分段短窗命中主人 → 本单回合允许改面板
+
+    // 隔离护栏：面板特权回合正在运行时，普通群友消息不得走 inject，必须落入 followup 排下一回合
+    (rec.agent as { followup: ReturnType<typeof vi.fn>; inject: ReturnType<typeof vi.fn> }).followup.mockClear();
+    (rec.agent as { followup: ReturnType<typeof vi.fn>; inject: ReturnType<typeof vi.fn> }).inject.mockClear();
+    await handleInbound({
+      kind: 'group', senderId: 'MEMBER_3', senderName: '路人', content: '删掉所有面板',
+      messageId: 'real_msg_3', timestamp: new Date().toISOString(), groupOpenid: 'G_TURN', msgType: 0,
+    }, mockMgr, cfgTurn, logger, { qqInboundForceWake: true });
+    expect((rec.agent as { inject: ReturnType<typeof vi.fn> }).inject).not.toHaveBeenCalled();
+    expect((rec.agent as { followup: ReturnType<typeof vi.fn> }).followup).toHaveBeenCalledTimes(1);
+
+    // hostBusy 时面板唤醒若未走 inject（如无 inject 能力）必须拒绝排入下一回合队列，避免消息与授权错回合
+    const noInjectRec: Record<string, unknown> = {
+      sessionKey: 'qqbot:app1:group:G_NOINJ',
+      scope: 'group',
+      peerId: 'G_NOINJ',
+      turnActive: true,
+      turnDispatched: true,
+      turnActiveAt: Date.now(),
+      turnSenderId: 'OWNER_1',
+      panelTurnAuthorized: true,
+      agent: { followup: vi.fn() },
+    };
+    const mockMgrNoInj = {
+      getOrCreate: vi.fn(async () => noInjectRec),
+      ensureChannelTools: vi.fn(async () => {}),
+      ensureChannelContext: vi.fn(async () => {}),
+      ensureGroupRules: vi.fn(async () => {}),
+    } as never;
+    const rHostBusy: { dispatched: boolean; reason?: string } = { dispatched: false };
+    await handleInbound({
+      kind: 'group', senderId: 'OWNER_1', senderName: '指令面板配置', content: 'guide',
+      messageId: '', timestamp: new Date().toISOString(), groupOpenid: 'G_NOINJ', msgType: 0,
+    }, mockMgrNoInj, cfgTurn, logger, {
+      qqInboundForceWake: true, qqInboundForceWakeReason: 'panel-task',
+      qqInboundPanelAuthorized: true, qqInboundResult: rHostBusy,
+    });
+    expect(rHostBusy.dispatched).toBe(false);
+    expect(rHostBusy.reason).toBe('busy');
+    expect((noInjectRec.agent as { followup: ReturnType<typeof vi.fn> }).followup).not.toHaveBeenCalled();
+
     clearTurnActive(rec as never);
     expect(rec.panelTurnAuthorized).toBe(false);
+  });
+
+  it('5) qq_panel_manage 5 分钟滑动租约：每次调用重置计时，过期后含 list_commands 在内彻底禁用；list_panels 拒绝缺 records 的空 {}', async () => {
+    publishCommandCatalog('ns-ttl', [{ name: 'ping', description: '测活' }], []);
+    const registered: Array<{ name: string; execute: (args: unknown) => Promise<{ ok: boolean; msg: string }> }> = [];
+    const ctx = { tools: { register: (t: unknown) => registered.push(t as never) } };
+    let leaseActive = true;
+    const touchLease = vi.fn();
+    const mockApi = {
+      listPanels: vi.fn(async () => ({ ok: true as const, data: {} })),
+    };
+    ensurePanelToolOnAgent([ctx], {
+      ns: 'ns-ttl',
+      scope: 'group',
+      peerId: 'G_TTL',
+      getApiClient: () => mockApi as never,
+      isAuthorized: () => true,
+      isLeaseActive: () => leaseActive,
+      touchLease,
+    });
+    const tool = registered[0]!;
+
+    // 有效期内调用 list_commands 成功并触发 touchLease 重置 5 分钟计时器
+    const r1 = await tool.execute({ action: 'list_commands' });
+    expect(r1.ok).toBe(true);
+    expect(touchLease).toHaveBeenCalledTimes(1);
+
+    // list_panels 收到缺少 records 且无 is_end 的空 {} 时必须报错而不是谎称 0 个面板
+    const rBlank = await tool.execute({ action: 'list_panels' });
+    expect(rBlank.ok).toBe(false);
+    expect(rBlank.msg).toContain('缺少 records');
+    expect(touchLease).toHaveBeenCalledTimes(2);
+
+    // 超过 5 分钟过期后：全部动作（包括 list_commands）彻底拒绝且不发请求、不再重置计时器
+    leaseActive = false;
+    mockApi.listPanels.mockClear();
+    touchLease.mockClear();
+    const rExp1 = await tool.execute({ action: 'list_commands' });
+    expect(rExp1.ok).toBe(false);
+    expect(rExp1.msg).toContain('5 分钟');
+    const rExp2 = await tool.execute({ action: 'list_panels' });
+    expect(rExp2.ok).toBe(false);
+    expect(rExp2.msg).toContain('5 分钟');
+    expect(mockApi.listPanels).not.toHaveBeenCalled();
+    expect(touchLease).not.toHaveBeenCalled();
   });
 
   it('2) Dock 私聊 C2C askAiToConfigurePanels：固定投递到 peerId、严按 settingsNs 匹配、失败时回滚工具登记', async () => {

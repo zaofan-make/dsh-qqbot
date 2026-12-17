@@ -49,7 +49,7 @@ export { builtinMountGen, bumpBuiltinMountGen };
 import { makeExtCaps } from './features/ext-capabilities.js';
 import { readDisabledKeys } from './features/ext-packs.js';
 import { verifyHuman, groupRegistryPath, type PanelRecord } from './api/group-admin.js';
-import { buildPanelGuidePrompt, getCommandCatalog } from './features/panel-manager.js';
+import { buildPanelGuidePrompt, getCommandCatalog, isValidPanelListResult } from './features/panel-manager.js';
 import { readGroupMembers } from './features/chat-ledger.js';
 import type { MsgKind } from './features/msg-recent.js';
 import { readMsgHistory, latestMsgHistory, historyDebug, latestGroupId } from './features/msg-history.js';
@@ -4595,8 +4595,8 @@ export async function askAiToConfigurePanels(
         ]);
         const list: PanelRecord[] = [];
         const fails: string[] = [];
-        const gValid = gRes.ok && (Array.isArray(gRes.data?.records) || gRes.data?.is_end === true);
-        const cValid = cRes.ok && (Array.isArray(cRes.data?.records) || cRes.data?.is_end === true);
+        const gValid = isValidPanelListResult(gRes);
+        const cValid = isValidPanelListResult(cRes);
         if (gValid) {
           if (Array.isArray(gRes.data?.records)) list.push(...gRes.data.records);
         } else {
@@ -4684,8 +4684,8 @@ export async function askAiToConfigurePanels(
     }
     if (!inboundResult.dispatched) {
       if (!hadToolBefore) mgrAny.revokePanelToolForPeer?.(scope, pid);
-      const reasonMsg = inboundResult.reason === 'busy-non-owner'
-        ? '当前会话正在处理其他成员的对话，请等本轮结束后再点「让 AI 帮配」'
+      const reasonMsg = (inboundResult.reason === 'busy-non-owner' || inboundResult.reason === 'busy')
+        ? '当前会话正忙，请等本轮结束后再点「让 AI 帮配」'
         : `未能派发到目标会话（${inboundResult.reason || '会话未就绪'}），已取消本次面板授权`;
       return { ok: false, toolEnabled: false, msg: reasonMsg };
     }

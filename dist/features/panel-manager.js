@@ -273,6 +273,10 @@ export function buildPanelGuidePrompt(opts) {
     }
     return lines.join('\n');
 }
+/** 校验 listPanels 返回体是否为有效列表（显式 records 数组或 is_end: true；拦截空白/非 JSON 200 转成的 {}） */
+export function isValidPanelListResult(r) {
+    return !!(r && r.ok === true && r.data && (Array.isArray(r.data.records) || r.data.is_end === true));
+}
 /** 构造可按会话注册一次的 `qq_panel_manage` 工具 */
 export function createPanelManageTool(env) {
     return defineTool({
@@ -352,193 +356,223 @@ export function createPanelManageTool(env) {
             render: (_a, v) => [{ type: 'text', text: String(v?.msg ?? '') }],
         },
         async execute(rawArgs) {
-            const a = (rawArgs ?? {});
-            const action = String(a.action ?? '').trim();
-            if (action === 'list_commands') {
-                const cmds = getCommandCatalog(env.ns);
-                const lines = cmds.map((c) => `/${c.name}${c.aliases.length ? ` (${c.aliases.map((x) => '/' + x).join(', ')})` : ''} [${c.source}${c.ownerOnly ? ', 仅管理' : ''}] ${c.description}`);
-                return {
-                    ok: true,
-                    msg: `共探测到 ${cmds.length} 个斜杠命令（内置 ${cmds.filter((c) => c.source === 'builtin').length} + 扩展 ${cmds.filter((c) => c.source === 'extension').length}）：\n${lines.join('\n')}`,
-                };
-            }
-            // 除 list_commands 外，所有远端面板/菜单读写操作均实时校验当前回合是否由白名单主人（或本机设置面板）触发（fail-closed）
-            if (typeof env.isAuthorized === 'function' && !env.isAuthorized()) {
+            // 5 分钟滑动失效守卫：超时后本工具彻底不可用，必须由主人在 Dock 或通过 /panel 重新触发注册
+            if (typeof env.isLeaseActive === 'function' && !env.isLeaseActive()) {
                 return {
                     ok: false,
-                    msg: '⚠️ 权限拒绝：指令面板与私聊菜单操作仅允许白名单主人（或本机设置面板触发的回合）执行，普通群成员的请求已拦截。',
+                    msg: '⏰ 指令面板配置工具已超过 5 分钟未使用并自动失效，请由主人重新在悬浮球「单会话设置 → 🎛 指令面板」点击「🤖 让 AI 帮配指令面板」或发送 /panel 再次开启。',
                 };
             }
-            const api = env.getApiClient();
-            if (!api)
-                return { ok: false, msg: '当前机器人 API 客户端未就绪（缺少 appId/appSecret）' };
-            if (action === 'list_panels') {
-                const sc = String(a.scope ?? 'all');
-                const scopes = sc === 'group' || sc === 'c2c' ? [sc] : ['group', 'c2c'];
-                const all = [];
-                const errs = [];
-                for (const s of scopes) {
-                    let cursor = '';
-                    for (let page = 0; page < 5; page += 1) {
-                        const r = await api.listPanels(s, { cursor, limit: 50 });
-                        if (!r.ok) {
-                            errs.push(`${s}: ${r.err.human}`);
-                            break;
+            const a = (rawArgs ?? {});
+            const action = String(a.action ?? '').trim();
+            const run = async () => {
+                if (action === 'list_commands') {
+                    const cmds = getCommandCatalog(env.ns);
+                    const lines = cmds.map((c) => `/${c.name}${c.aliases.length ? ` (${c.aliases.map((x) => '/' + x).join(', ')})` : ''} [${c.source}${c.ownerOnly ? ', 仅管理' : ''}] ${c.description}`);
+                    return {
+                        ok: true,
+                        touched: true,
+                        msg: `共探测到 ${cmds.length} 个斜杠命令（内置 ${cmds.filter((c) => c.source === 'builtin').length} + 扩展 ${cmds.filter((c) => c.source === 'extension').length}）：\n${lines.join('\n')}`,
+                    };
+                }
+                // 除 list_commands 外，所有远端面板/菜单读写操作均实时校验当前回合是否由白名单主人（或本机设置面板）触发（fail-closed）
+                if (typeof env.isAuthorized === 'function' && !env.isAuthorized()) {
+                    return {
+                        ok: false,
+                        touched: false,
+                        msg: '⚠️ 权限拒绝：指令面板与私聊菜单操作仅允许白名单主人（或本机设置面板触发的回合）执行，普通群成员的请求已拦截。',
+                    };
+                }
+                const api = env.getApiClient();
+                if (!api)
+                    return { ok: false, touched: true, msg: '当前机器人 API 客户端未就绪（缺少 appId/appSecret）' };
+                if (action === 'list_panels') {
+                    const sc = String(a.scope ?? 'all');
+                    const scopes = sc === 'group' || sc === 'c2c' ? [sc] : ['group', 'c2c'];
+                    const all = [];
+                    const errs = [];
+                    let okScopes = 0;
+                    for (const s of scopes) {
+                        let cursor = '';
+                        let scOk = false;
+                        for (let page = 0; page < 5; page += 1) {
+                            const r = await api.listPanels(s, { cursor, limit: 50 });
+                            if (!isValidPanelListResult(r)) {
+                                errs.push(`${s}: ${r.ok ? '返回缺少 records 数据' : r.err.human}`);
+                                scOk = false;
+                                break;
+                            }
+                            scOk = true;
+                            const recs = Array.isArray(r.data?.records) ? r.data.records : [];
+                            all.push(...recs);
+                            if (r.data?.is_end || !r.data?.next_cursor)
+                                break;
+                            cursor = String(r.data.next_cursor);
                         }
-                        const recs = Array.isArray(r.data?.records) ? r.data.records : [];
-                        all.push(...recs);
-                        if (r.data?.is_end || !r.data?.next_cursor)
-                            break;
-                        cursor = String(r.data.next_cursor);
+                        if (scOk)
+                            okScopes += 1;
                     }
-                }
-                if (a.include_targets === true) {
-                    for (let i = 0; i < all.length; i += 1) {
-                        const p = all[i];
-                        if (p.target_type !== 'specific')
-                            continue;
-                        const det = await api.getPanel(p.panel_id);
-                        if (det.ok && det.data)
-                            all[i] = { ...p, ...det.data };
-                    }
-                }
-                if (all.length === 0 && errs.length > 0) {
-                    return { ok: false, msg: `查询指令面板失败：${errs.join('；')}` };
-                }
-                const summary = all.length === 0
-                    ? '当前没有任何指令面板（0 / 20）'
-                    : all.map((p) => {
-                        const itemsStr = (p.panel?.items ?? []).map((it) => `${it.name}${it.only_admin ? '(管)' : ''}`).join(', ');
-                        const bound = p.target_type === 'specific' && (p.group_openids || p.user_openids)
-                            ? ` · 绑定=${(p.scope === 'group' ? p.group_openids : p.user_openids)?.length ?? 0}`
-                            : '';
-                        return `- ${p.panel_id} [${p.scope}/${p.target_type}] ${p.panel?.remark || '(无备注)'}${bound} · ${p.panel?.items?.length ?? 0}项: ${itemsStr || '(空)'}`;
-                    }).join('\n');
-                return {
-                    ok: true,
-                    msg: `共 ${all.length} / 20 个指令面板${errs.length ? `（部分查询告警：${errs.join('；')}）` : ''}：\n${summary}`,
-                };
-            }
-            if (action === 'get_panel') {
-                const pid = String(a.panel_id ?? '').trim();
-                if (!pid)
-                    return { ok: false, msg: '缺少 panel_id' };
-                const r = await api.getPanel(pid);
-                if (!r.ok)
-                    return { ok: false, msg: `查询面板失败：${r.err.human}` };
-                return { ok: true, msg: JSON.stringify(r.data, null, 2) };
-            }
-            if (action === 'create_panel') {
-                const sc = String(a.scope ?? env.scope).trim();
-                if (sc !== 'group' && sc !== 'c2c')
-                    return { ok: false, msg: 'scope 必须是 group 或 c2c' };
-                const tt = (String(a.target_type ?? 'specific').trim() === 'all' ? 'all' : 'specific');
-                const v = validatePanelItems(a.items);
-                if (!v.ok)
-                    return { ok: false, msg: `面板元素校验失败：${v.error}` };
-                const remark = String(a.remark ?? '').trim().slice(0, 255);
-                const panel = { items: v.items, ...(remark ? { remark } : {}) };
-                const body = { scope: sc, target_type: tt, panel };
-                if (tt === 'specific') {
-                    if (sc === 'group' && Array.isArray(a.group_openids) && a.group_openids.length > 0) {
-                        const gids = Array.from(new Set(a.group_openids.map((x) => String(x).trim()).filter(Boolean)));
-                        if (gids.length > 20) {
-                            return { ok: false, msg: `单次最多绑定 20 个群（收到 ${gids.length} 个），请先创建或先绑前 20 个后再分批调用 bind_targets` };
+                    if (a.include_targets === true) {
+                        for (let i = 0; i < all.length; i += 1) {
+                            const p = all[i];
+                            if (p.target_type !== 'specific')
+                                continue;
+                            const det = await api.getPanel(p.panel_id);
+                            if (det.ok && det.data)
+                                all[i] = { ...p, ...det.data };
                         }
-                        if (gids.length > 0)
-                            body.group_openids = gids;
                     }
-                    else if (sc === 'c2c' && Array.isArray(a.user_openids) && a.user_openids.length > 0) {
-                        const uids = Array.from(new Set(a.user_openids.map((x) => String(x).trim()).filter(Boolean)));
-                        if (uids.length > 20) {
-                            return { ok: false, msg: `单次最多绑定 20 个私聊用户（收到 ${uids.length} 个），请先创建或先绑前 20 个后再分批调用 bind_targets` };
+                    if (okScopes === 0 && errs.length > 0) {
+                        return { ok: false, touched: true, msg: `查询指令面板失败：${errs.join('；')}` };
+                    }
+                    const summary = all.length === 0
+                        ? (errs.length > 0 ? '部分场景查询失败，无法确认当前是否无面板' : '当前没有任何指令面板（0 / 20）')
+                        : all.map((p) => {
+                            const itemsStr = (p.panel?.items ?? []).map((it) => `${it.name}${it.only_admin ? '(管)' : ''}`).join(', ');
+                            const bound = p.target_type === 'specific' && (p.group_openids || p.user_openids)
+                                ? ` · 绑定=${(p.scope === 'group' ? p.group_openids : p.user_openids)?.length ?? 0}`
+                                : '';
+                            return `- ${p.panel_id} [${p.scope}/${p.target_type}] ${p.panel?.remark || '(无备注)'}${bound} · ${p.panel?.items?.length ?? 0}项: ${itemsStr || '(空)'}`;
+                        }).join('\n');
+                    return {
+                        ok: true,
+                        touched: true,
+                        msg: `共 ${all.length} / 20 个指令面板${errs.length ? `（部分查询告警：${errs.join('；')}）` : ''}：\n${summary}`,
+                    };
+                }
+                const inner = await (async () => {
+                    if (action === 'get_panel') {
+                        const pid = String(a.panel_id ?? '').trim();
+                        if (!pid)
+                            return { ok: false, msg: '缺少 panel_id' };
+                        const r = await api.getPanel(pid);
+                        if (!r.ok)
+                            return { ok: false, msg: `查询面板失败：${r.err.human}` };
+                        return { ok: true, msg: JSON.stringify(r.data, null, 2) };
+                    }
+                    if (action === 'create_panel') {
+                        const sc = String(a.scope ?? env.scope).trim();
+                        if (sc !== 'group' && sc !== 'c2c')
+                            return { ok: false, msg: 'scope 必须是 group 或 c2c' };
+                        const tt = (String(a.target_type ?? 'specific').trim() === 'all' ? 'all' : 'specific');
+                        const v = validatePanelItems(a.items);
+                        if (!v.ok)
+                            return { ok: false, msg: `面板元素校验失败：${v.error}` };
+                        const remark = String(a.remark ?? '').trim().slice(0, 255);
+                        const panel = { items: v.items, ...(remark ? { remark } : {}) };
+                        const body = { scope: sc, target_type: tt, panel };
+                        if (tt === 'specific') {
+                            if (sc === 'group' && Array.isArray(a.group_openids) && a.group_openids.length > 0) {
+                                const gids = Array.from(new Set(a.group_openids.map((x) => String(x).trim()).filter(Boolean)));
+                                if (gids.length > 20) {
+                                    return { ok: false, msg: `单次最多绑定 20 个群（收到 ${gids.length} 个），请先创建或先绑前 20 个后再分批调用 bind_targets` };
+                                }
+                                if (gids.length > 0)
+                                    body.group_openids = gids;
+                            }
+                            else if (sc === 'c2c' && Array.isArray(a.user_openids) && a.user_openids.length > 0) {
+                                const uids = Array.from(new Set(a.user_openids.map((x) => String(x).trim()).filter(Boolean)));
+                                if (uids.length > 20) {
+                                    return { ok: false, msg: `单次最多绑定 20 个私聊用户（收到 ${uids.length} 个），请先创建或先绑前 20 个后再分批调用 bind_targets` };
+                                }
+                                if (uids.length > 0)
+                                    body.user_openids = uids;
+                            }
                         }
-                        if (uids.length > 0)
-                            body.user_openids = uids;
+                        const r = await api.createPanel(body);
+                        if (!r.ok)
+                            return { ok: false, msg: `创建指令面板失败：${r.err.human}` };
+                        return {
+                            ok: true,
+                            msg: `✅ 已创建 ${sc}/${tt} 指令面板：panel_id=${r.data.panel_id}（${v.items.length} 项${remark ? `，备注「${remark}」` : ''}）`,
+                        };
                     }
+                    if (action === 'update_panel') {
+                        const pid = String(a.panel_id ?? '').trim();
+                        if (!pid)
+                            return { ok: false, msg: '缺少 panel_id' };
+                        const v = validatePanelItems(a.items);
+                        if (!v.ok)
+                            return { ok: false, msg: `面板元素校验失败：${v.error}` };
+                        const remark = a.remark !== undefined ? String(a.remark).trim().slice(0, 255) : undefined;
+                        const panel = { items: v.items, ...(remark !== undefined ? { remark } : {}) };
+                        const r = await api.updatePanel(pid, panel);
+                        if (!r.ok)
+                            return { ok: false, msg: `修改指令面板失败：${r.err.human}` };
+                        return {
+                            ok: true,
+                            msg: `✅ 已更新指令面板 ${pid}（${v.items.length} 项，version=${r.data?.version ?? '?'}）`,
+                        };
+                    }
+                    if (action === 'delete_panel') {
+                        const pid = String(a.panel_id ?? '').trim();
+                        if (!pid)
+                            return { ok: false, msg: '缺少 panel_id' };
+                        const r = await api.deletePanel(pid);
+                        if (!r.ok)
+                            return { ok: false, msg: `删除指令面板失败：${r.err.human}` };
+                        return { ok: true, msg: `✅ 已删除指令面板 ${pid}` };
+                    }
+                    if (action === 'bind_targets' || action === 'unbind_targets') {
+                        const pid = String(a.panel_id ?? '').trim();
+                        if (!pid)
+                            return { ok: false, msg: '缺少 panel_id' };
+                        const op = action === 'bind_targets' ? 'add' : 'del';
+                        let gids = Array.isArray(a.group_openids) ? a.group_openids.map((x) => String(x).trim()).filter(Boolean) : [];
+                        let uids = Array.isArray(a.user_openids) ? a.user_openids.map((x) => String(x).trim()).filter(Boolean) : [];
+                        if (gids.length === 0 && uids.length === 0 && env.peerId) {
+                            if (env.scope === 'group')
+                                gids = [env.peerId];
+                            else
+                                uids = [env.peerId];
+                        }
+                        if (gids.length === 0 && uids.length === 0) {
+                            return { ok: false, msg: '请提供 group_openids 或 user_openids' };
+                        }
+                        if (gids.length > 20 || uids.length > 20) {
+                            return { ok: false, msg: '单次最多绑定/解绑 20 个对象，请分批调用' };
+                        }
+                        const payload = gids.length > 0 ? { op, group_openids: gids } : { op, user_openids: uids };
+                        const r = await api.updatePanelTargets(pid, payload);
+                        if (!r.ok)
+                            return { ok: false, msg: `${op === 'add' ? '绑定' : '解绑'}目标失败：${r.err.human}` };
+                        const targets = gids.length > 0 ? gids : uids;
+                        return {
+                            ok: true,
+                            msg: `✅ 已${op === 'add' ? '绑定' : '解绑'} ${targets.length} 个${gids.length > 0 ? '群' : '私聊用户'}到面板 ${pid}`,
+                        };
+                    }
+                    if (action === 'get_menu') {
+                        const r = await api.getMenu();
+                        if (!r.ok)
+                            return { ok: false, msg: `查询私聊自定义菜单失败：${r.err.human}` };
+                        return { ok: true, msg: JSON.stringify(r.data, null, 2) };
+                    }
+                    if (action === 'update_menu') {
+                        const v = validateMenuConfig(a.menu);
+                        if (!v.ok)
+                            return { ok: false, msg: `自定义菜单校验失败：${v.error}` };
+                        const r = await api.updateMenu(v.menu);
+                        if (!r.ok)
+                            return { ok: false, msg: `保存私聊自定义菜单失败：${r.err.human}` };
+                        return {
+                            ok: true,
+                            msg: `✅ 已更新私聊全局自定义菜单（${v.menu.items.length} 项，version=${r.data?.version ?? '?'}）`,
+                        };
+                    }
+                    return { ok: false, msg: `未知 action: ${action}` };
+                })();
+                return { ok: inner.ok, msg: inner.msg, touched: true };
+            };
+            const res = await run();
+            // 每次有效工具调用完成后重置 5 分钟滑动空闲计时器
+            if (res.touched) {
+                try {
+                    env.touchLease?.();
                 }
-                const r = await api.createPanel(body);
-                if (!r.ok)
-                    return { ok: false, msg: `创建指令面板失败：${r.err.human}` };
-                return {
-                    ok: true,
-                    msg: `✅ 已创建 ${sc}/${tt} 指令面板：panel_id=${r.data.panel_id}（${v.items.length} 项${remark ? `，备注「${remark}」` : ''}）`,
-                };
+                catch { /* ignore */ }
             }
-            if (action === 'update_panel') {
-                const pid = String(a.panel_id ?? '').trim();
-                if (!pid)
-                    return { ok: false, msg: '缺少 panel_id' };
-                const v = validatePanelItems(a.items);
-                if (!v.ok)
-                    return { ok: false, msg: `面板元素校验失败：${v.error}` };
-                const remark = a.remark !== undefined ? String(a.remark).trim().slice(0, 255) : undefined;
-                const panel = { items: v.items, ...(remark !== undefined ? { remark } : {}) };
-                const r = await api.updatePanel(pid, panel);
-                if (!r.ok)
-                    return { ok: false, msg: `修改指令面板失败：${r.err.human}` };
-                return {
-                    ok: true,
-                    msg: `✅ 已更新指令面板 ${pid}（${v.items.length} 项，version=${r.data?.version ?? '?'}）`,
-                };
-            }
-            if (action === 'delete_panel') {
-                const pid = String(a.panel_id ?? '').trim();
-                if (!pid)
-                    return { ok: false, msg: '缺少 panel_id' };
-                const r = await api.deletePanel(pid);
-                if (!r.ok)
-                    return { ok: false, msg: `删除指令面板失败：${r.err.human}` };
-                return { ok: true, msg: `✅ 已删除指令面板 ${pid}` };
-            }
-            if (action === 'bind_targets' || action === 'unbind_targets') {
-                const pid = String(a.panel_id ?? '').trim();
-                if (!pid)
-                    return { ok: false, msg: '缺少 panel_id' };
-                const op = action === 'bind_targets' ? 'add' : 'del';
-                let gids = Array.isArray(a.group_openids) ? a.group_openids.map((x) => String(x).trim()).filter(Boolean) : [];
-                let uids = Array.isArray(a.user_openids) ? a.user_openids.map((x) => String(x).trim()).filter(Boolean) : [];
-                if (gids.length === 0 && uids.length === 0 && env.peerId) {
-                    if (env.scope === 'group')
-                        gids = [env.peerId];
-                    else
-                        uids = [env.peerId];
-                }
-                if (gids.length === 0 && uids.length === 0) {
-                    return { ok: false, msg: '请提供 group_openids 或 user_openids' };
-                }
-                if (gids.length > 20 || uids.length > 20) {
-                    return { ok: false, msg: '单次最多绑定/解绑 20 个对象，请分批调用' };
-                }
-                const payload = gids.length > 0 ? { op, group_openids: gids } : { op, user_openids: uids };
-                const r = await api.updatePanelTargets(pid, payload);
-                if (!r.ok)
-                    return { ok: false, msg: `${op === 'add' ? '绑定' : '解绑'}目标失败：${r.err.human}` };
-                const targets = gids.length > 0 ? gids : uids;
-                return {
-                    ok: true,
-                    msg: `✅ 已${op === 'add' ? '绑定' : '解绑'} ${targets.length} 个${gids.length > 0 ? '群' : '私聊用户'}到面板 ${pid}`,
-                };
-            }
-            if (action === 'get_menu') {
-                const r = await api.getMenu();
-                if (!r.ok)
-                    return { ok: false, msg: `查询私聊自定义菜单失败：${r.err.human}` };
-                return { ok: true, msg: JSON.stringify(r.data, null, 2) };
-            }
-            if (action === 'update_menu') {
-                const v = validateMenuConfig(a.menu);
-                if (!v.ok)
-                    return { ok: false, msg: `自定义菜单校验失败：${v.error}` };
-                const r = await api.updateMenu(v.menu);
-                if (!r.ok)
-                    return { ok: false, msg: `保存私聊自定义菜单失败：${r.err.human}` };
-                return {
-                    ok: true,
-                    msg: `✅ 已更新私聊全局自定义菜单（${v.menu.items.length} 项，version=${r.data?.version ?? '?'}）`,
-                };
-            }
-            return { ok: false, msg: `未知 action: ${action}` };
+            return { ok: res.ok, msg: res.msg };
         },
     });
 }

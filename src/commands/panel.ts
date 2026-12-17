@@ -10,7 +10,7 @@ import type { SlashCommand } from '@tencent-connect/qqbot-nodejs';
 import type { CommandDeps } from './types.js';
 import { ownerOnlyAuth } from './auth.js';
 import { resolveCommandTarget } from '../features/botplay.js';
-import { buildPanelGuidePrompt, getCommandCatalog } from '../features/panel-manager.js';
+import { buildPanelGuidePrompt, getCommandCatalog, isValidPanelListResult } from '../features/panel-manager.js';
 import type { PanelRecord } from '../api/group-admin.js';
 
 export function panelCommand({ manager, config, logger }: CommandDeps): SlashCommand {
@@ -52,14 +52,14 @@ export function panelCommand({ manager, config, logger }: CommandDeps): SlashCom
           ]);
           const list: PanelRecord[] = [];
           const fails: string[] = [];
-          const gValid = gRes.ok && (Array.isArray(gRes.data?.records) || gRes.data?.is_end === true);
-          const cValid = cRes.ok && (Array.isArray(cRes.data?.records) || cRes.data?.is_end === true);
-          if (gValid) {
+          const gValid = isValidPanelListResult(gRes);
+          const cValid = isValidPanelListResult(cRes);
+          if (gValid && gRes.ok) {
             if (Array.isArray(gRes.data?.records)) list.push(...gRes.data.records);
           } else {
             fails.push(`群聊面板查询失败(${gRes.ok ? '返回缺少 records 数组' : gRes.err.human})`);
           }
-          if (cValid) {
+          if (cValid && cRes.ok) {
             if (Array.isArray(cRes.data?.records)) list.push(...cRes.data.records);
           } else {
             fails.push(`私聊面板查询失败(${cRes.ok ? '返回缺少 records 数组' : cRes.err.human})`);

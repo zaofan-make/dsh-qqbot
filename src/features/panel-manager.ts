@@ -297,6 +297,13 @@ export function buildPanelGuidePrompt(opts: {
   return lines.join('\n');
 }
 
+/** 校验 listPanels 返回体是否为有效列表（显式 records 数组或 is_end: true；拦截空白/非 JSON 200 转成的 {}） */
+export function isValidPanelListResult(
+  r: { ok?: boolean; data?: { records?: unknown; is_end?: unknown; next_cursor?: unknown } } | null | undefined,
+): r is { ok: true; data: { records?: PanelRecord[]; is_end?: boolean; next_cursor?: string } } {
+  return !!(r && r.ok === true && r.data && (Array.isArray(r.data.records) || r.data.is_end === true));
+}
+
 export interface PanelToolContext {
   ns: string;
   scope: 'group' | 'c2c';
@@ -304,6 +311,10 @@ export interface PanelToolContext {
   getApiClient: () => GroupAdminClient | undefined;
   /** 实时校验当前回合是否有权读写本机器人的指令面板/私聊菜单（fail-closed） */
   isAuthorized?: () => boolean;
+  /** 校验 5 分钟滑动租约是否仍有效；过期后本工具全部动作（含 list_commands）永久禁用直至重新触发 */
+  isLeaseActive?: () => boolean;
+  /** 每次工具调用结束后重置 5 分钟空闲计时器 */
+  touchLease?: () => void;
 }
 
 /** 构造可按会话注册一次的 `qq_panel_manage` 工具 */
@@ -388,77 +399,95 @@ export function createPanelManageTool(env: PanelToolContext) {
       render: (_a: unknown, v: { msg?: string }) => [{ type: 'text' as const, text: String(v?.msg ?? '') }],
     },
     async execute(rawArgs): Promise<{ ok: boolean; msg: string }> {
+      // 5 分钟滑动失效守卫：超时后本工具彻底不可用，必须由主人在 Dock 或通过 /panel 重新触发注册
+      if (typeof env.isLeaseActive === 'function' && !env.isLeaseActive()) {
+        return {
+          ok: false,
+          msg: '⏰ 指令面板配置工具已超过 5 分钟未使用并自动失效，请由主人重新在悬浮球「单会话设置 → 🎛 指令面板」点击「🤖 让 AI 帮配指令面板」或发送 /panel 再次开启。',
+        };
+      }
+
       const a = (rawArgs ?? {}) as Record<string, unknown>;
       const action = String(a.action ?? '').trim();
 
-      if (action === 'list_commands') {
-        const cmds = getCommandCatalog(env.ns);
-        const lines = cmds.map((c) =>
-          `/${c.name}${c.aliases.length ? ` (${c.aliases.map((x) => '/' + x).join(', ')})` : ''} [${c.source}${c.ownerOnly ? ', 仅管理' : ''}] ${c.description}`,
-        );
-        return {
-          ok: true,
-          msg: `共探测到 ${cmds.length} 个斜杠命令（内置 ${cmds.filter((c) => c.source === 'builtin').length} + 扩展 ${cmds.filter((c) => c.source === 'extension').length}）：\n${lines.join('\n')}`,
-        };
-      }
+      const run = async (): Promise<{ ok: boolean; msg: string; touched: boolean }> => {
+        if (action === 'list_commands') {
+          const cmds = getCommandCatalog(env.ns);
+          const lines = cmds.map((c) =>
+            `/${c.name}${c.aliases.length ? ` (${c.aliases.map((x) => '/' + x).join(', ')})` : ''} [${c.source}${c.ownerOnly ? ', 仅管理' : ''}] ${c.description}`,
+          );
+          return {
+            ok: true,
+            touched: true,
+            msg: `共探测到 ${cmds.length} 个斜杠命令（内置 ${cmds.filter((c) => c.source === 'builtin').length} + 扩展 ${cmds.filter((c) => c.source === 'extension').length}）：\n${lines.join('\n')}`,
+          };
+        }
 
-      // 除 list_commands 外，所有远端面板/菜单读写操作均实时校验当前回合是否由白名单主人（或本机设置面板）触发（fail-closed）
-      if (typeof env.isAuthorized === 'function' && !env.isAuthorized()) {
-        return {
-          ok: false,
-          msg: '⚠️ 权限拒绝：指令面板与私聊菜单操作仅允许白名单主人（或本机设置面板触发的回合）执行，普通群成员的请求已拦截。',
-        };
-      }
+        // 除 list_commands 外，所有远端面板/菜单读写操作均实时校验当前回合是否由白名单主人（或本机设置面板）触发（fail-closed）
+        if (typeof env.isAuthorized === 'function' && !env.isAuthorized()) {
+          return {
+            ok: false,
+            touched: false,
+            msg: '⚠️ 权限拒绝：指令面板与私聊菜单操作仅允许白名单主人（或本机设置面板触发的回合）执行，普通群成员的请求已拦截。',
+          };
+        }
 
-      const api = env.getApiClient();
-      if (!api) return { ok: false, msg: '当前机器人 API 客户端未就绪（缺少 appId/appSecret）' };
+        const api = env.getApiClient();
+        if (!api) return { ok: false, touched: true, msg: '当前机器人 API 客户端未就绪（缺少 appId/appSecret）' };
 
-      if (action === 'list_panels') {
-        const sc = String(a.scope ?? 'all');
-        const scopes: PanelScope[] = sc === 'group' || sc === 'c2c' ? [sc] : ['group', 'c2c'];
-        const all: PanelRecord[] = [];
-        const errs: string[] = [];
-        for (const s of scopes) {
-          let cursor = '';
-          for (let page = 0; page < 5; page += 1) {
-            const r = await api.listPanels(s, { cursor, limit: 50 });
-            if (!r.ok) {
-              errs.push(`${s}: ${r.err.human}`);
-              break;
+        if (action === 'list_panels') {
+          const sc = String(a.scope ?? 'all');
+          const scopes: PanelScope[] = sc === 'group' || sc === 'c2c' ? [sc] : ['group', 'c2c'];
+          const all: PanelRecord[] = [];
+          const errs: string[] = [];
+          let okScopes = 0;
+          for (const s of scopes) {
+            let cursor = '';
+            let scOk = false;
+            for (let page = 0; page < 5; page += 1) {
+              const r = await api.listPanels(s, { cursor, limit: 50 });
+              if (!isValidPanelListResult(r)) {
+                errs.push(`${s}: ${r.ok ? '返回缺少 records 数据' : r.err.human}`);
+                scOk = false;
+                break;
+              }
+              scOk = true;
+              const recs = Array.isArray(r.data?.records) ? r.data.records : [];
+              all.push(...recs);
+              if (r.data?.is_end || !r.data?.next_cursor) break;
+              cursor = String(r.data.next_cursor);
             }
-            const recs = Array.isArray(r.data?.records) ? r.data.records : [];
-            all.push(...recs);
-            if (r.data?.is_end || !r.data?.next_cursor) break;
-            cursor = String(r.data.next_cursor);
+            if (scOk) okScopes += 1;
           }
-        }
-        if (a.include_targets === true) {
-          for (let i = 0; i < all.length; i += 1) {
-            const p = all[i]!;
-            if (p.target_type !== 'specific') continue;
-            const det = await api.getPanel(p.panel_id);
-            if (det.ok && det.data) all[i] = { ...p, ...det.data };
+          if (a.include_targets === true) {
+            for (let i = 0; i < all.length; i += 1) {
+              const p = all[i]!;
+              if (p.target_type !== 'specific') continue;
+              const det = await api.getPanel(p.panel_id);
+              if (det.ok && det.data) all[i] = { ...p, ...det.data };
+            }
           }
+          if (okScopes === 0 && errs.length > 0) {
+            return { ok: false, touched: true, msg: `查询指令面板失败：${errs.join('；')}` };
+          }
+          const summary = all.length === 0
+            ? (errs.length > 0 ? '部分场景查询失败，无法确认当前是否无面板' : '当前没有任何指令面板（0 / 20）')
+            : all.map((p) => {
+                const itemsStr = (p.panel?.items ?? []).map((it) => `${it.name}${it.only_admin ? '(管)' : ''}`).join(', ');
+                const bound = p.target_type === 'specific' && (p.group_openids || p.user_openids)
+                  ? ` · 绑定=${(p.scope === 'group' ? p.group_openids : p.user_openids)?.length ?? 0}`
+                  : '';
+                return `- ${p.panel_id} [${p.scope}/${p.target_type}] ${p.panel?.remark || '(无备注)'}${bound} · ${p.panel?.items?.length ?? 0}项: ${itemsStr || '(空)'}`;
+              }).join('\n');
+          return {
+            ok: true,
+            touched: true,
+            msg: `共 ${all.length} / 20 个指令面板${errs.length ? `（部分查询告警：${errs.join('；')}）` : ''}：\n${summary}`,
+          };
         }
-        if (all.length === 0 && errs.length > 0) {
-          return { ok: false, msg: `查询指令面板失败：${errs.join('；')}` };
-        }
-        const summary = all.length === 0
-          ? '当前没有任何指令面板（0 / 20）'
-          : all.map((p) => {
-              const itemsStr = (p.panel?.items ?? []).map((it) => `${it.name}${it.only_admin ? '(管)' : ''}`).join(', ');
-              const bound = p.target_type === 'specific' && (p.group_openids || p.user_openids)
-                ? ` · 绑定=${(p.scope === 'group' ? p.group_openids : p.user_openids)?.length ?? 0}`
-                : '';
-              return `- ${p.panel_id} [${p.scope}/${p.target_type}] ${p.panel?.remark || '(无备注)'}${bound} · ${p.panel?.items?.length ?? 0}项: ${itemsStr || '(空)'}`;
-            }).join('\n');
-        return {
-          ok: true,
-          msg: `共 ${all.length} / 20 个指令面板${errs.length ? `（部分查询告警：${errs.join('；')}）` : ''}：\n${summary}`,
-        };
-      }
 
-      if (action === 'get_panel') {
+        const inner = await (async (): Promise<{ ok: boolean; msg: string }> => {
+          if (action === 'get_panel') {
         const pid = String(a.panel_id ?? '').trim();
         if (!pid) return { ok: false, msg: '缺少 panel_id' };
         const r = await api.getPanel(pid);
@@ -565,6 +594,16 @@ export function createPanelManageTool(env: PanelToolContext) {
       }
 
       return { ok: false, msg: `未知 action: ${action}` };
+        })();
+        return { ok: inner.ok, msg: inner.msg, touched: true };
+      };
+
+      const res = await run();
+      // 每次有效工具调用完成后重置 5 分钟滑动空闲计时器
+      if (res.touched) {
+        try { env.touchLease?.(); } catch { /* ignore */ }
+      }
+      return { ok: res.ok, msg: res.msg };
     },
   });
 }

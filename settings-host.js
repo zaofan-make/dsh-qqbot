@@ -3114,7 +3114,8 @@ export function apply(ctx) {
     const clean = yamlScalar(rawNs);
     const { bots } = parsePatch();
     const want = clean || 'im-qqbot';
-    const hit = bots.find((b) => nsMatches(b, want));
+    // 先按精确 id 匹配（与 nsBot / qq/proxy 保持一致），未命中再按 settingsNs 匹配，避免靠前账号覆盖后面账号
+    const hit = bots.find((b) => yamlScalar(b.id) === want) || bots.find((b) => nsMatches(b, want));
     if (hit) {
       const targetNs = yamlScalar(hit.cfg && hit.cfg.settingsNs) || yamlScalar(hit.id) || want;
       return { found: true, ns: targetNs, dataRoot: effectiveRootOf(hit) };
