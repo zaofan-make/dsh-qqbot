@@ -253,7 +253,7 @@ handler 返回 `{ok:false,...}` 会原样透传，其它值包成 `{ok:true, dat
 |---|---|---|
 | 发纯文本 | `await env.text('hi')` | |
 | 发 markdown | `await env.markdown('# 标题')` | 富文本卡片通道，**自带纯文本降级** |
-| 发 markdown+按钮 | `await env.markdownCard(md, keyboard)` | 自己拼 keyboard（≤5 行） |
+| 发 markdown+按钮 | `await env.markdownCard(md, keyboard)` | 自己拼 keyboard（≤5 行 × 每行 ≤10 列；10 列时按钮极窄建议每键仅填 1 字） |
 | **发图文卡片** | `await env.card({ title, description, url, pic_url })` | 官方 `msg_type=8`（20261021 新增）：带封面大图的卡片，比纯链接富态得多。`title` ≤50 字 / `description` ≤200 字 / `url` 与 `pic_url` 必须 https（≤1024）。**卡片发不出去会自动降级成「markdown + 封面图」**，所以返回值 true 只代表"发出去了"，不代表"是卡片"。⚠️ 受 QQ 主动消息窗口限制：窗口过期时卡片会被拒（降级），这是平台行为。<br>**完整可抄的示例：插件市场里装「B站分享 · 视频卡片」（`bili-share`）** —— 它做了 B 站搜索 + 详情 + 发卡片 + 降级，源码在 `packs/bili-share/tools/bili_share.mjs`。 |
 | 发富媒体 | `await env.image(src)` / `voice` / `video` / `file` | `src` 可传 URL 字符串或 `{url}` / `{localPath}` |
 | 任意媒体 | `await env.media('file', src)` | kind = image / voice / video / file |
@@ -1128,7 +1128,7 @@ ctx.registerInteractionCard({ cardId, buttonIds: [buttonId], expireAt: Date.now(
 
 1. **按钮 `id` 不能带冒号** —— 插件把 `button_data` 拆成 `ext:<工具名>:<卡id>:<按钮id>`，要求**恰好 3 段**；带冒号会 split 出 4 段被静默丢弃（现象：点了只弹"操作成功"）
 2. **`工具名` 必须与文件名、`name[0]` 三者一致**，否则插件查表查不到
-3. **键盘总行数 ≤ 5、每行 ≤ 5 个按钮** —— 超了 QQ 直接拒（`code 40034029`），而且会**静默退化成纯文本**（现象：文字发出来了、按钮没了）
+3. **键盘总行数 ≤ 5、每行 ≤ 10 个按钮（最多 50 键）** —— 2026-12-17 真机实测 QQ 已将内联键盘单行上限从 5 列放宽至 **10 列**（仍限制总行数 ≤ 5）；超限 QQ 直接拒（`code 40034029`），而且可能**静默退化成纯文本**（现象：文字发出来了、按钮没了）。⚠️ **字数提示**：单行排到 10 列时每个按钮极窄，超过 1 个字会被截断看不见，**10 列布局每键建议仅填 1 个字**（如棋盘格子、单字母/数字）；常规多字按钮仍推荐每行 1～5 列。
 4. **必须 `registerInteractionCard`** —— 插件靠它决定"这个按钮事件归谁"
 
 ### 7.3 回调 `ctx` 是**整个能力包平铺**，身份在 `performer`
@@ -1414,6 +1414,7 @@ LLM 该主动调用才做事        → tools/
 
 ## 10. 变更记录（契约相关）
 
+- **2026-12-17**：**内联键盘列数上限更新（5×5 → 5×10）** —— 真机实测 QQ 已将内联键盘每行上限放宽至 **10 列**（总行数仍为 ≤ 5 行，合计最多 50 键）；同步放宽插件 `botplay` / 卡片编辑器 / 提问卡片与 `40034029` 提示至 5×10，并标注 **10 列时按钮宽度极窄会截断文字，每键建议仅填 1 个字**。
 - **2026-12-15（PR #147）**：**cordis 4.x 取根 ctx 写法** —— 裸读 `ctx.root` 会抛 `cannot get property "root" without inject`（属性访问守卫，不是 undefined）；根 ctx 在 `Symbol.for('cordis.root')`。§8.2 补 `rootOf()` 约定与示例（`session_create` / `session_children` / `session_send` / `session_watch` / `sessions_list` 统一改用）。
 - **2026-12-06（v1.13.49 · PR #127）**：**群会话身份与主人权限收口 + 能力包边界加固** —— ① `env.owners` / `env.qq.owners` 与 `env.user.isOwner` 统一改读真源 `config.groupAdmin.owners`（修复此前读不存在的 `config.owners` 导致恒空/恒 `false`）；② `env.user.openid` / `env.user.isOwner` / `env.actorOpenid` 统一绑定当前回合归属者 `turnSenderId`（真人新开回合绑定发起人，回合中主人亲自插话可中途授意；绝不再沿用建会话者 `senderId`，合成/定时/后台唤醒与回合外调用一律 fail-closed，且文档明确统一能力包应读 `env.user.isOwner` 而非顶层 `env.isOwner` / `env.config.owners`）；③ `env.restart()` 拒绝分支补齐 `noteDeliver('restart', false, err)` 留痕，回合外调用按 fail-closed 拒绝（卡片按钮回调按点击者现场判定）；④ `env.appendWake()` 限定在当前 bot 实例边界内查表并防 `/new` 后陈旧句柄污染新会话。
 - **2026-12-02**：新增示例钩子 `examples/ext-hooks/data-root-guard.mjs`（用 `tools/pre-execute` 拦住"写数据根"的工具调用，读放行），配合 `wake-permission` 新增的 **`+protect` 档位后缀**（`workspace-write+protect` 等）。**三个会静默失败的坑**，写拦截类钩子必看：① `tools/pre-execute` 是 **waterfall**，必须 `return {kind:'deny',reason}`，写 `return;` 等于"不表态"→ 放行；② 入参字段是 **`exec.arguments`**，写成 `exec.args` 恒 `undefined` → 永远拿不到路径 → 永远不拦；③ 相对路径的解析基准是**实际工作目录**，只能用 **`ctx.get('workingDirectory').get(session)`** 读 —— 老的 `sessionProjections.stateOf(session, key)` 已 `@deprecated` 并移除，调它拿不到值还会静默回落 `session.header.cwd`（`cd` 之后就错，fail-open）；**拿不到实际目录时应拒绝相对路径，不许回落**。另注：沙箱只管写、**读完全不受限**，且没有"工作区内排除子目录"的机制，所以数据根建在工作区里时只能靠这类钩子兜；判定前两侧都应还原成**真实路径**（防工作区内预先存在的符号链接/junction 指向数据根），大小写只在大小写不敏感的平台归一；Windows 上**无盘符的根相对路径**（`\work\x`、`/work/x`）应一律拒绝 —— `path.isAbsolute()` 按**进程盘符**解析，而宿主写工具可能按**会话盘符**解析，两者不同就会漏，不知道谁补盘符就不要猜。

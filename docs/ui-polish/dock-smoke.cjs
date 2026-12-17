@@ -1,0 +1,799 @@
+#!/usr/bin/env node
+'use strict';
+/**
+ * P1-0 冒烟测试与 60s 网络请求基准脚本（覆盖 SettingsPage + Dock，支持 v2 / v1）。
+ *
+ * 用法（需环境中可 require('jsdom') / 'react' / 'react-dom'，或通过 NODE_PATH 指定）：
+ *   node docs/ui-polish/dock-smoke.cjs client/qqbot-settings.js        # v2
+ *   node docs/ui-polish/dock-smoke.cjs client/qqbot-settings.js v1     # v1 回退
+ */
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+
+const { JSDOM } = require('jsdom');
+const React = require('react');
+const ReactDOMClient = require('react-dom/client');
+
+const bundlePath = path.resolve(process.argv[2] || 'client/qqbot-settings.js');
+const mode = process.argv[3] === 'v1' ? 'v1' : 'v2';
+
+function makeMockResponse(url, opts) {
+  const pathOnly = String(url || '').split('?')[0].replace(/^\/+/, '');
+  const method = (opts && opts.method) || 'GET';
+  if (method === 'POST') return { ok: true };
+  if (pathOnly.endsWith('/group/accounts')) {
+    return { ok: true, groups: [{ gid: 'G1', name: '测试群', from: 'ledger', lastAt: Date.now() }] };
+  }
+  if (pathOnly.endsWith('/accounts')) {
+    return { ok: true, instances: [{ ns: 'im-qqbot-2', appId: '1905515836', disabled: false, name: 'TestBot' }] };
+  }
+  if (pathOnly.endsWith('/visibility')) {
+    return { ok: true, dock: {}, tools: {} };
+  }
+  if (pathOnly.endsWith('/group/join-summary')) {
+    return { ok: true, items: [{ ns: 'im-qqbot-2', pending: 2 }] };
+  }
+  if (pathOnly.endsWith('/group/join_requests') || pathOnly.endsWith('/group/joins')) {
+    return { ok: true, list: [{ member_openid: 'U1', username: 'Alice', apply_source: 'apply' }] };
+  }
+  if (pathOnly.endsWith('/group/target-groups')) {
+    return { ok: true, groups: [{ id: 'tg1', name: '常用群', members: ['group:G1'] }] };
+  }
+  if (pathOnly.endsWith('/chat/history') || pathOnly.endsWith('/group/chat')) {
+    return {
+      ok: true,
+      items: [
+        { seq: 1, ts: Date.now() - 2000, role: 'user', sender: '主人', text: '你好' },
+        { seq: 2, ts: Date.now() - 1000, role: 'assistant', sender: '鲸鱼娘', text: '在呢～' },
+      ],
+      hasMore: false,
+    };
+  }
+  if (pathOnly.endsWith('/group/mute_state')) {
+    return { ok: true, data: { members: [] } };
+  }
+  if (pathOnly.endsWith('/group/members_local') || pathOnly.endsWith('/group/mutes') || pathOnly.endsWith('/group/members')) {
+    return { ok: true, members: [{ mid: 'U1', name: '群友A' }] };
+  }
+  if (pathOnly.endsWith('/known-chats')) {
+    return { ok: true, chats: [{ scope: 'c2c', id: 'C1', name: '主人私聊', lastSeen: Date.now(), count: 3 }] };
+  }
+  if (pathOnly.endsWith('/group/broadcast/list')) {
+    return { ok: true, tasks: [] };
+  }
+  if (pathOnly.endsWith('/qun/status')) {
+    return { ok: true, logged: false };
+  }
+  if (pathOnly.endsWith('/qun/poll')) {
+    return { ok: true, logged: true, uin: '10086' };
+  }
+  if (pathOnly.endsWith('/approval/pending') || pathOnly.endsWith('/approvals/pending')) {
+    return { ok: true, items: [] };
+  }
+  if (pathOnly.endsWith('/session-lookup') || pathOnly.endsWith('/lookup')) {
+    return { ok: true, hits: [{ ns: 'im-qqbot-2', scope: 'group', peerId: 'G1', name: '测试群' }] };
+  }
+  if (pathOnly.endsWith('/read')) {
+    return { ok: true, value: { appId: '1905515836' }, revision: 1 };
+  }
+  if (pathOnly.endsWith('/stickers')) {
+    return { ok: true, items: [], stats: { total: 0 } };
+  }
+  if (pathOnly.endsWith('/schedules')) {
+    return { ok: true, items: [] };
+  }
+  if (pathOnly.endsWith('/extensions')) {
+    return { ok: true, builtin: [], packs: [] };
+  }
+  return { ok: true, items: [], groups: [], tasks: [] };
+}
+
+async function run() {
+  const dom = new JSDOM('<!doctype html><html><head></head><body><div id="settings-root"></div></body></html>', {
+    url: 'http://127.0.0.1:3000/',
+    pretendToBeVisual: true,
+  });
+  const win = dom.window;
+
+  // 假定时器（支持主动步进 60s 测网络请求计数，同时自动触发 rAF / 0ms setTimeout）
+  let fakeNow = Date.now();
+  let nextTimerId = 1;
+  const timers = new Map();
+
+  function fakeSetTimeout(fn, delay) {
+    const id = nextTimerId++;
+    timers.set(id, { id, fn, interval: null, nextAt: fakeNow + Math.max(0, Number(delay) || 0) });
+    return id;
+  }
+  function fakeSetInterval(fn, delay) {
+    const id = nextTimerId++;
+    const ms = Math.max(10, Number(delay) || 10);
+    timers.set(id, { id, fn, interval: ms, nextAt: fakeNow + ms });
+    return id;
+  }
+  function fakeClearTimer(id) {
+    timers.delete(id);
+  }
+  async function flushMicrotasks(rounds = 8) {
+    for (let i = 0; i < rounds; i++) {
+      await new Promise((r) => setImmediate(r));
+    }
+  }
+  async function advanceFakeTime(ms) {
+    const target = fakeNow + ms;
+    let guard = 0;
+    while (guard++ < 5000) {
+      let due = null;
+      for (const t of timers.values()) {
+        if (t.nextAt <= target && (!due || t.nextAt < due.nextAt)) due = t;
+      }
+      if (!due) break;
+      fakeNow = due.nextAt;
+      if (due.interval != null) {
+        due.nextAt = fakeNow + due.interval;
+      } else {
+        timers.delete(due.id);
+      }
+      try { due.fn(); } catch (err) {
+        console.error('[smoke] timer callback threw:', err);
+        throw err;
+      }
+      await flushMicrotasks(3);
+    }
+    fakeNow = target;
+  }
+
+  // 全局环境注入
+  const FakeDate = class extends Date {
+    constructor(...args) {
+      if (args.length === 0) super(fakeNow);
+      else super(...args);
+    }
+    static now() { return fakeNow; }
+  };
+
+  win.localStorage.setItem('qqs-debug', '1');
+  if (mode === 'v1') win.localStorage.setItem('qqs-ui-v2', '0');
+  else win.localStorage.removeItem('qqs-ui-v2');
+
+  let fetchOverride = null;
+  win.fetch = function (url, opts) {
+    if (fetchOverride) return fetchOverride(url, opts);
+    const data = makeMockResponse(url, opts);
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve(data),
+      text: () => Promise.resolve(JSON.stringify(data)),
+    });
+  };
+  win.matchMedia = (q) => ({ matches: false, media: q, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} });
+  win.requestAnimationFrame = (fn) => fakeSetTimeout(() => fn(fakeNow), 16);
+  win.cancelAnimationFrame = fakeClearTimer;
+  win.setTimeout = fakeSetTimeout;
+  win.clearTimeout = fakeClearTimer;
+  win.setInterval = fakeSetInterval;
+  win.clearInterval = fakeClearTimer;
+  win.Date = FakeDate;
+  win.EventSource = class { close() {} addEventListener() {} };
+
+  let loadedFactory = null;
+  win.__ModuleLoader__ = {
+    load(def) { loadedFactory = def.factory; },
+  };
+
+  const sandbox = {
+    window: win,
+    document: win.document,
+    localStorage: win.localStorage,
+    fetch: (...a) => win.fetch(...a),
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimer,
+    setInterval: fakeSetInterval,
+    clearInterval: fakeClearTimer,
+    requestAnimationFrame: win.requestAnimationFrame,
+    cancelAnimationFrame: win.cancelAnimationFrame,
+    Date: FakeDate,
+    console,
+    navigator: win.navigator,
+    EventSource: win.EventSource,
+    CustomEvent: win.CustomEvent,
+    MouseEvent: win.MouseEvent,
+    Event: win.Event,
+    MutationObserver: win.MutationObserver,
+    HTMLElement: win.HTMLElement,
+    Node: win.Node,
+    URL,
+    URLSearchParams,
+  };
+  vm.createContext(sandbox);
+  const code = fs.readFileSync(bundlePath, 'utf8');
+  vm.runInContext(code, sandbox, { filename: bundlePath });
+  assert.ok(typeof loadedFactory === 'function', 'module factory loaded');
+
+  const mod = loadedFactory((id) => {
+    if (id === 'react') return React;
+    throw new Error('unexpected require: ' + id);
+  });
+  assert.ok(typeof mod.apply === 'function', 'exports.apply exists');
+
+  const registeredSlots = new Map();
+  const fakeCtx = {
+    slots: {
+      inject(key, cb) {
+        const reg = cb();
+        registeredSlots.set(key, reg);
+        return () => registeredSlots.delete(key);
+      },
+      register(meta, comp) { return { meta, comp }; },
+    },
+    sessions: {
+      list: {
+        getSnapshot() {
+          return { current: 'sess-smoke-1', byId: { 'sess-smoke-1': { id: 'sess-smoke-1', cwd: 'D:/work' } } };
+        },
+        subscribe() { return () => {}; },
+      },
+    },
+    get(name) {
+      if (name === 'sessions') return fakeCtx.sessions;
+      return null;
+    },
+  };
+
+  mod.apply(fakeCtx);
+  await flushMicrotasks(10);
+
+  // 1. 校验 settings.section slot 已注册，并验证 React 组件挂载无异常（v2 注入 #qqs-ui-v2-css，v1 不注入）
+  assert.ok(registeredSlots.has('settings.section'), 'settings.section registered');
+  const secReg = registeredSlots.get('settings.section');
+  assert.ok(secReg && typeof secReg.comp === 'function', 'settings.section component is a function');
+  const prevGlobalWin = global.window, prevGlobalDoc = global.document;
+  global.window = win; global.document = win.document;
+  const settingsRootEl = win.document.getElementById('settings-root');
+  const rRoot = ReactDOMClient.createRoot(settingsRootEl);
+  rRoot.render(React.createElement(secReg.comp, {}));
+  await flushMicrotasks(12);
+  assert.ok(settingsRootEl.innerHTML.trim().length > 0, 'SettingsPage mounted non-empty DOM');
+  const v2StyleEl = win.document.getElementById('qqs-ui-v2-css');
+  if (mode === 'v2') {
+    assert.ok(v2StyleEl && v2StyleEl.textContent.includes('.qqs-dt'), 'v2 style injected with P1-6 .qqs-dt');
+    assert.ok(v2StyleEl.textContent.includes('.qqs-sheet'), 'v2 style injected with P1-6 .qqs-sheet');
+    assert.ok(v2StyleEl.textContent.includes('.qqs-2col'), 'v2 style injected with P1-6 .qqs-2col');
+    assert.ok(v2StyleEl.textContent.includes('.qqs-state'), 'v2 style injected with P1-2 .qqs-state');
+    assert.ok(v2StyleEl.textContent.includes('--qqs-kb'), 'v2 style injected with P1-5 --qqs-kb');
+  } else {
+    assert.equal(v2StyleEl, null, 'v1 mode does NOT inject #qqs-ui-v2-css');
+  }
+  rRoot.unmount();
+  await flushMicrotasks(4);
+  global.window = prevGlobalWin; global.document = prevGlobalDoc;
+
+  // 2. 校验 __qqsDockTest & __qqsNet 已就绪
+  const dock = win.__qqsDockTest;
+  const net = win.__qqsNet;
+  assert.ok(dock && typeof dock.open === 'function', '__qqsDockTest ready');
+  assert.ok(net && typeof net.dump === 'function', '__qqsNet ready');
+
+  // 3. 测「dock 关闭 60 秒」网络计数
+  net.reset();
+  await advanceFakeTime(60_000);
+  const closedNet = net.dump();
+  const closedTotal = net.total();
+
+  // 4. 打开 dock，逐页签切换冒烟 + 校验群列表夹具实际生效（G1）+ scrollTop 保留
+  net.reset();
+  dock.open();
+  await advanceFakeTime(50);
+  const panel = dock.panel();
+  assert.ok(panel, 'dock panel created');
+  assert.ok(dock.state().groups.some((g) => g.gid === 'G1'), 'group/accounts fixture loaded G1 into state.groups');
+
+  const tabs = ['chat', 'roster', 'join', 'mute', 'out', 'session', 'send', 'broadcast', 'card', 'bp'];
+  const tabResults = [];
+  for (const t of tabs) {
+    dock.tab(t);
+    await advanceFakeTime(30);
+    const body = panel.querySelector('.dk-b');
+    assert.ok(body && body.innerHTML.trim().length > 0, `tab "${t}" rendered non-empty .dk-b`);
+    if (t === 'mute') {
+      assert.ok(panel.querySelector('[data-hsub="kick"]'), 'mute tab renders hammer sub-tabs');
+      assert.ok(panel.querySelector('#dk-refresh-mute'), 'mute tab renders #dk-refresh-mute');
+    }
+    // 同页签重绘保留 scrollTop（v2 特性，v1 也不抛错）
+    body.scrollTop = 120;
+    dock.paint();
+    await advanceFakeTime(20);
+    const bodyAfter = panel.querySelector('.dk-b');
+    const kept = bodyAfter ? bodyAfter.scrollTop : -1;
+    tabResults.push(`${t}:PASS(scroll=${kept})`);
+  }
+
+  // 4b. 回归校验：锤子「群成员信息(kick)」扫码轮询 dock:qun-poll 实际发出 qun/poll 并自动登录；离开再切回可恢复等待中的扫码轮询
+  if (typeof dock.startQunPoll === 'function') {
+    const stQ = dock.state();
+    stQ.tab = 'mute';
+    stQ.hammerSub = 'kick';
+    stQ.qunLogged = false;
+    stQ.qunQr = true;
+    stQ.qunQrNs = stQ.ns || '';
+    dock.paint();
+    assert.equal(dock.ticker.has('dock:qun-poll'), true, 'entering mute/kick with pending QR starts/resumes dock:qun-poll');
+    // 切到禁言再切回 kick → 离开停止，切回自动恢复
+    stQ.hammerSub = 'mute';
+    dock.paint();
+    assert.equal(dock.ticker.has('dock:qun-poll'), false, 'leaving kick stops dock:qun-poll');
+    stQ.hammerSub = 'kick';
+    dock.paint();
+    assert.equal(dock.ticker.has('dock:qun-poll'), true, 'returning to kick resumes dock:qun-poll');
+    fetchOverride = (url) => {
+      const u = String(url || '');
+      if (u.includes('qun/poll') || u.includes('qun/status')) {
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, logged: true, uin: '10086', groups: [] }) });
+      }
+      const data = makeMockResponse(url);
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) });
+    };
+    net.reset();
+    await advanceFakeTime(3500);
+    fetchOverride = null;
+    assert.ok((net.dump()['api/qqbot-settings/qun/poll'] || 0) >= 1, 'dock:qun-poll fires qun/poll on mute/kick');
+    assert.equal(stQ.qunLogged, true, 'dock:qun-poll transitions to logged=true');
+    assert.equal(dock.ticker.has('dock:qun-poll'), false, 'dock:qun-poll self-removes after login');
+  }
+
+  // 4c. 回归校验：dock:broadcast 后台推进时在 chat 页签不替换聊天 DOM；在 roster 页签纯 DOM 同步保留草稿文本框与正文；任务完成后自动摘除
+  if (typeof dock.startBroadcastAdvance === 'function') {
+    const stB = dock.state();
+    const bcTid = 'dock:broadcast:' + (stB.ns || 'default');
+    stB.bcTasks = [{ task_id: 't1', state: 'sending', targets: [], results: {}, payload: { content: 'hi' } }];
+    dock.tab('chat');
+    await advanceFakeTime(30);
+    const chatBoxBefore = panel.querySelector('#dk-chat-box');
+    assert.ok(chatBoxBefore, '#dk-chat-box exists before broadcast advance');
+    net.reset();
+    dock.startBroadcastAdvance();
+    await advanceFakeTime(4500);
+    assert.ok((net.dump()['api/qqbot-settings/group/broadcast/list'] || 0) >= 1, 'dock:broadcast advances active task');
+    assert.equal(panel.querySelector('#dk-chat-box'), chatBoxBefore, 'dock:broadcast does NOT replace #dk-chat-box DOM');
+    assert.equal(net.dump()['api/qqbot-settings/chat/history'] || 0, 0, 'dock:broadcast does NOT trigger chat/history');
+    assert.equal(dock.ticker.has(bcTid), false, 'dock:broadcast self-removes once tasks finish');
+
+    // 在 roster 页签开着第二批草稿时，后台推进任务进度只能纯 DOM 更新 #dk-bc-tasks，不得重建 #dk-bc-text
+    let bcStep = 0;
+    fetchOverride = (url) => {
+      if (String(url).includes('group/broadcast/list')) {
+        bcStep++;
+        const done = !String(url).includes('noadvance=1');
+        return Promise.resolve({
+          ok: true, status: 200,
+          json: () => Promise.resolve({
+            ok: true,
+            tasks: [{ task_id: 't2', state: done ? 'done' : 'sending', targets: [{ scope: 'group', peerId: 'G1', name: '测试群' }], results: done ? { G1: { ok: true } } : {}, payload: { content: 'batch1' } }],
+          }),
+        });
+      }
+      const data = makeMockResponse(url);
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) });
+    };
+    stB.bcDraft = { targets: [{ scope: 'group', peerId: 'G1', name: '测试群' }], text: '' };
+    stB.bcTasks = [{ task_id: 't2', state: 'sending', targets: [{ scope: 'group', peerId: 'G1', name: '测试群' }], results: {}, payload: { content: 'batch1' } }];
+    dock.tab('roster');
+    await advanceFakeTime(30);
+    const draftElBefore = panel.querySelector('#dk-bc-text');
+    assert.ok(draftElBefore, '#dk-bc-text exists on roster tab');
+    draftElBefore.value = '正在输入的第二批草稿';
+    dock.startBroadcastAdvance();
+    await advanceFakeTime(4500);
+    fetchOverride = null;
+    assert.ok(bcStep >= 1, 'broadcast advance request fired');
+    assert.equal(panel.querySelector('#dk-bc-text'), draftElBefore, 'broadcast progress sync preserves #dk-bc-text DOM node');
+    assert.equal(draftElBefore.value, '正在输入的第二批草稿', 'broadcast progress sync preserves typed draft text');
+    assert.ok(panel.querySelector('#dk-bc-tasks').textContent.includes('已完成'), 'broadcast task list updated in place');
+    // 局部同步后，任务区内的 [data-bcrecall1] 撤回按钮仍可触发 POST group/broadcast/recall
+    const recallBtn = panel.querySelector('#dk-bc-tasks [data-bcrecall1]');
+    assert.ok(recallBtn, 'recall button rendered inside #dk-bc-tasks after in-place sync');
+    net.reset();
+    recallBtn.click();
+    await flushMicrotasks(8);
+    assert.ok((net.dump()['api/qqbot-settings/group/broadcast/recall'] || 0) >= 1, 'delegated [data-bcrecall1] works after syncBroadcastTasksDom');
+
+    // 回归：已有历史 done 任务时确认新一轮广播（先异步 loadBroadcastTasks 再同步 startBroadcastAdvance），
+    // 新快照返回 sending 后必须由 loadBroadcastTasks 补启轮询且保持纯 DOM 局部同步（不重绘整块）
+    if (typeof dock.loadBroadcastTasks === 'function') {
+      stB.bcDraft = null;
+      stB.bcTasks = [{ task_id: 'old-done', state: 'done', targets: [{ scope: 'group', peerId: 'G1', name: '测试群' }], results: { G1: { ok: true } }, payload: { content: 'old' } }];
+      stB.bcTasksNs = stB.ns || '';
+      dock.tab('broadcast');
+      await advanceFakeTime(30);
+      assert.equal(dock.ticker.has(bcTid), false, 'done-only history keeps broadcast ticker idle');
+      const tasksBoxBefore = panel.querySelector('#dk-bc-tasks');
+      assert.ok(tasksBoxBefore, '#dk-bc-tasks exists before new broadcast confirmation');
+      let resolveNewSnap;
+      fetchOverride = (url) => {
+        if (String(url).includes('group/broadcast/list')) {
+          return new Promise((res) => {
+            resolveNewSnap = () => res({
+              ok: true, status: 200,
+              json: () => Promise.resolve({
+                ok: true,
+                tasks: [
+                  { task_id: 't3', state: 'sending', targets: [{ scope: 'group', peerId: 'G1', name: '测试群' }], results: {}, payload: { content: 'batch2' } },
+                  { task_id: 'old-done', state: 'done', targets: [{ scope: 'group', peerId: 'G1', name: '测试群' }], results: { G1: { ok: true } }, payload: { content: 'old' } },
+                ],
+              }),
+            });
+          });
+        }
+        const data = makeMockResponse(url);
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) });
+      };
+      const pLoadNew = dock.loadBroadcastTasks(true);
+      dock.startBroadcastAdvance();
+      assert.equal(dock.ticker.has(bcTid), false, 'sync startBroadcastAdvance skips while snapshot still only has done');
+      resolveNewSnap();
+      await pLoadNew;
+      assert.equal(dock.ticker.has(bcTid), true, 'loadBroadcastTasks starts ticker once active snapshot arrives');
+      assert.equal(panel.querySelector('#dk-bc-tasks'), tasksBoxBefore, 'active snapshot syncs #dk-bc-tasks in place without repainting whole body');
+      assert.ok(tasksBoxBefore.textContent.includes('batch2'), '#dk-bc-tasks reflects new active batch');
+      fetchOverride = null;
+      dock.ticker.remove(bcTid);
+    }
+    stB.bcDraft = null; stB.bcTasks = [];
+  }
+
+  // 5. 测「dock 打开停留 60 秒」网络计数
+  dock.tab('chat');
+  await advanceFakeTime(30);
+  net.reset();
+  await advanceFakeTime(60_000);
+  const openNet = net.dump();
+  const openTotal = net.total();
+
+  // 5b. P1-2：请求合并 + 缓存 + POST 失效 + 500/401/network 三类 stateBox 区分
+  if (typeof dock.apiR === 'function') {
+    dock.apiClearCache();
+    net.reset();
+    const [a1, a2] = await Promise.all([dock.apiR('accounts'), dock.apiR('accounts')]);
+    assert.equal(a1.ok, true, 'apiR accounts #1 ok');
+    assert.equal(a2.ok, true, 'apiR accounts #2 ok');
+    const a3 = await dock.apiR('accounts');
+    assert.equal(a3.ok, true, 'apiR accounts cached ok');
+    assert.equal(net.dump()['api/qqbot-settings/accounts'], 1, 'inflight dedup + TTL cache = 1 fetch');
+    await dock.apiPost('accounts', { noop: 1 });
+    await dock.apiR('accounts');
+    assert.equal(net.dump()['api/qqbot-settings/accounts'], 3, 'POST invalidates cache (1 GET + 1 POST + 1 GET)');
+
+    // 回归：apiClearCache() 必须作废未登记在 _epoch 里的首轮在途 GET
+    let resolveVis;
+    let visCalls = 0;
+    fetchOverride = (url) => {
+      if (String(url).includes('visibility')) {
+        visCalls++;
+        if (visCalls === 1) {
+          return new Promise((res) => { resolveVis = () => res({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, v: 'old' }) }); });
+        }
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, v: 'new' }) });
+      }
+      const data = makeMockResponse(url);
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) });
+    };
+    const pOldVis = dock.apiR('visibility');
+    dock.apiClearCache();
+    resolveVis();
+    await pOldVis;
+    const pNewVis = await dock.apiR('visibility');
+    assert.equal(visCalls, 2, 'apiClearCache prevents unrecorded-root in-flight GET from poisoning cache');
+    assert.equal(pNewVis.data.v, 'new', 'fresh visibility fetched after apiClearCache');
+
+    // 回归：写操作后立刻 GET 不得复用写前在途 Promise；且 HTTP 200 ok:false 不入缓存
+    let resolvePreWrite;
+    let memCalls = 0;
+    fetchOverride = (url, opts) => {
+      const u = String(url || '');
+      if (opts && opts.method === 'POST') return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true }) });
+      if (u.includes('group/members_local')) {
+        memCalls++;
+        if (memCalls === 1) {
+          return new Promise((res) => { resolvePreWrite = () => res({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, members: [{ mid: 'OLD' }] }) }); });
+        }
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, members: [{ mid: 'NEW' }] }) });
+      }
+      if (u.includes('qun/members')) {
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: false, error: 'cookie expired' }) });
+      }
+      const data = makeMockResponse(url);
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) });
+    };
+    const pPre = dock.apiR('group/members_local', 'gid=G1');
+    const pPost = dock.apiPost('group/mute', { gid: 'G1' });
+    const pAfter = dock.apiR('group/members_local', 'gid=G1', { ttl: 0 });
+    assert.notEqual(pPre, pAfter, 'post-write GET must NOT join pre-write in-flight promise');
+    resolvePreWrite();
+    const [rPre, , rAfter] = await Promise.all([pPre, pPost, pAfter]);
+    assert.equal(rPre.data.members[0].mid, 'OLD');
+    assert.equal(rAfter.data.members[0].mid, 'NEW');
+    net.reset();
+    await dock.apiR('qun/members', 'gc=1');
+    await dock.apiR('qun/members', 'gc=1');
+    assert.equal(net.dump()['api/qqbot-settings/qun/members'], 2, 'HTTP 200 ok:false must NOT be cached');
+
+    // 回归：独立验证 POST 结算后的二次失效 —— POST 未完成期间写入缓存的 OLD，在 POST 结算后必须重新拉取 NEW
+    let resolvePendingPost;
+    let tgCalls = 0;
+    fetchOverride = (url, opts) => {
+      const u = String(url || '');
+      if (opts && opts.method === 'POST' && u.includes('group/target-groups')) {
+        return new Promise((res) => { resolvePendingPost = () => res({ ok: true, status: 200, json: () => Promise.resolve({ ok: true }) }); });
+      }
+      if (u.includes('group/target-groups')) {
+        tgCalls++;
+        const ver = tgCalls === 1 ? 'OLD' : 'NEW';
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, groups: [{ id: ver, name: ver, members: [] }] }) });
+      }
+      const data = makeMockResponse(url);
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) });
+    };
+    dock.apiClearCache();
+    const pPendingPost = dock.apiPost('group/target-groups', { groups: [] });
+    const rDuringPost = await dock.apiR('group/target-groups', 'ns=im-qqbot-2');
+    assert.equal(rDuringPost.data.groups[0].id, 'OLD', 'GET during pending POST receives OLD');
+    resolvePendingPost();
+    await pPendingPost;
+    const rAfterPost = await dock.apiR('group/target-groups', 'ns=im-qqbot-2');
+    assert.equal(tgCalls, 2, 'POST settle invalidates cache populated during in-flight POST');
+    assert.equal(rAfterPost.data.groups[0].id, 'NEW', 'GET after POST settle fetches NEW');
+    fetchOverride = null;
+
+    // 回归：HTTP 200 业务失败 { ok: false, error } 显示错误态而非空列表
+    const stBiz = dock.state();
+    stBiz.ns = 'im-qqbot-2'; stBiz.gid = 'G1';
+    dock.tab('join');
+    fetchOverride = (url) => {
+      if (String(url).includes('group/join_requests')) {
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: false, error: 'qq api denied' }) });
+      }
+      const data = makeMockResponse(url);
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) });
+    };
+    dock.loadJoins(true);
+    await flushMicrotasks(8);
+    assert.ok(stBiz.joinsErrObj && stBiz.joinsErrObj.err === 'server' && stBiz.joinsErrObj.biz === true, 'HTTP 200 ok:false sets biz server joinsErrObj');
+    if (mode === 'v2') {
+      const boxBiz = panel.querySelector('#dk-join-list .qqs-state[data-kind="server"]');
+      assert.ok(boxBiz, 'v2 HTTP 200 ok:false renders server stateBox');
+      assert.ok(!boxBiz.textContent.includes('（200）'), 'biz error title does not show misleading (200)');
+      assert.ok(boxBiz.textContent.includes('qq api denied'), 'biz error shows server message');
+    }
+    fetchOverride = null;
+
+    // 回归：loadJoins 切群后旧请求失败不得覆盖新群成功列表
+    let resolveJoinA;
+    const stJ = dock.state();
+    stJ.ns = 'im-qqbot-2';
+    dock.tab('join');
+    fetchOverride = (url) => {
+      const u = String(url || '');
+      if (u.includes('gid=GA')) {
+        return new Promise((res) => { resolveJoinA = () => res({ ok: false, status: 500, json: () => Promise.resolve({ error: 'old-fail' }) }); });
+      }
+      if (u.includes('gid=GB')) {
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, list: [{ member_openid: 'UB', username: 'Bob', apply_source: 'apply' }] }) });
+      }
+      const data = makeMockResponse(url);
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) });
+    };
+    stJ.gid = 'GA';
+    dock.loadJoins(true);
+    stJ.gid = 'GB';
+    dock.loadJoins(true);
+    await flushMicrotasks(8);
+    resolveJoinA();
+    await flushMicrotasks(8);
+    assert.equal(stJ.joinsErrObj, null, 'stale group A error ignored after group B succeeded');
+    assert.equal(stJ.joins.length, 1, 'group B joins preserved');
+    assert.equal(stJ.joins[0].username, 'Bob');
+    fetchOverride = null;
+
+    // 500 → chat server error; 401 → join auth error; reject → mute network error
+    const st = dock.state();
+    st.ns = 'im-qqbot-2';
+    st.gid = 'G1';
+    st.sendScope = 'group';
+    fetchOverride = (url) => {
+      const u = String(url || '');
+      if (u.includes('chat/history')) {
+        return Promise.resolve({ ok: false, status: 500, json: () => Promise.resolve({ error: 'boom' }) });
+      }
+      if (u.includes('group/join_requests')) {
+        return Promise.resolve({ ok: false, status: 401, json: () => Promise.resolve({ error: 'unauth' }) });
+      }
+      if (u.includes('group/mute_state')) {
+        return Promise.reject(new Error('offline'));
+      }
+      const data = makeMockResponse(url);
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) });
+    };
+    dock.tab('chat');
+    st.chatItems = []; st.chatBusy = '';
+    dock.loadChat(true);
+    await flushMicrotasks(8);
+    const chatBox = panel.querySelector('#dk-chat-box');
+    if (mode === 'v2') {
+      assert.ok(chatBox && chatBox.querySelector('.qqs-state[data-kind="server"]'), 'v2 chat 500 renders server stateBox');
+      assert.ok(chatBox.querySelector('[data-act="copy-err"]'), 'v2 chat 500 has copy-err button');
+    } else {
+      assert.ok(chatBox && chatBox.querySelector('.dk-empty'), 'v1 chat 500 falls back to .dk-empty');
+    }
+
+    dock.tab('join');
+    dock.loadJoins(true);
+    await flushMicrotasks(8);
+    const joinBox = panel.querySelector('#dk-join-list');
+    if (mode === 'v2') {
+      assert.ok(joinBox && joinBox.querySelector('.qqs-state[data-kind="auth"]'), 'v2 join 401 renders auth stateBox');
+      assert.ok(joinBox.querySelector('[data-act="reload"]'), 'v2 join 401 has reload button');
+    } else {
+      assert.ok(joinBox && joinBox.querySelector('.dk-empty'), 'v1 join 401 falls back to .dk-empty');
+    }
+
+    dock.tab('mute');
+    st.hammerSub = 'mute';
+    dock.loadMutes(true);
+    await flushMicrotasks(8);
+    const muteBox = panel.querySelector('#dk-mute-list');
+    if (mode === 'v2') {
+      assert.ok(muteBox && muteBox.querySelector('.qqs-state[data-kind="network"]'), 'v2 mute reject renders network stateBox');
+      assert.ok(muteBox.querySelector('[data-act="retry"]'), 'v2 mute reject has retry button');
+    } else {
+      assert.ok(muteBox && muteBox.querySelector('.dk-empty'), 'v1 mute reject falls back to .dk-empty');
+    }
+    fetchOverride = null;
+  }
+
+  // 5c. P1-4：聊天长列表按 seq 分组裁剪（≤ 500 + 2）、chatOldest 同步更新与图片委托
+  if (typeof dock.trimChatBySeq === 'function') {
+    // 同 seq 多行不可被拆开
+    const grouped = [];
+    for (let s = 1; s <= 102; s++) {
+      for (let k = 0; k < 5; k++) grouped.push({ seq: s, time: s * 1000 + k, dir: 'in', sender: 'U', text: `m-${s}-${k}` });
+    }
+    const tNew = dock.trimChatBySeq(grouped, 500, 'newest');
+    assert.equal(tNew.trimmed, true, 'trim newest triggered');
+    assert.ok(tNew.items.length <= 500, 'trim newest <= 500');
+    const lastSeq = tNew.items[tNew.items.length - 1].seq;
+    assert.equal(tNew.items.filter((x) => x.seq === lastSeq).length, 5, 'boundary seq group kept intact (newest)');
+
+    const tOld = dock.trimChatBySeq(grouped, 500, 'oldest');
+    assert.equal(tOld.trimmed, true, 'trim oldest triggered');
+    assert.ok(tOld.items.length <= 500, 'trim oldest <= 500');
+    const firstSeq = tOld.items[0].seq;
+    assert.equal(tOld.items.filter((x) => x.seq === firstSeq).length, 5, 'boundary seq group kept intact (oldest)');
+
+    // 模拟 2000 条消息分页上翻 + 下滑续拉
+    const st = dock.state();
+    st.ns = 'im-qqbot-2'; st.gid = 'G1'; st.sendScope = 'group';
+    const all2000 = Array.from({ length: 2000 }, (_, i) => ({
+      seq: i + 1, time: 1700000000000 + (i + 1) * 1000, dir: i % 2 ? 'out' : 'in', sender: 'U', text: 'msg #' + (i + 1),
+    }));
+    fetchOverride = (url) => {
+      const u = String(url || '');
+      if (u.includes('chat/history')) {
+        const qs = new URLSearchParams(u.split('?')[1] || '');
+        const beforeSeq = Number(qs.get('beforeSeq') || 0);
+        const afterSeq = Number(qs.get('afterSeq') || 0);
+        let slice;
+        let hasMore = false;
+        if (beforeSeq > 0) {
+          const older = all2000.filter((x) => x.seq < beforeSeq);
+          slice = older.slice(-150);
+          hasMore = older.length > slice.length;
+        } else if (afterSeq > 0) {
+          const newer = all2000.filter((x) => x.seq > afterSeq);
+          slice = newer.slice(0, 100);
+          hasMore = newer.length > slice.length;
+        } else {
+          slice = all2000.slice(-500);
+          hasMore = true;
+        }
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, items: slice, hasMore }) });
+      }
+      const data = makeMockResponse(url);
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) });
+    };
+    dock.tab('chat');
+    st.chatItems = []; st.chatBusy = '';
+    dock.loadChat(true);
+    await flushMicrotasks(8);
+    const chatBox2 = panel.querySelector('#dk-chat-box');
+    assert.ok(chatBox2 && chatBox2.children.length <= 502, `initial chat DOM children <= 502 (got ${chatBox2 && chatBox2.children.length})`);
+    // 连续上翻 3 次
+    for (let p = 0; p < 3; p++) {
+      dock.loadChat(false);
+      await flushMicrotasks(8);
+    }
+    assert.ok(chatBox2.children.length <= 502, `after paging up, chat DOM children <= 502 (got ${chatBox2.children.length})`);
+    assert.equal(st.chatHasNewer, true, 'chatHasNewer set after trimming newest end');
+    // 回归：不在底部且 chatHasNewer 已为 true 时，loadChatNewer 不得裁剪或拽回底部
+    const oldestBeforeMid = st.chatOldest;
+    const lastSeqBeforeMid = st.chatItems[st.chatItems.length - 1].seq;
+    Object.defineProperty(chatBox2, 'scrollHeight', { configurable: true, value: 5000 });
+    Object.defineProperty(chatBox2, 'clientHeight', { configurable: true, value: 300 });
+    chatBox2.scrollTop = 1000;
+    dock.loadChatNewer();
+    await flushMicrotasks(8);
+    assert.equal(st.chatOldest, oldestBeforeMid, 'not-at-bottom loadChatNewer keeps chatOldest intact');
+    assert.equal(st.chatItems[st.chatItems.length - 1].seq, lastSeqBeforeMid, 'not-at-bottom loadChatNewer keeps items intact');
+    assert.equal(chatBox2.scrollTop, 1000, 'not-at-bottom loadChatNewer preserves scrollTop');
+    // 回到顶部→滑到底部再触发 loadChatNewer，验证从最旧端裁剪并推进 chatOldest 和尾部 seq
+    chatBox2.scrollTop = 4700;
+    dock.loadChatNewer();
+    await flushMicrotasks(8);
+    assert.ok(st.chatItems.length <= 500, 'chatItems <= 500 after loadChatNewer');
+    assert.equal(st.chatOldest, st.chatItems[0].seq, 'chatOldest updated to first retained seq');
+    assert.ok(st.chatOldest > oldestBeforeMid, `at-bottom loadChatNewer advances chatOldest (${oldestBeforeMid} -> ${st.chatOldest})`);
+    assert.ok(st.chatItems[st.chatItems.length - 1].seq > lastSeqBeforeMid, 'at-bottom loadChatNewer advances tail seq');
+    fetchOverride = null;
+  }
+
+  // 5d. P1-5：软键盘避让 visualViewport (--qqs-kb) 与抽屉拖拽条 (.dk-grip)
+  if (typeof dock.onVV === 'function') {
+    const origVV = win.visualViewport;
+    win.innerHeight = 800;
+    win.visualViewport = { height: 500, offsetTop: 0, scale: 1, addEventListener() {}, removeEventListener() {} };
+    dock.onVV();
+    assert.equal(panel.style.getPropertyValue('--qqs-kb'), '300px', 'onVV sets --qqs-kb = 300px');
+    // 回归：双指缩放（scale !== 1）不得误判为软键盘
+    win.visualViewport = { height: 500, offsetTop: 0, scale: 1.8, addEventListener() {}, removeEventListener() {} };
+    dock.onVV();
+    assert.equal(panel.style.getPropertyValue('--qqs-kb'), '0px', 'onVV ignores pinch-zoom scale > 1');
+    win.visualViewport = { height: 800, offsetTop: 0, scale: 1, addEventListener() {}, removeEventListener() {} };
+    dock.onVV();
+    assert.equal(panel.style.getPropertyValue('--qqs-kb'), '0px', 'onVV resets --qqs-kb = 0px');
+    win.visualViewport = origVV;
+
+    const grip = panel.querySelector('.dk-grip');
+    if (mode === 'v2') {
+      assert.ok(grip, 'v2 dock head has .dk-grip');
+      // 模拟下拉 80px → 不关闭且回弹 0px
+      const mkEv = (type, y) => { const e = new win.Event(type, { bubbles: true }); e.clientY = y; e.pointerId = 1; e.button = 0; return e; };
+      grip.dispatchEvent(mkEv('pointerdown', 100));
+      grip.dispatchEvent(mkEv('pointermove', 180));
+      assert.equal(panel.style.getPropertyValue('--qqs-sheet-dy'), '80px', 'grip tracks drag dy');
+      grip.dispatchEvent(mkEv('pointerup', 180));
+      assert.equal(dock.isOpen(), true, 'drag <= 120px keeps dock open');
+      assert.equal(panel.style.getPropertyValue('--qqs-sheet-dy'), '0px', 'drag <= 120px snaps back');
+      // 模拟下拉 150px → 关闭面板
+      grip.dispatchEvent(mkEv('pointerdown', 100));
+      grip.dispatchEvent(mkEv('pointermove', 250));
+      grip.dispatchEvent(mkEv('pointerup', 250));
+      assert.equal(dock.isOpen(), false, 'drag > 120px closes dock');
+      dock.open();
+      await advanceFakeTime(20);
+    } else {
+      assert.equal(grip, null, 'v1 dock head has no .dk-grip');
+    }
+  }
+
+  // 6. 校验清理函数无异常 + qqsTicker 中无残留 dock:* 任务
+  assert.ok(typeof win.__qqsDockCleanup === 'function', '__qqsDockCleanup exists');
+  win.__qqsDockCleanup();
+  assert.equal(dock.isOpen(), false, 'dock closed after cleanup');
+  if (dock.ticker && dock.ticker._tasks) {
+    const leftover = Object.keys(dock.ticker._tasks).filter((k) => k.startsWith('dock:'));
+    assert.deepEqual(leftover, [], 'no dock:* tasks left in qqsTicker after cleanup');
+  }
+
+  console.log(`[dock-smoke:${mode}] PASS`);
+  console.log(`  tabs: ${tabResults.join(', ')}`);
+  console.log(`  60s closed net (total=${closedTotal}): ${JSON.stringify(closedNet)}`);
+  console.log(`  60s open   net (total=${openTotal}): ${JSON.stringify(openNet)}`);
+  dom.window.close();
+}
+
+run().catch((err) => {
+  console.error(`[dock-smoke:${mode}] FAILED:`, err);
+  process.exit(1);
+});

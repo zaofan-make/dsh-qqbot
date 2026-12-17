@@ -1062,7 +1062,7 @@ export async function dispose(env) {      // 可选: 插件卸载 / 宿主退出
    |---|---|---|
    | 发纯文本 | `await env.text('hi')` | |
    | 发 markdown | `await env.markdown('# 标题')` | 富文本卡片通道 |
-   | 发 markdown+按钮 | `await env.markdownCard(md, keyboard)` | 自己拼 keyboard(≤5 行) |
+   | 发 markdown+按钮 | `await env.markdownCard(md, keyboard)` | 自己拼 keyboard(≤5 行 × 每行 ≤10 列，10 列建议每键仅 1 字) |
    | 发图/语音/视频/文件 | `await env.image(src)` / `env.voice(src)` / `env.video(src)` / `env.file(src)` | `src` 可传 URL 字符串或 `{url}`/`{localPath}` |
    | 任意媒体 | `await env.media('file', src)` | kind = image/voice/video/file |
    | @人 | `env.at(openid)` | 返回 `<@openid>` 片段, 拼进文本 |

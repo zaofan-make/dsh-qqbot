@@ -123,7 +123,7 @@ export function mapErrHuman(code: string | number, gateHuman?: string): string {
     '40034009': 'markdown 参数里有换行符: 去掉参数中的换行',
     '40034010': '模板参数里不能含 markdown 语法: 参数用纯文本',
     '40034006': '内容违规: 改一下措辞(去掉敏感词/可疑链接)',
-    '40034029': '键盘按钮超限(最多 5 行 × 每行 5 个): 减少按钮数量',
+    '40034029': '键盘按钮超限(最多 5 行 × 每行 10 个): 减少按钮数量',
     '304004': '无权限使用该 ARK 模板',
     '305007': 'keyboard 结构不对: 检查 rows/buttons 层级',
     '340069': 'msg_type 无效: 只能 0=文本 / 2=markdown / 7=富媒体',
@@ -626,7 +626,7 @@ export class GroupAdminClient {
    * 向群发送自定义 markdown 卡片(带可选 keyboard 按钮)(2026-09-10 主人实测验证:
    * markdown 嵌网络图+按钮可渲染, 按钮 type:2 点击后 data 以指令消息回到群里)。
    * keyboard 结构: { content: { rows: [{ buttons: [{ id, render_data:{label,style}, action:{type,permission,data,enter} }] }] } }
-   * 官方限制: 最多 5 行 × 每行 5 按钮 = 25 个; 超限报 40034029。
+   * 实测限制: 最多 5 行 × 每行 10 按钮 = 50 个（10 列时宽度很窄，每键建议仅填 1 字）; 超限报 40034029。
    * @returns 消息 id
    */
   async sendGroupCard(

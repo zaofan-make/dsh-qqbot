@@ -44,8 +44,8 @@ function renderContext(tpl, eventName, buttonLabel, clicker) {
 }
 /**
  * 构造事件卡片 keyboard(官方 msg_type=2 + keyboard)。
- * QQ 限制: rows ≤5 行 × 5 按钮/行; 默认每行1个(竖排, 字宽不截断),
- * 事件 buttonsPerRow(1~5)可设每行多个(Phase2)。
+ * QQ 限制(实测): rows ≤5 行 × 10 按钮/行(最多 50 键; 10 列时宽度极窄建议每键仅填 1 字); 默认每行1个(竖排, 字宽不截断),
+ * 事件 buttonsPerRow(1~10)可设每行多个(Phase2)。
  * permission: 按事件 perm 决定 —— all→type2所有人 / triggerer→type0 指定触发者 /
  * owner→type0 主人白名单 / users→type0 指定 openid。
  * 按钮 action.type 按 botAction 区分(Phase2):
@@ -53,8 +53,8 @@ function renderContext(tpl, eventName, buttonLabel, clicker) {
  *   jump_url                      → 0 跳转按钮(data=http(s) 链接, 点击直接跳不走回调)
  */
 export function botplayKeyboard(cardId, buttons, perm, ownerIds, triggererId, buttonsPerRow = 1) {
-    const perRow = Math.max(1, Math.min(5, Math.round(buttonsPerRow) || 1));
-    const shown = buttons.slice(0, 5 * perRow); // QQ 上限 5行×每行按钮数
+    const perRow = Math.max(1, Math.min(10, Math.round(buttonsPerRow) || 1));
+    const shown = buttons.slice(0, 5 * perRow); // QQ 上限 5行×每行按钮数（每行最多10列）
     let permission;
     const specify = [];
     if (perm.type === 'triggerer' && triggererId)
@@ -733,7 +733,7 @@ export class BotplayController {
                 },
             });
         }
-        return out.slice(0, 25); // QQ 键盘上限 5行×5列
+        return out.slice(0, 50); // QQ 键盘上限 5行×10列（每行10列时宽度极窄，建议每键仅填1字）
     }
     /** 点击后按钮变了 ⇒ 重发卡片刷新(QQ 没有现成的"改卡片"接口, 重发是可靠做法) */
     async refreshCard(card, content) {

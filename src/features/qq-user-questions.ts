@@ -42,9 +42,9 @@ const BTN_PREFIX = 'q:';
 const CLAIM_PREFIX = 'qc:';
 /** 选项字母表(文字兜底按它映射) */
 const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
-/** QQ 卡片按钮上限: 官方 API v2 最多 5 行 × 每行 5 个 = 25 个按钮 */
+/** QQ 卡片按钮上限: 2026-12-17 真机实测已放宽至最多 5 行 × 每行 10 个 = 50 个按钮（>5 列时按钮极窄，仅放单字母） */
 const CARD_MAX_ROWS = 5;
-const CARD_MAX_COLS = 5;
+const CARD_MAX_COLS = 10;
 /** 单个问题的选项上限(超出交回宿主, 不接管) */
 const MAX_OPTIONS = 26;
 /** 单次提问最多接管几个问题(超出交回宿主) */
@@ -272,17 +272,18 @@ function isAllowedDecider(item: Pick<PendingItem, 'ownerId' | 'allowedIds'>, sen
   return true;
 }
 
-/** 卡片最多能放几个选项按钮（受 QQ 5×5=25 限制；带抢答行时留 1 行给抢答 → 4×5=20） */
+/** 卡片最多能放几个选项按钮（受 QQ 5×10=50 限制；带抢答行时留 1 行给抢答 → 4×10=40） */
 function maxCardOptionsFor(item: Pick<PendingItem, 'claimable' | 'claimed' | 'intent'>): number {
   const hasClaim = !item.intent && Boolean(item.claimable && !item.claimed);
   return (hasClaim ? CARD_MAX_ROWS - 1 : CARD_MAX_ROWS) * CARD_MAX_COLS;
 }
 
 /**
- * 选项按钮 keyboard（遵守 QQ 官方 API v2 最多 5 行 × 每行 5 个 = 25 按钮上限）：
+ * 选项按钮 keyboard（遵守 QQ 实测上限 最多 5 行 × 每行 10 个 = 50 按钮）：
  *  - `intent.kind === 'approval'`：禁用抢答；按 2 列对称排版（2 选项 1×2、4 选项 2×2），蓝/灰框区分允许与拒绝；
- *  - 普通/plan-review：≤ 可用行数（4 或 5）保持每行 1 个竖排；超出时自动切多列网格（最多 5 列），
- *    带抢答按钮时最多 4×5=20 选项 + 1 行抢答 = 正好 5 行；
+ *  - 普通/plan-review：≤ 可用行数（4 或 5）保持每行 1 个竖排；超出时自动切多列网格（最多 10 列，
+ *    超过 5 列时按钮宽度极窄仅显示单字符序号/字母，避免截断看不见），
+ *    带抢答按钮时最多 4×10=40 选项 + 1 行抢答 = 正好 5 行（可覆盖全部 26 个 A~Z 选项）；
  *  - permission：私聊（c2c）统一 type=2（QQ 端不认 type=0），群聊按 allowedIds / ownerId 填 specify_user_ids。
  */
 export function optionsKeyboard(item: PendingItem, token: string, ownerId?: string): { content: { rows: unknown[] } } {
@@ -308,13 +309,16 @@ export function optionsKeyboard(item: PendingItem, token: string, ownerId?: stri
     : (shown.length <= maxOptionRows ? 1 : Math.min(CARD_MAX_COLS, Math.ceil(shown.length / maxOptionRows)));
   const labelCap = isApproval
     ? 20
-    : (perRow === 1 ? 24 : (perRow === 2 ? 16 : (perRow === 3 ? 12 : 8)));
+    : (perRow === 1 ? 24 : (perRow === 2 ? 16 : (perRow === 3 ? 12 : (perRow <= 5 ? 8 : 2))));
 
   const buttons = shown.map((opt, idx) => {
     const letter = LETTERS[idx] ?? String(idx + 1);
-    const rawDisplay = opt.buttonLabel
-      ? `${letter}. ${opt.buttonLabel}`
-      : `${letter}. ${String(opt.displayLabel ?? opt.label ?? '')}`;
+    // 每行超过 5 列（尤其是 6~10 列）时按钮宽度极窄，QQ 客户端会截断多字文案 → 只放单字母/数字序号，完整选项仍在正文列出
+    const rawDisplay = (!isApproval && perRow > 5)
+      ? letter
+      : (opt.buttonLabel
+        ? `${letter}. ${opt.buttonLabel}`
+        : `${letter}. ${String(opt.displayLabel ?? opt.label ?? '')}`);
     const label = rawDisplay.slice(0, labelCap);
     const visitedLabel = String(opt.visitedLabel ?? label).slice(0, labelCap);
     const style = opt.style ?? 1;

@@ -52,8 +52,8 @@ export interface BotplayTriggerResult {
 }
 /**
  * 构造事件卡片 keyboard(官方 msg_type=2 + keyboard)。
- * QQ 限制: rows ≤5 行 × 5 按钮/行; 默认每行1个(竖排, 字宽不截断),
- * 事件 buttonsPerRow(1~5)可设每行多个(Phase2)。
+ * QQ 限制(实测): rows ≤5 行 × 10 按钮/行(最多 50 键; 10 列时宽度极窄建议每键仅填 1 字); 默认每行1个(竖排, 字宽不截断),
+ * 事件 buttonsPerRow(1~10)可设每行多个(Phase2)。
  * permission: 按事件 perm 决定 —— all→type2所有人 / triggerer→type0 指定触发者 /
  * owner→type0 主人白名单 / users→type0 指定 openid。
  * 按钮 action.type 按 botAction 区分(Phase2):
