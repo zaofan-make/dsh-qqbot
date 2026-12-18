@@ -182,10 +182,8 @@ export function makeExtCaps(deps) {
         const all = typeof reg.managersOf === 'function' ? reg.managersOf() : [];
         if (appId) {
             const byApp = all.filter((m) => String(m.config?.appId ?? '') === appId);
-            if (byApp.length === 1)
-                return byApp[0];
-            if (byApp.length > 1)
-                return undefined;
+            // 显式有 appId 时同样 fail-closed：未命中（该 appId 实例已停用）或多于 1 个（歧义）一律不回退到 dataRoot
+            return byApp.length === 1 ? byApp[0] : undefined;
         }
         const wantRoot = deps.dataRoot ? normRoot(String(deps.dataRoot)) : '';
         if (wantRoot) {

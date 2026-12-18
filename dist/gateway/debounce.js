@@ -784,12 +784,15 @@ onDispose) {
         const peerId = kind === 'group'
             ? (msg.groupOpenid ?? msg.senderId)
             : msg.senderId;
+        if (!peerId)
+            return next();
+        const key = `${kind}:${String(peerId)}`;
+        const hasPendingWindow = (windows.get(key)?.entries?.length ?? 0) > 0;
         // ★ 2026-12-18：扩展用 caps.setBusySendMode('queue') 让本会话「专注」时，
         //   @ 秒回（mentionDelayed=false）与 silenceSec=0 这两条「立即放行」捷径在 AI 回合进行中也要进窗口排队，
-        //   否则 handleInbound 见忙会直接 inject，扩展拿到的「已专注」就是假的。回合空闲时捷径照旧。
+        //   否则 handleInbound 见忙会直接 inject，扩展拿到的「已专注」就是假的。
+        //   另外若该会话窗口里已有待发旧消息（例如刚结束忙回合、旧消息还在等计时器），新消息也先并入同一窗口按序派发，避免后发先至。
         const queueOverrideWhileBusy = (() => {
-            if (!peerId)
-                return false;
             try {
                 const sc = kind === 'group' ? 'group' : 'c2c';
                 const getOv = manager.getBusySendModeOverride;
@@ -803,16 +806,12 @@ onDispose) {
                 return false;
             }
         })();
-        // @ 可配置为不走延迟(秒回)
-        if (wasMentioned && c.mentionDelayed === false && !queueOverrideWhileBusy)
-            return next();
-        if (!peerId)
-            return next();
-        const key = `${kind}:${String(peerId)}`;
         const silenceCfgMs = Math.max(0, num(c.silenceSec, DEFAULTS.silenceSec)) * 1000;
         const maxMsgs = Math.max(1, Math.floor(num(c.maxMsgs, DEFAULTS.maxMsgs)));
-        if (silenceCfgMs <= 0 && !queueOverrideWhileBusy)
-            return next(); // 0=不停顿: 保持原链路立即派发
+        const wantInstant = (wasMentioned && c.mentionDelayed === false) || silenceCfgMs <= 0;
+        // 无待发窗口且不在忙时专注覆盖下：保持原有即时放行语义
+        if (wantInstant && !queueOverrideWhileBusy && !hasPendingWindow)
+            return next();
         // 专注覆盖走窗口时给一个最短静默（flush 判忙后会一直 defer 到 turn/end）
         const silenceMs = silenceCfgMs > 0 ? silenceCfgMs : 800;
         let w = windows.get(key);
@@ -879,8 +878,8 @@ onDispose) {
             w.timer = setTimeout(() => void flush(key, w), silenceMs);
             w.timer.unref?.();
         }
-        // 攒满上限立即发, 不等对方停
-        if (w.entries.length >= maxMsgs) {
+        // 攒满上限、或原应即时放行但为保序并入了待发窗口（回合已空闲）→ 立即按序派发整窗
+        if (w.entries.length >= maxMsgs || (wantInstant && !queueOverrideWhileBusy && hasPendingWindow)) {
             void flush(key, w);
             return;
         }

@@ -2126,7 +2126,7 @@ export class SessionManager {
     return { mode: raw === 'interject' ? 'interject' : 'queue', source: 'config' };
   }
 
-  /** turn/end：撤销该会话上 `untilTurnEnd` 的覆盖（内存无记录时按本实例持久映射反查 peer） */
+  /** turn/end：撤销该会话上 `untilTurnEnd` 的覆盖（内存无记录时按本实例持久映射反查 peer，并校验仍为当前绑定会话） */
   private clearTurnScopedBusyOverride(sessionId: string): void {
     if (this.busySendModeOverrides.size === 0) return;
     let scope = '';
@@ -2140,7 +2140,17 @@ export class SessionManager {
       try {
         const sk = this.sessionKeyOfSession(sessionId);
         const m = /^qqbot:[^:]+:(group|c2c):(.+)$/.exec(sk);
-        if (m) { scope = m[1]!; peerId = m[2]!; }
+        if (m) {
+          // 代次守卫：确认结束的仍是该 peer 当前绑定的会话，避免 /new 换档后旧会话晚到的 turn/end 误清掉新会话的覆盖
+          const activeRec = this.sessions?.get(sk) as { sessionId?: string } | undefined;
+          if (activeRec && String(activeRec.sessionId ?? '') !== sessionId) return;
+          if (this.modelResolver) {
+            const curSid = String(this.currentSessionId(sk) ?? '');
+            if (curSid && curSid !== sessionId) return;
+          }
+          scope = m[1]!;
+          peerId = m[2]!;
+        }
       } catch { /* ignore */ }
     }
     if (!scope || !peerId) return;

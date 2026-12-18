@@ -766,8 +766,17 @@ describe('v3 回归：按回合面板授权、Dock C2C 路由、botplay 点击�
     expect(sm.effectiveBusySendMode('group', 'G_EV')).toEqual({ mode: 'queue', source: 'config' });
 
     // 空闲回收 / 宿主恢复、不在 this.sessions 里的会话：按本实例 sessionKey 反查 peer 后同样撤销
-    (sm as unknown as { sessionKeyOfSession: (s: string) => string }).sessionKeyOfSession = (s: string) => (s === 'sid-resumed' ? 'qqbot:app1:c2c:U_RES' : '');
+    (sm as unknown as { sessionKeyOfSession: (s: string) => string }).sessionKeyOfSession = (s: string) =>
+      (s === 'sid-resumed' || s === 'sid-old-gen' ? 'qqbot:app1:c2c:U_RES' : '');
+    (sm as unknown as { modelResolver: { getSessionId: (k: string) => string | undefined }; deriveSessionId: (k: string) => string }).modelResolver = {
+      getSessionId: (k: string) => (k === 'qqbot:app1:c2c:U_RES' ? 'sid-resumed' : undefined),
+    };
+    (sm as unknown as { deriveSessionId: (k: string) => string }).deriveSessionId = () => 'sid-derived';
     expect(sm.setBusySendModeOverride('c2c', 'U_RES', 'queue', { untilTurnEnd: true })).toBe(true);
+    // 被 /new 替换掉的旧会话晚到 turn/end：绝不误清当前会话（sid-resumed）的覆盖
+    onEvent!({ header: { id: 'sid-old-gen' } }, { type: 'turn/end' });
+    expect(sm.getBusySendModeOverride('c2c', 'U_RES')?.mode).toBe('queue');
+    // 当前绑定会话 sid-resumed 的 turn/end 正常撤销
     onEvent!({ header: { id: 'sid-resumed' } }, { type: 'turn/end' });
     expect(sm.getBusySendModeOverride('c2c', 'U_RES')).toBeUndefined();
   });
@@ -815,6 +824,7 @@ describe('v3 回归：按回合面板授权、Dock C2C 路由、botplay 点击�
     };
     const otherMgr = {
       config: { appId: 'app-other' },
+      dataRoot: '/srv/shared-root',
       setBusySendModeOverride: () => { throw new Error('不应命中别的实例'); },
     };
     registerSessionManager('ns-busy', fakeMgr as never);
@@ -835,6 +845,11 @@ describe('v3 回归：按回合面板授权、Dock C2C 路由、botplay 点击�
       const goneCaps = makeExtCaps({ settingsNs: 'ns-gone', appId: 'app-other', scope: 'group', peerId: 'G_CUR' });
       expect(await goneCaps.setBusySendMode('queue')).toBe(false);
       expect(await goneCaps.getBusySendMode()).toBeUndefined();
+
+      // 无 settingsNs、显式有 appId 但该 appId 已停用：同样 fail-closed，绝不滑落到共享同一 dataRoot 的别的实例
+      const goneAppCaps = makeExtCaps({ appId: 'app-offline', dataRoot: '/srv/shared-root', scope: 'group', peerId: 'G_CUR' });
+      expect(await goneAppCaps.setBusySendMode('queue')).toBe(false);
+      expect(await goneAppCaps.getBusySendMode()).toBeUndefined();
 
       const hookCaps = makeExtCaps({ settingsNs: 'ns-busy', appId: 'app-busy' });
       expect(await hookCaps.setBusySendMode('queue')).toBe(false);   // 钩子没有当前会话：必须显式点名
