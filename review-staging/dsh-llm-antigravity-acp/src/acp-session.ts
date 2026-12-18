@@ -35,6 +35,8 @@ export interface SteerHandoff {
   readonly turn: AcpTurn
   readonly sentIds: ReadonlySet<string>
   readonly sentFingerprints: ReadonlySet<string>
+  /** Content-only fingerprints keyed by message id so `agent/pre-step` rewrites invalidate stale handoffs. */
+  readonly sentContentHashes: ReadonlyMap<string, string>
   readonly promptGen: number
   orphanTimer: ReturnType<typeof setTimeout> | undefined
 }
@@ -169,6 +171,19 @@ const BACKGROUND_STEER_SOURCES: ReadonlySet<string> = new Set([
   'time-context',
   'agent-instructions',
   'repeat-tool-reminder',
+  'compaction',
+  'system-reminder',
+  'plugin',
+])
+
+/** DSH `ContextFormed` source forms that always denote passive injected context rather than foreground user steering. */
+const PASSIVE_CONTEXT_FORMS: ReadonlySet<string> = new Set([
+  'instructions',
+  'catalog',
+  'snapshot',
+  'notice',
+  'relay',
+  'recall',
 ])
 
 /**
@@ -179,8 +194,9 @@ const BACKGROUND_STEER_SOURCES: ReadonlySet<string> = new Set([
  */
 export function isForegroundSteerMessage(message: RequestMessage): boolean {
   if (message.role !== 'user') return false
-  const kind = (message as { source?: { kind?: unknown } }).source?.kind
-  if (typeof kind === 'string' && BACKGROUND_STEER_SOURCES.has(kind)) return false
+  const source = (message as { source?: { kind?: unknown; form?: unknown } }).source
+  if (typeof source?.kind === 'string' && BACKGROUND_STEER_SOURCES.has(source.kind)) return false
+  if (typeof source?.form === 'string' && PASSIVE_CONTEXT_FORMS.has(source.form)) return false
   return true
 }
 

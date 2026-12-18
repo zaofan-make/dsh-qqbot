@@ -1811,6 +1811,31 @@ export class AntigravityRuntime implements AccountAdmin {
   }
 
   /**
+   * Observe a DSH `agent/inbox/spliced` cancellation (`outcome: 'canceled'`) for
+   * `next-step`: clear buffered pending steers and drop any unclaimed pre-dispatched
+   * handoff so user-canceled queue entries are never forwarded or kept stale.
+   * @param dshSessionId - DSH session id.
+   */
+  notifyNextStepCanceled(dshSessionId: string): void {
+    if (dshSessionId.length === 0) return
+    const conv = this.conversations.get(`${dshSessionId}|${MAIN_PURPOSE}`)
+    if (conv === undefined) return
+    this.clearSteerTimer(conv)
+    conv.pendingSteerMessages = []
+    if (conv.steerHandoff !== undefined) {
+      const handoff = conv.steerHandoff
+      this.clearSteerHandoffTimer(handoff)
+      conv.steerHandoff = undefined
+      if (conv.turn === handoff.turn) {
+        this.dropTurn(conv, 'Queued next-step input was canceled before step entry.')
+      } else {
+        if (conv.sessionId !== undefined) conv.process?.cancel(conv.sessionId)
+        handoff.turn.abandon('Queued next-step input was canceled before step entry.')
+      }
+    }
+  }
+
+  /**
    * Observe DSH `turn/end` for a session: clear any pending steer timer, drop an
    * unclaimed mid-turn steer handoff, and tear down any still-suspended tool-calls
    * turn (such as a released `wait_background` whose follow-up step was rejected).
@@ -1971,12 +1996,19 @@ export class AntigravityRuntime implements AccountAdmin {
         batch.map(m => (typeof m.id === 'string' ? m.id : '')).filter(id => id.length > 0),
       )
       const sentFingerprints = new Set(batch.map(steerMessageFingerprint))
+      const sentContentHashes = new Map<string, string>()
+      for (const m of batch) {
+        if (typeof m.id === 'string' && m.id.length > 0) {
+          sentContentHashes.set(m.id, steerContentFingerprint(m))
+        }
+      }
       const gen2 = ++conv.promptGen
       turn2.promptGen = gen2
       const handoff: SteerHandoff = {
         turn: turn2,
         sentIds,
         sentFingerprints,
+        sentContentHashes,
         promptGen: gen2,
         orphanTimer: undefined,
       }
@@ -2430,12 +2462,19 @@ export class AntigravityRuntime implements AccountAdmin {
           preparedMessages.slice(known.length),
           message => isOwnMessage(message, this.host.config.provider, conv.issuedIds),
         )
-        const incomingIds = new Set<string>(
-          incoming.map(m => (typeof m.id === 'string' ? m.id : '')).filter(id => id.length > 0),
-        )
+        const incomingById = new Map<string, RequestMessage>()
+        for (const m of incoming) {
+          if (typeof m.id === 'string' && m.id.length > 0) incomingById.set(m.id, m)
+        }
+        const incomingIds = new Set<string>(incomingById.keys())
         const incomingFingerprints = new Set(incoming.map(steerMessageFingerprint))
+        const contentUnchanged = [...handoff.sentContentHashes.entries()].every(([id, hash]) => {
+          const claimed = incomingById.get(id)
+          return claimed !== undefined && steerContentFingerprint(claimed) === hash
+        })
         const allSentClaimed = [...handoff.sentIds].every(id => incomingIds.has(id))
           && [...handoff.sentFingerprints].every(fp => incomingFingerprints.has(fp))
+          && contentUnchanged
         if (incoming.length > 0 && allSentClaimed) {
           if (priorTurn !== undefined && priorTurn !== handoff.turn) {
             handoff.turn.inheritNativeStateFrom(priorTurn)
@@ -3682,6 +3721,7 @@ export class AntigravityRuntime implements AccountAdmin {
       conv.knownIds = ctx.nextKnownIds
       conv.reanswer.rounds += 1
       if (conv.steerHandoff !== undefined && conv.turn === turn) {
+        conv.steerHandoff.turn.inheritNativeStateFrom(turn)
         conv.turn = conv.steerHandoff.turn
       }
       if (conv.steerHandoff === undefined) {
@@ -4643,9 +4683,13 @@ function messageIds(messages: readonly RequestMessage[]): string[] {
   return messages.map(m => m.id ?? '')
 }
 
+function steerContentFingerprint(message: RequestMessage): string {
+  return `fp:${digest(`${message.role}|${renderTranscript([message], false)}`)}`
+}
+
 function steerMessageFingerprint(message: RequestMessage): string {
   if (typeof message.id === 'string' && message.id.length > 0) return `id:${message.id}`
-  return `fp:${digest(`${message.role}|${renderTranscript([message], false)}`)}`
+  return steerContentFingerprint(message)
 }
 
 /** Whether a `session/prompt` error indicates ACP cancellation (`-32800` or cancelled text). */

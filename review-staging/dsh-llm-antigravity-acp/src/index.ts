@@ -297,9 +297,19 @@ export function apply(ctx: Context, config: Config): void {
         : (typeof session?.id === 'string' && session.id.length > 0 ? session.id : '')
       if (sessionId.length === 0) return
       if (event?.type === 'agent/inbox/spliced') {
-        const data = event.data as { target?: unknown; inserted?: unknown } | undefined
-        if (data?.target === 'next-step' && Array.isArray(data.inserted) && data.inserted.length > 0) {
-          runtime.notifyNextStepInput(sessionId, data.inserted as RequestMessage[])
+        const data = event.data as {
+          target?: unknown
+          removedCount?: unknown
+          inserted?: unknown
+          outcome?: unknown
+        } | undefined
+        if (data?.target === 'next-step') {
+          if (data.outcome === 'canceled' && typeof data.removedCount === 'number' && data.removedCount > 0) {
+            runtime.notifyNextStepCanceled(sessionId)
+          }
+          if (Array.isArray(data.inserted) && data.inserted.length > 0) {
+            runtime.notifyNextStepInput(sessionId, data.inserted as RequestMessage[])
+          }
         }
       } else if (event?.type === 'turn/end') {
         runtime.notifyTurnEnded(sessionId)

@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { AntigravityAdapter } from '../lib/adapter.js'
+import { isForegroundSteerMessage } from '../lib/acp-session.js'
 import { AntigravityRuntime, filterToolsForEngineMode } from '../lib/runtime.js'
 import { AcpTurn, pumpStep } from '../lib/conversation.js'
 import { renderTranscript, replayPrompt } from '../lib/history.js'
@@ -1607,4 +1608,90 @@ test('turn handoff syncs latest inFlightNativeTools at switch time and late busy
   assert.equal(textOf(s2), 'LATE_BUSY_RESENT:Follow up immediately')
   assert.equal(harness.cancels.length, 0, 'late busy after p1 ended resends without unnecessary session/cancel')
   assert.equal(harness.prompts.length, 3)
+})
+
+test('isForegroundSteerMessage filters DSH ContextFormed & plugin injections, and notifyNextStepCanceled prevents sending canceled steers', async () => {
+  // Part A: ContextFormed passive forms & kind:'plugin' are filtered; real user/QQ/Web/scheduled inputs pass.
+  assert.equal(isForegroundSteerMessage({ id: 'm1', role: 'user', content: [{ type: 'text', text: 'memo' }], source: { kind: 'qqbot:people-memo', form: 'instructions' } }), false)
+  assert.equal(isForegroundSteerMessage({ id: 'm2', role: 'user', content: [{ type: 'text', text: 'ctx' }], source: { kind: 'plugin', plugin: 'time-context', form: 'snapshot' } }), false)
+  assert.equal(isForegroundSteerMessage({ id: 'm3', role: 'user', content: [{ type: 'text', text: 'ref' }], source: { kind: 'session-reference', form: 'recall' } }), false)
+  assert.equal(isForegroundSteerMessage({ id: 'm4', role: 'user', content: [{ type: 'text', text: 'notice' }], source: { kind: 'subagent', form: 'notice' } }), false)
+  assert.equal(isForegroundSteerMessage({ id: 'm5', role: 'user', content: [{ type: 'text', text: 'plug' }], source: { kind: 'plugin', plugin: 'agent-instructions' } }), false)
+  assert.equal(isForegroundSteerMessage({ id: 'u_qq', role: 'user', content: [{ type: 'text', text: '群友插话' }], source: { kind: 'user' } }), true)
+  assert.equal(isForegroundSteerMessage({ id: 'u_web', role: 'user', content: [{ type: 'text', text: '界面直发' }], source: { kind: 'user', rpcId: 'req-1' } }), true)
+  assert.equal(isForegroundSteerMessage({ id: 'u_sched', role: 'user', content: [{ type: 'text', text: '[定时任务]' }], source: { kind: 'subagent-settled' } }), true)
+  assert.equal(isForegroundSteerMessage({ id: 'u_raw', role: 'user', content: [{ type: 'text', text: 'plain' }] }), true)
+
+  // Part B: notifyNextStepCanceled during coalesce window cancels pending steer without dispatching or dropping live turn.
+  let p1
+  let toolStarted
+  const waitTool = new Promise(r => { toolStarted = r })
+  const harness = createMockAcpHarness({
+    onPrompt: (entry, { prompts }) => {
+      if (prompts.length === 1) {
+        p1 = entry
+        entry.update({ sessionUpdate: 'tool_call', toolCallId: 'c_tool', name: 'run_command', title: 'work', status: 'in_progress' })
+        toolStarted()
+      }
+    },
+  })
+  const { runtime, adapter } = makeRuntime(harness, { host: { steerCoalesceMs: 60 } })
+  const base = { provider: 'antigravity', model: 'gemini-4-hydrogen', reasoningEffort: 'low', sessionId: 'S-inbox-cancel' }
+  const u1 = user('u1', 'Start work')
+  const u2 = user('u2', 'Oops cancel this')
+
+  const s1Promise = collect(adapter.stream({ ...base, messages: [u1] }))
+  await waitTool
+  runtime.notifyNextStepInput('S-inbox-cancel', [u2])
+  // User deletes u2 from DSH queue bar before 60ms coalesce window fires.
+  runtime.notifyNextStepCanceled('S-inbox-cancel')
+  await new Promise(r => setTimeout(r, 90))
+  assert.equal(harness.prompts.length, 1, 'canceled next-step message must NEVER be dispatched to agy')
+  assert.equal(harness.cancels.length, 0, 'canceling buffered steer must not cancel the active turn')
+  p1.update({ sessionUpdate: 'tool_call_update', toolCallId: 'c_tool', name: 'run_command', status: 'completed' })
+  p1.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'STILL_ALIVE' } })
+  p1.resolve({ stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 5, totalTokens: 105 } })
+  const s1 = await s1Promise
+  assert.equal(finishOf(s1).reason.kind, 'stop')
+  assert.equal(textOf(s1), 'STILL_ALIVE')
+})
+
+test('agent/pre-step content rewrite with same message id invalidates stale handoff and delivers rewritten text', async () => {
+  let p1
+  let toolStarted
+  const waitTool = new Promise(r => { toolStarted = r })
+  const harness = createMockAcpHarness({
+    onPrompt: (entry, { prompts }) => {
+      if (prompts.length === 1) {
+        p1 = entry
+        entry.update({ sessionUpdate: 'tool_call', toolCallId: 'rw_tool', name: 'run_command', title: 'work', status: 'in_progress' })
+        toolStarted()
+      } else if (prompts.length === 2) {
+        p1.resolve({ stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 5, totalTokens: 105 } })
+        entry.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `STALE:${entry.text}` } })
+        entry.resolve({ stopReason: 'end_turn', usage: { inputTokens: 110, outputTokens: 5, totalTokens: 115 } })
+      } else if (prompts.length === 3) {
+        entry.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `REWRITTEN:${entry.text}` } })
+        entry.resolve({ stopReason: 'end_turn', usage: { inputTokens: 120, outputTokens: 5, totalTokens: 125 } })
+      }
+    },
+  })
+  const { runtime, adapter } = makeRuntime(harness, { host: { steerCoalesceMs: 10 } })
+  const base = { provider: 'antigravity', model: 'gemini-4-hydrogen', reasoningEffort: 'low', sessionId: 'S-prestep-rewrite' }
+  const u1 = user('u1', 'Start')
+  const u2Raw = { id: 'u2', role: 'user', content: [{ type: 'text', text: '帮我停掉' }], source: { kind: 'user', rpcId: 'rpc-1' } }
+  // Simulated dsh-qqbot agent/pre-step rewrite keeping the exact same id 'u2':
+  const u2Rewritten = { id: 'u2', role: 'user', content: [{ type: 'text', text: '【主人在 DSH 宿主界面直接发送】帮我停掉' }], source: { kind: 'user', rpcId: 'rpc-1' } }
+
+  const s1Promise = collect(adapter.stream({ ...base, messages: [u1] }))
+  await waitTool
+  runtime.notifyNextStepInput('S-prestep-rewrite', [u2Raw])
+  const s1 = await s1Promise
+  assert.equal(finishOf(s1).reason.kind, 'stop')
+
+  // Step 2 arrives with agent/pre-step rewritten u2 (same id, different content).
+  const s2 = await collect(adapter.stream({ ...base, messages: [u1, assistantFrom('a1', s1), u2Rewritten] }))
+  assert.equal(finishOf(s2).reason.kind, 'stop')
+  assert.ok(textOf(s2).includes('【主人在 DSH 宿主界面直接发送】帮我停掉'), 'model must receive the authoritative post-pre-step rewritten text')
+  assert.ok(!textOf(s2).startsWith('STALE:'), 'stale pre-rewrite handoff must not be used')
 })
