@@ -587,12 +587,21 @@ onDispose) {
                     return false;
                 let targetW = windows.get(key);
                 if (!targetW) {
-                    targetW = { entries: [...entries], timer: null, quote: w.quote, quoteByMsg: w.quoteByMsg, turnDeferred: true, busySince: w.busySince ?? Date.now() };
+                    targetW = {
+                        entries: [...entries],
+                        timer: null,
+                        quote: w.quote,
+                        quoteByMsg: w.quoteByMsg,
+                        turnDeferred: true,
+                        busySince: w.busySince ?? Date.now(),
+                        silentRequeued: true,
+                    };
                     windows.set(key, targetW);
                 }
                 else {
                     targetW.entries = [...entries, ...targetW.entries];
                     targetW.turnDeferred = true;
+                    targetW.silentRequeued = true;
                     if (w.quoteByMsg) {
                         if (!targetW.quoteByMsg)
                             targetW.quoteByMsg = new Map();
@@ -630,6 +639,25 @@ onDispose) {
             };
             if (requeueSilentIfBusy())
                 return;
+            // ★ 2026-12-18（PR #155 复审 Minor）：若同 peer 前序静默文件批次因忙回合已重排队（silentRequeued），
+            //   当前排在 peerFlushTail 后的普通批次不得越过它抢先派发 —— 按序追加到同一窗口尾部，等回合结束后合并按序派发。
+            const pendingSilentW = windows.get(key);
+            if (!allSilentOnly && pendingSilentW?.silentRequeued === true) {
+                pendingSilentW.entries = [...pendingSilentW.entries, ...entries];
+                pendingSilentW.turnDeferred = true;
+                if (w.quoteByMsg) {
+                    if (!pendingSilentW.quoteByMsg)
+                        pendingSilentW.quoteByMsg = new Map();
+                    for (const [k2, v2] of w.quoteByMsg)
+                        pendingSilentW.quoteByMsg.set(k2, v2);
+                }
+                if (w.quote !== undefined)
+                    pendingSilentW.quote = w.quote;
+                clearTimer(pendingSilentW);
+                pendingSilentW.timer = setTimeout(() => void flush(key, pendingSilentW), 800);
+                pendingSilentW.timer.unref?.();
+                return;
+            }
             try {
                 if (kind === 'group') {
                     const gid = String(trigger.msg.groupOpenid ?? trigger.msg.senderId ?? '');

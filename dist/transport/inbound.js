@@ -1318,10 +1318,15 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
                         idleConfirmed = false;
                     }
                 }
-                // await 期间同键可能换档（record.agent 已原地更新），重新读取当前活跃 agent/session 防写入旧句柄
+                // 若 await whenIdle 期间同键完成了明确换档（record.agent 已换为新档），
+                // 绝不把旧档的静默消息写入新档，也不复用旧档空闲确认；交由上方 release 释放图片占用并退出。
                 const curA = liveAgent();
                 const curSess = curA?.session;
-                if (!idleConfirmed
+                if (curA !== a0) {
+                    logger.debug(`[silent-only] await whenIdle 期间会话已换档，放弃跨档静默写入: key=${scope}:${peerId}`);
+                    stored = false;
+                }
+                else if (!idleConfirmed
                     || record.turnActive === true
                     || record.turnDispatched === true
                     || !curSess
