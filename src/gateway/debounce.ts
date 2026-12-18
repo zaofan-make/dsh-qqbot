@@ -733,13 +733,18 @@ export function debounceLayer(
           }
         }
         if (need.length > 0) {
-          const fresh = await downloadFileAttachments(need, dataRootOf(config), msgId, logger);
-          for (const item of fresh) {
-            if (item.downloaded !== false && item.url && item.localPath) {
-              flushPreDownloaded.set(item.url, item);
+          try {
+            const fresh = await downloadFileAttachments(need, dataRootOf(config), msgId, logger);
+            for (const item of fresh) {
+              if (item.downloaded !== false && item.url && item.localPath) {
+                flushPreDownloaded.set(item.url, item);
+              }
             }
+            return [...reused, ...fresh];
+          } catch (err) {
+            logger.warn(`[debounce] 文件附件下载失败（保留 ${reused.length} 个已缓存文件）: ${err instanceof Error ? err.message : String(err)}`);
+            return reused;
           }
-          return [...reused, ...fresh];
         }
         return reused;
       };
