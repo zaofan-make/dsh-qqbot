@@ -7881,8 +7881,9 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
           for (const [k, v] of reg.entries()) {
             if (typeof v === 'function' && k && normRoot(k) === want) { toolReloader = v; break; }
           }
-          // 单实例时兼容回退；多实例绝不乱挑别的实例
-          if (typeof toolReloader !== 'function' && reg.size === 1) {
+          // 单实例兼容回退：**仅限请求没有显式指定账号（cwd）时**。
+          //   多账号部署里只启了 A、在设置页切到已停用的 B 点开关时，绝不能把 A 的重载器捞出来串刷、还把 B 误报成「已重载」。
+          if (typeof toolReloader !== 'function' && reg.size === 1 && !cwdParam) {
             const only = [...reg.values()][0];
             if (typeof only === 'function') toolReloader = only;
           }

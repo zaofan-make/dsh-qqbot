@@ -20,6 +20,7 @@ import { writeTextAtomic } from './shared/debounced-json.js';
 import { nsPathsOf } from './features/ns-guard.js';
 import { isContradictoryReplyFalse } from './shared/reply-gate-reason.js';
 import { dataRootOf } from './gateway/data-root.js';
+import { WEB_DIRECT_ACTOR, normalizeOwners, sessionIdOf } from './session/web-direct.js';
 import { getStickerStore } from './features/sticker-store.js';
 import { autoTagImage } from './features/sticker-tagger.js';
 import { isStickerGateDenied } from './features/sticker-gate.js';
@@ -227,7 +228,8 @@ setMaterialTargetFactory(() => {
 function ownerWhitelistOf(mgr) {
     const raw = mgr
         ?.config?.groupAdmin?.owners;
-    return Array.isArray(raw) ? raw.map(String) : [];
+    // 与 session-manager 同一归一化口径（去空白、去空项），否则 owners: ['', 'OWNER_1'] 会取到空首项
+    return normalizeOwners(raw);
 }
 function buildWorkspaceQqPack(tag, dataRoot) {
     const hit = findChannelByTag(tag);
@@ -4389,7 +4391,7 @@ export async function apply(ctx, opts) {
                             //   统一绑定 `record.turnSenderId`（当前回合归属者：新开回合的发起人，或回合中主人亲自 inject 授意），
                             //   以及主人在 DSH 宿主界面直发（`source.kind==='user' && typeof source.rpcId==='string'`，`isWebDirectTurn`）。
                             //   缺失时 fail-closed（openid=undefined, isOwner=false）并留痕。
-                            const execSid = String(exec.agent?.session?.id ?? recAny?.sessionId ?? '');
+                            const execSid = sessionIdOf(exec.agent?.session) || String(recAny?.sessionId ?? '');
                             const ownersForTool = ownerWhitelistOf(mgr);
                             // ★ 2026-12-18：Web 直发 = 主人在自己机器上打字，**不依赖主人白名单**即判 isOwner；
                             //   身份与权限同源 —— 命中时 openid 取 owners[0]（没配则为空），不再沿用可能残留的普通群友 turnSenderId。
@@ -4399,7 +4401,7 @@ export async function apply(ctx, opts) {
                             const rawTurnSender = recAny?.turnSenderId ? String(recAny.turnSenderId) : '';
                             const turnActorOpenid = isWebDirect
                                 ? (ownersForTool[0] || undefined)
-                                : (rawTurnSender && rawTurnSender !== '__dsh_web_direct__' ? rawTurnSender : undefined);
+                                : (rawTurnSender && rawTurnSender !== WEB_DIRECT_ACTOR ? rawTurnSender : undefined);
                             const turnIsOwner = (() => {
                                 if (isWebDirect)
                                     return true;

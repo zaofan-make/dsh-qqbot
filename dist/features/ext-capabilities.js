@@ -162,6 +162,40 @@ export function makeExtCaps(deps) {
         }
         catch { /* 观测失败绝不影响发送 */ }
     };
+    /**
+     * 找到**签发本能力包的实例**的 SessionManager（多实例下绝不借用别的实例）：
+     *   优先 settingsNs 精确命中 → 其次 appId → 再次 dataRoot；都拿不到时返回 undefined。
+     */
+    const resolveOwnManager = async () => {
+        const reg = await import('./session-registry.js').catch(() => undefined);
+        if (!reg)
+            return undefined;
+        const ns = String(deps.settingsNs ?? deps.config?.settingsNs ?? '').trim();
+        if (ns && typeof reg.getManagerByNs === 'function') {
+            const byNs = reg.getManagerByNs(ns);
+            if (byNs)
+                return byNs;
+        }
+        const normRoot = (r) => {
+            const trimmed = r.replace(/[\\/]+$/, '');
+            return process.platform === 'win32' ? trimmed.replace(/\\/g, '/').toLowerCase() : trimmed;
+        };
+        const wantRoot = deps.dataRoot ? normRoot(String(deps.dataRoot)) : '';
+        const all = typeof reg.managersOf === 'function' ? reg.managersOf() : [];
+        for (const m of all) {
+            const mAny = m;
+            if (appId && String(mAny.config?.appId ?? '') === appId)
+                return m;
+        }
+        if (!appId && wantRoot) {
+            for (const m of all) {
+                const mAny = m;
+                if (mAny.dataRoot && normRoot(String(mAny.dataRoot)) === wantRoot)
+                    return m;
+            }
+        }
+        return undefined;
+    };
     const send = async (what, fn) => {
         // ★ 2026-11-14 修（审查发现）：成功路径**不要**落盘。
         //   noteDeliver 每次成功都 mkdirSync+statSync+appendFileSync，而发送是热路径 ——
@@ -826,6 +860,63 @@ export function makeExtCaps(deps) {
             catch (err) {
                 warn('markQqTurn', err);
                 return false;
+            }
+        },
+        setBusySendMode: async (mode, opts) => {
+            try {
+                if (mode !== null && mode !== 'queue' && mode !== 'interject') {
+                    noteDeliver('setBusySendMode', false, new Error(`mode 非法: ${String(mode)}（只认 'queue' / 'interject' / null）`));
+                    return false;
+                }
+                const sc = String(opts?.scope ?? deps.scope ?? '').trim();
+                const pid = String(opts?.peerId ?? deps.peerId ?? '').trim();
+                if ((sc !== 'group' && sc !== 'c2c') || !pid) {
+                    noteDeliver('setBusySendMode', false, new Error(`缺少或非法会话坐标 scope=${sc || '(空)'} peerId=${pid || '(空)'}`));
+                    return false;
+                }
+                const m = await resolveOwnManager();
+                if (!m || typeof m.setBusySendModeOverride !== 'function') {
+                    noteDeliver('setBusySendMode', false, new Error('找不到本实例的会话管理器'));
+                    return false;
+                }
+                const ok = m.setBusySendModeOverride(sc, pid, mode, { ttlMs: opts?.ttlMs, untilTurnEnd: opts?.untilTurnEnd, by: selfNow() });
+                if (!ok)
+                    noteDeliver('setBusySendMode', false, new Error('参数被拒绝'));
+                else {
+                    try {
+                        logger?.info?.(`[ext-caps] ${selfNow()} setBusySendMode ${sc}:${pid} → ${mode ?? '(清除覆盖)'}`);
+                    }
+                    catch { /* ignore */ }
+                }
+                return ok;
+            }
+            catch (err) {
+                warn('setBusySendMode', err);
+                noteDeliver('setBusySendMode', false, err);
+                return false;
+            }
+        },
+        getBusySendMode: async (opts) => {
+            try {
+                const sc = String(opts?.scope ?? deps.scope ?? '').trim();
+                const pid = String(opts?.peerId ?? deps.peerId ?? '').trim();
+                if ((sc !== 'group' && sc !== 'c2c') || !pid)
+                    return undefined;
+                const m = await resolveOwnManager();
+                if (!m || typeof m.effectiveBusySendMode !== 'function')
+                    return undefined;
+                const r = m.effectiveBusySendMode(sc, pid);
+                return {
+                    mode: r.mode,
+                    source: r.source,
+                    expiresAt: r.override?.expiresAt,
+                    untilTurnEnd: r.override?.untilTurnEnd,
+                    by: r.override?.by,
+                };
+            }
+            catch (err) {
+                warn('getBusySendMode', err);
+                return undefined;
             }
         },
         /**

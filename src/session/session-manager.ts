@@ -20,12 +20,24 @@ import type { SlimRuntimeConfig, SlimTone } from '../slim/types.js';
 import { markSlimSession, readSlimBinding, slimSessionFile, slimLegacySessionFile } from '../slim/session-store.js';
 import { deriveSessionIdFromKey } from '../shared/utils.js';
 import { resetTurnState, markTurnDispatched, TURN_STALE_MS } from './turn-activity.js';
+import { WEB_DIRECT_ACTOR, normalizeOwners, sessionIdOf } from './web-direct.js';
 
-/**
- * DSH 宿主界面直发回合在**未配置主人白名单**时写入 `record.turnSenderId` 的哨兵值。
- * 只用于「本回合仍是界面直发」的同源校验；不是任何真实 openid（扩展拿到的 `env.user.openid` 为空）。
- */
-export const WEB_DIRECT_ACTOR = '__dsh_web_direct__';
+export { WEB_DIRECT_ACTOR };
+
+/** 繁忙时新消息策略：queue = 排队等本回合结束（专注）；interject = 插进当前回合下一步（边聊边干） */
+export type BusySendMode = 'queue' | 'interject';
+
+/** 扩展对单会话「插话 / 排队」的临时覆盖（仅内存，重启即恢复设置页配置） */
+export interface BusySendModeOverride {
+  mode: BusySendMode;
+  /** 绝对过期时间戳（ms）；缺省 = 不按时间过期 */
+  expiresAt?: number;
+  /** true = 本回合 turn/end 时自动撤销 */
+  untilTurnEnd?: boolean;
+  /** 设置者（扩展名，诊断用） */
+  by?: string;
+  setAt: number;
+}
 import { rootOf } from '../shared/root-ctx.js';
 import { absCwdOf } from '../util/abs-path.js';
 import { describeExtCommandReload, describeExtInboundReload, describeExtOutboundReload, reloadExtCommands, reloadExtInbound, reloadExtOutbound } from '../features/ext-reload.js';
@@ -2009,9 +2021,7 @@ export class SessionManager {
     try {
       const rec = this.findBySessionId(sid) as { turnSenderId?: string } | undefined;
       if (rec) {
-        const owners = Array.isArray(this.config.groupAdmin?.owners)
-          ? this.config.groupAdmin!.owners!.map((x) => String(x ?? '').trim()).filter(Boolean)
-          : [];
+        const owners = normalizeOwners(this.config.groupAdmin?.owners);
         const actor = String(rec.turnSenderId ?? '').trim();
         if (!actor || (actor !== WEB_DIRECT_ACTOR && !owners.includes(actor))) {
           this.webDirectTurnSessions.delete(sid);
@@ -2020,6 +2030,101 @@ export class SessionManager {
       }
     } catch { /* 反查失败按原标记判定 */ }
     return true;
+  }
+
+  /**
+   * 已见过的界面直发消息键（消息 id 或 rpcId），用于区分「新消息」与「重放消息」。
+   * ★ 2026-12-18（CodeRabbit）：不能用正文是否带 DIRECT_MARK 前缀判断授权 —— 主人粘贴以该前缀开头的新消息会被误判为重放；
+   *   前缀只用于避免重复显示标记。容量有上限，超出按插入顺序淘汰最旧的。
+   */
+  private readonly seenWebDirectMsgKeys = new Set<string>();
+  private static readonly SEEN_WEB_DIRECT_CAP = 512;
+
+  /** 记一条界面直发消息键；返回 true = 第一次见（新消息） */
+  private noteWebDirectMsgKey(key: string): boolean {
+    if (!key) return true;
+    if (this.seenWebDirectMsgKeys.has(key)) return false;
+    this.seenWebDirectMsgKeys.add(key);
+    while (this.seenWebDirectMsgKeys.size > SessionManager.SEEN_WEB_DIRECT_CAP) {
+      const oldest = this.seenWebDirectMsgKeys.values().next().value;
+      if (oldest === undefined) break;
+      this.seenWebDirectMsgKeys.delete(oldest);
+    }
+    return true;
+  }
+
+  // ── 扩展可控的「插话 / 排队」单会话覆盖（2026-12-18 主人定） ─────────────────────
+  //   设置页 `behavior.debounce.busySendMode` 是全局默认；扩展可以按会话临时覆盖，
+  //   让 AI 在不同任务里自己决定「专注（queue）」还是「边聊边干（interject）」。
+  //   只存内存：重启 / 热重建后自动回到设置页配置，不会把临时决定写死。
+  private readonly busySendModeOverrides = new Map<string, BusySendModeOverride>();
+
+  private busyKey(scope: string, peerId: string): string {
+    const sc = scope === 'c2c' ? 'c2c' : scope === 'group' ? 'group' : '';
+    const pid = String(peerId ?? '').trim();
+    return sc && pid ? `${sc}:${pid}` : '';
+  }
+
+  /**
+   * 设置 / 清除单会话的繁忙消息策略覆盖。
+   * @param mode `'queue'` 专注（新消息等本回合结束再处理）/ `'interject'` 边聊边干（插进当前回合下一步）/ `null` 清除覆盖
+   * @param opts.ttlMs 多少毫秒后自动失效（≥ 1 秒）
+   * @param opts.untilTurnEnd 本回合 turn/end 时自动失效
+   * @returns 参数合法并已生效时返回 true
+   */
+  setBusySendModeOverride(
+    scope: string,
+    peerId: string,
+    mode: BusySendMode | null,
+    opts?: { ttlMs?: number; untilTurnEnd?: boolean; by?: string },
+  ): boolean {
+    const k = this.busyKey(scope, peerId);
+    if (!k) return false;
+    if (mode === null) {
+      this.busySendModeOverrides.delete(k);
+      return true;
+    }
+    if (mode !== 'queue' && mode !== 'interject') return false;
+    const ttl = Number(opts?.ttlMs);
+    this.busySendModeOverrides.set(k, {
+      mode,
+      expiresAt: Number.isFinite(ttl) && ttl > 0 ? Date.now() + Math.max(1_000, ttl) : undefined,
+      untilTurnEnd: opts?.untilTurnEnd === true,
+      by: opts?.by ? String(opts.by).slice(0, 80) : undefined,
+      setAt: Date.now(),
+    });
+    return true;
+  }
+
+  /** 读取单会话覆盖（过期惰性清理）；没有覆盖返回 undefined */
+  getBusySendModeOverride(scope: string, peerId: string): BusySendModeOverride | undefined {
+    const k = this.busyKey(scope, peerId);
+    if (!k) return undefined;
+    const ov = this.busySendModeOverrides.get(k);
+    if (!ov) return undefined;
+    if (ov.expiresAt !== undefined && Date.now() >= ov.expiresAt) {
+      this.busySendModeOverrides.delete(k);
+      return undefined;
+    }
+    return { ...ov };
+  }
+
+  /** 生效中的繁忙消息策略：单会话覆盖 > 设置页 `behavior.debounce.busySendMode` > 默认 queue */
+  effectiveBusySendMode(scope: string, peerId: string): { mode: BusySendMode; source: 'override' | 'config'; override?: BusySendModeOverride } {
+    const ov = this.getBusySendModeOverride(scope, peerId);
+    if (ov) return { mode: ov.mode, source: 'override', override: ov };
+    const raw = (this.config.behavior as { debounce?: { busySendMode?: unknown } } | undefined)?.debounce?.busySendMode;
+    return { mode: raw === 'interject' ? 'interject' : 'queue', source: 'config' };
+  }
+
+  /** turn/end：撤销该会话上 `untilTurnEnd` 的覆盖 */
+  private clearTurnScopedBusyOverride(sessionId: string): void {
+    if (this.busySendModeOverrides.size === 0) return;
+    const rec = this.findBySessionId(sessionId) as { scope?: string; peerId?: string } | undefined;
+    if (!rec?.scope || !rec.peerId) return;
+    const k = this.busyKey(String(rec.scope), String(rec.peerId));
+    const ov = k ? this.busySendModeOverrides.get(k) : undefined;
+    if (ov?.untilTurnEnd) this.busySendModeOverrides.delete(k);
   }
 
   /** 获取当前有效租约代次（>0 表示未过期；过期且无在途调用时自动清理并返回 0） */
@@ -2646,14 +2751,17 @@ export class SessionManager {
     //   （与 transport/outbound.ts、gateway/bootstrap.ts 的注册口径一致）。原来按单对象 `{ sessionId, event }` 读，
     //   turn/end 分支永远不执行 ⇒ Web 直发标记残留到后续后台回合。兼容读旧形状仅作兜底。
     onHost('session/event', (session: unknown, event: unknown) => {
-      if (this.disposed || this.webDirectTurnSessions.size === 0) return;
+      if (this.disposed) return;
+      if (this.webDirectTurnSessions.size === 0 && this.busySendModeOverrides.size === 0) return;
       try {
         const legacy = session as { sessionId?: unknown; event?: { type?: unknown } } | undefined;
         const ev = (event && typeof event === 'object' ? event : legacy?.event) as { type?: unknown } | undefined;
         if (ev?.type !== 'turn/end') return;
-        const s = session as { header?: { id?: unknown }; id?: unknown } | undefined;
-        const sid = String(s?.header?.id ?? s?.id ?? legacy?.sessionId ?? '').trim();
-        if (sid) this.webDirectTurnSessions.delete(sid);
+        const sid = sessionIdOf(session) || String(legacy?.sessionId ?? '').trim();
+        if (!sid) return;
+        this.webDirectTurnSessions.delete(sid);
+        // 扩展设置的「本回合内专注 / 插话」覆盖随回合结束撤销
+        this.clearTurnScopedBusyOverride(sid);
       } catch { /* ignore */ }
     });
     onHost('agent/created', (payload: unknown) => {
@@ -3804,7 +3912,7 @@ export class SessionManager {
         if (isQqBoundSession) {
           const DIRECT_MARK = '【主人在 DSH 宿主界面直接发送】';
           let marked = 0;
-          // ★ 2026-12-18：freshWebDirect = 本批里**还没加过 DIRECT_MARK** 的 user-rpc 消息数（重试/重放带入的旧消息不算）。
+          // ★ 2026-12-18：freshWebDirect = 本批里**第一次见到**的 user-rpc 消息数（按消息 id / rpcId 判定，重试/重放带入的旧消息不算）。
           //   主人定：主人在场就不限制插话 —— 同批混有群友消息、或插进别人正在跑的回合，都照样按界面直发处理。
           let freshWebDirect = 0;
           try {
@@ -3818,9 +3926,13 @@ export class SessionManager {
               // ★ 只认「界面直发」：宿主 user-rpc 变体（kind=user ＋ rpcId 字符串）。
               //   QQ 入站 / 群守则 / 小传 / 提问回执 / 定时任务注入 都不是这个形状 ⇒ 一律不动。
               if (mm.source?.kind !== 'user' || typeof mm.source.rpcId !== 'string') return m;
+              // 新旧判定按消息 id / rpcId（重放的同一条不重复计数）；正文前缀只用于避免重复加标记
+              const msgKey = typeof (mm as { id?: unknown }).id === 'string' && (mm as { id: string }).id
+                ? `id:${(mm as { id: string }).id}`
+                : `rpc:${mm.source.rpcId}`;
+              if (this.noteWebDirectMsgKey(msgKey)) freshWebDirect++;
               const alreadyMarked = Array.isArray(mm.content)
                 && mm.content.some((c) => c?.type === 'text' && typeof c.text === 'string' && c.text.startsWith(DIRECT_MARK));
-              if (!alreadyMarked) freshWebDirect++;
               if (!Array.isArray(mm.content)) return m;
               const i = mm.content.findIndex(
                 (c) => c?.type === 'text' && typeof c.text === 'string' && !c.text.startsWith(DIRECT_MARK),
@@ -3833,11 +3945,9 @@ export class SessionManager {
               return { ...mm, content: nc };
             });
             // ★ 主人在 DSH 宿主界面直接发送的回合：放行本回合主人权限（含扩展 env.user.isOwner 与租约期内的 qq_panel_manage）
-            const sidDirect = String((agent?.session as { id?: string } | undefined)?.id ?? '').trim();
+            const sidDirect = sessionIdOf(agent?.session) || String(recMemo?.sessionId ?? '').trim();
             const turnNo = Number.isFinite(currentTurn) ? currentTurn : undefined;
-            const ownersDirect = Array.isArray(this.config.groupAdmin?.owners)
-              ? this.config.groupAdmin!.owners!.map((x) => String(x ?? '').trim()).filter(Boolean)
-              : [];
+            const ownersDirect = normalizeOwners(this.config.groupAdmin?.owners);
             const ownerId = ownersDirect[0];
             // ★ 2026-12-18 主人定：Web 直发本质是「这句话是主人在自己机器上打的」，**不依赖主人白名单**。
             //   配了 owners 时归属记为 owners[0]；没配时记为哨兵 WEB_DIRECT_ACTOR（仅用于「本回合仍是界面直发」的同源校验）。
@@ -3857,8 +3967,13 @@ export class SessionManager {
               const ent = this.webDirectTurnSessions.get(sidDirect)!;
               const newTurn = turnNo !== undefined && ent.turn !== undefined && turnNo !== ent.turn;
               if (newTurn) {
-                // 已进入新回合却没有新的界面直发（后台唤醒 / 其它 followup 路径）⇒ 撤销
+                // 已进入新回合却没有新的界面直发（绕过了空闲派发清理的后台唤醒 / 其它 followup）⇒ 撤销，
+                //   并同步清掉上一轮留在记录上的主人归属与面板授权（否则新回合仍会继承）
                 this.clearWebDirectTurn(sidDirect);
+                if (recMemo) {
+                  recMemo.panelTurnAuthorized = false;
+                  recMemo.turnSenderId = undefined;
+                }
               } else {
                 ent.at = Date.now();   // 同一回合后续 step：续期（长工具回合不被 TTL 误清）
               }
@@ -4381,6 +4496,8 @@ export class SessionManager {
     }
     this.hostListenerDisposers.length = 0;
     this.webDirectTurnSessions.clear();
+    this.seenWebDirectMsgKeys.clear();
+    this.busySendModeOverrides.clear();
     // ⚠️ **不要**复位 __rulesMounted —— 见 `disposed` 注释：复位会让在途入站重挂已拆实例的监听器。
     this.evictor.dispose();
     const records = [...this.sessions.values()];

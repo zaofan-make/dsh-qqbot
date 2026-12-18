@@ -555,7 +555,16 @@ export function debounceLayer(
           //   ⚠️ 语义边界: 若她这一步是纯文字收尾(后面没有 step), 注入会留在队列里等下次唤醒才被消费,
           //      效果等同排队 —— 这是宿主 inject 的固有语义, 不是 bug。
           //   ⚠️ 插话是"即时补料"不是"派发回复": 不唤醒 ⇒ 不消耗群冷却, 也不在这里走冷却判断。
-          if (busySendModeOf(config) === 'interject') {
+          // ★ 2026-12-18：扩展可按会话覆盖（caps.setBusySendMode）—— 单会话覆盖 > 设置页全局 > 默认 queue
+          const busyScopeForMode: 'group' | 'c2c' = fKind === 'group' ? 'group' : 'c2c';
+          const modeOverride = typeof (manager as { getBusySendModeOverride?: unknown }).getBusySendModeOverride === 'function'
+            ? (manager as { getBusySendModeOverride: (sc: string, p: string) => { mode?: string } | undefined })
+              .getBusySendModeOverride(busyScopeForMode, recPeer)
+            : undefined;
+          const effBusyMode = modeOverride?.mode === 'interject' || modeOverride?.mode === 'queue'
+            ? modeOverride.mode
+            : busySendModeOf(config);
+          if (effBusyMode === 'interject') {
             // ★ 2026-12-18 主人定：主人在场不限制插话 —— 面板租约回合也不再把含群友消息的批次挡在插话之外
             //   （群友消息不升级回合归属，见下方「仅主人发言才升级 turnSenderId」）。
             const _aggCfg = (config as { imageAggregate?: { enabled?: boolean; max?: number } }).imageAggregate;

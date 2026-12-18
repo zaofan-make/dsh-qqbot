@@ -22,6 +22,7 @@ import { BotplayController } from './botplay.js';
 import { askAiToConfigurePanels } from '../channel-tools.js';
 import { registerSessionManager } from './session-registry.js';
 import { noteSegmentItem } from './segment-ledger.js';
+import { makeExtCaps } from './ext-capabilities.js';
 
 describe('session-kind 群内状态富化', () => {
   it('群聊包含 bot_state 时输出角色、3 项管理员授权、收消息模式与主动推送', () => {
@@ -730,41 +731,98 @@ describe('v3 回归：按回合面板授权、Dock C2C 路由、botplay 点击�
     expect(sm.isWebDirectTurn('sid-1')).toBe(false);
   });
 
-  it('7) session/event 按真实 (session, event) 双参数签名在 turn/end 撤销 Web 直发标记', () => {
+  it('7) 生产注册的 session/event 监听：按 (session, event) 双参数在 turn/end 撤销 Web 直发标记与「本回合」插话覆盖', async () => {
     const handlers = new Map<string, (...a: unknown[]) => unknown>();
-    const sm = Object.create(SessionManager.prototype) as SessionManager & {
-      webDirectTurnSessions: Map<string, { at: number; turn?: number }>;
-      sessions: Map<string, unknown>;
-      hostListenerDisposers: Array<() => void>;
-      disposed: boolean;
-      config: { groupAdmin: { owners: string[] } };
+    const hostRoot = {
+      on: (ev: string, fn: (...a: unknown[]) => unknown) => { handlers.set(ev, fn); return () => { handlers.delete(ev); }; },
     };
-    sm.webDirectTurnSessions = new Map();
-    sm.sessions = new Map();
-    sm.hostListenerDisposers = [];
-    sm.disposed = false;
-    sm.config = { groupAdmin: { owners: ['OWNER_1'] } };
-    // 只验证 session/event 监听本身：直接从源码定位并复现其注册逻辑代价太高，
-    //   这里用与宿主一致的调用约定触发注册到 hostCtx.on 的回调。
-    const src = readFileSync(resolve(process.cwd(), 'src/session/session-manager.ts'), 'utf8');
-    expect(src).toMatch(/onHost\('session\/event', \(session: unknown, event: unknown\)/);
-    expect(src).toMatch(/s\?\.header\?\.id/);
-
-    // 模拟监听器行为（与源码同一实现口径）
-    handlers.set('session/event', (session: unknown, event: unknown) => {
-      const legacy = session as { sessionId?: unknown; event?: { type?: unknown } } | undefined;
-      const ev = (event && typeof event === 'object' ? event : legacy?.event) as { type?: unknown } | undefined;
-      if (ev?.type !== 'turn/end') return;
-      const s = session as { header?: { id?: unknown }; id?: unknown } | undefined;
-      const sid = String(s?.header?.id ?? s?.id ?? legacy?.sessionId ?? '').trim();
-      if (sid) sm.clearWebDirectTurn(sid);
+    const rec = { sessionId: 'sid-web', scope: 'group', peerId: 'G_EV', turnSenderId: 'OWNER_1' };
+    const sm = Object.create(SessionManager.prototype) as SessionManager & Record<string, unknown>;
+    Object.assign(sm, {
+      ctx: { [Symbol.for('cordis.root')]: hostRoot },
+      webDirectTurnSessions: new Map(),
+      seenWebDirectMsgKeys: new Set(),
+      busySendModeOverrides: new Map(),
+      sessions: new Map([['k', rec]]),
+      hostListenerDisposers: [],
+      disposed: false,
+      config: { groupAdmin: { owners: ['OWNER_1'] }, behavior: { debounce: { busySendMode: 'queue' } } },
+      logger: { info: () => {}, warn: () => {}, debug: () => {}, error: () => {} },
     });
+    try { await sm.ensureGroupRules(rec as never); } catch { /* 其余监听的副作用与本用例无关 */ }
+    const onEvent = handlers.get('session/event');
+    expect(typeof onEvent).toBe('function');
+
     sm.markWebDirectTurn('sid-web');
+    expect(sm.setBusySendModeOverride('group', 'G_EV', 'interject', { untilTurnEnd: true })).toBe(true);
+    expect(sm.effectiveBusySendMode('group', 'G_EV').mode).toBe('interject');
+
+    onEvent!({ header: { id: 'sid-web' } }, { type: 'assistant/message' });
     expect(sm.isWebDirectTurn('sid-web')).toBe(true);
-    handlers.get('session/event')!({ header: { id: 'sid-web' } }, { type: 'assistant/message' });
-    expect(sm.isWebDirectTurn('sid-web')).toBe(true);
-    handlers.get('session/event')!({ header: { id: 'sid-web' } }, { type: 'turn/end' });
+    expect(sm.effectiveBusySendMode('group', 'G_EV').source).toBe('override');
+
+    onEvent!({ header: { id: 'sid-web' } }, { type: 'turn/end' });
     expect(sm.isWebDirectTurn('sid-web')).toBe(false);
+    expect(sm.effectiveBusySendMode('group', 'G_EV')).toEqual({ mode: 'queue', source: 'config' });
+  });
+
+  it('8) 扩展插话/排队覆盖：单会话生效、TTL 过期、null 清除、非法参数拒绝', () => {
+    const sm = Object.create(SessionManager.prototype) as SessionManager & Record<string, unknown>;
+    Object.assign(sm, {
+      busySendModeOverrides: new Map(),
+      config: { behavior: { debounce: { busySendMode: 'interject' } } },
+    });
+    expect(sm.effectiveBusySendMode('group', 'G_A')).toEqual({ mode: 'interject', source: 'config' });
+    expect(sm.setBusySendModeOverride('group', 'G_A', 'queue', { by: 'focus-ext' })).toBe(true);
+    expect(sm.effectiveBusySendMode('group', 'G_A').mode).toBe('queue');
+    expect(sm.getBusySendModeOverride('group', 'G_A')?.by).toBe('focus-ext');
+    // 只影响指定会话
+    expect(sm.effectiveBusySendMode('group', 'G_B').mode).toBe('interject');
+    expect(sm.effectiveBusySendMode('c2c', 'G_A').mode).toBe('interject');
+    // TTL 过期惰性清理
+    sm.setBusySendModeOverride('c2c', 'U_1', 'queue', { ttlMs: 5_000 });
+    (sm.busySendModeOverrides as Map<string, { expiresAt?: number }>).get('c2c:U_1')!.expiresAt = Date.now() - 1;
+    expect(sm.getBusySendModeOverride('c2c', 'U_1')).toBeUndefined();
+    // null 清除
+    expect(sm.setBusySendModeOverride('group', 'G_A', null)).toBe(true);
+    expect(sm.effectiveBusySendMode('group', 'G_A').source).toBe('config');
+    // 非法参数
+    expect(sm.setBusySendModeOverride('channel', 'G_A', 'queue')).toBe(false);
+    expect(sm.setBusySendModeOverride('group', '', 'queue')).toBe(false);
+    expect(sm.setBusySendModeOverride('group', 'G_A', 'whatever' as never)).toBe(false);
+  });
+
+  it('9) caps.setBusySendMode / getBusySendMode 只作用于签发实例，默认当前会话，钩子可显式点名', async () => {
+    const calls: unknown[][] = [];
+    const fakeMgr = {
+      config: { appId: 'app-busy' },
+      setBusySendModeOverride: (...a: unknown[]) => { calls.push(a); return true; },
+      effectiveBusySendMode: () => ({ mode: 'queue', source: 'override', override: { untilTurnEnd: true, by: 'x' } }),
+    };
+    const otherMgr = {
+      config: { appId: 'app-other' },
+      setBusySendModeOverride: () => { throw new Error('不应命中别的实例'); },
+    };
+    registerSessionManager('ns-busy', fakeMgr as never);
+    registerSessionManager('ns-other', otherMgr as never);
+    try {
+      const caps = makeExtCaps({ settingsNs: 'ns-busy', appId: 'app-busy', scope: 'group', peerId: 'G_CUR', selfName: 'focus-ext' });
+      expect(await caps.setBusySendMode('queue', { untilTurnEnd: true })).toBe(true);
+      expect(calls[0]?.slice(0, 3)).toEqual(['group', 'G_CUR', 'queue']);
+      expect((calls[0]?.[3] as { untilTurnEnd?: boolean }).untilTurnEnd).toBe(true);
+      expect((calls[0]?.[3] as { by?: string }).by).toBe('focus-ext');
+      expect(await caps.setBusySendMode('interject', { scope: 'c2c', peerId: 'U_X', ttlMs: 60_000 })).toBe(true);
+      expect(calls[1]?.slice(0, 3)).toEqual(['c2c', 'U_X', 'interject']);
+      expect(await caps.setBusySendMode('bad' as never)).toBe(false);
+      const st = await caps.getBusySendMode();
+      expect(st).toEqual({ mode: 'queue', source: 'override', expiresAt: undefined, untilTurnEnd: true, by: 'x' });
+
+      const hookCaps = makeExtCaps({ settingsNs: 'ns-busy', appId: 'app-busy' });
+      expect(await hookCaps.setBusySendMode('queue')).toBe(false);   // 钩子没有当前会话：必须显式点名
+    } finally {
+      registerSessionManager('ns-busy', undefined);
+      registerSessionManager('ns-other', undefined);
+    }
   });
 
   it('2) Dock 私聊 C2C askAiToConfigurePanels：固定投递到 peerId、严按 settingsNs 匹配、失败时回滚工具登记', async () => {

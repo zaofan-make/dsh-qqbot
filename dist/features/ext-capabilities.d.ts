@@ -566,6 +566,49 @@ export interface ExtCapabilities {
     markQqTurn(opts?: {
         reason?: string;
     }): Promise<boolean>;
+    /**
+     * ★ 2026-12-18：**切换本会话 AI 忙碌时的新消息策略**（插话 / 排队），让扩展按任务决定 AI 是「专注」还是「边聊边干」。
+     *
+     * - `'queue'`：专注 —— AI 回合进行中收到的消息先攒着，等本回合结束后再作为下一轮处理；
+     * - `'interject'`：边聊边干 —— 消息聚合后插进当前回合的下一步，AI 本轮就能看到；
+     * - `null`：清除覆盖，回到设置页「繁忙时的发送行为」（`behavior.debounce.busySendMode`）。
+     *
+     * 覆盖只存内存、只影响指定会话；重启 / 热重建后自动回到设置页配置。
+     * 生效依赖「消息聚合（debounce）」开启 —— 聚合关闭时插件按宿主限制始终插话。
+     *
+     * @param mode 目标策略
+     * @param opts.scope / opts.peerId 目标会话（缺省 = 当前会话；钩子里必须显式传）
+     * @param opts.ttlMs 多少毫秒后自动失效（≥ 1 秒）
+     * @param opts.untilTurnEnd 当前（或下一个）回合结束时自动失效
+     * @returns 成功写入返回 true；找不到本实例或参数非法返回 false（不抛）
+     *
+     * @example
+     * ```js
+     * // 长任务开始前：让 AI 专注，本回合结束自动恢复
+     * await env.caps.setBusySendMode('queue', { untilTurnEnd: true });
+     * ```
+     */
+    setBusySendMode(mode: 'queue' | 'interject' | null, opts?: {
+        scope?: string;
+        peerId?: string;
+        ttlMs?: number;
+        untilTurnEnd?: boolean;
+    }): Promise<boolean>;
+    /**
+     * 读取会话当前生效的繁忙消息策略。
+     * @returns `{ mode, source }`：`source='override'` 表示扩展覆盖中（附 `expiresAt` / `untilTurnEnd` / `by`），
+     *   `'config'` 表示沿用设置页；拿不到会话坐标或本实例时返回 `undefined`
+     */
+    getBusySendMode(opts?: {
+        scope?: string;
+        peerId?: string;
+    }): Promise<{
+        mode: 'queue' | 'interject';
+        source: 'override' | 'config';
+        expiresAt?: number;
+        untilTurnEnd?: boolean;
+        by?: string;
+    } | undefined>;
     canAppendSilent(): boolean;
     user: {
         openid: string;

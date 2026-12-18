@@ -522,6 +522,44 @@ export interface ExtCapabilities {
    * 返回 `false` = 拿不到当前会话记录（说明不是在 QQ 会话上下文里调的）。
    */
   markQqTurn(opts?: { reason?: string }): Promise<boolean>;
+  /**
+   * ★ 2026-12-18：**切换本会话 AI 忙碌时的新消息策略**（插话 / 排队），让扩展按任务决定 AI 是「专注」还是「边聊边干」。
+   *
+   * - `'queue'`：专注 —— AI 回合进行中收到的消息先攒着，等本回合结束后再作为下一轮处理；
+   * - `'interject'`：边聊边干 —— 消息聚合后插进当前回合的下一步，AI 本轮就能看到；
+   * - `null`：清除覆盖，回到设置页「繁忙时的发送行为」（`behavior.debounce.busySendMode`）。
+   *
+   * 覆盖只存内存、只影响指定会话；重启 / 热重建后自动回到设置页配置。
+   * 生效依赖「消息聚合（debounce）」开启 —— 聚合关闭时插件按宿主限制始终插话。
+   *
+   * @param mode 目标策略
+   * @param opts.scope / opts.peerId 目标会话（缺省 = 当前会话；钩子里必须显式传）
+   * @param opts.ttlMs 多少毫秒后自动失效（≥ 1 秒）
+   * @param opts.untilTurnEnd 当前（或下一个）回合结束时自动失效
+   * @returns 成功写入返回 true；找不到本实例或参数非法返回 false（不抛）
+   *
+   * @example
+   * ```js
+   * // 长任务开始前：让 AI 专注，本回合结束自动恢复
+   * await env.caps.setBusySendMode('queue', { untilTurnEnd: true });
+   * ```
+   */
+  setBusySendMode(
+    mode: 'queue' | 'interject' | null,
+    opts?: { scope?: string; peerId?: string; ttlMs?: number; untilTurnEnd?: boolean },
+  ): Promise<boolean>;
+  /**
+   * 读取会话当前生效的繁忙消息策略。
+   * @returns `{ mode, source }`：`source='override'` 表示扩展覆盖中（附 `expiresAt` / `untilTurnEnd` / `by`），
+   *   `'config'` 表示沿用设置页；拿不到会话坐标或本实例时返回 `undefined`
+   */
+  getBusySendMode(opts?: { scope?: string; peerId?: string }): Promise<{
+    mode: 'queue' | 'interject';
+    source: 'override' | 'config';
+    expiresAt?: number;
+    untilTurnEnd?: boolean;
+    by?: string;
+  } | undefined>;
   canAppendSilent(): boolean;
   user: { openid: string; name: string; isOwner: boolean };
   owners: string[];
@@ -682,6 +720,37 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
       appendFileSync(file, `[${new Date().toISOString()}] ${selfNow()} ${what} ok=${ok}${msg}
 `, 'utf8');
     } catch { /* 观测失败绝不影响发送 */ }
+  };
+
+  /**
+   * 找到**签发本能力包的实例**的 SessionManager（多实例下绝不借用别的实例）：
+   *   优先 settingsNs 精确命中 → 其次 appId → 再次 dataRoot；都拿不到时返回 undefined。
+   */
+  const resolveOwnManager = async (): Promise<unknown> => {
+    const reg = await import('./session-registry.js').catch(() => undefined);
+    if (!reg) return undefined;
+    const ns = String(deps.settingsNs ?? (deps.config as { settingsNs?: unknown } | undefined)?.settingsNs ?? '').trim();
+    if (ns && typeof reg.getManagerByNs === 'function') {
+      const byNs = reg.getManagerByNs(ns);
+      if (byNs) return byNs;
+    }
+    const normRoot = (r: string): string => {
+      const trimmed = r.replace(/[\\/]+$/, '');
+      return process.platform === 'win32' ? trimmed.replace(/\\/g, '/').toLowerCase() : trimmed;
+    };
+    const wantRoot = deps.dataRoot ? normRoot(String(deps.dataRoot)) : '';
+    const all = typeof reg.managersOf === 'function' ? reg.managersOf() : [];
+    for (const m of all) {
+      const mAny = m as unknown as { config?: { appId?: string }; dataRoot?: string };
+      if (appId && String(mAny.config?.appId ?? '') === appId) return m;
+    }
+    if (!appId && wantRoot) {
+      for (const m of all) {
+        const mAny = m as unknown as { dataRoot?: string };
+        if (mAny.dataRoot && normRoot(String(mAny.dataRoot)) === wantRoot) return m;
+      }
+    }
+    return undefined;
   };
 
   const send = async (what: string, fn: () => Promise<unknown>): Promise<boolean> => {
@@ -1254,6 +1323,59 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
         } catch { /* ignore */ }
         return true;
       } catch (err) { warn('markQqTurn', err); return false; }
+    },
+    setBusySendMode: async (
+      mode: 'queue' | 'interject' | null,
+      opts?: { scope?: string; peerId?: string; ttlMs?: number; untilTurnEnd?: boolean },
+    ): Promise<boolean> => {
+      try {
+        if (mode !== null && mode !== 'queue' && mode !== 'interject') {
+          noteDeliver('setBusySendMode', false, new Error(`mode 非法: ${String(mode)}（只认 'queue' / 'interject' / null）`));
+          return false;
+        }
+        const sc = String(opts?.scope ?? deps.scope ?? '').trim();
+        const pid = String(opts?.peerId ?? deps.peerId ?? '').trim();
+        if ((sc !== 'group' && sc !== 'c2c') || !pid) {
+          noteDeliver('setBusySendMode', false, new Error(`缺少或非法会话坐标 scope=${sc || '(空)'} peerId=${pid || '(空)'}`));
+          return false;
+        }
+        const m = await resolveOwnManager() as {
+          setBusySendModeOverride?: (s: string, p: string, md: 'queue' | 'interject' | null, o?: { ttlMs?: number; untilTurnEnd?: boolean; by?: string }) => boolean;
+        } | undefined;
+        if (!m || typeof m.setBusySendModeOverride !== 'function') {
+          noteDeliver('setBusySendMode', false, new Error('找不到本实例的会话管理器'));
+          return false;
+        }
+        const ok = m.setBusySendModeOverride(sc, pid, mode, { ttlMs: opts?.ttlMs, untilTurnEnd: opts?.untilTurnEnd, by: selfNow() });
+        if (!ok) noteDeliver('setBusySendMode', false, new Error('参数被拒绝'));
+        else {
+          try { logger?.info?.(`[ext-caps] ${selfNow()} setBusySendMode ${sc}:${pid} → ${mode ?? '(清除覆盖)'}`); } catch { /* ignore */ }
+        }
+        return ok;
+      } catch (err) { warn('setBusySendMode', err); noteDeliver('setBusySendMode', false, err); return false; }
+    },
+    getBusySendMode: async (opts?: { scope?: string; peerId?: string }) => {
+      try {
+        const sc = String(opts?.scope ?? deps.scope ?? '').trim();
+        const pid = String(opts?.peerId ?? deps.peerId ?? '').trim();
+        if ((sc !== 'group' && sc !== 'c2c') || !pid) return undefined;
+        const m = await resolveOwnManager() as {
+          effectiveBusySendMode?: (s: string, p: string) => {
+            mode: 'queue' | 'interject';
+            source: 'override' | 'config';
+            override?: { expiresAt?: number; untilTurnEnd?: boolean; by?: string };
+          };
+        } | undefined;
+        if (!m || typeof m.effectiveBusySendMode !== 'function') return undefined;
+        const r = m.effectiveBusySendMode(sc, pid);
+        return {
+          mode: r.mode,
+          source: r.source,
+          expiresAt: r.override?.expiresAt,
+          untilTurnEnd: r.override?.untilTurnEnd,
+          by: r.override?.by,
+        };
+      } catch (err) { warn('getBusySendMode', err); return undefined; }
     },
     /**
      * ★ 按会话标识唤醒：钩子没有"当前消息"，必须显式点名目标。
