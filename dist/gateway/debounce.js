@@ -781,19 +781,40 @@ onDispose) {
         if (content.startsWith('/'))
             return next();
         const wasMentioned = ctx.state?.mention?.wasMentioned === true;
-        // @ 可配置为不走延迟(秒回)
-        if (wasMentioned && c.mentionDelayed === false)
-            return next();
         const peerId = kind === 'group'
             ? (msg.groupOpenid ?? msg.senderId)
             : msg.senderId;
+        // ★ 2026-12-18：扩展用 caps.setBusySendMode('queue') 让本会话「专注」时，
+        //   @ 秒回（mentionDelayed=false）与 silenceSec=0 这两条「立即放行」捷径在 AI 回合进行中也要进窗口排队，
+        //   否则 handleInbound 见忙会直接 inject，扩展拿到的「已专注」就是假的。回合空闲时捷径照旧。
+        const queueOverrideWhileBusy = (() => {
+            if (!peerId)
+                return false;
+            try {
+                const sc = kind === 'group' ? 'group' : 'c2c';
+                const getOv = manager.getBusySendModeOverride;
+                if (typeof getOv !== 'function')
+                    return false;
+                if (getOv.call(manager, sc, String(peerId))?.mode !== 'queue')
+                    return false;
+                return manager.findByPeer(sc, String(peerId))?.turnActive === true;
+            }
+            catch {
+                return false;
+            }
+        })();
+        // @ 可配置为不走延迟(秒回)
+        if (wasMentioned && c.mentionDelayed === false && !queueOverrideWhileBusy)
+            return next();
         if (!peerId)
             return next();
         const key = `${kind}:${String(peerId)}`;
-        const silenceMs = Math.max(0, num(c.silenceSec, DEFAULTS.silenceSec)) * 1000;
+        const silenceCfgMs = Math.max(0, num(c.silenceSec, DEFAULTS.silenceSec)) * 1000;
         const maxMsgs = Math.max(1, Math.floor(num(c.maxMsgs, DEFAULTS.maxMsgs)));
-        if (silenceMs <= 0)
+        if (silenceCfgMs <= 0 && !queueOverrideWhileBusy)
             return next(); // 0=不停顿: 保持原链路立即派发
+        // 专注覆盖走窗口时给一个最短静默（flush 判忙后会一直 defer 到 turn/end）
+        const silenceMs = silenceCfgMs > 0 ? silenceCfgMs : 800;
         let w = windows.get(key);
         if (!w) {
             w = { entries: [], timer: null };

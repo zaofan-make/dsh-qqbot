@@ -2011,10 +2011,21 @@ export class SessionManager {
         }
         if (mode !== 'queue' && mode !== 'interject')
             return false;
-        const ttl = Number(opts?.ttlMs);
+        // 显式传了 ttlMs 就必须是有限正数；传错（0 / 负数 / NaN / Infinity）直接拒绝，绝不静默变成「永久覆盖」
+        let expiresAt;
+        if (opts?.ttlMs !== undefined) {
+            const ttl = Number(opts.ttlMs);
+            if (!Number.isFinite(ttl) || ttl <= 0)
+                return false;
+            expiresAt = Date.now() + Math.max(1_000, ttl);
+        }
+        else if (opts?.untilTurnEnd === true) {
+            // 只设 untilTurnEnd 时加一道与卡死自愈同口径的兜底过期：turn/end 漏达 / 旧会话被替换时不至于永久残留
+            expiresAt = Date.now() + TURN_STALE_MS;
+        }
         this.busySendModeOverrides.set(k, {
             mode,
-            expiresAt: Number.isFinite(ttl) && ttl > 0 ? Date.now() + Math.max(1_000, ttl) : undefined,
+            expiresAt,
             untilTurnEnd: opts?.untilTurnEnd === true,
             by: opts?.by ? String(opts.by).slice(0, 80) : undefined,
             setAt: Date.now(),
@@ -2043,14 +2054,32 @@ export class SessionManager {
         const raw = this.config.behavior?.debounce?.busySendMode;
         return { mode: raw === 'interject' ? 'interject' : 'queue', source: 'config' };
     }
-    /** turn/end：撤销该会话上 `untilTurnEnd` 的覆盖 */
+    /** turn/end：撤销该会话上 `untilTurnEnd` 的覆盖（内存无记录时按本实例持久映射反查 peer） */
     clearTurnScopedBusyOverride(sessionId) {
         if (this.busySendModeOverrides.size === 0)
             return;
+        let scope = '';
+        let peerId = '';
         const rec = this.findBySessionId(sessionId);
-        if (!rec?.scope || !rec.peerId)
+        if (rec?.scope && rec.peerId) {
+            scope = String(rec.scope);
+            peerId = String(rec.peerId);
+        }
+        else {
+            // 空闲回收 / 重启后由宿主恢复、不在 this.sessions 里的会话：用本实例 sessionKey（qqbot:<appId>:<scope>:<peerId>）反解
+            try {
+                const sk = this.sessionKeyOfSession(sessionId);
+                const m = /^qqbot:[^:]+:(group|c2c):(.+)$/.exec(sk);
+                if (m) {
+                    scope = m[1];
+                    peerId = m[2];
+                }
+            }
+            catch { /* ignore */ }
+        }
+        if (!scope || !peerId)
             return;
-        const k = this.busyKey(String(rec.scope), String(rec.peerId));
+        const k = this.busyKey(scope, peerId);
         const ov = k ? this.busySendModeOverrides.get(k) : undefined;
         if (ov?.untilTurnEnd)
             this.busySendModeOverrides.delete(k);
@@ -3986,9 +4015,10 @@ export class SessionManager {
                             if (mm.source?.kind !== 'user' || typeof mm.source.rpcId !== 'string')
                                 return m;
                             // 新旧判定按消息 id / rpcId（重放的同一条不重复计数）；正文前缀只用于避免重复加标记
-                            const msgKey = typeof mm.id === 'string' && mm.id
-                                ? `id:${mm.id}`
-                                : `rpc:${mm.source.rpcId}`;
+                            const rawId = typeof mm.id === 'string' ? String(mm.id).trim() : '';
+                            const rawRpc = String(mm.source.rpcId ?? '').trim();
+                            // 两者都空时不生成固定键（否则第一条之后全部被判重放），空键一律按新消息处理
+                            const msgKey = rawId ? `id:${rawId}` : rawRpc ? `rpc:${rawRpc}` : '';
                             if (this.noteWebDirectMsgKey(msgKey))
                                 freshWebDirect++;
                             const alreadyMarked = Array.isArray(mm.content)
@@ -4042,7 +4072,7 @@ export class SessionManager {
                             }
                         }
                         if (marked > 0) {
-                            const sidNow = String(agent?.session?.id ?? '?');
+                            const sidNow = sidDirect || '?';
                             this.logger?.info?.(`[web-direct] 已给 ${marked} 条界面直发消息加"主人直发"标记 (session=${sidNow})`);
                             // 落盘一份，便于主人肉眼确认（日志窗口里不一定看得到）
                             try {

@@ -42,7 +42,7 @@ import { getPrevSegment, peekPendingSegment, type SegmentItem, type SegmentSnaps
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { registerExtToolCard } from './ext-tool-cards.js';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve as resolvePath } from 'node:path';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import type { Logger } from '../types.js';
 import { canSilentlyAppend } from '../session/surface-guard.js';
@@ -530,12 +530,13 @@ export interface ExtCapabilities {
    * - `null`：清除覆盖，回到设置页「繁忙时的发送行为」（`behavior.debounce.busySendMode`）。
    *
    * 覆盖只存内存、只影响指定会话；重启 / 热重建后自动回到设置页配置。
-   * 生效依赖「消息聚合（debounce）」开启 —— 聚合关闭时插件按宿主限制始终插话。
+   * 生效依赖「消息聚合（debounce）」开启：`queue` 覆盖在 AI 回合进行中会同时拦下「@ 秒回」与「静默 0 秒」两条立即放行捷径；
+   * 聚合关闭、或回合卡住超过 3 分钟的防堵放行时，宿主限制下仍会插话。
    *
    * @param mode 目标策略
    * @param opts.scope / opts.peerId 目标会话（缺省 = 当前会话；钩子里必须显式传）
-   * @param opts.ttlMs 多少毫秒后自动失效（≥ 1 秒）
-   * @param opts.untilTurnEnd 当前（或下一个）回合结束时自动失效
+   * @param opts.ttlMs 多少毫秒后自动失效（有限正数，≥ 1 秒；非法值返回 false）
+   * @param opts.untilTurnEnd 当前（或下一个）回合结束时自动失效（未给 ttlMs 时另带 20 分钟兜底过期）
    * @returns 成功写入返回 true；找不到本实例或参数非法返回 false（不抛）
    *
    * @example
@@ -724,31 +725,33 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
 
   /**
    * 找到**签发本能力包的实例**的 SessionManager（多实例下绝不借用别的实例）：
-   *   优先 settingsNs 精确命中 → 其次 appId → 再次 dataRoot；都拿不到时返回 undefined。
+   *   · 显式有 settingsNs：**只认该命名空间**，未命中（实例已停用/卸载）直接返回 undefined，绝不回退；
+   *   · 没有 settingsNs：再按 appId、再按 dataRoot（`resolve()` 归一化）匹配，且必须**唯一命中**，多于 1 个判歧义返回 undefined。
    */
   const resolveOwnManager = async (): Promise<unknown> => {
     const reg = await import('./session-registry.js').catch(() => undefined);
     if (!reg) return undefined;
     const ns = String(deps.settingsNs ?? (deps.config as { settingsNs?: unknown } | undefined)?.settingsNs ?? '').trim();
-    if (ns && typeof reg.getManagerByNs === 'function') {
-      const byNs = reg.getManagerByNs(ns);
-      if (byNs) return byNs;
+    if (ns) {
+      return typeof reg.getManagerByNs === 'function' ? reg.getManagerByNs(ns) : undefined;
     }
     const normRoot = (r: string): string => {
-      const trimmed = r.replace(/[\\/]+$/, '');
-      return process.platform === 'win32' ? trimmed.replace(/\\/g, '/').toLowerCase() : trimmed;
+      const abs = resolvePath(r).replace(/[\\/]+$/, '');
+      return process.platform === 'win32' ? abs.replace(/\\/g, '/').toLowerCase() : abs;
     };
-    const wantRoot = deps.dataRoot ? normRoot(String(deps.dataRoot)) : '';
     const all = typeof reg.managersOf === 'function' ? reg.managersOf() : [];
-    for (const m of all) {
-      const mAny = m as unknown as { config?: { appId?: string }; dataRoot?: string };
-      if (appId && String(mAny.config?.appId ?? '') === appId) return m;
+    if (appId) {
+      const byApp = all.filter((m) => String((m as unknown as { config?: { appId?: string } }).config?.appId ?? '') === appId);
+      if (byApp.length === 1) return byApp[0];
+      if (byApp.length > 1) return undefined;
     }
-    if (!appId && wantRoot) {
-      for (const m of all) {
-        const mAny = m as unknown as { dataRoot?: string };
-        if (mAny.dataRoot && normRoot(String(mAny.dataRoot)) === wantRoot) return m;
-      }
+    const wantRoot = deps.dataRoot ? normRoot(String(deps.dataRoot)) : '';
+    if (wantRoot) {
+      const byRoot = all.filter((m) => {
+        const dr = (m as unknown as { dataRoot?: string }).dataRoot;
+        return !!dr && normRoot(String(dr)) === wantRoot;
+      });
+      if (byRoot.length === 1) return byRoot[0];
     }
     return undefined;
   };
@@ -1358,7 +1361,10 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
       try {
         const sc = String(opts?.scope ?? deps.scope ?? '').trim();
         const pid = String(opts?.peerId ?? deps.peerId ?? '').trim();
-        if ((sc !== 'group' && sc !== 'c2c') || !pid) return undefined;
+        if ((sc !== 'group' && sc !== 'c2c') || !pid) {
+          noteDeliver('getBusySendMode', false, new Error(`缺少或非法会话坐标 scope=${sc || '(空)'} peerId=${pid || '(空)'}`));
+          return undefined;
+        }
         const m = await resolveOwnManager() as {
           effectiveBusySendMode?: (s: string, p: string) => {
             mode: 'queue' | 'interject';
@@ -1366,7 +1372,10 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
             override?: { expiresAt?: number; untilTurnEnd?: boolean; by?: string };
           };
         } | undefined;
-        if (!m || typeof m.effectiveBusySendMode !== 'function') return undefined;
+        if (!m || typeof m.effectiveBusySendMode !== 'function') {
+          noteDeliver('getBusySendMode', false, new Error('找不到本实例的会话管理器（可能已停用/卸载）'));
+          return undefined;
+        }
         const r = m.effectiveBusySendMode(sc, pid);
         return {
           mode: r.mode,
@@ -1375,7 +1384,7 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
           untilTurnEnd: r.override?.untilTurnEnd,
           by: r.override?.by,
         };
-      } catch (err) { warn('getBusySendMode', err); return undefined; }
+      } catch (err) { warn('getBusySendMode', err); noteDeliver('getBusySendMode', false, err); return undefined; }
     },
     /**
      * ★ 按会话标识唤醒：钩子没有"当前消息"，必须显式点名目标。

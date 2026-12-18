@@ -42,7 +42,7 @@ import { getPrevSegment, peekPendingSegment } from './segment-ledger.js';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { registerExtToolCard } from './ext-tool-cards.js';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve as resolvePath } from 'node:path';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { canSilentlyAppend } from '../session/surface-guard.js';
 import { selfRestart } from '../commands/exit.js';
@@ -164,35 +164,37 @@ export function makeExtCaps(deps) {
     };
     /**
      * 找到**签发本能力包的实例**的 SessionManager（多实例下绝不借用别的实例）：
-     *   优先 settingsNs 精确命中 → 其次 appId → 再次 dataRoot；都拿不到时返回 undefined。
+     *   · 显式有 settingsNs：**只认该命名空间**，未命中（实例已停用/卸载）直接返回 undefined，绝不回退；
+     *   · 没有 settingsNs：再按 appId、再按 dataRoot（`resolve()` 归一化）匹配，且必须**唯一命中**，多于 1 个判歧义返回 undefined。
      */
     const resolveOwnManager = async () => {
         const reg = await import('./session-registry.js').catch(() => undefined);
         if (!reg)
             return undefined;
         const ns = String(deps.settingsNs ?? deps.config?.settingsNs ?? '').trim();
-        if (ns && typeof reg.getManagerByNs === 'function') {
-            const byNs = reg.getManagerByNs(ns);
-            if (byNs)
-                return byNs;
+        if (ns) {
+            return typeof reg.getManagerByNs === 'function' ? reg.getManagerByNs(ns) : undefined;
         }
         const normRoot = (r) => {
-            const trimmed = r.replace(/[\\/]+$/, '');
-            return process.platform === 'win32' ? trimmed.replace(/\\/g, '/').toLowerCase() : trimmed;
+            const abs = resolvePath(r).replace(/[\\/]+$/, '');
+            return process.platform === 'win32' ? abs.replace(/\\/g, '/').toLowerCase() : abs;
         };
-        const wantRoot = deps.dataRoot ? normRoot(String(deps.dataRoot)) : '';
         const all = typeof reg.managersOf === 'function' ? reg.managersOf() : [];
-        for (const m of all) {
-            const mAny = m;
-            if (appId && String(mAny.config?.appId ?? '') === appId)
-                return m;
+        if (appId) {
+            const byApp = all.filter((m) => String(m.config?.appId ?? '') === appId);
+            if (byApp.length === 1)
+                return byApp[0];
+            if (byApp.length > 1)
+                return undefined;
         }
-        if (!appId && wantRoot) {
-            for (const m of all) {
-                const mAny = m;
-                if (mAny.dataRoot && normRoot(String(mAny.dataRoot)) === wantRoot)
-                    return m;
-            }
+        const wantRoot = deps.dataRoot ? normRoot(String(deps.dataRoot)) : '';
+        if (wantRoot) {
+            const byRoot = all.filter((m) => {
+                const dr = m.dataRoot;
+                return !!dr && normRoot(String(dr)) === wantRoot;
+            });
+            if (byRoot.length === 1)
+                return byRoot[0];
         }
         return undefined;
     };
@@ -900,11 +902,15 @@ export function makeExtCaps(deps) {
             try {
                 const sc = String(opts?.scope ?? deps.scope ?? '').trim();
                 const pid = String(opts?.peerId ?? deps.peerId ?? '').trim();
-                if ((sc !== 'group' && sc !== 'c2c') || !pid)
+                if ((sc !== 'group' && sc !== 'c2c') || !pid) {
+                    noteDeliver('getBusySendMode', false, new Error(`缺少或非法会话坐标 scope=${sc || '(空)'} peerId=${pid || '(空)'}`));
                     return undefined;
+                }
                 const m = await resolveOwnManager();
-                if (!m || typeof m.effectiveBusySendMode !== 'function')
+                if (!m || typeof m.effectiveBusySendMode !== 'function') {
+                    noteDeliver('getBusySendMode', false, new Error('找不到本实例的会话管理器（可能已停用/卸载）'));
                     return undefined;
+                }
                 const r = m.effectiveBusySendMode(sc, pid);
                 return {
                     mode: r.mode,
@@ -916,6 +922,7 @@ export function makeExtCaps(deps) {
             }
             catch (err) {
                 warn('getBusySendMode', err);
+                noteDeliver('getBusySendMode', false, err);
                 return undefined;
             }
         },

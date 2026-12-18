@@ -764,6 +764,12 @@ describe('v3 回归：按回合面板授权、Dock C2C 路由、botplay 点击�
     onEvent!({ header: { id: 'sid-web' } }, { type: 'turn/end' });
     expect(sm.isWebDirectTurn('sid-web')).toBe(false);
     expect(sm.effectiveBusySendMode('group', 'G_EV')).toEqual({ mode: 'queue', source: 'config' });
+
+    // 空闲回收 / 宿主恢复、不在 this.sessions 里的会话：按本实例 sessionKey 反查 peer 后同样撤销
+    (sm as unknown as { sessionKeyOfSession: (s: string) => string }).sessionKeyOfSession = (s: string) => (s === 'sid-resumed' ? 'qqbot:app1:c2c:U_RES' : '');
+    expect(sm.setBusySendModeOverride('c2c', 'U_RES', 'queue', { untilTurnEnd: true })).toBe(true);
+    onEvent!({ header: { id: 'sid-resumed' } }, { type: 'turn/end' });
+    expect(sm.getBusySendModeOverride('c2c', 'U_RES')).toBeUndefined();
   });
 
   it('8) 扩展插话/排队覆盖：单会话生效、TTL 过期、null 清除、非法参数拒绝', () => {
@@ -790,6 +796,14 @@ describe('v3 回归：按回合面板授权、Dock C2C 路由、botplay 点击�
     expect(sm.setBusySendModeOverride('channel', 'G_A', 'queue')).toBe(false);
     expect(sm.setBusySendModeOverride('group', '', 'queue')).toBe(false);
     expect(sm.setBusySendModeOverride('group', 'G_A', 'whatever' as never)).toBe(false);
+    // 非法 ttlMs 直接拒绝，绝不静默变成永久覆盖
+    for (const bad of [0, -1000, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(sm.setBusySendModeOverride('group', 'G_T', 'queue', { ttlMs: bad })).toBe(false);
+    }
+    expect(sm.getBusySendModeOverride('group', 'G_T')).toBeUndefined();
+    // 只设 untilTurnEnd 时带兜底过期（turn/end 漏达不永久残留）
+    expect(sm.setBusySendModeOverride('group', 'G_U', 'interject', { untilTurnEnd: true })).toBe(true);
+    expect(typeof sm.getBusySendModeOverride('group', 'G_U')?.expiresAt).toBe('number');
   });
 
   it('9) caps.setBusySendMode / getBusySendMode 只作用于签发实例，默认当前会话，钩子可显式点名', async () => {
@@ -816,6 +830,11 @@ describe('v3 回归：按回合面板授权、Dock C2C 路由、botplay 点击�
       expect(await caps.setBusySendMode('bad' as never)).toBe(false);
       const st = await caps.getBusySendMode();
       expect(st).toEqual({ mode: 'queue', source: 'override', expiresAt: undefined, untilTurnEnd: true, by: 'x' });
+
+      // 显式 settingsNs 未命中（实例已停用/卸载）：直接失败，绝不回退到同 appId / 同 dataRoot 的别的实例
+      const goneCaps = makeExtCaps({ settingsNs: 'ns-gone', appId: 'app-other', scope: 'group', peerId: 'G_CUR' });
+      expect(await goneCaps.setBusySendMode('queue')).toBe(false);
+      expect(await goneCaps.getBusySendMode()).toBeUndefined();
 
       const hookCaps = makeExtCaps({ settingsNs: 'ns-busy', appId: 'app-busy' });
       expect(await hookCaps.setBusySendMode('queue')).toBe(false);   // 钩子没有当前会话：必须显式点名

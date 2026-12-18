@@ -574,12 +574,13 @@ export interface ExtCapabilities {
      * - `null`：清除覆盖，回到设置页「繁忙时的发送行为」（`behavior.debounce.busySendMode`）。
      *
      * 覆盖只存内存、只影响指定会话；重启 / 热重建后自动回到设置页配置。
-     * 生效依赖「消息聚合（debounce）」开启 —— 聚合关闭时插件按宿主限制始终插话。
+     * 生效依赖「消息聚合（debounce）」开启：`queue` 覆盖在 AI 回合进行中会同时拦下「@ 秒回」与「静默 0 秒」两条立即放行捷径；
+     * 聚合关闭、或回合卡住超过 3 分钟的防堵放行时，宿主限制下仍会插话。
      *
      * @param mode 目标策略
      * @param opts.scope / opts.peerId 目标会话（缺省 = 当前会话；钩子里必须显式传）
-     * @param opts.ttlMs 多少毫秒后自动失效（≥ 1 秒）
-     * @param opts.untilTurnEnd 当前（或下一个）回合结束时自动失效
+     * @param opts.ttlMs 多少毫秒后自动失效（有限正数，≥ 1 秒；非法值返回 false）
+     * @param opts.untilTurnEnd 当前（或下一个）回合结束时自动失效（未给 ttlMs 时另带 20 分钟兜底过期）
      * @returns 成功写入返回 true；找不到本实例或参数非法返回 false（不抛）
      *
      * @example

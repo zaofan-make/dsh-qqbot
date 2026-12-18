@@ -366,7 +366,7 @@ export declare class SessionManager {
         source: 'override' | 'config';
         override?: BusySendModeOverride;
     };
-    /** turn/end：撤销该会话上 `untilTurnEnd` 的覆盖 */
+    /** turn/end：撤销该会话上 `untilTurnEnd` 的覆盖（内存无记录时按本实例持久映射反查 peer） */
     private clearTurnScopedBusyOverride;
     /** 获取当前有效租约代次（>0 表示未过期；过期且无在途调用时自动清理并返回 0） */
     getPanelToolLeaseGen(scope: 'group' | 'c2c', peerId: string): number;
