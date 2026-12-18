@@ -1,3 +1,14 @@
+## 1.15.7 (2026-12-18)
+
+### 按下开关，她就开搜：QQ 私聊菜单开关打通 + 联网搜索实战
+
+- **私聊菜单「开关」打通**：inbound 新增 `extractMessageSceneExt()`（`messageScene.ext` → `message_scene.ext` → `raw.*` 四路兜底），开关状态（`xxx=1`）终于读得到；入站扩展据此把【主人打开了联网搜索】拼到消息开头，AI 看到就开搜
+- **空菜单兼容**：`GET /v2/menu` 返回合法空 JSON `{}` 归一化为空菜单，新机器人可正常「添加菜单项 / 保存私聊菜单到 QQ」；坏数据仍显式报错
+- **多实例热重载**：`reloadAllChannelTools()` 向 `reloadExtCommands` / `reloadExtInbound` / `reloadExtOutbound` 统一透传 `dataRoot`；settings-host 的 ext-toggle 同实例匹配
+- **DSH 直发认主**：Web 直发（`user-rpc`）回合 5 分钟滑动租约内放行 `qq_panel_manage` 与 `env.user.isOwner`，`turn/end` 或下一 QQ 回合自动收回
+- **文档**：extension-contract 私聊菜单「开关 + 入站前缀改写」实测案例；MAINTAINER-NOTES §51–§53
+
+---
 ## 1.15.6 (2026-12-17)
 
 ### 1. 群友和私聊用户：点一下就能用，不用再记斜杠命令了
