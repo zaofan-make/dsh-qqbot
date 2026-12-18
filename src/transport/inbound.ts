@@ -561,10 +561,10 @@ export async function handleInbound(
       for (const _a of (Array.isArray(msg.attachments) ? msg.attachments : [])) {
         if (inferMediaKind(_a as RawAttachment) !== 'image') continue;
         const _url = String((_a as { url?: string })?.url ?? '').trim();
-        // ① 中间件已经下载到本地的（优先按 url 匹配，再按 filename，且必须已真实落盘）
+        // ① 中间件已经下载到本地的（优先按 url 一对一匹配；仅无 url 的旧记录按 filename 回退，防不同 URL 同名图串路径）
         const _fn = String((_a as { filename?: string })?.filename ?? '');
         const _d = (_url ? downloaded.find((x) => x.downloaded !== false && x.url && x.url === _url) : undefined)
-          ?? (_fn ? downloaded.find((x) => x.downloaded !== false && x.filename === _fn) : undefined);
+          ?? (_fn ? downloaded.find((x) => x.downloaded !== false && !x.url && x.filename === _fn) : undefined);
         if (_d?.localPath && existsSync(_d.localPath)) {
           _add(_d.localPath, _aggSender);
           continue;

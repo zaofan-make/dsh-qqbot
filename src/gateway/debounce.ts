@@ -730,10 +730,28 @@ export function debounceLayer(
             } else {
               targetW.entries = [...entries, ...targetW.entries];
               targetW.turnDeferred = true;
-              if (!targetW.quote && w.quote) targetW.quote = w.quote;
               if (w.quoteByMsg) {
                 if (!targetW.quoteByMsg) targetW.quoteByMsg = new Map();
                 for (const [k2, v2] of w.quoteByMsg) if (!targetW.quoteByMsg.has(k2)) targetW.quoteByMsg.set(k2, v2);
+              }
+              // 按合并后的消息时间序选取最新相关消息的引用，避免保留较早批次的旧引用
+              let latestQuote: unknown;
+              let latestQuoteTs = -1;
+              if (targetW.quoteByMsg && targetW.quoteByMsg.size > 0) {
+                for (const ent of targetW.entries) {
+                  const mid = String((ent.msg as { messageId?: string } | undefined)?.messageId ?? '');
+                  if (!mid || !targetW.quoteByMsg.has(mid)) continue;
+                  if (ent.ts >= latestQuoteTs) {
+                    latestQuoteTs = ent.ts;
+                    latestQuote = targetW.quoteByMsg.get(mid);
+                  }
+                }
+              }
+              if (latestQuote !== undefined) targetW.quote = latestQuote;
+              else if (w.quote !== undefined) {
+                const wMaxTs = entries.reduce((m, e) => (e.ts > m ? e.ts : m), -1);
+                const tMaxTs = targetW.entries.reduce((m, e) => (e.ts > m ? e.ts : m), -1);
+                if (!targetW.quote || wMaxTs >= tMaxTs) targetW.quote = w.quote;
               }
             }
             clearTimer(targetW);
@@ -891,10 +909,19 @@ export function debounceLayer(
             }
             if (disposed) return;
           }
+          const c2cQuote = ((): unknown => {
+            if (w.quoteByMsg && w.quoteByMsg.size > 0) {
+              for (let i = entries.length - 1; i >= 0; i -= 1) {
+                const mid = String((entries[i]?.msg as { messageId?: string } | undefined)?.messageId ?? '');
+                if (mid && w.quoteByMsg.has(mid)) return w.quoteByMsg.get(mid);
+              }
+            }
+            return w.quote;
+          })();
           logger.debug(`[debounce] flush(c2c ${String(base.senderId ?? '')}) ${entries.length}条 → handleInbound`);
           await handleInbound(merged, manager, config, logger, {
             aggregated: w.turnDeferred === true,
-            ...(w.quote ? { quote: w.quote } : {}),
+            ...(c2cQuote ? { quote: c2cQuote } : {}),
             ...(downloadedFiles ? { downloadedFiles } : {}),
             ...(hasForceWake ? { qqInboundForceWake: true } : {}),
             ...(allSilentOnly ? { qqInboundSilentOnly: true } : {}),
@@ -1077,7 +1104,7 @@ export function debounceLayer(
     //   @ 秒回（mentionDelayed=false）与 silenceSec=0 这两条「立即放行」捷径在 AI 回合进行中也要进窗口排队，
     //   否则 handleInbound 见忙会直接 inject，扩展拿到的「已专注」就是假的。
     //   另外若该会话窗口里已有待发旧消息（例如刚结束忙回合、旧消息还在等计时器），新消息也先并入同一窗口按序派发，避免后发先至。
-    const queueOverrideWhileBusy = ((): boolean => {
+    const checkQueueOverrideWhileBusy = (): boolean => {
       try {
         const sc: 'group' | 'c2c' = kind === 'group' ? 'group' : 'c2c';
         const getOv = (manager as { getBusySendModeOverride?: (s: string, p: string) => { mode?: string } | undefined }).getBusySendModeOverride;
@@ -1085,20 +1112,25 @@ export function debounceLayer(
         if (getOv.call(manager, sc, String(peerId))?.mode !== 'queue') return false;
         return manager.findByPeer(sc, String(peerId))?.turnActive === true;
       } catch { return false; }
-    })();
+    };
+    let queueOverrideWhileBusy = checkQueueOverrideWhileBusy();
 
     const silenceCfgMs = Math.max(0, num(c.silenceSec, DEFAULTS.silenceSec)) * 1000;
     const maxMsgs = Math.max(1, Math.floor(num(c.maxMsgs, DEFAULTS.maxMsgs)));
     const wantInstant = (wasMentioned && c.mentionDelayed === false) || silenceCfgMs <= 0;
     // 无待发窗口且不在忙时专注覆盖下：保持原有即时放行语义；
-    // 若同 peer 仍有在途 flush（如慢文件静默下载），必须先等前一批落盘完毕再放行，防止后发先至。
+    // 若同 peer 仍有在途 flush（如慢文件静默下载），必须先等前一批落盘完毕并复查专注覆盖/待发窗口再决定是否直放。
     if (wantInstant && !queueOverrideWhileBusy && !hasPendingWindow) {
       const pendingFlush = peerFlushTail.get(key);
       if (pendingFlush) {
         await pendingFlush.catch(() => {});
         if (disposed) return;
+        queueOverrideWhileBusy = checkQueueOverrideWhileBusy();
+        const nowHasPending = (windows.get(key)?.entries?.length ?? 0) > 0;
+        if (!queueOverrideWhileBusy && !nowHasPending) return next();
+      } else {
+        return next();
       }
-      return next();
     }
     // 专注覆盖走窗口时给一个最短静默（flush 判忙后会一直 defer 到 turn/end）
     const silenceMs = silenceCfgMs > 0 ? silenceCfgMs : 800;

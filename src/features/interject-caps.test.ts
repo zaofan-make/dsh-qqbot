@@ -13,7 +13,7 @@ import { resolveInterjectOwner } from '../session/interject-owner.js';
 import { SessionManager } from '../session/session-manager.js';
 import { makeExtCaps } from './ext-capabilities.js';
 import { makeOutboundCtx } from './ext-outbound.js';
-import { registerSessionManager, unregisterSessionManager } from './session-registry.js';
+import { registerSessionManager } from './session-registry.js';
 import { buildGatewayEventScope, setActiveGatewayOwner } from './ext-gateway-events.js';
 import { debounceLayer, injectSynthetic } from '../gateway/debounce.js';
 
@@ -23,7 +23,7 @@ const registeredNs: string[] = [];
 afterEach(() => {
   while (registeredNs.length > 0) {
     const ns = registeredNs.pop()!;
-    try { unregisterSessionManager(ns); } catch { /* ignore */ }
+    registerSessionManager(ns, undefined);
   }
 });
 

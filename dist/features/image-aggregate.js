@@ -348,7 +348,15 @@ export async function prepareAggregateBlocks(key, agent, logger) {
             return undefined;
         }
     }
-    const stitched = await stitchAggImages(items);
+    let stitched;
+    try {
+        stitched = await stitchAggImages(items);
+    }
+    catch (e) {
+        releaseAll();
+        logger?.warn?.(`[图片聚合] 拼图异常，跳过: ${e instanceof Error ? e.message : String(e)}`);
+        return undefined;
+    }
     if (!stitched) {
         releaseAll();
         return undefined;
