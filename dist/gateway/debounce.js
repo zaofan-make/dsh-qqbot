@@ -3,6 +3,7 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { dataRootOf, stickerDirOf } from './data-root.js';
 import { handleInbound, buildQuotePart } from '../transport/inbound.js';
 import { downloadFileAttachments } from '../transport/attachment.js';
+import { existsSync } from 'node:fs';
 import { resolveInterjectOwner } from '../session/interject-owner.js';
 import { getHistoryStore, historyGroupKey, clearGroupHistory } from '../features/history-store.js';
 import { lookupImagePath } from '../features/image-path-cache.js';
@@ -458,7 +459,7 @@ onDispose) {
                     const effBusyMode = modeOverride?.mode === 'interject' || modeOverride?.mode === 'queue'
                         ? modeOverride.mode
                         : busySendModeOf(config);
-                    if (effBusyMode === 'interject' && !allSilentOnly) {
+                    if (effBusyMode === 'interject' && !allSilentOnly && !w.silentRequeued && !peerFlushTail.has(key)) {
                         // ★ 2026-12-18 主人定：主人在场不限制插话 —— 面板租约回合也不再把含群友消息的批次挡在插话之外
                         //   （群友消息不升级回合归属，见下方「仅主人发言才升级 turnSenderId」）。
                         const _aggCfg = config.imageAggregate;
@@ -571,6 +572,30 @@ onDispose) {
             // ★ 2026-12-18（PR #155 复审）：全静默批次在取得执行权后、以及慢速附件下载完成后都复查回合忙态，
             //   若期间前序批次或 Web 直发启动了回合（turnActive / turnDispatched），将静默批次重新放回队头等待回合结束，
             //   严守 queue 专注模式语义，不提前通过 agent.inject 泄露给正在运行的回合。
+            const flushPreDownloaded = w.preDownloadedByUrl ? new Map(w.preDownloadedByUrl) : new Map();
+            const downloadWithCache = async (atts, msgId) => {
+                const reused = [];
+                const need = [];
+                for (const a of atts) {
+                    const cached = a.url ? flushPreDownloaded.get(a.url) : undefined;
+                    if (cached && cached.downloaded !== false && cached.localPath && existsSync(cached.localPath)) {
+                        reused.push(cached);
+                    }
+                    else {
+                        need.push(a);
+                    }
+                }
+                if (need.length > 0) {
+                    const fresh = await downloadFileAttachments(need, dataRootOf(config), msgId, logger);
+                    for (const item of fresh) {
+                        if (item.downloaded !== false && item.url && item.localPath) {
+                            flushPreDownloaded.set(item.url, item);
+                        }
+                    }
+                    return [...reused, ...fresh];
+                }
+                return reused;
+            };
             const requeueSilentIfBusy = () => {
                 if (!allSilentOnly)
                     return false;
@@ -595,6 +620,7 @@ onDispose) {
                         turnDeferred: true,
                         busySince: w.busySince ?? Date.now(),
                         silentRequeued: true,
+                        ...(flushPreDownloaded.size > 0 ? { preDownloadedByUrl: new Map(flushPreDownloaded) } : {}),
                     };
                     windows.set(key, targetW);
                 }
@@ -602,6 +628,13 @@ onDispose) {
                     targetW.entries = [...entries, ...targetW.entries];
                     targetW.turnDeferred = true;
                     targetW.silentRequeued = true;
+                    if (flushPreDownloaded.size > 0) {
+                        if (!targetW.preDownloadedByUrl)
+                            targetW.preDownloadedByUrl = new Map();
+                        for (const [u, f] of flushPreDownloaded)
+                            if (!targetW.preDownloadedByUrl.has(u))
+                                targetW.preDownloadedByUrl.set(u, f);
+                    }
                     if (w.quoteByMsg) {
                         if (!targetW.quoteByMsg)
                             targetW.quoteByMsg = new Map();
@@ -768,7 +801,7 @@ onDispose) {
                         const curDownloads = [];
                         for (const job of entryFileJobs) {
                             try {
-                                const dl = await downloadFileAttachments(job.atts, dataRootOf(config), job.mid || 'unknown', logger);
+                                const dl = await downloadWithCache(job.atts, job.mid || 'unknown');
                                 if (disposed)
                                     return;
                                 if (job.isCur) {
@@ -827,7 +860,7 @@ onDispose) {
                     const c2cFileAtts = allAtts.filter((a) => a && a.content_type === 'file' && a.url);
                     if (c2cFileAtts.length > 0) {
                         try {
-                            const dl = await downloadFileAttachments(c2cFileAtts, dataRootOf(config), String(base.messageId ?? 'unknown'), logger);
+                            const dl = await downloadWithCache(c2cFileAtts, String(base.messageId ?? 'unknown'));
                             if (dl.length > 0)
                                 downloadedFiles = dl;
                         }
