@@ -103,6 +103,8 @@ export interface Conversation {
   steerTimer: ReturnType<typeof setTimeout> | undefined
   /** True while `dispatchMidTurnSteer` is awaiting async image resolution, preventing out-of-order dispatch. */
   steerDispatching: boolean
+  /** Monotonic epoch incremented on `next-step` inbox cancellations to invalidate in-flight preparing batches. */
+  steerCancelEpoch: number
   /** Concurrent `session/prompt` turn already dispatched to `agy`, awaiting DSH next-step attachment. */
   steerHandoff: SteerHandoff | undefined
   /** True after a background subagent/workflow tool ran in this ACP session, until a natural non-steer `end_turn`. */

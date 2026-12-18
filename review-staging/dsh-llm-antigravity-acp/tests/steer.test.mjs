@@ -144,7 +144,9 @@ function createMockAcpHarness(handlers) {
             askPermission: (toolCall) => requestPermission.ask(params.sessionId, toolCall),
           }
           prompts.push(entry)
-          void handlers.onPrompt?.(entry, { prompts, cancels, update })
+          Promise.resolve(handlers.onPrompt?.(entry, { prompts, cancels, update })).catch((err) => {
+            entry.reject(err instanceof Error ? err.message : String(err))
+          })
         } else if (method === 'session/cancel') {
           cancels.push(params.sessionId)
           void handlers.onCancel?.(params.sessionId, { prompts, cancels, update })
@@ -1694,4 +1696,213 @@ test('agent/pre-step content rewrite with same message id invalidates stale hand
   assert.equal(finishOf(s2).reason.kind, 'stop')
   assert.ok(textOf(s2).includes('【主人在 DSH 宿主界面直接发送】帮我停掉'), 'model must receive the authoritative post-pre-step rewritten text')
   assert.ok(!textOf(s2).startsWith('STALE:'), 'stale pre-rewrite handoff must not be used')
+})
+
+test('failed invoke_subagent resets backgroundSubagentActive and notifyNextStepCanceled preserves an active handoff', async () => {
+  // Part A: invoke_subagent starts in_progress then ends failed -> backgroundSubagentActive resets to false.
+  const turn = new AcpTurn('t_sub_fail', true, true)
+  const states = []
+  turn.onBackgroundSubagent = active => states.push(active)
+  turn.onUpdate({ sessionUpdate: 'tool_call', toolCallId: 'sub_f1', name: 'invoke_subagent', title: 'worker', status: 'in_progress' })
+  assert.deepEqual(states, [true])
+  turn.onUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'sub_f1', name: 'invoke_subagent', status: 'failed' })
+  assert.deepEqual(states, [true, false], 'failed subagent launch must reset backgroundSubagentActive')
+
+  // Part B: canceling a later queued item (u3) via notifyNextStepCanceled must NOT drop an already-dispatched handoff for u2.
+  let p1
+  let toolStarted, p2Started
+  const waitTool = new Promise(r => { toolStarted = r })
+  const waitP2 = new Promise(r => { p2Started = r })
+  const harness = createMockAcpHarness({
+    onPrompt: (entry, { prompts }) => {
+      if (prompts.length === 1) {
+        p1 = entry
+        entry.update({ sessionUpdate: 'tool_call', toolCallId: 'keep_tool', name: 'run_command', title: 'work', status: 'in_progress' })
+        toolStarted()
+      } else if (prompts.length === 2) {
+        p2Started()
+        p1.resolve({ stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 5, totalTokens: 105 } })
+        setTimeout(() => {
+          entry.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `KEPT_U2:${entry.text}` } })
+          entry.resolve({ stopReason: 'end_turn', usage: { inputTokens: 120, outputTokens: 5, totalTokens: 125 } })
+        }, 30)
+      }
+    },
+  })
+  const { runtime, adapter } = makeRuntime(harness, { host: { steerCoalesceMs: 10 } })
+  const base = { provider: 'antigravity', model: 'gemini-4-hydrogen', reasoningEffort: 'low', sessionId: 'S-cancel-u3-keep-u2' }
+  const u1 = user('u1', 'Start')
+  const u2 = user('u2', 'Keep this steer')
+  const u3 = user('u3', 'Delete this later steer')
+
+  const s1Promise = collect(adapter.stream({ ...base, messages: [u1] }))
+  await waitTool
+  runtime.notifyNextStepInput('S-cancel-u3-keep-u2', [u2])
+  await waitP2
+  // User queues u3 then immediately deletes u3 before Step 2 claims u2.
+  runtime.notifyNextStepInput('S-cancel-u3-keep-u2', [u3])
+  runtime.notifyNextStepCanceled('S-cancel-u3-keep-u2')
+  const s1 = await s1Promise
+  assert.equal(finishOf(s1).reason.kind, 'stop')
+  const s2 = await collect(adapter.stream({ ...base, messages: [u1, assistantFrom('a1', s1), u2] }))
+  assert.equal(finishOf(s2).reason.kind, 'stop')
+  assert.equal(textOf(s2), 'KEPT_U2:Keep this steer')
+  assert.equal(harness.cancels.length, 0, 'canceling u3 must not cancel u2 handoff')
+})
+
+test('claimed timer-handoff late busy rejection resends in place, and [text, error] handoff preserves error over unsent steer', async () => {
+  // Part A: timer pre-dispatch -> p1 ends -> Step 2 claims handoff -> THEN p2 rejects late as busy -> resends cleanly!
+  let p1, p2
+  let toolStarted, p2Started
+  const waitTool = new Promise(r => { toolStarted = r })
+  const waitP2 = new Promise(r => { p2Started = r })
+  const harnessA = createMockAcpHarness({
+    onPrompt: (entry, { prompts }) => {
+      if (prompts.length === 1) {
+        p1 = entry
+        entry.update({ sessionUpdate: 'tool_call', toolCallId: 'late_c', name: 'run_command', title: 'work', status: 'in_progress' })
+        toolStarted()
+      } else if (prompts.length === 2) {
+        p2 = entry
+        // p1 ends immediately so Step 1 finishes and Step 2 claims handoff BEFORE p2 rejects as busy!
+        p1.resolve({ stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 5, totalTokens: 105 } })
+        p2Started()
+      } else if (prompts.length === 3) {
+        entry.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `CLAIMED_LATE_RESENT:${entry.text}` } })
+        entry.resolve({ stopReason: 'end_turn', usage: { inputTokens: 120, outputTokens: 5, totalTokens: 125 } })
+      }
+    },
+  })
+  const { runtime: rtA, adapter: adA } = makeRuntime(harnessA, { host: { steerCoalesceMs: 10 } })
+  const baseA = { provider: 'antigravity', model: 'gemini-4-hydrogen', reasoningEffort: 'low', sessionId: 'S-claimed-late-busy' }
+  const u1 = user('u1', 'Go')
+  const u2 = user('u2', 'Steer late busy')
+
+  const s1Promise = collect(adA.stream({ ...baseA, messages: [u1] }))
+  await waitTool
+  rtA.notifyNextStepInput('S-claimed-late-busy', [u2])
+  await waitP2
+  const s1 = await s1Promise
+  // Step 2 starts & claims handoff BEFORE p2 rejects late as busy:
+  const s2Promise = collect(adA.stream({ ...baseA, messages: [u1, assistantFrom('a1', s1), u2] }))
+  await new Promise(r => setTimeout(r, 25))
+  p2.reject('Prompt already in progress for this session', -32000)
+  const s2 = await s2Promise
+  assert.equal(finishOf(s2).reason.kind, 'stop')
+  assert.equal(textOf(s2), 'CLAIMED_LATE_RESENT:Steer late busy')
+  assert.equal(harnessA.prompts.length, 3)
+
+  // Part B: [text, error] on pre-dispatched handoff + Step 2 unsent u3 must surface QUOTA error (not swallow it).
+  let pB1
+  let toolBStarted, pB2Ended
+  const waitToolB = new Promise(r => { toolBStarted = r })
+  const waitPB2Ended = new Promise(r => { pB2Ended = r })
+  const harnessB = createMockAcpHarness({
+    onPrompt: (entry, { prompts }) => {
+      if (prompts.length === 1) {
+        pB1 = entry
+        entry.update({ sessionUpdate: 'tool_call', toolCallId: 'err_t', name: 'run_command', title: 'work', status: 'in_progress' })
+        toolBStarted()
+      } else if (prompts.length === 2) {
+        pB1.resolve({ stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 5, totalTokens: 105 } })
+        entry.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Partial before quota' } })
+        entry.reject('You have reached your individual quota limit', -32000)
+        pB2Ended()
+      }
+    },
+  })
+  const { runtime: rtB, adapter: adB } = makeRuntime(harnessB, { host: { steerCoalesceMs: 10 } })
+  const baseB = { provider: 'antigravity', model: 'gemini-4-hydrogen', reasoningEffort: 'low', sessionId: 'S-text-then-error' }
+  const u3 = user('u3', 'Unsent extra')
+
+  const sB1Promise = collect(adB.stream({ ...baseB, messages: [u1] }))
+  await waitToolB
+  rtB.notifyNextStepInput('S-text-then-error', [u2])
+  const sB1 = await sB1Promise
+  await waitPB2Ended
+  await new Promise(r => setTimeout(r, 20))
+  await assert.rejects(
+    collect(adB.stream({ ...baseB, messages: [u1, assistantFrom('a1', sB1), u2, u3] })),
+    err => err?.code === 'QUOTA',
+    'queued [text, error] on handoff must surface QUOTA error even when Step 2 brings unsent u3',
+  )
+})
+
+test('notifyNextStepCanceled invalidates in-flight image-preparing steer batch and structured fingerprint detects image-vs-text rewrite', async () => {
+  // Part A: cancel arrives while dispatchMidTurnSteer is awaiting readImage -> canceled batch is NEVER sent!
+  let p1
+  let toolStarted, releaseImage
+  const waitTool = new Promise(r => { toolStarted = r })
+  const imageGate = new Promise(r => { releaseImage = r })
+  let readStarted
+  const waitReadStarted = new Promise(r => { readStarted = r })
+  const harness = createMockAcpHarness({
+    onPrompt: (entry, { prompts }) => {
+      if (prompts.length === 1) {
+        p1 = entry
+        entry.update({ sessionUpdate: 'tool_call', toolCallId: 'prep_tool', name: 'run_command', title: 'work', status: 'in_progress' })
+        toolStarted()
+      }
+    },
+  })
+  const { runtime, adapter } = makeRuntime(harness, {
+    host: {
+      steerCoalesceMs: 10,
+      readImage: async (block) => {
+        readStarted()
+        await imageGate
+        return { data: `b64:${block.attachment.attachmentId}`, mimeType: 'image/png' }
+      },
+    },
+  })
+  const base = { provider: 'antigravity', model: 'gemini-4-hydrogen', reasoningEffort: 'low', sessionId: 'S-cancel-inflight-prep' }
+  const u1 = user('u1', 'Start')
+  const uImg = userWithImage('u_img_cancel', 'Cancel me while reading', 'att_1')
+
+  const s1Promise = collect(adapter.stream({ ...base, messages: [u1] }))
+  await waitTool
+  runtime.notifyNextStepInput('S-cancel-inflight-prep', [uImg])
+  await waitReadStarted
+  // User cancels the queued image message while readImage is still awaiting!
+  runtime.notifyNextStepCanceled('S-cancel-inflight-prep')
+  releaseImage()
+  await new Promise(r => setTimeout(r, 30))
+  assert.equal(harness.prompts.length, 1, 'batch canceled during async readImage must NEVER be dispatched')
+  p1.update({ sessionUpdate: 'tool_call_update', toolCallId: 'prep_tool', name: 'run_command', status: 'completed' })
+  p1.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'CLEAN_FINISH' } })
+  p1.resolve({ stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 5, totalTokens: 105 } })
+  const s1 = await s1Promise
+  assert.equal(textOf(s1), 'CLEAN_FINISH')
+
+  // Part B: structured fingerprint distinguishes `{ type: 'image' }` from literal `"[image att_x]"` with same id!
+  let pB1
+  let toolBStarted
+  const waitToolB = new Promise(r => { toolBStarted = r })
+  const harnessB = createMockAcpHarness({
+    onPrompt: (entry, { prompts }) => {
+      if (prompts.length === 1) {
+        pB1 = entry
+        entry.update({ sessionUpdate: 'tool_call', toolCallId: 'fp_tool', name: 'run_command', title: 'work', status: 'in_progress' })
+        toolBStarted()
+      } else if (prompts.length === 2) {
+        pB1.resolve({ stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 5, totalTokens: 105 } })
+        entry.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'STALE_TEXT_ONLY' } })
+        entry.resolve({ stopReason: 'end_turn', usage: { inputTokens: 110, outputTokens: 5, totalTokens: 115 } })
+      } else if (prompts.length === 3) {
+        entry.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `FRESH_IMAGES:${entry.images.length}` } })
+        entry.resolve({ stopReason: 'end_turn', usage: { inputTokens: 120, outputTokens: 5, totalTokens: 125 } })
+      }
+    },
+  })
+  const { runtime: rtB, adapter: adB } = makeRuntime(harnessB, { host: { steerCoalesceMs: 10 } })
+  const baseB = { provider: 'antigravity', model: 'gemini-4-hydrogen', reasoningEffort: 'low', sessionId: 'S-struct-fp' }
+  const uTextPlaceholder = user('u_same', '[image att_x]')
+  const uRealImage = { id: 'u_same', role: 'user', content: [{ type: 'image', attachment: { attachmentId: 'att_x', width: 10, height: 10 } }], source: { kind: 'user' } }
+
+  const sB1Promise = collect(adB.stream({ ...baseB, messages: [u1] }))
+  await waitToolB
+  rtB.notifyNextStepInput('S-struct-fp', [uTextPlaceholder])
+  const sB1 = await sB1Promise
+  const sB2 = await collect(adB.stream({ ...baseB, messages: [u1, assistantFrom('a1', sB1), uRealImage] }))
+  assert.equal(textOf(sB2), 'FRESH_IMAGES:1', 'structured fingerprint must invalidate handoff when text placeholder is replaced by real image block')
 })
