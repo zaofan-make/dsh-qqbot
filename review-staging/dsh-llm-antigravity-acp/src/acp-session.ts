@@ -27,6 +27,17 @@ import { digest } from './util.ts'
 /** Purpose of the conversation serving the user-visible turn rather than an auxiliary call. */
 export const MAIN_PURPOSE = 'main'
 
+/**
+ * An in-flight concurrent `session/prompt` dispatched mid-turn for DSH
+ * `next-step` input (`steer` / `inject`), waiting for DSH Step N+1 to attach.
+ */
+export interface SteerHandoff {
+  readonly turn: AcpTurn
+  readonly sentIds: ReadonlySet<string>
+  readonly promptGen: number
+  orphanTimer: ReturnType<typeof setTimeout> | undefined
+}
+
 /** One DSH conversation bound to at most one live ACP session. */
 export interface Conversation {
   readonly key: string
@@ -83,6 +94,14 @@ export interface Conversation {
   knownIds: string[] | undefined
   issuedIds: Set<string>
   turn: AcpTurn | undefined
+  /** Foreground `next-step` messages buffered during the short steer coalesce window. */
+  pendingSteerMessages: RequestMessage[]
+  /** Short coalesce timer before dispatching a mid-turn concurrent `session/prompt`. */
+  steerTimer: ReturnType<typeof setTimeout> | undefined
+  /** Concurrent `session/prompt` turn already dispatched to `agy`, awaiting DSH next-step attachment. */
+  steerHandoff: SteerHandoff | undefined
+  /** True after a background subagent/workflow tool ran in this ACP session, until a natural non-steer `end_turn`. */
+  backgroundSubagentActive: boolean
   dirty: boolean
   lastUsed: number
   model: string | undefined
@@ -137,6 +156,29 @@ export function permissionState(conv: Conversation): PermissionGateState {
     reportedToolCalls: conv.reportedToolCalls,
     advertisedToolNames: conv.advertisedToolNames,
   }
+}
+
+/** Background user-role sources injected by DSH context providers rather than human/plugin steering. */
+const BACKGROUND_STEER_SOURCES: ReadonlySet<string> = new Set([
+  'runtime-context',
+  'skill-catalog',
+  'tool-manager-catalog',
+  'time-context',
+  'agent-instructions',
+  'repeat-tool-reminder',
+])
+
+/**
+ * Whether one `next-step` inbox message is foreground steering input that should
+ * be forwarded mid-turn rather than a passive background context snapshot.
+ * @param message - candidate message inserted into `next-step`.
+ * @returns true for foreground user-role messages.
+ */
+export function isForegroundSteerMessage(message: RequestMessage): boolean {
+  if (message.role !== 'user') return false
+  const kind = (message as { source?: { kind?: unknown } }).source?.kind
+  if (typeof kind === 'string' && BACKGROUND_STEER_SOURCES.has(kind)) return false
+  return true
 }
 
 /** Provider ids this plugin registered under, so transcripts saved under `antigravity-acp` also continue in place. */

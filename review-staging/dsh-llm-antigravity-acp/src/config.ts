@@ -157,6 +157,11 @@ export interface Config {
   quotaSource: Volatile<QuotaSource>
   /** Proactive account rotation threshold in percent `0..50`; `0` switches only on hard 0% exhaustion or quota error. */
   quotaSwitchThreshold: Volatile<number>
+  /**
+   * Mirror `agy` native built-in tools and background-subagent quiet waits as
+   * independent DSH steps via the scoped `agy_native` tool in `native` mode.
+   */
+  mirrorNativeSteps: Volatile<boolean>
 }
 
 function maybeVolatile<T>(schema: T): T {
@@ -211,6 +216,7 @@ export const Config: z<Config> = z.object({
   promptCloak: maybeVolatile(z.boolean().default(true)),
   quotaSource: maybeVolatile(z.union(QUOTA_SOURCES).default('cli')),
   quotaSwitchThreshold: maybeVolatile(z.number().step(1).min(0).max(50).default(DEFAULT_QUOTA_SWITCH_THRESHOLD)),
+  mirrorNativeSteps: maybeVolatile(z.boolean().default(true)),
   // The published schemastery declarations type `.volatile()` fields as plain values.
 }) as unknown as z<Config>
 

@@ -18,6 +18,7 @@ import type { EngineMode } from './config.ts'
 import { AWAIT_TOOL_NAME, CALL_TOOL_NAME, type McpPermissionDenial, type NativePermissionDenial } from './conversation.ts'
 import { AGENT_TOOL_PREFIX, cloakProse, MCP_SERVER_NAME, type NativeSandboxMode } from './history.ts'
 import type { BridgeContent, BridgeTool } from './mcp-bridge.ts'
+import { NATIVE_MIRROR_TOOL_NAME } from './native-mirror.ts'
 import { digest } from './util.ts'
 
 /**
@@ -54,8 +55,9 @@ export function filterToolsForEngineMode(
   engineMode: EngineMode,
 ): ToolSchema[] {
   if (tools === undefined || tools.length === 0) return []
-  if (engineMode === 'bridge') return [...tools]
-  return tools.filter(tool => !NATIVE_OVERLAPPING_DSH_TOOLS.has(tool.name))
+  const withoutMirror = tools.filter(tool => tool.name !== NATIVE_MIRROR_TOOL_NAME)
+  if (engineMode === 'bridge') return withoutMirror
+  return withoutMirror.filter(tool => !NATIVE_OVERLAPPING_DSH_TOOLS.has(tool.name))
 }
 
 /** Structured MCP and built-in tool metadata the agent reported for one tool call. */

@@ -11,6 +11,7 @@
 
 import { homedir } from 'node:os'
 import type { Context } from '@deepseek-ai/cordis'
+import type { RequestMessage } from '@deepseek-ai/dsh-llm'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { accountVisibleModels, cliEnv, pluginHome } from './accounts.ts'
 import { AntigravityAdapter } from './adapter.ts'
@@ -19,6 +20,7 @@ import { FALLBACK_MODELS } from './catalog.ts'
 import { Config, current, type AccountProfile } from './config.ts'
 import type { ImageResolver } from './history.ts'
 import { CONFIG_VERSION, migrateConfig, normalizeAccounts, storedEqual, type MigrationResult } from './migrate.ts'
+import { createNativeMirrorRegistry, createNativeMirrorTool } from './native-mirror.ts'
 import { legacyDefaultHome, migrateLegacyHome, reapOrphanAntigravityProcesses, type CommandRunner } from './preflight.ts'
 import { AntigravityRemote, registerRemote } from './remote.ts'
 import { AntigravityRuntime } from './runtime.ts'
@@ -160,6 +162,7 @@ export function apply(ctx: Context, config: Config): void {
     quotaSwitchThreshold: config.quotaSwitchThreshold,
     displayName: config.displayName,
     modelDisplayNames: config.modelDisplayNames,
+    mirrorNativeSteps: config.mirrorNativeSteps,
   }
   // Every account runs the CLI under its own `$HOME`, which is what keeps its
   // credential store separate; callers pass that overlay, and an omitted
@@ -280,7 +283,42 @@ export function apply(ctx: Context, config: Config): void {
     if (typeof offConfigurable === 'function') yield offConfigurable
     const offAdapter = ctx.llm.registerAdapter([config.provider], adapter)
     if (typeof offAdapter === 'function') yield offAdapter
+    const offSessionEvent = (ctx as unknown as {
+      on?: (
+        event: string,
+        listener: (
+          session: { id?: string; header?: { id?: string } } | undefined,
+          event: { type?: string; data?: unknown } | undefined,
+        ) => void,
+      ) => () => void
+    }).on?.('session/event', (session, event) => {
+      const sessionId = session?.id ?? session?.header?.id
+      if (typeof sessionId !== 'string' || sessionId.length === 0) return
+      if (event?.type === 'agent/inbox/spliced') {
+        const data = event.data as { target?: unknown; inserted?: unknown } | undefined
+        if (data?.target === 'next-step' && Array.isArray(data.inserted) && data.inserted.length > 0) {
+          runtime.notifyNextStepInput(sessionId, data.inserted as RequestMessage[])
+        }
+      } else if (event?.type === 'turn/end') {
+        runtime.notifyTurnEnded(sessionId)
+      }
+    })
+    if (typeof offSessionEvent === 'function') yield offSessionEvent
   }, 'antigravity-acp: runtime')
+
+  ctx.inject(['tools'], (toolsCtx) => {
+    const tools = toolsCtx.get('tools') as {
+      include?: (registry: ReturnType<typeof createNativeMirrorRegistry>) => () => void
+    } | undefined
+    if (typeof tools?.include !== 'function') return
+    const mirrorTool = createNativeMirrorTool((callId, args, signal) => runtime.executeNativeMirrorTool(callId, args, signal))
+    const mirrorRegistry = createNativeMirrorRegistry(
+      config.provider,
+      mirrorTool,
+      () => current(config.mirrorNativeSteps) !== false,
+    )
+    toolsCtx.effect(() => tools.include!(mirrorRegistry), 'antigravity-acp: native mirror tool')
+  })
 
   ctx.inject(['settings'], (settingsCtx) => {
     const settings = settingsCtx.get('settings') as (SettingsWriter & { configure?: (opts: { auto: boolean }, fiber: unknown) => () => void }) | undefined
