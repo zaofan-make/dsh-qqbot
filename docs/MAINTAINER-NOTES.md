@@ -6268,3 +6268,32 @@ getAll(scope) {
 - **QQ 私聊底部菜单 `type: 'switch'` 实测机制（已写入 `docs/extension-contract.md` 双件套案例）**：
   - 拨动开关本身**不发独立事件**（`caps.onGatewayEvent` 收不到普通消息事件）；开关置为开启后，用户后续每条普通私聊消息的 `messageScene.ext` 都会带上 `<switch_id>=1`，关闭时不带。
   - 在早挂点 `onInbound` 用 `ctx.rewrite` 给消息加开关前缀时，**必须跳过斜杠命令**（剥掉 `<@!...>` 后 `startsWith('/')`），否则会截断 `/开关监听` 等斜杠命令解析。
+
+---
+
+## §54 Bot ready 自动铺设私聊默认开关菜单 + `ctx.silentOnly` + `switch-watch.mjs` 入自动铺设白名单（2026-12-18）
+
+- **机器人连接成功时一次性自动铺设私聊底部默认开关菜单**（`src/features/menu-seed.ts` + `src/gateway/bootstrap.ts`）：
+  - `bot.on('ready')` 异步触发 `maybeSeedDefaultPrivateMenu()`（走 `manager.mediaApi ?? manager.groupAdmin`，不依赖群管理开关，按 `appId` 单飞防重连并发，永不阻塞启动）。
+  - 自动配置两个默认开关：`不唤醒AI`（`switch_id: 'no_wake'`）与 `联网搜索`（`switch_id: 'web_search'`），均默认 `default: false`。
+  - **四重防误覆盖/防重复护栏**：
+    1. 本地 `{dataRoot}/.qqbot/menu-seed-state.json` 按 `appId` 记录一次生效状态（`seeded` / `already-present` / `full`），生效过即永久跳过（零额外网络请求，用户后续手动删掉也不会反复加回）；
+    2. 跨设备防重复：换设备无本地标记时，若线上 `GET /v2/menu` 非空且已含本插件任一开关 ID（`no_wake` / `web_search`），直接跳过 `PUT` 并补记本地状态；
+    3. 容量守卫：上限 10 项，已满跳过；未满时完整保留用户原有全部菜单项，只追加剩余槽位能放下的默认开关；
+    4. 结构守卫：`GET` 失败或返回异常结构（非对象/数组/非法 `menu`/`version`/未知字段）直接中止，绝不覆盖也不记完成标记。
+- **新增入站动作 `ctx.silentOnly({ reason })`（完整多模态仅静默入站，不唤醒 AI）**（`src/features/ext-inbound-context.ts` + `src/features/ext-capabilities.ts` + `src/gateway/debounce.ts` + `src/transport/inbound.ts`）：
+  - 与 `ctx.silentInto()` 的区别：`silentInto` 在早挂点直接塞纯文本进收件箱、拿不到下载后的多图多模态块且会被未建档会话拦掉；`silentOnly` 照常 `next()` 走完图片/文件/语音下载、多图聚合与 `getOrCreate`，最后在 `handleInbound` 静默写入上下文（空闲且人设已落盘走 `session.append`，忙回合或新会话未落盘走 `agent.inject`，绝不回落 `followup`）。
+  - 聚合窗口（`debounce.ts`）中全员 `silentOnly` 才静默入站；若用户关闭「不唤醒AI」开关后紧接着发一句正常消息进入同一窗口，整窗连同前面的图片说明一起唤醒 AI。与 `forceWake` 冲突时强唤醒优先。
+- **`examples/ext-inbound/switch-watch.mjs` 升级并加入自动铺设白名单**（`src/features/extension-store.ts`）：
+  - 同时支持 `no_wake`（调 `ctx.silentOnly`）与 `web_search`（兼容 `search` / `serach`，按 `ctx.isOwner` 拼「主人/用户打开了联网搜索」）；
+  - 开箱即用（无状态文件默认启用，仍兼容 `/开关监听 关` 写入的 `enabled: false`），先提取 `messageScene.ext` 开关 ID、无开关直接 `next()`（热路径零磁盘 I/O），斜杠命令一律跳过。
+- **PR #155 复审收口（CodeRabbit + Gemini）**：
+  - `inbound.ts` `extSilentOnly` 分支在落盘/注入前先调用 `buildAggregateBlocks` 构建多模态图片块（严禁置 `turnActive`），返回前归还 `qqCooldownRollback.restore()`；
+  - `bootstrap.ts` 将 `seedExampleTools` 前移至 `setupMiddlewares` 之前，消除首次安装/升级时入站扩展晚于首次扫描的窗口；
+  - `menu-seed.ts`（同步 `settings-host.js`）改用严格白名单键校验（顶层仅认 `version`/`menu`，`menu` 仅认 `items`），拒绝 `{ menu: { buttons: [] } }`、`{ version: 1, items: [] }` 等异常形态；若磁盘已有旧版不含 `no_wake`/`silentOnly` 的 `switch-watch.mjs` 则先跳过并告警（不写完成标记）；并发单飞在旧实例因卸载跳过后允许活跃新实例自动补跑；
+  - `debounce.ts` 全静默窗口在回合忙碌时不再绕过 `busyRec.turnActive`（亦不触发 interject），安静等回合结束再落盘；全静默聚合派发前补跑 `downloadFileAttachments` 写入 `downloadedFiles`。
+- **合成消息即时插话能力（洁净室实现）+ 可选主人身份**（`src/session/interject-owner.ts` + `src/session/session-manager.ts` + `src/transport/outbound.ts` + `src/transport/outbound-buffer.ts` + `src/features/ext-outbound.ts` + `src/features/ext-capabilities.ts` + `src/gateway/debounce.ts`）：
+  - 提供四处入口：`SessionManager.interjectToPeer`、出站 `ctx.appendInterject`、统一能力包 `caps.appendInterject` / `caps.interjectTo`、`debounce.injectSynthetic(..., { interject: true })`。
+  - 采用 `agent.steer` → 忙时 `agent.inject` → 闲时 `agent.followup` 阶梯路由；`caps.interjectTo` 严格绑定签发实例与网关代次，会话被回收时自动 `getOrCreate` 重建；`appendInterject` 跟踪 fork 换代后的最新 `rec.agent`。
+  - 支持可选 `{ asOwner?: boolean; ownerOpenid?: string }`：默认 fail-closed 不赋予主人身份；`asOwner: true` 仅从本实例配置的主人白名单 `config.groupAdmin.owners` 解析（缺省取 `owners[0]`，显式 `ownerOpenid` 必须在白名单内，否则拒绝返回 `false`），命中时绑定当前回合 `turnSenderId`（使 `env.user.isOwner === true`，绝不修改 `panelTurnAuthorized`）。
+  - **v3 / v4 终审收口**：抽公共执行器 `executeInterjectOnRecord` 统一三处状态机——严格只认 `turnDispatched` 判忙（`turnActive && !turnDispatched` 入站预占位窗口走 `inject` 不抢跑 `steer`，请求 `asOwner` 时 fail-closed）、宿主抛错完整回滚状态快照、忙降级 `followup` 拒绝 `asOwner`、悬空 `baseAgent` 拒绝投递、QQ 插话进 Web 回合仅置 `interjectLifted`（不刷新 `lastInboundAt`，纯出站反馈不解除）；`SessionManager.getOrCreate` 卸载分支释放句柄前检查 `managersOf()` 防止误杀热重建继任者复用的 `agent`；`inbound.ts` 封死 CWE-73 群聊正文任意本机路径读取、统一 `inferMediaKind` 图片分类、并将 `prepareAggregateBlocks` 加上共享在途 `claimed` 锁（成功提交、失败释放）；`debounce.ts` 补齐按 peer 串行 `peerFlushTail`（串行化 `flush` 与同 peer 即时直放；忙回合 `interjectBatch` 仍在串行前即时执行以保响应）、串行内复查静默忙态、按快照 `qqConsumedHistoryIds` 精确清理群历史（`consumeGroupHistory` 保留下载期间新到达的群消息）、混合私聊与群聊早条文件下载、下载后复查 `disposed`、静默超时不强放、多实例 `injectSynthetic({ interject: true })` 必须指定 `owner`、`silentOnlyReason` 透传及文件按原 URL 匹配且跳过超限文件不替换 URL；`menu-seed.ts` + `settings-host.js` 均严格拒绝显式 `null` 与 `null` 菜单项，并由 `setupMiddlewares` 绑定当前网关实时 `inboundExts` + `isNoWakeEnabled()` 启用态（GET 前与 PUT 前双检，有运行时检查时不再被磁盘旧文件误拦）。

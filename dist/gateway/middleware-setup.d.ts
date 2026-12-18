@@ -21,5 +21,7 @@ pluginCtx?: unknown,
  * ★ 4.2：清理钩子登记器（网关 dispose 时回调）。
  *   `debounceLayer` 的窗口 timer / INJECTORS 条目都是实例级的，热重建不清就会残留。
  */
-onDispose?: (fn: () => void) => void): Promise<void>;
+onDispose?: (fn: () => void) => void): Promise<{
+    isNoWakeConsumerReady: () => boolean;
+}>;
 //# sourceMappingURL=middleware-setup.d.ts.map

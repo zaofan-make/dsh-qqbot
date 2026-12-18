@@ -20,6 +20,12 @@ import type { SlimRuntimeConfig, SlimTone } from '../slim/types.js';
 import { markSlimSession, readSlimBinding, slimSessionFile, slimLegacySessionFile } from '../slim/session-store.js';
 import { deriveSessionIdFromKey } from '../shared/utils.js';
 import { resetTurnState, markTurnDispatched, TURN_STALE_MS } from './turn-activity.js';
+import {
+  normalizeOwnerList,
+  resolveInterjectOwner,
+  executeInterjectOnRecord,
+  type InterjectOptions,
+} from './interject-owner.js';
 import { WEB_DIRECT_ACTOR, normalizeOwners, sessionIdOf } from './web-direct.js';
 
 export { WEB_DIRECT_ACTOR };
@@ -1897,6 +1903,29 @@ export class SessionManager {
         return this.getOrCreate(scope, peerId, senderId, replyTarget, { ...opts, _epochRetry: true } as typeof opts);
       }
       throw new Error(`getOrCreate: 并发换代后当前会话已不存在（${entryEpoch} → ${curEpoch}）key=${key}`);
+    }
+
+    // ★ 2026-12-18（PR #155 复审 Major）：若管理器在 getOrCreate 等待期间已卸载，
+    //   拒绝发布新会话记录；释放句柄前必须确认没有其他活跃管理器已通过宿主注册表复用同一个 agent，
+    //   避免热重建重叠窗口误杀继任者的活跃会话。
+    if (this.disposed) {
+      let adoptedByLiveMgr = false;
+      try {
+        const reg = await import('../features/session-registry.js');
+        const all = typeof reg.managersOf === 'function' ? reg.managersOf() : [];
+        adoptedByLiveMgr = all.some((m) => {
+          if (!m || m === this) return false;
+          const byPeer = typeof m.findByPeer === 'function' ? m.findByPeer(scope, peerId) : undefined;
+          if (byPeer?.agent === agent) return true;
+          const bySid = typeof m.findBySessionId === 'function' ? m.findBySessionId(sessionId) : undefined;
+          return bySid?.agent === agent;
+        });
+      } catch { /* ignore */ }
+      if (handle !== undefined && !adoptedByLiveMgr) {
+        try { agent.cancel({ kind: 'user' }); } catch { /* ignore */ }
+        try { await (record.handle?.dispose?.() ?? Promise.resolve()); } catch { /* ignore */ }
+      }
+      throw new Error(`getOrCreate: SessionManager 已卸载，拒绝发布会话 key=${key}`);
     }
 
     // ★ 4.2：**代次校验通过后**才归档旧档（被判过期的 forceNew 不该动旧档）
@@ -4499,6 +4528,63 @@ export class SessionManager {
       return true;
     } catch (err) {
       this.logger.warn?.(`injectToPeer failed: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+  }
+
+  /** 返回本实例配置的主人 openid 白名单（实时读当前 config，已去重清洗） */
+  getOwners(): string[] {
+    return normalizeOwnerList(this.config.groupAdmin?.owners);
+  }
+
+  /**
+   * 即时插话注入（2026-12-18）：向某会话注入一条合成消息并**在当前回合下一步立即生效**。
+   *   · 优先走宿主 `agent.steer(msg)`（`send(msg, 'next-step', wakeup: true)`：回合进行中在下一步读到；
+   *     若回合已空闲则立即唤醒新回合）；
+   *   · 宿主无 `steer` 且当前回合进行中 → 走 `agent.inject(msg)` 插进下一步；
+   *   · 其余（空闲且无 `steer`）→ 退回 `agent.followup(msg)`（与 `injectToPeer` 一致）。
+   *   · 默认不赋予主人身份（fail-closed）；传 `{ asOwner: true, ownerOpenid? }` 且命中本实例主人白名单时，
+   *     才将当前回合 `turnSenderId` 绑定为对应主人 openid（不改动 `panelTurnAuthorized`）。
+   */
+  async interjectToPeer(
+    scope: ChatScope,
+    peerId: string,
+    text: string,
+    sourceKind?: string,
+    opts?: InterjectOptions,
+  ): Promise<boolean> {
+    if (this.disposed) return false;
+    const key = this.sessionKey(scope, peerId);
+    const record = this.sessions.get(key);
+    if (!record) return false;
+    const t = String(text ?? '').trim();
+    if (!t) return false;
+    const ownerRes = resolveInterjectOwner(this.getOwners(), opts);
+    if (!ownerRes.ok) {
+      this.logger.warn?.(`interjectToPeer rejected: ${ownerRes.reason}`);
+      return false;
+    }
+    try {
+      const message = createUserMessage({
+        content: [{ type: 'text', text: t }],
+        source: (sourceKind && sourceKind !== 'user' ? { kind: sourceKind } : { kind: 'user' }) as never,
+      });
+      const r = executeInterjectOnRecord({
+        agent: record.agent as never,
+        record: record as never,
+        message,
+        ownerId: ownerRes.ownerId,
+        clearWebDirectTurn: (sid) => this.clearWebDirectTurn(sid),
+        liftWebTurnSilent: true,
+      });
+      if (!r.ok) {
+        this.logger.warn?.(`interjectToPeer failed (${key}): ${r.reason}`);
+        return false;
+      }
+      this.logger.info(`interjectToPeer(${r.mode}): ${key} busy=${r.hostBusy} asOwner=${!!ownerRes.ownerId} ok`);
+      return true;
+    } catch (err) {
+      this.logger.warn?.(`interjectToPeer failed: ${err instanceof Error ? err.message : String(err)}`);
       return false;
     }
   }

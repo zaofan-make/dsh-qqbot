@@ -263,7 +263,9 @@ handler 返回 `{ok:false,...}` 会原样透传，其它值包成 `{ok:true, dat
 | 持久化 | `env.store.load()` / `env.store.save(obj)` | 落 `…/data/<你的文件名>.json`，**升级插件不丢** |
 | **进上下文（静默）** | `await env.appendSilent('...')` | **只落上下文、不唤醒**（详见 §4 安全红线） |
 | 进上下文（唤醒） | `await env.appendWake('...')` | 走正常回合唤醒一轮 AI（耗 token）。仅定位当前 bot 实例的会话记录（不跨实例串台），`/new` 换代后陈旧句柄直接返回 `false`；后台/定时唤醒不赋予主人身份（`env.user.isOwner === false`） |
+| **当前会话即时插话** | `await env.appendInterject('...', opts?)` | ★ 2026-12-18。让合成消息在**当前回合下一步**立即生效（不必等整回合结束开下轮）：优先 `agent.steer`（忙时插进下一步，闲时立刻开新回合），无 `steer` 时忙走 `agent.inject`、闲退 `agent.followup`；入站预占位窗口自动避让不抢跑。默认**不赋予主人身份**（fail-closed）；可选传 `{ asOwner: true, ownerOpenid? }` 按本实例主人白名单绑定本回合 `turnSenderId`（使 `env.user.isOwner === true`，不授予 `panelTurnAuthorized`；空白名单、非法 `ownerOpenid` 或会话已回收均返回 `false` 并记 `ext-deliver.log`）。⚠️ `hooks/` 无当前会话，请改用 `caps.interjectTo` |
 | **点名唤醒任意会话** | `await env.caps.wakeTo(scope, peerId, text)` | **不需要「当前会话」**，直接点名唤醒某个群/私聊里的 AI。`scope`=`group`/`c2c`，`peerId`=群 openid / 用户 openid。走正常回合：AI 带着该会话的历史与人设自己作答，回复由宿主发到 QQ。<br>**会话被回收、或宿主重启后活跃表为空时，会自动 `getOrCreate` 重建再注入**，调用方不用管。<br>返回 `true`=已排进该会话的回合；宿主没接/找不到目标=`false`（**不抛错**，调用方自己决定回退）。⚠️ `true` 不等于 QQ 一定送达；跨会话/后台唤醒同样不赋予主人身份。 |
+| **点名即时插话任意会话** | `await env.caps.interjectTo(scope, peerId, text, opts?)` | ★ 2026-12-18。与 `wakeTo` 同口径但不必等下回合：优先 `agent.steer` → 忙时 `agent.inject` → 闲时 `agent.followup`；会话已被空闲回收时自动 `getOrCreate` 重建再插话；严格绑定签发实例（跨实例绝不串台）；支持 `{ asOwner: true, ownerOpenid? }` 按本实例主人白名单赋予本回合主人身份（默认 `false`；失败留痕 `ext-deliver.log` 不抛） |
 | **点名静默注入任意会话** | `await env.caps.silentTo(scope, peerId, text)` | **不需要「当前会话」**，向指定活跃 QQ 会话（`group`/`c2c`）静默写入一条上下文消息，**不唤醒 LLM、不消耗 token**。内部走 `safeAppendUserMessage`（等回合空闲再 `session.append`，回合忙或人设未落盘自动降级 `agent.inject` 排队）。找不到活跃会话或失败返回 `false` 并记 `noteDeliver('silentTo', false, err)`。 |
 | **订阅 QQ 网关事件** | `const off = env.caps.onGatewayEvent(types, (eventType, data) => …)` | 订阅本实例收到的 QQ 网关 `rawEvent`（如 `'GROUP_MEMBER_ROLE_CHANGE'`、`['GROUP_BOT_PERMISSION_CHANGE', 'GROUP_BOT_RECV_SCOPE_CHANGE']` 或 `'*'` 订阅全部）。⚠️ 仅转发网关生命周期/管理类 `rawEvent`，**不包含普通消息事件**（`C2C_MESSAGE_CREATE` / `GROUP_AT_MESSAGE_CREATE` 走 SDK 中间件链，监听消息或私聊菜单开关请用 `inbound/*.mjs`）。返回幂等退订函数 `off()`；在 `hooks/*.mjs` 中调用会自动绑进 `registerDispose`；在 `tools/`、`commands/`、`inbound/` 等非 hook 扩展中使用时**调用方应在用完后主动调用 `off()`**（插件同时按当前网关代次统一兜底回收并设单实例 128 条监听上限）。多实例按 `settingsNs` 严格隔离（共享 `dataRoot` 也不串台），回调同步抛错或异步 reject 均自动隔离并写入 `ext-deliver.log`。 |
 | **切换插话 / 排队（专注 or 边聊边干）** | `await env.caps.setBusySendMode(mode, opts?)` / `await env.caps.getBusySendMode(opts?)` | ★ 2026-12-18。按会话覆盖设置页「繁忙时的发送行为」：`'queue'` = 专注（AI 回合进行中的新消息攒到本回合结束再处理）、`'interject'` = 边聊边干（聚合后插进当前回合下一步）、`null` = 清除覆盖回到设置页。`opts`：`scope` / `peerId`（缺省当前会话，**钩子里必须显式传**）、`ttlMs`（有限正数，≥1 秒后自动失效；传 0 / 负数 / NaN 直接返回 `false`）、`untilTurnEnd`（当前或下一个回合结束时自动失效；未同时给 `ttlMs` 时另带 20 分钟兜底过期）。只作用于签发能力包的实例（显式 `settingsNs` 未命中即失败，不借用别的实例）；覆盖只存内存，重启/热重建即回到设置页配置。依赖「消息聚合」开启：`queue` 覆盖在 AI 回合进行中同样会拦下「@ 秒回」和「静默 0 秒」两条立即放行捷径；聚合关闭、或回合卡住超过 3 分钟防堵放行时，宿主限制下仍会插话。`getBusySendMode()` 返回 `{ mode, source: 'override' \| 'config', expiresAt?, untilTurnEnd?, by? }`。失败返回 `false` / `undefined` 并记 `ext-deliver.log`，不抛。 |
@@ -811,8 +813,11 @@ ctx.caps.inbound.annihilate({reason})      // 不调 next()：这条不进群历
 ctx.caps.inbound.rewrite({text,reason})    // 换掉正文（早挂点连历史一起换）
 ctx.caps.inbound.forceWake({reason})       // 跳过 @门控 / 价值评分 / 群冷却
                                            //   ⚠️ 只是"必进"，不代表她一定会说话
+ctx.caps.inbound.silentOnly({reason})      // ★ 2026-12-18 仅静默入站（不唤醒 AI）：照常调 next() 走完图片下载/
+                                           //   多模态组包/引用解析/会话建档，最后静默写入上下文不触发 followup
+                                           //   （支持纯图、多图、主人消息、未建档会话；与 forceWake 冲突时强唤醒优先）
 ctx.caps.inbound.decide({mention:'ignore'|'force', reason})   // 覆盖 @ 判定
-ctx.caps.inbound.silentInto(text?)         // 内容进 AI 上下文、不唤醒（走宿主 agent.inject）
+ctx.caps.inbound.silentInto(text?)         // 立刻把文本塞进当前会话收件箱、不唤醒（纯文本、不走下游媒体下载）
 ctx.caps.inbound.switchPermissionPreset(name)  // ★ 2026-11-30 切本会话权限档（与 /perm 同底层）
                                            //   档名：read-only / workspace-write / danger-full-access
                                            //   失败返回 {ok:false,msg}，**不抛**；坐标由插件绑定
@@ -1155,11 +1160,12 @@ if (ctx.reattach) return next();   // 这是别人回合末的产物，别再收
 `ctx.logger.warn` 就是最典型的例子：调用写得再漂亮，实际打在 noop 上，你什么也不会知道。
 `logger.warn`
 
-### 6.3 九个能力（v1.13.25 起全部可用）
+### 6.3 十个能力（v1.13.25 起九个，`appendInterject` 2026-12-18 新增）
 
 | 能力 | 语义 | 缺省时 |
 |---|---|---|
 | `appendWake(text)` | 唤醒模型处理一条新消息（**走正常回合，dsh 会先补人设**）→ `Promise<boolean>`，**只有明确返回 `true` 才算成功** | `undefined`（挂载点拿不到 agent 时） |
+| `appendInterject(text, opts?)` | ★ 2026-12-18。当前回合**即时插话反馈**（优先 `agent.steer` → 忙时 `agent.inject` → 空闲退回 `appendWake`），适合出站拦截/风格校验后立刻在当前回合下一步告知模型修正。可选传 `{ asOwner: true, ownerOpenid? }` 按主人白名单赋予本回合主人身份（默认 `false`） | 同上 |
 | `appendSilent(text)` | 只落上下文、**不唤醒**（不产生回合、不烧 token） | 同上 |
 | `api(path)` | 官方 API（`GET`），返回 `{ok, data}` 或 `{ok:false, err:{code,human}}` | `undefined`（没配 apiCall） |
 | `emit(text)` | 发一条**纯文本**：优先 `sendText`，宿主没有就降级 `markdown` | 始终可用 |
@@ -1533,16 +1539,20 @@ LLM 该主动调用才做事        → tools/
 ```
 
 写之前建议先读 `examples/` 下对应目录的示例（插件首次启动会**自动铺一份**到你的扩展目录；
-`examples/ext-inbound/` 里只有 `no-wake-on-child-quote.mjs` 和 `wake-permission.mjs`
-（后者默认关着）会自动铺，`class-advisor.mjs` 那种**会真删消息/真封人**的示例要自己拷）。
+`examples/ext-inbound/` 里只有 `no-wake-on-child-quote.mjs`、`wake-permission.mjs`（默认关着）
+和 `switch-watch.mjs`（配合 Bot ready 自动铺设的「不唤醒AI / 联网搜索」私聊菜单开关，未拨开关时零干预）
+会自动铺，`class-advisor.mjs` 那种**会真删消息/真封人**的示例要自己拷）。
 
 > ⚠️ **自动铺设只补不存在的文件**：你目录里已有同名文件时**不会覆盖**。所以**升级拿不到示例的新版** ——
-> 想用新版请手动从 `examples/` 拷过去（先备份改过的那份）。全新文件名的示例升级会自动铺进来。
+> 想用新版请先备份自己改过的那份，再手动从 `examples/` 拷过去。全新文件名的示例升级会自动铺进来。
+> 特别提醒：若你此前按旧文档安装过旧版 `switch-watch.mjs`（不含 `no_wake` / `silentOnly`），升级后 Bot `ready` 会检测到已装载处理器不支持静默开关并**跳过自动铺设两个默认私聊菜单开关**；请先备份并覆盖更新为新版 `examples/ext-inbound/switch-watch.mjs`。注意：`/tools-reload` 仅热重载入站处理器，不会重新触发已跳过的菜单铺设；要自动补铺菜单，更新后请重启机器人并等待连接成功（重新触发 `ready`）。
 
 ---
 
 ## 10. 变更记录（契约相关）
 
+- **2026-12-18（合成消息即时插话能力 + 可选主人身份）**：新增 `env.appendInterject(text, opts?)`、`env.caps.interjectTo(scope, peerId, text, opts?)`、出站扩展 `ctx.appendInterject(text, opts?)` 以及 `injectSynthetic(..., { interject: true, asOwner?, ownerOpenid? })`。采用 `agent.steer` → 忙时 `agent.inject` → 闲时 `agent.followup` 阶梯路由，使合成消息能在当前回合下一步立即生效；默认 fail-closed 不赋予主人身份，显式传 `{ asOwner: true, ownerOpenid? }` 且命中本实例主人白名单时可绑定当前回合 `turnSenderId`（`env.user.isOwner === true`，不改 `panelTurnAuthorized`）。
+- **2026-12-18（连接自动铺设私聊默认菜单开关 + `ctx.silentOnly` + `switch-watch.mjs` 入白名单）**：① 新增入站动作 `ctx.silentOnly({ reason })`（`ctx.caps.inbound.silentOnly`）：照常 `next()` 走完多图/文件/语音/引用与会话建档，最后静默写入上下文（空闲已有会话走 `session.append`，忙/未建档会话走 `agent.inject`），绝不唤醒 AI；② Bot `ready` 时自动一次性为未满且未配置过本插件开关的机器人铺设两个私聊底部菜单开关（`不唤醒AI`=`no_wake`、`联网搜索`=`web_search`），含本地一次生效标记与跨设备线上 ID 去重；③ `examples/ext-inbound/switch-watch.mjs` 升级同时支持「不唤醒AI」与「联网搜索」并加入自动铺设白名单（开箱即用，未拨开关零干预）。
 - **2026-12-18（插话 / 排队扩展接口）**：新增 `caps.setBusySendMode(mode, opts?)` / `caps.getBusySendMode(opts?)` —— 扩展可按会话、按任务切换 AI 忙碌时的新消息策略（`queue` 专注 / `interject` 边聊边干 / `null` 恢复设置页），支持 `ttlMs` 与 `untilTurnEnd` 自动失效；严格绑定签发实例，覆盖仅存内存。
 - **2026-12-18**：**私聊底部菜单「开关」扩展案例 + DSH Web 直发主人判定 + 多实例热重载修复** —— ① §3 新增「私聊底部菜单 `type: 'switch'` 开关监听 + 前缀注入」双件套实测案例（含实测机制：开关不发独立事件而是附带在后续消息的驼峰 `messageScene.ext` 中，以及早挂点 `ctx.rewrite` 必须跳过斜杠命令）；② §2 澄清 `caps.onGatewayEvent` 仅收 `rawEvent` 生命周期事件（消息事件走 `inbound/*.mjs`），并注明 DSH 宿主 WebUI 直发（`user-rpc`）回合已放行 `env.user.isOwner === true`；③ 修复多实例下 `/tools-reload` 与设置页 `ext-toggle` 漏传 `dataRoot` 导致入站/出站扩展不热重载的 Bug。
 - **2026-12-17**：**内联键盘列数上限更新（5×5 → 5×10）** —— 真机实测 QQ 已将内联键盘每行上限放宽至 **10 列**（总行数仍为 ≤ 5 行，合计最多 50 键）；同步放宽插件 `botplay` / 卡片编辑器 / 提问卡片与 `40034029` 提示至 5×10，并标注 **10 列时按钮宽度极窄会截断文字，每键建议仅填 1 个字**。

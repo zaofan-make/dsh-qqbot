@@ -376,12 +376,15 @@ export function seedExampleTools(dataRoot, logger) {
             //   它 import `../tools/session_create.mjs`（同批铺进 tools/），所以两者必须一起发版。
             ['../../examples/ext-commands/', join(dataRoot, EXT_COMMANDS_SUBDIR)],
             // 入站这套**按文件名白名单铺**（不能整目录搬 —— `class-advisor.mjs` 会真删消息、真封人）。
-            //   白名单里每个都必须满足：**铺下去默认不会动手**。
+            //   白名单里每个都必须满足：**铺下去在用户未主动触发时不会动手**。
             //   · no-wake-on-child-quote.mjs —— 只在"引用一条子会话转发消息"时改一下 @ 判定，不改内容、不写状态；
             //   · wake-permission.mjs —— 2026-11-30 主人定"加呗，不是有内置开关吗"：
             //       它有面板第一项 `enabled` 且**默认 false**，装上后不点开关完全不动权限；
             //       它会改会话权限档，所以比上面那个"重"，但开关兜住了（铺设纪律仍是只补不覆盖）。
-            ['../../examples/ext-inbound/', join(dataRoot, EXT_INBOUND_SUBDIR), ['no-wake-on-child-quote.mjs', 'wake-permission.mjs']],
+            //   · switch-watch.mjs —— 2026-12-18 主人定：配合 Bot ready 自动铺设的私聊底部菜单两个开关
+            //       （`不唤醒AI` = `no_wake` / `联网搜索` = `web_search`），仅在用户手动拨开开关且消息带
+            //       `<switch_id>=1` 时生效；未拨开开关时零干预。
+            ['../../examples/ext-inbound/', join(dataRoot, EXT_INBOUND_SUBDIR), ['no-wake-on-child-quote.mjs', 'wake-permission.mjs', 'switch-watch.mjs']],
             // ⚠️ 注意：`examples/ext-ui/` **不走这里** —— 它要分两个源铺
             //   （slot=settings → profile 级、slot=dock → 数据根），
             //   由 features/ext-ui-seed.ts 的 installExtUi() 单独处理，见 apply()。

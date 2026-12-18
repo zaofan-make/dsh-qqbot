@@ -48,6 +48,11 @@ import type { Logger } from '../types.js';
 import { canSilentlyAppend } from '../session/surface-guard.js';
 import { selfRestart } from '../commands/exit.js';
 import { markTurnDispatched } from '../session/turn-activity.js';
+import {
+  resolveInterjectOwner,
+  executeInterjectOnRecord,
+  type InterjectOptions,
+} from '../session/interject-owner.js';
 import { SettingsReader } from '../model/settings-reader.js';
 import { nsPathsOf, DEFAULT_NS } from './ns-guard.js';
 import { dshHomePath, resolveProfileName } from '../shared/utils.js';
@@ -109,8 +114,13 @@ export interface ExtCapsDeps {
   /** 当前会话的发送器与目标（没有 = 发送类能力不可用） */
   sender?: ExtSenderLike;
   replyTarget?: unknown;
-  /** 当前会话的 agent（appendSilent / appendWake 用） */
-  agent?: { session?: unknown; followup?: (msg: unknown) => unknown } | undefined;
+  /** 当前会话的 agent（appendSilent / appendWake / appendInterject 用） */
+  agent?: {
+    session?: unknown;
+    steer?: (msg: unknown) => unknown;
+    inject?: (msg: unknown) => unknown;
+    followup?: (msg: unknown) => unknown;
+  } | undefined;
   /**
    * ★ **按会话标识唤醒 AI**（钩子专用）。`wakeTo(scope, peerId, text)`：
    *   `scope` = `"group" | "c2c"`；`peerId` = 群 openid / 用户 openid。
@@ -253,6 +263,13 @@ export interface ExtInboundCaps {
   rewrite(opts?: { text?: string; reason?: string }): boolean;
   /** 强制入站：跳过 @门控 / 价值评分 / 群冷却（不等于"她一定会说话"） */
   forceWake(opts?: { reason?: string }): boolean;
+  /**
+   * 仅静默入站（不唤醒 AI，2026-12-18 新增）：
+   *   消息照常走完媒体下载 / 多图多模态组包 / 会话恢复，最后静默写入 AI 上下文（`session.append` 或忙/新会话走 `agent.inject`），
+   *   **不触发 `followup` 唤醒 AI**。适合「不唤醒AI」开关：连续发图和说明后，等关闭开关再一并唤醒。
+   *   ⚠️ 与 `forceWake` 同时出现时，强唤醒优先于静默。
+   */
+  silentOnly(opts?: { reason?: string }): boolean;
   /** 覆盖 @ 判定（晚挂点；早挂点会被拒绝 + 告警） */
   decide(opts?: { mention?: 'ignore' | 'force'; reason?: string }): boolean;
   /** 静默进上下文：内容进 AI 上下文、**不唤醒**（走宿主 agent.inject，不拆 tool 配对） */
@@ -487,6 +504,14 @@ export interface ExtCapabilities {
   appendSilent(text: string): Promise<boolean>;
   appendWake(text: string): Promise<boolean>;
   /**
+   * ★ 2026-12-18：**当前会话即时插话**（让合成消息在当前回合下一步立即生效，而不必等下回合）。
+   *   · 优先 `agent.steer`（忙时插进下一步，空闲时立即开新回合）；
+   *   · 宿主无 `steer` 且当前忙 → `agent.inject`；空闲且无 `steer` → 退回 `agent.followup`。
+   *   · 默认不赋予主人身份；传 `{ asOwner: true, ownerOpenid? }` 且命中本实例主人白名单时，绑定本回合 `turnSenderId`（`env.user.isOwner === true`，不改 `panelTurnAuthorized`）。
+   *   · 失败写入 `ext-deliver.log` 并返回 `false`（不抛）。
+   */
+  appendInterject(text: string, opts?: InterjectOptions): Promise<boolean>;
+  /**
    * ★ **唤指定会话的 AI**（钩子 / 定时任务专用）。
    * @param scope `"group"` 群 / `"c2c"` 私聊
    * @param peerId 群 openid 或 用户 openid
@@ -494,6 +519,12 @@ export interface ExtCapabilities {
    * @returns 已投递 = true；目标会话不存在 / 宿主没接这能力 = false（不抛错）
    */
   wakeTo(scope: string, peerId: string, text: string): Promise<boolean>;
+  /**
+   * ★ 2026-12-18：**点名向指定会话即时插话**（工具 / 命令 / 钩子 / 入站扩展通用，严格绑定本实例）。
+   *   · 与 `wakeTo` 的区别：`wakeTo` 走 `followup` 排下一回合；`interjectTo` 优先 `agent.steer`（忙时直接插进当前回合下一步，空闲时立刻开新回合），无 `steer` 时忙走 `inject`、闲走 `followup`。
+   *   · 目标会话已被空闲回收时自动重建再投递；跨实例绝不串台；支持可选 `{ asOwner: true, ownerOpenid? }` 按本实例主人白名单赋予主人身份；失败留痕到 `ext-deliver.log`（不抛）。
+   */
+  interjectTo(scope: string, peerId: string, text: string, opts?: InterjectOptions): Promise<boolean>;
   /**
    * ★ **向指定 QQ 会话静默注入上下文**（回合安全、不唤醒 LLM、不额外消耗 token）。
    * @param scope `"group"` 群 / `"c2c"` 私聊
@@ -1300,6 +1331,106 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
       return false;
     },
     /**
+     * ★ 2026-12-18：当前会话即时插话（复用 executeInterjectOnRecord：仅看 turnDispatched 判忙、
+     *   预占位窗口走 inject 不抢跑、异常回滚状态、支持可选 `{ asOwner, ownerOpenid }`）。
+     */
+    appendInterject: async (text: string, opts?: InterjectOptions): Promise<boolean> => {
+      try {
+        const t = String(text ?? '').trim();
+        if (!t) { noteDeliver('appendInterject', false, new Error('text 为空')); return false; }
+        if (issuedGatewayOwner !== undefined && !isGatewayOwnerActive(issuedGwScope, issuedGatewayOwner)) {
+          noteDeliver('appendInterject', false, new Error('网关已热重建或卸载，旧能力包已失效'));
+          return false;
+        }
+        const baseAgent = deps.agent as {
+          steer?: (m: unknown) => void;
+          inject?: (m: unknown) => void;
+          followup?: (m: unknown) => void;
+        } | undefined;
+        if (!baseAgent) { noteDeliver('appendInterject', false, new Error('当前无会话 agent')); return false; }
+
+        type RecLike = {
+          agent?: { steer?: (m: unknown) => void; inject?: (m: unknown) => void; followup?: (m: unknown) => void };
+          sessionId?: string;
+          turnActive?: boolean;
+          turnActiveAt?: number;
+          turnDispatched?: boolean;
+          turnSenderId?: string;
+          panelTurnAuthorized?: boolean;
+          turnOrigin?: 'qq' | 'external';
+          interjectLifted?: boolean;
+          turnStartAt?: number;
+          lastInboundAt?: number;
+          lastActivity?: number;
+        };
+        const sc = String(deps.scope ?? '').trim();
+        const pid = String(deps.peerId ?? '').trim();
+        const hasCoord = sc !== '' || pid !== '';
+        let rec: RecLike | undefined;
+        let ownMgr: {
+          findByPeer?: (s: never, id: string) => unknown;
+          clearWebDirectTurn?: (sid: string | undefined) => void;
+          getOwners?: () => string[];
+        } | undefined;
+
+        if (hasCoord) {
+          if ((sc !== 'group' && sc !== 'c2c') || !pid) {
+            noteDeliver('appendInterject', false, new Error(`会话坐标非法 scope=${sc || '(空)'} peerId=${pid || '(空)'}`));
+            return false;
+          }
+          ownMgr = (await resolveOwnManager()) as typeof ownMgr;
+          if (issuedGatewayOwner !== undefined && !isGatewayOwnerActive(issuedGwScope, issuedGatewayOwner)) {
+            noteDeliver('appendInterject', false, new Error('网关已热重建或卸载，旧能力包已失效'));
+            return false;
+          }
+          if (!ownMgr || typeof ownMgr.findByPeer !== 'function') {
+            noteDeliver('appendInterject', false, new Error('找不到本实例的会话管理器（可能已停用/卸载），拒绝向悬空 agent 投递'));
+            return false;
+          }
+          rec = ownMgr.findByPeer(sc as never, pid) as RecLike | undefined;
+          if (!rec) {
+            noteDeliver('appendInterject', false, new Error(`当前会话已关闭或被回收 (${sc}:${pid})，拒绝向悬空 agent 投递`));
+            return false;
+          }
+        }
+
+        const liveOwners = typeof ownMgr?.getOwners === 'function' ? ownMgr.getOwners() : deps.owners;
+        const ownerRes = resolveInterjectOwner(liveOwners, opts);
+        if (!ownerRes.ok) {
+          noteDeliver('appendInterject', false, new Error(ownerRes.reason));
+          return false;
+        }
+        const ownerId = ownerRes.ownerId;
+        let targetAgent = baseAgent;
+        if (rec?.agent && rec.agent !== baseAgent) {
+          targetAgent = rec.agent;
+        }
+        const matchedRec = rec && (!rec.agent || rec.agent === targetAgent) ? rec : undefined;
+        if (ownerId && !matchedRec) {
+          noteDeliver('appendInterject', false, new Error('无法定位可绑定的会话记录，拒绝以主人身份插话'));
+          return false;
+        }
+        const msg = createUserMessage({ content: [{ type: 'text', text: t }], source: { kind: 'user' } });
+        const r = executeInterjectOnRecord({
+          agent: targetAgent,
+          record: matchedRec,
+          message: msg,
+          ownerId,
+          clearWebDirectTurn: (sid) => ownMgr?.clearWebDirectTurn?.(sid),
+          liftWebTurnSilent: true,
+        });
+        if (!r.ok) {
+          noteDeliver('appendInterject', false, new Error(r.reason));
+          return false;
+        }
+        return true;
+      } catch (err) {
+        warn('appendInterject', err);
+        noteDeliver('appendInterject', false, err);
+        return false;
+      }
+    },
+    /**
      * ★ 2026-11-05（主人定）：把**当前回合**标记为 QQ 回合。
      *
      * 为什么需要：扩展作者可能不用 `caps.wakeTo()`，而是**直接调宿主底层 API**注入消息
@@ -1433,6 +1564,75 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
         if (!m) return false;
         return (await m.injectToPeer(sc as never, pid, t, 'user')) === true;
       } catch (err) { warn('wakeTo(registry)', err); return false; }
+    },
+    /**
+     * ★ 2026-12-18：点名向指定会话即时插话（严格绑定本实例，绝不跨实例；支持可选 `{ asOwner, ownerOpenid }`）。
+     */
+    interjectTo: async (scope: string, peerId: string, text: string, opts?: InterjectOptions): Promise<boolean> => {
+      try {
+        const t = String(text ?? '').trim();
+        const sc = scope === 'group' || scope === 'c2c' ? scope : '';
+        const pid = String(peerId ?? '').trim();
+        if (!t || !sc || !pid) {
+          noteDeliver('interjectTo', false, new Error(`参数非法 scope=${String(scope)} peerId=${pid || '(空)'} textLen=${t.length}`));
+          return false;
+        }
+        if (issuedGatewayOwner !== undefined && !isGatewayOwnerActive(issuedGwScope, issuedGatewayOwner)) {
+          noteDeliver('interjectTo', false, new Error('网关已热重建或卸载，旧能力包已失效'));
+          return false;
+        }
+        const m = (await resolveOwnManager()) as {
+          findByPeer?: (s: 'group' | 'c2c', p: string) => unknown;
+          getOrCreate?: (s: 'group' | 'c2c', p: string, sender: string, target: { scope: 'group' | 'c2c'; targetId: string }) => Promise<unknown>;
+          getOwners?: () => string[];
+          interjectToPeer?: (s: 'group' | 'c2c', p: string, txt: string, src?: string, iOpts?: InterjectOptions) => Promise<boolean>;
+          injectToPeer?: (s: 'group' | 'c2c', p: string, txt: string, src?: string) => Promise<boolean>;
+        } | undefined;
+        if (issuedGatewayOwner !== undefined && !isGatewayOwnerActive(issuedGwScope, issuedGatewayOwner)) {
+          noteDeliver('interjectTo', false, new Error('网关已热重建或卸载，旧能力包已失效'));
+          return false;
+        }
+        if (!m) {
+          noteDeliver('interjectTo', false, new Error('找不到本实例的会话管理器（可能已停用/卸载）'));
+          return false;
+        }
+        const liveOwners = typeof m.getOwners === 'function' ? m.getOwners() : deps.owners;
+        const ownerRes = resolveInterjectOwner(liveOwners, opts);
+        if (!ownerRes.ok) {
+          noteDeliver('interjectTo', false, new Error(ownerRes.reason));
+          return false;
+        }
+        if (opts?.asOwner === true && typeof m.interjectToPeer !== 'function') {
+          noteDeliver('interjectTo', false, new Error('会话管理器不支持 interjectToPeer，无法以主人身份插话'));
+          return false;
+        }
+        if (typeof m.findByPeer === 'function' && !m.findByPeer(sc, pid) && typeof m.getOrCreate === 'function') {
+          try {
+            await m.getOrCreate(sc, pid, pid, { scope: sc, targetId: pid });
+          } catch (err) {
+            warn('interjectTo(create)', err);
+            noteDeliver('interjectTo', false, err);
+            return false;
+          }
+          // ★ 2026-12-18（PR #155 复审 Major）：getOrCreate 跨 await 完成后必须重查网关代次，
+          //   避免重建期间网关卸载后旧能力包仍继续向旧管理器投递。
+          if (issuedGatewayOwner !== undefined && !isGatewayOwnerActive(issuedGwScope, issuedGatewayOwner)) {
+            noteDeliver('interjectTo', false, new Error('会话重建期间网关已热重建或卸载，旧能力包已失效'));
+            return false;
+          }
+        }
+        const ok = typeof m.interjectToPeer === 'function'
+          ? (await m.interjectToPeer(sc, pid, t, 'user', opts)) === true
+          : typeof m.injectToPeer === 'function'
+            ? (await m.injectToPeer(sc, pid, t, 'user')) === true
+            : false;
+        if (!ok) noteDeliver('interjectTo', false, new Error(`投递失败 ${sc}:${pid}`));
+        return ok;
+      } catch (err) {
+        warn('interjectTo', err);
+        noteDeliver('interjectTo', false, err);
+        return false;
+      }
     },
     silentTo: async (scope: string, peerId: string, text: string): Promise<boolean> => {
       let t = '';

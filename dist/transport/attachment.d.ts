@@ -3,10 +3,14 @@ import type { Logger, RawAttachment } from '../types.js';
 export interface DownloadedFile {
     /** 原始文件名（用于与消息附件关联） */
     filename: string;
+    /** 原始附件 URL（用于同名文件精确一对一关联，避免两个同名附件互相串路径） */
+    url?: string;
     /** 本地绝对路径 */
     localPath: string;
     /** 相对 cwd 的显示路径（@提及 / 工具访问用） */
     displayPath: string;
+    /** 是否确实已下载落盘；因超大小限制跳过时为 false（调用方应保留原 URL 而不替换为不存在路径） */
+    downloaded?: boolean;
 }
 /**
  * 安全下载：仅 HTTPS + SSRF 防护 + 大小上限 + 超时，返回下载字节数。

@@ -20,6 +20,10 @@ export interface InboundExtension {
     onWake?: WakeHook;
     /** 可选：模块导出的 `dispose()`，插件卸载时调用 */
     dispose?: () => unknown;
+    /** 本扩展是否实际支持消费私聊菜单 `no_wake` 静默开关（装载时判定，供 Bot ready 自动铺设前确认） */
+    supportsNoWake?: boolean;
+    /** 可选：运行时检查该 `no_wake` 消费者当前是否处于启用状态（如 switch-watch.json 的 enabled:false） */
+    isNoWakeActive?: () => boolean;
 }
 /** 一次装载的汇总 */
 export interface InboundLoadResult {
@@ -263,6 +267,16 @@ export declare function configureInboundWakeRunner(owner: object, fn?: (wake: Wa
 export declare function clearInboundWakeRunner(owner: object): void;
 /** 诊断：当前登记了几个（`WeakMap` 查不了长度，只能给计数） */
 export declare function wakeRunnerCountOf(): number;
+/**
+ * 检查给定的入站扩展列表（绑定当前网关实际运行的 `inboundExts`）中是否存在**已装载且当前启用**的 `no_wake` 消费者。
+ */
+export declare function hasActiveNoWakeInList(list: readonly InboundExtension[] | undefined): boolean;
+/**
+ * 确认本数据根当前**实际已装载且处于启用态**的入站扩展里，是否存在支持 `no_wake`（静默不唤醒）开关的处理器。
+ * 供 Bot `ready` 自动铺设私聊默认菜单前校验：若用户停用了 `switch-watch.mjs`、复制失败、或换了新版文件却未重载，
+ * 均返回 `false` 跳过铺设（不覆盖用户停用配置，也不写本地完成标记）。
+ */
+export declare function hasActiveNoWakeConsumer(dataRoot: string): boolean;
 /** 按**实例对象**跑一遍登记的 onWake 扩展；没登记（=没装扩展点/已卸载）直接返回空结果 */
 export declare function runWakeHooks(owner: object, wake: WakeContext): Promise<WakeRunResult>;
 /**

@@ -40,6 +40,7 @@
  */
 import { type SegmentItem, type SegmentSnapshot } from './segment-ledger.js';
 import type { Logger } from '../types.js';
+import { type InterjectOptions } from '../session/interject-owner.js';
 import { type SessionPromptEntry } from './session-prompt-store.js';
 /** 媒体类型（与 sender.sendMedia 的 kind 对齐） */
 export type ExtMediaKind = 'image' | 'voice' | 'video' | 'file';
@@ -99,9 +100,11 @@ export interface ExtCapsDeps {
     /** 当前会话的发送器与目标（没有 = 发送类能力不可用） */
     sender?: ExtSenderLike;
     replyTarget?: unknown;
-    /** 当前会话的 agent（appendSilent / appendWake 用） */
+    /** 当前会话的 agent（appendSilent / appendWake / appendInterject 用） */
     agent?: {
         session?: unknown;
+        steer?: (msg: unknown) => unknown;
+        inject?: (msg: unknown) => unknown;
         followup?: (msg: unknown) => unknown;
     } | undefined;
     /**
@@ -250,6 +253,15 @@ export interface ExtInboundCaps {
     }): boolean;
     /** 强制入站：跳过 @门控 / 价值评分 / 群冷却（不等于"她一定会说话"） */
     forceWake(opts?: {
+        reason?: string;
+    }): boolean;
+    /**
+     * 仅静默入站（不唤醒 AI，2026-12-18 新增）：
+     *   消息照常走完媒体下载 / 多图多模态组包 / 会话恢复，最后静默写入 AI 上下文（`session.append` 或忙/新会话走 `agent.inject`），
+     *   **不触发 `followup` 唤醒 AI**。适合「不唤醒AI」开关：连续发图和说明后，等关闭开关再一并唤醒。
+     *   ⚠️ 与 `forceWake` 同时出现时，强唤醒优先于静默。
+     */
+    silentOnly(opts?: {
         reason?: string;
     }): boolean;
     /** 覆盖 @ 判定（晚挂点；早挂点会被拒绝 + 告警） */
@@ -532,6 +544,14 @@ export interface ExtCapabilities {
     appendSilent(text: string): Promise<boolean>;
     appendWake(text: string): Promise<boolean>;
     /**
+     * ★ 2026-12-18：**当前会话即时插话**（让合成消息在当前回合下一步立即生效，而不必等下回合）。
+     *   · 优先 `agent.steer`（忙时插进下一步，空闲时立即开新回合）；
+     *   · 宿主无 `steer` 且当前忙 → `agent.inject`；空闲且无 `steer` → 退回 `agent.followup`。
+     *   · 默认不赋予主人身份；传 `{ asOwner: true, ownerOpenid? }` 且命中本实例主人白名单时，绑定本回合 `turnSenderId`（`env.user.isOwner === true`，不改 `panelTurnAuthorized`）。
+     *   · 失败写入 `ext-deliver.log` 并返回 `false`（不抛）。
+     */
+    appendInterject(text: string, opts?: InterjectOptions): Promise<boolean>;
+    /**
      * ★ **唤指定会话的 AI**（钩子 / 定时任务专用）。
      * @param scope `"group"` 群 / `"c2c"` 私聊
      * @param peerId 群 openid 或 用户 openid
@@ -539,6 +559,12 @@ export interface ExtCapabilities {
      * @returns 已投递 = true；目标会话不存在 / 宿主没接这能力 = false（不抛错）
      */
     wakeTo(scope: string, peerId: string, text: string): Promise<boolean>;
+    /**
+     * ★ 2026-12-18：**点名向指定会话即时插话**（工具 / 命令 / 钩子 / 入站扩展通用，严格绑定本实例）。
+     *   · 与 `wakeTo` 的区别：`wakeTo` 走 `followup` 排下一回合；`interjectTo` 优先 `agent.steer`（忙时直接插进当前回合下一步，空闲时立刻开新回合），无 `steer` 时忙走 `inject`、闲走 `followup`。
+     *   · 目标会话已被空闲回收时自动重建再投递；跨实例绝不串台；支持可选 `{ asOwner: true, ownerOpenid? }` 按本实例主人白名单赋予主人身份；失败留痕到 `ext-deliver.log`（不抛）。
+     */
+    interjectTo(scope: string, peerId: string, text: string, opts?: InterjectOptions): Promise<boolean>;
     /**
      * ★ **向指定 QQ 会话静默注入上下文**（回合安全、不唤醒 LLM、不额外消耗 token）。
      * @param scope `"group"` 群 / `"c2c"` 私聊

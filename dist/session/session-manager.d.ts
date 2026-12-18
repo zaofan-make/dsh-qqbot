@@ -1,3 +1,4 @@
+import { type InterjectOptions } from './interject-owner.js';
 import { WEB_DIRECT_ACTOR } from './web-direct.js';
 export { WEB_DIRECT_ACTOR };
 /** 繁忙时新消息策略：queue = 排队等本回合结束（专注）；interject = 插进当前回合下一步（边聊边干） */
@@ -557,6 +558,18 @@ export declare class SessionManager {
      * 会话当前不在(被回收/未建立)→ 返回 false, 由调用方决定(计数/跳过)。
      */
     injectToPeer(scope: ChatScope, peerId: string, text: string, sourceKind?: string): Promise<boolean>;
+    /** 返回本实例配置的主人 openid 白名单（实时读当前 config，已去重清洗） */
+    getOwners(): string[];
+    /**
+     * 即时插话注入（2026-12-18）：向某会话注入一条合成消息并**在当前回合下一步立即生效**。
+     *   · 优先走宿主 `agent.steer(msg)`（`send(msg, 'next-step', wakeup: true)`：回合进行中在下一步读到；
+     *     若回合已空闲则立即唤醒新回合）；
+     *   · 宿主无 `steer` 且当前回合进行中 → 走 `agent.inject(msg)` 插进下一步；
+     *   · 其余（空闲且无 `steer`）→ 退回 `agent.followup(msg)`（与 `injectToPeer` 一致）。
+     *   · 默认不赋予主人身份（fail-closed）；传 `{ asOwner: true, ownerOpenid? }` 且命中本实例主人白名单时，
+     *     才将当前回合 `turnSenderId` 绑定为对应主人 openid（不改动 `panelTurnAuthorized`）。
+     */
+    interjectToPeer(scope: ChatScope, peerId: string, text: string, sourceKind?: string, opts?: InterjectOptions): Promise<boolean>;
     remove(scope: ChatScope, peerId: string): Promise<void>;
     disposeAll(): Promise<void>;
     get size(): number;

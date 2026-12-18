@@ -3256,11 +3256,13 @@ export function apply(ctx) {
             //   绝不归一化成空菜单（客户端保存是整份覆盖的 PUT，误判会清掉线上已有菜单）。
             const d = mr.data;
             const keys = Object.keys(d);
+            const badTopKeys = keys.some((k) => k !== 'version' && k !== 'menu');
             const badMenuObj = d.menu !== undefined && !isPlainObj(d.menu);
+            const badMenuKeys = isPlainObj(d.menu) && Object.keys(d.menu).some((k) => k !== 'items');
             const badItems = isPlainObj(d.menu) && d.menu.items !== undefined && !Array.isArray(d.menu.items);
+            const badItemEntries = isPlainObj(d.menu) && Array.isArray(d.menu.items) && d.menu.items.some((it) => !isPlainObj(it));
             const badVersion = d.version !== undefined && (typeof d.version !== 'number' || !Number.isFinite(d.version));
-            const unknownShape = keys.length > 0 && d.menu === undefined && d.version === undefined;
-            if (badMenuObj || badItems || badVersion || unknownShape) {
+            if (badTopKeys || badMenuObj || badMenuKeys || badItems || badItemEntries || badVersion) {
               menuErr = '拉取私聊菜单返回结构异常，已禁用保存防覆盖';
             } else {
               menu = {

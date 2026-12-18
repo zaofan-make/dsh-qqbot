@@ -111,6 +111,10 @@ export interface OutboundExtHook {
     /** 插件 logger */
     logger?: Logger;
     appendWake?: (text: string) => unknown;
+    appendInterject?: (text: string, opts?: {
+        asOwner?: boolean;
+        ownerOpenid?: string;
+    }) => unknown;
     appendSilent?: (text: string) => unknown;
 }
 export declare function sendRichOutbound(bot: QQBotSender, target: ReplyTarget, text: string, limit: number, cwd: string | undefined, logError?: (msg: string) => void, resolveTarget?: () => ReplyTarget, 

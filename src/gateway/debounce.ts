@@ -31,8 +31,11 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import type { ImQQBotConfig } from '../config.js';
 import { dataRootOf , stickerDirOf} from './data-root.js';
 import type { SessionManager } from '../session/index.js';
-import type { Logger } from '../types.js';
+import type { Logger, RawAttachment } from '../types.js';
 import { handleInbound, buildQuotePart } from '../transport/inbound.js';
+import { downloadFileAttachments, type DownloadedFile } from '../transport/attachment.js';
+import { existsSync } from 'node:fs';
+import { resolveInterjectOwner } from '../session/interject-owner.js';
 import { getHistoryStore, historyGroupKey, clearGroupHistory } from '../features/history-store.js';
 import { lookupImagePath } from '../features/image-path-cache.js';
 import { pushAggImage } from '../features/image-aggregate.js';
@@ -73,6 +76,13 @@ interface DebounceEntry {
    * 上游挂在 ctx.state 上的标记不带上就丢了 —— forceWake 会在 "群冷却等待" 这一步被吃掉。
    */
   forceWake?: boolean;
+  /**
+   * ★ 2026-12-18：这条被入站扩展标记为「仅静默入站不唤醒 AI」（`ctx.silentOnly()` 写的 `ctx.state.qqInboundSilentOnly`）。
+   * 同一窗口里全部条目都是 silentOnly（且无 forceWake）才不唤醒；若用户关闭开关后紧接着发了一句正常消息，
+   * 整窗合并后正常唤醒 AI（把前面静默攒的图和说明一起带进去）。
+   */
+  silentOnly?: boolean;
+  silentOnlyReason?: string;
 }
 
 interface DebounceWindow {
@@ -87,6 +97,10 @@ interface DebounceWindow {
   /** 是否因「LLM 回合中」defer 过(主人定 2026-09-07): 只有这类聚合才带系统时间提示;
    *  原版 debounce 的"等用户连发完综合回"是正常对话, 不加提示。 */
   turnDeferred?: boolean;
+  /** 2026-12-18：本窗口包含因忙回合重排队的静默批次，同 peer 后续串行任务不得越过它抢先派发 */
+  silentRequeued?: boolean;
+  /** 2026-12-18：已成功落盘的文件缓存（原 URL → DownloadedFile），忙回合重排队后直接复用，避免重下失败丢文件 */
+  preDownloadedByUrl?: Map<string, DownloadedFile>;
   /**
    * 首次因「回合忙」被 defer 的时刻（ms）。
    *
@@ -439,7 +453,14 @@ type InjectFn = (
   scope: 'group' | 'c2c',
   peerId: string,
   text: string,
-  opts?: { senderId?: string; senderName?: string; wasMentioned?: boolean },
+  opts?: {
+    senderId?: string;
+    senderName?: string;
+    wasMentioned?: boolean;
+    interject?: boolean;
+    asOwner?: boolean;
+    ownerOpenid?: string;
+  },
   owner?: unknown,
 ) => boolean;
 const INJECTORS: InjectFn[] = [];
@@ -453,9 +474,21 @@ export function injectSynthetic(
   scope: 'group' | 'c2c',
   peerId: string,
   text: string,
-  opts?: { senderId?: string; senderName?: string; wasMentioned?: boolean },
+  opts?: {
+    senderId?: string;
+    senderName?: string;
+    wasMentioned?: boolean;
+    interject?: boolean;
+    asOwner?: boolean;
+    ownerOpenid?: string;
+  },
   owner?: unknown,
 ): boolean {
+  // ★ 2026-12-18（PR #155 复审 Major）：即时插话（interject:true）在多实例下必须显式指定 owner，
+  //   仅单实例时允许省略，防止未指定实例时落到先注册的错误实例并自动建档。
+  if (opts?.interject === true && owner === undefined && INJECTORS.length !== 1) {
+    return false;
+  }
   for (const fn of INJECTORS) {
     try {
       if (fn(scope, peerId, text, opts, owner)) return true;
@@ -480,8 +513,20 @@ export function debounceLayer(
   onDispose?: (fn: () => void) => void,
 ): Middleware {
   const windows = new Map<string, DebounceWindow>();
+  /** 按 peer 串行化后台 flush（含慢文件下载与静默落盘），防止同会话后发唤醒越过先发文件；不同 peer 仍并行 */
+  const peerFlushTail = new Map<string, Promise<void>>();
   /** 已清理：在途的 `flush()` 醒来后直接退出，不再往旧 manager 派发 */
   let disposed = false;
+
+  function runPeerFlushSerial(key: string, task: () => Promise<void>): Promise<void> {
+    const prev = peerFlushTail.get(key) ?? Promise.resolve();
+    const run = prev.catch(() => {}).then(task);
+    const tail = run.finally(() => {
+      if (peerFlushTail.get(key) === tail) peerFlushTail.delete(key);
+    });
+    peerFlushTail.set(key, tail);
+    return run;
+  }
 
   /** 调序调试日志(排查官方帧序用): 默认**关闭** —— 需要时设环境变量 `DSH_QQBOT_DEBOUNCE_DBG=1` 才写
    *  → {dataRoot}/.qqbot/debounce-dbg.log。(2026-09-12: 该文件曾涨到 3.8MB, 改用开关按需开) */
@@ -530,6 +575,7 @@ export function debounceLayer(
     //   这一批就按"必须进站"处理 —— 下面是**群冷却等待**（"冷却到没到"那一步）不再拦它。
     //   注意：forceWake **不伪造 @**（不写 wasMentioned），所以 (@you) 标注、聚合加权都不受影响。
     const hasForceWake = pre.some(e => e.forceWake === true);
+    const allSilentOnly = !hasForceWake && pre.every(e => e.silentOnly === true);
 
     // ── LLM 回合中聚合(2026-09-07 主人定, 2026-09-11 主人改): 我正在思考/输出时, 新消息全攒着,
     //    不派发不入站 —— 无时间限制, 必须等 turn/end(record.turnActive=false)后窗口才批量 flush;
@@ -556,6 +602,8 @@ export function debounceLayer(
           //      效果等同排队 —— 这是宿主 inject 的固有语义, 不是 bug。
           //   ⚠️ 插话是"即时补料"不是"派发回复": 不唤醒 ⇒ 不消耗群冷却, 也不在这里走冷却判断。
           // ★ 2026-12-18：扩展可按会话覆盖（caps.setBusySendMode）—— 单会话覆盖 > 设置页全局 > 默认 queue
+          // ★ 2026-12-18（PR #155 复审 Minor #4）：全静默窗口（allSilentOnly）在回合进行中不再绕过 busyRec.turnActive，
+          //   也不走 interject，而是安静留在防抖窗口里等 turn/end 后再落盘，避免打断专注回合或提前暴露给当前回合。
           const busyScopeForMode: 'group' | 'c2c' = fKind === 'group' ? 'group' : 'c2c';
           const modeOverride = typeof (manager as { getBusySendModeOverride?: unknown }).getBusySendModeOverride === 'function'
             ? (manager as { getBusySendModeOverride: (sc: string, p: string) => { mode?: string } | undefined })
@@ -564,7 +612,7 @@ export function debounceLayer(
           const effBusyMode = modeOverride?.mode === 'interject' || modeOverride?.mode === 'queue'
             ? modeOverride.mode
             : busySendModeOf(config);
-          if (effBusyMode === 'interject') {
+          if (effBusyMode === 'interject' && !allSilentOnly && !w.silentRequeued && !peerFlushTail.has(key)) {
             // ★ 2026-12-18 主人定：主人在场不限制插话 —— 面板租约回合也不再把含群友消息的批次挡在插话之外
             //   （群友消息不升级回合归属，见下方「仅主人发言才升级 turnSenderId」）。
             const _aggCfg = (config as { imageAggregate?: { enabled?: boolean; max?: number } }).imageAggregate;
@@ -609,12 +657,14 @@ export function debounceLayer(
           //   超过 BUSY_MAX_WAIT_MS 就强制放行（warn 留痕），宁可挤一点也不能哑掉。
           const since = w.busySince ?? (w.busySince = Date.now());
           const waitedMs = Date.now() - since;
-          if (waitedMs < BUSY_MAX_WAIT_MS) {
+          // ★ 2026-12-18（PR #155 复审 Major）：全静默窗口（allSilentOnly）即使超过 3 分钟也不走强制放行，
+          //   避免把静默消息通过 handleInbound 的 agent.inject 塞进仍在正常运行的长工具回合（真正卡死回合由 20 分钟 healStuckTurn 自愈）。
+          if (allSilentOnly || waitedMs < BUSY_MAX_WAIT_MS) {
             w.turnDeferred = true; // 本次窗口因回合忙被 defer → 派发时带系统时间提示
             clearTimer(w);
             w.timer = setTimeout(() => void flush(key, w), 800); // 回合中: 800ms 后重查(等到回合结束或超时)
             w.timer.unref?.();
-            dbg(`flush 回合忙 defer(等 turn/end, 已等 ${Math.round(waitedMs / 1000)}s) key=${key} n=${pre.length}`);
+            dbg(`flush 回合忙 defer(等 turn/end, 已等 ${Math.round(waitedMs / 1000)}s${allSilentOnly ? ' silentOnly' : ''}) key=${key} n=${pre.length}`);
             return; // 窗口保留, 不派发
           }
           logger.warn(
@@ -629,7 +679,7 @@ export function debounceLayer(
       }
     }
 
-    if (fKind === 'group' && !hasMention && !hasForceWake) {
+    if (fKind === 'group' && !hasMention && !hasForceWake && !allSilentOnly) {
       // 群普通消息: 距上次普通派发不足 freeIntervalSec → 冷却中, 窗口保留继续攒
       // （★ 被入站扩展 forceWake 的批次不走这里：定义就是"跳过冷却到没到"）
       const gid = String(f0.msg.groupOpenid ?? f0.msg.senderId ?? '');
@@ -660,136 +710,294 @@ export function debounceLayer(
     const trigger = entries[entries.length - 1];
     if (!trigger) return;
     const kind = String(trigger.msg.kind ?? '');
+    const silentOnlyReason = allSilentOnly
+      ? [...entries].reverse().find((e) => typeof e.silentOnlyReason === 'string' && e.silentOnlyReason)?.silentOnlyReason
+      : undefined;
     dbg(`flush key=${key} n=${entries.length} sorted-order=[${entries.map(e => JSON.stringify(String(e.msg.content ?? '').slice(0, 24))).join(',')}] hasMention=${hasMention}`);
 
-    try {
-      if (kind === 'group') {
-        const gid = String(trigger.msg.groupOpenid ?? trigger.msg.senderId ?? '');
-        if (!gid) return;
-        // 群冷却吞掉的消息也已被 mediaHistoryBuffer(链第4步, 冷却/debounce 之前)记录进 store。
-        // 因此以 store 为权威全量: 与窗口合并去重、按服务器时间序排列后,
-        // current 取"时间上真正最后一条"(窗口含@时取最后一条被@的), 其余按序进 history ——
-        // 避免 current 取成"群冷却放行的第一条"导致上下文整体倒序。
-        let storeHist: HistoryEntry[] = [];
-        try {
-          storeHist = await getHistoryStore(config.appId).list(historyGroupKey(config.appId, gid), num(config.historyLimit, 20));
-        } catch (err) {
-          logger.warn?.(`[debounce] 拉群历史失败: ${err instanceof Error ? err.message : String(err)}`);
+    await runPeerFlushSerial(key, async () => {
+      if (disposed) return;
+      // ★ 2026-12-18（PR #155 复审）：全静默批次在取得执行权后、以及慢速附件下载完成后都复查回合忙态，
+      //   若期间前序批次或 Web 直发启动了回合（turnActive / turnDispatched），将静默批次重新放回队头等待回合结束，
+      //   严守 queue 专注模式语义，不提前通过 agent.inject 泄露给正在运行的回合。
+      const flushPreDownloaded = w.preDownloadedByUrl ? new Map(w.preDownloadedByUrl) : new Map<string, DownloadedFile>();
+      const downloadWithCache = async (atts: RawAttachment[], msgId: string): Promise<DownloadedFile[]> => {
+        const reused: DownloadedFile[] = [];
+        const need: RawAttachment[] = [];
+        for (const a of atts) {
+          const cached = a.url ? flushPreDownloaded.get(a.url) : undefined;
+          if (cached && cached.downloaded !== false && cached.localPath && existsSync(cached.localPath)) {
+            reused.push(cached);
+          } else {
+            need.push(a);
+          }
         }
-        // ★★ 4.2：**await 之后必须复查** —— 上面那句可能等了很久，期间网关可能已经被拆。
-        //   原来只在函数开头查了一次，注释写着"防醒来派发"但实际漏了这一步 ⇒ 清理后仍会往旧 manager 派发。
-        if (disposed) return;
-        dbg(`  store-raw=[${storeHist.map(h => JSON.stringify(String(h.content).slice(0, 24))).join(',')}]`);
-
-        // 合并去重 + "@ 判定以窗口条目为准" 的裁定逻辑抽在 mergeWindowWithStore()（可单测，见文件上部）
-        const merged: MergedWindowItem[] = mergeWindowWithStore(storeHist, entries);
-
-        // current 恒取时间序最后一条(纯时间序, 上下文永不倒置)。
-        // ⚠️ 2026-10-01 修（主人实测：引用块挂到上一条消息上）：
-        //   cur 必须是**触发本次派发的那条**（= 窗口最后入队的那条），不能拿"时间最大"的 ——
-        //   同批两条时间戳相同/乱序时它可能选错，于是 A 的附件(- Image:) 和 B 的引用被拼进同一条消息。
-        const lastEntry = entries[entries.length - 1];
-        const lastMid = String((lastEntry?.msg as { messageId?: string } | undefined)?.messageId ?? '');
-        const cur = (lastMid ? merged.find((m) => String(m.messageId) === lastMid) : undefined) ?? merged[merged.length - 1];
-        if (!cur) return;
-
-        // 忠实还原 store 原文进 history; 窗口内曾 @ 机器人的消息(时间上早于 current)
-        // 补 " (@you)" 标注 —— 与 current 的 (@you) 同款格式, 还原"这条@了bot"的事实,
-        // 由 AI 按自身守则决定是否开口(插件不注入回复指令, 保持通用)。
-        // 忠实还原 store 原文进 history; 窗口内曾 @ 机器人的消息(时间上早于 current)
-        // 补 " (@you)" 标注 —— 与 current 的 (@you) 同款格式, 还原"这条@了bot"的事实,
-        // 由 AI 按自身守则决定是否开口(插件不注入回复指令, 保持通用)。
-        //
-        // ⚠️ 2026-09-15 修(主人实测「聚合里 @ 了她也不回话」):
-        //   "这条 @ 了 bot" 不能只打成文本 (@you) 给 AI 看, **还得作为结构化标记 mentioned 随条目传下去** ——
-        //   inbound 的聚合加权(AGG_MENTION_BOOST)与点名豁免(!aggMentioned)读的就是它。
-        //   此前只打文本没带标记 ⇒ 评分链路里"窗口里 @ 了她"认不出来 ⇒ 低分被拦、点名不回。
-        const hist: Array<HistoryEntry & { mentioned?: boolean }> = merged
-          .filter(m => m !== cur) // 用引用比较: 空 messageId 的合成消息彼此相等, 按 id 比会把它们全滤掉
-          .map(m => {
-            const baseContent = m.content ?? String(m.msg?.content ?? '');
-            return {
-              senderId: m.senderId ?? '',
-              senderName: m.senderName,
-              content: m.wasMentioned ? `${baseContent} (@you)` : baseContent,
-              timestamp: m.ts,
-              messageId: m.messageId,
-              ...(m.wasMentioned ? { mentioned: true } : {}),
-            };
-          });
-
-        // current 消息: 窗口条目有完整 msg; store 来源的只有 HistoryEntry 字段,
-        // 从群窗口消息继承 kind/groupOpenid/attachments 等再补齐本人字段。
-        const curMsg: Record<string, unknown> = cur.msg ?? {
-          ...(entries[entries.length - 1] ?? trigger).msg,
-          messageId: cur.messageId,
-          content: cur.content ?? '',
-          senderId: cur.senderId,
-          senderName: cur.senderName,
-          timestamp: new Date(cur.ts).toISOString(),
-        };
-        // 系统时间提示只在「LLM 回合中 defer 攒批」时带; 普通连发聚合(等用户停口)不带
-        const state: Record<string, unknown> = { history: hist, aggregated: w.turnDeferred === true };
-        // ⚠️ 2026-10-01 修：原来这里新建 state 只带 history/aggregated → 上游解析好的
-        //   `ctx.state.quote` 被丢掉，**当前消息的引用块因此永远是空的**（历史行反而有，
-        //   因为那是 media-history 在中间件链里记的）。踩了很久，勿删。
-        // ⚠️ 2026-10-01: 引用要按**当前这条**的消息 id 取，不能用"窗口最后一次见到的 quote"
-        //   （那可能是上一条消息的 → 引用块挂到别人头上）。
-        const curQuote = lastMid && w.quoteByMsg ? w.quoteByMsg.get(lastMid) : undefined;
-        if (curQuote) state.quote = curQuote;
-        else if (w.quote) state.quote = w.quote;
-        if (cur.wasMentioned) {
-          // current 本身就是 @ 消息 → 走正常 mention, AI 见 (@you)
-          state.mention = { wasMentioned: true };
-        } else {
-          state.batchDispatch = true;
+        if (need.length > 0) {
+          try {
+            const fresh = await downloadFileAttachments(need, dataRootOf(config), msgId, logger);
+            for (const item of fresh) {
+              if (item.downloaded !== false && item.url && item.localPath) {
+                flushPreDownloaded.set(item.url, item);
+              }
+            }
+            return [...reused, ...fresh];
+          } catch (err) {
+            logger.warn(`[debounce] 文件附件下载失败（保留 ${reused.length} 个已缓存文件）: ${err instanceof Error ? err.message : String(err)}`);
+            return reused;
+          }
         }
-        // ★ 2026-10-12：把"入站扩展强制入站"的标记**带给下游**（handleInbound 的
-        //   `mwState.qqInboundForceWake`）—— 上游挂在 ctx.state 上的东西到这里是新 state，
-        //   不带就丢；丢了的话价值评分照样会因为低分把这条拦掉（forceWake 就白写了）。
-        if (hasForceWake) state.qqInboundForceWake = true;
-        dbg(`  merged-order=[${merged.map(m => JSON.stringify(String(m.content ?? m.msg?.content ?? '').slice(0, 16))).join(',')}] cur=${JSON.stringify(String(cur.content ?? cur.msg?.content ?? '').slice(0, 16))} hasMention=${hasMention}`);
-        // 群普通(无@)批派发 → 记冷却(与群冷却中间件共享 lastDispatchAt, 防刷屏语义保留)
-        // ⚠️ 2026-09-13(主人要求): 冷却要"**真产生回复**才算消耗" —— 批派发只是一次尝试,
-        //    下游可能因价值评分低分而不唤醒(没回复) → 把回滚回调一并交下去, 让它还这枚冷却。
-        if (!hasMention) {
-          const prev = cooldownAt.get(gid);
-          cooldownAt.set(gid, Date.now());
-          state.qqCooldownRollback = {
-            prev,
-            restore: () => { if (prev === undefined) cooldownAt.delete(gid); else cooldownAt.set(gid, prev); },
+        return reused;
+      };
+      const requeueSilentIfBusy = (): boolean => {
+        if (!allSilentOnly) return false;
+        const recScope: 'group' | 'c2c' = kind === 'group' ? 'group' : 'c2c';
+        const recPeer2 = kind === 'group'
+          ? String(trigger.msg.groupOpenid ?? trigger.msg.senderId ?? '')
+          : String(trigger.msg.senderId ?? '');
+        if (!recPeer2) return false;
+        const busyNow = manager.findByPeer(recScope, recPeer2);
+        if (busyNow) healStuckTurn(busyNow);
+        if (busyNow?.turnActive !== true && busyNow?.turnDispatched !== true) return false;
+        let targetW = windows.get(key);
+        if (!targetW) {
+          targetW = {
+            entries: [...entries],
+            timer: null,
+            quote: w.quote,
+            quoteByMsg: w.quoteByMsg,
+            turnDeferred: true,
+            busySince: w.busySince ?? Date.now(),
+            silentRequeued: true,
+            ...(flushPreDownloaded.size > 0 ? { preDownloadedByUrl: new Map(flushPreDownloaded) } : {}),
           };
+          windows.set(key, targetW);
+        } else {
+          targetW.entries = [...entries, ...targetW.entries];
+          targetW.turnDeferred = true;
+          targetW.silentRequeued = true;
+          if (flushPreDownloaded.size > 0) {
+            if (!targetW.preDownloadedByUrl) targetW.preDownloadedByUrl = new Map();
+            for (const [u, f] of flushPreDownloaded) if (!targetW.preDownloadedByUrl.has(u)) targetW.preDownloadedByUrl.set(u, f);
+          }
+          if (w.quoteByMsg) {
+            if (!targetW.quoteByMsg) targetW.quoteByMsg = new Map();
+            for (const [k2, v2] of w.quoteByMsg) if (!targetW.quoteByMsg.has(k2)) targetW.quoteByMsg.set(k2, v2);
+          }
+          // 按合并后的消息时间序选取最新相关消息的引用，避免保留较早批次的旧引用
+          let latestQuote: unknown;
+          let latestQuoteTs = -1;
+          if (targetW.quoteByMsg && targetW.quoteByMsg.size > 0) {
+            for (const ent of targetW.entries) {
+              const mid = String((ent.msg as { messageId?: string } | undefined)?.messageId ?? '');
+              if (!mid || !targetW.quoteByMsg.has(mid)) continue;
+              if (ent.ts >= latestQuoteTs) {
+                latestQuoteTs = ent.ts;
+                latestQuote = targetW.quoteByMsg.get(mid);
+              }
+            }
+          }
+          if (latestQuote !== undefined) targetW.quote = latestQuote;
+          else if (w.quote !== undefined) {
+            const wMaxTs = entries.reduce((m, e) => (e.ts > m ? e.ts : m), -1);
+            const tMaxTs = targetW.entries.reduce((m, e) => (e.ts > m ? e.ts : m), -1);
+            if (!targetW.quote || wMaxTs >= tMaxTs) targetW.quote = w.quote;
+          }
         }
-        logger.debug(`[debounce] flush(group ${gid}) 窗口${entries.length}条/store${storeHist.length}条 → handleInbound`);
-        await handleInbound(curMsg, manager, config, logger, state);
-      } else {
-        // 私聊: 无群历史缓冲, 窗口自缓冲 → 文本按序拼接 + 合并附件成一条合成消息
-        const textLines = entries
-          .map(e => String(e.msg.content ?? '').trim())
-          .filter(Boolean);
-        const allAtts: unknown[] = [];
-        for (const e of entries) {
-          const a = (e.msg as { attachments?: unknown[] }).attachments;
-          if (Array.isArray(a) && a.length > 0) allAtts.push(...a);
+        clearTimer(targetW);
+        targetW.timer = setTimeout(() => void flush(key, targetW!), 800);
+        targetW.timer.unref?.();
+        return true;
+      };
+      if (requeueSilentIfBusy()) return;
+      // ★ 2026-12-18（PR #155 复审 Minor）：若同 peer 前序静默文件批次因忙回合已重排队（silentRequeued），
+      //   当前排在 peerFlushTail 后的普通批次不得越过它抢先派发 —— 按序追加到同一窗口尾部，等回合结束后合并按序派发。
+      const pendingSilentW = windows.get(key);
+      if (!allSilentOnly && pendingSilentW?.silentRequeued === true) {
+        pendingSilentW.entries = [...pendingSilentW.entries, ...entries];
+        pendingSilentW.turnDeferred = true;
+        if (w.quoteByMsg) {
+          if (!pendingSilentW.quoteByMsg) pendingSilentW.quoteByMsg = new Map();
+          for (const [k2, v2] of w.quoteByMsg) pendingSilentW.quoteByMsg.set(k2, v2);
         }
-        const lastEntry = entries[entries.length - 1];
-        const base = (lastEntry ?? trigger).msg;
-        const merged: Record<string, unknown> = {
-          ...base,
-          content: textLines.join('\n'),
-          attachments: allAtts.length > 0 ? allAtts : undefined,
-        };
-        logger.debug(`[debounce] flush(c2c ${String(base.senderId ?? '')}) ${entries.length}条 → handleInbound`);
-        await handleInbound(merged, manager, config, logger, {
-          aggregated: w.turnDeferred === true,
-          ...(w.quote ? { quote: w.quote } : {}),
-          // ★ 2026-10-12：私聊同样把 forceWake 带下去（私聊本来就每条都进站，这里只是不丢标记）
-          ...(hasForceWake ? { qqInboundForceWake: true } : {}),
-        });
+        if (w.quote !== undefined) pendingSilentW.quote = w.quote;
+        clearTimer(pendingSilentW);
+        pendingSilentW.timer = setTimeout(() => void flush(key, pendingSilentW), 800);
+        pendingSilentW.timer.unref?.();
+        return;
       }
-    } catch (err) {
-      logger.error(`[debounce] flush 失败: ${err instanceof Error ? err.message : String(err)}`);
-    }
+      try {
+        if (kind === 'group') {
+          const gid = String(trigger.msg.groupOpenid ?? trigger.msg.senderId ?? '');
+          if (!gid) return;
+          let storeHist: HistoryEntry[] = [];
+          try {
+            storeHist = await getHistoryStore(config.appId).list(historyGroupKey(config.appId, gid), num(config.historyLimit, 20));
+          } catch (err) {
+            logger.warn?.(`[debounce] 拉群历史失败: ${err instanceof Error ? err.message : String(err)}`);
+          }
+          // ★★ 4.2：**await 之后必须复查**
+          if (disposed) return;
+          dbg(`  store-raw=[${storeHist.map(h => JSON.stringify(String(h.content).slice(0, 24))).join(',')}]`);
+
+          const merged: MergedWindowItem[] = mergeWindowWithStore(storeHist, entries);
+          const lastEntry = entries[entries.length - 1];
+          const lastMid = String((lastEntry?.msg as { messageId?: string } | undefined)?.messageId ?? '');
+          const cur = (lastMid ? merged.find((m) => String(m.messageId) === lastMid) : undefined) ?? merged[merged.length - 1];
+          if (!cur) return;
+
+          const hist: Array<HistoryEntry & { mentioned?: boolean }> = merged
+            .filter(m => m !== cur)
+            .map(m => {
+              const baseContent = m.content ?? String(m.msg?.content ?? '');
+              return {
+                senderId: m.senderId ?? '',
+                senderName: m.senderName,
+                content: m.wasMentioned ? `${baseContent} (@you)` : baseContent,
+                timestamp: m.ts,
+                messageId: m.messageId,
+                ...(m.wasMentioned ? { mentioned: true } : {}),
+              };
+            });
+
+          const curMsg: Record<string, unknown> = cur.msg ?? {
+            ...(entries[entries.length - 1] ?? trigger).msg,
+            messageId: cur.messageId,
+            content: cur.content ?? '',
+            senderId: cur.senderId,
+            senderName: cur.senderName,
+            timestamp: new Date(cur.ts).toISOString(),
+          };
+          // ★ 2026-12-18（PR #155 复审 Major）：收集本批快照实际消费的 messageId，
+          //   交给 handleInbound 按 ID 精确清理历史，保留下载等待期间新到达的群消息。
+          const consumedIds = new Set<string>();
+          for (const h of storeHist) { const id = String(h.messageId ?? '').trim(); if (id) consumedIds.add(id); }
+          for (const e of entries) { const id = String(e.msg.messageId ?? '').trim(); if (id) consumedIds.add(id); }
+          const state: Record<string, unknown> = {
+            history: hist,
+            aggregated: w.turnDeferred === true,
+            ...(consumedIds.size > 0 ? { qqConsumedHistoryIds: [...consumedIds] } : {}),
+          };
+          const curQuote = lastMid && w.quoteByMsg ? w.quoteByMsg.get(lastMid) : undefined;
+          if (curQuote) state.quote = curQuote;
+          else if (w.quote) state.quote = w.quote;
+          if (cur.wasMentioned) {
+            state.mention = { wasMentioned: true };
+          } else {
+            state.batchDispatch = true;
+          }
+          if (hasForceWake) state.qqInboundForceWake = true;
+          if (allSilentOnly) {
+            state.qqInboundSilentOnly = true;
+            if (silentOnlyReason) state.qqInboundSilentOnlyReason = silentOnlyReason;
+          }
+          dbg(`  merged-order=[${merged.map(m => JSON.stringify(String(m.content ?? m.msg?.content ?? '').slice(0, 16))).join(',')}] cur=${JSON.stringify(String(cur.content ?? cur.msg?.content ?? '').slice(0, 16))} hasMention=${hasMention}`);
+          if (!hasMention && !allSilentOnly) {
+            const prev = cooldownAt.get(gid);
+            cooldownAt.set(gid, Date.now());
+            state.qqCooldownRollback = {
+              prev,
+              restore: () => { if (prev === undefined) cooldownAt.delete(gid); else cooldownAt.set(gid, prev); },
+            };
+          }
+          // ★ 2026-12-18（PR #155 复审）：按窗口各条消息的结构化附件逐条下载 file 附件（含早于 curMsg 的文件），
+          //   不从历史正文抽 URL；当前消息的下载挂到 state.downloadedFiles，更早条目的已落盘路径按精确原 URL 关联回对应历史行；
+          //   下载无论成败均复查 disposed。
+          const curMidStr = String(curMsg.messageId ?? '');
+          const entryFileJobs: Array<{ mid: string; isCur: boolean; atts: RawAttachment[] }> = [];
+          for (const e of entries) {
+            const atts = Array.isArray((e.msg as { attachments?: unknown[] }).attachments)
+              ? ((e.msg as { attachments: RawAttachment[] }).attachments).filter((a) => a && a.content_type === 'file' && a.url)
+              : [];
+            if (atts.length === 0) continue;
+            const emid = String(e.msg.messageId ?? '');
+            const isCur = e.msg === curMsg || (curMidStr !== '' && emid === curMidStr);
+            entryFileJobs.push({ mid: emid, isCur, atts });
+          }
+          if (entryFileJobs.length > 0) {
+            const curDownloads: unknown[] = [];
+            for (const job of entryFileJobs) {
+              try {
+                const dl = await downloadWithCache(job.atts, job.mid || 'unknown');
+                if (disposed) return;
+                if (job.isCur) {
+                  curDownloads.push(...dl);
+                } else if (job.mid && dl.length > 0) {
+                  const targetHist = hist.find((h) => String(h.messageId ?? '') === job.mid);
+                  if (targetHist && typeof targetHist.content === 'string') {
+                    for (const item of dl) {
+                      if (item.downloaded !== false && item.url && item.displayPath) {
+                        targetHist.content = targetHist.content.includes(item.url)
+                          ? targetHist.content.replace(item.url, item.displayPath)
+                          : `${targetHist.content} [文件已下载: ${item.displayPath}]`;
+                      }
+                    }
+                  }
+                }
+              } catch (err) {
+                logger.warn(`[debounce] 群聊文件附件下载失败: ${err instanceof Error ? err.message : String(err)}`);
+                if (disposed) return;
+              }
+            }
+            if (disposed) return;
+            if (curDownloads.length > 0) state.downloadedFiles = curDownloads;
+          }
+          if (requeueSilentIfBusy()) return;
+          logger.debug(`[debounce] flush(group ${gid}) 窗口${entries.length}条/store${storeHist.length}条 → handleInbound`);
+          await handleInbound(curMsg, manager, config, logger, state);
+        } else {
+          // 私聊: 无群历史缓冲, 窗口自缓冲 → 文本按序拼接 + 合并附件成一条合成消息
+          const textLines = entries
+            .map(e => String(e.msg.content ?? '').trim())
+            .filter(Boolean);
+          const allAtts: unknown[] = [];
+          for (const e of entries) {
+            const a = (e.msg as { attachments?: unknown[] }).attachments;
+            if (Array.isArray(a) && a.length > 0) allAtts.push(...a);
+          }
+          const lastEntry = entries[entries.length - 1];
+          const base = (lastEntry ?? trigger).msg;
+          const merged: Record<string, unknown> = {
+            ...base,
+            content: textLines.join('\n'),
+            attachments: allAtts.length > 0 ? allAtts : undefined,
+          };
+          // ★ 2026-12-18（PR #155 复审）：按窗口内实际存在需下载的 file 附件决定是否下载（覆盖全静默与「静默发文件 + 同窗关闭开关发说明」混合批次），
+          //   下载无论成败均复查 disposed。
+          let downloadedFiles: unknown[] | undefined;
+          const c2cFileAtts = (allAtts as RawAttachment[]).filter((a) => a && a.content_type === 'file' && a.url);
+          if (c2cFileAtts.length > 0) {
+            try {
+              const dl = await downloadWithCache(c2cFileAtts, String(base.messageId ?? 'unknown'));
+              if (dl.length > 0) downloadedFiles = dl;
+            } catch (err) {
+              logger.warn(`[debounce] 私聊文件附件下载失败: ${err instanceof Error ? err.message : String(err)}`);
+            }
+            if (disposed) return;
+          }
+          if (requeueSilentIfBusy()) return;
+          const c2cQuote = ((): unknown => {
+            if (w.quoteByMsg && w.quoteByMsg.size > 0) {
+              for (let i = entries.length - 1; i >= 0; i -= 1) {
+                const mid = String((entries[i]?.msg as { messageId?: string } | undefined)?.messageId ?? '');
+                if (mid && w.quoteByMsg.has(mid)) return w.quoteByMsg.get(mid);
+              }
+            }
+            return w.quote;
+          })();
+          logger.debug(`[debounce] flush(c2c ${String(base.senderId ?? '')}) ${entries.length}条 → handleInbound`);
+          await handleInbound(merged, manager, config, logger, {
+            aggregated: w.turnDeferred === true,
+            ...(c2cQuote ? { quote: c2cQuote } : {}),
+            ...(downloadedFiles ? { downloadedFiles } : {}),
+            ...(hasForceWake ? { qqInboundForceWake: true } : {}),
+            ...(allSilentOnly ? { qqInboundSilentOnly: true } : {}),
+            ...(silentOnlyReason ? { qqInboundSilentOnlyReason: silentOnlyReason } : {}),
+          });
+        }
+      } catch (err) {
+        logger.error(`[debounce] flush 失败: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    });
   }
 
   // 注册"合成消息入窗"能力(2026-09-12): 与真人消息同一窗口, 自动参与聚合/冷却/回合忙 defer
@@ -813,6 +1021,68 @@ export function debounceLayer(
       groupOpenid: scope === 'group' ? peerId : undefined,
       msgType: 0,
     };
+    // ★ 2026-12-18：显式要求合成消息「即时插话」（opts.interject === true）
+    //   返回值语义：true = 已受理并启动异步即时插话；false = 参数/主人白名单/实例归属校验未通过。
+    //   跳过防抖静默与 queue 排队：优先走 manager.interjectToPeer（steer → 忙时 inject → followup），
+    //   支持通过 `opts.asOwner` / `opts.ownerOpenid` 按本实例主人白名单赋予主人身份。
+    if (opts?.interject === true) {
+      const rawText = String(text ?? '').trim();
+      if (!rawText) return false;
+      const mgrAny = manager as unknown as {
+        getOwners?: () => string[];
+        getOrCreate?: (sc: 'group' | 'c2c', p: string, sender: string, target: { scope: 'group' | 'c2c'; targetId: string }) => Promise<unknown>;
+        interjectToPeer?: (sc: 'group' | 'c2c', p: string, txt: string, src?: string, iOpts?: { asOwner?: boolean; ownerOpenid?: string }) => Promise<boolean>;
+      };
+      const interjectOpts = opts.asOwner === true
+        ? { asOwner: true as const, ...(opts.ownerOpenid !== undefined ? { ownerOpenid: opts.ownerOpenid } : {}) }
+        : undefined;
+      if (interjectOpts) {
+        const liveOwners = typeof mgrAny.getOwners === 'function' ? mgrAny.getOwners() : config.groupAdmin?.owners;
+        const ownerCheck = resolveInterjectOwner(liveOwners, interjectOpts);
+        if (!ownerCheck.ok) {
+          logger.warn?.(`[debounce] 合成消息插话被拒: ${ownerCheck.reason}`);
+          return false;
+        }
+      }
+      const senderTag = opts.senderName ? `[${opts.senderName}] ` : '';
+      const interjectBody = `${senderTag}${rawText}`.trim();
+      const recNow = manager.findByPeer(scope, peerId);
+      if (recNow) {
+        if (healStuckTurn(recNow)) {
+          try { console.warn('[debounce] 卡死回合标记已自愈 peer=' + peerId + '（turn/end 丢失？）'); } catch { /* ignore */ }
+        }
+        if (typeof mgrAny.interjectToPeer === 'function') {
+          void mgrAny.interjectToPeer(scope, peerId, interjectBody, 'user', interjectOpts).then((ok) => {
+            if (!ok) logger.warn?.(`[debounce] 合成消息插话最终未投递 (${key})`);
+          }).catch((err) => {
+            logger.warn?.(`[debounce] 合成消息插话失败: ${err instanceof Error ? err.message : String(err)}`);
+          });
+          dbg(`inject(interject) ${key} asOwner=${opts.asOwner === true} text=${JSON.stringify(interjectBody.slice(0, 30))}`);
+          logger.debug(`[debounce] 合成消息即时插话 ${key}: ${interjectBody.slice(0, 40)}`);
+          return true;
+        }
+      } else if (typeof mgrAny.getOrCreate === 'function' && typeof mgrAny.interjectToPeer === 'function') {
+        void (async () => {
+          try {
+            await mgrAny.getOrCreate!(scope, peerId, opts.senderId || peerId, { scope, targetId: peerId });
+            if (disposed) return;
+            const ok = await mgrAny.interjectToPeer!(scope, peerId, interjectBody, 'user', interjectOpts);
+            if (!ok) logger.warn?.(`[debounce] 合成消息重建后插话最终未投递 (${key})`);
+          } catch (err) {
+            logger.warn?.(`[debounce] 合成消息重建并插话失败: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        })();
+        dbg(`inject(interject:create) ${key} asOwner=${opts.asOwner === true} text=${JSON.stringify(interjectBody.slice(0, 30))}`);
+        return true;
+      }
+      if (interjectOpts) {
+        logger.warn?.('[debounce] 当前 manager 不支持 interjectToPeer，拒绝降级丢弃 asOwner');
+        return false;
+      }
+      void handleInbound(fake as never, manager, config, logger, { mention: { wasMentioned: true } } as never);
+      logger.debug(`[debounce] 合成消息(interject 无活跃记录) → handleInbound: ${rawText.slice(0, 40)}`);
+      return true;
+    }
     if (c.enabled && silenceMs > 0) {
       // 聚合启用 → 塞进同一窗口(标 wasMentioned 以绕过"无@冷却"推迟, 保证这批能派发)
       let w = windows.get(key);
@@ -900,7 +1170,7 @@ export function debounceLayer(
     //   @ 秒回（mentionDelayed=false）与 silenceSec=0 这两条「立即放行」捷径在 AI 回合进行中也要进窗口排队，
     //   否则 handleInbound 见忙会直接 inject，扩展拿到的「已专注」就是假的。
     //   另外若该会话窗口里已有待发旧消息（例如刚结束忙回合、旧消息还在等计时器），新消息也先并入同一窗口按序派发，避免后发先至。
-    const queueOverrideWhileBusy = ((): boolean => {
+    const checkQueueOverrideWhileBusy = (): boolean => {
       try {
         const sc: 'group' | 'c2c' = kind === 'group' ? 'group' : 'c2c';
         const getOv = (manager as { getBusySendModeOverride?: (s: string, p: string) => { mode?: string } | undefined }).getBusySendModeOverride;
@@ -908,13 +1178,26 @@ export function debounceLayer(
         if (getOv.call(manager, sc, String(peerId))?.mode !== 'queue') return false;
         return manager.findByPeer(sc, String(peerId))?.turnActive === true;
       } catch { return false; }
-    })();
+    };
+    let queueOverrideWhileBusy = checkQueueOverrideWhileBusy();
 
     const silenceCfgMs = Math.max(0, num(c.silenceSec, DEFAULTS.silenceSec)) * 1000;
     const maxMsgs = Math.max(1, Math.floor(num(c.maxMsgs, DEFAULTS.maxMsgs)));
     const wantInstant = (wasMentioned && c.mentionDelayed === false) || silenceCfgMs <= 0;
-    // 无待发窗口且不在忙时专注覆盖下：保持原有即时放行语义
-    if (wantInstant && !queueOverrideWhileBusy && !hasPendingWindow) return next();
+    // 无待发窗口且不在忙时专注覆盖下：保持原有即时放行语义；
+    // 若同 peer 仍有在途 flush（如慢文件静默下载），必须先等前一批落盘完毕并复查专注覆盖/待发窗口再决定是否直放。
+    if (wantInstant && !queueOverrideWhileBusy && !hasPendingWindow) {
+      const pendingFlush = peerFlushTail.get(key);
+      if (pendingFlush) {
+        await pendingFlush.catch(() => {});
+        if (disposed) return;
+        queueOverrideWhileBusy = checkQueueOverrideWhileBusy();
+        const nowHasPending = (windows.get(key)?.entries?.length ?? 0) > 0;
+        if (!queueOverrideWhileBusy && !nowHasPending) return next();
+      } else {
+        return next();
+      }
+    }
     // 专注覆盖走窗口时给一个最短静默（flush 判忙后会一直 defer 到 turn/end）
     const silenceMs = silenceCfgMs > 0 ? silenceCfgMs : 800;
 
@@ -961,6 +1244,10 @@ export function debounceLayer(
       processed: (ctx.state as { processed?: unknown } | undefined)?.processed,
       // ★ 2026-10-12: 入站扩展的 forceWake 必须**随条目**存下来（flush 时会新建 state，见 hasForceWake）
       forceWake: (ctx.state as { qqInboundForceWake?: unknown } | undefined)?.qqInboundForceWake === true,
+      silentOnly: (ctx.state as { qqInboundSilentOnly?: unknown } | undefined)?.qqInboundSilentOnly === true,
+      silentOnlyReason: typeof (ctx.state as { qqInboundSilentOnlyReason?: unknown } | undefined)?.qqInboundSilentOnlyReason === 'string'
+        ? (ctx.state as { qqInboundSilentOnlyReason: string }).qqInboundSilentOnlyReason
+        : undefined,
     });
     // 2026-10-01: 把上游 quoteRef 解析好的引用存到窗口上（flush 时用）
     const _q = (ctx.state as { quote?: unknown }).quote;

@@ -16,7 +16,8 @@ import { peerOfMessage } from '../shared/peer-key.js';
 import { exportLinksForMessage, extractUrls } from '../features/msg-history.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { isAbsolute, join as joinPath, relative as relativePath, resolve as resolvePath } from 'node:path';
 import type { SessionManager } from '../session/index.js';
 import { markTurnActive, markTurnDispatched, healStuckTurn } from '../session/turn-activity.js';
 import { skipSilentAppend } from '../session/surface-guard.js';
@@ -24,7 +25,7 @@ import type { ImQQBotConfig } from '../config.js';
 import type { ChatScope, Logger, RawAttachment, ReplyTarget } from '../types.js';
 import { c2cNameOf } from '../features/c2c-name.js';
 import type { DownloadedFile } from './attachment.js';
-import { clearGroupHistory } from '../features/history-store.js';
+import { clearGroupHistory, consumeGroupHistory } from '../features/history-store.js';
 import { traceContextless } from '../features/contextless-store.js';
 import { applyInjectRules } from './inject-rules.js';
 import { inferMediaKind, mediaKindLabel } from './media-kind.js';
@@ -36,7 +37,7 @@ import { registerMsgIndex } from './msg-index.js';
 import { createValueScorer, appendScoreLog, OTHER_MENTION_PENALTY } from '../features/value-score.js';
 import { getStickerStore, computeDHash } from '../features/sticker-store.js';
 import { lookupImagePath, rememberImagePath } from '../features/image-path-cache.js';
-import { pushAggImage, buildAggregateBlocks } from '../features/image-aggregate.js';
+import { pushAggImage, buildAggregateBlocks, prepareAggregateBlocks } from '../features/image-aggregate.js';
 import { noteSegmentScore } from '../features/segment-score.js';
 import { extractFaceImageUrls, slimQuoteText } from './quote-text.js';
 import { lookupMsgContent, rememberMsgContent } from './msg-content-cache.js';
@@ -161,6 +162,11 @@ interface MiddlewareState {
   qqCooldownRollback?: { prev?: number; restore: () => void };
   /** 仅由内部可信面板配置入口（Dock / 主人 /panel 文本或按钮）传入：将单回合面板权限绑定到本次实际派发的回合 */
   qqInboundPanelAuthorized?: boolean;
+  /** ★ 2026-12-18：入站扩展标记本条仅静默入站（完整下载媒体/组装多模态消息，但绝不唤醒 LLM） */
+  qqInboundSilentOnly?: boolean;
+  qqInboundSilentOnlyReason?: string;
+  /** ★ 2026-12-18：聚合层快照中本批已消费的群历史 messageId 列表（避免清理时误删下载期间新到达的群消息） */
+  qqConsumedHistoryIds?: string[];
   /** 可选输出槽：向调用方如实回报本次 handleInbound 是否实际派发给了 agent */
   qqInboundResult?: { dispatched: boolean; reason?: string };
   [key: string]: unknown;
@@ -493,10 +499,42 @@ export async function handleInbound(
       const _aggMax = typeof config.imageAggregate.max === 'number' ? config.imageAggregate.max : 4;
       const _aggSender = String(msg.senderName || msg.senderId || '某人');
       const _stickerDir = stickerDirOf(config);
+      const _dataRoot = dataRootOf(config);
+      // ★ 2026-12-18（PR #155 安全加固 CWE-73）：严禁把群聊正文手打的任意本机路径当作图片附件读取。
+      //   仅允许指向本机器人受控媒体目录（表情包图库 / .qqbot/attachments）或本次下载表里的真实落盘路径。
+      const _trustedRoots: string[] = [];
+      for (const rawRoot of [_stickerDir, _dataRoot ? joinPath(_dataRoot, '.qqbot', 'attachments') : '']) {
+        if (!rawRoot) continue;
+        try {
+          _trustedRoots.push(existsSync(rawRoot) ? realpathSync(rawRoot) : resolvePath(rawRoot));
+        } catch {
+          _trustedRoots.push(resolvePath(rawRoot));
+        }
+      }
+      const _trustedDownloaded = new Set(
+        downloaded.filter((d) => d.downloaded !== false && d.localPath).map((d) => resolvePath(d.localPath)),
+      );
+      const _isTrustedLocalPath = (p: string): boolean => {
+        try {
+          if (!existsSync(p)) return false;
+          const abs = resolvePath(p);
+          if (_trustedDownloaded.has(abs)) return true;
+          const real = realpathSync(abs);
+          const norm = (s: string): string => (process.platform === 'win32' ? s.toLowerCase() : s);
+          const realNorm = norm(real);
+          for (const root of _trustedRoots) {
+            const rel = relativePath(norm(root), realNorm);
+            if (rel && !rel.startsWith('..') && !isAbsolute(rel)) return true;
+          }
+          return false;
+        } catch {
+          return false;
+        }
+      };
       const _items: Array<{ p: string; by: string }> = [];
       const _seen = new Set<string>();
       const _add = (p: string | undefined, by: string): void => {
-        if (!p || _seen.has(p) || !existsSync(p)) return;
+        if (!p || _seen.has(p) || !_isTrustedLocalPath(p)) return;
         _seen.add(p);
         _items.push({ p, by });
       };
@@ -504,7 +542,7 @@ export async function handleInbound(
       // ★★ 先补录"聚合窗口里更早那些消息"的图（2026-11-06 实测踩到的坑）：
       //   主人连发 4 张图，QQ/中间件把它们并成**一条**入站 —— `msg.attachments` 只带最后那张，
       //   前 3 张只剩 `[图片: xxx]` 躺在 history 里 ⇒ 不补录就永远只拼到 1 张。
-      //   历史条目自己带 senderName，逐张按原主分别记。
+      //   历史条目自己带 senderName，逐张按原主分别记（均受 _isTrustedLocalPath 路径边界校验）。
       for (const _h of (mwState.history ?? [])) {
         if (!_h.content || _h.messageId === msg.messageId) continue;
         const _txt = String(_h.content);
@@ -519,14 +557,14 @@ export async function handleInbound(
         }
       }
 
-      // 再录本条消息自己的图
+      // 再录本条消息自己的图（统一复用 inferMediaKind，支持 content_type='file' 但后缀为 .png/.jpg 的私聊图）
       for (const _a of (Array.isArray(msg.attachments) ? msg.attachments : [])) {
-        const _ct = String((_a as { content_type?: string })?.content_type ?? '').toLowerCase();
-        if (!/image/.test(_ct)) continue;
+        if (inferMediaKind(_a as RawAttachment) !== 'image') continue;
         const _url = String((_a as { url?: string })?.url ?? '').trim();
-        // ① 中间件已经下载到本地的（按 filename 对上号）
+        // ① 中间件已经下载到本地的（优先按 url 一对一匹配；仅无 url 的旧记录按 filename 回退，防不同 URL 同名图串路径）
         const _fn = String((_a as { filename?: string })?.filename ?? '');
-        const _d = _fn ? downloaded.find((x) => x.filename === _fn) : undefined;
+        const _d = (_url ? downloaded.find((x) => x.downloaded !== false && x.url && x.url === _url) : undefined)
+          ?? (_fn ? downloaded.find((x) => x.downloaded !== false && !x.url && x.filename === _fn) : undefined);
         if (_d?.localPath && existsSync(_d.localPath)) {
           _add(_d.localPath, _aggSender);
           continue;
@@ -764,7 +802,8 @@ export async function handleInbound(
       } catch { /* 算不出 → 不偏移 */ }
     }
     const lmOn = (ovRaw.enabled ?? lmCfg?.enabled) !== false;
-    if ((scope === 'group' || scope === 'c2c') && lmOn && gate !== 'off') {   // ★ c2c 修复: 私聊原本被整块跳过, 从不评分/不写日志/不拦截
+    const extSilentOnlyForScore = mwState.qqInboundSilentOnly === true && mwState.qqInboundForceWake !== true;
+    if (!extSilentOnlyForScore && (scope === 'group' || scope === 'c2c') && lmOn && gate !== 'off') {   // ★ c2c 修复: 私聊原本被整块跳过, 从不评分/不写日志/不拦截
       const mentioned = mwState.mention?.wasMentioned === true;
       // ★ 2026-10-12：**forceWake 是入站扩展的显式覆盖**（`{dataRoot}/.qqbot-extensions/inbound/*.mjs`
       //   里 `ctx.forceWake()` 写的 `ctx.state.qqInboundForceWake`）。
@@ -1294,6 +1333,126 @@ export async function handleInbound(
     }
   }
 
+  // ★ 2026-12-18：入站扩展标记「仅静默入站不唤醒 AI」（如私聊菜单「不唤醒AI」开关）。
+  //   与 forceWake 同时出现时，强唤醒优先于静默。
+  //   此处已完成媒体下载、图片转多模态块与引用组装：
+  //     · 会话空闲且人设已落盘 → `session.append` 持久化落盘（重启不丢、WebUI 立刻可见，不唤醒 LLM）；
+  //     · 回合进行中或全新会话人设尚未落盘 → `agent.inject`（next-step / wakeup:false，不拆 tool_calls、不写坏新会话、不唤醒 LLM）；
+  //     · 绝不回落到 `followup`（严守「不唤醒 AI」契约）。
+  const consumedHistoryIds = (): string[] => {
+    if (Array.isArray(mwState.qqConsumedHistoryIds)) return mwState.qqConsumedHistoryIds;
+    const ids = new Set<string>();
+    for (const h of (mwState.history ?? [])) {
+      const id = String(h.messageId ?? '').trim();
+      if (id) ids.add(id);
+    }
+    const curId = String(msg.messageId ?? '').trim();
+    if (curId) ids.add(curId);
+    return [...ids];
+  };
+
+  const extSilentOnly = mwState.qqInboundSilentOnly === true && mwState.qqInboundForceWake !== true;
+  if (extSilentOnly) {
+    // ★ 2026-12-18（PR #155 复审 Major #1 + CodeRabbit）：在静默落盘/注入前先构建多模态图片块，
+    //   并将组包与「已发送提交」拆开 —— 仅当最终 `stored === true` 时才 commit 已发送标记，
+    //   避免 session.append 与 agent.inject 双双失败时图片被永久吞掉。
+    //   ⚠️ 红线：绝不能在静默分支里调用 markTurnActive（静默不唤醒 AI，不会触发 turn/end）。
+    let commitAggImages: (() => void) | undefined;
+    let releaseAggImages: (() => void) | undefined;
+    try {
+      if (config.imageAggregate?.enabled === true) {
+        const prep = await prepareAggregateBlocks(`${scope}:${peerId}`, record.agent, logger);
+        if (prep && prep.blocks.length > 0) {
+          const prev = (message as unknown as { content?: ContentBlock[] }).content ?? content;
+          message = createUserMessage({ content: [...prev, ...prep.blocks], source: { kind: 'user' as const } });
+          commitAggImages = prep.commit;
+          releaseAggImages = prep.release;
+          logger.info(`[silent-only][图片聚合] 已准备静默图片块: key=${scope}:${peerId} 块数=${prep.blocks.length}`);
+        }
+      }
+    } catch (e) {
+      logger.warn(`[silent-only][图片聚合] 构建图片块失败(降级纯文本静默写入): ${e instanceof Error ? e.message : String(e)}`);
+    }
+    type SilentAgentLike = {
+      whenIdle?: () => Promise<void>;
+      inject?: (m: unknown) => void;
+      session?: { append?: (type: string, data: unknown, opts?: { surfaceOp?: string }) => unknown };
+    };
+    const liveAgent = (): SilentAgentLike | undefined => (record.agent as unknown as SilentAgentLike | undefined);
+    const injectOnly = (): boolean => {
+      const curA = liveAgent();
+      if (typeof curA?.inject !== 'function') return false;
+      try {
+        curA.inject(message);
+        return true;
+      } catch (err) {
+        logger.warn(`[silent-only] agent.inject 失败: ${err instanceof Error ? err.message : String(err)}`);
+        return false;
+      }
+    };
+    let stored = false;
+    const a0 = liveAgent();
+    const sess0 = a0?.session;
+    const busyNow = record.turnActive === true || record.turnDispatched === true;
+    if (!busyNow && sess0 && typeof sess0.append === 'function' && !skipSilentAppend(a0, logger, 'silent-only')) {
+      try {
+        let idleConfirmed = true;
+        if (typeof a0.whenIdle === 'function') {
+          try {
+            idleConfirmed = (await raceWithTimeout(a0.whenIdle().then(() => true), 5_000)) === true;
+          } catch {
+            idleConfirmed = false;
+          }
+        }
+        // 若 await whenIdle 期间同键完成了明确换档（record.agent 已换为新档），
+        // 绝不把旧档的静默消息写入新档，也不复用旧档空闲确认；交由上方 release 释放图片占用并退出。
+        const curA = liveAgent();
+        const curSess = curA?.session;
+        if (curA !== a0) {
+          logger.debug(`[silent-only] await whenIdle 期间会话已换档，放弃跨档静默写入: key=${scope}:${peerId}`);
+          stored = false;
+        } else if (
+          !idleConfirmed
+          || record.turnActive === true
+          || record.turnDispatched === true
+          || !curSess
+          || typeof curSess.append !== 'function'
+          || skipSilentAppend(curA, logger, 'silent-only')
+        ) {
+          stored = injectOnly();
+        } else {
+          const _evS = curSess.append('user/message', message, { surfaceOp: 'append' }) as { seq?: number } | undefined;
+          try { noteSegmentScore(curSess, _evS?.seq, inboundScore); } catch { /* ignore */ }
+          stored = true;
+        }
+      } catch (err) {
+        logger.warn(`[silent-only] append 失败，降级 agent.inject: ${err instanceof Error ? err.message : String(err)}`);
+        stored = injectOnly();
+      }
+    } else {
+      stored = injectOnly();
+    }
+    if (stored) {
+      try { commitAggImages?.(); } catch { /* ignore */ }
+    } else {
+      try { releaseAggImages?.(); } catch { /* ignore */ }
+    }
+    record.lastInboundAt = Date.now();
+    if (stored && scope === 'group') {
+      consumeGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId, consumedHistoryIds());
+    }
+    // ★ 2026-12-18（PR #155 复审 Minor #5）：静默路径未唤醒 AI、未产生回复，
+    //   若上游群冷却中间件（聚合关闭或 silenceSec=0 直放路径）已先占用冷却，返回前必须归还。
+    try { mwState.qqCooldownRollback?.restore(); } catch { /* ignore */ }
+    mwState.qqCooldownRollback = undefined;
+    const why = typeof mwState.qqInboundSilentOnlyReason === 'string' && mwState.qqInboundSilentOnlyReason
+      ? ` (${mwState.qqInboundSilentOnlyReason})`
+      : '';
+    logger.debug(`[silent-only] 已静默写入上下文(不唤醒${why}): key=${scope}:${peerId} stored=${stored}`);
+    setInboundResult(false, 'silent-only');
+    return;
+  }
+
   // 完全不思考(nothink, 2026-09-07 主人定): QQ 入站不唤醒 LLM, 但消息仍要进入上下文。
   // 组装好的完整 agentBody(含时间戳/发送者标签/历史)以 user/message append 进会话,
   // surfaceOp='append' 不唤醒 —— 下次 web 对话或真人消息唤醒时, AI 自然看到这段记录。
@@ -1472,9 +1631,9 @@ export async function handleInbound(
     record.agent.inject(message);
     setInboundResult(true);
     logger.debug(`→ inject sent(回合中): key=${scope}:${peerId}`);
-    // 插话分支提前 return，别漏掉群历史缓存清理：否则这批内容下次还会被当 [历史] 再打包一遍。
+    // 插话分支提前 return，别漏掉群历史缓存清理：按本批快照已消费的 messageId 清理，保留下载期间新到达的消息。
     if (scope === 'group') {
-      clearGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId);
+      consumeGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId, consumedHistoryIds());
     }
     return;
   }
@@ -1513,9 +1672,9 @@ export async function handleInbound(
   setInboundResult(true);
   logger.debug(`→ followup sent: key=${scope}:${peerId}`);
 
-  // 群消息回复后清空历史缓存（避免下次 @ 时重复组包，对齐 openclaw-qqbot dispatch）
+  // 群消息回复后按本批已消费的快照 messageId 清理历史缓存（保留下载期间新到达的群消息，避免漏掉未点名消息）
   if (scope === 'group') {
-    clearGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId);
+    consumeGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId, consumedHistoryIds());
   }
 }
 
@@ -2466,8 +2625,9 @@ function buildDynamicCtx(msg: ProcessedMessage, downloaded: DownloadedFile[]): s
     const meta = [att.filename, dim, size].filter(Boolean).join(' ');
     const head = meta ? `${meta} ` : '';
     if (kind === 'file') {
-      // 文件: 有本地落盘路径就给路径(便于 AI 直接读盘), 否则回退原始 URL。
-      const d = downloaded.find(x => x.filename === att.filename);
+      // 文件: 仅当确实下载落盘（downloaded !== false）才用本地路径替换 URL；优先按原 URL 一对一匹配，防同名文件串路径。
+      const d = (att.url ? downloaded.find((x) => x.downloaded !== false && x.url && x.url === att.url) : undefined)
+        ?? downloaded.find((x) => x.downloaded !== false && !x.url && x.filename === att.filename);
       const target = d?.displayPath ?? att.url;
       if (target) lines.push(`- File: ${head}→ ${target}`);
       continue;

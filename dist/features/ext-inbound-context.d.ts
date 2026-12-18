@@ -163,6 +163,10 @@ export interface ExtCtxSession {
     forceWake?: {
         reason?: string;
     };
+    /** 已请求仅静默入站（完整走媒体下载/组包，但不唤醒 AI） */
+    silentOnly?: {
+        reason?: string;
+    };
     /** 已覆盖 @ 判定 */
     decide?: {
         mention: 'ignore' | 'force';

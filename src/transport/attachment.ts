@@ -19,10 +19,14 @@ const DOWNLOAD_TIMEOUT_MS = 15_000;
 export interface DownloadedFile {
   /** 原始文件名（用于与消息附件关联） */
   filename: string;
+  /** 原始附件 URL（用于同名文件精确一对一关联，避免两个同名附件互相串路径） */
+  url?: string;
   /** 本地绝对路径 */
   localPath: string;
   /** 相对 cwd 的显示路径（@提及 / 工具访问用） */
   displayPath: string;
+  /** 是否确实已下载落盘；因超大小限制跳过时为 false（调用方应保留原 URL 而不替换为不存在路径） */
+  downloaded?: boolean;
 }
 
 /** 文件名净化：去路径、过滤危险字符，防止路径穿越 */
@@ -190,7 +194,7 @@ export async function downloadFileAttachments(
 
     if (file.size > MAX_DOWNLOAD_BYTES) {
       logger.debug(`im-qqbot: skip download (${file.size}B too large): ${file.filename}`);
-      results.push({ filename: file.filename, localPath, displayPath });
+      results.push({ filename: file.filename, url: file.url, localPath, displayPath, downloaded: false });
       continue;
     }
 
@@ -208,7 +212,7 @@ export async function downloadFileAttachments(
     }
     logger.debug(`im-qqbot: attachment downloaded: ${file.filename} (${formatSize(bytes)}) → ${displayPath}`);
 
-    results.push({ filename: file.filename, localPath, displayPath });
+    results.push({ filename: file.filename, url: file.url, localPath, displayPath, downloaded: true });
   }
 
   return results;

@@ -29,6 +29,7 @@ import { QqUserQuestionsController, registerQuestionController } from '../featur
 import { handleGroupJoinRequestEvent } from '../features/group-join-request.js';
 import { handleGroupMemberAddEvent, handleGroupAddRobotEvent, handleGroupDelRobotEvent, handleGroupMemberRemoveEvent, handleFriendAddEvent, handleFriendDelEvent, handleMsgRejectEvent, handleMsgReceiveEvent, handleGroupBotProactiveMsgChangeEvent, handleGroupMemberRoleChangeEvent, handleGroupBotPermissionChangeEvent, handleGroupBotRecvScopeChangeEvent, safeAppendUserMessage, } from '../features/group-hub.js';
 import { buildGatewayEventScope, dispatchGatewayEvent, clearGatewayEventListeners, setActiveGatewayOwner } from '../features/ext-gateway-events.js';
+import { maybeSeedDefaultPrivateMenu } from '../features/menu-seed.js';
 import { registerSessionManager, setBotOnline } from '../features/session-registry.js';
 import { BotplayController, registerBotplayController, setBotplayTriggerImpl, setBotplayCatalogImpl } from '../features/botplay.js';
 import { createCardCallbackController } from '../features/card-callback.js';
@@ -239,12 +240,23 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
         logger: process.env.QQBOT_DEBUG_CONSOLE ? console : logger,
     });
     logger.info(`QQBot SDK initialized (UA: ${userAgent})${watchJoinRequests ? ' [watchJoinRequests: GROUP_MEMBER_EVENT 已订阅]' : ''}`);
+    // ★ 2026-12-18（PR #155 复审 Major #2）：扩展示例（含 switch-watch.mjs / 示例命令 / 示例工具 / 钩子）
+    //   必须在 `setupMiddlewares` 首次扫描入站与命令目录**之前**铺入磁盘，
+    //   确保首次安装或升级后当次连接即刻生效（不再出现菜单已铺、入站扩展未加载的窗口期）。
+    try {
+        const es = await import('../features/extension-store.js');
+        const seededCount = es.seedExampleTools(dataRootOf(config), logger) ?? 0;
+        if (seededCount > 0) {
+            logger.info(`[im-qqbot] 已自动铺设 ${seededCount} 个扩展示例（早于中间件与入站扩展扫描）`);
+        }
+    }
+    catch { /* 铺示例失败不影响启动 */ }
     // ── 中间件链 ──
     // ★★ 4.2（第二版修正）：中间件层的清理**必须并进 listenerDisposers**，
     //   不能走 `hooks.onDisposer` —— 那是**单槽赋值**（index.ts: `onDisposer: (d) => { gatewayDispose = d }`），
     //   下面 `ctx.effect` 里真正的 `hooks.onDisposer(dispose)` 会把它立刻覆盖掉，
     //   而热重建只调最后保存的那个函数 ⇒ debounce 的 INJECTORS / 窗口 timer 永远清不掉。
-    await setupMiddlewares(bot, config, manager, logger, ctx, (fn) => {
+    const mwHandle = await setupMiddlewares(bot, config, manager, logger, ctx, (fn) => {
         trackListener(fn);
     });
     // 2026-10-20: 消息历史台账（落盘、按会话一个文件）
@@ -1082,35 +1094,8 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
     //  用动态 import 避免与 channel-tools 的循环依赖；函数内部自己 `ctx.root ?? ctx`，幂等 + 节流。
     //  工具名 = `<name>__<人设id>`（分隔符只能是 [a-zA-Z0-9_-]，`@` 会被 LLM API 拒 —— 见 channel-tools 注释）。
     void (async () => {
-        // ★ 2026-12-08（CodeRabbit Major）：**铺示例只跑这一次**，而且要在注册之前跑。
-        //   原来这里先跑一次、下面「见面礼」那段又跑一次 —— 第二次把变更计数吞掉了
-        //   （它自己的 n 才是给 reloadExtCommands 用的），等于白铺一遍还多一次扫盘。
-        //   现在：这里拿到 seededCount，铺完立刻（且只在这里）触发一次扩展命令重载；
-        //   下面那段只保留注释说明，不再重复调用。
-        let seededCount = 0;
-        try {
-            const es = await import('../features/extension-store.js');
-            seededCount = es.seedExampleTools(dataRootOf(config), logger) ?? 0;
-        }
-        catch { /* 铺示例失败不影响注册 */ }
-        if (seededCount > 0) {
-            logger.info(`[im-qqbot] 已自动铺设 ${seededCount} 个扩展示例`);
-            // 扩展命令是**插件启动时**扫描的，示例是启动之后才铺进来的 ⇒ 新文件不注册，
-            // 表现为"文件明明在，命令却当普通文本进了上下文"。铺完当场重载一次命令。
-            try {
-                const rl = await import('../features/ext-reload.js');
-                // ★ 2026-12-08：**显式传 dataRoot** —— 多实例场景下不传只能命中"唯一那个"，
-                //   注册了多个实例时直接返回 error（等于白重载）。
-                const r = await rl.reloadExtCommands(dataRootOf(config));
-                if (r && typeof r === 'object' && 'error' in r) {
-                    logger.debug?.('[im-qqbot] 铺完重载命令未生效: ' + String(r.error));
-                }
-                else {
-                    logger.info('[im-qqbot] 铺完已重载扩展命令: ' + JSON.stringify(r));
-                }
-            }
-            catch { /* 重载失败不影响启动，最多下次重启才认 */ }
-        }
+        // ★ 2026-12-18（PR #155 复审 Major #2）：`seedExampleTools` 已前移至 `setupMiddlewares` 之前执行，
+        //   commands / inbound / hooks / tools 在首次扫描前均已就位，这里不再重复铺设。
         for (let i = 0; i < 12; i++) {
             // ★ 4.2：网关已拆就别再注册了（原来会白跑满 60 秒，还可能往已停的实例里塞工具）
             if (gatewayDisposed)
@@ -1585,6 +1570,22 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             diagWrite('qqbot-boot-diag', `bot ready ns=${String(myNs)} appId=${String(config.appId)}`);
         }
         catch { /* 忽略 */ }
+        // ★ 2026-12-18：机器人首次连接成功时，自动检测私聊菜单是否未满且未配置过本插件默认开关（不唤醒AI / 联网搜索）
+        //   仅生效一次（本地按 appId 记状态 + 线上非空检测插件开关 ID 防换设备重复配置）；不阻塞启动、失败静默跳过。
+        const menuApi = manager.mediaApi
+            ?? manager.groupAdmin;
+        void maybeSeedDefaultPrivateMenu({
+            appId: String(config.appId ?? ''),
+            dataRoot: dataRootOf(config),
+            api: menuApi,
+            logger,
+            isDisposed: () => gatewayDisposed,
+            isConsumerReady: () => mwHandle.isNoWakeConsumerReady(),
+        }).then((r) => {
+            if (r.outcome === 'seeded') {
+                console.log(`[im-qqbot] 已自动配置私聊默认开关菜单 (${r.addedIds.join(', ')}) appId=${config.appId}`);
+            }
+        }).catch(() => { });
     });
     // ── 生命周期 ──
     let stopScheduler;
