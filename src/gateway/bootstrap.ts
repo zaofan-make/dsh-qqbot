@@ -286,6 +286,17 @@ export async function bootstrapGateway(
   } as ConstructorParameters<typeof QQBot>[0]);
   logger.info(`QQBot SDK initialized (UA: ${userAgent})${watchJoinRequests ? ' [watchJoinRequests: GROUP_MEMBER_EVENT 已订阅]' : ''}`);
 
+  // ★ 2026-12-18（PR #155 复审 Major #2）：扩展示例（含 switch-watch.mjs / 示例命令 / 示例工具 / 钩子）
+  //   必须在 `setupMiddlewares` 首次扫描入站与命令目录**之前**铺入磁盘，
+  //   确保首次安装或升级后当次连接即刻生效（不再出现菜单已铺、入站扩展未加载的窗口期）。
+  try {
+    const es = await import('../features/extension-store.js');
+    const seededCount = es.seedExampleTools(dataRootOf(config), logger) ?? 0;
+    if (seededCount > 0) {
+      logger.info(`[im-qqbot] 已自动铺设 ${seededCount} 个扩展示例（早于中间件与入站扩展扫描）`);
+    }
+  } catch { /* 铺示例失败不影响启动 */ }
+
   // ── 中间件链 ──
   // ★★ 4.2（第二版修正）：中间件层的清理**必须并进 listenerDisposers**，
   //   不能走 `hooks.onDisposer` —— 那是**单槽赋值**（index.ts: `onDisposer: (d) => { gatewayDispose = d }`），
@@ -1094,32 +1105,8 @@ export async function bootstrapGateway(
   //  用动态 import 避免与 channel-tools 的循环依赖；函数内部自己 `ctx.root ?? ctx`，幂等 + 节流。
   //  工具名 = `<name>__<人设id>`（分隔符只能是 [a-zA-Z0-9_-]，`@` 会被 LLM API 拒 —— 见 channel-tools 注释）。
   void (async () => {
-    // ★ 2026-12-08（CodeRabbit Major）：**铺示例只跑这一次**，而且要在注册之前跑。
-    //   原来这里先跑一次、下面「见面礼」那段又跑一次 —— 第二次把变更计数吞掉了
-    //   （它自己的 n 才是给 reloadExtCommands 用的），等于白铺一遍还多一次扫盘。
-    //   现在：这里拿到 seededCount，铺完立刻（且只在这里）触发一次扩展命令重载；
-    //   下面那段只保留注释说明，不再重复调用。
-    let seededCount = 0;
-    try {
-      const es = await import('../features/extension-store.js');
-      seededCount = es.seedExampleTools(dataRootOf(config), logger) ?? 0;
-    } catch { /* 铺示例失败不影响注册 */ }
-    if (seededCount > 0) {
-      logger.info(`[im-qqbot] 已自动铺设 ${seededCount} 个扩展示例`);
-      // 扩展命令是**插件启动时**扫描的，示例是启动之后才铺进来的 ⇒ 新文件不注册，
-      // 表现为"文件明明在，命令却当普通文本进了上下文"。铺完当场重载一次命令。
-      try {
-        const rl = await import('../features/ext-reload.js');
-        // ★ 2026-12-08：**显式传 dataRoot** —— 多实例场景下不传只能命中"唯一那个"，
-        //   注册了多个实例时直接返回 error（等于白重载）。
-        const r = await rl.reloadExtCommands(dataRootOf(config));
-        if (r && typeof r === 'object' && 'error' in r) {
-          logger.debug?.('[im-qqbot] 铺完重载命令未生效: ' + String((r as { error: string }).error));
-        } else {
-          logger.info('[im-qqbot] 铺完已重载扩展命令: ' + JSON.stringify(r));
-        }
-      } catch { /* 重载失败不影响启动，最多下次重启才认 */ }
-    }
+    // ★ 2026-12-18（PR #155 复审 Major #2）：`seedExampleTools` 已前移至 `setupMiddlewares` 之前执行，
+    //   commands / inbound / hooks / tools 在首次扫描前均已就位，这里不再重复铺设。
     for (let i = 0; i < 12; i++) {
       // ★ 4.2：网关已拆就别再注册了（原来会白跑满 60 秒，还可能往已停的实例里塞工具）
       if (gatewayDisposed) return;

@@ -19,7 +19,8 @@ import { isSlimTone } from '../slim/tones/index.js';
 import type { SlimRuntimeConfig, SlimTone } from '../slim/types.js';
 import { markSlimSession, readSlimBinding, slimSessionFile, slimLegacySessionFile } from '../slim/session-store.js';
 import { deriveSessionIdFromKey } from '../shared/utils.js';
-import { resetTurnState, markTurnDispatched, TURN_STALE_MS } from './turn-activity.js';
+import { resetTurnState, markTurnDispatched, healStuckTurn, TURN_STALE_MS } from './turn-activity.js';
+import { normalizeOwnerList, resolveInterjectOwner, type InterjectOptions } from './interject-owner.js';
 import { WEB_DIRECT_ACTOR, normalizeOwners, sessionIdOf } from './web-direct.js';
 
 export { WEB_DIRECT_ACTOR };
@@ -4499,6 +4500,96 @@ export class SessionManager {
       return true;
     } catch (err) {
       this.logger.warn?.(`injectToPeer failed: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+  }
+
+  /** 返回本实例配置的主人 openid 白名单（实时读当前 config，已去重清洗） */
+  getOwners(): string[] {
+    return normalizeOwnerList(this.config.groupAdmin?.owners);
+  }
+
+  /**
+   * 即时插话注入（2026-12-18）：向某会话注入一条合成消息并**在当前回合下一步立即生效**。
+   *   · 优先走宿主 `agent.steer(msg)`（`send(msg, 'next-step', wakeup: true)`：回合进行中在下一步读到；
+   *     若回合已空闲则立即唤醒新回合）；
+   *   · 宿主无 `steer` 且当前回合进行中 → 走 `agent.inject(msg)` 插进下一步；
+   *   · 其余（空闲且无 `steer`）→ 退回 `agent.followup(msg)`（与 `injectToPeer` 一致）。
+   *   · 默认不赋予主人身份（fail-closed）；传 `{ asOwner: true, ownerOpenid? }` 且命中本实例主人白名单时，
+   *     才将当前回合 `turnSenderId` 绑定为对应主人 openid（不改动 `panelTurnAuthorized`）。
+   */
+  async interjectToPeer(
+    scope: ChatScope,
+    peerId: string,
+    text: string,
+    sourceKind?: string,
+    opts?: InterjectOptions,
+  ): Promise<boolean> {
+    const key = this.sessionKey(scope, peerId);
+    const record = this.sessions.get(key);
+    if (!record) return false;
+    const t = String(text ?? '').trim();
+    if (!t) return false;
+    const ownerRes = resolveInterjectOwner(this.getOwners(), opts);
+    if (!ownerRes.ok) {
+      this.logger.warn?.(`interjectToPeer rejected: ${ownerRes.reason}`);
+      return false;
+    }
+    const ownerId = ownerRes.ownerId;
+    try {
+      const message = createUserMessage({
+        content: [{ type: 'text', text: t }],
+        source: (sourceKind && sourceKind !== 'user' ? { kind: sourceKind } : { kind: 'user' }) as never,
+      });
+      healStuckTurn(record);
+      const hostBusy = record.turnDispatched === true || record.turnActive === true;
+      const ag = record.agent as unknown as {
+        steer?: (m: unknown) => void;
+        inject?: (m: unknown) => void;
+        followup?: (m: unknown) => void;
+      };
+      if (typeof ag?.steer === 'function') {
+        if (!hostBusy) {
+          record.turnSenderId = ownerId;
+          record.panelTurnAuthorized = false;
+          this.clearWebDirectTurn(record.sessionId);
+          record.turnOrigin = 'qq';
+          record.interjectLifted = false;
+          record.turnStartAt = Date.now();
+        } else if (ownerId) {
+          record.turnSenderId = ownerId;
+        }
+        ag.steer(message);
+        markTurnDispatched(record, Date.now(), { refresh: !hostBusy });
+        record.lastActivity = Date.now();
+        this.logger.info(`interjectToPeer(steer): ${key} busy=${hostBusy} asOwner=${!!ownerId} ok`);
+        return true;
+      }
+      if (hostBusy && typeof ag?.inject === 'function') {
+        if (ownerId) record.turnSenderId = ownerId;
+        ag.inject(message);
+        record.lastActivity = Date.now();
+        this.logger.info(`interjectToPeer(inject): ${key} asOwner=${!!ownerId} ok`);
+        return true;
+      }
+      if (typeof ag?.followup === 'function') {
+        if (!hostBusy) {
+          record.turnSenderId = ownerId;
+          record.panelTurnAuthorized = false;
+          this.clearWebDirectTurn(record.sessionId);
+          record.turnOrigin = 'qq';
+          record.interjectLifted = false;
+          record.turnStartAt = Date.now();
+        }
+        ag.followup(message);
+        markTurnDispatched(record, Date.now(), { refresh: !hostBusy });
+        record.lastActivity = Date.now();
+        this.logger.info(`interjectToPeer(followup): ${key} asOwner=${!hostBusy && !!ownerId} ok`);
+        return true;
+      }
+      return false;
+    } catch (err) {
+      this.logger.warn?.(`interjectToPeer failed: ${err instanceof Error ? err.message : String(err)}`);
       return false;
     }
   }

@@ -162,6 +162,7 @@ export interface OutboundExtHook {
   // ★ 2026-11-24（子代理审查 M7）：出站扩展的这三个能力以前靠「多塞几个键」侥幸透传，
   //   类型层没声明 —— 任何一次"显式挑字段"的重构都会让它们静默失效，且编译期零提示。
   appendWake?: (text: string) => unknown;
+  appendInterject?: (text: string, opts?: { asOwner?: boolean; ownerOpenid?: string }) => unknown;
   appendSilent?: (text: string) => unknown;
 }
 

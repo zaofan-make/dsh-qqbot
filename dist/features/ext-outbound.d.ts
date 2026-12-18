@@ -195,6 +195,15 @@ export interface OutboundCtx {
      *   现在由挂载点喂进来；拿不到就是 undefined，调用方自己判空。
      */
     appendWake?: (text: string) => Promise<boolean>;
+    /**
+     * ★ 2026-12-18：当前回合即时插话反馈（优先 `agent.steer` → 忙时 `agent.inject` → 空闲退回 `appendWake`）。
+     * 适合出站拦截/风格校验后立刻在当前回合下一步告知模型重写，不必等整回合结束后再开下一轮。
+     * 可选传 `{ asOwner: true, ownerOpenid? }` 按主人白名单赋予本回合主人身份（默认 `false`）。
+     */
+    appendInterject?: (text: string, opts?: {
+        asOwner?: boolean;
+        ownerOpenid?: string;
+    }) => Promise<boolean>;
 }
 /** 出站中间件签名：与 inbound 的 `(ctx, next)` 对称 */
 export type OutboundMiddleware = (ctx: OutboundCtx, next: () => Promise<void>) => unknown;
@@ -314,6 +323,11 @@ export interface RunOutboundOptions {
      *   缺了就降级成 undefined，扩展自己判空。
      */
     appendWake?: (text: string) => unknown;
+    /** ★ 2026-12-18：当前回合即时插话反馈（steer → 忙时 inject → followup；支持可选 `{ asOwner, ownerOpenid }`） */
+    appendInterject?: (text: string, opts?: {
+        asOwner?: boolean;
+        ownerOpenid?: string;
+    }) => unknown;
     /**
      * ★ 2026-11-24：静默注入（只落上下文、不唤醒）—— 与能力包的 `appendSilent` 同义。
      *   由挂载点喂进来，缺了就 undefined。

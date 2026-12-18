@@ -6286,4 +6286,13 @@ getAll(scope) {
   - 聚合窗口（`debounce.ts`）中全员 `silentOnly` 才静默入站；若用户关闭「不唤醒AI」开关后紧接着发一句正常消息进入同一窗口，整窗连同前面的图片说明一起唤醒 AI。与 `forceWake` 冲突时强唤醒优先。
 - **`examples/ext-inbound/switch-watch.mjs` 升级并加入自动铺设白名单**（`src/features/extension-store.ts`）：
   - 同时支持 `no_wake`（调 `ctx.silentOnly`）与 `web_search`（兼容 `search` / `serach`，按 `ctx.isOwner` 拼「主人/用户打开了联网搜索」）；
-  - 开箱即用（无状态文件默认启用，仍兼容 `/开关监听 关` 写入的 `enabled: false`），未拨开关时零干预，斜杠命令一律跳过。
+  - 开箱即用（无状态文件默认启用，仍兼容 `/开关监听 关` 写入的 `enabled: false`），先提取 `messageScene.ext` 开关 ID、无开关直接 `next()`（热路径零磁盘 I/O），斜杠命令一律跳过。
+- **PR #155 复审收口（CodeRabbit + Gemini）**：
+  - `inbound.ts` `extSilentOnly` 分支在落盘/注入前先调用 `buildAggregateBlocks` 构建多模态图片块（严禁置 `turnActive`），返回前归还 `qqCooldownRollback.restore()`；
+  - `bootstrap.ts` 将 `seedExampleTools` 前移至 `setupMiddlewares` 之前，消除首次安装/升级时入站扩展晚于首次扫描的窗口；
+  - `menu-seed.ts`（同步 `settings-host.js`）改用严格白名单键校验（顶层仅认 `version`/`menu`，`menu` 仅认 `items`），拒绝 `{ menu: { buttons: [] } }`、`{ version: 1, items: [] }` 等异常形态；若磁盘已有旧版不含 `no_wake`/`silentOnly` 的 `switch-watch.mjs` 则先跳过并告警（不写完成标记）；并发单飞在旧实例因卸载跳过后允许活跃新实例自动补跑；
+  - `debounce.ts` 全静默窗口在回合忙碌时不再绕过 `busyRec.turnActive`（亦不触发 interject），安静等回合结束再落盘；全静默聚合派发前补跑 `downloadFileAttachments` 写入 `downloadedFiles`。
+- **合成消息即时插话能力（洁净室实现）+ 可选主人身份**（`src/session/interject-owner.ts` + `src/session/session-manager.ts` + `src/transport/outbound.ts` + `src/transport/outbound-buffer.ts` + `src/features/ext-outbound.ts` + `src/features/ext-capabilities.ts` + `src/gateway/debounce.ts`）：
+  - 提供四处入口：`SessionManager.interjectToPeer`、出站 `ctx.appendInterject`、统一能力包 `caps.appendInterject` / `caps.interjectTo`、`debounce.injectSynthetic(..., { interject: true })`。
+  - 采用 `agent.steer` → 忙时 `agent.inject` → 闲时 `agent.followup` 阶梯路由；`caps.interjectTo` 严格绑定签发实例与网关代次，会话被回收时自动 `getOrCreate` 重建；`appendInterject` 跟踪 fork 换代后的最新 `rec.agent`。
+  - 支持可选 `{ asOwner?: boolean; ownerOpenid?: string }`：默认 fail-closed 不赋予主人身份；`asOwner: true` 仅从本实例配置的主人白名单 `config.groupAdmin.owners` 解析（缺省取 `owners[0]`，显式 `ownerOpenid` 必须在白名单内，否则拒绝返回 `false`），命中时绑定当前回合 `turnSenderId`（使 `env.user.isOwner === true`，绝不修改 `panelTurnAuthorized`）。

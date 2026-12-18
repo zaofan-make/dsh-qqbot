@@ -637,6 +637,19 @@ export function makeOutboundCtx(initialText, opts = {}, state = { text: initialT
                 },
             }
             : {}),
+        ...(typeof opts.appendInterject === 'function'
+            ? {
+                appendInterject: async (text, iOpts) => {
+                    try {
+                        const r = await opts.appendInterject(String(text ?? ''), iOpts);
+                        return r === true;
+                    }
+                    catch {
+                        return false;
+                    }
+                },
+            }
+            : {}),
         // ★ 2026-11-24：静默注入 / 官方 API —— 由挂载点喂进来，缺则 undefined
         ...(typeof opts.appendSilent === 'function'
             ? {

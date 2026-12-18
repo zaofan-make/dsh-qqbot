@@ -72,22 +72,46 @@ function writeAppState(dataRoot, appId, rec) {
         writeFileSync(file, payload, 'utf8');
     }
 }
-/** 校验 GET /v2/menu 响应：仅放行合法 `{}` 或结构完好的 `{ version?, menu? }`，杜绝误覆盖线上菜单 */
+const ALLOWED_TOP_KEYS = new Set(['version', 'menu']);
+const ALLOWED_MENU_KEYS = new Set(['items']);
+/** 校验 GET /v2/menu 响应：严格白名单键检查，仅放行 `{}` 或结构完好的 `{ version?, menu?: { items?: [] } }`，杜绝误覆盖线上菜单 */
 function parseExistingMenuItems(data) {
     if (!isPlainObj(data))
         return { ok: false, reason: '响应不是对象' };
     const keys = Object.keys(data);
-    const badMenuObj = data.menu !== undefined && !isPlainObj(data.menu);
-    const badItems = isPlainObj(data.menu) && data.menu.items !== undefined && !Array.isArray(data.menu.items);
+    if (keys.some((k) => !ALLOWED_TOP_KEYS.has(k))) {
+        return { ok: false, reason: '返回包含未识别字段' };
+    }
+    const badMenuObj = data.menu !== undefined && data.menu !== null && !isPlainObj(data.menu);
+    const badMenuKeys = isPlainObj(data.menu) && Object.keys(data.menu).some((k) => !ALLOWED_MENU_KEYS.has(k));
+    const badItems = isPlainObj(data.menu) && data.menu.items !== undefined && data.menu.items !== null && !Array.isArray(data.menu.items);
     const badVersion = data.version !== undefined && (typeof data.version !== 'number' || !Number.isFinite(data.version));
-    const unknownShape = keys.length > 0 && data.menu === undefined && data.version === undefined;
-    if (badMenuObj || badItems || badVersion || unknownShape) {
+    if (badMenuObj || badMenuKeys || badItems || badVersion) {
         return { ok: false, reason: '返回结构异常' };
     }
     const items = isPlainObj(data.menu) && Array.isArray(data.menu.items)
         ? data.menu.items
         : [];
     return { ok: true, items };
+}
+/**
+ * 老用户升级保护（PR #155 复审细节 #9）：
+ * 若用户此前按旧文档手动放过旧版 `switch-watch.mjs`（源码不含 `no_wake` 或 `silentOnly`），
+ * 因为自动铺设遵循「只补不覆盖」，旧脚本不会拦截 `no_wake`，此时先跳过铺设并提醒升级该文件，
+ * 不写本地完成标记，用户更新后重连即可自动补齐默认开关。
+ */
+function hasOutdatedSwitchWatch(dataRoot) {
+    const file = join(dataRoot, '.qqbot-extensions', 'inbound', 'switch-watch.mjs');
+    try {
+        if (!existsSync(file))
+            return { outdated: false, file };
+        const src = readFileSync(file, 'utf8');
+        const supportsNoWake = src.includes(SEED_SWITCH_NO_WAKE) && src.includes('silentOnly');
+        return { outdated: !supportsNoWake, file };
+    }
+    catch {
+        return { outdated: false, file };
+    }
 }
 function collectSwitchIds(items) {
     const out = new Set();
@@ -117,6 +141,12 @@ async function runSeed(opts) {
     const local = readAllState(dataRoot)[appId];
     if (local && local.version === 1) {
         return { outcome: 'already-seeded-local' };
+    }
+    // ①.5 老用户旧版 switch-watch.mjs 升级保护（避免只推上「不唤醒AI」按钮却由旧脚本放行唤醒）
+    const swCheck = hasOutdatedSwitchWatch(dataRoot);
+    if (swCheck.outdated) {
+        logger?.warn?.(`[menu-seed] 检测到旧版入站扩展 ${swCheck.file} 尚不支持 no_wake / silentOnly，暂跳过自动铺设私聊默认开关（请更新该文件并重启/重连，届时将自动补齐）`);
+        return { outcome: 'skipped', reason: '旧版 switch-watch.mjs 不支持 no_wake / silentOnly' };
     }
     // ② 拉取线上当前菜单
     let getRes;
@@ -217,8 +247,16 @@ export function maybeSeedDefaultPrivateMenu(opts) {
     if (!appId)
         return Promise.resolve({ outcome: 'skipped', reason: '缺少 appId' });
     const existing = inFlightByAppId.get(appId);
-    if (existing)
-        return existing;
+    if (existing) {
+        // ★ 2026-12-18（PR #155 复审 Minor #6）：保持同 appId 串行，但若旧任务因旧实例卸载而跳过，
+        //   且新调用方仍活跃，则使用新调用方的参数补跑一轮（避免重连拆旧启新期间新实例漏铺设）。
+        return existing.then((prev) => {
+            if (prev.outcome === 'skipped' && prev.reason === '实例已卸载' && !opts.isDisposed?.()) {
+                return maybeSeedDefaultPrivateMenu(opts);
+            }
+            return prev;
+        });
+    }
     const p = runSeed(opts)
         .catch((err) => ({
         outcome: 'skipped',

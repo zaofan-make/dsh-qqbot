@@ -1217,6 +1217,22 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
     //     · 绝不回落到 `followup`（严守「不唤醒 AI」契约）。
     const extSilentOnly = mwState.qqInboundSilentOnly === true && mwState.qqInboundForceWake !== true;
     if (extSilentOnly) {
+        // ★ 2026-12-18（PR #155 复审 Major #1）：在静默落盘/注入前先构建多模态图片块，
+        //   确保连续开启「不唤醒AI」发多张图时，图片块随本条消息完整写入上下文（避免超过 aggMax 后被缓冲挤掉只剩文本路径）。
+        //   ⚠️ 红线：绝不能在静默分支里调用 markTurnActive（静默不唤醒 AI，不会触发 turn/end）。
+        try {
+            if (config.imageAggregate?.enabled === true) {
+                const aggBlocks = await buildAggregateBlocks(`${scope}:${peerId}`, record.agent, logger);
+                if (aggBlocks && aggBlocks.length > 0) {
+                    const prev = message.content ?? content;
+                    message = createUserMessage({ content: [...prev, ...aggBlocks], source: { kind: 'user' } });
+                    logger.info(`[silent-only][图片聚合] 已随静默消息写入图片块: key=${scope}:${peerId} 块数=${aggBlocks.length}`);
+                }
+            }
+        }
+        catch (e) {
+            logger.warn(`[silent-only][图片聚合] 构建图片块失败(降级纯文本静默写入): ${e instanceof Error ? e.message : String(e)}`);
+        }
         const a = record.agent;
         const sess = a?.session;
         const injectOnly = () => {
@@ -1269,6 +1285,13 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
         if (stored && scope === 'group') {
             clearGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId);
         }
+        // ★ 2026-12-18（PR #155 复审 Minor #5）：静默路径未唤醒 AI、未产生回复，
+        //   若上游群冷却中间件（聚合关闭或 silenceSec=0 直放路径）已先占用冷却，返回前必须归还。
+        try {
+            mwState.qqCooldownRollback?.restore();
+        }
+        catch { /* ignore */ }
+        mwState.qqCooldownRollback = undefined;
         const why = typeof mwState.qqInboundSilentOnlyReason === 'string' && mwState.qqInboundSilentOnlyReason
             ? ` (${mwState.qqInboundSilentOnlyReason})`
             : '';

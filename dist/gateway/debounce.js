@@ -2,6 +2,8 @@ import { healStuckTurn } from '../session/turn-activity.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { dataRootOf, stickerDirOf } from './data-root.js';
 import { handleInbound, buildQuotePart } from '../transport/inbound.js';
+import { downloadFileAttachments } from '../transport/attachment.js';
+import { resolveInterjectOwner } from '../session/interject-owner.js';
 import { getHistoryStore, historyGroupKey, clearGroupHistory } from '../features/history-store.js';
 import { lookupImagePath } from '../features/image-path-cache.js';
 import { pushAggImage } from '../features/image-aggregate.js';
@@ -419,7 +421,7 @@ onDispose) {
                     }
                     catch { /* ignore */ }
                 }
-                if (busyRec?.turnActive && !allSilentOnly) {
+                if (busyRec?.turnActive) {
                     // ★★ 插话模式(2026-10-07 主人定, 设置项 behavior.debounce.busySendMode) ——
                     //   排队(默认/现状) vs 插话。插话 = 消息**照样先聚合**(静默秒数/条数上限都不变),
                     //   但不等这轮回合结束 —— 聚合好就经 agent.inject 塞进当前回合的**下一个轮次边界**
@@ -429,6 +431,8 @@ onDispose) {
                     //      效果等同排队 —— 这是宿主 inject 的固有语义, 不是 bug。
                     //   ⚠️ 插话是"即时补料"不是"派发回复": 不唤醒 ⇒ 不消耗群冷却, 也不在这里走冷却判断。
                     // ★ 2026-12-18：扩展可按会话覆盖（caps.setBusySendMode）—— 单会话覆盖 > 设置页全局 > 默认 queue
+                    // ★ 2026-12-18（PR #155 复审 Minor #4）：全静默窗口（allSilentOnly）在回合进行中不再绕过 busyRec.turnActive，
+                    //   也不走 interject，而是安静留在防抖窗口里等 turn/end 后再落盘，避免打断专注回合或提前暴露给当前回合。
                     const busyScopeForMode = fKind === 'group' ? 'group' : 'c2c';
                     const modeOverride = typeof manager.getBusySendModeOverride === 'function'
                         ? manager
@@ -437,7 +441,7 @@ onDispose) {
                     const effBusyMode = modeOverride?.mode === 'interject' || modeOverride?.mode === 'queue'
                         ? modeOverride.mode
                         : busySendModeOf(config);
-                    if (effBusyMode === 'interject') {
+                    if (effBusyMode === 'interject' && !allSilentOnly) {
                         // ★ 2026-12-18 主人定：主人在场不限制插话 —— 面板租约回合也不再把含群友消息的批次挡在插话之外
                         //   （群友消息不升级回合归属，见下方「仅主人发言才升级 turnSenderId」）。
                         const _aggCfg = config.imageAggregate;
@@ -646,6 +650,30 @@ onDispose) {
                             cooldownAt.set(gid, prev); },
                     };
                 }
+                // ★ 2026-12-18（PR #155 复审 Minor #7）：全静默窗口跳过了下游 attachmentProcessor，
+                //   在派发给 handleInbound 前补跑一次 file 附件下载，确保静默上下文拿到完整本地路径。
+                if (allSilentOnly) {
+                    const groupFileAtts = [];
+                    for (const e of entries) {
+                        const atts = e.msg.attachments;
+                        if (Array.isArray(atts)) {
+                            for (const a of atts) {
+                                if (a && a.content_type === 'file' && a.url)
+                                    groupFileAtts.push(a);
+                            }
+                        }
+                    }
+                    if (groupFileAtts.length > 0) {
+                        try {
+                            const dl = await downloadFileAttachments(groupFileAtts, dataRootOf(config), String(curMsg.messageId ?? 'unknown'), logger);
+                            if (dl.length > 0)
+                                state.downloadedFiles = dl;
+                        }
+                        catch (err) {
+                            logger.warn(`[debounce][silent-only] 群聊文件附件下载失败: ${err instanceof Error ? err.message : String(err)}`);
+                        }
+                    }
+                }
                 logger.debug(`[debounce] flush(group ${gid}) 窗口${entries.length}条/store${storeHist.length}条 → handleInbound`);
                 await handleInbound(curMsg, manager, config, logger, state);
             }
@@ -667,10 +695,22 @@ onDispose) {
                     content: textLines.join('\n'),
                     attachments: allAtts.length > 0 ? allAtts : undefined,
                 };
+                let downloadedFiles;
+                if (allSilentOnly && allAtts.length > 0) {
+                    try {
+                        const dl = await downloadFileAttachments(allAtts, dataRootOf(config), String(base.messageId ?? 'unknown'), logger);
+                        if (dl.length > 0)
+                            downloadedFiles = dl;
+                    }
+                    catch (err) {
+                        logger.warn(`[debounce][silent-only] 私聊文件附件下载失败: ${err instanceof Error ? err.message : String(err)}`);
+                    }
+                }
                 logger.debug(`[debounce] flush(c2c ${String(base.senderId ?? '')}) ${entries.length}条 → handleInbound`);
                 await handleInbound(merged, manager, config, logger, {
                     aggregated: w.turnDeferred === true,
                     ...(w.quote ? { quote: w.quote } : {}),
+                    ...(downloadedFiles ? { downloadedFiles } : {}),
                     // ★ 2026-10-12：私聊同样把 forceWake 带下去（私聊本来就每条都进站，这里只是不丢标记）
                     ...(hasForceWake ? { qqInboundForceWake: true } : {}),
                     ...(allSilentOnly ? { qqInboundSilentOnly: true } : {}),
@@ -704,6 +744,63 @@ onDispose) {
             groupOpenid: scope === 'group' ? peerId : undefined,
             msgType: 0,
         };
+        // ★ 2026-12-18：显式要求合成消息「即时插话」（opts.interject === true）
+        //   跳过防抖静默与 queue 排队：优先走 manager.interjectToPeer（steer → 忙时 inject → followup），
+        //   支持通过 `opts.asOwner` / `opts.ownerOpenid` 按本实例主人白名单赋予主人身份。
+        if (opts?.interject === true) {
+            const interjectOpts = opts.asOwner === true
+                ? { asOwner: true, ...(opts.ownerOpenid !== undefined ? { ownerOpenid: opts.ownerOpenid } : {}) }
+                : undefined;
+            if (interjectOpts) {
+                const ownerCheck = resolveInterjectOwner(config.groupAdmin?.owners, interjectOpts);
+                if (!ownerCheck.ok) {
+                    logger.warn?.(`[debounce] 合成消息插话被拒: ${ownerCheck.reason}`);
+                    return false;
+                }
+            }
+            const senderTag = opts.senderName ? `[${opts.senderName}] ` : '';
+            const interjectBody = `${senderTag}${text}`.trim();
+            if (!interjectBody)
+                return false;
+            const recNow = manager.findByPeer(scope, peerId);
+            const mgrAny = manager;
+            if (recNow) {
+                if (healStuckTurn(recNow)) {
+                    try {
+                        console.warn('[debounce] 卡死回合标记已自愈 peer=' + peerId + '（turn/end 丢失？）');
+                    }
+                    catch { /* ignore */ }
+                }
+                if (typeof mgrAny.interjectToPeer === 'function') {
+                    void mgrAny.interjectToPeer(scope, peerId, interjectBody, 'user', interjectOpts).catch((err) => {
+                        logger.warn?.(`[debounce] 合成消息插话失败: ${err instanceof Error ? err.message : String(err)}`);
+                    });
+                    dbg(`inject(interject) ${key} asOwner=${opts.asOwner === true} text=${JSON.stringify(interjectBody.slice(0, 30))}`);
+                    logger.debug(`[debounce] 合成消息即时插话 ${key}: ${interjectBody.slice(0, 40)}`);
+                    return true;
+                }
+            }
+            else if (typeof mgrAny.getOrCreate === 'function' && typeof mgrAny.interjectToPeer === 'function') {
+                void (async () => {
+                    try {
+                        await mgrAny.getOrCreate(scope, peerId, opts.senderId || peerId, { scope, targetId: peerId });
+                        await mgrAny.interjectToPeer(scope, peerId, interjectBody, 'user', interjectOpts);
+                    }
+                    catch (err) {
+                        logger.warn?.(`[debounce] 合成消息重建并插话失败: ${err instanceof Error ? err.message : String(err)}`);
+                    }
+                })();
+                dbg(`inject(interject:create) ${key} asOwner=${opts.asOwner === true} text=${JSON.stringify(interjectBody.slice(0, 30))}`);
+                return true;
+            }
+            if (interjectOpts) {
+                logger.warn?.('[debounce] 当前 manager 不支持 interjectToPeer，拒绝降级丢弃 asOwner');
+                return false;
+            }
+            void handleInbound(fake, manager, config, logger, { mention: { wasMentioned: true } });
+            logger.debug(`[debounce] 合成消息(interject 无活跃记录) → handleInbound: ${text.slice(0, 40)}`);
+            return true;
+        }
         if (c.enabled && silenceMs > 0) {
             // 聚合启用 → 塞进同一窗口(标 wasMentioned 以绕过"无@冷却"推迟, 保证这批能派发)
             let w = windows.get(key);

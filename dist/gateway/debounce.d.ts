@@ -83,6 +83,9 @@ export declare function injectSynthetic(scope: 'group' | 'c2c', peerId: string, 
     senderId?: string;
     senderName?: string;
     wasMentioned?: boolean;
+    interject?: boolean;
+    asOwner?: boolean;
+    ownerOpenid?: string;
 }, owner?: unknown): boolean;
 export declare function debounceLayer(config: ImQQBotConfig, manager: SessionManager, logger: Logger, cooldownAt: Map<string, number>, 
 /**

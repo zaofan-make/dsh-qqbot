@@ -89,46 +89,46 @@ export function looksLikeSlashCommand(raw) {
 }
 
 export async function onInbound(ctx, next) {
-  if (isEnabled()) {
-    const msg = (ctx && ctx.message) || {};
-    const ids = parseActiveSwitchIds(extractSceneExt(msg));
-    const raw = String(msg.content ?? '');
+  const msg = (ctx && ctx.message) || {};
+  const ids = parseActiveSwitchIds(extractSceneExt(msg));
+  // 未拨开任何开关时零磁盘 I/O、零干预直接放行
+  if (ids.length === 0) return typeof next === 'function' ? next() : undefined;
 
-    if (ids.length > 0 && !looksLikeSlashCommand(raw)) {
-      const hasNoWake = ids.some((id) => NO_WAKE_IDS.has(id.toLowerCase()));
-      if (hasNoWake) {
-        // ① 「不唤醒AI」开关：走插件完整的仅静默入站路径（保留多图/文件/语音/引用，不唤醒 LLM）
-        if (typeof ctx.silentOnly === 'function') {
-          ctx.silentOnly({ reason: '私聊菜单「不唤醒AI」开关' });
-          return typeof next === 'function' ? next() : undefined;
+  const raw = String(msg.content ?? '');
+  if (!looksLikeSlashCommand(raw) && isEnabled()) {
+    const hasNoWake = ids.some((id) => NO_WAKE_IDS.has(id.toLowerCase()));
+    if (hasNoWake) {
+      // ① 「不唤醒AI」开关：走插件完整的仅静默入站路径（保留多图/文件/语音/引用，不唤醒 LLM）
+      if (typeof ctx.silentOnly === 'function') {
+        ctx.silentOnly({ reason: '私聊菜单「不唤醒AI」开关' });
+        return typeof next === 'function' ? next() : undefined;
+      }
+      // 兼容老版本插件（尚无 ctx.silentOnly）：有正文时退回 ctx.silentInto + annihilate
+      if (raw.trim() && typeof ctx.silentInto === 'function' && ctx.silentInto({ text: raw, reason: '私聊菜单「不唤醒AI」开关' })) {
+        if (typeof ctx.annihilate === 'function') {
+          ctx.annihilate({ reason: '私聊菜单「不唤醒AI」开关（已静默注入）', ownerAck: true });
         }
-        // 兼容老版本插件（尚无 ctx.silentOnly）：有正文时退回 ctx.silentInto + annihilate
-        if (raw.trim() && typeof ctx.silentInto === 'function' && ctx.silentInto({ text: raw, reason: '私聊菜单「不唤醒AI」开关' })) {
-          if (typeof ctx.annihilate === 'function') {
-            ctx.annihilate({ reason: '私聊菜单「不唤醒AI」开关（已静默注入）', ownerAck: true });
-          }
-          return undefined;
-        }
-      } else {
-        // ② 「联网搜索」等提示类开关：按发送者身份拼前缀提醒 AI
-        const who = ctx.isOwner === true ? '主人' : '用户';
-        const labels = [];
-        for (const id of ids) {
-          const label = SWITCH_LABELS[id.toLowerCase()] || SWITCH_LABELS[id] || id;
-          if (!labels.includes(label)) labels.push(label);
-        }
-        const pref = labels.map((l) => `【${who}打开了${l}】`).join('');
-        if (pref && !raw.startsWith(pref)) {
-          const newText = pref + raw;
-          let ok = false;
-          try {
-            ok = typeof ctx.rewrite === 'function'
-              ? !!ctx.rewrite({ text: newText, reason: '私聊菜单开关状态' })
-              : false;
-          } catch { /* ignore */ }
-          if (!ok) {
-            try { (ctx.message || msg).content = newText; } catch { /* ignore */ }
-          }
+        return undefined;
+      }
+    } else {
+      // ② 「联网搜索」等提示类开关：按发送者身份拼前缀提醒 AI
+      const who = ctx.isOwner === true ? '主人' : '用户';
+      const labels = [];
+      for (const id of ids) {
+        const label = SWITCH_LABELS[id.toLowerCase()] || SWITCH_LABELS[id] || id;
+        if (!labels.includes(label)) labels.push(label);
+      }
+      const pref = labels.map((l) => `【${who}打开了${l}】`).join('');
+      if (pref && !raw.startsWith(pref)) {
+        const newText = pref + raw;
+        let ok = false;
+        try {
+          ok = typeof ctx.rewrite === 'function'
+            ? !!ctx.rewrite({ text: newText, reason: '私聊菜单开关状态' })
+            : false;
+        } catch { /* ignore */ }
+        if (!ok) {
+          try { (ctx.message || msg).content = newText; } catch { /* ignore */ }
         }
       }
     }

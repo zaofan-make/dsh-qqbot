@@ -46,7 +46,8 @@ import { dirname, join, resolve as resolvePath } from 'node:path';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { canSilentlyAppend } from '../session/surface-guard.js';
 import { selfRestart } from '../commands/exit.js';
-import { markTurnDispatched } from '../session/turn-activity.js';
+import { markTurnDispatched, healStuckTurn } from '../session/turn-activity.js';
+import { resolveInterjectOwner } from '../session/interject-owner.js';
 import { SettingsReader } from '../model/settings-reader.js';
 import { nsPathsOf, DEFAULT_NS } from './ns-guard.js';
 import { dshHomePath, resolveProfileName } from '../shared/utils.js';
@@ -825,6 +826,107 @@ export function makeExtCaps(deps) {
             return false;
         },
         /**
+         * ★ 2026-12-18：当前会话即时插话（steer → 忙时 inject → followup），支持可选 `{ asOwner, ownerOpenid }`。
+         */
+        appendInterject: async (text, opts) => {
+            const t = String(text ?? '').trim();
+            if (!t) {
+                noteDeliver('appendInterject', false, new Error('text 为空'));
+                return false;
+            }
+            if (issuedGatewayOwner !== undefined && !isGatewayOwnerActive(issuedGwScope, issuedGatewayOwner)) {
+                noteDeliver('appendInterject', false, new Error('网关已热重建或卸载，旧能力包已失效'));
+                return false;
+            }
+            const baseAgent = deps.agent;
+            if (!baseAgent) {
+                noteDeliver('appendInterject', false, new Error('当前无会话 agent'));
+                return false;
+            }
+            try {
+                let rec;
+                let ownMgr;
+                const sc = String(deps.scope ?? '').trim();
+                const pid = String(deps.peerId ?? '').trim();
+                if ((sc === 'group' || sc === 'c2c') && pid) {
+                    ownMgr = (await resolveOwnManager());
+                    if (issuedGatewayOwner !== undefined && !isGatewayOwnerActive(issuedGwScope, issuedGatewayOwner)) {
+                        noteDeliver('appendInterject', false, new Error('网关已热重建或卸载，旧能力包已失效'));
+                        return false;
+                    }
+                    if (ownMgr?.findByPeer) {
+                        rec = ownMgr.findByPeer(sc, pid);
+                    }
+                }
+                const liveOwners = typeof ownMgr?.getOwners === 'function' ? ownMgr.getOwners() : deps.owners;
+                const ownerRes = resolveInterjectOwner(liveOwners, opts);
+                if (!ownerRes.ok) {
+                    noteDeliver('appendInterject', false, new Error(ownerRes.reason));
+                    return false;
+                }
+                const ownerId = ownerRes.ownerId;
+                let targetAgent = baseAgent;
+                if (rec?.agent && rec.agent !== baseAgent) {
+                    targetAgent = rec.agent;
+                }
+                const matchedRec = rec && (!rec.agent || rec.agent === targetAgent) ? rec : undefined;
+                if (matchedRec)
+                    healStuckTurn(matchedRec);
+                const hostBusy = matchedRec?.turnDispatched === true || matchedRec?.turnActive === true;
+                const msg = createUserMessage({ content: [{ type: 'text', text: t }], source: { kind: 'user' } });
+                if (typeof targetAgent.steer === 'function') {
+                    if (matchedRec && !hostBusy) {
+                        matchedRec.turnSenderId = ownerId;
+                        matchedRec.panelTurnAuthorized = false;
+                        try {
+                            ownMgr?.clearWebDirectTurn?.(matchedRec.sessionId);
+                        }
+                        catch { /* ignore */ }
+                        matchedRec.turnOrigin = 'qq';
+                        matchedRec.interjectLifted = false;
+                        matchedRec.turnStartAt = Date.now();
+                    }
+                    else if (matchedRec && ownerId) {
+                        matchedRec.turnSenderId = ownerId;
+                    }
+                    targetAgent.steer(msg);
+                    if (matchedRec)
+                        markTurnDispatched(matchedRec, Date.now(), { refresh: !hostBusy });
+                    return true;
+                }
+                if (hostBusy && typeof targetAgent.inject === 'function') {
+                    if (matchedRec && ownerId)
+                        matchedRec.turnSenderId = ownerId;
+                    targetAgent.inject(msg);
+                    return true;
+                }
+                if (typeof targetAgent.followup === 'function') {
+                    if (matchedRec && !hostBusy) {
+                        matchedRec.turnSenderId = ownerId;
+                        matchedRec.panelTurnAuthorized = false;
+                        try {
+                            ownMgr?.clearWebDirectTurn?.(matchedRec.sessionId);
+                        }
+                        catch { /* ignore */ }
+                        matchedRec.turnOrigin = 'qq';
+                        matchedRec.interjectLifted = false;
+                        matchedRec.turnStartAt = Date.now();
+                    }
+                    targetAgent.followup(msg);
+                    if (matchedRec)
+                        markTurnDispatched(matchedRec, Date.now(), { refresh: !hostBusy });
+                    return true;
+                }
+                noteDeliver('appendInterject', false, new Error('agent 不支持 steer / inject / followup'));
+                return false;
+            }
+            catch (err) {
+                warn('appendInterject', err);
+                noteDeliver('appendInterject', false, err);
+                return false;
+            }
+        },
+        /**
          * ★ 2026-11-05（主人定）：把**当前回合**标记为 QQ 回合。
          *
          * 为什么需要：扩展作者可能不用 `caps.wakeTo()`，而是**直接调宿主底层 API**注入消息
@@ -982,6 +1084,66 @@ export function makeExtCaps(deps) {
             }
             catch (err) {
                 warn('wakeTo(registry)', err);
+                return false;
+            }
+        },
+        /**
+         * ★ 2026-12-18：点名向指定会话即时插话（严格绑定本实例，绝不跨实例；支持可选 `{ asOwner, ownerOpenid }`）。
+         */
+        interjectTo: async (scope, peerId, text, opts) => {
+            try {
+                const t = String(text ?? '').trim();
+                const sc = scope === 'group' || scope === 'c2c' ? scope : '';
+                const pid = String(peerId ?? '').trim();
+                if (!t || !sc || !pid) {
+                    noteDeliver('interjectTo', false, new Error(`参数非法 scope=${String(scope)} peerId=${pid || '(空)'} textLen=${t.length}`));
+                    return false;
+                }
+                if (issuedGatewayOwner !== undefined && !isGatewayOwnerActive(issuedGwScope, issuedGatewayOwner)) {
+                    noteDeliver('interjectTo', false, new Error('网关已热重建或卸载，旧能力包已失效'));
+                    return false;
+                }
+                const m = (await resolveOwnManager());
+                if (issuedGatewayOwner !== undefined && !isGatewayOwnerActive(issuedGwScope, issuedGatewayOwner)) {
+                    noteDeliver('interjectTo', false, new Error('网关已热重建或卸载，旧能力包已失效'));
+                    return false;
+                }
+                if (!m) {
+                    noteDeliver('interjectTo', false, new Error('找不到本实例的会话管理器（可能已停用/卸载）'));
+                    return false;
+                }
+                const liveOwners = typeof m.getOwners === 'function' ? m.getOwners() : deps.owners;
+                const ownerRes = resolveInterjectOwner(liveOwners, opts);
+                if (!ownerRes.ok) {
+                    noteDeliver('interjectTo', false, new Error(ownerRes.reason));
+                    return false;
+                }
+                if (opts?.asOwner === true && typeof m.interjectToPeer !== 'function') {
+                    noteDeliver('interjectTo', false, new Error('会话管理器不支持 interjectToPeer，无法以主人身份插话'));
+                    return false;
+                }
+                if (typeof m.findByPeer === 'function' && !m.findByPeer(sc, pid) && typeof m.getOrCreate === 'function') {
+                    try {
+                        await m.getOrCreate(sc, pid, pid, { scope: sc, targetId: pid });
+                    }
+                    catch (err) {
+                        warn('interjectTo(create)', err);
+                        noteDeliver('interjectTo', false, err);
+                        return false;
+                    }
+                }
+                const ok = typeof m.interjectToPeer === 'function'
+                    ? (await m.interjectToPeer(sc, pid, t, 'user', opts)) === true
+                    : typeof m.injectToPeer === 'function'
+                        ? (await m.injectToPeer(sc, pid, t, 'user')) === true
+                        : false;
+                if (!ok)
+                    noteDeliver('interjectTo', false, new Error(`投递失败 ${sc}:${pid}`));
+                return ok;
+            }
+            catch (err) {
+                warn('interjectTo', err);
+                noteDeliver('interjectTo', false, err);
                 return false;
             }
         },

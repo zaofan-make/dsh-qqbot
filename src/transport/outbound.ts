@@ -5,7 +5,8 @@
  * 事件解析归一化在 events.ts，路由按事件类型分发到私有方法。
  */
 import type { SessionManager, SessionRecord } from '../session/index.js';
-import { clearTurnActive, noteTurnProgress, markTurnDispatched } from '../session/turn-activity.js';
+import { clearTurnActive, noteTurnProgress, markTurnDispatched, healStuckTurn } from '../session/turn-activity.js';
+import { resolveInterjectOwner, type InterjectOptions } from '../session/interject-owner.js';
 import type { ImQQBotConfig } from '../config.js';
 import type { ChatScope, Logger, ReplyTarget } from '../types.js';
 import { resolve as resolvePath } from 'node:path';
@@ -143,32 +144,95 @@ const C2C_TYPING_THROTTLE_MS = 25_000;
  */
 function outboundExtCaps(
   record: unknown,
-  manager?: { groupAdmin?: unknown; mediaApi?: unknown; clearWebDirectTurn?: (sid: string | undefined) => void },
-): { appendWake: (text: string) => Promise<boolean>; appendSilent: (text: string) => Promise<boolean>; apiCall: (m: string, p: string, b?: unknown) => Promise<unknown> } {
-  const agent = (record as { agent?: { followup?: (m: unknown) => void; inject?: (m: unknown) => void } } | undefined)?.agent;
+  manager?: {
+    groupAdmin?: unknown;
+    mediaApi?: unknown;
+    clearWebDirectTurn?: (sid: string | undefined) => void;
+    getOwners?: () => string[];
+  },
+  ownersFallback?: readonly string[],
+): {
+  appendWake: (text: string) => Promise<boolean>;
+  appendInterject: (text: string, opts?: InterjectOptions) => Promise<boolean>;
+  appendSilent: (text: string) => Promise<boolean>;
+  apiCall: (m: string, p: string, b?: unknown) => Promise<unknown>;
+} {
+  const agent = (record as {
+    agent?: {
+      steer?: (m: unknown) => void;
+      followup?: (m: unknown) => void;
+      inject?: (m: unknown) => void;
+    };
+  } | undefined)?.agent;
   const ga = (manager?.groupAdmin ?? manager?.mediaApi) as
     | { apiCall?: (m: string, p: string, b?: unknown) => Promise<unknown> }
     | undefined;
+  const appendWakeImpl = async (text: string, ownerId?: string): Promise<boolean> => {
+    const t = String(text ?? '').trim();
+    if (!t) return false;
+    if (!agent || typeof agent.followup !== 'function') return false;
+    try {
+      // fork 换代后，捕获的 agent 已不是当前会话的 agent：拒绝投递，且不写入新会话状态
+      if ((record as { agent?: unknown } | undefined)?.agent !== agent) return false;
+      // 后台/出站扩展唤醒默认不赋予主人身份（仅在显式合法的 ownerId 下授予）：按宿主真实发车标记 `turnDispatched` 判忙
+      const rec = record as SessionRecord | undefined;
+      if (rec) healStuckTurn(rec);
+      const hostBusy = rec?.turnDispatched === true;
+      if (rec && !hostBusy) {
+        rec.turnSenderId = ownerId;
+        rec.panelTurnAuthorized = false;
+        try { manager?.clearWebDirectTurn?.(rec.sessionId); } catch { /* ignore */ }
+        rec.turnOrigin = 'qq';
+        rec.interjectLifted = false;
+        rec.turnStartAt = Date.now();
+      }
+      // createUserMessage 自带稳定 id（签名禁止外部传 id），不会让 dsh-session 校验 corrupt
+      agent.followup(createUserMessage({ content: [{ type: 'text', text: t }], source: { kind: 'user' } }));
+      if (rec) markTurnDispatched(rec, Date.now(), { refresh: !hostBusy });
+      return true;
+    } catch {
+      return false;
+    }
+  };
   return {
-    appendWake: async (text: string): Promise<boolean> => {
+    appendWake: (text: string) => appendWakeImpl(text),
+    // ★ 2026-12-18：当前回合即时插话反馈（优先 steer，其次忙时 inject，空闲无 steer 退回 appendWake）
+    //   默认不赋予主人身份；传 `{ asOwner: true, ownerOpenid? }` 且命中本实例主人白名单时绑定 turnSenderId。
+    appendInterject: async (text: string, opts?: InterjectOptions): Promise<boolean> => {
       const t = String(text ?? '').trim();
-      if (!t) return false;
-      if (!agent || typeof agent.followup !== 'function') return false;
+      if (!t || !agent) return false;
+      const liveOwners = typeof manager?.getOwners === 'function' ? manager.getOwners() : ownersFallback;
+      const ownerRes = resolveInterjectOwner(liveOwners, opts);
+      if (!ownerRes.ok) return false;
+      const ownerId = ownerRes.ownerId;
       try {
-        // fork 换代后，捕获的 agent 已不是当前会话的 agent：拒绝投递，且不写入新会话状态
+        // fork 换代后，捕获的 agent 已不是当前会话的 agent：拒绝投递
         if ((record as { agent?: unknown } | undefined)?.agent !== agent) return false;
-        // 后台/出站扩展唤醒不赋予主人身份：按宿主真实发车标记 `turnDispatched` 判忙
         const rec = record as SessionRecord | undefined;
-        const hostBusy = rec?.turnDispatched === true;
-        if (rec && !hostBusy) {
-          rec.turnSenderId = undefined;
-          rec.panelTurnAuthorized = false;
-          try { manager?.clearWebDirectTurn?.(rec.sessionId); } catch { /* ignore */ }
+        if (rec) healStuckTurn(rec);
+        const hostBusy = rec?.turnDispatched === true || rec?.turnActive === true;
+        const msg = createUserMessage({ content: [{ type: 'text', text: t }], source: { kind: 'user' } });
+        if (typeof agent.steer === 'function') {
+          if (rec && !hostBusy) {
+            rec.turnSenderId = ownerId;
+            rec.panelTurnAuthorized = false;
+            try { manager?.clearWebDirectTurn?.(rec.sessionId); } catch { /* ignore */ }
+            rec.turnOrigin = 'qq';
+            rec.interjectLifted = false;
+            rec.turnStartAt = Date.now();
+          } else if (rec && ownerId) {
+            rec.turnSenderId = ownerId;
+          }
+          agent.steer(msg);
+          if (rec) markTurnDispatched(rec, Date.now(), { refresh: !hostBusy });
+          return true;
         }
-        // createUserMessage 自带稳定 id（签名禁止外部传 id），不会让 dsh-session 校验 corrupt
-        agent.followup(createUserMessage({ content: [{ type: 'text', text: t }], source: { kind: 'user' } }));
-        if (rec) markTurnDispatched(rec, Date.now(), { refresh: !hostBusy });
-        return true;
+        if (hostBusy && typeof agent.inject === 'function') {
+          if (rec && ownerId) rec.turnSenderId = ownerId;
+          agent.inject(msg);
+          return true;
+        }
+        return await appendWakeImpl(t, ownerId);
       } catch {
         return false;
       }
@@ -587,7 +651,7 @@ class OutboundRouter {
       //   `ctx.dataRoot` 的权威来源是**桶**（`runOutboundChain` 合并 `bucket.cfg.dataRoot`），
       //   而调用方的 opts 在合并里**排在最后**、会把桶值覆盖掉。类型 `OutboundExtHook`
       //   也故意不含它 —— 谁塞谁编译报错。
-      ...outboundExtCaps(record, this.manager as never),
+      ...outboundExtCaps(record, this.manager as never, this.config.groupAdmin?.owners),
     };
   }
 
@@ -657,7 +721,7 @@ class OutboundRouter {
     void (async () => {
       try {
         const { runOutboundTurnEnd } = await import('../features/ext-outbound.js');
-        const caps = outboundExtCaps(record, this.manager as never);
+        const caps = outboundExtCaps(record, this.manager as never, this.config.groupAdmin?.owners);
         const result = await runOutboundTurnEnd(st.last, {
           target: this.resolveTarget(record),
           sender: this.bot,

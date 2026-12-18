@@ -2,7 +2,7 @@
  * menu-seed + switch-watch + silentOnly 综合回归测试（2026-12-18）
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, existsSync, readFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -14,6 +14,8 @@ import {
   type MenuSeedApiLike,
 } from './menu-seed.js';
 import { handleInbound } from '../transport/inbound.js';
+import { pushAggImage, setImageAggregateHooks } from './image-aggregate.js';
+import { debounceLayer } from '../gateway/debounce.js';
 import type { MenuConfig, MenuItem } from '../api/group-admin.js';
 
 const tmpDirs: string[] = [];
@@ -374,5 +376,261 @@ describe('handleInbound qqInboundSilentOnly — 仅静默入站不唤醒 AI', ()
       messageId: 'm4', timestamp: new Date().toISOString(), msgType: 0,
     }, mockMgr, cfg, logger, { qqInboundSilentOnly: true, qqInboundForceWake: true });
     expect(followupFn).toHaveBeenCalledTimes(1);
+  });
+
+  it('复审 Major #1 + Minor #5：silentOnly 在写入前构建多模态图片块、不置 turnActive、并归还上游冷却', async () => {
+    const dataRoot = makeTmpDir();
+    // 准备一张真实 1x1 PNG 供 buildAggregateBlocks 拼接为多模态图片块
+    const imgPath = join(dataRoot, 'tiny.png');
+    const png1x1 = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=',
+      'base64',
+    );
+    writeFileSync(imgPath, png1x1);
+
+    const appendedMsgs: unknown[] = [];
+    const appendFn = vi.fn((_type: string, msg: unknown) => {
+      appendedMsgs.push(msg);
+      return { seq: 11 };
+    });
+    const followupFn = vi.fn();
+    const restoreCooldown = vi.fn();
+
+    const activeRec = {
+      sessionKey: 'qqbot:appImg:group:G_SILENT_IMG',
+      sessionId: 'sid-img-1',
+      scope: 'group',
+      peerId: 'G_SILENT_IMG',
+      turnActive: false,
+      turnDispatched: false,
+      turnSenderId: undefined,
+      panelTurnAuthorized: false,
+      agent: {
+        whenIdle: vi.fn(async () => {}),
+        inject: vi.fn(),
+        followup: followupFn,
+        model: { capabilities: { input: ['text', 'image'] } },
+        session: {
+          log: [{ type: 'system/message' }],
+          append: appendFn,
+        },
+      },
+    };
+    const mockMgr = {
+      findByPeer: vi.fn(() => activeRec),
+      getOrCreate: vi.fn(async () => activeRec),
+      ensureChannelTools: vi.fn(async () => {}),
+      ensureChannelContext: vi.fn(async () => {}),
+      ensureGroupRules: vi.fn(async () => {}),
+    } as never;
+    const cfg = {
+      appId: 'appImg',
+      dataRoot,
+      outboundMode: 'normal',
+      groupAdmin: { owners: ['U_1'] },
+      imageAggregate: { enabled: true, max: 4 },
+    } as never;
+
+    setImageAggregateHooks({
+      probeImageInput: async () => true,
+      saveImage: async (_data, mediaType) => ({
+        attachment: { id: 'att-silent-1', mediaType, size: png1x1.length },
+        width: 1,
+        height: 1,
+      }),
+    });
+    pushAggImage('group:G_SILENT_IMG', imgPath, '主人', 4);
+
+    await handleInbound({
+      kind: 'group',
+      groupOpenid: 'G_SILENT_IMG',
+      senderId: 'U_1',
+      senderName: '主人',
+      content: '静默附带图片说明',
+      messageId: 'm-img-1',
+      timestamp: new Date().toISOString(),
+      msgType: 0,
+    }, mockMgr, cfg, logger, {
+      qqInboundSilentOnly: true,
+      qqCooldownRollback: { prev: 0, restore: restoreCooldown },
+    });
+
+    expect(appendFn).toHaveBeenCalledTimes(1);
+    expect(followupFn).not.toHaveBeenCalled();
+    // 红线：绝不能在静默分支里把 turnActive 置 true
+    expect(activeRec.turnActive).toBe(false);
+    // 归还上游占用的群回复冷却
+    expect(restoreCooldown).toHaveBeenCalledTimes(1);
+    // 写入的消息包含多模态图片块（不仅仅是纯文本）
+    const written = appendedMsgs[0] as { content?: Array<{ type?: string }> } | undefined;
+    expect(Array.isArray(written?.content)).toBe(true);
+    expect(written?.content?.some((b) => b.type === 'image')).toBe(true);
+  });
+});
+
+describe('PR #155 复审回归：menu-seed 严格结构校验 / 旧版 switch-watch 保护 / 重连补跑 / debounce 静默排队', () => {
+  it('复审 Major #3：拒绝含未知字段的菜单响应（{ menu: { buttons: [] } } / { version: 1, items: [] }），不调用 PUT 也不写标记', async () => {
+    const dataRoot = makeTmpDir();
+    const updateMenu = vi.fn(async () => ({ ok: true as const, data: { version: 1 } }));
+
+    const rButtons = await maybeSeedDefaultPrivateMenu({
+      appId: '1900061',
+      dataRoot,
+      api: {
+        getMenu: vi.fn(async () => ({ ok: true as const, data: { menu: { buttons: [{ name: '旧按钮' }] } } as never })),
+        updateMenu,
+      },
+    });
+    expect(rButtons.outcome).toBe('get-failed');
+    expect(updateMenu).not.toHaveBeenCalled();
+
+    const rTopItems = await maybeSeedDefaultPrivateMenu({
+      appId: '1900061',
+      dataRoot,
+      api: {
+        getMenu: vi.fn(async () => ({ ok: true as const, data: { version: 1, items: [{ name: '顶层项' }] } as never })),
+        updateMenu,
+      },
+    });
+    expect(rTopItems.outcome).toBe('get-failed');
+    expect(updateMenu).not.toHaveBeenCalled();
+    expect(existsSync(join(dataRoot, '.qqbot', 'menu-seed-state.json'))).toBe(false);
+  });
+
+  it('复审细节 #9：存在不含 no_wake/silentOnly 的旧版 switch-watch.mjs 时暂跳过铺设且不写完成标记，更新后自动铺设', async () => {
+    const dataRoot = makeTmpDir();
+    const swDir = join(dataRoot, '.qqbot-extensions', 'inbound');
+    mkdirSync(swDir, { recursive: true });
+    const swFile = join(swDir, 'switch-watch.mjs');
+    writeFileSync(swFile, 'export async function onInbound(ctx, next) { return next(); }\n', 'utf8');
+
+    const getMenu = vi.fn(async () => ({ ok: true as const, data: {} }));
+    const updateMenu = vi.fn(async () => ({ ok: true as const, data: { version: 1 } }));
+    const warn = vi.fn();
+
+    const rOld = await maybeSeedDefaultPrivateMenu({
+      appId: '1900062',
+      dataRoot,
+      api: { getMenu, updateMenu },
+      logger: { info: () => {}, warn, debug: () => {}, error: () => {} },
+    });
+    expect(rOld.outcome).toBe('skipped');
+    expect(getMenu).not.toHaveBeenCalled();
+    expect(updateMenu).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(existsSync(join(dataRoot, '.qqbot', 'menu-seed-state.json'))).toBe(false);
+
+    // 模拟用户更新了 switch-watch.mjs（支持 no_wake + silentOnly）后重连 → 自动补齐
+    writeFileSync(swFile, 'const NO_WAKE = "no_wake"; export async function onInbound(ctx, next) { ctx.silentOnly(); return next(); }\n', 'utf8');
+    const rNew = await maybeSeedDefaultPrivateMenu({
+      appId: '1900062',
+      dataRoot,
+      api: { getMenu, updateMenu },
+    });
+    expect(rNew.outcome).toBe('seeded');
+    expect(updateMenu).toHaveBeenCalledTimes(1);
+  });
+
+  it('复审 Minor #6：旧实例 GET 期间卸载跳过后，并发进入的新活跃实例自动补跑一轮铺设', async () => {
+    const dataRoot = makeTmpDir();
+    let releaseOldGet!: () => void;
+    const oldGetWait = new Promise<void>((r) => { releaseOldGet = r; });
+    let oldDisposed = false;
+
+    const oldApi: MenuSeedApiLike = {
+      getMenu: vi.fn(async () => {
+        await oldGetWait;
+        return { ok: true as const, data: {} };
+      }),
+      updateMenu: vi.fn(async () => ({ ok: true as const, data: { version: 1 } })),
+    };
+    const newApi: MenuSeedApiLike = {
+      getMenu: vi.fn(async () => ({ ok: true as const, data: {} })),
+      updateMenu: vi.fn(async () => ({ ok: true as const, data: { version: 1 } })),
+    };
+
+    const pOld = maybeSeedDefaultPrivateMenu({
+      appId: '1900063',
+      dataRoot,
+      api: oldApi,
+      isDisposed: () => oldDisposed,
+    });
+    // 热重建拆旧启新：旧实例已卸载，新活跃实例立刻连上
+    oldDisposed = true;
+    const pNew = maybeSeedDefaultPrivateMenu({
+      appId: '1900063',
+      dataRoot,
+      api: newApi,
+      isDisposed: () => false,
+    });
+
+    releaseOldGet();
+    const [rOld, rNew] = await Promise.all([pOld, pNew]);
+    expect(rOld).toEqual({ outcome: 'skipped', reason: '实例已卸载' });
+    expect(rNew.outcome).toBe('seeded');
+    expect(oldApi.updateMenu).not.toHaveBeenCalled();
+    expect(newApi.getMenu).toHaveBeenCalledTimes(1);
+    expect(newApi.updateMenu).toHaveBeenCalledTimes(1);
+  });
+
+  it('复审 Minor #4：全静默窗口在回合忙碌（含 queue / interject 模式）时不打断当前回合，等回合结束再静默落盘', async () => {
+    vi.useFakeTimers();
+    try {
+      const appendFn = vi.fn(() => ({ seq: 21 }));
+      const injectFn = vi.fn();
+      const followupFn = vi.fn();
+      const rec = {
+        sessionKey: 'qqbot:appBusy:c2c:U_BUSY',
+        sessionId: 'sid-busy-1',
+        scope: 'c2c',
+        peerId: 'U_BUSY',
+        turnActive: true,
+        turnActiveAt: Date.now(),
+        turnDispatched: true,
+        agent: {
+          whenIdle: vi.fn(async () => {}),
+          inject: injectFn,
+          followup: followupFn,
+          session: { log: [{ type: 'system/message' }], append: appendFn },
+        },
+      };
+      const mgr = {
+        findByPeer: vi.fn(() => rec),
+        getOrCreate: vi.fn(async () => rec),
+        ensureChannelTools: vi.fn(async () => {}),
+        ensureChannelContext: vi.fn(async () => {}),
+        ensureGroupRules: vi.fn(async () => {}),
+      } as never;
+      const cfg = {
+        appId: 'appBusy',
+        behavior: { debounce: { enabled: true, silenceSec: 1, maxMsgs: 10, busySendMode: 'interject' } },
+      } as never;
+      const log = { info: () => {}, warn: () => {}, debug: () => {}, error: () => {} };
+      let dispose: (() => void) | undefined;
+      const mw = debounceLayer(cfg, mgr, log, new Map(), (fn) => { dispose = fn; });
+
+      await mw({
+        message: { kind: 'c2c', senderId: 'U_BUSY', content: '忙时静默补图说明', messageId: 'm-b1', timestamp: new Date().toISOString() },
+        state: { qqInboundSilentOnly: true },
+      } as never, async () => {});
+
+      // 静默计时器到期，但回合仍在跑 → 不打断当前回合（不调 inject 也不调 append）
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(injectFn).not.toHaveBeenCalled();
+      expect(appendFn).not.toHaveBeenCalled();
+      expect(followupFn).not.toHaveBeenCalled();
+
+      // 回合结束 → 等待下一次忙重试窗口冲刷，直接走干净的 session.append，绝不唤醒
+      rec.turnActive = false;
+      rec.turnDispatched = false;
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(appendFn).toHaveBeenCalledTimes(1);
+      expect(injectFn).not.toHaveBeenCalled();
+      expect(followupFn).not.toHaveBeenCalled();
+
+      dispose?.();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
