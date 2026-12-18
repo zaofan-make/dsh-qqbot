@@ -712,55 +712,56 @@ export function debounceLayer(
 
     await runPeerFlushSerial(key, async () => {
       if (disposed) return;
-      // ★ 2026-12-18（PR #155 复审 Minor）：全静默批次在 peerFlushTail 取得执行权后必须复查回合忙态，
-      //   防止前一批普通消息刚启动回合、本批次直接进入 handleInbound 走 agent.inject 泄露给正在跑的回合。
-      if (allSilentOnly) {
+      // ★ 2026-12-18（PR #155 复审）：全静默批次在取得执行权后、以及慢速附件下载完成后都复查回合忙态，
+      //   若期间前序批次或 Web 直发启动了回合（turnActive / turnDispatched），将静默批次重新放回队头等待回合结束，
+      //   严守 queue 专注模式语义，不提前通过 agent.inject 泄露给正在运行的回合。
+      const requeueSilentIfBusy = (): boolean => {
+        if (!allSilentOnly) return false;
         const recScope: 'group' | 'c2c' = kind === 'group' ? 'group' : 'c2c';
         const recPeer2 = kind === 'group'
           ? String(trigger.msg.groupOpenid ?? trigger.msg.senderId ?? '')
           : String(trigger.msg.senderId ?? '');
-        if (recPeer2) {
-          const busyNow = manager.findByPeer(recScope, recPeer2);
-          if (busyNow) healStuckTurn(busyNow);
-          if (busyNow?.turnActive) {
-            let targetW = windows.get(key);
-            if (!targetW) {
-              targetW = { entries: [...entries], timer: null, quote: w.quote, quoteByMsg: w.quoteByMsg, turnDeferred: true, busySince: w.busySince ?? Date.now() };
-              windows.set(key, targetW);
-            } else {
-              targetW.entries = [...entries, ...targetW.entries];
-              targetW.turnDeferred = true;
-              if (w.quoteByMsg) {
-                if (!targetW.quoteByMsg) targetW.quoteByMsg = new Map();
-                for (const [k2, v2] of w.quoteByMsg) if (!targetW.quoteByMsg.has(k2)) targetW.quoteByMsg.set(k2, v2);
-              }
-              // 按合并后的消息时间序选取最新相关消息的引用，避免保留较早批次的旧引用
-              let latestQuote: unknown;
-              let latestQuoteTs = -1;
-              if (targetW.quoteByMsg && targetW.quoteByMsg.size > 0) {
-                for (const ent of targetW.entries) {
-                  const mid = String((ent.msg as { messageId?: string } | undefined)?.messageId ?? '');
-                  if (!mid || !targetW.quoteByMsg.has(mid)) continue;
-                  if (ent.ts >= latestQuoteTs) {
-                    latestQuoteTs = ent.ts;
-                    latestQuote = targetW.quoteByMsg.get(mid);
-                  }
-                }
-              }
-              if (latestQuote !== undefined) targetW.quote = latestQuote;
-              else if (w.quote !== undefined) {
-                const wMaxTs = entries.reduce((m, e) => (e.ts > m ? e.ts : m), -1);
-                const tMaxTs = targetW.entries.reduce((m, e) => (e.ts > m ? e.ts : m), -1);
-                if (!targetW.quote || wMaxTs >= tMaxTs) targetW.quote = w.quote;
+        if (!recPeer2) return false;
+        const busyNow = manager.findByPeer(recScope, recPeer2);
+        if (busyNow) healStuckTurn(busyNow);
+        if (busyNow?.turnActive !== true && busyNow?.turnDispatched !== true) return false;
+        let targetW = windows.get(key);
+        if (!targetW) {
+          targetW = { entries: [...entries], timer: null, quote: w.quote, quoteByMsg: w.quoteByMsg, turnDeferred: true, busySince: w.busySince ?? Date.now() };
+          windows.set(key, targetW);
+        } else {
+          targetW.entries = [...entries, ...targetW.entries];
+          targetW.turnDeferred = true;
+          if (w.quoteByMsg) {
+            if (!targetW.quoteByMsg) targetW.quoteByMsg = new Map();
+            for (const [k2, v2] of w.quoteByMsg) if (!targetW.quoteByMsg.has(k2)) targetW.quoteByMsg.set(k2, v2);
+          }
+          // 按合并后的消息时间序选取最新相关消息的引用，避免保留较早批次的旧引用
+          let latestQuote: unknown;
+          let latestQuoteTs = -1;
+          if (targetW.quoteByMsg && targetW.quoteByMsg.size > 0) {
+            for (const ent of targetW.entries) {
+              const mid = String((ent.msg as { messageId?: string } | undefined)?.messageId ?? '');
+              if (!mid || !targetW.quoteByMsg.has(mid)) continue;
+              if (ent.ts >= latestQuoteTs) {
+                latestQuoteTs = ent.ts;
+                latestQuote = targetW.quoteByMsg.get(mid);
               }
             }
-            clearTimer(targetW);
-            targetW.timer = setTimeout(() => void flush(key, targetW!), 800);
-            targetW.timer.unref?.();
-            return;
+          }
+          if (latestQuote !== undefined) targetW.quote = latestQuote;
+          else if (w.quote !== undefined) {
+            const wMaxTs = entries.reduce((m, e) => (e.ts > m ? e.ts : m), -1);
+            const tMaxTs = targetW.entries.reduce((m, e) => (e.ts > m ? e.ts : m), -1);
+            if (!targetW.quote || wMaxTs >= tMaxTs) targetW.quote = w.quote;
           }
         }
-      }
+        clearTimer(targetW);
+        targetW.timer = setTimeout(() => void flush(key, targetW!), 800);
+        targetW.timer.unref?.();
+        return true;
+      };
+      if (requeueSilentIfBusy()) return;
       try {
         if (kind === 'group') {
           const gid = String(trigger.msg.groupOpenid ?? trigger.msg.senderId ?? '');
@@ -877,6 +878,7 @@ export function debounceLayer(
             if (disposed) return;
             if (curDownloads.length > 0) state.downloadedFiles = curDownloads;
           }
+          if (requeueSilentIfBusy()) return;
           logger.debug(`[debounce] flush(group ${gid}) 窗口${entries.length}条/store${storeHist.length}条 → handleInbound`);
           await handleInbound(curMsg, manager, config, logger, state);
         } else {
@@ -909,6 +911,7 @@ export function debounceLayer(
             }
             if (disposed) return;
           }
+          if (requeueSilentIfBusy()) return;
           const c2cQuote = ((): unknown => {
             if (w.quoteByMsg && w.quoteByMsg.size > 0) {
               for (let i = entries.length - 1; i >= 0; i -= 1) {

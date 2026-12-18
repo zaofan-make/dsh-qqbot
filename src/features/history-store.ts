@@ -83,8 +83,8 @@ export function clearGroupHistory(appId: string, groupId: string): void {
 }
 
 /**
- * 同步原子按快照已消费的 messageId 列表清理群历史（保留快照之后新到达的群消息，2026-12-18 PR #155 复审 Major）。
- * 若未传入有效 consumedIds，则退回整群清空。
+ * 同步原子按快照已消费的 messageId 列表清理群历史（保留快照之后新到达的群消息，2026-12-18 PR #155 复审）。
+ * 未传入有效 consumedIds（如定时任务/面板任务等不经过群历史缓冲的伪造消息）时直接跳过，绝不清空整群历史。
  */
 export function consumeGroupHistory(
   appId: string,
@@ -94,12 +94,10 @@ export function consumeGroupHistory(
   const store = getHistoryStore(appId) as AtomicMemoryHistoryStore;
   const key = historyGroupKey(appId, groupId);
   if (!Array.isArray(consumedIds) || consumedIds.length === 0) {
-    store.clear(key);
     return;
   }
   const idSet = new Set(consumedIds.map((x) => String(x ?? '').trim()).filter(Boolean));
   if (idSet.size === 0) {
-    store.clear(key);
     return;
   }
   store.removeByIds(key, idSet);

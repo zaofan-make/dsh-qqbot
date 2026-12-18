@@ -13,8 +13,8 @@ export declare function historyGroupKey(appId: string, groupId: string): string;
 /** 清空群历史（回复后调用，避免下次 @ 时重复组包） */
 export declare function clearGroupHistory(appId: string, groupId: string): void;
 /**
- * 同步原子按快照已消费的 messageId 列表清理群历史（保留快照之后新到达的群消息，2026-12-18 PR #155 复审 Major）。
- * 若未传入有效 consumedIds，则退回整群清空。
+ * 同步原子按快照已消费的 messageId 列表清理群历史（保留快照之后新到达的群消息，2026-12-18 PR #155 复审）。
+ * 未传入有效 consumedIds（如定时任务/面板任务等不经过群历史缓冲的伪造消息）时直接跳过，绝不清空整群历史。
  */
 export declare function consumeGroupHistory(appId: string, groupId: string, consumedIds?: readonly string[]): void;
 //# sourceMappingURL=history-store.d.ts.map

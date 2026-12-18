@@ -1339,6 +1339,18 @@ export async function handleInbound(
   //     · 会话空闲且人设已落盘 → `session.append` 持久化落盘（重启不丢、WebUI 立刻可见，不唤醒 LLM）；
   //     · 回合进行中或全新会话人设尚未落盘 → `agent.inject`（next-step / wakeup:false，不拆 tool_calls、不写坏新会话、不唤醒 LLM）；
   //     · 绝不回落到 `followup`（严守「不唤醒 AI」契约）。
+  const consumedHistoryIds = (): string[] => {
+    if (Array.isArray(mwState.qqConsumedHistoryIds)) return mwState.qqConsumedHistoryIds;
+    const ids = new Set<string>();
+    for (const h of (mwState.history ?? [])) {
+      const id = String(h.messageId ?? '').trim();
+      if (id) ids.add(id);
+    }
+    const curId = String(msg.messageId ?? '').trim();
+    if (curId) ids.add(curId);
+    return [...ids];
+  };
+
   const extSilentOnly = mwState.qqInboundSilentOnly === true && mwState.qqInboundForceWake !== true;
   if (extSilentOnly) {
     // ★ 2026-12-18（PR #155 复审 Major #1 + CodeRabbit）：在静默落盘/注入前先构建多模态图片块，
@@ -1361,16 +1373,17 @@ export async function handleInbound(
     } catch (e) {
       logger.warn(`[silent-only][图片聚合] 构建图片块失败(降级纯文本静默写入): ${e instanceof Error ? e.message : String(e)}`);
     }
-    const a = record.agent as unknown as {
+    type SilentAgentLike = {
       whenIdle?: () => Promise<void>;
       inject?: (m: unknown) => void;
       session?: { append?: (type: string, data: unknown, opts?: { surfaceOp?: string }) => unknown };
-    } | undefined;
-    const sess = a?.session;
+    };
+    const liveAgent = (): SilentAgentLike | undefined => (record.agent as unknown as SilentAgentLike | undefined);
     const injectOnly = (): boolean => {
-      if (typeof a?.inject !== 'function') return false;
+      const curA = liveAgent();
+      if (typeof curA?.inject !== 'function') return false;
       try {
-        a.inject(message);
+        curA.inject(message);
         return true;
       } catch (err) {
         logger.warn(`[silent-only] agent.inject 失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -1378,23 +1391,34 @@ export async function handleInbound(
       }
     };
     let stored = false;
+    const a0 = liveAgent();
+    const sess0 = a0?.session;
     const busyNow = record.turnActive === true || record.turnDispatched === true;
-    if (!busyNow && sess && typeof sess.append === 'function' && !skipSilentAppend(a, logger, 'silent-only')) {
+    if (!busyNow && sess0 && typeof sess0.append === 'function' && !skipSilentAppend(a0, logger, 'silent-only')) {
       try {
         let idleConfirmed = true;
-        if (typeof a.whenIdle === 'function') {
+        if (typeof a0.whenIdle === 'function') {
           try {
-            idleConfirmed = (await raceWithTimeout(a.whenIdle().then(() => true), 5_000)) === true;
+            idleConfirmed = (await raceWithTimeout(a0.whenIdle().then(() => true), 5_000)) === true;
           } catch {
             idleConfirmed = false;
           }
         }
-        // 未确认空闲或 await 期间回合变忙/未落盘，改走 agent.inject 避免拆散 tool_calls
-        if (!idleConfirmed || record.turnActive === true || record.turnDispatched === true || skipSilentAppend(a, logger, 'silent-only')) {
+        // await 期间同键可能换档（record.agent 已原地更新），重新读取当前活跃 agent/session 防写入旧句柄
+        const curA = liveAgent();
+        const curSess = curA?.session;
+        if (
+          !idleConfirmed
+          || record.turnActive === true
+          || record.turnDispatched === true
+          || !curSess
+          || typeof curSess.append !== 'function'
+          || skipSilentAppend(curA, logger, 'silent-only')
+        ) {
           stored = injectOnly();
         } else {
-          const _evS = sess.append('user/message', message, { surfaceOp: 'append' }) as { seq?: number } | undefined;
-          try { noteSegmentScore(sess, _evS?.seq, inboundScore); } catch { /* ignore */ }
+          const _evS = curSess.append('user/message', message, { surfaceOp: 'append' }) as { seq?: number } | undefined;
+          try { noteSegmentScore(curSess, _evS?.seq, inboundScore); } catch { /* ignore */ }
           stored = true;
         }
       } catch (err) {
@@ -1411,7 +1435,7 @@ export async function handleInbound(
     }
     record.lastInboundAt = Date.now();
     if (stored && scope === 'group') {
-      await consumeGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId, mwState.qqConsumedHistoryIds);
+      consumeGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId, consumedHistoryIds());
     }
     // ★ 2026-12-18（PR #155 复审 Minor #5）：静默路径未唤醒 AI、未产生回复，
     //   若上游群冷却中间件（聚合关闭或 silenceSec=0 直放路径）已先占用冷却，返回前必须归还。
@@ -1605,7 +1629,7 @@ export async function handleInbound(
     logger.debug(`→ inject sent(回合中): key=${scope}:${peerId}`);
     // 插话分支提前 return，别漏掉群历史缓存清理：按本批快照已消费的 messageId 清理，保留下载期间新到达的消息。
     if (scope === 'group') {
-      await consumeGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId, mwState.qqConsumedHistoryIds);
+      consumeGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId, consumedHistoryIds());
     }
     return;
   }
@@ -1646,7 +1670,7 @@ export async function handleInbound(
 
   // 群消息回复后按本批已消费的快照 messageId 清理历史缓存（保留下载期间新到达的群消息，避免漏掉未点名消息）
   if (scope === 'group') {
-    await consumeGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId, mwState.qqConsumedHistoryIds);
+    consumeGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId, consumedHistoryIds());
   }
 }
 

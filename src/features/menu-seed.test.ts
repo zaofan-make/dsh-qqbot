@@ -844,6 +844,10 @@ describe('PR #155 复审回归：menu-seed 严格结构校验 / 旧版 switch-wa
     await consumeGroupHistory('appHist', 'G_HIST', ['mid-1', 'mid-2']);
     const remain = await store.list(hKey, 20);
     expect(remain.map((x) => x.messageId)).toEqual(['mid-new']);
+    // 未传消费 ID 或传空数组（如定时/面板任务）绝不清空已有群历史
+    consumeGroupHistory('appHist', 'G_HIST', undefined);
+    consumeGroupHistory('appHist', 'G_HIST', []);
+    expect((await store.list(hKey, 20)).map((x) => x.messageId)).toEqual(['mid-new']);
     store.clear?.(hKey);
 
     // ② prepareAggregateBlocks 共享在途 claimed 锁：准备中并发调用拿不到同一张图，release() 后可重试
