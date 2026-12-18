@@ -42,7 +42,7 @@ import { getPrevSegment, peekPendingSegment } from './segment-ledger.js';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { registerExtToolCard } from './ext-tool-cards.js';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve as resolvePath } from 'node:path';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { canSilentlyAppend } from '../session/surface-guard.js';
 import { selfRestart } from '../commands/exit.js';
@@ -161,6 +161,40 @@ export function makeExtCaps(deps) {
 `, 'utf8');
         }
         catch { /* 观测失败绝不影响发送 */ }
+    };
+    /**
+     * 找到**签发本能力包的实例**的 SessionManager（多实例下绝不借用别的实例）：
+     *   · 显式有 settingsNs：**只认该命名空间**，未命中（实例已停用/卸载）直接返回 undefined，绝不回退；
+     *   · 没有 settingsNs：再按 appId、再按 dataRoot（`resolve()` 归一化）匹配，且必须**唯一命中**，多于 1 个判歧义返回 undefined。
+     */
+    const resolveOwnManager = async () => {
+        const reg = await import('./session-registry.js').catch(() => undefined);
+        if (!reg)
+            return undefined;
+        const ns = String(deps.settingsNs ?? deps.config?.settingsNs ?? '').trim();
+        if (ns) {
+            return typeof reg.getManagerByNs === 'function' ? reg.getManagerByNs(ns) : undefined;
+        }
+        const normRoot = (r) => {
+            const abs = resolvePath(r).replace(/[\\/]+$/, '');
+            return process.platform === 'win32' ? abs.replace(/\\/g, '/').toLowerCase() : abs;
+        };
+        const all = typeof reg.managersOf === 'function' ? reg.managersOf() : [];
+        if (appId) {
+            const byApp = all.filter((m) => String(m.config?.appId ?? '') === appId);
+            // 显式有 appId 时同样 fail-closed：未命中（该 appId 实例已停用）或多于 1 个（歧义）一律不回退到 dataRoot
+            return byApp.length === 1 ? byApp[0] : undefined;
+        }
+        const wantRoot = deps.dataRoot ? normRoot(String(deps.dataRoot)) : '';
+        if (wantRoot) {
+            const byRoot = all.filter((m) => {
+                const dr = m.dataRoot;
+                return !!dr && normRoot(String(dr)) === wantRoot;
+            });
+            if (byRoot.length === 1)
+                return byRoot[0];
+        }
+        return undefined;
     };
     const send = async (what, fn) => {
         // ★ 2026-11-14 修（审查发现）：成功路径**不要**落盘。
@@ -826,6 +860,68 @@ export function makeExtCaps(deps) {
             catch (err) {
                 warn('markQqTurn', err);
                 return false;
+            }
+        },
+        setBusySendMode: async (mode, opts) => {
+            try {
+                if (mode !== null && mode !== 'queue' && mode !== 'interject') {
+                    noteDeliver('setBusySendMode', false, new Error(`mode 非法: ${String(mode)}（只认 'queue' / 'interject' / null）`));
+                    return false;
+                }
+                const sc = String(opts?.scope ?? deps.scope ?? '').trim();
+                const pid = String(opts?.peerId ?? deps.peerId ?? '').trim();
+                if ((sc !== 'group' && sc !== 'c2c') || !pid) {
+                    noteDeliver('setBusySendMode', false, new Error(`缺少或非法会话坐标 scope=${sc || '(空)'} peerId=${pid || '(空)'}`));
+                    return false;
+                }
+                const m = await resolveOwnManager();
+                if (!m || typeof m.setBusySendModeOverride !== 'function') {
+                    noteDeliver('setBusySendMode', false, new Error('找不到本实例的会话管理器'));
+                    return false;
+                }
+                const ok = m.setBusySendModeOverride(sc, pid, mode, { ttlMs: opts?.ttlMs, untilTurnEnd: opts?.untilTurnEnd, by: selfNow() });
+                if (!ok)
+                    noteDeliver('setBusySendMode', false, new Error('参数被拒绝'));
+                else {
+                    try {
+                        logger?.info?.(`[ext-caps] ${selfNow()} setBusySendMode ${sc}:${pid} → ${mode ?? '(清除覆盖)'}`);
+                    }
+                    catch { /* ignore */ }
+                }
+                return ok;
+            }
+            catch (err) {
+                warn('setBusySendMode', err);
+                noteDeliver('setBusySendMode', false, err);
+                return false;
+            }
+        },
+        getBusySendMode: async (opts) => {
+            try {
+                const sc = String(opts?.scope ?? deps.scope ?? '').trim();
+                const pid = String(opts?.peerId ?? deps.peerId ?? '').trim();
+                if ((sc !== 'group' && sc !== 'c2c') || !pid) {
+                    noteDeliver('getBusySendMode', false, new Error(`缺少或非法会话坐标 scope=${sc || '(空)'} peerId=${pid || '(空)'}`));
+                    return undefined;
+                }
+                const m = await resolveOwnManager();
+                if (!m || typeof m.effectiveBusySendMode !== 'function') {
+                    noteDeliver('getBusySendMode', false, new Error('找不到本实例的会话管理器（可能已停用/卸载）'));
+                    return undefined;
+                }
+                const r = m.effectiveBusySendMode(sc, pid);
+                return {
+                    mode: r.mode,
+                    source: r.source,
+                    expiresAt: r.override?.expiresAt,
+                    untilTurnEnd: r.override?.untilTurnEnd,
+                    by: r.override?.by,
+                };
+            }
+            catch (err) {
+                warn('getBusySendMode', err);
+                noteDeliver('getBusySendMode', false, err);
+                return undefined;
             }
         },
         /**

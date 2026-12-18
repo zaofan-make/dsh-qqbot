@@ -34,6 +34,7 @@ import { nsPathsOf } from './features/ns-guard.js';
 import { isContradictoryReplyFalse } from './shared/reply-gate-reason.js';
 import { dataRootOf } from './gateway/data-root.js';
 import type { SessionManager } from './session/session-manager.js';
+import { WEB_DIRECT_ACTOR, normalizeOwners, sessionIdOf } from './session/web-direct.js';
 import type { QQBotSender } from './transport/outbound-buffer.js';
 import { getStickerStore } from './features/sticker-store.js';
 import { autoTagImage } from './features/sticker-tagger.js';
@@ -248,7 +249,8 @@ setMaterialTargetFactory(() => {
 function ownerWhitelistOf(mgr: unknown): string[] {
   const raw = (mgr as { config?: { groupAdmin?: { owners?: unknown } } } | undefined)
     ?.config?.groupAdmin?.owners;
-  return Array.isArray(raw) ? raw.map(String) : [];
+  // 与 session-manager 同一归一化口径（去空白、去空项），否则 owners: ['', 'OWNER_1'] 会取到空首项
+  return normalizeOwners(raw);
 }
 
 function buildWorkspaceQqPack(tag: string, dataRoot: string): Record<string, unknown> | undefined {
@@ -4140,21 +4142,32 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
                 groupAdmin?: { apiCall?: (m: 'GET' | 'POST' | 'PATCH' | 'DELETE', p: string, b?: unknown) => Promise<unknown> };
               } | undefined;
               const recAny = sess?.rec as unknown as {
-                scope?: string; peerId?: string; senderId?: string; turnSenderId?: string; agent?: unknown; replyTarget?: unknown;
+                scope?: string; peerId?: string; sessionId?: string; senderId?: string; turnSenderId?: string; agent?: unknown; replyTarget?: unknown;
               } | undefined;
               const ga = mgr?.groupAdmin;
               // ★ 2026-12-06（审计 1.7④ + DSH P1 + 主人定）：
               //   身份（user.openid / senderOpenid / openid / actorOpenid）与权限（isOwner / user.isOwner）
               //   统一绑定 `record.turnSenderId`（当前回合归属者：新开回合的发起人，或回合中主人亲自 inject 授意），
-              //   绝不再拿建会话者 `senderId` 兜底，避免 `env.owners.includes(env.user.openid)` 与 `env.user.isOwner` 互相打架。
+              //   以及主人在 DSH 宿主界面直发（`source.kind==='user' && typeof source.rpcId==='string'`，`isWebDirectTurn`）。
               //   缺失时 fail-closed（openid=undefined, isOwner=false）并留痕。
-              const turnActorOpenid = recAny?.turnSenderId ? String(recAny.turnSenderId) : undefined;
+              const execSid = sessionIdOf((exec.agent as { session?: unknown } | undefined)?.session) || String(recAny?.sessionId ?? '');
+              const ownersForTool = ownerWhitelistOf(mgr);
+              // ★ 2026-12-18：Web 直发 = 主人在自己机器上打字，**不依赖主人白名单**即判 isOwner；
+              //   身份与权限同源 —— 命中时 openid 取 owners[0]（没配则为空），不再沿用可能残留的普通群友 turnSenderId。
+              const isWebDirect = !!execSid
+                && typeof (mgr as { isWebDirectTurn?: (sid: string) => boolean } | undefined)?.isWebDirectTurn === 'function'
+                && (mgr as { isWebDirectTurn: (sid: string) => boolean }).isWebDirectTurn(execSid);
+              const rawTurnSender = recAny?.turnSenderId ? String(recAny.turnSenderId) : '';
+              const turnActorOpenid = isWebDirect
+                ? (ownersForTool[0] || undefined)
+                : (rawTurnSender && rawTurnSender !== WEB_DIRECT_ACTOR ? rawTurnSender : undefined);
               const turnIsOwner = (() => {
+                if (isWebDirect) return true;
                 if (!turnActorOpenid) {
                   try { diagWrite('qqbot-extglob', '[isOwner] record.turnSenderId 缺失，按 false 处理（非 QQ 回合或无发言人）'); } catch { /* ignore */ }
                   return false;
                 }
-                return ownerWhitelistOf(mgr).includes(turnActorOpenid);
+                return ownersForTool.includes(turnActorOpenid);
               })();
               const caps = makeExtCaps({
                 dataRoot: extRoot,

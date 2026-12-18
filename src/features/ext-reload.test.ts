@@ -15,7 +15,14 @@
  *   ⑤ 两个实例各刷各的；⑥ 单实例时仍允许不传 dataRoot 退回"唯一那个"。
  */
 import { beforeEach, describe, expect, it } from 'vitest';
-import { describeExtCommandReload, registerExtCommandReloader, reloadExtCommands } from './ext-reload.js';
+import {
+  describeExtCommandReload,
+  describeExtInboundReload,
+  registerExtCommandReloader,
+  registerExtInboundReloader,
+  reloadExtCommands,
+  reloadExtInbound,
+} from './ext-reload.js';
 
 /** 注册表的 key 归一化会去掉结尾斜杠，这里用两个互不相同的 dataRoot 代表两个 bot 实例 */
 const ROOT = '/srv/qqbot-a';
@@ -65,5 +72,63 @@ describe('扩展命令热重载注册表', () => {
   it('单实例时不传 dataRoot → 退回唯一那个（向后兼容）', async () => {
     registerExtCommandReloader(ROOT, async () => ({ names: ['only'] }));
     expect(await reloadExtCommands()).toEqual({ names: ['only'] });
+  });
+});
+
+describe('入站扩展热重载注册表（多实例 dataRoot 隔离）', () => {
+  beforeEach(() => {
+    registerExtInboundReloader(ROOT, undefined);
+    registerExtInboundReloader(OTHER, undefined);
+  });
+
+  it('双实例并跑时传各自 dataRoot 可精准重载，漏传必须报错', async () => {
+    registerExtInboundReloader(ROOT, async () => ({ count: 1, names: ['switch-watch'] }));
+    registerExtInboundReloader(OTHER, async () => ({ count: 2, names: ['guard-a', 'guard-b'] }));
+
+    const ra = await reloadExtInbound(ROOT);
+    const rb = await reloadExtInbound(OTHER);
+    expect(ra).toEqual({ count: 1, names: ['switch-watch'] });
+    expect(rb).toEqual({ count: 2, names: ['guard-a', 'guard-b'] });
+    expect(describeExtInboundReload(ra)).toContain('switch-watch');
+
+    // 不传 dataRoot 在多实例下必须报错（防止刷错别的实例）
+    const missing = await reloadExtInbound();
+    expect('error' in missing).toBe(true);
+    expect('error' in missing ? missing.error : '').toContain('已注册 2 个');
+  });
+
+  it('SessionManager.reloadAllChannelTools 在多实例下给 commands/inbound 透传本实例 dataRoot', async () => {
+    const { resolve } = await import('node:path');
+    const { SessionManager } = await import('../session/session-manager.js');
+    const rootA = resolve(ROOT);
+    const rootB = resolve(OTHER);
+    registerExtCommandReloader(rootA, async () => ({ names: ['cmd-a'] }));
+    registerExtCommandReloader(rootB, async () => ({ names: ['cmd-b'] }));
+    registerExtInboundReloader(rootA, async () => ({ count: 1, names: ['in-a'] }));
+    registerExtInboundReloader(rootB, async () => ({ count: 1, names: ['in-b'] }));
+
+    try {
+      const fakeMgr = Object.create(SessionManager.prototype) as {
+        config: { dataRoot: string };
+        sessions: Map<string, unknown>;
+        logger: { warn: () => void };
+        reloadAllChannelTools: () => Promise<string>;
+      };
+      fakeMgr.config = { dataRoot: rootA };
+      fakeMgr.sessions = new Map();
+      fakeMgr.logger = { warn: () => undefined };
+
+      const summary = await fakeMgr.reloadAllChannelTools();
+      expect(summary).toContain('/cmd-a');
+      expect(summary).toContain('in-a');
+      expect(summary).not.toContain('尚未注册');
+      expect(summary).not.toContain('/cmd-b');
+      expect(summary).not.toContain('in-b');
+    } finally {
+      registerExtCommandReloader(rootA, undefined);
+      registerExtCommandReloader(rootB, undefined);
+      registerExtInboundReloader(rootA, undefined);
+      registerExtInboundReloader(rootB, undefined);
+    }
   });
 });

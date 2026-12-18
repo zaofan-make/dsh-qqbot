@@ -8,7 +8,7 @@
  * ⚠️ 一律用**虚构** URL / 文件名 / 昵称（对外红线：真实内容禁入仓库）。
  */
 import { describe, expect, it } from 'vitest';
-import { buildQuotePart } from './inbound.js';
+import { buildQuotePart, extractMessageSceneExt } from './inbound.js';
 
 const NO_LIB = 'D:/no-such-sticker-dir'; // 图库查不到 → 走"URL 兜底"分支
 
@@ -59,5 +59,31 @@ describe('buildQuotePart — 被引用消息的附件', () => {
   it('既无文字也无附件：仍然什么都不输出（不给空引用块）', () => {
     expect(buildQuotePart({ text: '' }, NO_LIB)).toBe('');
     expect(buildQuotePart(undefined, NO_LIB)).toBe('');
+  });
+});
+
+describe('extractMessageSceneExt — 兼容 SDK 驼峰 messageScene.ext 与旧蛇形/raw', () => {
+  it('优先读取 SDK 解码后的驼峰 messageScene.ext（ref_msg_idx 与菜单开关标记）', () => {
+    const ext = extractMessageSceneExt({
+      messageScene: { ext: ['ref_msg_idx=abc123', 'search=1'] },
+    });
+    expect(ext).toEqual(['ref_msg_idx=abc123', 'search=1']);
+  });
+
+  it('兼容蛇形 message_scene.ext 与 raw.message_scene.ext 兜底', () => {
+    expect(extractMessageSceneExt({
+      message_scene: { ext: ['ref_msg_idx=snake1'] },
+    })).toEqual(['ref_msg_idx=snake1']);
+
+    expect(extractMessageSceneExt({
+      messageScene: { ext: [] },
+      raw: { message_scene: { ext: ['ref_msg_idx=raw1', 123] } },
+    })).toEqual(['ref_msg_idx=raw1']);
+  });
+
+  it('缺失或非法结构安全返回空数组', () => {
+    expect(extractMessageSceneExt(undefined)).toEqual([]);
+    expect(extractMessageSceneExt(null)).toEqual([]);
+    expect(extractMessageSceneExt({})).toEqual([]);
   });
 });

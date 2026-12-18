@@ -17,11 +17,12 @@ import { withOwnerOnly } from '../commands/auth.js';
 import { createGroupAdmin } from '../api/group-admin.js';
 import { handleInbound } from '../transport/inbound.js';
 import { clearTurnActive } from '../session/turn-activity.js';
-import { SessionManager } from '../session/session-manager.js';
+import { SessionManager, WEB_DIRECT_ACTOR } from '../session/session-manager.js';
 import { BotplayController } from './botplay.js';
 import { askAiToConfigurePanels } from '../channel-tools.js';
 import { registerSessionManager } from './session-registry.js';
 import { noteSegmentItem } from './segment-ledger.js';
+import { makeExtCaps } from './ext-capabilities.js';
 
 describe('session-kind 群内状态富化', () => {
   it('群聊包含 bot_state 时输出角色、3 项管理员授权、收消息模式与主动推送', () => {
@@ -304,6 +305,15 @@ describe('GroupAdminClient panels / menu / announces 接口封装', () => {
       if (url.includes('/v2/panels/p_bad_param/target')) {
         return new Response(JSON.stringify({ code: 40030001, message: 'bad param' }), { status: 400 });
       }
+      if (url.includes('/v2/menu') && url.includes('?empty')) {
+        return new Response('', { status: 200 });
+      }
+      if (url.includes('/v2/menu') && url.includes('?badjson')) {
+        return new Response('not-json-<html>', { status: 200 });
+      }
+      if (url.includes('/v2/menu')) {
+        return new Response('{}', { status: 200 });
+      }
       if (url.includes('/announces')) {
         return new Response(JSON.stringify({ announces: [{ type: 'instruction', content: '入群须知' }], next_cursor: '' }), { status: 200 });
       }
@@ -326,6 +336,52 @@ describe('GroupAdminClient panels / menu / announces 接口封装', () => {
     const rErrParam = await api.updatePanelTargets('p_bad_param', { op: 'add', group_openids: ['G_1'] });
     expect(rErrParam.ok).toBe(false);
     if (!rErrParam.ok) expect(rErrParam.err.human).toContain('参数错误');
+
+    // 新机器人 GET /v2/menu 返回合法空 JSON `{}` 应放行；空正文或非 JSON 必须报 ok: false
+    const rMenuNew = await api.getMenu();
+    expect(rMenuNew.ok).toBe(true);
+    const rMenuEmpty = await api.apiCall('GET', '/v2/menu?empty');
+    expect(rMenuEmpty.ok).toBe(false);
+    const rMenuBadJson = await api.apiCall('GET', '/v2/menu?badjson');
+    expect(rMenuBadJson.ok).toBe(false);
+  });
+
+  it('非 2xx 正文不可解析时不被 INVALID_JSON 截断：401 照常作废 token 重试一次，5xx 保留真实状态码；成功的顶层数组放行', async () => {
+    let tokenCalls = 0;
+    let authHits = 0;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('getAppAccessToken')) {
+        tokenCalls++;
+        return new Response(JSON.stringify({ access_token: `tok${tokenCalls}`, expires_in: 7200 }), { status: 200 });
+      }
+      if (url.includes('/v2/auth-html')) {
+        authHits++;
+        if (authHits === 1) return new Response('<html>Unauthorized</html>', { status: 401 });
+        return new Response(JSON.stringify({ ok: 1 }), { status: 200 });
+      }
+      if (url.includes('/v2/bad-gateway')) {
+        return new Response('<html>502 Bad Gateway</html>', { status: 404 });
+      }
+      if (url.includes('/users/@me/guilds')) {
+        return new Response(JSON.stringify([{ id: 'g1' }]), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    }) as never;
+
+    const api = createGroupAdmin({ appId: 'app-401', appSecret: 'sec-401' });
+    const rAuth = await api.apiCall('GET', '/v2/auth-html');
+    expect(rAuth.ok).toBe(true);
+    expect(authHits).toBe(2);
+    expect(tokenCalls).toBe(2);   // 第一次 token 被 401 作废后重新获取
+
+    const rGw = await api.apiCall('GET', '/v2/bad-gateway');
+    expect(rGw.ok).toBe(false);
+    if (!rGw.ok) expect(rGw.err.code).toBe('404');   // 保留真实 HTTP 状态码，而不是 INVALID_JSON
+
+    const rArr = await api.apiCall('GET', '/users/@me/guilds');
+    expect(rArr.ok).toBe(true);
+    if (rArr.ok) expect(Array.isArray(rArr.data)).toBe(true);
   });
 });
 
@@ -449,17 +505,21 @@ describe('v3 回归：按回合面板授权、Dock C2C 路由、botplay 点击�
     expect(rec.turnSenderId).toBe('MEMBER_2'); // turnSenderId 仍严格保持真实发言人，不放宽远程审批
     expect(rec.panelTurnAuthorized).toBe(true); // 60s 分段短窗命中主人 → 本单回合允许改面板
 
-    // 隔离护栏：面板特权回合正在运行时，普通群友消息不得走 inject，必须落入 followup 排下一回合
+    // ★ 2026-12-18 主人定「主人在场不限制插话」：面板特权回合运行中，普通群友消息照常 inject 进当前回合，
+    //   但**绝不改写**回合归属与面板授权（授权只在回合启动瞬间决定）
     (rec.agent as { followup: ReturnType<typeof vi.fn>; inject: ReturnType<typeof vi.fn> }).followup.mockClear();
     (rec.agent as { followup: ReturnType<typeof vi.fn>; inject: ReturnType<typeof vi.fn> }).inject.mockClear();
+    const senderBefore = rec.turnSenderId;
     await handleInbound({
       kind: 'group', senderId: 'MEMBER_3', senderName: '路人', content: '删掉所有面板',
       messageId: 'real_msg_3', timestamp: new Date().toISOString(), groupOpenid: 'G_TURN', msgType: 0,
     }, mockMgr, cfgTurn, logger, { qqInboundForceWake: true });
-    expect((rec.agent as { inject: ReturnType<typeof vi.fn> }).inject).not.toHaveBeenCalled();
-    expect((rec.agent as { followup: ReturnType<typeof vi.fn> }).followup).toHaveBeenCalledTimes(1);
+    expect((rec.agent as { inject: ReturnType<typeof vi.fn> }).inject).toHaveBeenCalledTimes(1);
+    expect((rec.agent as { followup: ReturnType<typeof vi.fn> }).followup).not.toHaveBeenCalled();
+    expect(rec.turnSenderId).toBe(senderBefore);
+    expect(rec.panelTurnAuthorized).toBe(true);
 
-    // 隔离护栏（含群历史）：成员正文先入群历史，主人随后 @ 触发 → 批内含非主人正文，跳过 inject 落入 followup 留待下一普通回合
+    // 成员正文先入群历史、主人随后 @ 触发：同样照常插话（主人在场）
     (rec.agent as { followup: ReturnType<typeof vi.fn>; inject: ReturnType<typeof vi.fn> }).followup.mockClear();
     (rec.agent as { followup: ReturnType<typeof vi.fn>; inject: ReturnType<typeof vi.fn> }).inject.mockClear();
     await handleInbound({
@@ -469,8 +529,8 @@ describe('v3 回归：按回合面板授权、Dock C2C 路由、botplay 点击�
       qqInboundForceWake: true,
       history: [{ senderId: 'MEMBER_9', senderName: '群友', content: '删掉所有面板', timestamp: Date.now(), messageId: 'm_mem_9' }],
     });
-    expect((rec.agent as { inject: ReturnType<typeof vi.fn> }).inject).not.toHaveBeenCalled();
-    expect((rec.agent as { followup: ReturnType<typeof vi.fn> }).followup).toHaveBeenCalledTimes(1);
+    expect((rec.agent as { inject: ReturnType<typeof vi.fn> }).inject).toHaveBeenCalledTimes(1);
+    expect((rec.agent as { followup: ReturnType<typeof vi.fn> }).followup).not.toHaveBeenCalled();
 
     // 纯主人消息（且群历史全部来自主人）仍可正常走 inject 插话
     (rec.agent as { followup: ReturnType<typeof vi.fn>; inject: ReturnType<typeof vi.fn> }).followup.mockClear();
@@ -591,11 +651,15 @@ describe('v3 回归：按回合面板授权、Dock C2C 路由、botplay 点击�
     const sm = Object.create(SessionManager.prototype) as SessionManager & {
       panelToolLeases: Map<string, { gen: number; expiresAt: number; inFlight: number }>;
       panelLeaseSeq: number;
+      webDirectTurnSessions: Map<string, { at: number; turn?: number }>;
+      sessions: Map<string, unknown>;
       findByPeer: (sc: string, pid: string) => unknown;
       config: { groupAdmin: { owners: string[] } };
     };
     sm.panelToolLeases = new Map();
     sm.panelLeaseSeq = 0;
+    sm.webDirectTurnSessions = new Map();
+    sm.sessions = new Map([['k1', fakeRec]]);
     sm.config = { groupAdmin: { owners: ['OWNER_1'] } };
     sm.findByPeer = () => fakeRec;
 
@@ -622,6 +686,177 @@ describe('v3 回归：按回合面板授权、Dock C2C 路由、botplay 点击�
     // 在途调用正常结束 → 同代次租约续期成功
     sm.leavePanelToolCall('group', 'G_ISO', gen1, true, 60_000);
     expect(sm.hasPanelToolForPeer('group', 'G_ISO')).toBe(true);
+
+    // 主人在 DSH 宿主界面直发回合（webDirectTurnSessions）：即使未走 QQ 入站、甚至会话不在 this.sessions 中，租约期内也放行；turn/end 清空后立即拒绝
+    fakeRec.panelTurnAuthorized = false;
+    sm.markWebDirectTurn('sid-1');
+    expect(sm.isWebDirectTurn('sid-1')).toBe(true);
+    expect(sm.isPanelManageAuthorized('group', 'G_ISO', 'sid-1')).toBe(true);
+    // 被替换旧档仍拒绝
+    expect(sm.isPanelManageAuthorized('group', 'G_ISO', 'sid-old')).toBe(false);
+    // 空闲回收/重启后不在 this.sessions 中的 WebUI 直发会话同样放行
+    sm.findByPeer = () => undefined;
+    expect(sm.isPanelManageAuthorized('group', 'G_ISO', 'sid-1')).toBe(true);
+    // turn/end 清除后立刻失效
+    sm.clearWebDirectTurn('sid-1');
+    expect(sm.isWebDirectTurn('sid-1')).toBe(false);
+    expect(sm.isPanelManageAuthorized('group', 'G_ISO', 'sid-1')).toBe(false);
+
+    // 身份同源不变量：内存中有记录时，后台唤醒把 turnSenderId 清空/改成别人 ⇒ Web 直发标记自动失效
+    sm.findByPeer = () => fakeRec;
+    fakeRec.turnSenderId = 'OWNER_1';
+    sm.markWebDirectTurn('sid-1');
+    expect(sm.isWebDirectTurn('sid-1')).toBe(true);
+    fakeRec.turnSenderId = undefined;   // injectToPeer / appendWake / clearTurnActive 的复位效果
+    expect(sm.isWebDirectTurn('sid-1')).toBe(false);
+    expect(sm.isPanelManageAuthorized('group', 'G_ISO', 'sid-1')).toBe(false);
+    fakeRec.turnSenderId = 'OWNER_1';
+    sm.markWebDirectTurn('sid-1');
+    fakeRec.turnSenderId = 'STRANGER';
+    expect(sm.isWebDirectTurn('sid-1')).toBe(false);
+
+    // TTL 兜底：漏发 turn/end 且超过 TURN_STALE_MS 未再确认 ⇒ 惰性过期
+    fakeRec.turnSenderId = 'OWNER_1';
+    sm.markWebDirectTurn('sid-1');
+    sm.webDirectTurnSessions.get('sid-1')!.at = Date.now() - 24 * 3600_000;
+    expect(sm.isWebDirectTurn('sid-1')).toBe(false);
+    expect(sm.webDirectTurnSessions.has('sid-1')).toBe(false);
+
+    // 未配置主人白名单：Web 直发仍成立（主人在自己机器上打字），归属记为哨兵；被后台唤醒清空后同样失效
+    sm.config = { groupAdmin: { owners: [] } };
+    fakeRec.turnSenderId = WEB_DIRECT_ACTOR;
+    sm.markWebDirectTurn('sid-1');
+    expect(sm.isWebDirectTurn('sid-1')).toBe(true);
+    fakeRec.turnSenderId = undefined;
+    expect(sm.isWebDirectTurn('sid-1')).toBe(false);
+  });
+
+  it('7) 生产注册的 session/event 监听：按 (session, event) 双参数在 turn/end 撤销 Web 直发标记与「本回合」插话覆盖', async () => {
+    const handlers = new Map<string, (...a: unknown[]) => unknown>();
+    const hostRoot = {
+      on: (ev: string, fn: (...a: unknown[]) => unknown) => { handlers.set(ev, fn); return () => { handlers.delete(ev); }; },
+    };
+    const rec = { sessionId: 'sid-web', scope: 'group', peerId: 'G_EV', turnSenderId: 'OWNER_1' };
+    const sm = Object.create(SessionManager.prototype) as SessionManager & Record<string, unknown>;
+    Object.assign(sm, {
+      ctx: { [Symbol.for('cordis.root')]: hostRoot },
+      webDirectTurnSessions: new Map(),
+      seenWebDirectMsgKeys: new Set(),
+      busySendModeOverrides: new Map(),
+      sessions: new Map([['k', rec]]),
+      hostListenerDisposers: [],
+      disposed: false,
+      config: { groupAdmin: { owners: ['OWNER_1'] }, behavior: { debounce: { busySendMode: 'queue' } } },
+      logger: { info: () => {}, warn: () => {}, debug: () => {}, error: () => {} },
+    });
+    try { await sm.ensureGroupRules(rec as never); } catch { /* 其余监听的副作用与本用例无关 */ }
+    const onEvent = handlers.get('session/event');
+    expect(typeof onEvent).toBe('function');
+
+    sm.markWebDirectTurn('sid-web');
+    expect(sm.setBusySendModeOverride('group', 'G_EV', 'interject', { untilTurnEnd: true })).toBe(true);
+    expect(sm.effectiveBusySendMode('group', 'G_EV').mode).toBe('interject');
+
+    onEvent!({ header: { id: 'sid-web' } }, { type: 'assistant/message' });
+    expect(sm.isWebDirectTurn('sid-web')).toBe(true);
+    expect(sm.effectiveBusySendMode('group', 'G_EV').source).toBe('override');
+
+    onEvent!({ header: { id: 'sid-web' } }, { type: 'turn/end' });
+    expect(sm.isWebDirectTurn('sid-web')).toBe(false);
+    expect(sm.effectiveBusySendMode('group', 'G_EV')).toEqual({ mode: 'queue', source: 'config' });
+
+    // 空闲回收 / 宿主恢复、不在 this.sessions 里的会话：按本实例 sessionKey 反查 peer 后同样撤销
+    (sm as unknown as { sessionKeyOfSession: (s: string) => string }).sessionKeyOfSession = (s: string) =>
+      (s === 'sid-resumed' || s === 'sid-old-gen' ? 'qqbot:app1:c2c:U_RES' : '');
+    (sm as unknown as { modelResolver: { getSessionId: (k: string) => string | undefined }; deriveSessionId: (k: string) => string }).modelResolver = {
+      getSessionId: (k: string) => (k === 'qqbot:app1:c2c:U_RES' ? 'sid-resumed' : undefined),
+    };
+    (sm as unknown as { deriveSessionId: (k: string) => string }).deriveSessionId = () => 'sid-derived';
+    expect(sm.setBusySendModeOverride('c2c', 'U_RES', 'queue', { untilTurnEnd: true })).toBe(true);
+    // 被 /new 替换掉的旧会话晚到 turn/end：绝不误清当前会话（sid-resumed）的覆盖
+    onEvent!({ header: { id: 'sid-old-gen' } }, { type: 'turn/end' });
+    expect(sm.getBusySendModeOverride('c2c', 'U_RES')?.mode).toBe('queue');
+    // 当前绑定会话 sid-resumed 的 turn/end 正常撤销
+    onEvent!({ header: { id: 'sid-resumed' } }, { type: 'turn/end' });
+    expect(sm.getBusySendModeOverride('c2c', 'U_RES')).toBeUndefined();
+  });
+
+  it('8) 扩展插话/排队覆盖：单会话生效、TTL 过期、null 清除、非法参数拒绝', () => {
+    const sm = Object.create(SessionManager.prototype) as SessionManager & Record<string, unknown>;
+    Object.assign(sm, {
+      busySendModeOverrides: new Map(),
+      config: { behavior: { debounce: { busySendMode: 'interject' } } },
+    });
+    expect(sm.effectiveBusySendMode('group', 'G_A')).toEqual({ mode: 'interject', source: 'config' });
+    expect(sm.setBusySendModeOverride('group', 'G_A', 'queue', { by: 'focus-ext' })).toBe(true);
+    expect(sm.effectiveBusySendMode('group', 'G_A').mode).toBe('queue');
+    expect(sm.getBusySendModeOverride('group', 'G_A')?.by).toBe('focus-ext');
+    // 只影响指定会话
+    expect(sm.effectiveBusySendMode('group', 'G_B').mode).toBe('interject');
+    expect(sm.effectiveBusySendMode('c2c', 'G_A').mode).toBe('interject');
+    // TTL 过期惰性清理
+    sm.setBusySendModeOverride('c2c', 'U_1', 'queue', { ttlMs: 5_000 });
+    (sm.busySendModeOverrides as Map<string, { expiresAt?: number }>).get('c2c:U_1')!.expiresAt = Date.now() - 1;
+    expect(sm.getBusySendModeOverride('c2c', 'U_1')).toBeUndefined();
+    // null 清除
+    expect(sm.setBusySendModeOverride('group', 'G_A', null)).toBe(true);
+    expect(sm.effectiveBusySendMode('group', 'G_A').source).toBe('config');
+    // 非法参数
+    expect(sm.setBusySendModeOverride('channel', 'G_A', 'queue')).toBe(false);
+    expect(sm.setBusySendModeOverride('group', '', 'queue')).toBe(false);
+    expect(sm.setBusySendModeOverride('group', 'G_A', 'whatever' as never)).toBe(false);
+    // 非法 ttlMs 直接拒绝，绝不静默变成永久覆盖
+    for (const bad of [0, -1000, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(sm.setBusySendModeOverride('group', 'G_T', 'queue', { ttlMs: bad })).toBe(false);
+    }
+    expect(sm.getBusySendModeOverride('group', 'G_T')).toBeUndefined();
+    // 只设 untilTurnEnd 时带兜底过期（turn/end 漏达不永久残留）
+    expect(sm.setBusySendModeOverride('group', 'G_U', 'interject', { untilTurnEnd: true })).toBe(true);
+    expect(typeof sm.getBusySendModeOverride('group', 'G_U')?.expiresAt).toBe('number');
+  });
+
+  it('9) caps.setBusySendMode / getBusySendMode 只作用于签发实例，默认当前会话，钩子可显式点名', async () => {
+    const calls: unknown[][] = [];
+    const fakeMgr = {
+      config: { appId: 'app-busy' },
+      setBusySendModeOverride: (...a: unknown[]) => { calls.push(a); return true; },
+      effectiveBusySendMode: () => ({ mode: 'queue', source: 'override', override: { untilTurnEnd: true, by: 'x' } }),
+    };
+    const otherMgr = {
+      config: { appId: 'app-other' },
+      dataRoot: '/srv/shared-root',
+      setBusySendModeOverride: () => { throw new Error('不应命中别的实例'); },
+    };
+    registerSessionManager('ns-busy', fakeMgr as never);
+    registerSessionManager('ns-other', otherMgr as never);
+    try {
+      const caps = makeExtCaps({ settingsNs: 'ns-busy', appId: 'app-busy', scope: 'group', peerId: 'G_CUR', selfName: 'focus-ext' });
+      expect(await caps.setBusySendMode('queue', { untilTurnEnd: true })).toBe(true);
+      expect(calls[0]?.slice(0, 3)).toEqual(['group', 'G_CUR', 'queue']);
+      expect((calls[0]?.[3] as { untilTurnEnd?: boolean }).untilTurnEnd).toBe(true);
+      expect((calls[0]?.[3] as { by?: string }).by).toBe('focus-ext');
+      expect(await caps.setBusySendMode('interject', { scope: 'c2c', peerId: 'U_X', ttlMs: 60_000 })).toBe(true);
+      expect(calls[1]?.slice(0, 3)).toEqual(['c2c', 'U_X', 'interject']);
+      expect(await caps.setBusySendMode('bad' as never)).toBe(false);
+      const st = await caps.getBusySendMode();
+      expect(st).toEqual({ mode: 'queue', source: 'override', expiresAt: undefined, untilTurnEnd: true, by: 'x' });
+
+      // 显式 settingsNs 未命中（实例已停用/卸载）：直接失败，绝不回退到同 appId / 同 dataRoot 的别的实例
+      const goneCaps = makeExtCaps({ settingsNs: 'ns-gone', appId: 'app-other', scope: 'group', peerId: 'G_CUR' });
+      expect(await goneCaps.setBusySendMode('queue')).toBe(false);
+      expect(await goneCaps.getBusySendMode()).toBeUndefined();
+
+      // 无 settingsNs、显式有 appId 但该 appId 已停用：同样 fail-closed，绝不滑落到共享同一 dataRoot 的别的实例
+      const goneAppCaps = makeExtCaps({ appId: 'app-offline', dataRoot: '/srv/shared-root', scope: 'group', peerId: 'G_CUR' });
+      expect(await goneAppCaps.setBusySendMode('queue')).toBe(false);
+      expect(await goneAppCaps.getBusySendMode()).toBeUndefined();
+
+      const hookCaps = makeExtCaps({ settingsNs: 'ns-busy', appId: 'app-busy' });
+      expect(await hookCaps.setBusySendMode('queue')).toBe(false);   // 钩子没有当前会话：必须显式点名
+    } finally {
+      registerSessionManager('ns-busy', undefined);
+      registerSessionManager('ns-other', undefined);
+    }
   });
 
   it('2) Dock 私聊 C2C askAiToConfigurePanels：固定投递到 peerId、严按 settingsNs 匹配、失败时回滚工具登记', async () => {

@@ -143,7 +143,7 @@ const C2C_TYPING_THROTTLE_MS = 25_000;
  */
 function outboundExtCaps(
   record: unknown,
-  manager?: { groupAdmin?: unknown; mediaApi?: unknown },
+  manager?: { groupAdmin?: unknown; mediaApi?: unknown; clearWebDirectTurn?: (sid: string | undefined) => void },
 ): { appendWake: (text: string) => Promise<boolean>; appendSilent: (text: string) => Promise<boolean>; apiCall: (m: string, p: string, b?: unknown) => Promise<unknown> } {
   const agent = (record as { agent?: { followup?: (m: unknown) => void; inject?: (m: unknown) => void } } | undefined)?.agent;
   const ga = (manager?.groupAdmin ?? manager?.mediaApi) as
@@ -163,6 +163,7 @@ function outboundExtCaps(
         if (rec && !hostBusy) {
           rec.turnSenderId = undefined;
           rec.panelTurnAuthorized = false;
+          try { manager?.clearWebDirectTurn?.(rec.sessionId); } catch { /* ignore */ }
         }
         // createUserMessage 自带稳定 id（签名禁止外部传 id），不会让 dsh-session 校验 corrupt
         agent.followup(createUserMessage({ content: [{ type: 'text', text: t }], source: { kind: 'user' } }));
@@ -865,6 +866,8 @@ const by = Array.from(new Set([...(byArr.length > 0 ? byArr : []), "turn-once"])
     if (event.type === 'turn/end') {
       // ★ 2026-12-06（fork 移植）：复位也走统一口径（顺带清 turnActiveAt）
       clearTurnActive(record);
+      // ★ 2026-12-18：DSH Web 直发主人回合标记随回合结束一并撤销（与 session-manager 的 session/event 监听双保险）
+      try { this.manager.clearWebDirectTurn?.(record.sessionId); } catch { /* ignore */ }
       // 插话计数随回合结束清零（2026-10-09）→ 下一回合的第一次插话又用完整提示
       record.interjectSeq = 0;
       // 好感度结算：整个回合算**一次**（放在 silent/nothink 早退之前 —— "照常思考"也包括潜水）
@@ -1351,6 +1354,7 @@ const by = Array.from(new Set([...(byArr.length > 0 ? byArr : []), "turn-once"])
           if (!hostBusy) {
             record.turnSenderId = undefined;
             record.panelTurnAuthorized = false;
+            try { this.manager.clearWebDirectTurn?.(record.sessionId); } catch { /* ignore */ }
           }
           ag.followup(message);
           markTurnDispatched(record, Date.now(), { refresh: !hostBusy });

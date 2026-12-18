@@ -372,15 +372,40 @@ export class GroupAdminClient {
                 // ★★ 4.3（第二版修正）：**读正文用 text() 而不是 json().catch(() => ({}))** ——
                 //   15s 超时也会中止正文读取；原来 catch 成 `{}` 后 `res.ok` 为真 ⇒ 返回 ok:true，
                 //   而正文里的错误码根本没读到（broadcast 会把它当成功、不再重试该目标）。
+                // ★ 2026-12-17：成功响应（res.ok）的非 JSON / 原始值 JSON 以及 GET 空正文必须显式报错（ok:false），
+                //   不再静默转成 `{}`，这样 QQ Go 后端对「从未配过菜单的新机器人」返回的合法空 JSON `{}` 才能放心识别为“当前尚无菜单”。
+                // ★ 2026-12-18（PR #154 复审 Major）：**只对 res.ok 做正文格式拒绝**。
+                //   HTTP 401 / 429 / 5xx 的正文常是网关 HTML 或纯文本，解析失败时必须沿用 `j = {}` 落到下方
+                //   按 `res.status` 的处理链（401 作废 token 重试一次、保留真实状态码），绝不能被 INVALID_JSON 吞掉。
+                //   顶层 JSON 数组（个别频道接口，如 /users/@me/guilds）按 `{ data: [...] }` 承接，不一刀切拒绝；
+                //   “顶层必须是对象”的业务约束下沉到具体调用方（如设置页私聊菜单校验）。
                 const rawText = await res.text();
+                const trimmed = rawText.trim();
                 let j = {};
-                if (rawText.trim() !== '') {
+                if (trimmed !== '') {
+                    let parsed;
+                    let parseOk = true;
                     try {
-                        j = JSON.parse(rawText);
+                        parsed = JSON.parse(trimmed);
                     }
                     catch {
-                        j = {};
+                        parseOk = false;
                     }
+                    if (parseOk && parsed !== null && typeof parsed === 'object') {
+                        j = (Array.isArray(parsed) ? { data: parsed } : parsed);
+                    }
+                    else if (res.ok) {
+                        diag(`[group-admin] ${method} ${path} → ${res.status} ${parseOk ? 'INVALID_JSON_TYPE' : 'INVALID_JSON'}`);
+                        return {
+                            ok: false,
+                            err: { code: 'INVALID_JSON', human: parseOk ? 'QQ 接口返回非对象 JSON 响应' : 'QQ 接口返回非 JSON 响应' },
+                        };
+                    }
+                    // !res.ok 且正文不可解析：保持 j = {}，交给下方按 HTTP 状态码处理（含 401 刷新）
+                }
+                else if (method === 'GET' && res.ok) {
+                    diag(`[group-admin] ${method} ${path} → ${res.status} EMPTY_BODY`);
+                    return { ok: false, err: { code: 'EMPTY_BODY', human: 'QQ 接口返回空正文' } };
                 }
                 diag(`[group-admin] ${method} ${path} → ${res.status} code=${j.code ?? '-'} ${res.ok ? 'ok' : j.message ?? ''}${authRetried || httpRetries > 0 ? ' (retry)' : ''}`);
                 if (res.ok && (j.code === undefined || j.code === 0)) {

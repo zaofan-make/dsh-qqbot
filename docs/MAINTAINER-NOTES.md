@@ -6212,3 +6212,59 @@ getAll(scope) {
 - **吸收上游 `tencent-connect/dsh-qqbot`（MIT）`ae81be77` 两项体验改进**：
   - `src/gateway/bootstrap.ts`：`interaction` 监听兼容 `ev.type ?? ev.data?.type`，收到 `type=12`（单聊快捷菜单回调）立即 `acknowledgeInteraction` 消除客户端转圈；
   - `src/features/qq-user-questions.ts`：单选提问/审批按钮加上固定短值 `group_id: 'question'`（多选不加、绝不拼长题号），点选后其余选项自动变灰。
+
+---
+
+## §51 PR #152（`v1.15.5`）—— UI Polish P1 全套落地与内联键盘 5×10 放宽（2026-12-17）
+
+- **Dock 冒烟基线与防退化**（`docs/ui-polish/dock-smoke.cjs`）：建立覆盖全页签、轮询、异步竞态、错误隔离与局部 DOM 更新的端到端回归脚本，杜绝前端改完出现静默假绿。
+- **统一节流调度与请求缓存代际守卫**（`client/qqbot-settings.js`）：
+  - `qqsTicker` 接管后台轮询，收起时自动停止非活动轮询；广播任务快照到达后按最新活动状态决定是否启轮询，并采用局部 DOM 更新（`syncBroadcastTasksDom` 复用统一按钮绑定，不冲掉聊天输入或让中止/撤回按钮失效）；
+  - `apiR` 引入全局代际 `_globalEpoch` + 同代际在途去重 + 结算引用比对 + 读写深拷贝 + 业务 `ok: false` 不入缓存，堵死切账号串数据与写后复用写前 Promise 的竞态；
+  - 群列表与私聊台账错误状态分槽保存，切账号（`clearQunState`）同步清空残留错误。
+- **聊天长列表与移动端适配**（`client/qqbot-settings.js`）：聊天记录窗口裁剪后按 `[data-seq]` 锚点行换算 `scrollTop` 保护阅读位置；`visualViewport` 过滤双指缩放（`scale !== 1`）并适配软键盘与窄屏拖拽边界。
+- **内联键盘列数放宽至 5×10**（实测确认 QQ 已支持每行最多 10 列、总行数 ≤ 5 行）：同步放宽 `botplay`、卡片编辑器、提问卡片与 `40034029` 提示文案，并标注 10 列模式下按钮极窄建议单字。
+
+---
+
+## §52 PR #153（`v1.15.6`）—— QQ 指令面板 + 私聊底部菜单 + 按会话 AI 帮配 + 群 `bot_state` 富化（2026-12-17）
+
+- **QQ 官方 API v2 指令面板 & 私聊菜单**（`src/api/group-admin.ts` + `src/features/panel-manager.ts` + `settings-host.js` + `client/qqbot-settings.js`）：
+  - 接入 `/v2/panels`（CRUD + `/target` 绑定/解绑）与 `/v2/menu`（读写私聊底部自定义菜单）及 `/v2/groups/{id}/announces`；
+  - 命令表重建时通过 `publishCommandCatalog` 自动发布内置 + 扩展全部斜杠命令目录，设置页 `PanelsPage` 支持自动探测勾选添加、配置群/私聊范围（`all`/`specific`）与仅管理员可见，并支持折叠子菜单编辑；
+  - Dock 单会话设置页可预览并直接绑定/解绑 `specific` 面板，一键点击「让 AI 帮配」唤醒目标会话并注入面板指南与快照；
+  - `settings-host.js` 代理路径白名单严格收紧为 `^/v2/(?:menu|panels(?:/(?!target(?:/|$))[A-Za-z0-9_-]+(?:/target)?)?)$`，彻底防 `..` 路径穿越与缺 `panel_id` 的 `/v2/panels/target`。
+- **按会话 `qq_panel_manage` 权限收口与防插话提权**（`src/session/session-manager.ts` + `src/commands/panel.ts` + `src/transport/inbound.ts` + `src/gateway/debounce.ts`）：
+  - 工具不全局常驻（不占 Prefix Cache），仅在主人触发 `/panel` 或点 Dock「让 AI 帮配」后按会话挂载并开启 **5 分钟滑动租约**；
+  - 租约与工具鉴权严格绑定 **回合启动时的 `panelTurnAuthorized` + `boundSessionId` + `hasActiveOrInFlightPanelLease`（含在途工具调用 `inFlight > 0`）**，不再兜底认可变 `turnSenderId`，切断防抖混合批次插话把普通群友回合中途提权的路径；
+  - ~~特权回合进行中（含在途面板调用）在防抖层与入站层同步隔离非主人消息与含非主人成员历史的注入批次，改为排队到下一普通回合。~~（2026-12-18 主人定「主人在场不限制插话」已撤销，见 §53）
+- **群内机器人状态富化**（`src/features/session-kind.ts` + `src/session/session-manager.ts`）：支持在群会话上下文提示与面板页展示本群 `bot_state`（角色、主动推送开关、接收范围、管理员 3 项权限授权）。
+
+---
+
+## §53 真机实测修复：DSH Web 直发主人权限 · 未配私聊菜单 `{}` · 多实例热重载 · `messageScene.ext`（2026-12-18）
+
+- **DSH 宿主 Web/桌面界面直接发送回合放行主人权限**（`src/session/session-manager.ts` + `src/channel-tools.ts` + `src/transport/inbound.ts`）：
+  - **问题**：主人在 DSH WebUI 里直接给 QQ 绑定会话发消息（`agent/pre-step` 中由宿主标为 `source.kind === 'user' && typeof source.rpcId === 'string'`，即「【主人在 DSH 宿主界面直接发送】」）时，未设置主人回合态，导致 `qq_panel_manage` 和扩展工具的 `env.user.isOwner` 均被当成非主人拒绝。
+  - **修法**：在 `SessionManager` 维护 `webDirectTurnSessions` 集合；`agent/pre-step` 命中 `user-rpc` 时标记该会话为 Web 直发主人回合（面板租约期内同步置 `panelTurnAuthorized = true` 并回填 `turnSenderId`），扩展工具 `env.user.isOwner` 同步放行；在 `session/event` 的 `turn/end` 以及下一次 QQ 入站回合派发时自动清除，绝不泄漏到后续群友回合。
+  - **复审收口（PR #154 v2）**：
+    - Web 直发 = 主人在自己机器上打字，**不依赖主人白名单**；配了 owners 时归属记 `owners[0]`，没配时记哨兵 `WEB_DIRECT_ACTOR`（扩展 `env.user.openid` 为空、`isOwner` 为真）。
+    - `session/event` 签名是 `(session, event)`，会话 id 在 **`session.header.id`**（旧实现按单对象读，turn/end 从不命中 ⇒ 标记永久残留）。
+    - 标记改为 `Map<sid, { at, turn }>`；撤销路径：turn/end（双保险）、QQ 空闲派发、`injectToPeer` / 出站 appendWake / 违规重试、pre-step 发现新回合无新界面直发、`TURN_STALE_MS` 惰性过期、`disposeAll`；另加**身份同源不变量**：内存有记录时 `turnSenderId` 必须仍是主人（或哨兵），任何后台路径复位归属即自动失效。
+    - pre-step 只要本批有**未加过标记**的新 user-rpc 就授予（重放的旧消息不算）。**主人定：主人在场不限制插话** —— 同批混有群友消息、WebUI 插进群友正在跑的回合、群友插话进 Web 直发回合，都不额外拦截（群友插话不改回合归属，故不影响身份同源）。
+    - **同时撤销 §52 的面板租约插话隔离**（`debounce.ts` 的 `busyInPanelTurn && batchHasNonOwner`、`inbound.ts` 的 `skipNonOwnerInject*` / `historyHasNonOwner`）：面板特权回合里群友插话照常 inject。面板授权仍只在**回合启动瞬间**由发起人决定，群友插话不改 `turnSenderId` / `panelTurnAuthorized`，因此「群友先开回合、中途混入主人消息提权」的老漏洞（§52）仍是封死的；放开的只是「主人回合里群友能插话」。**口径：主人在场、AI 有判断力，理不理群友的话由他们决定，插件不替他们过滤；后续审查不要再把这类插话当越权报。**
+    - **复审第三轮收口（v5）**：pre-step `newTurn` 撤销时同步清 `recMemo.panelTurnAuthorized` / `turnSenderId`（绕过空闲派发清理的新回合不再继承上一轮权限）；界面直发「新消息」改按**消息 id / rpcId** 判定（有上限的已见集合），正文前缀只用于避免重复显示；会话 id 统一走 `sessionIdOf()`（`header.id` 优先）；`WEB_DIRECT_ACTOR` / `normalizeOwners()` 抽到 `src/session/web-direct.ts` 供 session-manager 与 channel-tools 共用（`owners: ['', 'X']` 不再取到空首项）；ext-toggle 的单实例回退仅在请求未显式指定账号时启用。
+- **扩展可切换「插话 / 排队」**（`src/session/session-manager.ts` + `src/gateway/debounce.ts` + `src/features/ext-capabilities.ts`）：`SessionManager.setBusySendModeOverride / getBusySendModeOverride / effectiveBusySendMode` 维护按 `scope:peerId` 的内存覆盖（`ttlMs` / `untilTurnEnd` / `by`），debounce 判忙分支改读「单会话覆盖 > 设置页 `behavior.debounce.busySendMode` > queue」；`session/event` turn/end 撤销 `untilTurnEnd` 覆盖；扩展侧 `caps.setBusySendMode / getBusySendMode` 严格按 settingsNs → appId → dataRoot 解析签发实例。
+- **插话/排队覆盖 v6 收口**：`resolveOwnManager()` 显式 `settingsNs` 未命中直接失败、无 ns 时 appId / dataRoot（`resolve()` 归一化）必须唯一命中；`ttlMs` 非有限正数直接拒绝，只设 `untilTurnEnd` 时带 `TURN_STALE_MS` 兜底过期；turn/end 撤销对不在内存的恢复会话按 `sessionKeyOfSession` 反解 peer；界面直发消息键 `id` / `rpcId` 先 trim、都空不生成固定键；`queue` 覆盖在回合进行中同样拦下 debounce 的「@ 秒回」与「静默 0 秒」两条立即放行捷径（聚合关闭、3 分钟防堵放行仍按宿主限制插话，已写入契约）；`getBusySendMode()` 失败出口补 `noteDeliver`。CodeRabbit 的「面板租约回合群友插话 CWE-863」按主人口径不改。
+- **CodeRabbit 第三轮架构提示的处理**：① 「插话批次在末步留在宿主 next-step 队列」是宿主 `inject` 固有语义（debounce 注释早有说明），与是否面板回合无关，不改；② 「按实例重载时目标实例思考回调有短暂摘除窗口」—— 基线不传 dataRoot 时同样会摘除 `currentOutboundDataRoot()` 那个实例的回调，只是摘错了实例；现在摘的是正确实例，窗口本身是 reasoning-bus 快照/恢复设计的既有边界，不在本 PR 处理。
+- **兼容新机器人 `GET /v2/menu` 返回合法空 JSON `{}`**（`src/api/group-admin.ts` + `settings-host.js`）：
+  - **根因**：QQ 服务端（Go `omitempty`）对从未配过私聊底部菜单的机器人返回合法空 JSON `{}`。但此前 `GroupAdminClient` 遇到非 JSON/空正文也静默转成 `{ ok: true, data: {} }`，迫使 `settings-host.js` 把 `{}` 当成坏响应锁死新建与保存。
+  - **修法**：`GroupAdminClient` 仅对**成功响应**（`res.ok`）的非 JSON / 原始值 JSON 返回 `INVALID_JSON`、`GET` 空正文返回 `EMPTY_BODY`；非 2xx 正文不可解析时沿用 `{}` 落到按状态码处理（401 作废 token 重试、保留真实状态码）；成功的顶层数组按 `{ data: [...] }` 承接。`settings-host.js` 只把合法 `{}` 或带合法 `menu`/`version` 的快照归一化，数组形态、非数字 version、无 menu/version 的未知对象一律锁定保存防覆盖。
+- **修复多实例下 `/tools-reload` 与设置页 `ext-toggle` 漏传 `dataRoot`（§11.24 / §26.0 铁律再犯）**（`src/session/session-manager.ts` + `src/gateway/middleware-setup.ts` + `settings-host.js`）：
+  - **根因**：`SessionManager.reloadAllChannelTools()` 只给 `reloadExtCommands(dr)` 传了 `dataRoot`，`reloadExtInbound()` 与 `reloadExtOutbound()` 漏传参数；同时 `settings-host.js` 的 `POST /api/qqbot-settings/ext-toggle` 三套全漏传 `dataRoot`，且查 `globalThis.__qqbotReloaders` 时直接回退 `[...reg.values()][0]`；`middleware-setup.ts` 启动时 `reloadOutboundExtensions()` 也漏传 `dataRootOf(config)`。双实例并跑时 `/tools-reload` 会报「入站扩展表尚未注册（已注册 2 个）」导致入站扩展改完永远热重载不进去。
+  - **修法**：上述 4 处全部显式透传本实例 `dataRoot`；`settings-host.js` 先 `resolve()` 成绝对路径再按平台归一化匹配 `__qqbotReloaders`，找到本实例整体重载器时只调一次（不再三套各刷一遍后又整体刷一遍），找不到才回落单刷三套；仅在 `reg.size === 1` 时兼容回退。
+- **修复 `inbound.ts` 蛇形 `message_scene.ext` 漏读 SDK 驼峰 `messageScene.ext`**（`src/transport/inbound.ts`）：
+  - `@tencent-connect/qqbot-nodejs` SDK 解码后的消息对象上是驼峰 `msg.messageScene?.ext`，此前 `inbound.ts` 仅读 `msg.message_scene?.ext`，导致实机纯图引用兜底（`ref_msg_idx=`）一直读空。新增 `extractMessageSceneExt()` 按 `messageScene.ext` → `message_scene.ext` → `raw.message_scene.ext` → `raw.messageScene.ext` 顺次提取。
+- **QQ 私聊底部菜单 `type: 'switch'` 实测机制（已写入 `docs/extension-contract.md` 双件套案例）**：
+  - 拨动开关本身**不发独立事件**（`caps.onGatewayEvent` 收不到普通消息事件）；开关置为开启后，用户后续每条普通私聊消息的 `messageScene.ext` 都会带上 `<switch_id>=1`，关闭时不带。
+  - 在早挂点 `onInbound` 用 `ctx.rewrite` 给消息加开关前缀时，**必须跳过斜杠命令**（剥掉 `<@!...>` 后 `startsWith('/')`），否则会截断 `/开关监听` 等斜杠命令解析。

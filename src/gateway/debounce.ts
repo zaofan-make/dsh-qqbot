@@ -555,22 +555,20 @@ export function debounceLayer(
           //   ⚠️ 语义边界: 若她这一步是纯文字收尾(后面没有 step), 注入会留在队列里等下次唤醒才被消费,
           //      效果等同排队 —— 这是宿主 inject 的固有语义, 不是 bug。
           //   ⚠️ 插话是"即时补料"不是"派发回复": 不唤醒 ⇒ 不消耗群冷却, 也不在这里走冷却判断。
-          if (busySendModeOf(config) === 'interject') {
-            // ★ 面板特权回合隔离：与 isPanelManageAuthorized 完全同源（panelTurnAuthorized === true 且租约有效或在途 inFlight > 0）。
-            //   含任意非主人消息的防抖批次跳过 interject，留在防抖队列等 turn/end 进入下一回合（不吞消息、不混入特权回合）。
-            const ownersForInterject = Array.isArray(config.groupAdmin?.owners)
-              ? config.groupAdmin!.owners!.map((x) => String(x ?? '').trim()).filter(Boolean)
-              : [];
-            const busyScope: 'group' | 'c2c' = fKind === 'group' ? 'group' : 'c2c';
-            const busyHasPanelLease = typeof (manager as { hasActiveOrInFlightPanelLease?: (sc: 'group' | 'c2c', p: string) => boolean }).hasActiveOrInFlightPanelLease === 'function'
-              && (manager as { hasActiveOrInFlightPanelLease: (sc: 'group' | 'c2c', p: string) => boolean }).hasActiveOrInFlightPanelLease(busyScope, recPeer);
-            const busyInPanelTurn = (busyRec as { panelTurnAuthorized?: boolean }).panelTurnAuthorized === true && busyHasPanelLease;
-            const batchHasNonOwner = pre.some((it) => {
-              const sid = String(it?.msg?.senderId ?? '').trim();
-              return !sid || !ownersForInterject.includes(sid);
-            });
+          // ★ 2026-12-18：扩展可按会话覆盖（caps.setBusySendMode）—— 单会话覆盖 > 设置页全局 > 默认 queue
+          const busyScopeForMode: 'group' | 'c2c' = fKind === 'group' ? 'group' : 'c2c';
+          const modeOverride = typeof (manager as { getBusySendModeOverride?: unknown }).getBusySendModeOverride === 'function'
+            ? (manager as { getBusySendModeOverride: (sc: string, p: string) => { mode?: string } | undefined })
+              .getBusySendModeOverride(busyScopeForMode, recPeer)
+            : undefined;
+          const effBusyMode = modeOverride?.mode === 'interject' || modeOverride?.mode === 'queue'
+            ? modeOverride.mode
+            : busySendModeOf(config);
+          if (effBusyMode === 'interject') {
+            // ★ 2026-12-18 主人定：主人在场不限制插话 —— 面板租约回合也不再把含群友消息的批次挡在插话之外
+            //   （群友消息不升级回合归属，见下方「仅主人发言才升级 turnSenderId」）。
             const _aggCfg = (config as { imageAggregate?: { enabled?: boolean; max?: number } }).imageAggregate;
-            if (!(busyInPanelTurn && batchHasNonOwner) && interjectBatch(busyRec as InterjectTarget, pre, logger, w.quoteByMsg, (() => { try { return stickerDirOf(config); } catch { return ''; } })(), {
+            if (interjectBatch(busyRec as InterjectTarget, pre, logger, w.quoteByMsg, (() => { try { return stickerDirOf(config); } catch { return ''; } })(), {
               enabled: _aggCfg?.enabled === true,
               max: typeof _aggCfg?.max === 'number' ? _aggCfg.max : 4,
             }, {
@@ -890,18 +888,35 @@ export function debounceLayer(
 
     const wasMentioned =
       (ctx.state as { mention?: { wasMentioned?: boolean } })?.mention?.wasMentioned === true;
-    // @ 可配置为不走延迟(秒回)
-    if (wasMentioned && c.mentionDelayed === false) return next();
 
     const peerId = kind === 'group'
       ? (msg.groupOpenid ?? msg.senderId)
       : msg.senderId;
     if (!peerId) return next();
     const key = `${kind}:${String(peerId)}`;
+    const hasPendingWindow = (windows.get(key)?.entries?.length ?? 0) > 0;
 
-    const silenceMs = Math.max(0, num(c.silenceSec, DEFAULTS.silenceSec)) * 1000;
+    // ★ 2026-12-18：扩展用 caps.setBusySendMode('queue') 让本会话「专注」时，
+    //   @ 秒回（mentionDelayed=false）与 silenceSec=0 这两条「立即放行」捷径在 AI 回合进行中也要进窗口排队，
+    //   否则 handleInbound 见忙会直接 inject，扩展拿到的「已专注」就是假的。
+    //   另外若该会话窗口里已有待发旧消息（例如刚结束忙回合、旧消息还在等计时器），新消息也先并入同一窗口按序派发，避免后发先至。
+    const queueOverrideWhileBusy = ((): boolean => {
+      try {
+        const sc: 'group' | 'c2c' = kind === 'group' ? 'group' : 'c2c';
+        const getOv = (manager as { getBusySendModeOverride?: (s: string, p: string) => { mode?: string } | undefined }).getBusySendModeOverride;
+        if (typeof getOv !== 'function') return false;
+        if (getOv.call(manager, sc, String(peerId))?.mode !== 'queue') return false;
+        return manager.findByPeer(sc, String(peerId))?.turnActive === true;
+      } catch { return false; }
+    })();
+
+    const silenceCfgMs = Math.max(0, num(c.silenceSec, DEFAULTS.silenceSec)) * 1000;
     const maxMsgs = Math.max(1, Math.floor(num(c.maxMsgs, DEFAULTS.maxMsgs)));
-    if (silenceMs <= 0) return next(); // 0=不停顿: 保持原链路立即派发
+    const wantInstant = (wasMentioned && c.mentionDelayed === false) || silenceCfgMs <= 0;
+    // 无待发窗口且不在忙时专注覆盖下：保持原有即时放行语义
+    if (wantInstant && !queueOverrideWhileBusy && !hasPendingWindow) return next();
+    // 专注覆盖走窗口时给一个最短静默（flush 判忙后会一直 defer 到 turn/end）
+    const silenceMs = silenceCfgMs > 0 ? silenceCfgMs : 800;
 
     let w = windows.get(key);
     if (!w) {
@@ -963,8 +978,8 @@ export function debounceLayer(
       w.timer.unref?.();
     }
 
-    // 攒满上限立即发, 不等对方停
-    if (w.entries.length >= maxMsgs) {
+    // 攒满上限、或原应即时放行但为保序并入了待发窗口（回合已空闲）→ 立即按序派发整窗
+    if (w.entries.length >= maxMsgs || (wantInstant && !queueOverrideWhileBusy && hasPendingWindow)) {
       void flush(key, w);
       return;
     }

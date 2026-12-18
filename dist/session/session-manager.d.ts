@@ -1,3 +1,18 @@
+import { WEB_DIRECT_ACTOR } from './web-direct.js';
+export { WEB_DIRECT_ACTOR };
+/** 繁忙时新消息策略：queue = 排队等本回合结束（专注）；interject = 插进当前回合下一步（边聊边干） */
+export type BusySendMode = 'queue' | 'interject';
+/** 扩展对单会话「插话 / 排队」的临时覆盖（仅内存，重启即恢复设置页配置） */
+export interface BusySendModeOverride {
+    mode: BusySendMode;
+    /** 绝对过期时间戳（ms）；缺省 = 不按时间过期 */
+    expiresAt?: number;
+    /** true = 本回合 turn/end 时自动撤销 */
+    untilTurnEnd?: boolean;
+    /** 设置者（扩展名，诊断用） */
+    by?: string;
+    setAt: number;
+}
 import type { Context } from '@deepseek-ai/cordis';
 import type { ChatScope, Logger, ReplyTarget } from '../types.js';
 import type { ImQQBotConfig } from '../config.js';
@@ -302,6 +317,57 @@ export declare class SessionManager {
     /** 按会话记录的面板工具滑动租约（带单调代次 gen 与在途计数 inFlight，防并发回滚误删与跨代误续期） */
     private readonly panelToolLeases;
     private panelLeaseSeq;
+    /**
+     * 本回合由主人在 DSH 宿主 WebUI 直接打字触发的会话（source.kind==='user' && typeof source.rpcId==='string'）。
+     * 值：`at` = 最近一次确认（标记 / 同回合后续 step）的时间戳；`turn` = 标记时的宿主回合号（拿不到为 undefined）。
+     *
+     * ★ 2026-12-18（PR #154 复审 Major）撤销路径（任一命中即清）：
+     *   ① 宿主 `session/event`（`(session, event)` 双参数）的 `turn/end`；
+     *   ② outbound 的 `turn/end` 复位、QQ 空闲入站派发、`injectToPeer` / 出站 appendWake / 违规重试等后台唤醒；
+     *   ③ `agent/pre-step` 发现**已进入新回合且本批没有新的界面直发消息**（兜住其它所有 followup 路径）；
+     *   ④ 超过 `TURN_STALE_MS`（与 healStuckTurn 同口径）未再确认 → 惰性过期；
+     *   ⑤ `disposeAll()`。
+     */
+    private readonly webDirectTurnSessions;
+    /** 标记某会话当前回合为主人在 DSH 宿主界面直接发送（由 pre-step 调用；不要求配置主人白名单） */
+    markWebDirectTurn(sessionId: string, turn?: number): void;
+    /** 清除 DSH 宿主界面直发回合标记 */
+    clearWebDirectTurn(sessionId: string | undefined): void;
+    /** 查询某会话当前回合是否为主人在 DSH 宿主界面直接发送（过期惰性清理，fail-closed） */
+    isWebDirectTurn(sessionId: string | undefined): boolean;
+    /**
+     * 已见过的界面直发消息键（消息 id 或 rpcId），用于区分「新消息」与「重放消息」。
+     * ★ 2026-12-18（CodeRabbit）：不能用正文是否带 DIRECT_MARK 前缀判断授权 —— 主人粘贴以该前缀开头的新消息会被误判为重放；
+     *   前缀只用于避免重复显示标记。容量有上限，超出按插入顺序淘汰最旧的。
+     */
+    private readonly seenWebDirectMsgKeys;
+    private static readonly SEEN_WEB_DIRECT_CAP;
+    /** 记一条界面直发消息键；返回 true = 第一次见（新消息） */
+    private noteWebDirectMsgKey;
+    private readonly busySendModeOverrides;
+    private busyKey;
+    /**
+     * 设置 / 清除单会话的繁忙消息策略覆盖。
+     * @param mode `'queue'` 专注（新消息等本回合结束再处理）/ `'interject'` 边聊边干（插进当前回合下一步）/ `null` 清除覆盖
+     * @param opts.ttlMs 多少毫秒后自动失效（≥ 1 秒）
+     * @param opts.untilTurnEnd 本回合 turn/end 时自动失效
+     * @returns 参数合法并已生效时返回 true
+     */
+    setBusySendModeOverride(scope: string, peerId: string, mode: BusySendMode | null, opts?: {
+        ttlMs?: number;
+        untilTurnEnd?: boolean;
+        by?: string;
+    }): boolean;
+    /** 读取单会话覆盖（过期惰性清理）；没有覆盖返回 undefined */
+    getBusySendModeOverride(scope: string, peerId: string): BusySendModeOverride | undefined;
+    /** 生效中的繁忙消息策略：单会话覆盖 > 设置页 `behavior.debounce.busySendMode` > 默认 queue */
+    effectiveBusySendMode(scope: string, peerId: string): {
+        mode: BusySendMode;
+        source: 'override' | 'config';
+        override?: BusySendModeOverride;
+    };
+    /** turn/end：撤销该会话上 `untilTurnEnd` 的覆盖（内存无记录时按本实例持久映射反查 peer，并校验仍为当前绑定会话） */
+    private clearTurnScopedBusyOverride;
     /** 获取当前有效租约代次（>0 表示未过期；过期且无在途调用时自动清理并返回 0） */
     getPanelToolLeaseGen(scope: 'group' | 'c2c', peerId: string): number;
     /** 查询该会话是否仍处于有效的 5 分钟面板工具租约内（过期自动清理并返回 false；用于拒绝新工具调用） */

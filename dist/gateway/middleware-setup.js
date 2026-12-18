@@ -470,7 +470,7 @@ onDispose) {
             })(),
         });
         installOutboundApi();
-        const ro = await reloadOutboundExtensions();
+        const ro = await reloadOutboundExtensions(dataRootOf(config));
         if (ro.total > 0) {
             logger.info(`[ext-outbound] 启动装载 ${ro.total} 个出站扩展: ${ro.extensions.map((e) => e.name).join(', ')}`);
         }

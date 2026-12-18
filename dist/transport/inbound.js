@@ -37,6 +37,33 @@ import { AGG_SCORE_MODE, weightedAggregate } from '../features/agg-score.js';
 import { recallLines, setPendingMemo, countWroteToday } from '../features/people-memo.js';
 import { detectSelfDisclosure, selfDisclosureHint, bumpHint } from '../features/self-disclosure.js';
 import { createLocalEmbedder } from '../features/local-embed.js';
+/**
+ * 统一读取消息的 `message_scene.ext` 字符串数组（2026-12-18 修）：
+ *   `@tencent-connect/qqbot-nodejs` SDK 解码后的消息对象上是驼峰 `msg.messageScene.ext`，
+ *   而旧代码只读蛇形 `msg.message_scene.ext`，导致实机引用兜底（ref_msg_idx）永远读空。
+ *   按 `messageScene.ext` → `message_scene.ext` → `raw.message_scene.ext` → `raw.messageScene.ext` 顺次提取。
+ */
+export function extractMessageSceneExt(msg) {
+    if (!msg || typeof msg !== 'object')
+        return [];
+    const raw = msg.raw && typeof msg.raw === 'object'
+        ? msg.raw
+        : undefined;
+    const candidates = [
+        msg.messageScene?.ext,
+        msg.message_scene?.ext,
+        raw?.message_scene?.ext,
+        raw?.messageScene?.ext,
+    ];
+    for (const c of candidates) {
+        if (!Array.isArray(c))
+            continue;
+        const strs = c.filter((x) => typeof x === 'string');
+        if (strs.length > 0)
+            return strs;
+    }
+    return [];
+}
 /** 每会话"上次注入的群时间头"（同分钟不重复注入，省 token） */
 const lastGroupTimeHead = new Map();
 /**
@@ -438,16 +465,10 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
     let agentBody = assembleAgentBody(msg, mwState, scope, logger, downloaded, refEnabled, msgRef, dataRootOf(config), stickerDirOf(config), ownerOpenidOf);
     if (!agentBody)
         return;
-    // 检查本次 assembleAgentBody 实际汇入的群历史是否包含非主人正文（供面板特权回合的 inject 隔离使用）
+    // 主人白名单（回合归属 / 面板授权判定用）
     const ownersWhitelist = Array.isArray(config.groupAdmin?.owners)
         ? config.groupAdmin.owners.map((x) => String(x ?? '').trim()).filter(Boolean)
         : [];
-    const historyHasNonOwner = scope === 'group' && Array.isArray(mwState.history) && mwState.history
-        .filter((h) => !h.messageId || h.messageId !== msg.messageId)
-        .some((h) => {
-        const sid = String(h?.senderId ?? '').trim();
-        return !sid || !ownersWhitelist.includes(sid);
-    });
     const hasPanelLeaseLive = () => typeof manager.hasActiveOrInFlightPanelLease === 'function'
         && manager.hasActiveOrInFlightPanelLease(scope, peerId);
     // 条件注入规则(配置化): 消息含图/链接/自定义条件时追加 [系统提示]。
@@ -1257,12 +1278,9 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
         //   理由：followup 进 next-turn 队列，而宿主 `claim()` 对 next-turn **每次只取 1 条**
         //   （next-step 才是全取）⇒ 同回合堆多条会被静默挤掉。inject 走的正是 next-step。
         //   语义对齐本仓库既有正确写法：src/features/qq-user-questions.ts 的「忙 → inject」那一档。
-        // 隔离护栏：正在运行面板特权回合（含在途租约 inFlight > 0）时，只要本次注入内容（当前发言或汇入的群历史）含非主人正文，
-        // 跳过 inject 落入下方 followup 排到下一普通回合，纯主人消息（且历史无成员正文）仍可正常插话。
-        const inPanelPrivNothink = record.panelTurnAuthorized === true && hasPanelLeaseLive();
-        const injectHasNonOwnerNothink = !segOwnerOpenid || historyHasNonOwner;
-        const skipNonOwnerInjectNothink = record.turnDispatched === true && inPanelPrivNothink && !panelAuth && injectHasNonOwnerNothink;
-        if (wasTurnActiveNothink && !skipNonOwnerInjectNothink && typeof record.agent.inject === 'function') {
+        // ★ 2026-12-18 主人定：主人在场不限制插话 —— 面板租约回合也不再把群友插话挡到下一回合
+        //   （群友插话不改 turnSenderId / panelTurnAuthorized，回合归属仍是发起人）。
+        if (wasTurnActiveNothink && typeof record.agent.inject === 'function') {
             if (panelAuth) {
                 setInboundResult(false, isCurrentTurnOwnerOrPanel(record) ? 'busy' : 'busy-non-owner');
                 return;
@@ -1299,6 +1317,9 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
             return;
         }
         if (!hostBusyNothink) {
+            if (record.sessionId && typeof manager.clearWebDirectTurn === 'function') {
+                manager.clearWebDirectTurn(String(record.sessionId));
+            }
             record.turnSenderId = isHumanInbound ? String(msg.senderId ?? '') : undefined;
             const startByOwnerNothink = isHumanInbound && ownersWhitelist.includes(String(msg.senderId ?? '').trim());
             record.panelTurnAuthorized = panelAuth || (hasPanelLeaseLive() && (startByOwnerNothink || segmentHasRecentOwner(segNothink)));
@@ -1360,12 +1381,9 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
     //   ⚠️ 判断要用「聚合之后」的实时状态，不能只看进来时存的 wasTurnActive ——
     //      buildAggregateBlocks 是 await，期间完全可能收到 turn/end 把 record.turnActive 置回 false；
     //      若那时仍走 inject，消息会躺在 next-step 里等下一次外部唤醒（等于漏回）。
-    // 隔离护栏：正在运行面板特权回合（含在途租约 inFlight > 0）时，只要本次注入内容（当前发言或汇入的群历史）含非主人正文，
-    // 跳过 inject 落入下方 followup 排到下一普通回合，纯主人消息（且历史无成员正文）仍可正常插话。
-    const inPanelPrivMain = record.panelTurnAuthorized === true && hasPanelLeaseLive();
-    const injectHasNonOwner = !segOwnerOpenid || historyHasNonOwner;
-    const skipNonOwnerInject = record.turnDispatched === true && inPanelPrivMain && !panelAuth && injectHasNonOwner;
-    if (wasTurnActive && record.turnActive === true && !skipNonOwnerInject && typeof record.agent.inject === 'function') {
+    // ★ 2026-12-18 主人定：主人在场不限制插话 —— 面板租约回合也不再把群友插话挡到下一回合
+    //   （群友插话不改 turnSenderId / panelTurnAuthorized，回合归属仍是发起人）。
+    if (wasTurnActive && record.turnActive === true && typeof record.agent.inject === 'function') {
         if (panelAuth) {
             setInboundResult(false, isCurrentTurnOwnerOrPanel(record) ? 'busy' : 'busy-non-owner');
             return;
@@ -1407,6 +1425,9 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
         return;
     }
     if (!hostBusy) {
+        if (record.sessionId && typeof manager.clearWebDirectTurn === 'function') {
+            manager.clearWebDirectTurn(String(record.sessionId));
+        }
         record.turnSenderId = isHumanInbound ? String(msg.senderId ?? '') : undefined;
         const startByOwner = isHumanInbound && ownersWhitelist.includes(String(msg.senderId ?? '').trim());
         record.panelTurnAuthorized = panelAuth || (hasPanelLeaseLive() && (startByOwner || segmentHasRecentOwner(segMain)));
@@ -1461,7 +1482,7 @@ ownerOpenid) {
         //   纯图片消息"永远是空的（QQ 那边只给一个空表情标签，没有任何媒体标识）。
         //   被引用消息的索引藏在 `message_scene.ext` 的 `ref_msg_idx=` 里。
         //   台账天然支持**多图 + 文本混合**（imgs 是数组，逐张出行）。
-        const _ext = Array.isArray(msg.message_scene?.ext) ? msg.message_scene.ext : [];
+        const _ext = extractMessageSceneExt(msg);
         const _refRaw = _ext.find((x) => typeof x === 'string' && x.startsWith('ref_msg_idx='));
         const refIdx = typeof _refRaw === 'string' ? _refRaw.slice('ref_msg_idx='.length).trim() : '';
         if (refIdx) {
@@ -1999,7 +2020,7 @@ function extractQuotedContent(msg) {
     const texts = els.map((e) => cleanInboundText(e?.content).trim()).filter(Boolean);
     if (texts.length > 0)
         return texts.join('\n');
-    const ext = Array.isArray(msg.message_scene?.ext) ? msg.message_scene.ext : [];
+    const ext = extractMessageSceneExt(msg);
     const refIdx = ext.find((x) => typeof x === 'string' && x.startsWith('ref_msg_idx='));
     if (refIdx)
         return `(被引用消息索引: ${refIdx.slice('ref_msg_idx='.length)})`;

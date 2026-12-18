@@ -265,8 +265,9 @@ handler 返回 `{ok:false,...}` 会原样透传，其它值包成 `{ok:true, dat
 | 进上下文（唤醒） | `await env.appendWake('...')` | 走正常回合唤醒一轮 AI（耗 token）。仅定位当前 bot 实例的会话记录（不跨实例串台），`/new` 换代后陈旧句柄直接返回 `false`；后台/定时唤醒不赋予主人身份（`env.user.isOwner === false`） |
 | **点名唤醒任意会话** | `await env.caps.wakeTo(scope, peerId, text)` | **不需要「当前会话」**，直接点名唤醒某个群/私聊里的 AI。`scope`=`group`/`c2c`，`peerId`=群 openid / 用户 openid。走正常回合：AI 带着该会话的历史与人设自己作答，回复由宿主发到 QQ。<br>**会话被回收、或宿主重启后活跃表为空时，会自动 `getOrCreate` 重建再注入**，调用方不用管。<br>返回 `true`=已排进该会话的回合；宿主没接/找不到目标=`false`（**不抛错**，调用方自己决定回退）。⚠️ `true` 不等于 QQ 一定送达；跨会话/后台唤醒同样不赋予主人身份。 |
 | **点名静默注入任意会话** | `await env.caps.silentTo(scope, peerId, text)` | **不需要「当前会话」**，向指定活跃 QQ 会话（`group`/`c2c`）静默写入一条上下文消息，**不唤醒 LLM、不消耗 token**。内部走 `safeAppendUserMessage`（等回合空闲再 `session.append`，回合忙或人设未落盘自动降级 `agent.inject` 排队）。找不到活跃会话或失败返回 `false` 并记 `noteDeliver('silentTo', false, err)`。 |
-| **订阅 QQ 网关事件** | `const off = env.caps.onGatewayEvent(types, (eventType, data) => …)` | 订阅本实例收到的 QQ 网关 `rawEvent`（如 `'GROUP_MEMBER_ROLE_CHANGE'`、`['GROUP_BOT_PERMISSION_CHANGE', 'GROUP_BOT_RECV_SCOPE_CHANGE']` 或 `'*'` 订阅全部）。返回幂等退订函数 `off()`；在 `hooks/*.mjs` 中调用会自动绑进 `registerDispose`；在 `tools/`、`commands/`、`inbound/` 等非 hook 扩展中使用时**调用方应在用完后主动调用 `off()`**（插件同时按当前网关代次统一兜底回收并设单实例 128 条监听上限）。多实例按 `settingsNs` 严格隔离（共享 `dataRoot` 也不串台），回调同步抛错或异步 reject 均自动隔离并写入 `ext-deliver.log`。 |
-| **身份** | `env.user.openid` / `env.user.name` / `env.user.isOwner` | **当前回合归属者**（`turnSenderId`：新开回合的真人发起人，或回合进行中主人亲自插话授意后的主人；不再沿用建会话者 `senderId`）。`isOwner` 已按主人白名单（`config.groupAdmin.owners`）算好布尔值，直接 `if (!env.user.isOwner) return` 即可；非 QQ 回合、后台/定时唤醒或回合外调用按 fail-closed 处理（`openid` 为空、`isOwner === false`） |
+| **订阅 QQ 网关事件** | `const off = env.caps.onGatewayEvent(types, (eventType, data) => …)` | 订阅本实例收到的 QQ 网关 `rawEvent`（如 `'GROUP_MEMBER_ROLE_CHANGE'`、`['GROUP_BOT_PERMISSION_CHANGE', 'GROUP_BOT_RECV_SCOPE_CHANGE']` 或 `'*'` 订阅全部）。⚠️ 仅转发网关生命周期/管理类 `rawEvent`，**不包含普通消息事件**（`C2C_MESSAGE_CREATE` / `GROUP_AT_MESSAGE_CREATE` 走 SDK 中间件链，监听消息或私聊菜单开关请用 `inbound/*.mjs`）。返回幂等退订函数 `off()`；在 `hooks/*.mjs` 中调用会自动绑进 `registerDispose`；在 `tools/`、`commands/`、`inbound/` 等非 hook 扩展中使用时**调用方应在用完后主动调用 `off()`**（插件同时按当前网关代次统一兜底回收并设单实例 128 条监听上限）。多实例按 `settingsNs` 严格隔离（共享 `dataRoot` 也不串台），回调同步抛错或异步 reject 均自动隔离并写入 `ext-deliver.log`。 |
+| **切换插话 / 排队（专注 or 边聊边干）** | `await env.caps.setBusySendMode(mode, opts?)` / `await env.caps.getBusySendMode(opts?)` | ★ 2026-12-18。按会话覆盖设置页「繁忙时的发送行为」：`'queue'` = 专注（AI 回合进行中的新消息攒到本回合结束再处理）、`'interject'` = 边聊边干（聚合后插进当前回合下一步）、`null` = 清除覆盖回到设置页。`opts`：`scope` / `peerId`（缺省当前会话，**钩子里必须显式传**）、`ttlMs`（有限正数，≥1 秒后自动失效；传 0 / 负数 / NaN 直接返回 `false`）、`untilTurnEnd`（当前或下一个回合结束时自动失效；未同时给 `ttlMs` 时另带 20 分钟兜底过期）。只作用于签发能力包的实例（显式 `settingsNs` 未命中即失败，不借用别的实例）；覆盖只存内存，重启/热重建即回到设置页配置。依赖「消息聚合」开启：`queue` 覆盖在 AI 回合进行中同样会拦下「@ 秒回」和「静默 0 秒」两条立即放行捷径；聚合关闭、或回合卡住超过 3 分钟防堵放行时，宿主限制下仍会插话。`getBusySendMode()` 返回 `{ mode, source: 'override' \| 'config', expiresAt?, untilTurnEnd?, by? }`。失败返回 `false` / `undefined` 并记 `ext-deliver.log`，不抛。 |
+| **身份** | `env.user.openid` / `env.user.name` / `env.user.isOwner` | **当前回合归属者**（`turnSenderId`：新开回合的真人发起人，或回合进行中主人亲自插话授意后的主人；不再沿用建会话者 `senderId`）。`isOwner` 已按主人白名单（`config.groupAdmin.owners`）算好布尔值，直接 `if (!env.user.isOwner) return` 即可；**主人在 DSH 宿主 Web/桌面界面直接发送（`user-rpc`）的回合同样判定 `isOwner === true`**；后台/定时唤醒或回合外调用按 fail-closed 处理（`openid` 为空、`isOwner === false`） |
 | **主人判定说明** | `env.user.isOwner`（入站侧另有 `ctx.isOwner`） | 统一能力包（`tools/` 等）请**一律读 `env.user.isOwner`**（顶层没有 `env.isOwner`）；仅入站扩展 `inbound/` 的 `ctx.isOwner`（按当前触发消息实时判定）另有顶层便捷布尔 |
 | **主人白名单** | `env.owners`（`string[]`） | 原始主人 openid 数组（真源为 `config.groupAdmin.owners`，`[]` = 未配置主人；全局工具 `env.qq.owners` 同源） |
 | **发送者 openid（平铺）** | `env.actorOpenid` | 与 `env.user.openid` 同源（`turnSenderId`，无归属者时为 `undefined`）。v1.10.42 起暴露，v1.13.49 起不再回落建会话者 `senderId` |
@@ -851,6 +852,131 @@ export async function onInbound(ctx, next) {
 }
 ```
 
+### 示例：监听 QQ 私聊底部菜单「开关（`type: 'switch'`）」并拼前缀（双件套，2026-12-18 实测）
+
+在 QQ 机器人设置页「指令面板 → 私聊底部自定义菜单（`/v2/menu`）」中配置一个 `type: 'switch'` 菜单项（例如名称「联网搜索」、`switch_id: 'search'`）后，**真机实测行为如下**：
+
+- **拨动开关本身不会触发独立事件**，也不会走 `caps.onGatewayEvent`；
+- 当用户把开关置为**开启**后，之后发来的**每一条普通私聊消息**都会在 `messageScene.ext` 数组中带上 `"search=1"`（关闭时则不带该标记）；
+- SDK 解码后的消息对象上字段名是**驼峰 `ctx.message.messageScene?.ext`**（原包为蛇形 `raw.message_scene.ext`），读取时应优先驼峰并兼容蛇形；
+- **`onInbound`（早挂点）跑在斜杠命令解析之前**：若用 `ctx.rewrite` 往消息开头拼前缀，**必须跳过斜杠命令**（剥掉行首 `<@!...>` 后以 `/` 开头），否则 `/开关监听 关` 会被改成 `【主人打开了联网搜索】/开关监听 关`，导致命令失效。
+
+下面是一套完整可用的「命令开关 + 入站前缀改写」双件套扩展（改完文件直接发 `/tools-reload` 即可热重载）：
+
+**① 命令文件**：`{数据根}/.qqbot-extensions/commands/switch-watch-cmd.mjs`（提供 `/开关监听 [开|关|状态]`，仅主人可切换）
+
+```js
+import { mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const STATE_FILE = fileURLToPath(new URL('../data/switch-watch.json', import.meta.url));
+
+function readState() {
+  try {
+    if (!existsSync(STATE_FILE)) return { enabled: false };
+    return { enabled: JSON.parse(readFileSync(STATE_FILE, 'utf8'))?.enabled === true };
+  } catch { return { enabled: false }; }
+}
+
+function writeState(enabled) {
+  try {
+    mkdirSync(dirname(STATE_FILE), { recursive: true });
+    writeFileSync(STATE_FILE, JSON.stringify({ enabled, updatedAt: new Date().toISOString() }, null, 2), 'utf8');
+    return true;
+  } catch { return false; }
+}
+
+export default {
+  name: ['开关监听', 'switchwatch'],
+  description: '开启/关闭 QQ 私聊底部菜单「开关」监听',
+  usage: '/开关监听 [开|关|状态]',
+  handler: (ctx) => {
+    const isOwner = ctx?.user?.isOwner === true
+      || (Array.isArray(ctx?.owners) && ctx?.user?.openid && ctx.owners.includes(ctx.user.openid));
+    if (!isOwner) return '⛔ 只有主人可以切换「开关监听」。';
+
+    const raw = String(ctx?.command?.raw ?? ctx?.args ?? '').trim().toLowerCase();
+    const cur = readState();
+    if (!raw || raw === '状态' || raw === 'status') {
+      return cur.enabled ? '🔛 开关监听：已开启。关闭：/开关监听 关' : '🔕 开关监听：已关闭。开启：/开关监听 开';
+    }
+    if (['开', 'on', 'start', '1', 'true'].includes(raw)) {
+      return writeState(true) ? '🔛 开关监听已开启。' : '⚠️ 状态文件写入失败。';
+    }
+    if (['关', 'off', 'stop', '0', 'false'].includes(raw)) {
+      return writeState(false) ? '🔕 开关监听已关闭。' : '⚠️ 状态文件写入失败。';
+    }
+    return '用法：/开关监听 [开|关|状态]';
+  },
+};
+```
+
+**② 入站扩展**：`{数据根}/.qqbot-extensions/inbound/switch-watch.mjs`（识别 `messageScene.ext` 中的 `<switch_id>=1`，给普通消息开头拼上对应中文标签；按 `ctx.isOwner` 区分「主人 / 用户」措辞——私聊菜单对所有私聊用户全局生效，陌生人也能拨开关）
+
+```js
+import { readFileSync, existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+export const name = 'switch-watch';
+
+/** switch_id → 中文显示名（未映射的 switch_id 原样显示） */
+const SWITCH_LABELS = {
+  search: '联网搜索',
+};
+
+const STATE_FILE = fileURLToPath(new URL('../data/switch-watch.json', import.meta.url));
+
+function readEnabled() {
+  try {
+    return existsSync(STATE_FILE) && JSON.parse(readFileSync(STATE_FILE, 'utf8'))?.enabled === true;
+  } catch { return false; }
+}
+
+/** 优先读 SDK 驼峰 messageScene.ext，同时兼容蛇形与 raw（先过滤出字符串再判空） */
+function extOf(msg) {
+  for (const c of [msg?.messageScene?.ext, msg?.message_scene?.ext, msg?.raw?.message_scene?.ext, msg?.raw?.messageScene?.ext]) {
+    if (!Array.isArray(c)) continue;
+    const strs = c.filter((x) => typeof x === 'string');
+    if (strs.length > 0) return strs;
+  }
+  return [];
+}
+
+/** 挑出 `<switch_id>=1` 标记，排除 QQ 内置引用索引 */
+function switchMarkers(ext) {
+  return ext.filter((x) => typeof x === 'string' && /^[^=\s]+=1$/.test(x) && !/^(ref_msg_idx|msg_idx)=/.test(x));
+}
+
+/** ★ 早挂点必加：斜杠命令不能改写，否则命令解析器认不出 `/...` */
+function looksLikeSlashCommand(raw) {
+  return String(raw ?? '').replace(/<@!?[^>]+>\s*/g, '').trim().startsWith('/');
+}
+
+export async function onInbound(ctx, next) {
+  if (readEnabled()) {
+    const msg = ctx?.message || {};
+    const marks = switchMarkers(extOf(msg));
+    const raw = String(msg.content ?? '');
+    if (marks.length > 0 && !looksLikeSlashCommand(raw)) {
+      // ★ 私聊底部菜单对**所有私聊用户**全局生效：必须按发送者身份区分措辞，
+      //   否则陌生人打开开关也会被拼成「主人打开了…」，误导模型信任其身份。
+      const who = ctx.isOwner === true ? '主人' : '用户';
+      const pref = marks
+        .map((m) => m.slice(0, -2))
+        .map((id) => `【${who}打开了${SWITCH_LABELS[id] || id}】`)
+        .join('');
+      if (!raw.startsWith(pref)) {
+        ctx.rewrite({ text: pref + raw, reason: '私聊菜单开关状态' });
+      }
+    }
+  }
+  return next();
+}
+```
+
+> 💡 如果更希望用 `ctx.silentInto(...)` 静默注入状态变化而非改写每条消息正文，请在扩展内按 `scope + peerId` 记录上一次的 `marks` 集合，只在集合增减时注入一次 diff（否则开关保持开启期间每条消息都会重复注入）。
+
 ---
 
 ## 4. 四条安全红线
@@ -871,7 +997,7 @@ export async function onInbound(ctx, next) {
 
 ---
 
-## 5. 四条容易踩的坑
+## 5. 五条容易踩的坑
 
 1. **`text` 同名冲突（只有入站侧）**：入站 `ctx.text` = **当前这条消息的正文**（读）；
    其余四套 `env.text('...')` = **发一条纯文本**。入站侧要发文本请走 `ctx.caps.text('...')`。
@@ -886,6 +1012,9 @@ export async function onInbound(ctx, next) {
    **要用 `ctx.phase === 'turnEnd'`** —— 那才是"回合真正结束、正文是最终版"的时刻。
    > 真实案例（2026-12）：三个扩展（情绪漂移 / 小脾气 / 清理）因为这一行，
    > 从上线起就没跑过一次，直到半年后有人对着日志逐条排查才发现。
+5. **早挂点 `onInbound` 改写正文会拦断斜杠命令 + SDK 字段是驼峰 `messageScene.ext`**：
+   - `onInbound` 位于斜杠命令解析**之前**。如果用 `ctx.rewrite` 在消息开头拼前缀（如菜单开关提示），务必先剥掉 `<@!...>` 并判断 `startsWith('/')` 跳过斜杠命令，否则 `/开关监听 关`、`/tools-reload` 等命令会被改写成普通文本而失效。
+   - SDK 解码后的消息对象上场景扩展字段是驼峰 `ctx.message.messageScene?.ext`（不是蛇形 `message_scene.ext`），读扩展标记（如私聊菜单开关 `<switch_id>=1`）时优先读 `messageScene?.ext`。
 
 ---
 
@@ -1414,6 +1543,8 @@ LLM 该主动调用才做事        → tools/
 
 ## 10. 变更记录（契约相关）
 
+- **2026-12-18（插话 / 排队扩展接口）**：新增 `caps.setBusySendMode(mode, opts?)` / `caps.getBusySendMode(opts?)` —— 扩展可按会话、按任务切换 AI 忙碌时的新消息策略（`queue` 专注 / `interject` 边聊边干 / `null` 恢复设置页），支持 `ttlMs` 与 `untilTurnEnd` 自动失效；严格绑定签发实例，覆盖仅存内存。
+- **2026-12-18**：**私聊底部菜单「开关」扩展案例 + DSH Web 直发主人判定 + 多实例热重载修复** —— ① §3 新增「私聊底部菜单 `type: 'switch'` 开关监听 + 前缀注入」双件套实测案例（含实测机制：开关不发独立事件而是附带在后续消息的驼峰 `messageScene.ext` 中，以及早挂点 `ctx.rewrite` 必须跳过斜杠命令）；② §2 澄清 `caps.onGatewayEvent` 仅收 `rawEvent` 生命周期事件（消息事件走 `inbound/*.mjs`），并注明 DSH 宿主 WebUI 直发（`user-rpc`）回合已放行 `env.user.isOwner === true`；③ 修复多实例下 `/tools-reload` 与设置页 `ext-toggle` 漏传 `dataRoot` 导致入站/出站扩展不热重载的 Bug。
 - **2026-12-17**：**内联键盘列数上限更新（5×5 → 5×10）** —— 真机实测 QQ 已将内联键盘每行上限放宽至 **10 列**（总行数仍为 ≤ 5 行，合计最多 50 键）；同步放宽插件 `botplay` / 卡片编辑器 / 提问卡片与 `40034029` 提示至 5×10，并标注 **10 列时按钮宽度极窄会截断文字，每键建议仅填 1 个字**。
 - **2026-12-15（PR #147）**：**cordis 4.x 取根 ctx 写法** —— 裸读 `ctx.root` 会抛 `cannot get property "root" without inject`（属性访问守卫，不是 undefined）；根 ctx 在 `Symbol.for('cordis.root')`。§8.2 补 `rootOf()` 约定与示例（`session_create` / `session_children` / `session_send` / `session_watch` / `sessions_list` 统一改用）。
 - **2026-12-06（v1.13.49 · PR #127）**：**群会话身份与主人权限收口 + 能力包边界加固** —— ① `env.owners` / `env.qq.owners` 与 `env.user.isOwner` 统一改读真源 `config.groupAdmin.owners`（修复此前读不存在的 `config.owners` 导致恒空/恒 `false`）；② `env.user.openid` / `env.user.isOwner` / `env.actorOpenid` 统一绑定当前回合归属者 `turnSenderId`（真人新开回合绑定发起人，回合中主人亲自插话可中途授意；绝不再沿用建会话者 `senderId`，合成/定时/后台唤醒与回合外调用一律 fail-closed，且文档明确统一能力包应读 `env.user.isOwner` 而非顶层 `env.isOwner` / `env.config.owners`）；③ `env.restart()` 拒绝分支补齐 `noteDeliver('restart', false, err)` 留痕，回合外调用按 fail-closed 拒绝（卡片按钮回调按点击者现场判定）；④ `env.appendWake()` 限定在当前 bot 实例边界内查表并防 `/new` 后陈旧句柄污染新会话。
