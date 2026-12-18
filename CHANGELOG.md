@@ -1,3 +1,14 @@
+## 1.15.8 (2026-12-18)
+
+### 一按闭嘴，连发不烧钱：『不唤醒 AI』连发模式 + 自动配好的私聊菜单
+
+- **Bot ready 自动铺好私聊默认开关菜单**：私聊菜单没满且没配过 → 自动补 `不唤醒AI`（`no_wake`）+ `联网搜索`（`web_search`，兼容 `search`/`serach`），只补不覆盖；日志 `[im-qqbot] 已自动配置私聊默认开关菜单（no_wake, web_search）`
+- **一键「不唤醒 AI」**：开着时文字 / 图片 / 文件照常下载组装并**静默写进 AI 上下文，不唤醒 AI**（`ctx.silentOnly` 多模态静默入站）；连发十条不抢答不烧 token，关掉开关再发一句 → AI 带着前面全部图文一口气全答
+- **`联网搜索` 开关**：开启后普通消息开头拼【主人打开了联网搜索】，AI 优先联网检索
+- **合成消息即时插话**：`SessionManager.interjectToPeer` / `env.appendInterject` / `env.caps.interjectTo` / `injectSynthetic({ interject: true })`，支持可选 `asOwner` 主人身份（fail-closed，只认白名单，绝不改 `panelTurnAuthorized`）
+- **switch-watch 自动铺设** + 旧版保护；静默窗口重排队、文件批次缓存、原子消费群历史等边界收口
+
+---
 ## 1.15.7 (2026-12-18)
 
 ### 按下开关，她就开搜：QQ 私聊菜单开关打通 + 联网搜索实战
