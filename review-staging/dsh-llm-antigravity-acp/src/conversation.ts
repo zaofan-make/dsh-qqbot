@@ -12,7 +12,7 @@
  */
 
 import { LlmError, ToolCallId } from '@deepseek-ai/dsh-llm'
-import type { ContentBlock, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, RequestMessage, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { AcpPromptResult, AcpSessionUpdate } from './acp-process.ts'
 import type { BridgeTool, BridgeToolResult } from './mcp-bridge.ts'
 import { AGENT_TOOL_PREFIX, CALL_TOOL_NAME, type NativeSandboxMode } from './history.ts'
@@ -361,6 +361,10 @@ export class AcpTurn {
   onBackgroundSubagent: ((active: boolean) => void) | undefined
   /** ACP toolCallIds of `invoke_subagent` / `run_workflow` calls that have started and not failed. */
   private readonly backgroundSubagentCallIds = new Set<string>()
+  /** Claimed steer messages deferred when an MCP call parked during mirror-step image reads; flushed on MCP delivery. */
+  readonly deferredSteerExtras: RequestMessage[] = []
+  /** Tool-delta notices deferred alongside {@link deferredSteerExtras} until MCP delivery settles. */
+  readonly deferredToolDeltas: string[] = []
   /** DSH steps this turn has ended with `tool-calls`. */
   toolSteps = 0
   /** Long-decode continuations sent in this turn. */
@@ -574,6 +578,8 @@ export class AcpTurn {
     for (const id of previous.inFlightNativeTools) this.inFlightNativeTools.add(id)
     for (const id of previous.mcpToolCallIds) this.mcpToolCallIds.add(id)
     for (const id of previous.tracedToolCallIds) this.tracedToolCallIds.add(id)
+    this.backgroundSubagentCallIds.clear()
+    for (const id of previous.backgroundSubagentCallIds) this.backgroundSubagentCallIds.add(id)
   }
 
   /**
@@ -881,6 +887,8 @@ export class AcpTurn {
       call.result.resolve({ content: [{ type: 'text', text: reason }], isError: true })
     }
     this.abandoned = true
+    this.deferredSteerExtras.length = 0
+    this.deferredToolDeltas.length = 0
     this.pendingCalls.clear()
     this.unsettledParkedIds.clear()
     this.resolveAllMirrorCalls('cancelled', reason)
@@ -1200,6 +1208,10 @@ export async function * pumpStep(turn: AcpTurn, host: PumpHost, signal: AbortSig
         break
       case 'park':
       case 'native-tool': {
+        // When this turn is already yielding mid-turn to a pre-dispatched steer handoff,
+        // skip emitting synthetic `agy_native` calls so Step 1 yields cleanly with `stop`
+        // instead of leaking a synthetic mirror tool result into Step 2's handoff batch.
+        if (event.kind === 'native-tool' && turn.steerHandedOff) break
         yield * flushHeldText()
         turn.produced = true
         yield * close()
@@ -1210,6 +1222,7 @@ export async function * pumpStep(turn: AcpTurn, host: PumpHost, signal: AbortSig
           const next = turn.events.peek()
           if (next?.kind !== 'park' && next?.kind !== 'native-tool') break
           turn.events.shift()
+          if (next.kind === 'native-tool' && turn.steerHandedOff) continue
           batch.push(next)
         }
         // Register the full batch before yielding any block so a steer arriving

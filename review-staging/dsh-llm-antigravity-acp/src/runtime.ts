@@ -37,7 +37,7 @@ import {
 import { labeled } from './labels.ts'
 import { JsonRpcClosedError, JsonRpcRemoteError } from './jsonrpc.ts'
 import { McpBridge, type BridgeCallRequest, type BridgeContent, type BridgeTool, type BridgeToolResult } from './mcp-bridge.ts'
-import { hasNativeMirrorTool, type NativeMirrorArgs, type NativeMirrorOutput } from './native-mirror.ts'
+import { hasNativeMirrorTool, NATIVE_MIRROR_TOOL_NAME, type NativeMirrorArgs, type NativeMirrorOutput } from './native-mirror.ts'
 import {
   assertSupportedAgyVersion, BRIDGE_AGENT, checkUnlock, defaultPatchScript, GPT_OSS_CONTEXT_WINDOW, LOCKED_CONTEXT_WINDOW,
   readVersion, resolveAgyBinary, syncBridgeAgent, syncOAuthToken, UNLOCKED_CONTEXT_WINDOW, type CommandRunner, type PreflightResult, type UnlockState,
@@ -2489,7 +2489,11 @@ export class AntigravityRuntime implements AccountAdmin {
           const claimed = incomingById.get(id)
           return claimed !== undefined && steerContentFingerprint(claimed) === hash
         })
-        const allSentClaimed = [...handoff.sentIds].every(id => incomingIds.has(id))
+        const hasRealMcpToolResult = incoming.some(
+          m => m.role === 'tool' && !isMirroredToolResult(preparedMessages, m.toolCallId),
+        )
+        const allSentClaimed = !hasRealMcpToolResult
+          && [...handoff.sentIds].every(id => incomingIds.has(id))
           && [...handoff.sentFingerprints].every(fp => incomingFingerprints.has(fp))
           && contentUnchanged
         if (incoming.length > 0 && allSentClaimed) {
@@ -2504,6 +2508,7 @@ export class AntigravityRuntime implements AccountAdmin {
           })
           this.clearSteerTimer(conv)
           const unsent = incoming.filter((m) => {
+            if (m.role === 'tool') return false
             if (m.role === 'developer' && m.content.length > 0 && m.content.every(b => b.type === 'tool-addition' || b.type === 'tool-removal')) {
               return false
             }
@@ -2578,8 +2583,18 @@ export class AntigravityRuntime implements AccountAdmin {
             }
           }
           if (!handoffStillValid) {
-            // Turn/session ownership was torn down (e.g. `turn/end` or engine switch) during async prep:
-            // abort this superseded request instead of falling through to normal session open on a stale proc.
+            // If this request was aborted while it still owns `handoff.turn`, cancel and tear down
+            // that turn cleanly instead of leaving an orphan prompt running; if ownership already
+            // transferred to a newer turn/session, leave the new owner untouched.
+            if (
+              Boolean(options.signal?.aborted)
+              && conv.turn === handoff.turn
+              && conv.process === proc
+              && conv.sessionId === handoffSessionId
+              && !handoff.turn.abandoned
+            ) {
+              this.dropTurn(conv, 'The harness cancelled this request.')
+            }
             yield { type: 'finish', reason: { kind: 'aborted', failure: { message: 'Request aborted', code: 'ABORTED' } } }
             return
           }
@@ -2622,8 +2637,15 @@ export class AntigravityRuntime implements AccountAdmin {
       if (!historyPrefixIntact(conv, systemText, preparedMessages)) {
         this.dropTurn(conv, 'The conversation history was compacted or rewritten; rebuilding the session from the harness history.')
       } else {
-        const resumeOutcome = await this.resumeAfterToolStep(conv, slot, preparedMessages, proc, tools, promptCloak, engineMode, mirrorEnabled)
+        const resumeOutcome = await this.resumeAfterToolStep(conv, slot, preparedMessages, proc, tools, promptCloak, engineMode, mirrorEnabled, options.signal)
         if (resumeOutcome === 'resumed') {
+          if (conv.reanswer.key !== key) {
+            conv.reanswer.key = key
+            conv.reanswer.blocks = []
+            conv.reanswer.blocksAreReplay = false
+            conv.reanswer.awaiting = false
+            conv.reanswer.freshSession = false
+          }
           yield * this.pump(conv, slot, proc, options, effort, { nextKnownIds: messageIds(preparedMessages) })
           return
         }
@@ -3781,6 +3803,7 @@ export class AntigravityRuntime implements AccountAdmin {
     promptCloak: boolean,
     engineMode: EngineMode,
     mirrorEnabled: boolean,
+    signal?: AbortSignal,
   ): Promise<'resumed' | 'mismatch' | 'lost'> {
     const turn = conv.turn as AcpTurn
     const sessionId = conv.sessionId
@@ -3805,7 +3828,7 @@ export class AntigravityRuntime implements AccountAdmin {
     turn.pendingMirrorCalls.clear()
 
     if (turn.pendingCalls.size > 0) {
-      return await this.deliverResults(conv, slot, messages, proc, tools, promptCloak, mcpResults, extras, mirrorEnabled)
+      return await this.deliverResults(conv, slot, messages, proc, tools, promptCloak, mcpResults, extras, mirrorEnabled, signal)
     }
 
     // Pure `agy_native` mirror step: `agy` already ran its built-in tool (or is
@@ -3834,7 +3857,13 @@ export class AntigravityRuntime implements AccountAdmin {
       const extraBlocks = steerExtras.length > 0
         ? await inputPrompt(steerExtras, this.host.readImage, { omitPureToolUpdates: true, cloak: promptCloak })
         : []
-      // Re-check liveness and ownership after async image resolution.
+      // Re-check abort, liveness, and ownership after async image resolution.
+      if (Boolean(signal?.aborted)) {
+        if (conv.turn === turn && conv.process === proc && conv.sessionId === sessionId && !turn.abandoned) {
+          this.dropTurn(conv, 'The harness cancelled this request.')
+        }
+        return 'lost'
+      }
       if (
         this.disposed
         || conv.turn !== turn
@@ -3847,8 +3876,12 @@ export class AntigravityRuntime implements AccountAdmin {
         return 'lost'
       }
       // If an MCP tool call parked on `turn` during async image reads, stay on `turn`
-      // so `pump()` hands that MCP call to DSH instead of abandoning approved work.
-      if (turn.hasUnsettledParkedCalls()) return 'resumed'
+      // so `pump()` hands that MCP call to DSH and defer steerExtras/toolDelta to `deliverResults`.
+      if (turn.hasUnsettledParkedCalls()) {
+        turn.deferredSteerExtras.push(...steerExtras)
+        if (toolDelta.length > 0) turn.deferredToolDeltas.push(toolDelta)
+        return 'resumed'
+      }
       if (toolDelta.length > 0) extraBlocks.unshift({ type: 'text', text: `${toolDelta}\n\n` })
       if (extraBlocks.length === 0) {
         return (!turn.finished || turn.events.size > 0) ? 'resumed' : 'mismatch'
@@ -3865,6 +3898,12 @@ export class AntigravityRuntime implements AccountAdmin {
       // Previous ACP prompt already settled before Step N+1 attached; preserve any
       // buffered thought/text events from `turn` so visible prose is never dropped.
       await Promise.race([conv.promptSettled, delay(3_000)])
+      if (Boolean(signal?.aborted)) {
+        if (conv.turn === turn && conv.process === proc && conv.sessionId === sessionId && !turn.abandoned) {
+          this.dropTurn(conv, 'The harness cancelled this request.')
+        }
+        return 'lost'
+      }
       if (
         this.disposed
         || conv.turn !== turn
@@ -3875,7 +3914,11 @@ export class AntigravityRuntime implements AccountAdmin {
       ) {
         return 'lost'
       }
-      if (turn.hasUnsettledParkedCalls()) return 'resumed'
+      if (turn.hasUnsettledParkedCalls()) {
+        turn.deferredSteerExtras.push(...steerExtras)
+        if (toolDelta.length > 0) turn.deferredToolDeltas.push(toolDelta)
+        return 'resumed'
+      }
       const turn2 = this.newTurn(conv, messages, engineMode, mirrorEnabled)
       turn2.inheritNativeStateFrom(turn)
       for (const ev of turn.drainBufferedVisibleEvents()) turn2.events.push(ev)
@@ -3910,6 +3953,7 @@ export class AntigravityRuntime implements AccountAdmin {
     prematchedResults?: Map<string, Extract<RequestMessage, { role: 'tool' }>>,
     prematchedExtras?: readonly RequestMessage[],
     mirrorEnabled = false,
+    signal?: AbortSignal,
   ): Promise<'resumed' | 'mismatch' | 'lost'> {
     const turn = conv.turn as AcpTurn
     const sessionId = conv.sessionId
@@ -3928,9 +3972,19 @@ export class AntigravityRuntime implements AccountAdmin {
       extras = messages.slice(last + 1)
       if (extras.some(m => m.role === 'assistant' || m.role === 'tool')) return 'mismatch'
     }
-    const nonPureExtras = extras.filter(
+    const deferredExtras = [...turn.deferredSteerExtras]
+    const deferredDeltas = [...turn.deferredToolDeltas]
+    const freshNonPure = extras.filter(
       m => !(m.role === 'developer' && m.content.length > 0 && m.content.every(b => b.type === 'tool-addition' || b.type === 'tool-removal')),
     )
+    const seenExtraKeys = new Set<string>()
+    const nonPureExtras: RequestMessage[] = []
+    for (const m of [...deferredExtras, ...freshNonPure]) {
+      const k = steerMessageFingerprint(m)
+      if (seenExtraKeys.has(k)) continue
+      seenExtraKeys.add(k)
+      nonPureExtras.push(m)
+    }
     const extraText = nonPureExtras.length > 0 ? renderTranscript(nonPureExtras, promptCloak) : ''
     const extraImages: Array<Extract<BridgeContent, { type: 'image' }>> = []
     const unavailableImageNotes: string[] = []
@@ -3953,7 +4007,13 @@ export class AntigravityRuntime implements AccountAdmin {
         }
       }
     }
-    // Re-check ownership after async image reads before mutating tool delta, pendingCalls, or conv.turn.
+    // Re-check abort and ownership after async image reads before mutating tool delta, pendingCalls, or conv.turn.
+    if (Boolean(signal?.aborted)) {
+      if (conv.turn === turn && conv.process === proc && conv.sessionId === sessionId && !turn.abandoned) {
+        this.dropTurn(conv, 'The harness cancelled this request.')
+      }
+      return 'lost'
+    }
     if (
       this.disposed
       || conv.turn !== turn
@@ -3964,9 +4024,11 @@ export class AntigravityRuntime implements AccountAdmin {
       return 'lost'
     }
     const toolDelta = consumeToolDelta(conv, tools)
-    const suffix = [toolDelta, extraText, ...unavailableImageNotes].filter(Boolean).join('\n\n')
+    const suffix = [...deferredDeltas, toolDelta, extraText, ...unavailableImageNotes].filter(Boolean).join('\n\n')
     const pending = [...turn.pendingCalls.values()]
     turn.pendingCalls.clear()
+    turn.deferredSteerExtras.length = 0
+    turn.deferredToolDeltas.length = 0
     if (turn.finished || !this.isTurnLive(turn)) {
       const transcript = renderTranscript(pending.map(call => results!.get(call.id) as RequestMessage), promptCloak)
       conv.reportedToolCalls.clear()
@@ -4014,7 +4076,12 @@ export class AntigravityRuntime implements AccountAdmin {
       if (block.type === 'text') {
         if (block.text.length > 0) items.push({ type: 'text', text: block.text })
       } else if (block.type === 'image' && block.offloaded !== true && this.host.canReadImages()) {
-        const image = await this.host.readImage(block)
+        let image: Awaited<ReturnType<typeof this.host.readImage>>
+        try {
+          image = await this.host.readImage(block)
+        } catch (error) {
+          this.host.log.warn(`antigravity-acp: failed to read tool result image ${block.attachment.attachmentId}: ${error instanceof Error ? error.message : String(error)}`)
+        }
         if (image !== undefined) items.push({ type: 'image', data: image.data, mimeType: image.mimeType })
         else items.push({ type: 'text', text: `[image ${block.attachment.attachmentId} unavailable]` })
       } else {
@@ -4203,10 +4270,10 @@ export class AntigravityRuntime implements AccountAdmin {
     } finally {
       unlock()
     }
-    if (verdict?.degraded !== true) return undefined
-    if (signal.aborted || conv.turn !== turn || turn.abandoned) {
+    if (signal.aborted || conv.turn !== turn || turn.abandoned || turn.finished) {
       return { content: [{ type: 'text', text: 'The tool call was cancelled.' }], isError: true }
     }
+    if (verdict?.degraded !== true) return undefined
 
     // Speed, cache-granularity, and thinking-depth signals are evidence about the
     // route, not about this tool call: outside the intervention level, or once the
@@ -4309,6 +4376,9 @@ export class AntigravityRuntime implements AccountAdmin {
       }
       const gated = await this.evaluateToolGate(conv, turn, request.signal)
       if (gated !== undefined) return gated
+      if (request.signal.aborted || conv.turn !== turn || turn.abandoned || turn.finished) {
+        return { content: [{ type: 'text', text: 'The tool call was cancelled.' }], isError: true }
+      }
       const call = turn.park(targetName, targetArgs)
       return this.awaitCall(turn, call, request.signal)
     }
@@ -4317,6 +4387,9 @@ export class AntigravityRuntime implements AccountAdmin {
     }
     const gated = await this.evaluateToolGate(conv, turn, request.signal)
     if (gated !== undefined) return gated
+    if (request.signal.aborted || conv.turn !== turn || turn.abandoned || turn.finished) {
+      return { content: [{ type: 'text', text: 'The tool call was cancelled.' }], isError: true }
+    }
     const call = turn.park(request.name, request.arguments)
     return this.awaitCall(turn, call, request.signal)
   }
@@ -4716,6 +4789,18 @@ function buildWritableRoots(effectiveCwd: string, sessionContext: NativeSessionC
 
 function messageIds(messages: readonly RequestMessage[]): string[] {
   return messages.map(m => m.id ?? '')
+}
+
+function isMirroredToolResult(messages: readonly RequestMessage[], toolCallId: string): boolean {
+  for (const m of messages) {
+    if (m.role !== 'assistant') continue
+    for (const block of m.content) {
+      if (block.type === 'tool-call' && block.id === toolCallId && block.name === NATIVE_MIRROR_TOOL_NAME) {
+        return true
+      }
+    }
+  }
+  return false
 }
 
 function steerContentFingerprint(message: RequestMessage): string {
