@@ -371,8 +371,14 @@ export class AcpTurn {
   lastNativeDenial: NativePermissionDenial | undefined
   /** Most recent MCP tool permission denial in this turn, so a zero-output abort surfaces PERMISSION_DENIED instead of EMPTY_RESPONSE. */
   lastMcpDenial: McpPermissionDenial | undefined
-  /** The agent ended the prompt. */
+  /** The agent ended the prompt and pumpStep consumed the terminal event. */
   finished = false
+  /** True once {@link abandon} has torn this turn down (immediately observable even before `pump()` finishes). */
+  abandoned = false
+  /** True as soon as the underlying ACP `session/prompt` RPC settled (before pumpStep drains queued events). */
+  promptEnded = false
+  /** True while waiting for a rejected concurrent prompt to cancel `previousTurn`; ignores stale chunks except tool completions. */
+  suppressIncomingUpdates = false
   /** A parked call was answered with a still-running notice and the agent has not resumed waiting yet. */
   relaying = false
   /** The turn produced visible text or a tool call. */
@@ -390,6 +396,12 @@ export class AcpTurn {
   steerCancelPending = false
   /** Native built-in (non-MCP) toolCallIds currently executing inside `agy`. */
   readonly inFlightNativeTools = new Set<string>()
+  /** ACP toolCallIds known to be MCP calls (protects against sparse `tool_call_update` payloads omitting `name`/`title`). */
+  private readonly mcpToolCallIds = new Set<string>()
+  /** Parked MCP calls created via `park()` whose deferreds have not been resolved yet (covers the `parkSettleMs` window). */
+  private readonly unsettledParkedIds = new Set<string>()
+  /** Listeners invoked when this turn is abandoned so waiting fallbacks escape promptly. */
+  private readonly abandonListeners = new Set<() => void>()
   /** Timestamp (`Date.now()`) of the latest visible prose chunk since the most recent native tool call (`0` = none). */
   lastVisibleTextAt = 0
   /** Invoked when `inFlightNativeTools` drains back to empty. */
@@ -497,25 +509,62 @@ export class AcpTurn {
     return call
   }
 
+  /** Whether any MCP call has been parked on this turn and has not received its result yet (including during `parkSettleMs`). */
+  hasUnsettledParkedCalls(): boolean {
+    return this.pendingCalls.size > 0 || this.unsettledParkedIds.size > 0
+  }
+
+  /** Register a listener invoked when {@link abandon} tears this turn down. */
+  onAbandon(listener: () => void): () => void {
+    if (this.abandoned) {
+      queueMicrotask(() => { try { listener() } catch { /* ignore */ } })
+      return () => undefined
+    }
+    this.abandonListeners.add(listener)
+    return () => { this.abandonListeners.delete(listener) }
+  }
+
+  /**
+   * Drain leading buffered visible events (`thought` / `text`) so an already-ended
+   * turn's prose is preserved when handing off to a follow-up turn.
+   */
+  drainBufferedVisibleEvents(): Array<Extract<TurnEvent, { kind: 'thought' | 'text' }>> {
+    const out: Array<Extract<TurnEvent, { kind: 'thought' | 'text' }>> = []
+    for (;;) {
+      const head = this.events.peek()
+      if (head?.kind !== 'thought' && head?.kind !== 'text') break
+      this.events.shift()
+      out.push(head)
+    }
+    return out
+  }
+
   /** Record prompt completion and release any waiting mirror calls so DSH never hangs. */
   pushDone(result: AcpPromptResult): void {
-    this.resolveAllMirrorCalls('completed', 'Background task completed.')
+    this.promptEnded = true
+    if (result.stopReason === 'cancelled') {
+      this.resolveAllMirrorCalls('cancelled', 'Request cancelled.')
+    } else {
+      this.resolveAllMirrorCalls('completed', 'Background task completed.')
+    }
     this.events.push({ kind: 'done', result })
   }
 
   /** Record a prompt error and release any waiting mirror calls. */
   pushError(error: Error): void {
+    this.promptEnded = true
     this.resolveAllMirrorCalls('failed', error.message)
     this.events.push({ kind: 'error', error })
   }
 
   /**
-   * Carry over still-running native built-in tool tracking and already-traced ids
-   * from the preceding turn when handing off mid-turn via concurrent `session/prompt`.
+   * Carry over still-running native built-in tool tracking, known MCP call ids,
+   * and already-traced ids from the preceding turn when handing off mid-turn.
    * @param previous - the turn handing off to this turn.
    */
   inheritNativeStateFrom(previous: AcpTurn): void {
     for (const id of previous.inFlightNativeTools) this.inFlightNativeTools.add(id)
+    for (const id of previous.mcpToolCallIds) this.mcpToolCallIds.add(id)
     for (const id of previous.tracedToolCallIds) this.tracedToolCallIds.add(id)
   }
 
@@ -613,11 +662,26 @@ export class AcpTurn {
     this.agentFailure = undefined
     this.pendingNativeDenials.length = 0
     this.lastMcpDenial = undefined
+    const id = ToolCallId(`agy_${this.turnTag}_${++this.nextCall}`)
+    const rawDeferred = deferred<BridgeToolResult>()
+    this.unsettledParkedIds.add(id)
+    const trackedDeferred: Deferred<BridgeToolResult> = {
+      promise: rawDeferred.promise,
+      get settled() { return rawDeferred.settled },
+      resolve: (value: BridgeToolResult) => {
+        this.unsettledParkedIds.delete(id)
+        rawDeferred.resolve(value)
+      },
+      reject: (error: Error) => {
+        this.unsettledParkedIds.delete(id)
+        rawDeferred.reject(error)
+      },
+    }
     const call: ParkedCall = {
-      id: ToolCallId(`agy_${this.turnTag}_${++this.nextCall}`),
+      id,
       name,
       argumentsJson: JSON.stringify(args),
-      result: deferred<BridgeToolResult>(),
+      result: trackedDeferred,
     }
     this.calls.set(call.id, call)
     this.events.push({ kind: 'park', call })
@@ -631,12 +695,13 @@ export class AcpTurn {
   onUpdate(update: AcpSessionUpdate): void {
     const text = update.content?.type === 'text' ? update.content.text ?? '' : ''
     if (update.sessionUpdate === 'agent_message_chunk' && text.length > 0) {
-      this.wakeBackgroundWait('resumed', 'Background task reported new progress.')
+      if (this.suppressIncomingUpdates) return
       this.consumeMessage(text)
       return
     }
     if (update.sessionUpdate === 'agent_thought_chunk') {
-      if (text.length > 0) this.wakeBackgroundWait('resumed', 'Background task reported new progress.')
+      if (this.suppressIncomingUpdates) return
+      if (text.length > 0 && !this.relaying) this.wakeBackgroundWait('resumed', 'Background task reported new progress.')
       const held = this.recoverNoticeHold()
       if (held.length > 0 && !this.relaying) this.events.push({ kind: 'text', text: held })
       if (text.length > 0 && !this.relaying) this.events.push({ kind: 'thought', text })
@@ -647,8 +712,16 @@ export class AcpTurn {
       && (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update')
       && typeof update.toolCallId === 'string'
       && update.toolCallId.length > 0
-      && !isMcpToolUpdate(update)
     ) {
+      if (this.mcpToolCallIds.has(update.toolCallId) || isMcpToolUpdate(update)) {
+        this.mcpToolCallIds.add(update.toolCallId)
+        const wasBusy = this.inFlightNativeTools.size > 0
+        this.inFlightNativeTools.delete(update.toolCallId)
+        if (wasBusy && this.inFlightNativeTools.size === 0) {
+          this.onNativeToolSettled?.()
+        }
+        return
+      }
       const status = typeof update.status === 'string' ? update.status.toLowerCase() : undefined
       const isTerminal = status !== undefined && TERMINAL_TOOL_STATUSES.has(status)
       const wasBusy = this.inFlightNativeTools.size > 0
@@ -665,16 +738,17 @@ export class AcpTurn {
             summary: formatNativeToolResultSummary(existingMirror.tool, existingMirror.detail, status),
           })
         }
-      } else {
+      } else if (!this.suppressIncomingUpdates) {
         this.inFlightNativeTools.add(update.toolCallId)
         this.lastVisibleTextAt = 0
       }
+      if (this.suppressIncomingUpdates) return
       if (!this.tracedToolCallIds.has(update.toolCallId)) {
         const desc = describeNativeBuiltinToolUpdate(update)
         if (desc !== undefined) {
           this.tracedToolCallIds.add(update.toolCallId)
           this.wakeBackgroundWait('resumed', `Background task invoked ${desc.tool}.`)
-          if (isBackgroundSubagentTool(desc.tool, desc.title)) {
+          if (isBackgroundSubagentTool(desc.tool, desc.title) && (!isTerminal || status === 'completed')) {
             this.onBackgroundSubagent?.()
           }
           const held = this.recoverNoticeHold()
@@ -736,13 +810,17 @@ export class AcpTurn {
     if (verdict.kind === 'error') {
       this.retryNotices++
       this.agentFailure = new LlmError(labeled(verdict.code, verdict.message), verdict.code)
+      this.wakeBackgroundWait('failed', `Error: ${verdict.message}`)
       return
     }
     if (combined.trim().length > 0) {
       this.agentFailure = undefined
       this.pendingNativeDenials.length = 0
       this.lastMcpDenial = undefined
-      if (!this.relaying) this.lastVisibleTextAt = Date.now()
+      if (!this.relaying) {
+        this.lastVisibleTextAt = Date.now()
+        this.wakeBackgroundWait('resumed', 'Background task reported new progress.')
+      }
     }
     if (!this.relaying) this.events.push({ kind: 'text', text: combined })
   }
@@ -764,6 +842,7 @@ export class AcpTurn {
     if (verdict.kind === 'error') {
       this.retryNotices++
       this.agentFailure = new LlmError(labeled(verdict.code, verdict.message), verdict.code)
+      this.wakeBackgroundWait('failed', `Error: ${verdict.message}`)
       return ''
     }
     if (this.agentFailure !== undefined && WARNING_PREFIX.test(held)) {
@@ -773,7 +852,10 @@ export class AcpTurn {
       this.agentFailure = undefined
       this.pendingNativeDenials.length = 0
       this.lastMcpDenial = undefined
-      if (!this.relaying) this.lastVisibleTextAt = Date.now()
+      if (!this.relaying) {
+        this.lastVisibleTextAt = Date.now()
+        this.wakeBackgroundWait('resumed', 'Background task reported new progress.')
+      }
     }
     return this.relaying ? '' : held
   }
@@ -786,9 +868,15 @@ export class AcpTurn {
     for (const call of this.calls.values()) {
       call.result.resolve({ content: [{ type: 'text', text: reason }], isError: true })
     }
+    this.abandoned = true
     this.pendingCalls.clear()
+    this.unsettledParkedIds.clear()
     this.resolveAllMirrorCalls('cancelled', reason)
     this.pendingMirrorCalls.clear()
+    for (const listener of [...this.abandonListeners]) {
+      this.abandonListeners.delete(listener)
+      try { listener() } catch { /* ignore */ }
+    }
   }
 }
 
@@ -817,7 +905,7 @@ interface NativeBuiltinToolDescription {
 function isBackgroundSubagentTool(toolName: string, title: string): boolean {
   const lower = toolName.toLowerCase()
   if (lower === 'manage_subagents' || lower === 'manage_task') return false
-  if (lower === 'invoke_subagent' || lower === 'run_workflow' || lower === 'schedule') return true
+  if (lower === 'invoke_subagent' || lower === 'run_workflow') return true
   return /\b(?:invoke_subagent|run_workflow)\b/i.test(title)
 }
 
@@ -963,7 +1051,7 @@ export async function * pumpStep(turn: AcpTurn, host: PumpHost, signal: AbortSig
   let sawStepThought = false
   let heldZeroThoughtText = ''
   let emittedVisibleText = false
-  const holdZeroThought = host.holdZeroThoughtText === true && !(turn.mirrorNativeTools && turn.sawThought)
+  const holdZeroThought = host.holdZeroThoughtText === true
   const flushHeldText = function * (): Generator<StreamChunk> {
     if (heldZeroThoughtText.length === 0) return
     const text = heldZeroThoughtText
@@ -979,8 +1067,9 @@ export async function * pumpStep(turn: AcpTurn, host: PumpHost, signal: AbortSig
       turn.mirrorNativeTools
       && hasVisibleOrHeldText
       && turn.inFlightNativeTools.size === 0
-      && turn.pendingCalls.size === 0
+      && !turn.hasUnsettledParkedCalls()
       && !turn.steerHandedOff
+      && !turn.promptEnded
       && host.shouldCommitBackgroundWait?.() === true
       && host.backgroundQuietCommitMs !== undefined
       && host.backgroundQuietCommitMs > 0
@@ -997,22 +1086,52 @@ export async function * pumpStep(turn: AcpTurn, host: PumpHost, signal: AbortSig
       }
       const held = turn.recoverNoticeHold()
       if (held.length > 0) {
-        yield * flushHeldText()
-        turn.produced = true
-        emittedVisibleText = true
-        yield * append('text', held)
+        if (holdZeroThought && !sawStepThought && !emittedVisibleText) {
+          heldZeroThoughtText += held
+        } else {
+          turn.produced = true
+          emittedVisibleText = true
+          yield * append('text', held)
+        }
         continue
       }
       if (
         turn.inFlightNativeTools.size > 0
-        || turn.pendingCalls.size > 0
+        || turn.hasUnsettledParkedCalls()
         || turn.steerHandedOff
+        || turn.promptEnded
+        || turn.finished
+        || turn.events.size > 0
+        || host.shouldCommitBackgroundWait?.() !== true
+      ) {
+        continue
+      }
+      if (heldZeroThoughtText.length > 0 && host.verifyEndTurn !== undefined) {
+        const hadZeroThoughtHold = !sawStepThought && !emittedVisibleText
+        if (await host.verifyEndTurn(hadZeroThoughtHold) === 'degrade') {
+          heldZeroThoughtText = ''
+          turn.finished = true
+          yield * close()
+          throw degradedRouteError()
+        }
+      }
+      if (
+        turn.inFlightNativeTools.size > 0
+        || turn.hasUnsettledParkedCalls()
+        || turn.steerHandedOff
+        || turn.promptEnded
+        || turn.finished
+        || turn.events.size > 0
         || host.shouldCommitBackgroundWait?.() !== true
       ) {
         continue
       }
       yield * flushHeldText()
       yield * close()
+      // Re-check after yield boundaries in case ACP sent `end_turn` or new output while yielding.
+      if (turn.events.size > 0 || turn.promptEnded || turn.finished || turn.steerHandedOff) {
+        continue
+      }
       const waitCall = turn.createBackgroundWaitCall('Waiting for background subagent completion or incoming interjection')
       turn.pendingMirrorCalls.set(waitCall.id, waitCall)
       const blockIndex = index++
@@ -1024,7 +1143,6 @@ export async function * pumpStep(turn: AcpTurn, host: PumpHost, signal: AbortSig
         const usage = toTokenUsage(stepSample.usage, stepSample.calls, stepSample.decodeMs)
         if (usage !== undefined) yield { type: 'usage', usage }
       }
-      turn.toolSteps++
       yield { type: 'finish', reason: { kind: 'tool-calls' } }
       return
     }
@@ -1108,9 +1226,10 @@ export async function * pumpStep(turn: AcpTurn, host: PumpHost, signal: AbortSig
         if (!steerYield && stop === 'max_tokens' && turn.continuations < host.maxContinuations) {
           yield * flushHeldText()
           turn.continuations++
+          turn.promptEnded = false
           void host.continuePrompt().then(
-            result => turn.events.push({ kind: 'done', result }),
-            (error: unknown) => turn.events.push({ kind: 'error', error: error instanceof Error ? error : new Error(String(error)) }),
+            result => turn.pushDone(result),
+            (error: unknown) => turn.pushError(error instanceof Error ? error : new Error(String(error))),
           )
           break
         }
@@ -1120,9 +1239,10 @@ export async function * pumpStep(turn: AcpTurn, host: PumpHost, signal: AbortSig
           if (host.continueAfterPermissionDenial !== undefined && turn.permissionContinuations < maxPermCont) {
             yield * flushHeldText()
             turn.permissionContinuations++
+            turn.promptEnded = false
             void host.continueAfterPermissionDenial(denials).then(
-              result => turn.events.push({ kind: 'done', result }),
-              (error: unknown) => turn.events.push({ kind: 'error', error: error instanceof Error ? error : new Error(String(error)) }),
+              result => turn.pushDone(result),
+              (error: unknown) => turn.pushError(error instanceof Error ? error : new Error(String(error))),
             )
             break
           }

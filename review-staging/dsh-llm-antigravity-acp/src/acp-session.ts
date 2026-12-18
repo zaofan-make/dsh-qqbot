@@ -34,6 +34,7 @@ export const MAIN_PURPOSE = 'main'
 export interface SteerHandoff {
   readonly turn: AcpTurn
   readonly sentIds: ReadonlySet<string>
+  readonly sentFingerprints: ReadonlySet<string>
   readonly promptGen: number
   orphanTimer: ReturnType<typeof setTimeout> | undefined
 }
@@ -98,6 +99,8 @@ export interface Conversation {
   pendingSteerMessages: RequestMessage[]
   /** Short coalesce timer before dispatching a mid-turn concurrent `session/prompt`. */
   steerTimer: ReturnType<typeof setTimeout> | undefined
+  /** True while `dispatchMidTurnSteer` is awaiting async image resolution, preventing out-of-order dispatch. */
+  steerDispatching: boolean
   /** Concurrent `session/prompt` turn already dispatched to `agy`, awaiting DSH next-step attachment. */
   steerHandoff: SteerHandoff | undefined
   /** True after a background subagent/workflow tool ran in this ACP session, until a natural non-steer `end_turn`. */

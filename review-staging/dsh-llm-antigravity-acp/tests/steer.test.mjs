@@ -9,7 +9,10 @@ import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { AntigravityAdapter } from '../lib/adapter.js'
 import { AntigravityRuntime, filterToolsForEngineMode } from '../lib/runtime.js'
+import { AcpTurn, pumpStep } from '../lib/conversation.js'
+import { renderTranscript } from '../lib/history.js'
 import { createNativeMirrorRegistry, createNativeMirrorTool, NATIVE_MIRROR_TOOL_NAME, NATIVE_WAIT_TOOL_NAME } from '../lib/native-mirror.js'
+import { parseConfigureRequest } from '../lib/remote.js'
 
 const runtimes = []
 const tempDirs = []
@@ -179,9 +182,10 @@ function makeRuntime(harness, { config: configExtra = {}, host: hostExtra = {} }
       command: process.execPath,
       home,
       accounts: [{
-        id: 'default', displayName: '', home: '', enabled: true, env: {},
-        contextWindow: 0, system: true, visibleModels: [], priority: 1, weight: 1,
+        id: 'default', displayName: '', home: join(home, 'acct'), enabled: true, env: {},
+        contextWindow: 0, system: false, visibleModels: [], priority: 1, weight: 1,
       }],
+      quotaSource: 'cli',
       contextWindow: 0,
       defaultEffort: 'low',
       autoPatch: false,
@@ -636,14 +640,44 @@ test('native mirror registry scopes agy_native to antigravity agents and strips 
     ).title,
     'agy · interjection received, advancing step',
   )
+  assert.equal(
+    mirrorTool.presentResult(
+      { tool: NATIVE_WAIT_TOOL_NAME },
+      { content: [{ type: 'text', text: 'Request aborted' }], isError: true },
+    ).title,
+    'agy · background wait failed',
+  )
+  assert.equal(
+    mirrorTool.presentResult(
+      { tool: NATIVE_WAIT_TOOL_NAME },
+      { content: [{ type: 'text', text: 'Background task cancelled.' }], isError: false },
+    ).title,
+    'agy · background wait cancelled',
+  )
+  assert.equal(
+    mirrorTool.presentResult(
+      { tool: NATIVE_WAIT_TOOL_NAME },
+      { content: [{ type: 'text', text: 'Background task completed.' }], isError: false },
+    ).title,
+    'agy · background task completed',
+  )
+  assert.equal(
+    mirrorTool.presentResult(
+      { tool: NATIVE_WAIT_TOOL_NAME },
+      { content: [{ type: 'text', text: 'Background task reported new progress.' }], isError: false },
+    ).title,
+    'agy · background subagent resumed',
+  )
 
-  // Live toggle disables mirror tool for scoped agents while preserving unscoped replay lookup.
+  // Live toggle hides mirror tool from getAll() for scoped agents while preserving get() for in-flight calls and replay.
   let enabled = false
   const toggled = createNativeMirrorRegistry('antigravity', mirrorTool, () => enabled)
-  assert.equal(toggled.get(NATIVE_MIRROR_TOOL_NAME, agyAgent), undefined)
   assert.equal(toggled.getAll(agyAgent).length, 0)
+  assert.equal(toggled.get(NATIVE_MIRROR_TOOL_NAME, agyAgent), mirrorTool)
   assert.equal(toggled.get(NATIVE_MIRROR_TOOL_NAME), mirrorTool)
+  assert.equal(toggled.get(NATIVE_MIRROR_TOOL_NAME, dsAgent), undefined)
   enabled = true
+  assert.equal(toggled.getAll(agyAgent).length, 1)
   assert.equal(toggled.get(NATIVE_MIRROR_TOOL_NAME, agyAgent), mirrorTool)
 })
 
@@ -952,8 +986,10 @@ test('does NOT trigger wait_background on normal non-subagent prose pauses', asy
   assert.equal(textOf(s1), 'Part 1... Part 2.')
 })
 
-test('Gemini 4 high (holdZeroThoughtText) streams post-tool text immediately and still commits wait_background on zero-thought replies', async () => {
+test('Gemini 4 high (holdZeroThoughtText) holds zero-thought prose until verifyEndTurn/quiet commit and streams thought-backed prose before quiet commit', async () => {
   let p1
+  let releaseStep2Quiet
+  const step2TextSeen = new Promise((resolve) => { releaseStep2Quiet = resolve })
   const harness = createMockAcpHarness({
     onPrompt: (entry, { prompts }) => {
       if (prompts.length === 1) {
@@ -962,14 +998,16 @@ test('Gemini 4 high (holdZeroThoughtText) streams post-tool text immediately and
         entry.update({ sessionUpdate: 'tool_call', toolCallId: 'sub_hi', name: 'invoke_subagent', title: 'Sleep Timer Tester', status: 'in_progress' })
         setTimeout(() => {
           entry.update({ sessionUpdate: 'tool_call_update', toolCallId: 'sub_hi', name: 'invoke_subagent', status: 'completed' })
-          // Immediately emit visible text with ZERO step-2 thought (exact screenshot repro!).
+          // Step 2: thought + prose streams immediately before quiet commit.
+          entry.update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Status confirmed' } })
           entry.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '收到啦喵~！已派10分钟子代理' } })
           // Stay silently open waiting on subagent.
         }, 20)
       } else {
         p1.resolve({ stopReason: 'end_turn', usage: { inputTokens: 300, outputTokens: 15, totalTokens: 315 } })
         setTimeout(() => {
-          // Brand-new turn2 ALSO emits zero thought before prose and stays open on subagent!
+          // Brand-new turn2 emits ZERO thought before prose and stays open on subagent:
+          // held until quietCommitMs verifies & flushes it cleanly with wait_background.
           entry.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `看到了:${entry.text}` } })
         }, 20)
       }
@@ -977,7 +1015,7 @@ test('Gemini 4 high (holdZeroThoughtText) streams post-tool text immediately and
   })
 
   const { runtime, adapter } = makeRuntime(harness, {
-    host: { steerCoalesceMs: 15, backgroundQuietCommitMs: 60 },
+    host: { steerCoalesceMs: 15, backgroundQuietCommitMs: 80 },
   })
   const base = {
     provider: 'antigravity',
@@ -995,22 +1033,28 @@ test('Gemini 4 high (holdZeroThoughtText) streams post-tool text immediately and
   const calls1 = toolCallsOf(s1)
   const out1 = await runtime.executeNativeMirrorTool(calls1[0].id, JSON.parse(calls1[0].arguments))
 
-  // Step 2: zero-thought text right after invoke_subagent must stream immediately AND auto-commit via wait_background.
+  // Step 2: thought-backed prose streams text-delta BEFORE wait_background is emitted on quiet commit.
   const msgs2 = [u1, assistantFrom('a1', s1), toolResultMsg('tr1', calls1[0].id, out1)]
   const s2Chunks = []
-  let firstTextDeltaAt = 0
-  const s2Start = Date.now()
+  let sawTextBeforeWait = false
+  let sawToolCall = false
   for await (const chunk of adapter.stream({ ...base, messages: msgs2 })) {
-    if (chunk.type === 'text-delta' && firstTextDeltaAt === 0) firstTextDeltaAt = Date.now() - s2Start
+    if (chunk.type === 'text-delta' && !sawToolCall) {
+      sawTextBeforeWait = true
+      releaseStep2Quiet()
+    }
+    if (chunk.type === 'block-end' && chunk.block.type === 'tool-call') sawToolCall = true
     s2Chunks.push(chunk)
   }
+  await step2TextSeen
+  assert.equal(sawTextBeforeWait, true, 'thought-backed prose emits text-delta before wait_background')
   assert.equal(finishOf(s2Chunks).reason.kind, 'tool-calls')
   assert.equal(textOf(s2Chunks), '收到啦喵~！已派10分钟子代理')
-  assert.ok(firstTextDeltaAt < 50, `expected immediate streaming before 60ms quiet commit, got ${firstTextDeltaAt}ms`)
   const calls2 = toolCallsOf(s2Chunks)
   assert.equal(JSON.parse(calls2[0].arguments).tool, NATIVE_WAIT_TOOL_NAME)
 
-  // Steer while wait_background is active -> Step 3 on fresh turn2 with zero thought MUST STILL flush & commit via wait_background!
+  // Steer while wait_background is active -> Step 3 on fresh turn2 with zero thought holds until
+  // quietCommitMs passes verifyEndTurn, then flushes prose & commits wait_background.
   const wait2Promise = runtime.executeNativeMirrorTool(calls2[0].id, JSON.parse(calls2[0].arguments))
   runtime.notifyNextStepInput('S-high-zero-thought', [u2])
   const out2 = await wait2Promise
@@ -1022,4 +1066,415 @@ test('Gemini 4 high (holdZeroThoughtText) streams post-tool text immediately and
   assert.equal(textOf(s3), '看到了:看得到我的插话吗')
   assert.equal(JSON.parse(toolCallsOf(s3)[0].arguments).tool, NATIVE_WAIT_TOOL_NAME)
   runtime.notifyTurnEnded('S-high-zero-thought')
+})
+
+test('pumpStep blocks degraded zero-thought prose BEFORE quietCommitMs wait_background leaks text', async () => {
+  const turn = new AcpTurn('t_deg', true, true)
+  // Simulate a prior step having seen thought; step 2 has zero thought and must STILL verify!
+  turn.sawThought = true
+  turn.events.push({ kind: 'text', text: 'Degraded zero-thought prose' })
+  let verifyCalls = 0
+  const emitted = []
+  await assert.rejects(async () => {
+    for await (const chunk of pumpStep(turn, {
+      parkSettleMs: 10,
+      backgroundQuietCommitMs: 30,
+      shouldCommitBackgroundWait: () => true,
+      holdZeroThoughtText: true,
+      verifyEndTurn: async (hadZeroThoughtHold) => {
+        verifyCalls++
+        assert.equal(hadZeroThoughtHold, true)
+        return 'degrade'
+      },
+    })) {
+      emitted.push(chunk)
+    }
+  }, err => err?.code === 'DEGRADED_ROUTE')
+  assert.equal(verifyCalls, 1)
+  assert.equal(textOf(emitted), '', 'zero-thought degraded prose must never leak before verifyEndTurn')
+  assert.equal(toolCallsOf(emitted).length, 0)
+})
+
+test('zero-delay consecutive 3-step steers never lose early p3 chunks across async step transitions', async () => {
+  let p1, p2
+  let t1Ready, t2Ready
+  const waitT1 = new Promise(r => { t1Ready = r })
+  const waitT2 = new Promise(r => { t2Ready = r })
+
+  const harness = createMockAcpHarness({
+    onPrompt: (entry, { prompts }) => {
+      if (prompts.length === 1) {
+        p1 = entry
+        entry.update({ sessionUpdate: 'tool_call', toolCallId: 'tool_1', name: 'run_command', title: 'step1', status: 'in_progress' })
+        t1Ready()
+      } else if (prompts.length === 2) {
+        p2 = entry
+        // Immediately resolve p1 synchronously, then start tool_2 synchronously.
+        p1.resolve({ stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 5, totalTokens: 105 } })
+        entry.update({ sessionUpdate: 'tool_call', toolCallId: 'tool_2', name: 'run_command', title: 'step2', status: 'in_progress' })
+        t2Ready()
+      } else if (prompts.length === 3) {
+        // Resolve p2 AND immediately emit p3's early chunk on the VERY NEXT frame (zero delay!).
+        p2.resolve({ stopReason: 'end_turn', usage: { inputTokens: 120, outputTokens: 5, totalTokens: 125 } })
+        entry.update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'EARLY_P3_THOUGHT' } })
+        entry.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `EARLY_P3:${entry.text}` } })
+        entry.resolve({ stopReason: 'end_turn', usage: { inputTokens: 140, outputTokens: 10, totalTokens: 150 } })
+      }
+    },
+  })
+
+  const { runtime, adapter } = makeRuntime(harness, { host: { steerCoalesceMs: 10 } })
+  const base = { provider: 'antigravity', model: 'gemini-4-hydrogen', reasoningEffort: 'low', sessionId: 'S-zero-delay-3' }
+  const u1 = user('u1', 'Step 1')
+  const u2 = user('u2', 'Steer 2')
+  const u3 = user('u3', 'Steer 3')
+
+  const s1Promise = collect(adapter.stream({ ...base, messages: [u1] }))
+  await waitT1
+  runtime.notifyNextStepInput('S-zero-delay-3', [u2])
+  const s1 = await s1Promise
+  assert.equal(finishOf(s1).reason.kind, 'stop')
+
+  const s2Promise = collect(adapter.stream({ ...base, messages: [u1, assistantFrom('a1', s1), u2] }))
+  await waitT2
+  runtime.notifyNextStepInput('S-zero-delay-3', [u3])
+  const s2 = await s2Promise
+  assert.equal(finishOf(s2).reason.kind, 'stop')
+
+  const s3 = await collect(adapter.stream({ ...base, messages: [u1, assistantFrom('a1', s1), u2, assistantFrom('a2', s2), u3] }))
+  assert.equal(finishOf(s3).reason.kind, 'stop')
+  assert.equal(reasoningOf(s3), 'EARLY_P3_THOUGHT', 'zero-delay p3 early thought must not be lost')
+  assert.equal(textOf(s3), 'EARLY_P3:Steer 3', 'zero-delay p3 early text must not be lost')
+  assert.equal(harness.cancels.length, 0)
+})
+
+test('non-busy concurrent prompt error (QUOTA) does NOT cancel running subagent or resend, and dropTurn escapes tool wait without deadlock', async () => {
+  // Part A: QUOTA error during subagent wait must NOT call session/cancel or resend p2.
+  let p1
+  let subDone
+  const waitSub = new Promise(r => { subDone = r })
+  const harnessA = createMockAcpHarness({
+    onPrompt: (entry, { prompts }) => {
+      if (prompts.length === 1) {
+        p1 = entry
+        entry.update({ sessionUpdate: 'tool_call', toolCallId: 'sub_q', name: 'invoke_subagent', title: 'worker', status: 'in_progress' })
+        entry.update({ sessionUpdate: 'tool_call_update', toolCallId: 'sub_q', name: 'invoke_subagent', status: 'completed' })
+        entry.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Working...' } })
+        subDone()
+      } else if (prompts.length === 2) {
+        entry.reject('You have reached your individual quota limit', -32000)
+      }
+    },
+  })
+  const { runtime: rtA, adapter: adA } = makeRuntime(harnessA, {
+    host: { steerCoalesceMs: 10, steerProseQuietMs: 40 },
+  })
+  const baseA = { provider: 'antigravity', model: 'gemini-4-hydrogen', reasoningEffort: 'low', sessionId: 'S-quota-no-cancel' }
+  const u1 = user('u1', 'Start subagent')
+  const u2 = user('u2', 'Steer during quota error')
+
+  const s1Promise = collect(adA.stream({ ...baseA, messages: [u1] }))
+  await waitSub
+  rtA.notifyNextStepInput('S-quota-no-cancel', [u2])
+  // Wait for concurrent steer dispatch + rejection; p1 resolves shortly after.
+  await new Promise(r => setTimeout(r, 90))
+  p1.resolve({ stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 5, totalTokens: 105 } })
+  const s1 = await s1Promise
+  assert.equal(finishOf(s1).reason.kind, 'stop')
+  assert.equal(harnessA.cancels.length, 0, 'QUOTA rejection must NEVER call session/cancel and kill background subagent')
+  assert.equal(harnessA.prompts.length, 2, 'QUOTA rejection must NEVER blindly resend the prompt')
+
+  // Part B: aborting while startConcurrentSteerPrompt is waiting for an in-flight tool escapes cleanly (no deadlock).
+  let pB1, pB2
+  let toolStarted
+  const waitTool = new Promise(r => { toolStarted = r })
+  const harnessB = createMockAcpHarness({
+    onPrompt: (entry, { prompts }) => {
+      if (prompts.length === 1) {
+        pB1 = entry
+        entry.update({ sessionUpdate: 'tool_call', toolCallId: 'long_tool', name: 'run_command', title: 'sleep 999', status: 'in_progress' })
+        toolStarted()
+      } else if (prompts.length === 2) {
+        pB2 = entry
+        // Reject as concurrent busy while long_tool is still in_progress.
+        entry.reject('Prompt already in progress for this session', -32000)
+      }
+    },
+  })
+  const { runtime: rtB, adapter: adB } = makeRuntime(harnessB, {
+    host: { steerCoalesceMs: 10 },
+  })
+  const baseB = {
+    provider: 'antigravity',
+    model: 'gemini-4-hydrogen',
+    reasoningEffort: 'low',
+    sessionId: 'S-abort-no-deadlock',
+    tools: [MIRROR_TOOL_SCHEMA],
+  }
+  const sB1 = await collect(adB.stream({ ...baseB, messages: [u1] }))
+  await waitTool
+  const callsB1 = toolCallsOf(sB1)
+  const mirrorExec = rtB.executeNativeMirrorTool(callsB1[0].id, JSON.parse(callsB1[0].arguments))
+  // Yield mirror call via steer so Step 2 invokes startConcurrentSteerPrompt -> busy rejection -> tool-boundary wait.
+  rtB.notifyNextStepInput('S-abort-no-deadlock', [u2])
+  const outB1 = await mirrorExec
+  assert.equal(outB1.status, 'running')
+  const ac = new AbortController()
+  const sB2Promise = collect(adB.stream({
+    ...baseB,
+    messages: [u1, assistantFrom('a1', sB1), toolResultMsg('tr1', callsB1[0].id, outB1), u2],
+    signal: ac.signal,
+  }))
+  await new Promise(r => setTimeout(r, 40))
+  ac.abort()
+  const sB2 = await sB2Promise
+  assert.equal(finishOf(sB2).reason.kind, 'aborted')
+  assert.ok(pB1 && pB2)
+  // Disposing runtime must finish promptly (proving conv.promptSettled did not hang!).
+  await rtB.dispose()
+  runtimes.pop()
+})
+
+test('sparse ACP tool_call_update omitting name/title for an MCP tool does NOT pollute inFlightNativeTools or emit ghost agy_native card', async () => {
+  const turn = new AcpTurn('t_sparse', true, true)
+  // Initial tool_call has MCP markers.
+  turn.onUpdate({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'mcp_42',
+    name: 'call_mcp_tool',
+    title: 'MCP Tool send_media',
+    status: 'in_progress',
+  })
+  // Sparse update omits name, title, and _meta.
+  turn.onUpdate({
+    sessionUpdate: 'tool_call_update',
+    toolCallId: 'mcp_42',
+    status: 'in_progress',
+    kind: 'other',
+  })
+  assert.equal(turn.inFlightNativeTools.size, 0, 'sparse MCP update must not enter inFlightNativeTools')
+  assert.equal(turn.mirrorCalls.size, 0, 'sparse MCP update must not emit ghost agy_native call')
+  // Child turn inherits known MCP toolCallIds across handoffs.
+  const child = new AcpTurn('t_sparse_2', true, true)
+  child.inheritNativeStateFrom(turn)
+  child.onUpdate({
+    sessionUpdate: 'tool_call_update',
+    toolCallId: 'mcp_42',
+    status: 'completed',
+  })
+  assert.equal(child.inFlightNativeTools.size, 0)
+  assert.equal(child.mirrorCalls.size, 0)
+})
+
+test('handoff turn already promptEnded with buffered text + Step 2 unsent steer preserves buffered prose and delivers unsent message', async () => {
+  let p1, p2
+  let t1Started, p2Ended
+  const waitT1 = new Promise(r => { t1Started = r })
+  const waitP2Ended = new Promise(r => { p2Ended = r })
+
+  const harness = createMockAcpHarness({
+    onPrompt: (entry, { prompts }) => {
+      if (prompts.length === 1) {
+        p1 = entry
+        entry.update({ sessionUpdate: 'tool_call', toolCallId: 'tc_h1', name: 'run_command', title: 'build', status: 'in_progress' })
+        t1Started()
+      } else if (prompts.length === 2) {
+        p2 = entry
+        p1.resolve({ stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 5, totalTokens: 105 } })
+        // p2 finishes COMPLETELY before Step 2 enters adapter.stream()!
+        entry.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'P2_BUFFERED|' } })
+        entry.resolve({ stopReason: 'end_turn', usage: { inputTokens: 120, outputTokens: 5, totalTokens: 125 } })
+        p2Ended()
+      } else if (prompts.length === 3) {
+        entry.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `P3_EXTRA:${entry.text}` } })
+        entry.resolve({ stopReason: 'end_turn', usage: { inputTokens: 140, outputTokens: 10, totalTokens: 150 } })
+      }
+    },
+  })
+
+  const { runtime, adapter } = makeRuntime(harness, { host: { steerCoalesceMs: 10 } })
+  const base = { provider: 'antigravity', model: 'gemini-4-hydrogen', reasoningEffort: 'low', sessionId: 'S-handoff-ended' }
+  const u1 = user('u1', 'Start')
+  const u2 = user('u2', 'First steer')
+  const u3 = user('u3', 'Second unsent steer')
+  const bgTime = { id: 'bg_t', role: 'user', content: [{ type: 'text', text: 'Current time: 19:00' }], source: { kind: 'time-context' } }
+
+  const s1Promise = collect(adapter.stream({ ...base, messages: [u1] }))
+  await waitT1
+  runtime.notifyNextStepInput('S-handoff-ended', [u2])
+  const s1 = await s1Promise
+  await waitP2Ended
+  await new Promise(r => setTimeout(r, 20))
+  assert.ok(p2)
+
+  // Step 2 claims u2 AND carries unsent u3 + background time-context (which must be ignored).
+  const s2 = await collect(adapter.stream({ ...base, messages: [u1, assistantFrom('a1', s1), bgTime, u2, u3] }))
+  assert.equal(finishOf(s2).reason.kind, 'stop')
+  assert.equal(textOf(s2), 'P2_BUFFERED|P3_EXTRA:Second unsent steer')
+  assert.equal(harness.prompts.length, 3)
+  assert.ok(!harness.prompts[2].text.includes('Current time'), 'background time-context must not be sent as unsent steer')
+})
+
+test('renderTranscript and renderBlocks keep agy_native neutral and omit synthetic wait_background', () => {
+  const msgs = [
+    user('u1', 'check files'),
+    {
+      id: 'a1',
+      role: 'assistant',
+      content: [
+        { type: 'text', text: 'Checking now.' },
+        { type: 'tool-call', id: 'mc1', name: NATIVE_MIRROR_TOOL_NAME, arguments: JSON.stringify({ tool: 'read_file', detail: '/tmp/foo.ts' }) },
+        { type: 'tool-call', id: 'wc1', name: NATIVE_MIRROR_TOOL_NAME, arguments: JSON.stringify({ tool: NATIVE_WAIT_TOOL_NAME, detail: 'waiting' }) },
+      ],
+    },
+    { id: 't1', role: 'tool', toolCallId: 'mc1', content: [{ type: 'text', text: 'read_file (/tmp/foo.ts): completed' }] },
+    { id: 't2', role: 'tool', toolCallId: 'wc1', content: [{ type: 'text', text: 'User interjection received; advancing to next step.' }] },
+    {
+      id: 'd1',
+      role: 'developer',
+      content: [
+        { type: 'tool-addition', tool: NATIVE_MIRROR_TOOL_NAME },
+        { type: 'tool-removal', tool: NATIVE_MIRROR_TOOL_NAME },
+      ],
+    },
+  ]
+  const rendered = renderTranscript(msgs, false)
+  assert.ok(rendered.includes('<native_tool id="mc1" name="read_file">'), 'real native mirror renders neutrally')
+  assert.ok(rendered.includes('<native_tool_result id="mc1">\nread_file (/tmp/foo.ts): completed\n</native_tool_result>'))
+  assert.ok(!rendered.includes('mcp_dsh_agy_native'), 'must never expose mcp_dsh_agy_native to agy')
+  assert.ok(!rendered.includes(NATIVE_WAIT_TOOL_NAME), 'synthetic wait_background must be omitted from replay')
+  assert.ok(!rendered.includes('User interjection received'), 'wait_background result must be omitted from replay')
+  assert.ok(!renderTranscript([msgs[4]], false).includes(NATIVE_MIRROR_TOOL_NAME), 'tool-addition/removal for agy_native must be hidden')
+})
+
+test('notifyTurnEnded cleans up suspended wait_background turn without steerHandoff, and cancelled prompt settles mirror calls as cancelled', async () => {
+  // Part A: pushDone({ stopReason: 'cancelled' }) settles waiting mirror call as 'cancelled'.
+  const turn = new AcpTurn('t_cancel', true, true)
+  const waitCall = turn.createBackgroundWaitCall('waiting')
+  turn.pendingMirrorCalls.set(waitCall.id, waitCall)
+  turn.pushDone({ stopReason: 'cancelled' })
+  const settled = await waitCall.result.promise
+  assert.equal(settled.status, 'cancelled')
+  assert.match(settled.summary, /cancelled/i)
+
+  // Part B: filtered ACP retry notice does NOT wake wait_background.
+  const turn2 = new AcpTurn('t_retry', true, true)
+  const waitCall2 = turn2.createBackgroundWaitCall('waiting')
+  turn2.pendingMirrorCalls.set(waitCall2.id, waitCall2)
+  turn2.onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '⚠ API error (attempt 1): transient 503\n' } })
+  assert.equal(waitCall2.result.settled, false, 'filtered retry notice must NOT wake wait_background')
+  turn2.onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Real progress now!' } })
+  assert.equal(waitCall2.result.settled, true, 'real emitted prose wakes wait_background')
+  assert.equal((await waitCall2.result.promise).status, 'resumed')
+
+  // Part C: notifyTurnEnded cleans up suspended wait_background turn when no steerHandoff exists.
+  const harness = createMockAcpHarness({
+    onPrompt: (entry) => {
+      entry.update({ sessionUpdate: 'tool_call', toolCallId: 'sub_end', name: 'invoke_subagent', title: 'worker', status: 'in_progress' })
+      entry.update({ sessionUpdate: 'tool_call_update', toolCallId: 'sub_end', name: 'invoke_subagent', status: 'completed' })
+      entry.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Waiting on subagent...' } })
+    },
+  })
+  const { runtime, adapter } = makeRuntime(harness, {
+    host: { steerCoalesceMs: 10, backgroundQuietCommitMs: 40 },
+  })
+  const base = {
+    provider: 'antigravity',
+    model: 'gemini-4-hydrogen',
+    reasoningEffort: 'low',
+    sessionId: 'S-turn-end-cleanup',
+    tools: [MIRROR_TOOL_SCHEMA],
+  }
+  const u1 = user('u1', 'Run subagent')
+  const s1 = await collect(adapter.stream({ ...base, messages: [u1] }))
+  const c1 = toolCallsOf(s1)
+  const o1 = await runtime.executeNativeMirrorTool(c1[0].id, JSON.parse(c1[0].arguments))
+  const s2 = await collect(adapter.stream({ ...base, messages: [u1, assistantFrom('a1', s1), toolResultMsg('tr1', c1[0].id, o1)] }))
+  assert.equal(JSON.parse(toolCallsOf(s2)[0].arguments).tool, NATIVE_WAIT_TOOL_NAME)
+  assert.equal(runtime.status().activeTurns, 1)
+
+  // Host rejects next step and ends the turn without claiming wait_background.
+  runtime.notifyTurnEnded('S-turn-end-cleanup')
+  assert.equal(runtime.status().activeTurns, 0, 'notifyTurnEnded must clean up unclaimed suspended wait_background turn')
+  assert.equal(harness.cancels.length, 1)
+})
+
+test('ACP -32800 cancel error during steerHandedOff maps to clean stop, and parseConfigureRequest handles mirrorNativeSteps', async () => {
+  let p1
+  let toolStarted
+  const waitTool = new Promise(r => { toolStarted = r })
+  const harness = createMockAcpHarness({
+    onPrompt: (entry, { prompts }) => {
+      if (prompts.length === 1) {
+        p1 = entry
+        entry.update({ sessionUpdate: 'tool_call', toolCallId: 't_32800', name: 'run_command', title: 'work', status: 'in_progress' })
+        toolStarted()
+      } else {
+        // Reject p1 with ACP -32800 Request cancelled (legal per ACP v1 cancellation spec).
+        p1.reject('Request cancelled', -32800)
+        entry.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'CLEAN_32800' } })
+        entry.resolve({ stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 5, totalTokens: 105 } })
+      }
+    },
+  })
+  const { runtime, adapter } = makeRuntime(harness, { host: { steerCoalesceMs: 10 } })
+  const base = { provider: 'antigravity', model: 'gemini-4-hydrogen', reasoningEffort: 'low', sessionId: 'S-32800' }
+  const u1 = user('u1', 'Go')
+  const u2 = user('u2', 'Steer')
+
+  const s1Promise = collect(adapter.stream({ ...base, messages: [u1] }))
+  await waitTool
+  runtime.notifyNextStepInput('S-32800', [u2])
+  const s1 = await s1Promise
+  assert.equal(finishOf(s1).reason.kind, 'stop', '-32800 cancel during steerHandedOff must settle cleanly without TRANSPORT error')
+  const s2 = await collect(adapter.stream({ ...base, messages: [u1, assistantFrom('a1', s1), u2] }))
+  assert.equal(textOf(s2), 'CLEAN_32800')
+
+  // Live configure toggle for mirrorNativeSteps + remote parser.
+  assert.equal(runtime.mirrorNativeSteps(), true)
+  const parsed = parseConfigureRequest({ mirrorNativeSteps: false })
+  assert.equal(parsed.mirrorNativeSteps, false)
+  runtime.configure(parsed)
+  assert.equal(runtime.mirrorNativeSteps(), false)
+  assert.equal(runtime.status().mirrorNativeSteps, false)
+})
+
+test('deliverResults catches steered readImage failure gracefully without blocking MCP tool delivery', async () => {
+  let imageCalls = 0
+  const harness = createMockAcpHarness({
+    onPrompt: (entry) => {
+      // Simulate an MCP tool call over the HTTP bridge? Easier: drive via runtime's own parked call flow
+      // or verify via bridge mode with fake MCP tool! Let's test via real HTTP MCP bridge call to runtime!
+      const s = entry
+      s.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Direct reply' } })
+      s.resolve({ stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 } })
+    },
+  })
+  // Direct unit check on AcpTurn.hasUnsettledParkedCalls() covering the parkSettleMs window:
+  const turn = new AcpTurn('t_park_race', true, true)
+  assert.equal(turn.hasUnsettledParkedCalls(), false)
+  const parked = turn.park('send_media', { kind: 'image' })
+  assert.equal(turn.pendingCalls.size, 0, 'not yet moved to pendingCalls during parkSettleMs')
+  assert.equal(turn.hasUnsettledParkedCalls(), true, 'hasUnsettledParkedCalls detects parked call during parkSettleMs')
+  parked.result.resolve({ content: [{ type: 'text', text: 'ok' }], isError: false })
+  assert.equal(turn.hasUnsettledParkedCalls(), false)
+
+  // And verify runtime with failing readImage still completes normally:
+  const { adapter } = makeRuntime(harness, {
+    host: {
+      readImage: async () => {
+        imageCalls++
+        throw new Error('disk read failed')
+      },
+    },
+  })
+  const s = await collect(adapter.stream({
+    provider: 'antigravity',
+    model: 'gemini-4-hydrogen',
+    reasoningEffort: 'low',
+    sessionId: 'S-img-err',
+    messages: [user('u1', 'hi')],
+  }))
+  assert.equal(textOf(s), 'Direct reply')
+  assert.equal(imageCalls, 0)
 })

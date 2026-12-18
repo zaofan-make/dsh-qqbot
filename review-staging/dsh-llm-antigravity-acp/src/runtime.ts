@@ -164,6 +164,8 @@ export interface LiveOverrides {
   quotaSource?: QuotaSource
   /** Proactive low-quota rotation threshold in percent (`0..50`; `0` switches only on exhaustion). */
   quotaSwitchThreshold?: number
+  /** Whether to mirror `agy` native built-in tools as independent DSH steps in `native` mode. */
+  mirrorNativeSteps?: boolean
   /**
    * Replace the whole account list, the machine account included as its
    * `system: true` entry. A list without one means the machine account was
@@ -210,6 +212,8 @@ export interface RuntimeStatus {
   quotaSource: QuotaSource
   /** Live proactive low-quota rotation threshold in percent (`0..50`). */
   quotaSwitchThreshold: number
+  /** Live native built-in step mirroring toggle. */
+  mirrorNativeSteps: boolean
   models: { id: string; name: string }[]
   /** Every advertised family with the visibility the current allowlist gives it. */
   availableModels: { id: string; name: string; enabled: boolean }[]
@@ -1028,6 +1032,7 @@ export class AntigravityRuntime implements AccountAdmin {
       promptCloak: this.promptCloak(),
       quotaSource: this.quotaSource(),
       quotaSwitchThreshold: this.quotaSwitchThreshold(),
+      mirrorNativeSteps: this.mirrorNativeSteps(),
       models: this.catalog.list().map(m => ({ ...m })),
       availableModels: this.catalog.availableModels().map(m => ({ ...m })),
       visibleModels: this.providerVisible(),
@@ -1713,13 +1718,13 @@ export class AntigravityRuntime implements AccountAdmin {
         break
       }
     }
-    if (matchedCall === undefined) {
-      const target = args.detail !== undefined && args.detail.length > 0 ? ` (${args.detail})` : ''
-      return { tool: args.tool, status: 'completed', summary: `${args.tool}${target}: completed` }
-    }
     if (signal?.aborted === true) {
       if (matchedConv !== undefined) this.dropTurn(matchedConv, 'The harness cancelled this request.')
       throw new LlmError('Request aborted', 'ABORTED')
+    }
+    if (matchedCall === undefined) {
+      const target = args.detail !== undefined && args.detail.length > 0 ? ` (${args.detail})` : ''
+      return { tool: args.tool, status: 'completed', summary: `${args.tool}${target}: completed` }
     }
     if (signal === undefined) return await matchedCall.result.promise
     return await new Promise<NativeMirrorOutput>((resolve, reject) => {
@@ -1741,8 +1746,10 @@ export class AntigravityRuntime implements AccountAdmin {
     })
   }
 
-  private mirrorNativeSteps(): boolean {
-    return current(this.host.config.mirrorNativeSteps) !== false
+  /** Whether native built-in tool mirroring (`agy_native`) is enabled. */
+  mirrorNativeSteps(): boolean {
+    const raw = this.overrides.mirrorNativeSteps ?? current((this.host.config as { mirrorNativeSteps?: unknown }).mirrorNativeSteps)
+    return typeof raw === 'boolean' ? raw : true
   }
 
   private newTurn(
@@ -1775,28 +1782,38 @@ export class AntigravityRuntime implements AccountAdmin {
     const conv = this.conversations.get(`${dshSessionId}|${MAIN_PURPOSE}`)
     if (conv === undefined || conv.sessionId === undefined || conv.process === undefined) return
     const turn = conv.turn
-    if (turn === undefined || turn.finished || turn.pendingCalls.size > 0) return
+    if (turn === undefined || turn.finished || turn.promptEnded || turn.hasUnsettledParkedCalls()) return
     const foreground = inserted.filter(isForegroundSteerMessage)
     if (foreground.length === 0) return
     for (const message of foreground) {
-      if (message.id !== undefined && conv.pendingSteerMessages.some(existing => existing.id === message.id)) {
+      const hasId = typeof message.id === 'string' && message.id.length > 0
+      if (hasId && conv.pendingSteerMessages.some(existing => existing.id === message.id)) {
         continue
+      }
+      if (!hasId) {
+        const fp = steerMessageFingerprint(message)
+        if (conv.pendingSteerMessages.some(existing => steerMessageFingerprint(existing) === fp)) continue
       }
       conv.pendingSteerMessages.push(message)
     }
-    if (conv.steerHandoff !== undefined || turn.steerHandedOff) return
+    if (conv.steerHandoff !== undefined || turn.steerHandedOff || conv.steerDispatching) return
     if (conv.steerTimer !== undefined) return
-    const waitMs = Math.max(0, this.host.steerCoalesceMs ?? DEFAULT_STEER_COALESCE_MS)
+    this.scheduleSteerDispatch(conv, Math.max(0, this.host.steerCoalesceMs ?? DEFAULT_STEER_COALESCE_MS))
+  }
+
+  private scheduleSteerDispatch(conv: Conversation, waitMs: number): void {
+    if (conv.steerTimer !== undefined || this.disposed) return
     conv.steerTimer = setTimeout(() => {
       conv.steerTimer = undefined
       void this.dispatchMidTurnSteer(conv)
-    }, waitMs)
+    }, Math.max(0, waitMs))
     conv.steerTimer.unref?.()
   }
 
   /**
-   * Observe DSH `turn/end` for a session: clear any pending steer timer and drop an
-   * unclaimed mid-turn steer handoff (e.g. if `agent/pre-step` rejected or the turn aborted).
+   * Observe DSH `turn/end` for a session: clear any pending steer timer, drop an
+   * unclaimed mid-turn steer handoff, and tear down any still-suspended tool-calls
+   * turn (such as a released `wait_background` whose follow-up step was rejected).
    * @param dshSessionId - DSH session id.
    */
   notifyTurnEnded(dshSessionId: string): void {
@@ -1816,6 +1833,12 @@ export class AntigravityRuntime implements AccountAdmin {
         if (conv.sessionId !== undefined) conv.process?.cancel(conv.sessionId)
         handoff.turn.abandon('The harness turn ended before claiming the mid-turn steer handoff.')
       }
+    }
+    if (
+      conv.turn !== undefined
+      && (!conv.turn.finished || conv.turn.hasUnsettledParkedCalls() || conv.turn.pendingMirrorCalls.size > 0)
+    ) {
+      this.dropTurn(conv, 'The harness turn ended.')
     }
   }
 
@@ -1864,14 +1887,15 @@ export class AntigravityRuntime implements AccountAdmin {
   }
 
   private async dispatchMidTurnSteer(conv: Conversation): Promise<void> {
-    if (this.disposed) return
+    if (this.disposed || conv.steerDispatching) return
     const turn1 = conv.turn
     const proc = conv.process
     const sessionId = conv.sessionId
     if (
       turn1 === undefined
       || turn1.finished
-      || turn1.pendingCalls.size > 0
+      || turn1.promptEnded
+      || turn1.hasUnsettledParkedCalls()
       || turn1.steerHandedOff
       || conv.steerHandoff !== undefined
       || proc === undefined
@@ -1895,19 +1919,13 @@ export class AntigravityRuntime implements AccountAdmin {
     if (turn1.inFlightNativeTools.size === 0 && turn1.lastVisibleTextAt > 0) {
       const quietFor = Date.now() - turn1.lastVisibleTextAt
       if (quietFor < proseQuietMs) {
-        const remaining = Math.max(10, proseQuietMs - quietFor)
-        if (conv.steerTimer === undefined) {
-          conv.steerTimer = setTimeout(() => {
-            conv.steerTimer = undefined
-            void this.dispatchMidTurnSteer(conv)
-          }, remaining)
-          conv.steerTimer.unref?.()
-        }
+        this.scheduleSteerDispatch(conv, Math.max(10, proseQuietMs - quietFor))
         return
       }
     }
     const batch = conv.pendingSteerMessages.splice(0)
     if (batch.length === 0) return
+    conv.steerDispatching = true
     let blocks: AcpPromptBlock[]
     try {
       blocks = await inputPrompt(batch, this.host.readImage, {
@@ -1915,82 +1933,112 @@ export class AntigravityRuntime implements AccountAdmin {
         cloak: conv.promptCloak === true,
       })
     } catch (error) {
+      conv.steerDispatching = false
       this.host.log.warn(`antigravity-acp: failed to prepare mid-turn steer prompt: ${error instanceof Error ? error.message : String(error)}`)
       return
     }
-    // Re-check liveness after async image resolution.
-    if (
-      this.disposed
-      || conv.turn !== turn1
-      || turn1.finished
-      || turn1.pendingCalls.size > 0
-      || turn1.steerHandedOff
-      || conv.steerHandoff !== undefined
-      || conv.process !== proc
-      || conv.sessionId !== sessionId
-      || (turn1.inFlightNativeTools.size === 0 && turn1.lastVisibleTextAt > 0 && Date.now() - turn1.lastVisibleTextAt < proseQuietMs)
-    ) {
-      return
-    }
-    if (turn1.pendingMirrorCalls.size > 0) {
-      turn1.yieldPendingMirrorCallsForSteer()
-      return
-    }
-    const turn2 = this.newTurn(conv, batch, conv.engineMode ?? 'native', turn1.mirrorNativeTools)
-    turn2.inheritNativeStateFrom(turn1)
-    const sentIds = new Set(
-      batch.map(m => (typeof m.id === 'string' ? m.id : '')).filter(id => id.length > 0),
-    )
-    const gen2 = ++conv.promptGen
-    turn2.promptGen = gen2
-    const handoff: SteerHandoff = {
-      turn: turn2,
-      sentIds,
-      promptGen: gen2,
-      orphanTimer: undefined,
-    }
-    const orphanMs = this.host.steerHandoffOrphanMs ?? DEFAULT_STEER_HANDOFF_ORPHAN_MS
-    handoff.orphanTimer = setTimeout(() => {
-      if (conv.steerHandoff !== handoff) return
-      conv.steerHandoff = undefined
-      if (conv.turn === handoff.turn) {
-        this.dropTurn(conv, 'Unclaimed mid-turn steer handoff expired.')
-      } else {
-        if (conv.sessionId !== undefined) conv.process?.cancel(conv.sessionId)
-        handoff.turn.abandon('Unclaimed mid-turn steer handoff expired.')
+    try {
+      // Re-check liveness after async image resolution.
+      if (
+        this.disposed
+        || conv.turn !== turn1
+        || turn1.finished
+        || turn1.promptEnded
+        || turn1.hasUnsettledParkedCalls()
+        || turn1.steerHandedOff
+        || conv.steerHandoff !== undefined
+        || conv.process !== proc
+        || conv.sessionId !== sessionId
+      ) {
+        return
       }
-    }, orphanMs)
-    handoff.orphanTimer.unref?.()
-    conv.steerHandoff = handoff
-    turn1.steerHandedOff = true
-
-    const p2 = proc.prompt(sessionId, blocks).then(
-      (result) => {
-        if (turn2.promptGen !== gen2) return
-        if (conv.turn === turn2 || conv.steerHandoff === handoff) {
-          turn2.pushDone(result)
-        }
-      },
-      (error: unknown) => {
-        if (turn2.promptGen !== gen2) return
-        // If agy rejected concurrent session/prompt while turn1 is still active,
-        // drop the handoff and fall back cleanly to tool-boundary session/cancel.
-        if (conv.steerHandoff === handoff && conv.turn === turn1 && !turn1.finished) {
-          this.clearSteerHandoffTimer(handoff)
-          conv.steerHandoff = undefined
-          this.host.log.info(
-            `antigravity-acp: concurrent steer prompt rejected (${error instanceof Error ? error.message : String(error)}); falling back to tool-boundary yield`,
-          )
-          this.armToolBoundaryCancel(conv, turn1, proc, sessionId)
+      if (turn1.pendingMirrorCalls.size > 0) {
+        turn1.yieldPendingMirrorCallsForSteer()
+        return
+      }
+      if (turn1.inFlightNativeTools.size === 0 && turn1.lastVisibleTextAt > 0) {
+        const quietFor = Date.now() - turn1.lastVisibleTextAt
+        if (quietFor < proseQuietMs) {
+          // Restore batch at head so ordering stays intact and retry after the quiet window.
+          conv.pendingSteerMessages.unshift(...batch)
+          this.scheduleSteerDispatch(conv, Math.max(10, proseQuietMs - quietFor))
           return
         }
-        if (conv.turn === turn2 || conv.steerHandoff === handoff) {
-          turn2.pushError(mapError(error))
+      }
+      const turn2 = this.newTurn(conv, batch, conv.engineMode ?? 'native', turn1.mirrorNativeTools)
+      turn2.inheritNativeStateFrom(turn1)
+      const sentIds = new Set(
+        batch.map(m => (typeof m.id === 'string' ? m.id : '')).filter(id => id.length > 0),
+      )
+      const sentFingerprints = new Set(batch.map(steerMessageFingerprint))
+      const gen2 = ++conv.promptGen
+      turn2.promptGen = gen2
+      const handoff: SteerHandoff = {
+        turn: turn2,
+        sentIds,
+        sentFingerprints,
+        promptGen: gen2,
+        orphanTimer: undefined,
+      }
+      const orphanMs = this.host.steerHandoffOrphanMs ?? DEFAULT_STEER_HANDOFF_ORPHAN_MS
+      handoff.orphanTimer = setTimeout(() => {
+        if (conv.steerHandoff !== handoff) return
+        conv.steerHandoff = undefined
+        if (conv.turn === handoff.turn) {
+          this.dropTurn(conv, 'Unclaimed mid-turn steer handoff expired.')
+        } else {
+          if (conv.sessionId !== undefined) conv.process?.cancel(conv.sessionId)
+          handoff.turn.abandon('Unclaimed mid-turn steer handoff expired.')
         }
-      },
-    )
-    const prevSettled = conv.promptSettled
-    conv.promptSettled = Promise.allSettled([prevSettled, p2]).then(() => undefined)
+      }, orphanMs)
+      handoff.orphanTimer.unref?.()
+      conv.steerHandoff = handoff
+      turn1.steerHandedOff = true
+
+      const p2 = proc.prompt(sessionId, blocks).then(
+        (result) => {
+          this.settlePromptSuccess(conv, turn2, gen2, result, handoff)
+        },
+        (error: unknown) => {
+          if (turn2.promptGen !== gen2) return
+          // Only fall back to tool-boundary cancel when the CLI explicitly rejected
+          // concurrent `session/prompt` while turn1 is still running; real quota/auth/
+          // network errors must surface directly without cancelling live subagents.
+          if (
+            conv.steerHandoff === handoff
+            && conv.turn === turn1
+            && !turn1.promptEnded
+            && !turn1.finished
+            && isConcurrentPromptRejection(error)
+          ) {
+            this.clearSteerHandoffTimer(handoff)
+            conv.steerHandoff = undefined
+            this.host.log.info(
+              `antigravity-acp: concurrent steer prompt rejected (${error instanceof Error ? error.message : String(error)}); falling back to tool-boundary yield`,
+            )
+            this.armToolBoundaryCancel(conv, turn1, proc, sessionId)
+            return
+          }
+          this.settlePromptError(conv, turn2, gen2, error, handoff)
+        },
+      )
+      const prevSettled = conv.promptSettled
+      conv.promptSettled = Promise.allSettled([prevSettled, p2]).then(() => undefined)
+    } finally {
+      conv.steerDispatching = false
+      if (
+        !this.disposed
+        && conv.pendingSteerMessages.length > 0
+        && conv.steerTimer === undefined
+        && conv.steerHandoff === undefined
+        && conv.turn !== undefined
+        && !conv.turn.steerHandedOff
+        && !conv.turn.finished
+        && !conv.turn.promptEnded
+      ) {
+        this.scheduleSteerDispatch(conv, Math.max(0, this.host.steerCoalesceMs ?? DEFAULT_STEER_COALESCE_MS))
+      }
+    }
   }
 
   /**
@@ -2363,28 +2411,48 @@ export class AntigravityRuntime implements AccountAdmin {
       const handoff = conv.steerHandoff
       this.clearSteerHandoffTimer(handoff)
       conv.steerHandoff = undefined
+      const priorTurn = conv.turn
+      const hasUndeliveredPriorMcp = priorTurn !== undefined
+        && priorTurn !== handoff.turn
+        && priorTurn.hasUnsettledParkedCalls()
       if (
-        conv.sessionId !== undefined
+        !hasUndeliveredPriorMcp
+        && conv.sessionId !== undefined
         && !conv.dirty
         && conv.purpose === MAIN_PURPOSE
         && historyPrefixIntact(conv, systemText, preparedMessages)
         && conv.model === options.model
+        && conv.effort === effort
       ) {
         const known = conv.knownIds as string[]
         const incoming = pendingInput(
           preparedMessages.slice(known.length),
           message => isOwnMessage(message, this.host.config.provider, conv.issuedIds),
         )
-        if (incoming.length > 0) {
+        const incomingIds = new Set<string>(
+          incoming.map(m => (typeof m.id === 'string' ? m.id : '')).filter(id => id.length > 0),
+        )
+        const allSentClaimed = [...handoff.sentIds].every(id => incomingIds.has(id))
+        if (incoming.length > 0 && allSentClaimed) {
           conv.turn = handoff.turn
-          const incomingIds = new Set(
-            incoming.map(m => (typeof m.id === 'string' ? m.id : '')).filter(id => id.length > 0),
-          )
-          conv.pendingSteerMessages = conv.pendingSteerMessages.filter(m => !m.id || !incomingIds.has(m.id))
-          const unsent = incoming.filter(
-            m => (!m.id || !handoff.sentIds.has(m.id))
-              && !(m.role === 'developer' && m.content.length > 0 && m.content.every(b => b.type === 'tool-addition' || b.type === 'tool-removal')),
-          )
+          const incomingFingerprints = new Set(incoming.map(steerMessageFingerprint))
+          conv.pendingSteerMessages = conv.pendingSteerMessages.filter((m) => {
+            if (typeof m.id === 'string' && m.id.length > 0) return !incomingIds.has(m.id)
+            return !incomingFingerprints.has(steerMessageFingerprint(m))
+          })
+          if (conv.pendingSteerMessages.length === 0) {
+            this.clearSteerTimer(conv)
+          } else {
+            this.scheduleSteerDispatch(conv, this.host.steerCoalesceMs ?? DEFAULT_STEER_COALESCE_MS)
+          }
+          const unsent = incoming.filter((m) => {
+            if (m.role === 'developer' && m.content.length > 0 && m.content.every(b => b.type === 'tool-addition' || b.type === 'tool-removal')) {
+              return false
+            }
+            if (m.role === 'user' && !isForegroundSteerMessage(m)) return false
+            if (typeof m.id === 'string' && m.id.length > 0) return !handoff.sentIds.has(m.id)
+            return !handoff.sentFingerprints.has(steerMessageFingerprint(m))
+          })
           const toolDelta = consumeToolDelta(conv, tools)
           if (unsent.length > 0 || toolDelta.length > 0) {
             const extraBlocks = unsent.length > 0
@@ -2392,13 +2460,21 @@ export class AntigravityRuntime implements AccountAdmin {
               : []
             if (toolDelta.length > 0) extraBlocks.unshift({ type: 'text', text: `${toolDelta}\n\n` })
             if (extraBlocks.length > 0) {
-              if (!handoff.turn.finished && this.isTurnLive(handoff.turn)) {
-                this.startPrompt(conv, proc, extraBlocks)
+              if (this.isTurnLive(handoff.turn)) {
+                const turn3 = this.newTurn(conv, preparedMessages, engineMode, mirrorEnabled)
+                turn3.inheritNativeStateFrom(handoff.turn)
+                for (const ev of handoff.turn.drainBufferedVisibleEvents()) turn3.events.push(ev)
+                handoff.turn.steerHandedOff = true
+                conv.turn = turn3
+                this.startConcurrentSteerPrompt(conv, proc, handoff.turn, turn3, extraBlocks)
               } else {
                 // Pre-dispatched turn2 already completed before Step 2 attached;
-                // open a fresh in-place turn for only the unsent delta.
+                // preserve any buffered visible prose and open a fresh in-place turn for the delta.
                 await Promise.race([conv.promptSettled, delay(3_000)])
-                conv.turn = this.newTurn(conv, preparedMessages, engineMode, mirrorEnabled)
+                const turn3 = this.newTurn(conv, preparedMessages, engineMode, mirrorEnabled)
+                turn3.inheritNativeStateFrom(handoff.turn)
+                for (const ev of handoff.turn.drainBufferedVisibleEvents()) turn3.events.push(ev)
+                conv.turn = turn3
                 this.startPrompt(conv, proc, extraBlocks)
               }
             }
@@ -2414,8 +2490,16 @@ export class AntigravityRuntime implements AccountAdmin {
           return
         }
       }
-      conv.turn = handoff.turn
-      this.dropTurn(conv, 'Mid-turn steer handoff superseded by rewritten history or model change.')
+      if (hasUndeliveredPriorMcp) {
+        // An MCP call parked on `priorTurn` must receive its DSH tool result; drop only the premature handoff.
+        handoff.turn.abandon('Mid-turn steer handoff deferred to deliver pending MCP tool results.')
+      } else {
+        if (priorTurn !== undefined && priorTurn !== handoff.turn) {
+          priorTurn.abandon('Mid-turn steer handoff superseded by rewritten history or model change.')
+        }
+        conv.turn = handoff.turn
+        this.dropTurn(conv, 'Mid-turn steer handoff superseded by rewritten history or model change.')
+      }
     }
 
     if (conv.turn !== undefined && (conv.turn.pendingCalls.size > 0 || conv.turn.pendingMirrorCalls.size > 0)) {
@@ -2534,7 +2618,7 @@ export class AntigravityRuntime implements AccountAdmin {
       // replayed verbatim; a session whose recorded blocks were incremental gets a
       // full history replay instead, so escaping the poisoned session never loses
       // the conversation that session was already carrying.
-      const replayEscaped = state.blocksAreReplay !== true && original.length > 0
+      const replayEscaped = state.blocksAreReplay !== true
       await this.resetSession(conv)
       const plan = replayEscaped
         ? planPrompt(conv, system, reanswerMessages, this.host.config.provider)
@@ -2803,6 +2887,7 @@ export class AntigravityRuntime implements AccountAdmin {
       turn: undefined,
       pendingSteerMessages: [],
       steerTimer: undefined,
+      steerDispatching: false,
       steerHandoff: undefined,
       backgroundSubagentActive: false,
       dirty: false,
@@ -2955,9 +3040,10 @@ export class AntigravityRuntime implements AccountAdmin {
       if (conv.process !== proc) continue
       const crashedMidTurn = conv.turn !== undefined && !conv.turn.finished
       this.clearSteerState(conv, `Antigravity ACP process exited: ${error.message}`)
+      conv.backgroundSubagentActive = false
       if (crashedMidTurn) {
         this.sessions.forget(conv.dshSessionId)
-        conv.turn?.events.push({ kind: 'error', error: new LlmError(labeled('TRANSPORT', `Antigravity ACP process exited: ${error.message}`), 'TRANSPORT') })
+        conv.turn?.pushError(new LlmError(labeled('TRANSPORT', `Antigravity ACP process exited: ${error.message}`), 'TRANSPORT'))
       } else {
         this.persistConversation(conv)
       }
@@ -3122,34 +3208,91 @@ export class AntigravityRuntime implements AccountAdmin {
     conv.dirty = false
   }
 
+  private settlePromptSuccess(
+    conv: Conversation,
+    turn: AcpTurn,
+    generation: number,
+    result: AcpPromptResult,
+    handoff?: SteerHandoff,
+  ): void {
+    if (turn.promptGen !== generation) return
+    turn.promptEnded = true
+    if (conv.turn === turn || (handoff !== undefined && conv.steerHandoff === handoff)) {
+      turn.pushDone(result)
+      if (conv.turn === turn && turn.steerHandedOff && conv.steerHandoff !== undefined) {
+        conv.turn = conv.steerHandoff.turn
+      }
+    }
+  }
+
+  private settlePromptError(
+    conv: Conversation,
+    turn: AcpTurn,
+    generation: number,
+    error: unknown,
+    handoff?: SteerHandoff,
+  ): void {
+    if (turn.promptGen !== generation) return
+    turn.promptEnded = true
+    if (conv.turn === turn || (handoff !== undefined && conv.steerHandoff === handoff)) {
+      // Per ACP v1 cancellation spec, a cancelled prompt may reject with JSON-RPC -32800
+      // instead of resolving `{ stopReason: 'cancelled' }`.
+      if (turn.steerHandedOff && isAcpCancelError(error)) {
+        turn.pushDone({ stopReason: 'cancelled' })
+        if (conv.turn === turn && conv.steerHandoff !== undefined) {
+          conv.turn = conv.steerHandoff.turn
+        }
+        return
+      }
+      turn.pushError(mapError(error))
+    }
+  }
+
   private startPrompt(conv: Conversation, proc: AcpProcess, blocks: AcpPromptBlock[]): void {
     const turn = conv.turn as AcpTurn
     const generation = ++conv.promptGen
     turn.promptGen = generation
+    turn.promptEnded = false
     const p = proc.prompt(conv.sessionId as string, blocks).then(
-      (result) => {
-        if (turn.promptGen !== generation) return
-        if (conv.turn === turn) {
-          turn.pushDone(result)
-          if (turn.steerHandedOff && conv.steerHandoff !== undefined) {
-            conv.turn = conv.steerHandoff.turn
-          }
-        }
-      },
-      (error: unknown) => {
-        if (turn.promptGen !== generation) return
-        if (conv.turn === turn) {
-          turn.pushError(mapError(error))
-        }
-      },
+      result => this.settlePromptSuccess(conv, turn, generation, result),
+      (error: unknown) => this.settlePromptError(conv, turn, generation, error),
     )
     conv.promptSettled = p.then(() => undefined, () => undefined)
+  }
+
+  private waitForNativeToolsOrEscape(
+    turn: AcpTurn,
+    prevSettled: Promise<void>,
+    timeoutMs = 30_000,
+  ): Promise<void> {
+    if (turn.abandoned || turn.inFlightNativeTools.size === 0) return Promise.resolve()
+    return new Promise<void>((resolve) => {
+      let done = false
+      const prevCb = turn.onNativeToolSettled
+      const offAbandon = turn.onAbandon(() => finish())
+      const timer = setTimeout(() => finish(), timeoutMs)
+      timer.unref?.()
+      const finish = () => {
+        if (done) return
+        done = true
+        clearTimeout(timer)
+        offAbandon()
+        if (turn.onNativeToolSettled === onSettled) turn.onNativeToolSettled = prevCb
+        resolve()
+      }
+      const onSettled = () => {
+        prevCb?.()
+        finish()
+      }
+      turn.onNativeToolSettled = onSettled
+      void prevSettled.then(finish, finish)
+    })
   }
 
   /**
    * Dispatch a concurrent `session/prompt` on `nextTurn` while `previousTurn`'s
    * prompt is still running on `agy`. Falls back to tool-boundary `session/cancel`
-   * + in-place resend if the CLI rejects concurrent prompts.
+   * + in-place resend ONLY when the CLI explicitly rejects concurrent prompts.
    */
   private startConcurrentSteerPrompt(
     conv: Conversation,
@@ -3161,42 +3304,55 @@ export class AntigravityRuntime implements AccountAdmin {
     const sessionId = conv.sessionId as string
     const generation = ++conv.promptGen
     nextTurn.promptGen = generation
+    nextTurn.promptEnded = false
     const prevSettled = conv.promptSettled
     const p2 = proc.prompt(sessionId, blocks).then(
-      (result) => {
-        if (nextTurn.promptGen !== generation) return
-        if (conv.turn === nextTurn) {
-          nextTurn.pushDone(result)
-          if (nextTurn.steerHandedOff && conv.steerHandoff !== undefined) {
-            conv.turn = conv.steerHandoff.turn
-          }
-        }
-      },
+      result => this.settlePromptSuccess(conv, nextTurn, generation, result),
       async (error: unknown) => {
         if (nextTurn.promptGen !== generation) return
-        if (conv.turn === nextTurn && !previousTurn.finished) {
+        if (
+          conv.turn === nextTurn
+          && !previousTurn.promptEnded
+          && !previousTurn.finished
+          && isConcurrentPromptRejection(error)
+        ) {
           this.host.log.info(
             `antigravity-acp: concurrent mirror-steer prompt rejected (${error instanceof Error ? error.message : String(error)}); falling back to tool-boundary cancel`,
           )
-          if (nextTurn.inFlightNativeTools.size > 0) {
+          // Suppress stale `previousTurn` text/thought chunks while waiting for its tools to settle and cancel.
+          nextTurn.suppressIncomingUpdates = true
+          try {
+            await this.waitForNativeToolsOrEscape(nextTurn, prevSettled)
+            if (this.disposed || conv.turn !== nextTurn || conv.sessionId !== sessionId || nextTurn.finished || nextTurn.abandoned) {
+              nextTurn.promptEnded = true
+              return
+            }
+            proc.cancel(sessionId)
             await new Promise<void>((resolve) => {
-              const prevCb = nextTurn.onNativeToolSettled
-              nextTurn.onNativeToolSettled = () => {
-                prevCb?.()
+              let settled = false
+              const done = () => {
+                if (settled) return
+                settled = true
+                clearTimeout(timer)
+                offAbandon()
                 resolve()
               }
+              const timer = setTimeout(done, 5_000)
+              timer.unref?.()
+              const offAbandon = nextTurn.onAbandon(done)
+              void prevSettled.then(done, done)
             })
+            if (this.disposed || conv.turn !== nextTurn || conv.sessionId !== sessionId || nextTurn.finished || nextTurn.abandoned) {
+              nextTurn.promptEnded = true
+              return
+            }
+          } finally {
+            nextTurn.suppressIncomingUpdates = false
           }
-          if (this.disposed || conv.turn !== nextTurn || conv.sessionId !== sessionId) return
-          proc.cancel(sessionId)
-          await Promise.race([prevSettled, delay(5_000)])
-          if (this.disposed || conv.turn !== nextTurn || conv.sessionId !== sessionId) return
           this.startPrompt(conv, proc, blocks)
           return
         }
-        if (conv.turn === nextTurn) {
-          nextTurn.pushError(mapError(error))
-        }
+        this.settlePromptError(conv, nextTurn, generation, error)
       },
     )
     conv.promptSettled = Promise.allSettled([prevSettled, p2]).then(() => undefined)
@@ -3257,6 +3413,7 @@ export class AntigravityRuntime implements AccountAdmin {
    */
   private async readGenStepSample(
     conv: Conversation,
+    owner: AcpTurn | undefined,
     dbPath: string,
     model: string,
     effort: Effort,
@@ -3272,7 +3429,7 @@ export class AntigravityRuntime implements AccountAdmin {
     // no step behind it, and its row must never be read a second time.
     conv.genMetaCursor = batch.maxIdx
     if (batch.calls === 0) return undefined
-    conv.turn?.stageStepUsage(batch)
+    owner?.stageStepUsage(batch)
     return conv.health.observeGenBatchHealth(model, effort, batch, options.isToolStep, options.isInterceptable ?? options.isToolStep)
   }
 
@@ -3283,11 +3440,12 @@ export class AntigravityRuntime implements AccountAdmin {
    * pre-send context estimate. Each table is counted in its own coordinates (the two
    * `idx` columns are unrelated), so a gap is found by count and reported once.
    * @param conv - the conversation whose turn just ended.
+   * @param owner - the turn being finalized (avoid misattributing to a newer handoff turn).
    * @param dbPath - path to its session DB.
    * @param model - model that produced the steps.
    * @param effort - resolved reasoning effort.
    */
-  private reconcileTurnUsage(conv: Conversation, dbPath: string, model: string, effort: Effort): void {
+  private reconcileTurnUsage(conv: Conversation, owner: AcpTurn | undefined, dbPath: string, model: string, effort: Effort): void {
     const stepsDone = readModelStepsAfter(dbPath, -1)?.calls ?? 0
     const genBilled = readGenUsageAfter(dbPath, -1)?.calls ?? 0
     const missing = stepsDone - genBilled - conv.backfilledSteps
@@ -3295,7 +3453,7 @@ export class AntigravityRuntime implements AccountAdmin {
     const gap = readModelStepTail(dbPath, missing)
     if (gap === undefined) return
     conv.backfilledSteps += gap.calls
-    conv.turn?.stageStepUsage(gap)
+    owner?.stageStepUsage(gap)
     conv.health.observeStepBatchHealth(model, effort, gap)
     this.host.log.warn(
       `antigravity-acp: usage-gap ${basename(dbPath)}: back-filled ${gap.usage.totalTokens ?? 0} tokens from ${gap.calls} completed step(s) that gen_metadata never billed (${stepsDone} steps, ${genBilled} billed generations)`,
@@ -3322,11 +3480,19 @@ export class AntigravityRuntime implements AccountAdmin {
         holdZeroThoughtText,
         backgroundQuietCommitMs: this.host.backgroundQuietCommitMs ?? DEFAULT_BACKGROUND_QUIET_COMMIT_MS,
         shouldCommitBackgroundWait: () => conv.backgroundSubagentActive,
-        continuePrompt: () => proc.prompt(conv.sessionId as string, [{ type: 'text', text: CONTINUE_PROMPT }]),
-        continueAfterPermissionDenial: denials => proc.prompt(
-          conv.sessionId as string,
-          [{ type: 'text', text: formatPermissionDenialContinuation(denials, conv.sessionCwd) }],
-        ),
+        continuePrompt: () => {
+          const p = proc.prompt(conv.sessionId as string, [{ type: 'text', text: CONTINUE_PROMPT }])
+          conv.promptSettled = Promise.allSettled([conv.promptSettled, p]).then(() => undefined)
+          return p
+        },
+        continueAfterPermissionDenial: (denials) => {
+          const p = proc.prompt(
+            conv.sessionId as string,
+            [{ type: 'text', text: formatPermissionDenialContinuation(denials, conv.sessionCwd) }],
+          )
+          conv.promptSettled = Promise.allSettled([conv.promptSettled, p]).then(() => undefined)
+          return p
+        },
         cancel: () => {
           if (conv.sessionId !== undefined) proc.cancel(conv.sessionId)
         },
@@ -3342,7 +3508,7 @@ export class AntigravityRuntime implements AccountAdmin {
           if (this.usageSource(conv, dbPath) !== 'gen') return 'ok'
           // The merged read both reports this step's usage and judges its route, so
           // the answer is refused before the usage chunk is ever produced.
-          const verdict = await this.readGenStepSample(conv, dbPath, options.model, effort, {
+          const verdict = await this.readGenStepSample(conv, turn, dbPath, options.model, effort, {
             isToolStep: false,
             isInterceptable: false,
           })
@@ -3388,12 +3554,12 @@ export class AntigravityRuntime implements AccountAdmin {
           // A tool step already read its generation in the gate and a text step in the
           // end-of-turn check; reading again would only find an empty cursor.
           if (!turn.hasStagedUsage()) {
-            await this.readGenStepSample(conv, dbPath, options.model, effort, { isToolStep: false, isInterceptable: false })
+            await this.readGenStepSample(conv, turn, dbPath, options.model, effort, { isToolStep: false, isInterceptable: false })
           }
           if (sampleOptions.final) {
             // Last step of the ACP turn: the only point where a tail `gen_metadata`
             // never billed can still be reported inside this step's usage.
-            this.reconcileTurnUsage(conv, dbPath, options.model, effort)
+            this.reconcileTurnUsage(conv, turn, dbPath, options.model, effort)
           }
           const staged = turn.takeStepUsage()
           if (staged === undefined) return undefined
@@ -3408,10 +3574,10 @@ export class AntigravityRuntime implements AccountAdmin {
       }
     } catch (error) {
       if (isReanswerFailure(error)) {
-        // A degraded step keeps its ACP session: only the answer was refused.
-        // Nothing is persisted or forgotten, so the harness retry re-asks the
-        // identical request and the plugin can re-answer in place.
-        this.clearSteerState(conv)
+        // A degraded step keeps its ACP session unless a concurrent steer prompt
+        // already polluted the session; cancel any in-flight steer handoff cleanly.
+        if (conv.steerHandoff !== undefined) conv.reanswer.freshSession = true
+        this.clearSteerState(conv, 'The active step was refused for re-answer.')
         conv.promptGen++
         turn.promptGen++
         conv.reportedToolCalls.clear()
@@ -3421,6 +3587,7 @@ export class AntigravityRuntime implements AccountAdmin {
         throw error
       }
       this.clearSteerState(conv, 'The active step failed.')
+      conv.backgroundSubagentActive = false
       conv.reportedToolCalls.clear()
       if (conv.turn === turn) conv.turn = undefined
       conv.dirty = true
@@ -3433,6 +3600,7 @@ export class AntigravityRuntime implements AccountAdmin {
     }
     if (finishKind === 'aborted') {
       this.clearSteerState(conv, 'The harness cancelled this request.')
+      conv.backgroundSubagentActive = false
       await turnSettled(turn, 5_000)
       conv.dirty = true
       this.sessions.forget(conv.dshSessionId)
@@ -3474,10 +3642,11 @@ export class AntigravityRuntime implements AccountAdmin {
     mirrorEnabled: boolean,
   ): Promise<boolean> {
     const turn = conv.turn as AcpTurn
+    const sessionId = conv.sessionId
     const expectedTotal = turn.pendingCalls.size + turn.pendingMirrorCalls.size
     if (expectedTotal === 0) return false
     const mcpResults = new Map<string, Extract<RequestMessage, { role: 'tool' }>>()
-    let matchedMirror = 0
+    const matchedMirror = new Set<string>()
     let last = -1
     messages.forEach((message, index) => {
       if (message.role !== 'tool') return
@@ -3485,11 +3654,11 @@ export class AntigravityRuntime implements AccountAdmin {
         mcpResults.set(message.toolCallId, message)
         last = Math.max(last, index)
       } else if (turn.pendingMirrorCalls.has(message.toolCallId)) {
-        matchedMirror++
+        matchedMirror.add(message.toolCallId)
         last = Math.max(last, index)
       }
     })
-    if (mcpResults.size !== turn.pendingCalls.size || matchedMirror !== turn.pendingMirrorCalls.size) return false
+    if (mcpResults.size !== turn.pendingCalls.size || matchedMirror.size !== turn.pendingMirrorCalls.size) return false
     const extras = messages.slice(last + 1)
     if (extras.some(m => m.role === 'assistant' || m.role === 'tool')) return false
     turn.pendingMirrorCalls.clear()
@@ -3513,27 +3682,42 @@ export class AntigravityRuntime implements AccountAdmin {
     const steerIds = new Set(
       steerExtras.map(m => (typeof m.id === 'string' ? m.id : '')).filter(id => id.length > 0),
     )
-    if (steerIds.size > 0) {
-      conv.pendingSteerMessages = conv.pendingSteerMessages.filter(m => !m.id || !steerIds.has(m.id))
-      if (conv.pendingSteerMessages.length === 0) this.clearSteerTimer(conv)
-    }
+    const steerFingerprints = new Set(steerExtras.map(steerMessageFingerprint))
+    conv.pendingSteerMessages = conv.pendingSteerMessages.filter((m) => {
+      if (typeof m.id === 'string' && m.id.length > 0) return !steerIds.has(m.id)
+      return !steerFingerprints.has(steerMessageFingerprint(m))
+    })
+    if (conv.pendingSteerMessages.length === 0) this.clearSteerTimer(conv)
     const extraBlocks = steerExtras.length > 0
       ? await inputPrompt(steerExtras, this.host.readImage, { omitPureToolUpdates: true, cloak: promptCloak })
       : []
+    // Re-check liveness after async image resolution.
+    if (this.disposed || conv.turn !== turn || conv.process !== proc || conv.sessionId !== sessionId) {
+      return false
+    }
     if (toolDelta.length > 0) extraBlocks.unshift({ type: 'text', text: `${toolDelta}\n\n` })
     if (extraBlocks.length === 0) {
       return !turn.finished || turn.events.size > 0
     }
-    if (!turn.finished && this.isTurnLive(turn)) {
+    if (this.isTurnLive(turn)) {
       const turn2 = this.newTurn(conv, messages, engineMode, mirrorEnabled)
       turn2.inheritNativeStateFrom(turn)
+      for (const ev of turn.drainBufferedVisibleEvents()) turn2.events.push(ev)
       turn.steerHandedOff = true
       conv.turn = turn2
       this.startConcurrentSteerPrompt(conv, proc, turn, turn2, extraBlocks)
       return true
     }
+    // Previous ACP prompt already settled before Step N+1 attached; preserve any
+    // buffered thought/text events from `turn` so visible prose is never dropped.
     await Promise.race([conv.promptSettled, delay(3_000)])
-    conv.turn = this.newTurn(conv, messages, engineMode, mirrorEnabled)
+    if (this.disposed || conv.turn !== turn || conv.process !== proc || conv.sessionId !== sessionId) {
+      return false
+    }
+    const turn2 = this.newTurn(conv, messages, engineMode, mirrorEnabled)
+    turn2.inheritNativeStateFrom(turn)
+    for (const ev of turn.drainBufferedVisibleEvents()) turn2.events.push(ev)
+    conv.turn = turn2
     if (conv.sessionId !== undefined) this.pinUsageCursors(conv, sessionDbPath(slot.layout.geminiDir, conv.sessionId))
     this.startPrompt(conv, proc, extraBlocks)
     return true
@@ -3571,27 +3755,43 @@ export class AntigravityRuntime implements AccountAdmin {
     )
     const extraText = nonPureExtras.length > 0 ? renderTranscript(nonPureExtras, promptCloak) : ''
     const toolDelta = consumeToolDelta(conv, tools)
-    const suffix = [toolDelta, extraText].filter(Boolean).join('\n\n')
-    const pending = [...turn.pendingCalls.values()]
-    turn.pendingCalls.clear()
-    if (turn.finished || !this.isTurnLive(turn)) {
-      const transcript = renderTranscript(pending.map(call => results!.get(call.id) as RequestMessage), promptCloak)
-      conv.reportedToolCalls.clear()
-      conv.turn = this.newTurn(conv, messages, conv.engineMode ?? 'bridge', mirrorEnabled)
-      if (conv.sessionId !== undefined) this.pinUsageCursors(conv, sessionDbPath(slot.layout.geminiDir, conv.sessionId))
-      this.startPrompt(conv, proc, [{ type: 'text', text: `${transcript}${suffix ? `\n\n${suffix}` : ''}\n\nContinue the task with these tool results.` }])
-      return true
-    }
-    const extraImages: BridgeContent[] = []
+    const extraImages: Array<Extract<BridgeContent, { type: 'image' }>> = []
+    const unavailableImageNotes: string[] = []
     if (this.host.canReadImages()) {
       for (const extra of nonPureExtras) {
         if (extra.role !== 'user') continue
         for (const block of extra.content) {
           if (block.type !== 'image' || block.offloaded === true) continue
-          const resolved = await this.host.readImage(block)
-          if (resolved !== undefined) extraImages.push({ type: 'image', data: resolved.data, mimeType: resolved.mimeType })
+          try {
+            const resolved = await this.host.readImage(block)
+            if (resolved !== undefined) {
+              extraImages.push({ type: 'image', data: resolved.data, mimeType: resolved.mimeType })
+            } else {
+              unavailableImageNotes.push(`[image ${block.attachment.attachmentId} unavailable]`)
+            }
+          } catch (error) {
+            this.host.log.warn(`antigravity-acp: failed to read steered image ${block.attachment.attachmentId}: ${error instanceof Error ? error.message : String(error)}`)
+            unavailableImageNotes.push(`[image ${block.attachment.attachmentId} unavailable]`)
+          }
         }
       }
+    }
+    const suffix = [toolDelta, extraText, ...unavailableImageNotes].filter(Boolean).join('\n\n')
+    const pending = [...turn.pendingCalls.values()]
+    turn.pendingCalls.clear()
+    if (turn.finished || !this.isTurnLive(turn)) {
+      const transcript = renderTranscript(pending.map(call => results!.get(call.id) as RequestMessage), promptCloak)
+      conv.reportedToolCalls.clear()
+      const nextTurn = this.newTurn(conv, messages, conv.engineMode ?? 'bridge', mirrorEnabled)
+      for (const ev of turn.drainBufferedVisibleEvents()) nextTurn.events.push(ev)
+      conv.turn = nextTurn
+      if (conv.sessionId !== undefined) this.pinUsageCursors(conv, sessionDbPath(slot.layout.geminiDir, conv.sessionId))
+      const replayBlocks: AcpPromptBlock[] = [
+        { type: 'text', text: `${transcript}${suffix ? `\n\n${suffix}` : ''}\n\nContinue the task with these tool results.` },
+        ...extraImages.map(img => ({ type: 'image' as const, data: img.data, mimeType: img.mimeType })),
+      ]
+      this.startPrompt(conv, proc, replayBlocks)
+      return true
     }
     for (const [index, call] of pending.entries()) {
       const message = results.get(call.id) as Extract<RequestMessage, { role: 'tool' }>
@@ -3606,8 +3806,7 @@ export class AntigravityRuntime implements AccountAdmin {
   }
 
   private isTurnLive(turn: AcpTurn): boolean {
-    const head = turn.events.peek()
-    return head?.kind !== 'done' && head?.kind !== 'error'
+    return !turn.finished && !turn.promptEnded
   }
 
   /**
@@ -3642,6 +3841,7 @@ export class AntigravityRuntime implements AccountAdmin {
   /** Abandon the live turn and end any in-flight step with a retryable `TRANSPORT` failure. */
   private dropTurn(conv: Conversation, reason: string): void {
     this.clearSteerState(conv, reason)
+    conv.backgroundSubagentActive = false
     const turn = conv.turn
     if (turn === undefined) return
     turn.steerCancelPending = false
@@ -3649,7 +3849,7 @@ export class AntigravityRuntime implements AccountAdmin {
     if (!turn.finished && conv.sessionId !== undefined) conv.process?.cancel(conv.sessionId)
     turn.abandon(reason)
     if (!turn.finished) {
-      turn.events.push({ kind: 'error', error: new LlmError(labeled('TRANSPORT', reason), 'TRANSPORT') })
+      turn.pushError(new LlmError(labeled('TRANSPORT', reason), 'TRANSPORT'))
     }
     conv.turn = undefined
     conv.dirty = true
@@ -3808,7 +4008,7 @@ export class AntigravityRuntime implements AccountAdmin {
     try {
       // The merged read judges the generation that is about to run this tool call and
       // stages its usage for the step that ends when the call is handed over.
-      verdict = await this.readGenStepSample(conv, dbPath, model, effort, { isToolStep: true })
+      verdict = await this.readGenStepSample(conv, conv.turn, dbPath, model, effort, { isToolStep: true })
     } finally {
       unlock()
     }
@@ -4325,10 +4525,47 @@ function messageIds(messages: readonly RequestMessage[]): string[] {
   return messages.map(m => m.id ?? '')
 }
 
+function steerMessageFingerprint(message: RequestMessage): string {
+  if (typeof message.id === 'string' && message.id.length > 0) return `id:${message.id}`
+  return `fp:${digest(`${message.role}|${renderTranscript([message], false)}`)}`
+}
+
+/** Whether a `session/prompt` error indicates ACP cancellation (`-32800` or cancelled text). */
+function isAcpCancelError(error: unknown): boolean {
+  if (error instanceof JsonRpcRemoteError && error.rpc.code === -32800) return true
+  const message = error instanceof Error ? error.message : String(error ?? '')
+  return /\bcancel(?:led|ed)\b|-32800/i.test(message)
+}
+
+/**
+ * Whether a concurrent `session/prompt` rejection is a concurrency/busy refusal
+ * (safe to fall back to tool-boundary `session/cancel`) rather than a real quota,
+ * auth, verification, network, or upstream server error.
+ */
+function isConcurrentPromptRejection(error: unknown): boolean {
+  if (error instanceof JsonRpcClosedError) return false
+  if (isVerificationFailure(error)) return false
+  if (isAcpCancelError(error)) return false
+  const mapped = mapError(error)
+  const code = failureCode(mapped)
+  if (
+    code === 'AUTH'
+    || code === 'QUOTA'
+    || code === 'RATE_LIMIT'
+    || code === 'CONTEXT_WINDOW_EXCEEDED'
+    || code === 'TIMEOUT'
+    || code === 'TRANSPORT'
+  ) {
+    return false
+  }
+  const message = error instanceof Error ? error.message : String(error ?? '')
+  return /busy|concurrent|already\s+(?:in\s+progress|running|active|prompt)|in\s+progress|active\s+(?:turn|prompt)|not\s+idle|invalid\s+state/i.test(message)
+}
+
 function turnSettled(turn: AcpTurn, timeoutMs: number): Promise<void> {
   const deadline = Date.now() + timeoutMs
   return (async () => {
-    while ((turn.events.size > 0 || !turn.finished) && Date.now() < deadline) {
+    while ((turn.events.size > 0 || (!turn.finished && !turn.promptEnded)) && Date.now() < deadline) {
       const head = turn.events.peek()
       if (head?.kind === 'done' || head?.kind === 'error') return
       await delay(100)

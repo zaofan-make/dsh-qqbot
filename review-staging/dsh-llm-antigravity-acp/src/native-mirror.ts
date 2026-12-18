@@ -189,9 +189,16 @@ export function createNativeMirrorTool(
       const args = parseMirrorArgs(rawArgs)
       if (args.tool === NATIVE_WAIT_TOOL_NAME) {
         const text = result.content.find(b => b.type === 'text')?.text ?? ''
-        const title = /interjection/i.test(text)
-          ? 'agy · interjection received, advancing step'
-          : 'agy · background subagent resumed'
+        let title = 'agy · background subagent resumed'
+        if (/interjection/i.test(text)) {
+          title = 'agy · interjection received, advancing step'
+        } else if (result.isError || /\b(?:failed|error)\b/i.test(text)) {
+          title = 'agy · background wait failed'
+        } else if (/\bcancel(?:led|ed)?\b|\babort(?:ed)?\b/i.test(text)) {
+          title = 'agy · background wait cancelled'
+        } else if (/\bcompleted\b/i.test(text)) {
+          title = 'agy · background task completed'
+        }
         return { card: 'generic', title, content: result.content }
       }
       return { card: 'generic', content: result.content }
@@ -223,7 +230,8 @@ export function createNativeMirrorRegistry(
   return {
     get(name: string, scope?: unknown): MirrorToolDefinition | undefined {
       if (name !== tool.name) return undefined
-      if (scope !== undefined && scope !== null && !isEnabled()) return undefined
+      // Keep `get()` resolving while provider matches (even if live-toggled off
+      // mid-step) so in-flight calls and history replay never fail as UNKNOWN_TOOL.
       return scopeMatchesProvider(scope, provider) ? tool : undefined
     },
     getAll(scope?: unknown): readonly MirrorToolDefinition[] {
