@@ -1,0 +1,378 @@
+/**
+ * menu-seed + switch-watch + silentOnly 综合回归测试（2026-12-18）
+ */
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import { mkdtempSync, rmSync, existsSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  DEFAULT_C2C_MENU_SWITCHES,
+  SEED_SWITCH_NO_WAKE,
+  SEED_SWITCH_WEB_SEARCH,
+  maybeSeedDefaultPrivateMenu,
+  type MenuSeedApiLike,
+} from './menu-seed.js';
+import { handleInbound } from '../transport/inbound.js';
+import type { MenuConfig, MenuItem } from '../api/group-admin.js';
+
+const tmpDirs: string[] = [];
+function makeTmpDir(): string {
+  const d = mkdtempSync(join(tmpdir(), 'qqbot-menu-seed-'));
+  tmpDirs.push(d);
+  return d;
+}
+
+afterEach(() => {
+  while (tmpDirs.length > 0) {
+    const d = tmpDirs.pop()!;
+    try { rmSync(d, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+});
+
+describe('maybeSeedDefaultPrivateMenu — 连接成功自动铺设私聊默认开关菜单', () => {
+  it('全新机器人（GET 返回 {}）→ 写入 2 个默认开关，二次启动零网络请求不再重复配置', async () => {
+    const dataRoot = makeTmpDir();
+    let putBody: MenuConfig | undefined;
+    const getMenu = vi.fn(async () => ({ ok: true as const, data: {} }));
+    const updateMenu = vi.fn(async (m: MenuConfig) => {
+      putBody = m;
+      return { ok: true as const, data: { version: 1 } };
+    });
+    const api: MenuSeedApiLike = { getMenu, updateMenu };
+
+    const r1 = await maybeSeedDefaultPrivateMenu({ appId: '1900001', dataRoot, api });
+    expect(r1).toEqual({
+      outcome: 'seeded',
+      addedIds: [SEED_SWITCH_NO_WAKE, SEED_SWITCH_WEB_SEARCH],
+      existingCount: 0,
+    });
+    expect(getMenu).toHaveBeenCalledTimes(1);
+    expect(updateMenu).toHaveBeenCalledTimes(1);
+    expect(putBody?.items).toEqual([...DEFAULT_C2C_MENU_SWITCHES]);
+
+    // 即使后续用户把菜单清空了，本地一次生效标记仍拦截（不发任何网络请求）
+    const r2 = await maybeSeedDefaultPrivateMenu({ appId: '1900001', dataRoot, api });
+    expect(r2).toEqual({ outcome: 'already-seeded-local' });
+    expect(getMenu).toHaveBeenCalledTimes(1);
+    expect(updateMenu).toHaveBeenCalledTimes(1);
+
+    // 同一 dataRoot 下不同 appId 互不影响
+    const rOther = await maybeSeedDefaultPrivateMenu({ appId: '1900002', dataRoot, api });
+    expect(rOther.outcome).toBe('seeded');
+    expect(getMenu).toHaveBeenCalledTimes(2);
+  });
+
+  it('已有用户菜单未满（3 项 / 9 项）→ 完整保留原有项，仅追加剩余槽位能放下的开关', async () => {
+    const dataRoot = makeTmpDir();
+    const userItems3: MenuItem[] = [
+      { name: '帮助', type: 'send_message', send_message: '/help' },
+      { name: '官网', type: 'link', link: 'https://example.com' },
+      { name: '状态', type: 'send_message', send_message: '/status' },
+    ];
+    let saved3: MenuItem[] = [];
+    const r3 = await maybeSeedDefaultPrivateMenu({
+      appId: '1900010',
+      dataRoot,
+      api: {
+        getMenu: vi.fn(async () => ({ ok: true as const, data: { version: 3, menu: { items: userItems3 } } })),
+        updateMenu: vi.fn(async (m) => { saved3 = m.items; return { ok: true as const, data: { version: 4 } }; }),
+      },
+    });
+    expect(r3).toEqual({ outcome: 'seeded', addedIds: [SEED_SWITCH_NO_WAKE, SEED_SWITCH_WEB_SEARCH], existingCount: 3 });
+    expect(saved3).toHaveLength(5);
+    expect(saved3.slice(0, 3)).toEqual(userItems3);
+
+    // 已有 9 项 → 只剩 1 槽位 → 只追加第 1 项（不唤醒AI），总长不超过 10
+    const userItems9: MenuItem[] = Array.from({ length: 9 }, (_, i) => ({
+      name: `项${i + 1}`,
+      type: 'send_message' as const,
+      send_message: `/c${i + 1}`,
+    }));
+    let saved9: MenuItem[] = [];
+    const r9 = await maybeSeedDefaultPrivateMenu({
+      appId: '1900011',
+      dataRoot,
+      api: {
+        getMenu: vi.fn(async () => ({ ok: true as const, data: { version: 5, menu: { items: userItems9 } } })),
+        updateMenu: vi.fn(async (m) => { saved9 = m.items; return { ok: true as const, data: { version: 6 } }; }),
+      },
+    });
+    expect(r9).toEqual({ outcome: 'seeded', addedIds: [SEED_SWITCH_NO_WAKE], existingCount: 9 });
+    expect(saved9).toHaveLength(10);
+    expect(saved9[9]?.switch?.switch_id).toBe(SEED_SWITCH_NO_WAKE);
+  });
+
+  it('菜单已满（10 项）→ 不调用 PUT，记录一次生效状态', async () => {
+    const dataRoot = makeTmpDir();
+    const fullItems: MenuItem[] = Array.from({ length: 10 }, (_, i) => ({
+      name: `满${i + 1}`,
+      type: 'send_message' as const,
+      send_message: `/f${i + 1}`,
+    }));
+    const updateMenu = vi.fn(async () => ({ ok: true as const, data: { version: 2 } }));
+    const r = await maybeSeedDefaultPrivateMenu({
+      appId: '1900020',
+      dataRoot,
+      api: {
+        getMenu: vi.fn(async () => ({ ok: true as const, data: { version: 1, menu: { items: fullItems } } })),
+        updateMenu,
+      },
+    });
+    expect(r).toEqual({ outcome: 'full', existingCount: 10 });
+    expect(updateMenu).not.toHaveBeenCalled();
+
+    // 再次调用直接走本地标记
+    const r2 = await maybeSeedDefaultPrivateMenu({
+      appId: '1900020',
+      dataRoot,
+      api: {
+        getMenu: vi.fn(async () => ({ ok: true as const, data: {} })),
+        updateMenu,
+      },
+    });
+    expect(r2).toEqual({ outcome: 'already-seeded-local' });
+  });
+
+  it('跨设备防重复：无本地标记但线上菜单非空且已含插件开关 ID（哪怕只剩其一）→ 跳过 PUT 并补记本地状态', async () => {
+    const dataRoot = makeTmpDir();
+    const updateMenu = vi.fn(async () => ({ ok: true as const, data: { version: 2 } }));
+    const existing: MenuItem[] = [
+      { name: '帮助', type: 'send_message', send_message: '/help' },
+      { name: '不唤醒AI', type: 'switch', switch: { switch_id: SEED_SWITCH_NO_WAKE, default: false } },
+    ];
+    const r = await maybeSeedDefaultPrivateMenu({
+      appId: '1900030',
+      dataRoot,
+      api: {
+        getMenu: vi.fn(async () => ({ ok: true as const, data: { version: 2, menu: { items: existing } } })),
+        updateMenu,
+      },
+    });
+    expect(r).toEqual({ outcome: 'already-present', existingCount: 2 });
+    expect(updateMenu).not.toHaveBeenCalled();
+    expect(existsSync(join(dataRoot, '.qqbot', 'menu-seed-state.json'))).toBe(true);
+  });
+
+  it('GET 失败或返回结构异常（如 menu 为数组）→ 不覆盖也不记本地完成标记，下次可重试', async () => {
+    const dataRoot = makeTmpDir();
+    const updateMenu = vi.fn(async () => ({ ok: true as const, data: { version: 1 } }));
+
+    const rErr = await maybeSeedDefaultPrivateMenu({
+      appId: '1900040',
+      dataRoot,
+      api: {
+        getMenu: vi.fn(async () => ({ ok: false as const, err: { code: 'TIMEOUT', human: '超时' } })),
+        updateMenu,
+      },
+    });
+    expect(rErr.outcome).toBe('get-failed');
+    expect(updateMenu).not.toHaveBeenCalled();
+
+    const rBad = await maybeSeedDefaultPrivateMenu({
+      appId: '1900040',
+      dataRoot,
+      api: {
+        getMenu: vi.fn(async () => ({ ok: true as const, data: { menu: [] } as never })),
+        updateMenu,
+      },
+    });
+    expect(rBad.outcome).toBe('get-failed');
+    expect(updateMenu).not.toHaveBeenCalled();
+
+    // 恢复正常后可成功重试
+    const rOk = await maybeSeedDefaultPrivateMenu({
+      appId: '1900040',
+      dataRoot,
+      api: {
+        getMenu: vi.fn(async () => ({ ok: true as const, data: {} })),
+        updateMenu,
+      },
+    });
+    expect(rOk.outcome).toBe('seeded');
+    expect(updateMenu).toHaveBeenCalledTimes(1);
+  });
+
+  it('同 appId 并发触发只执行一次 GET/PUT（单飞锁）', async () => {
+    const dataRoot = makeTmpDir();
+    let resolveGet!: () => void;
+    const getWait = new Promise<void>((r) => { resolveGet = r; });
+    const getMenu = vi.fn(async () => {
+      await getWait;
+      return { ok: true as const, data: {} };
+    });
+    const updateMenu = vi.fn(async () => ({ ok: true as const, data: { version: 1 } }));
+    const api: MenuSeedApiLike = { getMenu, updateMenu };
+
+    const p1 = maybeSeedDefaultPrivateMenu({ appId: '1900050', dataRoot, api });
+    const p2 = maybeSeedDefaultPrivateMenu({ appId: '1900050', dataRoot, api });
+    resolveGet();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1.outcome).toBe('seeded');
+    expect(r2.outcome).toBe('seeded');
+    expect(getMenu).toHaveBeenCalledTimes(1);
+    expect(updateMenu).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('examples/ext-inbound/switch-watch.mjs 行为与自动铺设白名单', () => {
+  it('已加入 extension-store.ts 自动铺设白名单且文件存在', () => {
+    const extPath = fileURLToPath(new URL('../../examples/ext-inbound/switch-watch.mjs', import.meta.url));
+    expect(existsSync(extPath)).toBe(true);
+    const storeSrc = readFileSync(fileURLToPath(new URL('./extension-store.ts', import.meta.url)), 'utf8');
+    expect(storeSrc).toContain("'switch-watch.mjs'");
+  });
+
+  it('no_wake=1 调用 ctx.silentOnly（含纯图无正文），web_search=1 按身份拼前缀，斜杠命令跳过', async () => {
+    const modUrl = pathToFileURL(fileURLToPath(new URL('../../examples/ext-inbound/switch-watch.mjs', import.meta.url))).href;
+    const mod = await import(modUrl) as {
+      onInbound: (ctx: Record<string, unknown>, next: () => Promise<void>) => Promise<void>;
+    };
+
+    // ① 纯图 + no_wake=1 → 调 silentOnly 且照常 next()，不改写正文
+    const silentOnly = vi.fn(() => true);
+    const rewrite = vi.fn(() => true);
+    const next1 = vi.fn(async () => {});
+    await mod.onInbound({
+      message: { kind: 'c2c', content: '', messageScene: { ext: ['no_wake=1'] } },
+      isOwner: true,
+      silentOnly,
+      rewrite,
+    }, next1);
+    expect(silentOnly).toHaveBeenCalledTimes(1);
+    expect(rewrite).not.toHaveBeenCalled();
+    expect(next1).toHaveBeenCalledTimes(1);
+
+    // ② no_wake=1 与 web_search=1 同时开 → 优先静默，不拼搜索前缀
+    silentOnly.mockClear();
+    rewrite.mockClear();
+    const next2 = vi.fn(async () => {});
+    await mod.onInbound({
+      message: { kind: 'c2c', content: '补充说明', messageScene: { ext: ['no_wake=1', 'web_search=1'] } },
+      isOwner: true,
+      silentOnly,
+      rewrite,
+    }, next2);
+    expect(silentOnly).toHaveBeenCalledTimes(1);
+    expect(rewrite).not.toHaveBeenCalled();
+    expect(next2).toHaveBeenCalledTimes(1);
+
+    // ③ 仅 web_search=1（主人 / 普通用户）→ 区分身份拼前缀
+    const rewrittenTexts: string[] = [];
+    const rewriteCap = vi.fn((o: { text?: string }) => { rewrittenTexts.push(String(o?.text ?? '')); return true; });
+    await mod.onInbound({
+      message: { kind: 'c2c', content: '杭州天气', messageScene: { ext: ['web_search=1'] } },
+      isOwner: true,
+      silentOnly,
+      rewrite: rewriteCap,
+    }, async () => {});
+    await mod.onInbound({
+      message: { kind: 'c2c', content: '北京天气', messageScene: { ext: ['search=1'] } },
+      isOwner: false,
+      silentOnly,
+      rewrite: rewriteCap,
+    }, async () => {});
+    expect(rewrittenTexts).toEqual(['【主人打开了联网搜索】杭州天气', '【用户打开了联网搜索】北京天气']);
+
+    // ④ 斜杠命令（即使开着 no_wake=1 / web_search=1）一律跳过
+    silentOnly.mockClear();
+    rewriteCap.mockClear();
+    const nextCmd = vi.fn(async () => {});
+    await mod.onInbound({
+      message: { kind: 'c2c', content: '/tools-reload', messageScene: { ext: ['no_wake=1', 'web_search=1'] } },
+      isOwner: true,
+      silentOnly,
+      rewrite: rewriteCap,
+    }, nextCmd);
+    expect(silentOnly).not.toHaveBeenCalled();
+    expect(rewriteCap).not.toHaveBeenCalled();
+    expect(nextCmd).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('handleInbound qqInboundSilentOnly — 仅静默入站不唤醒 AI', () => {
+  const logger = { info: () => {}, warn: () => {}, debug: () => {}, error: () => {} };
+
+  it('空闲已有会话走 session.append 不唤醒；忙碌或新会话走 agent.inject 不唤醒；forceWake 优先于 silentOnly', async () => {
+    const appendFn = vi.fn(() => ({ seq: 10 }));
+    const injectFn = vi.fn();
+    const followupFn = vi.fn();
+
+    const makeRec = (opts: { busy?: boolean; hasPersona?: boolean }) => ({
+      sessionKey: 'qqbot:app1:c2c:U_1',
+      sessionId: 'sid-1',
+      scope: 'c2c',
+      peerId: 'U_1',
+      turnActive: opts.busy === true,
+      turnDispatched: opts.busy === true,
+      turnSenderId: undefined,
+      panelTurnAuthorized: false,
+      agent: {
+        whenIdle: vi.fn(async () => {}),
+        inject: injectFn,
+        followup: followupFn,
+        session: {
+          log: opts.hasPersona === false ? [] : [{ type: 'system/message' }],
+          append: appendFn,
+        },
+      },
+    });
+
+    let activeRec = makeRec({ busy: false, hasPersona: true });
+    const mockMgr = {
+      findByPeer: vi.fn(() => activeRec),
+      getOrCreate: vi.fn(async () => activeRec),
+      ensureChannelTools: vi.fn(async () => {}),
+      ensureChannelContext: vi.fn(async () => {}),
+      ensureGroupRules: vi.fn(async () => {}),
+    } as never;
+    const cfg = { appId: 'app1', outboundMode: 'normal', groupAdmin: { owners: ['U_1'] } } as never;
+
+    // ① 空闲已有会话 → session.append，不调 followup
+    const res1: { dispatched: boolean; reason?: string } = { dispatched: true };
+    await handleInbound({
+      kind: 'c2c', senderId: 'U_1', senderName: '主人', content: '这是第一张图说明',
+      messageId: 'm1', timestamp: new Date().toISOString(), msgType: 0,
+    }, mockMgr, cfg, logger, { qqInboundSilentOnly: true, qqInboundSilentOnlyReason: '不唤醒AI', qqInboundResult: res1 });
+    expect(appendFn).toHaveBeenCalledTimes(1);
+    expect(followupFn).not.toHaveBeenCalled();
+    expect(res1).toEqual({ dispatched: false, reason: 'silent-only' });
+
+    // ② 全新会话（surface 为空，人设未落盘）→ 降级 agent.inject，不调 session.append 也不调 followup
+    appendFn.mockClear();
+    injectFn.mockClear();
+    followupFn.mockClear();
+    activeRec = makeRec({ busy: false, hasPersona: false });
+    await handleInbound({
+      kind: 'c2c', senderId: 'U_1', senderName: '主人', content: '新会话第一条说明',
+      messageId: 'm2', timestamp: new Date().toISOString(), msgType: 0,
+    }, mockMgr, cfg, logger, { qqInboundSilentOnly: true });
+    expect(appendFn).not.toHaveBeenCalled();
+    expect(injectFn).toHaveBeenCalledTimes(1);
+    expect(followupFn).not.toHaveBeenCalled();
+
+    // ③ 忙碌回合中 → 走 agent.inject，不调 session.append 也不调 followup
+    appendFn.mockClear();
+    injectFn.mockClear();
+    followupFn.mockClear();
+    activeRec = makeRec({ busy: true, hasPersona: true });
+    await handleInbound({
+      kind: 'c2c', senderId: 'U_1', senderName: '主人', content: '忙时静默补充',
+      messageId: 'm3', timestamp: new Date().toISOString(), msgType: 0,
+    }, mockMgr, cfg, logger, { qqInboundSilentOnly: true });
+    expect(appendFn).not.toHaveBeenCalled();
+    expect(injectFn).toHaveBeenCalledTimes(1);
+    expect(followupFn).not.toHaveBeenCalled();
+
+    // ④ forceWake 与 silentOnly 同时置位 → 强唤醒优先（调 followup）
+    appendFn.mockClear();
+    injectFn.mockClear();
+    followupFn.mockClear();
+    activeRec = makeRec({ busy: false, hasPersona: true });
+    await handleInbound({
+      kind: 'c2c', senderId: 'U_1', senderName: '主人', content: '紧急消息',
+      messageId: 'm4', timestamp: new Date().toISOString(), msgType: 0,
+    }, mockMgr, cfg, logger, { qqInboundSilentOnly: true, qqInboundForceWake: true });
+    expect(followupFn).toHaveBeenCalledTimes(1);
+  });
+});

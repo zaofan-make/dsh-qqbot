@@ -252,6 +252,15 @@ export interface ExtInboundCaps {
     forceWake(opts?: {
         reason?: string;
     }): boolean;
+    /**
+     * 仅静默入站（不唤醒 AI，2026-12-18 新增）：
+     *   消息照常走完媒体下载 / 多图多模态组包 / 会话恢复，最后静默写入 AI 上下文（`session.append` 或忙/新会话走 `agent.inject`），
+     *   **不触发 `followup` 唤醒 AI**。适合「不唤醒AI」开关：连续发图和说明后，等关闭开关再一并唤醒。
+     *   ⚠️ 与 `forceWake` 同时出现时，强唤醒优先于静默。
+     */
+    silentOnly(opts?: {
+        reason?: string;
+    }): boolean;
     /** 覆盖 @ 判定（晚挂点；早挂点会被拒绝 + 告警） */
     decide(opts?: {
         mention?: 'ignore' | 'force';

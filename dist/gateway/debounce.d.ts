@@ -43,6 +43,12 @@ interface DebounceEntry {
      * 上游挂在 ctx.state 上的标记不带上就丢了 —— forceWake 会在 "群冷却等待" 这一步被吃掉。
      */
     forceWake?: boolean;
+    /**
+     * ★ 2026-12-18：这条被入站扩展标记为「仅静默入站不唤醒 AI」（`ctx.silentOnly()` 写的 `ctx.state.qqInboundSilentOnly`）。
+     * 同一窗口里全部条目都是 silentOnly（且无 forceWake）才不唤醒；若用户关闭开关后紧接着发了一句正常消息，
+     * 整窗合并后正常唤醒 AI（把前面静默攒的图和说明一起带进去）。
+     */
+    silentOnly?: boolean;
 }
 /** 窗口条目与 store 历史合并后的一条（`wasMentioned` = 这条**到底算不算被 @**） */
 export interface MergedWindowItem {

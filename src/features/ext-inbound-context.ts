@@ -177,6 +177,8 @@ export interface ExtCtxSession {
   annihilateRefused?: { reason: string };
   /** 已请求强制入站 */
   forceWake?: { reason?: string };
+  /** 已请求仅静默入站（完整走媒体下载/组包，但不唤醒 AI） */
+  silentOnly?: { reason?: string };
   /** 已覆盖 @ 判定 */
   decide?: { mention: 'ignore' | 'force'; reason?: string };
   /**
@@ -654,6 +656,32 @@ function forceWake(ctx: MiddlewareContext, s: ExtCtxSession, opts?: { reason?: s
   }
 }
 
+/**
+ * 仅静默入站（2026-12-18 新增）：写 `ctx.state.qqInboundSilentOnly`。
+ *   与 `silentInto` 的区别：扩展照常调 `next()`，让下游完成图片下载/多模态组包/引用解析/会话创建，
+ *   最后在 `handleInbound` 静默追加进上下文、不唤醒 LLM（支持纯图、多图、主人消息、未建档会话）。
+ */
+function silentOnly(ctx: MiddlewareContext, s: ExtCtxSession, opts?: { reason?: string }): boolean {
+  try {
+    const reason = typeof opts?.reason === 'string' ? opts.reason : undefined;
+    const st = ctx.state as Record<string, unknown>;
+    st.qqInboundSilentOnly = true;
+    if (reason) st.qqInboundSilentOnlyReason = reason;
+    s.silentOnly = reason ? { reason } : {};
+    audit(s, {
+      action: 'silentOnly',
+      target: senderOf(ctx),
+      reason,
+      text: textOf(ctx),
+      result: 'ok',
+    });
+    return true;
+  } catch (err) {
+    warn(s, `silentOnly 异常(已忽略): ${err instanceof Error ? err.message : String(err)}`);
+    return false;
+  }
+}
+
 /** 覆盖 @ 判定（晚挂点专用：`ctx.state.mention` 是 mentionGate 刚写的） */
 function decide(ctx: MiddlewareContext, s: ExtCtxSession, opts?: { mention?: string; reason?: string }): boolean {
   try {
@@ -892,6 +920,7 @@ export function inboundCapsOf(ctx: MiddlewareContext, s: ExtCtxSession): ExtInbo
     annihilate: (o) => annihilate(ctx, s, o),
     rewrite: (o) => rewrite(ctx, s, o),
     forceWake: (o) => forceWake(ctx, s, o),
+    silentOnly: (o) => silentOnly(ctx, s, o),
     decide: (o) => decide(ctx, s, o),
     silentInto: (t) => silentInto(ctx, s, t),
     reply: (t) => reply(ctx, s, t),
@@ -926,6 +955,7 @@ function decorate(ctx: MiddlewareContext, s: ExtCtxSession): void {
   def(c, 'annihilate', { value: (opts?: { reason?: string }) => annihilate(ctx, s, opts) });
   def(c, 'rewrite', { value: (opts?: { text?: string; reason?: string }) => rewrite(ctx, s, opts) });
   def(c, 'forceWake', { value: (opts?: { reason?: string }) => forceWake(ctx, s, opts) });
+  def(c, 'silentOnly', { value: (opts?: { reason?: string }) => silentOnly(ctx, s, opts) });
   def(c, 'decide', { value: (opts?: { mention?: string; reason?: string }) => decide(ctx, s, opts) });
   // ★ 静默进上下文：`ctx.silentInto()` / `ctx.silentInto('文本')` / `ctx.silentInto({ text, reason })`
   //   两个挂点都能调；同一条消息只注入一次（幂等，见 silentInto 的注释）

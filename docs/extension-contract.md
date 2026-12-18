@@ -811,8 +811,11 @@ ctx.caps.inbound.annihilate({reason})      // 不调 next()：这条不进群历
 ctx.caps.inbound.rewrite({text,reason})    // 换掉正文（早挂点连历史一起换）
 ctx.caps.inbound.forceWake({reason})       // 跳过 @门控 / 价值评分 / 群冷却
                                            //   ⚠️ 只是"必进"，不代表她一定会说话
+ctx.caps.inbound.silentOnly({reason})      // ★ 2026-12-18 仅静默入站（不唤醒 AI）：照常调 next() 走完图片下载/
+                                           //   多模态组包/引用解析/会话建档，最后静默写入上下文不触发 followup
+                                           //   （支持纯图、多图、主人消息、未建档会话；与 forceWake 冲突时强唤醒优先）
 ctx.caps.inbound.decide({mention:'ignore'|'force', reason})   // 覆盖 @ 判定
-ctx.caps.inbound.silentInto(text?)         // 内容进 AI 上下文、不唤醒（走宿主 agent.inject）
+ctx.caps.inbound.silentInto(text?)         // 立刻把文本塞进当前会话收件箱、不唤醒（纯文本、不走下游媒体下载）
 ctx.caps.inbound.switchPermissionPreset(name)  // ★ 2026-11-30 切本会话权限档（与 /perm 同底层）
                                            //   档名：read-only / workspace-write / danger-full-access
                                            //   失败返回 {ok:false,msg}，**不抛**；坐标由插件绑定
@@ -1533,8 +1536,9 @@ LLM 该主动调用才做事        → tools/
 ```
 
 写之前建议先读 `examples/` 下对应目录的示例（插件首次启动会**自动铺一份**到你的扩展目录；
-`examples/ext-inbound/` 里只有 `no-wake-on-child-quote.mjs` 和 `wake-permission.mjs`
-（后者默认关着）会自动铺，`class-advisor.mjs` 那种**会真删消息/真封人**的示例要自己拷）。
+`examples/ext-inbound/` 里只有 `no-wake-on-child-quote.mjs`、`wake-permission.mjs`（默认关着）
+和 `switch-watch.mjs`（配合 Bot ready 自动铺设的「不唤醒AI / 联网搜索」私聊菜单开关，未拨开关时零干预）
+会自动铺，`class-advisor.mjs` 那种**会真删消息/真封人**的示例要自己拷）。
 
 > ⚠️ **自动铺设只补不存在的文件**：你目录里已有同名文件时**不会覆盖**。所以**升级拿不到示例的新版** ——
 > 想用新版请手动从 `examples/` 拷过去（先备份改过的那份）。全新文件名的示例升级会自动铺进来。
@@ -1543,6 +1547,7 @@ LLM 该主动调用才做事        → tools/
 
 ## 10. 变更记录（契约相关）
 
+- **2026-12-18（连接自动铺设私聊默认菜单开关 + `ctx.silentOnly` + `switch-watch.mjs` 入白名单）**：① 新增入站动作 `ctx.silentOnly({ reason })`（`ctx.caps.inbound.silentOnly`）：照常 `next()` 走完多图/文件/语音/引用与会话建档，最后静默写入上下文（空闲已有会话走 `session.append`，忙/未建档会话走 `agent.inject`），绝不唤醒 AI；② Bot `ready` 时自动一次性为未满且未配置过本插件开关的机器人铺设两个私聊底部菜单开关（`不唤醒AI`=`no_wake`、`联网搜索`=`web_search`），含本地一次生效标记与跨设备线上 ID 去重；③ `examples/ext-inbound/switch-watch.mjs` 升级同时支持「不唤醒AI」与「联网搜索」并加入自动铺设白名单（开箱即用，未拨开关零干预）。
 - **2026-12-18（插话 / 排队扩展接口）**：新增 `caps.setBusySendMode(mode, opts?)` / `caps.getBusySendMode(opts?)` —— 扩展可按会话、按任务切换 AI 忙碌时的新消息策略（`queue` 专注 / `interject` 边聊边干 / `null` 恢复设置页），支持 `ttlMs` 与 `untilTurnEnd` 自动失效；严格绑定签发实例，覆盖仅存内存。
 - **2026-12-18**：**私聊底部菜单「开关」扩展案例 + DSH Web 直发主人判定 + 多实例热重载修复** —— ① §3 新增「私聊底部菜单 `type: 'switch'` 开关监听 + 前缀注入」双件套实测案例（含实测机制：开关不发独立事件而是附带在后续消息的驼峰 `messageScene.ext` 中，以及早挂点 `ctx.rewrite` 必须跳过斜杠命令）；② §2 澄清 `caps.onGatewayEvent` 仅收 `rawEvent` 生命周期事件（消息事件走 `inbound/*.mjs`），并注明 DSH 宿主 WebUI 直发（`user-rpc`）回合已放行 `env.user.isOwner === true`；③ 修复多实例下 `/tools-reload` 与设置页 `ext-toggle` 漏传 `dataRoot` 导致入站/出站扩展不热重载的 Bug。
 - **2026-12-17**：**内联键盘列数上限更新（5×5 → 5×10）** —— 真机实测 QQ 已将内联键盘每行上限放宽至 **10 列**（总行数仍为 ≤ 5 行，合计最多 50 键）；同步放宽插件 `botplay` / 卡片编辑器 / 提问卡片与 `40034029` 提示至 5×10，并标注 **10 列时按钮宽度极窄会截断文字，每键建议仅填 1 个字**。

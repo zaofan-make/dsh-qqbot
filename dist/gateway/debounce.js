@@ -400,6 +400,7 @@ onDispose) {
         //   这一批就按"必须进站"处理 —— 下面是**群冷却等待**（"冷却到没到"那一步）不再拦它。
         //   注意：forceWake **不伪造 @**（不写 wasMentioned），所以 (@you) 标注、聚合加权都不受影响。
         const hasForceWake = pre.some(e => e.forceWake === true);
+        const allSilentOnly = !hasForceWake && pre.every(e => e.silentOnly === true);
         // ── LLM 回合中聚合(2026-09-07 主人定, 2026-09-11 主人改): 我正在思考/输出时, 新消息全攒着,
         //    不派发不入站 —— 无时间限制, 必须等 turn/end(record.turnActive=false)后窗口才批量 flush;
         //    只受条数约束(窗口防御上限 + maxMsgs 攒满尝试派发)。──
@@ -418,7 +419,7 @@ onDispose) {
                     }
                     catch { /* ignore */ }
                 }
-                if (busyRec?.turnActive) {
+                if (busyRec?.turnActive && !allSilentOnly) {
                     // ★★ 插话模式(2026-10-07 主人定, 设置项 behavior.debounce.busySendMode) ——
                     //   排队(默认/现状) vs 插话。插话 = 消息**照样先聚合**(静默秒数/条数上限都不变),
                     //   但不等这轮回合结束 —— 聚合好就经 agent.inject 塞进当前回合的**下一个轮次边界**
@@ -506,7 +507,7 @@ onDispose) {
                 }
             }
         }
-        if (fKind === 'group' && !hasMention && !hasForceWake) {
+        if (fKind === 'group' && !hasMention && !hasForceWake && !allSilentOnly) {
             // 群普通消息: 距上次普通派发不足 freeIntervalSec → 冷却中, 窗口保留继续攒
             // （★ 被入站扩展 forceWake 的批次不走这里：定义就是"跳过冷却到没到"）
             const gid = String(f0.msg.groupOpenid ?? f0.msg.senderId ?? '');
@@ -628,11 +629,13 @@ onDispose) {
                 //   不带就丢；丢了的话价值评分照样会因为低分把这条拦掉（forceWake 就白写了）。
                 if (hasForceWake)
                     state.qqInboundForceWake = true;
+                if (allSilentOnly)
+                    state.qqInboundSilentOnly = true;
                 dbg(`  merged-order=[${merged.map(m => JSON.stringify(String(m.content ?? m.msg?.content ?? '').slice(0, 16))).join(',')}] cur=${JSON.stringify(String(cur.content ?? cur.msg?.content ?? '').slice(0, 16))} hasMention=${hasMention}`);
                 // 群普通(无@)批派发 → 记冷却(与群冷却中间件共享 lastDispatchAt, 防刷屏语义保留)
                 // ⚠️ 2026-09-13(主人要求): 冷却要"**真产生回复**才算消耗" —— 批派发只是一次尝试,
                 //    下游可能因价值评分低分而不唤醒(没回复) → 把回滚回调一并交下去, 让它还这枚冷却。
-                if (!hasMention) {
+                if (!hasMention && !allSilentOnly) {
                     const prev = cooldownAt.get(gid);
                     cooldownAt.set(gid, Date.now());
                     state.qqCooldownRollback = {
@@ -670,6 +673,7 @@ onDispose) {
                     ...(w.quote ? { quote: w.quote } : {}),
                     // ★ 2026-10-12：私聊同样把 forceWake 带下去（私聊本来就每条都进站，这里只是不丢标记）
                     ...(hasForceWake ? { qqInboundForceWake: true } : {}),
+                    ...(allSilentOnly ? { qqInboundSilentOnly: true } : {}),
                 });
             }
         }
@@ -858,6 +862,7 @@ onDispose) {
             processed: ctx.state?.processed,
             // ★ 2026-10-12: 入站扩展的 forceWake 必须**随条目**存下来（flush 时会新建 state，见 hasForceWake）
             forceWake: ctx.state?.qqInboundForceWake === true,
+            silentOnly: ctx.state?.qqInboundSilentOnly === true,
         });
         // 2026-10-01: 把上游 quoteRef 解析好的引用存到窗口上（flush 时用）
         const _q = ctx.state.quote;

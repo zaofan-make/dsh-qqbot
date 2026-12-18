@@ -1,0 +1,234 @@
+/**
+ * menu-seed.ts — 机器人连接成功（Bot ready）时自动铺设私聊底部默认开关菜单（2026-12-18）
+ *
+ * 目标：新用户（及升级的老用户）连上 QQ 机器人后，私聊输入框底部自动出现两个开箱即用的开关按钮：
+ *   1. `不唤醒AI`（switch_id: `no_wake`）—— 连续发图和说明时开启，内容静默进上下文不唤醒 AI，说完再关；
+ *   2. `联网搜索`（switch_id: `web_search`）—— 示例开关，开启后在消息前标记提示 AI 开启联网搜索。
+ *
+ * 四道防误覆盖与防重复护栏：
+ *   ① 本地一次生效标记：`{dataRoot}/.qqbot/menu-seed-state.json` 按 `appId` 记录，
+ *      生效过（已写入 / 检测到已有 / 菜单已满）后永不再触发（用户后续手动删掉也不会反复加回来）；
+ *   ② 跨设备防重复：即使换了新设备没有本地标记，只要线上菜单非空且已包含本插件配置的任一开关 ID
+ *      （`no_wake` / `web_search`），直接认定已配置过、跳过 PUT 并补记本地状态；
+ *   ③ 容量守卫：QQ 私聊自定义菜单上限 10 项；已满（≥10）不覆盖并记状态；未满时在保留用户原有全部按钮的前提下，
+ *      仅追加剩余槽位能放下的默认开关（最多 2 项）；
+ *   ④ 严防覆盖线上菜单：GET 失败、返回非对象/数组/异常结构时立即中止，绝不调用 PUT，也不记本地完成标记。
+ */
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+export const SEED_SWITCH_NO_WAKE = 'no_wake';
+export const SEED_SWITCH_WEB_SEARCH = 'web_search';
+export const DEFAULT_C2C_MENU_SWITCHES = [
+    {
+        name: '不唤醒AI',
+        type: 'switch',
+        switch: { switch_id: SEED_SWITCH_NO_WAKE, default: false },
+    },
+    {
+        name: '联网搜索',
+        type: 'switch',
+        switch: { switch_id: SEED_SWITCH_WEB_SEARCH, default: false },
+    },
+];
+const SEEDED_SWITCH_IDS = new Set(DEFAULT_C2C_MENU_SWITCHES.map((it) => String(it.switch?.switch_id ?? '').trim().toLowerCase()).filter(Boolean));
+const MAX_MENU_ITEMS = 10;
+const STATE_REL = join('.qqbot', 'menu-seed-state.json');
+/** 按 appId 单飞锁：避免断线重连短时间内并发触发两次 PUT /v2/menu */
+const inFlightByAppId = new Map();
+function isPlainObj(x) {
+    return !!x && typeof x === 'object' && !Array.isArray(x);
+}
+function readAllState(dataRoot) {
+    try {
+        const file = join(dataRoot, STATE_REL);
+        if (!existsSync(file))
+            return {};
+        const parsed = JSON.parse(readFileSync(file, 'utf8'));
+        if (!isPlainObj(parsed))
+            return {};
+        return parsed;
+    }
+    catch {
+        return {};
+    }
+}
+function writeAppState(dataRoot, appId, rec) {
+    const dir = join(dataRoot, '.qqbot');
+    const file = join(dataRoot, STATE_REL);
+    mkdirSync(dir, { recursive: true });
+    const all = readAllState(dataRoot);
+    all[appId] = rec;
+    const payload = JSON.stringify(all, null, 2);
+    const tmp = `${file}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 8)}`;
+    try {
+        writeFileSync(tmp, payload, 'utf8');
+        renameSync(tmp, file);
+    }
+    catch {
+        try {
+            unlinkSync(tmp);
+        }
+        catch { /* ignore */ }
+        writeFileSync(file, payload, 'utf8');
+    }
+}
+/** 校验 GET /v2/menu 响应：仅放行合法 `{}` 或结构完好的 `{ version?, menu? }`，杜绝误覆盖线上菜单 */
+function parseExistingMenuItems(data) {
+    if (!isPlainObj(data))
+        return { ok: false, reason: '响应不是对象' };
+    const keys = Object.keys(data);
+    const badMenuObj = data.menu !== undefined && !isPlainObj(data.menu);
+    const badItems = isPlainObj(data.menu) && data.menu.items !== undefined && !Array.isArray(data.menu.items);
+    const badVersion = data.version !== undefined && (typeof data.version !== 'number' || !Number.isFinite(data.version));
+    const unknownShape = keys.length > 0 && data.menu === undefined && data.version === undefined;
+    if (badMenuObj || badItems || badVersion || unknownShape) {
+        return { ok: false, reason: '返回结构异常' };
+    }
+    const items = isPlainObj(data.menu) && Array.isArray(data.menu.items)
+        ? data.menu.items
+        : [];
+    return { ok: true, items };
+}
+function collectSwitchIds(items) {
+    const out = new Set();
+    for (const it of items) {
+        if (!it || typeof it !== 'object')
+            continue;
+        if (it.type === 'switch') {
+            const sid = String(it.switch?.switch_id ?? '').trim().toLowerCase();
+            if (sid)
+                out.add(sid);
+        }
+    }
+    return out;
+}
+async function runSeed(opts) {
+    const appId = String(opts.appId ?? '').trim();
+    const dataRoot = String(opts.dataRoot ?? '').trim();
+    const { api, logger, isDisposed } = opts;
+    if (!appId || !dataRoot)
+        return { outcome: 'skipped', reason: '缺少 appId 或 dataRoot' };
+    if (!api || typeof api.getMenu !== 'function' || typeof api.updateMenu !== 'function') {
+        return { outcome: 'skipped', reason: '缺少菜单 API 客户端' };
+    }
+    if (isDisposed?.())
+        return { outcome: 'skipped', reason: '实例已卸载' };
+    // ① 本地一次生效检查（零网络请求）
+    const local = readAllState(dataRoot)[appId];
+    if (local && local.version === 1) {
+        return { outcome: 'already-seeded-local' };
+    }
+    // ② 拉取线上当前菜单
+    let getRes;
+    try {
+        getRes = await api.getMenu();
+    }
+    catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        logger?.warn?.(`[menu-seed] appId=${appId} 读取私聊菜单异常（跳过本次自动配置）: ${reason}`);
+        return { outcome: 'get-failed', reason };
+    }
+    if (isDisposed?.())
+        return { outcome: 'skipped', reason: '实例已卸载' };
+    if (!getRes || !getRes.ok) {
+        const reason = (getRes && !getRes.ok && getRes.err?.human) || '读取失败';
+        logger?.debug?.(`[menu-seed] appId=${appId} 读取私聊菜单失败（不覆盖、待下次重试）: ${reason}`);
+        return { outcome: 'get-failed', reason };
+    }
+    const parsed = parseExistingMenuItems(getRes.data);
+    if (!parsed.ok) {
+        logger?.warn?.(`[menu-seed] appId=${appId} 私聊菜单结构异常（${parsed.reason}），跳过自动配置防覆盖`);
+        return { outcome: 'get-failed', reason: parsed.reason };
+    }
+    const existing = parsed.items;
+    // ③ 跨设备防重复：线上非空且已包含本插件配置的任一开关 ID ⇒ 认为已配置过，绝不重复追加
+    if (existing.length > 0) {
+        const existingIds = collectSwitchIds(existing);
+        const hasSeededId = [...SEEDED_SWITCH_IDS].some((id) => existingIds.has(id));
+        if (hasSeededId) {
+            try {
+                writeAppState(dataRoot, appId, {
+                    version: 1,
+                    status: 'already-present',
+                    seededAt: new Date().toISOString(),
+                    existingCount: existing.length,
+                });
+            }
+            catch { /* 写标记失败不影响主链 */ }
+            logger?.debug?.(`[menu-seed] appId=${appId} 线上私聊菜单已包含插件开关，跳过自动配置`);
+            return { outcome: 'already-present', existingCount: existing.length };
+        }
+    }
+    // ④ 容量检查：上限 10 项，已满则跳过并记录一次生效标记
+    if (existing.length >= MAX_MENU_ITEMS) {
+        try {
+            writeAppState(dataRoot, appId, {
+                version: 1,
+                status: 'full',
+                seededAt: new Date().toISOString(),
+                existingCount: existing.length,
+            });
+        }
+        catch { /* ignore */ }
+        logger?.info?.(`[menu-seed] appId=${appId} 私聊菜单已满（${existing.length}/${MAX_MENU_ITEMS}），跳过自动配置默认开关`);
+        return { outcome: 'full', existingCount: existing.length };
+    }
+    const slots = MAX_MENU_ITEMS - existing.length;
+    const toAdd = DEFAULT_C2C_MENU_SWITCHES.slice(0, slots);
+    const merged = [...existing, ...toAdd];
+    if (isDisposed?.())
+        return { outcome: 'skipped', reason: '实例已卸载' };
+    let putRes;
+    try {
+        putRes = await api.updateMenu({ items: merged });
+    }
+    catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        logger?.warn?.(`[menu-seed] appId=${appId} 写入默认私聊菜单异常: ${reason}`);
+        return { outcome: 'put-failed', reason };
+    }
+    if (!putRes || !putRes.ok) {
+        const reason = (putRes && !putRes.ok && putRes.err?.human) || '写入失败';
+        logger?.warn?.(`[menu-seed] appId=${appId} 自动配置默认私聊菜单失败（不影响启动）: ${reason}`);
+        return { outcome: 'put-failed', reason };
+    }
+    const addedIds = toAdd.map((it) => String(it.switch?.switch_id ?? ''));
+    try {
+        writeAppState(dataRoot, appId, {
+            version: 1,
+            status: 'seeded',
+            seededAt: new Date().toISOString(),
+            addedIds,
+            existingCount: existing.length,
+        });
+    }
+    catch (err) {
+        logger?.warn?.(`[menu-seed] appId=${appId} 写本地状态标记失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    const names = toAdd.map((it) => `${it.name}(${it.switch?.switch_id ?? ''})`).join('、');
+    logger?.info?.(`[menu-seed] 已为机器人自动配置私聊默认开关: ${names} (appId=${appId}, 原有=${existing.length}项, 现共=${merged.length}项)`);
+    return { outcome: 'seeded', addedIds, existingCount: existing.length };
+}
+/**
+ * 在机器人连接成功（`ready`）时调用：按 `appId` 单飞防并发，永不抛异常。
+ */
+export function maybeSeedDefaultPrivateMenu(opts) {
+    const appId = String(opts.appId ?? '').trim();
+    if (!appId)
+        return Promise.resolve({ outcome: 'skipped', reason: '缺少 appId' });
+    const existing = inFlightByAppId.get(appId);
+    if (existing)
+        return existing;
+    const p = runSeed(opts)
+        .catch((err) => ({
+        outcome: 'skipped',
+        reason: err instanceof Error ? err.message : String(err),
+    }))
+        .finally(() => {
+        if (inFlightByAppId.get(appId) === p)
+            inFlightByAppId.delete(appId);
+    });
+    inFlightByAppId.set(appId, p);
+    return p;
+}
+//# sourceMappingURL=menu-seed.js.map

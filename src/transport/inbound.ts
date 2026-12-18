@@ -161,6 +161,9 @@ interface MiddlewareState {
   qqCooldownRollback?: { prev?: number; restore: () => void };
   /** 仅由内部可信面板配置入口（Dock / 主人 /panel 文本或按钮）传入：将单回合面板权限绑定到本次实际派发的回合 */
   qqInboundPanelAuthorized?: boolean;
+  /** ★ 2026-12-18：入站扩展标记本条仅静默入站（完整下载媒体/组装多模态消息，但绝不唤醒 LLM） */
+  qqInboundSilentOnly?: boolean;
+  qqInboundSilentOnlyReason?: string;
   /** 可选输出槽：向调用方如实回报本次 handleInbound 是否实际派发给了 agent */
   qqInboundResult?: { dispatched: boolean; reason?: string };
   [key: string]: unknown;
@@ -764,7 +767,8 @@ export async function handleInbound(
       } catch { /* 算不出 → 不偏移 */ }
     }
     const lmOn = (ovRaw.enabled ?? lmCfg?.enabled) !== false;
-    if ((scope === 'group' || scope === 'c2c') && lmOn && gate !== 'off') {   // ★ c2c 修复: 私聊原本被整块跳过, 从不评分/不写日志/不拦截
+    const extSilentOnlyForScore = mwState.qqInboundSilentOnly === true && mwState.qqInboundForceWake !== true;
+    if (!extSilentOnlyForScore && (scope === 'group' || scope === 'c2c') && lmOn && gate !== 'off') {   // ★ c2c 修复: 私聊原本被整块跳过, 从不评分/不写日志/不拦截
       const mentioned = mwState.mention?.wasMentioned === true;
       // ★ 2026-10-12：**forceWake 是入站扩展的显式覆盖**（`{dataRoot}/.qqbot-extensions/inbound/*.mjs`
       //   里 `ctx.forceWake()` 写的 `ctx.state.qqInboundForceWake`）。
@@ -1292,6 +1296,69 @@ export async function handleInbound(
         logger.warn(`im-qqbot: 价值评分异常(本次照常唤醒): ${e instanceof Error ? e.message : String(e)}`);
       }
     }
+  }
+
+  // ★ 2026-12-18：入站扩展标记「仅静默入站不唤醒 AI」（如私聊菜单「不唤醒AI」开关）。
+  //   与 forceWake 同时出现时，强唤醒优先于静默。
+  //   此处已完成媒体下载、图片转多模态块与引用组装：
+  //     · 会话空闲且人设已落盘 → `session.append` 持久化落盘（重启不丢、WebUI 立刻可见，不唤醒 LLM）；
+  //     · 回合进行中或全新会话人设尚未落盘 → `agent.inject`（next-step / wakeup:false，不拆 tool_calls、不写坏新会话、不唤醒 LLM）；
+  //     · 绝不回落到 `followup`（严守「不唤醒 AI」契约）。
+  const extSilentOnly = mwState.qqInboundSilentOnly === true && mwState.qqInboundForceWake !== true;
+  if (extSilentOnly) {
+    const a = record.agent as unknown as {
+      whenIdle?: () => Promise<void>;
+      inject?: (m: unknown) => void;
+      session?: { append?: (type: string, data: unknown, opts?: { surfaceOp?: string }) => unknown };
+    } | undefined;
+    const sess = a?.session;
+    const injectOnly = (): boolean => {
+      if (typeof a?.inject !== 'function') return false;
+      try {
+        a.inject(message);
+        return true;
+      } catch (err) {
+        logger.warn(`[silent-only] agent.inject 失败: ${err instanceof Error ? err.message : String(err)}`);
+        return false;
+      }
+    };
+    let stored = false;
+    const busyNow = record.turnActive === true || record.turnDispatched === true;
+    if (!busyNow && sess && typeof sess.append === 'function' && !skipSilentAppend(a, logger, 'silent-only')) {
+      try {
+        let idleConfirmed = true;
+        if (typeof a.whenIdle === 'function') {
+          try {
+            idleConfirmed = (await raceWithTimeout(a.whenIdle().then(() => true), 5_000)) === true;
+          } catch {
+            idleConfirmed = false;
+          }
+        }
+        // 未确认空闲或 await 期间回合变忙/未落盘，改走 agent.inject 避免拆散 tool_calls
+        if (!idleConfirmed || record.turnActive === true || record.turnDispatched === true || skipSilentAppend(a, logger, 'silent-only')) {
+          stored = injectOnly();
+        } else {
+          const _evS = sess.append('user/message', message, { surfaceOp: 'append' }) as { seq?: number } | undefined;
+          try { noteSegmentScore(sess, _evS?.seq, inboundScore); } catch { /* ignore */ }
+          stored = true;
+        }
+      } catch (err) {
+        logger.warn(`[silent-only] append 失败，降级 agent.inject: ${err instanceof Error ? err.message : String(err)}`);
+        stored = injectOnly();
+      }
+    } else {
+      stored = injectOnly();
+    }
+    record.lastInboundAt = Date.now();
+    if (stored && scope === 'group') {
+      clearGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId);
+    }
+    const why = typeof mwState.qqInboundSilentOnlyReason === 'string' && mwState.qqInboundSilentOnlyReason
+      ? ` (${mwState.qqInboundSilentOnlyReason})`
+      : '';
+    logger.debug(`[silent-only] 已静默写入上下文(不唤醒${why}): key=${scope}:${peerId} stored=${stored}`);
+    setInboundResult(false, 'silent-only');
+    return;
   }
 
   // 完全不思考(nothink, 2026-09-07 主人定): QQ 入站不唤醒 LLM, 但消息仍要进入上下文。

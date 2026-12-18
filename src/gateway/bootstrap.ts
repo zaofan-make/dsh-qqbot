@@ -55,6 +55,7 @@ import {
   safeAppendUserMessage,
 } from '../features/group-hub.js';
 import { buildGatewayEventScope, dispatchGatewayEvent, clearGatewayEventListeners, setActiveGatewayOwner } from '../features/ext-gateway-events.js';
+import { maybeSeedDefaultPrivateMenu } from '../features/menu-seed.js';
 import type { InteractionAckCode } from '../api/group-admin.js';
 import { registerSessionManager, setBotOnline } from '../features/session-registry.js';
 import { BotplayController, registerBotplayController, setBotplayTriggerImpl, setBotplayCatalogImpl } from '../features/botplay.js';
@@ -1561,6 +1562,21 @@ export async function bootstrapGateway(
     setBotOnline(myNs, true);
     console.log(`[im-qqbot] Bot ready! appId=${config.appId}`);
     try { diagWrite('qqbot-boot-diag', `bot ready ns=${String(myNs)} appId=${String(config.appId)}`); } catch { /* 忽略 */ }
+    // ★ 2026-12-18：机器人首次连接成功时，自动检测私聊菜单是否未满且未配置过本插件默认开关（不唤醒AI / 联网搜索）
+    //   仅生效一次（本地按 appId 记状态 + 线上非空检测插件开关 ID 防换设备重复配置）；不阻塞启动、失败静默跳过。
+    const menuApi = (manager as unknown as { mediaApi?: unknown; groupAdmin?: unknown }).mediaApi
+      ?? (manager as unknown as { groupAdmin?: unknown }).groupAdmin;
+    void maybeSeedDefaultPrivateMenu({
+      appId: String(config.appId ?? ''),
+      dataRoot: dataRootOf(config),
+      api: menuApi as never,
+      logger,
+      isDisposed: () => gatewayDisposed,
+    }).then((r) => {
+      if (r.outcome === 'seeded') {
+        console.log(`[im-qqbot] 已自动配置私聊默认开关菜单 (${r.addedIds.join(', ')}) appId=${config.appId}`);
+      }
+    }).catch(() => { /* ignore */ });
   });
 
   // ── 生命周期 ──
