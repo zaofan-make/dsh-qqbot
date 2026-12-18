@@ -33,4 +33,30 @@ export function historyGroupKey(appId, groupId) {
 export function clearGroupHistory(appId, groupId) {
     getHistoryStore(appId).clear?.(historyGroupKey(appId, groupId));
 }
+/**
+ * 按快照已消费的 messageId 列表清理群历史（保留快照之后新到达的群消息，2026-12-18 PR #155 复审 Major）。
+ * 若未传入有效 consumedIds，则退回整群清空。
+ */
+export async function consumeGroupHistory(appId, groupId, consumedIds) {
+    const store = getHistoryStore(appId);
+    const key = historyGroupKey(appId, groupId);
+    if (!Array.isArray(consumedIds) || consumedIds.length === 0) {
+        await store.clear?.(key);
+        return;
+    }
+    const idSet = new Set(consumedIds.map((x) => String(x ?? '').trim()).filter(Boolean));
+    if (idSet.size === 0) {
+        await store.clear?.(key);
+        return;
+    }
+    const current = await store.list(key, 1000);
+    const keep = current.filter((h) => {
+        const mid = String(h.messageId ?? '').trim();
+        return mid ? !idSet.has(mid) : false;
+    });
+    await store.clear?.(key);
+    for (const h of keep) {
+        await store.append(key, h, 1000);
+    }
+}
 //# sourceMappingURL=history-store.js.map

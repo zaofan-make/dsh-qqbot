@@ -42,6 +42,7 @@ import { registerExtCommandReloader, registerExtInboundReloader, type ExtCommand
 import { configureOutboundExtensions, installOutboundApi, reloadOutboundExtensions } from '../features/ext-outbound.js';
 import {
   configureInboundWakeRunner,
+  hasActiveNoWakeInList,
   loadInboundExtensions,
   runEarlyInboundExtensions,
   runInboundExtensions,
@@ -210,7 +211,7 @@ export async function setupMiddlewares(
    *   `debounceLayer` 的窗口 timer / INJECTORS 条目都是实例级的，热重建不清就会残留。
    */
   onDispose?: (fn: () => void) => void,
-): Promise<void> {
+): Promise<{ isNoWakeConsumerReady: () => boolean }> {
   // ★ 2026-10-24：把「整体热重载」挂到 globalThis，供 settings-host.js（面板后端）借用。
   //   面板的启停开关要立即生效就得调 manager.reloadAllChannelTools()，
   //   但 settings-host 是旁路桥、拿不到 manager；这里手里就有，登记一下最省事。
@@ -1000,4 +1001,9 @@ export async function setupMiddlewares(
     includeQuote: true,
     includeSender: true,
   }));
+
+  // 绑定本网关实例实际执行的 `inboundExts`（热重载会原地更新同一数组），避免多实例共享 dataRoot 时互读对方状态
+  return {
+    isNoWakeConsumerReady: () => hasActiveNoWakeInList(inboundExts),
+  };
 }

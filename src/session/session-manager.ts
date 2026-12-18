@@ -1906,9 +1906,22 @@ export class SessionManager {
     }
 
     // ★ 2026-12-18（PR #155 复审 Major）：若管理器在 getOrCreate 等待期间已卸载，
-    //   拒绝发布新会话记录并立即清理新建句柄，避免旧管理器泄漏活跃会话。
+    //   拒绝发布新会话记录；释放句柄前必须确认没有其他活跃管理器已通过宿主注册表复用同一个 agent，
+    //   避免热重建重叠窗口误杀继任者的活跃会话。
     if (this.disposed) {
-      if (handle !== undefined) {
+      let adoptedByLiveMgr = false;
+      try {
+        const reg = await import('../features/session-registry.js');
+        const all = typeof reg.managersOf === 'function' ? reg.managersOf() : [];
+        adoptedByLiveMgr = all.some((m) => {
+          if (!m || m === this) return false;
+          const byPeer = typeof m.findByPeer === 'function' ? m.findByPeer(scope, peerId) : undefined;
+          if (byPeer?.agent === agent) return true;
+          const bySid = typeof m.findBySessionId === 'function' ? m.findBySessionId(sessionId) : undefined;
+          return bySid?.agent === agent;
+        });
+      } catch { /* ignore */ }
+      if (handle !== undefined && !adoptedByLiveMgr) {
         try { agent.cancel({ kind: 'user' }); } catch { /* ignore */ }
         try { await (record.handle?.dispose?.() ?? Promise.resolve()); } catch { /* ignore */ }
       }

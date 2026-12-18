@@ -25,7 +25,7 @@ import type { ImQQBotConfig } from '../config.js';
 import type { ChatScope, Logger, RawAttachment, ReplyTarget } from '../types.js';
 import { c2cNameOf } from '../features/c2c-name.js';
 import type { DownloadedFile } from './attachment.js';
-import { clearGroupHistory } from '../features/history-store.js';
+import { clearGroupHistory, consumeGroupHistory } from '../features/history-store.js';
 import { traceContextless } from '../features/contextless-store.js';
 import { applyInjectRules } from './inject-rules.js';
 import { inferMediaKind, mediaKindLabel } from './media-kind.js';
@@ -165,6 +165,8 @@ interface MiddlewareState {
   /** ★ 2026-12-18：入站扩展标记本条仅静默入站（完整下载媒体/组装多模态消息，但绝不唤醒 LLM） */
   qqInboundSilentOnly?: boolean;
   qqInboundSilentOnlyReason?: string;
+  /** ★ 2026-12-18：聚合层快照中本批已消费的群历史 messageId 列表（避免清理时误删下载期间新到达的群消息） */
+  qqConsumedHistoryIds?: string[];
   /** 可选输出槽：向调用方如实回报本次 handleInbound 是否实际派发给了 agent */
   qqInboundResult?: { dispatched: boolean; reason?: string };
   [key: string]: unknown;
@@ -555,10 +557,9 @@ export async function handleInbound(
         }
       }
 
-      // 再录本条消息自己的图
+      // 再录本条消息自己的图（统一复用 inferMediaKind，支持 content_type='file' 但后缀为 .png/.jpg 的私聊图）
       for (const _a of (Array.isArray(msg.attachments) ? msg.attachments : [])) {
-        const _ct = String((_a as { content_type?: string })?.content_type ?? '').toLowerCase();
-        if (!/image/.test(_ct)) continue;
+        if (inferMediaKind(_a as RawAttachment) !== 'image') continue;
         const _url = String((_a as { url?: string })?.url ?? '').trim();
         // ① 中间件已经下载到本地的（优先按 url 匹配，再按 filename，且必须已真实落盘）
         const _fn = String((_a as { filename?: string })?.filename ?? '');
@@ -1345,6 +1346,7 @@ export async function handleInbound(
     //   避免 session.append 与 agent.inject 双双失败时图片被永久吞掉。
     //   ⚠️ 红线：绝不能在静默分支里调用 markTurnActive（静默不唤醒 AI，不会触发 turn/end）。
     let commitAggImages: (() => void) | undefined;
+    let releaseAggImages: (() => void) | undefined;
     try {
       if (config.imageAggregate?.enabled === true) {
         const prep = await prepareAggregateBlocks(`${scope}:${peerId}`, record.agent, logger);
@@ -1352,6 +1354,7 @@ export async function handleInbound(
           const prev = (message as unknown as { content?: ContentBlock[] }).content ?? content;
           message = createUserMessage({ content: [...prev, ...prep.blocks], source: { kind: 'user' as const } });
           commitAggImages = prep.commit;
+          releaseAggImages = prep.release;
           logger.info(`[silent-only][图片聚合] 已准备静默图片块: key=${scope}:${peerId} 块数=${prep.blocks.length}`);
         }
       }
@@ -1403,10 +1406,12 @@ export async function handleInbound(
     }
     if (stored) {
       try { commitAggImages?.(); } catch { /* ignore */ }
+    } else {
+      try { releaseAggImages?.(); } catch { /* ignore */ }
     }
     record.lastInboundAt = Date.now();
     if (stored && scope === 'group') {
-      clearGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId);
+      await consumeGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId, mwState.qqConsumedHistoryIds);
     }
     // ★ 2026-12-18（PR #155 复审 Minor #5）：静默路径未唤醒 AI、未产生回复，
     //   若上游群冷却中间件（聚合关闭或 silenceSec=0 直放路径）已先占用冷却，返回前必须归还。
@@ -1598,9 +1603,9 @@ export async function handleInbound(
     record.agent.inject(message);
     setInboundResult(true);
     logger.debug(`→ inject sent(回合中): key=${scope}:${peerId}`);
-    // 插话分支提前 return，别漏掉群历史缓存清理：否则这批内容下次还会被当 [历史] 再打包一遍。
+    // 插话分支提前 return，别漏掉群历史缓存清理：按本批快照已消费的 messageId 清理，保留下载期间新到达的消息。
     if (scope === 'group') {
-      clearGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId);
+      await consumeGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId, mwState.qqConsumedHistoryIds);
     }
     return;
   }
@@ -1639,9 +1644,9 @@ export async function handleInbound(
   setInboundResult(true);
   logger.debug(`→ followup sent: key=${scope}:${peerId}`);
 
-  // 群消息回复后清空历史缓存（避免下次 @ 时重复组包，对齐 openclaw-qqbot dispatch）
+  // 群消息回复后按本批已消费的快照 messageId 清理历史缓存（保留下载期间新到达的群消息，避免漏掉未点名消息）
   if (scope === 'group') {
-    clearGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId);
+    await consumeGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId, mwState.qqConsumedHistoryIds);
   }
 }
 

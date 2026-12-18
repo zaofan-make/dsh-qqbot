@@ -9,6 +9,8 @@ export interface AggImage {
     at: number;
     /** 是否已经被聚合进过某张长图（true = 不再重复聚合） */
     sent: boolean;
+    /** 是否正被某次在途组包占用（防止并发静默/定时唤醒重复取走同一张图） */
+    claimed?: boolean;
 }
 /** 装配期调用：把我们产出的附件 id 台账绑到数据根上（跨重启也认得） */
 export declare function initAggregateRegistry(dataRoot: string): void;
@@ -44,7 +46,7 @@ export declare function resetImageAggregateHooksForTest(): void;
  * @returns 缓冲后的条数（0 = 没进去，比如路径不存在/重复）
  */
 export declare function pushAggImage(key: string, path: string, sender: string, max: number): number;
-/** 看某个会话还欠着哪些没聚合的图（按到达顺序，旧 → 新） */
+/** 看某个会话还欠着哪些没聚合且未被在途占用的图（按到达顺序，旧 → 新） */
 export declare function pendingAggImages(key: string): AggImage[];
 /** 把这几张标成"已聚合"，之后不再重复进长图 */
 export declare function markAggSent(items: AggImage[]): void;
@@ -76,9 +78,10 @@ export declare function stitchAggImages(items: AggImage[]): Promise<{
  * @param logger 日志
  */
 /**
- * 将组包与「已发送提交」拆开（2026-12-18 PR #155 复审 Major）：
- * 调用方在真正确认消息写入/入队（`stored === true`）后再调 `commit()`，
- * 若写入失败不调 `commit()`，待处理图片保留供下一次尝试。
+ * 将组包与「已发送提交」拆开，并共享在途占用状态（2026-12-18 PR #155 复审）：
+ * - 准备开始即同步占用 `claimed = true`，防止并发唤醒/静默在异步存图期间重复选中同一批图片；
+ * - 调用方确认消息写入/入队成功后调 `commit()` 提交 `sent = true`；
+ * - 若写入失败则调 `release()` 释放占用，使图片可供下一次尝试。
  */
 export declare function prepareAggregateBlocks(key: string, agent: unknown, logger?: {
     debug?: (m: string) => void;
@@ -86,6 +89,7 @@ export declare function prepareAggregateBlocks(key: string, agent: unknown, logg
 }): Promise<{
     blocks: ContentBlock[];
     commit: () => void;
+    release: () => void;
 } | undefined>;
 export declare function buildAggregateBlocks(key: string, agent: unknown, logger?: {
     debug?: (m: string) => void;

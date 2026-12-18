@@ -3260,8 +3260,9 @@ export function apply(ctx) {
             const badMenuObj = d.menu !== undefined && !isPlainObj(d.menu);
             const badMenuKeys = isPlainObj(d.menu) && Object.keys(d.menu).some((k) => k !== 'items');
             const badItems = isPlainObj(d.menu) && d.menu.items !== undefined && !Array.isArray(d.menu.items);
+            const badItemEntries = isPlainObj(d.menu) && Array.isArray(d.menu.items) && d.menu.items.some((it) => !isPlainObj(it));
             const badVersion = d.version !== undefined && (typeof d.version !== 'number' || !Number.isFinite(d.version));
-            if (badTopKeys || badMenuObj || badMenuKeys || badItems || badVersion) {
+            if (badTopKeys || badMenuObj || badMenuKeys || badItems || badItemEntries || badVersion) {
               menuErr = '拉取私聊菜单返回结构异常，已禁用保存防覆盖';
             } else {
               menu = {

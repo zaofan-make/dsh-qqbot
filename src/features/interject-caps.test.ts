@@ -163,12 +163,14 @@ describe('SessionManager.interjectToPeer — 阶梯路由与可选主人身份',
     expect(onlyFollowup.followup).not.toHaveBeenCalled();
     expect(onlyFollowup.rec.turnSenderId).toBe('MEMBER_Z');
 
-    // ④ QQ 合成插话进正在跑的 Web 回合 → 同步置 interjectLifted=true 解除 webTurnSilent
+    // ④ QQ 合成插话进正在跑的 Web 回合 → 同步置 interjectLifted=true 解除 webTurnSilent，但不刷新 lastInboundAt
     const webTurn = makeMgrWithRecord({ busy: true, turnSenderId: 'OWNER_1' });
     webTurn.rec.turnOrigin = 'external';
     webTurn.rec.interjectLifted = false;
+    webTurn.rec.lastInboundAt = 12345;
     expect(await webTurn.mgr.interjectToPeer('group', 'G1', 'QQ 侧插话')).toBe(true);
     expect(webTurn.rec.interjectLifted).toBe(true);
+    expect(webTurn.rec.lastInboundAt).toBe(12345);
   });
 });
 

@@ -99,14 +99,14 @@ export function executeInterjectOnRecord(params) {
         record.interjectLifted = false;
         record.turnStartAt = now;
     };
-    const applyBusyMeta = (now) => {
+    const applyBusyMeta = () => {
         if (!record)
             return;
         if (ownerId)
             record.turnSenderId = ownerId;
         if (liftWebTurnSilent && record.turnOrigin !== 'qq') {
+            // 仅置 interjectLifted=true 解除 webTurnSilent，不刷新 lastInboundAt（该字段严格仅记录真实 QQ 入站时间）
             record.interjectLifted = true;
-            record.lastInboundAt = now;
         }
     };
     // ② 优先 agent.steer（忙时插进下一步，闲时立刻开新回合）
@@ -116,7 +116,7 @@ export function executeInterjectOnRecord(params) {
             if (!hostBusy)
                 bindIdleNewTurn(now);
             else
-                applyBusyMeta(now);
+                applyBusyMeta();
             agent.steer(message);
             if (record) {
                 if (!hostBusy) {
@@ -139,7 +139,7 @@ export function executeInterjectOnRecord(params) {
     if (hostBusy && typeof agent.inject === 'function') {
         const now = Date.now();
         try {
-            applyBusyMeta(now);
+            applyBusyMeta();
             agent.inject(message);
             if (record)
                 record.lastActivity = now;

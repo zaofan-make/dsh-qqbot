@@ -177,6 +177,11 @@ async function runSeed(opts: MaybeSeedMenuOpts): Promise<MenuSeedOutcome> {
     return { outcome: 'skipped', reason: '缺少菜单 API 客户端' };
   }
   if (isDisposed?.()) return { outcome: 'skipped', reason: '实例已卸载' };
+  // PUT 前复查消费者就绪态（防止 GET 等待期间用户停用并重载了入站扩展）
+  if (typeof opts.isConsumerReady === 'function' && !opts.isConsumerReady()) {
+    logger?.warn?.('[menu-seed] 写入菜单前检测到 no_wake 消费者已停用或卸载，跳过本次自动铺设');
+    return { outcome: 'skipped', reason: '未装载支持 no_wake 的入站扩展' };
+  }
 
   // ① 本地一次生效检查（零网络请求）
   const local = readAllState(dataRoot)[appId];
@@ -184,20 +189,23 @@ async function runSeed(opts: MaybeSeedMenuOpts): Promise<MenuSeedOutcome> {
     return { outcome: 'already-seeded-local' };
   }
 
-  // ①.5 确认本实例实际已装载支持 `no_wake` 的入站处理器（用户停用、复制失败或替换后未重载时跳过，不写完成标记）
-  if (typeof opts.isConsumerReady === 'function' && !opts.isConsumerReady()) {
-    logger?.warn?.(
-      `[menu-seed] 本实例未装载支持 no_wake 的入站扩展（如 switch-watch.mjs 已停用、缺失或升级后未重载），暂跳过自动铺设私聊默认开关`,
-    );
-    return { outcome: 'skipped', reason: '未装载支持 no_wake 的入站扩展' };
-  }
-  // 兜底检查磁盘上的旧版 switch-watch.mjs（供未传 isConsumerReady 的调用方）
-  const swCheck = hasOutdatedSwitchWatch(dataRoot);
-  if (swCheck.outdated) {
-    logger?.warn?.(
-      `[menu-seed] 检测到旧版入站扩展 ${swCheck.file} 尚不支持 no_wake / silentOnly，暂跳过自动铺设私聊默认开关（请更新该文件并重启/重载，届时将自动补齐）`,
-    );
-    return { outcome: 'skipped', reason: '旧版 switch-watch.mjs 不支持 no_wake / silentOnly' };
+  // ①.5 确认本实例实际已装载且启用了支持 `no_wake` 的入站处理器；
+  //      仅在未提供运行时 `isConsumerReady` 检查时才回退磁盘旧版 `switch-watch.mjs` 检查。
+  if (typeof opts.isConsumerReady === 'function') {
+    if (!opts.isConsumerReady()) {
+      logger?.warn?.(
+        `[menu-seed] 本实例未装载或已停用支持 no_wake 的入站扩展（如 switch-watch.mjs 已停用、缺失或升级后未重载），暂跳过自动铺设私聊默认开关`,
+      );
+      return { outcome: 'skipped', reason: '未装载支持 no_wake 的入站扩展' };
+    }
+  } else {
+    const swCheck = hasOutdatedSwitchWatch(dataRoot);
+    if (swCheck.outdated) {
+      logger?.warn?.(
+        `[menu-seed] 检测到旧版入站扩展 ${swCheck.file} 尚不支持 no_wake / silentOnly，暂跳过自动铺设私聊默认开关（请更新该文件并重启，届时将自动补齐）`,
+      );
+      return { outcome: 'skipped', reason: '旧版 switch-watch.mjs 不支持 no_wake / silentOnly' };
+    }
   }
 
   // ② 拉取线上当前菜单
@@ -210,6 +218,11 @@ async function runSeed(opts: MaybeSeedMenuOpts): Promise<MenuSeedOutcome> {
     return { outcome: 'get-failed', reason };
   }
   if (isDisposed?.()) return { outcome: 'skipped', reason: '实例已卸载' };
+  // PUT 前复查消费者就绪态（防止 GET 等待期间用户停用并重载了入站扩展）
+  if (typeof opts.isConsumerReady === 'function' && !opts.isConsumerReady()) {
+    logger?.warn?.('[menu-seed] 写入菜单前检测到 no_wake 消费者已停用或卸载，跳过本次自动铺设');
+    return { outcome: 'skipped', reason: '未装载支持 no_wake 的入站扩展' };
+  }
 
   if (!getRes || !getRes.ok) {
     const reason = (getRes && !getRes.ok && getRes.err?.human) || '读取失败';
@@ -265,6 +278,11 @@ async function runSeed(opts: MaybeSeedMenuOpts): Promise<MenuSeedOutcome> {
   const merged: MenuItem[] = [...existing, ...toAdd];
 
   if (isDisposed?.()) return { outcome: 'skipped', reason: '实例已卸载' };
+  // PUT 前复查消费者就绪态（防止 GET 等待期间用户停用并重载了入站扩展）
+  if (typeof opts.isConsumerReady === 'function' && !opts.isConsumerReady()) {
+    logger?.warn?.('[menu-seed] 写入菜单前检测到 no_wake 消费者已停用或卸载，跳过本次自动铺设');
+    return { outcome: 'skipped', reason: '未装载支持 no_wake 的入站扩展' };
+  }
 
   let putRes: ApiResult<{ version?: number }>;
   try {

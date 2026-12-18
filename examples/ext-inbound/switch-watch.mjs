@@ -41,7 +41,10 @@ const SWITCH_LABELS = {
 
 const STATE_FILE = fileURLToPath(new URL('../data/switch-watch.json', import.meta.url));
 
-/** 默认启用（开箱即用）；若存在 ../data/switch-watch.json 且显式为 enabled:false 则暂停 */
+/** 供宿主就绪检查调用：确认本开关监听器当前确实处于启用状态（尊重 ../data/switch-watch.json 的 enabled:false） */
+export function isNoWakeEnabled() {
+  return isEnabled();
+}
 function isEnabled() {
   try {
     if (!existsSync(STATE_FILE)) return true;

@@ -15,7 +15,7 @@ import { handleInbound } from '../transport/inbound.js';
 import { registerExtCommandReloader, registerExtInboundReloader } from '../features/ext-reload.js';
 // ★ 2026-10-16 出站扩展（第六套扩展点）：配置 + 首次装载 + 给其他扩展用的"出站操控器"
 import { configureOutboundExtensions, installOutboundApi, reloadOutboundExtensions } from '../features/ext-outbound.js';
-import { configureInboundWakeRunner, loadInboundExtensions, runEarlyInboundExtensions, runInboundExtensions, runWakeExtensions, } from '../features/ext-inbound.js';
+import { configureInboundWakeRunner, hasActiveNoWakeInList, loadInboundExtensions, runEarlyInboundExtensions, runInboundExtensions, runWakeExtensions, } from '../features/ext-inbound.js';
 import { makeExtCaps } from '../features/ext-capabilities.js';
 import { stickerActivityRecorder } from '../features/sticker-gate.js';
 import { chatLedgerRecorder } from '../features/chat-ledger.js';
@@ -999,5 +999,9 @@ onDispose) {
         includeQuote: true,
         includeSender: true,
     }));
+    // 绑定本网关实例实际执行的 `inboundExts`（热重载会原地更新同一数组），避免多实例共享 dataRoot 时互读对方状态
+    return {
+        isNoWakeConsumerReady: () => hasActiveNoWakeInList(inboundExts),
+    };
 }
 //# sourceMappingURL=middleware-setup.js.map

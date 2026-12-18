@@ -1545,7 +1545,7 @@ LLM 该主动调用才做事        → tools/
 
 > ⚠️ **自动铺设只补不存在的文件**：你目录里已有同名文件时**不会覆盖**。所以**升级拿不到示例的新版** ——
 > 想用新版请先备份自己改过的那份，再手动从 `examples/` 拷过去。全新文件名的示例升级会自动铺进来。
-> 特别提醒：若你此前按旧文档安装过旧版 `switch-watch.mjs`（不含 `no_wake` / `silentOnly`），升级后 Bot `ready` 会检测到已装载处理器不支持静默开关并**跳过自动铺设两个默认私聊菜单开关**；请先备份并覆盖更新为新版 `examples/ext-inbound/switch-watch.mjs`，再执行 `/tools-reload` 或重启机器人重连，届时会自动补齐。
+> 特别提醒：若你此前按旧文档安装过旧版 `switch-watch.mjs`（不含 `no_wake` / `silentOnly`），升级后 Bot `ready` 会检测到已装载处理器不支持静默开关并**跳过自动铺设两个默认私聊菜单开关**；请先备份并覆盖更新为新版 `examples/ext-inbound/switch-watch.mjs`。注意：`/tools-reload` 仅热重载入站处理器，不会重新触发已跳过的菜单铺设；要自动补铺菜单，更新后请重启机器人并等待连接成功（重新触发 `ready`）。
 
 ---
 

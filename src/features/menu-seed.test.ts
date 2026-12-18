@@ -18,9 +18,11 @@ import {
   pushAggImage,
   pendingAggImages,
   clearAggImages,
+  prepareAggregateBlocks,
   setImageAggregateHooks,
   resetImageAggregateHooksForTest,
 } from './image-aggregate.js';
+import { getHistoryStore, historyGroupKey, consumeGroupHistory } from './history-store.js';
 import { debounceLayer } from '../gateway/debounce.js';
 import type { MenuConfig, MenuItem } from '../api/group-admin.js';
 
@@ -827,5 +829,85 @@ describe('PR #155 复审回归：menu-seed 严格结构校验 / 旧版 switch-wa
     // 写入双失败后图片仍在待发送队列中，不会被提前标 sent
     expect(pendingAggImages('c2c:U_FAIL_STORE')).toHaveLength(1);
     clearAggImages('c2c:U_FAIL_STORE');
+  });
+
+  it('v4 复审回归：consumeGroupHistory 保留快照后新消息、prepareAggregateBlocks 共享在途占用、PUT 前复查 isConsumerReady 且传运行时检查时不被旧盘文件误拦', async () => {
+    const dataRoot = makeTmpDir();
+
+    // ① consumeGroupHistory：只移除快照中已消费的 ID，保留下载期间新到达的群消息
+    const hKey = historyGroupKey('appHist', 'G_HIST');
+    const store = getHistoryStore('appHist');
+    store.clear?.(hKey);
+    await store.append(hKey, { senderId: 'U1', senderName: '甲', content: '旧1', timestamp: 1, messageId: 'mid-1' }, 100);
+    await store.append(hKey, { senderId: 'U2', senderName: '乙', content: '旧2', timestamp: 2, messageId: 'mid-2' }, 100);
+    await store.append(hKey, { senderId: 'U3', senderName: '丙', content: '下载期间新来', timestamp: 3, messageId: 'mid-new' }, 100);
+    await consumeGroupHistory('appHist', 'G_HIST', ['mid-1', 'mid-2']);
+    const remain = await store.list(hKey, 20);
+    expect(remain.map((x) => x.messageId)).toEqual(['mid-new']);
+    store.clear?.(hKey);
+
+    // ② prepareAggregateBlocks 共享在途 claimed 锁：准备中并发调用拿不到同一张图，release() 后可重试
+    const stickerDir = join(dataRoot, '表情包');
+    mkdirSync(stickerDir, { recursive: true });
+    const imgFile = join(stickerDir, 'claim.png');
+    const png1x1 = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=',
+      'base64',
+    );
+    writeFileSync(imgFile, png1x1);
+    let releaseSave!: () => void;
+    const saveGate = new Promise<void>((r) => { releaseSave = r; });
+    setImageAggregateHooks({
+      probeImageInput: async () => true,
+      saveImage: async (_d, mt) => {
+        await saveGate;
+        return { attachment: { id: 'att-claim', mediaType: mt, size: png1x1.length } };
+      },
+    });
+    clearAggImages('c2c:U_CLAIM');
+    pushAggImage('c2c:U_CLAIM', imgFile, '主人', 4);
+    const p1 = prepareAggregateBlocks('c2c:U_CLAIM', {});
+    const p2 = prepareAggregateBlocks('c2c:U_CLAIM', {});
+    releaseSave();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1).toBeDefined();
+    expect(r2).toBeUndefined();
+    r1!.release();
+    expect(pendingAggImages('c2c:U_CLAIM')).toHaveLength(1);
+    clearAggImages('c2c:U_CLAIM');
+
+    // ③ 提供 isConsumerReady 时不走旧盘文件误拦；GET 期间消费者停用时 PUT 前复查跳过且不写状态
+    const swDir = join(dataRoot, '.qqbot-extensions', 'inbound');
+    mkdirSync(swDir, { recursive: true });
+    writeFileSync(join(swDir, 'switch-watch.mjs'), 'export async function onInbound(c,n){return n();}\n', 'utf8');
+    let consumerAlive = true;
+    const updateMenu = vi.fn(async () => ({ ok: true as const, data: { version: 1 } }));
+    const rPrePut = await maybeSeedDefaultPrivateMenu({
+      appId: '1900081',
+      dataRoot,
+      isConsumerReady: () => consumerAlive,
+      api: {
+        getMenu: vi.fn(async () => {
+          consumerAlive = false; // 模拟 GET 等待期间用户停用并重载了入站扩展
+          return { ok: true as const, data: {} };
+        }),
+        updateMenu,
+      },
+    });
+    expect(rPrePut.outcome).toBe('skipped');
+    expect(updateMenu).not.toHaveBeenCalled();
+
+    // 另一实例运行时消费者持续就绪 → 即使磁盘上有停用的旧 switch-watch.mjs 也不误拦
+    const rReady = await maybeSeedDefaultPrivateMenu({
+      appId: '1900082',
+      dataRoot,
+      isConsumerReady: () => true,
+      api: {
+        getMenu: vi.fn(async () => ({ ok: true as const, data: {} })),
+        updateMenu,
+      },
+    });
+    expect(rReady.outcome).toBe('seeded');
+    expect(updateMenu).toHaveBeenCalledTimes(1);
   });
 });

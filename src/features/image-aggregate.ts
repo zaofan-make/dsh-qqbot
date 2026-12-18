@@ -55,6 +55,8 @@ export interface AggImage {
   at: number;
   /** 是否已经被聚合进过某张长图（true = 不再重复聚合） */
   sent: boolean;
+  /** 是否正被某次在途组包占用（防止并发静默/定时唤醒重复取走同一张图） */
+  claimed?: boolean;
 }
 
 /** 单格宽度（px）：够看清梗，又不至于把长图撑爆 */
@@ -188,14 +190,17 @@ export function pushAggImage(key: string, path: string, sender: string, max: num
   return arr.length;
 }
 
-/** 看某个会话还欠着哪些没聚合的图（按到达顺序，旧 → 新） */
+/** 看某个会话还欠着哪些没聚合且未被在途占用的图（按到达顺序，旧 → 新） */
 export function pendingAggImages(key: string): AggImage[] {
-  return bufferOf(key).filter((i) => !i.sent);
+  return bufferOf(key).filter((i) => !i.sent && !i.claimed);
 }
 
 /** 把这几张标成"已聚合"，之后不再重复进长图 */
 export function markAggSent(items: AggImage[]): void {
-  for (const i of items) i.sent = true;
+  for (const i of items) {
+    i.sent = true;
+    i.claimed = false;
+  }
 }
 
 /** 记住这些路径已经拼过（缓冲被挤出去以后也照样不让它们回来） */
@@ -283,15 +288,16 @@ function senderLegend(items: AggImage[]): string {
  * @param logger 日志
  */
 /**
- * 将组包与「已发送提交」拆开（2026-12-18 PR #155 复审 Major）：
- * 调用方在真正确认消息写入/入队（`stored === true`）后再调 `commit()`，
- * 若写入失败不调 `commit()`，待处理图片保留供下一次尝试。
+ * 将组包与「已发送提交」拆开，并共享在途占用状态（2026-12-18 PR #155 复审）：
+ * - 准备开始即同步占用 `claimed = true`，防止并发唤醒/静默在异步存图期间重复选中同一批图片；
+ * - 调用方确认消息写入/入队成功后调 `commit()` 提交 `sent = true`；
+ * - 若写入失败则调 `release()` 释放占用，使图片可供下一次尝试。
  */
 export async function prepareAggregateBlocks(
   key: string,
   agent: unknown,
   logger?: { debug?: (m: string) => void; warn?: (m: string) => void },
-): Promise<{ blocks: ContentBlock[]; commit: () => void } | undefined> {
+): Promise<{ blocks: ContentBlock[]; commit: () => void; release: () => void } | undefined> {
   const items = pendingAggImages(key);
   if (items.length === 0) return undefined;
   if (!probeImageInput || !saveImage) {
@@ -299,69 +305,112 @@ export async function prepareAggregateBlocks(
     return undefined;
   }
 
+  // 同步占用，避免 await 期间被并发的普通/定时唤醒重复选中同一批图片
+  for (const it of items) it.claimed = true;
+  const releaseAll = (): void => {
+    for (const it of items) {
+      if (!it.sent) it.claimed = false;
+    }
+  };
+
   let capable: boolean | undefined;
   try {
     capable = await probeImageInput(agent);
   } catch (e) {
+    releaseAll();
     logger?.debug?.(`[图片聚合] 模型能力探测失败，跳过: ${e instanceof Error ? e.message : String(e)}`);
     return undefined;
   }
   if (capable !== true) {
+    releaseAll();
     logger?.debug?.('[图片聚合] 当前模型不声明 image 输入，跳过（纯文本模型不做聚合）');
     return undefined;
   }
 
   // ── 只有 1 张：直接原图入库，不拼 ──
-  //   为什么不拼：拼一张等于白转一次码（多一次 JPEG 损失 + 多耗时），没有任何收益。
-  //   但仍然要入 ImageBlock —— "收到图就要让模型真的看到图"才是这个功能的初衷。
   if (items.length === 1) {
     const one = items[0]!;
     try {
       const buf = readFileSync(one.path);
-      if (buf.length === 0) return undefined;
+      if (buf.length === 0) {
+        releaseAll();
+        return undefined;
+      }
       const mt = mediaTypeOf(one.path);
       const saved = await saveImage(new Uint8Array(buf), mt);
-      if (!saved || !saved.attachment) return undefined;
+      if (!saved || !saved.attachment) {
+        releaseAll();
+        return undefined;
+      }
       logger?.debug?.(`[图片聚合] 单张直接注入: ${one.path}`);
-      // 顺序讲究（主人 2026-11-06 定）：**图片块在前、说明文字在后** ——
-      //   反过来的话那段说明会紧贴在用户发言后面，看着像"用户自己说了这句话"。
+      let settled = false;
       return {
         blocks: [
           { type: 'image', attachment: saved.attachment as never },
           { type: 'text', text: `（↑ ${one.sender} 发的图）` },
         ],
         commit: () => {
+          if (settled) return;
+          settled = true;
           markAggSent([one]);
           rememberAggSentPaths(key, [one.path]);
         },
+        release: () => {
+          if (settled) return;
+          settled = true;
+          releaseAll();
+        },
       };
     } catch (e) {
+      releaseAll();
       logger?.warn?.(`[图片聚合] 单张注入失败: ${e instanceof Error ? e.message : String(e)}`);
       return undefined;
     }
   }
 
   const stitched = await stitchAggImages(items);
-  if (!stitched) return undefined;
+  if (!stitched) {
+    releaseAll();
+    return undefined;
+  }
 
   let saved: { attachment: unknown } | undefined;
   try {
     saved = await saveImage(stitched.data, 'image/jpeg');
   } catch (e) {
+    releaseAll();
     logger?.warn?.(`[图片聚合] 存图失败，跳过: ${e instanceof Error ? e.message : String(e)}`);
     return undefined;
   }
-  if (!saved || !saved.attachment) return undefined;
+  if (!saved || !saved.attachment) {
+    releaseAll();
+    return undefined;
+  }
 
+  // 未被拼进长图的项（例如超出总高被裁掉或单张读失败）立即释放占用
+  const usedSet = new Set(stitched.used);
+  for (const it of items) {
+    if (!usedSet.has(it) && !it.sent) it.claimed = false;
+  }
   logger?.debug?.(`[图片聚合] 已拼 ${stitched.used.length} 张 → ${stitched.width}x${stitched.height}`);
+  let settled = false;
   return {
     blocks: [
       { type: 'image', attachment: saved.attachment as never },
       { type: 'text', text: senderLegend(stitched.used) },
     ],
     commit: () => {
+      if (settled) return;
+      settled = true;
       markAggSent(stitched.used);
       rememberAggSentPaths(key, stitched.used.map((u) => u.path));
+    },
+    release: () => {
+      if (settled) return;
+      settled = true;
+      for (const it of stitched.used) {
+        if (!it.sent) it.claimed = false;
+      }
     },
   };
 }

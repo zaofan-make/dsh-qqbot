@@ -712,6 +712,37 @@ export function debounceLayer(
 
     await runPeerFlushSerial(key, async () => {
       if (disposed) return;
+      // ★ 2026-12-18（PR #155 复审 Minor）：全静默批次在 peerFlushTail 取得执行权后必须复查回合忙态，
+      //   防止前一批普通消息刚启动回合、本批次直接进入 handleInbound 走 agent.inject 泄露给正在跑的回合。
+      if (allSilentOnly) {
+        const recScope: 'group' | 'c2c' = kind === 'group' ? 'group' : 'c2c';
+        const recPeer2 = kind === 'group'
+          ? String(trigger.msg.groupOpenid ?? trigger.msg.senderId ?? '')
+          : String(trigger.msg.senderId ?? '');
+        if (recPeer2) {
+          const busyNow = manager.findByPeer(recScope, recPeer2);
+          if (busyNow) healStuckTurn(busyNow);
+          if (busyNow?.turnActive) {
+            let targetW = windows.get(key);
+            if (!targetW) {
+              targetW = { entries: [...entries], timer: null, quote: w.quote, quoteByMsg: w.quoteByMsg, turnDeferred: true, busySince: w.busySince ?? Date.now() };
+              windows.set(key, targetW);
+            } else {
+              targetW.entries = [...entries, ...targetW.entries];
+              targetW.turnDeferred = true;
+              if (!targetW.quote && w.quote) targetW.quote = w.quote;
+              if (w.quoteByMsg) {
+                if (!targetW.quoteByMsg) targetW.quoteByMsg = new Map();
+                for (const [k2, v2] of w.quoteByMsg) if (!targetW.quoteByMsg.has(k2)) targetW.quoteByMsg.set(k2, v2);
+              }
+            }
+            clearTimer(targetW);
+            targetW.timer = setTimeout(() => void flush(key, targetW!), 800);
+            targetW.timer.unref?.();
+            return;
+          }
+        }
+      }
       try {
         if (kind === 'group') {
           const gid = String(trigger.msg.groupOpenid ?? trigger.msg.senderId ?? '');
@@ -754,7 +785,16 @@ export function debounceLayer(
             senderName: cur.senderName,
             timestamp: new Date(cur.ts).toISOString(),
           };
-          const state: Record<string, unknown> = { history: hist, aggregated: w.turnDeferred === true };
+          // ★ 2026-12-18（PR #155 复审 Major）：收集本批快照实际消费的 messageId，
+          //   交给 handleInbound 按 ID 精确清理历史，保留下载等待期间新到达的群消息。
+          const consumedIds = new Set<string>();
+          for (const h of storeHist) { const id = String(h.messageId ?? '').trim(); if (id) consumedIds.add(id); }
+          for (const e of entries) { const id = String(e.msg.messageId ?? '').trim(); if (id) consumedIds.add(id); }
+          const state: Record<string, unknown> = {
+            history: hist,
+            aggregated: w.turnDeferred === true,
+            ...(consumedIds.size > 0 ? { qqConsumedHistoryIds: [...consumedIds] } : {}),
+          };
           const curQuote = lastMid && w.quoteByMsg ? w.quoteByMsg.get(lastMid) : undefined;
           if (curQuote) state.quote = curQuote;
           else if (w.quote) state.quote = w.quote;
@@ -777,21 +817,47 @@ export function debounceLayer(
               restore: () => { if (prev === undefined) cooldownAt.delete(gid); else cooldownAt.set(gid, prev); },
             };
           }
-          // ★ 2026-12-18（PR #155 复审 Minor #4 + Major）：群聊静默分支仅下载当前消息 curMsg 的文件附件，
-          //   下载无论成败均复查 disposed，防止下载期间网关卸载后继续派发给旧管理器。
-          if (allSilentOnly) {
-            const curAtts = Array.isArray((curMsg as { attachments?: unknown[] }).attachments)
-              ? ((curMsg as { attachments: RawAttachment[] }).attachments).filter((a) => a && a.content_type === 'file' && a.url)
+          // ★ 2026-12-18（PR #155 复审）：按窗口各条消息的结构化附件逐条下载 file 附件（含早于 curMsg 的文件），
+          //   不从历史正文抽 URL；当前消息的下载挂到 state.downloadedFiles，更早条目的已落盘路径按精确原 URL 关联回对应历史行；
+          //   下载无论成败均复查 disposed。
+          const curMidStr = String(curMsg.messageId ?? '');
+          const entryFileJobs: Array<{ mid: string; isCur: boolean; atts: RawAttachment[] }> = [];
+          for (const e of entries) {
+            const atts = Array.isArray((e.msg as { attachments?: unknown[] }).attachments)
+              ? ((e.msg as { attachments: RawAttachment[] }).attachments).filter((a) => a && a.content_type === 'file' && a.url)
               : [];
-            if (curAtts.length > 0) {
+            if (atts.length === 0) continue;
+            const emid = String(e.msg.messageId ?? '');
+            const isCur = e.msg === curMsg || (curMidStr !== '' && emid === curMidStr);
+            entryFileJobs.push({ mid: emid, isCur, atts });
+          }
+          if (entryFileJobs.length > 0) {
+            const curDownloads: unknown[] = [];
+            for (const job of entryFileJobs) {
               try {
-                const dl = await downloadFileAttachments(curAtts, dataRootOf(config), String(curMsg.messageId ?? 'unknown'), logger);
-                if (dl.length > 0) state.downloadedFiles = dl;
+                const dl = await downloadFileAttachments(job.atts, dataRootOf(config), job.mid || 'unknown', logger);
+                if (disposed) return;
+                if (job.isCur) {
+                  curDownloads.push(...dl);
+                } else if (job.mid && dl.length > 0) {
+                  const targetHist = hist.find((h) => String(h.messageId ?? '') === job.mid);
+                  if (targetHist && typeof targetHist.content === 'string') {
+                    for (const item of dl) {
+                      if (item.downloaded !== false && item.url && item.displayPath) {
+                        targetHist.content = targetHist.content.includes(item.url)
+                          ? targetHist.content.replace(item.url, item.displayPath)
+                          : `${targetHist.content} [文件已下载: ${item.displayPath}]`;
+                      }
+                    }
+                  }
+                }
               } catch (err) {
-                logger.warn(`[debounce][silent-only] 群聊文件附件下载失败: ${err instanceof Error ? err.message : String(err)}`);
+                logger.warn(`[debounce] 群聊文件附件下载失败: ${err instanceof Error ? err.message : String(err)}`);
+                if (disposed) return;
               }
-              if (disposed) return;
             }
+            if (disposed) return;
+            if (curDownloads.length > 0) state.downloadedFiles = curDownloads;
           }
           logger.debug(`[debounce] flush(group ${gid}) 窗口${entries.length}条/store${storeHist.length}条 → handleInbound`);
           await handleInbound(curMsg, manager, config, logger, state);
@@ -812,13 +878,16 @@ export function debounceLayer(
             content: textLines.join('\n'),
             attachments: allAtts.length > 0 ? allAtts : undefined,
           };
+          // ★ 2026-12-18（PR #155 复审）：按窗口内实际存在需下载的 file 附件决定是否下载（覆盖全静默与「静默发文件 + 同窗关闭开关发说明」混合批次），
+          //   下载无论成败均复查 disposed。
           let downloadedFiles: unknown[] | undefined;
-          if (allSilentOnly && allAtts.length > 0) {
+          const c2cFileAtts = (allAtts as RawAttachment[]).filter((a) => a && a.content_type === 'file' && a.url);
+          if (c2cFileAtts.length > 0) {
             try {
-              const dl = await downloadFileAttachments(allAtts as RawAttachment[], dataRootOf(config), String(base.messageId ?? 'unknown'), logger);
+              const dl = await downloadFileAttachments(c2cFileAtts, dataRootOf(config), String(base.messageId ?? 'unknown'), logger);
               if (dl.length > 0) downloadedFiles = dl;
             } catch (err) {
-              logger.warn(`[debounce][silent-only] 私聊文件附件下载失败: ${err instanceof Error ? err.message : String(err)}`);
+              logger.warn(`[debounce] 私聊文件附件下载失败: ${err instanceof Error ? err.message : String(err)}`);
             }
             if (disposed) return;
           }

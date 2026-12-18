@@ -56,7 +56,6 @@ import {
 } from '../features/group-hub.js';
 import { buildGatewayEventScope, dispatchGatewayEvent, clearGatewayEventListeners, setActiveGatewayOwner } from '../features/ext-gateway-events.js';
 import { maybeSeedDefaultPrivateMenu } from '../features/menu-seed.js';
-import { hasActiveNoWakeConsumer } from '../features/ext-inbound.js';
 import type { InteractionAckCode } from '../api/group-admin.js';
 import { registerSessionManager, setBotOnline } from '../features/session-registry.js';
 import { BotplayController, registerBotplayController, setBotplayTriggerImpl, setBotplayCatalogImpl } from '../features/botplay.js';
@@ -303,7 +302,7 @@ export async function bootstrapGateway(
   //   不能走 `hooks.onDisposer` —— 那是**单槽赋值**（index.ts: `onDisposer: (d) => { gatewayDispose = d }`），
   //   下面 `ctx.effect` 里真正的 `hooks.onDisposer(dispose)` 会把它立刻覆盖掉，
   //   而热重建只调最后保存的那个函数 ⇒ debounce 的 INJECTORS / 窗口 timer 永远清不掉。
-  await setupMiddlewares(bot, config, manager, logger, ctx, (fn) => {
+  const mwHandle = await setupMiddlewares(bot, config, manager, logger, ctx, (fn) => {
     trackListener(fn);
   });
   // 2026-10-20: 消息历史台账（落盘、按会话一个文件）
@@ -1560,7 +1559,7 @@ export async function bootstrapGateway(
       api: menuApi as never,
       logger,
       isDisposed: () => gatewayDisposed,
-      isConsumerReady: () => hasActiveNoWakeConsumer(dataRootOf(config)),
+      isConsumerReady: () => mwHandle.isNoWakeConsumerReady(),
     }).then((r) => {
       if (r.outcome === 'seeded') {
         console.log(`[im-qqbot] 已自动配置私聊默认开关菜单 (${r.addedIds.join(', ')}) appId=${config.appId}`);
