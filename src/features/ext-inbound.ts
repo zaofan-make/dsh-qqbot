@@ -99,7 +99,7 @@
  *   会经 `features/ext-reload.ts` 顺带重扫一次 → **不重启也能生效**（挂载点是个读可变列表的代理，
  *   换代只是换内容，不用重挂中间件）。每次装载都**复位该扩展的熔断记录**（熔断的恢复通道）。
  */
-import { statSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { scanExtFiles } from './ext-packs.js';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -140,6 +140,8 @@ export interface InboundExtension {
   onWake?: WakeHook;
   /** 可选：模块导出的 `dispose()`，插件卸载时调用 */
   dispose?: () => unknown;
+  /** 本扩展是否实际支持消费私聊菜单 `no_wake` 静默开关（装载时判定，供 Bot ready 自动铺设前确认） */
+  supportsNoWake?: boolean;
 }
 
 /** 一次装载的汇总 */
@@ -489,6 +491,19 @@ export async function loadInboundExtensions(opts: LoadInboundOptions): Promise<I
       if (!ext) {
         result.skipped += 1;
         continue;
+      }
+      // 判定本已装载入站扩展是否具备消费 `no_wake` 静默开关的能力（显式 capabilities 声明优先，兼容源码检测）
+      const modCaps = (mod as { capabilities?: unknown; default?: { capabilities?: unknown } })?.capabilities
+        ?? (mod as { default?: { capabilities?: unknown } })?.default?.capabilities;
+      if (Array.isArray(modCaps) && modCaps.includes('no_wake')) {
+        ext.supportsNoWake = true;
+      } else if (ext.onInbound) {
+        try {
+          const src = readFileSync(abs, 'utf8');
+          ext.supportsNoWake = src.includes('no_wake') && src.includes('silentOnly');
+        } catch {
+          ext.supportsNoWake = false;
+        }
       }
       result.total += 1;
       result.extensions.push(ext);
@@ -928,6 +943,17 @@ export function clearInboundWakeRunner(owner: object): void {
 /** 诊断：当前登记了几个（`WeakMap` 查不了长度，只能给计数） */
 export function wakeRunnerCountOf(): number {
   return wakeRunnerCount;
+}
+
+/**
+ * 确认本数据根当前**实际已装载运行**的入站扩展里，是否存在支持 `no_wake`（静默不唤醒）开关的处理器。
+ * 供 Bot `ready` 自动铺设私聊默认菜单前校验：若用户停用了 `switch-watch.mjs`、复制失败、或换了新版文件却未重载，
+ * 均返回 `false` 跳过铺设（不覆盖用户停用配置，也不写本地完成标记）。
+ */
+export function hasActiveNoWakeConsumer(dataRoot: string): boolean {
+  const list = loadedByRoot.get(ik(dataRoot));
+  if (!Array.isArray(list) || list.length === 0) return false;
+  return list.some((ext) => ext.supportsNoWake === true);
 }
 
 /** 按**实例对象**跑一遍登记的 onWake 扩展；没登记（=没装扩展点/已卸载）直接返回空结果 */

@@ -14,7 +14,13 @@ import {
   type MenuSeedApiLike,
 } from './menu-seed.js';
 import { handleInbound } from '../transport/inbound.js';
-import { pushAggImage, setImageAggregateHooks } from './image-aggregate.js';
+import {
+  pushAggImage,
+  pendingAggImages,
+  clearAggImages,
+  setImageAggregateHooks,
+  resetImageAggregateHooksForTest,
+} from './image-aggregate.js';
 import { debounceLayer } from '../gateway/debounce.js';
 import type { MenuConfig, MenuItem } from '../api/group-admin.js';
 
@@ -26,6 +32,7 @@ function makeTmpDir(): string {
 }
 
 afterEach(() => {
+  resetImageAggregateHooksForTest();
   while (tmpDirs.length > 0) {
     const d = tmpDirs.pop()!;
     try { rmSync(d, { recursive: true, force: true }); } catch { /* ignore */ }
@@ -289,6 +296,32 @@ describe('examples/ext-inbound/switch-watch.mjs 行为与自动铺设白名单',
     expect(silentOnly).not.toHaveBeenCalled();
     expect(rewriteCap).not.toHaveBeenCalled();
     expect(nextCmd).toHaveBeenCalledTimes(1);
+
+    // ⑤ 未知开关 ID（foo_flag=1）忽略不改写正文；silentOnly 返回 false 时退回 silentInto + annihilate 并调 next() 终止链路
+    rewriteCap.mockClear();
+    const nextUnknown = vi.fn(async () => {});
+    await mod.onInbound({
+      message: { kind: 'c2c', content: '你好', messageScene: { ext: ['foo_flag=1'] } },
+      isOwner: true,
+      silentOnly,
+      rewrite: rewriteCap,
+    }, nextUnknown);
+    expect(rewriteCap).not.toHaveBeenCalled();
+    expect(nextUnknown).toHaveBeenCalledTimes(1);
+
+    const silentInto = vi.fn(() => true);
+    const annihilate = vi.fn(() => true);
+    const nextFallback = vi.fn(async () => {});
+    await mod.onInbound({
+      message: { kind: 'c2c', content: '补充图说明', messageScene: { ext: ['no_wake=1'] } },
+      isOwner: true,
+      silentOnly: vi.fn(() => false),
+      silentInto,
+      annihilate,
+    }, nextFallback);
+    expect(silentInto).toHaveBeenCalledTimes(1);
+    expect(annihilate).toHaveBeenCalledTimes(1);
+    expect(nextFallback).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -632,5 +665,167 @@ describe('PR #155 复审回归：menu-seed 严格结构校验 / 旧版 switch-wa
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('v3 复审安全与数据完整性：拒绝显式 null 菜单/null 项、isConsumerReady=false 跳过、旧实例 put-failed 后新实例补跑、CWE-73 拦截正文路径与静默写失败不提交已发标记', async () => {
+    const dataRoot = makeTmpDir();
+    const updateMenu = vi.fn(async () => ({ ok: true as const, data: { version: 1 } }));
+
+    // ① 拒绝 { menu: null } / { menu: { items: null } } / { menu: { items: [null] } }
+    for (const bad of [{ menu: null }, { menu: { items: null } }, { menu: { items: [null] } }]) {
+      const r = await maybeSeedDefaultPrivateMenu({
+        appId: '1900071',
+        dataRoot,
+        api: {
+          getMenu: vi.fn(async () => ({ ok: true as const, data: bad as never })),
+          updateMenu,
+        },
+      });
+      expect(r.outcome).toBe('get-failed');
+    }
+    expect(updateMenu).not.toHaveBeenCalled();
+
+    // ② isConsumerReady() 返回 false（用户停用或未加载 switch-watch）→ 跳过 PUT 且不写状态
+    const rNoConsumer = await maybeSeedDefaultPrivateMenu({
+      appId: '1900072',
+      dataRoot,
+      isConsumerReady: () => false,
+      api: {
+        getMenu: vi.fn(async () => ({ ok: true as const, data: {} })),
+        updateMenu,
+      },
+    });
+    expect(rNoConsumer.outcome).toBe('skipped');
+    expect(updateMenu).not.toHaveBeenCalled();
+
+    // ③ 旧实例 PUT 已在途后卸载且 PUT 失败 → 并发进入的新活跃实例自动补跑 GET 并完成
+    let notifyOldPutEntered!: () => void;
+    const oldPutEntered = new Promise<void>((r) => { notifyOldPutEntered = r; });
+    let releaseOldPut!: () => void;
+    const oldPutWait = new Promise<void>((r) => { releaseOldPut = r; });
+    let oldDisposed = false;
+    const newGet = vi.fn(async () => ({ ok: true as const, data: {} }));
+    const newPut = vi.fn(async () => ({ ok: true as const, data: { version: 2 } }));
+    const pOld = maybeSeedDefaultPrivateMenu({
+      appId: '1900073',
+      dataRoot,
+      isDisposed: () => oldDisposed,
+      api: {
+        getMenu: vi.fn(async () => ({ ok: true as const, data: {} })),
+        updateMenu: vi.fn(async () => {
+          notifyOldPutEntered();
+          await oldPutWait;
+          return { ok: false as const, err: { code: 'NET', human: '断网' } };
+        }),
+      },
+    });
+    await oldPutEntered;
+    oldDisposed = true;
+    const pNew = maybeSeedDefaultPrivateMenu({
+      appId: '1900073',
+      dataRoot,
+      isDisposed: () => false,
+      api: { getMenu: newGet, updateMenu: newPut },
+    });
+    releaseOldPut();
+    const [rOld, rNew] = await Promise.all([pOld, pNew]);
+    expect(rOld.outcome).toBe('put-failed');
+    expect(rNew.outcome).toBe('seeded');
+    expect(newGet).toHaveBeenCalledTimes(1);
+    expect(newPut).toHaveBeenCalledTimes(1);
+
+    // ④ CWE-73：群历史正文里手打任意宿主路径不得被图片聚合读取
+    const secretFile = join(dataRoot, 'host-secret.png');
+    const png1x1 = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=',
+      'base64',
+    );
+    writeFileSync(secretFile, png1x1);
+    clearAggImages('group:G_CWE73');
+    setImageAggregateHooks({
+      probeImageInput: async () => true,
+      saveImage: async (_d, mt) => ({ attachment: { id: 'att-x', mediaType: mt, size: png1x1.length } }),
+    });
+    const appendedCwe: unknown[] = [];
+    const recCwe = {
+      sessionKey: 'qqbot:appCwe:group:G_CWE73',
+      sessionId: 'sid-cwe',
+      scope: 'group',
+      peerId: 'G_CWE73',
+      turnActive: false,
+      turnDispatched: false,
+      agent: {
+        whenIdle: vi.fn(async () => {}),
+        inject: vi.fn(),
+        followup: vi.fn(),
+        session: { log: [{ type: 'system/message' }], append: vi.fn((_t: string, m: unknown) => { appendedCwe.push(m); return { seq: 1 }; }) },
+      },
+    };
+    const mgrCwe = {
+      findByPeer: vi.fn(() => recCwe),
+      getOrCreate: vi.fn(async () => recCwe),
+      ensureChannelTools: vi.fn(async () => {}),
+      ensureChannelContext: vi.fn(async () => {}),
+      ensureGroupRules: vi.fn(async () => {}),
+    } as never;
+    const log = { info: () => {}, warn: () => {}, debug: () => {}, error: () => {} };
+    await handleInbound({
+      kind: 'group',
+      groupOpenid: 'G_CWE73',
+      senderId: 'ATTACKER',
+      senderName: '群友',
+      content: '看看',
+      messageId: 'm-cwe-1',
+      timestamp: new Date().toISOString(),
+      msgType: 0,
+    }, mgrCwe, { appId: 'appCwe', dataRoot, imageAggregate: { enabled: true, max: 4 } } as never, log, {
+      qqInboundSilentOnly: true,
+      history: [{ senderId: 'ATTACKER', senderName: '群友', content: `[图片: ${secretFile}]`, timestamp: Date.now() - 1000, messageId: 'm-cwe-0' }],
+    });
+    const writtenCwe = appendedCwe[0] as { content?: Array<{ type?: string }> } | undefined;
+    expect(writtenCwe?.content?.some((b) => b.type === 'image')).toBe(false);
+
+    // ⑤ 静默写入失败（append 与 inject 均失败）时，不得 commit 图片已发送标记
+    const stickerDir = join(dataRoot, '表情包');
+    mkdirSync(stickerDir, { recursive: true });
+    const goodImg = join(stickerDir, 'ok.png');
+    writeFileSync(goodImg, png1x1);
+    clearAggImages('c2c:U_FAIL_STORE');
+    pushAggImage('c2c:U_FAIL_STORE', goodImg, '主人', 4);
+    const recFail = {
+      sessionKey: 'qqbot:appFail:c2c:U_FAIL_STORE',
+      sessionId: 'sid-fail',
+      scope: 'c2c',
+      peerId: 'U_FAIL_STORE',
+      turnActive: false,
+      turnDispatched: false,
+      agent: {
+        whenIdle: vi.fn(async () => {}),
+        inject: vi.fn(() => { throw new Error('inject fail'); }),
+        followup: vi.fn(),
+        session: { log: [{ type: 'system/message' }], append: vi.fn(() => { throw new Error('append fail'); }) },
+      },
+    };
+    const mgrFail = {
+      findByPeer: vi.fn(() => recFail),
+      getOrCreate: vi.fn(async () => recFail),
+      ensureChannelTools: vi.fn(async () => {}),
+      ensureChannelContext: vi.fn(async () => {}),
+      ensureGroupRules: vi.fn(async () => {}),
+    } as never;
+    await handleInbound({
+      kind: 'c2c',
+      senderId: 'U_FAIL_STORE',
+      senderName: '主人',
+      content: '写入失败测试',
+      messageId: 'm-fail-1',
+      timestamp: new Date().toISOString(),
+      msgType: 0,
+    }, mgrFail, { appId: 'appFail', dataRoot, imageAggregate: { enabled: true, max: 4 } } as never, log, {
+      qqInboundSilentOnly: true,
+    });
+    // 写入双失败后图片仍在待发送队列中，不会被提前标 sent
+    expect(pendingAggImages('c2c:U_FAIL_STORE')).toHaveLength(1);
+    clearAggImages('c2c:U_FAIL_STORE');
   });
 });

@@ -1,5 +1,5 @@
 import { clearTurnActive, noteTurnProgress, markTurnDispatched, healStuckTurn } from '../session/turn-activity.js';
-import { resolveInterjectOwner } from '../session/interject-owner.js';
+import { resolveInterjectOwner, executeInterjectOnRecord, } from '../session/interject-owner.js';
 import { resolve as resolvePath } from 'node:path';
 import { OutboundBuffer, sendRichOutbound } from './outbound-buffer.js';
 import { containsMedia, normalizeMediaMarkers, parseOutbound, collectRecallIndices, resolveSource, encodeMediaMarkerSource } from './rich-media.js';
@@ -89,10 +89,10 @@ const C2C_TYPING_THROTTLE_MS = 25_000;
  *   这里用 `record.agent.followup` 实现 appendWake（与 caps.appendWake 同一条路：
  *   走正常回合，dsh 会先补人设，天然安全）。拿不到 agent 就返回 false，绝不抛。
  */
-function outboundExtCaps(record, manager, ownersFallback) {
+function outboundExtCaps(record, manager, ownersFallback, logger) {
     const agent = record?.agent;
     const ga = (manager?.groupAdmin ?? manager?.mediaApi);
-    const appendWakeImpl = async (text, ownerId) => {
+    const appendWakeImpl = async (text) => {
         const t = String(text ?? '').trim();
         if (!t)
             return false;
@@ -102,21 +102,18 @@ function outboundExtCaps(record, manager, ownersFallback) {
             // fork 换代后，捕获的 agent 已不是当前会话的 agent：拒绝投递，且不写入新会话状态
             if (record?.agent !== agent)
                 return false;
-            // 后台/出站扩展唤醒默认不赋予主人身份（仅在显式合法的 ownerId 下授予）：按宿主真实发车标记 `turnDispatched` 判忙
+            // 后台/出站扩展唤醒不赋予主人身份：按宿主真实发车标记 `turnDispatched` 判忙
             const rec = record;
             if (rec)
                 healStuckTurn(rec);
             const hostBusy = rec?.turnDispatched === true;
             if (rec && !hostBusy) {
-                rec.turnSenderId = ownerId;
+                rec.turnSenderId = undefined;
                 rec.panelTurnAuthorized = false;
                 try {
                     manager?.clearWebDirectTurn?.(rec.sessionId);
                 }
                 catch { /* ignore */ }
-                rec.turnOrigin = 'qq';
-                rec.interjectLifted = false;
-                rec.turnStartAt = Date.now();
             }
             // createUserMessage 自带稳定 id（签名禁止外部传 id），不会让 dsh-session 校验 corrupt
             agent.followup(createUserMessage({ content: [{ type: 'text', text: t }], source: { kind: 'user' } }));
@@ -130,55 +127,44 @@ function outboundExtCaps(record, manager, ownersFallback) {
     };
     return {
         appendWake: (text) => appendWakeImpl(text),
-        // ★ 2026-12-18：当前回合即时插话反馈（优先 steer，其次忙时 inject，空闲无 steer 退回 appendWake）
-        //   默认不赋予主人身份；传 `{ asOwner: true, ownerOpenid? }` 且命中本实例主人白名单时绑定 turnSenderId。
+        // ★ 2026-12-18：当前回合即时插话反馈（复用 executeInterjectOnRecord：仅看 turnDispatched 判忙，
+        //   预占位窗口走 inject 不抢跑，异常回滚状态，纯出站反馈不解除 Web 回合静默）
         appendInterject: async (text, opts) => {
-            const t = String(text ?? '').trim();
-            if (!t || !agent)
-                return false;
-            const liveOwners = typeof manager?.getOwners === 'function' ? manager.getOwners() : ownersFallback;
-            const ownerRes = resolveInterjectOwner(liveOwners, opts);
-            if (!ownerRes.ok)
-                return false;
-            const ownerId = ownerRes.ownerId;
             try {
+                const t = String(text ?? '').trim();
+                if (!t || !agent)
+                    return false;
                 // fork 换代后，捕获的 agent 已不是当前会话的 agent：拒绝投递
                 if (record?.agent !== agent)
                     return false;
                 const rec = record;
-                if (rec)
-                    healStuckTurn(rec);
-                const hostBusy = rec?.turnDispatched === true || rec?.turnActive === true;
+                const liveOwners = typeof manager?.getOwners === 'function' ? manager.getOwners() : ownersFallback;
+                const ownerRes = resolveInterjectOwner(liveOwners, opts);
+                if (!ownerRes.ok) {
+                    logger?.warn?.(`[outbound] appendInterject 被拒: ${ownerRes.reason}`);
+                    return false;
+                }
+                if (ownerRes.ownerId && !rec) {
+                    logger?.warn?.('[outbound] appendInterject 被拒: 缺少会话记录，无法绑定主人身份');
+                    return false;
+                }
                 const msg = createUserMessage({ content: [{ type: 'text', text: t }], source: { kind: 'user' } });
-                if (typeof agent.steer === 'function') {
-                    if (rec && !hostBusy) {
-                        rec.turnSenderId = ownerId;
-                        rec.panelTurnAuthorized = false;
-                        try {
-                            manager?.clearWebDirectTurn?.(rec.sessionId);
-                        }
-                        catch { /* ignore */ }
-                        rec.turnOrigin = 'qq';
-                        rec.interjectLifted = false;
-                        rec.turnStartAt = Date.now();
-                    }
-                    else if (rec && ownerId) {
-                        rec.turnSenderId = ownerId;
-                    }
-                    agent.steer(msg);
-                    if (rec)
-                        markTurnDispatched(rec, Date.now(), { refresh: !hostBusy });
-                    return true;
+                const r = executeInterjectOnRecord({
+                    agent,
+                    record: rec,
+                    message: msg,
+                    ownerId: ownerRes.ownerId,
+                    clearWebDirectTurn: (sid) => manager?.clearWebDirectTurn?.(sid),
+                    liftWebTurnSilent: false,
+                });
+                if (!r.ok) {
+                    logger?.warn?.(`[outbound] appendInterject 失败: ${r.reason}`);
+                    return false;
                 }
-                if (hostBusy && typeof agent.inject === 'function') {
-                    if (rec && ownerId)
-                        rec.turnSenderId = ownerId;
-                    agent.inject(msg);
-                    return true;
-                }
-                return await appendWakeImpl(t, ownerId);
+                return true;
             }
-            catch {
+            catch (err) {
+                logger?.warn?.(`[outbound] appendInterject 异常: ${err instanceof Error ? err.message : String(err)}`);
                 return false;
             }
         },
@@ -613,7 +599,7 @@ class OutboundRouter {
             //   `ctx.dataRoot` 的权威来源是**桶**（`runOutboundChain` 合并 `bucket.cfg.dataRoot`），
             //   而调用方的 opts 在合并里**排在最后**、会把桶值覆盖掉。类型 `OutboundExtHook`
             //   也故意不含它 —— 谁塞谁编译报错。
-            ...outboundExtCaps(record, this.manager, this.config.groupAdmin?.owners),
+            ...outboundExtCaps(record, this.manager, this.config.groupAdmin?.owners, this.logger),
         };
     }
     /**
@@ -677,7 +663,7 @@ class OutboundRouter {
         void (async () => {
             try {
                 const { runOutboundTurnEnd } = await import('../features/ext-outbound.js');
-                const caps = outboundExtCaps(record, this.manager, this.config.groupAdmin?.owners);
+                const caps = outboundExtCaps(record, this.manager, this.config.groupAdmin?.owners, this.logger);
                 const result = await runOutboundTurnEnd(st.last, {
                     target: this.resolveTarget(record),
                     sender: this.bot,

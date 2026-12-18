@@ -5,7 +5,8 @@ import { peerOfMessage } from '../shared/peer-key.js';
 import { exportLinksForMessage, extractUrls } from '../features/msg-history.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { isAbsolute, join as joinPath, relative as relativePath, resolve as resolvePath } from 'node:path';
 import { markTurnActive, markTurnDispatched, healStuckTurn } from '../session/turn-activity.js';
 import { skipSilentAppend } from '../session/surface-guard.js';
 import { c2cNameOf } from '../features/c2c-name.js';
@@ -21,7 +22,7 @@ import { registerMsgIndex } from './msg-index.js';
 import { createValueScorer, appendScoreLog, OTHER_MENTION_PENALTY } from '../features/value-score.js';
 import { getStickerStore, computeDHash } from '../features/sticker-store.js';
 import { lookupImagePath, rememberImagePath } from '../features/image-path-cache.js';
-import { pushAggImage, buildAggregateBlocks } from '../features/image-aggregate.js';
+import { pushAggImage, buildAggregateBlocks, prepareAggregateBlocks } from '../features/image-aggregate.js';
 import { noteSegmentScore } from '../features/segment-score.js';
 import { extractFaceImageUrls, slimQuoteText } from './quote-text.js';
 import { lookupMsgContent, rememberMsgContent } from './msg-content-cache.js';
@@ -363,10 +364,46 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
             const _aggMax = typeof config.imageAggregate.max === 'number' ? config.imageAggregate.max : 4;
             const _aggSender = String(msg.senderName || msg.senderId || '某人');
             const _stickerDir = stickerDirOf(config);
+            const _dataRoot = dataRootOf(config);
+            // ★ 2026-12-18（PR #155 安全加固 CWE-73）：严禁把群聊正文手打的任意本机路径当作图片附件读取。
+            //   仅允许指向本机器人受控媒体目录（表情包图库 / .qqbot/attachments）或本次下载表里的真实落盘路径。
+            const _trustedRoots = [];
+            for (const rawRoot of [_stickerDir, _dataRoot ? joinPath(_dataRoot, '.qqbot', 'attachments') : '']) {
+                if (!rawRoot)
+                    continue;
+                try {
+                    _trustedRoots.push(existsSync(rawRoot) ? realpathSync(rawRoot) : resolvePath(rawRoot));
+                }
+                catch {
+                    _trustedRoots.push(resolvePath(rawRoot));
+                }
+            }
+            const _trustedDownloaded = new Set(downloaded.filter((d) => d.downloaded !== false && d.localPath).map((d) => resolvePath(d.localPath)));
+            const _isTrustedLocalPath = (p) => {
+                try {
+                    if (!existsSync(p))
+                        return false;
+                    const abs = resolvePath(p);
+                    if (_trustedDownloaded.has(abs))
+                        return true;
+                    const real = realpathSync(abs);
+                    const norm = (s) => (process.platform === 'win32' ? s.toLowerCase() : s);
+                    const realNorm = norm(real);
+                    for (const root of _trustedRoots) {
+                        const rel = relativePath(norm(root), realNorm);
+                        if (rel && !rel.startsWith('..') && !isAbsolute(rel))
+                            return true;
+                    }
+                    return false;
+                }
+                catch {
+                    return false;
+                }
+            };
             const _items = [];
             const _seen = new Set();
             const _add = (p, by) => {
-                if (!p || _seen.has(p) || !existsSync(p))
+                if (!p || _seen.has(p) || !_isTrustedLocalPath(p))
                     return;
                 _seen.add(p);
                 _items.push({ p, by });
@@ -374,7 +411,7 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
             // ★★ 先补录"聚合窗口里更早那些消息"的图（2026-11-06 实测踩到的坑）：
             //   主人连发 4 张图，QQ/中间件把它们并成**一条**入站 —— `msg.attachments` 只带最后那张，
             //   前 3 张只剩 `[图片: xxx]` 躺在 history 里 ⇒ 不补录就永远只拼到 1 张。
-            //   历史条目自己带 senderName，逐张按原主分别记。
+            //   历史条目自己带 senderName，逐张按原主分别记（均受 _isTrustedLocalPath 路径边界校验）。
             for (const _h of (mwState.history ?? [])) {
                 if (!_h.content || _h.messageId === msg.messageId)
                     continue;
@@ -398,9 +435,10 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
                 if (!/image/.test(_ct))
                     continue;
                 const _url = String(_a?.url ?? '').trim();
-                // ① 中间件已经下载到本地的（按 filename 对上号）
+                // ① 中间件已经下载到本地的（优先按 url 匹配，再按 filename，且必须已真实落盘）
                 const _fn = String(_a?.filename ?? '');
-                const _d = _fn ? downloaded.find((x) => x.filename === _fn) : undefined;
+                const _d = (_url ? downloaded.find((x) => x.downloaded !== false && x.url && x.url === _url) : undefined)
+                    ?? (_fn ? downloaded.find((x) => x.downloaded !== false && x.filename === _fn) : undefined);
                 if (_d?.localPath && existsSync(_d.localPath)) {
                     _add(_d.localPath, _aggSender);
                     continue;
@@ -1217,16 +1255,19 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
     //     · 绝不回落到 `followup`（严守「不唤醒 AI」契约）。
     const extSilentOnly = mwState.qqInboundSilentOnly === true && mwState.qqInboundForceWake !== true;
     if (extSilentOnly) {
-        // ★ 2026-12-18（PR #155 复审 Major #1）：在静默落盘/注入前先构建多模态图片块，
-        //   确保连续开启「不唤醒AI」发多张图时，图片块随本条消息完整写入上下文（避免超过 aggMax 后被缓冲挤掉只剩文本路径）。
+        // ★ 2026-12-18（PR #155 复审 Major #1 + CodeRabbit）：在静默落盘/注入前先构建多模态图片块，
+        //   并将组包与「已发送提交」拆开 —— 仅当最终 `stored === true` 时才 commit 已发送标记，
+        //   避免 session.append 与 agent.inject 双双失败时图片被永久吞掉。
         //   ⚠️ 红线：绝不能在静默分支里调用 markTurnActive（静默不唤醒 AI，不会触发 turn/end）。
+        let commitAggImages;
         try {
             if (config.imageAggregate?.enabled === true) {
-                const aggBlocks = await buildAggregateBlocks(`${scope}:${peerId}`, record.agent, logger);
-                if (aggBlocks && aggBlocks.length > 0) {
+                const prep = await prepareAggregateBlocks(`${scope}:${peerId}`, record.agent, logger);
+                if (prep && prep.blocks.length > 0) {
                     const prev = message.content ?? content;
-                    message = createUserMessage({ content: [...prev, ...aggBlocks], source: { kind: 'user' } });
-                    logger.info(`[silent-only][图片聚合] 已随静默消息写入图片块: key=${scope}:${peerId} 块数=${aggBlocks.length}`);
+                    message = createUserMessage({ content: [...prev, ...prep.blocks], source: { kind: 'user' } });
+                    commitAggImages = prep.commit;
+                    logger.info(`[silent-only][图片聚合] 已准备静默图片块: key=${scope}:${peerId} 块数=${prep.blocks.length}`);
                 }
             }
         }
@@ -1280,6 +1321,12 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
         }
         else {
             stored = injectOnly();
+        }
+        if (stored) {
+            try {
+                commitAggImages?.();
+            }
+            catch { /* ignore */ }
         }
         record.lastInboundAt = Date.now();
         if (stored && scope === 'group') {
@@ -2445,8 +2492,9 @@ function buildDynamicCtx(msg, downloaded) {
         const meta = [att.filename, dim, size].filter(Boolean).join(' ');
         const head = meta ? `${meta} ` : '';
         if (kind === 'file') {
-            // 文件: 有本地落盘路径就给路径(便于 AI 直接读盘), 否则回退原始 URL。
-            const d = downloaded.find(x => x.filename === att.filename);
+            // 文件: 仅当确实下载落盘（downloaded !== false）才用本地路径替换 URL；优先按原 URL 一对一匹配，防同名文件串路径。
+            const d = (att.url ? downloaded.find((x) => x.downloaded !== false && x.url && x.url === att.url) : undefined)
+                ?? downloaded.find((x) => x.downloaded !== false && !x.url && x.filename === att.filename);
             const target = d?.displayPath ?? att.url;
             if (target)
                 lines.push(`- File: ${head}→ ${target}`);

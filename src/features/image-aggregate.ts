@@ -150,6 +150,12 @@ export function setImageAggregateHooks(hooks: { probeImageInput?: ImageProbe; sa
   if (hooks.saveImage) saveImage = hooks.saveImage;
 }
 
+/** 仅单测用：还原全局宿主钩子，避免用例间串味 */
+export function resetImageAggregateHooksForTest(): void {
+  probeImageInput = undefined;
+  saveImage = undefined;
+}
+
 /** 取某会话的缓冲（没有就建） */
 function bufferOf(key: string): AggImage[] {
   let arr = buffers.get(key);
@@ -276,7 +282,16 @@ function senderLegend(items: AggImage[]): string {
  * @param agent 当前会话 agent（探测模型能力用）
  * @param logger 日志
  */
-export async function buildAggregateBlocks(key: string, agent: unknown, logger?: { debug?: (m: string) => void; warn?: (m: string) => void }): Promise<ContentBlock[] | undefined> {
+/**
+ * 将组包与「已发送提交」拆开（2026-12-18 PR #155 复审 Major）：
+ * 调用方在真正确认消息写入/入队（`stored === true`）后再调 `commit()`，
+ * 若写入失败不调 `commit()`，待处理图片保留供下一次尝试。
+ */
+export async function prepareAggregateBlocks(
+  key: string,
+  agent: unknown,
+  logger?: { debug?: (m: string) => void; warn?: (m: string) => void },
+): Promise<{ blocks: ContentBlock[]; commit: () => void } | undefined> {
   const items = pendingAggImages(key);
   if (items.length === 0) return undefined;
   if (!probeImageInput || !saveImage) {
@@ -307,15 +322,19 @@ export async function buildAggregateBlocks(key: string, agent: unknown, logger?:
       const mt = mediaTypeOf(one.path);
       const saved = await saveImage(new Uint8Array(buf), mt);
       if (!saved || !saved.attachment) return undefined;
-      markAggSent([one]);
-      rememberAggSentPaths(key, [one.path]);
       logger?.debug?.(`[图片聚合] 单张直接注入: ${one.path}`);
       // 顺序讲究（主人 2026-11-06 定）：**图片块在前、说明文字在后** ——
       //   反过来的话那段说明会紧贴在用户发言后面，看着像"用户自己说了这句话"。
-      return [
-        { type: 'image', attachment: saved.attachment as never },
-        { type: 'text', text: `（↑ ${one.sender} 发的图）` },
-      ];
+      return {
+        blocks: [
+          { type: 'image', attachment: saved.attachment as never },
+          { type: 'text', text: `（↑ ${one.sender} 发的图）` },
+        ],
+        commit: () => {
+          markAggSent([one]);
+          rememberAggSentPaths(key, [one.path]);
+        },
+      };
     } catch (e) {
       logger?.warn?.(`[图片聚合] 单张注入失败: ${e instanceof Error ? e.message : String(e)}`);
       return undefined;
@@ -334,13 +353,24 @@ export async function buildAggregateBlocks(key: string, agent: unknown, logger?:
   }
   if (!saved || !saved.attachment) return undefined;
 
-  markAggSent(stitched.used);
-  rememberAggSentPaths(key, stitched.used.map((u) => u.path));
   logger?.debug?.(`[图片聚合] 已拼 ${stitched.used.length} 张 → ${stitched.width}x${stitched.height}`);
-  return [
-    { type: 'image', attachment: saved.attachment as never },
-    { type: 'text', text: senderLegend(stitched.used) },
-  ];
+  return {
+    blocks: [
+      { type: 'image', attachment: saved.attachment as never },
+      { type: 'text', text: senderLegend(stitched.used) },
+    ],
+    commit: () => {
+      markAggSent(stitched.used);
+      rememberAggSentPaths(key, stitched.used.map((u) => u.path));
+    },
+  };
+}
+
+export async function buildAggregateBlocks(key: string, agent: unknown, logger?: { debug?: (m: string) => void; warn?: (m: string) => void }): Promise<ContentBlock[] | undefined> {
+  const prep = await prepareAggregateBlocks(key, agent, logger);
+  if (!prep) return undefined;
+  prep.commit();
+  return prep.blocks;
 }
 
 /**

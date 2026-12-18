@@ -1,19 +1,25 @@
 /**
- * interject-owner.ts — 合成消息即时插话的「可选主人身份」校验与归一化（2026-12-18）
+ * interject-owner.ts — 合成消息即时插话的「可选主人身份」校验与公共回合状态机（2026-12-18）
  *
- * 规则（fail-closed）：
- *   1. 默认 `asOwner !== true`：绝不赋予主人身份（返回 `{ ok: true, ownerId: undefined }`）；
- *   2. `asOwner === true` 且未指定 `ownerOpenid`：取本实例主人白名单 `owners[0]`；
- *      若 `owners` 为空，返回 `{ ok: false, reason }` 拒绝（不伪造主人 openid）；
- *   3. `asOwner === true` 且显式传入 `ownerOpenid`：必须在 `owners` 白名单内，否则返回 `{ ok: false, reason }` 拒绝。
+ * 统一服务 `SessionManager.interjectToPeer`、`ext-capabilities.appendInterject` 与 `outboundExtCaps.appendInterject`，
+ * 避免三处复制同一套回合状态切换逻辑导致漂移：
+ *   1. 主人身份（fail-closed）：默认 `asOwner !== true` 不赋予主人身份；`asOwner === true` 仅接受本实例主人白名单
+ *      （缺省取 `owners[0]`，显式 `ownerOpenid` 必须在白名单内），空白名单或非法 ID 拒绝返回 `false`，且绝不修改 `panelTurnAuthorized`。
+ *   2. 判忙红线：严格只认 `turnDispatched === true`（宿主已真正发车）；对 `turnActive === true && !turnDispatched`
+ *      的「入站预占位 await 窗口」严禁调用 `steer`（否则会在空闲宿主上抢跑幽灵回合、导致入站跳过身份/面板授权绑定）：
+ *      · 无 `ownerId` 且支持 `inject` → 走 `agent.inject`（等待入站回合首步领取，不置 `turnDispatched`）；
+ *      · 请求 `asOwner` 或无 `inject` → fail-closed 拒绝，避免抢跑或丢失主人身份。
+ *   3. 异常回滚：若宿主 `steer` / `inject` / `followup` 同步抛错，立即恢复修改前的回合状态，绝不残留错误的主人归属。
+ *   4. 降级保真：若宿主忙碌且既无 `steer` 也无 `inject`、只能退回 `followup`（排下一回合），请求 `asOwner` 时明确拒绝，
+ *      防止当前回合结束后清空 `turnSenderId` 导致主人身份静默丢失。
  */
+import { normalizeOwners } from './web-direct.js';
+import { healStuckTurn, markTurnDispatched } from './turn-activity.js';
 export function normalizeOwnerList(owners) {
-    if (!Array.isArray(owners))
-        return [];
+    const cleaned = normalizeOwners(owners);
     const out = [];
-    for (const x of owners) {
-        const s = String(x ?? '').trim();
-        if (s && !out.includes(s))
+    for (const s of cleaned) {
+        if (!out.includes(s))
             out.push(s);
     }
     return out;
@@ -33,5 +39,145 @@ export function resolveInterjectOwner(owners, opts) {
         return { ok: false, reason: '未配置主人白名单（groupAdmin.owners 为空），无法以主人身份插话' };
     }
     return { ok: true, ownerId: list[0] };
+}
+/**
+ * 统一的即时插话执行器（带预占位窗口保护、异常快照回滚、可选解除 webTurnSilent 与 asOwner 降级保真）。
+ */
+export function executeInterjectOnRecord(params) {
+    const { agent, record, message, ownerId, clearWebDirectTurn, liftWebTurnSilent } = params;
+    if (record)
+        healStuckTurn(record);
+    const hostBusy = record?.turnDispatched === true;
+    const inPreDispatchWindow = !hostBusy && record?.turnActive === true;
+    // ① 入站预占位 await 窗口（turnActive=true && turnDispatched=false）：
+    //    宿主 driver 此时仍空闲，inbound 即将完成装配并绑定发起人身份与面板授权。
+    //    严禁调 steer 抢跑开幽灵回合；无 ownerId 时走 inject 交给即将启动的回合首步领取，有 ownerId 时 fail-closed 拒绝。
+    if (inPreDispatchWindow) {
+        if (ownerId) {
+            return { ok: false, reason: '入站回合正在装配中，暂不抢跑以主人身份插话' };
+        }
+        if (typeof agent.inject === 'function') {
+            try {
+                agent.inject(message);
+                if (record)
+                    record.lastActivity = Date.now();
+                return { ok: true, mode: 'pre-dispatch-inject', hostBusy: false };
+            }
+            catch (err) {
+                return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+            }
+        }
+        return { ok: false, reason: '入站回合正在装配中且 agent 无 inject 能力' };
+    }
+    // 快照：确保宿主同步抛错时完整回滚，绝不残留被修改的 turnSenderId / turnOrigin 等状态
+    const snap = record
+        ? {
+            turnSenderId: record.turnSenderId,
+            panelTurnAuthorized: record.panelTurnAuthorized,
+            turnOrigin: record.turnOrigin,
+            interjectLifted: record.interjectLifted,
+            turnStartAt: record.turnStartAt,
+            lastInboundAt: record.lastInboundAt,
+        }
+        : undefined;
+    const rollback = () => {
+        if (!record || !snap)
+            return;
+        record.turnSenderId = snap.turnSenderId;
+        record.panelTurnAuthorized = snap.panelTurnAuthorized;
+        record.turnOrigin = snap.turnOrigin;
+        record.interjectLifted = snap.interjectLifted;
+        record.turnStartAt = snap.turnStartAt;
+        record.lastInboundAt = snap.lastInboundAt;
+    };
+    const bindIdleNewTurn = (now) => {
+        if (!record)
+            return;
+        record.turnSenderId = ownerId;
+        record.panelTurnAuthorized = false;
+        record.turnOrigin = 'qq';
+        record.interjectLifted = false;
+        record.turnStartAt = now;
+    };
+    const applyBusyMeta = (now) => {
+        if (!record)
+            return;
+        if (ownerId)
+            record.turnSenderId = ownerId;
+        if (liftWebTurnSilent && record.turnOrigin !== 'qq') {
+            record.interjectLifted = true;
+            record.lastInboundAt = now;
+        }
+    };
+    // ② 优先 agent.steer（忙时插进下一步，闲时立刻开新回合）
+    if (typeof agent.steer === 'function') {
+        const now = Date.now();
+        try {
+            if (!hostBusy)
+                bindIdleNewTurn(now);
+            else
+                applyBusyMeta(now);
+            agent.steer(message);
+            if (record) {
+                if (!hostBusy) {
+                    try {
+                        clearWebDirectTurn?.(record.sessionId);
+                    }
+                    catch { /* ignore */ }
+                }
+                markTurnDispatched(record, now, { refresh: !hostBusy });
+                record.lastActivity = now;
+            }
+            return { ok: true, mode: 'steer', hostBusy };
+        }
+        catch (err) {
+            rollback();
+            return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+        }
+    }
+    // ③ 无 steer 且宿主确实忙碌 → agent.inject（插进当前回合下一步）
+    if (hostBusy && typeof agent.inject === 'function') {
+        const now = Date.now();
+        try {
+            applyBusyMeta(now);
+            agent.inject(message);
+            if (record)
+                record.lastActivity = now;
+            return { ok: true, mode: 'inject', hostBusy: true };
+        }
+        catch (err) {
+            rollback();
+            return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+        }
+    }
+    // ④ 退回 agent.followup
+    if (typeof agent.followup === 'function') {
+        // 若宿主忙碌只能排下一回合，当前回合结束后会清 turnSenderId，无法兑现 asOwner → 明确拒绝
+        if (hostBusy && ownerId) {
+            return { ok: false, reason: '当前回合忙碌且宿主仅支持 followup，无法为排队消息绑定主人身份' };
+        }
+        const now = Date.now();
+        try {
+            if (!hostBusy)
+                bindIdleNewTurn(now);
+            agent.followup(message);
+            if (record) {
+                if (!hostBusy) {
+                    try {
+                        clearWebDirectTurn?.(record.sessionId);
+                    }
+                    catch { /* ignore */ }
+                }
+                markTurnDispatched(record, now, { refresh: !hostBusy });
+                record.lastActivity = now;
+            }
+            return { ok: true, mode: 'followup', hostBusy };
+        }
+        catch (err) {
+            rollback();
+            return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+        }
+    }
+    return { ok: false, reason: 'agent 不支持 steer / inject / followup' };
 }
 //# sourceMappingURL=interject-owner.js.map

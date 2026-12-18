@@ -1,12 +1,3 @@
-/**
- * interject-owner.ts — 合成消息即时插话的「可选主人身份」校验与归一化（2026-12-18）
- *
- * 规则（fail-closed）：
- *   1. 默认 `asOwner !== true`：绝不赋予主人身份（返回 `{ ok: true, ownerId: undefined }`）；
- *   2. `asOwner === true` 且未指定 `ownerOpenid`：取本实例主人白名单 `owners[0]`；
- *      若 `owners` 为空，返回 `{ ok: false, reason }` 拒绝（不伪造主人 openid）；
- *   3. `asOwner === true` 且显式传入 `ownerOpenid`：必须在 `owners` 白名单内，否则返回 `{ ok: false, reason }` 拒绝。
- */
 export interface InterjectOptions {
     /**
      * 是否以主人身份插话（默认 `false`）：
@@ -27,4 +18,42 @@ export type ResolvedInterjectOwner = {
 };
 export declare function normalizeOwnerList(owners: readonly unknown[] | undefined): string[];
 export declare function resolveInterjectOwner(owners: readonly unknown[] | undefined, opts?: InterjectOptions): ResolvedInterjectOwner;
+export interface InterjectAgentLike {
+    steer?: (m: unknown) => void;
+    inject?: (m: unknown) => void;
+    followup?: (m: unknown) => void;
+}
+export interface InterjectRecordLike {
+    sessionId?: string;
+    turnActive?: boolean;
+    turnActiveAt?: number;
+    turnDispatched?: boolean;
+    turnSenderId?: string;
+    panelTurnAuthorized?: boolean;
+    turnOrigin?: 'qq' | 'external';
+    interjectLifted?: boolean;
+    turnStartAt?: number;
+    lastInboundAt?: number;
+    lastActivity?: number;
+}
+export type InterjectExecResult = {
+    ok: true;
+    mode: 'steer' | 'inject' | 'followup' | 'pre-dispatch-inject';
+    hostBusy: boolean;
+} | {
+    ok: false;
+    reason: string;
+};
+/**
+ * 统一的即时插话执行器（带预占位窗口保护、异常快照回滚、可选解除 webTurnSilent 与 asOwner 降级保真）。
+ */
+export declare function executeInterjectOnRecord(params: {
+    agent: InterjectAgentLike;
+    record?: InterjectRecordLike;
+    message: unknown;
+    ownerId?: string;
+    clearWebDirectTurn?: (sid: string | undefined) => void;
+    /** true = QQ 侧合成消息插入运行中的 Web 回合时同步置 `interjectLifted=true`（纯出站反馈应传 false） */
+    liftWebTurnSilent?: boolean;
+}): InterjectExecResult;
 //# sourceMappingURL=interject-owner.d.ts.map

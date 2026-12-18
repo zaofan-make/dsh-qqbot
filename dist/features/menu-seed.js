@@ -33,7 +33,7 @@ export const DEFAULT_C2C_MENU_SWITCHES = [
 const SEEDED_SWITCH_IDS = new Set(DEFAULT_C2C_MENU_SWITCHES.map((it) => String(it.switch?.switch_id ?? '').trim().toLowerCase()).filter(Boolean));
 const MAX_MENU_ITEMS = 10;
 const STATE_REL = join('.qqbot', 'menu-seed-state.json');
-/** 按 appId 单飞锁：避免断线重连短时间内并发触发两次 PUT /v2/menu */
+/** 按 appId 单飞锁：避免断线重连短时间内并发触发两次 PUT /v2/menu（同时记录发起方是否已卸载） */
 const inFlightByAppId = new Map();
 function isPlainObj(x) {
     return !!x && typeof x === 'object' && !Array.isArray(x);
@@ -74,7 +74,7 @@ function writeAppState(dataRoot, appId, rec) {
 }
 const ALLOWED_TOP_KEYS = new Set(['version', 'menu']);
 const ALLOWED_MENU_KEYS = new Set(['items']);
-/** 校验 GET /v2/menu 响应：严格白名单键检查，仅放行 `{}` 或结构完好的 `{ version?, menu?: { items?: [] } }`，杜绝误覆盖线上菜单 */
+/** 校验 GET /v2/menu 响应：严格白名单键检查，拒绝显式 null 与非法数组项，仅放行 `{}` 或结构完好的 `{ version?, menu?: { items?: MenuItem[] } }` */
 function parseExistingMenuItems(data) {
     if (!isPlainObj(data))
         return { ok: false, reason: '响应不是对象' };
@@ -82,17 +82,20 @@ function parseExistingMenuItems(data) {
     if (keys.some((k) => !ALLOWED_TOP_KEYS.has(k))) {
         return { ok: false, reason: '返回包含未识别字段' };
     }
-    const badMenuObj = data.menu !== undefined && data.menu !== null && !isPlainObj(data.menu);
+    const badMenuObj = data.menu !== undefined && !isPlainObj(data.menu);
     const badMenuKeys = isPlainObj(data.menu) && Object.keys(data.menu).some((k) => !ALLOWED_MENU_KEYS.has(k));
-    const badItems = isPlainObj(data.menu) && data.menu.items !== undefined && data.menu.items !== null && !Array.isArray(data.menu.items);
+    const badItems = isPlainObj(data.menu) && data.menu.items !== undefined && !Array.isArray(data.menu.items);
     const badVersion = data.version !== undefined && (typeof data.version !== 'number' || !Number.isFinite(data.version));
     if (badMenuObj || badMenuKeys || badItems || badVersion) {
         return { ok: false, reason: '返回结构异常' };
     }
-    const items = isPlainObj(data.menu) && Array.isArray(data.menu.items)
+    const rawItems = isPlainObj(data.menu) && Array.isArray(data.menu.items)
         ? data.menu.items
         : [];
-    return { ok: true, items };
+    if (rawItems.some((it) => !isPlainObj(it))) {
+        return { ok: false, reason: '菜单项包含空值或非对象元素' };
+    }
+    return { ok: true, items: rawItems };
 }
 /**
  * 老用户升级保护（PR #155 复审细节 #9）：
@@ -142,10 +145,15 @@ async function runSeed(opts) {
     if (local && local.version === 1) {
         return { outcome: 'already-seeded-local' };
     }
-    // ①.5 老用户旧版 switch-watch.mjs 升级保护（避免只推上「不唤醒AI」按钮却由旧脚本放行唤醒）
+    // ①.5 确认本实例实际已装载支持 `no_wake` 的入站处理器（用户停用、复制失败或替换后未重载时跳过，不写完成标记）
+    if (typeof opts.isConsumerReady === 'function' && !opts.isConsumerReady()) {
+        logger?.warn?.(`[menu-seed] 本实例未装载支持 no_wake 的入站扩展（如 switch-watch.mjs 已停用、缺失或升级后未重载），暂跳过自动铺设私聊默认开关`);
+        return { outcome: 'skipped', reason: '未装载支持 no_wake 的入站扩展' };
+    }
+    // 兜底检查磁盘上的旧版 switch-watch.mjs（供未传 isConsumerReady 的调用方）
     const swCheck = hasOutdatedSwitchWatch(dataRoot);
     if (swCheck.outdated) {
-        logger?.warn?.(`[menu-seed] 检测到旧版入站扩展 ${swCheck.file} 尚不支持 no_wake / silentOnly，暂跳过自动铺设私聊默认开关（请更新该文件并重启/重连，届时将自动补齐）`);
+        logger?.warn?.(`[menu-seed] 检测到旧版入站扩展 ${swCheck.file} 尚不支持 no_wake / silentOnly，暂跳过自动铺设私聊默认开关（请更新该文件并重启/重载，届时将自动补齐）`);
         return { outcome: 'skipped', reason: '旧版 switch-watch.mjs 不支持 no_wake / silentOnly' };
     }
     // ② 拉取线上当前菜单
@@ -204,7 +212,10 @@ async function runSeed(opts) {
         return { outcome: 'full', existingCount: existing.length };
     }
     const slots = MAX_MENU_ITEMS - existing.length;
-    const toAdd = DEFAULT_C2C_MENU_SWITCHES.slice(0, slots);
+    const toAdd = DEFAULT_C2C_MENU_SWITCHES.slice(0, slots).map((it) => ({
+        ...it,
+        ...(it.switch ? { switch: { ...it.switch } } : {}),
+    }));
     const merged = [...existing, ...toAdd];
     if (isDisposed?.())
         return { outcome: 'skipped', reason: '实例已卸载' };
@@ -248,25 +259,33 @@ export function maybeSeedDefaultPrivateMenu(opts) {
         return Promise.resolve({ outcome: 'skipped', reason: '缺少 appId' });
     const existing = inFlightByAppId.get(appId);
     if (existing) {
-        // ★ 2026-12-18（PR #155 复审 Minor #6）：保持同 appId 串行，但若旧任务因旧实例卸载而跳过，
-        //   且新调用方仍活跃，则使用新调用方的参数补跑一轮（避免重连拆旧启新期间新实例漏铺设）。
-        return existing.then((prev) => {
-            if (prev.outcome === 'skipped' && prev.reason === '实例已卸载' && !opts.isDisposed?.()) {
+        // ★ 2026-12-18（PR #155 复审 Minor #6 + CodeRabbit）：保持同 appId 串行；
+        //   若旧任务因旧实例卸载而跳过，或旧实例已卸载且任务未确认完成（get-failed / put-failed），
+        //   且新调用方仍活跃，则用新调用方的客户端串行补跑一轮（先 GET，若旧 PUT 已生效自动按 ID 去重）。
+        return existing.promise.then((prev) => {
+            const oldDisposed = existing.isDisposed?.() === true;
+            const unfinished = prev.outcome === 'skipped' || prev.outcome === 'get-failed' || prev.outcome === 'put-failed';
+            if (unfinished && (oldDisposed || prev.reason === '实例已卸载') && !opts.isDisposed?.()) {
                 return maybeSeedDefaultPrivateMenu(opts);
             }
             return prev;
         });
     }
+    const entry = {
+        isDisposed: opts.isDisposed,
+        promise: Promise.resolve({ outcome: 'skipped', reason: 'init' }),
+    };
     const p = runSeed(opts)
         .catch((err) => ({
         outcome: 'skipped',
         reason: err instanceof Error ? err.message : String(err),
     }))
         .finally(() => {
-        if (inFlightByAppId.get(appId) === p)
+        if (inFlightByAppId.get(appId) === entry)
             inFlightByAppId.delete(appId);
     });
-    inFlightByAppId.set(appId, p);
+    entry.promise = p;
+    inFlightByAppId.set(appId, entry);
     return p;
 }
 //# sourceMappingURL=menu-seed.js.map

@@ -3257,9 +3257,9 @@ export function apply(ctx) {
             const d = mr.data;
             const keys = Object.keys(d);
             const badTopKeys = keys.some((k) => k !== 'version' && k !== 'menu');
-            const badMenuObj = d.menu !== undefined && d.menu !== null && !isPlainObj(d.menu);
+            const badMenuObj = d.menu !== undefined && !isPlainObj(d.menu);
             const badMenuKeys = isPlainObj(d.menu) && Object.keys(d.menu).some((k) => k !== 'items');
-            const badItems = isPlainObj(d.menu) && d.menu.items !== undefined && d.menu.items !== null && !Array.isArray(d.menu.items);
+            const badItems = isPlainObj(d.menu) && d.menu.items !== undefined && !Array.isArray(d.menu.items);
             const badVersion = d.version !== undefined && (typeof d.version !== 'number' || !Number.isFinite(d.version));
             if (badTopKeys || badMenuObj || badMenuKeys || badItems || badVersion) {
               menuErr = '拉取私聊菜单返回结构异常，已禁用保存防覆盖';

@@ -32,6 +32,8 @@ export declare function setImageAggregateHooks(hooks: {
     probeImageInput?: ImageProbe;
     saveImage?: ImageSaver;
 }): void;
+/** 仅单测用：还原全局宿主钩子，避免用例间串味 */
+export declare function resetImageAggregateHooksForTest(): void;
 /**
  * 把一条消息里的图片塞进环形缓冲。
  *
@@ -73,6 +75,18 @@ export declare function stitchAggImages(items: AggImage[]): Promise<{
  * @param agent 当前会话 agent（探测模型能力用）
  * @param logger 日志
  */
+/**
+ * 将组包与「已发送提交」拆开（2026-12-18 PR #155 复审 Major）：
+ * 调用方在真正确认消息写入/入队（`stored === true`）后再调 `commit()`，
+ * 若写入失败不调 `commit()`，待处理图片保留供下一次尝试。
+ */
+export declare function prepareAggregateBlocks(key: string, agent: unknown, logger?: {
+    debug?: (m: string) => void;
+    warn?: (m: string) => void;
+}): Promise<{
+    blocks: ContentBlock[];
+    commit: () => void;
+} | undefined>;
 export declare function buildAggregateBlocks(key: string, agent: unknown, logger?: {
     debug?: (m: string) => void;
     warn?: (m: string) => void;

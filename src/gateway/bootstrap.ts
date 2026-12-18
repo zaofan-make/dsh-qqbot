@@ -56,6 +56,7 @@ import {
 } from '../features/group-hub.js';
 import { buildGatewayEventScope, dispatchGatewayEvent, clearGatewayEventListeners, setActiveGatewayOwner } from '../features/ext-gateway-events.js';
 import { maybeSeedDefaultPrivateMenu } from '../features/menu-seed.js';
+import { hasActiveNoWakeConsumer } from '../features/ext-inbound.js';
 import type { InteractionAckCode } from '../api/group-admin.js';
 import { registerSessionManager, setBotOnline } from '../features/session-registry.js';
 import { BotplayController, registerBotplayController, setBotplayTriggerImpl, setBotplayCatalogImpl } from '../features/botplay.js';
@@ -1559,6 +1560,7 @@ export async function bootstrapGateway(
       api: menuApi as never,
       logger,
       isDisposed: () => gatewayDisposed,
+      isConsumerReady: () => hasActiveNoWakeConsumer(dataRootOf(config)),
     }).then((r) => {
       if (r.outcome === 'seeded') {
         console.log(`[im-qqbot] 已自动配置私聊默认开关菜单 (${r.addedIds.join(', ')}) appId=${config.appId}`);

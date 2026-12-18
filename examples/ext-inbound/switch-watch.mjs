@@ -26,6 +26,8 @@ import { readFileSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 export const name = 'switch-watch';
+/** 声明本入站扩展支持的私聊菜单开关能力（供 Bot ready 自动铺设菜单前核验） */
+export const capabilities = ['no_wake', 'web_search'];
 
 /** 触发「仅静默写入上下文、不唤醒 AI」的开关 ID 集合 */
 const NO_WAKE_IDS = new Set(['no_wake']);
@@ -99,24 +101,25 @@ export async function onInbound(ctx, next) {
     const hasNoWake = ids.some((id) => NO_WAKE_IDS.has(id.toLowerCase()));
     if (hasNoWake) {
       // ① 「不唤醒AI」开关：走插件完整的仅静默入站路径（保留多图/文件/语音/引用，不唤醒 LLM）
-      if (typeof ctx.silentOnly === 'function') {
-        ctx.silentOnly({ reason: '私聊菜单「不唤醒AI」开关' });
+      if (typeof ctx.silentOnly === 'function' && ctx.silentOnly({ reason: '私聊菜单「不唤醒AI」开关' }) === true) {
         return typeof next === 'function' ? next() : undefined;
       }
-      // 兼容老版本插件（尚无 ctx.silentOnly）：有正文时退回 ctx.silentInto + annihilate
+      // 兼容老版本插件（或 silentOnly 返回 false）：退回 ctx.silentInto + annihilate，
+      // 消灭成功后返回包装后的 next() 让运行器读取消灭标记并干净终止下游链路（避免触发主人兜底放行）。
       if (raw.trim() && typeof ctx.silentInto === 'function' && ctx.silentInto({ text: raw, reason: '私聊菜单「不唤醒AI」开关' })) {
-        if (typeof ctx.annihilate === 'function') {
-          ctx.annihilate({ reason: '私聊菜单「不唤醒AI」开关（已静默注入）', ownerAck: true });
-        }
+        const killed = typeof ctx.annihilate === 'function'
+          ? ctx.annihilate({ reason: '私聊菜单「不唤醒AI」开关（已静默注入）', ownerAck: true }) === true
+          : false;
+        if (killed && typeof next === 'function') return next();
         return undefined;
       }
     } else {
-      // ② 「联网搜索」等提示类开关：按发送者身份拼前缀提醒 AI
+      // ② 仅对本扩展认识的提示类开关（SWITCH_LABELS）拼前缀，忽略 QQ 未来新增或未知的 `k=1` 扩展项
       const who = ctx.isOwner === true ? '主人' : '用户';
       const labels = [];
       for (const id of ids) {
-        const label = SWITCH_LABELS[id.toLowerCase()] || SWITCH_LABELS[id] || id;
-        if (!labels.includes(label)) labels.push(label);
+        const label = SWITCH_LABELS[id.toLowerCase()] || SWITCH_LABELS[id];
+        if (label && !labels.includes(label)) labels.push(label);
       }
       const pref = labels.map((l) => `【${who}打开了${l}】`).join('');
       if (pref && !raw.startsWith(pref)) {

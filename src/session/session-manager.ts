@@ -19,8 +19,13 @@ import { isSlimTone } from '../slim/tones/index.js';
 import type { SlimRuntimeConfig, SlimTone } from '../slim/types.js';
 import { markSlimSession, readSlimBinding, slimSessionFile, slimLegacySessionFile } from '../slim/session-store.js';
 import { deriveSessionIdFromKey } from '../shared/utils.js';
-import { resetTurnState, markTurnDispatched, healStuckTurn, TURN_STALE_MS } from './turn-activity.js';
-import { normalizeOwnerList, resolveInterjectOwner, type InterjectOptions } from './interject-owner.js';
+import { resetTurnState, markTurnDispatched, TURN_STALE_MS } from './turn-activity.js';
+import {
+  normalizeOwnerList,
+  resolveInterjectOwner,
+  executeInterjectOnRecord,
+  type InterjectOptions,
+} from './interject-owner.js';
 import { WEB_DIRECT_ACTOR, normalizeOwners, sessionIdOf } from './web-direct.js';
 
 export { WEB_DIRECT_ACTOR };
@@ -1898,6 +1903,16 @@ export class SessionManager {
         return this.getOrCreate(scope, peerId, senderId, replyTarget, { ...opts, _epochRetry: true } as typeof opts);
       }
       throw new Error(`getOrCreate: 并发换代后当前会话已不存在（${entryEpoch} → ${curEpoch}）key=${key}`);
+    }
+
+    // ★ 2026-12-18（PR #155 复审 Major）：若管理器在 getOrCreate 等待期间已卸载，
+    //   拒绝发布新会话记录并立即清理新建句柄，避免旧管理器泄漏活跃会话。
+    if (this.disposed) {
+      if (handle !== undefined) {
+        try { agent.cancel({ kind: 'user' }); } catch { /* ignore */ }
+        try { await (record.handle?.dispose?.() ?? Promise.resolve()); } catch { /* ignore */ }
+      }
+      throw new Error(`getOrCreate: SessionManager 已卸载，拒绝发布会话 key=${key}`);
     }
 
     // ★ 4.2：**代次校验通过后**才归档旧档（被判过期的 forceNew 不该动旧档）
@@ -4525,6 +4540,7 @@ export class SessionManager {
     sourceKind?: string,
     opts?: InterjectOptions,
   ): Promise<boolean> {
+    if (this.disposed) return false;
     const key = this.sessionKey(scope, peerId);
     const record = this.sessions.get(key);
     if (!record) return false;
@@ -4535,59 +4551,25 @@ export class SessionManager {
       this.logger.warn?.(`interjectToPeer rejected: ${ownerRes.reason}`);
       return false;
     }
-    const ownerId = ownerRes.ownerId;
     try {
       const message = createUserMessage({
         content: [{ type: 'text', text: t }],
         source: (sourceKind && sourceKind !== 'user' ? { kind: sourceKind } : { kind: 'user' }) as never,
       });
-      healStuckTurn(record);
-      const hostBusy = record.turnDispatched === true || record.turnActive === true;
-      const ag = record.agent as unknown as {
-        steer?: (m: unknown) => void;
-        inject?: (m: unknown) => void;
-        followup?: (m: unknown) => void;
-      };
-      if (typeof ag?.steer === 'function') {
-        if (!hostBusy) {
-          record.turnSenderId = ownerId;
-          record.panelTurnAuthorized = false;
-          this.clearWebDirectTurn(record.sessionId);
-          record.turnOrigin = 'qq';
-          record.interjectLifted = false;
-          record.turnStartAt = Date.now();
-        } else if (ownerId) {
-          record.turnSenderId = ownerId;
-        }
-        ag.steer(message);
-        markTurnDispatched(record, Date.now(), { refresh: !hostBusy });
-        record.lastActivity = Date.now();
-        this.logger.info(`interjectToPeer(steer): ${key} busy=${hostBusy} asOwner=${!!ownerId} ok`);
-        return true;
+      const r = executeInterjectOnRecord({
+        agent: record.agent as never,
+        record: record as never,
+        message,
+        ownerId: ownerRes.ownerId,
+        clearWebDirectTurn: (sid) => this.clearWebDirectTurn(sid),
+        liftWebTurnSilent: true,
+      });
+      if (!r.ok) {
+        this.logger.warn?.(`interjectToPeer failed (${key}): ${r.reason}`);
+        return false;
       }
-      if (hostBusy && typeof ag?.inject === 'function') {
-        if (ownerId) record.turnSenderId = ownerId;
-        ag.inject(message);
-        record.lastActivity = Date.now();
-        this.logger.info(`interjectToPeer(inject): ${key} asOwner=${!!ownerId} ok`);
-        return true;
-      }
-      if (typeof ag?.followup === 'function') {
-        if (!hostBusy) {
-          record.turnSenderId = ownerId;
-          record.panelTurnAuthorized = false;
-          this.clearWebDirectTurn(record.sessionId);
-          record.turnOrigin = 'qq';
-          record.interjectLifted = false;
-          record.turnStartAt = Date.now();
-        }
-        ag.followup(message);
-        markTurnDispatched(record, Date.now(), { refresh: !hostBusy });
-        record.lastActivity = Date.now();
-        this.logger.info(`interjectToPeer(followup): ${key} asOwner=${!hostBusy && !!ownerId} ok`);
-        return true;
-      }
-      return false;
+      this.logger.info(`interjectToPeer(${r.mode}): ${key} busy=${r.hostBusy} asOwner=${!!ownerRes.ownerId} ok`);
+      return true;
     } catch (err) {
       this.logger.warn?.(`interjectToPeer failed: ${err instanceof Error ? err.message : String(err)}`);
       return false;

@@ -30,6 +30,7 @@ import { handleGroupJoinRequestEvent } from '../features/group-join-request.js';
 import { handleGroupMemberAddEvent, handleGroupAddRobotEvent, handleGroupDelRobotEvent, handleGroupMemberRemoveEvent, handleFriendAddEvent, handleFriendDelEvent, handleMsgRejectEvent, handleMsgReceiveEvent, handleGroupBotProactiveMsgChangeEvent, handleGroupMemberRoleChangeEvent, handleGroupBotPermissionChangeEvent, handleGroupBotRecvScopeChangeEvent, safeAppendUserMessage, } from '../features/group-hub.js';
 import { buildGatewayEventScope, dispatchGatewayEvent, clearGatewayEventListeners, setActiveGatewayOwner } from '../features/ext-gateway-events.js';
 import { maybeSeedDefaultPrivateMenu } from '../features/menu-seed.js';
+import { hasActiveNoWakeConsumer } from '../features/ext-inbound.js';
 import { registerSessionManager, setBotOnline } from '../features/session-registry.js';
 import { BotplayController, registerBotplayController, setBotplayTriggerImpl, setBotplayCatalogImpl } from '../features/botplay.js';
 import { createCardCallbackController } from '../features/card-callback.js';
@@ -1580,6 +1581,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             api: menuApi,
             logger,
             isDisposed: () => gatewayDisposed,
+            isConsumerReady: () => hasActiveNoWakeConsumer(dataRootOf(config)),
         }).then((r) => {
             if (r.outcome === 'seeded') {
                 console.log(`[im-qqbot] 已自动配置私聊默认开关菜单 (${r.addedIds.join(', ')}) appId=${config.appId}`);

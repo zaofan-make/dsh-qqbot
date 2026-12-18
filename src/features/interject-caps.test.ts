@@ -138,6 +138,38 @@ describe('SessionManager.interjectToPeer — 阶梯路由与可选主人身份',
     expect(await noOwners.mgr.interjectToPeer('group', 'G1', '无白名单', 'user', { asOwner: true })).toBe(false);
     expect(noOwners.steer).not.toHaveBeenCalled();
   });
+
+  it('v3 M1 + 回滚 + 降级保真 + webTurnSilent 解除：预占位窗口不抢跑 steer、抛错回滚 turnSenderId、忙 followup 拒 asOwner、QQ 插话进 Web 回合置 interjectLifted', async () => {
+    // ① 预占位窗口（turnActive=true, turnDispatched=false）：非主人走 inject 不调 steer 且不置 turnDispatched；asOwner 直接拒绝
+    const pre = makeMgrWithRecord({ busy: false, turnSenderId: undefined });
+    pre.rec.turnActive = true;
+    pre.rec.turnActiveAt = Date.now();
+    pre.rec.turnDispatched = false;
+    expect(await pre.mgr.interjectToPeer('group', 'G1', '预占位普通插话')).toBe(true);
+    expect(pre.steer).not.toHaveBeenCalled();
+    expect(pre.inject).toHaveBeenCalledTimes(1);
+    expect(pre.rec.turnDispatched).toBe(false);
+    expect(await pre.mgr.interjectToPeer('group', 'G1', '预占位主人插话', 'user', { asOwner: true })).toBe(false);
+
+    // ② 宿主 steer 抛错 → 完整回滚 turnSenderId，不残留错误主人归属
+    const boom = makeMgrWithRecord({ busy: true, turnSenderId: 'MEMBER_ORIG' });
+    boom.steer!.mockImplementation(() => { throw new Error('driver error'); });
+    expect(await boom.mgr.interjectToPeer('group', 'G1', '抛错插话', 'user', { asOwner: true })).toBe(false);
+    expect(boom.rec.turnSenderId).toBe('MEMBER_ORIG');
+
+    // ③ 仅支持 followup 且当前回合忙碌 → 请求 asOwner 必须 fail-closed 返回 false，不得静默丢身份
+    const onlyFollowup = makeMgrWithRecord({ busy: true, turnSenderId: 'MEMBER_Z', hasSteer: false, hasInject: false });
+    expect(await onlyFollowup.mgr.interjectToPeer('group', 'G1', '忙降级', 'user', { asOwner: true })).toBe(false);
+    expect(onlyFollowup.followup).not.toHaveBeenCalled();
+    expect(onlyFollowup.rec.turnSenderId).toBe('MEMBER_Z');
+
+    // ④ QQ 合成插话进正在跑的 Web 回合 → 同步置 interjectLifted=true 解除 webTurnSilent
+    const webTurn = makeMgrWithRecord({ busy: true, turnSenderId: 'OWNER_1' });
+    webTurn.rec.turnOrigin = 'external';
+    webTurn.rec.interjectLifted = false;
+    expect(await webTurn.mgr.interjectToPeer('group', 'G1', 'QQ 侧插话')).toBe(true);
+    expect(webTurn.rec.interjectLifted).toBe(true);
+  });
 });
 
 describe('makeOutboundCtx — 出站扩展 ctx.appendInterject', () => {
@@ -188,7 +220,6 @@ describe('makeExtCaps — caps.appendInterject & caps.interjectTo（隔离 + 换
       appId: 'appCap1',
       dataRoot: '/tmp/interject-1',
       settingsNs: ns,
-      gatewayOwnerToken: gw1,
       owners: ['OWN_A'],
       agent: { steer: oldSteer, followup: vi.fn() },
       logger: noopLogger,
@@ -200,17 +231,44 @@ describe('makeExtCaps — caps.appendInterject & caps.interjectTo（隔离 + 换
     expect(newSteer).toHaveBeenCalledTimes(1);
     expect(rec.turnSenderId).toBe('OWN_A');
 
-    // ② 非法 ownerOpenid 拒绝
+    // ② 非法 ownerOpenid 与不可字符串化对象均 fail-closed 返回 false（不拒绝 Promise）
     expect(await caps.appendInterject('越权', { asOwner: true, ownerOpenid: 'NOT_OWNER' })).toBe(false);
+    expect(await caps.appendInterject(Object.create(null) as never)).toBe(false);
     expect(newSteer).toHaveBeenCalledTimes(1);
 
     // ③ 网关热重建后旧能力包失效
     setActiveGatewayOwner(scopeKey, Symbol('gw2'));
     expect(await caps.appendInterject('过期包')).toBe(false);
     expect(newSteer).toHaveBeenCalledTimes(1);
+
+    // ④ 会话记录已回收时拒绝向悬空 baseAgent 投递；无坐标且请求 asOwner 时同样拒绝
+    const scopeKey2 = buildGatewayEventScope({ settingsNs: ns, appId: 'appCap1', dataRoot: '/tmp/interject-1' });
+    setActiveGatewayOwner(scopeKey2, Symbol('gw3'));
+    fakeMgr.findByPeer = vi.fn(() => undefined as never);
+    const detachedSteer = vi.fn();
+    const capsDetached = makeExtCaps({
+      scope: 'group',
+      peerId: 'G_GONE',
+      appId: 'appCap1',
+      dataRoot: '/tmp/interject-1',
+      settingsNs: ns,
+      owners: ['OWN_A'],
+      agent: { steer: detachedSteer },
+      logger: noopLogger,
+    });
+    expect(await capsDetached.appendInterject('不应发给悬空 agent')).toBe(false);
+    expect(detachedSteer).not.toHaveBeenCalled();
+
+    const capsNoCoord = makeExtCaps({
+      owners: ['OWN_A'],
+      agent: { steer: detachedSteer },
+      logger: noopLogger,
+    });
+    expect(await capsNoCoord.appendInterject('无记录不能绑主人', { asOwner: true })).toBe(false);
+    expect(detachedSteer).not.toHaveBeenCalled();
   });
 
-  it('interjectTo 严守本实例隔离、支持自动 getOrCreate 与 asOwner，非法 ownerOpenid 不触发 getOrCreate', async () => {
+  it('interjectTo 严守本实例隔离、支持自动 getOrCreate 与 asOwner，getOrCreate 后重查代次，非法 ownerOpenid 不触发 getOrCreate', async () => {
     const nsA = 'test-interject-ns-A';
     const nsB = 'test-interject-ns-B';
     const scopeA = buildGatewayEventScope({ settingsNs: nsA, appId: 'appA', dataRoot: '/tmp/interject-shared' });
@@ -244,7 +302,6 @@ describe('makeExtCaps — caps.appendInterject & caps.interjectTo（隔离 + 换
       appId: 'appA',
       dataRoot: '/tmp/interject-shared',
       settingsNs: nsA,
-      gatewayOwnerToken: gwA,
       owners: ['OWN_A1', 'OWN_A2'],
       logger: noopLogger,
     });
@@ -260,11 +317,19 @@ describe('makeExtCaps — caps.appendInterject & caps.interjectTo（隔离 + 换
     expect(getOrCreateA).toHaveBeenCalledTimes(1);
     expect(interjectA).toHaveBeenCalledWith('group', 'G_TARGET', '跨会话主人插话', 'user', { asOwner: true, ownerOpenid: 'OWN_A2' });
     expect(interjectB).not.toHaveBeenCalled();
+
+    // ③ getOrCreate 等待期间网关换代 → 完成后重查代次拒绝投递
+    getOrCreateA.mockImplementationOnce(async () => {
+      setActiveGatewayOwner(scopeA, Symbol('gwA-next'));
+      return {};
+    });
+    expect(await capsA.interjectTo('group', 'G_TARGET', '重建期间卸载')).toBe(false);
+    expect(interjectA).toHaveBeenCalledTimes(1);
   });
 });
 
 describe('debounce.injectSynthetic({ interject: true, asOwner }) — 绕过防抖直达即时插话', () => {
-  it('即使 debounce 开启且 busySendMode=queue，仍立刻走 interjectToPeer 并透传 asOwner；非法 ownerOpenid 同步返回 false', () => {
+  it('即使 debounce 开启且 busySendMode=queue，仍立刻走 interjectToPeer 并透传 asOwner；纯空白正文与多实例缺 owner 拒绝', () => {
     const interjectToPeer = vi.fn(async () => true);
     const rec = {
       sessionKey: 'qqbot:appD:group:G_D',
@@ -274,8 +339,14 @@ describe('debounce.injectSynthetic({ interject: true, asOwner }) — 绕过防�
       turnDispatched: true,
     };
     const mgr = {
+      getOwners: () => ['OWN_D1'],
       findByPeer: vi.fn(() => rec),
       interjectToPeer,
+    } as never;
+    const mgr2 = {
+      getOwners: () => ['OWN_D2'],
+      findByPeer: vi.fn(() => undefined),
+      interjectToPeer: vi.fn(async () => true),
     } as never;
     const cfg = {
       appId: 'appD',
@@ -283,12 +354,17 @@ describe('debounce.injectSynthetic({ interject: true, asOwner }) — 绕过防�
       behavior: { debounce: { enabled: true, silenceSec: 30, busySendMode: 'queue' } },
     } as never;
 
-    let dispose: (() => void) | undefined;
-    debounceLayer(cfg, mgr, noopLogger, new Map(), (fn) => { dispose = fn; });
+    let dispose1: (() => void) | undefined;
+    let dispose2: (() => void) | undefined;
+    debounceLayer(cfg, mgr, noopLogger, new Map(), (fn) => { dispose1 = fn; });
+    debounceLayer({ ...cfg, appId: 'appD2' } as never, mgr2, noopLogger, new Map(), (fn) => { dispose2 = fn; });
     try {
+      // 多实例下省略 owner → 拒绝（绝不猜第一个实例）
+      expect(injectSynthetic('group', 'G_D', '多实例无 owner', { interject: true })).toBe(false);
+      // 带 senderName 但正文纯空白 → 拒绝（绝不发孤立 [巡检员]）
+      expect(injectSynthetic('group', 'G_D', '   ', { senderName: '巡检员', interject: true }, mgr)).toBe(false);
       // 非法 ownerOpenid 同步返回 false
-      const bad = injectSynthetic('group', 'G_D', '伪造', { interject: true, asOwner: true, ownerOpenid: 'NOPE' }, mgr);
-      expect(bad).toBe(false);
+      expect(injectSynthetic('group', 'G_D', '伪造', { interject: true, asOwner: true, ownerOpenid: 'NOPE' }, mgr)).toBe(false);
       expect(interjectToPeer).not.toHaveBeenCalled();
 
       // 合法 asOwner: true 立刻调 interjectToPeer
@@ -301,7 +377,8 @@ describe('debounce.injectSynthetic({ interject: true, asOwner }) — 绕过防�
       expect(interjectToPeer).toHaveBeenCalledTimes(1);
       expect(interjectToPeer).toHaveBeenCalledWith('group', 'G_D', '[巡检员] 任务完成请汇报', 'user', { asOwner: true });
     } finally {
-      dispose?.();
+      dispose1?.();
+      dispose2?.();
     }
   });
 });

@@ -44,6 +44,8 @@ export interface MaybeSeedMenuOpts {
     api?: MenuSeedApiLike;
     logger?: Logger;
     isDisposed?: () => boolean;
+    /** 可选：确认当前运行实例已实际装载支持 `no_wake` 的入站扩展；返回 false 时跳过铺设且不写完成标记 */
+    isConsumerReady?: () => boolean;
 }
 /**
  * 在机器人连接成功（`ready`）时调用：按 `appId` 单飞防并发，永不抛异常。

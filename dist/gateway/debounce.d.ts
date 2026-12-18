@@ -49,6 +49,7 @@ interface DebounceEntry {
      * 整窗合并后正常唤醒 AI（把前面静默攒的图和说明一起带进去）。
      */
     silentOnly?: boolean;
+    silentOnlyReason?: string;
 }
 /** 窗口条目与 store 历史合并后的一条（`wasMentioned` = 这条**到底算不算被 @**） */
 export interface MergedWindowItem {

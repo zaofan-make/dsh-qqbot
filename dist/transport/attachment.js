@@ -180,7 +180,7 @@ logger) {
         const displayPath = localPath;
         if (file.size > MAX_DOWNLOAD_BYTES) {
             logger.debug(`im-qqbot: skip download (${file.size}B too large): ${file.filename}`);
-            results.push({ filename: file.filename, localPath, displayPath });
+            results.push({ filename: file.filename, url: file.url, localPath, displayPath, downloaded: false });
             continue;
         }
         if (!dirReady) {
@@ -196,7 +196,7 @@ logger) {
             continue; // 下载失败不加入结果，由 buildDynamicCtx 回退为描述
         }
         logger.debug(`im-qqbot: attachment downloaded: ${file.filename} (${formatSize(bytes)}) → ${displayPath}`);
-        results.push({ filename: file.filename, localPath, displayPath });
+        results.push({ filename: file.filename, url: file.url, localPath, displayPath, downloaded: true });
     }
     return results;
 }

@@ -47,8 +47,12 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import type { Logger } from '../types.js';
 import { canSilentlyAppend } from '../session/surface-guard.js';
 import { selfRestart } from '../commands/exit.js';
-import { markTurnDispatched, healStuckTurn } from '../session/turn-activity.js';
-import { resolveInterjectOwner, type InterjectOptions } from '../session/interject-owner.js';
+import { markTurnDispatched } from '../session/turn-activity.js';
+import {
+  resolveInterjectOwner,
+  executeInterjectOnRecord,
+  type InterjectOptions,
+} from '../session/interject-owner.js';
 import { SettingsReader } from '../model/settings-reader.js';
 import { nsPathsOf, DEFAULT_NS } from './ns-guard.js';
 import { dshHomePath, resolveProfileName } from '../shared/utils.js';
@@ -1327,22 +1331,24 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
       return false;
     },
     /**
-     * ★ 2026-12-18：当前会话即时插话（steer → 忙时 inject → followup），支持可选 `{ asOwner, ownerOpenid }`。
+     * ★ 2026-12-18：当前会话即时插话（复用 executeInterjectOnRecord：仅看 turnDispatched 判忙、
+     *   预占位窗口走 inject 不抢跑、异常回滚状态、支持可选 `{ asOwner, ownerOpenid }`）。
      */
     appendInterject: async (text: string, opts?: InterjectOptions): Promise<boolean> => {
-      const t = String(text ?? '').trim();
-      if (!t) { noteDeliver('appendInterject', false, new Error('text 为空')); return false; }
-      if (issuedGatewayOwner !== undefined && !isGatewayOwnerActive(issuedGwScope, issuedGatewayOwner)) {
-        noteDeliver('appendInterject', false, new Error('网关已热重建或卸载，旧能力包已失效'));
-        return false;
-      }
-      const baseAgent = deps.agent as {
-        steer?: (m: unknown) => void;
-        inject?: (m: unknown) => void;
-        followup?: (m: unknown) => void;
-      } | undefined;
-      if (!baseAgent) { noteDeliver('appendInterject', false, new Error('当前无会话 agent')); return false; }
       try {
+        const t = String(text ?? '').trim();
+        if (!t) { noteDeliver('appendInterject', false, new Error('text 为空')); return false; }
+        if (issuedGatewayOwner !== undefined && !isGatewayOwnerActive(issuedGwScope, issuedGatewayOwner)) {
+          noteDeliver('appendInterject', false, new Error('网关已热重建或卸载，旧能力包已失效'));
+          return false;
+        }
+        const baseAgent = deps.agent as {
+          steer?: (m: unknown) => void;
+          inject?: (m: unknown) => void;
+          followup?: (m: unknown) => void;
+        } | undefined;
+        if (!baseAgent) { noteDeliver('appendInterject', false, new Error('当前无会话 agent')); return false; }
+
         type RecLike = {
           agent?: { steer?: (m: unknown) => void; inject?: (m: unknown) => void; followup?: (m: unknown) => void };
           sessionId?: string;
@@ -1354,25 +1360,40 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
           turnOrigin?: 'qq' | 'external';
           interjectLifted?: boolean;
           turnStartAt?: number;
+          lastInboundAt?: number;
+          lastActivity?: number;
         };
+        const sc = String(deps.scope ?? '').trim();
+        const pid = String(deps.peerId ?? '').trim();
+        const hasCoord = sc !== '' || pid !== '';
         let rec: RecLike | undefined;
         let ownMgr: {
           findByPeer?: (s: never, id: string) => unknown;
           clearWebDirectTurn?: (sid: string | undefined) => void;
           getOwners?: () => string[];
         } | undefined;
-        const sc = String(deps.scope ?? '').trim();
-        const pid = String(deps.peerId ?? '').trim();
-        if ((sc === 'group' || sc === 'c2c') && pid) {
+
+        if (hasCoord) {
+          if ((sc !== 'group' && sc !== 'c2c') || !pid) {
+            noteDeliver('appendInterject', false, new Error(`会话坐标非法 scope=${sc || '(空)'} peerId=${pid || '(空)'}`));
+            return false;
+          }
           ownMgr = (await resolveOwnManager()) as typeof ownMgr;
           if (issuedGatewayOwner !== undefined && !isGatewayOwnerActive(issuedGwScope, issuedGatewayOwner)) {
             noteDeliver('appendInterject', false, new Error('网关已热重建或卸载，旧能力包已失效'));
             return false;
           }
-          if (ownMgr?.findByPeer) {
-            rec = ownMgr.findByPeer(sc as never, pid) as RecLike | undefined;
+          if (!ownMgr || typeof ownMgr.findByPeer !== 'function') {
+            noteDeliver('appendInterject', false, new Error('找不到本实例的会话管理器（可能已停用/卸载），拒绝向悬空 agent 投递'));
+            return false;
+          }
+          rec = ownMgr.findByPeer(sc as never, pid) as RecLike | undefined;
+          if (!rec) {
+            noteDeliver('appendInterject', false, new Error(`当前会话已关闭或被回收 (${sc}:${pid})，拒绝向悬空 agent 投递`));
+            return false;
           }
         }
+
         const liveOwners = typeof ownMgr?.getOwners === 'function' ? ownMgr.getOwners() : deps.owners;
         const ownerRes = resolveInterjectOwner(liveOwners, opts);
         if (!ownerRes.ok) {
@@ -1385,44 +1406,24 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
           targetAgent = rec.agent;
         }
         const matchedRec = rec && (!rec.agent || rec.agent === targetAgent) ? rec : undefined;
-        if (matchedRec) healStuckTurn(matchedRec as never);
-        const hostBusy = matchedRec?.turnDispatched === true || matchedRec?.turnActive === true;
+        if (ownerId && !matchedRec) {
+          noteDeliver('appendInterject', false, new Error('无法定位可绑定的会话记录，拒绝以主人身份插话'));
+          return false;
+        }
         const msg = createUserMessage({ content: [{ type: 'text', text: t }], source: { kind: 'user' } });
-        if (typeof targetAgent.steer === 'function') {
-          if (matchedRec && !hostBusy) {
-            matchedRec.turnSenderId = ownerId;
-            matchedRec.panelTurnAuthorized = false;
-            try { ownMgr?.clearWebDirectTurn?.(matchedRec.sessionId); } catch { /* ignore */ }
-            matchedRec.turnOrigin = 'qq';
-            matchedRec.interjectLifted = false;
-            matchedRec.turnStartAt = Date.now();
-          } else if (matchedRec && ownerId) {
-            matchedRec.turnSenderId = ownerId;
-          }
-          targetAgent.steer(msg);
-          if (matchedRec) markTurnDispatched(matchedRec as never, Date.now(), { refresh: !hostBusy });
-          return true;
+        const r = executeInterjectOnRecord({
+          agent: targetAgent,
+          record: matchedRec,
+          message: msg,
+          ownerId,
+          clearWebDirectTurn: (sid) => ownMgr?.clearWebDirectTurn?.(sid),
+          liftWebTurnSilent: true,
+        });
+        if (!r.ok) {
+          noteDeliver('appendInterject', false, new Error(r.reason));
+          return false;
         }
-        if (hostBusy && typeof targetAgent.inject === 'function') {
-          if (matchedRec && ownerId) matchedRec.turnSenderId = ownerId;
-          targetAgent.inject(msg);
-          return true;
-        }
-        if (typeof targetAgent.followup === 'function') {
-          if (matchedRec && !hostBusy) {
-            matchedRec.turnSenderId = ownerId;
-            matchedRec.panelTurnAuthorized = false;
-            try { ownMgr?.clearWebDirectTurn?.(matchedRec.sessionId); } catch { /* ignore */ }
-            matchedRec.turnOrigin = 'qq';
-            matchedRec.interjectLifted = false;
-            matchedRec.turnStartAt = Date.now();
-          }
-          targetAgent.followup(msg);
-          if (matchedRec) markTurnDispatched(matchedRec as never, Date.now(), { refresh: !hostBusy });
-          return true;
-        }
-        noteDeliver('appendInterject', false, new Error('agent 不支持 steer / inject / followup'));
-        return false;
+        return true;
       } catch (err) {
         warn('appendInterject', err);
         noteDeliver('appendInterject', false, err);
@@ -1611,6 +1612,12 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
           } catch (err) {
             warn('interjectTo(create)', err);
             noteDeliver('interjectTo', false, err);
+            return false;
+          }
+          // ★ 2026-12-18（PR #155 复审 Major）：getOrCreate 跨 await 完成后必须重查网关代次，
+          //   避免重建期间网关卸载后旧能力包仍继续向旧管理器投递。
+          if (issuedGatewayOwner !== undefined && !isGatewayOwnerActive(issuedGwScope, issuedGatewayOwner)) {
+            noteDeliver('interjectTo', false, new Error('会话重建期间网关已热重建或卸载，旧能力包已失效'));
             return false;
           }
         }

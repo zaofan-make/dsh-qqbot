@@ -263,7 +263,7 @@ handler 返回 `{ok:false,...}` 会原样透传，其它值包成 `{ok:true, dat
 | 持久化 | `env.store.load()` / `env.store.save(obj)` | 落 `…/data/<你的文件名>.json`，**升级插件不丢** |
 | **进上下文（静默）** | `await env.appendSilent('...')` | **只落上下文、不唤醒**（详见 §4 安全红线） |
 | 进上下文（唤醒） | `await env.appendWake('...')` | 走正常回合唤醒一轮 AI（耗 token）。仅定位当前 bot 实例的会话记录（不跨实例串台），`/new` 换代后陈旧句柄直接返回 `false`；后台/定时唤醒不赋予主人身份（`env.user.isOwner === false`） |
-| **当前会话即时插话** | `await env.appendInterject('...', opts?)` | ★ 2026-12-18。让合成消息在**当前回合下一步**立即生效（不必等整回合结束开下轮）：优先 `agent.steer`（忙时插进下一步，闲时立刻开新回合），无 `steer` 时忙走 `agent.inject`、闲退 `agent.followup`。默认**不赋予主人身份**（fail-closed）；可选传 `{ asOwner: true, ownerOpenid? }` 按本实例主人白名单绑定本回合 `turnSenderId`（使 `env.user.isOwner === true`，不授予 `panelTurnAuthorized`；空白名单或非法 `ownerOpenid` 直接返回 `false` 并记 `ext-deliver.log`）。受网关代次守卫与 fork 换代跟踪保护 |
+| **当前会话即时插话** | `await env.appendInterject('...', opts?)` | ★ 2026-12-18。让合成消息在**当前回合下一步**立即生效（不必等整回合结束开下轮）：优先 `agent.steer`（忙时插进下一步，闲时立刻开新回合），无 `steer` 时忙走 `agent.inject`、闲退 `agent.followup`；入站预占位窗口自动避让不抢跑。默认**不赋予主人身份**（fail-closed）；可选传 `{ asOwner: true, ownerOpenid? }` 按本实例主人白名单绑定本回合 `turnSenderId`（使 `env.user.isOwner === true`，不授予 `panelTurnAuthorized`；空白名单、非法 `ownerOpenid` 或会话已回收均返回 `false` 并记 `ext-deliver.log`）。⚠️ `hooks/` 无当前会话，请改用 `caps.interjectTo` |
 | **点名唤醒任意会话** | `await env.caps.wakeTo(scope, peerId, text)` | **不需要「当前会话」**，直接点名唤醒某个群/私聊里的 AI。`scope`=`group`/`c2c`，`peerId`=群 openid / 用户 openid。走正常回合：AI 带着该会话的历史与人设自己作答，回复由宿主发到 QQ。<br>**会话被回收、或宿主重启后活跃表为空时，会自动 `getOrCreate` 重建再注入**，调用方不用管。<br>返回 `true`=已排进该会话的回合；宿主没接/找不到目标=`false`（**不抛错**，调用方自己决定回退）。⚠️ `true` 不等于 QQ 一定送达；跨会话/后台唤醒同样不赋予主人身份。 |
 | **点名即时插话任意会话** | `await env.caps.interjectTo(scope, peerId, text, opts?)` | ★ 2026-12-18。与 `wakeTo` 同口径但不必等下回合：优先 `agent.steer` → 忙时 `agent.inject` → 闲时 `agent.followup`；会话已被空闲回收时自动 `getOrCreate` 重建再插话；严格绑定签发实例（跨实例绝不串台）；支持 `{ asOwner: true, ownerOpenid? }` 按本实例主人白名单赋予本回合主人身份（默认 `false`；失败留痕 `ext-deliver.log` 不抛） |
 | **点名静默注入任意会话** | `await env.caps.silentTo(scope, peerId, text)` | **不需要「当前会话」**，向指定活跃 QQ 会话（`group`/`c2c`）静默写入一条上下文消息，**不唤醒 LLM、不消耗 token**。内部走 `safeAppendUserMessage`（等回合空闲再 `session.append`，回合忙或人设未落盘自动降级 `agent.inject` 排队）。找不到活跃会话或失败返回 `false` 并记 `noteDeliver('silentTo', false, err)`。 |
@@ -1544,7 +1544,8 @@ LLM 该主动调用才做事        → tools/
 会自动铺，`class-advisor.mjs` 那种**会真删消息/真封人**的示例要自己拷）。
 
 > ⚠️ **自动铺设只补不存在的文件**：你目录里已有同名文件时**不会覆盖**。所以**升级拿不到示例的新版** ——
-> 想用新版请手动从 `examples/` 拷过去（先备份改过的那份）。全新文件名的示例升级会自动铺进来。
+> 想用新版请先备份自己改过的那份，再手动从 `examples/` 拷过去。全新文件名的示例升级会自动铺进来。
+> 特别提醒：若你此前按旧文档安装过旧版 `switch-watch.mjs`（不含 `no_wake` / `silentOnly`），升级后 Bot `ready` 会检测到已装载处理器不支持静默开关并**跳过自动铺设两个默认私聊菜单开关**；请先备份并覆盖更新为新版 `examples/ext-inbound/switch-watch.mjs`，再执行 `/tools-reload` 或重启机器人重连，届时会自动补齐。
 
 ---
 
