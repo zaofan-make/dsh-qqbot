@@ -558,11 +558,14 @@ export class AcpTurn {
   }
 
   /**
-   * Carry over still-running native built-in tool tracking, known MCP call ids,
-   * and already-traced ids from the preceding turn when handing off mid-turn.
+   * Synchronize still-running native built-in tool tracking, known MCP call ids,
+   * and already-traced ids from `previous` at the actual turn handoff point.
+   * Replaces `inFlightNativeTools` so tools that completed on `previous` between
+   * pre-dispatch and handoff are never left stuck on the successor turn.
    * @param previous - the turn handing off to this turn.
    */
   inheritNativeStateFrom(previous: AcpTurn): void {
+    this.inFlightNativeTools.clear()
     for (const id of previous.inFlightNativeTools) this.inFlightNativeTools.add(id)
     for (const id of previous.mcpToolCallIds) this.mcpToolCallIds.add(id)
     for (const id of previous.tracedToolCallIds) this.tracedToolCallIds.add(id)
@@ -1111,6 +1114,7 @@ export async function * pumpStep(turn: AcpTurn, host: PumpHost, signal: AbortSig
         if (await host.verifyEndTurn(hadZeroThoughtHold) === 'degrade') {
           heldZeroThoughtText = ''
           turn.finished = true
+          host.cancel()
           yield * close()
           throw degradedRouteError()
         }
@@ -1189,17 +1193,21 @@ export async function * pumpStep(turn: AcpTurn, host: PumpHost, signal: AbortSig
           turn.events.shift()
           batch.push(next)
         }
+        // Register the full batch before yielding any block so a steer arriving
+        // between yields sees every call in the batch atomically.
+        for (const item of batch) {
+          if (item.kind === 'park') turn.pendingCalls.set(item.call.id, item.call)
+          else turn.pendingMirrorCalls.set(item.call.id, item.call)
+        }
         for (const item of batch) {
           const blockIndex = index++
           if (item.kind === 'park') {
             const call = item.call
-            turn.pendingCalls.set(call.id, call)
             yield { type: 'block-start', index: blockIndex, blockType: 'tool-call' }
             yield { type: 'tool-call-delta', index: blockIndex, id: call.id, name: call.name, argumentsDelta: call.argumentsJson }
             yield { type: 'block-end', index: blockIndex, block: { type: 'tool-call', id: call.id, name: call.name, arguments: call.argumentsJson } }
           } else {
             const call = item.call
-            turn.pendingMirrorCalls.set(call.id, call)
             yield { type: 'block-start', index: blockIndex, blockType: 'tool-call' }
             yield { type: 'tool-call-delta', index: blockIndex, id: call.id, name: NATIVE_MIRROR_TOOL_NAME, argumentsDelta: call.argumentsJson }
             yield { type: 'block-end', index: blockIndex, block: { type: 'tool-call', id: call.id, name: NATIVE_MIRROR_TOOL_NAME, arguments: call.argumentsJson } }

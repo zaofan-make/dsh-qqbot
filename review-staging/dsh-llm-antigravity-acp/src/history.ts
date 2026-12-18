@@ -470,16 +470,41 @@ export function nativeBridgeSystemPrompt(rulesText: string, toolContracts?: stri
   return cloak ? cloakProse(sanitizeSystemPrompt(joined)) : joined
 }
 
+interface MirroredCallIndex {
+  readonly waitIds: ReadonlySet<string>
+  readonly toolIds: ReadonlySet<string>
+}
+
+function classifyMirroredToolCalls(messages: readonly RequestMessage[]): MirroredCallIndex {
+  const waitIds = new Set<string>()
+  const toolIds = new Set<string>()
+  for (const message of messages) {
+    if (message.role !== 'assistant') continue
+    for (const block of message.content) {
+      if (block.type !== 'tool-call' || block.name !== NATIVE_MIRROR_TOOL_NAME) continue
+      const parsed = parseMirroredToolArguments(block.arguments)
+      if (parsed.tool === NATIVE_WAIT_TOOL_NAME) waitIds.add(block.id)
+      else toolIds.add(block.id)
+    }
+  }
+  return { waitIds, toolIds }
+}
+
 /**
  * Render a list of messages as transcript text.
  * @param messages - earlier conversation messages.
  * @param cloak - whether to rewrite and cloak `<system_update>` blocks.
+ * @param preclassified - optional pre-scanned mirrored call IDs for single-message cold replay.
  * @returns transcript lines.
  */
-export function renderTranscript(messages: readonly RequestMessage[], cloak = false): string {
+export function renderTranscript(
+  messages: readonly RequestMessage[],
+  cloak = false,
+  preclassified?: MirroredCallIndex,
+): string {
   const lines: string[] = []
-  const mirroredWaitIds = new Set<string>()
-  const mirroredToolIds = new Set<string>()
+  const mirroredWaitIds = new Set<string>(preclassified?.waitIds)
+  const mirroredToolIds = new Set<string>(preclassified?.toolIds)
   for (const message of messages) {
     switch (message.role) {
       case 'user':
@@ -683,17 +708,19 @@ async function resolveHistoryImages(
 }
 
 function historyTranscript(history: readonly RequestMessage[], budget: number, cloak = false): { text: string; kept: readonly RequestMessage[] } {
+  const mirrorIndex = classifyMirroredToolCalls(history)
   const parts: string[] = []
   let used = 0
   let dropped = 0
   for (let index = history.length - 1; index >= 0; index--) {
     const message = history[index] as RequestMessage
-    const rendered = renderTranscript([message], cloak)
+    const rendered = renderTranscript([message], cloak, mirrorIndex)
+    if (rendered.length === 0) continue
     const separator = parts.length === 0 ? 0 : 2
     const bytes = utf8Bytes(rendered)
     if (used + separator + bytes > budget) {
       if (parts.length === 0 && message.role === 'tool' && budget > 1024) {
-        const truncated = truncatedToolTranscript(message, budget, cloak)
+        const truncated = truncatedToolTranscript(message, budget, cloak, mirrorIndex)
         if (truncated !== undefined) {
           parts.unshift(truncated)
           dropped = index
@@ -714,12 +741,17 @@ function historyTranscript(history: readonly RequestMessage[], budget: number, c
   return { text, kept }
 }
 
-function truncatedToolTranscript(message: Extract<RequestMessage, { role: 'tool' }>, budget: number, cloak = false): string | undefined {
+function truncatedToolTranscript(
+  message: Extract<RequestMessage, { role: 'tool' }>,
+  budget: number,
+  cloak = false,
+  mirrorIndex?: MirroredCallIndex,
+): string | undefined {
   const marker = '\n[tool result truncated to fit the context replay budget]'
   let limit = budget - utf8Bytes(marker)
   for (let attempt = 0; attempt < 8 && limit > 0; attempt++) {
     const content: ContentBlock[] = [{ type: 'text', text: `${headWithinBytes(renderBlocks(message.content), limit)}${marker}` }]
-    const rendered = renderTranscript([{ ...message, content }], cloak)
+    const rendered = renderTranscript([{ ...message, content }], cloak, mirrorIndex)
     const bytes = utf8Bytes(rendered)
     if (bytes <= budget) return rendered
     limit -= bytes - budget
