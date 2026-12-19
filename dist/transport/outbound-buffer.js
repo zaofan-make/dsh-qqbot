@@ -125,6 +125,8 @@ async function sendRichOutboundNow(bot, target, text, limit, cwd, logError, reso
                 //   （只有 turnEnd 那条路是好的，因为它显式传了 logger。）
                 ...(extHook?.logger ? { logger: extHook.logger } : {}),
             });
+            // 防止超时退出 Promise.race 后后台 chain 异常触发 UnhandledPromiseRejection
+            void chain.catch(() => undefined);
             const r = await Promise.race([
                 chain,
                 new Promise((resolve) => {
@@ -306,7 +308,7 @@ async function sendRichOutboundNow(bot, target, text, limit, cwd, logError, reso
                         if (hasEffDec && typeof bot.sendDecorated === 'function') {
                             await bot.sendDecorated(tgt, chunk, effDec);
                         }
-                        else if (hasEffDec && effDec.keyboard !== undefined && !(effDec.suggestPrompt && effDec.suggestPrompt.length > 0)) {
+                        else if (hasEffDec && effDec.keyboard !== undefined && typeof bot.sendMarkdownWithKeyboard === 'function') {
                             try {
                                 await bot.sendMarkdownWithKeyboard(tgt, chunk, effDec.keyboard);
                             }

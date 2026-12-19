@@ -305,7 +305,7 @@ export interface OutboundExtension {
 export interface OutboundLoadResult {
     total: number;
     skipped: number;
-    /** 按文件名升序（直接交给 runOutboundChain） */
+    /** 按 order 升序（默认 0，同值保持文件名稳定顺序；直接交给 runOutboundChain） */
     middleware: OutboundMiddleware[];
     extensions: OutboundExtension[];
     files: string[];
@@ -393,6 +393,13 @@ export interface RunOutboundOptions {
     appendSilent?: (text: string) => unknown;
 }
 export declare function outboundExtensionsDir(dataRoot: string): string;
+/** 统一扩展配置文件 ID 规范化（与 settings-host.js extConfigPath 100% 同口径：保留中文，非安全字符统一转下划线） */
+export declare function sanitizeExtConfigId(rawId: string): string;
+/**
+ * 判定是否为“投递结果不确定”的网络/超时异常（沿 cause 链最多查 5 层，兼容 Node fetch undici 与普通对象错误）。
+ * 这类错误下平台可能已收到请求，禁止外层剥锚点再重发以免重复送达。
+ */
+export declare function isUncertainNetworkError(err: unknown): boolean;
 /** 配置出站扩展的数据根与日志器（插件启动时调一次；热刷时复用） */
 export declare function configureOutboundExtensions(opts: {
     dataRoot: string;
@@ -426,7 +433,7 @@ export declare function reloadOutboundExtensions(dataRoot?: string): Promise<Out
  *
  * 目录不存在 / 为空 → 返回空结果、**不打日志**；
  * 单文件失败 → 只 warn 并继续；本函数**永不抛出**。
- * 重新调用 = 热重载（`loaded` 整体替换）。
+ * 重新调用 = 热重载（按桶串行化，先清理被卸载/变更的旧扩展并推进导入代次，再装载新模块）。
  */
 export declare function loadOutboundExtensions(opts: LoadOutboundOptions): Promise<OutboundLoadResult>;
 export declare function notifyOutboundSent(result: OutboundSentResult, owner?: unknown, 

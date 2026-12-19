@@ -1128,8 +1128,8 @@ if (ctx.reattach) return next();   // 这是别人回合末的产物，别再收
 | `turnId` / `chunkIndex` | 同回合分块信息。`turnId` = sessionKey（含 appId，多实例天然隔离）；`chunkIndex` **按 msgId 分组计数**，群友中途插话会从 0 重来 ⇒ 它只是"这一批里的第几块" |
 | `isLastChunk` | **默认 `false`**（v1.13.39 起改的，之前默认 `true` ⇒ 每个中间块都自称"最后一块"）。**别用它判断回合结束** —— 普通块在发送那一刻根本不知道后面还有没有；用 `phase === 'turnEnd'` |
 | `killed` / `reason` | **只读**。`killed` = 本条是否已被（自己或下游扩展）消灭；在 `await next()` **之后**读它，就能知道下游干了什么。`reason` 是消灭原因（未消灭时空串） |
-| `signal` / `deadlineMs` | **★ 2026-12-19 只读**。宿主出站链硬超时（默认 8000ms）触发时 `signal` 自动 abort，扩展可直接传给 `fetch({ signal: ctx.signal })` 防超时后延迟双发；超时后 `rewrite` / `annihilate` / `setKeyboard` / `setSuggestPrompt` 均返回 `false` |
-| `silenced` | **★ 2026-12-19 只读**。本回合处于静默态（如 `webTurnSilent`）时为 `true`，此时 `ctx.send` / `ctx.sendMedia` / `ctx.emit` / `ctx.markdown` / `ctx.image` / `ctx.media` 会被自动拦下返回 `false`（`ctx.rewrite` 仍可用以支持带媒体豁免的汇总提交）；回复闸门 `gateSilenced` 的回合则直接跳过 `turnEnd` |
+| `signal` / `deadlineMs` | **★ 2026-12-19 只读（仅 `send` 阶段）**。宿主出站链硬超时（默认 8000ms）触发时 `signal` 自动 abort，扩展可直接传给 `fetch({ signal: ctx.signal })` 防超时后延迟双发；超时后前台链的 `rewrite` / `annihilate` / `setKeyboard` / `setSuggestPrompt` / `send` / `sendMedia` / `emit` 均返回 `false`（超时前已通过 `ctx.background()` 脱钩的后台任务不受下游超时牵连；因超时 abort 引发的中断不计入扩展熔断） |
+| `silenced` | **★ 2026-12-19 只读**。本回合处于静默态（如 `webTurnSilent` 或 `gateSilenced`）时为 `true`，此时 `ctx.send` / `ctx.sendMedia` / `ctx.emit` / `ctx.markdown` / `ctx.image` / `ctx.media` 会被自动拦下返回 `false`（`ctx.rewrite` 仍可用以供 `turn-once` 等收集型扩展在 `turnEnd` 清理暂存及维持 `webTurnSilent` 带媒体豁免）。若扩展自行调用 `ctx.apiCall` 发送消息，请先判 `if (ctx.silenced) return` |
 | `sessionModel` | **★ 2026-12-19 只读**。当前会话实际生效模型快照 `{ provider, model, effort? }`，无需翻私有 `globalThis.__qqbotManagers` |
 | `decorations` | **★ 2026-12-19 只读**。当前链上已挂载的附加装饰快照 `{ keyboard?, suggestPrompt? }` |
 | `outboundMode` | 当前出站模式（`adaptive`/`detail`/`passive`/`silent`/`nothink`）。**passive 模式下别做"攒到回合末一次发"**，见下方 ⚠️ |
@@ -1137,9 +1137,11 @@ if (ctx.reattach) return next();   // 这是别人回合末的产物，别再收
 
 **动作**：`rewrite(text)` / `transform(fn)` / `annihilate(reason)` / `setKeyboard(kb)` / `setSuggestPrompt(items)` / `getConfig(defaults?)` / `background(task)` / `send(text, opts)` / `sendMedia(input)` / `note(msg)`
 
-> **★ 一等公民出站装饰（2026-12-19）**：扩展无需再互相抢正文或靠 `apiCall + annihilate` 绕路。多个扩展可在同一条 `send` 链中各自调用 `ctx.setKeyboard(kb)` 和 `ctx.setSuggestPrompt(['选项1', '选项2'])`（≤3 条、每条按 Unicode 码点截断 ≤20 字、去重、仅私聊生效，群聊自动忽略不报错），再 `return next()` 放行；宿主会在**最终正文块**把它们合并进同一条 QQ 消息发送，并自带分块、被动→主动降级、Markdown→纯文本降级与 `onSent` 回执。
+> **★ 一等公民出站装饰（2026-12-19）**：扩展无需再互相抢正文或靠 `apiCall + annihilate` 绕路。多个扩展可在同一条 `send` 链中各自调用 `ctx.setKeyboard(kb)` 和 `ctx.setSuggestPrompt(['选项1', '选项2'])`（≤3 条、每条按 Unicode 码点截断 ≤20 字、去重、仅私聊生效，群聊自动忽略不报错；同字段多次设置按后写覆盖 last-write-wins）再 `return next()` 放行；宿主会在**最终正文块**把它们合并进同一条 QQ 消息发送，并自带分块、本地图重写、被动→主动降级、Markdown→纯文本降级与 `onSent` 回执。
 
-> **★ 扩展设置面板 `secret: true` 字段脱敏（2026-12-19）**：`qqbotSettingsPage.schema` 中声明了 `secret: true` 的字段，面板读取时自动回显掩码 `********`（不下发明文），保存时提交掩码则保留磁盘原值、提交空串则清空。
+> **★ 执行顺序（`export const order`）与卸载清理（`export function dispose`）**：可导出有限数字 `order`（兼容别名 `priority`，默认 `0`），按升序稳定排序；文件变更重载或停用时，宿主会在导入新模块**之前**先调用旧模块的 `dispose()` 并推进导入代次（重新启用未改文件也会重新初始化，绝不复用已退役模块）。
+
+> **★ 扩展设置面板 `secret: true` 字段脱敏（2026-12-19）**：`qqbotSettingsPage.schema` 中声明了 `secret: true`（或键名含 `secret`/`token`/`password`/`apikey`/`_key`）的字段，面板 `ext-panel` 与 `ext-config` 读取时自动回显掩码 `********`（不下发明文；schema 解析失败时 `ext-panel` 拒绝下发配置值）；保存时提交掩码则核验并保留磁盘原值（原配置不可读或缺失时 fail-closed 返回 409 拒绝覆盖）、提交空串则清空。
 
 > **`turnEnd` 相位的 `rewrite()` 会真的发出去**（v1.13.39 起）：内核会消费 `turnEnd` 的返回值，
 > 按**正常正文管道**发出（分块、`[MEDIA:]` 解析、引用短号、passive 配额都在那条管道里）。
