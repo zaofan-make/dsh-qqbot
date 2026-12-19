@@ -6864,25 +6864,29 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
   //                     每个实例一份（扩展在 dock 球里改的走这个）
   //   前端卡片用 qqbotExt.getConfig(scope) / setConfig(scope, patch) 调用。
   function extCfgSafeId(extId) {
-    return String(extId || '').trim().replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5]/g, '_');
+    return String(extId || '').trim().replace(/[^a-zA-Z0-9_\-]/g, '');
   }
   const EXT_SECRET_KEY_RE = /secret|token|password|apikey|api_key|_key$/i;
-  function collectStaticSecretKeys(dataRoot, extId) {
+  /** 纯静态正则提取 schema 中的 secret:true 键名（零代码执行，严格绑定规范化后的 safeId） */
+  function collectStaticSecretKeys(dataRoot, safeId) {
     const out = new Set();
-    if (!dataRoot || !extId) return out;
+    if (!dataRoot || !safeId) return out;
     const kinds = ['outbound', 'inbound', 'tools', 'commands', 'hooks', 'botplay'];
     const exts = ['.mjs', '.js', '.cjs'];
+    const reKeyFirst = /key\s*:\s*['"]([A-Za-z0-9_\-]+)['"][^{}]{0,300}?secret\s*:\s*true\b/g;
+    const reSecFirst = /secret\s*:\s*true\b[^{}]{0,300}?key\s*:\s*['"]([A-Za-z0-9_\-]+)['"]/g;
     for (const k of kinds) {
       for (const suf of exts) {
         try {
-          const abs = findExtFileInAnyRoot(dataRoot, k, extId + suf);
+          const abs = findExtFileInAnyRoot(dataRoot, k, safeId + suf);
           if (!abs) continue;
-          const pg = parseSettingsPageFromSource(abs);
-          if (pg && Array.isArray(pg.schema)) {
-            for (const f of pg.schema) {
-              if (f && f.secret === true && typeof f.key === 'string' && f.key) out.add(f.key);
-            }
-          }
+          const src = readFileSync(abs, 'utf8');
+          if (!src.includes('secret')) continue;
+          let m;
+          reKeyFirst.lastIndex = 0;
+          while ((m = reKeyFirst.exec(src)) !== null) if (m[1]) out.add(m[1]);
+          reSecFirst.lastIndex = 0;
+          while ((m = reSecFirst.exec(src)) !== null) if (m[1]) out.add(m[1]);
         } catch { /* ignore */ }
       }
     }
@@ -6957,7 +6961,7 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
       let config = {};
       try { if (existsSync(p)) config = JSON.parse(readFileSync(p, 'utf8')) || {}; } catch { config = {}; }
       const dataRoot = scope === 'profile' ? PROFILE_ROOT : (explicitRoot || (resolveDataRootForWorkspace(cwd) || {}).dataRoot || '');
-      const secKeys = collectStaticSecretKeys(dataRoot, id);
+      const secKeys = collectStaticSecretKeys(dataRoot, extCfgSafeId(id));
       return writeJson(res, 200, { ok: true, id, scope, path: p, config: redactExtConfigObj(config, secKeys) });
     } catch (e) {
       return writeJson(res, 200, { ok: false, reason: e instanceof Error ? e.message : String(e) });
@@ -6983,7 +6987,7 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
       try { if (existsSync(p)) writeFileSync(p + '.bak-' + Date.now(), readFileSync(p)); } catch { /* ignore */ }
       writeFileSync(p, JSON.stringify(next, null, 2), 'utf8');
       const dataRoot = scope === 'profile' ? PROFILE_ROOT : (explicitRoot || (resolveDataRootForWorkspace(cwd) || {}).dataRoot || '');
-      const secKeys = collectStaticSecretKeys(dataRoot, id);
+      const secKeys = collectStaticSecretKeys(dataRoot, extCfgSafeId(id));
       return writeJson(res, 200, { ok: true, id, scope, path: p, config: redactExtConfigObj(next, secKeys) });
     } catch (e) {
       return writeJson(res, 200, { ok: false, reason: e instanceof Error ? e.message : String(e) });
@@ -7393,9 +7397,9 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
     }
   });
 
-  /** 扩展配置文件路径（与 extCfgSafeId 和 ext-outbound.ts sanitizeExtConfigId 同口径） */
+  /** 扩展配置文件路径（ext-panel 与 ext-outbound.ts sanitizeExtConfigId 同口径：保留中文，其余非安全字符转下划线） */
   function extConfigPath(dataRoot, extId) {
-    const safe = extCfgSafeId(extId);
+    const safe = String(extId || '').trim().replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5]/g, '_');
     if (!safe) return '';
     return join(dataRoot, '.qqbot-extensions', '.state', 'ext-config', safe + '.json');
   }

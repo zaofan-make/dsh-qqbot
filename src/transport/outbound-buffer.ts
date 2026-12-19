@@ -8,7 +8,7 @@ import type { SessionRecord } from '../session/index.js';
 import { isExactMediaMarker, splitMediaMarkers } from './rich-media.js';
 import type { Logger, ReplyTarget } from '../types.js';
 import { chunkMarkdownText } from './chunker.js';
-import type { OutboundCtx, OutboundDecorations, OutboundSessionModel } from '../features/ext-outbound.js';
+import { isUncertainNetworkError, type OutboundCtx, type OutboundDecorations, type OutboundSessionModel } from '../features/ext-outbound.js';
 import { StreamingWriter } from './streaming-writer.js';
 import {
   containsRecall,
@@ -442,7 +442,8 @@ async function sendRichOutboundNow(
             } else if (hasEffDec && effDec!.keyboard !== undefined && typeof bot.sendMarkdownWithKeyboard === 'function') {
               try {
                 await bot.sendMarkdownWithKeyboard(tgt, chunk, effDec!.keyboard);
-              } catch {
+              } catch (kbErr) {
+                if (isUncertainNetworkError(kbErr)) throw kbErr;
                 await bot.sendMarkdown(tgt, chunk);
               }
             } else {

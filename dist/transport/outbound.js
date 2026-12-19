@@ -700,7 +700,10 @@ class OutboundRouter {
                 const caps = outboundExtCaps(record, this.manager, this.config.groupAdmin?.owners, this.logger);
                 const sessionModel = this.sessionModelFor(record);
                 const result = await runOutboundTurnEnd(st.last, {
-                    target: this.resolveTarget(record),
+                    // 静默清理路径不消耗被动名额（resolveTarget 会递增 passiveCount）
+                    target: turnSilenced
+                        ? (record.replyTarget ? { ...record.replyTarget } : undefined)
+                        : this.resolveTarget(record),
                     sender: this.bot,
                     logger: this.logger,
                     turnId: sessionKey,

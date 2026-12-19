@@ -161,6 +161,40 @@ describe('出站扩展 order 稳定排序与 dispose() 生命周期', () => {
     expect(r3.cachedPaths).toEqual([]);
     expect(trace).toEqual(['init#1', 'dispose', 'init#2']);
   });
+
+  it('.cjs 扩展停用并重新启用时清掉 require.cache，真正重新执行模块初始化', async () => {
+    const trace: string[] = [];
+    Reflect.set(globalThis, hookKey, (tag: string) => trace.push(tag));
+    const dir = join(root, '.qqbot-extensions/outbound');
+    mkdirSync(dir, { recursive: true });
+    const activeCjs = join(dir, '01-cjs-toggle.cjs');
+    const disabledCjs = join(dir, '01-cjs-toggle.cjs.off');
+    writeFileSync(
+      activeCjs,
+      `const regKey = Symbol.for("qqbot.test.outbound-v2-reg");
+      globalThis[regKey] = (globalThis[regKey] || 0) + 1;
+      globalThis[Symbol.for("qqbot.test.outbound-v2")]("cjs-init#" + globalThis[regKey]);
+      module.exports = {
+        name: "cjs-toggle",
+        dispose() { globalThis[Symbol.for("qqbot.test.outbound-v2")]("cjs-dispose"); },
+        default: (_ctx, next) => next(),
+      };`,
+    );
+
+    const r1 = await loadOutboundExtensions({ dataRoot: root, logger });
+    expect(r1.total).toBe(1);
+    expect(trace).toEqual(['cjs-init#1']);
+
+    renameSync(activeCjs, disabledCjs);
+    await loadOutboundExtensions({ dataRoot: root, logger });
+    expect(trace).toEqual(['cjs-init#1', 'cjs-dispose']);
+
+    renameSync(disabledCjs, activeCjs);
+    const r3 = await loadOutboundExtensions({ dataRoot: root, logger });
+    expect(r3.total).toBe(1);
+    expect(r3.cachedPaths).toEqual([]);
+    expect(trace).toEqual(['cjs-init#1', 'cjs-dispose', 'cjs-init#2']);
+  });
 });
 
 describe('一等公民出站装饰（setKeyboard + setSuggestPrompt）与不确定错误保护', () => {
@@ -231,15 +265,18 @@ describe('一等公民出站装饰（setKeyboard + setSuggestPrompt）与不确�
     expect(botFail.sendMarkdown).toHaveBeenCalledWith(expect.objectContaining({ targetId: 'U_OLD2' }), '降级测试');
   });
 
-  it('isUncertainNetworkError 识别 undici cause 链与普通对象错误；sendViaOutboundChannel 遇不确定错绝不二次重发', async () => {
-    const undiciErr = new TypeError('fetch failed', {
-      cause: Object.assign(new Error('headers timeout'), { code: 'UND_ERR_HEADERS_TIMEOUT' }),
+  it('isUncertainNetworkError 识别仅存在于内层 cause 的网络错误码（含反向对照）与普通对象错误；sendViaOutboundChannel 遇不确定错绝不二次重发', async () => {
+    // 外层消息本身不命中正则，仅内层 cause.code 命中 —— 真正验证 cause 链遍历
+    const outerNoCause = new TypeError('opaque transport error');
+    expect(isUncertainNetworkError(outerNoCause)).toBe(false);
+    const causeOnlyErr = new TypeError('opaque transport error', {
+      cause: Object.assign(new Error('inner'), { code: 'UND_ERR_HEADERS_TIMEOUT' }),
     });
-    expect(isUncertainNetworkError(undiciErr)).toBe(true);
+    expect(isUncertainNetworkError(causeOnlyErr)).toBe(true);
     expect(isUncertainNetworkError({ code: 'ECONNRESET', message: 'reset' })).toBe(true);
     expect(isUncertainNetworkError(new Error('40034105 invalid request'))).toBe(false);
 
-    const sendDecorated = vi.fn(async () => { throw undiciErr; });
+    const sendDecorated = vi.fn(async () => { throw causeOnlyErr; });
     const bot = makeBot({ sendDecorated });
     const ok = await sendViaOutboundChannel(
       { text: '别重发', decorations: { suggestPrompt: [{ text: '摸摸头' }] } },
@@ -310,6 +347,42 @@ describe('出站 ctx 新一等能力（signal / target.peerId / getConfig / sess
     expect(bot.sendMarkdown).toHaveBeenCalledTimes(1);
     expect(bot.sendText).not.toHaveBeenCalled();
     expect(bot.sendMedia).toHaveBeenCalledTimes(1);
+  });
+
+  it('因 ctx.signal 中止而拒绝抛错的扩展连续超时 6 次（超过熔断阈值 5）后仍正常运行、不被熔断', async () => {
+    let runs = 0;
+    Reflect.set(globalThis, hookKey, () => { runs += 1; });
+    const dir = join(root, '.qqbot-extensions/outbound');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, '01-abort-reject.mjs'),
+      `export default async (ctx, next) => {
+        globalThis[Symbol.for("qqbot.test.outbound-v2")]();
+        if (ctx.signal) {
+          await new Promise((_res, rej) => {
+            if (ctx.signal.aborted) return rej(new Error("aborted"));
+            ctx.signal.addEventListener("abort", () => rej(new Error("aborted")), { once: true });
+          });
+        }
+        return next();
+      };`,
+    );
+
+    await loadOutboundExtensions({ dataRoot: root, logger });
+    const sender = {};
+    registerOutboundOwner(root, sender);
+
+    // 连续 6 次因 signal.abort 抛错（超过 BREAKER_LIMIT=5）
+    for (let k = 0; k < 6; k++) {
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(new Error('timeout')), 10);
+      await runOutboundChain('x', { sender, signal: ac.signal, logger });
+    }
+    expect(runs).toBe(6);
+
+    // 第 7 次正常执行（无 abort）：仍应被调用，证明未被熔断
+    await runOutboundChain('ok', { sender, logger });
+    expect(runs).toBe(7);
   });
 
   it('target.peerId ↔ targetId & identity.peer 互通、sessionModel 只读快照、中文与带点文件名 getConfig 正确读配置并防御原型污染', async () => {

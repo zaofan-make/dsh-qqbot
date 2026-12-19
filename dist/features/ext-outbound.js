@@ -37,7 +37,9 @@
  */
 import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
 import { AsyncLocalStorage } from 'node:async_hooks';
+const cjsRequire = createRequire(import.meta.url);
 import { scanExtFiles } from './ext-packs.js';
 import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -203,7 +205,7 @@ function pickFn(...cands) {
 }
 function normalizeOutbound(mod, file, abs, logger) {
     const m = mod;
-    const fn = pickFn(m?.onOutbound, m?.default, m?.middleware);
+    const fn = pickFn(m?.onOutbound, m?.default, m?.middleware, typeof mod === 'function' ? mod : undefined);
     if (!fn) {
         logger.warn(`[ext-outbound] ${file} 没有可用的出站中间件（需要 onOutbound / default / middleware 之一），已跳过`);
         return null;
@@ -282,19 +284,28 @@ async function loadOutboundExtensionsImpl(opts, bucket) {
             return;
         bucket.disposedGen.set(abs, (bucket.disposedGen.get(abs) ?? 0) + 1);
     };
+    const clearCjsCache = (abs) => {
+        if (!/\.cjs$/i.test(abs))
+            return;
+        try {
+            const resolved = cjsRequire.resolve(abs);
+            delete cjsRequire.cache[resolved];
+        }
+        catch { /* 尚未加载或路径已删除 */ }
+    };
     if (hits.length === 0) {
-        await disposeReplacedOutbound(prevLoaded, new Set(), logger);
-        if (bucket) {
-            // ★ 2026-12-19（CodeRabbit Major）：停用/清空时推进代次，保证后续重新启用未改文件时真正重新初始化模块，
-            //   绝不复用已 dispose() 的退役实例，也不会让 cachedPaths 与 ESM 实际缓存状态脱节。
-            for (const old of prevLoaded)
-                bumpGen(old.path);
+        // 清理前先停向退役扩展分派新正文
+        if (bucket)
             bucket.loaded = [];
+        await disposeReplacedOutbound(prevLoaded, new Set(), logger);
+        for (const old of prevLoaded) {
+            bumpGen(old.path);
+            clearCjsCache(old.path);
         }
         return emptyResult();
     }
-    // ① 先判定哪些旧扩展保持未变（命中当前 ESM 缓存且仍在 loaded），其余在导入新模块**之前**先 dispose()
-    //    并推进其导入代次 —— 彻底避免「新模块顶层先注册、旧模块 dispose 后跑把新注册删掉」以及「停用再启用复用到已退役模块」。
+    // ① 先判定哪些旧扩展保持未变（命中当前 ESM 缓存且仍在 loaded），在开始清理前即摘除退役扩展停止新分派，
+    //    随后在导入新模块**之前**先 dispose() 并推进其导入代次（.cjs 同步清 require.cache）。
     const hitAbsSet = new Set(hits.map((h) => h.abs));
     const keptPaths = new Set();
     for (const hit of hits) {
@@ -303,16 +314,22 @@ async function loadOutboundExtensionsImpl(opts, bucket) {
             keptPaths.add(hit.abs);
         }
     }
+    if (bucket) {
+        bucket.loaded = prevLoaded.filter((e) => keptPaths.has(e.path));
+    }
     await disposeReplacedOutbound(prevLoaded, keptPaths, logger);
     for (const old of prevLoaded) {
-        if (!keptPaths.has(old.path))
+        if (!keptPaths.has(old.path)) {
             bumpGen(old.path);
+            clearCjsCache(old.path);
+        }
     }
     // 此前已从磁盘/启用名单移除、但 urls 里仍有旧记录的路径不删 urls（由 bumpGen 自然失效），若未在 prevLoaded 也不误触。
     if (bucket) {
         for (const trackedPath of [...bucket.urls.keys()]) {
             if (!hitAbsSet.has(trackedPath) && !prevLoadedPaths.has(trackedPath)) {
                 bumpGen(trackedPath);
+                clearCjsCache(trackedPath);
             }
         }
     }
@@ -333,11 +350,16 @@ async function loadOutboundExtensionsImpl(opts, bucket) {
             // ★ CodeRabbit #80（第 3/4 轮）：URL 与上次相同且未被卸载 ⇒ ESM 缓存命中，模块**不会重新执行**。
             //   用**绝对路径**做 key：`scanExtFiles` 不按文件名去重，不同目录同名扩展会串。
             result.scannedPaths.push(abs);
+            const isCjs = /\.cjs$/i.test(abs);
             const cached = keptPaths.has(abs) && bucket?.urls.get(abs) === url;
             if (cached)
                 result.cachedPaths.push(abs);
+            else
+                clearCjsCache(abs);
             // ★ 归属细化到"实例#文件"：这样恢复时可以只挑"命中缓存 / 这次没装载"的那些模块。
-            const doImport = () => import(url);
+            // ★ 2026-12-19（CodeRabbit Major）：.cjs 经由 cjsRequire 加载，配合 clearCjsCache 才能真正重跑模块初始化
+            //   （Node ESM import() 对 .cjs 无视 ?v=&g= 查询参数，会复用已 dispose 的旧实例）。
+            const doImport = () => (isCjs ? Promise.resolve(cjsRequire(abs)) : import(url));
             const mod = (rb && typeof rb.runWithReasoningOwner === 'function'
                 ? await rb.runWithReasoningOwner(`${ownerRoot}#${abs}`, doImport)
                 : await doImport());
@@ -1361,7 +1383,10 @@ export async function sendViaOutboundChannel(payload, opts = {}, sendOpts = {}) 
     const mediaKind = String(payload.kind || 'image');
     const mediaSource = payload.url ? { url: String(payload.url) } : { localPath: String(payload.path ?? '') };
     let uncertainErr = false;
+    const isFgAborted = () => opts.signal?.aborted === true && inBackgroundAls.getStore() !== true;
     const trySend = async (tg) => {
+        if (isFgAborted())
+            return false;
         try {
             if (isMedia) {
                 if (typeof sender.sendMedia !== 'function')
@@ -1393,11 +1418,15 @@ export async function sendViaOutboundChannel(payload, opts = {}, sendOpts = {}) 
                                 uncertainErr = true;
                                 return false;
                             }
+                            if (isFgAborted())
+                                return false;
                             /* 明确拒绝时降级普通发送 */
                         }
                     }
                 }
             }
+            if (isFgAborted())
+                return false;
             // ★ 2026-11-24（子代理复核 Major）：preferText 让"纯文本"语义走同一条入口；
             //   生产 sender 没有 sendText ⇒ 自动降级到下面的 sendMarkdown。
             if (sendOpts.preferText && typeof sender.sendText === 'function') {
@@ -1422,9 +1451,9 @@ export async function sendViaOutboundChannel(payload, opts = {}, sendOpts = {}) 
     };
     if (await trySend(passive))
         return true;
-    if (uncertainErr || sendOpts.adaptive === false)
+    if (uncertainErr || sendOpts.adaptive === false || isFgAborted())
         return false;
-    return trySend(strip()); // 仅在明确拒绝时主动兜底，不确定网络错绝不重发
+    return trySend(strip()); // 仅在明确拒绝且未中止时主动兜底，不确定网络错绝不重发
 }
 // ── ★ issue #135：`ctx.send({ runChain: true })` 的实现 ─────────────────────
 //   「拆条补发」默认绕过出站链（`sendViaOutboundChannel` 是**最终发送**，不跑链），
@@ -1485,8 +1514,15 @@ async function sendTextThroughChain(text, opts, sendOpts) {
     const me = currentExtName();
     if (me)
         skip.add(me);
-    // ★ 2026-12-19：子链不继承父链已过期或将过期的 signal/deadlineMs，避免从 background() 发起的子链被父链超时误杀
-    const { signal: _parentSig, deadlineMs: _parentDl, ...childOpts } = opts;
+    // ★ 2026-12-19：仅已脱钩到 ctx.background() 的子链剥离父链 signal/deadlineMs；
+    //   前台同步调用 ctx.send(..., { runChain: true }) 的子链必须继承父链信号，并在返回与每段发送前复查中止状态。
+    const inBg = inBackgroundAls.getStore() === true;
+    const childOpts = inBg
+        ? (() => {
+            const { signal: _parentSig, deadlineMs: _parentDl, ...rest } = opts;
+            return rest;
+        })()
+        : opts;
     const result = await runChainAls.run({ depth, skip, budget }, () => runOutboundChain(text, {
         ...childOpts,
         phase: 'send',
@@ -1497,7 +1533,7 @@ async function sendTextThroughChain(text, opts, sendOpts) {
         segments: parseOutbound(text),
         skipExtensions: [...skip],
     }));
-    if (result.killed)
+    if (result.killed || (!inBg && opts.signal?.aborted))
         return false;
     // ⚠️ 判 `!== undefined` 而不是 `.length`：下游用 `ctx.transform(() => null)` / `[]`
     //   明确丢弃这条时，返回的是 `killed: false, messages: []`。按 length 判会把
@@ -1522,12 +1558,14 @@ async function sendTextThroughChain(text, opts, sendOpts) {
         }
     }
     for (let idx = 0; idx < parsedSteps.length; idx++) {
+        if (!inBg && opts.signal?.aborted)
+            break;
         const seg = parsedSteps[idx];
         if (seg.type === 'text') {
             // 过 stripDirectives：去 [RECALL]/[rf:] 残留 + 去首尾空白（与 sendRichOutbound 同口径）
             const clean = stripDirectives(seg.text);
             const dec = idx === lastTextStepIdx && result.decorations ? result.decorations : undefined;
-            if (clean && (await sendViaOutboundChannel({ text: clean, ...(dec ? { decorations: dec } : {}) }, opts, chOpts)))
+            if (clean && (await sendViaOutboundChannel({ text: clean, ...(dec ? { decorations: dec } : {}) }, childOpts, chOpts)))
                 any = true;
         }
         else {
@@ -1540,7 +1578,7 @@ async function sendTextThroughChain(text, opts, sendOpts) {
             const payload = resolved.kind === 'url'
                 ? { url: resolved.url, kind: seg.kind }
                 : { path: resolved.path, kind: seg.kind };
-            if (await sendViaOutboundChannel(payload, opts, chOpts))
+            if (await sendViaOutboundChannel(payload, childOpts, chOpts))
                 any = true;
         }
     }

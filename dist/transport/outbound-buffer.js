@@ -1,5 +1,6 @@
 import { isExactMediaMarker, splitMediaMarkers } from './rich-media.js';
 import { chunkMarkdownText } from './chunker.js';
+import { isUncertainNetworkError } from '../features/ext-outbound.js';
 import { StreamingWriter } from './streaming-writer.js';
 import { containsRecall, containsMedia, collectRecallIndices, extractRefTag, parseOutbound, stripDirectives, resolveSource, } from './rich-media.js';
 import { stickerPerTurnCtx } from '../features/sticker-gate.js';
@@ -312,7 +313,9 @@ async function sendRichOutboundNow(bot, target, text, limit, cwd, logError, reso
                             try {
                                 await bot.sendMarkdownWithKeyboard(tgt, chunk, effDec.keyboard);
                             }
-                            catch {
+                            catch (kbErr) {
+                                if (isUncertainNetworkError(kbErr))
+                                    throw kbErr;
                                 await bot.sendMarkdown(tgt, chunk);
                             }
                         }

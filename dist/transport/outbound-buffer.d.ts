@@ -6,7 +6,7 @@
  */
 import type { SessionRecord } from '../session/index.js';
 import type { Logger, ReplyTarget } from '../types.js';
-import type { OutboundCtx, OutboundDecorations, OutboundSessionModel } from '../features/ext-outbound.js';
+import { type OutboundCtx, type OutboundDecorations, type OutboundSessionModel } from '../features/ext-outbound.js';
 /** QQ 流式会话（openStream 返回） */
 export interface StreamSessionLike {
     update(content: string): Promise<unknown>;
