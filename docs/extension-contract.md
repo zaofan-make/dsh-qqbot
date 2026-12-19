@@ -41,7 +41,7 @@
 | `commands/*.mjs` | 用户敲 `/你的命令` 时 | `{ name, handler(ctx) }` | handler 的 `ctx`（能力包平铺） |
 | `botplay/*.mjs` | 卡片按钮被点时 | `{ name, events: {...} }` | `env` |
 | `hooks/*.mjs` | **插件启动时跑一次** | `export default async (env) => {}` | `env`（含 `env.caps`） |
-| `outbound/*.mjs` | **每条消息要发出去之前 / 发完之后** | `export default async (ctx, next) => {}` + 可选 `onSent(result)` | `ctx`（能力包平铺 + 三个正文动作） |
+| `outbound/*.mjs` | **每条消息要发出去之前 / 发完之后** | `export default async (ctx, next) => {}` + 可选 `order` / `onSent(result)` / `dispose()` | `ctx`（能力包平铺 + 正文动作 + 装饰槽位） |
 | `inbound/*.mjs` | **每一条入站消息** | `export async function onInbound(ctx,next)` / `onDecide(ctx,next)`（或 `export default`） | 挂点的 `ctx` |
 
 扫描规则（六套一致）：**只看目录下的直接子文件**，`.js` / `.mjs` / `.cjs`，按文件名排序；
@@ -1137,11 +1137,29 @@ if (ctx.reattach) return next();   // 这是别人回合末的产物，别再收
 
 **动作**：`rewrite(text)` / `transform(fn)` / `annihilate(reason)` / `setKeyboard(kb)` / `setSuggestPrompt(items)` / `getConfig(defaults?)` / `background(task)` / `send(text, opts)` / `sendMedia(input)` / `note(msg)`
 
-> **★ 一等公民出站装饰（2026-12-19）**：扩展无需再互相抢正文或靠 `apiCall + annihilate` 绕路。多个扩展可在同一条 `send` 链中各自调用 `ctx.setKeyboard(kb)` 和 `ctx.setSuggestPrompt(['选项1', '选项2'])`（≤3 条、每条按 Unicode 码点截断 ≤20 字、去重、仅私聊生效，群聊自动忽略不报错；同字段多次设置按后写覆盖 last-write-wins）再 `return next()` 放行；宿主会在**最终正文块**把它们合并进同一条 QQ 消息发送，并自带分块、本地图重写、被动→主动降级、Markdown→纯文本降级与 `onSent` 回执。
+> **★ 一等公民出站装饰（2026-12-19，v1.15.9）**：扩展无需再互相抢正文或靠 `apiCall + annihilate` 绕路。多个扩展可在同一条 `send` 链中各自调用 `ctx.setKeyboard(kb)` 和 `ctx.setSuggestPrompt(['选项1', '选项2'])`（≤3 条、每条按 Unicode 码点截断 ≤20 字、去重、仅私聊生效，群聊自动忽略不报错；同字段多次设置按后写覆盖 last-write-wins）再 `return next()` 放行；宿主会在**最终正文块**把它们合并进同一条 QQ 消息发送，并自带分块、本地图重写、被动锚点优先降级、Markdown→纯文本降级、不确定网络错不重发与 `onSent` 回执。
 
-> **★ 执行顺序（`export const order`）与卸载清理（`export function dispose`）**：可导出有限数字 `order`（兼容别名 `priority`，默认 `0`），按升序稳定排序；文件变更重载或停用时，宿主会在导入新模块**之前**先调用旧模块的 `dispose()` 并推进导入代次（重新启用未改文件也会重新初始化，绝不复用已退役模块）。
+> **★ 执行顺序（`export const order`）与卸载清理（`export function dispose`）**：可导出有限数字 `order`（兼容别名 `priority`，默认 `0`），按升序稳定排序；文件变更重载或停用时，宿主先从活跃表摘除退役扩展，再在导入新模块**之前**调用旧模块的 `dispose()`；对声明了 `dispose()`、曾注册过 `reasoning-bus` 思考回调或文件确有改动的扩展（支持 `.mjs` / `.cjs` / CommonJS `.js`）推进导入代次并清理缓存（重新启用未改文件也会重新初始化，CJS 裸函数导出保持文件名回退不取 `Function.name`）；无 `dispose()` 且无思考回调的未改文件老扩展保持原实例状态与基线一致。
 
-> **★ 扩展设置面板 `secret: true` 字段脱敏（2026-12-19）**：`ext-panel` 读取 `qqbotSettingsPage.schema`（支持动态导出）中声明了 `secret: true` 或命中敏感键名规则的字段时自动回显掩码 `********`，且 schema 解析失败时拒绝下发任何配置值；UI 卡片的 `ext-config` 接口采用无代码执行的纯静态声明扫描 + 敏感键名正则脱敏（不会执行扩展源码）。两处保存接口提交掩码时均核验并保留磁盘原值（原配置不可读或缺失时 fail-closed 返回 409 拒绝覆盖）、提交空串则清空。
+> **★ 扩展设置面板 `secret: true` 字段脱敏（2026-12-19，v1.15.9）**：`ext-panel` 读取 `qqbotSettingsPage.schema` 中声明了 `secret: true` 或命中敏感键名规则（`secret|token|password|apikey|api_key|_key$`，含嵌套对象/数组）的字段时自动回显掩码 `********`，且 schema 解析失败时拒绝下发任何配置值；UI 卡片的 `ext-config` 接口按敏感键名规则递归脱敏（零代码执行）。两处保存接口提交掩码时均递归核验并保留磁盘原值（原配置不可读或缺失时 fail-closed 返回 409 拒绝覆盖）、提交空串则清空。
+
+**★ v1.15.9 标准出站扩展示例（装饰槽位 + `order` + `getConfig` + `signal` + `dispose`）**：
+
+```js
+export const name = 'my-suggest';
+export const order = -10; // 先于默认 order=0 的按钮扩展运行
+export function dispose() { /* 重载/停用时清理全局资源 */ }
+export default async function onOutbound(ctx, next) {
+  if (ctx.phase !== 'send' || ctx.source !== 'assistant/message' || ctx.silenced) return next();
+  const cfg = typeof ctx.getConfig === 'function' ? ctx.getConfig({ enabled: true }) : { enabled: true };
+  if (!cfg.enabled) return next();
+  // 若需调外部接口：const res = await fetch(url, { signal: ctx.signal });
+  if (ctx.target?.scope === 'c2c' && typeof ctx.setSuggestPrompt === 'function') {
+    ctx.setSuggestPrompt(['选项1', '选项2']);
+  }
+  return next(); // 放行给下游扩展（如情绪按钮 ctx.setKeyboard），宿主统一合发
+}
+```
 
 > **`turnEnd` 相位的 `rewrite()` 会真的发出去**（v1.13.39 起）：内核会消费 `turnEnd` 的返回值，
 > 按**正常正文管道**发出（分块、`[MEDIA:]` 解析、引用短号、passive 配额都在那条管道里）。
@@ -1564,6 +1582,7 @@ LLM 该主动调用才做事        → tools/
 
 ## 10. 变更记录（契约相关）
 
+- **2026-12-19（v1.15.9 · PR #157 · 出站扩展 v2 底座）**：① 新增一等公民出站装饰槽位 `ctx.setKeyboard(kb)` / `ctx.setSuggestPrompt(items)` 与只读 `ctx.decorations`（多扩展和平共存不需 `annihilate` 抢发，宿主 `sendDecorated` 在最终正文块合发并带被动优先降级与不确定网络错不重发）；② 支持可选 `export const order`（别名 `priority`，默认 `0`）稳定排序与 `export function dispose()` 先停派发、先清理后导入的生命周期（`.cjs` 与 CommonJS `.js` 同步清 `require.cache`，CJS 裸函数保留文件名，带 `dispose()` 或思考回调的退役扩展自动推进代次）；③ 补齐 `ctx.signal` / `ctx.deadlineMs`（8s 硬超时中止迟到改写与补发、不误杀已脱钩 `ctx.background()`、不计熔断）、`ctx.getConfig(defaults?)`（与 `ext-panel` 文件名同口径）、`ctx.sessionModel` 只读快照、`ctx.target.peerId` ↔ `targetId` 互通、以及 `ctx.silenced` 静默守卫（`webTurnSilent` / `gateSilenced` 仍放行 `turnEnd` 清理暂存但不耗被动配额）；④ `ext-panel`（按 `schema.secret: true` + 敏感键名）与 `ext-config`（按敏感键名）递归脱敏回显 `********`，写回自动核验保留原值并在配置缺失/损坏时 fail-closed 返回 409。
 - **2026-12-18（合成消息即时插话能力 + 可选主人身份）**：新增 `env.appendInterject(text, opts?)`、`env.caps.interjectTo(scope, peerId, text, opts?)`、出站扩展 `ctx.appendInterject(text, opts?)` 以及 `injectSynthetic(..., { interject: true, asOwner?, ownerOpenid? })`。采用 `agent.steer` → 忙时 `agent.inject` → 闲时 `agent.followup` 阶梯路由，使合成消息能在当前回合下一步立即生效；默认 fail-closed 不赋予主人身份，显式传 `{ asOwner: true, ownerOpenid? }` 且命中本实例主人白名单时可绑定当前回合 `turnSenderId`（`env.user.isOwner === true`，不改 `panelTurnAuthorized`）。
 - **2026-12-18（连接自动铺设私聊默认菜单开关 + `ctx.silentOnly` + `switch-watch.mjs` 入白名单）**：① 新增入站动作 `ctx.silentOnly({ reason })`（`ctx.caps.inbound.silentOnly`）：照常 `next()` 走完多图/文件/语音/引用与会话建档，最后静默写入上下文（空闲已有会话走 `session.append`，忙/未建档会话走 `agent.inject`），绝不唤醒 AI；② Bot `ready` 时自动一次性为未满且未配置过本插件开关的机器人铺设两个私聊底部菜单开关（`不唤醒AI`=`no_wake`、`联网搜索`=`web_search`），含本地一次生效标记与跨设备线上 ID 去重；③ `examples/ext-inbound/switch-watch.mjs` 升级同时支持「不唤醒AI」与「联网搜索」并加入自动铺设白名单（开箱即用，未拨开关零干预）。
 - **2026-12-18（插话 / 排队扩展接口）**：新增 `caps.setBusySendMode(mode, opts?)` / `caps.getBusySendMode(opts?)` —— 扩展可按会话、按任务切换 AI 忙碌时的新消息策略（`queue` 专注 / `interject` 边聊边干 / `null` 恢复设置页），支持 `ttlMs` 与 `untilTurnEnd` 自动失效；严格绑定签发实例，覆盖仅存内存。
