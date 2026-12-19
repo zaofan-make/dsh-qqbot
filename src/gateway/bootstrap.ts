@@ -870,6 +870,92 @@ export async function bootstrapGateway(
       pushSent(target, resp?.id);
       return resp;
     },
+    sendDecorated: async (target, rawText, decorations) => {
+      // ★ 2026-12-19：一等公民出站装饰发送（keyboard + suggest_prompt）。
+      //   · suggest_prompt 仅单聊(c2c)有效；群聊自动剥离避免 QQ 拒收；
+      //   · 不确定状态的超时/断网错不重试（防重复发）；业务/锚点拒绝按梯度优雅降级，绝不丢正文。
+      const isUncertainNetworkErr = (e: unknown): boolean => {
+        const msg = e instanceof Error ? `${e.name} ${e.message}` : String(e);
+        return /AbortError|ETIMEDOUT|ECONNRESET|ECONNABORTED|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|socket hang up|\btimeout\b/i.test(msg);
+      };
+      const hasKeyboard = decorations.keyboard !== undefined;
+      const suggestPrompt = target.scope === 'c2c'
+        && Array.isArray(decorations.suggestPrompt)
+        && decorations.suggestPrompt.length > 0
+        ? decorations.suggestPrompt.slice(0, 3)
+        : undefined;
+      if (!hasKeyboard && !suggestPrompt) {
+        return sender.sendMarkdown(target, rawText);
+      }
+      const refId = target.referenceMessageId;
+      const messageReference = refId ? { message_id: refId } : undefined;
+      const activeTarget = { scope: target.scope, targetId: target.targetId } as typeof target;
+      const hasAnchor = !!(target.msgId || target.eventId);
+
+      const sendOnce = async (
+        tg: typeof target,
+        useMd: boolean,
+        withKb: boolean,
+        withSp: boolean,
+      ): Promise<{ id?: string } | undefined> => {
+        const extra = withSp && suggestPrompt ? { suggest_prompt: suggestPrompt } : undefined;
+        const body = useMd
+          ? {
+              target: tg,
+              msgType: 2 as const,
+              markdown: { content: stripMediaImageMarkers(rawText) },
+              ...(withKb ? { keyboard: decorations.keyboard as never } : {}),
+              ...(extra ? { extra } : {}),
+              ...(messageReference && tg === target ? { messageReference } : {}),
+            }
+          : {
+              target: tg,
+              msgType: 0 as const,
+              content: toPlainText(markdownImagesToPlainPlaceholder(rawText)) || markdownImagesToPlainPlaceholder(rawText),
+              ...(extra ? { extra } : {}),
+              ...(messageReference && tg === target ? { messageReference } : {}),
+            };
+        const resp = (await bot.send(body as never)) as { id?: string } | undefined;
+        pushSent(tg, resp?.id, rawText);
+        return resp;
+      };
+
+      const wantMd = hasKeyboard || hasMarkdownSyntax(rawText);
+      try {
+        return await sendOnce(target, wantMd, hasKeyboard, !!suggestPrompt);
+      } catch (err1) {
+        if (isUncertainNetworkErr(err1)) throw err1;
+        maybeDowngradeAutoHighQuota(target, err1 instanceof Error ? err1.message : String(err1));
+        logger.warn(`带装饰出站失败(${wantMd ? 'md' : 'text'}): ${err1 instanceof Error ? err1.message : String(err1)}`);
+        // ① 被动锚点失效 → 摘锚点转主动重试一次同形态装饰
+        if (hasAnchor) {
+          try {
+            return await sendOnce(activeTarget, wantMd, hasKeyboard, !!suggestPrompt);
+          } catch (err2) {
+            if (isUncertainNetworkErr(err2)) throw err2;
+            logger.warn(`带装饰转主动仍失败: ${err2 instanceof Error ? err2.message : String(err2)}`);
+          }
+        }
+        // ② 同时带 keyboard + suggest_prompt 失败 → 尝试去掉 suggest_prompt 保留 keyboard
+        if (hasKeyboard && suggestPrompt) {
+          try {
+            return await sendOnce(hasAnchor ? activeTarget : target, true, true, false);
+          } catch (err3) {
+            if (isUncertainNetworkErr(err3)) throw err3;
+          }
+        }
+        // ③ 仅 suggest_prompt 且此前走的是 markdown → 降级纯文本 + suggest_prompt（官方支持 msg_type=0）
+        if (!hasKeyboard && suggestPrompt && wantMd) {
+          try {
+            return await sendOnce(hasAnchor ? activeTarget : target, false, false, true);
+          } catch (err4) {
+            if (isUncertainNetworkErr(err4)) throw err4;
+          }
+        }
+        // ④ 最终兜底：回落正常 sendMarkdown（完整降级链，绝不丢正文）
+        return sender.sendMarkdown(target, rawText);
+      }
+    },
     // ★ M8：SDK 1.1.0 `openStream` 要求 C2C + `target.msgId`，且 `eventId` 读的是顶层 `opts.eventId`（不是 `opts.target.eventId`）
     // ★★ 4.1（第十七版修正）：**流式消息也要登记进 `sentByPeer`** ——
     //   原来 `openStream` 不调 `pushSent`，而 v2 私聊回复已经实际走流式，

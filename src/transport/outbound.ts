@@ -635,17 +635,37 @@ class OutboundRouter {
    *   - `isLastChunk`：**这里不给**。普通块在发送那一刻无法知道后面还有没有，
    *     硬给只会误导；"回合最后一刻"统一由 `phase==='turnEnd'` 表达。
    */
+  /** 安全读取当前会话实际生效模型只读快照（fail-soft，拿不到返 undefined） */
+  private sessionModelFor(record: SessionRecord): { provider: string; model: string; effort?: string } | undefined {
+    try {
+      const scope = record.replyTarget?.scope;
+      const peerId = String(record.replyTarget?.targetId ?? '');
+      if ((scope !== 'c2c' && scope !== 'group') || !peerId) return undefined;
+      const m = this.manager.getEffectiveModel(scope, peerId);
+      if (!m || (!m.provider && !m.model)) return undefined;
+      return {
+        provider: String(m.provider ?? ''),
+        model: String(m.model ?? ''),
+        ...(m.effort ? { effort: String(m.effort) } : {}),
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
   private outboundHookFor(
     record: SessionRecord,
     source: 'assistant/message' | 'tool/call' | 'tool/result' | 'turn/end' | 'unknown',
   ): OutboundExtHook {
     const st = this.turnBlocks.get(record.sessionKey);
     const chunkIndex = st ? Math.max(0, st.count - 1) : 0;
+    const sessionModel = this.sessionModelFor(record);
     return {
       source,
       turnId: record.sessionKey,
       chunkIndex,
       outboundMode: String(this.config.outboundMode ?? ''),
+      ...(sessionModel ? { sessionModel } : {}),
       // ⚠️ **不要在这里塞 `dataRoot`**（2026-11-29 子代理复审撤销的误判）：
       //   `ctx.dataRoot` 的权威来源是**桶**（`runOutboundChain` 合并 `bucket.cfg.dataRoot`），
       //   而调用方的 opts 在合并里**排在最后**、会把桶值覆盖掉。类型 `OutboundExtHook`
@@ -708,8 +728,12 @@ class OutboundRouter {
      *  **必须由调用方在清理 turnOrigin 之前算好传进来** —— 轮末提交是异步的，
      *  等跑到这里时那些标记早就被清了，现场重算必然得出"QQ 活跃"的错误结论。 */
     webSilent = false,
+    /** ★ 2026-12-19：本回合是否已被回复闸门显式静默（gateSilenced） */
+    gateSilenced = false,
   ): void {
     if (!st) return;
+    // 回复闸门已明确静默本回合 ⇒ 不跑 turnEnd 扩展，也不触发 passive 补发
+    if (gateSilenced) return;
 
     // ══ ★★ 2026-10-16 主人定：**回合结束钩子**（出站扩展的配图挂这里）★★ ══
     //   为什么是这里：`turn/end` + `buffer.flush()` 之后 = **回合真正结束**；
@@ -721,6 +745,7 @@ class OutboundRouter {
       try {
         const { runOutboundTurnEnd } = await import('../features/ext-outbound.js');
         const caps = outboundExtCaps(record, this.manager as never, this.config.groupAdmin?.owners, this.logger);
+        const sessionModel = this.sessionModelFor(record);
         const result = await runOutboundTurnEnd(st.last, {
           target: this.resolveTarget(record),
           sender: this.bot,
@@ -728,6 +753,11 @@ class OutboundRouter {
           turnId: sessionKey,
           outboundMode: String(this.config.outboundMode ?? ''),
           source: 'assistant/message',
+          // ★ 2026-12-19：webTurnSilent 静默回合透传 silenced: true ——
+          //   拦住 turnEnd 扩展里 ctx.send/sendMedia 偷发消息或配图到 QQ，
+          //   同时保留 ctx.rewrite() 供 turn-once 等汇总扩展的「带媒体豁免」路径正常工作。
+          ...(webSilent ? { silenced: true } : {}),
+          ...(sessionModel ? { sessionModel } : {}),
           // ★ 2026-11-24（子代理审查 C1）：turnEnd 也要能 appendWake/appendSilent/api ——
           //   否则扩展在 turnEnd 里写 ctx.appendWake 会 TypeError，连熔断 5 次整个扩展被停用。
           ...caps,
@@ -1348,7 +1378,7 @@ const by = Array.from(new Set([...(byArr.length > 0 ? byArr : []), "turn-once"])
     const turnBlocks = this.turnBlocks.get(_record.sessionKey);
     this.turnBlocks.delete(_record.sessionKey);
     const pending = this.pendingSends.get(_record.sessionKey);
-    void Promise.allSettled(pending ? [...pending] : []).then(() => this.maybeResendLastBlock(_record.sessionKey, _record, turnBlocks, webSilentThisTurn));
+    void Promise.allSettled(pending ? [...pending] : []).then(() => this.maybeResendLastBlock(_record.sessionKey, _record, turnBlocks, webSilentThisTurn, silenced));
 
     const failure = extractTurnError(event.reason);
     // 闸门静默导致的"取消"不是故障 —— 这个回合本来就不该出声（2026-09-14 主人要求）

@@ -6,7 +6,7 @@
  */
 import type { SessionRecord } from '../session/index.js';
 import type { Logger, ReplyTarget } from '../types.js';
-import type { OutboundCtx } from '../features/ext-outbound.js';
+import type { OutboundCtx, OutboundDecorations, OutboundSessionModel } from '../features/ext-outbound.js';
 /** QQ 流式会话（openStream 返回） */
 export interface StreamSessionLike {
     update(content: string): Promise<unknown>;
@@ -30,6 +30,11 @@ export interface QQBotSender {
     sendText?(target: ReplyTarget, content: string): Promise<unknown>;
     /** 发送带内联按钮(keyboard)的 markdown 消息 —— 审批卡片/提问卡片用 */
     sendMarkdownWithKeyboard(target: ReplyTarget, content: string, keyboard: unknown): Promise<unknown>;
+    /**
+     * ★ 2026-12-19：发送带出站扩展装饰（`keyboard` / `suggest_prompt`）的消息。
+     * 可选：未实现的旧 mock / 自定义 sender 自动回落 `sendMarkdownWithKeyboard` 或 `sendMarkdown`。
+     */
+    sendDecorated?(target: ReplyTarget, content: string, decorations: OutboundDecorations): Promise<unknown>;
     /**
      * 发**图文卡片**（官方 20261021 新增 msg_type=8）。
      * `card` 形如 `{ type:'tuwen', content:{ title, description, url, pic_url } }`
@@ -104,6 +109,8 @@ export interface OutboundExtHook {
     outboundMode?: string;
     /** 主人 openid 白名单 */
     owners?: string[];
+    /** ★ 2026-12-19：当前会话实际生效的模型只读快照 */
+    sessionModel?: OutboundSessionModel;
     /** 插件自己的 cordis Context（扩展的 kernel） */
     kernel?: unknown;
     /** 带 token 的官方 API 调用 */

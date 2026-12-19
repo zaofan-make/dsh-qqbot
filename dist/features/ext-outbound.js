@@ -39,7 +39,7 @@ import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'no
 import { createHash } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { scanExtFiles } from './ext-packs.js';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseOutbound, resolveSource, stripDirectives } from '../transport/rich-media.js';
 /** 扩展文件允许的扩展名（与 extension-store 的 ALLOWED_EXT 同款） */
@@ -164,14 +164,40 @@ function normalizeOutbound(mod, file, abs, logger) {
         logger.warn(`[ext-outbound] ${file} 没有可用的出站中间件（需要 onOutbound / default / middleware 之一），已跳过`);
         return null;
     }
+    const rawOrder = m?.order !== undefined ? m.order : m?.priority;
+    const parsedOrder = typeof rawOrder === 'number' && Number.isFinite(rawOrder) ? rawOrder : 0;
     return {
         file,
         path: abs,
         name: String(m?.name ?? file.replace(/\.[^.]+$/, '')),
+        ...(parsedOrder !== 0 ? { order: parsedOrder } : {}),
         middleware: fn,
         ...(typeof m?.dispose === 'function' ? { dispose: m.dispose } : {}),
         ...(typeof m?.onSent === 'function' ? { onSent: m.onSent } : {}),
     };
+}
+/** 安全调用被卸载/重载的旧扩展 dispose()（命中 ESM 缓存未重建的模块绝不误调） */
+function disposeReplacedOutbound(prevLoaded, cachedPaths, logger) {
+    if (prevLoaded.length === 0)
+        return;
+    const kept = new Set(cachedPaths);
+    for (const old of prevLoaded) {
+        if (kept.has(old.path))
+            continue;
+        if (typeof old.dispose !== 'function')
+            continue;
+        try {
+            const r = old.dispose();
+            if (r && typeof r.catch === 'function') {
+                r.catch((err) => {
+                    logger.warn(`[ext-outbound] ${old.name} dispose() 异步失败(已忽略): ${err instanceof Error ? err.message : String(err)}`);
+                });
+            }
+        }
+        catch (err) {
+            logger.warn(`[ext-outbound] ${old.name} dispose() 失败(已忽略): ${err instanceof Error ? err.message : String(err)}`);
+        }
+    }
 }
 function fileVersion(p) {
     try {
@@ -194,9 +220,13 @@ export async function loadOutboundExtensions(opts) {
     // ★ 2026-10-24：内置目录 + 所有扩展包（只取直接子文件）
     const hits = scanExtFiles(dataRoot, 'outbound', ALLOWED_EXT);
     const bucket = buckets.get(obKey(dataRoot));
+    const prevLoaded = bucket ? [...bucket.loaded] : [];
     if (hits.length === 0) {
-        if (bucket)
+        disposeReplacedOutbound(prevLoaded, [], logger);
+        if (bucket) {
             bucket.loaded = [];
+            bucket.urls.clear();
+        }
         return emptyResult();
     }
     const files = hits.map((h) => h.name);
@@ -237,6 +267,19 @@ export async function loadOutboundExtensions(opts) {
         catch (err) {
             result.skipped += 1;
             logger.warn(`[ext-outbound] ✗ ${f} 装载失败(已跳过, 不影响其它出站扩展): ${err instanceof Error ? err.message : String(err)}`);
+        }
+    }
+    // ★ 2026-12-19：按可选 `order`（默认 0）稳定排序 —— 未声明 order 的老扩展保持原有文件名顺序，零破坏。
+    result.extensions.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+    result.middleware = result.extensions.map((e) => e.middleware);
+    result.files = result.extensions.map((e) => e.file);
+    // 清理被移除或已更新重载的旧扩展（命中 ESM 缓存未变动的模块保留不误调 dispose）
+    disposeReplacedOutbound(prevLoaded, result.cachedPaths, logger);
+    if (bucket) {
+        const activeAbs = new Set(result.scannedPaths);
+        for (const oldPath of [...bucket.urls.keys()]) {
+            if (!activeAbs.has(oldPath))
+                bucket.urls.delete(oldPath);
         }
     }
     // ★★ 2026-11-14 修（审查发现）：`resetOutboundBreaker()` 原来**全仓无调用点** ——
@@ -438,12 +481,64 @@ export function outboundActive() {
 export function lastOutboundCtx() {
     return lastCtx;
 }
+/** 规范化自动建议列表（QQ API v2：≤3 条、每条按 Unicode 码点 ≤20 字、非空、去重） */
+function normalizeSuggestPromptItems(items) {
+    const out = [];
+    const seen = new Set();
+    for (const it of items) {
+        const raw = typeof it === 'string' ? it : (it && typeof it === 'object' ? String(it.text ?? '') : '');
+        const cleaned = raw.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+        if (!cleaned)
+            continue;
+        const clipped = Array.from(cleaned).slice(0, 20).join('').trim();
+        if (!clipped || seen.has(clipped))
+            continue;
+        seen.add(clipped);
+        out.push({ text: clipped });
+        if (out.length >= 3)
+            break;
+    }
+    return out;
+}
+function hasDecorations(d) {
+    if (!d)
+        return false;
+    return d.keyboard !== undefined || (Array.isArray(d.suggestPrompt) && d.suggestPrompt.length > 0);
+}
+function snapshotDecorations(d) {
+    if (!hasDecorations(d))
+        return undefined;
+    return Object.freeze({
+        ...(d.keyboard !== undefined ? { keyboard: d.keyboard } : {}),
+        ...(Array.isArray(d.suggestPrompt) && d.suggestPrompt.length > 0
+            ? { suggestPrompt: d.suggestPrompt.map((x) => ({ text: x.text })) }
+            : {}),
+    });
+}
+const UNSAFE_CFG_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 /**
  * 构造一条出站的 ctx（**导出**出来，方便其他扩展/工具直接造一条去发）。
  */
 export function makeOutboundCtx(initialText, opts = {}, state = { text: initialText, killed: false, reason: '' }) {
     const logger = opts.logger ?? { info() { }, warn() { }, debug() { }, error() { } };
-    const t = (opts.target ?? null);
+    // ★ 2026-12-19：兼容 ReplyTarget（targetId）与旧契约文档（peerId），两边自动互通
+    const rawT = opts.target && typeof opts.target === 'object' ? opts.target : null;
+    const t = rawT
+        ? {
+            ...rawT,
+            ...(rawT.peerId === undefined && typeof rawT.targetId === 'string' ? { peerId: rawT.targetId } : {}),
+            ...(rawT.targetId === undefined && typeof rawT.peerId === 'string' ? { targetId: rawT.peerId } : {}),
+        }
+        : null;
+    const sessionModelSnapshot = opts.sessionModel && typeof opts.sessionModel === 'object' && (opts.sessionModel.provider || opts.sessionModel.model)
+        ? Object.freeze({
+            provider: String(opts.sessionModel.provider ?? ''),
+            model: String(opts.sessionModel.model ?? ''),
+            ...(opts.sessionModel.effort ? { effort: String(opts.sessionModel.effort) } : {}),
+        })
+        : undefined;
+    const isSilenced = opts.silenced === true;
+    const isAborted = () => opts.signal?.aborted === true;
     /**
      * 造一份绑定到具体扩展名的 store。
      *
@@ -613,6 +708,11 @@ export function makeOutboundCtx(initialText, opts = {}, state = { text: initialT
         get killed() { return state.killed; },
         /** ★ 2026-11-29：被消灭的原因（未消灭时是空串）。与 `killed` 配套，别再读不存在的 `ctx.reason`。 */
         get reason() { return state.reason; },
+        ...(opts.signal ? { signal: opts.signal } : {}),
+        ...(typeof opts.deadlineMs === 'number' && Number.isFinite(opts.deadlineMs) ? { deadlineMs: opts.deadlineMs } : {}),
+        ...(isSilenced ? { silenced: true } : {}),
+        ...(sessionModelSnapshot ? { sessionModel: sessionModelSnapshot } : {}),
+        get decorations() { return snapshotDecorations(state.decorations); },
         phase: opts.phase === 'turnEnd' ? 'turnEnd' : 'send',
         reattach: opts.reattach === true,
         sender: opts.sender ?? null,
@@ -682,12 +782,16 @@ export function makeOutboundCtx(initialText, opts = {}, state = { text: initialT
         //   其余能力类型上留了口却一个都没接。这里按"能用现有通道实现的就地实现"补齐：
         //   emit/markdown/image/media 走 send/sendMedia；store 落 dataRoot；identity 从 opts 取。
         emit(text) {
+            if (isSilenced) {
+                logger.debug?.('[ext-outbound] 当前回合处于静默态（silenced），已跳过 ctx.emit');
+                return Promise.resolve(false);
+            }
             // ★ 2026-11-24（子代理复核 Major）：**走统一入口**，只多传一个 preferText。
             //   上一版在 ctx 里自己调 sender.sendText：① 绕过了 sendViaOutboundChannel 的空串校验
             //   ⇒ `emit('')` 会真的发出一条空消息还返回 true；② 生产 sender 根本没有 sendText，
             //   那段分支是死代码（测试还因此假通过）。现在：空串由统一入口拒掉，
             //   有 sendText 用 sendText，没有就降级 sendMarkdown。
-            const ownTarget = (opts.target ?? self.target ?? undefined);
+            const ownTarget = (t ?? self.target ?? undefined);
             return sendViaOutboundChannel({ text: String(text ?? '') }, { ...opts, target: ownTarget }, { preferText: true });
         },
         markdown(text) {
@@ -758,7 +862,7 @@ export function makeOutboundCtx(initialText, opts = {}, state = { text: initialT
             return storeForCached(currentExtName() || state.extension?.name || 'shared');
         },
         rewrite(newText) {
-            if (state.killed)
+            if (state.killed || isAborted())
                 return false;
             state.text = String(newText ?? '');
             self.text = state.text;
@@ -779,7 +883,7 @@ export function makeOutboundCtx(initialText, opts = {}, state = { text: initialT
             return true;
         },
         transform(fn) {
-            if (state.killed || self.phase !== 'send')
+            if (state.killed || isAborted() || self.phase !== 'send')
                 return false;
             // ★ CodeRabbit 第 6 轮：用 ALS 里的扩展，而不是共享的 state.extension ——
             //   扩展调 next() 之后才登记变换时，state.extension 已指向下游扩展，
@@ -788,11 +892,74 @@ export function makeOutboundCtx(initialText, opts = {}, state = { text: initialT
             return true;
         },
         annihilate(reason) {
+            if (isAborted())
+                return false;
             state.killed = true;
             state.reason = String(reason ?? '');
             return true;
         },
+        setKeyboard(keyboard) {
+            if (state.killed || isAborted() || self.phase !== 'send')
+                return false;
+            if (keyboard === null || keyboard === undefined) {
+                if (state.decorations)
+                    delete state.decorations.keyboard;
+                return true;
+            }
+            (state.decorations ??= {}).keyboard = keyboard;
+            return true;
+        },
+        setSuggestPrompt(items) {
+            if (state.killed || isAborted() || self.phase !== 'send')
+                return false;
+            if (items === null || items === undefined) {
+                if (state.decorations)
+                    delete state.decorations.suggestPrompt;
+                return true;
+            }
+            if (!Array.isArray(items))
+                return false;
+            const norm = normalizeSuggestPromptItems(items);
+            if (norm.length === 0) {
+                if (state.decorations)
+                    delete state.decorations.suggestPrompt;
+                return true;
+            }
+            (state.decorations ??= {}).suggestPrompt = norm;
+            return true;
+        },
+        getConfig(defaults) {
+            const out = defaults && typeof defaults === 'object' ? { ...defaults } : {};
+            try {
+                const root = String(opts.dataRoot ?? '').trim();
+                if (!root)
+                    return out;
+                const ext = currentExt() ?? state.extension;
+                const rawId = ext?.file
+                    ? basename(ext.file).replace(/\.(mjs|js|cjs)$/i, '')
+                    : String(ext?.name ?? '');
+                const safeId = rawId.trim().replace(/[^a-zA-Z0-9_\-]/g, '');
+                if (!safeId)
+                    return out;
+                const cfgFile = join(root, '.qqbot-extensions', '.state', 'ext-config', `${safeId}.json`);
+                const raw = JSON.parse(readFileSync(cfgFile, 'utf8'));
+                if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+                    for (const [k, v] of Object.entries(raw)) {
+                        if (!UNSAFE_CFG_KEYS.has(k))
+                            out[k] = v;
+                    }
+                }
+            }
+            catch {
+                /* 没配置或坏 JSON 时静默回落 defaults */
+            }
+            return out;
+        },
         async sendMedia(input) {
+            if (isSilenced) {
+                logger.debug?.('[ext-outbound] 当前回合处于静默态（silenced），已跳过 ctx.sendMedia');
+                return false;
+            }
             // ★ 2026-11-24（CodeRabbit 第 6 轮 / CWE-200）：**只能用本 ctx 自己的 target**。
             //   上一版加了 `lastCtx?.target` 兜底 —— 那是**模块级、跨会话**的：扩展在后台任务里发消息时，
             //   若别的会话刚更新过 lastCtx，消息就发到别人那儿去了；而且它绕过 outboundLastCtxFallback 开关。
@@ -800,11 +967,15 @@ export function makeOutboundCtx(initialText, opts = {}, state = { text: initialT
             //   两者都空说明这条出站本就没有明确目标 ⇒ 交给 sendViaOutboundChannel 的 fail-closed 拒发。
             //   ⚠️ 例外：配置 `outboundLastCtxFallback` 打开时，sendViaOutboundChannel 内部仍会回落到 lastCtx
             //      （那是**全局开关**的语义，不属于 ctx 私自放宽）。
-            const ownTarget = (opts.target ?? self.target ?? undefined);
+            const ownTarget = (t ?? self.target ?? undefined);
             return sendViaOutboundChannel({ ...input }, { ...opts, target: ownTarget });
         },
         async send(text, o) {
-            const ownTarget = (opts.target ?? self.target ?? undefined);
+            if (isSilenced) {
+                logger.debug?.('[ext-outbound] 当前回合处于静默态（silenced），已跳过 ctx.send');
+                return false;
+            }
+            const ownTarget = (t ?? self.target ?? undefined);
             const mergedOpts = { ...opts, target: ownTarget };
             // ★ issue #135：默认直发（保持旧行为）。传 `runChain: true` 才重投出站链，
             //   让下游扩展继续处理这段正文（详见 sendTextThroughChain 的注释）。
@@ -912,8 +1083,8 @@ async function runOutboundChainImpl(text, opts = {}) {
         // ★ 2026-12-01：本次要跳过的扩展名（见 RunOutboundOptions.skipExtensions）
         const skipSet = new Set((Array.isArray(merged.skipExtensions) ? merged.skipExtensions : []).map((x) => String(x)));
         const next = async () => {
-            if (state.killed)
-                return; // 消灭后链停
+            if (state.killed || merged.signal?.aborted)
+                return; // 消灭或超时中止后链停
             if (i >= exts.length)
                 return;
             const ext = exts[i++];
@@ -938,7 +1109,7 @@ async function runOutboundChainImpl(text, opts = {}) {
             try {
                 // ★ 用 ALS 标记"这段异步调用链属于哪个扩展"——ctx.store / background 都靠它
                 await extAls.run(ext, () => ext.middleware(ctx, onceNext));
-                if (!called && !state.killed) {
+                if (!called && !state.killed && !merged.signal?.aborted) {
                     // 既没调 next 也没消灭 ⇒ 替它放行（与 inbound 的"rescue"同语义），并记一笔
                     logger.warn(`[ext-outbound] ${ext.name} 既没调 next() 也没 annihilate()，已替它放行`);
                     await next();
@@ -948,7 +1119,7 @@ async function runOutboundChainImpl(text, opts = {}) {
                 const n = noteBreaker(ext.name, logger);
                 logger.warn(`[ext-outbound] ${ext.name} 执行出错（第 ${n} 次，不影响出站）: ${err instanceof Error ? err.message : String(err)}`);
                 // 出错 ⇒ 放行（宁可不改，也不能把消息弄丢）
-                if (!state.killed)
+                if (!state.killed && !merged.signal?.aborted)
                     await next();
             }
             finally {
@@ -957,7 +1128,7 @@ async function runOutboundChainImpl(text, opts = {}) {
         };
         await next();
         let messages;
-        if (!state.killed && state.transforms?.length) {
+        if (!state.killed && !merged.signal?.aborted && state.transforms?.length) {
             messages = [{ text: state.text, kind: ctx.kind, source: ctx.source }];
             for (const { fn, extension } of state.transforms) {
                 if (extension && (breaker.get(extension.name) ?? 0) >= BREAKER_LIMIT)
@@ -998,7 +1169,17 @@ async function runOutboundChainImpl(text, opts = {}) {
                 }
             }
         }
-        return { text: state.text, killed: state.killed, reason: state.reason, ran, ...(state.rewritten ? { rewritten: true } : {}), ...(state.rewrittenBy && state.rewrittenBy.length > 0 ? { rewrittenBy: state.rewrittenBy } : {}), ...(messages ? { messages } : {}) };
+        const finalDec = !state.killed && !merged.signal?.aborted ? snapshotDecorations(state.decorations) : undefined;
+        return {
+            text: state.text,
+            killed: state.killed,
+            reason: state.reason,
+            ran,
+            ...(state.rewritten ? { rewritten: true } : {}),
+            ...(state.rewrittenBy && state.rewrittenBy.length > 0 ? { rewrittenBy: state.rewrittenBy } : {}),
+            ...(messages ? { messages } : {}),
+            ...(finalDec ? { decorations: { ...finalDec } } : {}),
+        };
     }
     finally {
         active -= 1;
@@ -1075,6 +1256,29 @@ export async function sendViaOutboundChannel(payload, opts = {}, sendOpts = {}) 
                     return false;
                 await sender.sendMedia(tg, mediaKind, mediaSource);
                 return true;
+            }
+            const dec = payload.decorations;
+            if (hasDecorations(dec)) {
+                const tgScope = String(tg?.scope ?? '');
+                const effDec = {
+                    ...(dec.keyboard !== undefined ? { keyboard: dec.keyboard } : {}),
+                    ...(tgScope === 'c2c' && Array.isArray(dec.suggestPrompt) && dec.suggestPrompt.length > 0
+                        ? { suggestPrompt: dec.suggestPrompt }
+                        : {}),
+                };
+                if (hasDecorations(effDec)) {
+                    if (typeof sender.sendDecorated === 'function') {
+                        await sender.sendDecorated(tg, String(payload.text ?? ''), effDec);
+                        return true;
+                    }
+                    if (effDec.keyboard !== undefined && typeof sender.sendMarkdownWithKeyboard === 'function') {
+                        try {
+                            await sender.sendMarkdownWithKeyboard(tg, String(payload.text ?? ''), effDec.keyboard);
+                            return true;
+                        }
+                        catch { /* 降级普通发送 */ }
+                    }
+                }
             }
             // ★ 2026-11-24（子代理复核 Major）：preferText 让"纯文本"语义走同一条入口；
             //   生产 sender 没有 sendText ⇒ 自动降级到下面的 sendMarkdown。
@@ -1186,29 +1390,36 @@ async function sendTextThroughChain(text, opts, sendOpts) {
     // 相对路径解析兜底：外层没传 cwd 时回落到本桶配置的（与 ctx.image/ctx.media 同源）
     const mediaCwd = opts.cwd ?? bucketOf(opts.sender)?.cfg.cwd;
     let any = false;
-    for (const body of bodies) {
-        // 统一走 parseOutbound：无媒体时它本就返回单段 `{ type:'text', text: body }`，
-        // 不必再单独判 containsMedia —— 两套判定并存迟早漂移。
-        for (const seg of parseOutbound(body)) {
-            if (seg.type === 'text') {
-                // 过 stripDirectives：去 [RECALL]/[rf:] 残留 + 去首尾空白（与 sendRichOutbound 同口径）
-                const clean = stripDirectives(seg.text);
-                if (clean && (await sendViaOutboundChannel({ text: clean }, opts, chOpts)))
-                    any = true;
-            }
-            else {
-                // `qqbot-media://` 是素材引用协议，不是相对路径 —— 直接当 url 传，
-                // 否则 resolveSource 会把它拼到 cwd 上变成一个不存在的文件路径。忽略大小写。
-                const isMediaRef = /^qqbot-media:\/\//i.test(seg.source);
-                const resolved = isMediaRef
-                    ? { kind: 'url', url: seg.source }
-                    : resolveSource(seg.source, mediaCwd);
-                const payload = resolved.kind === 'url'
-                    ? { url: resolved.url, kind: seg.kind }
-                    : { path: resolved.path, kind: seg.kind };
-                if (await sendViaOutboundChannel(payload, opts, chOpts))
-                    any = true;
-            }
+    const parsedSteps = bodies.flatMap((body) => parseOutbound(body));
+    let lastTextStepIdx = -1;
+    for (let idx = parsedSteps.length - 1; idx >= 0; idx--) {
+        const s = parsedSteps[idx];
+        if (s.type === 'text' && stripDirectives(s.text)) {
+            lastTextStepIdx = idx;
+            break;
+        }
+    }
+    for (let idx = 0; idx < parsedSteps.length; idx++) {
+        const seg = parsedSteps[idx];
+        if (seg.type === 'text') {
+            // 过 stripDirectives：去 [RECALL]/[rf:] 残留 + 去首尾空白（与 sendRichOutbound 同口径）
+            const clean = stripDirectives(seg.text);
+            const dec = idx === lastTextStepIdx && result.decorations ? result.decorations : undefined;
+            if (clean && (await sendViaOutboundChannel({ text: clean, ...(dec ? { decorations: dec } : {}) }, opts, chOpts)))
+                any = true;
+        }
+        else {
+            // `qqbot-media://` 是素材引用协议，不是相对路径 —— 直接当 url 传，
+            // 否则 resolveSource 会把它拼到 cwd 上变成一个不存在的文件路径。忽略大小写。
+            const isMediaRef = /^qqbot-media:\/\//i.test(seg.source);
+            const resolved = isMediaRef
+                ? { kind: 'url', url: seg.source }
+                : resolveSource(seg.source, mediaCwd);
+            const payload = resolved.kind === 'url'
+                ? { url: resolved.url, kind: seg.kind }
+                : { path: resolved.path, kind: seg.kind };
+            if (await sendViaOutboundChannel(payload, opts, chOpts))
+                any = true;
         }
     }
     return any;

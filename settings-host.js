@@ -7751,6 +7751,11 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
       }
 
       const extId = String(file).replace(/\.(mjs|js|cjs)$/i, '');
+      const secretKeysOf = (pg) => new Set(
+        (Array.isArray(pg?.schema) ? pg.schema : [])
+          .filter((f) => f && f.secret === true && typeof f.key === 'string' && f.key)
+          .map((f) => f.key),
+      );
 
       if (req.method === 'GET') {
         const page = await readExtSettingsPage(abs);
@@ -7758,23 +7763,47 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
         let current = {};
         const cfgPath = extConfigPath(dataRoot, extId);
         try { if (cfgPath && existsSync(cfgPath)) current = JSON.parse(readFileSync(cfgPath, 'utf8')); } catch { current = {}; }
+        // ★ 2026-12-19：schema 声明 secret:true 的非空字段回显掩码，不把明文 API Key 下发浏览器
+        const respValues = {};
+        const secKeys = secretKeysOf(page);
+        if (current && typeof current === 'object' && !Array.isArray(current)) {
+          for (const [k, v] of Object.entries(current)) {
+            if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+            respValues[k] = (secKeys.has(k) && typeof v === 'string' && v.length > 0) ? SECRET_MASK : v;
+          }
+        }
         return writeJson(res, 200, {
           ok: true,
           extId,
           foundAt: abs,
           file: abs,
           page: page || { title: '', desc: '', schema: [] },
-          values: current,
+          values: respValues,
           configPath: cfgPath,
         });
       }
 
-      // POST：写回
+      // POST：写回（secret:true 字段提交掩码时保留磁盘原值；提交空串允许主动清空）
       const cfgPath = extConfigPath(dataRoot, extId);
       if (!cfgPath) return writeJson(res, 400, { error: 'extId 不合法' });
+      const page = await readExtSettingsPage(abs);
+      const secKeys = secretKeysOf(page);
+      let prev = {};
+      try { if (existsSync(cfgPath)) prev = JSON.parse(readFileSync(cfgPath, 'utf8')); } catch { prev = {}; }
+      const toWrite = {};
+      for (const [k, v] of Object.entries(values)) {
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+        if (secKeys.has(k) && v === SECRET_MASK) {
+          if (prev && typeof prev === 'object' && Object.prototype.hasOwnProperty.call(prev, k)) {
+            toWrite[k] = prev[k];
+          }
+          continue;
+        }
+        toWrite[k] = v;
+      }
       try {
         mkdirSync(dirname(cfgPath), { recursive: true });
-        writeFileSync(cfgPath, JSON.stringify(values, null, 2), 'utf8');
+        writeFileSync(cfgPath, JSON.stringify(toWrite, null, 2), 'utf8');
       } catch (e) {
         return writeJson(res, 500, { error: '写入失败: ' + String((e && e.message) || e) });
       }
