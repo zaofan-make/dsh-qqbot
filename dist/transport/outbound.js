@@ -587,14 +587,42 @@ class OutboundRouter {
      *   - `isLastChunk`：**这里不给**。普通块在发送那一刻无法知道后面还有没有，
      *     硬给只会误导；"回合最后一刻"统一由 `phase==='turnEnd'` 表达。
      */
+    /** 安全读取当前会话实际生效模型只读快照（fail-soft，拿不到返 undefined） */
+    sessionModelFor(record) {
+        try {
+            const scope = record.scope ?? record.replyTarget?.scope;
+            const peerId = String(record.peerId ?? record.replyTarget?.targetId ?? '');
+            if ((scope !== 'c2c' && scope !== 'group') || !peerId)
+                return undefined;
+            const m = this.manager.getEffectiveModel(scope, peerId);
+            if (!m || (!m.provider && !m.model))
+                return undefined;
+            return {
+                provider: String(m.provider ?? ''),
+                model: String(m.model ?? ''),
+                ...(m.effort ? { effort: String(m.effort) } : {}),
+            };
+        }
+        catch {
+            return undefined;
+        }
+    }
+    /**
+     * 拼一次出站扩展 hook 参数（`turnId / chunkIndex / outboundMode / sessionModel + caps`）。
+     * - `turnId`：用 sessionKey（与 turnEnd 路径一致，两边能对上）
+     * - `chunkIndex`：本回合已生成的块数 - 1（按 msgId 分组计数）
+     * - `isLastChunk`：这里不给（普通块在发送那一刻无法预知后面还有没有；回合最后一次请判 `phase === 'turnEnd'`）
+     */
     outboundHookFor(record, source) {
         const st = this.turnBlocks.get(record.sessionKey);
         const chunkIndex = st ? Math.max(0, st.count - 1) : 0;
+        const sessionModel = this.sessionModelFor(record);
         return {
             source,
             turnId: record.sessionKey,
             chunkIndex,
             outboundMode: String(this.config.outboundMode ?? ''),
+            ...(sessionModel ? { sessionModel } : {}),
             // ⚠️ **不要在这里塞 `dataRoot`**（2026-11-29 子代理复审撤销的误判）：
             //   `ctx.dataRoot` 的权威来源是**桶**（`runOutboundChain` 合并 `bucket.cfg.dataRoot`），
             //   而调用方的 opts 在合并里**排在最后**、会把桶值覆盖掉。类型 `OutboundExtHook`
@@ -651,7 +679,9 @@ class OutboundRouter {
     /** ★ 2026-11-29（CodeRabbit Major）：本回合是否该被 webTurnSilent 静默。
      *  **必须由调用方在清理 turnOrigin 之前算好传进来** —— 轮末提交是异步的，
      *  等跑到这里时那些标记早就被清了，现场重算必然得出"QQ 活跃"的错误结论。 */
-    webSilent = false) {
+    webSilent = false, 
+    /** ★ 2026-12-19：本回合是否已被回复闸门显式静默（gateSilenced） */
+    gateSilenced = false) {
         if (!st)
             return;
         // ══ ★★ 2026-10-16 主人定：**回合结束钩子**（出站扩展的配图挂这里）★★ ══
@@ -660,38 +690,38 @@ class OutboundRouter {
         //   ⚠️ 之前挂在 `sendRichOutbound` 入口是**错的**：一段回复可能有"正文→工具调用→正文"
         //      多段，每段都走一次入口 ⇒ 第一段就被当成本回合正文拿去判定了（主人实测抓到）。
         //   丢后台跑（不 await）：正文早就发完了，配图慢一点无所谓，而且绝不能反过来卡住任何发送。
+        //   ★ 2026-12-19（CodeRabbit Major）：gateSilenced 回合仍需以 silenced:true 跑一遍 turnEnd
+        //     让收集型扩展（如 turn-once）清理本回合暂存正文，否则本回合内容会残留并混入下一回合；
+        //     同时 silenced:true 拦住所有 ctx.send/sendMedia 外发，下方提交和 passive 补发也对 gateSilenced 彻底关闭。
+        const turnSilenced = webSilent || gateSilenced;
         void (async () => {
             try {
                 const { runOutboundTurnEnd } = await import('../features/ext-outbound.js');
                 const caps = outboundExtCaps(record, this.manager, this.config.groupAdmin?.owners, this.logger);
+                const sessionModel = this.sessionModelFor(record);
                 const result = await runOutboundTurnEnd(st.last, {
-                    target: this.resolveTarget(record),
+                    // 静默清理路径不消耗被动名额（resolveTarget 会递增 passiveCount）
+                    target: turnSilenced
+                        ? (record.replyTarget ? { ...record.replyTarget } : undefined)
+                        : this.resolveTarget(record),
                     sender: this.bot,
                     logger: this.logger,
                     turnId: sessionKey,
                     outboundMode: String(this.config.outboundMode ?? ''),
                     source: 'assistant/message',
+                    // ★ 2026-12-19：webTurnSilent / gateSilenced 静默回合透传 silenced: true ——
+                    //   拦住 turnEnd 扩展里 ctx.send/sendMedia 偷发消息或配图到 QQ，
+                    //   同时保留 ctx.rewrite() 供 turn-once 等汇总扩展清理暂存（及 webSilent 带媒体豁免）。
+                    ...(turnSilenced ? { silenced: true } : {}),
+                    ...(sessionModel ? { sessionModel } : {}),
                     // ★ 2026-11-24（子代理审查 C1）：turnEnd 也要能 appendWake/appendSilent/api ——
                     //   否则扩展在 turnEnd 里写 ctx.appendWake 会 TypeError，连熔断 5 次整个扩展被停用。
                     ...caps,
                 });
-                // ★★ 2026-11-29：**turnEnd 的返回值原来被直接丢掉**（裸 await）——
-                //   于是扩展在那里调 `ctx.rewrite()` 会拿到 `true`、以为改成功了，实际**没有任何人消费**。
-                //   这比"不支持改写"更坏：是**静默假装成功**。
-                //
-                //   现在：只要扩展改了正文（且没被杀），就**走正常正文管道发出去** ——
-                //   分块、`[MEDIA:image|…]` 解析、引用短号、passive 配额全都在那条管道里，
-                //   扩展不用自己拼（它拼不出这些）。
-                //
-                //   为什么不让扩展自己用 `ctx.send()`：那是降级通道，不分块、不认 `[MEDIA:]`，
-                //   长文会被 QQ 拒、图片会把路径当文字发出去。
-                // ★ 2026-11-29（子代理审查 🔴-1）：**`send()` 对带媒体的块有静默豁免**
-                //   （web 静默只挡纯文本，图片/文件/语音照发）。turnEnd 提交原来没有这条豁免，
-                //   于是「web 静默回合 + 正文带 [MEDIA:]」时：send() 放行 → 扩展收走 →
-                //   turnEnd 因 webSilent 不发 ⇒ **那张图永久丢失**（实测 sendMedia 从 1 次变 0 次）。
                 const _commitText = result && typeof result.text === 'string' ? result.text : '';
                 const _commitHasMedia = _commitText ? containsMedia(normalizeMediaMarkers(_commitText)) : false;
-                if ((!webSilent || _commitHasMedia) // 媒体豁免，与 send() 对齐
+                if (!gateSilenced
+                    && (!webSilent || _commitHasMedia) // 媒体豁免，与 send() 对齐；gateSilenced 全禁
                     && result && !result.killed
                     && typeof result.text === 'string'
                     && result.text.trim()
@@ -752,6 +782,8 @@ class OutboundRouter {
                 this.logger.warn(`im-qqbot: 回合结束钩子失败(不影响任何发送): ${err instanceof Error ? err.message : String(err)}`);
             }
         })();
+        if (gateSilenced || webSilent)
+            return;
         if ((this.config.outboundMode || 'adaptive') !== 'passive')
             return;
         const maxPassive = this.maxPassiveFor(record);
@@ -1270,7 +1302,7 @@ class OutboundRouter {
         const turnBlocks = this.turnBlocks.get(_record.sessionKey);
         this.turnBlocks.delete(_record.sessionKey);
         const pending = this.pendingSends.get(_record.sessionKey);
-        void Promise.allSettled(pending ? [...pending] : []).then(() => this.maybeResendLastBlock(_record.sessionKey, _record, turnBlocks, webSilentThisTurn));
+        void Promise.allSettled(pending ? [...pending] : []).then(() => this.maybeResendLastBlock(_record.sessionKey, _record, turnBlocks, webSilentThisTurn, silenced));
         const failure = extractTurnError(event.reason);
         // 闸门静默导致的"取消"不是故障 —— 这个回合本来就不该出声（2026-09-14 主人要求）
         if (failure !== undefined && !SILENT_TURN_ERROR_CODES.has(failure.code) && !silenced) {

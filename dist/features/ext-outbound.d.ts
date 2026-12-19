@@ -8,6 +8,28 @@ export interface OutboundMessage {
     kind: OutboundCtx['kind'];
     source: OutboundCtx['source'];
 }
+/** QQ 单聊自动建议项（官方 API v2：单条最多 3 项，每项最多 20 汉字、不能为空） */
+export interface SuggestPromptItem {
+    text: string;
+}
+/**
+ * ★ 2026-12-19：出站消息附加装饰（一等公民，替代扩展自行 apiCall + annihilate 的绕路方案）。
+ *
+ * 多个扩展可在同一条出站链里协作挂载不同字段（例如 A 挂 keyboard，B 挂 suggestPrompt），
+ * 由宿主在最终正文块统一合并发送并负责分块、被动→主动降级、纯文本兜底与 `onSent` 回执。
+ */
+export interface OutboundDecorations {
+    /** QQ 内联按钮键盘对象（对应官方 `keyboard` 字段，群聊/私聊均支持） */
+    keyboard?: unknown;
+    /** QQ 自动建议气泡（对应官方 `suggest_prompt` 字段，仅私聊 c2c 生效，最多 3 条） */
+    suggestPrompt?: SuggestPromptItem[];
+}
+/** 当前会话生效模型只读快照（省去扩展翻私有 globalThis.__qqbotManagers） */
+export interface OutboundSessionModel {
+    provider: string;
+    model: string;
+    effort?: string;
+}
 /** 同步内容变换；返回一条、多条或 null/[] */
 export type OutboundTransform = (message: Readonly<OutboundMessage>) => OutboundMessage | OutboundMessage[] | null;
 /** 一次出站的载体（正文 + 元信息），扩展可读写 `text` */
@@ -20,11 +42,13 @@ export interface OutboundCtx {
     kind: 'text' | 'markdown' | 'media' | 'card' | 'forward' | 'other';
     /** 产生本条消息的宿主事件 */
     source: 'assistant/message' | 'tool/call' | 'tool/result' | 'turn/end' | 'unknown';
-    /** 回复目标（被动回复优先靠它自带的 msgId） */
+    /** 回复目标（被动回复优先靠它自带的 msgId；targetId 与 peerId 自动互通） */
     target: {
         scope?: string;
         peerId?: string;
+        targetId?: string;
         msgId?: string;
+        eventId?: string;
     } | null;
     /** ★ 2026-11-29：当前出站模式。**`passive` 下"回合末汇总"类扩展应主动退让**（见 RunOutboundOptions 注释） */
     outboundMode: string;
@@ -59,6 +83,16 @@ export interface OutboundCtx {
     readonly killed: boolean;
     /** 被消灭的原因（未消灭时是空串） */
     readonly reason: string;
+    /** ★ 2026-12-19：出站链超时中止信号（到达宿主硬超时预算时自动 abort，扩展可直接传给 fetch） */
+    readonly signal?: AbortSignal;
+    /** ★ 2026-12-19：本次出站链截止时间戳（ms，与 signal 配套） */
+    readonly deadlineMs?: number;
+    /** ★ 2026-12-19：当前回合是否处于静默态（如 webTurnSilent；静默态下 ctx.send/sendMedia 等外发动作会被拦） */
+    readonly silenced?: boolean;
+    /** ★ 2026-12-19：当前会话实际生效的模型只读快照（拿不到时为 undefined） */
+    readonly sessionModel?: Readonly<OutboundSessionModel>;
+    /** ★ 2026-12-19：本条出站已挂载的装饰（keyboard / suggestPrompt，只读快照） */
+    readonly decorations?: Readonly<OutboundDecorations>;
     /** 当前发送器（发媒体/文本用） */
     sender: unknown;
     /** 数据根 */
@@ -77,6 +111,21 @@ export interface OutboundCtx {
     transform(fn: OutboundTransform): boolean;
     /** 消灭本条出站（**之后不要调 next()**，否则引擎会记 warn）；返回 false = 已熔断/被拒 */
     annihilate(reason: string): boolean;
+    /**
+     * ★ 2026-12-19：为最终发送的正文挂载 QQ 内联按钮键盘（`keyboard`），不阻断下游扩展。
+     * 传 `null`/`undefined` 可清除已挂载的键盘；仅 `send` 阶段且未消灭/未超时时生效。
+     */
+    setKeyboard?(keyboard: unknown | null): boolean;
+    /**
+     * ★ 2026-12-19：为最终发送的私聊正文挂载 QQ 自动建议气泡（`suggest_prompt`，≤3 条、每条 ≤20 字符）。
+     * 接受字符串数组或 `{ text }[]`；传 `null`/空数组可清除；群聊会在发送层自动忽略不报错。
+     */
+    setSuggestPrompt?(items: ReadonlyArray<string | SuggestPromptItem> | null): boolean;
+    /**
+     * ★ 2026-12-19：读取本扩展在设置面板保存的配置（`{dataRoot}/.qqbot-extensions/.state/ext-config/<文件id>.json`）。
+     * 文件不存在或损坏时安全回落 `defaults`；绝不抛出。
+     */
+    getConfig?<T extends Record<string, unknown> = Record<string, unknown>>(defaults?: T): T;
     /**
      * ★★ 2026-10-16 主人定的架构：**丢后台** ★★
      *
@@ -239,6 +288,8 @@ export interface OutboundExtension {
     path: string;
     /** 展示名：模块导出的 `name` 优先，否则去扩展名的文件名 */
     name: string;
+    /** ★ 2026-12-19：可选执行顺序（数字越小越先执行，默认 0；同值保持原有文件名稳定顺序） */
+    order?: number;
     /** 中间件 */
     middleware: OutboundMiddleware;
     /** 可选：`dispose()` */
@@ -254,7 +305,7 @@ export interface OutboundExtension {
 export interface OutboundLoadResult {
     total: number;
     skipped: number;
-    /** 按文件名升序（直接交给 runOutboundChain） */
+    /** 按 order 升序（默认 0，同值保持文件名稳定顺序；直接交给 runOutboundChain） */
     middleware: OutboundMiddleware[];
     extensions: OutboundExtension[];
     files: string[];
@@ -272,6 +323,8 @@ export interface OutboundLoadResult {
 export interface LoadOutboundOptions {
     dataRoot: string;
     logger: Logger;
+    /** ★ 2026-12-19：由 reloadExtOutbound 传入清理前快照中的思考回调归属集合（`${dataRoot}#${abs}`） */
+    activeReasoningOwners?: ReadonlySet<string>;
 }
 /** 跑链的入参（除正文外都可缺，缺了对应能力降级） */
 export interface RunOutboundOptions {
@@ -307,6 +360,13 @@ export interface RunOutboundOptions {
     apiCall?: unknown;
     kernel?: unknown;
     logger?: Logger;
+    /** ★ 2026-12-19：出站链超时中止信号与截止时间戳 */
+    signal?: AbortSignal;
+    deadlineMs?: number;
+    /** ★ 2026-12-19：本回合是否处于静默态（webTurnSilent 等；true 时 ctx.send/sendMedia 等被拒发） */
+    silenced?: boolean;
+    /** ★ 2026-12-19：当前会话实际生效模型快照 */
+    sessionModel?: OutboundSessionModel;
     /** ★ 2026-10-16：'send'（正文发送前，默认）或 'turnEnd'（回合结束，可做配图） */
     phase?: 'send' | 'turnEnd';
     /**
@@ -335,6 +395,13 @@ export interface RunOutboundOptions {
     appendSilent?: (text: string) => unknown;
 }
 export declare function outboundExtensionsDir(dataRoot: string): string;
+/** 统一扩展配置文件 ID 规范化（与 settings-host.js extConfigPath 100% 同口径：保留中文，其余非安全字符转下划线） */
+export declare function sanitizeExtConfigId(rawId: string): string;
+/**
+ * 判定是否为“投递结果不确定”的网络/超时异常（沿 cause 链最多查 5 层，兼容 Node fetch undici 与普通对象错误）。
+ * 这类错误下平台可能已收到请求，禁止外层剥锚点再重发以免重复送达。
+ */
+export declare function isUncertainNetworkError(err: unknown): boolean;
 /** 配置出站扩展的数据根与日志器（插件启动时调一次；热刷时复用） */
 export declare function configureOutboundExtensions(opts: {
     dataRoot: string;
@@ -362,13 +429,15 @@ export declare function configureOutboundExtensions(opts: {
 export declare function registerOutboundOwner(dataRoot: string, owner: unknown): void;
 export declare function currentOutboundDataRoot(): string;
 /** 重新装载（供热刷用）：没配置过则安静返回空结果 */
-export declare function reloadOutboundExtensions(dataRoot?: string): Promise<OutboundLoadResult>;
+export declare function reloadOutboundExtensions(dataRoot?: string, extraOpts?: {
+    activeReasoningOwners?: ReadonlySet<string>;
+}): Promise<OutboundLoadResult>;
 /**
  * 扫描 `{dataRoot}/.qqbot-extensions/outbound/*.mjs` 并装载。
  *
  * 目录不存在 / 为空 → 返回空结果、**不打日志**；
  * 单文件失败 → 只 warn 并继续；本函数**永不抛出**。
- * 重新调用 = 热重载（`loaded` 整体替换）。
+ * 重新调用 = 热重载（按桶串行化，先清理被卸载/变更的旧扩展并推进导入代次，再装载新模块）。
  */
 export declare function loadOutboundExtensions(opts: LoadOutboundOptions): Promise<OutboundLoadResult>;
 export declare function notifyOutboundSent(result: OutboundSentResult, owner?: unknown, 
@@ -427,6 +496,8 @@ interface OutboundChainState {
         fn: OutboundTransform;
         extension?: OutboundExtension;
     }>;
+    /** ★ 2026-12-19：出站装饰（keyboard / suggestPrompt），由宿主在最终文本块统一合并发送 */
+    decorations?: OutboundDecorations;
     extension?: OutboundExtension;
 }
 /**
@@ -448,6 +519,8 @@ export interface OutboundRunResult {
     rewrittenBy?: string[];
     /** 变换后的消息（省略时沿用 text） */
     messages?: OutboundMessage[];
+    /** ★ 2026-12-19：扩展挂载的附加装饰（keyboard / suggestPrompt），仅非空时存在 */
+    decorations?: OutboundDecorations;
     /** 是否被消灭（调用方应**跳过发送**） */
     killed: boolean;
     /** 消灭原因（诊断用） */
@@ -489,6 +562,7 @@ export declare function sendViaOutboundChannel(payload: {
     path?: string;
     url?: string;
     kind?: string;
+    decorations?: OutboundDecorations;
 }, opts?: RunOutboundOptions, sendOpts?: {
     adaptive?: boolean;
     preferText?: boolean;

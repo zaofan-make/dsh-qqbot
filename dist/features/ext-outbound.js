@@ -35,11 +35,14 @@
  *   · `last()`                 最近一次出站的 ctx（含 target，便于"往刚才那个会话发"）
  *   · `active()`               当前是否正在跑出站链
  */
-import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { Script } from 'node:vm';
+const cjsRequire = createRequire(import.meta.url);
 import { scanExtFiles } from './ext-packs.js';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseOutbound, resolveSource, stripDirectives } from '../transport/rich-media.js';
 /** 扩展文件允许的扩展名（与 extension-store 的 ALLOWED_EXT 同款） */
@@ -54,6 +57,8 @@ const ALLOWED_EXT = new Set(['.js', '.mjs', '.cjs']);
  * 会自动继承），并发也安全 —— 与 `reasoning-bus.ts` 的 ownerStore 同一个套路。
  */
 const extAls = new AsyncLocalStorage();
+/** 标记当前异步调用链是否已通过 ctx.background() 脱钩到后台（超时中止前台链时绝不误杀已脱钩的后台配图） */
+const inBackgroundAls = new AsyncLocalStorage();
 /** 当前异步上下文里的扩展对象（不在任何扩展里时是 undefined） */
 function currentExt() {
     return extAls.getStore();
@@ -71,6 +76,46 @@ export function outboundExtensionsDir(dataRoot) {
 const buckets = new Map();
 const ownerKey = new WeakMap();
 let fallbackKey = '';
+/** 统一扩展配置文件 ID 规范化（与 settings-host.js extConfigPath 100% 同口径：保留中文，其余非安全字符转下划线） */
+export function sanitizeExtConfigId(rawId) {
+    return String(rawId || '').replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5]/g, '_');
+}
+/**
+ * 判定是否为“投递结果不确定”的网络/超时异常（沿 cause 链最多查 5 层，兼容 Node fetch undici 与普通对象错误）。
+ * 这类错误下平台可能已收到请求，禁止外层剥锚点再重发以免重复送达。
+ */
+export function isUncertainNetworkError(err) {
+    let cur = err;
+    for (let hop = 0; hop < 5 && cur !== null && cur !== undefined; hop++) {
+        const parts = [];
+        if (cur instanceof Error) {
+            parts.push(cur.name, cur.message);
+            const code = cur.code;
+            if (typeof code === 'string' || typeof code === 'number')
+                parts.push(String(code));
+            cur = cur.cause;
+        }
+        else if (typeof cur === 'object') {
+            const o = cur;
+            if (typeof o.name === 'string')
+                parts.push(o.name);
+            if (typeof o.message === 'string')
+                parts.push(o.message);
+            if (typeof o.code === 'string' || typeof o.code === 'number')
+                parts.push(String(o.code));
+            cur = o.cause;
+        }
+        else {
+            parts.push(String(cur));
+            cur = undefined;
+        }
+        const text = parts.join(' ');
+        if (/AbortError|ETIMEDOUT|ECONNRESET|ECONNABORTED|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|UND_ERR_SOCKET|fetch failed|socket hang up|other side closed|\btimeout\b/i.test(text)) {
+            return true;
+        }
+    }
+    return false;
+}
 /** 归一化 key：反斜杠/大小写只在 Windows 折叠（POSIX 上它们是合法文件名字符） */
 function obKey(dataRoot) {
     const raw = String(dataRoot || '');
@@ -95,6 +140,9 @@ function ensureBucket(dataRoot, logger, apiCall, kernel, cwd) {
             loaded: [],
             breaker: new Map(),
             urls: new Map(),
+            disposedGen: new Map(),
+            loadQueue: Promise.resolve(),
+            reasoningPaths: new Set(),
         };
         buckets.set(k, b);
     }
@@ -139,12 +187,12 @@ export function currentOutboundDataRoot() {
     return String(buckets.get(fallbackKey)?.cfg.dataRoot ?? '');
 }
 /** 重新装载（供热刷用）：没配置过则安静返回空结果 */
-export async function reloadOutboundExtensions(dataRoot) {
+export async function reloadOutboundExtensions(dataRoot, extraOpts) {
     // ★ P1：按 dataRoot 取桶（不传就用当前 fallback 桶，兼容旧的单实例调用）
     const b = buckets.get(dataRoot ? obKey(dataRoot) : fallbackKey);
     if (!b)
         return emptyResult();
-    return loadOutboundExtensions(b.cfg);
+    return loadOutboundExtensions({ ...b.cfg, ...(extraOpts?.activeReasoningOwners ? { activeReasoningOwners: extraOpts.activeReasoningOwners } : {}) });
 }
 // ─────────────────────────── 装载 ───────────────────────────
 // （P1：全局 loaded 已并入 buckets，各实例一份）
@@ -159,19 +207,50 @@ function pickFn(...cands) {
 }
 function normalizeOutbound(mod, file, abs, logger) {
     const m = mod;
-    const fn = pickFn(m?.onOutbound, m?.default, m?.middleware);
+    const fn = pickFn(m?.onOutbound, m?.default, m?.middleware, typeof mod === 'function' ? mod : undefined);
     if (!fn) {
         logger.warn(`[ext-outbound] ${file} 没有可用的出站中间件（需要 onOutbound / default / middleware 之一），已跳过`);
         return null;
     }
+    const rawOrder = m?.order !== undefined ? m.order : m?.priority;
+    const parsedOrder = typeof rawOrder === 'number' && Number.isFinite(rawOrder) ? rawOrder : 0;
+    // ★ 2026-12-19（CodeRabbit Major）：CommonJS 裸函数导出（module.exports = function middleware(){}）
+    //   不要把 JS 内置的 Function.name 当作扩展名，保持与 ESM namespace 一致的文件名回退（避免 ctx.store / skipExtensions 撞名）。
+    const explicitName = typeof mod === 'function'
+        ? undefined
+        : (typeof m?.name === 'string' && m.name.trim() ? m.name.trim() : undefined);
     return {
         file,
         path: abs,
-        name: String(m?.name ?? file.replace(/\.[^.]+$/, '')),
+        name: explicitName ?? file.replace(/\.[^.]+$/, ''),
+        ...(parsedOrder !== 0 ? { order: parsedOrder } : {}),
         middleware: fn,
         ...(typeof m?.dispose === 'function' ? { dispose: m.dispose } : {}),
         ...(typeof m?.onSent === 'function' ? { onSent: m.onSent } : {}),
     };
+}
+const DISPOSE_TIMEOUT_MS = 1500;
+/** 安全调用被卸载/重载的旧扩展 dispose()（在导入新模块之前完成，异步清理带超时保护） */
+async function disposeReplacedOutbound(prevLoaded, keptPaths, logger) {
+    if (prevLoaded.length === 0)
+        return;
+    for (const old of prevLoaded) {
+        if (keptPaths.has(old.path))
+            continue;
+        if (typeof old.dispose !== 'function')
+            continue;
+        try {
+            const r = old.dispose();
+            if (r && typeof r.then === 'function') {
+                await withTimeoutSingle(Promise.resolve(r), DISPOSE_TIMEOUT_MS).catch((err) => {
+                    logger.warn(`[ext-outbound] ${old.name} dispose() 异步失败/超时(已忽略): ${err instanceof Error ? err.message : String(err)}`);
+                });
+            }
+        }
+        catch (err) {
+            logger.warn(`[ext-outbound] ${old.name} dispose() 失败(已忽略): ${err instanceof Error ? err.message : String(err)}`);
+        }
+    }
 }
 function fileVersion(p) {
     try {
@@ -187,17 +266,125 @@ function fileVersion(p) {
  *
  * 目录不存在 / 为空 → 返回空结果、**不打日志**；
  * 单文件失败 → 只 warn 并继续；本函数**永不抛出**。
- * 重新调用 = 热重载（`loaded` 整体替换）。
+ * 重新调用 = 热重载（按桶串行化，先清理被卸载/变更的旧扩展并推进导入代次，再装载新模块）。
  */
 export async function loadOutboundExtensions(opts) {
+    const bucket = buckets.get(obKey(opts.dataRoot));
+    if (!bucket)
+        return loadOutboundExtensionsImpl(opts, undefined);
+    const run = bucket.loadQueue.catch(() => undefined).then(() => loadOutboundExtensionsImpl(opts, bucket));
+    bucket.loadQueue = run.then(() => undefined, () => undefined);
+    return run;
+}
+async function loadOutboundExtensionsImpl(opts, bucket) {
     const { dataRoot, logger } = opts;
     // ★ 2026-10-24：内置目录 + 所有扩展包（只取直接子文件）
     const hits = scanExtFiles(dataRoot, 'outbound', ALLOWED_EXT);
-    const bucket = buckets.get(obKey(dataRoot));
+    const prevLoaded = bucket ? [...bucket.loaded] : [];
+    const prevLoadedPaths = new Set(prevLoaded.map((e) => e.path));
+    const buildUrl = (abs) => {
+        const gen = bucket?.disposedGen.get(abs) ?? 0;
+        return pathToFileURL(abs).href + `?v=${fileVersion(abs)}` + (gen > 0 ? `&g=${gen}` : '');
+    };
+    const bumpGen = (abs) => {
+        if (!bucket)
+            return;
+        bucket.disposedGen.set(abs, (bucket.disposedGen.get(abs) ?? 0) + 1);
+    };
+    const clearCjsCache = (abs) => {
+        if (!/\.(cjs|js)$/i.test(abs))
+            return;
+        try {
+            const resolved = cjsRequire.resolve(abs);
+            delete cjsRequire.cache[resolved];
+        }
+        catch {
+            try {
+                delete cjsRequire.cache[abs];
+            }
+            catch { /* ignore */ }
+        }
+    };
+    /**
+     * 判定文件是否应按 CommonJS 装载（支持 `.cjs` 与 CommonJS 语义的 `.js`，同时保持 ESM `.js` 走 `import(url)`）。
+     * 规则：`.cjs` 必走 CJS；`.mjs` 必走 ESM；`.js` 先查最近 `package.json` 的 `type` 字段，未声明时用 `vm.Script`
+     * 做零执行语法判定（`export`/`import`/`import.meta`/顶层 `await` 会抛错 ⇒ 走 ESM，否则走 CJS）。
+     */
+    const isCjsFile = (abs) => {
+        if (/\.cjs$/i.test(abs))
+            return true;
+        if (/\.mjs$/i.test(abs))
+            return false;
+        if (!/\.js$/i.test(abs))
+            return false;
+        let dir = dirname(abs);
+        while (true) {
+            const pkgPath = join(dir, 'package.json');
+            if (existsSync(pkgPath)) {
+                try {
+                    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+                    if (pkg && pkg.type === 'module')
+                        return false;
+                    if (pkg && pkg.type === 'commonjs')
+                        return true;
+                }
+                catch { /* ignore invalid package.json and continue */ }
+                break;
+            }
+            const parent = dirname(dir);
+            if (parent === dir)
+                break;
+            dir = parent;
+        }
+        try {
+            const src = readFileSync(abs, 'utf8').replace(/^#![^\n]*\n/, '');
+            new Script(`(function(exports,require,module,__filename,__dirname){\n${src}\n})`);
+            return true;
+        }
+        catch {
+            return false;
+        }
+    };
+    const ownerRoot = String(dataRoot || '');
+    const hadReasoning = (abs) => (bucket?.reasoningPaths.has(abs) === true
+        || opts.activeReasoningOwners?.has(`${ownerRoot}#${abs}`) === true);
     if (hits.length === 0) {
+        // 清理前先停向退役扩展分派新正文
         if (bucket)
             bucket.loaded = [];
+        await disposeReplacedOutbound(prevLoaded, new Set(), logger);
+        for (const old of prevLoaded) {
+            // 声明了 dispose() 或曾注册过思考回调（已被 reload 清空）的退役扩展必须推进代次/清缓存，
+            // 确保重启用时能重新初始化并重新注册回调；纯无状态/无 dispose 且无思考回调的老扩展保持与基线一致。
+            if (typeof old.dispose === 'function' || hadReasoning(old.path)) {
+                bumpGen(old.path);
+                clearCjsCache(old.path);
+            }
+        }
         return emptyResult();
+    }
+    // ① 先判定哪些旧扩展保持未变（命中当前 ESM 缓存且仍在 loaded），在开始清理前即摘除退役扩展停止新分派，
+    //    随后在导入新模块**之前**先 dispose()；对声明了 dispose()、曾注册思考回调或文件确有改动的旧扩展推进代次/清缓存。
+    const hitAbsSet = new Set(hits.map((h) => h.abs));
+    const keptPaths = new Set();
+    for (const hit of hits) {
+        const url = buildUrl(hit.abs);
+        if (prevLoadedPaths.has(hit.abs) && bucket?.urls.get(hit.abs) === url) {
+            keptPaths.add(hit.abs);
+        }
+    }
+    if (bucket) {
+        bucket.loaded = prevLoaded.filter((e) => keptPaths.has(e.path));
+    }
+    await disposeReplacedOutbound(prevLoaded, keptPaths, logger);
+    for (const old of prevLoaded) {
+        if (!keptPaths.has(old.path)) {
+            const modified = hitAbsSet.has(old.path);
+            if (typeof old.dispose === 'function' || hadReasoning(old.path) || modified) {
+                bumpGen(old.path);
+                clearCjsCache(old.path);
+            }
+        }
     }
     const files = hits.map((h) => h.name);
     const result = emptyResult(files);
@@ -207,26 +394,40 @@ export async function loadOutboundExtensions(opts) {
     //   ★ 第 2 轮复审：归属不能存全局变量 —— 装载是 `await import()`，两个实例并发装载会互相覆盖。
     //   改成 AsyncLocalStorage：归属跟着这次 `run()` 的异步调用链走。
     const rb = await import('./reasoning-bus.js').catch(() => undefined);
-    const ownerRoot = String(dataRoot || '');
     for (const hit of hits) {
         const f = hit.name;
         const abs = hit.abs;
         try {
-            const url = pathToFileURL(abs).href + `?v=${fileVersion(abs)}`;
-            // ★ CodeRabbit #80（第 3/4 轮）：URL 与上次相同 ⇒ ESM 缓存命中，模块**不会重新执行**。
+            const url = buildUrl(abs);
+            // ★ CodeRabbit #80（第 3/4 轮）：URL 与上次相同且未被卸载 ⇒ ESM 缓存命中，模块**不会重新执行**。
             //   用**绝对路径**做 key：`scanExtFiles` 不按文件名去重，不同目录同名扩展会串。
             result.scannedPaths.push(abs);
-            const cached = bucket?.urls.get(abs) === url;
+            const isCjs = isCjsFile(abs);
+            const prevUrl = bucket?.urls.get(abs);
+            const cached = keptPaths.has(abs) && prevUrl === url;
             if (cached)
                 result.cachedPaths.push(abs);
+            else if (prevUrl !== url)
+                clearCjsCache(abs);
             // ★ 归属细化到"实例#文件"：这样恢复时可以只挑"命中缓存 / 这次没装载"的那些模块。
-            const doImport = () => import(url);
+            // ★ 2026-12-19（CodeRabbit Major）：CJS（.cjs 与 CommonJS .js）经由 cjsRequire 加载，配合 clearCjsCache
+            //   才能真正重跑模块初始化（Node ESM import() 对 CJS 无视 ?v=&g= 查询参数，会复用已 dispose 的旧实例）。
+            const doImport = () => (isCjs ? Promise.resolve(cjsRequire(abs)) : import(url));
             const mod = (rb && typeof rb.runWithReasoningOwner === 'function'
                 ? await rb.runWithReasoningOwner(`${ownerRoot}#${abs}`, doImport)
                 : await doImport());
             bucket?.urls.set(abs, url);
+            // 记录本文件在新鲜导入后是否注册了思考回调（缓存命中时保持既有标记，避免因清后待恢复误删）
+            if (bucket && !cached && rb && typeof rb.countReasoningHandlers === 'function') {
+                if (rb.countReasoningHandlers(`${ownerRoot}#${abs}`) > 0)
+                    bucket.reasoningPaths.add(abs);
+                else
+                    bucket.reasoningPaths.delete(abs);
+            }
             const ext = normalizeOutbound(mod, f, abs, logger);
             if (!ext) {
+                bumpGen(abs);
+                clearCjsCache(abs);
                 result.skipped += 1;
                 continue;
             }
@@ -235,10 +436,17 @@ export async function loadOutboundExtensions(opts) {
             result.middleware.push(ext.middleware);
         }
         catch (err) {
+            // 重载失败（如语法错）：推进代次并清 CJS 缓存，防止用户撤回修改恢复旧 mtime 后复用到已 dispose 的旧模块
+            bumpGen(abs);
+            clearCjsCache(abs);
             result.skipped += 1;
             logger.warn(`[ext-outbound] ✗ ${f} 装载失败(已跳过, 不影响其它出站扩展): ${err instanceof Error ? err.message : String(err)}`);
         }
     }
+    // ★ 2026-12-19：按可选 `order`（默认 0）稳定排序 —— 未声明 order 的老扩展保持原有文件名顺序，零破坏。
+    result.extensions.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+    result.middleware = result.extensions.map((e) => e.middleware);
+    result.files = result.extensions.map((e) => e.file);
     // ★★ 2026-11-14 修（审查发现）：`resetOutboundBreaker()` 原来**全仓无调用点** ——
     //   扩展一旦被熔断（连续把消息改坏/抛错），只有重启插件才能恢复，/tools-reload 也没用。
     //   装载 = 复位，与入站扩展的"改文件后重载即恢复"保持一致。
@@ -438,12 +646,66 @@ export function outboundActive() {
 export function lastOutboundCtx() {
     return lastCtx;
 }
+/** 规范化自动建议列表（QQ API v2：≤3 条、每条按 Unicode 码点 ≤20 字、非空、去重） */
+function normalizeSuggestPromptItems(items) {
+    const out = [];
+    const seen = new Set();
+    for (const it of items) {
+        const raw = typeof it === 'string' ? it : (it && typeof it === 'object' ? String(it.text ?? '') : '');
+        const cleaned = raw.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+        if (!cleaned)
+            continue;
+        const clipped = Array.from(cleaned).slice(0, 20).join('').trim();
+        if (!clipped || seen.has(clipped))
+            continue;
+        seen.add(clipped);
+        out.push({ text: clipped });
+        if (out.length >= 3)
+            break;
+    }
+    return out;
+}
+function hasDecorations(d) {
+    if (!d)
+        return false;
+    return d.keyboard !== undefined || (Array.isArray(d.suggestPrompt) && d.suggestPrompt.length > 0);
+}
+function snapshotDecorations(d) {
+    if (!hasDecorations(d))
+        return undefined;
+    return Object.freeze({
+        ...(d.keyboard !== undefined ? { keyboard: d.keyboard } : {}),
+        ...(Array.isArray(d.suggestPrompt) && d.suggestPrompt.length > 0
+            ? { suggestPrompt: d.suggestPrompt.map((x) => ({ text: x.text })) }
+            : {}),
+    });
+}
+const UNSAFE_CFG_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 /**
  * 构造一条出站的 ctx（**导出**出来，方便其他扩展/工具直接造一条去发）。
  */
 export function makeOutboundCtx(initialText, opts = {}, state = { text: initialText, killed: false, reason: '' }) {
     const logger = opts.logger ?? { info() { }, warn() { }, debug() { }, error() { } };
-    const t = (opts.target ?? null);
+    // ★ 2026-12-19：兼容 ReplyTarget（targetId）与旧契约文档（peerId），两边自动互通
+    const rawT = opts.target && typeof opts.target === 'object' ? opts.target : null;
+    const t = rawT
+        ? {
+            ...rawT,
+            ...(rawT.peerId === undefined && typeof rawT.targetId === 'string' ? { peerId: rawT.targetId } : {}),
+            ...(rawT.targetId === undefined && typeof rawT.peerId === 'string' ? { targetId: rawT.peerId } : {}),
+        }
+        : null;
+    const sessionModelSnapshot = opts.sessionModel && typeof opts.sessionModel === 'object' && (opts.sessionModel.provider || opts.sessionModel.model)
+        ? Object.freeze({
+            provider: String(opts.sessionModel.provider ?? ''),
+            model: String(opts.sessionModel.model ?? ''),
+            ...(opts.sessionModel.effort ? { effort: String(opts.sessionModel.effort) } : {}),
+        })
+        : undefined;
+    const isSilenced = opts.silenced === true;
+    const isAborted = () => opts.signal?.aborted === true;
+    /** 前台同步链已超时中止（已通过 ctx.background() 脱钩的后台配图不受下游超时牵连） */
+    const isForegroundAborted = () => opts.signal?.aborted === true && inBackgroundAls.getStore() !== true;
     /**
      * 造一份绑定到具体扩展名的 store。
      *
@@ -613,6 +875,11 @@ export function makeOutboundCtx(initialText, opts = {}, state = { text: initialT
         get killed() { return state.killed; },
         /** ★ 2026-11-29：被消灭的原因（未消灭时是空串）。与 `killed` 配套，别再读不存在的 `ctx.reason`。 */
         get reason() { return state.reason; },
+        ...(opts.signal ? { signal: opts.signal } : {}),
+        ...(typeof opts.deadlineMs === 'number' && Number.isFinite(opts.deadlineMs) ? { deadlineMs: opts.deadlineMs } : {}),
+        ...(isSilenced ? { silenced: true } : {}),
+        ...(sessionModelSnapshot ? { sessionModel: sessionModelSnapshot } : {}),
+        get decorations() { return snapshotDecorations(state.decorations); },
         phase: opts.phase === 'turnEnd' ? 'turnEnd' : 'send',
         reattach: opts.reattach === true,
         sender: opts.sender ?? null,
@@ -682,12 +949,20 @@ export function makeOutboundCtx(initialText, opts = {}, state = { text: initialT
         //   其余能力类型上留了口却一个都没接。这里按"能用现有通道实现的就地实现"补齐：
         //   emit/markdown/image/media 走 send/sendMedia；store 落 dataRoot；identity 从 opts 取。
         emit(text) {
+            if (isSilenced) {
+                logger.debug?.('[ext-outbound] 当前回合处于静默态（silenced），已跳过 ctx.emit');
+                return Promise.resolve(false);
+            }
+            if (isForegroundAborted()) {
+                logger.debug?.('[ext-outbound] 出站链已超时中止（signal.aborted），已跳过迟到的 ctx.emit');
+                return Promise.resolve(false);
+            }
             // ★ 2026-11-24（子代理复核 Major）：**走统一入口**，只多传一个 preferText。
             //   上一版在 ctx 里自己调 sender.sendText：① 绕过了 sendViaOutboundChannel 的空串校验
             //   ⇒ `emit('')` 会真的发出一条空消息还返回 true；② 生产 sender 根本没有 sendText，
             //   那段分支是死代码（测试还因此假通过）。现在：空串由统一入口拒掉，
             //   有 sendText 用 sendText，没有就降级 sendMarkdown。
-            const ownTarget = (opts.target ?? self.target ?? undefined);
+            const ownTarget = (t ?? self.target ?? undefined);
             return sendViaOutboundChannel({ text: String(text ?? '') }, { ...opts, target: ownTarget }, { preferText: true });
         },
         markdown(text) {
@@ -736,7 +1011,13 @@ export function makeOutboundCtx(initialText, opts = {}, state = { text: initialT
             user: { openid: '', name: '', isOwner: false },
             owners: Array.isArray(opts.owners) ? opts.owners.map(String) : [],
             ...(t
-                ? { peer: { scope: String(t.scope ?? ''), peerId: String(t.peerId ?? '') } }
+                ? {
+                    peer: {
+                        scope: String(t.scope ?? ''),
+                        peerId: String(t.peerId ?? t.targetId ?? ''),
+                        targetId: String(t.targetId ?? t.peerId ?? ''),
+                    },
+                }
                 : {}),
         },
         /**
@@ -758,7 +1039,7 @@ export function makeOutboundCtx(initialText, opts = {}, state = { text: initialT
             return storeForCached(currentExtName() || state.extension?.name || 'shared');
         },
         rewrite(newText) {
-            if (state.killed)
+            if (state.killed || isAborted())
                 return false;
             state.text = String(newText ?? '');
             self.text = state.text;
@@ -779,7 +1060,7 @@ export function makeOutboundCtx(initialText, opts = {}, state = { text: initialT
             return true;
         },
         transform(fn) {
-            if (state.killed || self.phase !== 'send')
+            if (state.killed || isAborted() || self.phase !== 'send')
                 return false;
             // ★ CodeRabbit 第 6 轮：用 ALS 里的扩展，而不是共享的 state.extension ——
             //   扩展调 next() 之后才登记变换时，state.extension 已指向下游扩展，
@@ -788,11 +1069,78 @@ export function makeOutboundCtx(initialText, opts = {}, state = { text: initialT
             return true;
         },
         annihilate(reason) {
+            if (isAborted())
+                return false;
             state.killed = true;
             state.reason = String(reason ?? '');
             return true;
         },
+        setKeyboard(keyboard) {
+            if (state.killed || isAborted() || self.phase !== 'send')
+                return false;
+            if (keyboard === null || keyboard === undefined) {
+                if (state.decorations)
+                    delete state.decorations.keyboard;
+                return true;
+            }
+            (state.decorations ??= {}).keyboard = keyboard;
+            return true;
+        },
+        setSuggestPrompt(items) {
+            if (state.killed || isAborted() || self.phase !== 'send')
+                return false;
+            if (items === null || items === undefined) {
+                if (state.decorations)
+                    delete state.decorations.suggestPrompt;
+                return true;
+            }
+            if (!Array.isArray(items))
+                return false;
+            const norm = normalizeSuggestPromptItems(items);
+            if (norm.length === 0) {
+                if (state.decorations)
+                    delete state.decorations.suggestPrompt;
+                return true;
+            }
+            (state.decorations ??= {}).suggestPrompt = norm;
+            return true;
+        },
+        getConfig(defaults) {
+            const out = defaults && typeof defaults === 'object' ? { ...defaults } : {};
+            try {
+                const root = String(opts.dataRoot ?? '').trim();
+                if (!root)
+                    return out;
+                const ext = currentExt() ?? state.extension;
+                const rawId = ext?.file
+                    ? basename(ext.file).replace(/\.(mjs|js|cjs)$/i, '')
+                    : String(ext?.name ?? '');
+                const safeId = sanitizeExtConfigId(rawId);
+                if (!safeId)
+                    return out;
+                const cfgFile = join(root, '.qqbot-extensions', '.state', 'ext-config', `${safeId}.json`);
+                const raw = JSON.parse(readFileSync(cfgFile, 'utf8'));
+                if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+                    for (const [k, v] of Object.entries(raw)) {
+                        if (!UNSAFE_CFG_KEYS.has(k))
+                            out[k] = v;
+                    }
+                }
+            }
+            catch {
+                /* 没配置或坏 JSON 时静默回落 defaults */
+            }
+            return out;
+        },
         async sendMedia(input) {
+            if (isSilenced) {
+                logger.debug?.('[ext-outbound] 当前回合处于静默态（silenced），已跳过 ctx.sendMedia');
+                return false;
+            }
+            if (isForegroundAborted()) {
+                logger.debug?.('[ext-outbound] 出站链已超时中止（signal.aborted），已跳过迟到的 ctx.sendMedia');
+                return false;
+            }
             // ★ 2026-11-24（CodeRabbit 第 6 轮 / CWE-200）：**只能用本 ctx 自己的 target**。
             //   上一版加了 `lastCtx?.target` 兜底 —— 那是**模块级、跨会话**的：扩展在后台任务里发消息时，
             //   若别的会话刚更新过 lastCtx，消息就发到别人那儿去了；而且它绕过 outboundLastCtxFallback 开关。
@@ -800,11 +1148,19 @@ export function makeOutboundCtx(initialText, opts = {}, state = { text: initialT
             //   两者都空说明这条出站本就没有明确目标 ⇒ 交给 sendViaOutboundChannel 的 fail-closed 拒发。
             //   ⚠️ 例外：配置 `outboundLastCtxFallback` 打开时，sendViaOutboundChannel 内部仍会回落到 lastCtx
             //      （那是**全局开关**的语义，不属于 ctx 私自放宽）。
-            const ownTarget = (opts.target ?? self.target ?? undefined);
+            const ownTarget = (t ?? self.target ?? undefined);
             return sendViaOutboundChannel({ ...input }, { ...opts, target: ownTarget });
         },
         async send(text, o) {
-            const ownTarget = (opts.target ?? self.target ?? undefined);
+            if (isSilenced) {
+                logger.debug?.('[ext-outbound] 当前回合处于静默态（silenced），已跳过 ctx.send');
+                return false;
+            }
+            if (isForegroundAborted()) {
+                logger.debug?.('[ext-outbound] 出站链已超时中止（signal.aborted），已跳过迟到的 ctx.send');
+                return false;
+            }
+            const ownTarget = (t ?? self.target ?? undefined);
             const mergedOpts = { ...opts, target: ownTarget };
             // ★ issue #135：默认直发（保持旧行为）。传 `runChain: true` 才重投出站链，
             //   让下游扩展继续处理这段正文（详见 sendTextThroughChain 的注释）。
@@ -822,9 +1178,13 @@ export function makeOutboundCtx(initialText, opts = {}, state = { text: initialT
         background(task) {
             // ★ CodeRabbit #87（第 5 轮）：后台任务靠 AsyncLocalStorage 继承扩展名（见 currentExtName），
             //   **不要**在这里临时改 state.extension —— 那是共享可变状态，两个扩展的后台任务会互相覆盖。
+            // ★ 2026-12-19：若调用时前台链尚未超时，则通过 inBackgroundAls 标记为“已脱钩后台任务”，
+            //   防止下游慢扩展超时把上游早已合法放行的后台配图误杀；已超时后再调 background 则直接忽略。
+            if (isForegroundAborted())
+                return;
             try {
                 void Promise.resolve()
-                    .then(task)
+                    .then(() => inBackgroundAls.run(true, task))
                     .catch((err) => {
                     try {
                         logger.warn?.(`[ext-outbound] 后台任务失败(已忽略): ${err instanceof Error ? err.message : String(err)}`);
@@ -912,8 +1272,8 @@ async function runOutboundChainImpl(text, opts = {}) {
         // ★ 2026-12-01：本次要跳过的扩展名（见 RunOutboundOptions.skipExtensions）
         const skipSet = new Set((Array.isArray(merged.skipExtensions) ? merged.skipExtensions : []).map((x) => String(x)));
         const next = async () => {
-            if (state.killed)
-                return; // 消灭后链停
+            if (state.killed || merged.signal?.aborted)
+                return; // 消灭或超时中止后链停
             if (i >= exts.length)
                 return;
             const ext = exts[i++];
@@ -938,18 +1298,24 @@ async function runOutboundChainImpl(text, opts = {}) {
             try {
                 // ★ 用 ALS 标记"这段异步调用链属于哪个扩展"——ctx.store / background 都靠它
                 await extAls.run(ext, () => ext.middleware(ctx, onceNext));
-                if (!called && !state.killed) {
+                if (!called && !state.killed && !merged.signal?.aborted) {
                     // 既没调 next 也没消灭 ⇒ 替它放行（与 inbound 的"rescue"同语义），并记一笔
                     logger.warn(`[ext-outbound] ${ext.name} 既没调 next() 也没 annihilate()，已替它放行`);
                     await next();
                 }
             }
             catch (err) {
-                const n = noteBreaker(ext.name, logger);
-                logger.warn(`[ext-outbound] ${ext.name} 执行出错（第 ${n} 次，不影响出站）: ${err instanceof Error ? err.message : String(err)}`);
-                // 出错 ⇒ 放行（宁可不改，也不能把消息弄丢）
-                if (!state.killed)
-                    await next();
+                if (merged.signal?.aborted) {
+                    // 宿主硬超时主动 abort 导致的 fetch/等待中断不计入扩展熔断，避免 5 次网络抖动永久停用健康扩展
+                    logger.warn(`[ext-outbound] ${ext.name} 因出站链超时中止(不计熔断): ${err instanceof Error ? err.message : String(err)}`);
+                }
+                else {
+                    const n = noteBreaker(ext.name, logger);
+                    logger.warn(`[ext-outbound] ${ext.name} 执行出错（第 ${n} 次，不影响出站）: ${err instanceof Error ? err.message : String(err)}`);
+                    // 出错 ⇒ 放行（宁可不改，也不能把消息弄丢）
+                    if (!state.killed)
+                        await next();
+                }
             }
             finally {
                 state.extension = previousExtension;
@@ -957,7 +1323,7 @@ async function runOutboundChainImpl(text, opts = {}) {
         };
         await next();
         let messages;
-        if (!state.killed && state.transforms?.length) {
+        if (!state.killed && !merged.signal?.aborted && state.transforms?.length) {
             messages = [{ text: state.text, kind: ctx.kind, source: ctx.source }];
             for (const { fn, extension } of state.transforms) {
                 if (extension && (breaker.get(extension.name) ?? 0) >= BREAKER_LIMIT)
@@ -998,7 +1364,17 @@ async function runOutboundChainImpl(text, opts = {}) {
                 }
             }
         }
-        return { text: state.text, killed: state.killed, reason: state.reason, ran, ...(state.rewritten ? { rewritten: true } : {}), ...(state.rewrittenBy && state.rewrittenBy.length > 0 ? { rewrittenBy: state.rewrittenBy } : {}), ...(messages ? { messages } : {}) };
+        const finalDec = !state.killed && !merged.signal?.aborted ? snapshotDecorations(state.decorations) : undefined;
+        return {
+            text: state.text,
+            killed: state.killed,
+            reason: state.reason,
+            ran,
+            ...(state.rewritten ? { rewritten: true } : {}),
+            ...(state.rewrittenBy && state.rewrittenBy.length > 0 ? { rewrittenBy: state.rewrittenBy } : {}),
+            ...(messages ? { messages } : {}),
+            ...(finalDec ? { decorations: { ...finalDec } } : {}),
+        };
     }
     finally {
         active -= 1;
@@ -1068,7 +1444,11 @@ export async function sendViaOutboundChannel(payload, opts = {}, sendOpts = {}) 
     const isMedia = !!(payload.path || payload.url);
     const mediaKind = String(payload.kind || 'image');
     const mediaSource = payload.url ? { url: String(payload.url) } : { localPath: String(payload.path ?? '') };
+    let uncertainErr = false;
+    const isFgAborted = () => opts.signal?.aborted === true && inBackgroundAls.getStore() !== true;
     const trySend = async (tg) => {
+        if (isFgAborted())
+            return false;
         try {
             if (isMedia) {
                 if (typeof sender.sendMedia !== 'function')
@@ -1076,6 +1456,40 @@ export async function sendViaOutboundChannel(payload, opts = {}, sendOpts = {}) 
                 await sender.sendMedia(tg, mediaKind, mediaSource);
                 return true;
             }
+            const dec = payload.decorations;
+            if (hasDecorations(dec)) {
+                const tgScope = String(tg?.scope ?? '');
+                const effDec = {
+                    ...(dec.keyboard !== undefined ? { keyboard: dec.keyboard } : {}),
+                    ...(tgScope === 'c2c' && Array.isArray(dec.suggestPrompt) && dec.suggestPrompt.length > 0
+                        ? { suggestPrompt: dec.suggestPrompt }
+                        : {}),
+                };
+                if (hasDecorations(effDec)) {
+                    if (typeof sender.sendDecorated === 'function') {
+                        const fgSignal = inBackgroundAls.getStore() === true ? undefined : opts.signal;
+                        await sender.sendDecorated(tg, String(payload.text ?? ''), effDec, fgSignal);
+                        return !isFgAborted();
+                    }
+                    if (effDec.keyboard !== undefined && typeof sender.sendMarkdownWithKeyboard === 'function') {
+                        try {
+                            await sender.sendMarkdownWithKeyboard(tg, String(payload.text ?? ''), effDec.keyboard);
+                            return true;
+                        }
+                        catch (kbErr) {
+                            if (isUncertainNetworkError(kbErr)) {
+                                uncertainErr = true;
+                                return false;
+                            }
+                            if (isFgAborted())
+                                return false;
+                            /* 明确拒绝时降级普通发送 */
+                        }
+                    }
+                }
+            }
+            if (isFgAborted())
+                return false;
             // ★ 2026-11-24（子代理复核 Major）：preferText 让"纯文本"语义走同一条入口；
             //   生产 sender 没有 sendText ⇒ 自动降级到下面的 sendMarkdown。
             if (sendOpts.preferText && typeof sender.sendText === 'function') {
@@ -1092,15 +1506,17 @@ export async function sendViaOutboundChannel(payload, opts = {}, sendOpts = {}) 
             }
             return false;
         }
-        catch {
+        catch (err) {
+            if (isUncertainNetworkError(err))
+                uncertainErr = true;
             return false;
         }
     };
     if (await trySend(passive))
         return true;
-    if (sendOpts.adaptive === false)
+    if (uncertainErr || sendOpts.adaptive === false || isFgAborted())
         return false;
-    return trySend(strip()); // 主动兜底
+    return trySend(strip()); // 仅在明确拒绝且未中止时主动兜底，不确定网络错绝不重发
 }
 // ── ★ issue #135：`ctx.send({ runChain: true })` 的实现 ─────────────────────
 //   「拆条补发」默认绕过出站链（`sendViaOutboundChannel` 是**最终发送**，不跑链），
@@ -1161,8 +1577,17 @@ async function sendTextThroughChain(text, opts, sendOpts) {
     const me = currentExtName();
     if (me)
         skip.add(me);
+    // ★ 2026-12-19：仅已脱钩到 ctx.background() 的子链剥离父链 signal/deadlineMs；
+    //   前台同步调用 ctx.send(..., { runChain: true }) 的子链必须继承父链信号，并在返回与每段发送前复查中止状态。
+    const inBg = inBackgroundAls.getStore() === true;
+    const childOpts = inBg
+        ? (() => {
+            const { signal: _parentSig, deadlineMs: _parentDl, ...rest } = opts;
+            return rest;
+        })()
+        : opts;
     const result = await runChainAls.run({ depth, skip, budget }, () => runOutboundChain(text, {
-        ...opts,
+        ...childOpts,
         phase: 'send',
         // ★ 子链要清掉外层脏上下文：
         //   `segments` 是**外层原文**解析出来的，跟这次补发的 text 不是一回事；
@@ -1171,7 +1596,7 @@ async function sendTextThroughChain(text, opts, sendOpts) {
         segments: parseOutbound(text),
         skipExtensions: [...skip],
     }));
-    if (result.killed)
+    if (result.killed || (!inBg && opts.signal?.aborted))
         return false;
     // ⚠️ 判 `!== undefined` 而不是 `.length`：下游用 `ctx.transform(() => null)` / `[]`
     //   明确丢弃这条时，返回的是 `killed: false, messages: []`。按 length 判会把
@@ -1186,29 +1611,38 @@ async function sendTextThroughChain(text, opts, sendOpts) {
     // 相对路径解析兜底：外层没传 cwd 时回落到本桶配置的（与 ctx.image/ctx.media 同源）
     const mediaCwd = opts.cwd ?? bucketOf(opts.sender)?.cfg.cwd;
     let any = false;
-    for (const body of bodies) {
-        // 统一走 parseOutbound：无媒体时它本就返回单段 `{ type:'text', text: body }`，
-        // 不必再单独判 containsMedia —— 两套判定并存迟早漂移。
-        for (const seg of parseOutbound(body)) {
-            if (seg.type === 'text') {
-                // 过 stripDirectives：去 [RECALL]/[rf:] 残留 + 去首尾空白（与 sendRichOutbound 同口径）
-                const clean = stripDirectives(seg.text);
-                if (clean && (await sendViaOutboundChannel({ text: clean }, opts, chOpts)))
-                    any = true;
-            }
-            else {
-                // `qqbot-media://` 是素材引用协议，不是相对路径 —— 直接当 url 传，
-                // 否则 resolveSource 会把它拼到 cwd 上变成一个不存在的文件路径。忽略大小写。
-                const isMediaRef = /^qqbot-media:\/\//i.test(seg.source);
-                const resolved = isMediaRef
-                    ? { kind: 'url', url: seg.source }
-                    : resolveSource(seg.source, mediaCwd);
-                const payload = resolved.kind === 'url'
-                    ? { url: resolved.url, kind: seg.kind }
-                    : { path: resolved.path, kind: seg.kind };
-                if (await sendViaOutboundChannel(payload, opts, chOpts))
-                    any = true;
-            }
+    const parsedSteps = bodies.flatMap((body) => parseOutbound(body));
+    let lastTextStepIdx = -1;
+    for (let idx = parsedSteps.length - 1; idx >= 0; idx--) {
+        const s = parsedSteps[idx];
+        if (s.type === 'text' && stripDirectives(s.text)) {
+            lastTextStepIdx = idx;
+            break;
+        }
+    }
+    for (let idx = 0; idx < parsedSteps.length; idx++) {
+        if (!inBg && opts.signal?.aborted)
+            break;
+        const seg = parsedSteps[idx];
+        if (seg.type === 'text') {
+            // 过 stripDirectives：去 [RECALL]/[rf:] 残留 + 去首尾空白（与 sendRichOutbound 同口径）
+            const clean = stripDirectives(seg.text);
+            const dec = idx === lastTextStepIdx && result.decorations ? result.decorations : undefined;
+            if (clean && (await sendViaOutboundChannel({ text: clean, ...(dec ? { decorations: dec } : {}) }, childOpts, chOpts)))
+                any = true;
+        }
+        else {
+            // `qqbot-media://` 是素材引用协议，不是相对路径 —— 直接当 url 传，
+            // 否则 resolveSource 会把它拼到 cwd 上变成一个不存在的文件路径。忽略大小写。
+            const isMediaRef = /^qqbot-media:\/\//i.test(seg.source);
+            const resolved = isMediaRef
+                ? { kind: 'url', url: seg.source }
+                : resolveSource(seg.source, mediaCwd);
+            const payload = resolved.kind === 'url'
+                ? { url: resolved.url, kind: seg.kind }
+                : { path: resolved.path, kind: seg.kind };
+            if (await sendViaOutboundChannel(payload, childOpts, chOpts))
+                any = true;
         }
     }
     return any;

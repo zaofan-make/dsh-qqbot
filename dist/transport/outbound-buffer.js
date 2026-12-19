@@ -1,5 +1,6 @@
 import { isExactMediaMarker, splitMediaMarkers } from './rich-media.js';
 import { chunkMarkdownText } from './chunker.js';
+import { isUncertainNetworkError } from '../features/ext-outbound.js';
 import { StreamingWriter } from './streaming-writer.js';
 import { containsRecall, containsMedia, collectRecallIndices, extractRefTag, parseOutbound, stripDirectives, resolveSource, } from './rich-media.js';
 import { stickerPerTurnCtx } from '../features/sticker-gate.js';
@@ -88,17 +89,14 @@ extHook) {
 }
 async function sendRichOutboundNow(bot, target, text, limit, cwd, logError, resolveTarget, chunkTarget, onBlockSent, refLookup, onSendError, extHook) {
     let outboundTexts;
-    // ★★ 出站扩展链（2026-10-16）：先让扩展改 / 杀这条出站，再走原有发送逻辑 ★★
+    let outboundDecorations;
+    // ★★ 出站扩展链（2026-10-16）：先让扩展改 / 杀这条出站 / 挂装饰，再走原有发送逻辑 ★★
     //   · 动态 import：没装扩展时零开销，也避免 transport ↔ features 的循环依赖；
     //   · **绝不阻断出站**：链里任何异常都吞掉、按原文发（宁可不改，也不能把消息弄丢）。
-    //
-    //   ⚠️⚠️ 2026-10-16 事故（主人实测"正文都发不出去 / 第一条就卡"）：
-    //     出站链是**同步挂在发送路径上**的 —— 扩展里一旦有重活（例如给全库 1892 条做向量编码），
-    //     就会把整个 sendRichOutbound await 住 ⇒ **正文根本发不出去**。
-    //     主人的判断是对的：**正文该照发，配图是"后补"的动作**，不该卡在正文前面。
-    //     所以这里加**硬超时**兜底：超时就放弃扩展的改写/配图，照原文发出去。
-    //     （更彻底的做法是把"补发媒体"挪到正文全部发完之后，见 features/ext-outbound.ts 的 TODO。）
+    //   · ★ 2026-12-19：硬超时兜底配合 AbortController 透传 ctx.signal + ctx.deadlineMs，
+    //     超时立即 abort，避免扩展超时后继续发第二条消息。
     if (extHook?.enabled !== false) {
+        let timeoutHandle;
         try {
             const { runOutboundChain } = await import('../features/ext-outbound.js');
             // ★ 2026-10-26 修（外部作者 wuwo1979 用真机日志实测上报）：
@@ -112,10 +110,14 @@ async function sendRichOutboundNow(bot, target, text, limit, cwd, logError, reso
                     return Math.min(30000, Math.round(raw));
                 return 8000;
             })();
+            const extAbort = new AbortController();
+            const extDeadlineMs = Date.now() + EXT_HOOK_TIMEOUT_MS;
             const chain = runOutboundChain(text, {
                 ...(extHook ?? {}),
                 target,
                 sender: bot,
+                signal: extAbort.signal,
+                deadlineMs: extDeadlineMs,
                 // ★★ 2026-11-29（子代理复审 🔴）：**不能写 `logger: extHook?.logger ?? undefined`**。
                 //   那会留下一个**值为 undefined 的 logger 键**，而 runOutboundChain 的合并是
                 //   `{ ...(bucket.cfg.logger ? { logger } : {}), ...opts }` —— opts 排在最后，
@@ -124,9 +126,22 @@ async function sendRichOutboundNow(bot, target, text, limit, cwd, logError, reso
                 //   （只有 turnEnd 那条路是好的，因为它显式传了 logger。）
                 ...(extHook?.logger ? { logger: extHook.logger } : {}),
             });
+            // 防止超时退出 Promise.race 后后台 chain 异常触发 UnhandledPromiseRejection
+            void chain.catch(() => undefined);
             const r = await Promise.race([
                 chain,
-                new Promise((resolve) => setTimeout(() => resolve({ text, killed: false, reason: 'ext-hook-timeout', ran: 0 }), EXT_HOOK_TIMEOUT_MS)),
+                new Promise((resolve) => {
+                    timeoutHandle = setTimeout(() => {
+                        try {
+                            extAbort.abort(new Error('ext-hook-timeout'));
+                        }
+                        catch { /* ignore */ }
+                        resolve({ text, killed: false, reason: 'ext-hook-timeout', ran: 0 });
+                    }, EXT_HOOK_TIMEOUT_MS);
+                    if (typeof timeoutHandle.unref === 'function') {
+                        timeoutHandle.unref();
+                    }
+                }),
             ]);
             if (r.reason === 'ext-hook-timeout') {
                 logError?.(`im-qqbot: 出站扩展链超时(${EXT_HOOK_TIMEOUT_MS}ms)，已放弃改写/配图、按原文发出`);
@@ -143,6 +158,9 @@ async function sendRichOutboundNow(bot, target, text, limit, cwd, logError, reso
                 })();
                 return;
             }
+            if (r.reason !== 'ext-hook-timeout' && r.decorations) {
+                outboundDecorations = r.decorations;
+            }
             if (r.messages) {
                 outboundTexts = r.messages.map((message) => message.text);
                 text = outboundTexts.join('\n');
@@ -152,6 +170,10 @@ async function sendRichOutboundNow(bot, target, text, limit, cwd, logError, reso
         }
         catch (err) {
             logError?.(`im-qqbot: 出站扩展链异常（已按原文发出）: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        finally {
+            if (timeoutHandle !== undefined)
+                clearTimeout(timeoutHandle);
         }
     }
     // 用原始 text 解析(保留 [MEDIA])：媒体段单独发送，文本段各自剔除残留 [RECALL]
@@ -274,7 +296,32 @@ async function sendRichOutboundNow(bot, target, text, limit, cwd, logError, reso
                     }
                     catch { /* ignore */ }
                     try {
-                        await bot.sendMarkdown(tgt, chunk);
+                        const isFinalTextChunk = textIndex === totalTextBlocks;
+                        const effDec = isFinalTextChunk && outboundDecorations
+                            ? {
+                                ...(outboundDecorations.keyboard !== undefined ? { keyboard: outboundDecorations.keyboard } : {}),
+                                ...(tgt.scope === 'c2c' && Array.isArray(outboundDecorations.suggestPrompt) && outboundDecorations.suggestPrompt.length > 0
+                                    ? { suggestPrompt: outboundDecorations.suggestPrompt }
+                                    : {}),
+                            }
+                            : undefined;
+                        const hasEffDec = !!(effDec && (effDec.keyboard !== undefined || (effDec.suggestPrompt && effDec.suggestPrompt.length > 0)));
+                        if (hasEffDec && typeof bot.sendDecorated === 'function') {
+                            await bot.sendDecorated(tgt, chunk, effDec);
+                        }
+                        else if (hasEffDec && effDec.keyboard !== undefined && typeof bot.sendMarkdownWithKeyboard === 'function') {
+                            try {
+                                await bot.sendMarkdownWithKeyboard(tgt, chunk, effDec.keyboard);
+                            }
+                            catch (kbErr) {
+                                if (isUncertainNetworkError(kbErr))
+                                    throw kbErr;
+                                await bot.sendMarkdown(tgt, chunk);
+                            }
+                        }
+                        else {
+                            await bot.sendMarkdown(tgt, chunk);
+                        }
                         sentStat.ok += 1;
                         onBlockSent?.(chunk, tgt);
                     }

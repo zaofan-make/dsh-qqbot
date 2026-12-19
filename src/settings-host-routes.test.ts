@@ -185,4 +185,114 @@ describe('QQBot settings host routes', () => {
 
     writeFileSync(join(profile, 'cordis.patch.yml'), '[]\n');
   });
+
+  it('masks secret:true on ext-panel and sensitive keys (including nested) on ext-config, preserving real values and returning 409 on missing/broken mask writeback', async () => {
+    const workDir = join(root, 'bot-secret-ws');
+    const botRoot = join(workDir, 'dshqqbot');
+    const outDir = join(botRoot, '.qqbot-extensions', 'outbound');
+    const cfgDir = join(botRoot, '.qqbot-extensions', '.state', 'ext-config');
+    mkdirSync(outDir, { recursive: true });
+    mkdirSync(cfgDir, { recursive: true });
+
+    writeFileSync(join(outDir, 'secret_demo.mjs'), [
+      'export const qqbotSettingsPage = {',
+      '  title: "Secret Demo",',
+      '  schema: [',
+      '    { key: "plainCred", label: "凭据", type: "text", secret: true },',
+      '    { key: "apiKey", label: "API Key", type: "text", secret: true },',
+      '    { key: "normalLabel", label: "说明", type: "text" },',
+      '  ],',
+      '};',
+      'export default async function () {}',
+    ].join('\n'), 'utf8');
+
+    const cfgPath = join(cfgDir, 'secret_demo.json');
+    writeFileSync(cfgPath, JSON.stringify({
+      plainCred: 'sk-alpha-111',
+      apiKey: 'sk-beta-222',
+      normalLabel: 'hello-world',
+      llm: { apiKey: 'sk-nested-333', model: 'deepseek-chat' },
+      token: { value: 'tk-parent-444', items: ['tk-arr-555'] },
+    }, null, 2), 'utf8');
+
+    // 1. GET /ext-panel 遮蔽 schema.secret:true 与敏感键名（含嵌套），普通字段明文返回
+    const epGet = await request(
+      'GET',
+      `/api/qqbot-settings/ext-panel?kind=outbound&file=secret_demo.mjs&cwd=${encodeURIComponent(workDir)}`,
+    );
+    expect(epGet.status).toBe(200);
+    expect(epGet.body.ok).toBe(true);
+    expect(epGet.body.values).toEqual({
+      plainCred: '********',
+      apiKey: '********',
+      normalLabel: 'hello-world',
+      llm: { apiKey: '********', model: 'deepseek-chat' },
+      token: { value: '********', items: ['********'] },
+    });
+
+    // 2. POST /ext-panel 回传掩码保留磁盘真值并更新普通字段
+    const epPost = await request('POST', '/api/qqbot-settings/ext-panel', {
+      kind: 'outbound',
+      file: 'secret_demo.mjs',
+      cwd: workDir,
+      values: {
+        plainCred: '********',
+        apiKey: '********',
+        normalLabel: 'panel-label',
+        llm: { apiKey: '********', model: 'deepseek-reasoner' },
+        token: { value: '********', items: ['********'] },
+      },
+    });
+    expect(epPost.status).toBe(200);
+    const savedPanel = JSON.parse(await import('node:fs').then((fs) => fs.readFileSync(cfgPath, 'utf8')));
+    expect(savedPanel).toEqual({
+      plainCred: 'sk-alpha-111',
+      apiKey: 'sk-beta-222',
+      normalLabel: 'panel-label',
+      llm: { apiKey: 'sk-nested-333', model: 'deepseek-reasoner' },
+      token: { value: 'tk-parent-444', items: ['tk-arr-555'] },
+    });
+
+    // 3. GET / POST /ext-config 遮蔽敏感键名（含嵌套）且写回保真
+    const ecGet = await request(
+      'GET',
+      `/api/qqbot-settings/ext-config?id=secret_demo&scope=data&dataRoot=${encodeURIComponent(botRoot)}`,
+    );
+    expect(ecGet.status).toBe(200);
+    expect(ecGet.body.config.apiKey).toBe('********');
+    expect(ecGet.body.config.llm).toEqual({ apiKey: '********', model: 'deepseek-reasoner' });
+    expect(ecGet.body.config.token).toEqual({ value: '********', items: ['********'] });
+    expect(ecGet.body.config.normalLabel).toBe('panel-label');
+
+    const ecPost = await request('POST', '/api/qqbot-settings/ext-config', {
+      id: 'secret_demo',
+      scope: 'data',
+      dataRoot: botRoot,
+      patch: { apiKey: '********', normalLabel: 'card-label', llm: { apiKey: '********', model: 'gpt-5' } },
+    });
+    expect(ecPost.status).toBe(200);
+    expect(ecPost.body.config.apiKey).toBe('********');
+    expect(ecPost.body.config.normalLabel).toBe('card-label');
+    const savedCard = JSON.parse(await import('node:fs').then((fs) => fs.readFileSync(cfgPath, 'utf8')));
+    expect(savedCard.apiKey).toBe('sk-beta-222');
+    expect(savedCard.llm).toEqual({ apiKey: 'sk-nested-333', model: 'gpt-5' });
+
+    // 4. fail-closed 409：对不存在的键或损坏的 JSON 文件提交掩码时拒绝写入
+    const missingMask = await request('POST', '/api/qqbot-settings/ext-config', {
+      id: 'secret_demo',
+      scope: 'data',
+      dataRoot: botRoot,
+      patch: { neverExistedSecret: '********' },
+    });
+    expect(missingMask.status).toBe(409);
+
+    writeFileSync(cfgPath, '{not-valid-json', 'utf8');
+    const corruptMask = await request('POST', '/api/qqbot-settings/ext-panel', {
+      kind: 'outbound',
+      file: 'secret_demo.mjs',
+      cwd: workDir,
+      values: { apiKey: '********', normalLabel: 'x' },
+    });
+    expect(corruptMask.status).toBe(409);
+  });
 });

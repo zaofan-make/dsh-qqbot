@@ -6866,6 +6866,102 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
   function extCfgSafeId(extId) {
     return String(extId || '').trim().replace(/[^a-zA-Z0-9_\-]/g, '');
   }
+  const EXT_SECRET_KEY_RE = /secret|token|password|apikey|api_key|_key$/i;
+  const isPlainCfgObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+  const SAFE_CFG_KEY = (k) => k !== '__proto__' && k !== 'constructor' && k !== 'prototype';
+  const MAX_CFG_DEPTH = 32;
+
+  function redactExtConfigObj(rawObj, secKeys) {
+    const isSensitiveKey = (keyName, dotPath) => (
+      (keyName && ((secKeys && secKeys.has(keyName)) || EXT_SECRET_KEY_RE.test(keyName)))
+      || (dotPath && secKeys && secKeys.has(dotPath))
+    );
+    const walk = (val, keyName, dotPath, parentSensitive, depth) => {
+      const curSec = parentSensitive || isSensitiveKey(keyName, dotPath);
+      if (typeof val === 'string') {
+        return (val.length > 0 && curSec) ? SECRET_MASK : val;
+      }
+      if (val === null || typeof val !== 'object') return val;
+      if (depth >= MAX_CFG_DEPTH) return SECRET_MASK;
+      if (Array.isArray(val)) {
+        return val.map((item) => {
+          if (typeof item === 'string') return (item.length > 0 && curSec) ? SECRET_MASK : item;
+          if (item && typeof item === 'object') return walk(item, '', dotPath, curSec, depth + 1);
+          return item;
+        });
+      }
+      const out = {};
+      for (const [k, v] of Object.entries(val)) {
+        if (!SAFE_CFG_KEY(k)) continue;
+        const nextDot = dotPath ? `${dotPath}.${k}` : k;
+        out[k] = walk(v, k, nextDot, curSec, depth + 1);
+      }
+      return out;
+    };
+    if (!isPlainCfgObj(rawObj)) return {};
+    return walk(rawObj, '', '', false, 0);
+  }
+
+  function prepareSecretPreservingWrite(cfgPath, submittedObj, isPatch) {
+    let prev = null;
+    let prevReadOk = true;
+    if (existsSync(cfgPath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(cfgPath, 'utf8'));
+        if (isPlainCfgObj(parsed)) prev = parsed;
+        else prevReadOk = false;
+      } catch {
+        prevReadOk = false;
+      }
+    }
+    const ERR_UNREADABLE = { ok: false, status: 409, error: '原配置文件不可读，拒绝覆盖已保存的密钥，请检查配置或刷新后重试' };
+    const ERR_MISSING = { ok: false, status: 409, error: '原配置中找不到该密钥，拒绝写入掩码，请刷新后重新填写' };
+
+    const resolveValue = (prevVal, hasPrevKey, subVal, mergeObjWithPrev, depth) => {
+      if (subVal === SECRET_MASK) {
+        if (!prevReadOk) return ERR_UNREADABLE;
+        if (!hasPrevKey) return ERR_MISSING;
+        return { ok: true, value: prevVal };
+      }
+      if (depth >= MAX_CFG_DEPTH || subVal === null || typeof subVal !== 'object') {
+        return { ok: true, value: subVal };
+      }
+      if (Array.isArray(subVal)) {
+        const prevArr = Array.isArray(prevVal) ? prevVal : null;
+        const nextArr = [];
+        for (let idx = 0; idx < subVal.length; idx++) {
+          const hasPrevItem = Boolean(prevArr && idx < prevArr.length);
+          const r = resolveValue(hasPrevItem ? prevArr[idx] : undefined, hasPrevItem, subVal[idx], false, depth + 1);
+          if (!r.ok) return r;
+          nextArr.push(r.value);
+        }
+        return { ok: true, value: nextArr };
+      }
+      if (isPlainCfgObj(subVal)) {
+        const prevObj = isPlainCfgObj(prevVal) ? prevVal : null;
+        const nextObj = {};
+        if (mergeObjWithPrev && prevObj) {
+          for (const [pk, pv] of Object.entries(prevObj)) {
+            if (!SAFE_CFG_KEY(pk)) continue;
+            nextObj[pk] = pv;
+          }
+        }
+        for (const [k, v] of Object.entries(subVal)) {
+          if (!SAFE_CFG_KEY(k)) continue;
+          const hasPrev = Boolean(prevObj && Object.prototype.hasOwnProperty.call(prevObj, k));
+          const r = resolveValue(hasPrev ? prevObj[k] : undefined, hasPrev, v, false, depth + 1);
+          if (!r.ok) return r;
+          nextObj[k] = r.value;
+        }
+        return { ok: true, value: nextObj };
+      }
+      return { ok: true, value: subVal };
+    };
+
+    const res = resolveValue(prev, Boolean(prev), isPlainCfgObj(submittedObj) ? submittedObj : {}, isPatch, 0);
+    if (!res.ok) return res;
+    return { ok: true, data: res.value };
+  }
   function extCfgPathOf(scope, cwd, extId, explicitRoot) {
     const safe = extCfgSafeId(extId);
     if (!safe) return '';
@@ -6889,7 +6985,7 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
       if (!p) return writeJson(res, 200, { ok: false, reason: '推不出路径（id 非法或缺 dataRoot）' });
       let config = {};
       try { if (existsSync(p)) config = JSON.parse(readFileSync(p, 'utf8')) || {}; } catch { config = {}; }
-      return writeJson(res, 200, { ok: true, id, scope, path: p, config });
+      return writeJson(res, 200, { ok: true, id, scope, path: p, config: redactExtConfigObj(config) });
     } catch (e) {
       return writeJson(res, 200, { ok: false, reason: e instanceof Error ? e.message : String(e) });
     }
@@ -6906,15 +7002,14 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
     try {
       const p = extCfgPathOf(scope, cwd, id, explicitRoot);
       if (!p) return writeJson(res, 200, { ok: false, reason: '推不出路径（id 非法或缺 dataRoot）' });
-      let cur = {};
-      try { if (existsSync(p)) cur = JSON.parse(readFileSync(p, 'utf8')) || {}; } catch { cur = {}; }
-      // 浅合并（够用；扩展要嵌套就自己整份写回）
-      const next = Object.assign({}, cur, patch);
+      const prep = prepareSecretPreservingWrite(p, patch, true);
+      if (!prep.ok) return writeJson(res, prep.status || 409, { ok: false, reason: prep.error, error: prep.error });
+      const next = prep.data;
       mkdirSync(dirname(p), { recursive: true });
       // 写前备份一份，出问题能捞回来
       try { if (existsSync(p)) writeFileSync(p + '.bak-' + Date.now(), readFileSync(p)); } catch { /* ignore */ }
       writeFileSync(p, JSON.stringify(next, null, 2), 'utf8');
-      return writeJson(res, 200, { ok: true, id, scope, path: p, config: next });
+      return writeJson(res, 200, { ok: true, id, scope, path: p, config: redactExtConfigObj(next) });
     } catch (e) {
       return writeJson(res, 200, { ok: false, reason: e instanceof Error ? e.message : String(e) });
     }
@@ -7323,7 +7418,7 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
     }
   });
 
-  /** 扩展配置文件路径 */
+  /** 扩展配置文件路径（ext-panel 与 ext-outbound.ts sanitizeExtConfigId 同口径：保留中文，其余非安全字符转下划线） */
   function extConfigPath(dataRoot, extId) {
     const safe = String(extId || '').replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5]/g, '_');
     if (!safe) return '';
@@ -7751,30 +7846,43 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
       }
 
       const extId = String(file).replace(/\.(mjs|js|cjs)$/i, '');
+      const secretKeysOf = (pg) => new Set(
+        (Array.isArray(pg?.schema) ? pg.schema : [])
+          .filter((f) => f && f.secret === true && typeof f.key === 'string' && f.key)
+          .map((f) => f.key),
+      );
 
       if (req.method === 'GET') {
         const page = await readExtSettingsPage(abs);
+        const pageValid = Boolean(page && !page._err && !page._miss && Array.isArray(page.schema) && page.schema.length > 0);
         // 当前值
         let current = {};
         const cfgPath = extConfigPath(dataRoot, extId);
         try { if (cfgPath && existsSync(cfgPath)) current = JSON.parse(readFileSync(cfgPath, 'utf8')); } catch { current = {}; }
+        // ★ 2026-12-19（fail-closed）：
+        //   · 正常解析出 schema → 仅对 secret:true 及敏感键名回显掩码；
+        //   · schema 解析失败/缺失 → 绝不下发明文值，直接返回空对象 values: {}（前端也不会渲染表单）。
+        const secKeys = secretKeysOf(page);
+        const respValues = pageValid ? redactExtConfigObj(current, secKeys) : {};
         return writeJson(res, 200, {
           ok: true,
           extId,
           foundAt: abs,
           file: abs,
           page: page || { title: '', desc: '', schema: [] },
-          values: current,
+          values: respValues,
           configPath: cfgPath,
         });
       }
 
-      // POST：写回
+      // POST：写回（不依赖重新解析/import 扩展源码；遇到 SECRET_MASK 必须能在磁盘原配置中核验并保留原值，否则 fail-closed 拒写）
       const cfgPath = extConfigPath(dataRoot, extId);
       if (!cfgPath) return writeJson(res, 400, { error: 'extId 不合法' });
+      const prep = prepareSecretPreservingWrite(cfgPath, values, false);
+      if (!prep.ok) return writeJson(res, prep.status || 409, { ok: false, error: prep.error });
       try {
         mkdirSync(dirname(cfgPath), { recursive: true });
-        writeFileSync(cfgPath, JSON.stringify(values, null, 2), 'utf8');
+        writeFileSync(cfgPath, JSON.stringify(prep.data, null, 2), 'utf8');
       } catch (e) {
         return writeJson(res, 500, { error: '写入失败: ' + String((e && e.message) || e) });
       }

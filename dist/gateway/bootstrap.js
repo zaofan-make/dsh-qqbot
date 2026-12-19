@@ -7,7 +7,7 @@ import { handleInbound, createOutboundHandler } from '../transport/index.js';
 import { parseStreamFrame } from '../transport/events.js';
 import { setMaterialTargetFactory, rewriteLocalMarkdownImages, markdownImagesToPlainPlaceholder, stripMediaImageMarkers } from '../features/md-media-rewrite.js';
 import { resolveAutoRecall } from '../features/auto-recall.js';
-import { registerOutboundOwner, setOutboundLastCtxFallback, setOutboundSender } from '../features/ext-outbound.js';
+import { isUncertainNetworkError, registerOutboundOwner, setOutboundLastCtxFallback, setOutboundSender } from '../features/ext-outbound.js';
 import { buildUserAgent } from '../shared/index.js';
 import { setupMiddlewares } from './middleware-setup.js';
 import { configureDiag, diagWrite } from '../shared/diag.js';
@@ -835,6 +835,157 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             const resp = (await bot.send({ target, msgType: 2, markdown: { content }, keyboard: keyboard }));
             pushSent(target, resp?.id);
             return resp;
+        },
+        sendDecorated: async (target, content, decorations, signal) => {
+            // ★ 2026-12-19：一等公民出站装饰发送（keyboard + suggest_prompt）。
+            //   · 复用 rewriteLocalMarkdownImages() 预处理扩展 rewrite() 新增的本地 Markdown 图片；
+            //   · suggest_prompt 仅单聊(c2c)有效并防呆归一化（≤3 条、≤20 码点、非空去重）；群聊自动剥离；
+            //   · 普通文本首发保留原字符（只做图片路径脱敏），仅 Markdown→纯文本降级时走 toPlainText；
+            //   · 降级优先保留被动 msgId 锚点避免误烧主动配额；不确定超时/断网错（含 undici cause）绝不重试；
+            //   · 可选传入前台 AbortSignal：硬超时后立即停止内部降级/兜底重发，后台任务不传保持原降级行为。
+            if (signal?.aborted)
+                return undefined;
+            let rawText = String(content || '');
+            const hasKeyboard = decorations.keyboard !== undefined;
+            const suggestPrompt = (() => {
+                if (target.scope !== 'c2c' || !Array.isArray(decorations.suggestPrompt))
+                    return undefined;
+                const out = [];
+                const seen = new Set();
+                for (const item of decorations.suggestPrompt) {
+                    const s = String(item?.text ?? '').replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+                    if (!s)
+                        continue;
+                    const clipped = Array.from(s).slice(0, 20).join('').trim();
+                    if (!clipped || seen.has(clipped))
+                        continue;
+                    seen.add(clipped);
+                    out.push({ text: clipped });
+                    if (out.length >= 3)
+                        break;
+                }
+                return out.length > 0 ? out : undefined;
+            })();
+            if (!hasKeyboard && !suggestPrompt) {
+                return sender.sendMarkdown(target, rawText);
+            }
+            if (rawText.indexOf('![') >= 0) {
+                try {
+                    const ga = manager.groupAdmin ?? manager.mediaApi;
+                    if (ga)
+                        rawText = await rewriteLocalMarkdownImages(rawText, { apiCall: ga.apiCall.bind(ga) });
+                }
+                catch { /* 上传失败保留原样，后续由 stripMediaImageMarkers / markdownImagesToPlainPlaceholder 脱敏 */ }
+            }
+            const refId = target.referenceMessageId;
+            const messageReference = refId ? { message_id: refId } : undefined;
+            const activeTarget = { scope: target.scope, targetId: target.targetId };
+            const hasAnchor = !!(target.msgId || target.eventId);
+            const sendOnce = async (tg, useMd, withKb, withSp, stripMdToPlain) => {
+                if (signal?.aborted)
+                    return undefined;
+                const extra = withSp && suggestPrompt ? { suggest_prompt: suggestPrompt } : undefined;
+                const plainContent = stripMdToPlain
+                    ? (toPlainText(markdownImagesToPlainPlaceholder(rawText)) || markdownImagesToPlainPlaceholder(rawText))
+                    : markdownImagesToPlainPlaceholder(rawText);
+                const body = useMd
+                    ? {
+                        target: tg,
+                        msgType: 2,
+                        markdown: { content: stripMediaImageMarkers(rawText) },
+                        ...(withKb ? { keyboard: decorations.keyboard } : {}),
+                        ...(extra ? { extra } : {}),
+                        ...(messageReference && tg === target ? { messageReference } : {}),
+                    }
+                    : {
+                        target: tg,
+                        msgType: 0,
+                        content: plainContent,
+                        ...(extra ? { extra } : {}),
+                        ...(messageReference && tg === target ? { messageReference } : {}),
+                    };
+                const resp = (await bot.send(body));
+                pushSent(tg, resp?.id, rawText);
+                return resp;
+            };
+            const wantMd = hasKeyboard || hasMarkdownSyntax(rawText);
+            if (signal?.aborted)
+                return undefined;
+            try {
+                return await sendOnce(target, wantMd, hasKeyboard, !!suggestPrompt, false);
+            }
+            catch (err1) {
+                if (isUncertainNetworkError(err1))
+                    throw err1;
+                if (signal?.aborted)
+                    return undefined;
+                const firstErr = err1 instanceof Error ? err1.message : String(err1);
+                maybeDowngradeAutoHighQuota(target, firstErr);
+                logger.warn(`带装饰出站失败(${wantMd ? 'md' : 'text'}): ${firstErr}`);
+                diagWrite('qqbot-send-diag', `[${new Date().toISOString()}] sendDecorated 失败: scope=${target.scope} target=${String(target.targetId ?? '').slice(0, 12)}… kb=${hasKeyboard} sp=${suggestPrompt?.length ?? 0} err=${firstErr}`);
+                // ① 先在保留被动锚点的前提下做形态降级（避免无 MD 权限或气泡被拒时误烧稀缺的主动配额）
+                if (!hasKeyboard && suggestPrompt && wantMd) {
+                    if (signal?.aborted)
+                        return undefined;
+                    try {
+                        return await sendOnce(target, false, false, true, true);
+                    }
+                    catch (errPlainPassive) {
+                        if (isUncertainNetworkError(errPlainPassive))
+                            throw errPlainPassive;
+                    }
+                }
+                if (hasKeyboard && suggestPrompt) {
+                    if (signal?.aborted)
+                        return undefined;
+                    try {
+                        return await sendOnce(target, true, true, false, false);
+                    }
+                    catch (errKbPassive) {
+                        if (isUncertainNetworkError(errKbPassive))
+                            throw errKbPassive;
+                    }
+                }
+                // ② 被动锚点可能已失效 → 摘锚点转主动重试完整装饰及形态降级
+                if (hasAnchor) {
+                    if (signal?.aborted)
+                        return undefined;
+                    try {
+                        return await sendOnce(activeTarget, wantMd, hasKeyboard, !!suggestPrompt, false);
+                    }
+                    catch (errAct) {
+                        if (isUncertainNetworkError(errAct))
+                            throw errAct;
+                        logger.warn(`带装饰转主动仍失败: ${errAct instanceof Error ? errAct.message : String(errAct)}`);
+                    }
+                    if (!hasKeyboard && suggestPrompt && wantMd) {
+                        if (signal?.aborted)
+                            return undefined;
+                        try {
+                            return await sendOnce(activeTarget, false, false, true, true);
+                        }
+                        catch (errPlainAct) {
+                            if (isUncertainNetworkError(errPlainAct))
+                                throw errPlainAct;
+                        }
+                    }
+                    if (hasKeyboard && suggestPrompt) {
+                        if (signal?.aborted)
+                            return undefined;
+                        try {
+                            return await sendOnce(activeTarget, true, true, false, false);
+                        }
+                        catch (errKbAct) {
+                            if (isUncertainNetworkError(errKbAct))
+                                throw errKbAct;
+                        }
+                    }
+                }
+                // ③ 最终兜底：回落正常 sendMarkdown（完整降级链，绝不丢正文；已中止则不再补发）
+                if (signal?.aborted)
+                    return undefined;
+                return sender.sendMarkdown(target, rawText);
+            }
         },
         // ★ M8：SDK 1.1.0 `openStream` 要求 C2C + `target.msgId`，且 `eventId` 读的是顶层 `opts.eventId`（不是 `opts.target.eventId`）
         // ★★ 4.1（第十七版修正）：**流式消息也要登记进 `sentByPeer`** ——

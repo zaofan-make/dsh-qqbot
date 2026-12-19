@@ -8,7 +8,7 @@ import type { SessionRecord } from '../session/index.js';
 import { isExactMediaMarker, splitMediaMarkers } from './rich-media.js';
 import type { Logger, ReplyTarget } from '../types.js';
 import { chunkMarkdownText } from './chunker.js';
-import type { OutboundCtx } from '../features/ext-outbound.js';
+import { isUncertainNetworkError, type OutboundCtx, type OutboundDecorations, type OutboundSessionModel } from '../features/ext-outbound.js';
 import { StreamingWriter } from './streaming-writer.js';
 import {
   containsRecall,
@@ -52,6 +52,16 @@ export interface QQBotSender {
     target: ReplyTarget,
     content: string,
     keyboard: unknown,
+  ): Promise<unknown>;
+  /**
+   * ★ 2026-12-19：发送带出站扩展装饰（`keyboard` / `suggest_prompt`）的消息。
+   * 可选：未实现的旧 mock / 自定义 sender 自动回落 `sendMarkdownWithKeyboard` 或 `sendMarkdown`。
+   */
+  sendDecorated?(
+    target: ReplyTarget,
+    content: string,
+    decorations: OutboundDecorations,
+    signal?: AbortSignal,
   ): Promise<unknown>;
   /**
    * 发**图文卡片**（官方 20261021 新增 msg_type=8）。
@@ -153,6 +163,8 @@ export interface OutboundExtHook {
   outboundMode?: string;
   /** 主人 openid 白名单 */
   owners?: string[];
+  /** ★ 2026-12-19：当前会话实际生效的模型只读快照 */
+  sessionModel?: OutboundSessionModel;
   /** 插件自己的 cordis Context（扩展的 kernel） */
   kernel?: unknown;
   /** 带 token 的官方 API 调用 */
@@ -239,17 +251,14 @@ async function sendRichOutboundNow(
   extHook?: Parameters<typeof sendRichOutbound>[11],
 ): Promise<void> {
   let outboundTexts: string[] | undefined;
-  // ★★ 出站扩展链（2026-10-16）：先让扩展改 / 杀这条出站，再走原有发送逻辑 ★★
+  let outboundDecorations: OutboundDecorations | undefined;
+  // ★★ 出站扩展链（2026-10-16）：先让扩展改 / 杀这条出站 / 挂装饰，再走原有发送逻辑 ★★
   //   · 动态 import：没装扩展时零开销，也避免 transport ↔ features 的循环依赖；
   //   · **绝不阻断出站**：链里任何异常都吞掉、按原文发（宁可不改，也不能把消息弄丢）。
-  //
-  //   ⚠️⚠️ 2026-10-16 事故（主人实测"正文都发不出去 / 第一条就卡"）：
-  //     出站链是**同步挂在发送路径上**的 —— 扩展里一旦有重活（例如给全库 1892 条做向量编码），
-  //     就会把整个 sendRichOutbound await 住 ⇒ **正文根本发不出去**。
-  //     主人的判断是对的：**正文该照发，配图是"后补"的动作**，不该卡在正文前面。
-  //     所以这里加**硬超时**兜底：超时就放弃扩展的改写/配图，照原文发出去。
-  //     （更彻底的做法是把"补发媒体"挪到正文全部发完之后，见 features/ext-outbound.ts 的 TODO。）
+  //   · ★ 2026-12-19：硬超时兜底配合 AbortController 透传 ctx.signal + ctx.deadlineMs，
+  //     超时立即 abort，避免扩展超时后继续发第二条消息。
   if (extHook?.enabled !== false) {
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
     try {
       const { runOutboundChain } = await import('../features/ext-outbound.js');
       // ★ 2026-10-26 修（外部作者 wuwo1979 用真机日志实测上报）：
@@ -262,10 +271,14 @@ async function sendRichOutboundNow(
         if (Number.isFinite(raw) && raw >= 500) return Math.min(30000, Math.round(raw));
         return 8000;
       })();
+      const extAbort = new AbortController();
+      const extDeadlineMs = Date.now() + EXT_HOOK_TIMEOUT_MS;
       const chain = runOutboundChain(text, {
         ...(extHook ?? {}),
         target,
         sender: bot,
+        signal: extAbort.signal,
+        deadlineMs: extDeadlineMs,
         // ★★ 2026-11-29（子代理复审 🔴）：**不能写 `logger: extHook?.logger ?? undefined`**。
       //   那会留下一个**值为 undefined 的 logger 键**，而 runOutboundChain 的合并是
       //   `{ ...(bucket.cfg.logger ? { logger } : {}), ...opts }` —— opts 排在最后，
@@ -274,14 +287,19 @@ async function sendRichOutboundNow(
       //   （只有 turnEnd 那条路是好的，因为它显式传了 logger。）
     ...(extHook?.logger ? { logger: extHook.logger as never } : {}),
       });
+      // 防止超时退出 Promise.race 后后台 chain 异常触发 UnhandledPromiseRejection
+      void chain.catch(() => undefined);
       const r = await Promise.race([
         chain,
-        new Promise<Awaited<ReturnType<typeof runOutboundChain>>>((resolve) =>
-          setTimeout(
-            () => resolve({ text, killed: false, reason: 'ext-hook-timeout', ran: 0 }),
-            EXT_HOOK_TIMEOUT_MS,
-          ),
-        ),
+        new Promise<Awaited<ReturnType<typeof runOutboundChain>>>((resolve) => {
+          timeoutHandle = setTimeout(() => {
+            try { extAbort.abort(new Error('ext-hook-timeout')); } catch { /* ignore */ }
+            resolve({ text, killed: false, reason: 'ext-hook-timeout', ran: 0 });
+          }, EXT_HOOK_TIMEOUT_MS);
+          if (typeof (timeoutHandle as { unref?: () => void }).unref === 'function') {
+            (timeoutHandle as { unref: () => void }).unref();
+          }
+        }),
       ]);
       if (r.reason === 'ext-hook-timeout') {
         logError?.(`im-qqbot: 出站扩展链超时(${EXT_HOOK_TIMEOUT_MS}ms)，已放弃改写/配图、按原文发出`);
@@ -297,12 +315,17 @@ async function sendRichOutboundNow(
         })();
         return;
       }
+      if (r.reason !== 'ext-hook-timeout' && r.decorations) {
+        outboundDecorations = r.decorations;
+      }
       if (r.messages) {
         outboundTexts = r.messages.map((message) => message.text);
         text = outboundTexts.join('\n');
       } else if (typeof r.text === 'string' && r.text !== text) text = r.text;
     } catch (err) {
       logError?.(`im-qqbot: 出站扩展链异常（已按原文发出）: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
     }
   }
   // 用原始 text 解析(保留 [MEDIA])：媒体段单独发送，文本段各自剔除残留 [RECALL]
@@ -405,7 +428,28 @@ async function sendRichOutboundNow(
           // "是不是有人在接她的话" —— 内存级, 不落盘, 失败也不影响发送
           try { if (tgt.scope === 'group') rememberBotReply(tgt.targetId, chunk); } catch { /* ignore */ }
           try {
-            await bot.sendMarkdown(tgt, chunk);
+            const isFinalTextChunk = textIndex === totalTextBlocks;
+            const effDec: OutboundDecorations | undefined = isFinalTextChunk && outboundDecorations
+              ? {
+                  ...(outboundDecorations.keyboard !== undefined ? { keyboard: outboundDecorations.keyboard } : {}),
+                  ...(tgt.scope === 'c2c' && Array.isArray(outboundDecorations.suggestPrompt) && outboundDecorations.suggestPrompt.length > 0
+                    ? { suggestPrompt: outboundDecorations.suggestPrompt }
+                    : {}),
+                }
+              : undefined;
+            const hasEffDec = !!(effDec && (effDec.keyboard !== undefined || (effDec.suggestPrompt && effDec.suggestPrompt.length > 0)));
+            if (hasEffDec && typeof bot.sendDecorated === 'function') {
+              await bot.sendDecorated(tgt, chunk, effDec!);
+            } else if (hasEffDec && effDec!.keyboard !== undefined && typeof bot.sendMarkdownWithKeyboard === 'function') {
+              try {
+                await bot.sendMarkdownWithKeyboard(tgt, chunk, effDec!.keyboard);
+              } catch (kbErr) {
+                if (isUncertainNetworkError(kbErr)) throw kbErr;
+                await bot.sendMarkdown(tgt, chunk);
+              }
+            } else {
+              await bot.sendMarkdown(tgt, chunk);
+            }
             sentStat.ok += 1;
             onBlockSent?.(chunk, tgt);
           } catch (err) {
