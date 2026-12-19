@@ -836,12 +836,15 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             pushSent(target, resp?.id);
             return resp;
         },
-        sendDecorated: async (target, content, decorations) => {
+        sendDecorated: async (target, content, decorations, signal) => {
             // ★ 2026-12-19：一等公民出站装饰发送（keyboard + suggest_prompt）。
             //   · 复用 rewriteLocalMarkdownImages() 预处理扩展 rewrite() 新增的本地 Markdown 图片；
             //   · suggest_prompt 仅单聊(c2c)有效并防呆归一化（≤3 条、≤20 码点、非空去重）；群聊自动剥离；
             //   · 普通文本首发保留原字符（只做图片路径脱敏），仅 Markdown→纯文本降级时走 toPlainText；
-            //   · 降级优先保留被动 msgId 锚点避免误烧主动配额；不确定超时/断网错（含 undici cause）绝不重试。
+            //   · 降级优先保留被动 msgId 锚点避免误烧主动配额；不确定超时/断网错（含 undici cause）绝不重试；
+            //   · 可选传入前台 AbortSignal：硬超时后立即停止内部降级/兜底重发，后台任务不传保持原降级行为。
+            if (signal?.aborted)
+                return undefined;
             let rawText = String(content || '');
             const hasKeyboard = decorations.keyboard !== undefined;
             const suggestPrompt = (() => {
@@ -879,6 +882,8 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
             const activeTarget = { scope: target.scope, targetId: target.targetId };
             const hasAnchor = !!(target.msgId || target.eventId);
             const sendOnce = async (tg, useMd, withKb, withSp, stripMdToPlain) => {
+                if (signal?.aborted)
+                    return undefined;
                 const extra = withSp && suggestPrompt ? { suggest_prompt: suggestPrompt } : undefined;
                 const plainContent = stripMdToPlain
                     ? (toPlainText(markdownImagesToPlainPlaceholder(rawText)) || markdownImagesToPlainPlaceholder(rawText))
@@ -904,18 +909,24 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                 return resp;
             };
             const wantMd = hasKeyboard || hasMarkdownSyntax(rawText);
+            if (signal?.aborted)
+                return undefined;
             try {
                 return await sendOnce(target, wantMd, hasKeyboard, !!suggestPrompt, false);
             }
             catch (err1) {
                 if (isUncertainNetworkError(err1))
                     throw err1;
+                if (signal?.aborted)
+                    return undefined;
                 const firstErr = err1 instanceof Error ? err1.message : String(err1);
                 maybeDowngradeAutoHighQuota(target, firstErr);
                 logger.warn(`带装饰出站失败(${wantMd ? 'md' : 'text'}): ${firstErr}`);
                 diagWrite('qqbot-send-diag', `[${new Date().toISOString()}] sendDecorated 失败: scope=${target.scope} target=${String(target.targetId ?? '').slice(0, 12)}… kb=${hasKeyboard} sp=${suggestPrompt?.length ?? 0} err=${firstErr}`);
                 // ① 先在保留被动锚点的前提下做形态降级（避免无 MD 权限或气泡被拒时误烧稀缺的主动配额）
                 if (!hasKeyboard && suggestPrompt && wantMd) {
+                    if (signal?.aborted)
+                        return undefined;
                     try {
                         return await sendOnce(target, false, false, true, true);
                     }
@@ -925,6 +936,8 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                     }
                 }
                 if (hasKeyboard && suggestPrompt) {
+                    if (signal?.aborted)
+                        return undefined;
                     try {
                         return await sendOnce(target, true, true, false, false);
                     }
@@ -935,6 +948,8 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                 }
                 // ② 被动锚点可能已失效 → 摘锚点转主动重试完整装饰及形态降级
                 if (hasAnchor) {
+                    if (signal?.aborted)
+                        return undefined;
                     try {
                         return await sendOnce(activeTarget, wantMd, hasKeyboard, !!suggestPrompt, false);
                     }
@@ -944,6 +959,8 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                         logger.warn(`带装饰转主动仍失败: ${errAct instanceof Error ? errAct.message : String(errAct)}`);
                     }
                     if (!hasKeyboard && suggestPrompt && wantMd) {
+                        if (signal?.aborted)
+                            return undefined;
                         try {
                             return await sendOnce(activeTarget, false, false, true, true);
                         }
@@ -953,6 +970,8 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                         }
                     }
                     if (hasKeyboard && suggestPrompt) {
+                        if (signal?.aborted)
+                            return undefined;
                         try {
                             return await sendOnce(activeTarget, true, true, false, false);
                         }
@@ -962,7 +981,9 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                         }
                     }
                 }
-                // ③ 最终兜底：回落正常 sendMarkdown（完整降级链，绝不丢正文）
+                // ③ 最终兜底：回落正常 sendMarkdown（完整降级链，绝不丢正文；已中止则不再补发）
+                if (signal?.aborted)
+                    return undefined;
                 return sender.sendMarkdown(target, rawText);
             }
         },

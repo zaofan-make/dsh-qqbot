@@ -473,4 +473,99 @@ describe('出站 ctx 新一等能力（signal / target.peerId / getConfig / sess
     expect(ctx.rewrite('改写后含[MEDIA:image|/tmp/a.png]')).toBe(true);
     expect(ctx.text).toBe('改写后含[MEDIA:image|/tmp/a.png]');
   });
+
+  it('CommonJS 裸函数导出保留文件名（不把 Function.name 当扩展名），对象导出保留显式 name', async () => {
+    const dir = join(root, '.qqbot-extensions/outbound');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, 'alpha.cjs'),
+      `module.exports = function middleware(ctx, next) { return next(); };`,
+    );
+    writeFileSync(
+      join(dir, 'beta.cjs'),
+      `module.exports = function middleware(ctx, next) { return next(); };`,
+    );
+    writeFileSync(
+      join(dir, 'gamma.cjs'),
+      `module.exports = { name: 'explicit-gamma', default(ctx, next) { return next(); } };`,
+    );
+
+    const res = await loadOutboundExtensions({ dataRoot: root, logger });
+    expect(res.extensions.map((e) => e.name)).toEqual(['alpha', 'beta', 'explicit-gamma']);
+  });
+
+  it('CommonJS 格式的 .js 扩展停用重启用可清缓存并重初始化；无 dispose() 的未改文件老扩展则保留原实例状态', async () => {
+    const dir = join(root, '.qqbot-extensions/outbound');
+    mkdirSync(dir, { recursive: true });
+    // 明确 CommonJS 目录（type: commonjs）
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ type: 'commonjs' }));
+    const cjsJsFile = join(dir, 'cjs_disposable.js');
+    writeFileSync(
+      cjsJsFile,
+      `let status = 'OPEN';
+      module.exports = {
+        name: 'cjs-js-disp',
+        dispose() { status = 'CLOSED'; },
+        default(ctx, next) { ctx.rewrite(ctx.text + ':' + status); return next(); },
+      };`,
+    );
+    const keepStateFile = join(dir, 'no_dispose_keep.mjs');
+    writeFileSync(
+      keepStateFile,
+      `let count = 0;
+      export default function (ctx, next) {
+        count += 1;
+        ctx.rewrite(ctx.text + '#' + count);
+        return next();
+      }`,
+    );
+
+    const sender = {};
+    registerOutboundOwner(root, sender);
+    await loadOutboundExtensions({ dataRoot: root, logger });
+    const r1 = await runOutboundChain('A', { sender, target: { scope: 'c2c', targetId: 'U1' }, logger });
+    expect(r1.text).toBe('A:OPEN#1');
+
+    // 临时停用两个扩展（移走文件）并重载：cjs_disposable.js 触发 dispose()，no_dispose_keep.mjs 无 dispose()
+    const tmp1 = join(root, 'cjs_disposable.js.bak');
+    const tmp2 = join(root, 'no_dispose_keep.mjs.bak');
+    renameSync(cjsJsFile, tmp1);
+    renameSync(keepStateFile, tmp2);
+    await loadOutboundExtensions({ dataRoot: root, logger });
+
+    // 原样移回并重新启用（未修改 mtime）
+    renameSync(tmp1, cjsJsFile);
+    renameSync(tmp2, keepStateFile);
+    await loadOutboundExtensions({ dataRoot: root, logger });
+
+    const r2 = await runOutboundChain('B', { sender, target: { scope: 'c2c', targetId: 'U1' }, logger });
+    // cjs_disposable.js 重新初始化恢复 OPEN；no_dispose_keep.mjs 保留模块内 count 继续递增到 2
+    expect(r2.text).toBe('B:OPEN#2');
+  });
+
+  it('sendViaOutboundChannel 仅在前台把 AbortSignal 透传给 sendDecorated，后台任务传 undefined', async () => {
+    const signals: Array<AbortSignal | undefined> = [];
+    const sendDecorated = vi.fn(async (_t: unknown, _c: string, _d: unknown, sig?: AbortSignal) => {
+      signals.push(sig);
+      return { id: 'ok' };
+    });
+    const bot = makeBot({ sendDecorated });
+    const ac = new AbortController();
+
+    const fgOk = await sendViaOutboundChannel(
+      { text: '前台带装饰', decorations: { suggestPrompt: [{ text: '继续' }] } },
+      { sender: bot, target: { scope: 'c2c', targetId: 'U_SIG', msgId: 'M1' }, signal: ac.signal, logger },
+    );
+    expect(fgOk).toBe(true);
+    expect(signals[0]).toBe(ac.signal);
+
+    // 已经 aborted 的前台 signal 根本不会进入 sendDecorated
+    ac.abort();
+    const fgAborted = await sendViaOutboundChannel(
+      { text: '已中止', decorations: { suggestPrompt: [{ text: '继续' }] } },
+      { sender: bot, target: { scope: 'c2c', targetId: 'U_SIG', msgId: 'M1' }, signal: ac.signal, logger },
+    );
+    expect(fgAborted).toBe(false);
+    expect(sendDecorated).toHaveBeenCalledTimes(1);
+  });
 });

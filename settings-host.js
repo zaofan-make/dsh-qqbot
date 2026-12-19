@@ -6867,75 +6867,390 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
     return String(extId || '').trim().replace(/[^a-zA-Z0-9_\-]/g, '');
   }
   const EXT_SECRET_KEY_RE = /secret|token|password|apikey|api_key|_key$/i;
-  /** 纯静态正则提取 schema 中的 secret:true 键名（零代码执行，严格绑定规范化后的 safeId） */
+  const isPlainCfgObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+  const SAFE_CFG_KEY = (k) => k !== '__proto__' && k !== 'constructor' && k !== 'prototype';
+
+  /**
+   * 零代码执行的轻量 JS 词法扫描器：把源码切分为 token 流（跳过注释，完整处理引号字符串、
+   * 模板字面量 `${...}` 与正则字面量，避免字符串内 `{}` 或正则内引号截断扫描）。
+   */
+  function tokenizeJsForStaticSchema(src) {
+    const tokens = [];
+    const n = src.length;
+    let i = 0;
+    const REGEX_PREV_PUNCT = new Set(['=', '(', '[', '{', ',', ':', ';', '!', '?', '&', '|', '^', '~', '+', '-', '*', '%', '<', '>']);
+    const REGEX_PREV_KW = new Set(['return', 'case', 'throw', 'in', 'of', 'typeof', 'void', 'delete', 'new', 'yield', 'await']);
+    const canStartRegex = () => {
+      if (tokens.length === 0) return true;
+      const prev = tokens[tokens.length - 1];
+      if (prev.t === 'punct') return REGEX_PREV_PUNCT.has(prev.v);
+      if (prev.t === 'ident') return REGEX_PREV_KW.has(prev.v);
+      return false;
+    };
+    const readString = (quote) => {
+      let val = '';
+      i += 1; // skip opening quote
+      while (i < n) {
+        const ch = src[i];
+        if (ch === '\\') {
+          if (i + 1 >= n) { i = n; break; }
+          const esc = src[i + 1];
+          if (esc === 'n') { val += '\n'; i += 2; }
+          else if (esc === 'r') { val += '\r'; i += 2; }
+          else if (esc === 't') { val += '\t'; i += 2; }
+          else if (esc === 'u' && src[i + 2] === '{') {
+            const close = src.indexOf('}', i + 3);
+            if (close > i + 3) {
+              const cp = Number.parseInt(src.slice(i + 3, close), 16);
+              if (Number.isFinite(cp)) { try { val += String.fromCodePoint(cp); } catch { /* ignore */ } }
+              i = close + 1;
+            } else { i += 2; }
+          } else if (esc === 'u' && i + 5 < n) {
+            const code = Number.parseInt(src.slice(i + 2, i + 6), 16);
+            if (Number.isFinite(code)) val += String.fromCharCode(code);
+            i += 6;
+          } else if (esc === 'x' && i + 3 < n) {
+            const code = Number.parseInt(src.slice(i + 2, i + 4), 16);
+            if (Number.isFinite(code)) val += String.fromCharCode(code);
+            i += 4;
+          } else { val += esc; i += 2; }
+          continue;
+        }
+        if (ch === quote) { i += 1; break; }
+        if (ch === '\n' || ch === '\r') break; // unterminated
+        val += ch;
+        i += 1;
+      }
+      return val;
+    };
+    const skipTemplate = () => {
+      let val = '';
+      let hasExpr = false;
+      i += 1; // skip `
+      while (i < n) {
+        const ch = src[i];
+        if (ch === '\\') {
+          if (i + 1 < n) { val += src[i + 1]; i += 2; } else { i = n; }
+          continue;
+        }
+        if (ch === '`') { i += 1; break; }
+        if (ch === '$' && src[i + 1] === '{') {
+          hasExpr = true;
+          i += 2;
+          let depth = 1;
+          while (i < n && depth > 0) {
+            const c = src[i];
+            if (c === '/' && src[i + 1] === '/') { i += 2; while (i < n && src[i] !== '\n') i += 1; continue; }
+            if (c === '/' && src[i + 1] === '*') { i += 2; while (i < n && !(src[i] === '*' && src[i + 1] === '/')) i += 1; i += 2; continue; }
+            if (c === '"' || c === "'") { readString(c); continue; }
+            if (c === '`') { skipTemplate(); continue; }
+            if (c === '{') depth += 1;
+            else if (c === '}') depth -= 1;
+            i += 1;
+          }
+          continue;
+        }
+        val += ch;
+        i += 1;
+      }
+      return hasExpr ? null : val;
+    };
+
+    while (i < n) {
+      const ch = src[i];
+      if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\ufeff') { i += 1; continue; }
+      // Comments
+      if (ch === '/' && src[i + 1] === '/') {
+        i += 2;
+        while (i < n && src[i] !== '\n') i += 1;
+        continue;
+      }
+      if (ch === '/' && src[i + 1] === '*') {
+        i += 2;
+        while (i < n && !(src[i] === '*' && src[i + 1] === '/')) i += 1;
+        i += 2;
+        continue;
+      }
+      // Regex literal
+      if (ch === '/' && canStartRegex()) {
+        i += 1;
+        let inClass = false;
+        while (i < n) {
+          const rc = src[i];
+          if (rc === '\\') { i += 2; continue; }
+          if (rc === '[') inClass = true;
+          else if (rc === ']') inClass = false;
+          else if (rc === '/' && !inClass) { i += 1; break; }
+          else if (rc === '\n' || rc === '\r') break;
+          i += 1;
+        }
+        while (i < n && /[a-z]/i.test(src[i])) i += 1;
+        tokens.push({ t: 'other', v: '/' });
+        continue;
+      }
+      // String literals
+      if (ch === '"' || ch === "'") {
+        tokens.push({ t: 'str', v: readString(ch) });
+        continue;
+      }
+      // Template literal
+      if (ch === '`') {
+        const plain = skipTemplate();
+        tokens.push(plain !== null ? { t: 'str', v: plain } : { t: 'other', v: '`' });
+        continue;
+      }
+      // Identifier
+      if (/[A-Za-z_$]/.test(ch)) {
+        const start = i;
+        i += 1;
+        while (i < n && /[A-Za-z0-9_$]/.test(src[i])) i += 1;
+        tokens.push({ t: 'ident', v: src.slice(start, i) });
+        continue;
+      }
+      // Number
+      if (/[0-9]/.test(ch)) {
+        const start = i;
+        i += 1;
+        while (i < n && /[0-9a-zA-Z._]/.test(src[i])) i += 1;
+        tokens.push({ t: 'num', v: src.slice(start, i) });
+        continue;
+      }
+      // Punctuation
+      tokens.push({ t: 'punct', v: ch });
+      i += 1;
+    }
+    return tokens;
+  }
+
+  /**
+   * 零代码执行的静态 schema 秘密字段分析器：
+   * 返回 `{ keys: Set<string>, uncertain: boolean }`。
+   * - 遍历源码中每个 `{ ... }` 对象字面量的直接属性（不跨嵌套花括号、不受字符串内 `{}` / 注释 / 属性间距 / 键名字符集限制）；
+   * - 提取所有 `secret: true`（或键名已知且 `secret` 为动态非 `false` 表达式）对应的 `key`；
+   * - 若 `qqbotSettingsPage` 本身为动态构造（非对象字面量）或存在无法静态确定 `key` 的 `secret: true` 字段，标记 `uncertain: true`，
+   *   由调用方保守脱敏。
+   */
+  function extractStaticSecretInfoFromSource(src) {
+    const keys = new Set();
+    let uncertain = false;
+    if (!src || !src.includes('secret')) return { keys, uncertain: false };
+    let tokens;
+    try {
+      tokens = tokenizeJsForStaticSchema(src);
+    } catch {
+      return { keys, uncertain: true };
+    }
+    const len = tokens.length;
+    // 配对所有 `{` → `}`
+    const matchBrace = new Map();
+    const stack = [];
+    for (let idx = 0; idx < len; idx++) {
+      const tk = tokens[idx];
+      if (tk.t === 'punct' && tk.v === '{') stack.push(idx);
+      else if (tk.t === 'punct' && tk.v === '}' && stack.length > 0) {
+        matchBrace.set(stack.pop(), idx);
+      }
+    }
+    // 查找 qqbotSettingsPage 声明区间（用于判断动态 schema 是否应触发保守脱敏）
+    let pageStart = -1;
+    let pageEnd = -1;
+    for (let idx = 0; idx < len - 2; idx++) {
+      if ((tokens[idx].t === 'ident' || tokens[idx].t === 'str') && tokens[idx].v === 'qqbotSettingsPage'
+        && tokens[idx + 1].t === 'punct' && (tokens[idx + 1].v === '=' || tokens[idx + 1].v === ':')) {
+        const rhs = tokens[idx + 2];
+        if (rhs.t === 'punct' && rhs.v === '{' && matchBrace.has(idx + 2)) {
+          pageStart = idx + 2;
+          pageEnd = matchBrace.get(idx + 2);
+        } else {
+          // 例如 `export const qqbotSettingsPage = buildPage()` 且文件提及 secret → 保守脱敏
+          uncertain = true;
+        }
+        break;
+      }
+    }
+
+    // 逐个检查对象字面量的直接属性
+    for (const [openIdx, closeIdx] of matchBrace.entries()) {
+      const inPage = pageStart >= 0 && openIdx >= pageStart && closeIdx <= pageEnd;
+      // 解析顶层逗号分隔项
+      let cursor = openIdx + 1;
+      let keyKind = 'none'; // 'none' | 'str' | 'dynamic'
+      let keyVal = '';
+      let secretKind = 'none'; // 'none' | 'true' | 'false' | 'dynamic'
+      while (cursor < closeIdx) {
+        // 找本条属性结束（depth 0 的 `,` 或 closeIdx）
+        let end = cursor;
+        let dCurly = 0;
+        let dBracket = 0;
+        let dParen = 0;
+        while (end < closeIdx) {
+          const tk = tokens[end];
+          if (tk.t === 'punct') {
+            if (tk.v === '{') dCurly += 1;
+            else if (tk.v === '}') dCurly -= 1;
+            else if (tk.v === '[') dBracket += 1;
+            else if (tk.v === ']') dBracket -= 1;
+            else if (tk.v === '(') dParen += 1;
+            else if (tk.v === ')') dParen -= 1;
+            else if (tk.v === ',' && dCurly === 0 && dBracket === 0 && dParen === 0) break;
+          }
+          end += 1;
+        }
+        if (end > cursor + 1) {
+          const kTok = tokens[cursor];
+          const colonTok = tokens[cursor + 1];
+          if ((kTok.t === 'ident' || kTok.t === 'str') && colonTok.t === 'punct' && colonTok.v === ':') {
+            const propName = kTok.v;
+            const valStart = cursor + 2;
+            const valLen = end - valStart;
+            if (propName === 'key') {
+              if (valLen === 1 && tokens[valStart].t === 'str') {
+                keyKind = 'str';
+                keyVal = tokens[valStart].v;
+              } else {
+                keyKind = 'dynamic';
+              }
+            } else if (propName === 'secret') {
+              if (valLen === 1 && tokens[valStart].t === 'ident' && tokens[valStart].v === 'true') {
+                secretKind = 'true';
+              } else if (valLen === 1 && tokens[valStart].t === 'ident' && tokens[valStart].v === 'false') {
+                secretKind = 'false';
+              } else {
+                secretKind = 'dynamic';
+              }
+            }
+          }
+        }
+        cursor = end + 1;
+      }
+
+      if (secretKind === 'true') {
+        if (keyKind === 'str' && keyVal) keys.add(keyVal);
+        else if (inPage || keyKind === 'dynamic') uncertain = true;
+      } else if (secretKind === 'dynamic') {
+        if (keyKind === 'str' && keyVal) keys.add(keyVal);
+        else if (inPage && keyKind === 'dynamic') uncertain = true;
+      }
+    }
+    return { keys, uncertain };
+  }
+
+  /** 纯静态语法解析提取 schema 中的 secret:true 键名（零代码执行，严格绑定规范化后的 safeId） */
   function collectStaticSecretKeys(dataRoot, safeId) {
-    const out = new Set();
-    if (!dataRoot || !safeId) return out;
+    const keys = new Set();
+    let uncertain = false;
+    if (!dataRoot || !safeId) return { keys, uncertain: false };
     const kinds = ['outbound', 'inbound', 'tools', 'commands', 'hooks', 'botplay'];
     const exts = ['.mjs', '.js', '.cjs'];
-    const reKeyFirst = /(?:"key"|'key'|\bkey)\s*:\s*['"]([A-Za-z0-9_\-]+)['"][^{}]{0,300}?(?:"secret"|'secret'|\bsecret)\s*:\s*true\b/g;
-    const reSecFirst = /(?:"secret"|'secret'|\bsecret)\s*:\s*true\b[^{}]{0,300}?(?:"key"|'key'|\bkey)\s*:\s*['"]([A-Za-z0-9_\-]+)['"]/g;
     for (const k of kinds) {
       for (const suf of exts) {
         try {
           const abs = findExtFileInAnyRoot(dataRoot, k, safeId + suf);
           if (!abs) continue;
           const src = readFileSync(abs, 'utf8');
-          if (!src.includes('secret')) continue;
-          let m;
-          reKeyFirst.lastIndex = 0;
-          while ((m = reKeyFirst.exec(src)) !== null) if (m[1]) out.add(m[1]);
-          reSecFirst.lastIndex = 0;
-          while ((m = reSecFirst.exec(src)) !== null) if (m[1]) out.add(m[1]);
-        } catch { /* ignore */ }
+          const info = extractStaticSecretInfoFromSource(src);
+          for (const sk of info.keys) keys.add(sk);
+          if (info.uncertain) uncertain = true;
+        } catch {
+          uncertain = true;
+        }
       }
     }
-    return out;
+    return { keys, uncertain };
   }
-  function redactExtConfigObj(rawObj, secKeys) {
-    const out = {};
-    if (!rawObj || typeof rawObj !== 'object' || Array.isArray(rawObj)) return out;
-    for (const [k, v] of Object.entries(rawObj)) {
-      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-      const isSec = (secKeys && secKeys.has(k)) || EXT_SECRET_KEY_RE.test(k);
-      out[k] = (isSec && typeof v === 'string' && v.length > 0) ? SECRET_MASK : v;
-    }
-    return out;
+
+  function redactExtConfigObj(rawObj, secInfo) {
+    const secKeys = secInfo instanceof Set ? secInfo : (secInfo?.keys instanceof Set ? secInfo.keys : new Set());
+    const uncertain = !(secInfo instanceof Set) && secInfo?.uncertain === true;
+    const isSensitiveKey = (keyName, dotPath) => (
+      uncertain
+      || (keyName && (secKeys.has(keyName) || EXT_SECRET_KEY_RE.test(keyName)))
+      || (dotPath && secKeys.has(dotPath))
+    );
+    const walk = (val, keyName, dotPath, depth) => {
+      if (typeof val === 'string') {
+        return (val.length > 0 && isSensitiveKey(keyName, dotPath)) ? SECRET_MASK : val;
+      }
+      if (depth >= 16 || val === null || typeof val !== 'object') return val;
+      if (Array.isArray(val)) {
+        const parentSec = isSensitiveKey(keyName, dotPath);
+        return val.map((item) => {
+          if (typeof item === 'string') return (item.length > 0 && parentSec) ? SECRET_MASK : item;
+          if (item && typeof item === 'object') return walk(item, '', dotPath, depth + 1);
+          return item;
+        });
+      }
+      const out = {};
+      for (const [k, v] of Object.entries(val)) {
+        if (!SAFE_CFG_KEY(k)) continue;
+        const nextDot = dotPath ? `${dotPath}.${k}` : k;
+        out[k] = walk(v, k, nextDot, depth + 1);
+      }
+      return out;
+    };
+    if (!isPlainCfgObj(rawObj)) return {};
+    return walk(rawObj, '', '', 0);
   }
+
   function prepareSecretPreservingWrite(cfgPath, submittedObj, isPatch) {
     let prev = null;
     let prevReadOk = true;
     if (existsSync(cfgPath)) {
       try {
         const parsed = JSON.parse(readFileSync(cfgPath, 'utf8'));
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) prev = parsed;
+        if (isPlainCfgObj(parsed)) prev = parsed;
         else prevReadOk = false;
       } catch {
         prevReadOk = false;
       }
     }
-    const base = {};
-    if (isPatch && prev) {
-      for (const [k, v] of Object.entries(prev)) {
-        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-        base[k] = v;
+    const ERR_UNREADABLE = { ok: false, status: 409, error: '原配置文件不可读，拒绝覆盖已保存的密钥，请检查配置或刷新后重试' };
+    const ERR_MISSING = { ok: false, status: 409, error: '原配置中找不到该密钥，拒绝写入掩码，请刷新后重新填写' };
+
+    const resolveValue = (prevVal, hasPrevKey, subVal, mergeObjWithPrev, depth) => {
+      if (subVal === SECRET_MASK) {
+        if (!prevReadOk) return ERR_UNREADABLE;
+        if (!hasPrevKey) return ERR_MISSING;
+        return { ok: true, value: prevVal };
       }
-    }
-    for (const [k, v] of Object.entries(submittedObj || {})) {
-      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-      if (v === SECRET_MASK) {
-        if (!prevReadOk) {
-          return { ok: false, status: 409, error: '原配置文件不可读，拒绝覆盖已保存的密钥，请检查配置或刷新后重试' };
-        }
-        if (!prev || !Object.prototype.hasOwnProperty.call(prev, k)) {
-          return { ok: false, status: 409, error: '原配置中找不到该密钥，拒绝写入掩码，请刷新后重新填写' };
-        }
-        base[k] = prev[k];
-        continue;
+      if (depth >= 16 || subVal === null || typeof subVal !== 'object') {
+        return { ok: true, value: subVal };
       }
-      base[k] = v;
-    }
-    return { ok: true, data: base };
+      if (Array.isArray(subVal)) {
+        const prevArr = Array.isArray(prevVal) ? prevVal : null;
+        const nextArr = [];
+        for (let idx = 0; idx < subVal.length; idx++) {
+          const hasPrevItem = Boolean(prevArr && idx < prevArr.length);
+          const r = resolveValue(hasPrevItem ? prevArr[idx] : undefined, hasPrevItem, subVal[idx], false, depth + 1);
+          if (!r.ok) return r;
+          nextArr.push(r.value);
+        }
+        return { ok: true, value: nextArr };
+      }
+      if (isPlainCfgObj(subVal)) {
+        const prevObj = isPlainCfgObj(prevVal) ? prevVal : null;
+        const nextObj = {};
+        if (mergeObjWithPrev && prevObj) {
+          for (const [pk, pv] of Object.entries(prevObj)) {
+            if (!SAFE_CFG_KEY(pk)) continue;
+            nextObj[pk] = pv;
+          }
+        }
+        for (const [k, v] of Object.entries(subVal)) {
+          if (!SAFE_CFG_KEY(k)) continue;
+          const hasPrev = Boolean(prevObj && Object.prototype.hasOwnProperty.call(prevObj, k));
+          const r = resolveValue(hasPrev ? prevObj[k] : undefined, hasPrev, v, false, depth + 1);
+          if (!r.ok) return r;
+          nextObj[k] = r.value;
+        }
+        return { ok: true, value: nextObj };
+      }
+      return { ok: true, value: subVal };
+    };
+
+    const res = resolveValue(prev, Boolean(prev), isPlainCfgObj(submittedObj) ? submittedObj : {}, isPatch, 0);
+    if (!res.ok) return res;
+    return { ok: true, data: res.value };
   }
   function extCfgPathOf(scope, cwd, extId, explicitRoot) {
     const safe = extCfgSafeId(extId);

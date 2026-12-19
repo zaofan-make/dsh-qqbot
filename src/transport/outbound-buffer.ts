@@ -61,6 +61,7 @@ export interface QQBotSender {
     target: ReplyTarget,
     content: string,
     decorations: OutboundDecorations,
+    signal?: AbortSignal,
   ): Promise<unknown>;
   /**
    * 发**图文卡片**（官方 20261021 新增 msg_type=8）。

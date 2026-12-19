@@ -34,7 +34,7 @@ export interface QQBotSender {
      * ★ 2026-12-19：发送带出站扩展装饰（`keyboard` / `suggest_prompt`）的消息。
      * 可选：未实现的旧 mock / 自定义 sender 自动回落 `sendMarkdownWithKeyboard` 或 `sendMarkdown`。
      */
-    sendDecorated?(target: ReplyTarget, content: string, decorations: OutboundDecorations): Promise<unknown>;
+    sendDecorated?(target: ReplyTarget, content: string, decorations: OutboundDecorations, signal?: AbortSignal): Promise<unknown>;
     /**
      * 发**图文卡片**（官方 20261021 新增 msg_type=8）。
      * `card` 形如 `{ type:'tuwen', content:{ title, description, url, pic_url } }`

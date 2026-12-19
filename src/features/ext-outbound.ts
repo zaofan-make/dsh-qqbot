@@ -35,13 +35,14 @@
  *   · `last()`                 最近一次出站的 ctx（含 target，便于"往刚才那个会话发"）
  *   · `active()`               当前是否正在跑出站链
  */
-import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { Script } from 'node:vm';
 const cjsRequire = createRequire(import.meta.url);
 import { scanExtFiles } from './ext-packs.js';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseOutbound, resolveSource, stripDirectives } from '../transport/rich-media.js';
 import type { Logger } from '../types.js';
@@ -660,10 +661,16 @@ function normalizeOutbound(mod: unknown, file: string, abs: string, logger: Logg
   }
   const rawOrder = m?.order !== undefined ? m.order : m?.priority;
   const parsedOrder = typeof rawOrder === 'number' && Number.isFinite(rawOrder) ? rawOrder : 0;
+  // ★ 2026-12-19（CodeRabbit Major）：CommonJS 裸函数导出（module.exports = function middleware(){}）
+  //   不要把 JS 内置的 Function.name 当作扩展名，保持与 ESM namespace 一致的文件名回退（避免 ctx.store / skipExtensions 撞名）。
+  const explicitName =
+    typeof mod === 'function'
+      ? undefined
+      : (typeof m?.name === 'string' && m.name.trim() ? m.name.trim() : undefined);
   return {
     file,
     path: abs,
-    name: String(m?.name ?? file.replace(/\.[^.]+$/, '')),
+    name: explicitName ?? file.replace(/\.[^.]+$/, ''),
     ...(parsedOrder !== 0 ? { order: parsedOrder } : {}),
     middleware: fn,
     ...(typeof m?.dispose === 'function' ? { dispose: m.dispose as () => unknown } : {}),
@@ -740,7 +747,7 @@ async function loadOutboundExtensionsImpl(
   };
 
   const clearCjsCache = (abs: string): void => {
-    if (!/\.cjs$/i.test(abs)) return;
+    if (!/\.(cjs|js)$/i.test(abs)) return;
     try {
       const resolved = cjsRequire.resolve(abs);
       delete cjsRequire.cache[resolved];
@@ -749,19 +756,56 @@ async function loadOutboundExtensionsImpl(
     }
   };
 
+  /**
+   * 判定文件是否应按 CommonJS 装载（支持 `.cjs` 与 CommonJS 语义的 `.js`，同时保持 ESM `.js` 走 `import(url)`）。
+   * 规则：`.cjs` 必走 CJS；`.mjs` 必走 ESM；`.js` 先查最近 `package.json` 的 `type` 字段，未声明时用 `vm.Script`
+   * 做零执行语法判定（`export`/`import`/`import.meta`/顶层 `await` 会抛错 ⇒ 走 ESM，否则走 CJS）。
+   */
+  const isCjsFile = (abs: string): boolean => {
+    if (/\.cjs$/i.test(abs)) return true;
+    if (/\.mjs$/i.test(abs)) return false;
+    if (!/\.js$/i.test(abs)) return false;
+    let dir = dirname(abs);
+    while (true) {
+      const pkgPath = join(dir, 'package.json');
+      if (existsSync(pkgPath)) {
+        try {
+          const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { type?: unknown };
+          if (pkg && pkg.type === 'module') return false;
+          if (pkg && pkg.type === 'commonjs') return true;
+        } catch { /* ignore invalid package.json and continue */ }
+        break;
+      }
+      const parent = dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+    try {
+      const src = readFileSync(abs, 'utf8').replace(/^#![^\n]*\n/, '');
+      new Script(`(function(exports,require,module,__filename,__dirname){\n${src}\n})`);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
   if (hits.length === 0) {
     // 清理前先停向退役扩展分派新正文
     if (bucket) bucket.loaded = [];
     await disposeReplacedOutbound(prevLoaded, new Set(), logger);
     for (const old of prevLoaded) {
-      bumpGen(old.path);
-      clearCjsCache(old.path);
+      // 仅对真正声明了 dispose() 的旧扩展推进代次/清缓存；无 dispose() 的老扩展停用重启用保持与基线一致
+      if (typeof old.dispose === 'function') {
+        bumpGen(old.path);
+        clearCjsCache(old.path);
+      }
     }
     return emptyResult();
   }
 
   // ① 先判定哪些旧扩展保持未变（命中当前 ESM 缓存且仍在 loaded），在开始清理前即摘除退役扩展停止新分派，
-  //    随后在导入新模块**之前**先 dispose() 并推进其导入代次（.cjs 同步清 require.cache）。
+  //    随后在导入新模块**之前**先 dispose()；仅对声明了 dispose() 或文件确有改动的旧扩展推进代次/清缓存
+  //    （无 dispose() 且未改文件的老扩展停用重启用时保留原模块状态，与基线 100% 一致）。
   const hitAbsSet = new Set(hits.map((h) => h.abs));
   const keptPaths = new Set<string>();
   for (const hit of hits) {
@@ -776,16 +820,10 @@ async function loadOutboundExtensionsImpl(
   await disposeReplacedOutbound(prevLoaded, keptPaths, logger);
   for (const old of prevLoaded) {
     if (!keptPaths.has(old.path)) {
-      bumpGen(old.path);
-      clearCjsCache(old.path);
-    }
-  }
-  // 此前已从磁盘/启用名单移除、但 urls 里仍有旧记录的路径不删 urls（由 bumpGen 自然失效），若未在 prevLoaded 也不误触。
-  if (bucket) {
-    for (const trackedPath of [...bucket.urls.keys()]) {
-      if (!hitAbsSet.has(trackedPath) && !prevLoadedPaths.has(trackedPath)) {
-        bumpGen(trackedPath);
-        clearCjsCache(trackedPath);
+      const modified = hitAbsSet.has(old.path);
+      if (typeof old.dispose === 'function' || modified) {
+        bumpGen(old.path);
+        clearCjsCache(old.path);
       }
     }
   }
@@ -807,13 +845,14 @@ async function loadOutboundExtensionsImpl(
       // ★ CodeRabbit #80（第 3/4 轮）：URL 与上次相同且未被卸载 ⇒ ESM 缓存命中，模块**不会重新执行**。
       //   用**绝对路径**做 key：`scanExtFiles` 不按文件名去重，不同目录同名扩展会串。
       result.scannedPaths.push(abs);
-      const isCjs = /\.cjs$/i.test(abs);
-      const cached = keptPaths.has(abs) && bucket?.urls.get(abs) === url;
+      const isCjs = isCjsFile(abs);
+      const prevUrl = bucket?.urls.get(abs);
+      const cached = keptPaths.has(abs) && prevUrl === url;
       if (cached) result.cachedPaths.push(abs);
-      else clearCjsCache(abs);
+      else if (prevUrl !== url) clearCjsCache(abs);
       // ★ 归属细化到"实例#文件"：这样恢复时可以只挑"命中缓存 / 这次没装载"的那些模块。
-      // ★ 2026-12-19（CodeRabbit Major）：.cjs 经由 cjsRequire 加载，配合 clearCjsCache 才能真正重跑模块初始化
-      //   （Node ESM import() 对 .cjs 无视 ?v=&g= 查询参数，会复用已 dispose 的旧实例）。
+      // ★ 2026-12-19（CodeRabbit Major）：CJS（.cjs 与 CommonJS .js）经由 cjsRequire 加载，配合 clearCjsCache
+      //   才能真正重跑模块初始化（Node ESM import() 对 CJS 无视 ?v=&g= 查询参数，会复用已 dispose 的旧实例）。
       const doImport = (): Promise<unknown> => (isCjs ? Promise.resolve(cjsRequire(abs)) : import(url));
       const mod = (rb && typeof rb.runWithReasoningOwner === 'function'
         ? await rb.runWithReasoningOwner(`${ownerRoot}#${abs}`, doImport)
@@ -822,6 +861,7 @@ async function loadOutboundExtensionsImpl(
       const ext = normalizeOutbound(mod, f, abs, logger);
       if (!ext) {
         bumpGen(abs);
+        clearCjsCache(abs);
         result.skipped += 1;
         continue;
       }
@@ -829,8 +869,9 @@ async function loadOutboundExtensionsImpl(
       result.extensions.push(ext);
       result.middleware.push(ext.middleware);
     } catch (err) {
-      // 重载失败（如语法错）：推进代次，防止用户撤回修改恢复旧 mtime 后复用到已 dispose 的旧模块
+      // 重载失败（如语法错）：推进代次并清 CJS 缓存，防止用户撤回修改恢复旧 mtime 后复用到已 dispose 的旧模块
       bumpGen(abs);
+      clearCjsCache(abs);
       result.skipped += 1;
       logger.warn(`[ext-outbound] ✗ ${f} 装载失败(已跳过, 不影响其它出站扩展): ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -1886,7 +1927,7 @@ export async function sendViaOutboundChannel(
   const sender = (opts.sender ?? lastCtx?.sender ?? null) as {
     sendText?: (t: unknown, c: string) => Promise<unknown>;
     sendMarkdown?: (t: unknown, c: string) => Promise<unknown>;
-    sendDecorated?: (t: unknown, c: string, d: OutboundDecorations) => Promise<unknown>;
+    sendDecorated?: (t: unknown, c: string, d: OutboundDecorations, signal?: AbortSignal) => Promise<unknown>;
     sendMarkdownWithKeyboard?: (t: unknown, c: string, kb: unknown) => Promise<unknown>;
     /** ⚠️ 真实签名是**三个参数**：`sendMedia(target, kind, { url } | { localPath })` */
     sendMedia?: (t: unknown, k: string, s: { url?: string; localPath?: string }) => Promise<unknown>;
@@ -1945,8 +1986,9 @@ export async function sendViaOutboundChannel(
         };
         if (hasDecorations(effDec)) {
           if (typeof sender.sendDecorated === 'function') {
-            await sender.sendDecorated(tg, String(payload.text ?? ''), effDec);
-            return true;
+            const fgSignal = inBackgroundAls.getStore() === true ? undefined : opts.signal;
+            await sender.sendDecorated(tg, String(payload.text ?? ''), effDec, fgSignal);
+            return !isFgAborted();
           }
           if (effDec.keyboard !== undefined && typeof sender.sendMarkdownWithKeyboard === 'function') {
             try {

@@ -297,4 +297,111 @@ describe('QQBot settings host routes', () => {
     });
     expect(corruptMask.status).toBe(409);
   });
+
+  it('handles braces inside labels, long spacing, nested secrets, and conservative fallback on dynamic schema', async () => {
+    const workDir = join(root, 'bot-secret-nested-ws');
+    const botRoot = join(workDir, 'dshqqbot');
+    const outDir = join(botRoot, '.qqbot-extensions', 'outbound');
+    const cfgDir = join(botRoot, '.qqbot-extensions', '.state', 'ext-config');
+    mkdirSync(outDir, { recursive: true });
+    mkdirSync(cfgDir, { recursive: true });
+
+    // 1. label 内含花括号 + >300 字符间距 + 特殊字符键名
+    const longDesc = '说'.repeat(360);
+    writeFileSync(join(outDir, 'brace_demo.mjs'), [
+      'export const qqbotSettingsPage = {',
+      '  title: "Brace Demo",',
+      '  schema: [',
+      `    { key: "credential", label: "凭据 {可选}", desc: "${longDesc}", type: "string", secret: true },`,
+      '    { "key": "llm.api/cred:1", "label": "嵌套{测试}", "secret": true },',
+      '    { key: "normalNote", label: "说明", type: "string" },',
+      '  ],',
+      '};',
+      'export default async function () {}',
+    ].join('\n'), 'utf8');
+
+    const braceCfg = join(cfgDir, 'brace_demo.json');
+    writeFileSync(braceCfg, JSON.stringify({
+      credential: 'real-cred-value',
+      'llm.api/cred:1': 'special-key-val',
+      normalNote: 'plain-ok',
+      llm: { apiKey: 'sk-nested-999', model: 'deepseek-chat' },
+      providers: [{ name: 'p1', token: 'tk-arr-777' }],
+    }, null, 2), 'utf8');
+
+    // GET /ext-config 必须识别含 {} label 的 secret 字段，并递归脱敏嵌套对象与数组中的敏感字段
+    const g1 = await request(
+      'GET',
+      `/api/qqbot-settings/ext-config?id=brace_demo&scope=data&dataRoot=${encodeURIComponent(botRoot)}`,
+    );
+    expect(g1.status).toBe(200);
+    expect(g1.body.config).toEqual({
+      credential: '********',
+      'llm.api/cred:1': '********',
+      normalNote: 'plain-ok',
+      llm: { apiKey: '********', model: 'deepseek-chat' },
+      providers: [{ name: 'p1', token: '********' }],
+    });
+
+    // POST /ext-config 递归保留嵌套与数组掩码真值，并正常更新普通字段
+    const p1 = await request('POST', '/api/qqbot-settings/ext-config', {
+      id: 'brace_demo',
+      scope: 'data',
+      dataRoot: botRoot,
+      patch: {
+        credential: '********',
+        normalNote: 'updated-note',
+        llm: { apiKey: '********', model: 'deepseek-reasoner' },
+        providers: [{ name: 'p1-new', token: '********' }],
+      },
+    });
+    expect(p1.status).toBe(200);
+    expect(p1.body.config.credential).toBe('********');
+    expect(p1.body.config.llm).toEqual({ apiKey: '********', model: 'deepseek-reasoner' });
+    expect(p1.body.config.providers).toEqual([{ name: 'p1-new', token: '********' }]);
+    const savedBrace = JSON.parse(await import('node:fs').then((fs) => fs.readFileSync(braceCfg, 'utf8')));
+    expect(savedBrace).toEqual({
+      credential: 'real-cred-value',
+      'llm.api/cred:1': 'special-key-val',
+      normalNote: 'updated-note',
+      llm: { apiKey: 'sk-nested-999', model: 'deepseek-reasoner' },
+      providers: [{ name: 'p1-new', token: 'tk-arr-777' }],
+    });
+
+    // 嵌套缺键回传掩码必须返回 409 fail-closed
+    const badNested = await request('POST', '/api/qqbot-settings/ext-config', {
+      id: 'brace_demo',
+      scope: 'data',
+      dataRoot: botRoot,
+      patch: { llm: { nonexistent: '********', model: 'x' } },
+    });
+    expect(badNested.status).toBe(409);
+
+    // 2. 动态构造的 qqbotSettingsPage 且含 secret 关键字 → 保守脱敏全部非空字符串，同时保留普通布尔/数字更新与掩码保真
+    writeFileSync(join(outDir, 'dyn_schema.mjs'), [
+      'const build = () => ({ schema: [{ key: "opaque", secret: true }] });',
+      'export const qqbotSettingsPage = build();',
+      'export default async function () {}',
+    ].join('\n'), 'utf8');
+    const dynCfg = join(cfgDir, 'dyn_schema.json');
+    writeFileSync(dynCfg, JSON.stringify({ opaque: 'real-opaque', enabled: true }, null, 2), 'utf8');
+
+    const gd = await request(
+      'GET',
+      `/api/qqbot-settings/ext-config?id=dyn_schema&scope=data&dataRoot=${encodeURIComponent(botRoot)}`,
+    );
+    expect(gd.status).toBe(200);
+    expect(gd.body.config).toEqual({ opaque: '********', enabled: true });
+
+    const pd = await request('POST', '/api/qqbot-settings/ext-config', {
+      id: 'dyn_schema',
+      scope: 'data',
+      dataRoot: botRoot,
+      patch: { opaque: '********', enabled: false },
+    });
+    expect(pd.status).toBe(200);
+    expect(pd.body.config).toEqual({ opaque: '********', enabled: false });
+    const savedDyn = JSON.parse(await import('node:fs').then((fs) => fs.readFileSync(dynCfg, 'utf8')));
+    expect(savedDyn).toEqual({ opaque: 'real-opaque', enabled: false });
+  });
 });
