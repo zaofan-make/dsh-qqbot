@@ -6,21 +6,25 @@
 ## 装哪儿
 
 ```
-{数据根}/.qqbot-extensions/outbound/*.mjs      ← 只扫**直接子文件**，按文件名升序
+{数据根}/.qqbot-extensions/outbound/*.mjs      ← 只扫**直接子文件**（支持 .mjs / .js / .cjs）
+{数据根}/extension-packs/<包>/outbound/*.mjs   ← 扩展包内的出站扩展同样自动装载
 ```
 
-放好之后 `/tools-reload`（回执里会打印「出站扩展: N 个」）。改文件即热重载，**不用重启宿主**。
+按 `export const order` 升序执行（默认 `0`；同值保持原文件名顺序）。放好之后 `/tools-reload`（回执里会打印「出站扩展: N 个」）。改文件即热重载，**不用重启宿主**。
 
 ## 最小形状
 
 ```js
 export const name = 'my-outbound';
+export const order = 0;            // 可选（v1.15.9+）：执行顺序，数字越小越先跑（兼容别名 priority）
 
 export default async function onOutbound(ctx, next) {
-  // …改 / 杀 / 补发…
+  // …改正文 / 挂装饰（setKeyboard / setSuggestPrompt）/ 杀正文 / 补发…
   return next();
 }
 // 也支持 export async function onOutbound(ctx, next) {}
+export async function onSent(result) { /* 可选：发送回执 */ }
+export function dispose() { /* 可选（v1.15.9+）：重载或停用前清理定时器/全局注册 */ }
 ```
 
 `ctx` 上的关键字段：
@@ -30,21 +34,54 @@ export default async function onOutbound(ctx, next) {
 | `ctx.text` | 本条出站正文（只读；要改请用 `ctx.rewrite()`） |
 | `ctx.kind` | `'text' \| 'markdown' \| 'media' \| 'card' \| 'forward' \| 'other'` |
 | `ctx.source` | `'assistant/message' \| 'tool/call' \| 'tool/result' \| 'turn/end' \| 'unknown'` |
-| `ctx.target` | `{ scope, peerId, msgId? }` —— **被动回复靠它自带的 msgId** |
+| `ctx.target` | `{ scope, peerId, targetId, msgId?, eventId? }` —— `peerId` 与 `targetId` 互通；**被动回复靠它自带的 msgId** |
 | `ctx.turnId` / `ctx.chunkIndex` / `ctx.isLastChunk` | 回合内定位 |
 | **`ctx.phase`** | `'send'` = 正文**发送前**；`'turnEnd'` = **回合真正结束** |
 | `ctx.rewrite(t)` / `ctx.annihilate(why)` | 改写 / 消灭本条出站 |
 | `ctx.transform(fn)` | 同步变换内容，返回一条、多条或 `null` / `[]` |
+| **`ctx.setKeyboard(kb)` / `ctx.setSuggestPrompt(items)`** | ★ v1.15.9 一等公民装饰槽位：挂载内联按钮或私聊快捷建议气泡后直接 `return next()`，由宿主在最终正文块合发（`ctx.decorations` 只读当前快照） |
+| **`ctx.getConfig(defaults?)`** | ★ v1.15.9 读取本扩展设置页 JSON（与 `ext-panel` 文件名同口径，含原型污染防御） |
+| **`ctx.sessionModel`** | ★ v1.15.9 只读当前会话生效模型快照 `{ provider, model, effort? }` |
+| **`ctx.signal` / `ctx.deadlineMs`** | ★ v1.15.9 硬超时（默认 8s）中止信号与截止时间戳；超时后自动拦下迟到的改写与前台补发（不误杀已脱钩的 `ctx.background()`、不计熔断） |
+| **`ctx.silenced`** | ★ v1.15.9 本回合处于静默态（`webTurnSilent` / 回复闸门拦截）时为 `true`，所有外发动作自动拒发（`rewrite` 仍可用以清理暂存） |
 | `ctx.sendMedia({path\|url,text?})` / `ctx.send(text)` | 额外补发（**先被动、失败/超限自动转主动**） |
 | **`ctx.send(text, { runChain: true })`** | ★ 补发时**重新过一遍出站链**，让下游扩展继续处理（见下「拆条补发」） |
 | `ctx.background(fn)` | ★ **丢后台**：不 await、不阻塞正文（见下） |
 | `ctx.note(msg)` | 审计/诊断一行（最坏丢日志，绝不抛） |
 
-另有与前五套同款的统一能力：`emit / markdown / image / media / store / identity / api / kernel / appendSilent / appendWake / logger`。
+另有与前五套同款的统一能力：`emit / markdown / image / media / store / identity / api / kernel / appendSilent / appendWake / appendInterject / logger`。
 
 > **`ctx.kernel` 现在真的有值了**（issue #135）。此前 `configureOutboundExtensions` 漏传，
 > 出站扩展读 `ctx.kernel` 恒为 `undefined`，拿不到宿主注册的服务（如 `dshMeme`）。
 > 现在和入站/命令/工具三套同口径，传的是本实例的 cordis Context。
+
+### ★ 出站扩展 v2：多扩展和平共存（`setKeyboard` + `setSuggestPrompt` + `order` + `dispose`）
+
+v1.15.9 起，想给消息挂按钮或私聊建议气泡时**不用再 `apiCall` 抢发 + `annihilate()` 截断链条**：
+
+```js
+export const name = 'my-suggest-bubbles';
+export const order = -10; // 先于默认 order=0 的按钮扩展跑，先把正文标记剥干净
+
+export function dispose() {
+  // 热重载或停用时，宿主会在导入新模块之前先调这里清理全局钩子/定时器
+}
+
+export default async function onOutbound(ctx, next) {
+  if (ctx.phase !== 'send' || ctx.source !== 'assistant/message' || ctx.silenced) return next();
+  const cfg = typeof ctx.getConfig === 'function' ? ctx.getConfig({ enabled: true }) : { enabled: true };
+  if (!cfg.enabled) return next();
+
+  // 若调外部 API，直接传 ctx.signal 防超 8 秒硬超时后延迟双发
+  if (ctx.target?.scope === 'c2c' && typeof ctx.setSuggestPrompt === 'function') {
+    ctx.setSuggestPrompt(['选项 1', '选项 2']); // ≤3 条、每条按码点截 ≤20 字、群聊自动剥离
+  }
+  return next(); // 放行给下游扩展（如情绪按钮 ctx.setKeyboard），宿主在最终正文块统一合发
+}
+```
+
+- **老扩展 100% 向下兼容**：不声明 `order` / `dispose` 的老扩展顺序与行为不变；发扩展市场时可用 `typeof ctx.setSuggestPrompt === 'function'` 做双模探测，兼顾旧版插件。
+- **热重载与 CJS 支持**：修改或停用带 `dispose()` / 思考回调的 `.mjs` / `.cjs` / CommonJS `.js` 扩展时，宿主会先摘除活跃表、调用 `dispose()` 并清缓存/推进代次，重新启用未改文件也会干净重初始化；CJS 裸函数导出保留文件名，不会误用 `Function.name`。
 
 ### ★ 拆条补发：`ctx.send(text, { runChain: true })`
 
@@ -216,8 +253,8 @@ ob.send('文本');  ob.sendMedia({ path });  ob.last();  ob.active();
 
 ## 熔断
 
-同一个扩展**连续 5 次抛错**会被停用（不拖累其它扩展和正文），
-`resetOutboundBreaker(name?)` 复位；`listOutboundExtensions()` / `outboundActive()` / `lastOutboundCtx()` 供自检。
+同一个扩展**连续 5 次抛错**会被停用（不拖累其它扩展和正文；v1.15.9 起因 `ctx.signal` 超时中止引发的抛错不计入熔断），
+`/tools-reload` 或 `resetOutboundBreaker(name?)` 复位；`listOutboundExtensions()` / `outboundActive()` / `lastOutboundCtx()` 供自检。
 
 ## 另一个示例：`strip-protocol-tails.mjs`（清掉工具协议残尾）
 
