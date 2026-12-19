@@ -394,6 +394,8 @@ export interface OutboundLoadResult {
 export interface LoadOutboundOptions {
   dataRoot: string;
   logger: Logger;
+  /** ★ 2026-12-19：由 reloadExtOutbound 传入清理前快照中的思考回调归属集合（`${dataRoot}#${abs}`） */
+  activeReasoningOwners?: ReadonlySet<string>;
 }
 
 /** 跑链的入参（除正文外都可缺，缺了对应能力降级） */
@@ -499,6 +501,8 @@ interface ObBucket {
   disposedGen: Map<string, number>;
   /** ★ 2026-12-19：按桶串行化热重载（防并发 /tools-reload 重复调用 dispose 或后写覆盖） */
   loadQueue: Promise<void>;
+  /** ★ 2026-12-19：曾注册过 reasoning-bus 思考回调的绝对路径（停用时 clearReasoningHandlers 会清掉，重启用必须重跑顶层重新注册） */
+  reasoningPaths: Set<string>;
 }
 const buckets = new Map<string, ObBucket>();
 const ownerKey = new WeakMap<object, string>();
@@ -566,6 +570,7 @@ function ensureBucket(dataRoot: string, logger: Logger, apiCall?: unknown, kerne
       urls: new Map<string, string>(),
       disposedGen: new Map<string, number>(),
       loadQueue: Promise.resolve(),
+      reasoningPaths: new Set<string>(),
     };
     buckets.set(k, b);
   } else {
@@ -623,11 +628,14 @@ export function currentOutboundDataRoot(): string {
 }
 
 /** 重新装载（供热刷用）：没配置过则安静返回空结果 */
-export async function reloadOutboundExtensions(dataRoot?: string): Promise<OutboundLoadResult> {
+export async function reloadOutboundExtensions(
+  dataRoot?: string,
+  extraOpts?: { activeReasoningOwners?: ReadonlySet<string> },
+): Promise<OutboundLoadResult> {
   // ★ P1：按 dataRoot 取桶（不传就用当前 fallback 桶，兼容旧的单实例调用）
   const b = buckets.get(dataRoot ? obKey(dataRoot) : fallbackKey);
   if (!b) return emptyResult();
-  return loadOutboundExtensions(b.cfg);
+  return loadOutboundExtensions({ ...b.cfg, ...(extraOpts?.activeReasoningOwners ? { activeReasoningOwners: extraOpts.activeReasoningOwners } : {}) });
 }
 
 // ─────────────────────────── 装载 ───────────────────────────
@@ -789,13 +797,20 @@ async function loadOutboundExtensionsImpl(
     }
   };
 
+  const ownerRoot = String(dataRoot || '');
+  const hadReasoning = (abs: string): boolean => (
+    bucket?.reasoningPaths.has(abs) === true
+    || opts.activeReasoningOwners?.has(`${ownerRoot}#${abs}`) === true
+  );
+
   if (hits.length === 0) {
     // 清理前先停向退役扩展分派新正文
     if (bucket) bucket.loaded = [];
     await disposeReplacedOutbound(prevLoaded, new Set(), logger);
     for (const old of prevLoaded) {
-      // 仅对真正声明了 dispose() 的旧扩展推进代次/清缓存；无 dispose() 的老扩展停用重启用保持与基线一致
-      if (typeof old.dispose === 'function') {
+      // 声明了 dispose() 或曾注册过思考回调（已被 reload 清空）的退役扩展必须推进代次/清缓存，
+      // 确保重启用时能重新初始化并重新注册回调；纯无状态/无 dispose 且无思考回调的老扩展保持与基线一致。
+      if (typeof old.dispose === 'function' || hadReasoning(old.path)) {
         bumpGen(old.path);
         clearCjsCache(old.path);
       }
@@ -804,8 +819,7 @@ async function loadOutboundExtensionsImpl(
   }
 
   // ① 先判定哪些旧扩展保持未变（命中当前 ESM 缓存且仍在 loaded），在开始清理前即摘除退役扩展停止新分派，
-  //    随后在导入新模块**之前**先 dispose()；仅对声明了 dispose() 或文件确有改动的旧扩展推进代次/清缓存
-  //    （无 dispose() 且未改文件的老扩展停用重启用时保留原模块状态，与基线 100% 一致）。
+  //    随后在导入新模块**之前**先 dispose()；对声明了 dispose()、曾注册思考回调或文件确有改动的旧扩展推进代次/清缓存。
   const hitAbsSet = new Set(hits.map((h) => h.abs));
   const keptPaths = new Set<string>();
   for (const hit of hits) {
@@ -821,7 +835,7 @@ async function loadOutboundExtensionsImpl(
   for (const old of prevLoaded) {
     if (!keptPaths.has(old.path)) {
       const modified = hitAbsSet.has(old.path);
-      if (typeof old.dispose === 'function' || modified) {
+      if (typeof old.dispose === 'function' || hadReasoning(old.path) || modified) {
         bumpGen(old.path);
         clearCjsCache(old.path);
       }
@@ -836,7 +850,6 @@ async function loadOutboundExtensionsImpl(
   //   ★ 第 2 轮复审：归属不能存全局变量 —— 装载是 `await import()`，两个实例并发装载会互相覆盖。
   //   改成 AsyncLocalStorage：归属跟着这次 `run()` 的异步调用链走。
   const rb = await import('./reasoning-bus.js').catch(() => undefined);
-  const ownerRoot = String(dataRoot || '');
   for (const hit of hits) {
     const f = hit.name;
     const abs = hit.abs;
@@ -858,6 +871,11 @@ async function loadOutboundExtensionsImpl(
         ? await rb.runWithReasoningOwner(`${ownerRoot}#${abs}`, doImport)
         : await doImport()) as Parameters<typeof normalizeOutbound>[0];
       bucket?.urls.set(abs, url);
+      // 记录本文件在新鲜导入后是否注册了思考回调（缓存命中时保持既有标记，避免因清后待恢复误删）
+      if (bucket && !cached && rb && typeof rb.countReasoningHandlers === 'function') {
+        if (rb.countReasoningHandlers(`${ownerRoot}#${abs}`) > 0) bucket.reasoningPaths.add(abs);
+        else bucket.reasoningPaths.delete(abs);
+      }
       const ext = normalizeOutbound(mod, f, abs, logger);
       if (!ext) {
         bumpGen(abs);

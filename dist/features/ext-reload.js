@@ -133,7 +133,8 @@ export async function reloadExtOutbound(dataRoot) {
         // ★★ 2026-11-14（CodeRabbit 复审）：P1 之后 reloadOutboundExtensions 已按 dataRoot 取桶，
         //   这里不再需要「当前配置对比」—— 那个判断在配了 A、B 之后永远只返回最后一个，
         //   导致请求 A 反而报目录不匹配、A 永远热刷不了。直接下传 dataRoot 即可。
-        const r = await reloadOutboundExtensions(dataRoot);
+        const activeReasoningOwners = new Set((snap?.items ?? []).map((it) => it.owner));
+        const r = await reloadOutboundExtensions(dataRoot, { activeReasoningOwners });
         // ★ 2026-12-19（CodeRabbit）：只恢复「本次仍装载且命中 ESM 缓存（未重跑）」的模块回调；
         //   已停用/卸载的模块已执行 dispose() 且推进了导入代次（重新启用时会真正重新初始化并重新注册回调），
         //   绝不再恢复已退役模块的旧回调。

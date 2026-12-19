@@ -568,4 +568,46 @@ describe('出站 ctx 新一等能力（signal / target.peerId / getConfig / sess
     expect(fgAborted).toBe(false);
     expect(sendDecorated).toHaveBeenCalledTimes(1);
   });
+
+  it('无 dispose() 但注册了 reasoning-bus 思考回调的扩展：停用再原样启用后思考回调仍能重新注册并触发', async () => {
+    const rb = await import('./reasoning-bus.js');
+    const { reloadExtOutbound } = await import('./ext-reload.js');
+    const seen: string[] = [];
+    const capKey = Symbol.for('qqbot.test.reasoning-reenable');
+    Reflect.set(globalThis, capKey, (txt: string) => seen.push(txt));
+
+    const dir = join(root, '.qqbot-extensions/outbound');
+    mkdirSync(dir, { recursive: true });
+    const f = join(dir, 'think_no_dispose.mjs');
+    writeFileSync(
+      f,
+      `const rb = globalThis[Symbol.for('im-qqbot.reasoning')];
+      rb?.onDelta?.((_aid, text) => {
+        globalThis[Symbol.for('qqbot.test.reasoning-reenable')]?.(text);
+      });
+      export default function (ctx, next) { return next(); }`,
+    );
+
+    try {
+      await reloadExtOutbound(root);
+      rb.feedReasoning('agent-1', 'first');
+      expect(seen).toEqual(['first']);
+
+      // 停用扩展并重载：思考回调应被摘除
+      const bak = join(root, 'think_no_dispose.mjs.bak');
+      renameSync(f, bak);
+      await reloadExtOutbound(root);
+      rb.feedReasoning('agent-1', 'while-disabled');
+      expect(seen).toEqual(['first']);
+
+      // 原样移回（未改 mtime）并重载：必须重新执行顶层注册回调
+      renameSync(bak, f);
+      await reloadExtOutbound(root);
+      rb.feedReasoning('agent-1', 'after-reenable');
+      expect(seen).toEqual(['first', 'after-reenable']);
+    } finally {
+      rb.clearReasoningHandlers(root);
+      Reflect.deleteProperty(globalThis, capKey);
+    }
+  });
 });

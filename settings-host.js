@@ -7096,27 +7096,67 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
           }
           end += 1;
         }
-        if (end > cursor + 1) {
-          const kTok = tokens[cursor];
-          const colonTok = tokens[cursor + 1];
-          if ((kTok.t === 'ident' || kTok.t === 'str') && colonTok.t === 'punct' && colonTok.v === ':') {
-            const propName = kTok.v;
-            const valStart = cursor + 2;
-            const valLen = end - valStart;
-            if (propName === 'key') {
-              if (valLen === 1 && tokens[valStart].t === 'str') {
-                keyKind = 'str';
-                keyVal = tokens[valStart].v;
-              } else {
-                keyKind = 'dynamic';
+        if (end > cursor) {
+          // 检测对象展开 `...expr`（如 `{ ...baseSecretField }`）：在 qqbotSettingsPage 内标记为不确定
+          if (
+            inPage
+            && end >= cursor + 3
+            && tokens[cursor].t === 'punct' && tokens[cursor].v === '.'
+            && tokens[cursor + 1].t === 'punct' && tokens[cursor + 1].v === '.'
+            && tokens[cursor + 2].t === 'punct' && tokens[cursor + 2].v === '.'
+          ) {
+            uncertain = true;
+          } else if (end > cursor + 1) {
+            const kTok = tokens[cursor];
+            let propName = '';
+            let propKnown = false;
+            let propDynamic = false;
+            let valStart = -1;
+
+            if ((kTok.t === 'ident' || kTok.t === 'str')
+              && tokens[cursor + 1].t === 'punct' && tokens[cursor + 1].v === ':') {
+              propName = kTok.v;
+              propKnown = true;
+              valStart = cursor + 2;
+            } else if (kTok.t === 'punct' && kTok.v === '[') {
+              // 计算属性名：`["secret"]: true` 或 `[KEY_VAR]: true`
+              let bDepth = 1;
+              let kEnd = cursor + 1;
+              while (kEnd < end && bDepth > 0) {
+                if (tokens[kEnd].t === 'punct' && tokens[kEnd].v === '[') bDepth += 1;
+                else if (tokens[kEnd].t === 'punct' && tokens[kEnd].v === ']') bDepth -= 1;
+                if (bDepth > 0) kEnd += 1;
               }
-            } else if (propName === 'secret') {
-              if (valLen === 1 && tokens[valStart].t === 'ident' && tokens[valStart].v === 'true') {
-                secretKind = 'true';
-              } else if (valLen === 1 && tokens[valStart].t === 'ident' && tokens[valStart].v === 'false') {
-                secretKind = 'false';
-              } else {
-                secretKind = 'dynamic';
+              if (bDepth === 0 && kEnd + 1 < end && tokens[kEnd + 1].t === 'punct' && tokens[kEnd + 1].v === ':') {
+                valStart = kEnd + 2;
+                if (kEnd === cursor + 2 && tokens[cursor + 1].t === 'str') {
+                  propName = tokens[cursor + 1].v;
+                  propKnown = true;
+                } else {
+                  propDynamic = true;
+                }
+              }
+            }
+
+            if (propDynamic && inPage) {
+              uncertain = true;
+            } else if (propKnown && valStart >= 0) {
+              const valLen = end - valStart;
+              if (propName === 'key') {
+                if (valLen === 1 && tokens[valStart].t === 'str') {
+                  keyKind = 'str';
+                  keyVal = tokens[valStart].v;
+                } else {
+                  keyKind = 'dynamic';
+                }
+              } else if (propName === 'secret') {
+                if (valLen === 1 && tokens[valStart].t === 'ident' && tokens[valStart].v === 'true') {
+                  secretKind = 'true';
+                } else if (valLen === 1 && tokens[valStart].t === 'ident' && tokens[valStart].v === 'false') {
+                  secretKind = 'false';
+                } else {
+                  secretKind = 'dynamic';
+                }
               }
             }
           }
@@ -7159,6 +7199,8 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
     return { keys, uncertain };
   }
 
+  const MAX_CFG_DEPTH = 32;
+
   function redactExtConfigObj(rawObj, secInfo) {
     const secKeys = secInfo instanceof Set ? secInfo : (secInfo?.keys instanceof Set ? secInfo.keys : new Set());
     const uncertain = !(secInfo instanceof Set) && secInfo?.uncertain === true;
@@ -7167,16 +7209,18 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
       || (keyName && (secKeys.has(keyName) || EXT_SECRET_KEY_RE.test(keyName)))
       || (dotPath && secKeys.has(dotPath))
     );
-    const walk = (val, keyName, dotPath, depth) => {
+    const walk = (val, keyName, dotPath, parentSensitive, depth) => {
+      const curSec = parentSensitive || isSensitiveKey(keyName, dotPath);
       if (typeof val === 'string') {
-        return (val.length > 0 && isSensitiveKey(keyName, dotPath)) ? SECRET_MASK : val;
+        return (val.length > 0 && curSec) ? SECRET_MASK : val;
       }
-      if (depth >= 16 || val === null || typeof val !== 'object') return val;
+      if (val === null || typeof val !== 'object') return val;
+      // 超过深度上限绝不原样透出未检查的子树：统一保守返回 SECRET_MASK（写回时 prepareSecretPreservingWrite 可原样还原）
+      if (depth >= MAX_CFG_DEPTH) return SECRET_MASK;
       if (Array.isArray(val)) {
-        const parentSec = isSensitiveKey(keyName, dotPath);
         return val.map((item) => {
-          if (typeof item === 'string') return (item.length > 0 && parentSec) ? SECRET_MASK : item;
-          if (item && typeof item === 'object') return walk(item, '', dotPath, depth + 1);
+          if (typeof item === 'string') return (item.length > 0 && curSec) ? SECRET_MASK : item;
+          if (item && typeof item === 'object') return walk(item, '', dotPath, curSec, depth + 1);
           return item;
         });
       }
@@ -7184,12 +7228,12 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
       for (const [k, v] of Object.entries(val)) {
         if (!SAFE_CFG_KEY(k)) continue;
         const nextDot = dotPath ? `${dotPath}.${k}` : k;
-        out[k] = walk(v, k, nextDot, depth + 1);
+        out[k] = walk(v, k, nextDot, curSec, depth + 1);
       }
       return out;
     };
     if (!isPlainCfgObj(rawObj)) return {};
-    return walk(rawObj, '', '', 0);
+    return walk(rawObj, '', '', false, 0);
   }
 
   function prepareSecretPreservingWrite(cfgPath, submittedObj, isPatch) {
@@ -7213,7 +7257,7 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
         if (!hasPrevKey) return ERR_MISSING;
         return { ok: true, value: prevVal };
       }
-      if (depth >= 16 || subVal === null || typeof subVal !== 'object') {
+      if (depth >= MAX_CFG_DEPTH || subVal === null || typeof subVal !== 'object') {
         return { ok: true, value: subVal };
       }
       if (Array.isArray(subVal)) {

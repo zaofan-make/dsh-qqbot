@@ -323,6 +323,8 @@ export interface OutboundLoadResult {
 export interface LoadOutboundOptions {
     dataRoot: string;
     logger: Logger;
+    /** ★ 2026-12-19：由 reloadExtOutbound 传入清理前快照中的思考回调归属集合（`${dataRoot}#${abs}`） */
+    activeReasoningOwners?: ReadonlySet<string>;
 }
 /** 跑链的入参（除正文外都可缺，缺了对应能力降级） */
 export interface RunOutboundOptions {
@@ -427,7 +429,9 @@ export declare function configureOutboundExtensions(opts: {
 export declare function registerOutboundOwner(dataRoot: string, owner: unknown): void;
 export declare function currentOutboundDataRoot(): string;
 /** 重新装载（供热刷用）：没配置过则安静返回空结果 */
-export declare function reloadOutboundExtensions(dataRoot?: string): Promise<OutboundLoadResult>;
+export declare function reloadOutboundExtensions(dataRoot?: string, extraOpts?: {
+    activeReasoningOwners?: ReadonlySet<string>;
+}): Promise<OutboundLoadResult>;
 /**
  * 扫描 `{dataRoot}/.qqbot-extensions/outbound/*.mjs` 并装载。
  *

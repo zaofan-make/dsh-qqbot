@@ -404,4 +404,94 @@ describe('QQBot settings host routes', () => {
     const savedDyn = JSON.parse(await import('node:fs').then((fs) => fs.readFileSync(dynCfg, 'utf8')));
     expect(savedDyn).toEqual({ opaque: 'real-opaque', enabled: false });
   });
+
+  it('handles computed secret properties, sensitive parent propagation, and deep-object redaction fallback', async () => {
+    const workDir = join(root, 'bot-secret-computed-ws');
+    const botRoot = join(workDir, 'dshqqbot');
+    const outDir = join(botRoot, '.qqbot-extensions', 'outbound');
+    const cfgDir = join(botRoot, '.qqbot-extensions', '.state', 'ext-config');
+    mkdirSync(outDir, { recursive: true });
+    mkdirSync(cfgDir, { recursive: true });
+
+    // 1. 静态字符串计算属性 `["secret"]: true` + 敏感父键对象/数组传播 + 超深对象（>32 层）安全回退
+    writeFileSync(join(outDir, 'computed_demo.mjs'), [
+      'export const qqbotSettingsPage = {',
+      '  title: "Computed Demo",',
+      '  schema: [',
+      '    { key: "credential", ["secret"]: true },',
+      '    { key: "label", type: "string" },',
+      '  ],',
+      '};',
+      'export default async function () {}',
+    ].join('\n'), 'utf8');
+
+    // 构造 36 层嵌套对象，叶子含明文
+    let deep: Record<string, unknown> = { leaf: 'ultra-deep-plaintext' };
+    for (let i = 0; i < 36; i++) deep = { nested: deep };
+
+    const compCfg = join(cfgDir, 'computed_demo.json');
+    writeFileSync(compCfg, JSON.stringify({
+      credential: 'sk-computed-1',
+      label: 'keep-plain',
+      token: { value: 'raw-token-obj', items: ['raw-token-arr', { inner: 'raw-token-inner' }] },
+      deepWrap: deep,
+    }, null, 2), 'utf8');
+
+    const gc = await request(
+      'GET',
+      `/api/qqbot-settings/ext-config?id=computed_demo&scope=data&dataRoot=${encodeURIComponent(botRoot)}`,
+    );
+    expect(gc.status).toBe(200);
+    expect(gc.body.config.credential).toBe('********');
+    expect(gc.body.config.label).toBe('keep-plain');
+    expect(gc.body.config.token).toEqual({
+      value: '********',
+      items: ['********', { inner: '********' }],
+    });
+    // 超深子树绝不泄露明文
+    expect(JSON.stringify(gc.body.config.deepWrap)).not.toContain('ultra-deep-plaintext');
+    expect(JSON.stringify(gc.body.config.deepWrap)).toContain('********');
+
+    // 回传敏感父键内部掩码与普通字段修改：真值全部保留
+    const pc = await request('POST', '/api/qqbot-settings/ext-config', {
+      id: 'computed_demo',
+      scope: 'data',
+      dataRoot: botRoot,
+      patch: {
+        credential: '********',
+        label: 'updated-plain',
+        token: { value: '********', items: ['********', { inner: '********' }] },
+        deepWrap: gc.body.config.deepWrap,
+      },
+    });
+    expect(pc.status).toBe(200);
+    expect(pc.body.config.credential).toBe('********');
+    expect(pc.body.config.token).toEqual({
+      value: '********',
+      items: ['********', { inner: '********' }],
+    });
+    const savedComp = JSON.parse(await import('node:fs').then((fs) => fs.readFileSync(compCfg, 'utf8')));
+    expect(savedComp.credential).toBe('sk-computed-1');
+    expect(savedComp.label).toBe('updated-plain');
+    expect(savedComp.token).toEqual({
+      value: 'raw-token-obj',
+      items: ['raw-token-arr', { inner: 'raw-token-inner' }],
+    });
+    expect(JSON.stringify(savedComp.deepWrap)).toContain('ultra-deep-plaintext');
+
+    // 2. 动态计算属性名 `[K]: true` 触发保守脱敏（GET/POST 均不泄明文）
+    writeFileSync(join(outDir, 'dyn_comp.mjs'), [
+      'const K = "secret";',
+      'export const qqbotSettingsPage = { schema: [{ key: "hiddenVal", [K]: true }] };',
+      'export default async function () {}',
+    ].join('\n'), 'utf8');
+    const dcCfg = join(cfgDir, 'dyn_comp.json');
+    writeFileSync(dcCfg, JSON.stringify({ hiddenVal: 'top-secret', flag: true }, null, 2), 'utf8');
+    const gdc = await request(
+      'GET',
+      `/api/qqbot-settings/ext-config?id=dyn_comp&scope=data&dataRoot=${encodeURIComponent(botRoot)}`,
+    );
+    expect(gdc.status).toBe(200);
+    expect(gdc.body.config).toEqual({ hiddenVal: '********', flag: true });
+  });
 });
