@@ -185,4 +185,116 @@ describe('QQBot settings host routes', () => {
 
     writeFileSync(join(profile, 'cordis.patch.yml'), '[]\n');
   });
+
+  it('masks secret:true fields (including quoted keys) on ext-config & ext-panel and fails closed with 409 on broken/missing mask writeback', async () => {
+    const workDir = join(root, 'bot-secret-ws');
+    const botRoot = join(workDir, 'dshqqbot');
+    const outDir = join(botRoot, '.qqbot-extensions', 'outbound');
+    const cfgDir = join(botRoot, '.qqbot-extensions', '.state', 'ext-config');
+    mkdirSync(outDir, { recursive: true });
+    mkdirSync(cfgDir, { recursive: true });
+
+    // 声明两种写法的 secret:true 字段：普通标识键 + 带引号键（JSON 风格对象字面量），以及一个非敏感字段
+    writeFileSync(join(outDir, 'secret_demo.mjs'), [
+      'export const qqbotSettingsPage = {',
+      '  title: "Secret Demo",',
+      '  schema: [',
+      '    { key: "plainCred", label: "A", type: "text", secret: true },',
+      '    { "key": "quotedCred", "label": "B", "type": "text", "secret": true },',
+      '    { "secret": true, "key": "reverseCred", "label": "C", "type": "text" },',
+      '    { key: "normalLabel", label: "D", type: "text" },',
+      '  ],',
+      '};',
+      'export default async function () {}',
+    ].join('\n'), 'utf8');
+
+    const cfgPath = join(cfgDir, 'secret_demo.json');
+    writeFileSync(cfgPath, JSON.stringify({
+      plainCred: 'sk-alpha-111',
+      quotedCred: 'sk-beta-222',
+      reverseCred: 'sk-gamma-333',
+      normalLabel: 'hello-world',
+    }, null, 2), 'utf8');
+
+    // 1. GET /ext-config 应遮蔽全部 secret:true（含带引号键与倒序键），普通字段明文返回
+    const ecGet = await request(
+      'GET',
+      `/api/qqbot-settings/ext-config?id=secret_demo&scope=data&dataRoot=${encodeURIComponent(botRoot)}`,
+    );
+    expect(ecGet.status).toBe(200);
+    expect(ecGet.body.ok).toBe(true);
+    expect(ecGet.body.config).toEqual({
+      plainCred: '********',
+      quotedCred: '********',
+      reverseCred: '********',
+      normalLabel: 'hello-world',
+    });
+
+    // 2. POST /ext-config 传回掩码时应保留磁盘真值并只更新普通字段
+    const ecPost = await request('POST', '/api/qqbot-settings/ext-config', {
+      id: 'secret_demo',
+      scope: 'data',
+      dataRoot: botRoot,
+      patch: { quotedCred: '********', normalLabel: 'updated-label' },
+    });
+    expect(ecPost.status).toBe(200);
+    expect(ecPost.body.ok).toBe(true);
+    expect(ecPost.body.config.quotedCred).toBe('********');
+    expect(ecPost.body.config.normalLabel).toBe('updated-label');
+    const saved1 = JSON.parse(await import('node:fs').then((fs) => fs.readFileSync(cfgPath, 'utf8')));
+    expect(saved1.quotedCred).toBe('sk-beta-222');
+    expect(saved1.normalLabel).toBe('updated-label');
+
+    // 3. GET /ext-panel 同样遮蔽 secret:true 字段，POST 传回掩码保留磁盘真值
+    const epGet = await request(
+      'GET',
+      `/api/qqbot-settings/ext-panel?kind=outbound&file=secret_demo.mjs&cwd=${encodeURIComponent(workDir)}`,
+    );
+    expect(epGet.status).toBe(200);
+    expect(epGet.body.ok).toBe(true);
+    expect(epGet.body.values).toEqual({
+      plainCred: '********',
+      quotedCred: '********',
+      reverseCred: '********',
+      normalLabel: 'updated-label',
+    });
+
+    const epPost = await request('POST', '/api/qqbot-settings/ext-panel', {
+      kind: 'outbound',
+      file: 'secret_demo.mjs',
+      cwd: workDir,
+      values: {
+        plainCred: '********',
+        quotedCred: '********',
+        reverseCred: '********',
+        normalLabel: 'panel-label',
+      },
+    });
+    expect(epPost.status).toBe(200);
+    const saved2 = JSON.parse(await import('node:fs').then((fs) => fs.readFileSync(cfgPath, 'utf8')));
+    expect(saved2).toEqual({
+      plainCred: 'sk-alpha-111',
+      quotedCred: 'sk-beta-222',
+      reverseCred: 'sk-gamma-333',
+      normalLabel: 'panel-label',
+    });
+
+    // 4. fail-closed 409：对磁盘中不存在的键或损坏的 JSON 文件提交掩码时拒绝写入
+    const missingMask = await request('POST', '/api/qqbot-settings/ext-config', {
+      id: 'secret_demo',
+      scope: 'data',
+      dataRoot: botRoot,
+      patch: { neverExistedSecret: '********' },
+    });
+    expect(missingMask.status).toBe(409);
+
+    writeFileSync(cfgPath, '{not-valid-json', 'utf8');
+    const corruptMask = await request('POST', '/api/qqbot-settings/ext-panel', {
+      kind: 'outbound',
+      file: 'secret_demo.mjs',
+      cwd: workDir,
+      values: { quotedCred: '********', normalLabel: 'x' },
+    });
+    expect(corruptMask.status).toBe(409);
+  });
 });

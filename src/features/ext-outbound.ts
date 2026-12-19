@@ -744,7 +744,9 @@ async function loadOutboundExtensionsImpl(
     try {
       const resolved = cjsRequire.resolve(abs);
       delete cjsRequire.cache[resolved];
-    } catch { /* 尚未加载或路径已删除 */ }
+    } catch {
+      try { delete cjsRequire.cache[abs]; } catch { /* ignore */ }
+    }
   };
 
   if (hits.length === 0) {

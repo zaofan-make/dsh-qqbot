@@ -6873,8 +6873,8 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
     if (!dataRoot || !safeId) return out;
     const kinds = ['outbound', 'inbound', 'tools', 'commands', 'hooks', 'botplay'];
     const exts = ['.mjs', '.js', '.cjs'];
-    const reKeyFirst = /key\s*:\s*['"]([A-Za-z0-9_\-]+)['"][^{}]{0,300}?secret\s*:\s*true\b/g;
-    const reSecFirst = /secret\s*:\s*true\b[^{}]{0,300}?key\s*:\s*['"]([A-Za-z0-9_\-]+)['"]/g;
+    const reKeyFirst = /(?:"key"|'key'|\bkey)\s*:\s*['"]([A-Za-z0-9_\-]+)['"][^{}]{0,300}?(?:"secret"|'secret'|\bsecret)\s*:\s*true\b/g;
+    const reSecFirst = /(?:"secret"|'secret'|\bsecret)\s*:\s*true\b[^{}]{0,300}?(?:"key"|'key'|\bkey)\s*:\s*['"]([A-Za-z0-9_\-]+)['"]/g;
     for (const k of kinds) {
       for (const suf of exts) {
         try {
