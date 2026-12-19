@@ -6297,3 +6297,42 @@ getAll(scope) {
   - 采用 `agent.steer` → 忙时 `agent.inject` → 闲时 `agent.followup` 阶梯路由；`caps.interjectTo` 严格绑定签发实例与网关代次，会话被回收时自动 `getOrCreate` 重建；`appendInterject` 跟踪 fork 换代后的最新 `rec.agent`。
   - 支持可选 `{ asOwner?: boolean; ownerOpenid?: string }`：默认 fail-closed 不赋予主人身份；`asOwner: true` 仅从本实例配置的主人白名单 `config.groupAdmin.owners` 解析（缺省取 `owners[0]`，显式 `ownerOpenid` 必须在白名单内，否则拒绝返回 `false`），命中时绑定当前回合 `turnSenderId`（使 `env.user.isOwner === true`，绝不修改 `panelTurnAuthorized`）。
   - **v3 / v4 终审收口**：抽公共执行器 `executeInterjectOnRecord` 统一三处状态机——严格只认 `turnDispatched` 判忙（`turnActive && !turnDispatched` 入站预占位窗口走 `inject` 不抢跑 `steer`，请求 `asOwner` 时 fail-closed）、宿主抛错完整回滚状态快照、忙降级 `followup` 拒绝 `asOwner`、悬空 `baseAgent` 拒绝投递、QQ 插话进 Web 回合仅置 `interjectLifted`（不刷新 `lastInboundAt`，纯出站反馈不解除）；`SessionManager.getOrCreate` 卸载分支释放句柄前检查 `managersOf()` 防止误杀热重建继任者复用的 `agent`；`inbound.ts` 封死 CWE-73 群聊正文任意本机路径读取、统一 `inferMediaKind` 图片分类、并将 `prepareAggregateBlocks` 加上共享在途 `claimed` 锁（成功提交、失败释放）；`debounce.ts` 补齐按 peer 串行 `peerFlushTail`（串行化 `flush` 与同 peer 即时直放；忙回合 `interjectBatch` 仍在串行前即时执行以保响应）、串行内复查静默忙态、按快照 `qqConsumedHistoryIds` 精确清理群历史（`consumeGroupHistory` 保留下载期间新到达的群消息）、混合私聊与群聊早条文件下载、下载后复查 `disposed`、静默超时不强放、多实例 `injectSynthetic({ interject: true })` 必须指定 `owner`、`silentOnlyReason` 透传及文件按原 URL 匹配且跳过超限文件不替换 URL；`menu-seed.ts` + `settings-host.js` 均严格拒绝显式 `null` 与 `null` 菜单项，并由 `setupMiddlewares` 绑定当前网关实时 `inboundExts` + `isNoWakeEnabled()` 启用态（GET 前与 PUT 前双检，有运行时检查时不再被磁盘旧文件误拦）。
+
+---
+
+## §55 PR #157（`v1.15.9`）—— 出站扩展 v2 底座 + 市场双模自适应实战踩坑（2026-12-19）
+
+### 55.1 一等公民装饰槽位与降级链的 4 个真坑（`ext-outbound.ts` / `outbound-buffer.ts` / `bootstrap.ts`）
+
+- **长回复分块不要每块都挂按钮/气泡**：`sendRichOutbound` 仅在**最后一个文本块**上挂载 `ctx.decorations`（`keyboard` / `suggestPrompt`），避免长回复切成 3 段时每段底下都挂一排按钮刷屏。
+- **`suggest_prompt` 仅私聊有效且截断必须按码点**：群聊（`group`）静默剥离 `suggest_prompt` 不报错；文案归一化用 `Array.from(s).slice(0, 20)`（按 Unicode 码点），绝不能用 `s.slice(0, 20)` 把 emoji 代理对劈成乱码。
+- **装饰发送失败必须「保被动锚点优先」**：私聊月度主动配额稀缺，不能 `msg_type=2` 首发失败就直接剥 `msgId` 转主动。正确降级序：① 保 `msgId` 降级形态（纯文本+气泡 / 仅键盘）→ ② 摘 `msgId` 转主动重试完整装饰及降级 → ③ 最终回落 `sendMarkdown` 保正文不丢。
+- **Node `fetch` 不确定网络错藏在深层 `cause` 里，绝不能二次重发**：Node 22+/26 的 `undici` 超时/断连外层往往只有 `TypeError: fetch failed`，真正错误码（`UND_ERR_HEADERS_TIMEOUT` / `UND_ERR_BODY_TIMEOUT` / `UND_ERR_SOCKET` / `ETIMEDOUT`）藏在 `err.cause`（甚至多层 `cause`）。`isUncertainNetworkError()` 必须沿 `cause` 链最多查 5 层（兼容普通对象错误），命中即立刻停手，避免平台已收包却重发双份。老 sender 无 `sendDecorated` 降级走 `sendMarkdownWithKeyboard` 时同样必须拦截不确定网络错。
+
+### 55.2 硬超时 `ctx.signal` 与 `ctx.background()` 隔离踩坑
+
+- **只靠外层 `Promise.race` 挡不住超时后双发**：出站链 8s 硬超时后宿主会把原文发出去；若慢扩展未感知中止，过 2 秒返回继续 `ctx.send` / `ctx.rewrite`，用户就会收到两遍消息。必须给 `ctx` 注入 `AbortSignal` 与 `deadlineMs`，在所有 mutator、`send`/`sendMedia`/`emit` 入口及生产 `sendDecorated` 内部每步降级前检查 `isFgAborted()`。
+- **`ctx.background(fn)` 必须用 `AsyncLocalStorage` 与前台 `signal` 脱钩**：超时前已放行的后台重活（配图/语音）属于合法后台任务，不能被前台超时 `signal` 误杀；同时前台 `ctx.send({ runChain: true })` 触发的子链必须继承父 `signal`，不能绕过超时守卫。
+- **尊重 `ctx.signal` 主动 abort 抛错不能计入熔断**：若把中止错误算进连续 5 次熔断，网络抖动超时几回就会把正常扩展误杀停用。
+
+### 55.3 热重载 `dispose()` 与 Node 模块缓存的 4 个真坑（`ext-outbound.ts` / `ext-reload.ts`）
+
+- **重载顺序铁律：先摘除 `bucket.loaded` → 再 `await dispose()` → 最后 `import` 新模块**。如果先 `import` 新模块再 `dispose()` 旧模块，旧模块的 `dispose()` 会把新模块刚写进 `globalThis` / 定时器的资源误删掉。
+- **Node ESM `import()` 对 CommonJS（`.cjs` 及 CommonJS `.js`）完全无视 `?v=&g=` 查询参数**：停用并调用 `dispose()` 后再原样重新启用，走 `import(url + '?v=...&g=1')` 会直接复用已关闭的旧实例！正解：`.js` 先查最近 `package.json` 的 `type` 字段，未声明时用 `new vm.Script('(function(exports,require,module,__filename,__dirname){\n...\n})')` 做零执行语法判定（含 `import`/`export`/`import.meta`/顶层 `await` 走 ESM `import(url)`，否则走 `createRequire`）；CJS 一律 `cjsRequire` + `delete cjsRequire.cache[resolved]`（文件已删时在 `catch` 中兜底 `delete cjsRequire.cache[abs]`）。
+- **CJS 裸函数导出的 `Function.name` 陷阱**：`module.exports = function middleware(ctx, next) {}` 改走 `cjsRequire` 后拿到的是函数本身，直接读 `mod.name` 会取到 JS 内置函数名 `"middleware"` 而非文件名，导致多个扩展撞名、串写同一个 `ctx.store` 并破坏 `skipExtensions`。`typeof mod === 'function'` 时必须忽略 `Function.name`，统一回退文件名。
+- **停用重启用「是否推进代次」的精确分界**：
+  - 声明了 `dispose()` 或曾注册过 `reasoning-bus` 思考回调（`bucket.reasoningPaths` / `reloadExtOutbound` 传入的 `activeReasoningOwners`）的退役扩展：**必须**推进代次并清 CJS 缓存，确保重新启用未修改文件时重跑顶层初始化与思考回调注册（否则 `clearReasoningHandlers` 删掉回调后不会再注册回来）；
+  - 未声明 `dispose()` 且无思考回调的未改文件老扩展（如 `turn-once`）：停用重启用时不强推代次，保持与基线一致。
+
+### 55.4 静默回合清理与 `settings-host.js` 掩码的工程取舍
+
+- **`webTurnSilent` 与 `gateSilenced` 都要放行 `turnEnd` 清理**：`turn-once` 等扩展在 `send` 阶段把正文暂存在内存里；若静默回合完全跳过 `turnEnd`，暂存会串进下一正常回合。正确做法：`turnEnd` 照常跑，但传入 `silenced: true`（拦死全部外发动作、只放行 `rewrite()` 清暂存或走带图豁免）与不计数的 target 快照 `{ ...record.replyTarget }`（避免空跑白耗被动配额）。
+- **`ctx.getConfig()` 与面板落盘文件名必须同口径**：与 `settings-host.js` 的 `extConfigPath` 统一规则（保留中文、其余非安全字符转 `_`，保留尾随空格兼容老配置名），且合并默认值时过滤 `__proto__`/`constructor`/`prototype`。
+- **别在本机回环接口上为静态分析边角无限套娃**：`ext-panel` / `ext-config` 本身已有 `isTrusted` 回环同源围栏。复审中曾为迎合静态检查给 `ext-config` 写了 ~340 行手写 JS 词法扫描器，结果引出模板转义、计算属性、跨文件 import 等无穷边角且无实际安全收益。最终及时止损瘦身回 ~118 行：`ext-panel` 直接复用既有 `page.schema` 的 `secret: true`，`ext-config` 走敏感键名正则 + 递归脱敏 + `409` fail-closed 保真回写。
+
+### 55.5 扩展市场双模自适应经验（`whale-choice-suggest` + `poke`）
+
+- **发市场包不要靠抬高 `minPluginVersion` 逼老用户升级**：运行时探测 `typeof ctx.setSuggestPrompt === 'function'` / `typeof ctx.setKeyboard === 'function'` / `typeof ctx.getConfig === 'function'` / `ctx.sessionModel`：
+  - 新版插件：`whale-choice-suggest` 声明 `export const order = -10` 先剥 `[建议]` 标记再挂槽位并 `return next()`，`poke`（默认 `order = 0`）按干净正文选情绪挂键盘并 `return next()`，与 TTS / 表情包等任意扩展和平共存；
+  - 旧版插件：自动回退 `globalThis[Symbol.for('im-qqbot.card-decorators')]` 协作与独立发气泡兜底（混装「新版建议 + 旧版情绪按钮」时，旧钩子直接复用已挂好的 `ctx.decorations.suggestPrompt`，避免重复调 API）。
+- **上架市场仓库清点**：去除默认提示词/简介中的个人机器人硬编码名称，配 4:3 封面图，跑 `node scripts/build-index.mjs` 与 `node scripts/check-packs.mjs` 校验后再推 `main`。
