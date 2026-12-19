@@ -76,9 +76,9 @@ export function outboundExtensionsDir(dataRoot) {
 const buckets = new Map();
 const ownerKey = new WeakMap();
 let fallbackKey = '';
-/** 统一扩展配置文件 ID 规范化（与 settings-host.js extConfigPath 100% 同口径：保留中文，非安全字符统一转下划线） */
+/** 统一扩展配置文件 ID 规范化（与 settings-host.js extConfigPath 100% 同口径：保留中文，其余非安全字符转下划线） */
 export function sanitizeExtConfigId(rawId) {
-    return String(rawId || '').trim().replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5]/g, '_');
+    return String(rawId || '').replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5]/g, '_');
 }
 /**
  * 判定是否为“投递结果不确定”的网络/超时异常（沿 cause 链最多查 5 层，兼容 Node fetch undici 与普通对象错误）。

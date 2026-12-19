@@ -508,9 +508,9 @@ const buckets = new Map<string, ObBucket>();
 const ownerKey = new WeakMap<object, string>();
 let fallbackKey = '';
 
-/** 统一扩展配置文件 ID 规范化（与 settings-host.js extConfigPath 100% 同口径：保留中文，非安全字符统一转下划线） */
+/** 统一扩展配置文件 ID 规范化（与 settings-host.js extConfigPath 100% 同口径：保留中文，其余非安全字符转下划线） */
 export function sanitizeExtConfigId(rawId: string): string {
-  return String(rawId || '').trim().replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5]/g, '_');
+  return String(rawId || '').replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5]/g, '_');
 }
 
 /**

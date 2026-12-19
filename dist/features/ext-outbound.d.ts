@@ -395,7 +395,7 @@ export interface RunOutboundOptions {
     appendSilent?: (text: string) => unknown;
 }
 export declare function outboundExtensionsDir(dataRoot: string): string;
-/** 统一扩展配置文件 ID 规范化（与 settings-host.js extConfigPath 100% 同口径：保留中文，非安全字符统一转下划线） */
+/** 统一扩展配置文件 ID 规范化（与 settings-host.js extConfigPath 100% 同口径：保留中文，其余非安全字符转下划线） */
 export declare function sanitizeExtConfigId(rawId: string): string;
 /**
  * 判定是否为“投递结果不确定”的网络/超时异常（沿 cause 链最多查 5 层，兼容 Node fetch undici 与普通对象错误）。

@@ -6869,345 +6869,12 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
   const EXT_SECRET_KEY_RE = /secret|token|password|apikey|api_key|_key$/i;
   const isPlainCfgObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
   const SAFE_CFG_KEY = (k) => k !== '__proto__' && k !== 'constructor' && k !== 'prototype';
-
-  /**
-   * 零代码执行的轻量 JS 词法扫描器：把源码切分为 token 流（跳过注释，完整处理引号字符串、
-   * 模板字面量 `${...}` 与正则字面量，避免字符串内 `{}` 或正则内引号截断扫描）。
-   */
-  function tokenizeJsForStaticSchema(src) {
-    const tokens = [];
-    const n = src.length;
-    let i = 0;
-    const REGEX_PREV_PUNCT = new Set(['=', '(', '[', '{', ',', ':', ';', '!', '?', '&', '|', '^', '~', '+', '-', '*', '%', '<', '>']);
-    const REGEX_PREV_KW = new Set(['return', 'case', 'throw', 'in', 'of', 'typeof', 'void', 'delete', 'new', 'yield', 'await']);
-    const canStartRegex = () => {
-      if (tokens.length === 0) return true;
-      const prev = tokens[tokens.length - 1];
-      if (prev.t === 'punct') return REGEX_PREV_PUNCT.has(prev.v);
-      if (prev.t === 'ident') return REGEX_PREV_KW.has(prev.v);
-      return false;
-    };
-    const readString = (quote) => {
-      let val = '';
-      i += 1; // skip opening quote
-      while (i < n) {
-        const ch = src[i];
-        if (ch === '\\') {
-          if (i + 1 >= n) { i = n; break; }
-          const esc = src[i + 1];
-          if (esc === 'n') { val += '\n'; i += 2; }
-          else if (esc === 'r') { val += '\r'; i += 2; }
-          else if (esc === 't') { val += '\t'; i += 2; }
-          else if (esc === 'u' && src[i + 2] === '{') {
-            const close = src.indexOf('}', i + 3);
-            if (close > i + 3) {
-              const cp = Number.parseInt(src.slice(i + 3, close), 16);
-              if (Number.isFinite(cp)) { try { val += String.fromCodePoint(cp); } catch { /* ignore */ } }
-              i = close + 1;
-            } else { i += 2; }
-          } else if (esc === 'u' && i + 5 < n) {
-            const code = Number.parseInt(src.slice(i + 2, i + 6), 16);
-            if (Number.isFinite(code)) val += String.fromCharCode(code);
-            i += 6;
-          } else if (esc === 'x' && i + 3 < n) {
-            const code = Number.parseInt(src.slice(i + 2, i + 4), 16);
-            if (Number.isFinite(code)) val += String.fromCharCode(code);
-            i += 4;
-          } else { val += esc; i += 2; }
-          continue;
-        }
-        if (ch === quote) { i += 1; break; }
-        if (ch === '\n' || ch === '\r') break; // unterminated
-        val += ch;
-        i += 1;
-      }
-      return val;
-    };
-    const skipTemplate = () => {
-      let val = '';
-      let hasExpr = false;
-      i += 1; // skip `
-      while (i < n) {
-        const ch = src[i];
-        if (ch === '\\') {
-          if (i + 1 < n) { val += src[i + 1]; i += 2; } else { i = n; }
-          continue;
-        }
-        if (ch === '`') { i += 1; break; }
-        if (ch === '$' && src[i + 1] === '{') {
-          hasExpr = true;
-          i += 2;
-          let depth = 1;
-          while (i < n && depth > 0) {
-            const c = src[i];
-            if (c === '/' && src[i + 1] === '/') { i += 2; while (i < n && src[i] !== '\n') i += 1; continue; }
-            if (c === '/' && src[i + 1] === '*') { i += 2; while (i < n && !(src[i] === '*' && src[i + 1] === '/')) i += 1; i += 2; continue; }
-            if (c === '"' || c === "'") { readString(c); continue; }
-            if (c === '`') { skipTemplate(); continue; }
-            if (c === '{') depth += 1;
-            else if (c === '}') depth -= 1;
-            i += 1;
-          }
-          continue;
-        }
-        val += ch;
-        i += 1;
-      }
-      return hasExpr ? null : val;
-    };
-
-    while (i < n) {
-      const ch = src[i];
-      if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\ufeff') { i += 1; continue; }
-      // Comments
-      if (ch === '/' && src[i + 1] === '/') {
-        i += 2;
-        while (i < n && src[i] !== '\n') i += 1;
-        continue;
-      }
-      if (ch === '/' && src[i + 1] === '*') {
-        i += 2;
-        while (i < n && !(src[i] === '*' && src[i + 1] === '/')) i += 1;
-        i += 2;
-        continue;
-      }
-      // Regex literal
-      if (ch === '/' && canStartRegex()) {
-        i += 1;
-        let inClass = false;
-        while (i < n) {
-          const rc = src[i];
-          if (rc === '\\') { i += 2; continue; }
-          if (rc === '[') inClass = true;
-          else if (rc === ']') inClass = false;
-          else if (rc === '/' && !inClass) { i += 1; break; }
-          else if (rc === '\n' || rc === '\r') break;
-          i += 1;
-        }
-        while (i < n && /[a-z]/i.test(src[i])) i += 1;
-        tokens.push({ t: 'other', v: '/' });
-        continue;
-      }
-      // String literals
-      if (ch === '"' || ch === "'") {
-        tokens.push({ t: 'str', v: readString(ch) });
-        continue;
-      }
-      // Template literal
-      if (ch === '`') {
-        const plain = skipTemplate();
-        tokens.push(plain !== null ? { t: 'str', v: plain } : { t: 'other', v: '`' });
-        continue;
-      }
-      // Identifier
-      if (/[A-Za-z_$]/.test(ch)) {
-        const start = i;
-        i += 1;
-        while (i < n && /[A-Za-z0-9_$]/.test(src[i])) i += 1;
-        tokens.push({ t: 'ident', v: src.slice(start, i) });
-        continue;
-      }
-      // Number
-      if (/[0-9]/.test(ch)) {
-        const start = i;
-        i += 1;
-        while (i < n && /[0-9a-zA-Z._]/.test(src[i])) i += 1;
-        tokens.push({ t: 'num', v: src.slice(start, i) });
-        continue;
-      }
-      // Punctuation
-      tokens.push({ t: 'punct', v: ch });
-      i += 1;
-    }
-    return tokens;
-  }
-
-  /**
-   * 零代码执行的静态 schema 秘密字段分析器：
-   * 返回 `{ keys: Set<string>, uncertain: boolean }`。
-   * - 遍历源码中每个 `{ ... }` 对象字面量的直接属性（不跨嵌套花括号、不受字符串内 `{}` / 注释 / 属性间距 / 键名字符集限制）；
-   * - 提取所有 `secret: true`（或键名已知且 `secret` 为动态非 `false` 表达式）对应的 `key`；
-   * - 若 `qqbotSettingsPage` 本身为动态构造（非对象字面量）或存在无法静态确定 `key` 的 `secret: true` 字段，标记 `uncertain: true`，
-   *   由调用方保守脱敏。
-   */
-  function extractStaticSecretInfoFromSource(src) {
-    const keys = new Set();
-    let uncertain = false;
-    if (!src || !src.includes('secret')) return { keys, uncertain: false };
-    let tokens;
-    try {
-      tokens = tokenizeJsForStaticSchema(src);
-    } catch {
-      return { keys, uncertain: true };
-    }
-    const len = tokens.length;
-    // 配对所有 `{` → `}`
-    const matchBrace = new Map();
-    const stack = [];
-    for (let idx = 0; idx < len; idx++) {
-      const tk = tokens[idx];
-      if (tk.t === 'punct' && tk.v === '{') stack.push(idx);
-      else if (tk.t === 'punct' && tk.v === '}' && stack.length > 0) {
-        matchBrace.set(stack.pop(), idx);
-      }
-    }
-    // 查找 qqbotSettingsPage 声明区间（用于判断动态 schema 是否应触发保守脱敏）
-    let pageStart = -1;
-    let pageEnd = -1;
-    for (let idx = 0; idx < len - 2; idx++) {
-      if ((tokens[idx].t === 'ident' || tokens[idx].t === 'str') && tokens[idx].v === 'qqbotSettingsPage'
-        && tokens[idx + 1].t === 'punct' && (tokens[idx + 1].v === '=' || tokens[idx + 1].v === ':')) {
-        const rhs = tokens[idx + 2];
-        if (rhs.t === 'punct' && rhs.v === '{' && matchBrace.has(idx + 2)) {
-          pageStart = idx + 2;
-          pageEnd = matchBrace.get(idx + 2);
-        } else {
-          // 例如 `export const qqbotSettingsPage = buildPage()` 且文件提及 secret → 保守脱敏
-          uncertain = true;
-        }
-        break;
-      }
-    }
-
-    // 逐个检查对象字面量的直接属性
-    for (const [openIdx, closeIdx] of matchBrace.entries()) {
-      const inPage = pageStart >= 0 && openIdx >= pageStart && closeIdx <= pageEnd;
-      // 解析顶层逗号分隔项
-      let cursor = openIdx + 1;
-      let keyKind = 'none'; // 'none' | 'str' | 'dynamic'
-      let keyVal = '';
-      let secretKind = 'none'; // 'none' | 'true' | 'false' | 'dynamic'
-      while (cursor < closeIdx) {
-        // 找本条属性结束（depth 0 的 `,` 或 closeIdx）
-        let end = cursor;
-        let dCurly = 0;
-        let dBracket = 0;
-        let dParen = 0;
-        while (end < closeIdx) {
-          const tk = tokens[end];
-          if (tk.t === 'punct') {
-            if (tk.v === '{') dCurly += 1;
-            else if (tk.v === '}') dCurly -= 1;
-            else if (tk.v === '[') dBracket += 1;
-            else if (tk.v === ']') dBracket -= 1;
-            else if (tk.v === '(') dParen += 1;
-            else if (tk.v === ')') dParen -= 1;
-            else if (tk.v === ',' && dCurly === 0 && dBracket === 0 && dParen === 0) break;
-          }
-          end += 1;
-        }
-        if (end > cursor) {
-          // 检测对象展开 `...expr`（如 `{ ...baseSecretField }`）：在 qqbotSettingsPage 内标记为不确定
-          if (
-            inPage
-            && end >= cursor + 3
-            && tokens[cursor].t === 'punct' && tokens[cursor].v === '.'
-            && tokens[cursor + 1].t === 'punct' && tokens[cursor + 1].v === '.'
-            && tokens[cursor + 2].t === 'punct' && tokens[cursor + 2].v === '.'
-          ) {
-            uncertain = true;
-          } else if (end > cursor + 1) {
-            const kTok = tokens[cursor];
-            let propName = '';
-            let propKnown = false;
-            let propDynamic = false;
-            let valStart = -1;
-
-            if ((kTok.t === 'ident' || kTok.t === 'str')
-              && tokens[cursor + 1].t === 'punct' && tokens[cursor + 1].v === ':') {
-              propName = kTok.v;
-              propKnown = true;
-              valStart = cursor + 2;
-            } else if (kTok.t === 'punct' && kTok.v === '[') {
-              // 计算属性名：`["secret"]: true` 或 `[KEY_VAR]: true`
-              let bDepth = 1;
-              let kEnd = cursor + 1;
-              while (kEnd < end && bDepth > 0) {
-                if (tokens[kEnd].t === 'punct' && tokens[kEnd].v === '[') bDepth += 1;
-                else if (tokens[kEnd].t === 'punct' && tokens[kEnd].v === ']') bDepth -= 1;
-                if (bDepth > 0) kEnd += 1;
-              }
-              if (bDepth === 0 && kEnd + 1 < end && tokens[kEnd + 1].t === 'punct' && tokens[kEnd + 1].v === ':') {
-                valStart = kEnd + 2;
-                if (kEnd === cursor + 2 && tokens[cursor + 1].t === 'str') {
-                  propName = tokens[cursor + 1].v;
-                  propKnown = true;
-                } else {
-                  propDynamic = true;
-                }
-              }
-            }
-
-            if (propDynamic && inPage) {
-              uncertain = true;
-            } else if (propKnown && valStart >= 0) {
-              const valLen = end - valStart;
-              if (propName === 'key') {
-                if (valLen === 1 && tokens[valStart].t === 'str') {
-                  keyKind = 'str';
-                  keyVal = tokens[valStart].v;
-                } else {
-                  keyKind = 'dynamic';
-                }
-              } else if (propName === 'secret') {
-                if (valLen === 1 && tokens[valStart].t === 'ident' && tokens[valStart].v === 'true') {
-                  secretKind = 'true';
-                } else if (valLen === 1 && tokens[valStart].t === 'ident' && tokens[valStart].v === 'false') {
-                  secretKind = 'false';
-                } else {
-                  secretKind = 'dynamic';
-                }
-              }
-            }
-          }
-        }
-        cursor = end + 1;
-      }
-
-      if (secretKind === 'true') {
-        if (keyKind === 'str' && keyVal) keys.add(keyVal);
-        else if (inPage || keyKind === 'dynamic') uncertain = true;
-      } else if (secretKind === 'dynamic') {
-        if (keyKind === 'str' && keyVal) keys.add(keyVal);
-        else if (inPage && keyKind === 'dynamic') uncertain = true;
-      }
-    }
-    return { keys, uncertain };
-  }
-
-  /** 纯静态语法解析提取 schema 中的 secret:true 键名（零代码执行，严格绑定规范化后的 safeId） */
-  function collectStaticSecretKeys(dataRoot, safeId) {
-    const keys = new Set();
-    let uncertain = false;
-    if (!dataRoot || !safeId) return { keys, uncertain: false };
-    const kinds = ['outbound', 'inbound', 'tools', 'commands', 'hooks', 'botplay'];
-    const exts = ['.mjs', '.js', '.cjs'];
-    for (const k of kinds) {
-      for (const suf of exts) {
-        try {
-          const abs = findExtFileInAnyRoot(dataRoot, k, safeId + suf);
-          if (!abs) continue;
-          const src = readFileSync(abs, 'utf8');
-          const info = extractStaticSecretInfoFromSource(src);
-          for (const sk of info.keys) keys.add(sk);
-          if (info.uncertain) uncertain = true;
-        } catch {
-          uncertain = true;
-        }
-      }
-    }
-    return { keys, uncertain };
-  }
-
   const MAX_CFG_DEPTH = 32;
 
-  function redactExtConfigObj(rawObj, secInfo) {
-    const secKeys = secInfo instanceof Set ? secInfo : (secInfo?.keys instanceof Set ? secInfo.keys : new Set());
-    const uncertain = !(secInfo instanceof Set) && secInfo?.uncertain === true;
+  function redactExtConfigObj(rawObj, secKeys) {
     const isSensitiveKey = (keyName, dotPath) => (
-      uncertain
-      || (keyName && (secKeys.has(keyName) || EXT_SECRET_KEY_RE.test(keyName)))
-      || (dotPath && secKeys.has(dotPath))
+      (keyName && ((secKeys && secKeys.has(keyName)) || EXT_SECRET_KEY_RE.test(keyName)))
+      || (dotPath && secKeys && secKeys.has(dotPath))
     );
     const walk = (val, keyName, dotPath, parentSensitive, depth) => {
       const curSec = parentSensitive || isSensitiveKey(keyName, dotPath);
@@ -7215,7 +6882,6 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
         return (val.length > 0 && curSec) ? SECRET_MASK : val;
       }
       if (val === null || typeof val !== 'object') return val;
-      // 超过深度上限绝不原样透出未检查的子树：统一保守返回 SECRET_MASK（写回时 prepareSecretPreservingWrite 可原样还原）
       if (depth >= MAX_CFG_DEPTH) return SECRET_MASK;
       if (Array.isArray(val)) {
         return val.map((item) => {
@@ -7319,9 +6985,7 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
       if (!p) return writeJson(res, 200, { ok: false, reason: '推不出路径（id 非法或缺 dataRoot）' });
       let config = {};
       try { if (existsSync(p)) config = JSON.parse(readFileSync(p, 'utf8')) || {}; } catch { config = {}; }
-      const dataRoot = scope === 'profile' ? PROFILE_ROOT : (explicitRoot || (resolveDataRootForWorkspace(cwd) || {}).dataRoot || '');
-      const secKeys = collectStaticSecretKeys(dataRoot, extCfgSafeId(id));
-      return writeJson(res, 200, { ok: true, id, scope, path: p, config: redactExtConfigObj(config, secKeys) });
+      return writeJson(res, 200, { ok: true, id, scope, path: p, config: redactExtConfigObj(config) });
     } catch (e) {
       return writeJson(res, 200, { ok: false, reason: e instanceof Error ? e.message : String(e) });
     }
@@ -7345,9 +7009,7 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
       // 写前备份一份，出问题能捞回来
       try { if (existsSync(p)) writeFileSync(p + '.bak-' + Date.now(), readFileSync(p)); } catch { /* ignore */ }
       writeFileSync(p, JSON.stringify(next, null, 2), 'utf8');
-      const dataRoot = scope === 'profile' ? PROFILE_ROOT : (explicitRoot || (resolveDataRootForWorkspace(cwd) || {}).dataRoot || '');
-      const secKeys = collectStaticSecretKeys(dataRoot, extCfgSafeId(id));
-      return writeJson(res, 200, { ok: true, id, scope, path: p, config: redactExtConfigObj(next, secKeys) });
+      return writeJson(res, 200, { ok: true, id, scope, path: p, config: redactExtConfigObj(next) });
     } catch (e) {
       return writeJson(res, 200, { ok: false, reason: e instanceof Error ? e.message : String(e) });
     }
@@ -7758,7 +7420,7 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
 
   /** 扩展配置文件路径（ext-panel 与 ext-outbound.ts sanitizeExtConfigId 同口径：保留中文，其余非安全字符转下划线） */
   function extConfigPath(dataRoot, extId) {
-    const safe = String(extId || '').trim().replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5]/g, '_');
+    const safe = String(extId || '').replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5]/g, '_');
     if (!safe) return '';
     return join(dataRoot, '.qqbot-extensions', '.state', 'ext-config', safe + '.json');
   }
