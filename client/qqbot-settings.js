@@ -2008,9 +2008,35 @@ window.__ModuleLoader__.load({
       var [box, setBox] = useState(null)
       var [imp, setImp] = useState(false)
       var gridRef = React.useRef(null)
-      var suppressRef = React.useRef(false)
-      var [mq, setMq] = useState(null)
-      var selDownRef = React.useRef(false)
+        var suppressRef = React.useRef(false)
+        var [mq, setMq] = useState(null)
+        var selDownRef = React.useRef(false)
+        var lpTimerRef = React.useRef(null)
+        var lpStartRef = React.useRef(null)
+        function cancelLongPress() {
+          if (lpTimerRef.current) { clearTimeout(lpTimerRef.current); lpTimerRef.current = null }
+          lpStartRef.current = null
+        }
+        useEffect(function () { return cancelLongPress }, [])
+        function onCardPointerDown(e, id) {
+          if (!e || e.pointerType !== 'touch') return
+          cancelLongPress()
+          lpStartRef.current = { x: e.clientX || 0, y: e.clientY || 0, id: id }
+          lpTimerRef.current = setTimeout(function () {
+            lpTimerRef.current = null
+            lpStartRef.current = null
+            suppressRef.current = true
+            setSel(function (s) { return s.includes(id) ? s : s.concat(id) })
+            try { if (navigator && typeof navigator.vibrate === 'function') navigator.vibrate(15) } catch (eV) {}
+            setTimeout(function () { suppressRef.current = false }, 180)
+          }, 500)
+        }
+        function onCardPointerMove(e) {
+          if (!lpStartRef.current || !e) return
+          var dx = (e.clientX || 0) - lpStartRef.current.x
+          var dy = (e.clientY || 0) - lpStartRef.current.y
+          if (Math.abs(dx) > 8 || Math.abs(dy) > 8) cancelLongPress()
+        }
 
       function onGridDown(e) {
         if (e.button !== 0) return
@@ -2084,20 +2110,47 @@ window.__ModuleLoader__.load({
           // ★ 4.4：必须包一层 —— 原来 onClick: load 会把 React 点击事件对象当 quiet 传进去，
           //   而 quiet 为真时失败分支不报错、也不清勾选，用户点刷新会觉得什么都没发生。
           h('button', { className: 'qqs-btn', onClick: function () { load(false) } }, '刷新')),
-        h('p', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: 'var(--qqs-text2,#888)' } }, '共 ' + items.length + ' 张。点图看大图并编辑标签/描述;勾选后底部批量操作。'),
+        h('p', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: 'var(--qqs-text2,#888)' } }, '共 ' + items.length + ' 张。点图看大图并编辑标签/描述;桌面可框选,触控长按卡片进入多选。'),
+        QQS_V2 && sel.length ? h('div', { className: 'qqs-selbar', role: 'toolbar', 'aria-label': '已选表情包操作栏' },
+          h('button', { type: 'button', className: 'qqs-btn', onClick: function () { setSel([]) }, title: '退出多选' }, '✕'),
+          h('span', { style: { fontWeight: 700, color: 'var(--qqs-text,#171a21)' } }, '已选 ' + sel.length + ' 张'),
+          h('button', { type: 'button', className: 'qqs-btn', onClick: function () {
+            if (sel.length >= items.length && items.length > 0) setSel([])
+            else setSel(items.map(function (x) { return x.id }))
+          } }, sel.length >= items.length && items.length > 0 ? '取消全选' : '全选'),
+          h('span', { style: { flex: 1 } }),
+          layer !== 'trash' ? h('button', { type: 'button', className: 'qqs-btn qqs-btn-primary', onClick: function () { batch('promote') } }, '移入收藏 ★') : null,
+          layer !== 'trash' ? h('button', { type: 'button', className: 'qqs-btn', onClick: function () { batch('trash') } }, '送回收站') : null,
+          layer === 'trash' ? h('button', { type: 'button', className: 'qqs-btn qqs-btn-primary', onClick: function () { batch('restore') } }, '恢复') : null) : null,
         items.length === 0 ? h('p', { style: { color: 'var(--qqs-text2,#888)', padding: 20, textAlign: 'center' } }, '这里还没有图' + (untagged ? '(没有未打标的图了 🎉)' : '，点右上角「导入」或等群里发图自动收藏')) : null,
         h('div', { ref: gridRef, onMouseDown: onGridDown, style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill,minmax(104px,1fr))', gap: 14, padding: 14, userSelect: 'none', cursor: 'crosshair', minHeight: 120 } },
           items.map(function (it) {
             var on = sel.includes(it.id)
-            return h('div', { key: it.id, 'data-sel-card': true, className: 'qqs-card', style: { position: 'relative', border: '1px solid ' + (on ? '#2f9e44' : '#8883'), borderRadius: 8, overflow: 'hidden', cursor: 'pointer' }, onClick: function () { if (suppressRef.current) return; setBox(it) } },
+            return h('div', {
+              key: it.id,
+              'data-sel-card': true,
+              'data-sel-id': it.id,
+              className: 'qqs-card' + (QQS_V2 && on ? ' qqs-card-on' : ''),
+              style: { position: 'relative', border: '1px solid ' + (on ? (QQS_V2 ? 'var(--qqs-primary,#6b5ae6)' : '#2f9e44') : '#8883'), borderRadius: 8, overflow: 'hidden', cursor: 'pointer' },
+              onPointerDown: function (e) { onCardPointerDown(e, it.id) },
+              onPointerMove: onCardPointerMove,
+              onPointerUp: cancelLongPress,
+              onPointerCancel: cancelLongPress,
+              onClick: function () {
+                if (suppressRef.current) return
+                if (sel.length > 0) { toggle(it.id); return }
+                setBox(it)
+              },
+            },
               h('img', { src: API_IMG + encodeURIComponent(it.id) + (DD ? '&dataDir=' + encodeURIComponent(DD) : ''), style: { width: '100%', height: 104, objectFit: 'cover', display: 'block' } }),
-              h('input', { className: 'qqs-cb', type: 'checkbox', checked: on, style: { position: 'absolute', left: 4, top: 4 }, onClick: function (e) { e.stopPropagation(); toggle(it.id) } }),
+              h('input', { className: 'qqs-cb', type: 'checkbox', checked: on, style: { position: 'absolute', left: 4, top: 4 }, onClick: function (e) { e.stopPropagation(); toggle(it.id) }, onChange: function () {} }),
+              QQS_V2 && on ? h('span', { className: 'qqs-card-check', 'aria-hidden': 'true' }, '✓') : null,
               it.tags && it.tags.length ? h('span', { style: { position: 'absolute', left: 4, bottom: 2, fontSize: 'var(--qqs-fs-xs,10px)', color: '#fff', background: '#0009', borderRadius: 4, padding: '0 4px', maxWidth: '80%', overflow: 'hidden', whiteSpace: 'nowrap', textOverflow: 'ellipsis' } }, it.tags[0]) : null,
               it.layer === 'library' ? h('span', { style: { position: 'absolute', right: 4, bottom: 2, fontSize: 'var(--qqs-fs-xs,10px)', color: '#ffd43b' } }, '★') : null,
               it.layer === 'trash' ? h('span', { style: { position: 'absolute', right: 4, bottom: 2, fontSize: 'var(--qqs-fs-xs,10px)', color: '#ffa94d' } }, '回收站') : null)
           })),
         h('div', { style: { height: 120, cursor: 'crosshair', userSelect: 'none' } }),
-        sel.length ? h('div', { style: { position: 'sticky', bottom: 8, marginTop: 10, background: 'rgba(255,255,255,.86)', border: '1px solid #00000030', borderRadius: 12, padding: '8px 12px', display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', boxShadow: '0 6px 22px rgba(0,0,0,.18)', backdropFilter: 'blur(4px)' } },
+        !QQS_V2 && sel.length ? h('div', { style: { position: 'sticky', bottom: 8, marginTop: 10, background: 'rgba(255,255,255,.86)', border: '1px solid #00000030', borderRadius: 12, padding: '8px 12px', display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', boxShadow: '0 6px 22px rgba(0,0,0,.18)', backdropFilter: 'blur(4px)' } },
           h('span', { style: { fontWeight: 800, color: 'var(--qqs-text,#171a21)' } }, '已选 ' + sel.length + ' 张'),
           layer !== 'trash' ? h('button', { onClick: function () { batch('promote') }, style: { font: 'inherit', cursor: 'pointer', padding: '4px 12px', borderRadius: 9, border: '1px solid #2f9e4499', background: 'rgba(47,158,68,.12)', color: '#1d7a31', fontWeight: 700, fontSize: 'var(--qqs-fs-md,13px)' } }, '移入收藏 ★') : null,
           layer !== 'trash' ? h('button', { onClick: function () { batch('trash') }, style: { font: 'inherit', cursor: 'pointer', padding: '4px 12px', borderRadius: 9, border: '1px solid #e8590c99', background: 'rgba(232,89,12,.12)', color: '#c2450a', fontWeight: 700, fontSize: 'var(--qqs-fs-md,13px)' } }, '送回收站') : null,
@@ -4526,6 +4579,11 @@ var QQS_V2_CSS = [
   '#qqs-dock-panel .dk-chat-side{display:flex;flex-direction:column;gap:6px;max-height:56vh;border-right:1px solid var(--qqs-border-light);padding-right:8px;box-sizing:border-box}',
   '#qqs-dock-panel .dk-chat-top-picker{display:none}',
   '}',
+  // ⑬ P2-5：图库触控多选态/吸顶操作栏 + 全局触控长按 title 提示气泡
+  '.qqs-card-on{outline:2px solid var(--qqs-primary)!important;outline-offset:-1px}',
+  '.qqs-card-check{position:absolute;right:6px;top:6px;width:22px;height:22px;border-radius:50%;background:var(--qqs-primary);color:var(--qqs-on-primary,#fff);font-size:13px;font-weight:700;display:inline-flex;align-items:center;justify-content:center;box-shadow:0 2px 6px rgba(0,0,0,.25);pointer-events:none}',
+  '.qqs-selbar{position:sticky;top:6px;z-index:25;min-height:48px;margin:6px 0 8px;padding:6px 12px;border-radius:12px;background:var(--qqs-panel);border:1px solid var(--qqs-primary-border);box-shadow:var(--qqs-shadow-2);display:flex;align-items:center;gap:8px;flex-wrap:wrap;box-sizing:border-box}',
+  '.qqs-tip{position:fixed;z-index:10050;max-width:260px;padding:8px 12px;border-radius:10px;background:var(--qqs-text,#171a21);color:var(--qqs-card,#fff);font-size:var(--qqs-fs-sm,12.5px);line-height:1.45;box-shadow:0 6px 20px rgba(0,0,0,.28);pointer-events:none;word-break:break-word;box-sizing:border-box}',
 ].join('')
 /** v2 样式层：注入一次，并始终保持在 <head> 末尾（每个 ensure*Css 之后都调一次，幂等） */
 function ensureV2Css() {
@@ -12527,6 +12585,82 @@ function ensureV2Css() {
           _extTabDisposed = null
         }
       }
+      // ★ P2-5：触控长按 [title] 弹出提示气泡（500ms，移动 >8px 取消，2.5s 自动消失，并拦截紧随其后的 click）
+      function installTouchTitleTip() {
+        if (!QQS_V2) return
+        try { if (typeof window.__qqsTipCleanup === 'function') window.__qqsTipCleanup() } catch (e) {}
+        var tipEl = null, holdTimer = null, hideTimer = null, startPos = null, suppressUntil = 0
+        function hideTip() {
+          if (hideTimer) { clearTimeout(hideTimer); hideTimer = null }
+          if (tipEl && tipEl.parentNode) tipEl.parentNode.removeChild(tipEl)
+          tipEl = null
+        }
+        function cancelHold() {
+          if (holdTimer) { clearTimeout(holdTimer); holdTimer = null }
+          startPos = null
+        }
+        function showTip(txt, x, y) {
+          hideTip()
+          tipEl = document.createElement('div')
+          tipEl.className = 'qqs-tip'
+          tipEl.setAttribute('role', 'tooltip')
+          tipEl.textContent = txt
+          document.body.appendChild(tipEl)
+          var vw = window.innerWidth || 360
+          var vh = window.innerHeight || 640
+          var left = Math.max(12, Math.min(vw - 272, (x || 0) - 80))
+          var top = Math.max(12, Math.min(vh - 80, (y || 0) - 56))
+          tipEl.style.left = left + 'px'
+          tipEl.style.top = top + 'px'
+          hideTimer = setTimeout(hideTip, 2500)
+        }
+        function onDown(e) {
+          hideTip()
+          if (!e || e.pointerType !== 'touch') return
+          var t = e.target
+          var el = t && t.closest ? t.closest('[title]') : null
+          if (!el) return
+          if (el.closest && el.closest('[data-sel-card]')) return
+          var txt = String(el.getAttribute('title') || '').trim()
+          if (!txt) return
+          cancelHold()
+          startPos = { x: e.clientX || 0, y: e.clientY || 0 }
+          holdTimer = setTimeout(function () {
+            holdTimer = null
+            var pos = startPos || { x: 0, y: 0 }
+            startPos = null
+            suppressUntil = Date.now() + 500
+            showTip(txt, pos.x, pos.y)
+          }, 500)
+        }
+        function onMove(e) {
+          if (!startPos || !e) return
+          if (Math.abs((e.clientX || 0) - startPos.x) > 8 || Math.abs((e.clientY || 0) - startPos.y) > 8) cancelHold()
+        }
+        function onEnd() { cancelHold() }
+        function onClickCapture(e) {
+          if (Date.now() <= suppressUntil) {
+            suppressUntil = 0
+            if (e) { e.preventDefault(); e.stopPropagation() }
+          }
+        }
+        document.addEventListener('pointerdown', onDown, true)
+        document.addEventListener('pointermove', onMove, true)
+        document.addEventListener('pointerup', onEnd, true)
+        document.addEventListener('pointercancel', onEnd, true)
+        window.addEventListener('scroll', onEnd, true)
+        document.addEventListener('click', onClickCapture, true)
+        window.__qqsTipCleanup = function () {
+          cancelHold(); hideTip()
+          document.removeEventListener('pointerdown', onDown, true)
+          document.removeEventListener('pointermove', onMove, true)
+          document.removeEventListener('pointerup', onEnd, true)
+          document.removeEventListener('pointercancel', onEnd, true)
+          window.removeEventListener('scroll', onEnd, true)
+          document.removeEventListener('click', onClickCapture, true)
+        }
+      }
+      safe('touch title tip', installTouchTitleTip)
       safe('approval float', startApprovalFloat)
       // sessions 服务(宿主根服务): 权威读 web 当前会话(current)与 cwd(agent id === session id)
       var sessionsSvc = null
