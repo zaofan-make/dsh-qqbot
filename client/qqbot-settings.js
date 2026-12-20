@@ -4508,6 +4508,24 @@ var QQS_V2_CSS = [
   '.qqs-wake-row{flex-wrap:wrap!important;padding:8px 10px!important;gap:6px;border-radius:var(--qqs-r-md,10px);margin-bottom:8px;border:1px solid var(--qqs-border)!important}',
   '.qqs-wake-row>div{width:auto!important;min-width:0!important;flex:1 1 100%!important;padding:2px 0!important;text-align:left!important}',
   '}',
+  // ⑫ P2-6：宽面板（≥600px）dock 聊天页双栏（左对象列表 + 右聊天区，容器查询按面板自身宽度响应）
+  '#qqs-dock-panel{container-type:inline-size}',
+  '#qqs-dock-panel .dk-chat-side{display:none}',
+  '#qqs-dock-panel .dk-chat-main{min-width:0}',
+  '#qqs-dock-panel .dk-chat-side-list{flex:1;overflow:auto;display:flex;flex-direction:column;gap:2px;min-height:0}',
+  '#qqs-dock-panel .dk-chat-side-sec{font-size:var(--qqs-fs-xs,11px);color:var(--qqs-text3);font-weight:700;padding:6px 6px 2px}',
+  '#qqs-dock-panel .dk-chat-side-item{display:flex;align-items:center;gap:8px;min-height:44px;padding:4px 8px;border-radius:8px;cursor:pointer;border-left:3px solid transparent;box-sizing:border-box;text-align:left;background:transparent;border-top:none;border-right:none;border-bottom:none;width:100%;font:inherit;color:inherit}',
+  '@media (hover:hover){#qqs-dock-panel .dk-chat-side-item:hover{background:var(--qqs-card-solid)}}',
+  '#qqs-dock-panel .dk-chat-side-item.is-on{background:var(--qqs-primary-bg);border-left-color:var(--qqs-primary)}',
+  '#qqs-dock-panel .dk-chat-side-ava{flex:none;width:28px;height:28px;border-radius:50%;background:var(--qqs-primary-bg);color:var(--qqs-primary-fg);font-weight:700;font-size:var(--qqs-fs-xs,12px);display:inline-flex;align-items:center;justify-content:center}',
+  '#qqs-dock-panel .dk-chat-side-meta{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}',
+  '#qqs-dock-panel .dk-chat-side-name{font-size:var(--qqs-fs-sm,12.5px);font-weight:600;color:var(--qqs-text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+  '#qqs-dock-panel .dk-chat-side-sub{font-size:var(--qqs-fs-xs,11px);color:var(--qqs-text3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+  '@container (min-width:600px){',
+  '#qqs-dock-panel .dk-pane[data-pane="chat"]:not([hidden]){display:grid;grid-template-columns:220px minmax(0,1fr);gap:10px;align-items:start}',
+  '#qqs-dock-panel .dk-chat-side{display:flex;flex-direction:column;gap:6px;max-height:56vh;border-right:1px solid var(--qqs-border-light);padding-right:8px;box-sizing:border-box}',
+  '#qqs-dock-panel .dk-chat-top-picker{display:none}',
+  '}',
 ].join('')
 /** v2 样式层：注入一次，并始终保持在 <head> 末尾（每个 ensure*Css 之后都调一次，幂等） */
 function ensureV2Css() {
@@ -7768,6 +7786,14 @@ function ensureV2Css() {
             + '<button class="dk-btn ok" id="dk-pick-goto">📢 去广播 →</button></div>'
           body += '<div class="dk-list" id="dk-roster-list"></div>'
         } else if (state.tab === 'chat') {
+          if (QQS_V2) {
+            body += '<aside class="dk-chat-side">'
+              + '<input class="qqs-txt" id="dk-chat-side-q" placeholder="🔍 搜群/私聊…" value="' + esc(state.chatSideQ || '') + '" style="width:100%;box-sizing:border-box;font-size:var(--qqs-fs-sm,12px);padding:4px 8px">'
+              + '<div class="dk-chat-side-list" id="dk-chat-side-list"></div>'
+              + '</aside>'
+          }
+          body += '<div class="dk-chat-main">'
+          body += '<div class="dk-chat-top-picker">'
           body += '<div class="dk-row">目标类型: '
             + '<label style="display:inline-flex;align-items:center;gap:4px"><input type="radio" name="dk-scope" value="group"' + (state.sendScope !== 'c2c' ? ' checked' : '') + '> 群聊</label> '
             + '<label style="display:inline-flex;align-items:center;gap:4px"><input type="radio" name="dk-scope" value="c2c"' + (state.sendScope === 'c2c' ? ' checked' : '') + '> 私聊</label></div>'
@@ -7778,6 +7804,7 @@ function ensureV2Css() {
             ? '<select class="qqs-sel" id="dk-c2c" style="min-width:220px">' + (c2cOpts || '<option value="">暂无私聊对象</option>') + '</select>'
             : groupSelHtml
           body += '<div class="dk-row" id="dk-target-row">' + chatTargetSel + '</div>'
+          body += '</div>'
           body += '<div class="dk-chat-wrap">'
             + '<div class="dk-chat-head">'
             + '<button class="dk-btn ok" id="dk-chat-refresh">🔄 刷新</button>'
@@ -7800,6 +7827,7 @@ function ensureV2Css() {
             + '<button class="dk-send" id="dk-chat-send">发送</button>'
             + '</div>'
             + '</div>'
+          body += '</div>'
         } else if (state.tab === 'join') {
           body += '<div class="dk-row">目标群: ' + groupSelHtml
             + '<button class="dk-btn" id="dk-refresh-join">🔄 刷新</button>'
@@ -8492,9 +8520,11 @@ function ensureV2Css() {
               paneRebuilt = false
             }
           } else {
-            // 对 chat pane 计算签名时剥离 chatText，避免已输入的草稿或切回时重建输入框/聊天区
+            // 对 chat pane 计算签名时剥离 chatText 与侧栏搜索词，避免已输入的草稿或搜对象时重建输入框/聊天区
             var sig = curTab === 'chat'
-              ? body.replace(/(<textarea[^>]*id="dk-chat-input"[^>]*>)[\s\S]*?(<\/textarea>)/, '$1$2')
+              ? body
+                .replace(/(<textarea[^>]*id="dk-chat-input"[^>]*>)[\s\S]*?(<\/textarea>)/, '$1$2')
+                .replace(/(<input[^>]*id="dk-chat-side-q"[^>]*value=")[^"]*(")/, '$1$2')
               : body
             if (pane.__lastSig !== sig || !pane.childNodes.length) {
               if (curTab === 'chat') {
@@ -9734,6 +9764,8 @@ function ensureV2Css() {
         }
         var srch = qPane('#dk-target-search')
         if (srch) srch.oninput = function (e) { state.targetQ = e.target.value; applyTargetFilter(_activePane || panel, state) }
+        var sideQ = qPane('#dk-chat-side-q')
+        if (sideQ) sideQ.oninput = function (e) { state.chatSideQ = e.target.value; renderChatSide() }
         var txt = panel.querySelector('#dk-text')
         if (txt) { txt.oninput = function (e) { state.sendText = e.target.value; var n = panel.querySelector('.dk-msg'); if (n) n.textContent = '已输 ' + state.sendText.length + '/2000' } }
         var ins = panel.querySelector('#dk-insctx')
@@ -10978,6 +11010,70 @@ function ensureV2Css() {
           }).catch(function () { setChatStatus('上传失败(网络错误)'); finish() })
         })
       }
+      // ★ P2-6：宽面板聊天双栏左栏（群 / 私聊对象列表 + 点击切换目标）
+      function renderChatSide() {
+        var box = qPane('#dk-chat-side-list')
+        if (!box) return
+        if (!box.__sideDelegated) {
+          box.__sideDelegated = true
+          box.addEventListener('click', function (e) {
+            var btn = e.target && e.target.closest ? e.target.closest('button[data-cs-id]') : null
+            if (!btn) return
+            var sc = btn.getAttribute('data-cs-scope') || 'group'
+            var id = btn.getAttribute('data-cs-id') || ''
+            if (!id) return
+            var changed = (state.sendScope !== sc) || (sc === 'c2c' ? state.sendTo !== id : state.gid !== id)
+            state.sendScope = sc
+            if (sc === 'c2c') state.sendTo = id
+            else state.gid = id
+            state.msg = ''
+            if (changed) {
+              state.chatItems = []; state.chatErr = ''; state.chatErrObj = null; state.chatBusy = ''; state.chatHasNewer = false
+              paintBodyNow()
+              loadChat(true)
+            } else {
+              renderChatSide()
+            }
+          })
+        }
+        var q = String(state.chatSideQ || '').trim().toLowerCase()
+        var gs = (state.groups || []).filter(function (g) {
+          if (!g || !g.gid) return false
+          if (!q) return true
+          return String(g.name || '').toLowerCase().indexOf(q) >= 0 || String(g.gid).toLowerCase().indexOf(q) >= 0
+        })
+        var cs = (state.c2cs || []).filter(function (c) {
+          if (!c || !c.id) return false
+          if (!q) return true
+          return String(c.name || '').toLowerCase().indexOf(q) >= 0 || String(c.id).toLowerCase().indexOf(q) >= 0
+        })
+        var rowOf = function (sc, id, name, ts) {
+          var on = (sc === 'c2c') ? (state.sendScope === 'c2c' && state.sendTo === id) : (state.sendScope !== 'c2c' && state.gid === id)
+          var nm = name || (sc === 'c2c' ? ('私聊 ' + String(id).slice(-6)) : ('群 ' + String(id).slice(-6)))
+          var ava = String(nm).trim().charAt(0) || (sc === 'c2c' ? '私' : '群')
+          var sub = (ts ? fmtRosterTime(ts) + ' · ' : '') + (String(id).length > 8 ? '…' + String(id).slice(-6) : String(id))
+          return '<button type="button" class="dk-chat-side-item' + (on ? ' is-on' : '') + '" data-cs-scope="' + sc + '" data-cs-id="' + esc(id) + '">'
+            + '<span class="dk-chat-side-ava">' + esc(ava) + '</span>'
+            + '<span class="dk-chat-side-meta"><span class="dk-chat-side-name">' + esc(nm) + '</span><span class="dk-chat-side-sub">' + esc(sub) + '</span></span>'
+            + '</button>'
+        }
+        var html = ''
+        if (gs.length) {
+          html += '<div class="dk-chat-side-sec">👥 群（' + gs.length + '）</div>'
+          gs.forEach(function (g) { html += rowOf('group', g.gid, g.name, g.lastAt) })
+        }
+        if (cs.length) {
+          html += '<div class="dk-chat-side-sec">👤 私聊（' + cs.length + '）</div>'
+          cs.forEach(function (c) { html += rowOf('c2c', c.id, c.name, c.lastSeen) })
+        }
+        if (!html) {
+          html = '<div class="dk-msg" style="padding:12px 6px;text-align:center">' + (q ? '没有匹配的会话' : '暂无群/私聊对象') + '</div>'
+        }
+        if (box.__sideHtml !== html) {
+          box.innerHTML = html
+          box.__sideHtml = html
+        }
+      }
       function renderChatInput() {
         var ta = document.getElementById('dk-chat-input')
         if (ta) ta.value = state.chatText || ''
@@ -11214,6 +11310,7 @@ function ensureV2Css() {
             renderQunMemberList: renderQunMemberList,
             renderRosterList: renderRosterList,
             renderJoinList: renderJoinList,
+            renderChatSide: renderChatSide,
             morphList: morphList,
             state: function () { return state },
             panel: function () { return panel },
