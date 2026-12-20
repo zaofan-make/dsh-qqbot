@@ -4875,6 +4875,8 @@ function ensureV2Css() {
       }
       function closePanel() {
         open = false
+        _paintQueued = false
+        _activePane = null
         if (panel) { panel.style.display = 'none'; panel.innerHTML = '' }
         ball.style.display = 'block'
         // ★ Batch 2.7②：关面板时把后台轮询全部停掉。
@@ -5198,7 +5200,82 @@ function ensureV2Css() {
       } catch (e) {}
 
       // ── 面板状态(每个实例独立保存, 切回不丢) ──
-      var state = { ns: '', accts: [], gid: '', groups: [], tab: 'chat', sendScope: 'group', sendTo: '', sendName: '', sendText: '', insertCtx: true, targetQ: '', c2cs: [], joins: null, mutes: null, members: null, muteSecs: '60', bindGid: '', bindName: '', msg: '', busy: '', wantPeer: null, lookedUp: false, detected: null, detectedHit: null, chatItems: [], chatMore: false, chatBusy: '', chatErr: '', chatOldest: 0, chatText: '', chatIns: true, outMode: '', outRev: undefined, bpEvents: [], bpSel: null, bpDraft: null, bpExt: null, bpExtBusy: '', bpReq: '', bpReqHint: '', bpSrcText: null, bpSrcPath: '', rosterSel: {}, rosterScope: 'all', rosterQ: '', hubSid: '', hubRev: undefined, hubBusy: '', hubMsg: '', gaEnabled: false, gaPoll: false, gaPollWake: true, gaHubNotify: true, gaNotifyGroup: true, gaInterval: 5, gaMinCount: 1, gaMsg: '', gaBusy: '', bcDraft: null, bcTasks: null, cardMd: '', cardBtns: '', cardGid: '', cardBusy: '', cardQ: '', tgGroups: [], tgCur: '', hammerSub: 'mute', arOn: false, arMode: 'keep', arKws: '', arKinds: [], arMute: 0, arDry: false, arMsg: '', qunLogged: null, qunUin: '', qunGroups: [], qunGc: '', qunKw: '', qunMembers: [], qunCount: 0, qunQr: false, qunMsg: '', qunBusy: false, qunLoading: false }
+      var _paintQueued = false
+      var _paintCount = 0
+      var _activePane = null
+      var _lastPaneNs = ''
+      function dockPaneMode() {
+        try { return typeof localStorage === 'undefined' || localStorage.getItem('qqs-dock-pane') !== '0' } catch (e) { return true }
+      }
+      function qPane(sel) {
+        if (_activePane && !_activePane.hidden) {
+          var hit = _activePane.querySelector(sel)
+          if (hit) return hit
+        }
+        return panel ? panel.querySelector(sel) : null
+      }
+      function qPaneAll(sel) {
+        if (_activePane && !_activePane.hidden) return _activePane.querySelectorAll(sel)
+        return panel ? panel.querySelectorAll(sel) : []
+      }
+      // ★ P2-2 步骤 4：按 key 局部更新列表（保留未变行、跳过含焦点行、只增删改变化项）
+      function morphList(container, items, keyOf, renderRow) {
+        if (!container) return
+        if (!container.__isMorph) {
+          container.innerHTML = ''
+          container.__isMorph = true
+        }
+        var activeEl = null
+        try { activeEl = document.activeElement } catch (e) { activeEl = null }
+        var existing = new Map()
+        var ch = container.firstElementChild
+        while (ch) {
+          var next = ch.nextElementSibling
+          var k = ch.getAttribute('data-mkey')
+          if (k != null && !existing.has(k)) existing.set(k, ch)
+          else container.removeChild(ch)
+          ch = next
+        }
+        var keepKeys = new Set()
+        var i
+        for (i = 0; i < items.length; i++) keepKeys.add(String(keyOf(items[i], i)))
+        existing.forEach(function (node, k) {
+          if (!keepKeys.has(k) && node.parentNode === container) container.removeChild(node)
+        })
+        var tmp = null
+        for (i = 0; i < items.length; i++) {
+          var key = String(keyOf(items[i], i))
+          var html = renderRow(items[i], i)
+          var node = existing.get(key)
+          if (node) {
+            var hasFocus = !!(activeEl && node.contains(activeEl))
+            if (node.__mhtml !== html && !hasFocus) {
+              if (!tmp) tmp = document.createElement('div')
+              tmp.innerHTML = html
+              var fresh = tmp.firstElementChild
+              if (fresh) {
+                fresh.setAttribute('data-mkey', key)
+                fresh.__mhtml = html
+                container.replaceChild(fresh, node)
+                node = fresh
+              }
+            }
+          } else {
+            if (!tmp) tmp = document.createElement('div')
+            tmp.innerHTML = html
+            node = tmp.firstElementChild
+            if (node) {
+              node.setAttribute('data-mkey', key)
+              node.__mhtml = html
+            }
+          }
+          if (node) {
+            var ref = container.children[i] || null
+            if (ref !== node) container.insertBefore(node, ref)
+          }
+        }
+      }
+      var state = { ns: '', accts: [], gid: '', groups: [], tab: 'chat', sendScope: 'group', sendTo: '', sendName: '', sendText: '', insertCtx: true, targetQ: '', chatSideQ: '', c2cs: [], joins: null, mutes: null, members: null, memberQ: '', muteSecs: '60', muteSecsBy: {}, bindGid: '', bindName: '', msg: '', busy: '', wantPeer: null, lookedUp: false, detected: null, detectedHit: null, chatItems: [], chatMore: false, chatBusy: '', chatErr: '', chatOldest: 0, chatText: '', chatIns: true, outMode: '', outRev: undefined, bpEvents: [], bpSel: null, bpDraft: null, bpExt: null, bpExtBusy: '', bpReq: '', bpReqHint: '', bpSrcText: null, bpSrcPath: '', rosterSel: {}, rosterScope: 'all', rosterQ: '', hubSid: '', hubRev: undefined, hubBusy: '', hubMsg: '', gaEnabled: false, gaPoll: false, gaPollWake: true, gaHubNotify: true, gaNotifyGroup: true, gaInterval: 5, gaMinCount: 1, gaMsg: '', gaBusy: '', bcDraft: null, bcTasks: null, cardMd: '', cardBtns: '', cardGid: '', cardBusy: '', cardQ: '', tgGroups: [], tgCur: '', hammerSub: 'mute', arOn: false, arMode: 'keep', arKws: '', arKinds: [], arMute: 0, arDry: false, arMsg: '', qunLogged: null, qunUin: '', qunGroups: [], qunGc: '', qunKw: '', qunMembers: [], qunCount: 0, qunQr: false, qunMsg: '', qunBusy: false, qunLoading: false }
       // ★ 2026-10-27：把 state 暴露到 window —— 模块级的 mountDockCard 拿不到这个闭包变量，
       //   扩展卡片要读当前 ns / gid 只能从这里取。
       try { window.__qqsDockState = state } catch (e) { /* ignore */ }
@@ -6496,7 +6573,7 @@ function ensureV2Css() {
       function rosterSelN() { var n = 0; for (var k in state.rosterSel) { if (state.rosterSel[k]) n++ } return n }
       function renderRosterList() {
         if (!panel || !open) return
-        var box = panel.querySelector('#dk-roster-list')
+        var box = qPane('#dk-roster-list')
         if (!box) return
         var rows = rosterRows()
         // 🗂 分组筛选(仅"选目标"页生效): 选中某分组 → 只列该组成员(2026-09-10)
@@ -6505,9 +6582,10 @@ function ensureV2Css() {
           var mem = (curG && curG.members) || []
           rows = rows.filter(function (r) { return mem.indexOf(r.key) >= 0 })
         }
-        var stat = panel.querySelector('#dk-roster-stat')
+        var stat = qPane('#dk-roster-stat')
         if (stat) stat.textContent = '共 ' + rows.length + ' 条 · 已选 ' + rosterSelN()
         if (!rows.length) {
+          box.__isMorph = false
           var rErr = state.rosterScope === 'c2c'
             ? state.c2csErrObj
             : (state.rosterScope === 'group' ? state.groupsErrObj : (state.groupsErrObj || state.c2csErrObj))
@@ -6524,18 +6602,16 @@ function ensureV2Css() {
           })
           return
         }
-        var html = ''
-        rows.forEach(function (r) {
+        morphList(box, rows, function (r) { return r.key }, function (r) {
           var on = !!state.rosterSel[r.key]
           var tail = r.id.length > 10 ? '…' + r.id.slice(-6) : r.id
           var nm = r.name || '(未知名)'
-          html += '<label class="dk-item" style="cursor:pointer;background:' + (on ? '#f1ecff' : 'transparent') + '">'
-            + '<input type="checkbox" data-rkey="' + r.key + '"' + (on ? ' checked' : '') + ' style="accent-color:#7c6cf0;flex:none">'
+          return '<label class="dk-item" style="cursor:pointer;background:' + (on ? '#f1ecff' : 'transparent') + '">'
+            + '<input type="checkbox" data-rkey="' + esc(r.key) + '"' + (on ? ' checked' : '') + ' style="accent-color:#7c6cf0;flex:none">'
             + '<span style="flex:1;min-width:0;display:flex;gap:6px;align-items:baseline;flex-wrap:wrap"><b>' + esc(nm) + '</b>'
             + '<span style="color:#aaa;font-size:var(--qqs-fs-xs,11px)">' + (r.scope === 'group' ? '👥 群' : '👤 私聊') + ' · ' + esc(tail) + '</span></span>'
             + '<span style="color:#9aa0a8;font-size:var(--qqs-fs-xs,11px);flex:none">' + fmtRosterTime(r.lastSeen) + '</span></label>'
         })
-        box.innerHTML = html
       }
       function rosterToggle(key) {
         if (!key) return
@@ -6546,28 +6622,28 @@ function ensureV2Css() {
       }
       function bindRosterEvents() {
         if (!panel) return
-        var qEl = panel.querySelector('#dk-roster-q')
+        var qEl = qPane('#dk-roster-q')
         if (qEl) qEl.oninput = function (e) { state.rosterQ = e.target.value; renderRosterList() }
-        var scopes = panel.querySelectorAll('input[name="dk-rscope"]')
+        var scopes = qPaneAll('input[name="dk-rscope"]')
         scopes.forEach(function (r) { r.onchange = function () { state.rosterScope = r.value; renderRosterList() } })
-        var ref = panel.querySelector('#dk-roster-refresh')
+        var ref = qPane('#dk-roster-refresh')
         if (ref) ref.onclick = function () {
-          var q2 = panel.querySelector('#dk-roster-q'); if (q2) q2.value = ''
+          var q2 = qPane('#dk-roster-q'); if (q2) q2.value = ''
           state.rosterQ = ''; refreshAll(true); loadHubState()
         }
-        var allB = panel.querySelector('#dk-roster-all')
+        var allB = qPane('#dk-roster-all')
         if (allB) allB.onclick = function () {
           rosterRows().forEach(function (r) { state.rosterSel[r.key] = true })
           try { localStorage.setItem('qqs-roster-sel', JSON.stringify(state.rosterSel)) } catch (e) {}
           renderRosterList()
         }
-        var clr = panel.querySelector('#dk-roster-clear')
+        var clr = qPane('#dk-roster-clear')
         if (clr) clr.onclick = function () {
           state.rosterSel = {}
           try { localStorage.setItem('qqs-roster-sel', JSON.stringify(state.rosterSel)) } catch (e) {}
           renderRosterList()
         }
-        var box = panel.querySelector('#dk-roster-list')
+        var box = qPane('#dk-roster-list')
         if (box) box.onclick = function (e) {
           var cb = e.target
           while (cb && cb !== box && !(cb.tagName === 'INPUT' && cb.type === 'checkbox')) cb = cb.parentNode
@@ -6577,34 +6653,34 @@ function ensureV2Css() {
         // 🗂 分组管理(仿 QQ 分组, 2026-09-10 主人要求; 选择器页专属元素, 不在时自动跳过)
         var tgCurGroup = function () { return (state.tgGroups || []).filter(function (g2) { return g2 && g2.id === state.tgCur })[0] }
         var tgPersistSel = function () { try { localStorage.setItem('qqs-roster-sel', JSON.stringify(state.rosterSel)) } catch (e) {} }
-        var tgSel = panel.querySelector('#dk-tg-sel')
-        if (tgSel) tgSel.onchange = function () { state.tgCur = tgSel.value; paintBody(); bindBodyEvents() }
-        var tgNew = panel.querySelector('#dk-tg-new')
+        var tgSel = qPane('#dk-tg-sel')
+        if (tgSel) tgSel.onchange = function () { state.tgCur = tgSel.value; paintBodyNow() }
+        var tgNew = qPane('#dk-tg-new')
         if (tgNew) tgNew.onclick = function () {
           var nm = window.prompt('新建分组名称:', '新分组')
           if (!nm) return
           var id = 'tg' + Date.now().toString(36).slice(-5)
           state.tgGroups.push({ id: id, name: String(nm).slice(0, 20), members: [] })
           state.tgCur = id
-          saveTgGroups(); paintBody(); bindBodyEvents()
+          saveTgGroups(); paintBodyNow()
         }
-        var tgRen = panel.querySelector('#dk-tg-rename')
+        var tgRen = qPane('#dk-tg-rename')
         if (tgRen) tgRen.onclick = function () {
           var cur = tgCurGroup(); if (!cur) return
           var nm = window.prompt('改名:', cur.name || '')
           if (!nm) return
           cur.name = String(nm).slice(0, 20)
-          saveTgGroups(); paintBody(); bindBodyEvents()
+          saveTgGroups(); paintBodyNow()
         }
-        var tgDel = panel.querySelector('#dk-tg-del')
+        var tgDel = qPane('#dk-tg-del')
         if (tgDel) tgDel.onclick = function () {
           var cur = tgCurGroup(); if (!cur) return
           if (!window.confirm('删除分组「' + (cur.name || '') + '」? (只删分组, 不影响目标本身)')) return
           state.tgGroups = (state.tgGroups || []).filter(function (g2) { return g2.id !== state.tgCur })
           state.tgCur = ''
-          saveTgGroups(); paintBody(); bindBodyEvents()
+          saveTgGroups(); paintBodyNow()
         }
-        var tgAdd = panel.querySelector('#dk-tg-add')
+        var tgAdd = qPane('#dk-tg-add')
         if (tgAdd) tgAdd.onclick = function () {
           var cur = tgCurGroup(); if (!cur) return
           var sel = Object.keys(state.rosterSel || {}).filter(function (k) { return state.rosterSel[k] })
@@ -6612,26 +6688,26 @@ function ensureV2Css() {
           var mem = cur.members || (cur.members = [])
           var n = 0
           sel.forEach(function (k) { if (mem.indexOf(k) < 0) { mem.push(k); n++ } })
-          saveTgGroups(); paintBody(); bindBodyEvents()
+          saveTgGroups(); paintBodyNow()
           window.alert('已加入 ' + n + ' 个(本组共 ' + mem.length + ' 个)')
         }
-        var tgRm = panel.querySelector('#dk-tg-remove')
+        var tgRm = qPane('#dk-tg-remove')
         if (tgRm) tgRm.onclick = function () {
           var cur = tgCurGroup(); if (!cur) return
           var sel = Object.keys(state.rosterSel || {}).filter(function (k) { return state.rosterSel[k] })
           var before = (cur.members || []).length
           cur.members = (cur.members || []).filter(function (k) { return sel.indexOf(k) < 0 })
-          saveTgGroups(); paintBody(); bindBodyEvents()
+          saveTgGroups(); paintBodyNow()
           window.alert('已移出 ' + (before - cur.members.length) + ' 个')
         }
-        var tgPickAll = panel.querySelector('#dk-tg-pickall')
+        var tgPickAll = qPane('#dk-tg-pickall')
         if (tgPickAll) tgPickAll.onclick = function () {
           var cur = tgCurGroup(); if (!cur) return
           ;(cur.members || []).forEach(function (k) { state.rosterSel[k] = true })
-          tgPersistSel(); paintBody(); bindBodyEvents()
+          tgPersistSel(); paintBodyNow()
         }
-        var tgGoto = panel.querySelector('#dk-pick-goto')
-        if (tgGoto) tgGoto.onclick = function () { state.tab = 'broadcast'; paintBody(); bindBodyEvents() }
+        var tgGoto = qPane('#dk-pick-goto')
+        if (tgGoto) tgGoto.onclick = function () { state.tab = 'broadcast'; paintBodyNow() }
         // 🎯 群组管理器: 设本会话/取消(走 settings groupAdmin.hubSessionId, live 热更)
         var hubSet = panel.querySelector('#dk-hub-set')
         if (hubSet) hubSet.onclick = function () {
@@ -6856,10 +6932,10 @@ function ensureV2Css() {
       }
       function openBroadcastDraft(text) {
         var tg = rosterSelectedTargets()
-        if (!tg.length) { state.msg = '请先勾选至少一个目标'; paintBody(); return }
+        if (!tg.length) { state.msg = '请先勾选至少一个目标'; paintBodyNow(); return }
         state.bcDraft = { text: text || '', targets: tg }
-        paintBody()
-        var ta = panel && panel.querySelector('#dk-bc-text')
+        paintBodyNow()
+        var ta = qPane('#dk-bc-text')
         if (ta) ta.focus()
       }
       /**
@@ -6883,12 +6959,12 @@ function ensureV2Css() {
       /** 选目标页的提示行(与 bcHint 同款, 元素 id 不同) */
       function rosterHint(t) {
         state.msg = t || ''
-        var el = panel && panel.querySelector('#dk-roster-hint')
+        var el = qPane('#dk-roster-hint')
         if (el) el.textContent = t || ''
       }
       function bcHint(t) {
         state.msg = t || ''
-        var el = panel && panel.querySelector('.dk-msg#dk-bc-hint')
+        var el = qPane('.dk-msg#dk-bc-hint')
         if (el) el.textContent = t || ''
       }
       /**
@@ -6901,7 +6977,7 @@ function ensureV2Css() {
       var bcTaskLoading = false
       function syncBroadcastTasksDom() {
         if (!panel || !open) return false
-        var box = panel.querySelector('#dk-bc-tasks')
+        var box = qPane('#dk-bc-tasks')
         if (!box) return false
         box.innerHTML = broadcastTasksHtml()
         return true
@@ -6958,20 +7034,20 @@ function ensureV2Css() {
       }
       function bindBroadcastEvents() {
         if (!panel) return
-        var sendB = panel.querySelector('#dk-roster-send')
+        var sendB = qPane('#dk-roster-send')
         if (sendB) sendB.onclick = function () { openBroadcastDraft('') }
         // ↩ 撤回勾选项最近消息(2026-09-12): 选目标页与广播页共用同一个按钮 id(tab 互斥渲染)
-        var recallB = panel.querySelector('#dk-roster-recall')
+        var recallB = qPane('#dk-roster-recall')
         if (recallB) recallB.onclick = function () { recallSelectedLast() }
         // 广播子页: 跳去「📇 群组管理」勾选目标(2026-09-10)
-        var gotoB = panel.querySelector('#dk-bc-goto')
-        if (gotoB) gotoB.onclick = function () { state.tab = 'roster'; paintBody(); bindBodyEvents() }
-        var cc = panel.querySelector('#dk-bc-cancel')
-        if (cc) cc.onclick = function () { state.bcDraft = null; paintBody() }
-        var cf = panel.querySelector('#dk-bc-confirm')
+        var gotoB = qPane('#dk-bc-goto')
+        if (gotoB) gotoB.onclick = function () { state.tab = 'roster'; paintBodyNow() }
+        var cc = qPane('#dk-bc-cancel')
+        if (cc) cc.onclick = function () { state.bcDraft = null; paintBodyNow() }
+        var cf = qPane('#dk-bc-confirm')
         if (cf) cf.onclick = function () {
           if (!state.bcDraft) return
-          var ta = panel.querySelector('#dk-bc-text')
+          var ta = qPane('#dk-bc-text')
           var text = ta ? ta.value.trim() : state.bcDraft.text
           if (!text) { bcHint('内容不能为空'); return }
           var targets = state.bcDraft.targets
@@ -6986,14 +7062,14 @@ function ensureV2Css() {
                 // 以前留在「🎯 选目标」页: 界面毫无变化(主人以为没反应/是 bug), 也从来没见过撤回按钮。
                 state.tab = 'broadcast'
                 state.msg = '✅ 已确认群发 ' + targets.length + ' 个目标(逐目标发送中, 2 分钟内可逐目标撤回)'
-                paintBody(); bindBodyEvents()
+                paintBodyNow()
                 loadBroadcastTasks(true)
                 startBroadcastAdvance()
               } else { bcHint('❌ ' + ((d2 && (d2.msg || d2.error)) || '确认失败')) }
             })
           }).catch(function () { bcHint('❌ 创建异常') })
         }
-        var tlist = panel.querySelector('#dk-bc-tasks')
+        var tlist = qPane('#dk-bc-tasks')
         if (tlist) tlist.onclick = function (e) {
           var b = e.target
           if (b && b.closest && b.closest('#dk-bc-refresh')) { loadBroadcastTasks(true); return }
@@ -7468,6 +7544,18 @@ function ensureV2Css() {
       }
       function paintBody() {
         if (!panel || !open) return
+        if (_paintQueued) return
+        _paintQueued = true
+        Promise.resolve().then(function () {
+          if (!_paintQueued) return
+          _paintQueued = false
+          paintBodyNow()
+        })
+      }
+      function paintBodyNow() {
+        _paintQueued = false
+        if (!panel || !open) return
+        _paintCount += 1
         if (state.tab !== 'session') {
           qqsTicker.remove('dock:scores')
           if (state.lmReloadTimer) { clearTimeout(state.lmReloadTimer); state.lmReloadTimer = null }
@@ -7548,12 +7636,13 @@ function ensureV2Css() {
               return '<button data-t="ext:' + esc(x.extId) + '" class="' + (state.tab === 'ext:' + x.extId ? 'on' : '') + '">' + esc(x.title || x.extId) + '</button>'
             }).join('')
           + '</div>'
-        var body = tabs
+        var body = ''
         // ★ 审核 D 补完：一个标签都不剩时，别再往下渲染某个面板（顶部空条 + 下面有内容 = 看起来像坏了）
         if (!state.tab) {
-          return panel.innerHTML = tabs
-            + '<div class="dk-empty">悬浮球里没有可见标签了。<br>去「设置 → 工具与界面 → 悬浮球标签」打开几个（自定义扩展的标签不受影响）。</div>',
-            void 0
+          b.innerHTML = tabs
+            + '<div class="dk-empty">悬浮球里没有可见标签了。<br>去「设置 → 工具与界面 → 悬浮球标签」打开几个（自定义扩展的标签不受影响）。</div>'
+          _activePane = b
+          return
         }
         var status = state.msg ? '<div class="dk-msg" style="color:#2f9e44;margin:4px 0">' + esc(state.msg) + '</div>' : ''
         if (!state.ns || state.accts.length === 0) {
@@ -8208,26 +8297,172 @@ function ensureV2Css() {
             }
           }
         }
-        body += status
-        body += '<div class="dk-row" style="border-top:1px solid #f0ecff;padding-top:8px;margin-top:8px"><span class="dk-msg">登记群(官方无群列表,手动粘贴):</span>'
+        var bindBarHtml = '<div class="dk-row" style="border-top:1px solid #f0ecff;padding-top:8px;margin-top:8px"><span class="dk-msg">登记群(官方无群列表,手动粘贴):</span>'
           + '<input class="qqs-txt" id="dk-bindgid" placeholder="group_openid" value="' + esc(state.bindGid) + '" style="width:200px">'
           + '<input class="qqs-txt" id="dk-bindname" placeholder="备注(可选)" value="' + esc(state.bindName) + '" style="width:110px">'
           + '<button class="dk-btn" id="dk-bind">绑定</button></div>'
-        var _keepTop = b.getAttribute('data-tab') === String(state.tab) ? b.scrollTop : 0
-        b.innerHTML = body
-        b.setAttribute('data-tab', String(state.tab))
-        if (_keepTop) b.scrollTop = _keepTop
-        // ★ 2026-10-26：扩展页签的卡片在 DOM 写入之后才挂（Shadow DOM 需要真实容器）
-        if (String(state.tab || '').indexOf('ext:') === 0) {
-          try {
-            var extHost = b.querySelector('#qqs-dock-ext-host')
-            if (extHost) mountDockCard(extHost, String(state.tab).slice(4))
-          } catch (e) { /* 扩展崩了不该影响面板 */ }
+        var prevTab = b.getAttribute('data-tab') || ''
+        var curTab = String(state.tab)
+        var _keepTop = prevTab === curTab ? b.scrollTop : 0
+        var usePanes = dockPaneMode()
+        var paneRebuilt = true
+        if (usePanes) {
+          var tabsHost = b.querySelector(':scope > .dk-tabs-host')
+          var panesHost = b.querySelector(':scope > .dk-panes-host')
+          var footerHost = b.querySelector(':scope > .dk-footer-host')
+          if (!tabsHost || !panesHost || !footerHost) {
+            b.innerHTML = '<div class="dk-tabs-host"></div><div class="dk-panes-host"></div><div class="dk-footer-host"></div>'
+            tabsHost = b.querySelector(':scope > .dk-tabs-host')
+            panesHost = b.querySelector(':scope > .dk-panes-host')
+            footerHost = b.querySelector(':scope > .dk-footer-host')
+            _activePane = null
+            _lastPaneNs = state.ns || ''
+          }
+          // 切账号或无账号时清掉旧账号的缓存 pane，避免串数据
+          var curNsPane = (state.accts.length === 0 ? '__noacct__' : (state.ns || ''))
+          if (_lastPaneNs !== curNsPane) {
+            panesHost.innerHTML = ''
+            _activePane = null
+            _lastPaneNs = curNsPane
+          }
+          // 页签栏：仅在 HTML 变化时局部重绘（保横滑 scrollLeft + 委托点击一次绑定）
+          if (tabsHost.__html !== tabs) {
+            var oldTabBar = tabsHost.querySelector('.dk-tab')
+            var prevTabScroll = oldTabBar ? oldTabBar.scrollLeft : 0
+            tabsHost.innerHTML = tabs
+            tabsHost.__html = tabs
+            var newTabBar = tabsHost.querySelector('.dk-tab')
+            if (newTabBar && prevTabScroll) newTabBar.scrollLeft = prevTabScroll
+          }
+          if (!tabsHost.__delegated) {
+            tabsHost.__delegated = true
+            tabsHost.addEventListener('click', function (e) {
+              var btn = e.target && e.target.closest ? e.target.closest('.dk-tab button[data-t]') : null
+              if (!btn) return
+              var nextTab = btn.getAttribute('data-t')
+              if (!nextTab) return
+              var wasChat = (state.tab === 'chat')
+              state.tab = nextTab; state.msg = ''
+              if (state.tab === 'join') loadJoins()
+              else if (state.tab === 'mute') loadMutes()
+              else if (state.tab === 'out') loadOutMode()
+              else if (state.tab === 'session') { loadLocalModel(); bindLocalModel() }
+              else if (state.tab === 'bp') loadBotplay()
+              else if (state.tab === 'chat') {
+                var existingChatPane = panesHost.querySelector('section.dk-pane[data-pane="chat"]')
+                if (existingChatPane && state.chatItems && state.chatItems.length > 0 && !wasChat) {
+                  try { if (!state.chatBusy) loadChatNewer() } catch (eN) {}
+                } else if (!existingChatPane) {
+                  state.chatItems = []; state.chatErr = ''
+                }
+              }
+              paintBodyNow()
+            })
+          }
+          // 切走旧 pane 前记下其滚动位置
+          if (_activePane && _activePane.getAttribute('data-pane') !== curTab) {
+            _activePane.__scrollTop = b.scrollTop
+          }
+          // 隐藏其他 pane（摘除隐藏 pane 内的 id 到 data-stash-id，确保全文档零重复 id，任意 panel.querySelector/getElementById 永不命中隐藏页签）
+          var pane = null
+          Array.prototype.forEach.call(panesHost.children, function (el) {
+            if (el.getAttribute && el.getAttribute('data-pane') === curTab) {
+              pane = el
+            } else {
+              if (!el.hidden) {
+                el.querySelectorAll('[id]').forEach(function (n) {
+                  n.setAttribute('data-stash-id', n.id)
+                  n.removeAttribute('id')
+                })
+              }
+              el.hidden = true
+            }
+          })
+          if (!pane) {
+            pane = document.createElement('section')
+            pane.className = 'dk-pane'
+            pane.setAttribute('data-pane', curTab)
+            panesHost.appendChild(pane)
+          }
+          if (pane.hidden) {
+            pane.hidden = false
+            pane.querySelectorAll('[data-stash-id]').forEach(function (n) {
+              n.id = n.getAttribute('data-stash-id')
+              n.removeAttribute('data-stash-id')
+            })
+          }
+          _activePane = pane
+          var isExtTab = curTab.indexOf('ext:') === 0
+          if (isExtTab) {
+            var extKey = curTab + '@' + (state.ns || '')
+            if (pane.__extKey !== extKey || !pane.querySelector('#qqs-dock-ext-host')) {
+              pane.innerHTML = body
+              pane.__extKey = extKey
+              pane.__lastSig = body
+              paneRebuilt = true
+              try {
+                var extHost = pane.querySelector('#qqs-dock-ext-host')
+                if (extHost) mountDockCard(extHost, curTab.slice(4))
+              } catch (e) { /* 扩展崩了不该影响面板 */ }
+            } else {
+              paneRebuilt = false
+            }
+          } else {
+            // 对 chat pane 计算签名时剥离 chatText，避免已输入的草稿或切回时重建输入框/聊天区
+            var sig = curTab === 'chat'
+              ? body.replace(/(<textarea[^>]*id="dk-chat-input"[^>]*>)[\s\S]*?(<\/textarea>)/, '$1$2')
+              : body
+            if (pane.__lastSig !== sig || !pane.childNodes.length) {
+              if (curTab === 'chat') {
+                var liveIn = pane.querySelector('#dk-chat-input')
+                if (liveIn && typeof liveIn.value === 'string') {
+                  state.chatText = liveIn.value
+                  body = body.replace(/(<textarea[^>]*id="dk-chat-input"[^>]*>)[\s\S]*?(<\/textarea>)/, '$1' + esc(state.chatText) + '$2')
+                }
+              }
+              pane.innerHTML = body
+              pane.__lastSig = sig
+              paneRebuilt = true
+            } else {
+              paneRebuilt = false
+            }
+          }
+          // 底部状态行 + 登记群（只初始化一次，保输入框焦点与草稿）
+          if (!footerHost.__init) {
+            footerHost.__init = true
+            footerHost.innerHTML = '<div class="dk-status-slot"></div>' + bindBarHtml
+            footerHost.addEventListener('click', function (e) {
+              var bdBtn = e.target && e.target.closest ? e.target.closest('#dk-bind') : null
+              if (!bdBtn) return
+              state.bindGid = (footerHost.querySelector('#dk-bindgid') || {}).value || ''
+              state.bindName = (footerHost.querySelector('#dk-bindname') || {}).value || ''
+              doBind()
+            })
+          }
+          var stSlot = footerHost.querySelector('.dk-status-slot')
+          if (stSlot && stSlot.__html !== status) { stSlot.innerHTML = status; stSlot.__html = status }
+          b.setAttribute('data-tab', curTab)
+          b.scrollTop = (prevTab === curTab) ? _keepTop : (pane.__scrollTop || 0)
+        } else {
+          // 回退开关 localStorage['qqs-dock-pane']==='0'：退回整块重画
+          b.innerHTML = tabs + body + status + bindBarHtml
+          b.setAttribute('data-tab', curTab)
+          if (_keepTop) b.scrollTop = _keepTop
+          _activePane = b
+          if (curTab.indexOf('ext:') === 0) {
+            try {
+              var extHostFb = b.querySelector('#qqs-dock-ext-host')
+              if (extHostFb) mountDockCard(extHostFb, curTab.slice(4))
+            } catch (e) { /* 扩展崩了不该影响面板 */ }
+          }
         }
-        bindBodyEvents()
+        if (paneRebuilt || !usePanes) bindBodyEvents()
         bindPanelDrag()
-        if (state.tab === 'send') applyTargetFilter(panel, state)
-        if (state.tab === 'chat') renderChatList()
+        if (state.tab === 'send') applyTargetFilter(_activePane || panel, state)
+        if (state.tab === 'chat') {
+          if (paneRebuilt || !usePanes || !(qPane('#dk-chat-box') && qPane('#dk-chat-box').childNodes.length)) renderChatList()
+          if (typeof renderChatSide === 'function') renderChatSide()
+        }
         if (state.tab === 'join') renderJoinList()
         if (state.tab === 'mute') {
           if ((state.hammerSub || 'mute') === 'kick') {
@@ -8238,13 +8473,24 @@ function ensureV2Css() {
             renderMemberList(); renderMuteList()
           }
         }
-        if (state.tab === 'roster' || state.tab === 'send') { renderRosterList(); bindRosterEvents(); loadHubState(); loadBroadcastTasks(false, true) }
+        if (state.tab === 'roster' || state.tab === 'send') {
+          renderRosterList()
+          if (paneRebuilt || !usePanes) bindRosterEvents()
+          loadHubState()
+          loadBroadcastTasks(false, true)
+        }
         // 📝 卡片: 必须在 paintBody 内绑定(2026-09-10 修复: 原在 tab 点击处先 bind 后 paintBody,
         // 绑的是即将被替换的旧 DOM → 发送/存为事件无反应、预览不渲染)
-        if (state.tab === 'card') bindCardEvents()
-        if (state.tab === 'session') bindLocalModel()   // ⚠️ 只绑定: 加载由切 tab 时触发(防重绘循环)
+        if (state.tab === 'card' && (paneRebuilt || !usePanes)) bindCardEvents()
+        if (state.tab === 'session' && (paneRebuilt || !usePanes)) bindLocalModel()   // ⚠️ 只绑定: 加载由切 tab 时触发(防重绘循环)
         // 📤 广播子页: 绑定群发按钮 + 刷新任务列表(任务列表静默拉取, 不重绘 → 防死循环)
-        if (state.tab === 'broadcast') { bindBroadcastEvents(); loadBroadcastTasks(false, true); startBroadcastAdvance() }
+        if (state.tab === 'broadcast') {
+          if (paneRebuilt || !usePanes) bindBroadcastEvents()
+          else syncBroadcastTasksDom()
+          loadBroadcastTasks(false, true)
+          startBroadcastAdvance()
+        }
+        if (state.tab === 'roster' && !paneRebuilt && usePanes) syncBroadcastTasksDom()
         // 分组(host 持久化, 与 AI 共用): 进选目标/广播页时拉一次, 保证多浏览器与 AI 侧看到的是同一份
         // ★ 2026-12-13：原来每次重绘都拉，且拉完必重绘 → 无限循环（手机上表现为「一滑就弹回顶部」）
         if (state.tab === 'roster' || state.tab === 'broadcast') {
@@ -8398,7 +8644,7 @@ function ensureV2Css() {
         }
         state.apiKickOpen = true          // 展开批量框
         state.apiKickMsg = '已加入 1 个'; // 轻微反馈（会显示在列表下方）
-        paintBody()
+        paintBodyNow()
         // 展开后把光标放到文本框末尾
         var ta = document.getElementById('dk-apikick-ids')
         if (ta) {
@@ -9346,51 +9592,53 @@ function ensureV2Css() {
             }).catch(function () { state.qunLogged = false; paintBody() })
           }
         }
-        var tbs = panel.querySelectorAll('.dk-tab button')
-        tbs.forEach(function (btn) {
-          btn.onclick = function () {
-            state.tab = btn.getAttribute('data-t'); state.msg = ''
-            if (state.tab === 'join') loadJoins(); else if (state.tab === 'mute') loadMutes()
-            else if (state.tab === 'out') loadOutMode()
-            else if (state.tab === 'session') { loadLocalModel(); bindLocalModel() }   // ★ 2.7② 该 tab 自己起轮询，切走时由 paintBody 顶部统一清
-            else if (state.tab === 'bp') loadBotplay()
-            else if (state.tab === 'chat') { state.chatItems = []; state.chatErr = ''; }
-            paintBody()
-          }
-        })
+        if (!dockPaneMode()) {
+          var tbs = panel.querySelectorAll('.dk-tab button')
+          tbs.forEach(function (btn) {
+            btn.onclick = function () {
+              state.tab = btn.getAttribute('data-t'); state.msg = ''
+              if (state.tab === 'join') loadJoins(); else if (state.tab === 'mute') loadMutes()
+              else if (state.tab === 'out') loadOutMode()
+              else if (state.tab === 'session') { loadLocalModel(); bindLocalModel() }   // ★ 2.7② 该 tab 自己起轮询，切走时由 paintBody 顶部统一清
+              else if (state.tab === 'bp') loadBotplay()
+              else if (state.tab === 'chat') { state.chatItems = []; state.chatErr = ''; }
+              paintBodyNow()
+            }
+          })
+        }
         // 📤 群发 · 次级标签切换(2026-09-10)
-        panel.querySelectorAll('[data-subtab]').forEach(function (sb) {
+        qPaneAll('[data-subtab]').forEach(function (sb) {
           sb.onclick = function () {
             var v = sb.getAttribute('data-subtab')
             state.tab = v; state.msg = ''
             if (v === 'bp') loadBotplay()
-            paintBody()
+            paintBodyNow()
           }
         })
-        var gsel = panel.querySelector('#dk-gid')
+        var gsel = qPane('#dk-gid')
         if (gsel) gsel.onchange = function (e) {
           state.gid = e.target.value; state.msg = ''
           if (state.tab === 'join') loadJoins(); else if (state.tab === 'mute') loadMutes()
-          else if (state.tab === 'chat') { state.chatItems = []; state.chatErr = ''; state.chatBusy = ''; paintBody(); loadChat(true) }
+          else if (state.tab === 'chat') { state.chatItems = []; state.chatErr = ''; state.chatBusy = ''; paintBodyNow(); loadChat(true) }
           else paintBody()
         }
-        var rads = panel.querySelectorAll('input[name="dk-scope"]')
+        var rads = qPaneAll('input[name="dk-scope"]')
         rads.forEach(function (r) {
           r.onchange = function () {
             state.sendScope = r.value; state.msg = ''
             if (r.value !== 'c2c') state.sendTo = ''
-            if (state.tab === 'chat') { state.chatItems = []; state.chatErr = ''; state.chatBusy = ''; paintBody(); loadChat(true) }
+            if (state.tab === 'chat') { state.chatItems = []; state.chatErr = ''; state.chatBusy = ''; paintBodyNow(); loadChat(true) }
             else paintBody()
           }
         })
-        var c2c = panel.querySelector('#dk-c2c')
+        var c2c = qPane('#dk-c2c')
         if (c2c) c2c.onchange = function (e) {
           state.sendTo = e.target.value; state.msg = ''
-          if (state.tab === 'chat') { state.chatItems = []; state.chatErr = ''; state.chatBusy = ''; paintBody(); loadChat(true) }
+          if (state.tab === 'chat') { state.chatItems = []; state.chatErr = ''; state.chatBusy = ''; paintBodyNow(); loadChat(true) }
           else paintBody()
         }
-        var srch = panel.querySelector('#dk-target-search')
-        if (srch) srch.oninput = function (e) { state.targetQ = e.target.value; applyTargetFilter(panel, state) }
+        var srch = qPane('#dk-target-search')
+        if (srch) srch.oninput = function (e) { state.targetQ = e.target.value; applyTargetFilter(_activePane || panel, state) }
         var txt = panel.querySelector('#dk-text')
         if (txt) { txt.oninput = function (e) { state.sendText = e.target.value; var n = panel.querySelector('.dk-msg'); if (n) n.textContent = '已输 ' + state.sendText.length + '/2000' } }
         var ins = panel.querySelector('#dk-insctx')
@@ -9522,8 +9770,10 @@ function ensureV2Css() {
           if (!src) return
           chatInsertMedia('image', src)
         }
-        var bd = panel.querySelector('#dk-bind')
-        if (bd) bd.onclick = function () { state.bindGid = (panel.querySelector('#dk-bindgid') || {}).value || ''; state.bindName = (panel.querySelector('#dk-bindname') || {}).value || ''; doBind() }
+        if (!dockPaneMode()) {
+          var bd = panel.querySelector('#dk-bind')
+          if (bd) bd.onclick = function () { state.bindGid = (panel.querySelector('#dk-bindgid') || {}).value || ''; state.bindName = (panel.querySelector('#dk-bindname') || {}).value || ''; doBind() }
+        }
         // ── 🎮 互动事件装配器: 列表选择/删除/新建/保存/编辑器字段 ──
         var bpList = panel.querySelector('#dk-bp-list')
         if (bpList) bpList.querySelectorAll('[data-bpidx]').forEach(function (it) {
@@ -10638,20 +10888,30 @@ function ensureV2Css() {
         if (n) n.textContent = (state.chatText || '').length + '/2000'
       }
       function renderJoinList() {
-        var box = panel.querySelector('#dk-join-list')
+        var box = qPane('#dk-join-list')
         if (!box) return
         var badgeEl = panel.querySelector('.dk-join-badge')
-        if (!state.gid) { box.innerHTML = stateBox('noTarget', { v1Text: '请先选择目标群' }); return }
-        if (state.joins === null) { box.innerHTML = stateBox('loading', { v1Text: '加载中…' }); return }
+        if (!box.__joinDelegated) {
+          box.__joinDelegated = true
+          box.addEventListener('click', function (e) {
+            var btn = e.target && e.target.closest ? e.target.closest('button[data-ap]') : null
+            if (!btn) return
+            doApprove(btn.getAttribute('data-mid'), btn.getAttribute('data-ap'))
+          })
+        }
+        if (!state.gid) { box.__isMorph = false; box.innerHTML = stateBox('noTarget', { v1Text: '请先选择目标群' }); return }
+        if (state.joins === null) { box.__isMorph = false; box.innerHTML = stateBox('loading', { v1Text: '加载中…' }); return }
         if (state.joinsErrObj) {
+          box.__isMorph = false
           box.innerHTML = errStateBox(state.joinsErrObj, 'group/join_requests', '加载入群申请失败')
           return
         }
         if (state.joins.length === 0) {
+          box.__isMorph = false
           box.innerHTML = stateBox('empty', { icon: '✅', title: '当前没有待审批的入群申请', v1Text: '当前没有待审批的入群申请 ✓' })
           return
         }
-        box.innerHTML = state.joins.map(function (j) {
+        morphList(box, state.joins, function (j) { return j.member_openid }, function (j) {
           var busying = state.busy === 'ap-' + j.member_openid
           return '<div class="dk-item">'
             + '<span style="font-weight:600">' + esc(j.username) + '</span>'
@@ -10662,9 +10922,6 @@ function ensureV2Css() {
             + '<button class="dk-btn ok" data-ap="approve" data-mid="' + esc(j.member_openid) + '"' + (busying ? ' disabled' : '') + '>' + (busying ? '处理中…' : '通过') + '</button>'
             + '<button class="dk-btn no" data-ap="decline" data-mid="' + esc(j.member_openid) + '"' + (busying ? ' disabled' : '') + '>拒绝</button>'
             + '</div>'
-        }).join('')
-        box.querySelectorAll('button[data-ap]').forEach(function (btn) {
-          btn.onclick = function () { doApprove(btn.getAttribute('data-mid'), btn.getAttribute('data-ap')) }
         })
         if (badgeEl) { badgeEl.style.display = 'inline-block'; badgeEl.textContent = state.joins.length }
       }
@@ -10698,33 +10955,41 @@ function ensureV2Css() {
         })
       }
       function renderMuteList() {
-        var box = panel.querySelector('#dk-mute-list')
+        var box = qPane('#dk-mute-list')
         if (!box) return
-        if (!state.gid) { box.innerHTML = stateBox('noTarget', { v1Text: '请先选择目标群' }); return }
-        if (state.mutes === null) { box.innerHTML = stateBox('loading', { v1Text: '加载中…' }); return }
+        if (!box.__muteDelegated) {
+          box.__muteDelegated = true
+          box.addEventListener('click', function (e) {
+            var btn = e.target && e.target.closest ? e.target.closest('button[data-um]') : null
+            if (!btn) return
+            doMute(btn.getAttribute('data-um'), 'unmute')
+          })
+        }
+        if (!state.gid) { box.__isMorph = false; box.innerHTML = stateBox('noTarget', { v1Text: '请先选择目标群' }); return }
+        if (state.mutes === null) { box.__isMorph = false; box.innerHTML = stateBox('loading', { v1Text: '加载中…' }); return }
         if (state.mutesErrObj) {
+          box.__isMorph = false
           box.innerHTML = errStateBox(state.mutesErrObj, 'group/mute_state', '加载禁言列表失败')
           return
         }
         if (state.mutes.length === 0) {
+          box.__isMorph = false
           box.innerHTML = stateBox('empty', { icon: '🔇', title: '没有正在禁言的成员', v1Text: '没有正在禁言的成员' })
           return
         }
-        box.innerHTML = state.mutes.map(function (m) {
+        morphList(box, state.mutes, function (m) { return m.member_openid }, function (m) {
           var busying = state.busy === 'm-' + m.member_openid
           return '<div class="dk-item">'
             + '<span style="flex:1">' + esc(m.username || String(m.member_openid).slice(0, 12)) + '</span>'
             + '<span style="color:#999;font-size:var(--qqs-fs-sm,12px)">至 ' + esc(String(m.expire || '').replace('T', ' ').slice(0, 16)) + '</span>'
             + '<button class="dk-btn" data-um="' + esc(m.member_openid) + '"' + (busying ? ' disabled' : '') + '>' + (busying ? '处理中…' : '解除') + '</button>'
             + '</div>'
-        }).join('')
-        box.querySelectorAll('button[data-um]').forEach(function (btn) {
-          btn.onclick = function () { doMute(btn.getAttribute('data-um'), 'unmute') }
         })
       }
       function renderPanel() {
         panel.innerHTML = '<div class="dk-h"></div><div class="dk-detect"></div><div class="dk-b"></div>'
-        paintHead(); paintDetect(); paintBody()
+        _activePane = null
+        paintHead(); paintDetect(); paintBodyNow()
         if (state.tab === 'join') loadJoins()
         // 每次展开都重查当前 web 会话(跟随主人切换会话; 不打断已有手动选择)
         if (sessionsSvc || true) { reDetectAndSelect() }
@@ -10806,8 +11071,15 @@ function ensureV2Css() {
           window.__qqsDockTest = {
             open: function () { if (!open) togglePanel() },
             close: function () { closePanel() },
-            tab: function (t) { state.tab = t; paintBody() },
-            paint: function () { paintBody() },
+            tab: function (t) { state.tab = t; paintBodyNow() },
+            paint: function () { paintBodyNow() },
+            schedulePaint: function () { paintBody() },
+            paintCount: function () { return _paintCount },
+            renderMemberList: renderMemberList,
+            renderQunMemberList: renderQunMemberList,
+            renderRosterList: renderRosterList,
+            renderJoinList: renderJoinList,
+            morphList: morphList,
             state: function () { return state },
             panel: function () { return panel },
             isOpen: function () { return open },
