@@ -2020,6 +2020,7 @@ window.__ModuleLoader__.load({
         useEffect(function () { return cancelLongPress }, [])
         function onCardPointerDown(e, id) {
           if (!e || e.pointerType !== 'touch') return
+          try { if (e.target && e.target.closest && e.target.closest('input,button,a')) return } catch (eC) {}
           cancelLongPress()
           lpStartRef.current = { x: e.clientX || 0, y: e.clientY || 0, id: id }
           lpTimerRef.current = setTimeout(function () {
@@ -5383,8 +5384,10 @@ function ensureV2Css() {
         function paint() {
           var it = box.__vitems || []
           var rh = box.__vrowH || 40
-          var top = box.scrollTop || 0
           var hgt = box.clientHeight || 400
+          var maxTop = Math.max(0, it.length * rh - hgt)
+          var top = box.scrollTop || 0
+          if (top > maxTop) { top = maxTop; box.scrollTop = top }
           var s = Math.max(0, Math.floor(top / rh) - 8)
           var e = Math.min(it.length, Math.ceil((top + hgt) / rh) + 8)
           // 策略 A：记住当前聚焦输入框的 data-min 与选区，重画后无缝恢复焦点与光标

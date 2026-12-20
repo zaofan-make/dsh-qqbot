@@ -273,6 +273,12 @@ async function run() {
     assert.ok(v2StyleEl.textContent.includes('.qqs-2col'), 'v2 style injected with P1-6 .qqs-2col');
     assert.ok(v2StyleEl.textContent.includes('.qqs-state'), 'v2 style injected with P1-2 .qqs-state');
     assert.ok(v2StyleEl.textContent.includes('--qqs-kb'), 'v2 style injected with P1-5 --qqs-kb');
+    assert.ok(v2StyleEl.textContent.includes('@container (min-width:600px)'), 'v2 style injected with P2-6 container query');
+    assert.ok(
+      v2StyleEl.textContent.indexOf('#qqs-dock-panel .dk-chat-side{display:none}') < v2StyleEl.textContent.indexOf('@container (min-width:600px)'),
+      'P2-6 .dk-chat-side{display:none} precedes @container rule'
+    );
+    assert.ok(v2StyleEl.textContent.includes('.qqs-selbar') && v2StyleEl.textContent.includes('.qqs-tip'), 'v2 style injected with P2-5 .qqs-selbar & .qqs-tip');
   } else {
     assert.equal(v2StyleEl, null, 'v1 mode does NOT inject #qqs-ui-v2-css');
   }
@@ -786,9 +792,185 @@ async function run() {
     }
   }
 
+  // 5e. P2 回归测试（P2-2 局部更新 / P2-1 成员窗口化 / P2-6 宽面板聊天双栏 / P2-5 触控长按提示）
+  {
+    // P2-2 ①：同一事件循环连续调用 10 次 schedulePaint()，paintBodyNow 只执行 1 次
+    dock.tab('chat');
+    await flushMicrotasks(4);
+    const cntBefore = dock.paintCount();
+    for (let i = 0; i < 10; i++) dock.schedulePaint();
+    await flushMicrotasks(4);
+    assert.equal(dock.paintCount() - cntBefore, 1, 'P2-2: 10 synchronous schedulePaint calls coalesce into 1 paintBodyNow');
+
+    // P2-2 ②：独立 pane 切换保留 chat 输入框节点与未发文字，且隐藏 pane 不产生重复 id
+    const chatInputBefore = panel.querySelector('#dk-chat-input');
+    assert.ok(chatInputBefore, 'P2-2: #dk-chat-input exists on chat pane');
+    chatInputBefore.value = '半截未发草稿';
+    chatInputBefore.dispatchEvent(new win.Event('input', { bubbles: true }));
+    const rosterBtn = panel.querySelector('.dk-tab button[data-t="roster"]');
+    assert.ok(rosterBtn, 'P2-2: roster tab button exists');
+    rosterBtn.click();
+    await flushMicrotasks(4);
+    const sendBtn = panel.querySelector('.dk-tab button[data-t="send"]');
+    if (sendBtn) { sendBtn.click(); await flushMicrotasks(4); }
+    const chatBtn = panel.querySelector('.dk-tab button[data-t="chat"]');
+    chatBtn.click();
+    await flushMicrotasks(4);
+    const chatInputAfter = panel.querySelector('#dk-chat-input');
+    assert.equal(chatInputAfter, chatInputBefore, 'P2-2: switching chat -> roster -> send -> chat preserves #dk-chat-input DOM node');
+    assert.equal(chatInputAfter.value, '半截未发草稿', 'P2-2: switching tabs preserves typed chat draft');
+    // 全文档无重复 id（隐藏 pane 已摘除 id 到 data-stash-id）
+    const seenIds = new Set();
+    const dupIds = [];
+    win.document.querySelectorAll('[id]').forEach((el) => {
+      if (seenIds.has(el.id)) dupIds.push(el.id);
+      seenIds.add(el.id);
+    });
+    assert.deepEqual(dupIds, [], 'P2-2: zero duplicate id attributes across mounted panes');
+
+    // P2-2 ③：qqs-dock-pane='0' 回退开关可用
+    win.localStorage.setItem('qqs-dock-pane', '0');
+    dock.paint();
+    assert.equal(panel.querySelector('.dk-panes-host'), null, 'P2-2: qqs-dock-pane=0 falls back to single container');
+    win.localStorage.removeItem('qqs-dock-pane');
+    dock.paint();
+    assert.ok(panel.querySelector('.dk-panes-host'), 'P2-2: pane mode restores cleanly');
+
+    // P2-1：1000 名成员窗口化渲染 <=40 .dk-vrow + 搜索 + 按成员保存禁言时长 + 禁言第 800 名成员
+    const stM = dock.state();
+    stM.gid = 'G1';
+    stM.hammerSub = 'mute';
+    stM.memberQ = '';
+    stM.muteSecsBy = {};
+    stM.members = Array.from({ length: 1000 }, (_, i) => ({ mid: 'M' + i, name: 'Member ' + i }));
+    dock.tab('mute');
+    await flushMicrotasks(4);
+    const vrows = panel.querySelectorAll('#dk-member-list .dk-vrow');
+    assert.ok(vrows.length > 0 && vrows.length <= 40, `P2-1: 1000 members windowed to <=40 .dk-vrow (got ${vrows.length})`);
+
+    // morphList 焦点保持：缩到小列表时聚焦第一行输入框并刷新第二行，第一行节点与焦点保留
+    stM.members = [{ mid: 'MA', name: 'Alice' }, { mid: 'MB', name: 'Bob' }];
+    dock.renderMemberList();
+    const inpA = panel.querySelector('#dk-member-list input[data-min="MA"]');
+    assert.ok(inpA, 'P2-1/P2-2: small member list renders via morphList');
+    const savedDoc = global.document, savedWin = global.window;
+    global.window = win; global.document = win.document;
+    inpA.focus();
+    stM.members = [{ mid: 'MA', name: 'Alice' }, { mid: 'MB', name: 'Bob2' }];
+    dock.renderMemberList();
+    assert.equal(panel.querySelector('#dk-member-list input[data-min="MA"]'), inpA, 'P2-2: morphList preserves focused row DOM node');
+    assert.equal(win.document.activeElement, inpA, 'P2-2: morphList preserves focus on active input');
+    inpA.blur();
+    await new Promise((r) => setTimeout(r, 20));
+    global.window = savedWin; global.document = savedDoc;
+
+    // 切回 1000 人并用搜索框找第 800 名成员，单独改禁言时长为 15 分钟再点禁言
+    stM.members = Array.from({ length: 1000 }, (_, i) => ({ mid: 'M' + i, name: 'Member ' + i }));
+    dock.renderMemberList();
+    const memSearch = panel.querySelector('#dk-member-q');
+    assert.ok(memSearch, 'P2-1: #dk-member-q search input exists');
+    memSearch.value = 'Member 800';
+    memSearch.dispatchEvent(new win.Event('input', { bubbles: true }));
+    const inp800 = panel.querySelector('#dk-member-list input[data-min="M800"]');
+    const muteBtn800 = panel.querySelector('#dk-member-list button[data-mute="M800"]');
+    assert.ok(inp800 && muteBtn800, 'P2-1: search finds Member 800');
+    inp800.value = '15';
+    inp800.dispatchEvent(new win.Event('input', { bubbles: true }));
+    assert.equal(stM.muteSecsBy.M800, '15', 'P2-1: per-member muteSecsBy records M800=15');
+    let lastMuteBody = null;
+    fetchOverride = (url, opts) => {
+      if (opts && opts.method === 'POST' && String(url).includes('group/mute')) {
+        try { lastMuteBody = JSON.parse(opts.body || '{}'); } catch {}
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true }) });
+      }
+      const data = makeMockResponse(url, opts);
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) });
+    };
+    muteBtn800.click();
+    await flushMicrotasks(6);
+    fetchOverride = null;
+    assert.ok(lastMuteBody && lastMuteBody.member_openid === 'M800' && lastMuteBody.seconds === 900, `P2-1: mute request sends M800 with 15min=900s (got ${JSON.stringify(lastMuteBody)})`);
+    stM.memberQ = '';
+
+    // P2-1：renderQunMemberList 500 人窗口化 <=40 行
+    stM.hammerSub = 'kick';
+    stM.qunLogged = true;
+    stM.qunGc = '10001';
+    stM.qunMembers = Array.from({ length: 500 }, (_, i) => ({ uin: String(10000 + i), nick: 'QunUser' + i }));
+    dock.paint();
+    const qVrows = panel.querySelectorAll('#dk-qun-member-list .dk-vrow');
+    assert.ok(qVrows.length > 0 && qVrows.length <= 40, `P2-1: 500 qun members windowed to <=40 .dk-vrow (got ${qVrows.length})`);
+    stM.hammerSub = 'mute';
+    stM.qunLogged = false;
+    stM.qunMembers = [];
+
+    // P2-6：宽面板聊天双栏（v2 渲染 .dk-chat-side 并可搜索+点击切到私聊 C1；v1 不渲染）
+    const stC = dock.state();
+    stC.groups = [{ gid: 'G1', name: '测试群', lastAt: fakeNow }];
+    stC.c2cs = [{ id: 'C1', name: '主人私聊', lastSeen: fakeNow }];
+    stC.sendScope = 'group'; stC.gid = 'G1'; stC.sendTo = ''; stC.chatSideQ = '';
+    dock.tab('chat');
+    await flushMicrotasks(4);
+    const sideEl = panel.querySelector('.dk-chat-side');
+    if (mode === 'v2') {
+      assert.ok(sideEl, 'P2-6: v2 chat pane renders .dk-chat-side');
+      const sideQ = panel.querySelector('#dk-chat-side-q');
+      sideQ.value = '主人私聊';
+      sideQ.dispatchEvent(new win.Event('input', { bubbles: true }));
+      const c2cBtn = panel.querySelector('#dk-chat-side-list button[data-cs-scope="c2c"][data-cs-id="C1"]');
+      assert.ok(c2cBtn, 'P2-6: .dk-chat-side search finds c2c target C1');
+      net.reset();
+      c2cBtn.click();
+      await flushMicrotasks(6);
+      assert.equal(stC.sendScope, 'c2c', 'P2-6: clicking c2c sidebar item switches sendScope to c2c');
+      assert.equal(stC.sendTo, 'C1', 'P2-6: clicking c2c sidebar item selects C1');
+      assert.ok((net.dump()['api/qqbot-settings/chat/history'] || 0) >= 1, 'P2-6: switching chat target triggers chat/history');
+      stC.chatSideQ = '';
+    } else {
+      assert.equal(sideEl, null, 'P2-6: v1 chat pane does NOT render .dk-chat-side');
+    }
+
+    // P2-5：触控长按 [title] 弹出 .qqs-tip 且拦截紧随 click；2.5s 自动消失；滑动 >8px 取消
+    const tipBtn = win.document.createElement('button');
+    tipBtn.setAttribute('title', '测试长按提示文案');
+    let tipClicks = 0;
+    tipBtn.addEventListener('click', () => { tipClicks += 1; });
+    win.document.body.appendChild(tipBtn);
+    const mkTouch = (type, x, y) => {
+      const e = new win.Event(type, { bubbles: true, cancelable: true });
+      e.pointerType = 'touch'; e.clientX = x; e.clientY = y;
+      return e;
+    };
+    if (mode === 'v2') {
+      // 滑动 >8px 应取消提示
+      tipBtn.dispatchEvent(mkTouch('pointerdown', 100, 100));
+      tipBtn.dispatchEvent(mkTouch('pointermove', 120, 100));
+      await advanceFakeTime(600);
+      assert.equal(win.document.querySelector('.qqs-tip'), null, 'P2-5: moving >8px cancels touch title tooltip');
+      // 静止长按 500ms 弹出 .qqs-tip 并拦截 click
+      tipBtn.dispatchEvent(mkTouch('pointerdown', 100, 100));
+      await advanceFakeTime(550);
+      const tipNode = win.document.querySelector('.qqs-tip');
+      assert.ok(tipNode && tipNode.textContent === '测试长按提示文案', 'P2-5: 500ms touch hold shows .qqs-tip');
+      tipBtn.dispatchEvent(new win.MouseEvent('click', { bubbles: true, cancelable: true }));
+      assert.equal(tipClicks, 0, 'P2-5: click immediately after tooltip is suppressed');
+      await advanceFakeTime(2600);
+      assert.equal(win.document.querySelector('.qqs-tip'), null, 'P2-5: .qqs-tip auto-hides after 2.5s');
+    } else {
+      tipBtn.dispatchEvent(mkTouch('pointerdown', 100, 100));
+      await advanceFakeTime(550);
+      assert.equal(win.document.querySelector('.qqs-tip'), null, 'P2-5: v1 does NOT install touch tooltip');
+    }
+    tipBtn.remove();
+  }
+
   // 6. 校验清理函数无异常 + qqsTicker 中无残留 dock:* 任务
   assert.ok(typeof win.__qqsDockCleanup === 'function', '__qqsDockCleanup exists');
   win.__qqsDockCleanup();
+  if (mode === 'v2') {
+    assert.ok(typeof win.__qqsTipCleanup === 'function', '__qqsTipCleanup exists in v2');
+    win.__qqsTipCleanup();
+  }
   assert.equal(dock.isOpen(), false, 'dock closed after cleanup');
   if (dock.ticker && dock.ticker._tasks) {
     const leftover = Object.keys(dock.ticker._tasks).filter((k) => k.startsWith('dock:'));
