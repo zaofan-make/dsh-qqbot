@@ -10962,10 +10962,17 @@ function ensureV2Css() {
             var atBottom = !!boxNow && (boxNow.scrollHeight - boxNow.scrollTop - boxNow.clientHeight) <= 40
             if (state.chatItems.length + fresh.length > CHAT_CAP) {
               if (!atBottom) {
-                // 只要用户不在底部（或面板隐藏），无论 chatHasNewer 是否已为 true 都保护当前阅读位置，仅提示「↓ 最新」并使隐藏缓存失效
+                // 只要用户不在底部（或面板隐藏），无论 chatHasNewer 是否已为 true 都保护当前阅读位置，仅提示「↓ 最新」
                 state.chatHasNewer = true
                 state._chatVer = (state._chatVer || 0) + 1
-                if (!boxNow) state._chatDirty = true
+                if (boxNow) {
+                  var tailCap = boxNow.querySelector('.dk-chat-bottom')
+                  if (tailCap) tailCap.textContent = '↓ 继续加载更新的消息'
+                  boxNow.__chatVer = state._chatVer
+                  boxNow.__chatKey = curChatPeerKey()
+                } else {
+                  state._chatDirty = true
+                }
                 try { var jbN = document.getElementById('dk-jump-latest'); if (jbN) jbN.classList.add('on') } catch (eJ) {}
                 updateChatStatus()
                 return
@@ -11130,6 +11137,39 @@ function ensureV2Css() {
           peerId: pid,
           insertContext: state.chatIns === true,
           peerKey: (state.ns || '') + '|' + sc + '|' + (pid || ''),
+          sentText: state.chatText || '',
+          _consumed: false,
+        }
+      }
+      // 仅剥离本次实际发出的那段草稿，保留发送期间异步上传追加进来的新附件标签
+      function consumeSentDraft(snap) {
+        if (!snap || snap._consumed) return
+        snap._consumed = true
+        var sent = typeof snap.sentText === 'string' ? snap.sentText : null
+        var stripSent = function (cur) {
+          if (!cur) return ''
+          if (sent == null || cur === sent) return ''
+          if (sent && cur.indexOf(sent) === 0) return cur.slice(sent.length).replace(/^\n+/, '')
+          return cur
+        }
+        var peerKey = snap.peerKey
+        if (peerKey && state.chatDraftsBy && Object.prototype.hasOwnProperty.call(state.chatDraftsBy, peerKey)) {
+          var nextStored = stripSent(state.chatDraftsBy[peerKey])
+          if (nextStored) state.chatDraftsBy[peerKey] = nextStored
+          else delete state.chatDraftsBy[peerKey]
+        }
+        if (peerKey === curChatPeerKey()) {
+          var nextLive = stripSent(state.chatText || '')
+          if (nextLive !== (state.chatText || '')) {
+            state.chatText = nextLive
+            if (peerKey && !/\|$/.test(peerKey)) {
+              if (!state.chatDraftsBy) state.chatDraftsBy = {}
+              if (nextLive) state.chatDraftsBy[peerKey] = nextLive
+              else delete state.chatDraftsBy[peerKey]
+            }
+            state._chatTextDirty = true
+            renderChatInput()
+          }
         }
       }
       // 发送单条媒体: src 支持 http(s) 或本机绝对路径; 勾了🧠记入上下文时 host 写「用户代发」模拟消息
@@ -11187,10 +11227,7 @@ function ensureV2Css() {
             }
             i++
             if (i >= list.length) {
-              if (state.chatDraftsBy && snap.peerKey) delete state.chatDraftsBy[snap.peerKey]
-              if (snap.peerKey === curChatPeerKey()) {
-                state.chatText = ''; state._chatTextDirty = true; renderChatInput()
-              }
+              consumeSentDraft(snap)
               if (state.chatBusy === 'send') state.chatBusy = ''
               setSending(false)
               flashStatus('已发送 ' + chatKindLbl(list[0].kind) + (list.length > 1 ? ' ×' + list.length : '') + ' ✓')
@@ -11246,10 +11283,7 @@ function ensureV2Css() {
           if (state.chatBusy === 'send') state.chatBusy = ''
           setSending(false)
           if (d && d.ok) {
-            if (state.chatDraftsBy && snap.peerKey) delete state.chatDraftsBy[snap.peerKey]
-            if (snap.peerKey === curChatPeerKey()) {
-              state.chatText = ''; state._chatTextDirty = true; renderChatInput()
-            }
+            consumeSentDraft(snap)
             flashStatus(d.msg || '已发送 ✓')
             if (snap.peerKey === curChatPeerKey()) loadChat(true)
             else if (state.tab === 'chat') { paintBodyNow(); if (!state.chatBusy) loadChat(true) }
@@ -11385,6 +11419,11 @@ function ensureV2Css() {
       function chatIngestFiles(files, fromPicker) {
         var list = Array.isArray(files) ? files : []
         if (!list.length) return
+        if (!state.ns || !chatPeerReady()) {
+          if (fromPicker) { var fp0 = document.getElementById('dk-chat-file'); if (fp0) fp0.value = '' }
+          setChatStatus(!state.ns ? '先选账号实例(头部下拉)' : '先选一个群/私聊目标再上传附件')
+          return
+        }
         var uploadKey = curChatPeerKey()
         var uploadNs = state.ns || ''
         var total = list.length

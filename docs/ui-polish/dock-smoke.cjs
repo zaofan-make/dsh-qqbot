@@ -1519,6 +1519,93 @@ async function run() {
     await flushMicrotasks(8);
     assert.equal(panel.querySelector('#dk-jump-latest').classList.contains('on'), true, 'CR-v4-4: returning to chat keeps #dk-jump-latest visible when chatHasNewer=true');
 
+    // CR v5 终审 3 条 Minor 回归：
+    // ① 活动聊天处于非底部且已有 500 条时触发超容量 loadChatNewer，原地同步 __chatVer，再次点击聊天页签不跳回底部
+    stB1.chatHasNewer = false; stB1.chatBusy = ''; stB1.chatNewest = 500;
+    const actBox = panel.querySelector('#dk-chat-box');
+    Object.defineProperty(actBox, 'scrollHeight', { value: 2000, configurable: true });
+    Object.defineProperty(actBox, 'clientHeight', { value: 300, configurable: true });
+    actBox.scrollTop = 240;
+    fetchOverride = (url, opts) => {
+      const s = String(url || '');
+      if (s.includes('chat/history') && s.includes('afterSeq=')) {
+        return Promise.resolve({
+          ok: true, status: 200,
+          json: () => Promise.resolve({ ok: true, items: [{ seq: 502, time: fakeNow + 6000, role: 'user', sender: 'U', text: '活动超容量' }], hasMore: false }),
+        });
+      }
+      const data = makeMockResponse(url, opts);
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) });
+    };
+    stB1.chatWheelAt = 0;
+    const whAct = new win.Event('wheel', { bubbles: true, cancelable: true });
+    whAct.deltaY = 120;
+    actBox.dispatchEvent(whAct);
+    await flushMicrotasks(8);
+    assert.equal(actBox.__chatVer, stB1._chatVer, 'CR-v5-1: active overflow syncs DOM __chatVer in place');
+    panel.querySelector('.dk-tab button[data-t="chat"]').click();
+    await flushMicrotasks(6);
+    assert.equal(panel.querySelector('#dk-chat-box').scrollTop, 240, 'CR-v5-1: clicking active chat tab after overflow keeps reading scrollTop=240');
+    fetchOverride = null;
+
+    // ② 空目标（未选群/私聊）拒绝上传，不发起 upload-raw 请求
+    const prevGidEmpty = stB1.gid;
+    stB1.sendScope = 'group'; stB1.gid = ''; stB1.sendTo = '';
+    let emptyUploadCalls = 0;
+    fetchOverride = (url, opts) => {
+      if (String(url || '').includes('chat/upload-raw')) emptyUploadCalls += 1;
+      const data = makeMockResponse(url, opts);
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) });
+    };
+    const dropEmpty = new win.Event('drop', { bubbles: true, cancelable: true });
+    dropEmpty.dataTransfer = { files: [{ name: 'nope.png', type: 'image/png', size: 100 }] };
+    panel.querySelector('#dk-chat-input').dispatchEvent(dropEmpty);
+    await flushMicrotasks(4);
+    assert.equal(emptyUploadCalls, 0, 'CR-v5-2: upload rejected when no target peer is selected');
+    stB1.gid = prevGidEmpty;
+    fetchOverride = null;
+
+    // ③ 发送期间同会话异步上传完成追加了新附件，发送成功后仅清已发正文，保留新附件
+    stB1.chatBusy = ''; stB1._chatSending = false; stB1.chatText = ''; stB1.chatDraftsBy = {};
+    dock.paint();
+    let releaseSendKeep = null, releaseUploadKeep = null;
+    fetchOverride = (url, opts) => {
+      const s = String(url || '');
+      if (opts && opts.method === 'POST' && s.includes('group/send')) {
+        return new Promise((resolve) => {
+          releaseSendKeep = () => resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true }) });
+        });
+      }
+      if (s.includes('chat/upload-raw')) {
+        return new Promise((resolve) => {
+          releaseUploadKeep = () => resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, path: 'D:/tmp/keep.png' }) });
+        });
+      }
+      const data = makeMockResponse(url, opts);
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) });
+    };
+    const taKeep = panel.querySelector('#dk-chat-input');
+    taKeep.value = '先发正文';
+    taKeep.dispatchEvent(new win.Event('input', { bubbles: true }));
+    // 先起一个异步上传，再立即点发送
+    const dropKeep = new win.Event('drop', { bubbles: true, cancelable: true });
+    dropKeep.dataTransfer = { files: [{ name: 'keep.png', type: 'image/png', size: 100 }] };
+    taKeep.dispatchEvent(dropKeep);
+    await flushMicrotasks(4);
+    panel.querySelector('#dk-chat-send').click();
+    await flushMicrotasks(4);
+    assert.ok(typeof releaseUploadKeep === 'function' && typeof releaseSendKeep === 'function', 'CR-v5-3: upload and send both in flight');
+    // 发送途中上传完成追加附件
+    releaseUploadKeep();
+    await flushMicrotasks(6);
+    assert.equal(stB1.chatText, '先发正文\n[MEDIA:图片|D:/tmp/keep.png]', 'CR-v5-3: upload appended tag while send in flight');
+    // 发送完成后仅移除「先发正文」，保留新附件标签
+    releaseSendKeep();
+    await flushMicrotasks(8);
+    assert.equal(stB1.chatText, '[MEDIA:图片|D:/tmp/keep.png]', 'CR-v5-3: send completion preserves attachment appended during send');
+    assert.equal(panel.querySelector('#dk-chat-input').value, '[MEDIA:图片|D:/tmp/keep.png]', 'CR-v5-3: #dk-chat-input displays preserved attachment tag');
+    fetchOverride = null;
+
     // M2 / M3: GalleryPage 长按 >800ms 不反向取消 + 切分组清空已选 + v1 不触发长按且单击开 Lightbox
     fetchOverride = (url, opts) => {
       const s = String(url || '');
