@@ -277,7 +277,8 @@ async function run() {
     const hideIdx = v2StyleEl.textContent.indexOf('#qqs-dock-panel .dk-chat-side{display:none}');
     const cqIdx = v2StyleEl.textContent.indexOf('@container (min-width:600px)');
     assert.ok(hideIdx >= 0 && cqIdx > hideIdx, 'P2-6 .dk-chat-side{display:none} exists and precedes @container rule');
-    assert.ok(v2StyleEl.textContent.includes('#qqs-dock-panel.dk-full .dk-pane[data-pane="chat"]:not([hidden])'), 'P2-6 fullscreen @container grid rule present');
+    assert.ok(v2StyleEl.textContent.includes('#qqs-dock-panel.dk-full .dk-pane[data-pane="chat"]:not([hidden]){display:grid;'), 'P2-6 fullscreen @container rule explicitly restores display:grid');
+    assert.ok(v2StyleEl.textContent.includes('#qqs-dock-panel .dk-vrow>.dk-item{min-height:0;height:100%'), 'P2-1 virtual row .dk-item clamps height to rowH on touch/desktop');
     assert.ok(v2StyleEl.textContent.includes('.qqs-selbar') && v2StyleEl.textContent.includes('.qqs-tip'), 'v2 style injected with P2-5 .qqs-selbar & .qqs-tip');
   } else {
     assert.equal(v2StyleEl, null, 'v1 mode does NOT inject #qqs-ui-v2-css');
@@ -1153,13 +1154,15 @@ async function run() {
     await flushMicrotasks(4);
     assert.equal(panel.querySelector('input[name="dk-rscope"][value="all"]').checked, true, 'Gemini-#1: roster dk-rscope=all preserved after round-trip');
 
-    // CR Minor (morphList): 聚焦 checkbox 时执行清空，checkbox.checked 仍同步复位为 false
+    // CR Minor (morphList): 聚焦 checkbox 时执行清空，checkbox 节点与键盘焦点保留，且 checked 与行背景同步复位
     const firstRosterCb = panel.querySelector('#dk-roster-list input[type="checkbox"]');
     assert.ok(firstRosterCb, 'CR-morphList: roster checkbox exists');
     firstRosterCb.click();
     await flushMicrotasks(4);
     const checkedRosterCb = panel.querySelector('#dk-roster-list input[type="checkbox"]');
     assert.equal(checkedRosterCb.checked, true, 'CR-morphList: roster checkbox checked after click');
+    const checkedRow = checkedRosterCb.closest('[data-mkey]');
+    assert.ok((checkedRow.getAttribute('style') || '').includes('#f1ecff'), 'CR-morphList: selected row has #f1ecff highlight');
     const savedDoc3 = global.document, savedWin3 = global.window;
     global.window = win; global.document = win.document;
     checkedRosterCb.focus();
@@ -1168,7 +1171,10 @@ async function run() {
     clearBtn.click();
     await flushMicrotasks(4);
     const afterRosterCb = panel.querySelector('#dk-roster-list input[type="checkbox"]');
+    assert.equal(afterRosterCb, checkedRosterCb, 'CR-morphList: focused checkbox DOM node preserved in place');
+    assert.equal(win.document.activeElement, checkedRosterCb, 'CR-morphList: focused checkbox retains keyboard focus after update');
     assert.equal(afterRosterCb.checked, false, 'CR-morphList: focused checkbox synced to unchecked after clear');
+    assert.ok(!(checkedRow.getAttribute('style') || '').includes('#f1ecff'), 'CR-morphList: selected row background cleared in place');
     afterRosterCb.blur();
     await new Promise((r) => setTimeout(r, 20));
     global.window = savedWin3; global.document = savedDoc3;
@@ -1213,7 +1219,111 @@ async function run() {
       }
     }
 
-    // M2 / M3: GalleryPage 长按 >800ms 不反向取消 + 切分组清空已选 + v1 单击照旧开 Lightbox
+    // CR v2 Arch #1: 多媒体批次发送在途时，宽屏侧栏禁止切换目标 + 整批附件与尾随文本均锁定发起时的收件人快照
+    panel.querySelector('.dk-tab button[data-t="chat"]').click();
+    await flushMicrotasks(6);
+    stB1.groups = [{ gid: 'G1', name: '群1', lastAt: fakeNow }];
+    stB1.c2cs = [{ id: 'C1', name: '私聊1', lastSeen: fakeNow }];
+    stB1.sendScope = 'group'; stB1.gid = 'G1'; stB1.sendTo = '';
+    dock.paint();
+    const mediaSent = [];
+    const textSent = [];
+    let releaseMedia1 = null;
+    fetchOverride = (url, opts) => {
+      const s = String(url || '');
+      if (opts && opts.method === 'POST' && s.includes('chat/media')) {
+        const b = JSON.parse(opts.body || '{}');
+        mediaSent.push(b);
+        if (mediaSent.length === 1) {
+          return new Promise((resolve) => {
+            releaseMedia1 = () => resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true }) });
+          });
+        }
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true }) });
+      }
+      if (opts && opts.method === 'POST' && (s.includes('group/send') || s.includes('chat/send'))) {
+        textSent.push({ url: s, body: JSON.parse(opts.body || '{}') });
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true }) });
+      }
+      const data = makeMockResponse(url, opts);
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) });
+    };
+    const multiTa = panel.querySelector('#dk-chat-input');
+    multiTa.value = '[MEDIA:image|https://a.test/1.png]\n[MEDIA:image|https://a.test/2.png]\n附言文本';
+    multiTa.dispatchEvent(new win.Event('input', { bubbles: true }));
+    panel.querySelector('#dk-chat-send').click();
+    await flushMicrotasks(6);
+    assert.equal(mediaSent.length, 1, 'CR-v2-Arch1: first media POST dispatched');
+    assert.ok(typeof releaseMedia1 === 'function', 'CR-v2-Arch1: first media POST held in flight');
+    // 若在 v2 宽屏侧栏点击 C1，应被发送中守卫拦截
+    const sideC1 = panel.querySelector('#dk-chat-side-list button[data-cs-scope="c2c"][data-cs-id="C1"]');
+    if (sideC1) {
+      sideC1.click();
+      await flushMicrotasks(4);
+      assert.equal(stB1.sendScope, 'group', 'CR-v2-Arch1: sidebar target click blocked while sending');
+    }
+    // 即使外部强改 state.sendScope/sendTo，第二张媒体和尾随文本仍必须发给发起时的快照 group:G1
+    stB1.sendScope = 'c2c'; stB1.sendTo = 'C1';
+    releaseMedia1();
+    await flushMicrotasks(12);
+    assert.equal(mediaSent.length, 2, 'CR-v2-Arch1: second media POST dispatched');
+    assert.equal(mediaSent[1].scope, 'group', 'CR-v2-Arch1: second media uses frozen group scope');
+    assert.equal(mediaSent[1].peerId, 'G1', 'CR-v2-Arch1: second media uses frozen G1 peerId');
+    assert.equal(textSent.length, 1, 'CR-v2-Arch1: trailing text POST dispatched');
+    assert.ok(textSent[0].url.includes('group/send') && textSent[0].body.gid === 'G1', 'CR-v2-Arch1: trailing text uses frozen group:G1 target');
+    stB1.sendScope = 'group'; stB1.gid = 'G1'; stB1.sendTo = '';
+    fetchOverride = null;
+
+    // CR v2 Inline #5: 非底部阅读时增量 append 同步 __chatVer，切离再返回不跳回底部
+    stB1.chatPeerKey = ''; stB1.chatItems = []; stB1.chatOldest = 0; stB1.chatNewest = 0;
+    let incStep = 0;
+    fetchOverride = (url, opts) => {
+      const s = String(url || '');
+      if (s.includes('chat/history')) {
+        if (s.includes('afterSeq=')) {
+          incStep += 1;
+          return Promise.resolve({
+            ok: true, status: 200,
+            json: () => Promise.resolve({
+              ok: true,
+              items: [{ seq: 20 + incStep, time: fakeNow + incStep * 1000, role: 'user', sender: 'U', text: '增量消息' + incStep }],
+              hasMore: false,
+            }),
+          });
+        }
+        return Promise.resolve({
+          ok: true, status: 200,
+          json: () => Promise.resolve({
+            ok: true,
+            items: [
+              { seq: 10, time: fakeNow - 2000, role: 'user', sender: 'U', text: '历史10' },
+              { seq: 11, time: fakeNow - 1000, role: 'user', sender: 'U', text: '历史11' },
+            ],
+            hasMore: false,
+          }),
+        });
+      }
+      const data = makeMockResponse(url, opts);
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) });
+    };
+    dock.tab('chat');
+    await flushMicrotasks(8);
+    const readBox = panel.querySelector('#dk-chat-box');
+    assert.ok(readBox, 'CR-v2-I5: chat box exists');
+    Object.defineProperty(readBox, 'scrollHeight', { value: 1200, configurable: true });
+    Object.defineProperty(readBox, 'clientHeight', { value: 300, configurable: true });
+    readBox.scrollTop = 180;
+    // 切走再切回（tabsHost 触发 loadChatNewer 增量到达）：阅读位置应保留在 180，不被重置到 1200
+    panel.querySelector('.dk-tab button[data-t="roster"]').click();
+    await flushMicrotasks(4);
+    panel.querySelector('.dk-tab button[data-t="chat"]').click();
+    await flushMicrotasks(10);
+    const readBoxAfter = panel.querySelector('#dk-chat-box');
+    assert.equal(readBoxAfter.scrollTop, 180, 'CR-v2-I5: returning to chat with incremental update preserves reading scrollTop');
+    assert.equal(readBoxAfter.__chatVer, stB1._chatVer, 'CR-v2-I5: appendChatRows syncs __chatVer with state._chatVer');
+    fetchOverride = null;
+
+    // M2 / M3: GalleryPage 长按 >800ms 不反向取消 + 切分组清空已选 + v1 不触发长按且单击开 Lightbox
     fetchOverride = (url, opts) => {
       const s = String(url || '');
       if (s.includes('/stickers')) {
@@ -1256,13 +1366,20 @@ async function run() {
       await flushMicrotasks(10);
       assert.equal(gHost.querySelector('.qqs-selbar'), null, 'M3: switching Gallery layer clears sel and hides .qqs-selbar');
     } else {
-      // M3 (v1 回退): 勾选 s1 后点击 s2 应仍打开 Lightbox，不劫持为多选切换
+      // CR v2 Inline #1 (v1 范围隔离): v1 下触控长按卡片不进入多选
+      cardS1.dispatchEvent(mkTouch('pointerdown', 50, 50));
+      await advanceFakeTime(650);
+      cardS1.dispatchEvent(mkTouch('pointerup', 50, 50));
+      await flushMicrotasks(4);
+      assert.equal(cardS1.querySelector('input[type="checkbox"]').checked, false, 'CR-v2-I1: v1 touch long-press does NOT enter multi-select');
+      // M3 + CR v2 Inline #6 (v1 回退): 勾选 s1 后点击 s2 应打开 .qqs-modal Lightbox（仅校验模态框内大图）
       const cbS1 = cardS1.querySelector('input[type="checkbox"]');
       cbS1.click();
       await flushMicrotasks(6);
+      assert.equal(gHost.querySelector('.qqs-modal'), null, 'M3: Lightbox .qqs-modal is NOT open before card click');
       cardS2.click();
       await flushMicrotasks(6);
-      assert.ok(gHost.textContent.includes('保存') || gHost.querySelector('img[src*="s2"]'), 'M3: v1 card click still opens Lightbox when another card is checked');
+      assert.ok(gHost.querySelector('.qqs-modal img[src*="id=s2"]'), 'M3: v1 card click opens Lightbox .qqs-modal for s2');
     }
     gRoot.unmount();
     await flushMicrotasks(4);
