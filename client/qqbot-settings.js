@@ -2009,27 +2009,34 @@ window.__ModuleLoader__.load({
       var [imp, setImp] = useState(false)
       var gridRef = React.useRef(null)
         var suppressRef = React.useRef(false)
+        var suppressTimerRef = React.useRef(null)
         var [mq, setMq] = useState(null)
         var selDownRef = React.useRef(false)
         var lpTimerRef = React.useRef(null)
         var lpStartRef = React.useRef(null)
+        var lpFiredRef = React.useRef(false)
         function cancelLongPress() {
           if (lpTimerRef.current) { clearTimeout(lpTimerRef.current); lpTimerRef.current = null }
           lpStartRef.current = null
         }
-        useEffect(function () { return cancelLongPress }, [])
+        function clearSuppressTimer() {
+          if (suppressTimerRef.current) { clearTimeout(suppressTimerRef.current); suppressTimerRef.current = null }
+        }
+        useEffect(function () { return function () { cancelLongPress(); clearSuppressTimer() } }, [])
         function onCardPointerDown(e, id) {
           if (!e || e.pointerType !== 'touch') return
           try { if (e.target && e.target.closest && e.target.closest('input,button,a')) return } catch (eC) {}
           cancelLongPress()
+          lpFiredRef.current = false
           lpStartRef.current = { x: e.clientX || 0, y: e.clientY || 0, id: id }
           lpTimerRef.current = setTimeout(function () {
             lpTimerRef.current = null
             lpStartRef.current = null
+            lpFiredRef.current = true
             suppressRef.current = true
+            clearSuppressTimer()
             setSel(function (s) { return s.includes(id) ? s : s.concat(id) })
             try { if (navigator && typeof navigator.vibrate === 'function') navigator.vibrate(15) } catch (eV) {}
-            setTimeout(function () { suppressRef.current = false }, 180)
           }, 500)
         }
         function onCardPointerMove(e) {
@@ -2037,6 +2044,25 @@ window.__ModuleLoader__.load({
           var dx = (e.clientX || 0) - lpStartRef.current.x
           var dy = (e.clientY || 0) - lpStartRef.current.y
           if (Math.abs(dx) > 8 || Math.abs(dy) > 8) cancelLongPress()
+        }
+        function onCardPointerUp() {
+          cancelLongPress()
+          if (lpFiredRef.current) {
+            // 将点击抑制窗口锚定在手势释放之后，避免按住超过 680ms 松手时 click 反向取消刚选中的卡片
+            suppressRef.current = true
+            clearSuppressTimer()
+            suppressTimerRef.current = setTimeout(function () {
+              suppressTimerRef.current = null
+              suppressRef.current = false
+              lpFiredRef.current = false
+            }, 350)
+          }
+        }
+        function onCardPointerCancel() {
+          cancelLongPress()
+          lpFiredRef.current = false
+          suppressRef.current = false
+          clearSuppressTimer()
         }
 
       function onGridDown(e) {
@@ -2076,9 +2102,20 @@ window.__ModuleLoader__.load({
           if (d && Array.isArray(d.items)) {
             setItems(d.items)
             if (!quiet) setSel([])
+            else {
+              // 后台同步或检索变化后与当前可见 items 取交集，避免已删除/不在当前层的 id 残留计数与误提交
+              var idSet = new Set(d.items.map(function (x) { return x && x.id }))
+              setSel(function (prev) {
+                if (!prev.length) return prev
+                var next = prev.filter(function (id) { return idSet.has(id) })
+                return next.length === prev.length ? prev : next
+              })
+            }
           }
         }).catch(function (e) { if (!quiet) setMsg('加载失败:' + e.message) })
       }
+      // 切换分组层或「只看未打标」过滤时清空已选，防止旧层选中项带入新层劫持卡片点击或误批量操作
+      useEffect(function () { setSel([]) }, [layer, untagged])
       useEffect(function () { load(true) }, [layer, untagged, q])
       // 自动刷新: 后台机器人持续收藏/改动时, 经 qqsTicker 每 15 秒同步一次(页面不可见自动暂停)
       useEffect(function () {
@@ -2135,11 +2172,11 @@ window.__ModuleLoader__.load({
               style: { position: 'relative', border: '1px solid ' + (on ? (QQS_V2 ? 'var(--qqs-primary,#6b5ae6)' : '#2f9e44') : '#8883'), borderRadius: 8, overflow: 'hidden', cursor: 'pointer' },
               onPointerDown: function (e) { onCardPointerDown(e, it.id) },
               onPointerMove: onCardPointerMove,
-              onPointerUp: cancelLongPress,
-              onPointerCancel: cancelLongPress,
+              onPointerUp: onCardPointerUp,
+              onPointerCancel: onCardPointerCancel,
               onClick: function () {
-                if (suppressRef.current) return
-                if (sel.length > 0) { toggle(it.id); return }
+                if (suppressRef.current) { suppressRef.current = false; lpFiredRef.current = false; clearSuppressTimer(); return }
+                if (QQS_V2 && sel.length > 0) { toggle(it.id); return }
                 setBox(it)
               },
             },
@@ -4579,6 +4616,9 @@ var QQS_V2_CSS = [
   '#qqs-dock-panel .dk-pane[data-pane="chat"]:not([hidden]){display:grid;grid-template-columns:220px minmax(0,1fr);gap:10px;align-items:start}',
   '#qqs-dock-panel .dk-chat-side{display:flex;flex-direction:column;gap:6px;max-height:56vh;border-right:1px solid var(--qqs-border-light);padding-right:8px;box-sizing:border-box}',
   '#qqs-dock-panel .dk-chat-top-picker{display:none}',
+  '#qqs-dock-panel.dk-full .dk-pane[data-pane="chat"]:not([hidden]){grid-template-rows:minmax(0,1fr);align-items:stretch;height:100%;overflow:hidden}',
+  '#qqs-dock-panel.dk-full .dk-chat-side{max-height:none;height:100%;min-height:0}',
+  '#qqs-dock-panel.dk-full .dk-chat-main{height:100%;min-height:0}',
   '}',
   // ⑬ P2-5：图库触控多选态/吸顶操作栏 + 全局触控长按 title 提示气泡
   '.qqs-card-on{outline:2px solid var(--qqs-primary)!important;outline-offset:-1px}',
@@ -4760,7 +4800,7 @@ function ensureV2Css() {
     //   · 群管理(发消息/审批入群/禁言) → 悬浮球点开成操作台
     var DOCK_CSS = "#qqs-dock-wrap{position:fixed;right:18px;bottom:190px;z-index:9997;font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif}#qqs-dock-ball{width:52px;height:52px;border-radius:50%;background:linear-gradient(160deg,#7c6cf0,#5b4fd8);color:#fff;font-size:24px;line-height:52px;text-align:center;cursor:pointer;box-shadow:0 6px 20px rgba(90,70,220,.4);user-select:none;transition:transform .12s,box-shadow .12s;position:relative}#qqs-dock-ball:hover{transform:scale(1.06)}#qqs-dock-badge{position:absolute;top:-4px;right:-4px;min-width:18px;height:18px;border-radius:9px;background:#ff4d4f;color:#fff;font-size:11px;font-weight:700;line-height:18px;padding:0 4px;box-sizing:border-box;text-align:center;display:none}#qqs-dock-ball.qqs-alert{background:linear-gradient(160deg,#ff8a3d,#ff4d4f)!important;box-shadow:0 6px 20px rgba(255,77,79,.5)!important;animation:qqsDockPulse 1.6s ease-in-out infinite}@keyframes qqsDockPulse{0%,100%{box-shadow:0 6px 20px rgba(255,77,79,.45)}50%{box-shadow:0 6px 28px rgba(255,77,79,.9)}}#qqs-dock-panel{position:fixed;right:18px;bottom:190px;z-index:9998;width:min(720px,94vw);max-height:68vh;display:none;flex-direction:column;background:#fff;border:1px solid #d9c6ff;border-radius:16px;box-shadow:0 12px 40px rgba(60,40,140,.25);overflow:hidden;font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif}#qqs-dock-panel .dk-h{display:flex;align-items:center;gap:8px;padding:10px 14px;background:linear-gradient(90deg,#7c6cf01f,#7c6cf008);font-size:14px;font-weight:700;color:#4a3a9f;border-bottom:1px solid #efe8ff}#qqs-dock-panel .dk-b{padding:10px 14px;overflow:auto;font-size:13px;color:#1f2329}#qqs-dock-panel .dk-tab{display:flex;gap:4px;border-bottom:1px solid #eee;margin-bottom:10px}#qqs-dock-panel .dk-tab button{font:inherit;font-size:13px;padding:6px 14px;border:none;background:none;cursor:pointer;color:#666;border-bottom:2px solid transparent}#qqs-dock-panel .dk-tab button.on{color:#4a3a9f;font-weight:700;border-bottom-color:#7c6cf0}#qqs-dock-panel select.qqs-sel,#qqs-dock-panel input.qqs-txt,#qqs-dock-panel textarea.qqs-txt{font:inherit;color:#1f2329;background:#fff;border:1px solid #d0d5dd;border-radius:8px;padding:5px 8px;outline:none}#qqs-dock-panel .dk-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:6px 0}#qqs-dock-panel .dk-btn{font:inherit;font-size:13px;padding:5px 12px;border-radius:8px;cursor:pointer;border:1px solid #d9c6ff;background:#f1ecff;color:#4a3a9f}#qqs-dock-panel .dk-btn.ok{background:#e6f7ec;color:#187a3d;border-color:#b8e6c8}#qqs-dock-panel .dk-btn.no{background:#fdeeee;color:#c23131;border-color:#f3c4c4}#qqs-dock-panel .dk-btn:disabled{opacity:.5;cursor:default}#qqs-dock-panel .dk-msg{color:#888;font-size:12px;padding:2px 0}#qqs-dock-panel .dk-list{max-height:34vh;overflow:auto;border:1px solid #f0ecff;border-radius:10px;padding:4px}#qqs-dock-panel .dk-item{display:flex;align-items:center;gap:8px;padding:6px 8px;border-bottom:1px solid #f5f2ff;flex-wrap:wrap;font-size:13px}#qqs-dock-panel .dk-item:last-child{border-bottom:none}#qqs-dock-panel .dk-empty{color:#aaa;text-align:center;padding:18px 0;font-size:12px}"
     // ── 💬 聊天视图样式(dock 追加段, 2026-09-07): QQ 风格气泡, 群友左(bot)右 ──
-    var DOCK_CSS2 = "#qqs-dock-panel .dk-chat-head{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:0 0 6px}#qqs-dock-panel .dk-chat-box{overflow-y:auto;overscroll-behavior:contain;background:#f5f6f8;border:1px solid #e6e8ec;border-radius:10px;padding:10px 12px;box-sizing:border-box;height:min(36vh,300px);min-height:140px;scroll-behavior:auto}#qqs-dock-panel .dk-chat-box::-webkit-scrollbar{width:6px}#qqs-dock-panel .dk-chat-box::-webkit-scrollbar-thumb{background:#d3d7dd;border-radius:3px}#qqs-dock-panel .dk-crow{display:flex;gap:8px;align-items:flex-start;margin:0 0 12px}#qqs-dock-panel .dk-crow.out{flex-direction:row-reverse}#qqs-dock-panel .dk-ava{width:32px;height:32px;border-radius:50%;flex:none;display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:600;color:#fff;overflow:hidden;user-select:none;background:linear-gradient(150deg,#8fb3e8,#5f8fd9)}#qqs-dock-panel .dk-crow.out .dk-ava{background:linear-gradient(150deg,#5ec7f2,#3b8fe0)}#qqs-dock-panel .dk-cmain{display:flex;flex-direction:column;max-width:calc(100% - 40px);min-width:0}#qqs-dock-panel .dk-crow.in .dk-cmain{align-items:flex-start}#qqs-dock-panel .dk-crow.out .dk-cmain{align-items:flex-end}#qqs-dock-panel .dk-cmeta{font-size:11px;color:#9aa0a8;margin:0 6px 2px;max-width:100%;display:flex;align-items:center;gap:5px;flex-wrap:wrap}#qqs-dock-panel .dk-crow.out .dk-cmeta{flex-direction:row-reverse}#qqs-dock-panel .dk-cbubble{padding:7px 11px;font-size:13px;line-height:1.55;white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere;box-shadow:0 1px 2px rgba(20,30,60,.06);max-width:100%}#qqs-dock-panel .dk-cbubble a.dk-link{color:#1a66d6;text-decoration:underline;word-break:break-all;cursor:pointer}#qqs-dock-panel .dk-crow.out .dk-cbubble a.dk-link{color:#eaf3ff}#qqs-dock-panel .dk-crow.in .dk-cbubble{background:#fff;border:1px solid #e3e6ea;color:#1f2329;border-radius:3px 10px 10px 10px}#qqs-dock-panel .dk-crow.out .dk-cbubble{background:linear-gradient(180deg,#69a6ff,#3d7df5);color:#fff;border-radius:10px 3px 10px 10px}#qqs-dock-panel .dk-img{display:block;max-width:min(230px,52vw);max-height:200px;border-radius:6px;margin:0 0 3px;object-fit:cover;cursor:zoom-in}#qqs-dock-panel .dk-audio{display:block;max-width:min(260px,60vw);width:100%;height:34px;margin:0 0 2px}#qqs-dock-panel .dk-file{display:inline-flex;align-items:center;gap:5px;max-width:100%;padding:6px 12px;border-radius:8px;background:#f0f6ff;border:1px solid #cfe0fa;color:#2b6bd8;font-size:13px;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#qqs-dock-panel .dk-file:hover{background:#e2edff}#qqs-dock-panel .dk-video{display:block;max-width:min(260px,60vw);max-height:180px;border-radius:6px;margin:0 0 2px}#qqs-dock-panel .dk-ctag{display:inline-block;font-size:10px;color:#5b8ff0;background:#eaf2ff;border:1px solid #d4e3fd;border-radius:8px;padding:0 6px}#qqs-dock-panel .dk-chat-top{text-align:center;color:#b0b4bb;font-size:11px;padding:2px 0 6px;user-select:none}#qqs-dock-panel .dk-chat-bottom{text-align:center;color:#c3c7cd;font-size:11px;padding:6px 0 0}#qqs-dock-panel .dk-composer{margin-top:8px;border:1px solid #e3e6ea;border-radius:10px;background:#fff;overflow:visible}#qqs-dock-panel .dk-composer textarea{width:100%;box-sizing:border-box;border:none;outline:none;resize:none;font:inherit;font-size:13px;color:#1f2329;background:transparent;padding:8px 10px 4px;line-height:1.5;max-height:120px}#qqs-dock-panel .dk-cbar{display:flex;align-items:center;gap:4px;padding:4px 8px 6px;flex-wrap:wrap}#qqs-dock-panel .dk-cbar .dk-btn{padding:3px 10px;font-size:12px;border-radius:7px}#qqs-dock-panel .dk-cbar .dk-send{background:linear-gradient(180deg,#69a6ff,#3d7df5);color:#fff;border:none;border-radius:8px;padding:5px 18px;font-size:13px;font-weight:600;cursor:pointer}#qqs-dock-panel .dk-cbar .dk-send:disabled{opacity:.5;cursor:default}#qqs-lightbox{position:fixed;inset:0;z-index:2147483000;background:rgba(8,10,18,.82);display:flex;align-items:center;justify-content:center;cursor:zoom-out}#qqs-lightbox img{max-width:92vw;max-height:92vh;border-radius:8px;box-shadow:0 10px 60px rgba(0,0,0,.6)}#qqs-dock-panel .dk-composer{position:relative}#qqs-dock-panel .dk-at-pop{position:absolute;left:6px;bottom:calc(100% - 4px);z-index:30;min-width:200px;max-width:90%;max-height:190px;overflow-y:auto;background:#fff;border:1px solid #e0e4ea;border-radius:10px;box-shadow:0 8px 24px rgba(30,40,80,.16);padding:4px;display:none}#qqs-dock-panel .dk-at-item{display:flex;align-items:center;gap:6px;padding:5px 9px;border-radius:7px;cursor:pointer;font-size:12px;color:#1f2329;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}#qqs-dock-panel .dk-at-item.on,#qqs-dock-panel .dk-at-item:hover{background:#eef3ff;color:#2b5fd0}#qqs-dock-panel .dk-at-empty{color:#aaa;font-size:12px;padding:6px 9px}#qqs-lightbox .lb-x{position:fixed;right:16px;top:10px;color:#fff;font-size:30px;cursor:pointer;line-height:1;padding:6px}#qqs-dock-panel.dk-full{left:0!important;top:0!important;right:0!important;bottom:0!important;width:100vw!important;max-width:100vw!important;height:100vh!important;max-height:100vh!important;border-radius:0;z-index:2147482000;display:flex;flex-direction:column}#qqs-dock-panel.dk-full .dk-h,#qqs-dock-panel.dk-full .dk-detect{flex:none}#qqs-dock-panel.dk-full .dk-b{flex:1;min-height:0;overflow:hidden;display:flex;flex-direction:column;padding:8px 14px 6px}#qqs-dock-panel.dk-full .dk-chat-wrap{display:flex;flex-direction:column;flex:1;min-height:0}#qqs-dock-panel.dk-full .dk-chat-head{flex:none}#qqs-dock-panel.dk-full .dk-chat-box{flex:1;height:auto!important;min-height:0!important;max-height:none!important;overflow-y:auto;overscroll-behavior:contain}#qqs-dock-panel.dk-full .dk-composer{flex:none;margin-top:6px}#qqs-dock-panel .dk-tab{overflow-x:auto;overflow-y:hidden;-webkit-overflow-scrolling:touch;scrollbar-width:none}#qqs-dock-panel .dk-tab::-webkit-scrollbar{display:none}#qqs-dock-panel .dk-tab button{white-space:nowrap;flex:0 0 auto}@media (max-width:560px){#qqs-dock-panel:not(.dk-full){left:8px!important;right:8px!important;width:auto!important;max-width:calc(100vw - 16px)!important;bottom:96px!important}#qqs-dock-panel .dk-h{font-size:13px;padding:8px 10px;gap:6px}#qqs-dock-panel .dk-b{padding:8px 10px;font-size:13px}#qqs-dock-panel .dk-tab button{font-size:12px;padding:7px 10px}#qqs-dock-panel .dk-btn{font-size:12px;padding:6px 10px}#qqs-dock-panel .dk-row{gap:6px;margin:5px 0}#qqs-dock-panel select.qqs-sel,#qqs-dock-panel input.qqs-txt,#qqs-dock-panel textarea.qqs-txt{padding:7px 9px;font-size:16px}#qqs-dock-panel .dk-list{max-height:46vh}#qqs-dock-panel .dk-item{padding:8px 6px;gap:6px}}@media (max-width:560px){#qqs-dock-panel.dk-full{border-radius:0}#qqs-dock-panel.dk-full .dk-b{padding-bottom:calc(8px + env(safe-area-inset-bottom,0px))}#qqs-dock-panel.dk-full .dk-tab{position:relative;background:#fff;z-index:2}}@media (max-width:560px){#qqs-dock-ball{width:46px;height:46px;line-height:46px;font-size:21px}}#qqs-dock-panel .dk-chat-wrap{position:relative}#qqs-dock-panel .dk-jump-latest{display:none;position:absolute;right:12px;bottom:76px;z-index:6;align-items:center;gap:4px;padding:5px 13px;font-size:12px;font-weight:600;color:#fff;cursor:pointer;border:none;border-radius:15px;background:linear-gradient(180deg,#69a6ff,#3d7df5);box-shadow:0 3px 12px rgba(30,60,140,.32);transition:transform .12s,box-shadow .12s}#qqs-dock-panel .dk-jump-latest.on{display:inline-flex}#qqs-dock-panel .dk-jump-latest:hover{background:linear-gradient(180deg,#5c9bfa,#2f6fe6);box-shadow:0 4px 16px rgba(30,60,140,.4)}#qqs-dock-panel .dk-jump-latest:active{transform:scale(.95)}"
+    var DOCK_CSS2 = "#qqs-dock-panel .dk-chat-head{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:0 0 6px}#qqs-dock-panel .dk-chat-box{overflow-y:auto;overscroll-behavior:contain;background:#f5f6f8;border:1px solid #e6e8ec;border-radius:10px;padding:10px 12px;box-sizing:border-box;height:min(36vh,300px);min-height:140px;scroll-behavior:auto}#qqs-dock-panel .dk-chat-box::-webkit-scrollbar{width:6px}#qqs-dock-panel .dk-chat-box::-webkit-scrollbar-thumb{background:#d3d7dd;border-radius:3px}#qqs-dock-panel .dk-crow{display:flex;gap:8px;align-items:flex-start;margin:0 0 12px}#qqs-dock-panel .dk-crow.out{flex-direction:row-reverse}#qqs-dock-panel .dk-ava{width:32px;height:32px;border-radius:50%;flex:none;display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:600;color:#fff;overflow:hidden;user-select:none;background:linear-gradient(150deg,#8fb3e8,#5f8fd9)}#qqs-dock-panel .dk-crow.out .dk-ava{background:linear-gradient(150deg,#5ec7f2,#3b8fe0)}#qqs-dock-panel .dk-cmain{display:flex;flex-direction:column;max-width:calc(100% - 40px);min-width:0}#qqs-dock-panel .dk-crow.in .dk-cmain{align-items:flex-start}#qqs-dock-panel .dk-crow.out .dk-cmain{align-items:flex-end}#qqs-dock-panel .dk-cmeta{font-size:11px;color:#9aa0a8;margin:0 6px 2px;max-width:100%;display:flex;align-items:center;gap:5px;flex-wrap:wrap}#qqs-dock-panel .dk-crow.out .dk-cmeta{flex-direction:row-reverse}#qqs-dock-panel .dk-cbubble{padding:7px 11px;font-size:13px;line-height:1.55;white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere;box-shadow:0 1px 2px rgba(20,30,60,.06);max-width:100%}#qqs-dock-panel .dk-cbubble a.dk-link{color:#1a66d6;text-decoration:underline;word-break:break-all;cursor:pointer}#qqs-dock-panel .dk-crow.out .dk-cbubble a.dk-link{color:#eaf3ff}#qqs-dock-panel .dk-crow.in .dk-cbubble{background:#fff;border:1px solid #e3e6ea;color:#1f2329;border-radius:3px 10px 10px 10px}#qqs-dock-panel .dk-crow.out .dk-cbubble{background:linear-gradient(180deg,#69a6ff,#3d7df5);color:#fff;border-radius:10px 3px 10px 10px}#qqs-dock-panel .dk-img{display:block;max-width:min(230px,52vw);max-height:200px;border-radius:6px;margin:0 0 3px;object-fit:cover;cursor:zoom-in}#qqs-dock-panel .dk-audio{display:block;max-width:min(260px,60vw);width:100%;height:34px;margin:0 0 2px}#qqs-dock-panel .dk-file{display:inline-flex;align-items:center;gap:5px;max-width:100%;padding:6px 12px;border-radius:8px;background:#f0f6ff;border:1px solid #cfe0fa;color:#2b6bd8;font-size:13px;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#qqs-dock-panel .dk-file:hover{background:#e2edff}#qqs-dock-panel .dk-video{display:block;max-width:min(260px,60vw);max-height:180px;border-radius:6px;margin:0 0 2px}#qqs-dock-panel .dk-ctag{display:inline-block;font-size:10px;color:#5b8ff0;background:#eaf2ff;border:1px solid #d4e3fd;border-radius:8px;padding:0 6px}#qqs-dock-panel .dk-chat-top{text-align:center;color:#b0b4bb;font-size:11px;padding:2px 0 6px;user-select:none}#qqs-dock-panel .dk-chat-bottom{text-align:center;color:#c3c7cd;font-size:11px;padding:6px 0 0}#qqs-dock-panel .dk-composer{margin-top:8px;border:1px solid #e3e6ea;border-radius:10px;background:#fff;overflow:visible}#qqs-dock-panel .dk-composer textarea{width:100%;box-sizing:border-box;border:none;outline:none;resize:none;font:inherit;font-size:13px;color:#1f2329;background:transparent;padding:8px 10px 4px;line-height:1.5;max-height:120px}#qqs-dock-panel .dk-cbar{display:flex;align-items:center;gap:4px;padding:4px 8px 6px;flex-wrap:wrap}#qqs-dock-panel .dk-cbar .dk-btn{padding:3px 10px;font-size:12px;border-radius:7px}#qqs-dock-panel .dk-cbar .dk-send{background:linear-gradient(180deg,#69a6ff,#3d7df5);color:#fff;border:none;border-radius:8px;padding:5px 18px;font-size:13px;font-weight:600;cursor:pointer}#qqs-dock-panel .dk-cbar .dk-send:disabled{opacity:.5;cursor:default}#qqs-lightbox{position:fixed;inset:0;z-index:2147483000;background:rgba(8,10,18,.82);display:flex;align-items:center;justify-content:center;cursor:zoom-out}#qqs-lightbox img{max-width:92vw;max-height:92vh;border-radius:8px;box-shadow:0 10px 60px rgba(0,0,0,.6)}#qqs-dock-panel .dk-composer{position:relative}#qqs-dock-panel .dk-at-pop{position:absolute;left:6px;bottom:calc(100% - 4px);z-index:30;min-width:200px;max-width:90%;max-height:190px;overflow-y:auto;background:#fff;border:1px solid #e0e4ea;border-radius:10px;box-shadow:0 8px 24px rgba(30,40,80,.16);padding:4px;display:none}#qqs-dock-panel .dk-at-item{display:flex;align-items:center;gap:6px;padding:5px 9px;border-radius:7px;cursor:pointer;font-size:12px;color:#1f2329;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}#qqs-dock-panel .dk-at-item.on,#qqs-dock-panel .dk-at-item:hover{background:#eef3ff;color:#2b5fd0}#qqs-dock-panel .dk-at-empty{color:#aaa;font-size:12px;padding:6px 9px}#qqs-lightbox .lb-x{position:fixed;right:16px;top:10px;color:#fff;font-size:30px;cursor:pointer;line-height:1;padding:6px}#qqs-dock-panel.dk-full{left:0!important;top:0!important;right:0!important;bottom:0!important;width:100vw!important;max-width:100vw!important;height:100vh!important;max-height:100vh!important;border-radius:0;z-index:2147482000;display:flex;flex-direction:column}#qqs-dock-panel.dk-full .dk-h,#qqs-dock-panel.dk-full .dk-detect{flex:none}#qqs-dock-panel.dk-full .dk-b{flex:1;min-height:0;overflow:hidden;display:flex;flex-direction:column;padding:8px 14px 6px}#qqs-dock-panel.dk-full .dk-tabs-host,#qqs-dock-panel.dk-full .dk-footer-host{flex:none}#qqs-dock-panel.dk-full .dk-panes-host{flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden}#qqs-dock-panel.dk-full .dk-pane:not([hidden]){flex:1;min-height:0;overflow:auto}#qqs-dock-panel.dk-full .dk-pane[data-pane='chat']:not([hidden]){display:flex;flex-direction:column;flex:1;min-height:0;overflow:hidden}#qqs-dock-panel.dk-full .dk-chat-main{display:flex;flex-direction:column;flex:1;min-width:0;min-height:0}#qqs-dock-panel.dk-full .dk-chat-wrap{display:flex;flex-direction:column;flex:1;min-height:0}#qqs-dock-panel.dk-full .dk-chat-head{flex:none}#qqs-dock-panel.dk-full .dk-chat-box{flex:1;height:auto!important;min-height:0!important;max-height:none!important;overflow-y:auto;overscroll-behavior:contain}#qqs-dock-panel.dk-full .dk-composer{flex:none;margin-top:6px}#qqs-dock-panel .dk-tab{overflow-x:auto;overflow-y:hidden;-webkit-overflow-scrolling:touch;scrollbar-width:none}#qqs-dock-panel .dk-tab::-webkit-scrollbar{display:none}#qqs-dock-panel .dk-tab button{white-space:nowrap;flex:0 0 auto}@media (max-width:560px){#qqs-dock-panel:not(.dk-full){left:8px!important;right:8px!important;width:auto!important;max-width:calc(100vw - 16px)!important;bottom:96px!important}#qqs-dock-panel .dk-h{font-size:13px;padding:8px 10px;gap:6px}#qqs-dock-panel .dk-b{padding:8px 10px;font-size:13px}#qqs-dock-panel .dk-tab button{font-size:12px;padding:7px 10px}#qqs-dock-panel .dk-btn{font-size:12px;padding:6px 10px}#qqs-dock-panel .dk-row{gap:6px;margin:5px 0}#qqs-dock-panel select.qqs-sel,#qqs-dock-panel input.qqs-txt,#qqs-dock-panel textarea.qqs-txt{padding:7px 9px;font-size:16px}#qqs-dock-panel .dk-list{max-height:46vh}#qqs-dock-panel .dk-item{padding:8px 6px;gap:6px}}@media (max-width:560px){#qqs-dock-panel.dk-full{border-radius:0}#qqs-dock-panel.dk-full .dk-b{padding-bottom:calc(8px + env(safe-area-inset-bottom,0px))}#qqs-dock-panel.dk-full .dk-tab{position:relative;background:#fff;z-index:2}}@media (max-width:560px){#qqs-dock-ball{width:46px;height:46px;line-height:46px;font-size:21px}}#qqs-dock-panel .dk-chat-wrap{position:relative}#qqs-dock-panel .dk-jump-latest{display:none;position:absolute;right:12px;bottom:76px;z-index:6;align-items:center;gap:4px;padding:5px 13px;font-size:12px;font-weight:600;color:#fff;cursor:pointer;border:none;border-radius:15px;background:linear-gradient(180deg,#69a6ff,#3d7df5);box-shadow:0 3px 12px rgba(30,60,140,.32);transition:transform .12s,box-shadow .12s}#qqs-dock-panel .dk-jump-latest.on{display:inline-flex}#qqs-dock-panel .dk-jump-latest:hover{background:linear-gradient(180deg,#5c9bfa,#2f6fe6);box-shadow:0 4px 16px rgba(30,60,140,.4)}#qqs-dock-panel .dk-jump-latest:active{transform:scale(.95)}"
     function ensureDockCss2() { try { if (!document.getElementById('qqs-dock-css2')) { var st = document.createElement('style'); st.id = 'qqs-dock-css2'; st.textContent = DOCK_CSS2; document.head.appendChild(st) } } catch (e) {} ; ensureV2Css() };
     function ensureDockCss() { try { if (!document.getElementById('qqs-dock-css')) { var st = document.createElement('style'); st.id = 'qqs-dock-css'; st.textContent = DOCK_CSS; document.head.appendChild(st) } } catch (e) {} ; ensureV2Css() }
     function startQqDock(sessionsSvc) {
@@ -5023,12 +5063,17 @@ function ensureV2Css() {
         //   这里每次打开都**丢弃聊天缓存**，强制走 loadChat(true) 拉最新一页 ⇒ 配合贴底逻辑，
         //   打开即停在最新（= 主人说的老行为）。
         try {
-          state.chatItems = []
-          state.chatOldest = 0
-          state.chatNewest = 0
-          state.chatHasNewer = false
-          state.chatErr = ''
-          state.chatErrObj = null
+          if (typeof invalidateChat === 'function') invalidateChat()
+          else {
+            state.chatItems = []
+            state.chatOldest = 0
+            state.chatNewest = 0
+            state.chatHasNewer = false
+            state.chatErr = ''
+            state.chatErrObj = null
+            state.chatPeerKey = ''
+            state._chatDirty = true
+          }
         } catch (e) { /* ignore */ }
         // 先量球位置(隐藏前), 再隐藏球
         var wr = wrap.getBoundingClientRect()
@@ -5295,7 +5340,17 @@ function ensureV2Css() {
         if (_activePane && !_activePane.hidden) return _activePane.querySelectorAll(sel)
         return panel ? panel.querySelectorAll(sel) : []
       }
-      // ★ P2-2 步骤 4：按 key 局部更新列表（保留未变行、跳过含焦点行、只增删改变化项）
+      // ★ P2-2 步骤 4：按 key 局部更新列表（保留未变行、文本编辑控件聚焦时不重建行但仍同步同行业务按钮/复选框状态）
+      function isTextEditingEl(el) {
+        if (!el || !el.tagName) return false
+        var tag = String(el.tagName).toUpperCase()
+        if (tag === 'TEXTAREA' || tag === 'SELECT') return true
+        if (tag === 'INPUT') {
+          var tp = String(el.type || 'text').toLowerCase()
+          return tp !== 'checkbox' && tp !== 'radio' && tp !== 'button' && tp !== 'submit' && tp !== 'reset'
+        }
+        return false
+      }
       function morphList(container, items, keyOf, renderRow) {
         if (!container) return
         if (!container.__isMorph) {
@@ -5326,11 +5381,24 @@ function ensureV2Css() {
           var node = existing.get(key)
           if (node) {
             var hasFocus = !!(activeEl && node.contains(activeEl))
-            if (node.__mhtml !== html && !hasFocus) {
+            var editingText = hasFocus && isTextEditingEl(activeEl)
+            if (node.__mhtml !== html) {
               if (!tmp) tmp = document.createElement('div')
               tmp.innerHTML = html
               var fresh = tmp.firstElementChild
-              if (fresh) {
+              if (editingText && fresh) {
+                // 正在编辑文本/数字输入框：不替换节点以免丢焦点/光标，但同步该行按钮的 disabled/文案与 checkbox 的 checked
+                var oldBtns = node.querySelectorAll('button'), newBtns = fresh.querySelectorAll('button')
+                for (var bi = 0; bi < oldBtns.length && bi < newBtns.length; bi++) {
+                  oldBtns[bi].disabled = newBtns[bi].disabled
+                  if (oldBtns[bi].textContent !== newBtns[bi].textContent) oldBtns[bi].textContent = newBtns[bi].textContent
+                }
+                var oldCbs = node.querySelectorAll('input[type="checkbox"]'), newCbs = fresh.querySelectorAll('input[type="checkbox"]')
+                for (var ci = 0; ci < oldCbs.length && ci < newCbs.length; ci++) {
+                  oldCbs[ci].checked = newCbs[ci].checked
+                }
+                node.__mhtml = html
+              } else if (fresh) {
                 fresh.setAttribute('data-mkey', key)
                 fresh.__mhtml = html
                 container.replaceChild(fresh, node)
@@ -5435,7 +5503,35 @@ function ensureV2Css() {
         }
         paint()
       }
-      var state = { ns: '', accts: [], gid: '', groups: [], tab: 'chat', sendScope: 'group', sendTo: '', sendName: '', sendText: '', insertCtx: true, targetQ: '', chatSideQ: '', c2cs: [], joins: null, mutes: null, members: null, memberQ: '', muteSecs: '60', muteSecsBy: {}, bindGid: '', bindName: '', msg: '', busy: '', wantPeer: null, lookedUp: false, detected: null, detectedHit: null, chatItems: [], chatMore: false, chatBusy: '', chatErr: '', chatOldest: 0, chatText: '', chatIns: true, outMode: '', outRev: undefined, bpEvents: [], bpSel: null, bpDraft: null, bpExt: null, bpExtBusy: '', bpReq: '', bpReqHint: '', bpSrcText: null, bpSrcPath: '', rosterSel: {}, rosterScope: 'all', rosterQ: '', hubSid: '', hubRev: undefined, hubBusy: '', hubMsg: '', gaEnabled: false, gaPoll: false, gaPollWake: true, gaHubNotify: true, gaNotifyGroup: true, gaInterval: 5, gaMinCount: 1, gaMsg: '', gaBusy: '', bcDraft: null, bcTasks: null, cardMd: '', cardBtns: '', cardGid: '', cardBusy: '', cardQ: '', tgGroups: [], tgCur: '', hammerSub: 'mute', arOn: false, arMode: 'keep', arKws: '', arKinds: [], arMute: 0, arDry: false, arMsg: '', qunLogged: null, qunUin: '', qunGroups: [], qunGc: '', qunKw: '', qunMembers: [], qunCount: 0, qunQr: false, qunMsg: '', qunBusy: false, qunLoading: false }
+      function curChatPeerKey() {
+        var sc = state.sendScope === 'c2c' ? 'c2c' : 'group'
+        var pid = sc === 'c2c' ? (state.sendTo || '') : (state.gid || '')
+        return (state.ns || '') + '|' + sc + '|' + pid
+      }
+      var _chatReqSeq = 0
+      function invalidateChat() {
+        _chatReqSeq += 1
+        state.chatItems = []
+        state.chatOldest = 0
+        state.chatNewest = 0
+        state.chatMore = false
+        state.chatHasNewer = false
+        state.chatErr = ''
+        state.chatErrObj = null
+        state.chatBusy = ''
+        state.chatPeerKey = ''
+        state._chatDirty = true
+        state._chatVer = (state._chatVer || 0) + 1
+      }
+      function syncFooterInputs() {
+        if (!panel) return
+        var fh = panel.querySelector('.dk-footer-host') || panel
+        var gi = fh.querySelector('#dk-bindgid')
+        if (gi && gi.value !== (state.bindGid || '')) gi.value = state.bindGid || ''
+        var ni = fh.querySelector('#dk-bindname')
+        if (ni && ni.value !== (state.bindName || '')) ni.value = state.bindName || ''
+      }
+      var state = { ns: '', accts: [], gid: '', groups: [], tab: 'chat', sendScope: 'group', sendTo: '', sendName: '', sendText: '', insertCtx: true, targetQ: '', chatSideQ: '', c2cs: [], joins: null, mutes: null, members: null, memberQ: '', muteSecs: '60', muteSecsBy: {}, bindGid: '', bindName: '', msg: '', busy: '', wantPeer: null, lookedUp: false, detected: null, detectedHit: null, chatItems: [], chatMore: false, chatBusy: '', chatErr: '', chatOldest: 0, chatNewest: 0, chatPeerKey: '', _chatDirty: false, _chatVer: 0, _chatSending: false, _chatSendLabel: '', _chatClearedBySend: false, chatText: '', chatIns: true, outMode: '', outRev: undefined, bpEvents: [], bpSel: null, bpDraft: null, bpExt: null, bpExtBusy: '', bpReq: '', bpReqHint: '', bpSrcText: null, bpSrcPath: '', rosterSel: {}, rosterScope: 'all', rosterQ: '', hubSid: '', hubRev: undefined, hubBusy: '', hubMsg: '', gaEnabled: false, gaPoll: false, gaPollWake: true, gaHubNotify: true, gaNotifyGroup: true, gaInterval: 5, gaMinCount: 1, gaMsg: '', gaBusy: '', bcDraft: null, bcTasks: null, cardMd: '', cardBtns: '', cardGid: '', cardBusy: '', cardQ: '', tgGroups: [], tgCur: '', hammerSub: 'mute', arOn: false, arMode: 'keep', arKws: '', arKinds: [], arMute: 0, arDry: false, arMsg: '', qunLogged: null, qunUin: '', qunGroups: [], qunGc: '', qunKw: '', qunMembers: [], qunCount: 0, qunQr: false, qunMsg: '', qunBusy: false, qunLoading: false }
       // ★ 2026-10-27：把 state 暴露到 window —— 模块级的 mountDockCard 拿不到这个闭包变量，
       //   扩展卡片要读当前 ns / gid 只能从这里取。
       try { window.__qqsDockState = state } catch (e) { /* ignore */ }
@@ -6634,11 +6730,16 @@ function ensureV2Css() {
           var d = r.data
           state.groups = (d && Array.isArray(d.groups) ? d.groups : []).map(function (g) { return { gid: g.gid, name: g.name || '', from: g.from || '', lastAt: (g && g.lastAt) || 0 } })
           // 期望目标(wantPeer)命中则选中它, 否则回落第一个
+          var prevGid = state.gid
           var wantGid = (state.wantPeer && state.wantPeer.scope === 'group') ? state.wantPeer.peerId : ''
           if (state.groups.some(function (g) { return g.gid === state.gid })) { /* 保持现选 */ }
           else if (wantGid && state.groups.some(function (g) { return g.gid === wantGid })) state.gid = wantGid
           else if (state.groups.length) state.gid = state.groups[0].gid
           else state.gid = ''
+          if (state.gid !== prevGid) {
+            state.memberQ = ''; state.muteSecsBy = {}
+            if (state.sendScope !== 'c2c') invalidateChat()
+          }
           paintBody()
         })
       }
@@ -6686,6 +6787,7 @@ function ensureV2Css() {
           c2c.sort(function (a, b) { return (b.lastSeen || 0) - (a.lastSeen || 0) })
           state.c2cs = c2c
           // 期望目标(wantPeer)是私聊 → 自动选中该对象
+          var prevSendTo = state.sendTo
           if (state.wantPeer && state.wantPeer.scope === 'c2c') {
             var hit = null
             state.c2cs.forEach(function (c) { if (c.id === state.wantPeer.peerId) hit = c })
@@ -6694,6 +6796,7 @@ function ensureV2Css() {
           } else if (!state.sendTo && state.c2cs.length && state.sendScope === 'c2c') {
             state.sendTo = state.c2cs[0].id; state.sendName = state.c2cs[0].name || ''
           }
+          if (state.sendTo !== prevSendTo && state.sendScope === 'c2c') invalidateChat()
           paintBody()
         })
       }
@@ -7520,7 +7623,7 @@ function ensureV2Css() {
         var g = (state.bindGid || '').trim()
         if (!g) { state.msg = '先粘贴 group_openid'; paintBody(); return }
         apiPost('group/bind', { ns: state.ns || undefined, gid: g, name: (state.bindName || '').trim() }).then(function (d) {
-          if (d && d.ok) { state.msg = '已登记群 ✓'; state.bindGid = ''; state.bindName = ''; loadGroups() }
+          if (d && d.ok) { state.msg = '已登记群 ✓'; state.bindGid = ''; state.bindName = ''; syncFooterInputs(); loadGroups() }
           else state.msg = (d && d.error) || '绑定失败'
           paintBody()
         })
@@ -7594,6 +7697,8 @@ function ensureV2Css() {
           state.membersLoading = false
           state.bcTasks = null; state.bcTasksNs = e.target.value || ''; state.bcDraft = null
           state.ns = e.target.value; state.gid = ''; state.sendTo = ''; state.sendName = ''; state.wantPeer = null; state.msg = ''
+          state.memberQ = ''; state.muteSecsBy = {}; state.bindGid = ''; state.bindName = ''
+          invalidateChat(); syncFooterInputs()
           // ★ 2026-12-14 复审修（兔子 Major #1）：切账号必须清掉**命中归属**和 sp 状态 ——
           //   否则拿 B 的 appId 拼 A 的 peerId，保存会写进 B 的文件。
           state.detectedHit = null; state.detectedHitNs = ''; state.detectedHitSid = ''; state.sessionPrompt = null; state.spDraft = null; state.sessionSlim = null; state.tlDraft = null
@@ -8491,12 +8596,14 @@ function ensureV2Css() {
             _activePane = null
             _lastPaneNs = state.ns || ''
           }
-          // 切账号或无账号时清掉旧账号的缓存 pane，避免串数据
+          // 切账号或无账号时清掉旧账号的缓存 pane，并重置页脚绑定表单，避免账号 A 未提交内容串给账号 B
           var curNsPane = (state.accts.length === 0 ? '__noacct__' : (state.ns || ''))
           if (_lastPaneNs !== curNsPane) {
             panesHost.innerHTML = ''
             _activePane = null
             _lastPaneNs = curNsPane
+            state.bindGid = ''; state.bindName = ''
+            syncFooterInputs()
           }
           // 页签栏：仅在 HTML 变化时局部重绘（保横滑 scrollLeft + 委托点击一次绑定）
           if (tabsHost.__html !== tabs) {
@@ -8523,10 +8630,11 @@ function ensureV2Css() {
               else if (state.tab === 'bp') loadBotplay()
               else if (state.tab === 'chat') {
                 var existingChatPane = panesHost.querySelector('section.dk-pane[data-pane="chat"]')
-                if (existingChatPane && state.chatItems && state.chatItems.length > 0 && !wasChat) {
+                var samePeer = !!(state.chatPeerKey && state.chatPeerKey === curChatPeerKey())
+                if (existingChatPane && state.chatItems && state.chatItems.length > 0 && samePeer && !wasChat) {
                   try { if (!state.chatBusy) loadChatNewer() } catch (eN) {}
-                } else if (!existingChatPane) {
-                  state.chatItems = []; state.chatErr = ''
+                } else if (!samePeer || !existingChatPane) {
+                  invalidateChat()
                 }
               }
               paintBodyNow()
@@ -8536,7 +8644,8 @@ function ensureV2Css() {
           if (_activePane && _activePane.getAttribute('data-pane') !== curTab) {
             _activePane.__scrollTop = b.scrollTop
           }
-          // 隐藏其他 pane（摘除隐藏 pane 内的 id 到 data-stash-id，确保全文档零重复 id，任意 panel.querySelector/getElementById 永不命中隐藏页签）
+          // 隐藏其他 pane（摘除隐藏 pane 内的 id 与 name 到 data-stash-id / data-stash-name，
+          // 确保全文档零重复 id 且同名单选组 dk-rscope / dk-scope 等绝不跨 pane 互相取消选中）
           var pane = null
           Array.prototype.forEach.call(panesHost.children, function (el) {
             if (el.getAttribute && el.getAttribute('data-pane') === curTab) {
@@ -8546,6 +8655,10 @@ function ensureV2Css() {
                 el.querySelectorAll('[id]').forEach(function (n) {
                   n.setAttribute('data-stash-id', n.id)
                   n.removeAttribute('id')
+                })
+                el.querySelectorAll('[name]').forEach(function (n) {
+                  n.setAttribute('data-stash-name', n.getAttribute('name') || '')
+                  n.removeAttribute('name')
                 })
               }
               el.hidden = true
@@ -8563,15 +8676,19 @@ function ensureV2Css() {
               n.id = n.getAttribute('data-stash-id')
               n.removeAttribute('data-stash-id')
             })
+            pane.querySelectorAll('[data-stash-name]').forEach(function (n) {
+              n.setAttribute('name', n.getAttribute('data-stash-name') || '')
+              n.removeAttribute('data-stash-name')
+            })
           }
           _activePane = pane
           var isExtTab = curTab.indexOf('ext:') === 0
           if (isExtTab) {
-            var extKey = curTab + '@' + (state.ns || '')
+            // 纳入当前会话坐标（sid + peerKey），同会话切页签保活 Shadow DOM，同账号切会话时重新挂载同步 dock.peer
+            var extKey = curTab + '@' + (state.ns || '') + '|' + ((state.detected && state.detected.sid) || '') + '|' + curChatPeerKey()
             if (pane.__extKey !== extKey || !pane.querySelector('#qqs-dock-ext-host')) {
               pane.innerHTML = body
               pane.__extKey = extKey
-              pane.__lastSig = body
               paneRebuilt = true
               try {
                 var extHost = pane.querySelector('#qqs-dock-ext-host')
@@ -8581,28 +8698,41 @@ function ensureV2Css() {
               paneRebuilt = false
             }
           } else {
-            // 对 chat pane 计算签名时剥离 chatText 与侧栏搜索词，避免已输入的草稿或搜对象时重建输入框/聊天区
-            var sig = curTab === 'chat'
-              ? body
-                .replace(/(<textarea[^>]*id="dk-chat-input"[^>]*>)[\s\S]*?(<\/textarea>)/, '$1$2')
-                .replace(/(<input[^>]*id="dk-chat-side-q"[^>]*value=")[^"]*(")/, '$1$2')
-              : body
+            // 统一剥离各页签纯前端搜索/草稿输入框的值，避免输入期间任意后台 paintBody() 重建 pane 导致失焦与滚位丢失
+            var sig = body
+              .replace(/(<textarea[^>]*id="dk-chat-input"[^>]*>)[\s\S]*?(<\/textarea>)/, '$1$2')
+              .replace(/(<input[^>]*id="(?:dk-chat-side-q|dk-member-q|dk-roster-q|dk-target-search)"[^>]*value=")[^"]*(")/g, '$1$2')
             if (pane.__lastSig !== sig || !pane.childNodes.length) {
               if (curTab === 'chat') {
                 var liveIn = pane.querySelector('#dk-chat-input')
-                if (liveIn && typeof liveIn.value === 'string') {
+                if (liveIn && typeof liveIn.value === 'string' && !state._chatClearedBySend) {
                   state.chatText = liveIn.value
-                  body = body.replace(/(<textarea[^>]*id="dk-chat-input"[^>]*>)[\s\S]*?(<\/textarea>)/, '$1' + esc(state.chatText) + '$2')
                 }
               }
               pane.innerHTML = body
               pane.__lastSig = sig
               paneRebuilt = true
+              // 用 .value 显式回填输入框，避免 $&/$' 替换展开或吃掉首行换行
+              if (curTab === 'chat') {
+                var newTa = pane.querySelector('#dk-chat-input')
+                if (newTa) newTa.value = state.chatText || ''
+                var newSq = pane.querySelector('#dk-chat-side-q')
+                if (newSq) newSq.value = state.chatSideQ || ''
+                var newTq = pane.querySelector('#dk-target-search')
+                if (newTq) newTq.value = state.targetQ || ''
+                state._chatClearedBySend = false
+              } else if (curTab === 'mute') {
+                var newMq = pane.querySelector('#dk-member-q')
+                if (newMq) newMq.value = state.memberQ || ''
+              } else if (curTab === 'roster' || curTab === 'send') {
+                var newRq = pane.querySelector('#dk-roster-q')
+                if (newRq) newRq.value = state.rosterQ || ''
+              }
             } else {
               paneRebuilt = false
             }
           }
-          // 底部状态行 + 登记群（只初始化一次，保输入框焦点与草稿）
+          // 底部状态行 + 登记群（只初始化一次，保输入框焦点与草稿；成功提交与切号时由 syncFooterInputs 同步清空）
           if (!footerHost.__init) {
             footerHost.__init = true
             footerHost.innerHTML = '<div class="dk-status-slot"></div>' + bindBarHtml
@@ -8624,6 +8754,11 @@ function ensureV2Css() {
           b.setAttribute('data-tab', curTab)
           if (_keepTop) b.scrollTop = _keepTop
           _activePane = b
+          if (curTab === 'chat') {
+            var fbTa = b.querySelector('#dk-chat-input')
+            if (fbTa) fbTa.value = state.chatText || ''
+            state._chatClearedBySend = false
+          }
           if (curTab.indexOf('ext:') === 0) {
             try {
               var extHostFb = b.querySelector('#qqs-dock-ext-host')
@@ -8635,7 +8770,22 @@ function ensureV2Css() {
         bindPanelDrag()
         if (state.tab === 'send') applyTargetFilter(_activePane || panel, state)
         if (state.tab === 'chat') {
-          if (paneRebuilt || !usePanes || !(qPane('#dk-chat-box') && qPane('#dk-chat-box').childNodes.length)) renderChatList()
+          // 目标变更校验：若当前 chatItems 不属于当前目标，立即作废待下方 loadChat(true) 重拉
+          if (state.chatPeerKey && state.chatPeerKey !== curChatPeerKey()) invalidateChat()
+          // 激活 chat pane 时同步发送控件可用态/按钮文案与已发清空态（保留未发送草稿）
+          setSending(state._chatSending, state._chatSendLabel)
+          if (state._chatClearedBySend) {
+            renderChatInput()
+            state._chatClearedBySend = false
+          } else {
+            var cntEl = qPane('#dk-chat-cnt')
+            var curTa = qPane('#dk-chat-input')
+            if (cntEl && curTa) cntEl.textContent = (curTa.value || '').length + '/2000'
+          }
+          var cboxNow = qPane('#dk-chat-box')
+          if (paneRebuilt || !usePanes || !cboxNow || state._chatDirty || cboxNow.__chatVer !== state._chatVer || cboxNow.__chatKey !== curChatPeerKey()) {
+            renderChatList()
+          }
           if (typeof renderChatSide === 'function') renderChatSide()
         }
         if (state.tab === 'join') renderJoinList()
@@ -9803,9 +9953,14 @@ function ensureV2Css() {
         })
         var gsel = qPane('#dk-gid')
         if (gsel) gsel.onchange = function (e) {
+          var prevG = state.gid
           state.gid = e.target.value; state.msg = ''
+          if (state.gid !== prevG) {
+            state.memberQ = ''; state.muteSecsBy = {}
+            if (state.sendScope !== 'c2c') invalidateChat()
+          }
           if (state.tab === 'join') loadJoins(); else if (state.tab === 'mute') loadMutes()
-          else if (state.tab === 'chat') { state.chatItems = []; state.chatErr = ''; state.chatBusy = ''; paintBodyNow(); loadChat(true) }
+          else if (state.tab === 'chat') { paintBodyNow(); loadChat(true) }
           else paintBody()
         }
         var rads = qPaneAll('input[name="dk-scope"]')
@@ -9813,22 +9968,24 @@ function ensureV2Css() {
           r.onchange = function () {
             state.sendScope = r.value; state.msg = ''
             if (r.value !== 'c2c') state.sendTo = ''
-            if (state.tab === 'chat') { state.chatItems = []; state.chatErr = ''; state.chatBusy = ''; paintBodyNow(); loadChat(true) }
+            invalidateChat()
+            if (state.tab === 'chat') { paintBodyNow(); loadChat(true) }
             else paintBody()
           }
         })
         var c2c = qPane('#dk-c2c')
         if (c2c) c2c.onchange = function (e) {
           state.sendTo = e.target.value; state.msg = ''
-          if (state.tab === 'chat') { state.chatItems = []; state.chatErr = ''; state.chatBusy = ''; paintBodyNow(); loadChat(true) }
+          invalidateChat()
+          if (state.tab === 'chat') { paintBodyNow(); loadChat(true) }
           else paintBody()
         }
         var srch = qPane('#dk-target-search')
         if (srch) srch.oninput = function (e) { state.targetQ = e.target.value; applyTargetFilter(_activePane || panel, state) }
         var sideQ = qPane('#dk-chat-side-q')
         if (sideQ) sideQ.oninput = function (e) { state.chatSideQ = e.target.value; renderChatSide() }
-        var txt = panel.querySelector('#dk-text')
-        if (txt) { txt.oninput = function (e) { state.sendText = e.target.value; var n = panel.querySelector('.dk-msg'); if (n) n.textContent = '已输 ' + state.sendText.length + '/2000' } }
+        var txt = qPane('#dk-text')
+        if (txt) { txt.oninput = function (e) { state.sendText = e.target.value; var n = qPane('.dk-msg'); if (n) n.textContent = '已输 ' + state.sendText.length + '/2000' } }
         var ins = panel.querySelector('#dk-insctx')
         if (ins) { ins.onchange = function (e) { state.insertCtx = !!e.target.checked } }
         var omrad = panel.querySelectorAll('input[name="dk-outmode"]')
@@ -10341,12 +10498,15 @@ function ensureV2Css() {
       // reset=true 拉最新一页(清空重载); reset=false 用 chatOldest 加载更早并保持视口
       function loadChat(reset) {
         if (!state.ns) { renderChatList(); return }
-        if (!chatPeerReady()) { state.chatItems = []; state.chatMore = false; state.chatHasNewer = false; state.chatErr = '先选一个群/私聊目标'; state.chatErrObj = null; renderChatList(); return }
+        if (!chatPeerReady()) { invalidateChat(); state.chatErr = '先选一个群/私聊目标'; renderChatList(); return }
         if (state.chatBusy) return
+        var reqSeq = ++_chatReqSeq
+        var reqPeerKey = curChatPeerKey()
         var mode = reset ? 'chat' : 'more'
         state.chatBusy = mode
         state.chatErrObj = null
-        if (reset) { state.chatItems = []; state.chatOldest = 0; state.chatHasNewer = false }
+        if (reset) { state.chatItems = []; state.chatOldest = 0; state.chatNewest = 0; state.chatHasNewer = false; state.chatPeerKey = reqPeerKey }
+        state._chatVer = (state._chatVer || 0) + 1
         var box = document.getElementById('dk-chat-box')
         var keep = 0
         var anchorInfo = null
@@ -10363,16 +10523,18 @@ function ensureV2Css() {
         var q = 'ns=' + encodeURIComponent(state.ns) + '&scope=' + state.sendScope + '&peerId=' + encodeURIComponent(peerId) + '&limit=50'
         if (mode === 'more' && state.chatOldest > 0) q += '&beforeSeq=' + state.chatOldest
         apiR('chat/history', q, { ttl: 0 }).then(function (r) {
+          if (reqSeq !== _chatReqSeq || reqPeerKey !== curChatPeerKey()) return
           state.chatBusy = ''
           if (!r.ok) {
             state.chatErrObj = r
             state.chatErr = r.err === 'network' ? '网络错误' : r.err === 'auth' ? '登录状态已失效' : ('加载失败（HTTP ' + r.status + '）')
+            state._chatVer = (state._chatVer || 0) + 1
             renderChatList()
             return
           }
           var d = r.data
           try { state.chatDebug = (d && d.debug) || null } catch (e) { /* ignore */ }
-          if (!d || !d.ok) { state.chatErr = (d && (d.error || d.msg)) || '加载失败'; renderChatList(); return }
+          if (!d || !d.ok) { state.chatErr = (d && (d.error || d.msg)) || '加载失败'; state._chatVer = (state._chatVer || 0) + 1; renderChatList(); return }
           var list = (Array.isArray(d.items) ? d.items : []).filter(function (it) {
             return it && ((typeof it.text === 'string' && it.text) || (Array.isArray(it.images) && it.images.length))
           })
@@ -10391,6 +10553,7 @@ function ensureV2Css() {
             state.chatHasNewer = false
             if (tr0.trimmed) d.hasMore = true
           }
+          state.chatPeerKey = reqPeerKey
           state.chatMore = d.hasMore === true
           state.chatErr = ''
           state.chatErrObj = null
@@ -10400,11 +10563,14 @@ function ensureV2Css() {
           var _maxSeq = 0
           state.chatItems.forEach(function (x) { var n = Number(x.seq); if (n > _maxSeq) _maxSeq = n })
           state.chatNewest = _maxSeq
+          state._chatVer = (state._chatVer || 0) + 1
           renderChatList(mode === 'more' ? keep : null, mode === 'more' ? anchorInfo : null)
         }).catch(function () {
+          if (reqSeq !== _chatReqSeq || reqPeerKey !== curChatPeerKey()) return
           state.chatBusy = ''
           state.chatErr = '网络错误'
           state.chatErrObj = { ok: false, err: 'network', status: 0, url: 'api/qqbot-settings/chat/history' }
+          state._chatVer = (state._chatVer || 0) + 1
           renderChatList()
         })
       }
@@ -10528,9 +10694,12 @@ function ensureV2Css() {
       }
       function renderChatList(keepScrollOffset, anchorInfo) {
         var box = document.getElementById('dk-chat-box')
-        if (!box) return
+        if (!box) { state._chatDirty = true; return }
         bindChatImgs(box)
         updateChatStatus()
+        box.__chatVer = state._chatVer
+        box.__chatKey = curChatPeerKey()
+        state._chatDirty = false
         if (!state.chatItems.length) {
           if (state.chatBusy) {
             box.innerHTML = stateBox('loading', { v1Text: '加载中…' })
@@ -10657,14 +10826,20 @@ function ensureV2Css() {
       // 滚轮触发的"取更新的消息"：afterSeq = 当前已加载的最新位置
       function loadChatNewer() {
         if (!state.ns || !chatPeerReady() || state.chatBusy) return
+        var reqPeerKey = curChatPeerKey()
+        if (state.chatPeerKey && state.chatPeerKey !== reqPeerKey) {
+          invalidateChat(); loadChat(true); return
+        }
         var after = Number(state.chatNewest || 0)
         if (!(after > 0)) { loadChat(true); return }   // 还没加载过 → 走整页首屏
+        var reqSeq = ++_chatReqSeq
         state.chatBusy = 'new'
         updateChatStatus()
         var peerId = state.sendScope === 'c2c' ? state.sendTo : state.gid
         var q = 'ns=' + encodeURIComponent(state.ns) + '&scope=' + state.sendScope
           + '&peerId=' + encodeURIComponent(peerId) + '&afterSeq=' + after + '&limit=100'
         api('chat/history', q).then(function (d) {
+          if (reqSeq !== _chatReqSeq || reqPeerKey !== curChatPeerKey()) return
           state.chatBusy = ''
           if (!d || !d.ok) { updateChatStatus(); return }
           var rawItems = Array.isArray(d.items) ? d.items : []
@@ -10705,13 +10880,16 @@ function ensureV2Css() {
               var _maxN = 0
               state.chatItems.forEach(function (x) { var n = Number(x.seq); if (n > _maxN) _maxN = n })
               state.chatNewest = _maxN
+              state._chatVer = (state._chatVer || 0) + 1
               renderChatList()
               updateChatStatus()
               return
             }
             state.chatItems = state.chatItems.concat(fresh)
             if (reachedTail) state.chatHasNewer = false
-            appendChatRows(fresh)          // ★ 增量追加: 不重绘、不闪、不跳位置
+            state._chatVer = (state._chatVer || 0) + 1
+            if (document.getElementById('dk-chat-box')) appendChatRows(fresh)
+            else state._chatDirty = true
           } else if (state.chatHasNewer && reachedTail) {
             state.chatHasNewer = false
             var tailEl = document.querySelector('#dk-chat-box .dk-chat-bottom')
@@ -10720,7 +10898,7 @@ function ensureV2Css() {
           // 已加载位置 = 列表里最大的事件 seq（同 ①：不能用 tailSeq）
           state.chatItems.forEach(function (x) { var n = Number(x.seq); if (n > state.chatNewest) state.chatNewest = n })
           updateChatStatus()
-        }).catch(function () { state.chatBusy = ''; updateChatStatus() })
+        }).catch(function () { if (reqSeq !== _chatReqSeq) return; state.chatBusy = ''; updateChatStatus() })
       }
       // 聊天文本渲染(2026-09-13 引用消息功能): 把引用块渲染成"引用样式"气泡(左边框+灰底), 其余正文照常。
       //   2026-09-15 标记改短([引]…[/引][当前]) —— **新旧都认**, 否则老会话里的英文标记会显示成裸文本。
@@ -10861,8 +11039,10 @@ function ensureV2Css() {
         base = base.replace(/[?&#].*$/, '')
         return base || '媒体'
       }
-      // 发送中 UI: 禁用发送按钮/输入框(防连点重复发送), 按钮显示进度
+      // 发送中 UI: 禁用发送按钮/输入框(防连点重复发送), 按钮显示进度；同步记录状态供隐藏 pane 切回时恢复
       function setSending(on, label) {
+        state._chatSending = !!on
+        state._chatSendLabel = on ? (label || '发送中…') : ''
         var btn = document.getElementById('dk-chat-send')
         if (btn) { btn.disabled = !!on; btn.textContent = on ? (label || '发送中…') : '发送' }
         var ta = document.getElementById('dk-chat-input')
@@ -10888,7 +11068,7 @@ function ensureV2Css() {
             }
             i++
             if (i >= list.length) {
-              state.chatText = ''; renderChatInput(); state.chatBusy = ''; setSending(false)
+              state.chatText = ''; state._chatClearedBySend = true; renderChatInput(); state.chatBusy = ''; setSending(false)
               flashStatus('已发送 ' + chatKindLbl(list[0].kind) + (list.length > 1 ? ' ×' + list.length : '') + ' ✓')
               loadChat(true)
               if (onDone) onDone()
@@ -10936,7 +11116,7 @@ function ensureV2Css() {
         apiPost(state.sendScope === 'c2c' ? 'chat/send' : 'group/send', body).then(function (d) {
           state.chatBusy = ''
           setSending(false)
-          if (d && d.ok) { state.chatText = ''; renderChatInput(); flashStatus(d.msg || '已发送 ✓'); loadChat(true) }
+          if (d && d.ok) { state.chatText = ''; state._chatClearedBySend = true; renderChatInput(); flashStatus(d.msg || '已发送 ✓'); loadChat(true) }
           else flashStatus((d && (d.msg || (d.err && d.err.human) || d.error)) || '发送结果未知', 6000)
         })
       }
@@ -11089,7 +11269,7 @@ function ensureV2Css() {
             else state.gid = id
             state.msg = ''
             if (changed) {
-              state.chatItems = []; state.chatErr = ''; state.chatErrObj = null; state.chatBusy = ''; state.chatHasNewer = false
+              invalidateChat()
               paintBodyNow()
               loadChat(true)
             } else {
@@ -11137,7 +11317,7 @@ function ensureV2Css() {
       }
       function renderChatInput() {
         var ta = document.getElementById('dk-chat-input')
-        if (ta) ta.value = state.chatText || ''
+        if (ta) { ta.value = state.chatText || ''; state._chatClearedBySend = false }
         var n = document.getElementById('dk-chat-cnt')
         if (n) n.textContent = (state.chatText || '').length + '/2000'
       }
@@ -11190,14 +11370,16 @@ function ensureV2Css() {
             var mid = inp.getAttribute('data-min')
             if (!state.muteSecsBy || typeof state.muteSecsBy !== 'object') state.muteSecsBy = {}
             if (mid) state.muteSecsBy[mid] = inp.value
-            state.muteSecs = inp.value
           })
           box.addEventListener('click', function (e) {
             var btn = e.target && e.target.closest ? e.target.closest('button[data-mute]') : null
             if (!btn) return
             var mid = btn.getAttribute('data-mute')
+            var row = btn.closest ? (btn.closest('.dk-item') || btn.closest('.dk-vrow')) : null
+            var rowInp = row ? row.querySelector('input[data-min]') : null
+            var liveVal = rowInp && rowInp.value != null && rowInp.value !== '' ? rowInp.value : null
             var byMap = state.muteSecsBy && state.muteSecsBy[mid]
-            var mins = (byMap != null && byMap !== '') ? byMap : (state.muteSecs || 60)
+            var mins = liveVal != null ? liveVal : ((byMap != null && byMap !== '') ? byMap : (state.muteSecs || 60))
             doMute(mid, 'mute', Number(mins || 60) * 60)
           })
         }
@@ -11238,6 +11420,11 @@ function ensureV2Css() {
             + '<span style="color:#999;font-size:var(--qqs-fs-sm,12px)">分钟</span>'
             + '<button class="dk-btn no" data-mute="' + esc(m.mid) + '"' + (busying ? ' disabled' : '') + '>' + (busying ? '处理中…' : '禁言') + '</button>'
             + '</div>'
+        }
+        var vFilterKey = String(state.gid || '') + '|' + q
+        if (box.__vFilterKey !== vFilterKey) {
+          box.__vFilterKey = vFilterKey
+          box.scrollTop = 0
         }
         if (list.length > 200) {
           vlist(box, list, memberRowH(), rowHtml)
@@ -11330,6 +11517,7 @@ function ensureV2Css() {
       }
       function applyHit(hit, list) {
         var prevNs = state.ns || ''
+        var prevPeerKey = curChatPeerKey()
         if (hit && list.length) {
           state.ns = hit.ns || list[0].ns || ''
           state.wantPeer = { scope: hit.scope, peerId: hit.peerId }
@@ -11346,8 +11534,11 @@ function ensureV2Css() {
           clearQunState()
           _mutesReqSeq += 1
           state.membersLoading = false
+          state.memberQ = ''; state.muteSecsBy = {}; state.bindGid = ''; state.bindName = ''
+          syncFooterInputs()
           state.bcTasks = null; state.bcTasksNs = state.ns || ''; state.bcDraft = null
         }
+        if (prevPeerKey !== curChatPeerKey()) invalidateChat()
         refreshAll(); paintHead(); paintDetect()
         // ★ 复审 C（补完）：ns 到这里才确定下来。首次 loadVisibility() 是在挂载时发的，
         //   那时 state.ns 还是 ''，多账号会读成主实例的可见性。
@@ -12588,11 +12779,12 @@ function ensureV2Css() {
           _extTabDisposed = null
         }
       }
-      // ★ P2-5：触控长按 [title] 弹出提示气泡（500ms，移动 >8px 取消，2.5s 自动消失，并拦截紧随其后的 click）
+      // ★ P2-5：触控长按 [title] 弹出提示气泡（500ms，移动 >8px 取消，2.5s 自动消失；点击拦截锚定手势释放且仅针对被长按元素）
       function installTouchTitleTip() {
         if (!QQS_V2) return
         try { if (typeof window.__qqsTipCleanup === 'function') window.__qqsTipCleanup() } catch (e) {}
-        var tipEl = null, holdTimer = null, hideTimer = null, startPos = null, suppressUntil = 0
+        var tipEl = null, holdTimer = null, hideTimer = null, startPos = null
+        var lpTarget = null, pendingClickTarget = null, pendingClickTimer = null
         function hideTip() {
           if (hideTimer) { clearTimeout(hideTimer); hideTimer = null }
           if (tipEl && tipEl.parentNode) tipEl.parentNode.removeChild(tipEl)
@@ -12601,6 +12793,10 @@ function ensureV2Css() {
         function cancelHold() {
           if (holdTimer) { clearTimeout(holdTimer); holdTimer = null }
           startPos = null
+        }
+        function clearPendingClick() {
+          if (pendingClickTimer) { clearTimeout(pendingClickTimer); pendingClickTimer = null }
+          pendingClickTarget = null
         }
         function showTip(txt, x, y) {
           hideTip()
@@ -12619,6 +12815,9 @@ function ensureV2Css() {
         }
         function onDown(e) {
           hideTip()
+          // 新的按下手势立刻清理上一次未消费的点击抑制，绝不误吞另一元素的点击
+          clearPendingClick()
+          lpTarget = null
           if (!e || e.pointerType !== 'touch') return
           var t = e.target
           var el = t && t.closest ? t.closest('[title]') : null
@@ -12632,7 +12831,7 @@ function ensureV2Css() {
             holdTimer = null
             var pos = startPos || { x: 0, y: 0 }
             startPos = null
-            suppressUntil = Date.now() + 500
+            lpTarget = el
             showTip(txt, pos.x, pos.y)
           }, 500)
         }
@@ -12640,26 +12839,44 @@ function ensureV2Css() {
           if (!startPos || !e) return
           if (Math.abs((e.clientX || 0) - startPos.x) > 8 || Math.abs((e.clientY || 0) - startPos.y) > 8) cancelHold()
         }
-        function onEnd() { cancelHold() }
+        function onUp() {
+          cancelHold()
+          if (lpTarget) {
+            pendingClickTarget = lpTarget
+            lpTarget = null
+            if (pendingClickTimer) clearTimeout(pendingClickTimer)
+            pendingClickTimer = setTimeout(clearPendingClick, 400)
+          }
+        }
+        function onCancel() {
+          cancelHold()
+          lpTarget = null
+          clearPendingClick()
+        }
         function onClickCapture(e) {
-          if (Date.now() <= suppressUntil) {
-            suppressUntil = 0
-            if (e) { e.preventDefault(); e.stopPropagation() }
+          var target = pendingClickTarget || lpTarget
+          if (!target) return
+          var hit = !!(e && e.target && (e.target === target || (target.contains && target.contains(e.target))))
+          if (hit) {
+            clearPendingClick()
+            lpTarget = null
+            e.preventDefault()
+            e.stopPropagation()
           }
         }
         document.addEventListener('pointerdown', onDown, true)
         document.addEventListener('pointermove', onMove, true)
-        document.addEventListener('pointerup', onEnd, true)
-        document.addEventListener('pointercancel', onEnd, true)
-        window.addEventListener('scroll', onEnd, true)
+        document.addEventListener('pointerup', onUp, true)
+        document.addEventListener('pointercancel', onCancel, true)
+        window.addEventListener('scroll', onCancel, true)
         document.addEventListener('click', onClickCapture, true)
         window.__qqsTipCleanup = function () {
-          cancelHold(); hideTip()
+          cancelHold(); hideTip(); lpTarget = null; clearPendingClick()
           document.removeEventListener('pointerdown', onDown, true)
           document.removeEventListener('pointermove', onMove, true)
-          document.removeEventListener('pointerup', onEnd, true)
-          document.removeEventListener('pointercancel', onEnd, true)
-          window.removeEventListener('scroll', onEnd, true)
+          document.removeEventListener('pointerup', onUp, true)
+          document.removeEventListener('pointercancel', onCancel, true)
+          window.removeEventListener('scroll', onCancel, true)
           document.removeEventListener('click', onClickCapture, true)
         }
       }
