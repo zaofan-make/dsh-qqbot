@@ -1359,6 +1359,166 @@ async function run() {
     assert.equal(panel.querySelector('#dk-chat-box').scrollTop, 500, 'CR-v3-I1: consumed reading anchor does NOT overwrite subsequent scrolling on paint');
     fetchOverride = null;
 
+    // CR v4 终审 4 项回归：切账号恢复草稿 + 上传中切会话归属原草稿 + 隐藏 chat 上传切回同步 DOM + 隐藏超容量提示
+    // ① 切账号 A -> B -> A，loadGroups 自动选回 G1 时恢复 A/G1 草稿
+    stB1.sendScope = 'group'; stB1.gid = 'G1'; stB1.sendTo = ''; stB1.chatDraftsBy = {}; stB1.chatText = '';
+    dock.paint();
+    const taAcc = panel.querySelector('#dk-chat-input');
+    taAcc.value = '账号A-G1草稿';
+    taAcc.dispatchEvent(new win.Event('input', { bubbles: true }));
+    const nsSelDraft = panel.querySelector('#dk-ns');
+    if (nsSelDraft) {
+      fetchOverride = (url, opts) => {
+        const s = String(url || '');
+        if (s.includes('group/accounts')) {
+          if (s.includes('ns=im-qqbot-3')) {
+            return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, groups: [{ gid: 'G3', name: '群3', lastAt: fakeNow }] }) });
+          }
+          return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, groups: [{ gid: 'G1', name: '群1', lastAt: fakeNow }, { gid: 'G2', name: '群2', lastAt: fakeNow }] }) });
+        }
+        const data = makeMockResponse(url, opts);
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) });
+      };
+      if (!Array.from(nsSelDraft.options).some((o) => o.value === 'im-qqbot-3')) {
+        const opt3 = win.document.createElement('option');
+        opt3.value = 'im-qqbot-3'; opt3.textContent = 'Bot3';
+        nsSelDraft.appendChild(opt3);
+      }
+      nsSelDraft.value = 'im-qqbot-3';
+      nsSelDraft.dispatchEvent(new win.Event('change', { bubbles: true }));
+      await flushMicrotasks(10);
+      assert.equal(panel.querySelector('#dk-chat-input').value, '', 'CR-v4-1: switching to account B clears A draft');
+      nsSelDraft.value = 'im-qqbot-2';
+      nsSelDraft.dispatchEvent(new win.Event('change', { bubbles: true }));
+      await flushMicrotasks(10);
+      assert.equal(stB1.gid, 'G1', 'CR-v4-1: returning to account A auto-selects G1');
+      assert.equal(panel.querySelector('#dk-chat-input').value, '账号A-G1草稿', 'CR-v4-1: returning to account A restores G1 draft after loadGroups');
+      fetchOverride = null;
+    }
+
+    // ② 异步上传期间切会话，附件必须落回发起会话 G1 的草稿，绝不污染新会话 C1
+    stB1.c2cs = [{ id: 'C1', name: '私聊1', lastSeen: fakeNow }];
+    dock.paint();
+    let releaseUploadA = null;
+    fetchOverride = (url, opts) => {
+      const s = String(url || '');
+      if (s.includes('chat/upload-raw')) {
+        return new Promise((resolve) => {
+          releaseUploadA = () => resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, path: 'D:/tmp/a.png' }) });
+        });
+      }
+      const data = makeMockResponse(url, opts);
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) });
+    };
+    const taUp1 = panel.querySelector('#dk-chat-input');
+    taUp1.value = 'A草稿';
+    taUp1.dispatchEvent(new win.Event('input', { bubbles: true }));
+    const dropEv1 = new win.Event('drop', { bubbles: true, cancelable: true });
+    dropEv1.dataTransfer = { files: [{ name: 'a.png', type: 'image/png', size: 100 }] };
+    taUp1.dispatchEvent(dropEv1);
+    await flushMicrotasks(4);
+    assert.ok(typeof releaseUploadA === 'function', 'CR-v4-2: upload-raw deferred captured');
+    // 上传期间切到 C1（v2 用侧栏，v1 用顶部 radio + 下拉）
+    const sideC1Up = panel.querySelector('#dk-chat-side-list button[data-cs-scope="c2c"][data-cs-id="C1"]');
+    if (sideC1Up) {
+      sideC1Up.click();
+    } else {
+      const c2cRad = panel.querySelector('input[name="dk-scope"][value="c2c"]');
+      c2cRad.checked = true;
+      c2cRad.dispatchEvent(new win.Event('change', { bubbles: true }));
+      await flushMicrotasks(4);
+      const c2cSel = panel.querySelector('#dk-c2c');
+      c2cSel.value = 'C1';
+      c2cSel.dispatchEvent(new win.Event('change', { bubbles: true }));
+    }
+    await flushMicrotasks(6);
+    assert.equal(panel.querySelector('#dk-chat-input').value, '', 'CR-v4-2: C1 starts with empty draft');
+    releaseUploadA();
+    await flushMicrotasks(8);
+    assert.equal(panel.querySelector('#dk-chat-input').value, '', 'CR-v4-2: completed G1 upload does NOT pollute C1 input');
+    assert.ok((stB1.chatDraftsBy['im-qqbot-2|group|G1'] || '').includes('[MEDIA:图片|D:/tmp/a.png]'), 'CR-v4-2: completed G1 upload saved into G1 draft');
+    // 切回 G1 应看到 A草稿 + 附件
+    const sideG1Up = panel.querySelector('#dk-chat-side-list button[data-cs-scope="group"][data-cs-id="G1"]');
+    if (sideG1Up) {
+      sideG1Up.click();
+    } else {
+      const gRad = panel.querySelector('input[name="dk-scope"][value="group"]');
+      gRad.checked = true;
+      gRad.dispatchEvent(new win.Event('change', { bubbles: true }));
+    }
+    await flushMicrotasks(6);
+    assert.equal(panel.querySelector('#dk-chat-input').value, 'A草稿\n[MEDIA:图片|D:/tmp/a.png]', 'CR-v4-2: returning to G1 shows G1 draft with uploaded attachment');
+    fetchOverride = null;
+
+    // ③ 隐藏 chat pane 期间同会话上传完成，切回后 DOM .value 与 state.chatText 一致
+    let releaseUploadB = null;
+    fetchOverride = (url, opts) => {
+      const s = String(url || '');
+      if (s.includes('chat/upload-raw')) {
+        return new Promise((resolve) => {
+          releaseUploadB = () => resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, path: 'D:/tmp/b.png' }) });
+        });
+      }
+      const data = makeMockResponse(url, opts);
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) });
+    };
+    const taUp2 = panel.querySelector('#dk-chat-input');
+    taUp2.value = '隐藏前文本';
+    taUp2.dispatchEvent(new win.Event('input', { bubbles: true }));
+    const dropEv2 = new win.Event('drop', { bubbles: true, cancelable: true });
+    dropEv2.dataTransfer = { files: [{ name: 'b.png', type: 'image/png', size: 100 }] };
+    taUp2.dispatchEvent(dropEv2);
+    await flushMicrotasks(4);
+    assert.ok(typeof releaseUploadB === 'function', 'CR-v4-3: hidden upload deferred captured');
+    panel.querySelector('.dk-tab button[data-t="roster"]').click();
+    await flushMicrotasks(4);
+    releaseUploadB();
+    await flushMicrotasks(8);
+    assert.equal(stB1._chatTextDirty, true, 'CR-v4-3: hidden chat upload leaves _chatTextDirty=true until visible');
+    panel.querySelector('.dk-tab button[data-t="chat"]').click();
+    await flushMicrotasks(6);
+    assert.equal(panel.querySelector('#dk-chat-input').value, '隐藏前文本\n[MEDIA:图片|D:/tmp/b.png]', 'CR-v4-3: returning to chat syncs hidden upload into #dk-chat-input DOM');
+    assert.equal(stB1._chatTextDirty, false, 'CR-v4-3: _chatTextDirty cleared after syncing visible DOM');
+    fetchOverride = null;
+
+    // ④ 隐藏期间 loadChatNewer 超出 CHAT_CAP（500），返回聊天页后「↓ 最新」按钮保持亮起
+    stB1.chatPeerKey = 'im-qqbot-2|group|G1';
+    stB1.chatItems = Array.from({ length: 500 }, (_, i) => ({ seq: i + 1, time: fakeNow - (500 - i) * 1000, role: 'user', sender: 'U', text: 'M' + i }));
+    stB1.chatOldest = 1; stB1.chatNewest = 500; stB1.chatHasNewer = false; stB1.chatBusy = '';
+    dock.paint();
+    let releaseCapNewer = null;
+    fetchOverride = (url, opts) => {
+      const s = String(url || '');
+      if (s.includes('chat/history') && s.includes('afterSeq=')) {
+        return new Promise((resolve) => {
+          releaseCapNewer = () => resolve({
+            ok: true, status: 200,
+            json: () => Promise.resolve({ ok: true, items: [{ seq: 501, time: fakeNow + 5000, role: 'user', sender: 'U', text: '超容量新消息' }], hasMore: false }),
+          });
+        });
+      }
+      const data = makeMockResponse(url, opts);
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(data) });
+    };
+    // 触发一次滚轮增量请求，然后在回包前切到 roster
+    const capBox = panel.querySelector('#dk-chat-box');
+    stB1.chatWheelAt = 0;
+    const whEv = new win.Event('wheel', { bubbles: true, cancelable: true });
+    whEv.deltaY = 120;
+    capBox.dispatchEvent(whEv);
+    await flushMicrotasks(4);
+    assert.ok(typeof releaseCapNewer === 'function', 'CR-v4-4: CHAT_CAP loadChatNewer captured');
+    panel.querySelector('.dk-tab button[data-t="roster"]').click();
+    await flushMicrotasks(4);
+    releaseCapNewer();
+    await flushMicrotasks(8);
+    assert.equal(stB1.chatHasNewer, true, 'CR-v4-4: hidden overflow sets chatHasNewer=true');
+    assert.equal(stB1._chatDirty, true, 'CR-v4-4: hidden overflow marks _chatDirty=true');
+    fetchOverride = null;
+    panel.querySelector('.dk-tab button[data-t="chat"]').click();
+    await flushMicrotasks(8);
+    assert.equal(panel.querySelector('#dk-jump-latest').classList.contains('on'), true, 'CR-v4-4: returning to chat keeps #dk-jump-latest visible when chatHasNewer=true');
+
     // M2 / M3: GalleryPage 长按 >800ms 不反向取消 + 切分组清空已选 + v1 不触发长按且单击开 Lightbox
     fetchOverride = (url, opts) => {
       const s = String(url || '');
