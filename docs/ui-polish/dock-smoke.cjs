@@ -1219,13 +1219,30 @@ async function run() {
       }
     }
 
-    // CR v2 Arch #1: 多媒体批次发送在途时，宽屏侧栏禁止切换目标 + 整批附件与尾随文本均锁定发起时的收件人快照
+    // CR v2 Arch #1 & #2 + Inline Major: 多媒体批次发送在途时，侧栏/顶部下拉均禁切 + #dk-chat-ins 禁用 + 收件人快照锁定 + 按会话隔离草稿
     panel.querySelector('.dk-tab button[data-t="chat"]').click();
     await flushMicrotasks(6);
-    stB1.groups = [{ gid: 'G1', name: '群1', lastAt: fakeNow }];
+    stB1.groups = [{ gid: 'G1', name: '群1', lastAt: fakeNow }, { gid: 'G2', name: '群2', lastAt: fakeNow }];
     stB1.c2cs = [{ id: 'C1', name: '私聊1', lastSeen: fakeNow }];
     stB1.sendScope = 'group'; stB1.gid = 'G1'; stB1.sendTo = '';
     dock.paint();
+    // Arch #1 (draft isolation): G1 写未发草稿 → 侧栏切 C1 应清空输入框，C1 写草稿切回 G1 还原 G1 草稿
+    const draftTa = panel.querySelector('#dk-chat-input');
+    draftTa.value = 'G1专属草稿';
+    draftTa.dispatchEvent(new win.Event('input', { bubbles: true }));
+    const sideC1Pre = panel.querySelector('#dk-chat-side-list button[data-cs-scope="c2c"][data-cs-id="C1"]');
+    if (sideC1Pre) {
+      sideC1Pre.click();
+      await flushMicrotasks(6);
+      assert.equal(panel.querySelector('#dk-chat-input').value, '', 'CR-v3-Arch1: switching G1->C1 via sidebar does NOT carry G1 draft into C1');
+      panel.querySelector('#dk-chat-input').value = 'C1专属草稿';
+      panel.querySelector('#dk-chat-input').dispatchEvent(new win.Event('input', { bubbles: true }));
+      const sideG1Back = panel.querySelector('#dk-chat-side-list button[data-cs-scope="group"][data-cs-id="G1"]');
+      assert.ok(sideG1Back, 'CR-v3-Arch1: G1 sidebar button exists');
+      sideG1Back.click();
+      await flushMicrotasks(6);
+      assert.equal(panel.querySelector('#dk-chat-input').value, 'G1专属草稿', 'CR-v3-Arch1: switching back to G1 restores G1 draft');
+    }
     const mediaSent = [];
     const textSent = [];
     let releaseMedia1 = null;
@@ -1255,12 +1272,21 @@ async function run() {
     await flushMicrotasks(6);
     assert.equal(mediaSent.length, 1, 'CR-v2-Arch1: first media POST dispatched');
     assert.ok(typeof releaseMedia1 === 'function', 'CR-v2-Arch1: first media POST held in flight');
+    assert.equal(panel.querySelector('#dk-chat-ins').disabled, true, 'CR-v3-Arch2: #dk-chat-ins disabled while batch sending');
     // 若在 v2 宽屏侧栏点击 C1，应被发送中守卫拦截
     const sideC1 = panel.querySelector('#dk-chat-side-list button[data-cs-scope="c2c"][data-cs-id="C1"]');
     if (sideC1) {
       sideC1.click();
       await flushMicrotasks(4);
       assert.equal(stB1.sendScope, 'group', 'CR-v2-Arch1: sidebar target click blocked while sending');
+    }
+    // 顶部 #dk-gid 下拉在发送中也应被拦截并还原为 G1
+    const chatTopGid = panel.querySelector('#dk-gid');
+    if (chatTopGid) {
+      chatTopGid.value = 'G2';
+      chatTopGid.dispatchEvent(new win.Event('change', { bubbles: true }));
+      assert.equal(stB1.gid, 'G1', 'CR-v3-Major: top #dk-gid switch blocked while sending');
+      assert.equal(chatTopGid.value, 'G1', 'CR-v3-Major: top #dk-gid control value restored to G1');
     }
     // 即使外部强改 state.sendScope/sendTo，第二张媒体和尾随文本仍必须发给发起时的快照 group:G1
     stB1.sendScope = 'c2c'; stB1.sendTo = 'C1';
@@ -1271,10 +1297,11 @@ async function run() {
     assert.equal(mediaSent[1].peerId, 'G1', 'CR-v2-Arch1: second media uses frozen G1 peerId');
     assert.equal(textSent.length, 1, 'CR-v2-Arch1: trailing text POST dispatched');
     assert.ok(textSent[0].url.includes('group/send') && textSent[0].body.gid === 'G1', 'CR-v2-Arch1: trailing text uses frozen group:G1 target');
+    assert.equal(panel.querySelector('#dk-chat-ins').disabled, false, 'CR-v3-Arch2: #dk-chat-ins re-enabled after send completes');
     stB1.sendScope = 'group'; stB1.gid = 'G1'; stB1.sendTo = '';
     fetchOverride = null;
 
-    // CR v2 Inline #5: 非底部阅读时增量 append 同步 __chatVer，切离再返回不跳回底部
+    // CR v2 Inline #5 + v3 复审: 非底部阅读时增量 append 同步 __chatVer，切离再返回不跳回底部，且旧锚点消费后不覆盖后续滚动
     stB1.chatPeerKey = ''; stB1.chatItems = []; stB1.chatOldest = 0; stB1.chatNewest = 0;
     let incStep = 0;
     fetchOverride = (url, opts) => {
@@ -1313,14 +1340,23 @@ async function run() {
     Object.defineProperty(readBox, 'scrollHeight', { value: 1200, configurable: true });
     Object.defineProperty(readBox, 'clientHeight', { value: 300, configurable: true });
     readBox.scrollTop = 180;
-    // 切走再切回（tabsHost 触发 loadChatNewer 增量到达）：阅读位置应保留在 180，不被重置到 1200
+    const incBefore = incStep;
+    // 切走再切回（tabsHost 触发 loadChatNewer 增量到达）：确认增量到达，阅读位置保留在 180，跳转按钮同步激活
     panel.querySelector('.dk-tab button[data-t="roster"]').click();
     await flushMicrotasks(4);
     panel.querySelector('.dk-tab button[data-t="chat"]').click();
     await flushMicrotasks(10);
     const readBoxAfter = panel.querySelector('#dk-chat-box');
+    assert.ok(incStep > incBefore, `CR-v3-I3: loadChatNewer incremented incStep (${incBefore} -> ${incStep})`);
+    assert.ok(stB1.chatItems.some((x) => x.seq === 21), 'CR-v3-I3: incremental item seq=21 merged into state.chatItems');
+    assert.ok(readBoxAfter.textContent.includes('增量消息1'), 'CR-v3-I3: incremental item rendered into #dk-chat-box DOM');
     assert.equal(readBoxAfter.scrollTop, 180, 'CR-v2-I5: returning to chat with incremental update preserves reading scrollTop');
     assert.equal(readBoxAfter.__chatVer, stB1._chatVer, 'CR-v2-I5: appendChatRows syncs __chatVer with state._chatVer');
+    assert.equal(panel.querySelector('#dk-jump-latest').classList.contains('on'), true, 'CR-v3-I4: hoisted syncJumpLatest activates #dk-jump-latest');
+    // 用户继续向下滚到 500 后普通重绘不得被旧锚点拉回 180
+    readBoxAfter.scrollTop = 500;
+    dock.paint();
+    assert.equal(panel.querySelector('#dk-chat-box').scrollTop, 500, 'CR-v3-I1: consumed reading anchor does NOT overwrite subsequent scrolling on paint');
     fetchOverride = null;
 
     // M2 / M3: GalleryPage 长按 >800ms 不反向取消 + 切分组清空已选 + v1 不触发长按且单击开 Lightbox

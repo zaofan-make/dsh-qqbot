@@ -2008,13 +2008,13 @@ window.__ModuleLoader__.load({
       var [box, setBox] = useState(null)
       var [imp, setImp] = useState(false)
       var gridRef = React.useRef(null)
-        var suppressRef = React.useRef(false)
+        var suppressIdRef = React.useRef(null)
         var suppressTimerRef = React.useRef(null)
         var [mq, setMq] = useState(null)
         var selDownRef = React.useRef(false)
         var lpTimerRef = React.useRef(null)
         var lpStartRef = React.useRef(null)
-        var lpFiredRef = React.useRef(false)
+        var lpFiredIdRef = React.useRef(null)
         function cancelLongPress() {
           if (lpTimerRef.current) { clearTimeout(lpTimerRef.current); lpTimerRef.current = null }
           lpStartRef.current = null
@@ -2028,13 +2028,13 @@ window.__ModuleLoader__.load({
           if (!e || e.pointerType !== 'touch') return
           try { if (e.target && e.target.closest && e.target.closest('input,button,a')) return } catch (eC) {}
           cancelLongPress()
-          lpFiredRef.current = false
+          lpFiredIdRef.current = null
           lpStartRef.current = { x: e.clientX || 0, y: e.clientY || 0, id: id }
           lpTimerRef.current = setTimeout(function () {
             lpTimerRef.current = null
             lpStartRef.current = null
-            lpFiredRef.current = true
-            suppressRef.current = true
+            lpFiredIdRef.current = id
+            suppressIdRef.current = id
             clearSuppressTimer()
             setSel(function (s) { return s.includes(id) ? s : s.concat(id) })
             try { if (navigator && typeof navigator.vibrate === 'function') navigator.vibrate(15) } catch (eV) {}
@@ -2048,21 +2048,21 @@ window.__ModuleLoader__.load({
         }
         function onCardPointerUp() {
           cancelLongPress()
-          if (lpFiredRef.current) {
-            // 将点击抑制窗口锚定在手势释放之后，避免按住超过 680ms 松手时 click 反向取消刚选中的卡片
-            suppressRef.current = true
+          if (lpFiredIdRef.current != null) {
+            // 将点击抑制窗口锚定在手势释放之后，且仅拦截被长按的那张卡片
+            suppressIdRef.current = lpFiredIdRef.current
             clearSuppressTimer()
             suppressTimerRef.current = setTimeout(function () {
               suppressTimerRef.current = null
-              suppressRef.current = false
-              lpFiredRef.current = false
+              suppressIdRef.current = null
+              lpFiredIdRef.current = null
             }, 350)
           }
         }
         function onCardPointerCancel() {
           cancelLongPress()
-          lpFiredRef.current = false
-          suppressRef.current = false
+          lpFiredIdRef.current = null
+          suppressIdRef.current = null
           clearSuppressTimer()
         }
 
@@ -2176,7 +2176,7 @@ window.__ModuleLoader__.load({
               onPointerUp: onCardPointerUp,
               onPointerCancel: onCardPointerCancel,
               onClick: function () {
-                if (suppressRef.current) { suppressRef.current = false; lpFiredRef.current = false; clearSuppressTimer(); return }
+                if (suppressIdRef.current != null && suppressIdRef.current === it.id) { suppressIdRef.current = null; lpFiredIdRef.current = null; clearSuppressTimer(); return }
                 if (QQS_V2 && sel.length > 0) { toggle(it.id); return }
                 setBox(it)
               },
@@ -4616,11 +4616,11 @@ var QQS_V2_CSS = [
   '#qqs-dock-panel .dk-vrow>.dk-item{min-height:0;height:100%;width:100%;box-sizing:border-box;padding-top:0;padding-bottom:0;align-items:center}',
   '@container (min-width:600px){',
   '#qqs-dock-panel .dk-pane[data-pane="chat"]:not([hidden]){display:grid;grid-template-columns:220px minmax(0,1fr);gap:10px;align-items:start}',
-  '#qqs-dock-panel .dk-chat-side{display:flex;flex-direction:column;gap:6px;max-height:56vh;border-right:1px solid var(--qqs-border-light);padding-right:8px;box-sizing:border-box}',
-  '#qqs-dock-panel .dk-chat-top-picker{display:none}',
+  '#qqs-dock-panel .dk-pane[data-pane="chat"]:not([hidden]) .dk-chat-side{display:flex;flex-direction:column;gap:6px;max-height:56vh;border-right:1px solid var(--qqs-border-light);padding-right:8px;box-sizing:border-box}',
+  '#qqs-dock-panel .dk-pane[data-pane="chat"]:not([hidden]) .dk-chat-top-picker{display:none}',
   '#qqs-dock-panel.dk-full .dk-pane[data-pane="chat"]:not([hidden]){display:grid;grid-template-columns:220px minmax(0,1fr);grid-template-rows:minmax(0,1fr);align-items:stretch;height:100%;overflow:hidden}',
-  '#qqs-dock-panel.dk-full .dk-chat-side{max-height:none;height:100%;min-height:0}',
-  '#qqs-dock-panel.dk-full .dk-chat-main{height:100%;min-height:0}',
+  '#qqs-dock-panel.dk-full .dk-pane[data-pane="chat"]:not([hidden]) .dk-chat-side{max-height:none;height:100%;min-height:0}',
+  '#qqs-dock-panel.dk-full .dk-pane[data-pane="chat"]:not([hidden]) .dk-chat-main{height:100%;min-height:0}',
   '}',
   // ⑬ P2-5：图库触控多选态/吸顶操作栏 + 全局触控长按 title 提示气泡
   '.qqs-card-on{outline:2px solid var(--qqs-primary)!important;outline-offset:-1px}',
@@ -5514,6 +5514,29 @@ function ensureV2Css() {
         var pid = sc === 'c2c' ? (state.sendTo || '') : (state.gid || '')
         return (state.ns || '') + '|' + sc + '|' + pid
       }
+      function isChatSendingNow() {
+        return state.chatBusy === 'send' || state._chatSending === true
+      }
+      function switchChatDraft(oldKey, newKey) {
+        if (oldKey === newKey) return
+        if (!state.chatDraftsBy) state.chatDraftsBy = {}
+        if (oldKey) {
+          if (state.chatText) state.chatDraftsBy[oldKey] = state.chatText
+          else delete state.chatDraftsBy[oldKey]
+        }
+        state.chatText = (newKey && state.chatDraftsBy[newKey]) ? state.chatDraftsBy[newKey] : ''
+        state._chatClearedBySend = true
+        if (typeof renderChatInput === 'function') renderChatInput()
+      }
+      function syncJumpLatest(b) {
+        try {
+          if (!panel || !b) return
+          var jb = panel.querySelector('#dk-jump-latest')
+          if (!jb) return
+          if (state.chatHasNewer || (b.scrollHeight - b.scrollTop - b.clientHeight) > 40) jb.classList.add('on')
+          else jb.classList.remove('on')
+        } catch (e) { /* ignore */ }
+      }
       var _chatReqSeq = 0
       function invalidateChat() {
         _chatReqSeq += 1
@@ -5524,7 +5547,7 @@ function ensureV2Css() {
         state.chatHasNewer = false
         state.chatErr = ''
         state.chatErrObj = null
-        state.chatBusy = ''
+        if (state.chatBusy !== 'send') state.chatBusy = ''
         state.chatPeerKey = ''
         state._chatDirty = true
         state._chatVer = (state._chatVer || 0) + 1
@@ -5537,7 +5560,7 @@ function ensureV2Css() {
         var ni = fh.querySelector('#dk-bindname')
         if (ni && ni.value !== (state.bindName || '')) ni.value = state.bindName || ''
       }
-      var state = { ns: '', accts: [], gid: '', groups: [], tab: 'chat', sendScope: 'group', sendTo: '', sendName: '', sendText: '', insertCtx: true, targetQ: '', chatSideQ: '', c2cs: [], joins: null, mutes: null, members: null, memberQ: '', muteSecs: '60', muteSecsBy: {}, bindGid: '', bindName: '', msg: '', busy: '', wantPeer: null, lookedUp: false, detected: null, detectedHit: null, chatItems: [], chatMore: false, chatBusy: '', chatErr: '', chatOldest: 0, chatNewest: 0, chatPeerKey: '', _chatDirty: false, _chatVer: 0, _chatSending: false, _chatSendLabel: '', _chatClearedBySend: false, chatText: '', chatIns: true, outMode: '', outRev: undefined, bpEvents: [], bpSel: null, bpDraft: null, bpExt: null, bpExtBusy: '', bpReq: '', bpReqHint: '', bpSrcText: null, bpSrcPath: '', rosterSel: {}, rosterScope: 'all', rosterQ: '', hubSid: '', hubRev: undefined, hubBusy: '', hubMsg: '', gaEnabled: false, gaPoll: false, gaPollWake: true, gaHubNotify: true, gaNotifyGroup: true, gaInterval: 5, gaMinCount: 1, gaMsg: '', gaBusy: '', bcDraft: null, bcTasks: null, cardMd: '', cardBtns: '', cardGid: '', cardBusy: '', cardQ: '', tgGroups: [], tgCur: '', hammerSub: 'mute', arOn: false, arMode: 'keep', arKws: '', arKinds: [], arMute: 0, arDry: false, arMsg: '', qunLogged: null, qunUin: '', qunGroups: [], qunGc: '', qunKw: '', qunMembers: [], qunCount: 0, qunQr: false, qunMsg: '', qunBusy: false, qunLoading: false }
+      var state = { ns: '', accts: [], gid: '', groups: [], tab: 'chat', sendScope: 'group', sendTo: '', sendName: '', sendText: '', insertCtx: true, targetQ: '', chatSideQ: '', c2cs: [], joins: null, mutes: null, members: null, memberQ: '', muteSecs: '60', muteSecsBy: {}, bindGid: '', bindName: '', msg: '', busy: '', wantPeer: null, lookedUp: false, detected: null, detectedHit: null, chatItems: [], chatMore: false, chatBusy: '', chatErr: '', chatOldest: 0, chatNewest: 0, chatPeerKey: '', _chatDirty: false, _chatVer: 0, _chatSending: false, _chatSendLabel: '', _chatClearedBySend: false, chatText: '', chatDraftsBy: {}, chatIns: true, outMode: '', outRev: undefined, bpEvents: [], bpSel: null, bpDraft: null, bpExt: null, bpExtBusy: '', bpReq: '', bpReqHint: '', bpSrcText: null, bpSrcPath: '', rosterSel: {}, rosterScope: 'all', rosterQ: '', hubSid: '', hubRev: undefined, hubBusy: '', hubMsg: '', gaEnabled: false, gaPoll: false, gaPollWake: true, gaHubNotify: true, gaNotifyGroup: true, gaInterval: 5, gaMinCount: 1, gaMsg: '', gaBusy: '', bcDraft: null, bcTasks: null, cardMd: '', cardBtns: '', cardGid: '', cardBusy: '', cardQ: '', tgGroups: [], tgCur: '', hammerSub: 'mute', arOn: false, arMode: 'keep', arKws: '', arKinds: [], arMute: 0, arDry: false, arMsg: '', qunLogged: null, qunUin: '', qunGroups: [], qunGc: '', qunKw: '', qunMembers: [], qunCount: 0, qunQr: false, qunMsg: '', qunBusy: false, qunLoading: false }
       // ★ 2026-10-27：把 state 暴露到 window —— 模块级的 mountDockCard 拿不到这个闭包变量，
       //   扩展卡片要读当前 ns / gid 只能从这里取。
       try { window.__qqsDockState = state } catch (e) { /* ignore */ }
@@ -7698,12 +7721,19 @@ function ensureV2Css() {
         if (fb) fb.onclick = function (e) { e.stopPropagation(); var fs = panel.classList.toggle('dk-full'); fb.textContent = fs ? '🗗' : '⛶'; setTimeout(layoutPanel, 0) }
         h.querySelector('#dk-close').onclick = function () { closePanel(); ball.style.display = 'block' }
         h.querySelector('#dk-ns').onchange = function (e) {
+          if (isChatSendingNow()) {
+            e.target.value = state.ns || ''
+            flashStatus('正在发送中，请等待发送完成后再切换账号')
+            return
+          }
+          var prevKeyNs = curChatPeerKey()
           apiClearCache()
           _mutesReqSeq += 1
           state.membersLoading = false
           state.bcTasks = null; state.bcTasksNs = e.target.value || ''; state.bcDraft = null
           state.ns = e.target.value; state.gid = ''; state.sendTo = ''; state.sendName = ''; state.wantPeer = null; state.msg = ''
           state.memberQ = ''; state.muteSecsBy = {}; state.bindGid = ''; state.bindName = ''
+          switchChatDraft(prevKeyNs, curChatPeerKey())
           invalidateChat(); syncFooterInputs()
           // ★ 2026-12-14 复审修（兔子 Major #1）：切账号必须清掉**命中归属**和 sp 状态 ——
           //   否则拿 B 的 appId 拼 A 的 peerId，保存会写进 B 的文件。
@@ -8684,8 +8714,10 @@ function ensureV2Css() {
             pane.setAttribute('data-pane', curTab)
             panesHost.appendChild(pane)
           }
+          var paneActivated = false
           if (pane.hidden) {
             pane.hidden = false
+            paneActivated = true
             pane.querySelectorAll('[data-stash-id]').forEach(function (n) {
               n.id = n.getAttribute('data-stash-id')
               n.removeAttribute('data-stash-id')
@@ -8698,8 +8730,9 @@ function ensureV2Css() {
           _activePane = pane
           var isExtTab = curTab.indexOf('ext:') === 0
           if (isExtTab) {
-            // 纳入当前会话坐标（sid + peerKey），同会话切页签保活 Shadow DOM，同账号切会话时重新挂载同步 dock.peer
-            var extKey = curTab + '@' + (state.ns || '') + '|' + ((state.detected && state.detected.sid) || '') + '|' + curChatPeerKey()
+            // 纳入当前会话坐标（sid + detectedHit + peerKey），同会话切页签保活 Shadow DOM，会话/命中变化时重新挂载同步 dock.peer
+            var hitKey = state.detectedHit ? ((state.detectedHit.scope || '') + ':' + (state.detectedHit.peerId || '')) : ''
+            var extKey = curTab + '@' + (state.ns || '') + '|' + ((state.detected && state.detected.sid) || '') + '|' + hitKey + '|' + curChatPeerKey()
             if (pane.__extKey !== extKey || !pane.querySelector('#qqs-dock-ext-host')) {
               pane.innerHTML = body
               pane.__extKey = extKey
@@ -8798,9 +8831,13 @@ function ensureV2Css() {
           }
           var cboxNow = qPane('#dk-chat-box')
           var sameRenderedPeer = !!(cboxNow && cboxNow.__chatKey && cboxNow.__chatKey === curChatPeerKey())
-          var restoreReadingTop = !state._chatWantBottom && sameRenderedPeer && _activePane && _activePane.__chatAtBottom === false && typeof _activePane.__chatSavedTop === 'number'
+          var restoreReadingTop = paneActivated && !state._chatWantBottom && sameRenderedPeer && _activePane && _activePane.__chatAtBottom === false && typeof _activePane.__chatSavedTop === 'number'
             ? _activePane.__chatSavedTop
             : null
+          if (paneActivated && _activePane) {
+            delete _activePane.__chatSavedTop
+            delete _activePane.__chatAtBottom
+          }
           if (paneRebuilt || !usePanes || !cboxNow || state._chatDirty || cboxNow.__chatVer !== state._chatVer || cboxNow.__chatKey !== curChatPeerKey()) {
             if (restoreReadingTop != null && !paneRebuilt && usePanes && state.chatItems && state.chatItems.length > 0) {
               renderChatList(null, { keepTop: restoreReadingTop })
@@ -8809,7 +8846,7 @@ function ensureV2Css() {
             }
           } else if (restoreReadingTop != null && cboxNow) {
             cboxNow.scrollTop = Math.min(restoreReadingTop, Math.max(0, cboxNow.scrollHeight - cboxNow.clientHeight))
-            try { syncJumpLatest(cboxNow) } catch (eS) {}
+            syncJumpLatest(cboxNow)
           }
           if (typeof renderChatSide === 'function') renderChatSide()
         }
@@ -9978,11 +10015,20 @@ function ensureV2Css() {
         })
         var gsel = qPane('#dk-gid')
         if (gsel) gsel.onchange = function (e) {
+          if (state.tab === 'chat' && isChatSendingNow()) {
+            e.target.value = state.gid || ''
+            flashStatus('正在发送中，请等待发送完成后再切换会话')
+            return
+          }
+          var prevKeyG = curChatPeerKey()
           var prevG = state.gid
           state.gid = e.target.value; state.msg = ''
           if (state.gid !== prevG) {
             state.memberQ = ''; state.muteSecsBy = {}
-            if (state.sendScope !== 'c2c') invalidateChat()
+            if (state.sendScope !== 'c2c') {
+              switchChatDraft(prevKeyG, curChatPeerKey())
+              invalidateChat()
+            }
           }
           if (state.tab === 'join') loadJoins(); else if (state.tab === 'mute') loadMutes()
           else if (state.tab === 'chat') { paintBodyNow(); loadChat(true) }
@@ -9991,8 +10037,15 @@ function ensureV2Css() {
         var rads = qPaneAll('input[name="dk-scope"]')
         rads.forEach(function (r) {
           r.onchange = function () {
+            if (state.tab === 'chat' && isChatSendingNow()) {
+              rads.forEach(function (x) { x.checked = (x.value === (state.sendScope === 'c2c' ? 'c2c' : 'group')) })
+              flashStatus('正在发送中，请等待发送完成后再切换会话')
+              return
+            }
+            var prevKeyS = curChatPeerKey()
             state.sendScope = r.value; state.msg = ''
             if (r.value !== 'c2c') state.sendTo = ''
+            switchChatDraft(prevKeyS, curChatPeerKey())
             invalidateChat()
             if (state.tab === 'chat') { paintBodyNow(); loadChat(true) }
             else paintBody()
@@ -10000,7 +10053,14 @@ function ensureV2Css() {
         })
         var c2c = qPane('#dk-c2c')
         if (c2c) c2c.onchange = function (e) {
+          if (state.tab === 'chat' && isChatSendingNow()) {
+            e.target.value = state.sendTo || ''
+            flashStatus('正在发送中，请等待发送完成后再切换会话')
+            return
+          }
+          var prevKeyC = curChatPeerKey()
           state.sendTo = e.target.value; state.msg = ''
+          switchChatDraft(prevKeyC, curChatPeerKey())
           invalidateChat()
           if (state.tab === 'chat') { paintBodyNow(); loadChat(true) }
           else paintBody()
@@ -10043,14 +10103,6 @@ function ensureV2Css() {
           if (b) { b.scrollTop = b.scrollHeight }
           if (state.tab === 'chat' && !state.chatBusy) { try { loadChatNewer() } catch (e) { /* 还没加载过也没关系 */ } }
         }
-        var syncJumpLatest = function (b) {
-          try {
-            var jb = panel.querySelector('#dk-jump-latest')
-            if (!jb || !b) return
-            if (state.chatHasNewer || (b.scrollHeight - b.scrollTop - b.clientHeight) > 40) jb.classList.add('on')
-            else jb.classList.remove('on')
-          } catch (e) { /* ignore */ }
-        }
         if (cbox) cbox.onscroll = function () {
           // ⚠️ 必须放在下面的 early return **之前** —— 否则 tab 不是 chat / 加载中就永远不显示按钮
           syncJumpLatest(cbox)
@@ -10078,6 +10130,12 @@ function ensureV2Css() {
         if (cinput) {
           cinput.oninput = function (e) {
             state.chatText = e.target.value
+            if (!state.chatDraftsBy) state.chatDraftsBy = {}
+            var ck = curChatPeerKey()
+            if (ck) {
+              if (state.chatText) state.chatDraftsBy[ck] = state.chatText
+              else delete state.chatDraftsBy[ck]
+            }
             var n = panel.querySelector('#dk-chat-cnt'); if (n) n.textContent = state.chatText.length + '/2000'
             if (state.sendScope !== 'c2c') chatAtScan() // 输入 @ 弹成员候选
           }
@@ -10545,7 +10603,7 @@ function ensureV2Css() {
         }
         renderChatList() // 立即显示加载态
         var peerId = state.sendScope === 'c2c' ? state.sendTo : state.gid
-        if (mode === 'init') state._chatWantBottom = true
+        if (reset) state._chatWantBottom = true
         var q = 'ns=' + encodeURIComponent(state.ns) + '&scope=' + state.sendScope + '&peerId=' + encodeURIComponent(peerId) + '&limit=50'
         if (mode === 'more' && state.chatOldest > 0) q += '&beforeSeq=' + state.chatOldest
         apiR('chat/history', q, { ttl: 0 }).then(function (r) {
@@ -10894,7 +10952,7 @@ function ensureV2Css() {
           var reachedTail = d.hasMore !== true && rawItems.length < 100
           if (fresh.length) {
             var boxNow = document.getElementById('dk-chat-box')
-            var atBottom = !boxNow || (boxNow.scrollHeight - boxNow.scrollTop - boxNow.clientHeight) <= 40
+            var atBottom = !!boxNow && (boxNow.scrollHeight - boxNow.scrollTop - boxNow.clientHeight) <= 40
             if (state.chatItems.length + fresh.length > CHAT_CAP) {
               if (!atBottom) {
                 // 只要用户不在底部，无论 chatHasNewer 是否已为 true 都保护当前阅读位置，仅提示「↓ 最新」
@@ -11086,7 +11144,7 @@ function ensureV2Css() {
         base = base.replace(/[?&#].*$/, '')
         return base || '媒体'
       }
-      // 发送中 UI: 禁用发送按钮/输入框(防连点重复发送), 按钮显示进度；同步记录状态供隐藏 pane 切回时恢复
+      // 发送中 UI: 禁用发送按钮/输入框/记入上下文开关(防连点与批次进行中误导切换), 按钮显示进度；同步记录状态供隐藏 pane 切回时恢复
       function setSending(on, label) {
         state._chatSending = !!on
         state._chatSendLabel = on ? (label || '发送中…') : ''
@@ -11094,6 +11152,8 @@ function ensureV2Css() {
         if (btn) { btn.disabled = !!on; btn.textContent = on ? (label || '发送中…') : '发送' }
         var ta = document.getElementById('dk-chat-input')
         if (ta) ta.disabled = !!on
+        var insBtn = document.getElementById('dk-chat-ins')
+        if (insBtn) insBtn.disabled = !!on
       }
       // 依次发送媒体列表, 全部成功后清空输入并刷新; 部分失败即停并提示（整批绑定发起时收件人快照）
       function chatSendMediaSeq(list, onDone, targetSnap) {
@@ -11110,13 +11170,19 @@ function ensureV2Css() {
           setChatStatus('正在发送' + chatKindLbl(list[i].kind) + ' ' + (i + 1) + '/' + list.length + '…(完成前勿再点发送)')
           chatSendMediaOne(list[i].kind, list[i].src, snap).then(function (d) {
             if (!d || !d.ok) {
-              state.chatBusy = ''; setSending(false)
+              if (state.chatBusy === 'send') state.chatBusy = ''
+              setSending(false)
               flashStatus('发送失败: ' + ((d && (d.msg || d.error)) || '未知') + '(输入已保留, 可改后重发)', 6000)
               return
             }
             i++
             if (i >= list.length) {
-              state.chatText = ''; state._chatClearedBySend = true; renderChatInput(); state.chatBusy = ''; setSending(false)
+              if (state.chatDraftsBy && snap.peerKey) delete state.chatDraftsBy[snap.peerKey]
+              if (snap.peerKey === curChatPeerKey()) {
+                state.chatText = ''; state._chatClearedBySend = true; renderChatInput()
+              }
+              if (state.chatBusy === 'send') state.chatBusy = ''
+              setSending(false)
               flashStatus('已发送 ' + chatKindLbl(list[0].kind) + (list.length > 1 ? ' ×' + list.length : '') + ' ✓')
               if (onDone) onDone(snap)
               if (!state.chatBusy && snap.peerKey === curChatPeerKey()) loadChat(true)
@@ -11164,9 +11230,16 @@ function ensureV2Css() {
         if (snap.scope === 'c2c') body.openid = snap.peerId
         else body.gid = snap.peerId
         apiPost(snap.scope === 'c2c' ? 'chat/send' : 'group/send', body).then(function (d) {
-          state.chatBusy = ''
+          if (state.chatBusy === 'send') state.chatBusy = ''
           setSending(false)
-          if (d && d.ok) { state.chatText = ''; state._chatClearedBySend = true; renderChatInput(); flashStatus(d.msg || '已发送 ✓'); if (snap.peerKey === curChatPeerKey()) loadChat(true) }
+          if (d && d.ok) {
+            if (state.chatDraftsBy && snap.peerKey) delete state.chatDraftsBy[snap.peerKey]
+            if (snap.peerKey === curChatPeerKey()) {
+              state.chatText = ''; state._chatClearedBySend = true; renderChatInput()
+            }
+            flashStatus(d.msg || '已发送 ✓')
+            if (snap.peerKey === curChatPeerKey()) loadChat(true)
+          }
           else flashStatus((d && (d.msg || (d.err && d.err.human) || d.error)) || '发送结果未知', 6000)
         })
       }
@@ -11310,10 +11383,11 @@ function ensureV2Css() {
           box.addEventListener('click', function (e) {
             var btn = e.target && e.target.closest ? e.target.closest('button[data-cs-id]') : null
             if (!btn) return
-            if (state.chatBusy === 'send' || state._chatSending) {
+            if (isChatSendingNow()) {
               flashStatus('正在发送中，请等待发送完成后再切换会话')
               return
             }
+            var prevKeySide = curChatPeerKey()
             var sc = btn.getAttribute('data-cs-scope') || 'group'
             var id = btn.getAttribute('data-cs-id') || ''
             if (!id) return
@@ -11323,6 +11397,7 @@ function ensureV2Css() {
             else state.gid = id
             state.msg = ''
             if (changed) {
+              switchChatDraft(prevKeySide, curChatPeerKey())
               invalidateChat()
               paintBodyNow()
               loadChat(true)
@@ -11592,7 +11667,10 @@ function ensureV2Css() {
           syncFooterInputs()
           state.bcTasks = null; state.bcTasksNs = state.ns || ''; state.bcDraft = null
         }
-        if (prevPeerKey !== curChatPeerKey()) invalidateChat()
+        if (prevPeerKey !== curChatPeerKey()) {
+          switchChatDraft(prevPeerKey, curChatPeerKey())
+          invalidateChat()
+        }
         refreshAll(); paintHead(); paintDetect()
         // ★ 复审 C（补完）：ns 到这里才确定下来。首次 loadVisibility() 是在挂载时发的，
         //   那时 state.ns 还是 ''，多账号会读成主实例的可见性。
