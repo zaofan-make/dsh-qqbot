@@ -801,6 +801,10 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
 
       // 10. 冷却调度（群聊 freeIntervalSec/mentionIntervalSec + 私聊 directIntervalSec；带未回复自动回滚 qqCooldownRollback）
       async (c, next) => {
+        if ((config.outboundMode || 'adaptive') === 'nothink') {
+          await next();
+          return;
+        }
         const st = c.state as {
           mention?: { wasMentioned?: boolean };
           qqInboundForceWake?: boolean;

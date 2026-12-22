@@ -936,7 +936,11 @@ export async function handleInbound(
                 try { buf = readFileSync(localP); } catch { buf = undefined; }
               }
             }
-            if (!buf || buf.length === 0) {
+            if (
+              (!buf || buf.length === 0)
+              && (config as { transport?: string }).transport !== 'official-im'
+              && !(msg as { platformRef?: unknown }).platformRef
+            ) {
               buf = await fetchImageBuffer(firstImg);
             }
             if (buf && buf.length > 0) {

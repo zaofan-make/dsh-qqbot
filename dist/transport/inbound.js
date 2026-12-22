@@ -823,7 +823,9 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
                                     }
                                 }
                             }
-                            if (!buf || buf.length === 0) {
+                            if ((!buf || buf.length === 0)
+                                && config.transport !== 'official-im'
+                                && !msg.platformRef) {
                                 buf = await fetchImageBuffer(firstImg);
                             }
                             if (buf && buf.length > 0) {

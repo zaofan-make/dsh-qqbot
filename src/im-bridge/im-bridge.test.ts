@@ -2223,4 +2223,76 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
 
     await handle.dispose();
   });
+
+  it('P1-v3-3: official IM never invokes external HTTPS fetchImageBuffer in prefetch OR value-gate when readFile fails', async () => {
+    const host = createMockHost();
+    const { agents } = createMockAgents();
+    const logger = createLogger();
+    const readFile = vi.fn(async () => ({ skipped: 'unavailable' }));
+    host.services.set('im', {
+      media: { readFile },
+      send: vi.fn(async () => ({ status: 'confirmed' as const })),
+      sendMarkdown: vi.fn(async () => ({ status: 'confirmed' as const })),
+    } satisfies ImServiceLike);
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      throw new Error('SSRF regression: external fetch must not be called for official IM');
+    });
+
+    try {
+      const cfg = {
+        ...createBaseConfig(tmpDir, {
+          requireMention: false,
+          behavior: {
+            freeIntervalSec: 0,
+            mentionIntervalSec: 0,
+            directIntervalSec: 0,
+            debounce: { enabled: false, silenceSec: 3, maxMsgs: 10, mentionDelayed: true, busySendMode: 'queue' },
+          },
+          localModel: {
+            enabled: true,
+            valueGate: 'block',
+            valueMinScore: 0.99,
+            lexicalFallback: true,
+            modelDir: join(tmpDir, 'no-onnx-model'),
+          },
+        } as Partial<ImQQBotConfig>),
+        transport: 'official-im',
+        platform: 'telegram',
+        officialSatoriId: 'telegram:bot_ssrf_guard',
+        settingsNs: 'im-qqbot-tg-ssrf',
+      } as unknown as ImQQBotConfig;
+
+      const handle = installOfficialImBridge(host.ctx, agents, cfg, logger, {
+        claimsOverride: ['telegram:bot_ssrf_guard'],
+        ownedByInstance: true,
+      });
+      const fallback = vi.fn(async (): Promise<ImOutcomeLike> => ({ kind: 'ignored' }));
+
+      await host.waterfall('im/message', makeImEvent({
+        botId: 'telegram:bot_ssrf_guard',
+        chatId: 'tg_grp_ssrf',
+        chatType: 'group',
+        seq: 12,
+        text: '看图',
+        mentions: { self: false, all: false },
+        addressed: false,
+        content: {
+          type: 'message',
+          attrs: {},
+          children: [
+            { type: 'text', attrs: { content: '看图' }, children: [] },
+            { type: 'img', attrs: { src: 'https://169.254.169.254/latest/meta-data/img.png', alt: 'probe.png' }, children: [] },
+          ],
+        },
+      }), fallback);
+
+      expect(readFile).toHaveBeenCalledTimes(1);
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      await handle.dispose();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });

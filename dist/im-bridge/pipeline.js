@@ -684,6 +684,10 @@ export function createOfficialImPipeline(opts) {
             },
             // 10. 冷却调度（群聊 freeIntervalSec/mentionIntervalSec + 私聊 directIntervalSec；带未回复自动回滚 qqCooldownRollback）
             async (c, next) => {
+                if ((config.outboundMode || 'adaptive') === 'nothink') {
+                    await next();
+                    return;
+                }
                 const st = c.state;
                 if (st.qqInboundForceWake === true) {
                     await next();
