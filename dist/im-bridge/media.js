@@ -14,7 +14,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
 import { rename, unlink, writeFile } from 'node:fs/promises';
-import { basename, extname, join } from 'node:path';
+import { basename, dirname, extname, join } from 'node:path';
 import { dataRootOf, stickerDirOf } from '../gateway/data-root.js';
 import { rememberImagePath } from '../features/image-path-cache.js';
 import { recordImageUrl } from '../features/image-url-ledger.js';
@@ -27,6 +27,7 @@ const MEDIA_READ_TIMEOUT_MS = 15_000;
 const MAX_CANDIDATES = 500;
 const MAX_TRASH = 800;
 const MAX_ATTACH_DIR_FILES = 200;
+const ATTACH_PRUNE_MIN_AGE_MS = 5 * 60_000;
 const MAX_FILENAME_UTF8_BYTES = 120;
 function sniffImageExtAndMime(buf) {
     if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
@@ -72,12 +73,13 @@ function sanitizeFilename(raw, fallback) {
     const finalName = `${out || 'file'}${ext}`;
     return Buffer.byteLength(finalName, 'utf8') <= MAX_FILENAME_UTF8_BYTES ? finalName : fallback;
 }
-/** 轻量滚动清理受控附件目录，防止长期运行后磁盘无限增长 */
+/** 轻量滚动清理受控附件目录（仅跳过 .tmp- 前缀原子写临时文件，且保护 5 分钟内新文件防影响在途防抖窗口） */
 async function pruneAttachDir(attachDir, maxFiles = MAX_ATTACH_DIR_FILES) {
     try {
-        const names = readdirSync(attachDir).filter((n) => !n.includes('.tmp-'));
+        const names = readdirSync(attachDir).filter((n) => !n.startsWith('.tmp-'));
         if (names.length <= maxFiles)
             return;
+        const now = Date.now();
         const entries = [];
         for (const n of names) {
             const full = join(attachDir, n);
@@ -92,9 +94,15 @@ async function pruneAttachDir(attachDir, maxFiles = MAX_ATTACH_DIR_FILES) {
             return;
         entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
         const excess = entries.length - maxFiles;
-        for (let i = 0; i < excess; i += 1) {
+        let deleted = 0;
+        for (const e of entries) {
+            if (deleted >= excess)
+                break;
+            if (now - e.mtimeMs < ATTACH_PRUNE_MIN_AGE_MS)
+                continue;
             try {
-                await unlink(entries[i].path);
+                await unlink(e.path);
+                deleted += 1;
             }
             catch { /* ignore */ }
         }
@@ -127,7 +135,7 @@ function decodeInlineDataUrl(src) {
     }
 }
 async function writeAtomicFile(dest, buf) {
-    const tmp = `${dest}.tmp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const tmp = join(dirname(dest), `.tmp-${Date.now()}-${randomBytes(3).toString('hex')}-${basename(dest)}`);
     try {
         await writeFile(tmp, buf);
         await rename(tmp, dest);

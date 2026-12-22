@@ -50,8 +50,6 @@ interface DebounceEntry {
      */
     silentOnly?: boolean;
     silentOnlyReason?: string;
-    /** 可选：若本批次经 flush 交 handleInbound 后未被消费（如被低分/冷却拦截），回调上游恢复暂存队列 */
-    onPendingSilentRestore?: () => void;
 }
 /** 窗口条目与 store 历史合并后的一条（`wasMentioned` = 这条**到底算不算被 @**） */
 export interface MergedWindowItem {

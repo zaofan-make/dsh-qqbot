@@ -23,6 +23,7 @@ import { createValueScorer, appendScoreLog, OTHER_MENTION_PENALTY } from '../fea
 import { getStickerStore, computeDHash } from '../features/sticker-store.js';
 import { lookupImagePath, rememberImagePath } from '../features/image-path-cache.js';
 import { aggKeyOf, pendingAggImages, pushAggImage, buildAggregateBlocks, prepareAggregateBlocks } from '../features/image-aggregate.js';
+import { enqueuePendingSilent, formatPendingSilentLine, formatPendingSilentPrefix, restorePendingSilent, takePendingSilent, } from '../features/pending-silent.js';
 import { noteSegmentScore } from '../features/segment-score.js';
 import { extractFaceImageUrls, slimQuoteText } from './quote-text.js';
 import { lookupMsgContent, rememberMsgContent } from './msg-content-cache.js';
@@ -329,34 +330,37 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
     // ★ Batch 3.6：预检下载的字节**留给下游复用** —— 下面"价值闸门"那段还会查一次图库，
     //   没有这条就会对同一个 URL 再 `fetchImageBuffer` 一次（同一条消息白下两遍）。
     let prefetchedImage;
-    try {
-        const _imgUrls = [];
-        for (const _a of (Array.isArray(msg.attachments) ? msg.attachments : [])) {
-            const _u = String(_a?.url ?? '').trim();
-            const _ct = String(_a?.content_type ?? '').toLowerCase();
-            if (_u && /image/.test(_ct) && !_imgUrls.includes(_u))
-                _imgUrls.push(_u);
-        }
-        const _first = _imgUrls[0];
-        if (_first && !lookupImagePath(_first, logger)) {
-            const _store = getStickerStore(stickerDirOf(config));
-            const _buf = await fetchImageBuffer(_first);
-            if (_buf && _buf.length > 0) {
-                const _id = createHash('sha1').update(_buf).digest('hex').slice(0, 12);
-                prefetchedImage = { url: _first, buf: _buf, sha1: _id };
-                const _hit = _store.get(_id);
-                if (_hit?.id) {
-                    const _p = _store.pathOf(_hit.id);
-                    if (_p) {
-                        rememberImagePath(_first, _p);
-                        logger.info(`[img-path] 预检命中，本条消息将带本地路径: ${_p}`);
+    // 官方 IM 渠道的入站媒体一律由连接器受控通道（im.media.readFile）拉取，绝不让插件进程直连任意外部 HTTPS URL（防 SSRF）
+    if (config.transport !== 'official-im' && !msg.platformRef) {
+        try {
+            const _imgUrls = [];
+            for (const _a of (Array.isArray(msg.attachments) ? msg.attachments : [])) {
+                const _u = String(_a?.url ?? '').trim();
+                const _ct = String(_a?.content_type ?? '').toLowerCase();
+                if (_u && /image/.test(_ct) && !_imgUrls.includes(_u))
+                    _imgUrls.push(_u);
+            }
+            const _first = _imgUrls[0];
+            if (_first && !lookupImagePath(_first, logger)) {
+                const _store = getStickerStore(stickerDirOf(config));
+                const _buf = await fetchImageBuffer(_first);
+                if (_buf && _buf.length > 0) {
+                    const _id = createHash('sha1').update(_buf).digest('hex').slice(0, 12);
+                    prefetchedImage = { url: _first, buf: _buf, sha1: _id };
+                    const _hit = _store.get(_id);
+                    if (_hit?.id) {
+                        const _p = _store.pathOf(_hit.id);
+                        if (_p) {
+                            rememberImagePath(_first, _p);
+                            logger.info(`[img-path] 预检命中，本条消息将带本地路径: ${_p}`);
+                        }
                     }
                 }
             }
         }
-    }
-    catch (e) {
-        logger.warn(`im-qqbot: 拼消息前的图片预检失败(不影响主流程): ${e instanceof Error ? e.message : String(e)}`);
+        catch (e) {
+            logger.warn(`im-qqbot: 拼消息前的图片预检失败(不影响主流程): ${e instanceof Error ? e.message : String(e)}`);
+        }
     }
     // ── 图片聚合：把本条消息里**已落地到本地**的图片塞进环形缓冲（issue #40, 2026-11-06）──
     //   放在这里的理由：前面那次预检已经把 URL→本地路径 的缓存填好了，此刻才查得到路径。
@@ -627,933 +631,978 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
     catch (err) {
         logger.debug(`ensureGroupRules error: ${err instanceof Error ? err.message : String(err)}`);
     }
-    // ── 构建 UserMessage → followup / (nothink) append 不唤醒 ──
-    // ⚠️ 2026-09-13 修(主人问"你看到了吗"): 图片预检提示是在**下面的评分段**才追加到 agentBody 的,
-    //    而这里 message 早就创建好了(用旧文本) → 提示改了变量却没进上下文。故 message 改为 let,
-    //    评分段若追加过提示会重建一次(见后面 `message = createUserMessage(...)`)。
-    let content = [{ type: 'text', text: agentBody }];
-    let message = createUserMessage({
-        content,
-        source: { kind: 'user' },
-    });
-    // ── 本地小模型价值评分(2026-09-13 主人定, 零 token) ──
-    // 群聊消息先本地打分: log=只记录分数(观察期, 不改行为) / block=低分不唤醒(消息仍 append 进上下文, 不丢)
-    // ⚠️ 2026-09-13 会话级(主人要求"单会话设置就得能单独设"): 先算**本会话生效值** ——
-    //    localModel.overrides["group:<gid>"] 优先, 没有则继承账号级默认。
-    {
-        const lmCfg = config.localModel;
-        const ovKey = `${scope}:${peerId}`;
-        const ovRaw = (lmCfg?.overrides && typeof lmCfg.overrides === 'object'
-            ? lmCfg.overrides[ovKey]
-            : undefined) || {};
-        const gate = ovRaw.valueGate ?? lmCfg?.valueGate ?? 'log';
-        // ⚠️ 2026-09-27 诊断（主人反馈"评分门槛失效、所有消息都放行"）：
-        //   gate 不是 'block' 时 inbound 不拦任何消息（见本文件 770 行），所以必须确认这里读到了什么。
-        try {
-            const allKeys = (lmCfg?.overrides && typeof lmCfg.overrides === 'object')
-                ? Object.keys(lmCfg.overrides) : [];
-            traceContextless('[gate] ovKey=' + ovKey
-                + ' 命中=' + (ovRaw && Object.keys(ovRaw).length > 0 ? 'yes' : 'NO')
-                + ' → gate=' + gate
-                + ' 账号级gate=' + String(lmCfg?.valueGate)
-                + ' 会话级valueGate=' + String(ovRaw.valueGate)
-                + ' | overrides里的key=' + JSON.stringify(allKeys)
-                + ' | localModel存在=' + (lmCfg ? 'yes' : 'NO'));
-        }
-        catch { /* trace 失败不影响主流程 */ }
-        const baseMin = typeof ovRaw.valueMinScore === 'number'
-            ? ovRaw.valueMinScore
-            : (typeof lmCfg?.valueMinScore === 'number' ? lmCfg.valueMinScore : 0.5);
-        // ── 好感度怎么影响"叫醒判定"（2026-09-14 主人定稿：**加在分数上，不动门槛**）──
-        //   主人原话："是不是不应该加减门槛，而是加减消息的最终评分数值？"
-        //   对 —— 数学上等价（score+off ≥ min  ⟺  score ≥ min−off），但**语义干净得多**：
-        //     · 门槛 = 主人设的标准，保持纯粹（你设 0.9 就是 0.9，不会被偷偷改）
-        //     · 偏移加在"这句话在她眼里值多少"上：越亲近越值（正分）、越疏远越不值（负分）
-        //     · 原始分不被污染、偏移单独记，审计一目了然
-        //   ⚠️ 符号（2026-09-14 修）：偏移 = **+0.1 × 好感占比** —— 亲近加分、冷淡减分。
-        //      之前照搬"门槛版"的 −0.1×ratio，冷淡反而 [+0.06] 加分（更容易被叫醒），语义全反。
-        //   红线：负档也只是"少理/少主动"，绝不冷落 / 阴阳 / 攻击。开关 ATTITUDE_GATE_ENABLED 可一键回滚。
-        const minScore = baseMin;
-        let attTier;
-        let attOff = 0;
-        if (ATTITUDE_GATE_ENABLED) {
+    // ── 取出先前静默未写入暂存（nothink 冷会话 / append 失败暂存；QQ 与官方 IM 共用，统一注入最终合并后的 agentBody） ──
+    const _pendingDr = dataRootOf(config);
+    const _pendingPeerKey = `${scope}:${peerId}`;
+    const _takenSilent = takePendingSilent(_pendingDr, _pendingPeerKey);
+    if (_takenSilent.lines.length > 0) {
+        const _pPrefix = formatPendingSilentPrefix(_takenSilent.lines);
+        if (_pPrefix)
+            agentBody = `${_pPrefix}\n\n${agentBody}`;
+    }
+    let _silentSettled = false;
+    const _commitPendingSilent = () => { _silentSettled = true; };
+    const _restorePendingSilent = () => {
+        if (_silentSettled || _takenSilent.lines.length === 0)
+            return;
+        _silentSettled = true;
+        restorePendingSilent(_pendingDr, _pendingPeerKey, _takenSilent.lines, _takenSilent.gen);
+    };
+    try {
+        // ── 构建 UserMessage → followup / (nothink) append 不唤醒 ──
+        // ⚠️ 2026-09-13 修(主人问"你看到了吗"): 图片预检提示是在**下面的评分段**才追加到 agentBody 的,
+        //    而这里 message 早就创建好了(用旧文本) → 提示改了变量却没进上下文。故 message 改为 let,
+        //    评分段若追加过提示会重建一次(见后面 `message = createUserMessage(...)`)。
+        let content = [{ type: 'text', text: agentBody }];
+        let message = createUserMessage({
+            content,
+            source: { kind: 'user' },
+        });
+        // ── 本地小模型价值评分(2026-09-13 主人定, 零 token) ──
+        // 群聊消息先本地打分: log=只记录分数(观察期, 不改行为) / block=低分不唤醒(消息仍 append 进上下文, 不丢)
+        // ⚠️ 2026-09-13 会话级(主人要求"单会话设置就得能单独设"): 先算**本会话生效值** ——
+        //    localModel.overrides["group:<gid>"] 优先, 没有则继承账号级默认。
+        {
+            const lmCfg = config.localModel;
+            const ovKey = `${scope}:${peerId}`;
+            const ovRaw = (lmCfg?.overrides && typeof lmCfg.overrides === 'object'
+                ? lmCfg.overrides[ovKey]
+                : undefined) || {};
+            const gate = ovRaw.valueGate ?? lmCfg?.valueGate ?? 'log';
+            // ⚠️ 2026-09-27 诊断（主人反馈"评分门槛失效、所有消息都放行"）：
+            //   gate 不是 'block' 时 inbound 不拦任何消息（见本文件 770 行），所以必须确认这里读到了什么。
             try {
-                const g = attitudeGateFor(dataRootOf(config), `person:${msg.senderId}`);
-                attTier = g.tier;
-                attOff = g.offset;
+                const allKeys = (lmCfg?.overrides && typeof lmCfg.overrides === 'object')
+                    ? Object.keys(lmCfg.overrides) : [];
+                traceContextless('[gate] ovKey=' + ovKey
+                    + ' 命中=' + (ovRaw && Object.keys(ovRaw).length > 0 ? 'yes' : 'NO')
+                    + ' → gate=' + gate
+                    + ' 账号级gate=' + String(lmCfg?.valueGate)
+                    + ' 会话级valueGate=' + String(ovRaw.valueGate)
+                    + ' | overrides里的key=' + JSON.stringify(allKeys)
+                    + ' | localModel存在=' + (lmCfg ? 'yes' : 'NO'));
             }
-            catch { /* 算不出 → 不偏移 */ }
-        }
-        const lmOn = (ovRaw.enabled ?? lmCfg?.enabled) !== false;
-        const extSilentOnlyForScore = mwState.qqInboundSilentOnly === true && mwState.qqInboundForceWake !== true;
-        if (!extSilentOnlyForScore && (scope === 'group' || scope === 'c2c') && lmOn && gate !== 'off') { // ★ c2c 修复: 私聊原本被整块跳过, 从不评分/不写日志/不拦截
-            const mentioned = mwState.mention?.wasMentioned === true;
-            // ★ 2026-10-12：**forceWake 是入站扩展的显式覆盖**（`{dataRoot}/.qqbot-extensions/inbound/*.mjs`
-            //   里 `ctx.forceWake()` 写的 `ctx.state.qqInboundForceWake`）。
-            //   语义 = "这条必须进站"：跳过一切"值不值得回"的判断（价值评分拦截、免@放行、群冷却等待都在内）。
-            //   它**不伪造 @**：`mentioned` 仍如实为 false ⇒ 上下文里不会多出假的 (@you)，
-            //   聚合加权/点名豁免这些读 mentioned 的地方照旧不受影响。
-            //   没有扩展调用 forceWake 时该值恒为 undefined ⇒ 下面三处判定与改动前**逐字一致**（零回归）。
-            const forced = mwState.qqInboundForceWake === true;
-            // 这条消息 @ 的是**别人**(不是她)吗？—— 2026-09-15 主人修正的扣分依据（判据见 mentionsOthers 的注释）
-            const mentionedOthers = mentionsOthers(msg.mentions, mentioned);
-            try {
-                const scorer = createValueScorer({
-                    dataRoot: dataRootOf(config),
-                    modelDir: lmCfg?.modelDir || undefined,
-                    logger,
-                });
-                scorer.warmup(); // 后台预热(幂等): 首次入站不等两次加载, 之后零开销
-                // 评分输入清洗(2026-09-13 主人定): 剥掉合并转发/引用块的结构标记, 只留真实语义。
-                // 引用消息的**被引用原文**单独算一次分, 与当前消息取较高者(她在回应那句话 → 往往也需要她参与)。
-                const rawContent = String(msg.content || '');
-                // 引用块切分(认新旧标记: 新 [引]…[/引], 老 [Quoted message begins]…[ends])
-                // ⚠️ 用"第一个 begin + 最后一个 end"(不用非贪婪) —— 否则原文里自带标记时会截错(2026-09-13 踩过)
-                const _qb = findFirstMarker(rawContent, QUOTE_BEGIN_ALL);
-                const _qe = findLastMarker(rawContent, QUOTE_END_ALL);
-                const _quoteOk = Boolean(_qb && _qe && _qe.idx > _qb.idx);
-                const quotedInner = _quoteOk ? rawContent.slice(_qb.idx + _qb.len, _qe.idx) : undefined;
-                const quotedFull = _quoteOk ? rawContent.slice(_qb.idx, _qe.idx + _qe.len) : undefined;
-                const currentRaw = quotedFull ? rawContent.replace(quotedFull, ' ') : rawContent;
-                // ⚠️ 2026-09-15 修（主人："语音转文字消息没有参与评分吗"）：
-                //   转录文字原来**只进 userContent**（给 AI 看的那份），而评分用的是 msg.content →
-                //   语音消息在评分链里永远是"无文字"（score=无），哪怕它被清清楚楚转成了文字 ✗
-                //   现在把转录并入评分文本：语音里说的话，跟打字说的话**一样参与"值不值得接"的判断**。
-                const voiceForScore = extractVoiceTexts(msg.attachments, mwState.processedAttachments, logger)
-                    .map((v) => v.text)
-                    .filter((t) => t.trim() !== '')
-                    .join(' ');
-                const plain = cleanTextForScore([currentRaw, voiceForScore].filter((s) => s !== '').join(' '));
-                const quotedPlain = quotedInner !== undefined ? cleanTextForScore(quotedInner) : '';
-                // ── 图片消息(2026-09-13 主人定 a+b + B预检) ──
-                // 小模型只认文字 → 图片本身没法直接评分。三条路都用上:
-                //   a) 纯图片也**记一条**(标 📷, 不可评分, 默认不拦)
-                //   b) 图**已在库** → 借它的 tags+desc 当文字评分(零成本; 能判出"这张她会接")
-                //   B) 注入提示: 已收藏过/新图 —— ⚠️ 实测 QQ 的 fileid **也会变**(2026-09-13 主人重发同图暴露,
-                //      两次 fileid 只有前 40 字符相同) → 唯一恒定的是**图片字节哈希**(库 id = sha1 前 12 位),
-                //      所以预检 = 下载到临时文件 → sha1 → 查库 → 用完删。
-                // 图片 URL 收集(2026-09-13 主人三次实测后定稿): 不再按格式逐种匹配 —— 附件/正文/历史/合并转发
-                // 各有各的写法, 直接**认 QQ 多媒体 URL 特征**(multimedia.nt.qq.com.cn/download?...fileid=)最稳。
-                const imgUrls = [];
-                const collectImg = (text) => {
-                    const re = /https:\/\/multimedia\.nt\.qq\.com\.cn\/download\?[^\s\]）)]+/g;
-                    let m;
-                    while ((m = re.exec(text)) !== null) {
-                        const u = m[0];
-                        if (!imgUrls.includes(u))
+            catch { /* trace 失败不影响主流程 */ }
+            const baseMin = typeof ovRaw.valueMinScore === 'number'
+                ? ovRaw.valueMinScore
+                : (typeof lmCfg?.valueMinScore === 'number' ? lmCfg.valueMinScore : 0.5);
+            // ── 好感度怎么影响"叫醒判定"（2026-09-14 主人定稿：**加在分数上，不动门槛**）──
+            //   主人原话："是不是不应该加减门槛，而是加减消息的最终评分数值？"
+            //   对 —— 数学上等价（score+off ≥ min  ⟺  score ≥ min−off），但**语义干净得多**：
+            //     · 门槛 = 主人设的标准，保持纯粹（你设 0.9 就是 0.9，不会被偷偷改）
+            //     · 偏移加在"这句话在她眼里值多少"上：越亲近越值（正分）、越疏远越不值（负分）
+            //     · 原始分不被污染、偏移单独记，审计一目了然
+            //   ⚠️ 符号（2026-09-14 修）：偏移 = **+0.1 × 好感占比** —— 亲近加分、冷淡减分。
+            //      之前照搬"门槛版"的 −0.1×ratio，冷淡反而 [+0.06] 加分（更容易被叫醒），语义全反。
+            //   红线：负档也只是"少理/少主动"，绝不冷落 / 阴阳 / 攻击。开关 ATTITUDE_GATE_ENABLED 可一键回滚。
+            const minScore = baseMin;
+            let attTier;
+            let attOff = 0;
+            if (ATTITUDE_GATE_ENABLED) {
+                try {
+                    const g = attitudeGateFor(dataRootOf(config), `person:${msg.senderId}`);
+                    attTier = g.tier;
+                    attOff = g.offset;
+                }
+                catch { /* 算不出 → 不偏移 */ }
+            }
+            const lmOn = (ovRaw.enabled ?? lmCfg?.enabled) !== false;
+            const extSilentOnlyForScore = mwState.qqInboundSilentOnly === true && mwState.qqInboundForceWake !== true;
+            if (!extSilentOnlyForScore && (scope === 'group' || scope === 'c2c') && lmOn && gate !== 'off') { // ★ c2c 修复: 私聊原本被整块跳过, 从不评分/不写日志/不拦截
+                const mentioned = mwState.mention?.wasMentioned === true;
+                // ★ 2026-10-12：**forceWake 是入站扩展的显式覆盖**（`{dataRoot}/.qqbot-extensions/inbound/*.mjs`
+                //   里 `ctx.forceWake()` 写的 `ctx.state.qqInboundForceWake`）。
+                //   语义 = "这条必须进站"：跳过一切"值不值得回"的判断（价值评分拦截、免@放行、群冷却等待都在内）。
+                //   它**不伪造 @**：`mentioned` 仍如实为 false ⇒ 上下文里不会多出假的 (@you)，
+                //   聚合加权/点名豁免这些读 mentioned 的地方照旧不受影响。
+                //   没有扩展调用 forceWake 时该值恒为 undefined ⇒ 下面三处判定与改动前**逐字一致**（零回归）。
+                const forced = mwState.qqInboundForceWake === true;
+                // 这条消息 @ 的是**别人**(不是她)吗？—— 2026-09-15 主人修正的扣分依据（判据见 mentionsOthers 的注释）
+                const mentionedOthers = mentionsOthers(msg.mentions, mentioned);
+                try {
+                    const scorer = createValueScorer({
+                        dataRoot: dataRootOf(config),
+                        modelDir: lmCfg?.modelDir || undefined,
+                        logger,
+                    });
+                    scorer.warmup(); // 后台预热(幂等): 首次入站不等两次加载, 之后零开销
+                    // 评分输入清洗(2026-09-13 主人定): 剥掉合并转发/引用块的结构标记, 只留真实语义。
+                    // 引用消息的**被引用原文**单独算一次分, 与当前消息取较高者(她在回应那句话 → 往往也需要她参与)。
+                    const rawContent = String(msg.content || '');
+                    // 引用块切分(认新旧标记: 新 [引]…[/引], 老 [Quoted message begins]…[ends])
+                    // ⚠️ 用"第一个 begin + 最后一个 end"(不用非贪婪) —— 否则原文里自带标记时会截错(2026-09-13 踩过)
+                    const _qb = findFirstMarker(rawContent, QUOTE_BEGIN_ALL);
+                    const _qe = findLastMarker(rawContent, QUOTE_END_ALL);
+                    const _quoteOk = Boolean(_qb && _qe && _qe.idx > _qb.idx);
+                    const quotedInner = _quoteOk ? rawContent.slice(_qb.idx + _qb.len, _qe.idx) : undefined;
+                    const quotedFull = _quoteOk ? rawContent.slice(_qb.idx, _qe.idx + _qe.len) : undefined;
+                    const currentRaw = quotedFull ? rawContent.replace(quotedFull, ' ') : rawContent;
+                    // ⚠️ 2026-09-15 修（主人："语音转文字消息没有参与评分吗"）：
+                    //   转录文字原来**只进 userContent**（给 AI 看的那份），而评分用的是 msg.content →
+                    //   语音消息在评分链里永远是"无文字"（score=无），哪怕它被清清楚楚转成了文字 ✗
+                    //   现在把转录并入评分文本：语音里说的话，跟打字说的话**一样参与"值不值得接"的判断**。
+                    const voiceForScore = extractVoiceTexts(msg.attachments, mwState.processedAttachments, logger)
+                        .map((v) => v.text)
+                        .filter((t) => t.trim() !== '')
+                        .join(' ');
+                    const plain = cleanTextForScore([currentRaw, voiceForScore].filter((s) => s !== '').join(' '));
+                    const quotedPlain = quotedInner !== undefined ? cleanTextForScore(quotedInner) : '';
+                    // ── 图片消息(2026-09-13 主人定 a+b + B预检) ──
+                    // 小模型只认文字 → 图片本身没法直接评分。三条路都用上:
+                    //   a) 纯图片也**记一条**(标 📷, 不可评分, 默认不拦)
+                    //   b) 图**已在库** → 借它的 tags+desc 当文字评分(零成本; 能判出"这张她会接")
+                    //   B) 注入提示: 已收藏过/新图 —— ⚠️ 实测 QQ 的 fileid **也会变**(2026-09-13 主人重发同图暴露,
+                    //      两次 fileid 只有前 40 字符相同) → 唯一恒定的是**图片字节哈希**(库 id = sha1 前 12 位),
+                    //      所以预检 = 下载到临时文件 → sha1 → 查库 → 用完删。
+                    // 图片 URL 收集(2026-09-13 主人三次实测后定稿): 不再按格式逐种匹配 —— 附件/正文/历史/合并转发
+                    // 各有各的写法, 直接**认 QQ 多媒体 URL 特征**(multimedia.nt.qq.com.cn/download?...fileid=)最稳。
+                    const imgUrls = [];
+                    const collectImg = (text) => {
+                        const re = /https:\/\/multimedia\.nt\.qq\.com\.cn\/download\?[^\s\]）)]+/g;
+                        let m;
+                        while ((m = re.exec(text)) !== null) {
+                            const u = m[0];
+                            if (!imgUrls.includes(u))
+                                imgUrls.push(u);
+                        }
+                    };
+                    /**
+                     * 附件按**类型**归类（2026-09-15 主人："视频和文件不算是图片，为什么也默认唤醒了？"）。
+                     *
+                     * 原来只有 `imgUrls`，收集条件是「content_type 含 image」**或**「URL 长得像 QQ 多媒体下载链接」——
+                     * 那个 `||` 让视频/语音/文件全被当成"图"，一起触发了"只要带图就一律不拦" ✗
+                     * 现在分工：只有**真图片**进 imgUrls；四种类型各自记一笔，放行时按类型开关走。
+                     */
+                    const attKinds = { image: false, video: false, voice: false, file: false };
+                    // ① 当前消息的附件（分类收集：非图片不进 imgUrls）
+                    for (const a of (Array.isArray(msg.attachments) ? msg.attachments : [])) {
+                        const at = a;
+                        const u = String(at?.url ?? '').trim();
+                        const ct = String(at?.content_type ?? '').toLowerCase();
+                        if (/image/.test(ct))
+                            attKinds.image = true;
+                        else if (/video/.test(ct))
+                            attKinds.video = true;
+                        else if (/voice|audio|record|amr|silk/.test(ct))
+                            attKinds.voice = true;
+                        else if (/file/.test(ct))
+                            attKinds.file = true;
+                        if (u && /image/.test(ct) && !imgUrls.includes(u))
                             imgUrls.push(u);
                     }
-                };
-                /**
-                 * 附件按**类型**归类（2026-09-15 主人："视频和文件不算是图片，为什么也默认唤醒了？"）。
-                 *
-                 * 原来只有 `imgUrls`，收集条件是「content_type 含 image」**或**「URL 长得像 QQ 多媒体下载链接」——
-                 * 那个 `||` 让视频/语音/文件全被当成"图"，一起触发了"只要带图就一律不拦" ✗
-                 * 现在分工：只有**真图片**进 imgUrls；四种类型各自记一笔，放行时按类型开关走。
-                 */
-                const attKinds = { image: false, video: false, voice: false, file: false };
-                // ① 当前消息的附件（分类收集：非图片不进 imgUrls）
-                for (const a of (Array.isArray(msg.attachments) ? msg.attachments : [])) {
-                    const at = a;
-                    const u = String(at?.url ?? '').trim();
-                    const ct = String(at?.content_type ?? '').toLowerCase();
-                    if (/image/.test(ct))
+                    // ② 当前消息正文(合并转发/引用会把图写在文本里) —— 文本里认不出类型，按"图片"处理（历史行为）
+                    collectImg(String(msg.content || ''));
+                    // ③ 历史里(聚合把图算进 history 时)
+                    for (const h of (Array.isArray(mwState.history) ? mwState.history : [])) {
+                        collectImg(String(h?.content ?? ''));
+                    }
+                    if (imgUrls.length > 0)
                         attKinds.image = true;
-                    else if (/video/.test(ct))
-                        attKinds.video = true;
-                    else if (/voice|audio|record|amr|silk/.test(ct))
-                        attKinds.voice = true;
-                    else if (/file/.test(ct))
-                        attKinds.file = true;
-                    if (u && /image/.test(ct) && !imgUrls.includes(u))
-                        imgUrls.push(u);
-                }
-                // ② 当前消息正文(合并转发/引用会把图写在文本里) —— 文本里认不出类型，按"图片"处理（历史行为）
-                collectImg(String(msg.content || ''));
-                // ③ 历史里(聚合把图算进 history 时)
-                for (const h of (Array.isArray(mwState.history) ? mwState.history : [])) {
-                    collectImg(String(h?.content ?? ''));
-                }
-                if (imgUrls.length > 0)
-                    attKinds.image = true;
-                const firstImg = imgUrls[0] || '';
-                let libItem;
-                if (firstImg) {
-                    // 内容哈希预检(2026-09-13 改): 直接 https 拿 Buffer → sha1(精确) → 不中再 dHash(容错) → 查库。
-                    // 不再走 attachment.ts 的 download()(带 SSRF 防护, 在宿主里静默失败) 也不落临时文件; 失败留日志。
-                    try {
-                        const store = getStickerStore(stickerDirOf(config));
-                        // ★ 评审 Minor：**先看预检字节**（同一条消息、同一个 URL）—— 比 readFileSync 还快，
-                        //   也省掉一次重复 SHA-1。没有再走"图库本地路径 → 下载"。
-                        let buf;
-                        if (prefetchedImage && prefetchedImage.url === firstImg) {
-                            buf = prefetchedImage.buf;
-                        }
-                        if (!buf || buf.length === 0) {
-                            // 收藏中间件已经把图落盘了 → 直接读盘算哈希, 省掉重复下载(2026-09-13)
-                            const localP = lookupImagePath(firstImg, logger);
-                            if (localP) {
-                                try {
-                                    buf = readFileSync(localP);
-                                }
-                                catch {
-                                    buf = undefined;
+                    const firstImg = imgUrls[0] || '';
+                    let libItem;
+                    if (firstImg) {
+                        // 内容哈希预检(2026-09-13 改): 直接 https 拿 Buffer → sha1(精确) → 不中再 dHash(容错) → 查库。
+                        // 不再走 attachment.ts 的 download()(带 SSRF 防护, 在宿主里静默失败) 也不落临时文件; 失败留日志。
+                        try {
+                            const store = getStickerStore(stickerDirOf(config));
+                            // ★ 评审 Minor：**先看预检字节**（同一条消息、同一个 URL）—— 比 readFileSync 还快，
+                            //   也省掉一次重复 SHA-1。没有再走"图库本地路径 → 下载"。
+                            let buf;
+                            if (prefetchedImage && prefetchedImage.url === firstImg) {
+                                buf = prefetchedImage.buf;
+                            }
+                            if (!buf || buf.length === 0) {
+                                // 收藏中间件已经把图落盘了 → 直接读盘算哈希, 省掉重复下载(2026-09-13)
+                                const localP = lookupImagePath(firstImg, logger);
+                                if (localP) {
+                                    try {
+                                        buf = readFileSync(localP);
+                                    }
+                                    catch {
+                                        buf = undefined;
+                                    }
                                 }
                             }
-                        }
-                        if (!buf || buf.length === 0) {
-                            buf = await fetchImageBuffer(firstImg);
-                        }
-                        if (buf && buf.length > 0) {
-                            const id = createHash('sha1').update(buf).digest('hex').slice(0, 12);
-                            let hit = store.get(id);
-                            // 逐字节不同但"看起来一样"(QQ 重压缩/改尺寸/转格式)? → 用**感知哈希**dHash 再查一次
-                            // ⚠️ 2026-09-13 主人定: 相似匹配**只看正式库(library)** ——
-                            //    候选区全是自动下载的图, 拿它们判"像不像"毫无意义还会误报。
-                            const exactId = hit?.id;
-                            if (!hit) {
-                                const dh = await computeDHash(buf);
-                                if (dh)
-                                    hit = store.findByDHash(dh, 5, 'library');
+                            if (!buf || buf.length === 0) {
+                                buf = await fetchImageBuffer(firstImg);
                             }
-                            libItem = hit;
-                            // 命中(这张图库里/候选区早就有) → 把它**已有的本地文件**记进缓存:
-                            //   这条消息就能直接写本地路径, 不用等这次下载, 也不用重复下(2026-09-13)
-                            if (hit?.id) {
-                                const p = store.pathOf(hit.id);
-                                if (p)
-                                    rememberImagePath(firstImg, p);
-                                // 台账兜底: 只有 sha1 精确命中才刷新「id → QQ 链接」——
-                                //   dHash 命中的是"看着像"的另一张, 拿它的链接会张冠李戴(保留旧链接更安全)
-                                if (hit.id === exactId)
-                                    recordImageUrl(stickerDirOf(config), hit.id, firstImg);
-                            }
-                        }
-                        else {
-                            logger.warn(`im-qqbot: 图片预检下载失败(跳过判重): ${firstImg.slice(0, 70)}…`);
-                        }
-                    }
-                    catch (e) {
-                        logger.warn(`im-qqbot: 图片预检异常(跳过判重): ${e instanceof Error ? e.message : String(e)}`);
-                    }
-                }
-                // b) 借库标签: 无文字但有库标签 → 用标签+描述当评分文本
-                const libText = libItem ? [...(libItem.tags ?? []), libItem.desc ?? ''].filter(Boolean).join(' ').trim() : '';
-                // 评分: ① 当前消息正文 ② 被引用原话(取较高) ③ 都没有但图在库 → 借库标签 ④ 纯图 → 无分
-                let sc = plain ? await scorer.score(plain) : undefined;
-                let scText = plain;
-                if (quotedPlain) {
-                    const qsc = await scorer.score(quotedPlain);
-                    if (qsc && (!sc || qsc.score > sc.score)) {
-                        sc = qsc;
-                        scText = `[被引用的原话] ${quotedPlain}`;
-                    }
-                }
-                if (!sc && libText) {
-                    sc = await scorer.score(libText);
-                    if (sc)
-                        scText = `[图片·库内: ${libText.slice(0, 60)}]`;
-                }
-                if (!sc && firstImg)
-                    scText = '[图片]';
-                let aggCount = 0;
-                /**
-                 * ★ 归因跟随（2026-09-14 主人查实"扣错人"后加）：
-                 *   聚合窗口里"取最高分那条"时，**被计分的那句话可能不是最后一个人说的**。
-                 *   原来 `scText` 换成了别人的话，而下面所有归因（熟识度 / 好感度 / 语气 /
-                 *   评分日志的 sender）仍用 `msg.senderId`（窗口里**最后**发言的人）→
-                 *   实测把「大肥鱼怎么不插话了」（某位路人说的）算到了「愤怒的小鸟」头上，
-                 *   还用**那个路人的语气**当他的语气，最后扣了他 −0.12。
-                 *   现在：scText 换成谁的话，发送者就跟着换成谁。
-                 */
-                let srcSenderId = msg.senderId;
-                let srcSenderName = msg.senderName;
-                let srcFromWindow = false;
-                /** 加权综合分（只在加权模式下有值；含各条自己的好感偏移） */
-                let aggScore;
-                /** 2026-09-15 修回归 bug: 聚合窗口历史里任一条 @ 了她也算本轮被点名 ——
-                 *  原来豁免只看当前那条(mwState.mention), 历史里 @ 了而当前那条没 @ 时会被低估拦下。 */
-                let aggMentioned = false;
-                /** 加权明细（进日志，便于事后核对"这个分是怎么平均出来的"） */
-                let aggParts;
-                // B) 预检提示: 图片消息附一句 —— ⚠️ **只在真·有信息量时才提示**(2026-09-13 主人定):
-                //    候选区(candidate)是插件自动下载的默认状态, 每张图都会落进去 →
-                //    提示它纯属噪音, 所以候选区/新图**一律不提示**; 只提示「已收藏过」和「在回收站」。
-                if (firstImg) {
-                    const lb = libItem;
-                    const tg = (lb?.tags ?? []).join('/') || '无';
-                    const hint = lb?.layer === 'library'
-                        ? `\n[这张图你已收藏过(标签: ${tg}) —— 不用再收藏]`
-                        : lb?.layer === 'trash'
-                            ? '\n[这张图在回收站里(之前清掉的) —— 想用就还原它]'
-                            : '';
-                    if (hint) {
-                        agentBody = `${agentBody}${hint}`;
-                        // ⚠️ 提示是在 message 创建之后追加的 → 必须重建 message, 否则这句进不了上下文(2026-09-13 修)
-                        content = [{ type: 'text', text: agentBody }];
-                        message = createUserMessage({ content, source: { kind: 'user' } });
-                    }
-                }
-                // 群友小传按需注入(2026-09-13 主人定): 走**运行时上下文**(plugin 来源) ——
-                //   AI 看得到, 而聊天界面会把它当上下文过滤掉, 不打扰 web/dock 观感。
-                //   同一人 24h 内不重复注入(防监视感); 注入失败不影响主链。
-                try {
-                    const uid = msg.senderId;
-                    // ★ 2026-11-10 主人定：**去掉"每人每群 24 小时只注入一次"** ——
-                    //   那个设计会让人想起不来（清空/压缩上下文后再也不注入了）。
-                    //   现在的策略：**每次都按话题契合度挑 1~2 行**，交给 pre-step 做"是否已在上下文里"的去重：
-                    //   已在 → 不重复；不在（新话题 / 上下文被清 / 换会话）→ 照注入。
-                    if (scope === 'group' && uid) {
-                        const embedder = createLocalEmbedder({
-                            modelDir: typeof lmCfg?.modelDir === 'string' ? lmCfg.modelDir : undefined,
-                            logger,
-                        });
-                        const r = await recallLines(dataRootOf(config), uid, plain || scText || '', embedder, 2);
-                        if (r.lines.length > 0) {
-                            // 只存原始行 + 昵称；拼接与"逐行判重"都交给 pre-step（2026-11-10）
-                            const memoName = msg.senderName || '他';
-                            const memoLines = r.lines.map((l) => l.replace(/^-\s*/, ''));
-                            // 交给 systemPrompt.context(运行时上下文贡献)注入 —— 不写进用户消息, 不打扰 web/dock 观感,
-                            // 且 system prompt 保持字节级稳定 → 前缀缓存全程命中(与 @a9i5k4/dsh-auto-memory 同款姿势)
-                            // ⚠️ 按**会话**暂存（2026-11-10 修串会话）：key 必须和 session-manager 的 sessionKey 完全一致
-                            setPendingMemo(`qqbot:${config.appId}:${scope}:${peerId}`, memoName, memoLines);
-                            // 不再记 24h 计时（去重交给 pre-step 的"上下文是否已有"）
-                        }
-                    }
-                }
-                catch { /* 小传注入失败不影响主链 */ }
-                // 聚合/批派发时"取最高"(2026-09-13 主人问): 窗口里可能有多条(如「哈哈哈」+「帮我看看这个报错」),
-                // 只算"当前那条"会漏掉窗口里真正需要她的那条 → 对窗口内最近几条也打分, 取最高分那条为准。
-                if ((mwState.aggregated === true || mwState.batchDispatch === true) && Array.isArray(mwState.history)) {
-                    // ⚠️ 2026-09-13 修: 这里之前直接拿 history 的**原始文本**评分 → 合并转发/引用块的格式元数据
-                    //    又混进来了(实测记录里 text 是 `[群聊的聊天记录] === 消息 1 ===…`)。统一过清洗。
-                    const extras = mwState.history
-                        .map((h) => ({
-                        text: cleanTextForScore(String(h.content ?? '')),
-                        senderId: h.senderId,
-                        senderName: h.senderName,
-                        mentioned: h.mentioned === true,
-                    }))
-                        .filter((e) => e.text !== '')
-                        .slice(-5);
-                    aggCount = extras.length;
-                    // 2026-09-15: 窗口里任一条 @ 过她 → 本轮算被点名(供下面 !mentioned 豁免与面板标记共用)
-                    if (extras.some((e) => e.mentioned))
-                        aggMentioned = true;
-                    const others = await Promise.all(extras.map((e) => scorer.score(e.text)));
-                    // 候选池 = 当前那条 + 窗口里那几条（每条都带着"是谁说的"）
-                    const pool = [
-                        { text: scText, score: sc?.score, senderId: msg.senderId, senderName: msg.senderName, mention: mentioned, fromWindow: false },
-                        ...extras.map((e, i) => ({
-                            text: e.text,
-                            score: others[i]?.score,
-                            senderId: e.senderId,
-                            senderName: e.senderName,
-                            mention: e.mentioned,
-                            fromWindow: true,
-                        })),
-                    ].filter((p) => typeof p.score === 'number');
-                    if (AGG_SCORE_MODE === 'weighted' && pool.length > 1) {
-                        // 每条先补上"说话人的好感占比 / 偏移"（读台账，所以留在外面做），再交给纯函数算加权
-                        const cands = pool.map((p) => {
-                            let ratio = 0;
-                            let offset = 0;
-                            let tier;
-                            if (ATTITUDE_GATE_ENABLED) {
-                                try {
-                                    const g = attitudeGateFor(dataRootOf(config), `person:${p.senderId}`);
-                                    ratio = g.ratio;
-                                    offset = g.offset;
-                                    tier = g.tier;
+                            if (buf && buf.length > 0) {
+                                const id = createHash('sha1').update(buf).digest('hex').slice(0, 12);
+                                let hit = store.get(id);
+                                // 逐字节不同但"看起来一样"(QQ 重压缩/改尺寸/转格式)? → 用**感知哈希**dHash 再查一次
+                                // ⚠️ 2026-09-13 主人定: 相似匹配**只看正式库(library)** ——
+                                //    候选区全是自动下载的图, 拿它们判"像不像"毫无意义还会误报。
+                                const exactId = hit?.id;
+                                if (!hit) {
+                                    const dh = await computeDHash(buf);
+                                    if (dh)
+                                        hit = store.findByDHash(dh, 5, 'library');
                                 }
-                                catch { /* 算不出 → 按中立 */ }
+                                libItem = hit;
+                                // 命中(这张图库里/候选区早就有) → 把它**已有的本地文件**记进缓存:
+                                //   这条消息就能直接写本地路径, 不用等这次下载, 也不用重复下(2026-09-13)
+                                if (hit?.id) {
+                                    const p = store.pathOf(hit.id);
+                                    if (p)
+                                        rememberImagePath(firstImg, p);
+                                    // 台账兜底: 只有 sha1 精确命中才刷新「id → QQ 链接」——
+                                    //   dHash 命中的是"看着像"的另一张, 拿它的链接会张冠李戴(保留旧链接更安全)
+                                    if (hit.id === exactId)
+                                        recordImageUrl(stickerDirOf(config), hit.id, firstImg);
+                                }
                             }
-                            return { text: p.text, score: p.score, ratio, offset, mention: p.mention, name: p.senderName, tier, senderId: p.senderId, fromWindow: p.fromWindow };
-                        });
-                        const agg = weightedAggregate(cands);
-                        if (agg) {
-                            aggScore = agg.score;
-                            aggParts = agg.parts;
-                            // ★ 主角 = 权重最大那条：文本 / 归因 / 档位全跟着它，绝不"平均出一个不存在的人"
-                            const top = cands[agg.topIndex];
-                            if (top) {
-                                scText = top.text || scText;
-                                srcSenderId = top.senderId;
-                                srcSenderName = top.name;
-                                srcFromWindow = top.fromWindow;
-                                attTier = top.tier ?? attTier;
-                                attOff = top.offset; // 只用于日志（分值里已经各自算过偏移，别再加一次）
+                            else {
+                                logger.warn(`im-qqbot: 图片预检下载失败(跳过判重): ${firstImg.slice(0, 70)}…`);
                             }
                         }
+                        catch (e) {
+                            logger.warn(`im-qqbot: 图片预检异常(跳过判重): ${e instanceof Error ? e.message : String(e)}`);
+                        }
                     }
-                    else {
-                        // 旧口径：取最高
-                        others.forEach((o, i) => {
-                            if (!o)
-                                return;
-                            if (!sc || o.score > sc.score) {
-                                sc = o;
-                                scText = extras[i]?.text ?? scText;
-                                // ★ 文本换人 → 归因也换人（否则就是"用别人的语气、扣别人的分"）
-                                srcSenderId = extras[i]?.senderId ?? srcSenderId;
-                                srcSenderName = extras[i]?.senderName ?? srcSenderName;
-                                srcFromWindow = true;
-                            }
-                        });
+                    // b) 借库标签: 无文字但有库标签 → 用标签+描述当评分文本
+                    const libText = libItem ? [...(libItem.tags ?? []), libItem.desc ?? ''].filter(Boolean).join(' ').trim() : '';
+                    // 评分: ① 当前消息正文 ② 被引用原话(取较高) ③ 都没有但图在库 → 借库标签 ④ 纯图 → 无分
+                    let sc = plain ? await scorer.score(plain) : undefined;
+                    let scText = plain;
+                    if (quotedPlain) {
+                        const qsc = await scorer.score(quotedPlain);
+                        if (qsc && (!sc || qsc.score > sc.score)) {
+                            sc = qsc;
+                            scText = `[被引用的原话] ${quotedPlain}`;
+                        }
                     }
-                }
-                // 记录: 有分数→正常记; 纯图片无分数→也记一条(标 img, 让"图片也在观察范围"看得见)
-                // ⚠️ 2026-09-15 改：**任何附件**都要进这个块 —— 否则"纯视频 / 纯文件"（既没文字、又不是图）
-                //   会整块跳过"值不值得唤醒"的判断，等于无条件放行，附件开关就形同虚设了。
-                const hasAnyAttachment = attKinds.image || attKinds.video || attKinds.voice || attKinds.file;
-                // 2026-09-30: 纯文字**没算出分**时也记一行(标 无分) —— 否则观察期里看不出这条到底评没评
-                const textNoScore = !sc && !firstImg && !hasAnyAttachment && String(msg.content || '').trim() !== ''; // ⚠️ 只能用此处已在作用域内的 msg.content(scText 声明在后面, 引用会 TDZ 抛错)
-                if (sc || firstImg || hasAnyAttachment || textNoScore) {
-                    // 会话级门槛: 用本会话算出的 minScore 判定(不是 scorer 内部的默认值); 无分(纯图)视作放行
-                    // 判定分：加权模式用**综合分**（Σ权×有效分 / Σ权，各条的好感偏移已在里面算过）；
-                    //   单条模式仍是 原始分 + 好感偏移。⚠️ 别重复加偏移（加权时 attOff 只用于日志）。
-                    // 再减"**@了别人**"的惩罚（2026-09-15 主人修正：不是"没人@她"要扣分 ——
-                    //   没人@她恰恰是她该主动挑话插的常态；真正该扣的是"这句 @ 的是别人"，那轮对话方向是那个人）。
-                    const mentionPen = mentionedOthers ? OTHER_MENTION_PENALTY : 0;
-                    const effScore = (aggScore !== undefined ? aggScore : (sc ? sc.score + attOff : 0)) - mentionPen;
-                    try {
+                    if (!sc && libText) {
+                        sc = await scorer.score(libText);
                         if (sc)
-                            inboundScore = Math.round(sc.score * 1000) / 1000;
+                            scText = `[图片·库内: ${libText.slice(0, 60)}]`;
                     }
-                    catch { /* ignore */ }
-                    // ── 附件唤醒开关（2026-09-15 主人定：图片/视频/语音/文件**分别**决定是否无视分数唤醒）──
-                    //   现状问题：原来只要是"带图"就一律放行 —— 而"图"里混着视频/语音/文件（收集时不区分格式）。
-                    //   新规则：
-                    //     · 有分数 → 够分 **或** 该类型允许放行
-                    //     · 没分数（纯附件、没文字可评）→ **只有该类型允许放行**才唤醒
-                    //         ↳ 这条是关键：否则"取消勾选"等于没勾（无分一律放行的话，开关形同虚设）
-                    const attP = config.localModel?.attachmentPassthrough ?? {};
-                    const mediaPass = (attKinds.image && attP.image !== false) || // 图片：默认放行（群友发图常是给她看的）
-                        (attKinds.video && attP.video === true) || // 视频：默认不放行
-                        (attKinds.voice && attP.voice === true) || // 语音：默认不放行（有转录文字就按文字评）
-                        (attKinds.file && attP.file === true); // 文件：默认不放行
-                    const worth = sc ? (effScore >= minScore || mediaPass) : mediaPass;
-                    try {
-                        traceContextless('[gate] worth=' + String(worth) + ' gate=' + gate + ' min=' + String(minScore)
-                            + ' score=' + (sc ? sc.score.toFixed(3) : '无分') + ' eff=' + String(effScore) + ' mediaPass=' + String(mediaPass));
+                    if (!sc && firstImg)
+                        scText = '[图片]';
+                    let aggCount = 0;
+                    /**
+                     * ★ 归因跟随（2026-09-14 主人查实"扣错人"后加）：
+                     *   聚合窗口里"取最高分那条"时，**被计分的那句话可能不是最后一个人说的**。
+                     *   原来 `scText` 换成了别人的话，而下面所有归因（熟识度 / 好感度 / 语气 /
+                     *   评分日志的 sender）仍用 `msg.senderId`（窗口里**最后**发言的人）→
+                     *   实测把「大肥鱼怎么不插话了」（某位路人说的）算到了「愤怒的小鸟」头上，
+                     *   还用**那个路人的语气**当他的语气，最后扣了他 −0.12。
+                     *   现在：scText 换成谁的话，发送者就跟着换成谁。
+                     */
+                    let srcSenderId = msg.senderId;
+                    let srcSenderName = msg.senderName;
+                    let srcFromWindow = false;
+                    /** 加权综合分（只在加权模式下有值；含各条自己的好感偏移） */
+                    let aggScore;
+                    /** 2026-09-15 修回归 bug: 聚合窗口历史里任一条 @ 了她也算本轮被点名 ——
+                     *  原来豁免只看当前那条(mwState.mention), 历史里 @ 了而当前那条没 @ 时会被低估拦下。 */
+                    let aggMentioned = false;
+                    /** 加权明细（进日志，便于事后核对"这个分是怎么平均出来的"） */
+                    let aggParts;
+                    // B) 预检提示: 图片消息附一句 —— ⚠️ **只在真·有信息量时才提示**(2026-09-13 主人定):
+                    //    候选区(candidate)是插件自动下载的默认状态, 每张图都会落进去 →
+                    //    提示它纯属噪音, 所以候选区/新图**一律不提示**; 只提示「已收藏过」和「在回收站」。
+                    if (firstImg) {
+                        const lb = libItem;
+                        const tg = (lb?.tags ?? []).join('/') || '无';
+                        const hint = lb?.layer === 'library'
+                            ? `\n[这张图你已收藏过(标签: ${tg}) —— 不用再收藏]`
+                            : lb?.layer === 'trash'
+                                ? '\n[这张图在回收站里(之前清掉的) —— 想用就还原它]'
+                                : '';
+                        if (hint) {
+                            agentBody = `${agentBody}${hint}`;
+                            // ⚠️ 提示是在 message 创建之后追加的 → 必须重建 message, 否则这句进不了上下文(2026-09-13 修)
+                            content = [{ type: 'text', text: agentBody }];
+                            message = createUserMessage({ content, source: { kind: 'user' } });
+                        }
                     }
-                    catch { /* ignore */ }
-                    // ★ Batch 3.6：先算一次 query 向量，相关度与情绪共用 ——
-                    //   原来两个函数各自 `embedQuery`，同一条消息跑两遍 ONNX，冷启动还会一起撞模型初始化。
-                    //   ⚠️ 带上 mode 一起透传（M6/M7：绝不让 model 与 lexical 向量混点积）；
-                    //   预计算失败就传 undefined，两个函数各自兜底算，不影响功能。
-                    let precomputed;
+                    // 群友小传按需注入(2026-09-13 主人定): 走**运行时上下文**(plugin 来源) ——
+                    //   AI 看得到, 而聊天界面会把它当上下文过滤掉, 不打扰 web/dock 观感。
+                    //   同一人 24h 内不重复注入(防监视感); 注入失败不影响主链。
                     try {
-                        // ★ 评审 Minor：先 trim 判空 —— 纯图片/空文本消息不该白跑一次空串推理
-                        //   （冷启动时还会顺手把 ONNX 拉起来）。
-                        const qText = String(scText || plain).trim();
-                        if (qText) {
+                        const uid = msg.senderId;
+                        // ★ 2026-11-10 主人定：**去掉"每人每群 24 小时只注入一次"** ——
+                        //   那个设计会让人想起不来（清空/压缩上下文后再也不注入了）。
+                        //   现在的策略：**每次都按话题契合度挑 1~2 行**，交给 pre-step 做"是否已在上下文里"的去重：
+                        //   已在 → 不重复；不在（新话题 / 上下文被清 / 换会话）→ 照注入。
+                        if (scope === 'group' && uid) {
                             const embedder = createLocalEmbedder({
                                 modelDir: typeof lmCfg?.modelDir === 'string' ? lmCfg.modelDir : undefined,
                                 logger,
                             });
-                            if (embedder.available()) {
-                                const qv = await embedder.embedQuery(qText);
-                                const qMode = embedder.currentMode();
-                                if (qv && qv.length > 0 && (qMode === 'model' || qMode === 'lexical'))
-                                    precomputed = { qv, mode: qMode };
+                            const r = await recallLines(dataRootOf(config), uid, plain || scText || '', embedder, 2);
+                            if (r.lines.length > 0) {
+                                // 只存原始行 + 昵称；拼接与"逐行判重"都交给 pre-step（2026-11-10）
+                                const memoName = msg.senderName || '他';
+                                const memoLines = r.lines.map((l) => l.replace(/^-\s*/, ''));
+                                // 交给 systemPrompt.context(运行时上下文贡献)注入 —— 不写进用户消息, 不打扰 web/dock 观感,
+                                // 且 system prompt 保持字节级稳定 → 前缀缓存全程命中(与 @a9i5k4/dsh-auto-memory 同款姿势)
+                                // ⚠️ 按**会话**暂存（2026-11-10 修串会话）：key 必须和 session-manager 的 sessionKey 完全一致
+                                setPendingMemo(`qqbot:${config.appId}:${scope}:${peerId}`, memoName, memoLines);
+                                // 不再记 24h 计时（去重交给 pre-step 的"上下文是否已有"）
                             }
                         }
                     }
-                    catch { /* 预计算失败 → 各自算 */ }
-                    // ① 相关度(观察期, **只记录不参与判定**): 当前消息 ↔ 她上一条发言 / 群里最近 5 条(2026-09-13 主人定)
-                    // ③ 情绪粗分类(观察期**只记录**): 暖/冷/中性（2026-09-14 由"夸/骂"改名）
-                    // ★ Batch 3.6：两者**并行**跑（已共用 qv，这里再让后续流程重叠）
-                    const [rel, emo] = await Promise.all([
-                        computeRelevance({
-                            gid: scope === 'group' ? (msg.groupOpenid ?? '') : 'c2c',
-                            currentText: scText || plain,
-                            history: mwState.history,
-                            modelDir: typeof lmCfg?.modelDir === 'string' ? lmCfg.modelDir : undefined,
-                            logger,
-                            precomputed,
-                        }).catch(() => undefined),
-                        classifyEmo(scText || plain, {
-                            modelDir: typeof lmCfg?.modelDir === 'string' ? lmCfg.modelDir : undefined,
-                            logger,
-                            precomputed,
-                        }).catch(() => undefined),
-                    ]);
-                    // ② 好感度台账(观察期, **只统计不生效**): 互动 / 被点名 / 接话(相关度≥0.6)
-                    try {
-                        // ⚠️ 2026-09-13 修(借主人截图发现): 键原来只到"会话"(scope:peerId), 于是**整群消息累加到一条**、
-                        //   名字还被最后一个发言人覆盖(截图里"愤怒的小鸟 消息85"其实是整群总数)。改成**按人分键**。
-                        touchAffinity(dataRootOf(config), `person:${srcSenderId}`, {
-                            name: srcSenderName,
-                            mention: mentioned,
-                            reply: (rel?.relReply ?? 0) >= 0.6,
-                        });
-                        // 好感度（A 值）需要知道"这一轮在跟她说话的**是谁**"——出站事件只带会话、不带发送者，
-                        // 所以这里记一下最近发言的人，出站时用（键与会话一致：<scope>:<targetId>）。
-                        // ⚠️ 用 srcSender*（= 被计分那句话的真正说话人），不是 msg.sender*。
-                        noteLastSender(scope === 'group' ? `group:${msg.groupOpenid ?? ''}` : `c2c:${srcSenderId}`, srcSenderId, srcSenderName, confidentEmo(emo));
-                        // 日报台账(2026-09-13 主人要《本周亲密度小报》): 按天分桶, 只记肉眼可核的事实
-                        if (scope === 'group' && msg.groupOpenid) {
-                            touchDaily(dataRootOf(config), msg.groupOpenid, srcSenderId, {
-                                name: srcSenderName,
-                                mention: mentioned,
-                                reply: (rel?.relReply ?? 0) >= 0.6,
-                                img: Boolean(firstImg),
+                    catch { /* 小传注入失败不影响主链 */ }
+                    // 聚合/批派发时"取最高"(2026-09-13 主人问): 窗口里可能有多条(如「哈哈哈」+「帮我看看这个报错」),
+                    // 只算"当前那条"会漏掉窗口里真正需要她的那条 → 对窗口内最近几条也打分, 取最高分那条为准。
+                    if ((mwState.aggregated === true || mwState.batchDispatch === true) && Array.isArray(mwState.history)) {
+                        // ⚠️ 2026-09-13 修: 这里之前直接拿 history 的**原始文本**评分 → 合并转发/引用块的格式元数据
+                        //    又混进来了(实测记录里 text 是 `[群聊的聊天记录] === 消息 1 ===…`)。统一过清洗。
+                        const extras = mwState.history
+                            .map((h) => ({
+                            text: cleanTextForScore(String(h.content ?? '')),
+                            senderId: h.senderId,
+                            senderName: h.senderName,
+                            mentioned: h.mentioned === true,
+                        }))
+                            .filter((e) => e.text !== '')
+                            .slice(-5);
+                        aggCount = extras.length;
+                        // 2026-09-15: 窗口里任一条 @ 过她 → 本轮算被点名(供下面 !mentioned 豁免与面板标记共用)
+                        if (extras.some((e) => e.mentioned))
+                            aggMentioned = true;
+                        const others = await Promise.all(extras.map((e) => scorer.score(e.text)));
+                        // 候选池 = 当前那条 + 窗口里那几条（每条都带着"是谁说的"）
+                        const pool = [
+                            { text: scText, score: sc?.score, senderId: msg.senderId, senderName: msg.senderName, mention: mentioned, fromWindow: false },
+                            ...extras.map((e, i) => ({
+                                text: e.text,
+                                score: others[i]?.score,
+                                senderId: e.senderId,
+                                senderName: e.senderName,
+                                mention: e.mentioned,
+                                fromWindow: true,
+                            })),
+                        ].filter((p) => typeof p.score === 'number');
+                        if (AGG_SCORE_MODE === 'weighted' && pool.length > 1) {
+                            // 每条先补上"说话人的好感占比 / 偏移"（读台账，所以留在外面做），再交给纯函数算加权
+                            const cands = pool.map((p) => {
+                                let ratio = 0;
+                                let offset = 0;
+                                let tier;
+                                if (ATTITUDE_GATE_ENABLED) {
+                                    try {
+                                        const g = attitudeGateFor(dataRootOf(config), `person:${p.senderId}`);
+                                        ratio = g.ratio;
+                                        offset = g.offset;
+                                        tier = g.tier;
+                                    }
+                                    catch { /* 算不出 → 按中立 */ }
+                                }
+                                return { text: p.text, score: p.score, ratio, offset, mention: p.mention, name: p.senderName, tier, senderId: p.senderId, fromWindow: p.fromWindow };
                             });
-                        }
-                    }
-                    catch { /* ignore */ }
-                    appendScoreLog(dataRootOf(config), {
-                        gid: scope === 'group' ? (msg.groupOpenid ?? '') : 'c2c',
-                        sender: srcSenderName || srcSenderId,
-                        // ★ 记下"sender 是从聚合窗口里挑出来的"（不是窗口最后那个人）—— 排查归因问题必需
-                        senderFromWindow: srcFromWindow || undefined,
-                        mention: mentioned || aggMentioned || undefined,
-                        score: sc ? Math.round(sc.score * 1000) / 1000 : undefined,
-                        // 判定真正用的分：加权模式=Σ(权×有效分)/Σ权；单条模式=原始分+好感偏移
-                        // 判定分：有原始分**或**有加权综合分，都要记。
-                        //   （2026-09-14 修：原来只在 sc 存在时记 —— 纯图那条自己没分、但窗口里别人有分，
-                        //     加权综合分照样成立，结果面板显示成「📷 + [合·加权]」自相矛盾）
-                        scoreAdj: (sc || aggScore !== undefined) ? Math.round(effScore * 1000) / 1000 : undefined,
-                        worth,
-                        // 被点名 → **必回**（2026-09-14 主人："@不是保证触发吗？"）
-                        //   拦截条件三处都写着 `!mentioned`，所以被 @ 时分数再低也放行；
-                        //   但 worth 只表示"分数够不够"，日志里会显示成没通过 → 单记一个字段说明白。
-                        mentionForced: (mentioned || aggMentioned) || undefined,
-                        // ★ 2026-10-12：这条是**入站扩展强制入站**（`ctx.forceWake()`）—— 与"被 @"分开记，
-                        //   排查"为什么低分还回话"时一眼能分辨是扩展显式要求的，而不是评分坏了。
-                        forceWake: forced || undefined,
-                        forceWakeWhy: forced ? (typeof mwState.qqInboundForceWakeReason === 'string' ? mwState.qqInboundForceWakeReason : undefined) : undefined,
-                        min: minScore,
-                        // 好感度档位与偏移（2026-09-14 定稿：偏移**加在分数上**，门槛保持主人设的值不动）
-                        //   ⚠️ 加权模式下 attTier/attOff 是**主角那条**的（权重最大的人），分值本身已各算各的
-                        attTier,
-                        attOff: attOff || undefined,
-                        // @了别人 → 判定分扣了多少（2026-09-15 加；0/undefined = 没扣）
-                        pen: mentionPen || undefined,
-                        penWhy: mentionPen ? 'mentionOther' : undefined,
-                        // 加权明细：每条 {n:昵称, s:价值分, r:好感占比, w:权重} —— 事后能复算出综合分
-                        aggWeighted: aggParts ? true : undefined,
-                        aggParts,
-                        minBase: baseMin,
-                        gate, // 2026-09-13 加: 记下**当时生效的模式**(排查"为什么低分还回话"必需; 以前只记 min, log/block 分不出来)
-                        img: firstImg ? true : undefined,
-                        // 附件类型（2026-09-15）：记下这条带的是视频/语音/文件，便于核对"开关到底生没生效"
-                        mediaKinds: hasAnyAttachment
-                            ? Object.entries(attKinds).filter(([, v]) => v).map(([k]) => k).join('+')
-                            : undefined,
-                        lib: libItem ? true : undefined,
-                        // 图在库 ≠ 能借它评分：**待整理区（candidate）的图还没打标签/描述**，
-                        // 借不到文字 → 评不了分。分开记一个字段，面板好把话说明白
-                        // （2026-09-14 主人问"怎么有时候评分变成一个 emoji 了"时发现的）
-                        libText: libText ? true : undefined,
-                        conf: sc ? Math.round(sc.confidence * 1000) / 1000 : undefined,
-                        // 相关度(观察期): relReply=接她的话 / relHist=接群里的话题 / final=期望的融合分(暂不生效)
-                        relReply: rel?.relReply,
-                        // 情绪粗分类(观察期只记录): emo=暖|冷|中性(2026-09-14 从"夸/骂"改名), 分数与差值便于事后核对准不准
-                        emo: emo?.label,
-                        emoScore: emo?.best,
-                        emoMargin: emo?.margin,
-                        relHist: rel?.relHist,
-                        final: sc ? Math.round((0.6 * sc.score + 0.25 * (rel?.relReply ?? 0) + 0.15 * (rel?.relHist ?? 0)) * 1000) / 1000 : undefined,
-                        agg: aggCount || undefined,
-                        top: sc ? sc.top.map((n) => `${n.m.slice(0, 14)}|${n.y}|${n.s.toFixed(2)}`) : undefined,
-                        text: scText.slice(0, 120),
-                    });
-                    if (sc) {
-                        logger.debug(`im-qqbot: 价值评分 ${sc.score.toFixed(3)} worth=${worth} min=${minScore} gate=${gate} conf=${sc.confidence.toFixed(2)} mention=${mentioned} agg=${aggCount} "${scText.slice(0, 40)}"`);
-                    }
-                    // block 模式: 低分 且 未被 @ 且 **不带图** → 不唤醒(append 进上下文, 消息不丢)
-                    // ⚠️ 2026-09-13 主人定稿: **取消低置信保护** —— 被 @ 的永远放行, 其余一律只看分数。
-                    //
-                    // ⚠️ 2026-09-13 三次修(主人问"图片的消息不受影响吧" —— 查记录发现**真的受影响**):
-                    //    纯图片(sc 为空)本来就不拦, 但**库里已有的图**会借库标签当评分文本 → 因此有分数,
-                    //    而且那个分数往往是低分(实测: 【表情: 微笑】+库内图 = 0.022) → 被拦掉。
-                    //    这跟"群友发图往往是给她看/求接梗"的初衷完全相反 ⇒ 现在**只要带图就一律不拦**
-                    //    (分数照记, 便于主人观察; 只是不拿它做拦截判定)。
-                    // 2026-09-15 改（主人："视频和文件不算是图片，为什么也默认唤醒了？"）：
-                    //   入口条件去掉 `sc &&` 与 `!firstImg` —— 无分（纯视频/纯文件）也要能拦，
-                    //   "该不该放行"全交给上面的 worth（含**附件类型开关**），这里只负责执行。
-                    //   （原来"带图不拦"里那个 firstImg 是**不区分格式**的，视频/文件跟着沾光 ✗）
-                    // ★ 2026-10-12 加 `!forced`：入站扩展用 `ctx.forceWake()` 显式要求"这条必须进站"时，
-                    //   连价值评分拦截也不再适用（forceWake 的定义就是"跳过一切值不值得回的判断"）。
-                    if (gate === 'block' && !mentioned && !aggMentioned && !forced && !worth) {
-                        const ag = record.agent;
-                        const sess = ag?.session;
-                        let appended = false;
-                        // ★ 2026-10-06: 人设未落盘的新会话【绝不能】静默 append（会把会话日志写废，
-                        //   见 session/surface-guard.ts）。跳过即可：内容不丢，下次唤醒由 [历史] 段带入。
-                        if (sess && typeof sess.append === 'function' && !skipSilentAppend(ag, logger, '价值评分')) {
-                            if (typeof ag?.whenIdle === 'function') {
-                                try {
-                                    await raceWithTimeout(ag.whenIdle(), 60_000);
+                            const agg = weightedAggregate(cands);
+                            if (agg) {
+                                aggScore = agg.score;
+                                aggParts = agg.parts;
+                                // ★ 主角 = 权重最大那条：文本 / 归因 / 档位全跟着它，绝不"平均出一个不存在的人"
+                                const top = cands[agg.topIndex];
+                                if (top) {
+                                    scText = top.text || scText;
+                                    srcSenderId = top.senderId;
+                                    srcSenderName = top.name;
+                                    srcFromWindow = top.fromWindow;
+                                    attTier = top.tier ?? attTier;
+                                    attOff = top.offset; // 只用于日志（分值里已经各自算过偏移，别再加一次）
                                 }
-                                catch { /* 超时继续追加 */ }
-                            }
-                            try {
-                                const _evA = sess.append('user/message', message, { surfaceOp: 'append' });
-                                try {
-                                    noteSegmentScore(sess, _evA?.seq, inboundScore);
-                                }
-                                catch { /* ignore */ }
-                                appended = true;
-                            }
-                            catch (err) {
-                                logger.warn(`[价值评分] 低分 append 失败(仍然不唤醒): ${err instanceof Error ? err.message : String(err)}`);
                             }
                         }
                         else {
-                            logger.warn('[价值评分] 低分但会话无 append 能力 —— 仍然不唤醒(这条可能不进上下文)');
+                            // 旧口径：取最高
+                            others.forEach((o, i) => {
+                                if (!o)
+                                    return;
+                                if (!sc || o.score > sc.score) {
+                                    sc = o;
+                                    scText = extras[i]?.text ?? scText;
+                                    // ★ 文本换人 → 归因也换人（否则就是"用别人的语气、扣别人的分"）
+                                    srcSenderId = extras[i]?.senderId ?? srcSenderId;
+                                    srcSenderName = extras[i]?.senderName ?? srcSenderName;
+                                    srcFromWindow = true;
+                                }
+                            });
                         }
-                        record.lastInboundAt = Date.now();
-                        logger.debug(`[价值评分] 不唤醒 ${sc ? sc.score.toFixed(2) : `无分`}<${minScore} (gate=block, appended=${appended}): key=${scope}:${peerId} "${plain.slice(0, 30)}"`);
-                        // ⚠️ 2026-09-13(主人要求"没产生回复就别消耗回复冷却"): 上游派发时戳了一枚群冷却,
-                        //    既然这次**没唤醒=没回复**, 就把那枚冷却还回去 —— 否则一条低分闲聊会白让群里静默 90 秒。
-                        const rb = mwState.qqCooldownRollback;
-                        if (rb && typeof rb.restore === 'function') {
-                            try {
-                                rb.restore();
-                                mwState.qqCooldownRollback = undefined;
-                                logger.debug('[价值评分] 已回滚本群回复冷却(本次没产生回复)');
-                            }
-                            catch (err) {
-                                logger.warn(`[价值评分] 冷却回滚失败(忽略): ${err instanceof Error ? err.message : String(err)}`);
+                    }
+                    // 记录: 有分数→正常记; 纯图片无分数→也记一条(标 img, 让"图片也在观察范围"看得见)
+                    // ⚠️ 2026-09-15 改：**任何附件**都要进这个块 —— 否则"纯视频 / 纯文件"（既没文字、又不是图）
+                    //   会整块跳过"值不值得唤醒"的判断，等于无条件放行，附件开关就形同虚设了。
+                    const hasAnyAttachment = attKinds.image || attKinds.video || attKinds.voice || attKinds.file;
+                    // 2026-09-30: 纯文字**没算出分**时也记一行(标 无分) —— 否则观察期里看不出这条到底评没评
+                    const textNoScore = !sc && !firstImg && !hasAnyAttachment && String(msg.content || '').trim() !== ''; // ⚠️ 只能用此处已在作用域内的 msg.content(scText 声明在后面, 引用会 TDZ 抛错)
+                    if (sc || firstImg || hasAnyAttachment || textNoScore) {
+                        // 会话级门槛: 用本会话算出的 minScore 判定(不是 scorer 内部的默认值); 无分(纯图)视作放行
+                        // 判定分：加权模式用**综合分**（Σ权×有效分 / Σ权，各条的好感偏移已在里面算过）；
+                        //   单条模式仍是 原始分 + 好感偏移。⚠️ 别重复加偏移（加权时 attOff 只用于日志）。
+                        // 再减"**@了别人**"的惩罚（2026-09-15 主人修正：不是"没人@她"要扣分 ——
+                        //   没人@她恰恰是她该主动挑话插的常态；真正该扣的是"这句 @ 的是别人"，那轮对话方向是那个人）。
+                        const mentionPen = mentionedOthers ? OTHER_MENTION_PENALTY : 0;
+                        const effScore = (aggScore !== undefined ? aggScore : (sc ? sc.score + attOff : 0)) - mentionPen;
+                        try {
+                            if (sc)
+                                inboundScore = Math.round(sc.score * 1000) / 1000;
+                        }
+                        catch { /* ignore */ }
+                        // ── 附件唤醒开关（2026-09-15 主人定：图片/视频/语音/文件**分别**决定是否无视分数唤醒）──
+                        //   现状问题：原来只要是"带图"就一律放行 —— 而"图"里混着视频/语音/文件（收集时不区分格式）。
+                        //   新规则：
+                        //     · 有分数 → 够分 **或** 该类型允许放行
+                        //     · 没分数（纯附件、没文字可评）→ **只有该类型允许放行**才唤醒
+                        //         ↳ 这条是关键：否则"取消勾选"等于没勾（无分一律放行的话，开关形同虚设）
+                        const attP = config.localModel?.attachmentPassthrough ?? {};
+                        const mediaPass = (attKinds.image && attP.image !== false) || // 图片：默认放行（群友发图常是给她看的）
+                            (attKinds.video && attP.video === true) || // 视频：默认不放行
+                            (attKinds.voice && attP.voice === true) || // 语音：默认不放行（有转录文字就按文字评）
+                            (attKinds.file && attP.file === true); // 文件：默认不放行
+                        const worth = sc ? (effScore >= minScore || mediaPass) : mediaPass;
+                        try {
+                            traceContextless('[gate] worth=' + String(worth) + ' gate=' + gate + ' min=' + String(minScore)
+                                + ' score=' + (sc ? sc.score.toFixed(3) : '无分') + ' eff=' + String(effScore) + ' mediaPass=' + String(mediaPass));
+                        }
+                        catch { /* ignore */ }
+                        // ★ Batch 3.6：先算一次 query 向量，相关度与情绪共用 ——
+                        //   原来两个函数各自 `embedQuery`，同一条消息跑两遍 ONNX，冷启动还会一起撞模型初始化。
+                        //   ⚠️ 带上 mode 一起透传（M6/M7：绝不让 model 与 lexical 向量混点积）；
+                        //   预计算失败就传 undefined，两个函数各自兜底算，不影响功能。
+                        let precomputed;
+                        try {
+                            // ★ 评审 Minor：先 trim 判空 —— 纯图片/空文本消息不该白跑一次空串推理
+                            //   （冷启动时还会顺手把 ONNX 拉起来）。
+                            const qText = String(scText || plain).trim();
+                            if (qText) {
+                                const embedder = createLocalEmbedder({
+                                    modelDir: typeof lmCfg?.modelDir === 'string' ? lmCfg.modelDir : undefined,
+                                    logger,
+                                });
+                                if (embedder.available()) {
+                                    const qv = await embedder.embedQuery(qText);
+                                    const qMode = embedder.currentMode();
+                                    if (qv && qv.length > 0 && (qMode === 'model' || qMode === 'lexical'))
+                                        precomputed = { qv, mode: qMode };
+                                }
                             }
                         }
-                        clearGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId);
-                        return;
+                        catch { /* 预计算失败 → 各自算 */ }
+                        // ① 相关度(观察期, **只记录不参与判定**): 当前消息 ↔ 她上一条发言 / 群里最近 5 条(2026-09-13 主人定)
+                        // ③ 情绪粗分类(观察期**只记录**): 暖/冷/中性（2026-09-14 由"夸/骂"改名）
+                        // ★ Batch 3.6：两者**并行**跑（已共用 qv，这里再让后续流程重叠）
+                        const [rel, emo] = await Promise.all([
+                            computeRelevance({
+                                gid: scope === 'group' ? (msg.groupOpenid ?? '') : 'c2c',
+                                currentText: scText || plain,
+                                history: mwState.history,
+                                modelDir: typeof lmCfg?.modelDir === 'string' ? lmCfg.modelDir : undefined,
+                                logger,
+                                precomputed,
+                            }).catch(() => undefined),
+                            classifyEmo(scText || plain, {
+                                modelDir: typeof lmCfg?.modelDir === 'string' ? lmCfg.modelDir : undefined,
+                                logger,
+                                precomputed,
+                            }).catch(() => undefined),
+                        ]);
+                        // ② 好感度台账(观察期, **只统计不生效**): 互动 / 被点名 / 接话(相关度≥0.6)
+                        try {
+                            // ⚠️ 2026-09-13 修(借主人截图发现): 键原来只到"会话"(scope:peerId), 于是**整群消息累加到一条**、
+                            //   名字还被最后一个发言人覆盖(截图里"愤怒的小鸟 消息85"其实是整群总数)。改成**按人分键**。
+                            touchAffinity(dataRootOf(config), `person:${srcSenderId}`, {
+                                name: srcSenderName,
+                                mention: mentioned,
+                                reply: (rel?.relReply ?? 0) >= 0.6,
+                            });
+                            // 好感度（A 值）需要知道"这一轮在跟她说话的**是谁**"——出站事件只带会话、不带发送者，
+                            // 所以这里记一下最近发言的人，出站时用（键与会话一致：<scope>:<targetId>）。
+                            // ⚠️ 用 srcSender*（= 被计分那句话的真正说话人），不是 msg.sender*。
+                            noteLastSender(scope === 'group' ? `group:${msg.groupOpenid ?? ''}` : `c2c:${srcSenderId}`, srcSenderId, srcSenderName, confidentEmo(emo));
+                            // 日报台账(2026-09-13 主人要《本周亲密度小报》): 按天分桶, 只记肉眼可核的事实
+                            if (scope === 'group' && msg.groupOpenid) {
+                                touchDaily(dataRootOf(config), msg.groupOpenid, srcSenderId, {
+                                    name: srcSenderName,
+                                    mention: mentioned,
+                                    reply: (rel?.relReply ?? 0) >= 0.6,
+                                    img: Boolean(firstImg),
+                                });
+                            }
+                        }
+                        catch { /* ignore */ }
+                        appendScoreLog(dataRootOf(config), {
+                            gid: scope === 'group' ? (msg.groupOpenid ?? '') : 'c2c',
+                            sender: srcSenderName || srcSenderId,
+                            // ★ 记下"sender 是从聚合窗口里挑出来的"（不是窗口最后那个人）—— 排查归因问题必需
+                            senderFromWindow: srcFromWindow || undefined,
+                            mention: mentioned || aggMentioned || undefined,
+                            score: sc ? Math.round(sc.score * 1000) / 1000 : undefined,
+                            // 判定真正用的分：加权模式=Σ(权×有效分)/Σ权；单条模式=原始分+好感偏移
+                            // 判定分：有原始分**或**有加权综合分，都要记。
+                            //   （2026-09-14 修：原来只在 sc 存在时记 —— 纯图那条自己没分、但窗口里别人有分，
+                            //     加权综合分照样成立，结果面板显示成「📷 + [合·加权]」自相矛盾）
+                            scoreAdj: (sc || aggScore !== undefined) ? Math.round(effScore * 1000) / 1000 : undefined,
+                            worth,
+                            // 被点名 → **必回**（2026-09-14 主人："@不是保证触发吗？"）
+                            //   拦截条件三处都写着 `!mentioned`，所以被 @ 时分数再低也放行；
+                            //   但 worth 只表示"分数够不够"，日志里会显示成没通过 → 单记一个字段说明白。
+                            mentionForced: (mentioned || aggMentioned) || undefined,
+                            // ★ 2026-10-12：这条是**入站扩展强制入站**（`ctx.forceWake()`）—— 与"被 @"分开记，
+                            //   排查"为什么低分还回话"时一眼能分辨是扩展显式要求的，而不是评分坏了。
+                            forceWake: forced || undefined,
+                            forceWakeWhy: forced ? (typeof mwState.qqInboundForceWakeReason === 'string' ? mwState.qqInboundForceWakeReason : undefined) : undefined,
+                            min: minScore,
+                            // 好感度档位与偏移（2026-09-14 定稿：偏移**加在分数上**，门槛保持主人设的值不动）
+                            //   ⚠️ 加权模式下 attTier/attOff 是**主角那条**的（权重最大的人），分值本身已各算各的
+                            attTier,
+                            attOff: attOff || undefined,
+                            // @了别人 → 判定分扣了多少（2026-09-15 加；0/undefined = 没扣）
+                            pen: mentionPen || undefined,
+                            penWhy: mentionPen ? 'mentionOther' : undefined,
+                            // 加权明细：每条 {n:昵称, s:价值分, r:好感占比, w:权重} —— 事后能复算出综合分
+                            aggWeighted: aggParts ? true : undefined,
+                            aggParts,
+                            minBase: baseMin,
+                            gate, // 2026-09-13 加: 记下**当时生效的模式**(排查"为什么低分还回话"必需; 以前只记 min, log/block 分不出来)
+                            img: firstImg ? true : undefined,
+                            // 附件类型（2026-09-15）：记下这条带的是视频/语音/文件，便于核对"开关到底生没生效"
+                            mediaKinds: hasAnyAttachment
+                                ? Object.entries(attKinds).filter(([, v]) => v).map(([k]) => k).join('+')
+                                : undefined,
+                            lib: libItem ? true : undefined,
+                            // 图在库 ≠ 能借它评分：**待整理区（candidate）的图还没打标签/描述**，
+                            // 借不到文字 → 评不了分。分开记一个字段，面板好把话说明白
+                            // （2026-09-14 主人问"怎么有时候评分变成一个 emoji 了"时发现的）
+                            libText: libText ? true : undefined,
+                            conf: sc ? Math.round(sc.confidence * 1000) / 1000 : undefined,
+                            // 相关度(观察期): relReply=接她的话 / relHist=接群里的话题 / final=期望的融合分(暂不生效)
+                            relReply: rel?.relReply,
+                            // 情绪粗分类(观察期只记录): emo=暖|冷|中性(2026-09-14 从"夸/骂"改名), 分数与差值便于事后核对准不准
+                            emo: emo?.label,
+                            emoScore: emo?.best,
+                            emoMargin: emo?.margin,
+                            relHist: rel?.relHist,
+                            final: sc ? Math.round((0.6 * sc.score + 0.25 * (rel?.relReply ?? 0) + 0.15 * (rel?.relHist ?? 0)) * 1000) / 1000 : undefined,
+                            agg: aggCount || undefined,
+                            top: sc ? sc.top.map((n) => `${n.m.slice(0, 14)}|${n.y}|${n.s.toFixed(2)}`) : undefined,
+                            text: scText.slice(0, 120),
+                        });
+                        if (sc) {
+                            logger.debug(`im-qqbot: 价值评分 ${sc.score.toFixed(3)} worth=${worth} min=${minScore} gate=${gate} conf=${sc.confidence.toFixed(2)} mention=${mentioned} agg=${aggCount} "${scText.slice(0, 40)}"`);
+                        }
+                        // block 模式: 低分 且 未被 @ 且 **不带图** → 不唤醒(append 进上下文, 消息不丢)
+                        // ⚠️ 2026-09-13 主人定稿: **取消低置信保护** —— 被 @ 的永远放行, 其余一律只看分数。
+                        //
+                        // ⚠️ 2026-09-13 三次修(主人问"图片的消息不受影响吧" —— 查记录发现**真的受影响**):
+                        //    纯图片(sc 为空)本来就不拦, 但**库里已有的图**会借库标签当评分文本 → 因此有分数,
+                        //    而且那个分数往往是低分(实测: 【表情: 微笑】+库内图 = 0.022) → 被拦掉。
+                        //    这跟"群友发图往往是给她看/求接梗"的初衷完全相反 ⇒ 现在**只要带图就一律不拦**
+                        //    (分数照记, 便于主人观察; 只是不拿它做拦截判定)。
+                        // 2026-09-15 改（主人："视频和文件不算是图片，为什么也默认唤醒了？"）：
+                        //   入口条件去掉 `sc &&` 与 `!firstImg` —— 无分（纯视频/纯文件）也要能拦，
+                        //   "该不该放行"全交给上面的 worth（含**附件类型开关**），这里只负责执行。
+                        //   （原来"带图不拦"里那个 firstImg 是**不区分格式**的，视频/文件跟着沾光 ✗）
+                        // ★ 2026-10-12 加 `!forced`：入站扩展用 `ctx.forceWake()` 显式要求"这条必须进站"时，
+                        //   连价值评分拦截也不再适用（forceWake 的定义就是"跳过一切值不值得回的判断"）。
+                        if (gate === 'block' && !mentioned && !aggMentioned && !forced && !worth) {
+                            const ag = record.agent;
+                            const sess = ag?.session;
+                            let appended = false;
+                            // ★ 2026-10-06: 人设未落盘的新会话【绝不能】静默 append（会把会话日志写废，
+                            //   见 session/surface-guard.ts）。跳过即可：内容不丢，下次唤醒由 [历史] 段带入。
+                            if (sess && typeof sess.append === 'function' && !skipSilentAppend(ag, logger, '价值评分')) {
+                                if (typeof ag?.whenIdle === 'function') {
+                                    try {
+                                        await raceWithTimeout(ag.whenIdle(), 60_000);
+                                    }
+                                    catch { /* 超时继续追加 */ }
+                                }
+                                try {
+                                    const _evA = sess.append('user/message', message, { surfaceOp: 'append' });
+                                    try {
+                                        noteSegmentScore(sess, _evA?.seq, inboundScore);
+                                    }
+                                    catch { /* ignore */ }
+                                    appended = true;
+                                }
+                                catch (err) {
+                                    logger.warn(`[价值评分] 低分 append 失败(仍然不唤醒): ${err instanceof Error ? err.message : String(err)}`);
+                                }
+                            }
+                            else {
+                                logger.warn('[价值评分] 低分但会话无 append 能力 —— 仍然不唤醒(这条可能不进上下文)');
+                            }
+                            record.lastInboundAt = Date.now();
+                            logger.debug(`[价值评分] 不唤醒 ${sc ? sc.score.toFixed(2) : `无分`}<${minScore} (gate=block, appended=${appended}): key=${scope}:${peerId} "${plain.slice(0, 30)}"`);
+                            // ⚠️ 2026-09-13(主人要求"没产生回复就别消耗回复冷却"): 上游派发时戳了一枚群冷却,
+                            //    既然这次**没唤醒=没回复**, 就把那枚冷却还回去 —— 否则一条低分闲聊会白让群里静默 90 秒。
+                            const rb = mwState.qqCooldownRollback;
+                            if (rb && typeof rb.restore === 'function') {
+                                try {
+                                    rb.restore();
+                                    mwState.qqCooldownRollback = undefined;
+                                    logger.debug('[价值评分] 已回滚本群回复冷却(本次没产生回复)');
+                                }
+                                catch (err) {
+                                    logger.warn(`[价值评分] 冷却回滚失败(忽略): ${err instanceof Error ? err.message : String(err)}`);
+                                }
+                            }
+                            clearGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId);
+                            if (appended) {
+                                _commitPendingSilent();
+                                setInboundResult(false, 'silent-low-score');
+                            }
+                            else {
+                                setInboundResult(false, 'low-score-skipped');
+                            }
+                            return;
+                        }
+                        // ② 附件放行（图片默认放行、或主人勾了放行的类型）：只打日志，分数照记
+                        //   ★ 2026-10-12 加 `!forced`：forceWake 已经无条件放行了，这条日志不该再说"附件放行"。
+                        if (gate === 'block' && !mentioned && !forced && mediaPass && (sc ? sc.score < minScore : true)) {
+                            const kinds = Object.entries(attKinds).filter(([, v]) => v).map(([k]) => k).join('+');
+                            logger.debug(`[价值评分] 附件放行(${kinds || '未知'})不看分数 ${sc ? sc.score.toFixed(2) : '无分'}<${minScore}: key=${scope}:${peerId}`);
+                        }
+                        // ★ 2026-10-12：forceWake 导致的"低分照样进站"单独留一行——排查"为什么低分还回话"时，
+                        //   看到这行就知道是**入站扩展显式要求**的（而不是模式配错/评分坏了）。
+                        if (forced && !worth) {
+                            logger.debug(`[价值评分] 强制入站(入站扩展 forceWake${String(mwState.qqInboundForceWakeReason ?? '') ? `: ${String(mwState.qqInboundForceWakeReason)}` : ''})` +
+                                ` → 跳过低分拦截 ${sc ? sc.score.toFixed(2) : '无分'}<${minScore}${aggCount ? ` agg=${aggCount}` : ''}: key=${scope}:${peerId} "${plain.slice(0, 30)}"`);
+                        }
+                        if (sc && gate !== 'block' && !mentioned && !forced && !worth) {
+                            // ⚠️ 提到 info(2026-09-13): 主人排查"低分为什么还回话"时, 一眼就能在控制台看到
+                            //    "哦，是模式还在 log" —— 而不是靠猜。平时也就每次群消息一行, 可接受。
+                            logger.debug(`[价值评分] 低分放行(模式=${gate} 不是 block 所以不拦) ${sc.score.toFixed(2)}<${minScore}${aggCount ? ` agg=${aggCount}` : ''}: key=${scope}:${peerId} "${plain.slice(0, 30)}"`);
+                        }
                     }
-                    // ② 附件放行（图片默认放行、或主人勾了放行的类型）：只打日志，分数照记
-                    //   ★ 2026-10-12 加 `!forced`：forceWake 已经无条件放行了，这条日志不该再说"附件放行"。
-                    if (gate === 'block' && !mentioned && !forced && mediaPass && (sc ? sc.score < minScore : true)) {
-                        const kinds = Object.entries(attKinds).filter(([, v]) => v).map(([k]) => k).join('+');
-                        logger.debug(`[价值评分] 附件放行(${kinds || '未知'})不看分数 ${sc ? sc.score.toFixed(2) : '无分'}<${minScore}: key=${scope}:${peerId}`);
-                    }
-                    // ★ 2026-10-12：forceWake 导致的"低分照样进站"单独留一行——排查"为什么低分还回话"时，
-                    //   看到这行就知道是**入站扩展显式要求**的（而不是模式配错/评分坏了）。
-                    if (forced && !worth) {
-                        logger.debug(`[价值评分] 强制入站(入站扩展 forceWake${String(mwState.qqInboundForceWakeReason ?? '') ? `: ${String(mwState.qqInboundForceWakeReason)}` : ''})` +
-                            ` → 跳过低分拦截 ${sc ? sc.score.toFixed(2) : '无分'}<${minScore}${aggCount ? ` agg=${aggCount}` : ''}: key=${scope}:${peerId} "${plain.slice(0, 30)}"`);
-                    }
-                    if (sc && gate !== 'block' && !mentioned && !forced && !worth) {
-                        // ⚠️ 提到 info(2026-09-13): 主人排查"低分为什么还回话"时, 一眼就能在控制台看到
-                        //    "哦，是模式还在 log" —— 而不是靠猜。平时也就每次群消息一行, 可接受。
-                        logger.debug(`[价值评分] 低分放行(模式=${gate} 不是 block 所以不拦) ${sc.score.toFixed(2)}<${minScore}${aggCount ? ` agg=${aggCount}` : ''}: key=${scope}:${peerId} "${plain.slice(0, 30)}"`);
+                }
+                catch (e) {
+                    // ⚠️ 这条是**fail-open 的可见化**: 评分环节出异常 = 照旧唤醒(不能因为打分坏了把群静音),
+                    //    但必须在控制台留痕迹, 否则"低分还回话"永远查不出来。
+                    logger.warn(`im-qqbot: 价值评分异常(本次照常唤醒): ${e instanceof Error ? e.message : String(e)}`);
+                }
+            }
+        }
+        // ★ 2026-12-18：入站扩展标记「仅静默入站不唤醒 AI」（如私聊菜单「不唤醒AI」开关）。
+        //   与 forceWake 同时出现时，强唤醒优先于静默。
+        //   此处已完成媒体下载、图片转多模态块与引用组装：
+        //     · 会话空闲且人设已落盘 → `session.append` 持久化落盘（重启不丢、WebUI 立刻可见，不唤醒 LLM）；
+        //     · 回合进行中或全新会话人设尚未落盘 → `agent.inject`（next-step / wakeup:false，不拆 tool_calls、不写坏新会话、不唤醒 LLM）；
+        //     · 绝不回落到 `followup`（严守「不唤醒 AI」契约）。
+        const consumedHistoryIds = () => {
+            if (Array.isArray(mwState.qqConsumedHistoryIds))
+                return mwState.qqConsumedHistoryIds;
+            const ids = new Set();
+            for (const h of (mwState.history ?? [])) {
+                const id = String(h.messageId ?? '').trim();
+                if (id)
+                    ids.add(id);
+            }
+            const curId = String(msg.messageId ?? '').trim();
+            if (curId)
+                ids.add(curId);
+            return [...ids];
+        };
+        const extSilentOnly = mwState.qqInboundSilentOnly === true && mwState.qqInboundForceWake !== true;
+        if (extSilentOnly) {
+            // ★ 2026-12-18（PR #155 复审 Major #1 + CodeRabbit）：在静默落盘/注入前先构建多模态图片块，
+            //   并将组包与「已发送提交」拆开 —— 仅当最终 `stored === true` 时才 commit 已发送标记，
+            //   避免 session.append 与 agent.inject 双双失败时图片被永久吞掉。
+            //   ⚠️ 红线：绝不能在静默分支里调用 markTurnActive（静默不唤醒 AI，不会触发 turn/end）。
+            let commitAggImages;
+            let releaseAggImages;
+            try {
+                if (config.imageAggregate?.enabled === true) {
+                    const _drAgg = dataRootOf(config);
+                    const _scopedAggKey = aggKeyOf(_drAgg, scope, peerId);
+                    const _effectiveAggKey = pendingAggImages(_scopedAggKey).length > 0 ? _scopedAggKey : `${scope}:${peerId}`;
+                    const prep = await prepareAggregateBlocks(_effectiveAggKey, record.agent, logger, _drAgg);
+                    if (prep && prep.blocks.length > 0) {
+                        const prev = message.content ?? content;
+                        message = createUserMessage({ content: [...prev, ...prep.blocks], source: { kind: 'user' } });
+                        commitAggImages = prep.commit;
+                        releaseAggImages = prep.release;
+                        logger.info(`[silent-only][图片聚合] 已准备静默图片块: key=${scope}:${peerId} 块数=${prep.blocks.length}`);
                     }
                 }
             }
             catch (e) {
-                // ⚠️ 这条是**fail-open 的可见化**: 评分环节出异常 = 照旧唤醒(不能因为打分坏了把群静音),
-                //    但必须在控制台留痕迹, 否则"低分还回话"永远查不出来。
-                logger.warn(`im-qqbot: 价值评分异常(本次照常唤醒): ${e instanceof Error ? e.message : String(e)}`);
+                logger.warn(`[silent-only][图片聚合] 构建图片块失败(降级纯文本静默写入): ${e instanceof Error ? e.message : String(e)}`);
             }
+            const liveAgent = () => record.agent;
+            const injectOnly = () => {
+                const curA = liveAgent();
+                if (typeof curA?.inject !== 'function')
+                    return false;
+                try {
+                    curA.inject(message);
+                    return true;
+                }
+                catch (err) {
+                    logger.warn(`[silent-only] agent.inject 失败: ${err instanceof Error ? err.message : String(err)}`);
+                    return false;
+                }
+            };
+            let stored = false;
+            const a0 = liveAgent();
+            const sess0 = a0?.session;
+            const busyNow = record.turnActive === true || record.turnDispatched === true;
+            if (!busyNow && sess0 && typeof sess0.append === 'function' && !skipSilentAppend(a0, logger, 'silent-only')) {
+                try {
+                    let idleConfirmed = true;
+                    if (typeof a0.whenIdle === 'function') {
+                        try {
+                            idleConfirmed = (await raceWithTimeout(a0.whenIdle().then(() => true), 5_000)) === true;
+                        }
+                        catch {
+                            idleConfirmed = false;
+                        }
+                    }
+                    // 若 await whenIdle 期间同键完成了明确换档（record.agent 已换为新档），
+                    // 绝不把旧档的静默消息写入新档，也不复用旧档空闲确认；交由上方 release 释放图片占用并退出。
+                    const curA = liveAgent();
+                    const curSess = curA?.session;
+                    if (curA !== a0) {
+                        logger.debug(`[silent-only] await whenIdle 期间会话已换档，放弃跨档静默写入: key=${scope}:${peerId}`);
+                        stored = false;
+                    }
+                    else if (!idleConfirmed
+                        || record.turnActive === true
+                        || record.turnDispatched === true
+                        || !curSess
+                        || typeof curSess.append !== 'function'
+                        || skipSilentAppend(curA, logger, 'silent-only')) {
+                        stored = injectOnly();
+                    }
+                    else {
+                        const _evS = curSess.append('user/message', message, { surfaceOp: 'append' });
+                        try {
+                            noteSegmentScore(curSess, _evS?.seq, inboundScore);
+                        }
+                        catch { /* ignore */ }
+                        stored = true;
+                    }
+                }
+                catch (err) {
+                    logger.warn(`[silent-only] append 失败，降级 agent.inject: ${err instanceof Error ? err.message : String(err)}`);
+                    stored = injectOnly();
+                }
+            }
+            else {
+                stored = injectOnly();
+            }
+            if (stored) {
+                _commitPendingSilent();
+                try {
+                    commitAggImages?.();
+                }
+                catch { /* ignore */ }
+            }
+            else {
+                try {
+                    releaseAggImages?.();
+                }
+                catch { /* ignore */ }
+            }
+            record.lastInboundAt = Date.now();
+            if (stored && scope === 'group') {
+                consumeGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId, consumedHistoryIds());
+            }
+            // ★ 2026-12-18（PR #155 复审 Minor #5）：静默路径未唤醒 AI、未产生回复，
+            //   若上游群冷却中间件（聚合关闭或 silenceSec=0 直放路径）已先占用冷却，返回前必须归还。
+            try {
+                mwState.qqCooldownRollback?.restore();
+            }
+            catch { /* ignore */ }
+            mwState.qqCooldownRollback = undefined;
+            const why = typeof mwState.qqInboundSilentOnlyReason === 'string' && mwState.qqInboundSilentOnlyReason
+                ? ` (${mwState.qqInboundSilentOnlyReason})`
+                : '';
+            logger.debug(`[silent-only] 已静默写入上下文(不唤醒${why}): key=${scope}:${peerId} stored=${stored}`);
+            setInboundResult(false, 'silent-only');
+            return;
         }
-    }
-    // ★ 2026-12-18：入站扩展标记「仅静默入站不唤醒 AI」（如私聊菜单「不唤醒AI」开关）。
-    //   与 forceWake 同时出现时，强唤醒优先于静默。
-    //   此处已完成媒体下载、图片转多模态块与引用组装：
-    //     · 会话空闲且人设已落盘 → `session.append` 持久化落盘（重启不丢、WebUI 立刻可见，不唤醒 LLM）；
-    //     · 回合进行中或全新会话人设尚未落盘 → `agent.inject`（next-step / wakeup:false，不拆 tool_calls、不写坏新会话、不唤醒 LLM）；
-    //     · 绝不回落到 `followup`（严守「不唤醒 AI」契约）。
-    const consumedHistoryIds = () => {
-        if (Array.isArray(mwState.qqConsumedHistoryIds))
-            return mwState.qqConsumedHistoryIds;
-        const ids = new Set();
-        for (const h of (mwState.history ?? [])) {
-            const id = String(h.messageId ?? '').trim();
-            if (id)
-                ids.add(id);
+        // 完全不思考(nothink, 2026-09-07 主人定): QQ 入站不唤醒 LLM, 但消息仍要进入上下文。
+        // 组装好的完整 agentBody(含时间戳/发送者标签/历史)以 user/message append 进会话,
+        // surfaceOp='append' 不唤醒 —— 下次 web 对话或真人消息唤醒时, AI 自然看到这段记录。
+        if (config.outboundMode === 'nothink') {
+            const a = record.agent;
+            const sess = a?.session;
+            const enqueueCurrentNothink = () => {
+                // 先按代次归还先前暂存，再把本条追加入队尾，保持严格时序且绝不跨 /new 污染新会话
+                _restorePendingSilent();
+                enqueuePendingSilent(_pendingDr, _pendingPeerKey, formatPendingSilentLine(msg.senderName, msg.senderId, String(msg.content ?? ''), Array.isArray(msg.attachments) ? msg.attachments : undefined), _takenSilent.gen);
+                // 群聊同步清历史缓存，避免下次唤醒时 [历史] 段与暂存摘要重复出现
+                if (scope === 'group') {
+                    clearGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId);
+                }
+            };
+            if (sess && typeof sess.append === 'function') {
+                // ★ 2026-10-06: 人设未落盘 ⇒ 绝不能静默 append（会把会话日志写废，见 surface-guard.ts）。
+                //   nothink 的语义是「不唤醒」，所以这里保持不唤醒并把消息送入跨渠道暂存队列（QQ 与官方 IM 同口径）。
+                if (skipSilentAppend(a, logger, 'nothink')) {
+                    record.lastInboundAt = Date.now();
+                    enqueueCurrentNothink();
+                    setInboundResult(false, 'nothink-skipped');
+                    return;
+                }
+                try {
+                    // 🔒 等 LLM 回合结束再 append(主人硬约束 2026-09-09): 回合活跃时严禁 append(拆散 tool_calls 坏记录)
+                    if (typeof a.whenIdle === 'function') {
+                        try {
+                            await raceWithTimeout(a.whenIdle(), 60_000);
+                        }
+                        catch { /* 超时/异常放弃写回 */ }
+                    }
+                    // 二次核验：等 whenIdle 期间若会话已换档/重置仍未落盘 system 头，绝不硬写
+                    if (skipSilentAppend(a, logger, 'nothink')) {
+                        record.lastInboundAt = Date.now();
+                        enqueueCurrentNothink();
+                        setInboundResult(false, 'nothink-skipped');
+                        return;
+                    }
+                    record.lastInboundAt = Date.now();
+                    const _evB = sess.append('user/message', message, { surfaceOp: 'append' });
+                    try {
+                        noteSegmentScore(sess, _evB?.seq, inboundScore);
+                    }
+                    catch { /* ignore */ }
+                    logger.debug(`[nothink] 已 append(不唤醒): key=${scope}:${peerId}`);
+                    // append 后同样清群历史缓存: 避免下次真人触发时把这段再打包一遍(上下文不重复)
+                    if (scope === 'group') {
+                        clearGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId);
+                    }
+                    _commitPendingSilent();
+                    setInboundResult(false, 'nothink');
+                    return;
+                }
+                catch (err) {
+                    logger.warn(`[nothink] append 失败（保持静默并暂存，不唤醒模型）: ${err instanceof Error ? err.message : String(err)}`);
+                    record.lastInboundAt = Date.now();
+                    enqueueCurrentNothink();
+                    setInboundResult(false, 'nothink-failed');
+                    return;
+                }
+            }
+            logger.warn(`[nothink] 会话无 append 能力（保持静默并暂存，不唤醒模型）: key=${scope}:${peerId}`);
+            record.lastInboundAt = Date.now();
+            enqueueCurrentNothink();
+            setInboundResult(false, 'nothink-unavailable');
+            return;
         }
-        const curId = String(msg.messageId ?? '').trim();
-        if (curId)
-            ids.add(curId);
-        return [...ids];
-    };
-    const extSilentOnly = mwState.qqInboundSilentOnly === true && mwState.qqInboundForceWake !== true;
-    if (extSilentOnly) {
-        // ★ 2026-12-18（PR #155 复审 Major #1 + CodeRabbit）：在静默落盘/注入前先构建多模态图片块，
-        //   并将组包与「已发送提交」拆开 —— 仅当最终 `stored === true` 时才 commit 已发送标记，
-        //   避免 session.append 与 agent.inject 双双失败时图片被永久吞掉。
-        //   ⚠️ 红线：绝不能在静默分支里调用 markTurnActive（静默不唤醒 AI，不会触发 turn/end）。
-        let commitAggImages;
-        let releaseAggImages;
+        record.lastInboundAt = Date.now();
+        // ★ issue #90：先记下进来时回合是否已在跑（必须在下面置 true 之前）。
+        // ★ 2026-12-06（fork 移植）：同样先自愈卡死标记，否则这条消息会被塞进一个早就不存在的回合。
+        if (healStuckTurn(record)) {
+            try {
+                console.warn('[turn] 卡死标记已自愈 key=' + record.sessionKey + '（turn/end 丢失？）');
+            }
+            catch { /* ignore */ }
+        }
+        const wasTurnActive = record.turnActive === true;
+        // 忙回合隔离红线：只要当前已有回合在跑（无论主人或非主人），面板配置任务统一拒绝，避免混入正在执行的回合或错回合排队
+        if ((wasTurnActive || record.turnDispatched === true) && panelAuth) {
+            setInboundResult(false, isCurrentTurnOwnerOrPanel(record) ? 'busy' : 'busy-non-owner');
+            return;
+        }
+        // 置回合活跃(消息聚合, 2026-09-07): followup 发出即算回合开始, debounce 见忙攒消息; turn/end 由 outbound 复位
+        // ★ 2026-12-06（fork 移植）：走 markTurnActive，顺带记 turnActiveAt（超时自愈的依据）。
+        //   ⚠️ 此处仅预占位 `turnActive`（不写 `turnSenderId`），真正绑定推迟到 `followup` 前一微秒，
+        //      彻底消除 `await buildAggregateBlocks` / `await callWakeHooks` 期间后台唤醒误继承主人身份的窗口。
+        markTurnActive(record, Date.now(), { refresh: !wasTurnActive });
+        // ★ 2026-11-05：标记**本回合由 QQ 入站触发**（配合设置项 `webTurnSilent`：
+        //   只有 `turnOrigin==='qq'` 的回合正文块才发 QQ；web/桌面界面发起的回合没有这一步 → 静默）。
+        //   定时任务/面板任务那种伪造入站也走这里 ⇒ 它们照常发 QQ（不是"web 回合"）。
+        //   顺手清掉"因插话解除静默"的标记 —— 新回合重新开始算。
+        record.turnOrigin = 'qq';
+        record.interjectLifted = false;
+        record.turnStartAt = Date.now();
+        // ── 图片聚合注入（issue #40, 2026-11-06）──
+        //   只在这里做：① 已经过了价值评分/各条早退分支（这条**确实要唤醒**），
+        //   ② 还没 followup（能改 message）。nothink / 低分 append 那几条路都不碰 ——
+        //   它们没唤醒，塞图纯属白烧 token。
         try {
             if (config.imageAggregate?.enabled === true) {
                 const _drAgg = dataRootOf(config);
                 const _scopedAggKey = aggKeyOf(_drAgg, scope, peerId);
                 const _effectiveAggKey = pendingAggImages(_scopedAggKey).length > 0 ? _scopedAggKey : `${scope}:${peerId}`;
-                const prep = await prepareAggregateBlocks(_effectiveAggKey, record.agent, logger, _drAgg);
-                if (prep && prep.blocks.length > 0) {
+                const aggBlocks = await buildAggregateBlocks(_effectiveAggKey, record.agent, logger, _drAgg);
+                if (aggBlocks && aggBlocks.length > 0) {
                     const prev = message.content ?? content;
-                    message = createUserMessage({ content: [...prev, ...prep.blocks], source: { kind: 'user' } });
-                    commitAggImages = prep.commit;
-                    releaseAggImages = prep.release;
-                    logger.info(`[silent-only][图片聚合] 已准备静默图片块: key=${scope}:${peerId} 块数=${prep.blocks.length}`);
+                    message = createUserMessage({ content: [...prev, ...aggBlocks], source: { kind: 'user' } });
+                    logger.info(`[图片聚合] 已随本条消息注入长图: key=${scope}:${peerId} 块数=${aggBlocks.length}`);
                 }
             }
         }
         catch (e) {
-            logger.warn(`[silent-only][图片聚合] 构建图片块失败(降级纯文本静默写入): ${e instanceof Error ? e.message : String(e)}`);
+            logger.warn(`[图片聚合] 注入失败(不影响唤醒): ${e instanceof Error ? e.message : String(e)}`);
         }
-        const liveAgent = () => record.agent;
-        const injectOnly = () => {
-            const curA = liveAgent();
-            if (typeof curA?.inject !== 'function')
-                return false;
-            try {
-                curA.inject(message);
-                return true;
+        // ★ issue #90：回合进行中 → inject 插进当前回合，不 followup。
+        //   followup 进 next-turn（每次只 claim 1 条），inject 进 next-step（一次全 claim）。
+        //   位置在图片聚合**之后**：插话也要带上本批攒的图，否则这条会丢图。
+        //   跳过 captureSegment：那条说的是「唤醒 = 这一段结束」，插话没唤醒，不该把分段定格清空。
+        //   ⚠️ 判断要用「聚合之后」的实时状态，不能只看进来时存的 wasTurnActive ——
+        //      buildAggregateBlocks 是 await，期间完全可能收到 turn/end 把 record.turnActive 置回 false；
+        //      若那时仍走 inject，消息会躺在 next-step 里等下一次外部唤醒（等于漏回）。
+        // ★ 2026-12-18 主人定：主人在场不限制插话 —— 面板租约回合也不再把群友插话挡到下一回合
+        //   （群友插话不改 turnSenderId / panelTurnAuthorized，回合归属仍是发起人）。
+        if (wasTurnActive && record.turnActive === true && typeof record.agent.inject === 'function') {
+            if (panelAuth) {
+                setInboundResult(false, isCurrentTurnOwnerOrPanel(record) ? 'busy' : 'busy-non-owner');
+                return;
             }
-            catch (err) {
-                logger.warn(`[silent-only] agent.inject 失败: ${err instanceof Error ? err.message : String(err)}`);
-                return false;
+            if (segOwnerOpenid) {
+                // ★ 主人定：主人在场亲自插话进当前回合（inject）允许中途提权，便于多步回合中授权；
+                //   非主人插话及不进当前回合的静默旁观/低分拦截绝不改写 turnSenderId。
+                record.turnSenderId = segOwnerOpenid;
             }
-        };
-        let stored = false;
-        const a0 = liveAgent();
-        const sess0 = a0?.session;
-        const busyNow = record.turnActive === true || record.turnDispatched === true;
-        if (!busyNow && sess0 && typeof sess0.append === 'function' && !skipSilentAppend(a0, logger, 'silent-only')) {
-            try {
-                let idleConfirmed = true;
-                if (typeof a0.whenIdle === 'function') {
-                    try {
-                        idleConfirmed = (await raceWithTimeout(a0.whenIdle().then(() => true), 5_000)) === true;
-                    }
-                    catch {
-                        idleConfirmed = false;
-                    }
-                }
-                // 若 await whenIdle 期间同键完成了明确换档（record.agent 已换为新档），
-                // 绝不把旧档的静默消息写入新档，也不复用旧档空闲确认；交由上方 release 释放图片占用并退出。
-                const curA = liveAgent();
-                const curSess = curA?.session;
-                if (curA !== a0) {
-                    logger.debug(`[silent-only] await whenIdle 期间会话已换档，放弃跨档静默写入: key=${scope}:${peerId}`);
-                    stored = false;
-                }
-                else if (!idleConfirmed
-                    || record.turnActive === true
-                    || record.turnDispatched === true
-                    || !curSess
-                    || typeof curSess.append !== 'function'
-                    || skipSilentAppend(curA, logger, 'silent-only')) {
-                    stored = injectOnly();
-                }
-                else {
-                    const _evS = curSess.append('user/message', message, { surfaceOp: 'append' });
-                    try {
-                        noteSegmentScore(curSess, _evS?.seq, inboundScore);
-                    }
-                    catch { /* ignore */ }
-                    stored = true;
-                }
+            record.agent.inject(message);
+            _commitPendingSilent();
+            setInboundResult(true);
+            logger.debug(`→ inject sent(回合中): key=${scope}:${peerId}`);
+            // 插话分支提前 return，别漏掉群历史缓存清理：按本批快照已消费的 messageId 清理，保留下载期间新到达的消息。
+            if (scope === 'group') {
+                consumeGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId, consumedHistoryIds());
             }
-            catch (err) {
-                logger.warn(`[silent-only] append 失败，降级 agent.inject: ${err instanceof Error ? err.message : String(err)}`);
-                stored = injectOnly();
-            }
+            return;
         }
-        else {
-            stored = injectOnly();
-        }
-        if (stored) {
-            try {
-                commitAggImages?.();
-            }
-            catch { /* ignore */ }
-        }
-        else {
-            try {
-                releaseAggImages?.();
-            }
-            catch { /* ignore */ }
-        }
-        record.lastInboundAt = Date.now();
-        if (stored && scope === 'group') {
-            consumeGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId, consumedHistoryIds());
-        }
-        // ★ 2026-12-18（PR #155 复审 Minor #5）：静默路径未唤醒 AI、未产生回复，
-        //   若上游群冷却中间件（聚合关闭或 silenceSec=0 直放路径）已先占用冷却，返回前必须归还。
+        // 唤醒 = 这一段结束：先定格快照（含本条）再清空（主人定：唤醒即清空）
+        let segMain;
         try {
-            mwState.qqCooldownRollback?.restore();
+            segMain = captureSegment(segKey, {
+                wokeById: String(msg.messageId ?? ''),
+                wokeSenderId: String(msg.senderId ?? ''),
+                ownerOpenid: segOwnerOpenid,
+            });
         }
         catch { /* ignore */ }
-        mwState.qqCooldownRollback = undefined;
-        const why = typeof mwState.qqInboundSilentOnlyReason === 'string' && mwState.qqInboundSilentOnlyReason
-            ? ` (${mwState.qqInboundSilentOnlyReason})`
-            : '';
-        logger.debug(`[silent-only] 已静默写入上下文(不唤醒${why}): key=${scope}:${peerId} stored=${stored}`);
-        setInboundResult(false, 'silent-only');
-        return;
-    }
-    // 完全不思考(nothink, 2026-09-07 主人定): QQ 入站不唤醒 LLM, 但消息仍要进入上下文。
-    // 组装好的完整 agentBody(含时间戳/发送者标签/历史)以 user/message append 进会话,
-    // surfaceOp='append' 不唤醒 —— 下次 web 对话或真人消息唤醒时, AI 自然看到这段记录。
-    if (config.outboundMode === 'nothink') {
-        const a = record.agent;
-        const sess = a?.session;
-        if (sess && typeof sess.append === 'function') {
-            // ★ 2026-10-06: 人设未落盘 ⇒ 绝不能静默 append（会把会话日志写废，见 surface-guard.ts）。
-            //   nothink 的语义是「不唤醒」，所以这里保持不唤醒并直接返回：消息不丢 ——
-            //   它还在群历史里，下次真人消息唤醒时由 [历史] 段带入正文。
-            if (skipSilentAppend(a, logger, 'nothink')) {
-                record.lastInboundAt = Date.now();
-                setInboundResult(false, 'nothink-skipped');
-                return;
-            }
-            try {
-                // 🔒 等 LLM 回合结束再 append(主人硬约束 2026-09-09): 回合活跃时严禁 append(拆散 tool_calls 坏记录)
-                if (typeof a.whenIdle === 'function') {
-                    try {
-                        await raceWithTimeout(a.whenIdle(), 60_000);
-                    }
-                    catch { /* 超时/异常放弃写回 */ }
-                }
-                // 二次核验：等 whenIdle 期间若会话已换档/重置仍未落盘 system 头，绝不硬写
-                if (skipSilentAppend(a, logger, 'nothink')) {
-                    record.lastInboundAt = Date.now();
-                    setInboundResult(false, 'nothink-skipped');
-                    return;
-                }
-                record.lastInboundAt = Date.now();
-                const _evB = sess.append('user/message', message, { surfaceOp: 'append' });
-                try {
-                    noteSegmentScore(sess, _evB?.seq, inboundScore);
-                }
-                catch { /* ignore */ }
-                logger.debug(`[nothink] 已 append(不唤醒): key=${scope}:${peerId}`);
-                // append 后同样清群历史缓存: 避免下次真人触发时把这段再打包一遍(上下文不重复)
-                if (scope === 'group') {
-                    clearGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId);
-                }
-                setInboundResult(false, 'nothink');
-                return;
-            }
-            catch (err) {
-                logger.warn(`[nothink] append 失败（保持静默，不唤醒模型）: ${err instanceof Error ? err.message : String(err)}`);
-                record.lastInboundAt = Date.now();
-                setInboundResult(false, 'nothink-failed');
-                return;
-            }
+        // ★ 2026-11-30：唤醒前那一刻（onWake / phase='wakeStart'）—— 必须早于 followup
+        if (segMain) {
+            await callWakeHooks({ manager, config, logger, seg: segMain, scope, peerId, msg, isOwner: !!segOwnerOpenid, path: 'followup', origin: wakeOriginOf(msg, mwState) });
         }
-        logger.warn(`[nothink] 会话无 append 能力（保持静默，不唤醒模型）: key=${scope}:${peerId}`);
-        record.lastInboundAt = Date.now();
-        setInboundResult(false, 'nothink-unavailable');
-        return;
-    }
-    record.lastInboundAt = Date.now();
-    // ★ issue #90：先记下进来时回合是否已在跑（必须在下面置 true 之前）。
-    // ★ 2026-12-06（fork 移植）：同样先自愈卡死标记，否则这条消息会被塞进一个早就不存在的回合。
-    if (healStuckTurn(record)) {
-        try {
-            console.warn('[turn] 卡死标记已自愈 key=' + record.sessionKey + '（turn/end 丢失？）');
-        }
-        catch { /* ignore */ }
-    }
-    const wasTurnActive = record.turnActive === true;
-    // 忙回合隔离红线：只要当前已有回合在跑（无论主人或非主人），面板配置任务统一拒绝，避免混入正在执行的回合或错回合排队
-    if ((wasTurnActive || record.turnDispatched === true) && panelAuth) {
-        setInboundResult(false, isCurrentTurnOwnerOrPanel(record) ? 'busy' : 'busy-non-owner');
-        return;
-    }
-    // 置回合活跃(消息聚合, 2026-09-07): followup 发出即算回合开始, debounce 见忙攒消息; turn/end 由 outbound 复位
-    // ★ 2026-12-06（fork 移植）：走 markTurnActive，顺带记 turnActiveAt（超时自愈的依据）。
-    //   ⚠️ 此处仅预占位 `turnActive`（不写 `turnSenderId`），真正绑定推迟到 `followup` 前一微秒，
-    //      彻底消除 `await buildAggregateBlocks` / `await callWakeHooks` 期间后台唤醒误继承主人身份的窗口。
-    markTurnActive(record, Date.now(), { refresh: !wasTurnActive });
-    // ★ 2026-11-05：标记**本回合由 QQ 入站触发**（配合设置项 `webTurnSilent`：
-    //   只有 `turnOrigin==='qq'` 的回合正文块才发 QQ；web/桌面界面发起的回合没有这一步 → 静默）。
-    //   定时任务/面板任务那种伪造入站也走这里 ⇒ 它们照常发 QQ（不是"web 回合"）。
-    //   顺手清掉"因插话解除静默"的标记 —— 新回合重新开始算。
-    record.turnOrigin = 'qq';
-    record.interjectLifted = false;
-    record.turnStartAt = Date.now();
-    // ── 图片聚合注入（issue #40, 2026-11-06）──
-    //   只在这里做：① 已经过了价值评分/各条早退分支（这条**确实要唤醒**），
-    //   ② 还没 followup（能改 message）。nothink / 低分 append 那几条路都不碰 ——
-    //   它们没唤醒，塞图纯属白烧 token。
-    try {
-        if (config.imageAggregate?.enabled === true) {
-            const _drAgg = dataRootOf(config);
-            const _scopedAggKey = aggKeyOf(_drAgg, scope, peerId);
-            const _effectiveAggKey = pendingAggImages(_scopedAggKey).length > 0 ? _scopedAggKey : `${scope}:${peerId}`;
-            const aggBlocks = await buildAggregateBlocks(_effectiveAggKey, record.agent, logger, _drAgg);
-            if (aggBlocks && aggBlocks.length > 0) {
-                const prev = message.content ?? content;
-                message = createUserMessage({ content: [...prev, ...aggBlocks], source: { kind: 'user' } });
-                logger.info(`[图片聚合] 已随本条消息注入长图: key=${scope}:${peerId} 块数=${aggBlocks.length}`);
-            }
-        }
-    }
-    catch (e) {
-        logger.warn(`[图片聚合] 注入失败(不影响唤醒): ${e instanceof Error ? e.message : String(e)}`);
-    }
-    // ★ issue #90：回合进行中 → inject 插进当前回合，不 followup。
-    //   followup 进 next-turn（每次只 claim 1 条），inject 进 next-step（一次全 claim）。
-    //   位置在图片聚合**之后**：插话也要带上本批攒的图，否则这条会丢图。
-    //   跳过 captureSegment：那条说的是「唤醒 = 这一段结束」，插话没唤醒，不该把分段定格清空。
-    //   ⚠️ 判断要用「聚合之后」的实时状态，不能只看进来时存的 wasTurnActive ——
-    //      buildAggregateBlocks 是 await，期间完全可能收到 turn/end 把 record.turnActive 置回 false；
-    //      若那时仍走 inject，消息会躺在 next-step 里等下一次外部唤醒（等于漏回）。
-    // ★ 2026-12-18 主人定：主人在场不限制插话 —— 面板租约回合也不再把群友插话挡到下一回合
-    //   （群友插话不改 turnSenderId / panelTurnAuthorized，回合归属仍是发起人）。
-    if (wasTurnActive && record.turnActive === true && typeof record.agent.inject === 'function') {
-        if (panelAuth) {
+        // ★ 2026-12-06（CodeRabbit 第九/十轮 Major）：紧贴 followup 同步绑定身份并置 `turnDispatched=true`（中间零 await）：
+        //   · 若宿主此刻确实空闲（`turnDispatched !== true`），仅真人消息绑定发起人，scheduled/synthetic 后台任务置 undefined；
+        //   · 面板授权严格在回合启动瞬间决定（中途 interject/inject 永不改写 panelTurnAuthorized）。
+        const hostBusy = record.turnDispatched === true;
+        if (hostBusy && panelAuth) {
             setInboundResult(false, isCurrentTurnOwnerOrPanel(record) ? 'busy' : 'busy-non-owner');
             return;
         }
-        if (segOwnerOpenid) {
-            // ★ 主人定：主人在场亲自插话进当前回合（inject）允许中途提权，便于多步回合中授权；
-            //   非主人插话及不进当前回合的静默旁观/低分拦截绝不改写 turnSenderId。
-            record.turnSenderId = segOwnerOpenid;
+        if (!hostBusy) {
+            if (record.sessionId && typeof manager.clearWebDirectTurn === 'function') {
+                manager.clearWebDirectTurn(String(record.sessionId));
+            }
+            record.turnSenderId = isHumanInbound ? String(msg.senderId ?? '') : undefined;
+            const startByOwner = isHumanInbound && ownersWhitelist.includes(String(msg.senderId ?? '').trim());
+            record.panelTurnAuthorized = panelAuth || (hasPanelLeaseLive() && (startByOwner || segmentHasRecentOwner(segMain)));
         }
-        record.agent.inject(message);
+        record.agent.followup(message);
+        _commitPendingSilent();
+        markTurnDispatched(record, Date.now(), { refresh: !hostBusy });
         setInboundResult(true);
-        logger.debug(`→ inject sent(回合中): key=${scope}:${peerId}`);
-        // 插话分支提前 return，别漏掉群历史缓存清理：按本批快照已消费的 messageId 清理，保留下载期间新到达的消息。
+        logger.debug(`→ followup sent: key=${scope}:${peerId}`);
+        // 群消息回复后按本批已消费的快照 messageId 清理历史缓存（保留下载期间新到达的群消息，避免漏掉未点名消息）
         if (scope === 'group') {
             consumeGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId, consumedHistoryIds());
         }
-        return;
     }
-    // 唤醒 = 这一段结束：先定格快照（含本条）再清空（主人定：唤醒即清空）
-    let segMain;
-    try {
-        segMain = captureSegment(segKey, {
-            wokeById: String(msg.messageId ?? ''),
-            wokeSenderId: String(msg.senderId ?? ''),
-            ownerOpenid: segOwnerOpenid,
-        });
-    }
-    catch { /* ignore */ }
-    // ★ 2026-11-30：唤醒前那一刻（onWake / phase='wakeStart'）—— 必须早于 followup
-    if (segMain) {
-        await callWakeHooks({ manager, config, logger, seg: segMain, scope, peerId, msg, isOwner: !!segOwnerOpenid, path: 'followup', origin: wakeOriginOf(msg, mwState) });
-    }
-    // ★ 2026-12-06（CodeRabbit 第九/十轮 Major）：紧贴 followup 同步绑定身份并置 `turnDispatched=true`（中间零 await）：
-    //   · 若宿主此刻确实空闲（`turnDispatched !== true`），仅真人消息绑定发起人，scheduled/synthetic 后台任务置 undefined；
-    //   · 面板授权严格在回合启动瞬间决定（中途 interject/inject 永不改写 panelTurnAuthorized）。
-    const hostBusy = record.turnDispatched === true;
-    if (hostBusy && panelAuth) {
-        setInboundResult(false, isCurrentTurnOwnerOrPanel(record) ? 'busy' : 'busy-non-owner');
-        return;
-    }
-    if (!hostBusy) {
-        if (record.sessionId && typeof manager.clearWebDirectTurn === 'function') {
-            manager.clearWebDirectTurn(String(record.sessionId));
-        }
-        record.turnSenderId = isHumanInbound ? String(msg.senderId ?? '') : undefined;
-        const startByOwner = isHumanInbound && ownersWhitelist.includes(String(msg.senderId ?? '').trim());
-        record.panelTurnAuthorized = panelAuth || (hasPanelLeaseLive() && (startByOwner || segmentHasRecentOwner(segMain)));
-    }
-    record.agent.followup(message);
-    markTurnDispatched(record, Date.now(), { refresh: !hostBusy });
-    setInboundResult(true);
-    logger.debug(`→ followup sent: key=${scope}:${peerId}`);
-    // 群消息回复后按本批已消费的快照 messageId 清理历史缓存（保留下载期间新到达的群消息，避免漏掉未点名消息）
-    if (scope === 'group') {
-        consumeGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId, consumedHistoryIds());
+    finally {
+        _restorePendingSilent();
     }
 }
 // ══════════════════════════════════════════════════════════════

@@ -91,7 +91,13 @@ export function bindStickerGates(getter, dataDir) {
 export function unbindStickerGates(dataDir) {
     if (!dataDir)
         return;
-    _gatesGetterByDir.delete(resolve(dataDir));
+    const key = resolve(dataDir);
+    const removed = _gatesGetterByDir.get(key);
+    _gatesGetterByDir.delete(key);
+    if (removed && _gatesGetter === removed) {
+        const next = _gatesGetterByDir.values().next().value;
+        _gatesGetter = next ?? null;
+    }
 }
 function liveGates(dataDir) {
     try {

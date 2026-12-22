@@ -8,6 +8,7 @@ import { resolveInterjectOwner } from '../session/interject-owner.js';
 import { getHistoryStore, historyGroupKey, clearGroupHistory } from '../features/history-store.js';
 import { lookupImagePath } from '../features/image-path-cache.js';
 import { aggKeyOf, pushAggImage } from '../features/image-aggregate.js';
+import { onPeerReset } from '../features/pending-silent.js';
 import { applyInjectRules } from '../transport/inject-rules.js';
 import { appendFileSync } from 'node:fs';
 import { stripLeadingMentions } from '../shared/mention-clean.js';
@@ -369,16 +370,16 @@ onControl) {
     const peerResetGen = new Map();
     /** 已清理：在途的 `flush()` 醒来后直接退出，不再往旧 manager 派发 */
     let disposed = false;
-    onControl?.({
-        clearPeer: (k) => {
-            peerResetGen.set(k, (peerResetGen.get(k) ?? 0) + 1);
-            const existing = windows.get(k);
-            if (existing) {
-                clearTimer(existing);
-                windows.delete(k);
-            }
-        },
-    });
+    const clearPeerWindow = (k) => {
+        peerResetGen.set(k, (peerResetGen.get(k) ?? 0) + 1);
+        const existing = windows.get(k);
+        if (existing) {
+            clearTimer(existing);
+            windows.delete(k);
+        }
+    };
+    onControl?.({ clearPeer: clearPeerWindow });
+    const offPeerReset = onPeerReset(dataRootOf(config), clearPeerWindow);
     function runPeerFlushSerial(key, task) {
         const prev = peerFlushTail.get(key) ?? Promise.resolve();
         const run = prev.catch(() => { }).then(task);
@@ -562,6 +563,24 @@ onControl) {
                     w.timer.unref?.();
                     dbg(`flush 冷却中 defer ${Math.round(retryMs / 1000)}s key=${key} n=${pre.length}`);
                     return; // 窗口保留, 不派发
+                }
+            }
+        }
+        // 私聊冷却：启用 directIntervalSec 时，防抖 flush 同样遵守私聊冷却间隔（共用 cooldownAt['c2c:<peerId>']）
+        if (fKind === 'c2c' && !hasForceWake && !allSilentOnly) {
+            const c2cPeer = peerOfMessage(f0.msg).peerId;
+            const directSec = Math.max(0, num(config.behavior?.directIntervalSec, 0));
+            if (c2cPeer && directSec > 0) {
+                const nowMs = Date.now();
+                const lastAt = cooldownAt.get(`c2c:${c2cPeer}`) ?? 0;
+                const passedMs = nowMs - lastAt;
+                if (passedMs < directSec * 1000) {
+                    clearTimer(w);
+                    const retryMs = Math.max(500, directSec * 1000 - passedMs);
+                    w.timer = setTimeout(() => void flush(key, w), retryMs);
+                    w.timer.unref?.();
+                    dbg(`flush 私聊冷却 defer ${Math.round(retryMs / 1000)}s key=${key} n=${pre.length}`);
+                    return;
                 }
             }
         }
@@ -855,18 +874,8 @@ onControl) {
                         return;
                     if (requeueSilentIfBusy())
                         return;
-                    const flushInboundResult = { dispatched: false };
-                    state.qqInboundResult = flushInboundResult;
                     logger.debug(`[debounce] flush(group ${gid}) 窗口${entries.length}条/store${storeHist.length}条 → handleInbound`);
                     await handleInbound(curMsg, manager, config, logger, state);
-                    if (!(flushInboundResult.dispatched || flushInboundResult.reason === 'nothink' || flushInboundResult.reason === 'silent-only')) {
-                        for (const ent of entries) {
-                            try {
-                                ent.onPendingSilentRestore?.();
-                            }
-                            catch { /* ignore */ }
-                        }
-                    }
                 }
                 else {
                     // 私聊: 无群历史缓冲, 窗口自缓冲 → 文本按序拼接 + 合并附件成一条合成消息
@@ -916,25 +925,33 @@ onControl) {
                         }
                         return w.quote;
                     })();
-                    const flushInboundResult = { dispatched: false };
+                    let c2cCooldownRollback;
+                    const directSecFlush = Math.max(0, num(config.behavior?.directIntervalSec, 0));
+                    if (directSecFlush > 0 && !hasForceWake && !allSilentOnly) {
+                        const c2cPeerId = peerOfMessage(base).peerId;
+                        if (c2cPeerId) {
+                            const c2cKey = `c2c:${c2cPeerId}`;
+                            const prev = cooldownAt.get(c2cKey);
+                            cooldownAt.set(c2cKey, Date.now());
+                            c2cCooldownRollback = {
+                                prev,
+                                restore: () => { if (prev === undefined)
+                                    cooldownAt.delete(c2cKey);
+                                else
+                                    cooldownAt.set(c2cKey, prev); },
+                            };
+                        }
+                    }
                     logger.debug(`[debounce] flush(c2c ${String(base.senderId ?? '')}) ${entries.length}条 → handleInbound`);
                     await handleInbound(merged, manager, config, logger, {
                         aggregated: w.turnDeferred === true,
                         ...(c2cQuote ? { quote: c2cQuote } : {}),
                         ...(downloadedFiles ? { downloadedFiles } : {}),
+                        ...(c2cCooldownRollback ? { qqCooldownRollback: c2cCooldownRollback } : {}),
                         ...(hasForceWake ? { qqInboundForceWake: true } : {}),
                         ...(allSilentOnly ? { qqInboundSilentOnly: true } : {}),
                         ...(silentOnlyReason ? { qqInboundSilentOnlyReason: silentOnlyReason } : {}),
-                        qqInboundResult: flushInboundResult,
                     });
-                    if (!(flushInboundResult.dispatched || flushInboundResult.reason === 'nothink' || flushInboundResult.reason === 'silent-only')) {
-                        for (const ent of entries) {
-                            try {
-                                ent.onPendingSilentRestore?.();
-                            }
-                            catch { /* ignore */ }
-                        }
-                    }
                 }
             }
             catch (err) {
@@ -1070,6 +1087,10 @@ onControl) {
         }
         catch { /* ignore */ }
         // ② 清掉所有窗口的 timer（`unref` 只保证不吊住进程，到期照样会调旧 flush）
+        try {
+            offPeerReset();
+        }
+        catch { /* ignore */ }
         try {
             for (const w of windows.values())
                 clearTimer(w);
@@ -1217,9 +1238,6 @@ onControl) {
             silentOnly: ctx.state?.qqInboundSilentOnly === true,
             silentOnlyReason: typeof ctx.state?.qqInboundSilentOnlyReason === 'string'
                 ? ctx.state.qqInboundSilentOnlyReason
-                : undefined,
-            onPendingSilentRestore: typeof ctx.state?.qqOnPendingSilentRestore === 'function'
-                ? ctx.state.qqOnPendingSilentRestore
                 : undefined,
         });
         // 若上游（如官方 IM 媒体落盘器）已在 state.downloadedFiles 中完成非图片文件落盘，注入窗口缓存供 flush 直接复用

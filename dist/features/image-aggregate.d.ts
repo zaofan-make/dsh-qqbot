@@ -36,7 +36,7 @@ export declare function setImageAggregateHooks(hooks: {
     probeImageInput?: ImageProbe;
     saveImage?: ImageSaver;
 }, dataRoot?: string): void;
-/** 实例卸载时回收本实例的图片聚合钩子 */
+/** 实例卸载时回收本实例的图片聚合钩子（同时清理已销毁实例占用的模块级默认槽位） */
 export declare function clearImageAggregateHooks(dataRoot: string): void;
 /** 仅单测用：还原全局与实例级宿主钩子，避免用例间串味 */
 export declare function resetImageAggregateHooksForTest(): void;

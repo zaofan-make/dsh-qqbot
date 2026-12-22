@@ -21,6 +21,7 @@ import { deriveSessionIdFromKey } from '../shared/utils.js';
 import { resetTurnState, markTurnDispatched, TURN_STALE_MS } from './turn-activity.js';
 import { normalizeOwnerList, resolveInterjectOwner, executeInterjectOnRecord, } from './interject-owner.js';
 import { WEB_DIRECT_ACTOR, normalizeOwners, sessionIdOf } from './web-direct.js';
+import { notifyPeerReset } from '../features/pending-silent.js';
 export { WEB_DIRECT_ACTOR };
 import { rootOf } from '../shared/root-ctx.js';
 import { managersOf } from '../features/session-registry.js';
@@ -602,6 +603,10 @@ export class SessionManager {
             try {
                 await this.getOrCreate(scope, peerId, fallback?.senderId ?? '', replyTarget, { forceNew: true });
                 this.lastCreateError = '';
+                try {
+                    notifyPeerReset(this.resolveDataRootSmart(), `${scope}:${peerId}`);
+                }
+                catch { /* ignore */ }
                 this.logger.info(`startNewSession: 无活跃记录 → 已另起新档 key=${key}${presetId ? ` preset=${presetId}` : ''}`);
                 return 'rotated';
             }
@@ -654,6 +659,10 @@ export class SessionManager {
                 catch { /* ignore */ }
             }
         }
+        try {
+            notifyPeerReset(this.resolveDataRootSmart(), `${scope}:${peerId}`);
+        }
+        catch { /* ignore */ }
         return 'forked';
     }
     /** 当前会话生效 preset: 会话覆盖(/new 指定) > config.preset */
@@ -4731,6 +4740,11 @@ export class SessionManager {
     }
     async remove(scope, peerId) {
         const key = this.sessionKey(scope, peerId);
+        // 无论当前内存是否已有活跃会话，重置命令都应清理本会话的静默暂存与未派发防抖窗
+        try {
+            notifyPeerReset(this.resolveDataRootSmart(), `${scope}:${peerId}`);
+        }
+        catch { /* ignore */ }
         const record = this.sessions.get(key);
         if (!record)
             return;

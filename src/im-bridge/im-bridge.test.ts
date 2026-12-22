@@ -1585,11 +1585,12 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
     const fallback = vi.fn(async (): Promise<ImOutcomeLike> => ({ kind: 'ignored' }));
 
     // 1. 飞书私聊建立会话（peerId=oc_dm_v2_cmd !== senderId=ou_sender_v2_cmd）
+    const v2Sender = { id: 'ou_sender_v2_cmd', name: '用户', self: false };
     await host.waterfall('im/message', makeImEvent({
       botId: 'lark:cli_p1_v2_cmd',
       chatId: 'oc_dm_v2_cmd',
       chatType: 'direct',
-      senderId: 'ou_sender_v2_cmd',
+      sender: v2Sender,
       text: '你好',
     }), fallback);
     expect(created).toHaveLength(1);
@@ -1604,7 +1605,7 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
       botId: 'lark:cli_p1_v2_cmd',
       chatId: 'oc_dm_v2_cmd',
       chatType: 'direct',
-      senderId: 'ou_sender_v2_cmd',
+      sender: v2Sender,
       text: '/stop',
     }), fallback);
     expect(cancelSpy).not.toHaveBeenCalled();
@@ -1616,7 +1617,7 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
       botId: 'lark:cli_p1_v2_cmd',
       chatId: 'oc_dm_v2_cmd',
       chatType: 'direct',
-      senderId: 'ou_sender_v2_cmd',
+      sender: v2Sender,
       text: '/bot-ping@my_tg_bot',
     }), fallback);
     expect(sentMd.some((t) => /pong/i.test(t))).toBe(true);
@@ -1626,7 +1627,7 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
       botId: 'lark:cli_p1_v2_cmd',
       chatId: 'oc_dm_v2_cmd',
       chatType: 'direct',
-      senderId: 'ou_sender_v2_cmd',
+      sender: v2Sender,
       text: '/bot-reset',
     }), fallback);
     // 重置后再发一条消息应创建第 2 个新会话（不再复用第 1 个）
@@ -1634,7 +1635,7 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
       botId: 'lark:cli_p1_v2_cmd',
       chatId: 'oc_dm_v2_cmd',
       chatType: 'direct',
-      senderId: 'ou_sender_v2_cmd',
+      sender: v2Sender,
       text: '重置后首句',
     }), fallback);
     expect(created.length).toBeGreaterThanOrEqual(2);
@@ -2007,6 +2008,218 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
     const dmSess = created.find((c) => c.followups.some((f) => JSON.stringify(f).includes('私聊1')));
     expect(dmSess).toBeDefined();
     expect(dmSess!.followups).toHaveLength(1);
+
+    await handle.dispose();
+  });
+
+  it('P1-v3-1: shared pending-silent survives group multi-message debounce, rejects stale restore after reset, and /new missing-preset keeps queue', async () => {
+    const {
+      enqueuePendingSilent,
+      notifyPeerReset,
+      restorePendingSilent,
+      takePendingSilent,
+    } = await import('../features/pending-silent.js');
+
+    // 1. 单元级验证：notifyPeerReset 递增代次后，旧批次的 restorePendingSilent 绝不能把过期摘要塞回新会话
+    const testDr = join(tmpDir, 'ps-gen-test');
+    enqueuePendingSilent(testDr, 'group:G_GEN', '- 用户: 旧会话摘要');
+    const taken = takePendingSilent(testDr, 'group:G_GEN');
+    expect(taken.lines).toEqual(['- 用户: 旧会话摘要']);
+    notifyPeerReset(testDr, 'group:G_GEN');
+    restorePendingSilent(testDr, 'group:G_GEN', taken.lines, taken.gen);
+    expect(takePendingSilent(testDr, 'group:G_GEN').lines).toEqual([]);
+
+    // 2. 端到端验证：群聊冷 nothink 暂存 → /new missing-preset 不清队列 → 切正常模式 + 群防抖连发 2 条 → 最终 followup 仍完整携带静默摘要
+    const host = createMockHost();
+    const { agents, created } = createMockAgents();
+    const logger = createLogger();
+    const sentMd: string[] = [];
+    host.services.set('im', {
+      send: vi.fn(async () => ({ status: 'confirmed' as const })),
+      sendMarkdown: vi.fn(async (_c, t) => { sentMd.push(t); return { status: 'confirmed' as const }; }),
+    } satisfies ImServiceLike);
+
+    const cfg = {
+      ...createBaseConfig(tmpDir, {
+        requireMention: false,
+        outboundMode: 'nothink',
+        groupAdmin: { enabled: false, owners: ['ou_owner_v3'], manageGroup: '', maxMuteMinutes: 60, autoApprove: false },
+        behavior: {
+          freeIntervalSec: 0,
+          mentionIntervalSec: 0,
+          directIntervalSec: 0,
+          debounce: { enabled: true, silenceSec: 0.05, maxMsgs: 10, mentionDelayed: true, busySendMode: 'queue' },
+        },
+      }),
+      transport: 'official-im',
+      platform: 'lark',
+      officialSatoriId: 'lark:cli_p1_v3_grp',
+      settingsNs: 'im-qqbot-lark-v3grp',
+    } as unknown as ImQQBotConfig;
+
+    const handle = installOfficialImBridge(host.ctx, agents, cfg, logger, {
+      claimsOverride: ['lark:cli_p1_v3_grp'],
+      ownedByInstance: true,
+    });
+    const fallback = vi.fn(async (): Promise<ImOutcomeLike> => ({ kind: 'ignored' }));
+
+    const ownerSender = { id: 'ou_owner_v3', name: '主人', self: false };
+    // 2a. 冷会话 nothink 暂存一条群消息
+    await host.waterfall('im/message', makeImEvent({
+      botId: 'lark:cli_p1_v3_grp',
+      chatId: 'oc_grp_v3_db',
+      chatType: 'group',
+      sender: ownerSender,
+      text: '静默摘要V3',
+    }), fallback);
+    expect(created[0]!.followups).toHaveLength(0);
+
+    // 2b. 执行 /new nonexistent-preset（无此人格 → 失败）绝不能误清静默暂存队列
+    await host.waterfall('im/message', makeImEvent({
+      botId: 'lark:cli_p1_v3_grp',
+      chatId: 'oc_grp_v3_db',
+      chatType: 'group',
+      sender: ownerSender,
+      text: '/new nonexistent-preset',
+    }), fallback);
+    expect(sentMd.some((t) => t.includes('找不到人格'))).toBe(true);
+
+    // 2c. 切回 adaptive + 群防抖窗口内连发 2 条消息（第 2 条成为 curMsg，第 1 条来自历史）
+    handle.syncLiveConfig({ ...cfg, outboundMode: 'adaptive' });
+    await host.waterfall('im/message', makeImEvent({
+      botId: 'lark:cli_p1_v3_grp',
+      chatId: 'oc_grp_v3_db',
+      chatType: 'group',
+      sender: ownerSender,
+      text: '群防抖第一句',
+      time: Date.now(),
+    }), fallback);
+    await host.waterfall('im/message', makeImEvent({
+      botId: 'lark:cli_p1_v3_grp',
+      chatId: 'oc_grp_v3_db',
+      chatType: 'group',
+      sender: ownerSender,
+      text: '群防抖第二句',
+      time: Date.now() + 10,
+    }), fallback);
+
+    await new Promise((r) => setTimeout(r, 180));
+    expect(created[0]!.followups).toHaveLength(1);
+    const joined = JSON.stringify(created[0]!.followups[0]);
+    expect(joined).toContain('静默摘要V3');
+    expect(joined).toContain('群防抖第二句');
+
+    await handle.dispose();
+  });
+
+  it('P1-v3-2: syncLiveConfig toggles booleans false, C2C debounce honors directIntervalSec, and stickerPerTurnCtx isolates per-instance dataDir', async () => {
+    const { bindStickerGates, initStickerGate, stickerPerTurnCtx, unbindStickerGates } = await import('../features/sticker-gate.js');
+    const { sendRichOutbound } = await import('../transport/outbound-buffer.js');
+
+    // 1. stickerPerTurnCtx + sendRichOutbound 透传 stickerDataDir：实例 A perTurnMax=0，实例 B perTurnMax=1 → B 的第 2 张表情包被拦
+    const dirA = join(tmpDir, 'st-a');
+    const dirB = join(tmpDir, 'st-b');
+    mkdirSync(join(dirA, 'lib', 'library'), { recursive: true });
+    mkdirSync(join(dirB, 'lib', 'library'), { recursive: true });
+    const imgB1 = join(dirB, 'lib', 'library', 'b1.png');
+    const imgB2 = join(dirB, 'lib', 'library', 'b2.png');
+    writeFileSync(imgB1, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    writeFileSync(imgB2, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+    initStickerGate(dirA, createLogger(), 'ns-a');
+    bindStickerGates(() => ({
+      enabled: true, perTurnMax: 0, perWindowSec: 600, maxPerWindow: 0, dailyBudgetPerGroup: 0,
+      dupTTLHours: 0, activityWindowSec: 3600, activityMinMsgs: 0, bannedGroups: [], libRoots: [],
+    }), dirA);
+    initStickerGate(dirB, createLogger(), 'ns-b');
+    bindStickerGates(() => ({
+      enabled: true, perTurnMax: 1, perWindowSec: 600, maxPerWindow: 0, dailyBudgetPerGroup: 0,
+      dupTTLHours: 0, activityWindowSec: 3600, activityMinMsgs: 0, bannedGroups: [], libRoots: [],
+    }), dirB);
+
+    expect(stickerPerTurnCtx(dirB, dirB).perTurnMax).toBe(1);
+    const mediaSent: string[] = [];
+    await sendRichOutbound(
+      {
+        sendMarkdown: vi.fn(async () => ({})),
+        sendMarkdownWithKeyboard: vi.fn(async () => ({})),
+        sendMedia: vi.fn(async (_t, _k, src) => { mediaSent.push(String(src.localPath ?? '')); return {}; }),
+        recallLast: vi.fn(async () => false),
+        recallByIndex: vi.fn(async () => false),
+      },
+      { scope: 'group', targetId: 'G_ST' },
+      `[MEDIA:image|${imgB1}]\n[MEDIA:image|${imgB2}]`,
+      2000,
+      dirB,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { enabled: false, stickerDataDir: dirB },
+    );
+    expect(mediaSent).toHaveLength(1);
+    unbindStickerGates(dirA);
+    unbindStickerGates(dirB);
+
+    // 2. syncLiveConfig 布尔项可从 true 切回 false + 私聊防抖 flush 遵守 directIntervalSec
+    const host = createMockHost();
+    const { agents, created } = createMockAgents();
+    const logger = createLogger();
+    host.services.set('im', {
+      send: vi.fn(async () => ({ status: 'confirmed' as const })),
+      sendMarkdown: vi.fn(async () => ({ status: 'confirmed' as const })),
+    } satisfies ImServiceLike);
+
+    const cfg = {
+      ...createBaseConfig(tmpDir, {
+        imageOffload: true,
+        imagePathSurface: true,
+        selfDisclosureHint: true,
+        extMetaTool: true,
+        behavior: {
+          freeIntervalSec: 0,
+          mentionIntervalSec: 0,
+          directIntervalSec: 60,
+          debounce: { enabled: true, silenceSec: 0.05, maxMsgs: 10, mentionDelayed: true, busySendMode: 'queue' },
+        },
+      } as Partial<ImQQBotConfig>),
+      transport: 'official-im',
+      platform: 'lark',
+      officialSatoriId: 'lark:cli_p1_v3_cd',
+      settingsNs: 'im-qqbot-lark-v3cd',
+    } as unknown as ImQQBotConfig;
+
+    const handle = installOfficialImBridge(host.ctx, agents, cfg, logger, {
+      claimsOverride: ['lark:cli_p1_v3_cd'],
+      ownedByInstance: true,
+    });
+    const fallback = vi.fn(async (): Promise<ImOutcomeLike> => ({ kind: 'ignored' }));
+
+    handle.syncLiveConfig({
+      ...cfg,
+      imageOffload: false,
+      imagePathSurface: false,
+      selfDisclosureHint: false,
+      extMetaTool: false,
+    } as ImQQBotConfig);
+
+    // 私聊防抖第 1 批（50ms 后 flush 派发）
+    await host.waterfall('im/message', makeImEvent({
+      botId: 'lark:cli_p1_v3_cd', chatId: 'oc_dm_v3_cd', chatType: 'direct', text: '批1', time: Date.now(),
+    }), fallback);
+    await new Promise((r) => setTimeout(r, 150));
+    expect(created).toHaveLength(1);
+    expect(created[0]!.followups).toHaveLength(1);
+
+    // 结束回合后立即发第 2 批：因为 directIntervalSec=60，防抖 flush 必须推迟而非立刻派发
+    host.emit('session/event', { header: { id: created[0]!.sessionId } }, { type: 'turn/end', seq: 1, data: { reason: 'completed' } });
+    await host.waterfall('im/message', makeImEvent({
+      botId: 'lark:cli_p1_v3_cd', chatId: 'oc_dm_v3_cd', chatType: 'direct', text: '批2', time: Date.now() + 200,
+    }), fallback);
+    await new Promise((r) => setTimeout(r, 150));
+    expect(created[0]!.followups).toHaveLength(1);
 
     await handle.dispose();
   });

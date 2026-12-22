@@ -177,10 +177,28 @@ export function setImageAggregateHooks(
   if (hooks.saveImage) saveImage = hooks.saveImage;
 }
 
-/** 实例卸载时回收本实例的图片聚合钩子 */
+/** 实例卸载时回收本实例的图片聚合钩子（同时清理已销毁实例占用的模块级默认槽位） */
 export function clearImageAggregateHooks(dataRoot: string): void {
   if (!dataRoot) return;
-  hooksByDataRoot.delete(resolve(dataRoot));
+  const key = resolve(dataRoot);
+  const removed = hooksByDataRoot.get(key);
+  hooksByDataRoot.delete(key);
+  if (removed) {
+    if (removed.probeImageInput && probeImageInput === removed.probeImageInput) {
+      let nextProbe: ImageProbe | undefined;
+      for (const h of hooksByDataRoot.values()) {
+        if (h.probeImageInput) { nextProbe = h.probeImageInput; break; }
+      }
+      probeImageInput = nextProbe;
+    }
+    if (removed.saveImage && saveImage === removed.saveImage) {
+      let nextSave: ImageSaver | undefined;
+      for (const h of hooksByDataRoot.values()) {
+        if (h.saveImage) { nextSave = h.saveImage; break; }
+      }
+      saveImage = nextSave;
+    }
+  }
 }
 
 function resolveHooks(dataRoot?: string): { probe?: ImageProbe; save?: ImageSaver } {
@@ -375,17 +393,41 @@ export async function prepareAggregateBlocks(
     return undefined;
   }
 
-  // ── 只有 1 张：直接原图入库，不拼 ──
+  // ── 只有 1 张：直接原图入库，不拼（BMP 先转码 JPEG，避免带错误 image/jpeg MIME 发送原始 BMP 字节） ──
   if (items.length === 1) {
     const one = items[0]!;
     try {
-      const buf = readFileSync(one.path);
-      if (buf.length === 0) {
+      const rawBuf = readFileSync(one.path);
+      if (rawBuf.length === 0) {
         releaseAll();
         return undefined;
       }
-      const mt = mediaTypeOf(one.path);
-      const saved = await save(new Uint8Array(buf), mt, dataRoot);
+      const isBmp = (rawBuf.length >= 2 && rawBuf[0] === 0x42 && rawBuf[1] === 0x4d)
+        || one.path.toLowerCase().endsWith('.bmp');
+      let outData: Uint8Array;
+      let mt: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
+      if (isBmp) {
+        const mod = await loadJimp();
+        if (!mod?.Jimp) {
+          releaseAll();
+          logger?.debug?.('[图片聚合] 单张 BMP 需要 jimp 转码但 jimp 不可用，跳过');
+          return undefined;
+        }
+        const img = await mod.Jimp.read(rawBuf) as unknown as {
+          getBuffer?: (mime: 'image/jpeg', o?: { quality?: number }) => Promise<Buffer>;
+        };
+        if (typeof img.getBuffer !== 'function') {
+          releaseAll();
+          return undefined;
+        }
+        const jpgBuf = await img.getBuffer('image/jpeg', { quality: 85 });
+        outData = new Uint8Array(jpgBuf);
+        mt = 'image/jpeg';
+      } else {
+        outData = new Uint8Array(rawBuf);
+        mt = mediaTypeOf(one.path);
+      }
+      const saved = await save(outData, mt, dataRoot);
       if (!saved || !saved.attachment) {
         releaseAll();
         return undefined;

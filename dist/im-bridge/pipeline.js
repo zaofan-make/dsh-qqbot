@@ -18,11 +18,9 @@ import { mediaHistoryBuffer } from '../middleware/media-history.js';
 import { handleInbound } from '../transport/inbound.js';
 import { stripLeadingMentions } from '../shared/mention-clean.js';
 import { peerOfMessage } from '../shared/peer-key.js';
-import { skipSilentAppend } from '../session/surface-guard.js';
+import { clearPendingSilent as clearSharedPendingSilent, clearPendingSilentByRoot, enqueuePendingSilent as enqueueSharedPendingSilent, formatPendingSilentLine, } from '../features/pending-silent.js';
 import { materializeOfficialMedia } from './media.js';
 import { getOfficialPlatformProfile, } from './types.js';
-const MAX_PENDING_SILENT_PER_PEER = 20;
-const MAX_PENDING_SILENT_PEERS = 200;
 /** 非 QQ 平台跳过 QQ 专属指令（如腾讯指令面板 `/panel`） */
 const QQ_ONLY_COMMANDS = new Set(['panel', '指令面板']);
 function inferFileMediaKind(filePath, platform) {
@@ -58,8 +56,6 @@ export function createOfficialImPipeline(opts) {
     const pLabel = getOfficialPlatformProfile(platform).displayName;
     const cleanupFns = [];
     const lastDispatchAt = new Map();
-    /** 冷会话 nothink（尚无 system/message 头部导致 skipSilentAppend）的待交付暂存队列 */
-    const pendingSilentByPeer = new Map();
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const cmdList = [];
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -68,47 +64,6 @@ export function createOfficialImPipeline(opts) {
     let initialized = false;
     let initPromise;
     let disposed = false;
-    const enqueuePendingSilent = (peerKey, env) => {
-        const who = env.senderName ? `${env.senderName}(${env.senderId})` : (env.senderId || '未知用户');
-        const body = env.text
-            || (env.media.length > 0 ? env.media.map((m, i) => `[附件#${i + 1} ${m.kind}${m.name ? ` ${m.name}` : ''}]`).join(' ') : '(空消息)');
-        const line = `- ${who}: ${body.length > 500 ? `${body.slice(0, 500)}…` : body}`;
-        if (!pendingSilentByPeer.has(peerKey) && pendingSilentByPeer.size >= MAX_PENDING_SILENT_PEERS) {
-            const oldest = pendingSilentByPeer.keys().next().value;
-            if (oldest !== undefined)
-                pendingSilentByPeer.delete(oldest);
-        }
-        const list = pendingSilentByPeer.get(peerKey) ?? [];
-        list.push(line);
-        if (list.length > MAX_PENDING_SILENT_PER_PEER) {
-            list.splice(0, list.length - MAX_PENDING_SILENT_PER_PEER);
-        }
-        pendingSilentByPeer.set(peerKey, list);
-    };
-    /** 原子取出本会话暂存队列（避免同防抖窗内多条消息重复拼入）；若未实际送达则由 restorePendingSilent 归还队头 */
-    const takePendingSilent = (peerKey) => {
-        const list = pendingSilentByPeer.get(peerKey);
-        if (!list || list.length === 0)
-            return [];
-        const taken = list.splice(0, list.length);
-        pendingSilentByPeer.delete(peerKey);
-        return taken;
-    };
-    const restorePendingSilent = (peerKey, lines) => {
-        if (!lines || lines.length === 0)
-            return;
-        if (!pendingSilentByPeer.has(peerKey) && pendingSilentByPeer.size >= MAX_PENDING_SILENT_PEERS) {
-            const oldest = pendingSilentByPeer.keys().next().value;
-            if (oldest !== undefined)
-                pendingSilentByPeer.delete(oldest);
-        }
-        const cur = pendingSilentByPeer.get(peerKey) ?? [];
-        const merged = [...lines, ...cur];
-        if (merged.length > MAX_PENDING_SILENT_PER_PEER) {
-            merged.splice(0, merged.length - MAX_PENDING_SILENT_PER_PEER);
-        }
-        pendingSilentByPeer.set(peerKey, merged);
-    };
     const rebuildCommandTable = async () => {
         const dr = dataRootOf(config);
         const ext = await loadExtensionCommands(dr, logger);
@@ -203,9 +158,8 @@ export function createOfficialImPipeline(opts) {
         sendMarkdown: async (target, text) => sender.sendMarkdown(target, text),
         sendMedia: async (target, kind, source) => sender.sendMedia(target, kind, source),
     };
-    // 构建共享中间件实例（debounceLayer 在构建期只建一次，持有所属窗口与 timer）
-    let clearDebouncePeer;
-    const debounceMw = debounceLayer(config, manager, logger, lastDispatchAt, (fn) => cleanupFns.push(fn), (ctrl) => { clearDebouncePeer = ctrl.clearPeer; });
+    // 构建共享中间件实例（debounceLayer 在构建期只建一次，持有所属窗口与 timer；会话重置通过 onPeerReset 自动清窗）
+    const debounceMw = debounceLayer(config, manager, logger, lastDispatchAt, (fn) => cleanupFns.push(fn));
     const attributionMw = attributionLedger(config, logger);
     const historyRecMw = historyRecorder(config, logger);
     const mediaHistoryMw = mediaHistoryBuffer({
@@ -458,58 +412,27 @@ export function createOfficialImPipeline(opts) {
                 }
             },
             // 8. 延迟防抖聚合 + 忙回合排队/插话 + nothink 路由
+            //    （静默暂存由 shared features/pending-silent.ts 在 handleInbound 内统一接管，天然免疫群防抖覆盖与 /new 换档回流）
             async (c, next) => {
                 const outMode = config.outboundMode || 'adaptive';
                 const content0 = stripLeadingMentions(String(c.message.content ?? ''));
                 const isCmd = content0.startsWith('/');
-                // 若处于 nothink 且非斜杠命令：先确保不因冷会话/缺 append 能力而退回 followup 唤醒模型！
-                //   - 若会话具备 append 能力且已写受保护 system/message 头 → 取出冷转热暂存前缀后交 debounceMw → handleInbound 静默 append；
-                //   - 否则（冷会话或 append 失败）→ 保留原暂存并将本条也入队，返回 handled: true 阻断官方连接器抢答。
                 if (outMode === 'nothink' && !isCmd) {
-                    const rec = manager.findByPeer(env.scope, env.peerId)
-                        ?? await manager.getOrCreate(env.scope, env.peerId, env.senderId, replyTarget);
-                    const ag = rec.agent;
-                    const canAppend = typeof ag?.session?.append === 'function' && !skipSilentAppend(ag, logger, 'nothink');
-                    if (!canAppend) {
-                        enqueuePendingSilent(peerKey, env);
-                        state.committed = true;
-                        outcome = { handled: true, reason: 'nothink-queued' };
-                        return;
+                    let passedThrough = false;
+                    await debounceMw(c, async () => {
+                        passedThrough = true;
+                        await next();
+                    });
+                    if (!passedThrough && !inboundResult.reason) {
+                        // 极端兜底：debounceMw 未执行到 handleInbound 时保底暂存，绝不丢消息也不唤醒
+                        enqueueSharedPendingSilent(dataRootOf(config), peerKey, formatPendingSilentLine(env.senderName, env.senderId, env.text, env.media));
                     }
-                    const takenSilent = takePendingSilent(peerKey);
-                    if (takenSilent.length > 0) {
-                        const curTxt = String(c.message.content ?? '');
-                        const prefix = ['[先前静默暂存消息（未唤醒期间）]', ...takenSilent].join('\n');
-                        c.message.content = curTxt ? `${prefix}\n\n${curTxt}` : prefix;
-                    }
-                    await debounceMw(c, next);
-                    if (inboundResult.reason === 'nothink') {
-                        state.committed = true;
-                        outcome = { handled: true, reason: 'nothink' };
-                    }
-                    else {
-                        restorePendingSilent(peerKey, takenSilent);
-                        enqueuePendingSilent(peerKey, env);
-                        state.committed = true;
-                        outcome = { handled: true, reason: 'nothink-queued' };
-                    }
+                    state.committed = true;
+                    outcome = {
+                        handled: true,
+                        reason: inboundResult.reason === 'nothink' ? 'nothink' : 'nothink-queued',
+                    };
                     return;
-                }
-                // 正常模式：若本会话有冷会话 nothink 期间暂存的未写入摘要，原子取出拼在正文前一起带入上下文；
-                // 仅在实际送达 handleInbound（dispatched / nothink / silent-only）后才算消费，若被冷却/低分门控拦截则归还队头！
-                const takenSilent = !isCmd ? takePendingSilent(peerKey) : [];
-                let restoredSilent = false;
-                const restoreTakenSilent = () => {
-                    if (restoredSilent || takenSilent.length === 0)
-                        return;
-                    restoredSilent = true;
-                    restorePendingSilent(peerKey, takenSilent);
-                };
-                if (takenSilent.length > 0) {
-                    const curTxt = String(c.message.content ?? '');
-                    const prefix = ['[先前静默暂存消息（未唤醒期间）]', ...takenSilent].join('\n');
-                    c.message.content = curTxt ? `${prefix}\n\n${curTxt}` : prefix;
-                    c.state.qqOnPendingSilentRestore = restoreTakenSilent;
                 }
                 let passedThrough = false;
                 await debounceMw(c, async () => {
@@ -517,13 +440,9 @@ export function createOfficialImPipeline(opts) {
                     await next();
                 });
                 if (!passedThrough) {
-                    // 已被 debounce 收入窗口（延迟聚合派发；若 flush 后被门控拒收会通过 qqOnPendingSilentRestore 归还暂存）
+                    // 已被 debounce 收入窗口（延迟聚合派发；静默暂存留在 pending-silent.ts，待真正 flush 进 handleInbound 时再原子取出）
                     state.committed = true;
                     outcome = { handled: true, reason: 'debounced' };
-                }
-                else if (takenSilent.length > 0
-                    && !(inboundResult.dispatched || inboundResult.reason === 'nothink' || inboundResult.reason === 'silent-only')) {
-                    restoreTakenSilent();
                 }
             },
             // 9. 统一斜杠命令分发（优先于群冷却；内置 + 扩展命令全通，跳过 QQ 专属 /panel）
@@ -596,8 +515,6 @@ export function createOfficialImPipeline(opts) {
                         outcome = { handled: true, reason: 'command:new-superseded' };
                         return;
                     }
-                    pendingSilentByPeer.delete(peerKey);
-                    clearDebouncePeer?.(peerKey);
                     state.committed = true;
                     const nextSid = manager.getActiveSessionId(env.scope, env.peerId) ?? '';
                     await sender.sendMarkdown(replyTarget, `已为当前${pLabel}${env.scope === 'c2c' ? '私聊' : '群聊'}开启全新会话${nextSid ? `（\`${nextSid}\`）` : ''}。\n其他群/私聊与官方会话均不受影响。`);
@@ -740,24 +657,11 @@ export function createOfficialImPipeline(opts) {
                     }
                     handlerArg.caps = capsForCmd;
                 }
-                const prevSid = manager.getActiveSessionId(env.scope, env.peerId);
                 try {
                     const result = await cmd.handler(handlerArg);
                     state.committed = true;
-                    const nextSid = manager.getActiveSessionId(env.scope, env.peerId);
-                    const isResetCmd = name === 'new' || name === 'bot-new' || name === 'reset' || name === 'bot-reset' || name === 'bot-clear';
-                    if (isResetCmd) {
-                        const resText = typeof result === 'string'
-                            ? result
-                            : (typeof result === 'object' && result !== null && typeof result.content === 'string'
-                                ? result.content
-                                : '');
-                        const looksFailed = /失败|错误|无权限|无法|拒绝/.test(resText);
-                        if (nextSid !== prevSid || !looksFailed) {
-                            pendingSilentByPeer.delete(peerKey);
-                            clearDebouncePeer?.(peerKey);
-                        }
-                    }
+                    // 会话重置成功（startNewSession 返回 forked/rotated 或 manager.remove）已由 SessionManager 结构化触发 notifyPeerReset，
+                    // 失败 / 找不到人格 / 超时 / 被取代均不会误清静默暂存与防抖窗口。
                     try {
                         const wk = result?.wake;
                         const wText = typeof wk?.content === 'string' ? wk.content.trim() : '';
@@ -857,7 +761,7 @@ export function createOfficialImPipeline(opts) {
         init,
         dispatch,
         clearPendingSilent: (peerKey) => {
-            pendingSilentByPeer.delete(peerKey);
+            clearSharedPendingSilent(dataRootOf(config), peerKey);
         },
         dispose: () => {
             if (disposed)
@@ -880,6 +784,10 @@ export function createOfficialImPipeline(opts) {
                 void disposeInboundExtensions(logger, dr).catch(() => { });
             }
             catch { /* ignore */ }
+            try {
+                clearPendingSilentByRoot(dr);
+            }
+            catch { /* ignore */ }
             for (const fn of cleanupFns.splice(0)) {
                 try {
                     fn();
@@ -887,7 +795,6 @@ export function createOfficialImPipeline(opts) {
                 catch { /* ignore */ }
             }
             lastDispatchAt.clear();
-            pendingSilentByPeer.clear();
         },
     };
 }

@@ -176,6 +176,8 @@ export interface OutboundExtHook {
   appendWake?: (text: string) => unknown;
   appendInterject?: (text: string, opts?: { asOwner?: boolean; ownerOpenid?: string }) => unknown;
   appendSilent?: (text: string) => unknown;
+  /** 发送实例的表情包目录（按实例隔离每轮上限 perTurnMax 与库图判定，防止多账号回退到进程首个闸门） */
+  stickerDataDir?: string;
 }
 
 export async function sendRichOutbound(
@@ -344,7 +346,7 @@ async function sendRichOutboundNow(
   let textIndex = 0;
   // P1 表情包闸门: perTurn(每轮最多 N 张)。每轮=一次 sendRichOutbound(一轮 assistant 回复文本)。
   // 非表情包图(URL/库外文件/音视频)不计；真实闸门(禁群/频率/预算/去重/活性)在 sender.sendMedia 单点。
-  const perTurn = stickerPerTurnCtx(cwd);
+  const perTurn = stickerPerTurnCtx(cwd, extHook?.stickerDataDir);
   let turnStickerSent = 0;
   for (let index = 0; index < messages.length; index++) {
     const message = messages[index]!;

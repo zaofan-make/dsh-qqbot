@@ -306,13 +306,13 @@ export class ClaimedBotRuntime {
             this.botConfig.turnErrorMode = live.turnErrorMode;
         if (typeof live.toolErrorMode === 'string')
             this.botConfig.toolErrorMode = live.toolErrorMode;
-        if (live.imageOffload)
+        if (typeof live.imageOffload === 'boolean')
             this.botConfig.imageOffload = live.imageOffload;
-        if (live.imagePathSurface)
+        if (typeof live.imagePathSurface === 'boolean')
             this.botConfig.imagePathSurface = live.imagePathSurface;
-        if (live.selfDisclosureHint)
+        if (typeof live.selfDisclosureHint === 'boolean')
             this.botConfig.selfDisclosureHint = live.selfDisclosureHint;
-        if (live.extMetaTool)
+        if (typeof live.extMetaTool === 'boolean')
             this.botConfig.extMetaTool = live.extMetaTool;
         if (typeof live.maxQueue === 'number')
             this.botConfig.maxQueue = live.maxQueue;

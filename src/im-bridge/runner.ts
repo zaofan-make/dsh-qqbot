@@ -321,10 +321,10 @@ export class ClaimedBotRuntime {
     if (typeof live.stripTimeHead === 'boolean') this.botConfig.stripTimeHead = live.stripTimeHead;
     if (typeof live.turnErrorMode === 'string') this.botConfig.turnErrorMode = live.turnErrorMode;
     if (typeof live.toolErrorMode === 'string') this.botConfig.toolErrorMode = live.toolErrorMode;
-    if (live.imageOffload) this.botConfig.imageOffload = live.imageOffload;
-    if (live.imagePathSurface) this.botConfig.imagePathSurface = live.imagePathSurface;
-    if (live.selfDisclosureHint) this.botConfig.selfDisclosureHint = live.selfDisclosureHint;
-    if (live.extMetaTool) this.botConfig.extMetaTool = live.extMetaTool;
+    if (typeof live.imageOffload === 'boolean') this.botConfig.imageOffload = live.imageOffload;
+    if (typeof live.imagePathSurface === 'boolean') this.botConfig.imagePathSurface = live.imagePathSurface;
+    if (typeof live.selfDisclosureHint === 'boolean') this.botConfig.selfDisclosureHint = live.selfDisclosureHint;
+    if (typeof live.extMetaTool === 'boolean') this.botConfig.extMetaTool = live.extMetaTool;
     if (typeof live.maxQueue === 'number') this.botConfig.maxQueue = live.maxQueue;
     if (typeof live.processingTimeoutMs === 'number') this.botConfig.processingTimeoutMs = live.processingTimeoutMs;
     if (typeof live.historyLimit === 'number') this.botConfig.historyLimit = live.historyLimit;
