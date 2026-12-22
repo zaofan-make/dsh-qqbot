@@ -19,7 +19,7 @@ import { handleInbound } from '../transport/inbound.js';
 import { stripLeadingMentions } from '../shared/mention-clean.js';
 import { peerOfMessage } from '../shared/peer-key.js';
 import { clearPendingSilent as clearSharedPendingSilent, clearPendingSilentByRoot, enqueuePendingSilent as enqueueSharedPendingSilent, formatPendingSilentLine, } from '../features/pending-silent.js';
-import { materializeOfficialMedia } from './media.js';
+import { canReadOfficialMedia, materializeOfficialMedia } from './media.js';
 import { getOfficialPlatformProfile, } from './types.js';
 /** 非 QQ 平台跳过 QQ 专属指令（如腾讯指令面板 `/panel`） */
 const QQ_ONLY_COMMANDS = new Set(['panel', '指令面板']);
@@ -373,8 +373,8 @@ export function createOfficialImPipeline(opts) {
                     outcome = { handled: true, reason: 'group-unmentioned' };
                     return;
                 }
-                // 若此前因未 @ 跳过了图片下载（或非 dsh-im 回退通道跳过了非图片）、但被 onInbound 扩展 forceWake 放行，此处惰性补拉
-                const hasInlineNonImageFallback = env.platformRef.via !== 'dsh-im' && env.media.some((m) => m.kind !== 'image');
+                // 若此前因未 @ 跳过了图片下载（或当前环境不支持 im.media.readFile 需走内联 data: 回退的非图片）、但被 onInbound 扩展 forceWake 放行，此处惰性补拉
+                const hasInlineNonImageFallback = !canReadOfficialMedia(env, getIm()) && env.media.some((m) => m.kind !== 'image');
                 const needLazyImage = skippedImagePreGate && env.media.some((m) => m.kind === 'image');
                 const needLazyNonImage = skippedNonImagePreGate && hasInlineNonImageFallback;
                 if (forceWake && (needLazyImage || needLazyNonImage)) {

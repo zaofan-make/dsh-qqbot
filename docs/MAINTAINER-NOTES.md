@@ -6406,7 +6406,8 @@ getAll(scope) {
 11. **P1.5 非图片媒体按需下载契约（`im-media:#seq.index` + `download_im_media`，PR #161）**：
     - 飞书等官方 IM 平台没有公网直链（`satori:feishu/...` 必须经连接器鉴权），若入站自动全量下载视频/大文件会白耗带宽磁盘；但群友常「先发文件再 `@`」，需要事后可回溯拉取。
     - **协议与省 token 约定**：官方 `dsh-im` 通道统一对外暴露紧凑引用 `im-media:#seq.index`（消息里**严禁追加啰嗦括号说明**，用法仅写在 `download_im_media` 工具描述里）；群历史 `media-history.ts` 对非图片渲染 `[视频: xxx.mp4 → im-media:#63.1]`，而图片保持 `[图片: im-media:#63.1]`（不插文件名前缀）以兼容 `inbound.ts` 的 `localizeHistoryImages()` 与 `image-aggregate` 历史补录正则。
-    - **安全与隔离红线**：`download_im_media` 由 `toolVisible()` 硬门控仅在 `transport === 'official-im'` 会话可见（自研 QQ 通道永不可见、零 token 占用）；工具不暴露 `chatKey` 参数，强制绑定当前会话坐标，防跨会话越权；`parseOfficialMediaRef()` 仅放行 `#seq.index` 白名单，带内存+磁盘幂等缓存、并发去重、50MB 上限与 30s 超时。
+    - **安全与隔离红线**：`download_im_media` 由 `toolVisible()` 硬门控仅在 `transport === 'official-im'` 会话可见（自研 QQ 通道永不可见、零 token 占用）；工具不暴露 `chatKey` 参数，强制绑定当前会话坐标防跨会话越权；`parseOfficialMediaRef()` 仅放行 `#seq.index` 白名单，带内存+磁盘双层幂等缓存（磁盘命中按前 16 字节魔数重验真实图片）、并发单飞去重、50MB 上限与 30s 超时。
+    - **防跨会话串图铁律**：对外虽保持紧凑 `im-media:#seq.index`，但对内读写图片路径缓存（`image-path-cache`）与持久化索引（`<dataRoot>/.qqbot/attachments/im/im-image-index.jsonl`，不污染 `image-url-ledger.jsonl`）**一律使用 `scopedImMediaCacheKey(chatKey, ref)` 绑定机器人与聊天坐标**，并在 `foldMedia` 中将用户正文手打的 `[图片: im-media:...]` 转为全角，杜绝跨群/私聊同序号或手打引用串图。
 
 ### 56.4 官方 IM 排障速查
 

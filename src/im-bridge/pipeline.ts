@@ -56,7 +56,7 @@ import {
   enqueuePendingSilent as enqueueSharedPendingSilent,
   formatPendingSilentLine,
 } from '../features/pending-silent.js';
-import { materializeOfficialMedia } from './media.js';
+import { canReadOfficialMedia, materializeOfficialMedia } from './media.js';
 import type { OfficialImSender } from './sender.js';
 import {
   getOfficialPlatformProfile,
@@ -466,8 +466,8 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
           outcome = { handled: true, reason: 'group-unmentioned' };
           return;
         }
-        // 若此前因未 @ 跳过了图片下载（或非 dsh-im 回退通道跳过了非图片）、但被 onInbound 扩展 forceWake 放行，此处惰性补拉
-        const hasInlineNonImageFallback = env.platformRef.via !== 'dsh-im' && env.media.some((m) => m.kind !== 'image');
+        // 若此前因未 @ 跳过了图片下载（或当前环境不支持 im.media.readFile 需走内联 data: 回退的非图片）、但被 onInbound 扩展 forceWake 放行，此处惰性补拉
+        const hasInlineNonImageFallback = !canReadOfficialMedia(env, getIm()) && env.media.some((m) => m.kind !== 'image');
         const needLazyImage = skippedImagePreGate && env.media.some((m) => m.kind === 'image');
         const needLazyNonImage = skippedNonImagePreGate && hasInlineNonImageFallback;
         if (forceWake && (needLazyImage || needLazyNonImage)) {

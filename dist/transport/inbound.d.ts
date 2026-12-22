@@ -87,12 +87,17 @@ export declare function handleInbound(rawMsg: unknown, manager: SessionManager, 
  */
 type ImageFetcherFn = (url: string, maxBytes?: number) => Promise<Buffer | undefined>;
 export declare function __setImageFetcherForTest(fn: ImageFetcherFn | undefined): void;
-export declare function buildQuoteBlock(quote: ResolvedQuote | undefined, stickerDir: string): string;
+export declare function buildQuoteBlock(quote: ResolvedQuote | undefined, stickerDir: string, imgCtx?: ImageResolveContext): string;
 /**
  * Layer 2 成品：引用块 + 紧随其后的 `[当前]`（短标记见 markers.ts）。
  * ⚠️ 历史行请用 {@link buildQuoteBlock} —— 那边不该出现 `[当前]` 标记。
  */
-export declare function buildQuotePart(quote: ResolvedQuote | undefined, stickerDir: string): string;
+export declare function buildQuotePart(quote: ResolvedQuote | undefined, stickerDir: string, imgCtx?: ImageResolveContext): string;
+export interface ImageResolveContext {
+    dataRoot?: string;
+    chatKey?: string;
+    logger?: Logger;
+}
 /**
  * 结构化消息元素提取（API v2 message_type=101 并行消息 / 102 合并转发聊天记录）：
  * 递归从 msg_elements[] 提取文本（支持 102 嵌套子元素，最多 6 层防环）并清洗 BiDi 不可见字符；

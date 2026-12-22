@@ -24,7 +24,9 @@ export function foldMedia(msg, quote, stickerDir = '', gid) {
     // 2026-09-11 主人要求: 历史里的 @bot 长 id 也清洗成 @bot(省 token)
     // 2026-10-01 主人实测：@**别人**的 `<@openid>` 在上下文里是 32 位 id（谁也看不出 @ 的是谁）→
     //   查群成员台账换成 `@昵称`（台账目录就是表情包目录 = stickerDir）；查不到退化成 @短id。
-    const text = resolveMentionNames(replaceBotMention((msg.content ?? '').trim(), msg.mentions, msg.wasMentioned), stickerDir, gid);
+    const textRaw = resolveMentionNames(replaceBotMention((msg.content ?? '').trim(), msg.mentions, msg.wasMentioned), stickerDir, gid);
+    // 防用户正文手打 `[图片: im-media:#1.1]` / `[图片: satori:...]` 被历史本地化或图片聚合当成系统真实附件解析
+    const text = textRaw.replace(/\[图片:\s*((?:im-media:|satori:)[^\]]*)\]/gi, '［图片: $1］');
     // 排版: 多行正文退 2 格(单行不缩进)
     if (text)
         parts.push(text.includes('\n') ? text.split('\n').map((l) => '  ' + l).join('\n') : text);

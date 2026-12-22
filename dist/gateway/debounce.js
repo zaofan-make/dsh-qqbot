@@ -7,6 +7,7 @@ import { existsSync } from 'node:fs';
 import { resolveInterjectOwner } from '../session/interject-owner.js';
 import { getHistoryStore, historyGroupKey, clearGroupHistory } from '../features/history-store.js';
 import { lookupImagePath } from '../features/image-path-cache.js';
+import { lookupScopedImImagePath } from '../im-bridge/media.js';
 import { aggKeyOf, pushAggImage } from '../features/image-aggregate.js';
 import { onPeerReset } from '../features/pending-silent.js';
 import { applyInjectRules } from '../transport/inject-rules.js';
@@ -176,8 +177,16 @@ function voiceTextOf(processed) {
     }
     return parts.join(' / ');
 }
+function resolveInterjectImagePath(url, dataRoot, chatKey) {
+    if (!url)
+        return undefined;
+    if (/^(?:im-media:|satori:)/i.test(url)) {
+        return chatKey && dataRoot ? lookupScopedImImagePath(dataRoot, chatKey, url) : undefined;
+    }
+    return lookupImagePath(url);
+}
 /** 附件摘要: 图片优先给本地路径(收藏中间件已落盘, 省 token 且 AI 能直接读盘) */
-function attachmentNote(atts, processed) {
+function attachmentNote(atts, processed, imgCtx) {
     if (!Array.isArray(atts) || atts.length === 0)
         return '';
     const out = [];
@@ -192,7 +201,7 @@ function attachmentNote(atts, processed) {
         const t = String(a?.content_type ?? a?.contentType ?? a?.type ?? '');
         const url = String(a?.url ?? '');
         if (t.includes('image')) {
-            const local = url ? lookupImagePath(url) : undefined;
+            const local = url ? resolveInterjectImagePath(url, imgCtx?.dataRoot, imgCtx?.chatKey) : undefined;
             out.push(`[图片: ${local ?? (url || '（无链接）')}]`);
         }
         else if (t === 'voice' || t.includes('audio')) {
@@ -222,11 +231,12 @@ function attachmentNote(atts, processed) {
  *   窗口里其实**已经按 messageId 存了每条的引用**（`w.quoteByMsg`，见 recordEntry），
  *   这里按 messageId 取出来，用与正常派发相同的 `buildQuotePart()` 拼在前面。
  */
-function buildInterjectText(entries, note, quoteByMsg, stickerDir = '') {
+function buildInterjectText(entries, note, quoteByMsg, stickerDir = '', dataRoot) {
     const lines = [];
     for (const e of entries) {
         const m = e.msg;
-        const atts = attachmentNote(m.attachments, e.processed);
+        const chatKey = String(m.platformRef?.chatKey ?? '').trim() || undefined;
+        const atts = attachmentNote(m.attachments, e.processed, { dataRoot, chatKey });
         const body = [String(m.content ?? '').trim(), atts].filter(Boolean).join(' ') || '(无文字内容)';
         // 引用块（有才拼；超长截断交给 buildQuotePart 内部逻辑）
         let quotePart = '';
@@ -234,7 +244,7 @@ function buildInterjectText(entries, note, quoteByMsg, stickerDir = '') {
         const q = mid && quoteByMsg ? quoteByMsg.get(mid) : undefined;
         if (q) {
             try {
-                quotePart = buildQuotePart(q, stickerDir);
+                quotePart = buildQuotePart(q, stickerDir, { dataRoot, chatKey });
                 // 插话是"即时补料"，引用太长会白吃 token ⇒ 超过 400 字就截断并提示用 quote_view
                 if (quotePart.length > 400) {
                     quotePart = quotePart.slice(0, 400) + '\n…（引用过长已截断）\n[/引]\n';
@@ -267,7 +277,7 @@ injectRules) {
     // 逐次缩短提示(2026-10-09): 本回合第 n 次插话就用第 n 档; 注入成功后才 +1（失败回落排队，不算插过）
     const seq = Number(rec.interjectSeq) || 0;
     // ★ 2026-11-02：把窗口上按 messageId 存的引用一起带上（否则插话里"这条"指代不明）
-    let text = buildInterjectText(entries, interjectNoteFor(seq, rec.sessionId), quoteByMsg, stickerDir);
+    let text = buildInterjectText(entries, interjectNoteFor(seq, rec.sessionId), quoteByMsg, stickerDir, agg?.dataRoot);
     if (!text)
         return false;
     // 自定义小提醒：插话这条路径原本完全绕过了 handleInbound，规则不会生效（主人实测发现）。
@@ -290,6 +300,7 @@ injectRules) {
                 const pInfo = peerOfMessage(m);
                 const key = aggKeyOf(agg.dataRoot, pInfo.scope, pInfo.peerId);
                 const by = String(m.senderName || m.senderId || '某人');
+                const chatKey = String(m.platformRef?.chatKey ?? '').trim() || undefined;
                 const atts = Array.isArray(m.attachments) ? m.attachments : [];
                 for (const raw of atts) {
                     const a = raw;
@@ -297,10 +308,10 @@ injectRules) {
                     if (!t.includes('image'))
                         continue;
                     const url = String(a?.url ?? '');
-                    let p = url ? lookupImagePath(url) : undefined;
+                    let p = url ? resolveInterjectImagePath(url, agg.dataRoot, chatKey) : undefined;
                     // 兜底：缓存没命中时，从「附件摘要」同款逻辑再解析一次（那条路会走图库台账反查）
                     if (!p) {
-                        const note = attachmentNote([raw], e.processed);
+                        const note = attachmentNote([raw], e.processed, { dataRoot: agg.dataRoot, chatKey });
                         const mm = /\[图片:\s*([^\]]+)\]/.exec(note);
                         const cand = mm?.[1]?.trim();
                         if (cand && /[\\/]/.test(cand))

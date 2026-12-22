@@ -12,11 +12,11 @@
  *   · AI 真正需要查看/处理时，调用通道工具 `download_im_media` 经 `downloadOfficialImMedia()` 拉取落盘（带去重缓存、50MB 上限、30s 超时）。
  */
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, writeFileSync, } from 'node:fs';
 import { rename, unlink, writeFile } from 'node:fs/promises';
-import { basename, dirname, extname, join } from 'node:path';
+import { basename, dirname, extname, join, resolve as resolvePath } from 'node:path';
 import { dataRootOf, stickerDirOf } from '../gateway/data-root.js';
-import { rememberImagePath } from '../features/image-path-cache.js';
+import { lookupImagePath, rememberImagePath } from '../features/image-path-cache.js';
 import { recordImageUrl } from '../features/image-url-ledger.js';
 import { getStickerStore } from '../features/sticker-store.js';
 import { autoTagImage } from '../features/sticker-tagger.js';
@@ -32,10 +32,14 @@ const MAX_ATTACH_DIR_FILES = 200;
 const ATTACH_PRUNE_MIN_AGE_MS = 5 * 60_000;
 const MAX_FILENAME_UTF8_BYTES = 120;
 const MAX_ON_DEMAND_CACHE = 400;
+const IM_IMAGE_INDEX_FILE = 'im-image-index.jsonl';
+const IM_IMAGE_INDEX_MAX_ENTRIES = 1000;
+const IM_IMAGE_INDEX_COMPACT_BYTES = 512 * 1024;
+const VALID_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp']);
 const MIME_TO_EXT = {
     'image/png': '.png',
-    'image/jpeg': '.jpg',
     'image/jpg': '.jpg',
+    'image/jpeg': '.jpg',
     'image/webp': '.webp',
     'image/gif': '.gif',
     'image/bmp': '.bmp',
@@ -81,6 +85,163 @@ export function parseOfficialMediaRef(raw) {
         return undefined;
     }
     return `#${seq}.${index}`;
+}
+/**
+ * 统一判定当前入站信封能否通过官方 `ctx.im.media.readFile` 按需读取媒体。
+ * `materializeOfficialMedia()` 与 `pipeline.ts` 复用同一判据，防止 `forceWake` 回退条件分叉。
+ */
+export function canReadOfficialMedia(env, im) {
+    const rawEv = env.raw;
+    const seq = typeof rawEv?.message?.seq === 'number' && rawEv.message.seq > 0 ? rawEv.message.seq : 0;
+    return Boolean(env.platformRef.via === 'dsh-im'
+        && seq > 0
+        && env.platformRef.chatKey
+        && typeof im?.media?.readFile === 'function');
+}
+/**
+ * 构造绑定机器人与聊天坐标（chatKey）的内部图片缓存键：
+ * 对外仍保持紧凑短引用 `im-media:#seq.idx`，对内严禁使用无作用域裸键，彻底封死跨群/跨私聊串图与越权解析。
+ */
+export function scopedImMediaCacheKey(chatKey, ref) {
+    const ck = String(chatKey ?? '').trim();
+    const r = String(ref ?? '').trim();
+    if (!ck || !r)
+        return undefined;
+    if (/^im-media:/i.test(r)) {
+        const cid = parseOfficialMediaRef(r);
+        return cid ? `im-media@${ck}::${cid}` : undefined;
+    }
+    if (/^satori:/i.test(r)) {
+        return `satori@${ck}::${r}`;
+    }
+    return undefined;
+}
+const imImageIndexCache = new Map();
+function imImageIndexPath(dataRoot) {
+    return join(resolvePath(dataRoot), '.qqbot', 'attachments', 'im', IM_IMAGE_INDEX_FILE);
+}
+function compactImImageIndex(file) {
+    try {
+        const raw = readFileSync(file, 'utf8');
+        const uniq = new Map();
+        for (const line of raw.split('\n')) {
+            const t = line.trim();
+            if (!t)
+                continue;
+            try {
+                const o = JSON.parse(t);
+                if (typeof o.k === 'string' && typeof o.p === 'string' && o.k && o.p) {
+                    uniq.delete(o.k);
+                    uniq.set(o.k, { k: o.k, p: o.p, at: Number(o.at) || 0 });
+                }
+            }
+            catch { /* skip corrupt line */ }
+        }
+        const kept = [...uniq.values()].slice(-IM_IMAGE_INDEX_MAX_ENTRIES);
+        const tmp = `${file}.tmp-${Date.now()}-${randomBytes(2).toString('hex')}`;
+        writeFileSync(tmp, kept.map((x) => JSON.stringify(x)).join('\n') + (kept.length ? '\n' : ''), 'utf8');
+        renameSync(tmp, file);
+        imImageIndexCache.delete(file);
+    }
+    catch { /* ignore */ }
+}
+function loadImImageIndex(file) {
+    let sig = 'missing';
+    try {
+        const st = statSync(file);
+        sig = `${st.mtimeMs}:${st.size}`;
+    }
+    catch {
+        imImageIndexCache.delete(file);
+        return new Map();
+    }
+    const hit = imImageIndexCache.get(file);
+    if (hit && hit.sig === sig)
+        return hit.map;
+    const map = new Map();
+    try {
+        const raw = readFileSync(file, 'utf8');
+        for (const line of raw.split('\n')) {
+            const t = line.trim();
+            if (!t)
+                continue;
+            try {
+                const o = JSON.parse(t);
+                if (typeof o.k === 'string' && typeof o.p === 'string' && o.k && o.p) {
+                    map.set(o.k, o.p);
+                }
+            }
+            catch { /* skip corrupt line */ }
+        }
+    }
+    catch { /* ignore */ }
+    imImageIndexCache.set(file, { sig, map });
+    return map;
+}
+/**
+ * 以聊天作用域键登记官方 IM 图片本地路径（同步写入内存缓存 + 实例隔离持久索引，不污染 image-url-ledger.jsonl）。
+ */
+export function rememberScopedImImagePath(dataRoot, chatKey, ref, localPath) {
+    const key = scopedImMediaCacheKey(chatKey, ref);
+    const lp = String(localPath ?? '').trim();
+    if (!key || !lp)
+        return;
+    rememberImagePath(key, lp);
+    const root = String(dataRoot ?? '').trim();
+    if (!root)
+        return;
+    const file = imImageIndexPath(root);
+    try {
+        mkdirSync(dirname(file), { recursive: true });
+        appendFileSync(file, JSON.stringify({ k: key, p: lp, at: Date.now() }) + '\n', 'utf8');
+        imImageIndexCache.delete(file);
+        if (statSync(file).size > IM_IMAGE_INDEX_COMPACT_BYTES) {
+            compactImImageIndex(file);
+        }
+    }
+    catch { /* ignore */ }
+}
+/**
+ * 按聊天作用域键查询官方 IM 图片本地路径（内存缓存 → 实例隔离持久索引，TTL 过期或重启后仍可精准按会话还原）。
+ */
+export function lookupScopedImImagePath(dataRoot, chatKey, ref, logger) {
+    const key = scopedImMediaCacheKey(chatKey, ref);
+    if (!key)
+        return undefined;
+    const mem = lookupImagePath(key, logger);
+    if (mem)
+        return mem;
+    const root = String(dataRoot ?? '').trim();
+    if (!root)
+        return undefined;
+    const map = loadImImageIndex(imImageIndexPath(root));
+    const p = map.get(key);
+    if (p && existsSync(p)) {
+        rememberImagePath(key, p);
+        return p;
+    }
+    return undefined;
+}
+/** 仅读文件头前 16 字节做同步图片魔数嗅探（磁盘缓存恢复时验证真实内容而非盲信后缀） */
+function sniffImageFileHeader(filePath) {
+    let fd;
+    try {
+        fd = openSync(filePath, 'r');
+        const buf = Buffer.alloc(16);
+        const n = readSync(fd, buf, 0, 16, 0);
+        return n > 0 ? sniffImageExtAndMime(buf.subarray(0, n)) : undefined;
+    }
+    catch {
+        return undefined;
+    }
+    finally {
+        if (fd !== undefined) {
+            try {
+                closeSync(fd);
+            }
+            catch { /* ignore */ }
+        }
+    }
 }
 function sniffImageExtAndMime(buf) {
     if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
@@ -216,10 +377,7 @@ export async function materializeOfficialMedia(env, im, config, logger, opts) {
     const rawEv = env.raw;
     const seq = typeof rawEv?.message?.seq === 'number' && rawEv.message.seq > 0 ? rawEv.message.seq : 0;
     const chatKey = env.platformRef.chatKey;
-    const canReadFile = Boolean(env.platformRef.via === 'dsh-im'
-        && seq > 0
-        && chatKey
-        && typeof im?.media?.readFile === 'function');
+    const canReadFile = canReadOfficialMedia(env, im);
     const attachments = [];
     const downloadedFiles = [];
     const items = env.media.slice(0, MAX_ITEMS_PER_MSG);
@@ -228,7 +386,7 @@ export async function materializeOfficialMedia(env, im, config, logger, opts) {
         const m = items[i];
         const idx = i + 1;
         const src = String(m.src ?? '').trim();
-        if (!src)
+        if (!src && !canReadFile)
             continue;
         const mediaRef = canReadFile ? formatOfficialMediaRef(seq, idx) : src;
         // 官方 dsh-im 通道（支持 im.media.readFile）的非图片附件默认按需下载，0 字节预拉；
@@ -303,15 +461,22 @@ export async function materializeOfficialMedia(env, im, config, logger, opts) {
                                 sourceUrl: mediaRef,
                             }, resolvedMime, ext);
                             if (cap.id) {
-                                recordImageUrl(stickerDir, cap.id, mediaRef);
-                                if (mediaRef !== src)
+                                if (/^https?:\/\//i.test(src))
                                     recordImageUrl(stickerDir, cap.id, src);
                                 const p = store.pathOf(cap.id);
                                 if (p) {
                                     localPath = p;
-                                    rememberImagePath(mediaRef, p);
-                                    if (mediaRef !== src)
+                                    if (canReadFile) {
+                                        rememberScopedImImagePath(dataRoot, chatKey, mediaRef, p);
+                                        if (src && /^satori:/i.test(src))
+                                            rememberScopedImImagePath(dataRoot, chatKey, src, p);
+                                    }
+                                    else if (/^satori:/i.test(src) && chatKey) {
+                                        rememberScopedImImagePath(dataRoot, chatKey, src, p);
+                                    }
+                                    else if (src) {
                                         rememberImagePath(src, p);
+                                    }
                                 }
                                 if (cap.status === 'new') {
                                     try {
@@ -355,9 +520,17 @@ export async function materializeOfficialMedia(env, im, config, logger, opts) {
                                 wroteToAttachDir = true;
                             }
                             localPath = dest;
-                            rememberImagePath(mediaRef, dest);
-                            if (mediaRef !== src)
+                            if (canReadFile) {
+                                rememberScopedImImagePath(dataRoot, chatKey, mediaRef, dest);
+                                if (src && /^satori:/i.test(src))
+                                    rememberScopedImImagePath(dataRoot, chatKey, src, dest);
+                            }
+                            else if (/^satori:/i.test(src) && chatKey) {
+                                rememberScopedImImagePath(dataRoot, chatKey, src, dest);
+                            }
+                            else if (src) {
                                 rememberImagePath(src, dest);
+                            }
                         }
                         catch (err) {
                             logger.debug?.(`[im-bridge][media] 图片落盘失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -437,7 +610,11 @@ function extFromMime(mime) {
     const base = String(mime ?? '').split(';')[0]?.trim().toLowerCase() ?? '';
     return MIME_TO_EXT[base] ?? '';
 }
-const EXT_TO_MIME_FALLBACK = Object.fromEntries(Object.entries(MIME_TO_EXT).map(([m, e]) => [e, m]));
+const EXT_TO_MIME_FALLBACK = {
+    ...Object.fromEntries(Object.entries(MIME_TO_EXT).map(([m, e]) => [e, m])),
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+};
 function mimeFromFilename(filename) {
     const ext = extname(filename).toLowerCase();
     return EXT_TO_MIME_FALLBACK[ext] ?? 'application/octet-stream';
@@ -467,7 +644,7 @@ function findExistingOnDemandFile(attachDir, prefix) {
  * - 仅允许当前会话绑定的 `chatKey` + 合法 `#seq.index`（严格白名单校验，防路径遍历与 SSRF）；
  * - 带内存 + 磁盘双层幂等缓存与并发去重（同一媒体重复调用 0 次冗余下载）；
  * - 支持 50MB 上限、30s 独立超时与 `AbortController` 取消；
- * - 若实际字节通过图片魔数校验，自动同步写入 `rememberImagePath`。
+ * - 若实际字节通过图片魔数校验，自动按聊天作用域键写入 `rememberScopedImImagePath`（防跨会话串图）。
  */
 export async function downloadOfficialImMedia(opts) {
     const rawRef = String(opts.ref ?? '').trim();
@@ -480,15 +657,23 @@ export async function downloadOfficialImMedia(opts) {
     if (!chatKey) {
         return { ok: false, ref, error: '当前会话缺少官方 IM 聊天坐标（chatKey）' };
     }
+    const rawRoot = String(opts.dataRoot ?? '').trim();
+    if (!rawRoot) {
+        return { ok: false, ref, error: '当前实例缺少数据目录配置（dataRoot）' };
+    }
     if (!opts.im?.media || typeof opts.im.media.readFile !== 'function') {
         return { ok: false, ref, error: '当前 DSH 环境未提供官方 IM 媒体读取服务（ctx.im.media.readFile）' };
     }
-    const attachDir = join(opts.dataRoot, '.qqbot', 'attachments', 'im');
-    const cacheKey = `${opts.dataRoot}\0${chatKey}\0${canonicalId}`;
+    const resolvedDataRoot = resolvePath(rawRoot);
+    const attachDir = join(resolvedDataRoot, '.qqbot', 'attachments', 'im');
+    const cacheKey = `${resolvedDataRoot}\0${chatKey}\0${canonicalId}`;
     const fileHash = createHash('sha1').update(`${chatKey}|${canonicalId}`).digest('hex').slice(0, 12);
     const filePrefix = `od-${fileHash}-`;
     const hit = onDemandCache.get(cacheKey);
     if (hit && existsSync(hit.localPath)) {
+        if (hit.isVerifiedImage) {
+            rememberScopedImImagePath(resolvedDataRoot, chatKey, ref, hit.localPath);
+        }
         return {
             ok: true,
             ref,
@@ -503,27 +688,42 @@ export async function downloadOfficialImMedia(opts) {
     const diskHit = findExistingOnDemandFile(attachDir, filePrefix);
     if (diskHit) {
         const filename = basename(diskHit.localPath).slice(filePrefix.length) || basename(diskHit.localPath);
-        const mime = mimeFromFilename(filename);
-        if (mime.startsWith('image/')) {
-            rememberImagePath(ref, diskHit.localPath);
+        // 磁盘命中必须重验前 16 字节真实魔数，不盲信文件名后缀
+        const sniffed = sniffImageFileHeader(diskHit.localPath);
+        const isVerifiedImage = Boolean(sniffed);
+        const mime = sniffed?.mime ?? mimeFromFilename(filename);
+        if (isVerifiedImage) {
+            rememberScopedImImagePath(resolvedDataRoot, chatKey, ref, diskHit.localPath);
         }
         const entry = {
             localPath: diskHit.localPath,
             filename,
             mime,
             bytes: diskHit.bytes,
+            isVerifiedImage,
         };
         rememberOnDemandCache(cacheKey, entry);
-        return { ok: true, ref, canonicalId, ...entry, cached: true };
+        return {
+            ok: true,
+            ref,
+            canonicalId,
+            localPath: entry.localPath,
+            filename: entry.filename,
+            mime: entry.mime,
+            bytes: entry.bytes,
+            cached: true,
+        };
     }
     const pending = onDemandInflight.get(cacheKey);
     if (pending)
         return pending;
     const task = (async () => {
+        // 确保 onDemandInflight.set(cacheKey, task) 永远先于 readFile 与 finally.delete 执行，防宿主同步抛错永久卡死在途表
+        await Promise.resolve();
         const ac = new AbortController();
         let timer;
         try {
-            const readPromise = opts.im.media.readFile(chatKey, canonicalId, ac.signal);
+            const readPromise = Promise.resolve().then(() => opts.im.media.readFile(chatKey, canonicalId, ac.signal));
             void readPromise.catch(() => { });
             const timeoutPromise = new Promise((_, reject) => {
                 timer = setTimeout(() => {
@@ -551,12 +751,20 @@ export async function downloadOfficialImMedia(opts) {
             }
             const buf = Buffer.from(res.data);
             const sniffed = sniffImageExtAndMime(buf);
+            const isVerifiedImage = Boolean(sniffed);
             const mime = sniffed?.mime || String(res.mime ?? res.ref?.mime ?? '').trim() || 'application/octet-stream';
             const inferredExt = sniffed ? `.${sniffed.ext}` : extFromMime(mime);
-            const rawName = String(opts.filename ?? '').trim() || String(res.ref?.name ?? '').trim();
+            // 优先信任连接器返回的真实文件名，缺失时才回退调用方建议名
+            const rawName = String(res.ref?.name ?? '').trim() || String(opts.filename ?? '').trim();
             const seqSlug = canonicalId.replace(/^#/, '').replace(/\./g, '_');
             let safeName = sanitizeFilename(rawName, `media_${seqSlug}${inferredExt || '.bin'}`);
-            if (!extname(safeName) && inferredExt) {
+            const curExt = extname(safeName).toLowerCase();
+            if (sniffed && !VALID_IMAGE_EXTS.has(curExt)) {
+                // 真实字节已验证为图片但后缀非法（如模型误传 report.pdf），强制纠正为真实图片扩展名
+                const stem = curExt ? safeName.slice(0, -curExt.length) : safeName;
+                safeName = sanitizeFilename(`${stem || `media_${seqSlug}`}.${sniffed.ext}`, `media_${seqSlug}.${sniffed.ext}`);
+            }
+            else if (!curExt && inferredExt) {
                 safeName = sanitizeFilename(`${safeName}${inferredExt}`, safeName);
             }
             // 预留 `od-<12hex>-` 前缀空间，确保完整文件名不超 UTF-8 字节限制
@@ -580,20 +788,31 @@ export async function downloadOfficialImMedia(opts) {
             const dest = join(attachDir, `${filePrefix}${safeName}`);
             await writeAtomicFile(dest, buf);
             void pruneAttachDir(attachDir);
-            if (sniffed) {
-                rememberImagePath(ref, dest);
-                if (res.ref?.src)
-                    rememberImagePath(res.ref.src, dest);
+            if (isVerifiedImage) {
+                rememberScopedImImagePath(resolvedDataRoot, chatKey, ref, dest);
+                if (res.ref?.src && /^satori:/i.test(res.ref.src)) {
+                    rememberScopedImImagePath(resolvedDataRoot, chatKey, res.ref.src, dest);
+                }
             }
             const entry = {
                 localPath: dest,
                 filename: safeName,
                 mime,
                 bytes: buf.length,
+                isVerifiedImage,
             };
             rememberOnDemandCache(cacheKey, entry);
             opts.logger?.debug?.(`[im-bridge][media] 按需下载完成 ${chatKey} ${canonicalId} -> ${dest} (${buf.length}B)`);
-            return { ok: true, ref, canonicalId, ...entry, cached: false };
+            return {
+                ok: true,
+                ref,
+                canonicalId,
+                localPath: entry.localPath,
+                filename: entry.filename,
+                mime: entry.mime,
+                bytes: entry.bytes,
+                cached: false,
+            };
         }
         catch (err) {
             return { ok: false, ref, error: err instanceof Error ? err.message : String(err) };

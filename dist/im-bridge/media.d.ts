@@ -10,6 +10,24 @@ export declare function formatOfficialMediaRef(seq: number, index: number): stri
  * @returns 规范化的 `#seq.index`（供 `ctx.im.media.readFile` 直接使用），非法返回 `undefined`。
  */
 export declare function parseOfficialMediaRef(raw: string): string | undefined;
+/**
+ * 统一判定当前入站信封能否通过官方 `ctx.im.media.readFile` 按需读取媒体。
+ * `materializeOfficialMedia()` 与 `pipeline.ts` 复用同一判据，防止 `forceWake` 回退条件分叉。
+ */
+export declare function canReadOfficialMedia(env: InboundEnvelope, im: ImServiceLike | undefined): boolean;
+/**
+ * 构造绑定机器人与聊天坐标（chatKey）的内部图片缓存键：
+ * 对外仍保持紧凑短引用 `im-media:#seq.idx`，对内严禁使用无作用域裸键，彻底封死跨群/跨私聊串图与越权解析。
+ */
+export declare function scopedImMediaCacheKey(chatKey: string | undefined, ref: string | undefined): string | undefined;
+/**
+ * 以聊天作用域键登记官方 IM 图片本地路径（同步写入内存缓存 + 实例隔离持久索引，不污染 image-url-ledger.jsonl）。
+ */
+export declare function rememberScopedImImagePath(dataRoot: string | undefined, chatKey: string | undefined, ref: string | undefined, localPath: string | undefined): void;
+/**
+ * 按聊天作用域键查询官方 IM 图片本地路径（内存缓存 → 实例隔离持久索引，TTL 过期或重启后仍可精准按会话还原）。
+ */
+export declare function lookupScopedImImagePath(dataRoot: string | undefined, chatKey: string | undefined, ref: string | undefined, logger?: Logger): string | undefined;
 export interface MaterializedOfficialMedia {
     attachments: RawAttachment[];
     downloadedFiles: DownloadedFile[];
@@ -55,7 +73,7 @@ export declare function materializeOfficialMedia(env: InboundEnvelope, im: ImSer
  * - 仅允许当前会话绑定的 `chatKey` + 合法 `#seq.index`（严格白名单校验，防路径遍历与 SSRF）；
  * - 带内存 + 磁盘双层幂等缓存与并发去重（同一媒体重复调用 0 次冗余下载）；
  * - 支持 50MB 上限、30s 独立超时与 `AbortController` 取消；
- * - 若实际字节通过图片魔数校验，自动同步写入 `rememberImagePath`。
+ * - 若实际字节通过图片魔数校验，自动按聊天作用域键写入 `rememberScopedImImagePath`（防跨会话串图）。
  */
 export declare function downloadOfficialImMedia(opts: DownloadOfficialImMediaOptions): Promise<DownloadOfficialImMediaResult>;
 //# sourceMappingURL=media.d.ts.map
