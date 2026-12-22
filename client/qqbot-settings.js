@@ -430,6 +430,14 @@ window.__ModuleLoader__.load({
         id: 'rate', icon: '②', title: '多久回一次消息',
         desc: '控制她回复的速度。全填 0 = 来一条回一条(不限制)。',
         fields: [
+          {
+            k: 'requireMention',
+            kw: '群聊 必须 at 艾特 提及 触发 唤醒 开关 飞书 不艾特',
+            t: 'bool',
+            label: '群聊必须 @ 她才会回复(关=不 @ 也直接回)',
+            def: false,
+            hint: '飞书等官方 IM 接管账号默认开启（防止群里每句话都插嘴）。关闭后，只要机器人在平台侧能收到群内全部消息（例如飞书开放平台已开通「获取群组中所有消息」im:message.group_msg 权限），群里不 @ 她也会直接回复；保存即热更新，不用重启。',
+          },
           { k: 'behavior.freeIntervalSec', kw: '回复 间隔 频率 冷却 限速 慢 秒 群 没人at', t: 'num', label: '群里没人 @ 她时,隔几秒才回一次(0=每条都回)', def: 0 },
           { k: 'behavior.mentionIntervalSec', kw: '回复 间隔 at 提及 秒 快 随叫随到', t: 'num', label: '有人 @ 她时,两次回复至少隔几秒(0=随叫随到)', def: 0 },
           { k: 'behavior.directIntervalSec', kw: '回复 间隔 私聊 单聊 秒', t: 'num', label: '私聊里隔几秒回一次(0=不限制)', def: 0 },

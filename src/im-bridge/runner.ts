@@ -340,7 +340,7 @@ export class ClaimedBotRuntime {
     } catch { /* 台账写入失败不阻断入站 */ }
 
     // 1. 斜杠命令优先拦截（压过官方 im-session-commands，避免命中官方空会话）
-    if (env.command && (env.scope === 'c2c' || env.wasMentioned)) {
+    if (env.command && (env.scope === 'c2c' || env.wasMentioned || this.botConfig.requireMention === false)) {
       const cmdHandled = await this.tryHandleCommand(env, replyTarget, sessionKey);
       if (cmdHandled) return { handled: true, reason: `command:${env.command.name}` };
     }
