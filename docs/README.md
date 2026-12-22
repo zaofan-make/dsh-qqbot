@@ -14,6 +14,8 @@
 
 | 文件 | 内容 |
 |---|---|
+| [UI-POLISH-P1-P2.md](./已完成/UI-POLISH-P1-P2.md) | 界面整容 P1 / P2 实施文档（已完成，含 `v1.15.5` 与 `v1.15.10`） |
+| [ROBUSTNESS-PLAN-1.15.md](./已完成/ROBUSTNESS-PLAN-1.15.md) | 鲁棒性批次计划（已完成，`v1.15.4`） |
 | [UPGRADE-0.3.0.md](./已完成/UPGRADE-0.3.0.md) | DSH 0.3.0 升级适配说明（已完成适配） |
 | [dsh-injection-guide.md](./已完成/dsh-injection-guide.md) | dsh 0.1.5 动态提示词注入经验（考古定稿） |
 | [batch3-batch4-plan.md](./已完成/batch3-batch4-plan.md) | Batch 3 / Batch 4 计划（已完成，含实施状态） |
@@ -23,9 +25,7 @@
 
 | 文件 | 内容 |
 |---|---|
-| [CHANNEL-ADAPTER-DESIGN.md](./未完成/CHANNEL-ADAPTER-DESIGN.md) | 通道适配层设计（设计稿 v3，未实现） |
-| [ROBUSTNESS-PLAN-1.15.md](./未完成/ROBUSTNESS-PLAN-1.15.md) | 鲁棒性批次计划（计划稿，未实现） |
-| [UI-POLISH-P1-P2.md](./未完成/UI-POLISH-P1-P2.md) | 界面整容 P1 / P2 实施文档（待实施；配套 `ui-polish/smoke.cjs`） |
+| [CHANNEL-ADAPTER-DESIGN.md](./未完成/CHANNEL-ADAPTER-DESIGN.md) | 通道适配层设计（设计稿 v4，已完成 DSH `0.3.0-rc.4` 源码实核，待 P0 Spike） |
 
 ## 图片资源
 
