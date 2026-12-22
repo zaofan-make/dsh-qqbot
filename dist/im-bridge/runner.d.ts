@@ -1,16 +1,19 @@
 /**
  * 单个被认领官方 IM 机器人的 P0 运行时：
  * - 独立 per-chat `SessionManager`（sessionKey = `im:{platform}:{selfId}:{scope}:{peerId}`）
+ * - 独立 `dataRoot`（避免与 QQ 实例共享 `model-prefs.json` 导致跨实例误判与 `pre-step` 串台）
+ * - 显式设定 `outboundMode: 'adaptive'`、`webTurnSilent: false`（绝不盲目继承抢占 QQ 实例的 `silent`/`nothink`！）
+ * - 优先读取官方 `imConnector` 对应 bot 的 `access.dispatch.{cwd, agentPreset, provider, model}`
  * - 复用 `createOutboundHandler` 自动出站（正文 + `[MEDIA:...|localPath]` + 本地 markdown 图片 → `file://`）
- * - 内置斜杠命令（`/help` / `/new` / `/status` / `/stop` / `/im-send-file`），在 `im-session-commands` 之前拦截执行
- * - 飞书入站图片经 `ctx.im.format([msg], { style: 'line', media: true })` 原生转为 DSH `ImageBlock`
+ * - 内置斜杠命令（`/help` / `/new` / `/status` / `/stop` / `/im-send-file`），压赢 `im-session-commands`
+ * - `/im-send-file` 严格 fail-closed（仅在显式开启开关且官方 bot.owner / DSH_QQBOT_IM_OWNERS 命中时放行）
  */
 import type { Context } from '@deepseek-ai/cordis';
 import type { ImQQBotConfig } from '../config.js';
 import type { Logger } from '../types.js';
 import { SessionManager, type DshAgentRegistry } from '../session/index.js';
 import { type OfficialImSender } from './sender.js';
-import type { ImServiceLike, InboundEnvelope, SatoriFragmentLike } from './types.js';
+import type { ImConnectorDispatchLike, ImCoreBotLike, ImServiceLike, InboundEnvelope } from './types.js';
 export interface ClaimedBotRuntimeOptions {
     ctx: Context;
     agents: DshAgentRegistry;
@@ -19,22 +22,27 @@ export interface ClaimedBotRuntimeOptions {
     platform: string;
     selfId: string;
     label?: string;
+    /** 官方 imConnector 记录的创建者平台 userId（如飞书 ou_xxx），用于 fail-closed 鉴权 */
+    owner?: string;
+    /** 官方 imConnector 记录的 dispatch 配置（cwd / agentPreset / provider / model） */
+    dispatch?: ImConnectorDispatchLike;
     getIm: () => ImServiceLike | undefined;
-    getFallbackBot?: () => {
-        sendMessage?: (channelId: string, content: SatoriFragmentLike, ...rest: unknown[]) => Promise<unknown>;
-    } | undefined;
+    getFallbackBot?: () => ImCoreBotLike | undefined;
     logger: Logger;
-    /** 允许单测注入已有 SessionManager 或自定义出站 */
     requireMention?: boolean;
+    env?: NodeJS.ProcessEnv;
 }
 export declare class ClaimedBotRuntime {
     readonly satoriId: string;
     readonly platform: string;
     readonly selfId: string;
     readonly label: string;
+    readonly settingsNs: string;
     readonly sender: OfficialImSender;
     readonly manager: SessionManager;
     private readonly botConfig;
+    private readonly officialOwners;
+    private readonly allowSendFileCmd;
     private readonly getIm;
     private readonly logger;
     private readonly seenMessages;
@@ -46,6 +54,7 @@ export declare class ClaimedBotRuntime {
     private buildReplyTarget;
     /** 入站消息幂等去重（防止 dsh-im 恢复重投或双路重复触发） */
     private markSeen;
+    private unmarkSeen;
     /** 处理一条已认领机器人的入站信封（按会话串行化） */
     handleEnvelope(env: InboundEnvelope): Promise<{
         handled: boolean;

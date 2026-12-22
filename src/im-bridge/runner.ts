@@ -1,25 +1,34 @@
 /**
  * 单个被认领官方 IM 机器人的 P0 运行时：
  * - 独立 per-chat `SessionManager`（sessionKey = `im:{platform}:{selfId}:{scope}:{peerId}`）
+ * - 独立 `dataRoot`（避免与 QQ 实例共享 `model-prefs.json` 导致跨实例误判与 `pre-step` 串台）
+ * - 显式设定 `outboundMode: 'adaptive'`、`webTurnSilent: false`（绝不盲目继承抢占 QQ 实例的 `silent`/`nothink`！）
+ * - 优先读取官方 `imConnector` 对应 bot 的 `access.dispatch.{cwd, agentPreset, provider, model}`
  * - 复用 `createOutboundHandler` 自动出站（正文 + `[MEDIA:...|localPath]` + 本地 markdown 图片 → `file://`）
- * - 内置斜杠命令（`/help` / `/new` / `/status` / `/stop` / `/im-send-file`），在 `im-session-commands` 之前拦截执行
- * - 飞书入站图片经 `ctx.im.format([msg], { style: 'line', media: true })` 原生转为 DSH `ImageBlock`
+ * - 内置斜杠命令（`/help` / `/new` / `/status` / `/stop` / `/im-send-file`），压赢 `im-session-commands`
+ * - `/im-send-file` 严格 fail-closed（仅在显式开启开关且官方 bot.owner / DSH_QQBOT_IM_OWNERS 命中时放行）
  */
 import type { Context } from '@deepseek-ai/cordis';
 import { createUserMessage, type ContentBlock } from '@deepseek-ai/dsh-llm';
 import { existsSync, statSync } from 'node:fs';
-import { extname, isAbsolute } from 'node:path';
+import { extname, isAbsolute, join } from 'node:path';
 import type { ImQQBotConfig } from '../config.js';
 import type { Logger, ReplyTarget } from '../types.js';
 import { SessionManager, type DshAgentRegistry } from '../session/index.js';
-import { healStuckTurn, markTurnActive, markTurnDispatched } from '../session/turn-activity.js';
+import { clearTurnActive, healStuckTurn, markTurnActive, markTurnDispatched } from '../session/turn-activity.js';
 import { createOutboundHandler } from '../transport/outbound.js';
+import { dataRootOf } from '../gateway/data-root.js';
+import { registerOutboundOwner } from '../features/ext-outbound.js';
+import { registerSessionManager } from '../features/session-registry.js';
+import { rootOf } from '../shared/root-ctx.js';
+import { diagWrite } from '../shared/diag.js';
 import { createOfficialImSender, type OfficialImSender } from './sender.js';
 import type {
+  ImConnectorDispatchLike,
+  ImCoreBotLike,
   ImMessageEventLike,
   ImServiceLike,
   InboundEnvelope,
-  SatoriFragmentLike,
 } from './types.js';
 
 export interface ClaimedBotRuntimeOptions {
@@ -30,13 +39,15 @@ export interface ClaimedBotRuntimeOptions {
   platform: string;
   selfId: string;
   label?: string;
+  /** 官方 imConnector 记录的创建者平台 userId（如飞书 ou_xxx），用于 fail-closed 鉴权 */
+  owner?: string;
+  /** 官方 imConnector 记录的 dispatch 配置（cwd / agentPreset / provider / model） */
+  dispatch?: ImConnectorDispatchLike;
   getIm: () => ImServiceLike | undefined;
-  getFallbackBot?: () => {
-    sendMessage?: (channelId: string, content: SatoriFragmentLike, ...rest: unknown[]) => Promise<unknown>;
-  } | undefined;
+  getFallbackBot?: () => ImCoreBotLike | undefined;
   logger: Logger;
-  /** 允许单测注入已有 SessionManager 或自定义出站 */
   requireMention?: boolean;
+  env?: NodeJS.ProcessEnv;
 }
 
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']);
@@ -58,6 +69,21 @@ function platformDisplayName(platform: string): string {
   return platform;
 }
 
+function extractFormatBlocks(formatted: unknown): ContentBlock[] {
+  const list = Array.isArray(formatted)
+    ? formatted
+    : (formatted && typeof formatted === 'object' && Array.isArray((formatted as { content?: unknown }).content)
+      ? (formatted as { content: unknown[] }).content
+      : []);
+  const out: ContentBlock[] = [];
+  for (const blk of list) {
+    if (blk && typeof blk === 'object' && (blk as { type?: string }).type !== 'text') {
+      out.push(blk as ContentBlock);
+    }
+  }
+  return out;
+}
+
 const MAX_SEEN_MSG_KEYS = 1000;
 
 export class ClaimedBotRuntime {
@@ -65,9 +91,12 @@ export class ClaimedBotRuntime {
   public readonly platform: string;
   public readonly selfId: string;
   public readonly label: string;
+  public readonly settingsNs: string;
   public readonly sender: OfficialImSender;
   public readonly manager: SessionManager;
   private readonly botConfig: ImQQBotConfig;
+  private readonly officialOwners: Set<string>;
+  private readonly allowSendFileCmd: boolean;
   private readonly getIm: () => ImServiceLike | undefined;
   private readonly logger: Logger;
   private readonly seenMessages = new Set<string>();
@@ -82,15 +111,43 @@ export class ClaimedBotRuntime {
     this.label = opts.label || opts.satoriId;
     this.getIm = opts.getIm;
     this.logger = opts.logger;
+    const env = opts.env ?? process.env;
 
     const safeId = opts.selfId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    this.settingsNs = `im-${opts.platform}-${safeId}`;
+
+    // 优先使用官方 imConnector 配置的 cwd / preset / provider / model（若目录存在）
+    let chosenCwd = opts.baseConfig.cwd;
+    const dispatchCwd = String(opts.dispatch?.cwd ?? '').trim();
+    if (dispatchCwd) {
+      if (existsSync(dispatchCwd)) {
+        chosenCwd = dispatchCwd;
+      } else {
+        const msg = `[im-bridge] 官方机器人 ${this.label} (${this.satoriId}) 配置的 cwd 不存在 (${dispatchCwd})，已回退到 ${chosenCwd || process.cwd()}`;
+        this.logger.warn?.(msg);
+        console.warn(msg);
+      }
+    }
+
+    // 官方桥接实例使用独立 dataRoot，避免与 QQ 实例共享 model-prefs.json 造成跨实例误判与出站桶漂移
+    const baseRoot = dataRootOf(opts.baseConfig);
+    const isolatedDataRoot = join(baseRoot, 'im-bridge', `${opts.platform}-${safeId}`);
+
     this.botConfig = {
       ...opts.baseConfig,
       platform: opts.platform,
       appId: opts.selfId,
       appSecret: '',
-      settingsNs: `im-${opts.platform}-${safeId}`,
-      requireMention: opts.requireMention ?? opts.baseConfig.requireMention ?? true,
+      settingsNs: this.settingsNs,
+      cwd: chosenCwd,
+      dataRoot: isolatedDataRoot,
+      preset: (opts.dispatch?.agentPreset && opts.dispatch.agentPreset.trim()) || opts.baseConfig.preset,
+      provider: (opts.dispatch?.provider && opts.dispatch.provider.trim()) || opts.baseConfig.provider,
+      model: (opts.dispatch?.model && opts.dispatch.model.trim()) || opts.baseConfig.model,
+      requireMention: opts.requireMention ?? true,
+      // ★ B1 根治：绝不继承某个 QQ 实例的 silent / nothink / webTurnSilent，否则回复被静默吞光！
+      outboundMode: 'adaptive',
+      webTurnSilent: false,
       streaming: false,
       c2cTypingNotify: false,
       c2cShowBotAvatar: false,
@@ -103,8 +160,22 @@ export class ClaimedBotRuntime {
           autoApprove: false,
         }),
         enabled: false,
+        // 清空 QQ openid 列表，避免跨平台身份混用
+        owners: [],
       },
     };
+
+    // ★ B2 根治：官方通道独立主人集合（仅认官方 bot.owner + 显式 DSH_QQBOT_IM_OWNERS；空即全拒绝）
+    this.officialOwners = new Set<string>();
+    if (opts.owner && opts.owner.trim()) this.officialOwners.add(opts.owner.trim());
+    const envOwners = String(env.DSH_QQBOT_IM_OWNERS ?? '').trim();
+    if (envOwners) {
+      for (const o of envOwners.split(/[,;\s]+/)) {
+        const t = o.trim();
+        if (t) this.officialOwners.add(t);
+      }
+    }
+    this.allowSendFileCmd = String(env.DSH_QQBOT_IM_ALLOW_SEND_FILE ?? '').trim() === '1';
 
     this.sender = createOfficialImSender({
       satoriId: this.satoriId,
@@ -117,11 +188,20 @@ export class ClaimedBotRuntime {
     this.manager = new SessionManager(opts.ctx, opts.agents, this.botConfig, this.logger);
     this.manager.installChannelSender(this.sender);
 
+    // ★ B3 + M5：注册到 session-registry 与 outbound owner（隔离数据根，确保 QQ 实例实时感知归属且出站桶确定）
+    try { registerSessionManager(this.settingsNs, this.manager); } catch { /* ignore */ }
+    try { registerOutboundOwner(dataRootOf(this.botConfig), this.sender); } catch { /* ignore */ }
+
     const outboundHandler = createOutboundHandler(this.manager, this.sender, this.botConfig, this.logger);
-    const offEvent = (opts.ctx as unknown as {
+    const eventHost = rootOf(opts.ctx) as unknown as {
       on?: (ev: string, fn: (...args: unknown[]) => void) => (() => void) | void;
-    }).on?.('session/event', outboundHandler as (...args: unknown[]) => void);
+    };
+    const offEvent = eventHost.on?.('session/event', outboundHandler as (...args: unknown[]) => void);
     if (typeof offEvent === 'function') this.disposers.push(offEvent);
+
+    const bootLine = `[im-bridge] 运行时就绪: ${this.label} (${this.satoriId}) cwd=${chosenCwd || process.cwd()} preset=${this.botConfig.preset || '(default)'} outboundMode=${this.botConfig.outboundMode} dataRoot=${isolatedDataRoot}`;
+    this.logger.info?.(bootLine);
+    try { diagWrite('qqbot-boot-diag', bootLine); } catch { /* ignore */ }
   }
 
   /** 构建标准化的 ReplyTarget（附带官方 platformRef） */
@@ -146,6 +226,10 @@ export class ClaimedBotRuntime {
     return true;
   }
 
+  private unmarkSeen(messageKey: string): void {
+    if (messageKey) this.seenMessages.delete(messageKey);
+  }
+
   /** 处理一条已认领机器人的入站信封（按会话串行化） */
   async handleEnvelope(env: InboundEnvelope): Promise<{ handled: boolean; reason?: string }> {
     if (this.disposed) return { handled: false, reason: 'disposed' };
@@ -159,10 +243,17 @@ export class ClaimedBotRuntime {
     const prev = this.peerChains.get(peerKey) ?? Promise.resolve();
 
     let result: { handled: boolean; reason?: string } = { handled: true };
+    let caughtError: unknown;
     const next = prev
       .catch(() => {})
       .then(async () => {
-        result = await this.processEnvelopeSerial(env);
+        try {
+          result = await this.processEnvelopeSerial(env);
+        } catch (err) {
+          // 瞬态失败时撤回去重记账，允许上游重投或重试
+          this.unmarkSeen(env.messageId);
+          caughtError = err;
+        }
       });
 
     this.peerChains.set(peerKey, next);
@@ -173,6 +264,7 @@ export class ClaimedBotRuntime {
         this.peerChains.delete(peerKey);
       }
     }
+    if (caughtError !== undefined) throw caughtError;
     return result;
   }
 
@@ -201,17 +293,18 @@ export class ClaimedBotRuntime {
     // 4. 按会话独立路由（每群 / 每私聊独立 DSH session，绝不共用官方单会话）
     const rec = await this.manager.getOrCreate(env.scope, env.peerId, env.senderId, replyTarget);
     healStuckTurn(rec);
-    rec.replyTarget = replyTarget;
-    rec.lastInboundAt = Date.now();
-    rec.turnOrigin = 'qq';
-    rec.turnSenderId = env.senderId || undefined;
 
     const userMsg = createUserMessage({
       content: blocks,
       source: { kind: 'user' as const },
     });
+
+    // ★ M7：先判 busy 再决定是否改写回合归属与 replyTarget，绝不在忙回合中途篡改正在运行的发送者与引用目标！
     const busy = rec.turnDispatched === true;
+    rec.lastInboundAt = Date.now();
+
     if (busy) {
+      if (rec.turnOrigin !== 'qq') rec.interjectLifted = true;
       const busyMode = this.manager.effectiveBusySendMode(env.scope, env.peerId).mode;
       const ag = rec.agent as { steer?: (m: unknown) => void; inject?: (m: unknown) => void; followup: (m: unknown) => void };
       if (busyMode === 'interject' && typeof ag.steer === 'function') {
@@ -226,9 +319,23 @@ export class ClaimedBotRuntime {
       return { handled: true, reason: 'queued-followup' };
     }
 
+    // 空闲新开回合：绑定本回合目标与发送者，并完整复位跨回合残留权限标记
+    rec.replyTarget = replyTarget;
+    rec.turnOrigin = 'qq';
+    rec.turnSenderId = env.senderId || undefined;
+    rec.panelTurnAuthorized = false;
+    rec.interjectLifted = false;
+    rec.turnStartAt = Date.now();
+    try { this.manager.clearWebDirectTurn(rec.sessionId); } catch { /* ignore */ }
+
     markTurnActive(rec);
     markTurnDispatched(rec);
-    rec.agent.followup(userMsg);
+    try {
+      rec.agent.followup(userMsg);
+    } catch (err) {
+      clearTurnActive(rec);
+      throw err;
+    }
     return { handled: true, reason: 'dispatched' };
   }
 
@@ -245,13 +352,16 @@ export class ClaimedBotRuntime {
       const msg = [
         `[${pLabel} · dsh-qqbot 接管模式（P0）]`,
         `- 机器人：${this.label} (${this.satoriId})`,
+        `- 工作区：\`${this.botConfig.cwd || process.cwd()}\``,
         `- 当前会话独立键：\`${sessionKey}\``,
         `- 可用命令：`,
         `  · \`/help\` — 查看当前接管状态与命令`,
         `  · \`/status\` — 查看本聊天独立 DSH 会话状态`,
         `  · \`/new\` — 为当前聊天开启全新 DSH 会话（不影响其他群/私聊与官方会话）`,
         `  · \`/stop\` — 中止当前聊天正在运行的回复`,
-        `  · \`/im-send-file <本机绝对路径>\` — P0 实测：经 \`file://\` 发送本机图片或文件`,
+        ...(this.allowSendFileCmd
+          ? [`  · \`/im-send-file <本机绝对路径>\` — 调试：经 \`file://\` 发送本机文件（仅主人）`]
+          : []),
       ].join('\n');
       await this.sender.sendMarkdown(replyTarget, msg);
       return true;
@@ -262,6 +372,7 @@ export class ClaimedBotRuntime {
       const lines = [
         `[${pLabel} · 当前聊天会话状态]`,
         `- 接管来源：dsh-qqbot (${this.satoriId})`,
+        `- 工作区：\`${this.botConfig.cwd || process.cwd()}\``,
         `- 会话键：\`${sessionKey}\``,
         `- 聊天：${env.scope === 'c2c' ? '私聊' : '群聊'} (${env.platformRef.chatKey})`,
         `- 状态：${st.active ? '活跃' : '未建档（发普通消息即可开启）'}`,
@@ -289,6 +400,13 @@ export class ClaimedBotRuntime {
         );
         return true;
       }
+      if (outcome === 'superseded') {
+        await this.sender.sendMarkdown(
+          replyTarget,
+          '⚠️ 已有更新的会话重置请求正在执行，本次 `/new` 已被取代，请稍候查看 `/status`。',
+        );
+        return true;
+      }
       const nextSid = this.manager.getActiveSessionId(env.scope, env.peerId) ?? '';
       await this.sender.sendMarkdown(
         replyTarget,
@@ -309,11 +427,19 @@ export class ClaimedBotRuntime {
     }
 
     if (name === 'im-send-file' || name === 'im-test-media') {
-      const owners = Array.isArray(this.botConfig.groupAdmin?.owners)
-        ? this.botConfig.groupAdmin.owners.map((x) => String(x ?? '').trim()).filter(Boolean)
-        : [];
-      if (owners.length > 0 && !owners.includes(env.senderId)) {
-        await this.sender.sendMarkdown(replyTarget, '⚠️ 仅主人白名单成员可执行 `/im-send-file` 本地文件测试命令。');
+      // ★ B2（fail-closed）：必须同时满足 ① 显式开启调试开关 + ② 官方主人名单非空且命中当前发送者
+      if (!this.allowSendFileCmd) {
+        await this.sender.sendMarkdown(
+          replyTarget,
+          '⚠️ 本地文件调试命令默认关闭；如需测试请设环境变量 `DSH_QQBOT_IM_ALLOW_SEND_FILE=1` 与 `DSH_QQBOT_IM_OWNERS=<你的平台用户ID>`。',
+        );
+        return true;
+      }
+      if (this.officialOwners.size === 0 || !this.officialOwners.has(env.senderId)) {
+        await this.sender.sendMarkdown(
+          replyTarget,
+          '⚠️ 拒绝执行 `/im-send-file`：未配置可信主人或当前用户不在主人名单中（fail-closed）。',
+        );
         return true;
       }
       const targetPath = rawInput.replace(/^["']|["']$/g, '').trim();
@@ -362,13 +488,7 @@ export class ClaimedBotRuntime {
       if (im && typeof im.format === 'function' && rawEv?.message) {
         try {
           const formatted = await im.format([rawEv.message], { style: 'line', media: true });
-          if (Array.isArray(formatted)) {
-            for (const blk of formatted) {
-              if (blk && typeof blk === 'object' && (blk as { type?: string }).type !== 'text') {
-                extraBlocks.push(blk as ContentBlock);
-              }
-            }
-          }
+          extraBlocks.push(...extractFormatBlocks(formatted));
         } catch (err) {
           this.logger.warn?.(`[im-bridge] ctx.im.format 下载媒体失败，已回退文本摘要: ${err instanceof Error ? err.message : String(err)}`);
         }
@@ -381,20 +501,21 @@ export class ClaimedBotRuntime {
       lines.push('(发送了媒体附件)');
     }
 
-    if (env.media.length > 0) {
+    // 仅在未拿到真实多模态块时补充简洁附件描述（不暴露内部 `satori:...` 伪协议诱发模型误调工具）
+    if (env.media.length > 0 && extraBlocks.length === 0) {
       const summary = env.media
-        .map((m, i) => `[附件#${i + 1} ${m.kind}${m.name ? ` ${m.name}` : ''}${m.src ? ` src=${m.src}` : ''}]`)
+        .map((m, i) => `[附件#${i + 1} ${m.kind}${m.name ? ` ${m.name}` : ''}]`)
         .join(' ');
       lines.push(summary);
     }
 
-    const blocks: ContentBlock[] = [{ type: 'text', text: lines.join('\n') }, ...extraBlocks];
-    return blocks;
+    return [{ type: 'text', text: lines.join('\n') }, ...extraBlocks];
   }
 
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    try { registerSessionManager(this.settingsNs, undefined); } catch { /* ignore */ }
     for (const off of this.disposers.splice(0)) {
       try { off(); } catch { /* ignore */ }
     }

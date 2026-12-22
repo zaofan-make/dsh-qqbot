@@ -39,7 +39,8 @@ export interface ImCommandLike {
     rawInput: string;
 }
 export interface ImQuoteLike {
-    key: string;
+    key?: string;
+    id?: string;
     sender?: ImUserRefLike;
     text?: string;
 }
@@ -88,12 +89,18 @@ export interface ImSendOptionsLike {
     session?: string;
     fitLimit?: boolean;
 }
+export interface ImMessageHandleLike {
+    /** cordis-plugin-im-core@5 / dsh-im 真实结构 */
+    parts?: readonly {
+        id?: string;
+    }[];
+    /** 兼容旧版或测试桩 */
+    ids?: readonly string[];
+    id?: string;
+}
 export interface ImSendResultLike {
     status: 'confirmed' | 'failed' | 'uncertain' | 'partial';
-    handle?: {
-        ids?: readonly string[];
-        id?: string;
-    };
+    handle?: ImMessageHandleLike;
     error?: string;
     message?: ImMessageLike;
     dropped?: true;
@@ -101,9 +108,7 @@ export interface ImSendResultLike {
 export interface ImMessageStreamLike {
     update(content: SatoriFragmentLike, frame?: Record<string, unknown>): void;
     close(final?: SatoriFragmentLike, frame?: Record<string, unknown>): Promise<{
-        handle?: {
-            ids?: readonly string[];
-        };
+        handle?: ImMessageHandleLike;
     } | unknown>;
     abort?(reason?: unknown): Promise<void>;
 }
@@ -113,15 +118,22 @@ export interface ImOutcomeLike {
     sessions?: string[];
     reason?: string;
 }
+export interface ImCoreBotLike {
+    id?: string;
+    platform?: string;
+    selfId?: string;
+    /** cordis-plugin-im-core@5 真实发送签名 */
+    send?: (target: {
+        chat: ImChatRefLike;
+        referrer?: unknown;
+    }, content: SatoriFragmentLike, options?: Record<string, unknown>) => Promise<unknown>;
+    /** 兼容旧版 Satori v3 适配器 */
+    sendMessage?: (channelId: string, content: SatoriFragmentLike, ...rest: unknown[]) => Promise<unknown>;
+}
 export interface ImMessageEventLike {
     readonly message: ImMessageLike;
     readonly source?: ImSourceConfigLike;
-    readonly bot?: {
-        id?: string;
-        platform?: string;
-        selfId?: string;
-        sendMessage?: (channelId: string, content: SatoriFragmentLike, ...rest: unknown[]) => Promise<unknown>;
-    };
+    readonly bot?: ImCoreBotLike;
     reply(content: SatoriFragmentLike, options?: ImSendOptionsLike): Promise<ImSendResultLike>;
     send(content: SatoriFragmentLike, options?: ImSendOptionsLike): Promise<ImSendResultLike>;
     deliver?(target: string, options: Record<string, unknown>): Promise<void>;
@@ -153,11 +165,17 @@ export interface ImServiceLike {
         }>;
     };
 }
+export interface ImConnectorDispatchLike {
+    agentPreset?: string;
+    provider?: string;
+    model?: string;
+    cwd?: string;
+}
 export interface ImConnectorAccessLike {
     chats?: readonly string[];
     users?: readonly string[];
     writable?: boolean;
-    dispatch?: unknown;
+    dispatch?: ImConnectorDispatchLike;
 }
 export interface ImConnectorBotLike {
     id: string;
@@ -169,25 +187,58 @@ export interface ImConnectorBotLike {
     enabled?: boolean;
     access?: ImConnectorAccessLike;
 }
-export interface ImConnectorStateLike {
-    status?: string;
+/** 对齐 `@deepseek-ai/dsh-im-connector` 真实判别联合 `ImBotState`（键为 `kind`） */
+export type ImConnectorStateLike = {
+    kind: 'stopped';
+} | {
+    kind: 'unavailable';
+} | {
+    kind: 'conflict';
+} | {
+    kind: 'starting';
+} | {
+    kind: 'running';
+    status?: number | string;
+    avatar?: string;
+} | {
+    kind: 'failed';
     error?: string;
-}
+} | {
+    kind?: string;
+    status?: number | string;
+    error?: string;
+};
 export interface ImConnectorLike {
     list(): ImConnectorBotLike[];
     state?(id: string): ImConnectorStateLike | string | undefined;
     observe?(cb: () => void): () => void;
 }
-/** 纯 cordis-plugin-im-core（未装 dsh-im）的 Satori Session 简化结构 */
+/** `cordis-plugin-im-core@5` `InboundMessage` 结构 */
+export interface ImCoreInboundMessageLike {
+    id?: string;
+    chat?: ImChatRefLike;
+    sender?: ImUserRefLike;
+    content?: SatoriElementLike;
+    text?: string;
+    mentions?: ImMentionsLike;
+    quote?: {
+        id?: string;
+        sender?: ImUserRefLike;
+        text?: string;
+    };
+    time?: number;
+    referrer?: unknown;
+}
+/** 兼容 `cordis-plugin-im-core@5`（`session.message`）与旧版 Satori v3 的 Session 结构 */
 export interface SatoriSessionLike {
+    /** v5 主字段 */
+    bot?: ImCoreBotLike;
+    message?: ImCoreInboundMessageLike;
+    referrer?: unknown;
+    timestamp?: number;
+    /** v3 兼容字段 */
     platform?: string;
     selfId?: string;
-    bot?: {
-        id?: string;
-        platform?: string;
-        selfId?: string;
-        sendMessage?: (channelId: string, content: SatoriFragmentLike, ...rest: unknown[]) => Promise<unknown>;
-    };
     channelId?: string;
     guildId?: string;
     isDirect?: boolean;
@@ -209,7 +260,6 @@ export interface SatoriSessionLike {
             name?: string;
         };
     };
-    timestamp?: number;
     send?: (content: SatoriFragmentLike) => Promise<unknown>;
 }
 /** 通道能力声明：区分 QQ 自研通道与官方 IM 通道（飞书等） */
@@ -277,6 +327,7 @@ export interface DiscoveredOfficialBot {
     platform: string;
     selfId: string;
     label?: string;
+    owner?: string;
     enabled: boolean;
     state: string;
     /** 'all' = 所有人可发；'restricted' = 限制了 users 或 chats；'unknown' = 未从 imConnector 读到 */
@@ -284,5 +335,6 @@ export interface DiscoveredOfficialBot {
     restrictedUsers?: readonly string[];
     restrictedChats?: readonly string[];
     writable?: boolean;
+    dispatch?: ImConnectorDispatchLike;
 }
 //# sourceMappingURL=types.d.ts.map

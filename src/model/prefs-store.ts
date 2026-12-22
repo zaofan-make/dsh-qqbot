@@ -35,8 +35,11 @@ import { deriveSessionIdFromKey } from '../shared/utils.js';
  * appId 是一样的，那种情况只能靠 dataRoot 隔离。
  */
 function appIdOfSessionKey(key: string): string {
-  const m = /^qqbot:([^:]*):(?:group|c2c):/.exec(String(key ?? ''));
-  return m ? String(m[1] ?? '') : '';
+  const s = String(key ?? '');
+  const mQq = /^qqbot:([^:]*):(?:group|c2c):/.exec(s);
+  if (mQq) return String(mQq[1] ?? '');
+  const mIm = /^im:[^:]+:([^:]*):(?:group|c2c):/.exec(s);
+  return mIm ? String(mIm[1] ?? '') : '';
 }
 
 /** 日志回调（可选） */

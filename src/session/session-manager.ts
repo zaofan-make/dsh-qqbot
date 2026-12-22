@@ -45,6 +45,7 @@ export interface BusySendModeOverride {
   setAt: number;
 }
 import { rootOf } from '../shared/root-ctx.js';
+import { managersOf } from '../features/session-registry.js';
 import { absCwdOf } from '../util/abs-path.js';
 import { describeExtCommandReload, describeExtInboundReload, describeExtOutboundReload, reloadExtCommands, reloadExtInbound, reloadExtOutbound } from '../features/ext-reload.js';
 import { SessionId } from '@deepseek-ai/dsh-session';
@@ -1491,11 +1492,20 @@ export class SessionManager {
    *   两者合并成同一个空串就会出这个事故。
    */
   private isForeignSession(sid: string): boolean {
+    const want = String(sid ?? '').trim();
+    if (!want) return false;
+    // ★ B3 防线：先查同进程内其他活跃 SessionManager（含官方 IM 桥接实例），实时判定归属，
+    //   避免多实例共享或异步写盘导致旧内存 PrefsStore 查空并误当成「未绑定纯 Web 会话」。
+    try {
+      for (const other of managersOf()) {
+        if (other && other !== this && typeof other.findBySessionId === 'function' && other.findBySessionId(want)) {
+          return true;
+        }
+      }
+    } catch { /* ignore */ }
     const cur = String((this.config as { appId?: string }).appId ?? '');
     const myPlatform = this.platform;
     if (!cur && myPlatform === 'qq') return false;
-    const want = String(sid ?? '').trim();
-    if (!want) return false;
     let sk = '';
     try { sk = String(this.modelResolver.findKeyBySessionIdOrDerived(want, cur) ?? ''); } catch { return false; }
     if (!sk) return false;

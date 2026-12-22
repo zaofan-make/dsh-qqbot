@@ -4,9 +4,13 @@
  * 实现 `QQBotSender` 接口，直接接入现有 `OutboundBuffer` / `createOutboundHandler`：
  * - 文本出站：`ctx.im.sendMarkdown(chatKey, md, { quote, referrer, fitLimit: true })`
  * - 本地媒体出站：`pathToFileURL(localPath).href` + 普通对象 Satori `<message>` 元素 → `ctx.im.send()`
- *   （`im-http` 原生读取本机 `file://` URL，无需 base64，不占 `im_messages` 配额）
- * - 引用过期容错：若 `im_messages` 淘汰了被引用消息导致 `quote` 报 access 错误，自动剥离 `quote` 重试一次
- * - 零硬依赖：纯运行时鸭子类型，未装 `dsh-im` 时可退化到 `im-core` `bot.sendMessage`
+ * - 严格核验 `ImSendResult.status`：
+ *   · `'confirmed'` → 确认成功后再标记 `quotedOnce`；
+ *   · `'failed'` / `dropped` → 仅当明确为引用过期/缺失错误时剥离 `quote` 重试一次，其余抛错绝不静默吞；
+ *   · `'uncertain'` → 严禁重试（防双发），记录告警并抛错；
+ *   · `'partial'` → 记录告警（部分已发），不重复补发；
+ * - 兼容 `cordis-plugin-im-core@5`（`bot.send(target, content)`）与旧版 `bot.sendMessage` 回退；
+ * - 流式发送自动包裹 `<markdown>` 元素并在 `close` 失败时兜底回退静态发送。
  */
 import { basename, resolve as resolvePath } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -15,17 +19,18 @@ import type { QQBotSender, StreamSessionLike } from '../transport/outbound-buffe
 import type { OutboundDecorations } from '../features/ext-outbound.js';
 import type {
   ChannelCapabilities,
+  ImCoreBotLike,
   ImSendOptionsLike,
   ImSendResultLike,
   ImServiceLike,
   InboundEnvelope,
   OfficialPlatformRef,
   SatoriElementLike,
-  SatoriFragmentLike,
 } from './types.js';
 
 interface InboundPeerContext {
   chatKey: string;
+  chatType?: string;
   lastMessageKey?: string;
   referrer?: unknown;
   updatedAt: number;
@@ -35,9 +40,7 @@ export interface OfficialImSenderOptions {
   satoriId: string;
   platform: string;
   getIm: () => ImServiceLike | undefined;
-  getFallbackBot?: () => {
-    sendMessage?: (channelId: string, content: SatoriFragmentLike, ...rest: unknown[]) => Promise<unknown>;
-  } | undefined;
+  getFallbackBot?: () => ImCoreBotLike | undefined;
   logger: Logger;
 }
 
@@ -92,6 +95,15 @@ export function buildOfficialMediaElement(
   };
 }
 
+/** 构造 `<markdown>` 元素（供 `ctx.im.stream` 走 `expandMarkdown` 渲染 GFM，而非纯文本） */
+export function buildOfficialMarkdownElement(text: string): SatoriElementLike {
+  return {
+    type: 'markdown',
+    attrs: { content: text },
+    children: [{ type: 'text', attrs: { content: text }, children: [] }],
+  };
+}
+
 /** 本地路径转 `file://` URL（Windows 盘符路径经 `pathToFileURL` 规范编码） */
 export function toOfficialFileUrl(localPath: string): string {
   const raw = String(localPath ?? '').trim();
@@ -99,9 +111,18 @@ export function toOfficialFileUrl(localPath: string): string {
   return pathToFileURL(resolvePath(raw)).href;
 }
 
-function isQuoteAccessError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err ?? '');
-  return /quote|im_messages|access|expired|not found|stored/i.test(msg);
+/** 严格判断是否为被引用消息过期/不可引用错误（不泛匹配 `access`，避免误伤飞书发消息权限拒绝） */
+function isStrictQuoteError(errOrText: unknown): boolean {
+  const msg = errOrText instanceof Error ? errOrText.message : String(errOrText ?? '');
+  return /\bquote\b|quotable|im_messages|referenced message|quoted message|quote key/i.test(msg);
+}
+
+function extractResultMessageId(res: ImSendResultLike | undefined): string | undefined {
+  if (!res || typeof res !== 'object') return undefined;
+  return res.message?.key
+    ?? res.handle?.parts?.[0]?.id
+    ?? res.handle?.ids?.[0]
+    ?? res.handle?.id;
 }
 
 export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialImSender {
@@ -130,6 +151,7 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
     peerContexts.delete(peerId);
     peerContexts.set(peerId, {
       chatKey: env.platformRef.chatKey || `${satoriId}|${peerId}`,
+      chatType: env.platformRef.chatType || (env.scope === 'c2c' ? 'direct' : 'group'),
       lastMessageKey: env.platformRef.messageKey || undefined,
       referrer: env.platformRef.referrer,
       updatedAt: Date.now(),
@@ -146,7 +168,8 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
     return ctx;
   };
 
-  const markQuoted = (key: string): void => {
+  const markQuoted = (key: string | undefined): void => {
+    if (!key) return;
     if (quotedOnce.size >= MAX_QUOTED_KEYS) {
       const oldest = quotedOnce.values().next().value;
       if (oldest !== undefined) quotedOnce.delete(oldest);
@@ -157,17 +180,25 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
   const resolveSendTarget = (
     target: ReplyTarget,
     options?: { allowImplicitQuote?: boolean },
-  ): { chatKey: string; sendOpts: ImSendOptionsLike; channelId: string } => {
+  ): {
+    chatKey: string;
+    chatType: string;
+    sendOpts: ImSendOptionsLike;
+    channelId: string;
+    implicitQuoteCandidate?: string;
+  } => {
     const pref = (target.platformRef ?? undefined) as Partial<OfficialPlatformRef> | undefined;
     const remembered = getPeerContext(target.targetId);
     const chatKey = String(pref?.chatKey || remembered?.chatKey || `${satoriId}|${target.targetId}`);
+    const chatType = String(pref?.chatType || remembered?.chatType || (target.scope === 'c2c' ? 'direct' : 'group'));
     const channelId = chatKey.includes('|') ? chatKey.slice(chatKey.indexOf('|') + 1) : target.targetId;
 
     const sendOpts: ImSendOptionsLike = { fitLimit: true };
     const referrer = pref?.referrer !== undefined ? pref.referrer : remembered?.referrer;
     if (referrer !== undefined) sendOpts.referrer = referrer;
 
-    // 显式引用优先；否则仅对每条入站消息的**首条回复**附带 quote，避免长文分块连续刷引用气泡
+    // 显式引用优先；否则仅对每条入站消息的**首条回复**附带 quote（真正发送确认后再写入 quotedOnce）
+    let implicitQuoteCandidate: string | undefined;
     const explicitQuote = String(target.referenceMessageId ?? '').trim();
     if (explicitQuote) {
       sendOpts.quote = explicitQuote.includes('|') ? explicitQuote : `${satoriId}|${explicitQuote}`;
@@ -180,75 +211,146 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
       ).trim();
       if (candidate && !quotedOnce.has(candidate)) {
         sendOpts.quote = candidate;
-        markQuoted(candidate);
+        implicitQuoteCandidate = candidate;
       }
     }
 
-    return { chatKey, sendOpts, channelId };
+    return { chatKey, chatType, sendOpts, channelId, implicitQuoteCandidate };
   };
 
-  const callSendMarkdown = async (
-    chatKey: string,
+  const fallbackBotSend = async (
     channelId: string,
-    text: string,
-    sendOpts: ImSendOptionsLike,
-  ): Promise<ImSendResultLike | unknown> => {
-    const im = getIm();
-    if (im && typeof im.sendMarkdown === 'function') {
-      try {
-        return await im.sendMarkdown(chatKey, text, sendOpts);
-      } catch (err) {
-        if (sendOpts.quote && isQuoteAccessError(err)) {
-          const retryOpts: ImSendOptionsLike = { ...sendOpts };
-          delete retryOpts.quote;
-          logger.debug?.(`[im-bridge] quote 失效已降级无引用重发 (${chatKey}): ${err instanceof Error ? err.message : String(err)}`);
-          return await im.sendMarkdown(chatKey, text, retryOpts);
-        }
-        throw err;
-      }
-    }
-    if (im && typeof im.send === 'function') {
-      return await im.send(chatKey, text, sendOpts);
-    }
+    chatType: string,
+    content: string | SatoriElementLike,
+    referrer: unknown,
+    chatKey: string,
+  ): Promise<unknown> => {
     const bot = getFallbackBot?.();
+    if (bot && typeof bot.send === 'function') {
+      return await bot.send(
+        { chat: { id: channelId, type: chatType }, ...(referrer !== undefined ? { referrer } : {}) },
+        content,
+      );
+    }
     if (bot && typeof bot.sendMessage === 'function') {
-      return await bot.sendMessage(channelId, text);
+      return await bot.sendMessage(channelId, content);
     }
     throw new Error(`[im-bridge] 无法发送消息：ctx.im 与回退 bot 均不可用 (${chatKey})`);
   };
 
+  /**
+   * 统一执行 `ctx.im.sendMarkdown` / `ctx.im.send`，同时处理 throw 与 `ImSendResult.status` 返回模型：
+   * - `confirmed`：标记 `implicitQuoteCandidate` 并返回；
+   * - `partial`：部分已发，记告警但不重试；
+   * - `uncertain`：投递结果不确定，严禁重试（防双发），记错并抛出；
+   * - `failed` / `dropped`：仅当带了 `quote` 且明确是引用过期/缺失错误时剥离 `quote` 重试一次；否则抛错。
+   */
+  const executeImSend = async (
+    chatKey: string,
+    sendOpts: ImSendOptionsLike,
+    implicitQuoteCandidate: string | undefined,
+    invoke: (optsToUse: ImSendOptionsLike) => Promise<ImSendResultLike | undefined>,
+  ): Promise<ImSendResultLike | undefined> => {
+    const runOnce = async (optsToUse: ImSendOptionsLike): Promise<{ res?: ImSendResultLike; err?: unknown }> => {
+      try {
+        const res = await invoke(optsToUse);
+        return { res };
+      } catch (err) {
+        return { err };
+      }
+    };
+
+    const first = await runOnce(sendOpts);
+    const shouldRetryWithoutQuote = (r: { res?: ImSendResultLike; err?: unknown }): boolean => {
+      if (!sendOpts.quote) return false;
+      if (r.err !== undefined) return isStrictQuoteError(r.err);
+      if (r.res && r.res.status === 'failed' && isStrictQuoteError(r.res.error)) return true;
+      return false;
+    };
+
+    let finalOutcome = first;
+    if (shouldRetryWithoutQuote(first)) {
+      const retryOpts: ImSendOptionsLike = { ...sendOpts };
+      delete retryOpts.quote;
+      logger.debug?.(`[im-bridge] quote 失效已降级无引用重发 (${chatKey})`);
+      finalOutcome = await runOnce(retryOpts);
+    }
+
+    if (finalOutcome.err !== undefined) {
+      throw finalOutcome.err;
+    }
+
+    const res = finalOutcome.res;
+    if (!res || typeof res !== 'object' || !('status' in res)) {
+      markQuoted(implicitQuoteCandidate);
+      return res;
+    }
+
+    if (res.status === 'confirmed') {
+      markQuoted(implicitQuoteCandidate);
+      return res;
+    }
+
+    if (res.status === 'partial') {
+      markQuoted(implicitQuoteCandidate);
+      logger.warn?.(`[im-bridge] 出站部分成功 (${chatKey}): ${res.error || 'partial send'}`);
+      return res;
+    }
+
+    if (res.status === 'uncertain') {
+      const msg = `[im-bridge] 出站状态不确定（禁止自动重试防双发, ${chatKey}）: ${res.error || 'uncertain'}`;
+      logger.warn?.(msg);
+      throw new Error(msg);
+    }
+
+    // status === 'failed' 或 dropped: true
+    const errMsg = `[im-bridge] 出站发送失败 (${chatKey}${res.dropped ? ', dropped' : ''}): ${res.error || 'unknown error'}`;
+    logger.error?.(errMsg);
+    throw new Error(errMsg);
+  };
+
+  const callSendMarkdown = async (
+    chatKey: string,
+    chatType: string,
+    channelId: string,
+    text: string,
+    sendOpts: ImSendOptionsLike,
+    implicitQuoteCandidate: string | undefined,
+  ): Promise<ImSendResultLike | unknown> => {
+    const im = getIm();
+    if (im && typeof im.sendMarkdown === 'function') {
+      return await executeImSend(chatKey, sendOpts, implicitQuoteCandidate, (o) => im.sendMarkdown(chatKey, text, o));
+    }
+    if (im && typeof im.send === 'function') {
+      return await executeImSend(chatKey, sendOpts, implicitQuoteCandidate, (o) => im.send(chatKey, text, o));
+    }
+    const res = await fallbackBotSend(channelId, chatType, text, sendOpts.referrer, chatKey);
+    markQuoted(implicitQuoteCandidate);
+    return res;
+  };
+
   const callSendElement = async (
     chatKey: string,
+    chatType: string,
     channelId: string,
     element: SatoriElementLike,
     sendOpts: ImSendOptionsLike,
+    implicitQuoteCandidate: string | undefined,
   ): Promise<ImSendResultLike | unknown> => {
     const im = getIm();
     if (im && typeof im.send === 'function') {
-      try {
-        return await im.send(chatKey, element, sendOpts);
-      } catch (err) {
-        if (sendOpts.quote && isQuoteAccessError(err)) {
-          const retryOpts: ImSendOptionsLike = { ...sendOpts };
-          delete retryOpts.quote;
-          logger.debug?.(`[im-bridge] 媒体发送 quote 失效已降级无引用重发 (${chatKey})`);
-          return await im.send(chatKey, element, retryOpts);
-        }
-        throw err;
-      }
+      return await executeImSend(chatKey, sendOpts, implicitQuoteCandidate, (o) => im.send(chatKey, element, o));
     }
-    const bot = getFallbackBot?.();
-    if (bot && typeof bot.sendMessage === 'function') {
-      return await bot.sendMessage(channelId, element);
-    }
-    throw new Error(`[im-bridge] 无法发送媒体：ctx.im 与回退 bot 均不可用 (${chatKey})`);
+    const res = await fallbackBotSend(channelId, chatType, element, sendOpts.referrer, chatKey);
+    markQuoted(implicitQuoteCandidate);
+    return res;
   };
 
   const sendMarkdown = async (target: ReplyTarget, content: string): Promise<unknown> => {
     const text = String(content ?? '');
     if (!text.trim()) return undefined;
-    const { chatKey, sendOpts, channelId } = resolveSendTarget(target);
-    return await callSendMarkdown(chatKey, channelId, text, sendOpts);
+    const { chatKey, chatType, sendOpts, channelId, implicitQuoteCandidate } = resolveSendTarget(target);
+    return await callSendMarkdown(chatKey, chatType, channelId, text, sendOpts, implicitQuoteCandidate);
   };
 
   const sendText = async (target: ReplyTarget, content: string): Promise<unknown> => {
@@ -260,7 +362,6 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
     content: string,
     _keyboard: unknown,
   ): Promise<unknown> => {
-    // 非 QQ 平台降级为纯 markdown 发送，避免泄漏 QQ 内联按钮 JSON
     return await sendMarkdown(target, content);
   };
 
@@ -296,9 +397,9 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
         })();
 
     const element = buildOfficialMediaElement(kind, src, name);
-    const { chatKey, sendOpts, channelId } = resolveSendTarget(target, { allowImplicitQuote: true });
-    const res = await callSendElement(chatKey, channelId, element, sendOpts) as ImSendResultLike | undefined;
-    const id = res?.message?.key ?? res?.handle?.ids?.[0] ?? res?.handle?.id;
+    const { chatKey, chatType, sendOpts, channelId, implicitQuoteCandidate } = resolveSendTarget(target, { allowImplicitQuote: true });
+    const res = await callSendElement(chatKey, chatType, channelId, element, sendOpts, implicitQuoteCandidate) as ImSendResultLike | undefined;
+    const id = extractResultMessageId(res);
     return id ? { id } : {};
   };
 
@@ -329,13 +430,20 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
       async update(content: string): Promise<unknown> {
         latest = String(content ?? '');
         const st = await ensureStream();
-        if (st) st.update(latest);
+        if (st) st.update(buildOfficialMarkdownElement(latest));
         return undefined;
       },
       async complete(): Promise<unknown> {
         if (!latest.trim()) return undefined;
         const st = await ensureStream();
-        if (st) return await st.close(latest);
+        if (st) {
+          try {
+            return await st.close(buildOfficialMarkdownElement(latest));
+          } catch (err) {
+            logger.warn?.(`[im-bridge] stream.close 失败，回退静态发送: ${err instanceof Error ? err.message : String(err)}`);
+            return await sendMarkdown(target, latest);
+          }
+        }
         return await sendMarkdown(target, latest);
       },
     };
@@ -344,8 +452,8 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
   const recallLast = async (_target: ReplyTarget): Promise<boolean> => false;
   const recallByIndex = async (_target: ReplyTarget, _index: number): Promise<boolean> => false;
   const sendC2cWakeup = async (target: ReplyTarget, content: string): Promise<unknown> => {
-    const { chatKey, sendOpts, channelId } = resolveSendTarget(target, { allowImplicitQuote: false });
-    return await callSendMarkdown(chatKey, channelId, String(content ?? ''), sendOpts);
+    const { chatKey, chatType, sendOpts, channelId } = resolveSendTarget(target, { allowImplicitQuote: false });
+    return await callSendMarkdown(chatKey, chatType, channelId, String(content ?? ''), sendOpts, undefined);
   };
 
   return {

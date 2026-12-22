@@ -2,7 +2,7 @@
  * 官方 IM 栈事件 → 平台无关 InboundEnvelope 转换器。
  *
  * - `fromImMessageEvent(ev)`: 主路径（dsh-im `im/message` 瀑布流）
- * - `fromSatoriSession(session)`: 兜底路径（仅装 cordis-plugin-im-core、未装 dsh-im）
+ * - `fromSatoriSession(session)`: 兜底路径（兼容 `cordis-plugin-im-core@5` 的 `session.message` 与旧 Satori v3）
  */
 import type { ChatScope } from '../types.js';
 import type {
@@ -24,6 +24,13 @@ export function parseSatoriBotId(satoriId: string): { platform: string; selfId: 
     platform: raw.slice(0, idx).trim().toLowerCase() || 'unknown',
     selfId: raw.slice(idx + 1).trim(),
   };
+}
+
+/** 归一化 satoriId（平台段统一小写） */
+export function normalizeSatoriBotId(satoriId: string): string {
+  const { platform, selfId } = parseSatoriBotId(satoriId);
+  if (!platform || platform === 'unknown' || !selfId) return '';
+  return `${platform}:${selfId}`;
 }
 
 /** 将官方 IM 的 ChatRef.type 映射为本插件的 ChatScope */
@@ -116,24 +123,33 @@ export function extractElements(
   };
 }
 
-/** 剥离句首对本机器人的 @mention（支持飞书 `@机器人名` / `@ou_xxx`） */
+/** 剥离句首对本机器人的 @mention（支持飞书 `@机器人名`、`@ou_xxx` 与飞书原生占位符 `@_user_1`） */
 export function stripLeadingBotMention(text: string, botHints?: readonly string[]): string {
   let out = String(text ?? '').trim();
   if (!out) return '';
+  const tryStrip = (pattern: RegExp, exactPattern: RegExp): boolean => {
+    if (pattern.test(out)) {
+      out = out.replace(pattern, '').trim();
+      return true;
+    }
+    if (exactPattern.test(out)) {
+      out = '';
+      return true;
+    }
+    return false;
+  };
   if (botHints && botHints.length > 0) {
     for (const hint of botHints) {
       const h = String(hint ?? '').trim();
       if (!h) continue;
       const esc = h.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const re = new RegExp(`^@${esc}[\\s,，:：]+`, 'i');
-      if (re.test(out)) {
-        out = out.replace(re, '').trim();
-        break;
+      if (tryStrip(new RegExp(`^@${esc}[\\s,，:：]+`, 'i'), new RegExp(`^@${esc}$`, 'i'))) {
+        return out;
       }
-      const exactRe = new RegExp(`^@${esc}$`, 'i');
-      if (exactRe.test(out)) return '';
     }
   }
+  // 飞书群聊未展开的原生占位符（如 `@_user_1 /help`）
+  tryStrip(/^@_user_\d+[\s,，:：]+/i, /^@_user_\d+$/i);
   return out;
 }
 
@@ -149,10 +165,11 @@ export function parseSlashCommand(text: string): ImCommandLike | undefined {
 /** 主路径转换：`dsh-im` 的 `ImMessageEvent` → `InboundEnvelope` */
 export function fromImMessageEvent(ev: ImMessageEventLike): InboundEnvelope {
   const msg = ev.message;
-  const satoriId = String(msg.chat?.bot ?? ev.bot?.id ?? '').trim();
-  const parsedBot = parseSatoriBotId(satoriId);
+  const rawSatoriId = String(msg.chat?.bot ?? ev.bot?.id ?? '').trim();
+  const parsedBot = parseSatoriBotId(rawSatoriId);
   const platform = String(ev.bot?.platform ?? parsedBot.platform ?? 'unknown').trim().toLowerCase() || 'unknown';
   const selfId = String(ev.bot?.selfId ?? parsedBot.selfId ?? '').trim();
+  const satoriId = normalizeSatoriBotId(rawSatoriId) || `${platform}:${selfId}`;
 
   const scope = mapImChatScope(msg.chat?.ref?.type);
   const peerId = String(msg.chat?.ref?.id ?? '').trim()
@@ -166,7 +183,6 @@ export function fromImMessageEvent(ev: ImMessageEventLike): InboundEnvelope {
   const mentionsAll = Boolean(msg.mentions?.all || extracted.mentionsAll);
   const wasMentioned = Boolean(addressed || mentionsSelf || mentionsAll);
 
-  // 若上游已解析好 command，清洗文本直接重建成 `/name rawInput`，否则剥离前导自 @
   const botHints: string[] = [];
   if (selfId) botHints.push(selfId);
   if (Array.isArray(msg.mentions?.users)) {
@@ -183,7 +199,7 @@ export function fromImMessageEvent(ev: ImMessageEventLike): InboundEnvelope {
 
   const quote: InboundQuote | undefined = msg.quote
     ? {
-        key: msg.quote.key,
+        ...(msg.quote.key ? { key: msg.quote.key } : (msg.quote.id ? { key: `${satoriId}|${msg.quote.id}` } : {})),
         ...(msg.quote.sender?.id ? { senderId: msg.quote.sender.id } : {}),
         ...(msg.quote.sender?.name ? { senderName: msg.quote.sender.name } : {}),
         ...(typeof msg.quote.text === 'string' ? { text: msg.quote.text } : {}),
@@ -192,7 +208,7 @@ export function fromImMessageEvent(ev: ImMessageEventLike): InboundEnvelope {
 
   return {
     platform,
-    satoriId: satoriId || `${platform}:${selfId}`,
+    satoriId,
     selfId,
     scope,
     peerId,
@@ -223,11 +239,90 @@ export function fromImMessageEvent(ev: ImMessageEventLike): InboundEnvelope {
   };
 }
 
-/** 兜底路径转换：纯 `cordis-plugin-im-core` 的 `Session` → `InboundEnvelope` */
+/**
+ * 兜底路径转换：纯 `cordis-plugin-im-core` 的 `Session` → `InboundEnvelope`
+ * - 优先按 `cordis-plugin-im-core@5.0.2` 真实结构（`session.message` + `session.bot`）提取；
+ * - 向下兼容旧版 Satori v3 扁平字段（`session.channelId` / `session.content`）。
+ */
 export function fromSatoriSession(session: SatoriSessionLike): InboundEnvelope {
-  const platform = String(session.platform ?? session.bot?.platform ?? 'unknown').trim().toLowerCase() || 'unknown';
-  const selfId = String(session.selfId ?? session.bot?.selfId ?? '').trim();
-  const satoriId = String(session.bot?.id ?? `${platform}:${selfId}`).trim();
+  const rawBotId = String(session.bot?.id ?? '').trim();
+  const parsedBot = parseSatoriBotId(rawBotId);
+  const platform = String(session.bot?.platform ?? session.platform ?? parsedBot.platform ?? 'unknown').trim().toLowerCase() || 'unknown';
+  const selfId = String(session.bot?.selfId ?? session.selfId ?? parsedBot.selfId ?? '').trim();
+  const satoriId = normalizeSatoriBotId(rawBotId) || `${platform}:${selfId}`;
+
+  // ── 路径 A：`cordis-plugin-im-core@5` (`session.message`) ──
+  const v5 = session.message;
+  if (v5 && typeof v5 === 'object') {
+    const scope = mapImChatScope(v5.chat?.type);
+    const peerId = String(v5.chat?.id ?? '').trim();
+    const extracted = extractElements(v5.content, selfId);
+    const rawText = typeof v5.text === 'string' && v5.text.length > 0 ? v5.text : extracted.text;
+    const mentionsSelf = Boolean(v5.mentions?.self || extracted.mentionsSelf);
+    const mentionsAll = Boolean(v5.mentions?.all || extracted.mentionsAll);
+    const addressed = scope === 'c2c' || mentionsSelf;
+    const wasMentioned = addressed || mentionsAll;
+
+    const botHints: string[] = [];
+    if (selfId) botHints.push(selfId);
+    if (Array.isArray(v5.mentions?.users)) {
+      for (const u of v5.mentions.users) {
+        if (u?.self && u.name) botHints.push(u.name);
+        if (u?.self && u.id) botHints.push(u.id);
+      }
+    }
+    const stripped = addressed ? stripLeadingBotMention(rawText, botHints) : rawText.trim();
+    const command = parseSlashCommand(stripped);
+    const text = command
+      ? `/${command.name}${command.rawInput ? ` ${command.rawInput.trim()}` : ''}`.trim()
+      : stripped;
+
+    const quote: InboundQuote | undefined = v5.quote
+      ? {
+          ...(v5.quote.id ? { key: `${satoriId}|${v5.quote.id}` } : {}),
+          ...(v5.quote.sender?.id ? { senderId: v5.quote.sender.id } : {}),
+          ...(v5.quote.sender?.name ? { senderName: v5.quote.sender.name } : {}),
+          ...(typeof v5.quote.text === 'string' ? { text: v5.quote.text } : {}),
+        }
+      : undefined;
+
+    const rawMsgId = String(v5.id ?? '').trim();
+    const messageKey = rawMsgId ? `${satoriId}|${rawMsgId}` : `${satoriId}|${Date.now()}`;
+    const referrer = v5.referrer !== undefined ? v5.referrer : session.referrer;
+
+    return {
+      platform,
+      satoriId,
+      selfId,
+      scope,
+      peerId,
+      messageId: messageKey,
+      senderId: String(v5.sender?.id ?? ''),
+      ...(v5.sender?.name ? { senderName: v5.sender.name } : {}),
+      text,
+      rawText,
+      media: extracted.media,
+      ...(quote ? { quote } : {}),
+      wasMentioned,
+      addressed,
+      mentionsAll,
+      ...(command ? { command } : {}),
+      timestamp: typeof v5.time === 'number' && Number.isFinite(v5.time)
+        ? v5.time
+        : (typeof session.timestamp === 'number' && Number.isFinite(session.timestamp) ? session.timestamp : Date.now()),
+      platformRef: {
+        chatKey: `${satoriId}|${peerId}`,
+        messageKey,
+        ...(v5.chat?.type ? { chatType: v5.chat.type } : {}),
+        ...(v5.chat?.name ? { chatName: v5.chat.name } : {}),
+        ...(referrer !== undefined ? { referrer } : {}),
+        via: 'im-core',
+      },
+      raw: session,
+    };
+  }
+
+  // ── 路径 B：兼容旧版 Satori v3 扁平结构 ──
   const scope = mapImChatScope(session.isDirect ? 'direct' : (session.guildId ? 'group' : 'direct'), session.isDirect);
   const peerId = String(session.channelId ?? session.guildId ?? session.userId ?? '').trim();
 
@@ -274,6 +369,7 @@ export function fromSatoriSession(session: SatoriSessionLike): InboundEnvelope {
       chatKey: `${satoriId}|${peerId}`,
       messageKey,
       chatType: scope === 'c2c' ? 'direct' : 'group',
+      ...(session.referrer !== undefined ? { referrer: session.referrer } : {}),
       via: 'im-core',
     },
     raw: session,

@@ -1,26 +1,33 @@
 /**
- * 官方 DSH IM 栈双路劫持与认领桥接器（P0 Hook Spike）
+ * 官方 DSH IM 栈双路劫持与多实例认领协调器（P0 Hook Spike）
  *
  * 核心不变量（见 docs/未完成/CHANNEL-ADAPTER-DESIGN.md v4）：
  * 1. 默认零开销：未配置认领（config.officialImClaims / env DSH_QQBOT_CLAIM_IM）且未开启探测时立即 no-op。
- * 2. 枚举优先走 `rootOf(ctx).get('imConnector')`，回退 `rootOf(ctx).bots`。
- * 3. QQ 同 appId 双连互斥：绝不允许同时通过官方栈认领已由本插件自研 SDK 连接的 QQ appId。
+ * 2. 枚举优先走 `rootOf(ctx).get('imConnector')`，按真实 `ImBotState.kind` 读取状态与 `access.dispatch` / `owner`。
+ * 3. 多 QQ 实例根级协调器（修复 M4）：
+ *    - 所有 QQ 实例共享同一个根协调器，合并所有实例的 `activeQqAppIds` 与 `officialImClaims`；
+ *    - 后挂载的 QQ 实例若带入与已认领 `qq:<appId>` 冲突的 appId，协调器立刻卸载冲突 runtime 防互踢；
+ *    - 引用计数生命周期：单个 QQ 实例重载/停用不会连坐拆毁其他实例还在用的桥接器。
  * 4. 压赢 `im-session-commands`：`im/message` 挂载 `{ prepend: true }`，并在 `ready` / `loader.await()` /
- *    macrotask / `im` 服务就绪时重新置顶（先注销再 `prepend: true`），确保排在官方命令插件之前。
- * 5. 双路挂载 + 派发期仲裁：`im/message` 主路返回 `{ kind: 'handled', by: 'im-qqbot' }` 不调 `next()` 彻底
- *    阻断官方单会话 `ImDispatcher`；`message` 兜底路派发期查 `root.get('im')` 动态让流。
- * 6. 绝不自动 `ctx.im.sessions.reset()`；按需可选补挂无 `dispatch` 的补充 `source` 并在卸载时撤回。
+ *    macrotask / `im` 服务就绪时重新置顶。
+ * 5. 双路挂载 + 派发期仲裁：`im/message` 主路仅在 `handleEnvelope` 返回 `{ handled: true }` 时拦截并阻断
+ *    官方 `ImDispatcher`；`message` 兜底路派发期查 `root.get('im')` 动态让流。
+ * 6. 绝不自动 `ctx.im.sessions.reset()`；按需补挂无 `dispatch` 的补充 `source`（显式 `chats:[], users:[]`），
+ *    且当机器人切回 `all` 或被禁用时自动撤回。
  */
 import type { Context } from '@deepseek-ai/cordis';
 import type { ImQQBotConfig } from '../config.js';
 import type { Logger } from '../types.js';
 import type { DshAgentRegistry } from '../session/index.js';
 import { rootOf } from '../shared/root-ctx.js';
-import { fromImMessageEvent, fromSatoriSession, parseSatoriBotId } from './envelope.js';
+import { diagWrite } from '../shared/diag.js';
+import { fromImMessageEvent, fromSatoriSession, normalizeSatoriBotId, parseSatoriBotId } from './envelope.js';
 import { ClaimedBotRuntime } from './runner.js';
 import type {
   DiscoveredOfficialBot,
   ImConnectorLike,
+  ImConnectorStateLike,
+  ImCoreBotLike,
   ImMessageEventLike,
   ImOutcomeLike,
   ImServiceLike,
@@ -28,7 +35,7 @@ import type {
 } from './types.js';
 
 export interface InstallOfficialImBridgeOptions {
-  /** 本插件自研 SDK 正在使用的 QQ appId 集合（用于 QQ 双连碰撞防护） */
+  /** 本实例自研 SDK 正在使用的 QQ appId 集合（跨实例合并用于 QQ 双连碰撞防护） */
   activeQqAppIds?: readonly string[];
   /** 显式覆盖认领列表（测试或手动调用） */
   claimsOverride?: readonly string[];
@@ -46,9 +53,6 @@ export interface OfficialImBridgeHandle {
   dispose(): Promise<void>;
 }
 
-/** 同一根 Context 仅挂载一套桥接器，避免多 QQ 实例重复劫持 */
-const installedByRoot = new WeakMap<object, OfficialImBridgeHandle>();
-
 /** 解析要认领的官方机器人 satoriId 列表（如 `lark:cli_abab8382cb381bcd`） */
 export function parseOfficialImClaims(
   config: Pick<ImQQBotConfig, 'officialImClaims'>,
@@ -56,25 +60,16 @@ export function parseOfficialImClaims(
   claimsOverride?: readonly string[],
 ): string[] {
   const raw: string[] = [];
-  if (Array.isArray(claimsOverride)) {
-    raw.push(...claimsOverride);
-  }
-  if (Array.isArray(config.officialImClaims)) {
-    raw.push(...config.officialImClaims);
-  }
+  if (Array.isArray(claimsOverride)) raw.push(...claimsOverride);
+  if (Array.isArray(config.officialImClaims)) raw.push(...config.officialImClaims);
   const envVal = String(env.DSH_QQBOT_CLAIM_IM ?? '').trim();
-  if (envVal) {
-    raw.push(...envVal.split(/[,;\s]+/));
-  }
+  if (envVal) raw.push(...envVal.split(/[,;\s]+/));
+
   const seen = new Set<string>();
   const out: string[] = [];
   for (const item of raw) {
-    const cleaned = String(item ?? '').trim();
-    if (!cleaned || !cleaned.includes(':')) continue;
-    const { platform, selfId } = parseSatoriBotId(cleaned);
-    if (!platform || platform === 'unknown' || !selfId) continue;
-    const norm = `${platform}:${selfId}`;
-    if (!seen.has(norm)) {
+    const norm = normalizeSatoriBotId(String(item ?? ''));
+    if (norm && !seen.has(norm)) {
       seen.add(norm);
       out.push(norm);
     }
@@ -85,25 +80,41 @@ export function parseOfficialImClaims(
 /** 检测 QQ 同 appId 双连碰撞：绝不允许自研 QQ SDK 与官方 QQ 连接器同连一个 appId */
 export function checkQqAppIdCollision(
   satoriId: string,
-  activeQqAppIds: readonly string[],
+  activeQqAppIds: Iterable<string>,
 ): string | undefined {
   const { platform, selfId } = parseSatoriBotId(satoriId);
   if (platform !== 'qq') return undefined;
-  const normalized = new Set(activeQqAppIds.map((x) => String(x ?? '').trim()).filter(Boolean));
-  if (normalized.has(selfId)) {
-    return `拒绝认领官方 QQ 机器人 ${satoriId}：该 appId 已由本插件自研 QQ SDK 连接，双连会被腾讯网关互踢`;
+  for (const id of activeQqAppIds) {
+    if (String(id ?? '').trim() === selfId) {
+      return `拒绝认领官方 QQ 机器人 ${satoriId}：该 appId 已由本插件自研 QQ SDK 连接，双连会被腾讯网关互踢`;
+    }
   }
   return undefined;
 }
 
 type RootLike = {
   get?: (name: string) => unknown;
-  bots?: Array<{ id?: string; platform?: string; selfId?: string; status?: unknown; sendMessage?: (...args: unknown[]) => Promise<unknown> }>;
+  bots?: Array<ImCoreBotLike & { status?: unknown }>;
   on?: (event: string, listener: (...args: unknown[]) => unknown, options?: { prepend?: boolean; global?: boolean }) => (() => void) | void;
 };
 
 function getRoot(ctx: Context): RootLike {
   return rootOf(ctx) as unknown as RootLike;
+}
+
+/** 按官方 `@deepseek-ai/dsh-im-connector` 真实判别联合 `ImBotState`（键为 `kind`）格式化状态 */
+export function formatConnectorBotState(rawState: ImConnectorStateLike | string | undefined): string {
+  if (typeof rawState === 'string') return rawState || 'unknown';
+  if (!rawState || typeof rawState !== 'object') return 'unknown';
+  const obj = rawState as { kind?: string; status?: number | string; error?: string };
+  const kind = typeof obj.kind === 'string' && obj.kind.trim() ? obj.kind.trim() : '';
+  if (kind) {
+    if (kind === 'failed' && obj.error) return `failed(${obj.error})`;
+    if (kind === 'running' && obj.status !== undefined) return `running(${String(obj.status)})`;
+    return kind;
+  }
+  if (obj.status !== undefined) return String(obj.status);
+  return 'unknown';
 }
 
 /** 枚举当前宿主中的官方 IM 机器人（优先 `imConnector`，回退 `root.bots`） */
@@ -118,29 +129,30 @@ export function discoverOfficialBots(ctx: Context): DiscoveredOfficialBot[] {
       const list = connector.list() ?? [];
       for (const b of list) {
         if (!b?.satoriId) continue;
-        const { platform, selfId } = parseSatoriBotId(b.satoriId);
+        const normId = normalizeSatoriBotId(b.satoriId) || b.satoriId;
+        const { platform, selfId } = parseSatoriBotId(normId);
         const rawState = typeof connector.state === 'function' ? connector.state(b.id) : undefined;
-        const stateStr = typeof rawState === 'string'
-          ? rawState
-          : (rawState && typeof rawState === 'object' ? String(rawState.status ?? 'unknown') : 'unknown');
+        const stateStr = formatConnectorBotState(rawState);
         const users = Array.isArray(b.access?.users) ? b.access!.users : [];
         const chats = Array.isArray(b.access?.chats) ? b.access!.chats : [];
         const accessMode: DiscoveredOfficialBot['accessMode'] =
           b.access === undefined ? 'unknown' : (users.length === 0 && chats.length === 0 ? 'all' : 'restricted');
-        seen.add(b.satoriId);
+        seen.add(normId);
         found.push({
           source: 'imConnector',
           id: b.id,
-          satoriId: b.satoriId,
+          satoriId: normId,
           platform: b.platform || platform,
           selfId: b.appId || selfId,
           ...(b.label ? { label: b.label } : {}),
+          ...(b.owner ? { owner: b.owner } : {}),
           enabled: b.enabled !== false,
           state: stateStr,
           accessMode,
           ...(users.length > 0 ? { restrictedUsers: users } : {}),
           ...(chats.length > 0 ? { restrictedChats: chats } : {}),
           ...(typeof b.access?.writable === 'boolean' ? { writable: b.access.writable } : {}),
+          ...(b.access?.dispatch ? { dispatch: b.access.dispatch } : {}),
         });
       }
     } catch { /* ignore connector read errors */ }
@@ -148,7 +160,8 @@ export function discoverOfficialBots(ctx: Context): DiscoveredOfficialBot[] {
 
   const bots = Array.isArray(root.bots) ? root.bots : [];
   for (const b of bots) {
-    const satoriId = String(b?.id || (b?.platform && b?.selfId ? `${b.platform}:${b.selfId}` : '')).trim();
+    const rawId = String(b?.id || (b?.platform && b?.selfId ? `${b.platform}:${b.selfId}` : '')).trim();
+    const satoriId = normalizeSatoriBotId(rawId) || rawId;
     if (!satoriId || seen.has(satoriId)) continue;
     const { platform, selfId } = parseSatoriBotId(satoriId);
     seen.add(satoriId);
@@ -167,7 +180,424 @@ export function discoverOfficialBots(ctx: Context): DiscoveredOfficialBot[] {
   return found;
 }
 
-/** 安装官方 IM 桥接器（幂等：同一根 Context 只挂一次） */
+interface MemberRegistration {
+  id: number;
+  ctx: Context;
+  agents: DshAgentRegistry;
+  baseConfig: ImQQBotConfig;
+  logger: Logger;
+  env: NodeJS.ProcessEnv;
+  qqAppIds: Set<string>;
+  claims: Set<string>;
+  wantSupplementalSource: boolean;
+  disposed: boolean;
+}
+
+/** 根级多实例协调器：统一维护所有 QQ 实例的碰撞表、合并认领与引用计数生命周期 */
+class RootImBridgeCoordinator {
+  private readonly members = new Map<number, MemberRegistration>();
+  private readonly runtimes = new Map<string, { runtime: ClaimedBotRuntime; ownerMemberId: number }>();
+  private readonly supplementalSources = new Map<string, () => void>();
+  private readonly disposers: Array<() => void> = [];
+  private offImMessage: (() => void) | undefined;
+  private offConnectorObserve: (() => void) | undefined;
+  private observedConnector: ImConnectorLike | undefined;
+  private nextMemberId = 1;
+  private hooksInstalled = false;
+  private disposed = false;
+
+  constructor(private readonly root: RootLike) {}
+
+  private logInfo(msg: string, logger?: Logger): void {
+    logger?.info?.(msg);
+    console.log(msg);
+    try { diagWrite('qqbot-boot-diag', msg); } catch { /* ignore */ }
+  }
+
+  private logWarn(msg: string, logger?: Logger): void {
+    logger?.warn?.(msg);
+    console.warn(msg);
+    try { diagWrite('qqbot-boot-diag', msg); } catch { /* ignore */ }
+  }
+
+  private logError(msg: string, logger?: Logger): void {
+    logger?.error?.(msg);
+    console.error(msg);
+    try { diagWrite('qqbot-boot-diag', msg); } catch { /* ignore */ }
+  }
+
+  private primaryLogger(): Logger | undefined {
+    for (const m of this.members.values()) return m.logger;
+    return undefined;
+  }
+
+  private allActiveQqAppIds(): Set<string> {
+    const out = new Set<string>();
+    for (const m of this.members.values()) {
+      for (const id of m.qqAppIds) out.add(id);
+    }
+    return out;
+  }
+
+  private anyWantSupplementalSource(): boolean {
+    for (const m of this.members.values()) {
+      if (m.wantSupplementalSource) return true;
+    }
+    return false;
+  }
+
+  private getIm(): ImServiceLike | undefined {
+    try { return this.root.get?.('im') as ImServiceLike | undefined; } catch { return undefined; }
+  }
+
+  private getFallbackBotById(satoriId: string): () => ImCoreBotLike | undefined {
+    return () => {
+      const bots = Array.isArray(this.root.bots) ? this.root.bots : [];
+      return bots.find((b) => {
+        const rawId = String(b?.id || (b?.platform && b?.selfId ? `${b.platform}:${b.selfId}` : ''));
+        return normalizeSatoriBotId(rawId) === satoriId;
+      });
+    };
+  }
+
+  private bindConnectorObserveIfNeeded(): void {
+    if (this.disposed) return;
+    try {
+      const connector = this.root.get?.('imConnector') as ImConnectorLike | undefined;
+      if (!connector || typeof connector.observe !== 'function') return;
+      if (this.observedConnector === connector) return;
+      try { this.offConnectorObserve?.(); } catch { /* ignore */ }
+      this.observedConnector = connector;
+      const off = connector.observe(() => {
+        if (!this.disposed) this.syncSupplementalSources();
+      });
+      this.offConnectorObserve = typeof off === 'function' ? off : undefined;
+    } catch { /* ignore */ }
+  }
+
+  /** 按当前 imConnector 状态动态增挂/撤回无 dispatch 补充准入规则 */
+  private syncSupplementalSources(): void {
+    if (this.disposed) return;
+    const im = this.getIm();
+    const canProvide = Boolean(im?.sources && typeof im.sources.provide === 'function');
+    const want = this.anyWantSupplementalSource();
+    const discovered = discoverOfficialBots(this.root as unknown as Context);
+
+    for (const satoriId of this.runtimes.keys()) {
+      const botInfo = discovered.find((b) => b.satoriId === satoriId);
+      const shouldHave = want && canProvide && Boolean(botInfo && botInfo.enabled && botInfo.accessMode === 'restricted');
+      const existingWithdraw = this.supplementalSources.get(satoriId);
+
+      if (shouldHave && !existingWithdraw) {
+        const sourceId = `qqbot-claim:${satoriId}`;
+        try {
+          if (im!.sources!.get?.(sourceId)) continue;
+          const withdraw = im!.sources!.provide({
+            id: sourceId,
+            bot: satoriId,
+            chats: [],
+            users: [],
+            writable: true,
+            store: 'all',
+          });
+          this.supplementalSources.set(satoriId, withdraw);
+          this.logInfo(`[im-bridge] 已为受限机器人 ${satoriId} 补挂无 dispatch 补充准入规则 (${sourceId})`, this.primaryLogger());
+        } catch (err) {
+          this.logWarn(
+            `[im-bridge] 补挂补充准入规则失败 (${satoriId}): ${err instanceof Error ? err.message : String(err)}`,
+            this.primaryLogger(),
+          );
+        }
+      } else if (!shouldHave && existingWithdraw) {
+        try { existingWithdraw(); } catch { /* ignore */ }
+        this.supplementalSources.delete(satoriId);
+        this.logInfo(`[im-bridge] 已自动撤回补充准入规则 (qqbot-claim:${satoriId})`, this.primaryLogger());
+      }
+    }
+
+    // 清理已不再认领的残留补充规则
+    for (const [satoriId, withdraw] of [...this.supplementalSources.entries()]) {
+      if (!this.runtimes.has(satoriId)) {
+        try { withdraw(); } catch { /* ignore */ }
+        this.supplementalSources.delete(satoriId);
+      }
+    }
+  }
+
+  private readonly onImMessage = async (
+    event: ImMessageEventLike,
+    next: () => Promise<ImOutcomeLike>,
+  ): Promise<ImOutcomeLike> => {
+    if (this.disposed || !event?.message) return await next();
+    const rawBotId = String(event.message.chat?.bot ?? event.bot?.id ?? '').trim();
+    const botId = normalizeSatoriBotId(rawBotId) || rawBotId;
+    const entry = this.runtimes.get(botId);
+    if (!entry) return await next();
+
+    try {
+      const envObj = fromImMessageEvent(event);
+      const res = await entry.runtime.handleEnvelope(envObj);
+      if (!res.handled) return await next();
+      return { kind: 'handled', by: 'im-qqbot' };
+    } catch (err) {
+      const msg = err instanceof Error ? (err.stack || err.message) : String(err);
+      this.logError(`[im-bridge] 处理官方消息异常 (${botId}): ${msg}`, this.primaryLogger());
+      // 抛错时不假装 handled，避免无声吞掉可重试故障；交回 dsh-im 记日志并按策略处理
+      throw err;
+    }
+  };
+
+  public rePrepend(): void {
+    if (this.disposed || this.runtimes.size === 0) return;
+    if (typeof this.root.on !== 'function') return;
+    try { this.offImMessage?.(); } catch { /* ignore */ }
+    const off = this.root.on('im/message', this.onImMessage as (...args: unknown[]) => unknown, { prepend: true });
+    this.offImMessage = typeof off === 'function' ? off : undefined;
+    this.bindConnectorObserveIfNeeded();
+    this.syncSupplementalSources();
+  }
+
+  private ensureRootHooks(): void {
+    if (this.hooksInstalled || this.disposed) return;
+    this.hooksInstalled = true;
+
+    this.rePrepend();
+
+    if (typeof this.root.on === 'function') {
+      const offReady = this.root.on('ready', () => { this.rePrepend(); });
+      if (typeof offReady === 'function') this.disposers.push(offReady);
+
+      const offSvc = this.root.on('internal/service', (name: unknown) => {
+        if (name === 'im' || name === 'imConnector') {
+          this.rePrepend();
+        }
+      });
+      if (typeof offSvc === 'function') this.disposers.push(offSvc);
+
+      // 兜底挂载：纯 im-core 的 `message` 事件（派发期动态探测 dsh-im，存在即让流，零双份处理）
+      const offSatori = this.root.on('message', (session: unknown) => {
+        if (this.disposed) return;
+        if (this.getIm()) return;
+        const s = session as SatoriSessionLike | undefined;
+        if (!s) return;
+        const rawBotId = String(s.bot?.id || (s.platform && s.selfId ? `${s.platform}:${s.selfId}` : '')).trim();
+        const botId = normalizeSatoriBotId(rawBotId) || rawBotId;
+        const entry = this.runtimes.get(botId);
+        if (!entry) return;
+        const envObj = fromSatoriSession(s);
+        void entry.runtime.handleEnvelope(envObj).catch((err) => {
+          this.logError(
+            `[im-bridge] im-core 兜底处理异常 (${botId}): ${err instanceof Error ? err.message : String(err)}`,
+            this.primaryLogger(),
+          );
+        });
+      });
+      if (typeof offSatori === 'function') this.disposers.push(offSatori);
+    }
+
+    // 对齐 dsh-im 释放闸门：loader.await() 完成后、dsh-im 的 setTimeout(..., 0) 之前重新置顶！
+    const loader = this.root.get?.('loader') as { await?: () => Promise<unknown> } | undefined;
+    if (loader && typeof loader.await === 'function') {
+      void loader.await().then(
+        () => { this.rePrepend(); },
+        () => { this.rePrepend(); },
+      );
+    } else {
+      const t = setTimeout(() => { this.rePrepend(); }, 0);
+      t.unref?.();
+      this.disposers.push(() => clearTimeout(t));
+    }
+  }
+
+  public addMember(
+    ctx: Context,
+    agents: DshAgentRegistry,
+    baseConfig: ImQQBotConfig,
+    logger: Logger,
+    opts: InstallOfficialImBridgeOptions,
+  ): OfficialImBridgeHandle {
+    const env = opts.env ?? process.env;
+    const discoverOnly = String(env.DSH_QQBOT_IM_DISCOVER ?? '').trim() === '1';
+    const rawClaims = parseOfficialImClaims(baseConfig, env, opts.claimsOverride);
+    const qqAppIds = new Set<string>(
+      (opts.activeQqAppIds ?? (baseConfig.appId ? [baseConfig.appId] : []))
+        .map((x) => String(x ?? '').trim())
+        .filter(Boolean),
+    );
+    const wantSupplementalSource = opts.provideSupplementalSource === true
+      || baseConfig.officialImProvideSource === true
+      || String(env.DSH_QQBOT_CLAIM_IM_SOURCE ?? '').trim() === '1';
+
+    const memberId = this.nextMemberId++;
+    const reg: MemberRegistration = {
+      id: memberId,
+      ctx,
+      agents,
+      baseConfig,
+      logger,
+      env,
+      qqAppIds,
+      claims: new Set(rawClaims),
+      wantSupplementalSource,
+      disposed: false,
+    };
+    this.members.set(memberId, reg);
+
+    // 1. 实时检查新注册的 QQ appId 是否与已认领的官方 QQ 机器人冲突（冲突则立即卸载防互踢！）
+    const allQqIds = this.allActiveQqAppIds();
+    for (const [claimedId, entry] of [...this.runtimes.entries()]) {
+      const collision = checkQqAppIdCollision(claimedId, allQqIds);
+      if (collision) {
+        this.logWarn(`[im-bridge] ${collision}（已实时撤回认领）`, logger);
+        this.runtimes.delete(claimedId);
+        void entry.runtime.dispose().catch(() => {});
+        const withdraw = this.supplementalSources.get(claimedId);
+        if (withdraw) {
+          try { withdraw(); } catch { /* ignore */ }
+          this.supplementalSources.delete(claimedId);
+        }
+      }
+    }
+
+    const discovered = discoverOfficialBots(ctx);
+    if ((rawClaims.length > 0 || discoverOnly) && this.members.size === 1) {
+      if (discovered.length > 0) {
+        this.logInfo(
+          `[im-bridge] 发现 ${discovered.length} 个官方 IM 机器人: `
+          + discovered.map((b) => `${b.label || b.satoriId}(${b.satoriId}, state=${b.state}, access=${b.accessMode})`).join(', '),
+          logger,
+        );
+      } else {
+        this.logInfo('[im-bridge] 当前未发现官方 IM 机器人（若官方 IM 稍后加载，将自动感知）', logger);
+      }
+    }
+
+    // 2. 挂载本实例声明的新认领机器人（跳过冲突与已认领的）
+    for (const satoriId of rawClaims) {
+      const collision = checkQqAppIdCollision(satoriId, allQqIds);
+      if (collision) {
+        this.logWarn(`[im-bridge] ${collision}`, logger);
+        continue;
+      }
+      if (this.runtimes.has(satoriId)) continue;
+
+      const { platform, selfId } = parseSatoriBotId(satoriId);
+      const botInfo = discovered.find((b) => b.satoriId === satoriId);
+      if (botInfo?.accessMode === 'restricted' && !this.anyWantSupplementalSource()) {
+        this.logWarn(
+          `[im-bridge] 注意：官方机器人 ${botInfo.label || satoriId} (${satoriId}) 当前准入为受限模式`
+          + `（users=${JSON.stringify(botInfo.restrictedUsers ?? [])}, chats=${JSON.stringify(botInfo.restrictedChats ?? [])}），`
+          + `未放行的消息不会进入 im/message；如需全员放行请在官方设置切为「所有人」或设 DSH_QQBOT_CLAIM_IM_SOURCE=1。`,
+          logger,
+        );
+      }
+
+      const rt = new ClaimedBotRuntime({
+        ctx,
+        agents,
+        baseConfig,
+        satoriId,
+        platform,
+        selfId,
+        label: botInfo?.label,
+        owner: botInfo?.owner,
+        dispatch: botInfo?.dispatch,
+        getIm: () => this.getIm(),
+        getFallbackBot: this.getFallbackBotById(satoriId),
+        logger,
+        env,
+      });
+      this.runtimes.set(satoriId, { runtime: rt, ownerMemberId: memberId });
+      this.logInfo(
+        `[im-bridge] 已认领官方机器人 ${botInfo?.label || satoriId} (${satoriId}) → 独立会话前缀 im:${platform}:${selfId}:*`,
+        logger,
+      );
+    }
+
+    if (this.runtimes.size > 0) {
+      this.ensureRootHooks();
+      this.rePrepend();
+    } else {
+      this.bindConnectorObserveIfNeeded();
+    }
+
+    const disposeMember = async (): Promise<void> => {
+      if (reg.disposed) return;
+      reg.disposed = true;
+      this.members.delete(memberId);
+
+      // 若没有其他成员仍声明某个由当前成员创建的 runtime，则清理它；若仍有其他成员需要该认领则转交归属权
+      for (const [satoriId, entry] of [...this.runtimes.entries()]) {
+        if (entry.ownerMemberId !== memberId) continue;
+        let replacementOwner: number | undefined;
+        for (const other of this.members.values()) {
+          if (other.claims.has(satoriId)) {
+            replacementOwner = other.id;
+            break;
+          }
+        }
+        if (replacementOwner !== undefined) {
+          entry.ownerMemberId = replacementOwner;
+        } else {
+          this.runtimes.delete(satoriId);
+          await entry.runtime.dispose().catch(() => {});
+        }
+      }
+
+      this.syncSupplementalSources();
+
+      // 最后一个成员退出时彻底清理根协调器
+      if (this.members.size === 0) {
+        await this.disposeAll();
+      }
+    };
+
+    const offCtxDispose = (ctx as unknown as { on?: (ev: string, fn: () => void) => (() => void) | void })
+      .on?.('dispose', () => { void disposeMember(); });
+    if (typeof offCtxDispose === 'function') this.disposers.push(offCtxDispose);
+
+    return {
+      get active() {
+        return !reg.disposed && coordinatorHasClaims(reg);
+      },
+      claimedIds: () => [...this.runtimes.keys()],
+      listDiscoveredBots: () => discoverOfficialBots(ctx),
+      rePrepend: () => this.rePrepend(),
+      dispose: disposeMember,
+    };
+  }
+
+  public async disposeAll(): Promise<void> {
+    if (this.disposed) return;
+    this.disposed = true;
+    coordinatorsByRoot.delete(this.root as object);
+    try { this.offImMessage?.(); } catch { /* ignore */ }
+    this.offImMessage = undefined;
+    try { this.offConnectorObserve?.(); } catch { /* ignore */ }
+    this.offConnectorObserve = undefined;
+    this.observedConnector = undefined;
+    for (const off of this.disposers.splice(0)) {
+      try { off(); } catch { /* ignore */ }
+    }
+    for (const withdraw of this.supplementalSources.values()) {
+      try { withdraw(); } catch { /* ignore */ }
+    }
+    this.supplementalSources.clear();
+    const rts = [...this.runtimes.values()].map((e) => e.runtime);
+    this.runtimes.clear();
+    this.members.clear();
+    await Promise.allSettled(rts.map((rt) => rt.dispose()));
+  }
+}
+
+const coordinatorsByRoot = new WeakMap<object, RootImBridgeCoordinator>();
+
+function coordinatorHasClaims(reg: MemberRegistration): boolean {
+  const coord = coordinatorsByRoot.get(getRoot(reg.ctx) as object);
+  return Boolean(coord && coord['runtimes'].size > 0);
+}
+
+/** 安装官方 IM 桥接器（多 QQ 实例自动并入同一根协调器，零双连漏洞与卸载连坐） */
 export function installOfficialImBridge(
   ctx: Context,
   agents: DshAgentRegistry,
@@ -176,25 +606,13 @@ export function installOfficialImBridge(
   opts: InstallOfficialImBridgeOptions = {},
 ): OfficialImBridgeHandle {
   const root = getRoot(ctx);
-  const existing = installedByRoot.get(root as object);
-  if (existing) return existing;
-
   const env = opts.env ?? process.env;
   const discoverOnly = String(env.DSH_QQBOT_IM_DISCOVER ?? '').trim() === '1';
   const rawClaims = parseOfficialImClaims(baseConfig, env, opts.claimsOverride);
-  const activeQqAppIds = opts.activeQqAppIds ?? (baseConfig.appId ? [baseConfig.appId] : []);
+  const existingCoord = coordinatorsByRoot.get(root as object);
 
-  const claims: string[] = [];
-  for (const id of rawClaims) {
-    const collision = checkQqAppIdCollision(id, activeQqAppIds);
-    if (collision) {
-      logger.warn(`[im-bridge] ${collision}`);
-      continue;
-    }
-    claims.push(id);
-  }
-
-  if (claims.length === 0 && !discoverOnly) {
+  // 零开销快路径：既无任何认领/探测，且根上也没有需要同步 QQ appId 碰撞表的活跃协调器
+  if (rawClaims.length === 0 && !discoverOnly && !existingCoord) {
     return {
       active: false,
       claimedIds: () => [],
@@ -204,207 +622,10 @@ export function installOfficialImBridge(
     };
   }
 
-  const getIm = (): ImServiceLike | undefined => {
-    try { return root.get?.('im') as ImServiceLike | undefined; } catch { return undefined; }
-  };
-
-  const getFallbackBotById = (satoriId: string) => () => {
-    const bots = Array.isArray(root.bots) ? root.bots : [];
-    return bots.find((b) => String(b?.id || `${b?.platform}:${b?.selfId}`) === satoriId);
-  };
-
-  const runtimes = new Map<string, ClaimedBotRuntime>();
-  const supplementalSources = new Map<string, () => void>();
-  const disposers: Array<() => void> = [];
-  let disposed = false;
-
-  const discovered = discoverOfficialBots(ctx);
-  if (discovered.length > 0) {
-    logger.info(
-      `[im-bridge] 发现 ${discovered.length} 个官方 IM 机器人: `
-      + discovered.map((b) => `${b.label || b.satoriId}(${b.satoriId}, state=${b.state}, access=${b.accessMode})`).join(', '),
-    );
-  } else {
-    logger.info('[im-bridge] 当前未发现官方 IM 机器人（若官方 IM 稍后加载，将自动感知）');
+  let coord = existingCoord;
+  if (!coord) {
+    coord = new RootImBridgeCoordinator(root);
+    coordinatorsByRoot.set(root as object, coord);
   }
-
-  const wantSupplementalSource = opts.provideSupplementalSource === true
-    || baseConfig.officialImProvideSource === true
-    || String(env.DSH_QQBOT_CLAIM_IM_SOURCE ?? '').trim() === '1';
-
-  const ensureSupplementalSources = (): void => {
-    if (disposed || !wantSupplementalSource) return;
-    const im = getIm();
-    if (!im?.sources || typeof im.sources.provide !== 'function') return;
-    const latest = discoverOfficialBots(ctx);
-    for (const satoriId of claims) {
-      if (supplementalSources.has(satoriId)) continue;
-      const botInfo = latest.find((b) => b.satoriId === satoriId);
-      if (botInfo && botInfo.accessMode === 'restricted') {
-        const sourceId = `qqbot-claim:${satoriId}`;
-        try {
-          if (im.sources.get?.(sourceId)) continue;
-          const withdraw = im.sources.provide({
-            id: sourceId,
-            bot: satoriId,
-            writable: true,
-            store: 'all',
-          });
-          supplementalSources.set(satoriId, withdraw);
-          logger.info(`[im-bridge] 已为受限机器人 ${satoriId} 补挂无 dispatch 补充准入规则 (${sourceId})`);
-        } catch (err) {
-          logger.warn(`[im-bridge] 补挂补充准入规则失败 (${satoriId}): ${err instanceof Error ? err.message : String(err)}`);
-        }
-      }
-    }
-  };
-
-  for (const satoriId of claims) {
-    const { platform, selfId } = parseSatoriBotId(satoriId);
-    const botInfo = discovered.find((b) => b.satoriId === satoriId);
-    if (botInfo?.accessMode === 'restricted' && !wantSupplementalSource) {
-      logger.warn(
-        `[im-bridge] 注意：官方机器人 ${botInfo.label || satoriId} (${satoriId}) 当前准入为受限模式`
-        + `（users=${JSON.stringify(botInfo.restrictedUsers ?? [])}, chats=${JSON.stringify(botInfo.restrictedChats ?? [])}），`
-        + `未放行的消息不会进入 im/message；如需全员放行请在官方设置切为「所有人」或设 DSH_QQBOT_CLAIM_IM_SOURCE=1。`,
-      );
-    }
-    const rt = new ClaimedBotRuntime({
-      ctx,
-      agents,
-      baseConfig,
-      satoriId,
-      platform,
-      selfId,
-      label: botInfo?.label,
-      getIm,
-      getFallbackBot: getFallbackBotById(satoriId),
-      logger,
-    });
-    runtimes.set(satoriId, rt);
-    logger.info(`[im-bridge] 已认领官方机器人 ${botInfo?.label || satoriId} (${satoriId}) → 独立会话前缀 im:${platform}:${selfId}:*`);
-  }
-
-  // ── 主路挂载：`im/message` waterfall（prepend: true + 启动稳定后重新置顶压赢 im-session-commands）──
-  let offImMessage: (() => void) | undefined;
-  const onImMessage = async (
-    event: ImMessageEventLike,
-    next: () => Promise<ImOutcomeLike>,
-  ): Promise<ImOutcomeLike> => {
-    if (disposed || !event?.message) return await next();
-    const botId = String(event.message.chat?.bot ?? event.bot?.id ?? '').trim();
-    const rt = runtimes.get(botId);
-    if (!rt) return await next();
-
-    try {
-      const envObj = fromImMessageEvent(event);
-      await rt.handleEnvelope(envObj);
-    } catch (err) {
-      logger.error(`[im-bridge] 处理官方消息异常 (${botId}): ${err instanceof Error ? err.message : String(err)}`);
-    }
-    // 绝不调 next()：彻底阻断官方 im-session-commands 与单会话 ImDispatcher
-    return { kind: 'handled', by: 'im-qqbot' };
-  };
-
-  const rePrepend = (): void => {
-    if (disposed || claims.length === 0) return;
-    if (typeof root.on !== 'function') return;
-    try { offImMessage?.(); } catch { /* ignore */ }
-    const off = root.on('im/message', onImMessage as (...args: unknown[]) => unknown, { prepend: true });
-    offImMessage = typeof off === 'function' ? off : undefined;
-    ensureSupplementalSources();
-  };
-
-  if (claims.length > 0) {
-    rePrepend();
-
-    // 1) Cordis ready 时重新置顶
-    if (typeof root.on === 'function') {
-      const offReady = root.on('ready', () => { rePrepend(); });
-      if (typeof offReady === 'function') disposers.push(offReady);
-
-      // 2) `im` / `imConnector` 晚到挂载时重新置顶并尝试补挂补充规则
-      const offSvc = root.on('internal/service', (name: unknown) => {
-        if (name === 'im' || name === 'imConnector') {
-          rePrepend();
-        }
-      });
-      if (typeof offSvc === 'function') disposers.push(offSvc);
-    }
-
-    // 3) 对齐 dsh-im 自身释放闸门：loader.await() 完成后、dsh-im 的 setTimeout(..., 0) 之前重新置顶！
-    const loader = root.get?.('loader') as { await?: () => Promise<unknown> } | undefined;
-    if (loader && typeof loader.await === 'function') {
-      void loader.await().then(
-        () => { rePrepend(); },
-        () => { rePrepend(); },
-      );
-    } else {
-      const t = setTimeout(() => { rePrepend(); }, 0);
-      t.unref?.();
-      disposers.push(() => clearTimeout(t));
-    }
-
-    // ── 兜底挂载：纯 im-core 的 `message` 事件（派发期动态探测 dsh-im，存在即让流，零双份处理）──
-    if (typeof root.on === 'function') {
-      const offSatori = root.on('message', (session: unknown) => {
-        if (disposed) return;
-        // 派发期仲裁：只要宿主挂载了 dsh-im，一律由 im/message 主路接管
-        if (getIm()) return;
-        const s = session as SatoriSessionLike | undefined;
-        if (!s) return;
-        const botId = String(s.bot?.id || (s.platform && s.selfId ? `${s.platform}:${s.selfId}` : '')).trim();
-        const rt = runtimes.get(botId);
-        if (!rt) return;
-        const envObj = fromSatoriSession(s);
-        void rt.handleEnvelope(envObj).catch((err) => {
-          logger.error(`[im-bridge] im-core 兜底处理异常 (${botId}): ${err instanceof Error ? err.message : String(err)}`);
-        });
-      });
-      if (typeof offSatori === 'function') disposers.push(offSatori);
-    }
-  }
-
-  // 监听官方连接器机器人变更（如运行时扫码新加或切换准入范围）
-  try {
-    const connector = root.get?.('imConnector') as ImConnectorLike | undefined;
-    if (connector && typeof connector.observe === 'function') {
-      const offObserve = connector.observe(() => {
-        if (!disposed) ensureSupplementalSources();
-      });
-      if (typeof offObserve === 'function') disposers.push(offObserve);
-    }
-  } catch { /* ignore */ }
-
-  const dispose = async (): Promise<void> => {
-    if (disposed) return;
-    disposed = true;
-    installedByRoot.delete(root as object);
-    try { offImMessage?.(); } catch { /* ignore */ }
-    offImMessage = undefined;
-    for (const off of disposers.splice(0)) {
-      try { off(); } catch { /* ignore */ }
-    }
-    for (const withdraw of supplementalSources.values()) {
-      try { withdraw(); } catch { /* ignore */ }
-    }
-    supplementalSources.clear();
-    await Promise.allSettled([...runtimes.values()].map((rt) => rt.dispose()));
-    runtimes.clear();
-  };
-
-  // 随插件生命周期自动清理
-  const offCtxDispose = (ctx as unknown as { on?: (ev: string, fn: () => void) => (() => void) | void })
-    .on?.('dispose', () => { void dispose(); });
-  if (typeof offCtxDispose === 'function') disposers.push(offCtxDispose);
-
-  const handle: OfficialImBridgeHandle = {
-    active: claims.length > 0,
-    claimedIds: () => [...claims],
-    listDiscoveredBots: () => discoverOfficialBots(ctx),
-    rePrepend,
-    dispose,
-  };
-  installedByRoot.set(root as object, handle);
-  return handle;
+  return coord.addMember(ctx, agents, baseConfig, logger, opts);
 }
