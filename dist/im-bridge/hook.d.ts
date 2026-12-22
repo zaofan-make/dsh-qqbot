@@ -25,6 +25,8 @@ export interface InstallOfficialImBridgeOptions {
     activeQqAppIds?: readonly string[];
     /** 显式覆盖认领列表（测试或手动调用） */
     claimsOverride?: readonly string[];
+    /** true = 一等 `transport: 'official-im'` 账号模式（独立 settingsNs/cwd/dataRoot/outboundMode + 同步在线状态） */
+    ownedByInstance?: boolean;
     /** 是否在官方 bot 为「仅主人」时自动补挂无 dispatch 的补充 source */
     provideSupplementalSource?: boolean;
     /** 读取环境变量的源（测试可注入） */
@@ -35,6 +37,7 @@ export interface OfficialImBridgeHandle {
     claimedIds(): string[];
     listDiscoveredBots(): DiscoveredOfficialBot[];
     rePrepend(): void;
+    syncLiveConfig(live: ImQQBotConfig): void;
     dispose(): Promise<void>;
 }
 /** 解析要认领的官方机器人 satoriId 列表（如 `lark:cli_abab8382cb381bcd`） */

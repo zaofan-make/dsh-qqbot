@@ -20,6 +20,7 @@ import { createOutboundHandler } from '../transport/outbound.js';
 import { dataRootOf } from '../gateway/data-root.js';
 import { registerOutboundOwner } from '../features/ext-outbound.js';
 import { registerSessionManager } from '../features/session-registry.js';
+import { appendGroupMember, appendLedger } from '../features/chat-ledger.js';
 import { rootOf } from '../shared/root-ctx.js';
 import { diagWrite } from '../shared/diag.js';
 import { createOfficialImSender, type OfficialImSender } from './sender.js';
@@ -47,6 +48,8 @@ export interface ClaimedBotRuntimeOptions {
   getFallbackBot?: () => ImCoreBotLike | undefined;
   logger: Logger;
   requireMention?: boolean;
+  /** true = 本运行体本身就是独立一等 `transport: 'official-im'` 账号，直接使用自身 settingsNs/cwd/dataRoot/outboundMode/requireMention */
+  ownedByInstance?: boolean;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -114,12 +117,20 @@ export class ClaimedBotRuntime {
     const env = opts.env ?? process.env;
 
     const safeId = opts.selfId.replace(/[^a-zA-Z0-9_-]/g, '_');
-    this.settingsNs = `im-${opts.platform}-${safeId}`;
+    const owned = opts.ownedByInstance === true;
+    this.settingsNs = owned
+      ? (String(opts.baseConfig.settingsNs ?? '').trim() || `im-${opts.platform}-${safeId}`)
+      : `im-${opts.platform}-${safeId}`;
 
-    // 优先使用官方 imConnector 配置的 cwd / preset / provider / model（若目录存在）
+    // 一等账号优先用用户在本账号页保存的 cwd，留空才回退官方 imConnector 的 dispatch.cwd；
+    // 环境变量寄生模式则优先官方 dispatch.cwd，避免被某个 QQ 实例 cwd 劫持。
     let chosenCwd = opts.baseConfig.cwd;
     const dispatchCwd = String(opts.dispatch?.cwd ?? '').trim();
-    if (dispatchCwd) {
+    if (owned) {
+      if (!chosenCwd && dispatchCwd && existsSync(dispatchCwd)) {
+        chosenCwd = dispatchCwd;
+      }
+    } else if (dispatchCwd) {
       if (existsSync(dispatchCwd)) {
         chosenCwd = dispatchCwd;
       } else {
@@ -129,25 +140,36 @@ export class ClaimedBotRuntime {
       }
     }
 
-    // 官方桥接实例使用独立 dataRoot，避免与 QQ 实例共享 model-prefs.json 造成跨实例误判与出站桶漂移
-    const baseRoot = dataRootOf(opts.baseConfig);
-    const isolatedDataRoot = join(baseRoot, 'im-bridge', `${opts.platform}-${safeId}`);
+    // 一等账号自带独立 dataRoot（来自账号页/自有设置）；环境变量寄生模式隔离到子目录，防止与 QQ 共享 model-prefs.json
+    const baseRoot = dataRootOf({ ...opts.baseConfig, cwd: chosenCwd });
+    const isolatedDataRoot = owned ? baseRoot : join(baseRoot, 'im-bridge', `${opts.platform}-${safeId}`);
 
     this.botConfig = {
       ...opts.baseConfig,
+      transport: 'official-im',
       platform: opts.platform,
+      officialSatoriId: opts.satoriId,
+      officialLabel: this.label,
       appId: opts.selfId,
       appSecret: '',
       settingsNs: this.settingsNs,
       cwd: chosenCwd,
       dataRoot: isolatedDataRoot,
-      preset: (opts.dispatch?.agentPreset && opts.dispatch.agentPreset.trim()) || opts.baseConfig.preset,
-      provider: (opts.dispatch?.provider && opts.dispatch.provider.trim()) || opts.baseConfig.provider,
-      model: (opts.dispatch?.model && opts.dispatch.model.trim()) || opts.baseConfig.model,
-      requireMention: opts.requireMention ?? true,
-      // ★ B1 根治：绝不继承某个 QQ 实例的 silent / nothink / webTurnSilent，否则回复被静默吞光！
-      outboundMode: 'adaptive',
-      webTurnSilent: false,
+      preset: owned
+        ? ((opts.baseConfig.preset && opts.baseConfig.preset.trim()) || (opts.dispatch?.agentPreset && opts.dispatch.agentPreset.trim()) || undefined)
+        : ((opts.dispatch?.agentPreset && opts.dispatch.agentPreset.trim()) || opts.baseConfig.preset),
+      provider: owned
+        ? ((opts.baseConfig.provider && opts.baseConfig.provider.trim()) || (opts.dispatch?.provider && opts.dispatch.provider.trim()) || undefined)
+        : ((opts.dispatch?.provider && opts.dispatch.provider.trim()) || opts.baseConfig.provider),
+      model: owned
+        ? ((opts.baseConfig.model && opts.baseConfig.model.trim()) || (opts.dispatch?.model && opts.dispatch.model.trim()) || undefined)
+        : ((opts.dispatch?.model && opts.dispatch.model.trim()) || opts.baseConfig.model),
+      requireMention: owned
+        ? (typeof opts.baseConfig.requireMention === 'boolean' ? opts.baseConfig.requireMention : (opts.requireMention ?? true))
+        : (opts.requireMention ?? true),
+      // ★ B1：一等账号遵从自己的设置页 outboundMode / webTurnSilent；环境变量寄生模式强制 adaptive 防继承 QQ silent
+      outboundMode: owned ? (opts.baseConfig.outboundMode || 'adaptive') : 'adaptive',
+      webTurnSilent: owned ? (opts.baseConfig.webTurnSilent === true) : false,
       streaming: false,
       c2cTypingNotify: false,
       c2cShowBotAvatar: false,
@@ -160,7 +182,6 @@ export class ClaimedBotRuntime {
           autoApprove: false,
         }),
         enabled: false,
-        // 清空 QQ openid 列表，避免跨平台身份混用
         owners: [],
       },
     };
@@ -202,6 +223,27 @@ export class ClaimedBotRuntime {
     const bootLine = `[im-bridge] 运行时就绪: ${this.label} (${this.satoriId}) cwd=${chosenCwd || process.cwd()} preset=${this.botConfig.preset || '(default)'} outboundMode=${this.botConfig.outboundMode} dataRoot=${isolatedDataRoot}`;
     this.logger.info?.(bootLine);
     try { diagWrite('qqbot-boot-diag', bootLine); } catch { /* ignore */ }
+  }
+
+  /** 一等官方账号热更新：设置页保存可热改项后同步到运行中的 botConfig */
+  syncLiveConfig(live: ImQQBotConfig): void {
+    if (this.disposed) return;
+    if (typeof live.requireMention === 'boolean') this.botConfig.requireMention = live.requireMention;
+    if (live.outboundMode) this.botConfig.outboundMode = live.outboundMode;
+    if (typeof live.webTurnSilent === 'boolean') this.botConfig.webTurnSilent = live.webTurnSilent;
+    if (live.groupPrompt !== undefined) this.botConfig.groupPrompt = live.groupPrompt;
+    if (live.directPrompt !== undefined) this.botConfig.directPrompt = live.directPrompt;
+    if (live.behavior) this.botConfig.behavior = live.behavior;
+    if (live.sticker) this.botConfig.sticker = live.sticker;
+    if (live.injectRules) this.botConfig.injectRules = live.injectRules;
+    if (live.localModel) this.botConfig.localModel = live.localModel;
+    if (live.schedule) this.botConfig.schedule = live.schedule;
+    if (live.visibility) this.botConfig.visibility = live.visibility;
+    if (typeof live.archiveOnNewSession === 'boolean') this.botConfig.archiveOnNewSession = live.archiveOnNewSession;
+    if (typeof live.sessionIdleTimeoutMin === 'number') this.botConfig.sessionIdleTimeoutMin = live.sessionIdleTimeoutMin;
+    if (typeof live.stripTimeHead === 'boolean') this.botConfig.stripTimeHead = live.stripTimeHead;
+    if (typeof live.turnErrorMode === 'string') this.botConfig.turnErrorMode = live.turnErrorMode;
+    if (typeof live.toolErrorMode === 'string') this.botConfig.toolErrorMode = live.toolErrorMode;
   }
 
   /** 构建标准化的 ReplyTarget（附带官方 platformRef） */
@@ -273,6 +315,29 @@ export class ClaimedBotRuntime {
 
     const replyTarget = this.buildReplyTarget(env);
     const sessionKey = `im:${this.platform}:${this.selfId}:${env.scope}:${env.peerId}`;
+
+    // 0. 登记聊天台账（供 Dock 侧栏 / 定时任务对象选择器自动发现飞书群与私聊）
+    try {
+      const dataDir = this.manager.stickerDataDir;
+      const now = Date.now();
+      const displayName = env.scope === 'group'
+        ? (env.platformRef.chatName || env.senderName || undefined)
+        : (env.senderName || env.platformRef.chatName || undefined);
+      appendLedger(dataDir, {
+        ts: now,
+        scope: env.scope,
+        id: env.peerId,
+        ...(displayName ? { name: displayName } : {}),
+      });
+      if (env.scope === 'group' && env.senderId) {
+        appendGroupMember(dataDir, {
+          ts: now,
+          gid: env.peerId,
+          mid: env.senderId,
+          ...(env.senderName ? { name: env.senderName } : {}),
+        });
+      }
+    } catch { /* 台账写入失败不阻断入站 */ }
 
     // 1. 斜杠命令优先拦截（压过官方 im-session-commands，避免命中官方空会话）
     if (env.command && (env.scope === 'c2c' || env.wasMentioned)) {

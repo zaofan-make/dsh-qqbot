@@ -1,4 +1,5 @@
 import { rootOf } from '../shared/root-ctx.js';
+import { setBotOnline } from '../features/session-registry.js';
 import { diagWrite } from '../shared/diag.js';
 import { fromImMessageEvent, fromSatoriSession, normalizeSatoriBotId, parseSatoriBotId } from './envelope.js';
 import { ClaimedBotRuntime } from './runner.js';
@@ -210,12 +211,28 @@ class RootImBridgeCoordinator {
             catch { /* ignore */ }
             this.observedConnector = connector;
             const off = connector.observe(() => {
-                if (!this.disposed)
+                if (!this.disposed) {
                     this.syncSupplementalSources();
+                    this.syncOnlineStates();
+                }
             });
             this.offConnectorObserve = typeof off === 'function' ? off : undefined;
         }
         catch { /* ignore */ }
+    }
+    /** 同步每个被认领官方机器人的在线绿点状态到 session-registry（供账号页展示） */
+    syncOnlineStates() {
+        if (this.disposed)
+            return;
+        const discovered = discoverOfficialBots(this.root);
+        for (const [satoriId, entry] of this.runtimes.entries()) {
+            const info = discovered.find((b) => b.satoriId === satoriId);
+            const isOnline = Boolean(info && info.enabled && /^running\b|^online\b/i.test(info.state));
+            try {
+                setBotOnline(entry.runtime.settingsNs, isOnline);
+            }
+            catch { /* ignore */ }
+        }
     }
     /** 按当前 imConnector 状态动态增挂/撤回无 dispatch 补充准入规则 */
     syncSupplementalSources() {
@@ -429,15 +446,17 @@ class RootImBridgeCoordinator {
                 satoriId,
                 platform,
                 selfId,
-                label: botInfo?.label,
+                label: botInfo?.label || baseConfig.officialLabel,
                 owner: botInfo?.owner,
                 dispatch: botInfo?.dispatch,
+                ownedByInstance: opts.ownedByInstance === true,
                 getIm: () => this.getIm(),
                 getFallbackBot: this.getFallbackBotById(satoriId),
                 logger,
                 env,
             });
             this.runtimes.set(satoriId, { runtime: rt, ownerMemberId: memberId });
+            this.syncOnlineStates();
             this.logInfo(`[im-bridge] 已认领官方机器人 ${botInfo?.label || satoriId} (${satoriId}) → 独立会话前缀 im:${platform}:${selfId}:*`, logger);
         }
         if (this.runtimes.size > 0) {
@@ -468,6 +487,10 @@ class RootImBridgeCoordinator {
                 }
                 else {
                     this.runtimes.delete(satoriId);
+                    try {
+                        setBotOnline(entry.runtime.settingsNs, false);
+                    }
+                    catch { /* ignore */ }
                     await entry.runtime.dispose().catch(() => { });
                 }
             }
@@ -488,6 +511,14 @@ class RootImBridgeCoordinator {
             claimedIds: () => [...this.runtimes.keys()],
             listDiscoveredBots: () => discoverOfficialBots(ctx),
             rePrepend: () => this.rePrepend(),
+            syncLiveConfig: (live) => {
+                if (reg.disposed)
+                    return;
+                for (const entry of this.runtimes.values()) {
+                    if (entry.ownerMemberId === memberId)
+                        entry.runtime.syncLiveConfig(live);
+                }
+            },
             dispose: disposeMember,
         };
     }
@@ -545,6 +576,7 @@ export function installOfficialImBridge(ctx, agents, baseConfig, logger, opts = 
             claimedIds: () => [],
             listDiscoveredBots: () => discoverOfficialBots(ctx),
             rePrepend: () => { },
+            syncLiveConfig: () => { },
             dispose: async () => { },
         };
     }

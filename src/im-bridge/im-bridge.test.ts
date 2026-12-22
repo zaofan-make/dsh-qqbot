@@ -818,4 +818,100 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
 
     await handle.dispose();
   });
+
+  it('ownedByInstance mode honors own settingsNs/requireMention, supports syncLiveConfig, syncs online state, and records chat ledger', async () => {
+    const { isBotOnline } = await import('../features/session-registry.js');
+    const { readLedger } = await import('../features/chat-ledger.js');
+    const host = createMockHost();
+    const { agents, created } = createMockAgents();
+    const logger = createLogger();
+
+    let observeCb: (() => void) | undefined;
+    let curState: { kind: string } = { kind: 'running' };
+    const botMeta: ImConnectorBotLike = {
+      id: 'bot-lark-own',
+      platform: 'lark',
+      label: '肥鱼一等号',
+      appId: 'cli_owned_001',
+      satoriId: 'lark:cli_owned_001',
+      enabled: true,
+      access: { chats: [], users: [], writable: true },
+    };
+
+    const im: ImServiceLike = {
+      sources: { provide: vi.fn(() => () => {}) },
+      send: vi.fn(async () => ({ status: 'confirmed' as const })),
+      sendMarkdown: vi.fn(async () => ({ status: 'confirmed' as const })),
+    };
+    host.services.set('im', im);
+    host.services.set('sessions', {});
+    host.services.set('imConnector', {
+      list: () => [botMeta],
+      state: () => curState,
+      observe: (cb) => { observeCb = cb; return () => { observeCb = undefined; }; },
+    } satisfies ImConnectorLike);
+
+    const cfg: ImQQBotConfig = {
+      ...createBaseConfig(tmpDir),
+      transport: 'official-im',
+      platform: 'lark',
+      officialSatoriId: 'lark:cli_owned_001',
+      officialLabel: '肥鱼一等号',
+      settingsNs: 'im-qqbot-lark-1',
+      requireMention: false,
+      outboundMode: 'adaptive',
+    };
+
+    const handle = installOfficialImBridge(host.ctx, agents, cfg, logger, {
+      claimsOverride: ['lark:cli_owned_001'],
+      ownedByInstance: true,
+    });
+
+    // 1. 在线状态随 imConnector.state 实时同步到 session-registry
+    expect(isBotOnline('im-qqbot-lark-1')).toBe(true);
+    curState = { kind: 'stopped' };
+    observeCb?.();
+    expect(isBotOnline('im-qqbot-lark-1')).toBe(false);
+    curState = { kind: 'running' };
+    observeCb?.();
+    expect(isBotOnline('im-qqbot-lark-1')).toBe(true);
+
+    // 2. requireMention: false 允许群内未 @ 消息唤醒，并记入 known-chats.jsonl 台账
+    const fallback = vi.fn(async (): Promise<ImOutcomeLike> => ({ kind: 'ignored' }));
+    const r1 = await host.waterfall('im/message', makeImEvent({
+      botId: 'lark:cli_owned_001',
+      chatId: 'oc_group_owned',
+      chatType: 'group',
+      messageId: 'om_owned_1',
+      text: '不用艾特也能回',
+      mentions: { self: false, all: false },
+      addressed: false,
+    }), fallback);
+    expect(r1).toEqual({ kind: 'handled', by: 'im-qqbot' });
+    expect(created).toHaveLength(1);
+
+    // 3. 热更新 syncLiveConfig 切回 requireMention: true 后，未 @ 消息立刻被静默拦截
+    handle.syncLiveConfig({ ...cfg, requireMention: true });
+    await host.waterfall('im/message', makeImEvent({
+      botId: 'lark:cli_owned_001',
+      chatId: 'oc_group_owned_2',
+      chatType: 'group',
+      messageId: 'om_owned_2',
+      text: '未艾特应被拦截',
+      mentions: { self: false, all: false },
+      addressed: false,
+    }), fallback);
+    expect(created).toHaveLength(1);
+
+    // 4. 验证台账已落盘（供 Dock 侧栏发现）
+    const { closeFileAsync } = await import('../shared/async-append.js');
+    const { ledgerPath } = await import('../features/chat-ledger.js');
+    const stickerDir = join(tmpDir, '表情包');
+    await closeFileAsync(ledgerPath(stickerDir));
+    const ledger = readLedger(stickerDir);
+    expect(ledger.some((l) => l.scope === 'group' && l.id === 'oc_group_owned')).toBe(true);
+
+    await handle.dispose();
+    expect(isBotOnline('im-qqbot-lark-1')).toBe(false);
+  });
 });

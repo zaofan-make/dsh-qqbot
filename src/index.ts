@@ -291,8 +291,10 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
   //   新用户路径：装插件 → 打开 dsh → 设置页「QQ 机器人」→ 填 AppID/Secret 或点「扫码绑定」
   //   → 凭据写入 → 热更新 → 本次 apply 有凭据 → 自动连上。
   //   仍然**不自动弹二维码**（保持 2026-09-24 的死循环修复：扫码只在用户主动点击时发生）。
+  const isOfficialImBoot = String((config as { transport?: string }).transport ?? '') === 'official-im'
+    && !!String((config as { officialSatoriId?: string }).officialSatoriId ?? '').trim();
   const hasCred = !!appId && !!appSecret;
-  if (!hasCred) {
+  if (!hasCred && !isOfficialImBoot) {
     // ⚠️ 2026-09-24 主人要求：**启动时不再自动弹二维码**。
     //    原因：自动扫码会 persistCredentialsToProfile() 写 profile patch → 触发 dsh 热更新
     //    → 插件重新 apply → 凭据仍缺失 → 再扫码，形成死循环（实测把宿主启动刷死）。
@@ -430,14 +432,40 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
    * "写 patch → 宿主热更新 → 再写"的自反馈死循环，改成了**只写自有存储、不碰宿主配置**
    * ⇒ remount 永不触发。于是只剩下面这条自补的「保存即重连」路径。
    */
-  const CONN_KEYS = ['appId', 'appSecret', 'preset', 'cwd', 'disabled', 'settingsNs', 'dataRoot'] as const;
+  const CONN_KEYS = ['transport', 'platform', 'officialSatoriId', 'appId', 'appSecret', 'preset', 'cwd', 'disabled', 'settingsNs', 'dataRoot'] as const;
   const connSnapshot = (): string => {
     const cur = resolvedConfig as unknown as Record<string, unknown>;
     return CONN_KEYS.map((k) => `${k}=${String(cur[k] ?? '')}`).join('\u0001');
   };
+  let officialBridgeHandle: ReturnType<typeof installOfficialImBridge> | undefined;
+  const isOfficialImNow = (): boolean => {
+    const cur = resolvedConfig as unknown as { transport?: string; officialSatoriId?: string };
+    return String(cur.transport ?? '') === 'official-im' && !!String(cur.officialSatoriId ?? '').trim();
+  };
   const tryStartGateway = async (): Promise<void> => {
     if (gatewayStarted) return;
     const cur = resolvedConfig as unknown as Record<string, unknown>;
+    if (isOfficialImNow()) {
+      const satoriId = String(cur.officialSatoriId ?? '').trim();
+      gatewayStarted = true;
+      try {
+        logger.info(`实例 ${ns}: 以一等官方 IM 账号模式启动（${satoriId}）…`);
+        officialBridgeHandle = installOfficialImBridge(ctx, agents, resolvedConfig, logger, {
+          claimsOverride: [satoriId],
+          ownedByInstance: true,
+          activeQqAppIds: [],
+        });
+        gatewayDispose = async () => {
+          const h = officialBridgeHandle;
+          officialBridgeHandle = undefined;
+          await h?.dispose();
+        };
+      } catch (err) {
+        gatewayStarted = false;
+        logger.warn?.(`实例 ${ns}: 官方 IM 实例启动失败: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      return;
+    }
     const id = String(cur.appId ?? '');
     const sec = String(cur.appSecret ?? '');
     if (!id || !sec) return;
@@ -530,6 +558,8 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
           }
           gatewayDispose = undefined;
           gatewayStarted = false;   // 放行 tryStartGateway，让它重新 bootstrap
+        } else if (officialBridgeHandle) {
+          try { officialBridgeHandle.syncLiveConfig(resolvedConfig); } catch { /* ignore */ }
         }
         await tryStartGateway();   // ← 若刚从"无凭据"变成"有凭据"，自动把网关拉起来
       })();
@@ -616,20 +646,21 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
     logger.warn(`[im-qqbot] 小传上下文注册失败: ${err instanceof Error ? err.message : String(err)}`);
   }
 
-  // ── 官方 DSH IM 栈桥接（P0 Hook Spike，默认关闭；仅当配置 officialImClaims 或 DSH_QQBOT_CLAIM_IM 时生效）──
-  //   挂在 hasCred 判空之前：即便本机没配 QQ 凭据，也能单独通过官方 IM 栈认领飞书机器人；
-  //   内部按 rootOf(ctx) 幂等防重，多 QQ 实例不会重复挂载；并对同 appId QQ 双连做碰撞防护。
-  try {
-    installOfficialImBridge(ctx, agents, resolvedConfig, logger, {
-      activeQqAppIds: appId ? [appId] : [],
-    });
-  } catch (err) {
-    logger.warn?.(`[im-bridge] 官方 IM 桥接初始化跳过: ${err instanceof Error ? err.message : String(err)}`);
+  // ── 官方 DSH IM 栈桥接：普通 QQ 实例同步注册自身 appId 碰撞表，并兼容环境变量 DSH_QQBOT_CLAIM_IM ──
+  //   一等 `transport: 'official-im'` 账号直接走下方 tryStartGateway() 独立启停，不走这里寄生挂载。
+  if (!isOfficialImNow()) {
+    try {
+      installOfficialImBridge(ctx, agents, resolvedConfig, logger, {
+        activeQqAppIds: appId ? [appId] : [],
+      });
+    } catch (err) {
+      logger.warn?.(`[im-bridge] 官方 IM 桥接初始化跳过: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
-  // 没有凭据 → 保留设置面板即可，不启动网关（不连 QQ、不注册入站）
+  // 没有凭据（且非一等官方 IM 账号）→ 保留设置面板即可，不启动网关（不连 QQ、不注册入站）
   //   此时已注册 settings-changed 监听：用户填好凭据保存后会自动启动网关（无需重启）。
-  if (!hasCred) {
+  if (!hasCred && !isOfficialImNow()) {
     logger.info(`实例 ${ns}: 暂无凭据 —— 设置面板已就绪，填好凭据保存后会自动连接（无需重启）。`);
     return;
   }

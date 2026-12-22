@@ -1922,12 +1922,19 @@ export function apply(ctx) {
     out.push(`${pad0}- id: ${yqLoose(id)}`);
     if (!isMain) out.push(`${pad2}name: '@zaofan/dsh-qqbot'`);
     if (inst.disabled) out.push(`${pad2}disabled: true`);
+    const isOfficialIm = inst.transport === 'official-im';
     out.push(`${pad2}config:`);
+    if (isOfficialIm) {
+      out.push(`${pad4}transport: 'official-im'`);
+      if (inst.platform) out.push(`${pad4}platform: ${yq(inst.platform)}`);
+      if (inst.officialSatoriId) out.push(`${pad4}officialSatoriId: ${yq(inst.officialSatoriId)}`);
+      if (inst.officialLabel) out.push(`${pad4}officialLabel: ${yq(inst.officialLabel)}`);
+    }
     if (inst.appId) out.push(`${pad4}appId: ${yq(inst.appId)}`);
-    if (inst.appSecret) out.push(`${pad4}appSecret: ${ysec(inst.appSecret)}`);
+    if (!isOfficialIm && inst.appSecret) out.push(`${pad4}appSecret: ${ysec(inst.appSecret)}`);
     if (!isMain) out.push(`${pad4}settingsNs: ${yq(id)}`); // 多账号实例身份: settings 命名空间按实例唯一
     if (inst.preset) out.push(`${pad4}preset: ${yq(inst.preset)}`);
-    out.push(`${pad4}requireMention: false`);
+    out.push(`${pad4}requireMention: ${isOfficialIm ? 'true' : 'false'}`);
     out.push(`${pad4}historyLimit: 20`);
     if (inst.cwd) out.push(`${pad4}cwd: ${yq(inst.cwd)}`);
     if (inst.dataRoot) out.push(`${pad4}dataRoot: ${yq(inst.dataRoot)}`); // 数据根(可选; 保存时保留, 见 saveInstances)
@@ -2034,7 +2041,7 @@ export function apply(ctx) {
     const doomed = bots.filter((b) => {
       if (removeIds.has(b.id)) return true;
       if (targetIds.has(b.id)) return false;
-      const hasCred = !!(b.cfg?.appId || b.cfg?.appSecret);
+      const hasCred = !!(b.cfg?.appId || b.cfg?.appSecret || b.cfg?.officialSatoriId || b.cfg?.transport === 'official-im');
       return hasCred;
     });
     for (const b of doomed) {
@@ -2074,10 +2081,15 @@ export function apply(ctx) {
         //    插件启动时自有存储会覆盖 patch 值，所以只写自有存储完全等效，且绝不会写歪。
         //    disabled 例外：它是宿主的 entry 属性、不在 config 里，必须继续写 patch。
         const ownKv = {};
+        if (inst.transport !== undefined) ownKv.transport = String(inst.transport);
+        if (inst.platform !== undefined && String(inst.platform) !== '') ownKv.platform = String(inst.platform);
+        if (inst.officialSatoriId !== undefined && String(inst.officialSatoriId) !== '') ownKv.officialSatoriId = String(inst.officialSatoriId);
+        if (inst.officialLabel !== undefined) ownKv.officialLabel = String(inst.officialLabel);
         if (inst.appId !== undefined) ownKv.appId = String(inst.appId);
         if (secret) ownKv.appSecret = String(secret);
         if (inst.preset !== undefined && String(inst.preset) !== '') ownKv.preset = String(inst.preset);
         if (inst.cwd !== undefined && String(inst.cwd) !== '') ownKv.cwd = String(inst.cwd);
+        if (dataRoot !== undefined && String(dataRoot) !== '') ownKv.dataRoot = String(dataRoot);
         try {
           const nsKey = String(inst.settingsNs || inst.id);
           writeOwnSettings(nsKey, Object.assign(readOwnSettings(nsKey), ownKv));
@@ -2122,10 +2134,15 @@ export function apply(ctx) {
         let sec = String(inst.appSecret ?? '');
         // 掩码/空 = 保留原值；原值只认自有存储（上面已保证自己这份是最新的），不再回看 patch。
         if (!sec || sec === SECRET_MASK) sec = cur.appSecret ? String(cur.appSecret) : '';
+        if (inst.transport !== undefined) cur.transport = String(inst.transport);
+        if (inst.platform) cur.platform = String(inst.platform);
+        if (inst.officialSatoriId) cur.officialSatoriId = String(inst.officialSatoriId);
+        if (inst.officialLabel !== undefined) cur.officialLabel = String(inst.officialLabel);
         if (inst.appId !== undefined) cur.appId = inst.appId;
         if (sec) cur.appSecret = sec;
         if (inst.preset) cur.preset = String(inst.preset);
         if (inst.cwd) cur.cwd = String(inst.cwd);
+        if (inst.dataRoot) cur.dataRoot = String(inst.dataRoot);
         if (inst.disabled !== undefined) cur.disabled = !!inst.disabled;
         writeOwnSettings(nsKey, cur);
       }
@@ -2162,12 +2179,20 @@ export function apply(ctx) {
           const presetMerged = pickOwn('preset');
           const appIdMerged = pickOwn('appId');
           const hasSecretMerged = !!pickOwn('appSecret');
+          const transportMerged = pickOwn('transport') === 'official-im' ? 'official-im' : 'qq';
+          const officialSatoriId = pickOwn('officialSatoriId');
+          const platformMerged = pickOwn('platform') || (transportMerged === 'official-im' && officialSatoriId.includes(':') ? officialSatoriId.split(':')[0] : 'qq');
+          const officialLabel = pickOwn('officialLabel');
           // 数据根与 dist 侧 dataRootOf 对齐: 未配 dataRoot → `{cwd}/dshqqbot`(2026-09-12 新默认)
-          const droot = b.cfg?.dataRoot || (cwd ? join(cwd, 'dshqqbot') : '');
+          const droot = pickOwn('dataRoot') || b.cfg?.dataRoot || (cwd ? join(cwd, 'dshqqbot') : '');
           return {
             id: b.id,
             ns: b.id, // settings 命名空间 = 实例 id(主 im-qqbot; 非主实例 render 已写 settingsNs=id)
-            appId: appIdMerged,
+            transport: transportMerged,
+            platform: platformMerged,
+            officialSatoriId,
+            officialLabel,
+            appId: appIdMerged || (transportMerged === 'official-im' && officialSatoriId.includes(':') ? officialSatoriId.slice(officialSatoriId.indexOf(':') + 1) : ''),
             appSecret: hasSecretMerged ? SECRET_MASK : '', // 掩码回显(借鉴 panel: masked)
             hasSecret: hasSecretMerged,
             preset: presetMerged,
@@ -2194,6 +2219,183 @@ export function apply(ctx) {
       const r = saveInstances(body.instances);
       writeJson(res, r.ok ? 200 : 400, r);
     } catch (e) { writeJson(res, 500, { error: String(e?.message ?? e) }); }
+  });
+
+  // ── 官方 IM 连接器机器人发现 & 一键认领为独立账号（DSH 0.3.x 兼容；0.2.x 返回空列表） ──
+  route(ctx, 'GET', '/api/qqbot-settings/official-im/list', async (_req, res) => {
+    try {
+      const hookMod = await import('./dist/im-bridge/hook.js');
+      const rootMod = await import('./dist/shared/root-ctx.js');
+      const discovered = typeof hookMod.discoverOfficialBots === 'function'
+        ? hookMod.discoverOfficialBots(ctx)
+        : [];
+      const rootCtx = typeof rootMod.rootOf === 'function' ? rootMod.rootOf(ctx) : ctx;
+      const hasImConnector = !!(rootCtx && typeof rootCtx.get === 'function' && rootCtx.get('imConnector'));
+      const { bots: patchBots, hasFile } = parsePatch();
+      // 建立「已认领 satoriId → ns」与「已启用自研 QQ appId → ns」反查表
+      const claimedMap = new Map();
+      const qqAppMap = new Map();
+      for (const b of patchBots) {
+        let own = {};
+        try { own = readOwnSettings(String(b.cfg?.settingsNs || b.id)) || {}; } catch { own = {}; }
+        const disabled = !!b.disabled || own.disabled === true;
+        const transport = (own.transport || b.cfg?.transport) === 'official-im' ? 'official-im' : 'qq';
+        const satoriId = String(own.officialSatoriId || b.cfg?.officialSatoriId || '').trim();
+        const appId = String(own.appId || b.cfg?.appId || '').trim();
+        if (transport === 'official-im' && satoriId) {
+          claimedMap.set(satoriId, { ns: b.id, disabled });
+        } else if (transport === 'qq' && appId && !disabled) {
+          qqAppMap.set(appId, b.id);
+        }
+      }
+      const envClaims = String(process.env.DSH_QQBOT_CLAIM_IM || '').trim()
+        .split(/[,;\s]+/).map((s) => s.trim()).filter(Boolean);
+      const envClaimSet = new Set(envClaims);
+      const items = discovered.map((b) => {
+        const claimed = claimedMap.get(b.satoriId);
+        const qqCollisionNs = b.platform === 'qq' ? (qqAppMap.get(b.selfId) || '') : '';
+        return {
+          satoriId: b.satoriId,
+          platform: b.platform,
+          selfId: b.selfId,
+          label: b.label || b.satoriId,
+          state: b.state || 'unknown',
+          source: b.source,
+          accessMode: b.accessMode || '',
+          owner: b.owner || '',
+          dispatch: b.dispatch || undefined,
+          claimedByNs: claimed ? claimed.ns : '',
+          claimedDisabled: claimed ? claimed.disabled : false,
+          claimedByEnv: envClaimSet.has(b.satoriId),
+          qqCollisionNs,
+        };
+      });
+      writeJson(res, 200, { ok: true, hasFile, hasImConnector, bots: items });
+    } catch (e) {
+      writeJson(res, 500, { error: String(e?.message ?? e) });
+    }
+  });
+
+  route(ctx, 'POST', '/api/qqbot-settings/official-im/claim', async (req, res) => {
+    const body = await readJsonBody(req);
+    if (!body || typeof body !== 'object') return writeJson(res, 400, { error: 'bad body' });
+    try {
+      const envMod = await import('./dist/im-bridge/envelope.js');
+      const hookMod = await import('./dist/im-bridge/hook.js');
+      const satoriId = envMod.normalizeSatoriBotId(String(body.satoriId || ''));
+      if (!satoriId) return writeJson(res, 400, { error: 'satoriId 格式无效（应为 platform:selfId，如 lark:cli_xxx）' });
+      const { platform, selfId } = envMod.parseSatoriBotId(satoriId);
+      const { bots: patchBots, hasFile } = parsePatchFrom(undefined);
+      if (!hasFile) return writeJson(res, 400, { error: '找不到 cordis.patch.yml(仅 web profile 支持)' });
+
+      // 校验是否已被认领 / 是否与自研 QQ appId 冲突
+      const existingIds = new Set(patchBots.map((b) => b.id));
+      for (const b of patchBots) {
+        let own = {};
+        try { own = readOwnSettings(String(b.cfg?.settingsNs || b.id)) || {}; } catch { own = {}; }
+        const disabled = !!b.disabled || own.disabled === true;
+        const transport = (own.transport || b.cfg?.transport) === 'official-im' ? 'official-im' : 'qq';
+        const curSid = String(own.officialSatoriId || b.cfg?.officialSatoriId || '').trim();
+        const curAppId = String(own.appId || b.cfg?.appId || '').trim();
+        if (transport === 'official-im' && curSid === satoriId) {
+          return writeJson(res, 409, { error: `该官方机器人已由账号 ${b.id} 认领${disabled ? '（当前已停用，可在账号页重新启用）' : ''}`, existingNs: b.id });
+        }
+        if (platform === 'qq' && transport === 'qq' && !disabled && curAppId === selfId) {
+          return writeJson(res, 409, { error: `拒绝认领：QQ appId ${selfId} 正在由自研 QQ 账号 ${b.id} 连接，双连会被腾讯网关互踢` });
+        }
+      }
+
+      // 补充官方连接器的 label / dispatch 默认值
+      const discovered = typeof hookMod.discoverOfficialBots === 'function'
+        ? hookMod.discoverOfficialBots(ctx)
+        : [];
+      const found = discovered.find((d) => d.satoriId === satoriId);
+      const label = String(body.label || found?.label || satoriId).trim();
+      const dispatchCwd = String(found?.dispatch?.cwd || '').trim();
+      const chosenCwd = String(body.cwd || (dispatchCwd && existsSync(dispatchCwd) ? dispatchCwd : '') || '').trim();
+      const chosenPreset = String(body.preset || found?.dispatch?.agentPreset || '').trim();
+      const chosenDataRoot = String(body.dataRoot || (chosenCwd ? join(chosenCwd, 'dshqqbot') : '') || '').trim();
+
+      // 生成符合 parsePatchFrom `/^im-qqbot(-|$)/` 的唯一实例 id（如 im-qqbot-lark-1）
+      const safePlat = platform.replace(/[^a-z0-9]/gi, '').toLowerCase() || 'im';
+      let seq = 1;
+      let newId = `im-qqbot-${safePlat}-${seq}`;
+      while (existingIds.has(newId)) {
+        seq += 1;
+        newId = `im-qqbot-${safePlat}-${seq}`;
+      }
+
+      // 保留全部现有实例，仅追加新的 official-im 实例
+      const nextInstances = patchBots.map((b) => {
+        let own = {};
+        try { own = readOwnSettings(String(b.cfg?.settingsNs || b.id)) || {}; } catch { own = {}; }
+        const pick = (k) => (own[k] !== undefined && own[k] !== '' ? own[k] : (b.cfg?.[k] ?? ''));
+        return {
+          id: b.id,
+          transport: pick('transport') === 'official-im' ? 'official-im' : 'qq',
+          platform: pick('platform') || undefined,
+          officialSatoriId: pick('officialSatoriId') || undefined,
+          officialLabel: pick('officialLabel') || undefined,
+          appId: pick('appId') || '',
+          appSecret: SECRET_MASK,
+          preset: pick('preset') || '',
+          cwd: pick('cwd') || '',
+          dataRoot: pick('dataRoot') || undefined,
+          ...(b.disabled || own.disabled === true ? { disabled: true } : {}),
+        };
+      });
+      nextInstances.push({
+        id: newId,
+        transport: 'official-im',
+        platform,
+        officialSatoriId: satoriId,
+        officialLabel: label,
+        appId: selfId,
+        appSecret: '',
+        preset: chosenPreset,
+        cwd: chosenCwd,
+        dataRoot: chosenDataRoot || undefined,
+        disabled: false,
+      });
+
+      const saved = saveInstances(nextInstances);
+      if (!saved.ok) return writeJson(res, 400, saved);
+
+      // 初始化新账号自有设置（显式设 adaptive + requireMention:true + webTurnSilent:false，避免继承其它实例默认值）
+      try {
+        const curOwn = readOwnSettings(newId) || {};
+        writeOwnSettings(newId, Object.assign(curOwn, {
+          transport: 'official-im',
+          platform,
+          officialSatoriId: satoriId,
+          officialLabel: label,
+          appId: selfId,
+          outboundMode: curOwn.outboundMode || 'adaptive',
+          requireMention: curOwn.requireMention !== undefined ? curOwn.requireMention : true,
+          webTurnSilent: curOwn.webTurnSilent !== undefined ? curOwn.webTurnSilent : false,
+          ...(chosenPreset ? { preset: chosenPreset } : {}),
+          ...(chosenCwd ? { cwd: chosenCwd } : {}),
+          ...(chosenDataRoot ? { dataRoot: chosenDataRoot } : {}),
+          disabled: false,
+        }));
+      } catch { /* ignore */ }
+
+      writeJson(res, 200, {
+        ok: true,
+        id: newId,
+        ns: newId,
+        satoriId,
+        platform,
+        selfId,
+        label,
+        cwd: chosenCwd,
+        preset: chosenPreset,
+        dataRoot: chosenDataRoot,
+        needRestart: true,
+      });
+    } catch (e) {
+      writeJson(res, 500, { error: String(e?.message ?? e) });
+    }
   });
 
   // ── 工作区列表(借鉴 zhengjy01/dsh-qqbot-panel 的 workspace picker, 2026-09-06):
@@ -3521,6 +3723,10 @@ export function apply(ctx) {
     };
     return {
       ...cfg,
+      transport: pick('transport'),
+      platform: pick('platform'),
+      officialSatoriId: pick('officialSatoriId'),
+      officialLabel: pick('officialLabel'),
       appId: pick('appId'),
       appSecret: pick('appSecret'),
       preset: pick('preset'),
@@ -3549,27 +3755,31 @@ export function apply(ctx) {
     //   数据目录算成空 / 用错凭据连不上（掉线）→ 群管理、图库、无上下文、Excel 导出全部走错路径。
     //   现在统一走 mergeOwnIntoCfg（**自有存储优先**，与 /read 接口一致；patch 是历史旧值）。
     const m = mergeOwnIntoCfg(b.cfg || {}, b.cfg?.settingsNs || id);
-    const appId = m.appId || '';
+    const transport = m.transport === 'official-im' ? 'official-im' : 'qq';
+    const officialSatoriId = String(m.officialSatoriId || '').trim();
+    const isOfficialIm = transport === 'official-im' && !!officialSatoriId;
+    const appId = m.appId || (isOfficialIm && officialSatoriId.includes(':') ? officialSatoriId.slice(officialSatoriId.indexOf(':') + 1) : '');
     const appSecret = m.appSecret || '';
+    const platform = m.platform || (isOfficialIm && officialSatoriId.includes(':') ? officialSatoriId.split(':')[0] : 'qq');
     // 数据根: dataRoot(新) > `{cwd}/dshqqbot`(**2026-09-12 新默认**, 与 dist 侧 dataRootOf 对齐);
     // nsBot 的 cwd 字段按数据根返回(全为数据目录用途) —— 未配 dataRoot 的实例不再落到工作目录。
     const cwdCfg = m.cwd || '';
     const cwd = (m.dataRoot || (cwdCfg ? join(cwdCfg, 'dshqqbot') : ''));
-    if (!appId || !appSecret) return null;
+    if (!isOfficialIm && (!appId || !appSecret)) return null;
     // ⚠️ 2026-09-30 修（同类问题继续根治）：
     //   下游有大量 `bot.cfg.dataRoot` / `bot.cfg.localModel` 写法（export.xlsx、value-samples、
     //   图库、群管理、localModelDirOf …），但 nsBot 原先**只返回 {id,appId,appSecret,cwd,ns}**，
     //   根本没有 cfg 字段 → 那些地方拿到的永远是 undefined → 数据根算空 / 找不到模型目录。
     //   这里把"合并自有存储后的 cfg"一并带出（并补上推导出的 dataRoot），让下游写法自然成立。
     //   注意：cwd 字段仍是【数据根】（历史语义），cfg.cwd 才是工作目录，别混用。
-    const cfgMerged = { ...m, dataRoot: m.dataRoot || cwd };
-    return { id, appId, appSecret, cwd, ns: id, cfg: cfgMerged };
+    const cfgMerged = { ...m, transport, platform, officialSatoriId, dataRoot: m.dataRoot || cwd };
+    return { id, appId, appSecret, cwd, ns: id, transport, platform, officialSatoriId, officialLabel: m.officialLabel || '', cfg: cfgMerged };
   }
   /** 按 (id, appId, appSecret) 缓存 GroupAdminClient，复用 TokenCache 与 5 分钟 bot_state 缓存 */
   const GROUP_CLIENT_CACHE = new Map();
   async function groupClientOf(ns) {
     const bot = nsBot(ns);
-    if (!bot) return null;
+    if (!bot || bot.transport === 'official-im' || !bot.appSecret) return null;
     const ck = `${bot.id}\u0000${bot.appId}\u0000${bot.appSecret}`;
     let client = GROUP_CLIENT_CACHE.get(ck);
     if (!client) {
@@ -4494,7 +4704,25 @@ export function apply(ctx) {
     if (!gid || !text) return writeJson(res, 400, { error: 'gid 与 text 必填' });
     if (text.length > 2000) return writeJson(res, 400, { error: '文本过长(最多 2000 字符)' });
     try {
-      const gc = await groupClientOf(String(body.ns || ''));
+      const nsStr = String(body.ns || '');
+      const botInfo = nsBot(nsStr);
+      if (botInfo && botInfo.transport === 'official-im') {
+        const reg = await import('./dist/features/session-registry.js');
+        const mgr = typeof reg.getManagerByNs === 'function' ? reg.getManagerByNs(botInfo.ns) : undefined;
+        const sender = mgr && mgr.sender;
+        if (!sender || typeof sender.sendMarkdown !== 'function') {
+          return writeJson(res, 200, { ok: false, err: { human: '官方 IM 实例尚未就绪（请确认已重启加载）' } });
+        }
+        await sender.sendMarkdown({ scope: 'group', targetId: gid }, text);
+        if (botInfo.cwd) audit(botInfo.cwd, { ev: 'group.send', ns: botInfo.id, gid, text: text.slice(0, 120), ok: true, transport: 'official-im' });
+        let ctxNote = '';
+        if (body.insertContext === true) {
+          const why = await appendUserRelayToPeer(botInfo.ns, 'group', gid, text).catch(() => 'failed');
+          ctxNote = why ? '(' + (WHY_MAP[why] || why) + ')' : '(已写入上下文: 用户代你发送)';
+        }
+        return writeJson(res, 200, { ok: true, msg: '已发送 ✓ ' + ctxNote });
+      }
+      const gc = await groupClientOf(nsStr);
       if (!gc) return writeJson(res, 400, { error: '找不到该账号实例(请先在账号页配置 appId/appSecret)' });
       const r = await gc.client.sendGroupText(gid, text);
       audit(gc.bot.cwd, { ev: 'group.send', ns: gc.bot.id, gid, text: text.slice(0, 120), ok: r.ok, code: r.ok ? undefined : (r.err && r.err.code) });
@@ -4517,7 +4745,25 @@ export function apply(ctx) {
     if (!openid || !text) return writeJson(res, 400, { error: 'openid 与 text 必填' });
     if (text.length > 2000) return writeJson(res, 400, { error: '文本过长(最多 2000 字符)' });
     try {
-      const gc = await groupClientOf(String(body.ns || ''));
+      const nsStr = String(body.ns || '');
+      const botInfo = nsBot(nsStr);
+      if (botInfo && botInfo.transport === 'official-im') {
+        const reg = await import('./dist/features/session-registry.js');
+        const mgr = typeof reg.getManagerByNs === 'function' ? reg.getManagerByNs(botInfo.ns) : undefined;
+        const sender = mgr && mgr.sender;
+        if (!sender || typeof sender.sendMarkdown !== 'function') {
+          return writeJson(res, 200, { ok: false, err: { human: '官方 IM 实例尚未就绪（请确认已重启加载）' } });
+        }
+        await sender.sendMarkdown({ scope: 'c2c', targetId: openid }, text);
+        if (botInfo.cwd) audit(botInfo.cwd, { ev: 'chat.send', ns: botInfo.id, openid, text: text.slice(0, 120), ok: true, transport: 'official-im' });
+        let ctxNote = '';
+        if (body.insertContext === true) {
+          const why = await appendUserRelayToPeer(botInfo.ns, 'c2c', openid, text).catch(() => 'failed');
+          ctxNote = why ? '(' + (WHY_MAP[why] || why) + ')' : '(已写入上下文: 用户代你发送)';
+        }
+        return writeJson(res, 200, { ok: true, msg: '已发送 ✓ ' + ctxNote });
+      }
+      const gc = await groupClientOf(nsStr);
       if (!gc) return writeJson(res, 400, { error: '找不到该账号实例(请先在账号页配置 appId/appSecret)' });
       const r = await gc.client.sendC2cText(openid, text);
       audit(gc.bot.cwd, { ev: 'chat.send', ns: gc.bot.id, openid, text: text.slice(0, 120), ok: r.ok, code: r.ok ? undefined : (r.err && r.err.code) });
@@ -6049,11 +6295,13 @@ export function apply(ctx) {
     try {
       const reg = await import('./dist/features/session-registry.js');
       const rec = typeof reg.findRecordByPeerWeb === 'function' ? reg.findRecordByPeerWeb(ns, scope, peerId) : undefined;
-      if (!rec || !rec.agent) return writeJson(res, 200, { ok: false, msg: '该目标暂无活跃会话(让机器人先聊过几句)' });
-      const aCtx = rec.agent && (rec.agent.ctx || (rec.agent).agentCtx);
+      const aCtx = rec && rec.agent && (rec.agent.ctx || (rec.agent).agentCtx);
       const ch = aCtx && typeof aCtx.get === 'function' ? aCtx.get('qqChannel') : undefined;
-      const sm = ch && ch.sender && typeof ch.sender.sendMedia === 'function' ? ch.sender : undefined;
-      if (!sm) return writeJson(res, 200, { ok: false, msg: '机器人通道未就绪(给该目标发条消息后再试)' });
+      const mgrFallback = !ch && typeof reg.getManagerByNs === 'function' ? reg.getManagerByNs(ns) : undefined;
+      const sm = (ch && ch.sender && typeof ch.sender.sendMedia === 'function')
+        ? ch.sender
+        : (mgrFallback && mgrFallback.sender && typeof mgrFallback.sender.sendMedia === 'function' ? mgrFallback.sender : undefined);
+      if (!sm) return writeJson(res, 200, { ok: false, msg: rec ? '机器人通道未就绪(给该目标发条消息后再试)' : '该目标暂无活跃会话(让机器人先聊过几句)' });
       const srcDesc = localPath ? localPath : url.slice(0, 120);
       // 本地大文件(≥5MB): 后台异步发送(分片耗时), 立即返回; 完成/失败往会话写 [系统] 后台任务通知(dock 可见+来源标)
       let localSize = 0;

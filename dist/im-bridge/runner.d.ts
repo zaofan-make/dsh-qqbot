@@ -30,6 +30,8 @@ export interface ClaimedBotRuntimeOptions {
     getFallbackBot?: () => ImCoreBotLike | undefined;
     logger: Logger;
     requireMention?: boolean;
+    /** true = 本运行体本身就是独立一等 `transport: 'official-im'` 账号，直接使用自身 settingsNs/cwd/dataRoot/outboundMode/requireMention */
+    ownedByInstance?: boolean;
     env?: NodeJS.ProcessEnv;
 }
 export declare class ClaimedBotRuntime {
@@ -50,6 +52,8 @@ export declare class ClaimedBotRuntime {
     private readonly disposers;
     private disposed;
     constructor(opts: ClaimedBotRuntimeOptions);
+    /** 一等官方账号热更新：设置页保存可热改项后同步到运行中的 botConfig */
+    syncLiveConfig(live: ImQQBotConfig): void;
     /** 构建标准化的 ReplyTarget（附带官方 platformRef） */
     private buildReplyTarget;
     /** 入站消息幂等去重（防止 dsh-im 恢复重投或双路重复触发） */
