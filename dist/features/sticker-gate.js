@@ -76,13 +76,49 @@ function todayKey(now = Date.now()) {
     const day = String(d.getDate()).padStart(2, '0');
     return `${d.getFullYear()}-${m}-${day}`;
 }
-/** 当前 live gates(getter 由 bootstrap 绑定到 config.sticker.gates, 每次现读) */
+/** 当前 live gates(按 dataDir 隔离绑定，缺省回落模块级默认，防止多实例互相覆盖) */
 let _gatesGetter = null;
-export function bindStickerGates(getter) {
+const _gatesGetterByDir = new Map();
+export function bindStickerGates(getter, dataDir) {
+    if (dataDir) {
+        const key = resolve(dataDir);
+        const prev = _gatesGetterByDir.get(key);
+        _gatesGetterByDir.set(key, getter);
+        // 替换同目录旧绑定时同步更新默认槽，避免默认槽仍指向已被替换/将卸载的旧运行时
+        if (!_gatesGetter || (prev && _gatesGetter === prev))
+            _gatesGetter = getter;
+        return () => unbindStickerGates(dataDir, getter);
+    }
     _gatesGetter = getter;
+    return () => {
+        if (_gatesGetter === getter) {
+            const next = _gatesGetterByDir.values().next().value;
+            _gatesGetter = next ?? null;
+        }
+    };
 }
-function liveGates() {
+export function unbindStickerGates(dataDir, expectedGetter) {
+    if (!dataDir)
+        return;
+    const key = resolve(dataDir);
+    const cur = _gatesGetterByDir.get(key);
+    // 若传入了绑定所有者（getter），仅当目录项仍属于该所有者时才删除，避免误删共享同目录的新运行时绑定
+    if (!expectedGetter || cur === expectedGetter) {
+        _gatesGetterByDir.delete(key);
+    }
+    const target = expectedGetter ?? cur;
+    if (target && _gatesGetter === target) {
+        const next = _gatesGetterByDir.values().next().value;
+        _gatesGetter = next ?? null;
+    }
+}
+function liveGates(dataDir) {
     try {
+        if (dataDir) {
+            const perDir = _gatesGetterByDir.get(resolve(dataDir));
+            if (perDir)
+                return perDir() ?? FALLBACK_GATES;
+        }
         return _gatesGetter?.() ?? FALLBACK_GATES;
     }
     catch {
@@ -229,7 +265,7 @@ class StickerGate {
      * 放行后发送成功再调 noteSent 记录(发送失败不占预算)。
      */
     checkMedia(ctx) {
-        const gates = liveGates();
+        const gates = liveGates(this.dataDir);
         const isSticker = ctx.kind === 'image'
             && !!ctx.localPath
             && isStickerPath(ctx.localPath, this.dataDir, gates.libRoots);
@@ -316,7 +352,7 @@ class StickerGate {
         const p = this.resolveLocalPath(rawSource, cwd);
         if (!p)
             return false;
-        return isStickerPath(p, this.dataDir, liveGates().libRoots);
+        return isStickerPath(p, this.dataDir, liveGates(this.dataDir).libRoots);
     }
 }
 // ── 多例注册表(多账号支持, 2026-09-03): 每账号实例一个 dataDir → 各自闸门状态/预算/日志。
@@ -394,12 +430,12 @@ export function flushStickerGate() {
  * sendRichOutbound 用: 组一个 perTurn(每轮张数)判定上下文。
  * 未初始化闸门(如单测/无 bot 场景) → perTurnMax=0 不限制, isSticker 恒 false, 不误建目录。
  */
-export function stickerPerTurnCtx(cwd) {
-    if (!hasStickerGate())
+export function stickerPerTurnCtx(cwd, dataDir) {
+    if (!hasStickerGate() && !dataDir)
         return { perTurnMax: 0, isSticker: () => false };
-    const gate = getStickerGate();
+    const gate = getStickerGate(dataDir);
     return {
-        perTurnMax: liveGates().perTurnMax ?? 0,
+        perTurnMax: liveGates(gate.dataDir).perTurnMax ?? 0,
         isSticker: (kind, raw) => gate.isStickerMediaSegment(kind, raw, cwd),
     };
 }

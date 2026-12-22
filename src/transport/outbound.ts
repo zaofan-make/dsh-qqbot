@@ -18,7 +18,7 @@ import { OutboundBuffer, sendRichOutbound, type QQBotSender, type OutboundExtHoo
 import { containsMedia, normalizeMediaMarkers, parseOutbound, collectRecallIndices, resolveSource, encodeMediaMarkerSource } from './rich-media.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { resolveMsgIndex } from './msg-index.js';
-import { dataRootOf } from '../gateway/data-root.js';
+import { dataRootOf, stickerDirOf } from '../gateway/data-root.js';
 import { noteThinking } from '../features/thinking-log.js';
 import { noteTurnSignals, extractInnerText, applyTurnAttitude } from '../features/four-source.js';
 import { getLastSender } from '../features/attitude.js';
@@ -691,6 +691,7 @@ class OutboundRouter {
       turnId: record.sessionKey,
       chunkIndex,
       outboundMode: String(this.config.outboundMode ?? ''),
+      stickerDataDir: stickerDirOf(this.config),
       ...(sessionModel ? { sessionModel } : {}),
       // ⚠️ **不要在这里塞 `dataRoot`**（2026-11-29 子代理复审撤销的误判）：
       //   `ctx.dataRoot` 的权威来源是**桶**（`runOutboundChain` 合并 `bucket.cfg.dataRoot`），

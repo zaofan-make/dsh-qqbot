@@ -3984,7 +3984,7 @@ window.__ModuleLoader__.load({
           }))),
         isOfficialAc && effectiveTab === 'settings' ? h('div', { style: { margin: '0 0 10px', padding: '8px 12px', borderRadius: 10, border: '1px solid #a5d8ff', background: 'rgba(25,113,194,.07)', fontSize: 'var(--qqs-fs-sm,12px)', color: 'var(--qqs-text,#1f2329)', lineHeight: 1.5 } },
           '🔗 ', h('b', null, '官方 IM 接管账号（' + platLabel(ac.platform) + ' · ' + (ac.officialSatoriId || ac.appId) + '）'),
-          ' —— 经由 DSH 官方 IM 连接器收发，独立享有每群/每私聊会话、规则、表情包、定时任务与扩展功能（冷却 / 防抖 / 价值评分将在后续版本接入）；QQ 专属项（指令面板 / 群组管理 / 禁言）已自动隐藏。') : null,
+          ' —— 经由 DSH 官方 IM 连接器收发，完整享有每群/每私聊会话、防抖聚合、群冷却、消息价值评分、图片聚合、表情包图库、定时任务与全套入站/出站扩展；QQ 专属项（指令面板 / 群组管理 / 禁言）已自动隐藏。') : null,
         sub)
     }
 

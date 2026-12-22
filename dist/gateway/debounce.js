@@ -7,10 +7,12 @@ import { existsSync } from 'node:fs';
 import { resolveInterjectOwner } from '../session/interject-owner.js';
 import { getHistoryStore, historyGroupKey, clearGroupHistory } from '../features/history-store.js';
 import { lookupImagePath } from '../features/image-path-cache.js';
-import { pushAggImage } from '../features/image-aggregate.js';
+import { aggKeyOf, pushAggImage } from '../features/image-aggregate.js';
+import { onPeerReset } from '../features/pending-silent.js';
 import { applyInjectRules } from '../transport/inject-rules.js';
 import { appendFileSync } from 'node:fs';
 import { stripLeadingMentions } from '../shared/mention-clean.js';
+import { peerOfMessage } from '../shared/peer-key.js';
 import { join } from 'node:path';
 const DEFAULTS = {
     enabled: true,
@@ -285,7 +287,8 @@ injectRules) {
         if (agg?.enabled) {
             for (const e of entries) {
                 const m = e.msg;
-                const key = m.kind === 'group' ? `group:${String(m.groupOpenid ?? '')}` : `c2c:${String(m.senderId ?? '')}`;
+                const pInfo = peerOfMessage(m);
+                const key = aggKeyOf(agg.dataRoot, pInfo.scope, pInfo.peerId);
                 const by = String(m.senderName || m.senderId || '某人');
                 const atts = Array.isArray(m.attachments) ? m.attachments : [];
                 for (const raw of atts) {
@@ -357,12 +360,26 @@ export function debounceLayer(config, manager, logger, cooldownAt,
  *   · `windows` 里各窗口的 timer（`unref` 只保证不吊住进程，到期**照样**会调旧 flush 往旧 manager 派发）
  * 注意**不要**动 `cooldownAt`（调用方共享）和 `abortedAt`（模块级共享，多实例共用）。
  */
-onDispose) {
+onDispose, 
+/** 可选控制句柄：允许上游在 /new 等会话重置时撤销该会话未派发的防抖窗口 */
+onControl) {
     const windows = new Map();
     /** 按 peer 串行化后台 flush（含慢文件下载与静默落盘），防止同会话后发唤醒越过先发文件；不同 peer 仍并行 */
     const peerFlushTail = new Map();
+    /** 按 peer 递增重置代次：clearPeer 递增后，在途未发车的旧 flush 自动作废 */
+    const peerResetGen = new Map();
     /** 已清理：在途的 `flush()` 醒来后直接退出，不再往旧 manager 派发 */
     let disposed = false;
+    const clearPeerWindow = (k) => {
+        peerResetGen.set(k, (peerResetGen.get(k) ?? 0) + 1);
+        const existing = windows.get(k);
+        if (existing) {
+            clearTimer(existing);
+            windows.delete(k);
+        }
+    };
+    onControl?.({ clearPeer: clearPeerWindow });
+    const offPeerReset = onPeerReset(dataRootOf(config), clearPeerWindow);
     function runPeerFlushSerial(key, task) {
         const prev = peerFlushTail.get(key) ?? Promise.resolve();
         const run = prev.catch(() => { }).then(task);
@@ -425,9 +442,7 @@ onDispose) {
         //    不派发不入站 —— 无时间限制, 必须等 turn/end(record.turnActive=false)后窗口才批量 flush;
         //    只受条数约束(窗口防御上限 + maxMsgs 攒满尝试派发)。──
         {
-            const recPeer = fKind === 'group'
-                ? String(f0.msg.groupOpenid ?? f0.msg.senderId ?? '')
-                : String(f0.msg.senderId ?? '');
+            const recPeer = peerOfMessage(f0.msg).peerId;
             if (recPeer) {
                 const busyRec = manager.findByPeer(fKind === 'group' ? 'group' : 'c2c', recPeer);
                 // ★ 2026-12-06（fork 移植）：判忙之前先自愈 —— `turn/end` 一旦丢了（`/new` fork 是最典型的
@@ -471,6 +486,7 @@ onDispose) {
                         } })(), {
                             enabled: _aggCfg?.enabled === true,
                             max: typeof _aggCfg?.max === 'number' ? _aggCfg.max : 4,
+                            dataRoot: dataRootOf(config),
                         }, {
                             rules: config.injectRules,
                             imageHint: config.imageHint !== false,
@@ -550,6 +566,24 @@ onDispose) {
                 }
             }
         }
+        // 私聊冷却：启用 directIntervalSec 时，防抖 flush 同样遵守私聊冷却间隔（共用 cooldownAt['c2c:<peerId>']）
+        if (fKind === 'c2c' && !hasForceWake && !allSilentOnly) {
+            const c2cPeer = peerOfMessage(f0.msg).peerId;
+            const directSec = Math.max(0, num(config.behavior?.directIntervalSec, 0));
+            if (c2cPeer && directSec > 0) {
+                const nowMs = Date.now();
+                const lastAt = cooldownAt.get(`c2c:${c2cPeer}`) ?? 0;
+                const passedMs = nowMs - lastAt;
+                if (passedMs < directSec * 1000) {
+                    clearTimer(w);
+                    const retryMs = Math.max(500, directSec * 1000 - passedMs);
+                    w.timer = setTimeout(() => void flush(key, w), retryMs);
+                    w.timer.unref?.();
+                    dbg(`flush 私聊冷却 defer ${Math.round(retryMs / 1000)}s key=${key} n=${pre.length}`);
+                    return;
+                }
+            }
+        }
         clearTimer(w);
         windows.delete(key);
         const entries = w.entries;
@@ -566,13 +600,16 @@ onDispose) {
             ? [...entries].reverse().find((e) => typeof e.silentOnlyReason === 'string' && e.silentOnlyReason)?.silentOnlyReason
             : undefined;
         dbg(`flush key=${key} n=${entries.length} sorted-order=[${entries.map(e => JSON.stringify(String(e.msg.content ?? '').slice(0, 24))).join(',')}] hasMention=${hasMention}`);
+        const genAtFlush = peerResetGen.get(key) ?? 0;
         await runPeerFlushSerial(key, async () => {
-            if (disposed)
+            if (disposed || (peerResetGen.get(key) ?? 0) !== genAtFlush)
                 return;
             // ★ 2026-12-18（PR #155 复审）：全静默批次在取得执行权后、以及慢速附件下载完成后都复查回合忙态，
             //   若期间前序批次或 Web 直发启动了回合（turnActive / turnDispatched），将静默批次重新放回队头等待回合结束，
             //   严守 queue 专注模式语义，不提前通过 agent.inject 泄露给正在运行的回合。
             const flushPreDownloaded = w.preDownloadedByUrl ? new Map(w.preDownloadedByUrl) : new Map();
+            const isOfficialIm = config.transport === 'official-im'
+                || Boolean(trigger.msg.platformRef);
             const downloadWithCache = async (atts, msgId) => {
                 const reused = [];
                 const need = [];
@@ -581,7 +618,8 @@ onDispose) {
                     if (cached && cached.downloaded !== false && cached.localPath && existsSync(cached.localPath)) {
                         reused.push(cached);
                     }
-                    else {
+                    else if (a.url && !isOfficialIm && /^https?:\/\//i.test(String(a.url).trim())) {
+                        // 官方 IM 媒体严格收敛在连接器 im.media.readFile，防抖补拉绝不直连外部 HTTPS URL（防 SSRF）
                         need.push(a);
                     }
                 }
@@ -606,9 +644,7 @@ onDispose) {
                 if (!allSilentOnly)
                     return false;
                 const recScope = kind === 'group' ? 'group' : 'c2c';
-                const recPeer2 = kind === 'group'
-                    ? String(trigger.msg.groupOpenid ?? trigger.msg.senderId ?? '')
-                    : String(trigger.msg.senderId ?? '');
+                const recPeer2 = peerOfMessage(trigger.msg).peerId;
                 if (!recPeer2)
                     return false;
                 const busyNow = manager.findByPeer(recScope, recPeer2);
@@ -795,7 +831,7 @@ onDispose) {
                     const entryFileJobs = [];
                     for (const e of entries) {
                         const atts = Array.isArray(e.msg.attachments)
-                            ? (e.msg.attachments).filter((a) => a && a.content_type === 'file' && a.url)
+                            ? (e.msg.attachments).filter((a) => a && a.url && (a.content_type === 'file' || flushPreDownloaded.has(a.url)))
                             : [];
                         if (atts.length === 0)
                             continue;
@@ -837,6 +873,8 @@ onDispose) {
                         if (curDownloads.length > 0)
                             state.downloadedFiles = curDownloads;
                     }
+                    if (disposed || (peerResetGen.get(key) ?? 0) !== genAtFlush)
+                        return;
                     if (requeueSilentIfBusy())
                         return;
                     logger.debug(`[debounce] flush(group ${gid}) 窗口${entries.length}条/store${storeHist.length}条 → handleInbound`);
@@ -863,7 +901,7 @@ onDispose) {
                     // ★ 2026-12-18（PR #155 复审）：按窗口内实际存在需下载的 file 附件决定是否下载（覆盖全静默与「静默发文件 + 同窗关闭开关发说明」混合批次），
                     //   下载无论成败均复查 disposed。
                     let downloadedFiles;
-                    const c2cFileAtts = allAtts.filter((a) => a && a.content_type === 'file' && a.url);
+                    const c2cFileAtts = allAtts.filter((a) => a && a.url && (a.content_type === 'file' || flushPreDownloaded.has(a.url)));
                     if (c2cFileAtts.length > 0) {
                         try {
                             const dl = await downloadWithCache(c2cFileAtts, String(base.messageId ?? 'unknown'));
@@ -876,6 +914,8 @@ onDispose) {
                         if (disposed)
                             return;
                     }
+                    if (disposed || (peerResetGen.get(key) ?? 0) !== genAtFlush)
+                        return;
                     if (requeueSilentIfBusy())
                         return;
                     const c2cQuote = (() => {
@@ -888,11 +928,61 @@ onDispose) {
                         }
                         return w.quote;
                     })();
+                    let c2cCooldownRollback;
+                    const directSecFlush = Math.max(0, num(config.behavior?.directIntervalSec, 0));
+                    if (directSecFlush > 0 && !hasForceWake && !allSilentOnly) {
+                        const c2cPeerId = peerOfMessage(base).peerId;
+                        if (c2cPeerId) {
+                            const c2cKey = `c2c:${c2cPeerId}`;
+                            const prev = cooldownAt.get(c2cKey);
+                            const nowMs = Date.now();
+                            const passedMs = nowMs - (prev ?? 0);
+                            // 在串行临界区内复核私聊冷却，避免前一批下载文件期间第二批绕过 directIntervalSec
+                            if (prev !== undefined && passedMs < directSecFlush * 1000) {
+                                const retryMs = Math.max(500, directSecFlush * 1000 - passedMs);
+                                let targetW = windows.get(key);
+                                if (!targetW) {
+                                    targetW = {
+                                        entries: [...entries],
+                                        timer: null,
+                                        quote: w.quote,
+                                        quoteByMsg: w.quoteByMsg,
+                                        turnDeferred: w.turnDeferred,
+                                        ...(flushPreDownloaded.size > 0 ? { preDownloadedByUrl: new Map(flushPreDownloaded) } : {}),
+                                    };
+                                    windows.set(key, targetW);
+                                }
+                                else {
+                                    targetW.entries = [...entries, ...targetW.entries];
+                                    if (flushPreDownloaded.size > 0) {
+                                        if (!targetW.preDownloadedByUrl)
+                                            targetW.preDownloadedByUrl = new Map();
+                                        for (const [u, f] of flushPreDownloaded)
+                                            if (!targetW.preDownloadedByUrl.has(u))
+                                                targetW.preDownloadedByUrl.set(u, f);
+                                    }
+                                }
+                                clearTimer(targetW);
+                                targetW.timer = setTimeout(() => void flush(key, targetW), retryMs);
+                                targetW.timer.unref?.();
+                                return;
+                            }
+                            cooldownAt.set(c2cKey, nowMs);
+                            c2cCooldownRollback = {
+                                prev,
+                                restore: () => { if (prev === undefined)
+                                    cooldownAt.delete(c2cKey);
+                                else
+                                    cooldownAt.set(c2cKey, prev); },
+                            };
+                        }
+                    }
                     logger.debug(`[debounce] flush(c2c ${String(base.senderId ?? '')}) ${entries.length}条 → handleInbound`);
                     await handleInbound(merged, manager, config, logger, {
                         aggregated: w.turnDeferred === true,
                         ...(c2cQuote ? { quote: c2cQuote } : {}),
                         ...(downloadedFiles ? { downloadedFiles } : {}),
+                        ...(c2cCooldownRollback ? { qqCooldownRollback: c2cCooldownRollback } : {}),
                         ...(hasForceWake ? { qqInboundForceWake: true } : {}),
                         ...(allSilentOnly ? { qqInboundSilentOnly: true } : {}),
                         ...(silentOnlyReason ? { qqInboundSilentOnlyReason: silentOnlyReason } : {}),
@@ -919,6 +1009,7 @@ onDispose) {
         const key = `${scope}:${peerId}`;
         const fake = {
             kind: scope,
+            ...(scope === 'c2c' ? { peerId } : {}),
             senderId: opts?.senderId || '', // 留空: 历史行渲染成 [资源助手] xxx, 不带难看的 (system)
             senderName: opts?.senderName || '资源助手',
             content: text,
@@ -1032,6 +1123,10 @@ onDispose) {
         catch { /* ignore */ }
         // ② 清掉所有窗口的 timer（`unref` 只保证不吊住进程，到期照样会调旧 flush）
         try {
+            offPeerReset();
+        }
+        catch { /* ignore */ }
+        try {
             for (const w of windows.values())
                 clearTimer(w);
             windows.clear();
@@ -1075,12 +1170,10 @@ onDispose) {
         if (content.startsWith('/'))
             return next();
         const wasMentioned = ctx.state?.mention?.wasMentioned === true;
-        const peerId = kind === 'group'
-            ? (msg.groupOpenid ?? msg.senderId)
-            : msg.senderId;
+        const peerId = peerOfMessage(msg).peerId;
         if (!peerId)
             return next();
-        const key = `${kind}:${String(peerId)}`;
+        const key = `${kind}:${peerId}`;
         const hasPendingWindow = (windows.get(key)?.entries?.length ?? 0) > 0;
         // ★ 2026-12-18：扩展用 caps.setBusySendMode('queue') 让本会话「专注」时，
         //   @ 秒回（mentionDelayed=false）与 silenceSec=0 这两条「立即放行」捷径在 AI 回合进行中也要进窗口排队，
@@ -1146,8 +1239,18 @@ onDispose) {
             const scopeKey = (kind === 'group' ? 'group' : 'c2c');
             const rec = manager.findByPeer(scopeKey, String(peerId));
             const mid = String(msg.messageId ?? '');
-            if (rec && mid)
-                rec.replyTarget = { scope: scopeKey, targetId: String(peerId), msgId: mid };
+            const pref = msg.platformRef && typeof msg.platformRef === 'object'
+                ? msg.platformRef
+                : undefined;
+            // 非 QQ 官方 IM 在忙回合中不篡改当前运行回合的 replyTarget（避免冲掉活跃回复的 quote）
+            if (rec && mid && !(pref && rec.turnDispatched === true)) {
+                rec.replyTarget = {
+                    scope: scopeKey,
+                    targetId: String(peerId),
+                    msgId: mid,
+                    ...(pref ? { platformRef: pref } : {}),
+                };
+            }
         }
         catch { /* ignore */ }
         // 到达日志: 记录"到达本中间件的时刻"+"服务器时间戳", 用于对比官方帧序与真实发送序
@@ -1172,6 +1275,17 @@ onDispose) {
                 ? ctx.state.qqInboundSilentOnlyReason
                 : undefined,
         });
+        // 若上游（如官方 IM 媒体落盘器）已在 state.downloadedFiles 中完成非图片文件落盘，注入窗口缓存供 flush 直接复用
+        const preDl = ctx.state?.downloadedFiles;
+        if (Array.isArray(preDl) && preDl.length > 0) {
+            if (!w.preDownloadedByUrl)
+                w.preDownloadedByUrl = new Map();
+            for (const f of preDl) {
+                if (f && f.downloaded !== false && f.url && f.localPath) {
+                    w.preDownloadedByUrl.set(f.url, f);
+                }
+            }
+        }
         // 2026-10-01: 把上游 quoteRef 解析好的引用存到窗口上（flush 时用）
         const _q = ctx.state.quote;
         if (_q) {

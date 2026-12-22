@@ -56,6 +56,7 @@ import {
   type BotplayExtCardState, type BotplayExtContext, type BotplayExtModule, type BotplayExtLoaded,
 } from './botplay-ext.js';
 import { loadBotplayExtensionModule, safeBotplayFileName } from './extension-store.js';
+import { peerOfMessage } from '../shared/peer-key.js';
 
 /** 拼路径(仅用于展示/取键; 不 resolve, 免得 Windows 大小写/短名差异把缓存键搞散) */
 function joinSafe(dir: string, file: string): string {
@@ -1338,15 +1339,14 @@ export function listBotplayEventsOfNs(ns: string): BotplayEventConfig[] | undefi
   return c ? c.listEvents() : undefined;
 }
 
-/** 会话定位 → ReplyTarget(命令层用; senderId 即触发者) */
+/** 会话定位 → ReplyTarget(命令层用; senderId 即触发者，兼容非 QQ 官方 IM 私聊 peerId !== senderId) */
 export function resolveCommandTarget(
-  cmdCtx: { message?: { kind?: string; groupOpenid?: string; senderId?: string; messageId?: string } },
+  cmdCtx: { message?: { kind?: string; peerId?: string; groupOpenid?: string; senderId?: string; messageId?: string } },
 ): { target: ReplyTarget; triggererId: string } {
   const msg = cmdCtx.message ?? {};
-  const isGroup = msg.kind === 'group';
-  const peerId = isGroup ? (msg.groupOpenid ?? msg.senderId ?? '') : (msg.senderId ?? '');
+  const { scope, peerId } = peerOfMessage(msg);
   return {
-    target: { scope: isGroup ? 'group' : 'c2c', targetId: peerId, msgId: msg.messageId },
+    target: { scope, targetId: peerId, msgId: msg.messageId },
     triggererId: msg.senderId ?? '',
   };
 }

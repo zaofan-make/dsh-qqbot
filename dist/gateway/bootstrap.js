@@ -190,7 +190,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
     // ── 表情包发送闸门单例预初始化(P1): 与图库同 dataDir, 绑定 live config getter ──
     // 配置现读(getter 每次判定取 config.sticker.gates), Web 设置热更新即时生效。
     initStickerGate(stickerDataDir, logger, myNs);
-    bindStickerGates(() => config.sticker.gates);
+    bindStickerGates(() => config.sticker.gates, stickerDataDir);
     const stickerGate = getStickerGate(stickerDataDir, logger, myNs);
     // ── 会话自设定时任务单例预初始化(schedule_timer 工具用) ──
     // 落盘 {cwd}/.qqbot/timers.json; 与图库同策略: 启动早期按 config.cwd 定路径防分裂。
@@ -304,7 +304,7 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                 const info = await llm.resolveModelInfo(provider, model);
                 return info?.inputModalities?.includes('image') === true;
             },
-            saveImage: async (data, mediaType) => {
+            saveImage: async (data, mediaType, callerDataRoot) => {
                 const att = ctx.get('attachments');
                 if (!att?.saveImages)
                     return undefined;
@@ -314,12 +314,12 @@ export async function bootstrapGateway(ctx, agents, config, logger, hooks) {
                 try {
                     const id = ref?.attachmentId;
                     if (id)
-                        noteOurAttachment(id, dataRootOf(config));
+                        noteOurAttachment(id, callerDataRoot || dataRootOf(config));
                 }
                 catch { /* ignore */ }
                 return ref ? { attachment: ref } : undefined;
             },
-        });
+        }, dataRootOf(config));
         try {
             initAggregateRegistry(dataRootOf(config));
         }

@@ -236,7 +236,7 @@ export async function bootstrapGateway(
   // ── 表情包发送闸门单例预初始化(P1): 与图库同 dataDir, 绑定 live config getter ──
   // 配置现读(getter 每次判定取 config.sticker.gates), Web 设置热更新即时生效。
   initStickerGate(stickerDataDir, logger, myNs);
-  bindStickerGates(() => config.sticker.gates);
+  bindStickerGates(() => config.sticker.gates, stickerDataDir);
   const stickerGate = getStickerGate(stickerDataDir, logger, myNs);
 
   // ── 会话自设定时任务单例预初始化(schedule_timer 工具用) ──
@@ -359,7 +359,7 @@ export async function bootstrapGateway(
         const info = await llm.resolveModelInfo(provider, model);
         return info?.inputModalities?.includes('image') === true;
       },
-      saveImage: async (data: Uint8Array, mediaType: string) => {
+      saveImage: async (data: Uint8Array, mediaType: string, callerDataRoot?: string) => {
         const att = ctx.get('attachments') as
           | { saveImages?: (inputs: unknown[]) => Promise<Array<Record<string, unknown>>> }
           | undefined;
@@ -367,10 +367,10 @@ export async function bootstrapGateway(
         const refs = await att.saveImages([{ data, mediaType, name: 'aggregate.jpg' }]);
         const ref = refs?.[0];
         // 登记"这张图是我们插件做的" —— 以后只清理它，绝不误伤别的插件/功能的图片
-        try { const id = (ref as { attachmentId?: string } | undefined)?.attachmentId; if (id) noteOurAttachment(id, dataRootOf(config)); } catch { /* ignore */ }
+        try { const id = (ref as { attachmentId?: string } | undefined)?.attachmentId; if (id) noteOurAttachment(id, callerDataRoot || dataRootOf(config)); } catch { /* ignore */ }
         return ref ? { attachment: ref } : undefined;
       },
-    });
+    }, dataRootOf(config));
     try { initAggregateRegistry(dataRootOf(config)); } catch { /* 台账初始化失败不影响主链 */ }
     logger.info?.('im-qqbot: 已注入图片聚合的模型探测/存图能力');
   } catch { /* 注入失败 = 聚合功能静默不可用，不影响运行 */ }

@@ -167,8 +167,21 @@ export interface ImFormatOptionsLike {
   signal?: AbortSignal;
 }
 
+export interface ImMediaFileItemLike {
+  ref?: { kind?: string; src?: string; name?: string; mime?: string };
+  mime?: string;
+  bytes?: number;
+  skipped?: string;
+  data?: Uint8Array;
+}
+
+export interface ImMediaStoreLike {
+  readFile?(chat: string, id: string, signal?: AbortSignal): Promise<ImMediaFileItemLike>;
+}
+
 export interface ImServiceLike {
   readonly sources?: ImSourcesLike;
+  readonly media?: ImMediaStoreLike;
   send(chat: string, content: SatoriFragmentLike, options?: ImSendOptionsLike): Promise<ImSendResultLike>;
   sendMarkdown(chat: string, text: string, options?: ImSendOptionsLike): Promise<ImSendResultLike>;
   stream?(chat: string, options?: ImSendOptionsLike): Promise<ImMessageStreamLike>;

@@ -21,20 +21,24 @@ export declare function noteOurAttachment(id: string, dataRoot?: string): void;
  * 给了 dataRoot 只看那个实例；没给就看全部实例（附件 id 是内容寻址的，跨实例同名必是同一张图）。
  */
 export declare function isOurAttachment(id: unknown, dataRoot?: string): boolean;
+/** 生成按数据根隔离的图片聚合缓冲键，防止多实例共用同一 groupId 串图 */
+export declare function aggKeyOf(dataRoot: string | undefined, scope: string, peerId: string): string;
 /** 宿主注入：判断当前 agent 走的模型是否支持 image 输入 */
 type ImageProbe = (agent: unknown) => Promise<boolean | undefined>;
-/** 宿主注入：把合成图存成附件 */
-type ImageSaver = (data: Uint8Array, mediaType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif') => Promise<{
+/** 宿主注入：把合成图存成附件（可传调用方 dataRoot 以隔离台账归属） */
+type ImageSaver = (data: Uint8Array, mediaType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif', dataRoot?: string) => Promise<{
     attachment: unknown;
     width?: number;
     height?: number;
 } | undefined>;
-/** bootstrap 装配期注入（每次启动覆盖一次，幂等） */
+/** bootstrap / runner 装配期注入（传 dataRoot 时按实例隔离，互不覆盖） */
 export declare function setImageAggregateHooks(hooks: {
     probeImageInput?: ImageProbe;
     saveImage?: ImageSaver;
-}): void;
-/** 仅单测用：还原全局宿主钩子，避免用例间串味 */
+}, dataRoot?: string): void;
+/** 实例卸载时回收本实例的图片聚合钩子（同时清理已销毁实例占用的模块级默认槽位） */
+export declare function clearImageAggregateHooks(dataRoot: string): void;
+/** 仅单测用：还原全局与实例级宿主钩子，避免用例间串味 */
 export declare function resetImageAggregateHooksForTest(): void;
 /**
  * 把一条消息里的图片塞进环形缓冲。
@@ -86,7 +90,7 @@ export declare function stitchAggImages(items: AggImage[]): Promise<{
 export declare function prepareAggregateBlocks(key: string, agent: unknown, logger?: {
     debug?: (m: string) => void;
     warn?: (m: string) => void;
-}): Promise<{
+}, dataRoot?: string): Promise<{
     blocks: ContentBlock[];
     commit: () => void;
     release: () => void;
@@ -94,6 +98,6 @@ export declare function prepareAggregateBlocks(key: string, agent: unknown, logg
 export declare function buildAggregateBlocks(key: string, agent: unknown, logger?: {
     debug?: (m: string) => void;
     warn?: (m: string) => void;
-}): Promise<ContentBlock[] | undefined>;
+}, dataRoot?: string): Promise<ContentBlock[] | undefined>;
 export {};
 //# sourceMappingURL=image-aggregate.d.ts.map

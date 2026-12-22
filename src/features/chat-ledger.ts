@@ -682,6 +682,8 @@ export function chatLedgerRecorder(dataDir: string) {
     try {
       const msg = ctx.message as {
         kind?: string;
+        peerId?: string;
+        chatName?: string;
         senderId?: string;
         senderName?: string;
         groupOpenid?: string;
@@ -689,32 +691,34 @@ export function chatLedgerRecorder(dataDir: string) {
       };
       const now = Date.now();
       const cleanName = cleanInboundText(msg.senderName).trim() || undefined;
+      const cleanChatName = cleanInboundText(msg.chatName).trim() || undefined;
       const unionGroupId = typeof msg.raw?.union_group_openid === 'string' && msg.raw.union_group_openid.trim()
         ? msg.raw.union_group_openid.trim()
         : undefined;
       const avatar = typeof msg.raw?.author?.avatar === 'string' && msg.raw.author.avatar.trim()
         ? msg.raw.author.avatar.trim()
         : undefined;
-      if (msg.kind === 'group' && msg.groupOpenid) {
+      const gid = msg.groupOpenid || (msg.kind === 'group' ? msg.peerId : undefined);
+      if (msg.kind === 'group' && gid) {
         appendLedger(dataDir, {
           ts: now,
           scope: 'group',
-          id: msg.groupOpenid,
-          name: cleanName,
+          id: gid,
+          name: cleanChatName || cleanName,
           ...(unionGroupId ? { unionGroupId } : {}),
         });
         // 群成员兜底名单(官方成员列表未开放): 每个发言者都记, 禁言面板按群聚合可"选人"
         if (msg.senderId) {
           appendGroupMember(dataDir, {
             ts: now,
-            gid: msg.groupOpenid,
+            gid,
             mid: msg.senderId,
             name: cleanName,
             ...(avatar ? { avatar } : {}),
           });
         }
-      } else if ((msg.kind === 'c2c' || msg.kind === 'direct') && msg.senderId) {
-        appendLedger(dataDir, { ts: now, scope: 'c2c', id: msg.senderId, name: cleanName });
+      } else if ((msg.kind === 'c2c' || msg.kind === 'direct') && (msg.peerId || msg.senderId)) {
+        appendLedger(dataDir, { ts: now, scope: 'c2c', id: msg.peerId || msg.senderId!, name: cleanName || cleanChatName });
       }
     } catch { /* 记录失败不影响主链 */ }
     await next();

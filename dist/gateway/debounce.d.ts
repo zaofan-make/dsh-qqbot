@@ -98,6 +98,10 @@ export declare function debounceLayer(config: ImQQBotConfig, manager: SessionMan
  *   · `windows` 里各窗口的 timer（`unref` 只保证不吊住进程，到期**照样**会调旧 flush 往旧 manager 派发）
  * 注意**不要**动 `cooldownAt`（调用方共享）和 `abortedAt`（模块级共享，多实例共用）。
  */
-onDispose?: (fn: () => void) => void): Middleware;
+onDispose?: (fn: () => void) => void, 
+/** 可选控制句柄：允许上游在 /new 等会话重置时撤销该会话未派发的防抖窗口 */
+onControl?: (ctrl: {
+    clearPeer: (key: string) => void;
+}) => void): Middleware;
 export {};
 //# sourceMappingURL=debounce.d.ts.map

@@ -409,6 +409,23 @@ export class StickerStore {
         catch (err) {
             return { status: 'error', error: err instanceof Error ? err.message : String(err) };
         }
+        let fromUrl = 'jpg';
+        try {
+            fromUrl = extname(new URL(url).pathname).replace(/^\./, '').slice(0, 5) || 'jpg';
+        }
+        catch { /* ignore */ }
+        return this.captureBuffer(buf, input, contentType, fromUrl);
+    }
+    /**
+     * 直接从内存 Buffer 收藏一张图（供官方 IM `ctx.im.media.readFile` 与 `capture(url)` 共享同一套魔数校验/SHA1/dHash/原子落盘）。
+     */
+    async captureBuffer(buf, input, contentType, fallbackExt = 'jpg') {
+        if (!buf || buf.length === 0) {
+            return { status: 'error', error: 'empty image buffer' };
+        }
+        if (buf.length > MAX_IMAGE_BYTES) {
+            return { status: 'error', error: `Image exceeds 10MB (${buf.length})` };
+        }
         // 魔数校验：非图片(误收的语音/视频/未知)直接拒，不入库
         if (!isImageBuffer(buf)) {
             return { status: 'error', error: 'not an image (magic bytes mismatch)' };
@@ -422,9 +439,9 @@ export class StickerStore {
             this.save();
             return { status: 'dup', id };
         }
-        const fromUrl = extname(new URL(url).pathname).replace(/^\./, '').slice(0, 5) || 'jpg';
-        // ★ 2026-11-13（issue #47）：**真实字节优先**，content_type / URL 后缀只做兜底。
-        const ext = extFromMagic(buf) ?? ((contentType && MIME_EXT[contentType.toLowerCase()]) || fromUrl);
+        // ★ 2026-11-13（issue #47）：**真实字节优先**，content_type / 文件后缀只做兜底。
+        const safeFallback = String(fallbackExt || 'jpg').replace(/[^a-z0-9]/gi, '').slice(0, 5) || 'jpg';
+        const ext = extFromMagic(buf) ?? ((contentType && MIME_EXT[contentType.toLowerCase()]) || safeFallback);
         const meta = {
             id,
             layer: 'candidate',

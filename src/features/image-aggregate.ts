@@ -14,7 +14,7 @@
  *   改为随图附一句文字说明，模型照样知道每格是谁发的。
  */
 import { existsSync, readFileSync, writeFileSync, openSync, readSync, closeSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { ContentBlock } from '@deepseek-ai/dsh-llm';
 
 /**
@@ -138,24 +138,88 @@ export function isOurAttachment(id: unknown, dataRoot?: string): boolean {
   return false;
 }
 
+/** 生成按数据根隔离的图片聚合缓冲键，防止多实例共用同一 groupId 串图 */
+export function aggKeyOf(dataRoot: string | undefined, scope: string, peerId: string): string {
+  const dr = String(dataRoot ?? '').trim();
+  return dr ? `${resolve(dr)}::${scope}:${peerId}` : `${scope}:${peerId}`;
+}
+
 /** 宿主注入：判断当前 agent 走的模型是否支持 image 输入 */
 type ImageProbe = (agent: unknown) => Promise<boolean | undefined>;
-/** 宿主注入：把合成图存成附件 */
-type ImageSaver = (data: Uint8Array, mediaType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif') => Promise<{ attachment: unknown; width?: number; height?: number } | undefined>;
+/** 宿主注入：把合成图存成附件（可传调用方 dataRoot 以隔离台账归属） */
+type ImageSaver = (
+  data: Uint8Array,
+  mediaType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif',
+  dataRoot?: string,
+) => Promise<{ attachment: unknown; width?: number; height?: number } | undefined>;
 
 let probeImageInput: ImageProbe | undefined;
 let saveImage: ImageSaver | undefined;
+const hooksByDataRoot = new Map<string, { probeImageInput?: ImageProbe; saveImage?: ImageSaver }>();
 
-/** bootstrap 装配期注入（每次启动覆盖一次，幂等） */
-export function setImageAggregateHooks(hooks: { probeImageInput?: ImageProbe; saveImage?: ImageSaver }): void {
+/** bootstrap / runner 装配期注入（传 dataRoot 时按实例隔离，互不覆盖） */
+export function setImageAggregateHooks(
+  hooks: { probeImageInput?: ImageProbe; saveImage?: ImageSaver },
+  dataRoot?: string,
+): void {
+  if (dataRoot && String(dataRoot).trim()) {
+    const key = resolve(dataRoot);
+    const prev = hooksByDataRoot.get(key) ?? {};
+    hooksByDataRoot.set(key, {
+      probeImageInput: hooks.probeImageInput ?? prev.probeImageInput,
+      saveImage: hooks.saveImage ?? prev.saveImage,
+    });
+    if (!probeImageInput && hooks.probeImageInput) probeImageInput = hooks.probeImageInput;
+    if (!saveImage && hooks.saveImage) saveImage = hooks.saveImage;
+    return;
+  }
   if (hooks.probeImageInput) probeImageInput = hooks.probeImageInput;
   if (hooks.saveImage) saveImage = hooks.saveImage;
 }
 
-/** 仅单测用：还原全局宿主钩子，避免用例间串味 */
+/** 实例卸载时回收本实例的图片聚合钩子（同时清理已销毁实例占用的模块级默认槽位） */
+export function clearImageAggregateHooks(dataRoot: string): void {
+  if (!dataRoot) return;
+  const key = resolve(dataRoot);
+  const removed = hooksByDataRoot.get(key);
+  hooksByDataRoot.delete(key);
+  if (removed) {
+    if (removed.probeImageInput && probeImageInput === removed.probeImageInput) {
+      let nextProbe: ImageProbe | undefined;
+      for (const h of hooksByDataRoot.values()) {
+        if (h.probeImageInput) { nextProbe = h.probeImageInput; break; }
+      }
+      probeImageInput = nextProbe;
+    }
+    if (removed.saveImage && saveImage === removed.saveImage) {
+      let nextSave: ImageSaver | undefined;
+      for (const h of hooksByDataRoot.values()) {
+        if (h.saveImage) { nextSave = h.saveImage; break; }
+      }
+      saveImage = nextSave;
+    }
+  }
+}
+
+function resolveHooks(dataRoot?: string): { probe?: ImageProbe; save?: ImageSaver } {
+  const dr = String(dataRoot ?? '').trim();
+  if (dr) {
+    const scoped = hooksByDataRoot.get(resolve(dr));
+    if (scoped) {
+      return {
+        probe: scoped.probeImageInput ?? probeImageInput,
+        save: scoped.saveImage ?? saveImage,
+      };
+    }
+  }
+  return { probe: probeImageInput, save: saveImage };
+}
+
+/** 仅单测用：还原全局与实例级宿主钩子，避免用例间串味 */
 export function resetImageAggregateHooksForTest(): void {
   probeImageInput = undefined;
   saveImage = undefined;
+  hooksByDataRoot.clear();
 }
 
 /** 取某会话的缓冲（没有就建） */
@@ -297,10 +361,12 @@ export async function prepareAggregateBlocks(
   key: string,
   agent: unknown,
   logger?: { debug?: (m: string) => void; warn?: (m: string) => void },
+  dataRoot?: string,
 ): Promise<{ blocks: ContentBlock[]; commit: () => void; release: () => void } | undefined> {
   const items = pendingAggImages(key);
   if (items.length === 0) return undefined;
-  if (!probeImageInput || !saveImage) {
+  const { probe, save } = resolveHooks(dataRoot);
+  if (!probe || !save) {
     logger?.debug?.('[图片聚合] 宿主钩子没注入（没重启 dsh？），跳过');
     return undefined;
   }
@@ -315,7 +381,7 @@ export async function prepareAggregateBlocks(
 
   let capable: boolean | undefined;
   try {
-    capable = await probeImageInput(agent);
+    capable = await probe(agent);
   } catch (e) {
     releaseAll();
     logger?.debug?.(`[图片聚合] 模型能力探测失败，跳过: ${e instanceof Error ? e.message : String(e)}`);
@@ -327,17 +393,41 @@ export async function prepareAggregateBlocks(
     return undefined;
   }
 
-  // ── 只有 1 张：直接原图入库，不拼 ──
+  // ── 只有 1 张：直接原图入库，不拼（BMP 先转码 JPEG，避免带错误 image/jpeg MIME 发送原始 BMP 字节） ──
   if (items.length === 1) {
     const one = items[0]!;
     try {
-      const buf = readFileSync(one.path);
-      if (buf.length === 0) {
+      const rawBuf = readFileSync(one.path);
+      if (rawBuf.length === 0) {
         releaseAll();
         return undefined;
       }
-      const mt = mediaTypeOf(one.path);
-      const saved = await saveImage(new Uint8Array(buf), mt);
+      const isBmp = (rawBuf.length >= 2 && rawBuf[0] === 0x42 && rawBuf[1] === 0x4d)
+        || one.path.toLowerCase().endsWith('.bmp');
+      let outData: Uint8Array;
+      let mt: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
+      if (isBmp) {
+        const mod = await loadJimp();
+        if (!mod?.Jimp) {
+          releaseAll();
+          logger?.debug?.('[图片聚合] 单张 BMP 需要 jimp 转码但 jimp 不可用，跳过');
+          return undefined;
+        }
+        const img = await mod.Jimp.read(rawBuf) as unknown as {
+          getBuffer?: (mime: 'image/jpeg', o?: { quality?: number }) => Promise<Buffer>;
+        };
+        if (typeof img.getBuffer !== 'function') {
+          releaseAll();
+          return undefined;
+        }
+        const jpgBuf = await img.getBuffer('image/jpeg', { quality: 85 });
+        outData = new Uint8Array(jpgBuf);
+        mt = 'image/jpeg';
+      } else {
+        outData = new Uint8Array(rawBuf);
+        mt = mediaTypeOf(one.path);
+      }
+      const saved = await save(outData, mt, dataRoot);
       if (!saved || !saved.attachment) {
         releaseAll();
         return undefined;
@@ -383,7 +473,7 @@ export async function prepareAggregateBlocks(
 
   let saved: { attachment: unknown } | undefined;
   try {
-    saved = await saveImage(stitched.data, 'image/jpeg');
+    saved = await save(stitched.data, 'image/jpeg', dataRoot);
   } catch (e) {
     releaseAll();
     logger?.warn?.(`[图片聚合] 存图失败，跳过: ${e instanceof Error ? e.message : String(e)}`);
@@ -422,8 +512,13 @@ export async function prepareAggregateBlocks(
   };
 }
 
-export async function buildAggregateBlocks(key: string, agent: unknown, logger?: { debug?: (m: string) => void; warn?: (m: string) => void }): Promise<ContentBlock[] | undefined> {
-  const prep = await prepareAggregateBlocks(key, agent, logger);
+export async function buildAggregateBlocks(
+  key: string,
+  agent: unknown,
+  logger?: { debug?: (m: string) => void; warn?: (m: string) => void },
+  dataRoot?: string,
+): Promise<ContentBlock[] | undefined> {
+  const prep = await prepareAggregateBlocks(key, agent, logger, dataRoot);
   if (!prep) return undefined;
   prep.commit();
   return prep.blocks;
