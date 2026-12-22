@@ -28,13 +28,19 @@ export interface PeerKeySource {
   kind?: string;
   groupOpenid?: string;
   senderId?: string;
+  /** 可选：非 QQ 平台（如飞书 oc_xxx / Telegram chat_id / Discord channel_id）显式会话 ID，优先于 senderId */
+  peerId?: string;
 }
 
 /**
  * 推出 `{ scope, peerId }`；拿不到任何标识时 `peerId` 是空串（调用方自己 fail-closed）。
+ * - QQ 消息不填 `m.peerId`，行为与历史口径 100% 一致（group: groupOpenid||senderId；c2c: senderId）。
+ * - 官方 IM 平台填 `m.peerId`（chat.id），使私聊会话键与真实发言者 `senderId` 自然解耦。
  */
 export function peerOfMessage(m: PeerKeySource | undefined): { scope: 'group' | 'c2c'; peerId: string } {
   const isGroup = m?.kind === 'group';
+  const explicit = typeof m?.peerId === 'string' ? m.peerId.trim() : '';
+  if (explicit) return { scope: isGroup ? 'group' : 'c2c', peerId: explicit };
   const raw = isGroup ? (m?.groupOpenid || m?.senderId) : m?.senderId;
   return { scope: isGroup ? 'group' : 'c2c', peerId: String(raw ?? '') };
 }

@@ -422,6 +422,9 @@ export async function handleInbound(
     scope,
     targetId: peerId,
     msgId: msg.messageId,
+    ...(msg.platformRef && typeof msg.platformRef === 'object'
+      ? { platformRef: msg.platformRef as Record<string, unknown> }
+      : {}),
   };
 
   // 2026-11-15：消息历史台账已搬到 middleware/attribution.ts（debounce **之前**）——
@@ -1880,6 +1883,7 @@ function buildUserContent(msg: ProcessedMessage, state: MiddlewareState, logger:
  * 任何失败 → undefined(调用方当"判不了"处理, 绝不拦消息)。
  */
 async function fetchImageBuffer(url: string, maxBytes = 5 * 1024 * 1024): Promise<Buffer | undefined> {
+  if (!/^https:\/\//i.test(String(url ?? '').trim())) return undefined;
   try {
     const https = await import('node:https');
     return await new Promise<Buffer | undefined>((resolve) => {

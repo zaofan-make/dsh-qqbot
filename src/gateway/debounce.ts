@@ -42,6 +42,7 @@ import { pushAggImage } from '../features/image-aggregate.js';
 import { applyInjectRules } from '../transport/inject-rules.js';
 import { appendFileSync } from 'node:fs';
 import { stripLeadingMentions } from '../shared/mention-clean.js';
+import { peerOfMessage } from '../shared/peer-key.js';
 import { join } from 'node:path';
 
 /** 运行时可配字段(全部可缺省, 缺省回落默认值) */
@@ -401,8 +402,9 @@ function interjectBatch(
   try {
     if (agg?.enabled) {
       for (const e of entries) {
-        const m = e.msg as { kind?: unknown; groupOpenid?: unknown; senderId?: unknown; senderName?: unknown; attachments?: unknown };
-        const key = m.kind === 'group' ? `group:${String(m.groupOpenid ?? '')}` : `c2c:${String(m.senderId ?? '')}`;
+        const m = e.msg as { kind?: string; peerId?: string; groupOpenid?: string; senderId?: string; senderName?: string; attachments?: unknown };
+        const pInfo = peerOfMessage(m);
+        const key = `${pInfo.scope}:${pInfo.peerId}`;
         const by = String(m.senderName || m.senderId || '某人');
         const atts = Array.isArray(m.attachments) ? m.attachments : [];
         for (const raw of atts) {
@@ -581,9 +583,7 @@ export function debounceLayer(
     //    不派发不入站 —— 无时间限制, 必须等 turn/end(record.turnActive=false)后窗口才批量 flush;
     //    只受条数约束(窗口防御上限 + maxMsgs 攒满尝试派发)。──
     {
-      const recPeer = fKind === 'group'
-        ? String(f0.msg.groupOpenid ?? f0.msg.senderId ?? '')
-        : String(f0.msg.senderId ?? '');
+      const recPeer = peerOfMessage(f0.msg as { kind?: string; peerId?: string; groupOpenid?: string; senderId?: string }).peerId;
       if (recPeer) {
         const busyRec = manager.findByPeer(fKind === 'group' ? 'group' : 'c2c', recPeer);
         // ★ 2026-12-06（fork 移植）：判忙之前先自愈 —— `turn/end` 一旦丢了（`/new` fork 是最典型的
@@ -728,7 +728,7 @@ export function debounceLayer(
           const cached = a.url ? flushPreDownloaded.get(a.url) : undefined;
           if (cached && cached.downloaded !== false && cached.localPath && existsSync(cached.localPath)) {
             reused.push(cached);
-          } else {
+          } else if (a.url && /^https?:\/\//i.test(String(a.url).trim())) {
             need.push(a);
           }
         }
@@ -751,9 +751,7 @@ export function debounceLayer(
       const requeueSilentIfBusy = (): boolean => {
         if (!allSilentOnly) return false;
         const recScope: 'group' | 'c2c' = kind === 'group' ? 'group' : 'c2c';
-        const recPeer2 = kind === 'group'
-          ? String(trigger.msg.groupOpenid ?? trigger.msg.senderId ?? '')
-          : String(trigger.msg.senderId ?? '');
+        const recPeer2 = peerOfMessage(trigger.msg as { kind?: string; peerId?: string; groupOpenid?: string; senderId?: string }).peerId;
         if (!recPeer2) return false;
         const busyNow = manager.findByPeer(recScope, recPeer2);
         if (busyNow) healStuckTurn(busyNow);
@@ -1013,6 +1011,7 @@ export function debounceLayer(
     const key = `${scope}:${peerId}`;
     const fake: Record<string, unknown> = {
       kind: scope,
+      ...(scope === 'c2c' ? { peerId } : {}),
       senderId: opts?.senderId || '', // 留空: 历史行渲染成 [资源助手] xxx, 不带难看的 (system)
       senderName: opts?.senderName || '资源助手',
       content: text,
@@ -1159,11 +1158,9 @@ export function debounceLayer(
     const wasMentioned =
       (ctx.state as { mention?: { wasMentioned?: boolean } })?.mention?.wasMentioned === true;
 
-    const peerId = kind === 'group'
-      ? (msg.groupOpenid ?? msg.senderId)
-      : msg.senderId;
+    const peerId = peerOfMessage(msg as { kind?: string; peerId?: string; groupOpenid?: string; senderId?: string }).peerId;
     if (!peerId) return next();
-    const key = `${kind}:${String(peerId)}`;
+    const key = `${kind}:${peerId}`;
     const hasPendingWindow = (windows.get(key)?.entries?.length ?? 0) > 0;
 
     // ★ 2026-12-18：扩展用 caps.setBusySendMode('queue') 让本会话「专注」时，
@@ -1223,10 +1220,21 @@ export function debounceLayer(
     try {
       const scopeKey = (kind === 'group' ? 'group' : 'c2c') as 'group' | 'c2c';
       const rec = manager.findByPeer(scopeKey, String(peerId)) as
-        | { replyTarget?: { scope: string; targetId: string; msgId?: string } }
+        | { turnDispatched?: boolean; replyTarget?: { scope: string; targetId: string; msgId?: string; platformRef?: Record<string, unknown> } }
         | undefined;
       const mid = String(msg.messageId ?? '');
-      if (rec && mid) rec.replyTarget = { scope: scopeKey, targetId: String(peerId), msgId: mid };
+      const pref = msg.platformRef && typeof msg.platformRef === 'object'
+        ? (msg.platformRef as Record<string, unknown>)
+        : undefined;
+      // 非 QQ 官方 IM 在忙回合中不篡改当前运行回合的 replyTarget（避免冲掉活跃回复的 quote）
+      if (rec && mid && !(pref && rec.turnDispatched === true)) {
+        rec.replyTarget = {
+          scope: scopeKey,
+          targetId: String(peerId),
+          msgId: mid,
+          ...(pref ? { platformRef: pref } : {}),
+        };
+      }
     } catch { /* ignore */ }
     // 到达日志: 记录"到达本中间件的时刻"+"服务器时间戳", 用于对比官方帧序与真实发送序
     dbg(`arrive key=${key} at=${arrivedAt} ts=${String(msg.timestamp ?? '')} parsedTs=${ts} id=${String(msg.messageId ?? '').slice(0, 14)} mention=${wasMentioned} content=${JSON.stringify(content.slice(0, 30))}`);
@@ -1249,6 +1257,16 @@ export function debounceLayer(
         ? (ctx.state as { qqInboundSilentOnlyReason: string }).qqInboundSilentOnlyReason
         : undefined,
     });
+    // 若上游（如官方 IM 媒体落盘器）已在 state.downloadedFiles 中完成非图片文件落盘，注入窗口缓存供 flush 直接复用
+    const preDl = (ctx.state as { downloadedFiles?: DownloadedFile[] } | undefined)?.downloadedFiles;
+    if (Array.isArray(preDl) && preDl.length > 0) {
+      if (!w.preDownloadedByUrl) w.preDownloadedByUrl = new Map();
+      for (const f of preDl) {
+        if (f && f.downloaded !== false && f.url && f.localPath) {
+          w.preDownloadedByUrl.set(f.url, f);
+        }
+      }
+    }
     // 2026-10-01: 把上游 quoteRef 解析好的引用存到窗口上（flush 时用）
     const _q = (ctx.state as { quote?: unknown }).quote;
     if (_q) {

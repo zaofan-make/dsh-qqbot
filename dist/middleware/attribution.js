@@ -31,6 +31,7 @@ import { dataRootOf } from '../gateway/data-root.js';
 import { appendMsgHistory, findSenderByQuote } from '../features/msg-history.js';
 import { c2cNameOf } from '../features/c2c-name.js';
 import { md5OfFilename } from '../shared/quote-match.js';
+import { peerOfMessage } from '../shared/peer-key.js';
 /**
  * 把一条入站消息归类成历史台账要的 `{k, x, f}`。
  *
@@ -71,9 +72,7 @@ export function attributionLedger(config, logger) {
         try {
             const msg = ctx.message;
             const kind = String(msg.kind ?? '');
-            const peerId = kind === 'group'
-                ? String(msg.groupOpenid ?? '')
-                : String(msg.senderId ?? '');
+            const { peerId } = peerOfMessage(msg);
             if (peerId && (kind === 'group' || kind === 'c2c')) {
                 const q = ctx.state.quote;
                 // 只在"还没有发送者"的时候才查 —— SDK 真给了就不覆盖。
@@ -138,9 +137,7 @@ export function historyRecorder(config, logger) {
         try {
             const msg = ctx.message;
             const kind = String(msg.kind ?? '');
-            const peerId = kind === 'group'
-                ? String(msg.groupOpenid ?? '')
-                : String(msg.senderId ?? '');
+            const { peerId } = peerOfMessage(msg);
             if (peerId && (kind === 'group' || kind === 'c2c')) {
                 const h = classifyForHistory(msg);
                 appendMsgHistory(kind, peerId, {

@@ -128,6 +128,14 @@ export declare class StickerStore {
         id?: string;
         error?: string;
     }>;
+    /**
+     * 直接从内存 Buffer 收藏一张图（供官方 IM `ctx.im.media.readFile` 与 `capture(url)` 共享同一套魔数校验/SHA1/dHash/原子落盘）。
+     */
+    captureBuffer(buf: Buffer, input: CaptureInput, contentType?: string, fallbackExt?: string): Promise<{
+        status: 'new' | 'dup' | 'error';
+        id?: string;
+        error?: string;
+    }>;
     /** 安全下载：仅 HTTPS + SSRF + 上限 + 超时 */
     private download;
     /** 从本地已有文件入库（后续升级/负样本用） */

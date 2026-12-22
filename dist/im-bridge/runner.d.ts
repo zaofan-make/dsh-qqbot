@@ -1,11 +1,13 @@
 /**
- * 单个被认领官方 IM 机器人的 P0 运行时：
+ * 单个被认领官方 IM 机器人的 P1 全能力运行时（多平台通用：飞书 / Telegram / Discord / Slack / 钉钉 / 企业微信等）：
  * - 独立 per-chat `SessionManager`（sessionKey = `im:{platform}:{selfId}:{scope}:{peerId}`）
- * - 独立 `dataRoot`（避免与 QQ 实例共享 `model-prefs.json` 导致跨实例误判与 `pre-step` 串台）
- * - 显式设定 `outboundMode: 'adaptive'`、`webTurnSilent: false`（绝不盲目继承抢占 QQ 实例的 `silent`/`nothink`！）
- * - 优先读取官方 `imConnector` 对应 bot 的 `access.dispatch.{cwd, agentPreset, provider, model}`
- * - 复用 `createOutboundHandler` 自动出站（正文 + `[MEDIA:...|localPath]` + 本地 markdown 图片 → `file://`）
- * - 内置斜杠命令（`/help` / `/new` / `/status` / `/stop` / `/im-send-file`），压赢 `im-session-commands`
+ * - 独立 `dataRoot`（默认 `<cwd>/dshqqbot-im/<platform>-<selfId>`，防共享工作区撞 QQ 数据根）
+ * - 共享 P1 平台无关业务管线（`createOfficialImPipeline`）：
+ *   · 入站媒体本地落盘（StickerStore 表情包自动收藏 + `image-aggregate` 拼图 + 非图片文件 `downloadedFiles`）
+ *   · 防抖聚合（`debounceLayer`）+ 忙回合 `queue`/`interject` + 群冷却（含未回复自动回滚）
+ *   · 消息价值评分（`bge-small-zh`）+ 好感度/熟识度 + 群友小传 + 自定义提醒 + 无上下文分段压缩
+ *   · 全套入站/出站/唤醒/命令扩展 + 内置斜杠命令（按平台屏蔽 QQ 专属 `/panel`）+ 定时唤醒调度器
+ * - 复用 `createOutboundHandler` 自动出站（正文 + `[MEDIA:...|localPath]` + 本地 markdown 图片 → `data:`/`file://`）
  * - `/im-send-file` 严格 fail-closed（仅在显式开启开关且官方 bot.owner / DSH_QQBOT_IM_OWNERS 命中时放行）
  */
 import type { Context } from '@deepseek-ai/cordis';
@@ -22,16 +24,17 @@ export interface ClaimedBotRuntimeOptions {
     platform: string;
     selfId: string;
     label?: string;
-    /** 官方 imConnector 记录的创建者平台 userId（如飞书 ou_xxx），用于 fail-closed 鉴权 */
+    /** 官方 imConnector 登记的主人 ID（仅用于 `/im-send-file` 等高危调试命令鉴权） */
     owner?: string;
-    /** 官方 imConnector 记录的 dispatch 配置（cwd / agentPreset / provider / model） */
+    /** 官方 imConnector 登记的 dispatch 偏好（优先 cwd / preset / provider / model） */
     dispatch?: ImConnectorDispatchLike;
+    /** 群聊是否要求 @（默认 true，可通过 DSH_QQBOT_IM_REQUIRE_MENTION=0 关闭） */
+    requireMention?: boolean;
+    /** true = 本实例是账号页独立认领的一等官方 IM 账号，遵从自身 settingsNs/outboundMode/requireMention/dataRoot */
+    ownedByInstance?: boolean;
     getIm: () => ImServiceLike | undefined;
     getFallbackBot?: () => ImCoreBotLike | undefined;
     logger: Logger;
-    requireMention?: boolean;
-    /** true = 本运行体本身就是独立一等 `transport: 'official-im'` 账号，直接使用自身 settingsNs/cwd/dataRoot/outboundMode/requireMention */
-    ownedByInstance?: boolean;
     env?: NodeJS.ProcessEnv;
 }
 export declare class ClaimedBotRuntime {
@@ -47,19 +50,17 @@ export declare class ClaimedBotRuntime {
     private readonly allowSendFileCmd;
     private readonly getIm;
     private readonly logger;
+    private readonly pipeline;
     private readonly seenMessages;
     private readonly peerChains;
-    /** 冷会话尚未写入 system/message 头部或 append 失败时，暂存 nothink 期间的未写入摘要（不唤醒模型、不丢消息） */
-    private readonly pendingSilentByPeer;
     private readonly disposers;
+    private stopScheduler;
     private disposed;
     constructor(opts: ClaimedBotRuntimeOptions);
     /** 一等官方账号热更新：设置页保存可热改项后同步到运行中的 botConfig */
     syncLiveConfig(live: ImQQBotConfig): void;
     /** 按账号访问策略校验入站消息（通用跨平台：私聊同时匹配 senderId 与 peerId，群聊匹配 peerId） */
     private isAccessAllowed;
-    /** 构建标准化的 ReplyTarget（附带官方 platformRef） */
-    private buildReplyTarget;
     /** 入站消息幂等去重（防止 dsh-im 恢复重投或双路重复触发） */
     private markSeen;
     private unmarkSeen;
@@ -68,10 +69,6 @@ export declare class ClaimedBotRuntime {
         handled: boolean;
         reason?: string;
     }>;
-    private processEnvelopeSerial;
-    private tryHandleCommand;
-    private enqueuePendingSilent;
-    private buildUserBlocks;
     dispose(): Promise<void>;
 }
 //# sourceMappingURL=runner.d.ts.map

@@ -6336,3 +6336,81 @@ getAll(scope) {
   - 新版插件：`whale-choice-suggest` 声明 `export const order = -10` 先剥 `[建议]` 标记再挂槽位并 `return next()`，`poke`（默认 `order = 0`）按干净正文选情绪挂键盘并 `return next()`，与 TTS / 表情包等任意扩展和平共存；
   - 旧版插件：自动回退 `globalThis[Symbol.for('im-qqbot.card-decorators')]` 协作与独立发气泡兜底（混装「新版建议 + 旧版情绪按钮」时，旧钩子直接复用已挂好的 `ctx.decorations.suggestPrompt`，避免重复调 API）。
 - **上架市场仓库清点**：去除默认提示词/简介中的个人机器人硬编码名称，配 4:3 封面图，跑 `node scripts/build-index.mjs` 与 `node scripts/check-packs.mjs` 校验后再推 `main`。
+
+
+---
+
+## §56 官方 IM 接管（P0 + P1）架构、多平台扩展与维护踩坑指南（2026-12-22）
+
+> 适用范围：通过 DSH `0.3.x` 官方 `@deepseek-ai/dsh-im` + `@deepseek-ai/dsh-im-connector` 接管飞书 / Telegram / Discord / Slack / 钉钉 / 企业微信等任意官方 IM 连接器机器人，同时保持对 DSH `0.2.x` 与自研 QQ SDK 实例 100% 向下兼容。
+
+### 56.1 核心模块地图（零硬依赖原则）
+
+**第一铁律**：本插件**严禁静态 `import` 任何 `@deepseek-ai/dsh-im*` / `@deepseek-ai/cordis-plugin-im-*` 实验性包**——全部通过 `rootOf(ctx).get('im' | 'imConnector')` 与 `rootOf(ctx).on('im/message', ..., { prepend: true })` 做运行时鸭子类型探测，确保 DSH `0.2.x` 与未装 IM 套件的环境零报错启动。
+
+| 模块 | 职责 |
+|---|---|
+| `src/im-bridge/types.ts` | 鸭子类型接口、`OfficialPlatformProfile` / `getOfficialPlatformProfile()`（多平台表驱动档案）、`formatOfficialDataSubdir()`（默认隔离数据根单一真源） |
+| `src/im-bridge/envelope.ts` | `fromImMessageEvent()`（`dsh-im` 主路径）与 `fromSatoriSession()`（`im-core@5` 回退）共用 `collectBotMentionHints()`，统一抽出 `InboundEnvelope` |
+| `src/im-bridge/media.ts` | **P1 入站媒体落盘器**：经 `ctx.im.media.readFile(chatKey, '#seq.index')` 拉取原始字节 → 图片进 `StickerStore.captureBuffer()` 或 `<dataRoot>/.qqbot/attachments/im/` + `rememberImagePath()`；非图片文件进 `downloadedFiles` |
+| `src/im-bridge/pipeline.ts` | **P1 平台无关业务管线**：串联 `attributionLedger` → `historyRecorder` → `onInbound` → `mediaHistoryBuffer` → `stickerActivityRecorder` + `chatLedgerRecorder` → `@` 门控 → `onDecide` → `debounceLayer` → 统一斜杠命令（过滤 QQ 专属 `/panel`）→ 群冷却（带 `qqCooldownRollback`）→ `handleInbound`（价值评分 / 熟识度好感度 / 小传 / 提醒 / 图片聚合 / 无上下文 / `onWake`） |
+| `src/im-bridge/sender.ts` | `OfficialImSender`：封装 `ctx.im.sendMarkdown` / `ctx.im.send` / `ctx.im.stream`，`<=10MB` 本地媒体异步转 `data:<mime>;base64,...` + 魔数嗅探，`ImSendResult.status` 严格核验与分平台引用失效重试 |
+| `src/im-bridge/runner.ts` | `ClaimedBotRuntime`：单机器人独立 `SessionManager`（`im:<platform>:<selfId>:<scope>:<peerId>`）、隔离 `dataRoot`、图库/闸门/定时/无上下文/历史/图片聚合钩子装配、`createOutboundHandler`、定时唤醒调度器与全量 `dispose()` |
+| `src/im-bridge/hook.ts` | `RootImBridgeCoordinator`（同 root 多实例协调器）、`activeQqAppIdsByRoot`（零开销 QQ 碰撞登记表）、`im/message` 置顶截胡 + `loader.await` 重排抢位、在线态同步 |
+| `settings-host.js` | `GET /official-im/list`、`POST /official-im/claim`、`/accounts/save` 同号 409 拦截、`defaultOfficialDataRootOf()`、`groupClientOf()` 屏蔽 `official-im` |
+| `client/qqbot-settings.js` | 账号页扫描认领弹窗（增量合并 + `claimSeqRef`）、`OFFICIAL_PLAT_SHORT` 展示名映射、`sessionKeyPrefixForAcct()` 统一 Dock 单会话键、隐藏 QQ 专属页签（指令面板/群管/禁言） |
+
+### 56.2 接入新官方 IM 平台（Telegram / Discord / Slack / 钉钉 / 企业微信等）维护清单
+
+新增平台**不需要改动任何入站/防抖/冷却/评分/出站业务分支**，只需按序核对 3 处声明表：
+
+1. **`src/im-bridge/types.ts` → `PLATFORM_PROFILES`**：补一条平台档案（`displayName`、`voiceNativeExts` 原生语音白名单——空数组表示音频一律降级为 `file`、`quoteErrorPatterns` 平台专属「原消息已撤回/删除」错误码）。未知新平台自动走通用兜底，但查表**必须坚持 `Object.prototype.hasOwnProperty.call`** 防 `__proto__`/`constructor` 原型污染。
+2. **`client/qqbot-settings.js` → `OFFICIAL_PLAT_SHORT` / `formatOfficialPlatLabel()`**：补一行中文/通用简称即可，设置页、账号页、认领弹窗和 Dock 顶栏自动生效；单会话键由 `sessionKeyPrefixForAcct()` 统一按 `platform === 'qq' ? 'qqbot:<id>' : 'im:<platform>:<id>'` 生成，与 `SessionManager.sessionKeyForPeer()` 保持逐字符一致。
+3. **通用 ID 识别（按需）**：若新平台的用户/群 ID 有特殊前缀，检查 `src/channel-tools.ts`（`people_memo`）和 `src/features/qq-user-questions.ts`（`looksLikeOpenid`）的兼容正则。
+
+### 56.3 实战与多轮复审踩过的 10 大硬坑（血泪铁律，改前必读）
+
+1. **`im-session-commands` 抢位**：官方内置命令插件也以 `{ prepend: true }` 挂在 `im/message` 队首；若它晚于本插件加载，`/new`/`/help`/`/status` 会被官方截走并回「这个聊天还没有会话」。**解法**：`hook.ts` 在 `loader.await` / `ready` 后调一次 `rePrepend()` 重新抢回队首，并在 `rePrepend()` 内同步在线态。
+2. **QQ 同号双连互踢必须覆盖 4 条路径**：
+   - 普通自研 QQ 实例即使没配 `officialImClaims`（走快路径）也必须登记进 `activeQqAppIdsByRoot`；
+   - 活跃 QQ `appId` 的登记/注销所有权完全收归 `src/index.ts` 的 `tryStartGateway()` / `gatewayDispose`（初始快路径传 `activeQqAppIds: []`），避免设置页热换 `appId` 后旧号残留在碰撞表里误拦认领；
+   - `settings-host.js` 必须用 `resolveQqAppIdForCollision()` 展开 `__FROM_ENV__` 与 `process.env.*`；
+   - `GET /official-im/list`、`POST /official-im/claim`、**以及 `POST /accounts/save`** 三处全检（防「先停 QQ 认领官方 QQ，再回账号页把自研 QQ 勾选启用」绕过）。
+3. **共享工作区 `cwd` 的 `dataRoot` 四重串台与残留槽位继承**：
+   - QQ 和飞书共用工作区目录时，绝不能都落 `<cwd>/dshqqbot`（会引发 `registerOutboundOwner` 覆盖、`known-chats.jsonl` 混写、`scheduleWarmup` 串建会话、`PrefsStore` 并发覆写四重串台）。
+   - 未显式配 `dataRoot` 时，`settings-host.js`（`GET /accounts`、`POST /official-im/claim`、`nsBot()`）与 `src/im-bridge/runner.ts` **四处必须统一推导为 `<cwd>/dshqqbot-im/<platform>-<selfId>`**（与 `formatOfficialDataSubdir()` 逐字符一致）。
+   - `POST /official-im/claim` 必须在调用 `saveInstances()` **之前**读取 `prevOwnBeforeSave` 判定 `sameBot = prevOwnBeforeSave.officialSatoriId === satoriId`；`isOccupiedByOtherBot` 只要磁盘非空且 `officialSatoriId !== satoriId` 就顺延编号，彻底杜绝删号后换新号继承旧 `silent` / `requireMention` 残留。
+4. **非 QQ 私聊 `peerId !== senderId` 的坐标解耦**：
+   - QQ 私聊里 `peerId === senderId`；而飞书（`chat.id = oc_xxx` vs `sender.id = ou_xxx`）、Telegram、Discord 私聊里两者不同。
+   - **正解**：`src/shared/peer-key.ts` 的 `PeerKeySource` 增加可选 `peerId?: string`，`peerOfMessage()` 优先取 `m.peerId`，QQ 消息不传该字段做到 100% 零回归；`debounce.ts`、`attribution.ts`、`chat-ledger.ts`、`inbound.ts` 全部统一走 `peerOfMessage()`。
+5. **入站媒体必须走本地落盘 + `StickerStore` + `image-aggregate`，绝不把原图 `ImageBlock` 永久堆上下文**：
+   - 官方 `dsh-im` 默认把每条图片直接转成 `ImageBlock` 留在对话里，既会让纯文本模型直接报错，也会在多轮后让某些服务商的上下文上传慢到卡死。
+   - **P1 正解**：`src/im-bridge/media.ts` 通过 `ctx.im.media.readFile(chatKey, '#seq.index')` 拿原始字节 → 图片走 `StickerStore.captureBuffer()`（开收藏时）或 `<dataRoot>/.qqbot/attachments/im/`（关收藏时，位于 `inbound.ts` CWE-73 受控根内）+ `rememberImagePath(src, localPath)`；非图片落盘后填进 `state.downloadedFiles` 并在 `debounce.ts` 入窗时预灌 `preDownloadedByUrl`。
+   - **红线**：`inbound.ts` 的 `fetchImageBuffer()` 和 `debounce.ts` 的 `downloadWithCache()` 必须拒绝对非 `http(s)://`（如 `satori:`）发起网络请求。
+6. **本地图片出站 HTTP 400**：飞书经 `file://` URL 发本地图片在部分环境会遭平台拒绝（报泛化拒绝文案，不带 `file://` 字样）。`sender.ts` 对 `<=10MB` 本地媒体改用异步 `fs/promises` 读盘 + 魔数嗅探拼 `data:<mime>;base64,...` 内联发送，`>10MB` 再走 `file://`。
+7. **`ImSendResult.status`、引用重试与主动发消息防乱引**：
+   - `ctx.im.send*` 失败常 resolve `{ status: 'failed' | 'uncertain' }` 而非抛错，必须严格校验并抛错，**绝不静默吞回复**；`uncertain` 严禁重试防双发。
+   - `isStrictQuoteError()` 只认明确的「原消息已撤回/删除/不可引用」与平台档案错误码，**绝不能匹配宽泛的 `im_messages`**（会误伤回执超时）。
+   - Dock 面板直发与 `OutboundRouter.active()` / `activeTarget()` 必须剥离 `platformRef.messageKey` 且 `sender.resolveSendTarget()` 不得回退 `remembered.lastMessageKey`，防止主动推送乱引 1 小时前别人发的旧消息。
+8. **多人 `@` 误剥离与自发回环**：
+   - 群聊 `@张三 @鲸鱼 你好` 时 `mentions.users.length > 1`，绝不能盲目把首个 `<at>` 剥掉（只剥确认为 `selfId` / `u.self === true` / 命中 `botLabel` 的 `@`）；`fromImMessageEvent` 与 `fromSatoriSession` 共用 `collectBotMentionHints()`；保留 `@all`（`mentionsAll`）计入 `wasMentioned`。
+   - `via === 'self'` 或 `sender.self === true` 的回声事件必须在 `hook.ts` 与 `runner.ts` 入口直接返回忽略，绝不建会话防自回循环。
+9. **冷会话 `nothink` 与 `skipSilentAppend` 静默守卫**：
+   - 新会话尚未写入受保护的 `system/message` 头时，`skipSilentAppend()` 会 fail-closed 拦截写入防损坏 v4 会话日志；此时**绝不能返回 `handled: false`**（会漏给官方 `ImDispatcher` 开口抢答），也不能让缺 `.append` 的会话跌进 `inbound.ts` 的 `followup`。
+   - **正解**：统一转入 `pipeline.ts` 的 `pendingSilentByPeer` 暂存并返回 `{ handled: true, reason: 'nothink-queued' }`；下次切回正常模式或可写时自动拼在正文前一起带入上下文并清空（`/new` / `/reset` 时同步清队列）。
+10. **一等账号 vs 环境变量寄生模式的隔离边界**：
+    - 寄生模式（仅靠 `DSH_QQBOT_CLAIM_IM` 挂载在某 QQ 实例上）强制 `outboundMode: 'adaptive'`、`webTurnSilent: false`，绝不继承寄生 QQ 实例的 `silent` 配置。
+    - 一等账号（`transport: 'official-im'`，`ownedByInstance: true`）走自身 `settingsNs` 与热更新 `syncLiveConfig()`（由 `installLiveSettings` 与 `setOutboundModeWriter` 双路驱动），且 `parseOfficialImClaims(..., ownedByInstance=true)` 严格不混入 `DSH_QQBOT_CLAIM_IM`。
+    - `/im-send-file` 严格 fail-closed：同时要求 `DSH_QQBOT_IM_ALLOW_SEND_FILE=1` 且 `officialOwners`（仅来源官方 `bot.owner` + `DSH_QQBOT_IM_OWNERS`）非空命中。
+    - `SessionManager.isForeignSession()` 同时查内存活跃表与持久化 `PrefsStore`（`hasKnownSessionId()`），防止空闲回收或重启后其他实例会话被误判为无主 Web 会话；`ClaimedBotRuntime.dispose()` 必须同步清理 `stopScheduler`、`pipeline.dispose()`、`unregisterOutboundOwner()`、`removeChannelBridge()` 与 `registerSessionManager(ns, undefined)`。
+
+### 56.4 官方 IM 排障速查
+
+| 症状 | 第一排查点 |
+|---|---|
+| 发消息无反应、`im_messages.json` 记为 `handled` | 查 `requireMention` 是否为 `true`（群聊未 `@`）、`access` 白名单、或 `outboundMode` 是否为 `nothink`/`silent` |
+| `/new` `/help` 被回复「这个聊天还没有会话」 | 官方 `im-session-commands` 排在了我们前面 → 检查 `hook.ts` `rePrepend()` 是否在 `loader.await` 后触发 |
+| `send_media` 提示「未找到当前 IM 会话」 | 重启后未预热或不在原会话触发；确认 `scheduleWarmup` 已对 `official-im` 生效且 `setChannelBridge` 已注册 |
+| 飞书与 QQ 共用工作区时侧栏群聊/出站串台 | 检查 `accounts` 里该官方账号的 `dataRoot` 是否在 `dshqqbot-im/<platform>-<selfId>` 下 |
+| 认领页显示官方 QQ 标红不可认领 / 保存报 409 | 与启用中的自研 QQ 实例（含 `__FROM_ENV__` 解析出的 `QQBOT_APPID`）撞号；先停用其一防腾讯互踢 |
+| 官方 IM 发图不显示或纯文本模型报错 | 检查 `ctx.im.media.readFile` 是否返回字节及 `image-path-cache` 是否落盘；确认模型不支持 image 时 `imageAggregate` 不会强塞 `ImageBlock` |
