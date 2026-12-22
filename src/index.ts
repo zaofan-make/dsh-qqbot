@@ -442,6 +442,38 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
     const cur = resolvedConfig as unknown as { transport?: string; officialSatoriId?: string };
     return String(cur.transport ?? '') === 'official-im' && !!String(cur.officialSatoriId ?? '').trim();
   };
+  const scheduleWarmup = (): void => {
+    void (async () => {
+      try {
+        const cfg = resolvedConfig as unknown as { warmSessionsOnStart?: boolean; warmMaxSessions?: number };
+        if (cfg.warmSessionsOnStart === false) return;
+        const reg = await import('./features/session-registry.js');
+        const mm0 = reg.getManagerByNs(ns) as unknown as { dataRoot?: string } | undefined;
+        const dataRoot0 = String(
+          mm0?.dataRoot
+          || (resolvedConfig as unknown as { dataRoot?: string }).dataRoot
+          || join(String((resolvedConfig as unknown as { cwd?: string }).cwd || process.cwd()), 'dshqqbot'),
+        );
+        const tag0 = String((resolvedConfig as unknown as { preset?: string }).preset || '').trim();
+        await warmSessions({
+          dataRoot: dataRoot0,
+          tag: tag0,
+          maxSessions: Number(cfg.warmMaxSessions ?? 12),
+          logger,
+          getOrCreate: async (scope, peerId) => {
+            const mm = reg.getManagerByNs(ns) as unknown as {
+              getOrCreate?: (s: string, p: string, sender: string, rt: unknown) => Promise<{ agentCtx?: unknown } | undefined>;
+            } | undefined;
+            if (!mm || typeof mm.getOrCreate !== 'function') return undefined;
+            return await mm.getOrCreate(scope, peerId, '', { scope, targetId: peerId });
+          },
+          register: (agentCtx, tag) => applyExtToolVisibility(agentCtx, tag),
+        });
+      } catch (err) {
+        logger.debug?.(`实例 ${ns}: 会话预热失败(不影响启动): ${err instanceof Error ? err.message : String(err)}`);
+      }
+    })();
+  };
   const tryStartGateway = async (): Promise<void> => {
     if (gatewayStarted) return;
     const cur = resolvedConfig as unknown as Record<string, unknown>;
@@ -460,6 +492,8 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
           officialBridgeHandle = undefined;
           await h?.dispose();
         };
+        // ★ 启动预热本官方 IM 实例的最近已知会话（与 QQ 实例同口径，避免重启后宿主界面直发报「未找到当前 IM 会话」）
+        scheduleWarmup();
       } catch (err) {
         gatewayStarted = false;
         logger.warn?.(`实例 ${ns}: 官方 IM 实例启动失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -495,42 +529,7 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
       //   于是工具清单里没有那些扩展工具，必须等一条入站消息跑完回合才恢复。
       //   这里在网关起来后**主动**把已知会话建出来并注册一遍（不开回合）。
       //   丢后台跑：预热慢一点无所谓，绝不能拖住启动。
-      void (async () => {
-        try {
-          const cfg = resolvedConfig as unknown as { warmSessionsOnStart?: boolean; warmMaxSessions?: number };
-          if (cfg.warmSessionsOnStart === false) return;
-          // manager 按实例注册在 session-registry 里（`registerSessionManager(ns, m)`）。
-          // 预热时**每个 target 单独解析**更稳：并发/多实例下 ns→manager 的映射可能还没建立，
-          // 而 `findManagerByPeer` 会先查活跃表、再按群注册表/台账归属匹配、最后回退。
-          const reg = await import('./features/session-registry.js');
-          const dataRoot0 = String(
-            (resolvedConfig as unknown as { dataRoot?: string }).dataRoot
-            || join(String((resolvedConfig as unknown as { cwd?: string }).cwd || process.cwd()), 'dshqqbot'),
-          );
-          const tag0 = String((resolvedConfig as unknown as { preset?: string }).preset || '').trim();
-          await warmSessions({
-            dataRoot: dataRoot0,
-            tag: tag0,
-            maxSessions: Number(cfg.warmMaxSessions ?? 12),
-            logger,
-            getOrCreate: async (scope, peerId) => {
-              // ★★ 2026-11-06（trace 实证：预热把 6 个会话建到了**别的实例**）：
-              //   原来用 `findManagerByPeer(scope, peerId)` —— 它会遍历所有 manager、
-              //   按活跃表/群注册表命中的**第一个**返回，多实例下极可能拿到另一个实例的 manager
-              //   ⇒ 会话建到了错的数据根，本实例的 sessions 表里依然没有。
-              //   必须按**本实例 ns** 精确取。
-              const mm = reg.getManagerByNs(ns) as unknown as {
-                getOrCreate?: (s: string, p: string, sender: string, rt: unknown) => Promise<{ agentCtx?: unknown } | undefined>;
-              } | undefined;
-              if (!mm || typeof mm.getOrCreate !== 'function') return undefined;
-              return await mm.getOrCreate(scope, peerId, '', { scope, targetId: peerId });
-            },
-            register: (agentCtx, tag) => applyExtToolVisibility(agentCtx, tag),
-          });
-        } catch (err) {
-          logger.debug?.(`实例 ${ns}: 会话预热失败(不影响启动): ${err instanceof Error ? err.message : String(err)}`);
-        }
-      })();
+      scheduleWarmup();
     } catch (err) {
       gatewayStarted = false;   // 失败则允许下次重试
       logger.warn?.(`实例 ${ns}: 凭据热更新后启动网关失败: ${err instanceof Error ? err.message : String(err)}`);

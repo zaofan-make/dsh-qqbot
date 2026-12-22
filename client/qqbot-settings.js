@@ -7949,9 +7949,13 @@ function ensureV2Css() {
       }
       // ⚙ 单会话设置 · 次级标签栏(2026-09-13 主人要求: 智能回复独立成子标签, 另留一个空标签当样板)
       function sessionSubTabs() {
+        var ac0 = curDockAcct()
+        var isOff0 = !!(ac0 && ac0.transport === 'official-im')
+        if (isOff0 && state.stTab === 'pm') state.stTab = 'lm'
         var st = state.stTab || 'lm'
         return '<div class="dk-row" style="gap:4px;margin:4px 0 6px;flex-wrap:wrap;border-bottom:1px dashed #e2d9ff;padding-bottom:6px">'
           + [['lm', '🧠 智能回复'], ['cl', '🚫 无上下文'], ['sp', '📝 群守则'], ['tl', '🧩 工具精简'], ['pm', '🎛 指令面板'], ['blank', '📄 空白样板(备用)']]
+            .filter(function (s) { return !(isOff0 && s[0] === 'pm') })
             .map(function (s) {
               return '<button class="dk-btn' + (st === s[0] ? ' on' : '') + '" data-sttab="' + s[0] + '">' + s[1] + '</button>'
             }).join('')
