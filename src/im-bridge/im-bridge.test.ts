@@ -911,6 +911,25 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
     const ledger = readLedger(stickerDir);
     expect(ledger.some((l) => l.scope === 'group' && l.id === 'oc_group_owned')).toBe(true);
 
+    // 5. 验证已接入 channel-tools 桥：通过 send_media 工具能准确路由到飞书 sender 而非 QQ 实例
+    const { apply: applyChannelTools } = await import('../channel-tools.js');
+    const registeredTools = new Map<string, { execute: (args: any, exec: any) => Promise<any> }>();
+    await applyChannelTools({
+      tools: { register: (t: any) => { registeredTools.set(t.name, t); return () => {}; } },
+      on: () => () => {},
+      effect: () => {},
+    } as any, { dataRoot: tmpDir, cwd: tmpDir, config: cfg });
+    const sendMedia = registeredTools.get('send_media');
+    expect(sendMedia).toBeDefined();
+    const picPath = join(tmpDir, 'feishu-tool-test.png');
+    writeFileSync(picPath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    const toolRes = await sendMedia!.execute(
+      { kind: 'image', source: picPath },
+      { agent: { session: { id: created[0]!.sessionId } } },
+    );
+    expect(toolRes.ok).toBe(true);
+    expect(im.send).toHaveBeenCalledTimes(1);
+
     await handle.dispose();
     expect(isBotOnline('im-qqbot-lark-1')).toBe(false);
   });

@@ -131,6 +131,7 @@ export declare function markSummaryNeedPromote(dataRoot: string, sessionKey: str
 export declare function clearSummaryNeedPromote(dataRoot: string, sessionKey: string, sessionId?: string, doneKey?: string): void;
 export declare function clearSessionCompactArtifacts(dataRoot: string, sessionKey: string, expectSessionId?: string): void;
 export declare function setChannelBridge(b: QQChannel | undefined): void;
+export declare function removeChannelBridge(manager: SessionManager | undefined): void;
 /** 装载本插件时把 qqChannel 一并注入(由 dsh-qqbot setup 提供) */
 /**
  * @param opts.dataRoot 本实例的数据根（**显式传**，不要让函数自己去猜）。

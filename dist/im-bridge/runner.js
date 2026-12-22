@@ -8,6 +8,7 @@ import { dataRootOf } from '../gateway/data-root.js';
 import { registerOutboundOwner } from '../features/ext-outbound.js';
 import { registerSessionManager } from '../features/session-registry.js';
 import { appendGroupMember, appendLedger } from '../features/chat-ledger.js';
+import { removeChannelBridge, setChannelBridge } from '../channel-tools.js';
 import { rootOf } from '../shared/root-ctx.js';
 import { diagWrite } from '../shared/diag.js';
 import { createOfficialImSender } from './sender.js';
@@ -162,6 +163,17 @@ export class ClaimedBotRuntime {
         });
         this.manager = new SessionManager(opts.ctx, opts.agents, this.botConfig, this.logger);
         this.manager.installChannelSender(this.sender);
+        // ★ 注册到 channel-tools 全局桥 + 挂载群守则/通道工具钩子，确保 send_media / list_stickers 等工具
+        //   能按当前飞书/官方 IM 会话精确路由到本实例的 sender 与 stickerDataDir，绝不串到 QQ 实例！
+        try {
+            setChannelBridge({ manager: this.manager, sender: this.sender });
+        }
+        catch { /* ignore */ }
+        try {
+            void this.manager
+                .ensureGroupRules?.(undefined)?.catch?.(() => { });
+        }
+        catch { /* ignore */ }
         // ★ B3 + M5：注册到 session-registry 与 outbound owner（隔离数据根，确保 QQ 实例实时感知归属且出站桶确定）
         try {
             registerSessionManager(this.settingsNs, this.manager);
@@ -516,6 +528,10 @@ export class ClaimedBotRuntime {
         if (this.disposed)
             return;
         this.disposed = true;
+        try {
+            removeChannelBridge(this.manager);
+        }
+        catch { /* ignore */ }
         try {
             registerSessionManager(this.settingsNs, undefined);
         }
