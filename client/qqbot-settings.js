@@ -3862,9 +3862,12 @@ window.__ModuleLoader__.load({
                   return h('option', { key: a.id, value: a.id }, acctOptText(a))
                 }))
               : h('span', { className: 'qqs-acct-empty' }, '还没有机器人账号 · 去「账号」添加'),
-            ac && ac.dataDir ? h('div', { className: 'qqs-acct-sub', title: ac.dataDir },
-              (isOfficialAc ? '🔗 ' + platLabel(ac.platform) + ' (' + (ac.officialSatoriId || ac.appId) + ') · ' : '')
-              + '📁 ' + (function (p) { var s = String(p).split(/[\\/]/).filter(Boolean); return s.length > 2 ? '…/' + s.slice(-2).join('/') : String(p) })(ac.dataDir)) : null),
+            ac && (ac.dataRoot || ac.cwd || ac.dataDir) ? h('div', {
+              className: 'qqs-acct-sub',
+              title: (ac.cwd ? '工作区: ' + ac.cwd + '\n' : '') + (ac.dataRoot ? '数据根: ' + ac.dataRoot + '\n' : '') + (ac.dataDir ? '表情包库: ' + ac.dataDir : ''),
+            },
+              (isOfficialAc ? '🔗 ' + (ac.officialSatoriId || ac.appId) + ' · ' : '')
+              + '📁 ' + String(ac.dataRoot || ac.cwd || ac.dataDir)) : null),
           isOfficialAc ? h('span', { className: 'qqs-pill', style: { background: '#e7f5ff', color: '#1971c2', border: '1px solid #a5d8ff', marginRight: 4 } }, '官方 ' + platLabel(ac.platform)) : null,
           ac ? h('span', { className: 'qqs-pill ' + (ac.disabled ? 'warn' : 'ok') }, ac.disabled ? '已停用' : '启用中') : null) :
         h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', margin: '2px 0 10px', padding: '6px 10px', border: '1px solid #b197fc55', borderRadius: 12, background: 'linear-gradient(90deg,#b197fc22,#b197fc0a)', color: 'var(--qqs-text,#1f2329)' } },
@@ -4582,7 +4585,7 @@ var QQS_V2_CSS = [
   '.qqs-acct-ava{flex:none;width:40px;height:40px;border-radius:12px;display:flex;align-items:center;justify-content:center;font-size:22px;background:var(--qqs-primary-bg)}',
   '.qqs-acct-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}',
   '.qqs-acct select.qqs-acct-sel{max-width:100%;border:none!important;background:transparent!important;box-shadow:none!important;padding:2px 0!important;font:inherit;font-size:var(--qqs-fs-lg);font-weight:700;color:var(--qqs-text);cursor:pointer;text-overflow:ellipsis}',
-  '.qqs-acct-sub{font-size:var(--qqs-fs-xs);color:var(--qqs-text3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+  '.qqs-acct-sub{font-size:var(--qqs-fs-xs);color:var(--qqs-text3);line-height:1.35;word-break:break-all;overflow-wrap:anywhere}',
   '.qqs-acct-empty{font-size:var(--qqs-fs-md);color:var(--qqs-text2)}',
   '.qqs-pill{flex:none;display:inline-flex;align-items:center;gap:4px;font-size:var(--qqs-fs-xs);font-weight:600;padding:3px 10px;border-radius:999px;white-space:nowrap;border:1px solid transparent}',
   '.qqs-pill.ok{color:var(--qqs-success);background:var(--qqs-success-bg);border-color:var(--qqs-success-border)}',
