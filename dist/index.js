@@ -29,6 +29,7 @@ import { loadAgentToolRegistryCtor } from './features/tool-visibility.js';
 import { flushAttitude } from './features/attitude.js';
 import { flushIntimacy } from './features/intimacy-ledger.js';
 import { flushAllStickerStores } from './features/sticker-store.js';
+import { installOfficialImBridge } from './im-bridge/index.js';
 // ⚠️ @deepseek-ai/dsh-settings 的"注册 Web 可视化设置"入口在 harness 各版本间有差异：
 //   - rc.2 及更早：模块顶层具名导出 installSettingsSection(ctx, ns, schema, entry, hooks)
 //   - alpha / 0.1.2 线：改为 ctx.settings 服务，方法 installSection(ctx, ns, schema, entry, hooks)
@@ -645,6 +646,17 @@ export async function apply(ctx, config) {
     }
     catch (err) {
         logger.warn(`[im-qqbot] 小传上下文注册失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    // ── 官方 DSH IM 栈桥接（P0 Hook Spike，默认关闭；仅当配置 officialImClaims 或 DSH_QQBOT_CLAIM_IM 时生效）──
+    //   挂在 hasCred 判空之前：即便本机没配 QQ 凭据，也能单独通过官方 IM 栈认领飞书机器人；
+    //   内部按 rootOf(ctx) 幂等防重，多 QQ 实例不会重复挂载；并对同 appId QQ 双连做碰撞防护。
+    try {
+        installOfficialImBridge(ctx, agents, resolvedConfig, logger, {
+            activeQqAppIds: appId ? [appId] : [],
+        });
+    }
+    catch (err) {
+        logger.warn?.(`[im-bridge] 官方 IM 桥接初始化跳过: ${err instanceof Error ? err.message : String(err)}`);
     }
     // 没有凭据 → 保留设置面板即可，不启动网关（不连 QQ、不注册入站）
     //   此时已注册 settings-changed 监听：用户填好凭据保存后会自动启动网关（无需重启）。

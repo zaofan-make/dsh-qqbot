@@ -538,6 +538,9 @@ const ConfigSchemaRaw = Schema.object({
     warmSessionsOnStart: Schema.boolean().default(true).description('启动时预热已知 QQ 会话(默认开): 网关起来后主动把已有会话建出来并注册扩展工具, 不用等一条入站消息; 关掉=老行为(必须等消息才恢复工具)'),
     warmMaxSessions: Schema.number().default(12).description('启动预热上限(默认12): 每个预热会真的创建一个 agent, 太多会拖慢启动'),
     botplayEvents: Schema.array(botplayEventSchema).default(DEMO_BOTPLAY_EVENTS).description('botplay 互动事件(装配器编辑; /botplay 触发发卡)'),
+    platform: Schema.string().description('通道平台标识（缺省 qq，官方 IM 桥接内部使用）'),
+    officialImClaims: Schema.array(Schema.string()).default([]).description('通过官方 DSH IM 栈认领的机器人 satoriId 列表（如 lark:cli_xxx；默认空=关闭）'),
+    officialImProvideSource: Schema.boolean().default(false).description('被认领的官方机器人处于受限模式时，是否补挂无 dispatch 的补充准入规则（默认关）'),
 });
 /**
  * 递归给 schema 所有字段标 volatile（2026-09-24，适配 dsh 0.1.7）。

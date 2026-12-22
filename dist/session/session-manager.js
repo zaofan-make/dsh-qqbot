@@ -283,8 +283,14 @@ export class SessionManager {
     get scheduleDataDir() {
         return join(dataRootOf(this.config), '.qqbot');
     }
-    /** 本实例群管理客户端(懒建; groupAdmin.enabled=false 时 undefined) */
+    /** 本实例通道平台（缺省 'qq'；官方 IM 桥接实例为 'lark' 等） */
+    get platform() {
+        return String(this.config.platform ?? '').trim().toLowerCase() || 'qq';
+    }
+    /** 本实例群管理客户端(懒建; 仅 QQ 通道且 groupAdmin.enabled=true 时可用) */
     get groupAdmin() {
+        if (this.platform !== 'qq')
+            return undefined;
         if (!this.config.groupAdmin?.enabled)
             return undefined;
         if (!this._groupAdmin) {
@@ -300,6 +306,8 @@ export class SessionManager {
      *   于是本地图 markdown 永远不改写，正文把 `![说明](D:\...\x.jpg)` 原样当文本发给群友。
      */
     get mediaApi() {
+        if (this.platform !== 'qq')
+            return undefined;
         if (!this._mediaApi) {
             try {
                 this._mediaApi = createGroupAdmin({ appId: this.config.appId, appSecret: this.config.appSecret });
@@ -1306,10 +1314,30 @@ export class SessionManager {
     }
     // ── Session 生命周期管理 ──
     sessionKey(scope, peerId) {
-        return `qqbot:${this.config.appId}:${scope}:${peerId}`;
+        if (this.platform === 'qq') {
+            return `qqbot:${this.config.appId}:${scope}:${peerId}`;
+        }
+        return `im:${this.platform}:${this.config.appId}:${scope}:${peerId}`;
+    }
+    /** 解析 QQ (`qqbot:<appId>:<scope>:<peerId>`) 或官方 IM (`im:<platform>:<appId>:<scope>:<peerId>`) 会话键 */
+    static parseAnySessionKey(sk) {
+        const mQq = /^qqbot:([^:]*):(group|c2c):(.+)$/.exec(sk);
+        if (mQq) {
+            return { platform: 'qq', appId: String(mQq[1] ?? ''), scope: mQq[2], peerId: String(mQq[3] ?? '') };
+        }
+        const mIm = /^im:([^:]+):([^:]*):(group|c2c):(.+)$/.exec(sk);
+        if (mIm) {
+            return {
+                platform: String(mIm[1] ?? '').trim().toLowerCase(),
+                appId: String(mIm[2] ?? ''),
+                scope: mIm[3],
+                peerId: String(mIm[4] ?? ''),
+            };
+        }
+        return undefined;
     }
     /**
-     * 由 DSH 会话 id 反查**本实例**的 QQ sessionKey（严格校验 appId 归属）。
+     * 由 DSH 会话 id 反查**本实例**的通道 sessionKey（严格校验 platform + appId 归属）。
      *
      * ⚠️ 为什么不直接用 `modelResolver.findKeyBySessionIdOrDerived()` 的裸结果
      *   （CodeRabbit 2026-11-28 · Major）：
@@ -1319,11 +1347,11 @@ export class SessionManager {
      *   偏偏这个 sk 会被拿去给 agent 挂/摘通道工具（`syncScopedToolsOnClaim`）——
      *   那就是在**改别人 agent ctx 上的注册**（实例 B 的 groupAdmin 关着，就能把实例 A
      *   已注册的 `qq_group_admin` 撤掉；B 的上下文工具开关也会盖掉 A 的状态）。
-     *   所以必须在拿到 key 之后按 appId 卡一道，而不是把「反查命中」当成「归属确认」。
+     *   所以必须在拿到 key 之后按 platform + appId 卡一道，而不是把「反查命中」当成「归属确认」。
      *
      * 换号 / 迁移（历史 key 是旧 appId 前缀）：**优先挑当前 appId 的那条**（把 `cur` 传给反查，
      *   见方法体注释）。只有当文件里**只剩旧 appId 的 key** 时才不接受 —— 那种情况退化成旧行为
-     *   （判不出是 QQ 会话），不会误伤到别人的 agent。
+     *   （判不出是本实例会话），不会误伤到别人的 agent。
      *   ⚠️ appId 只区分"不同 bot 号"：**同号多开**（同一凭据复制两个 profile 且共享 dataRoot）
      *   仍需要靠 dataRoot 隔离，这一道校验帮不上忙。
      *
@@ -1331,11 +1359,8 @@ export class SessionManager {
      */
     sessionKeyOfSession(sid) {
         const cur = String(this.config.appId ?? '');
+        const myPlatform = this.platform;
         let sk = '';
-        // ★ **必须把 cur 传下去**（复审 R5）：同一个 sid 可能同时挂着「旧 appId 的 key」和
-        //   「当前 appId 的 key」—— 换号后 `getSessionId` 的认领迁移会为新的写一条、**旧的保留不删**。
-        //   反查若只取"第一个命中"，就永远拿到旧 appId 那条，再被下面这道校验拒掉
-        //   ⇒ 换过号的用户会**永久**认不出自己的 QQ 会话（不是窗口性的，旧 key 只能等 300 条淘汰）。
         try {
             sk = String(this.modelResolver.findKeyBySessionIdOrDerived(sid, cur) ?? '');
         }
@@ -1344,34 +1369,32 @@ export class SessionManager {
         }
         if (!sk)
             return '';
-        const m = /^qqbot:([^:]*):(?:group|c2c):/.exec(sk);
-        if (!m)
+        const parsed = SessionManager.parseAnySessionKey(sk);
+        if (!parsed)
+            return '';
+        if (parsed.platform !== myPlatform)
             return '';
         // 没配 appId 的部署（本地自测）无从校验 ⇒ 放行，否则整个功能都废掉
         if (!cur)
             return sk;
-        if (String(m[1] ?? '') === cur)
+        if (parsed.appId === cur)
             return sk;
-        // 走到这里只剩两种可能：① 别的实例的 key（多开共用同一份 model-prefs.json）；
-        // ② 换号后本实例在文件里**只**剩旧 appId 的 key。两种都按"不是本实例"处理（fail-closed）。
-        this.logger?.debug?.(`[session-key] 忽略非本实例 appId 的 key: ${sk} (本实例=${cur})`);
+        this.logger?.debug?.(`[session-key] 忽略非本实例 appId 的 key: ${sk} (本实例=${myPlatform}:${cur})`);
         return '';
     }
     /**
-     * 这个会话是不是**别的实例**的 QQ 会话（反查到了 key，但 appId 不属于本实例）。
+     * 这个会话是不是**别的实例**的通道会话（反查到了 key，但 platform/appId 不属于本实例）。
      *
      * ⚠️ 必须和「反查不到」区分开（CodeRabbit 2026-11-28 · Major）：
      *   - **反查不到** → 未绑定的纯 web 会话，走**全局** contextless 设置（原行为，保留）；
      *   - **别的实例的** → **一律不处理**，否则会拿本实例的全局窗口去裁剪别人的历史（不可逆）。
      *   两者合并成同一个空串就会出这个事故。
-     *
-     * 换号场景不会误判：`findKeyBySessionIdOrDerived(sid, cur)` 会**优先返回本实例 appId 的那条**，
-     * 只要存在就命中，走不到"判成别人的"这一步。
      */
     isForeignSession(sid) {
         const cur = String(this.config.appId ?? '');
-        if (!cur)
-            return false; // 没配 appId → 无从判断，按原行为走
+        const myPlatform = this.platform;
+        if (!cur && myPlatform === 'qq')
+            return false;
         const want = String(sid ?? '').trim();
         if (!want)
             return false;
@@ -1383,11 +1406,13 @@ export class SessionManager {
             return false;
         }
         if (!sk)
-            return false; // 查不到 = 未绑定，不是"别人的"
-        const m = /^qqbot:([^:]*):(?:group|c2c):/.exec(sk);
-        if (!m)
             return false;
-        return String(m[1] ?? '') !== cur;
+        const parsed = SessionManager.parseAnySessionKey(sk);
+        if (!parsed)
+            return false;
+        if (parsed.platform !== myPlatform)
+            return true;
+        return cur ? parsed.appId !== cur : false;
     }
     /**
      * 给某个 agent 算「本实例的扩展工具 tag」—— **外实例一律返回空串**。
@@ -2098,11 +2123,11 @@ export class SessionManager {
             peerId = String(rec.peerId);
         }
         else {
-            // 空闲回收 / 重启后由宿主恢复、不在 this.sessions 里的会话：用本实例 sessionKey（qqbot:<appId>:<scope>:<peerId>）反解
+            // 空闲回收 / 重启后由宿主恢复、不在 this.sessions 里的会话：用本实例 sessionKey 反解
             try {
                 const sk = this.sessionKeyOfSession(sessionId);
-                const m = /^qqbot:[^:]+:(group|c2c):(.+)$/.exec(sk);
-                if (m) {
+                const parsed = SessionManager.parseAnySessionKey(sk);
+                if (parsed) {
                     // 代次守卫：确认结束的仍是该 peer 当前绑定的会话，避免 /new 换档后旧会话晚到的 turn/end 误清掉新会话的覆盖
                     const activeRec = this.sessions?.get(sk);
                     if (activeRec && String(activeRec.sessionId ?? '') !== sessionId)
@@ -2112,8 +2137,8 @@ export class SessionManager {
                         if (curSid && curSid !== sessionId)
                             return;
                     }
-                    scope = m[1];
-                    peerId = m[2];
+                    scope = parsed.scope;
+                    peerId = parsed.peerId;
                 }
             }
             catch { /* ignore */ }
@@ -2895,12 +2920,14 @@ export class SessionManager {
                         }
                         else if (sidC) {
                             // 空闲回收后经宿主 WebUI 恢复的会话不在 this.sessions 中：按 sessionId 反查本实例 sessionKey 恢复面板工具
-                            const skC = this.sessionKeyOfSession(sidC);
-                            const km = /^qqbot:[^:]+:(group|c2c):(.+)$/.exec(skC);
-                            if (km) {
-                                const peerC = String(km[2] ?? '').replace(/@[0-9a-f-]{8,}$/i, '');
-                                if (peerC && this.currentSessionId(skC) === sidC) {
-                                    this.attachPanelToolIfEnabled({ scope: km[1], peerId: peerC, sessionId: sidC, agent: agent0 }, ctxC);
+                            if (this.platform === 'qq') {
+                                const skC = this.sessionKeyOfSession(sidC);
+                                const parsedC = SessionManager.parseAnySessionKey(skC);
+                                if (parsedC) {
+                                    const peerC = parsedC.peerId.replace(/@[0-9a-f-]{8,}$/i, '');
+                                    if (peerC && this.currentSessionId(skC) === sidC) {
+                                        this.attachPanelToolIfEnabled({ scope: parsedC.scope, peerId: peerC, sessionId: sidC, agent: agent0 }, ctxC);
+                                    }
                                 }
                             }
                         }
@@ -4327,11 +4354,13 @@ export class SessionManager {
                     }
                 })();
                 const _kindParts = (() => {
-                    const m = /^qqbot:[^:]+:(group|c2c):(.+)$/.exec(_kindKey);
-                    if (!m)
+                    if (this.platform !== 'qq')
                         return undefined;
-                    const peer = String(m[2] ?? '').replace(/@[0-9a-f-]{8,}$/i, '');
-                    return peer ? { scope: String(m[1] ?? 'group'), peerId: peer } : undefined;
+                    const parsed = SessionManager.parseAnySessionKey(_kindKey);
+                    if (!parsed)
+                        return undefined;
+                    const peer = parsed.peerId.replace(/@[0-9a-f-]{8,}$/i, '');
+                    return peer ? { scope: parsed.scope, peerId: peer } : undefined;
                 })();
                 if (this.config.sessionKindHint !== false && _kindParts) {
                     const KIND = 'qqbot:session-kind';

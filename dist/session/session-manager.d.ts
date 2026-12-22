@@ -87,7 +87,9 @@ export declare class SessionManager {
     get stickerDataDir(): string;
     /** 本实例定时任务目录(多账号: 每实例数据根独立) */
     get scheduleDataDir(): string;
-    /** 本实例群管理客户端(懒建; groupAdmin.enabled=false 时 undefined) */
+    /** 本实例通道平台（缺省 'qq'；官方 IM 桥接实例为 'lark' 等） */
+    get platform(): string;
+    /** 本实例群管理客户端(懒建; 仅 QQ 通道且 groupAdmin.enabled=true 时可用) */
     get groupAdmin(): ReturnType<typeof createGroupAdmin> | undefined;
     private _groupAdmin?;
     /**
@@ -258,8 +260,10 @@ export declare class SessionManager {
     exportMarkdown(scope: ChatScope, peerId: string): string;
     private countMessages;
     private sessionKey;
+    /** 解析 QQ (`qqbot:<appId>:<scope>:<peerId>`) 或官方 IM (`im:<platform>:<appId>:<scope>:<peerId>`) 会话键 */
+    private static parseAnySessionKey;
     /**
-     * 由 DSH 会话 id 反查**本实例**的 QQ sessionKey（严格校验 appId 归属）。
+     * 由 DSH 会话 id 反查**本实例**的通道 sessionKey（严格校验 platform + appId 归属）。
      *
      * ⚠️ 为什么不直接用 `modelResolver.findKeyBySessionIdOrDerived()` 的裸结果
      *   （CodeRabbit 2026-11-28 · Major）：
@@ -269,11 +273,11 @@ export declare class SessionManager {
      *   偏偏这个 sk 会被拿去给 agent 挂/摘通道工具（`syncScopedToolsOnClaim`）——
      *   那就是在**改别人 agent ctx 上的注册**（实例 B 的 groupAdmin 关着，就能把实例 A
      *   已注册的 `qq_group_admin` 撤掉；B 的上下文工具开关也会盖掉 A 的状态）。
-     *   所以必须在拿到 key 之后按 appId 卡一道，而不是把「反查命中」当成「归属确认」。
+     *   所以必须在拿到 key 之后按 platform + appId 卡一道，而不是把「反查命中」当成「归属确认」。
      *
      * 换号 / 迁移（历史 key 是旧 appId 前缀）：**优先挑当前 appId 的那条**（把 `cur` 传给反查，
      *   见方法体注释）。只有当文件里**只剩旧 appId 的 key** 时才不接受 —— 那种情况退化成旧行为
-     *   （判不出是 QQ 会话），不会误伤到别人的 agent。
+     *   （判不出是本实例会话），不会误伤到别人的 agent。
      *   ⚠️ appId 只区分"不同 bot 号"：**同号多开**（同一凭据复制两个 profile 且共享 dataRoot）
      *   仍需要靠 dataRoot 隔离，这一道校验帮不上忙。
      *
@@ -281,15 +285,12 @@ export declare class SessionManager {
      */
     private sessionKeyOfSession;
     /**
-     * 这个会话是不是**别的实例**的 QQ 会话（反查到了 key，但 appId 不属于本实例）。
+     * 这个会话是不是**别的实例**的通道会话（反查到了 key，但 platform/appId 不属于本实例）。
      *
      * ⚠️ 必须和「反查不到」区分开（CodeRabbit 2026-11-28 · Major）：
      *   - **反查不到** → 未绑定的纯 web 会话，走**全局** contextless 设置（原行为，保留）；
      *   - **别的实例的** → **一律不处理**，否则会拿本实例的全局窗口去裁剪别人的历史（不可逆）。
      *   两者合并成同一个空串就会出这个事故。
-     *
-     * 换号场景不会误判：`findKeyBySessionIdOrDerived(sid, cur)` 会**优先返回本实例 appId 的那条**，
-     * 只要存在就命中，走不到"判成别人的"这一步。
      */
     private isForeignSession;
     /**

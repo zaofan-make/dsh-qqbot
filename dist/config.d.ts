@@ -494,6 +494,12 @@ export declare const REFERENCE_CONTEXT: string;
 /** Web 设置页可编辑项的 schema(behavior/sticker.gates/injectRules/groupPrompt/schedule) */
 export declare const EditableConfigSchema: Schema<EditableConfig>;
 export interface ImQQBotConfig {
+    /** 通道平台标识：缺省 'qq'（自研 QQ SDK），官方 IM 桥接认领实例设为 'lark' 等 */
+    platform?: string;
+    /** 要通过官方 DSH IM 栈（dsh-im / dsh-im-connector）认领的机器人 satoriId 列表（如 ['lark:cli_xxx']；也可设环境变量 DSH_QQBOT_CLAIM_IM） */
+    officialImClaims?: string[];
+    /** 当被认领的官方机器人处于「仅主人」受限模式时，是否自动向 ctx.im.sources 补挂无 dispatch 补充准入规则（默认 false） */
+    officialImProvideSource?: boolean;
     /** QQ Bot AppID */
     appId: string;
     /** QQ Bot AppSecret */
