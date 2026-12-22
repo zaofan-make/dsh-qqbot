@@ -2880,6 +2880,7 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
     expect(dFake.ok).toBe(true);
     if (dFake.ok) {
       expect(dFake.cached).toBe(true);
+      expect(dFake.mime).toBe('application/octet-stream');
       expect(lookupScopedImImagePath(diskRoot, 'lark:b|c_disk', 'im-media:#5.2')).toBeUndefined();
     }
 
@@ -2934,5 +2935,144 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
     expect(noSrcRes.attachments[0]!.filename).toBe('doc.txt');
 
     await handle.dispose();
+  });
+
+  it('P1.5-v3-1: index stays outside pruneAttachDir, recovers after sticker promote, escapes quote refs, and shares abortable inflight downloads', async () => {
+    const { existsSync } = await import('node:fs');
+    const { downloadOfficialImMedia, lookupScopedImImagePath, materializeOfficialMedia } = await import('./media.js');
+    const { getStickerStore } = await import('../features/sticker-store.js');
+    const { foldMedia } = await import('../middleware/media-history.js');
+    const logger = createLogger();
+
+    const v3Root = join(tmpDir, 'v3-polish-root');
+    const cfgV3 = {
+      ...createBaseConfig(v3Root, {
+        sticker: {
+          collectEnabled: true,
+          dataDir: '',
+          gates: { enabled: false, perTurnMax: 0, perWindowSec: 600, maxPerWindow: 0, dailyBudgetPerGroup: 0, dupTTLHours: 0, activityWindowSec: 3600, activityMinMsgs: 0, bannedGroups: [], libRoots: [] },
+          autoTagEnabled: false,
+          visionCli: '',
+          fullDownload: true,
+        },
+      }),
+      transport: 'official-im',
+      platform: 'lark',
+      officialSatoriId: 'lark:cli_v3',
+      settingsNs: 'im-qqbot-lark-v3',
+    } as unknown as ImQQBotConfig;
+
+    const pngBytes = Buffer.from(
+      '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
+      'hex',
+    );
+    const chatKey = 'lark:cli_v3|oc_promote_test';
+    await materializeOfficialMedia(
+      {
+        platform: 'lark',
+        botId: 'lark:cli_v3',
+        scope: 'group',
+        peerId: 'oc_promote_test',
+        senderId: 'ou_1',
+        messageId: 'm_v3_1',
+        text: '',
+        wasMentioned: true,
+        isSelfMessage: false,
+        timestamp: Date.now(),
+        media: [{ kind: 'image', src: 'satori:lark/v3_promote_png', name: 'cat.png' }],
+        platformRef: { via: 'dsh-im', platform: 'lark', botId: 'lark:cli_v3', chatKey },
+        raw: { message: { seq: 31 } },
+      },
+      {
+        media: {
+          readFile: async () => ({ data: new Uint8Array(pngBytes), mime: 'image/png' }),
+        },
+      },
+      cfgV3,
+      logger,
+    );
+
+    // 1. 索引文件在 .qqbot/im-image-index.jsonl，不在 attachments/im/ 清理目录内
+    expect(existsSync(join(v3Root, '.qqbot', 'im-image-index.jsonl'))).toBe(true);
+    expect(existsSync(join(v3Root, '.qqbot', 'attachments', 'im', 'im-image-index.jsonl'))).toBe(false);
+
+    // 2. 候选图 markUsed 搬层进正式图库后，旧 candidate 路径消失，lookupScopedImImagePath 仍通过 stickerId 找回新路径
+    const beforePath = lookupScopedImImagePath(v3Root, chatKey, 'im-media:#31.1');
+    expect(beforePath).toBeTruthy();
+    expect(beforePath!).toContain('candidate');
+    const store = getStickerStore(join(v3Root, '表情包'), logger);
+    const sid = beforePath!.split(/[\\/]/).pop()!.replace(/\.[^.]+$/, '');
+    store.markUsed(sid);
+    expect(existsSync(beforePath!)).toBe(false);
+    const afterPath = lookupScopedImImagePath(v3Root, chatKey, 'im-media:#31.1', logger);
+    expect(afterPath).toBeTruthy();
+    expect(afterPath!).toContain('library');
+    expect(existsSync(afterPath!)).toBe(true);
+    // 跨聊天查询仍严格拒绝
+    expect(lookupScopedImImagePath(v3Root, 'lark:cli_v3|oc_other', 'im-media:#31.1', logger)).toBeUndefined();
+
+    // 3. foldMedia 对引用原文里的官方图片标记同样转为全角
+    const foldedQuote = foldMedia(
+      { content: '回复你' },
+      { text: '引用里的 [图片: im-media:#31.1]', senderName: '别人' } as never,
+    );
+    expect(foldedQuote).toContain('［图片: im-media:#31.1］');
+    expect(foldedQuote).not.toContain('[图片: im-media:#31.1]');
+
+    // 4. 共享在途下载的 signal 取消语义：取消 1 个等待者不打断另一个并发等待者；全员取消才中止底层 readFile
+    let resolveRead!: (v: { data: Uint8Array; mime: string }) => void;
+    let innerSignal: AbortSignal | undefined;
+    const slowRead = vi.fn((_ck: string, _id: string, sig?: AbortSignal) => {
+      innerSignal = sig;
+      return new Promise<{ data: Uint8Array; mime: string }>((r) => { resolveRead = r; });
+    });
+    const acA = new AbortController();
+    const acB = new AbortController();
+    const pA = downloadOfficialImMedia({
+      im: { media: { readFile: slowRead } },
+      chatKey: 'lark:cli_v3|oc_abort',
+      ref: 'im-media:#50.1',
+      dataRoot: v3Root,
+      signal: acA.signal,
+      logger,
+    });
+    const pB = downloadOfficialImMedia({
+      im: { media: { readFile: slowRead } },
+      chatKey: 'lark:cli_v3|oc_abort',
+      ref: 'im-media:#50.1',
+      dataRoot: v3Root,
+      signal: acB.signal,
+      logger,
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    acA.abort();
+    const resA = await pA;
+    expect(resA.ok).toBe(false);
+    expect(innerSignal?.aborted).toBe(false);
+    resolveRead({ data: new Uint8Array(Buffer.from('shared-ok')), mime: 'text/plain' });
+    const resB = await pB;
+    expect(resB.ok).toBe(true);
+    expect(slowRead).toHaveBeenCalledTimes(1);
+
+    // 单独等待者取消 → 立即中止底层 readFile 的 AbortSignal
+    let singleInnerSig: AbortSignal | undefined;
+    const singleRead = vi.fn((_ck: string, _id: string, sig?: AbortSignal) => {
+      singleInnerSig = sig;
+      return new Promise<{ data: Uint8Array; mime: string }>(() => {});
+    });
+    const acSingle = new AbortController();
+    const pSingle = downloadOfficialImMedia({
+      im: { media: { readFile: singleRead } },
+      chatKey: 'lark:cli_v3|oc_abort',
+      ref: 'im-media:#51.1',
+      dataRoot: v3Root,
+      signal: acSingle.signal,
+      logger,
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    acSingle.abort();
+    const resSingle = await pSingle;
+    expect(resSingle.ok).toBe(false);
+    expect(singleInnerSig?.aborted).toBe(true);
   });
 });

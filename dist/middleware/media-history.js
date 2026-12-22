@@ -18,7 +18,11 @@ export function foldMedia(msg, quote, stickerDir = '', gid) {
     //   修法两半: ① quoteRef 前移到本中间件之前(见 middleware-setup.ts); ② 这里把引用块拼进历史 content。
     //   压成一行 —— 历史行是"一条一行"的形状(和 [图片: path] 的处理一致), 多行会看不出是谁说的。
     // 压成一行 + 限长 140 字（“📷 被引用的图片: <路径>” 这类附件行**豁免截断** —— 那是唯一线索）
-    const qb = quote ? slimQuoteBlockOneLine(buildQuoteBlock(quote, stickerDir), 140) : '';
+    // 同步转义引用原文里可能携带的官方图片标记，防止历史回放将引用者误当成该图片附件发送者
+    const qb = quote
+        ? slimQuoteBlockOneLine(buildQuoteBlock(quote, stickerDir), 140)
+            .replace(/\[图片:\s*((?:im-media:|satori:)[^\]]*)\]/gi, '［图片: $1］')
+        : '';
     if (qb)
         parts.push(qb);
     // 2026-09-11 主人要求: 历史里的 @bot 长 id 也清洗成 @bot(省 token)

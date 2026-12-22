@@ -293,10 +293,11 @@ function resolveInterjectImagePath(
   url: string,
   dataRoot?: string,
   chatKey?: string,
+  stickerDir?: string,
 ): string | undefined {
   if (!url) return undefined;
   if (/^(?:im-media:|satori:)/i.test(url)) {
-    return chatKey && dataRoot ? lookupScopedImImagePath(dataRoot, chatKey, url) : undefined;
+    return chatKey && dataRoot ? lookupScopedImImagePath(dataRoot, chatKey, url, undefined, stickerDir) : undefined;
   }
   return lookupImagePath(url);
 }
@@ -305,7 +306,7 @@ function resolveInterjectImagePath(
 function attachmentNote(
   atts: unknown,
   processed: unknown,
-  imgCtx?: { dataRoot?: string; chatKey?: string },
+  imgCtx?: { dataRoot?: string; chatKey?: string; stickerDir?: string },
 ): string {
   if (!Array.isArray(atts) || atts.length === 0) return '';
   const out: string[] = [];
@@ -323,7 +324,7 @@ function attachmentNote(
     const t = String(a?.content_type ?? a?.contentType ?? a?.type ?? '');
     const url = String(a?.url ?? '');
     if (t.includes('image')) {
-      const local = url ? resolveInterjectImagePath(url, imgCtx?.dataRoot, imgCtx?.chatKey) : undefined;
+      const local = url ? resolveInterjectImagePath(url, imgCtx?.dataRoot, imgCtx?.chatKey, imgCtx?.stickerDir) : undefined;
       out.push(`[图片: ${local ?? (url || '（无链接）')}]`);
     } else if (t === 'voice' || t.includes('audio')) {
       const vt = voiceTextOf(processed);
@@ -364,7 +365,7 @@ function buildInterjectText(
       attachments?: unknown; messageId?: unknown; platformRef?: { chatKey?: string };
     };
     const chatKey = String(m.platformRef?.chatKey ?? '').trim() || undefined;
-    const atts = attachmentNote(m.attachments, e.processed, { dataRoot, chatKey });
+    const atts = attachmentNote(m.attachments, e.processed, { dataRoot, chatKey, stickerDir });
     const body = [String(m.content ?? '').trim(), atts].filter(Boolean).join(' ') || '(无文字内容)';
     // 引用块（有才拼；超长截断交给 buildQuotePart 内部逻辑）
     let quotePart = '';
@@ -439,10 +440,10 @@ function interjectBatch(
           const t = String(a?.content_type ?? a?.contentType ?? a?.type ?? '');
           if (!t.includes('image')) continue;
           const url = String(a?.url ?? '');
-          let p = url ? resolveInterjectImagePath(url, agg.dataRoot, chatKey) : undefined;
+          let p = url ? resolveInterjectImagePath(url, agg.dataRoot, chatKey, stickerDir) : undefined;
           // 兜底：缓存没命中时，从「附件摘要」同款逻辑再解析一次（那条路会走图库台账反查）
           if (!p) {
-            const note = attachmentNote([raw], e.processed, { dataRoot: agg.dataRoot, chatKey });
+            const note = attachmentNote([raw], e.processed, { dataRoot: agg.dataRoot, chatKey, stickerDir });
             const mm = /\[图片:\s*([^\]]+)\]/.exec(note);
             const cand = mm?.[1]?.trim();
             if (cand && /[\\/]/.test(cand)) p = cand;

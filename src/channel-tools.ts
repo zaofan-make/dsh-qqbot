@@ -1395,6 +1395,7 @@ export async function apply(
         dataRoot: dataRootOf(cfg),
         filename: args.filename,
         logger: loggerLike(exec as never),
+        signal: (exec as { signal?: AbortSignal }).signal,
       });
       if (!res.ok) return { ok: false, ref: res.ref, error: res.error };
       return {

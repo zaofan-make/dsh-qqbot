@@ -466,8 +466,11 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
           outcome = { handled: true, reason: 'group-unmentioned' };
           return;
         }
-        // 若此前因未 @ 跳过了图片下载（或当前环境不支持 im.media.readFile 需走内联 data: 回退的非图片）、但被 onInbound 扩展 forceWake 放行，此处惰性补拉
-        const hasInlineNonImageFallback = !canReadOfficialMedia(env, getIm()) && env.media.some((m) => m.kind !== 'image');
+        // 若此前因未 @ 跳过了图片下载（或无 readFile / 自带 data: 内联载荷的非图片）、但被 onInbound 扩展 forceWake 放行，此处惰性补拉
+        const canReadMedia = canReadOfficialMedia(env, getIm());
+        const hasInlineNonImageFallback = env.media.some(
+          (m) => m.kind !== 'image' && (!canReadMedia || /^data:/i.test(String(m.src ?? '').trim())),
+        );
         const needLazyImage = skippedImagePreGate && env.media.some((m) => m.kind === 'image');
         const needLazyNonImage = skippedNonImagePreGate && hasInlineNonImageFallback;
         if (forceWake && (needLazyImage || needLazyNonImage)) {

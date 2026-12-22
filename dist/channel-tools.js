@@ -1399,6 +1399,7 @@ export async function apply(ctx, opts) {
                 dataRoot: dataRootOf(cfg),
                 filename: args.filename,
                 logger: loggerLike(exec),
+                signal: exec.signal,
             });
             if (!res.ok)
                 return { ok: false, ref: res.ref, error: res.error };

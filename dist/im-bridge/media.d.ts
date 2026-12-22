@@ -22,12 +22,17 @@ export declare function canReadOfficialMedia(env: InboundEnvelope, im: ImService
 export declare function scopedImMediaCacheKey(chatKey: string | undefined, ref: string | undefined): string | undefined;
 /**
  * 以聊天作用域键登记官方 IM 图片本地路径（同步写入内存缓存 + 实例隔离持久索引，不污染 image-url-ledger.jsonl）。
+ * 传入 `stickerMeta` 时同步保存 `stickerId` + `stickerDir`，使候选图片 promote/markUsed 搬层后仍能精准找回最新路径。
  */
-export declare function rememberScopedImImagePath(dataRoot: string | undefined, chatKey: string | undefined, ref: string | undefined, localPath: string | undefined): void;
+export declare function rememberScopedImImagePath(dataRoot: string | undefined, chatKey: string | undefined, ref: string | undefined, localPath: string | undefined, stickerMeta?: {
+    stickerId?: string;
+    stickerDir?: string;
+}): void;
 /**
- * 按聊天作用域键查询官方 IM 图片本地路径（内存缓存 → 实例隔离持久索引，TTL 过期或重启后仍可精准按会话还原）。
+ * 按聊天作用域键查询官方 IM 图片本地路径：
+ * 内存缓存 → 实例隔离持久索引（旧绝对路径失效时，若记有 `stickerId` 自动通过 `StickerStore.pathOf()` 跨搬层恢复最新位置）。
  */
-export declare function lookupScopedImImagePath(dataRoot: string | undefined, chatKey: string | undefined, ref: string | undefined, logger?: Logger): string | undefined;
+export declare function lookupScopedImImagePath(dataRoot: string | undefined, chatKey: string | undefined, ref: string | undefined, logger?: Logger, fallbackStickerDir?: string): string | undefined;
 export interface MaterializedOfficialMedia {
     attachments: RawAttachment[];
     downloadedFiles: DownloadedFile[];
@@ -47,6 +52,8 @@ export interface DownloadOfficialImMediaOptions {
     dataRoot: string;
     filename?: string;
     logger?: Logger;
+    /** 可选：来自工具执行的取消信号（多等待者共享同一在途任务时，仅当全部等待者均取消才中止底层读取） */
+    signal?: AbortSignal;
 }
 export type DownloadOfficialImMediaResult = {
     ok: true;

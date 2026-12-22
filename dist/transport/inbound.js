@@ -872,7 +872,10 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
                                     const p = store.pathOf(hit.id);
                                     if (p) {
                                         if (/^(?:im-media:|satori:)/i.test(firstImg)) {
-                                            rememberScopedImImagePath(_imgCtx.dataRoot, _imgCtx.chatKey, firstImg, p);
+                                            rememberScopedImImagePath(_imgCtx.dataRoot, _imgCtx.chatKey, firstImg, p, {
+                                                stickerId: hit.id,
+                                                stickerDir: stickerDirOf(config),
+                                            });
                                         }
                                         else {
                                             rememberImagePath(firstImg, p);
@@ -2119,7 +2122,7 @@ function resolveImageLocalPath(url, stickerDir, imgCtx) {
     if (/^(?:im-media:|satori:)/i.test(url)) {
         if (!imgCtx?.chatKey || !imgCtx?.dataRoot)
             return undefined;
-        return lookupScopedImImagePath(imgCtx.dataRoot, imgCtx.chatKey, url, imgCtx.logger);
+        return lookupScopedImImagePath(imgCtx.dataRoot, imgCtx.chatKey, url, imgCtx.logger, stickerDir);
     }
     const cached = lookupImagePath(url, imgCtx?.logger);
     if (cached)
