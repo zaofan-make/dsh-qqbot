@@ -39,6 +39,7 @@ import { getStickerStore, computeDHash } from '../features/sticker-store.js';
 import { lookupImagePath, rememberImagePath } from '../features/image-path-cache.js';
 import { aggKeyOf, pendingAggImages, pushAggImage, buildAggregateBlocks, prepareAggregateBlocks } from '../features/image-aggregate.js';
 import {
+  currentPeerResetGen,
   enqueuePendingSilent,
   formatPendingSilentLine,
   formatPendingSilentPrefix,
@@ -728,15 +729,36 @@ export async function handleInbound(
   }
 
   // ── 获取或创建会话 ──
+  const _pendingDr = dataRootOf(config);
+  const _pendingPeerKey = `${scope}:${peerId}`;
+  const _genBeforeCreate = currentPeerResetGen(_pendingDr, _pendingPeerKey);
   let record;
   try {
     record = await manager.getOrCreate(scope, peerId, msg.senderId, replyTarget);
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);
     logger.error(`ERROR creating session: ${errMsg}`);
+    // nothink 下会话创建失败时也保底暂存当前消息（不唤醒），待后续恢复补交
+    if ((config as { outboundMode?: string }).outboundMode === 'nothink') {
+      enqueuePendingSilent(
+        _pendingDr,
+        _pendingPeerKey,
+        formatPendingSilentLine(
+          msg.senderName,
+          msg.senderId,
+          String(msg.content ?? ''),
+          Array.isArray(msg.attachments) ? msg.attachments : undefined,
+        ),
+        _genBeforeCreate,
+      );
+      if (scope === 'group') clearGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId);
+      setInboundResult(false, 'nothink-failed');
+      return;
+    }
     setInboundResult(false, errMsg);
     return;
   }
+  const _origAgent = record.agent;
 
   // ── 工具自愈：setup 竞态漏装时补注册通道工具(幂等,几乎零开销) ──
   try {
@@ -758,8 +780,6 @@ export async function handleInbound(
   }
 
   // ── 取出先前静默未写入暂存（nothink 冷会话 / append 失败暂存；QQ 与官方 IM 共用，统一注入最终合并后的 agentBody） ──
-  const _pendingDr = dataRootOf(config);
-  const _pendingPeerKey = `${scope}:${peerId}`;
   const _takenSilent = takePendingSilent(_pendingDr, _pendingPeerKey);
   if (_takenSilent.lines.length > 0) {
     const _pPrefix = formatPendingSilentPrefix(_takenSilent.lines);
@@ -771,6 +791,26 @@ export async function handleInbound(
     if (_silentSettled || _takenSilent.lines.length === 0) return;
     _silentSettled = true;
     restorePendingSilent(_pendingDr, _pendingPeerKey, _takenSilent.lines, _takenSilent.gen);
+  };
+  const _isStaleAfterReset = (): boolean =>
+    currentPeerResetGen(_pendingDr, _pendingPeerKey) !== _takenSilent.gen || record.agent !== _origAgent;
+  const _enqueueCurrentNothink = (): void => {
+    // 先按代次归还先前暂存，再把本条追加入队尾，保持严格时序且绝不跨 /new 污染新会话
+    _restorePendingSilent();
+    enqueuePendingSilent(
+      _pendingDr,
+      _pendingPeerKey,
+      formatPendingSilentLine(
+        msg.senderName,
+        msg.senderId,
+        String(msg.content ?? ''),
+        Array.isArray(msg.attachments) ? msg.attachments : undefined,
+      ),
+      _takenSilent.gen,
+    );
+    if (scope === 'group') {
+      clearGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId);
+    }
   };
 
   try {
@@ -1312,6 +1352,11 @@ export async function handleInbound(
               if (typeof ag?.whenIdle === 'function') {
                 try { await raceWithTimeout(ag.whenIdle(), 60_000); } catch { /* 超时继续追加 */ }
               }
+              if (_isStaleAfterReset()) {
+                _commitPendingSilent();
+                setInboundResult(false, 'session-reset');
+                return;
+              }
               try {
                 const _evA = sess.append('user/message', message, { surfaceOp: 'append' }) as { seq?: number } | undefined;
                 try { noteSegmentScore(sess, _evA?.seq, inboundScore); } catch { /* ignore */ }
@@ -1341,6 +1386,9 @@ export async function handleInbound(
               _commitPendingSilent();
               setInboundResult(false, 'silent-low-score');
             } else {
+              if ((config as { outboundMode?: string }).outboundMode === 'nothink') {
+                _enqueueCurrentNothink();
+              }
               setInboundResult(false, 'low-score-skipped');
             }
             return;
@@ -1506,31 +1554,12 @@ export async function handleInbound(
       session?: { append?: (type: string, data: unknown, opts?: { surfaceOp?: string }) => unknown };
     } | undefined;
     const sess = a?.session;
-    const enqueueCurrentNothink = (): void => {
-      // 先按代次归还先前暂存，再把本条追加入队尾，保持严格时序且绝不跨 /new 污染新会话
-      _restorePendingSilent();
-      enqueuePendingSilent(
-        _pendingDr,
-        _pendingPeerKey,
-        formatPendingSilentLine(
-          msg.senderName,
-          msg.senderId,
-          String(msg.content ?? ''),
-          Array.isArray(msg.attachments) ? msg.attachments : undefined,
-        ),
-        _takenSilent.gen,
-      );
-      // 群聊同步清历史缓存，避免下次唤醒时 [历史] 段与暂存摘要重复出现
-      if (scope === 'group') {
-        clearGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId);
-      }
-    };
     if (sess && typeof sess.append === 'function') {
       // ★ 2026-10-06: 人设未落盘 ⇒ 绝不能静默 append（会把会话日志写废，见 surface-guard.ts）。
       //   nothink 的语义是「不唤醒」，所以这里保持不唤醒并把消息送入跨渠道暂存队列（QQ 与官方 IM 同口径）。
       if (skipSilentAppend(a, logger, 'nothink')) {
         record.lastInboundAt = Date.now();
-        enqueueCurrentNothink();
+        _enqueueCurrentNothink();
         setInboundResult(false, 'nothink-skipped');
         return;
       }
@@ -1539,10 +1568,15 @@ export async function handleInbound(
         if (typeof a.whenIdle === 'function') {
           try { await raceWithTimeout(a.whenIdle(), 60_000); } catch { /* 超时/异常放弃写回 */ }
         }
+        if (_isStaleAfterReset()) {
+          _commitPendingSilent();
+          setInboundResult(false, 'session-reset');
+          return;
+        }
         // 二次核验：等 whenIdle 期间若会话已换档/重置仍未落盘 system 头，绝不硬写
         if (skipSilentAppend(a, logger, 'nothink')) {
           record.lastInboundAt = Date.now();
-          enqueueCurrentNothink();
+          _enqueueCurrentNothink();
           setInboundResult(false, 'nothink-skipped');
           return;
         }
@@ -1560,14 +1594,14 @@ export async function handleInbound(
       } catch (err) {
         logger.warn(`[nothink] append 失败（保持静默并暂存，不唤醒模型）: ${err instanceof Error ? err.message : String(err)}`);
         record.lastInboundAt = Date.now();
-        enqueueCurrentNothink();
+        _enqueueCurrentNothink();
         setInboundResult(false, 'nothink-failed');
         return;
       }
     }
     logger.warn(`[nothink] 会话无 append 能力（保持静默并暂存，不唤醒模型）: key=${scope}:${peerId}`);
     record.lastInboundAt = Date.now();
-    enqueueCurrentNothink();
+    _enqueueCurrentNothink();
     setInboundResult(false, 'nothink-unavailable');
     return;
   }
@@ -1636,6 +1670,11 @@ export async function handleInbound(
       //   非主人插话及不进当前回合的静默旁观/低分拦截绝不改写 turnSenderId。
       record.turnSenderId = segOwnerOpenid;
     }
+    if (_isStaleAfterReset()) {
+      _commitPendingSilent();
+      setInboundResult(false, 'session-reset');
+      return;
+    }
     record.agent.inject(message);
     _commitPendingSilent();
     setInboundResult(true);
@@ -1675,6 +1714,11 @@ export async function handleInbound(
     record.turnSenderId = isHumanInbound ? String(msg.senderId ?? '') : undefined;
     const startByOwner = isHumanInbound && ownersWhitelist.includes(String(msg.senderId ?? '').trim());
     record.panelTurnAuthorized = panelAuth || (hasPanelLeaseLive() && (startByOwner || segmentHasRecentOwner(segMain)));
+  }
+  if (_isStaleAfterReset()) {
+    _commitPendingSilent();
+    setInboundResult(false, 'session-reset');
+    return;
   }
   record.agent.followup(message);
   _commitPendingSilent();
@@ -1893,7 +1937,14 @@ function buildUserContent(msg: ProcessedMessage, state: MiddlewareState, logger:
  * —— 那个带 SSRF 防护(assertSafeHostname), 在宿主环境里会静默失败(实测: 手工 https 能下、运行时却命中不了)。
  * 任何失败 → undefined(调用方当"判不了"处理, 绝不拦消息)。
  */
+type ImageFetcherFn = (url: string, maxBytes?: number) => Promise<Buffer | undefined>;
+let imageFetcherOverrideForTest: ImageFetcherFn | undefined;
+export function __setImageFetcherForTest(fn: ImageFetcherFn | undefined): void {
+  imageFetcherOverrideForTest = fn;
+}
+
 async function fetchImageBuffer(url: string, maxBytes = 5 * 1024 * 1024): Promise<Buffer | undefined> {
+  if (imageFetcherOverrideForTest) return imageFetcherOverrideForTest(url, maxBytes);
   if (!/^https:\/\//i.test(String(url ?? '').trim())) return undefined;
   try {
     const https = await import('node:https');

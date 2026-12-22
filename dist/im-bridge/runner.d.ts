@@ -51,7 +51,7 @@ export declare class ClaimedBotRuntime {
     private readonly getIm;
     private readonly logger;
     private readonly dataRoot;
-    private readonly stickerDir;
+    private unbindStickerGate;
     private readonly pipeline;
     private readonly seenMessages;
     private readonly peerChains;

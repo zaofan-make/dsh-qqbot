@@ -17,7 +17,9 @@ const MAX_PEERS_PER_ROOT = 200;
 
 const queuesByKey = new Map<string, string[]>();
 const resetGenByKey = new Map<string, number>();
+const rootMinGenByRoot = new Map<string, number>();
 const resetListenersByRoot = new Map<string, Set<(peerKey: string) => void>>();
+let globalResetGen = 0;
 
 function normRoot(dataRoot: string | undefined): string {
   const s = String(dataRoot ?? '').trim();
@@ -29,7 +31,9 @@ function fullKey(dataRoot: string | undefined, peerKey: string): string {
 }
 
 export function currentPeerResetGen(dataRoot: string | undefined, peerKey: string): number {
-  return resetGenByKey.get(fullKey(dataRoot, peerKey)) ?? 0;
+  const root = normRoot(dataRoot);
+  const k = `${root}::${peerKey}`;
+  return Math.max(resetGenByKey.get(k) ?? 0, rootMinGenByRoot.get(root) ?? 0);
 }
 
 export function formatPendingSilentLine(
@@ -68,7 +72,7 @@ export function enqueuePendingSilent(
 ): void {
   if (!peerKey || !line) return;
   const k = fullKey(dataRoot, peerKey);
-  if (expectedGen !== undefined && (resetGenByKey.get(k) ?? 0) !== expectedGen) return;
+  if (expectedGen !== undefined && currentPeerResetGen(dataRoot, peerKey) !== expectedGen) return;
   if (!queuesByKey.has(k)) {
     const prefix = `${normRoot(dataRoot)}::`;
     let count = 0;
@@ -96,7 +100,7 @@ export function takePendingSilent(
   peerKey: string,
 ): { lines: string[]; gen: number } {
   const k = fullKey(dataRoot, peerKey);
-  const gen = resetGenByKey.get(k) ?? 0;
+  const gen = currentPeerResetGen(dataRoot, peerKey);
   const list = queuesByKey.get(k);
   if (!list || list.length === 0) return { lines: [], gen };
   const lines = list.splice(0, list.length);
@@ -104,7 +108,7 @@ export function takePendingSilent(
   return { lines, gen };
 }
 
-/** 仅当重置代次未变时归还队头，彻底阻止 `/new` 换档后旧批次把过期摘要塞回新会话 */
+/** 仅当重置代次未变时归还队头，彻底阻止 `/new` 换档或卸载后旧批次把过期摘要塞回新会话 */
 export function restorePendingSilent(
   dataRoot: string | undefined,
   peerKey: string,
@@ -112,8 +116,8 @@ export function restorePendingSilent(
   expectedGen: number,
 ): void {
   if (!peerKey || !lines || lines.length === 0) return;
+  if (currentPeerResetGen(dataRoot, peerKey) !== expectedGen) return;
   const k = fullKey(dataRoot, peerKey);
-  if ((resetGenByKey.get(k) ?? 0) !== expectedGen) return;
   const cur = queuesByKey.get(k) ?? [];
   const merged = [...lines, ...cur];
   if (merged.length > MAX_LINES_PER_PEER) {
@@ -127,7 +131,7 @@ export function clearPendingSilent(dataRoot: string | undefined, peerKey: string
   if (!peerKey) return;
   const k = fullKey(dataRoot, peerKey);
   queuesByKey.delete(k);
-  resetGenByKey.set(k, (resetGenByKey.get(k) ?? 0) + 1);
+  resetGenByKey.set(k, ++globalResetGen);
 }
 
 /** 结构化会话重置通知（由 SessionManager.startNewSession / remove 成功时调用）：清暂存 + 递增代次 + 通知防抖层清窗 */
@@ -158,13 +162,15 @@ export function onPeerReset(dataRoot: string | undefined, fn: (peerKey: string) 
   };
 }
 
-/** 实例卸载时清理该数据根下的全部暂存队列与代次表 */
+/** 实例卸载时清理该数据根下的全部暂存队列，并推进根级最小代次使所有旧任务代次永久失效（绝不回退为 0） */
 export function clearPendingSilentByRoot(dataRoot: string | undefined): void {
-  const prefix = `${normRoot(dataRoot)}::`;
+  const root = normRoot(dataRoot);
+  const prefix = `${root}::`;
   for (const k of [...queuesByKey.keys()]) {
     if (k.startsWith(prefix)) queuesByKey.delete(k);
   }
   for (const k of [...resetGenByKey.keys()]) {
     if (k.startsWith(prefix)) resetGenByKey.delete(k);
   }
+  rootMinGenByRoot.set(root, ++globalResetGen);
 }

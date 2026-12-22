@@ -80,6 +80,13 @@ export declare function wakeOriginOf(msg: {
  * 处理 QQ 入站消息（已经过 SDK 中间件链）
  */
 export declare function handleInbound(rawMsg: unknown, manager: SessionManager, config: ImQQBotConfig, logger: Logger, state?: Record<string, unknown>): Promise<void>;
+/**
+ * 图片预检专用下载(2026-09-13): 直接用 node:https 取 Buffer, **不经 attachment.ts 的 download()**
+ * —— 那个带 SSRF 防护(assertSafeHostname), 在宿主环境里会静默失败(实测: 手工 https 能下、运行时却命中不了)。
+ * 任何失败 → undefined(调用方当"判不了"处理, 绝不拦消息)。
+ */
+type ImageFetcherFn = (url: string, maxBytes?: number) => Promise<Buffer | undefined>;
+export declare function __setImageFetcherForTest(fn: ImageFetcherFn | undefined): void;
 export declare function buildQuoteBlock(quote: ResolvedQuote | undefined, stickerDir: string): string;
 /**
  * Layer 2 成品：引用块 + 紧随其后的 `[当前]`（短标记见 markers.ts）。
@@ -117,4 +124,5 @@ export declare function buildUserMessage(userContent: string, quotePart: string,
 ownerOpenid?: string, 
 /** 白名单第一位的显示名（台账反查）—— 同上 */
 ownerName?: string, ownerNick?: string): string;
+export {};
 //# sourceMappingURL=inbound.d.ts.map

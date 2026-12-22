@@ -608,6 +608,8 @@ onControl) {
             //   若期间前序批次或 Web 直发启动了回合（turnActive / turnDispatched），将静默批次重新放回队头等待回合结束，
             //   严守 queue 专注模式语义，不提前通过 agent.inject 泄露给正在运行的回合。
             const flushPreDownloaded = w.preDownloadedByUrl ? new Map(w.preDownloadedByUrl) : new Map();
+            const isOfficialIm = config.transport === 'official-im'
+                || Boolean(trigger.msg.platformRef);
             const downloadWithCache = async (atts, msgId) => {
                 const reused = [];
                 const need = [];
@@ -616,7 +618,8 @@ onControl) {
                     if (cached && cached.downloaded !== false && cached.localPath && existsSync(cached.localPath)) {
                         reused.push(cached);
                     }
-                    else if (a.url && /^https?:\/\//i.test(String(a.url).trim())) {
+                    else if (a.url && !isOfficialIm && /^https?:\/\//i.test(String(a.url).trim())) {
+                        // 官方 IM 媒体严格收敛在连接器 im.media.readFile，防抖补拉绝不直连外部 HTTPS URL（防 SSRF）
                         need.push(a);
                     }
                 }
@@ -932,7 +935,39 @@ onControl) {
                         if (c2cPeerId) {
                             const c2cKey = `c2c:${c2cPeerId}`;
                             const prev = cooldownAt.get(c2cKey);
-                            cooldownAt.set(c2cKey, Date.now());
+                            const nowMs = Date.now();
+                            const passedMs = nowMs - (prev ?? 0);
+                            // 在串行临界区内复核私聊冷却，避免前一批下载文件期间第二批绕过 directIntervalSec
+                            if (prev !== undefined && passedMs < directSecFlush * 1000) {
+                                const retryMs = Math.max(500, directSecFlush * 1000 - passedMs);
+                                let targetW = windows.get(key);
+                                if (!targetW) {
+                                    targetW = {
+                                        entries: [...entries],
+                                        timer: null,
+                                        quote: w.quote,
+                                        quoteByMsg: w.quoteByMsg,
+                                        turnDeferred: w.turnDeferred,
+                                        ...(flushPreDownloaded.size > 0 ? { preDownloadedByUrl: new Map(flushPreDownloaded) } : {}),
+                                    };
+                                    windows.set(key, targetW);
+                                }
+                                else {
+                                    targetW.entries = [...entries, ...targetW.entries];
+                                    if (flushPreDownloaded.size > 0) {
+                                        if (!targetW.preDownloadedByUrl)
+                                            targetW.preDownloadedByUrl = new Map();
+                                        for (const [u, f] of flushPreDownloaded)
+                                            if (!targetW.preDownloadedByUrl.has(u))
+                                                targetW.preDownloadedByUrl.set(u, f);
+                                    }
+                                }
+                                clearTimer(targetW);
+                                targetW.timer = setTimeout(() => void flush(key, targetW), retryMs);
+                                targetW.timer.unref?.();
+                                return;
+                            }
+                            cooldownAt.set(c2cKey, nowMs);
                             c2cCooldownRollback = {
                                 prev,
                                 restore: () => { if (prev === undefined)

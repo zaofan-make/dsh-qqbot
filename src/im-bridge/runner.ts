@@ -21,7 +21,7 @@ import { dataRootOf, stickerDirOf } from '../gateway/data-root.js';
 import { registerOutboundOwner, unregisterOutboundOwner } from '../features/ext-outbound.js';
 import { registerSessionManager } from '../features/session-registry.js';
 import { configureStickerStore } from '../features/sticker-store.js';
-import { bindStickerGates, flushStickerGate, initStickerGate, unbindStickerGates } from '../features/sticker-gate.js';
+import { bindStickerGates, flushStickerGate, initStickerGate } from '../features/sticker-gate.js';
 import { configureScheduleStore } from '../features/schedule-store.js';
 import { startScheduler } from '../features/scheduler.js';
 import { initContextlessStore } from '../features/contextless-store.js';
@@ -78,7 +78,7 @@ export class ClaimedBotRuntime {
   private readonly getIm: () => ImServiceLike | undefined;
   private readonly logger: Logger;
   private readonly dataRoot: string;
-  private readonly stickerDir: string;
+  private unbindStickerGate: (() => void) | undefined;
   private readonly pipeline: OfficialImPipelineHandle;
   private readonly seenMessages = new Set<string>();
   private readonly peerChains = new Map<string, Promise<void>>();
@@ -195,12 +195,11 @@ export class ClaimedBotRuntime {
     const dr = dataRootOf(this.botConfig);
     const stickerDir = stickerDirOf(this.botConfig);
     this.dataRoot = dr;
-    this.stickerDir = stickerDir;
     const schedDir = join(dr, '.qqbot');
     try { configureStickerStore(stickerDir, this.logger, this.settingsNs); } catch { /* ignore */ }
     try {
       initStickerGate(stickerDir, this.logger, this.settingsNs);
-      bindStickerGates(() => this.botConfig.sticker?.gates, stickerDir);
+      this.unbindStickerGate = bindStickerGates(() => this.botConfig.sticker?.gates, stickerDir);
     } catch { /* ignore */ }
     try { configureScheduleStore(schedDir, this.logger, this.settingsNs); } catch { /* ignore */ }
     try { initContextlessStore(dr); } catch { /* ignore */ }
@@ -442,7 +441,8 @@ export class ClaimedBotRuntime {
     this.stopScheduler = undefined;
     try { this.pipeline.dispose(); } catch { /* ignore */ }
     try { flushStickerGate(); } catch { /* ignore */ }
-    try { unbindStickerGates(this.stickerDir); } catch { /* ignore */ }
+    try { this.unbindStickerGate?.(); } catch { /* ignore */ }
+    this.unbindStickerGate = undefined;
     try { clearImageAggregateHooks(this.dataRoot); } catch { /* ignore */ }
     try { removeChannelBridge(this.manager); } catch { /* ignore */ }
     try { unregisterOutboundOwner(this.sender); } catch { /* ignore */ }

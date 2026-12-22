@@ -6,7 +6,7 @@ import { dataRootOf, stickerDirOf } from '../gateway/data-root.js';
 import { registerOutboundOwner, unregisterOutboundOwner } from '../features/ext-outbound.js';
 import { registerSessionManager } from '../features/session-registry.js';
 import { configureStickerStore } from '../features/sticker-store.js';
-import { bindStickerGates, flushStickerGate, initStickerGate, unbindStickerGates } from '../features/sticker-gate.js';
+import { bindStickerGates, flushStickerGate, initStickerGate } from '../features/sticker-gate.js';
 import { configureScheduleStore } from '../features/schedule-store.js';
 import { startScheduler } from '../features/scheduler.js';
 import { initContextlessStore } from '../features/contextless-store.js';
@@ -33,7 +33,7 @@ export class ClaimedBotRuntime {
     getIm;
     logger;
     dataRoot;
-    stickerDir;
+    unbindStickerGate;
     pipeline;
     seenMessages = new Set();
     peerChains = new Map();
@@ -146,7 +146,6 @@ export class ClaimedBotRuntime {
         const dr = dataRootOf(this.botConfig);
         const stickerDir = stickerDirOf(this.botConfig);
         this.dataRoot = dr;
-        this.stickerDir = stickerDir;
         const schedDir = join(dr, '.qqbot');
         try {
             configureStickerStore(stickerDir, this.logger, this.settingsNs);
@@ -154,7 +153,7 @@ export class ClaimedBotRuntime {
         catch { /* ignore */ }
         try {
             initStickerGate(stickerDir, this.logger, this.settingsNs);
-            bindStickerGates(() => this.botConfig.sticker?.gates, stickerDir);
+            this.unbindStickerGate = bindStickerGates(() => this.botConfig.sticker?.gates, stickerDir);
         }
         catch { /* ignore */ }
         try {
@@ -452,9 +451,10 @@ export class ClaimedBotRuntime {
         }
         catch { /* ignore */ }
         try {
-            unbindStickerGates(this.stickerDir);
+            this.unbindStickerGate?.();
         }
         catch { /* ignore */ }
+        this.unbindStickerGate = undefined;
         try {
             clearImageAggregateHooks(this.dataRoot);
         }

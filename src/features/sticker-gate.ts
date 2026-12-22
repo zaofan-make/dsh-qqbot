@@ -107,21 +107,34 @@ function todayKey(now = Date.now()): string {
 let _gatesGetter: (() => StickerGatesConfig) | null = null;
 const _gatesGetterByDir = new Map<string, () => StickerGatesConfig>();
 
-export function bindStickerGates(getter: () => StickerGatesConfig, dataDir?: string): void {
+export function bindStickerGates(getter: () => StickerGatesConfig, dataDir?: string): () => void {
   if (dataDir) {
-    _gatesGetterByDir.set(resolve(dataDir), getter);
-    if (!_gatesGetter) _gatesGetter = getter;
-    return;
+    const key = resolve(dataDir);
+    const prev = _gatesGetterByDir.get(key);
+    _gatesGetterByDir.set(key, getter);
+    // 替换同目录旧绑定时同步更新默认槽，避免默认槽仍指向已被替换/将卸载的旧运行时
+    if (!_gatesGetter || (prev && _gatesGetter === prev)) _gatesGetter = getter;
+    return () => unbindStickerGates(dataDir, getter);
   }
   _gatesGetter = getter;
+  return () => {
+    if (_gatesGetter === getter) {
+      const next = _gatesGetterByDir.values().next().value as (() => StickerGatesConfig) | undefined;
+      _gatesGetter = next ?? null;
+    }
+  };
 }
 
-export function unbindStickerGates(dataDir: string): void {
+export function unbindStickerGates(dataDir: string, expectedGetter?: () => StickerGatesConfig): void {
   if (!dataDir) return;
   const key = resolve(dataDir);
-  const removed = _gatesGetterByDir.get(key);
-  _gatesGetterByDir.delete(key);
-  if (removed && _gatesGetter === removed) {
+  const cur = _gatesGetterByDir.get(key);
+  // 若传入了绑定所有者（getter），仅当目录项仍属于该所有者时才删除，避免误删共享同目录的新运行时绑定
+  if (!expectedGetter || cur === expectedGetter) {
+    _gatesGetterByDir.delete(key);
+  }
+  const target = expectedGetter ?? cur;
+  if (target && _gatesGetter === target) {
     const next = _gatesGetterByDir.values().next().value as (() => StickerGatesConfig) | undefined;
     _gatesGetter = next ?? null;
   }

@@ -2224,9 +2224,47 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
     await handle.dispose();
   });
 
-  it('P1-v3-3: official IM never invokes external HTTPS fetchImageBuffer in prefetch OR value-gate when readFile fails', async () => {
+  it('P1-v3-3: official IM never invokes fetchImageBuffer (prefetch/value-gate) OR debounce HTTPS file download when readFile fails, and root cleanup/shared sticker unbind stay isolated', async () => {
+    const { __setImageFetcherForTest } = await import('../transport/inbound.js');
+    const {
+      clearPendingSilentByRoot,
+      enqueuePendingSilent,
+      restorePendingSilent,
+      takePendingSilent,
+    } = await import('../features/pending-silent.js');
+    const { bindStickerGates, getStickerGate, initStickerGate } = await import('../features/sticker-gate.js');
+
+    // 1. 根清理后旧代次永久失效（不回退为 0）
+    const rootIso = join(tmpDir, 'root-gen-iso');
+    enqueuePendingSilent(rootIso, 'c2c:U1', '- 用户: 旧运行时暂存');
+    const taken0 = takePendingSilent(rootIso, 'c2c:U1');
+    clearPendingSilentByRoot(rootIso);
+    restorePendingSilent(rootIso, 'c2c:U1', taken0.lines, taken0.gen);
+    enqueuePendingSilent(rootIso, 'c2c:U1', '- 用户: 旧代次补入', taken0.gen);
+    expect(takePendingSilent(rootIso, 'c2c:U1').lines).toEqual([]);
+
+    // 2. 共享同 sticker.dataDir 时，卸载先注册的 A 不会误删后注册的 B
+    const sharedStDir = join(tmpDir, 'shared-sticker-dir');
+    mkdirSync(join(sharedStDir, 'lib', 'library'), { recursive: true });
+    const sharedImg = join(sharedStDir, 'lib', 'library', 's.png');
+    writeFileSync(sharedImg, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    initStickerGate(sharedStDir, createLogger(), 'ns-share-a');
+    const unbindA = bindStickerGates(() => ({
+      enabled: false, perTurnMax: 0, perWindowSec: 600, maxPerWindow: 0, dailyBudgetPerGroup: 0,
+      dupTTLHours: 0, activityWindowSec: 3600, activityMinMsgs: 0, bannedGroups: [], libRoots: [],
+    }), sharedStDir);
+    const unbindB = bindStickerGates(() => ({
+      enabled: true, perTurnMax: 1, perWindowSec: 600, maxPerWindow: 0, dailyBudgetPerGroup: 0,
+      dupTTLHours: 0, activityWindowSec: 3600, activityMinMsgs: 0, bannedGroups: ['G_ONLY_B'], libRoots: [],
+    }), sharedStDir);
+    unbindA();
+    const verdictB = getStickerGate(sharedStDir).checkMedia({ kind: 'image', localPath: sharedImg, groupId: 'G_ONLY_B' });
+    expect(verdictB.allowed).toBe(false);
+    unbindB();
+
+    // 3. 官方 IM：监视真实 fetchImageBuffer 路径 + 验证价值闸门确已执行且拦截 + 防抖文件附件不直连外网 HTTPS
     const host = createMockHost();
-    const { agents } = createMockAgents();
+    const { agents, created } = createMockAgents();
     const logger = createLogger();
     const readFile = vi.fn(async () => ({ skipped: 'unavailable' }));
     host.services.set('im', {
@@ -2235,9 +2273,10 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
       sendMarkdown: vi.fn(async () => ({ status: 'confirmed' as const })),
     } satisfies ImServiceLike);
 
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
-      throw new Error('SSRF regression: external fetch must not be called for official IM');
+    const imgFetchSpy = vi.fn(async () => {
+      throw new Error('SSRF regression: fetchImageBuffer must not be called for official IM');
     });
+    __setImageFetcherForTest(imgFetchSpy);
 
     try {
       const cfg = {
@@ -2274,25 +2313,59 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
         chatId: 'tg_grp_ssrf',
         chatType: 'group',
         seq: 12,
-        text: '看图',
+        text: '哈哈',
         mentions: { self: false, all: false },
         addressed: false,
         content: {
           type: 'message',
           attrs: {},
           children: [
-            { type: 'text', attrs: { content: '看图' }, children: [] },
+            { type: 'text', attrs: { content: '哈哈' }, children: [] },
             { type: 'img', attrs: { src: 'https://169.254.169.254/latest/meta-data/img.png', alt: 'probe.png' }, children: [] },
           ],
         },
       }), fallback);
 
       expect(readFile).toHaveBeenCalledTimes(1);
-      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(imgFetchSpy).not.toHaveBeenCalled();
+      // 确认价值闸门真实跑到了（建档但未发起外部下载）
+      expect(created).toHaveLength(1);
+
+      // 4. 开启防抖（关闭价值门控让私聊正常派发）后，官方 IM 文件附件 readFile 失败时，debounce.downloadWithCache 也不得发起外网 HTTPS 请求
+      handle.syncLiveConfig({
+        ...cfg,
+        localModel: { ...cfg.localModel, valueGate: 'off' },
+        behavior: {
+          freeIntervalSec: 0,
+          mentionIntervalSec: 0,
+          directIntervalSec: 0,
+          debounce: { enabled: true, silenceSec: 0.05, maxMsgs: 10, mentionDelayed: true, busySendMode: 'queue' },
+        },
+      } as ImQQBotConfig);
+
+      await host.waterfall('im/message', makeImEvent({
+        botId: 'telegram:bot_ssrf_guard',
+        chatId: 'tg_dm_ssrf_file',
+        chatType: 'direct',
+        seq: 13,
+        text: '看文件',
+        content: {
+          type: 'message',
+          attrs: {},
+          children: [
+            { type: 'text', attrs: { content: '看文件' }, children: [] },
+            { type: 'file', attrs: { src: 'https://169.254.169.254/secret.txt', name: 'secret.txt' }, children: [] },
+          ],
+        },
+      }), fallback);
+      await new Promise((r) => setTimeout(r, 180));
+      const dmSess = created.find((c) => c.followups.some((f) => JSON.stringify(f).includes('secret.txt')));
+      expect(dmSess).toBeDefined();
+      expect(imgFetchSpy).not.toHaveBeenCalled();
 
       await handle.dispose();
     } finally {
-      fetchSpy.mockRestore();
+      __setImageFetcherForTest(undefined);
     }
   });
 });

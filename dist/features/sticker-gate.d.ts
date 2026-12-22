@@ -24,8 +24,8 @@ export interface MediaGateVerdict {
 }
 /** 是否库内表情包路径: roots = [dataDir/lib] + gates.libRoots(追加前缀) */
 export declare function isStickerPath(p: string | undefined, dataDir: string, libRoots?: string[]): boolean;
-export declare function bindStickerGates(getter: () => StickerGatesConfig, dataDir?: string): void;
-export declare function unbindStickerGates(dataDir: string): void;
+export declare function bindStickerGates(getter: () => StickerGatesConfig, dataDir?: string): () => void;
+export declare function unbindStickerGates(dataDir: string, expectedGetter?: () => StickerGatesConfig): void;
 /**
  * 闸门状态(跨重启持久: used 去重 / budget 日预算)。
  * 窗口频率 ring / 活性 ring 为内存态(窗口短, 重启重计可接受, 与定稿一致)。
