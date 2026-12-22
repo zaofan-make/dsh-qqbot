@@ -12,11 +12,46 @@
  * - 兼容 `cordis-plugin-im-core@5`（`bot.send(target, content)`）与旧版 `bot.sendMessage` 回退；
  * - 流式发送自动包裹 `<markdown>` 元素并在 `close` 失败时兜底回退静态发送。
  */
-import { basename, resolve as resolvePath } from 'node:path';
+import { readFileSync, statSync } from 'node:fs';
+import { basename, extname, resolve as resolvePath } from 'node:path';
 import { pathToFileURL } from 'node:url';
 const MAX_PEER_CTX = 500;
 const PEER_CTX_TTL_MS = 2 * 60 * 60_000;
 const MAX_QUOTED_KEYS = 500;
+const MAX_INLINE_FALLBACK_BYTES = 10 * 1024 * 1024;
+const EXT_TO_MIME = {
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp',
+    '.gif': 'image/gif',
+    '.bmp': 'image/bmp',
+    '.mp3': 'audio/mpeg',
+    '.wav': 'audio/wav',
+    '.ogg': 'audio/ogg',
+    '.opus': 'audio/opus',
+    '.m4a': 'audio/mp4',
+    '.mp4': 'video/mp4',
+    '.mov': 'video/quicktime',
+    '.webm': 'video/webm',
+    '.pdf': 'application/pdf',
+    '.txt': 'text/plain',
+};
+/** 本地文件转 `data:<mime>;base64,...`（供 `file://` 经 `ctx.http` 读取受阻时直走 `inlineResource` 兜底） */
+export function toOfficialDataUrl(localPath) {
+    try {
+        const abs = resolvePath(String(localPath ?? '').trim());
+        const st = statSync(abs);
+        if (!st.isFile() || st.size <= 0 || st.size > MAX_INLINE_FALLBACK_BYTES)
+            return undefined;
+        const mime = EXT_TO_MIME[extname(abs).toLowerCase()] ?? 'application/octet-stream';
+        const b64 = readFileSync(abs).toString('base64');
+        return `data:${mime};base64,${b64}`;
+    }
+    catch {
+        return undefined;
+    }
+}
 /** 构造平台无关 Satori 媒体 `<message>` 元素（普通对象，原生通过 `@deepseek-ai/satori-element` `isElement` 校验） */
 export function buildOfficialMediaElement(kind, src, name) {
     const cleanName = typeof name === 'string' && name.trim() ? name.trim() : undefined;
@@ -232,6 +267,7 @@ export function createOfficialImSender(opts) {
         // status === 'failed' 或 dropped: true
         const errMsg = `[im-bridge] 出站发送失败 (${chatKey}${res.dropped ? ', dropped' : ''}): ${res.error || 'unknown error'}`;
         logger.error?.(errMsg);
+        console.error(errMsg);
         throw new Error(errMsg);
     };
     const callSendMarkdown = async (chatKey, chatType, channelId, text, sendOpts, implicitQuoteCandidate) => {
@@ -291,7 +327,31 @@ export function createOfficialImSender(opts) {
             })();
         const element = buildOfficialMediaElement(kind, src, name);
         const { chatKey, chatType, sendOpts, channelId, implicitQuoteCandidate } = resolveSendTarget(target, { allowImplicitQuote: true });
-        const res = await callSendElement(chatKey, chatType, channelId, element, sendOpts, implicitQuoteCandidate);
+        let res;
+        try {
+            res = await callSendElement(chatKey, chatType, channelId, element, sendOpts, implicitQuoteCandidate);
+        }
+        catch (err) {
+            // 若本机 `file://` 经 `ctx.http` 拉取受阻（如隔离 http/路径编码问题），自动降级为 `data:<mime>;base64,...` 直走 `inlineResource`
+            const errStr = err instanceof Error ? err.message : String(err);
+            if (localPath && /file:|fetch|http|404|ENOENT|cannot fetch|no bytes|invalid/i.test(errStr)) {
+                const dataUrl = toOfficialDataUrl(localPath);
+                if (dataUrl) {
+                    logger.warn?.(`[im-bridge] file:// 发媒体失败，尝试 data:base64 兜底 (${basename(localPath)}): ${errStr}`);
+                    console.warn(`[im-bridge] file:// 发媒体失败，尝试 data:base64 兜底 (${basename(localPath)}): ${errStr}`);
+                    const inlineEl = buildOfficialMediaElement(kind, dataUrl, name);
+                    res = await callSendElement(chatKey, chatType, channelId, inlineEl, sendOpts, implicitQuoteCandidate);
+                }
+                else {
+                    console.error(`[im-bridge] sendMedia(${kind}) 失败 (${localPath}): ${errStr}`);
+                    throw err;
+                }
+            }
+            else {
+                console.error(`[im-bridge] sendMedia(${kind}) 失败 (${src}): ${errStr}`);
+                throw err;
+            }
+        }
         const id = extractResultMessageId(res);
         return id ? { id } : {};
     };

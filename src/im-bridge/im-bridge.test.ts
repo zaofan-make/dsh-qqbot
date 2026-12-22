@@ -388,6 +388,31 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
     expect(env.command).toEqual({ name: 'status', rawInput: '' });
     expect(env.media).toEqual([{ kind: 'image', src: 'satori:lark/img_v3_123', name: 'shot.png' }]);
 
+    // 真实飞书群聊抓包：mentions.self=true，但 mentions.users[] 无 self:true 且 id 为机器人 open_id（ou_xxx）
+    const realFeishuNew = makeImEvent({
+      botId: 'lark:cli_abab8382cb381bcd',
+      chatId: 'oc_9f8fc6f2ece68ed005d472c828dca757',
+      chatType: 'group',
+      text: '@鲸鱼 /new',
+      addressed: true,
+      mentions: { self: true, all: false, users: [{ id: 'ou_c996497d9ffdd4262952947d2dc79f45', name: '鲸鱼' }] },
+      content: {
+        type: 'message',
+        attrs: {},
+        children: [{
+          type: 'p',
+          attrs: {},
+          children: [
+            { type: 'at', attrs: { type: 'user', id: 'ou_c996497d9ffdd4262952947d2dc79f45', name: '鲸鱼' }, children: [] },
+            { type: 'text', attrs: { content: ' /new' }, children: [] },
+          ],
+        }],
+      },
+    });
+    const envNew = fromImMessageEvent(realFeishuNew);
+    expect(envNew.text).toBe('/new');
+    expect(envNew.command).toEqual({ name: 'new', rawInput: '' });
+
     // 真实 cordis-plugin-im-core@5 Session 结构（session.message + session.bot）
     const v5Session: SatoriSessionLike = {
       bot: { id: 'lark:cli_abab8382cb381bcd', platform: 'lark', selfId: 'cli_abab8382cb381bcd' },

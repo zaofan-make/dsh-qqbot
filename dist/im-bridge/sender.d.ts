@@ -21,6 +21,8 @@ export interface OfficialImSender extends QQBotSender {
     rememberInboundContext(env: InboundEnvelope): void;
     getPeerContext(peerId: string): InboundPeerContext | undefined;
 }
+/** 本地文件转 `data:<mime>;base64,...`（供 `file://` 经 `ctx.http` 读取受阻时直走 `inlineResource` 兜底） */
+export declare function toOfficialDataUrl(localPath: string): string | undefined;
 /** 构造平台无关 Satori 媒体 `<message>` 元素（普通对象，原生通过 `@deepseek-ai/satori-element` `isElement` 校验） */
 export declare function buildOfficialMediaElement(kind: 'image' | 'video' | 'voice' | 'file', src: string, name?: string): SatoriElementLike;
 /** 构造 `<markdown>` 元素（供 `ctx.im.stream` 走 `expandMarkdown` 渲染 GFM，而非纯文本） */

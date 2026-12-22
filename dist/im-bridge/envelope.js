@@ -131,6 +131,36 @@ export function stripLeadingBotMention(text, botHints) {
     tryStrip(/^@_user_\d+[\s,，:：]+/i, /^@_user_\d+$/i);
     return out;
 }
+/** 找到消息树最前端的首个 `<at type="user">`（跳过空白文本和外层 `<message>/<p>` 包装） */
+function findLeadingAtUser(node) {
+    if (!node || typeof node !== 'object')
+        return undefined;
+    const type = String(node.type ?? '').toLowerCase();
+    if (type === 'at') {
+        const atType = String(node.attrs?.type ?? '').toLowerCase();
+        if (atType === 'all' || atType === 'here')
+            return undefined;
+        const id = typeof node.attrs?.id === 'string' ? node.attrs.id : undefined;
+        const name = typeof node.attrs?.name === 'string' ? node.attrs.name : undefined;
+        return (id || name) ? { id, name } : undefined;
+    }
+    if (type === 'message' || type === 'p' || type === 'div') {
+        if (!Array.isArray(node.children))
+            return undefined;
+        for (const child of node.children) {
+            if (!child || typeof child !== 'object')
+                continue;
+            const ct = String(child.type ?? '').toLowerCase();
+            if (ct === 'text') {
+                if (String(child.attrs?.content ?? '').trim() === '')
+                    continue;
+                return undefined;
+            }
+            return findLeadingAtUser(child);
+        }
+    }
+    return undefined;
+}
 /** 轻量斜杠命令解析兜底（当上游未给出 `message.command` 时使用） */
 export function parseSlashCommand(text) {
     const s = String(text ?? '').trim();
@@ -161,13 +191,27 @@ export function fromImMessageEvent(ev) {
     const botHints = [];
     if (selfId)
         botHints.push(selfId);
-    if (Array.isArray(msg.mentions?.users)) {
-        for (const u of msg.mentions.users) {
-            if (u?.self && u.name)
-                botHints.push(u.name);
-            if (u?.self && u.id)
-                botHints.push(u.id);
+    const users = Array.isArray(msg.mentions?.users) ? msg.mentions.users : [];
+    for (const u of users) {
+        if (u?.self && u.name)
+            botHints.push(u.name);
+        if (u?.self && u.id)
+            botHints.push(u.id);
+    }
+    // 飞书实机抓包：群聊 @机器人 时 mentions.self=true，但 mentions.users[] 里没有 self:true 字段且 id 为机器人 open_id（ou_xxx）；
+    // 当仅 @ 了 1 位用户且 mentions.self=true，或消息首节点为 <at type="user"> 时，将其 name/id 纳入剥离候选。
+    if (mentionsSelf) {
+        if (users.length === 1) {
+            if (users[0]?.name)
+                botHints.push(users[0].name);
+            if (users[0]?.id)
+                botHints.push(users[0].id);
         }
+        const firstAt = findLeadingAtUser(msg.content);
+        if (firstAt?.name)
+            botHints.push(firstAt.name);
+        if (firstAt?.id)
+            botHints.push(firstAt.id);
     }
     const stripped = (mentionsSelf || addressed) ? stripLeadingBotMention(rawText, botHints) : rawText.trim();
     const command = msg.command ?? parseSlashCommand(stripped);
