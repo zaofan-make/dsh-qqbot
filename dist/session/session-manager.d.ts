@@ -260,6 +260,10 @@ export declare class SessionManager {
     exportMarkdown(scope: ChatScope, peerId: string): string;
     private countMessages;
     private sessionKey;
+    /** 对外暴露与存储口径完全一致的会话键（供 /status 回显与跨平台工具复用） */
+    sessionKeyForPeer(scope: ChatScope, peerId: string): string;
+    /** 判断某 DSH sessionId 是否归属本实例（同时覆盖内存活跃表与持久化 PrefsStore，防空闲回收/重启后漏判） */
+    hasKnownSessionId(sid: string): boolean;
     /** 解析 QQ (`qqbot:<appId>:<scope>:<peerId>`) 或官方 IM (`im:<platform>:<appId>:<scope>:<peerId>`) 会话键 */
     private static parseAnySessionKey;
     /**

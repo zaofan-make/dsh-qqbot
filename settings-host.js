@@ -2182,7 +2182,7 @@ export function apply(ctx) {
           const transportMerged = pickOwn('transport') === 'official-im' ? 'official-im' : 'qq';
           const officialSatoriId = pickOwn('officialSatoriId');
           const platformMerged = pickOwn('platform') || (transportMerged === 'official-im' && officialSatoriId.includes(':') ? officialSatoriId.split(':')[0] : 'qq');
-          const officialLabel = pickOwn('officialLabel');
+          const officialLabel = ownCfg.officialLabel !== undefined ? String(ownCfg.officialLabel) : String(b.cfg?.officialLabel ?? '');
           // 数据根与 dist 侧 dataRootOf 对齐: 未配 dataRoot → `{cwd}/dshqqbot`(2026-09-12 新默认)
           const droot = pickOwn('dataRoot') || b.cfg?.dataRoot || (cwd ? join(cwd, 'dshqqbot') : '');
           return {
@@ -2211,11 +2211,46 @@ export function apply(ctx) {
       });
     } catch (e) { writeJson(res, 500, { error: String(e?.message ?? e) }); }
   });
+  /** 按运行时口径解析 QQ appId 的环境占位符（__FROM_ENV__ / process.env.*），用于同号碰撞检查 */
+  function resolveQqAppIdForCollision(raw) {
+    const s = String(raw ?? '').trim();
+    if (!s) return '';
+    if (s === '__FROM_ENV__') return String(process.env.QQBOT_APPID || '').trim();
+    if (s.startsWith('process.env.')) {
+      const k = s.slice('process.env.'.length).trim();
+      return k ? String(process.env[k] || '').trim() : '';
+    }
+    return s;
+  }
   // 保存账号清单: body {instances:[{id,appId,appSecret,preset,cwd,disabled,remove}]}
   route(ctx, 'POST', '/api/qqbot-settings/accounts/save', async (req, res) => {
     const body = await readJsonBody(req);
     if (!body || !Array.isArray(body.instances)) return writeJson(res, 400, { error: 'instances 数组必填' });
     try {
+      // 校验启用中的自研 QQ 账号与启用中的官方 QQ 账号是否同 appId 碰撞（防止停用自研号认领后再重新勾选启用）
+      const enabledQqByApp = new Map();
+      const enabledOfficialQq = [];
+      for (const inst of body.instances) {
+        if (!inst || inst.remove || inst.disabled) continue;
+        const isOff = inst.transport === 'official-im' || !!inst.officialSatoriId;
+        if (isOff) {
+          const sid = String(inst.officialSatoriId || '').trim();
+          const plat = String(inst.platform || (sid.includes(':') ? sid.split(':')[0] : '')).trim().toLowerCase();
+          const selfId = sid.includes(':') ? sid.slice(sid.indexOf(':') + 1).trim() : String(inst.appId || '').trim();
+          if (plat === 'qq' && selfId) enabledOfficialQq.push({ id: String(inst.id || ''), selfId });
+        } else {
+          const realApp = resolveQqAppIdForCollision(inst.appId);
+          if (realApp) enabledQqByApp.set(realApp, String(inst.id || ''));
+        }
+      }
+      for (const off of enabledOfficialQq) {
+        const hit = enabledQqByApp.get(off.selfId);
+        if (hit) {
+          return writeJson(res, 409, {
+            error: `保存被拒：自研 QQ 账号 ${hit} 与官方 QQ 账号 ${off.id} 使用了相同的 appId (${off.selfId})，同时启用会被腾讯网关互踢，请先停用其中一个`,
+          });
+        }
+      }
       const r = saveInstances(body.instances);
       writeJson(res, r.ok ? 200 : 400, r);
     } catch (e) { writeJson(res, 500, { error: String(e?.message ?? e) }); }
@@ -2232,7 +2267,7 @@ export function apply(ctx) {
       const rootCtx = typeof rootMod.rootOf === 'function' ? rootMod.rootOf(ctx) : ctx;
       const hasImConnector = !!(rootCtx && typeof rootCtx.get === 'function' && rootCtx.get('imConnector'));
       const { bots: patchBots, hasFile } = parsePatch();
-      // 建立「已认领 satoriId → ns」与「已启用自研 QQ appId → ns」反查表
+      // 建立「已认领 satoriId → ns」与「已启用自研 QQ appId → ns」反查表（解析 __FROM_ENV__ / process.env.*）
       const claimedMap = new Map();
       const qqAppMap = new Map();
       for (const b of patchBots) {
@@ -2241,7 +2276,7 @@ export function apply(ctx) {
         const disabled = !!b.disabled || own.disabled === true;
         const transport = (own.transport || b.cfg?.transport) === 'official-im' ? 'official-im' : 'qq';
         const satoriId = String(own.officialSatoriId || b.cfg?.officialSatoriId || '').trim();
-        const appId = String(own.appId || b.cfg?.appId || '').trim();
+        const appId = resolveQqAppIdForCollision(own.appId !== undefined && own.appId !== '' ? own.appId : b.cfg?.appId);
         if (transport === 'official-im' && satoriId) {
           claimedMap.set(satoriId, { ns: b.id, disabled });
         } else if (transport === 'qq' && appId && !disabled) {
@@ -2288,7 +2323,7 @@ export function apply(ctx) {
       const { bots: patchBots, hasFile } = parsePatchFrom(undefined);
       if (!hasFile) return writeJson(res, 400, { error: '找不到 cordis.patch.yml(仅 web profile 支持)' });
 
-      // 校验是否已被认领 / 是否与自研 QQ appId 冲突
+      // 校验是否已被认领 / 是否与自研 QQ appId 冲突（解析 __FROM_ENV__ / process.env.*）
       const existingIds = new Set(patchBots.map((b) => b.id));
       for (const b of patchBots) {
         let own = {};
@@ -2296,7 +2331,7 @@ export function apply(ctx) {
         const disabled = !!b.disabled || own.disabled === true;
         const transport = (own.transport || b.cfg?.transport) === 'official-im' ? 'official-im' : 'qq';
         const curSid = String(own.officialSatoriId || b.cfg?.officialSatoriId || '').trim();
-        const curAppId = String(own.appId || b.cfg?.appId || '').trim();
+        const curAppId = resolveQqAppIdForCollision(own.appId !== undefined && own.appId !== '' ? own.appId : b.cfg?.appId);
         if (transport === 'official-im' && curSid === satoriId) {
           return writeJson(res, 409, { error: `该官方机器人已由账号 ${b.id} 认领${disabled ? '（当前已停用，可在账号页重新启用）' : ''}`, existingNs: b.id });
         }
@@ -2314,15 +2349,32 @@ export function apply(ctx) {
       const dispatchCwd = String(found?.dispatch?.cwd || '').trim();
       const chosenCwd = String(body.cwd || (dispatchCwd && existsSync(dispatchCwd) ? dispatchCwd : '') || '').trim();
       const chosenPreset = String(body.preset || found?.dispatch?.agentPreset || '').trim();
-      const chosenDataRoot = String(body.dataRoot || (chosenCwd ? join(chosenCwd, 'dshqqbot') : '') || '').trim();
-
-      // 生成符合 parsePatchFrom `/^im-qqbot(-|$)/` 的唯一实例 id（如 im-qqbot-lark-1）
+      // ★ 默认 dataRoot 强制按平台与机器人 ID 隔离（dshqqbot-im/<platform>-<selfId>），
+      //   彻底杜绝与 QQ 实例或其他官方 IM（Telegram/Discord/飞书）共用 cwd 时撞台账/预热/model-prefs/outboundOwner！
       const safePlat = platform.replace(/[^a-z0-9]/gi, '').toLowerCase() || 'im';
-      let seq = 1;
-      let newId = `im-qqbot-${safePlat}-${seq}`;
-      while (existingIds.has(newId)) {
+      const safeSelf = selfId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32) || 'bot';
+      const chosenDataRoot = String(
+        body.dataRoot || (chosenCwd ? join(chosenCwd, 'dshqqbot-im', `${safePlat}-${safeSelf}`) : '') || '',
+      ).trim();
+
+      // 生成符合 `/^im-qqbot(-|$)/` 且绑定本机器人短指纹的唯一实例 id（不复用已删其他机器人的编号与旧设置）
+      const shortTag = selfId.replace(/[^a-z0-9]/gi, '').toLowerCase().slice(-6) || 'bot';
+      const baseNewId = `im-qqbot-${safePlat}-${shortTag}`;
+      let newId = baseNewId;
+      let seq = 2;
+      const isOccupiedByOtherBot = (candidateId) => {
+        if (existingIds.has(candidateId)) return true;
+        try {
+          const prevOwn = readOwnSettings(candidateId);
+          if (prevOwn && Object.keys(prevOwn).length > 0 && prevOwn.officialSatoriId && prevOwn.officialSatoriId !== satoriId) {
+            return true;
+          }
+        } catch { /* ignore */ }
+        return false;
+      };
+      while (isOccupiedByOtherBot(newId)) {
+        newId = `${baseNewId}-${seq}`;
         seq += 1;
-        newId = `im-qqbot-${safePlat}-${seq}`;
       }
 
       // 保留全部现有实例，仅追加新的 official-im 实例
@@ -2330,12 +2382,13 @@ export function apply(ctx) {
         let own = {};
         try { own = readOwnSettings(String(b.cfg?.settingsNs || b.id)) || {}; } catch { own = {}; }
         const pick = (k) => (own[k] !== undefined && own[k] !== '' ? own[k] : (b.cfg?.[k] ?? ''));
+        const lblVal = own.officialLabel !== undefined ? own.officialLabel : b.cfg?.officialLabel;
         return {
           id: b.id,
           transport: pick('transport') === 'official-im' ? 'official-im' : 'qq',
           platform: pick('platform') || undefined,
           officialSatoriId: pick('officialSatoriId') || undefined,
-          officialLabel: pick('officialLabel') || undefined,
+          ...(lblVal !== undefined ? { officialLabel: lblVal } : {}),
           appId: pick('appId') || '',
           appSecret: SECRET_MASK,
           preset: pick('preset') || '',
@@ -2361,18 +2414,20 @@ export function apply(ctx) {
       const saved = saveInstances(nextInstances);
       if (!saved.ok) return writeJson(res, 400, saved);
 
-      // 初始化新账号自有设置（显式设 adaptive + requireMention:true + webTurnSilent:false，避免继承其它实例默认值）
+      // 初始化新账号自有设置：仅当磁盘已有配置明确属于同一 satoriId 时才保留原自定义项，否则从干净默认起步（绝不继承旧号残留）
       try {
         const curOwn = readOwnSettings(newId) || {};
-        writeOwnSettings(newId, Object.assign(curOwn, {
+        const sameBot = curOwn.officialSatoriId === satoriId;
+        const baseOwn = sameBot ? curOwn : {};
+        writeOwnSettings(newId, Object.assign({}, baseOwn, {
           transport: 'official-im',
           platform,
           officialSatoriId: satoriId,
           officialLabel: label,
           appId: selfId,
-          outboundMode: curOwn.outboundMode || 'adaptive',
-          requireMention: curOwn.requireMention !== undefined ? curOwn.requireMention : true,
-          webTurnSilent: curOwn.webTurnSilent !== undefined ? curOwn.webTurnSilent : false,
+          outboundMode: (sameBot && baseOwn.outboundMode) || 'adaptive',
+          requireMention: (sameBot && baseOwn.requireMention !== undefined) ? baseOwn.requireMention : true,
+          webTurnSilent: (sameBot && baseOwn.webTurnSilent !== undefined) ? baseOwn.webTurnSilent : false,
           ...(chosenPreset ? { preset: chosenPreset } : {}),
           ...(chosenCwd ? { cwd: chosenCwd } : {}),
           ...(chosenDataRoot ? { dataRoot: chosenDataRoot } : {}),
@@ -2391,6 +2446,8 @@ export function apply(ctx) {
         cwd: chosenCwd,
         preset: chosenPreset,
         dataRoot: chosenDataRoot,
+        dataDir: chosenDataRoot ? join(chosenDataRoot, '表情包') : '',
+        schedDir: chosenDataRoot ? join(chosenDataRoot, '.qqbot') : '',
         needRestart: true,
       });
     } catch (e) {
@@ -3726,7 +3783,7 @@ export function apply(ctx) {
       transport: pick('transport'),
       platform: pick('platform'),
       officialSatoriId: pick('officialSatoriId'),
-      officialLabel: pick('officialLabel'),
+      officialLabel: own.officialLabel !== undefined ? own.officialLabel : (cfg ? cfg.officialLabel : undefined),
       appId: pick('appId'),
       appSecret: pick('appSecret'),
       preset: pick('preset'),
@@ -4713,7 +4770,13 @@ export function apply(ctx) {
         if (!sender || typeof sender.sendMarkdown !== 'function') {
           return writeJson(res, 200, { ok: false, err: { human: '官方 IM 实例尚未就绪（请确认已重启加载）' } });
         }
-        await sender.sendMarkdown({ scope: 'group', targetId: gid }, text);
+        try {
+          await sender.sendMarkdown({ scope: 'group', targetId: gid }, text);
+        } catch (sendErr) {
+          const msg = String((sendErr && sendErr.message) || sendErr);
+          if (botInfo.cwd) audit(botInfo.cwd, { ev: 'group.send', ns: botInfo.id, gid, text: text.slice(0, 120), ok: false, error: msg, transport: 'official-im' });
+          return writeJson(res, 200, { ok: false, err: { human: msg } });
+        }
         if (botInfo.cwd) audit(botInfo.cwd, { ev: 'group.send', ns: botInfo.id, gid, text: text.slice(0, 120), ok: true, transport: 'official-im' });
         let ctxNote = '';
         if (body.insertContext === true) {
@@ -4754,7 +4817,13 @@ export function apply(ctx) {
         if (!sender || typeof sender.sendMarkdown !== 'function') {
           return writeJson(res, 200, { ok: false, err: { human: '官方 IM 实例尚未就绪（请确认已重启加载）' } });
         }
-        await sender.sendMarkdown({ scope: 'c2c', targetId: openid }, text);
+        try {
+          await sender.sendMarkdown({ scope: 'c2c', targetId: openid }, text);
+        } catch (sendErr) {
+          const msg = String((sendErr && sendErr.message) || sendErr);
+          if (botInfo.cwd) audit(botInfo.cwd, { ev: 'chat.send', ns: botInfo.id, openid, text: text.slice(0, 120), ok: false, error: msg, transport: 'official-im' });
+          return writeJson(res, 200, { ok: false, err: { human: msg } });
+        }
         if (botInfo.cwd) audit(botInfo.cwd, { ev: 'chat.send', ns: botInfo.id, openid, text: text.slice(0, 120), ok: true, transport: 'official-im' });
         let ctxNote = '';
         if (body.insertContext === true) {

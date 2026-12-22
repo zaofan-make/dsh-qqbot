@@ -171,8 +171,52 @@ export function parseSlashCommand(text) {
         return undefined;
     return { name: m[1], rawInput: m[2] ?? '' };
 }
+/**
+ * 收集可安全剥离的前导「@机器人」候选名/ID（跨飞书 / Telegram / Discord / QQ 通用）：
+ * - 始终包含 selfId、明确标注 `self: true` 的被提及成员、以及已知 botLabel；
+ * - 仅当 `mentionsSelf === true` 且 `users.length === 1` 时，才把唯一被提及成员纳入候选（解决飞书 `mentions.users[]` 缺 `self: true` 且 id 为 `ou_xxx`）；
+ * - 多 `@` 场景（如 `@张三 @鲸鱼 ...`）严禁盲剥首个 `<at>`，仅当首个 `<at>` 明确匹配机器人身份或名称时才纳入候选，防止误删普通群友。
+ */
+function collectBotMentionHints(selfId, mentionsSelf, users, content, botLabel) {
+    const botHints = [];
+    const push = (v) => {
+        const s = String(v ?? '').trim();
+        if (s && !botHints.includes(s))
+            botHints.push(s);
+    };
+    if (selfId)
+        push(selfId);
+    if (botLabel)
+        push(botLabel);
+    for (const u of users) {
+        if (u?.self) {
+            push(u.name);
+            push(u.id);
+        }
+    }
+    if (mentionsSelf) {
+        if (users.length === 1) {
+            push(users[0]?.name);
+            push(users[0]?.id);
+        }
+        const firstAt = findLeadingAtUser(content);
+        if (firstAt) {
+            const matchedSelfUser = firstAt.id
+                ? users.find((u) => u?.id === firstAt.id && u.self === true)
+                : undefined;
+            const matchesSelfId = Boolean(selfId && firstAt.id && firstAt.id === selfId);
+            const matchesLabel = Boolean(botLabel && firstAt.name && firstAt.name.toLowerCase() === botLabel.trim().toLowerCase());
+            const isOnlyMention = users.length <= 1;
+            if (matchedSelfUser || matchesSelfId || matchesLabel || isOnlyMention) {
+                push(firstAt.name);
+                push(firstAt.id);
+            }
+        }
+    }
+    return botHints;
+}
 /** 主路径转换：`dsh-im` 的 `ImMessageEvent` → `InboundEnvelope` */
-export function fromImMessageEvent(ev) {
+export function fromImMessageEvent(ev, botLabel) {
     const msg = ev.message;
     const rawSatoriId = String(msg.chat?.bot ?? ev.bot?.id ?? '').trim();
     const parsedBot = parseSatoriBotId(rawSatoriId);
@@ -188,31 +232,9 @@ export function fromImMessageEvent(ev) {
     const mentionsSelf = Boolean(msg.mentions?.self || extracted.mentionsSelf);
     const mentionsAll = Boolean(msg.mentions?.all || extracted.mentionsAll);
     const wasMentioned = Boolean(addressed || mentionsSelf || mentionsAll);
-    const botHints = [];
-    if (selfId)
-        botHints.push(selfId);
+    const isSelfMessage = Boolean(msg.via === 'self' || msg.sender?.self === true);
     const users = Array.isArray(msg.mentions?.users) ? msg.mentions.users : [];
-    for (const u of users) {
-        if (u?.self && u.name)
-            botHints.push(u.name);
-        if (u?.self && u.id)
-            botHints.push(u.id);
-    }
-    // 飞书实机抓包：群聊 @机器人 时 mentions.self=true，但 mentions.users[] 里没有 self:true 字段且 id 为机器人 open_id（ou_xxx）；
-    // 当仅 @ 了 1 位用户且 mentions.self=true，或消息首节点为 <at type="user"> 时，将其 name/id 纳入剥离候选。
-    if (mentionsSelf) {
-        if (users.length === 1) {
-            if (users[0]?.name)
-                botHints.push(users[0].name);
-            if (users[0]?.id)
-                botHints.push(users[0].id);
-        }
-        const firstAt = findLeadingAtUser(msg.content);
-        if (firstAt?.name)
-            botHints.push(firstAt.name);
-        if (firstAt?.id)
-            botHints.push(firstAt.id);
-    }
+    const botHints = collectBotMentionHints(selfId, mentionsSelf, users, msg.content, botLabel);
     const stripped = (mentionsSelf || addressed) ? stripLeadingBotMention(rawText, botHints) : rawText.trim();
     const command = msg.command ?? parseSlashCommand(stripped);
     const text = command
@@ -242,6 +264,7 @@ export function fromImMessageEvent(ev) {
         wasMentioned,
         addressed,
         mentionsAll,
+        isSelfMessage,
         ...(command ? { command } : {}),
         timestamp: typeof msg.time === 'number' && Number.isFinite(msg.time) ? msg.time : Date.now(),
         platformRef: {
@@ -263,7 +286,7 @@ export function fromImMessageEvent(ev) {
  * - 优先按 `cordis-plugin-im-core@5.0.2` 真实结构（`session.message` + `session.bot`）提取；
  * - 向下兼容旧版 Satori v3 扁平字段（`session.channelId` / `session.content`）。
  */
-export function fromSatoriSession(session) {
+export function fromSatoriSession(session, botLabel) {
     const rawBotId = String(session.bot?.id ?? '').trim();
     const parsedBot = parseSatoriBotId(rawBotId);
     const platform = String(session.bot?.platform ?? session.platform ?? parsedBot.platform ?? 'unknown').trim().toLowerCase() || 'unknown';
@@ -280,17 +303,9 @@ export function fromSatoriSession(session) {
         const mentionsAll = Boolean(v5.mentions?.all || extracted.mentionsAll);
         const addressed = scope === 'c2c' || mentionsSelf;
         const wasMentioned = addressed || mentionsAll;
-        const botHints = [];
-        if (selfId)
-            botHints.push(selfId);
-        if (Array.isArray(v5.mentions?.users)) {
-            for (const u of v5.mentions.users) {
-                if (u?.self && u.name)
-                    botHints.push(u.name);
-                if (u?.self && u.id)
-                    botHints.push(u.id);
-            }
-        }
+        const isSelfMessage = Boolean(v5.sender?.self === true || (selfId && v5.sender?.id === selfId));
+        const v5Users = Array.isArray(v5.mentions?.users) ? v5.mentions.users : [];
+        const botHints = collectBotMentionHints(selfId, mentionsSelf, v5Users, v5.content, botLabel);
         const stripped = addressed ? stripLeadingBotMention(rawText, botHints) : rawText.trim();
         const command = parseSlashCommand(stripped);
         const text = command
@@ -323,6 +338,7 @@ export function fromSatoriSession(session) {
             wasMentioned,
             addressed,
             mentionsAll,
+            isSelfMessage,
             ...(command ? { command } : {}),
             timestamp: typeof v5.time === 'number' && Number.isFinite(v5.time)
                 ? v5.time

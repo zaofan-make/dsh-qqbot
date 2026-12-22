@@ -12,9 +12,10 @@
  * - 兼容 `cordis-plugin-im-core@5`（`bot.send(target, content)`）与旧版 `bot.sendMessage` 回退；
  * - 流式发送自动包裹 `<markdown>` 元素并在 `close` 失败时兜底回退静态发送。
  */
-import { readFileSync, statSync } from 'node:fs';
+import { readFile, stat } from 'node:fs/promises';
 import { basename, extname, resolve as resolvePath } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { getOfficialPlatformProfile, } from './types.js';
 const MAX_PEER_CTX = 500;
 const PEER_CTX_TTL_MS = 2 * 60 * 60_000;
 const MAX_QUOTED_KEYS = 500;
@@ -50,14 +51,14 @@ function sniffImageMime(buf) {
         return 'image/bmp';
     return undefined;
 }
-/** 本地文件转 `data:<mime>;base64,...`（直走 `cordis-plugin-im-core` 内存解码 `inlineResource`，彻底绕开 `ctx.http` 对 `file://` 的 400 拒绝与中文路径坑） */
-export function toOfficialDataUrl(localPath) {
+/** 本地文件异步转 `data:<mime>;base64,...`（不阻塞事件循环，直走 `im-core` 内存解码 `inlineResource`） */
+export async function toOfficialDataUrl(localPath) {
     try {
         const abs = resolvePath(String(localPath ?? '').trim());
-        const st = statSync(abs);
+        const st = await stat(abs);
         if (!st.isFile() || st.size <= 0 || st.size > MAX_INLINE_FALLBACK_BYTES)
             return undefined;
-        const raw = readFileSync(abs);
+        const raw = await readFile(abs);
         const mime = sniffImageMime(raw) ?? EXT_TO_MIME[extname(abs).toLowerCase()] ?? 'application/octet-stream';
         const b64 = raw.toString('base64');
         return `data:${mime};base64,${b64}`;
@@ -119,10 +120,18 @@ export function toOfficialFileUrl(localPath) {
         return raw;
     return pathToFileURL(resolvePath(raw)).href;
 }
-/** 严格判断是否为被引用消息过期/不可引用错误（不泛匹配 `access`，避免误伤飞书发消息权限拒绝） */
-function isStrictQuoteError(errOrText) {
+/**
+ * 严格判断是否为明确的「投递前被引用原消息失效/撤回/删除」错误：
+ * - 移除过宽的 `im_messages` 防止投递后回执超时误重发；
+ * - 结合可扩展平台档案（飞书 230011/230110、Telegram reply not found、Discord 10008 等），不误伤权限错误。
+ */
+function isStrictQuoteError(errOrText, platform) {
     const msg = errOrText instanceof Error ? errOrText.message : String(errOrText ?? '');
-    return /\bquote\b|quotable|im_messages|referenced message|quoted message|quote key/i.test(msg);
+    if (/\b(?:quote key|quoted message|referenced message|not quotable|invalid quote)\b|\bquotable\b/i.test(msg)) {
+        return true;
+    }
+    const profile = getOfficialPlatformProfile(platform);
+    return profile.quoteErrorPatterns.some((re) => re.test(msg));
 }
 function extractResultMessageId(res) {
     if (!res || typeof res !== 'object')
@@ -146,21 +155,23 @@ export function createOfficialImSender(opts) {
         recall: false,
         quoteTextNative: true,
     };
-    const rememberInboundContext = (env) => {
+    const rememberInboundContext = (env, opts) => {
         const peerId = String(env.peerId ?? '').trim();
         if (!peerId)
             return;
-        if (peerContexts.size >= MAX_PEER_CTX && !peerContexts.has(peerId)) {
+        const prev = peerContexts.get(peerId);
+        if (peerContexts.size >= MAX_PEER_CTX && !prev) {
             const oldest = peerContexts.keys().next().value;
             if (oldest !== undefined)
                 peerContexts.delete(oldest);
         }
+        const updateMsg = opts?.updateLastMessage !== false;
         peerContexts.delete(peerId);
         peerContexts.set(peerId, {
-            chatKey: env.platformRef.chatKey || `${satoriId}|${peerId}`,
-            chatType: env.platformRef.chatType || (env.scope === 'c2c' ? 'direct' : 'group'),
-            lastMessageKey: env.platformRef.messageKey || undefined,
-            referrer: env.platformRef.referrer,
+            chatKey: env.platformRef.chatKey || prev?.chatKey || `${satoriId}|${peerId}`,
+            chatType: env.platformRef.chatType || prev?.chatType || (env.scope === 'c2c' ? 'direct' : 'group'),
+            lastMessageKey: updateMsg ? (env.platformRef.messageKey || prev?.lastMessageKey) : prev?.lastMessageKey,
+            referrer: updateMsg ? (env.platformRef.referrer !== undefined ? env.platformRef.referrer : prev?.referrer) : prev?.referrer,
             updatedAt: Date.now(),
         });
     };
@@ -194,7 +205,8 @@ export function createOfficialImSender(opts) {
         const referrer = pref?.referrer !== undefined ? pref.referrer : remembered?.referrer;
         if (referrer !== undefined)
             sendOpts.referrer = referrer;
-        // 显式引用优先；否则仅对每条入站消息的**首条回复**附带 quote（真正发送确认后再写入 quotedOnce）
+        // 显式引用优先；否则仅当调用方携带本次入站 messageKey/msgId 时才对首条回复附带 quote，
+        // 绝不对 Dock 直发/主动推送（无 msgId 且无 pref.messageKey）自动回退旧 remembered.lastMessageKey 乱引他人旧消息！
         let implicitQuoteCandidate;
         const explicitQuote = String(target.referenceMessageId ?? '').trim();
         if (explicitQuote) {
@@ -203,7 +215,6 @@ export function createOfficialImSender(opts) {
         else if (options?.allowImplicitQuote !== false) {
             const candidate = String(pref?.messageKey
                 || (target.msgId && target.msgId.includes('|') ? target.msgId : '')
-                || remembered?.lastMessageKey
                 || '').trim();
             if (candidate && !quotedOnce.has(candidate)) {
                 sendOpts.quote = candidate;
@@ -244,8 +255,8 @@ export function createOfficialImSender(opts) {
             if (!sendOpts.quote)
                 return false;
             if (r.err !== undefined)
-                return isStrictQuoteError(r.err);
-            if (r.res && r.res.status === 'failed' && isStrictQuoteError(r.res.error))
+                return isStrictQuoteError(r.err, platform);
+            if (r.res && r.res.status === 'failed' && isStrictQuoteError(r.res.error, platform))
                 return true;
             return false;
         };
@@ -324,9 +335,8 @@ export function createOfficialImSender(opts) {
     const sendMedia = async (target, kind, source) => {
         const localPath = String(source.localPath ?? '').trim();
         const url = String(source.url ?? '').trim();
-        // 本地文件 ≤10MB 直接内联为 `data:<mime>;base64,...`（直走 im-core 的 `inlineResource`，
-        // 不依赖 `ctx.http` 的 `file://` 处理器，彻底规避 Windows 路径/400 拒绝）；>10MB 才回退 `file://`。
-        const inlineDataUrl = localPath ? toOfficialDataUrl(localPath) : undefined;
+        // 本地文件 ≤10MB 异步内联为 `data:<mime>;base64,...`（不阻塞事件循环，直走 im-core 内存解码）；>10MB 回退 `file://`。
+        const inlineDataUrl = localPath ? await toOfficialDataUrl(localPath) : undefined;
         const src = inlineDataUrl ?? (localPath ? toOfficialFileUrl(localPath) : url);
         if (!src)
             throw new Error('[im-bridge] sendMedia 需要 localPath 或 url');
@@ -360,6 +370,7 @@ export function createOfficialImSender(opts) {
         let latest = '';
         let streamPromise;
         let degraded = false;
+        let streamOpened = false;
         const ensureStream = async () => {
             if (degraded)
                 return undefined;
@@ -369,8 +380,13 @@ export function createOfficialImSender(opts) {
                     degraded = true;
                     return undefined;
                 }
-                const { chatKey, sendOpts } = resolveSendTarget(target, { allowImplicitQuote: true });
-                streamPromise = im.stream(chatKey, sendOpts).catch((err) => {
+                const { chatKey, sendOpts, implicitQuoteCandidate } = resolveSendTarget(target, { allowImplicitQuote: true });
+                streamPromise = im.stream(chatKey, sendOpts).then((st) => {
+                    streamOpened = true;
+                    if (implicitQuoteCandidate)
+                        markQuoted(implicitQuoteCandidate);
+                    return st;
+                }).catch((err) => {
                     degraded = true;
                     logger.debug?.(`[im-bridge] openStream 降级为静态发送: ${err instanceof Error ? err.message : String(err)}`);
                     return undefined;
@@ -395,7 +411,9 @@ export function createOfficialImSender(opts) {
                         return await st.close(buildOfficialMarkdownElement(latest));
                     }
                     catch (err) {
-                        logger.warn?.(`[im-bridge] stream.close 失败，回退静态发送: ${err instanceof Error ? err.message : String(err)}`);
+                        logger.warn?.(`[im-bridge] stream.close 失败 (${streamOpened ? '流式首帧已发出，不重复发静态整文' : '回退静态发送'}): ${err instanceof Error ? err.message : String(err)}`);
+                        if (streamOpened)
+                            return undefined;
                         return await sendMarkdown(target, latest);
                     }
                 }

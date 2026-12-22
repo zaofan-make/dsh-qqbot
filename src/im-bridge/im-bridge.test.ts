@@ -15,8 +15,10 @@ import {
   discoverOfficialBots,
   fromImMessageEvent,
   fromSatoriSession,
+  getOfficialPlatformProfile,
   installOfficialImBridge,
   parseOfficialImClaims,
+  registerActiveQqAppIds,
   stripLeadingBotMention,
   toOfficialFileUrl,
   type ImConnectorBotLike,
@@ -932,5 +934,261 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
 
     await handle.dispose();
     expect(isBotOnline('im-qqbot-lark-1')).toBe(false);
+  });
+
+  it('v2 P0-1 & P1: startup-order QQ collision guard works on fast path, and ownedByInstance ignores DSH_QQBOT_CLAIM_IM env', async () => {
+    const host = createMockHost();
+    const { agents } = createMockAgents();
+    const logger = createLogger();
+    host.services.set('im', {
+      send: vi.fn(async () => ({ status: 'confirmed' as const })),
+      sendMarkdown: vi.fn(async () => ({ status: 'confirmed' as const })),
+    } satisfies ImServiceLike);
+
+    // 1. 普通 QQ 实例（无 officialImClaims，命中快路径）先挂载
+    const qqCtx = host.childCtx();
+    const hQq = installOfficialImBridge(qqCtx, agents, createBaseConfig(tmpDir, { appId: '1905515836' }), logger, {
+      activeQqAppIds: ['1905515836'],
+      env: {},
+    });
+    expect(hQq.claimedIds()).toEqual([]);
+
+    // 2. 官方 IM 实例后挂载并尝试认领同号 qq:1905515836 + 另一个 lark 号 → 必须拦截 qq:1905515836！
+    const offCtx = host.childCtx();
+    const hOff = installOfficialImBridge(offCtx, agents, createBaseConfig(tmpDir), logger, {
+      claimsOverride: ['qq:1905515836', 'lark:cli_safe'],
+      env: {},
+    });
+    expect(hOff.claimedIds()).toEqual(['lark:cli_safe']);
+
+    // 3. 动态热启（registerActiveQqAppIds）后，也能触发已有协调器的互踢保护
+    const offCtx2 = host.childCtx();
+    const hOff2 = installOfficialImBridge(offCtx2, agents, createBaseConfig(tmpDir), logger, {
+      claimsOverride: ['qq:777777'],
+      env: {},
+    });
+    expect(hOff2.claimedIds()).toEqual(['lark:cli_safe', 'qq:777777']);
+    const unregLateQq = registerActiveQqAppIds(host.ctx, ['777777'], logger);
+    expect(hOff2.claimedIds()).toEqual(['lark:cli_safe']);
+    unregLateQq();
+
+    // 4. ownedByInstance: true 绝不混入 DSH_QQBOT_CLAIM_IM 环境变量
+    const ownCtx = host.childCtx();
+    const hOwn = installOfficialImBridge(ownCtx, agents, {
+      ...createBaseConfig(tmpDir),
+      transport: 'official-im',
+      platform: 'telegram',
+      officialSatoriId: 'telegram:9001',
+      settingsNs: 'im-qqbot-telegram-9001',
+    } as ImQQBotConfig, logger, {
+      claimsOverride: ['telegram:9001'],
+      ownedByInstance: true,
+      env: { DSH_QQBOT_CLAIM_IM: 'discord:12345,lark:cli_env_extra' },
+    });
+    expect(hOwn.claimedIds()).toEqual(['lark:cli_safe', 'telegram:9001']);
+    expect(hOwn.claimedIds()).not.toContain('discord:12345');
+    expect(hOwn.claimedIds()).not.toContain('lark:cli_env_extra');
+
+    await hOwn.dispose();
+    await hOff2.dispose();
+    await hOff.dispose();
+    await hQq.dispose();
+  });
+
+  it('v2 multi-platform mentions & self-echo: keeps @张三 in multi-mention, strips v5 botLabel, honors @all, and drops self-echo', async () => {
+    // 1. 多人 @（@张三 @鲸鱼 你好）：不得误剥离首位的 @张三
+    const multiAt = makeImEvent({
+      botId: 'lark:cli_multi',
+      chatType: 'group',
+      text: '@张三 @鲸鱼 你好',
+      mentions: {
+        self: true,
+        all: false,
+        users: [
+          { id: 'ou_zhang', name: '张三' },
+          { id: 'ou_bot', name: '鲸鱼' },
+        ],
+      },
+      content: {
+        type: 'message',
+        attrs: {},
+        children: [
+          { type: 'at', attrs: { id: 'ou_zhang', name: '张三' }, children: [] },
+          { type: 'text', attrs: { content: ' ' }, children: [] },
+          { type: 'at', attrs: { id: 'ou_bot', name: '鲸鱼' }, children: [] },
+          { type: 'text', attrs: { content: ' 你好' }, children: [] },
+        ],
+      },
+    });
+    const envMulti = fromImMessageEvent(multiAt, '鲸鱼');
+    expect(envMulti.text).toBe('@张三 @鲸鱼 你好');
+
+    // 2. @all 仍计入 wasMentioned（按主人明确要求保留）
+    const atAll = makeImEvent({
+      botId: 'lark:cli_multi',
+      chatType: 'group',
+      text: '@所有人 通知',
+      mentions: { self: false, all: true },
+      addressed: false,
+    });
+    expect(fromImMessageEvent(atAll).wasMentioned).toBe(true);
+
+    // 3. v5 回退路径同样剥离机器人名 @鲸鱼 /new
+    const v5New: SatoriSessionLike = {
+      bot: { id: 'discord:999', platform: 'discord', selfId: '999' },
+      message: {
+        id: 'm_v5_new',
+        chat: { id: 'ch_1', type: 'group', name: 'Discord 频道' },
+        sender: { id: 'u_dc_1', name: '用户' },
+        content: {
+          type: 'message',
+          attrs: {},
+          children: [
+            { type: 'at', attrs: { id: '999', name: '鲸鱼' }, children: [] },
+            { type: 'text', attrs: { content: ' /new' }, children: [] },
+          ],
+        },
+        text: '@鲸鱼 /new',
+      },
+    };
+    const envV5 = fromSatoriSession(v5New, '鲸鱼');
+    expect(envV5.text).toBe('/new');
+    expect(envV5.command).toEqual({ name: 'new', rawInput: '' });
+
+    // 4. 自发回环消息（via: 'self' / sender.self: true）直接放行忽略，绝不建会话
+    const host = createMockHost();
+    const { agents, created } = createMockAgents();
+    const logger = createLogger();
+    host.services.set('im', { send: vi.fn(), sendMarkdown: vi.fn() } satisfies ImServiceLike);
+    const handle = installOfficialImBridge(host.ctx, agents, createBaseConfig(tmpDir), logger, {
+      claimsOverride: ['lark:cli_echo'],
+    });
+    const fallback = vi.fn(async (): Promise<ImOutcomeLike> => ({ kind: 'ignored' }));
+    const selfEv = makeImEvent({ botId: 'lark:cli_echo', chatType: 'direct', text: '机器人自己发的' });
+    selfEv.message.via = 'self';
+    const res1 = await host.waterfall('im/message', selfEv, fallback);
+    expect(res1).toEqual({ kind: 'ignored' });
+    expect(created).toHaveLength(0);
+    await handle.dispose();
+  });
+
+  it('v2 platform-profile quote retry, Dock no-stale-quote, access-control, and nothink silent append', async () => {
+    const logger = createLogger();
+
+    // 1. 平台档案表：飞书/Telegram/Discord/未知平台均有合理配置
+    expect(getOfficialPlatformProfile('telegram').displayName).toBe('Telegram');
+    expect(getOfficialPlatformProfile('discord').displayName).toBe('Discord');
+    expect(getOfficialPlatformProfile('matrix').displayName).toBe('matrix');
+
+    // 2. 飞书 230011 / Telegram "message to reply not found" / Discord "Unknown Message" 触发一次剥 quote 重试；
+    //    无关 im_messages 报错不再误重试
+    for (const [plat, errMsg] of [
+      ['lark', 'open.feishu.cn error code 230011: message withdrawn'],
+      ['telegram', 'Bad Request: message to reply not found'],
+      ['discord', 'DiscordAPIError[10008]: Unknown Message'],
+    ] as const) {
+      let calls = 0;
+      const sendMd = vi.fn(async (_c: string, _t: string, opts?: { quote?: string }) => {
+        calls += 1;
+        if (calls === 1 && opts?.quote) return { status: 'failed' as const, error: errMsg };
+        return { status: 'confirmed' as const };
+      });
+      const sender = createOfficialImSender({
+        satoriId: `${plat}:bot_1`,
+        platform: plat,
+        getIm: () => ({ send: vi.fn(), sendMarkdown: sendMd }),
+        logger,
+      });
+      await sender.sendMarkdown({
+        scope: 'group',
+        targetId: 'ch_1',
+        platformRef: { chatKey: `${plat}:bot_1|ch_1`, messageKey: `${plat}:bot_1|m_old` },
+      }, 'hello');
+      expect(sendMd).toHaveBeenCalledTimes(2);
+    }
+
+    // 3. Dock/主动发送（无 msgId、无 platformRef.messageKey）绝不复用记忆的旧 lastMessageKey 作为 quote
+    const sendMdNoQuote = vi.fn(async () => ({ status: 'confirmed' as const }));
+    const senderNoQuote = createOfficialImSender({
+      satoriId: 'lark:cli_nq',
+      platform: 'lark',
+      getIm: () => ({ send: vi.fn(), sendMarkdown: sendMdNoQuote }),
+      logger,
+    });
+    senderNoQuote.rememberInboundContext(fromImMessageEvent(makeImEvent({
+      botId: 'lark:cli_nq',
+      chatId: 'oc_grp_nq',
+      key: 'lark:cli_nq|om_random_old',
+    })), { updateLastMessage: true });
+    await senderNoQuote.sendMarkdown({ scope: 'group', targetId: 'oc_grp_nq' }, '来自面板主动发言');
+    expect(sendMdNoQuote).toHaveBeenCalledTimes(1);
+    const nqCall = sendMdNoQuote.mock.calls[0] as unknown as [string, string, { quote?: string; fitLimit?: boolean }];
+    expect(nqCall[0]).toBe('lark:cli_nq|oc_grp_nq');
+    expect(nqCall[1]).toBe('来自面板主动发言');
+    expect(nqCall[2]?.quote).toBeUndefined();
+
+    // 4. 访问控制（c2cMode=disabled）在斜杠命令和会话创建前就拦截，且 nothink 仅追加不调 followup
+    const host = createMockHost();
+    const { agents, created } = createMockAgents();
+    const appended: unknown[] = [];
+    const origCreate = agents.create;
+    agents.create = async (opts) => {
+      const h = await origCreate(opts);
+      const sessObj = h.agent.session as unknown as {
+        append: (t: string, d: unknown, m?: unknown) => void;
+        surface: { nodes: number[]; baseSeq: number };
+        log: Array<{ type: string }>;
+      };
+      sessObj.surface = { nodes: [0], baseSeq: 0 };
+      sessObj.log = [{ type: 'system/message' }];
+      sessObj.append = (t, d) => {
+        appended.push({ t, d });
+      };
+      return h;
+    };
+    const imSendMd = vi.fn(async () => ({ status: 'confirmed' as const }));
+    host.services.set('im', { send: vi.fn(async () => ({ status: 'confirmed' as const })), sendMarkdown: imSendMd } satisfies ImServiceLike);
+
+    const cfgBlocked = {
+      ...createBaseConfig(tmpDir),
+      transport: 'official-im',
+      platform: 'telegram',
+      officialSatoriId: 'telegram:bot_ac',
+      settingsNs: 'im-qqbot-tg-ac',
+      access: { c2cMode: 'disabled', c2cAllow: [], groupMode: 'open', groupAllow: [] },
+      outboundMode: 'nothink',
+    } as unknown as ImQQBotConfig;
+    const handle = installOfficialImBridge(host.ctx, agents, cfgBlocked, logger, {
+      claimsOverride: ['telegram:bot_ac'],
+      ownedByInstance: true,
+    });
+    const fallback = vi.fn(async (): Promise<ImOutcomeLike> => ({ kind: 'ignored' }));
+
+    // 私聊 /help 被 c2cMode=disabled 拦截
+    await host.waterfall('im/message', makeImEvent({
+      botId: 'telegram:bot_ac',
+      chatId: 'tg_dm_1',
+      chatType: 'direct',
+      sender: { id: 'tg_u1', name: '路人' },
+      text: '/help',
+      command: { name: 'help', rawInput: '' },
+    }), fallback);
+    expect(imSendMd).not.toHaveBeenCalled();
+    expect(created).toHaveLength(0);
+
+    // 群聊在 outboundMode=nothink 下仅静默 append，不调 followup
+    await host.waterfall('im/message', makeImEvent({
+      botId: 'telegram:bot_ac',
+      chatId: 'tg_grp_1',
+      chatType: 'group',
+      text: '只记不回',
+      mentions: { self: true, all: false },
+      addressed: true,
+    }), fallback);
+    expect(created).toHaveLength(1);
+    expect(created[0]!.followups).toHaveLength(0);
+    expect(appended.length).toBeGreaterThanOrEqual(1);
+
+    await handle.dispose();
   });
 });

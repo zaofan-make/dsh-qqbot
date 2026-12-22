@@ -1428,6 +1428,19 @@ export class SessionManager {
     return `im:${this.platform}:${this.config.appId}:${scope}:${peerId}`;
   }
 
+  /** 对外暴露与存储口径完全一致的会话键（供 /status 回显与跨平台工具复用） */
+  public sessionKeyForPeer(scope: ChatScope, peerId: string): string {
+    return this.sessionKey(scope, peerId);
+  }
+
+  /** 判断某 DSH sessionId 是否归属本实例（同时覆盖内存活跃表与持久化 PrefsStore，防空闲回收/重启后漏判） */
+  public hasKnownSessionId(sid: string): boolean {
+    const want = String(sid ?? '').trim();
+    if (!want) return false;
+    if (this.findBySessionId(want)) return true;
+    return this.sessionKeyOfSession(want) !== '';
+  }
+
   /** 解析 QQ (`qqbot:<appId>:<scope>:<peerId>`) 或官方 IM (`im:<platform>:<appId>:<scope>:<peerId>`) 会话键 */
   private static parseAnySessionKey(sk: string): { platform: string; appId: string; scope: ChatScope; peerId: string } | undefined {
     const mQq = /^qqbot:([^:]*):(group|c2c):(.+)$/.exec(sk);
@@ -1494,11 +1507,15 @@ export class SessionManager {
   private isForeignSession(sid: string): boolean {
     const want = String(sid ?? '').trim();
     if (!want) return false;
-    // ★ B3 防线：先查同进程内其他活跃 SessionManager（含官方 IM 桥接实例），实时判定归属，
-    //   避免多实例共享或异步写盘导致旧内存 PrefsStore 查空并误当成「未绑定纯 Web 会话」。
+    // ★ B3 防线：先查同进程内其他 SessionManager（内存活跃表 + 持久化归属索引），
+    //   避免多实例共享、空闲回收或宿主重启恢复后查空并误当成「未绑定纯 Web 会话」裁剪历史。
     try {
       for (const other of managersOf()) {
-        if (other && other !== this && typeof other.findBySessionId === 'function' && other.findBySessionId(want)) {
+        if (!other || other === this) continue;
+        if (typeof other.hasKnownSessionId === 'function' && other.hasKnownSessionId(want)) {
+          return true;
+        }
+        if (typeof other.findBySessionId === 'function' && other.findBySessionId(want)) {
           return true;
         }
       }

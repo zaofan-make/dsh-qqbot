@@ -30,6 +30,33 @@ window.__ModuleLoader__.load({
     var QQS_V2 = (function () { try { return localStorage.getItem('qqs-ui-v2') !== '0' } catch (e) { return true } })()
     /** v2 开时取 a，否则取 b（只用于内联样式的颜色/尺寸二选一） */
     function V2(a, b) { return QQS_V2 ? a : b }
+    // ★ 官方 IM 多平台展示名（统一表驱动：未来官方接入 Telegram/Discord/Slack/钉钉/企微等即自动适配）
+    var OFFICIAL_PLAT_SHORT = {
+      lark: '飞书', feishu: '飞书',
+      telegram: 'Telegram', tg: 'Telegram',
+      discord: 'Discord',
+      slack: 'Slack',
+      dingtalk: '钉钉', ding: '钉钉',
+      wecom: '企业微信', wechat: '微信',
+      qq: 'QQ',
+    }
+    function formatOfficialPlatLabel(p, detailed) {
+      var raw = String(p || '').trim()
+      var s = raw.toLowerCase()
+      if (detailed) {
+        if (s === 'lark' || s === 'feishu') return '飞书 / Lark'
+        if (s === 'qq') return 'QQ (官方连接器)'
+      }
+      return OFFICIAL_PLAT_SHORT[s] || (raw || 'IM')
+    }
+    /** 与后端 SessionManager.sessionKeyForPeer 保持 100% 一致：qq 用 qqbot:<id>，其他官方 IM 用 im:<platform>:<id> */
+    function sessionKeyPrefixForAcct(ac, appId) {
+      var id = String(appId || '').trim()
+      if (!id) return ''
+      var plat = String((ac && ac.platform) || 'qq').trim().toLowerCase() || 'qq'
+      if (plat === 'qq') return 'qqbot:' + id
+      return 'im:' + plat + ':' + id
+    }
     // 宿主 pluginNavigation 服务（apply 里取一次）；只有带 openBundle 方法才算可用
     var _qqsPluginNav = null
     function qqsPluginNav() { return (_qqsPluginNav && typeof _qqsPluginNav.openBundle === 'function') ? _qqsPluginNav : null }
@@ -3805,12 +3832,7 @@ window.__ModuleLoader__.load({
         return n > 0 ? h('span', { style: { background: '#ff6b6b', color: '#fff', borderRadius: 9, padding: '0 6px', fontSize: 'var(--qqs-fs-xs,11px)', lineHeight: '16px', display: 'inline-block', fontWeight: 700, flexShrink: 0 } }, n) : null
       }
       var ac = currentAcct()
-      var platLabel = function (p) {
-        var s = String(p || '').toLowerCase()
-        if (s === 'lark' || s === 'feishu') return '飞书'
-        if (s === 'qq') return 'QQ'
-        return p ? String(p) : 'IM'
-      }
+      var platLabel = function (p) { return formatOfficialPlatLabel(p, false) }
       var isOfficialAc = !!(ac && ac.transport === 'official-im')
       var effectiveTab = (isOfficialAc && tab === 'panels') ? 'settings' : tab
       // 传给按账号视图的上下文: 设置按 ns, 图库按 dataDir, 定时按 schedDir
@@ -3962,7 +3984,7 @@ window.__ModuleLoader__.load({
           }))),
         isOfficialAc && effectiveTab === 'settings' ? h('div', { style: { margin: '0 0 10px', padding: '8px 12px', borderRadius: 10, border: '1px solid #a5d8ff', background: 'rgba(25,113,194,.07)', fontSize: 'var(--qqs-fs-sm,12px)', color: 'var(--qqs-text,#1f2329)', lineHeight: 1.5 } },
           '🔗 ', h('b', null, '官方 IM 接管账号（' + platLabel(ac.platform) + ' · ' + (ac.officialSatoriId || ac.appId) + '）'),
-          ' —— 经由 DSH 官方 IM 连接器收发，独立享有每群/每私聊会话、规则、冷却、表情包、定时任务与扩展功能；QQ 专属项（指令面板 / 群组管理 / 禁言）已自动隐藏。') : null,
+          ' —— 经由 DSH 官方 IM 连接器收发，独立享有每群/每私聊会话、规则、表情包、定时任务与扩展功能（冷却 / 防抖 / 价值评分将在后续版本接入）；QQ 专属项（指令面板 / 群组管理 / 禁言）已自动隐藏。') : null,
         sub)
     }
 
@@ -3998,6 +4020,7 @@ window.__ModuleLoader__.load({
       var [editMsg, setEditMsg] = useState('')
       var [editBusy, setEditBusy] = useState(false)
       var pollRef = React.useRef(null)
+      var claimSeqRef = React.useRef(0)
       function load(quiet) {
         Promise.all([
           fetch(API_ACCOUNTS).then(function (r) { return r.json() }).catch(function () { return {} }),
@@ -4032,7 +4055,7 @@ window.__ModuleLoader__.load({
         })
         if (changed) setInsts(next)
       }, [insts, presets])
-      useEffect(function () { return function () { if (pollRef.current) clearInterval(pollRef.current) } }, [])
+      useEffect(function () { return function () { claimSeqRef.current += 1; if (pollRef.current) clearInterval(pollRef.current) } }, [])
       function upd(i, patch) { setInsts(function (list) { var n = list.slice(); n[i] = Object.assign({}, n[i], patch); return n }) }
       function toggleCollapse(id) { setCollapsed(function (m) { var n = Object.assign({}, m); n[id] = !n[id]; return n }) }
       function addBlank() {
@@ -4141,27 +4164,30 @@ window.__ModuleLoader__.load({
         if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null }
         setBind(null)
       }
-      // ── 认领官方 IM 连接器机器人（飞书等） ──
-      var officialPlatLabel = function (p) {
-        var s = String(p || '').toLowerCase()
-        if (s === 'lark' || s === 'feishu') return '飞书 / Lark'
-        if (s === 'qq') return 'QQ (官方连接器)'
-        return p ? String(p) : 'IM'
+      // ── 认领官方 IM 连接器机器人（飞书 / Telegram / Discord 等全平台通用） ──
+      var officialPlatLabel = function (p) { return formatOfficialPlatLabel(p, true) }
+      function closeClaimModal() {
+        claimSeqRef.current += 1
+        setClaimModal(null)
       }
       function openClaimModal() {
+        var seq = ++claimSeqRef.current
         setClaimModal({ loading: true, hasImConnector: false, hasFile: true, bots: [], error: '', claimingId: '' })
         fetch('api/qqbot-settings/official-im/list').then(function (r) { return r.json() }).then(function (d) {
+          if (seq !== claimSeqRef.current) return
           if (d && d.ok) {
             setClaimModal({ loading: false, hasImConnector: !!d.hasImConnector, hasFile: d.hasFile !== false, bots: d.bots || [], error: '', claimingId: '' })
           } else {
             setClaimModal({ loading: false, hasImConnector: false, hasFile: true, bots: [], error: (d && d.error) || '读取失败', claimingId: '' })
           }
         }).catch(function (e) {
+          if (seq !== claimSeqRef.current) return
           setClaimModal({ loading: false, hasImConnector: false, hasFile: true, bots: [], error: e.message || String(e), claimingId: '' })
         })
       }
       function doClaimOfficial(bot) {
         if (!bot || !bot.satoriId) return
+        var seq = claimSeqRef.current
         setClaimModal(function (prev) { return prev ? Object.assign({}, prev, { claimingId: bot.satoriId, error: '' }) : prev })
         fetch('api/qqbot-settings/official-im/claim', {
           method: 'POST', headers: { 'content-type': 'application/json' },
@@ -4169,13 +4195,43 @@ window.__ModuleLoader__.load({
         }).then(function (r) { return r.json() }).then(function (d) {
           if (d && d.ok) {
             setMsg('🎉 已认领官方 IM 机器人 ' + (d.label || d.satoriId) + ' → 新建账号 ' + d.id + '（重启 dsh web 后生效）')
-            load(true)
+            // 增量合并新认领账号，避免 load(true) 冲掉页面上其它账号尚未保存的表单草稿
+            setInsts(function (prev) {
+              var list = Array.isArray(prev) ? prev.slice() : []
+              var entry = {
+                id: d.id,
+                ns: d.ns || d.id,
+                transport: 'official-im',
+                platform: d.platform || bot.platform || 'im',
+                officialSatoriId: d.satoriId || bot.satoriId || '',
+                officialLabel: d.label !== undefined ? d.label : (bot.label || ''),
+                appId: d.selfId || '',
+                appSecret: '',
+                hasSecret: false,
+                preset: d.preset || '',
+                cwd: d.cwd || '',
+                dataRoot: d.dataRoot || '',
+                dataDir: d.dataDir || '',
+                schedDir: d.schedDir || '',
+                disabled: false,
+                online: false,
+              }
+              var idx = -1
+              for (var k = 0; k < list.length; k += 1) {
+                if (list[k] && list[k].id === entry.id) { idx = k; break }
+              }
+              if (idx >= 0) list[idx] = Object.assign({}, list[idx], entry)
+              else list.push(entry)
+              return list
+            })
             if (props && typeof props.onAcctsChanged === 'function') props.onAcctsChanged()
-            openClaimModal()
+            if (seq === claimSeqRef.current) openClaimModal()
           } else {
+            if (seq !== claimSeqRef.current) return
             setClaimModal(function (prev) { return prev ? Object.assign({}, prev, { claimingId: '', error: (d && d.error) || '认领失败' }) : prev })
           }
         }).catch(function (e) {
+          if (seq !== claimSeqRef.current) return
           setClaimModal(function (prev) { return prev ? Object.assign({}, prev, { claimingId: '', error: e.message || String(e) }) : prev })
         })
       }
@@ -4262,7 +4318,7 @@ window.__ModuleLoader__.load({
           // 默认收起: 老账号折叠, 新建(_new/_bound)展开待填; 用户手动切换后以 collapsed 为准
           var folded = collapsed[it.id] !== undefined ? !!collapsed[it.id] : (!it._new && !it._bound)
           var isOffIm = it.transport === 'official-im'
-          var offPlatTag = isOffIm ? (String(it.platform || '').toLowerCase() === 'lark' || String(it.platform || '').toLowerCase() === 'feishu' ? '飞书' : String(it.platform || 'IM')) : ''
+          var offPlatTag = isOffIm ? formatOfficialPlatLabel(it.platform, false) : ''
           return h('div', { key: it.id, style: { border: '1px solid ' + (it.disabled ? '#ffa94d66' : (isOffIm ? '#74c0fc99' : '#00000026')), borderRadius: 10, padding: '8px 12px', margin: '8px 0', background: 'var(--qqs-card-hi,#fafafa)', color: 'var(--qqs-text,#1f2329)' } },
             h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
               h('button', { className: 'qqs-btn', title: folded ? '展开设置' : '收起设置', onClick: function () { toggleCollapse(it.id) }, style: { padding: '1px 7px', fontSize: 'var(--qqs-fs-md,13px)', lineHeight: '16px', background: '#0000000d', borderColor: '#00000026' } }, folded ? '▸' : '▾'),
@@ -4315,7 +4371,7 @@ window.__ModuleLoader__.load({
                   h('span', { style: { fontSize: 'var(--qqs-fs-xl,20px)' } }, '🔗'),
                   h('span', null,
                     h('b', { style: { color: 'var(--qqs-text,#171a21)' } }, '认领官方 IM 机器人'),
-                    h('div', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: 'var(--qqs-text2,#777)' } }, '从 DSH 官方连接器一键接入飞书等机器人'))))
+                    h('div', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: 'var(--qqs-text2,#777)' } }, '从 DSH 官方连接器一键接入飞书 / Telegram / Discord 等机器人'))))
             : null)),
         h('div', { style: { ...sectionTitle, marginTop: 16, display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } },
           '② Agent 预设(人格库)',
@@ -4334,21 +4390,21 @@ window.__ModuleLoader__.load({
                 h('button', { className: 'qqs-btn', style: { padding: '2px 10px', fontSize: 'var(--qqs-fs-sm,12px)', borderColor: '#1971c299' }, onClick: function () { openPresetEditor(p) } }, '✏️ 人格'),
                 h('button', { className: 'qqs-btn', style: { padding: '2px 10px', fontSize: 'var(--qqs-fs-sm,12px)' }, onClick: function () { openPreset(p.id) } }, '📂 打开文件夹')))
           })),
-        claimModal ? h('div', { style: { position: 'fixed', inset: 0, background: V2('var(--qqs-overlay,#0009)', '#000c'), zIndex: 1001, display: 'flex', alignItems: 'center', justifyContent: 'center' }, onClick: function () { if (!claimModal.claimingId) setClaimModal(null) } },
+        claimModal ? h('div', { style: { position: 'fixed', inset: 0, background: V2('var(--qqs-overlay,#0009)', '#000c'), zIndex: 1001, display: 'flex', alignItems: 'center', justifyContent: 'center' }, onClick: function () { if (!claimModal.claimingId) closeClaimModal() } },
           h('div', { className: 'qqs-modal', style: { background: V2('var(--qqs-panel)', '#22252e'), color: V2('var(--qqs-text)', '#e8e8e8'), borderRadius: 12, padding: 14, maxWidth: 620, width: '94%', maxHeight: '85vh', overflowY: 'auto' }, onClick: function (e) { e.stopPropagation() } },
             QQS_V2 ? h('div', { className: 'qqs-modal-head' },
               h('h3', { style: { margin: 0 } }, '🔗 认领官方 IM 连接器机器人'),
-              h('button', { type: 'button', className: 'qqs-modal-x', onClick: function () { if (!claimModal.claimingId) setClaimModal(null) }, 'aria-label': '关闭' }, '✕'))
+              h('button', { type: 'button', className: 'qqs-modal-x', onClick: function () { if (!claimModal.claimingId) closeClaimModal() }, 'aria-label': '关闭' }, '✕'))
               : h('h3', { style: { marginTop: 0 } }, '🔗 认领官方 IM 连接器机器人'),
             h('p', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: V2('var(--qqs-text2)', '#cfd3dc'), margin: '6px 0 10px', lineHeight: 1.5 } },
-              '自动扫描 DSH 官方 IM 连接器中已配置的机器人（如飞书）。认领后会自动在账号列表生成一个独立账号，接管消息并提供每群/每私聊独立会话、自动出站、表情包、定时任务与悬浮球管理（原官方连接器密钥无需重填）。'),
+              '自动扫描 DSH 官方 IM 连接器中已配置的机器人（如飞书、Telegram、Discord 等）。认领后会自动在账号列表生成一个独立账号，接管消息并提供每群/每私聊独立会话、自动出站、表情包、定时任务与悬浮球管理（原官方连接器密钥无需重填）。'),
             claimModal.error ? h('div', { style: { padding: '6px 10px', borderRadius: 8, background: 'rgba(224,49,49,.12)', color: '#e03131', fontSize: 'var(--qqs-fs-sm,12px)', marginBottom: 8 } }, '⚠️ ' + claimModal.error) : null,
             claimModal.loading
               ? h('p', { style: { textAlign: 'center', padding: '18px 0' } }, '⏳ 正在扫描官方 IM 连接器…')
               : (claimModal.bots.length === 0
                   ? h('div', { style: { border: '1px dashed var(--qqs-border,#ccc)', borderRadius: 10, padding: '16px 14px', textAlign: 'center', fontSize: 'var(--qqs-fs-sm,12px)', color: V2('var(--qqs-text2)', '#aaa'), lineHeight: 1.6 } },
                       claimModal.hasImConnector
-                        ? '当前 DSH 官方 IM 连接器里还没有已配置的机器人。请先在 DSH 左侧「远程连接 / IM 机器人」里添加飞书等机器人，再回来点「重新扫描」。'
+                        ? '当前 DSH 官方 IM 连接器里还没有已配置的机器人。请先在 DSH 左侧「远程连接 / IM 机器人」里添加机器人，再回来点「重新扫描」。'
                         : '未检测到 DSH 官方 IM 连接器服务（需要 DSH 0.3.x 并安装官方 IM 插件；DSH 0.2.x 用户请继续使用上方扫码或手动添加 QQ 账号）。')
                   : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
                       claimModal.bots.map(function (b) {
@@ -4375,7 +4431,7 @@ window.__ModuleLoader__.load({
                       }))),
             h('div', { className: 'qqs-modal-foot', style: { textAlign: 'right', marginTop: 12 } },
               h('button', { className: 'qqs-btn', onClick: openClaimModal, disabled: !!claimModal.claimingId, style: { marginRight: 8 } }, '🔄 重新扫描'),
-              h('button', { className: 'qqs-btn', onClick: function () { if (!claimModal.claimingId) setClaimModal(null) } }, '关闭')))) : null,
+              h('button', { className: 'qqs-btn', onClick: function () { if (!claimModal.claimingId) closeClaimModal() } }, '关闭')))) : null,
         copy ? h('div', { style: { position: 'fixed', inset: 0, background: V2('var(--qqs-overlay,#0009)', '#000c'), zIndex: 999, display: 'flex', alignItems: 'center', justifyContent: 'center' }, onClick: function () { if (!busy) setCopy(null) } },
           h('div', { className: 'qqs-modal', style: { background: V2('var(--qqs-panel)', '#22252e'), color: V2('var(--qqs-text)', '#e8e8e8'), borderRadius: 12, padding: 14, maxWidth: 460, width: '92%' }, onClick: function (e) { e.stopPropagation() } },
             QQS_V2 ? h('div', { className: 'qqs-modal-head' },
@@ -5869,10 +5925,10 @@ function ensureV2Css() {
       function outNsQ() { return state.ns ? 'ns=' + encodeURIComponent(state.ns) : '' }
     // ── 无上下文模式（2026-09-27）：按会话保存；当前对象 = 选中的群/人 ──
     function ctxlessKey() {
-      // sessionKey 格式与插件一致: qqbot:${appId}:${kind}:${peerId}
+      // sessionKey 格式与插件一致: qqbot:${appId}:${kind}:${peerId}（非 QQ 平台: im:${platform}:${appId}:${kind}:${peerId}）
       // 目标群优先取【当前会话命中的那个】(单会话设置跟随当前会话)，回落面板里选中的群。
       var ac = null
-      if (state.accts) state.accts.forEach(function (a) { if (a.ns === state.ns) ac = a })
+      if (state.accts) state.accts.forEach(function (a) { if (a.ns === state.ns || a.id === state.ns) ac = a })
       // appId 多字段兜底（state.accts 的字段名不同版本可能不同）
       var appId = ''
       if (ac) appId = String(ac.appId || ac.appid || ac.appID || ac.id || '')
@@ -5884,18 +5940,19 @@ function ensureV2Css() {
           if (m) appId = m[1]
         } catch (e) {}
       }
+      var prefix = sessionKeyPrefixForAcct(ac, appId)
       // ★ 优先用「顶栏命中的当前会话」—— 群/私聊通用（2026-10-01 修：原来只支持群，私聊保存会报未命中）
       var hit = state.detectedHit
-      if (hit && hit.peerId && appId) {
+      if (hit && hit.peerId && prefix) {
         var kind = (hit.scope === 'c2c') ? 'c2c' : 'group'
-        return 'qqbot:' + appId + ':' + kind + ':' + String(hit.peerId)
+        return prefix + ':' + kind + ':' + String(hit.peerId)
       }
       // 回落：面板里选中的群
       var gid = ''
       try { gid = curHitGid() || '' } catch (e) { gid = '' }
       if (!gid) gid = state.gid || ''
-      if (!appId || !gid) return ''
-      return 'qqbot:' + appId + ':group:' + gid
+      if (!prefix || !gid) return ''
+      return prefix + ':group:' + gid
     }
     // ★ 2026-12-05：绑定时定义的那个「模式联动 sync」，挂到这里让 loadCtxless 拿到 ——
     //   否则 load 回来后只改了勾选，`segkeep/segscore` 的 disabled 还停在渲染时的旧状态
@@ -5920,23 +5977,26 @@ function ensureV2Css() {
       var list = state.accts || []
       return state.ns || (list.length === 1 && list[0] ? list[0].id : 'im-qqbot')
     }
-    function curAppIdForSp() {
+    function curAcctForSp() {
       var list = state.accts || []
       var targetNs = curNsForSp()
       for (var i = 0; i < list.length; i += 1) {
-        if (list[i] && list[i].id === targetNs) {
-          var raw = String(list[i].appId || '').trim()
-          // ★ 环境变量占位值不能拿来拼 sessionKey（会拼出 qqbot:__FROM_ENV__:... 脏键）
-          //   已知边界：纯靠 QQBOT_APPID 跑的账号在这里会被判"无 appId"（UI 提示去配账号）。
-          if (!raw || raw === '__FROM_ENV__' || raw.indexOf('process.env') === 0) return ''
-          return raw
-        }
+        if (list[i] && (list[i].ns === targetNs || list[i].id === targetNs)) return list[i]
       }
-      return ''
+      return null
+    }
+    function curAppIdForSp() {
+      var ac = curAcctForSp()
+      if (!ac) return ''
+      var raw = String(ac.appId || '').trim()
+      // ★ 环境变量占位值不能拿来拼 sessionKey（会拼出 qqbot:__FROM_ENV__:... 脏键）
+      //   已知边界：纯靠 QQBOT_APPID 跑的账号在这里会被判"无 appId"（UI 提示去配账号）。
+      if (!raw || raw === '__FROM_ENV__' || raw.indexOf('process.env') === 0) return ''
+      return raw
     }
     /**
-     * 当前会话的 sessionKey（`qqbot:${appId}:${scope}:${peerId}`）。
-     * ⚠️ 与后端 session-manager.ts:907 的拼法**必须完全一致** —— 否则读写的不是同一条记录。
+     * 当前会话的 sessionKey（QQ：`qqbot:${appId}:${scope}:${peerId}`；非 QQ 官方 IM：`im:${platform}:${appId}:${scope}:${peerId}`）。
+     * ⚠️ 与后端 session-manager.ts 的 sessionKeyForPeer 拼法**必须完全一致** —— 否则读写的不是同一条记录。
      */
     function curSessionKeyForSp() {
       var hit = state.detectedHit
@@ -5954,10 +6014,13 @@ function ensureV2Css() {
         var curSid = readCurrentSessionId()
         if (state.detectedHitSid && curSid && state.detectedHitSid !== curSid) return ''
       } catch (e2) { /* ignore */ }
+      var ac = curAcctForSp()
       var appId = curAppIdForSp()
       if (!appId) return ''
       if (hit.appId && String(hit.appId) !== appId) return ''
-      return 'qqbot:' + appId + ':' + hit.scope + ':' + hit.peerId
+      var prefix = sessionKeyPrefixForAcct(ac, appId)
+      if (!prefix) return ''
+      return prefix + ':' + hit.scope + ':' + hit.peerId
     }
     /**
      * 当前会话的配置是否**已经成功读取过**。
@@ -7829,12 +7892,7 @@ function ensureV2Css() {
         }
         return null
       }
-      function dockPlatLabel(p) {
-        var s = String(p || '').toLowerCase()
-        if (s === 'lark' || s === 'feishu') return '飞书'
-        if (s === 'qq') return 'QQ'
-        return p ? String(p) : 'IM'
-      }
+      function dockPlatLabel(p) { return formatOfficialPlatLabel(p, false) }
       function paintHead() {
         if (!panel || !open) return
         var h = panel.querySelector('.dk-h')

@@ -57,17 +57,22 @@ export interface OfficialImBridgeHandle {
   dispose(): Promise<void>;
 }
 
-/** 解析要认领的官方机器人 satoriId 列表（如 `lark:cli_abab8382cb381bcd`） */
+/** 解析要认领的官方机器人 satoriId 列表（一等账号传入 claimsOverride 时严格独占，不再合并环境认领） */
 export function parseOfficialImClaims(
   config: Pick<ImQQBotConfig, 'officialImClaims'>,
   env: NodeJS.ProcessEnv = process.env,
   claimsOverride?: readonly string[],
+  ownedByInstance = false,
 ): string[] {
   const raw: string[] = [];
-  if (Array.isArray(claimsOverride)) raw.push(...claimsOverride);
-  if (Array.isArray(config.officialImClaims)) raw.push(...config.officialImClaims);
-  const envVal = String(env.DSH_QQBOT_CLAIM_IM ?? '').trim();
-  if (envVal) raw.push(...envVal.split(/[,;\s]+/));
+  if (ownedByInstance && Array.isArray(claimsOverride)) {
+    raw.push(...claimsOverride);
+  } else {
+    if (Array.isArray(claimsOverride)) raw.push(...claimsOverride);
+    if (Array.isArray(config.officialImClaims)) raw.push(...config.officialImClaims);
+    const envVal = String(env.DSH_QQBOT_CLAIM_IM ?? '').trim();
+    if (envVal) raw.push(...envVal.split(/[,;\s]+/));
+  }
 
   const seen = new Set<string>();
   const out: string[] = [];
@@ -240,7 +245,32 @@ class RootImBridgeCoordinator {
     for (const m of this.members.values()) {
       for (const id of m.qqAppIds) out.add(id);
     }
+    const standalone = activeQqAppIdsByRoot.get(this.root as object);
+    if (standalone) {
+      for (const ids of standalone.values()) {
+        for (const id of ids) out.add(id);
+      }
+    }
     return out;
+  }
+
+  /** 实时核验所有活跃自研 QQ appId，若与已认领官方 QQ 冲突立即撤销防双连互踢 */
+  public enforceQqCollisionGuard(logger?: Logger): void {
+    const allQqIds = this.allActiveQqAppIds();
+    for (const [claimedId, entry] of [...this.runtimes.entries()]) {
+      const collision = checkQqAppIdCollision(claimedId, allQqIds);
+      if (collision) {
+        this.logWarn(`[im-bridge] ${collision}（已实时撤回认领）`, logger ?? this.primaryLogger());
+        this.runtimes.delete(claimedId);
+        try { setBotOnline(entry.runtime.settingsNs, false); } catch { /* ignore */ }
+        void entry.runtime.dispose().catch(() => {});
+        const withdraw = this.supplementalSources.get(claimedId);
+        if (withdraw) {
+          try { withdraw(); } catch { /* ignore */ }
+          this.supplementalSources.delete(claimedId);
+        }
+      }
+    }
   }
 
   private anyWantSupplementalSource(): boolean {
@@ -352,8 +382,13 @@ class RootImBridgeCoordinator {
     const entry = this.runtimes.get(botId);
     if (!entry) return await next();
 
+    // 防自身回声死循环（无论 dsh-im 版本是否经 im/message 派发自身出站，入口直接忽略）
+    if (event.message.via === 'self' || event.message.sender?.self === true) {
+      return { kind: 'ignored' };
+    }
+
     try {
-      const envObj = fromImMessageEvent(event);
+      const envObj = fromImMessageEvent(event, entry.runtime.label);
       const res = await entry.runtime.handleEnvelope(envObj);
       if (!res.handled) return await next();
       return { kind: 'handled', by: 'im-qqbot' };
@@ -372,6 +407,7 @@ class RootImBridgeCoordinator {
     const off = this.root.on('im/message', this.onImMessage as (...args: unknown[]) => unknown, { prepend: true });
     this.offImMessage = typeof off === 'function' ? off : undefined;
     this.bindConnectorObserveIfNeeded();
+    this.syncOnlineStates();
     this.syncSupplementalSources();
   }
 
@@ -402,7 +438,8 @@ class RootImBridgeCoordinator {
         const botId = normalizeSatoriBotId(rawBotId) || rawBotId;
         const entry = this.runtimes.get(botId);
         if (!entry) return;
-        const envObj = fromSatoriSession(s);
+        const envObj = fromSatoriSession(s, entry.runtime.label);
+        if (envObj.isSelfMessage) return;
         void entry.runtime.handleEnvelope(envObj).catch((err) => {
           this.logError(
             `[im-bridge] im-core 兜底处理异常 (${botId}): ${err instanceof Error ? err.message : String(err)}`,
@@ -436,7 +473,7 @@ class RootImBridgeCoordinator {
   ): OfficialImBridgeHandle {
     const env = opts.env ?? process.env;
     const discoverOnly = String(env.DSH_QQBOT_IM_DISCOVER ?? '').trim() === '1';
-    const rawClaims = parseOfficialImClaims(baseConfig, env, opts.claimsOverride);
+    const rawClaims = parseOfficialImClaims(baseConfig, env, opts.claimsOverride, opts.ownedByInstance === true);
     const qqAppIds = new Set<string>(
       (opts.activeQqAppIds ?? (baseConfig.appId ? [baseConfig.appId] : []))
         .map((x) => String(x ?? '').trim())
@@ -462,20 +499,8 @@ class RootImBridgeCoordinator {
     this.members.set(memberId, reg);
 
     // 1. 实时检查新注册的 QQ appId 是否与已认领的官方 QQ 机器人冲突（冲突则立即卸载防互踢！）
+    this.enforceQqCollisionGuard(logger);
     const allQqIds = this.allActiveQqAppIds();
-    for (const [claimedId, entry] of [...this.runtimes.entries()]) {
-      const collision = checkQqAppIdCollision(claimedId, allQqIds);
-      if (collision) {
-        this.logWarn(`[im-bridge] ${collision}（已实时撤回认领）`, logger);
-        this.runtimes.delete(claimedId);
-        void entry.runtime.dispose().catch(() => {});
-        const withdraw = this.supplementalSources.get(claimedId);
-        if (withdraw) {
-          try { withdraw(); } catch { /* ignore */ }
-          this.supplementalSources.delete(claimedId);
-        }
-      }
-    }
 
     const discovered = discoverOfficialBots(ctx);
     if ((rawClaims.length > 0 || discoverOnly) && this.members.size === 1) {
@@ -541,9 +566,12 @@ class RootImBridgeCoordinator {
       this.bindConnectorObserveIfNeeded();
     }
 
+    let offCtxDispose: (() => void) | undefined;
     const disposeMember = async (): Promise<void> => {
       if (reg.disposed) return;
       reg.disposed = true;
+      try { offCtxDispose?.(); } catch { /* ignore */ }
+      offCtxDispose = undefined;
       this.members.delete(memberId);
 
       // 若没有其他成员仍声明某个由当前成员创建的 runtime，则清理它；若仍有其他成员需要该认领则转交归属权
@@ -573,9 +601,9 @@ class RootImBridgeCoordinator {
       }
     };
 
-    const offCtxDispose = (ctx as unknown as { on?: (ev: string, fn: () => void) => (() => void) | void })
+    const rawOff = (ctx as unknown as { on?: (ev: string, fn: () => void) => (() => void) | void })
       .on?.('dispose', () => { void disposeMember(); });
-    if (typeof offCtxDispose === 'function') this.disposers.push(offCtxDispose);
+    if (typeof rawOff === 'function') offCtxDispose = rawOff;
 
     return {
       get active() {
@@ -618,6 +646,49 @@ class RootImBridgeCoordinator {
 }
 
 const coordinatorsByRoot = new WeakMap<object, RootImBridgeCoordinator>();
+/** 与事件钩子完全解耦的轻量活跃 QQ appId 登记表（零监听、零开销，彻底堵死先启 QQ 后启官方 IM 绕过撞号） */
+const activeQqAppIdsByRoot = new WeakMap<object, Map<symbol, Set<string>>>();
+
+/**
+ * 登记当前根上下文上已启用的自研 QQ 实例 appId（零事件开销），返回幂等注销函数。
+ * 若此时根上已有官方 IM 协调器认领了同号 `qq:<appId>`，立即触发撤回防双连互踢。
+ */
+export function registerActiveQqAppIds(ctx: Context, appIds: Iterable<string>, logger?: Logger): () => void {
+  const root = getRoot(ctx) as object;
+  const cleaned = new Set<string>();
+  for (const x of appIds) {
+    const s = String(x ?? '').trim();
+    if (s) cleaned.add(s);
+  }
+  if (cleaned.size === 0) return () => {};
+  let bucket = activeQqAppIdsByRoot.get(root);
+  if (!bucket) {
+    bucket = new Map();
+    activeQqAppIdsByRoot.set(root, bucket);
+  }
+  const token = Symbol('qq-app-ids');
+  bucket.set(token, cleaned);
+  const existing = coordinatorsByRoot.get(root);
+  if (existing) existing.enforceQqCollisionGuard(logger);
+
+  let disposed = false;
+  let offCtx: (() => void) | undefined;
+  const unregister = () => {
+    if (disposed) return;
+    disposed = true;
+    try { offCtx?.(); } catch { /* ignore */ }
+    offCtx = undefined;
+    const b = activeQqAppIdsByRoot.get(root);
+    if (b) {
+      b.delete(token);
+      if (b.size === 0) activeQqAppIdsByRoot.delete(root);
+    }
+  };
+  const rawOff = (ctx as unknown as { on?: (ev: string, fn: () => void) => (() => void) | void })
+    .on?.('dispose', unregister);
+  if (typeof rawOff === 'function') offCtx = rawOff;
+  return unregister;
+}
 
 function coordinatorHasClaims(reg: MemberRegistration): boolean {
   const coord = coordinatorsByRoot.get(getRoot(reg.ctx) as object);
@@ -635,18 +706,20 @@ export function installOfficialImBridge(
   const root = getRoot(ctx);
   const env = opts.env ?? process.env;
   const discoverOnly = String(env.DSH_QQBOT_IM_DISCOVER ?? '').trim() === '1';
-  const rawClaims = parseOfficialImClaims(baseConfig, env, opts.claimsOverride);
+  const rawClaims = parseOfficialImClaims(baseConfig, env, opts.claimsOverride, opts.ownedByInstance === true);
   const existingCoord = coordinatorsByRoot.get(root as object);
 
-  // 零开销快路径：既无任何认领/探测，且根上也没有需要同步 QQ appId 碰撞表的活跃协调器
+  // 零开销快路径：不安装任何消息钩子，但仍将本实例活跃 QQ appId 记入轻量 WeakMap，防止后启官方 QQ 绕过撞号校验
   if (rawClaims.length === 0 && !discoverOnly && !existingCoord) {
+    const qqIds = opts.activeQqAppIds ?? (baseConfig.appId && baseConfig.transport !== 'official-im' ? [baseConfig.appId] : []);
+    const unregisterQq = registerActiveQqAppIds(ctx, qqIds, logger);
     return {
       active: false,
       claimedIds: () => [],
       listDiscoveredBots: () => discoverOfficialBots(ctx),
       rePrepend: () => {},
       syncLiveConfig: () => {},
-      dispose: async () => {},
+      dispose: async () => { unregisterQq(); },
     };
   }
 

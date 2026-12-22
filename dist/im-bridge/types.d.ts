@@ -315,11 +315,28 @@ export interface InboundEnvelope {
     wasMentioned: boolean;
     addressed: boolean;
     mentionsAll: boolean;
+    /** true = 机器人自身发出的回声事件（via==='self' 或 sender.self===true），入站必须直接忽略防自回循环 */
+    isSelfMessage?: boolean;
     command?: ImCommandLike;
     timestamp: number;
     platformRef: OfficialPlatformRef;
     raw: unknown;
 }
+/**
+ * 官方 IM 平台能力与元信息描述（表驱动，方便未来零侵入接入 Telegram / Discord / Slack / 钉钉 / 企业微信等）
+ */
+export interface OfficialPlatformProfile {
+    /** 规范化平台键（小写，如 lark / telegram / discord / qq） */
+    readonly key: string;
+    /** 用户可读中文/通用显示名 */
+    readonly displayName: string;
+    /** 原生语音消息支持的扩展名白名单；undefined = 不做限制；空数组 = 音频一律降级为 file 发送 */
+    readonly voiceNativeExts?: readonly string[];
+    /** 平台特定的“被引用原消息已撤回/删除”错误匹配（仅匹配明确的投递前引用失效，绝不误伤权限错误） */
+    readonly quoteErrorPatterns: readonly RegExp[];
+}
+/** 按平台名解析可扩展平台档案；未知新平台自动返回通用兜底档案，无需改业务分支 */
+export declare function getOfficialPlatformProfile(platform: string): OfficialPlatformProfile;
 export interface DiscoveredOfficialBot {
     source: 'imConnector' | 'satoriBots';
     id: string;

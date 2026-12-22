@@ -40,14 +40,19 @@ export interface OfficialImBridgeHandle {
     syncLiveConfig(live: ImQQBotConfig): void;
     dispose(): Promise<void>;
 }
-/** 解析要认领的官方机器人 satoriId 列表（如 `lark:cli_abab8382cb381bcd`） */
-export declare function parseOfficialImClaims(config: Pick<ImQQBotConfig, 'officialImClaims'>, env?: NodeJS.ProcessEnv, claimsOverride?: readonly string[]): string[];
+/** 解析要认领的官方机器人 satoriId 列表（一等账号传入 claimsOverride 时严格独占，不再合并环境认领） */
+export declare function parseOfficialImClaims(config: Pick<ImQQBotConfig, 'officialImClaims'>, env?: NodeJS.ProcessEnv, claimsOverride?: readonly string[], ownedByInstance?: boolean): string[];
 /** 检测 QQ 同 appId 双连碰撞：绝不允许自研 QQ SDK 与官方 QQ 连接器同连一个 appId */
 export declare function checkQqAppIdCollision(satoriId: string, activeQqAppIds: Iterable<string>): string | undefined;
 /** 按官方 `@deepseek-ai/dsh-im-connector` 真实判别联合 `ImBotState`（键为 `kind`）格式化状态 */
 export declare function formatConnectorBotState(rawState: ImConnectorStateLike | string | undefined): string;
 /** 枚举当前宿主中的官方 IM 机器人（优先 `imConnector`，回退 `root.bots`） */
 export declare function discoverOfficialBots(ctx: Context): DiscoveredOfficialBot[];
+/**
+ * 登记当前根上下文上已启用的自研 QQ 实例 appId（零事件开销），返回幂等注销函数。
+ * 若此时根上已有官方 IM 协调器认领了同号 `qq:<appId>`，立即触发撤回防双连互踢。
+ */
+export declare function registerActiveQqAppIds(ctx: Context, appIds: Iterable<string>, logger?: Logger): () => void;
 /** 安装官方 IM 桥接器（多 QQ 实例自动并入同一根协调器，零双连漏洞与卸载连坐） */
 export declare function installOfficialImBridge(ctx: Context, agents: DshAgentRegistry, baseConfig: ImQQBotConfig, logger: Logger, opts?: InstallOfficialImBridgeOptions): OfficialImBridgeHandle;
 //# sourceMappingURL=hook.d.ts.map

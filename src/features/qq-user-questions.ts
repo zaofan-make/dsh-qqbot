@@ -426,9 +426,9 @@ function atTokens(text: string): string[] {
   return out;
 }
 
-/** 32 位字母数字 = openid(QQ 的 member_openid/user_openid 形状) */
+/** 识别平台用户 ID（兼容 QQ 32 位 openid、飞书 ou_/on_、Telegram/Discord 数字 ID 等） */
 function looksLikeOpenid(s: string): boolean {
-  return /^[0-9A-Za-z]{32}$/.test(s);
+  return /^(?:[0-9A-Za-z]{32}|(?:ou|on|oc)_[0-9A-Za-z_-]{6,64}|\d{6,24})$/.test(s);
 }
 
 /**
@@ -483,9 +483,9 @@ function resolveCardOwner(
           const hit = fromToken(toks[k]!);
           if (hit) return hit;
         }
-        // ③ 消息发送者壳
-        const shell = text.match(/\[\[^\]\n]*?\s*\(([A-Za-z0-9]{32})\)\]/);
-        if (shell) return shell[1]!;
+        // ③ 消息发送者壳（兼容 QQ 32 位 openid 与飞书/Telegram/Discord 等官方 IM 用户 ID）
+        const shell = text.match(/\[[^\]\n]*?\s*\(([A-Za-z0-9_-]{6,64})\)\]/);
+        if (shell && looksLikeOpenid(shell[1]!)) return shell[1]!;
         return record.senderId;
       }
     }

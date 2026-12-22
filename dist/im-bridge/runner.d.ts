@@ -13,7 +13,7 @@ import type { ImQQBotConfig } from '../config.js';
 import type { Logger } from '../types.js';
 import { SessionManager, type DshAgentRegistry } from '../session/index.js';
 import { type OfficialImSender } from './sender.js';
-import type { ImConnectorDispatchLike, ImCoreBotLike, ImServiceLike, InboundEnvelope } from './types.js';
+import { type ImConnectorDispatchLike, type ImCoreBotLike, type ImServiceLike, type InboundEnvelope } from './types.js';
 export interface ClaimedBotRuntimeOptions {
     ctx: Context;
     agents: DshAgentRegistry;
@@ -54,6 +54,8 @@ export declare class ClaimedBotRuntime {
     constructor(opts: ClaimedBotRuntimeOptions);
     /** 一等官方账号热更新：设置页保存可热改项后同步到运行中的 botConfig */
     syncLiveConfig(live: ImQQBotConfig): void;
+    /** 按账号访问策略校验入站消息（通用跨平台：私聊同时匹配 senderId 与 peerId，群聊匹配 peerId） */
+    private isAccessAllowed;
     /** 构建标准化的 ReplyTarget（附带官方 platformRef） */
     private buildReplyTarget;
     /** 入站消息幂等去重（防止 dsh-im 恢复重投或双路重复触发） */

@@ -28,11 +28,11 @@ export declare function stripLeadingBotMention(text: string, botHints?: readonly
 /** 轻量斜杠命令解析兜底（当上游未给出 `message.command` 时使用） */
 export declare function parseSlashCommand(text: string): ImCommandLike | undefined;
 /** 主路径转换：`dsh-im` 的 `ImMessageEvent` → `InboundEnvelope` */
-export declare function fromImMessageEvent(ev: ImMessageEventLike): InboundEnvelope;
+export declare function fromImMessageEvent(ev: ImMessageEventLike, botLabel?: string): InboundEnvelope;
 /**
  * 兜底路径转换：纯 `cordis-plugin-im-core` 的 `Session` → `InboundEnvelope`
  * - 优先按 `cordis-plugin-im-core@5.0.2` 真实结构（`session.message` + `session.bot`）提取；
  * - 向下兼容旧版 Satori v3 扁平字段（`session.channelId` / `session.content`）。
  */
-export declare function fromSatoriSession(session: SatoriSessionLike): InboundEnvelope;
+export declare function fromSatoriSession(session: SatoriSessionLike, botLabel?: string): InboundEnvelope;
 //# sourceMappingURL=envelope.d.ts.map

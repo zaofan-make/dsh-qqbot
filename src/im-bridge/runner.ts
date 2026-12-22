@@ -18,19 +18,21 @@ import { SessionManager, type DshAgentRegistry } from '../session/index.js';
 import { clearTurnActive, healStuckTurn, markTurnActive, markTurnDispatched } from '../session/turn-activity.js';
 import { createOutboundHandler } from '../transport/outbound.js';
 import { dataRootOf } from '../gateway/data-root.js';
-import { registerOutboundOwner } from '../features/ext-outbound.js';
+import { registerOutboundOwner, unregisterOutboundOwner } from '../features/ext-outbound.js';
 import { registerSessionManager } from '../features/session-registry.js';
 import { appendGroupMember, appendLedger } from '../features/chat-ledger.js';
 import { removeChannelBridge, setChannelBridge } from '../channel-tools.js';
+import { skipSilentAppend } from '../session/surface-guard.js';
 import { rootOf } from '../shared/root-ctx.js';
 import { diagWrite } from '../shared/diag.js';
 import { createOfficialImSender, type OfficialImSender } from './sender.js';
-import type {
-  ImConnectorDispatchLike,
-  ImCoreBotLike,
-  ImMessageEventLike,
-  ImServiceLike,
-  InboundEnvelope,
+import {
+  getOfficialPlatformProfile,
+  type ImConnectorDispatchLike,
+  type ImCoreBotLike,
+  type ImMessageEventLike,
+  type ImServiceLike,
+  type InboundEnvelope,
 } from './types.js';
 
 export interface ClaimedBotRuntimeOptions {
@@ -58,19 +60,22 @@ const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']);
 const AUDIO_EXTS = new Set(['.mp3', '.wav', '.ogg', '.opus', '.m4a', '.amr', '.silk']);
 const VIDEO_EXTS = new Set(['.mp4', '.mov', '.mkv', '.webm', '.avi']);
 
-function inferFileMediaKind(filePath: string): 'image' | 'voice' | 'video' | 'file' {
+function inferFileMediaKind(filePath: string, platform: string): 'image' | 'voice' | 'video' | 'file' {
   const ext = extname(filePath).toLowerCase();
   if (IMAGE_EXTS.has(ext)) return 'image';
-  if (AUDIO_EXTS.has(ext)) return 'voice';
+  if (AUDIO_EXTS.has(ext)) {
+    const profile = getOfficialPlatformProfile(platform);
+    if (Array.isArray(profile.voiceNativeExts) && !profile.voiceNativeExts.includes(ext)) {
+      return 'file';
+    }
+    return 'voice';
+  }
   if (VIDEO_EXTS.has(ext)) return 'video';
   return 'file';
 }
 
 function platformDisplayName(platform: string): string {
-  const p = platform.toLowerCase();
-  if (p === 'lark' || p === 'feishu') return '飞书';
-  if (p === 'qq') return 'QQ';
-  return platform;
+  return getOfficialPlatformProfile(platform).displayName;
 }
 
 function extractFormatBlocks(formatted: unknown): ContentBlock[] {
@@ -252,6 +257,27 @@ export class ClaimedBotRuntime {
     if (typeof live.stripTimeHead === 'boolean') this.botConfig.stripTimeHead = live.stripTimeHead;
     if (typeof live.turnErrorMode === 'string') this.botConfig.turnErrorMode = live.turnErrorMode;
     if (typeof live.toolErrorMode === 'string') this.botConfig.toolErrorMode = live.toolErrorMode;
+    if (live.access) this.botConfig.access = live.access;
+  }
+
+  /** 按账号访问策略校验入站消息（通用跨平台：私聊同时匹配 senderId 与 peerId，群聊匹配 peerId） */
+  private isAccessAllowed(env: InboundEnvelope): boolean {
+    const acc = this.botConfig.access;
+    if (!acc) return true;
+    if (env.scope === 'c2c') {
+      if (acc.c2cMode === 'disabled') return false;
+      if (acc.c2cMode === 'allowlist') {
+        const allow = Array.isArray(acc.c2cAllow) ? acc.c2cAllow.map((x) => String(x ?? '').trim()).filter(Boolean) : [];
+        return allow.includes(env.senderId) || allow.includes(env.peerId);
+      }
+      return true;
+    }
+    if (acc.groupMode === 'disabled') return false;
+    if (acc.groupMode === 'allowlist') {
+      const allow = Array.isArray(acc.groupAllow) ? acc.groupAllow.map((x) => String(x ?? '').trim()).filter(Boolean) : [];
+      return allow.includes(env.peerId);
+    }
+    return true;
   }
 
   /** 构建标准化的 ReplyTarget（附带官方 platformRef） */
@@ -283,25 +309,33 @@ export class ClaimedBotRuntime {
   /** 处理一条已认领机器人的入站信封（按会话串行化） */
   async handleEnvelope(env: InboundEnvelope): Promise<{ handled: boolean; reason?: string }> {
     if (this.disposed) return { handled: false, reason: 'disposed' };
+    // 防自身回声死循环（via === 'self' 或 sender.self === true）
+    if (env.isSelfMessage) {
+      return { handled: false, reason: 'self-echo' };
+    }
     if (!this.markSeen(env.messageId)) {
       this.logger.debug?.(`[im-bridge] 跳过重复消息: ${env.messageId}`);
       return { handled: true, reason: 'duplicate' };
     }
 
-    this.sender.rememberInboundContext(env);
+    // 仅登记 chatKey/chatType，不提前污染 lastMessageKey（待通过门控后再刷新 lastMessageKey）
+    this.sender.rememberInboundContext(env, { updateLastMessage: false });
     const peerKey = `${env.scope}:${env.peerId}`;
     const prev = this.peerChains.get(peerKey) ?? Promise.resolve();
 
     let result: { handled: boolean; reason?: string } = { handled: true };
     let caughtError: unknown;
+    const state = { committed: false };
     const next = prev
       .catch(() => {})
       .then(async () => {
         try {
-          result = await this.processEnvelopeSerial(env);
+          result = await this.processEnvelopeSerial(env, state);
         } catch (err) {
-          // 瞬态失败时撤回去重记账，允许上游重投或重试
-          this.unmarkSeen(env.messageId);
+          // 仅在副作用动作尚未提交时撤回去重记账；动作已提交仅回执失败时绝不撤销去重，防重复执行
+          if (!state.committed) {
+            this.unmarkSeen(env.messageId);
+          }
           caughtError = err;
         }
       });
@@ -318,13 +352,22 @@ export class ClaimedBotRuntime {
     return result;
   }
 
-  private async processEnvelopeSerial(env: InboundEnvelope): Promise<{ handled: boolean; reason?: string }> {
+  private async processEnvelopeSerial(
+    env: InboundEnvelope,
+    state: { committed: boolean },
+  ): Promise<{ handled: boolean; reason?: string }> {
     if (this.disposed) return { handled: false, reason: 'disposed' };
 
-    const replyTarget = this.buildReplyTarget(env);
-    const sessionKey = `im:${this.platform}:${this.selfId}:${env.scope}:${env.peerId}`;
+    // 0. 账号访问策略检查（在台账、命令、模型派发之前执行；拒收时返回 handled 防官方分发器误接）
+    if (!this.isAccessAllowed(env)) {
+      this.logger.debug?.(`[im-bridge] 访问策略拒收 (${env.scope}:${env.peerId} sender=${env.senderId})`);
+      return { handled: true, reason: 'access-denied' };
+    }
 
-    // 0. 登记聊天台账（供 Dock 侧栏 / 定时任务对象选择器自动发现飞书群与私聊）
+    const replyTarget = this.buildReplyTarget(env);
+    const sessionKey = this.manager.sessionKeyForPeer(env.scope, env.peerId);
+
+    // 0b. 登记聊天台账（供 Dock 侧栏 / 定时任务对象选择器自动发现群与私聊）
     try {
       const dataDir = this.manager.stickerDataDir;
       const now = Date.now();
@@ -349,28 +392,60 @@ export class ClaimedBotRuntime {
 
     // 1. 斜杠命令优先拦截（压过官方 im-session-commands，避免命中官方空会话）
     if (env.command && (env.scope === 'c2c' || env.wasMentioned || this.botConfig.requireMention === false)) {
-      const cmdHandled = await this.tryHandleCommand(env, replyTarget, sessionKey);
+      this.sender.rememberInboundContext(env, { updateLastMessage: true });
+      const cmdHandled = await this.tryHandleCommand(env, replyTarget, sessionKey, state);
       if (cmdHandled) return { handled: true, reason: `command:${env.command.name}` };
     }
 
-    // 2. 群聊 @ 门控：未 @ 且配置 requireMention 时不唤醒模型，但仍返回 handled 防止官方 ImDispatcher 误接
+    // 2. 群聊 @ 门控：未 @ 且配置 requireMention 时不唤醒模型，也不覆盖 lastMessageKey
     if (env.scope === 'group' && this.botConfig.requireMention !== false && !env.wasMentioned) {
       this.logger.debug?.(`[im-bridge] 群聊未 @，静默拦截防官方双回 (${env.platformRef.chatKey})`);
       return { handled: true, reason: 'group-unmentioned' };
     }
 
-    // 3. 组装多模态内容块（正文 + 引用原文 + 飞书入站图片）
+    // 通过门控后再更新 lastMessageKey 与 referrer
+    this.sender.rememberInboundContext(env, { updateLastMessage: true });
+
+    // 3. 组装多模态内容块（正文 + 引用原文 + 官方入站图片）
     const blocks = await this.buildUserBlocks(env);
     if (blocks.length === 0) return { handled: true, reason: 'empty' };
-
-    // 4. 按会话独立路由（每群 / 每私聊独立 DSH session，绝不共用官方单会话）
-    const rec = await this.manager.getOrCreate(env.scope, env.peerId, env.senderId, replyTarget);
-    healStuckTurn(rec);
 
     const userMsg = createUserMessage({
       content: blocks,
       source: { kind: 'user' as const },
     });
+
+    // 4. 先检查是否已有忙回合：若正在运行，绝不经 getOrCreate 覆盖当前回合的 replyTarget！
+    const existingRec = this.manager.findByPeer(env.scope, env.peerId);
+    if (existingRec) healStuckTurn(existingRec);
+    const rec = (existingRec && existingRec.turnDispatched === true)
+      ? existingRec
+      : await this.manager.getOrCreate(env.scope, env.peerId, env.senderId, replyTarget);
+    if (rec !== existingRec) healStuckTurn(rec);
+
+    // 4b. nothink 模式：不唤醒模型（不调 followup），仅在安全时机把消息静默 append 进会话上下文
+    if (this.botConfig.outboundMode === 'nothink') {
+      const ag = rec.agent as unknown as {
+        whenIdle?: () => Promise<void>;
+        session?: { append?: (type: string, data: unknown, opts?: { surfaceOp?: string }) => unknown };
+      } | undefined;
+      const sess = ag?.session;
+      rec.lastInboundAt = Date.now();
+      if (sess && typeof sess.append === 'function' && !skipSilentAppend(ag, this.logger, 'nothink')) {
+        if (typeof ag?.whenIdle === 'function') {
+          try {
+            await Promise.race([ag.whenIdle(), new Promise((r) => setTimeout(r, 60_000))]);
+          } catch { /* ignore */ }
+        }
+        try {
+          sess.append('user/message', userMsg, { surfaceOp: 'append' });
+          state.committed = true;
+        } catch (err) {
+          this.logger.warn?.(`[im-bridge][nothink] append 失败: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      return { handled: true, reason: 'nothink' };
+    }
 
     // ★ M7：先判 busy 再决定是否改写回合归属与 replyTarget，绝不在忙回合中途篡改正在运行的发送者与引用目标！
     const busy = rec.turnDispatched === true;
@@ -382,13 +457,16 @@ export class ClaimedBotRuntime {
       const ag = rec.agent as { steer?: (m: unknown) => void; inject?: (m: unknown) => void; followup: (m: unknown) => void };
       if (busyMode === 'interject' && typeof ag.steer === 'function') {
         ag.steer(userMsg);
+        state.committed = true;
         return { handled: true, reason: 'steered' };
       }
       if (busyMode === 'interject' && typeof ag.inject === 'function') {
         ag.inject(userMsg);
+        state.committed = true;
         return { handled: true, reason: 'injected' };
       }
       ag.followup(userMsg);
+      state.committed = true;
       return { handled: true, reason: 'queued-followup' };
     }
 
@@ -405,6 +483,7 @@ export class ClaimedBotRuntime {
     markTurnDispatched(rec);
     try {
       rec.agent.followup(userMsg);
+      state.committed = true;
     } catch (err) {
       clearTurnActive(rec);
       throw err;
@@ -416,6 +495,7 @@ export class ClaimedBotRuntime {
     env: InboundEnvelope,
     replyTarget: ReplyTarget,
     sessionKey: string,
+    state: { committed: boolean },
   ): Promise<boolean> {
     const name = String(env.command?.name ?? '').trim().toLowerCase();
     const rawInput = String(env.command?.rawInput ?? '').trim();
@@ -480,6 +560,7 @@ export class ClaimedBotRuntime {
         );
         return true;
       }
+      state.committed = true;
       const nextSid = this.manager.getActiveSessionId(env.scope, env.peerId) ?? '';
       await this.sender.sendMarkdown(
         replyTarget,
@@ -492,6 +573,7 @@ export class ClaimedBotRuntime {
       const rec = this.manager.getSessionRecord(env.scope, env.peerId);
       if (rec && (rec.turnActive || rec.turnDispatched)) {
         rec.agent.cancel({ kind: 'user' });
+        state.committed = true;
         await this.sender.sendMarkdown(replyTarget, '已中止当前聊天正在进行的回合。');
       } else {
         await this.sender.sendMarkdown(replyTarget, '当前聊天没有正在进行的回合。');
@@ -524,11 +606,12 @@ export class ClaimedBotRuntime {
         await this.sender.sendMarkdown(replyTarget, `❌ 文件不存在或不是常规文件：\`${targetPath}\``);
         return true;
       }
-      const kind = inferFileMediaKind(targetPath);
+      const kind = inferFileMediaKind(targetPath, this.platform);
       const sent = await this.sender.sendMedia(replyTarget, kind, { localPath: targetPath });
+      state.committed = true;
       await this.sender.sendMarkdown(
         replyTarget,
-        `✅ 已通过 \`file://\` 发送${kind === 'image' ? '图片' : '文件'}：\`${targetPath}\`${sent.id ? ` (id: \`${sent.id}\`)` : ''}`,
+        `✅ 已发送${kind === 'image' ? '图片' : '文件'}：\`${targetPath}\`${sent.id ? ` (id: \`${sent.id}\`)` : ''}`,
       );
       return true;
     }
@@ -589,6 +672,7 @@ export class ClaimedBotRuntime {
     if (this.disposed) return;
     this.disposed = true;
     try { removeChannelBridge(this.manager); } catch { /* ignore */ }
+    try { unregisterOutboundOwner(this.sender); } catch { /* ignore */ }
     try { registerSessionManager(this.settingsNs, undefined); } catch { /* ignore */ }
     for (const off of this.disposers.splice(0)) {
       try { off(); } catch { /* ignore */ }

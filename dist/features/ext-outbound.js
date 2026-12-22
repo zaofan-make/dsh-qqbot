@@ -183,6 +183,10 @@ export function registerOutboundOwner(dataRoot, owner) {
     if (owner && typeof owner === 'object')
         ownerKey.set(owner, obKey(dataRoot));
 }
+export function unregisterOutboundOwner(owner) {
+    if (owner && typeof owner === 'object')
+        ownerKey.delete(owner);
+}
 export function currentOutboundDataRoot() {
     return String(buckets.get(fallbackKey)?.cfg.dataRoot ?? '');
 }

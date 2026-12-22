@@ -3518,9 +3518,10 @@ const peopleMemoTool = defineTool({
         const rec = s?.rec as unknown as { scope?: string; peerId?: string } | undefined;
         const dataRoot = String(mgr?.dataRoot || '');
         if (!dataRoot) return { ok: false, msg: '未找到当前会话的数据根' };
-        // who → openid: 优先在群成员台账里按昵称找
+        // who → 平台用户 ID（兼容 QQ 32位 hex、飞书 ou_/oc_/on_、Telegram/Discord 数字 ID、Slack U/C 前缀）: 非 ID 才按昵称查群成员表
         let key = String(a.who || '').trim();
-        if (!/^[0-9A-Fa-f]{16,}$/.test(key) && rec?.scope === 'group' && rec.peerId) {
+        const looksLikeUserId = /^(?:[0-9A-Fa-f]{16,}|(?:ou|on|oc|u|c|tg|dc)_[0-9A-Za-z_-]{4,}|\d{5,24})$/i.test(key);
+        if (!looksLikeUserId && rec?.scope === 'group' && rec.peerId) {
           try {
             const dataDir = join(dataRoot, '表情包');
             const mems = readGroupMembers(dataDir, rec.peerId) || [];

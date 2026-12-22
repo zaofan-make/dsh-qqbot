@@ -15,7 +15,7 @@ import type { DshAgentRegistry } from './session/index.js';
 import { getProfileDir, resolveEnv, resolveProfileName, dshHomePath } from './shared/index.js';
 import { warmSessions } from './features/warm-sessions.js';
 import { setOutboundLastCtxFallback, outboundSenderOf } from './features/ext-outbound.js';
-import { applyExtToolVisibility } from './channel-tools.js';
+import { applyExtToolVisibility, instanceTagOfManager } from './channel-tools.js';
 import { describeNsConflict, nsPathsOf, scanNsOwners } from './features/ns-guard.js';
 void getProfileDir;
 import { runQrSetup, persistCredentialsToProfile } from './setup.js';
@@ -32,7 +32,7 @@ import { loadAgentToolRegistryCtor } from './features/tool-visibility.js';
 import { flushAttitude } from './features/attitude.js';
 import { flushIntimacy } from './features/intimacy-ledger.js';
 import { flushAllStickerStores } from './features/sticker-store.js';
-import { installOfficialImBridge } from './im-bridge/index.js';
+import { installOfficialImBridge, registerActiveQqAppIds } from './im-bridge/index.js';
 
 // ⚠️ @deepseek-ai/dsh-settings 的"注册 Web 可视化设置"入口在 harness 各版本间有差异：
 //   - rc.2 及更早：模块顶层具名导出 installSettingsSection(ctx, ns, schema, entry, hooks)
@@ -454,7 +454,9 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
           || (resolvedConfig as unknown as { dataRoot?: string }).dataRoot
           || join(String((resolvedConfig as unknown as { cwd?: string }).cwd || process.cwd()), 'dshqqbot'),
         );
-        const tag0 = String((resolvedConfig as unknown as { preset?: string }).preset || '').trim();
+        const tag0 = mm0
+          ? instanceTagOfManager(mm0 as never)
+          : String((resolvedConfig as unknown as { preset?: string }).preset || '').trim();
         await warmSessions({
           dataRoot: dataRoot0,
           tag: tag0,
@@ -504,11 +506,17 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
     const sec = String(cur.appSecret ?? '');
     if (!id || !sec) return;
     gatewayStarted = true;
+    const unregisterQqId = registerActiveQqAppIds(ctx, [id], logger);
     try {
       logger.info(`实例 ${ns}: 检测到凭据已就绪，开始启动网关…`);
       await bootstrapGateway(ctx, agents, resolvedConfig, logger, {
         // 拿到"拆卸本次网关"的函数 —— 保存了连接相关设置后要靠它先拆后建（否则永不重连）
-        onDisposer: (d) => { gatewayDispose = d; },
+        onDisposer: (d) => {
+          gatewayDispose = async () => {
+            try { unregisterQqId(); } catch { /* ignore */ }
+            await d();
+          };
+        },
       });
       logger.info(`实例 ${ns}: 网关已启动（凭据热更新生效，无需重启）`);
       // ★★ 2026-11-06（主人："任何开启会话的消息也该直接注册"）：**把宿主钩子提前到启动时挂**。
@@ -531,6 +539,7 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
       //   丢后台跑：预热慢一点无所谓，绝不能拖住启动。
       scheduleWarmup();
     } catch (err) {
+      try { unregisterQqId(); } catch { /* ignore */ }
       gatewayStarted = false;   // 失败则允许下次重试
       logger.warn?.(`实例 ${ns}: 凭据热更新后启动网关失败: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -569,7 +578,11 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
   // 用户层存 ~/.dsh/settings.yaml; 变更经 watch 原地覆盖 resolvedConfig 对应字段,
   // 下游消费点(middleware/inbound)每次读取 config → 热生效。settings 服务缺失则跳过(纯 yml 模式)。
   try {
-    await installLiveSettings(ctx, resolvedConfig, logger, ns);
+    await installLiveSettings(ctx, resolvedConfig, logger, ns, () => {
+      if (officialBridgeHandle) {
+        try { officialBridgeHandle.syncLiveConfig(resolvedConfig); } catch { /* ignore */ }
+      }
+    });
   } catch (err) {
     logger.warn?.(`im-qqbot: settings 注册跳过: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -668,7 +681,13 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
 }
 
 /** 把 settings 用户层合并进 live 运行时配置(原地字段替换; schema 解析值含默认, 可整体覆盖) */
-async function installLiveSettings(ctx: Context, live: ImQQBotConfig, logger: Logger, nsOverride?: string): Promise<void> {
+async function installLiveSettings(
+  ctx: Context,
+  live: ImQQBotConfig,
+  logger: Logger,
+  nsOverride?: string,
+  onLiveUpdated?: () => void,
+): Promise<void> {
   const ns = nsOverride || (live.settingsNs ?? '').trim() || 'im-qqbot';
   const entry: EditableConfig = {
     // ★ 2026-12-10：entry 必须带上 live 当前值，否则首次 sync 会用 schema 默认 false
@@ -835,6 +854,7 @@ async function installLiveSettings(ctx: Context, live: ImQQBotConfig, logger: Lo
       // ⚠️ 仅当 settings 提供了**非空**数组时才覆盖 live, 否则空数组会把文件装载的事件清掉
       //    (实测症状: dock 保存后 /botplay 报"还没有装配任何互动事件")。
       if (Array.isArray(next.botplayEvents) && next.botplayEvents.length > 0) live.botplayEvents = next.botplayEvents;
+      try { onLiveUpdated?.(); } catch { /* ignore */ }
       logger.info('[im-qqbot] 设置已同步(live): dataRoot/behavior/sticker/injectRules/imageHint/imageOffload/imagePathSurface/visibility/selfDisclosureHint/imageAggregate/messageReference/extMetaTool/webTurnSilent/localModel/groupPrompt/schedule/groupAdmin/approvals/botplayEvents');
     } catch (err) {
       logger.warn?.(`im-qqbot: 设置同步失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -889,6 +909,7 @@ async function installLiveSettings(ctx: Context, live: ImQQBotConfig, logger: Lo
 
   setOutboundModeWriter(ns, async (mode) => {
     live.outboundMode = mode;
+    try { onLiveUpdated?.(); } catch { /* ignore */ }
     let persisted = false;
     const svc = getSettingsService();
     if (svc && typeof (svc as { update?: unknown }).update === 'function') {

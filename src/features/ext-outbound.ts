@@ -623,6 +623,10 @@ export function registerOutboundOwner(dataRoot: string, owner: unknown): void {
   if (owner && typeof owner === 'object') ownerKey.set(owner as object, obKey(dataRoot));
 }
 
+export function unregisterOutboundOwner(owner: unknown): void {
+  if (owner && typeof owner === 'object') ownerKey.delete(owner as object);
+}
+
 export function currentOutboundDataRoot(): string {
   return String(buckets.get(fallbackKey)?.cfg.dataRoot ?? '');
 }
