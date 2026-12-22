@@ -703,12 +703,13 @@ export async function apply(ctx, config) {
     catch (err) {
         logger.warn(`[im-qqbot] 小传上下文注册失败: ${err instanceof Error ? err.message : String(err)}`);
     }
-    // ── 官方 DSH IM 栈桥接：普通 QQ 实例同步注册自身 appId 碰撞表，并兼容环境变量 DSH_QQBOT_CLAIM_IM ──
+    // ── 官方 DSH IM 栈桥接：普通 QQ 实例兼容环境变量 DSH_QQBOT_CLAIM_IM；
+    //   活跃 QQ appId 的碰撞登记/注销统一收归 tryStartGateway()/gatewayDispose 生命周期，避免热换 appId 后旧号残留。
     //   一等 `transport: 'official-im'` 账号直接走下方 tryStartGateway() 独立启停，不走这里寄生挂载。
     if (!isOfficialImNow()) {
         try {
             installOfficialImBridge(ctx, agents, resolvedConfig, logger, {
-                activeQqAppIds: appId ? [appId] : [],
+                activeQqAppIds: [],
             });
         }
         catch (err) {

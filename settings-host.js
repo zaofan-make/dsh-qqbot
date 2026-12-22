@@ -2183,8 +2183,12 @@ export function apply(ctx) {
           const officialSatoriId = pickOwn('officialSatoriId');
           const platformMerged = pickOwn('platform') || (transportMerged === 'official-im' && officialSatoriId.includes(':') ? officialSatoriId.split(':')[0] : 'qq');
           const officialLabel = ownCfg.officialLabel !== undefined ? String(ownCfg.officialLabel) : String(b.cfg?.officialLabel ?? '');
-          // 数据根与 dist 侧 dataRootOf 对齐: 未配 dataRoot → `{cwd}/dshqqbot`(2026-09-12 新默认)
-          const droot = pickOwn('dataRoot') || b.cfg?.dataRoot || (cwd ? join(cwd, 'dshqqbot') : '');
+          const officialSelfId = appIdMerged || (officialSatoriId.includes(':') ? officialSatoriId.slice(officialSatoriId.indexOf(':') + 1) : '');
+          // 数据根与 dist 侧保持单一事实口径: QQ 未配 dataRoot → `{cwd}/dshqqbot`; 官方 IM 未配 dataRoot → `{cwd}/dshqqbot-im/<platform>-<selfId>`
+          const droot = pickOwn('dataRoot') || b.cfg?.dataRoot
+            || (transportMerged === 'official-im'
+              ? defaultOfficialDataRootOf(cwd, platformMerged, officialSelfId)
+              : (cwd ? join(cwd, 'dshqqbot') : ''));
           return {
             id: b.id,
             ns: b.id, // settings 命名空间 = 实例 id(主 im-qqbot; 非主实例 render 已写 settingsNs=id)
@@ -2212,6 +2216,13 @@ export function apply(ctx) {
     } catch (e) { writeJson(res, 500, { error: String(e?.message ?? e) }); }
   });
   /** 按运行时口径解析 QQ appId 的环境占位符（__FROM_ENV__ / process.env.*），用于同号碰撞检查 */
+  /** 官方 IM 默认数据根隔离路径（与 dist/im-bridge/runner.ts 单一事实口径，防共享 cwd 撞 QQ 数据根） */
+  function defaultOfficialDataRootOf(cwd, platform, selfId) {
+    if (!cwd) return '';
+    const safePlat = String(platform || '').replace(/[^a-z0-9]/gi, '').toLowerCase() || 'im';
+    const safeSelf = String(selfId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32) || 'bot';
+    return join(cwd, 'dshqqbot-im', `${safePlat}-${safeSelf}`);
+  }
   function resolveQqAppIdForCollision(raw) {
     const s = String(raw ?? '').trim();
     if (!s) return '';
@@ -2352,12 +2363,11 @@ export function apply(ctx) {
       // ★ 默认 dataRoot 强制按平台与机器人 ID 隔离（dshqqbot-im/<platform>-<selfId>），
       //   彻底杜绝与 QQ 实例或其他官方 IM（Telegram/Discord/飞书）共用 cwd 时撞台账/预热/model-prefs/outboundOwner！
       const safePlat = platform.replace(/[^a-z0-9]/gi, '').toLowerCase() || 'im';
-      const safeSelf = selfId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32) || 'bot';
       const chosenDataRoot = String(
-        body.dataRoot || (chosenCwd ? join(chosenCwd, 'dshqqbot-im', `${safePlat}-${safeSelf}`) : '') || '',
+        body.dataRoot || defaultOfficialDataRootOf(chosenCwd, platform, selfId) || '',
       ).trim();
 
-      // 生成符合 `/^im-qqbot(-|$)/` 且绑定本机器人短指纹的唯一实例 id（不复用已删其他机器人的编号与旧设置）
+      // 生成符合 `/^im-qqbot(-|$)/` 且绑定本机器人短指纹的唯一实例 id（任何非空且非本 satoriId 的残留配置槽均视为已占用）
       const shortTag = selfId.replace(/[^a-z0-9]/gi, '').toLowerCase().slice(-6) || 'bot';
       const baseNewId = `im-qqbot-${safePlat}-${shortTag}`;
       let newId = baseNewId;
@@ -2366,7 +2376,7 @@ export function apply(ctx) {
         if (existingIds.has(candidateId)) return true;
         try {
           const prevOwn = readOwnSettings(candidateId);
-          if (prevOwn && Object.keys(prevOwn).length > 0 && prevOwn.officialSatoriId && prevOwn.officialSatoriId !== satoriId) {
+          if (prevOwn && Object.keys(prevOwn).length > 0 && prevOwn.officialSatoriId !== satoriId) {
             return true;
           }
         } catch { /* ignore */ }
@@ -2376,6 +2386,12 @@ export function apply(ctx) {
         newId = `${baseNewId}-${seq}`;
         seq += 1;
       }
+
+      // ★ 必须在 saveInstances(nextInstances) 之前读取磁盘旧设置并判断归属，
+      //   否则 saveInstances 会先写入新的 officialSatoriId 导致 sameBot 永远误判为 true！
+      let prevOwnBeforeSave = {};
+      try { prevOwnBeforeSave = readOwnSettings(newId) || {}; } catch { prevOwnBeforeSave = {}; }
+      const sameBot = prevOwnBeforeSave.officialSatoriId === satoriId;
 
       // 保留全部现有实例，仅追加新的 official-im 实例
       const nextInstances = patchBots.map((b) => {
@@ -2414,11 +2430,9 @@ export function apply(ctx) {
       const saved = saveInstances(nextInstances);
       if (!saved.ok) return writeJson(res, 400, saved);
 
-      // 初始化新账号自有设置：仅当磁盘已有配置明确属于同一 satoriId 时才保留原自定义项，否则从干净默认起步（绝不继承旧号残留）
+      // 初始化新账号自有设置：基于保存前的归属快照决定是否保留旧自定义项，非明确同号一律从干净默认起步
       try {
-        const curOwn = readOwnSettings(newId) || {};
-        const sameBot = curOwn.officialSatoriId === satoriId;
-        const baseOwn = sameBot ? curOwn : {};
+        const baseOwn = sameBot ? prevOwnBeforeSave : {};
         writeOwnSettings(newId, Object.assign({}, baseOwn, {
           transport: 'official-im',
           platform,
@@ -3818,10 +3832,11 @@ export function apply(ctx) {
     const appId = m.appId || (isOfficialIm && officialSatoriId.includes(':') ? officialSatoriId.slice(officialSatoriId.indexOf(':') + 1) : '');
     const appSecret = m.appSecret || '';
     const platform = m.platform || (isOfficialIm && officialSatoriId.includes(':') ? officialSatoriId.split(':')[0] : 'qq');
-    // 数据根: dataRoot(新) > `{cwd}/dshqqbot`(**2026-09-12 新默认**, 与 dist 侧 dataRootOf 对齐);
+    // 数据根: dataRoot(新) > 官方 IM `{cwd}/dshqqbot-im/<platform>-<selfId>` / QQ `{cwd}/dshqqbot` (与 dist 侧保持单一事实口径);
     // nsBot 的 cwd 字段按数据根返回(全为数据目录用途) —— 未配 dataRoot 的实例不再落到工作目录。
     const cwdCfg = m.cwd || '';
-    const cwd = (m.dataRoot || (cwdCfg ? join(cwdCfg, 'dshqqbot') : ''));
+    const cwd = m.dataRoot
+      || (isOfficialIm ? defaultOfficialDataRootOf(cwdCfg, platform, appId) : (cwdCfg ? join(cwdCfg, 'dshqqbot') : ''));
     if (!isOfficialIm && (!appId || !appSecret)) return null;
     // ⚠️ 2026-09-30 修（同类问题继续根治）：
     //   下游有大量 `bot.cfg.dataRoot` / `bot.cfg.localModel` 写法（export.xlsx、value-samples、

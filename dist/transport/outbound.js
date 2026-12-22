@@ -501,6 +501,13 @@ class OutboundRouter {
         }
         return ADAPTIVE_MAX_PASSIVE;
     }
+    /** 主动发送剥离入站 messageKey，避免 >58 分钟或静默回合后的主动推送误引用旧消息 */
+    static stripPlatformRefQuote(ref) {
+        if (!ref)
+            return undefined;
+        const { messageKey: _drop, ...rest } = ref;
+        return Object.keys(rest).length > 0 ? rest : undefined;
+    }
     /** 出站目标(每次实际发送前逐条调用, [RECALL] 除外):
      *  passive → 一律带 msg_id 回复(其余行为不变; 唯一例外: 回合主回复正文块超被动上限时
      *   最后一块转主动, 见 chunkTargetFn——2026-09-10 主人定);
@@ -510,11 +517,14 @@ class OutboundRouter {
      *  新入站消息(msg_id 变化)自动重置被动配额。 */
     resolveTarget(record) {
         const rt = record.replyTarget;
-        const active = () => ({
-            scope: rt.scope,
-            targetId: rt.targetId,
-            ...(rt.platformRef ? { platformRef: rt.platformRef } : {}),
-        });
+        const active = () => {
+            const cleanRef = OutboundRouter.stripPlatformRefQuote(rt.platformRef);
+            return {
+                scope: rt.scope,
+                targetId: rt.targetId,
+                ...(cleanRef ? { platformRef: cleanRef } : {}),
+            };
+        };
         const mode = this.config.outboundMode || 'adaptive';
         if (mode === 'passive')
             return rt;
@@ -544,13 +554,14 @@ class OutboundRouter {
         // 已用完被动回复上限 → 本条起转主动(去掉 msg_id, 不再被 QQ 回复上限吞)
         return active();
     }
-    /** 主动目标(去 msg_id 独立发送): 回合主回复正文块>5 时的收尾块用 */
+    /** 主动目标(去 msg_id 与 platformRef.messageKey 独立发送): 回合主回复正文块>5 时的收尾块用 */
     activeTarget(record) {
         const rt = record.replyTarget;
+        const cleanRef = OutboundRouter.stripPlatformRefQuote(rt.platformRef);
         return {
             scope: rt.scope,
             targetId: rt.targetId,
-            ...(rt.platformRef ? { platformRef: rt.platformRef } : {}),
+            ...(cleanRef ? { platformRef: cleanRef } : {}),
         };
     }
     /**

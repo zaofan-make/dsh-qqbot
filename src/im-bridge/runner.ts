@@ -27,6 +27,7 @@ import { rootOf } from '../shared/root-ctx.js';
 import { diagWrite } from '../shared/diag.js';
 import { createOfficialImSender, type OfficialImSender } from './sender.js';
 import {
+  formatOfficialDataSubdir,
   getOfficialPlatformProfile,
   type ImConnectorDispatchLike,
   type ImCoreBotLike,
@@ -94,6 +95,8 @@ function extractFormatBlocks(formatted: unknown): ContentBlock[] {
 }
 
 const MAX_SEEN_MSG_KEYS = 1000;
+const MAX_PENDING_SILENT_PER_PEER = 20;
+const MAX_PENDING_SILENT_PEERS = 200;
 
 export class ClaimedBotRuntime {
   public readonly satoriId: string;
@@ -110,6 +113,8 @@ export class ClaimedBotRuntime {
   private readonly logger: Logger;
   private readonly seenMessages = new Set<string>();
   private readonly peerChains = new Map<string, Promise<void>>();
+  /** 冷会话尚未写入 system/message 头部或 append 失败时，暂存 nothink 期间的未写入摘要（不唤醒模型、不丢消息） */
+  private readonly pendingSilentByPeer = new Map<string, string[]>();
   private readonly disposers: Array<() => void> = [];
   private disposed = false;
 
@@ -146,9 +151,15 @@ export class ClaimedBotRuntime {
       }
     }
 
-    // 一等账号自带独立 dataRoot（来自账号页/自有设置）；环境变量寄生模式隔离到子目录，防止与 QQ 共享 model-prefs.json
-    const baseRoot = dataRootOf({ ...opts.baseConfig, cwd: chosenCwd });
-    const isolatedDataRoot = owned ? baseRoot : join(baseRoot, 'im-bridge', `${opts.platform}-${safeId}`);
+    // 一等账号若显式配置了 dataRoot 则遵从；否则按平台+机器人 ID 隔离到 `<cwd>/dshqqbot-im/<platform>-<selfId>`，
+    // 与 settings-host.js 保持单一事实口径，防止后续在账号页补填与 QQ 共用的 cwd 时重新撞数据根！
+    // 环境变量寄生模式隔离到 `<baseRoot>/im-bridge/<platform>-<selfId>`。
+    const explicitDataRoot = String(opts.baseConfig.dataRoot ?? '').trim();
+    const isolatedDataRoot = owned
+      ? (explicitDataRoot
+          ? dataRootOf({ ...opts.baseConfig, cwd: chosenCwd, dataRoot: explicitDataRoot })
+          : join(chosenCwd || process.cwd(), 'dshqqbot-im', formatOfficialDataSubdir(opts.platform, opts.selfId)))
+      : join(dataRootOf({ ...opts.baseConfig, cwd: chosenCwd }), 'im-bridge', `${opts.platform}-${safeId}`);
 
     this.botConfig = {
       ...opts.baseConfig,
@@ -407,7 +418,8 @@ export class ClaimedBotRuntime {
     this.sender.rememberInboundContext(env, { updateLastMessage: true });
 
     // 3. 组装多模态内容块（正文 + 引用原文 + 官方入站图片）
-    const blocks = await this.buildUserBlocks(env);
+    const peerKey = `${env.scope}:${env.peerId}`;
+    const blocks = await this.buildUserBlocks(env, peerKey);
     if (blocks.length === 0) return { handled: true, reason: 'empty' };
 
     const userMsg = createUserMessage({
@@ -423,7 +435,9 @@ export class ClaimedBotRuntime {
       : await this.manager.getOrCreate(env.scope, env.peerId, env.senderId, replyTarget);
     if (rec !== existingRec) healStuckTurn(rec);
 
-    // 4b. nothink 模式：不唤醒模型（不调 followup），仅在安全时机把消息静默 append 进会话上下文
+    // 4b. nothink 模式：不唤醒模型（不调 followup），仅在安全时机把消息静默 append 进会话上下文；
+    //     若冷会话尚无 system/message 头部（skipSilentAppend）或 append 异常，把消息暂存入本会话待交付队列，
+    //     仍返回 handled: true 阻断官方连接器抢答，等下次可写/正常唤醒时一并补交（不丢消息、不击穿静默）。
     if (this.botConfig.outboundMode === 'nothink') {
       const ag = rec.agent as unknown as {
         whenIdle?: () => Promise<void>;
@@ -431,18 +445,28 @@ export class ClaimedBotRuntime {
       } | undefined;
       const sess = ag?.session;
       rec.lastInboundAt = Date.now();
+      let appendedOk = false;
       if (sess && typeof sess.append === 'function' && !skipSilentAppend(ag, this.logger, 'nothink')) {
         if (typeof ag?.whenIdle === 'function') {
           try {
             await Promise.race([ag.whenIdle(), new Promise((r) => setTimeout(r, 60_000))]);
           } catch { /* ignore */ }
         }
-        try {
-          sess.append('user/message', userMsg, { surfaceOp: 'append' });
-          state.committed = true;
-        } catch (err) {
-          this.logger.warn?.(`[im-bridge][nothink] append 失败: ${err instanceof Error ? err.message : String(err)}`);
+        if (!this.disposed && !skipSilentAppend(ag, this.logger, 'nothink')) {
+          try {
+            sess.append('user/message', userMsg, { surfaceOp: 'append' });
+            this.pendingSilentByPeer.delete(peerKey);
+            appendedOk = true;
+            state.committed = true;
+          } catch (err) {
+            this.logger.warn?.(`[im-bridge][nothink] append 失败，已转入待交付暂存: ${err instanceof Error ? err.message : String(err)}`);
+          }
         }
+      }
+      if (!appendedOk) {
+        this.enqueuePendingSilent(peerKey, env);
+        state.committed = true;
+        return { handled: true, reason: 'nothink-queued' };
       }
       return { handled: true, reason: 'nothink' };
     }
@@ -457,15 +481,18 @@ export class ClaimedBotRuntime {
       const ag = rec.agent as { steer?: (m: unknown) => void; inject?: (m: unknown) => void; followup: (m: unknown) => void };
       if (busyMode === 'interject' && typeof ag.steer === 'function') {
         ag.steer(userMsg);
+        this.pendingSilentByPeer.delete(peerKey);
         state.committed = true;
         return { handled: true, reason: 'steered' };
       }
       if (busyMode === 'interject' && typeof ag.inject === 'function') {
         ag.inject(userMsg);
+        this.pendingSilentByPeer.delete(peerKey);
         state.committed = true;
         return { handled: true, reason: 'injected' };
       }
       ag.followup(userMsg);
+      this.pendingSilentByPeer.delete(peerKey);
       state.committed = true;
       return { handled: true, reason: 'queued-followup' };
     }
@@ -483,6 +510,7 @@ export class ClaimedBotRuntime {
     markTurnDispatched(rec);
     try {
       rec.agent.followup(userMsg);
+      this.pendingSilentByPeer.delete(peerKey);
       state.committed = true;
     } catch (err) {
       clearTurnActive(rec);
@@ -619,13 +647,35 @@ export class ClaimedBotRuntime {
     return false;
   }
 
-  private async buildUserBlocks(env: InboundEnvelope): Promise<ContentBlock[]> {
+  private enqueuePendingSilent(peerKey: string, env: InboundEnvelope): void {
+    const who = env.senderName ? `${env.senderName}(${env.senderId})` : (env.senderId || '未知用户');
+    const body = env.text
+      || (env.media.length > 0 ? env.media.map((m, i) => `[附件#${i + 1} ${m.kind}${m.name ? ` ${m.name}` : ''}]`).join(' ') : '(空消息)');
+    const line = `- ${who}: ${body.length > 500 ? `${body.slice(0, 500)}…` : body}`;
+    if (!this.pendingSilentByPeer.has(peerKey) && this.pendingSilentByPeer.size >= MAX_PENDING_SILENT_PEERS) {
+      const oldest = this.pendingSilentByPeer.keys().next().value;
+      if (oldest !== undefined) this.pendingSilentByPeer.delete(oldest);
+    }
+    const list = this.pendingSilentByPeer.get(peerKey) ?? [];
+    list.push(line);
+    if (list.length > MAX_PENDING_SILENT_PER_PEER) {
+      list.splice(0, list.length - MAX_PENDING_SILENT_PER_PEER);
+    }
+    this.pendingSilentByPeer.set(peerKey, list);
+  }
+
+  private async buildUserBlocks(env: InboundEnvelope, peerKey?: string): Promise<ContentBlock[]> {
     const pLabel = platformDisplayName(this.platform);
     const scopeLabel = env.scope === 'c2c' ? '私聊' : '群聊';
     const senderLabel = env.senderName ? `${env.senderName}(${env.senderId})` : (env.senderId || '未知用户');
     const chatTitle = env.platformRef.chatName ? ` · ${env.platformRef.chatName}` : '';
 
-    const lines: string[] = [`[${pLabel}${scopeLabel}${chatTitle} · 发送者: ${senderLabel}]`];
+    const lines: string[] = [];
+    const pendingSilent = peerKey ? this.pendingSilentByPeer.get(peerKey) : undefined;
+    if (pendingSilent && pendingSilent.length > 0) {
+      lines.push('[先前静默暂存消息（未唤醒期间）]', ...pendingSilent, '');
+    }
+    lines.push(`[${pLabel}${scopeLabel}${chatTitle} · 发送者: ${senderLabel}]`);
     if (env.quote) {
       const qWho = env.quote.senderName || env.quote.senderId || '历史消息';
       const qText = (env.quote.text ?? '').trim();

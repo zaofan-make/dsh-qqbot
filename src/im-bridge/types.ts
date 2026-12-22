@@ -387,14 +387,24 @@ const PLATFORM_PROFILES: Readonly<Record<string, OfficialPlatformProfile>> = {
   },
 };
 
-/** 按平台名解析可扩展平台档案；未知新平台自动返回通用兜底档案，无需改业务分支 */
+/** 按平台名解析可扩展平台档案；仅匹配自有属性防原型链污染（如 __proto__/constructor），未知新平台自动返回通用兜底档案 */
 export function getOfficialPlatformProfile(platform: string): OfficialPlatformProfile {
   const key = String(platform ?? '').trim().toLowerCase() || 'unknown';
-  return PLATFORM_PROFILES[key] ?? {
+  if (Object.prototype.hasOwnProperty.call(PLATFORM_PROFILES, key)) {
+    return PLATFORM_PROFILES[key]!;
+  }
+  return {
     key,
     displayName: key,
     quoteErrorPatterns: [],
   };
+}
+
+/** 官方 IM 默认数据根隔离相对子目录名（`<platform>-<selfId>`），确保运行时与 settings-host 单一事实口径 */
+export function formatOfficialDataSubdir(platform: string, selfId: string): string {
+  const safePlat = String(platform ?? '').replace(/[^a-z0-9]/gi, '').toLowerCase() || 'im';
+  const safeSelf = String(selfId ?? '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32) || 'bot';
+  return `${safePlat}-${safeSelf}`;
 }
 
 export interface DiscoveredOfficialBot {

@@ -49,6 +49,8 @@ export declare class ClaimedBotRuntime {
     private readonly logger;
     private readonly seenMessages;
     private readonly peerChains;
+    /** 冷会话尚未写入 system/message 头部或 append 失败时，暂存 nothink 期间的未写入摘要（不唤醒模型、不丢消息） */
+    private readonly pendingSilentByPeer;
     private readonly disposers;
     private disposed;
     constructor(opts: ClaimedBotRuntimeOptions);
@@ -68,6 +70,7 @@ export declare class ClaimedBotRuntime {
     }>;
     private processEnvelopeSerial;
     private tryHandleCommand;
+    private enqueuePendingSilent;
     private buildUserBlocks;
     dispose(): Promise<void>;
 }

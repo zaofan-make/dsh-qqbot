@@ -1075,10 +1075,12 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
   it('v2 platform-profile quote retry, Dock no-stale-quote, access-control, and nothink silent append', async () => {
     const logger = createLogger();
 
-    // 1. 平台档案表：飞书/Telegram/Discord/未知平台均有合理配置
+    // 1. 平台档案表：飞书/Telegram/Discord/未知平台均有合理配置，且免疫 __proto__/constructor 原型污染
     expect(getOfficialPlatformProfile('telegram').displayName).toBe('Telegram');
     expect(getOfficialPlatformProfile('discord').displayName).toBe('Discord');
     expect(getOfficialPlatformProfile('matrix').displayName).toBe('matrix');
+    expect(getOfficialPlatformProfile('__proto__').quoteErrorPatterns).toEqual([]);
+    expect(getOfficialPlatformProfile('constructor').quoteErrorPatterns).toEqual([]);
 
     // 2. 飞书 230011 / Telegram "message to reply not found" / Discord "Unknown Message" 触发一次剥 quote 重试；
     //    无关 im_messages 报错不再误重试
@@ -1188,6 +1190,63 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
     expect(created).toHaveLength(1);
     expect(created[0]!.followups).toHaveLength(0);
     expect(appended.length).toBeGreaterThanOrEqual(1);
+
+    await handle.dispose();
+  });
+
+  it('v3 cold-session nothink queues silently without leaking to official dispatcher, then flushes on next normal turn', async () => {
+    const host = createMockHost();
+    const { agents, created } = createMockAgents();
+    const logger = createLogger();
+    host.services.set('im', {
+      send: vi.fn(async () => ({ status: 'confirmed' as const })),
+      sendMarkdown: vi.fn(async () => ({ status: 'confirmed' as const })),
+    } satisfies ImServiceLike);
+
+    // 模拟冷会话（surface 为空，无 system/message 头部）+ 未配 dataRoot 走隔离默认路径
+    const cfgCold = {
+      ...createBaseConfig(tmpDir, { dataRoot: '' }),
+      transport: 'official-im',
+      platform: 'discord',
+      officialSatoriId: 'discord:cold_01',
+      settingsNs: 'im-qqbot-discord-cold01',
+      outboundMode: 'nothink',
+    } as unknown as ImQQBotConfig;
+    const handle = installOfficialImBridge(host.ctx, agents, cfgCold, logger, {
+      claimsOverride: ['discord:cold_01'],
+      ownedByInstance: true,
+    });
+    const fallback = vi.fn(async (): Promise<ImOutcomeLike> => ({ kind: 'ignored' }));
+
+    // 1. nothink 下冷会话：阻断官方 fallback（返回 handled），不唤醒 followup，暂存消息
+    const out1 = await host.waterfall('im/message', makeImEvent({
+      botId: 'discord:cold_01',
+      chatId: 'dc_ch_1',
+      chatType: 'group',
+      text: '冷会话静默消息A',
+      mentions: { self: true, all: false },
+      addressed: true,
+    }), fallback);
+    expect(out1).toEqual({ kind: 'handled', by: 'im-qqbot' });
+    expect(fallback).not.toHaveBeenCalled();
+    expect(created).toHaveLength(1);
+    expect(created[0]!.followups).toHaveLength(0);
+
+    // 2. 切回 adaptive 模式后发正常消息 → 唤醒并把先前暂存的「冷会话静默消息A」一并带入上下文
+    handle.syncLiveConfig({ ...cfgCold, outboundMode: 'adaptive' });
+    await host.waterfall('im/message', makeImEvent({
+      botId: 'discord:cold_01',
+      chatId: 'dc_ch_1',
+      chatType: 'group',
+      text: '现在可以回话了',
+      mentions: { self: true, all: false },
+      addressed: true,
+    }), fallback);
+    expect(created[0]!.followups).toHaveLength(1);
+    const sentMsg = JSON.stringify(created[0]!.followups[0]);
+    expect(sentMsg).toContain('先前静默暂存消息');
+    expect(sentMsg).toContain('冷会话静默消息A');
+    expect(sentMsg).toContain('现在可以回话了');
 
     await handle.dispose();
   });

@@ -335,8 +335,10 @@ export interface OfficialPlatformProfile {
     /** 平台特定的“被引用原消息已撤回/删除”错误匹配（仅匹配明确的投递前引用失效，绝不误伤权限错误） */
     readonly quoteErrorPatterns: readonly RegExp[];
 }
-/** 按平台名解析可扩展平台档案；未知新平台自动返回通用兜底档案，无需改业务分支 */
+/** 按平台名解析可扩展平台档案；仅匹配自有属性防原型链污染（如 __proto__/constructor），未知新平台自动返回通用兜底档案 */
 export declare function getOfficialPlatformProfile(platform: string): OfficialPlatformProfile;
+/** 官方 IM 默认数据根隔离相对子目录名（`<platform>-<selfId>`），确保运行时与 settings-host 单一事实口径 */
+export declare function formatOfficialDataSubdir(platform: string, selfId: string): string;
 export interface DiscoveredOfficialBot {
     source: 'imConnector' | 'satoriBots';
     id: string;

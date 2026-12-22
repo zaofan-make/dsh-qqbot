@@ -60,6 +60,15 @@ describe('QQBot official-im discovery and claim routes', () => {
           access: { chats: [], users: [], writable: true, dispatch: { cwd: sharedCwd } },
         },
         {
+          id: 'bot-dc-nocwd',
+          platform: 'discord',
+          label: '无工作区DC',
+          appId: '112233445566',
+          satoriId: 'discord:112233445566',
+          enabled: true,
+          access: { chats: [], users: [], writable: true },
+        },
+        {
           id: 'bot-qq-dup',
           platform: 'qq',
           label: 'QQ官方撞号',
@@ -126,7 +135,7 @@ describe('QQBot official-im discovery and claim routes', () => {
     expect(list1.status).toBe(200);
     expect(list1.body.ok).toBe(true);
     expect(list1.body.hasImConnector).toBe(true);
-    expect(list1.body.bots).toHaveLength(4);
+    expect(list1.body.bots).toHaveLength(5);
     const lark = list1.body.bots.find((b: any) => b.satoriId === 'lark:cli_abab8382cb381bcd');
     const tg = list1.body.bots.find((b: any) => b.satoriId === 'telegram:77889900');
     const qqDup = list1.body.bots.find((b: any) => b.satoriId === 'qq:1905515836');
@@ -229,5 +238,25 @@ describe('QQBot official-im discovery and claim routes', () => {
     expect(saveClear.status).toBe(200);
     const acctsAfterClear = await request('GET', '/api/qqbot-settings/accounts');
     expect(acctsAfterClear.body.instances.find((x: any) => x.id === expectedLarkId).officialLabel).toBe('');
+
+    // 9. 槽位磁盘残留无 officialSatoriId 的旧 ownSettings → 必须顺延到 -2 且绝不继承旧 silent；
+    //    无 cwd 认领后在账号页补填共享 cwd，GET /accounts 仍推导隔离路径 dshqqbot-im/discord-112233445566
+    const ownDir = join(root, 'qqbot-settings');
+    mkdirSync(ownDir, { recursive: true });
+    writeFileSync(join(ownDir, 'im-qqbot-discord-445566.json'), JSON.stringify({ outboundMode: 'silent', requireMention: false }));
+    const claimedDc = await request('POST', '/api/qqbot-settings/official-im/claim', { satoriId: 'discord:112233445566' });
+    expect(claimedDc.status).toBe(200);
+    expect(claimedDc.body.id).toBe('im-qqbot-discord-445566-2');
+    expect(claimedDc.body.cwd).toBe('');
+    expect(claimedDc.body.dataRoot).toBe('');
+    const acctsPreCwd = await request('GET', '/api/qqbot-settings/accounts');
+    const dcWithCwd = acctsPreCwd.body.instances.map((x: any) => (
+      x.id === 'im-qqbot-discord-445566-2' ? { ...x, cwd: sharedCwd } : x
+    ));
+    const saveDcCwd = await request('POST', '/api/qqbot-settings/accounts/save', { instances: dcWithCwd });
+    expect(saveDcCwd.status).toBe(200);
+    const acctsPostCwd = await request('GET', '/api/qqbot-settings/accounts');
+    const dcAcctAfter = acctsPostCwd.body.instances.find((x: any) => x.id === 'im-qqbot-discord-445566-2');
+    expect(dcAcctAfter.dataRoot).toBe(join(sharedCwd, 'dshqqbot-im', 'discord-112233445566'));
   }, 15000);
 });
