@@ -37,7 +37,7 @@ export interface MediaHistoryOptions {
 /** 消息最小形状（只读所需字段，避免依赖 SDK 完整类型） */
 export interface FoldableMsg {
   content?: string;
-  attachments?: Array<{ content_type?: string; url?: string; asr_refer_text?: string }>;
+  attachments?: Array<{ content_type?: string; url?: string; filename?: string; asr_refer_text?: string }>;
   /** QQ mentions 数组(含 is_you 标记 bot 自身), 用于入站 @bot 长 id 清洗 */
   mentions?: MentionLike[];
   wasMentioned?: boolean;
@@ -78,16 +78,24 @@ export function foldMedia(msg: FoldableMsg, quote?: ResolvedQuote, stickerDir = 
     //    实测是 'file', 按 content_type 判断会把历史里的视频/图片折成 `[文件: url]`
     //    (dock 显示成 📎 附件, 且 AI 也分不清类型)。
     const kind = inferMediaKind(att);
+    const fn = String(att.filename ?? '').trim();
+    const isImRef = att.url.startsWith('im-media:');
     if (kind === 'voice') {
       const asr = String(att.asr_refer_text ?? '').trim();
       if (asr) parts.push(asr);                     // 转录(纯文本行)
-      parts.push(`[语音: ${att.url}]`);               // 音频链接(带标签, dock 判 voice)
+      parts.push(isImRef && fn ? `[语音: ${fn} → ${att.url}]` : `[语音: ${att.url}]`);
       continue;
     }
     const label = kind === 'image' ? '图片'
       : kind === 'video' ? '视频'
         : kind === 'file' ? '文件' : '附件';
-    parts.push(`[${label}: ${att.url}]`);
+    // 图片保持 `[图片: <url|im-media:#seq.idx>]` 供 inbound.ts 正则定位与 image-aggregate 拼图；
+    // 非图片官方 IM 按需引用附带文件名（`[视频: demo.mp4 → im-media:#63.1]`），便于群聊稍后 @ 时识别后按需拉取。
+    if (kind !== 'image' && isImRef && fn) {
+      parts.push(`[${label}: ${fn} → ${att.url}]`);
+    } else {
+      parts.push(`[${label}: ${att.url}]`);
+    }
   }
   return parts.join('\n');
 }

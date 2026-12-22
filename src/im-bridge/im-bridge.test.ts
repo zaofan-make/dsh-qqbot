@@ -1391,9 +1391,10 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
     await handle.dispose();
   });
 
-  it('P1-3: materializes official IM images into StickerStore + image-path-cache and non-image files into downloadedFiles', async () => {
+  it('P1-3: materializes official IM images into StickerStore + image-path-cache and keeps non-image files lazy (im-media:#seq.idx) for on-demand download', async () => {
     const { existsSync } = await import('node:fs');
     const { lookupImagePath } = await import('../features/image-path-cache.js');
+    const { downloadOfficialImMedia } = await import('./media.js');
     const host = createMockHost();
     const { agents, created } = createMockAgents();
     const logger = createLogger();
@@ -1411,11 +1412,12 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
       return { skipped: 'not-found' };
     });
 
-    host.services.set('im', {
+    const imSvc: ImServiceLike = {
       media: { readFile },
       send: vi.fn(async () => ({ status: 'confirmed' as const })),
       sendMarkdown: vi.fn(async () => ({ status: 'confirmed' as const })),
-    } satisfies ImServiceLike);
+    };
+    host.services.set('im', imSvc);
 
     const cfgMedia = {
       ...createBaseConfig(tmpDir, {
@@ -1457,14 +1459,46 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
       },
     }), fallback);
 
-    expect(readFile).toHaveBeenCalledTimes(2);
-    const cachedImg = lookupImagePath('satori:lark/img_p1_png');
+    // 入站阶段仅拉取图片 #7.1，非图片 PDF #7.2 走 0 字节按需懒加载
+    expect(readFile).toHaveBeenCalledTimes(1);
+    expect(readFile.mock.calls[0]?.[1]).toBe('#7.1');
+    const cachedImg = lookupImagePath('im-media:#7.1');
     expect(cachedImg).toBeTruthy();
+    expect(lookupImagePath('satori:lark/img_p1_png')).toBe(cachedImg);
     expect(existsSync(cachedImg!)).toBe(true);
     expect(created).toHaveLength(1);
     const body = JSON.stringify(created[0]!.followups[0]);
     expect(body).toContain('report.pdf');
+    expect(body).toContain('im-media:#7.2');
+    expect(body).not.toContain('satori:lark/doc_p1_pdf');
     expect(body).toContain(cachedImg!.replace(/\\/g, '\\\\'));
+
+    // 按需下载 PDF #7.2：首次拉取落盘，二次命中缓存不再触发 readFile
+    const dl1 = await downloadOfficialImMedia({
+      im: imSvc,
+      chatKey: 'lark:cli_p1_media|oc_dm_media',
+      ref: 'im-media:#7.2',
+      dataRoot: tmpDir,
+      filename: 'report.pdf',
+      logger,
+    });
+    expect(dl1.ok).toBe(true);
+    if (dl1.ok) {
+      expect(dl1.cached).toBe(false);
+      expect(existsSync(dl1.localPath)).toBe(true);
+      expect(dl1.filename).toBe('report.pdf');
+    }
+    expect(readFile).toHaveBeenCalledTimes(2);
+    const dl2 = await downloadOfficialImMedia({
+      im: imSvc,
+      chatKey: 'lark:cli_p1_media|oc_dm_media',
+      ref: '#7.2',
+      dataRoot: tmpDir,
+      logger,
+    });
+    expect(dl2.ok).toBe(true);
+    if (dl2.ok) expect(dl2.cached).toBe(true);
+    expect(readFile).toHaveBeenCalledTimes(2);
 
     await handle.dispose();
   });
@@ -1898,19 +1932,24 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
 
     // 1. 损坏图片绝不写入 image-path-cache
     expect(lookupImagePath('satori:lark/corrupt_img_v2')).toBeUndefined();
-    // 2. 合法 BMP 图片正常落盘并写入缓存
+    expect(lookupImagePath('im-media:#9.1')).toBeUndefined();
+    // 2. 合法 BMP 图片正常落盘并写入缓存（im-media:#9.2 与原始 satori: 双键命中）
     const bmpCached = lookupImagePath('satori:lark/valid_bmp_v2');
     expect(bmpCached).toBeTruthy();
+    expect(lookupImagePath('im-media:#9.2')).toBe(bmpCached);
     expect(bmpCached!.endsWith('.bmp')).toBe(true);
     expect(existsSync(bmpCached!)).toBe(true);
-    // 3. 语音本地路径送达 followup（不再是原始 satori: URL）
+    // 3. 语音/文件走紧凑按需引用 im-media:#9.3 / #9.4（不再暴露冗长 satori: URL，且入站仅拉取 2 张图片）
+    expect(readFile).toHaveBeenCalledTimes(2);
     expect(created).toHaveLength(1);
     const body = JSON.stringify(created[0]!.followups[0]);
     expect(body).toContain('note.ogg');
+    expect(body).toContain('im-media:#9.3');
     expect(body).not.toContain('satori:lark/voice_v2');
     expect(body).toContain('.pdf');
+    expect(body).toContain('im-media:#9.4');
 
-    // 4. 超 20MB 文件返回 downloaded: false 而非静默消失
+    // 4. eagerNonImage 模式下超 20MB 文件返回 downloaded: false 而非静默消失，且文件名按 UTF-8 字节上限安全截断
     const hugeRes = await materializeOfficialMedia(
       {
         platform: 'lark',
@@ -1924,7 +1963,7 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
         isSelfMessage: false,
         timestamp: Date.now(),
         media: [{ kind: 'file', src: 'satori:lark/huge_zip', name: 'huge.zip' }],
-        platformRef: { via: 'dsh-im', platform: 'lark', botId: 'lark:cli_p1_v2_media', chatKey: 'lark:cli_p1_v2_media:oc_dm_v2_media' },
+        platformRef: { via: 'dsh-im', platform: 'lark', botId: 'lark:cli_p1_v2_media', chatKey: 'lark:cli_p1_v2_media|oc_dm_v2_media' },
         raw: { message: { seq: 11 } },
       },
       {
@@ -1934,6 +1973,7 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
       },
       cfg,
       logger,
+      { eagerNonImage: true },
     );
     expect(hugeRes.downloadedFiles).toHaveLength(1);
     expect(hugeRes.downloadedFiles[0]!.downloaded).toBe(false);
@@ -2367,5 +2407,314 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
     } finally {
       __setImageFetcherForTest(undefined);
     }
+  });
+
+  it('P1.5-1: deferred group @ preserves compact im-media:#seq.idx in history and download_im_media tool fetches once with cache', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { apply: applyChannelTools } = await import('../channel-tools.js');
+    const host = createMockHost();
+    const { agents, created } = createMockAgents();
+    const logger = createLogger();
+
+    const mp4Bytes = Buffer.from('00000018667479706d703432000000006d70343269736f6d', 'hex');
+    const readFile = vi.fn(async (chatKey: string, id: string) => {
+      if (chatKey === 'lark:cli_p15_e2e|oc_grp_vid' && id === '#63.1') {
+        return {
+          ref: { name: 'Video_demo.mp4', mime: 'video/mp4', kind: 'video' },
+          data: new Uint8Array(mp4Bytes),
+          mime: 'video/mp4',
+          bytes: mp4Bytes.length,
+        };
+      }
+      return { skipped: 'not-found' };
+    });
+
+    host.services.set('im', {
+      media: { readFile },
+      send: vi.fn(async () => ({ status: 'confirmed' as const })),
+      sendMarkdown: vi.fn(async () => ({ status: 'confirmed' as const })),
+    } satisfies ImServiceLike);
+
+    const cfg = {
+      ...createBaseConfig(tmpDir, {
+        requireMention: true,
+        behavior: {
+          freeIntervalSec: 0,
+          mentionIntervalSec: 0,
+          directIntervalSec: 0,
+          debounce: { enabled: false, silenceSec: 3, maxMsgs: 10, mentionDelayed: true, busySendMode: 'queue' },
+        },
+      }),
+      transport: 'official-im',
+      platform: 'lark',
+      officialSatoriId: 'lark:cli_p15_e2e',
+      settingsNs: 'im-qqbot-lark-p15e2e',
+    } as unknown as ImQQBotConfig;
+
+    const handle = installOfficialImBridge(host.ctx, agents, cfg, logger, {
+      claimsOverride: ['lark:cli_p15_e2e'],
+      ownedByInstance: true,
+    });
+    const fallback = vi.fn(async (): Promise<ImOutcomeLike> => ({ kind: 'ignored' }));
+
+    // 1. 群友先发一个视频（未 @ 机器人）→ 0 字节预下载，但进群历史并保留文件名 + im-media:#63.1
+    await host.waterfall('im/message', makeImEvent({
+      botId: 'lark:cli_p15_e2e',
+      chatId: 'oc_grp_vid',
+      chatType: 'group',
+      seq: 63,
+      sender: { id: 'ou_member_1', name: '群友甲' },
+      text: '',
+      mentions: { self: false, all: false },
+      addressed: false,
+      content: {
+        type: 'message',
+        attrs: {},
+        children: [
+          { type: 'video', attrs: { src: 'satori:lark/vid_63', name: 'Video_demo.mp4' }, children: [] },
+        ],
+      },
+    }), fallback);
+    expect(readFile).not.toHaveBeenCalled();
+    expect(created).toHaveLength(0);
+
+    // 2. 稍后群友 @ 机器人让看视频 → 唤醒上下文群历史里带 `[视频: Video_demo.mp4 → im-media:#63.1]`，依然 0 次无谓预下载
+    await host.waterfall('im/message', makeImEvent({
+      botId: 'lark:cli_p15_e2e',
+      chatId: 'oc_grp_vid',
+      chatType: 'group',
+      seq: 64,
+      sender: { id: 'ou_member_2', name: '做早饭' },
+      text: '帮我看看刚才那个视频',
+      mentions: { self: true, all: false },
+      addressed: true,
+    }), fallback);
+    expect(readFile).not.toHaveBeenCalled();
+    expect(created).toHaveLength(1);
+    const body = JSON.stringify(created[0]!.followups[0]);
+    expect(body).toContain('[视频: Video_demo.mp4 → im-media:#63.1]');
+    expect(body).not.toContain('satori:lark/vid_63');
+
+    // 3. 在该官方 IM 会话的 agent 上挂载通道工具，验证 download_im_media 实际注册并按当前会话 chatKey 拉取落盘 + 缓存复用
+    const regTools = new Map<string, { execute: (args: unknown, exec: unknown) => Promise<unknown> }>();
+    const fakeAgentCtx = {
+      tools: {
+        register: (tool: { name?: string; execute: (args: unknown, exec: unknown) => Promise<unknown> }) => {
+          if (tool?.name) regTools.set(tool.name, tool);
+          return () => { if (tool?.name) regTools.delete(tool.name); };
+        },
+      },
+      get: () => undefined,
+      logger,
+    };
+    await applyChannelTools(fakeAgentCtx as never, { dataRoot: tmpDir, cwd: tmpDir, config: cfg });
+    const dlTool = regTools.get('download_im_media');
+    expect(dlTool).toBeDefined();
+
+    const r1 = await dlTool!.execute(
+      { ref: 'im-media:#63.1', filename: 'Video_demo.mp4' },
+      { agent: created[0]!.agent },
+    ) as { ok: boolean; localPath?: string; cached?: boolean; bytes?: number };
+    expect(r1.ok).toBe(true);
+    expect(r1.cached).toBe(false);
+    expect(r1.bytes).toBe(mp4Bytes.length);
+    expect(r1.localPath).toBeTruthy();
+    expect(readFileSync(r1.localPath!).equals(mp4Bytes)).toBe(true);
+    expect(readFile).toHaveBeenCalledTimes(1);
+    expect(readFile.mock.calls[0]?.[0]).toBe('lark:cli_p15_e2e|oc_grp_vid');
+
+    // 二次调用同一引用 → 命中缓存，0 次重复 readFile
+    const r2 = await dlTool!.execute(
+      { ref: '#63.1' },
+      { agent: created[0]!.agent },
+    ) as { ok: boolean; localPath?: string; cached?: boolean };
+    expect(r2.ok).toBe(true);
+    expect(r2.cached).toBe(true);
+    expect(r2.localPath).toBe(r1.localPath);
+    expect(readFile).toHaveBeenCalledTimes(1);
+
+    await handle.dispose();
+  });
+
+  it('P1.5-2: download_im_media visibility gate, strict ref validation, size/skipped guards, and image cache sync', async () => {
+    const { toolVisible } = await import('../channel-tools.js');
+    const { downloadOfficialImMedia, parseOfficialMediaRef } = await import('./media.js');
+    const { lookupImagePath } = await import('../features/image-path-cache.js');
+    const logger = createLogger();
+
+    // 1. 工具可见性严格按 transport 隔离：自研 QQ 永不可见（即使 overrides 误写 true），官方 IM 默认可见且可单关
+    const qqCfg = {
+      ...createBaseConfig(tmpDir),
+      visibility: { tools: { overrides: { download_im_media: true } } },
+    } as unknown as ImQQBotConfig;
+    const imCfg = {
+      ...createBaseConfig(tmpDir),
+      transport: 'official-im',
+    } as unknown as ImQQBotConfig;
+    const imCfgOff = {
+      ...imCfg,
+      visibility: { tools: { overrides: { download_im_media: false } } },
+    } as unknown as ImQQBotConfig;
+    expect(toolVisible('download_im_media', 'base', qqCfg)).toBe(false);
+    expect(toolVisible('download_im_media', 'base', undefined)).toBe(false);
+    expect(toolVisible('download_im_media', 'base', imCfg)).toBe(true);
+    expect(toolVisible('download_im_media', 'base', imCfgOff)).toBe(false);
+
+    // 2. parseOfficialMediaRef 严格白名单校验
+    expect(parseOfficialMediaRef('im-media:#63.1')).toBe('#63.1');
+    expect(parseOfficialMediaRef('#63.2')).toBe('#63.2');
+    expect(parseOfficialMediaRef('63')).toBe('#63.1');
+    expect(parseOfficialMediaRef('../etc/passwd')).toBeUndefined();
+    expect(parseOfficialMediaRef('http://169.254.169.254/secret')).toBeUndefined();
+    expect(parseOfficialMediaRef('satori:lark/foo')).toBeUndefined();
+    expect(parseOfficialMediaRef('#0.1')).toBeUndefined();
+    expect(parseOfficialMediaRef('#63.0')).toBeUndefined();
+
+    // 3. 非法引用 / skipped / >50MB 均干净返回 ok:false 且不写盘
+    const badRef = await downloadOfficialImMedia({
+      im: { media: { readFile: vi.fn() } },
+      chatKey: 'lark:b|c',
+      ref: '../../secret',
+      dataRoot: tmpDir,
+      logger,
+    });
+    expect(badRef.ok).toBe(false);
+
+    const skippedRes = await downloadOfficialImMedia({
+      im: { media: { readFile: async () => ({ skipped: 'expired' }) } },
+      chatKey: 'lark:b|c',
+      ref: 'im-media:#101.1',
+      dataRoot: tmpDir,
+      logger,
+    });
+    expect(skippedRes.ok).toBe(false);
+    if (!skippedRes.ok) expect(skippedRes.error).toContain('expired');
+
+    const tooBig = await downloadOfficialImMedia({
+      im: { media: { readFile: async () => ({ data: new Uint8Array(50 * 1024 * 1024 + 8), mime: 'application/zip' }) } },
+      chatKey: 'lark:b|c',
+      ref: 'im-media:#102.1',
+      dataRoot: tmpDir,
+      logger,
+    });
+    expect(tooBig.ok).toBe(false);
+    if (!tooBig.ok) expect(tooBig.error).toContain('50MB');
+
+    // 4. 按需下载合法图片自动补后缀并同步写入 rememberImagePath
+    const pngBytes = Buffer.from(
+      '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
+      'hex',
+    );
+    const imgDl = await downloadOfficialImMedia({
+      im: {
+        media: {
+          readFile: async () => ({
+            ref: { src: 'satori:lark/lazy_img_103', name: 'snapshot' },
+            data: new Uint8Array(pngBytes),
+            mime: 'image/png',
+          }),
+        },
+      },
+      chatKey: 'lark:b|c_img',
+      ref: 'im-media:#103.1',
+      dataRoot: tmpDir,
+      logger,
+    });
+    expect(imgDl.ok).toBe(true);
+    if (imgDl.ok) {
+      expect(imgDl.filename.endsWith('.png')).toBe(true);
+      expect(lookupImagePath('im-media:#103.1')).toBe(imgDl.localPath);
+      expect(lookupImagePath('satori:lark/lazy_img_103')).toBe(imgDl.localPath);
+    }
+  });
+
+  it('P1.5-3: history images with im-media:#seq.idx localize to localPath and remain compatible with image-aggregate', async () => {
+    const { existsSync } = await import('node:fs');
+    const { lookupImagePath } = await import('../features/image-path-cache.js');
+    const host = createMockHost();
+    const { agents, created } = createMockAgents();
+    const logger = createLogger();
+
+    const pngBytes = Buffer.from(
+      '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
+      'hex',
+    );
+    const readFile = vi.fn(async (_chat: string, id: string) => {
+      if (id === '#88.1') return { data: new Uint8Array(pngBytes), mime: 'image/png', bytes: pngBytes.length };
+      return { skipped: 'not-found' };
+    });
+
+    host.services.set('im', {
+      media: { readFile },
+      send: vi.fn(async () => ({ status: 'confirmed' as const })),
+      sendMarkdown: vi.fn(async () => ({ status: 'confirmed' as const })),
+    } satisfies ImServiceLike);
+
+    const cfg = {
+      ...createBaseConfig(tmpDir, {
+        requireMention: true,
+        sticker: {
+          collectEnabled: true,
+          dataDir: '',
+          gates: { enabled: false, perTurnMax: 0, perWindowSec: 600, maxPerWindow: 0, dailyBudgetPerGroup: 0, dupTTLHours: 0, activityWindowSec: 3600, activityMinMsgs: 0, bannedGroups: [], libRoots: [] },
+          autoTagEnabled: false,
+          visionCli: '',
+          fullDownload: true,
+        },
+        behavior: {
+          freeIntervalSec: 0,
+          mentionIntervalSec: 0,
+          directIntervalSec: 0,
+          debounce: { enabled: false, silenceSec: 3, maxMsgs: 10, mentionDelayed: true, busySendMode: 'queue' },
+        },
+      }),
+      transport: 'official-im',
+      platform: 'lark',
+      officialSatoriId: 'lark:cli_p15_histimg',
+      settingsNs: 'im-qqbot-lark-p15histimg',
+    } as unknown as ImQQBotConfig;
+
+    const handle = installOfficialImBridge(host.ctx, agents, cfg, logger, {
+      claimsOverride: ['lark:cli_p15_histimg'],
+      ownedByInstance: true,
+    });
+    const fallback = vi.fn(async (): Promise<ImOutcomeLike> => ({ kind: 'ignored' }));
+
+    // 1. 群友未 @ 发一张图（开着收藏 → 落盘并写入 im-media:#88.1 -> localPath，同时群历史记 [图片: im-media:#88.1]）
+    await host.waterfall('im/message', makeImEvent({
+      botId: 'lark:cli_p15_histimg',
+      chatId: 'oc_grp_himg',
+      chatType: 'group',
+      seq: 88,
+      sender: { id: 'ou_u1', name: '画师' },
+      text: '',
+      mentions: { self: false, all: false },
+      addressed: false,
+      content: {
+        type: 'message',
+        attrs: {},
+        children: [{ type: 'img', attrs: { src: 'satori:lark/img_88', alt: 'art.png' }, children: [] }],
+      },
+    }), fallback);
+    const localImg = lookupImagePath('im-media:#88.1');
+    expect(localImg).toBeTruthy();
+    expect(existsSync(localImg!)).toBe(true);
+
+    // 2. 稍后群友 @ 机器人 → localizeHistoryImages 将历史里的 [图片: im-media:#88.1] 自动替换成本地路径！
+    await host.waterfall('im/message', makeImEvent({
+      botId: 'lark:cli_p15_histimg',
+      chatId: 'oc_grp_himg',
+      chatType: 'group',
+      seq: 89,
+      sender: { id: 'ou_u2', name: '做早饭' },
+      text: '评价下刚才那张图',
+      mentions: { self: true, all: false },
+      addressed: true,
+    }), fallback);
+    expect(created).toHaveLength(1);
+    const body = JSON.stringify(created[0]!.followups[0]);
+    expect(body).toContain(localImg!.replace(/\\/g, '\\\\'));
+
+    await handle.dispose();
   });
 });

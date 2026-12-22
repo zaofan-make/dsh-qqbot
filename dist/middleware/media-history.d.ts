@@ -35,6 +35,7 @@ export interface FoldableMsg {
     attachments?: Array<{
         content_type?: string;
         url?: string;
+        filename?: string;
         asr_refer_text?: string;
     }>;
     /** QQ mentions 数组(含 is_you 标记 bot 自身), 用于入站 @bot 长 id 清洗 */

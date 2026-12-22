@@ -430,7 +430,7 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
                 while ((_m = _re.exec(_txt))) {
                     const _raw = _m[1].trim();
                     const _by = String(_h.senderName || _h.senderId || _aggSender);
-                    if (/^https?:\/\//i.test(_raw))
+                    if (/^(?:https?:|im-media:|satori:)/i.test(_raw))
                         _add(resolveImageLocalPath(_raw, _stickerDir), _by);
                     else
                         _add(_raw, _by);
@@ -1881,7 +1881,7 @@ function cleanTextForScore(raw) {
         .replace(/\[消息类型\][^\n]*/g, ' ')
         .replace(/\[关联消息\]/g, ' ')
         .replace(/\[附件\d*\][^\n]*/g, ' ') // [附件1] 类型:图片 文件名:… URL:…
-        .replace(/\[图片:\s*https?:\/\/[^\]]*\]/g, ' ') // [图片: URL]
+        .replace(/\[(?:图片|视频|语音|文件):\s*(?:https?:\/\/|im-media:|satori:)[^\]]*\]/g, ' ') // [图片/媒体: URL|im-media:]
         .replace(/\[表情:\s*[^\]]*\]/g, ' ')
         .replace(/\[当前时间[^\]]*\]/g, ' ') // 旧时间行
         .replace(/\[\d{4}-\d{2}-\d{2}[^\]]*\]/g, ' ') // 新时间行(2026-09-15 起不再带"当前时间"标签)
@@ -2112,10 +2112,10 @@ function resolveImageLocalPath(url, stickerDir) {
 function localizeHistoryImages(text, stickerDir) {
     if (!text || text.indexOf('[图片') < 0)
         return text;
-    return text.replace(/\[图片:\s*(https?:\/\/[^\]\s]+)\]/g, (_m, url) => {
+    return text.replace(/\[图片:\s*((?:https?:\/\/|im-media:|satori:)[^\]\s]+)\]/g, (_m, url) => {
         const p = resolveImageLocalPath(url, stickerDir);
         // 2026-09-24 改进(主人反馈: 历史里的图片只剩 [图片]、AI 完全读不到图):
-        //   找不到本地图库对应时，**保留 QQ 的原始 URL** —— 宁可多花点 token，也别让模型对着 4 个字干瞪眼。
+        //   找不到本地图库对应时，**保留原始 URL / im-media:#seq.index** —— 宁可多花点 token，也别让模型对着 4 个字干瞪眼。
         //   （本地命中仍然优先，那是省 token 的正常路径。）
         return p ? `[图片: ${p}]` : `[图片: ${url}]`;
     });

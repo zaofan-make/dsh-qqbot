@@ -6352,7 +6352,7 @@ getAll(scope) {
 |---|---|
 | `src/im-bridge/types.ts` | 鸭子类型接口、`OfficialPlatformProfile` / `getOfficialPlatformProfile()`（多平台表驱动档案）、`formatOfficialDataSubdir()`（默认隔离数据根单一真源） |
 | `src/im-bridge/envelope.ts` | `fromImMessageEvent()`（`dsh-im` 主路径）与 `fromSatoriSession()`（`im-core@5` 回退）共用 `collectBotMentionHints()`，统一抽出 `InboundEnvelope` |
-| `src/im-bridge/media.ts` | **P1 入站媒体落盘器**：经 `ctx.im.media.readFile(chatKey, '#seq.index')` 拉取原始字节 → 图片进 `StickerStore.captureBuffer()` 或 `<dataRoot>/.qqbot/attachments/im/` + `rememberImagePath()`；非图片文件进 `downloadedFiles` |
+| `src/im-bridge/media.ts` | **P1 / P1.5 入站媒体落盘与按需下载器**：图片默认经 `ctx.im.media.readFile(chatKey, '#seq.index')` 进 `StickerStore` / 受控目录并双键写入 `rememberImagePath(im-media:#seq.index + src)`；非图片（文件/视频/语音）在官方 `dsh-im` 通道默认 **0 字节按需懒加载**，仅暴露紧凑引用 `im-media:#seq.index`，由 `downloadOfficialImMedia()` 按需拉取缓存落盘 |
 | `src/im-bridge/pipeline.ts` | **P1 平台无关业务管线**：串联 `attributionLedger` → `historyRecorder` → `onInbound` → `mediaHistoryBuffer` → `stickerActivityRecorder` + `chatLedgerRecorder` → `@` 门控 → `onDecide` → `debounceLayer` → 统一斜杠命令（过滤 QQ 专属 `/panel`）→ 群冷却（带 `qqCooldownRollback`）→ `handleInbound`（价值评分 / 熟识度好感度 / 小传 / 提醒 / 图片聚合 / 无上下文 / `onWake`） |
 | `src/im-bridge/sender.ts` | `OfficialImSender`：封装 `ctx.im.sendMarkdown` / `ctx.im.send` / `ctx.im.stream`，`<=10MB` 本地媒体异步转 `data:<mime>;base64,...` + 魔数嗅探，`ImSendResult.status` 严格核验与分平台引用失效重试 |
 | `src/im-bridge/runner.ts` | `ClaimedBotRuntime`：单机器人独立 `SessionManager`（`im:<platform>:<selfId>:<scope>:<peerId>`）、隔离 `dataRoot`、图库/闸门/定时/无上下文/历史/图片聚合钩子装配、`createOutboundHandler`、定时唤醒调度器与全量 `dispose()` |
@@ -6403,6 +6403,10 @@ getAll(scope) {
     - 一等账号（`transport: 'official-im'`，`ownedByInstance: true`）走自身 `settingsNs` 与热更新 `syncLiveConfig()`（由 `installLiveSettings` 与 `setOutboundModeWriter` 双路驱动），且 `parseOfficialImClaims(..., ownedByInstance=true)` 严格不混入 `DSH_QQBOT_CLAIM_IM`。
     - `/im-send-file` 严格 fail-closed：同时要求 `DSH_QQBOT_IM_ALLOW_SEND_FILE=1` 且 `officialOwners`（仅来源官方 `bot.owner` + `DSH_QQBOT_IM_OWNERS`）非空命中。
     - `SessionManager.isForeignSession()` 同时查内存活跃表与持久化 `PrefsStore`（`hasKnownSessionId()`），防止空闲回收或重启后其他实例会话被误判为无主 Web 会话；`ClaimedBotRuntime.dispose()` 必须同步清理 `stopScheduler`、`pipeline.dispose()`、`unregisterOutboundOwner()`、`removeChannelBridge()` 与 `registerSessionManager(ns, undefined)`。
+11. **P1.5 非图片媒体按需下载契约（`im-media:#seq.index` + `download_im_media`，PR #161）**：
+    - 飞书等官方 IM 平台没有公网直链（`satori:feishu/...` 必须经连接器鉴权），若入站自动全量下载视频/大文件会白耗带宽磁盘；但群友常「先发文件再 `@`」，需要事后可回溯拉取。
+    - **协议与省 token 约定**：官方 `dsh-im` 通道统一对外暴露紧凑引用 `im-media:#seq.index`（消息里**严禁追加啰嗦括号说明**，用法仅写在 `download_im_media` 工具描述里）；群历史 `media-history.ts` 对非图片渲染 `[视频: xxx.mp4 → im-media:#63.1]`，而图片保持 `[图片: im-media:#63.1]`（不插文件名前缀）以兼容 `inbound.ts` 的 `localizeHistoryImages()` 与 `image-aggregate` 历史补录正则。
+    - **安全与隔离红线**：`download_im_media` 由 `toolVisible()` 硬门控仅在 `transport === 'official-im'` 会话可见（自研 QQ 通道永不可见、零 token 占用）；工具不暴露 `chatKey` 参数，强制绑定当前会话坐标，防跨会话越权；`parseOfficialMediaRef()` 仅放行 `#seq.index` 白名单，带内存+磁盘幂等缓存、并发去重、50MB 上限与 30s 超时。
 
 ### 56.4 官方 IM 排障速查
 

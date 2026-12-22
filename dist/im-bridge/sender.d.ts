@@ -22,6 +22,7 @@ export interface OfficialImSender extends QQBotSender {
         updateLastMessage?: boolean;
     }): void;
     getPeerContext(peerId: string): InboundPeerContext | undefined;
+    getImService(): ImServiceLike | undefined;
 }
 /** 本地文件异步转 `data:<mime>;base64,...`（不阻塞事件循环，直走 `im-core` 内存解码 `inlineResource`） */
 export declare function toOfficialDataUrl(localPath: string): Promise<string | undefined>;
