@@ -5,7 +5,7 @@
  */
 import type { SlashCommandHandlerContext } from '@tencent-connect/qqbot-nodejs';
 /**
- * 从命令上下文提取 scope + peerId
+ * 从命令上下文提取 scope + peerId（兼容非 QQ 官方 IM 私聊 peerId !== senderId）
  */
 export declare function getScopePeer(cmdCtx: SlashCommandHandlerContext): {
     scope: 'c2c' | 'group';

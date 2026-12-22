@@ -7,7 +7,7 @@ import { existsSync } from 'node:fs';
 import { resolveInterjectOwner } from '../session/interject-owner.js';
 import { getHistoryStore, historyGroupKey, clearGroupHistory } from '../features/history-store.js';
 import { lookupImagePath } from '../features/image-path-cache.js';
-import { pushAggImage } from '../features/image-aggregate.js';
+import { aggKeyOf, pushAggImage } from '../features/image-aggregate.js';
 import { applyInjectRules } from '../transport/inject-rules.js';
 import { appendFileSync } from 'node:fs';
 import { stripLeadingMentions } from '../shared/mention-clean.js';
@@ -287,7 +287,7 @@ injectRules) {
             for (const e of entries) {
                 const m = e.msg;
                 const pInfo = peerOfMessage(m);
-                const key = `${pInfo.scope}:${pInfo.peerId}`;
+                const key = aggKeyOf(agg.dataRoot, pInfo.scope, pInfo.peerId);
                 const by = String(m.senderName || m.senderId || '某人');
                 const atts = Array.isArray(m.attachments) ? m.attachments : [];
                 for (const raw of atts) {
@@ -359,12 +359,26 @@ export function debounceLayer(config, manager, logger, cooldownAt,
  *   · `windows` 里各窗口的 timer（`unref` 只保证不吊住进程，到期**照样**会调旧 flush 往旧 manager 派发）
  * 注意**不要**动 `cooldownAt`（调用方共享）和 `abortedAt`（模块级共享，多实例共用）。
  */
-onDispose) {
+onDispose, 
+/** 可选控制句柄：允许上游在 /new 等会话重置时撤销该会话未派发的防抖窗口 */
+onControl) {
     const windows = new Map();
     /** 按 peer 串行化后台 flush（含慢文件下载与静默落盘），防止同会话后发唤醒越过先发文件；不同 peer 仍并行 */
     const peerFlushTail = new Map();
+    /** 按 peer 递增重置代次：clearPeer 递增后，在途未发车的旧 flush 自动作废 */
+    const peerResetGen = new Map();
     /** 已清理：在途的 `flush()` 醒来后直接退出，不再往旧 manager 派发 */
     let disposed = false;
+    onControl?.({
+        clearPeer: (k) => {
+            peerResetGen.set(k, (peerResetGen.get(k) ?? 0) + 1);
+            const existing = windows.get(k);
+            if (existing) {
+                clearTimer(existing);
+                windows.delete(k);
+            }
+        },
+    });
     function runPeerFlushSerial(key, task) {
         const prev = peerFlushTail.get(key) ?? Promise.resolve();
         const run = prev.catch(() => { }).then(task);
@@ -471,6 +485,7 @@ onDispose) {
                         } })(), {
                             enabled: _aggCfg?.enabled === true,
                             max: typeof _aggCfg?.max === 'number' ? _aggCfg.max : 4,
+                            dataRoot: dataRootOf(config),
                         }, {
                             rules: config.injectRules,
                             imageHint: config.imageHint !== false,
@@ -566,8 +581,9 @@ onDispose) {
             ? [...entries].reverse().find((e) => typeof e.silentOnlyReason === 'string' && e.silentOnlyReason)?.silentOnlyReason
             : undefined;
         dbg(`flush key=${key} n=${entries.length} sorted-order=[${entries.map(e => JSON.stringify(String(e.msg.content ?? '').slice(0, 24))).join(',')}] hasMention=${hasMention}`);
+        const genAtFlush = peerResetGen.get(key) ?? 0;
         await runPeerFlushSerial(key, async () => {
-            if (disposed)
+            if (disposed || (peerResetGen.get(key) ?? 0) !== genAtFlush)
                 return;
             // ★ 2026-12-18（PR #155 复审）：全静默批次在取得执行权后、以及慢速附件下载完成后都复查回合忙态，
             //   若期间前序批次或 Web 直发启动了回合（turnActive / turnDispatched），将静默批次重新放回队头等待回合结束，
@@ -793,7 +809,7 @@ onDispose) {
                     const entryFileJobs = [];
                     for (const e of entries) {
                         const atts = Array.isArray(e.msg.attachments)
-                            ? (e.msg.attachments).filter((a) => a && a.content_type === 'file' && a.url)
+                            ? (e.msg.attachments).filter((a) => a && a.url && (a.content_type === 'file' || flushPreDownloaded.has(a.url)))
                             : [];
                         if (atts.length === 0)
                             continue;
@@ -835,10 +851,22 @@ onDispose) {
                         if (curDownloads.length > 0)
                             state.downloadedFiles = curDownloads;
                     }
+                    if (disposed || (peerResetGen.get(key) ?? 0) !== genAtFlush)
+                        return;
                     if (requeueSilentIfBusy())
                         return;
+                    const flushInboundResult = { dispatched: false };
+                    state.qqInboundResult = flushInboundResult;
                     logger.debug(`[debounce] flush(group ${gid}) 窗口${entries.length}条/store${storeHist.length}条 → handleInbound`);
                     await handleInbound(curMsg, manager, config, logger, state);
+                    if (!(flushInboundResult.dispatched || flushInboundResult.reason === 'nothink' || flushInboundResult.reason === 'silent-only')) {
+                        for (const ent of entries) {
+                            try {
+                                ent.onPendingSilentRestore?.();
+                            }
+                            catch { /* ignore */ }
+                        }
+                    }
                 }
                 else {
                     // 私聊: 无群历史缓冲, 窗口自缓冲 → 文本按序拼接 + 合并附件成一条合成消息
@@ -861,7 +889,7 @@ onDispose) {
                     // ★ 2026-12-18（PR #155 复审）：按窗口内实际存在需下载的 file 附件决定是否下载（覆盖全静默与「静默发文件 + 同窗关闭开关发说明」混合批次），
                     //   下载无论成败均复查 disposed。
                     let downloadedFiles;
-                    const c2cFileAtts = allAtts.filter((a) => a && a.content_type === 'file' && a.url);
+                    const c2cFileAtts = allAtts.filter((a) => a && a.url && (a.content_type === 'file' || flushPreDownloaded.has(a.url)));
                     if (c2cFileAtts.length > 0) {
                         try {
                             const dl = await downloadWithCache(c2cFileAtts, String(base.messageId ?? 'unknown'));
@@ -874,6 +902,8 @@ onDispose) {
                         if (disposed)
                             return;
                     }
+                    if (disposed || (peerResetGen.get(key) ?? 0) !== genAtFlush)
+                        return;
                     if (requeueSilentIfBusy())
                         return;
                     const c2cQuote = (() => {
@@ -886,6 +916,7 @@ onDispose) {
                         }
                         return w.quote;
                     })();
+                    const flushInboundResult = { dispatched: false };
                     logger.debug(`[debounce] flush(c2c ${String(base.senderId ?? '')}) ${entries.length}条 → handleInbound`);
                     await handleInbound(merged, manager, config, logger, {
                         aggregated: w.turnDeferred === true,
@@ -894,7 +925,16 @@ onDispose) {
                         ...(hasForceWake ? { qqInboundForceWake: true } : {}),
                         ...(allSilentOnly ? { qqInboundSilentOnly: true } : {}),
                         ...(silentOnlyReason ? { qqInboundSilentOnlyReason: silentOnlyReason } : {}),
+                        qqInboundResult: flushInboundResult,
                     });
+                    if (!(flushInboundResult.dispatched || flushInboundResult.reason === 'nothink' || flushInboundResult.reason === 'silent-only')) {
+                        for (const ent of entries) {
+                            try {
+                                ent.onPendingSilentRestore?.();
+                            }
+                            catch { /* ignore */ }
+                        }
+                    }
                 }
             }
             catch (err) {
@@ -1177,6 +1217,9 @@ onDispose) {
             silentOnly: ctx.state?.qqInboundSilentOnly === true,
             silentOnlyReason: typeof ctx.state?.qqInboundSilentOnlyReason === 'string'
                 ? ctx.state.qqInboundSilentOnlyReason
+                : undefined,
+            onPendingSilentRestore: typeof ctx.state?.qqOnPendingSilentRestore === 'function'
+                ? ctx.state.qqOnPendingSilentRestore
                 : undefined,
         });
         // 若上游（如官方 IM 媒体落盘器）已在 state.downloadedFiles 中完成非图片文件落盘，注入窗口缓存供 flush 直接复用

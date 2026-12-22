@@ -103,15 +103,30 @@ function todayKey(now = Date.now()): string {
   return `${d.getFullYear()}-${m}-${day}`;
 }
 
-/** 当前 live gates(getter 由 bootstrap 绑定到 config.sticker.gates, 每次现读) */
+/** 当前 live gates(按 dataDir 隔离绑定，缺省回落模块级默认，防止多实例互相覆盖) */
 let _gatesGetter: (() => StickerGatesConfig) | null = null;
+const _gatesGetterByDir = new Map<string, () => StickerGatesConfig>();
 
-export function bindStickerGates(getter: () => StickerGatesConfig): void {
+export function bindStickerGates(getter: () => StickerGatesConfig, dataDir?: string): void {
+  if (dataDir) {
+    _gatesGetterByDir.set(resolve(dataDir), getter);
+    if (!_gatesGetter) _gatesGetter = getter;
+    return;
+  }
   _gatesGetter = getter;
 }
 
-function liveGates(): StickerGatesConfig {
+export function unbindStickerGates(dataDir: string): void {
+  if (!dataDir) return;
+  _gatesGetterByDir.delete(resolve(dataDir));
+}
+
+function liveGates(dataDir?: string): StickerGatesConfig {
   try {
+    if (dataDir) {
+      const perDir = _gatesGetterByDir.get(resolve(dataDir));
+      if (perDir) return perDir() ?? FALLBACK_GATES;
+    }
     return _gatesGetter?.() ?? FALLBACK_GATES;
   } catch {
     return FALLBACK_GATES;
@@ -251,7 +266,7 @@ class StickerGate {
    * 放行后发送成功再调 noteSent 记录(发送失败不占预算)。
    */
   checkMedia(ctx: MediaGateCtx): MediaGateVerdict {
-    const gates = liveGates();
+    const gates = liveGates(this.dataDir);
     const isSticker = ctx.kind === 'image'
       && !!ctx.localPath
       && isStickerPath(ctx.localPath, this.dataDir, gates.libRoots);
@@ -333,7 +348,7 @@ class StickerGate {
     if (kind !== 'image') return false;
     const p = this.resolveLocalPath(rawSource, cwd);
     if (!p) return false;
-    return isStickerPath(p, this.dataDir, liveGates().libRoots);
+    return isStickerPath(p, this.dataDir, liveGates(this.dataDir).libRoots);
   }
 }
 
@@ -405,14 +420,14 @@ export function flushStickerGate(): void {
  * sendRichOutbound 用: 组一个 perTurn(每轮张数)判定上下文。
  * 未初始化闸门(如单测/无 bot 场景) → perTurnMax=0 不限制, isSticker 恒 false, 不误建目录。
  */
-export function stickerPerTurnCtx(cwd?: string): {
+export function stickerPerTurnCtx(cwd?: string, dataDir?: string): {
   perTurnMax: number;
   isSticker(kind: MediaKind, rawSource: string): boolean;
 } {
-  if (!hasStickerGate()) return { perTurnMax: 0, isSticker: () => false };
-  const gate = getStickerGate();
+  if (!hasStickerGate() && !dataDir) return { perTurnMax: 0, isSticker: () => false };
+  const gate = getStickerGate(dataDir);
   return {
-    perTurnMax: liveGates().perTurnMax ?? 0,
+    perTurnMax: liveGates(gate.dataDir).perTurnMax ?? 0,
     isSticker: (kind, raw) => gate.isStickerMediaSegment(kind, raw, cwd),
   };
 }

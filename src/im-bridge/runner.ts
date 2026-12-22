@@ -21,12 +21,12 @@ import { dataRootOf, stickerDirOf } from '../gateway/data-root.js';
 import { registerOutboundOwner, unregisterOutboundOwner } from '../features/ext-outbound.js';
 import { registerSessionManager } from '../features/session-registry.js';
 import { configureStickerStore } from '../features/sticker-store.js';
-import { bindStickerGates, flushStickerGate, initStickerGate } from '../features/sticker-gate.js';
+import { bindStickerGates, flushStickerGate, initStickerGate, unbindStickerGates } from '../features/sticker-gate.js';
 import { configureScheduleStore } from '../features/schedule-store.js';
 import { startScheduler } from '../features/scheduler.js';
 import { initContextlessStore } from '../features/contextless-store.js';
 import { initMsgHistory } from '../features/msg-history.js';
-import { initAggregateRegistry, noteOurAttachment, setImageAggregateHooks } from '../features/image-aggregate.js';
+import { clearImageAggregateHooks, initAggregateRegistry, noteOurAttachment, setImageAggregateHooks } from '../features/image-aggregate.js';
 import { removeChannelBridge, setChannelBridge } from '../channel-tools.js';
 import { rootOf } from '../shared/root-ctx.js';
 import { diagWrite } from '../shared/diag.js';
@@ -77,6 +77,8 @@ export class ClaimedBotRuntime {
   private readonly allowSendFileCmd: boolean;
   private readonly getIm: () => ImServiceLike | undefined;
   private readonly logger: Logger;
+  private readonly dataRoot: string;
+  private readonly stickerDir: string;
   private readonly pipeline: OfficialImPipelineHandle;
   private readonly seenMessages = new Set<string>();
   private readonly peerChains = new Map<string, Promise<void>>();
@@ -189,14 +191,16 @@ export class ClaimedBotRuntime {
       },
     };
 
-    // ── 初始化隔离数据根下的全套 P1 支撑服务（图库/闸门/定时/无上下文/历史/图片聚合钩子） ──
+    // ── 初始化隔离数据根下的全套 P1 支撑服务（图库/闸门/定时/无上下文/历史/图片聚合钩子，全部按 dataRoot/stickerDir 隔离） ──
     const dr = dataRootOf(this.botConfig);
     const stickerDir = stickerDirOf(this.botConfig);
+    this.dataRoot = dr;
+    this.stickerDir = stickerDir;
     const schedDir = join(dr, '.qqbot');
     try { configureStickerStore(stickerDir, this.logger, this.settingsNs); } catch { /* ignore */ }
     try {
       initStickerGate(stickerDir, this.logger, this.settingsNs);
-      bindStickerGates(() => this.botConfig.sticker?.gates);
+      bindStickerGates(() => this.botConfig.sticker?.gates, stickerDir);
     } catch { /* ignore */ }
     try { configureScheduleStore(schedDir, this.logger, this.settingsNs); } catch { /* ignore */ }
     try { initContextlessStore(dr); } catch { /* ignore */ }
@@ -221,7 +225,7 @@ export class ClaimedBotRuntime {
           const info = await llm.resolveModelInfo(provider, model);
           return info?.inputModalities?.includes('image') === true;
         },
-        saveImage: async (data: Uint8Array, mediaType: string) => {
+        saveImage: async (data: Uint8Array, mediaType: string, callerDataRoot?: string) => {
           const att = rootCtx?.get?.('attachments') as
             | { saveImages?: (inputs: unknown[]) => Promise<Array<Record<string, unknown>>> }
             | undefined;
@@ -230,11 +234,11 @@ export class ClaimedBotRuntime {
           const ref = refs?.[0];
           try {
             const id = (ref as { attachmentId?: string } | undefined)?.attachmentId;
-            if (id) noteOurAttachment(id, dr);
+            if (id) noteOurAttachment(id, callerDataRoot || dr);
           } catch { /* ignore */ }
           return ref ? { attachment: ref } : undefined;
         },
-      });
+      }, dr);
       initAggregateRegistry(dr);
     } catch { /* ignore */ }
 
@@ -317,6 +321,16 @@ export class ClaimedBotRuntime {
     if (typeof live.stripTimeHead === 'boolean') this.botConfig.stripTimeHead = live.stripTimeHead;
     if (typeof live.turnErrorMode === 'string') this.botConfig.turnErrorMode = live.turnErrorMode;
     if (typeof live.toolErrorMode === 'string') this.botConfig.toolErrorMode = live.toolErrorMode;
+    if (live.imageOffload) this.botConfig.imageOffload = live.imageOffload;
+    if (live.imagePathSurface) this.botConfig.imagePathSurface = live.imagePathSurface;
+    if (live.selfDisclosureHint) this.botConfig.selfDisclosureHint = live.selfDisclosureHint;
+    if (live.extMetaTool) this.botConfig.extMetaTool = live.extMetaTool;
+    if (typeof live.maxQueue === 'number') this.botConfig.maxQueue = live.maxQueue;
+    if (typeof live.processingTimeoutMs === 'number') this.botConfig.processingTimeoutMs = live.processingTimeoutMs;
+    if (typeof live.historyLimit === 'number') this.botConfig.historyLimit = live.historyLimit;
+    if (typeof live.textChunkLimit === 'number') this.botConfig.textChunkLimit = live.textChunkLimit;
+    if (typeof live.debug === 'boolean') this.botConfig.debug = live.debug;
+    if (typeof live.showToolResults === 'boolean') this.botConfig.showToolResults = live.showToolResults;
     if (live.access) this.botConfig.access = live.access;
     if (Array.isArray(live.groupAdmin?.owners)) {
       this.botConfig.groupAdmin = {
@@ -428,6 +442,8 @@ export class ClaimedBotRuntime {
     this.stopScheduler = undefined;
     try { this.pipeline.dispose(); } catch { /* ignore */ }
     try { flushStickerGate(); } catch { /* ignore */ }
+    try { unbindStickerGates(this.stickerDir); } catch { /* ignore */ }
+    try { clearImageAggregateHooks(this.dataRoot); } catch { /* ignore */ }
     try { removeChannelBridge(this.manager); } catch { /* ignore */ }
     try { unregisterOutboundOwner(this.sender); } catch { /* ignore */ }
     try { registerSessionManager(this.settingsNs, undefined); } catch { /* ignore */ }

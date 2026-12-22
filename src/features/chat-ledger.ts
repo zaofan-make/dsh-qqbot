@@ -718,7 +718,7 @@ export function chatLedgerRecorder(dataDir: string) {
           });
         }
       } else if ((msg.kind === 'c2c' || msg.kind === 'direct') && (msg.peerId || msg.senderId)) {
-        appendLedger(dataDir, { ts: now, scope: 'c2c', id: msg.peerId || msg.senderId!, name: cleanChatName || cleanName });
+        appendLedger(dataDir, { ts: now, scope: 'c2c', id: msg.peerId || msg.senderId!, name: cleanName || cleanChatName });
       }
     } catch { /* 记录失败不影响主链 */ }
     await next();

@@ -312,10 +312,11 @@ export declare function reloadBotplayExt(ns: string, file?: string): {
  * 控制器未注册(插件未就绪)时返回 undefined, 调用方回退 config.botplayEvents。
  */
 export declare function listBotplayEventsOfNs(ns: string): BotplayEventConfig[] | undefined;
-/** 会话定位 → ReplyTarget(命令层用; senderId 即触发者) */
+/** 会话定位 → ReplyTarget(命令层用; senderId 即触发者，兼容非 QQ 官方 IM 私聊 peerId !== senderId) */
 export declare function resolveCommandTarget(cmdCtx: {
     message?: {
         kind?: string;
+        peerId?: string;
         groupOpenid?: string;
         senderId?: string;
         messageId?: string;

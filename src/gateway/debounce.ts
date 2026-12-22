@@ -38,7 +38,7 @@ import { existsSync } from 'node:fs';
 import { resolveInterjectOwner } from '../session/interject-owner.js';
 import { getHistoryStore, historyGroupKey, clearGroupHistory } from '../features/history-store.js';
 import { lookupImagePath } from '../features/image-path-cache.js';
-import { pushAggImage } from '../features/image-aggregate.js';
+import { aggKeyOf, pushAggImage } from '../features/image-aggregate.js';
 import { applyInjectRules } from '../transport/inject-rules.js';
 import { appendFileSync } from 'node:fs';
 import { stripLeadingMentions } from '../shared/mention-clean.js';
@@ -84,6 +84,8 @@ interface DebounceEntry {
    */
   silentOnly?: boolean;
   silentOnlyReason?: string;
+  /** 可选：若本批次经 flush 交 handleInbound 后未被消费（如被低分/冷却拦截），回调上游恢复暂存队列 */
+  onPendingSilentRestore?: () => void;
 }
 
 interface DebounceWindow {
@@ -373,7 +375,7 @@ function interjectBatch(
   logger: Logger,
   quoteByMsg?: Map<string, unknown>,
   stickerDir = '',
-  agg?: { enabled: boolean; max: number },
+  agg?: { enabled: boolean; max: number; dataRoot?: string },
   /**
    * ★ 2026-11-07 主人实测：**插话不走 handleInbound**，于是「自定义小提醒」不会触发。
    *   这里把配置传进来，在拼完插话文本后补跑一遍规则（与正常入站同一套）。
@@ -404,7 +406,7 @@ function interjectBatch(
       for (const e of entries) {
         const m = e.msg as { kind?: string; peerId?: string; groupOpenid?: string; senderId?: string; senderName?: string; attachments?: unknown };
         const pInfo = peerOfMessage(m);
-        const key = `${pInfo.scope}:${pInfo.peerId}`;
+        const key = aggKeyOf(agg.dataRoot, pInfo.scope, pInfo.peerId);
         const by = String(m.senderName || m.senderId || '某人');
         const atts = Array.isArray(m.attachments) ? m.attachments : [];
         for (const raw of atts) {
@@ -513,12 +515,27 @@ export function debounceLayer(
    * 注意**不要**动 `cooldownAt`（调用方共享）和 `abortedAt`（模块级共享，多实例共用）。
    */
   onDispose?: (fn: () => void) => void,
+  /** 可选控制句柄：允许上游在 /new 等会话重置时撤销该会话未派发的防抖窗口 */
+  onControl?: (ctrl: { clearPeer: (key: string) => void }) => void,
 ): Middleware {
   const windows = new Map<string, DebounceWindow>();
   /** 按 peer 串行化后台 flush（含慢文件下载与静默落盘），防止同会话后发唤醒越过先发文件；不同 peer 仍并行 */
   const peerFlushTail = new Map<string, Promise<void>>();
+  /** 按 peer 递增重置代次：clearPeer 递增后，在途未发车的旧 flush 自动作废 */
+  const peerResetGen = new Map<string, number>();
   /** 已清理：在途的 `flush()` 醒来后直接退出，不再往旧 manager 派发 */
   let disposed = false;
+
+  onControl?.({
+    clearPeer: (k: string) => {
+      peerResetGen.set(k, (peerResetGen.get(k) ?? 0) + 1);
+      const existing = windows.get(k);
+      if (existing) {
+        clearTimer(existing);
+        windows.delete(k);
+      }
+    },
+  });
 
   function runPeerFlushSerial(key: string, task: () => Promise<void>): Promise<void> {
     const prev = peerFlushTail.get(key) ?? Promise.resolve();
@@ -619,6 +636,7 @@ export function debounceLayer(
             if (interjectBatch(busyRec as InterjectTarget, pre, logger, w.quoteByMsg, (() => { try { return stickerDirOf(config); } catch { return ''; } })(), {
               enabled: _aggCfg?.enabled === true,
               max: typeof _aggCfg?.max === 'number' ? _aggCfg.max : 4,
+              dataRoot: dataRootOf(config),
             }, {
               rules: (config as { injectRules?: unknown }).injectRules,
               imageHint: (config as { imageHint?: boolean }).imageHint !== false,
@@ -715,8 +733,9 @@ export function debounceLayer(
       : undefined;
     dbg(`flush key=${key} n=${entries.length} sorted-order=[${entries.map(e => JSON.stringify(String(e.msg.content ?? '').slice(0, 24))).join(',')}] hasMention=${hasMention}`);
 
+    const genAtFlush = peerResetGen.get(key) ?? 0;
     await runPeerFlushSerial(key, async () => {
-      if (disposed) return;
+      if (disposed || (peerResetGen.get(key) ?? 0) !== genAtFlush) return;
       // ★ 2026-12-18（PR #155 复审）：全静默批次在取得执行权后、以及慢速附件下载完成后都复查回合忙态，
       //   若期间前序批次或 Web 直发启动了回合（turnActive / turnDispatched），将静默批次重新放回队头等待回合结束，
       //   严守 queue 专注模式语义，不提前通过 agent.inject 泄露给正在运行的回合。
@@ -904,7 +923,7 @@ export function debounceLayer(
           const entryFileJobs: Array<{ mid: string; isCur: boolean; atts: RawAttachment[] }> = [];
           for (const e of entries) {
             const atts = Array.isArray((e.msg as { attachments?: unknown[] }).attachments)
-              ? ((e.msg as { attachments: RawAttachment[] }).attachments).filter((a) => a && a.content_type === 'file' && a.url)
+              ? ((e.msg as { attachments: RawAttachment[] }).attachments).filter((a) => a && a.url && (a.content_type === 'file' || flushPreDownloaded.has(a.url)))
               : [];
             if (atts.length === 0) continue;
             const emid = String(e.msg.messageId ?? '');
@@ -939,9 +958,15 @@ export function debounceLayer(
             if (disposed) return;
             if (curDownloads.length > 0) state.downloadedFiles = curDownloads;
           }
+          if (disposed || (peerResetGen.get(key) ?? 0) !== genAtFlush) return;
           if (requeueSilentIfBusy()) return;
+          const flushInboundResult: { dispatched: boolean; reason?: string } = { dispatched: false };
+          state.qqInboundResult = flushInboundResult;
           logger.debug(`[debounce] flush(group ${gid}) 窗口${entries.length}条/store${storeHist.length}条 → handleInbound`);
           await handleInbound(curMsg, manager, config, logger, state);
+          if (!(flushInboundResult.dispatched || flushInboundResult.reason === 'nothink' || flushInboundResult.reason === 'silent-only')) {
+            for (const ent of entries) { try { ent.onPendingSilentRestore?.(); } catch { /* ignore */ } }
+          }
         } else {
           // 私聊: 无群历史缓冲, 窗口自缓冲 → 文本按序拼接 + 合并附件成一条合成消息
           const textLines = entries
@@ -962,7 +987,7 @@ export function debounceLayer(
           // ★ 2026-12-18（PR #155 复审）：按窗口内实际存在需下载的 file 附件决定是否下载（覆盖全静默与「静默发文件 + 同窗关闭开关发说明」混合批次），
           //   下载无论成败均复查 disposed。
           let downloadedFiles: unknown[] | undefined;
-          const c2cFileAtts = (allAtts as RawAttachment[]).filter((a) => a && a.content_type === 'file' && a.url);
+          const c2cFileAtts = (allAtts as RawAttachment[]).filter((a) => a && a.url && (a.content_type === 'file' || flushPreDownloaded.has(a.url)));
           if (c2cFileAtts.length > 0) {
             try {
               const dl = await downloadWithCache(c2cFileAtts, String(base.messageId ?? 'unknown'));
@@ -972,6 +997,7 @@ export function debounceLayer(
             }
             if (disposed) return;
           }
+          if (disposed || (peerResetGen.get(key) ?? 0) !== genAtFlush) return;
           if (requeueSilentIfBusy()) return;
           const c2cQuote = ((): unknown => {
             if (w.quoteByMsg && w.quoteByMsg.size > 0) {
@@ -982,6 +1008,7 @@ export function debounceLayer(
             }
             return w.quote;
           })();
+          const flushInboundResult: { dispatched: boolean; reason?: string } = { dispatched: false };
           logger.debug(`[debounce] flush(c2c ${String(base.senderId ?? '')}) ${entries.length}条 → handleInbound`);
           await handleInbound(merged, manager, config, logger, {
             aggregated: w.turnDeferred === true,
@@ -990,7 +1017,11 @@ export function debounceLayer(
             ...(hasForceWake ? { qqInboundForceWake: true } : {}),
             ...(allSilentOnly ? { qqInboundSilentOnly: true } : {}),
             ...(silentOnlyReason ? { qqInboundSilentOnlyReason: silentOnlyReason } : {}),
+            qqInboundResult: flushInboundResult,
           });
+          if (!(flushInboundResult.dispatched || flushInboundResult.reason === 'nothink' || flushInboundResult.reason === 'silent-only')) {
+            for (const ent of entries) { try { ent.onPendingSilentRestore?.(); } catch { /* ignore */ } }
+          }
         }
       } catch (err) {
         logger.error(`[debounce] flush 失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -1255,6 +1286,9 @@ export function debounceLayer(
       silentOnly: (ctx.state as { qqInboundSilentOnly?: unknown } | undefined)?.qqInboundSilentOnly === true,
       silentOnlyReason: typeof (ctx.state as { qqInboundSilentOnlyReason?: unknown } | undefined)?.qqInboundSilentOnlyReason === 'string'
         ? (ctx.state as { qqInboundSilentOnlyReason: string }).qqInboundSilentOnlyReason
+        : undefined,
+      onPendingSilentRestore: typeof (ctx.state as { qqOnPendingSilentRestore?: unknown } | undefined)?.qqOnPendingSilentRestore === 'function'
+        ? (ctx.state as { qqOnPendingSilentRestore: () => void }).qqOnPendingSilentRestore
         : undefined,
     });
     // 若上游（如官方 IM 媒体落盘器）已在 state.downloadedFiles 中完成非图片文件落盘，注入窗口缓存供 flush 直接复用

@@ -14,7 +14,7 @@
  *   改为随图附一句文字说明，模型照样知道每格是谁发的。
  */
 import { existsSync, readFileSync, writeFileSync, openSync, readSync, closeSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 let jimpMod;
 async function loadJimp() {
     if (jimpMod)
@@ -120,19 +120,58 @@ export function isOurAttachment(id, dataRoot) {
             return true;
     return false;
 }
+/** 生成按数据根隔离的图片聚合缓冲键，防止多实例共用同一 groupId 串图 */
+export function aggKeyOf(dataRoot, scope, peerId) {
+    const dr = String(dataRoot ?? '').trim();
+    return dr ? `${resolve(dr)}::${scope}:${peerId}` : `${scope}:${peerId}`;
+}
 let probeImageInput;
 let saveImage;
-/** bootstrap 装配期注入（每次启动覆盖一次，幂等） */
-export function setImageAggregateHooks(hooks) {
+const hooksByDataRoot = new Map();
+/** bootstrap / runner 装配期注入（传 dataRoot 时按实例隔离，互不覆盖） */
+export function setImageAggregateHooks(hooks, dataRoot) {
+    if (dataRoot && String(dataRoot).trim()) {
+        const key = resolve(dataRoot);
+        const prev = hooksByDataRoot.get(key) ?? {};
+        hooksByDataRoot.set(key, {
+            probeImageInput: hooks.probeImageInput ?? prev.probeImageInput,
+            saveImage: hooks.saveImage ?? prev.saveImage,
+        });
+        if (!probeImageInput && hooks.probeImageInput)
+            probeImageInput = hooks.probeImageInput;
+        if (!saveImage && hooks.saveImage)
+            saveImage = hooks.saveImage;
+        return;
+    }
     if (hooks.probeImageInput)
         probeImageInput = hooks.probeImageInput;
     if (hooks.saveImage)
         saveImage = hooks.saveImage;
 }
-/** 仅单测用：还原全局宿主钩子，避免用例间串味 */
+/** 实例卸载时回收本实例的图片聚合钩子 */
+export function clearImageAggregateHooks(dataRoot) {
+    if (!dataRoot)
+        return;
+    hooksByDataRoot.delete(resolve(dataRoot));
+}
+function resolveHooks(dataRoot) {
+    const dr = String(dataRoot ?? '').trim();
+    if (dr) {
+        const scoped = hooksByDataRoot.get(resolve(dr));
+        if (scoped) {
+            return {
+                probe: scoped.probeImageInput ?? probeImageInput,
+                save: scoped.saveImage ?? saveImage,
+            };
+        }
+    }
+    return { probe: probeImageInput, save: saveImage };
+}
+/** 仅单测用：还原全局与实例级宿主钩子，避免用例间串味 */
 export function resetImageAggregateHooksForTest() {
     probeImageInput = undefined;
     saveImage = undefined;
+    hooksByDataRoot.clear();
 }
 /** 取某会话的缓冲（没有就建） */
 function bufferOf(key) {
@@ -274,11 +313,12 @@ function senderLegend(items) {
  * - 调用方确认消息写入/入队成功后调 `commit()` 提交 `sent = true`；
  * - 若写入失败则调 `release()` 释放占用，使图片可供下一次尝试。
  */
-export async function prepareAggregateBlocks(key, agent, logger) {
+export async function prepareAggregateBlocks(key, agent, logger, dataRoot) {
     const items = pendingAggImages(key);
     if (items.length === 0)
         return undefined;
-    if (!probeImageInput || !saveImage) {
+    const { probe, save } = resolveHooks(dataRoot);
+    if (!probe || !save) {
         logger?.debug?.('[图片聚合] 宿主钩子没注入（没重启 dsh？），跳过');
         return undefined;
     }
@@ -293,7 +333,7 @@ export async function prepareAggregateBlocks(key, agent, logger) {
     };
     let capable;
     try {
-        capable = await probeImageInput(agent);
+        capable = await probe(agent);
     }
     catch (e) {
         releaseAll();
@@ -315,7 +355,7 @@ export async function prepareAggregateBlocks(key, agent, logger) {
                 return undefined;
             }
             const mt = mediaTypeOf(one.path);
-            const saved = await saveImage(new Uint8Array(buf), mt);
+            const saved = await save(new Uint8Array(buf), mt, dataRoot);
             if (!saved || !saved.attachment) {
                 releaseAll();
                 return undefined;
@@ -363,7 +403,7 @@ export async function prepareAggregateBlocks(key, agent, logger) {
     }
     let saved;
     try {
-        saved = await saveImage(stitched.data, 'image/jpeg');
+        saved = await save(stitched.data, 'image/jpeg', dataRoot);
     }
     catch (e) {
         releaseAll();
@@ -405,8 +445,8 @@ export async function prepareAggregateBlocks(key, agent, logger) {
         },
     };
 }
-export async function buildAggregateBlocks(key, agent, logger) {
-    const prep = await prepareAggregateBlocks(key, agent, logger);
+export async function buildAggregateBlocks(key, agent, logger, dataRoot) {
+    const prep = await prepareAggregateBlocks(key, agent, logger, dataRoot);
     if (!prep)
         return undefined;
     prep.commit();

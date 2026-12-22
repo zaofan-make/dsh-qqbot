@@ -12,7 +12,7 @@ import type { ContentBlock } from '@deepseek-ai/dsh-llm';
 import { captureSegment } from '../features/segment-ledger.js';
 // ★ 2026-11-30：唤醒前挂点（`onWake` / phase='wakeStart'）—— 与出站 `turnEnd` 对称的第三阶段
 import { runWakeHooks, type WakeOrigin } from '../features/ext-inbound.js';
-import { peerOfMessage } from '../shared/peer-key.js';
+import { peerOfMessage, type PeerKeySource } from '../shared/peer-key.js';
 import { exportLinksForMessage, extractUrls } from '../features/msg-history.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { createHash } from 'node:crypto';
@@ -37,7 +37,7 @@ import { registerMsgIndex } from './msg-index.js';
 import { createValueScorer, appendScoreLog, OTHER_MENTION_PENALTY } from '../features/value-score.js';
 import { getStickerStore, computeDHash } from '../features/sticker-store.js';
 import { lookupImagePath, rememberImagePath } from '../features/image-path-cache.js';
-import { pushAggImage, buildAggregateBlocks, prepareAggregateBlocks } from '../features/image-aggregate.js';
+import { aggKeyOf, pendingAggImages, pushAggImage, buildAggregateBlocks, prepareAggregateBlocks } from '../features/image-aggregate.js';
 import { noteSegmentScore } from '../features/segment-score.js';
 import { extractFaceImageUrls, slimQuoteText } from './quote-text.js';
 import { lookupMsgContent, rememberMsgContent } from './msg-content-cache.js';
@@ -498,11 +498,11 @@ export async function handleInbound(
   //   这一步**只入缓冲**，不碰消息；真正拼图+注入在"确定要唤醒"之后（见 followup 前那段）。
   try {
     if (config.imageAggregate?.enabled === true) {
-      const _aggKey = `${scope}:${peerId}`;
+      const _dataRoot = dataRootOf(config);
+      const _aggKey = aggKeyOf(_dataRoot, scope, peerId);
       const _aggMax = typeof config.imageAggregate.max === 'number' ? config.imageAggregate.max : 4;
       const _aggSender = String(msg.senderName || msg.senderId || '某人');
       const _stickerDir = stickerDirOf(config);
-      const _dataRoot = dataRootOf(config);
       // ★ 2026-12-18（PR #155 安全加固 CWE-73）：严禁把群聊正文手打的任意本机路径当作图片附件读取。
       //   仅允许指向本机器人受控媒体目录（表情包图库 / .qqbot/attachments）或本次下载表里的真实落盘路径。
       const _trustedRoots: string[] = [];
@@ -1364,7 +1364,10 @@ export async function handleInbound(
     let releaseAggImages: (() => void) | undefined;
     try {
       if (config.imageAggregate?.enabled === true) {
-        const prep = await prepareAggregateBlocks(`${scope}:${peerId}`, record.agent, logger);
+        const _drAgg = dataRootOf(config);
+        const _scopedAggKey = aggKeyOf(_drAgg, scope, peerId);
+        const _effectiveAggKey = pendingAggImages(_scopedAggKey).length > 0 ? _scopedAggKey : `${scope}:${peerId}`;
+        const prep = await prepareAggregateBlocks(_effectiveAggKey, record.agent, logger, _drAgg);
         if (prep && prep.blocks.length > 0) {
           const prev = (message as unknown as { content?: ContentBlock[] }).content ?? content;
           message = createUserMessage({ content: [...prev, ...prep.blocks], source: { kind: 'user' as const } });
@@ -1471,12 +1474,19 @@ export async function handleInbound(
       //   它还在群历史里，下次真人消息唤醒时由 [历史] 段带入正文。
       if (skipSilentAppend(a, logger, 'nothink')) {
         record.lastInboundAt = Date.now();
+        setInboundResult(false, 'nothink-skipped');
         return;
       }
       try {
         // 🔒 等 LLM 回合结束再 append(主人硬约束 2026-09-09): 回合活跃时严禁 append(拆散 tool_calls 坏记录)
         if (typeof a.whenIdle === 'function') {
           try { await raceWithTimeout(a.whenIdle(), 60_000); } catch { /* 超时/异常放弃写回 */ }
+        }
+        // 二次核验：等 whenIdle 期间若会话已换档/重置仍未落盘 system 头，绝不硬写
+        if (skipSilentAppend(a, logger, 'nothink')) {
+          record.lastInboundAt = Date.now();
+          setInboundResult(false, 'nothink-skipped');
+          return;
         }
         record.lastInboundAt = Date.now();
         const _evB = sess.append('user/message', message, { surfaceOp: 'append' }) as { seq?: number } | undefined;
@@ -1489,84 +1499,15 @@ export async function handleInbound(
         setInboundResult(false, 'nothink');
         return;
       } catch (err) {
-        logger.warn(`[nothink] append 失败, 退回正常 followup: ${err instanceof Error ? err.message : String(err)}`);
-      }
-    } else {
-      logger.warn(`[nothink] 会话无 append 能力, 退回正常 followup: key=${scope}:${peerId}`);
-    }
-    // 无 append 能力 → 兜底照常 followup(保证消息不丢, 但会唤醒; 罕见路径)
-    record.lastInboundAt = Date.now();
-    // ★ 2026-12-06（fork 移植）：判「回合在不在跑」之前先自愈 —— 上一回合的 turn/end 丢了的话，
-    //   turnActive 会一直是真，这条消息就会被当成"插话"塞进一个根本不存在的回合。
-    if (healStuckTurn(record)) {
-      // eslint-disable-next-line no-console
-      try { console.warn('[turn] 卡死标记已自愈 key=' + record.sessionKey + '（turn/end 丢失？）'); } catch { /* ignore */ }
-    }
-    // ★ issue #90：先记下进来时回合是否已在跑 —— 必须在下面置 true 之前，置完就判断不出来了
-    const wasTurnActiveNothink = record.turnActive === true;
-    // 忙回合隔离红线：只要当前已有回合在跑（无论主人或非主人），面板配置任务统一拒绝，避免混入正在执行的回合或错回合排队
-    if ((wasTurnActiveNothink || record.turnDispatched === true) && panelAuth) {
-      setInboundResult(false, isCurrentTurnOwnerOrPanel(record) ? 'busy' : 'busy-non-owner');
-      return;
-    }
-    // ★ 2026-12-06（fork 移植）：置位统一走 markTurnActive —— 它会同时记下 turnActiveAt，
-    //   否则 turn/end 一丢这个标记就永远为真、该会话彻底哑掉（只能重启救）。
-    //   ⚠️ 此处仅预占位 `turnActive`（不写 `turnSenderId`），避免后续 `await callWakeHooks` 期间
-    //      后台唤醒抢跑时误继承尚未发车的主人身份（CodeRabbit 第九轮 Major）。
-    markTurnActive(record, Date.now(), { refresh: !wasTurnActiveNothink });
-    // ★ issue #90：回合进行中 → inject 插进当前回合，不 followup。
-    //   理由：followup 进 next-turn 队列，而宿主 `claim()` 对 next-turn **每次只取 1 条**
-    //   （next-step 才是全取）⇒ 同回合堆多条会被静默挤掉。inject 走的正是 next-step。
-    //   语义对齐本仓库既有正确写法：src/features/qq-user-questions.ts 的「忙 → inject」那一档。
-    // ★ 2026-12-18 主人定：主人在场不限制插话 —— 面板租约回合也不再把群友插话挡到下一回合
-    //   （群友插话不改 turnSenderId / panelTurnAuthorized，回合归属仍是发起人）。
-    if (wasTurnActiveNothink && typeof record.agent.inject === 'function') {
-      if (panelAuth) {
-        setInboundResult(false, isCurrentTurnOwnerOrPanel(record) ? 'busy' : 'busy-non-owner');
+        logger.warn(`[nothink] append 失败（保持静默，不唤醒模型）: ${err instanceof Error ? err.message : String(err)}`);
+        record.lastInboundAt = Date.now();
+        setInboundResult(false, 'nothink-failed');
         return;
       }
-      if (segOwnerOpenid) {
-        // 主人亲自插话进当前回合时允许中途提权（主人在场授意）；非主人插话不改回合归属。
-        record.turnSenderId = segOwnerOpenid;
-      }
-      record.agent.inject(message);
-      setInboundResult(true);
-      logger.debug(`→ inject sent(回合中, nothink 兜底): key=${scope}:${peerId}`);
-      return;
     }
-  // 唤醒 = 这一段结束：先定格快照（含本条）再清空（主人定：唤醒即清空）
-  let segNothink: ReturnType<typeof captureSegment> | undefined;
-  try {
-    segNothink = captureSegment(segKey, {
-      wokeById: String(msg.messageId ?? ''),
-      wokeSenderId: String(msg.senderId ?? ''),
-      ownerOpenid: segOwnerOpenid,
-    });
-  } catch { /* ignore */ }
-  // ★ 2026-11-30：唤醒前那一刻（onWake / phase='wakeStart'）—— 必须早于 followup
-  if (segNothink) {
-    await callWakeHooks({ manager, config, logger, seg: segNothink, scope, peerId, msg, isOwner: !!segOwnerOpenid, path: 'nothink-followup', origin: wakeOriginOf(msg, mwState as Record<string, unknown>) });
-  }
-  // 紧贴 followup 同步绑定身份并置 turnDispatched（中间零 await）：
-  //   · 仅真人消息才绑定发起人；scheduled/synthetic 后台伪入站一律清 undefined（fail-closed）；
-  //   · 面板授权严格在回合启动瞬间决定（中途 interject/inject 永不改写 panelTurnAuthorized）。
-  const hostBusyNothink = record.turnDispatched === true;
-  if (hostBusyNothink && panelAuth) {
-    setInboundResult(false, isCurrentTurnOwnerOrPanel(record) ? 'busy' : 'busy-non-owner');
-    return;
-  }
-  if (!hostBusyNothink) {
-    if (record.sessionId && typeof (manager as { clearWebDirectTurn?: (sid: string) => void }).clearWebDirectTurn === 'function') {
-      (manager as { clearWebDirectTurn: (sid: string) => void }).clearWebDirectTurn(String(record.sessionId));
-    }
-    record.turnSenderId = isHumanInbound ? String(msg.senderId ?? '') : undefined;
-    const startByOwnerNothink = isHumanInbound && ownersWhitelist.includes(String(msg.senderId ?? '').trim());
-    record.panelTurnAuthorized = panelAuth || (hasPanelLeaseLive() && (startByOwnerNothink || segmentHasRecentOwner(segNothink)));
-  }
-  record.agent.followup(message);
-  markTurnDispatched(record, Date.now(), { refresh: !hostBusyNothink });
-  setInboundResult(true);
-    logger.debug(`→ followup sent(nothink 兜底): key=${scope}:${peerId}`);
+    logger.warn(`[nothink] 会话无 append 能力（保持静默，不唤醒模型）: key=${scope}:${peerId}`);
+    record.lastInboundAt = Date.now();
+    setInboundResult(false, 'nothink-unavailable');
     return;
   }
 
@@ -1601,7 +1542,10 @@ export async function handleInbound(
   //   它们没唤醒，塞图纯属白烧 token。
   try {
     if (config.imageAggregate?.enabled === true) {
-      const aggBlocks = await buildAggregateBlocks(`${scope}:${peerId}`, record.agent, logger);
+      const _drAgg = dataRootOf(config);
+      const _scopedAggKey = aggKeyOf(_drAgg, scope, peerId);
+      const _effectiveAggKey = pendingAggImages(_scopedAggKey).length > 0 ? _scopedAggKey : `${scope}:${peerId}`;
+      const aggBlocks = await buildAggregateBlocks(_effectiveAggKey, record.agent, logger, _drAgg);
       if (aggBlocks && aggBlocks.length > 0) {
         const prev = (message as unknown as { content?: ContentBlock[] }).content ?? content;
         message = createUserMessage({ content: [...prev, ...aggBlocks], source: { kind: 'user' as const } });
@@ -1716,7 +1660,8 @@ function assembleAgentBody(
   }
 
   // ⚠️ 2026-10-01: QQ 引用**纯图片**时 msg_elements 给不出图 —— 先用本地台账补一把（见 msg-content-cache.ts）
-  const quotePeer = `${scope}:${scope === 'group' ? (msg.groupOpenid ?? msg.senderId) : msg.senderId}`;
+  const quotePeerInfo = peerOfMessage(msg as unknown as PeerKeySource);
+  const quotePeer = `${quotePeerInfo.scope}:${quotePeerInfo.peerId}`;
   const quote = enrichQuoteFromCache(state.quote, dataRoot, quotePeer);
   let quotePart = buildQuotePart(quote, stickerDir);
   // 引用消息(2026-09-13): SDK 中间件没解析出 quote 时, 自己从 103/msg_elements 提取被引用原文
@@ -2199,7 +2144,8 @@ function trimQuoteBlock(quotePart: string, dataRoot: string, msg: ProcessedMessa
   const textPart = allLines.filter((l) => !QUOTE_ATT_LINE_RE.test(l.trim())).join('\n').trim();
   // 文字部分没超长 → 整块原样返回（附件行照旧留着，也不必打"已缓存"提示）
   if (textPart.length <= QUOTE_KEEP) return quotePart;
-  const key = `${msg.kind === 'group' ? 'group' : 'c2c'}:${(msg.kind === 'group' ? msg.groupOpenid : undefined) ?? msg.senderId}`;
+  const qPeer = peerOfMessage(msg as unknown as PeerKeySource);
+  const key = `${qPeer.scope}:${qPeer.peerId}`;
   try {
     const hit = pushQuote(dataRoot, key, full, msg.senderName);
     const head = [textPart.slice(0, QUOTE_KEEP).replace(/\s+/g, ' '), ...attLines].filter(Boolean).join('\n');
@@ -2641,8 +2587,13 @@ function buildDynamicCtx(msg: ProcessedMessage, downloaded: DownloadedFile[]): s
     //   ① AI 要看图直接读盘, 不用再下载(QQ 的临时 URL 又长又会过期);
     //   ② URL 那串 fileid/rkey 很长, 换成本地路径 token 也短。
     //   没落盘(采集关闭 / 下载失败 / 超预算还没回来) → 老老实实回退原始 URL。
+    //   2026-12-22（官方 IM P1）：语音/视频若已由上游媒体落盘器写入 downloadedFiles，同样优先给本地路径。
     const localImg = kind === 'image' ? lookupImagePath(att.url) : undefined;
-    lines.push(`- ${mediaKindLabel(kind)}: ${head}→ ${localImg ?? att.url}`);
+    const localMedia = kind !== 'image'
+      ? (downloaded.find((x) => x.downloaded !== false && x.url && x.url === att.url)
+        ?? downloaded.find((x) => x.downloaded !== false && !x.url && x.filename === att.filename))?.displayPath
+      : undefined;
+    lines.push(`- ${mediaKindLabel(kind)}: ${head}→ ${localImg ?? localMedia ?? att.url}`);
   }
 
   if (lines.length === 0) return '';

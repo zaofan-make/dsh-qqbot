@@ -29,7 +29,9 @@ import { loadExtensionCommands } from '../features/extension-store.js';
 import { publishCommandCatalog } from '../features/panel-manager.js';
 import { registerExtCommandReloader, registerExtInboundReloader, type ExtCommandReloadResult } from '../features/ext-reload.js';
 import {
+  clearInboundWakeRunner,
   configureInboundWakeRunner,
+  disposeInboundExtensions,
   loadInboundExtensions,
   runEarlyInboundExtensions,
   runInboundExtensions,
@@ -160,6 +162,29 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
     pendingSilentByPeer.set(peerKey, list);
   };
 
+  /** 原子取出本会话暂存队列（避免同防抖窗内多条消息重复拼入）；若未实际送达则由 restorePendingSilent 归还队头 */
+  const takePendingSilent = (peerKey: string): string[] => {
+    const list = pendingSilentByPeer.get(peerKey);
+    if (!list || list.length === 0) return [];
+    const taken = list.splice(0, list.length);
+    pendingSilentByPeer.delete(peerKey);
+    return taken;
+  };
+
+  const restorePendingSilent = (peerKey: string, lines: string[]): void => {
+    if (!lines || lines.length === 0) return;
+    if (!pendingSilentByPeer.has(peerKey) && pendingSilentByPeer.size >= MAX_PENDING_SILENT_PEERS) {
+      const oldest = pendingSilentByPeer.keys().next().value;
+      if (oldest !== undefined) pendingSilentByPeer.delete(oldest);
+    }
+    const cur = pendingSilentByPeer.get(peerKey) ?? [];
+    const merged = [...lines, ...cur];
+    if (merged.length > MAX_PENDING_SILENT_PER_PEER) {
+      merged.splice(0, merged.length - MAX_PENDING_SILENT_PER_PEER);
+    }
+    pendingSilentByPeer.set(peerKey, merged);
+  };
+
   const rebuildCommandTable = async (): Promise<ExtCommandReloadResult> => {
     const dr = dataRootOf(config);
     const ext = await loadExtensionCommands(dr, logger);
@@ -202,7 +227,9 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
     if (!cleaned.startsWith('/')) return null;
     const m = /^(\S+)/.exec(cleaned.slice(1));
     if (!m) return null;
-    const name = String(m[1]).toLowerCase();
+    const rawName = String(m[1]).toLowerCase();
+    // 兼容 Telegram `/cmd@bot_username` 格式：剥离 @bot 后缀再匹配命令表
+    const name = rawName.replace(/@[^@\s]+$/, '');
     if (name === 'stop' || name === 'bot-stop' || name === 'im-send-file' || name === 'help' || name === 'status' || name === 'new') {
       return name;
     }
@@ -255,7 +282,15 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
   };
 
   // 构建共享中间件实例（debounceLayer 在构建期只建一次，持有所属窗口与 timer）
-  const debounceMw = debounceLayer(config, manager, logger, lastDispatchAt, (fn) => cleanupFns.push(fn));
+  let clearDebouncePeer: ((key: string) => void) | undefined;
+  const debounceMw = debounceLayer(
+    config,
+    manager,
+    logger,
+    lastDispatchAt,
+    (fn) => cleanupFns.push(fn),
+    (ctrl) => { clearDebouncePeer = ctrl.clearPeer; },
+  );
   const attributionMw = attributionLedger(config, logger);
   const historyRecMw = historyRecorder(config, logger);
   const mediaHistoryMw = mediaHistoryBuffer({
@@ -298,13 +333,16 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
 
       try {
         await rebuildCommandTable();
+        if (disposed) return;
         registerExtCommandReloader(dr, rebuildCommandTable);
       } catch (err) {
         logger.warn?.(`[im-bridge] 命令表初始化失败(不影响主链): ${err instanceof Error ? err.message : String(err)}`);
       }
+      if (disposed) return;
 
       try {
         await reloadInboundExtensions();
+        if (disposed) return;
         registerExtInboundReloader(dr, async () => {
           const r = await reloadInboundExtensions();
           return { count: r.total, names: r.extensions.map((e) => e.name) };
@@ -316,6 +354,7 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
       } catch (err) {
         logger.warn?.(`[im-bridge] 入站扩展初始化失败(不影响主链): ${err instanceof Error ? err.message : String(err)}`);
       }
+      if (disposed) return;
 
       try {
         configureOutboundExtensions({
@@ -327,12 +366,14 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
         });
         installOutboundApi();
         const ro = await reloadOutboundExtensions(dr);
+        if (disposed) return;
         if (ro.total > 0) {
           logger.info?.(`[im-bridge][ext-outbound] 启动装载 ${ro.total} 个出站扩展(${satoriId}): ${ro.extensions.map((e) => e.name).join(', ')}`);
         }
       } catch (err) {
         logger.warn?.(`[im-bridge][ext-outbound] 启动装载失败(不影响出站): ${err instanceof Error ? err.message : String(err)}`);
       }
+      if (disposed) return;
 
       initialized = true;
     })();
@@ -369,12 +410,21 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
     const sessionKey = manager.sessionKeyForPeer(env.scope, env.peerId);
 
     // 1. 本地落盘官方 IM 入站媒体（图片 → StickerStore / 受控附件 + image-path-cache；文件 → downloadedFiles）
-    const { attachments, downloadedFiles } = await materializeOfficialMedia(env, getIm(), config, logger);
+    //    未 @ 群聊且将被 @ 门控拦截时，提前跳过大文件/非必要媒体拉取（若后续 onInbound 扩展 forceWake 再惰性补拉）
+    const isUnmentionedGroup = env.scope === 'group' && config.requireMention !== false && !env.wasMentioned;
+    const needPreGateImage = Boolean(config.sticker?.collectEnabled || config.imageAggregate?.enabled);
+    const skippedNonImagePreGate = isUnmentionedGroup;
+    const skippedImagePreGate = isUnmentionedGroup && !needPreGateImage;
+    const { attachments, downloadedFiles } = await materializeOfficialMedia(env, getIm(), config, logger, {
+      skipNonImageDownload: skippedNonImagePreGate,
+      skipImageDownload: skippedImagePreGate,
+    });
     if (disposed) return { handled: false, reason: 'disposed' };
 
     const inboundResult: { dispatched: boolean; reason?: string } = { dispatched: false };
     let outcome: { handled: boolean; reason?: string } = { handled: true, reason: 'dispatched' };
     let stopReason: string | undefined;
+    const origStrippedText = stripLeadingMentions(env.text);
 
     const mCtx = {
       message: {
@@ -400,6 +450,8 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
       log: logger,
       receivedAt: Date.now(),
       state: {
+        // 从 Step 1 就初始化 mention，确保 onInbound 扩展（Step 3）与 mediaHistoryMw（Step 4）都能准确读到 @ 状态
+        mention: { wasMentioned: env.wasMentioned },
         ...(env.quote ? {
           quote: {
             refKey: env.quote.key,
@@ -444,12 +496,41 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
 
       // 6. 官方 IM 群聊 @ 门控（保留 forceWake 豁免；过门控后才刷新 lastMessageKey）
       async (c, next) => {
-        const st = c.state as { mention?: { wasMentioned?: boolean }; qqInboundForceWake?: boolean };
-        st.mention = { wasMentioned: env.wasMentioned };
+        const st = c.state as {
+          mention?: { wasMentioned?: boolean };
+          qqInboundForceWake?: boolean;
+          downloadedFiles?: unknown[];
+        };
+        if (!st.mention) st.mention = { wasMentioned: env.wasMentioned };
         const forceWake = st.qqInboundForceWake === true;
         if (env.scope === 'group' && config.requireMention !== false && !forceWake && !env.wasMentioned) {
           outcome = { handled: true, reason: 'group-unmentioned' };
           return;
+        }
+        // 若此前因未 @ 跳过了媒体下载、但被 onInbound 扩展 forceWake 放行，此处惰性补拉完整媒体
+        if (forceWake && (skippedNonImagePreGate || skippedImagePreGate) && env.media.length > 0) {
+          const lazyMedia = await materializeOfficialMedia(env, getIm(), config, logger, {
+            skipImageDownload: !skippedImagePreGate,
+            skipNonImageDownload: !skippedNonImagePreGate,
+          });
+          if (disposed) {
+            outcome = { handled: false, reason: 'disposed' };
+            return;
+          }
+          if (lazyMedia.attachments.length > 0) {
+            const prevAtts = Array.isArray((c.message as { attachments?: Array<{ url?: string; size?: number }> }).attachments)
+              ? (c.message as { attachments: Array<{ url?: string; size?: number }> }).attachments
+              : [];
+            const prevByUrl = new Map(prevAtts.filter((a) => a?.url).map((a) => [a.url!, a]));
+            (c.message as { attachments?: unknown[] }).attachments = lazyMedia.attachments.map((la) => {
+              const prev = la.url ? prevByUrl.get(la.url) : undefined;
+              return (la.size === 0 && prev && (prev.size ?? 0) > 0) ? prev : la;
+            });
+          }
+          if (lazyMedia.downloadedFiles.length > 0) {
+            const curDl = Array.isArray(st.downloadedFiles) ? st.downloadedFiles : [];
+            st.downloadedFiles = [...curDl, ...lazyMedia.downloadedFiles];
+          }
         }
         sender.rememberInboundContext(env, { updateLastMessage: true });
         await next();
@@ -474,8 +555,8 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
         const isCmd = content0.startsWith('/');
 
         // 若处于 nothink 且非斜杠命令：先确保不因冷会话/缺 append 能力而退回 followup 唤醒模型！
-        //   - 若会话具备 append 能力且已写受保护 system/message 头 → 交 debounceMw → handleInbound 执行安全静默 append；
-        //   - 否则（冷会话或无 append 能力）→ 暂存到 pendingSilentByPeer 并返回 handled: true 阻断官方连接器抢答。
+        //   - 若会话具备 append 能力且已写受保护 system/message 头 → 取出冷转热暂存前缀后交 debounceMw → handleInbound 静默 append；
+        //   - 否则（冷会话或 append 失败）→ 保留原暂存并将本条也入队，返回 handled: true 阻断官方连接器抢答。
         if (outMode === 'nothink' && !isCmd) {
           const rec = manager.findByPeer(env.scope, env.peerId)
             ?? await manager.getOrCreate(env.scope, env.peerId, env.senderId, replyTarget);
@@ -487,12 +568,18 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
             outcome = { handled: true, reason: 'nothink-queued' };
             return;
           }
+          const takenSilent = takePendingSilent(peerKey);
+          if (takenSilent.length > 0) {
+            const curTxt = String((c.message as { content?: string }).content ?? '');
+            const prefix = ['[先前静默暂存消息（未唤醒期间）]', ...takenSilent].join('\n');
+            (c.message as { content?: string }).content = curTxt ? `${prefix}\n\n${curTxt}` : prefix;
+          }
           await debounceMw(c, next);
           if (inboundResult.reason === 'nothink') {
-            pendingSilentByPeer.delete(peerKey);
             state.committed = true;
             outcome = { handled: true, reason: 'nothink' };
           } else {
+            restorePendingSilent(peerKey, takenSilent);
             enqueuePendingSilent(peerKey, env);
             state.committed = true;
             outcome = { handled: true, reason: 'nothink-queued' };
@@ -500,12 +587,20 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
           return;
         }
 
-        // 正常模式：若本会话有冷会话 nothink 期间暂存的未写入摘要，拼在正文前一起带入上下文
-        const pendingLines = pendingSilentByPeer.get(peerKey);
-        if (!isCmd && pendingLines && pendingLines.length > 0) {
+        // 正常模式：若本会话有冷会话 nothink 期间暂存的未写入摘要，原子取出拼在正文前一起带入上下文；
+        // 仅在实际送达 handleInbound（dispatched / nothink / silent-only）后才算消费，若被冷却/低分门控拦截则归还队头！
+        const takenSilent = !isCmd ? takePendingSilent(peerKey) : [];
+        let restoredSilent = false;
+        const restoreTakenSilent = (): void => {
+          if (restoredSilent || takenSilent.length === 0) return;
+          restoredSilent = true;
+          restorePendingSilent(peerKey, takenSilent);
+        };
+        if (takenSilent.length > 0) {
           const curTxt = String((c.message as { content?: string }).content ?? '');
-          const prefix = ['[先前静默暂存消息（未唤醒期间）]', ...pendingLines].join('\n');
+          const prefix = ['[先前静默暂存消息（未唤醒期间）]', ...takenSilent].join('\n');
           (c.message as { content?: string }).content = curTxt ? `${prefix}\n\n${curTxt}` : prefix;
+          (c.state as Record<string, unknown>).qqOnPendingSilentRestore = restoreTakenSilent;
         }
 
         let passedThrough = false;
@@ -514,10 +609,14 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
           await next();
         });
         if (!passedThrough) {
-          // 已被 debounce 收入窗口（延迟聚合派发）
-          if (pendingLines && pendingLines.length > 0) pendingSilentByPeer.delete(peerKey);
+          // 已被 debounce 收入窗口（延迟聚合派发；若 flush 后被门控拒收会通过 qqOnPendingSilentRestore 归还暂存）
           state.committed = true;
           outcome = { handled: true, reason: 'debounced' };
+        } else if (
+          takenSilent.length > 0
+          && !(inboundResult.dispatched || inboundResult.reason === 'nothink' || inboundResult.reason === 'silent-only')
+        ) {
+          restoreTakenSilent();
         }
       },
 
@@ -525,10 +624,14 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
       async (c, next) => {
         const rawText = stripLeadingMentions(String((c.message as { content?: string }).content ?? ''));
         const cleaned = rawText.replace(/<@!?[^>]+>\s*/g, '').trim();
-        const cmdNameFromEnv = env.command?.name ? String(env.command.name).trim().toLowerCase() : '';
+        const wasRewritten = rawText !== origStrippedText;
+        const cmdNameFromEnv = !wasRewritten && env.command?.name ? String(env.command.name).trim().toLowerCase() : '';
         const match = cleaned.startsWith('/') ? /^(\S+)(?:\s+([\s\S]*))?$/.exec(cleaned.slice(1)) : null;
-        const name = (match ? String(match[1]).toLowerCase() : '') || cmdNameFromEnv;
-        const rawInput = (match ? String(match[2] ?? '').trim() : '') || String(env.command?.rawInput ?? '').trim();
+        const rawName = (match ? String(match[1]).toLowerCase() : '') || cmdNameFromEnv;
+        // 兼容 Telegram `/cmd@bot_username` 格式
+        const name = rawName.replace(/@[^@\s]+$/, '');
+        const rawInput = (match ? String(match[2] ?? '').trim() : '')
+          || (!wasRewritten ? String(env.command?.rawInput ?? '').trim() : '');
 
         if (!name) {
           await next();
@@ -598,6 +701,7 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
             return;
           }
           pendingSilentByPeer.delete(peerKey);
+          clearDebouncePeer?.(peerKey);
           state.committed = true;
           const nextSid = manager.getActiveSessionId(env.scope, env.peerId) ?? '';
           await sender.sendMarkdown(
@@ -608,10 +712,10 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
           return;
         }
 
-        // 9d. /stop / /bot-stop：中止当前生成回合
+        // 9d. /stop / /bot-stop：中止当前生成回合（仅当回合活跃/在途时才调 cancel）
         if (name === 'stop' || name === 'bot-stop') {
           const rec = manager.findByPeer(env.scope, env.peerId);
-          if (rec?.agent && typeof rec.agent.cancel === 'function') {
+          if (rec && (rec.turnActive === true || rec.turnDispatched === true) && rec.agent && typeof rec.agent.cancel === 'function') {
             rec.agent.cancel({ kind: 'user' });
             state.committed = true;
             await sender.sendMarkdown(replyTarget, '已停止当前回复。');
@@ -749,9 +853,24 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
           handlerArg.caps = capsForCmd;
         }
 
+        const prevSid = manager.getActiveSessionId(env.scope, env.peerId);
         try {
           const result = await cmd.handler(handlerArg as never);
           state.committed = true;
+          const nextSid = manager.getActiveSessionId(env.scope, env.peerId);
+          const isResetCmd = name === 'new' || name === 'bot-new' || name === 'reset' || name === 'bot-reset' || name === 'bot-clear';
+          if (isResetCmd) {
+            const resText = typeof result === 'string'
+              ? result
+              : (typeof result === 'object' && result !== null && typeof (result as { content?: string }).content === 'string'
+                ? (result as { content: string }).content
+                : '');
+            const looksFailed = /失败|错误|无权限|无法|拒绝/.test(resText);
+            if (nextSid !== prevSid || !looksFailed) {
+              pendingSilentByPeer.delete(peerKey);
+              clearDebouncePeer?.(peerKey);
+            }
+          }
           try {
             const wk = (result as { wake?: { content?: string; senderName?: string } } | null)?.wake;
             const wText = typeof wk?.content === 'string' ? wk.content.trim() : '';
@@ -760,7 +879,6 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
             }
           } catch { /* ignore */ }
           await sendCmdResult(replyTarget, result);
-          if (name === 'new' || name === 'reset') pendingSilentByPeer.delete(peerKey);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           logger.error?.(`[im-bridge] command "${name}" threw: ${msg}`);
@@ -769,12 +887,8 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
         outcome = { handled: true, reason: `command:${name}` };
       },
 
-      // 10. 群冷却调度（兜底 debounce 关闭或 @ 秒回直放路径，带未回复自动回滚 qqCooldownRollback）
+      // 10. 冷却调度（群聊 freeIntervalSec/mentionIntervalSec + 私聊 directIntervalSec；带未回复自动回滚 qqCooldownRollback）
       async (c, next) => {
-        if (env.scope !== 'group') {
-          await next();
-          return;
-        }
         const st = c.state as {
           mention?: { wasMentioned?: boolean };
           qqInboundForceWake?: boolean;
@@ -782,6 +896,30 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
           batchDispatch?: boolean;
         };
         if (st.qqInboundForceWake === true) {
+          await next();
+          return;
+        }
+        if (env.scope === 'c2c') {
+          const directSec = Number((config.behavior as { directIntervalSec?: unknown }).directIntervalSec ?? 0);
+          if (!(directSec > 0)) {
+            await next();
+            return;
+          }
+          const c2cKey = `c2c:${env.peerId}`;
+          const now = Date.now();
+          const prev = lastDispatchAt.get(c2cKey);
+          if (now - (prev ?? 0) < directSec * 1000) {
+            outcome = { handled: true, reason: 'c2c-cooldown' };
+            return;
+          }
+          lastDispatchAt.set(c2cKey, now);
+          st.qqCooldownRollback = {
+            prev,
+            restore: () => {
+              if (prev === undefined) lastDispatchAt.delete(c2cKey);
+              else lastDispatchAt.set(c2cKey, prev);
+            },
+          };
           await next();
           return;
         }
@@ -818,9 +956,6 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
           return;
         }
         await handleInbound(c.message, manager, config, logger, c.state as Record<string, unknown>);
-        if (inboundResult.dispatched || inboundResult.reason === 'nothink' || inboundResult.reason === 'silent-only') {
-          pendingSilentByPeer.delete(peerKey);
-        }
         state.committed = true;
         outcome = { handled: true, reason: inboundResult.reason || 'dispatched' };
       },
@@ -839,6 +974,11 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
     dispose: () => {
       if (disposed) return;
       disposed = true;
+      const dr = dataRootOf(config);
+      try { registerExtCommandReloader(dr, undefined); } catch { /* ignore */ }
+      try { registerExtInboundReloader(dr, undefined); } catch { /* ignore */ }
+      try { clearInboundWakeRunner(config); } catch { /* ignore */ }
+      try { void disposeInboundExtensions(logger, dr).catch(() => {}); } catch { /* ignore */ }
       for (const fn of cleanupFns.splice(0)) {
         try { fn(); } catch { /* ignore */ }
       }
