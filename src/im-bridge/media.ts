@@ -445,11 +445,16 @@ function decodeInlineDataUrl(src: string): { buf: Buffer; mime?: string } | unde
   }
 }
 
-async function writeAtomicFile(dest: string, buf: Buffer): Promise<void> {
+async function writeAtomicFile(dest: string, buf: Buffer, signal?: AbortSignal): Promise<boolean> {
   const tmp = join(dirname(dest), `.tmp-${Date.now()}-${randomBytes(3).toString('hex')}-${basename(dest)}`);
   try {
     await writeFile(tmp, buf);
+    if (signal?.aborted) {
+      try { await unlink(tmp); } catch { /* ignore */ }
+      return false;
+    }
     await rename(tmp, dest);
+    return true;
   } catch (err) {
     try { await unlink(tmp); } catch { /* ignore */ }
     throw err;
@@ -802,7 +807,8 @@ export async function downloadOfficialImMedia(
     const filename = basename(diskHit.localPath).slice(filePrefix.length) || basename(diskHit.localPath);
     // 磁盘命中必须重验前 16 字节真实魔数，不盲信文件名后缀；未通过图片魔数校验的伪造图片后缀一律回落 application/octet-stream
     const sniffed = sniffImageFileHeader(diskHit.localPath);
-    const isVerifiedImage = Boolean(sniffed);
+    // 沿用原有 10 MiB 图片落盘/聚合上限：超过 MAX_IMAGE_BYTES 的巨图仍可供工具返回本地路径，但不自动登记进图片聚合索引
+    const isVerifiedImage = Boolean(sniffed) && diskHit.bytes <= MAX_IMAGE_BYTES;
     const guessedMime = mimeFromFilename(filename);
     const mime = sniffed?.mime ?? (guessedMime.startsWith('image/') ? 'application/octet-stream' : guessedMime);
     if (isVerifiedImage) {
@@ -846,8 +852,11 @@ export async function downloadOfficialImMedia(
         if (settled) return;
         settled = true;
         entry.waiters = Math.max(0, entry.waiters - 1);
-        // 仅当全部等待者均取消时才中止底层共享读取，避免取消一个调用打断其他并发等待者
-        if (entry.waiters === 0) entry.ac.abort();
+        // 仅当全部等待者均取消时才中止底层共享读取并立即移出在途表，防止后续新重试加入已中止任务
+        if (entry.waiters === 0) {
+          entry.ac.abort();
+          if (onDemandInflight.get(cacheKey) === entry) onDemandInflight.delete(cacheKey);
+        }
         resolve({ ok: false, ref, error: '下载已取消' });
       };
       if (callerSignal.aborted) {
@@ -866,16 +875,20 @@ export async function downloadOfficialImMedia(
   };
 
   const pending = onDemandInflight.get(cacheKey);
-  if (pending) return awaitWithCallerSignal(pending);
+  if (pending && !pending.ac.signal.aborted) return awaitWithCallerSignal(pending);
 
   const ac = new AbortController();
   const entry: InflightDownloadEntry = {
     ac,
     waiters: 0,
-    promise: (async (): Promise<DownloadOfficialImMediaResult> => {
+    promise: undefined as unknown as Promise<DownloadOfficialImMediaResult>,
+  };
+  entry.promise = (async (): Promise<DownloadOfficialImMediaResult> => {
       // 确保 onDemandInflight.set(cacheKey, entry) 永远先于 readFile 与 finally.delete 执行，防宿主同步抛错永久卡死在途表
       await Promise.resolve();
       let timer: ReturnType<typeof setTimeout> | undefined;
+      let timedOut = false;
+      const timeoutMsg = `下载超时 (${Math.round(ON_DEMAND_TIMEOUT_MS / 1000)}s)`;
       try {
         if (ac.signal.aborted) {
           return { ok: false, ref, error: '下载已取消' };
@@ -884,15 +897,15 @@ export async function downloadOfficialImMedia(
         void readPromise.catch(() => {});
         const timeoutPromise = new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
+            timedOut = true;
             ac.abort();
-            reject(new Error(`下载超时 (${Math.round(ON_DEMAND_TIMEOUT_MS / 1000)}s)`));
+            reject(new Error(timeoutMsg));
           }, ON_DEMAND_TIMEOUT_MS);
           timer.unref?.();
         });
         const res = await Promise.race([readPromise, timeoutPromise]);
-        if (ac.signal.aborted) {
-          return { ok: false, ref, error: '下载已取消' };
-        }
+        if (timedOut) return { ok: false, ref, error: timeoutMsg };
+        if (ac.signal.aborted) return { ok: false, ref, error: '下载已取消' };
         if (!res) {
           return { ok: false, ref, error: '未找到对应媒体记录（可能已超出官方存储保留期或不属于当前会话）' };
         }
@@ -912,7 +925,8 @@ export async function downloadOfficialImMedia(
 
         const buf = Buffer.from(res.data);
         const sniffed = sniffImageExtAndMime(buf);
-        const isVerifiedImage = Boolean(sniffed);
+        // 沿用 10 MiB 图片自动聚合上限：>10 MiB 但 <=50 MiB 的大图仍允许按需落盘返回，但不登记进自动图片索引
+        const isVerifiedImage = Boolean(sniffed) && buf.length <= MAX_IMAGE_BYTES;
         const mime = sniffed?.mime || String(res.mime ?? res.ref?.mime ?? '').trim() || 'application/octet-stream';
         const inferredExt = sniffed ? `.${sniffed.ext}` : extFromMime(mime);
         // 优先信任连接器返回的真实文件名，缺失时才回退调用方建议名
@@ -944,12 +958,17 @@ export async function downloadOfficialImMedia(
           safeName = `${trimmed || 'file'}${keepExt}`;
         }
 
-        if (ac.signal.aborted) {
-          return { ok: false, ref, error: '下载已取消' };
-        }
+        if (timedOut) return { ok: false, ref, error: timeoutMsg };
+        if (ac.signal.aborted) return { ok: false, ref, error: '下载已取消' };
         mkdirSync(attachDir, { recursive: true });
         const dest = join(attachDir, `${filePrefix}${safeName}`);
-        await writeAtomicFile(dest, buf);
+        const writePromise = writeAtomicFile(dest, buf, ac.signal);
+        void writePromise.catch(() => {});
+        const committed = await Promise.race([writePromise, timeoutPromise]);
+        if (timedOut) return { ok: false, ref, error: timeoutMsg };
+        if (!committed || ac.signal.aborted) {
+          return { ok: false, ref, error: '下载已取消' };
+        }
         void pruneAttachDir(attachDir);
 
         if (isVerifiedImage) {
@@ -979,16 +998,14 @@ export async function downloadOfficialImMedia(
           cached: false,
         };
       } catch (err) {
-        if (ac.signal.aborted && !(err instanceof Error && err.message.startsWith('下载超时'))) {
-          return { ok: false, ref, error: '下载已取消' };
-        }
+        if (timedOut) return { ok: false, ref, error: timeoutMsg };
+        if (ac.signal.aborted) return { ok: false, ref, error: '下载已取消' };
         return { ok: false, ref, error: err instanceof Error ? err.message : String(err) };
       } finally {
         if (timer) clearTimeout(timer);
-        onDemandInflight.delete(cacheKey);
+        if (onDemandInflight.get(cacheKey) === entry) onDemandInflight.delete(cacheKey);
       }
-    })(),
-  };
+    })();
 
   onDemandInflight.set(cacheKey, entry);
   return awaitWithCallerSignal(entry);

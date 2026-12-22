@@ -3054,11 +3054,16 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
     expect(resB.ok).toBe(true);
     expect(slowRead).toHaveBeenCalledTimes(1);
 
-    // 单独等待者取消 → 立即中止底层 readFile 的 AbortSignal
+    // 单独等待者取消 → 立即中止底层 readFile 且立刻重试时不复用已中止任务、独立发起新读取并成功
+    let singleCalls = 0;
     let singleInnerSig: AbortSignal | undefined;
     const singleRead = vi.fn((_ck: string, _id: string, sig?: AbortSignal) => {
-      singleInnerSig = sig;
-      return new Promise<{ data: Uint8Array; mime: string }>(() => {});
+      singleCalls += 1;
+      if (singleCalls === 1) {
+        singleInnerSig = sig;
+        return new Promise<{ data: Uint8Array; mime: string }>(() => {});
+      }
+      return Promise.resolve({ data: new Uint8Array(Buffer.from('retry-ok')), mime: 'text/plain' });
     });
     const acSingle = new AbortController();
     const pSingle = downloadOfficialImMedia({
@@ -3074,5 +3079,28 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
     const resSingle = await pSingle;
     expect(resSingle.ok).toBe(false);
     expect(singleInnerSig?.aborted).toBe(true);
+    // 立即重试（旧读取仍悬而未决）→ 创建全新任务并成功返回
+    const resRetry = await downloadOfficialImMedia({
+      im: { media: { readFile: singleRead } },
+      chatKey: 'lark:cli_v3|oc_abort',
+      ref: 'im-media:#51.1',
+      dataRoot: v3Root,
+      logger,
+    });
+    expect(resRetry.ok).toBe(true);
+    expect(singleCalls).toBe(2);
+
+    // 5. >10 MiB（但 <=50 MiB）超大原图按需下载成功返回本地路径，但不自动登记进图片聚合索引
+    const bigPng = Buffer.alloc(10 * 1024 * 1024 + 64);
+    pngBytes.copy(bigPng, 0);
+    const bigRes = await downloadOfficialImMedia({
+      im: { media: { readFile: async () => ({ data: new Uint8Array(bigPng), mime: 'image/png' }) } },
+      chatKey: 'lark:cli_v3|oc_bigimg',
+      ref: 'im-media:#52.1',
+      dataRoot: v3Root,
+      logger,
+    });
+    expect(bigRes.ok).toBe(true);
+    expect(lookupScopedImImagePath(v3Root, 'lark:cli_v3|oc_bigimg', 'im-media:#52.1')).toBeUndefined();
   });
 });
