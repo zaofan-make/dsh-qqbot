@@ -13,7 +13,7 @@ import { bootstrapGateway } from './gateway/index.js';
 import { getProfileDir, resolveEnv, resolveProfileName, dshHomePath } from './shared/index.js';
 import { warmSessions } from './features/warm-sessions.js';
 import { setOutboundLastCtxFallback, outboundSenderOf } from './features/ext-outbound.js';
-import { applyExtToolVisibility } from './channel-tools.js';
+import { applyExtToolVisibility, instanceTagOfManager } from './channel-tools.js';
 import { describeNsConflict, nsPathsOf, scanNsOwners } from './features/ns-guard.js';
 void getProfileDir;
 import { runQrSetup, persistCredentialsToProfile } from './setup.js';
@@ -29,6 +29,7 @@ import { loadAgentToolRegistryCtor } from './features/tool-visibility.js';
 import { flushAttitude } from './features/attitude.js';
 import { flushIntimacy } from './features/intimacy-ledger.js';
 import { flushAllStickerStores } from './features/sticker-store.js';
+import { installOfficialImBridge, registerActiveQqAppIds } from './im-bridge/index.js';
 // ⚠️ @deepseek-ai/dsh-settings 的"注册 Web 可视化设置"入口在 harness 各版本间有差异：
 //   - rc.2 及更早：模块顶层具名导出 installSettingsSection(ctx, ns, schema, entry, hooks)
 //   - alpha / 0.1.2 线：改为 ctx.settings 服务，方法 installSection(ctx, ns, schema, entry, hooks)
@@ -295,8 +296,10 @@ export async function apply(ctx, config) {
     //   新用户路径：装插件 → 打开 dsh → 设置页「QQ 机器人」→ 填 AppID/Secret 或点「扫码绑定」
     //   → 凭据写入 → 热更新 → 本次 apply 有凭据 → 自动连上。
     //   仍然**不自动弹二维码**（保持 2026-09-24 的死循环修复：扫码只在用户主动点击时发生）。
+    const isOfficialImBoot = String(config.transport ?? '') === 'official-im'
+        && !!String(config.officialSatoriId ?? '').trim();
     const hasCred = !!appId && !!appSecret;
-    if (!hasCred) {
+    if (!hasCred && !isOfficialImBoot) {
         // ⚠️ 2026-09-24 主人要求：**启动时不再自动弹二维码**。
         //    原因：自动扫码会 persistCredentialsToProfile() 写 profile patch → 触发 dsh 热更新
         //    → 插件重新 apply → 凭据仍缺失 → 再扫码，形成死循环（实测把宿主启动刷死）。
@@ -447,25 +450,96 @@ export async function apply(ctx, config) {
      * "写 patch → 宿主热更新 → 再写"的自反馈死循环，改成了**只写自有存储、不碰宿主配置**
      * ⇒ remount 永不触发。于是只剩下面这条自补的「保存即重连」路径。
      */
-    const CONN_KEYS = ['appId', 'appSecret', 'preset', 'cwd', 'disabled', 'settingsNs', 'dataRoot'];
+    const CONN_KEYS = ['transport', 'platform', 'officialSatoriId', 'appId', 'appSecret', 'preset', 'cwd', 'disabled', 'settingsNs', 'dataRoot'];
     const connSnapshot = () => {
         const cur = resolvedConfig;
         return CONN_KEYS.map((k) => `${k}=${String(cur[k] ?? '')}`).join('\u0001');
+    };
+    let officialBridgeHandle;
+    const isOfficialImNow = () => {
+        const cur = resolvedConfig;
+        return String(cur.transport ?? '') === 'official-im' && !!String(cur.officialSatoriId ?? '').trim();
+    };
+    const scheduleWarmup = () => {
+        void (async () => {
+            try {
+                const cfg = resolvedConfig;
+                if (cfg.warmSessionsOnStart === false)
+                    return;
+                const reg = await import('./features/session-registry.js');
+                const mm0 = reg.getManagerByNs(ns);
+                const dataRoot0 = String(mm0?.dataRoot
+                    || resolvedConfig.dataRoot
+                    || join(String(resolvedConfig.cwd || process.cwd()), 'dshqqbot'));
+                const tag0 = mm0
+                    ? instanceTagOfManager(mm0)
+                    : String(resolvedConfig.preset || '').trim();
+                await warmSessions({
+                    dataRoot: dataRoot0,
+                    tag: tag0,
+                    maxSessions: Number(cfg.warmMaxSessions ?? 12),
+                    logger,
+                    getOrCreate: async (scope, peerId) => {
+                        const mm = reg.getManagerByNs(ns);
+                        if (!mm || typeof mm.getOrCreate !== 'function')
+                            return undefined;
+                        return await mm.getOrCreate(scope, peerId, '', { scope, targetId: peerId });
+                    },
+                    register: (agentCtx, tag) => applyExtToolVisibility(agentCtx, tag),
+                });
+            }
+            catch (err) {
+                logger.debug?.(`实例 ${ns}: 会话预热失败(不影响启动): ${err instanceof Error ? err.message : String(err)}`);
+            }
+        })();
     };
     const tryStartGateway = async () => {
         if (gatewayStarted)
             return;
         const cur = resolvedConfig;
+        if (isOfficialImNow()) {
+            const satoriId = String(cur.officialSatoriId ?? '').trim();
+            gatewayStarted = true;
+            try {
+                logger.info(`实例 ${ns}: 以一等官方 IM 账号模式启动（${satoriId}）…`);
+                officialBridgeHandle = installOfficialImBridge(ctx, agents, resolvedConfig, logger, {
+                    claimsOverride: [satoriId],
+                    ownedByInstance: true,
+                    activeQqAppIds: [],
+                });
+                gatewayDispose = async () => {
+                    const h = officialBridgeHandle;
+                    officialBridgeHandle = undefined;
+                    await h?.dispose();
+                };
+                // ★ 启动预热本官方 IM 实例的最近已知会话（与 QQ 实例同口径，避免重启后宿主界面直发报「未找到当前 IM 会话」）
+                scheduleWarmup();
+            }
+            catch (err) {
+                gatewayStarted = false;
+                logger.warn?.(`实例 ${ns}: 官方 IM 实例启动失败: ${err instanceof Error ? err.message : String(err)}`);
+            }
+            return;
+        }
         const id = String(cur.appId ?? '');
         const sec = String(cur.appSecret ?? '');
         if (!id || !sec)
             return;
         gatewayStarted = true;
+        const unregisterQqId = registerActiveQqAppIds(ctx, [id], logger);
         try {
             logger.info(`实例 ${ns}: 检测到凭据已就绪，开始启动网关…`);
             await bootstrapGateway(ctx, agents, resolvedConfig, logger, {
                 // 拿到"拆卸本次网关"的函数 —— 保存了连接相关设置后要靠它先拆后建（否则永不重连）
-                onDisposer: (d) => { gatewayDispose = d; },
+                onDisposer: (d) => {
+                    gatewayDispose = async () => {
+                        try {
+                            unregisterQqId();
+                        }
+                        catch { /* ignore */ }
+                        await d();
+                    };
+                },
             });
             logger.info(`实例 ${ns}: 网关已启动（凭据热更新生效，无需重启）`);
             // ★★ 2026-11-06（主人："任何开启会话的消息也该直接注册"）：**把宿主钩子提前到启动时挂**。
@@ -487,43 +561,13 @@ export async function apply(ctx, config) {
             //   于是工具清单里没有那些扩展工具，必须等一条入站消息跑完回合才恢复。
             //   这里在网关起来后**主动**把已知会话建出来并注册一遍（不开回合）。
             //   丢后台跑：预热慢一点无所谓，绝不能拖住启动。
-            void (async () => {
-                try {
-                    const cfg = resolvedConfig;
-                    if (cfg.warmSessionsOnStart === false)
-                        return;
-                    // manager 按实例注册在 session-registry 里（`registerSessionManager(ns, m)`）。
-                    // 预热时**每个 target 单独解析**更稳：并发/多实例下 ns→manager 的映射可能还没建立，
-                    // 而 `findManagerByPeer` 会先查活跃表、再按群注册表/台账归属匹配、最后回退。
-                    const reg = await import('./features/session-registry.js');
-                    const dataRoot0 = String(resolvedConfig.dataRoot
-                        || join(String(resolvedConfig.cwd || process.cwd()), 'dshqqbot'));
-                    const tag0 = String(resolvedConfig.preset || '').trim();
-                    await warmSessions({
-                        dataRoot: dataRoot0,
-                        tag: tag0,
-                        maxSessions: Number(cfg.warmMaxSessions ?? 12),
-                        logger,
-                        getOrCreate: async (scope, peerId) => {
-                            // ★★ 2026-11-06（trace 实证：预热把 6 个会话建到了**别的实例**）：
-                            //   原来用 `findManagerByPeer(scope, peerId)` —— 它会遍历所有 manager、
-                            //   按活跃表/群注册表命中的**第一个**返回，多实例下极可能拿到另一个实例的 manager
-                            //   ⇒ 会话建到了错的数据根，本实例的 sessions 表里依然没有。
-                            //   必须按**本实例 ns** 精确取。
-                            const mm = reg.getManagerByNs(ns);
-                            if (!mm || typeof mm.getOrCreate !== 'function')
-                                return undefined;
-                            return await mm.getOrCreate(scope, peerId, '', { scope, targetId: peerId });
-                        },
-                        register: (agentCtx, tag) => applyExtToolVisibility(agentCtx, tag),
-                    });
-                }
-                catch (err) {
-                    logger.debug?.(`实例 ${ns}: 会话预热失败(不影响启动): ${err instanceof Error ? err.message : String(err)}`);
-                }
-            })();
+            scheduleWarmup();
         }
         catch (err) {
+            try {
+                unregisterQqId();
+            }
+            catch { /* ignore */ }
             gatewayStarted = false; // 失败则允许下次重试
             logger.warn?.(`实例 ${ns}: 凭据热更新后启动网关失败: ${err instanceof Error ? err.message : String(err)}`);
         }
@@ -555,6 +599,12 @@ export async function apply(ctx, config) {
                     gatewayDispose = undefined;
                     gatewayStarted = false; // 放行 tryStartGateway，让它重新 bootstrap
                 }
+                else if (officialBridgeHandle) {
+                    try {
+                        officialBridgeHandle.syncLiveConfig(resolvedConfig);
+                    }
+                    catch { /* ignore */ }
+                }
                 await tryStartGateway(); // ← 若刚从"无凭据"变成"有凭据"，自动把网关拉起来
             })();
         });
@@ -564,7 +614,14 @@ export async function apply(ctx, config) {
     // 用户层存 ~/.dsh/settings.yaml; 变更经 watch 原地覆盖 resolvedConfig 对应字段,
     // 下游消费点(middleware/inbound)每次读取 config → 热生效。settings 服务缺失则跳过(纯 yml 模式)。
     try {
-        await installLiveSettings(ctx, resolvedConfig, logger, ns);
+        await installLiveSettings(ctx, resolvedConfig, logger, ns, () => {
+            if (officialBridgeHandle) {
+                try {
+                    officialBridgeHandle.syncLiveConfig(resolvedConfig);
+                }
+                catch { /* ignore */ }
+            }
+        });
     }
     catch (err) {
         logger.warn?.(`im-qqbot: settings 注册跳过: ${err instanceof Error ? err.message : String(err)}`);
@@ -646,16 +703,29 @@ export async function apply(ctx, config) {
     catch (err) {
         logger.warn(`[im-qqbot] 小传上下文注册失败: ${err instanceof Error ? err.message : String(err)}`);
     }
-    // 没有凭据 → 保留设置面板即可，不启动网关（不连 QQ、不注册入站）
+    // ── 官方 DSH IM 栈桥接：普通 QQ 实例兼容环境变量 DSH_QQBOT_CLAIM_IM；
+    //   活跃 QQ appId 的碰撞登记/注销统一收归 tryStartGateway()/gatewayDispose 生命周期，避免热换 appId 后旧号残留。
+    //   一等 `transport: 'official-im'` 账号直接走下方 tryStartGateway() 独立启停，不走这里寄生挂载。
+    if (!isOfficialImNow()) {
+        try {
+            installOfficialImBridge(ctx, agents, resolvedConfig, logger, {
+                activeQqAppIds: [],
+            });
+        }
+        catch (err) {
+            logger.warn?.(`[im-bridge] 官方 IM 桥接初始化跳过: ${err instanceof Error ? err.message : String(err)}`);
+        }
+    }
+    // 没有凭据（且非一等官方 IM 账号）→ 保留设置面板即可，不启动网关（不连 QQ、不注册入站）
     //   此时已注册 settings-changed 监听：用户填好凭据保存后会自动启动网关（无需重启）。
-    if (!hasCred) {
+    if (!hasCred && !isOfficialImNow()) {
         logger.info(`实例 ${ns}: 暂无凭据 —— 设置面板已就绪，填好凭据保存后会自动连接（无需重启）。`);
         return;
     }
     await tryStartGateway();
 }
 /** 把 settings 用户层合并进 live 运行时配置(原地字段替换; schema 解析值含默认, 可整体覆盖) */
-async function installLiveSettings(ctx, live, logger, nsOverride) {
+async function installLiveSettings(ctx, live, logger, nsOverride, onLiveUpdated) {
     const ns = nsOverride || (live.settingsNs ?? '').trim() || 'im-qqbot';
     const entry = {
         // ★ 2026-12-10：entry 必须带上 live 当前值，否则首次 sync 会用 schema 默认 false
@@ -861,6 +931,10 @@ async function installLiveSettings(ctx, live, logger, nsOverride) {
             //    (实测症状: dock 保存后 /botplay 报"还没有装配任何互动事件")。
             if (Array.isArray(next.botplayEvents) && next.botplayEvents.length > 0)
                 live.botplayEvents = next.botplayEvents;
+            try {
+                onLiveUpdated?.();
+            }
+            catch { /* ignore */ }
             logger.info('[im-qqbot] 设置已同步(live): dataRoot/behavior/sticker/injectRules/imageHint/imageOffload/imagePathSurface/visibility/selfDisclosureHint/imageAggregate/messageReference/extMetaTool/webTurnSilent/localModel/groupPrompt/schedule/groupAdmin/approvals/botplayEvents');
         }
         catch (err) {
@@ -917,6 +991,10 @@ async function installLiveSettings(ctx, live, logger, nsOverride) {
     };
     setOutboundModeWriter(ns, async (mode) => {
         live.outboundMode = mode;
+        try {
+            onLiveUpdated?.();
+        }
+        catch { /* ignore */ }
         let persisted = false;
         const svc = getSettingsService();
         if (svc && typeof svc.update === 'function') {

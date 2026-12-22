@@ -26,6 +26,8 @@ export interface ReplyTarget {
   eventId?: string;
   /** 引用回复: 出站时带 message_reference 引用这条消息(由正文 [rf:短号] 标签触发, 2026-09-13) */
   referenceMessageId?: string;
+  /** 通道平台扩展引用（官方 IM 栈如飞书使用：chatKey / messageKey / referrer 等，QQ 路径留空） */
+  platformRef?: Record<string, unknown>;
 }
 
 /** QQ 入站消息（简化） */

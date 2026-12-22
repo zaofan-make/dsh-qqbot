@@ -549,6 +549,13 @@ class OutboundRouter {
     return ADAPTIVE_MAX_PASSIVE;
   }
 
+  /** 主动发送剥离入站 messageKey，避免 >58 分钟或静默回合后的主动推送误引用旧消息 */
+  private static stripPlatformRefQuote(ref: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+    if (!ref) return undefined;
+    const { messageKey: _drop, ...rest } = ref;
+    return Object.keys(rest).length > 0 ? rest : undefined;
+  }
+
   /** 出站目标(每次实际发送前逐条调用, [RECALL] 除外):
    *  passive → 一律带 msg_id 回复(其余行为不变; 唯一例外: 回合主回复正文块超被动上限时
    *   最后一块转主动, 见 chunkTargetFn——2026-09-10 主人定);
@@ -558,19 +565,27 @@ class OutboundRouter {
    *  新入站消息(msg_id 变化)自动重置被动配额。 */
   private resolveTarget(record: SessionRecord): ReplyTarget {
     const rt = record.replyTarget;
+    const active = (): ReplyTarget => {
+      const cleanRef = OutboundRouter.stripPlatformRefQuote(rt.platformRef);
+      return {
+        scope: rt.scope,
+        targetId: rt.targetId,
+        ...(cleanRef ? { platformRef: cleanRef } : {}),
+      };
+    };
     const mode = this.config.outboundMode || 'adaptive';
     if (mode === 'passive') return rt;
-    if (!rt.msgId) return { scope: rt.scope, targetId: rt.targetId };
+    if (!rt.msgId) return active();
     // 仅真实入站(QQ 收到消息)后 58 分钟内算「最近收到消息」; 定时注入不刷新 lastInboundAt → 直接主动
     const recent = Date.now() - (record.lastInboundAt || 0) <= ADAPTIVE_RECENT_MS;
-    if (!recent) return { scope: rt.scope, targetId: rt.targetId };
+    if (!recent) return active();
     const key = record.sessionKey;
     let st = this.adaptiveState.get(key);
     if (!st || st.msgId !== rt.msgId) {
       // ★ 4.1（第三版修正）：**被上限淘汰过、且当时仍有有效配额** → 保守直接转主动，
       //   绝不重置配额（否则超上限转主动规则失效，还会先失败一次）。
       if ((record.lastInboundAt || 0) <= this.adaptiveEvictCutoffAt) {
-        return { scope: rt.scope, targetId: rt.targetId };
+        return active();
       }
       // 新入站消息(msg_id 变化)→ 重置被动配额
       st = { msgId: rt.msgId, passiveCount: 0, at: Date.now() };
@@ -582,13 +597,18 @@ class OutboundRouter {
       return rt;
     }
     // 已用完被动回复上限 → 本条起转主动(去掉 msg_id, 不再被 QQ 回复上限吞)
-    return { scope: rt.scope, targetId: rt.targetId };
+    return active();
   }
 
-  /** 主动目标(去 msg_id 独立发送): 回合主回复正文块>5 时的收尾块用 */
+  /** 主动目标(去 msg_id 与 platformRef.messageKey 独立发送): 回合主回复正文块>5 时的收尾块用 */
   private activeTarget(record: SessionRecord): ReplyTarget {
     const rt = record.replyTarget;
-    return { scope: rt.scope, targetId: rt.targetId };
+    const cleanRef = OutboundRouter.stripPlatformRefQuote(rt.platformRef);
+    return {
+      scope: rt.scope,
+      targetId: rt.targetId,
+      ...(cleanRef ? { platformRef: cleanRef } : {}),
+    };
   }
 
   /**

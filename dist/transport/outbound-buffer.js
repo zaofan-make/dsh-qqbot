@@ -222,7 +222,15 @@ async function sendRichOutboundNow(bot, target, text, limit, cwd, logError, reso
         })();
         // 叠加引用(2026-09-13 修): 保留 msgId(被动回复) + 加 referenceMessageId —— SDK send() 支持
         // body.msg_id 与 body.message_reference 并存。**所有**目标构造路径都要过这里。
-        const withRef = (t) => refId ? { scope: t.scope, targetId: t.targetId, msgId: t.msgId, referenceMessageId: refId } : t;
+        const withRef = (t) => refId
+            ? {
+                scope: t.scope,
+                targetId: t.targetId,
+                msgId: t.msgId,
+                referenceMessageId: refId,
+                ...(t.platformRef ? { platformRef: t.platformRef } : {}),
+            }
+            : t;
         const eff = () => withRef(resolveTarget ? resolveTarget() : target);
         const hasRecall = containsRecall(message.text);
         // ★ CodeRabbit #83：`[RECALL]` 与媒体同时出现、又没有可撤回消息时，原来只看"剥离后还有没有文本"

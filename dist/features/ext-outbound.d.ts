@@ -427,6 +427,7 @@ export declare function configureOutboundExtensions(opts: {
  *   所以 sender 创建后要单独登记一次（SDK bot 可同时登记，无害）。
  */
 export declare function registerOutboundOwner(dataRoot: string, owner: unknown): void;
+export declare function unregisterOutboundOwner(owner: unknown): void;
 export declare function currentOutboundDataRoot(): string;
 /** 重新装载（供热刷用）：没配置过则安静返回空结果 */
 export declare function reloadOutboundExtensions(dataRoot?: string, extraOpts?: {

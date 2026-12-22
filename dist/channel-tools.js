@@ -1078,6 +1078,11 @@ export function setChannelBridge(b) {
     else
         channelBridges.push(b);
 }
+export function removeChannelBridge(manager) {
+    if (!manager)
+        return;
+    channelBridges = channelBridges.filter((x) => x.manager !== manager);
+}
 function channelOf(exec) {
     try {
         const agent = exec.agent;
@@ -1252,7 +1257,7 @@ export async function apply(ctx, opts) {
     diag(`apply 调用: tools=${typeof toolsAny} register=${typeof toolsAny?.register} ctxKeys=${Object.keys(ctx).slice(0, 12).join(',')}`);
     const sendMediaTool = defineTool({
         name: 'send_media',
-        description: '在当前 QQ 会话给对方发送富媒体(图片/语音/视频/文件)。kind=image|voice|video|file；source=本地文件绝对路径 或 http(s) 网址。',
+        description: '在当前 IM 会话（QQ / 飞书等已接入通道）给对方发送富媒体(图片/语音/视频/文件)。kind=image|voice|video|file；source=本地文件绝对路径 或 http(s) 网址。',
         parameters: {
             kind: { type: 'string', required: true, enum: ['image', 'voice', 'video', 'file'], description: '媒体类型' },
             source: { type: 'string', required: true, description: '本地绝对路径或 http(s) 网址' },
@@ -1269,7 +1274,7 @@ export async function apply(ctx, opts) {
         async execute(args, exec) {
             const _sess = findSessionRec(channelOf(exec), exec);
             if (!_sess)
-                return { ok: false, msg: '未找到当前 QQ 会话：可能刚重启或会话已空闲回收 —— 请回到**原来那个** QQ 会话发一条消息激活（群里要 @ 我；在别的会话发只会新建记录，救不了这条）' };
+                return { ok: false, msg: '未找到当前 IM 会话：可能刚重启或会话已空闲回收 —— 请回到**原来那个**聊天窗口发一条消息激活（群里如需 @ 请先 @ 我；在别的会话发只会新建记录，救不了这条）' };
             const ch = _sess.ch;
             const rec = _sess.rec;
             try {
@@ -3697,9 +3702,10 @@ export async function apply(ctx, opts) {
                 const dataRoot = String(mgr?.dataRoot || '');
                 if (!dataRoot)
                     return { ok: false, msg: '未找到当前会话的数据根' };
-                // who → openid: 优先在群成员台账里按昵称找
+                // who → 平台用户 ID（兼容 QQ 32位 hex、飞书 ou_/oc_/on_、Telegram/Discord 数字 ID、Slack U/C 前缀）: 非 ID 才按昵称查群成员表
                 let key = String(a.who || '').trim();
-                if (!/^[0-9A-Fa-f]{16,}$/.test(key) && rec?.scope === 'group' && rec.peerId) {
+                const looksLikeUserId = /^(?:[0-9A-Fa-f]{16,}|(?:ou|on|oc|u|c|tg|dc)_[0-9A-Za-z_-]{4,}|\d{5,24})$/i.test(key);
+                if (!looksLikeUserId && rec?.scope === 'group' && rec.peerId) {
                     try {
                         const dataDir = join(dataRoot, '表情包');
                         const mems = readGroupMembers(dataDir, rec.peerId) || [];

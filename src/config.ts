@@ -905,6 +905,18 @@ export const EditableConfigSchema: Schema<EditableConfig> = Schema.object({
 });
 
 export interface ImQQBotConfig {
+  /** 通道传输模式：缺省 'qq'（自研 QQ SDK），'official-im' 表示由官方 DSH IM 连接器（如飞书）承载的一等账号 */
+  transport?: 'qq' | 'official-im';
+  /** 通道平台标识：缺省 'qq'（自研 QQ SDK），官方 IM 实例设为 'lark' 等 */
+  platform?: string;
+  /** transport='official-im' 时认领的官方机器人 satoriId（如 'lark:cli_abab8382cb381bcd'） */
+  officialSatoriId?: string;
+  /** transport='official-im' 时官方机器人显示名（如 '肥鱼'） */
+  officialLabel?: string;
+  /** 要通过官方 DSH IM 栈（dsh-im / dsh-im-connector）认领的机器人 satoriId 列表（如 ['lark:cli_xxx']；也可设环境变量 DSH_QQBOT_CLAIM_IM） */
+  officialImClaims?: string[];
+  /** 当被认领的官方机器人处于「仅主人」受限模式时，是否自动向 ctx.im.sources 补挂无 dispatch 补充准入规则（默认 false） */
+  officialImProvideSource?: boolean;
   /** QQ Bot AppID */
   appId: string;
   /** QQ Bot AppSecret */
@@ -1303,6 +1315,12 @@ const ConfigSchemaRaw: Schema<ImQQBotConfig> = Schema.object({
   warmSessionsOnStart: Schema.boolean().default(true).description('启动时预热已知 QQ 会话(默认开): 网关起来后主动把已有会话建出来并注册扩展工具, 不用等一条入站消息; 关掉=老行为(必须等消息才恢复工具)'),
   warmMaxSessions: Schema.number().default(12).description('启动预热上限(默认12): 每个预热会真的创建一个 agent, 太多会拖慢启动'),
   botplayEvents: Schema.array(botplayEventSchema).default(DEMO_BOTPLAY_EVENTS as never).description('botplay 互动事件(装配器编辑; /botplay 触发发卡)'),
+  transport: Schema.union(['qq', 'official-im']).default('qq').description('通道传输模式（qq=自研 QQ SDK；official-im=官方 DSH IM 连接器一等账号）'),
+  platform: Schema.string().description('通道平台标识（缺省 qq，官方 IM 实例为 lark 等）'),
+  officialSatoriId: Schema.string().description('transport=official-im 时绑定的官方机器人 satoriId（如 lark:cli_xxx）'),
+  officialLabel: Schema.string().description('transport=official-im 时的官方机器人名称（展示用）'),
+  officialImClaims: Schema.array(Schema.string()).default([]).description('通过官方 DSH IM 栈认领的机器人 satoriId 列表（如 lark:cli_xxx；默认空=关闭）'),
+  officialImProvideSource: Schema.boolean().default(false).description('被认领的官方机器人处于受限模式时，是否补挂无 dispatch 的补充准入规则（默认关）'),
 });
 
 /**
