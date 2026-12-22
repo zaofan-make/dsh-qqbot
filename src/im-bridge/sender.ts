@@ -76,14 +76,24 @@ const EXT_TO_MIME: Readonly<Record<string, string>> = {
   '.txt': 'text/plain',
 };
 
-/** 本地文件转 `data:<mime>;base64,...`（供 `file://` 经 `ctx.http` 读取受阻时直走 `inlineResource` 兜底） */
+function sniffImageMime(buf: Buffer): string | undefined {
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (buf.length >= 6 && buf.subarray(0, 6).toString('ascii').startsWith('GIF8')) return 'image/gif';
+  if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
+  if (buf.length >= 2 && buf[0] === 0x42 && buf[1] === 0x4d) return 'image/bmp';
+  return undefined;
+}
+
+/** 本地文件转 `data:<mime>;base64,...`（直走 `cordis-plugin-im-core` 内存解码 `inlineResource`，彻底绕开 `ctx.http` 对 `file://` 的 400 拒绝与中文路径坑） */
 export function toOfficialDataUrl(localPath: string): string | undefined {
   try {
     const abs = resolvePath(String(localPath ?? '').trim());
     const st = statSync(abs);
     if (!st.isFile() || st.size <= 0 || st.size > MAX_INLINE_FALLBACK_BYTES) return undefined;
-    const mime = EXT_TO_MIME[extname(abs).toLowerCase()] ?? 'application/octet-stream';
-    const b64 = readFileSync(abs).toString('base64');
+    const raw = readFileSync(abs);
+    const mime = sniffImageMime(raw) ?? EXT_TO_MIME[extname(abs).toLowerCase()] ?? 'application/octet-stream';
+    const b64 = raw.toString('base64');
     return `data:${mime};base64,${b64}`;
   } catch {
     return undefined;
@@ -417,7 +427,10 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
   ): Promise<{ id?: string }> => {
     const localPath = String(source.localPath ?? '').trim();
     const url = String(source.url ?? '').trim();
-    const src = localPath ? toOfficialFileUrl(localPath) : url;
+    // 本地文件 ≤10MB 直接内联为 `data:<mime>;base64,...`（直走 im-core 的 `inlineResource`，
+    // 不依赖 `ctx.http` 的 `file://` 处理器，彻底规避 Windows 路径/400 拒绝）；>10MB 才回退 `file://`。
+    const inlineDataUrl = localPath ? toOfficialDataUrl(localPath) : undefined;
+    const src = inlineDataUrl ?? (localPath ? toOfficialFileUrl(localPath) : url);
     if (!src) throw new Error('[im-bridge] sendMedia 需要 localPath 或 url');
 
     const name = localPath
@@ -438,23 +451,9 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
     try {
       res = await callSendElement(chatKey, chatType, channelId, element, sendOpts, implicitQuoteCandidate) as ImSendResultLike | undefined;
     } catch (err) {
-      // 若本机 `file://` 经 `ctx.http` 拉取受阻（如隔离 http/路径编码问题），自动降级为 `data:<mime>;base64,...` 直走 `inlineResource`
       const errStr = err instanceof Error ? err.message : String(err);
-      if (localPath && /file:|fetch|http|404|ENOENT|cannot fetch|no bytes|invalid/i.test(errStr)) {
-        const dataUrl = toOfficialDataUrl(localPath);
-        if (dataUrl) {
-          logger.warn?.(`[im-bridge] file:// 发媒体失败，尝试 data:base64 兜底 (${basename(localPath)}): ${errStr}`);
-          console.warn(`[im-bridge] file:// 发媒体失败，尝试 data:base64 兜底 (${basename(localPath)}): ${errStr}`);
-          const inlineEl = buildOfficialMediaElement(kind, dataUrl, name);
-          res = await callSendElement(chatKey, chatType, channelId, inlineEl, sendOpts, implicitQuoteCandidate) as ImSendResultLike | undefined;
-        } else {
-          console.error(`[im-bridge] sendMedia(${kind}) 失败 (${localPath}): ${errStr}`);
-          throw err;
-        }
-      } else {
-        console.error(`[im-bridge] sendMedia(${kind}) 失败 (${src}): ${errStr}`);
-        throw err;
-      }
+      console.error(`[im-bridge] sendMedia(${kind}) 失败 (${localPath || src.slice(0, 80)}): ${errStr}`);
+      throw err;
     }
     const id = extractResultMessageId(res);
     return id ? { id } : {};
