@@ -1,4 +1,5 @@
 import type { Logger } from '../types.js';
+import { type ChannelInfo, type ChannelInfoOrProvider } from './channel-capabilities.js';
 export declare const EXT_OUTBOUND_SUBDIR = "outbound";
 /** 其他扩展取"出站操控器"的全局键（Symbol.for ⇒ 跨模块实例单例，同 ext-inbound 的 HANDLER_KEY 手法） */
 export declare const OUTBOUND_API_KEY: unique symbol;
@@ -83,6 +84,8 @@ export interface OutboundCtx {
     readonly killed: boolean;
     /** 被消灭的原因（未消灭时是空串） */
     readonly reason: string;
+    /** ★ 当前渠道信息与运行时能力（按平台分支请读 `channel.platform`，按能力分支请用 `channel.has(...)` / `channel.capabilities`） */
+    readonly channel: ChannelInfo;
     /** ★ 2026-12-19：出站链超时中止信号（到达宿主硬超时预算时自动 abort，扩展可直接传给 fetch） */
     readonly signal?: AbortSignal;
     /** ★ 2026-12-19：本次出站链截止时间戳（ms，与 signal 配套） */
@@ -359,6 +362,8 @@ export interface RunOutboundOptions {
     segments?: unknown[];
     apiCall?: unknown;
     kernel?: unknown;
+    /** 当前渠道信息或其动态探测提供器（官方 IM 实时探测适配器能力，QQ 自研返回静态快照） */
+    channel?: ChannelInfoOrProvider;
     logger?: Logger;
     /** ★ 2026-12-19：出站链超时中止信号与截止时间戳 */
     signal?: AbortSignal;
@@ -416,6 +421,8 @@ export declare function configureOutboundExtensions(opts: {
     kernel?: unknown;
     /** ★ issue #135：agent 工作目录，供 `ctx.send({ runChain: true })` 解析媒体相对路径 */
     cwd?: string;
+    /** 当前渠道信息或其动态探测提供器，自动注入到每条出站 `ctx.channel` */
+    channel?: ChannelInfoOrProvider;
 }): void;
 /** 当前已配置的出站扩展数据根（空串=没配）—— 供热刷判断"刷的是不是你要的那个实例" */
 /**
@@ -426,7 +433,7 @@ export declare function configureOutboundExtensions(opts: {
  *   两个对象不是同一个 ⇒ WeakMap 永远 miss ⇒ 多实例下所有出站都会跳过扩展。
  *   所以 sender 创建后要单独登记一次（SDK bot 可同时登记，无害）。
  */
-export declare function registerOutboundOwner(dataRoot: string, owner: unknown): void;
+export declare function registerOutboundOwner(dataRoot: string, owner: unknown, channel?: ChannelInfoOrProvider): void;
 export declare function unregisterOutboundOwner(owner: unknown): void;
 export declare function currentOutboundDataRoot(): string;
 /** 重新装载（供热刷用）：没配置过则安静返回空结果 */

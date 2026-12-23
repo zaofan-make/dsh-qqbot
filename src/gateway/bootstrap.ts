@@ -16,6 +16,7 @@ import { parseStreamFrame } from '../transport/events.js';
 import { setMaterialTargetFactory, rewriteLocalMarkdownImages, markdownImagesToPlainPlaceholder, stripMediaImageMarkers } from '../features/md-media-rewrite.js';
 import { resolveAutoRecall } from '../features/auto-recall.js';
 import { isUncertainNetworkError, registerOutboundOwner, setOutboundLastCtxFallback, setOutboundSender } from '../features/ext-outbound.js';
+import { createQqChannelInfo } from '../features/channel-capabilities.js';
 import type { ToolsRegistryLike } from '../transport/tool-presenter.js';
 import type { QQBotSender } from '../transport/outbound-buffer.js';
 import { buildUserAgent } from '../shared/index.js';
@@ -1645,8 +1646,15 @@ export async function bootstrapGateway(
 
   // ★★ 2026-11-14（CodeRabbit）：登记的 owner 必须就是**真正走发送链**的那个对象。
   //   middleware-setup 里登记的是 SDK 的 bot，但 createOutboundHandler 传的是上面这个 sender
-  //   —— 两个对象不同 ⇒ WeakMap 永远 miss ⇒ 多实例下所有出站都会跳过扩展。这里补登记 sender。
-  try { registerOutboundOwner(dataRootOf(config), sender); } catch { /* 登记失败不影响发送 */ }
+  //   —— 两个对象不同 ⇒ WeakMap 永远 miss ⇒ 多实例下所有出站都会跳过扩展。这里补登记 sender，
+  //   并把本实例独立的渠道能力 provider 直接绑到 sender 上，避免同 dataRoot 多实例互相覆盖。
+  try {
+    registerOutboundOwner(
+      dataRootOf(config),
+      sender,
+      () => createQqChannelInfo({ groupAdminEnabled: config.groupAdmin?.enabled === true }),
+    );
+  } catch { /* 登记失败不影响发送 */ }
   // 记下当前 sender（按实例 ns 绑）：设置页保存时用它热改 outboundLastCtxFallback（否则得重启）
   try { setOutboundSender(String((config as { settingsNs?: string }).settingsNs ?? '').trim() || 'im-qqbot', sender); } catch { /* ignore */ }
   // ★ 2026-11-21（issue #78）：扩展 `send()` 无 target 时默认**拒发**（fail-closed），

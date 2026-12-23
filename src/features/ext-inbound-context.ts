@@ -72,6 +72,10 @@ import { lastBotReplyOf } from './bot-reply-memo.js';
 // ★ 统一能力包（2026-10-12 主人定「能力面对齐」）：入站扩展与另外四套共用同一份能力实现，
 //   见 `decorate()` 里那段「★★ 能力面对齐 ★★」；别再给入站侧另造一套平行 API。
 import { makeExtCaps, type ExtInboundCaps } from './ext-capabilities.js';
+import {
+  resolveChannelInfo,
+  type ChannelInfoOrProvider,
+} from './channel-capabilities.js';
 import { replaceBotMention, type MentionLike } from '../shared/mention-clean.js';
 import {
   appendAudit,
@@ -126,6 +130,8 @@ export interface ExtRunEnv {
   apiCall?: unknown;
   /** 插件自己的 cordis Context —— 统一能力包里的 `kernel`（"遥控器"） */
   kernel?: unknown;
+  /** 当前渠道信息或其动态探测提供器（注入到 `ctx.channel` 与 `ctx.caps.channel`，不覆盖既有 `ctx.platform`） */
+  channel?: ChannelInfoOrProvider;
   /**
    * ★ 2026-11-30：**切当前会话的权限档**（与 `/perm` 同一条底层调用）。
    *
@@ -990,6 +996,9 @@ function decorate(ctx: MiddlewareContext, s: ExtCtxSession): void {
   def(c, 'platform', {
     get: () => callableWith(() => ({ mentioned: platformMentioned(ctx, s.env.appId) })),
   });
+  def(c, 'channel', {
+    get: () => resolveChannelInfo(s.env.channel),
+  });
   def(c, 'logger', { get: () => s.env.logger });
   def(c, 'dataRoot', { get: () => s.env.dataRoot });
 
@@ -1050,6 +1059,7 @@ function decorate(ctx: MiddlewareContext, s: ExtCtxSession): void {
       //   的 ctx.store 会落到同一个文件互相覆盖。改成下面循环之后用 getter 挂。
       kind: 'inbound',
       kernel: s.env.kernel,
+      channel: s.env.channel,
       inbound: inboundCapsOf(ctx, s),   // ★ 入站操控这一组也进包
     });
     def(c, 'caps', { value: caps });   // 命名空间：ctx.caps.text(...) 等

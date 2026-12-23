@@ -1,6 +1,7 @@
 import type { Middleware, MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
 import type { Logger } from '../types.js';
 import type { SegmentSnapshot } from './segment-ledger.js';
+import type { ChannelInfoOrProvider } from './channel-capabilities.js';
 /** 一个已装载的入站扩展 */
 export interface InboundExtension {
     /** 文件名（含扩展名），日志与诊断用 */
@@ -65,6 +66,8 @@ export interface ExtRunOptions {
     apiCall?: unknown;
     /** 插件自己的 cordis Context → 能力包里的 `kernel`（"遥控器"） */
     kernel?: unknown;
+    /** 当前渠道信息或其动态探测提供器（注入到 `ctx.channel` / `ctx.caps.channel`） */
+    channel?: ChannelInfoOrProvider;
     /** `silentInto` 用：把"这条消息所属会话的宿主 agent"解析出来 */
     resolveAgent?: (ctx: MiddlewareContext) => unknown;
     /**

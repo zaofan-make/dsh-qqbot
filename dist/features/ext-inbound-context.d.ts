@@ -68,6 +68,7 @@
 import type { MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
 import type { Logger } from '../types.js';
 import { type ExtInboundCaps } from './ext-capabilities.js';
+import { type ChannelInfoOrProvider } from './channel-capabilities.js';
 /** 运行环境（由挂载点/运行器传进来） */
 export interface ExtRunEnv {
     /** 数据根：状态文件、审计都落它下面 */
@@ -101,6 +102,8 @@ export interface ExtRunEnv {
     apiCall?: unknown;
     /** 插件自己的 cordis Context —— 统一能力包里的 `kernel`（"遥控器"） */
     kernel?: unknown;
+    /** 当前渠道信息或其动态探测提供器（注入到 `ctx.channel` 与 `ctx.caps.channel`，不覆盖既有 `ctx.platform`） */
+    channel?: ChannelInfoOrProvider;
     /**
      * ★ 2026-11-30：**切当前会话的权限档**（与 `/perm` 同一条底层调用）。
      *

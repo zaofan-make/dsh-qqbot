@@ -214,6 +214,8 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
     appSecret: '',
     settingsNs: config.settingsNs,
     kernel: pluginCtx,
+    // 实时探测当前官方 IM 渠道能力（不覆盖已有 ctx.platform）
+    channel: () => sender.channelInfo(),
     resolveAgent: (c: { message?: { kind?: string; peerId?: string; groupOpenid?: string; senderId?: string } }) => {
       try {
         const { scope, peerId } = peerOfMessage(c.message);
@@ -336,6 +338,8 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
           owner: sender as unknown as object,
           kernel: pluginCtx,
           cwd: config.cwd,
+          // 为官方 IM 出站扩展注入实时渠道能力探测（供按平台或按能力分支）
+          channel: () => sender.channelInfo(),
         });
         installOutboundApi();
         const ro = await reloadOutboundExtensions(dr);
@@ -777,6 +781,8 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
             selfName: name,
             kind: 'commands',
             kernel: pluginCtx,
+            // 为官方 IM 自定义命令注入实时渠道能力探测
+            channel: () => sender.channelInfo(env.platformRef.chatKey),
           }) as unknown as Record<string, unknown>;
         } catch {
           capsForCmd = undefined;

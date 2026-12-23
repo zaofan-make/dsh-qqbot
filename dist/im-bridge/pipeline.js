@@ -128,6 +128,8 @@ export function createOfficialImPipeline(opts) {
         appSecret: '',
         settingsNs: config.settingsNs,
         kernel: pluginCtx,
+        // 实时探测当前官方 IM 渠道能力（不覆盖已有 ctx.platform）
+        channel: () => sender.channelInfo(),
         resolveAgent: (c) => {
             try {
                 const { scope, peerId } = peerOfMessage(c.message);
@@ -249,6 +251,8 @@ export function createOfficialImPipeline(opts) {
                     owner: sender,
                     kernel: pluginCtx,
                     cwd: config.cwd,
+                    // 为官方 IM 出站扩展注入实时渠道能力探测（供按平台或按能力分支）
+                    channel: () => sender.channelInfo(),
                 });
                 installOutboundApi();
                 const ro = await reloadOutboundExtensions(dr);
@@ -651,6 +655,8 @@ export function createOfficialImPipeline(opts) {
                         selfName: name,
                         kind: 'commands',
                         kernel: pluginCtx,
+                        // 为官方 IM 自定义命令注入实时渠道能力探测
+                        channel: () => sender.channelInfo(env.platformRef.chatKey),
                     });
                 }
                 catch {

@@ -6357,7 +6357,9 @@ getAll(scope) {
 | `src/im-bridge/pipeline.ts` | **P1 平台无关业务管线**：串联 `attributionLedger` → `historyRecorder` → `onInbound` → `mediaHistoryBuffer` → `stickerActivityRecorder` + `chatLedgerRecorder` → `@` 门控 → `onDecide` → `debounceLayer` → 统一斜杠命令（过滤 QQ 专属 `/panel`）→ 群冷却（带 `qqCooldownRollback`）→ `handleInbound`（价值评分 / 熟识度好感度 / 小传 / 提醒 / 图片聚合 / 无上下文 / `onWake`） |
 | `src/im-bridge/sender.ts` | `OfficialImSender`：封装 `ctx.im.sendMarkdown` / `ctx.im.send` / `ctx.im.stream`，`<=10MB` 本地媒体异步转 `data:<mime>;base64,...` + 魔数嗅探，`ImSendResult.status` 严格核验与分平台引用失效重试 |
 | `src/im-bridge/runner.ts` | `ClaimedBotRuntime`：单机器人独立 `SessionManager`（`im:<platform>:<selfId>:<scope>:<peerId>`）、隔离 `dataRoot`、图库/闸门/定时/无上下文/历史/图片聚合钩子装配、`createOutboundHandler`、定时唤醒调度器与全量 `dispose()` |
-| `src/im-bridge/hook.ts` | `RootImBridgeCoordinator`（同 root 多实例协调器）、`activeQqAppIdsByRoot`（零开销 QQ 碰撞登记表）、`im/message` 置顶截胡 + `loader.await` 重排抢位、在线态同步 |
+| `src/im-bridge/hook.ts` | `RootImBridgeCoordinator`（同 root 多实例协调器）、`activeQqAppIdsByRoot`（零开销 QQ 碰撞登记表）、`im/message` 置顶截胡 + `loader.await` 重排抢位、`im/button` 交互按钮回调接管、在线态同步 |
+| `src/im-bridge/buttons.ts` | 跨平台交互按钮卡片翻译（兼容 QQ `keyboard` + `confirm`/`toast` 增强）与有界防伪造 `OfficialButtonRegistry` |
+| `src/features/channel-capabilities.ts` | 统一渠道信息与运行时能力探测（动态读取 `im-core` 适配器 `modes.elements` 与 `limits`，透传至所有扩展 `ctx.channel` / `env.channel`） |
 | `settings-host.js` | `GET /official-im/list`、`POST /official-im/claim`、`/accounts/save` 同号 409 拦截、`defaultOfficialDataRootOf()`、`groupClientOf()` 屏蔽 `official-im` |
 | `client/qqbot-settings.js` | 账号页扫描认领弹窗（增量合并 + `claimSeqRef`）、`OFFICIAL_PLAT_SHORT` 展示名映射、`sessionKeyPrefixForAcct()` 统一 Dock 单会话键、隐藏 QQ 专属页签（指令面板/群管/禁言） |
 
@@ -6414,6 +6416,10 @@ getAll(scope) {
     - **权限分级冷却铁律**：飞书外部群 `232033`（其报错文案含 `"scope"` 字样！）、单人不在通讯录范围 `41050`、单资源 `230027` 与通用 `403` 只能走**单群/单人资源级冷却**；`503 Service Unavailable` 等临时故障走 `transient`（2 分钟单资源冷却）；只有应用级缺 scope（`99991672`/`99991668`/`99991663`、`one of the following scopes is required`）或已挂载适配器缺失接口才触发 bot 级 `permKey` 30 分钟冷却。
     - **按账号隔离目录 + 群友小传 `sessionKey` 统一**：名称缓存文件按 `satoriId` 拆分为 `im-name-cache-<slug>-<hash>.json`（共用显式 `dataRoot` 时互不覆写；若需彻底避免 `lookupUserName` 经旧台账兜底跨号读名，账号还应同时隔离 `stickerDir`，默认 `dshqqbot-im/<platform>-<selfId>` 已自动隔离）；`inbound.ts` 的 `setPendingMemo` 改走 `manager.sessionKeyForPeer(scope, peerId)` 且仅在真正派发（`inject`/`followup`）前提交，杜绝未唤醒回合遗留孤儿小传。
     - **全平台 `[当前会话]` 上下文注入（PR #163）**：`session-manager.ts` 的 `qqbot:session-kind` 放开全官方 IM 平台（按 `platform + appId` 严校归属，跳过 QQ 专属 `bot_state`）；非 QQ 通道输出完整 `chat_id` 与私聊对端 `对方 ID`（重启后可从 `msg-history/c2c_<chatId>` 恢复），既防 AI 混淆私聊/群聊，也方便兜底调用 `lark-cli` 等平台连接器；飞书 `getChat` 优先取 `i18n_names.zh_cn` 规避顶层 `name` 残留建号初始名。
+13. **跨平台交互按钮卡片、回调接管与运行时渠道能力探测（PR #164）**：
+    - **运行时能力自探测（零手动维护表）**：`src/features/channel-capabilities.ts` 通过 `probeOfficialChannelInfo()` 直接读取已挂载 `im-core` 适配器的 `modes[id].elements`（`ElementRegistry.has/keys`）与按按钮交互模式分桶聚合的 `limits`（不跨 `link` 模式与 `callback` 模式混取最大值），自动派生 `buttonMode`（`callback` / `input-fill` / `link-only` / `none`）与 15 项能力位（官方撤回链路未实现前 `recall` 严格保持 `false`），并同源暴露 `ctx.channel` / `env.channel` 到入站（**绝不覆盖既有 `ctx.platform`**）、出站（按 `owner` 发送实例隔离，同 `dataRoot` 不互相覆盖）、命令、工具 `enabled(env)`/`whenFn`/执行期与统一能力包（解析异常记 `ext-deliver.log` 留痕）。
+    - **QQ 按钮语义保留与安全过滤**：`OfficialImSender.sendDecorated()` / `sendMarkdownWithKeyboard()` 调用 `buildOfficialButtonCardElement()`：外链（`type=0`）仅放行 `http(s)://` 且**拒绝携带人员权限限制（`permission.type !== 2`）的受限外链**；`type=2` 在支持 `buttonInputFill` 的渠道保留原生 `<button type="input">`；在不支持 `input-fill` 的回调渠道上，未显式声明 `enter: true` 的 `type=2` 按钮若支持 `buttonConfirm`（如飞书 Card 2.0）则自动补原生二次确认弹窗，否则跳过不擅自直发。
+    - **两阶段按钮登记 + 同步 Toast 回执 + 严格准入不绕过**：`OfficialButtonRegistry` 采用 `stage()` → `commit()` / `abort()` 两阶段暂存，明确发送失败只撤销暂存区**绝不淘汰既有已投递卡片的按钮**；`uncertain` 投递结果携带 `uncertainDelivery: true` 标记让外层 `isUncertainNetworkError` 统一禁重发；`hook.ts` 在存在 `dsh-im` 时 `interaction/button` 严格让流不绕过官方准入；`handleButtonClick()` 同步返回 `info` 级 Toast（不谎称会话已执行），缺真实消息 ID 时不把合成 ID 写入 `platformRef.messageKey`，并在提交前失败或释放时撤销点击去重（`unmarkClick`）允许用户重按恢复。
 
 ### 56.4 官方 IM 排障速查
 
@@ -6425,3 +6431,4 @@ getAll(scope) {
 | 飞书与 QQ 共用工作区时侧栏群聊/出站串台 | 检查 `accounts` 里该官方账号的 `dataRoot` 是否在 `dshqqbot-im/<platform>-<selfId>` 下 |
 | 认领页显示官方 QQ 标红不可认领 / 保存报 409 | 与启用中的自研 QQ 实例（含 `__FROM_ENV__` 解析出的 `QQBOT_APPID`）撞号；先停用其一防腾讯互踢 |
 | 官方 IM 发图不显示或纯文本模型报错 | 检查 `ctx.im.media.readFile` 是否返回字节及 `image-path-cache` 是否落盘；确认模型不支持 image 时 `imageAggregate` 不会强塞 `ImageBlock` |
+| 点击飞书卡片按钮无反应或提示「按钮已过期」 | 检查飞书开放平台应用是否已订阅 `card.action.trigger` 事件回调；若刚重启进程，旧卡片按钮不在内存注册表内属预期 fail-closed 保护，重新触发一条带按钮消息即可 |

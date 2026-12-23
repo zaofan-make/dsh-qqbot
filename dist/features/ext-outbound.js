@@ -45,6 +45,7 @@ import { scanExtFiles } from './ext-packs.js';
 import { basename, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseOutbound, resolveSource, stripDirectives } from '../transport/rich-media.js';
+import { resolveChannelInfo, } from './channel-capabilities.js';
 /** 扩展文件允许的扩展名（与 extension-store 的 ALLOWED_EXT 同款） */
 const ALLOWED_EXT = new Set(['.js', '.mjs', '.cjs']);
 /** 出站扩展子目录名（与 inbound / hooks / tools / botplay 并列的第六套） */
@@ -75,6 +76,8 @@ export function outboundExtensionsDir(dataRoot) {
 }
 const buckets = new Map();
 const ownerKey = new WeakMap();
+/** 按发送实例（owner）独立保存渠道能力提供器，避免同 dataRoot 多实例互相覆盖渠道配置 */
+const ownerChannel = new WeakMap();
 let fallbackKey = '';
 /** 统一扩展配置文件 ID 规范化（与 settings-host.js extConfigPath 100% 同口径：保留中文，其余非安全字符转下划线） */
 export function sanitizeExtConfigId(rawId) {
@@ -89,14 +92,18 @@ export function isUncertainNetworkError(err) {
     for (let hop = 0; hop < 5 && cur !== null && cur !== undefined; hop++) {
         const parts = [];
         if (cur instanceof Error) {
+            const flagged = cur;
+            if (flagged.uncertainDelivery === true || flagged.code === 'UNCERTAIN_DELIVERY')
+                return true;
             parts.push(cur.name, cur.message);
-            const code = cur.code;
-            if (typeof code === 'string' || typeof code === 'number')
-                parts.push(String(code));
-            cur = cur.cause;
+            if (typeof flagged.code === 'string' || typeof flagged.code === 'number')
+                parts.push(String(flagged.code));
+            cur = flagged.cause;
         }
         else if (typeof cur === 'object') {
             const o = cur;
+            if (o.uncertainDelivery === true || o.code === 'UNCERTAIN_DELIVERY')
+                return true;
             if (typeof o.name === 'string')
                 parts.push(o.name);
             if (typeof o.message === 'string')
@@ -123,16 +130,17 @@ function obKey(dataRoot) {
         return raw.replace(/\/+$/, '');
     return raw.replace(/[\\/]+/g, '/').replace(/\/+$/, '').toLowerCase();
 }
-function ensureBucket(dataRoot, logger, apiCall, kernel, cwd) {
+function ensureBucket(dataRoot, logger, apiCall, kernel, cwd, channel) {
     const k = obKey(dataRoot);
     let b = buckets.get(k);
-    // ★ issue #135：kernel / cwd 与 apiCall 同口径 —— 只在「有值」时写进 cfg。
+    // ★ issue #135：kernel / cwd / channel 与 apiCall 同口径 —— 只在「有值」时写进 cfg。
     //   ⚠️ 更新已有桶时必须**先展开旧 cfg**：否则同一个 dataRoot 后来再调一次
-    //      不传 kernel/cwd 的 configureOutboundExtensions，先前接好的线会被整锅端掉。
+    //      不传 kernel/cwd/channel 的 configureOutboundExtensions，先前接好的线会被整锅端掉。
     const patch = {
         ...(apiCall !== undefined ? { apiCall } : {}),
         ...(kernel !== undefined ? { kernel } : {}),
         ...(cwd !== undefined ? { cwd } : {}),
+        ...(channel !== undefined ? { channel } : {}),
     };
     if (!b) {
         b = {
@@ -165,10 +173,13 @@ function bucketOf(sender) {
 }
 /** 配置出站扩展的数据根与日志器（插件启动时调一次；热刷时复用） */
 export function configureOutboundExtensions(opts) {
-    ensureBucket(opts.dataRoot, opts.logger, opts.apiCall, opts.kernel, opts.cwd);
+    ensureBucket(opts.dataRoot, opts.logger, opts.apiCall, opts.kernel, opts.cwd, opts.channel);
     // owner = 该实例的 QQBotSender（bot）对象：runOutboundChain 从 opts.sender 反查它
-    if (opts.owner)
+    if (opts.owner) {
         ownerKey.set(opts.owner, obKey(opts.dataRoot));
+        if (opts.channel !== undefined)
+            ownerChannel.set(opts.owner, opts.channel);
+    }
 }
 /** 当前已配置的出站扩展数据根（空串=没配）—— 供热刷判断"刷的是不是你要的那个实例" */
 /**
@@ -179,13 +190,18 @@ export function configureOutboundExtensions(opts) {
  *   两个对象不是同一个 ⇒ WeakMap 永远 miss ⇒ 多实例下所有出站都会跳过扩展。
  *   所以 sender 创建后要单独登记一次（SDK bot 可同时登记，无害）。
  */
-export function registerOutboundOwner(dataRoot, owner) {
-    if (owner && typeof owner === 'object')
+export function registerOutboundOwner(dataRoot, owner, channel) {
+    if (owner && typeof owner === 'object') {
         ownerKey.set(owner, obKey(dataRoot));
+        if (channel !== undefined)
+            ownerChannel.set(owner, channel);
+    }
 }
 export function unregisterOutboundOwner(owner) {
-    if (owner && typeof owner === 'object')
+    if (owner && typeof owner === 'object') {
         ownerKey.delete(owner);
+        ownerChannel.delete(owner);
+    }
 }
 export function currentOutboundDataRoot() {
     return String(buckets.get(fallbackKey)?.cfg.dataRoot ?? '');
@@ -891,6 +907,7 @@ export function makeOutboundCtx(initialText, opts = {}, state = { text: initialT
         owners: Array.isArray(opts.owners) ? opts.owners.map(String) : [],
         apiCall: opts.apiCall,
         kernel: opts.kernel,
+        get channel() { return resolveChannelInfo(opts.channel); },
         logger,
         // ★ 2026-11-24（社区补丁 Bemly/dsh-plug 指出）：由挂载点提供，缺则 undefined；异常一律 fail-soft
         ...(typeof opts.appendWake === 'function'
@@ -1238,13 +1255,28 @@ async function runOutboundChainImpl(text, opts = {}) {
     // ★ 配置兜底：挂载点（transport 层）只关心正文，拿不到 dataRoot/logger 是常态
     //   ⇒ 这里用启动时 `configureOutboundExtensions()` 记住的那份补上，
     //     扩展的 `ctx.dataRoot` / `ctx.logger` 才不会空（示范"读表情包库"就靠它）。
-    const bucket = bucketOf(opts.sender);
+    const senderObj = opts.sender;
+    const bucket = bucketOf(senderObj);
+    // 渠道提供器优先按实际发送实例隔离：1) 显式 opts.channel；2) 绑定在 sender 上的 ownerChannel；
+    // 3) sender 自带的动态 channelInfo()；4) 同 dataRoot 桶兜底
+    const senderLevelChannel = (() => {
+        if (senderObj && typeof senderObj === 'object') {
+            const bound = ownerChannel.get(senderObj);
+            if (bound !== undefined)
+                return bound;
+            const dyn = senderObj.channelInfo;
+            if (typeof dyn === 'function')
+                return () => dyn.call(senderObj);
+        }
+        return bucket?.cfg.channel;
+    })();
     const merged = {
         // ★ issue #135：把桶里接好的 kernel / cwd 带进 ctx。
         //   注意顺序 —— 必须放在 `...opts` **之前**，让调用方显式传的值优先，
         //   否则「外层特意指定别的 ctx」会被桶里的盖掉。
         ...(bucket?.cfg.kernel !== undefined ? { kernel: bucket.cfg.kernel } : {}),
         ...(bucket?.cfg.cwd !== undefined ? { cwd: bucket.cfg.cwd } : {}),
+        ...(senderLevelChannel !== undefined ? { channel: senderLevelChannel } : {}),
         ...(bucket?.cfg.dataRoot ? { dataRoot: bucket.cfg.dataRoot } : {}),
         ...(bucket?.cfg.logger ? { logger: bucket.cfg.logger } : {}),
         // ★ 2026-11-15：出站扩展也要能发**按钮卡片**、调官方 API（`/会话列表` 那种 msg_type:2），
@@ -1260,6 +1292,9 @@ async function runOutboundChainImpl(text, opts = {}) {
     }
     if (merged.cwd === undefined && bucket?.cfg.cwd !== undefined) {
         merged.cwd = bucket.cfg.cwd;
+    }
+    if (merged.channel === undefined && senderLevelChannel !== undefined) {
+        merged.channel = senderLevelChannel;
     }
     const logger = merged.logger ?? { info() { }, warn() { }, debug() { }, error() { } };
     // ★ P1：多实例且查不到归属 ⇒ exts 为空 = **直通**（fail-closed，绝不拿别人的扩展规则处理这条消息）

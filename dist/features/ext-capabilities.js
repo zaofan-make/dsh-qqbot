@@ -53,6 +53,7 @@ import { nsPathsOf, DEFAULT_NS } from './ns-guard.js';
 import { dshHomePath, resolveProfileName } from '../shared/utils.js';
 import { getSessionPrompt, setSessionPrompt, listSessionPrompts } from './session-prompt-store.js';
 import { buildGatewayEventScope, getActiveGatewayOwner, isGatewayOwnerActive, registerGatewayEventListener, } from './ext-gateway-events.js';
+import { resolveChannelInfo, } from './channel-capabilities.js';
 // ── 自带 token 管理（不依赖 groupAdmin 开关，第三方用户也能用）──────────────
 //   key = appId；value = { token, expireAt }。token 官方有效期 ~7200s，这里按 60s 余量提前过期。
 const tokenCache = new Map();
@@ -1320,6 +1321,11 @@ export function makeExtCaps(deps) {
         },
         owners,
         peer: { scope: String(deps.scope ?? ''), peerId: String(deps.peerId ?? '') },
+        get channel() {
+            return resolveChannelInfo(deps.channel, undefined, (err) => {
+                noteDeliver('channel', false, err);
+            });
+        },
         /** ★ 回灌钩子要的「父会话 id」（= `session/event` 的 `session.id`，不是 agent.id） */
         peerSessionId: String(deps.peerSessionId ?? ''),
         log: (...args) => {

@@ -15,7 +15,11 @@
 import { readFile, stat } from 'node:fs/promises';
 import { basename, extname, resolve as resolvePath } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { getOfficialPlatformProfile, } from './types.js';
+import { isUncertainNetworkError } from '../features/ext-outbound.js';
+import { probeOfficialChannelInfo } from '../features/channel-capabilities.js';
+import { buildOfficialButtonCardElement, OfficialButtonRegistry } from './buttons.js';
+import { buildOfficialMarkdownElement, getOfficialPlatformProfile, } from './types.js';
+export { buildOfficialMarkdownElement };
 const MAX_PEER_CTX = 500;
 const PEER_CTX_TTL_MS = 2 * 60 * 60_000;
 const MAX_QUOTED_KEYS = 500;
@@ -105,14 +109,6 @@ export function buildOfficialMediaElement(kind, src, name) {
         children: [child],
     };
 }
-/** 构造 `<markdown>` 元素（供 `ctx.im.stream` 走 `expandMarkdown` 渲染 GFM，而非纯文本） */
-export function buildOfficialMarkdownElement(text) {
-    return {
-        type: 'markdown',
-        attrs: { content: text },
-        children: [{ type: 'text', attrs: { content: text }, children: [] }],
-    };
-}
 /** 本地路径转 `file://` URL（Windows 盘符路径经 `pathToFileURL` 规范编码） */
 export function toOfficialFileUrl(localPath) {
     const raw = String(localPath ?? '').trim();
@@ -145,13 +141,44 @@ export function createOfficialImSender(opts) {
     const { satoriId, platform, getIm, getFallbackBot, logger } = opts;
     const peerContexts = new Map();
     const quotedOnce = new Set();
+    const buttonRegistry = opts.buttonRegistry ?? new OfficialButtonRegistry();
+    const channelInfo = (chatKey) => {
+        // 若调用方未指定 chatKey，优先复用最近已知聊天的 chatKey 尝试命中 `im.bot(chatKey)`，
+        // 防止仅收在 `im` 服务内部、未挂 `root.bots` 的适配器永远跌落到保守基线
+        let effChatKey = chatKey;
+        if (!effChatKey) {
+            for (const ctxEntry of peerContexts.values()) {
+                if (ctxEntry.chatKey) {
+                    effChatKey = ctxEntry.chatKey;
+                    break;
+                }
+            }
+        }
+        return probeOfficialChannelInfo({
+            platform,
+            satoriId,
+            getIm,
+            getFallbackBot,
+            ...(effChatKey ? { chatKey: effChatKey } : {}),
+        });
+    };
+    /** 判断是否为“投递结果不确定”错误（平台可能已发出去，严禁降级重发导致双发） */
+    const isUncertainSendError = (err) => {
+        if (isUncertainNetworkError(err))
+            return true;
+        const msg = err instanceof Error ? err.message : String(err ?? '');
+        return /出站状态不确定|uncertain/i.test(msg);
+    };
     const capabilities = {
         platform,
         streaming: true,
-        inlineKeyboard: false,
+        get inlineKeyboard() {
+            return channelInfo().has('inlineKeyboard');
+        },
         suggestPrompt: false,
         fileUrlMedia: true,
         groupAdmin: false,
+        // 撤回链路（recallLast / recallByIndex）尚未接入适配器，实现前保持 false
         recall: false,
         quoteTextNative: true,
     };
@@ -287,7 +314,11 @@ export function createOfficialImSender(opts) {
         if (res.status === 'uncertain') {
             const msg = `[im-bridge] 出站状态不确定（禁止自动重试防双发, ${chatKey}）: ${res.error || 'uncertain'}`;
             logger.warn?.(msg);
-            throw new Error(msg);
+            // 附加公共结构化标记，确保外层 sendViaOutboundChannel / outbound-buffer 的 isUncertainNetworkError 统一拦截重发
+            const err = new Error(msg);
+            err.uncertainDelivery = true;
+            err.code = 'UNCERTAIN_DELIVERY';
+            throw err;
         }
         // status === 'failed' 或 dropped: true
         const errMsg = `[im-bridge] 出站发送失败 (${chatKey}${res.dropped ? ', dropped' : ''}): ${res.error || 'unknown error'}`;
@@ -326,10 +357,68 @@ export function createOfficialImSender(opts) {
     const sendText = async (target, content) => {
         return await sendMarkdown(target, content);
     };
-    const sendMarkdownWithKeyboard = async (target, content, _keyboard) => {
-        return await sendMarkdown(target, content);
+    /** 为不确定投递错误补打公共结构化标记，确保外层 isUncertainNetworkError 100% 同口径拦截重发 */
+    const markUncertainError = (err) => {
+        if (err instanceof Error) {
+            const flagged = err;
+            flagged.uncertainDelivery = true;
+            if (!flagged.code)
+                flagged.code = 'UNCERTAIN_DELIVERY';
+            return flagged;
+        }
+        const wrapped = new Error(String(err ?? 'uncertain delivery'));
+        wrapped.uncertainDelivery = true;
+        wrapped.code = 'UNCERTAIN_DELIVERY';
+        return wrapped;
     };
-    const sendDecorated = async (target, content, _decorations, _signal) => {
+    const sendMarkdownWithKeyboard = async (target, content, keyboard, signal) => {
+        const text = String(content ?? '');
+        const { chatKey, chatType, sendOpts, channelId, implicitQuoteCandidate } = resolveSendTarget(target);
+        const chan = channelInfo(chatKey);
+        const built = buildOfficialButtonCardElement({
+            markdownText: text,
+            keyboard,
+            channel: chan,
+            registry: buttonRegistry,
+            chatKey,
+            scope: target.scope,
+            peerId: target.targetId,
+        });
+        // 无有效按钮或当前渠道不支持内联按钮：直接按普通 Markdown 发送
+        if (!built) {
+            if (!text.trim())
+                return undefined;
+            return await callSendMarkdown(chatKey, chatType, channelId, text, sendOpts, implicitQuoteCandidate);
+        }
+        try {
+            const res = await callSendElement(chatKey, chatType, channelId, built.element, sendOpts, implicitQuoteCandidate);
+            // 平台确认投递（含 confirmed/partial）后才正式提交按钮并执行容量淘汰
+            buttonRegistry.commit(built.registeredIds);
+            return res;
+        }
+        catch (err) {
+            // 投递状态不确定时严禁重发（防双发），统一补齐公共不确定标记并转入独立 uncertain 区
+            if (isUncertainSendError(err)) {
+                buttonRegistry.commitUncertain(built.registeredIds);
+                throw markUncertainError(err);
+            }
+            // 明确发送失败：仅撤销本次暂存按钮（绝不误淘汰既有已投递卡片）
+            buttonRegistry.abort(built.registeredIds);
+            // 若调用方取消信号已触发（如前台超时中止），绝不再启动新的纯 Markdown 降级投递
+            if (signal?.aborted) {
+                throw err;
+            }
+            const errMsg = err instanceof Error ? err.message : String(err);
+            logger.warn?.(`[im-bridge] 交互按钮卡片发送失败，已回退纯 Markdown (${chatKey}): ${errMsg}`);
+            if (!text.trim())
+                throw err;
+            return await callSendMarkdown(chatKey, chatType, channelId, text, sendOpts, implicitQuoteCandidate);
+        }
+    };
+    const sendDecorated = async (target, content, decorations, signal) => {
+        if (decorations?.keyboard) {
+            return await sendMarkdownWithKeyboard(target, content, decorations.keyboard, signal);
+        }
         return await sendMarkdown(target, content);
     };
     const sendMedia = async (target, kind, source) => {
@@ -430,6 +519,8 @@ export function createOfficialImSender(opts) {
     return {
         capabilities,
         satoriId,
+        buttonRegistry,
+        channelInfo,
         rememberInboundContext,
         getPeerContext,
         getImService: getIm,

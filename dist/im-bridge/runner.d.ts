@@ -15,7 +15,7 @@ import type { ImQQBotConfig } from '../config.js';
 import type { Logger } from '../types.js';
 import { SessionManager, type DshAgentRegistry } from '../session/index.js';
 import { type OfficialImSender } from './sender.js';
-import { type ImConnectorDispatchLike, type ImCoreBotLike, type ImServiceLike, type InboundEnvelope } from './types.js';
+import { type ImButtonRespondPayloadLike, type ImConnectorDispatchLike, type ImCoreBotLike, type ImServiceLike, type InboundEnvelope } from './types.js';
 export interface ClaimedBotRuntimeOptions {
     ctx: Context;
     agents: DshAgentRegistry;
@@ -66,11 +66,53 @@ export declare class ClaimedBotRuntime {
     /** 入站消息幂等去重（防止 dsh-im 恢复重投或双路重复触发） */
     private markSeen;
     private unmarkSeen;
-    /** 处理一条已认领机器人的入站信封（按会话串行化） */
-    handleEnvelope(env: InboundEnvelope): Promise<{
+    /** 处理一条已认领机器人的入站信封（按会话串行化）；`opts` 供内部调用方感知提交态与出队前权限复核 */
+    handleEnvelope(env: InboundEnvelope, opts?: {
+        state?: {
+            committed: boolean;
+        };
+        beforeDispatch?: () => {
+            ok: true;
+        } | {
+            ok: false;
+            reason: string;
+        };
+    }): Promise<{
         handled: boolean;
         reason?: string;
     }>;
+    /**
+     * 处理官方 IM 交互按钮点击回调（同步校验 + 立即 Toast 回执 + 异步合成入站消息）。
+     *
+     * 关键时序：
+     * - 飞书 `card.action.trigger` 要求在 `callbackAnswerMs`（1.5s）内回执，因此权限、归属、去重与
+     *   `respond({ toast })` 都在同步阶段立即完成（绝不等待会话队列或 LLM）；
+     * - 仅认领本插件签发前缀（`qqbot:btn:`）的按钮，其它来源的按钮原样放行；
+     * - 校验通过后合成 `InboundEnvelope`（`wasMentioned: true`），经 `handleEnvelope` 走完整 P1 管线唤醒 AI。
+     */
+    handleButtonClick(params: {
+        buttonId: string;
+        chatKey: string;
+        chatType?: string;
+        chatName?: string;
+        userId: string;
+        userName?: string;
+        messageId?: string;
+        messageKey?: string;
+        eventId?: string;
+        time?: number;
+        referrer?: unknown;
+        via: 'dsh-im' | 'im-core';
+        raw?: unknown;
+        respond?: (reply: ImButtonRespondPayloadLike) => Promise<void> | void;
+    }): {
+        handled: boolean;
+        reason: string;
+        dispatchPromise?: Promise<{
+            handled: boolean;
+            reason?: string;
+        }>;
+    };
     dispose(): Promise<void>;
 }
 //# sourceMappingURL=runner.d.ts.map
