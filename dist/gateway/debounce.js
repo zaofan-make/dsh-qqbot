@@ -14,6 +14,7 @@ import { applyInjectRules } from '../transport/inject-rules.js';
 import { appendFileSync } from 'node:fs';
 import { stripLeadingMentions } from '../shared/mention-clean.js';
 import { peerOfMessage } from '../shared/peer-key.js';
+import { resolveMentionNames } from '../features/chat-ledger.js';
 import { join } from 'node:path';
 const DEFAULTS = {
     enabled: true,
@@ -231,13 +232,16 @@ function attachmentNote(atts, processed, imgCtx) {
  *   窗口里其实**已经按 messageId 存了每条的引用**（`w.quoteByMsg`，见 recordEntry），
  *   这里按 messageId 取出来，用与正常派发相同的 `buildQuotePart()` 拼在前面。
  */
-function buildInterjectText(entries, note, quoteByMsg, stickerDir = '', dataRoot) {
+function buildInterjectText(entries, note, quoteByMsg, stickerDir = '', dataRoot, nameLookup) {
     const lines = [];
     for (const e of entries) {
         const m = e.msg;
         const chatKey = String(m.platformRef?.chatKey ?? '').trim() || undefined;
         const atts = attachmentNote(m.attachments, e.processed, { dataRoot, chatKey, stickerDir });
-        const body = [String(m.content ?? '').trim(), atts].filter(Boolean).join(' ') || '(无文字内容)';
+        const rawContent = String(m.content ?? '').trim();
+        const gid = m.kind === 'group' ? String(m.groupOpenid ?? '').trim() : '';
+        const resolvedContent = gid ? resolveMentionNames(rawContent, stickerDir, gid, nameLookup) : rawContent;
+        const body = [resolvedContent, atts].filter(Boolean).join(' ') || '(无文字内容)';
         // 引用块（有才拼；超长截断交给 buildQuotePart 内部逻辑）
         let quotePart = '';
         const mid = String(m.messageId ?? '');
@@ -270,14 +274,14 @@ function interjectBatch(rec, entries, logger, quoteByMsg, stickerDir = '', agg,
  * ★ 2026-11-07 主人实测：**插话不走 handleInbound**，于是「自定义小提醒」不会触发。
  *   这里把配置传进来，在拼完插话文本后补跑一遍规则（与正常入站同一套）。
  */
-injectRules) {
+injectRules, nameLookup) {
     const a = rec.agent;
     if (!a || typeof a.inject !== 'function')
         return false;
     // 逐次缩短提示(2026-10-09): 本回合第 n 次插话就用第 n 档; 注入成功后才 +1（失败回落排队，不算插过）
     const seq = Number(rec.interjectSeq) || 0;
     // ★ 2026-11-02：把窗口上按 messageId 存的引用一起带上（否则插话里"这条"指代不明）
-    let text = buildInterjectText(entries, interjectNoteFor(seq, rec.sessionId), quoteByMsg, stickerDir, agg?.dataRoot);
+    let text = buildInterjectText(entries, interjectNoteFor(seq, rec.sessionId), quoteByMsg, stickerDir, agg?.dataRoot, nameLookup);
     if (!text)
         return false;
     // 自定义小提醒：插话这条路径原本完全绕过了 handleInbound，规则不会生效（主人实测发现）。
@@ -501,7 +505,7 @@ onControl) {
                         }, {
                             rules: config.injectRules,
                             imageHint: config.imageHint !== false,
-                        })) {
+                        }, w.nameLookup)) {
                             // ★ 2026-12-06（主人定 + CodeRabbit 第八轮 Minor）：防抖直注成功时与 inbound.ts 共用同一授权口径——
                             //   仅当本批成功进入当前回合的消息里存在白名单主人发言时，升级当前回合归属为该主人；
                             //   非主人消息绝不升级。
@@ -673,6 +677,7 @@ onControl) {
                         turnDeferred: true,
                         busySince: w.busySince ?? Date.now(),
                         silentRequeued: true,
+                        ...(w.nameLookup ? { nameLookup: w.nameLookup } : {}),
                         ...(flushPreDownloaded.size > 0 ? { preDownloadedByUrl: new Map(flushPreDownloaded) } : {}),
                     };
                     windows.set(key, targetW);
@@ -681,6 +686,8 @@ onControl) {
                     targetW.entries = [...entries, ...targetW.entries];
                     targetW.turnDeferred = true;
                     targetW.silentRequeued = true;
+                    if (w.nameLookup && !targetW.nameLookup)
+                        targetW.nameLookup = w.nameLookup;
                     if (flushPreDownloaded.size > 0) {
                         if (!targetW.preDownloadedByUrl)
                             targetW.preDownloadedByUrl = new Map();
@@ -804,6 +811,7 @@ onControl) {
                         history: hist,
                         aggregated: w.turnDeferred === true,
                         ...(consumedIds.size > 0 ? { qqConsumedHistoryIds: [...consumedIds] } : {}),
+                        ...(w.nameLookup ? { nameLookup: w.nameLookup } : {}),
                     };
                     const curQuote = lastMid && w.quoteByMsg ? w.quoteByMsg.get(lastMid) : undefined;
                     if (curQuote)
@@ -959,12 +967,15 @@ onControl) {
                                         quote: w.quote,
                                         quoteByMsg: w.quoteByMsg,
                                         turnDeferred: w.turnDeferred,
+                                        ...(w.nameLookup ? { nameLookup: w.nameLookup } : {}),
                                         ...(flushPreDownloaded.size > 0 ? { preDownloadedByUrl: new Map(flushPreDownloaded) } : {}),
                                     };
                                     windows.set(key, targetW);
                                 }
                                 else {
                                     targetW.entries = [...entries, ...targetW.entries];
+                                    if (w.nameLookup && !targetW.nameLookup)
+                                        targetW.nameLookup = w.nameLookup;
                                     if (flushPreDownloaded.size > 0) {
                                         if (!targetW.preDownloadedByUrl)
                                             targetW.preDownloadedByUrl = new Map();
@@ -997,6 +1008,7 @@ onControl) {
                         ...(hasForceWake ? { qqInboundForceWake: true } : {}),
                         ...(allSilentOnly ? { qqInboundSilentOnly: true } : {}),
                         ...(silentOnlyReason ? { qqInboundSilentOnlyReason: silentOnlyReason } : {}),
+                        ...(w.nameLookup ? { nameLookup: w.nameLookup } : {}),
                     });
                 }
             }
@@ -1309,6 +1321,9 @@ onControl) {
                 w.quoteByMsg.set(_mid, _q);
             }
         }
+        const _nl = ctx.state.nameLookup;
+        if (typeof _nl === 'function')
+            w.nameLookup = _nl;
         dbg(`  win=${w.entries.length} new=${isNewer} order=[${w.entries.map(e => JSON.stringify(String(e.msg.content ?? '').slice(0, 16))).join(',')}]`);
         if (isNewer) {
             // 最近说话者(按服务器时间)刚又开口 → 重新等 ta 停口 silenceMs

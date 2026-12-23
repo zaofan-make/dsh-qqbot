@@ -139,7 +139,7 @@ function classifyNameError(err: unknown): NameErrorClass {
     return 'resource-denied';
   }
 
-  // 2. 应用级缺 scope / 适配器不支持（确认是全 bot 级失败）
+  // 2. 应用级缺 scope / 适配器不支持（确认是全 bot 级失败；严禁匹配宽泛的 'unavailable' 防 503 Service Unavailable 误锁全号 30m）
   if (numCode === 99991672 || numCode === 99991668 || numCode === 99991663) {
     return 'app-permission';
   }
@@ -151,7 +151,6 @@ function classifyNameError(err: unknown): NameErrorClass {
     || msg.includes('cannot list the members')
     || msg.includes('method not supported')
     || msg.includes('not implemented')
-    || msg.includes('unavailable')
   ) {
     return 'app-permission';
   }
@@ -420,15 +419,16 @@ async function raceBounded<T>(promise: Promise<T>, timeoutMs: number): Promise<T
  * 为不接受或忽略 AbortSignal 的底层适配器调用加装硬中止护栏：
  * signal 触发（超时或 dispose）立即 reject，防止 inflight 槽位与 AbortController 永久挂死。
  */
-async function callWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  void promise.catch(() => {});
+async function callWithSignal<T>(promise: Promise<T> | T, signal: AbortSignal): Promise<T> {
+  const p = Promise.resolve(promise);
+  void p.catch(() => {});
   if (signal.aborted) {
     throw new Error('aborted');
   }
   let onAbort: (() => void) | undefined;
   try {
     return await Promise.race([
-      promise,
+      p,
       new Promise<never>((_resolve, reject) => {
         onAbort = () => reject(new Error('aborted'));
         signal.addEventListener('abort', onAbort, { once: true });
@@ -526,12 +526,14 @@ export function createOfficialNameResolver(opts: OfficialNameResolverOptions): O
     persistTimer.unref?.();
   };
 
-  const rememberUserName = (userId: string, rawName: string): void => {
+  const rememberUserName = (userId: string, rawName: string, onlyIfOlderThan?: number): void => {
     if (disposed) return;
     const uid = String(userId ?? '').trim();
     const clean = sanitizeResolvedName(rawName, uid);
     if (!uid || !clean) return;
     const prev = users.get(uid);
+    // 防止更早发起的慢查询回包覆盖期间已由实时事件/新查询写入的新姓名
+    if (onlyIfOlderThan !== undefined && prev && prev.at >= onlyIfOlderThan) return;
     const changed = !prev || prev.name !== clean;
     users.delete(uid);
     users.set(uid, { name: clean, at: Date.now() });
@@ -539,12 +541,13 @@ export function createOfficialNameResolver(opts: OfficialNameResolverOptions): O
     if (changed) schedulePersist();
   };
 
-  const rememberChatName = (chatId: string, rawName: string): void => {
+  const rememberChatName = (chatId: string, rawName: string, onlyIfOlderThan?: number): void => {
     if (disposed) return;
     const cid = String(chatId ?? '').trim();
     const clean = sanitizeResolvedName(rawName, cid);
     if (!cid || !clean) return;
     const prev = chats.get(cid);
+    if (onlyIfOlderThan !== undefined && prev && prev.at >= onlyIfOlderThan) return;
     const changed = !prev || prev.name !== clean;
     chats.delete(cid);
     chats.set(cid, { name: clean, at: Date.now() });
@@ -708,6 +711,7 @@ export function createOfficialNameResolver(opts: OfficialNameResolverOptions): O
           return;
         }
 
+        const startedAt = Date.now();
         const scoped = makeScopedAbort(fetchTimeoutMs);
         cleanup = scoped.cleanup;
         const { ac } = scoped;
@@ -727,7 +731,7 @@ export function createOfficialNameResolver(opts: OfficialNameResolverOptions): O
             if (!u || !u.id || u.self === true) continue;
             const nm = sanitizeResolvedName(u.name, u.id);
             if (nm) {
-              rememberUserName(u.id, nm);
+              rememberUserName(u.id, nm, startedAt);
               total += 1;
             }
           }
@@ -788,6 +792,9 @@ export function createOfficialNameResolver(opts: OfficialNameResolverOptions): O
         if (typeof provider.fetchUserName !== 'function') return undefined;
         const im = getIm();
         const bot = resolveBotForChat(im, chatKey, eventBot);
+        const isBuiltinProvider = provider === LARK_NAME_PROVIDER || provider === GENERIC_STANDARD_PROVIDER;
+        if (!im && !bot && isBuiltinProvider) return undefined;
+        const startedAt = Date.now();
         const scoped = makeScopedAbort(fetchTimeoutMs);
         cleanup = scoped.cleanup;
         const { ac } = scoped;
@@ -801,10 +808,13 @@ export function createOfficialNameResolver(opts: OfficialNameResolverOptions): O
         if (disposed || ac.signal.aborted) return undefined;
         const clean = sanitizeResolvedName(name, userId);
         if (clean) {
-          rememberUserName(userId, clean);
+          rememberUserName(userId, clean, startedAt);
           return clean;
         }
-        setCooldown(itemKey, TRANSIENT_ERROR_COOLDOWN_MS);
+        // 仅在查询后端实际就绪（或自定义 provider 主动返回空）时记录未命中冷却
+        if (im || bot || !isBuiltinProvider) {
+          setCooldown(itemKey, TRANSIENT_ERROR_COOLDOWN_MS);
+        }
         return undefined;
       } catch (err) {
         noteError('user', permKey, itemKey, err);
@@ -847,6 +857,9 @@ export function createOfficialNameResolver(opts: OfficialNameResolverOptions): O
         const provider = getOfficialNameProvider(platform);
         const im = getIm();
         const bot = resolveBotForChat(im, chatKey, eventBot);
+        const isBuiltinProvider = provider === LARK_NAME_PROVIDER || provider === GENERIC_STANDARD_PROVIDER;
+        if (!im && !bot && isBuiltinProvider) return cached?.name;
+        const startedAt = Date.now();
         const scoped = makeScopedAbort(fetchTimeoutMs);
         cleanup = scoped.cleanup;
         const { ac } = scoped;
@@ -862,10 +875,12 @@ export function createOfficialNameResolver(opts: OfficialNameResolverOptions): O
         if (disposed || ac.signal.aborted) return cached?.name;
         const clean = sanitizeResolvedName(name, chatId);
         if (clean) {
-          rememberChatName(chatId, clean);
+          rememberChatName(chatId, clean, startedAt);
           return clean;
         }
-        setCooldown(itemKey, TRANSIENT_ERROR_COOLDOWN_MS);
+        if (im || bot || !isBuiltinProvider) {
+          setCooldown(itemKey, TRANSIENT_ERROR_COOLDOWN_MS);
+        }
         return cached?.name;
       } catch (err) {
         noteError('chat', permKey, itemKey, err);

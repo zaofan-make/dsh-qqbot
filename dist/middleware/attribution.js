@@ -27,9 +27,9 @@
  * ⚠️ 只读 + 只回填，不写任何存储、不阻断消息，出错一律吞掉。
  */
 import { noteSegmentItem } from '../features/segment-ledger.js';
-import { dataRootOf } from '../gateway/data-root.js';
+import { dataRootOf, stickerDirOf } from '../gateway/data-root.js';
 import { appendMsgHistory, findSenderByQuote } from '../features/msg-history.js';
-import { c2cNameOf } from '../features/c2c-name.js';
+import { c2cNameFromStickerDir } from '../features/c2c-name.js';
 import { md5OfFilename } from '../shared/quote-match.js';
 import { peerOfMessage } from '../shared/peer-key.js';
 /**
@@ -140,14 +140,16 @@ export function historyRecorder(config, logger) {
             const { peerId } = peerOfMessage(msg);
             if (peerId && (kind === 'group' || kind === 'c2c')) {
                 const h = classifyForHistory(msg);
+                const rawSenderId = String(msg.senderId ?? '').trim();
+                const rawSenderName = String(msg.senderName ?? '').trim();
+                // 裸 ID 占位名（senderName === senderId）不算已补全昵称，仍回退私聊台账；优先使用自定义 stickerDir
+                const validSenderName = rawSenderName && rawSenderName !== rawSenderId ? rawSenderName : '';
                 appendMsgHistory(kind, peerId, {
                     id: String(msg.messageId ?? ''),
-                    s: String(msg.senderId ?? ''),
-                    // 优先使用入站已解析到的 senderName；C2C 缺失时再回退历史台账，避免旧昵称压过新名称
-                    n: String(msg.senderName
-                        || (kind === 'c2c' ? c2cNameOf(dataRootOf(config), String(msg.senderId ?? '')) : '')
-                        || msg.senderId
-                        || ''),
+                    s: rawSenderId,
+                    n: String(validSenderName
+                        || (kind === 'c2c' ? c2cNameFromStickerDir(stickerDirOf(config), rawSenderId) : '')
+                        || rawSenderId),
                     t: Date.now(),
                     k: h.k,
                     x: h.x,

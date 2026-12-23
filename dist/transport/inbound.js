@@ -606,6 +606,19 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
         }
     }
     // ── 获取或创建会话 ──
+    // 小传候选先暂存在本回合局部变量，仅在真正派发（inject/followup）前才写入 pendingMemoMap，
+    // 防止被价值评分拦截或会话重置终止的回合留下孤儿小传被下一轮错吃
+    let pendingMemoCandidate;
+    const commitPendingMemo = () => {
+        if (!pendingMemoCandidate)
+            return;
+        const c = pendingMemoCandidate;
+        pendingMemoCandidate = undefined;
+        try {
+            setPendingMemo(c.key, c.name, c.lines);
+        }
+        catch { /* ignore */ }
+    };
     const _pendingDr = dataRootOf(config);
     const _pendingPeerKey = `${scope}:${peerId}`;
     const _genBeforeCreate = currentPeerResetGen(_pendingDr, _pendingPeerKey);
@@ -979,7 +992,7 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
                                 const memoSessionKey = typeof manager.sessionKeyForPeer === 'function'
                                     ? manager.sessionKeyForPeer(scope, peerId)
                                     : `qqbot:${config.appId}:${scope}:${peerId}`;
-                                setPendingMemo(memoSessionKey, memoName, memoLines);
+                                pendingMemoCandidate = { key: memoSessionKey, name: memoName, lines: memoLines };
                                 // 不再记 24h 计时（去重交给 pre-step 的"上下文是否已有"）
                             }
                         }
@@ -1601,6 +1614,7 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
                 setInboundResult(false, 'session-reset');
                 return;
             }
+            commitPendingMemo();
             record.agent.inject(message);
             _commitPendingSilent();
             setInboundResult(true);
@@ -1646,6 +1660,7 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
             setInboundResult(false, 'session-reset');
             return;
         }
+        commitPendingMemo();
         record.agent.followup(message);
         _commitPendingSilent();
         markTurnDispatched(record, Date.now(), { refresh: !hostBusy });

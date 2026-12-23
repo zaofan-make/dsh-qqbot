@@ -6410,9 +6410,9 @@ getAll(scope) {
     - **安全与隔离红线**：`download_im_media` 由 `toolVisible()` 硬门控仅在 `transport === 'official-im'` 会话可见（自研 QQ 通道永不可见、零 token 占用）；工具不暴露 `chatKey` 参数，强制绑定当前会话坐标防跨会话越权；`parseOfficialMediaRef()` 仅放行 `#seq.index` 白名单，带内存+磁盘双层幂等缓存（磁盘命中按前 16 字节魔数重验真实图片）、并发单飞去重、50MB 上限与 30s 超时。
     - **防跨会话串图铁律**：对外虽保持紧凑 `im-media:#seq.index`，但对内读写图片路径缓存（`image-path-cache`）与持久化索引（`<dataRoot>/.qqbot/im-image-index.jsonl`，独立于 `attachments/im/` 免遭滚动清理、不污染 `image-url-ledger.jsonl`，并保留 `stickerId`/`stickerDir` 支持图库搬层自动恢复）**一律使用 `scopedImMediaCacheKey(chatKey, ref)` 绑定机器人与聊天坐标**，并在 `foldMedia` 中将正文与引用块里的 `[图片: im-media:...]` 转为全角，杜绝跨群/私聊同序号或手打引用串图。
 12. **P1.6 统一名称解析与历史名字功能对齐（PR #162）**：
-    - **发言台账纯净不变量**：`name-resolver.ts` **绝不**向 `group-members.jsonl` 写入整群未发言成员（否则会污染 `readGroupMembers()` 发言次数/排序及 `people_memo` 候选人）；仅由 `chatLedgerRecorder` 写入真实发言者。未发言群友的 `@昵称` 替换与主人撞名检测改走 `mCtx.state.nameLookup` 只读兜底（零污染、零跨号串台）。
-    - **权限分级冷却铁律**：飞书外部群 `232033`（其报错文案含 `"scope"` 字样！）、单人不在通讯录范围 `41050`、单资源 `230027` 与通用 `403` 只能走**单群/单人资源级冷却**；只有应用级缺 scope（`99991672`/`99991668`/`99991663`、`one of the following scopes is required`）或已挂载适配器缺失接口才触发 bot 级 `permKey` 30 分钟冷却。
-    - **按账号隔离缓存文件 + 群友小传 `sessionKey` 统一**：名称缓存文件按 `satoriId` 拆分为 `im-name-cache-<slug>-<hash>.json`（共用显式 `dataRoot` 时互不覆写）；`inbound.ts` 的 `setPendingMemo` 改走 `manager.sessionKeyForPeer(scope, peerId)`，修掉官方 IM 群聊小传因硬编码 `qqbot:` 前缀无法注入的历史隐患。
+    - **发言台账不污染约束**：`name-resolver.ts` **绝不**向 `group-members.jsonl` 写入整群未发言成员（否则会污染 `readGroupMembers()` 发言次数/排序及 `people_memo` 候选人）；`group-members.jsonl` 仅由既有业务链路写入（`chatLedgerRecorder` 发言记录，以及 QQ 侧 `src/features/group-hub.ts` 入群事件与 `src/features/group-join-request.ts` 入群申请，均由 `readGroupMembers()` 计入）。未发言群友的 `@昵称` 替换（含群历史 `mediaHistoryBuffer`、防抖 `debounceLayer` 与 `inbound.ts`）与主人撞名检测改走 `mCtx.state.nameLookup` 只读兜底。
+    - **权限分级冷却铁律**：飞书外部群 `232033`（其报错文案含 `"scope"` 字样！）、单人不在通讯录范围 `41050`、单资源 `230027` 与通用 `403` 只能走**单群/单人资源级冷却**；`503 Service Unavailable` 等临时故障走 `transient`（2 分钟单资源冷却）；只有应用级缺 scope（`99991672`/`99991668`/`99991663`、`one of the following scopes is required`）或已挂载适配器缺失接口才触发 bot 级 `permKey` 30 分钟冷却。
+    - **按账号隔离目录 + 群友小传 `sessionKey` 统一**：名称缓存文件按 `satoriId` 拆分为 `im-name-cache-<slug>-<hash>.json`（共用显式 `dataRoot` 时互不覆写；若需彻底避免 `lookupUserName` 经旧台账兜底跨号读名，账号还应同时隔离 `stickerDir`，默认 `dshqqbot-im/<platform>-<selfId>` 已自动隔离）；`inbound.ts` 的 `setPendingMemo` 改走 `manager.sessionKeyForPeer(scope, peerId)` 且仅在真正派发（`inject`/`followup`）前提交，杜绝未唤醒回合遗留孤儿小传。
 
 ### 56.4 官方 IM 排障速查
 

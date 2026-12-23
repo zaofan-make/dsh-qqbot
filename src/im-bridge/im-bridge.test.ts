@@ -3615,7 +3615,7 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
           directIntervalSec: 0,
           debounce: { enabled: false, silenceSec: 3, maxMsgs: 10, mentionDelayed: true, busySendMode: 'queue' },
         },
-        localModel: { enabled: true, mode: 'observe', threshold: 0.5, fallbackEnabled: true },
+        localModel: { enabled: true, valueGate: 'log', valueMinScore: 0.5, lexicalFallback: true, modelDir: join(tmpDir, 'no-onnx-model') },
       }),
       transport: 'official-im',
       platform: 'lark',
@@ -3641,5 +3641,290 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
     expect(picked?.name).toBe('小传测试君');
     expect(picked?.lines.some((l) => l.includes('爱吃猫粮'))).toBe(true);
     await handle.dispose();
+  });
+
+  it('P1.6d: debounce & media-history preserve nameLookup, 503 stays transient, cold backend skips miss cooldown, stale query never overwrites newer event name, sync provider works & blocked turn leaves no orphan memo', async () => {
+    const {
+      createOfficialNameResolver,
+      registerOfficialNameProvider,
+      unregisterOfficialNameProvider,
+    } = await import('./name-resolver.js');
+    const { readGroupMembers } = await import('../features/chat-ledger.js');
+    const { appendMemoLine, takePendingMemo } = await import('../features/people-memo.js');
+    const logger = createLogger();
+
+    // 1. 开启防抖 + 群历史缓冲：未发言成员的 <@id> 在群历史行和当前派发正文里均通过 nameLookup 翻成 @昵称，且不污染 group-members.jsonl
+    const host = createMockHost();
+    const { agents, created } = createMockAgents();
+    host.services.set('im', {
+      members: vi.fn(async () => ({
+        data: [
+          { id: 'ou_speaker_1', name: '发言大哥' },
+          { id: 'ou_silent_2', name: '未发言小红' },
+        ],
+      })),
+      bot: () => ({ id: 'lark:cli_deb_nl', platform: 'lark', selfId: 'cli_deb_nl' }),
+      send: vi.fn(async () => ({ status: 'confirmed' as const })),
+      sendMarkdown: vi.fn(async () => ({ status: 'confirmed' as const })),
+    } satisfies ImServiceLike);
+
+    const debRoot = join(tmpDir, 'deb-nl-root');
+    const debCfg = {
+      ...createBaseConfig(debRoot, {
+        requireMention: false,
+        behavior: {
+          freeIntervalSec: 0,
+          mentionIntervalSec: 0,
+          directIntervalSec: 0,
+          debounce: { enabled: true, silenceSec: 0.08, maxMsgs: 10, mentionDelayed: true, busySendMode: 'queue' },
+        },
+      }),
+      transport: 'official-im',
+      platform: 'lark',
+      officialSatoriId: 'lark:cli_deb_nl',
+      settingsNs: 'im-qqbot-lark-debnl',
+      dataRoot: debRoot,
+    } as unknown as ImQQBotConfig;
+    const debHandle = installOfficialImBridge(host.ctx, agents, debCfg, logger, {
+      claimsOverride: ['lark:cli_deb_nl'],
+      ownedByInstance: true,
+    });
+    const fallback = vi.fn(async (): Promise<ImOutcomeLike> => ({ kind: 'ignored' }));
+
+    // 连发两条进同一防抖窗口：第 1 条进群历史，第 2 条为当前派发消息，两条都 @ 了未发言成员 ou_silent_2
+    await host.waterfall('im/message', makeImEvent({
+      botId: 'lark:cli_deb_nl',
+      chatId: 'oc_deb_grp',
+      chatType: 'group',
+      sender: { id: 'ou_speaker_1', name: '' },
+      text: '第一句找 <@ou_silent_2>',
+      mentions: { self: false, all: false },
+      addressed: false,
+    }), fallback);
+    await host.waterfall('im/message', makeImEvent({
+      botId: 'lark:cli_deb_nl',
+      chatId: 'oc_deb_grp',
+      chatType: 'group',
+      sender: { id: 'ou_speaker_1', name: '' },
+      text: '第二句也找 <@ou_silent_2>',
+      mentions: { self: true, all: false },
+      addressed: true,
+    }), fallback);
+    await new Promise((r) => setTimeout(r, 220));
+    expect(created).toHaveLength(1);
+    const bodyText = JSON.stringify(created[0]!.followups[0]);
+    expect(bodyText).toContain('第一句找 @未发言小红');
+    expect(bodyText).toContain('第二句也找 @未发言小红');
+    expect(bodyText).not.toContain('@ou_sil');
+    await debHandle.dispose();
+    await new Promise((r) => setTimeout(r, 40));
+    expect(readGroupMembers(join(debRoot, '表情包'), 'oc_deb_grp').some((m) => m.mid === 'ou_silent_2')).toBe(false);
+
+    // 2. HTTP 503 Service Unavailable 只记 transient 单资源冷却，绝不锁全号 30 分钟；冷启动 !im && !bot 不记未命中冷却
+    let mountedIm: ImServiceLike | undefined = undefined;
+    const coldResolver = createOfficialNameResolver({
+      platform: 'lark',
+      satoriId: 'lark:cli_503',
+      dataRoot: join(tmpDir, 'r503-root'),
+      stickerDir: join(tmpDir, 'r503-root', '表情包'),
+      getIm: () => mountedIm,
+      logger,
+    });
+    const envColdDm = await coldResolver.enrichEnvelope({
+      platform: 'lark',
+      satoriId: 'lark:cli_503',
+      scope: 'c2c',
+      peerId: 'oc_dm_cold',
+      senderId: 'ou_cold_u',
+      messageId: 'm_cold_dm',
+      text: 'hi',
+      wasMentioned: true,
+      isSelfMessage: false,
+      timestamp: Date.now(),
+      media: [],
+      platformRef: { via: 'dsh-im', platform: 'lark', botId: 'lark:cli_503', chatKey: 'lark:cli_503|oc_dm_cold' },
+    });
+    expect(envColdDm.senderName).toBeUndefined();
+
+    const contact503 = vi.fn(async (uid: string) => {
+      if (uid === 'ou_503_u') throw new Error('HTTP 503 Service Unavailable');
+      return { code: 0, data: { user: { name: uid === 'ou_cold_u' ? '冷启动后恢复用户' : '正常用户B' } } };
+    });
+    mountedIm = {
+      bot: () => ({ id: 'lark:cli_503', internal: { contact: { user: { get: contact503 } } } }),
+    };
+    // 后端就绪后同一用户立刻重试成功（未被冷启动误冷却）
+    const envWarmDm = await coldResolver.enrichEnvelope({
+      platform: 'lark',
+      satoriId: 'lark:cli_503',
+      scope: 'c2c',
+      peerId: 'oc_dm_cold',
+      senderId: 'ou_cold_u',
+      messageId: 'm_warm_dm',
+      text: 'hi again',
+      wasMentioned: true,
+      isSelfMessage: false,
+      timestamp: Date.now(),
+      media: [],
+      platformRef: { via: 'dsh-im', platform: 'lark', botId: 'lark:cli_503', chatKey: 'lark:cli_503|oc_dm_cold' },
+    });
+    expect(envWarmDm.senderName).toBe('冷启动后恢复用户');
+
+    // ou_503_u 报 503 Service Unavailable → 紧接着另一个用户 ou_ok_b 依然能正常查询
+    await coldResolver.enrichEnvelope({
+      platform: 'lark',
+      satoriId: 'lark:cli_503',
+      scope: 'c2c',
+      peerId: 'oc_dm_503',
+      senderId: 'ou_503_u',
+      messageId: 'm_503',
+      text: 'hi',
+      wasMentioned: true,
+      isSelfMessage: false,
+      timestamp: Date.now(),
+      media: [],
+      platformRef: { via: 'dsh-im', platform: 'lark', botId: 'lark:cli_503', chatKey: 'lark:cli_503|oc_dm_503' },
+    });
+    const envOkB = await coldResolver.enrichEnvelope({
+      platform: 'lark',
+      satoriId: 'lark:cli_503',
+      scope: 'c2c',
+      peerId: 'oc_dm_okb',
+      senderId: 'ou_ok_b',
+      messageId: 'm_okb',
+      text: 'hi',
+      wasMentioned: true,
+      isSelfMessage: false,
+      timestamp: Date.now(),
+      media: [],
+      platformRef: { via: 'dsh-im', platform: 'lark', botId: 'lark:cli_503', chatKey: 'lark:cli_503|oc_dm_okb' },
+    });
+    expect(envOkB.senderName).toBe('正常用户B');
+    coldResolver.dispose();
+
+    // 3. 在途慢查询回包不得覆盖期间由实时事件写入的新姓名
+    let resolveSlow!: (v: { data: Array<{ id: string; name: string }> }) => void;
+    const slowPromise = new Promise<{ data: Array<{ id: string; name: string }> }>((r) => { resolveSlow = r; });
+    const raceResolver = createOfficialNameResolver({
+      platform: 'lark',
+      satoriId: 'lark:cli_race',
+      dataRoot: join(tmpDir, 'race-root'),
+      stickerDir: join(tmpDir, 'race-root', '表情包'),
+      getIm: () => ({ members: () => slowPromise }),
+      logger,
+      resolveTimeoutMs: 200,
+    });
+    const slowReq = raceResolver.enrichEnvelope({
+      platform: 'lark',
+      satoriId: 'lark:cli_race',
+      scope: 'group',
+      peerId: 'oc_race_g',
+      senderId: 'ou_race_u',
+      messageId: 'm_race_1',
+      text: 'hi',
+      wasMentioned: true,
+      isSelfMessage: false,
+      timestamp: Date.now(),
+      media: [],
+      platformRef: { via: 'dsh-im', platform: 'lark', botId: 'lark:cli_race', chatKey: 'lark:cli_race|oc_race_g', chatName: '群' },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    // 慢查询尚未返回前，另一条实时事件写入了更新后的名字
+    await raceResolver.enrichEnvelope({
+      platform: 'lark',
+      satoriId: 'lark:cli_race',
+      scope: 'c2c',
+      peerId: 'oc_race_dm',
+      senderId: 'ou_race_u',
+      senderName: '刚改的新名字',
+      messageId: 'm_race_2',
+      text: 'new',
+      wasMentioned: true,
+      isSelfMessage: false,
+      timestamp: Date.now(),
+      media: [],
+      platformRef: { via: 'dsh-im', platform: 'lark', botId: 'lark:cli_race', chatKey: 'lark:cli_race|oc_race_dm' },
+    });
+    resolveSlow({ data: [{ id: 'ou_race_u', name: '过期的旧名字' }] });
+    await slowReq;
+    await new Promise((r) => setTimeout(r, 20));
+    expect(raceResolver.lookupUserName('ou_race_u')).toBe('刚改的新名字');
+    raceResolver.dispose();
+
+    // 4. 同步返回非 Promise 的自定义 provider 也能安全通过 callWithSignal
+    registerOfficialNameProvider('syncplat', {
+      fetchUserName: (() => '同步返回名') as unknown as () => Promise<string>,
+    });
+    try {
+      const syncRes = createOfficialNameResolver({
+        platform: 'syncplat',
+        satoriId: 'syncplat:b1',
+        dataRoot: join(tmpDir, 'sync-root'),
+        stickerDir: join(tmpDir, 'sync-root', '表情包'),
+        getIm: () => undefined,
+        logger,
+      });
+      const out = await syncRes.enrichEnvelope({
+        platform: 'syncplat',
+        satoriId: 'syncplat:b1',
+        scope: 'c2c',
+        peerId: 'dm_1',
+        senderId: 'u_sync',
+        messageId: 'm_sync',
+        text: 'hi',
+        wasMentioned: true,
+        isSelfMessage: false,
+        timestamp: Date.now(),
+        media: [],
+        platformRef: { via: 'dsh-im', platform: 'syncplat', botId: 'syncplat:b1', chatKey: 'syncplat:b1|dm_1' },
+      });
+      expect(out.senderName).toBe('同步返回名');
+      syncRes.dispose();
+    } finally {
+      unregisterOfficialNameProvider('syncplat');
+    }
+
+    // 5. 被价值评分拦截（不派发）的回合绝不向 pendingMemoMap 遗留孤儿小传
+    const blkHost = createMockHost();
+    const { agents: blkAgents, created: blkCreated } = createMockAgents();
+    blkHost.services.set('im', {
+      send: vi.fn(async () => ({ status: 'confirmed' as const })),
+      sendMarkdown: vi.fn(async () => ({ status: 'confirmed' as const })),
+    } satisfies ImServiceLike);
+    const blkRoot = join(tmpDir, 'blk-memo-root');
+    appendMemoLine(blkRoot, 'ou_blk_u1', '喜好：测试不泄漏小传', { name: '低分路人', force: true });
+    const blkCfg = {
+      ...createBaseConfig(blkRoot, {
+        requireMention: false,
+        behavior: {
+          freeIntervalSec: 0,
+          mentionIntervalSec: 0,
+          directIntervalSec: 0,
+          debounce: { enabled: false, silenceSec: 3, maxMsgs: 10, mentionDelayed: true, busySendMode: 'queue' },
+        },
+        localModel: { enabled: true, valueGate: 'block', valueMinScore: 0.99, lexicalFallback: true, modelDir: join(tmpDir, 'no-onnx-model') },
+      }),
+      transport: 'official-im',
+      platform: 'lark',
+      officialSatoriId: 'lark:cli_blk_1',
+      settingsNs: 'im-qqbot-lark-blk1',
+      dataRoot: blkRoot,
+    } as unknown as ImQQBotConfig;
+    const blkHandle = installOfficialImBridge(blkHost.ctx, blkAgents, blkCfg, logger, {
+      claimsOverride: ['lark:cli_blk_1'],
+      ownedByInstance: true,
+    });
+    await blkHost.waterfall('im/message', makeImEvent({
+      botId: 'lark:cli_blk_1',
+      chatId: 'oc_blk_grp',
+      chatType: 'group',
+      sender: { id: 'ou_blk_u1', name: '低分路人' },
+      text: '哈哈哈',
+      mentions: { self: false, all: false },
+      addressed: false,
+    }), fallback);
+    expect(blkCreated[0]?.followups ?? []).toHaveLength(0);
+    expect(takePendingMemo('im:lark:cli_blk_1:group:oc_blk_grp')).toBeUndefined();
+    await blkHandle.dispose();
   });
 });
