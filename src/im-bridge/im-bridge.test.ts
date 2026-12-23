@@ -3103,4 +3103,219 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
     expect(bigRes.ok).toBe(true);
     expect(lookupScopedImImagePath(v3Root, 'lark:cli_v3|oc_bigimg', 'im-media:#52.1')).toBeUndefined();
   });
+
+  it('P1.6: unified multi-platform OfficialNameResolver resolves group members, chat names, C2C fallback, @mention harvesting, permission cooldown & custom platform providers', async () => {
+    const { existsSync } = await import('node:fs');
+    const {
+      createOfficialNameResolver,
+      getOfficialNameProvider,
+      registerOfficialNameProvider,
+      sanitizeResolvedName,
+    } = await import('./name-resolver.js');
+    const { readGroupMembers, readLedger } = await import('../features/chat-ledger.js');
+    const host = createMockHost();
+    const { agents, created } = createMockAgents();
+    const logger = createLogger();
+
+    const membersFn = vi.fn(async (chatKey: string) => {
+      if (chatKey === 'lark:cli_name_1|oc_grp_name') {
+        return {
+          data: [
+            { id: 'ou_zaofan_01', name: '做早饭' },
+            { id: 'ou_friend_02', name: '群友小红' },
+          ],
+        };
+      }
+      return { data: [] };
+    });
+    const getChatFn = vi.fn(async () => ({ name: '早饭后宫群' }));
+    const contactGetFn = vi.fn(async (uid: string) => {
+      if (uid === 'ou_dm_only_03') return { data: { user: { name: '纯私聊路人' } } };
+      const err = new Error('permission denied: 99991672');
+      (err as unknown as { code: number }).code = 99991672;
+      throw err;
+    });
+    const fakeLarkBot = {
+      id: 'lark:cli_name_1',
+      platform: 'lark',
+      selfId: 'cli_name_1',
+      api: { getChat: getChatFn },
+      internal: { contact: { user: { get: contactGetFn } } },
+    };
+
+    host.services.set('im', {
+      members: membersFn,
+      bot: () => fakeLarkBot,
+      send: vi.fn(async () => ({ status: 'confirmed' as const })),
+      sendMarkdown: vi.fn(async () => ({ status: 'confirmed' as const })),
+    } satisfies ImServiceLike);
+
+    const cfg = {
+      ...createBaseConfig(tmpDir, {
+        requireMention: false,
+        behavior: {
+          freeIntervalSec: 0,
+          mentionIntervalSec: 0,
+          directIntervalSec: 0,
+          debounce: { enabled: false, silenceSec: 3, maxMsgs: 10, mentionDelayed: true, busySendMode: 'queue' },
+        },
+      }),
+      transport: 'official-im',
+      platform: 'lark',
+      officialSatoriId: 'lark:cli_name_1',
+      settingsNs: 'im-qqbot-lark-name1',
+    } as unknown as ImQQBotConfig;
+
+    const handle = installOfficialImBridge(host.ctx, agents, cfg, logger, {
+      claimsOverride: ['lark:cli_name_1'],
+      ownedByInstance: true,
+    });
+    const fallback = vi.fn(async (): Promise<ImOutcomeLike> => ({ kind: 'ignored' }));
+
+    // 1. 飞书群消息不带 sender.name 和 chat.name → 自动通过 im.members + bot.api.getChat 补齐！
+    await host.waterfall('im/message', makeImEvent({
+      botId: 'lark:cli_name_1',
+      chatId: 'oc_grp_name',
+      chatType: 'group',
+      chat: {
+        key: 'lark:cli_name_1|oc_grp_name',
+        bot: 'lark:cli_name_1',
+        ref: { id: 'oc_grp_name', type: 'group', name: '' },
+        source: 'im-connector:bot-1',
+      },
+      sender: { id: 'ou_zaofan_01', name: '' },
+      text: '早上好大肥鱼',
+      mentions: { self: true, all: false },
+      addressed: true,
+    }), fallback);
+
+    expect(membersFn).toHaveBeenCalledTimes(1);
+    expect(getChatFn).toHaveBeenCalledTimes(1);
+    expect(created).toHaveLength(1);
+    const grpBody = JSON.stringify(created[0]!.followups[0]);
+    expect(grpBody).toContain('做早饭');
+    expect(grpBody).not.toContain('[ou_zaofa');
+
+    // 2. 同一用户 ou_zaofan_01 转到私聊发消息 → 0 网络调用直接命中群里同步的真名！
+    await host.waterfall('im/message', makeImEvent({
+      botId: 'lark:cli_name_1',
+      chatId: 'oc_dm_zaofan',
+      chatType: 'direct',
+      sender: { id: 'ou_zaofan_01', name: '' },
+      text: '私聊认得出我吗',
+    }), fallback);
+    expect(contactGetFn).not.toHaveBeenCalled();
+    const dmSess = created.find((c) => c.followups.some((f) => JSON.stringify(f).includes('私聊认得出我吗')));
+    expect(dmSess).toBeDefined();
+    expect(JSON.stringify(dmSess!.followups[0])).toContain('做早饭');
+
+    // 3. 从未进过群的纯私聊用户 → 走平台专属转换口 bot.internal.contact.user.get 拿真名！
+    await host.waterfall('im/message', makeImEvent({
+      botId: 'lark:cli_name_1',
+      chatId: 'oc_dm_stranger',
+      chatType: 'direct',
+      sender: { id: 'ou_dm_only_03', name: '' },
+      text: '你好呀',
+    }), fallback);
+    expect(contactGetFn).toHaveBeenCalledTimes(1);
+    const strangerSess = created.find((c) => c.followups.some((f) => JSON.stringify(f).includes('你好呀')));
+    expect(strangerSess).toBeDefined();
+    expect(JSON.stringify(strangerSess!.followups[0])).toContain('纯私聊路人');
+
+    // 4. 权限报错 99991672 后自动进入冷却，第二条未知用户消息不再刷 API
+    await host.waterfall('im/message', makeImEvent({
+      botId: 'lark:cli_name_1',
+      chatId: 'oc_dm_noperm',
+      chatType: 'direct',
+      sender: { id: 'ou_no_perm_04', name: '' },
+      text: '测权限冷却1',
+    }), fallback);
+    await host.waterfall('im/message', makeImEvent({
+      botId: 'lark:cli_name_1',
+      chatId: 'oc_dm_noperm2',
+      chatType: 'direct',
+      sender: { id: 'ou_no_perm_05', name: '' },
+      text: '测权限冷却2',
+    }), fallback);
+    expect(contactGetFn).toHaveBeenCalledTimes(2);
+
+    // 5. 等异步流刷盘后验证台账写入真实群名与群成员姓名
+    await handle.dispose();
+    await new Promise((r) => setTimeout(r, 80));
+    expect(existsSync(join(tmpDir, '.qqbot', 'im-name-cache.json'))).toBe(true);
+    const ledger = readLedger(join(tmpDir, '表情包'));
+    expect(ledger.some((l) => l.scope === 'group' && l.id === 'oc_grp_name' && l.name === '早饭后宫群')).toBe(true);
+    const grpMembers = readGroupMembers(join(tmpDir, '表情包'), 'oc_grp_name');
+    expect(grpMembers.some((m) => m.mid === 'ou_zaofan_01' && m.name === '做早饭')).toBe(true);
+    expect(grpMembers.some((m) => m.mid === 'ou_friend_02' && m.name === '群友小红')).toBe(true);
+
+    // 6. 重启恢复（新建 resolver 实例）秒命中持久化缓存 + 免费收割 @mentions + 自定义平台注册口 + 清洗与原型防护
+    const restored = createOfficialNameResolver({
+      platform: 'lark',
+      satoriId: 'lark:cli_name_1',
+      dataRoot: tmpDir,
+      stickerDir: join(tmpDir, '表情包'),
+      getIm: () => undefined,
+      logger,
+    });
+    expect(restored.lookupUserName('ou_zaofan_01')).toBe('做早饭');
+    expect(restored.lookupChatName('oc_grp_name')).toBe('早饭后宫群');
+    const harvested = await restored.enrichEnvelope({
+      platform: 'lark',
+      satoriId: 'lark:cli_name_1',
+      scope: 'group',
+      peerId: 'oc_grp_name',
+      senderId: 'ou_mentioned_06',
+      messageId: 'm_harvest',
+      text: 'hello',
+      wasMentioned: false,
+      isSelfMessage: false,
+      timestamp: Date.now(),
+      media: [],
+      platformRef: { via: 'dsh-im', platform: 'lark', botId: 'lark:cli_name_1', chatKey: 'lark:cli_name_1|oc_grp_name' },
+      raw: {
+        message: {
+          mentions: { users: [{ id: 'ou_mentioned_06', name: '免费收割君', self: false }] },
+        },
+      },
+    });
+    expect(harvested.senderName).toBe('免费收割君');
+    restored.dispose();
+
+    // 清洗 BiDi/换行 & 拒绝等于裸 ID 的占位名 & 原型污染防护
+    expect(sanitizeResolvedName('  张\u202e三\n四  ')).toBe('张三 四');
+    expect(sanitizeResolvedName('ou_raw_id', 'ou_raw_id')).toBeUndefined();
+    expect(getOfficialNameProvider('__proto__')).toBeDefined();
+
+    // 自定义新平台注册（例如未来接入 matrix / wechat）
+    registerOfficialNameProvider('matrix', {
+      fetchUserName: async (_c, uid) => (uid === '@alice:matrix.org' ? '爱丽丝' : undefined),
+      fetchChatName: async () => 'Matrix 研发室',
+    });
+    const matrixResolver = createOfficialNameResolver({
+      platform: 'matrix',
+      satoriId: 'matrix:bot_1',
+      dataRoot: join(tmpDir, 'matrix-root'),
+      stickerDir: join(tmpDir, 'matrix-root', '表情包'),
+      getIm: () => undefined,
+      logger,
+    });
+    const matrixEnv = await matrixResolver.enrichEnvelope({
+      platform: 'matrix',
+      satoriId: 'matrix:bot_1',
+      scope: 'group',
+      peerId: '!room1:matrix.org',
+      senderId: '@alice:matrix.org',
+      messageId: 'm_mx_1',
+      text: 'hi',
+      wasMentioned: true,
+      isSelfMessage: false,
+      timestamp: Date.now(),
+      media: [],
+      platformRef: { via: 'dsh-im', platform: 'matrix', botId: 'matrix:bot_1', chatKey: 'matrix:bot_1|!room1:matrix.org' },
+    });
+    expect(matrixEnv.senderName).toBe('爱丽丝');
+    expect(matrixEnv.platformRef.chatName).toBe('Matrix 研发室');
+    matrixResolver.dispose();
+  });
 });

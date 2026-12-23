@@ -118,6 +118,10 @@ export interface ImOutcomeLike {
     sessions?: string[];
     reason?: string;
 }
+export interface ImMembersPageLike {
+    data: readonly ImUserRefLike[];
+    next?: string;
+}
 export interface ImCoreBotLike {
     id?: string;
     platform?: string;
@@ -129,6 +133,37 @@ export interface ImCoreBotLike {
     }, content: SatoriFragmentLike, options?: Record<string, unknown>) => Promise<unknown>;
     /** 兼容旧版 Satori v3 适配器 */
     sendMessage?: (channelId: string, content: SatoriFragmentLike, ...rest: unknown[]) => Promise<unknown>;
+    /** 通用 im-core@5 聊天成员列表能力（飞书 / Telegram / Discord / Slack 等适配器统一出口） */
+    members?: (chat: ImChatRefLike, cursor?: string, limit?: number) => Promise<ImMembersPageLike>;
+    /** 可选 Satori / 适配器标准用户与聊天查询探针（为未来多平台适配器预留） */
+    getUser?: (userId: string) => Promise<{
+        name?: string;
+        nick?: string;
+        username?: string;
+    } | undefined>;
+    getGuildMember?: (guildId: string, userId: string) => Promise<{
+        nick?: string;
+        name?: string;
+        user?: {
+            name?: string;
+            nick?: string;
+        };
+    } | undefined>;
+    getChat?: (chatId: string) => Promise<{
+        name?: string;
+        title?: string;
+    } | undefined>;
+    getChannel?: (channelId: string) => Promise<{
+        name?: string;
+        title?: string;
+    } | undefined>;
+    getGuild?: (guildId: string) => Promise<{
+        name?: string;
+        title?: string;
+    } | undefined>;
+    /** 适配器底层 REST 客户端（如 LarkBot.api）与 OpenAPI 逃生舱（如 LarkBot.internal） */
+    api?: Record<string, unknown>;
+    internal?: Record<string, unknown>;
 }
 export interface ImMessageEventLike {
     readonly message: ImMessageLike;
@@ -172,6 +207,8 @@ export interface ImServiceLike {
     stream?(chat: string, options?: ImSendOptionsLike): Promise<ImMessageStreamLike>;
     format?(messages: readonly ImMessageLike[], options?: ImFormatOptionsLike): Promise<unknown>;
     chat?(key: string): ImChatLike | undefined;
+    bot?(chat: string): ImCoreBotLike | undefined;
+    members?(chat: string, cursor?: string, limit?: number, signal?: AbortSignal): Promise<ImMembersPageLike>;
     status?(): {
         bots?: Array<{
             id: string;
