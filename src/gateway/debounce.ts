@@ -45,6 +45,7 @@ import { applyInjectRules } from '../transport/inject-rules.js';
 import { appendFileSync } from 'node:fs';
 import { stripLeadingMentions } from '../shared/mention-clean.js';
 import { peerOfMessage } from '../shared/peer-key.js';
+import { resolveMentionNames } from '../features/chat-ledger.js';
 import { join } from 'node:path';
 
 /** 运行时可配字段(全部可缺省, 缺省回落默认值) */
@@ -104,6 +105,8 @@ interface DebounceWindow {
   silentRequeued?: boolean;
   /** 2026-12-18：已成功落盘的文件缓存（原 URL → DownloadedFile），忙回合重排队后直接复用，避免重下失败丢文件 */
   preDownloadedByUrl?: Map<string, DownloadedFile>;
+  /** 2026-12-23：按账号隔离的只读名称回退查询（供 flush 重建 state 与插话 @昵称 透传，避免污染 group-members.jsonl） */
+  nameLookup?: (id: string) => string | undefined;
   /**
    * 首次因「回合忙」被 defer 的时刻（ms）。
    *
@@ -357,16 +360,21 @@ function buildInterjectText(
   quoteByMsg?: Map<string, unknown>,
   stickerDir: string = '',
   dataRoot?: string,
+  nameLookup?: (id: string) => string | undefined,
 ): string {
   const lines: string[] = [];
   for (const e of entries) {
     const m = e.msg as {
+      kind?: unknown; groupOpenid?: unknown;
       content?: unknown; senderName?: unknown; senderId?: unknown;
       attachments?: unknown; messageId?: unknown; platformRef?: { chatKey?: string };
     };
     const chatKey = String(m.platformRef?.chatKey ?? '').trim() || undefined;
     const atts = attachmentNote(m.attachments, e.processed, { dataRoot, chatKey, stickerDir });
-    const body = [String(m.content ?? '').trim(), atts].filter(Boolean).join(' ') || '(无文字内容)';
+    const rawContent = String(m.content ?? '').trim();
+    const gid = m.kind === 'group' ? String(m.groupOpenid ?? '').trim() : '';
+    const resolvedContent = gid ? resolveMentionNames(rawContent, stickerDir, gid, nameLookup) : rawContent;
+    const body = [resolvedContent, atts].filter(Boolean).join(' ') || '(无文字内容)';
     // 引用块（有才拼；超长截断交给 buildQuotePart 内部逻辑）
     let quotePart = '';
     const mid = String(m.messageId ?? '');
@@ -403,13 +411,14 @@ function interjectBatch(
    *   这里把配置传进来，在拼完插话文本后补跑一遍规则（与正常入站同一套）。
    */
   injectRules?: { rules?: unknown; imageHint?: boolean },
+  nameLookup?: (id: string) => string | undefined,
 ): boolean {
   const a = rec.agent as { inject?: (m: unknown) => void } | undefined;
   if (!a || typeof a.inject !== 'function') return false;
   // 逐次缩短提示(2026-10-09): 本回合第 n 次插话就用第 n 档; 注入成功后才 +1（失败回落排队，不算插过）
   const seq = Number(rec.interjectSeq) || 0;
   // ★ 2026-11-02：把窗口上按 messageId 存的引用一起带上（否则插话里"这条"指代不明）
-  let text = buildInterjectText(entries, interjectNoteFor(seq, (rec as { sessionId?: string }).sessionId), quoteByMsg, stickerDir, agg?.dataRoot);
+  let text = buildInterjectText(entries, interjectNoteFor(seq, (rec as { sessionId?: string }).sessionId), quoteByMsg, stickerDir, agg?.dataRoot, nameLookup);
   if (!text) return false;
   // 自定义小提醒：插话这条路径原本完全绕过了 handleInbound，规则不会生效（主人实测发现）。
   // 这里补跑一遍，拿"这一批最后一条消息"当判定样本（够用：规则看的是图片/链接/关键词）。
@@ -666,7 +675,7 @@ export function debounceLayer(
             }, {
               rules: (config as { injectRules?: unknown }).injectRules,
               imageHint: (config as { imageHint?: boolean }).imageHint !== false,
-            })) {
+            }, w.nameLookup)) {
               // ★ 2026-12-06（主人定 + CodeRabbit 第八轮 Minor）：防抖直注成功时与 inbound.ts 共用同一授权口径——
               //   仅当本批成功进入当前回合的消息里存在白名单主人发言时，升级当前回合归属为该主人；
               //   非主人消息绝不升级。
@@ -832,6 +841,7 @@ export function debounceLayer(
             turnDeferred: true,
             busySince: w.busySince ?? Date.now(),
             silentRequeued: true,
+            ...(w.nameLookup ? { nameLookup: w.nameLookup } : {}),
             ...(flushPreDownloaded.size > 0 ? { preDownloadedByUrl: new Map(flushPreDownloaded) } : {}),
           };
           windows.set(key, targetW);
@@ -839,6 +849,7 @@ export function debounceLayer(
           targetW.entries = [...entries, ...targetW.entries];
           targetW.turnDeferred = true;
           targetW.silentRequeued = true;
+          if (w.nameLookup && !targetW.nameLookup) targetW.nameLookup = w.nameLookup;
           if (flushPreDownloaded.size > 0) {
             if (!targetW.preDownloadedByUrl) targetW.preDownloadedByUrl = new Map();
             for (const [u, f] of flushPreDownloaded) if (!targetW.preDownloadedByUrl.has(u)) targetW.preDownloadedByUrl.set(u, f);
@@ -940,6 +951,7 @@ export function debounceLayer(
             history: hist,
             aggregated: w.turnDeferred === true,
             ...(consumedIds.size > 0 ? { qqConsumedHistoryIds: [...consumedIds] } : {}),
+            ...(w.nameLookup ? { nameLookup: w.nameLookup } : {}),
           };
           const curQuote = lastMid && w.quoteByMsg ? w.quoteByMsg.get(lastMid) : undefined;
           if (curQuote) state.quote = curQuote;
@@ -1070,11 +1082,13 @@ export function debounceLayer(
                     quote: w.quote,
                     quoteByMsg: w.quoteByMsg,
                     turnDeferred: w.turnDeferred,
+                    ...(w.nameLookup ? { nameLookup: w.nameLookup } : {}),
                     ...(flushPreDownloaded.size > 0 ? { preDownloadedByUrl: new Map(flushPreDownloaded) } : {}),
                   };
                   windows.set(key, targetW);
                 } else {
                   targetW.entries = [...entries, ...targetW.entries];
+                  if (w.nameLookup && !targetW.nameLookup) targetW.nameLookup = w.nameLookup;
                   if (flushPreDownloaded.size > 0) {
                     if (!targetW.preDownloadedByUrl) targetW.preDownloadedByUrl = new Map();
                     for (const [u, f] of flushPreDownloaded) if (!targetW.preDownloadedByUrl.has(u)) targetW.preDownloadedByUrl.set(u, f);
@@ -1101,6 +1115,7 @@ export function debounceLayer(
             ...(hasForceWake ? { qqInboundForceWake: true } : {}),
             ...(allSilentOnly ? { qqInboundSilentOnly: true } : {}),
             ...(silentOnlyReason ? { qqInboundSilentOnlyReason: silentOnlyReason } : {}),
+            ...(w.nameLookup ? { nameLookup: w.nameLookup } : {}),
           });
         }
       } catch (err) {
@@ -1387,6 +1402,8 @@ export function debounceLayer(
       const _mid = String((msg as { messageId?: string }).messageId ?? '');
       if (_mid) { if (!w.quoteByMsg) w.quoteByMsg = new Map(); w.quoteByMsg.set(_mid, _q); }
     }
+    const _nl = (ctx.state as { nameLookup?: unknown }).nameLookup;
+    if (typeof _nl === 'function') w.nameLookup = _nl as (id: string) => string | undefined;
     dbg(`  win=${w.entries.length} new=${isNewer} order=[${w.entries.map(e => JSON.stringify(String(e.msg.content ?? '').slice(0, 16))).join(',')}]`);
     if (isNewer) {
       // 最近说话者(按服务器时间)刚又开口 → 重新等 ta 停口 silenceMs

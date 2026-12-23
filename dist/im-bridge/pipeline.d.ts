@@ -19,7 +19,7 @@ import type { ImQQBotConfig } from '../config.js';
 import type { SessionManager } from '../session/index.js';
 import type { Logger } from '../types.js';
 import type { OfficialImSender } from './sender.js';
-import { type ImServiceLike, type InboundEnvelope } from './types.js';
+import { type ImCoreBotLike, type ImServiceLike, type InboundEnvelope } from './types.js';
 export interface OfficialImPipelineOptions {
     ctx: Context;
     config: ImQQBotConfig;
@@ -32,6 +32,7 @@ export interface OfficialImPipelineOptions {
     officialOwners: Set<string>;
     allowSendFileCmd: boolean;
     getIm: () => ImServiceLike | undefined;
+    getFallbackBot?: () => ImCoreBotLike | undefined;
 }
 export interface OfficialImPipelineHandle {
     init(): Promise<void>;

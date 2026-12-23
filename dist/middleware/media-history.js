@@ -11,7 +11,7 @@ import { resolveMentionNames } from '../features/chat-ledger.js';
  *  格式约定(与 dock chatSplitMedia 对齐):
  *    转录独立成一行纯文本 → dock 当普通文本显示(不套 📎 附件样式);
  *    `[语音: <url>]` 单独一行 → dock 的 chatAttachmentKind 认 `[语音` 判 voice 并建播放器。 */
-export function foldMedia(msg, quote, stickerDir = '', gid) {
+export function foldMedia(msg, quote, stickerDir = '', gid, nameLookup) {
     const parts = [];
     // ⚠️ 2026-10-01 修（主人实测: **聚合进历史**的那条消息里没有引用块 —— 当前消息有、历史里没有）:
     //   本中间件是链上第 4 步, 而 SDK 的 quoteRef 原来挂第 11 步 ⇒ 记历史时 ctx.state.quote 还没赋值。
@@ -28,7 +28,7 @@ export function foldMedia(msg, quote, stickerDir = '', gid) {
     // 2026-09-11 主人要求: 历史里的 @bot 长 id 也清洗成 @bot(省 token)
     // 2026-10-01 主人实测：@**别人**的 `<@openid>` 在上下文里是 32 位 id（谁也看不出 @ 的是谁）→
     //   查群成员台账换成 `@昵称`（台账目录就是表情包目录 = stickerDir）；查不到退化成 @短id。
-    const textRaw = resolveMentionNames(replaceBotMention((msg.content ?? '').trim(), msg.mentions, msg.wasMentioned), stickerDir, gid);
+    const textRaw = resolveMentionNames(replaceBotMention((msg.content ?? '').trim(), msg.mentions, msg.wasMentioned), stickerDir, gid, nameLookup);
     // 防用户正文手打 `[图片: im-media:#1.1]` / `[图片: satori:...]` 被历史本地化或图片聚合当成系统真实附件解析
     const text = textRaw.replace(/\[图片:\s*((?:im-media:|satori:)[^\]]*)\]/gi, '［图片: $1］');
     // 排版: 多行正文退 2 格(单行不缩进)
@@ -117,10 +117,13 @@ export function mediaHistoryBuffer(options) {
         raw.wasMentioned = wasMentioned;
         // 2026-09-12: 顺带记一个"这条 @ 过 bot"的标志 —— 打包进上下文时**只有这种行才带 openid**
         // (主人要求: 其余历史行一律只给昵称, 每行省 20+ token)。SDK 的 HistoryEntry 无此字段, 用交叉类型塞进去。
+        const nameLookup = typeof ctx.state.nameLookup === 'function'
+            ? ctx.state.nameLookup
+            : undefined;
         const entry = {
             senderId: ctx.message.senderId,
             senderName: ctx.message.senderName,
-            content: foldMedia(raw, ctx.state.quote, stickerDir, ctx.message.kind === 'group' ? ctx.message.groupOpenid : undefined),
+            content: foldMedia(raw, ctx.state.quote, stickerDir, ctx.message.kind === 'group' ? ctx.message.groupOpenid : undefined, nameLookup),
             timestamp: Date.parse(ctx.message.timestamp) || Date.now(),
             messageId: ctx.message.messageId,
             ...(wasMentioned ? { mentioned: true } : {}),

@@ -53,7 +53,13 @@ export interface FoldableMsg {
  *  格式约定(与 dock chatSplitMedia 对齐):
  *    转录独立成一行纯文本 → dock 当普通文本显示(不套 📎 附件样式);
  *    `[语音: <url>]` 单独一行 → dock 的 chatAttachmentKind 认 `[语音` 判 voice 并建播放器。 */
-export function foldMedia(msg: FoldableMsg, quote?: ResolvedQuote, stickerDir = '', gid?: string): string {
+export function foldMedia(
+  msg: FoldableMsg,
+  quote?: ResolvedQuote,
+  stickerDir = '',
+  gid?: string,
+  nameLookup?: (id: string) => string | undefined,
+): string {
   const parts: string[] = [];
   // ⚠️ 2026-10-01 修（主人实测: **聚合进历史**的那条消息里没有引用块 —— 当前消息有、历史里没有）:
   //   本中间件是链上第 4 步, 而 SDK 的 quoteRef 原来挂第 11 步 ⇒ 记历史时 ctx.state.quote 还没赋值。
@@ -73,6 +79,7 @@ export function foldMedia(msg: FoldableMsg, quote?: ResolvedQuote, stickerDir = 
     replaceBotMention((msg.content ?? '').trim(), msg.mentions, msg.wasMentioned),
     stickerDir,
     gid,
+    nameLookup,
   );
   // 防用户正文手打 `[图片: im-media:#1.1]` / `[图片: satori:...]` 被历史本地化或图片聚合当成系统真实附件解析
   const text = textRaw.replace(/\[图片:\s*((?:im-media:|satori:)[^\]]*)\]/gi, '［图片: $1］');
@@ -158,11 +165,14 @@ export function mediaHistoryBuffer(options: MediaHistoryOptions): Middleware {
     raw.wasMentioned = wasMentioned;
     // 2026-09-12: 顺带记一个"这条 @ 过 bot"的标志 —— 打包进上下文时**只有这种行才带 openid**
     // (主人要求: 其余历史行一律只给昵称, 每行省 20+ token)。SDK 的 HistoryEntry 无此字段, 用交叉类型塞进去。
+    const nameLookup = typeof (ctx.state as { nameLookup?: unknown }).nameLookup === 'function'
+      ? (ctx.state as { nameLookup: (id: string) => string | undefined }).nameLookup
+      : undefined;
     const entry: HistoryEntry & { mentioned?: boolean } = {
       senderId: ctx.message.senderId,
       senderName: ctx.message.senderName,
       content: foldMedia(raw, (ctx.state as { quote?: ResolvedQuote }).quote, stickerDir,
-        ctx.message.kind === 'group' ? ctx.message.groupOpenid : undefined),
+        ctx.message.kind === 'group' ? ctx.message.groupOpenid : undefined, nameLookup),
       timestamp: Date.parse(ctx.message.timestamp) || Date.now(),
       messageId: ctx.message.messageId,
       ...(wasMentioned ? { mentioned: true } : {}),

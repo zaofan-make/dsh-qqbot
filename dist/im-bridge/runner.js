@@ -242,6 +242,7 @@ export class ClaimedBotRuntime {
             officialOwners: this.officialOwners,
             allowSendFileCmd: this.allowSendFileCmd,
             getIm: this.getIm,
+            getFallbackBot: opts.getFallbackBot,
         });
         void this.pipeline.init().catch(() => { });
         // 一等官方账号启动定时唤醒调度器（与 QQ 实例同款，按隔离 dataRoot 互不干扰；内部按 live config.schedule 判定）

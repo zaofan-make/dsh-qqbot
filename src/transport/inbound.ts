@@ -735,6 +735,15 @@ export async function handleInbound(
   }
 
   // ── 获取或创建会话 ──
+  // 小传候选先暂存在本回合局部变量，仅在真正派发（inject/followup）前才写入 pendingMemoMap，
+  // 防止被价值评分拦截或会话重置终止的回合留下孤儿小传被下一轮错吃
+  let pendingMemoCandidate: { key: string; name: string; lines: string[] } | undefined;
+  const commitPendingMemo = (): void => {
+    if (!pendingMemoCandidate) return;
+    const c = pendingMemoCandidate;
+    pendingMemoCandidate = undefined;
+    try { setPendingMemo(c.key, c.name, c.lines); } catch { /* ignore */ }
+  };
   const _pendingDr = dataRootOf(config);
   const _pendingPeerKey = `${scope}:${peerId}`;
   const _genBeforeCreate = currentPeerResetGen(_pendingDr, _pendingPeerKey);
@@ -1102,7 +1111,11 @@ export async function handleInbound(
                 // 交给 systemPrompt.context(运行时上下文贡献)注入 —— 不写进用户消息, 不打扰 web/dock 观感,
                 // 且 system prompt 保持字节级稳定 → 前缀缓存全程命中(与 @a9i5k4/dsh-auto-memory 同款姿势)
                 // ⚠️ 按**会话**暂存（2026-11-10 修串会话）：key 必须和 session-manager 的 sessionKey 完全一致
-                setPendingMemo(`qqbot:${config.appId}:${scope}:${peerId}`, memoName, memoLines);
+                // 兼容 QQ（qqbot:...）与官方 IM（im:{platform}:{selfId}:...）
+                const memoSessionKey = typeof (manager as { sessionKeyForPeer?: (sc: ChatScope, pid: string) => string }).sessionKeyForPeer === 'function'
+                  ? (manager as { sessionKeyForPeer: (sc: ChatScope, pid: string) => string }).sessionKeyForPeer(scope, peerId)
+                  : `qqbot:${config.appId}:${scope}:${peerId}`;
+                pendingMemoCandidate = { key: memoSessionKey, name: memoName, lines: memoLines };
                 // 不再记 24h 计时（去重交给 pre-step 的"上下文是否已有"）
               }
             }
@@ -1692,6 +1705,7 @@ export async function handleInbound(
       setInboundResult(false, 'session-reset');
       return;
     }
+    commitPendingMemo();
     record.agent.inject(message);
     _commitPendingSilent();
     setInboundResult(true);
@@ -1737,6 +1751,7 @@ export async function handleInbound(
     setInboundResult(false, 'session-reset');
     return;
   }
+  commitPendingMemo();
   record.agent.followup(message);
   _commitPendingSilent();
   markTurnDispatched(record, Date.now(), { refresh: !hostBusy });
@@ -1780,7 +1795,10 @@ function assembleAgentBody(
   // ★ 2026-10-26 修（外部作者 wuwo1979 实测）：原来这里直接 `return null`，
   //   上游收到 null 就静默返回、连日志都没有 —— "只 @ 不打字"那条消息会凭空消失。
   //   改成给一句占位正文继续走：消息不再丢，日志里也留得下痕迹。
-  let userContent = resolveMentionNames(userContentRaw, stickerDir, scope === 'group' ? msg.groupOpenid : undefined);
+  const nameLookup = typeof (state as { nameLookup?: unknown }).nameLookup === 'function'
+    ? (state as { nameLookup: (id: string) => string | undefined }).nameLookup
+    : undefined;
+  let userContent = resolveMentionNames(userContentRaw, stickerDir, scope === 'group' ? msg.groupOpenid : undefined, nameLookup);
 
   if (!userContent && (!msg.attachments || msg.attachments.length === 0)) {
     logger?.warn?.('[im-qqbot] 入站正文为空(只@未打字?) → 用占位正文继续，避免消息被静默丢弃');
@@ -1856,6 +1874,10 @@ function assembleAgentBody(
     }
     const cached = ownerNameCache.get(oid);
     ownerNameOf = cached?.name ?? '';
+    if (!ownerNameOf && nameLookup) {
+      const looked = String(nameLookup(oid) ?? '').trim();
+      if (looked && looked !== oid) ownerNameOf = looked;
+    }
     ownerNickOf = (isGroup && cached?.nicks) ? (cached.nicks.get(String(msg.groupOpenid ?? '')) ?? '') : '';
   }
   const userMessage = buildUserMessage(userContent, quotePart, msg.senderId, msg.senderName, isGroup, wasMentioned, msgRef, memberNickOf(msg), ownerOpenid, ownerNameOf, ownerNickOf);

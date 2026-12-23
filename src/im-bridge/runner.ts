@@ -276,6 +276,7 @@ export class ClaimedBotRuntime {
       officialOwners: this.officialOwners,
       allowSendFileCmd: this.allowSendFileCmd,
       getIm: this.getIm,
+      getFallbackBot: opts.getFallbackBot,
     });
     void this.pipeline.init().catch(() => {});
 

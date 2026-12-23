@@ -29,10 +29,10 @@
 import { noteSegmentItem } from '../features/segment-ledger.js';
 import type { MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
 import type { ImQQBotConfig } from '../config.js';
-import { dataRootOf } from '../gateway/data-root.js';
+import { dataRootOf, stickerDirOf } from '../gateway/data-root.js';
 import type { Logger } from '../types.js';
 import { appendMsgHistory, findSenderByQuote } from '../features/msg-history.js';
-import { c2cNameOf } from '../features/c2c-name.js';
+import { c2cNameFromStickerDir } from '../features/c2c-name.js';
 import { md5OfFilename } from '../shared/quote-match.js';
 import { peerOfMessage } from '../shared/peer-key.js';
 
@@ -177,15 +177,17 @@ export function historyRecorder(config: ImQQBotConfig, logger: Logger) {
       const { peerId } = peerOfMessage(msg as { kind?: string; peerId?: string; groupOpenid?: string; senderId?: string });
       if (peerId && (kind === 'group' || kind === 'c2c')) {
         const h = classifyForHistory(msg);
+        const rawSenderId = String(msg.senderId ?? '').trim();
+        const rawSenderName = String(msg.senderName ?? '').trim();
+        // 裸 ID 占位名（senderName === senderId）不算已补全昵称，仍回退私聊台账；优先使用自定义 stickerDir
+        const validSenderName = rawSenderName && rawSenderName !== rawSenderId ? rawSenderName : '';
         appendMsgHistory(kind as 'group' | 'c2c', peerId, {
           id: String(msg.messageId ?? ''),
-          s: String(msg.senderId ?? ''),
-          // C2C 昵称在这里补一次解析：原本在 handleInbound 后面才做，历史会拿 openid 当昵称。
+          s: rawSenderId,
           n: String(
-            (kind === 'c2c' ? c2cNameOf(dataRootOf(config), String(msg.senderId ?? '')) : '')
-            || msg.senderName
-            || msg.senderId
-            || '',
+            validSenderName
+            || (kind === 'c2c' ? c2cNameFromStickerDir(stickerDirOf(config), rawSenderId) : '')
+            || rawSenderId,
           ),
           t: Date.now(),
           k: h.k,

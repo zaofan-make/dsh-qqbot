@@ -32,7 +32,7 @@ import { FIXED_CHANNEL_CONTEXT, REFERENCE_CONTEXT } from '../config.js';
 import { LATEX_HINT_BLOCK } from '../config.js';
 import { describeSessionKind, buildSessionKindHint } from '../features/session-kind.js';
 import { ensurePanelToolOnAgent } from '../features/panel-manager.js';
-import { takePendingMemo, recallLines } from '../features/people-memo.js';
+import { clearPendingMemo, takePendingMemo, recallLines } from '../features/people-memo.js';
 import { isContextlessActive, contextlessSmartOf, contextlessMemoMaxOf, contextlessWindowOf, getContextless, listContextless } from '../features/contextless-store.js';
 import { contextlessSegmentOf, contextlessSegmentKeepOf, contextlessSegmentScoreMinOf } from '../features/contextless-store.js';
 import { getSegmentScore } from '../features/segment-score.js';
@@ -607,6 +607,10 @@ export class SessionManager {
                     notifyPeerReset(this.resolveDataRootSmart(), `${scope}:${peerId}`);
                 }
                 catch { /* ignore */ }
+                try {
+                    clearPendingMemo(key);
+                }
+                catch { /* ignore */ }
                 this.logger.info(`startNewSession: 无活跃记录 → 已另起新档 key=${key}${presetId ? ` preset=${presetId}` : ''}`);
                 return 'rotated';
             }
@@ -661,6 +665,10 @@ export class SessionManager {
         }
         try {
             notifyPeerReset(this.resolveDataRootSmart(), `${scope}:${peerId}`);
+        }
+        catch { /* ignore */ }
+        try {
+            clearPendingMemo(key);
         }
         catch { /* ignore */ }
         return 'forked';
@@ -4743,6 +4751,10 @@ export class SessionManager {
         // 无论当前内存是否已有活跃会话，重置命令都应清理本会话的静默暂存与未派发防抖窗
         try {
             notifyPeerReset(this.resolveDataRootSmart(), `${scope}:${peerId}`);
+        }
+        catch { /* ignore */ }
+        try {
+            clearPendingMemo(key);
         }
         catch { /* ignore */ }
         const record = this.sessions.get(key);

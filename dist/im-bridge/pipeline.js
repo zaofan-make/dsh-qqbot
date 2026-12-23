@@ -20,6 +20,7 @@ import { stripLeadingMentions } from '../shared/mention-clean.js';
 import { peerOfMessage } from '../shared/peer-key.js';
 import { clearPendingSilent as clearSharedPendingSilent, clearPendingSilentByRoot, enqueuePendingSilent as enqueueSharedPendingSilent, formatPendingSilentLine, } from '../features/pending-silent.js';
 import { canReadOfficialMedia, materializeOfficialMedia } from './media.js';
+import { createOfficialNameResolver } from './name-resolver.js';
 import { getOfficialPlatformProfile, } from './types.js';
 /** 非 QQ 平台跳过 QQ 专属指令（如腾讯指令面板 `/panel`） */
 const QQ_ONLY_COMMANDS = new Set(['panel', '指令面板']);
@@ -52,7 +53,7 @@ function runMiddlewareChain(mws, ctx) {
     return step(0);
 }
 export function createOfficialImPipeline(opts) {
-    const { ctx: pluginCtx, config, manager, sender, logger, satoriId, platform, label, officialOwners, allowSendFileCmd, getIm, } = opts;
+    const { ctx: pluginCtx, config, manager, sender, logger, satoriId, platform, label, officialOwners, allowSendFileCmd, getIm, getFallbackBot, } = opts;
     const pLabel = getOfficialPlatformProfile(platform).displayName;
     const cleanupFns = [];
     const lastDispatchAt = new Map();
@@ -178,6 +179,16 @@ export function createOfficialImPipeline(opts) {
     });
     const activityMw = stickerActivityRecorder(stickerDirOf(config));
     const ledgerMw = chatLedgerRecorder(stickerDirOf(config));
+    const nameResolver = createOfficialNameResolver({
+        platform,
+        satoriId,
+        dataRoot: dataRootOf(config),
+        stickerDir: stickerDirOf(config),
+        getIm,
+        getFallbackBot,
+        logger,
+    });
+    cleanupFns.push(() => nameResolver.dispose());
     const init = async () => {
         if (initialized)
             return;
@@ -269,10 +280,14 @@ export function createOfficialImPipeline(opts) {
                 await sender.sendMarkdown(replyTarget, r.content);
         }
     };
-    const dispatch = async (env, state) => {
+    const dispatch = async (rawEnv, state) => {
         if (disposed)
             return { handled: false, reason: 'disposed' };
         await init();
+        if (disposed)
+            return { handled: false, reason: 'disposed' };
+        // 0. 统一名称解析转换口（补齐 senderName / chatName / quote.senderName，跨平台通用且有界不阻塞）
+        const env = await nameResolver.enrichEnvelope(rawEnv);
         if (disposed)
             return { handled: false, reason: 'disposed' };
         const replyTarget = {
@@ -326,6 +341,8 @@ export function createOfficialImPipeline(opts) {
             state: {
                 // 从 Step 1 就初始化 mention，确保 onInbound 扩展（Step 3）与 mediaHistoryMw（Step 4）都能准确读到 @ 状态
                 mention: { wasMentioned: env.wasMentioned },
+                // 只读按实例缓存查名：供 @昵称 替换与主人撞名检测兜底，绝不污染 group-members.jsonl 发言台账
+                nameLookup: (id) => nameResolver.lookupUserName(id),
                 ...(env.quote ? {
                     quote: {
                         refKey: env.quote.key,

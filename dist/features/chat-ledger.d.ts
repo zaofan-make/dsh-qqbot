@@ -114,7 +114,7 @@ export declare function lookupGroupMemberName(dataDir: string, gid: string, mid:
  *   · @**我自己**的标记早被 `replaceBotMention` 换成了 `@bot`，这里不会再碰到。
  *   · 只在群聊（有 gid）生效；查不到台账就不动（宁可留 id 也别瞎猜）。
  */
-export declare function resolveMentionNames(text: string, dataDir: string, gid?: string): string;
+export declare function resolveMentionNames(text: string, dataDir: string, gid?: string, fallbackLookup?: (id: string) => string | undefined): string;
 /** 中间件: 记录见过的群/私聊 + 群内发言成员(放 mentionGate 之前, 未@消息也流经) */
 export declare function chatLedgerRecorder(dataDir: string): (ctx: MiddlewareContext, next: () => Promise<void>) => Promise<void>;
 //# sourceMappingURL=chat-ledger.d.ts.map

@@ -57,9 +57,11 @@ import {
   formatPendingSilentLine,
 } from '../features/pending-silent.js';
 import { canReadOfficialMedia, materializeOfficialMedia } from './media.js';
+import { createOfficialNameResolver } from './name-resolver.js';
 import type { OfficialImSender } from './sender.js';
 import {
   getOfficialPlatformProfile,
+  type ImCoreBotLike,
   type ImServiceLike,
   type InboundEnvelope,
 } from './types.js';
@@ -93,6 +95,7 @@ export interface OfficialImPipelineOptions {
   officialOwners: Set<string>;
   allowSendFileCmd: boolean;
   getIm: () => ImServiceLike | undefined;
+  getFallbackBot?: () => ImCoreBotLike | undefined;
 }
 
 export interface OfficialImPipelineHandle {
@@ -129,6 +132,7 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
     officialOwners,
     allowSendFileCmd,
     getIm,
+    getFallbackBot,
   } = opts;
 
   const pLabel = getOfficialPlatformProfile(platform).displayName;
@@ -266,6 +270,16 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
   });
   const activityMw = stickerActivityRecorder(stickerDirOf(config));
   const ledgerMw = chatLedgerRecorder(stickerDirOf(config));
+  const nameResolver = createOfficialNameResolver({
+    platform,
+    satoriId,
+    dataRoot: dataRootOf(config),
+    stickerDir: stickerDirOf(config),
+    getIm,
+    getFallbackBot,
+    logger,
+  });
+  cleanupFns.push(() => nameResolver.dispose());
 
   const init = async (): Promise<void> => {
     if (initialized) return;
@@ -351,11 +365,15 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
   };
 
   const dispatch = async (
-    env: InboundEnvelope,
+    rawEnv: InboundEnvelope,
     state: { committed: boolean },
   ): Promise<{ handled: boolean; reason?: string }> => {
     if (disposed) return { handled: false, reason: 'disposed' };
     await init();
+    if (disposed) return { handled: false, reason: 'disposed' };
+
+    // 0. 统一名称解析转换口（补齐 senderName / chatName / quote.senderName，跨平台通用且有界不阻塞）
+    const env = await nameResolver.enrichEnvelope(rawEnv);
     if (disposed) return { handled: false, reason: 'disposed' };
 
     const replyTarget: ReplyTarget = {
@@ -411,6 +429,8 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
       state: {
         // 从 Step 1 就初始化 mention，确保 onInbound 扩展（Step 3）与 mediaHistoryMw（Step 4）都能准确读到 @ 状态
         mention: { wasMentioned: env.wasMentioned },
+        // 只读按实例缓存查名：供 @昵称 替换与主人撞名检测兜底，绝不污染 group-members.jsonl 发言台账
+        nameLookup: (id: string) => nameResolver.lookupUserName(id),
         ...(env.quote ? {
           quote: {
             refKey: env.quote.key,
