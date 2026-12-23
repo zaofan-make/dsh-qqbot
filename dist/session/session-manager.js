@@ -4400,20 +4400,31 @@ export class SessionManager {
                     }
                 })();
                 const _kindParts = (() => {
-                    if (this.platform !== 'qq')
-                        return undefined;
                     const parsed = SessionManager.parseAnySessionKey(_kindKey);
                     if (!parsed)
                         return undefined;
-                    const peer = parsed.peerId.replace(/@[0-9a-f-]{8,}$/i, '');
+                    // 严格按本实例 platform + appId 校验归属，兼容 QQ 与全部官方 IM 平台（飞书/TG/Discord/Slack 等）
+                    if (parsed.platform !== this.platform)
+                        return undefined;
+                    const myAppId = String(this.config.appId ?? '');
+                    if (myAppId && parsed.appId !== myAppId)
+                        return undefined;
+                    // 仅 QQ 历史遗留会话键可能带 `@<uuid8>` 派生后缀；官方平台原始 chat_id 必须保持完整
+                    const peer = this.platform === 'qq'
+                        ? parsed.peerId.replace(/@[0-9a-f-]{8,}$/i, '')
+                        : parsed.peerId;
                     return peer ? { scope: parsed.scope, peerId: peer } : undefined;
                 })();
                 if (this.config.sessionKindHint !== false && _kindParts) {
                     const KIND = 'qqbot:session-kind';
-                    const info = describeSessionKind(dataRootOf(this.config), String(this.config.appId ?? ''), _kindParts.scope, _kindParts.peerId, recMemo ? recMemo.peerName : undefined);
-                    // 群聊同步附带缓存的 bot_state（角色 / 3 项管理员授权 / 收消息模式 / 主动推送）；
-                    // 未命中缓存时后台异步预取，绝不在当前回合等网络；权限事件到达时 bootstrap 会失效缓存自动刷新。
-                    if (info.kind === 'group') {
+                    const myAppId = String(this.config.appId ?? '');
+                    const kindBotId = this.platform === 'qq' ? myAppId : `${this.platform}:${myAppId}`;
+                    const info = describeSessionKind(dataRootOf(this.config), kindBotId, _kindParts.scope, _kindParts.peerId, recMemo ? recMemo.peerName : undefined, {
+                        platform: this.platform,
+                        senderId: recMemo?.senderId,
+                    });
+                    // 仅自研 QQ 群聊同步附带缓存的 bot_state（官方 QQ 账号无自研 appSecret，跳过 mediaApi）
+                    if (this.platform === 'qq' && this.config.transport !== 'official-im' && info.kind === 'group') {
                         const stateApi = this.mediaApi ?? this.groupAdmin;
                         const cachedState = stateApi?.peekBotState?.(_kindParts.peerId);
                         if (cachedState) {
@@ -4452,10 +4463,9 @@ export class SessionManager {
                         && _lastHintText.includes('[群内状态]')
                         && (!info.name || _lastHintText.includes(`群名「${info.name}」`));
                     const onlyNameCacheExpired = _lastHintText !== ''
-                        && info.kind === 'group'
                         && !info.name
-                        && _lastHintText.includes('群名「')
-                        && (!stateLineNow || _lastHintText.includes(stateLineNow));
+                        && ((info.kind === 'group' && _lastHintText.includes('群名「') && (!stateLineNow || _lastHintText.includes(stateLineNow)))
+                            || (info.kind === 'c2c' && _lastHintText.includes('对方「') && (!info.senderId || info.senderId === info.peerId || _lastHintText.includes(`对方 ID=${info.senderId}`))));
                     const need = !onlyStateCacheExpired && !onlyNameCacheExpired && (_lastHintText === '' || !_lastHintText.includes(desiredHint));
                     if (!_kindInBatch && need) {
                         extraAll.push({

@@ -45,6 +45,8 @@ export interface HistoryRec {
      */
     f?: string[];
 }
+/** 统一计算某会话在 `.qqbot/msg-history/` 下的目录名（供 session-kind 历史恢复复用同一口径） */
+export declare function historyPeerDirName(scope: 'group' | 'c2c', peerId: string): string;
 /** 初始化（bootstrap 启动时调一次）：建目录 + 清过期 */
 export declare function initMsgHistory(dataRoot: string): void;
 /** 删掉超过 KEEP_DAYS 天的日期文件（顺带删空目录） */

@@ -36,7 +36,7 @@ export interface SessionKindClient {
 export declare function cachedGroupName(botId: string, gid: string): string;
 /** 同步读使用者昵称缓存（注入时用） */
 export declare function cachedUserName(botId: string, openid: string): string;
-/** 记下入站消息自带的昵称（私聊 `senderName`、群名片），比 API 快且免费 */
+/** 记下入站消息自带或刚解析的昵称（私聊 `senderName`、群名片），比 API 快且免费；名字变更时立即刷新 */
 export declare function rememberUserName(botId: string, openid: string, name: string): void;
 /** 手动写入群名（别处已经拿到时用，例如群名接口的调用方） */
 export declare function rememberGroupName(botId: string, gid: string, name: string): void;
@@ -48,24 +48,32 @@ export declare function prefetchGroupName(client: SessionKindClient | undefined,
 /** 后台拉用户名并缓存；已有未过期缓存时跳过（省一次接口调用） */
 export declare function prefetchUserName(client: SessionKindClient | undefined, botId: string, openid: string): void;
 export interface SessionKindInfo {
-    /** `group` = QQ 群聊；`c2c` = QQ 私聊 */
+    /** `group` = 群聊；`c2c` = 私聊 */
     kind: 'group' | 'c2c';
     /** 群名 / 对方昵称；取不到为空串 */
     name: string;
-    /** 群 openid / 用户 openid */
+    /** QQ 为群/用户 openid；官方 IM（飞书/TG/Discord 等）为平台 chat_id */
     peerId: string;
-    /** 仅群聊：缓存的机器人群内状态（角色 / 管理员权限授权 / 收消息模式 / 主动推送开关） */
+    /** 渠道平台标识（缺省或 `'qq'` 表示自研 QQ 通道；`'lark'`/`'telegram'`/`'discord'` 等为官方 IM 通道） */
+    platform?: string;
+    /** 官方 IM 私聊对端真实用户 ID（当 `peerId` 为 `chat_id` 如飞书 `oc_xxx` 时，此处为对方 `ou_xxx`） */
+    senderId?: string;
+    /** 仅 QQ 群聊：缓存的机器人群内状态（角色 / 管理员权限授权 / 收消息模式 / 主动推送开关） */
     botState?: BotGroupState;
 }
 /**
- * 描述当前会话的渠道与名字（**同步**：缓存 → 历史文件兜底，绝不在回合里等网络）。
+ * 描述当前会话的渠道与名字（**同步**：内存缓存命中时零磁盘 I/O，仅缺失时懒读历史兜底）。
  *
  * @param dataRoot 数据根（读 `{dataRoot}/.qqbot/msg-history/…` 兜底用）
  * @param scope    `group` / `c2c`
- * @param peerId   群 openid / 用户 openid
+ * @param peerId   QQ 为群/用户 openid；官方 IM 为平台 chat_id
  * @param peerName 入站消息自带的昵称（私聊 senderName / 群名片），优先级最高
+ * @param opts     可选多平台元信息（`platform` / `senderId`）
  */
-export declare function describeSessionKind(dataRoot: string, botId: string, scope: string, peerId: string, peerName?: string): SessionKindInfo;
+export declare function describeSessionKind(dataRoot: string, botId: string, scope: string, peerId: string, peerName?: string, opts?: {
+    platform?: string;
+    senderId?: string;
+}): SessionKindInfo;
 /** 把缓存的 bot_state 压成一行简洁事实，便于 AI 直观知晓本群权限边界 */
 export declare function formatBotGroupStateLine(state: BotGroupState | undefined): string;
 /**
@@ -73,6 +81,10 @@ export declare function formatBotGroupStateLine(state: BotGroupState | undefined
  *
  * 只陈述事实 + 一句用途提醒，不写"请按群规矩回复"这种指令 ——
  * 宿主实测：框架文本容易被模型当成模板复述出来。
+ *
+ * - QQ 通道：保持既有尾号格式，零变更；
+ * - 官方 IM 通道（飞书/Telegram/Discord/Slack 等）：提供完整 `chat_id` 与对端用户 ID，
+ *   既让 AI 一眼认清当前在和谁/在哪个群对话，也方便兜底调用平台工具（如 `lark-cli`）时直接使用精确坐标。
  */
 export declare function buildSessionKindHint(info: SessionKindInfo): string;
 //# sourceMappingURL=session-kind.d.ts.map
