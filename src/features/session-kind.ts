@@ -59,23 +59,23 @@ export function cachedUserName(botId: string, openid: string): string {
   return fresh(userNameCache.get(botKey(botId) + String(openid || '')))?.name || '';
 }
 
-/** 记下入站消息自带的昵称（私聊 `senderName`、群名片），比 API 快且免费 */
+/** 记下入站消息自带或刚解析的昵称（私聊 `senderName`、群名片），比 API 快且免费；名字变更时立即刷新 */
 export function rememberUserName(botId: string, openid: string, name: string): void {
   const id = String(openid || '').trim();
   const nm = String(name || '').trim();
-  if (!id || !nm) return;
+  if (!id || !nm || nm === id) return;
   const key = botKey(botId) + id;
   const old = fresh(userNameCache.get(key));
-  // 已有更好/同等的值就不覆盖；只有空或过期才更新
-  if (old && old.name) return;
+  if (old && old.name === nm) return;
   userNameCache.set(key, { name: nm, at: Date.now() });
 }
 
 /** 手动写入群名（别处已经拿到时用，例如群名接口的调用方） */
 export function rememberGroupName(botId: string, gid: string, name: string): void {
   const id = String(gid || '').trim();
-  if (!id) return;
-  groupNameCache.set(botKey(botId) + id, { name: String(name || '').trim(), at: Date.now() });
+  const nm = String(name || '').trim();
+  if (!id || !nm || nm === id) return;
+  groupNameCache.set(botKey(botId) + id, { name: nm, at: Date.now() });
 }
 
 /**
@@ -132,24 +132,21 @@ export function prefetchUserName(client: SessionKindClient | undefined, botId: s
 }
 
 export interface SessionKindInfo {
-  /** `group` = QQ 群聊；`c2c` = QQ 私聊 */
+  /** `group` = 群聊；`c2c` = 私聊 */
   kind: 'group' | 'c2c';
   /** 群名 / 对方昵称；取不到为空串 */
   name: string;
-  /** 群 openid / 用户 openid */
+  /** QQ 为群/用户 openid；官方 IM（飞书/TG/Discord 等）为平台 chat_id */
   peerId: string;
-  /** 仅群聊：缓存的机器人群内状态（角色 / 管理员权限授权 / 收消息模式 / 主动推送开关） */
+  /** 渠道平台标识（缺省或 `'qq'` 表示自研 QQ 通道；`'lark'`/`'telegram'`/`'discord'` 等为官方 IM 通道） */
+  platform?: string;
+  /** 官方 IM 私聊对端真实用户 ID（当 `peerId` 为 `chat_id` 如飞书 `oc_xxx` 时，此处为对方 `ou_xxx`） */
+  senderId?: string;
+  /** 仅 QQ 群聊：缓存的机器人群内状态（角色 / 管理员权限授权 / 收消息模式 / 主动推送开关） */
   botState?: BotGroupState;
 }
 
-/**
- * `nameFromHistory` 的短 TTL 缓存（Batch 3.6）。
- *
- * 它每次要 `readdirSync` 群目录、私聊还要读最多两个 jsonl 的全部行 ——
- * 而 `buildSessionKindHint` 是**每回合**都会调的。文件名/昵称变化很慢，5 分钟足够。
- * 空结果也缓存（否则"取不到名字"的会话会每回合重复扫一遍）。
- */
-const historyNameCache = new Map<string, { name: string; at: number }>();
+const historyNameCache = new Map<string, { name: string; senderId: string; at: number }>();
 const HISTORY_NAME_TTL_MS = 5 * 60 * 1000;
 /** 空结果用**短 TTL**：新群首条消息刚落盘名称标记后，不该被"没名字"的缓存锁 5 分钟 */
 const HISTORY_NAME_MISS_TTL_MS = 30 * 1000;
@@ -159,52 +156,59 @@ const HISTORY_NAME_MISS_TTL_MS = 30 * 1000;
  *
  * ★ 2026-11-21 主人指路：`msg-history/<scope>_<openid>/` 里
  *   · 群聊：有个 `<群名>.txt` 文件（文件名就是群名，见 msg-history.ts 的 writeNameMarker）
- *   · 私聊：`<日期>.jsonl` 每条记录带 `n`（发送者昵称）
+ *   · 私聊：`<日期>.jsonl` 每条记录带 `s`（发送者 ID）与 `n`（发送者昵称）
  * 所以 API 拿不到时读这里，不要再引入"台账/注册表"那套。
  */
-function nameFromHistory(dataRoot: string, scope: 'group' | 'c2c', peerId: string): string {
+function peerFromHistory(dataRoot: string, scope: 'group' | 'c2c', peerId: string): { name: string; senderId: string } {
   const root = String(dataRoot || '');
-  if (!root || !peerId) return '';
+  if (!root || !peerId) return { name: '', senderId: '' };
   const cacheKey = `${root}\u0000${scope}\u0000${peerId}`;
   const hit = historyNameCache.get(cacheKey);
   if (hit) {
     const ttl = hit.name ? HISTORY_NAME_TTL_MS : HISTORY_NAME_MISS_TTL_MS;
-    if (Date.now() - hit.at < ttl) return hit.name;
+    if (Date.now() - hit.at < ttl) return { name: hit.name, senderId: hit.senderId };
   }
-  const name = scanHistoryName(root, scope, peerId);
-  historyNameCache.set(cacheKey, { name, at: Date.now() });
+  const found = scanHistoryPeer(root, scope, peerId);
+  historyNameCache.set(cacheKey, { name: found.name, senderId: found.senderId, at: Date.now() });
   // 别让无界群列表把 Map 撑大：超过 500 条清最旧的一半
   if (historyNameCache.size > 500) {
     const keys = [...historyNameCache.keys()].slice(0, 250);
     for (const k of keys) historyNameCache.delete(k);
   }
-  return name;
+  return found;
 }
 
 /** 真正的读盘实现（带缓存的那层在外面） */
-function scanHistoryName(root: string, scope: 'group' | 'c2c', peerId: string): string {
+function scanHistoryPeer(root: string, scope: 'group' | 'c2c', peerId: string): { name: string; senderId: string } {
   const dir = join(root, '.qqbot', 'msg-history', `${scope}_${peerId}`);
   try {
-    if (!existsSync(dir)) return '';
+    if (!existsSync(dir)) return { name: '', senderId: '' };
     const files = readdirSync(dir);
     if (scope === 'group') {
       // 群名文件形如 `今天一起包饺子.txt`（不含日期/下划线的才算）
       const txt = files.find((f) => f.endsWith('.txt') && f !== '_索引.txt' && !/^\d{4}-\d{2}-\d{2}/.test(f));
-      return txt ? txt.slice(0, -4).trim() : '';
+      return { name: txt ? txt.slice(0, -4).trim() : '', senderId: '' };
     }
-    // 私聊：最后两个 jsonl 里最近一条"不是机器人自己"的 n
+    // 私聊：最后两个 jsonl 里最近一条"不是机器人自己"的 s 与 n
     const jsonls = files.filter((f) => f.endsWith('.jsonl')).sort().reverse().slice(0, 2);
+    let fallbackSenderId = '';
     for (const f of jsonls) {
       const lines = readFileSync(join(dir, f), 'utf8').trim().split('\n');
       for (let i = lines.length - 1; i >= 0 && i >= lines.length - 40; i -= 1) {
         try {
           const j = JSON.parse(String(lines[i] ?? '{}')) as { s?: string; n?: string; me?: boolean };
-          if (j && j.me !== true && j.s && j.s !== 'self' && j.n) return String(j.n).trim();
+          if (j && j.me !== true && j.s && j.s !== 'self') {
+            const sid = String(j.s).trim();
+            const nm = String(j.n ?? '').trim();
+            if (!fallbackSenderId) fallbackSenderId = sid;
+            if (nm && nm !== sid && nm !== peerId) return { name: nm, senderId: sid };
+          }
         } catch { /* 单行坏掉就继续 */ }
       }
     }
+    return { name: '', senderId: fallbackSenderId };
   } catch { /* 读不到就算了 */ }
-  return '';
+  return { name: '', senderId: '' };
 }
 
 /**
@@ -212,8 +216,9 @@ function scanHistoryName(root: string, scope: 'group' | 'c2c', peerId: string): 
  *
  * @param dataRoot 数据根（读 `{dataRoot}/.qqbot/msg-history/…` 兜底用）
  * @param scope    `group` / `c2c`
- * @param peerId   群 openid / 用户 openid
+ * @param peerId   QQ 为群/用户 openid；官方 IM 为平台 chat_id
  * @param peerName 入站消息自带的昵称（私聊 senderName / 群名片），优先级最高
+ * @param opts     可选多平台元信息（`platform` / `senderId`）
  */
 export function describeSessionKind(
   dataRoot: string,
@@ -221,15 +226,41 @@ export function describeSessionKind(
   scope: string,
   peerId: string,
   peerName?: string,
+  opts?: { platform?: string; senderId?: string },
 ): SessionKindInfo {
   const kind: 'group' | 'c2c' = String(scope) === 'c2c' ? 'c2c' : 'group';
   const pid = String(peerId || '');
+  const platform = String(opts?.platform ?? '').trim().toLowerCase() || 'qq';
+  const isOfficial = platform !== 'qq';
+  const hist = peerFromHistory(String(dataRoot || ''), kind, pid);
   if (kind === 'group') {
-    return { kind, name: cachedGroupName(botId, pid) || nameFromHistory(String(dataRoot || ''), 'group', pid), peerId: pid };
+    const inline = String(peerName || '').trim();
+    const validInline = inline && inline !== pid ? inline : '';
+    const name = validInline || cachedGroupName(botId, pid) || hist.name;
+    return {
+      kind,
+      name,
+      peerId: pid,
+      ...(isOfficial ? { platform } : {}),
+    };
   }
+  const resolvedSenderId = String(opts?.senderId || '').trim() || hist.senderId || '';
   const inline = String(peerName || '').trim();
-  const name = inline || cachedUserName(botId, pid) || nameFromHistory(String(dataRoot || ''), 'c2c', pid);
-  return { kind, name, peerId: pid };
+  const isRealName = (s: string): boolean => Boolean(s && s !== pid && (!resolvedSenderId || s !== resolvedSenderId));
+  const candidates = [
+    inline,
+    cachedUserName(botId, pid),
+    resolvedSenderId && resolvedSenderId !== pid ? cachedUserName(botId, resolvedSenderId) : '',
+    hist.name,
+  ];
+  const name = candidates.find(isRealName) ?? '';
+  return {
+    kind,
+    name,
+    peerId: pid,
+    ...(isOfficial ? { platform } : {}),
+    ...(isOfficial && resolvedSenderId ? { senderId: resolvedSenderId } : {}),
+  };
 }
 
 /** 注入正文里 openid 只给尾号：够核对，省 token */
@@ -278,14 +309,55 @@ export function formatBotGroupStateLine(state: BotGroupState | undefined): strin
   return parts.length > 0 ? `[群内状态] ${parts.join(' · ')}` : '';
 }
 
+const PLATFORM_DISPLAY_NAME: Readonly<Record<string, string>> = {
+  qq: 'QQ',
+  lark: '飞书',
+  feishu: '飞书',
+  telegram: 'Telegram',
+  discord: 'Discord',
+  slack: 'Slack',
+  dingtalk: '钉钉',
+  wecom: '企业微信',
+};
+
+function platformDisplayName(platform: string | undefined): string {
+  const key = String(platform ?? '').trim().toLowerCase();
+  if (!key || key === 'qq') return 'QQ';
+  return Object.prototype.hasOwnProperty.call(PLATFORM_DISPLAY_NAME, key)
+    ? PLATFORM_DISPLAY_NAME[key]!
+    : String(platform).trim();
+}
+
 /**
  * 拼注入正文（调用方包进 `<system-reminder>`，放进**独立**的 user/message 事件）。
  *
  * 只陈述事实 + 一句用途提醒，不写"请按群规矩回复"这种指令 ——
  * 宿主实测：框架文本容易被模型当成模板复述出来。
+ *
+ * - QQ 通道：保持既有尾号格式，零变更；
+ * - 官方 IM 通道（飞书/Telegram/Discord/Slack 等）：提供完整 `chat_id` 与对端用户 ID，
+ *   既让 AI 一眼认清当前在和谁/在哪个群对话，也方便兜底调用平台工具（如 `lark-cli`）时直接使用精确坐标。
  */
 export function buildSessionKindHint(info: SessionKindInfo): string {
   const NL = String.fromCharCode(10);
+  const platKey = String(info.platform ?? '').trim().toLowerCase();
+  const isOfficial = Boolean(platKey && platKey !== 'qq');
+
+  if (isOfficial) {
+    const platName = platformDisplayName(info.platform);
+    if (info.kind === 'group') {
+      const namePart = info.name ? `群名「${info.name}」` : '群名未取到';
+      return `[当前会话] 渠道=${platName} 群聊 · ${namePart} · chat_id=${info.peerId}`
+        + NL
+        + '这是群聊：发言会被群里所有人看到，别按私聊口吻假设。';
+    }
+    const namePart = info.name ? `对方「${info.name}」` : '对方昵称未取到';
+    const senderPart = info.senderId && info.senderId !== info.peerId ? ` · 对方 ID=${info.senderId}` : '';
+    return `[当前会话] 渠道=${platName} 私聊 · ${namePart} · chat_id=${info.peerId}${senderPart}`
+      + NL
+      + '这是私聊：只有对方看得到，不等于群里有人围观。';
+  }
+
   if (info.kind === 'group') {
     const namePart = info.name ? `群名「${info.name}」` : '群名未取到';
     const stateLine = formatBotGroupStateLine(info.botState);

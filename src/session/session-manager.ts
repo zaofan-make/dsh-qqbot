@@ -4307,24 +4307,33 @@ export class SessionManager {
           } catch { return ''; }
         })();
         const _kindParts = (() => {
-          if (this.platform !== 'qq') return undefined;
           const parsed = SessionManager.parseAnySessionKey(_kindKey);
           if (!parsed) return undefined;
+          // 严格按本实例 platform + appId 校验归属，兼容 QQ 与全部官方 IM 平台（飞书/TG/Discord/Slack 等）
+          if (parsed.platform !== this.platform) return undefined;
+          const myAppId = String((this.config as { appId?: string }).appId ?? '');
+          if (myAppId && parsed.appId && parsed.appId !== myAppId) return undefined;
           const peer = parsed.peerId.replace(/@[0-9a-f-]{8,}$/i, '');
           return peer ? { scope: parsed.scope, peerId: peer } : undefined;
         })();
         if (this.config.sessionKindHint !== false && _kindParts) {
           const KIND = 'qqbot:session-kind';
+          const myAppId = String((this.config as { appId?: string }).appId ?? '');
+          const kindBotId = this.platform === 'qq' ? myAppId : `${this.platform}:${myAppId}`;
           const info = describeSessionKind(
             dataRootOf(this.config),
-            String((this.config as { appId?: string }).appId ?? ''),
+            kindBotId,
             _kindParts.scope,
             _kindParts.peerId,
             recMemo ? (recMemo as { peerName?: string }).peerName : undefined,
+            {
+              platform: this.platform,
+              senderId: recMemo?.senderId,
+            },
           );
-          // 群聊同步附带缓存的 bot_state（角色 / 3 项管理员授权 / 收消息模式 / 主动推送）；
+          // 仅 QQ 群聊同步附带缓存的 bot_state（角色 / 3 项管理员授权 / 收消息模式 / 主动推送）；
           // 未命中缓存时后台异步预取，绝不在当前回合等网络；权限事件到达时 bootstrap 会失效缓存自动刷新。
-          if (info.kind === 'group') {
+          if (this.platform === 'qq' && info.kind === 'group') {
             const stateApi = this.mediaApi ?? this.groupAdmin;
             const cachedState = stateApi?.peekBotState?.(_kindParts.peerId);
             if (cachedState) {
@@ -4364,10 +4373,11 @@ export class SessionManager {
             && _lastHintText.includes('[群内状态]')
             && (!info.name || _lastHintText.includes(`群名「${info.name}」`));
           const onlyNameCacheExpired = _lastHintText !== ''
-            && info.kind === 'group'
             && !info.name
-            && _lastHintText.includes('群名「')
-            && (!stateLineNow || _lastHintText.includes(stateLineNow));
+            && (
+              (info.kind === 'group' && _lastHintText.includes('群名「') && (!stateLineNow || _lastHintText.includes(stateLineNow)))
+              || (info.kind === 'c2c' && _lastHintText.includes('对方「') && (!info.senderId || _lastHintText.includes(`对方 ID=${info.senderId}`)))
+            );
           const need = !onlyStateCacheExpired && !onlyNameCacheExpired && (_lastHintText === '' || !_lastHintText.includes(desiredHint));
           if (!_kindInBatch && need) {
             extraAll.push({

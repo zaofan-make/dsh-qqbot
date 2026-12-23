@@ -58,6 +58,7 @@ import {
 } from '../features/pending-silent.js';
 import { canReadOfficialMedia, materializeOfficialMedia } from './media.js';
 import { createOfficialNameResolver } from './name-resolver.js';
+import { rememberGroupName, rememberUserName } from '../features/session-kind.js';
 import type { OfficialImSender } from './sender.js';
 import {
   getOfficialPlatformProfile,
@@ -375,6 +376,19 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
     // 0. 统一名称解析转换口（补齐 senderName / chatName / quote.senderName，跨平台通用且有界不阻塞）
     const env = await nameResolver.enrichEnvelope(rawEnv);
     if (disposed) return { handled: false, reason: 'disposed' };
+
+    // 同步把解析后的群名/对方姓名写入 session-kind 缓存，供 pre-step 注入 `[当前会话]` 上下文块
+    const kindBotId = `${platform}:${String(config.appId ?? '')}`;
+    if (env.scope === 'group' && env.platformRef.chatName) {
+      rememberGroupName(kindBotId, env.peerId, env.platformRef.chatName);
+    } else if (env.scope === 'c2c') {
+      if (env.senderName) {
+        rememberUserName(kindBotId, env.peerId, env.senderName);
+        if (env.senderId) rememberUserName(kindBotId, env.senderId, env.senderName);
+      }
+      const existingRec = manager.findByPeer('c2c', env.peerId);
+      if (existingRec && env.senderId) existingRec.senderId = env.senderId;
+    }
 
     const replyTarget: ReplyTarget = {
       scope: env.scope,

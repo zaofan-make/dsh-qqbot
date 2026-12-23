@@ -3969,4 +3969,97 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
     expect(takePendingMemo('im:lark:cli_blk_1:group:oc_blk_grp')).toBeUndefined();
     await blkHandle.dispose();
   });
+
+  it('P1.7: official IM injects platform-aware [当前会话] context (group/c2c chat_id + counterpart ID + restart history fallback) & Lark prefers i18n_names.zh_cn', async () => {
+    const {
+      buildSessionKindHint,
+      describeSessionKind,
+      rememberGroupName,
+      rememberUserName,
+    } = await import('../features/session-kind.js');
+    const { appendMsgHistory } = await import('../features/msg-history.js');
+    const { createOfficialNameResolver } = await import('./name-resolver.js');
+    const logger = createLogger();
+
+    // 1. 飞书群名优先取 i18n_names.zh_cn（避免顶层 name 残留建号初始名 "用户902792"）
+    const getChatI18n = vi.fn(async () => ({
+      code: 0,
+      data: {
+        name: '用户902792',
+        i18n_names: { zh_cn: '做早饭研发群', en_us: '用户902792' },
+      },
+    }));
+    const i18nResolver = createOfficialNameResolver({
+      platform: 'lark',
+      satoriId: 'lark:cli_i18n',
+      dataRoot: join(tmpDir, 'i18n-root'),
+      stickerDir: join(tmpDir, 'i18n-root', '表情包'),
+      getIm: () => ({
+        bot: () => ({ id: 'lark:cli_i18n', api: { getChat: getChatI18n } }),
+      }),
+      logger,
+    });
+    const i18nEnv = await i18nResolver.enrichEnvelope({
+      platform: 'lark',
+      satoriId: 'lark:cli_i18n',
+      scope: 'group',
+      peerId: 'oc_i18n_grp',
+      senderId: 'ou_u1',
+      senderName: '做早饭',
+      messageId: 'm_i18n_1',
+      text: 'hi',
+      wasMentioned: true,
+      isSelfMessage: false,
+      timestamp: Date.now(),
+      media: [],
+      platformRef: { via: 'dsh-im', platform: 'lark', botId: 'lark:cli_i18n', chatKey: 'lark:cli_i18n|oc_i18n_grp' },
+    });
+    expect(i18nEnv.platformRef.chatName).toBe('做早饭研发群');
+    i18nResolver.dispose();
+
+    // 2. 多平台 buildSessionKindHint：飞书群/私聊带完整 chat_id 与对方 ID；TG/Discord/自定义平台自适应；QQ 保持原尾号格式不变
+    const larkGrpHint = buildSessionKindHint({
+      kind: 'group',
+      platform: 'lark',
+      name: '做早饭研发群',
+      peerId: 'oc_9f8fc6f2ece68ed005d472c828dca757',
+    });
+    expect(larkGrpHint).toContain('渠道=飞书 群聊 · 群名「做早饭研发群」 · chat_id=oc_9f8fc6f2ece68ed005d472c828dca757');
+
+    const larkDmHint = buildSessionKindHint({
+      kind: 'c2c',
+      platform: 'lark',
+      name: '做早饭',
+      peerId: 'oc_631c99a8875db42d658dc4fe332688dc',
+      senderId: 'ou_fc1cdfecf7a9a2adfd268c5f3c893ef6',
+    });
+    expect(larkDmHint).toContain('渠道=飞书 私聊 · 对方「做早饭」 · chat_id=oc_631c99a8875db42d658dc4fe332688dc · 对方 ID=ou_fc1cdfecf7a9a2adfd268c5f3c893ef6');
+
+    expect(buildSessionKindHint({ kind: 'group', platform: 'telegram', name: 'TG测试群', peerId: '-100123456' }))
+      .toContain('渠道=Telegram 群聊 · 群名「TG测试群」 · chat_id=-100123456');
+    expect(buildSessionKindHint({ kind: 'c2c', platform: 'discord', name: 'Alice', peerId: 'dm_99', senderId: 'u_77' }))
+      .toContain('渠道=Discord 私聊 · 对方「Alice」 · chat_id=dm_99 · 对方 ID=u_77');
+    expect(buildSessionKindHint({ kind: 'c2c', platform: '__proto__', name: 'Safe', peerId: 'p1' }))
+      .toContain('渠道=__proto__ 私聊');
+    // QQ 保持原尾号格式零回归
+    expect(buildSessionKindHint({ kind: 'c2c', name: '做早饭', peerId: '0123456789ABCDEF0123456789ABCDEF' }))
+      .toContain('渠道=QQ 私聊 · 对方「做早饭」 · 用户 openid 尾号 89ABCDEF');
+
+    // 3. 名字刷新（用户902792 → 做早饭）与重启后从 msg-history 恢复官方 IM 私聊对方名称和 senderId
+    rememberUserName('lark:cli_sk1', 'oc_dm_sk', '用户902792');
+    rememberUserName('lark:cli_sk1', 'oc_dm_sk', '做早饭');
+    rememberGroupName('lark:cli_sk1', 'oc_grp_sk', '新群名');
+    expect(describeSessionKind('', 'lark:cli_sk1', 'c2c', 'oc_dm_sk', undefined, { platform: 'lark', senderId: 'ou_sk_1' }))
+      .toMatchObject({ kind: 'c2c', platform: 'lark', name: '做早饭', peerId: 'oc_dm_sk', senderId: 'ou_sk_1' });
+    expect(describeSessionKind('', 'lark:cli_sk1', 'group', 'oc_grp_sk', undefined, { platform: 'lark' }))
+      .toMatchObject({ kind: 'group', platform: 'lark', name: '新群名', peerId: 'oc_grp_sk' });
+
+    const histRoot = join(tmpDir, 'sk-hist-root');
+    appendMsgHistory('c2c', 'oc_hist_dm', {
+      id: 'm1', s: 'ou_hist_u1', n: '历史私聊君', t: Date.now(), k: 'text', x: '你好',
+    }, histRoot);
+    await new Promise((r) => setTimeout(r, 60));
+    const fromHist = describeSessionKind(histRoot, 'lark:cli_cold', 'c2c', 'oc_hist_dm', undefined, { platform: 'lark' });
+    expect(fromHist).toMatchObject({ kind: 'c2c', platform: 'lark', name: '历史私聊君', peerId: 'oc_hist_dm', senderId: 'ou_hist_u1' });
+  });
 });

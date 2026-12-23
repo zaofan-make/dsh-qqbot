@@ -21,6 +21,7 @@ import { peerOfMessage } from '../shared/peer-key.js';
 import { clearPendingSilent as clearSharedPendingSilent, clearPendingSilentByRoot, enqueuePendingSilent as enqueueSharedPendingSilent, formatPendingSilentLine, } from '../features/pending-silent.js';
 import { canReadOfficialMedia, materializeOfficialMedia } from './media.js';
 import { createOfficialNameResolver } from './name-resolver.js';
+import { rememberGroupName, rememberUserName } from '../features/session-kind.js';
 import { getOfficialPlatformProfile, } from './types.js';
 /** 非 QQ 平台跳过 QQ 专属指令（如腾讯指令面板 `/panel`） */
 const QQ_ONLY_COMMANDS = new Set(['panel', '指令面板']);
@@ -290,6 +291,21 @@ export function createOfficialImPipeline(opts) {
         const env = await nameResolver.enrichEnvelope(rawEnv);
         if (disposed)
             return { handled: false, reason: 'disposed' };
+        // 同步把解析后的群名/对方姓名写入 session-kind 缓存，供 pre-step 注入 `[当前会话]` 上下文块
+        const kindBotId = `${platform}:${String(config.appId ?? '')}`;
+        if (env.scope === 'group' && env.platformRef.chatName) {
+            rememberGroupName(kindBotId, env.peerId, env.platformRef.chatName);
+        }
+        else if (env.scope === 'c2c') {
+            if (env.senderName) {
+                rememberUserName(kindBotId, env.peerId, env.senderName);
+                if (env.senderId)
+                    rememberUserName(kindBotId, env.senderId, env.senderName);
+            }
+            const existingRec = manager.findByPeer('c2c', env.peerId);
+            if (existingRec && env.senderId)
+                existingRec.senderId = env.senderId;
+        }
         const replyTarget = {
             scope: env.scope,
             targetId: env.peerId,

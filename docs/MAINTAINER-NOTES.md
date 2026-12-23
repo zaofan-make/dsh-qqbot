@@ -6413,6 +6413,7 @@ getAll(scope) {
     - **发言台账不污染约束**：`name-resolver.ts` **绝不**向 `group-members.jsonl` 写入整群未发言成员（否则会污染 `readGroupMembers()` 发言次数/排序及 `people_memo` 候选人）；`group-members.jsonl` 仅由既有业务链路写入（`chatLedgerRecorder` 发言记录，以及 QQ 侧 `src/features/group-hub.ts` 入群事件与 `src/features/group-join-request.ts` 入群申请，均由 `readGroupMembers()` 计入）。未发言群友的 `@昵称` 替换（含群历史 `mediaHistoryBuffer`、防抖 `debounceLayer` 与 `inbound.ts`）与主人撞名检测改走 `mCtx.state.nameLookup` 只读兜底。
     - **权限分级冷却铁律**：飞书外部群 `232033`（其报错文案含 `"scope"` 字样！）、单人不在通讯录范围 `41050`、单资源 `230027` 与通用 `403` 只能走**单群/单人资源级冷却**；`503 Service Unavailable` 等临时故障走 `transient`（2 分钟单资源冷却）；只有应用级缺 scope（`99991672`/`99991668`/`99991663`、`one of the following scopes is required`）或已挂载适配器缺失接口才触发 bot 级 `permKey` 30 分钟冷却。
     - **按账号隔离目录 + 群友小传 `sessionKey` 统一**：名称缓存文件按 `satoriId` 拆分为 `im-name-cache-<slug>-<hash>.json`（共用显式 `dataRoot` 时互不覆写；若需彻底避免 `lookupUserName` 经旧台账兜底跨号读名，账号还应同时隔离 `stickerDir`，默认 `dshqqbot-im/<platform>-<selfId>` 已自动隔离）；`inbound.ts` 的 `setPendingMemo` 改走 `manager.sessionKeyForPeer(scope, peerId)` 且仅在真正派发（`inject`/`followup`）前提交，杜绝未唤醒回合遗留孤儿小传。
+    - **全平台 `[当前会话]` 上下文注入（PR #163）**：`session-manager.ts` 的 `qqbot:session-kind` 放开全官方 IM 平台（按 `platform + appId` 严校归属，跳过 QQ 专属 `bot_state`）；非 QQ 通道输出完整 `chat_id` 与私聊对端 `对方 ID`（重启后可从 `msg-history/c2c_<chatId>` 恢复），既防 AI 混淆私聊/群聊，也方便兜底调用 `lark-cli` 等平台连接器；飞书 `getChat` 优先取 `i18n_names.zh_cn` 规避顶层 `name` 残留建号初始名。
 
 ### 56.4 官方 IM 排障速查
 

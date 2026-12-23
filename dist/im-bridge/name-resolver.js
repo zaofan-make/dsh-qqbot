@@ -161,7 +161,9 @@ const LARK_NAME_PROVIDER = {
         if (typeof api?.getChat === 'function') {
             const res = await api.getChat(chatId, undefined, ctx.signal);
             throwIfLarkErrorPayload(res);
-            const name = sanitizeResolvedName(res?.data?.name ?? res?.name, chatId);
+            // 飞书改名后 i18n_names.zh_cn 会立即更新，而顶层 name 常残留初始默认名（如 "用户902792"），优先取中文名
+            const zhName = res?.data?.i18n_names?.zh_cn ?? res?.i18n_names?.zh_cn;
+            const name = sanitizeResolvedName(zhName || res?.data?.name || res?.name, chatId);
             if (name)
                 return name;
         }
