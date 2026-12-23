@@ -18,7 +18,7 @@ import type { Logger } from '../types.js';
 import { SessionManager, type DshAgentRegistry } from '../session/index.js';
 import { createOutboundHandler } from '../transport/outbound.js';
 import { dataRootOf, stickerDirOf } from '../gateway/data-root.js';
-import { registerOutboundOwner, unregisterOutboundOwner } from '../features/ext-outbound.js';
+import { isUncertainNetworkError, registerOutboundOwner, unregisterOutboundOwner } from '../features/ext-outbound.js';
 import { registerSessionManager } from '../features/session-registry.js';
 import { configureStickerStore } from '../features/sticker-store.js';
 import { bindStickerGates, flushStickerGate, initStickerGate } from '../features/sticker-gate.js';
@@ -382,10 +382,13 @@ export class ClaimedBotRuntime {
     if (messageKey) this.seenMessages.delete(messageKey);
   }
 
-  /** 处理一条已认领机器人的入站信封（按会话串行化）；`externalState` 供内部调用方感知是否已提交副作用 */
+  /** 处理一条已认领机器人的入站信封（按会话串行化）；`opts` 供内部调用方感知提交态与出队前权限复核 */
   async handleEnvelope(
     env: InboundEnvelope,
-    externalState?: { committed: boolean },
+    opts?: {
+      state?: { committed: boolean };
+      beforeDispatch?: () => { ok: true } | { ok: false; reason: string };
+    },
   ): Promise<{ handled: boolean; reason?: string }> {
     if (this.disposed) return { handled: false, reason: 'disposed' };
     // 防自身回声死循环（via === 'self' 或 sender.self === true）
@@ -404,7 +407,7 @@ export class ClaimedBotRuntime {
 
     let result: { handled: boolean; reason?: string } = { handled: true };
     let caughtError: unknown;
-    const state = externalState ?? { committed: false };
+    const state = opts?.state ?? { committed: false };
     const next = prev
       .catch(() => {})
       .then(async () => {
@@ -418,10 +421,18 @@ export class ClaimedBotRuntime {
             result = { handled: true, reason: 'access-denied' };
             return;
           }
+          if (opts?.beforeDispatch) {
+            const gate = opts.beforeDispatch();
+            if (!gate.ok) {
+              this.logger.debug?.(`[im-bridge] 出队复核拦截 ${this.satoriId} ${env.scope}:${env.peerId}: ${gate.reason}`);
+              result = { handled: true, reason: gate.reason };
+              return;
+            }
+          }
           result = await this.pipeline.dispatch(env, state);
         } catch (err) {
-          // 仅在副作用动作尚未提交时撤回去重记账；动作已提交仅回执失败时绝不撤销去重，防重复执行
-          if (!state.committed) {
+          // 仅在副作用确定未提交且非不确定投递错误时撤回去重；不确定投递视为可能已提交，保留去重防双发
+          if (!state.committed && !isUncertainNetworkError(err)) {
             this.unmarkSeen(env.messageId);
           }
           caughtError = err;
@@ -548,9 +559,9 @@ export class ClaimedBotRuntime {
       raw: params.raw,
     };
 
-    // 同步核对账号访问策略（私聊/群聊白名单或禁用），被拒时撤销本次点击去重并立刻给 Toast 阻断入站
+    // 同步核对账号访问策略（私聊/群聊白名单或禁用），被拒时按代次撤销本次点击去重并立刻给 Toast 阻断入站
     if (!this.isAccessAllowed(env)) {
-      this.sender.buttonRegistry.unmarkClick(verified.eventId, verified.clickKey);
+      this.sender.buttonRegistry.unmarkClick(verified.eventId, verified.clickKey, verified.clickToken);
       replyToast('warning', '当前会话未开启交互权限');
       this.logger.debug?.(`[im-bridge] 按钮回调被访问策略拦截: ${this.satoriId} ${rec.scope}:${rec.peerId} user=${uid}`);
       return { handled: true, reason: 'button-access-denied' };
@@ -562,18 +573,29 @@ export class ClaimedBotRuntime {
     replyToast('info', okToast);
 
     const dispatchState = { committed: false };
-    const dispatchPromise = this.handleEnvelope(env, dispatchState)
+    const dispatchPromise = this.handleEnvelope(env, {
+      state: dispatchState,
+      // 出队执行前实时复核当前主人名单与按钮权限，确保热移除主人后尚未执行的仅主人按钮立即失效
+      beforeDispatch: () => {
+        const liveOwners = new Set<string>([
+          ...this.officialOwners,
+          ...((this.botConfig.groupAdmin?.owners ?? []).map((x) => String(x ?? '').trim()).filter(Boolean)),
+        ]);
+        const recheck = OfficialButtonRegistry.checkPermission(rec.permission, uid, liveOwners);
+        return recheck.ok ? { ok: true } : { ok: false, reason: 'button-permission-revoked' };
+      },
+    })
       .then((res) => {
-        // 若排队期间运行时已释放（未实际提交），撤销按钮点击去重便于恢复后重按
+        // 若排队期间运行时已释放（未实际提交），按代次撤销按钮点击去重便于恢复后重按
         if (!dispatchState.committed && !res.handled && res.reason === 'disposed') {
-          this.sender.buttonRegistry.unmarkClick(verified.eventId, verified.clickKey);
+          this.sender.buttonRegistry.unmarkClick(verified.eventId, verified.clickKey, verified.clickToken);
         }
         return res;
       })
       .catch((err) => {
-        // 仅在管线提交前异常时撤销按钮点击去重（已提交后失败绝不撤销去重，防止重复触发副作用）
-        if (!dispatchState.committed) {
-          this.sender.buttonRegistry.unmarkClick(verified.eventId, verified.clickKey);
+        // 仅在确定未提交且非不确定投递错误时按代次撤销按钮去重；不确定投递视为可能已提交，保留两层去重防双发
+        if (!dispatchState.committed && !isUncertainNetworkError(err)) {
+          this.sender.buttonRegistry.unmarkClick(verified.eventId, verified.clickKey, verified.clickToken);
         }
         const msg = err instanceof Error ? err.message : String(err);
         this.logger.error?.(`[im-bridge] 处理按钮点击入站异常 (${this.satoriId} ${rec.id}): ${msg}`);

@@ -34,6 +34,7 @@ export type ButtonClickAuthResult = {
     ok: true;
     record: RegisteredOfficialButton;
     clickKey: string;
+    clickToken: number;
     eventId?: string;
 } | {
     ok: false;
@@ -42,16 +43,20 @@ export type ButtonClickAuthResult = {
 };
 /**
  * 单个官方 IM 机器人的有界按钮注册表：
- * - 两阶段提交：`stage()` 先写入暂存区（绝不淘汰既有已投递卡片的按钮，但允许快手用户在回包前立即点击），
- *   投递成功/不确定时调 `commit()` 转入正式区并执行 FIFO 淘汰，明确失败时调 `abort()` 无损撤销；
- * - 支持 `unmarkClick()` 在异步入站提交前失败/释放时撤销去重，让用户可立即重按恢复。
+ * - 两阶段提交：`stage()` 先写入在途暂存区 `pending`（在发送结算前绝不过期提前删除，也绝不淘汰既有已投递卡片），
+ *   投递确认时调 `commit()` 转入正式区 `records`；投递结果不确定时调 `commitUncertain()` 转入独立有界区
+ *   `uncertainRecords`（绝不淘汰已确认卡片）；明确失败时调 `abort()` 无损撤销；
+ * - 防抖去重记录携带单调递增 `clickToken`，`unmarkClick()` 仅撤销仍归本次点击所有的记录，避免误清后续新点击的防抖窗。
  */
 export declare class OfficialButtonRegistry {
     private readonly records;
-    /** 正在发往平台、尚未确认送达的按钮暂存区（绝不淘汰 records 里的既有按钮） */
+    /** 正在发往平台、尚未结算的按钮暂存区（仅由 commit / commitUncertain / abort 结算，不按时间提前清理） */
     private readonly pending;
+    /** 投递结果不确定（uncertain）的按钮独立有界存储，避免一次不确定发送淘汰其他已确认卡片的按钮 */
+    private readonly uncertainRecords;
     private readonly seenEventIds;
     private readonly recentClicks;
+    private nextClickToken;
     private readonly maxEntries;
     private readonly ttlMs;
     constructor(opts?: {
@@ -61,25 +66,39 @@ export declare class OfficialButtonRegistry {
     /** 判断按钮 ID 是否由本插件签发 */
     static isOurs(buttonId: string): boolean;
     /**
-     * 阶段 1（暂存）：为即将发送的卡片签发按钮 ID 并写入 `pending` 暂存区。
-     * 此时不会淘汰 `records` 中其他会话已投递卡片的按钮；若发送失败调用 `abort()` 即可无损回滚。
+     * 阶段 1（暂存）：为即将发送的卡片签发按钮 ID 并写入 `pending` 在途暂存区。
+     * 不会淘汰 `records` 中任何已投递卡片的按钮，且一直存活至发送结算（commit / commitUncertain / abort）。
      */
     stage(spec: Omit<RegisteredOfficialButton, 'id' | 'createdAt'>, now?: number): RegisteredOfficialButton;
     /**
-     * 阶段 2a（提交）：卡片已确认送达（或投递状态不确定需保留交互能力）时，
-     * 将暂存区按钮转入正式区 `records` 并执行有界 FIFO 淘汰。
+     * 阶段 2a（确认提交）：卡片已确认送达时，将暂存区按钮转入正式区 `records` 并执行有界 FIFO 淘汰。
      */
     commit(ids: readonly string[], now?: number): void;
-    /** 阶段 2b（撤销）：卡片明确发送失败时仅删除暂存区条目，绝不影响既有已投递卡片 */
+    /**
+     * 阶段 2b（不确定提交）：卡片投递结果不确定时转入独立 `uncertainRecords`（单独有界淘汰），
+     * 既保留潜在已送达卡片的交互能力，又绝不淘汰其他会话已确认送达的按钮。
+     */
+    commitUncertain(ids: readonly string[], now?: number): void;
+    /** 阶段 2c（撤销）：卡片明确发送失败时仅删除暂存区条目，绝不影响既有已投递卡片 */
     abort(ids: readonly string[]): void;
     /** 一步直接登记并提交（供单测或无需两阶段回滚的场景调用） */
     register(spec: Omit<RegisteredOfficialButton, 'id' | 'createdAt'>, now?: number): RegisteredOfficialButton;
-    /** 兼容别名：撤销暂存或已登记条目 */
+    /** 兼容别名：撤销暂存、不确定或已登记条目 */
     rollback(ids: readonly string[]): void;
-    /** 查询未过期的按钮元数据（同时检索正式区与在途暂存区，防止快手点击竞态） */
+    /** 查询未过期的按钮元数据（依次检索正式区、在途暂存区与不确定区，不提前删除仍在途的暂存项） */
     get(buttonId: string, now?: number): RegisteredOfficialButton | undefined;
-    /** 当异步入站管线在提交前失败或运行时已释放时，撤销点击去重以允许用户重新点击 */
-    unmarkClick(eventId?: string, clickKey?: string): void;
+    /** 校验当前操作者是否满足按钮权限（供入队前与出队前实时复核共用） */
+    static checkPermission(permission: OfficialButtonPermission, userId: string, owners: ReadonlySet<string>): {
+        ok: true;
+    } | {
+        ok: false;
+        toast: string;
+    };
+    /**
+     * 当异步入站管线在明确未提交前失败或运行时已释放时，撤销本次点击写入的去重记录：
+     * 仅当 `recentClicks` 中仍归本次 `clickToken` 所有时才删除防抖键，绝不误删后续新点击写入的防抖保护。
+     */
+    unmarkClick(eventId?: string, clickKey?: string, clickToken?: number): void;
     /**
      * 同步校验一次按钮点击事件（归属 / 过期 / 跨会话 / 双路去重 / 连点去重 / 权限）：
      * 必须在回调进入第一个 `await` 前完成，便于在飞书 1.5s 窗口内立刻返回原生 Toast。
@@ -96,8 +115,9 @@ export declare class OfficialButtonRegistry {
     clear(): void;
     get size(): number;
     get pendingSize(): number;
+    get uncertainSize(): number;
     private prune;
-    private prunePending;
+    private pruneUncertain;
     private markSeenEvent;
     private pruneSeenEvents;
     private pruneRecentClicks;

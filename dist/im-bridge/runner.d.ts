@@ -66,9 +66,17 @@ export declare class ClaimedBotRuntime {
     /** 入站消息幂等去重（防止 dsh-im 恢复重投或双路重复触发） */
     private markSeen;
     private unmarkSeen;
-    /** 处理一条已认领机器人的入站信封（按会话串行化）；`externalState` 供内部调用方感知是否已提交副作用 */
-    handleEnvelope(env: InboundEnvelope, externalState?: {
-        committed: boolean;
+    /** 处理一条已认领机器人的入站信封（按会话串行化）；`opts` 供内部调用方感知提交态与出队前权限复核 */
+    handleEnvelope(env: InboundEnvelope, opts?: {
+        state?: {
+            committed: boolean;
+        };
+        beforeDispatch?: () => {
+            ok: true;
+        } | {
+            ok: false;
+            reason: string;
+        };
     }): Promise<{
         handled: boolean;
         reason?: string;

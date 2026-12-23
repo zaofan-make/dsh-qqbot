@@ -23,9 +23,9 @@ const DISABLED_BUTTON_ID_PREFIX = 'qqbot:btn-disabled:';
 
 /** 按钮注册表默认最大容量与存活时长（24 小时） */
 const DEFAULT_MAX_BUTTONS = 2000;
+/** 投递结果不确定（uncertain）的按钮独立容量上限，绝不淘汰已确认送达的正式按钮 */
+const MAX_UNCERTAIN_BUTTONS = 200;
 const DEFAULT_BUTTON_TTL_MS = 24 * 60 * 60 * 1000;
-/** 两阶段暂存（stage）未提交条目的自动清理时限（5 分钟，防异常遗留） */
-const PENDING_STAGE_TTL_MS = 5 * 60 * 1000;
 /** 双击/连点防抖窗口（毫秒） */
 const CLICK_DEDUPE_WINDOW_MS = 1500;
 /** 事件级去重表上限（防止重复派发） */
@@ -61,7 +61,7 @@ export interface RegisteredOfficialButton {
 
 /** 按钮权限与归属校验结果（区分同事件重复投递 `duplicate-event` 与短窗口连点防抖 `rate-limited`） */
 export type ButtonClickAuthResult =
-  | { ok: true; record: RegisteredOfficialButton; clickKey: string; eventId?: string }
+  | { ok: true; record: RegisteredOfficialButton; clickKey: string; clickToken: number; eventId?: string }
   | {
       ok: false;
       code: 'not-ours' | 'expired' | 'wrong-chat' | 'forbidden' | 'duplicate-event' | 'rate-limited';
@@ -70,16 +70,20 @@ export type ButtonClickAuthResult =
 
 /**
  * 单个官方 IM 机器人的有界按钮注册表：
- * - 两阶段提交：`stage()` 先写入暂存区（绝不淘汰既有已投递卡片的按钮，但允许快手用户在回包前立即点击），
- *   投递成功/不确定时调 `commit()` 转入正式区并执行 FIFO 淘汰，明确失败时调 `abort()` 无损撤销；
- * - 支持 `unmarkClick()` 在异步入站提交前失败/释放时撤销去重，让用户可立即重按恢复。
+ * - 两阶段提交：`stage()` 先写入在途暂存区 `pending`（在发送结算前绝不过期提前删除，也绝不淘汰既有已投递卡片），
+ *   投递确认时调 `commit()` 转入正式区 `records`；投递结果不确定时调 `commitUncertain()` 转入独立有界区
+ *   `uncertainRecords`（绝不淘汰已确认卡片）；明确失败时调 `abort()` 无损撤销；
+ * - 防抖去重记录携带单调递增 `clickToken`，`unmarkClick()` 仅撤销仍归本次点击所有的记录，避免误清后续新点击的防抖窗。
  */
 export class OfficialButtonRegistry {
   private readonly records = new Map<string, RegisteredOfficialButton>();
-  /** 正在发往平台、尚未确认送达的按钮暂存区（绝不淘汰 records 里的既有按钮） */
+  /** 正在发往平台、尚未结算的按钮暂存区（仅由 commit / commitUncertain / abort 结算，不按时间提前清理） */
   private readonly pending = new Map<string, RegisteredOfficialButton>();
+  /** 投递结果不确定（uncertain）的按钮独立有界存储，避免一次不确定发送淘汰其他已确认卡片的按钮 */
+  private readonly uncertainRecords = new Map<string, RegisteredOfficialButton>();
   private readonly seenEventIds = new Map<string, number>();
-  private readonly recentClicks = new Map<string, number>();
+  private readonly recentClicks = new Map<string, { at: number; token: number }>();
+  private nextClickToken = 1;
   private readonly maxEntries: number;
   private readonly ttlMs: number;
 
@@ -94,14 +98,13 @@ export class OfficialButtonRegistry {
   }
 
   /**
-   * 阶段 1（暂存）：为即将发送的卡片签发按钮 ID 并写入 `pending` 暂存区。
-   * 此时不会淘汰 `records` 中其他会话已投递卡片的按钮；若发送失败调用 `abort()` 即可无损回滚。
+   * 阶段 1（暂存）：为即将发送的卡片签发按钮 ID 并写入 `pending` 在途暂存区。
+   * 不会淘汰 `records` 中任何已投递卡片的按钮，且一直存活至发送结算（commit / commitUncertain / abort）。
    */
   public stage(
     spec: Omit<RegisteredOfficialButton, 'id' | 'createdAt'>,
     now = Date.now(),
   ): RegisteredOfficialButton {
-    this.prunePending(now);
     const token = randomBytes(9).toString('base64url');
     const id = `${OFFICIAL_BUTTON_ID_PREFIX}${token}`;
     const rec: RegisteredOfficialButton = {
@@ -114,8 +117,7 @@ export class OfficialButtonRegistry {
   }
 
   /**
-   * 阶段 2a（提交）：卡片已确认送达（或投递状态不确定需保留交互能力）时，
-   * 将暂存区按钮转入正式区 `records` 并执行有界 FIFO 淘汰。
+   * 阶段 2a（确认提交）：卡片已确认送达时，将暂存区按钮转入正式区 `records` 并执行有界 FIFO 淘汰。
    */
   public commit(ids: readonly string[], now = Date.now()): void {
     this.prune(now);
@@ -132,7 +134,26 @@ export class OfficialButtonRegistry {
     }
   }
 
-  /** 阶段 2b（撤销）：卡片明确发送失败时仅删除暂存区条目，绝不影响既有已投递卡片 */
+  /**
+   * 阶段 2b（不确定提交）：卡片投递结果不确定时转入独立 `uncertainRecords`（单独有界淘汰），
+   * 既保留潜在已送达卡片的交互能力，又绝不淘汰其他会话已确认送达的按钮。
+   */
+  public commitUncertain(ids: readonly string[], now = Date.now()): void {
+    this.pruneUncertain(now);
+    for (const id of ids) {
+      const rec = this.pending.get(id);
+      if (!rec) continue;
+      this.pending.delete(id);
+      this.uncertainRecords.set(id, rec);
+    }
+    while (this.uncertainRecords.size > MAX_UNCERTAIN_BUTTONS) {
+      const oldest = this.uncertainRecords.keys().next().value;
+      if (oldest === undefined) break;
+      this.uncertainRecords.delete(oldest);
+    }
+  }
+
+  /** 阶段 2c（撤销）：卡片明确发送失败时仅删除暂存区条目，绝不影响既有已投递卡片 */
   public abort(ids: readonly string[]): void {
     for (const id of ids) {
       this.pending.delete(id);
@@ -149,15 +170,16 @@ export class OfficialButtonRegistry {
     return rec;
   }
 
-  /** 兼容别名：撤销暂存或已登记条目 */
+  /** 兼容别名：撤销暂存、不确定或已登记条目 */
   public rollback(ids: readonly string[]): void {
     for (const id of ids) {
       this.pending.delete(id);
+      this.uncertainRecords.delete(id);
       this.records.delete(id);
     }
   }
 
-  /** 查询未过期的按钮元数据（同时检索正式区与在途暂存区，防止快手点击竞态） */
+  /** 查询未过期的按钮元数据（依次检索正式区、在途暂存区与不确定区，不提前删除仍在途的暂存项） */
   public get(buttonId: string, now = Date.now()): RegisteredOfficialButton | undefined {
     const rec = this.records.get(buttonId);
     if (rec) {
@@ -168,20 +190,55 @@ export class OfficialButtonRegistry {
       return rec;
     }
     const staged = this.pending.get(buttonId);
-    if (staged) {
-      if (now - staged.createdAt > PENDING_STAGE_TTL_MS) {
-        this.pending.delete(buttonId);
+    if (staged) return staged;
+    const unc = this.uncertainRecords.get(buttonId);
+    if (unc) {
+      if (now - unc.createdAt > this.ttlMs) {
+        this.uncertainRecords.delete(buttonId);
         return undefined;
       }
-      return staged;
+      return unc;
     }
     return undefined;
   }
 
-  /** 当异步入站管线在提交前失败或运行时已释放时，撤销点击去重以允许用户重新点击 */
-  public unmarkClick(eventId?: string, clickKey?: string): void {
+  /** 校验当前操作者是否满足按钮权限（供入队前与出队前实时复核共用） */
+  public static checkPermission(
+    permission: OfficialButtonPermission,
+    userId: string,
+    owners: ReadonlySet<string>,
+  ): { ok: true } | { ok: false; toast: string } {
+    const uid = String(userId || '').trim();
+    const isOwner = Boolean(uid && owners.has(uid));
+    if (permission.type === 1) {
+      if (!isOwner) return { ok: false, toast: '仅主人可操作此按钮' };
+    } else if (permission.type === 0) {
+      const allowed = permission.specifyUserIds ?? [];
+      if (!uid || !allowed.includes(uid)) {
+        return { ok: false, toast: '你不在该按钮的允许操作名单中' };
+      }
+    } else if (permission.type === 3) {
+      if (!isOwner) return { ok: false, toast: '当前渠道不支持身份组按钮校验，仅限主人操作' };
+    }
+    return { ok: true };
+  }
+
+  /**
+   * 当异步入站管线在明确未提交前失败或运行时已释放时，撤销本次点击写入的去重记录：
+   * 仅当 `recentClicks` 中仍归本次 `clickToken` 所有时才删除防抖键，绝不误删后续新点击写入的防抖保护。
+   */
+  public unmarkClick(eventId?: string, clickKey?: string, clickToken?: number): void {
     if (eventId) this.seenEventIds.delete(eventId);
-    if (clickKey) this.recentClicks.delete(clickKey);
+    if (clickKey) {
+      if (clickToken === undefined) {
+        this.recentClicks.delete(clickKey);
+      } else {
+        const cur = this.recentClicks.get(clickKey);
+        if (cur && cur.token === clickToken) {
+          this.recentClicks.delete(clickKey);
+        }
+      }
+    }
   }
 
   /**
@@ -234,43 +291,36 @@ export class OfficialButtonRegistry {
     // 4. 短窗口双击防抖（1.5s 内全新点击事件带独立回调句柄：必须返回轻量 Toast 结束平台 3s 回调窗口）
     const clickKey = `${params.chatKey}|${params.messageId || ''}|${params.buttonId}|${params.userId}`;
     this.pruneRecentClicks(now);
-    const prevAt = this.recentClicks.get(clickKey);
-    if (prevAt !== undefined && now - prevAt < CLICK_DEDUPE_WINDOW_MS) {
+    const prev = this.recentClicks.get(clickKey);
+    if (prev !== undefined && now - prev.at < CLICK_DEDUPE_WINDOW_MS) {
       if (params.eventId) this.markSeenEvent(params.eventId, now);
       return { ok: false, code: 'rate-limited', toast: '操作太快啦，请稍候' };
     }
 
     // 5. 校验按钮权限（按 QQ action.permission 契约执行）
-    const uid = String(params.userId || '').trim();
-    const isOwner = Boolean(uid && params.owners.has(uid));
-    if (rec.permission.type === 1) {
-      if (!isOwner) {
-        if (params.eventId) this.markSeenEvent(params.eventId, now);
-        return { ok: false, code: 'forbidden', toast: '仅主人可操作此按钮' };
-      }
-    } else if (rec.permission.type === 0) {
-      const allowed = rec.permission.specifyUserIds ?? [];
-      if (!uid || !allowed.includes(uid)) {
-        if (params.eventId) this.markSeenEvent(params.eventId, now);
-        return { ok: false, code: 'forbidden', toast: '你不在该按钮的允许操作名单中' };
-      }
-    } else if (rec.permission.type === 3) {
-      // 身份组权限为 QQ 专属；在官方 IM 上 fail-closed，仅放行主人
-      if (!isOwner) {
-        if (params.eventId) this.markSeenEvent(params.eventId, now);
-        return { ok: false, code: 'forbidden', toast: '当前渠道不支持身份组按钮校验，仅限主人操作' };
-      }
+    const permCheck = OfficialButtonRegistry.checkPermission(rec.permission, params.userId, params.owners);
+    if (!permCheck.ok) {
+      if (params.eventId) this.markSeenEvent(params.eventId, now);
+      return { ok: false, code: 'forbidden', toast: permCheck.toast };
     }
 
-    // 校验通过：记录去重水位并返回元数据与撤销句柄
+    // 校验通过：记录去重水位并返回元数据与带代次的撤销句柄
     if (params.eventId) this.markSeenEvent(params.eventId, now);
-    this.recentClicks.set(clickKey, now);
-    return { ok: true, record: rec, clickKey, ...(params.eventId ? { eventId: params.eventId } : {}) };
+    const clickToken = this.nextClickToken++;
+    this.recentClicks.set(clickKey, { at: now, token: clickToken });
+    return {
+      ok: true,
+      record: rec,
+      clickKey,
+      clickToken,
+      ...(params.eventId ? { eventId: params.eventId } : {}),
+    };
   }
 
   public clear(): void {
     this.records.clear();
     this.pending.clear();
+    this.uncertainRecords.clear();
     this.seenEventIds.clear();
     this.recentClicks.clear();
   }
@@ -283,15 +333,19 @@ export class OfficialButtonRegistry {
     return this.pending.size;
   }
 
+  public get uncertainSize(): number {
+    return this.uncertainRecords.size;
+  }
+
   private prune(now: number): void {
     for (const [k, v] of this.records.entries()) {
       if (now - v.createdAt > this.ttlMs) this.records.delete(k);
     }
   }
 
-  private prunePending(now: number): void {
-    for (const [k, v] of this.pending.entries()) {
-      if (now - v.createdAt > PENDING_STAGE_TTL_MS) this.pending.delete(k);
+  private pruneUncertain(now: number): void {
+    for (const [k, v] of this.uncertainRecords.entries()) {
+      if (now - v.createdAt > this.ttlMs) this.uncertainRecords.delete(k);
     }
   }
 
@@ -312,8 +366,8 @@ export class OfficialButtonRegistry {
   }
 
   private pruneRecentClicks(now: number): void {
-    for (const [k, ts] of this.recentClicks.entries()) {
-      if (now - ts >= CLICK_DEDUPE_WINDOW_MS) this.recentClicks.delete(k);
+    for (const [k, entry] of this.recentClicks.entries()) {
+      if (now - entry.at >= CLICK_DEDUPE_WINDOW_MS) this.recentClicks.delete(k);
     }
   }
 }
@@ -512,6 +566,10 @@ export function buildOfficialButtonCardElement(params: {
         if (!href) continue;
         convertedRow.push({ kind: 'link', label, href, theme, disabled, size });
       } else if (rawType === 2 && canInputFill) {
+        // 实核官方 QQ 适配器：`<button type="input">` 会将 permission 固定写成 `{ type: 2 }`（所有人可点）。
+        // 因此携带人员权限限制（非 type=2）的按钮不得降级为开放 input 按钮：
+        // 若渠道不提供可鉴权的 callback 则 fail-closed 跳过，防授权绕过（CWE-862）
+        if (permission.type !== 2) continue;
         // 渠道原生支持填入输入框（如官方 QQ 适配器）：保留原版 input-fill 语义与尾随空格（如 `/cmd `）
         const rawData = rawBtn.action?.data !== undefined ? String(rawBtn.action.data) : label;
         if (!rawData.trim()) continue;

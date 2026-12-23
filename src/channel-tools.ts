@@ -4036,7 +4036,10 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
         try {
           const info = s.channelInfo();
           if (info && typeof info === 'object' && typeof info.has === 'function') return info;
-        } catch { /* 动态探测异常时走下方回退 */ }
+          extDiag('动态 channelInfo() 返回了无效的 ChannelInfo 对象，已回落基线快照');
+        } catch (err) {
+          extDiag('动态 channelInfo() 抛错，已回落基线快照 :: ' + (err instanceof Error ? err.message : String(err)));
+        }
       }
       const cfg = (mgrCandidate as {
         config?: {

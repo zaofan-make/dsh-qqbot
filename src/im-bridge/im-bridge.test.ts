@@ -4363,12 +4363,13 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
     expect(sender.buttonRegistry.size).toBe(2);
     expect(sentMarkdowns).toContain('降级测试正文');
 
-    // uncertain 投递结果不确定：严禁回退 sendMarkdown 防双发，且保留刚登记的按钮防用户点击报错
+    // uncertain 投递结果不确定：严禁回退 sendMarkdown 防双发，且将暂存按钮转入独立 uncertainRecords（不淘汰既有正式记录）
     sendMode = 'uncertain';
     const mdCountBefore = sentMarkdowns.length;
     await expect(sender.sendMarkdownWithKeyboard(target, '不确定测试正文', qqKeyboard)).rejects.toThrow(/不确定/);
     expect(sentMarkdowns.length).toBe(mdCountBefore);
-    expect(sender.buttonRegistry.size).toBe(4);
+    expect(sender.buttonRegistry.size).toBe(2);
+    expect(sender.buttonRegistry.uncertainSize).toBe(2);
   });
 
   it('PR #164 端到端 im/button 点击回调接管：同步 Toast 回执、权限/跨会话校验、双击去重、唤醒会话，以及有 dsh-im 时 interaction/button 不绕过准入', async () => {
@@ -4783,7 +4784,9 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
     }
     expect(caughtUnc).toBeDefined();
     expect(isUncertainNetworkError(caughtUnc)).toBe(true);
-    expect(uncSender.buttonRegistry.size).toBe(1);
+    // uncertain 按钮转入独立 uncertainRecords，绝不占用或淘汰已确认送达的 records 容量
+    expect(uncSender.buttonRegistry.size).toBe(0);
+    expect(uncSender.buttonRegistry.uncertainSize).toBe(1);
     expect(uncSender.buttonRegistry.pendingSize).toBe(0);
 
     // 5. 同 dataRoot 两个发送实例按 owner 隔离 channel provider，互不覆盖
@@ -4954,5 +4957,49 @@ export default async function (ctx, next) {
     const slChan = imOnlySender.channelInfo();
     expect(slChan.has('buttonCallback')).toBe(true);
     expect(slChan.limits.buttonsPerRow).toBe(3);
+
+    // 9. v4 安全与并发边界校验：
+    //    9a. 带人员限制的 input 按钮（permission.type=1）在 QQ input-fill 渠道 fail-closed 拒绝（CWE-862）
+    const builtRestrictedInput = buildOfficialButtonCardElement({
+      markdownText: '受限输入按钮',
+      keyboard: {
+        rows: [
+          {
+            buttons: [
+              { id: 'owner_input', render_data: { label: '主人输入' }, action: { type: 2, permission: { type: 1 }, data: '/admin', enter: false } },
+            ],
+          },
+        ],
+      },
+      channel: qqOfficialChan,
+      registry: new OfficialButtonRegistry(),
+      chatKey: 'qq:999001|g1',
+      scope: 'group',
+      peerId: 'g1',
+    });
+    expect(builtRestrictedInput).toBeNull();
+
+    //    9b. clickToken 防抖代次保护：旧点击 A 的 unmarkClick 绝不能清除后续点击 B 写入的防抖保护
+    const tokReg = new OfficialButtonRegistry();
+    const tokRec = tokReg.register({
+      chatKey: 'lark:cli_tok|oc_1',
+      scope: 'group',
+      peerId: 'oc_1',
+      actionType: 2,
+      label: '代次测试',
+      actionData: 'go',
+      permission: { type: 2 },
+    });
+    const clickA = tokReg.verifyClick({ buttonId: tokRec.id, chatKey: 'lark:cli_tok|oc_1', userId: 'ou_1', eventId: 'ev_A', owners: new Set(), now: 1000 });
+    expect(clickA.ok).toBe(true);
+    // 1600ms 后点击 B 越过防抖窗合法通过并写入新代次
+    const clickB = tokReg.verifyClick({ buttonId: tokRec.id, chatKey: 'lark:cli_tok|oc_1', userId: 'ou_1', eventId: 'ev_B', owners: new Set(), now: 2600 });
+    expect(clickB.ok).toBe(true);
+    // 旧点击 A 迟到失败调用 unmarkClick（带 A 的 clickToken）
+    if (clickA.ok) tokReg.unmarkClick(clickA.eventId, clickA.clickKey, clickA.clickToken);
+    // 紧接着 100ms 后点击 C 仍应被 B 的防抖窗拦截（rate-limited），不得被 A 误清！
+    const clickC = tokReg.verifyClick({ buttonId: tokRec.id, chatKey: 'lark:cli_tok|oc_1', userId: 'ou_1', eventId: 'ev_C', owners: new Set(), now: 2700 });
+    expect(clickC.ok).toBe(false);
+    if (!clickC.ok) expect(clickC.code).toBe('rate-limited');
   });
 });

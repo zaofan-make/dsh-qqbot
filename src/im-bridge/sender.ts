@@ -481,9 +481,9 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
       buttonRegistry.commit(built.registeredIds);
       return res;
     } catch (err) {
-      // 投递状态不确定时严禁重发（防双发），并将暂存按钮正式提交以免用户点击刚发出的卡片报过期
+      // 投递状态不确定时严禁重发（防双发），且将暂存按钮转入独立 uncertain 区（绝不淘汰已确认送达的正式卡片）
       if (isUncertainSendError(err)) {
-        buttonRegistry.commit(built.registeredIds);
+        buttonRegistry.commitUncertain(built.registeredIds);
         throw err;
       }
       // 明确发送失败：仅撤销本次暂存按钮（绝不误淘汰既有已投递卡片），若正文非空则优雅降级为纯 Markdown

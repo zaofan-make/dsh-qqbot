@@ -4246,8 +4246,11 @@ export async function apply(ctx, opts) {
                     const info = s.channelInfo();
                     if (info && typeof info === 'object' && typeof info.has === 'function')
                         return info;
+                    extDiag('动态 channelInfo() 返回了无效的 ChannelInfo 对象，已回落基线快照');
                 }
-                catch { /* 动态探测异常时走下方回退 */ }
+                catch (err) {
+                    extDiag('动态 channelInfo() 抛错，已回落基线快照 :: ' + (err instanceof Error ? err.message : String(err)));
+                }
             }
             const cfg = mgrCandidate?.config;
             if (cfg?.transport === 'official-im') {
