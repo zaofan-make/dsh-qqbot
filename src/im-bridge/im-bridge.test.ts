@@ -3849,6 +3849,48 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
     await slowReq;
     await new Promise((r) => setTimeout(r, 20));
     expect(raceResolver.lookupUserName('ou_race_u')).toBe('刚改的新名字');
+
+    // 3b. 后发起的单用户查询可以更新先发起但晚完成的慢成员查询（ver 与 at 分离）
+    let resolveSlowRoster!: (v: { data: Array<{ id: string; name: string }> }) => void;
+    let resolveLaterUser!: (v: { code: number; data: { user: { name: string } } }) => void;
+    const verResolver = createOfficialNameResolver({
+      platform: 'lark',
+      satoriId: 'lark:cli_ver',
+      dataRoot: join(tmpDir, 'ver-root'),
+      stickerDir: join(tmpDir, 'ver-root', '表情包'),
+      getIm: () => ({
+        members: () => new Promise((r) => { resolveSlowRoster = r; }),
+        bot: () => ({
+          id: 'lark:cli_ver',
+          internal: { contact: { user: { get: () => new Promise((r) => { resolveLaterUser = r; }) } } },
+        }),
+      }),
+      logger,
+      resolveTimeoutMs: 200,
+    });
+    const verReq = verResolver.enrichEnvelope({
+      platform: 'lark',
+      satoriId: 'lark:cli_ver',
+      scope: 'group',
+      peerId: 'oc_ver_g',
+      senderId: 'ou_ver_u',
+      messageId: 'm_ver_1',
+      text: 'hi',
+      wasMentioned: true,
+      isSelfMessage: false,
+      timestamp: Date.now(),
+      media: [],
+      platformRef: { via: 'dsh-im', platform: 'lark', botId: 'lark:cli_ver', chatKey: 'lark:cli_ver|oc_ver_g', chatName: '群' },
+    });
+    await verReq; // 200ms 后超时并后台触发单用户查询
+    await new Promise((r) => setTimeout(r, 15));
+    // 先发起的慢成员查询先返回旧名，后发起的单用户查询随后返回新名 → 应保留新名
+    resolveSlowRoster({ data: [{ id: 'ou_ver_u', name: '成员表旧名' }] });
+    await new Promise((r) => setTimeout(r, 10));
+    resolveLaterUser({ code: 0, data: { user: { name: '单用户查询新名' } } });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(verResolver.lookupUserName('ou_ver_u')).toBe('单用户查询新名');
+    verResolver.dispose();
     raceResolver.dispose();
 
     // 4. 同步返回非 Promise 的自定义 provider 也能安全通过 callWithSignal

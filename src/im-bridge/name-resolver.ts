@@ -328,6 +328,8 @@ export function getOfficialNameProvider(platform: string): OfficialNameProvider 
 interface CachedNameEntry {
   name: string;
   at: number;
+  /** 进程内单调写入版本（与 TTL 时间戳 `at` 分离：防早发慢查晚回盖掉后发查询或实时事件） */
+  ver?: number;
 }
 
 interface PersistedNameCache {
@@ -468,6 +470,11 @@ export function createOfficialNameResolver(opts: OfficialNameResolverOptions): O
   let persistTimer: ReturnType<typeof setTimeout> | undefined;
   let dirty = false;
   let disposed = false;
+  let writeSeq = 0;
+  const nextWriteVer = (): number => {
+    writeSeq += 1;
+    return writeSeq;
+  };
 
   const trimMap = (map: Map<string, CachedNameEntry>, max: number): void => {
     while (map.size > max) {
@@ -486,7 +493,7 @@ export function createOfficialNameResolver(opts: OfficialNameResolverOptions): O
           for (const [k, v] of Object.entries(parsed.users)) {
             if (!k || !v || typeof v.name !== 'string') continue;
             const clean = sanitizeResolvedName(v.name, k);
-            if (clean) users.set(k, { name: clean, at: Number(v.at) || 0 });
+            if (clean) users.set(k, { name: clean, at: Number(v.at) || 0, ver: 0 });
           }
           trimMap(users, MAX_CACHED_USERS);
         }
@@ -494,7 +501,7 @@ export function createOfficialNameResolver(opts: OfficialNameResolverOptions): O
           for (const [k, v] of Object.entries(parsed.chats)) {
             if (!k || !v || typeof v.name !== 'string') continue;
             const clean = sanitizeResolvedName(v.name, k);
-            if (clean) chats.set(k, { name: clean, at: Number(v.at) || 0 });
+            if (clean) chats.set(k, { name: clean, at: Number(v.at) || 0, ver: 0 });
           }
           trimMap(chats, MAX_CACHED_CHATS);
         }
@@ -508,8 +515,8 @@ export function createOfficialNameResolver(opts: OfficialNameResolverOptions): O
       mkdirSync(dirname(cacheFile), { recursive: true });
       const payload: PersistedNameCache = {
         v: 1,
-        users: Object.fromEntries(users.entries()),
-        chats: Object.fromEntries(chats.entries()),
+        users: Object.fromEntries([...users.entries()].map(([k, v]) => [k, { name: v.name, at: v.at }])),
+        chats: Object.fromEntries([...chats.entries()].map(([k, v]) => [k, { name: v.name, at: v.at }])),
       };
       writeTextAtomic(cacheFile, JSON.stringify(payload));
       dirty = false;
@@ -526,31 +533,33 @@ export function createOfficialNameResolver(opts: OfficialNameResolverOptions): O
     persistTimer.unref?.();
   };
 
-  const rememberUserName = (userId: string, rawName: string, onlyIfOlderThan?: number): void => {
+  const rememberUserName = (userId: string, rawName: string, queryVer?: number): void => {
     if (disposed) return;
     const uid = String(userId ?? '').trim();
     const clean = sanitizeResolvedName(rawName, uid);
     if (!uid || !clean) return;
     const prev = users.get(uid);
-    // 防止更早发起的慢查询回包覆盖期间已由实时事件/新查询写入的新姓名
-    if (onlyIfOlderThan !== undefined && prev && prev.at >= onlyIfOlderThan) return;
+    // 用独立单调版本 `ver` 而非完成时刻 `at` 判新旧：既防早发慢查覆盖期间实时事件，也允许后发查询更新先发慢查结果
+    const ver = queryVer ?? nextWriteVer();
+    if (queryVer !== undefined && prev && (prev.ver ?? 0) >= queryVer) return;
     const changed = !prev || prev.name !== clean;
     users.delete(uid);
-    users.set(uid, { name: clean, at: Date.now() });
+    users.set(uid, { name: clean, at: Date.now(), ver });
     trimMap(users, MAX_CACHED_USERS);
     if (changed) schedulePersist();
   };
 
-  const rememberChatName = (chatId: string, rawName: string, onlyIfOlderThan?: number): void => {
+  const rememberChatName = (chatId: string, rawName: string, queryVer?: number): void => {
     if (disposed) return;
     const cid = String(chatId ?? '').trim();
     const clean = sanitizeResolvedName(rawName, cid);
     if (!cid || !clean) return;
     const prev = chats.get(cid);
-    if (onlyIfOlderThan !== undefined && prev && prev.at >= onlyIfOlderThan) return;
+    const ver = queryVer ?? nextWriteVer();
+    if (queryVer !== undefined && prev && (prev.ver ?? 0) >= queryVer) return;
     const changed = !prev || prev.name !== clean;
     chats.delete(cid);
-    chats.set(cid, { name: clean, at: Date.now() });
+    chats.set(cid, { name: clean, at: Date.now(), ver });
     trimMap(chats, MAX_CACHED_CHATS);
     if (changed) schedulePersist();
   };
@@ -711,7 +720,7 @@ export function createOfficialNameResolver(opts: OfficialNameResolverOptions): O
           return;
         }
 
-        const startedAt = Date.now();
+        const queryVer = nextWriteVer();
         const scoped = makeScopedAbort(fetchTimeoutMs);
         cleanup = scoped.cleanup;
         const { ac } = scoped;
@@ -731,7 +740,7 @@ export function createOfficialNameResolver(opts: OfficialNameResolverOptions): O
             if (!u || !u.id || u.self === true) continue;
             const nm = sanitizeResolvedName(u.name, u.id);
             if (nm) {
-              rememberUserName(u.id, nm, startedAt);
+              rememberUserName(u.id, nm, queryVer);
               total += 1;
             }
           }
@@ -794,7 +803,7 @@ export function createOfficialNameResolver(opts: OfficialNameResolverOptions): O
         const bot = resolveBotForChat(im, chatKey, eventBot);
         const isBuiltinProvider = provider === LARK_NAME_PROVIDER || provider === GENERIC_STANDARD_PROVIDER;
         if (!im && !bot && isBuiltinProvider) return undefined;
-        const startedAt = Date.now();
+        const queryVer = nextWriteVer();
         const scoped = makeScopedAbort(fetchTimeoutMs);
         cleanup = scoped.cleanup;
         const { ac } = scoped;
@@ -808,7 +817,7 @@ export function createOfficialNameResolver(opts: OfficialNameResolverOptions): O
         if (disposed || ac.signal.aborted) return undefined;
         const clean = sanitizeResolvedName(name, userId);
         if (clean) {
-          rememberUserName(userId, clean, startedAt);
+          rememberUserName(userId, clean, queryVer);
           return clean;
         }
         // 仅在查询后端实际就绪（或自定义 provider 主动返回空）时记录未命中冷却
@@ -859,7 +868,7 @@ export function createOfficialNameResolver(opts: OfficialNameResolverOptions): O
         const bot = resolveBotForChat(im, chatKey, eventBot);
         const isBuiltinProvider = provider === LARK_NAME_PROVIDER || provider === GENERIC_STANDARD_PROVIDER;
         if (!im && !bot && isBuiltinProvider) return cached?.name;
-        const startedAt = Date.now();
+        const queryVer = nextWriteVer();
         const scoped = makeScopedAbort(fetchTimeoutMs);
         cleanup = scoped.cleanup;
         const { ac } = scoped;
@@ -875,7 +884,7 @@ export function createOfficialNameResolver(opts: OfficialNameResolverOptions): O
         if (disposed || ac.signal.aborted) return cached?.name;
         const clean = sanitizeResolvedName(name, chatId);
         if (clean) {
-          rememberChatName(chatId, clean, startedAt);
+          rememberChatName(chatId, clean, queryVer);
           return clean;
         }
         if (im || bot || !isBuiltinProvider) {

@@ -59,4 +59,6 @@ export declare function takePendingMemo(key: string): {
     name: string;
     lines: string[];
 } | undefined;
+/** 会话重置/换档时清掉尚未被旧回合领取的候选小传，防止新会话误领残留资料 */
+export declare function clearPendingMemo(key: string): void;
 //# sourceMappingURL=people-memo.d.ts.map

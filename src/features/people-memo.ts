@@ -273,3 +273,9 @@ export function takePendingMemo(key: string): { name: string; lines: string[] } 
   if (Date.now() - v.at > PENDING_TTL_MS) return undefined;
   return { name: v.name, lines: v.lines };
 }
+
+/** 会话重置/换档时清掉尚未被旧回合领取的候选小传，防止新会话误领残留资料 */
+export function clearPendingMemo(key: string): void {
+  const k = String(key || '');
+  if (k) pendingMemoMap.delete(k);
+}
