@@ -33,6 +33,8 @@ export interface RegisteredOfficialButton {
 export type ButtonClickAuthResult = {
     ok: true;
     record: RegisteredOfficialButton;
+    clickKey: string;
+    eventId?: string;
 } | {
     ok: false;
     code: 'not-ours' | 'expired' | 'wrong-chat' | 'forbidden' | 'duplicate';
@@ -40,11 +42,14 @@ export type ButtonClickAuthResult = {
 };
 /**
  * 单个官方 IM 机器人的有界按钮注册表：
- * - 按 FIFO + TTL 自动淘汰旧按钮，防止长跑进程内存增长；
- * - 统一承担发送失败回滚、跨会话校验、权限校验与双路/连点去重。
+ * - 两阶段提交：`stage()` 先写入暂存区（绝不淘汰既有已投递卡片的按钮，但允许快手用户在回包前立即点击），
+ *   投递成功/不确定时调 `commit()` 转入正式区并执行 FIFO 淘汰，明确失败时调 `abort()` 无损撤销；
+ * - 支持 `unmarkClick()` 在异步入站提交前失败/释放时撤销去重，让用户可立即重按恢复。
  */
 export declare class OfficialButtonRegistry {
     private readonly records;
+    /** 正在发往平台、尚未确认送达的按钮暂存区（绝不淘汰 records 里的既有按钮） */
+    private readonly pending;
     private readonly seenEventIds;
     private readonly recentClicks;
     private readonly maxEntries;
@@ -55,12 +60,26 @@ export declare class OfficialButtonRegistry {
     });
     /** 判断按钮 ID 是否由本插件签发 */
     static isOurs(buttonId: string): boolean;
-    /** 登记一个交互按钮并返回本插件签发的唯一短 ID */
+    /**
+     * 阶段 1（暂存）：为即将发送的卡片签发按钮 ID 并写入 `pending` 暂存区。
+     * 此时不会淘汰 `records` 中其他会话已投递卡片的按钮；若发送失败调用 `abort()` 即可无损回滚。
+     */
+    stage(spec: Omit<RegisteredOfficialButton, 'id' | 'createdAt'>, now?: number): RegisteredOfficialButton;
+    /**
+     * 阶段 2a（提交）：卡片已确认送达（或投递状态不确定需保留交互能力）时，
+     * 将暂存区按钮转入正式区 `records` 并执行有界 FIFO 淘汰。
+     */
+    commit(ids: readonly string[], now?: number): void;
+    /** 阶段 2b（撤销）：卡片明确发送失败时仅删除暂存区条目，绝不影响既有已投递卡片 */
+    abort(ids: readonly string[]): void;
+    /** 一步直接登记并提交（供单测或无需两阶段回滚的场景调用） */
     register(spec: Omit<RegisteredOfficialButton, 'id' | 'createdAt'>, now?: number): RegisteredOfficialButton;
-    /** 发送失败时撤销刚登记的按钮条目，避免残留无效记录 */
+    /** 兼容别名：撤销暂存或已登记条目 */
     rollback(ids: readonly string[]): void;
-    /** 查询未过期的按钮元数据 */
+    /** 查询未过期的按钮元数据（同时检索正式区与在途暂存区，防止快手点击竞态） */
     get(buttonId: string, now?: number): RegisteredOfficialButton | undefined;
+    /** 当异步入站管线在提交前失败或运行时已释放时，撤销点击去重以允许用户重新点击 */
+    unmarkClick(eventId?: string, clickKey?: string): void;
     /**
      * 同步校验一次按钮点击事件（归属 / 过期 / 跨会话 / 双路去重 / 连点去重 / 权限）：
      * 必须在回调进入第一个 `await` 前完成，便于在飞书 1.5s 窗口内立刻返回原生 Toast。
@@ -76,7 +95,9 @@ export declare class OfficialButtonRegistry {
     }): ButtonClickAuthResult;
     clear(): void;
     get size(): number;
+    get pendingSize(): number;
     private prune;
+    private prunePending;
     private markSeenEvent;
     private pruneSeenEvents;
     private pruneRecentClicks;

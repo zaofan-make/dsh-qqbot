@@ -172,9 +172,8 @@ export function createOfficialImSender(opts) {
         suggestPrompt: false,
         fileUrlMedia: true,
         groupAdmin: false,
-        get recall() {
-            return channelInfo().has('recall');
-        },
+        // 撤回链路（recallLast / recallByIndex）尚未接入适配器，实现前保持 false
+        recall: false,
         quoteTextNative: true,
     };
     const rememberInboundContext = (env, opts) => {
@@ -309,7 +308,11 @@ export function createOfficialImSender(opts) {
         if (res.status === 'uncertain') {
             const msg = `[im-bridge] 出站状态不确定（禁止自动重试防双发, ${chatKey}）: ${res.error || 'uncertain'}`;
             logger.warn?.(msg);
-            throw new Error(msg);
+            // 附加公共结构化标记，确保外层 sendViaOutboundChannel / outbound-buffer 的 isUncertainNetworkError 统一拦截重发
+            const err = new Error(msg);
+            err.uncertainDelivery = true;
+            err.code = 'UNCERTAIN_DELIVERY';
+            throw err;
         }
         // status === 'failed' 或 dropped: true
         const errMsg = `[im-bridge] 出站发送失败 (${chatKey}${res.dropped ? ', dropped' : ''}): ${res.error || 'unknown error'}`;
@@ -368,15 +371,19 @@ export function createOfficialImSender(opts) {
             return await callSendMarkdown(chatKey, chatType, channelId, text, sendOpts, implicitQuoteCandidate);
         }
         try {
-            return await callSendElement(chatKey, chatType, channelId, built.element, sendOpts, implicitQuoteCandidate);
+            const res = await callSendElement(chatKey, chatType, channelId, built.element, sendOpts, implicitQuoteCandidate);
+            // 平台确认投递（含 confirmed/partial）后才正式提交按钮并执行容量淘汰
+            buttonRegistry.commit(built.registeredIds);
+            return res;
         }
         catch (err) {
-            // 投递状态不确定时严禁重发（防双发），且保留按钮注册记录以免用户点击刚发出的卡片报过期
+            // 投递状态不确定时严禁重发（防双发），并将暂存按钮正式提交以免用户点击刚发出的卡片报过期
             if (isUncertainSendError(err)) {
+                buttonRegistry.commit(built.registeredIds);
                 throw err;
             }
-            // 明确发送失败：立即回滚按钮登记，若正文非空则优雅降级为纯 Markdown，保证正文不丢失
-            buttonRegistry.rollback(built.registeredIds);
+            // 明确发送失败：仅撤销本次暂存按钮（绝不误淘汰既有已投递卡片），若正文非空则优雅降级为纯 Markdown
+            buttonRegistry.abort(built.registeredIds);
             const errMsg = err instanceof Error ? err.message : String(err);
             logger.warn?.(`[im-bridge] 交互按钮卡片发送失败，已回退纯 Markdown (${chatKey}): ${errMsg}`);
             if (!text.trim())

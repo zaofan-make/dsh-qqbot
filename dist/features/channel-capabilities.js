@@ -47,18 +47,26 @@ export function createQqChannelInfo(opts) {
         },
     });
 }
-/** 从动态提供器或快照安全解析当前 `ChannelInfo`（缺失时回退保守 QQ 兼容快照） */
-export function resolveChannelInfo(source, fallback) {
+/**
+ * 从动态提供器或快照安全解析当前 `ChannelInfo`（缺失时回退保守 QQ 兼容快照）。
+ * 若调用方显式提供了 `source`，但其执行抛错或返回无效对象，则通过 `onError` 上报留痕，再安全回退。
+ */
+export function resolveChannelInfo(source, fallback, onError) {
     if (typeof source === 'function') {
         try {
             const v = source();
             if (v && typeof v === 'object' && typeof v.has === 'function')
                 return v;
+            onError?.(new Error('channel provider 返回了无效的 ChannelInfo 对象'));
         }
-        catch { /* 探测异常时走回退 */ }
+        catch (err) {
+            onError?.(err);
+        }
     }
-    else if (source && typeof source === 'object' && typeof source.has === 'function') {
-        return source;
+    else if (source !== undefined) {
+        if (source && typeof source === 'object' && typeof source.has === 'function')
+            return source;
+        onError?.(new Error('channel 参数不是有效的 ChannelInfo 对象'));
     }
     if (fallback) {
         try {
@@ -139,8 +147,13 @@ export function probeOfficialChannelInfo(opts) {
     let buttonToast = false;
     let cardForm = false;
     let mediaSend = false;
-    let buttonsPerRow;
-    let buttonRows;
+    // 按按钮能力类别分别统计行列限额，避免 link 模式限额覆盖更严格的 callback/input 卡片模式限额
+    let cbButtonsPerRow;
+    let cbButtonRows;
+    let inputButtonsPerRow;
+    let inputButtonRows;
+    let linkButtonsPerRow;
+    let linkButtonRows;
     let maxTextChars;
     let maxEdits;
     let deleteWindowMs;
@@ -148,6 +161,9 @@ export function probeOfficialChannelInfo(opts) {
         if (!mode || typeof mode !== 'object')
             continue;
         const el = mode.elements;
+        let modeHasCallback = false;
+        let modeHasInput = false;
+        let modeHasLink = false;
         if (el) {
             if (registryHas(el, 'element.b')
                 || registryHas(el, 'element.code')
@@ -156,14 +172,22 @@ export function probeOfficialChannelInfo(opts) {
                 || registryHas(el, 'element.markdown')) {
                 markdown = true;
             }
-            if (registryHas(el, 'element.button.action'))
+            if (registryHas(el, 'element.button.action')) {
                 buttonAction = true;
-            if (registryHas(el, 'element.button.submit'))
+                modeHasCallback = true;
+            }
+            if (registryHas(el, 'element.button.submit')) {
                 buttonSubmit = true;
-            if (registryHas(el, 'element.button.input'))
+                modeHasCallback = true;
+            }
+            if (registryHas(el, 'element.button.input')) {
                 buttonInput = true;
-            if (registryHas(el, 'element.button.link'))
+                modeHasInput = true;
+            }
+            if (registryHas(el, 'element.button.link')) {
                 buttonLink = true;
+                modeHasLink = true;
+            }
             if (registryHas(el, 'element.button.confirm'))
                 buttonConfirm = true;
             if (registryHas(el, 'element.button.toast'))
@@ -182,15 +206,25 @@ export function probeOfficialChannelInfo(opts) {
         }
         const lim = mode.limits;
         if (lim && typeof lim === 'object') {
-            buttonsPerRow = maxPositive(buttonsPerRow, lim['limit.buttons.row']);
-            buttonRows = maxPositive(buttonRows, lim['limit.buttons.rows']);
+            if (modeHasCallback) {
+                cbButtonsPerRow = maxPositive(cbButtonsPerRow, lim['limit.buttons.row']);
+                cbButtonRows = maxPositive(cbButtonRows, lim['limit.buttons.rows']);
+            }
+            if (modeHasInput) {
+                inputButtonsPerRow = maxPositive(inputButtonsPerRow, lim['limit.buttons.row']);
+                inputButtonRows = maxPositive(inputButtonRows, lim['limit.buttons.rows']);
+            }
+            if (modeHasLink) {
+                linkButtonsPerRow = maxPositive(linkButtonsPerRow, lim['limit.buttons.row']);
+                linkButtonRows = maxPositive(linkButtonRows, lim['limit.buttons.rows']);
+            }
             maxTextChars = maxPositive(maxTextChars, lim['limit.text.chars']);
             maxEdits = maxPositive(maxEdits, lim['limit.update.count']);
             deleteWindowMs = maxPositive(deleteWindowMs, lim['limit.delete.window']);
         }
     }
     // 飞书 / Lark 卡片 2.0 在回调开启（element.button.action 存在）时原生支持 confirm 二次确认弹窗与 respond({ toast })；
-    // Telegram / Discord 等平台在回调开启时也支持轻提示或交互回执，这里仅作细粒度交互特性补齐，不替代实时 modes 探测。
+    // Telegram 等平台在回调开启时支持轻提示回执；这里仅补齐元素表未显式建模的交互特性，不替代实时 modes 探测。
     const isLarkFamily = plat === 'lark' || plat === 'feishu';
     const buttonCallback = buttonAction || buttonSubmit;
     if (buttonCallback) {
@@ -211,14 +245,14 @@ export function probeOfficialChannelInfo(opts) {
             buttonLink = true;
             buttonConfirm = true;
             buttonToast = true;
-            buttonsPerRow = 5;
-            buttonRows = 5;
+            cbButtonsPerRow = 5;
+            cbButtonRows = 5;
         }
         else if (plat === 'qq') {
             buttonInput = true;
             buttonLink = true;
-            buttonsPerRow = 5;
-            buttonRows = 5;
+            inputButtonsPerRow = 5;
+            inputButtonRows = 5;
         }
     }
     const effCallback = buttonAction || buttonSubmit;
@@ -230,8 +264,24 @@ export function probeOfficialChannelInfo(opts) {
             : buttonLink
                 ? 'link-only'
                 : 'none';
+    // 按最终生效的按钮交互模式选择对应限额，避免跨模式取最大值导致卡片超限
+    const buttonsPerRow = buttonMode === 'callback'
+        ? cbButtonsPerRow
+        : buttonMode === 'input-fill'
+            ? inputButtonsPerRow
+            : buttonMode === 'link-only'
+                ? linkButtonsPerRow
+                : undefined;
+    const buttonRows = buttonMode === 'callback'
+        ? cbButtonRows
+        : buttonMode === 'input-fill'
+            ? inputButtonRows
+            : buttonMode === 'link-only'
+                ? linkButtonRows
+                : undefined;
     const cardUpdate = Boolean(maxEdits && maxEdits > 0 && (!bot || typeof bot.editPayload === 'function'));
-    const recall = Boolean(deleteWindowMs && deleteWindowMs > 0 && (!bot || typeof bot.deletePart === 'function'));
+    // 官方发送器目前尚未实现 recallLast/recallByIndex 的适配器撤回调用，实现前保持 false 确保能力声明与真实行为一致
+    const recall = false;
     const memberList = Boolean((im && typeof im.members === 'function')
         || (bot && typeof bot.members === 'function'));
     return buildChannelInfo({

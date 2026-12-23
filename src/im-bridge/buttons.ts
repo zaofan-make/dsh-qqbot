@@ -22,9 +22,11 @@ export const OFFICIAL_BUTTON_ID_PREFIX = 'qqbot:btn:';
 /** 按钮注册表默认最大容量与存活时长（24 小时） */
 const DEFAULT_MAX_BUTTONS = 2000;
 const DEFAULT_BUTTON_TTL_MS = 24 * 60 * 60 * 1000;
+/** 两阶段暂存（stage）未提交条目的自动清理时限（5 分钟，防异常遗留） */
+const PENDING_STAGE_TTL_MS = 5 * 60 * 1000;
 /** 双击/连点防抖窗口（毫秒） */
 const CLICK_DEDUPE_WINDOW_MS = 1500;
-/** 事件级去重表上限（防止 im/button 与 interaction/button 双路重复派发） */
+/** 事件级去重表上限（防止重复派发） */
 const MAX_SEEN_CLICK_KEYS = 1000;
 
 /** 规范化后的按钮权限约束（对齐 QQ 按钮 `action.permission` 语义） */
@@ -57,16 +59,19 @@ export interface RegisteredOfficialButton {
 
 /** 按钮权限与归属校验结果 */
 export type ButtonClickAuthResult =
-  | { ok: true; record: RegisteredOfficialButton }
+  | { ok: true; record: RegisteredOfficialButton; clickKey: string; eventId?: string }
   | { ok: false; code: 'not-ours' | 'expired' | 'wrong-chat' | 'forbidden' | 'duplicate'; toast?: string };
 
 /**
  * 单个官方 IM 机器人的有界按钮注册表：
- * - 按 FIFO + TTL 自动淘汰旧按钮，防止长跑进程内存增长；
- * - 统一承担发送失败回滚、跨会话校验、权限校验与双路/连点去重。
+ * - 两阶段提交：`stage()` 先写入暂存区（绝不淘汰既有已投递卡片的按钮，但允许快手用户在回包前立即点击），
+ *   投递成功/不确定时调 `commit()` 转入正式区并执行 FIFO 淘汰，明确失败时调 `abort()` 无损撤销；
+ * - 支持 `unmarkClick()` 在异步入站提交前失败/释放时撤销去重，让用户可立即重按恢复。
  */
 export class OfficialButtonRegistry {
   private readonly records = new Map<string, RegisteredOfficialButton>();
+  /** 正在发往平台、尚未确认送达的按钮暂存区（绝不淘汰 records 里的既有按钮） */
+  private readonly pending = new Map<string, RegisteredOfficialButton>();
   private readonly seenEventIds = new Map<string, number>();
   private readonly recentClicks = new Map<string, number>();
   private readonly maxEntries: number;
@@ -82,12 +87,15 @@ export class OfficialButtonRegistry {
     return typeof buttonId === 'string' && buttonId.startsWith(OFFICIAL_BUTTON_ID_PREFIX);
   }
 
-  /** 登记一个交互按钮并返回本插件签发的唯一短 ID */
-  public register(
+  /**
+   * 阶段 1（暂存）：为即将发送的卡片签发按钮 ID 并写入 `pending` 暂存区。
+   * 此时不会淘汰 `records` 中其他会话已投递卡片的按钮；若发送失败调用 `abort()` 即可无损回滚。
+   */
+  public stage(
     spec: Omit<RegisteredOfficialButton, 'id' | 'createdAt'>,
     now = Date.now(),
   ): RegisteredOfficialButton {
-    this.prune(now);
+    this.prunePending(now);
     const token = randomBytes(9).toString('base64url');
     const id = `${OFFICIAL_BUTTON_ID_PREFIX}${token}`;
     const rec: RegisteredOfficialButton = {
@@ -95,29 +103,79 @@ export class OfficialButtonRegistry {
       id,
       createdAt: now,
     };
-    this.records.set(id, rec);
+    this.pending.set(id, rec);
+    return rec;
+  }
+
+  /**
+   * 阶段 2a（提交）：卡片已确认送达（或投递状态不确定需保留交互能力）时，
+   * 将暂存区按钮转入正式区 `records` 并执行有界 FIFO 淘汰。
+   */
+  public commit(ids: readonly string[], now = Date.now()): void {
+    this.prune(now);
+    for (const id of ids) {
+      const rec = this.pending.get(id);
+      if (!rec) continue;
+      this.pending.delete(id);
+      this.records.set(id, rec);
+    }
     while (this.records.size > this.maxEntries) {
       const oldest = this.records.keys().next().value;
       if (oldest === undefined) break;
       this.records.delete(oldest);
     }
+  }
+
+  /** 阶段 2b（撤销）：卡片明确发送失败时仅删除暂存区条目，绝不影响既有已投递卡片 */
+  public abort(ids: readonly string[]): void {
+    for (const id of ids) {
+      this.pending.delete(id);
+    }
+  }
+
+  /** 一步直接登记并提交（供单测或无需两阶段回滚的场景调用） */
+  public register(
+    spec: Omit<RegisteredOfficialButton, 'id' | 'createdAt'>,
+    now = Date.now(),
+  ): RegisteredOfficialButton {
+    const rec = this.stage(spec, now);
+    this.commit([rec.id], now);
     return rec;
   }
 
-  /** 发送失败时撤销刚登记的按钮条目，避免残留无效记录 */
+  /** 兼容别名：撤销暂存或已登记条目 */
   public rollback(ids: readonly string[]): void {
-    for (const id of ids) this.records.delete(id);
+    for (const id of ids) {
+      this.pending.delete(id);
+      this.records.delete(id);
+    }
   }
 
-  /** 查询未过期的按钮元数据 */
+  /** 查询未过期的按钮元数据（同时检索正式区与在途暂存区，防止快手点击竞态） */
   public get(buttonId: string, now = Date.now()): RegisteredOfficialButton | undefined {
     const rec = this.records.get(buttonId);
-    if (!rec) return undefined;
-    if (now - rec.createdAt > this.ttlMs) {
-      this.records.delete(buttonId);
-      return undefined;
+    if (rec) {
+      if (now - rec.createdAt > this.ttlMs) {
+        this.records.delete(buttonId);
+        return undefined;
+      }
+      return rec;
     }
-    return rec;
+    const staged = this.pending.get(buttonId);
+    if (staged) {
+      if (now - staged.createdAt > PENDING_STAGE_TTL_MS) {
+        this.pending.delete(buttonId);
+        return undefined;
+      }
+      return staged;
+    }
+    return undefined;
+  }
+
+  /** 当异步入站管线在提交前失败或运行时已释放时，撤销点击去重以允许用户重新点击 */
+  public unmarkClick(eventId?: string, clickKey?: string): void {
+    if (eventId) this.seenEventIds.delete(eventId);
+    if (clickKey) this.recentClicks.delete(clickKey);
   }
 
   /**
@@ -198,14 +256,15 @@ export class OfficialButtonRegistry {
       }
     }
 
-    // 校验通过：记录去重水位并返回元数据
+    // 校验通过：记录去重水位并返回元数据与撤销句柄
     if (params.eventId) this.markSeenEvent(params.eventId, now);
     this.recentClicks.set(clickKey, now);
-    return { ok: true, record: rec };
+    return { ok: true, record: rec, clickKey, ...(params.eventId ? { eventId: params.eventId } : {}) };
   }
 
   public clear(): void {
     this.records.clear();
+    this.pending.clear();
     this.seenEventIds.clear();
     this.recentClicks.clear();
   }
@@ -214,9 +273,19 @@ export class OfficialButtonRegistry {
     return this.records.size;
   }
 
+  public get pendingSize(): number {
+    return this.pending.size;
+  }
+
   private prune(now: number): void {
     for (const [k, v] of this.records.entries()) {
       if (now - v.createdAt > this.ttlMs) this.records.delete(k);
+    }
+  }
+
+  private prunePending(now: number): void {
+    for (const [k, v] of this.pending.entries()) {
+      if (now - v.createdAt > PENDING_STAGE_TTL_MS) this.pending.delete(k);
     }
   }
 
@@ -380,15 +449,17 @@ export function buildOfficialButtonCardElement(params: {
   if (rawRows.length === 0) return null;
 
   const canCallback = channel.has('buttonCallback');
+  const canInputFill = channel.has('buttonInputFill');
   const canLink = channel.has('buttonLink');
   const canConfirm = channel.has('buttonConfirm');
 
   const maxPerRow = Math.max(1, Math.min(8, Math.floor(channel.limits.buttonsPerRow ?? 5)));
   const maxRows = Math.max(1, Math.min(10, Math.floor(channel.limits.buttonRows ?? 5)));
 
-  // 先把所有合法按钮按行整理并自动折行，确保绝不超出 maxRows 后再写入注册表
+  // 先把所有合法按钮按行整理并自动折行，确保绝不超出 maxRows 后再写入暂存区
   type PendingButton =
     | { kind: 'link'; label: string; href: string; theme: 'default' | 'primary' | 'danger'; disabled?: boolean; size?: string }
+    | { kind: 'input'; label: string; text: string; send: boolean; theme: 'default' | 'primary' | 'danger'; disabled?: boolean; size?: string }
     | {
         kind: 'action';
         label: string;
@@ -415,18 +486,47 @@ export function buildOfficialButtonCardElement(params: {
       const rawSize = String(rawBtn.size ?? '').trim().toLowerCase();
       const size = (rawSize === 'small' || rawSize === 'medium' || rawSize === 'large') ? rawSize : undefined;
       const rawType = rawBtn.action?.type !== undefined ? Number(rawBtn.action.type) : (rawBtn.action?.href || rawBtn.action?.url ? 0 : 2);
+      const permission = parseButtonPermission(rawBtn);
 
       if (rawType === 0) {
         if (!canLink) continue;
+        // 外链按钮交由客户端直接打开，无法经过服务端回调校验权限：
+        // 若扩展声明了人员访问限制（非所有人 type=2），必须 fail-closed 拒绝，防止把受限链接泄露给整群
+        if (permission.type !== 2) continue;
         const href = sanitizeHttpHref(rawBtn.action?.data ?? rawBtn.action?.href ?? rawBtn.action?.url);
         if (!href) continue;
         convertedRow.push({ kind: 'link', label, href, theme, disabled, size });
+      } else if (rawType === 2 && canInputFill) {
+        // 渠道原生支持填入输入框（如官方 QQ 适配器）：保留原版 input-fill 语义与尾随空格（如 `/cmd `）
+        const rawData = rawBtn.action?.data !== undefined ? String(rawBtn.action.data) : label;
+        if (!rawData.trim()) continue;
+        convertedRow.push({
+          kind: 'input',
+          label,
+          text: rawData,
+          send: rawBtn.action?.enter === true,
+          theme,
+          disabled,
+          size,
+        });
       } else if (rawType === 1 || rawType === 2) {
         if (!canCallback) continue;
         const actionData = String(rawBtn.action?.data ?? label).trim();
         if (!actionData) continue;
-        const permission = parseButtonPermission(rawBtn);
-        const confirm = canConfirm ? parseButtonConfirm(rawBtn, label) : undefined;
+        const explicitEnter = rawBtn.action?.enter === true;
+        let confirm = canConfirm ? parseButtonConfirm(rawBtn, label) : undefined;
+        // 保留 QQ type=2 未传 enter:true 时的「先确认再发」防误触语义：
+        // 不支持输入框填充的回调渠道上，若渠道支持原生二次确认弹窗则自动补齐 confirm；
+        // 若连原生弹窗也不支持且未显式声明 enter:true，则跳过，绝不擅自把「仅填入」升级成「无确认直发」
+        if (rawType === 2 && !explicitEnter) {
+          if (!confirm) {
+            if (!canConfirm) continue;
+            confirm = {
+              title: '确认发送',
+              text: `将向机器人发送「${actionData.slice(0, 100)}」，确认发送吗？`,
+            };
+          }
+        }
         const rawToast = rawBtn.toast !== undefined ? rawBtn.toast : rawBtn.action?.toast;
         const toast = typeof rawToast === 'string' && rawToast.trim() ? rawToast.trim().slice(0, 120) : undefined;
         convertedRow.push({
@@ -472,8 +572,23 @@ export function buildOfficialButtonCardElement(params: {
           children: [{ type: 'text', attrs: { content: item.label }, children: [] }],
         });
         buttonCount += 1;
+      } else if (item.kind === 'input') {
+        btnEls.push({
+          type: 'button',
+          attrs: {
+            type: 'input',
+            text: item.text,
+            ...(item.send ? { send: true } : {}),
+            theme: item.theme,
+            ...(item.disabled ? { disabled: true } : {}),
+            ...(item.size ? { size: item.size } : {}),
+          },
+          children: [{ type: 'text', attrs: { content: item.label }, children: [] }],
+        });
+        buttonCount += 1;
       } else {
-        const rec = registry.register({
+        // 先写入两阶段暂存区（pending），待平台确认发送后再 commit，防止失败淘汰既有卡片按钮
+        const rec = registry.stage({
           chatKey: params.chatKey,
           scope: params.scope,
           peerId: params.peerId,
@@ -509,7 +624,7 @@ export function buildOfficialButtonCardElement(params: {
   }
 
   if (buttonCount === 0) {
-    registry.rollback(registeredIds);
+    registry.abort(registeredIds);
     return null;
   }
 

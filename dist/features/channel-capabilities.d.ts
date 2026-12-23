@@ -100,8 +100,11 @@ export declare function buildChannelInfo(params: {
 export declare function createQqChannelInfo(opts?: {
     groupAdminEnabled?: boolean;
 }): ChannelInfo;
-/** 从动态提供器或快照安全解析当前 `ChannelInfo`（缺失时回退保守 QQ 兼容快照） */
-export declare function resolveChannelInfo(source?: ChannelInfoOrProvider, fallback?: () => ChannelInfo): ChannelInfo;
+/**
+ * 从动态提供器或快照安全解析当前 `ChannelInfo`（缺失时回退保守 QQ 兼容快照）。
+ * 若调用方显式提供了 `source`，但其执行抛错或返回无效对象，则通过 `onError` 上报留痕，再安全回退。
+ */
+export declare function resolveChannelInfo(source?: ChannelInfoOrProvider, fallback?: () => ChannelInfo, onError?: (err: unknown) => void): ChannelInfo;
 /**
  * 实时探测官方 IM 通道的运行时能力：
  * 1. 优先从 `im.bot(chatKey)` 或 `getFallbackBot()` 拿到已挂载的 `im-core` 适配器实例；

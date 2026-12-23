@@ -1816,7 +1816,9 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
     owners,
     peer: { scope: String(deps.scope ?? ''), peerId: String(deps.peerId ?? '') },
     get channel(): ChannelInfo {
-      return resolveChannelInfo(deps.channel);
+      return resolveChannelInfo(deps.channel, undefined, (err) => {
+        noteDeliver('channel', false, err);
+      });
     },
     /** ★ 回灌钩子要的「父会话 id」（= `session/event` 的 `session.id`，不是 agent.id） */
     peerSessionId: String(deps.peerSessionId ?? ''),

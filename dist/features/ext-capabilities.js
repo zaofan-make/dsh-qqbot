@@ -1322,7 +1322,9 @@ export function makeExtCaps(deps) {
         owners,
         peer: { scope: String(deps.scope ?? ''), peerId: String(deps.peerId ?? '') },
         get channel() {
-            return resolveChannelInfo(deps.channel);
+            return resolveChannelInfo(deps.channel, undefined, (err) => {
+                noteDeliver('channel', false, err);
+            });
         },
         /** ★ 回灌钩子要的「父会话 id」（= `session/event` 的 `session.id`，不是 agent.id） */
         peerSessionId: String(deps.peerSessionId ?? ''),

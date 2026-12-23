@@ -4024,6 +4024,26 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
       return { provider, model };
     };
     /**
+     * 同源渠道信息解析器：供 `buildEnabledEnv`、`whenFn` 与执行期 `makeExtCaps` 三处共用。
+     * 仅做只读解析（绝不触发注册或发送），优先读当前实例 sender 的动态 `channelInfo()`，
+     * 缺失时按实例配置回落为自研 QQ 静态能力快照。
+     */
+    const resolveChannelForMgr = (mgrCandidate: unknown, senderOverride?: unknown): ChannelInfo => {
+      const s = (senderOverride ?? (mgrCandidate as { sender?: unknown } | undefined)?.sender) as
+        | { channelInfo?: () => ChannelInfo }
+        | undefined;
+      if (s && typeof s.channelInfo === 'function') {
+        try {
+          const info = s.channelInfo();
+          if (info && typeof info === 'object' && typeof info.has === 'function') return info;
+        } catch { /* 动态探测异常时走下方回退 */ }
+      }
+      const gaEnabled = (mgrCandidate as { config?: { groupAdmin?: { enabled?: boolean } } } | undefined)
+        ?.config?.groupAdmin?.enabled === true;
+      return createQqChannelInfo({ groupAdminEnabled: gaEnabled });
+    };
+
+    /**
      * `enabled(env)` 入参的**唯一**构造点。
      * mount-time 与 agent-registry 两条路共用，避免 provider 缺失 / manager 串台。
      */
@@ -4037,6 +4057,7 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
         manager: mgrForMount as never,
         dataRoot: extRoot,
         logger: ctx.logger,
+        channel: resolveChannelForMgr(mgrForMount),
       };
     };
 
@@ -4272,14 +4293,8 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
                 appId: mgr?.config?.appId,
                 appSecret: mgr?.config?.appSecret,
                 settingsNs: (mgr as { settingsNs?: string } | undefined)?.settingsNs,   // ★ 本实例的 ns（非默认实例别串到 im-qqbot）
-                // 动态解析当前会话通道能力（官方 IM 走实时探测，自研 QQ 返回静态能力快照）
-                channel: () => {
-                  const s = sess?.ch.sender as { channelInfo?: () => ChannelInfo } | undefined;
-                  if (s && typeof s.channelInfo === 'function') return s.channelInfo();
-                  return createQqChannelInfo({
-                    groupAdminEnabled: (mgr?.config as { groupAdmin?: { enabled?: boolean } } | undefined)?.groupAdmin?.enabled === true,
-                  });
-                },
+                // 动态解析当前会话通道能力（与 enabled(env) / whenFn 共用同源解析）
+                channel: () => resolveChannelForMgr(mgr, sess?.ch.sender),
                 owners: ownerWhitelistOf(mgr),
                 // 2026-10-25：按 docs/extension-contract.md §2 补齐 user / peer 命名空间（见下方），
                 //   并额外给一个**顶层 isOwner 布尔值** —— 这是最省事的判据，
@@ -4368,15 +4383,17 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
             signal?: AbortSignal;
           }): Promise<boolean> => {
             try {
+              const effMgr = qqCh?.manager ?? bridgeCh?.manager;
               return (await def.enabled!({
                 ctx,
                 agent: act?.agent,
                 provider: act?.modelSelection?.provider ? String(act.modelSelection.provider) : '',
                 model: act?.modelSelection?.model ? String(act.modelSelection.model) : '',
-                manager: qqCh?.manager ?? bridgeCh?.manager,
+                manager: effMgr,
                 dataRoot: extRoot,
                 logger: ctx.logger,
                 signal: act?.signal,
+                channel: resolveChannelForMgr(effMgr, qqCh?.sender ?? bridgeCh?.sender),
               })) !== false;
             } catch (err) {
               // ⚠️ when 抛错 = 步骤准备失败（TOOL_ACTIVATION_FAILED），整步都会被判死。

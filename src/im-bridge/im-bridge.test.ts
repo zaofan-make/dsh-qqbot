@@ -34,7 +34,7 @@ import {
   type SatoriSessionLike,
 } from './index.js';
 import { createQqChannelInfo, probeOfficialChannelInfo } from '../features/channel-capabilities.js';
-import { makeOutboundCtx } from '../features/ext-outbound.js';
+import { makeOutboundCtx, isUncertainNetworkError, configureOutboundExtensions, registerOutboundOwner, runOutboundChain } from '../features/ext-outbound.js';
 import { makeExtCaps } from '../features/ext-capabilities.js';
 import { attachExtContext } from '../features/ext-inbound.js';
 
@@ -4196,7 +4196,8 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
     expect(larkChan.has('buttonToast')).toBe(true);
     expect(larkChan.has('cardUpdate')).toBe(true);
     expect(larkChan.has('cardForm')).toBe(true);
-    expect(larkChan.has('recall')).toBe(true);
+    // 官方发送器尚未实现 recallLast/recallByIndex 撤回链路，实现前保持 false
+    expect(larkChan.has('recall')).toBe(false);
     expect(larkChan.has('memberList')).toBe(true);
     expect(larkChan.limits).toMatchObject({
       buttonsPerRow: 4,
@@ -4511,7 +4512,7 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
         time: Date.now(),
         raw: { id: allBtnId, message: { id: 'om_sent_card' }, referrer: { event_id: 'ev_ok_1' }, respond: respondOk },
       } as ImButtonEventLike);
-      expect(respondOk).toHaveBeenCalledWith({ toast: { type: 'success', content: '小鱼干已递出' } });
+      expect(respondOk).toHaveBeenCalledWith({ toast: { type: 'info', content: '小鱼干已递出' } });
 
       // 4. 短窗口内双击同一按钮：静默去重，不重复回复也不重复唤醒
       const respondDup = vi.fn();
@@ -4561,7 +4562,7 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
           respond: respondCoreFallback,
         },
       } as SatoriSessionLike);
-      expect(respondCoreFallback).toHaveBeenCalledWith({ toast: { type: 'success', content: '已发送「主人专属」' } });
+      expect(respondCoreFallback).toHaveBeenCalledWith({ toast: { type: 'info', content: '已收到「主人专属」' } });
 
       // 等待异步入站派发完成，验证两次合法点击都精准唤醒了群 1 会话
       await new Promise((r) => setTimeout(r, 150));
@@ -4573,5 +4574,297 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
     } finally {
       await bridge.dispose();
     }
+  });
+
+  it('PR #164 v2 复审收口：按钮语义保留/受限外链拒绝/两阶段防淘汰/uncertain 公共标记/同源渠道隔离/留痕', async () => {
+    // 1. 跨模式按钮限额不混用：link 模式 5 列 + 回调 card 模式 2 列 → 取回调模式 2 列；recall 保持 false
+    const mixedBot: ImCoreBotLike = {
+      id: 'lark:cli_mixed_lim',
+      platform: 'lark',
+      deletePart: async () => {},
+      modes: {
+        post: {
+          id: 'post',
+          elements: { has: (k) => ['element.b', 'element.button.link'].includes(k) },
+          limits: { 'limit.buttons.row': 5, 'limit.buttons.rows': 5, 'limit.delete.window': 120000 },
+        },
+        card: {
+          id: 'card',
+          elements: { has: (k) => ['element.b', 'element.button.action'].includes(k) },
+          limits: { 'limit.buttons.row': 2, 'limit.buttons.rows': 3 },
+        },
+      },
+    };
+    const mixedChan = probeOfficialChannelInfo({
+      platform: 'lark',
+      satoriId: 'lark:cli_mixed_lim',
+      getFallbackBot: () => mixedBot,
+    });
+    expect(mixedChan.limits.buttonsPerRow).toBe(2);
+    expect(mixedChan.limits.buttonRows).toBe(3);
+    expect(mixedChan.has('recall')).toBe(false);
+
+    // 2. type=2 语义保留：
+    //    2a. 支持 buttonInputFill 的官方 QQ 渠道 → 原生 <button type="input" text="..." />，不跳过
+    const qqOfficialBot: ImCoreBotLike = {
+      id: 'qq:999001',
+      platform: 'qq',
+      modes: {
+        markdown: {
+          id: 'markdown',
+          elements: { has: (k) => ['element.b', 'element.button.input', 'element.button.link'].includes(k) },
+          limits: { 'limit.buttons.row': 5, 'limit.buttons.rows': 5 },
+        },
+      },
+    };
+    const qqOfficialChan = probeOfficialChannelInfo({
+      platform: 'qq',
+      satoriId: 'qq:999001',
+      getFallbackBot: () => qqOfficialBot,
+    });
+    const regInput = new OfficialButtonRegistry();
+    const builtInput = buildOfficialButtonCardElement({
+      markdownText: '选一个指令',
+      keyboard: {
+        rows: [
+          {
+            buttons: [
+              { id: 'in_fill', render_data: { label: '填入草稿', style: 1 }, action: { type: 2, data: '/draft ', enter: false } },
+              { id: 'in_send', render_data: { label: '直发', style: 0 }, action: { type: 2, data: '摸摸头', enter: true } },
+            ],
+          },
+        ],
+      },
+      channel: qqOfficialChan,
+      registry: regInput,
+      chatKey: 'qq:999001|g1',
+      scope: 'group',
+      peerId: 'g1',
+    });
+    expect(builtInput).not.toBeNull();
+    const inputRow = builtInput!.element.children.find((c) => c.type === 'button-group')!;
+    expect(inputRow.children[0]!.attrs).toMatchObject({ type: 'input', text: '/draft ' });
+    expect(inputRow.children[0]!.attrs.send).toBeUndefined();
+    expect(inputRow.children[1]!.attrs).toMatchObject({ type: 'input', text: '摸摸头', send: true });
+    expect(regInput.pendingSize).toBe(0);
+
+    //    2b. 飞书回调渠道（支持 buttonConfirm）：未传 enter:true 的 type=2 自动补原生 confirm 弹窗；
+    //        同时 type=0 带人员限制（permission.type=1/0）必须 fail-closed 拒绝不渲染！
+    const regLark = new OfficialButtonRegistry();
+    const builtLark = buildOfficialButtonCardElement({
+      markdownText: '确认语义与外链权限',
+      keyboard: {
+        rows: [
+          {
+            buttons: [
+              { id: 'no_enter', render_data: { label: '摸摸头', style: 0 }, action: { type: 2, permission: { type: 2 }, data: '摸摸头' } },
+              { id: 'restricted_link', render_data: { label: '私密链接', style: 0 }, action: { type: 0, permission: { type: 1 }, data: 'https://secret.example.com' } },
+              { id: 'public_link', render_data: { label: '公开链接', style: 0 }, action: { type: 0, permission: { type: 2 }, data: 'https://public.example.com' } },
+            ],
+          },
+        ],
+      },
+      channel: mixedChan,
+      registry: regLark,
+      chatKey: 'lark:cli_mixed_lim|oc_1',
+      scope: 'group',
+      peerId: 'oc_1',
+    });
+    expect(builtLark).not.toBeNull();
+    const larkBtns = builtLark!.element.children.filter((c) => c.type === 'button-group').flatMap((g) => g.children);
+    expect(larkBtns.length).toBe(2); // 私密外链被拒绝，只剩 摸摸头 + 公开链接
+    expect(larkBtns[0]!.attrs.type).toBe('action');
+    expect(larkBtns[0]!.attrs.confirm).toEqual({ title: '确认发送', text: '将向机器人发送「摸摸头」，确认发送吗？' });
+    expect(larkBtns[1]!.attrs).toMatchObject({ type: 'link', href: 'https://public.example.com/' });
+
+    //    2c. 不支持 buttonConfirm 且不支持 buttonInputFill 的回调渠道（如 Telegram）：未传 enter:true 的 type=2 必须跳过
+    const tgBot: ImCoreBotLike = {
+      id: 'telegram:tg_no_confirm',
+      platform: 'telegram',
+      modes: {
+        inline: {
+          id: 'inline',
+          elements: { has: (k) => ['element.b', 'element.button.action'].includes(k) },
+          limits: { 'limit.buttons.row': 3, 'limit.buttons.rows': 3 },
+        },
+      },
+    };
+    const tgChan = probeOfficialChannelInfo({
+      platform: 'telegram',
+      satoriId: 'telegram:tg_no_confirm',
+      getFallbackBot: () => tgBot,
+    });
+    expect(tgChan.has('buttonConfirm')).toBe(false);
+    const builtTgSkipped = buildOfficialButtonCardElement({
+      markdownText: '仅填入按钮',
+      keyboard: { rows: [{ buttons: [{ id: 'fill_only', render_data: { label: '仅填入' }, action: { type: 2, data: '/cmd ' } }] }] },
+      channel: tgChan,
+      registry: new OfficialButtonRegistry(),
+      chatKey: 'telegram:tg_no_confirm|c1',
+      scope: 'c2c',
+      peerId: 'c1',
+    });
+    expect(builtTgSkipped).toBeNull();
+
+    // 3. 两阶段暂存（stage/commit/abort）：注册表满容时，新卡片明确发送失败绝不淘汰既有已投递卡片的按钮
+    const boundedReg = new OfficialButtonRegistry({ maxEntries: 10 });
+    const existingIds: string[] = [];
+    for (let i = 0; i < 10; i++) {
+      const r = boundedReg.register({
+        chatKey: 'lark:cli_cap|oc_old',
+        scope: 'group',
+        peerId: 'oc_old',
+        actionType: 2,
+        label: `旧按钮${i}`,
+        actionData: `old_${i}`,
+        permission: { type: 2 },
+      });
+      existingIds.push(r.id);
+    }
+    expect(boundedReg.size).toBe(10);
+
+    const failIm: ImServiceLike = {
+      bot: () => mixedBot,
+      send: vi.fn(async () => ({ status: 'failed' as const, error: 'card rejected' })),
+      sendMarkdown: vi.fn(async () => ({ status: 'confirmed' as const, handle: { parts: [{ id: 'om_fb' }] } })),
+    };
+    const failSender = createOfficialImSender({
+      satoriId: 'lark:cli_cap',
+      platform: 'lark',
+      getIm: () => failIm,
+      getFallbackBot: () => mixedBot,
+      buttonRegistry: boundedReg,
+      logger: createLogger(),
+    });
+    await failSender.sendMarkdownWithKeyboard(
+      { scope: 'group', targetId: 'oc_new', platformRef: { chatKey: 'lark:cli_cap|oc_new', messageKey: '', via: 'dsh-im' } },
+      '失败降级正文',
+      { rows: [{ buttons: [{ id: 'new_1', render_data: { label: '新按钮' }, action: { type: 2, data: 'new', enter: true } }] }] },
+    );
+    // 10 个既有按钮一个都没被淘汰，且暂存区已清空
+    expect(boundedReg.size).toBe(10);
+    expect(boundedReg.pendingSize).toBe(0);
+    for (const id of existingIds) {
+      expect(boundedReg.get(id)).toBeDefined();
+    }
+
+    // 4. uncertain 状态错误必须被公共 isUncertainNetworkError 识别（阻断外层重试双发）
+    const uncertainIm: ImServiceLike = {
+      bot: () => mixedBot,
+      send: vi.fn(async () => ({ status: 'uncertain' as const, error: 'ack lost' })),
+      sendMarkdown: vi.fn(async () => ({ status: 'confirmed' as const })),
+    };
+    const uncSender = createOfficialImSender({
+      satoriId: 'lark:cli_unc',
+      platform: 'lark',
+      getIm: () => uncertainIm,
+      getFallbackBot: () => mixedBot,
+      logger: createLogger(),
+    });
+    let caughtUnc: unknown;
+    try {
+      await uncSender.sendMarkdownWithKeyboard(
+        { scope: 'c2c', targetId: 'oc_u', platformRef: { chatKey: 'lark:cli_unc|oc_u', messageKey: '', via: 'dsh-im' } },
+        '正文',
+        { rows: [{ buttons: [{ id: 'u1', render_data: { label: '点我' }, action: { type: 2, data: 'hi', enter: true } }] }] },
+      );
+    } catch (e) {
+      caughtUnc = e;
+    }
+    expect(caughtUnc).toBeDefined();
+    expect(isUncertainNetworkError(caughtUnc)).toBe(true);
+    expect(uncSender.buttonRegistry.size).toBe(1);
+    expect(uncSender.buttonRegistry.pendingSize).toBe(0);
+
+    // 5. 同 dataRoot 两个发送实例按 owner 隔离 channel provider，互不覆盖
+    const sharedDr = join(tmpDir, 'shared-ob-dr');
+    mkdirSync(join(sharedDr, '.qqbot-extensions', 'outbound'), { recursive: true });
+    const observedGA: boolean[] = [];
+    writeFileSync(
+      join(sharedDr, '.qqbot-extensions', 'outbound', 'probe-chan.mjs'),
+      `export const name = 'probe-chan';
+export default async function (ctx, next) {
+  globalThis.__pr164ObservedGA.push(ctx.channel.has('groupAdmin'));
+  return next();
+}
+`,
+      'utf8',
+    );
+    (globalThis as unknown as { __pr164ObservedGA?: boolean[] }).__pr164ObservedGA = observedGA;
+    const senderA = { id: 'senderA' };
+    const senderB = { id: 'senderB' };
+    configureOutboundExtensions({
+      dataRoot: sharedDr,
+      logger: createLogger(),
+      owner: senderA,
+      channel: () => createQqChannelInfo({ groupAdminEnabled: true }),
+    });
+    configureOutboundExtensions({
+      dataRoot: sharedDr,
+      logger: createLogger(),
+      owner: senderB,
+      channel: () => createQqChannelInfo({ groupAdminEnabled: false }),
+    });
+    registerOutboundOwner(sharedDr, senderA, () => createQqChannelInfo({ groupAdminEnabled: true }));
+    registerOutboundOwner(sharedDr, senderB, () => createQqChannelInfo({ groupAdminEnabled: false }));
+    const { reloadOutboundExtensions } = await import('../features/ext-outbound.js');
+    await reloadOutboundExtensions(sharedDr);
+    await runOutboundChain('hello A', { sender: senderA });
+    await runOutboundChain('hello B', { sender: senderB });
+    expect(observedGA).toEqual([true, false]);
+    delete (globalThis as unknown as { __pr164ObservedGA?: boolean[] }).__pr164ObservedGA;
+
+    // 6. makeExtCaps 显式传入的 channel provider 抛错时，安全回退 QQ 快照并写入 ext-deliver.log 留痕
+    const logDr = join(tmpDir, 'caps-chan-err');
+    const badCaps = makeExtCaps({
+      dataRoot: logDr,
+      selfName: 'bad-chan-ext',
+      channel: () => { throw new Error('boom-channel-probe'); },
+    });
+    expect(badCaps.channel.platform).toBe('qq');
+    const deliverLog = join(logDr, '.qqbot', 'ext-deliver.log');
+    expect(existsSync(deliverLog)).toBe(true);
+    const { readFileSync } = await import('node:fs');
+    expect(readFileSync(deliverLog, 'utf8')).toContain('boom-channel-probe');
+
+    // 7. 无 messageKey/messageId 的按钮点击不把 synthMsgId 污染为 platformRef.messageKey；
+    //    且提交前异常撤销按钮点击去重（unmarkClick）允许同一事件重按恢复
+    const btnReg = new OfficialButtonRegistry();
+    const rec = btnReg.register({
+      chatKey: 'lark:cli_unmark|oc_1',
+      scope: 'group',
+      peerId: 'oc_1',
+      actionType: 2,
+      label: '重按测试',
+      actionData: '重试动作',
+      permission: { type: 2 },
+    });
+    const v1 = btnReg.verifyClick({
+      buttonId: rec.id,
+      chatKey: 'lark:cli_unmark|oc_1',
+      userId: 'ou_u1',
+      eventId: 'ev_retry_1',
+      owners: new Set(),
+    });
+    expect(v1.ok).toBe(true);
+    // 未撤销前重复点击被拦截
+    const vDup = btnReg.verifyClick({
+      buttonId: rec.id,
+      chatKey: 'lark:cli_unmark|oc_1',
+      userId: 'ou_u1',
+      eventId: 'ev_retry_1',
+      owners: new Set(),
+    });
+    expect(vDup.ok).toBe(false);
+    // 撤销后允许重新点击
+    if (v1.ok) btnReg.unmarkClick(v1.eventId, v1.clickKey);
+    const v2 = btnReg.verifyClick({
+      buttonId: rec.id,
+      chatKey: 'lark:cli_unmark|oc_1',
+      userId: 'ou_u1',
+      eventId: 'ev_retry_1',
+      owners: new Set(),
+    });
+    expect(v2.ok).toBe(true);
   });
 });
