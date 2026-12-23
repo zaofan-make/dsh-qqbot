@@ -3,6 +3,7 @@ import { lastBotReplyOf } from './bot-reply-memo.js';
 // ★ 统一能力包（2026-10-12 主人定「能力面对齐」）：入站扩展与另外四套共用同一份能力实现，
 //   见 `decorate()` 里那段「★★ 能力面对齐 ★★」；别再给入站侧另造一套平行 API。
 import { makeExtCaps } from './ext-capabilities.js';
+import { resolveChannelInfo, } from './channel-capabilities.js';
 import { replaceBotMention } from '../shared/mention-clean.js';
 import { appendAudit, checkDestructiveAllowed, isMuted as stateIsMuted, mutedUsers as stateMutedUsers, muteUser as stateMuteUser, noteDestructive, readExtState, unmuteUser as stateUnmuteUser, writeExtState, } from './ext-inbound-state.js';
 const SESSIONS = new WeakMap();
@@ -786,6 +787,9 @@ function decorate(ctx, s) {
     def(c, 'platform', {
         get: () => callableWith(() => ({ mentioned: platformMentioned(ctx, s.env.appId) })),
     });
+    def(c, 'channel', {
+        get: () => resolveChannelInfo(s.env.channel),
+    });
     def(c, 'logger', { get: () => s.env.logger });
     def(c, 'dataRoot', { get: () => s.env.dataRoot });
     // ══════════════════════════════════════════════════════════════════════════
@@ -845,6 +849,7 @@ function decorate(ctx, s) {
             //   的 ctx.store 会落到同一个文件互相覆盖。改成下面循环之后用 getter 挂。
             kind: 'inbound',
             kernel: s.env.kernel,
+            channel: s.env.channel,
             inbound: inboundCapsOf(ctx, s), // ★ 入站操控这一组也进包
         });
         def(c, 'caps', { value: caps }); // 命名空间：ctx.caps.text(...) 等

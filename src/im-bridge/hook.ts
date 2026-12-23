@@ -26,6 +26,7 @@ import { fromImMessageEvent, fromSatoriSession, normalizeSatoriBotId, parseSator
 import { ClaimedBotRuntime } from './runner.js';
 import type {
   DiscoveredOfficialBot,
+  ImButtonEventLike,
   ImConnectorLike,
   ImConnectorStateLike,
   ImCoreBotLike,
@@ -400,6 +401,81 @@ class RootImBridgeCoordinator {
     }
   };
 
+  /** 处理 `dsh-im` 派发的 `im/button` 交互按钮点击事件 */
+  private readonly onImButton = (event: ImButtonEventLike): void => {
+    if (this.disposed || !event?.id || !event?.chat) return;
+    if (event.user?.self === true) return;
+    const rawBotId = String(event.chat.bot ?? event.bot?.id ?? '').trim();
+    const botId = normalizeSatoriBotId(rawBotId) || rawBotId;
+    const entry = this.runtimes.get(botId);
+    if (!entry) return;
+    const refEventId = (() => {
+      const r = event.raw?.referrer as { event_id?: unknown } | undefined;
+      return typeof r?.event_id === 'string' && r.event_id.trim() ? r.event_id.trim() : undefined;
+    })();
+    entry.runtime.handleButtonClick({
+      buttonId: String(event.id),
+      chatKey: String(event.chat.key || `${botId}|${event.chat.ref?.id ?? ''}`),
+      chatType: event.chat.ref?.type,
+      chatName: event.chat.ref?.name,
+      userId: String(event.user?.id ?? ''),
+      userName: event.user?.name,
+      messageId: event.raw?.message?.id,
+      messageKey: event.message?.key,
+      eventId: refEventId,
+      time: event.time ?? event.raw?.time,
+      referrer: event.raw?.referrer,
+      via: 'dsh-im',
+      raw: event,
+      respond: event.raw?.respond,
+    });
+  };
+
+  /**
+   * 兜底处理 `im-core` 直接派发的 `interaction/button` 事件：
+   * 与 `message` 兜底路保持同一不变量——存在 `dsh-im` 时直接让流给 `im/button`，
+   * 避免绕过 `dsh-im` 的 `admitsChat` / `source.users` 准入限制；仅在无 `dsh-im` 的纯 `im-core` 宿主体内生效。
+   */
+  private readonly onInteractionButton = (session: SatoriSessionLike): void => {
+    if (this.disposed || !session) return;
+    if (this.getIm()) return;
+    const btn = session.button ?? session.event?.button;
+    if (!btn?.id) return;
+    if (btn.user?.self === true) return;
+    const rawBotId = String(
+      btn.bot?.id
+      || session.bot?.id
+      || (session.platform && session.selfId ? `${session.platform}:${session.selfId}` : ''),
+    ).trim();
+    const botId = normalizeSatoriBotId(rawBotId) || rawBotId;
+    const entry = this.runtimes.get(botId);
+    if (!entry) return;
+    const chatId = String(btn.chat?.id ?? btn.message?.chat?.id ?? '').trim();
+    if (!chatId) return;
+    const chatKey = `${botId}|${chatId}`;
+    const refEventId = (() => {
+      if (typeof session.event?.id === 'string' && session.event.id.trim()) return session.event.id.trim();
+      const r = (btn.referrer ?? session.referrer) as { event_id?: unknown } | undefined;
+      return typeof r?.event_id === 'string' && r.event_id.trim() ? r.event_id.trim() : undefined;
+    })();
+    entry.runtime.handleButtonClick({
+      buttonId: String(btn.id),
+      chatKey,
+      chatType: btn.chat?.type ?? btn.message?.chat?.type,
+      chatName: btn.chat?.name ?? btn.message?.chat?.name,
+      userId: String(btn.user?.id ?? ''),
+      userName: btn.user?.name,
+      messageId: btn.message?.id,
+      messageKey: btn.message?.id ? `${botId}|${btn.message.id}` : undefined,
+      eventId: refEventId,
+      time: btn.time ?? session.timestamp,
+      referrer: btn.referrer ?? session.referrer,
+      via: 'im-core',
+      raw: session,
+      respond: btn.respond,
+    });
+  };
+
   public rePrepend(): void {
     if (this.disposed || this.runtimes.size === 0) return;
     if (typeof this.root.on !== 'function') return;
@@ -448,6 +524,13 @@ class RootImBridgeCoordinator {
         });
       });
       if (typeof offSatori === 'function') this.disposers.push(offSatori);
+
+      // 双路交互按钮点击接管：主路监听 dsh-im 的 `im/button`，兜底路监听 im-core 的 `interaction/button`
+      // （两者在 OfficialButtonRegistry 内部按 eventId 与短窗口精确去重，绝不重复触发）
+      const offImBtn = this.root.on('im/button', this.onImButton as (...args: unknown[]) => unknown);
+      if (typeof offImBtn === 'function') this.disposers.push(offImBtn);
+      const offCoreBtn = this.root.on('interaction/button', this.onInteractionButton as (...args: unknown[]) => unknown);
+      if (typeof offCoreBtn === 'function') this.disposers.push(offCoreBtn);
     }
 
     // 对齐 dsh-im 释放闸门：loader.await() 完成后、dsh-im 的 setTimeout(..., 0) 之前重新置顶！

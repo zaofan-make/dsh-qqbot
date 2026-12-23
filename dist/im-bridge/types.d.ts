@@ -122,10 +122,26 @@ export interface ImMembersPageLike {
     data: readonly ImUserRefLike[];
     next?: string;
 }
+/** 适配器的单一渲染模式鸭子类型（供运行时自动探测渠道能力，零硬依赖） */
+export interface ImCoreModeLike {
+    readonly id?: string;
+    readonly elements?: {
+        has?: (key: string) => boolean;
+        keys?: () => readonly string[];
+        tags?: () => readonly string[];
+    };
+    readonly limits?: Partial<Record<string, number>>;
+}
 export interface ImCoreBotLike {
     id?: string;
     platform?: string;
     selfId?: string;
+    /** 适配器声明的全部渲染模式及其能力/限额（im-core@5 Adapter.modes） */
+    modes?: Record<string, ImCoreModeLike>;
+    modeOrder?: readonly string[];
+    /** 是否支持原地编辑消息或撤回分片（用于运行时能力探测） */
+    editPayload?: (...args: unknown[]) => Promise<unknown>;
+    deletePart?: (...args: unknown[]) => Promise<unknown>;
     /** cordis-plugin-im-core@5 真实发送签名 */
     send?: (target: {
         chat: ImChatRefLike;
@@ -164,6 +180,44 @@ export interface ImCoreBotLike {
     /** 适配器底层 REST 客户端（如 LarkBot.api）与 OpenAPI 逃生舱（如 LarkBot.internal） */
     api?: Record<string, unknown>;
     internal?: Record<string, unknown>;
+}
+/** 飞书 / im-core 交互按钮响应载荷（供原生 Toast 回执） */
+export interface ImButtonRespondPayloadLike {
+    toast?: {
+        type: 'info' | 'success' | 'warning' | 'error';
+        content: string;
+    };
+}
+/** `cordis-plugin-im-core@5` 原生按钮点击交互事件对象（挂在 `session.button` 与 `im/button.raw` 上） */
+export interface ImCoreButtonInteractionLike {
+    id: string;
+    data?: unknown;
+    values?: Record<string, unknown>;
+    chat?: ImChatRefLike;
+    user?: ImUserRefLike;
+    bot?: ImCoreBotLike;
+    message?: {
+        id?: string;
+        chat?: ImChatRefLike;
+    };
+    time?: number;
+    referrer?: unknown;
+    /** 同步或异步回执平台卡片回调（如飞书 1.5s 窗口内返回原生 Toast） */
+    respond?: (reply: ImButtonRespondPayloadLike) => Promise<void> | void;
+    defer?: () => void;
+}
+/** `dsh-im` 派发的 `im/button` 标准化按钮点击事件 */
+export interface ImButtonEventLike {
+    readonly id: string;
+    readonly data?: unknown;
+    readonly values?: Record<string, unknown>;
+    readonly chat: ImChatLike;
+    readonly user: ImUserRefLike;
+    readonly bot?: ImCoreBotLike;
+    readonly message?: ImMessageLike;
+    readonly session?: string;
+    readonly time?: number;
+    readonly raw?: ImCoreButtonInteractionLike;
 }
 export interface ImMessageEventLike {
     readonly message: ImMessageLike;
@@ -282,11 +336,18 @@ export interface ImCoreInboundMessageLike {
     time?: number;
     referrer?: unknown;
 }
-/** 兼容 `cordis-plugin-im-core@5`（`session.message`）与旧版 Satori v3 的 Session 结构 */
+/** 兼容 `cordis-plugin-im-core@5`（`session.message` / `session.button`）与旧版 Satori v3 的 Session 结构 */
 export interface SatoriSessionLike {
     /** v5 主字段 */
     bot?: ImCoreBotLike;
     message?: ImCoreInboundMessageLike;
+    button?: ImCoreButtonInteractionLike;
+    event?: {
+        id?: string;
+        type?: string;
+        timestamp?: number;
+        button?: ImCoreButtonInteractionLike;
+    };
     referrer?: unknown;
     timestamp?: number;
     /** v3 兼容字段 */
@@ -348,6 +409,9 @@ export interface OfficialPlatformRef {
     parentChatKey?: string;
     rootMessageKey?: string;
     via: 'dsh-im' | 'im-core';
+    /** 由交互按钮回调触发时携带的按钮 ID 与动作类型 */
+    buttonId?: string;
+    buttonActionType?: number;
 }
 /** 平台无关入站信封（P0 供官方 IM 桥接消费，P1 供双端共享业务管线） */
 export interface InboundEnvelope {

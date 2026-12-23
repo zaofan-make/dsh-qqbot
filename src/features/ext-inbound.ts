@@ -117,6 +117,7 @@ import {
 import { noteParticipation, resetBreaker, upgradeLastParticipation } from './ext-inbound-state.js';
 import { destructiveCountOf } from './ext-inbound-context.js';
 import type { SegmentSnapshot } from './segment-ledger.js';
+import type { ChannelInfoOrProvider } from './channel-capabilities.js';
 
 /** 扩展文件允许的扩展名（与 extension-store 的 ALLOWED_EXT 同款） */
 const ALLOWED_EXT = new Set(['.js', '.mjs', '.cjs']);
@@ -194,6 +195,8 @@ export interface ExtRunOptions {
   apiCall?: unknown;
   /** 插件自己的 cordis Context → 能力包里的 `kernel`（"遥控器"） */
   kernel?: unknown;
+  /** 当前渠道信息或其动态探测提供器（注入到 `ctx.channel` / `ctx.caps.channel`） */
+  channel?: ChannelInfoOrProvider;
   /** `silentInto` 用：把"这条消息所属会话的宿主 agent"解析出来 */
   resolveAgent?: (ctx: MiddlewareContext) => unknown;
   /**
@@ -571,6 +574,7 @@ function runEnvOf(opts: ExtRunOptions | undefined, logger: Logger): ExtRunEnv {
     ...(opts?.settingsNs ? { settingsNs: String(opts.settingsNs) } : {}),   // ★ 本实例 ns（扩展读写群守则要用）
     ...(opts?.apiCall !== undefined ? { apiCall: opts.apiCall } : {}),
     ...(opts?.kernel !== undefined ? { kernel: opts.kernel } : {}),
+    ...(opts?.channel !== undefined ? { channel: opts.channel } : {}),
     ...(opts?.resolveAgent ? { resolveAgent: opts.resolveAgent } : {}),
     // ★ 2026-11-30：切权限档（同上面 `!== undefined` 判据，函数不能被布尔化吃掉）
     ...(opts?.switchPermissionPreset !== undefined ? { switchPermissionPreset: opts.switchPermissionPreset } : {}),

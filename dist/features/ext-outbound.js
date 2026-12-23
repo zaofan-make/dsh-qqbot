@@ -45,6 +45,7 @@ import { scanExtFiles } from './ext-packs.js';
 import { basename, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseOutbound, resolveSource, stripDirectives } from '../transport/rich-media.js';
+import { resolveChannelInfo, } from './channel-capabilities.js';
 /** 扩展文件允许的扩展名（与 extension-store 的 ALLOWED_EXT 同款） */
 const ALLOWED_EXT = new Set(['.js', '.mjs', '.cjs']);
 /** 出站扩展子目录名（与 inbound / hooks / tools / botplay 并列的第六套） */
@@ -123,16 +124,17 @@ function obKey(dataRoot) {
         return raw.replace(/\/+$/, '');
     return raw.replace(/[\\/]+/g, '/').replace(/\/+$/, '').toLowerCase();
 }
-function ensureBucket(dataRoot, logger, apiCall, kernel, cwd) {
+function ensureBucket(dataRoot, logger, apiCall, kernel, cwd, channel) {
     const k = obKey(dataRoot);
     let b = buckets.get(k);
-    // ★ issue #135：kernel / cwd 与 apiCall 同口径 —— 只在「有值」时写进 cfg。
+    // ★ issue #135：kernel / cwd / channel 与 apiCall 同口径 —— 只在「有值」时写进 cfg。
     //   ⚠️ 更新已有桶时必须**先展开旧 cfg**：否则同一个 dataRoot 后来再调一次
-    //      不传 kernel/cwd 的 configureOutboundExtensions，先前接好的线会被整锅端掉。
+    //      不传 kernel/cwd/channel 的 configureOutboundExtensions，先前接好的线会被整锅端掉。
     const patch = {
         ...(apiCall !== undefined ? { apiCall } : {}),
         ...(kernel !== undefined ? { kernel } : {}),
         ...(cwd !== undefined ? { cwd } : {}),
+        ...(channel !== undefined ? { channel } : {}),
     };
     if (!b) {
         b = {
@@ -165,7 +167,7 @@ function bucketOf(sender) {
 }
 /** 配置出站扩展的数据根与日志器（插件启动时调一次；热刷时复用） */
 export function configureOutboundExtensions(opts) {
-    ensureBucket(opts.dataRoot, opts.logger, opts.apiCall, opts.kernel, opts.cwd);
+    ensureBucket(opts.dataRoot, opts.logger, opts.apiCall, opts.kernel, opts.cwd, opts.channel);
     // owner = 该实例的 QQBotSender（bot）对象：runOutboundChain 从 opts.sender 反查它
     if (opts.owner)
         ownerKey.set(opts.owner, obKey(opts.dataRoot));
@@ -891,6 +893,7 @@ export function makeOutboundCtx(initialText, opts = {}, state = { text: initialT
         owners: Array.isArray(opts.owners) ? opts.owners.map(String) : [],
         apiCall: opts.apiCall,
         kernel: opts.kernel,
+        get channel() { return resolveChannelInfo(opts.channel); },
         logger,
         // ★ 2026-11-24（社区补丁 Bemly/dsh-plug 指出）：由挂载点提供，缺则 undefined；异常一律 fail-soft
         ...(typeof opts.appendWake === 'function'
@@ -1245,6 +1248,7 @@ async function runOutboundChainImpl(text, opts = {}) {
         //   否则「外层特意指定别的 ctx」会被桶里的盖掉。
         ...(bucket?.cfg.kernel !== undefined ? { kernel: bucket.cfg.kernel } : {}),
         ...(bucket?.cfg.cwd !== undefined ? { cwd: bucket.cfg.cwd } : {}),
+        ...(bucket?.cfg.channel !== undefined ? { channel: bucket.cfg.channel } : {}),
         ...(bucket?.cfg.dataRoot ? { dataRoot: bucket.cfg.dataRoot } : {}),
         ...(bucket?.cfg.logger ? { logger: bucket.cfg.logger } : {}),
         // ★ 2026-11-15：出站扩展也要能发**按钮卡片**、调官方 API（`/会话列表` 那种 msg_type:2），
@@ -1260,6 +1264,9 @@ async function runOutboundChainImpl(text, opts = {}) {
     }
     if (merged.cwd === undefined && bucket?.cfg.cwd !== undefined) {
         merged.cwd = bucket.cfg.cwd;
+    }
+    if (merged.channel === undefined && bucket?.cfg.channel !== undefined) {
+        merged.channel = bucket.cfg.channel;
     }
     const logger = merged.logger ?? { info() { }, warn() { }, debug() { }, error() { } };
     // ★ P1：多实例且查不到归属 ⇒ exts 为空 = **直通**（fail-closed，绝不拿别人的扩展规则处理这条消息）

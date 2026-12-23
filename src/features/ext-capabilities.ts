@@ -63,6 +63,11 @@ import {
   isGatewayOwnerActive,
   registerGatewayEventListener,
 } from './ext-gateway-events.js';
+import {
+  resolveChannelInfo,
+  type ChannelInfo,
+  type ChannelInfoOrProvider,
+} from './channel-capabilities.js';
 
 /** 媒体类型（与 sender.sendMedia 的 kind 对齐） */
 export type ExtMediaKind = 'image' | 'voice' | 'video' | 'file';
@@ -220,6 +225,8 @@ export interface ExtCapsDeps {
   kernel?: unknown;
   /** ★ 入站操控（只有入站扩展能提供；见 {@link ExtInboundCaps}） */
   inbound?: ExtInboundCaps;
+  /** ★ 当前渠道信息或其动态探测提供器（供扩展按平台或按能力分支） */
+  channel?: ChannelInfoOrProvider;
   /**
    * 自重启实现（仅供测试注入；生产走内置 `selfRestart`）。
    * ⚠️ 真跑它会 spawn 一个助手去 kill 宿主进程 —— 测试里**必须**用这个接缝替换。
@@ -596,6 +603,8 @@ export interface ExtCapabilities {
   user: { openid: string; name: string; isOwner: boolean };
   owners: string[];
   peer: { scope: string; peerId: string };
+  /** ★ 当前渠道信息与运行时能力（按平台分支读 `env.channel.platform`，按能力分支用 `env.channel.has(...)`） */
+  readonly channel: ChannelInfo;
   /** ★ 回灌钩子要的「父会话 id」（= `session/event` 的 `session.id`，不是 agent.id） */
   peerSessionId: string;
   log(...args: unknown[]): void;
@@ -1806,6 +1815,9 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
     },
     owners,
     peer: { scope: String(deps.scope ?? ''), peerId: String(deps.peerId ?? '') },
+    get channel(): ChannelInfo {
+      return resolveChannelInfo(deps.channel);
+    },
     /** ★ 回灌钩子要的「父会话 id」（= `session/event` 的 `session.id`，不是 agent.id） */
     peerSessionId: String(deps.peerSessionId ?? ''),
 

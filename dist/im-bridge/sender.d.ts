@@ -1,5 +1,7 @@
 import type { Logger } from '../types.js';
 import type { QQBotSender } from '../transport/outbound-buffer.js';
+import { type ChannelInfo } from '../features/channel-capabilities.js';
+import { OfficialButtonRegistry } from './buttons.js';
 import { type ChannelCapabilities, type ImCoreBotLike, type ImServiceLike, type InboundEnvelope, type SatoriElementLike } from './types.js';
 interface InboundPeerContext {
     chatKey: string;
@@ -13,11 +15,16 @@ export interface OfficialImSenderOptions {
     platform: string;
     getIm: () => ImServiceLike | undefined;
     getFallbackBot?: () => ImCoreBotLike | undefined;
+    /** 可选外部注入的按钮注册表（未传时内部自动创建） */
+    buttonRegistry?: OfficialButtonRegistry;
     logger: Logger;
 }
 export interface OfficialImSender extends QQBotSender {
     readonly capabilities: ChannelCapabilities;
     readonly satoriId: string;
+    readonly buttonRegistry: OfficialButtonRegistry;
+    /** 实时探测当前官方 IM 通道能力与平台限额（支持扩展按平台/能力分支） */
+    channelInfo(chatKey?: string): ChannelInfo;
     rememberInboundContext(env: InboundEnvelope, opts?: {
         updateLastMessage?: boolean;
     }): void;

@@ -346,6 +346,7 @@ function runEnvOf(opts, logger) {
         ...(opts?.settingsNs ? { settingsNs: String(opts.settingsNs) } : {}), // ★ 本实例 ns（扩展读写群守则要用）
         ...(opts?.apiCall !== undefined ? { apiCall: opts.apiCall } : {}),
         ...(opts?.kernel !== undefined ? { kernel: opts.kernel } : {}),
+        ...(opts?.channel !== undefined ? { channel: opts.channel } : {}),
         ...(opts?.resolveAgent ? { resolveAgent: opts.resolveAgent } : {}),
         // ★ 2026-11-30：切权限档（同上面 `!== undefined` 判据，函数不能被布尔化吃掉）
         ...(opts?.switchPermissionPreset !== undefined ? { switchPermissionPreset: opts.switchPermissionPreset } : {}),

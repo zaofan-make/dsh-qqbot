@@ -48,6 +48,7 @@ import { builtinMountGen, bumpBuiltinMountGen } from './shared/mount-gen.js';
 // 对外仍从本模块导出（session-manager 等历史 import 路径不变）
 export { builtinMountGen, bumpBuiltinMountGen };
 import { makeExtCaps } from './features/ext-capabilities.js';
+import { createQqChannelInfo, type ChannelInfo } from './features/channel-capabilities.js';
 import { readDisabledKeys } from './features/ext-packs.js';
 import { verifyHuman, groupRegistryPath, type PanelRecord } from './api/group-admin.js';
 import { buildPanelGuidePrompt, getCommandCatalog, isValidPanelListResult } from './features/panel-manager.js';
@@ -4271,6 +4272,14 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
                 appId: mgr?.config?.appId,
                 appSecret: mgr?.config?.appSecret,
                 settingsNs: (mgr as { settingsNs?: string } | undefined)?.settingsNs,   // ★ 本实例的 ns（非默认实例别串到 im-qqbot）
+                // 动态解析当前会话通道能力（官方 IM 走实时探测，自研 QQ 返回静态能力快照）
+                channel: () => {
+                  const s = sess?.ch.sender as { channelInfo?: () => ChannelInfo } | undefined;
+                  if (s && typeof s.channelInfo === 'function') return s.channelInfo();
+                  return createQqChannelInfo({
+                    groupAdminEnabled: (mgr?.config as { groupAdmin?: { enabled?: boolean } } | undefined)?.groupAdmin?.enabled === true,
+                  });
+                },
                 owners: ownerWhitelistOf(mgr),
                 // 2026-10-25：按 docs/extension-contract.md §2 补齐 user / peer 命名空间（见下方），
                 //   并额外给一个**顶层 isOwner 布尔值** —— 这是最省事的判据，

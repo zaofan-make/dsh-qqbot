@@ -15,6 +15,9 @@
 import { readFile, stat } from 'node:fs/promises';
 import { basename, extname, resolve as resolvePath } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { isUncertainNetworkError } from '../features/ext-outbound.js';
+import { probeOfficialChannelInfo } from '../features/channel-capabilities.js';
+import { buildOfficialButtonCardElement, OfficialButtonRegistry } from './buttons.js';
 import { getOfficialPlatformProfile, } from './types.js';
 const MAX_PEER_CTX = 500;
 const PEER_CTX_TTL_MS = 2 * 60 * 60_000;
@@ -145,14 +148,33 @@ export function createOfficialImSender(opts) {
     const { satoriId, platform, getIm, getFallbackBot, logger } = opts;
     const peerContexts = new Map();
     const quotedOnce = new Set();
+    const buttonRegistry = opts.buttonRegistry ?? new OfficialButtonRegistry();
+    const channelInfo = (chatKey) => probeOfficialChannelInfo({
+        platform,
+        satoriId,
+        getIm,
+        getFallbackBot,
+        ...(chatKey ? { chatKey } : {}),
+    });
+    /** 判断是否为“投递结果不确定”错误（平台可能已发出去，严禁降级重发导致双发） */
+    const isUncertainSendError = (err) => {
+        if (isUncertainNetworkError(err))
+            return true;
+        const msg = err instanceof Error ? err.message : String(err ?? '');
+        return /出站状态不确定|uncertain/i.test(msg);
+    };
     const capabilities = {
         platform,
         streaming: true,
-        inlineKeyboard: false,
+        get inlineKeyboard() {
+            return channelInfo().has('inlineKeyboard');
+        },
         suggestPrompt: false,
         fileUrlMedia: true,
         groupAdmin: false,
-        recall: false,
+        get recall() {
+            return channelInfo().has('recall');
+        },
         quoteTextNative: true,
     };
     const rememberInboundContext = (env, opts) => {
@@ -326,10 +348,46 @@ export function createOfficialImSender(opts) {
     const sendText = async (target, content) => {
         return await sendMarkdown(target, content);
     };
-    const sendMarkdownWithKeyboard = async (target, content, _keyboard) => {
-        return await sendMarkdown(target, content);
+    const sendMarkdownWithKeyboard = async (target, content, keyboard) => {
+        const text = String(content ?? '');
+        const { chatKey, chatType, sendOpts, channelId, implicitQuoteCandidate } = resolveSendTarget(target);
+        const chan = channelInfo(chatKey);
+        const built = buildOfficialButtonCardElement({
+            markdownText: text,
+            keyboard,
+            channel: chan,
+            registry: buttonRegistry,
+            chatKey,
+            scope: target.scope,
+            peerId: target.targetId,
+        });
+        // 无有效按钮或当前渠道不支持内联按钮：直接按普通 Markdown 发送
+        if (!built) {
+            if (!text.trim())
+                return undefined;
+            return await callSendMarkdown(chatKey, chatType, channelId, text, sendOpts, implicitQuoteCandidate);
+        }
+        try {
+            return await callSendElement(chatKey, chatType, channelId, built.element, sendOpts, implicitQuoteCandidate);
+        }
+        catch (err) {
+            // 投递状态不确定时严禁重发（防双发），且保留按钮注册记录以免用户点击刚发出的卡片报过期
+            if (isUncertainSendError(err)) {
+                throw err;
+            }
+            // 明确发送失败：立即回滚按钮登记，若正文非空则优雅降级为纯 Markdown，保证正文不丢失
+            buttonRegistry.rollback(built.registeredIds);
+            const errMsg = err instanceof Error ? err.message : String(err);
+            logger.warn?.(`[im-bridge] 交互按钮卡片发送失败，已回退纯 Markdown (${chatKey}): ${errMsg}`);
+            if (!text.trim())
+                throw err;
+            return await callSendMarkdown(chatKey, chatType, channelId, text, sendOpts, implicitQuoteCandidate);
+        }
     };
-    const sendDecorated = async (target, content, _decorations, _signal) => {
+    const sendDecorated = async (target, content, decorations, _signal) => {
+        if (decorations?.keyboard) {
+            return await sendMarkdownWithKeyboard(target, content, decorations.keyboard);
+        }
         return await sendMarkdown(target, content);
     };
     const sendMedia = async (target, kind, source) => {
@@ -430,6 +488,8 @@ export function createOfficialImSender(opts) {
     return {
         capabilities,
         satoriId,
+        buttonRegistry,
+        channelInfo,
         rememberInboundContext,
         getPeerContext,
         getImService: getIm,

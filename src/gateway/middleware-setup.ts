@@ -53,6 +53,7 @@ import {
   type WakeBusy,
 } from '../features/ext-inbound.js';
 import { makeExtCaps } from '../features/ext-capabilities.js';
+import { createQqChannelInfo } from '../features/channel-capabilities.js';
 import { stickerActivityRecorder } from '../features/sticker-gate.js';
 import { chatLedgerRecorder } from '../features/chat-ledger.js';
 import { debounceLayer, injectSynthetic } from './debounce.js';
@@ -416,6 +417,8 @@ export async function setupMiddlewares(
     // ★ CodeRabbit #87（第 5 轮）：上一轮替换 apiCall 时把 `kernel: pluginCtx` 一起删了 ——
     //   入站扩展读 ctx.kernel 会拿到 undefined（依赖它注册服务/事件的扩展静默失效）。
     kernel: pluginCtx,
+    // 当前渠道信息（自研 QQ 通道，供入站扩展按平台/能力分支）
+    channel: () => createQqChannelInfo({ groupAdminEnabled: config.groupAdmin?.enabled === true }),
     // 「这条消息所属会话的宿主 agent」：与命令层 / commands/inject.ts **同一口径**
     // （会话 id 由 scope + peerId 确定性派生 ⇒ "这条消息将去哪" 与 "解析到的 agent" 必然是同一个）
     // ⚠️ 2026-11-30（审查 B2）：这里的坐标推导**必须**和上面的 switchPermissionPreset 用同一份实现，
@@ -494,6 +497,8 @@ export async function setupMiddlewares(
     kernel: pluginCtx,
     // ★ issue #135：`ctx.send({ runChain: true })` 拆媒体段时要用它解析相对路径。
     cwd: config.cwd,
+    // 当前渠道信息（自研 QQ 通道，供出站扩展按平台/能力分支）
+    channel: () => createQqChannelInfo({ groupAdminEnabled: config.groupAdmin?.enabled === true }),
     // ★ 2026-11-15：出站扩展也要能发按钮卡片（`msg_type: 2` + keyboard），
     //   这条路只能走带 token 的官方 API。
     //   ⚠️ **不能只取 groupAdmin**：它带 `config.groupAdmin.enabled` 开关，没开就是 undefined，
@@ -799,6 +804,8 @@ export async function setupMiddlewares(
           kind: 'commands',
           // ★ 内核句柄（遥控器）：与扩展工具对齐 —— 命令也能 ctx.get/ctx.on/ctx.tools.register
           kernel: pluginCtx,
+          // 当前渠道信息（自研 QQ 通道，供命令扩展按平台/能力分支）
+          channel: () => createQqChannelInfo({ groupAdminEnabled: config.groupAdmin?.enabled === true }),
         });
       } catch { return undefined; }
     })();

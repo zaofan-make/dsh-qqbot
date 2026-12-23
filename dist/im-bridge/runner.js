@@ -18,6 +18,7 @@ import { diagWrite } from '../shared/diag.js';
 import { createOfficialImSender } from './sender.js';
 import { createOfficialImPipeline } from './pipeline.js';
 import { formatOfficialDataSubdir, } from './types.js';
+import { OfficialButtonRegistry } from './buttons.js';
 const MAX_SEEN_MSG_KEYS = 1000;
 export class ClaimedBotRuntime {
     satoriId;
@@ -434,10 +435,117 @@ export class ClaimedBotRuntime {
             throw caughtError;
         return result;
     }
+    /**
+     * 处理官方 IM 交互按钮点击回调（同步校验 + 立即 Toast 回执 + 异步合成入站消息）。
+     *
+     * 关键时序：
+     * - 飞书 `card.action.trigger` 要求在 `callbackAnswerMs`（1.5s）内回执，因此权限、归属、去重与
+     *   `respond({ toast })` 都在同步阶段立即完成（绝不等待会话队列或 LLM）；
+     * - 仅认领本插件签发前缀（`qqbot:btn:`）的按钮，其它来源的按钮原样放行；
+     * - 校验通过后合成 `InboundEnvelope`（`wasMentioned: true`），经 `handleEnvelope` 走完整 P1 管线唤醒 AI。
+     */
+    handleButtonClick(params) {
+        if (this.disposed)
+            return { handled: false, reason: 'disposed' };
+        if (!OfficialButtonRegistry.isOurs(params.buttonId)) {
+            return { handled: false, reason: 'not-ours' };
+        }
+        const replyToast = (type, content) => {
+            if (typeof params.respond !== 'function' || !content)
+                return;
+            try {
+                const p = params.respond({ toast: { type, content } });
+                if (p && typeof p.catch === 'function') {
+                    void p.catch(() => { });
+                }
+            }
+            catch { /* Toast 回执异常不影响主流程 */ }
+        };
+        const uid = String(params.userId ?? '').trim();
+        if (!uid) {
+            replyToast('warning', '无法识别操作者身份');
+            return { handled: true, reason: 'button-missing-user' };
+        }
+        const owners = new Set([
+            ...this.officialOwners,
+            ...((this.botConfig.groupAdmin?.owners ?? []).map((x) => String(x ?? '').trim()).filter(Boolean)),
+        ]);
+        const verified = this.sender.buttonRegistry.verifyClick({
+            buttonId: params.buttonId,
+            chatKey: params.chatKey,
+            userId: uid,
+            messageId: params.messageId,
+            eventId: params.eventId,
+            owners,
+        });
+        if (!verified.ok) {
+            if (verified.code === 'not-ours')
+                return { handled: false, reason: 'not-ours' };
+            if (verified.code === 'duplicate')
+                return { handled: true, reason: 'button-duplicate' };
+            if (verified.toast) {
+                replyToast(verified.code === 'forbidden' ? 'warning' : 'info', verified.toast);
+            }
+            this.logger.debug?.(`[im-bridge] 拒绝按钮回调 (${this.satoriId} ${params.chatKey} btn=${params.buttonId} user=${params.userId}): ${verified.code}`);
+            return { handled: true, reason: `button-${verified.code}` };
+        }
+        const rec = verified.record;
+        const now = params.time ?? Date.now();
+        const synthMsgId = `btn:${params.eventId || `${now}:${rec.id}:${params.userId}`}`;
+        const env = {
+            platform: this.platform,
+            satoriId: this.satoriId,
+            selfId: this.selfId,
+            scope: rec.scope,
+            peerId: rec.peerId,
+            messageId: synthMsgId,
+            senderId: String(params.userId ?? '').trim(),
+            ...(params.userName && params.userName.trim() ? { senderName: params.userName.trim() } : {}),
+            text: rec.actionData,
+            rawText: rec.actionData,
+            media: [],
+            // 用户主动点击机器人发出的交互按钮，视为明确互动，即使群聊开启 requireMention 也直接唤醒
+            wasMentioned: true,
+            addressed: true,
+            mentionsAll: false,
+            timestamp: now,
+            platformRef: {
+                chatKey: params.chatKey,
+                messageKey: params.messageKey || (params.messageId ? `${this.satoriId}|${params.messageId}` : synthMsgId),
+                ...(params.chatType ? { chatType: params.chatType } : {}),
+                ...(params.chatName ? { chatName: params.chatName } : {}),
+                ...(params.referrer !== undefined ? { referrer: params.referrer } : {}),
+                via: params.via,
+                buttonId: rec.id,
+                buttonActionType: rec.actionType,
+            },
+            raw: params.raw,
+        };
+        // 同步核对账号访问策略（私聊/群聊白名单或禁用），被拒时立刻给 Toast 并阻断入站
+        if (!this.isAccessAllowed(env)) {
+            replyToast('warning', '当前会话未开启交互权限');
+            this.logger.debug?.(`[im-bridge] 按钮回调被访问策略拦截: ${this.satoriId} ${rec.scope}:${rec.peerId} user=${params.userId}`);
+            return { handled: true, reason: 'button-access-denied' };
+        }
+        // 同步回执原生 Toast（0ms 延迟，确保稳稳落在飞书 1.5s 回调窗口内）
+        const okToast = rec.toast || `已发送「${rec.label}」`;
+        replyToast('success', okToast);
+        const dispatchPromise = this.handleEnvelope(env).catch((err) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            this.logger.error?.(`[im-bridge] 处理按钮点击入站异常 (${this.satoriId} ${rec.id}): ${msg}`);
+            console.error(`[im-bridge] 处理按钮点击入站异常 (${this.satoriId} ${rec.id}): ${msg}`);
+            return { handled: false, reason: 'button-dispatch-error' };
+        });
+        return { handled: true, reason: 'button-dispatched', dispatchPromise };
+    }
     async dispose() {
         if (this.disposed)
             return;
         this.disposed = true;
+        try {
+            this.sender.buttonRegistry.clear();
+        }
+        catch { /* ignore */ }
         try {
             this.stopScheduler?.();
         }
