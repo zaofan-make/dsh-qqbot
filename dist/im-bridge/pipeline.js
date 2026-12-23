@@ -298,7 +298,7 @@ export function createOfficialImPipeline(opts) {
             rememberGroupName(kindBotId, env.peerId, env.platformRef.chatName);
         }
         else if (env.scope === 'c2c') {
-            if (env.senderName) {
+            if (env.senderName && env.senderName !== env.senderId) {
                 rememberUserName(kindBotId, env.peerId, env.senderName);
                 if (env.senderId)
                     rememberUserName(kindBotId, env.senderId, env.senderName);

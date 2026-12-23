@@ -255,9 +255,14 @@ export function describeSessionKind(dataRoot, botId, scope, peerId, peerName, op
     const needHist = !memName || (isOfficial && !optSenderId);
     const hist = needHist ? peerFromHistory(String(dataRoot || ''), 'c2c', pid) : { name: '', senderId: '' };
     const resolvedSenderId = optSenderId || hist.senderId || '';
-    const name = memName
+    // 恢复出最终 resolvedSenderId 后重新校验 memName，剔除裸用户 ID 占位名
+    const validMemName = isRealName(memName, resolvedSenderId) ? memName : '';
+    const name = validMemName
         || (resolvedSenderId && resolvedSenderId !== pid && resolvedSenderId !== optSenderId
-            ? cleanHintName(cachedUserName(botId, resolvedSenderId))
+            ? (() => {
+                const hit = cleanHintName(cachedUserName(botId, resolvedSenderId));
+                return isRealName(hit, resolvedSenderId) ? hit : '';
+            })()
             : '')
         || (isRealName(hist.name, resolvedSenderId) ? hist.name : '');
     return {

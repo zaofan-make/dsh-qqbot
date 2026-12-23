@@ -4062,14 +4062,24 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
     const fromHist = describeSessionKind(histRoot, 'lark:cli_cold', 'c2c', 'oc_hist_dm', undefined, { platform: 'lark' });
     expect(fromHist).toMatchObject({ kind: 'c2c', platform: 'lark', name: '历史私聊君', peerId: 'oc_hist_dm', senderId: 'ou_hist_u1' });
 
-    // 4. v2 回归：含标点 chat_id 复用 msg-history 规范化目录；TG senderId===peerId 不重复返回 senderId；
-    //    空白 zh_cn 回退顶层 name；外部展示名剥除换行与 </system-reminder> 尖括号
-    appendMsgHistory('c2c', '!room1:matrix.org', {
-      id: 'm2', s: '@bob:matrix.org', n: 'Matrix老铁', t: Date.now(), k: 'text', x: 'hi',
+    // 4. v2/v3 回归：含标点 chat_id 无碰撞目录隔离；裸用户 ID 占位缓存不盖掉历史真实名；
+    //    TG senderId===peerId 不重复返回 senderId；空白 zh_cn 回退顶层 name；防 </system-reminder> 注入
+    appendMsgHistory('c2c', '!room:foo.bar', {
+      id: 'm2a', s: '@alice:foo.bar', n: '爱丽丝', t: Date.now(), k: 'text', x: 'hi',
+    }, histRoot);
+    appendMsgHistory('c2c', '!room:fo.obar', {
+      id: 'm2b', s: '@bob:fo.obar', n: '鲍勃', t: Date.now(), k: 'text', x: 'hi',
     }, histRoot);
     await new Promise((r) => setTimeout(r, 60));
-    const matrixHist = describeSessionKind(histRoot, 'matrix:b1', 'c2c', '!room1:matrix.org', undefined, { platform: 'matrix' });
-    expect(matrixHist).toMatchObject({ kind: 'c2c', platform: 'matrix', name: 'Matrix老铁', peerId: '!room1:matrix.org', senderId: '@bob:matrix.org' });
+    expect(describeSessionKind(histRoot, 'matrix:b1', 'c2c', '!room:foo.bar', undefined, { platform: 'matrix' }))
+      .toMatchObject({ kind: 'c2c', platform: 'matrix', name: '爱丽丝', peerId: '!room:foo.bar', senderId: '@alice:foo.bar' });
+    expect(describeSessionKind(histRoot, 'matrix:b1', 'c2c', '!room:fo.obar', undefined, { platform: 'matrix' }))
+      .toMatchObject({ kind: 'c2c', platform: 'matrix', name: '鲍勃', peerId: '!room:fo.obar', senderId: '@bob:fo.obar' });
+
+    // 缓存里曾被写入裸用户 ID 占位名，恢复出 resolvedSenderId 后应重新剔除并回退历史真实名
+    rememberUserName('lark:cli_bare', 'oc_hist_dm', 'ou_hist_u1');
+    expect(describeSessionKind(histRoot, 'lark:cli_bare', 'c2c', 'oc_hist_dm', undefined, { platform: 'lark' }))
+      .toMatchObject({ kind: 'c2c', platform: 'lark', name: '历史私聊君', peerId: 'oc_hist_dm', senderId: 'ou_hist_u1' });
 
     const tgSameId = describeSessionKind('', 'telegram:tg1', 'c2c', '123456', 'TG用户', { platform: 'telegram', senderId: '123456' });
     expect(tgSameId.senderId).toBeUndefined();

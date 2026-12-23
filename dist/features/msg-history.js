@@ -14,6 +14,7 @@
  * 用途：`group_recall`（撤某人最近一条）、`group_msg_search`（按关键词/类型搜）、
  *       `group_recall_batch`（批量撤 + 顺带禁言）。与引用补全用的 msg-content.jsonl **互不干扰**。
  */
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { md5sInText, normQuoteText } from '../shared/quote-match.js';
@@ -273,11 +274,21 @@ function dayOf(ts) {
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 function safeId(id) {
-    return String(id).replace(/[^0-9A-Za-z_-]/gu, '');
+    const raw = String(id ?? '');
+    const cleaned = raw.replace(/[^0-9A-Za-z_-]/gu, '');
+    // 常规平台 ID（QQ/飞书/TG/Discord/Slack）仅含安全字符，保持原目录名 100% 兼容；
+    // 含标点等被剥离字符的 ID（如 Matrix `!room:foo.bar` vs `!room:fo.obar`）附带 8 位 sha1，避免不同聊天撞进同一目录
+    if (cleaned === raw)
+        return cleaned;
+    const hash = createHash('sha1').update(raw).digest('hex').slice(0, 8);
+    return cleaned ? `${cleaned}_${hash}` : `h_${hash}`;
 }
 /** 统一计算某会话在 `.qqbot/msg-history/` 下的目录名（供 session-kind 历史恢复复用同一口径） */
 export function historyPeerDirName(scope, peerId) {
-    return `${scope}_${safeId(peerId)}`;
+    const raw = String(peerId ?? '');
+    if (!raw)
+        return `${scope}_`;
+    return `${scope}_${safeId(raw)}`;
 }
 function dirOf(root, scope, peerId) {
     return join(root, historyPeerDirName(scope, peerId));
