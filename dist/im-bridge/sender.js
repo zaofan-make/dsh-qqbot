@@ -432,6 +432,7 @@ export function createOfficialImSender(opts) {
         satoriId,
         rememberInboundContext,
         getPeerContext,
+        getImService: getIm,
         sendMarkdown,
         sendText,
         sendMarkdownWithKeyboard,

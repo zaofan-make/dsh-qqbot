@@ -73,6 +73,8 @@ import {
   appendMemo as appendContextMemo, clearMemo as clearContextMemo, deleteMemo as deleteContextMemo,
   editMemo as editContextMemo, listMemo as listContextMemo,
 } from './features/context-memo.js';
+import { downloadOfficialImMedia } from './im-bridge/media.js';
+import type { ImServiceLike } from './im-bridge/types.js';
 
 /** 诊断日志路径: 默认关闭; 需要排查时设环境变量 QQBOT_DIAG_FILE 指向日志文件 */
 const DIAG_FILE = process.env.QQBOT_DIAG_FILE || '';
@@ -1317,6 +1319,94 @@ export async function apply(
         }
         return { ok: false, msg: e instanceof Error ? e.message : String(e) };
       }
+    },
+  });
+
+  const downloadImMediaTool = defineTool({
+    name: 'download_im_media',
+    description: '按需下载当前官方 IM 会话（飞书 / Telegram / Discord 等）中的文件、视频、语音或未落盘图片到本地。当消息或聊天记录中出现 `im-media:#seq.index` 引用且需要查看/处理该附件时调用，仅限当前会话、自动缓存复用。',
+    parameters: {
+      ref: { type: 'string', required: true, description: '媒体引用，例如 im-media:#63.1 或 #63.1' },
+      filename: { type: 'string', description: '可选：建议保存的文件名（便于保留后缀）' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean', required: true },
+          ref: { type: 'string', required: true },
+          localPath: { type: 'string' },
+          filename: { type: 'string' },
+          mime: { type: 'string' },
+          bytes: { type: 'number' },
+          cached: { type: 'boolean' },
+          error: { type: 'string' },
+        },
+      },
+      render: (_a, v: {
+        ok: boolean;
+        ref: string;
+        localPath?: string;
+        filename?: string;
+        mime?: string;
+        bytes?: number;
+        cached?: boolean;
+        error?: string;
+      }) => {
+        if (!v.ok) return [{ type: 'text' as const, text: `下载失败 (${v.ref}): ${v.error ?? '未知错误'}` }];
+        const sizeStr = typeof v.bytes === 'number'
+          ? (v.bytes >= 1048576 ? `${(v.bytes / 1048576).toFixed(2)}MB` : v.bytes >= 1024 ? `${(v.bytes / 1024).toFixed(1)}KB` : `${v.bytes}B`)
+          : '';
+        const meta = [v.mime, sizeStr, v.cached ? '命中本地缓存' : '已下载'].filter(Boolean).join(' · ');
+        return [{ type: 'text' as const, text: `本地路径: ${v.localPath}${meta ? `\n(${meta})` : ''}` }];
+      },
+    },
+    async execute(args, exec) {
+      const _sess = findSessionRec(channelOf(exec as never), exec);
+      if (!_sess) {
+        return { ok: false, ref: String(args.ref ?? ''), error: '未找到当前 IM 会话，请先回到原聊天窗口发一条消息激活' };
+      }
+      const { ch, rec } = _sess;
+      const mgrAny = ch.manager as unknown as {
+        config?: ImQQBotConfig & { transport?: string; officialSatoriId?: string };
+        ctx?: unknown;
+      };
+      const cfg = mgrAny.config;
+      if (!cfg || cfg.transport !== 'official-im') {
+        return { ok: false, ref: String(args.ref ?? ''), error: 'download_im_media 仅用于官方 IM 接管会话' };
+      }
+      const senderAny = ch.sender as unknown as {
+        getImService?: () => ImServiceLike | undefined;
+        getPeerContext?: (peerId: string) => { chatKey?: string } | undefined;
+      };
+      const platRef = rec.replyTarget?.platformRef as { chatKey?: string } | undefined;
+      const chatKey = String(
+        platRef?.chatKey
+        || senderAny.getPeerContext?.(rec.peerId)?.chatKey
+        || (cfg.officialSatoriId && rec.peerId ? `${cfg.officialSatoriId}|${rec.peerId}` : ''),
+      ).trim();
+      const imSvc = senderAny.getImService?.()
+        ?? ((rootOf(mgrAny.ctx as never) as { get?: (k: string) => unknown } | undefined)?.get?.('im') as ImServiceLike | undefined);
+      const res = await downloadOfficialImMedia({
+        im: imSvc,
+        chatKey,
+        ref: args.ref,
+        dataRoot: dataRootOf(cfg),
+        filename: args.filename,
+        logger: loggerLike(exec as never),
+        signal: (exec as { signal?: AbortSignal }).signal,
+      });
+      if (!res.ok) return { ok: false, ref: res.ref, error: res.error };
+      return {
+        ok: true,
+        ref: res.ref,
+        localPath: res.localPath,
+        filename: res.filename,
+        mime: res.mime,
+        bytes: res.bytes,
+        cached: res.cached,
+      };
     },
   });
 
@@ -3583,6 +3673,7 @@ const peopleMemoTool = defineTool({
  */
 const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
     { name: 'send_media', tool: sendMediaTool, scope: 'base' },
+    { name: 'download_im_media', tool: downloadImMediaTool, scope: 'base' },
     { name: 'recall_message', tool: recallTool, scope: 'base' },
     { name: 'text_wait', tool: textWaitTool, scope: 'base' },
     { name: 'quote_view', tool: quoteViewTool, scope: 'base' },
@@ -4988,6 +5079,10 @@ function disposerBucketOf(ctx: unknown): Map<string, () => void> {
  * `overrides` 优先是刻意的：用户先按类关掉 10 个群工具，再单独把 group_kick 勾回来，是可预期的。
  */
 export function toolVisible(name: string, scope: ToolScope, config: ImQQBotConfig | undefined): boolean {
+  // 官方 IM 专属按需媒体下载工具：自研 QQ 通道严格不可见，零 token 占用
+  if (name === 'download_im_media' && (config as { transport?: string } | undefined)?.transport !== 'official-im') {
+    return false;
+  }
   const vis = config?.visibility?.tools;
   const ov = vis?.overrides;
   if (ov && typeof ov[name] === 'boolean') return ov[name];

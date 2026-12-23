@@ -51,6 +51,7 @@ export interface OfficialImSender extends QQBotSender {
   readonly satoriId: string;
   rememberInboundContext(env: InboundEnvelope, opts?: { updateLastMessage?: boolean }): void;
   getPeerContext(peerId: string): InboundPeerContext | undefined;
+  getImService(): ImServiceLike | undefined;
 }
 
 const MAX_PEER_CTX = 500;
@@ -533,6 +534,7 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
     satoriId,
     rememberInboundContext,
     getPeerContext,
+    getImService: getIm,
     sendMarkdown,
     sendText,
     sendMarkdownWithKeyboard,

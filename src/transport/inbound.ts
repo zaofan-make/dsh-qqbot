@@ -37,6 +37,7 @@ import { registerMsgIndex } from './msg-index.js';
 import { createValueScorer, appendScoreLog, OTHER_MENTION_PENALTY } from '../features/value-score.js';
 import { getStickerStore, computeDHash } from '../features/sticker-store.js';
 import { lookupImagePath, rememberImagePath } from '../features/image-path-cache.js';
+import { lookupScopedImImagePath, rememberScopedImImagePath } from '../im-bridge/media.js';
 import { aggKeyOf, pendingAggImages, pushAggImage, buildAggregateBlocks, prepareAggregateBlocks } from '../features/image-aggregate.js';
 import {
   currentPeerResetGen,
@@ -507,6 +508,11 @@ export async function handleInbound(
   // ── 图片聚合：把本条消息里**已落地到本地**的图片塞进环形缓冲（issue #40, 2026-11-06）──
   //   放在这里的理由：前面那次预检已经把 URL→本地路径 的缓存填好了，此刻才查得到路径。
   //   这一步**只入缓冲**，不碰消息；真正拼图+注入在"确定要唤醒"之后（见 followup 前那段）。
+  const _imgCtx: ImageResolveContext = {
+    dataRoot: dataRootOf(config),
+    chatKey: resolveOfficialChatKey(msg, config, peerId),
+    logger,
+  };
   try {
     if (config.imageAggregate?.enabled === true) {
       const _dataRoot = dataRootOf(config);
@@ -566,7 +572,7 @@ export async function handleInbound(
         while ((_m = _re.exec(_txt))) {
           const _raw = _m[1]!.trim();
           const _by = String(_h.senderName || _h.senderId || _aggSender);
-          if (/^https?:\/\//i.test(_raw)) _add(resolveImageLocalPath(_raw, _stickerDir), _by);
+          if (/^(?:https?:|im-media:|satori:)/i.test(_raw)) _add(resolveImageLocalPath(_raw, _stickerDir, _imgCtx), _by);
           else _add(_raw, _by);
         }
       }
@@ -584,7 +590,7 @@ export async function handleInbound(
           continue;
         }
         // ② 图库台账反查（表情包/历史图都走这条路）
-        if (_url) _add(resolveImageLocalPath(_url, _stickerDir), _aggSender);
+        if (_url) _add(resolveImageLocalPath(_url, _stickerDir, _imgCtx), _aggSender);
       }
 
       for (const _it of _items) pushAggImage(_aggKey, _it.p, _it.by, _aggMax);
@@ -607,7 +613,7 @@ export async function handleInbound(
         // ⚠️ 2026-10-01: 用**两级解析**（内存缓存 → 图库台账反查）——
         //   台账是落盘的、跨重启/超 TTL 也命中；只查内存缓存的话（TTL 1h），
         //   稍早的图就记不下本地路径了（主人实测：引用的图明明在图库里，却没转成本地路径）。
-        const _lp = resolveImageLocalPath(_url, stickerDirOf(config));
+        const _lp = resolveImageLocalPath(_url, stickerDirOf(config), _imgCtx);
         if (_lp && !_imgs.includes(_lp)) _imgs.push(_lp);
       }
       const _txt = String(msg.content ?? '').trim();
@@ -633,7 +639,7 @@ export async function handleInbound(
     const gidForOwner = String(scope) === 'group' ? String((msg as { groupOpenid?: string }).groupOpenid ?? '') : '';
     try { await resolveOwnerDisplayName(manager as never, ownerOpenidOf, gidForOwner); } catch { /* ignore */ }
   }
-  let agentBody = assembleAgentBody(msg, mwState, scope, logger, downloaded, refEnabled, msgRef, dataRootOf(config), stickerDirOf(config), ownerOpenidOf);
+  let agentBody = assembleAgentBody(msg, mwState, scope, logger, downloaded, refEnabled, msgRef, dataRootOf(config), stickerDirOf(config), ownerOpenidOf, _imgCtx);
 
   if (!agentBody) return;
 
@@ -971,7 +977,7 @@ export async function handleInbound(
             }
             if (!buf || buf.length === 0) {
               // 收藏中间件已经把图落盘了 → 直接读盘算哈希, 省掉重复下载(2026-09-13)
-              const localP = lookupImagePath(firstImg, logger);
+              const localP = resolveImageLocalPath(firstImg, stickerDirOf(config), _imgCtx);
               if (localP) {
                 try { buf = readFileSync(localP); } catch { buf = undefined; }
               }
@@ -999,10 +1005,21 @@ export async function handleInbound(
               //   这条消息就能直接写本地路径, 不用等这次下载, 也不用重复下(2026-09-13)
               if (hit?.id) {
                 const p = store.pathOf(hit.id);
-                if (p) rememberImagePath(firstImg, p);
-                // 台账兜底: 只有 sha1 精确命中才刷新「id → QQ 链接」——
+                if (p) {
+                  if (/^(?:im-media:|satori:)/i.test(firstImg)) {
+                    rememberScopedImImagePath(_imgCtx.dataRoot, _imgCtx.chatKey, firstImg, p, {
+                      stickerId: hit.id,
+                      stickerDir: stickerDirOf(config),
+                    });
+                  } else {
+                    rememberImagePath(firstImg, p);
+                  }
+                }
+                // 台账兜底: 只有 sha1 精确命中且为 http(s) 链接才刷新「id → QQ 链接」——
                 //   dHash 命中的是"看着像"的另一张, 拿它的链接会张冠李戴(保留旧链接更安全)
-                if (hit.id === exactId) recordImageUrl(stickerDirOf(config), hit.id, firstImg);
+                if (hit.id === exactId && /^https?:\/\//i.test(firstImg)) {
+                  recordImageUrl(stickerDirOf(config), hit.id, firstImg);
+                }
               }
             } else {
               logger.warn(`im-qqbot: 图片预检下载失败(跳过判重): ${firstImg.slice(0, 70)}…`);
@@ -1754,6 +1771,7 @@ function assembleAgentBody(
   stickerDir: string,
   /** 白名单第一位的 openid（主人）—— 撞名时附 id 用 */
   ownerOpenid?: string,
+  imgCtx?: ImageResolveContext,
 ): string | null {
   const userContentRaw = buildUserContent(msg, state, logger, dataRoot);
   // 2026-10-01 主人实测「别人 @ 别人怎么没转换成昵称，依然是 id」：
@@ -1773,7 +1791,7 @@ function assembleAgentBody(
   const quotePeerInfo = peerOfMessage(msg as unknown as PeerKeySource);
   const quotePeer = `${quotePeerInfo.scope}:${quotePeerInfo.peerId}`;
   const quote = enrichQuoteFromCache(state.quote, dataRoot, quotePeer);
-  let quotePart = buildQuotePart(quote, stickerDir);
+  let quotePart = buildQuotePart(quote, stickerDir, imgCtx);
   // 引用消息(2026-09-13): SDK 中间件没解析出 quote 时, 自己从 103/msg_elements 提取被引用原文
   if (!quotePart && enableRef) {
     const quoted = extractQuotedContent(msg);
@@ -1801,7 +1819,7 @@ function assembleAgentBody(
         if (_hn) lines.unshift(escapeBlockMarkers(`引用 ${_hn} 的消息：`));
         if (!slim && hit.t) lines.push(escapeBlockMarkers(slimQuoteText(hit.t, 0)));
         for (const p of hit.imgs ?? []) {
-          const line = describeQuoteAttachment({ contentType: 'image/*', url: p }, stickerDir);
+          const line = describeQuoteAttachment({ contentType: 'image/*', url: p }, stickerDir, imgCtx);
           if (line) lines.push(line);
         }
       }
@@ -1842,7 +1860,7 @@ function assembleAgentBody(
   }
   const userMessage = buildUserMessage(userContent, quotePart, msg.senderId, msg.senderName, isGroup, wasMentioned, msgRef, memberNickOf(msg), ownerOpenid, ownerNameOf, ownerNickOf);
 
-  const dynamicCtx = buildDynamicCtx(msg, downloaded);
+  const dynamicCtx = buildDynamicCtx(msg, downloaded, stickerDir, imgCtx);
 
   const base = dynamicCtx ? `${dynamicCtx}${userMessage}` : userMessage;
   // ⚠️ 2026-09-10 去重(主人: "图片链接重复两次"): 聚合/冷却重新派发时, 同一条消息会**既被
@@ -1852,7 +1870,7 @@ function assembleAgentBody(
   const history = (state.history ?? [])
     .filter(h => !h.messageId || h.messageId !== msg.messageId)
     // 省 token: 历史里的 `[图片: <250 字符长链接>]` → 本地路径 / 干脆 `[图片]`
-    .map(h => ({ ...h, content: localizeHistoryImages(String(h.content ?? ''), stickerDir) }));
+    .map(h => ({ ...h, content: localizeHistoryImages(String(h.content ?? ''), stickerDir, imgCtx) }));
   // ★ 2026-11-17：owner 信息往里传 —— 历史行（含插话/聚合派发的历史）也要做撞名检测
   const agentBody = buildAgentBody(base, history, isGroup, wasMentioned, batchDispatch, aggregated, ownerOpenid, ownerNameOf, ownerNickOf);
 
@@ -1992,7 +2010,7 @@ function cleanTextForScore(raw: string): string {
     .replace(/\[消息类型\][^\n]*/g, ' ')
     .replace(/\[关联消息\]/g, ' ')
     .replace(/\[附件\d*\][^\n]*/g, ' ')                 // [附件1] 类型:图片 文件名:… URL:…
-    .replace(/\[图片:\s*https?:\/\/[^\]]*\]/g, ' ')      // [图片: URL]
+    .replace(/\[(?:图片|视频|语音|文件):\s*(?:[^\]\n]*?→\s*)?(?:https?:\/\/|im-media:|satori:)[^\]]*\]/g, ' ') // [图片/媒体: 文件名 → URL|im-media:]
     .replace(/\[表情:\s*[^\]]*\]/g, ' ')
     .replace(/\[当前时间[^\]]*\]/g, ' ')                 // 旧时间行
     .replace(/\[\d{4}-\d{2}-\d{2}[^\]]*\]/g, ' ')        // 新时间行(2026-09-15 起不再带"当前时间"标签)
@@ -2101,7 +2119,11 @@ function enrichQuoteFromCache(q: ResolvedQuote | undefined, dataRoot: string, pe
   return out;
 }
 
-export function buildQuoteBlock(quote: ResolvedQuote | undefined, stickerDir: string): string {
+export function buildQuoteBlock(
+  quote: ResolvedQuote | undefined,
+  stickerDir: string,
+  imgCtx?: ImageResolveContext,
+): string {
   const atts = Array.isArray(quote?.attachments) ? quote.attachments : [];
   const rawText = String(quote?.text ?? quote?.entry?.content ?? '').trim();
   // 2026-10-01: 表情消息（图片表情 / 收藏表情）在 msg_elements 里只给一个 `<faceType=…,ext="base64">` ——
@@ -2121,12 +2143,12 @@ export function buildQuoteBlock(quote: ResolvedQuote | undefined, stickerDir: st
     if (slim) lines.push(escapeBlockMarkers(slim));
   }
   for (const a of atts) {
-    const line = describeQuoteAttachment(a, stickerDir);
+    const line = describeQuoteAttachment(a, stickerDir, imgCtx);
     if (line) lines.push(line);
   }
   // 表情标签 ext 里挖到的图片 URL（图片表情的其它端形态）→ 同样给一行"被引用的图片"
   for (const u of faceImgs) {
-    const line = describeQuoteAttachment({ contentType: 'image/*', url: u }, stickerDir);
+    const line = describeQuoteAttachment({ contentType: 'image/*', url: u }, stickerDir, imgCtx);
     if (line) lines.push(line);
   }
   if (lines.length === 0) return '';
@@ -2153,8 +2175,12 @@ export function buildQuoteBlock(quote: ResolvedQuote | undefined, stickerDir: st
  * Layer 2 成品：引用块 + 紧随其后的 `[当前]`（短标记见 markers.ts）。
  * ⚠️ 历史行请用 {@link buildQuoteBlock} —— 那边不该出现 `[当前]` 标记。
  */
-export function buildQuotePart(quote: ResolvedQuote | undefined, stickerDir: string): string {
-  const blk = buildQuoteBlock(quote, stickerDir);
+export function buildQuotePart(
+  quote: ResolvedQuote | undefined,
+  stickerDir: string,
+  imgCtx?: ImageResolveContext,
+): string {
+  const blk = buildQuoteBlock(quote, stickerDir, imgCtx);
   // ⚠️ 2026-10-01：`[当前]` 由 Layer 5 统一输出 —— 引用块与正文都属于当前消息，
   //   引用块自己再带一个会让 `[当前]` 重复、引用块看起来"在当前消息之外"（主人实测）。
   return blk ? `${blk}\n` : '';
@@ -2170,6 +2196,7 @@ function isPlaceholderQuoteText(t: string): boolean {
 function describeQuoteAttachment(
   a: { contentType?: string; url?: string; filename?: string; asrText?: string },
   stickerDir: string,
+  imgCtx?: ImageResolveContext,
 ): string {
   const ct = String(a?.contentType ?? '').toLowerCase();
   const name = String(a?.filename ?? '').trim();
@@ -2184,13 +2211,33 @@ function describeQuoteAttachment(
     return asr ? `🎵 被引用的语音转写: ${asr}` : `🎵 被引用的语音${name ? ': ' + name : ''}`;
   }
   if (isImg) {
-    // 与历史图片瘦身同一条解析链(缓存 → 图库台账 → 当前真实路径); 命中就给本地路径, 否则保留 QQ 原链
-    const local = url ? resolveImageLocalPath(url, stickerDir) : undefined;
+    // 与历史图片瘦身同一条解析链(缓存 → 图库台账 → 当前真实路径); 命中就给本地路径, 否则保留原链
+    const local = url ? resolveImageLocalPath(url, stickerDir, imgCtx) : undefined;
     const target = local ?? url;
     return target ? `📷 被引用的图片: ${target}` : `📷 被引用的图片${name ? ': ' + name : ''}`;
   }
   if (isVideo) return `🎬 被引用的视频${name ? ': ' + name : ''}${url ? ' → ' + url : ''}`;
   return `📎 被引用的文件${name ? ': ' + name : ''}${url ? ' → ' + url : ''}`;
+}
+
+export interface ImageResolveContext {
+  dataRoot?: string;
+  chatKey?: string;
+  logger?: Logger;
+}
+
+function resolveOfficialChatKey(
+  msg: ProcessedMessage,
+  config: ImQQBotConfig,
+  peerId: string,
+): string | undefined {
+  const pr = (msg as { platformRef?: { chatKey?: string } }).platformRef;
+  if (pr && typeof pr.chatKey === 'string' && pr.chatKey.trim()) return pr.chatKey.trim();
+  const cfg = config as ImQQBotConfig & { transport?: string; officialSatoriId?: string };
+  if (cfg.transport === 'official-im' && cfg.officialSatoriId && peerId) {
+    return `${cfg.officialSatoriId}|${peerId}`;
+  }
+  return undefined;
 }
 
 /**
@@ -2202,13 +2249,20 @@ const QUOTE_KEEP = 60;
 
 /**
  * 历史里的图片行瘦身(2026-09-13 主人要求"把省 token 做到极致"):
- *   历史中每条图片都是 `[图片: https://multimedia…fileid=…&rkey=…]`(≈250 字符!) —— 群聊图一多就是纯浪费。
- *   现在改成: ①能定位到本地文件 → `[图片: <本地路径>]`(≈60 字符, 还能真去看图)
- *             ②定位不到 → 直接 `[图片]`(4 字符, 反正也读不了那张过期链接)
- *   解析链: image-path-cache(URL→路径) → 台账反查 id → 图库当前真实路径(搬层也对)。
+ *   - 官方 IM 短引用（`im-media:#seq.idx` / `satori:`）：**必须绑定当前会话 chatKey + dataRoot**，
+ *     仅走 `lookupScopedImImagePath`（内存 + 实例隔离持久索引），归属缺失或不符时 fail-closed 返回 undefined；
+ *   - QQ HTTP(S) 图片链接：保持原链 `image-path-cache` → `image-url-ledger` → 图库当前真实路径。
  */
-function resolveImageLocalPath(url: string, stickerDir: string): string | undefined {
-  const cached = lookupImagePath(url);
+function resolveImageLocalPath(
+  url: string,
+  stickerDir: string,
+  imgCtx?: ImageResolveContext,
+): string | undefined {
+  if (/^(?:im-media:|satori:)/i.test(url)) {
+    if (!imgCtx?.chatKey || !imgCtx?.dataRoot) return undefined;
+    return lookupScopedImImagePath(imgCtx.dataRoot, imgCtx.chatKey, url, imgCtx.logger, stickerDir);
+  }
+  const cached = lookupImagePath(url, imgCtx?.logger);
   if (cached) return cached;
   try {
     const id = lookupStickerIdByUrl(stickerDir, url);
@@ -2220,12 +2274,16 @@ function resolveImageLocalPath(url: string, stickerDir: string): string | undefi
   return undefined;
 }
 
-function localizeHistoryImages(text: string, stickerDir: string): string {
+function localizeHistoryImages(
+  text: string,
+  stickerDir: string,
+  imgCtx?: ImageResolveContext,
+): string {
   if (!text || text.indexOf('[图片') < 0) return text;
-  return text.replace(/\[图片:\s*(https?:\/\/[^\]\s]+)\]/g, (_m, url: string) => {
-    const p = resolveImageLocalPath(url, stickerDir);
+  return text.replace(/\[图片:\s*((?:https?:\/\/|im-media:|satori:)[^\]\s]+)\]/g, (_m, url: string) => {
+    const p = resolveImageLocalPath(url, stickerDir, imgCtx);
     // 2026-09-24 改进(主人反馈: 历史里的图片只剩 [图片]、AI 完全读不到图):
-    //   找不到本地图库对应时，**保留 QQ 的原始 URL** —— 宁可多花点 token，也别让模型对着 4 个字干瞪眼。
+    //   找不到本地图库对应时，**保留原始 URL / im-media:#seq.index** —— 宁可多花点 token，也别让模型对着 4 个字干瞪眼。
     //   （本地命中仍然优先，那是省 token 的正常路径。）
     return p ? `[图片: ${p}]` : `[图片: ${url}]`;
   });
@@ -2668,7 +2726,12 @@ export function buildUserMessage(
 /**
  * Layer 4: 媒体元数据上下文
  */
-function buildDynamicCtx(msg: ProcessedMessage, downloaded: DownloadedFile[]): string {
+function buildDynamicCtx(
+  msg: ProcessedMessage,
+  downloaded: DownloadedFile[],
+  stickerDir = '',
+  imgCtx?: ImageResolveContext,
+): string {
   const lines: string[] = [];
 
   if (!msg.attachments || msg.attachments.length === 0) return '';
@@ -2705,7 +2768,7 @@ function buildDynamicCtx(msg: ProcessedMessage, downloaded: DownloadedFile[]): s
     //   ② URL 那串 fileid/rkey 很长, 换成本地路径 token 也短。
     //   没落盘(采集关闭 / 下载失败 / 超预算还没回来) → 老老实实回退原始 URL。
     //   2026-12-22（官方 IM P1）：语音/视频若已由上游媒体落盘器写入 downloadedFiles，同样优先给本地路径。
-    const localImg = kind === 'image' ? lookupImagePath(att.url) : undefined;
+    const localImg = kind === 'image' ? resolveImageLocalPath(att.url, stickerDir, imgCtx) : undefined;
     const localMedia = kind !== 'image'
       ? (downloaded.find((x) => x.downloaded !== false && x.url && x.url === att.url)
         ?? downloaded.find((x) => x.downloaded !== false && !x.url && x.filename === att.filename))?.displayPath

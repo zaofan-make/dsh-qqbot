@@ -19,7 +19,7 @@ import { handleInbound } from '../transport/inbound.js';
 import { stripLeadingMentions } from '../shared/mention-clean.js';
 import { peerOfMessage } from '../shared/peer-key.js';
 import { clearPendingSilent as clearSharedPendingSilent, clearPendingSilentByRoot, enqueuePendingSilent as enqueueSharedPendingSilent, formatPendingSilentLine, } from '../features/pending-silent.js';
-import { materializeOfficialMedia } from './media.js';
+import { canReadOfficialMedia, materializeOfficialMedia } from './media.js';
 import { getOfficialPlatformProfile, } from './types.js';
 /** 非 QQ 平台跳过 QQ 专属指令（如腾讯指令面板 `/panel`） */
 const QQ_ONLY_COMMANDS = new Set(['panel', '指令面板']);
@@ -283,8 +283,9 @@ export function createOfficialImPipeline(opts) {
         };
         const peerKey = `${env.scope}:${env.peerId}`;
         const sessionKey = manager.sessionKeyForPeer(env.scope, env.peerId);
-        // 1. 本地落盘官方 IM 入站媒体（图片 → StickerStore / 受控附件 + image-path-cache；文件 → downloadedFiles）
-        //    未 @ 群聊且将被 @ 门控拦截时，提前跳过大文件/非必要媒体拉取（若后续 onInbound 扩展 forceWake 再惰性补拉）
+        // 1. 本地落盘官方 IM 入站媒体：
+        //    - 图片：保持与 QQ 一致的默认行为（收藏/聚合或触发会话时落盘，未 @ 群聊且未开收藏/聚合时跳过）；
+        //    - 非图片（文件/视频/语音）：官方 dsh-im 通道默认 0 字节按需懒加载，仅暴露 im-media:#seq.index，AI 需要时调 download_im_media。
         const isUnmentionedGroup = env.scope === 'group' && config.requireMention !== false && !env.wasMentioned;
         const needPreGateImage = Boolean(config.sticker?.collectEnabled || config.imageAggregate?.enabled);
         const skippedNonImagePreGate = isUnmentionedGroup;
@@ -372,11 +373,15 @@ export function createOfficialImPipeline(opts) {
                     outcome = { handled: true, reason: 'group-unmentioned' };
                     return;
                 }
-                // 若此前因未 @ 跳过了媒体下载、但被 onInbound 扩展 forceWake 放行，此处惰性补拉完整媒体
-                if (forceWake && (skippedNonImagePreGate || skippedImagePreGate) && env.media.length > 0) {
+                // 若此前因未 @ 跳过了图片下载（或无 readFile / 自带 data: 内联载荷的非图片）、但被 onInbound 扩展 forceWake 放行，此处惰性补拉
+                const canReadMedia = canReadOfficialMedia(env, getIm());
+                const hasInlineNonImageFallback = env.media.some((m) => m.kind !== 'image' && (!canReadMedia || /^data:/i.test(String(m.src ?? '').trim())));
+                const needLazyImage = skippedImagePreGate && env.media.some((m) => m.kind === 'image');
+                const needLazyNonImage = skippedNonImagePreGate && hasInlineNonImageFallback;
+                if (forceWake && (needLazyImage || needLazyNonImage)) {
                     const lazyMedia = await materializeOfficialMedia(env, getIm(), config, logger, {
-                        skipImageDownload: !skippedImagePreGate,
-                        skipNonImageDownload: !skippedNonImagePreGate,
+                        skipImageDownload: !needLazyImage,
+                        skipNonImageDownload: !needLazyNonImage,
                     });
                     if (disposed) {
                         outcome = { handled: false, reason: 'disposed' };

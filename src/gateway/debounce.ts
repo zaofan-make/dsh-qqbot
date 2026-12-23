@@ -38,6 +38,7 @@ import { existsSync } from 'node:fs';
 import { resolveInterjectOwner } from '../session/interject-owner.js';
 import { getHistoryStore, historyGroupKey, clearGroupHistory } from '../features/history-store.js';
 import { lookupImagePath } from '../features/image-path-cache.js';
+import { lookupScopedImImagePath } from '../im-bridge/media.js';
 import { aggKeyOf, pushAggImage } from '../features/image-aggregate.js';
 import { onPeerReset } from '../features/pending-silent.js';
 import { applyInjectRules } from '../transport/inject-rules.js';
@@ -288,8 +289,25 @@ function voiceTextOf(processed: unknown): string {
   return parts.join(' / ');
 }
 
+function resolveInterjectImagePath(
+  url: string,
+  dataRoot?: string,
+  chatKey?: string,
+  stickerDir?: string,
+): string | undefined {
+  if (!url) return undefined;
+  if (/^(?:im-media:|satori:)/i.test(url)) {
+    return chatKey && dataRoot ? lookupScopedImImagePath(dataRoot, chatKey, url, undefined, stickerDir) : undefined;
+  }
+  return lookupImagePath(url);
+}
+
 /** 附件摘要: 图片优先给本地路径(收藏中间件已落盘, 省 token 且 AI 能直接读盘) */
-function attachmentNote(atts: unknown, processed: unknown): string {
+function attachmentNote(
+  atts: unknown,
+  processed: unknown,
+  imgCtx?: { dataRoot?: string; chatKey?: string; stickerDir?: string },
+): string {
   if (!Array.isArray(atts) || atts.length === 0) return '';
   const out: string[] = [];
   for (const raw of atts) {
@@ -306,7 +324,7 @@ function attachmentNote(atts: unknown, processed: unknown): string {
     const t = String(a?.content_type ?? a?.contentType ?? a?.type ?? '');
     const url = String(a?.url ?? '');
     if (t.includes('image')) {
-      const local = url ? lookupImagePath(url) : undefined;
+      const local = url ? resolveInterjectImagePath(url, imgCtx?.dataRoot, imgCtx?.chatKey, imgCtx?.stickerDir) : undefined;
       out.push(`[图片: ${local ?? (url || '（无链接）')}]`);
     } else if (t === 'voice' || t.includes('audio')) {
       const vt = voiceTextOf(processed);
@@ -338,11 +356,16 @@ function buildInterjectText(
   note: string,
   quoteByMsg?: Map<string, unknown>,
   stickerDir: string = '',
+  dataRoot?: string,
 ): string {
   const lines: string[] = [];
   for (const e of entries) {
-    const m = e.msg as { content?: unknown; senderName?: unknown; senderId?: unknown; attachments?: unknown; messageId?: unknown };
-    const atts = attachmentNote(m.attachments, e.processed);
+    const m = e.msg as {
+      content?: unknown; senderName?: unknown; senderId?: unknown;
+      attachments?: unknown; messageId?: unknown; platformRef?: { chatKey?: string };
+    };
+    const chatKey = String(m.platformRef?.chatKey ?? '').trim() || undefined;
+    const atts = attachmentNote(m.attachments, e.processed, { dataRoot, chatKey, stickerDir });
     const body = [String(m.content ?? '').trim(), atts].filter(Boolean).join(' ') || '(无文字内容)';
     // 引用块（有才拼；超长截断交给 buildQuotePart 内部逻辑）
     let quotePart = '';
@@ -350,7 +373,7 @@ function buildInterjectText(
     const q = mid && quoteByMsg ? quoteByMsg.get(mid) : undefined;
     if (q) {
       try {
-        quotePart = buildQuotePart(q as never, stickerDir);
+        quotePart = buildQuotePart(q as never, stickerDir, { dataRoot, chatKey });
         // 插话是"即时补料"，引用太长会白吃 token ⇒ 超过 400 字就截断并提示用 quote_view
         if (quotePart.length > 400) {
           quotePart = quotePart.slice(0, 400) + '\n…（引用过长已截断）\n[/引]\n';
@@ -386,7 +409,7 @@ function interjectBatch(
   // 逐次缩短提示(2026-10-09): 本回合第 n 次插话就用第 n 档; 注入成功后才 +1（失败回落排队，不算插过）
   const seq = Number(rec.interjectSeq) || 0;
   // ★ 2026-11-02：把窗口上按 messageId 存的引用一起带上（否则插话里"这条"指代不明）
-  let text = buildInterjectText(entries, interjectNoteFor(seq, (rec as { sessionId?: string }).sessionId), quoteByMsg, stickerDir);
+  let text = buildInterjectText(entries, interjectNoteFor(seq, (rec as { sessionId?: string }).sessionId), quoteByMsg, stickerDir, agg?.dataRoot);
   if (!text) return false;
   // 自定义小提醒：插话这条路径原本完全绕过了 handleInbound，规则不会生效（主人实测发现）。
   // 这里补跑一遍，拿"这一批最后一条消息"当判定样本（够用：规则看的是图片/链接/关键词）。
@@ -403,20 +426,24 @@ function interjectBatch(
   try {
     if (agg?.enabled) {
       for (const e of entries) {
-        const m = e.msg as { kind?: string; peerId?: string; groupOpenid?: string; senderId?: string; senderName?: string; attachments?: unknown };
+        const m = e.msg as {
+          kind?: string; peerId?: string; groupOpenid?: string; senderId?: string; senderName?: string;
+          attachments?: unknown; platformRef?: { chatKey?: string };
+        };
         const pInfo = peerOfMessage(m);
         const key = aggKeyOf(agg.dataRoot, pInfo.scope, pInfo.peerId);
         const by = String(m.senderName || m.senderId || '某人');
+        const chatKey = String(m.platformRef?.chatKey ?? '').trim() || undefined;
         const atts = Array.isArray(m.attachments) ? m.attachments : [];
         for (const raw of atts) {
           const a = raw as { content_type?: unknown; contentType?: unknown; type?: unknown; url?: unknown };
           const t = String(a?.content_type ?? a?.contentType ?? a?.type ?? '');
           if (!t.includes('image')) continue;
           const url = String(a?.url ?? '');
-          let p = url ? lookupImagePath(url) : undefined;
+          let p = url ? resolveInterjectImagePath(url, agg.dataRoot, chatKey, stickerDir) : undefined;
           // 兜底：缓存没命中时，从「附件摘要」同款逻辑再解析一次（那条路会走图库台账反查）
           if (!p) {
-            const note = attachmentNote([raw], e.processed);
+            const note = attachmentNote([raw], e.processed, { dataRoot: agg.dataRoot, chatKey, stickerDir });
             const mm = /\[图片:\s*([^\]]+)\]/.exec(note);
             const cand = mm?.[1]?.trim();
             if (cand && /[\\/]/.test(cand)) p = cand;
