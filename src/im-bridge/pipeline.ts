@@ -429,6 +429,8 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
       state: {
         // 从 Step 1 就初始化 mention，确保 onInbound 扩展（Step 3）与 mediaHistoryMw（Step 4）都能准确读到 @ 状态
         mention: { wasMentioned: env.wasMentioned },
+        // 只读按实例缓存查名：供 @昵称 替换与主人撞名检测兜底，绝不污染 group-members.jsonl 发言台账
+        nameLookup: (id: string) => nameResolver.lookupUserName(id),
         ...(env.quote ? {
           quote: {
             refKey: env.quote.key,

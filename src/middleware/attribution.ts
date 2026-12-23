@@ -180,10 +180,10 @@ export function historyRecorder(config: ImQQBotConfig, logger: Logger) {
         appendMsgHistory(kind as 'group' | 'c2c', peerId, {
           id: String(msg.messageId ?? ''),
           s: String(msg.senderId ?? ''),
-          // C2C 昵称在这里补一次解析：原本在 handleInbound 后面才做，历史会拿 openid 当昵称。
+          // 优先使用入站已解析到的 senderName；C2C 缺失时再回退历史台账，避免旧昵称压过新名称
           n: String(
-            (kind === 'c2c' ? c2cNameOf(dataRootOf(config), String(msg.senderId ?? '')) : '')
-            || msg.senderName
+            msg.senderName
+            || (kind === 'c2c' ? c2cNameOf(dataRootOf(config), String(msg.senderId ?? '')) : '')
             || msg.senderId
             || '',
           ),

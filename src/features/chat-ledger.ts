@@ -667,11 +667,16 @@ export function lookupGroupMemberName(dataDir: string, gid: string, mid: string)
  *   · @**我自己**的标记早被 `replaceBotMention` 换成了 `@bot`，这里不会再碰到。
  *   · 只在群聊（有 gid）生效；查不到台账就不动（宁可留 id 也别瞎猜）。
  */
-export function resolveMentionNames(text: string, dataDir: string, gid?: string): string {
+export function resolveMentionNames(
+  text: string,
+  dataDir: string,
+  gid?: string,
+  fallbackLookup?: (id: string) => string | undefined,
+): string {
   const s = String(text ?? '');
   if (!s || s.indexOf('<@') < 0 || !gid) return s;
   return s.replace(/<@!?([A-Za-z0-9_-]{6,})>/g, (_all, id: string) => {
-    const nm = lookupGroupMemberName(dataDir, gid, id);
+    const nm = lookupGroupMemberName(dataDir, gid, id) || fallbackLookup?.(id);
     return nm ? `@${nm}` : `@${id.slice(0, 6)}`;
   });
 }

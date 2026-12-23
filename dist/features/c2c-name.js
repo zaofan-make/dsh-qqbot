@@ -26,24 +26,18 @@
  */
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-/** 台账缓存（按文件 mtime+size 失效，避免每条私聊都全量解析） */
-let cache = null;
-function ledgerPath(dataRoot) {
-    return join(dataRoot, '表情包', 'group-members.jsonl');
-}
-/** openid → 昵称（台账里同名多条时取后出现的那个）。查不到返回空串。 */
-export function c2cNameOf(dataRoot, openid) {
+/** 台账缓存（按文件路径分槽 + mtime+size 失效，避免多实例相互驱逐缓存） */
+const cacheByFile = new Map();
+const MAX_CACHED_FILES = 16;
+function readLedgerNameByFile(file, openid) {
     const id = String(openid ?? '').trim();
-    const root = String(dataRoot ?? '').trim();
-    if (!id || !root)
-        return '';
-    const file = ledgerPath(root);
-    if (!existsSync(file))
+    if (!id || !file || !existsSync(file))
         return '';
     try {
         const st = statSync(file);
-        const key = `${root}|${st.mtimeMs}|${st.size}`;
-        if (!cache || cache.key !== key) {
+        const key = `${st.mtimeMs}|${st.size}`;
+        let hit = cacheByFile.get(file);
+        if (!hit || hit.key !== key) {
             const map = new Map();
             const text = readFileSync(file, 'utf8');
             for (const line of text.split('\n')) {
@@ -60,12 +54,34 @@ export function c2cNameOf(dataRoot, openid) {
                 }
                 catch { /* 坏行跳过 */ }
             }
-            cache = { key, map };
+            hit = { key, map };
+            cacheByFile.delete(file);
+            cacheByFile.set(file, hit);
+            while (cacheByFile.size > MAX_CACHED_FILES) {
+                const oldest = cacheByFile.keys().next().value;
+                if (oldest === undefined)
+                    break;
+                cacheByFile.delete(oldest);
+            }
         }
-        return cache.map.get(id) ?? '';
+        return hit.map.get(id) ?? '';
     }
     catch {
         return '';
     }
+}
+/** 从指定表情包目录的 group-members.jsonl 反查 openid → 昵称（支持自定义 stickerDir）。查不到返回空串。 */
+export function c2cNameFromStickerDir(stickerDir, openid) {
+    const dir = String(stickerDir ?? '').trim();
+    if (!dir)
+        return '';
+    return readLedgerNameByFile(join(dir, 'group-members.jsonl'), openid);
+}
+/** openid → 昵称（台账里同名多条时取后出现的那个）。查不到返回空串。 */
+export function c2cNameOf(dataRoot, openid) {
+    const root = String(dataRoot ?? '').trim();
+    if (!root)
+        return '';
+    return c2cNameFromStickerDir(join(root, '表情包'), openid);
 }
 //# sourceMappingURL=c2c-name.js.map

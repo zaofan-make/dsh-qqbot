@@ -1,5 +1,5 @@
 import type { Logger } from '../types.js';
-import type { ImCoreBotLike, ImServiceLike, InboundEnvelope } from './types.js';
+import { type ImCoreBotLike, type ImServiceLike, type InboundEnvelope } from './types.js';
 export interface NameProviderCallContext {
     platform: string;
     satoriId: string;
@@ -39,6 +39,8 @@ export interface OfficialNameResolverOptions {
     logger: Logger;
     /** 单条入站等待解析的最长阻塞时间（ms，默认 1500ms；超时后后台继续落缓存不阻塞消息） */
     resolveTimeoutMs?: number;
+    /** 内部单次远端调用超时（ms，默认 5000ms；主要供测试覆写） */
+    fetchTimeoutMs?: number;
 }
 export interface OfficialNameResolver {
     /** 充实入站信封的 senderName、platformRef.chatName 与 quote.senderName，并免费收割 @mentions 名单 */
@@ -48,7 +50,7 @@ export interface OfficialNameResolver {
     /** 同步查本地缓存的聊天/群名（不发起网络请求） */
     lookupChatName(chatId: string): string | undefined;
     /** 手动写入/更新用户显示名（供外部命令或测试使用） */
-    rememberUserName(userId: string, name: string, gid?: string): void;
+    rememberUserName(userId: string, name: string): void;
     /** 手动写入/更新聊天显示名 */
     rememberChatName(chatId: string, name: string): void;
     /** 释放定时器、中止在途请求并立即落盘缓存 */
@@ -58,6 +60,8 @@ export interface OfficialNameResolver {
 export declare function sanitizeResolvedName(raw: unknown, excludeId?: string): string | undefined;
 /** 注册或覆盖某官方 IM 平台的名称解析转换口（供未来新平台适配器热插拔接入） */
 export declare function registerOfficialNameProvider(platform: string, provider: OfficialNameProvider): void;
+/** 注销自定义平台名称解析转换口（若是内置平台则恢复默认实现；供扩展卸载与测试清理用） */
+export declare function unregisterOfficialNameProvider(platform: string): void;
 /** 查询平台对应的名称解析转换口（使用 hasOwnProperty 免疫原型污染） */
 export declare function getOfficialNameProvider(platform: string): OfficialNameProvider;
 export declare function createOfficialNameResolver(opts: OfficialNameResolverOptions): OfficialNameResolver;

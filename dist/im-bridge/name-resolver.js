@@ -4,28 +4,29 @@
  * 解决飞书等平台入站事件仅带 `open_id`（不带发送者昵称与群名），同时为未来接入
  * Telegram / Discord / Slack / 钉钉 / 企业微信等任意官方连接器预留统一扩展席位：
  *
- * 解析优先级（从零成本到平台接口，全链路有界等待 + 单飞去重 + 分级冷却 + 持久化缓存）：
+ * 解析优先级（从零成本到平台接口，全链路有界等待 + 单飞去重 + 分级冷却 + 按账号隔离持久化缓存）：
  *   1. 事件自带：`env.senderName` / `env.platformRef.chatName` / `env.quote.senderName`；
- *   2. 零成本收割：每次入站自动从 `@mentions`（含 `mentions.users` 与 `<at id name>`）免费收割 `userId → name`；
- *   3. 实例隔离持久化缓存：`<dataRoot>/.qqbot/im-name-cache.json` + 既有 `group-members.jsonl`（跨群与私聊互通，重启秒命中）；
+ *   2. 零成本收割：每次入站自动从 `@mentions`（含 `mentions.users` 与 `<at id name>`，过滤机器人自身 ID）免费收割 `userId → name`；
+ *   3. 按账号隔离持久化缓存：`<dataRoot>/.qqbot/im-name-cache-<slug>.json` + 既有 `stickerDir/group-members.jsonl` 只读兜底（跨群与私聊互通，不污染发言台账）；
  *   4. DSH 官方跨平台标准接口：`ctx.im.members(chatKey)`（飞书/TG/Discord/Slack 等只要适配器实现 `members()` 即零配置全通用），
- *      一次拉取整群成员并反哺 `group-members.jsonl` 与私聊查询；
+ *      一次拉取整群成员进入本账号名称缓存（同时反哺私聊与 `@昵称` 替换）；
  *   5. 平台可插拔转换口（`PLATFORM_NAME_PROVIDERS` / `registerOfficialNameProvider`）：
- *      - `lark` / `feishu`：`bot.api.getChat(chatId)` 取真实群名（仅需默认 `im:chat:read`）；
- *        `bot.internal.contact.user.get(openId)` 作纯私聊/无群权限时的通讯录兜底（无权限自动 30 分钟冷却，绝不刷屏）；
+ *      - `lark` / `feishu`：`bot.api.getChat(chatId)` 取真实群名（基础权限 `im:chat:readonly` 或 `im:chat:read`）；
+ *        `bot.internal.contact.user.get(openId)` 作纯私聊/无群权限时的通讯录兜底（应用级缺权限 30 分钟冷却，单群/单人拒绝仅资源级冷却绝不误杀其他会话）；
  *      - `telegram` / `discord` / `slack` / `dingtalk` / `wecom` / 未知新平台：
  *        自动走标准 `im.chat(chatKey)` + `bot.getUser / getGuildMember / getChat / getChannel / getGuild` 鸭子类型探针，
  *        后续接入新适配器只需按需在 `PLATFORM_NAME_PROVIDERS` 补声明或调用 `registerOfficialNameProvider()`。
  */
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve as resolvePath } from 'node:path';
-import { c2cNameOf } from '../features/c2c-name.js';
-import { appendGroupMember } from '../features/chat-ledger.js';
+import { c2cNameFromStickerDir } from '../features/c2c-name.js';
 import { writeTextAtomic } from '../shared/debounced-json.js';
 import { cleanInboundText } from '../shared/mention-clean.js';
-const NAME_CACHE_FILE = 'im-name-cache.json';
+import { formatOfficialDataSubdir, } from './types.js';
 const MAX_CACHED_USERS = 2000;
 const MAX_CACHED_CHATS = 500;
+const MAX_COOLDOWN_ENTRIES = 2000;
 const MAX_NAME_CODEPOINTS = 64;
 const DEFAULT_RESOLVE_TIMEOUT_MS = 1500;
 const ROSTER_FETCH_TIMEOUT_MS = 5000;
@@ -50,22 +51,59 @@ export function sanitizeResolvedName(raw, excludeId) {
     const clipped = Array.from(cleaned).slice(0, MAX_NAME_CODEPOINTS).join('').trim();
     return clipped || undefined;
 }
-function isPermissionOrUnavailableError(err) {
+/**
+ * 精准区分「应用/适配器级全局缺权限」与「单群/单人资源级拒绝」：
+ * - `app-permission`：应用未开通对应 OpenAPI scope（如飞书 99991672/99991668/99991663）或适配器根本无该接口 → 触发 bot 级 30m 冷却；
+ * - `resource-denied`：单个外部群（飞书 232033，注意其报错文案本身含 "scope" 字样！）、单人不在通讯录授权范围（飞书 41050）、
+ *   单资源 230027 或普通 HTTP 403 → **仅冷却该群/该用户**，绝不误锁同 bot 下其他正常群/用户！
+ * - `transient`：超时/网络抖动/5xx/限流 → 资源级 2m 冷却。
+ */
+function classifyNameError(err) {
     const msg = String(err instanceof Error ? err.message : err ?? '').toLowerCase();
-    const code = err?.code
+    const rawCode = err?.code
         ?? err?.status;
-    if (code === 403 || code === 99991672 || code === 99991668 || code === 99991663 || code === 230027) {
-        return true;
+    const numCode = typeof rawCode === 'number' ? rawCode : (typeof rawCode === 'string' && /^\d+$/.test(rawCode) ? Number(rawCode) : undefined);
+    // 1. 先判明确的单群/单人资源级错误码（飞书 232033 外部群报错文案含 "scope"，必须优先拦截！）
+    if (numCode === 232033 || numCode === 41050 || numCode === 230027) {
+        return 'resource-denied';
     }
-    return (msg.includes('permission')
-        || msg.includes('forbidden')
-        || msg.includes('99991672')
+    if (msg.includes('232033') || msg.includes('41050') || msg.includes('230027')) {
+        return 'resource-denied';
+    }
+    // 2. 应用级缺 scope / 适配器不支持（确认是全 bot 级失败）
+    if (numCode === 99991672 || numCode === 99991668 || numCode === 99991663) {
+        return 'app-permission';
+    }
+    if (msg.includes('99991672')
         || msg.includes('99991668')
-        || msg.includes('scope')
-        || msg.includes('unavailable')
+        || msg.includes('99991663')
+        || msg.includes('one of the following scopes is required')
         || msg.includes('cannot list the members')
+        || msg.includes('method not supported')
+        || msg.includes('not implemented')
+        || msg.includes('unavailable')) {
+        return 'app-permission';
+    }
+    // 3. 通用 403 / forbidden / permission / access denied / not authorized：默认按单资源拒绝处理，避免误伤其他会话
+    if (numCode === 403
+        || msg.includes('forbidden')
+        || msg.includes('permission')
         || msg.includes('access denied')
-        || msg.includes('not authorized'));
+        || msg.includes('not authorized')
+        || msg.includes('unauthorized')) {
+        return 'resource-denied';
+    }
+    return 'transient';
+}
+function throwIfLarkErrorPayload(res) {
+    if (!res || typeof res !== 'object')
+        return;
+    const r = res;
+    if (typeof r.code === 'number' && r.code !== 0) {
+        const err = new Error(String(r.msg || r.message || `lark api error ${r.code}`));
+        err.code = r.code;
+        throw err;
+    }
 }
 /** 通用鸭子类型单用户探针（兼容 Satori / im-core 未来 Telegram / Discord / Slack 等适配器） */
 async function probeGenericUserName(ctx, userId) {
@@ -123,7 +161,8 @@ const LARK_NAME_PROVIDER = {
         const api = ctx.bot?.api;
         if (typeof api?.getChat === 'function') {
             const res = await api.getChat(chatId, undefined, ctx.signal);
-            const name = sanitizeResolvedName(res?.name, chatId);
+            throwIfLarkErrorPayload(res);
+            const name = sanitizeResolvedName(res?.data?.name ?? res?.name, chatId);
             if (name)
                 return name;
         }
@@ -136,6 +175,7 @@ const LARK_NAME_PROVIDER = {
         const getUser = userApi?.get;
         if (typeof getUser === 'function') {
             const res = await getUser.call(userApi, userId, { user_id_type: 'open_id' });
+            throwIfLarkErrorPayload(res);
             const u = res?.data?.user ?? res?.user;
             const name = sanitizeResolvedName(u?.name || u?.nickname || u?.en_name, userId);
             if (name)
@@ -146,20 +186,14 @@ const LARK_NAME_PROVIDER = {
     permissionHint: {
         members: '在飞书开放平台开启 `im:chat:readonly` 或 `im:chat.members:read` 权限并发布版本后，可自动获取全部群成员姓名（同时反哺私聊）',
         user: '若需在未共群的纯私聊中自动显示飞书用户名，可在开放平台额外开启 `contact:user.base:readonly` 权限',
-        chat: '在飞书开放平台开启 `im:chat:read` 权限后，可自动获取真实群名称',
+        chat: '在飞书开放平台开启 `im:chat:readonly`（基础权限）或 `im:chat:read` 权限后，可自动获取真实群名称',
     },
 };
 const GENERIC_STANDARD_PROVIDER = {
     fetchUserName: probeGenericUserName,
     fetchChatName: probeGenericChatName,
 };
-/**
- * 多平台名称解析转换口注册表：
- * - `lark` / `feishu`：原生接入 `bot.api.getChat` 与 `bot.internal.contact.user.get`；
- * - `telegram` / `discord` / `slack` / `dingtalk` / `wecom`：预留独立席位并复用标准 `im.members` + 通用探针；
- * - 任意未知新平台自动回退 `GENERIC_STANDARD_PROVIDER`；也可通过 `registerOfficialNameProvider()` 动态扩展。
- */
-const PLATFORM_NAME_PROVIDERS = {
+const BUILTIN_PROVIDERS = {
     lark: LARK_NAME_PROVIDER,
     feishu: LARK_NAME_PROVIDER,
     telegram: GENERIC_STANDARD_PROVIDER,
@@ -168,12 +202,31 @@ const PLATFORM_NAME_PROVIDERS = {
     dingtalk: GENERIC_STANDARD_PROVIDER,
     wecom: GENERIC_STANDARD_PROVIDER,
 };
+/**
+ * 多平台名称解析转换口注册表：
+ * - `lark` / `feishu`：原生接入 `bot.api.getChat` 与 `bot.internal.contact.user.get`；
+ * - `telegram` / `discord` / `slack` / `dingtalk` / `wecom`：预留独立席位并复用标准 `im.members` + 通用探针；
+ * - 任意未知新平台自动回退 `GENERIC_STANDARD_PROVIDER`；也可通过 `registerOfficialNameProvider()` 动态扩展。
+ */
+const PLATFORM_NAME_PROVIDERS = { ...BUILTIN_PROVIDERS };
 /** 注册或覆盖某官方 IM 平台的名称解析转换口（供未来新平台适配器热插拔接入） */
 export function registerOfficialNameProvider(platform, provider) {
     const key = String(platform ?? '').trim().toLowerCase();
     if (!key || key === '__proto__' || key === 'constructor' || key === 'prototype')
         return;
     PLATFORM_NAME_PROVIDERS[key] = provider;
+}
+/** 注销自定义平台名称解析转换口（若是内置平台则恢复默认实现；供扩展卸载与测试清理用） */
+export function unregisterOfficialNameProvider(platform) {
+    const key = String(platform ?? '').trim().toLowerCase();
+    if (!key || key === '__proto__' || key === 'constructor' || key === 'prototype')
+        return;
+    if (Object.prototype.hasOwnProperty.call(BUILTIN_PROVIDERS, key)) {
+        PLATFORM_NAME_PROVIDERS[key] = BUILTIN_PROVIDERS[key];
+    }
+    else {
+        delete PLATFORM_NAME_PROVIDERS[key];
+    }
 }
 /** 查询平台对应的名称解析转换口（使用 hasOwnProperty 免疫原型污染） */
 export function getOfficialNameProvider(platform) {
@@ -183,20 +236,44 @@ export function getOfficialNameProvider(platform) {
     }
     return GENERIC_STANDARD_PROVIDER;
 }
-/** 从入站事件里的 mentions.users 与 Satori <at id name> 零成本收割用户姓名 */
+/** 从入站事件里的 mentions.users 与 Satori <at id name> 零成本收割用户姓名（自动跳过机器人自身 ID） */
 function harvestMentionsFromEnvelope(env) {
     const out = [];
     const seen = new Set();
+    const selfIds = new Set();
+    const rawEv = env.raw;
+    const satoriRaw = String(env.satoriId ?? '').trim();
+    const colonIdx = satoriRaw.indexOf(':');
+    if (colonIdx >= 0 && colonIdx + 1 < satoriRaw.length) {
+        const sid = satoriRaw.slice(colonIdx + 1).trim();
+        if (sid)
+            selfIds.add(sid);
+    }
+    const evBotSelf = String(rawEv?.bot?.selfId ?? '').trim();
+    if (evBotSelf)
+        selfIds.add(evBotSelf);
+    const users = rawEv?.message?.mentions?.users;
+    if (Array.isArray(users)) {
+        for (const u of users) {
+            if (!u)
+                continue;
+            if (u.self === true) {
+                const sid = String(u.id ?? '').trim();
+                if (sid)
+                    selfIds.add(sid);
+            }
+        }
+    }
     const add = (idRaw, nameRaw) => {
         const id = String(idRaw ?? '').trim();
+        if (!id || selfIds.has(id) || seen.has(id))
+            return;
         const name = sanitizeResolvedName(nameRaw, id);
-        if (!id || !name || seen.has(id))
+        if (!name)
             return;
         seen.add(id);
         out.push({ userId: id, name });
     };
-    const rawEv = env.raw;
-    const users = rawEv?.message?.mentions?.users;
     if (Array.isArray(users)) {
         for (const u of users) {
             if (u && u.self !== true)
@@ -228,6 +305,8 @@ function harvestMentionsFromEnvelope(env) {
 }
 async function raceBounded(promise, timeoutMs) {
     void promise.catch(() => { });
+    if (timeoutMs <= 0)
+        return undefined;
     let timer;
     try {
         return await Promise.race([
@@ -243,15 +322,48 @@ async function raceBounded(promise, timeoutMs) {
             clearTimeout(timer);
     }
 }
+/**
+ * 为不接受或忽略 AbortSignal 的底层适配器调用加装硬中止护栏：
+ * signal 触发（超时或 dispose）立即 reject，防止 inflight 槽位与 AbortController 永久挂死。
+ */
+async function callWithSignal(promise, signal) {
+    void promise.catch(() => { });
+    if (signal.aborted) {
+        throw new Error('aborted');
+    }
+    let onAbort;
+    try {
+        return await Promise.race([
+            promise,
+            new Promise((_resolve, reject) => {
+                onAbort = () => reject(new Error('aborted'));
+                signal.addEventListener('abort', onAbort, { once: true });
+            }),
+        ]);
+    }
+    finally {
+        if (onAbort)
+            signal.removeEventListener('abort', onAbort);
+    }
+}
+function cacheFilenameForAccount(platform, satoriId) {
+    const colonIdx = satoriId.indexOf(':');
+    const rawSelf = colonIdx >= 0 ? satoriId.slice(colonIdx + 1) : satoriId;
+    const slug = formatOfficialDataSubdir(platform, rawSelf || 'bot');
+    const hash = createHash('sha1').update(`${platform}\0${satoriId}`).digest('hex').slice(0, 8);
+    return `im-name-cache-${slug}-${hash}.json`;
+}
 export function createOfficialNameResolver(opts) {
     const { platform, satoriId, getIm, getFallbackBot, logger } = opts;
     const dataRoot = resolvePath(opts.dataRoot);
     const stickerDir = opts.stickerDir;
     const resolveTimeoutMs = Math.max(200, opts.resolveTimeoutMs ?? DEFAULT_RESOLVE_TIMEOUT_MS);
-    const cacheFile = join(dataRoot, '.qqbot', NAME_CACHE_FILE);
+    const fetchTimeoutMs = Math.max(50, opts.fetchTimeoutMs ?? ROSTER_FETCH_TIMEOUT_MS);
+    const cacheFile = join(dataRoot, '.qqbot', cacheFilenameForAccount(platform, satoriId));
     const users = new Map();
     const chats = new Map();
     const rosterFetchedAt = new Map();
+    const truncatedRosterChats = new Set();
     const rosterInflight = new Map();
     const userInflight = new Map();
     const chatInflight = new Map();
@@ -261,7 +373,15 @@ export function createOfficialNameResolver(opts) {
     let persistTimer;
     let dirty = false;
     let disposed = false;
-    // 启动时加载实例隔离持久化缓存
+    const trimMap = (map, max) => {
+        while (map.size > max) {
+            const oldest = map.keys().next().value;
+            if (!oldest)
+                break;
+            map.delete(oldest);
+        }
+    };
+    // 启动时加载按账号隔离的持久化缓存
     try {
         if (existsSync(cacheFile)) {
             const parsed = JSON.parse(readFileSync(cacheFile, 'utf8'));
@@ -274,6 +394,7 @@ export function createOfficialNameResolver(opts) {
                         if (clean)
                             users.set(k, { name: clean, at: Number(v.at) || 0 });
                     }
+                    trimMap(users, MAX_CACHED_USERS);
                 }
                 if (parsed.chats && typeof parsed.chats === 'object') {
                     for (const [k, v] of Object.entries(parsed.chats)) {
@@ -283,23 +404,15 @@ export function createOfficialNameResolver(opts) {
                         if (clean)
                             chats.set(k, { name: clean, at: Number(v.at) || 0 });
                     }
+                    trimMap(chats, MAX_CACHED_CHATS);
                 }
             }
         }
     }
     catch { /* 损坏缓存忽略，自动重建 */ }
-    const trimMap = (map, max) => {
-        while (map.size > max) {
-            const oldest = map.keys().next().value;
-            if (!oldest)
-                break;
-            map.delete(oldest);
-        }
-    };
     const flushPersist = () => {
         if (!dirty)
             return;
-        dirty = false;
         try {
             mkdirSync(dirname(cacheFile), { recursive: true });
             const payload = {
@@ -308,8 +421,9 @@ export function createOfficialNameResolver(opts) {
                 chats: Object.fromEntries(chats.entries()),
             };
             writeTextAtomic(cacheFile, JSON.stringify(payload));
+            dirty = false;
         }
-        catch { /* 落盘失败不影响入站主链 */ }
+        catch { /* 落盘失败保持 dirty=true，等待后续写盘或 dispose 重试 */ }
     };
     const schedulePersist = () => {
         dirty = true;
@@ -321,7 +435,9 @@ export function createOfficialNameResolver(opts) {
         }, PERSIST_DEBOUNCE_MS);
         persistTimer.unref?.();
     };
-    const rememberUserName = (userId, rawName, gid) => {
+    const rememberUserName = (userId, rawName) => {
+        if (disposed)
+            return;
         const uid = String(userId ?? '').trim();
         const clean = sanitizeResolvedName(rawName, uid);
         if (!uid || !clean)
@@ -331,18 +447,12 @@ export function createOfficialNameResolver(opts) {
         users.delete(uid);
         users.set(uid, { name: clean, at: Date.now() });
         trimMap(users, MAX_CACHED_USERS);
-        if (changed) {
+        if (changed)
             schedulePersist();
-            // 同步反哺本实例群成员台账（仅新增/改名时追加一次，避免重复膨胀）
-            if (gid && stickerDir) {
-                try {
-                    appendGroupMember(stickerDir, { ts: Date.now(), gid, mid: uid, name: clean });
-                }
-                catch { /* ignore */ }
-            }
-        }
     };
     const rememberChatName = (chatId, rawName) => {
+        if (disposed)
+            return;
         const cid = String(chatId ?? '').trim();
         const clean = sanitizeResolvedName(rawName, cid);
         if (!cid || !clean)
@@ -360,12 +470,16 @@ export function createOfficialNameResolver(opts) {
         if (!uid)
             return undefined;
         const mem = users.get(uid);
-        if (mem)
+        if (mem) {
+            // 刷新 LRU 热度，保护高频活跃用户不被冷门大群成员挤出
+            users.delete(uid);
+            users.set(uid, mem);
             return mem.name;
-        // 兼容历史已积累的 group-members.jsonl（例如升级前已有成员台账）
-        const fromLedger = sanitizeResolvedName(c2cNameOf(dataRoot, uid), uid);
+        }
+        // 只读兼容历史已积累的 group-members.jsonl（按自定义 stickerDir 读；记 at: 0 使本条秒命中且后台自动刷新）
+        const fromLedger = sanitizeResolvedName(c2cNameFromStickerDir(stickerDir, uid), uid);
         if (fromLedger) {
-            users.set(uid, { name: fromLedger, at: Date.now() });
+            users.set(uid, { name: fromLedger, at: 0 });
             trimMap(users, MAX_CACHED_USERS);
             return fromLedger;
         }
@@ -375,21 +489,60 @@ export function createOfficialNameResolver(opts) {
         const cid = String(chatId ?? '').trim();
         if (!cid)
             return undefined;
-        return chats.get(cid)?.name;
+        const mem = chats.get(cid);
+        if (!mem)
+            return undefined;
+        chats.delete(cid);
+        chats.set(cid, mem);
+        return mem.name;
     };
-    const inCooldown = (key) => (cooldownUntil.get(key) ?? 0) > Date.now();
-    const noteError = (kind, scopeKey, err) => {
-        const isPerm = isPermissionOrUnavailableError(err);
-        const waitMs = isPerm ? PERMISSION_ERROR_COOLDOWN_MS : TRANSIENT_ERROR_COOLDOWN_MS;
-        cooldownUntil.set(scopeKey, Date.now() + waitMs);
-        if (isPerm && !hintedPermissions.has(kind)) {
-            hintedPermissions.add(kind);
-            const hint = getOfficialNameProvider(platform).permissionHint?.[kind];
-            logger.info?.(`[im-bridge][name] ${satoriId} 暂无法通过 ${kind} 接口获取名称（已静默冷却 30 分钟）${hint ? `：${hint}` : ''}`);
+    const setCooldown = (key, waitMs) => {
+        const now = Date.now();
+        if (cooldownUntil.size >= MAX_COOLDOWN_ENTRIES) {
+            for (const [k, exp] of cooldownUntil) {
+                if (exp <= now)
+                    cooldownUntil.delete(k);
+            }
+            while (cooldownUntil.size >= MAX_COOLDOWN_ENTRIES) {
+                const oldest = cooldownUntil.keys().next().value;
+                if (!oldest)
+                    break;
+                cooldownUntil.delete(oldest);
+            }
         }
-        else {
-            logger.debug?.(`[im-bridge][name] ${kind} 查询失败(${scopeKey}): ${err instanceof Error ? err.message : String(err)}`);
+        cooldownUntil.delete(key);
+        cooldownUntil.set(key, now + waitMs);
+    };
+    const inCooldown = (key) => {
+        const exp = cooldownUntil.get(key);
+        if (exp === undefined)
+            return false;
+        if (exp <= Date.now()) {
+            cooldownUntil.delete(key);
+            return false;
         }
+        return true;
+    };
+    const noteError = (kind, appPermKey, resourceKey, err) => {
+        if (disposed)
+            return;
+        const cls = classifyNameError(err);
+        if (cls === 'app-permission') {
+            setCooldown(appPermKey, PERMISSION_ERROR_COOLDOWN_MS);
+            if (!hintedPermissions.has(kind)) {
+                hintedPermissions.add(kind);
+                const hint = getOfficialNameProvider(platform).permissionHint?.[kind];
+                logger.info?.(`[im-bridge][name] ${satoriId} 暂无法通过 ${kind} 接口获取名称（已静默冷却 30 分钟）${hint ? `：${hint}` : ''}`);
+            }
+            return;
+        }
+        if (cls === 'resource-denied') {
+            setCooldown(resourceKey, PERMISSION_ERROR_COOLDOWN_MS);
+            logger.debug?.(`[im-bridge][name] ${kind} 单资源无权限(${resourceKey}): ${err instanceof Error ? err.message : String(err)}`);
+            return;
+        }
+        setCooldown(resourceKey, TRANSIENT_ERROR_COOLDOWN_MS);
+        logger.debug?.(`[im-bridge][name] ${kind} 查询失败(${resourceKey}): ${err instanceof Error ? err.message : String(err)}`);
     };
     const resolveBotForChat = (im, chatKey, eventBot) => {
         try {
@@ -425,63 +578,90 @@ export function createOfficialNameResolver(opts) {
             return Promise.resolve();
         const lastAt = rosterFetchedAt.get(chatKey) ?? 0;
         const age = Date.now() - lastAt;
-        // 10 分钟内常规不重拉；若有新入群未知用户，允许至少间隔 60 秒补拉一次
+        // 10 分钟内常规不重拉；非超大群有新入群未知用户时允许至少间隔 60 秒补拉一次；
+        // 超过 300 人的超大群已被截断时遵从完整 10 分钟冷却，避免每 60 秒反复翻前 3 页
         if (lastAt > 0) {
-            if (!missingUserId && age < ROSTER_REFRESH_COOLDOWN_MS)
+            if ((!missingUserId || truncatedRosterChats.has(chatKey)) && age < ROSTER_REFRESH_COOLDOWN_MS) {
                 return Promise.resolve();
-            if (missingUserId && age < ROSTER_NEW_MEMBER_MIN_GAP_MS)
+            }
+            if (missingUserId && age < ROSTER_NEW_MEMBER_MIN_GAP_MS) {
                 return Promise.resolve();
+            }
         }
         const existing = rosterInflight.get(chatKey);
         if (existing)
             return existing;
         let task;
         task = (async () => {
-            await Promise.resolve();
-            if (disposed)
-                return;
-            const im = getIm();
-            const bot = resolveBotForChat(im, chatKey, eventBot);
-            const hasImMembers = typeof im?.members === 'function';
-            const hasBotMembers = typeof bot?.members === 'function';
-            if (!hasImMembers && !hasBotMembers) {
-                cooldownUntil.set(permKey, Date.now() + PERMISSION_ERROR_COOLDOWN_MS);
-                return;
-            }
-            const { ac, cleanup } = makeScopedAbort(ROSTER_FETCH_TIMEOUT_MS);
+            let cleanup;
             try {
+                await Promise.resolve();
+                if (disposed)
+                    return;
+                const im = getIm();
+                const bot = resolveBotForChat(im, chatKey, eventBot);
+                const hasImMembers = typeof im?.members === 'function';
+                const hasBotMembers = typeof bot?.members === 'function';
+                if (!hasImMembers && !hasBotMembers) {
+                    // 仅在 im 服务已挂载仍无 members 能力时才做应用级 30m 冷却；服务尚未就绪时直接放行供后续重试
+                    if (im)
+                        setCooldown(permKey, PERMISSION_ERROR_COOLDOWN_MS);
+                    return;
+                }
+                const scoped = makeScopedAbort(fetchTimeoutMs);
+                cleanup = scoped.cleanup;
+                const { ac } = scoped;
                 let cursor;
                 let total = 0;
+                let truncated = false;
+                let completed = false;
                 for (let pageIdx = 0; pageIdx < MAX_ROSTER_PAGES; pageIdx += 1) {
                     if (disposed || ac.signal.aborted)
                         break;
-                    const page = hasImMembers
-                        ? await im.members(chatKey, cursor, ROSTER_PAGE_SIZE, ac.signal)
-                        : await bot.members({ id: chatId, type: 'group' }, cursor, ROSTER_PAGE_SIZE);
+                    const rawPromise = hasImMembers
+                        ? im.members(chatKey, cursor, ROSTER_PAGE_SIZE, ac.signal)
+                        : bot.members({ id: chatId, type: 'group' }, cursor, ROSTER_PAGE_SIZE);
+                    const page = await callWithSignal(rawPromise, ac.signal);
+                    if (disposed || ac.signal.aborted)
+                        break;
                     const list = Array.isArray(page?.data) ? page.data : [];
                     for (const u of list) {
                         if (!u || !u.id || u.self === true)
                             continue;
                         const nm = sanitizeResolvedName(u.name, u.id);
                         if (nm) {
-                            rememberUserName(u.id, nm, chatId);
+                            rememberUserName(u.id, nm);
                             total += 1;
                         }
                     }
-                    if (!page?.next || list.length === 0)
+                    if (!page?.next || list.length === 0) {
+                        completed = true;
                         break;
+                    }
+                    if (pageIdx === MAX_ROSTER_PAGES - 1) {
+                        truncated = true;
+                        completed = true;
+                    }
                     cursor = page.next;
                 }
-                rosterFetchedAt.set(chatKey, Date.now());
-                if (total > 0) {
-                    logger.debug?.(`[im-bridge][name] 已同步群成员名称 ${chatKey}: ${total} 人`);
+                if (disposed || ac.signal.aborted)
+                    return;
+                if (completed) {
+                    rosterFetchedAt.set(chatKey, Date.now());
+                    if (truncated)
+                        truncatedRosterChats.add(chatKey);
+                    else
+                        truncatedRosterChats.delete(chatKey);
+                    if (total > 0) {
+                        logger.debug?.(`[im-bridge][name] 已同步群成员名称 ${chatKey}: ${total} 人${truncated ? '（已达分页上限）' : ''}`);
+                    }
                 }
             }
             catch (err) {
-                noteError('members', isPermissionOrUnavailableError(err) ? permKey : chatCooldownKey, err);
+                noteError('members', permKey, chatCooldownKey, err);
             }
             finally {
-                cleanup();
+                cleanup?.();
                 if (rosterInflight.get(chatKey) === task)
                     rosterInflight.delete(chatKey);
             }
@@ -502,31 +682,36 @@ export function createOfficialNameResolver(opts) {
             return existing;
         let task;
         task = (async () => {
-            await Promise.resolve();
-            if (disposed)
-                return undefined;
-            const provider = getOfficialNameProvider(platform);
-            if (typeof provider.fetchUserName !== 'function')
-                return undefined;
-            const im = getIm();
-            const bot = resolveBotForChat(im, chatKey, eventBot);
-            const { ac, cleanup } = makeScopedAbort(ROSTER_FETCH_TIMEOUT_MS);
+            let cleanup;
             try {
-                const name = await provider.fetchUserName({ platform, satoriId, chatKey, chatId, scope, im, bot, signal: ac.signal, logger }, userId);
+                await Promise.resolve();
+                if (disposed)
+                    return undefined;
+                const provider = getOfficialNameProvider(platform);
+                if (typeof provider.fetchUserName !== 'function')
+                    return undefined;
+                const im = getIm();
+                const bot = resolveBotForChat(im, chatKey, eventBot);
+                const scoped = makeScopedAbort(fetchTimeoutMs);
+                cleanup = scoped.cleanup;
+                const { ac } = scoped;
+                const name = await callWithSignal(provider.fetchUserName({ platform, satoriId, chatKey, chatId, scope, im, bot, signal: ac.signal, logger }, userId), ac.signal);
+                if (disposed || ac.signal.aborted)
+                    return undefined;
                 const clean = sanitizeResolvedName(name, userId);
                 if (clean) {
-                    rememberUserName(userId, clean, scope === 'group' ? chatId : undefined);
+                    rememberUserName(userId, clean);
                     return clean;
                 }
-                cooldownUntil.set(itemKey, Date.now() + TRANSIENT_ERROR_COOLDOWN_MS);
+                setCooldown(itemKey, TRANSIENT_ERROR_COOLDOWN_MS);
                 return undefined;
             }
             catch (err) {
-                noteError('user', isPermissionOrUnavailableError(err) ? permKey : itemKey, err);
+                noteError('user', permKey, itemKey, err);
                 return undefined;
             }
             finally {
-                cleanup();
+                cleanup?.();
                 if (userInflight.get(userId) === task)
                     userInflight.delete(userId);
             }
@@ -551,30 +736,35 @@ export function createOfficialNameResolver(opts) {
             return existing;
         let task;
         task = (async () => {
-            await Promise.resolve();
-            if (disposed)
-                return cached?.name;
-            const provider = getOfficialNameProvider(platform);
-            const im = getIm();
-            const bot = resolveBotForChat(im, chatKey, eventBot);
-            const { ac, cleanup } = makeScopedAbort(ROSTER_FETCH_TIMEOUT_MS);
+            let cleanup;
             try {
+                await Promise.resolve();
+                if (disposed)
+                    return cached?.name;
+                const provider = getOfficialNameProvider(platform);
+                const im = getIm();
+                const bot = resolveBotForChat(im, chatKey, eventBot);
+                const scoped = makeScopedAbort(fetchTimeoutMs);
+                cleanup = scoped.cleanup;
+                const { ac } = scoped;
                 const fn = provider.fetchChatName ?? probeGenericChatName;
-                const name = await fn({ platform, satoriId, chatKey, chatId, scope, im, bot, signal: ac.signal, logger }, chatId, scope);
+                const name = await callWithSignal(fn({ platform, satoriId, chatKey, chatId, scope, im, bot, signal: ac.signal, logger }, chatId, scope), ac.signal);
+                if (disposed || ac.signal.aborted)
+                    return cached?.name;
                 const clean = sanitizeResolvedName(name, chatId);
                 if (clean) {
                     rememberChatName(chatId, clean);
                     return clean;
                 }
-                cooldownUntil.set(itemKey, Date.now() + TRANSIENT_ERROR_COOLDOWN_MS);
+                setCooldown(itemKey, TRANSIENT_ERROR_COOLDOWN_MS);
                 return cached?.name;
             }
             catch (err) {
-                noteError('chat', isPermissionOrUnavailableError(err) ? permKey : itemKey, err);
+                noteError('chat', permKey, itemKey, err);
                 return cached?.name;
             }
             finally {
-                cleanup();
+                cleanup?.();
                 if (chatInflight.get(chatId) === task)
                     chatInflight.delete(chatId);
             }
@@ -593,7 +783,7 @@ export function createOfficialNameResolver(opts) {
         // 1. 免费收割：事件自带 senderName / chatName / quote.senderName / @mentions / 平台自定义收割
         const initSenderName = sanitizeResolvedName(env.senderName, env.senderId);
         if (initSenderName && env.senderId)
-            rememberUserName(env.senderId, initSenderName, gid);
+            rememberUserName(env.senderId, initSenderName);
         const initChatName = sanitizeResolvedName(env.platformRef.chatName, chatId);
         if (initChatName && gid)
             rememberChatName(chatId, initChatName);
@@ -601,39 +791,52 @@ export function createOfficialNameResolver(opts) {
             ? sanitizeResolvedName(env.quote.senderName, env.quote.senderId)
             : undefined;
         if (initQuoteName && env.quote?.senderId)
-            rememberUserName(env.quote.senderId, initQuoteName, gid);
+            rememberUserName(env.quote.senderId, initQuoteName);
         for (const pair of harvestMentionsFromEnvelope(env)) {
-            rememberUserName(pair.userId, pair.name, gid);
+            rememberUserName(pair.userId, pair.name);
         }
         if (typeof provider.harvestFromEnvelope === 'function') {
             try {
                 for (const pair of provider.harvestFromEnvelope(env) ?? []) {
-                    rememberUserName(pair.userId, pair.name, gid);
+                    rememberUserName(pair.userId, pair.name);
                 }
             }
             catch { /* ignore */ }
         }
-        // 2. 先查本地缓存（含持久化与 group-members.jsonl）
+        // 2. 先查本地缓存（含按账号持久化缓存与只读历史台账兜底）
         let senderName = initSenderName ?? (env.senderId ? lookupUserName(env.senderId) : undefined);
         let chatName = initChatName ?? (gid ? lookupChatName(chatId) : undefined);
         let quoteSenderName = initQuoteName ?? (env.quote?.senderId ? lookupUserName(env.quote.senderId) : undefined);
-        // 判断用户缓存是否过期（即使已有旧名字，过期后后台静默刷新，绝不阻塞本条消息）
+        const now = Date.now();
         const senderEntry = env.senderId ? users.get(env.senderId) : undefined;
-        const senderStale = Boolean(senderEntry && Date.now() - senderEntry.at > USER_NAME_TTL_MS);
-        // 3. 按需触发远端解析（有界等待 resolveTimeoutMs，超时不阻断入站）
+        const senderStale = Boolean(senderEntry && now - senderEntry.at > USER_NAME_TTL_MS);
+        const chatEntry = gid ? chats.get(chatId) : undefined;
+        const chatStale = Boolean(chatEntry && now - chatEntry.at > CHAT_NAME_TTL_MS);
+        const missingSenderName = Boolean(env.senderId && !senderName);
+        const missingQuoteName = Boolean(env.quote?.senderId && !quoteSenderName);
+        // 全程共享单一 resolveTimeoutMs 阻塞预算（绝不叠加成 2x 等待）
+        const deadline = Date.now() + resolveTimeoutMs;
+        // 3. 按需触发远端解析（有界等待，超时后后台继续落缓存不阻断入站）
         const tasks = [];
-        if (gid && (!senderName || !quoteSenderName)) {
-            tasks.push(fetchGroupRoster(chatKey, chatId, !senderName ? env.senderId : env.quote?.senderId, eventBot));
+        if (gid && (missingSenderName || missingQuoteName)) {
+            tasks.push(fetchGroupRoster(chatKey, chatId, missingSenderName ? env.senderId : env.quote?.senderId, eventBot));
         }
         else if (gid && senderStale) {
-            // 已有缓存但超 TTL → 后台静默刷新
             void fetchGroupRoster(chatKey, chatId, undefined, eventBot);
+        }
+        else if (!gid && env.senderId && senderName && senderStale) {
+            // 私聊缓存过期后后台静默刷新，绝不阻塞本条消息
+            void fetchSingleUserName(chatKey, chatId, 'c2c', env.senderId, eventBot);
         }
         if (gid && !chatName) {
             tasks.push(fetchSingleChatName(chatKey, chatId, 'group', eventBot));
         }
+        else if (gid && chatName && chatStale) {
+            // 群名缓存过期后后台静默刷新
+            void fetchSingleChatName(chatKey, chatId, 'group', eventBot);
+        }
         if (tasks.length > 0) {
-            await raceBounded(Promise.allSettled(tasks), resolveTimeoutMs);
+            await raceBounded(Promise.allSettled(tasks), Math.max(0, deadline - Date.now()));
             if (disposed)
                 return env;
             if (!senderName && env.senderId)
@@ -643,12 +846,29 @@ export function createOfficialNameResolver(opts) {
             if (!quoteSenderName && env.quote?.senderId)
                 quoteSenderName = lookupUserName(env.quote.senderId);
         }
-        // 4. 若仍未拿到发送者名（如纯私聊从未进过群、或群成员接口无权限），再尝试单用户平台转换口
-        if (!senderName && env.senderId) {
-            const fetched = await raceBounded(fetchSingleUserName(chatKey, chatId, env.scope, env.senderId, eventBot), resolveTimeoutMs);
-            if (disposed)
-                return env;
-            senderName = fetched ?? lookupUserName(env.senderId);
+        // 4. 若仍未拿到发送者名或被引用者名（如纯私聊从未进过群、或群成员接口无权限），再走单用户平台转换口
+        const singleTasks = [];
+        if (env.senderId && !senderName) {
+            singleTasks.push(fetchSingleUserName(chatKey, chatId, env.scope, env.senderId, eventBot));
+        }
+        if (env.quote?.senderId && !quoteSenderName && env.quote.senderId !== env.senderId) {
+            singleTasks.push(fetchSingleUserName(chatKey, chatId, env.scope, env.quote.senderId, eventBot));
+        }
+        if (singleTasks.length > 0) {
+            const remaining = deadline - Date.now();
+            if (remaining > 0) {
+                await raceBounded(Promise.allSettled(singleTasks), remaining);
+                if (disposed)
+                    return env;
+                if (!senderName && env.senderId)
+                    senderName = lookupUserName(env.senderId);
+                if (!quoteSenderName && env.quote?.senderId)
+                    quoteSenderName = lookupUserName(env.quote.senderId);
+            }
+            else {
+                // 阻塞预算耗尽：后台继续拉取落缓存，供下条消息秒命中
+                void Promise.allSettled(singleTasks);
+            }
         }
         const needUpdateSender = Boolean(senderName && senderName !== env.senderName);
         const needUpdateChat = Boolean(chatName && chatName !== env.platformRef.chatName);

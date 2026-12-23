@@ -3105,11 +3105,12 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
   });
 
   it('P1.6: unified multi-platform OfficialNameResolver resolves group members, chat names, C2C fallback, @mention harvesting, permission cooldown & custom platform providers', async () => {
-    const { existsSync } = await import('node:fs');
+    const { existsSync, readdirSync } = await import('node:fs');
     const {
       createOfficialNameResolver,
       getOfficialNameProvider,
       registerOfficialNameProvider,
+      unregisterOfficialNameProvider,
       sanitizeResolvedName,
     } = await import('./name-resolver.js');
     const { readGroupMembers, readLedger } = await import('../features/chat-ledger.js');
@@ -3184,7 +3185,7 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
         source: 'im-connector:bot-1',
       },
       sender: { id: 'ou_zaofan_01', name: '' },
-      text: '早上好大肥鱼',
+      text: '早上好大肥鱼 <@ou_friend_02>',
       mentions: { self: true, all: false },
       addressed: true,
     }), fallback);
@@ -3194,6 +3195,7 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
     expect(created).toHaveLength(1);
     const grpBody = JSON.stringify(created[0]!.followups[0]);
     expect(grpBody).toContain('做早饭');
+    expect(grpBody).toContain('@群友小红');
     expect(grpBody).not.toContain('[ou_zaofa');
 
     // 2. 同一用户 ou_zaofan_01 转到私聊发消息 → 0 网络调用直接命中群里同步的真名！
@@ -3239,15 +3241,16 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
     }), fallback);
     expect(contactGetFn).toHaveBeenCalledTimes(2);
 
-    // 5. 等异步流刷盘后验证台账写入真实群名与群成员姓名
+    // 5. 等异步流刷盘后验证：按账号隔离缓存文件存在；台账写入真实群名与已发言成员，绝不把未发言名单塞进 group-members.jsonl
     await handle.dispose();
     await new Promise((r) => setTimeout(r, 80));
-    expect(existsSync(join(tmpDir, '.qqbot', 'im-name-cache.json'))).toBe(true);
+    const qqbotFiles = readdirSync(join(tmpDir, '.qqbot'));
+    expect(qqbotFiles.some((f) => f.startsWith('im-name-cache-lark-cli_name_1-') && f.endsWith('.json'))).toBe(true);
     const ledger = readLedger(join(tmpDir, '表情包'));
     expect(ledger.some((l) => l.scope === 'group' && l.id === 'oc_grp_name' && l.name === '早饭后宫群')).toBe(true);
     const grpMembers = readGroupMembers(join(tmpDir, '表情包'), 'oc_grp_name');
     expect(grpMembers.some((m) => m.mid === 'ou_zaofan_01' && m.name === '做早饭')).toBe(true);
-    expect(grpMembers.some((m) => m.mid === 'ou_friend_02' && m.name === '群友小红')).toBe(true);
+    expect(grpMembers.some((m) => m.mid === 'ou_friend_02')).toBe(false);
 
     // 6. 重启恢复（新建 resolver 实例）秒命中持久化缓存 + 免费收割 @mentions + 自定义平台注册口 + 清洗与原型防护
     const restored = createOfficialNameResolver({
@@ -3259,6 +3262,7 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
       logger,
     });
     expect(restored.lookupUserName('ou_zaofan_01')).toBe('做早饭');
+    expect(restored.lookupUserName('ou_friend_02')).toBe('群友小红');
     expect(restored.lookupChatName('oc_grp_name')).toBe('早饭后宫群');
     const harvested = await restored.enrichEnvelope({
       platform: 'lark',
@@ -3292,30 +3296,350 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
       fetchUserName: async (_c, uid) => (uid === '@alice:matrix.org' ? '爱丽丝' : undefined),
       fetchChatName: async () => 'Matrix 研发室',
     });
-    const matrixResolver = createOfficialNameResolver({
-      platform: 'matrix',
-      satoriId: 'matrix:bot_1',
-      dataRoot: join(tmpDir, 'matrix-root'),
-      stickerDir: join(tmpDir, 'matrix-root', '表情包'),
-      getIm: () => undefined,
-      logger,
+    try {
+      const matrixResolver = createOfficialNameResolver({
+        platform: 'matrix',
+        satoriId: 'matrix:bot_1',
+        dataRoot: join(tmpDir, 'matrix-root'),
+        stickerDir: join(tmpDir, 'matrix-root', '表情包'),
+        getIm: () => undefined,
+        logger,
+      });
+      const matrixEnv = await matrixResolver.enrichEnvelope({
+        platform: 'matrix',
+        satoriId: 'matrix:bot_1',
+        scope: 'group',
+        peerId: '!room1:matrix.org',
+        senderId: '@alice:matrix.org',
+        messageId: 'm_mx_1',
+        text: 'hi',
+        wasMentioned: true,
+        isSelfMessage: false,
+        timestamp: Date.now(),
+        media: [],
+        platformRef: { via: 'dsh-im', platform: 'matrix', botId: 'matrix:bot_1', chatKey: 'matrix:bot_1|!room1:matrix.org' },
+      });
+      expect(matrixEnv.senderName).toBe('爱丽丝');
+      expect(matrixEnv.platformRef.chatName).toBe('Matrix 研发室');
+      matrixResolver.dispose();
+    } finally {
+      unregisterOfficialNameProvider('matrix');
+    }
+  });
+
+  it('P1.6b: OfficialNameResolver isolates resource-level denials (232033/41050/403), cleans inflight on early exit & timeout, and blocks late writes after dispose', async () => {
+    const { createOfficialNameResolver } = await import('./name-resolver.js');
+    const logger = createLogger();
+
+    // 1. 外部群 232033（含 "scope" 字样）与单人 41050 只冷却单资源，绝不误锁同 bot 下其他正常群/用户
+    const membersFn = vi.fn(async (chatKey: string) => {
+      if (chatKey.endsWith('|oc_ext_grp')) {
+        const err = new Error('code 232033: external chat out of scope');
+        (err as unknown as { code: number }).code = 232033;
+        throw err;
+      }
+      return { data: [{ id: 'ou_normal_1', name: '正常群成员' }] };
     });
-    const matrixEnv = await matrixResolver.enrichEnvelope({
-      platform: 'matrix',
-      satoriId: 'matrix:bot_1',
+    const contactGetFn = vi.fn(async (uid: string) => {
+      if (uid === 'ou_ext_user') {
+        return { code: 41050, msg: 'no user authority' };
+      }
+      return { code: 0, data: { user: { name: '同号正常私聊人' } } };
+    });
+    const fakeBot = {
+      id: 'lark:cli_iso',
+      platform: 'lark',
+      selfId: 'cli_iso',
+      internal: { contact: { user: { get: contactGetFn } } },
+    };
+    let currentIm: ImServiceLike | undefined = undefined;
+    const resolver = createOfficialNameResolver({
+      platform: 'lark',
+      satoriId: 'lark:cli_iso',
+      dataRoot: join(tmpDir, 'iso-root'),
+      stickerDir: join(tmpDir, 'iso-root', '表情包'),
+      getIm: () => currentIm,
+      logger,
+      resolveTimeoutMs: 500,
+    });
+
+    // 2. 启动瞬间 im 尚未就绪：提前返回必须清掉 rosterInflight 且不锁 permKey，就绪后立即恢复正常
+    const cold = await resolver.enrichEnvelope({
+      platform: 'lark',
+      satoriId: 'lark:cli_iso',
       scope: 'group',
-      peerId: '!room1:matrix.org',
-      senderId: '@alice:matrix.org',
-      messageId: 'm_mx_1',
+      peerId: 'oc_ok_grp',
+      senderId: 'ou_normal_1',
+      messageId: 'm_cold',
       text: 'hi',
       wasMentioned: true,
       isSelfMessage: false,
       timestamp: Date.now(),
       media: [],
-      platformRef: { via: 'dsh-im', platform: 'matrix', botId: 'matrix:bot_1', chatKey: 'matrix:bot_1|!room1:matrix.org' },
+      platformRef: { via: 'dsh-im', platform: 'lark', botId: 'lark:cli_iso', chatKey: 'lark:cli_iso|oc_ok_grp' },
     });
-    expect(matrixEnv.senderName).toBe('爱丽丝');
-    expect(matrixEnv.platformRef.chatName).toBe('Matrix 研发室');
-    matrixResolver.dispose();
+    expect(cold.senderName).toBeUndefined();
+
+    currentIm = {
+      members: membersFn,
+      bot: () => fakeBot,
+      send: vi.fn(async () => ({ status: 'confirmed' as const })),
+      sendMarkdown: vi.fn(async () => ({ status: 'confirmed' as const })),
+    };
+
+    // 外部群报 232033
+    await resolver.enrichEnvelope({
+      platform: 'lark',
+      satoriId: 'lark:cli_iso',
+      scope: 'group',
+      peerId: 'oc_ext_grp',
+      senderId: 'ou_ext_sender',
+      messageId: 'm_ext_grp',
+      text: 'hi',
+      wasMentioned: true,
+      isSelfMessage: false,
+      timestamp: Date.now(),
+      media: [],
+      platformRef: { via: 'dsh-im', platform: 'lark', botId: 'lark:cli_iso', chatKey: 'lark:cli_iso|oc_ext_grp' },
+    });
+    // 紧接着正常群仍能成功拉取！
+    const okGrp = await resolver.enrichEnvelope({
+      platform: 'lark',
+      satoriId: 'lark:cli_iso',
+      scope: 'group',
+      peerId: 'oc_ok_grp',
+      senderId: 'ou_normal_1',
+      messageId: 'm_ok_grp',
+      text: 'hi',
+      wasMentioned: true,
+      isSelfMessage: false,
+      timestamp: Date.now(),
+      media: [],
+      platformRef: { via: 'dsh-im', platform: 'lark', botId: 'lark:cli_iso', chatKey: 'lark:cli_iso|oc_ok_grp' },
+    });
+    expect(okGrp.senderName).toBe('正常群成员');
+
+    // 私聊单人报非抛错 { code: 41050 }，紧接着同 bot 另一正常私聊用户仍能成功！
+    await resolver.enrichEnvelope({
+      platform: 'lark',
+      satoriId: 'lark:cli_iso',
+      scope: 'c2c',
+      peerId: 'oc_dm_1',
+      senderId: 'ou_ext_user',
+      messageId: 'm_dm_ext',
+      text: 'hi',
+      wasMentioned: true,
+      isSelfMessage: false,
+      timestamp: Date.now(),
+      media: [],
+      platformRef: { via: 'dsh-im', platform: 'lark', botId: 'lark:cli_iso', chatKey: 'lark:cli_iso|oc_dm_1' },
+    });
+    const okDm = await resolver.enrichEnvelope({
+      platform: 'lark',
+      satoriId: 'lark:cli_iso',
+      scope: 'c2c',
+      peerId: 'oc_dm_2',
+      senderId: 'ou_ok_dm',
+      messageId: 'm_dm_ok',
+      text: 'hi',
+      wasMentioned: true,
+      isSelfMessage: false,
+      timestamp: Date.now(),
+      media: [],
+      platformRef: { via: 'dsh-im', platform: 'lark', botId: 'lark:cli_iso', chatKey: 'lark:cli_iso|oc_dm_2' },
+    });
+    expect(okDm.senderName).toBe('同号正常私聊人');
+    resolver.dispose();
+
+    // 3. 永不返回的 bot.members + dispose 后迟到回包不得写缓存
+    let resolveLate!: (v: { data: Array<{ id: string; name: string }> }) => void;
+    const latePromise = new Promise<{ data: Array<{ id: string; name: string }> }>((r) => { resolveLate = r; });
+    const hungResolver = createOfficialNameResolver({
+      platform: 'lark',
+      satoriId: 'lark:cli_hung',
+      dataRoot: join(tmpDir, 'hung-root'),
+      stickerDir: join(tmpDir, 'hung-root', '表情包'),
+      getIm: () => ({
+        bot: () => ({ id: 'lark:cli_hung', members: () => latePromise }),
+      }),
+      logger,
+      resolveTimeoutMs: 200,
+      fetchTimeoutMs: 60,
+    });
+    await hungResolver.enrichEnvelope({
+      platform: 'lark',
+      satoriId: 'lark:cli_hung',
+      scope: 'group',
+      peerId: 'oc_hung',
+      senderId: 'ou_late_u',
+      messageId: 'm_hung',
+      text: 'hi',
+      wasMentioned: true,
+      isSelfMessage: false,
+      timestamp: Date.now(),
+      media: [],
+      platformRef: { via: 'dsh-im', platform: 'lark', botId: 'lark:cli_hung', chatKey: 'lark:cli_hung|oc_hung' },
+    });
+    hungResolver.dispose();
+    resolveLate({ data: [{ id: 'ou_late_u', name: '不该落盘的迟到名' }] });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(hungResolver.lookupUserName('ou_late_u')).toBeUndefined();
+  });
+
+  it('P1.6c: skips unnecessary roster fetch when no quote, resolves quote fallback within shared budget, filters self @at, isolates shared-dataRoot cache files, reads custom stickerDir & routes official people_memo by sessionKey', async () => {
+    const { readdirSync } = await import('node:fs');
+    const { createOfficialNameResolver } = await import('./name-resolver.js');
+    const { appendGroupMember } = await import('../features/chat-ledger.js');
+    const { appendMemoLine, takePendingMemo } = await import('../features/people-memo.js');
+    const logger = createLogger();
+
+    // 1. 已有 senderName 且无 quote 时，绝不触发多余的 fetchGroupRoster
+    const membersSpy = vi.fn(async () => ({ data: [] }));
+    const quoteUserSpy = vi.fn(async (uid: string) => ({ data: { user: { name: uid === 'ou_q_author' ? '被引用老哥' : '路人' } } }));
+    const customStickerDir = join(tmpDir, 'custom-stickers');
+    mkdirSync(customStickerDir, { recursive: true });
+    appendGroupMember(customStickerDir, { ts: Date.now() - 1000, gid: 'oc_g', mid: 'ou_legacy_1', name: '旧台账用户' });
+    await new Promise((r) => setTimeout(r, 50));
+
+    const r1 = createOfficialNameResolver({
+      platform: 'lark',
+      satoriId: 'lark:cli_acc_A',
+      dataRoot: join(tmpDir, 'shared-dr'),
+      stickerDir: customStickerDir,
+      getIm: () => ({
+        members: membersSpy,
+        bot: () => ({ id: 'lark:cli_acc_A', selfId: 'cli_acc_A', internal: { contact: { user: { get: quoteUserSpy } } } }),
+      }),
+      logger,
+    });
+    // 从自定义 stickerDir 读旧台账命中
+    expect(r1.lookupUserName('ou_legacy_1')).toBe('旧台账用户');
+
+    // 普通无引用消息（带 senderName 和 chatName）→ 0 次 members 调用；<at> 命中自身 selfId 不收割
+    await r1.enrichEnvelope({
+      platform: 'lark',
+      satoriId: 'lark:cli_acc_A',
+      scope: 'group',
+      peerId: 'oc_g',
+      senderId: 'ou_known',
+      senderName: '已知发送者',
+      messageId: 'm_noq',
+      text: 'hi',
+      wasMentioned: true,
+      isSelfMessage: false,
+      timestamp: Date.now(),
+      media: [],
+      platformRef: { via: 'dsh-im', platform: 'lark', botId: 'lark:cli_acc_A', chatKey: 'lark:cli_acc_A|oc_g', chatName: '已知群名' },
+      raw: {
+        bot: { selfId: 'ou_bot_self' },
+        message: {
+          content: [{ type: 'at', attrs: { id: 'ou_bot_self', name: '大肥鱼机器人' } }],
+        },
+      },
+    });
+    expect(membersSpy).not.toHaveBeenCalled();
+    expect(r1.lookupUserName('ou_bot_self')).toBeUndefined();
+
+    // 带引用且被引用者缺失名称 → 群成员表未命中后，Stage 4 自动走单用户兜底解析 quote.senderName！
+    const quotedEnv = await r1.enrichEnvelope({
+      platform: 'lark',
+      satoriId: 'lark:cli_acc_A',
+      scope: 'group',
+      peerId: 'oc_g',
+      senderId: 'ou_known',
+      senderName: '已知发送者',
+      messageId: 'm_withq',
+      text: '同意',
+      wasMentioned: true,
+      isSelfMessage: false,
+      timestamp: Date.now(),
+      media: [],
+      quote: { key: 'om_q1', text: '原话', senderId: 'ou_q_author' },
+      platformRef: { via: 'dsh-im', platform: 'lark', botId: 'lark:cli_acc_A', chatKey: 'lark:cli_acc_A|oc_g', chatName: '已知群名' },
+    });
+    expect(quotedEnv.quote?.senderName).toBe('被引用老哥');
+    expect(quoteUserSpy).toHaveBeenCalledWith('ou_q_author', { user_id_type: 'open_id' });
+
+    // 2. 共用同一显式 dataRoot 的两个账号各自落独立缓存文件，互不覆写
+    const r2 = createOfficialNameResolver({
+      platform: 'lark',
+      satoriId: 'lark:cli_acc_B',
+      dataRoot: join(tmpDir, 'shared-dr'),
+      stickerDir: customStickerDir,
+      getIm: () => undefined,
+      logger,
+    });
+    r1.rememberUserName('ou_same_id', '账号A的名字');
+    r2.rememberUserName('ou_same_id', '账号B的名字');
+    r1.dispose();
+    r2.dispose();
+    const sharedFiles = readdirSync(join(tmpDir, 'shared-dr', '.qqbot')).filter((f) => f.startsWith('im-name-cache-'));
+    expect(sharedFiles.length).toBe(2);
+
+    const r1Reload = createOfficialNameResolver({
+      platform: 'lark',
+      satoriId: 'lark:cli_acc_A',
+      dataRoot: join(tmpDir, 'shared-dr'),
+      stickerDir: customStickerDir,
+      getIm: () => undefined,
+      logger,
+    });
+    const r2Reload = createOfficialNameResolver({
+      platform: 'lark',
+      satoriId: 'lark:cli_acc_B',
+      dataRoot: join(tmpDir, 'shared-dr'),
+      stickerDir: customStickerDir,
+      getIm: () => undefined,
+      logger,
+    });
+    expect(r1Reload.lookupUserName('ou_same_id')).toBe('账号A的名字');
+    expect(r2Reload.lookupUserName('ou_same_id')).toBe('账号B的名字');
+    r1Reload.dispose();
+    r2Reload.dispose();
+
+    // 3. 官方 IM 群聊小传按真实 sessionKey（im:lark:...）暂存，不再错写死 qqbot: 前缀
+    const host = createMockHost();
+    const { agents } = createMockAgents();
+    host.services.set('im', {
+      send: vi.fn(async () => ({ status: 'confirmed' as const })),
+      sendMarkdown: vi.fn(async () => ({ status: 'confirmed' as const })),
+    } satisfies ImServiceLike);
+    const memoRoot = join(tmpDir, 'memo-root');
+    appendMemoLine(memoRoot, 'ou_memo_u1', '喜好：爱吃猫粮', { name: '小传测试君', force: true });
+    const memoCfg = {
+      ...createBaseConfig(memoRoot, {
+        requireMention: false,
+        behavior: {
+          freeIntervalSec: 0,
+          mentionIntervalSec: 0,
+          directIntervalSec: 0,
+          debounce: { enabled: false, silenceSec: 3, maxMsgs: 10, mentionDelayed: true, busySendMode: 'queue' },
+        },
+        localModel: { enabled: true, mode: 'observe', threshold: 0.5, fallbackEnabled: true },
+      }),
+      transport: 'official-im',
+      platform: 'lark',
+      officialSatoriId: 'lark:cli_memo_1',
+      settingsNs: 'im-qqbot-lark-memo1',
+      dataRoot: memoRoot,
+    } as unknown as ImQQBotConfig;
+    const handle = installOfficialImBridge(host.ctx, agents, memoCfg, logger, {
+      claimsOverride: ['lark:cli_memo_1'],
+      ownedByInstance: true,
+    });
+    await host.waterfall('im/message', makeImEvent({
+      botId: 'lark:cli_memo_1',
+      chatId: 'oc_memo_grp',
+      chatType: 'group',
+      sender: { id: 'ou_memo_u1', name: '小传测试君' },
+      text: '今天猫粮真好吃',
+      mentions: { self: true, all: false },
+      addressed: true,
+    }), vi.fn(async (): Promise<ImOutcomeLike> => ({ kind: 'ignored' })));
+    const picked = takePendingMemo('im:lark:cli_memo_1:group:oc_memo_grp');
+    expect(picked).toBeDefined();
+    expect(picked?.name).toBe('小传测试君');
+    expect(picked?.lines.some((l) => l.includes('爱吃猫粮'))).toBe(true);
+    await handle.dispose();
   });
 });
