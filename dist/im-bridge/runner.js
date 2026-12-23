@@ -481,12 +481,13 @@ export class ClaimedBotRuntime {
         if (!verified.ok) {
             if (verified.code === 'not-ours')
                 return { handled: false, reason: 'not-ours' };
-            if (verified.code === 'duplicate')
+            // 同 eventId 重复投递无需重复回执；短窗口新点击（rate-limited）必须同步回执 Toast 结束平台 3s 回调窗口
+            if (verified.code === 'duplicate-event')
                 return { handled: true, reason: 'button-duplicate' };
             if (verified.toast) {
                 replyToast(verified.code === 'forbidden' ? 'warning' : 'info', verified.toast);
             }
-            this.logger.debug?.(`[im-bridge] 拒绝按钮回调 (${this.satoriId} ${params.chatKey} btn=${params.buttonId} user=${params.userId}): ${verified.code}`);
+            this.logger.debug?.(`[im-bridge] 拒绝按钮回调 (${this.satoriId} ${params.chatKey} btn=${params.buttonId} user=${uid}): ${verified.code}`);
             return { handled: true, reason: `button-${verified.code}` };
         }
         const rec = verified.record;

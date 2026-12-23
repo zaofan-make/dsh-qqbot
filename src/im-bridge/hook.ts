@@ -410,8 +410,9 @@ class RootImBridgeCoordinator {
     const entry = this.runtimes.get(botId);
     if (!entry) return;
     const refEventId = (() => {
-      const r = event.raw?.referrer as { event_id?: unknown } | undefined;
-      return typeof r?.event_id === 'string' && r.event_id.trim() ? r.event_id.trim() : undefined;
+      const r = event.raw?.referrer as { event_id?: unknown; header?: { event_id?: unknown }; token?: unknown } | undefined;
+      const cand = r?.event_id ?? r?.header?.event_id ?? r?.token;
+      return typeof cand === 'string' && cand.trim() ? cand.trim() : undefined;
     })();
     entry.runtime.handleButtonClick({
       buttonId: String(event.id),
@@ -455,8 +456,9 @@ class RootImBridgeCoordinator {
     const chatKey = `${botId}|${chatId}`;
     const refEventId = (() => {
       if (typeof session.event?.id === 'string' && session.event.id.trim()) return session.event.id.trim();
-      const r = (btn.referrer ?? session.referrer) as { event_id?: unknown } | undefined;
-      return typeof r?.event_id === 'string' && r.event_id.trim() ? r.event_id.trim() : undefined;
+      const r = (btn.referrer ?? session.referrer) as { event_id?: unknown; header?: { event_id?: unknown }; token?: unknown } | undefined;
+      const cand = r?.event_id ?? r?.header?.event_id ?? r?.token;
+      return typeof cand === 'string' && cand.trim() ? cand.trim() : undefined;
     })();
     entry.runtime.handleButtonClick({
       buttonId: String(btn.id),

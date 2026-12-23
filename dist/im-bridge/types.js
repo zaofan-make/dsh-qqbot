@@ -1,3 +1,14 @@
+/**
+ * 统一构造 `<markdown>` Satori 元素（单一事实源，供流式出站与按钮卡片共用）：
+ * 同时填充 `attrs.content` 与文本子节点，兼容 `satori-element` `normalizeMarkdown` 两种读取路径且不双渲染。
+ */
+export function buildOfficialMarkdownElement(text) {
+    return {
+        type: 'markdown',
+        attrs: { content: text },
+        children: [{ type: 'text', attrs: { content: text }, children: [] }],
+    };
+}
 const PLATFORM_PROFILES = {
     lark: {
         key: 'lark',

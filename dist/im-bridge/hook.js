@@ -361,7 +361,8 @@ class RootImBridgeCoordinator {
             return;
         const refEventId = (() => {
             const r = event.raw?.referrer;
-            return typeof r?.event_id === 'string' && r.event_id.trim() ? r.event_id.trim() : undefined;
+            const cand = r?.event_id ?? r?.header?.event_id ?? r?.token;
+            return typeof cand === 'string' && cand.trim() ? cand.trim() : undefined;
         })();
         entry.runtime.handleButtonClick({
             buttonId: String(event.id),
@@ -410,7 +411,8 @@ class RootImBridgeCoordinator {
             if (typeof session.event?.id === 'string' && session.event.id.trim())
                 return session.event.id.trim();
             const r = (btn.referrer ?? session.referrer);
-            return typeof r?.event_id === 'string' && r.event_id.trim() ? r.event_id.trim() : undefined;
+            const cand = r?.event_id ?? r?.header?.event_id ?? r?.token;
+            return typeof cand === 'string' && cand.trim() ? cand.trim() : undefined;
         })();
         entry.runtime.handleButtonClick({
             buttonId: String(btn.id),

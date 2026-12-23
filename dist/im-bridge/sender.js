@@ -18,7 +18,8 @@ import { pathToFileURL } from 'node:url';
 import { isUncertainNetworkError } from '../features/ext-outbound.js';
 import { probeOfficialChannelInfo } from '../features/channel-capabilities.js';
 import { buildOfficialButtonCardElement, OfficialButtonRegistry } from './buttons.js';
-import { getOfficialPlatformProfile, } from './types.js';
+import { buildOfficialMarkdownElement, getOfficialPlatformProfile, } from './types.js';
+export { buildOfficialMarkdownElement };
 const MAX_PEER_CTX = 500;
 const PEER_CTX_TTL_MS = 2 * 60 * 60_000;
 const MAX_QUOTED_KEYS = 500;
@@ -108,14 +109,6 @@ export function buildOfficialMediaElement(kind, src, name) {
         children: [child],
     };
 }
-/** 构造 `<markdown>` 元素（供 `ctx.im.stream` 走 `expandMarkdown` 渲染 GFM，而非纯文本） */
-export function buildOfficialMarkdownElement(text) {
-    return {
-        type: 'markdown',
-        attrs: { content: text },
-        children: [{ type: 'text', attrs: { content: text }, children: [] }],
-    };
-}
 /** 本地路径转 `file://` URL（Windows 盘符路径经 `pathToFileURL` 规范编码） */
 export function toOfficialFileUrl(localPath) {
     const raw = String(localPath ?? '').trim();
@@ -149,13 +142,26 @@ export function createOfficialImSender(opts) {
     const peerContexts = new Map();
     const quotedOnce = new Set();
     const buttonRegistry = opts.buttonRegistry ?? new OfficialButtonRegistry();
-    const channelInfo = (chatKey) => probeOfficialChannelInfo({
-        platform,
-        satoriId,
-        getIm,
-        getFallbackBot,
-        ...(chatKey ? { chatKey } : {}),
-    });
+    const channelInfo = (chatKey) => {
+        // 若调用方未指定 chatKey，优先复用最近已知聊天的 chatKey 尝试命中 `im.bot(chatKey)`，
+        // 防止仅收在 `im` 服务内部、未挂 `root.bots` 的适配器永远跌落到保守基线
+        let effChatKey = chatKey;
+        if (!effChatKey) {
+            for (const ctxEntry of peerContexts.values()) {
+                if (ctxEntry.chatKey) {
+                    effChatKey = ctxEntry.chatKey;
+                    break;
+                }
+            }
+        }
+        return probeOfficialChannelInfo({
+            platform,
+            satoriId,
+            getIm,
+            getFallbackBot,
+            ...(effChatKey ? { chatKey: effChatKey } : {}),
+        });
+    };
     /** 判断是否为“投递结果不确定”错误（平台可能已发出去，严禁降级重发导致双发） */
     const isUncertainSendError = (err) => {
         if (isUncertainNetworkError(err))

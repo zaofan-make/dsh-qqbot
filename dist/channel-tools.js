@@ -33,7 +33,7 @@ import { builtinMountGen, bumpBuiltinMountGen } from './shared/mount-gen.js';
 // 对外仍从本模块导出（session-manager 等历史 import 路径不变）
 export { builtinMountGen, bumpBuiltinMountGen };
 import { makeExtCaps } from './features/ext-capabilities.js';
-import { createQqChannelInfo } from './features/channel-capabilities.js';
+import { createQqChannelInfo, probeOfficialChannelInfo } from './features/channel-capabilities.js';
 import { readDisabledKeys } from './features/ext-packs.js';
 import { verifyHuman, groupRegistryPath } from './api/group-admin.js';
 import { buildPanelGuidePrompt, getCommandCatalog, isValidPanelListResult } from './features/panel-manager.js';
@@ -4249,9 +4249,13 @@ export async function apply(ctx, opts) {
                 }
                 catch { /* 动态探测异常时走下方回退 */ }
             }
-            const gaEnabled = mgrCandidate
-                ?.config?.groupAdmin?.enabled === true;
-            return createQqChannelInfo({ groupAdminEnabled: gaEnabled });
+            const cfg = mgrCandidate?.config;
+            if (cfg?.transport === 'official-im') {
+                const plat = String(cfg.platform || 'unknown').trim() || 'unknown';
+                const sid = String(cfg.officialSatoriId || (cfg.appId ? `${plat}:${cfg.appId}` : '')).trim() || undefined;
+                return probeOfficialChannelInfo({ platform: plat, satoriId: sid });
+            }
+            return createQqChannelInfo({ groupAdminEnabled: cfg?.groupAdmin?.enabled === true });
         };
         /**
          * `enabled(env)` 入参的**唯一**构造点。

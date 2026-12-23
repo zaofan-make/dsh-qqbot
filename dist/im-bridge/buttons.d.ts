@@ -1,6 +1,6 @@
 import type { ChatScope } from '../types.js';
 import type { ChannelInfo } from '../features/channel-capabilities.js';
-import type { SatoriElementLike } from './types.js';
+import { type SatoriElementLike } from './types.js';
 /** 本插件签发的官方 IM 交互按钮统一前缀（非此前缀的按钮由宿主/其他插件自行处理，本桥接器绝不拦截） */
 export declare const OFFICIAL_BUTTON_ID_PREFIX = "qqbot:btn:";
 /** 规范化后的按钮权限约束（对齐 QQ 按钮 `action.permission` 语义） */
@@ -29,7 +29,7 @@ export interface RegisteredOfficialButton {
     /** 登记时间戳（毫秒） */
     readonly createdAt: number;
 }
-/** 按钮权限与归属校验结果 */
+/** 按钮权限与归属校验结果（区分同事件重复投递 `duplicate-event` 与短窗口连点防抖 `rate-limited`） */
 export type ButtonClickAuthResult = {
     ok: true;
     record: RegisteredOfficialButton;
@@ -37,7 +37,7 @@ export type ButtonClickAuthResult = {
     eventId?: string;
 } | {
     ok: false;
-    code: 'not-ours' | 'expired' | 'wrong-chat' | 'forbidden' | 'duplicate';
+    code: 'not-ours' | 'expired' | 'wrong-chat' | 'forbidden' | 'duplicate-event' | 'rate-limited';
     toast?: string;
 };
 /**

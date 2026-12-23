@@ -14,10 +14,12 @@
 import { randomBytes } from 'node:crypto';
 import type { ChatScope } from '../types.js';
 import type { ChannelInfo } from '../features/channel-capabilities.js';
-import type { SatoriElementLike } from './types.js';
+import { buildOfficialMarkdownElement, type SatoriElementLike } from './types.js';
 
 /** 本插件签发的官方 IM 交互按钮统一前缀（非此前缀的按钮由宿主/其他插件自行处理，本桥接器绝不拦截） */
 export const OFFICIAL_BUTTON_ID_PREFIX = 'qqbot:btn:';
+/** 禁用态按钮的不可触发占位前缀（绝不写入注册表，杜绝伪造回调绕过 disabled: true） */
+const DISABLED_BUTTON_ID_PREFIX = 'qqbot:btn-disabled:';
 
 /** 按钮注册表默认最大容量与存活时长（24 小时） */
 const DEFAULT_MAX_BUTTONS = 2000;
@@ -57,10 +59,14 @@ export interface RegisteredOfficialButton {
   readonly createdAt: number;
 }
 
-/** 按钮权限与归属校验结果 */
+/** 按钮权限与归属校验结果（区分同事件重复投递 `duplicate-event` 与短窗口连点防抖 `rate-limited`） */
 export type ButtonClickAuthResult =
   | { ok: true; record: RegisteredOfficialButton; clickKey: string; eventId?: string }
-  | { ok: false; code: 'not-ours' | 'expired' | 'wrong-chat' | 'forbidden' | 'duplicate'; toast?: string };
+  | {
+      ok: false;
+      code: 'not-ours' | 'expired' | 'wrong-chat' | 'forbidden' | 'duplicate-event' | 'rate-limited';
+      toast?: string;
+    };
 
 /**
  * 单个官方 IM 机器人的有界按钮注册表：
@@ -196,11 +202,11 @@ export class OfficialButtonRegistry {
       return { ok: false, code: 'not-ours' };
     }
 
-    // 1. 事件级精确去重（防 im/button 与 interaction/button 双路同时触发同一事件）
+    // 1. 事件级精确去重（防同一平台事件被重复投递；此场景无需再次调用 respond）
     if (params.eventId) {
       this.pruneSeenEvents(now);
       if (this.seenEventIds.has(params.eventId)) {
-        return { ok: false, code: 'duplicate' };
+        return { ok: false, code: 'duplicate-event' };
       }
     }
 
@@ -225,13 +231,13 @@ export class OfficialButtonRegistry {
       };
     }
 
-    // 4. 短窗口双击去重（同一用户在 1.5s 内连点同一消息的同一按钮）
+    // 4. 短窗口双击防抖（1.5s 内全新点击事件带独立回调句柄：必须返回轻量 Toast 结束平台 3s 回调窗口）
     const clickKey = `${params.chatKey}|${params.messageId || ''}|${params.buttonId}|${params.userId}`;
     this.pruneRecentClicks(now);
     const prevAt = this.recentClicks.get(clickKey);
     if (prevAt !== undefined && now - prevAt < CLICK_DEDUPE_WINDOW_MS) {
       if (params.eventId) this.markSeenEvent(params.eventId, now);
-      return { ok: false, code: 'duplicate' };
+      return { ok: false, code: 'rate-limited', toast: '操作太快啦，请稍候' };
     }
 
     // 5. 校验按钮权限（按 QQ action.permission 契约执行）
@@ -382,10 +388,18 @@ function sanitizeHttpHref(raw: unknown): string | undefined {
   return undefined;
 }
 
-/** 解析按钮权限字段，缺省为 `type: 2`（所有人可点） */
+/** 严格解析有限数字（防护 null / 空串被 Number() 隐式转为 0） */
+function parseOptionalInt(raw: unknown): number | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw === 'string' && !raw.trim()) return undefined;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+/** 解析按钮权限字段，缺省（含 undefined / null / 空串）为 `type: 2`（所有人可点） */
 function parseButtonPermission(raw: RawKeyboardButton): OfficialButtonPermission {
   const perm = raw.action?.permission;
-  const t = Number(perm?.type);
+  const t = parseOptionalInt(perm?.type);
   if (t === 0) {
     const ids = Array.isArray(perm?.specify_user_ids)
       ? perm!.specify_user_ids.map((x) => String(x ?? '').trim()).filter(Boolean)
@@ -485,7 +499,8 @@ export function buildOfficialButtonCardElement(params: {
       const disabled = rawBtn.disabled === true ? true : undefined;
       const rawSize = String(rawBtn.size ?? '').trim().toLowerCase();
       const size = (rawSize === 'small' || rawSize === 'medium' || rawSize === 'large') ? rawSize : undefined;
-      const rawType = rawBtn.action?.type !== undefined ? Number(rawBtn.action.type) : (rawBtn.action?.href || rawBtn.action?.url ? 0 : 2);
+      const parsedType = parseOptionalInt(rawBtn.action?.type);
+      const rawType = parsedType !== undefined ? parsedType : (rawBtn.action?.href || rawBtn.action?.url ? 0 : 2);
       const permission = parseButtonPermission(rawBtn);
 
       if (rawType === 0) {
@@ -587,23 +602,30 @@ export function buildOfficialButtonCardElement(params: {
         });
         buttonCount += 1;
       } else {
-        // 先写入两阶段暂存区（pending），待平台确认发送后再 commit，防止失败淘汰既有卡片按钮
-        const rec = registry.stage({
-          chatKey: params.chatKey,
-          scope: params.scope,
-          peerId: params.peerId,
-          actionType: item.actionType,
-          label: item.label,
-          actionData: item.actionData,
-          ...(item.toast ? { toast: item.toast } : {}),
-          permission: item.permission,
-        });
-        registeredIds.push(rec.id);
+        // 禁用态按钮绝不写入回调注册表：仅赋不可触发占位前缀 ID，杜绝伪造回调绕过 disabled: true
+        let btnId: string;
+        if (item.disabled) {
+          btnId = `${DISABLED_BUTTON_ID_PREFIX}${randomBytes(6).toString('base64url')}`;
+        } else {
+          // 先写入两阶段暂存区（pending），待平台确认发送后再 commit，防止失败淘汰既有卡片按钮
+          const rec = registry.stage({
+            chatKey: params.chatKey,
+            scope: params.scope,
+            peerId: params.peerId,
+            actionType: item.actionType,
+            label: item.label,
+            actionData: item.actionData,
+            ...(item.toast ? { toast: item.toast } : {}),
+            permission: item.permission,
+          });
+          registeredIds.push(rec.id);
+          btnId = rec.id;
+        }
         btnEls.push({
           type: 'button',
           attrs: {
             type: 'action',
-            id: rec.id,
+            id: btnId,
             theme: item.theme,
             ...(item.confirm ? { confirm: item.confirm } : {}),
             ...(item.disabled ? { disabled: true } : {}),
@@ -631,11 +653,7 @@ export function buildOfficialButtonCardElement(params: {
   const children: SatoriElementLike[] = [];
   const md = String(params.markdownText ?? '');
   if (md.trim()) {
-    children.push({
-      type: 'markdown',
-      attrs: { content: md },
-      children: [],
-    });
+    children.push(buildOfficialMarkdownElement(md));
   }
   children.push(...buttonGroupElements);
 

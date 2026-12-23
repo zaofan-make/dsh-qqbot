@@ -90,8 +90,12 @@ function registryHas(elements, key) {
     try {
         if (typeof elements.keys === 'function') {
             const keys = elements.keys();
-            if (Array.isArray(keys) && keys.includes(key))
-                return true;
+            if (keys && typeof keys[Symbol.iterator] === 'function') {
+                for (const k of keys) {
+                    if (k === key)
+                        return true;
+                }
+            }
         }
     }
     catch { /* ignore */ }

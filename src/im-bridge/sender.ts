@@ -21,6 +21,7 @@ import { isUncertainNetworkError, type OutboundDecorations } from '../features/e
 import { probeOfficialChannelInfo, type ChannelInfo } from '../features/channel-capabilities.js';
 import { buildOfficialButtonCardElement, OfficialButtonRegistry } from './buttons.js';
 import {
+  buildOfficialMarkdownElement,
   getOfficialPlatformProfile,
   type ChannelCapabilities,
   type ImCoreBotLike,
@@ -31,6 +32,8 @@ import {
   type OfficialPlatformRef,
   type SatoriElementLike,
 } from './types.js';
+
+export { buildOfficialMarkdownElement };
 
 interface InboundPeerContext {
   chatKey: string;
@@ -149,15 +152,6 @@ export function buildOfficialMediaElement(
   };
 }
 
-/** 构造 `<markdown>` 元素（供 `ctx.im.stream` 走 `expandMarkdown` 渲染 GFM，而非纯文本） */
-export function buildOfficialMarkdownElement(text: string): SatoriElementLike {
-  return {
-    type: 'markdown',
-    attrs: { content: text },
-    children: [{ type: 'text', attrs: { content: text }, children: [] }],
-  };
-}
-
 /** 本地路径转 `file://` URL（Windows 盘符路径经 `pathToFileURL` 规范编码） */
 export function toOfficialFileUrl(localPath: string): string {
   const raw = String(localPath ?? '').trim();
@@ -193,14 +187,26 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
   const quotedOnce = new Set<string>();
   const buttonRegistry = opts.buttonRegistry ?? new OfficialButtonRegistry();
 
-  const channelInfo = (chatKey?: string): ChannelInfo =>
-    probeOfficialChannelInfo({
+  const channelInfo = (chatKey?: string): ChannelInfo => {
+    // 若调用方未指定 chatKey，优先复用最近已知聊天的 chatKey 尝试命中 `im.bot(chatKey)`，
+    // 防止仅收在 `im` 服务内部、未挂 `root.bots` 的适配器永远跌落到保守基线
+    let effChatKey = chatKey;
+    if (!effChatKey) {
+      for (const ctxEntry of peerContexts.values()) {
+        if (ctxEntry.chatKey) {
+          effChatKey = ctxEntry.chatKey;
+          break;
+        }
+      }
+    }
+    return probeOfficialChannelInfo({
       platform,
       satoriId,
       getIm,
       getFallbackBot,
-      ...(chatKey ? { chatKey } : {}),
+      ...(effChatKey ? { chatKey: effChatKey } : {}),
     });
+  };
 
   /** 判断是否为“投递结果不确定”错误（平台可能已发出去，严禁降级重发导致双发） */
   const isUncertainSendError = (err: unknown): boolean => {

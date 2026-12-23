@@ -4373,7 +4373,6 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
 
   it('PR #164 端到端 im/button 点击回调接管：同步 Toast 回执、权限/跨会话校验、双击去重、唤醒会话，以及有 dsh-im 时 interaction/button 不绕过准入', async () => {
     const listeners = new Map<string, Array<(...args: unknown[]) => unknown>>();
-    const followups: Array<{ sessionId: string; text: string }> = [];
     const mockBot: ImCoreBotLike = {
       id: 'lark:cli_btn_e2e',
       platform: 'lark',
@@ -4514,16 +4513,27 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
       } as ImButtonEventLike);
       expect(respondOk).toHaveBeenCalledWith({ toast: { type: 'info', content: '小鱼干已递出' } });
 
-      // 4. 短窗口内双击同一按钮：静默去重，不重复回复也不重复唤醒
-      const respondDup = vi.fn();
+      // 4a. 短窗口内双击同一按钮（全新 eventId）：防抖拦截且同步回执轻量 Toast 结束平台 3s 回调窗口
+      const respondRateLimited = vi.fn();
       btnListeners[0]!({
         id: allBtnId,
         chat: { key: 'lark:cli_btn_e2e|oc_grp_1', bot: 'lark:cli_btn_e2e', ref: { id: 'oc_grp_1', type: 'group' } },
         user: { id: 'ou_guest', name: '路人甲' },
         time: Date.now(),
-        raw: { id: allBtnId, message: { id: 'om_sent_card' }, referrer: { event_id: 'ev_ok_2' }, respond: respondDup },
+        raw: { id: allBtnId, message: { id: 'om_sent_card' }, referrer: { event_id: 'ev_ok_2' }, respond: respondRateLimited },
       } as ImButtonEventLike);
-      expect(respondDup).not.toHaveBeenCalled();
+      expect(respondRateLimited).toHaveBeenCalledWith({ toast: { type: 'info', content: '操作太快啦，请稍候' } });
+
+      // 4b. 同一 eventId 重复投递：静默去重，不重复调用 respond
+      const respondSameEvent = vi.fn();
+      btnListeners[0]!({
+        id: allBtnId,
+        chat: { key: 'lark:cli_btn_e2e|oc_grp_1', bot: 'lark:cli_btn_e2e', ref: { id: 'oc_grp_1', type: 'group' } },
+        user: { id: 'ou_guest', name: '路人甲' },
+        time: Date.now(),
+        raw: { id: allBtnId, message: { id: 'om_sent_card' }, referrer: { event_id: 'ev_ok_1' }, respond: respondSameEvent },
+      } as ImButtonEventLike);
+      expect(respondSameEvent).not.toHaveBeenCalled();
 
       // 5. 非本插件按钮（无 qqbot:btn: 前缀）：原样放行不调用 respond
       const respondOther = vi.fn();
@@ -4866,5 +4876,83 @@ export default async function (ctx, next) {
       owners: new Set(),
     });
     expect(v2.ok).toBe(true);
+
+    // 8. v3 收口校验：
+    //    8a. <markdown> 节点与 buildOfficialMarkdownElement 保持单一事实口径（带 text 子节点）
+    expect(builtLark!.element.children[0]).toEqual(buildOfficialMarkdownElement('确认语义与外链权限'));
+
+    //    8b. disabled: true 动作按钮不进注册表且签发不可触发占位前缀；null/空串不被 Number() 误转为 0
+    const regV3 = new OfficialButtonRegistry();
+    const builtV3 = buildOfficialButtonCardElement({
+      markdownText: 'v3 边界测试',
+      keyboard: {
+        rows: [
+          {
+            buttons: [
+              { id: 'dis_1', disabled: true, render_data: { label: '已领取' }, action: { type: 2, data: '领取', enter: true } },
+              { id: 'null_perm', render_data: { label: '空权限' }, action: { type: null, permission: { type: null }, data: '正常指令', enter: true } },
+            ],
+          },
+        ],
+      },
+      channel: mixedChan,
+      registry: regV3,
+      chatKey: 'lark:cli_mixed_lim|oc_v3',
+      scope: 'group',
+      peerId: 'oc_v3',
+    });
+    expect(builtV3).not.toBeNull();
+    const v3Btns = builtV3!.element.children.filter((c) => c.type === 'button-group').flatMap((g) => g.children);
+    expect(v3Btns.length).toBe(2);
+    expect(String(v3Btns[0]!.attrs.id)).toMatch(/^qqbot:btn-disabled:/);
+    expect(OfficialButtonRegistry.isOurs(String(v3Btns[0]!.attrs.id))).toBe(false);
+    // 只有非禁用的第 2 个按钮进入暂存区，且 action.type=null / permission.type=null 均安全按 type=2 处理
+    expect(regV3.pendingSize).toBe(1);
+    const activeV3Id = String(v3Btns[1]!.attrs.id);
+    expect(regV3.get(activeV3Id)?.permission.type).toBe(2);
+
+    //    8c. elements.keys() 返回非数组迭代器（Set.values()）也能正确探测；sender.channelInfo() 无参借已知 chatKey 命中 im.bot()
+    const iterBot: ImCoreBotLike = {
+      id: 'slack:sl_1',
+      platform: 'slack',
+      modes: {
+        blocks: {
+          id: 'blocks',
+          elements: { keys: () => new Set(['element.b', 'element.button.action']).values() },
+          limits: { 'limit.buttons.row': 3, 'limit.buttons.rows': 4 },
+        },
+      },
+    };
+    const imOnlySender = createOfficialImSender({
+      satoriId: 'slack:sl_1',
+      platform: 'slack',
+      getIm: () => ({
+        bot: (ck: string) => (ck === 'slack:sl_1|C123' ? iterBot : undefined),
+        send: vi.fn(async () => ({ status: 'confirmed' as const })),
+        sendMarkdown: vi.fn(async () => ({ status: 'confirmed' as const })),
+      }),
+      logger: createLogger(),
+    });
+    imOnlySender.rememberInboundContext({
+      platform: 'slack',
+      satoriId: 'slack:sl_1',
+      selfId: 'sl_1',
+      scope: 'group',
+      peerId: 'C123',
+      messageId: 'm_sl_1',
+      senderId: 'U1',
+      text: 'hi',
+      rawText: 'hi',
+      media: [],
+      wasMentioned: true,
+      addressed: true,
+      mentionsAll: false,
+      timestamp: Date.now(),
+      platformRef: { chatKey: 'slack:sl_1|C123', messageKey: 'slack:sl_1|m_sl_1', via: 'dsh-im' },
+      raw: {},
+    });
+    const slChan = imOnlySender.channelInfo();
+    expect(slChan.has('buttonCallback')).toBe(true);
+    expect(slChan.limits.buttonsPerRow).toBe(3);
   });
 });

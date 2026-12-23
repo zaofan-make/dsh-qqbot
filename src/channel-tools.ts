@@ -48,7 +48,7 @@ import { builtinMountGen, bumpBuiltinMountGen } from './shared/mount-gen.js';
 // 对外仍从本模块导出（session-manager 等历史 import 路径不变）
 export { builtinMountGen, bumpBuiltinMountGen };
 import { makeExtCaps } from './features/ext-capabilities.js';
-import { createQqChannelInfo, type ChannelInfo } from './features/channel-capabilities.js';
+import { createQqChannelInfo, probeOfficialChannelInfo, type ChannelInfo } from './features/channel-capabilities.js';
 import { readDisabledKeys } from './features/ext-packs.js';
 import { verifyHuman, groupRegistryPath, type PanelRecord } from './api/group-admin.js';
 import { buildPanelGuidePrompt, getCommandCatalog, isValidPanelListResult } from './features/panel-manager.js';
@@ -4038,9 +4038,21 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
           if (info && typeof info === 'object' && typeof info.has === 'function') return info;
         } catch { /* 动态探测异常时走下方回退 */ }
       }
-      const gaEnabled = (mgrCandidate as { config?: { groupAdmin?: { enabled?: boolean } } } | undefined)
-        ?.config?.groupAdmin?.enabled === true;
-      return createQqChannelInfo({ groupAdminEnabled: gaEnabled });
+      const cfg = (mgrCandidate as {
+        config?: {
+          transport?: string;
+          platform?: string;
+          officialSatoriId?: string;
+          appId?: string;
+          groupAdmin?: { enabled?: boolean };
+        };
+      } | undefined)?.config;
+      if (cfg?.transport === 'official-im') {
+        const plat = String(cfg.platform || 'unknown').trim() || 'unknown';
+        const sid = String(cfg.officialSatoriId || (cfg.appId ? `${plat}:${cfg.appId}` : '')).trim() || undefined;
+        return probeOfficialChannelInfo({ platform: plat, satoriId: sid });
+      }
+      return createQqChannelInfo({ groupAdminEnabled: cfg?.groupAdmin?.enabled === true });
     };
 
     /**

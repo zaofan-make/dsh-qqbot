@@ -17,6 +17,18 @@ export interface SatoriElementLike {
   children: SatoriElementLike[];
 }
 
+/**
+ * 统一构造 `<markdown>` Satori 元素（单一事实源，供流式出站与按钮卡片共用）：
+ * 同时填充 `attrs.content` 与文本子节点，兼容 `satori-element` `normalizeMarkdown` 两种读取路径且不双渲染。
+ */
+export function buildOfficialMarkdownElement(text: string): SatoriElementLike {
+  return {
+    type: 'markdown',
+    attrs: { content: text },
+    children: [{ type: 'text', attrs: { content: text }, children: [] }],
+  };
+}
+
 export type SatoriFragmentLike = string | SatoriElementLike | readonly (string | SatoriElementLike)[];
 
 export interface ImChatRefLike {
@@ -141,8 +153,8 @@ export interface ImCoreModeLike {
   readonly id?: string;
   readonly elements?: {
     has?: (key: string) => boolean;
-    keys?: () => readonly string[];
-    tags?: () => readonly string[];
+    keys?: () => Iterable<string>;
+    tags?: () => Iterable<string>;
   };
   readonly limits?: Partial<Record<string, number>>;
 }

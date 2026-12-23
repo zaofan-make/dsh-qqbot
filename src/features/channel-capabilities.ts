@@ -207,8 +207,12 @@ function registryHas(elements: ImCoreModeLike['elements'], key: string): boolean
   } catch { /* ignore */ }
   try {
     if (typeof elements.keys === 'function') {
-      const keys = elements.keys();
-      if (Array.isArray(keys) && keys.includes(key)) return true;
+      const keys = elements.keys() as Iterable<string> | undefined;
+      if (keys && typeof keys[Symbol.iterator] === 'function') {
+        for (const k of keys) {
+          if (k === key) return true;
+        }
+      }
     }
   } catch { /* ignore */ }
   return false;
