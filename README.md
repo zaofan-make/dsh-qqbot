@@ -1,8 +1,8 @@
 # @zaofan/dsh-qqbot
 
-[![License: AFL-3.0](https://img.shields.io/badge/License-AFL--3.0-blue.svg)](./LICENSE) ![Platform](https://img.shields.io/badge/platform-QQ%20Bot%20(dsh)-blue)
+[![License: AFL-3.0](https://img.shields.io/badge/License-AFL--3.0-blue.svg)](./LICENSE) ![Platform](https://img.shields.io/badge/platform-QQ%20%2B%20Feishu%2FLark%20(dsh)-blue) ![Version](https://img.shields.io/badge/version-2.0.0-brightgreen)
 
-基于 [deepseek-harness](https://github.com/deepseek-ai/deepseek-harness) (dsh) 的 QQ Bot IM 插件**增强 fork**：将 QQ 消息平台作为 dsh agent 的前端协议驱动，并加入表情包图库、富媒体收发、定时任务、多实例人格、好感度系统、可视化设置面板等能力。
+基于 [deepseek-harness](https://github.com/deepseek-ai/deepseek-harness) (dsh) 的多平台 IM 机器人**增强插件**（QQ 官方 Bot 直连 + **v2.0.0 起支持一等接管 DSH 官方 IM 渠道：飞书/Lark 等**）：为每个群聊/私聊分配独立 dsh 会话，并提供表情包图库、小传记忆、好感度、富媒体与按钮交互卡片、智能价值评分、定时任务、多实例人格、可视化设置面板与完整扩展生态。
 
 📦 仓库: [zaofan-make/dsh-qqbot](https://github.com/zaofan-make/dsh-qqbot)（fork 自 [tencent-connect/dsh-qqbot](https://github.com/tencent-connect/dsh-qqbot)；改动都在这一侧，升级/重装上游会被冲掉）
 
@@ -11,7 +11,16 @@
 中文 | [English](./README_EN.md) ｜ 📖 **[用户手册](./docs/USER-GUIDE.md)**（配置项 / 内置命令 / 自定义扩展 / 群管理 / 智能回复 / 架构…）
 ## 🐋 她能帮你……
 
-**一句话**：把 dsh 的 QQ 机器人养成"活鱼"——会存表情包、会挑图回你、到点自己开口、记得住谁跟它亲疏远近，一台电脑还能同时养好几条性格不同的鲸鱼。
+**一句话**：把 dsh 的 **QQ & 飞书/Lark** 机器人养成"活鱼"——每个群/私聊独立会话、会存表情包、会挑图回你、会发交互按钮卡片、到点自己开口、记得住谁跟它亲疏远近，一台电脑还能同时养好几条性格不同的鲸鱼。
+
+**🚀 不止 QQ！一键接管 DSH 官方 IM（飞书 / Lark 首发，为 Telegram / Discord 等预留接口）**（v2.0.0 重磅升级）
+DSH 0.3.0 官方实验 IM 插件虽然能扫码连飞书，但所有群和私聊默认全挤在**同一个会话**里，也没有表情包、小传记忆、好感度、防抖与扩展。v2.0.0 把官方 IM 连接器直接升格为**一等账号**：
+- **一键 UI 认领**：在设置页「账号与预设 → 点加号 → **认领官方 IM 机器人**」选中你在官方插件里建好的飞书号，自动隔离数据目录（`dshqqbot-im/<platform>-<selfId>`）并防 QQ 同号互踢，无需改一行配置文件
+- **每群 / 每私聊独立会话 + 全管线满血上线**：自动按群与私聊拆出独立 DSH 会话；**防抖聚合、群冷却、`bge-small-zh` 价值评分、小传记忆、好感度/熟识度、表情包自动收藏与检索发送、图片聚合拼图、定时任务、悬浮球 Dock 聊天与全套扩展**原样全跑通
+- **紧凑媒体按需下载（不刷盘、不拖慢上下文）**：飞书收到的图/文件/音频不再盲目全量落盘占满硬盘，而是生成紧凑引用 `im-media:#seq.index`，AI 需要时再调 `download_im_media` 按需落盘（跨群隔离、50 MiB / 30s 超时守卫）
+- **真实姓名与中文群名解析**：统一的跨平台 `OfficialNameResolver` 转换口（支持飞书 `i18n_names.zh_cn` 中文群名、群成员/私聊真名与 `[当前会话]` 坐标注入，按账号隔离缓存、不污染发言台账）
+- **交互按钮卡片零改造直出 + 运行时渠道能力探测**：现有 QQ `ctx.setKeyboard(...)` 扩展（如情绪按钮、模型切换卡）**无需改代码**即可自动翻译为飞书原生按钮卡片并接管回调（0ms 原生 Toast + 权限/防抖/二次确认弹窗）；所有扩展点统一提供 `ctx.channel` / `env.channel` 运行时能力探测，方便同时适配 QQ、飞书乃至未来的 Telegram / Discord；更支持通过扩展直出飞书 **Card JSON 2.0** 炫酷交互卡片（彩色顶栏、双图宫格、折叠面板、表格、VChart 图表、原生表单与点击原地 `PATCH` 刷新）！
+- 👉 **如何安装官方隐藏实验 IM 插件并认领飞书机器人**：见下方 **[🔌 进阶：安装 DSH 官方隐藏实验 IM 插件（接入飞书 / Lark）](#official-im-install)**。
 
 **🧠 记得住每一个群友**
 聊几句她就会给你建一份**小传**（身份 / 本事 / 经历 / 成就 / 喜好与雷区 / 价值观 / 和她的关系 / 对你的期望），
@@ -534,18 +543,64 @@ env.user / env.owners / env.peer · env.log() · env.kernel（全权限遥控器
 > 这一个包内——装完它，dsh Web「设置」里就会出现「QQ 机器人 (im-qqbot)」面板（多账号时每个实例各一页），
 > **无需再单独安装 dsh-qqbot-settings**。
 
-### 方式一（发布到 npm 后）：一条命令
+### 方式一（推荐）：一条命令从 npm 安装
 
 ```powershell
 npx @deepseek-ai/dsh plugin --profile web add @zaofan/dsh-qqbot
 ```
 
-> 尚未发布到 npm 前，请用下面的方式二。
+> 若系统已将 `dsh` 加入 PATH，可直接运行：`dsh plugin --profile web add @zaofan/dsh-qqbot`（升级到最新版同上，或指定 `@zaofan/dsh-qqbot@2.0.0`）。
 
 > ⚠️ **从 GitHub 直装（`github:zaofan-make/dsh-qqbot`）需要编译产物 `dist/`，而仓库不提交 `dist`。**
 > 包已声明 `prepare` 脚本，pnpm 安装时会自动编译；
 > 若你的包管理器没自动跑（或报 `failed to import` / 找不到 `dist/index.js`），
 > 手动在插件目录执行一次 `npm run build` 即可。**最省事的做法是用 npm 上的发布版**（`@zaofan/dsh-qqbot`）。
+
+<a id="official-im-install"></a>
+### 🔌 进阶：安装 DSH 官方隐藏实验 IM 插件（接入飞书 / Lark）
+
+> 想把**飞书 / Lark**（以及未来 DSH 官方支持的 Telegram / Discord 等渠道）接入本插件，享受每群独立会话、表情包、小传、好感度、交互卡片和扩展生态？只需 **4 步**！
+
+**第 1 步：手动安装官方隐藏的实验性 IM 插件**
+
+DSH 官方的 `IM 机器人` 套件（`@deepseek-ai/dsh-im-bundle`）目前处于 **0.3.0-rc 实验阶段**，默认**隐藏在插件市场之外**（且 npm 默认 `latest` 标签仍是较旧的 `0.2.x`，必须带上 `@next` 安装与 DSH 0.3.0-rc 配套的版本）：
+
+```powershell
+# 装到 web profile（如已把 dsh 加入 PATH）
+dsh plugin --profile web add @deepseek-ai/dsh-im-bundle@next
+
+# 若提示找不到 dsh 命令，改用 npx：
+npx @deepseek-ai/dsh plugin --profile web add @deepseek-ai/dsh-im-bundle@next
+```
+
+> 💡 可选：如果你想顺便让 AI 拥有飞书云文档 / 多维表格 / `lark-cli` 等官方工具能力，也可以再装一个官方配套包：`dsh plugin --profile web add @deepseek-ai/dsh-feishu@next`。
+
+**第 2 步：在 DSH Web 启用「IM 机器人」插件**
+
+1. 重启 `dsh web`；
+2. 点击左侧导航栏 **「插件」** → 找到 **「IM 机器人 (`@deepseek-ai/dsh-im-bundle`)」**（版本应为 `v0.3.0-rc.x`）；
+3. 确认右上角启用开关为**打开**状态。
+
+**第 3 步：在官方「机器人」页扫码创建飞书机器人**
+
+1. 点击左侧导航栏新出现的 **「机器人」** → **添加机器人**；
+2. 用**飞书 / Lark** 扫码一键建号（或直接填已有飞书自建应用的 App ID / App Secret）；
+3. 点「**编辑**」配置好工作目录与权限范围，并点「**检查配置**」补齐飞书开放平台应用所需权限（例如：接收群消息、读取群信息/成员名、收发图片文件等；如果希望群里不 @ 也能看到上下文，请在飞书开放平台勾选对应群消息事件权限）。
+
+**第 4 步：在本插件设置页一键认领**
+
+1. 打开 **设置 → QQ 机器人 → 账号与预设**；
+2. 点击 **加号（＋）** → 选择 **「🔗 认领官方 IM 机器人」**；
+3. 在弹出的列表中选中你刚建好的飞书机器人 → 确认工作区与预设 → **保存并重启 `dsh web`**。
+
+完成！重启后，在账号列表里看到 **`官方 飞书`** 亮起绿点，即表示接管成功：
+- 本插件会在 `im/message` 与 `im/button` 层自动拦截该账号的收发，**按群/私聊拆出独立会话**（不再挤在官方单会话里）；
+- 数据默认隔离在 `<工作区>/dshqqbot-im/<platform>-<selfId>`，即使和 QQ 机器人共用同一个工作区目录也不会串台；
+- 若同时在官方插件和本插件配了同一个 QQ AppID，系统会自动拦截防双连互踢。
+
+> 💡 **飞书发图 / 群昵称 / 卡片小贴士**：
+> - 认领后若飞书里发图提示失败，请确认飞书开放平台已开启 `im:resource` 图片/文件上传权限，且版本已发布生效；
+> - 扩展想要发挥飞书专属的 **Card JSON 2.0** 完整能力（表格、VChart 图表、原生表单、点击原地刷新卡片），可以在 `ctx.channel.platform === 'lark'` 分支里通过飞书 API 或自定义工具扩展自由构建；普通按钮卡片直接用 `ctx.setKeyboard(...)` 即可自动跨平台翻译！
 
 ### 方式二：源码分发（当前推荐）
 
