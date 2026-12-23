@@ -310,8 +310,13 @@ function safeId(id: string): string {
   return String(id).replace(/[^0-9A-Za-z_-]/gu, '');
 }
 
+/** 统一计算某会话在 `.qqbot/msg-history/` 下的目录名（供 session-kind 历史恢复复用同一口径） */
+export function historyPeerDirName(scope: 'group' | 'c2c', peerId: string): string {
+  return `${scope}_${safeId(peerId)}`;
+}
+
 function dirOf(root: string, scope: 'group' | 'c2c', peerId: string): string {
-  return join(root, `${scope}_${safeId(peerId)}`);
+  return join(root, historyPeerDirName(scope, peerId));
 }
 
 /** 初始化（bootstrap 启动时调一次）：建目录 + 清过期 */

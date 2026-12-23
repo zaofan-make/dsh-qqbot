@@ -292,7 +292,8 @@ export function createOfficialImPipeline(opts) {
         if (disposed)
             return { handled: false, reason: 'disposed' };
         // 同步把解析后的群名/对方姓名写入 session-kind 缓存，供 pre-step 注入 `[当前会话]` 上下文块
-        const kindBotId = `${platform}:${String(config.appId ?? '')}`;
+        // 与 session-manager.ts 读取口径保持一致：QQ 平台用裸 appId，其余平台用 `${platform}:${appId}`
+        const kindBotId = platform === 'qq' ? String(config.appId ?? '') : `${platform}:${String(config.appId ?? '')}`;
         if (env.scope === 'group' && env.platformRef.chatName) {
             rememberGroupName(kindBotId, env.peerId, env.platformRef.chatName);
         }

@@ -242,9 +242,12 @@ const LARK_NAME_PROVIDER: OfficialNameProvider = {
     if (typeof api?.getChat === 'function') {
       const res = await api.getChat(chatId, undefined, ctx.signal);
       throwIfLarkErrorPayload(res);
-      // 飞书改名后 i18n_names.zh_cn 会立即更新，而顶层 name 常残留初始默认名（如 "用户902792"），优先取中文名
+      // 飞书改名后 i18n_names.zh_cn 会立即更新，而顶层 name 常残留初始默认名（如 "用户902792"），优先取中文名；
+      // 逐项清洗后再回退，避免空白串或等于 chatId 的 zh_cn 短路吞掉有效顶层 name
       const zhName = res?.data?.i18n_names?.zh_cn ?? res?.i18n_names?.zh_cn;
-      const name = sanitizeResolvedName(zhName || res?.data?.name || res?.name, chatId);
+      const name = sanitizeResolvedName(zhName, chatId)
+        ?? sanitizeResolvedName(res?.data?.name, chatId)
+        ?? sanitizeResolvedName(res?.name, chatId);
       if (name) return name;
     }
     return probeGenericChatName(ctx, chatId, scope);

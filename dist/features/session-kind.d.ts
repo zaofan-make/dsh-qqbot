@@ -62,7 +62,7 @@ export interface SessionKindInfo {
     botState?: BotGroupState;
 }
 /**
- * 描述当前会话的渠道与名字（**同步**：缓存 → 历史文件兜底，绝不在回合里等网络）。
+ * 描述当前会话的渠道与名字（**同步**：内存缓存命中时零磁盘 I/O，仅缺失时懒读历史兜底）。
  *
  * @param dataRoot 数据根（读 `{dataRoot}/.qqbot/msg-history/…` 兜底用）
  * @param scope    `group` / `c2c`

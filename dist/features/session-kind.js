@@ -18,6 +18,22 @@
  */
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { cleanInboundText } from '../shared/mention-clean.js';
+import { historyPeerDirName } from './msg-history.js';
+/** 清洗外部展示名（群名/昵称）：去 BiDi/换行、全角化尖括号防 `</system-reminder>` 注入、限长 64 码点 */
+function cleanHintName(raw) {
+    if (typeof raw !== 'string')
+        return '';
+    const cleaned = cleanInboundText(raw)
+        .replace(/[\r\n\t]+/g, ' ')
+        .replace(/</g, '＜')
+        .replace(/>/g, '＞')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
+    if (!cleaned)
+        return '';
+    return Array.from(cleaned).slice(0, 64).join('').trim();
+}
 /** 群名缓存：gid → name */
 const groupNameCache = new Map();
 /** 缓存 key 必须带 **bot 身份(appId)** —— 同一进程里可能跑多个实例(im-qqbot-2/3)，
@@ -46,7 +62,7 @@ export function cachedUserName(botId, openid) {
 /** 记下入站消息自带或刚解析的昵称（私聊 `senderName`、群名片），比 API 快且免费；名字变更时立即刷新 */
 export function rememberUserName(botId, openid, name) {
     const id = String(openid || '').trim();
-    const nm = String(name || '').trim();
+    const nm = cleanHintName(name);
     if (!id || !nm || nm === id)
         return;
     const key = botKey(botId) + id;
@@ -58,7 +74,7 @@ export function rememberUserName(botId, openid, name) {
 /** 手动写入群名（别处已经拿到时用，例如群名接口的调用方） */
 export function rememberGroupName(botId, gid, name) {
     const id = String(gid || '').trim();
-    const nm = String(name || '').trim();
+    const nm = cleanHintName(name);
     if (!id || !nm || nm === id)
         return;
     groupNameCache.set(botKey(botId) + id, { name: nm, at: Date.now() });
@@ -161,9 +177,12 @@ function peerFromHistory(dataRoot, scope, peerId) {
     }
     return found;
 }
-/** 真正的读盘实现（带缓存的那层在外面） */
+/** 真正的读盘实现（带缓存的那层在外面；复用 msg-history 写入端目录规范化规则） */
 function scanHistoryPeer(root, scope, peerId) {
-    const dir = join(root, '.qqbot', 'msg-history', `${scope}_${peerId}`);
+    const dirName = historyPeerDirName(scope, peerId);
+    if (dirName === `${scope}_`)
+        return { name: '', senderId: '' };
+    const dir = join(root, '.qqbot', 'msg-history', dirName);
     try {
         if (!existsSync(dir))
             return { name: '', senderId: '' };
@@ -171,7 +190,7 @@ function scanHistoryPeer(root, scope, peerId) {
         if (scope === 'group') {
             // 群名文件形如 `今天一起包饺子.txt`（不含日期/下划线的才算）
             const txt = files.find((f) => f.endsWith('.txt') && f !== '_索引.txt' && !/^\d{4}-\d{2}-\d{2}/.test(f));
-            return { name: txt ? txt.slice(0, -4).trim() : '', senderId: '' };
+            return { name: txt ? cleanHintName(txt.slice(0, -4)) : '', senderId: '' };
         }
         // 私聊：最后两个 jsonl 里最近一条"不是机器人自己"的 s 与 n
         const jsonls = files.filter((f) => f.endsWith('.jsonl')).sort().reverse().slice(0, 2);
@@ -183,7 +202,7 @@ function scanHistoryPeer(root, scope, peerId) {
                     const j = JSON.parse(String(lines[i] ?? '{}'));
                     if (j && j.me !== true && j.s && j.s !== 'self') {
                         const sid = String(j.s).trim();
-                        const nm = String(j.n ?? '').trim();
+                        const nm = cleanHintName(j.n);
                         if (!fallbackSenderId)
                             fallbackSenderId = sid;
                         if (nm && nm !== sid && nm !== peerId)
@@ -199,7 +218,7 @@ function scanHistoryPeer(root, scope, peerId) {
     return { name: '', senderId: '' };
 }
 /**
- * 描述当前会话的渠道与名字（**同步**：缓存 → 历史文件兜底，绝不在回合里等网络）。
+ * 描述当前会话的渠道与名字（**同步**：内存缓存命中时零磁盘 I/O，仅缺失时懒读历史兜底）。
  *
  * @param dataRoot 数据根（读 `{dataRoot}/.qqbot/msg-history/…` 兜底用）
  * @param scope    `group` / `c2c`
@@ -212,11 +231,11 @@ export function describeSessionKind(dataRoot, botId, scope, peerId, peerName, op
     const pid = String(peerId || '');
     const platform = String(opts?.platform ?? '').trim().toLowerCase() || 'qq';
     const isOfficial = platform !== 'qq';
-    const hist = peerFromHistory(String(dataRoot || ''), kind, pid);
     if (kind === 'group') {
-        const inline = String(peerName || '').trim();
+        const inline = cleanHintName(peerName);
         const validInline = inline && inline !== pid ? inline : '';
-        const name = validInline || cachedGroupName(botId, pid) || hist.name;
+        const cached = cleanHintName(cachedGroupName(botId, pid));
+        const name = validInline || cached || peerFromHistory(String(dataRoot || ''), 'group', pid).name;
         return {
             kind,
             name,
@@ -224,22 +243,30 @@ export function describeSessionKind(dataRoot, botId, scope, peerId, peerName, op
             ...(isOfficial ? { platform } : {}),
         };
     }
-    const resolvedSenderId = String(opts?.senderId || '').trim() || hist.senderId || '';
-    const inline = String(peerName || '').trim();
-    const isRealName = (s) => Boolean(s && s !== pid && (!resolvedSenderId || s !== resolvedSenderId));
-    const candidates = [
+    const optSenderId = String(opts?.senderId || '').trim();
+    const inline = cleanHintName(peerName);
+    const isRealName = (s, sid) => Boolean(s && s !== pid && (!sid || s !== sid));
+    const memName = [
         inline,
-        cachedUserName(botId, pid),
-        resolvedSenderId && resolvedSenderId !== pid ? cachedUserName(botId, resolvedSenderId) : '',
-        hist.name,
-    ];
-    const name = candidates.find(isRealName) ?? '';
+        cleanHintName(cachedUserName(botId, pid)),
+        optSenderId && optSenderId !== pid ? cleanHintName(cachedUserName(botId, optSenderId)) : '',
+    ].find((s) => isRealName(s, optSenderId)) ?? '';
+    // 懒加载历史：仅在缺有效昵称，或官方私聊缺对端 senderId 时才读磁盘
+    const needHist = !memName || (isOfficial && !optSenderId);
+    const hist = needHist ? peerFromHistory(String(dataRoot || ''), 'c2c', pid) : { name: '', senderId: '' };
+    const resolvedSenderId = optSenderId || hist.senderId || '';
+    const name = memName
+        || (resolvedSenderId && resolvedSenderId !== pid && resolvedSenderId !== optSenderId
+            ? cleanHintName(cachedUserName(botId, resolvedSenderId))
+            : '')
+        || (isRealName(hist.name, resolvedSenderId) ? hist.name : '');
     return {
         kind,
         name,
         peerId: pid,
         ...(isOfficial ? { platform } : {}),
-        ...(isOfficial && resolvedSenderId ? { senderId: resolvedSenderId } : {}),
+        // 仅当对端 ID 与 chat_id 不同时才附带 senderId（如飞书 oc_ vs ou_；TG 两者相同不重复输出）
+        ...(isOfficial && resolvedSenderId && resolvedSenderId !== pid ? { senderId: resolvedSenderId } : {}),
     };
 }
 /** 注入正文里 openid 只给尾号：够核对，省 token */
@@ -316,22 +343,23 @@ export function buildSessionKindHint(info) {
     const NL = String.fromCharCode(10);
     const platKey = String(info.platform ?? '').trim().toLowerCase();
     const isOfficial = Boolean(platKey && platKey !== 'qq');
+    const safeName = cleanHintName(info.name);
     if (isOfficial) {
         const platName = platformDisplayName(info.platform);
         if (info.kind === 'group') {
-            const namePart = info.name ? `群名「${info.name}」` : '群名未取到';
+            const namePart = safeName ? `群名「${safeName}」` : '群名未取到';
             return `[当前会话] 渠道=${platName} 群聊 · ${namePart} · chat_id=${info.peerId}`
                 + NL
                 + '这是群聊：发言会被群里所有人看到，别按私聊口吻假设。';
         }
-        const namePart = info.name ? `对方「${info.name}」` : '对方昵称未取到';
+        const namePart = safeName ? `对方「${safeName}」` : '对方昵称未取到';
         const senderPart = info.senderId && info.senderId !== info.peerId ? ` · 对方 ID=${info.senderId}` : '';
         return `[当前会话] 渠道=${platName} 私聊 · ${namePart} · chat_id=${info.peerId}${senderPart}`
             + NL
             + '这是私聊：只有对方看得到，不等于群里有人围观。';
     }
     if (info.kind === 'group') {
-        const namePart = info.name ? `群名「${info.name}」` : '群名未取到';
+        const namePart = safeName ? `群名「${safeName}」` : '群名未取到';
         const stateLine = formatBotGroupStateLine(info.botState);
         const lines = [
             `[当前会话] 渠道=QQ 群聊 · ${namePart} · 群 openid 尾号 ${tail(info.peerId)}`,
@@ -340,7 +368,7 @@ export function buildSessionKindHint(info) {
         ];
         return lines.join(NL);
     }
-    const namePart = info.name ? `对方「${info.name}」` : '对方昵称未取到';
+    const namePart = safeName ? `对方「${safeName}」` : '对方昵称未取到';
     return `[当前会话] 渠道=QQ 私聊 · ${namePart} · 用户 openid 尾号 ${tail(info.peerId)}`
         + NL
         + '这是私聊：只有对方看得到，不等于群里有人围观。';
