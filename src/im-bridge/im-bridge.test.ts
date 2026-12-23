@@ -5001,5 +5001,93 @@ export default async function (ctx, next) {
     const clickC = tokReg.verifyClick({ buttonId: tokRec.id, chatKey: 'lark:cli_tok|oc_1', userId: 'ou_1', eventId: 'ev_C', owners: new Set(), now: 2700 });
     expect(clickC.ok).toBe(false);
     if (!clickC.ok) expect(clickC.code).toBe('rate-limited');
+
+    //    9c. 双能力渠道（同时支持 input + action）：受限按钮流向 callback 鉴权分支而非被误删；
+    //        且 sendDecorated 遇到已中止 signal 时卡片明确失败后不再启动纯 Markdown 降级投递
+    const dualBot: ImCoreBotLike = {
+      id: 'dual:d1',
+      platform: 'dual',
+      modes: {
+        card: {
+          id: 'card',
+          elements: { has: (k) => ['element.b', 'element.button.input', 'element.button.action'].includes(k) },
+          limits: { 'limit.buttons.row': 5, 'limit.buttons.rows': 5 },
+        },
+      },
+    };
+    const dualChan = probeOfficialChannelInfo({ platform: 'dual', satoriId: 'dual:d1', getFallbackBot: () => dualBot });
+    const dualReg = new OfficialButtonRegistry();
+    const builtDual = buildOfficialButtonCardElement({
+      markdownText: '双能力测试',
+      keyboard: {
+        rows: [
+          {
+            buttons: [
+              { id: 'owner_btn', render_data: { label: '主人直发' }, action: { type: 2, permission: { type: 1 }, data: '/admin', enter: true } },
+            ],
+          },
+        ],
+      },
+      channel: dualChan,
+      registry: dualReg,
+      chatKey: 'dual:d1|g1',
+      scope: 'group',
+      peerId: 'g1',
+    });
+    expect(builtDual).not.toBeNull();
+    const dualBtn = builtDual!.element.children.find((c) => c.type === 'button-group')!.children[0]!;
+    expect(dualBtn.attrs.type).toBe('action');
+    expect(dualReg.pendingSize).toBe(1);
+
+    const abortedMd = vi.fn(async () => ({ status: 'confirmed' as const }));
+    const abortCtrl = new AbortController();
+    const abortSender = createOfficialImSender({
+      satoriId: 'lark:cli_abort',
+      platform: 'lark',
+      getIm: () => ({
+        bot: () => mixedBot,
+        send: vi.fn(async () => {
+          abortCtrl.abort();
+          return { status: 'failed' as const, error: 'card rejected after timeout' };
+        }),
+        sendMarkdown: abortedMd,
+      }),
+      getFallbackBot: () => mixedBot,
+      logger: createLogger(),
+    });
+    await expect(
+      abortSender.sendDecorated!(
+        { scope: 'c2c', targetId: 'oc_ab', platformRef: { chatKey: 'lark:cli_abort|oc_ab', messageKey: '', via: 'dsh-im' } },
+        '已超时正文',
+        { keyboard: { rows: [{ buttons: [{ id: 'a1', render_data: { label: '点我' }, action: { type: 2, data: 'ok', enter: true } }] }] } },
+        abortCtrl.signal,
+      ),
+    ).rejects.toThrow(/card rejected/);
+    expect(abortedMd).not.toHaveBeenCalled();
+
+    //    9d. 底层直接抛出仅含 "uncertain" 文本的原始错误时，也补齐公共 uncertainDelivery 标记供外层识别
+    const rawUncSender = createOfficialImSender({
+      satoriId: 'lark:cli_raw_unc',
+      platform: 'lark',
+      getIm: () => ({
+        bot: () => mixedBot,
+        send: vi.fn(async () => { throw new Error('gateway uncertain ack'); }),
+        sendMarkdown: vi.fn(async () => ({ status: 'confirmed' as const })),
+      }),
+      getFallbackBot: () => mixedBot,
+      logger: createLogger(),
+    });
+    let rawUncErr: unknown;
+    try {
+      await rawUncSender.sendDecorated!(
+        { scope: 'c2c', targetId: 'oc_ru', platformRef: { chatKey: 'lark:cli_raw_unc|oc_ru', messageKey: '', via: 'dsh-im' } },
+        '原始不确定正文',
+        { keyboard: { rows: [{ buttons: [{ id: 'r1', render_data: { label: '点我' }, action: { type: 2, data: 'ok', enter: true } }] }] } },
+      );
+    } catch (e) {
+      rawUncErr = e;
+    }
+    expect(rawUncErr).toBeDefined();
+    expect(isUncertainNetworkError(rawUncErr)).toBe(true);
   });
 });

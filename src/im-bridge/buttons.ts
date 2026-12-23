@@ -565,12 +565,10 @@ export function buildOfficialButtonCardElement(params: {
         const href = sanitizeHttpHref(rawBtn.action?.data ?? rawBtn.action?.href ?? rawBtn.action?.url);
         if (!href) continue;
         convertedRow.push({ kind: 'link', label, href, theme, disabled, size });
-      } else if (rawType === 2 && canInputFill) {
+      } else if (rawType === 2 && canInputFill && permission.type === 2) {
         // 实核官方 QQ 适配器：`<button type="input">` 会将 permission 固定写成 `{ type: 2 }`（所有人可点）。
-        // 因此携带人员权限限制（非 type=2）的按钮不得降级为开放 input 按钮：
-        // 若渠道不提供可鉴权的 callback 则 fail-closed 跳过，防授权绕过（CWE-862）
-        if (permission.type !== 2) continue;
-        // 渠道原生支持填入输入框（如官方 QQ 适配器）：保留原版 input-fill 语义与尾随空格（如 `/cmd `）
+        // 仅公开按钮（permission.type === 2）进入原生 input 分支；受限按钮继续向下尝试可鉴权的 callback 分支，
+        // 若渠道仅支持 input-fill 不支持 callback 则在下方 fail-closed 跳过，防授权绕过（CWE-862）。
         const rawData = rawBtn.action?.data !== undefined ? String(rawBtn.action.data) : label;
         if (!rawData.trim()) continue;
         convertedRow.push({

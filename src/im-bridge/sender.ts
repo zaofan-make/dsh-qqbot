@@ -452,10 +452,28 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
     return await sendMarkdown(target, content);
   };
 
+  /** 为不确定投递错误补打公共结构化标记，确保外层 isUncertainNetworkError 100% 同口径拦截重发 */
+  const markUncertainError = (err: unknown): Error => {
+    if (err instanceof Error) {
+      const flagged = err as Error & { uncertainDelivery?: boolean; code?: string };
+      flagged.uncertainDelivery = true;
+      if (!flagged.code) flagged.code = 'UNCERTAIN_DELIVERY';
+      return flagged;
+    }
+    const wrapped = new Error(String(err ?? 'uncertain delivery')) as Error & {
+      uncertainDelivery?: boolean;
+      code?: string;
+    };
+    wrapped.uncertainDelivery = true;
+    wrapped.code = 'UNCERTAIN_DELIVERY';
+    return wrapped;
+  };
+
   const sendMarkdownWithKeyboard = async (
     target: ReplyTarget,
     content: string,
     keyboard: unknown,
+    signal?: AbortSignal,
   ): Promise<unknown> => {
     const text = String(content ?? '');
     const { chatKey, chatType, sendOpts, channelId, implicitQuoteCandidate } = resolveSendTarget(target);
@@ -481,13 +499,17 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
       buttonRegistry.commit(built.registeredIds);
       return res;
     } catch (err) {
-      // 投递状态不确定时严禁重发（防双发），且将暂存按钮转入独立 uncertain 区（绝不淘汰已确认送达的正式卡片）
+      // 投递状态不确定时严禁重发（防双发），统一补齐公共不确定标记并转入独立 uncertain 区
       if (isUncertainSendError(err)) {
         buttonRegistry.commitUncertain(built.registeredIds);
+        throw markUncertainError(err);
+      }
+      // 明确发送失败：仅撤销本次暂存按钮（绝不误淘汰既有已投递卡片）
+      buttonRegistry.abort(built.registeredIds);
+      // 若调用方取消信号已触发（如前台超时中止），绝不再启动新的纯 Markdown 降级投递
+      if (signal?.aborted) {
         throw err;
       }
-      // 明确发送失败：仅撤销本次暂存按钮（绝不误淘汰既有已投递卡片），若正文非空则优雅降级为纯 Markdown
-      buttonRegistry.abort(built.registeredIds);
       const errMsg = err instanceof Error ? err.message : String(err);
       logger.warn?.(`[im-bridge] 交互按钮卡片发送失败，已回退纯 Markdown (${chatKey}): ${errMsg}`);
       if (!text.trim()) throw err;
@@ -499,10 +521,10 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
     target: ReplyTarget,
     content: string,
     decorations: OutboundDecorations,
-    _signal?: AbortSignal,
+    signal?: AbortSignal,
   ): Promise<unknown> => {
     if (decorations?.keyboard) {
-      return await sendMarkdownWithKeyboard(target, content, decorations.keyboard);
+      return await sendMarkdownWithKeyboard(target, content, decorations.keyboard, signal);
     }
     return await sendMarkdown(target, content);
   };
