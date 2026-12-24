@@ -42,7 +42,7 @@ export function isGateSilence(rawArgs, scope) {
         return false;
     }
 }
-import { parseEvent, extractTurnError, } from './events.js';
+import { parseEvent, extractTurnError, isDisposedTurnEnd, } from './events.js';
 import { DeliverablesDeliverer } from './deliverables.js';
 import { feedReasoning, endReasoningTurn } from '../features/reasoning-bus.js';
 import { hasActiveOutboundExtensions } from '../features/ext-outbound.js';
@@ -50,7 +50,8 @@ import { rewriteLocalMarkdownImages, localMarkdownImagesToMediaMarkers, stripMar
 import { botAvatarMarkdown } from '../features/bot-avatar.js';
 import { stripOutboundArtifacts } from './strip-artifacts.js';
 import { replaceFacePlaceholders } from './face-placeholder.js';
-import { resolveTurnErrorMessage, resolveToolErrorMessage } from './turn-error.js';
+import { resolveTurnErrorMessage, resolveToolErrorMessage, effectiveErrorMode } from './turn-error.js';
+import { markTurnAborted } from '../gateway/debounce.js';
 /**
  * 「正文被平台判违规」已经告知过 AI 的回合标记（2026-11-07 主人要的功能）。
  * 键＝SessionRecord 对象，值＝该回合的 turnStartAt；同一回合只提醒一次，免得连发刷屏。
@@ -1325,6 +1326,31 @@ class OutboundRouter {
         const pending = this.pendingSends.get(_record.sessionKey);
         void Promise.allSettled(pending ? [...pending] : []).then(() => this.maybeResendLastBlock(_record.sessionKey, _record, turnBlocks, webSilentThisTurn, silenced));
         const failure = extractTurnError(event.reason);
+        const disposedAbort = isDisposedTurnEnd(event.reason);
+        if (disposedAbort && !silenced && !webSilentThisTurn) {
+            // 宿主重启/插件卸载打断本轮（区别于用户主动 /stop）：记录打点并做短超时非阻塞提示，绝不拖慢宿主关闭
+            try {
+                markTurnAborted(sessionId);
+            }
+            catch { /* ignore */ }
+            this.logger.warn(`im-qqbot: 回合因宿主重启/插件卸载中断 (disposed): sessionId=${sessionId} key=${_record.sessionKey}`);
+            const errMode = effectiveErrorMode(this.config, 'turn', String(_record.scope));
+            if (errMode !== 'silent') {
+                const notice = '⚠️ 宿主正在重启或更新，本次回复已中断，稍后可重试~';
+                let timer;
+                const sendAttempt = this.send(_record, notice, 'sendDisposedTurnNotice', 'turn/end').catch(() => { });
+                void Promise.race([
+                    sendAttempt,
+                    new Promise((resolve) => {
+                        timer = setTimeout(resolve, 1500);
+                        timer.unref?.();
+                    }),
+                ]).finally(() => {
+                    if (timer !== undefined)
+                        clearTimeout(timer);
+                });
+            }
+        }
         // 闸门静默导致的"取消"不是故障 —— 这个回合本来就不该出声（2026-09-14 主人要求）
         if (failure !== undefined && !SILENT_TURN_ERROR_CODES.has(failure.code) && !silenced) {
             // ★ 2026-11-19 issue #73：报错文案策略化。

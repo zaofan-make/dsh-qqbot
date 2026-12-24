@@ -664,7 +664,9 @@ export function debounceLayer(
           const effBusyMode = modeOverride?.mode === 'interject' || modeOverride?.mode === 'queue'
             ? modeOverride.mode
             : busySendModeOf(config);
-          if (effBusyMode === 'interject' && !allSilentOnly && !w.silentRequeued && !peerFlushTail.has(key)) {
+          const isBusyRecRetired = typeof (manager as { isSessionRetired?: (sid?: string) => boolean }).isSessionRetired === 'function'
+            && (manager as { isSessionRetired: (sid?: string) => boolean }).isSessionRetired(String((busyRec as { sessionId?: string }).sessionId ?? ''));
+          if (effBusyMode === 'interject' && !allSilentOnly && !w.silentRequeued && !peerFlushTail.has(key) && !isBusyRecRetired) {
             // ★ 2026-12-18 主人定：主人在场不限制插话 —— 面板租约回合也不再把含群友消息的批次挡在插话之外
             //   （群友消息不升级回合归属，见下方「仅主人发言才升级 turnSenderId」）。
             const _aggCfg = (config as { imageAggregate?: { enabled?: boolean; max?: number } }).imageAggregate;
@@ -787,8 +789,22 @@ export function debounceLayer(
     dbg(`flush key=${key} n=${entries.length} sorted-order=[${entries.map(e => JSON.stringify(String(e.msg.content ?? '').slice(0, 24))).join(',')}] hasMention=${hasMention}`);
 
     const genAtFlush = peerResetGen.get(key) ?? 0;
+    const flushScope: 'group' | 'c2c' = kind === 'group' ? 'group' : 'c2c';
+    const flushPeerId = peerOfMessage(trigger.msg as { kind?: string; peerId?: string; groupOpenid?: string; senderId?: string }).peerId;
+    const lifecycleGenAtFlush = typeof (manager as { getLifecycleGen?: (s: 'group' | 'c2c', p: string) => number }).getLifecycleGen === 'function'
+      ? (manager as { getLifecycleGen: (s: 'group' | 'c2c', p: string) => number }).getLifecycleGen(flushScope, flushPeerId)
+      : undefined;
+    const isFlushStale = (): boolean => {
+      if (disposed || (peerResetGen.get(key) ?? 0) !== genAtFlush) return true;
+      if (lifecycleGenAtFlush !== undefined && typeof (manager as { isSessionCurrent?: (s: 'group' | 'c2c', p: string, g: number) => boolean }).isSessionCurrent === 'function') {
+        if (!(manager as { isSessionCurrent: (s: 'group' | 'c2c', p: string, g: number) => boolean }).isSessionCurrent(flushScope, flushPeerId, lifecycleGenAtFlush)) {
+          return true;
+        }
+      }
+      return false;
+    };
     await runPeerFlushSerial(key, async () => {
-      if (disposed || (peerResetGen.get(key) ?? 0) !== genAtFlush) return;
+      if (isFlushStale()) return;
       // ★ 2026-12-18（PR #155 复审）：全静默批次在取得执行权后、以及慢速附件下载完成后都复查回合忙态，
       //   若期间前序批次或 Web 直发启动了回合（turnActive / turnDispatched），将静默批次重新放回队头等待回合结束，
       //   严守 queue 专注模式语义，不提前通过 agent.inject 泄露给正在运行的回合。
@@ -1017,7 +1033,7 @@ export function debounceLayer(
             if (disposed) return;
             if (curDownloads.length > 0) state.downloadedFiles = curDownloads;
           }
-          if (disposed || (peerResetGen.get(key) ?? 0) !== genAtFlush) return;
+          if (isFlushStale()) return;
           if (requeueSilentIfBusy()) return;
           logger.debug(`[debounce] flush(group ${gid}) 窗口${entries.length}条/store${storeHist.length}条 → handleInbound`);
           await handleInbound(curMsg, manager, config, logger, state);
@@ -1051,7 +1067,7 @@ export function debounceLayer(
             }
             if (disposed) return;
           }
-          if (disposed || (peerResetGen.get(key) ?? 0) !== genAtFlush) return;
+          if (isFlushStale()) return;
           if (requeueSilentIfBusy()) return;
           const c2cQuote = ((): unknown => {
             if (w.quoteByMsg && w.quoteByMsg.size > 0) {

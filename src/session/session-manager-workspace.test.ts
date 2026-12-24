@@ -117,6 +117,21 @@ it('DSH 0.4.0：archiveSessionDurably 与 unarchiveSession 优先调用官方公
   // 4. 未归档会话再次反归档 → 幂等跳过
   expect(await unarchiveSession(ctx, 's-new', logger)).toBe(false);
   expect(unarchiveSessionApi).toHaveBeenCalledTimes(1);
+
+  // 5. 官方 archiveSession 对未落盘/未知会话抛 WorkspaceUnknownSessionError → fail-soft 返回 false 且不误调 setState
+  const errArchive = vi.fn(async () => {
+    const e = new Error('session unknown');
+    e.name = 'WorkspaceUnknownSessionError';
+    throw e;
+  });
+  const errCtx = {
+    get: (name: string) => (name === 'workspaceRegistry'
+      ? { archivedSessionIds: [], archiveSession: errArchive, setState }
+      : undefined),
+  } as never;
+  expect(await archiveSessionDurably(errCtx, 's-ghost', logger)).toBe(false);
+  expect(errArchive).toHaveBeenCalledExactlyOnceWith('s-ghost', { stopActivity: true });
+  expect(setState).not.toHaveBeenCalled();
 });
 
 it('DSH 0.2.2 / 0.3.x：缺少官方公开归档/反归档方法时回退内部 setState 兼容路径', async () => {

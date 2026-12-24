@@ -807,8 +807,26 @@ export async function handleInbound(
     _silentSettled = true;
     restorePendingSilent(_pendingDr, _pendingPeerKey, _takenSilent.lines, _takenSilent.gen);
   };
-  const _isStaleAfterReset = (): boolean =>
-    currentPeerResetGen(_pendingDr, _pendingPeerKey) !== _takenSilent.gen || record.agent !== _origAgent;
+  const _lifecycleGenAfterCreate = typeof (manager as { getLifecycleGen?: (s: ChatScope, p: string) => number }).getLifecycleGen === 'function'
+    ? (manager as { getLifecycleGen: (s: ChatScope, p: string) => number }).getLifecycleGen(scope, peerId)
+    : undefined;
+  const _isStaleAfterReset = (): boolean => {
+    // /new 或 /bot-reset 无论发生在 getOrCreate 期间还是之后，都会推进 pending-silent 的 peerResetGen
+    if (currentPeerResetGen(_pendingDr, _pendingPeerKey) !== _genBeforeCreate) return true;
+    if (currentPeerResetGen(_pendingDr, _pendingPeerKey) !== _takenSilent.gen) return true;
+    if (record.agent !== _origAgent) return true;
+    const mgrGate = manager as {
+      isSessionCurrent?: (s: ChatScope, p: string, expectedGen: number, sid?: string) => boolean;
+      isSessionRetired?: (sid?: string) => boolean;
+    };
+    // 校验自 getOrCreate 返回 record 之后未再换档/退役（避免误杀 getOrCreate 内部触发的 cwd 热迁移）
+    if (_lifecycleGenAfterCreate !== undefined && typeof mgrGate.isSessionCurrent === 'function') {
+      if (!mgrGate.isSessionCurrent(scope, peerId, _lifecycleGenAfterCreate, record.sessionId)) return true;
+    } else if (typeof mgrGate.isSessionRetired === 'function' && mgrGate.isSessionRetired(record.sessionId)) {
+      return true;
+    }
+    return false;
+  };
   const _enqueueCurrentNothink = (): void => {
     // 先按代次归还先前暂存，再把本条追加入队尾，保持严格时序且绝不跨 /new 污染新会话
     _restorePendingSilent();

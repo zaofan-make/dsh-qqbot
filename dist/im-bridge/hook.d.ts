@@ -29,6 +29,8 @@ export interface InstallOfficialImBridgeOptions {
     ownedByInstance?: boolean;
     /** 是否在官方 bot 为「仅主人」时自动补挂无 dispatch 的补充 source */
     provideSupplementalSource?: boolean;
+    /** 是否启用启动期 hold/release 闸门（等待 loader.await() 完成后放行普通入站消息，交互回调始终豁免秒回 Toast） */
+    holdUntilLoaderSettled?: boolean;
     /** 读取环境变量的源（测试可注入） */
     env?: NodeJS.ProcessEnv;
 }

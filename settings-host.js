@@ -30,21 +30,33 @@ import {
 
 /**
  * 根据 workspaceRegistry 与会话 ID 集合反查工作区主目录路径。
- * 兼容 DSH 0.4.0（WorkspaceEntity.sessionIds + defaultEnvironmentId + environments.mainDirectory）
+ * 兼容 DSH 0.4.0（WorkspaceEntity.accounts() / sessionIds + defaultEnvironmentId + environments.mainDirectory）
  * 与 DSH 0.2.2 / 0.3.x（record.sessionIds + record.path）。
  */
 export function resolveWorkspacePathFromRegistry(reg, sidSet) {
   if (!reg || typeof reg.list !== 'function' || !sidSet || !sidSet.size) return '';
   const all = reg.list() || [];
   const hit = all.find((w) => {
-    const ids = (w && Array.isArray(w.sessionIds) ? w.sessionIds : (w && w.record && w.record.sessionIds)) || [];
+    if (!w) return false;
+    // DSH 0.4.0：WorkspaceEntity.sessionIds 会过滤未进索引的会话，accounts() 才查完整持久化列表
+    if (typeof w.accounts === 'function') {
+      for (const s of sidSet) {
+        try {
+          if (w.accounts(String(s))) return true;
+        } catch { /* ignore */ }
+      }
+      return false;
+    }
+    const ids = (Array.isArray(w.sessionIds) ? w.sessionIds : (w.record && w.record.sessionIds)) || [];
     return ids.some((s) => sidSet.has(String(s)));
   });
   if (!hit) return '';
   const envId = hit.defaultEnvironmentId || (hit.record && hit.record.defaultEnvironmentId);
   if (envId && reg.environments && typeof reg.environments.mainDirectory === 'function') {
-    const mainDir = reg.environments.mainDirectory(envId);
-    if (mainDir) return String(mainDir);
+    try {
+      const mainDir = reg.environments.mainDirectory(envId);
+      if (mainDir) return String(mainDir);
+    } catch { /* 异常 envId 不阻断回退到 record.path */ }
   }
   if (hit.record && hit.record.path) return String(hit.record.path);
   return '';

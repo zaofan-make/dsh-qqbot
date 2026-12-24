@@ -321,6 +321,38 @@ describe('QQBot settings host routes', () => {
     };
     expect(resolveWorkspacePathFromRegistry(regV04Record, new Set(['sid-ccc']))).toBe('/srv/ws-two');
 
+    // DSH 0.4.0：WorkspaceEntity.accounts() 命中未进索引的磁盘会话（即使 sessionIds 返回 []）
+    const regV04Accounts = {
+      list: () => [
+        {
+          id: 'ws-acc',
+          sessionIds: [],
+          accounts: (sid: string) => sid === 'sid-unindexed',
+          defaultEnvironmentId: 'env-acc',
+        },
+      ],
+      environments: {
+        mainDirectory: (envId: string) => (envId === 'env-acc' ? 'D:\\work\\unindexed-ws' : undefined),
+      },
+    };
+    expect(resolveWorkspacePathFromRegistry(regV04Accounts, new Set(['sid-unindexed']))).toBe('D:\\work\\unindexed-ws');
+
+    // DSH 0.4.0：mainDirectory 对异常 envId 抛错时安全回退到 record.path
+    const regV04Throw = {
+      list: () => [
+        {
+          id: 'ws-throw',
+          sessionIds: ['sid-throw'],
+          defaultEnvironmentId: 'env-broken',
+          record: { path: 'D:\\fallback\\legacy-path' },
+        },
+      ],
+      environments: {
+        mainDirectory: () => { throw new Error('unknown env'); },
+      },
+    };
+    expect(resolveWorkspacePathFromRegistry(regV04Throw, new Set(['sid-throw']))).toBe('D:\\fallback\\legacy-path');
+
     // DSH 0.2.2 / 0.3.x 旧宿主：record.sessionIds + record.path
     const regLegacy = {
       list: () => [

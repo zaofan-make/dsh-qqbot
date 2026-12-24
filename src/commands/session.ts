@@ -9,6 +9,8 @@ import { stripMentions } from '../shared/mention-clean.js';
 import { resolveCommandTarget } from '../features/botplay.js';
 import { sendPresetCard } from '../features/preset-switcher.js';
 import { ownerOnlyAuth } from './auth.js';
+import { getCommandReceiptStore } from './command-receipts.js';
+import { dataRootOf } from '../gateway/data-root.js';
 
 /**
  * 取会话 scope/peer，带兜底。
@@ -65,15 +67,44 @@ function forkWithTimeout<T>(promise: Promise<T>): Promise<T | 'timeout'> {
   ]);
 }
 
+/** 提取命令触发消息的稳定事件 ID（无 eventId 的 Web/手工触发返回空串，跳过幂等缓存） */
+function commandEventIdOf(cmdCtx: SlashCommandHandlerContext): string {
+  const m = (cmdCtx as unknown as {
+    message?: { messageId?: unknown; id?: unknown; eventId?: unknown; raw?: { id?: unknown; event_id?: unknown } };
+  }).message;
+  const cand = m?.messageId ?? m?.id ?? m?.eventId ?? m?.raw?.id ?? m?.raw?.event_id;
+  const s = typeof cand === 'string' || typeof cand === 'number' ? String(cand).trim() : '';
+  return s;
+}
+
+/** 构造持久化命令回执键（按 bot/scope/peer/cmd/eventId 隔离） */
+function receiptKeyOf(
+  config: CommandDeps['config'],
+  cmdName: string,
+  scope: string,
+  peerId: string,
+  cmdCtx: SlashCommandHandlerContext,
+): string | undefined {
+  const eventId = commandEventIdOf(cmdCtx);
+  if (!eventId) return undefined;
+  const botTag = String(config.appId ?? config.settingsNs ?? 'default').trim() || 'default';
+  return `${botTag}|${scope}:${peerId}|${cmdName}|${eventId}`;
+}
+
 /** /bot-reset /bot-clear — 重置当前会话 */
-export function resetCommand({ manager }: CommandDeps): SlashCommand {
+export function resetCommand({ manager, config }: CommandDeps): SlashCommand {
   return {
     name: ['bot-reset', 'bot-clear'],
     description: '重置当前会话（清除上下文）',
-    handler: (cmdCtx) => {
+    handler: async (cmdCtx) => {
       const { scope, peerId } = scopePeerOf(cmdCtx);
-      void manager.remove(scope, peerId);
-      return '会话已重置 ✓';
+      const key = receiptKeyOf(config, 'bot-reset', scope, peerId, cmdCtx);
+      const store = getCommandReceiptStore(dataRootOf(config));
+      const { reply } = await store.run(key, async () => {
+        await manager.remove(scope, peerId);
+        return '会话已重置 ✓';
+      });
+      return reply;
     },
   };
 }
@@ -81,19 +112,29 @@ export function resetCommand({ manager }: CommandDeps): SlashCommand {
 /** /bot-new — 开启新会话(真 fork: 旧会话存档可回看, 本会话开新档; 2026-09-08 修假实现)
  *  2026-09-11 补: 会话损坏(历史加载失败)导致无活跃记录时, 不再回「无需开新」,
  *  而是轮换 sessionId 直接另起新档 —— 主人可在 QQ 上弃掉炸掉的档重开。 */
-export function newCommand({ manager }: CommandDeps): SlashCommand {
+export function newCommand({ manager, config }: CommandDeps): SlashCommand {
   return {
     name: 'bot-new',
     description: '开启新会话(保留旧会话存档, 可回看; 旧档损坏时直接另起新档)',
     handler: async (cmdCtx) => {
       const { scope, peerId } = scopePeerOf(cmdCtx);
       const { target, triggererId } = targetOf(cmdCtx);
-      const r = await forkWithTimeout(manager.startNewSession(scope, peerId, false, undefined, { replyTarget: target, senderId: triggererId }));
-      if (r === 'timeout') return '开新会话等待超时（宿主可能卡住；若后台稍后完成仍可能生效，请稍候发 /status 确认或直接重试）';
-      if (r === 'superseded') return '⚠️ 本次开新会话已被更新的切换操作取代，未生效（请以最新会话为准）';
-      if (r === 'forked') return '已开启新会话 ✓(旧会话已存档)';
-      if (r === 'rotated') return '已开启新会话 ✓(原会话档无法加载或不存在, 已直接另起新档; 坏档文件保留在磁盘)';
-      return '开新会话失败: ' + (manager.lastCreateError || '请稍后再试(可先聊一句再试 /bot-new)');
+      const key = receiptKeyOf(config, 'bot-new', scope, peerId, cmdCtx);
+      const store = getCommandReceiptStore(dataRootOf(config));
+      const { reply } = await store.run(
+        key,
+        async () => {
+          const r = await forkWithTimeout(manager.startNewSession(scope, peerId, false, undefined, { replyTarget: target, senderId: triggererId }));
+          if (r === 'timeout') return '开新会话等待超时（宿主可能卡住；若后台稍后完成仍可能生效，请稍候发 /status 确认或直接重试）';
+          if (r === 'superseded') return '⚠️ 本次开新会话已被更新的切换操作取代，未生效（请以最新会话为准）';
+          if (r === 'forked') return '已开启新会话 ✓(旧会话已存档)';
+          if (r === 'rotated') return '已开启新会话 ✓(原会话档无法加载或不存在, 已直接另起新档; 坏档文件保留在磁盘)';
+          return '开新会话失败: ' + (manager.lastCreateError || '请稍后再试(可先聊一句再试 /bot-new)');
+        },
+        // 仅提交明确成功的新建回执；超时/失败/被取代不落盘 done，允许用户立刻重试
+        { shouldCommit: (text) => text.startsWith('已开启新会话') },
+      );
+      return reply;
     },
   };
 }
@@ -111,16 +152,25 @@ export function newPresetCommand({ manager, config, logger }: CommandDeps): Slas
       //   `<@openid>` ⇒ 与人设 id 精确匹配失败（报“找不到人格「whale-girl @鲸鱼娘（万能ai）」”）。
       //   命令参数一律先剥掉 @ 标记再匹配。
       const args = stripMentions(String((cmdCtx.command?.raw ?? '').trim()));
+      const store = getCommandReceiptStore(dataRootOf(config));
+      const key = receiptKeyOf(config, args ? `new:${args}` : 'new', scope, peerId, cmdCtx);
       if (!args) {
         // ★ 2026-12-06（fork 移植 S1）：这里原来是**裸 await** —— 宿主 create/resume 卡住时
         //   `/new` 永不返回、QQ 侧零回执。同文件的 `/bot-new` 早就用了 forkWithTimeout，
         //   这里补上同一套。
-        const r = await forkWithTimeout(manager.startNewSession(scope, peerId, false, undefined, { replyTarget: target, senderId: triggererId }));
-        if (r === 'timeout') return '开新会话等待超时（宿主可能卡住；若后台稍后完成仍可能生效，请稍候发 /status 确认或直接重试）';
-        if (r === 'superseded') return '⚠️ 本次开新会话已被更新的切换操作取代，未生效（请以最新会话为准）';
-        if (r === 'forked') return '已开启新会话 ✓(使用当前默认人格)';
-        if (r === 'rotated') return '已开启新会话 ✓(原会话档无法加载或不存在, 已直接另起新档)';
-        return '开新会话失败: ' + (manager.lastCreateError || '请稍后再试');
+        const { reply } = await store.run(
+          key,
+          async () => {
+            const r = await forkWithTimeout(manager.startNewSession(scope, peerId, false, undefined, { replyTarget: target, senderId: triggererId }));
+            if (r === 'timeout') return '开新会话等待超时（宿主可能卡住；若后台稍后完成仍可能生效，请稍候发 /status 确认或直接重试）';
+            if (r === 'superseded') return '⚠️ 本次开新会话已被更新的切换操作取代，未生效（请以最新会话为准）';
+            if (r === 'forked') return '已开启新会话 ✓(使用当前默认人格)';
+            if (r === 'rotated') return '已开启新会话 ✓(原会话档无法加载或不存在, 已直接另起新档)';
+            return '开新会话失败: ' + (manager.lastCreateError || '请稍后再试');
+          },
+          { shouldCommit: (text) => text.startsWith('已开启新会话') },
+        );
+        return reply;
       }
       // ★ 2026-10-30（主人定）：/new **不带参**=开新会话，群友用没问题；
       //   **带参**=指定人设开新档 ⇒ 属于管理动作，只认主人白名单。
@@ -142,12 +192,19 @@ export function newPresetCommand({ manager, config, logger }: CommandDeps): Slas
         return lines.join('\n');
       }
       // ★ 2026-12-06（fork 移植 S1）：同样补超时 —— 与上面无参分支一个理由。
-      const r = await forkWithTimeout(manager.startNewSession(scope, peerId, false, hit.id, { replyTarget: target, senderId: triggererId }));
-      if (r === 'timeout') return `开新会话等待超时（宿主可能卡住；若后台稍后完成仍可能切换为「${hit.id}」，请稍候发 /status 确认或直接重试）`;
-      if (r === 'superseded') return `⚠️ 本次切换人格「${hit.id}」已被更新的操作取代，未生效（请以最新会话为准）`;
-      if (r === 'forked') return `✅ 已用人格「${hit.id}」开启新会话(旧会话存档可回看)`;
-      if (r === 'rotated') return `✅ 已用人格「${hit.id}」另起新档(原会话档无法加载或不存在)`;
-      return '开新会话失败: ' + (manager.lastCreateError || '请稍后再试(可先聊一句再试 /new)');
+      const { reply } = await store.run(
+        key,
+        async () => {
+          const r = await forkWithTimeout(manager.startNewSession(scope, peerId, false, hit.id, { replyTarget: target, senderId: triggererId }));
+          if (r === 'timeout') return `开新会话等待超时（宿主可能卡住；若后台稍后完成仍可能切换为「${hit.id}」，请稍候发 /status 确认或直接重试）`;
+          if (r === 'superseded') return `⚠️ 本次切换人格「${hit.id}」已被更新的操作取代，未生效（请以最新会话为准）`;
+          if (r === 'forked') return `✅ 已用人格「${hit.id}」开启新会话(旧会话存档可回看)`;
+          if (r === 'rotated') return `✅ 已用人格「${hit.id}」另起新档(原会话档无法加载或不存在)`;
+          return '开新会话失败: ' + (manager.lastCreateError || '请稍后再试(可先聊一句再试 /new)');
+        },
+        { shouldCommit: (text) => text.startsWith('✅ 已用人格') },
+      );
+      return reply;
     },
   };
 }
