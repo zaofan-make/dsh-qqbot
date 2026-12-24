@@ -184,6 +184,23 @@ describe('delivery-journal 基础契约与持久化', () => {
       text: '重试接纳后的消息',
     });
     expect(dupPending.alreadyPending).toBe(true);
+
+    // 超过保留期后重新接纳同键 intent，未经压实重启 reload 也必须恢复为 pending
+    j2.markDelivered('after-tail', 'flushed');
+    now += 11 * 60_000;
+    const rReopen = j2.recordIntent({
+      deliveryId: 'after-tail',
+      sessionKey: 'qqbot:app1:group:g1',
+      sessionId: 'sid-1',
+      scope: 'group',
+      peerId: 'g1',
+      mode: 'followup',
+      text: '过保留期后重新接纳',
+    });
+    expect(rReopen.alreadyDelivered).toBe(false);
+    expect(rReopen.persisted).toBe(true);
+    const j3 = new DeliveryJournal({ filePath, now: () => now });
+    expect(j3.listPending().map((x) => x.text)).toEqual(['过保留期后重新接纳']);
   });
 
   it('读盘异常时保持未加载态且拒绝压实覆写，按增量行数触发压实', () => {
@@ -832,5 +849,40 @@ describe('SessionManager + handleInbound 两阶段投递与崩溃恢复端到端
     const sumHot = await hHot.manager.recoverPendingDeliveries();
     expect(sumHot.dropped).toBe(1);
     expect(sumHot.replayed).toBe(0);
+
+    // 6. v3 收口：btn:* 临时按钮合成消息不落盘；空白名单与 middleware-setup.ts 一致放行；
+    //    existingLive 在 !turnDispatched 重放时仍保留实时 replyTarget
+    resetDeliveryJournalCache();
+    const hV3 = makeHarness({
+      appId: 'app-v3',
+      useCordisGet: true,
+      access: { groupMode: 'allowlist', groupAllow: [], c2cMode: 'allowlist', c2cAllow: [] },
+    });
+    const rBtn: { dispatched: boolean; reason?: string } = { dispatched: false };
+    await handleInbound({
+      kind: 'group', senderId: 'U1', senderName: '群友', content: '摸摸头',
+      messageId: 'btn:ev-1', timestamp: new Date().toISOString(), groupOpenid: 'G_V3', msgType: 0,
+    }, hV3.manager, hV3.config, silentLogger, { qqInboundForceWake: true, qqInboundResult: rBtn });
+    expect(rBtn.dispatched).toBe(true);
+    expect(hV3.manager.getDeliveryJournal().listPending().filter((x) => x.peerId === 'G_V3')).toHaveLength(0);
+    const recV3 = hV3.manager.findByPeer('group', 'G_V3')!;
+    expect(hV3.manager.getDeliveryJournal().isDelivered(`msg:${recV3.sessionId}:btn:ev-1`)).toBe(false);
+    recV3.turnDispatched = false;
+    recV3.turnActive = false;
+    recV3.replyTarget = { scope: 'group', targetId: 'G_V3', msgId: 'LIVE_RT_KEEP' };
+    hV3.manager.getDeliveryJournal().recordIntent({
+      deliveryId: 'v3-empty-allow',
+      sessionKey: recV3.sessionKey,
+      sessionId: recV3.sessionId,
+      scope: 'group',
+      peerId: 'G_V3',
+      replyTarget: { scope: 'group', targetId: 'G_V3', msgId: 'STALE_OLD_RT' },
+      mode: 'followup',
+      text: '空白名单应放行且不覆写活会话 replyTarget',
+      createdAt: Date.now() - 2_000,
+    });
+    const sumV3 = await hV3.manager.recoverPendingDeliveries();
+    expect(sumV3.replayed).toBe(1);
+    expect(recV3.replyTarget.msgId).toBe('LIVE_RT_KEEP');
   });
 });

@@ -4749,13 +4749,13 @@ export class SessionManager {
     const summary: RecoverySummary = { scanned: 0, replayed: 0, deduped: 0, expired: 0, dropped: 0, failed: 0 };
     if (this.disposed) return summary;
     if (this.pendingDeliveryRecoveryRan && opts?.force !== true) return summary;
-    this.pendingDeliveryRecoveryRan = true;
 
     const journal = this.getDeliveryJournal();
     if (!journal.ensureLoaded()) {
       summary.failed += 1;
       return summary;
     }
+    this.pendingDeliveryRecoveryRan = true;
 
     const maxAgeMs = Math.max(1_000, opts?.maxAgeMs ?? journal.recoveryMaxAgeMs ?? DEFAULT_RECOVERY_MAX_AGE_MS);
     const maxTotal = Math.max(1, opts?.maxTotal ?? 20);
@@ -4775,7 +4775,8 @@ export class SessionManager {
         if (acc.c2cMode === 'disabled') return false;
         if (acc.c2cMode === 'allowlist') {
           const allow = Array.isArray(acc.c2cAllow) ? acc.c2cAllow.map((x) => String(x ?? '').trim()).filter(Boolean) : [];
-          if (allow.includes('*')) return true;
+          // 与自研 QQ 实时管线（middleware-setup.ts）一致：空白名单等价 ['*']
+          if (allow.length === 0 || allow.includes('*')) return true;
           return allow.includes(entry.peerId) || (Boolean(entry.senderId) && allow.includes(String(entry.senderId)));
         }
         return true;
@@ -4783,7 +4784,7 @@ export class SessionManager {
       if (acc.groupMode === 'disabled') return false;
       if (acc.groupMode === 'allowlist') {
         const allow = Array.isArray(acc.groupAllow) ? acc.groupAllow.map((x) => String(x ?? '').trim()).filter(Boolean) : [];
-        if (allow.includes('*')) return true;
+        if (allow.length === 0 || allow.includes('*')) return true;
         return allow.includes(entry.peerId);
       }
       return true;
@@ -4955,7 +4956,7 @@ export class SessionManager {
         });
         const msg = withDeterministicMessageId(baseMsg as unknown as Record<string, unknown>, entry.messageId);
 
-        const hostBusy = record.turnDispatched === true;
+        const hostBusy = record.turnDispatched === true || record.turnActive === true;
         if (!hostBusy) {
           this.clearWebDirectTurn(record.sessionId);
           record.turnSenderId = entry.isHumanInbound === true && entry.senderId ? entry.senderId : undefined;
@@ -4963,9 +4964,6 @@ export class SessionManager {
           record.turnOrigin = 'qq';
           record.interjectLifted = false;
           record.turnStartAt = Date.now();
-          if (existingLive) {
-            record.replyTarget = entry.replyTarget;
-          }
         }
         record.lastActivity = Date.now();
 

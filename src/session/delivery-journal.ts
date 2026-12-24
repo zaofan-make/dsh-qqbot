@@ -23,7 +23,7 @@
  *        严格 fail-closed（保留 `pending`，绝不盲目重放造成重复回复）。
  */
 import { createHash } from 'node:crypto';
-import { appendFileSync, chmodSync, mkdirSync, readFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { rootOf } from '../shared/root-ctx.js';
 import { writeTextAtomic } from '../shared/debounced-json.js';
@@ -515,8 +515,11 @@ export class DeliveryJournal {
       const r = rec as Partial<JournalLineRecord>;
       if (r.op === 'intent' && r.v === 1 && isValidJournalEntry(r.entry)) {
         const id = r.entry.deliveryId;
-        // 仅忽略已确认 delivered 的条目；先前被 dropped（如 dispatch-threw 后重投）的同键新 intent 必须恢复为 pending
-        if (this.settled.get(id)?.status !== 'delivered') {
+        // 仅忽略仍在保留期内的 delivered 墓碑；dropped 后重试或超过保留期后重新接纳的同键 intent 必须恢复为 pending
+        const prevSettled = this.settled.get(id);
+        const stillDelivered = prevSettled?.status === 'delivered'
+          && (r.entry.createdAt - prevSettled.settledAt <= this.settledRetentionMs);
+        if (!stillDelivered) {
           this.settled.delete(id);
           this.pending.set(id, {
             ...r.entry,
@@ -559,6 +562,8 @@ export class DeliveryJournal {
       this.appendsSinceCompact += 1;
       return true;
     } catch (err) {
+      // 追加失败可能已写出部分字节无末尾换行；强制下次追加前先补换行隔离潜在残尾
+      this.needsLeadingNewline = true;
       this.logger?.warn?.(`[delivery-journal] 追加写入失败: ${err instanceof Error ? err.message : String(err)}`);
       return false;
     }
@@ -798,8 +803,7 @@ export class DeliveryJournal {
           settledAt: rec.settledAt,
         } satisfies JournalLineRecord));
       }
-      writeTextAtomic(this.filePath, lines.length > 0 ? `${lines.join('\n')}\n` : '');
-      try { chmodSync(this.filePath, 0o600); } catch { /* Windows/FS 忽略 */ }
+      writeTextAtomic(this.filePath, lines.length > 0 ? `${lines.join('\n')}\n` : '', { mode: 0o600 });
       this.needsLeadingNewline = false;
       this.appendsSinceCompact = 0;
     } catch (err) {
