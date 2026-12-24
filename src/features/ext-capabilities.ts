@@ -856,7 +856,10 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
     opts?: { cardId?: string },
   ): Promise<ExtSendCardResult> => {
     const t = String(s ?? '');
-    if (!t.trim()) return { ok: false };
+    if (!t.trim()) {
+      noteDeliver('sendCard', false, new Error('empty content'));
+      return { ok: false };
+    }
     const aliasToBind = String(opts?.cardId ?? lastRegisteredCardId ?? '').trim();
     if (deps.sender?.sendMarkdownWithKeyboard) {
       try {
@@ -864,8 +867,19 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
         noteDeliver('markdownCard', true);
         const meta = extractCardMeta(res);
         const ref = meta.cardHandle || meta.messageId;
-        if (aliasToBind && ref && typeof deps.sender.bindCardAlias === 'function') {
-          try { deps.sender.bindCardAlias(aliasToBind, ref, deps.replyTarget); } catch { /* ignore */ }
+        if (aliasToBind && typeof deps.sender.bindCardAlias === 'function') {
+          if (!ref) {
+            noteDeliver('bindCardAlias', false, new Error(`no card handle/messageId returned for cardId=${aliasToBind}`));
+          } else {
+            try {
+              const bound = deps.sender.bindCardAlias(aliasToBind, ref, deps.replyTarget);
+              if (!bound) {
+                noteDeliver('bindCardAlias', false, new Error(`bindCardAlias returned false for cardId=${aliasToBind}`));
+              }
+            } catch (bindErr) {
+              noteDeliver('bindCardAlias', false, bindErr);
+            }
+          }
         }
         return { ok: true, ...meta };
       } catch (err) {
@@ -878,6 +892,7 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
       const ok = await send('markdownCard→markdown', () => deps.sender!.sendMarkdown!(deps.replyTarget, t));
       return { ok };
     }
+    noteDeliver('sendCard', false, new Error('no sender available'));
     return { ok: false };
   };
   const updateCardInternal = async (
@@ -887,7 +902,10 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
     opts?: { fallback?: 'send' | 'none'; cardId?: string },
   ): Promise<ExtUpdateCardResult> => {
     const t = String(s ?? '');
-    if (!t.trim()) return { ok: false, mode: 'failed', error: 'empty content' };
+    if (!t.trim()) {
+      noteDeliver('updateCard', false, new Error('empty content'));
+      return { ok: false, mode: 'failed', error: 'empty content' };
+    }
     const cleanRef = String(cardRef ?? '').trim();
     const fallback = opts?.fallback ?? 'none';
     const aliasId = String(opts?.cardId ?? '').trim() || undefined;

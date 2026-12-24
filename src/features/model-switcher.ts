@@ -543,7 +543,10 @@ export class ModelSwitcherController {
     if (opts?.sendDirectResult) {
       try {
         if (opts.updateCardRef && this.sender.updateMarkdownCard && this.sender.supportsCardUpdate?.(target)) {
-          await this.sender.updateMarkdownCard(opts.updateCardRef, target, resultMsg, undefined, { fallback: 'send' });
+          const upd = await this.sender.updateMarkdownCard(opts.updateCardRef, target, resultMsg, undefined, { fallback: 'send' });
+          if (!upd.updated) {
+            await this.sender.sendMarkdown(target, resultMsg);
+          }
         } else {
           await this.sender.sendMarkdown(target, resultMsg);
         }
@@ -634,6 +637,12 @@ export class ModelSwitcherController {
       const kb = { content: { rows } };
       if (updateCardRef && this.sender.updateMarkdownCard && this.sender.supportsCardUpdate?.(target)) {
         const res = await this.sender.updateMarkdownCard(updateCardRef, target, content, kb, { fallback: 'send' });
+        // 关键：编辑返回 uncertain 时确认卡可能已经送达平台，严禁转成普通失败去擅自执行默认 fork！
+        // 保留待确认项等待用户从卡片选择（或重发 /model）。
+        if (res.mode === 'uncertain') {
+          this.logger.warn?.(`[model-switcher] 切换方式确认卡片更新状态不确定，保留待确认项等待用户选择: ${res.error ?? ''}`);
+          return '⚠️ 切换方式确认卡片状态未确认，请查看卡片并选择切换方式（或重新发 /model）';
+        }
         if (!res.updated) {
           throw new Error(res.error || `卡片原地更新失败(${res.mode})`);
         }
@@ -787,7 +796,10 @@ export class ModelSwitcherController {
     const sourceCardRef = String(e.message_id || target?.msgId || '').trim() || undefined;
     const replyOrUpdateCard = async (text: string): Promise<void> => {
       if (sourceCardRef && this.sender.updateMarkdownCard && this.sender.supportsCardUpdate?.(target)) {
-        await this.sender.updateMarkdownCard(sourceCardRef, target, text, undefined, { fallback: 'send' });
+        const upd = await this.sender.updateMarkdownCard(sourceCardRef, target, text, undefined, { fallback: 'send' });
+        if (!upd.updated) {
+          await this.sender.sendMarkdown(target, text);
+        }
       } else {
         await this.sender.sendMarkdown(target, text);
       }

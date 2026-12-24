@@ -809,6 +809,11 @@ export class ClaimedBotRuntime {
                 outcome = { handled: true, reason: permGate.reason };
                 return;
               }
+              // 出队执行前复核按钮是否仍在注册表中（防止排队期间前一次原地翻页/终态编辑已吊销该旧页按钮）
+              if (!this.sender.buttonRegistry.get(rec.id)) {
+                outcome = { handled: true, reason: 'button-revoked' };
+                return;
+              }
               const interactionEvent = {
                 id: params.eventId || synthMsgId,
                 ...(params.messageId ? { message_id: params.messageId } : {}),

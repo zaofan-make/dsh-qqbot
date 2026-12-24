@@ -56,6 +56,8 @@ interface PendingApproval {
   reason?: string;
   /** 发卡成功后记录的原地更新句柄（仅支持 cardUpdate 的渠道有效） */
   cardRef?: string;
+  /** 已结算的终态原因（用于迟到发卡返回后立即补做无按钮终态定格） */
+  settledReason?: 'allowed-once' | 'rejected' | 'timeout' | 'cancelled';
   deadlineAt: number;
   resolve: (outcome: ApprovalOutcome) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -163,26 +165,21 @@ export class QqApprovalController {
     const outcome = new Promise<ApprovalOutcome>((resolve) => {
       const timer = setTimeout(() => {
         const timedOut = this.pending.get(code);
+        if (timedOut) timedOut.settledReason = 'timeout';
         this.settle(code, 'rejected');
-        if (timedOut?.cardRef && this.sender.updateMarkdownCard && this.sender.supportsCardUpdate?.(timedOut.record.replyTarget)) {
-          const timeoutMd = [
-            '### ⏱ DSH 权限申请已超时',
-            '',
-            `工具：${timedOut.toolName || '未知工具'}`,
-            timedOut.reason ? `原因：${timedOut.reason}` : '',
-            `验证码：\`${code}\``,
-            '',
-            '已超时自动拒绝本次操作。',
-          ].filter(Boolean).join('\n');
-          void this.sender.updateMarkdownCard(timedOut.cardRef, timedOut.record.replyTarget, timeoutMd, undefined, { fallback: 'none' }).catch(() => undefined);
-        }
+        if (timedOut) this.freezeApprovalCard(timedOut, code, 'timeout', timedOut.record.replyTarget, 'none');
       }, timeoutMs);
       const pending: PendingApproval = {
         record, toolName: tool, reason, deadlineAt, resolve, timer, signal: req.signal,
       };
       pendingRef = pending;
       if (req.signal) {
-        pending.onAbort = () => this.settle(code, 'cancelled');
+        pending.onAbort = () => {
+          const aborted = this.pending.get(code);
+          if (aborted) aborted.settledReason = 'cancelled';
+          this.settle(code, 'cancelled');
+          if (aborted) this.freezeApprovalCard(aborted, code, 'cancelled', aborted.record.replyTarget, 'none');
+        };
         req.signal.addEventListener('abort', pending.onAbort, { once: true });
       }
       this.pending.set(code, pending);
@@ -225,7 +222,13 @@ export class QqApprovalController {
       }
       const sent = await this.sender.sendMarkdownWithKeyboard(record.replyTarget, prompt, kb);
       const cardRef = extractCardRefFromSendResult(sent);
-      if (cardRef && pendingRef) pendingRef.cardRef = cardRef;
+      if (cardRef && pendingRef) {
+        pendingRef.cardRef = cardRef;
+        // 迟到发卡兜底：若发卡耗时超过了超时/取消/Web 结算，立即补做无按钮终态定格，不留过期可点按钮
+        if (pendingRef.settledReason) {
+          this.freezeApprovalCard(pendingRef, code, pendingRef.settledReason, record.replyTarget, 'none');
+        }
+      }
       if (sent !== undefined || ownerIds.length > 0) {
         // 有 keyboard 支持或明确成功 → 按钮模式
         this.logger.info(`QQ approval requested (button): code=${code} tool=${tool}`);
@@ -364,6 +367,55 @@ export class QqApprovalController {
     return true;
   }
 
+  /** 将审批卡原地更新为无按钮终态卡（允许/拒绝/超时/取消统一收口；失败时视 fallback 补文本） */
+  private freezeApprovalCard(
+    pending: PendingApproval,
+    code: string,
+    reason: 'allowed-once' | 'rejected' | 'timeout' | 'cancelled',
+    replyTarget: ReplyTarget,
+    fallback: 'send' | 'none',
+  ): boolean {
+    if (!pending.cardRef || !this.sender.updateMarkdownCard || !this.sender.supportsCardUpdate?.(replyTarget)) {
+      return false;
+    }
+    const header = reason === 'allowed-once'
+      ? '### ✅ DSH 权限申请已允许（仅本次）'
+      : reason === 'rejected'
+        ? '### ❌ DSH 权限申请已拒绝'
+        : reason === 'timeout'
+          ? '### ⏱ DSH 权限申请已超时'
+          : '### ❎ DSH 权限申请已取消';
+    const note = reason === 'timeout'
+      ? '已超时自动拒绝本次操作。'
+      : reason === 'cancelled'
+        ? '关联任务已取消，审批按钮已关闭。'
+        : '';
+    const settledMd = [
+      header,
+      '',
+      `工具：${pending.toolName || '未知工具'}`,
+      pending.reason ? `原因：${pending.reason}` : '',
+      `验证码：\`${code}\``,
+      note ? '' : '',
+      note,
+    ].filter(Boolean).join('\n');
+    void this.sender
+      .updateMarkdownCard(pending.cardRef, replyTarget, settledMd, undefined, { fallback })
+      .then((res) => {
+        if (!res.updated && fallback === 'send') {
+          const text = reason === 'allowed-once' ? '✅ 已允许本次操作。' : '❌ 已拒绝本次操作。';
+          return this.sender.sendMarkdown(replyTarget, text);
+        }
+        return undefined;
+      })
+      .catch((err: unknown) => {
+        try {
+          this.logger?.warn?.(`[qq-approval] 审批卡原地定格失败(已忽略，不影响裁决): ${err instanceof Error ? err.message : String(err)}`);
+        } catch { /* ignore */ }
+      });
+    return true;
+  }
+
   /** settle + 留痕注入 + QQ 回执(按钮与文本两条路共用) */
   private settleWithReceipt(
     code: string,
@@ -371,6 +423,7 @@ export class QqApprovalController {
     pending: PendingApproval,
     replyTarget: ReplyTarget,
   ): void {
+    pending.settledReason = outcome;
     this.settle(code, outcome);
     // 留痕(不打扰, 正经注入): agent.inject 注入 plugin/notice —— 不唤醒、排队下个 step
     const toolName = pending.toolName || '';
@@ -405,22 +458,7 @@ export class QqApprovalController {
     // 若发送器支持原地更新且记录了审批卡句柄，直接原地定格并撤掉按钮（防止飞书等平台 30 天内重复误点）；
     // 不支持或无句柄时保持既有行为发送文本回执，同样挂 .catch 防 unhandledRejection。
     const allowed = outcome === 'allowed-once';
-    if (pending.cardRef && this.sender.updateMarkdownCard && this.sender.supportsCardUpdate?.(replyTarget)) {
-      const settledMd = [
-        allowed ? '### ✅ DSH 权限申请已允许（仅本次）' : '### ❌ DSH 权限申请已拒绝',
-        '',
-        `工具：${pending.toolName || '未知工具'}`,
-        pending.reason ? `原因：${pending.reason}` : '',
-        `验证码：\`${code}\``,
-      ].filter(Boolean).join('\n');
-      void this.sender
-        .updateMarkdownCard(pending.cardRef, replyTarget, settledMd, undefined, { fallback: 'send' })
-        .catch((err: unknown) => {
-          try {
-            this.logger?.warn?.(`[qq-approval] 审批卡原地定格失败(已忽略，不影响裁决): ${err instanceof Error ? err.message : String(err)}`);
-          } catch { /* ignore */ }
-        });
-    } else {
+    if (!this.freezeApprovalCard(pending, code, outcome, replyTarget, 'send')) {
       void this.sender
         .sendMarkdown(replyTarget, allowed ? '✅ 已允许本次操作。' : '❌ 已拒绝本次操作。')
         .catch((err: unknown) => {

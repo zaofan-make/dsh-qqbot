@@ -142,7 +142,7 @@ agent_preset: { type: 'string', description: '人设（agent 预设）：收**�
     }
     const out = [`我=${me.slice(0, 8)}…  服务: sessionController ✓`];
 
-    // ── 解析目标工作区 → workspaceId（关键：只给 cwd 会落"未分组工作区"）──
+    // ── 解析目标工作区 → workspaceId（关键：只给 cwd 会落"未分组工作区"；兼容 DSH 0.3 w.path 与 0.4 environments.mainDirectory）──
     const wantWs = String(args?.workspace ?? args?.cwd ?? '').trim();
     let workspaceId = '';
     let wsPath = '';
@@ -150,17 +150,52 @@ agent_preset: { type: 'string', description: '人设（agent 预设）：收**�
     try {
       const reg = svc('workspaceRegistry');
       const list = (reg?.list?.() ?? []).filter(Boolean);
+      const wsDirs = (w) => {
+        const dirs = [];
+        try {
+          const envId = w?.defaultEnvironmentId ?? w?.record?.defaultEnvironmentId;
+          if (envId && typeof reg?.environments?.mainDirectory === 'function') {
+            const d = String(reg.environments.mainDirectory(envId) ?? '').trim();
+            if (d) dirs.push(d);
+          }
+          const envObj = envId && typeof reg?.environments?.get === 'function' ? reg.environments.get(envId) : null;
+          if (Array.isArray(envObj?.resources)) {
+            for (const r of envObj.resources) {
+              const d = String(r?.directory ?? r?.path ?? '').trim();
+              if (d && !dirs.includes(d)) dirs.push(d);
+            }
+          }
+        } catch { /* ignore */ }
+        const legacy = String(w?.path ?? w?.record?.path ?? '').trim();
+        if (legacy && !dirs.includes(legacy)) dirs.push(legacy);
+        return dirs;
+      };
+      const wsOwns = (w, sidCheck) => {
+        if (!sidCheck) return false;
+        try { if (typeof w?.accounts === 'function') return Boolean(w.accounts(sidCheck)); } catch { /* ignore */ }
+        try { if (Array.isArray(w?.sessionIds) && w.sessionIds.includes(sidCheck)) return true; } catch { /* ignore */ }
+        try { if (Array.isArray(w?.record?.sessionIds) && w.record.sessionIds.includes(sidCheck)) return true; } catch { /* ignore */ }
+        return false;
+      };
       if (me) {
-        const mine = list.find((w) => (w.sessionIds ?? []).includes(me));
-        myCwd = String(mine?.path ?? '');
+        const mine = list.find((w) => wsOwns(w, me));
+        myCwd = mine ? (wsDirs(mine)[0] ?? '') : '';
       }
       const key = wantWs || myCwd;
       if (key) {
         const k = key.toLowerCase();
-        const hit = list.find((w) => String(w?.path ?? '').toLowerCase().includes(k)) ??
-                    list.find((w) => String(w?.title ?? '').toLowerCase().includes(k));
-        if (hit) { workspaceId = String(hit.id ?? ''); wsPath = String(hit.path ?? ''); }
-        else if (wantWs) out.push(`⚠ 没匹配到工作区「${wantWs}」，改用 cwd 直传（会落"未分组"，可能不是你要的）`);
+        const kNorm = k.replace(/[\\/]+/g, '/').replace(/\/+$/, '');
+        const hit =
+          list.find((w) => wsDirs(w).some((d) => d.toLowerCase().replace(/[\\/]+/g, '/').replace(/\/+$/, '') === kNorm)) ??
+          list.find((w) => String(w?.title ?? w?.record?.title ?? '').trim().toLowerCase() === k) ??
+          list.find((w) => wsDirs(w).some((d) => d.toLowerCase().replace(/[\\/]+/g, '/').includes(kNorm))) ??
+          list.find((w) => String(w?.title ?? w?.record?.title ?? '').toLowerCase().includes(k));
+        if (hit) {
+          workspaceId = String(hit.id ?? '');
+          wsPath = wsDirs(hit)[0] ?? String(hit.title ?? hit.record?.title ?? '');
+        } else if (wantWs) {
+          out.push(`⚠ 没匹配到工作区「${wantWs}」，改用 cwd 直传（会落"未分组"，可能不是你要的）`);
+        }
       }
       out.push(`工作区: ${workspaceId ? wsPath + '  (id=' + workspaceId.slice(0, 8) + '…)' : '(未指定，继承宿主默认)'}`);
     } catch (e) { out.push('工作区解析失败(继续): ' + String(e?.message ?? e)); }

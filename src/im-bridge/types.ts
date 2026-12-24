@@ -278,6 +278,9 @@ export interface ImMediaStoreLike {
 export interface ImServiceLike {
   readonly sources?: ImSourcesLike;
   readonly media?: ImMediaStoreLike;
+  readonly markdown?: {
+    expand?: (content: SatoriFragmentLike, options?: Record<string, unknown>) => { content?: SatoriFragmentLike } | SatoriFragmentLike;
+  };
   send(chat: string, content: SatoriFragmentLike, options?: ImSendOptionsLike): Promise<ImSendResultLike>;
   sendMarkdown(chat: string, text: string, options?: ImSendOptionsLike): Promise<ImSendResultLike>;
   stream?(chat: string, options?: ImSendOptionsLike): Promise<ImMessageStreamLike>;

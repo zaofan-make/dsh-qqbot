@@ -5850,9 +5850,16 @@ export default {
       }),
     };
 
+    let expandCalls = 0;
     host.services.set('im', {
       status: () => ({ bots: [{ id: 'lark:cli_inplace_1', platform: 'lark', sid: 'cli_inplace_1', status: 1 }] }),
       sources: { provide: () => () => {} },
+      markdown: {
+        expand: (el: SatoriElementLike) => {
+          expandCalls += 1;
+          return { content: el };
+        },
+      },
       bot: () => larkEditBot,
       send: vi.fn(async (chatKey: string, el: SatoriElementLike) => {
         const msgId = `om_ip_${sentElements.length + 1}`;
@@ -5871,7 +5878,18 @@ export default {
       }),
       sendMarkdown: vi.fn(async (chatKey: string, text: string) => {
         sentMarkdowns.push({ chatKey, text });
-        return { status: 'confirmed' as const, message: { key: `lark:cli_inplace_1|om_md_${sentMarkdowns.length}` } as never };
+        const msgId = `om_md_${sentMarkdowns.length}`;
+        return {
+          status: 'confirmed' as const,
+          handle: {
+            bot: 'lark:cli_inplace_1',
+            mode: 'card',
+            parts: [{ id: msgId, kind: 'card', time: Date.now() }],
+            createdAt: Date.now(),
+            edits: 0,
+          },
+          message: { key: `lark:cli_inplace_1|${msgId}` } as never,
+        };
       }),
     } satisfies ImServiceLike);
 
@@ -6238,6 +6256,87 @@ export default {
     expect(afterMigrate.ok).toBe(true);
     expect(afterMigrate.mode).toBe('in-place');
     expect(afterMigrate.messageId).toBe(fbRes.messageId);
+
+    // ── 5. PR #170 v2 复审收口专项回归 ──
+    // 5a. 无按钮发卡 env.sendCard(md, undefined, { cardId }) 同样托管句柄，后续可直接按 cardId 原地刷卡
+    const plainCardRes = await extCaps.sendCard('⏳ 进度 0%', undefined, { cardId: 'job_plain_1' });
+    expect(plainCardRes.ok).toBe(true);
+    expect(plainCardRes.cardHandle).toMatch(/^ch_/);
+    const plainUpd = await extCaps.updateCard('job_plain_1', '✅ 进度 100%', undefined, { fallback: 'none' });
+    expect(plainUpd.ok).toBe(true);
+    expect(plainUpd.mode).toBe('in-place');
+    expect(expandCalls).toBeGreaterThan(0);
+
+    // 5b. 明确传入旧 messageId 未命中时，绝不回退到可变 cardId 错改另一张卡
+    const staleMsgUpd = await extCaps.updateCard('om_evicted_old_msg', '不能误改 job_plain_1', undefined, {
+      fallback: 'none',
+      cardId: 'job_plain_1',
+    });
+    expect(staleMsgUpd.ok).toBe(false);
+    expect(staleMsgUpd.mode).toBe('not-found');
+
+    // 5c. Telegram "message is not modified" 视为幂等成功，不降级发双卡
+    const sentBeforeNotMod = sentElements.length;
+    const origEditImpl = larkEditBot.edit.getMockImplementation();
+    larkEditBot.edit.mockImplementationOnce(async () => {
+      throw new Error('400 Bad Request: message is not modified');
+    });
+    const notModRes = await extCaps.updateCard('job_plain_1', '✅ 进度 100%', undefined, { fallback: 'send' });
+    expect(notModRes.ok).toBe(true);
+    expect(notModRes.mode).toBe('in-place');
+    expect(sentElements.length).toBe(sentBeforeNotMod);
+
+    // 5d. im-core published: 'unknown' 异常识别为 uncertain，严禁降级发新卡
+    larkEditBot.edit.mockImplementationOnce(async () => {
+      const e = new Error('opaque adapter error');
+      (e as { published?: string }).published = 'unknown';
+      throw e;
+    });
+    const pubUnknownRes = await extCaps.updateCard('job_plain_1', 'published-unknown', undefined, { fallback: 'send' });
+    expect(pubUnknownRes.ok).toBe(false);
+    expect(pubUnknownRes.mode).toBe('uncertain');
+    expect(sentElements.length).toBe(sentBeforeNotMod);
+
+    // 5e. 审批/提问被 signal.abort() 取消时，同样原地定格撤掉按钮
+    const editsBeforeAbort = editedCards.length;
+    const apAbort = new AbortController();
+    const apAbortPromise = host.waterfall('approval/request', {
+      agent: dmAgent.agent,
+      toolName: 'bash',
+      reason: '取消定格测试',
+      signal: apAbort.signal,
+    }, async () => 'rejected');
+    await new Promise((r) => setTimeout(r, 40));
+    apAbort.abort();
+    expect(await apAbortPromise).toBe('cancelled');
+    await new Promise((r) => setTimeout(r, 40));
+    expect(editedCards.length).toBeGreaterThanOrEqual(editsBeforeAbort + 1);
+    expect(findButtons(editedCards[editedCards.length - 1]!.element).length).toBe(0);
+    expect(JSON.stringify(editedCards[editedCards.length - 1]!.element)).toContain('已取消');
+
+    // 5f. /model 确认卡原地编辑返回 uncertain 时保留待确认项，严禁擅自执行默认 fork
+    const forkSpy = vi.spyOn(liveMgr as unknown as { setModelOverride: (...a: unknown[]) => unknown }, 'setModelOverride');
+    await host.waterfall('im/message', makeImEvent({
+      botId: 'lark:cli_inplace_1',
+      chatId: 'oc_ip_dm',
+      chatType: 'direct',
+      sender: { id: 'ou_ip_owner', name: '主人' },
+      text: '/model',
+    }), fallback);
+    const mdlCardUnc = sentElements[sentElements.length - 1]!;
+    const mdlBtnA = findButtons(mdlCardUnc.element).find((b) => b.label.includes('A'))!;
+    emitBtn('oc_ip_dm', mdlCardUnc.msgId, mdlBtnA.id, 'ev_mdl_unc_pickA');
+    await new Promise((r) => setTimeout(r, 60));
+    const effCardUnc = editedCards[editedCards.length - 1]!;
+    const effLowBtn = findButtons(effCardUnc.element).find((b) => b.label.includes('low'))!;
+    // 模拟切换方式确认卡原地编辑返回 uncertain
+    nextEditMode = 'uncertain';
+    const forkCallsBefore = forkSpy.mock.calls.length;
+    emitBtn('oc_ip_dm', mdlCardUnc.msgId, effLowBtn.id, 'ev_mdl_unc_effLow');
+    await new Promise((r) => setTimeout(r, 80));
+    expect(forkSpy.mock.calls.length).toBe(forkCallsBefore);
+    nextEditMode = 'ok';
+    if (origEditImpl) larkEditBot.edit.mockImplementation(origEditImpl);
 
     await handle.dispose();
   });

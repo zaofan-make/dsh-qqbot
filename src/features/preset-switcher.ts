@@ -251,13 +251,17 @@ export class PresetSwitcherController {
         const label = pick.name ? `${pick.name}(${pick.id})` : pick.id;
         const okText = `✅ 已热切换人格为「${label}」，对话历史保留，即时生效！`;
         if (sourceCardRef && this.sender.updateMarkdownCard && this.sender.supportsCardUpdate?.(target)) {
-          await this.sender.updateMarkdownCard(
+          const upd = await this.sender.updateMarkdownCard(
             sourceCardRef,
             target,
             `### ✅ 人格已切换\n\n${okText}`,
             undefined,
             { fallback: 'send' },
           );
+          // 原地更新未确认成功（如 uncertain 或降级发送亦失败）时，补发纯文本确认，确保用户能看到切换结果
+          if (!upd.updated) {
+            await this.sender.sendMarkdown(target, okText);
+          }
         } else {
           await this.sender.sendMarkdown(target, okText);
         }
