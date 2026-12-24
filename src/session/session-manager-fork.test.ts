@@ -80,16 +80,34 @@ function createHarness(opts: {
   const ctx = {
     get: (name: string) => {
       if (name === 'sessions') return opts.sessionsService;
+      if (name === 'sessionQuery' && opts.sessionsService) {
+        return {
+          observeSession: vi.fn(async () => ({
+            events: [{ seq: 0, type: 'system/message' }, { seq: 1, type: 'turn/end' }],
+            data: {
+              fork: vi.fn(async (cid: string) => {
+                opts.sessionsService!.fork({ id: cid });
+                return { sessionId: cid };
+              }),
+            },
+            [Symbol.dispose]: vi.fn(),
+          })),
+        };
+      }
       return undefined;
     },
     on: vi.fn(),
   };
-  const defaultCreate = async ({ sessionId }: { sessionId: string }) => ({
+  const createImpl = opts.createAgent ?? (async ({ sessionId }: { sessionId: string }) => ({
     agent: makeAgent(sessionId),
     dispose: vi.fn(async () => {}),
-  });
+  }));
   const agents = {
-    create: vi.fn(opts.createAgent ?? defaultCreate),
+    create: vi.fn(createImpl),
+    createFromData: vi.fn(async (data: unknown) => {
+      const sid = String((data as { sessionId?: string })?.sessionId ?? '');
+      return createImpl({ sessionId: sid });
+    }),
     resume: vi.fn(),
   };
   type Args = ConstructorParameters<typeof SessionManager>;
@@ -646,11 +664,11 @@ describe('SessionManager fork 三态与回合复位', () => {
       expect(resEmpty.noCompletedTurnFallback).toBe(true);
       expect(resEmpty.archiveRequested).toBe(true);
 
-      // ② 有已完成回合但 observed.data.fork 缺失 → 回落 legacy sessions.fork 保留历史，绝不静默建空档
+      // ② 有已完成回合但 observed.data.fork 缺失 → 2.1.0 已移除 0.2 legacy sessions.fork，拒绝静默建空档并走 degrade 降级
       mode = 'no-fork-fn';
       const resFallback = await manager.setModelOverride('group', 'g1', { provider: 'anthropic', model: 'claude' });
-      expect(legacyFork).toHaveBeenCalledTimes(1);
-      expect(resFallback.modeUsed).toBe('fork');
+      expect(legacyFork).not.toHaveBeenCalled();
+      expect(resFallback.modeUsed).toBe('degraded');
     } finally {
       await manager.disposeAll();
     }

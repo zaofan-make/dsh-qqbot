@@ -1140,122 +1140,86 @@ export class SessionManager {
           return undefined;
         }
       })();
-      let fallbackToLegacyFork = false;
-      if (typeof sessionQuery?.observeSession === 'function' && typeof this.agents.createFromData === 'function') {
+      if (typeof sessionQuery?.observeSession !== 'function' || typeof this.agents.createFromData !== 'function') {
+        return degradeToDispose(`fork unavailable (DSH 0.4+ sessionQuery.observeSession/agents.createFromData missing), fallback to dispose: key=${key}`);
+      }
+      try {
+        // 若宿主暴露了 flush，先刷盘减少未落盘尾部事件；失败记 debug 并继续观察
+        const flushable = sessionsService as unknown as { flush?: (s: unknown) => Promise<void> } | undefined;
+        if (typeof flushable?.flush === 'function') {
+          await flushable.flush(oldAgent.session).catch((err: unknown) => {
+            this.logger.debug?.(`fork: flush(session) 失败（继续 observe）: ${err instanceof Error ? err.message : String(err)}`);
+          });
+        }
+        if (isAlreadyReplaced()) return { status: 'superseded' };
+        const observed = await sessionQuery.observeSession(forkStartSessionId, { projectionMode: 'none' });
         try {
-          // 若宿主暴露了 flush，先刷盘减少未落盘尾部事件；失败记 debug 并继续观察
-          const flushable = sessionsService as unknown as { flush?: (s: unknown) => Promise<void> } | undefined;
-          if (typeof flushable?.flush === 'function') {
-            await flushable.flush(oldAgent.session).catch((err: unknown) => {
-              this.logger.debug?.(`fork: flush(session) 失败（继续 observe）: ${err instanceof Error ? err.message : String(err)}`);
-            });
-          }
           if (isAlreadyReplaced()) return { status: 'superseded' };
-          const observed = await sessionQuery.observeSession(forkStartSessionId, { projectionMode: 'none' });
-          try {
-            if (isAlreadyReplaced()) return { status: 'superseded' };
-            // ★ DSH 0.3 `session-fork-stored-cut` 前瞻兼容：
-            //   冷读取补出的内存 `interrupted` turn/end 位于 persistedEventCount 之后，下版本 data.fork 会以 INVALID_BOUNDARY 拒绝；
-            //   用 Number.isFinite 防 NaN 把有效历史误裁成 []，先按 persistedEventCount 截断再算最近已完成回合边界。
-            const rawPersisted = Number.isFinite(observed.persistedEventCount)
-              ? observed.persistedEventCount
-              : (Number.isFinite(observed.data?.persistedEventCount) ? observed.data?.persistedEventCount : undefined);
-            const persistedCount = rawPersisted !== undefined ? Math.max(0, Math.floor(rawPersisted)) : undefined;
-            const persistedEvents = persistedCount !== undefined
-              ? observed.events?.slice(0, persistedCount)
-              : observed.events;
-            const boundary = latestCompletedPrefixBoundary(persistedEvents);
+          const rawPersisted = Number.isFinite(observed.persistedEventCount)
+            ? observed.persistedEventCount
+            : (Number.isFinite(observed.data?.persistedEventCount) ? observed.data?.persistedEventCount : undefined);
+          const persistedCount = rawPersisted !== undefined ? Math.max(0, Math.floor(rawPersisted)) : undefined;
+          const persistedEvents = persistedCount !== undefined
+            ? observed.events?.slice(0, persistedCount)
+            : observed.events;
+          const boundary = latestCompletedPrefixBoundary(persistedEvents);
 
-            if (boundary !== undefined && typeof observed.data?.fork === 'function') {
-              // ★ 2026-12-24 修复（对齐 DSH 0.3 文档与 dsh-deep-ptc-mode#114）：
-              //   普通 fork 应省略 parentSession（该字段仅用于 subagent/side/rewind，
-              //   带上会让上游把无 origin 且 delegationDepth=0 的普通 fork 误判成子 Agent）。
-              const childData = await observed.data.fork(childId, {
-                at: boundary,
-                meta: {
-                  cwd: targetCwd,
-                  ...(composed.agentPreset ? { agentPreset: composed.agentPreset } : {}),
-                },
-              });
-              const disposeChildData = () => {
-                try {
-                  const disposable = childData as { [Symbol.dispose]?: () => void; dispose?: () => void } | undefined;
-                  if (typeof disposable?.[Symbol.dispose] === 'function') disposable[Symbol.dispose]!();
-                  else disposable?.dispose?.();
-                } catch { /* ignore */ }
-              };
-              if (isAlreadyReplaced()) {
-                disposeChildData();
-                return { status: 'superseded' };
-              }
+          if (boundary !== undefined && typeof observed.data?.fork === 'function') {
+            // 普通 fork 省略 parentSession（仅 subagent/side/rewind 使用，避免被 deep-ptc 等插件误判成子 Agent）
+            const childData = await observed.data.fork(childId, {
+              at: boundary,
+              meta: {
+                cwd: targetCwd,
+                ...(composed.agentPreset ? { agentPreset: composed.agentPreset } : {}),
+              },
+            });
+            const disposeChildData = () => {
               try {
-                // 保留 mode: 'create' 以兼容 DSH 0.3.0-rc.1~rc.3；0.3.0-rc.4 与 0.4.0 运行时仍接受该项（仅拒绝 'restore'），待 2.1.0 放弃旧版后再移除
-                created = await this.agents.createFromData(childData, {
-                  mode: 'create',
-                  ...(route ? { agentOptions: this.toAgentOptions(route) } : {}),
-                  ...(composed.setup ? { setup: this.gateSetup(composed.setup, slimPlan) } : {}),
-                });
-              } catch (createErr) {
-                disposeChildData();
-                throw createErr;
-              }
-              inheritedHistory = true;
-            } else if (boundary !== undefined) {
-              // 有已完成历史，但 observed.data.fork 缺失 ⇒ 绝不静默清空历史！尝试回落旧 sessionsService.fork 或降级
-              this.logger.warn(
-                `fork: observed.data.fork 不可用（type=${typeof observed.data?.fork}, boundary=${boundary}），拒绝静默清历史，尝试回落旧分叉路径 key=${key}`,
-              );
-              fallbackToLegacyFork = true;
-            } else {
-              // 确无已完成回合（空会话 / 首轮尚未结束）→ 新建全新空白子会话，并如实标记 inheritedHistory = false
-              this.logger.warn(
-                `fork: 当前会话尚无已落盘的已完成回合（events=${observed.events?.length ?? 0}, persisted=${persistedCount ?? 'all'}），改建全新空白子会话 key=${key} child=${childId}`,
-              );
-              created = await this.agents.create({
-                sessionId: childId,
-                meta: {
-                  cwd: targetCwd,
-                  ...(composed.agentPreset ? { agentPreset: composed.agentPreset } : {}),
-                },
+                const disposable = childData as { [Symbol.dispose]?: () => void; dispose?: () => void } | undefined;
+                if (typeof disposable?.[Symbol.dispose] === 'function') disposable[Symbol.dispose]!();
+                else disposable?.dispose?.();
+              } catch { /* ignore */ }
+            };
+            if (isAlreadyReplaced()) {
+              disposeChildData();
+              return { status: 'superseded' };
+            }
+            try {
+              created = await this.agents.createFromData(childData, {
                 ...(route ? { agentOptions: this.toAgentOptions(route) } : {}),
                 ...(composed.setup ? { setup: this.gateSetup(composed.setup, slimPlan) } : {}),
               });
-              inheritedHistory = false;
+            } catch (createErr) {
+              disposeChildData();
+              throw createErr;
             }
-          } finally {
-            try { observed[Symbol.dispose]?.(); } catch { /* ignore */ }
+            inheritedHistory = true;
+          } else if (boundary !== undefined) {
+            // 有已完成历史，但 observed.data.fork 缺失 ⇒ 绝不静默清空历史，直接降级由上层处理
+            return degradeToDispose(
+              `fork: observed.data.fork 不可用（type=${typeof observed.data?.fork}, boundary=${boundary}），拒绝静默清历史 key=${key}`,
+            );
+          } else {
+            // 确无已完成回合（空会话 / 首轮尚未结束）→ 新建全新空白子会话，并如实标记 inheritedHistory = false
+            this.logger.warn(
+              `fork: 当前会话尚无已落盘的已完成回合（events=${observed.events?.length ?? 0}, persisted=${persistedCount ?? 'all'}），改建全新空白子会话 key=${key} child=${childId}`,
+            );
+            created = await this.agents.create({
+              sessionId: childId,
+              meta: {
+                cwd: targetCwd,
+                ...(composed.agentPreset ? { agentPreset: composed.agentPreset } : {}),
+              },
+              ...(route ? { agentOptions: this.toAgentOptions(route) } : {}),
+              ...(composed.setup ? { setup: this.gateSetup(composed.setup, slimPlan) } : {}),
+            });
+            inheritedHistory = false;
           }
-        } catch (err) {
-          return degradeToDispose(`DSH 0.3 fork failed, fallback to dispose: key=${key} err=${err instanceof Error ? err.message : String(err)}`);
+        } finally {
+          try { observed[Symbol.dispose]?.(); } catch { /* ignore */ }
         }
-      } else {
-        fallbackToLegacyFork = true;
-      }
-
-      if (fallbackToLegacyFork) {
-        if (sessionsService && typeof sessionsService.fork === 'function') {
-          // ② DSH 0.2 兼容路径：sessionsService.fork(session).events → agents.create({ seed })
-          let seed: readonly unknown[];
-          try {
-            seed = sessionsService.fork(oldAgent.session).events;
-          } catch (err) {
-            return degradeToDispose(`fork failed, fallback to dispose: key=${key} err=${err instanceof Error ? err.message : String(err)}`);
-          }
-          created = await this.agents.create({
-            sessionId: childId,
-            seed,
-            meta: {
-              cwd: targetCwd,
-              seedLength: seed.length,
-              ...(composed.agentPreset ? { agentPreset: composed.agentPreset } : {}),
-            },
-            ...(route ? { agentOptions: this.toAgentOptions(route) } : {}),
-            ...(composed.setup ? { setup: this.gateSetup(composed.setup, slimPlan) } : {}),
-          });
-          inheritedHistory = true;
-        } else {
-          return degradeToDispose(`fork unavailable (neither DSH 0.3 sessionQuery+createFromData nor legacy sessions.fork), fallback to dispose: key=${key}`);
-        }
+      } catch (err) {
+        return degradeToDispose(`DSH 0.4 fork failed, fallback to dispose: key=${key} err=${err instanceof Error ? err.message : String(err)}`);
       }
     } else {
       // inherit === false（/new 全新空档或 mode='fresh'）：不依赖 sessions.fork，但仍需 sessions 服务就绪

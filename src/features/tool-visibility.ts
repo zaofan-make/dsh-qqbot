@@ -23,23 +23,19 @@
  *   退回 'mount-time'（宁可退化，不可静默消失）。
  */
 
-/** 宿主工具可见性能力档位 */
-export type ToolVisibilityMode = 'when' | 'agent-registry' | 'mount-time';
+/** 宿主工具可见性能力档位（DSH 0.4.0+ 纯走 AgentToolRegistry，拿不到 agent 或无 include 时回落 mount-time） */
+export type ToolVisibilityMode = 'agent-registry' | 'mount-time';
 
 export interface ToolSurface {
-  /** 注册工具；返回 disposer。两版都有 */
+  /** 注册工具；返回 disposer */
   register?: (tool: unknown, opts?: unknown) => unknown;
-  /** 0.2.2 线的步骤级条件标记（0.3 已移除） */
-  resolve?: unknown;
-  /** 0.3 线的「引入一个子注册表」 */
+  /** 引入按 Agent 动态裁剪的子注册表（DSH 0.3+/0.4+） */
   include?: (registry: unknown) => unknown;
 }
 
 /** 探测结果；纯函数，不读全局、不抛错 */
 export interface ToolVisibilityProbe {
   mode: ToolVisibilityMode;
-  /** 是否有 `{ when }` 能力（等价于旧代码的 whenSupported） */
-  hasWhen: boolean;
   /** 是否有 include + AgentToolRegistry（缺一个都不算） */
   hasAgentRegistry: boolean;
   /** 是否有最基本的 register（没有就什么都不用做） */
@@ -47,21 +43,14 @@ export interface ToolVisibilityProbe {
 }
 
 /**
- * 探测宿主能力。
- *
- * @param tools - `ctx.tools`（可能 undefined：宿主还没装工具服务）
- * @param hasAgentRegistryCtor - 运行时能否拿到 `AgentToolRegistry` 构造器
- *        （0.2.2 的 dsh-tools 没有这个导出 ⇒ false）
+ * 探测宿主能力（DSH 0.4.0+ 移除 0.2.2 的 `{ when }` 路径，统一用 `AgentToolRegistry` 或 `mount-time` 兜底）。
  */
 export function probeToolVisibility(tools: unknown, hasAgentRegistryCtor: boolean): ToolVisibilityProbe {
   const t = (tools ?? {}) as ToolSurface;
   const hasRegister = typeof t.register === 'function';
-  const hasWhen = typeof t.resolve === 'function';
   const hasAgentRegistry = typeof t.include === 'function' && hasAgentRegistryCtor;
-  // 顺序即优先级：步骤级 > 按 Agent > 挂载时。
-  // 注意：0.3 同时有 register 和 include，但**没有** resolve，所以不会误判成 'when'。
-  const mode: ToolVisibilityMode = hasWhen ? 'when' : hasAgentRegistry ? 'agent-registry' : 'mount-time';
-  return { mode, hasWhen, hasAgentRegistry, hasRegister };
+  const mode: ToolVisibilityMode = hasAgentRegistry ? 'agent-registry' : 'mount-time';
+  return { mode, hasAgentRegistry, hasRegister };
 }
 
 /**

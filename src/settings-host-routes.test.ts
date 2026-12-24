@@ -337,7 +337,7 @@ describe('QQBot settings host routes', () => {
     };
     expect(resolveWorkspacePathFromRegistry(regV04Accounts, new Set(['sid-unindexed']))).toBe('D:\\work\\unindexed-ws');
 
-    // DSH 0.4.0：mainDirectory 对异常 envId 抛错时安全回退到 record.path
+    // DSH 0.4.0+：mainDirectory 对异常 envId 抛错时安全返回空串（不读取已退役的 legacy record.path）
     const regV04Throw = {
       list: () => [
         {
@@ -351,15 +351,7 @@ describe('QQBot settings host routes', () => {
         mainDirectory: () => { throw new Error('unknown env'); },
       },
     };
-    expect(resolveWorkspacePathFromRegistry(regV04Throw, new Set(['sid-throw']))).toBe('D:\\fallback\\legacy-path');
-
-    // DSH 0.2.2 / 0.3.x 旧宿主：record.sessionIds + record.path
-    const regLegacy = {
-      list: () => [
-        { id: 'ws-old', record: { sessionIds: ['sid-old'], path: 'D:\\legacy\\proj-a' } },
-      ],
-    };
-    expect(resolveWorkspacePathFromRegistry(regLegacy, new Set(['sid-old']))).toBe('D:\\legacy\\proj-a');
+    expect(resolveWorkspacePathFromRegistry(regV04Throw, new Set(['sid-throw']))).toBe('');
 
     // 未命中或空输入返回空串
     expect(resolveWorkspacePathFromRegistry(regV04, new Set(['sid-missing']))).toBe('');

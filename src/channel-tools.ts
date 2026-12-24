@@ -3974,16 +3974,14 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
     //   `void mountChannelTools(...)` 同步派发、紧跟宿主就拍工具表快照 ——
     //   多这一个 await 会让扩展工具落到快照之后，违背「0.2.2 行为一字不变」。
     //   所以先同步判断：只有「没有 resolve 但有 include」（= 0.3 线）才去探测。
-    const rawToolsForProbe = ctx.tools as unknown as { resolve?: unknown; include?: unknown } | undefined;
-    const needAgentRegistryProbe =
-      typeof rawToolsForProbe?.resolve !== 'function' && typeof rawToolsForProbe?.include === 'function';
+    const rawToolsForProbe = ctx.tools as unknown as { include?: unknown } | undefined;
+    const needAgentRegistryProbe = typeof rawToolsForProbe?.include === 'function';
     let agentRegistryCtor: (new () => AgentToolRegistryLike) | undefined;
     if (needAgentRegistryProbe) {
       const peeked = peekAgentToolRegistryCtor();
       agentRegistryCtor = peeked === undefined ? await loadAgentToolRegistryCtor() : (peeked ?? undefined);
     }
     const visProbe = probeToolVisibility(ctx.tools, agentRegistryCtor !== undefined);
-    const whenSupported = visProbe.hasWhen;
     // ⚠️ 0.3 线的前提：**本次挂载必须拿得到 agent**。
     //    AgentToolRegistry.getAll(scope) 对「没 set 过的 Agent」返回空数组 ⇒
     //    拿不到 agent 还用它就等于把工具整个抹掉（比退化更糟），那种情况一律回落 mount-time。
@@ -4100,10 +4098,9 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
     };
     const mountAgent = (opts as { agent?: unknown } | undefined)?.agent ?? lookupAgentByCtx();
     const useAgentRegistry = canUseAgentRegistry(visProbe, mountAgent);
-    /** 0.3 线：先注册进 AgentToolRegistry、循环结束后统一 set() 可见名 */
+    /** 0.4+ 线：先注册进 AgentToolRegistry、循环结束后统一 set() 可见名 */
     const pendingConditional: Array<{ name: string; def: (typeof defs)[number] }> = [];
-    // 有 when 时条件每步重算 ⇒ 不必为 enabled 放弃签名缓存（省掉每回合的"先拆后建"）
-    const hasConditional = !whenSupported && defs.some((d) => typeof d.enabled === 'function');
+    const hasConditional = defs.some((d) => typeof d.enabled === 'function');
     if (!hasConditional && curSig && prevSig === curSig && myDisposers.size > 0) {
       // 完全没变化 ⇒ 直接返回，避免"先拆后建"带来的永久丢失风险
       extDiag(`扩展工具未变化(${defs.length} 个)，跳过重复注册`);
@@ -4130,7 +4127,7 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
       //   · 新宿主（有 `ctx.tools.resolve`）→ **交给 `{ when }`**（见下面注册处），
       //     这里**不求值、不跳过** —— 否则工具永远注册不上，when 也就没机会跑。
       //   · 老宿主 → 老办法：判 false 就不注册（配置从"有"变"没有"时把旧的那份也回收）。
-      if (typeof def.enabled === 'function' && !whenSupported && !useAgentRegistry) {
+      if (typeof def.enabled === 'function' && !useAgentRegistry) {
         let vis = true;
         // ★ 2026-11-14（主人："可以给钩子传 agent 啊"）：把 **agent 对象**一并交给钩子 ——
         //   `agent.session.requestContext()` 能拿到本会话真实的 {provider, model}，
@@ -4202,9 +4199,7 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
         // ★★ 2026-12-15（0.3 引用恒等）：逐工具签名没变 + 已注册 ⇒ **不碰**（不 prev、不 defineTool）
         const isCond = typeof def.enabled === 'function';
         const curRegForTag = (useAgentRegistry && isCond) ? getAgentToolRegistry(ctx) : undefined;
-        const channelTag = whenSupported
-          ? (isCond ? 'when' : 'raw')
-          : (useAgentRegistry && isCond ? `ar:${extRegIdOf(curRegForTag)}` : 'raw');
+        const channelTag = (useAgentRegistry && isCond) ? `ar:${extRegIdOf(curRegForTag)}` : 'raw';
         const itemSig = extItemSigOf(def, channelTag);
         if (extItemSigs.get(scopedName) === itemSig && myDisposers.has(scopedName)) {
           // 条件工具在 0.3 分支仍需登记 pendingConditional（可见性每轮重算；set() 只换名字集合，不换对象）
@@ -4393,54 +4388,15 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
             }
           },
         });
-        // ★★ 2026-11-14：把扩展的 `enabled` 包成宿主的步骤级条件 `register(def, { when })`。
-        //   入参是宿主给的 `{ agent, modelSelection, signal }`，这里**归一**成扩展熟悉的老形状
-        //   （`{ ctx, agent, provider, manager, dataRoot, logger }`）⇒ **扩展侧签名一个字都不用改**，
-        //   老扩展在新宿主上自动获得"每步重算 + 拿得到真实 provider"的能力。
-        const whenFn = (typeof def.enabled === 'function' && whenSupported)
-          ? async (act: {
-            agent?: unknown;
-            modelSelection?: { provider?: string; model?: string };
-            signal?: AbortSignal;
-          }): Promise<boolean> => {
-            try {
-              const effMgr = qqCh?.manager ?? bridgeCh?.manager;
-              return (await def.enabled!({
-                ctx,
-                agent: act?.agent,
-                provider: act?.modelSelection?.provider ? String(act.modelSelection.provider) : '',
-                model: act?.modelSelection?.model ? String(act.modelSelection.model) : '',
-                manager: effMgr,
-                dataRoot: extRoot,
-                logger: ctx.logger,
-                signal: act?.signal,
-                channel: resolveChannelForMgr(effMgr, qqCh?.sender ?? bridgeCh?.sender),
-              })) !== false;
-            } catch (err) {
-              // ⚠️ when 抛错 = 步骤准备失败（TOOL_ACTIVATION_FAILED），整步都会被判死。
-              //   判据出错绝不能拖垮回合 ⇒ 一律放行（宁可见、不可炸）。
-              extDiag('when 判据抛错 ⇒ 按可见处理: ' + def.name + ' :: '
-                + (err instanceof Error ? err.message : String(err)));
-              return true;
-            }
-          }
-          : undefined;
-        // ★★ 2026-12-13（DSH 0.3.0-alpha.1）：注册改三路。
-        //   · whenFn 存在（0.2.2 线）→ 仍旧 `register(def, { when })`，行为一字不改；
-        //   · 'agent-registry'（0.3 线）→ 先进 AgentToolRegistry，循环后按 agent set()；
-        //   · 其余 → 裸 register（两版都支持）。
+        // DSH 0.4.0+：条件工具统一进入 AgentToolRegistry 按 Agent 动态 set()，其余直接注册
         let dispose: unknown;
-        if (whenFn) {
-          dispose = (ctx.tools as unknown as { register: (t: unknown, o: unknown) => unknown })
-            .register(tool as never, { when: whenFn });
-        } else if (useAgentRegistry && typeof def.enabled === 'function') {
+        if (useAgentRegistry && typeof def.enabled === 'function') {
           const reg = ensureAgentToolRegistry(
             ctx,
             agentRegistryCtor!,
             (r) => (ctx.tools as unknown as { include: (x: unknown) => unknown }).include(r),
           );
           dispose = reg.register(tool as never);
-          // set() 会校验名字确实注册过；用工具对象自己的 name 最稳（不靠外部拼接）
           pendingConditional.push({ name: String((tool as { name?: unknown }).name ?? scopedName), def });
         } else {
           dispose = ctx.tools.register(tool as never);

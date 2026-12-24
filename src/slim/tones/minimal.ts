@@ -153,7 +153,7 @@ export const TONE_MINIMAL: TonePack = {
     "send_message": {
       "description": "给子代理树内另一代理发消息（忙则下步收，闲则新回合）。",
       "params": {
-        "agent": "目标代理名（见 `list_agents`）。",
+        "target": "目标代理名（见 `list_agents`）。",
         "message": "消息正文。"
       }
     },

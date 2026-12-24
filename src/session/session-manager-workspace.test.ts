@@ -13,29 +13,43 @@ it.each(['new session', 'model switch'] as const)(
     const root = mkdtempSync(resolve('.tmp/session-manager-workspace-'));
     const attachSession = vi.fn(async (_sessionId: string) => {});
     const createWorkspace = vi.fn(async (_cwd: string) => ({ attachSession }));
-    const fork = vi.fn(() => ({ events: [{ type: 'user/message' }] }));
+    const dataFork = vi.fn(async (cid: string, _opts: unknown) => ({ sessionId: cid }));
     const ctx = {
       get: (name: string) => {
         if (name === 'workspaceRegistry') return { create: createWorkspace };
-        if (name === 'sessions') return { fork };
+        if (name === 'sessions') return {};
+        if (name === 'sessionQuery') {
+          return {
+            observeSession: vi.fn(async () => ({
+              events: [{ seq: 0, type: 'system/message' }, { seq: 1, type: 'turn/end' }],
+              data: { fork: dataFork },
+              [Symbol.dispose]: vi.fn(),
+            })),
+          };
+        }
         return undefined;
       },
     };
     const handles: DshAgentHandle[] = [];
+    const makeHandle = (sessionId: string): DshAgentHandle => {
+      const handle: DshAgentHandle = {
+        agent: {
+          id: sessionId, ctx: ctx as DshAgentHandle['agent']['ctx'],
+          session: { id: sessionId }, cancel: vi.fn(), followup: vi.fn(),
+          whenIdle: async () => {},
+        },
+        dispose: vi.fn(async () => {}),
+      };
+      handles.push(handle);
+      return handle;
+    };
     const agents: DshAgentRegistry = {
       get: () => undefined,
       resume: async () => { throw new Error('No stored session'); },
-      create: vi.fn(async ({ sessionId }) => {
-        const handle: DshAgentHandle = {
-          agent: {
-            id: sessionId, ctx: ctx as DshAgentHandle['agent']['ctx'],
-            session: { id: sessionId }, cancel: vi.fn(), followup: vi.fn(),
-            whenIdle: async () => {},
-          },
-          dispose: vi.fn(async () => {}),
-        };
-        handles.push(handle);
-        return handle;
+      create: vi.fn(async ({ sessionId }) => makeHandle(sessionId)),
+      createFromData: vi.fn(async (data: unknown) => {
+        const sid = String((data as { sessionId?: string }).sessionId ?? '');
+        return makeHandle(sid);
       }),
     };
     const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
@@ -61,12 +75,20 @@ it.each(['new session', 'model switch'] as const)(
       }
       const childId = record.sessionId;
       expect(childId).not.toBe(parentId);
-      // 普通 fork 与 /new 按 DSH 0.3 规范省略 parentSession，避免被 deep-ptc 等插件误判成子 Agent
-      expect(agents.create).toHaveBeenLastCalledWith(expect.objectContaining({
-        sessionId: childId, meta: expect.objectContaining({ cwd: root }),
-      }));
-      const lastCreateArg = (agents.create as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[0] as { meta?: Record<string, unknown> } | undefined;
-      expect(lastCreateArg?.meta?.parentSession).toBeUndefined();
+      // 普通 fork 与 /new 均省略 parentSession，避免被 deep-ptc 等插件误判成子 Agent
+      if (action === 'new session') {
+        expect(agents.create).toHaveBeenLastCalledWith(expect.objectContaining({
+          sessionId: childId, meta: expect.objectContaining({ cwd: root }),
+        }));
+        const lastCreateArg = (agents.create as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[0] as { meta?: Record<string, unknown> } | undefined;
+        expect(lastCreateArg?.meta?.parentSession).toBeUndefined();
+      } else {
+        expect(dataFork).toHaveBeenCalledOnce();
+        const forkOpts = dataFork.mock.calls[0]?.[1] as { meta?: Record<string, unknown> } | undefined;
+        expect(forkOpts?.meta?.cwd).toBe(root);
+        expect(forkOpts?.meta?.parentSession).toBeUndefined();
+        expect(agents.createFromData).toHaveBeenCalledOnce();
+      }
       expect(handles[0]!.dispose).toHaveBeenCalledOnce();
       await vi.advanceTimersByTimeAsync(0);
       expect(attachSession).toHaveBeenCalledExactlyOnceWith(childId);
@@ -141,11 +163,9 @@ it('DSH 0.4.0：archiveSessionDurably 与 unarchiveSession 优先调用官方公
   expect(setState).not.toHaveBeenCalled();
 });
 
-it('DSH 0.2.2 / 0.3.x：缺少官方公开归档/反归档方法时回退内部 setState 兼容路径', async () => {
+it('2.1.0 (DSH 0.4.0+)：缺少官方公开归档/反归档方法时 fail-soft 返回 false，绝不触碰内部私有 setState', async () => {
   const state = { initialized: true, workspaceIds: ['w1'], archivedSessionIds: ['s-1'] };
-  const setState = vi.fn(async (next: typeof state) => {
-    state.archivedSessionIds = [...next.archivedSessionIds];
-  });
+  const setState = vi.fn(async () => {});
   const enqueueOperation = vi.fn(async <T,>(op: () => Promise<T>) => await op());
   const registry = {
     get archivedSessionIds() { return state.archivedSessionIds; },
@@ -156,10 +176,9 @@ it('DSH 0.2.2 / 0.3.x：缺少官方公开归档/反归档方法时回退内部 
   const ctx = { get: (name: string) => (name === 'workspaceRegistry' ? registry : undefined) } as never;
   const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
 
-  expect(await archiveSessionDurably(ctx, 's-2', logger)).toBe(true);
-  expect(state.archivedSessionIds).toEqual(['s-1', 's-2']);
-  expect(await unarchiveSession(ctx, 's-1', logger)).toBe(true);
-  expect(state.archivedSessionIds).toEqual(['s-2']);
-  expect(enqueueOperation).toHaveBeenCalledTimes(2);
-  expect(setState).toHaveBeenCalledTimes(2);
+  expect(await archiveSessionDurably(ctx, 's-2', logger)).toBe(false);
+  expect(await unarchiveSession(ctx, 's-1', logger)).toBe(false);
+  expect(enqueueOperation).not.toHaveBeenCalled();
+  expect(setState).not.toHaveBeenCalled();
+  expect(state.archivedSessionIds).toEqual(['s-1']);
 });

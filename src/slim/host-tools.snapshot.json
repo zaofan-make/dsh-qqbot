@@ -1,9 +1,9 @@
 {
   "meta": {
-    "note": "宿主 DSH 0.3.0-rc.2 基础工具结构基线（只取**未精简**的会话：description 不含中文）。description 取最新观测；required 取最新口径；coreKeys = 同 required 口径会话里参数交集。宿主升级改了 description / 参数 ⇒ src/slim/host-tools-drift.test.ts 会红；刷新用 node scripts/check-host-tools.mjs --write。",
-    "dshVersion": "0.3.0-rc.2",
-    "capturedAt": "2026-12-15",
-    "sessionsScanned": 81
+    "note": "宿主 DSH 基础工具结构基线（最近 40 个会话 header 多数派）。宿主升级改了 description / 参数结构 ⇒ src/slim/host-tools-drift.test.ts 会红；刷新用 node scripts/check-host-tools.mjs --write。",
+    "dshVersion": "0.4.0-alpha.1",
+    "capturedAt": "2026-12-24",
+    "sessionsScanned": 38
   },
   "tools": {
     "read": {
@@ -166,7 +166,7 @@
       ]
     },
     "ask_user_question": {
-      "descriptionHash": "67b0ac406eea",
+      "descriptionHash": "7ea1be718880",
       "required": [
         "questions"
       ],
@@ -184,7 +184,7 @@
       ]
     },
     "subagent": {
-      "descriptionHash": "be60266c5186",
+      "descriptionHash": "0c3099d71500",
       "required": [
         "description",
         "prompt"
@@ -195,18 +195,18 @@
       ]
     },
     "send_message": {
-      "descriptionHash": "9e6d9facbf3e",
+      "descriptionHash": "e89fb44df492",
       "required": [
-        "agent",
-        "message"
+        "message",
+        "target"
       ],
       "coreKeys": [
-        "agent",
-        "message"
+        "message",
+        "target"
       ]
     },
     "list_agents": {
-      "descriptionHash": "ff474cb57972",
+      "descriptionHash": "ad2d831fb203",
       "required": [],
       "coreKeys": []
     },

@@ -154,7 +154,7 @@ export const TONE_BUTLER: TonePack = {
     "send_message": {
       "description": "向子代理树中的指定代理递送讯息（在办者下一步阅悉，闲置者即刻启程）。",
       "params": {
-        "agent": "目标代理名（参阅 `list_agents`）。",
+        "target": "目标代理名（参阅 `list_agents`）。",
         "message": "待递送讯息正文。"
       }
     },

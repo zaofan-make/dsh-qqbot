@@ -154,7 +154,7 @@ export const TONE_TSUNDERE: TonePack = {
     "send_message": {
       "description": "给树里的代理发消息，忙着下步看、闲着直接拉起来干活。",
       "params": {
-        "agent": "目标代理名（查 `list_agents`，别拼错）。",
+        "target": "目标代理名（查 `list_agents`，别拼错）。",
         "message": "正文，说重点。"
       }
     },

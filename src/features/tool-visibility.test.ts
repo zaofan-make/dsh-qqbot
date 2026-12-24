@@ -24,24 +24,17 @@ import {
   type AgentToolRegistryLike,
 } from './tool-visibility.js';
 
-describe('宿主工具可见性能力探测', () => {
-  it('0.2.2 线：有 resolve ⇒ when（步骤级）', () => {
-    const p = probeToolVisibility({ register() {}, resolve() {}, include() {} }, true);
-    expect(p.mode).toBe('when');
-    expect(p.hasWhen).toBe(true);
-  });
-
-  it('0.3 线：有 include + AgentToolRegistry、无 resolve ⇒ agent-registry', () => {
+describe('宿主工具可见性能力探测（DSH 0.4.0+）', () => {
+  it('有 include + AgentToolRegistry ⇒ agent-registry', () => {
     const p = probeToolVisibility({ register() {}, include() {} }, true);
     expect(p.mode).toBe('agent-registry');
-    expect(p.hasWhen).toBe(false);
     expect(p.hasAgentRegistry).toBe(true);
+    expect(p.hasRegister).toBe(true);
   });
 
-  it('老宿主：只有 register ⇒ mount-time（既有兜底不变）', () => {
+  it('无 include 只有 register ⇒ mount-time（兜底）', () => {
     const p = probeToolVisibility({ register() {} }, false);
     expect(p.mode).toBe('mount-time');
-    expect(p.hasWhen).toBe(false);
     expect(p.hasAgentRegistry).toBe(false);
   });
 
@@ -62,11 +55,6 @@ describe('AgentToolRegistry 的启用条件', () => {
     expect(canUseAgentRegistry(p, { id: 'a' })).toBe(true);
     expect(canUseAgentRegistry(p, undefined)).toBe(false);
     expect(canUseAgentRegistry(p, null)).toBe(false);
-  });
-
-  it('when 模式下不走 AgentToolRegistry（两版优先级不能颠倒）', () => {
-    const p = probeToolVisibility({ register() {}, resolve() {}, include() {} }, true);
-    expect(canUseAgentRegistry(p, { id: 'a' })).toBe(false);
   });
 });
 
