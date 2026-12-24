@@ -5215,4 +5215,218 @@ export default async function (ctx, next) {
     const bodyHits = collectTexts(expandedCard).filter((t) => t === sampleMd);
     expect(bodyHits).toHaveLength(1);
   });
+
+  it('官方 IM 完整接线：/preset 与 /model 按钮卡片发卡点击、提问卡（user-questions/request）与远程审批卡（approval/request）在飞书私聊全链路打通', async () => {
+    const host = createMockHost();
+    const { agents, created } = createMockAgents();
+    const logger = createLogger();
+
+    const sentElements: Array<{ chatKey: string; element: SatoriElementLike }> = [];
+    const sentMarkdowns: Array<{ chatKey: string; text: string }> = [];
+    const larkCardBot: ImCoreBotLike = {
+      id: 'lark:cli_cards_1',
+      platform: 'lark',
+      selfId: 'cli_cards_1',
+      modes: {
+        card: {
+          id: 'card',
+          elements: {
+            has: (k: string) => ['element.b', 'element.button.action', 'element.button.confirm'].includes(k),
+          },
+          limits: { 'limit.buttons.row': 5, 'limit.buttons.rows': 5 },
+        },
+      },
+    };
+    host.services.set('im', {
+      bot: () => larkCardBot,
+      send: vi.fn(async (chatKey: string, element: unknown) => {
+        sentElements.push({ chatKey, element: element as SatoriElementLike });
+        return { status: 'confirmed' as const, messages: [{ id: `om_card_${sentElements.length}` }] };
+      }),
+      sendMarkdown: vi.fn(async (chatKey: string, text: string) => {
+        sentMarkdowns.push({ chatKey, text });
+        return { status: 'confirmed' as const, messages: [{ id: `om_md_${sentMarkdowns.length}` }] };
+      }),
+    } satisfies ImServiceLike);
+
+    // 宿主提供预设与模型列表供 /preset 与 /model 卡片切换
+    const presetList = [
+      { id: 'whale-girl', name: '鲸鱼娘' },
+      { id: 'catgirl', name: '猫娘' },
+    ];
+    host.services.set('agentPresets', {
+      list: () => presetList.map((p) => ({ ...p, status: 'ready' })),
+      get: (id: string) => presetList.find((p) => p.id === id),
+    });
+    host.services.set('llm', {
+      listProviders: () => ['deepseek'],
+      listModels: async () => [
+        { provider: 'deepseek', id: 'deepseek-chat', name: 'DeepSeek Chat' },
+      ],
+    });
+
+    const cfg = {
+      ...createBaseConfig(tmpDir, {
+        requireMention: false,
+        enableApprovals: true,
+        enableUserQuestions: true,
+        questionsMode: 'blocking',
+        approvalTimeoutMs: 10_000,
+        groupAdmin: {
+          enabled: false,
+          owners: ['ou_owner_card'],
+          manageGroup: '',
+          maxMuteMinutes: 60,
+          autoApprove: false,
+        },
+        behavior: {
+          freeIntervalSec: 0,
+          mentionIntervalSec: 0,
+          directIntervalSec: 0,
+          debounce: { enabled: false, silenceSec: 3, maxMsgs: 10, mentionDelayed: true, busySendMode: 'queue' },
+        },
+      }),
+      transport: 'official-im',
+      platform: 'lark',
+      officialSatoriId: 'lark:cli_cards_1',
+      settingsNs: 'im-qqbot-lark-cards',
+    } as unknown as ImQQBotConfig;
+
+    const handle = installOfficialImBridge(host.ctx, agents, cfg, logger, {
+      claimsOverride: ['lark:cli_cards_1'],
+      ownedByInstance: true,
+    });
+    const fallback = vi.fn(async (): Promise<ImOutcomeLike> => ({ kind: 'ignored' }));
+
+    const findButtons = (el: SatoriElementLike): Array<{ id: string; label: string }> => {
+      const out: Array<{ id: string; label: string }> = [];
+      const walk = (n: SatoriElementLike): void => {
+        if (n.type === 'button' && typeof n.attrs?.id === 'string') {
+          const label = (n.children ?? []).map((c) => String(c.attrs?.content ?? '')).join('');
+          out.push({ id: n.attrs.id, label });
+        }
+        for (const c of n.children ?? []) walk(c);
+      };
+      walk(el);
+      return out;
+    };
+
+    // 1. 先在飞书私聊聊一句，建立会话（peerId=oc_dm_cards, senderId=ou_owner_card）
+    await host.waterfall('im/message', makeImEvent({
+      botId: 'lark:cli_cards_1',
+      chatId: 'oc_dm_cards',
+      chatType: 'direct',
+      sender: { id: 'ou_owner_card', name: '做早饭' },
+      text: '你好呀',
+    }), fallback);
+    expect(created).toHaveLength(1);
+    const liveAgent = created[0]!;
+    const initialFollowups = liveAgent.followups.length;
+
+    // 2. 发 /preset（无参）→ 发出交互按钮卡片而非「预设切换卡片未就绪」
+    await host.waterfall('im/message', makeImEvent({
+      botId: 'lark:cli_cards_1',
+      chatId: 'oc_dm_cards',
+      chatType: 'direct',
+      sender: { id: 'ou_owner_card', name: '做早饭' },
+      text: '/preset',
+    }), fallback);
+    expect(sentMarkdowns.some((m) => m.text.includes('宿主未接线'))).toBe(false);
+    expect(sentElements.length).toBeGreaterThanOrEqual(1);
+    const presetCardBtns = findButtons(sentElements[sentElements.length - 1]!.element);
+    const catBtn = presetCardBtns.find((b) => b.label.includes('猫娘'));
+    expect(catBtn).toBeDefined();
+
+    // 点击「猫娘」按钮 → 走 presetSwitcher.handleInteraction，绝不把 ps:0:1 当消息喂给 AI
+    const presetToasts: unknown[] = [];
+    const emitImButton = (btnId: string, msgId: string, evId: string, respond?: (p: unknown) => void) => {
+      host.emit('im/button', {
+        id: btnId,
+        bot: larkCardBot,
+        chat: { key: 'lark:cli_cards_1|oc_dm_cards', bot: 'lark:cli_cards_1', ref: { id: 'oc_dm_cards', type: 'direct' } },
+        user: { id: 'ou_owner_card', name: '做早饭' },
+        raw: {
+          message: { id: msgId },
+          referrer: { event_id: evId },
+          respond: respond ?? (() => {}),
+        },
+      });
+    };
+    emitImButton(catBtn!.id, 'om_card_preset', 'ev_btn_preset_1', (p) => { presetToasts.push(p); });
+    await new Promise((r) => setTimeout(r, 80));
+    expect(presetToasts.length).toBe(1);
+    expect(liveAgent.followups.length).toBe(initialFollowups);
+
+    // 3. 发 /model（无参）→ 发出模型切换按钮卡片而非「未就绪」
+    const beforeModelCards = sentElements.length;
+    await host.waterfall('im/message', makeImEvent({
+      botId: 'lark:cli_cards_1',
+      chatId: 'oc_dm_cards',
+      chatType: 'direct',
+      sender: { id: 'ou_owner_card', name: '做早饭' },
+      text: '/model',
+    }), fallback);
+    expect(sentElements.length).toBeGreaterThan(beforeModelCards);
+
+    // 4. 宿主触发提问卡片（user-questions/request）→ 转发到飞书按钮卡片 → 点击选项结算且不喂给 AI
+    const beforeQuestionCards = sentElements.length;
+    const questionPromise = host.waterfall('user-questions/request', {
+      agent: liveAgent.agent,
+      questions: [
+        {
+          id: 'q_feishu_1',
+          question: '今晚吃什么？',
+          options: [{ label: '火锅' }, { label: '烧烤' }],
+        },
+      ],
+    }, async () => ({ answers: [] }));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(sentElements.length).toBeGreaterThan(beforeQuestionCards);
+    const qBtns = findButtons(sentElements[sentElements.length - 1]!.element);
+    const hotpotBtn = qBtns.find((b) => b.label.includes('火锅'));
+    expect(hotpotBtn).toBeDefined();
+
+    emitImButton(hotpotBtn!.id, 'om_card_q', 'ev_btn_q_1');
+    const qAnswer = await questionPromise as { answers?: Array<{ id: string; selected?: string[] }> };
+    expect(qAnswer.answers?.[0]?.selected).toEqual(['火锅']);
+    expect(liveAgent.followups.length).toBe(initialFollowups);
+
+    // 5. 宿主触发远程审批卡片（approval/request）→ 飞书私聊按钮可正常点击批准（非 403）
+    const beforeApCards = sentElements.length;
+    const approvalPromise = host.waterfall('approval/request', {
+      agent: liveAgent.agent,
+      toolName: 'bash',
+      reason: '读取工作区外文件',
+    }, async () => 'rejected');
+    await new Promise((r) => setTimeout(r, 50));
+    expect(sentElements.length).toBeGreaterThan(beforeApCards);
+    const apBtns = findButtons(sentElements[sentElements.length - 1]!.element);
+    const allowBtn = apBtns.find((b) => b.label.includes('允许'));
+    expect(allowBtn).toBeDefined();
+
+    emitImButton(allowBtn!.id, 'om_card_ap', 'ev_btn_ap_1');
+    expect(await approvalPromise).toBe('allowed-once');
+    expect(liveAgent.followups.length).toBe(initialFollowups);
+
+    // 6. 飞书私聊文字兜底 `/approve CODE` 也能正常结算（兼容 peerId oc_xxx !== senderId ou_xxx）
+    const approvalPromise2 = host.waterfall('approval/request', {
+      agent: liveAgent.agent,
+      toolName: 'fs_write',
+      reason: '写入外部配置',
+    }, async () => 'rejected');
+    await new Promise((r) => setTimeout(r, 50));
+    const latestCardJson = JSON.stringify(sentElements[sentElements.length - 1]!.element);
+    const codeMatch = /\/approve\s+([A-Z0-9]{6})/.exec(latestCardJson);
+    expect(codeMatch).not.toBeNull();
+    await host.waterfall('im/message', makeImEvent({
+      botId: 'lark:cli_cards_1',
+      chatId: 'oc_dm_cards',
+      chatType: 'direct',
+      sender: { id: 'ou_owner_card', name: '做早饭' },
+      text: `/approve ${codeMatch![1]}`,
+    }), fallback);
+    expect(await approvalPromise2).toBe('allowed-once');
+
+    await handle.dispose();
+  });
 });

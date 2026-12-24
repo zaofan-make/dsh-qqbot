@@ -32,10 +32,16 @@ type PresetCardImpl = (
  *  实测 /preset 无参发卡失败/发到别的实例)。改为按 ns 注册表。 */
 const presetCardImpls = new Map<string, PresetCardImpl>();
 
-/** bootstrap 接线: 注入真实实现(按实例 ns) */
-export function setPresetCardImpl(ns: string, impl: PresetCardImpl | undefined): void {
-  if (impl) presetCardImpls.set(ns, impl);
-  else presetCardImpls.delete(ns);
+/** bootstrap / 官方 IM 桥接接线: 注入真实实现(按实例 ns)，返回精确反注册函数防热重载误清 */
+export function setPresetCardImpl(ns: string, impl: PresetCardImpl | undefined): () => void {
+  if (impl) {
+    presetCardImpls.set(ns, impl);
+    return () => {
+      if (presetCardImpls.get(ns) === impl) presetCardImpls.delete(ns);
+    };
+  }
+  presetCardImpls.delete(ns);
+  return () => {};
 }
 
 /** 命令层调用: 发预设选择卡片(带当前实例 ns) */

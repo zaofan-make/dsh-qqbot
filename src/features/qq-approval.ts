@@ -192,7 +192,15 @@ export class QqApprovalController {
       const kbRows = kb as { content: { rows: Array<{ buttons: Array<{ action: { permission: { type: number } } }> }> } };
       for (const row of kbRows.content.rows) {
         for (const b of row.buttons) {
-          if (ownerIds.length > 0) (b.action.permission as { specify_user_ids?: string[] }).specify_user_ids = ownerIds;
+          if (ownerIds.length > 0) {
+            b.action.permission.type = 0;
+            (b.action.permission as { specify_user_ids?: string[] }).specify_user_ids = ownerIds;
+          } else {
+            // 私聊（c2c）不限 specify_user_ids（官方 IM 按钮注册表对空名单 type=0 会 fail-closed 拒收，
+            // 且 QQ 私聊端也不下发 type=0）；点击鉴权统一由 handleInteraction 的 allowedDeciders 守门。
+            b.action.permission.type = 2;
+            delete (b.action.permission as { specify_user_ids?: string[] }).specify_user_ids;
+          }
         }
       }
       const sent = await this.sender.sendMarkdownWithKeyboard(record.replyTarget, prompt, kb);
@@ -277,7 +285,7 @@ export class QqApprovalController {
     const allowed = this.allowedDeciders(rec);
     const sameSender = allowed.has(String(msg.senderId ?? ''));
     const samePeer = rec.scope === 'c2c'
-      ? msg.kind === 'c2c' && msg.senderId === rec.peerId
+      ? msg.kind === 'c2c' && (replyTarget.targetId === rec.peerId || msg.senderId === rec.peerId)
       : msg.kind === 'group' && msg.groupOpenid === rec.peerId;
     if (!sameSender || !samePeer) {
       this.logger.warn?.(`[qq-approval] /approve 被拒(非授权者): sender=${tail(msg.senderId)} allowed=[${[...allowed].map((x) => tail(x)).join(', ')}] scope=${String(rec.scope)} peer=${tail(rec.peerId)} samePeer=${String(samePeer)} code=${command.code}`);

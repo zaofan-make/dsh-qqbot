@@ -14,12 +14,30 @@ import type { Context } from '@deepseek-ai/cordis';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ImQQBotConfig } from '../config.js';
-import type { Logger } from '../types.js';
+import type { Logger, ReplyTarget } from '../types.js';
 import { SessionManager, type DshAgentRegistry } from '../session/index.js';
 import { createOutboundHandler } from '../transport/outbound.js';
 import { dataRootOf, stickerDirOf } from '../gateway/data-root.js';
 import { isUncertainNetworkError, registerOutboundOwner, unregisterOutboundOwner } from '../features/ext-outbound.js';
 import { registerSessionManager } from '../features/session-registry.js';
+import {
+  QqApprovalController,
+  makeApprovalListener,
+  registerApprovalController,
+  setApprovalDispatch,
+} from '../features/qq-approval.js';
+import { QqUserQuestionsController, registerQuestionController } from '../features/qq-user-questions.js';
+import { PresetSwitcherController, setPresetCardImpl } from '../features/preset-switcher.js';
+import {
+  ModelSwitcherController,
+  setEffortPickerImpl,
+  setModelCardImpl,
+  setSessionSwitchPickerImpl,
+} from '../features/model-switcher.js';
+import { createExtToolInteractionController, type ExtToolInteractionController } from '../features/ext-tool-interaction.js';
+import { createCardCallbackController } from '../features/card-callback.js';
+import { makeExtCaps } from '../features/ext-capabilities.js';
+import { buildCommandList } from '../commands/index.js';
 import { configureStickerStore } from '../features/sticker-store.js';
 import { bindStickerGates, flushStickerGate, initStickerGate } from '../features/sticker-gate.js';
 import { configureScheduleStore } from '../features/schedule-store.js';
@@ -82,6 +100,12 @@ export class ClaimedBotRuntime {
   private readonly dataRoot: string;
   private unbindStickerGate: (() => void) | undefined;
   private readonly pipeline: OfficialImPipelineHandle;
+  private readonly approvalController: QqApprovalController;
+  private readonly questionController: QqUserQuestionsController;
+  private readonly presetSwitcher: PresetSwitcherController;
+  private readonly modelSwitcher: ModelSwitcherController;
+  private readonly extToolInteractionController: ExtToolInteractionController;
+  private readonly cardCallbackController: ReturnType<typeof createCardCallbackController>;
   private readonly seenMessages = new Set<string>();
   private readonly peerChains = new Map<string, Promise<void>>();
   private readonly disposers: Array<() => void> = [];
@@ -265,7 +289,28 @@ export class ClaimedBotRuntime {
     try { registerSessionManager(this.settingsNs, this.manager); } catch { /* ignore */ }
     try { registerOutboundOwner(dr, this.sender, () => this.sender.channelInfo()); } catch { /* ignore */ }
 
-    // ★ P1 共享入站管线（防抖 / 冷却 / 价值评分 / 图片聚合 / 表情包收藏 / 扩展 / 全套命令）
+    const ownersProvider = (): string[] => Array.from(new Set([
+      ...this.officialOwners,
+      ...((this.botConfig.groupAdmin?.owners ?? []).map((x) => String(x ?? '').trim()).filter(Boolean)),
+    ]));
+
+    // ★ 远程审批（approval/request）：与自研 QQ 同源控制器，动态读 live enableApprovals / approvalTimeoutMs
+    this.approvalController = new QqApprovalController(
+      this.manager,
+      this.sender as never,
+      this.logger,
+      () => this.botConfig.approvalTimeoutMs,
+    );
+    try { registerApprovalController(this.settingsNs, this.approvalController); } catch { /* ignore */ }
+    const myApprovalHandler = ((request: unknown, next: () => Promise<string>) => {
+      if (!this.botConfig.enableApprovals) return next();
+      const reqAgent = (request as { agent?: unknown }).agent;
+      if (!reqAgent || !this.manager.findByAgent(reqAgent as never)) return next();
+      return this.approvalController.request(request as never, next as never);
+    }) as never;
+    try { setApprovalDispatch(this.settingsNs, myApprovalHandler); } catch { /* ignore */ }
+
+    // ★ P1 共享入站管线（防抖 / 冷却 / 价值评分 / 图片聚合 / 表情包收藏 / 扩展 / 全套命令 / 审批文字兜底）
     this.pipeline = createOfficialImPipeline({
       ctx: opts.ctx,
       config: this.botConfig,
@@ -279,8 +324,107 @@ export class ClaimedBotRuntime {
       allowSendFileCmd: this.allowSendFileCmd,
       getIm: this.getIm,
       getFallbackBot: opts.getFallbackBot,
+      approvalController: this.approvalController,
     });
     void this.pipeline.init().catch(() => {});
+
+    // ★ 远程提问卡片（user-questions/request）：ask_user_question → 官方 IM 按钮卡片 + /答 文字兜底
+    this.questionController = new QqUserQuestionsController(
+      this.manager,
+      this.sender as never,
+      this.logger,
+      () => this.botConfig.approvalTimeoutMs || 120000,
+      () => (this.botConfig.questionsMode === 'blocking' ? 'blocking' : 'async'),
+      (_target, openid) => this.pipeline.lookupUserName(openid) || '',
+      () => (this.botConfig.intentQuestionsMode === 'auto-session' || this.botConfig.intentQuestionsMode === 'web-only'
+        ? this.botConfig.intentQuestionsMode
+        : 'blocking'),
+    );
+    try { registerQuestionController(this.settingsNs, this.questionController); } catch { /* ignore */ }
+
+    // ★ /preset /presets /model 交互卡片控制器（按 settingsNs 注册，与自研 QQ 互不干扰）
+    this.presetSwitcher = new PresetSwitcherController(this.manager, this.sender as never, this.logger, ownersProvider);
+    this.disposers.push(setPresetCardImpl(this.settingsNs, (target, scope, peerId, page) =>
+      this.presetSwitcher.sendCard(target, scope, peerId, page ?? 0)));
+
+    this.modelSwitcher = new ModelSwitcherController(this.manager, this.sender as never, this.logger, ownersProvider);
+    this.disposers.push(setModelCardImpl(this.settingsNs, (target, scope, peerId, page) =>
+      this.modelSwitcher.sendCard(target, scope, peerId, page ?? 0)));
+    this.disposers.push(setEffortPickerImpl(this.settingsNs, (target, scope, peerId, pick) =>
+      this.modelSwitcher.beginEffortPick(target, scope, peerId, pick)));
+    this.disposers.push(setSessionSwitchPickerImpl(this.settingsNs, (target, scope, peerId, pick) =>
+      this.modelSwitcher.confirmOrApplySwitch(target, scope, peerId, pick)));
+
+    // ★ 扩展工具按钮（ext:）与自定义卡片按钮（bpk:）回调控制器
+    const runCardCommand = async (cmdName: string, target: ReplyTarget, actorOpenid?: string): Promise<string> => {
+      const cmdList = buildCommandList({ manager: this.manager, config: this.botConfig, logger: this.logger });
+      const cmd = cmdList.find((c) => (Array.isArray(c.name) ? c.name : [c.name]).map(String).includes(cmdName));
+      if (!cmd) return `未知指令「${cmdName}」`;
+      const fakeCtx = {
+        message: {
+          kind: target.scope === 'group' ? 'group' : 'c2c',
+          peerId: target.targetId,
+          senderId: String(actorOpenid ?? ''),
+          groupOpenid: target.scope === 'group' ? target.targetId : undefined,
+        },
+        replyTarget: target,
+        command: { name: cmdName, args: [], raw: '' },
+        args: '',
+        rawArgs: '',
+        bot: { sendMarkdown: async (t: unknown, c: string) => this.sender.sendMarkdown((t as ReplyTarget) || target, c) },
+      } as never;
+      const authFn = (cmd as { authorized?: (c: unknown) => boolean | string }).authorized;
+      if (typeof authFn === 'function') {
+        let auth: boolean | string = false;
+        try { auth = authFn(fakeCtx); } catch { auth = false; }
+        if (auth !== true) return typeof auth === 'string' ? auth : '⚠️ 无权限执行此命令';
+      }
+      const result = await cmd.handler(fakeCtx as never);
+      if (typeof result === 'string') return result;
+      if (result && typeof result === 'object') {
+        const r = result as { kind?: string; content?: string };
+        if (r.kind === 'text' && r.content) return r.content;
+      }
+      return '';
+    };
+    this.cardCallbackController = createCardCallbackController({
+      dataRoot: dr,
+      sendText: async (target, text) => { await this.sender.sendMarkdown((target as ReplyTarget) || target, text); },
+      commandExecutor: (cmdName, target, actorOpenid) => runCardCommand(cmdName, target as ReplyTarget, actorOpenid),
+      logger: this.logger,
+    });
+    this.extToolInteractionController = createExtToolInteractionController({
+      dataRoot: dr,
+      logger: this.logger,
+      makeCtx: ({ toolName, replyTarget, actor, scope, peerId, clickedBefore }) => {
+        const owners = ownersProvider();
+        const peerCtx = this.sender.getPeerContext(peerId);
+        const caps = makeExtCaps({
+          dataRoot: dr,
+          logger: this.logger,
+          appId: String(this.botConfig.appId ?? ''),
+          appSecret: '',
+          settingsNs: this.settingsNs,
+          sender: this.sender as never,
+          replyTarget,
+          scope,
+          peerId,
+          actorOpenid: actor.openid,
+          selfName: toolName,
+          owners,
+          kind: 'tools',
+          agent: (this.manager.findByPeer(scope === 'group' ? 'group' : 'c2c', peerId)?.agent ?? undefined) as never,
+          channel: () => this.sender.channelInfo(peerCtx?.chatKey),
+        }) as unknown as Record<string, unknown>;
+        const actorName = this.pipeline.lookupUserName(actor.openid) || '';
+        caps['performer'] = { openid: actor.openid, name: actorName, isOwner: !!actor.openid && owners.includes(actor.openid) };
+        caps['clickedBefore'] = clickedBefore;
+        return caps;
+      },
+      sendReceipt: async (target, text) => {
+        try { await this.sender.sendMarkdown((target as ReplyTarget) || target, text); } catch { /* ignore */ }
+      },
+    });
 
     // 一等官方账号启动定时唤醒调度器（与 QQ 实例同款，按隔离 dataRoot 互不干扰；内部按 live config.schedule 判定）
     if (owned) {
@@ -291,10 +435,24 @@ export class ClaimedBotRuntime {
 
     const outboundHandler = createOutboundHandler(this.manager, this.sender, this.botConfig, this.logger);
     const eventHost = rootOf(opts.ctx) as unknown as {
-      on?: (ev: string, fn: (...args: unknown[]) => void) => (() => void) | void;
+      on?: (ev: string, fn: (...args: unknown[]) => unknown, cfg?: { prepend?: boolean }) => (() => void) | void;
     };
     const offEvent = eventHost.on?.('session/event', outboundHandler as (...args: unknown[]) => void);
     if (typeof offEvent === 'function') this.disposers.push(offEvent);
+    const offApproval = eventHost.on?.('approval/request', makeApprovalListener(myApprovalHandler) as (...args: unknown[]) => unknown, { prepend: true });
+    if (typeof offApproval === 'function') this.disposers.push(offApproval);
+    const offQuestion = eventHost.on?.('user-questions/request', (async (request: unknown, next: () => Promise<unknown>) => {
+      if (this.botConfig.enableUserQuestions === false) return next();
+      const reqAgent = (request as { agent?: unknown }).agent;
+      if (!reqAgent || !this.manager.findByAgent(reqAgent as never)) return next();
+      try {
+        return await this.questionController.request(request as never, next as never);
+      } catch (err) {
+        this.logger.warn?.(`[im-bridge][questions] request 异常: ${err instanceof Error ? err.message : String(err)}`);
+        return next();
+      }
+    }) as (...args: unknown[]) => unknown, { prepend: true });
+    if (typeof offQuestion === 'function') this.disposers.push(offQuestion);
 
     const bootLine = `[im-bridge] P1 运行时就绪: ${this.label} (${this.satoriId}) cwd=${chosenCwd || process.cwd()} preset=${this.botConfig.preset || '(default)'} outboundMode=${this.botConfig.outboundMode} dataRoot=${isolatedDataRoot}`;
     this.logger.info?.(bootLine);
@@ -333,6 +491,13 @@ export class ClaimedBotRuntime {
     if (typeof live.textChunkLimit === 'number') this.botConfig.textChunkLimit = live.textChunkLimit;
     if (typeof live.debug === 'boolean') this.botConfig.debug = live.debug;
     if (typeof live.showToolResults === 'boolean') this.botConfig.showToolResults = live.showToolResults;
+    if (typeof live.enableApprovals === 'boolean') this.botConfig.enableApprovals = live.enableApprovals;
+    if (typeof live.approvalTimeoutMs === 'number') this.botConfig.approvalTimeoutMs = live.approvalTimeoutMs;
+    if (typeof live.enableUserQuestions === 'boolean') this.botConfig.enableUserQuestions = live.enableUserQuestions;
+    if (live.questionsMode === 'async' || live.questionsMode === 'blocking') this.botConfig.questionsMode = live.questionsMode;
+    if (live.intentQuestionsMode === 'blocking' || live.intentQuestionsMode === 'auto-session' || live.intentQuestionsMode === 'web-only') {
+      this.botConfig.intentQuestionsMode = live.intentQuestionsMode;
+    }
     if (live.access) this.botConfig.access = live.access;
     if (Array.isArray(live.groupAdmin?.owners)) {
       this.botConfig.groupAdmin = {
@@ -576,19 +741,59 @@ export class ClaimedBotRuntime {
     const okToast = rec.toast || `已收到「${rec.label}」`;
     replyToast('info', okToast);
 
+    // 刷新路由上下文（不覆写 lastMessageKey），保证控制器回执/翻页卡片始终能找到目标 chatKey
+    this.sender.rememberInboundContext(env, { updateLastMessage: false });
+
+    const checkLivePermission = (): { ok: true } | { ok: false; reason: string } => {
+      const liveOwners = new Set<string>([
+        ...this.officialOwners,
+        ...((this.botConfig.groupAdmin?.owners ?? []).map((x) => String(x ?? '').trim()).filter(Boolean)),
+      ]);
+      const recheck = OfficialButtonRegistry.checkPermission(rec.permission, uid, liveOwners);
+      return recheck.ok ? { ok: true } : { ok: false, reason: 'button-permission-revoked' };
+    };
+
     const dispatchState = { committed: false };
-    const dispatchPromise = this.handleEnvelope(env, {
-      state: dispatchState,
-      // 出队执行前实时复核当前主人名单与按钮权限，确保热移除主人后尚未执行的仅主人按钮立即失效
-      beforeDispatch: () => {
-        const liveOwners = new Set<string>([
-          ...this.officialOwners,
-          ...((this.botConfig.groupAdmin?.owners ?? []).map((x) => String(x ?? '').trim()).filter(Boolean)),
-        ]);
-        const recheck = OfficialButtonRegistry.checkPermission(rec.permission, uid, liveOwners);
-        return recheck.ok ? { ok: true } : { ok: false, reason: 'button-permission-revoked' };
-      },
-    })
+    const runButtonDispatch = async (): Promise<{ handled: boolean; reason?: string }> => {
+      // 回调按钮（action.type === 1）先尝试交由内置交互卡片控制器处理（切人格/切模型/审批/提问/扩展工具/自定义卡片），
+      // 命中后直接结算消费，绝不把内部回调编码（ps:/ms:/ap:/q:/qc:/ext:/bpk:）当普通聊天发给 AI！
+      if (rec.actionType === 1) {
+        if (this.disposed) return { handled: false, reason: 'disposed' };
+        const permGate = checkLivePermission();
+        if (!permGate.ok) return { handled: true, reason: permGate.reason };
+        const interactionEvent = {
+          id: params.eventId || synthMsgId,
+          type: 11,
+          data: { type: 11, resolved: { button_data: rec.actionData } },
+          ...(rec.scope === 'group'
+            ? { group_openid: rec.peerId, group_member_openid: uid }
+            : { user_openid: uid }),
+        };
+        const replyTarget: ReplyTarget = {
+          scope: rec.scope,
+          targetId: rec.peerId,
+          ...(params.messageId ? { msgId: params.messageId } : {}),
+        };
+        let consumed = false;
+        consumed = await this.presetSwitcher.handleInteraction(interactionEvent, replyTarget, rec.scope, rec.peerId);
+        if (!consumed) consumed = await this.modelSwitcher.handleInteraction(interactionEvent, replyTarget, rec.scope, rec.peerId);
+        if (!consumed) consumed = await this.approvalController.handleInteraction(interactionEvent, replyTarget);
+        if (!consumed) consumed = await this.questionController.handleInteraction(interactionEvent, replyTarget);
+        if (!consumed) consumed = await this.extToolInteractionController.handleInteraction(interactionEvent, replyTarget);
+        if (!consumed) consumed = await this.cardCallbackController.handleInteraction(interactionEvent, replyTarget);
+        if (consumed) {
+          dispatchState.committed = true;
+          return { handled: true, reason: 'button-interaction-consumed' };
+        }
+      }
+      return await this.handleEnvelope(env, {
+        state: dispatchState,
+        // 出队执行前实时复核当前主人名单与按钮权限，确保热移除主人后尚未执行的仅主人按钮立即失效
+        beforeDispatch: checkLivePermission,
+      });
+    };
+
+    const dispatchPromise = runButtonDispatch()
       .then((res) => {
         // 若排队期间运行时已释放（未实际提交），按代次撤销按钮点击去重便于恢复后重按
         if (!dispatchState.committed && !res.handled && res.reason === 'disposed') {
@@ -616,6 +821,11 @@ export class ClaimedBotRuntime {
     try { this.sender.buttonRegistry.clear(); } catch { /* ignore */ }
     try { this.stopScheduler?.(); } catch { /* ignore */ }
     this.stopScheduler = undefined;
+    try { registerApprovalController(this.settingsNs, undefined); } catch { /* ignore */ }
+    try { setApprovalDispatch(this.settingsNs, undefined); } catch { /* ignore */ }
+    try { registerQuestionController(this.settingsNs, undefined); } catch { /* ignore */ }
+    try { this.approvalController.dispose(); } catch { /* ignore */ }
+    try { this.questionController.dispose(); } catch { /* ignore */ }
     try { this.pipeline.dispose(); } catch { /* ignore */ }
     try { flushStickerGate(); } catch { /* ignore */ }
     try { this.unbindStickerGate?.(); } catch { /* ignore */ }

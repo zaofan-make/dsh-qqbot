@@ -722,7 +722,10 @@ export class QqUserQuestionsController {
     const token = Math.random().toString(36).slice(2, 8);
     const peerKey = `${record.replyTarget.scope}:${record.replyTarget.targetId}`;
     const isC2C = record.replyTarget.scope === 'c2c';
-    const c2cPeer = String(record.replyTarget.targetId || record.senderId || '').trim();
+    // 飞书等官方 IM 私聊中 replyTarget.targetId 是聊天 ID（oc_xxx），真实用户 ID 是 record.senderId（ou_xxx）；
+    // QQ 私聊中两者相同。鉴权时优先取真实用户 ID，并兼容旧式 targetId 登记。
+    const c2cUser = String(record.senderId || record.replyTarget.targetId || '').trim();
+    const c2cTarget = String(record.replyTarget.targetId || '').trim();
 
     let owner = '';
     let allowedIds: Set<string> | undefined;
@@ -737,12 +740,14 @@ export class QqUserQuestionsController {
         this.logger.warn('[qq-questions] 收到 approval 授权题但未配置 groupAdmin.owners，为防越权审批已交回 Web 端（请在群聊/私聊分别发 /bot-me 获取 openid 填入白名单）');
         return next();
       }
-      if (isC2C && (!c2cPeer || !adminOwners.includes(c2cPeer))) {
+      const c2cOwnerHit = Boolean(c2cUser && adminOwners.includes(c2cUser))
+        || Boolean(c2cTarget && adminOwners.includes(c2cTarget));
+      if (isC2C && !c2cOwnerHit) {
         this.logger.warn('[qq-questions] 私聊对方不在 groupAdmin.owners 内（注意：私聊 user_openid 与群 member_openid 不同，可在私聊发 /bot-me 加入白名单），approval 授权题已交回 Web 端');
         return next();
       }
       allowedIds = new Set(adminOwners);
-      owner = isC2C ? c2cPeer : adminOwners[0]!;
+      owner = isC2C ? (c2cUser || c2cTarget || adminOwners[0]!) : adminOwners[0]!;
 
       // 可选档位 auto-session：仅当本回合由白名单主人参与（record.turnSenderId 在白名单内），且每题都是有效 approval，
       // 才自动回「本会话允许」（绝不回 Always allow 避免永久写盘；路人/后台唤醒一律安全降级回 blocking）。
@@ -875,7 +880,9 @@ export class QqUserQuestionsController {
     replyTarget: ReplyTarget,
   ): Promise<boolean> {
     const scope: 'c2c' | 'group' = msg.kind === 'group' ? 'group' : 'c2c';
-    const peerId = scope === 'group' ? (msg.groupOpenid ?? msg.senderId ?? '') : (msg.senderId ?? '');
+    const peerId = scope === 'group'
+      ? (msg.groupOpenid ?? msg.senderId ?? '')
+      : ((msg as { peerId?: string }).peerId ?? replyTarget.targetId ?? msg.senderId ?? '');
     const peerKey = `${scope}:${peerId}`;
     const text = String(msg.content ?? '').trim();
     if (text === '' || text.startsWith('/')) return false;
