@@ -15,10 +15,15 @@ import { runWakeHooks, type WakeOrigin } from '../features/ext-inbound.js';
 import { peerOfMessage, type PeerKeySource } from '../shared/peer-key.js';
 import { exportLinksForMessage, extractUrls } from '../features/msg-history.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, join as joinPath, relative as relativePath, resolve as resolvePath } from 'node:path';
-import type { SessionManager } from '../session/index.js';
+import type { SessionManager, SessionRecord } from '../session/index.js';
+import {
+  extractJournalText,
+  withDeterministicMessageId,
+  type DeliveryJournal,
+} from '../session/delivery-journal.js';
 import { markTurnActive, markTurnDispatched, healStuckTurn } from '../session/turn-activity.js';
 import { skipSilentAppend } from '../session/surface-guard.js';
 import type { ImQQBotConfig } from '../config.js';
@@ -1736,14 +1741,52 @@ export async function handleInbound(
       setInboundResult(false, 'session-reset');
       return;
     }
+    const injectMsgIdRaw = String(msg.messageId ?? '').trim();
+    const injectDeliveryId = injectMsgIdRaw
+      ? `msg:${record.sessionId}:${injectMsgIdRaw}`
+      : `syn:${randomUUID()}`;
+    const injectJournal = typeof (manager as { getDeliveryJournal?: () => DeliveryJournal }).getDeliveryJournal === 'function'
+      ? (manager as { getDeliveryJournal: () => DeliveryJournal }).getDeliveryJournal()
+      : undefined;
+    let injectPayload: unknown = message;
+    if (injectJournal) {
+      const intent = injectJournal.recordIntent({
+        deliveryId: injectDeliveryId,
+        sessionKey: record.sessionKey,
+        sessionId: record.sessionId,
+        scope,
+        peerId,
+        senderId: isHumanInbound ? String(msg.senderId ?? '') : undefined,
+        replyTarget: record.replyTarget,
+        mode: 'inject',
+        text: extractJournalText(message),
+        sourceKind: 'user',
+        isHumanInbound,
+      });
+      if (intent.alreadyDelivered) {
+        _commitPendingSilent();
+        setInboundResult(false, 'delivery-duplicate');
+        logger.debug(`[delivery-journal] 跳过已确认投递的重复插话: deliveryId=${injectDeliveryId}`);
+        return;
+      }
+      injectPayload = withDeterministicMessageId(message as unknown as Record<string, unknown>, intent.entry.messageId);
+    }
     commitPendingMemo();
-    record.agent.inject(message);
+    try {
+      record.agent.inject(injectPayload);
+    } catch (err) {
+      try { injectJournal?.markDropped(injectDeliveryId, 'dispatch-threw'); } catch { /* ignore */ }
+      throw err;
+    }
     _commitPendingSilent();
     setInboundResult(true);
     logger.debug(`→ inject sent(回合中): key=${scope}:${peerId}`);
     // 插话分支提前 return，别漏掉群历史缓存清理：按本批快照已消费的 messageId 清理，保留下载期间新到达的消息。
     if (scope === 'group') {
       consumeGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId, consumedHistoryIds());
+    }
+    if (injectJournal && typeof (manager as { confirmDelivery?: (r: SessionRecord, id: string) => Promise<boolean> }).confirmDelivery === 'function') {
+      await (manager as { confirmDelivery: (r: SessionRecord, id: string) => Promise<boolean> }).confirmDelivery(record, injectDeliveryId);
     }
     return;
   }
@@ -1782,8 +1825,51 @@ export async function handleInbound(
     setInboundResult(false, 'session-reset');
     return;
   }
+  const followupMsgIdRaw = String(msg.messageId ?? '').trim();
+  const followupDeliveryId = followupMsgIdRaw
+    ? `msg:${record.sessionId}:${followupMsgIdRaw}`
+    : `syn:${randomUUID()}`;
+  const followupJournal = typeof (manager as { getDeliveryJournal?: () => DeliveryJournal }).getDeliveryJournal === 'function'
+    ? (manager as { getDeliveryJournal: () => DeliveryJournal }).getDeliveryJournal()
+    : undefined;
+  let followupPayload: unknown = message;
+  if (followupJournal) {
+    const intent = followupJournal.recordIntent({
+      deliveryId: followupDeliveryId,
+      sessionKey: record.sessionKey,
+      sessionId: record.sessionId,
+      scope,
+      peerId,
+      senderId: isHumanInbound ? String(msg.senderId ?? '') : undefined,
+      replyTarget: record.replyTarget,
+      mode: 'followup',
+      text: extractJournalText(message),
+      sourceKind: 'user',
+      isHumanInbound,
+    });
+    if (intent.alreadyDelivered) {
+      if (!wasTurnActive && !hostBusy) {
+        record.turnActive = false;
+        record.turnActiveAt = undefined;
+      }
+      _commitPendingSilent();
+      setInboundResult(false, 'delivery-duplicate');
+      logger.debug(`[delivery-journal] 跳过已确认投递的重复消息: deliveryId=${followupDeliveryId}`);
+      return;
+    }
+    followupPayload = withDeterministicMessageId(message as unknown as Record<string, unknown>, intent.entry.messageId);
+  }
   commitPendingMemo();
-  record.agent.followup(message);
+  try {
+    record.agent.followup(followupPayload);
+  } catch (err) {
+    if (!wasTurnActive && !hostBusy) {
+      record.turnActive = false;
+      record.turnActiveAt = undefined;
+    }
+    try { followupJournal?.markDropped(followupDeliveryId, 'dispatch-threw'); } catch { /* ignore */ }
+    throw err;
+  }
   _commitPendingSilent();
   markTurnDispatched(record, Date.now(), { refresh: !hostBusy });
   setInboundResult(true);
@@ -1792,6 +1878,9 @@ export async function handleInbound(
   // 群消息回复后按本批已消费的快照 messageId 清理历史缓存（保留下载期间新到达的群消息，避免漏掉未点名消息）
   if (scope === 'group') {
     consumeGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId, consumedHistoryIds());
+  }
+  if (followupJournal && typeof (manager as { confirmDelivery?: (r: SessionRecord, id: string) => Promise<boolean> }).confirmDelivery === 'function') {
+    await (manager as { confirmDelivery: (r: SessionRecord, id: string) => Promise<boolean> }).confirmDelivery(record, followupDeliveryId);
   }
   } finally {
     _restorePendingSilent();
