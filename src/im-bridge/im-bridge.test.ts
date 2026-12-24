@@ -4129,6 +4129,61 @@ describe('im-bridge (Official DSH IM P0 Hook Spike)', () => {
     expect(blankZhEnv.platformRef.chatName).toBe('兜底真群名');
     blankZhResolver.dispose();
 
+    // 5. 飞书私聊（c2c）免 contact:user.base:readonly 权限：即使历史台账 group-members.jsonl 残留旧名「用户902792」
+    //    且 contact.user.get 不返回 name，也应通过 p2p im.members 立即刷新出最新真名「做早饭」
+    const c2cRoot = join(tmpDir, 'lark-c2c-members-root');
+    const c2cStickerDir = join(c2cRoot, '表情包');
+    const { mkdirSync: mkDir, writeFileSync: writeF } = await import('node:fs');
+    mkDir(c2cStickerDir, { recursive: true });
+    writeF(
+      join(c2cStickerDir, 'group-members.jsonl'),
+      JSON.stringify({ ts: Date.now() - 86400_000, gid: 'oc_old_grp', mid: 'ou_zaofan_dm', name: '用户902792' }) + '\n',
+      'utf8',
+    );
+    const p2pMembersFn = vi.fn(async (chatKey: string) => {
+      if (chatKey === 'lark:cli_dm_p2p|oc_dm_p2p') {
+        return { data: [{ id: 'ou_zaofan_dm', name: '做早饭' }] };
+      }
+      return { data: [] };
+    });
+    const noNameContactGet = vi.fn(async () => ({
+      code: 0,
+      data: { user: { open_id: 'ou_zaofan_dm', union_id: 'on_123' } },
+    }));
+    const p2pResolver = createOfficialNameResolver({
+      platform: 'lark',
+      satoriId: 'lark:cli_dm_p2p',
+      dataRoot: c2cRoot,
+      stickerDir: c2cStickerDir,
+      getIm: () => ({
+        members: p2pMembersFn,
+        bot: () => ({
+          id: 'lark:cli_dm_p2p',
+          internal: { contact: { user: { get: noNameContactGet } } },
+        }),
+      }),
+      logger,
+    });
+    const p2pEnv = await p2pResolver.enrichEnvelope({
+      platform: 'lark',
+      satoriId: 'lark:cli_dm_p2p',
+      scope: 'c2c',
+      peerId: 'oc_dm_p2p',
+      senderId: 'ou_zaofan_dm',
+      senderName: '',
+      messageId: 'm_p2p_1',
+      text: '大肥鱼我喜欢你',
+      wasMentioned: true,
+      isSelfMessage: false,
+      timestamp: Date.now(),
+      media: [],
+      platformRef: { via: 'dsh-im', platform: 'lark', botId: 'lark:cli_dm_p2p', chatKey: 'lark:cli_dm_p2p|oc_dm_p2p' },
+    });
+    expect(p2pEnv.senderName).toBe('做早饭');
+    expect(p2pMembersFn).toHaveBeenCalledTimes(1);
+    expect(noNameContactGet).not.toHaveBeenCalled();
+    p2pResolver.dispose();
+
     const injectedHint = buildSessionKindHint({
       kind: 'group',
       platform: 'lark',

@@ -1,3 +1,24 @@
+## 2.0.2 (2026-12-24)
+
+### DSH 0.4.0 预适配 + 五大稳定性底座加固 + 飞书私聊免敏感权限真名（旧版 DSH 0.2.2/0.3.x 最终兼容 LTS）
+
+> 本版为 **DSH `0.2.2` / `0.3.x` 最终长期兼容版（LTS）**，同时已在 DSH `v0.4.0-alpha.1` 实机全链路跑通；后续 `2.1.0` 起将面向 DSH `>= 0.4.0` 全面升级官方 IM v2 原生能力（Thread-as-Chat、原生下拉/勾选表单与两阶段 Markdown 发布等）。
+
+- **DSH `0.4.0` 无缝预适配（PR #168）**：
+  - `settings-host.js` 新增 `resolveWorkspacePathFromRegistry()`：优先通过 `WorkspaceEntity.accounts()` / `sessionIds` 与 `defaultEnvironmentId → environments.mainDirectory()` 解析多目录工作区路径，自动回落旧版 `record.path` 与 zstd header；
+  - `workspace-attach.ts` 优先调用宿主公开 API `archiveSession()`（`stopActivity` 改为显式 opt-in，仅插件自管旧档传 `true`，绝不误杀外部 Web 或共用偏好文件的其他账号活跃会话）与 `unarchiveSession()`，旧宿主自动平滑回落 `setState`；
+  - `createFromData()` 兼容 `0.3.x` / `0.4.0` 签名，并实测锁死 `<markdown>` 节点在 `0.4.0` `expandMarkdown` 下零双份渲染。
+- **借鉴官方 IM 的五大稳定性底座（PR #168）**：
+  - **外部 Web Agent 借用保护**：显式 `adopted` 标记区分外部 Web 会话，空闲回收、`/bot-reset` 与卸载时绝不误杀正在前台交互的 Web Agent，并支持识别已失效的借用句柄自动重建；
+  - **无锁单调换档代次与防竞态守卫（`SessionLifecycleGate`）**：`/bot-reset` / `/new` 推进单调 `resetGen` 与 `sessionEpoch` 并轮换新 UUID，入站、防抖与静默暂存队列均按代次严格隔离，彻底杜绝换档期间迟到回复、旧消息串档或吞掉新档静默摘要；
+  - **启动组装闸门（`StartupHoldGate`）**：冷启动尚未组装完成时按 `botId` 分桶有界暂存官方 IM 入站消息并在就绪或 15s 上限后按序重放；按钮回调严格先判 `OfficialButtonRegistry.isOurs`，绝不劫持宿主或其他插件的按钮响应；
+  - **宿主退出与用户 `/stop` 精准区分**：`isDisposedTurnEnd()` 识别 `aborted.reason.kind === 'disposed'`，宿主重启/热重载时静默收尾不误报异常告警，同时为装饰出站接入真实超时截止线；
+  - **持久命令幂等回执（`CommandReceiptStore`）**：`/bot-reset`、`/bot-new` 及官方 IM 无参 `/new` 统一落盘持久化回执（带 30s 崩溃超时与外层超时恢复），平台 webhook 重投不再二次清档或重复开新会话。
+- **飞书私聊真名免敏感权限刷新**：
+  - `LARK_NAME_PROVIDER.fetchUserName()` 在飞书私聊（`c2c`）下优先通过 `im.members(chatKey)`（`GET /im/v1/chats/{chat_id}/members`，仅需基础权限 `im:chat:readonly`，无需额外申请敏感通讯录权限 `contact:user.base:readonly`）拉取对方最新真名，失败再平滑回落通讯录接口；
+  - 首次从旧版历史台账 `group-members.jsonl` 兜底读出陈旧名称（如改名前的默认名 `用户xxxxxx`）时，在有界预算内自动校验刷新一次并写入按账号隔离的持久化缓存，连首条私聊消息即刻显示最新昵称。
+
+---
 ## 2.0.1 (2026-12-24)
 
 ### 提问卡兼容 `deep-ptc`、普通 fork 对齐 DSH 0.3 规范、侧边栏排序恢复丝滑

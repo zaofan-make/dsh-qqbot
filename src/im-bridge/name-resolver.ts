@@ -253,7 +253,26 @@ const LARK_NAME_PROVIDER: OfficialNameProvider = {
     return probeGenericChatName(ctx, chatId, scope);
   },
   async fetchUserName(ctx, userId) {
-    // 飞书开放平台 GET /contact/v3/users/{user_id}?user_id_type=open_id（需 contact:user.base:readonly）
+    // 1. 飞书私聊（c2c）优先走 GET /im/v1/chats/{chat_id}/members（仅需基础权限 im:chat:readonly，
+    //    实测对 p2p 私聊同样返回对方最新真实昵称，无需额外开通 contact:user.base:readonly 通讯录权限）
+    if (ctx.scope === 'c2c' && ctx.chatId) {
+      try {
+        const page = typeof ctx.im?.members === 'function'
+          ? await ctx.im.members(ctx.chatKey, undefined, 20, ctx.signal)
+          : typeof ctx.bot?.members === 'function'
+            ? await ctx.bot.members({ id: ctx.chatId, type: 'direct' }, undefined, 20)
+            : undefined;
+        if (ctx.signal.aborted) return undefined;
+        const list = Array.isArray(page?.data) ? page.data : [];
+        const hit = list.find((u) => u && u.id === userId && u.self !== true);
+        const fromMembers = sanitizeResolvedName(hit?.name, userId);
+        if (fromMembers) return fromMembers;
+      } catch {
+        if (ctx.signal.aborted) return undefined;
+        // 私聊成员列表无权限或未命中时，静默回落到通讯录 contact.user.get
+      }
+    }
+    // 2. 飞书开放平台 GET /contact/v3/users/{user_id}?user_id_type=open_id（需 contact:user.base:readonly）
     const internal = ctx.bot?.internal as {
       contact?: {
         user?: {
@@ -272,7 +291,9 @@ const LARK_NAME_PROVIDER: OfficialNameProvider = {
       const res = await getUser.call(userApi, userId, { user_id_type: 'open_id' });
       throwIfLarkErrorPayload(res);
       const u = res?.data?.user ?? res?.user;
-      const name = sanitizeResolvedName(u?.name || u?.nickname || u?.en_name, userId);
+      const name = sanitizeResolvedName(u?.name, userId)
+        ?? sanitizeResolvedName(u?.nickname, userId)
+        ?? sanitizeResolvedName(u?.en_name, userId);
       if (name) return name;
     }
     return probeGenericUserName(ctx, userId);
@@ -951,6 +972,8 @@ export function createOfficialNameResolver(opts: OfficialNameResolverOptions): O
 
     const now = Date.now();
     const senderEntry = env.senderId ? users.get(env.senderId) : undefined;
+    // at === 0 表示仅来自只读历史台账 group-members.jsonl 的陈旧兜底，从未在本进程校验过最新真名
+    const senderFromLegacyLedger = Boolean(!initSenderName && senderEntry && senderEntry.at === 0);
     const senderStale = Boolean(senderEntry && now - senderEntry.at > USER_NAME_TTL_MS);
     const chatEntry = gid ? chats.get(chatId) : undefined;
     const chatStale = Boolean(chatEntry && now - chatEntry.at > CHAT_NAME_TTL_MS);
@@ -964,10 +987,13 @@ export function createOfficialNameResolver(opts: OfficialNameResolverOptions): O
     // 3. 按需触发远端解析（有界等待，超时后后台继续落缓存不阻断入站）
     const tasks: Array<Promise<unknown>> = [];
 
-    if (gid && (missingSenderName || missingQuoteName)) {
-      tasks.push(fetchGroupRoster(chatKey, chatId, missingSenderName ? env.senderId : env.quote?.senderId, eventBot));
+    if (gid && (missingSenderName || missingQuoteName || senderFromLegacyLedger)) {
+      tasks.push(fetchGroupRoster(chatKey, chatId, missingSenderName || senderFromLegacyLedger ? env.senderId : env.quote?.senderId, eventBot));
     } else if (gid && senderStale) {
       void fetchGroupRoster(chatKey, chatId, undefined, eventBot);
+    } else if (!gid && env.senderId && senderFromLegacyLedger) {
+      // 首次从历史台账兜底读到旧名（如改名前的「用户902792」），在有限预算内刷新一次最新真名
+      tasks.push(fetchSingleUserName(chatKey, chatId, 'c2c', env.senderId, eventBot));
     } else if (!gid && env.senderId && senderName && senderStale) {
       // 私聊缓存过期后后台静默刷新，绝不阻塞本条消息
       void fetchSingleUserName(chatKey, chatId, 'c2c', env.senderId, eventBot);
@@ -983,7 +1009,9 @@ export function createOfficialNameResolver(opts: OfficialNameResolverOptions): O
     if (tasks.length > 0) {
       await raceBounded(Promise.allSettled(tasks), Math.max(0, deadline - Date.now()));
       if (disposed) return env;
-      if (!senderName && env.senderId) senderName = lookupUserName(env.senderId);
+      if ((!senderName || senderFromLegacyLedger) && env.senderId) {
+        senderName = lookupUserName(env.senderId) ?? senderName;
+      }
       if (!chatName && gid) chatName = lookupChatName(chatId);
       if (!quoteSenderName && env.quote?.senderId) quoteSenderName = lookupUserName(env.quote.senderId);
     }
