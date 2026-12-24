@@ -6437,6 +6437,14 @@ getAll(scope) {
     - **原地编辑与安全降级**：`updateMarkdownCard()` 探测 `channelInfo(chatKey).has('cardUpdate')` 与 `bot.edit`，调用 `bot.edit(handle, element, { strategy: 'in-place' })`；编辑明确成功后才 `commit()` 新页按钮并调用 `OfficialButtonRegistry.revokeIds()` 吊销上一页旧按钮；遇 `uncertain` 状态严禁降级发新卡防双卡；明确失败（如超过 `maxEdits`）或不支持编辑的平台在 `fallback: 'send'` 下自动降级发新卡并迁移所有业务别名。
     - **内置 4 套卡片全覆盖**：`/preset`（翻页 + 切换定格）、`/model`（列表翻页 → 思考强度 → 换会话确认 → 终态全流程单卡流转）、远程审批卡（允许/拒绝/超时原地撤按钮定格）、提问卡（抢答更新 + 作答/超时原地撤按钮定格）；不支持 `cardUpdate` 的平台（如自研 QQ）自动零变更沿用旧路径。
     - **扩展免记忆接口（`src/features/ext-capabilities.ts` + `ext-tool-interaction.ts`）**：新增 `env.sendCard(md, kb, { cardId })` 返回 `{ ok, cardHandle, messageId }`、`env.updateCard(cardRef, md, kb, { fallback })`（支持 `cardHandle` / `cardId` / `messageId`）以及点击回调专用 **`ctx.updateCurrentCard(md, kb)`**（自动按当前被点卡片消息 ID 或 `cardId` 原地刷新，默认 `fallback: 'send'`），且 `registerInteractionCard` + `markdownCard` 自动绑定别名实现老扩展零改造升级。
+    - **DSH 0.4.0 `WorkspaceEntity` v3 扩展适配**：`examples/ext-tools/session_create.mjs`、`sessions_list.mjs` 与 `examples/ext-commands/会话列表.mjs` 统一改为优先读取 `reg.environments.mainDirectory(w.defaultEnvironmentId)` / `resources[].directory` 与 `w.accounts(sid)`（回退旧 `w.path`），避免 0.4.0 下 `session_create` 找不到工作区导致新建子会话掉进「未分组」；同步模板时切记同时更新 `node_modules/@zaofan/dsh-qqbot/examples/`，否则重启时 `seedExampleTools()` 会覆写机器人 `.qqbot-extensions/` 目录。
+17. **官方 IM `BotplayController` 全接线与跨平台点击人统一真名解析（`46501447` / `e04d2f05`）**：
+    - `ClaimedBotRuntime`（`src/im-bridge/runner.ts`）按 `settingsNs` 独立实例化并条件注册 `BotplayController`（`registerBotplayController` / `setBotplayTriggerImpl` / `setBotplayCatalogImpl` 均返回条件反注册闭包，防热重载误删新实例），纳入 `bp:` / `bpc:` 内部前缀并接入 `handleInteraction` 与 60s 过期清扫；`botplay.ts` 的事件目录翻页与自定义模块 `refreshCard` 在支持原地编辑的平台同样优先走 `updateMarkdownCard`。
+    - `BotplayController` 新增 `setUserNameResolver()`，由 `runner.ts` 注入 `OfficialNameResolver.lookupUserName`；`handleButtonClick` 在收到回调事件自带 `params.userName` 时立刻收割入缓存，若点击人未命中缓存（如从未发过言的群友首次点卡）则在 0ms Toast 回执之后通过 `pipeline.enrichEnvelope(env)` 调全平台统一解析器补查真名，覆盖 botplay / 提问卡 / 扩展按钮全套交互。
+18. **`gain_qq_tools` 按需授权跨重启持久化与冷启动扫描护栏（PR #171）**：
+    - **持久化台账（`src/features/ext-grant-store.ts`）**：按 DSH profile 落盘 `~/.dsh/qqbot-settings/<profile>/ext-grants.json`（`sessionId → { granted, off, updatedAt }`），读路径走 `stampOf()` 缓存并严格返回三态 `ok | missing | error`，写路径走 `writeTextAtomic()` + 根结构 `{ version: 1, sessions: {...} }` 校验（损坏文件拒写保护），带 30 天 TTL、500 会话 LRU、原型保留键过滤与不截断撤销输入。
+    - **非 QQ 会话冷恢复与多活作用域同步（`src/channel-tools.ts` + `session-manager.ts`）**：`agent/created`、`agent/inbox/claimed`、`agent/pre-step` 透传 `sessionId`；`applyExtToolVisibility` 允许无 `selfTag` 的 Web / 子代理会话仅恢复其显式持久化授权（普通无授权 Web 会话仍零注册、零泄漏），并守住 Y31（空 `selfTag` 绝不覆盖已有非空 `selfTag`）；同 `sessionId` 多个存活 `agentCtx` 通过 `syncSiblingSessionCtxs` 同步授权与撤权。
+    - **扫盘稳定性与 UX**：`ensureExtToolsGlobal` 异步 IIFE 顶部先 `await Promise.resolve()` 防同步提前返回永久锁死 `extGlobalScanInflight`；扫盘写入局部 `nextIndex` 完成后原子替换 `extToolIndex`，单实例加载 10s 超时保留旧索引、25s 总期限顶替 + 单调代次防旧扫描覆写、`waitExtToolsScanIfPending` 共享 1.5s 预算；`gain_qq_tools` 的 `list/search` 区分 `[已启用]` 与 `[待生效]`、`enable` 附精简参数概要（`extractFlatParams` 兼容 JSON Schema 且保留类实例原型只读 getter）并对持久化/超长名如实回报。
 
 ### 56.4 官方 IM 排障速查
 
@@ -6449,6 +6457,7 @@ getAll(scope) {
 | 认领页显示官方 QQ 标红不可认领 / 保存报 409 | 与启用中的自研 QQ 实例（含 `__FROM_ENV__` 解析出的 `QQBOT_APPID`）撞号；先停用其一防腾讯互踢 |
 | 官方 IM 发图不显示或纯文本模型报错 | 检查 `ctx.im.media.readFile` 是否返回字节及 `image-path-cache` 是否落盘；确认模型不支持 image 时 `imageAggregate` 不会强塞 `ImageBlock` |
 | 点击飞书卡片按钮无反应或提示「按钮已过期」 | 检查飞书开放平台应用是否已订阅 `card.action.trigger` 事件回调；若刚重启进程，旧卡片按钮不在内存注册表内属预期 fail-closed 保护，重新触发一条带按钮消息即可 |
-| 飞书上 `/preset` 报「预设切换卡片未就绪」或提问/审批卡片没转发 | 确认已升级至含官方 IM 卡片接线的版本；审批卡片还需在对应账号设置页开启 `enableApprovals`（支持热开）并配置主人白名单 `groupAdmin.owners` |
+| 飞书上 `/preset` 报「预设切换卡片未就绪」或 `/botplay` 报未就绪 / 提问审批未转发 | 确认已升级至含官方 IM 交互卡片与 `BotplayController` 全接线的版本；审批卡片还需在对应账号设置页开启 `enableApprovals`（支持热开）并配置主人白名单 `groupAdmin.owners` |
+| 非 QQ 会话重启后 `gain_qq_tools` 已领工具消失或 `list` 标 `[待生效]` | 检查 `~/.dsh/qqbot-settings/<profile>/ext-grants.json` 是否存在且 JSON 结构完好（`{ version: 1, sessions: {...} }`），并确认对应 QQ 实例已勾选 `extMetaTool` |
 | 升级 DSH `0.4.0` 后官方 IM 报 `im_sessions: stored version 1 is not accepted by version 2` | 官方实验插件 schema 升级未带迁移；备份移走 `~/.dsh/storages/im_sessions.json` 后重启即可自动重建 v2（`im_connector.json` 机器人凭据不受影响） |
 | 升级 DSH `0.4.0` 后自定义预设全部标红 `workflow-ptc / tool-workflow / tool-ralph: never started` | 0.4.0 已移除 workflow/ralph 组件；清理 `cordis.patch.yml` 对应预设里的 `isolate: workflowEngine: true` 及这 3 个退役插件条目后重启 |

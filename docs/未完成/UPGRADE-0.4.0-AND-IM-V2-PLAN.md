@@ -1,6 +1,6 @@
 # DSH `v0.4.0` 演进规划：2.0.2 兼容终版收官 → 2.1.0 全面转向 `0.4.0+`（v2 修订版）
 
-> 状态：**Phase 1（`2.0.2` 兼容终版 LTS）已封版发布；当前收尾官方 IM 卡片接线补丁，随后正式开启 Phase 2（`2.1.0`）**（2026-12-24，基于 `deepseek-harness` `e018ed8b99` / `v0.4.0-alpha.1`、`@zaofan/dsh-qqbot@2.0.2` 实机全链路验证修订）。
+> 状态：**Phase 1（`2.0.2` 兼容终版 LTS）及过渡补丁（PR #169 / #170 / #171 + 官方 IM botplay & 点击人真名）已全部合入 `main`，正式开启 Phase 2（`2.1.0`）**（2026-12-24，基于 `deepseek-harness` `e018ed8b99` / `v0.4.0-alpha.1`、`@zaofan/dsh-qqbot@2.0.2` 实机全链路验证修订）。
 > 核心策略（主人拍板）：
 > 1. **先把「低成本且天然兼容旧版 DSH（`0.2.2` / `0.3.x`）」的高价值稳定性改造与 `0.4.0` 轻兼容全部做完**；
 > 2. **在遇到高兼容成本的节点直接暂停、封版发布 `2.0.2`（`0.2.2` / `0.3.x` 最终兼容稳定版 LTS）**，给留在旧版 DSH 的用户留下一份最稳、功能最全的收官版本；
@@ -155,8 +155,10 @@
 
 - [x] **Phase 1 · PR-A + PR-B + PR-C1（一步到位合并）**：DSH 0.4.0 工作区/归档兼容加固 + 模式 1/2/3/4/6 全量落地（[PR #168](https://github.com/zaofan-make/dsh-qqbot/pull/168) 已合并进 `main` `8767dba8`）
 - [x] **Phase 1 封版发版**：`@zaofan/dsh-qqbot@2.0.2`（`d6f088ae`，含飞书私聊免敏感权限 `im.members` 真名刷新，已完成 GitHub Release + npm 发布 + DSH `0.4.0-alpha.1` 实机验收）
-- [x] **2.0.2 线热修补丁（官方 IM 交互卡片全接线）**：在 `ClaimedBotRuntime` 补齐 `QqApprovalController`、`QqUserQuestionsController`、`PresetSwitcherController`、`ModelSwitcherController`、扩展/自定义卡片回调路由，并根治飞书私聊审批按钮空名单 403、`/approve` `samePeer` 校验、授权提问 `oc_xxx vs ou_xxx` 身份及 5 项热更新开关同步
-- [ ] **Phase 2 · PR-2.1-Clean → PR-C2 → PR-D → PR-E → 发版 `@zaofan/dsh-qqbot@2.1.0`**
+- [x] **2.0.2 线热修补丁（官方 IM 交互卡片全接线，PR #169）**：在 `ClaimedBotRuntime` 补齐 `QqApprovalController`、`QqUserQuestionsController`、`PresetSwitcherController`、`ModelSwitcherController`、扩展/自定义卡片回调路由，并根治飞书私聊审批按钮空名单 403、`/approve` `samePeer` 校验、授权提问 `oc_xxx vs ou_xxx` 身份及 5 项热更新开关同步
+- [x] **跨平台卡片原地更新 + 扩展卡片 API + DSH 0.4.0 示例工作区适配（PR #170，`290b6ba4`）**：`OfficialImSender` LRU 卡片句柄托管、per-card 串行编辑、`/preset` / `/model` / 审批 / 提问 4 套卡片原地翻页与终态定格、`env.sendCard` / `env.updateCard` / `ctx.updateCurrentCard`，以及 `session_create` / `sessions_list` / `会话列表` 0.4.0 `WorkspaceEntity` v3 适配
+- [x] **`gain_qq_tools` 跨重启持久化 + 列表状态与参数提示（PR #171，`473be789`）** + **官方 IM `BotplayController` 全接线与跨平台点击人真名解析（`46501447` / `e04d2f05`）**
+- [ ] **Phase 2 · PR-2.1-Clean → PR-C2 → PR-D → PR-E → 发版 `@zaofan/dsh-qqbot@2.1.0`**（进行中）
 
 ### 附：DSH `v0.4.0-alpha.1` 实机验证记录（2026-12-24）
 1. **自定义预设迁移**：清理旧预设里的 `isolate: { workflowEngine: true }` 及已退役的 `@deepseek-ai/dsh-workflow-ptc`、`@deepseek-ai/dsh-tool-workflow`、`@deepseek-ai/dsh-tool-ralph` 后全部恢复正常加载；
