@@ -724,8 +724,10 @@ function historyTranscript(history: readonly RequestMessage[], budget: number, c
     const separator = parts.length === 0 ? 0 : 2
     const bytes = utf8Bytes(rendered)
     if (used + separator + bytes > budget) {
-      if (parts.length === 0 && message.role === 'tool' && budget > 1024) {
-        const truncated = truncatedToolTranscript(message, budget, cloak, mirrorIndex)
+      if (parts.length === 0 && budget > 1024) {
+        const truncated = message.role === 'tool'
+          ? truncatedToolTranscript(message, budget, cloak, mirrorIndex)
+          : truncatedMessageTranscript(message, budget, cloak, mirrorIndex)
         if (truncated !== undefined) {
           parts.unshift(truncated)
           dropped = index
@@ -744,6 +746,28 @@ function historyTranscript(history: readonly RequestMessage[], budget: number, c
   if (dropped > 0) parts.unshift(`[Earlier ${dropped} history messages omitted to fit the context replay budget]`)
   const text = parts.length === 0 ? '' : `${HISTORY_OPEN}${parts.join('\n\n')}${HISTORY_CLOSE}`
   return { text, kept }
+}
+
+function truncatedMessageTranscript(
+  message: Exclude<RequestMessage, { role: 'tool' }>,
+  budget: number,
+  cloak = false,
+  mirrorIndex?: MirroredCallIndex,
+): string | undefined {
+  const marker = '\n[message truncated to fit the context replay budget]'
+  const rawText = message.role === 'assistant'
+    ? renderBlocks(message.content.filter(b => b.type !== 'tool-call' && b.type !== 'reasoning'))
+    : renderBlocks(message.content)
+  if (rawText.length === 0) return undefined
+  let limit = budget - utf8Bytes(marker)
+  for (let attempt = 0; attempt < 8 && limit > 0; attempt++) {
+    const content: ContentBlock[] = [{ type: 'text', text: `${headWithinBytes(rawText, limit)}${marker}` }]
+    const rendered = renderTranscript([{ ...message, content } as RequestMessage], cloak, mirrorIndex)
+    const bytes = utf8Bytes(rendered)
+    if (bytes <= budget) return rendered
+    limit -= bytes - budget
+  }
+  return undefined
 }
 
 function truncatedToolTranscript(

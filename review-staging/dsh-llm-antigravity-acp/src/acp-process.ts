@@ -44,7 +44,9 @@ export interface AcpToolLocation {
 /** One `session/update` payload. */
 export interface AcpSessionUpdate {
   sessionUpdate: string
-  content?: { type: string; text?: string }
+  content?:
+    | { type: string; text?: string; content?: { type?: string; text?: string } }
+    | readonly { type?: string; text?: string; content?: { type?: string; text?: string } }[]
   toolCallId?: string
   name?: string
   title?: string
@@ -52,6 +54,7 @@ export interface AcpSessionUpdate {
   kind?: string
   locations?: AcpToolLocation[]
   rawInput?: unknown
+  rawOutput?: unknown
   mcpServerName?: string
   mcpToolName?: string
   _meta?: AcpToolCallMeta

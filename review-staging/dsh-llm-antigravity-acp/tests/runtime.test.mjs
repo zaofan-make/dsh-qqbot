@@ -672,6 +672,15 @@ test('locked replay drops the oldest history, closes the block, and keeps the la
   const inputBytes = Buffer.byteLength(latest, 'utf8')
   assert.ok(LOCKED_REPLAY_BUDGET_BYTES <= 145_000, 'locked replay budget stays safely below agy 1.6.3 ~148 KB USER_INPUT ceiling')
   assert.ok(Buffer.byteLength(replay.text, 'utf8') <= LOCKED_REPLAY_BUDGET_BYTES + inputBytes)
+
+  // A newest non-tool history message slightly above the 140 KB budget is truncated
+  // within budget rather than dropping all context on cold replay.
+  const hugeUser = user('u_big', `KEEP-PREFIX ${'a'.repeat(145_000)}`)
+  const blocks = await replayPrompt([user('u_old', 'older'), hugeUser], [user('u_now', 'short follow-up')], async () => undefined, LOCKED_REPLAY_BUDGET_BYTES)
+  const historyBlock = blocks[0]?.type === 'text' ? blocks[0].text : ''
+  assert.ok(historyBlock.includes('KEEP-PREFIX'), 'oversized newest user message keeps its leading prefix within budget')
+  assert.ok(historyBlock.includes('[message truncated to fit the context replay budget]'))
+  assert.ok(Buffer.byteLength(historyBlock, 'utf8') <= LOCKED_REPLAY_BUDGET_BYTES)
 })
 
 test('live configure updates context window, default effort, and long-decode continuations immediately', async () => {

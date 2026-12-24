@@ -146,8 +146,12 @@ window.__ModuleLoader__.load({
       return result
     }
 
-    function resolveRemoteService(scope) {
-      return scope.get(`remote:${SERVICE}`) ?? scope.get(`remote.${SERVICE}`)
+    function resolveRemoteService(scope, method) {
+      const colon = scope.get(`remote:${SERVICE}`)
+      if (colon && typeof colon[method] === 'function') return colon
+      const dot = scope.get(`remote.${SERVICE}`)
+      if (dot && typeof dot[method] === 'function') return dot
+      return undefined
     }
 
     function makeClient(scope, isStopped = () => false) {
@@ -155,8 +159,8 @@ window.__ModuleLoader__.load({
         const deadline = Date.now() + 20_000
         for (;;) {
           if (isStopped()) throw new Error('Antigravity client disposed')
-          const service = resolveRemoteService(scope)
-          if (service && typeof service[method] === 'function') return unwrap(await service[method](...args))
+          const service = resolveRemoteService(scope, method)
+          if (service) return unwrap(await service[method](...args))
           if (Date.now() >= deadline) throw new Error(t('Antigravity service is not ready', 'Antigravity 服务尚未就绪'))
           await new Promise((resolve) => setTimeout(resolve, 400))
         }
@@ -170,8 +174,8 @@ window.__ModuleLoader__.load({
          * @returns the status, or undefined when the service is not mounted.
          */
         statusNow: () => {
-          const service = resolveRemoteService(scope)
-          if (!service || typeof service.status !== 'function') return Promise.resolve(undefined)
+          const service = resolveRemoteService(scope, 'status')
+          if (!service) return Promise.resolve(undefined)
           return Promise.resolve(service.status()).then(unwrap)
         },
         quota: (request) => call('quota', request === true ? { force: true } : request && typeof request === 'object' ? request : undefined),
