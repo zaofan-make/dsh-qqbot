@@ -224,6 +224,7 @@ class RootImBridgeCoordinator {
   private nextMemberId = 1;
   private hooksInstalled = false;
   private startupHoldRequested = false;
+  private loaderSettled = false;
   private disposed = false;
 
   constructor(private readonly root: RootLike) {}
@@ -581,19 +582,25 @@ class RootImBridgeCoordinator {
       if (typeof offCoreBtn === 'function') this.disposers.push(offCoreBtn);
     }
 
-    // 对齐 dsh-im 释放闸门：loader.await() 完成后先 rePrepend 置顶；启用启动闸门时再于下一个宏任务放行暂存消息
+    const onLoaderSettled = (): void => {
+      if (this.disposed) return;
+      this.loaderSettled = true;
+      this.rePrepend();
+      for (const entry of this.runtimes.values()) {
+        entry.runtime.triggerPendingDeliveryRecovery();
+      }
+    };
+
+    // 对齐 dsh-im 释放闸门：loader.await() 完成后先 rePrepend 置顶并触发投递日志恢复；启用启动闸门时再于下一个宏任务放行暂存消息
     const loader = this.root.get?.('loader') as { await?: () => Promise<unknown> } | undefined;
     if (loader && typeof loader.await === 'function') {
       if (this.startupHoldRequested) {
-        this.startupGate.armWithLoader(loader, () => { this.rePrepend(); });
+        this.startupGate.armWithLoader(loader, onLoaderSettled);
       } else {
-        void loader.await().then(
-          () => { this.rePrepend(); },
-          () => { this.rePrepend(); },
-        );
+        void loader.await().then(onLoaderSettled, onLoaderSettled);
       }
     } else {
-      const t = setTimeout(() => { this.rePrepend(); }, 0);
+      const t = setTimeout(onLoaderSettled, 0);
       t.unref?.();
       this.disposers.push(() => clearTimeout(t));
     }
@@ -691,6 +698,9 @@ class RootImBridgeCoordinator {
       });
       this.runtimes.set(satoriId, { runtime: rt, ownerMemberId: memberId });
       this.syncOnlineStates();
+      if (this.loaderSettled) {
+        rt.triggerPendingDeliveryRecovery();
+      }
       this.logInfo(
         `[im-bridge] 已认领官方机器人 ${botInfo?.label || satoriId} (${satoriId}) → 独立会话前缀 im:${platform}:${selfId}:*`,
         logger,

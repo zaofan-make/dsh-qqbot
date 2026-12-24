@@ -5,6 +5,28 @@
  */
 export { SessionManager } from './session-manager.js';
 export { IdleEvictor } from './idle-evictor.js';
+export {
+  DeliveryJournal,
+  DEFAULT_RECOVERY_MAX_AGE_MS,
+  deliveryMessageId,
+  withDeterministicMessageId,
+  extractJournalText,
+  sanitizeReplyTarget,
+  hasCordisServiceLookup,
+  flushSessionDurably,
+  isMessageInsertedInSessionLog,
+  getDeliveryJournal,
+  resetDeliveryJournalCache,
+} from './delivery-journal.js';
+export type {
+  DeliveryMode,
+  DeliveryJournalEntry,
+  DeliveryJournalOptions,
+  RecordIntentResult,
+  FlushSessionResult,
+  SessionLogCheckResult,
+  RecoverySummary,
+} from './delivery-journal.js';
 export type {
   AgentSetup,
   SessionEventLike,

@@ -29,6 +29,17 @@ import {
 import { WEB_DIRECT_ACTOR, normalizeOwners, sessionIdOf } from './web-direct.js';
 import { notifyPeerReset } from '../features/pending-silent.js';
 import { SessionLifecycleGate } from './lifecycle-gate.js';
+import {
+  DeliveryJournal,
+  DEFAULT_RECOVERY_MAX_AGE_MS,
+  flushSessionDurably,
+  getDeliveryJournal,
+  hasCordisServiceLookup,
+  isMessageInsertedInSessionLog,
+  withDeterministicMessageId,
+  type DeliveryJournalEntry,
+  type RecoverySummary,
+} from './delivery-journal.js';
 
 export { WEB_DIRECT_ACTOR };
 
@@ -275,6 +286,10 @@ export class SessionManager {
   /** 每会话 key 的换代单调代次（用于识别 await dispose/create 期间是否已被并发重建或替换） */
   /** 会话生命周期门闩（短临界区锁 + 单调 resetGen + 已退役 sessionId 集合，防换档并发串场与重入死锁） */
   readonly lifecycleGate = new SessionLifecycleGate();
+  /** 无 dataRoot 场景（纯内存测试）下的实例级投递日志兜底 */
+  private memoryDeliveryJournal: DeliveryJournal | undefined;
+  /** 启动期未决投递恢复幂等标记 */
+  private pendingDeliveryRecoveryRan = false;
   private readonly sessionEpoch = new Map<string, number>();
   /** 每会话 key 的原地路由写入代次（用于给原地切换与在途分叉建立共同提交顺序，防止迟到分叉覆盖后来的原地切换） */
   private readonly routeEpoch = new Map<string, number>();
@@ -723,6 +738,9 @@ export class SessionManager {
         await this.getOrCreate(scope, peerId, fallback?.senderId ?? '', replyTarget, { forceNew: true });
         this.lastCreateError = '';
         this.lifecycleGate.bumpResetGen(key, prevSid || undefined);
+        if (prevSid) {
+          try { this.getDeliveryJournal().dropBySession(prevSid, 'session-retired'); } catch { /* ignore */ }
+        }
         try { notifyPeerReset(this.resolveDataRootSmart(), `${scope}:${peerId}`); } catch { /* ignore */ }
         try { clearPendingMemo(key); } catch { /* ignore */ }
         this.logger.info(`startNewSession: 无活跃记录 → 已另起新档 key=${key}${presetId ? ` preset=${presetId}` : ''}`);
@@ -1285,7 +1303,11 @@ export class SessionManager {
     record.agentPreset = composed.agentPreset;
     record.lastActivity = Date.now();
     // 推进换档代次并退役旧 sessionId，彻底阻断旧会话迟到写入
-    this.lifecycleGate.bumpResetGen(key, preForkSessionId && preForkSessionId !== childId ? preForkSessionId : undefined);
+    const retiredForkSid = preForkSessionId && preForkSessionId !== childId ? preForkSessionId : undefined;
+    this.lifecycleGate.bumpResetGen(key, retiredForkSid);
+    if (retiredForkSid) {
+      try { this.getDeliveryJournal().dropBySession(retiredForkSid, 'session-retired'); } catch { /* ignore */ }
+    }
     // ★ 复审修（反重力 Minor）：建档挪到身份校验通过、记录提交之后（被 superseded 的 fork 不留孤儿记录）
     if (slimPlan && composed.setup && !this.lockSlimSession(childId, slimPlan, composed.agentPreset ?? '')) this.rollbackSlim(created.agent);
     resetTurnState(record, { keepOrigin: true });
@@ -4680,12 +4702,312 @@ export class SessionManager {
     return this.lifecycleGate.isCurrent(this.sessionKey(scope, peerId), expectedGen, sessionId);
   }
 
+  /** 获取本实例对应的两阶段持久化投递日志（按账号 dataRoot 隔离；无 dataRoot 时走实例级纯内存日志） */
+  getDeliveryJournal(): DeliveryJournal {
+    const dr = String(this.resolveDataRootSmart() ?? '').trim();
+    if (dr) return getDeliveryJournal(dr, this.logger);
+    if (!this.memoryDeliveryJournal) {
+      this.memoryDeliveryJournal = new DeliveryJournal({ filePath: '', logger: this.logger });
+    }
+    return this.memoryDeliveryJournal;
+  }
+
+  /**
+   * Phase 2 投递落盘确认：调用 DSH 0.4 `ctx.get('sessions').flush(session)` 确认事件刷盘后标记 `delivered`。
+   * 仅当宿主不具备 Cordis `.get()` 容器（轻量单测桩）且缺失 `sessions.flush` 时直接完成结算；
+   * 真实宿主下 `flush` 未就绪/失败/超时则保持 `pending`，留待崩溃恢复期校验 `sessionPersistence` 或自然过期。
+   */
+  async confirmDelivery(record: SessionRecord, deliveryId: string): Promise<boolean> {
+    const id = String(deliveryId ?? '').trim();
+    if (!id) return false;
+    const targetSession = record.agent.session;
+    const targetSid = record.sessionId;
+    const journal = this.getDeliveryJournal();
+    const res = await flushSessionDurably(this.ctx, targetSession);
+    const realHost = hasCordisServiceLookup(this.ctx);
+    if (res.ok || (res.reason === 'unsupported' && !realHost)) {
+      journal.markDelivered(id, res.reason);
+      return true;
+    }
+    this.logger.warn?.(
+      `[delivery-journal] sessions.flush 未确认落盘(暂保留 pending): deliveryId=${id} sid=${targetSid} reason=${res.reason}${res.error ? ` err=${res.error}` : ''}`,
+    );
+    return false;
+  }
+
+  /**
+   * 启动恢复：扫描归属本实例的未决投递日志，在严格防诈尸 TTL（默认 2 分钟）、访问策略校验、
+   * 跨账号归属隔离与宿主持久化查重下，对未进入 `agent/inbox/spliced` 的有效条目执行确定性重放。
+   */
+  async recoverPendingDeliveries(opts?: {
+    maxAgeMs?: number;
+    maxTotal?: number;
+    maxPerChat?: number;
+    force?: boolean;
+    isAllowed?: (entry: DeliveryJournalEntry) => boolean;
+  }): Promise<RecoverySummary> {
+    const summary: RecoverySummary = { scanned: 0, replayed: 0, deduped: 0, expired: 0, dropped: 0, failed: 0 };
+    if (this.disposed) return summary;
+    if (this.pendingDeliveryRecoveryRan && opts?.force !== true) return summary;
+
+    const journal = this.getDeliveryJournal();
+    if (!journal.ensureLoaded()) {
+      summary.failed += 1;
+      return summary;
+    }
+    this.pendingDeliveryRecoveryRan = true;
+
+    const maxAgeMs = Math.max(1_000, opts?.maxAgeMs ?? journal.recoveryMaxAgeMs ?? DEFAULT_RECOVERY_MAX_AGE_MS);
+    const maxTotal = Math.max(1, opts?.maxTotal ?? 20);
+    const maxPerChat = Math.max(1, opts?.maxPerChat ?? 5);
+    const realHost = hasCordisServiceLookup(this.ctx);
+
+    // 跨账号归属守卫：共用 dataRoot 时绝不触碰、淘汰或重放其他账号的未决条目
+    const ownsEntry = (e: DeliveryJournalEntry): boolean => this.sessionKey(e.scope, e.peerId) === e.sessionKey;
+
+    const checkAccess = (entry: DeliveryJournalEntry): boolean => {
+      if (typeof opts?.isAllowed === 'function') {
+        try { return Boolean(opts.isAllowed(entry)); } catch { return false; }
+      }
+      const acc = this.config.access;
+      if (!acc) return true;
+      if (entry.scope === 'c2c') {
+        if (acc.c2cMode === 'disabled') return false;
+        if (acc.c2cMode === 'allowlist') {
+          const rawAllow = Array.isArray(acc.c2cAllow) ? acc.c2cAllow : [];
+          const allow = rawAllow.map((x) => String(x ?? '').trim()).filter(Boolean);
+          // 与自研 QQ 实时管线（middleware-setup.ts）一致：仅原始数组为空或显式包含 '*' 时全部放行，避免 [' '] 被误扩大
+          if (rawAllow.length === 0 || allow.includes('*')) return true;
+          return allow.includes(entry.peerId) || (Boolean(entry.senderId) && allow.includes(String(entry.senderId)));
+        }
+        return true;
+      }
+      if (acc.groupMode === 'disabled') return false;
+      if (acc.groupMode === 'allowlist') {
+        const rawAllow = Array.isArray(acc.groupAllow) ? acc.groupAllow : [];
+        const allow = rawAllow.map((x) => String(x ?? '').trim()).filter(Boolean);
+        if (rawAllow.length === 0 || allow.includes('*')) return true;
+        return allow.includes(entry.peerId);
+      }
+      return true;
+    };
+
+    summary.expired += journal.pruneExpiredPending(maxAgeMs, ownsEntry);
+    const candidates = journal.listPending().filter(ownsEntry);
+    summary.scanned = candidates.length + summary.expired;
+    if (candidates.length === 0) {
+      if (summary.expired > 0) {
+        journal.compact();
+        this.logger.info?.(`[delivery-journal] 启动恢复：已清理 ${summary.expired} 条过期未决投递（>${Math.round(maxAgeMs / 1000)}s）`);
+      }
+      return summary;
+    }
+
+    const perChatReplayed = new Map<string, number>();
+
+    for (const entry of candidates) {
+      if (this.disposed) break;
+      if (!ownsEntry(entry)) continue;
+
+      if ((this.config as { outboundMode?: string }).outboundMode === 'nothink') {
+        journal.markDropped(entry.deliveryId, 'outbound-nothink');
+        summary.dropped += 1;
+        continue;
+      }
+
+      if (journal.nowMs() - entry.createdAt > maxAgeMs) {
+        journal.markDropped(entry.deliveryId, 'expired-ttl');
+        summary.expired += 1;
+        continue;
+      }
+
+      if (!entry.text.trim()) {
+        journal.markDropped(entry.deliveryId, 'empty-text');
+        summary.dropped += 1;
+        continue;
+      }
+
+      if (!checkAccess(entry)) {
+        journal.markDropped(entry.deliveryId, 'access-revoked');
+        summary.dropped += 1;
+        continue;
+      }
+
+      if (this.isSessionRetired(entry.sessionId)) {
+        journal.markDropped(entry.deliveryId, 'session-retired');
+        summary.dropped += 1;
+        continue;
+      }
+
+      const curSid = String(this.currentSessionId(entry.sessionKey) ?? '');
+      if (curSid && curSid !== entry.sessionId) {
+        journal.markDropped(entry.deliveryId, 'session-superseded');
+        summary.dropped += 1;
+        continue;
+      }
+
+      // 与实时入站共享进程内投递占位，避免启动恢复与平台重推并发双发
+      if (!journal.claimActive(entry.deliveryId)) {
+        summary.deduped += 1;
+        continue;
+      }
+
+      try {
+        // 先查宿主持久化日志：若崩溃前已落入 agent/inbox/spliced，则直接标记 delivered，绝不重复发送
+        const preCheck = await isMessageInsertedInSessionLog(this.ctx, entry.sessionId, entry.messageId);
+        if (preCheck.status === 'inserted') {
+          journal.markDelivered(entry.deliveryId, 'already-in-session-log');
+          summary.deduped += 1;
+          continue;
+        }
+        if (preCheck.status === 'error' || (preCheck.status === 'unsupported' && realHost)) {
+          // fail-closed：读取会话日志失败或真实宿主 sessionPersistence 尚未就绪时保留 pending，绝不盲目重放
+          this.logger.warn?.(
+            `[delivery-journal] 跳过重放(sessionPersistence 不可用): deliveryId=${entry.deliveryId} sid=${entry.sessionId} status=${preCheck.status}${preCheck.error ? ` err=${preCheck.error}` : ''}`,
+          );
+          summary.failed += 1;
+          continue;
+        }
+
+        const chatCount = perChatReplayed.get(entry.sessionKey) ?? 0;
+        if (summary.replayed >= maxTotal || chatCount >= maxPerChat) {
+          journal.markDropped(entry.deliveryId, 'replay-cap-exceeded');
+          summary.dropped += 1;
+          continue;
+        }
+
+        // 若当前会话已在线活跃，先直接复用而不经 getOrCreate 提前覆写实时出站 replyTarget
+        const existingRec = this.sessions.get(entry.sessionKey);
+        const existingLive = existingRec && (!existingRec.adopted || this.agents.get(existingRec.sessionId) === existingRec.agent)
+          ? existingRec
+          : undefined;
+        const record = existingLive
+          ?? await this.getOrCreate(entry.scope, entry.peerId, entry.senderId ?? '', entry.replyTarget);
+
+        if (this.disposed) break;
+        if (journal.nowMs() - entry.createdAt > maxAgeMs) {
+          journal.markDropped(entry.deliveryId, 'expired-ttl');
+          summary.expired += 1;
+          continue;
+        }
+        if (record.sessionId !== entry.sessionId || this.isSessionRetired(entry.sessionId)) {
+          journal.markDropped(entry.deliveryId, 'session-mismatch-after-resume');
+          summary.dropped += 1;
+          continue;
+        }
+
+        // 先 flush 再复核持久化日志，消除活跃 Agent 内存缓冲未刷盘的去重盲区
+        const preFlush = await flushSessionDurably(this.ctx, record.agent.session);
+        if (preFlush.ok) {
+          const postCheck = await isMessageInsertedInSessionLog(this.ctx, entry.sessionId, entry.messageId);
+          if (postCheck.status === 'inserted') {
+            journal.markDelivered(entry.deliveryId, 'already-in-session-log');
+            summary.deduped += 1;
+            continue;
+          }
+          if (postCheck.status === 'error' || (postCheck.status === 'unsupported' && realHost)) {
+            this.logger.warn?.(
+              `[delivery-journal] 复核会话日志不可用(放弃本次重放): deliveryId=${entry.deliveryId} status=${postCheck.status}${postCheck.error ? ` err=${postCheck.error}` : ''}`,
+            );
+            summary.failed += 1;
+            continue;
+          }
+        } else if (preFlush.reason !== 'unsupported' || realHost) {
+          // 明确 flush 失败/超时/无持久化监听器时 fail-closed，避免在活跃会话已收件但未落盘窗口重复派发
+          this.logger.warn?.(
+            `[delivery-journal] 恢复前 sessions.flush 未通过(fail-closed 保留 pending): deliveryId=${entry.deliveryId} reason=${preFlush.reason}${preFlush.error ? ` err=${preFlush.error}` : ''}`,
+          );
+          summary.failed += 1;
+          continue;
+        }
+
+        // 最终同步提交守卫（最后一个 await 之后、调用 agent 之前，中间零 await）
+        if (this.disposed) break;
+        if (
+          this.sessions.get(entry.sessionKey) !== record
+          || record.sessionId !== entry.sessionId
+          || this.isSessionRetired(entry.sessionId)
+        ) {
+          journal.markDropped(entry.deliveryId, 'session-changed-during-recovery');
+          summary.dropped += 1;
+          continue;
+        }
+        if ((this.config as { outboundMode?: string }).outboundMode === 'nothink') {
+          journal.markDropped(entry.deliveryId, 'outbound-nothink');
+          summary.dropped += 1;
+          continue;
+        }
+        if (!checkAccess(entry)) {
+          journal.markDropped(entry.deliveryId, 'access-revoked');
+          summary.dropped += 1;
+          continue;
+        }
+        if (journal.nowMs() - entry.createdAt > maxAgeMs) {
+          journal.markDropped(entry.deliveryId, 'expired-ttl');
+          summary.expired += 1;
+          continue;
+        }
+        if (journal.isDelivered(entry.deliveryId)) {
+          summary.deduped += 1;
+          continue;
+        }
+
+        const baseMsg = createUserMessage({
+          content: [{ type: 'text', text: entry.text }],
+          source: (entry.sourceKind && entry.sourceKind !== 'user' ? { kind: entry.sourceKind } : { kind: 'user' }) as never,
+        });
+        const msg = withDeterministicMessageId(baseMsg as unknown as Record<string, unknown>, entry.messageId);
+
+        const hostBusy = record.turnDispatched === true;
+        if (!hostBusy) {
+          this.clearWebDirectTurn(record.sessionId);
+          record.turnSenderId = entry.isHumanInbound === true && entry.senderId ? entry.senderId : undefined;
+          record.panelTurnAuthorized = false;
+          record.turnOrigin = 'qq';
+          record.interjectLifted = false;
+          record.turnStartAt = Date.now();
+        }
+        record.lastActivity = Date.now();
+
+        const steerFn = (record.agent as unknown as { steer?: (m: unknown) => void }).steer;
+        if (entry.mode === 'inject' && hostBusy && typeof record.agent.inject === 'function') {
+          record.agent.inject(msg);
+        } else if ((entry.mode === 'steer' || entry.mode === 'inject') && typeof steerFn === 'function') {
+          steerFn.call(record.agent, msg);
+        } else {
+          record.agent.followup(msg);
+        }
+
+        markTurnDispatched(record, Date.now(), { refresh: !hostBusy });
+        await this.confirmDelivery(record, entry.deliveryId);
+        summary.replayed += 1;
+        perChatReplayed.set(entry.sessionKey, chatCount + 1);
+      } catch (err) {
+        this.logger.warn?.(
+          `[delivery-journal] 启动恢复重放失败: deliveryId=${entry.deliveryId} key=${entry.sessionKey} err=${err instanceof Error ? err.message : String(err)}`,
+        );
+        summary.failed += 1;
+      } finally {
+        journal.releaseActive(entry.deliveryId);
+      }
+    }
+
+    journal.compact();
+    this.logger.info?.(
+      `[delivery-journal] 启动恢复完成: scanned=${summary.scanned} replayed=${summary.replayed} deduped=${summary.deduped} expired=${summary.expired} dropped=${summary.dropped} failed=${summary.failed}`,
+    );
+    return summary;
+  }
+
   async remove(scope: ChatScope, peerId: string): Promise<void> {
     const key = this.sessionKey(scope, peerId);
     const prevSid = String(this.sessions.get(key)?.sessionId ?? this.currentSessionId(key) ?? '');
     // 同步推进 sessionEpoch 与 lifecycleGate：确保在途 getOrCreate 恢复旧档时命中过期守卫，绝不覆盖新随机 ID
     this.bumpEpoch(key);
     this.lifecycleGate.bumpResetGen(key, prevSid || undefined);
+    if (prevSid) {
+      try { this.getDeliveryJournal().dropBySession(prevSid, 'session-retired'); } catch { /* ignore */ }
+    }
     // 重置时必须持久化一个全新的随机 sessionId：若仅 clearSessionId，下次入站会按默认公式
     // 重新派生出刚被退役的 prevSid，导致后续消息全部被 isSessionRetired 永久拒收！
     const nextFreshSid = SessionId(randomUUID());

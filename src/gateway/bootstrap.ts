@@ -1712,6 +1712,12 @@ export async function bootstrapGateway(
         console.log(`[im-qqbot] 已自动配置私聊默认开关菜单 (${r.addedIds.join(', ')}) appId=${config.appId}`);
       }
     }).catch(() => { /* ignore */ });
+    // 两阶段持久化投递日志启动恢复（非阻塞、幂等、内置 2 分钟防诈尸 TTL）
+    if (!gatewayDisposed) {
+      void manager.recoverPendingDeliveries().catch((err) => {
+        logger.warn?.(`[delivery-journal] 启动恢复异常(已忽略): ${err instanceof Error ? err.message : String(err)}`);
+      });
+    }
   });
 
   // ── 生命周期 ──
