@@ -60,9 +60,12 @@ it.each(['new session', 'model switch'] as const)(
       }
       const childId = record.sessionId;
       expect(childId).not.toBe(parentId);
+      // 普通 fork 与 /new 按 DSH 0.3 规范省略 parentSession，避免被 deep-ptc 等插件误判成子 Agent
       expect(agents.create).toHaveBeenLastCalledWith(expect.objectContaining({
-        sessionId: childId, meta: expect.objectContaining({ cwd: root, parentSession: parentId }),
+        sessionId: childId, meta: expect.objectContaining({ cwd: root }),
       }));
+      const lastCreateArg = (agents.create as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[0] as { meta?: Record<string, unknown> } | undefined;
+      expect(lastCreateArg?.meta?.parentSession).toBeUndefined();
       expect(handles[0]!.dispose).toHaveBeenCalledOnce();
       await vi.advanceTimersByTimeAsync(0);
       expect(attachSession).toHaveBeenCalledExactlyOnceWith(childId);

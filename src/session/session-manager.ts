@@ -1151,11 +1151,13 @@ export class SessionManager {
             const boundary = latestCompletedPrefixBoundary(persistedEvents);
 
             if (boundary !== undefined && typeof observed.data?.fork === 'function') {
+              // ★ 2026-12-24 修复（对齐 DSH 0.3 文档与 dsh-deep-ptc-mode#114）：
+              //   普通 fork 应省略 parentSession（该字段仅用于 subagent/side/rewind，
+              //   带上会让上游把无 origin 且 delegationDepth=0 的普通 fork 误判成子 Agent）。
               const childData = await observed.data.fork(childId, {
                 at: boundary,
                 meta: {
                   cwd: targetCwd,
-                  parentSession: forkStartSessionId,
                   ...(composed.agentPreset ? { agentPreset: composed.agentPreset } : {}),
                 },
               });
@@ -1196,7 +1198,6 @@ export class SessionManager {
                 sessionId: childId,
                 meta: {
                   cwd: targetCwd,
-                  parentSession: forkStartSessionId,
                   ...(composed.agentPreset ? { agentPreset: composed.agentPreset } : {}),
                 },
                 ...(route ? { agentOptions: this.toAgentOptions(route) } : {}),
@@ -1228,7 +1229,6 @@ export class SessionManager {
             seed,
             meta: {
               cwd: targetCwd,
-              parentSession: forkStartSessionId,
               seedLength: seed.length,
               ...(composed.agentPreset ? { agentPreset: composed.agentPreset } : {}),
             },
@@ -1249,7 +1249,6 @@ export class SessionManager {
         sessionId: childId,
         meta: {
           cwd: targetCwd,
-          parentSession: forkStartSessionId,
           ...(composed.agentPreset ? { agentPreset: composed.agentPreset } : {}),
         },
         ...(route ? { agentOptions: this.toAgentOptions(route) } : {}),

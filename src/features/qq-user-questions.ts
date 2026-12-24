@@ -323,8 +323,11 @@ export function optionsKeyboard(item: PendingItem, token: string, ownerId?: stri
     const visitedLabel = String(opt.visitedLabel ?? label).slice(0, labelCap);
     const style = opt.style ?? 1;
     return {
-      id: `${BTN_PREFIX}${item.qid}:${token}:${idx}`,
-      // 单选互斥变灰（上游 ae81be77 实测验证）：必须用固定短字符串，绝不能拼接长题号否则会被 QQ 平台拒收
+      // ★ 2026-12-24 修复（Issue #165）：QQ 在按钮带 group_id 单选互斥时会对 rows.buttons.id 做更严格的长度/字符校验；
+      //   若把 deep-ptc 等插件的超长带冒号 qid（如 dpt:card:task-confirm-3:3:0:decision）直接拼进 button.id，会被拒收
+      //   "请求参数rows.buttons.id无效"。回调结算只看 action.data、不读 button.id，故 id 固定用短安全串并保留 group_id 互斥变灰。
+      id: `q_${token}_${idx}`,
+      // 单选互斥变灰（上游实测验证）：必须用固定短字符串，绝不能拼接长题号否则会被 QQ 平台拒收
       ...(!item.multiSelect ? { group_id: 'question' } : {}),
       render_data: { label, visited_label: visitedLabel, style },
       action: {
@@ -348,7 +351,7 @@ export function optionsKeyboard(item: PendingItem, token: string, ownerId?: stri
     const claimLabel = '🙋 我来回答';
     rows.unshift({
       buttons: [{
-        id: `${CLAIM_PREFIX}${item.qid}:${token}`,
+        id: `qc_${token}`,
         render_data: { label: claimLabel, visited_label: claimLabel, style: 1 },
         action: {
           type: 1,
@@ -778,7 +781,10 @@ export class QqUserQuestionsController {
     // ★ 2026-10-07 主人定: 普通提问默认走"后台提问"(async)；
     // ★ 2026-12-15 修复: 任何带 intent（CUA approval / plan-review 等）的提问**强制 blocking**，
     //   绝不回占位答案（否则 CUA 当 denied 结束，plan-review 会把占位文案当成用户修改意见喂给模型）。
-    const isAsync = !hasIntent && this.modeProvider() === 'async';
+    // ★ 2026-12-24 修复（Issue #165）: deep-ptc 等外部插件的决策镜像（qid 以 `dpt:` 开头）本身是挂在后台
+    //   长等待的交互桥，不阻塞模型回合；若返回 async 占位 custom 文本会被上游直接当成“修订请求”撤回卡片，故强制 blocking。
+    const isMirrorQuestion = parsed.some((q) => q.qid.startsWith('dpt:'));
+    const isAsync = !hasIntent && !isMirrorQuestion && this.modeProvider() === 'async';
     // 先注册 pending(防按钮回调/文字回复先于 Promise 建立到达)
     let resolver: (v: unknown) => void = () => undefined;
     const answer = new Promise<unknown>((resolve) => { resolver = resolve; });
@@ -971,9 +977,14 @@ export class QqUserQuestionsController {
     //   第一个人点 → 改写 item.ownerId 为他（此后选项回调与文字兜底都按新 owner 判），
     //   第二个人再点 → 只收到「已被 XXX 抢到」，不会误答。
     if (data.startsWith(CLAIM_PREFIX)) {
-      const cm = /^qc:([^:]+):([^:]+)$/.exec(data);
-      if (!cm) return false;
-      const item = this.pending.get(`${cm[1]!}:${cm[2]!}`);
+      // ★ 2026-12-24 修复（Issue #165）：qid 允许包含冒号（如 deep-ptc 的 dpt:card:task-confirm-3:3:0:decision），
+      //   token 为无冒号短串，故从右侧切分出 qid 与 token。
+      const claimRest = data.slice(CLAIM_PREFIX.length);
+      const lastColon = claimRest.lastIndexOf(':');
+      if (lastColon <= 0 || lastColon >= claimRest.length - 1) return false;
+      const claimQid = claimRest.slice(0, lastColon);
+      const claimToken = claimRest.slice(lastColon + 1);
+      const item = this.pending.get(`${claimQid}:${claimToken}`);
       if (!item) {
         onAckCode?.(3);
         try { this.sender.sendMarkdown(replyTarget, '这个问题已经结束啦~').catch(() => undefined); } catch { /* ignore */ }
@@ -1034,7 +1045,7 @@ export class QqUserQuestionsController {
         await this.sender.sendMarkdownWithKeyboard(
           reCardTarget,
           promptOf(item, left, true),
-          optionsKeyboard(item, cm[2]!, item.ownerId),
+          optionsKeyboard(item, claimToken, item.ownerId),
         );
       } catch (err) {
         // 不再静默: 补发失败必须留痕(私聊主动消息受限时这里会响)
@@ -1043,11 +1054,15 @@ export class QqUserQuestionsController {
       return true;
     }
 
-    const m = /^q:([^:]+):([^:]+):(\d+)$/.exec(data);
-    if (!m) return false;
-    const qid = m[1]!;
-    const token = m[2]!;
-    const idx = Number(m[3]);
+    // ★ 2026-12-24 修复（Issue #165）：从右切分 q:<qid>:<token>:<idx>，允许 qid 本身含冒号
+    const optRest = data.slice(BTN_PREFIX.length);
+    const o2 = optRest.lastIndexOf(':');
+    const o1 = o2 > 0 ? optRest.lastIndexOf(':', o2 - 1) : -1;
+    const idxRaw = o2 > 0 ? optRest.slice(o2 + 1) : '';
+    if (o1 <= 0 || o2 <= o1 + 1 || !/^\d+$/.test(idxRaw)) return false;
+    const qid = optRest.slice(0, o1);
+    const token = optRest.slice(o1 + 1, o2);
+    const idx = Number(idxRaw);
     const key = `${qid}:${token}`;
     const item = this.pending.get(key);
     if (!item) {
