@@ -508,7 +508,7 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
         if (approvalController) {
           const textForApproval = stripLeadingMentions(String((c.message as { content?: string }).content ?? ''));
           if (parseApprovalCommand(textForApproval)) {
-            sender.rememberInboundContext(env, { updateLastMessage: true });
+            sender.rememberInboundContext(env, { updateLastMessage: false });
             const consumedApproval = await approvalController.handleInbound(
               {
                 kind: env.scope,
@@ -519,6 +519,7 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
               replyTarget,
             );
             if (consumedApproval) {
+              sender.rememberInboundContext(env, { updateLastMessage: true });
               state.committed = true;
               outcome = { handled: true, reason: 'approval:text' };
               return;

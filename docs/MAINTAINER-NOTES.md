@@ -6431,7 +6431,7 @@ getAll(scope) {
       1. `qq-approval.ts`：私聊（`ownerIds.length === 0`）必须把按钮 `permission.type` 设为 `2`（原保持 `type: 0` 且无 `specify_user_ids`，会被 `OfficialButtonRegistry` fail-closed 403 拦截）；文字兜底 `/approve` 的 `samePeer` 同时匹配 `replyTarget.targetId === rec.peerId`（兼容飞书 `oc_xxx !== ou_xxx`）；
       2. `qq-user-questions.ts`：私聊授权审批题（`isApproval`）优先用 `record.senderId`（`ou_xxx`）核对 `groupAdmin.owners` 而非优先 `replyTarget.targetId`（`oc_xxx`），`handleInbound` 私聊 `peerId` 同样优先读 `msg.peerId ?? replyTarget.targetId`；
       3. `pipeline.ts`：在防抖前接入 `approvalController.handleInbound`，支持 `/approve CODE` / `/deny CODE` / `允许 CODE` / `拒绝 CODE` 文字兜底，并暴露 `lookupUserName` 供提问卡显示对方真实昵称；
-      4. `runner.ts`：补齐 `syncLiveConfig` 对 `enableApprovals` / `approvalTimeoutMs` / `enableUserQuestions` / `questionsMode` / `intentQuestionsMode` 的热更新；在 `handleButtonClick` 中对 `actionType === 1` 回调按钮先构造标准 `type: 11` 交互事件依次路由给 6 套交互控制器，命中消费即止绝不把 `ps:` / `ms:` / `ap:` / `q:` / `qc:` / `ext:` / `bpk:` 内部编码当普通聊天喂给 AI；`dispose()` 严格反注册全部按 `settingsNs` 隔离的句柄（含 `setPresetCardImpl` 条件反注册防热重载误清）。
+      4. `runner.ts`：补齐 `syncLiveConfig` 对 `enableApprovals` / `approvalTimeoutMs` / `enableUserQuestions` / `questionsMode` / `intentQuestionsMode` 的热更新；在 `handleButtonClick` 中对 `actionType === 1` 回调按钮先构造标准 `type: 11` 交互事件依次路由给 6 套交互控制器，命中消费即止绝不把 `ps:` / `mdl:` / `eff:` / `msw:` / `ap:` / `q:` / `qc:` / `ext:` / `bpk:` 内部编码当普通聊天喂给 AI；`dispose()` 严格反注册全部按 `settingsNs` 隔离的句柄（含 `setPresetCardImpl` 条件反注册防热重载误清）。
 
 ### 56.4 官方 IM 排障速查
 

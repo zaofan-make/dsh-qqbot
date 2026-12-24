@@ -5770,11 +5770,14 @@ export default {
     const dummySender = { sendMarkdown: vi.fn(), sendMarkdownWithKeyboard: vi.fn() } as never;
     const oldAp = new QqApprovalController(dummyMgr, dummySender, logger, () => 5000);
     const newAp = new QqApprovalController(dummyMgr, dummySender, logger, () => 5000);
+    vi.spyOn(newAp, 'listPendingForWeb').mockReturnValue([
+      { code: 'NEW999', toolName: 'bash', target: 'echo reload-iso', scope: 'c2c', peerId: 'oc_v2_dm', deadlineAt: Date.now() + 60_000 },
+    ]);
     const offOldAp = registerApprovalController('ns-reload-iso', oldAp);
     const offNewAp = registerApprovalController('ns-reload-iso', newAp);
     offOldAp();
-    // 仍能查到 newAp（未被旧实例误清）
-    expect(listAllPendingWeb().every((x) => x.ns !== 'ns-reload-iso')).toBe(true);
+    // 确认旧 offOldAp 没把 newAp 清掉（能查到 newAp 的唯一待办 NEW999），且 offNewAp() 后该条目消失
+    expect(listAllPendingWeb().some((x) => x.ns === 'ns-reload-iso' && x.code === 'NEW999')).toBe(true);
     const oldQ = new QqUserQuestionsController(dummyMgr, dummySender, logger);
     const newQ = new QqUserQuestionsController(dummyMgr, dummySender, logger);
     const offOldQ = registerQuestionController('ns-reload-iso', oldQ);
@@ -5784,6 +5787,7 @@ export default {
     const qLookup = answerPendingQuestionByText({ ns: 'ns-reload-iso', scope: 'c2c', peerId: 'p1', senderId: 'u1', text: 'A' });
     expect(qLookup.msg).toContain('当前没有待回答的提问');
     offNewAp();
+    expect(listAllPendingWeb().some((x) => x.ns === 'ns-reload-iso' && x.code === 'NEW999')).toBe(false);
     offNewQ();
 
     await handle.dispose();

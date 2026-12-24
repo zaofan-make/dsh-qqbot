@@ -361,7 +361,12 @@ export class ClaimedBotRuntime {
       this.modelSwitcher.confirmOrApplySwitch(target, scope, peerId, pick)));
 
     // ★ 扩展工具按钮（ext:）与自定义卡片按钮（bpk:）回调控制器
-    const runCardCommand = async (cmdName: string, target: ReplyTarget, actorOpenid?: string): Promise<string> => {
+    const runCardCommand = async (
+      cmdName: string,
+      target: ReplyTarget,
+      actorOpenid?: string,
+      eventId?: string,
+    ): Promise<string> => {
       if (this.platform !== 'qq' && QQ_ONLY_CARD_COMMANDS.has(String(cmdName).toLowerCase())) {
         return `当前平台暂不支持 QQ 专属命令「/${cmdName}」`;
       }
@@ -371,6 +376,7 @@ export class ClaimedBotRuntime {
       const cmdObj = { name: cmdName, args: [], raw: '' };
       const fakeCtx = {
         message: {
+          ...(eventId ? { id: eventId } : {}),
           kind: target.scope === 'group' ? 'group' : 'c2c',
           peerId: target.targetId,
           senderId: String(actorOpenid ?? ''),
@@ -400,7 +406,8 @@ export class ClaimedBotRuntime {
     this.cardCallbackController = createCardCallbackController({
       dataRoot: dr,
       sendText: async (target, text) => { await this.sender.sendMarkdown((target as ReplyTarget) || target, text); },
-      commandExecutor: (cmdName, target, actorOpenid) => runCardCommand(cmdName, target as ReplyTarget, actorOpenid),
+      commandExecutor: (cmdName, target, actorOpenid, eventId) =>
+        runCardCommand(cmdName, target as ReplyTarget, actorOpenid, eventId),
       logger: this.logger,
     });
     this.extToolInteractionController = createExtToolInteractionController({
@@ -764,6 +771,10 @@ export class ClaimedBotRuntime {
     this.sender.rememberInboundContext(env, { updateLastMessage: false });
 
     const checkLivePermission = (): { ok: true } | { ok: false; reason: string } => {
+      // 出队前同步复核账号访问策略（防排队期间热禁用聊天或收紧白名单后旧点击继续改设置/结算审批）
+      if (!this.isAccessAllowed(env)) {
+        return { ok: false, reason: 'button-access-denied' };
+      }
       const liveOwners = new Set<string>([
         ...this.officialOwners,
         ...((this.botConfig.groupAdmin?.owners ?? []).map((x) => String(x ?? '').trim()).filter(Boolean)),

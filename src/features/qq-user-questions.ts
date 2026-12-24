@@ -143,6 +143,8 @@ interface PendingGroup {
   onAbort?: () => void;
   /** 该批的问题项(后台档组装回执文案 / 超时回退要 question/header/intent) */
   items?: PendingItem[];
+  /** 建题时所属会话 ID 快照：后台提问若期间发生 /new 换档，迟到答案不污染继任新会话 */
+  originSessionId?: string;
   /**
    * 发起该批提问的会话记录(结构化类型, 后台档事后投递用)。
    * agent.inject = 回合内安全插入; agent.followup = 唤醒新回合。
@@ -813,6 +815,8 @@ export class QqUserQuestionsController {
     // 先注册 pending(防按钮回调/文字回复先于 Promise 建立到达)
     let resolver: (v: unknown) => void = () => undefined;
     const answer = new Promise<unknown>((resolve) => { resolver = resolve; });
+    const recSnap = record as unknown as { sessionId?: string; agent?: { session?: { id?: string } } };
+    const originSessionId = String(recSnap.sessionId ?? recSnap.agent?.session?.id ?? '').trim() || undefined;
     const group: PendingGroup = {
       qids: parsed.map((q) => q.qid),
       answers: new Map(),
@@ -822,6 +826,7 @@ export class QqUserQuestionsController {
       signal: req.signal,
       isAsync,
       record: record as unknown as PendingGroup['record'],
+      originSessionId,
     };
     if (req.signal) {
       group.onAbort = () => this.finishGroup(group, 'abort');
@@ -1216,6 +1221,18 @@ export class QqUserQuestionsController {
   private deliverAnswers(group: PendingGroup): void {
     const rec = group.record;
     if (!rec) return;
+    // 防换档串话：后台提问发问后若该聊天已切到新会话（sessionId 变化），放弃向继任新会话注入旧题答案
+    const curRec = rec as unknown as { sessionId?: string; agent?: { session?: { id?: string } } };
+    const curSessionId = String(curRec.sessionId ?? curRec.agent?.session?.id ?? '').trim();
+    if (group.originSessionId && curSessionId && curSessionId !== group.originSessionId) {
+      this.logger.info(
+        `[qq-questions] 跳过后台答案投递: 会话已切换 (${group.originSessionId.slice(0, 8)}… -> ${curSessionId.slice(0, 8)}…)`,
+      );
+      if (rec.replyTarget) {
+        void this.receipt(rec.replyTarget, 'ℹ️ 原提问所属会话已切换，本次回答未写入新会话。');
+      }
+      return;
+    }
     const qOf = (qid: string, i: number): string => {
       const it = (group.items ?? []).find((x) => x.qid === qid);
       return String(it?.header || it?.question || `问题${i + 1}`);

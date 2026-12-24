@@ -107,7 +107,12 @@ export function parseCardButtonData(data: string | undefined): { cardId: string;
  * ⚠️ 2026-10-08 补第三参 `actorOpenid`：**点击者本人**的 openid。
  *   以前这条链路不带身份（bootstrap 侧写死空串）⇒ 签到/按人统计这类"指令型按钮"做不了。
  */
-export type CardCommandExecutor = (cmdName: string, target: unknown, actorOpenid?: string) => Promise<string>;
+export type CardCommandExecutor = (
+  cmdName: string,
+  target: unknown,
+  actorOpenid?: string,
+  eventId?: string,
+) => Promise<string>;
 
 export interface CardCallbackDeps {
   dataRoot: string;
@@ -129,6 +134,7 @@ export function createCardCallbackController(deps: CardCallbackDeps): {
   return {
     async handleInteraction(event: unknown, target: unknown): Promise<boolean> {
       const e = event as {
+        id?: string;
         data?: { type?: number; resolved?: { button_data?: string } };
         group_member_openid?: string;
         user_openid?: string;
@@ -159,7 +165,7 @@ export function createCardCallbackController(deps: CardCallbackDeps): {
             await sendText(target, '指令执行器未就绪, 请稍后再试~');
             return true;
           }
-          const out = await commandExecutor(cmdName, target, actorOpenid);
+          const out = await commandExecutor(cmdName, target, actorOpenid, typeof e.id === 'string' && e.id ? e.id : undefined);
           if (out && out.trim()) await sendText(target, out);
           return true;
         }
