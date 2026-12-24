@@ -5632,7 +5632,10 @@ function extractFlatParams(inputSchema: unknown): { params: Record<string, unkno
       if (v && typeof v === 'object' && !Array.isArray(v)) {
         const spec = v as Record<string, unknown>;
         flat[k] = reqSet.has(k) && spec.required !== true
-          ? Object.assign(Object.create(Object.getPrototypeOf(spec)), spec, { required: true })
+          ? Object.defineProperties(Object.create(Object.getPrototypeOf(spec)), {
+              ...Object.getOwnPropertyDescriptors(spec),
+              required: { value: true, writable: true, enumerable: true, configurable: true },
+            })
           : spec;
       } else {
         flat[k] = v;
@@ -5735,7 +5738,11 @@ export function applyExtToolVisibility(
     const ctx = agentCtx as object | null | undefined;
     if (!ctx || typeof ctx !== 'object') return;
     const sid = String(opts?.sessionId ?? '').trim() || (extSeenSessionId.get(ctx) ?? '');
-    if (sid) hydrateExtGrantsForCtx(ctx, sid);
+    if (sid) {
+      hydrateExtGrantsForCtx(ctx, sid);
+      // 提前弱引用登记同 sessionId 作用域：即使当前零授权早退，后续同 sid 另一 ctx 执行 enable 也能即时同步到本 ctx
+      extSeenRemember(ctx, '', sid);
+    }
 
     const prevTag = extSeenTag.get(ctx) ?? '';
     const incomingTag = selfTag !== undefined ? String(selfTag).trim() : '';
@@ -5770,7 +5777,7 @@ export function applyExtToolVisibility(
     const ownSuffix = tag ? ('__' + tag) : '';
     const want = new Map<string, (typeof all)[number]>();
     for (const ent of all) {
-      if (offSet.has(ent.full)) continue;
+      if (extUserOffAll.has(ctx) || offSet.has(ent.full)) continue;
       if ((ownSuffix && ent.full.endsWith(ownSuffix)) || granted.has(ent.full)) {
         want.set(ent.full, ent);
       }
@@ -6161,20 +6168,25 @@ let extGlobalScanInflight: Promise<void> | null = null;
 let extGlobalScanStartedAt = 0;
 let extGlobalScanGen = 0;
 
-/** 带超时保护的单实例扩展扫描，防止恶意/坏掉扩展模块顶层永不结束的 await 拖死全进程扫描 */
+type BoundedLoadResult =
+  | { timedOut: true }
+  | { timedOut: false; defs: Awaited<ReturnType<typeof loadExtensionTools>> };
+
+/** 带超时保护的单实例扩展扫描，区分超时与确认空列表（超时时调用方保留该实例上一份索引，不误撤正常工具） */
 async function loadExtensionToolsBounded(
   dataRoot: string,
   logger: Parameters<typeof loadExtensionTools>[1],
   timeoutMs = EXT_LOAD_SINGLE_TIMEOUT_MS,
-): Promise<Awaited<ReturnType<typeof loadExtensionTools>>> {
+  loader: typeof loadExtensionTools = loadExtensionTools,
+): Promise<BoundedLoadResult> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    return await Promise.race([
-      loadExtensionTools(dataRoot, logger),
-      new Promise<Awaited<ReturnType<typeof loadExtensionTools>>>((resolve) => {
+    return await Promise.race<BoundedLoadResult>([
+      loader(dataRoot, logger).then((defs) => ({ timedOut: false as const, defs })),
+      new Promise<BoundedLoadResult>((resolve) => {
         timer = setTimeout(() => {
           extGlobDiag(`loadExtensionTools-timeout dataRoot=${dataRoot} timeoutMs=${timeoutMs}`);
-          resolve([]);
+          resolve({ timedOut: true });
         }, Math.max(100, timeoutMs));
         timer.unref?.();
       }),
@@ -6182,6 +6194,18 @@ async function loadExtensionToolsBounded(
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+/** 扫描单实例超时时，将该实例在上一份 extToolIndex 中的有效条目复制到 nextIndex，避免单次慢加载误撤同实例全部工具 */
+function preservePrevInstanceIndex(tag: string, nextIndex: Map<string, ExtToolEntry>): number {
+  let kept = 0;
+  for (const [full, ent] of extToolIndex.entries()) {
+    if (ent.tag === tag) {
+      nextIndex.set(full, ent);
+      kept += 1;
+    }
+  }
+  return kept;
 }
 
 /** 若首次扩展工具扫描仍在进行中，按本次扫描共享预算短暂等待（多实例串行 pre-step 不会叠加超时） */
@@ -6323,14 +6347,22 @@ export function ensureExtToolsGlobal(globalCtx: unknown): void {
           return false;
         })();
         if (!optIn) { extGlobDiag('SKIP not-opted-in: ' + inst.tag); continue; }
-        let defs: Awaited<ReturnType<typeof loadExtensionTools>> = [];
+        let loadRes: BoundedLoadResult;
         try {
-          defs = await loadExtensionToolsBounded(inst.dataRoot, (gctx.logger ?? console) as Parameters<typeof loadExtensionTools>[1]);
-        } catch { defs = []; }
+          loadRes = await loadExtensionToolsBounded(inst.dataRoot, (gctx.logger ?? console) as Parameters<typeof loadExtensionTools>[1]);
+        } catch {
+          loadRes = { timedOut: false, defs: [] };
+        }
         if (myGen !== extGlobalScanGen) {
           extGlobDiag('stale-scan-aborted gen=' + myGen + ' live=' + extGlobalScanGen);
           return;
         }
+        if (loadRes.timedOut) {
+          const kept = preservePrevInstanceIndex(inst.tag, nextIndex);
+          extGlobDiag(`inst=${inst.tag} scan-timeout preservedPrev=${kept}`);
+          continue;
+        }
+        const defs = loadRes.defs;
         const exposed = defs.filter((d) => d.expose === 'all');
         extGlobDiag('inst=' + inst.tag + ' defs=' + defs.length + ' exposeAll=' + exposed.length);
         for (const def of exposed) {
@@ -6455,6 +6487,8 @@ export const _gainToolsTestHooks = {
   },
   formatToolParamsBrief,
   normalizeFlatParams,
+  loadExtensionToolsBounded,
+  preservePrevInstanceIndex,
 };
 
 /**

@@ -440,4 +440,65 @@ describe('ext-grant-store & gain_qq_tools 跨重启持久化与列表体验', ()
     expect([...ctxA.active.keys()]).toEqual(['short_tool__cat']);
     expect([...ctxB.active.keys()]).toEqual(['short_tool__cat']);
   });
+
+  it('v4 复审回归：只读 required getter 原型安全覆盖、零授权同 sid 作用域接收同步 enable、单实例超时保留旧索引与全关阻断本实例回挂', async () => {
+    // 1. 原型带只读 get required() { return false; } 时不抛 TypeError，且保留原型 type 与覆盖 required=true
+    class ReadonlyReqSpec {
+      get type(): string { return 'string'; }
+      get required(): boolean { return false; }
+    }
+    const flatRO = _gainToolsTestHooks.normalizeFlatParams({
+      type: 'object',
+      properties: { field: new ReadonlyReqSpec() },
+      required: ['field'],
+    });
+    const fieldSpec = flatRO.field as { type?: string; required?: boolean };
+    expect(fieldSpec.required).toBe(true);
+    expect(fieldSpec.type).toBe('string');
+    expect(Object.getPrototypeOf(fieldSpec)).toBe(ReadonlyReqSpec.prototype);
+
+    // 2. 零授权非 QQ 作用域 ctxB 先因 hasWork 早退后，同 sid 的 ctxA 执行 enable 能即时同步到 ctxB
+    _gainToolsTestHooks.setIndex([
+      { full: 'sync_tool__cat', tag: 'cat', baseName: 'sync_tool', description: '同步测试工具' },
+      { full: 'own_only__whale', tag: 'whale', baseName: 'own_only', description: '鲸鱼自有工具' },
+    ]);
+    const gainTool = _gainToolsTestHooks.makeGainTool({}) as {
+      execute: (args: Record<string, unknown>, exec: unknown) => Promise<{ ok: boolean; msg: string }>;
+    };
+    const zeroCtxB = makeFakeAgentCtx();
+    const ctxA = makeFakeAgentCtx();
+    applyExtToolVisibility(zeroCtxB.ctx, '', { sessionId: 'zero-sibling-sid' });
+    expect(zeroCtxB.active.size).toBe(0);
+    const enSync = await gainTool.execute(
+      { action: 'enable', tool: 'sync_tool__cat' },
+      { agent: { ctx: ctxA.ctx, session: { id: 'zero-sibling-sid' } } },
+    );
+    expect(enSync.ok).toBe(true);
+    expect([...ctxA.active.keys()]).toEqual(['sync_tool__cat']);
+    expect([...zeroCtxB.active.keys()]).toEqual(['sync_tool__cat']);
+
+    // 3. 单实例扫描超时返回 { timedOut: true } 并保留该实例上一份 extToolIndex 条目
+    const hangingLoader = () => new Promise<never>(() => {});
+    const timed = await _gainToolsTestHooks.loadExtensionToolsBounded('fake-root', console as never, 100, hangingLoader);
+    expect(timed).toEqual({ timedOut: true });
+    const nextIdx = new Map();
+    const kept = _gainToolsTestHooks.preservePrevInstanceIndex('cat', nextIdx);
+    expect(kept).toBe(1);
+    expect(nextIdx.has('sync_tool__cat')).toBe(true);
+    expect(nextIdx.has('own_only__whale')).toBe(false);
+
+    // 4. 冷启动空索引下执行无参 disable（关闭全部）后，扫描完成也不应把本实例自有工具重新挂回该作用域
+    _gainToolsTestHooks.clearIndex(false);
+    const qqOffAll = makeFakeAgentCtx();
+    applyExtToolVisibility(qqOffAll.ctx, 'whale', { sessionId: 'qq-offall-sid' });
+    await gainTool.execute(
+      { action: 'disable' },
+      { agent: { ctx: qqOffAll.ctx, session: { id: 'qq-offall-sid' } } },
+    );
+    _gainToolsTestHooks.setIndex([
+      { full: 'own_only__whale', tag: 'whale', baseName: 'own_only', description: '鲸鱼自有工具' },
+    ]);
+    _gainToolsTestHooks.replaySeen();
+    expect(qqOffAll.active.size).toBe(0);
+  });
 });
