@@ -665,29 +665,18 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
           let finalReason = 'command:new';
           let committedOk = false;
           const newTimeoutMs = Math.max(1000, Number(process.env.QQBOT_FORK_TIMEOUT_MS) || 25_000);
-          const { reply, replayed, pending } = await receiptStore.run(
+          // 将超时赛跑放在 receiptStore.run 外层：超时只结束前台等待，后台任务继续持有 inflight，
+          // 迟到成功后仍落盘 done 回执；此时 runner 放开 command:new-timeout 去重也绝不会二次开档
+          const runPromise = receiptStore.run(
             receiptKey,
             async () => {
-              let timer: ReturnType<typeof setTimeout> | undefined;
-              const newOut = await Promise.race([
-                manager.startNewSession(
-                  env.scope,
-                  env.peerId,
-                  false,
-                  undefined,
-                  { replyTarget, senderId: env.senderId },
-                ),
-                new Promise<'timeout'>((resolve) => {
-                  timer = setTimeout(() => resolve('timeout'), newTimeoutMs);
-                  timer.unref?.();
-                }),
-              ]).finally(() => {
-                if (timer !== undefined) clearTimeout(timer);
-              });
-              if (newOut === 'timeout') {
-                finalReason = 'command:new-timeout';
-                return '开新会话等待超时（宿主可能卡住；若后台稍后完成仍可能生效，请稍候发 `/status` 确认或直接重试）。';
-              }
+              const newOut = await manager.startNewSession(
+                env.scope,
+                env.peerId,
+                false,
+                undefined,
+                { replyTarget, senderId: env.senderId },
+              );
               if (newOut === 'failed') {
                 finalReason = 'command:new-failed';
                 return `❌ 开启新会话失败：${manager.lastCreateError || '请稍后重试'}`;
@@ -702,6 +691,26 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
             },
             { shouldCommit: (text) => text.startsWith('已为当前') },
           );
+          void runPromise.catch(() => {});
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const raced = await Promise.race([
+            runPromise,
+            new Promise<'timeout'>((resolve) => {
+              timer = setTimeout(() => resolve('timeout'), newTimeoutMs);
+              timer.unref?.();
+            }),
+          ]).finally(() => {
+            if (timer !== undefined) clearTimeout(timer);
+          });
+          if (raced === 'timeout') {
+            await sender.sendMarkdown(
+              replyTarget,
+              '开新会话等待超时（宿主可能卡住；若后台稍后完成仍可能生效，请稍候发 `/status` 确认或直接重试）。',
+            );
+            outcome = { handled: true, reason: 'command:new-timeout' };
+            return;
+          }
+          const { reply, replayed, pending } = raced;
           if (committedOk || (replayed && !pending && reply.startsWith('已为当前'))) {
             state.committed = true;
           }
@@ -856,9 +865,13 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
           handlerArg.caps = capsForCmd;
         }
 
+        let isCmdPending = false;
         try {
           const result = await cmd.handler(handlerArg as never);
-          state.committed = true;
+          isCmdPending = Boolean((handlerArg.state as { qqCommandPending?: boolean } | undefined)?.qqCommandPending);
+          if (!isCmdPending) {
+            state.committed = true;
+          }
           // 会话重置成功（startNewSession 返回 forked/rotated 或 manager.remove）已由 SessionManager 结构化触发 notifyPeerReset，
           // 失败 / 找不到人格 / 超时 / 被取代均不会误清静默暂存与防抖窗口。
           try {
@@ -874,7 +887,7 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
           logger.error?.(`[im-bridge] command "${name}" threw: ${msg}`);
           try { await sender.sendMarkdown(replyTarget, `命令出错: ${msg}`); } catch { /* ignore */ }
         }
-        outcome = { handled: true, reason: `command:${name}` };
+        outcome = { handled: true, reason: isCmdPending ? `command:${name}-pending` : `command:${name}` };
       },
 
       // 10. 冷却调度（群聊 freeIntervalSec/mentionIntervalSec + 私聊 directIntervalSec；带未回复自动回滚 qqCooldownRollback）

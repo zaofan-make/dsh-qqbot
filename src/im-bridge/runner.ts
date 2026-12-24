@@ -430,8 +430,8 @@ export class ClaimedBotRuntime {
             }
           }
           result = await this.pipeline.dispatch(env, state);
-          // 崩溃遗留的未到期 pending 回执不能锁死 seenMessages，释放后才允许 30s 到期重投进入恢复分支
-          if (result.reason === 'command:new-pending') {
+          // 崩溃遗留 pending 与外层超时提示均不锁死 seenMessages，释放后后续重投仍受 CommandReceiptStore 幂等保护
+          if (result.reason?.endsWith('-pending') || result.reason === 'command:new-timeout') {
             this.unmarkSeen(env.messageId);
           }
         } catch (err) {

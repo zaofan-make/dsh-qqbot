@@ -75,6 +75,15 @@ function receiptKeyOf(config, cmdName, scope, peerId, cmdCtx) {
     const botTag = String(config.appId || config.settingsNs || 'default').trim() || 'default';
     return `${botTag}|${scope}:${peerId}|${cmdName}|${eventId}`;
 }
+/** 标记本次命令命中崩溃遗留的未到期 pending 回执，通知官方管线不要锁死事件去重 */
+function markCommandPending(cmdCtx, pending) {
+    if (!pending)
+        return;
+    const obj = cmdCtx;
+    if (!obj.state || typeof obj.state !== 'object')
+        obj.state = {};
+    obj.state.qqCommandPending = true;
+}
 const RESET_DISPOSE_WAIT_MS = 5_000;
 /** /bot-reset /bot-clear — 重置当前会话 */
 export function resetCommand({ manager, config }) {
@@ -85,7 +94,7 @@ export function resetCommand({ manager, config }) {
             const { scope, peerId } = scopePeerOf(cmdCtx);
             const key = receiptKeyOf(config, 'bot-reset', scope, peerId, cmdCtx);
             const store = getCommandReceiptStore(dataRootOf(config));
-            const { reply } = await store.run(key, async () => {
+            const { reply, pending } = await store.run(key, async () => {
                 // 状态清除与 sessionId 轮换在 manager.remove 头部同步完成；对异步 handle.dispose 设置上限，防宿主清理挂死导致命令无回执
                 let timer;
                 await Promise.race([
@@ -100,6 +109,7 @@ export function resetCommand({ manager, config }) {
                 });
                 return '会话已重置 ✓';
             });
+            markCommandPending(cmdCtx, pending);
             return reply;
         },
     };
@@ -116,7 +126,7 @@ export function newCommand({ manager, config }) {
             const { target, triggererId } = targetOf(cmdCtx);
             const key = receiptKeyOf(config, 'bot-new', scope, peerId, cmdCtx);
             const store = getCommandReceiptStore(dataRootOf(config));
-            const { reply } = await store.run(key, async () => {
+            const { reply, pending } = await store.run(key, async () => {
                 const r = await forkWithTimeout(manager.startNewSession(scope, peerId, false, undefined, { replyTarget: target, senderId: triggererId }));
                 if (r === 'timeout')
                     return '开新会话等待超时（宿主可能卡住；若后台稍后完成仍可能生效，请稍候发 /status 确认或直接重试）';
@@ -130,6 +140,7 @@ export function newCommand({ manager, config }) {
             }, 
             // 仅提交明确成功的新建回执；超时/失败/被取代不落盘 done，允许用户立刻重试
             { shouldCommit: (text) => text.startsWith('已开启新会话') });
+            markCommandPending(cmdCtx, pending);
             return reply;
         },
     };
@@ -153,7 +164,7 @@ export function newPresetCommand({ manager, config, logger }) {
                 // ★ 2026-12-06（fork 移植 S1）：这里原来是**裸 await** —— 宿主 create/resume 卡住时
                 //   `/new` 永不返回、QQ 侧零回执。同文件的 `/bot-new` 早就用了 forkWithTimeout，
                 //   这里补上同一套。
-                const { reply } = await store.run(key, async () => {
+                const { reply, pending } = await store.run(key, async () => {
                     const r = await forkWithTimeout(manager.startNewSession(scope, peerId, false, undefined, { replyTarget: target, senderId: triggererId }));
                     if (r === 'timeout')
                         return '开新会话等待超时（宿主可能卡住；若后台稍后完成仍可能生效，请稍候发 /status 确认或直接重试）';
@@ -165,6 +176,7 @@ export function newPresetCommand({ manager, config, logger }) {
                         return '已开启新会话 ✓(原会话档无法加载或不存在, 已直接另起新档)';
                     return '开新会话失败: ' + (manager.lastCreateError || '请稍后再试');
                 }, { shouldCommit: (text) => text.startsWith('已开启新会话') });
+                markCommandPending(cmdCtx, pending);
                 return reply;
             }
             // ★ 2026-10-30（主人定）：/new **不带参**=开新会话，群友用没问题；
@@ -186,7 +198,7 @@ export function newPresetCommand({ manager, config, logger }) {
                 return lines.join('\n');
             }
             // ★ 2026-12-06（fork 移植 S1）：同样补超时 —— 与上面无参分支一个理由。
-            const { reply } = await store.run(key, async () => {
+            const { reply, pending } = await store.run(key, async () => {
                 const r = await forkWithTimeout(manager.startNewSession(scope, peerId, false, hit.id, { replyTarget: target, senderId: triggererId }));
                 if (r === 'timeout')
                     return `开新会话等待超时（宿主可能卡住；若后台稍后完成仍可能切换为「${hit.id}」，请稍候发 /status 确认或直接重试）`;
@@ -198,6 +210,7 @@ export function newPresetCommand({ manager, config, logger }) {
                     return `✅ 已用人格「${hit.id}」另起新档(原会话档无法加载或不存在)`;
                 return '开新会话失败: ' + (manager.lastCreateError || '请稍后再试(可先聊一句再试 /new)');
             }, { shouldCommit: (text) => text.startsWith('✅ 已用人格') });
+            markCommandPending(cmdCtx, pending);
             return reply;
         },
     };
