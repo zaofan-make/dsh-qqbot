@@ -344,4 +344,100 @@ describe('ext-grant-store & gain_qq_tools 跨重启持久化与列表体验', ()
     (globalThis as unknown as { __qqbotExtMetaOn?: boolean }).__qqbotExtMetaOn = true;
     vi.restoreAllMocks();
   });
+
+  it('v3 复审回归：扫描超时顶替、JSON Schema 同名参数与原型保留、超长名诚实提示、关闭全部意图保留与同会话多 ctx 同步撤权', async () => {
+    // 1. 超过总期限的卡死扫描可被新扫描顶替恢复
+    _gainToolsTestHooks.simulateStaleScan(30_000);
+    expect(_gainToolsTestHooks.isScanInflight()).toBe(true);
+    _gainToolsTestHooks.resetScanThrottle();
+    ensureExtToolsGlobal(null);
+    await waitExtToolsScanIfPending(500);
+    expect(_gainToolsTestHooks.isScanInflight()).toBe(false);
+
+    // 2. 已从 JSON Schema properties 展平的真实同名参数（type/title/description）绝不被误删
+    expect(_gainToolsTestHooks.formatToolParamsBrief({
+      type: 'object',
+      properties: {
+        type: { type: 'string' },
+        title: { type: 'string' },
+        description: { type: 'string' },
+      },
+      required: ['type'],
+    })).toBe('type*(string), title(string), description(string)');
+
+    // 3. 复制类实例参数 schema 时保留原型 getter
+    class ProtoSpec {
+      get type(): string { return 'string'; }
+    }
+    const flatProto = _gainToolsTestHooks.normalizeFlatParams({
+      type: 'object',
+      properties: { kind: new ProtoSpec() },
+      required: ['kind'],
+    });
+    const kindSpec = flatProto.kind as { type?: string; required?: boolean };
+    expect(kindSpec.required).toBe(true);
+    expect(kindSpec.type).toBe('string');
+    expect(Object.getPrototypeOf(kindSpec)).toBe(ProtoSpec.prototype);
+
+    const gainTool = _gainToolsTestHooks.makeGainTool({}) as {
+      execute: (args: Record<string, unknown>, exec: unknown) => Promise<{ ok: boolean; msg: string }>;
+    };
+
+    // 4. 超 128 字符工具名 enable 不谎报「重启后自动保留」
+    const longBase = 'a'.repeat(122);
+    const longFull = `${longBase}__cattool`;
+    expect(longFull.length).toBeGreaterThan(128);
+    _gainToolsTestHooks.setIndex([
+      { full: longFull, tag: 'cattool', baseName: longBase, description: '超长工具名' },
+      { full: 'short_tool__cat', tag: 'cat', baseName: 'short_tool', description: '短工具名' },
+    ]);
+    const longAgent = makeFakeAgentCtx();
+    const longExec = { agent: { ctx: longAgent.ctx, session: { id: 'long-name-sess' } } };
+    const longEn = await gainTool.execute({ action: 'enable', tool: longFull }, longExec);
+    expect(longEn.ok).toBe(true);
+    expect(longEn.msg).toContain('不会跨重启保留');
+    expect(longEn.msg).not.toContain('重启后自动保留');
+    expect(getSessionExtGrants('long-name-sess')).toBeUndefined();
+
+    // 5. 冷启动空索引 + 读盘临时失败时执行无参 disable（关闭全部），磁盘恢复后绝不把旧授权拉回当前进程
+    recordSessionExtEnable('offall-sess', ['short_tool__cat']);
+    writeFileSync(storeFile, '{temp-broken', 'utf8');
+    resetExtGrantStoreForTest(storeFile);
+    _gainToolsTestHooks.clearIndex(false);
+    const offAllAgent = makeFakeAgentCtx();
+    const offAllExec = { agent: { ctx: offAllAgent.ctx, session: { id: 'offall-sess' } } };
+    applyExtToolVisibility(offAllAgent.ctx, '', { sessionId: 'offall-sess' });
+    const disAll = await gainTool.execute({ action: 'disable' }, offAllExec);
+    expect(disAll.ok).toBe(true);
+    expect(disAll.msg).toContain('持久化更新失败');
+    // 磁盘恢复正常 + 扫盘完成，但本会话已明确关闭全部，绝不重新挂回旧工具
+    writeFileSync(storeFile, JSON.stringify({
+      version: 1,
+      sessions: { 'offall-sess': { granted: ['short_tool__cat'], off: [], updatedAt: Date.now() } },
+    }), 'utf8');
+    resetExtGrantStoreForTest(storeFile);
+    _gainToolsTestHooks.setIndex([
+      { full: 'short_tool__cat', tag: 'cat', baseName: 'short_tool', description: '短工具名' },
+    ]);
+    applyExtToolVisibility(offAllAgent.ctx, '', { sessionId: 'offall-sess' });
+    expect(offAllAgent.active.size).toBe(0);
+
+    // 6. 同一 sessionId 下多个存活 agentCtx：disable 同步撤销另一 ctx 的工具，再 enable 同步恢复
+    const ctxA = makeFakeAgentCtx();
+    const ctxB = makeFakeAgentCtx();
+    const execA = { agent: { ctx: ctxA.ctx, session: { id: 'shared-sid-7' } } };
+    await gainTool.execute({ action: 'enable', tool: 'short_tool__cat' }, execA);
+    applyExtToolVisibility(ctxB.ctx, '', { sessionId: 'shared-sid-7' });
+    expect([...ctxA.active.keys()]).toEqual(['short_tool__cat']);
+    expect([...ctxB.active.keys()]).toEqual(['short_tool__cat']);
+
+    await gainTool.execute({ action: 'disable', tool: 'short_tool__cat' }, execA);
+    expect(ctxA.active.size).toBe(0);
+    expect(ctxB.active.size).toBe(0);
+    expect(ctxB.disposeCalls).toBe(1);
+
+    await gainTool.execute({ action: 'enable', tool: 'short_tool__cat' }, execA);
+    expect([...ctxA.active.keys()]).toEqual(['short_tool__cat']);
+    expect([...ctxB.active.keys()]).toEqual(['short_tool__cat']);
+  });
 });

@@ -58,6 +58,11 @@ const TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const VALID_TOOL_NAME_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 const RESERVED_SESSION_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
+/** 判断工具全名是否符合持久化命名与长度上限口径（1~128 字符，仅字母/数字/下划线/短横线） */
+export function isPersistableExtToolName(name: string): boolean {
+  return VALID_TOOL_NAME_RE.test(String(name ?? '').trim());
+}
+
 let testOverridePath: string | null = null;
 let cachedPath = '';
 let cachedStamp = '';

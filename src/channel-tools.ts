@@ -44,6 +44,7 @@ import { clampTextWaitMs } from './features/text-wait.js';
 import { switchOutboundMode } from './features/outbound-mode-switch.js';
 import { loadExtensionTools } from './features/extension-store.js';
 import {
+  isPersistableExtToolName,
   readSessionExtGrants,
   recordSessionExtDisable,
   recordSessionExtEnable,
@@ -5580,6 +5581,8 @@ function extSeenForEach(fn: (ctx: object, tag: string, sessionId: string) => voi
  * applyExtToolVisibility 计算该注册哪些时排除它们。
  */
 const extUserOff = new WeakMap<object, Set<string>>();
+/** 本作用域执行过无参 `disable`（关闭全部）：防止冷启动空索引+读盘临时失败恢复后把旧授权重新拉回当前会话 */
+const extUserOffAll = new WeakSet<object>();
 
 /** 将磁盘持久化的会话授权恢复进当前 agentCtx（仅在读盘成功/确认无记录时标记完成；读盘临时出错时保留重试机会） */
 function hydrateExtGrantsForCtx(ctx: object, sessionId?: string): void {
@@ -5595,7 +5598,7 @@ function hydrateExtGrantsForCtx(ctx: object, sessionId?: string): void {
   const saved = res.record;
   const memOff = extUserOff.get(ctx);
   const memGranted = extGrantSet.get(ctx);
-  if (saved.granted.size > 0) {
+  if (saved.granted.size > 0 && !extUserOffAll.has(ctx)) {
     let gset = memGranted;
     if (!gset) { gset = new Set<string>(); extGrantSet.set(ctx, gset); }
     for (const full of saved.granted) {
@@ -5611,9 +5614,11 @@ function hydrateExtGrantsForCtx(ctx: object, sessionId?: string): void {
   }
 }
 
-/** 将标准 JSON Schema（{ type: 'object', properties, required }）兼容展平为 defineTool 接受的扁平参数表 */
-function normalizeFlatParams(inputSchema: unknown): Record<string, unknown> {
-  if (!inputSchema || typeof inputSchema !== 'object' || Array.isArray(inputSchema)) return {};
+/** 展平参数表并标记是否来自标准 JSON Schema properties（用于决定后续是否过滤元数据键） */
+function extractFlatParams(inputSchema: unknown): { params: Record<string, unknown>; fromJsonSchema: boolean } {
+  if (!inputSchema || typeof inputSchema !== 'object' || Array.isArray(inputSchema)) {
+    return { params: {}, fromJsonSchema: false };
+  }
   const obj = inputSchema as Record<string, unknown>;
   if (obj.type === 'object' && obj.properties && typeof obj.properties === 'object' && !Array.isArray(obj.properties)) {
     const reqSet = new Set(
@@ -5626,23 +5631,30 @@ function normalizeFlatParams(inputSchema: unknown): Record<string, unknown> {
       if (!k) continue;
       if (v && typeof v === 'object' && !Array.isArray(v)) {
         const spec = v as Record<string, unknown>;
-        flat[k] = reqSet.has(k) && spec.required !== true ? { ...spec, required: true } : spec;
+        flat[k] = reqSet.has(k) && spec.required !== true
+          ? Object.assign(Object.create(Object.getPrototypeOf(spec)), spec, { required: true })
+          : spec;
       } else {
         flat[k] = v;
       }
     }
-    return flat;
+    return { params: flat, fromJsonSchema: true };
   }
-  return obj;
+  return { params: obj, fromJsonSchema: false };
+}
+
+/** 将标准 JSON Schema（{ type: 'object', properties, required }）兼容展平为 defineTool 接受的扁平参数表 */
+function normalizeFlatParams(inputSchema: unknown): Record<string, unknown> {
+  return extractFlatParams(inputSchema).params;
 }
 
 /** 从扩展工具的 inputSchema 提取极简参数概要（供 enable 回执提示，兼容扁平参数表与标准 JSON Schema） */
 function formatToolParamsBrief(inputSchema: unknown): string {
-  const propMap = normalizeFlatParams(inputSchema);
+  const { params: propMap, fromJsonSchema } = extractFlatParams(inputSchema);
   const metaKeys = new Set(['type', 'properties', 'required', 'additionalProperties', '$schema', 'description', 'title']);
   const parts: string[] = [];
   for (const [key, rawSpec] of Object.entries(propMap)) {
-    if (!key || metaKeys.has(key)) continue;
+    if (!key || (!fromJsonSchema && metaKeys.has(key))) continue;
     const spec = rawSpec && typeof rawSpec === 'object' && !Array.isArray(rawSpec)
       ? (rawSpec as Record<string, unknown>)
       : undefined;
@@ -5653,6 +5665,64 @@ function formatToolParamsBrief(inputSchema: unknown): string {
   if (!parts.length) return '';
   const joined = parts.join(', ');
   return joined.length > 180 ? (joined.slice(0, 177) + '...') : joined;
+}
+
+/** 同步同一 sessionId 下其余仍存活的 agentCtx（确保撤权/授权跨同会话多作用域即时生效） */
+function syncSiblingSessionCtxs(
+  originCtx: object,
+  sid: string,
+  op:
+    | { kind: 'enable'; names: readonly string[] }
+    | { kind: 'disable'; names: readonly string[]; all?: boolean },
+): void {
+  if (!sid) return;
+  extSeenForEach((otherCtx, otherTag, otherSid) => {
+    if (otherCtx === originCtx || otherSid !== sid) return;
+    if (op.kind === 'enable') {
+      if (!op.names.length) return;
+      extUserOffAll.delete(otherCtx);
+      let gset = extGrantSet.get(otherCtx);
+      if (!gset) { gset = new Set<string>(); extGrantSet.set(otherCtx, gset); }
+      for (const n of op.names) {
+        gset.add(n);
+        try { extUserOff.get(otherCtx)?.delete(n); } catch { /* ignore */ }
+      }
+      applyExtToolVisibility(otherCtx, otherTag || undefined, { sessionId: sid });
+      return;
+    }
+    const stOther = extRestrictState2.get(otherCtx);
+    const dm = stOther?.disposers;
+    const regSet = stOther?.registered;
+    let offSet = extUserOff.get(otherCtx);
+    if (!offSet) { offSet = new Set<string>(); extUserOff.set(otherCtx, offSet); }
+    if (op.all) {
+      extUserOffAll.add(otherCtx);
+      for (const full of extToolIndex.keys()) offSet.add(full);
+      if (dm) {
+        for (const [k, d] of [...dm]) {
+          offSet.add(k);
+          try { d(); } catch { /* ignore */ }
+          dm.delete(k);
+        }
+      }
+      regSet?.clear();
+      extGrantSet.get(otherCtx)?.clear();
+      extRestrictState2.set(otherCtx, { sig: '', dispose: undefined, disposers: dm ?? new Map(), registered: regSet ?? new Set() });
+      return;
+    }
+    for (const full of op.names) {
+      offSet.add(full);
+      extGrantSet.get(otherCtx)?.delete(full);
+      const d = dm?.get(full);
+      if (d) {
+        try { d(); } catch { /* ignore */ }
+        dm!.delete(full);
+      }
+      regSet?.delete(full);
+    }
+    extRestrictState2.set(otherCtx, { sig: '', dispose: undefined, disposers: dm ?? new Map(), registered: regSet ?? new Set() });
+    applyExtToolVisibility(otherCtx, otherTag || undefined, { sessionId: sid });
+  });
 }
 
 /** 按当前会话的「本实例自有 + 已领取」同步 per-agent 注册（幂等；支持非 QQ 会话跨重启恢复显式授权） */
@@ -5909,6 +5979,7 @@ function makeGainTool(_globalCtx: unknown, _logger?: { info?: (m: string) => voi
             if (!ent) { badList.push(name); continue; }
             gset.add(ent.full);
             // enable 时把它从"用户主动关掉"的集合里移出来（否则 apply 仍会排除它）
+            extUserOffAll.delete(actx);
             try { extUserOff.get(actx)?.delete(ent.full); } catch { /* ignore */ }
             if (!seenOk.has(ent.full)) {
               seenOk.add(ent.full);
@@ -5921,20 +5992,32 @@ function makeGainTool(_globalCtx: unknown, _logger?: { info?: (m: string) => voi
           const registeredEntries = okEntries.filter((e) => regNow?.has(e.full));
           const regFailedList = okEntries.filter((e) => !regNow?.has(e.full)).map((e) => e.full);
           const registeredNames = registeredEntries.map((e) => e.full);
+          if (registeredNames.length > 0 && sid) {
+            syncSiblingSessionCtxs(actx, sid, { kind: 'enable', names: registeredNames });
+          }
           let persistNote = '';
           if (registeredNames.length > 0) {
             if (!sid) {
               persistNote = '（本会话可见；换会话要重新 enable）';
             } else {
-              const saved = recordSessionExtEnable(sid, registeredNames);
-              if (saved.status === 'error') {
-                diagWrite('qqbot-ext-grants', `enable-persist-failed sid=${sid.slice(0, 12)} tools=${registeredNames.join(',')}`);
-                persistNote = '（仅当前进程生效，持久化写入失败，重启后可能丢失，请重试）';
-              } else if (saved.truncated?.length) {
-                persistNote = `（本会话可见；以下工具超出单会话持久化上限，仅当前进程有效：${saved.truncated.join(', ')}）`;
-              } else {
-                persistNote = '（本会话可见，重启后自动保留；换会话需重新 enable）';
+              const persistable = registeredNames.filter((n) => isPersistableExtToolName(n));
+              const unsavable = registeredNames.filter((n) => !isPersistableExtToolName(n));
+              const notes: string[] = [];
+              if (persistable.length > 0) {
+                const saved = recordSessionExtEnable(sid, persistable);
+                if (saved.status === 'error') {
+                  diagWrite('qqbot-ext-grants', `enable-persist-failed sid=${sid.slice(0, 12)} tools=${persistable.join(',')}`);
+                  notes.push('仅当前进程生效，持久化写入失败，重启后可能丢失，请重试');
+                } else if (saved.truncated?.length) {
+                  notes.push(`本会话可见；以下工具超出单会话持久化上限，仅当前进程有效：${saved.truncated.join(', ')}`);
+                } else {
+                  notes.push('本会话可见，重启后自动保留；换会话需重新 enable');
+                }
               }
+              if (unsavable.length > 0) {
+                notes.push(`以下超长工具名仅当前进程有效，不会跨重启保留：${unsavable.join(', ')}`);
+              }
+              persistNote = notes.length ? ('（' + notes.join('；') + '）') : '';
             }
           }
           const head = registeredNames.length
@@ -5988,6 +6071,7 @@ function makeGainTool(_globalCtx: unknown, _logger?: { info?: (m: string) => voi
             return '';
           };
           if (!wantTools.length) {
+            extUserOffAll.add(actx);
             const all2 = [...extToolIndex.keys()];
             const ownOff: string[] = [];
             for (const full of all2) {
@@ -6004,6 +6088,7 @@ function makeGainTool(_globalCtx: unknown, _logger?: { info?: (m: string) => voi
             regSet?.clear();
             extGrantSet.get(actx)?.clear();
             extRestrictState2.set(actx, { sig: '', dispose: undefined, disposers: dm ?? new Map(), registered: regSet ?? new Set() });
+            if (sid) syncSiblingSessionCtxs(actx, sid, { kind: 'disable', names: [], all: true });
             const persistTail = sid
               ? formatDisablePersistTail(recordSessionExtDisable(sid, { clearAllGranted: true, addOff: ownOff }))
               : '';
@@ -6026,6 +6111,7 @@ function makeGainTool(_globalCtx: unknown, _logger?: { info?: (m: string) => voi
             ? formatDisablePersistTail(recordSessionExtDisable(sid, { removeGranted: done, addOff: ownOff }))
             : '';
           applyExtToolVisibility(actx, effectiveTag || undefined, sid ? { sessionId: sid } : undefined);
+          if (sid && done.length > 0) syncSiblingSessionCtxs(actx, sid, { kind: 'disable', names: done });
           return {
             ok: true,
             msg: '已在本会话关闭 ' + done.length + ' 个：' + done.join(', ') + '（已注销，再调用会报 unknown tool）' + persistTail,
@@ -6069,8 +6155,34 @@ function ensureGainToolGlobal(globalCtx: unknown, logger?: { info?: (m: string) 
   }
 }
 
+const EXT_LOAD_SINGLE_TIMEOUT_MS = 10_000;
+const EXT_SCAN_MAX_TTL_MS = 25_000;
 let extGlobalScanInflight: Promise<void> | null = null;
 let extGlobalScanStartedAt = 0;
+let extGlobalScanGen = 0;
+
+/** 带超时保护的单实例扩展扫描，防止恶意/坏掉扩展模块顶层永不结束的 await 拖死全进程扫描 */
+async function loadExtensionToolsBounded(
+  dataRoot: string,
+  logger: Parameters<typeof loadExtensionTools>[1],
+  timeoutMs = EXT_LOAD_SINGLE_TIMEOUT_MS,
+): Promise<Awaited<ReturnType<typeof loadExtensionTools>>> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      loadExtensionTools(dataRoot, logger),
+      new Promise<Awaited<ReturnType<typeof loadExtensionTools>>>((resolve) => {
+        timer = setTimeout(() => {
+          extGlobDiag(`loadExtensionTools-timeout dataRoot=${dataRoot} timeoutMs=${timeoutMs}`);
+          resolve([]);
+        }, Math.max(100, timeoutMs));
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 /** 若首次扩展工具扫描仍在进行中，按本次扫描共享预算短暂等待（多实例串行 pre-step 不会叠加超时） */
 export async function waitExtToolsScanIfPending(timeoutMs = 1500): Promise<void> {
@@ -6097,19 +6209,27 @@ export function ensureExtToolsGlobal(globalCtx: unknown): void {
   // 节流：本函数挂在 agent/pre-step（每个 step 都触发）—— 正常 15 秒内不重复扫盘；
   // 首次冷启动索引仍空时放宽至 1 秒，避免启动早期的空扫描把后续 15 秒卡死。
   extGlobDiag('enter ctxType=' + (globalCtx === null ? 'null' : typeof globalCtx));
-  if (extGlobalScanInflight) return;
   const nowMs = Date.now();
+  if (extGlobalScanInflight) {
+    // 失效保护：若单次扫描因异常阻塞超过总期限，允许新扫描顶替，且用代次阻止旧扫描晚到覆盖
+    if (extGlobalScanStartedAt > 0 && nowMs - extGlobalScanStartedAt < EXT_SCAN_MAX_TTL_MS) return;
+    extGlobDiag('stale-inflight-evicted ageMs=' + (extGlobalScanStartedAt > 0 ? (nowMs - extGlobalScanStartedAt) : -1));
+    extGlobalScanInflight = null;
+    extGlobalScanStartedAt = 0;
+  }
   const minGap = extToolIndex.size === 0 ? 1000 : 15000;
   if (nowMs - lastExtGlobAt < minGap) return;
   lastExtGlobAt = nowMs;
   extGlobDiag('pass-throttle');
   extGlobalScanStartedAt = nowMs;
+  const myGen = ++extGlobalScanGen;
   let task: Promise<void> | undefined;
   task = (async () => {
     // 关键：首个 await 前绝不进入 return/finally，确保 extGlobalScanInflight = task 先完成发布，
     // 防止同步提前返回（无实例 / 全未启用 extMetaTool 等）把已完成 Promise 永久挂死在 inflight 上。
     await Promise.resolve();
     try {
+      if (myGen !== extGlobalScanGen) return;
       if (!globalCtx || typeof globalCtx !== 'object') return;
       // ★★ 2026-10-31（主人第三次纠正，要求"详查到底怎么注册的"）：
       //   普通扩展工具注册在 **`apply(ctx)` 的参数 ctx** 上（见本文件 apply 里的 `ctx.tools.register`），
@@ -6205,8 +6325,12 @@ export function ensureExtToolsGlobal(globalCtx: unknown): void {
         if (!optIn) { extGlobDiag('SKIP not-opted-in: ' + inst.tag); continue; }
         let defs: Awaited<ReturnType<typeof loadExtensionTools>> = [];
         try {
-          defs = await loadExtensionTools(inst.dataRoot, (gctx.logger ?? console) as Parameters<typeof loadExtensionTools>[1]);
+          defs = await loadExtensionToolsBounded(inst.dataRoot, (gctx.logger ?? console) as Parameters<typeof loadExtensionTools>[1]);
         } catch { defs = []; }
+        if (myGen !== extGlobalScanGen) {
+          extGlobDiag('stale-scan-aborted gen=' + myGen + ' live=' + extGlobalScanGen);
+          return;
+        }
         const exposed = defs.filter((d) => d.expose === 'all');
         extGlobDiag('inst=' + inst.tag + ' defs=' + defs.length + ' exposeAll=' + exposed.length);
         for (const def of exposed) {
@@ -6220,6 +6344,7 @@ export function ensureExtToolsGlobal(globalCtx: unknown): void {
           });
         }
       }
+      if (myGen !== extGlobalScanGen) return;
       extToolIndex.clear();
       for (const [k, v] of nextIndex) extToolIndex.set(k, v);
       extGlobalScanCompleted = true;
@@ -6269,7 +6394,7 @@ export function ensureExtToolsGlobal(globalCtx: unknown): void {
       extGlobDiag('EXCEPTION ' + ((e instanceof Error ? e.message : String(e)) || '').slice(0, 200));
       extDiag('[extglob] 异常: ' + ((e instanceof Error ? e.message : String(e)) || '').slice(0, 160));
     } finally {
-      if (extGlobalScanInflight === task) {
+      if (extGlobalScanInflight === task && myGen === extGlobalScanGen) {
         extGlobalScanInflight = null;
         extGlobalScanStartedAt = 0;
       }
@@ -6316,6 +6441,11 @@ export const _gainToolsTestHooks = {
   },
   isScanInflight(): boolean {
     return extGlobalScanInflight !== null;
+  },
+  simulateStaleScan(ageMs: number): void {
+    extGlobalScanInflight = new Promise<void>(() => {});
+    extGlobalScanStartedAt = Date.now() - ageMs;
+    extGlobalScanGen += 1;
   },
   replaySeen(): void {
     extSeenForEach((c, tg, sid) => applyExtToolVisibility(c, tg, sid ? { sessionId: sid } : undefined));
