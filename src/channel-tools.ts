@@ -43,6 +43,11 @@ import { getScheduleStore } from './features/schedule-store.js';
 import { clampTextWaitMs } from './features/text-wait.js';
 import { switchOutboundMode } from './features/outbound-mode-switch.js';
 import { loadExtensionTools } from './features/extension-store.js';
+import {
+  getSessionExtGrants,
+  recordSessionExtDisable,
+  recordSessionExtEnable,
+} from './features/ext-grant-store.js';
 import { diagWrite } from './shared/diag.js';
 import { builtinMountGen, bumpBuiltinMountGen } from './shared/mount-gen.js';
 // 对外仍从本模块导出（session-manager 等历史 import 路径不变）
@@ -5506,115 +5511,159 @@ interface ExtToolEntry {
 
 /** 本轮扫描到的「可领取」扩展工具（full 名 → 条目） */
 const extToolIndex = new Map<string, ExtToolEntry>();
-/** 已领取到某个会话作用域的工具（agentCtx → full → disposer）—— metaMode 下用 */
-const extGranted = new WeakMap<object, Map<string, () => void>>();
 
 /**
- * 「默认全剪枝 + 按需放开」的授予集合（2026-10-28，主人定）。
- *
- * 目标形态：`expose:'all'` 的工具**始终全局注册**（注册表不动、不抖），
- * 但每个会话**默认被 deny 掉全部**（模型清单里连名字都看不到 = 零 token），
- * 只有 `gain_qq_tools.enable` 过的名字才从 deny 名单里拿掉。
- *
- * 复用的是仓库里已有的 `tools.restrict({ deny })` + `liftRestriction`（见 restrictContextTools 注释），
- * 不新造机制。
+ * 按需授予集合（per agentCtx）：
+ * - 内存态保存当前 agent 作用域通过 `gain_qq_tools.enable` 领取（或重启后从 ext-grant-store 恢复）的扩展工具名；
+ * - 跨重启持久化由 `src/features/ext-grant-store.ts` 按 `sessionId` 维护。
  */
 const extGrantSet = new WeakMap<object, Set<string>>();
-const extRestrictState2 = new WeakMap<object, { sig: string; dispose?: () => void }>();
-/** 见过的会话作用域 → 它的 selfTag（扫描完成后要按新索引**重放一次**剪枝） */
+const extRestrictState2 = new WeakMap<object, { sig: string; dispose?: () => void; disposers?: Map<string, () => void> }>();
+/** 已从磁盘恢复过持久化授权的 agentCtx（每新 agentCtx 至多恢复一次，不覆盖本次会话内的新增/关闭） */
+const extHydratedCtx = new WeakSet<object>();
 /**
- * ★★ 4.2（第二版修正）：**不能再是强引用 Map** ——
- *   键是 agent 的 cordis ctx，强引用会让**每个被回收的会话的 ctx 永久留在内存里**
- *   （长跑机器人 + 群多 ⇒ 单调增长，且这些 ctx 带着整棵作用域树）。
- *
- * 拆成两层：
- *   · `extSeenTag`：`WeakMap` 存 tag —— 不阻止 GC（读 tag 走这里）；
- *   · `extSeenRefs`：`Set<WeakRef>` 供**遍历**（WeakMap 不可遍历，而扫描后要按新索引重放剪枝）；
- *   · `extSeenRegistry`：ctx 被回收时把对应的 WeakRef 从 Set 里摘掉（否则 Set 自身会涨）。
+ * 见过的会话作用域 → selfTag / sessionId（扫描完成后按新索引重放注册）。
+ * 使用 WeakMap + Set<WeakRef> + FinalizationRegistry 避免强引用阻止已回收会话 GC。
  */
 const extSeenTag = new WeakMap<object, string>();
+const extSeenSessionId = new WeakMap<object, string>();
 const extSeenRefs = new Set<WeakRef<object>>();
+const extSeenTracked = new WeakSet<object>();
 const extSeenRegistry = new FinalizationRegistry<WeakRef<object>>((ref) => {
   extSeenRefs.delete(ref);
 });
 
-/** 登记/更新某 ctx 的 selfTag（首次登记时补一个弱引用，供后续遍历） */
-function extSeenRemember(ctx: object, tag: string): void {
-  const isNew = !extSeenTag.has(ctx);
-  extSeenTag.set(ctx, tag);
-  if (isNew) {
+/** 登记/更新某 ctx 的 selfTag 与 sessionId（非空 tag 绝不被空串覆盖，守住多实例隔离） */
+function extSeenRemember(ctx: object, tag: string, sessionId?: string): void {
+  const cleanTag = String(tag ?? '').trim();
+  const cleanSid = String(sessionId ?? '').trim();
+  if (cleanTag) extSeenTag.set(ctx, cleanTag);
+  if (cleanSid) extSeenSessionId.set(ctx, cleanSid);
+  if (!extSeenTracked.has(ctx)) {
+    extSeenTracked.add(ctx);
     try {
       const ref = new WeakRef(ctx);
       extSeenRefs.add(ref);
       extSeenRegistry.register(ctx, ref);
-    } catch { /* 老运行时没有 WeakRef/FinalizationRegistry → 退化为"只记 tag，不参与重放" */ }
+    } catch { /* 老运行时无 WeakRef/FinalizationRegistry 时退化为不参与异步重放 */ }
   }
 }
 
-/** 遍历所有**还活着**的 ctx（死引用顺手摘掉） */
-function extSeenForEach(fn: (ctx: object, tag: string) => void): void {
+/** 遍历所有还活着的 ctx（死引用顺手摘掉） */
+function extSeenForEach(fn: (ctx: object, tag: string, sessionId: string) => void): void {
   for (const ref of [...extSeenRefs]) {
     const c = ref.deref();
     if (c === undefined) { extSeenRefs.delete(ref); continue; }
-    const tg = extSeenTag.get(c);
-    if (tg !== undefined) fn(c, tg);
+    const tg = extSeenTag.get(c) ?? '';
+    const sid = extSeenSessionId.get(c) ?? '';
+    if (tg || sid || (extGrantSet.get(c)?.size ?? 0) > 0 || (extUserOff.get(c)?.size ?? 0) > 0) {
+      fn(c, tg, sid);
+    }
   }
 }
+
 /**
  * 「用户主动关掉」的工具（per agent）：`gain_qq_tools.disable` 加进来，`enable` 移出去。
- * applyExtToolVisibility 计算该注册哪些时**排除**它们 —— 否则"自己实例那份"每轮都会被
- * 无条件算回 want，disable 就形同虚设（主人实测：关了还能调）。
+ * applyExtToolVisibility 计算该注册哪些时排除它们。
  */
 const extUserOff = new WeakMap<object, Set<string>>();
 
-/** 按当前会话的「已领取集合」重设一次剪枝（幂等：deny 名单没变就不动） */
-export function applyExtToolVisibility(agentCtx: unknown, selfTag?: string): void {
+/** 将磁盘持久化的会话授权恢复进当前 agentCtx（仅首次带有效 sessionId 时执行一次，不覆盖内存最新变更） */
+function hydrateExtGrantsForCtx(ctx: object, sessionId?: string): void {
+  const sid = String(sessionId ?? '').trim();
+  if (!sid || extHydratedCtx.has(ctx)) return;
+  extHydratedCtx.add(ctx);
+  const saved = getSessionExtGrants(sid);
+  if (!saved) return;
+  const memOff = extUserOff.get(ctx);
+  const memGranted = extGrantSet.get(ctx);
+  if (saved.granted.size > 0) {
+    let gset = memGranted;
+    if (!gset) { gset = new Set<string>(); extGrantSet.set(ctx, gset); }
+    for (const full of saved.granted) {
+      if (!memOff?.has(full)) gset.add(full);
+    }
+  }
+  if (saved.off.size > 0) {
+    let oset = memOff;
+    if (!oset) { oset = new Set<string>(); extUserOff.set(ctx, oset); }
+    for (const full of saved.off) {
+      if (!memGranted?.has(full)) oset.add(full);
+    }
+  }
+}
+
+/** 从扩展工具的 inputSchema 提取极简参数概要（供 enable 回执提示，兼容扁平参数表与标准 JSON Schema） */
+function formatToolParamsBrief(inputSchema: unknown): string {
+  if (!inputSchema || typeof inputSchema !== 'object' || Array.isArray(inputSchema)) return '';
+  const obj = inputSchema as Record<string, unknown>;
+  let propMap: Record<string, unknown> = obj;
+  const reqNames = new Set<string>();
+  if (obj.properties && typeof obj.properties === 'object' && !Array.isArray(obj.properties)) {
+    propMap = obj.properties as Record<string, unknown>;
+    if (Array.isArray(obj.required)) {
+      for (const r of obj.required) {
+        const s = String(r ?? '').trim();
+        if (s) reqNames.add(s);
+      }
+    }
+  }
+  const metaKeys = new Set(['type', 'properties', 'required', 'additionalProperties', '$schema', 'description', 'title']);
+  const parts: string[] = [];
+  for (const [key, rawSpec] of Object.entries(propMap)) {
+    if (!key || (propMap === obj && metaKeys.has(key))) continue;
+    const spec = rawSpec && typeof rawSpec === 'object' && !Array.isArray(rawSpec)
+      ? (rawSpec as Record<string, unknown>)
+      : undefined;
+    const isReq = reqNames.has(key) || spec?.required === true;
+    const typ = typeof spec?.type === 'string' && spec.type.trim() ? spec.type.trim() : '';
+    parts.push(`${key}${isReq ? '*' : ''}${typ ? `(${typ})` : ''}`);
+  }
+  if (!parts.length) return '';
+  const joined = parts.join(', ');
+  return joined.length > 180 ? (joined.slice(0, 177) + '...') : joined;
+}
+
+/** 按当前会话的「本实例自有 + 已领取」同步 per-agent 注册（幂等；支持非 QQ 会话跨重启恢复显式授权） */
+export function applyExtToolVisibility(
+  agentCtx: unknown,
+  selfTag?: string,
+  opts?: { sessionId?: string },
+): void {
   try {
     const ctx = agentCtx as object | null | undefined;
     if (!ctx || typeof ctx !== 'object') return;
-    const prevTag = extSeenTag.get(ctx) ?? '';
-    const tag = selfTag !== undefined ? String(selfTag) : prevTag;
-    // ★ 2026-11-28（复审 Y31）：**先判空、再登记**。
-    //   反过来（先 `set` 再判空）会把 `extSeenCtx` 里这个 ctx 的 tag 抹成 `''` ——
-    //   `extSeenCtx` 是**模块级、全实例共享**的。多开实例同 cwd 时，B 对"本不该碰的 A 的 ctx"
-    //   调一次本函数（传空 tag）就会踩掉 A 的记录；之后 A 那边 `gain_qq_tools.enable(...)` 的
-    //   补注册（不传 selfTag、靠 prevTag 回落）与整表重放都会因拿不到 tag 直接 return
-    //   ⇒ 表现成「enable 了却调不到」，极难查。
-    if (!tag) {
-      traceToolReg('[ext-vis] 跳过（拿不到 selfTag）');
-      return;
-    }
-    extSeenRemember(ctx, tag);
-    // ⚠️ `''` 的语义是**「不碰」**，不是「清空这个 ctx 的记录」—— 判空在登记之前，
-    //   所以传空 tag 不会把已有记录抹掉。要"撤销某个 ctx 的 tag"得另加 API（目前没有这需求）。
+    const sid = String(opts?.sessionId ?? '').trim() || (extSeenSessionId.get(ctx) ?? '');
+    if (sid) hydrateExtGrantsForCtx(ctx, sid);
 
-    // ★★★ 2026-10-31（主人实测后的最终结论）：**改成 per-agent 注册**。
-    //   实测对照：同一次运行里
-    //     · ensureExtToolsGlobal 注册到 apply(ctx)  → QQ 会话调不到（unknown tool）
-    //     · gain_qq_tools.enable 注册到 agent.ctx   → 立刻可用 ✅
-    //   说明只有**注册进 agent 自己的作用域**才算数。所以这里改成：
-    //     该 agent 应有的 = 本实例自己的（__selfTag）+ 已领取的，逐个注册到它的 ctx；
-    //   既不用 deny，也不用 root —— 非 QQ agent 不走这段，天然零泄漏。
-    //   ⚠️ 拿不到 tag 就什么都不做（否则会把"自己实例那份"也漏掉）。
-    const all = [...extToolIndex.values()];
-    if (!all.length) return;   // 还没扫到东西：先不动
+    const prevTag = extSeenTag.get(ctx) ?? '';
+    const incomingTag = selfTag !== undefined ? String(selfTag).trim() : '';
+    // ★ 复审 Y31：非空 prevTag 绝不被空串覆盖，防止多实例交叉回调踩掉本实例 tag
+    const tag = incomingTag || prevTag;
 
     const metaOnNow = (globalThis as unknown as { __qqbotExtMetaOn?: boolean }).__qqbotExtMetaOn !== false;
-    if (!metaOnNow) extGrantSet.delete(ctx);
-    const granted = metaOnNow ? (extGrantSet.get(ctx) || new Set<string>()) : new Set<string>();
-
-    const ownSuffix = '__' + tag;
-    // ★★★ 2026-10-31（主人实测：disable 之后还能调用）——
-    //   "自己实例那份"是靠 `endsWith(ownSuffix)` 无条件进 want 的，所以 disable 只删 grant 没用：
-    //   下一轮 apply 又把它算进 want ⇒ 重新注册 ⇒ 照样能调。
-    //   现在加一个"用户主动关掉"的集合 `extUserOff`：want 计算时排除它；
-    //   enable 时移除、disable 时加入并**立即**调 disposer 注销。
+    const granted = metaOnNow ? (extGrantSet.get(ctx) ?? new Set<string>()) : new Set<string>();
     const offSet = extUserOff.get(ctx) ?? new Set<string>();
+    const existingDisposers = extRestrictState2.get(ctx)?.disposers;
+    const hasWork = Boolean(tag) || granted.size > 0 || offSet.size > 0 || ((existingDisposers?.size ?? 0) > 0);
+    if (!hasWork) {
+      traceToolReg('[ext-vis] 跳过（无 selfTag 且无已领取/已挂工具）');
+      return;
+    }
+
+    // 必须在检查 extToolIndex.size === 0 之前记住 ctx，确保冷启动扫盘结束后能重放恢复
+    extSeenRemember(ctx, tag, sid);
+
+    const all = [...extToolIndex.values()];
+    if (!all.length) return;
+
+    const ownSuffix = tag ? ('__' + tag) : '';
     const want = new Map<string, (typeof all)[number]>();
     for (const ent of all) {
-      if (offSet.has(ent.full)) continue;                       // 用户关掉的，一律不注册
-      if (ent.full.endsWith(ownSuffix) || granted.has(ent.full)) want.set(ent.full, ent);
-      // 注：granted 里可能有别的实例的工具（gain 领取的），也一并注册进本 agent
+      if (offSet.has(ent.full)) continue;
+      if ((ownSuffix && ent.full.endsWith(ownSuffix)) || granted.has(ent.full)) {
+        want.set(ent.full, ent);
+      }
     }
     const sig = (metaOnNow ? '1' : '0') + '|' + [...want.keys()].sort().join(',');
     const st = extRestrictState2.get(ctx);
@@ -5626,8 +5675,8 @@ export function applyExtToolVisibility(agentCtx: unknown, selfTag?: string): voi
       traceToolReg('[ext-vis] per-agent 注册失败: 拿不到 tools.register');
       return;
     }
+    const disposers = st?.disposers ?? new Map<string, () => void>();
     // 先撤掉不再需要的
-    const disposers = (st as unknown as { disposers?: Map<string, () => void> } | undefined)?.disposers ?? new Map<string, () => void>();
     for (const [name, d] of [...disposers]) {
       if (want.has(name)) continue;
       try { d(); } catch { /* ignore */ }
@@ -5645,8 +5694,8 @@ export function applyExtToolVisibility(agentCtx: unknown, selfTag?: string): voi
         traceToolReg('[ext-vis] 注册失败 ' + full + ': ' + String((e as Error)?.message ?? e).slice(0, 100));
       }
     }
-    extRestrictState2.set(ctx, { sig, dispose: undefined, disposers } as never);
-    traceToolReg('[ext-vis] per-agent 应注册=' + want.size + '（own=' + ownSuffix + ' granted=' + granted.size + '）');
+    extRestrictState2.set(ctx, { sig, dispose: undefined, disposers });
+    traceToolReg('[ext-vis] per-agent 应注册=' + want.size + '（own=' + (ownSuffix || '<none>') + ' granted=' + granted.size + '）');
   } catch (e) {
     traceToolReg('[ext-vis] 异常: ' + String((e as Error)?.message ?? e).slice(0, 140));
   }
@@ -5666,7 +5715,7 @@ function buildExtTool(ent: ExtToolEntry, globalCtx: unknown, logger?: { info?: (
   return defineTool({
     name: ent.full,
     description: String(ent.def.description ?? '') + ' (用户扩展工具 · ' + ent.tag + ')',
-    parameters: (ent.def.inputSchema ?? { type: 'object', properties: {} }) as never,
+    parameters: (ent.def.inputSchema ?? {}) as never,
     output: {
       schema: {
         type: 'object', additionalProperties: false,
@@ -5706,7 +5755,7 @@ function buildExtTool(ent: ExtToolEntry, globalCtx: unknown, logger?: { info?: (
 }
 
 /** 元工具本体（全局注册一次） */
-function makeGainTool(globalCtx: unknown, logger?: { info?: (m: string) => void }): unknown {
+function makeGainTool(_globalCtx: unknown, _logger?: { info?: (m: string) => void }): unknown {
   return defineTool({
     name: GAIN_TOOL_NAME,
     description:
@@ -5747,33 +5796,51 @@ function makeGainTool(globalCtx: unknown, logger?: { info?: (m: string) => void 
         const mgr0 = sess0?.ch?.manager;
         if (mgr0) selfTagOfCaller = instanceTagOfManager(mgr0);
       } catch { /* ignore */ }
+      const actx = agentCtxOf(exec);
+      const sid = execSessionId(exec);
+      if (actx && sid) hydrateExtGrantsForCtx(actx, sid);
       const rows = [...extToolIndex.values()]
         .filter((e) => !selfTagOfCaller || e.tag !== selfTagOfCaller)
         .filter((e) => (!wantTag || e.tag === wantTag));
       try {
         if (action === 'list' || action === 'search') {
+          const offNow = actx ? extUserOff.get(actx) : undefined;
+          const activeGranted = new Set<string>();
+          if (actx) {
+            const gset = extGrantSet.get(actx);
+            if (gset) {
+              for (const full of gset) {
+                if (!offNow?.has(full) && extToolIndex.has(full)) activeGranted.add(full);
+              }
+            }
+          }
           const hit = action === 'search'
             ? rows.filter((e) => !q || e.full.toLowerCase().includes(q) || String(e.description).toLowerCase().includes(q))
             : rows;
           if (!hit.length) return { ok: true, msg: rows.length ? '没有匹配的工具（换关键词试试）' : '当前没有可领取的扩展工具' };
           const shown = hit.slice(0, lim);
-          const lines = shown.map((e) => e.full + '  —  ' + String(e.description || '').slice(0, 90)).join('\n');
+          const lines = shown
+            .map((e) => (activeGranted.has(e.full) ? '[已启用] ' : '') + e.full + '  —  ' + String(e.description || '').slice(0, 90))
+            .join('\n');
           const more = hit.length > shown.length
             ? ('\n……（共 ' + hit.length + ' 个，已显示前 ' + shown.length + ' 个；加 limit 或 search 缩小）')
             : '';
-          return { ok: true, msg: '可领取的扩展工具 ' + hit.length + ' 个（enable 时 tool 写全名，可逗号批量）:\n' + lines + more };
+          const enabledList = [...activeGranted].sort();
+          const enabledSummary = enabledList.length
+            ? ('；当前会话已启用 ' + enabledList.length + ' 个：' + enabledList.join(', '))
+            : '';
+          return {
+            ok: true,
+            msg: '可领取的扩展工具 ' + hit.length + ' 个（enable 时 tool 写全名，可逗号批量' + enabledSummary + '）:\n' + lines + more,
+          };
         }
         if (action === 'enable') {
           if (!wantTools.length) return { ok: false, msg: 'tool 必填（先 action=list 查名字）' };
-          const actx = agentCtxOf(exec);
           if (!actx) return { ok: false, msg: '拿不到当前会话作用域（本工具只能在会话内使用）' };
           let gset = extGrantSet.get(actx);
           if (!gset) { gset = new Set(); extGrantSet.set(actx, gset); }
-          const toolsObj = toolsOfScope(actx) as { register?: (t: unknown) => unknown } | undefined;
-          const regFn = toolsObj?.register;
-          let mm = extGranted.get(actx);
-          if (!mm) { mm = new Map(); extGranted.set(actx, mm); }
-          const okList: string[] = [];
+          const okEntries: ExtToolEntry[] = [];
+          const seenOk = new Set<string>();
           const badList: string[] = [];
           for (const name of wantTools) {
             const ent = extToolIndex.get(name) || rows.find((e) => e.baseName === name) || undefined;
@@ -5781,78 +5848,91 @@ function makeGainTool(globalCtx: unknown, logger?: { info?: (m: string) => void 
             gset.add(ent.full);
             // enable 时把它从"用户主动关掉"的集合里移出来（否则 apply 仍会排除它）
             try { extUserOff.get(actx)?.delete(ent.full); } catch { /* ignore */ }
-            // 兜底：按需取用模式下工具未全局注册，得真注册一次
-            if (!mm.has(ent.full) && toolsObj && typeof regFn === 'function') {
-              try {
-                const d = regFn.call(toolsObj, buildExtTool(ent, globalCtx, logger) as never) as unknown;
-                if (typeof d === 'function') mm.set(ent.full, d as () => void);
-              } catch { /* 已全局注册时覆盖同名，失败无妨 */ }
+            if (!seenOk.has(ent.full)) {
+              seenOk.add(ent.full);
+              okEntries.push(ent);
             }
-            okList.push(ent.full);
           }
-          applyExtToolVisibility(actx);
+          const okList = okEntries.map((e) => e.full);
+          if (okList.length > 0 && sid) {
+            recordSessionExtEnable(sid, okList);
+          }
+          // 统一由 applyExtToolVisibility 完成 per-agent 注册与 disposer 托管（消除重复注册）
+          applyExtToolVisibility(actx, selfTagOfCaller || undefined, sid ? { sessionId: sid } : undefined);
           const head = okList.length ? ('已放开 ' + okList.length + ' 个：' + okList.join(', ')) : '没有放开任何工具';
           const tail = badList.length ? ('；找不到：' + badList.join(', ')) : '';
-          return { ok: badList.length === 0, msg: head + tail + '（本会话可见；换会话要重新 enable）' };
+          const paramHints = okEntries
+            .map((ent) => {
+              const brief = formatToolParamsBrief(ent.def.inputSchema);
+              return brief ? (`- ${ent.full} 参数: ${brief}`) : '';
+            })
+            .filter(Boolean);
+          const hintBlock = paramHints.length ? ('\n' + paramHints.join('\n')) : '';
+          const persistNote = sid ? '（本会话可见，重启后自动保留；换会话需重新 enable）' : '（本会话可见；换会话要重新 enable）';
+          return { ok: badList.length === 0, msg: head + tail + persistNote + hintBlock };
         }
         if (action === 'disable') {
-          const actx = agentCtxOf(exec);
-          if (actx) {
-            // ★★★ 2026-10-31（主人实测：disable 后还能调用）——
-            //   两个都要做：① 加进"用户主动关掉"集合（apply 计算 want 时排除）
-            //              ② **立即**调 disposer 注销（否则本会话的 schema 还在，照样能调）
-            const offNow = (() => {
-              let s = extUserOff.get(actx);
-              if (!s) { s = new Set<string>(); extUserOff.set(actx, s); }
-              return s;
-            })();
-            const killNow = (full: string): void => {
-              try {
-                const stAny = extRestrictState2.get(actx) as unknown as { disposers?: Map<string, () => void> } | undefined;
-                const dm = stAny?.disposers;
-                const d = dm?.get(full);
-                if (d) { d(); dm!.delete(full); }
-                const g2 = extGranted.get(actx);
-                const d2 = g2?.get(full);
-                if (d2) { d2(); g2!.delete(full); }
-              } catch { /* ignore */ }
-            };
-            if (!wantTools.length) {
-              const all2 = [...extToolIndex.keys()];
-              for (const full of all2) { offNow.add(full); killNow(full); }
-              extGrantSet.get(actx)?.clear();
-              extRestrictState2.set(actx, { sig: '', dispose: undefined } as never);
-              return { ok: true, msg: '已在本会话关闭全部扩展工具（已注销）' };
-            }
-            const done: string[] = [];
-            for (const name of wantTools) {
-              const ent = extToolIndex.get(name) || rows.find((e) => e.baseName === name) || undefined;
-              const full = ent ? ent.full : name;
+          if (!actx) return { ok: false, msg: '拿不到当前会话作用域（本工具只能在会话内使用）' };
+          // 两个都要做：① 加进"用户主动关掉"集合（apply 计算 want 时排除）
+          //            ② 立即调 disposer 注销（否则本会话的 schema 还在，照样能调）
+          const offNow = (() => {
+            let s = extUserOff.get(actx);
+            if (!s) { s = new Set<string>(); extUserOff.set(actx, s); }
+            return s;
+          })();
+          const effectiveTag = selfTagOfCaller || (extSeenTag.get(actx) ?? '');
+          const ownSuffix = effectiveTag ? ('__' + effectiveTag) : '';
+          const killNow = (full: string): void => {
+            try {
+              const dm = extRestrictState2.get(actx)?.disposers;
+              const d = dm?.get(full);
+              if (d) { d(); dm!.delete(full); }
+            } catch { /* ignore */ }
+          };
+          if (!wantTools.length) {
+            const all2 = [...extToolIndex.keys()];
+            const ownOff: string[] = [];
+            for (const full of all2) {
               offNow.add(full);
               killNow(full);
-              extGrantSet.get(actx)?.delete(full);
-              done.push(full);
+              if (ownSuffix && full.endsWith(ownSuffix)) ownOff.push(full);
             }
-            // 让下一轮 apply 按新状态重算（sig 置空强制重跑）
-            extRestrictState2.set(actx, { sig: '', dispose: undefined } as never);
-            return {
-              ok: true,
-              msg: '已在本会话关闭 ' + done.length + ' 个：' + done.join(', ') + '（已注销，再调用会报 unknown tool）',
-            };
+            const dm = extRestrictState2.get(actx)?.disposers;
+            if (dm) {
+              for (const [k, d] of [...dm]) {
+                try { d(); } catch { /* ignore */ }
+                dm.delete(k);
+              }
+            }
+            extGrantSet.get(actx)?.clear();
+            extRestrictState2.set(actx, { sig: '', dispose: undefined, disposers: dm ?? new Map() });
+            if (sid) {
+              recordSessionExtDisable(sid, { clearAllGranted: true, addOff: ownOff });
+            }
+            return { ok: true, msg: '已在本会话关闭全部扩展工具（已注销）' };
           }
-          const m = extGranted.get(actx as never);
-          if (!m || !m.size) return { ok: true, msg: '当前会话没有领取过扩展工具' };
-          const target = wantTools[0] ?? '';
-          if (target) {
-            const d = m.get(target);
-            if (!d) return { ok: false, msg: '当前会话没装: ' + target };
-            try { d(); } catch { /* ignore */ }
-            m.delete(target);
-            return { ok: true, msg: '已卸下：' + target };
+          const done: string[] = [];
+          const ownOff: string[] = [];
+          for (const name of wantTools) {
+            const ent = extToolIndex.get(name) || rows.find((e) => e.baseName === name) || undefined;
+            const full = ent ? ent.full : name;
+            offNow.add(full);
+            killNow(full);
+            extGrantSet.get(actx)?.delete(full);
+            done.push(full);
+            if (ownSuffix && full.endsWith(ownSuffix)) ownOff.push(full);
           }
-          for (const [k, d] of m) { try { d(); } catch { /* ignore */ } void k; }
-          m.clear();
-          return { ok: true, msg: '已卸下本会话领取的全部扩展工具' };
+          // 同步刷新状态机签名
+          const dm = extRestrictState2.get(actx)?.disposers;
+          extRestrictState2.set(actx, { sig: '', dispose: undefined, disposers: dm ?? new Map() });
+          if (sid) {
+            recordSessionExtDisable(sid, { removeGranted: done, addOff: ownOff });
+          }
+          applyExtToolVisibility(actx, effectiveTag || undefined, sid ? { sessionId: sid } : undefined);
+          return {
+            ok: true,
+            msg: '已在本会话关闭 ' + done.length + ' 个：' + done.join(', ') + '（已注销，再调用会报 unknown tool）',
+          };
         }
         return { ok: false, msg: '未知 action: ' + action };
       } catch (e) {
@@ -5892,15 +5972,38 @@ function ensureGainToolGlobal(globalCtx: unknown, logger?: { info?: (m: string) 
   }
 }
 
+let extGlobalScanInflight: Promise<void> | null = null;
+
+/** 若首次扩展工具扫描仍在进行中，短暂等待其完成（用于重启后首条消息 pre-step 竞态兜底） */
+export async function waitExtToolsScanIfPending(timeoutMs = 1500): Promise<void> {
+  const inflight = extGlobalScanInflight;
+  if (!inflight) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      inflight,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, Math.max(50, timeoutMs));
+        timer.unref?.();
+      }),
+    ]);
+  } catch { /* ignore */ } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export function ensureExtToolsGlobal(globalCtx: unknown): void {
-  // 节流：本函数挂在 agent/pre-step（**每个 step** 都触发）—— 15 秒内不重复扫盘；
-  // 幂等保证：即便节流窗口外重复进入，已注册的 name@tag 也会被跳过。
+  // 节流：本函数挂在 agent/pre-step（每个 step 都触发）—— 正常 15 秒内不重复扫盘；
+  // 首次冷启动索引仍空时放宽至 1 秒，避免启动早期的空扫描把后续 15 秒卡死。
   extGlobDiag('enter ctxType=' + (globalCtx === null ? 'null' : typeof globalCtx));
+  if (extGlobalScanInflight) return;
   const nowMs = Date.now();
-  if (nowMs - lastExtGlobAt < 15000) return;
+  const minGap = extToolIndex.size === 0 ? 1000 : 15000;
+  if (nowMs - lastExtGlobAt < minGap) return;
   lastExtGlobAt = nowMs;
   extGlobDiag('pass-throttle');
-  void (async () => {
+  let task: Promise<void> | undefined;
+  task = (async () => {
     try {
       if (!globalCtx || typeof globalCtx !== 'object') return;
       // ★★ 2026-10-31（主人第三次纠正，要求"详查到底怎么注册的"）：
@@ -6050,7 +6153,7 @@ export function ensureExtToolsGlobal(globalCtx: unknown): void {
       //   ★ 2026-10-28（主人抓到抖动："新增 7 个 → 下个 step 又移除 7 个"）：
       //   以前是「循环里边扫描边注册」⇒ 注册发生时 deny 名单还不完整 ⇒ 模型先看到一步、下一步才被剪掉。
       //   现在顺序固定为 **扫描 → 剪枝 → 注册**：注册落地时 deny 已经就位，模型永远看不到那一步。
-      extSeenForEach((c, tg) => applyExtToolVisibility(c, tg));
+      extSeenForEach((c, tg, sid) => applyExtToolVisibility(c, tg, sid ? { sessionId: sid } : undefined));
       // ── 阶段 3：**不再全局注册**（2026-10-31 实测定论）──────────────
       //   实测对照：注册到 apply(ctx) 后 QQ 会话调不到（unknown tool），
       //   而 gain_qq_tools.enable 用 agent.ctx 注册**立刻可用**。
@@ -6060,9 +6163,52 @@ export function ensureExtToolsGlobal(globalCtx: unknown): void {
     } catch (e) {
       extGlobDiag('EXCEPTION ' + ((e instanceof Error ? e.message : String(e)) || '').slice(0, 200));
       extDiag('[extglob] 异常: ' + ((e instanceof Error ? e.message : String(e)) || '').slice(0, 160));
+    } finally {
+      if (extGlobalScanInflight === task) extGlobalScanInflight = null;
     }
   })();
+  extGlobalScanInflight = task;
 }
+
+/** 单测专用内部辅助入口：向 extToolIndex 注入测试扩展并构造 gain_qq_tools 工具实例 */
+export const _gainToolsTestHooks = {
+  setIndex(entries: Array<{
+    full: string;
+    tag: string;
+    baseName: string;
+    description: string;
+    inputSchema?: unknown;
+    run?: (a: Record<string, unknown>, env: Record<string, unknown>) => unknown;
+  }>): void {
+    extToolIndex.clear();
+    (globalThis as unknown as { __qqbotExtMetaOn?: boolean }).__qqbotExtMetaOn = true;
+    for (const item of entries) {
+      extToolIndex.set(item.full, {
+        full: item.full,
+        tag: item.tag,
+        baseName: item.baseName,
+        description: item.description,
+        def: {
+          name: item.baseName,
+          description: item.description,
+          inputSchema: item.inputSchema,
+          run: item.run ?? (async () => ({ ok: true, msg: 'ok' })),
+        },
+        inst: { tag: item.tag, dataRoot: '', cwd: '' },
+      });
+    }
+  },
+  clearIndex(): void {
+    extToolIndex.clear();
+  },
+  replaySeen(): void {
+    extSeenForEach((c, tg, sid) => applyExtToolVisibility(c, tg, sid ? { sessionId: sid } : undefined));
+  },
+  makeGainTool(globalCtx: unknown): unknown {
+    return makeGainTool(globalCtx);
+  },
+  formatToolParamsBrief,
+};
 
 /**
  * ⚠️ 2026-11-26：**已废弃**（全仓无调用点）。理由同 syncContextTools ——
