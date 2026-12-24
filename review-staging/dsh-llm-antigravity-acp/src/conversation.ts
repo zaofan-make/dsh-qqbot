@@ -453,6 +453,10 @@ export class AcpTurn {
   onBackgroundSubagent: ((active: boolean) => void) | undefined
   /** ACP toolCallIds of `invoke_subagent` / `run_workflow` calls that have started and not failed. */
   private readonly backgroundSubagentCallIds = new Set<string>()
+  /** ACP `toolCallId`s identified as built-in `schedule` calls (which stay `in_progress` after background handoff in `agy 1.6.x`). */
+  private readonly scheduleToolCallIds = new Set<string>()
+  /** Background `schedule` calls that already handed off to a background task while staying `in_progress`. */
+  private readonly backgroundHandedOffCallIds = new Set<string>()
   /** Claimed steer messages deferred when an MCP call parked during mirror-step image reads; flushed on MCP delivery. */
   readonly deferredSteerExtras: RequestMessage[] = []
   /** Tool-delta notices deferred alongside {@link deferredSteerExtras} until MCP delivery settles. */
@@ -687,6 +691,10 @@ export class AcpTurn {
     for (const id of previous.tracedToolCallIds) this.tracedToolCallIds.add(id)
     this.backgroundSubagentCallIds.clear()
     for (const id of previous.backgroundSubagentCallIds) this.backgroundSubagentCallIds.add(id)
+    this.scheduleToolCallIds.clear()
+    for (const id of previous.scheduleToolCallIds) this.scheduleToolCallIds.add(id)
+    this.backgroundHandedOffCallIds.clear()
+    for (const id of previous.backgroundHandedOffCallIds) this.backgroundHandedOffCallIds.add(id)
   }
 
   /**
@@ -856,12 +864,25 @@ export class AcpTurn {
       }
       const status = typeof update.status === 'string' ? update.status.toLowerCase() : undefined
       const isTerminal = status !== undefined && TERMINAL_TOOL_STATUSES.has(status)
+      const isSchedule = this.scheduleToolCallIds.has(update.toolCallId) || isScheduleToolUpdate(update)
+      if (isSchedule && !isTerminal) this.scheduleToolCallIds.add(update.toolCallId)
+      const alreadyHandedOff = this.backgroundHandedOffCallIds.has(update.toolCallId)
+      const handedOffNow = isSchedule
+        && !isTerminal
+        && !alreadyHandedOff
+        && !this.suppressIncomingUpdates
+        && BACKGROUND_HANDOFF_RE.test(extractUpdateText(update))
+      if (handedOffNow) this.backgroundHandedOffCallIds.add(update.toolCallId)
+      const isBackgroundHandedOff = alreadyHandedOff || handedOffNow
+      let wasHandedOffOnTerminal = false
       const wasBusy = this.inFlightNativeTools.size > 0
       if (isTerminal) {
         this.inFlightNativeTools.delete(update.toolCallId)
         if (wasBusy && this.inFlightNativeTools.size === 0) {
           this.onNativeToolSettled?.()
         }
+        wasHandedOffOnTerminal = this.backgroundHandedOffCallIds.delete(update.toolCallId)
+        this.scheduleToolCallIds.delete(update.toolCallId)
         const existingMirror = this.nativeMirrorByAcpId.get(update.toolCallId)
         if (existingMirror !== undefined) {
           if (status === 'completed' && !existingMirror.settled) this.completedMirrors.set(update.toolCallId, existingMirror.id)
@@ -871,8 +892,30 @@ export class AcpTurn {
             summary: formatNativeToolResultSummary(existingMirror.tool, existingMirror.detail, status),
           })
         }
-        if (status !== 'completed' && this.backgroundSubagentCallIds.delete(update.toolCallId)) {
+        if ((status !== 'completed' || wasHandedOffOnTerminal) && this.backgroundSubagentCallIds.delete(update.toolCallId)) {
           if (this.backgroundSubagentCallIds.size === 0) this.onBackgroundSubagent?.(false)
+        }
+        if (wasHandedOffOnTerminal && !this.suppressIncomingUpdates && !this.relaying) {
+          this.wakeBackgroundWait('resumed', 'Scheduled background task finished.')
+        }
+      } else if (isBackgroundHandedOff) {
+        this.inFlightNativeTools.delete(update.toolCallId)
+        if (wasBusy && this.inFlightNativeTools.size === 0) {
+          this.onNativeToolSettled?.()
+        }
+        if (!this.suppressIncomingUpdates) {
+          if (!this.backgroundSubagentCallIds.has(update.toolCallId)) {
+            this.backgroundSubagentCallIds.add(update.toolCallId)
+            this.onBackgroundSubagent?.(true)
+          }
+          const existingMirror = this.nativeMirrorByAcpId.get(update.toolCallId)
+          if (existingMirror !== undefined) {
+            this.resolveMirrorCall(existingMirror, {
+              tool: existingMirror.tool,
+              status: 'background',
+              summary: formatNativeToolResultSummary(existingMirror.tool, existingMirror.detail, 'background'),
+            })
+          }
         }
       } else if (!this.suppressIncomingUpdates) {
         this.inFlightNativeTools.add(update.toolCallId)
@@ -884,9 +927,11 @@ export class AcpTurn {
         if (desc !== undefined) {
           this.tracedToolCallIds.add(update.toolCallId)
           this.wakeBackgroundWait('resumed', `Background task invoked ${desc.tool}.`)
-          if (isBackgroundSubagentTool(desc.tool, desc.title) && (!isTerminal || status === 'completed')) {
-            this.backgroundSubagentCallIds.add(update.toolCallId)
-            this.onBackgroundSubagent?.(true)
+          if (isBackgroundSubagentTool(desc.tool, desc.title) && (!isTerminal || (status === 'completed' && !wasHandedOffOnTerminal))) {
+            if (!this.backgroundSubagentCallIds.has(update.toolCallId)) {
+              this.backgroundSubagentCallIds.add(update.toolCallId)
+              this.onBackgroundSubagent?.(true)
+            }
           }
           const held = this.recoverNoticeHold()
           if (held.length > 0 && !this.relaying) this.events.push({ kind: 'text', text: held })
@@ -914,6 +959,12 @@ export class AcpTurn {
                 tool: desc.tool,
                 status,
                 summary: formatNativeToolResultSummary(desc.tool, desc.detail, status),
+              })
+            } else if (isBackgroundHandedOff) {
+              this.resolveMirrorCall(mirror, {
+                tool: desc.tool,
+                status: 'background',
+                summary: formatNativeToolResultSummary(desc.tool, desc.detail, 'background'),
               })
             }
             if (!this.relaying) this.events.push({ kind: 'native-tool', call: mirror })
@@ -1055,11 +1106,53 @@ interface NativeBuiltinToolDescription {
   readonly summary: string
 }
 
+const BACKGROUND_HANDOFF_RE = /\brunning as a background task\b/i
+
+function extractUpdateText(update: AcpSessionUpdate): string {
+  const parts: string[] = []
+  const push = (value: unknown): void => {
+    if (typeof value === 'string' && value.trim().length > 0) parts.push(value)
+  }
+  const content: unknown = update.content
+  if (Array.isArray(content)) {
+    for (const item of content) {
+      if (item === null || typeof item !== 'object') continue
+      const rec = item as Record<string, unknown>
+      push(rec.text)
+      if (rec.content !== null && typeof rec.content === 'object') {
+        push((rec.content as Record<string, unknown>).text)
+      }
+    }
+  } else if (content !== null && typeof content === 'object') {
+    push((content as Record<string, unknown>).text)
+  }
+  const rawOutput: unknown = update.rawOutput
+  if (typeof rawOutput === 'string') {
+    push(rawOutput)
+  } else if (rawOutput !== null && typeof rawOutput === 'object' && !Array.isArray(rawOutput)) {
+    const rec = rawOutput as Record<string, unknown>
+    push(rec.output)
+    push(rec.text)
+    push(rec.message)
+  }
+  return parts.join('\n')
+}
+
+function isScheduleToolUpdate(update: AcpSessionUpdate): boolean {
+  const meta = update._meta
+  const rawName = typeof update.name === 'string' && update.name.trim().length > 0
+    ? update.name.trim()
+    : (typeof meta?.name === 'string' && meta.name.trim().length > 0 ? meta.name.trim() : '')
+  if (rawName.length > 0) return rawName.toLowerCase() === 'schedule'
+  const rawTitle = typeof update.title === 'string' ? update.title.replace(/\s+/gu, ' ').trim() : ''
+  return /^(?:run\s+)?schedule$/i.test(rawTitle)
+}
+
 function isBackgroundSubagentTool(toolName: string, title: string): boolean {
   const lower = toolName.toLowerCase()
   if (lower === 'manage_subagents' || lower === 'manage_task') return false
-  if (lower === 'invoke_subagent' || lower === 'run_workflow') return true
-  return /\b(?:invoke_subagent|run_workflow)\b/i.test(title)
+  if (lower === 'invoke_subagent' || lower === 'run_workflow' || lower === 'schedule') return true
+  return /\b(?:invoke_subagent|run_workflow)\b/i.test(title) || /^(?:run\s+)?schedule$/i.test(title.trim())
 }
 
 function formatNativeToolResultSummary(tool: string, detail: string | undefined, status: string): string {

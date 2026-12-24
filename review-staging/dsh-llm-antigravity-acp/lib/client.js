@@ -749,12 +749,16 @@ window.__ModuleLoader__.load({
       return result
     }
 
+    function resolveRemoteService(scope) {
+      return scope.get(`remote:${SERVICE}`) ?? scope.get(`remote.${SERVICE}`)
+    }
+
     function makeClient(scope, isStopped = () => false) {
       const call = async (method, ...args) => {
         const deadline = Date.now() + 20_000
         for (;;) {
           if (isStopped()) throw new Error('Antigravity client disposed')
-          const service = scope.get(`remote.${SERVICE}`)
+          const service = resolveRemoteService(scope)
           if (service && typeof service[method] === 'function') return unwrap(await service[method](...args))
           if (Date.now() >= deadline) throw new Error(t('Antigravity service is not ready', 'Antigravity 服务尚未就绪'))
           await new Promise((resolve) => setTimeout(resolve, 400))
@@ -769,7 +773,7 @@ window.__ModuleLoader__.load({
          * @returns the status, or undefined when the service is not mounted.
          */
         statusNow: () => {
-          const service = scope.get(`remote.${SERVICE}`)
+          const service = resolveRemoteService(scope)
           if (!service || typeof service.status !== 'function') return Promise.resolve(undefined)
           return Promise.resolve(service.status()).then(unwrap)
         },

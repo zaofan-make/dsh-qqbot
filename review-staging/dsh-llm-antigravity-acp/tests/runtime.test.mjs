@@ -670,6 +670,7 @@ test('locked replay drops the oldest history, closes the block, and keeps the la
   assert.ok(replay.text.includes('OLD-4'))
   assert.match(replay.text, /Earlier 3 history messages omitted to fit the context replay budget/)
   const inputBytes = Buffer.byteLength(latest, 'utf8')
+  assert.ok(LOCKED_REPLAY_BUDGET_BYTES <= 145_000, 'locked replay budget stays safely below agy 1.6.3 ~148 KB USER_INPUT ceiling')
   assert.ok(Buffer.byteLength(replay.text, 'utf8') <= LOCKED_REPLAY_BUDGET_BYTES + inputBytes)
 })
 

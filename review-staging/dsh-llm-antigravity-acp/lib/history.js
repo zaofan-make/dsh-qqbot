@@ -22,11 +22,12 @@ export const CALL_TOOL_NAME = 'dsh_call_tool';
  */
 export const UNLOCKED_REPLAY_BUDGET_BYTES = 2_200_000;
 /**
- * Byte budget under an unpatched `agy`, kept below its `64,000 * 3 = 192,000`
- * byte single-`USER_INPUT` truncation limit so the agent never tail-truncates
- * a replay prompt.
+ * Byte budget under an unpatched `agy` (and official ACP compaction mode, where
+ * `agy` still enforces its single-`USER_INPUT` truncation limit — observed
+ * around 148–149 KB in `agy 1.6.3`), kept safely below the ceiling so the agent
+ * never tail-truncates the live trailing user input.
  */
-export const LOCKED_REPLAY_BUDGET_BYTES = 160_000;
+export const LOCKED_REPLAY_BUDGET_BYTES = 140_000;
 const HISTORY_OPEN = '<dsh_history>\n';
 const HISTORY_CLOSE = '\n</dsh_history>\n\n';
 /** Upper bound of the omission notice, reserved before history is selected. */

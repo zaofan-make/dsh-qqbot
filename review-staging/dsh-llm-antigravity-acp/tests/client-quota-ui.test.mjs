@@ -255,7 +255,7 @@ const flush = async () => {
   await new Promise((resolve) => setTimeout(resolve, 0))
 }
 
-function loadClientPlugin({ language = 'zh-CN', remoteService, remoteReady = () => true, sessions, uiWorkspace, clipboard, onOpen, parameterSlot = true } = {}) {
+function loadClientPlugin({ language = 'zh-CN', remoteService, remoteServiceKey = 'remote.antigravityAcp', remoteServices, remoteReady = () => true, sessions, uiWorkspace, clipboard, onOpen, parameterSlot = true } = {}) {
   const { React, mount } = createMiniReact()
   const listeners = new Map()
   const document = {
@@ -415,7 +415,9 @@ function loadClientPlugin({ language = 'zh-CN', remoteService, remoteReady = () 
       fn()
     },
     get(key) {
-      if (key === 'remote.antigravityAcp' && remoteReady()) return service
+      if (!remoteReady()) return undefined
+      if (remoteServices && Object.hasOwn(remoteServices, key)) return remoteServices[key]
+      if (key === remoteServiceKey) return service
       return undefined
     },
     inject(_deps, cb) {
@@ -2978,4 +2980,60 @@ test('SettingsCard renders Unified/Legacy/Dual channel badges, Upgrade 2.40+ CTA
   assert.match(textOf(cards()[0]), /已升级 same@example\.com 到 Unified 通道/)
 
   view.unmount()
+})
+
+test('client resolves both DSH 0.4 colon key (remote:antigravityAcp) and legacy dot key, preferring colon key', async () => {
+  // 1. DSH 0.4 colon-only key works for both call() and statusNow()
+  let colonStatusCalls = 0
+  const colonEnv = loadClientPlugin({
+    language: 'zh-CN',
+    remoteServiceKey: 'remote:antigravityAcp',
+    remoteService: {
+      status: async () => {
+        colonStatusCalls++
+        return {
+          state: 'ready',
+          version: '1.6.3',
+          contextWindow: 786_432,
+          configuredContextWindow: 0,
+          defaultEffort: 'high',
+          longDecodeContinuations: 3,
+          accounts: [],
+        }
+      },
+      quota: async () => ({ status: 'ok', updatedAt: new Date(FIXED_NOW).toISOString(), groups: [] }),
+    },
+  })
+  const colonSlot = colonEnv.registered.get('settings.section')
+  const colonProps = colonSlot.meta.inject()
+  const bootCalls = colonStatusCalls
+  const statusNowResult = await colonProps.client.statusNow()
+  assert.equal(statusNowResult.version, '1.6.3')
+  const statusCallResult = await colonProps.client.status()
+  assert.equal(statusCallResult.version, '1.6.3')
+  assert.equal(colonStatusCalls - bootCalls, 2)
+
+  // 2. When both colon and dot keys exist, colon key takes precedence
+  let preferred = ''
+  const dualEnv = loadClientPlugin({
+    language: 'zh-CN',
+    remoteServices: {
+      'remote:antigravityAcp': {
+        status: async () => {
+          preferred = 'colon'
+          return { state: 'ready', version: '1.6.3-colon', accounts: [] }
+        },
+      },
+      'remote.antigravityAcp': {
+        status: async () => {
+          preferred = 'dot'
+          return { state: 'ready', version: '1.6.3-dot', accounts: [] }
+        },
+      },
+    },
+  })
+  const dualProps = dualEnv.registered.get('settings.section').meta.inject()
+  const dualRes = await dualProps.client.statusNow()
+  assert.equal(preferred, 'colon')
+  assert.equal(dualRes.version, '1.6.3-colon')
 })
