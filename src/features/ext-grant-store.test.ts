@@ -5,24 +5,29 @@ import { join } from 'node:path';
 import {
   getSessionExtGrants,
   hasPersistedExtGrants,
+  readSessionExtGrants,
   recordSessionExtDisable,
   recordSessionExtEnable,
   resetExtGrantStoreForTest,
 } from './ext-grant-store.js';
-import { _gainToolsTestHooks, applyExtToolVisibility } from '../channel-tools.js';
+import { _gainToolsTestHooks, applyExtToolVisibility, ensureExtToolsGlobal, waitExtToolsScanIfPending } from '../channel-tools.js';
 
 interface RegisteredTool {
   name: string;
   description?: string;
 }
 
-function makeFakeAgentCtx() {
+function makeFakeAgentCtx(opts?: { failRegisterOnce?: Set<string> }) {
   const active = new Map<string, RegisteredTool>();
   let registerCalls = 0;
   let disposeCalls = 0;
   const tools = {
     register(tool: RegisteredTool) {
       registerCalls += 1;
+      if (opts?.failRegisterOnce?.has(tool.name)) {
+        opts.failRegisterOnce.delete(tool.name);
+        throw new Error('simulated host register reject');
+      }
       active.set(tool.name, tool);
       let disposed = false;
       return () => {
@@ -55,18 +60,22 @@ describe('ext-grant-store & gain_qq_tools 跨重启持久化与列表体验', ()
     tmpDir = mkdtempSync(join(tmpdir(), 'qqbot-ext-grants-'));
     storeFile = join(tmpDir, 'ext-grants.json');
     resetExtGrantStoreForTest(storeFile);
-    _gainToolsTestHooks.clearIndex();
+    _gainToolsTestHooks.clearIndex(false);
+    _gainToolsTestHooks.resetScanThrottle();
   });
 
   afterEach(() => {
     resetExtGrantStoreForTest(null);
-    _gainToolsTestHooks.clearIndex();
+    _gainToolsTestHooks.clearIndex(false);
+    _gainToolsTestHooks.resetScanThrottle();
     try { rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
   });
 
-  it('store 基础持久化：enable 跨重启保留、disable 外部工具清零不留空壳、损坏文件不误覆盖', () => {
+  it('store 基础持久化：三态返回值、空壳自动清理、结构损坏写保护、撤销列表不截断与原型保留键过滤', () => {
     expect(hasPersistedExtGrants('sess-1')).toBe(false);
-    expect(recordSessionExtEnable('sess-1', ['session_send__giminichat', 'invalid tool!', 'qq_send__whale'])).toBe(true);
+    expect(recordSessionExtEnable('sess-1', ['session_send__giminichat', 'invalid tool!', 'qq_send__whale'])).toEqual({ status: 'ok' });
+    // 重复启用同集合 → noop
+    expect(recordSessionExtEnable('sess-1', ['session_send__giminichat'])).toEqual({ status: 'noop' });
     expect(hasPersistedExtGrants('sess-1')).toBe(true);
 
     // 模拟重启（清空内存缓存，只保留磁盘路径）
@@ -77,30 +86,48 @@ describe('ext-grant-store & gain_qq_tools 跨重启持久化与列表体验', ()
     expect(loaded!.off.size).toBe(0);
 
     // 关闭两个外部工具且不写 off → 记录归空，直接从 JSON 移除
-    expect(recordSessionExtDisable('sess-1', { removeGranted: ['session_send__giminichat', 'qq_send__whale'] })).toBe(true);
+    expect(recordSessionExtDisable('sess-1', { removeGranted: ['session_send__giminichat', 'qq_send__whale'] })).toEqual({ status: 'ok' });
     resetExtGrantStoreForTest(storeFile);
     expect(getSessionExtGrants('sess-1')).toBeUndefined();
-    const rawJson = JSON.parse(readFileSync(storeFile, 'utf8')) as { sessions: Record<string, unknown> };
+    const rawJson = JSON.parse(readFileSync(storeFile, 'utf8')) as { version: number; sessions: Record<string, unknown> };
+    expect(rawJson.version).toBe(1);
     expect(Object.keys(rawJson.sessions)).toEqual([]);
 
-    // 自身工具关闭写入 off，重新 enable 后移出 off
-    expect(recordSessionExtDisable('sess-qq', { addOff: ['note__whale'] })).toBe(true);
+    // 合法空表 {"version":1,"sessions":{}} 允许正常写入
+    writeFileSync(storeFile, JSON.stringify({ version: 1, sessions: {} }), 'utf8');
+    resetExtGrantStoreForTest(storeFile);
+    expect(readSessionExtGrants('sess-qq')).toEqual({ kind: 'missing' });
+    expect(recordSessionExtDisable('sess-qq', { addOff: ['note__whale'] })).toEqual({ status: 'ok' });
     resetExtGrantStoreForTest(storeFile);
     expect(getSessionExtGrants('sess-qq')?.off.has('note__whale')).toBe(true);
-    expect(recordSessionExtEnable('sess-qq', ['note__whale'])).toBe(true);
+    expect(recordSessionExtEnable('sess-qq', ['note__whale'])).toEqual({ status: 'ok' });
     resetExtGrantStoreForTest(storeFile);
     expect(getSessionExtGrants('sess-qq')?.off.has('note__whale')).toBe(false);
     expect(getSessionExtGrants('sess-qq')?.granted.has('note__whale')).toBe(true);
 
-    // 损坏 JSON：读盘 fail-soft 返回空，且写入中止绝不覆盖损坏原文件
-    writeFileSync(storeFile, '{corrupt json', 'utf8');
+    // 撤销列表不应用 128 项截断：129 项输入中的第 129 项必须精准撤销
+    expect(recordSessionExtEnable('sess-bulk', ['t128__cat'])).toEqual({ status: 'ok' });
+    const bulkRemove = Array.from({ length: 129 }, (_, i) => `t${i}__cat`);
+    expect(recordSessionExtDisable('sess-bulk', { removeGranted: bulkRemove })).toEqual({ status: 'ok' });
     resetExtGrantStoreForTest(storeFile);
-    expect(getSessionExtGrants('sess-qq')).toBeUndefined();
-    expect(recordSessionExtEnable('sess-new', ['foo__bar'])).toBe(false);
-    expect(readFileSync(storeFile, 'utf8')).toBe('{corrupt json');
+    expect(getSessionExtGrants('sess-bulk')).toBeUndefined();
+
+    // 原型保留键被安全忽略
+    expect(recordSessionExtEnable('__proto__', ['foo__bar'])).toEqual({ status: 'noop' });
+    expect(recordSessionExtEnable('constructor', ['foo__bar'])).toEqual({ status: 'noop' });
+    expect(readSessionExtGrants('prototype')).toEqual({ kind: 'missing' });
+
+    // 结构损坏与语法损坏 JSON：读盘返回 kind='error'，写入返回 status='error' 且绝不覆盖原文件
+    for (const badBody of ['{corrupt json', '[]', '{}', JSON.stringify({ version: 1, sessions: [] }), JSON.stringify({ version: 2, sessions: {} })]) {
+      writeFileSync(storeFile, badBody, 'utf8');
+      resetExtGrantStoreForTest(storeFile);
+      expect(readSessionExtGrants('sess-qq')).toEqual({ kind: 'error' });
+      expect(recordSessionExtEnable('sess-new', ['foo__bar'])).toEqual({ status: 'error' });
+      expect(readFileSync(storeFile, 'utf8')).toBe(badBody);
+    }
   });
 
-  it('formatToolParamsBrief 同时兼容扁平参数表与标准 JSON Schema', () => {
+  it('formatToolParamsBrief 与 normalizeFlatParams 兼容扁平参数表与标准 JSON Schema', () => {
     expect(_gainToolsTestHooks.formatToolParamsBrief({
       session_id: { type: 'string', required: true },
       text: { type: 'string', required: true },
@@ -116,9 +143,18 @@ describe('ext-grant-store & gain_qq_tools 跨重启持久化与列表体验', ()
       required: ['target'],
       additionalProperties: false,
     })).toBe('target*(string), count(integer)');
+
+    expect(_gainToolsTestHooks.normalizeFlatParams({
+      type: 'object',
+      properties: { target: { type: 'string' }, count: { type: 'integer' } },
+      required: ['target'],
+    })).toEqual({
+      target: { type: 'string', required: true },
+      count: { type: 'integer' },
+    });
   });
 
-  it('非 QQ 会话 enable → 单次注册 + 参数提示 + list [已启用] + 模拟重启自动恢复（含冷启动先到后扫）+ disable 彻底撤回', async () => {
+  it('非 QQ 会话 enable（含标准 JSON Schema）→ 单次注册 + 参数提示 + list [已启用] + 模拟重启自动恢复 + disable 彻底撤回', async () => {
     const sampleTools = [
       {
         full: 'session_send__giminichat',
@@ -140,6 +176,7 @@ describe('ext-grant-store & gain_qq_tools 跨重启持久化与列表体验', ()
         inputSchema: {
           type: 'object',
           properties: { limit: { type: 'integer' } },
+          required: ['limit'],
         },
       },
     ];
@@ -149,37 +186,41 @@ describe('ext-grant-store & gain_qq_tools 跨重启持久化与列表体验', ()
       execute: (args: Record<string, unknown>, exec: unknown) => Promise<{ ok: boolean; msg: string }>;
     };
 
-    // 1. 首次在非 QQ 会话（子代理）中 enable
+    // 1. 首次在非 QQ 会话（子代理）中 enable 两个工具（扁平 + 标准 JSON Schema）
     const first = makeFakeAgentCtx();
     const exec1 = { agent: { ctx: first.ctx, session: { id: 'subagent-sess-42' } } };
-    const enRes = await gainTool.execute({ action: 'enable', tool: 'session_send__giminichat' }, exec1);
+    const enRes = await gainTool.execute({ action: 'enable', tool: 'session_send__giminichat,sessions_list__whale-girl' }, exec1);
     expect(enRes.ok).toBe(true);
     expect(enRes.msg).toContain('重启后自动保留');
     expect(enRes.msg).toContain('session_send__giminichat 参数: session_id*(string), text*(string), mode(string), notify(boolean)');
-    // 验证消除重复注册 bug：只注册 1 次
-    expect(first.registerCalls).toBe(1);
-    expect([...first.active.keys()]).toEqual(['session_send__giminichat']);
+    expect(enRes.msg).toContain('sessions_list__whale-girl 参数: limit*(integer)');
+    expect(first.registerCalls).toBe(2);
+    expect([...first.active.keys()].sort()).toEqual(['session_send__giminichat', 'sessions_list__whale-girl']);
+
+    // enable 全部找不到时绝不承诺“重启后自动保留”
+    const missRes = await gainTool.execute({ action: 'enable', tool: 'nonexistent__tool' }, exec1);
+    expect(missRes.ok).toBe(false);
+    expect(missRes.msg).not.toContain('重启后自动保留');
 
     // 2. list / search 显示 [已启用] 标记与顶部已启用摘要
     const listRes = await gainTool.execute({ action: 'list' }, exec1);
     expect(listRes.ok).toBe(true);
-    expect(listRes.msg).toContain('当前会话已启用 1 个：session_send__giminichat');
+    expect(listRes.msg).toContain('当前会话已启用 2 个：session_send__giminichat, sessions_list__whale-girl');
     expect(listRes.msg).toContain('[已启用] session_send__giminichat');
-    expect(listRes.msg).not.toContain('[已启用] sessions_list__whale-girl');
+    expect(listRes.msg).toContain('[已启用] sessions_list__whale-girl');
 
     // 3. 模拟 DSH 重启：全新 agentCtx + 磁盘缓存清空 + 索引尚未扫描完成（冷启动竞态）
     resetExtGrantStoreForTest(storeFile);
-    _gainToolsTestHooks.clearIndex();
+    _gainToolsTestHooks.clearIndex(false);
     const afterRestart = makeFakeAgentCtx();
-    // 冷启动阶段 agent/created 先到（此时 extToolIndex 为空）
     applyExtToolVisibility(afterRestart.ctx, '', { sessionId: 'subagent-sess-42' });
     expect(afterRestart.active.size).toBe(0);
 
-    // 随后 ensureExtToolsGlobal 扫完盘并重放 seen 集合 → 自动恢复注册，且绝不泄露未领工具
+    // 随后扫盘完成并重放 seen 集合 → 自动恢复注册
     _gainToolsTestHooks.setIndex(sampleTools);
     _gainToolsTestHooks.replaySeen();
-    expect([...afterRestart.active.keys()]).toEqual(['session_send__giminichat']);
-    expect(afterRestart.registerCalls).toBe(1);
+    expect([...afterRestart.active.keys()].sort()).toEqual(['session_send__giminichat', 'sessions_list__whale-girl']);
+    expect(afterRestart.registerCalls).toBe(2);
 
     // 重启后直接调 list（未再次 enable）也能看到 [已启用]
     const exec2 = { agent: { ctx: afterRestart.ctx, session: { id: 'subagent-sess-42' } } };
@@ -192,15 +233,91 @@ describe('ext-grant-store & gain_qq_tools 跨重启持久化与列表体验', ()
     expect(plainWeb.active.size).toBe(0);
 
     // 4. disable 后立刻注销，再重启不会复活
-    const disRes = await gainTool.execute({ action: 'disable', tool: 'session_send__giminichat' }, exec2);
+    const disRes = await gainTool.execute({ action: 'disable', tool: 'session_send__giminichat,sessions_list__whale-girl' }, exec2);
     expect(disRes.ok).toBe(true);
     expect(afterRestart.active.size).toBe(0);
-    expect(afterRestart.disposeCalls).toBe(1);
+    expect(afterRestart.disposeCalls).toBe(2);
 
     resetExtGrantStoreForTest(storeFile);
     const thirdBoot = makeFakeAgentCtx();
     applyExtToolVisibility(thirdBoot.ctx, '', { sessionId: 'subagent-sess-42' });
     expect(thirdBoot.active.size).toBe(0);
+  });
+
+  it('v2 复审回归：同步扫描不锁死 inflight、空索引热关闭彻底撤回、读盘临时失败自动重试、注册失败不锁死签名与持久化失败诚实回执', async () => {
+    // 1. ensureExtToolsGlobal 同步提前返回（无实例 / 非法 ctx）后 inflight 必须自动清零，绝不永久锁死
+    ensureExtToolsGlobal(null);
+    await waitExtToolsScanIfPending(500);
+    expect(_gainToolsTestHooks.isScanInflight()).toBe(false);
+    _gainToolsTestHooks.resetScanThrottle();
+    ensureExtToolsGlobal({ tools: { register: () => () => {} } });
+    await waitExtToolsScanIfPending(500);
+    expect(_gainToolsTestHooks.isScanInflight()).toBe(false);
+
+    const sampleTools = [
+      { full: 'own_tool__whale', tag: 'whale', baseName: 'own_tool', description: '本实例工具' },
+      { full: 'other_tool__cat', tag: 'cat', baseName: 'other_tool', description: '他实例工具' },
+    ];
+    _gainToolsTestHooks.setIndex(sampleTools);
+    const gainTool = _gainToolsTestHooks.makeGainTool({}) as {
+      execute: (args: Record<string, unknown>, exec: unknown) => Promise<{ ok: boolean; msg: string }>;
+    };
+
+    // 2. 注册失败不锁死签名：首次失败标 [待生效] 且不承诺重启保留；二次 enable 成功重试并落盘
+    const flaky = makeFakeAgentCtx({ failRegisterOnce: new Set(['other_tool__cat']) });
+    const flakyExec = { agent: { ctx: flaky.ctx, session: { id: 'flaky-sess' } } };
+    const failEn = await gainTool.execute({ action: 'enable', tool: 'other_tool__cat' }, flakyExec);
+    expect(failEn.ok).toBe(false);
+    expect(failEn.msg).toContain('注册失败');
+    expect(failEn.msg).not.toContain('重启后自动保留');
+    expect(flaky.active.size).toBe(0);
+    expect(getSessionExtGrants('flaky-sess')).toBeUndefined();
+
+    const listPending = await gainTool.execute({ action: 'list' }, flakyExec);
+    expect(listPending.msg).toContain('[待生效] other_tool__cat');
+    expect(listPending.msg).not.toContain('[已启用] other_tool__cat');
+
+    const retryEn = await gainTool.execute({ action: 'enable', tool: 'other_tool__cat' }, flakyExec);
+    expect(retryEn.ok).toBe(true);
+    expect(retryEn.msg).toContain('重启后自动保留');
+    expect([...flaky.active.keys()]).toEqual(['other_tool__cat']);
+
+    // 3. 热关闭（扫完盘得到空索引 + metaOn=false）必须撤回所有已挂扩展工具
+    _gainToolsTestHooks.clearIndex(true);
+    (globalThis as unknown as { __qqbotExtMetaOn?: boolean }).__qqbotExtMetaOn = false;
+    _gainToolsTestHooks.replaySeen();
+    expect(flaky.active.size).toBe(0);
+    expect(flaky.disposeCalls).toBe(1);
+    (globalThis as unknown as { __qqbotExtMetaOn?: boolean }).__qqbotExtMetaOn = true;
+
+    // 4. 首次读盘临时失败（文件损坏）不锁死 extHydratedCtx；恢复正常后下次 apply 自动恢复授权
+    _gainToolsTestHooks.setIndex(sampleTools);
+    writeFileSync(storeFile, '{temp-corrupt', 'utf8');
+    resetExtGrantStoreForTest(storeFile);
+    const recoverAgent = makeFakeAgentCtx();
+    applyExtToolVisibility(recoverAgent.ctx, '', { sessionId: 'flaky-sess' });
+    expect(recoverAgent.active.size).toBe(0);
+    // 磁盘恢复有效数据
+    writeFileSync(storeFile, JSON.stringify({
+      version: 1,
+      sessions: { 'flaky-sess': { granted: ['other_tool__cat'], off: [], updatedAt: Date.now() } },
+    }), 'utf8');
+    resetExtGrantStoreForTest(storeFile);
+    applyExtToolVisibility(recoverAgent.ctx, '', { sessionId: 'flaky-sess' });
+    expect([...recoverAgent.active.keys()]).toEqual(['other_tool__cat']);
+
+    // 5. 持久化写入失败时，enable 与 disable 如实警告而不谎报重启保留
+    writeFileSync(storeFile, '[]', 'utf8');
+    resetExtGrantStoreForTest(storeFile);
+    const badDiskAgent = makeFakeAgentCtx();
+    const badDiskExec = { agent: { ctx: badDiskAgent.ctx, session: { id: 'bad-disk-sess' } } };
+    const badEn = await gainTool.execute({ action: 'enable', tool: 'other_tool__cat' }, badDiskExec);
+    expect(badEn.ok).toBe(true);
+    expect(badEn.msg).toContain('持久化写入失败');
+    expect(badEn.msg).not.toContain('重启后自动保留');
+    const badDis = await gainTool.execute({ action: 'disable', tool: 'other_tool__cat' }, badDiskExec);
+    expect(badDis.ok).toBe(true);
+    expect(badDis.msg).toContain('持久化更新失败');
   });
 
   it('多实例交叉回调守住 Y31 红线：空 selfTag 绝不覆盖已有本实例 selfTag，且 metaOn 关闭时撤回跨实例工具', () => {
@@ -211,7 +328,6 @@ describe('ext-grant-store & gain_qq_tools 跨重启持久化与列表体验', ()
     recordSessionExtEnable('qq-sess-1', ['other_tool__cat']);
 
     const qqAgent = makeFakeAgentCtx();
-    // 实例 A 挂入本实例工具 + 持久化恢复的他实例工具
     applyExtToolVisibility(qqAgent.ctx, 'whale', { sessionId: 'qq-sess-1' });
     expect([...qqAgent.active.keys()].sort()).toEqual(['other_tool__cat', 'own_tool__whale']);
 
