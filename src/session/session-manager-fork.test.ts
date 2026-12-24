@@ -33,6 +33,7 @@ vi.mock('../channel-tools.js', () => ({
   clearContextPending: vi.fn(),
   syncChannelScopedTools: vi.fn(),
   ensureExtToolsGlobal: vi.fn(),
+  waitExtToolsScanIfPending: vi.fn(async () => {}),
   applyExtToolVisibility: vi.fn(),
   instanceTagOfManager: vi.fn(() => ''),
   setCtxEnv: vi.fn(),

@@ -107,7 +107,8 @@ import type {
 } from './types.js';
 import type { QQBotSender } from '../transport/outbound-buffer.js';
 import { markTurnAborted } from '../gateway/debounce.js';
-import { apply as mountChannelTools, readContextPending, writeContextPending, clearContextPending, readReadySummary, checkReadySummarySlot, dropReadySummary, promoteContextSummary, hasUnpromotedSummary, markSummaryNeedPromote, readSummaryNeedPromote, clearSummaryNeedPromote, clearSessionCompactArtifacts, normalizeKeep, syncChannelScopedTools, ensureExtToolsGlobal, applyExtToolVisibility, instanceTagOfManager, setCtxEnv, bumpBuiltinMountGen } from '../channel-tools.js';
+import { apply as mountChannelTools, readContextPending, writeContextPending, clearContextPending, readReadySummary, checkReadySummarySlot, dropReadySummary, promoteContextSummary, hasUnpromotedSummary, markSummaryNeedPromote, readSummaryNeedPromote, clearSummaryNeedPromote, clearSessionCompactArtifacts, normalizeKeep, syncChannelScopedTools, ensureExtToolsGlobal, waitExtToolsScanIfPending, applyExtToolVisibility, instanceTagOfManager, setCtxEnv, bumpBuiltinMountGen } from '../channel-tools.js';
+import { hasPersistedExtGrants } from '../features/ext-grant-store.js';
 import { clearExtensionToolsCache } from '../features/extension-store.js';
 
 /**
@@ -2914,25 +2915,26 @@ export class SessionManager {
       if (this.disposed) return;   // ★ 4.2：已拆实例不再处理（防已入队的同步派发触发死实例）
       try {
         const ag = (payload as { agent?: unknown } | undefined)?.agent as
-          | { ctx?: unknown; session?: { header?: { cwd?: string } } }
+          | { ctx?: unknown; session?: { id?: string; header?: { cwd?: string } } }
           | undefined;
         if (!ag) return;
-        // cwd 分流：只给"属于本实例工作区"的 agent 注册（web 普通会话拿空 tag ⇒ 不注册，零泄漏）
+        const sidC = String(ag.session?.id ?? '').trim();
+        // cwd 分流：属于本实例工作区的 agent 走完整注册；非本实例会话（如 Web / 子代理）仅当有跨重启持久化授权时恢复其显式领取的工具
         const cwdC = String(ag.session?.header?.cwd ?? '');
-        if (!this.nsForCwd(cwdC)) return;
+        if (!this.nsForCwd(cwdC)) {
+          if (sidC && hasPersistedExtGrants(sidC)) {
+            applyExtToolVisibility(ag.ctx, '', { sessionId: sidC });
+          }
+          return;
+        }
         const tagC = instanceTagOfManager(this);
-        // ★ 2026-11-06：内置工具（mountChannelTools）也在这里注册一次 —— 与扩展工具同待遇。
-        //   幂等：重名 already registered 被内部静默跳过，和 inbound / claimed 两条路不冲突。
-        // ★★ 2026-11-06（主人实测：resource_lookup 突然调不到）：
-        //   **这里不再调 `mountChannelTools`**。
-        //   原因：agent/created 阶段 `ctx.get('qqChannel')` 往往还没注入，于是 `extRoot`
-        //   一路回退到 `channelBridges[最后一个]` → **别的实例的数据根**（实测是「测试客户端」），
-        //   而那边根本没有 resource_lookup.mjs ⇒ 加载的是错误的一批，
-        //   还和 claimed / inbound 那条**正确**的路径在同一 ctx 上互相覆盖。
-        //   现在本钩子只负责**扩展工具**（纯内存操作，不碰磁盘扫描，安全）；
-        //   内置工具（含 .mjs 加载）统一交给 claimed + inbound —— 那两条能拿到正确 ctx。
-        if (!tagC) return;
-        applyExtToolVisibility(ag.ctx, this.extTagFor(ag, tagC));
+        if (!tagC) {
+          if (sidC && hasPersistedExtGrants(sidC)) {
+            applyExtToolVisibility(ag.ctx, '', { sessionId: sidC });
+          }
+          return;
+        }
+        applyExtToolVisibility(ag.ctx, this.extTagFor(ag, tagC), sidC ? { sessionId: sidC } : undefined);
         // ★★ 2026-11-25：任何途径诞生的会话都该工具就绪 —— 这里也补一次 context_* 注册（幂等）。
         try { this.syncScopedToolsOnClaim(ag); } catch { /* ignore */ }
       } catch { /* 注册失败不影响建 agent */ }
@@ -2954,10 +2956,7 @@ export class SessionManager {
         //     · 否则（web 普通会话等）  → tag 留空 ⇒ applyExtToolVisibility 不注册（零泄漏）
         const a0 = agent0 as { session?: { header?: { cwd?: string }; id?: string } } | undefined;
         const cwd0 = String(a0?.session?.header?.cwd ?? '');
-        // ★ 2026-11-28（复审 Y25）：**先判「是不是别的实例的会话」** —— `nsForCwd` 只看 cwd，
-        //   两个实例同 cwd 时它一样返回 true，于是下面会拿**本实例的 tag** 把扩展工具注册进
-        //   **别人 agent 的 ctx**（A 的会话里冒出 B 的工具，一执行就"通道未就绪"）。
-        //   这里用 sessionId 反查 appId 归属；判不出来的（纯 web 会话）仍按 cwd 分流，行为不变。
+        const sid0 = String(a0?.session?.id ?? '').trim();
         let selfTag0 = '';
         if (this.nsForCwd(cwd0)) {
           try {
@@ -2966,8 +2965,12 @@ export class SessionManager {
             selfTag0 = mgr0 ? instanceTagOfManager(mgr0) : String(this.config.preset ?? '').trim();
           } catch { selfTag0 = String(this.config.preset ?? '').trim(); }
         }
-        // 归属判定统一收在 extTagFor 里：外实例 ⇒ 空 tag ⇒ 不注册（也不撤销别人的）
-        applyExtToolVisibility((agent0 as { ctx?: unknown } | undefined)?.ctx, this.extTagFor(agent0, selfTag0));
+        // 归属判定统一收在 extTagFor 里：外实例 ⇒ 空 tag ⇒ 不注册本实例工具，但有 sessionId 持久化授权时仍恢复其显式领取的工具
+        applyExtToolVisibility(
+          (agent0 as { ctx?: unknown } | undefined)?.ctx,
+          this.extTagFor(agent0, selfTag0),
+          sid0 ? { sessionId: sid0 } : undefined,
+        );
       } catch { /* ignore */ }
       try { this.syncScopedToolsOnClaim(agent0); } catch { /* ignore */ }
       // ★★ 2026-11-06（主人："web 回合拿不到 outbound_mode 等内置工具，不利于自动化"）：
@@ -3047,10 +3050,11 @@ export class SessionManager {
       //      注册了 whale-girl 的工具 ⇒ 泄漏。现在：拿不到 tag 就传空，applyExtToolVisibility
       //      见到空 tag 直接不注册（非 QQ 会话零扩展工具）。
       try {
-        // 与 claimed 同一口径：用 cwd 分流判断"归不归本实例"，拿不到就传空（不注册）。
+        // 与 claimed 同一口径：用 cwd 分流判断"归不归本实例"，拿不到就传空（非 QQ 会话只恢复其显式持久化授权的工具）。
         const agentP = (payload as { agent?: unknown } | undefined)?.agent;
-        const aP = agentP as { session?: { header?: { cwd?: string } } } | undefined;
+        const aP = agentP as { session?: { id?: string; header?: { cwd?: string } } } | undefined;
         const cwdP = String(aP?.session?.header?.cwd ?? '');
+        const sidP = String(aP?.session?.id ?? '').trim();
         let selfTagP = '';
         if (this.nsForCwd(cwdP)) {
           try {
@@ -3058,7 +3062,15 @@ export class SessionManager {
             selfTagP = recP?.ch?.manager ? instanceTagOfManager(recP.ch.manager) : String(this.config.preset ?? '').trim();
           } catch { selfTagP = String(this.config.preset ?? '').trim(); }
         }
-        applyExtToolVisibility((agentP as { ctx?: unknown } | undefined)?.ctx, this.extTagFor(agentP, selfTagP));
+        const resolvedTagP = this.extTagFor(agentP, selfTagP);
+        if (resolvedTagP || (sidP && hasPersistedExtGrants(sidP))) {
+          await waitExtToolsScanIfPending(1500);
+        }
+        applyExtToolVisibility(
+          (agentP as { ctx?: unknown } | undefined)?.ctx,
+          resolvedTagP,
+          sidP ? { sessionId: sidP } : undefined,
+        );
       } catch { /* ignore */ }
       // ★ 2026-10-28：原来这里对**每个会话**无条件 `restrictContextTools(ctx, false)` 兜底 deny
       //   （全局注册时代的补救）。现在那四个工具改成**按 QQ 会话注册**了 ——
