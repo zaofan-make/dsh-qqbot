@@ -279,8 +279,16 @@ describe('QqUserQuestionsController — intent 特殊提问适配', () => {
     // 不能被 auto-session 自动放行，也不能走 async 占位
     expect(resolved).toBeNull();
     expect(sentCards).toHaveLength(1);
-    // 无抢答按钮
-    expect(sentCards[0]!.keyboard.content.rows.every((r) => !String(r.buttons[0]!.id).startsWith('qc:'))).toBe(true);
+    // 无抢答按钮（同时校验新短 id 前缀 qc_ 与 action.data 前缀 qc:）
+    expect(
+      sentCards[0]!.keyboard.content.rows.every((r) =>
+        r.buttons.every((b) =>
+          !String(b.id).startsWith('qc_') &&
+          !String(b.id).startsWith('qc:') &&
+          !String((b.action as { data?: string } | undefined)?.data ?? '').startsWith('qc:'),
+        ),
+      ),
+    ).toBe(true);
 
     const r = controller.answerByText({ scope: 'group', peerId: 'group-1', senderId: 'owner-1', text: '第二步先补单测' });
     expect(r.ok).toBe(true);
