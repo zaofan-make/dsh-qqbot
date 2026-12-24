@@ -224,6 +224,17 @@ export class OfficialButtonRegistry {
   }
 
   /**
+   * 卡片原地更新成功后吊销该卡片上一页已被替换的按钮 ID：
+   * 仅删除指定 ID（跳过不在表内的），防止旧页按钮残留或持续占用注册表配额。
+   */
+  public revokeIds(ids: readonly string[]): void {
+    for (const id of ids) {
+      this.records.delete(id);
+      this.uncertainRecords.delete(id);
+    }
+  }
+
+  /**
    * 当异步入站管线在明确未提交前失败或运行时已释放时，撤销本次点击写入的去重记录：
    * 仅当 `recentClicks` 中仍归本次 `clickToken` 所有时才删除防抖键，绝不误删后续新点击写入的防抖保护。
    */

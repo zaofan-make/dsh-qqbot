@@ -1542,7 +1542,7 @@ export async function bootstrapGateway(
   extToolInteractionController = createExtToolInteractionController({
     dataRoot: dataRootOf(config),
     logger,
-    makeCtx: ({ toolName, replyTarget, actor, scope, peerId, clickedBefore }) => {
+    makeCtx: ({ toolName, replyTarget, actor, scope, peerId, clickedBefore, cardId, messageId }) => {
       const owners = Array.isArray(config.groupAdmin?.owners) ? config.groupAdmin.owners.map(String) : [];
       const caps = makeExtCaps({
         dataRoot: dataRootOf(config),
@@ -1552,6 +1552,8 @@ export async function bootstrapGateway(
         settingsNs: config.settingsNs,
         sender: sender as never,
         replyTarget,
+        ...(messageId ? { currentCardRef: messageId } : {}),
+        ...(cardId ? { currentCardId: cardId } : {}),
         scope,
         peerId,
         actorOpenid: actor.openid,

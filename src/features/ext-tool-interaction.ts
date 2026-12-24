@@ -80,6 +80,8 @@ export interface ExtToolInteractionDeps {
     scope: string;
     peerId: string;
     clickedBefore: boolean;
+    cardId?: string;
+    messageId?: string;
   }) => Record<string, unknown>;
   /** 回执（发给点击者；发不出去不影响 ack 与消费判定） */
   sendReceipt: (replyTarget: unknown, text: string) => Promise<void>;
@@ -116,6 +118,7 @@ export function createExtToolInteractionController(deps: ExtToolInteractionDeps)
     async handleInteraction(event: unknown, replyTarget: unknown): Promise<boolean> {
       const e = event as {
         id?: string;
+        message_id?: string;
         data?: { type?: number; resolved?: { button_data?: string } };
         group_member_openid?: string;
         user_openid?: string;
@@ -172,6 +175,10 @@ export function createExtToolInteractionController(deps: ExtToolInteractionDeps)
       //   两个值永远相同。故保持原样，不为不存在的情况增加分支。
       const peerId = scope === 'group' ? String(hit.targetId || e.group_openid || '') : openid;
       const clickedBefore = noteClicked(cardId, buttonId, openid);
+      const rtMsgId = (replyTarget && typeof replyTarget === 'object')
+        ? String((replyTarget as { msgId?: unknown }).msgId ?? '').trim()
+        : '';
+      const messageId = String(e.message_id ?? rtMsgId ?? '').trim() || undefined;
 
       // ⑤ 组 ctx 并调用（抛错=未消费，但给点击者一句回执，别让人干等）
       let ctx: Record<string, unknown>;
@@ -183,6 +190,8 @@ export function createExtToolInteractionController(deps: ExtToolInteractionDeps)
           scope,
           peerId,
           clickedBefore,
+          cardId,
+          ...(messageId ? { messageId } : {}),
         });
       } catch (err) {
         logger.warn(`[ext-tool-btn] 组 ctx 失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -194,6 +203,7 @@ export function createExtToolInteractionController(deps: ExtToolInteractionDeps)
         buttonId,
         buttonLabel: String((e as { data?: { resolved?: { button_label?: string } } }).data?.resolved?.button_label ?? ''),
         clickedBefore,
+        ...(messageId ? { messageId } : {}),
         event,
       };
       try {

@@ -5257,6 +5257,7 @@ export default async function (ctx, next) {
     host.services.set('agentPresets', {
       list: () => presetList.map((p) => ({ ...p, status: 'ready' })),
       get: (id: string) => presetList.find((p) => p.id === id),
+      recompose: async () => {},
     });
     host.services.set('llm', {
       listProviders: () => ['deepseek'],
@@ -5482,6 +5483,7 @@ export default async function (ctx, next) {
     host.services.set('agentPresets', {
       list: () => presetList.map((p) => ({ ...p, status: 'ready' })),
       get: (id: string) => presetList.find((p) => p.id === id),
+      recompose: async () => {},
     });
 
     const v2Root = join(tmpDir, 'v2-cards-root');
@@ -5789,6 +5791,453 @@ export default {
     offNewAp();
     expect(listAllPendingWeb().some((x) => x.ns === 'ns-reload-iso' && x.code === 'NEW999')).toBe(false);
     offNewQ();
+
+    await handle.dispose();
+  });
+
+  it('PR #170 跨平台卡片原地更新：/preset 翻页定格、/model 全流程单卡流转、审批/提问结算撤按钮，以及扩展 updateCurrentCard / sendCard / updateCard 与安全降级', async () => {
+    const host = createMockHost();
+    const { agents, created } = createMockAgents();
+    const logger = createLogger();
+
+    const sentElements: Array<{ chatKey: string; element: SatoriElementLike; msgId: string }> = [];
+    const editedCards: Array<{ msgId: string; strategy?: string; element: SatoriElementLike }> = [];
+    const sentMarkdowns: Array<{ chatKey: string; text: string }> = [];
+    let nextEditMode: 'ok' | 'fail' | 'uncertain' = 'ok';
+
+    const larkEditBot = {
+      id: 'lark:cli_inplace_1',
+      platform: 'lark',
+      selfId: 'cli_inplace_1',
+      editPayload: async () => undefined,
+      modes: {
+        card: {
+          id: 'card',
+          elements: {
+            has: (k: string) => [
+              'element.b',
+              'element.button.action',
+              'element.button.link',
+              'element.button.confirm',
+              'element.button.toast',
+            ].includes(k),
+            keys: () => [
+              'element.b',
+              'element.button.action',
+              'element.button.link',
+              'element.button.confirm',
+              'element.button.toast',
+            ],
+          },
+          limits: { 'limit.buttons.row': 5, 'limit.buttons.rows': 5, 'limit.update.count': 20 },
+        },
+      },
+      edit: vi.fn(async (handleObj: { parts?: Array<{ id?: string }>; edits?: number }, el: SatoriElementLike, opts?: { strategy?: string }) => {
+        if (nextEditMode === 'fail') {
+          throw new Error('feishu max edits exceeded');
+        }
+        if (nextEditMode === 'uncertain') {
+          const e = new Error('network timeout uncertain');
+          (e as { code?: string }).code = 'ETIMEDOUT';
+          throw e;
+        }
+        const msgId = handleObj.parts?.[0]?.id ?? 'om_unknown';
+        editedCards.push({ msgId, strategy: opts?.strategy, element: el });
+        return {
+          status: 'confirmed' as const,
+          handle: { ...handleObj, edits: (handleObj.edits ?? 0) + 1 },
+        };
+      }),
+    };
+
+    host.services.set('im', {
+      status: () => ({ bots: [{ id: 'lark:cli_inplace_1', platform: 'lark', sid: 'cli_inplace_1', status: 1 }] }),
+      sources: { provide: () => () => {} },
+      bot: () => larkEditBot,
+      send: vi.fn(async (chatKey: string, el: SatoriElementLike) => {
+        const msgId = `om_ip_${sentElements.length + 1}`;
+        sentElements.push({ chatKey, element: el, msgId });
+        return {
+          status: 'confirmed' as const,
+          handle: {
+            bot: 'lark:cli_inplace_1',
+            mode: 'card',
+            parts: [{ id: msgId, kind: 'card', time: Date.now() }],
+            createdAt: Date.now(),
+            edits: 0,
+          },
+          message: { key: `lark:cli_inplace_1|${msgId}` } as never,
+        };
+      }),
+      sendMarkdown: vi.fn(async (chatKey: string, text: string) => {
+        sentMarkdowns.push({ chatKey, text });
+        return { status: 'confirmed' as const, message: { key: `lark:cli_inplace_1|om_md_${sentMarkdowns.length}` } as never };
+      }),
+    } satisfies ImServiceLike);
+
+    // 10 个预设（超过每页 8 个 → 2 页）
+    const presetList = Array.from({ length: 10 }, (_, i) => ({
+      id: `preset-${i + 1}`,
+      name: `人格${i + 1}`,
+    }));
+    host.services.set('agentPresets', {
+      list: () => presetList.map((p) => ({ ...p, status: 'ready' })),
+      get: (id: string) => presetList.find((p) => p.id === id),
+      recompose: async () => {},
+    });
+
+    // 22 个模型（超过每页 20 个 → 2 页），第 22 个带思考强度档位
+    const modelList = Array.from({ length: 22 }, (_, i) => ({
+      provider: i < 15 ? 'deepseek' : 'anthropic',
+      id: `model-${i + 1}`,
+      name: `模型${i + 1}`,
+    }));
+    host.services.set('llm', {
+      listProviders: () => ['deepseek', 'anthropic'],
+      listModels: async (provider?: string) => (provider ? modelList.filter((m) => m.provider === provider) : modelList),
+      resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: 'low' }, { id: 'high' }] } }),
+    });
+
+    const ipRoot = join(tmpDir, 'inplace-cards-root');
+    const extToolsDir = join(ipRoot, '.qqbot-extensions', 'tools');
+    mkdirSync(extToolsDir, { recursive: true });
+    const extResultFile = join(ipRoot, 'ext-inplace-result.json');
+    writeFileSync(
+      join(extToolsDir, 'pager_ext.mjs'),
+      `import { writeFileSync } from 'node:fs';
+export default {
+  name: 'pager_ext',
+  description: 'test in-place updateCurrentCard',
+  parameters: { type: 'object', properties: {}, additionalProperties: false },
+  async run() { return 'ok'; },
+  async onInteraction(ctx, info) {
+    const nextKb = {
+      content: {
+        rows: [{
+          buttons: [{
+            id: 'done',
+            render_data: { label: '完成' },
+            action: { type: 1, permission: { type: 2 }, data: 'ext:pager_ext:' + info.cardId + ':done' },
+          }],
+        }],
+      },
+    };
+    const res = info.buttonId === 'next'
+      ? await ctx.updateCurrentCard('### 扩展翻页第 2 页', nextKb)
+      : await ctx.updateCurrentCard('### ✅ 扩展卡片已完成', undefined);
+    writeFileSync(${JSON.stringify(extResultFile)}, JSON.stringify({
+      buttonId: info.buttonId,
+      messageId: info.messageId ?? '',
+      res,
+    }));
+    return '';
+  },
+};`,
+      'utf8',
+    );
+
+    const cfg = {
+      ...createBaseConfig(ipRoot, {
+        requireMention: true,
+        enableApprovals: true,
+        enableUserQuestions: true,
+        questionsMode: 'blocking',
+        approvalTimeoutMs: 10_000,
+        groupAdmin: {
+          enabled: false,
+          owners: ['ou_ip_owner'],
+          manageGroup: '',
+          maxMuteMinutes: 60,
+          autoApprove: false,
+        },
+        behavior: {
+          freeIntervalSec: 0,
+          mentionIntervalSec: 0,
+          directIntervalSec: 0,
+          debounce: { enabled: false, silenceSec: 3, maxMsgs: 10, mentionDelayed: true, busySendMode: 'queue' },
+        },
+      }),
+      transport: 'official-im',
+      platform: 'lark',
+      officialSatoriId: 'lark:cli_inplace_1',
+      settingsNs: 'im-qqbot-lark-inplace',
+    } as unknown as ImQQBotConfig;
+
+    const handle = installOfficialImBridge(host.ctx, agents, cfg, logger, {
+      claimsOverride: ['lark:cli_inplace_1'],
+      ownedByInstance: true,
+    });
+    const fallback = vi.fn(async (): Promise<ImOutcomeLike> => ({ kind: 'ignored' }));
+
+    const findButtons = (el: SatoriElementLike): Array<{ id: string; label: string }> => {
+      const out: Array<{ id: string; label: string }> = [];
+      const walk = (n: SatoriElementLike): void => {
+        if (n.type === 'button' && typeof n.attrs?.id === 'string') {
+          const label = (n.children ?? []).map((c) => String(c.attrs?.content ?? '')).join('');
+          out.push({ id: n.attrs.id, label });
+        }
+        for (const c of n.children ?? []) walk(c);
+      };
+      walk(el);
+      return out;
+    };
+
+    const emitBtn = (chatId: string, msgId: string, btnId: string, evId: string) => {
+      host.emit('im/button', {
+        id: btnId,
+        bot: larkEditBot,
+        chat: { key: `lark:cli_inplace_1|${chatId}`, bot: 'lark:cli_inplace_1', ref: { id: chatId, type: 'direct' } },
+        user: { id: 'ou_ip_owner', name: '主人' },
+        raw: {
+          message: { id: msgId },
+          referrer: { event_id: evId },
+          respond: () => {},
+        },
+      });
+    };
+
+    // 先建私聊会话
+    await host.waterfall('im/message', makeImEvent({
+      botId: 'lark:cli_inplace_1',
+      chatId: 'oc_ip_dm',
+      chatType: 'direct',
+      sender: { id: 'ou_ip_owner', name: '主人' },
+      text: '建档',
+    }), fallback);
+    const dmAgent = created[0]!;
+    (dmAgent.agent as unknown as { ctx?: unknown; model?: { provider: string; model: string; select?: (r: unknown) => Promise<void> } }).ctx = host.ctx;
+    (dmAgent.agent as unknown as { model?: { provider: string; model: string; select?: (r: unknown) => Promise<void> } }).model = {
+      provider: 'deepseek',
+      model: 'model-1',
+      select: async () => {},
+    };
+
+    // ── 1. /preset 原地翻页 + 选定后原地定格（不刷屏发新卡，且吊销上一页旧按钮） ──
+    const sentBeforePreset = sentElements.length;
+    await host.waterfall('im/message', makeImEvent({
+      botId: 'lark:cli_inplace_1',
+      chatId: 'oc_ip_dm',
+      chatType: 'direct',
+      sender: { id: 'ou_ip_owner', name: '主人' },
+      text: '/preset',
+    }), fallback);
+    expect(sentElements.length).toBe(sentBeforePreset + 1);
+    const presetCard = sentElements[sentElements.length - 1]!;
+    const presetNextBtn = findButtons(presetCard.element).find((b) => b.label.includes('下一页'))!;
+    const presetPage1Btn = findButtons(presetCard.element).find((b) => b.label.includes('人格1'))!;
+    expect(presetNextBtn).toBeDefined();
+
+    // 点下一页 → 原地编辑同一张卡，不增加 sentElements
+    emitBtn('oc_ip_dm', presetCard.msgId, presetNextBtn.id, 'ev_ps_next');
+    await new Promise((r) => setTimeout(r, 60));
+    expect(sentElements.length).toBe(sentBeforePreset + 1);
+    expect(editedCards.length).toBe(1);
+    expect(editedCards[0]!.msgId).toBe(presetCard.msgId);
+    expect(editedCards[0]!.strategy).toBe('in-place');
+    expect(JSON.stringify(editedCards[0]!.element)).toContain('第 2/2 页');
+
+    // 点第 2 页的「人格9」→ 原地定格成无按钮结果卡
+    const preset9Btn = findButtons(editedCards[0]!.element).find((b) => b.label.includes('人格9'))!;
+    expect(preset9Btn).toBeDefined();
+    emitBtn('oc_ip_dm', presetCard.msgId, preset9Btn.id, 'ev_ps_pick9');
+    await new Promise((r) => setTimeout(r, 60));
+    expect(editedCards.length).toBe(2);
+    expect(editedCards[1]!.msgId).toBe(presetCard.msgId);
+    expect(findButtons(editedCards[1]!.element).length).toBe(0);
+    expect(JSON.stringify(editedCards[1]!.element)).toContain('人格9');
+    // 验证第 1 页旧按钮已被吊销，再点会收到过期提示而非误切回人格1
+    const oldToast: Array<{ type: string; content: string }> = [];
+    host.emit('im/button', {
+      id: presetPage1Btn.id,
+      bot: larkEditBot,
+      chat: { key: 'lark:cli_inplace_1|oc_ip_dm', bot: 'lark:cli_inplace_1', ref: { id: 'oc_ip_dm', type: 'direct' } },
+      user: { id: 'ou_ip_owner', name: '主人' },
+      raw: {
+        message: { id: presetCard.msgId },
+        referrer: { event_id: 'ev_ps_old_page1' },
+        respond: (p: { toast?: { type: string; content: string } }) => { if (p.toast) oldToast.push(p.toast); },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(oldToast.some((t) => t.content.includes('已过期'))).toBe(true);
+
+    // ── 2. /model 全三步单卡流转：翻页 → 选强度 → 换会话确认 → 取消定格 ──
+    const sentBeforeModel = sentElements.length;
+    const editsBeforeModel = editedCards.length;
+    await host.waterfall('im/message', makeImEvent({
+      botId: 'lark:cli_inplace_1',
+      chatId: 'oc_ip_dm',
+      chatType: 'direct',
+      sender: { id: 'ou_ip_owner', name: '主人' },
+      text: '/model',
+    }), fallback);
+    expect(sentElements.length).toBe(sentBeforeModel + 1);
+    const modelCard = sentElements[sentElements.length - 1]!;
+    const modelNextBtn = findButtons(modelCard.element).find((b) => b.label.includes('下一页'))!;
+    expect(modelNextBtn).toBeDefined();
+
+    // Step 1 翻页
+    emitBtn('oc_ip_dm', modelCard.msgId, modelNextBtn.id, 'ev_mdl_next');
+    await new Promise((r) => setTimeout(r, 60));
+    expect(editedCards.length).toBe(editsBeforeModel + 1);
+    expect(JSON.stringify(editedCards[editsBeforeModel]!.element)).toContain('第 2/2 页');
+
+    // Step 2 点第 2 页模型 22 → 原地变思考强度卡
+    const mdl22Btn = findButtons(editedCards[editsBeforeModel]!.element).find((b) => b.label.includes('B'))!;
+    expect(mdl22Btn).toBeDefined();
+    emitBtn('oc_ip_dm', modelCard.msgId, mdl22Btn.id, 'ev_mdl_pick22');
+    await new Promise((r) => setTimeout(r, 60));
+    expect(editedCards.length).toBe(editsBeforeModel + 2);
+    expect(JSON.stringify(editedCards[editsBeforeModel + 1]!.element)).toContain('思考强度');
+
+    // Step 3 点 high 档 → 跨服务商触发换会话确认卡（仍原地改同一张卡）
+    const effHighBtn = findButtons(editedCards[editsBeforeModel + 1]!.element).find((b) => b.label.includes('high'))!;
+    expect(effHighBtn).toBeDefined();
+    emitBtn('oc_ip_dm', modelCard.msgId, effHighBtn.id, 'ev_mdl_eff_high');
+    await new Promise((r) => setTimeout(r, 60));
+    expect(editedCards.length).toBe(editsBeforeModel + 3);
+    expect(JSON.stringify(editedCards[editsBeforeModel + 2]!.element)).toContain('是否新开会话切换模型');
+
+    // Step 4 点取消 → 原地定格无按钮
+    const cancelBtn = findButtons(editedCards[editsBeforeModel + 2]!.element).find((b) => b.label.includes('取消'))!;
+    expect(cancelBtn).toBeDefined();
+    emitBtn('oc_ip_dm', modelCard.msgId, cancelBtn.id, 'ev_mdl_cancel');
+    await new Promise((r) => setTimeout(r, 60));
+    expect(editedCards.length).toBe(editsBeforeModel + 4);
+    expect(findButtons(editedCards[editsBeforeModel + 3]!.element).length).toBe(0);
+    expect(JSON.stringify(editedCards[editsBeforeModel + 3]!.element)).toContain('已取消本次模型切换');
+    // 全流程只发了最初那 1 张卡！
+    expect(sentElements.length).toBe(sentBeforeModel + 1);
+
+    // ── 3. 远程审批卡 & 提问卡结算后原地撤按钮定格 ──
+    const editsBeforeAp = editedCards.length;
+    const apPromise = host.waterfall('approval/request', {
+      agent: dmAgent.agent,
+      toolName: 'bash',
+      reason: '原地定格测试',
+    }, async () => 'rejected');
+    await new Promise((r) => setTimeout(r, 40));
+    const apCard = sentElements[sentElements.length - 1]!;
+    const apAllowBtn = findButtons(apCard.element).find((b) => b.label.includes('允许'))!;
+    emitBtn('oc_ip_dm', apCard.msgId, apAllowBtn.id, 'ev_ap_allow');
+    expect(await apPromise).toBe('allowed-once');
+    await new Promise((r) => setTimeout(r, 40));
+    expect(editedCards.length).toBe(editsBeforeAp + 1);
+    expect(editedCards[editsBeforeAp]!.msgId).toBe(apCard.msgId);
+    expect(findButtons(editedCards[editsBeforeAp]!.element).length).toBe(0);
+    expect(JSON.stringify(editedCards[editsBeforeAp]!.element)).toContain('已允许');
+
+    const editsBeforeQ = editedCards.length;
+    const qPromise = host.waterfall('user-questions/request', {
+      agent: dmAgent.agent,
+      questions: [{ id: 'q_ip_1', question: '选颜色？', options: [{ label: '红色' }, { label: '蓝色' }] }],
+    }, async () => ({ answers: [] }));
+    await new Promise((r) => setTimeout(r, 40));
+    const qCard = sentElements[sentElements.length - 1]!;
+    const qRedBtn = findButtons(qCard.element).find((b) => b.label.includes('红色'))!;
+    emitBtn('oc_ip_dm', qCard.msgId, qRedBtn.id, 'ev_q_red');
+    expect(((await qPromise) as { answers?: Array<{ selected?: string[] }> }).answers?.[0]?.selected).toEqual(['红色']);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(editedCards.length).toBe(editsBeforeQ + 1);
+    expect(editedCards[editsBeforeQ]!.msgId).toBe(qCard.msgId);
+    expect(findButtons(editedCards[editsBeforeQ]!.element).length).toBe(0);
+    expect(JSON.stringify(editedCards[editsBeforeQ]!.element)).toContain('红色');
+
+    // ── 4. 扩展能力：env.sendCard / env.updateCard / ctx.updateCurrentCard + 跨会话隔离 + fallback & uncertain ──
+    const { getManagerByNs } = await import('../features/session-registry.js');
+    const { makeExtCaps } = await import('../features/ext-capabilities.js');
+    const liveMgr = getManagerByNs('im-qqbot-lark-inplace') as unknown as { channelSender: ReturnType<typeof createOfficialImSender> };
+    const extCaps = makeExtCaps({
+      dataRoot: ipRoot,
+      logger,
+      settingsNs: 'im-qqbot-lark-inplace',
+      sender: liveMgr.channelSender as never,
+      replyTarget: { scope: 'c2c', targetId: 'oc_ip_dm' },
+      scope: 'c2c',
+      peerId: 'oc_ip_dm',
+      actorOpenid: 'ou_ip_owner',
+      selfName: 'pager_ext',
+      owners: ['ou_ip_owner'],
+      kind: 'tools',
+    });
+    expect(extCaps.registerInteractionCard({ cardId: 'card_p1', buttonIds: ['next', 'done'] })).toBe(true);
+    const sendCardRes = await extCaps.sendCard('### 扩展第 1 页', {
+      content: {
+        rows: [{
+          buttons: [{
+            id: 'next',
+            render_data: { label: '下一页' },
+            action: { type: 1, permission: { type: 2 }, data: 'ext:pager_ext:card_p1:next' },
+          }],
+        }],
+      },
+    }, { cardId: 'card_p1' });
+    expect(sendCardRes.ok).toBe(true);
+    expect(sendCardRes.cardHandle).toMatch(/^ch_/);
+    const extCard = sentElements[sentElements.length - 1]!;
+    const extNextBtn = findButtons(extCard.element).find((b) => b.label.includes('下一页'))!;
+
+    // 4a. 扩展免记忆 ctx.updateCurrentCard 原地翻到第 2 页
+    emitBtn('oc_ip_dm', extCard.msgId, extNextBtn.id, 'ev_ext_next');
+    await new Promise((r) => setTimeout(r, 80));
+    const { readFileSync } = await import('node:fs');
+    const extRes1 = JSON.parse(readFileSync(extResultFile, 'utf8')) as { buttonId: string; messageId: string; res: { ok: boolean; mode: string } };
+    expect(extRes1.buttonId).toBe('next');
+    expect(extRes1.messageId).toBe(extCard.msgId);
+    expect(extRes1.res.ok).toBe(true);
+    expect(extRes1.res.mode).toBe('in-place');
+
+    // 4b. 跨会话安全隔离：另一聊天用同一个 cardId/cardHandle 尝试修改被拒（not-found）
+    const otherChatCaps = makeExtCaps({
+      dataRoot: ipRoot,
+      logger,
+      settingsNs: 'im-qqbot-lark-inplace',
+      sender: liveMgr.channelSender as never,
+      replyTarget: { scope: 'c2c', targetId: 'oc_other_chat' },
+      scope: 'c2c',
+      peerId: 'oc_other_chat',
+      actorOpenid: 'ou_other',
+      selfName: 'pager_ext',
+      owners: [],
+      kind: 'tools',
+    });
+    const crossTry = await otherChatCaps.updateCard(sendCardRes.cardHandle!, '非法跨聊改卡', undefined, { fallback: 'none' });
+    expect(crossTry.ok).toBe(false);
+    expect(crossTry.mode).toBe('not-found');
+
+    // 4c. uncertain 编辑异常 + fallback:'send' 严禁发新卡
+    const sentBeforeUncertain = sentElements.length;
+    nextEditMode = 'uncertain';
+    const uncRes = await extCaps.updateCard('card_p1', '不确定状态测试', undefined, { fallback: 'send' });
+    expect(uncRes.ok).toBe(false);
+    expect(uncRes.mode).toBe('uncertain');
+    expect(sentElements.length).toBe(sentBeforeUncertain);
+
+    // 4d. 明确编辑失败（超 maxEdits）+ fallback:'send' 自动降级发新卡并把 card_p1 别名迁到新卡
+    nextEditMode = 'fail';
+    const fbRes = await extCaps.updateCard('card_p1', '### 降级新卡', {
+      content: {
+        rows: [{
+          buttons: [{
+            id: 'done',
+            render_data: { label: '完成' },
+            action: { type: 1, permission: { type: 2 }, data: 'ext:pager_ext:card_p1:done' },
+          }],
+        }],
+      },
+    }, { fallback: 'send', cardId: 'card_p1' });
+    expect(fbRes.ok).toBe(true);
+    expect(fbRes.mode).toBe('fallback-send');
+    expect(fbRes.cardHandle).toBeDefined();
+    expect(fbRes.cardHandle).not.toBe(sendCardRes.cardHandle);
+    expect(sentElements.length).toBe(sentBeforeUncertain + 1);
+
+    // 别名已迁移到新卡：恢复编辑后直接用 card_p1 就能原地刷到新卡上！
+    nextEditMode = 'ok';
+    const afterMigrate = await extCaps.updateCard('card_p1', '### ✅ 别名迁移后原地刷卡成功', undefined, { fallback: 'none' });
+    expect(afterMigrate.ok).toBe(true);
+    expect(afterMigrate.mode).toBe('in-place');
+    expect(afterMigrate.messageId).toBe(fbRes.messageId);
 
     await handle.dispose();
   });

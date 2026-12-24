@@ -402,11 +402,13 @@ export class ModelSwitcherController {
   }
 
   /** 发模型选择卡片（某页）。返回给人看的摘要文本。 */
+  /** 发模型选择卡片(某页)。支持原地更新的平台翻页时直接改原卡，不支持的平台自动发新卡。 */
   async sendCard(
     target: Parameters<QQBotSender['sendMarkdownWithKeyboard']>[0],
     scope: 'group' | 'c2c',
     peerId: string,
     page = 0,
+    opts?: { updateCardRef?: string },
   ): Promise<string> {
     const current = this.manager.getEffectiveModel(scope, peerId);
     const models = await this.allModels();
@@ -448,8 +450,17 @@ export class ModelSwitcherController {
       '',
       '⚠️ 刚才的参数没匹配到任何已存在的模型，避免切到一个会报错的 id，所以改发这张卡。',
     ];
+    const content = lines.join('\n');
+    const kb = modelKeyboard(safePage, models, current);
     try {
-      await this.sender.sendMarkdownWithKeyboard(target, lines.join('\n'), modelKeyboard(safePage, models, current));
+      if (opts?.updateCardRef && this.sender.updateMarkdownCard && this.sender.supportsCardUpdate?.(target)) {
+        const res = await this.sender.updateMarkdownCard(opts.updateCardRef, target, content, kb, { fallback: 'send' });
+        if (res.updated) {
+          return `✅ 已更新模型切换卡片（第 ${safePage + 1}/${pages} 页）`;
+        }
+        return '⚠️ 卡片更新失败，请直接用 /bot-model provider/model 指定';
+      }
+      await this.sender.sendMarkdownWithKeyboard(target, content, kb);
       return `✅ 已发出模型切换卡片（第 ${safePage + 1}/${pages} 页）`;
     } catch (err) {
       this.logger.warn?.(`[model-switcher] 卡片发送失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -481,7 +492,7 @@ export class ModelSwitcherController {
     scope: 'group' | 'c2c',
     peerId: string,
     pick: PendingModelSwitch,
-    opts?: { sendDirectResult?: boolean; noEffortOptions?: boolean; effortStale?: boolean },
+    opts?: { sendDirectResult?: boolean; noEffortOptions?: boolean; effortStale?: boolean; updateCardRef?: string },
   ): Promise<string> {
     const peerKey = `${scope}:${peerId}`;
     const check = this.manager.willSwitchModelChangeSession?.(scope, peerId, {
@@ -530,7 +541,13 @@ export class ModelSwitcherController {
       effortStale: opts?.effortStale,
     });
     if (opts?.sendDirectResult) {
-      try { await this.sender.sendMarkdown(target, resultMsg); } catch { /* ignore */ }
+      try {
+        if (opts.updateCardRef && this.sender.updateMarkdownCard && this.sender.supportsCardUpdate?.(target)) {
+          await this.sender.updateMarkdownCard(opts.updateCardRef, target, resultMsg, undefined, { fallback: 'send' });
+        } else {
+          await this.sender.sendMarkdown(target, resultMsg);
+        }
+      } catch { /* ignore */ }
     }
     return resultMsg;
   }
@@ -543,7 +560,7 @@ export class ModelSwitcherController {
     crossProvider: boolean,
     current: { provider: string; model: string; effort?: string } | undefined,
     sourceSessionId: string,
-    opts?: { sendDirectResult?: boolean; noEffortOptions?: boolean; effortStale?: boolean },
+    opts?: { sendDirectResult?: boolean; noEffortOptions?: boolean; effortStale?: boolean; updateCardRef?: string },
   ): Promise<string> {
     const peerKey = `${scope}:${peerId}`;
     const seq = this.bumpSwitchSeq(peerKey);
@@ -559,7 +576,7 @@ export class ModelSwitcherController {
       ...(opts?.effortStale ? { effortStale: true } : {}),
     };
     this.pendingSessionSwitch.set(peerKey, entry);
-    return this.sendSessionSwitchCard(target, scope, peerId, entry, crossProvider, current, opts?.sendDirectResult);
+    return this.sendSessionSwitchCard(target, scope, peerId, entry, crossProvider, current, opts?.sendDirectResult, opts?.updateCardRef);
   }
 
   /** 发「是否换会话」选择卡片（触发换会话分支时弹出） */
@@ -571,6 +588,7 @@ export class ModelSwitcherController {
     crossProvider: boolean,
     current?: { provider: string; model: string; effort?: string },
     sendDirectResult?: boolean,
+    updateCardRef?: string,
   ): Promise<string> {
     const mk = (label: string, actionKey: string, style: number) => {
       const data = `${MSW_PREFIX}${entry.reqId}:${actionKey}`;
@@ -612,7 +630,16 @@ export class ModelSwitcherController {
       `- **全新空会话**：不带旧上下文开新档${archiveNote}`,
     ];
     try {
-      await this.sender.sendMarkdownWithKeyboard(target, lines.join('\n'), { content: { rows } });
+      const content = lines.join('\n');
+      const kb = { content: { rows } };
+      if (updateCardRef && this.sender.updateMarkdownCard && this.sender.supportsCardUpdate?.(target)) {
+        const res = await this.sender.updateMarkdownCard(updateCardRef, target, content, kb, { fallback: 'send' });
+        if (!res.updated) {
+          throw new Error(res.error || `卡片原地更新失败(${res.mode})`);
+        }
+        return '✅ 已更新为切换方式确认卡片（请选择是否新开会话）';
+      }
+      await this.sender.sendMarkdownWithKeyboard(target, content, kb);
       return '✅ 已发出切换方式确认卡片（请选择是否新开会话）';
     } catch (err) {
       this.logger.warn?.(`[model-switcher] 切换方式卡片发送失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -679,7 +706,7 @@ export class ModelSwitcherController {
     target: Parameters<QQBotSender['sendMarkdownWithKeyboard']>[0],
     scope: 'group' | 'c2c',
     peerId: string,
-    opts?: { sendDirectResult?: boolean },
+    opts?: { sendDirectResult?: boolean; updateCardRef?: string },
   ): Promise<string> {
     const peerKey = `${scope}:${peerId}`;
     const pending = this.pendingEffort.get(peerKey);
@@ -702,7 +729,7 @@ export class ModelSwitcherController {
         scope,
         peerId,
         { provider: pending.provider, model: pending.model, name: pending.name },
-        { sendDirectResult: opts?.sendDirectResult, noEffortOptions: true },
+        { sendDirectResult: opts?.sendDirectResult, noEffortOptions: true, updateCardRef: opts?.updateCardRef },
       );
     }
     const mk = (label: string, data: string, style: number) => ({
@@ -724,7 +751,14 @@ export class ModelSwitcherController {
       '点按钮立即应用；「默认(跳过)」= 用模型默认档（**不等于关闭思考**）。',
     ];
     try {
-      await this.sender.sendMarkdownWithKeyboard(target, lines.join(String.fromCharCode(10)), { content: { rows } });
+      const content = lines.join(String.fromCharCode(10));
+      const kb = { content: { rows } };
+      if (opts?.updateCardRef && this.sender.updateMarkdownCard && this.sender.supportsCardUpdate?.(target)) {
+        const res = await this.sender.updateMarkdownCard(opts.updateCardRef, target, content, kb, { fallback: 'send' });
+        if (res.updated) return '✅ 已更新为思考强度卡片';
+        return '⚠️ 强度卡片更新失败，可用 /model provider/model 手动切换';
+      }
+      await this.sender.sendMarkdownWithKeyboard(target, content, kb);
       return '✅ 已发出思考强度卡片';
     } catch (err) {
       this.logger.warn?.(`[model-switcher] 强度卡片发送失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -742,6 +776,7 @@ export class ModelSwitcherController {
   ): Promise<boolean> {
     const e = event as {
       type?: number;
+      message_id?: string;
       data?: { type?: number; resolved?: { button_data?: string } };
       group_member_openid?: string;
       user_openid?: string;
@@ -749,6 +784,14 @@ export class ModelSwitcherController {
     const itType = e?.type ?? e?.data?.type;
     if (itType !== undefined && itType !== 11) return false;
     const peerKey = `${scope}:${peerId}`;
+    const sourceCardRef = String(e.message_id || target?.msgId || '').trim() || undefined;
+    const replyOrUpdateCard = async (text: string): Promise<void> => {
+      if (sourceCardRef && this.sender.updateMarkdownCard && this.sender.supportsCardUpdate?.(target)) {
+        await this.sender.updateMarkdownCard(sourceCardRef, target, text, undefined, { fallback: 'send' });
+      } else {
+        await this.sender.sendMarkdown(target, text);
+      }
+    };
 
     // ── 第三步：是否换会话确认卡片（2026-12-17）──
     const swParsed = parseSessionSwitchButton(e.data?.resolved?.button_data);
@@ -786,7 +829,7 @@ export class ModelSwitcherController {
       }
       this.pendingSessionSwitch.delete(peerKey);
       if (swParsed.action === 'cancel') {
-        try { await this.sender.sendMarkdown(target, '❎ 已取消本次模型切换，保持当前会话不变。'); } catch { /* ignore */ }
+        try { await replyOrUpdateCard('❎ 已取消本次模型切换，保持当前会话不变。'); } catch { /* ignore */ }
         return true;
       }
       let applied: Awaited<ReturnType<SessionManager['setModelOverride']>>;
@@ -822,7 +865,7 @@ export class ModelSwitcherController {
       // ★ 2026-12-17（CodeRabbit Minor）：回执发送异常与切换提交结果分离，
       //   已成功提交的切换不因 QQ 回执发送失败而误标 ackCode=1 或追加“切换失败”误导文案。
       try {
-        await this.sender.sendMarkdown(target, msg);
+        await replyOrUpdateCard(msg);
       } catch (sendErr) {
         this.logger.warn?.(`[model-switcher] 切换已提交但回执发送失败: ${sendErr instanceof Error ? sendErr.message : String(sendErr)}`);
       }
@@ -850,7 +893,7 @@ export class ModelSwitcherController {
           const curRoute = this.manager.getEffectiveModel(scope, peerId);
           if (curRoute && curRoute.provider === pending.provider && curRoute.model === pending.model) {
             this.pendingEffort.delete(peerKey);
-            try { await this.sender.sendMarkdown(target, `ℹ️ 当前已经是 ${pending.name} 了，没有做任何改动。`); } catch { /* ignore */ }
+            try { await replyOrUpdateCard(`ℹ️ 当前已经是 ${pending.name} 了，没有做任何改动。`); } catch { /* ignore */ }
             return true;
           }
           this.pendingEffort.delete(peerKey);
@@ -859,7 +902,7 @@ export class ModelSwitcherController {
             scope,
             peerId,
             { provider: pending.provider, model: pending.model, name: pending.name },
-            { sendDirectResult: true },
+            { sendDirectResult: true, updateCardRef: sourceCardRef },
           );
           return true;
         }
@@ -880,7 +923,7 @@ export class ModelSwitcherController {
             scope,
             peerId,
             { provider: pending.provider, model: pending.model, name: pending.name },
-            { sendDirectResult: true, effortStale: true },
+            { sendDirectResult: true, effortStale: true, updateCardRef: sourceCardRef },
           );
           return true;
         }
@@ -895,7 +938,7 @@ export class ModelSwitcherController {
             effort,
             requestedEffort: effort,
           },
-          { sendDirectResult: true },
+          { sendDirectResult: true, updateCardRef: sourceCardRef },
         );
         return true;
       } catch (err) {
@@ -922,11 +965,11 @@ export class ModelSwitcherController {
       const pages = Math.max(1, Math.ceil(models.length / PER_PAGE));
 
       if (parsed === 'prev') {
-        await this.sendCard(target, scope, peerId, Math.max(0, pageOfData(e.data?.resolved?.button_data) - 1));
+        await this.sendCard(target, scope, peerId, Math.max(0, pageOfData(e.data?.resolved?.button_data) - 1), { updateCardRef: sourceCardRef });
         return true;
       }
       if (parsed === 'next') {
-        await this.sendCard(target, scope, peerId, Math.min(pageOfData(e.data?.resolved?.button_data) + 1, pages - 1));
+        await this.sendCard(target, scope, peerId, Math.min(pageOfData(e.data?.resolved?.button_data) + 1, pages - 1), { updateCardRef: sourceCardRef });
         return true;
       }
 
@@ -945,7 +988,7 @@ export class ModelSwitcherController {
         name: pick.name || pick.id,
         createdAt: Date.now(),
       });
-      await this.sendEffortCard(target, scope, peerId, { sendDirectResult: true });
+      await this.sendEffortCard(target, scope, peerId, { sendDirectResult: true, updateCardRef: sourceCardRef });
       return true;
     } catch (err) {
       setAckCode?.(1);

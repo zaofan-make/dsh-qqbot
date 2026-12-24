@@ -23,7 +23,7 @@ import type { ReplyTarget } from '@tencent-connect/qqbot-nodejs';
 import { diagWrite } from '../shared/diag.js';
 import { isUncertainNetworkError } from './ext-outbound.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
-import type { QQBotSender } from '../transport/outbound-buffer.js';
+import { extractCardRefFromSendResult, type QQBotSender } from '../transport/outbound-buffer.js';
 import type { SessionManager } from '../session/index.js';
 import type { SessionRecord } from '../session/types.js';
 import type { InteractionAckCode } from '../api/group-admin.js';
@@ -54,6 +54,8 @@ interface PendingApproval {
   record: SessionRecord;
   toolName?: string;
   reason?: string;
+  /** 发卡成功后记录的原地更新句柄（仅支持 cardUpdate 的渠道有效） */
+  cardRef?: string;
   deadlineAt: number;
   resolve: (outcome: ApprovalOutcome) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -157,11 +159,28 @@ export class QqApprovalController {
       code = Array.from({ length: 6 }, () => 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'[Math.floor(Math.random() * 36)]).join('');
     } while (this.pending.has(code));
 
+    let pendingRef!: PendingApproval;
     const outcome = new Promise<ApprovalOutcome>((resolve) => {
-      const timer = setTimeout(() => this.settle(code, 'rejected'), timeoutMs);
+      const timer = setTimeout(() => {
+        const timedOut = this.pending.get(code);
+        this.settle(code, 'rejected');
+        if (timedOut?.cardRef && this.sender.updateMarkdownCard && this.sender.supportsCardUpdate?.(timedOut.record.replyTarget)) {
+          const timeoutMd = [
+            '### ⏱ DSH 权限申请已超时',
+            '',
+            `工具：${timedOut.toolName || '未知工具'}`,
+            timedOut.reason ? `原因：${timedOut.reason}` : '',
+            `验证码：\`${code}\``,
+            '',
+            '已超时自动拒绝本次操作。',
+          ].filter(Boolean).join('\n');
+          void this.sender.updateMarkdownCard(timedOut.cardRef, timedOut.record.replyTarget, timeoutMd, undefined, { fallback: 'none' }).catch(() => undefined);
+        }
+      }, timeoutMs);
       const pending: PendingApproval = {
         record, toolName: tool, reason, deadlineAt, resolve, timer, signal: req.signal,
       };
+      pendingRef = pending;
       if (req.signal) {
         pending.onAbort = () => this.settle(code, 'cancelled');
         req.signal.addEventListener('abort', pending.onAbort, { once: true });
@@ -205,6 +224,8 @@ export class QqApprovalController {
         }
       }
       const sent = await this.sender.sendMarkdownWithKeyboard(record.replyTarget, prompt, kb);
+      const cardRef = extractCardRefFromSendResult(sent);
+      if (cardRef && pendingRef) pendingRef.cardRef = cardRef;
       if (sent !== undefined || ownerIds.length > 0) {
         // 有 keyboard 支持或明确成功 → 按钮模式
         this.logger.info(`QQ approval requested (button): code=${code} tool=${tool}`);
@@ -381,13 +402,33 @@ export class QqApprovalController {
     //   而这条回执属于"主动消息"，QQ 常回 `主动消息失败，无权限`（超出互动窗口 / 无主动推送权限），
     //   于是 rejection 无人接管 → 宿主 unhandledRejection guard → process.exit(1)。
     //   修法：发射即忘也必须挂 `.catch`（这条回执发不出去只是少一句提示，绝不能连累宿主）。
-    void this.sender
-      .sendMarkdown(replyTarget, outcome === 'allowed-once' ? '✅ 已允许本次操作。' : '❌ 已拒绝本次操作。')
-      .catch((err: unknown) => {
-        try {
-          this.logger?.warn?.(`[qq-approval] 回执发送失败(已忽略，不影响裁决): ${err instanceof Error ? err.message : String(err)}`);
-        } catch { /* ignore */ }
-      });
+    // 若发送器支持原地更新且记录了审批卡句柄，直接原地定格并撤掉按钮（防止飞书等平台 30 天内重复误点）；
+    // 不支持或无句柄时保持既有行为发送文本回执，同样挂 .catch 防 unhandledRejection。
+    const allowed = outcome === 'allowed-once';
+    if (pending.cardRef && this.sender.updateMarkdownCard && this.sender.supportsCardUpdate?.(replyTarget)) {
+      const settledMd = [
+        allowed ? '### ✅ DSH 权限申请已允许（仅本次）' : '### ❌ DSH 权限申请已拒绝',
+        '',
+        `工具：${pending.toolName || '未知工具'}`,
+        pending.reason ? `原因：${pending.reason}` : '',
+        `验证码：\`${code}\``,
+      ].filter(Boolean).join('\n');
+      void this.sender
+        .updateMarkdownCard(pending.cardRef, replyTarget, settledMd, undefined, { fallback: 'send' })
+        .catch((err: unknown) => {
+          try {
+            this.logger?.warn?.(`[qq-approval] 审批卡原地定格失败(已忽略，不影响裁决): ${err instanceof Error ? err.message : String(err)}`);
+          } catch { /* ignore */ }
+        });
+    } else {
+      void this.sender
+        .sendMarkdown(replyTarget, allowed ? '✅ 已允许本次操作。' : '❌ 已拒绝本次操作。')
+        .catch((err: unknown) => {
+          try {
+            this.logger?.warn?.(`[qq-approval] 回执发送失败(已忽略，不影响裁决): ${err instanceof Error ? err.message : String(err)}`);
+          } catch { /* ignore */ }
+        });
+    }
   }
 
   /** 结算: 清定时器/中止监听/pending 项并 resolve */

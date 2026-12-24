@@ -31,6 +31,49 @@ export interface StreamSessionLike {
   complete(): Promise<unknown>;
 }
 
+/** 卡片原地更新选项（支持编辑的平台如飞书原地刷卡，不支持的平台如 QQ 按 fallback 自动降级） */
+export interface UpdateMarkdownCardOptions {
+  /** 编辑不可用、未命中句柄或明确失败时是否自动降级发新卡（默认 `'none'`；翻页类建议 `'send'`） */
+  fallback?: 'send' | 'none';
+  /** 可选业务卡片 ID（用于扩展/控制器按 cardId 追踪，降级发新卡时自动把别名迁到新卡句柄） */
+  cardId?: string;
+  /** 可选取消信号 */
+  signal?: AbortSignal;
+}
+
+/** 卡片原地更新结构化结果 */
+export interface UpdateMarkdownCardResult {
+  updated: boolean;
+  mode: 'in-place' | 'fallback-send' | 'unsupported' | 'not-found' | 'failed' | 'uncertain';
+  cardHandle?: string;
+  messageId?: string;
+  error?: string;
+}
+
+/** 从 `sendMarkdownWithKeyboard` 返回值提取可用于原地更新的卡片引用（优先 `cardHandle`，其次 `messageId` / `id`） */
+export function extractCardRefFromSendResult(res: unknown): string | undefined {
+  if (!res || typeof res !== 'object') return undefined;
+  const r = res as {
+    cardHandle?: unknown;
+    messageId?: unknown;
+    id?: unknown;
+    message?: { id?: unknown };
+    handle?: { parts?: readonly { id?: unknown }[]; ids?: readonly unknown[]; id?: unknown };
+  };
+  for (const cand of [
+    r.cardHandle,
+    r.messageId,
+    r.id,
+    r.message?.id,
+    r.handle?.parts?.[0]?.id,
+    r.handle?.ids?.[0],
+    r.handle?.id,
+  ]) {
+    if (typeof cand === 'string' && cand.trim()) return cand.trim();
+  }
+  return undefined;
+}
+
 /** QQ Bot 发送接口 */
 export interface QQBotSender {
   sendMarkdown(target: ReplyTarget, content: string): Promise<unknown>;
@@ -53,6 +96,22 @@ export interface QQBotSender {
     content: string,
     keyboard: unknown,
   ): Promise<unknown>;
+  /**
+   * 原地更新已发送的交互卡片（仅支持 `cardUpdate` 的平台实现，如飞书 Card 2.0 / 未来 TG·Discord）。
+   * - `cardRef` 可传发卡返回的 `cardHandle`、平台 `messageId` 或已绑定的业务 `cardId`；
+   * - `keyboard` 省略或传 `undefined`/`null` 时更新为无按钮终态 Markdown 卡片（用于结算定格防误点）。
+   */
+  updateMarkdownCard?(
+    cardRef: string,
+    target: ReplyTarget,
+    content: string,
+    keyboard?: unknown,
+    opts?: UpdateMarkdownCardOptions,
+  ): Promise<UpdateMarkdownCardResult>;
+  /** 将扩展/业务侧自定义 `cardId` 别名绑定到已托管的卡片句柄（按会话作用域隔离） */
+  bindCardAlias?(alias: string, cardRef: string, target?: ReplyTarget): boolean;
+  /** 快速探测目标渠道当前是否支持卡片原地更新 */
+  supportsCardUpdate?(target?: ReplyTarget): boolean;
   /**
    * ★ 2026-12-19：发送带出站扩展装饰（`keyboard` / `suggest_prompt`）的消息。
    * 可选：未实现的旧 mock / 自定义 sender 自动回落 `sendMarkdownWithKeyboard` 或 `sendMarkdown`。

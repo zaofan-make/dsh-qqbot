@@ -116,7 +116,14 @@ export interface ImSendOptionsLike {
 
 export interface ImMessageHandleLike {
   /** cordis-plugin-im-core@5 / dsh-im 真实结构 */
-  parts?: readonly { id?: string }[];
+  bot?: string;
+  target?: unknown;
+  mode?: string;
+  parts?: readonly { id?: string; kind?: string; time?: number; [k: string]: unknown }[];
+  createdAt?: number;
+  edits?: number;
+  content?: unknown;
+  state?: unknown;
   /** 兼容旧版或测试桩 */
   ids?: readonly string[];
   id?: string;
@@ -172,6 +179,12 @@ export interface ImCoreBotLike {
   /** cordis-plugin-im-core@5 真实发送签名 */
   send?: (
     target: { chat: ImChatRefLike; referrer?: unknown },
+    content: SatoriFragmentLike,
+    options?: Record<string, unknown>,
+  ) => Promise<unknown>;
+  /** cordis-plugin-im-core@5 跨平台消息/卡片原地编辑签名（`strategy: 'in-place' | 'replace' | 'auto'`） */
+  edit?: (
+    handle: ImMessageHandleLike,
     content: SatoriFragmentLike,
     options?: Record<string, unknown>,
   ) => Promise<unknown>;
