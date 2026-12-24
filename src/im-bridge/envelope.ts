@@ -41,6 +41,15 @@ export function mapImChatScope(chatType: string | undefined, isDirect?: boolean)
   return 'group';
 }
 
+/** 从完整 `ImChatKey`（如 `lark:cli_xxx|oc_123`）中提取裸平台 ID */
+export function extractChatIdFromKey(chatKey: string | undefined): string | undefined {
+  const raw = String(chatKey ?? '').trim();
+  if (!raw) return undefined;
+  const sep = raw.indexOf('|');
+  const id = sep >= 0 ? raw.slice(sep + 1).trim() : raw;
+  return id || undefined;
+}
+
 const MEDIA_TAG_TO_KIND: Readonly<Record<string, InboundMediaItem['kind']>> = {
   img: 'image',
   image: 'image',
@@ -245,9 +254,25 @@ export function fromImMessageEvent(ev: ImMessageEventLike, botLabel?: string): I
   const selfId = String(ev.bot?.selfId ?? parsedBot.selfId ?? '').trim();
   const satoriId = normalizeSatoriBotId(rawSatoriId) || `${platform}:${selfId}`;
 
+  const rawChatType = String(msg.chat?.ref?.type ?? '').trim().toLowerCase();
+  const isThread = rawChatType === 'thread';
   const scope = mapImChatScope(msg.chat?.ref?.type);
   const peerId = String(msg.chat?.ref?.id ?? '').trim()
     || (msg.chat?.key?.includes('|') ? msg.chat.key.slice(msg.chat.key.indexOf('|') + 1) : msg.chat?.key ?? '');
+  const rawParentPeerId = isThread
+    ? (String(msg.chat?.ref?.parent?.id ?? '').trim() || extractChatIdFromKey(msg.chat?.parent))
+    : undefined;
+  const parentChatKey = isThread
+    ? (String(msg.chat?.parent ?? '').trim() || (rawParentPeerId ? `${satoriId}|${rawParentPeerId}` : undefined))
+    : undefined;
+  const parentPeerId = isThread ? (rawParentPeerId || extractChatIdFromKey(parentChatKey)) : undefined;
+  const parentChatName = isThread && typeof msg.chat?.ref?.parent?.name === 'string' && msg.chat.ref.parent.name.trim()
+    ? msg.chat.ref.parent.name.trim()
+    : undefined;
+  const rootMessageKey = isThread
+    ? (String(msg.chat?.rootMessage ?? '').trim()
+      || (msg.chat?.ref?.rootMessageId ? `${satoriId}|${String(msg.chat.ref.rootMessageId).trim()}` : undefined))
+    : undefined;
 
   const extracted = extractElements(msg.content, selfId);
   const rawText = typeof msg.text === 'string' && msg.text.length > 0 ? msg.text : extracted.text;
@@ -281,6 +306,10 @@ export function fromImMessageEvent(ev: ImMessageEventLike, botLabel?: string): I
     selfId,
     scope,
     peerId,
+    ...(isThread ? { isThread: true } : {}),
+    ...(parentChatKey ? { parentChatKey } : {}),
+    ...(parentPeerId ? { parentPeerId } : {}),
+    ...(rootMessageKey ? { rootMessageKey } : {}),
     messageId: String(msg.key ?? ''),
     senderId: String(msg.sender?.id ?? ''),
     ...(msg.sender?.name ? { senderName: msg.sender.name } : {}),
@@ -301,8 +330,11 @@ export function fromImMessageEvent(ev: ImMessageEventLike, botLabel?: string): I
       ...(msg.chat?.ref?.name ? { chatName: msg.chat.ref.name } : {}),
       ...(typeof msg.seq === 'number' ? { seq: msg.seq } : {}),
       ...(msg.referrer !== undefined ? { referrer: msg.referrer } : {}),
-      ...(msg.chat?.parent ? { parentChatKey: msg.chat.parent } : {}),
-      ...(msg.chat?.rootMessage ? { rootMessageKey: msg.chat.rootMessage } : {}),
+      ...(isThread ? { isThread: true } : {}),
+      ...(parentChatKey ? { parentChatKey } : {}),
+      ...(parentPeerId ? { parentPeerId } : {}),
+      ...(parentChatName ? { parentChatName } : {}),
+      ...(rootMessageKey ? { rootMessageKey } : {}),
       via: 'dsh-im',
     },
     raw: ev,
@@ -320,8 +352,17 @@ export function fromSatoriSession(session: SatoriSessionLike, botLabel?: string)
   const satoriId = normalizeSatoriBotId(rawBotId) || `${platform}:${selfId}`;
 
   const v5 = session.message && typeof session.message === 'object' ? session.message : undefined;
+  const isThread = String(v5?.chat?.type ?? '').trim().toLowerCase() === 'thread';
   const scope = mapImChatScope(v5?.chat?.type);
   const peerId = String(v5?.chat?.id ?? '').trim();
+  const parentPeerId = isThread ? (String(v5?.chat?.parent?.id ?? '').trim() || undefined) : undefined;
+  const parentChatKey = isThread && parentPeerId ? `${satoriId}|${parentPeerId}` : undefined;
+  const parentChatName = isThread && typeof v5?.chat?.parent?.name === 'string' && v5.chat.parent.name.trim()
+    ? v5.chat.parent.name.trim()
+    : undefined;
+  const rootMessageKey = isThread && v5?.chat?.rootMessageId
+    ? `${satoriId}|${String(v5.chat.rootMessageId).trim()}`
+    : undefined;
   const extracted = extractElements(v5?.content, selfId);
   const rawText = typeof v5?.text === 'string' && v5.text.length > 0 ? v5.text : extracted.text;
   const mentionsSelf = Boolean(v5?.mentions?.self || extracted.mentionsSelf);
@@ -357,6 +398,10 @@ export function fromSatoriSession(session: SatoriSessionLike, botLabel?: string)
     selfId,
     scope,
     peerId,
+    ...(isThread ? { isThread: true } : {}),
+    ...(parentChatKey ? { parentChatKey } : {}),
+    ...(parentPeerId ? { parentPeerId } : {}),
+    ...(rootMessageKey ? { rootMessageKey } : {}),
     messageId: messageKey,
     senderId: String(v5?.sender?.id ?? ''),
     ...(v5?.sender?.name ? { senderName: v5.sender.name } : {}),
@@ -378,6 +423,11 @@ export function fromSatoriSession(session: SatoriSessionLike, botLabel?: string)
       ...(v5?.chat?.type ? { chatType: v5.chat.type } : {}),
       ...(v5?.chat?.name ? { chatName: v5.chat.name } : {}),
       ...(referrer !== undefined ? { referrer } : {}),
+      ...(isThread ? { isThread: true } : {}),
+      ...(parentChatKey ? { parentChatKey } : {}),
+      ...(parentPeerId ? { parentPeerId } : {}),
+      ...(parentChatName ? { parentChatName } : {}),
+      ...(rootMessageKey ? { rootMessageKey } : {}),
       via: 'im-core',
     },
     raw: session,

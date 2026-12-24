@@ -157,6 +157,12 @@ export interface SessionKindInfo {
   platform?: string;
   /** 官方 IM 私聊对端真实用户 ID（当 `peerId` 为 `chat_id` 如飞书 `oc_xxx` 时，此处为对方 `ou_xxx`） */
   senderId?: string;
+  /** 官方 IM 话题线程标记（Thread-as-Chat，仅 isolated 模式） */
+  isThread?: boolean;
+  /** 话题所属父群 ID（如飞书 `oc_xxx`） */
+  parentPeerId?: string;
+  /** 话题所属父群名称（取不到为空串） */
+  parentName?: string;
   /** 仅 QQ 群聊：缓存的机器人群内状态（角色 / 管理员权限授权 / 收消息模式 / 主动推送开关） */
   botState?: BotGroupState;
 }
@@ -376,6 +382,16 @@ export function buildSessionKindHint(info: SessionKindInfo): string {
   const safeName = cleanHintName(info.name);
   if (isOfficial) {
     const platName = platformDisplayName(info.platform);
+    if (info.kind === 'group' && info.isThread) {
+      const safeParentName = cleanHintName(info.parentName);
+      const parentDesc = safeParentName
+        ? `父群「${safeParentName}」${info.parentPeerId ? `/${info.parentPeerId}` : ''}`
+        : (info.parentPeerId ? `父群=${info.parentPeerId}` : '父群未知');
+      const topicPart = safeName ? ` · 话题「${safeName}」` : '';
+      return `[当前会话] 渠道=${platName} 话题（${parentDesc}）${topicPart} · thread_id=${info.peerId}`
+        + NL
+        + '这是群内话题线程：上下文独立于主群，但发言同样会被群里成员看到。';
+    }
     if (info.kind === 'group') {
       const namePart = safeName ? `群名「${safeName}」` : '群名未取到';
       return `[当前会话] 渠道=${platName} 群聊 · ${namePart} · chat_id=${info.peerId}`

@@ -110,6 +110,14 @@ export interface SessionRecord {
   scope: ChatScope;
   peerId: string;
   senderId: string;
+  /** true = 官方 IM 话题线程子会话（DSH 0.4 Thread-as-Chat，仅 isolated 模式） */
+  isThread?: boolean;
+  /** 话题所属父群裸 ID（用于群守则/表情禁群/上下文提示继承） */
+  parentPeerId?: string;
+  /** 话题所属父群完整 chatKey */
+  parentChatKey?: string;
+  /** 话题锚定根消息 key */
+  rootMessageKey?: string;
   lastActivity: number;
   agentPreset?: string;
   /** 会话内最近一次真实入站(QQ 收到消息)时间戳; 定时注入/injectToPeer 不刷新 → 「适配主动」用它判最近 */

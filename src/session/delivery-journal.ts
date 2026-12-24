@@ -238,11 +238,12 @@ export function sanitizeReplyTarget(
     ? (rt.platformRef as Record<string, unknown>)
     : undefined;
   if (pref) {
-    const cleanPref: Record<string, string> = {};
-    for (const k of ['chatKey', 'chatType', 'messageKey', 'platform', 'via'] as const) {
+    const cleanPref: Record<string, string | boolean> = {};
+    for (const k of ['chatKey', 'chatType', 'messageKey', 'platform', 'via', 'parentChatKey', 'parentPeerId', 'parentChatName', 'rootMessageKey'] as const) {
       const v = typeof pref[k] === 'string' ? pref[k].trim() : '';
       if (v) cleanPref[k] = v;
     }
+    if (pref.isThread === true) cleanPref.isThread = true;
     if (Object.keys(cleanPref).length > 0) {
       out.platformRef = cleanPref as ReplyTarget['platformRef'];
     }

@@ -936,18 +936,27 @@ export function createOfficialNameResolver(opts: OfficialNameResolverOptions): O
 
   const enrichEnvelope = async (env: InboundEnvelope): Promise<InboundEnvelope> => {
     if (disposed) return env;
-    const chatKey = env.platformRef.chatKey;
-    const chatId = env.peerId;
+    const isThread = env.isThread === true || env.platformRef.isThread === true;
+    const parentChatKey = isThread ? (env.parentChatKey || env.platformRef.parentChatKey) : undefined;
+    const parentPeerId = isThread ? (env.parentPeerId || env.platformRef.parentPeerId) : undefined;
+    // 话题线程（如飞书 omt_xxx / TG Topic）拉成员与群名必须使用父群坐标（oc_xxx），否则平台接口报错
+    const chatKey = parentChatKey || env.platformRef.chatKey;
+    const chatId = parentPeerId || env.peerId;
     const gid = env.scope === 'group' ? chatId : undefined;
     const eventBot = (env.raw as ImMessageEventLike | undefined)?.bot;
     const provider = getOfficialNameProvider(env.platform || platform);
 
-    // 1. 免费收割：事件自带 senderName / chatName / quote.senderName / @mentions / 平台自定义收割
+    // 1. 免费收割：事件自带 senderName / chatName / parentChatName / quote.senderName / @mentions / 平台自定义收割
     const initSenderName = sanitizeResolvedName(env.senderName, env.senderId);
     if (initSenderName && env.senderId) rememberUserName(env.senderId, initSenderName);
 
-    const initChatName = sanitizeResolvedName(env.platformRef.chatName, chatId);
-    if (initChatName && gid) rememberChatName(chatId, initChatName);
+    const initParentName = isThread && parentPeerId
+      ? sanitizeResolvedName(env.platformRef.parentChatName, parentPeerId)
+      : undefined;
+    if (initParentName && parentPeerId) rememberChatName(parentPeerId, initParentName);
+
+    const initChatName = sanitizeResolvedName(env.platformRef.chatName, env.peerId);
+    if (initChatName && !isThread && gid) rememberChatName(chatId, initChatName);
 
     const initQuoteName = env.quote?.senderId
       ? sanitizeResolvedName(env.quote.senderName, env.quote.senderId)
@@ -967,7 +976,9 @@ export function createOfficialNameResolver(opts: OfficialNameResolverOptions): O
 
     // 2. 先查本地缓存（含按账号持久化缓存与只读历史台账兜底）
     let senderName = initSenderName ?? (env.senderId ? lookupUserName(env.senderId) : undefined);
-    let chatName = initChatName ?? (gid ? lookupChatName(chatId) : undefined);
+    let chatName = isThread
+      ? (initParentName ?? (gid ? lookupChatName(chatId) : undefined))
+      : (initChatName ?? (gid ? lookupChatName(chatId) : undefined));
     let quoteSenderName = initQuoteName ?? (env.quote?.senderId ? lookupUserName(env.quote.senderId) : undefined);
 
     const now = Date.now();
@@ -1038,15 +1049,24 @@ export function createOfficialNameResolver(opts: OfficialNameResolverOptions): O
     }
 
     const needUpdateSender = Boolean(senderName && senderName !== env.senderName);
-    const needUpdateChat = Boolean(chatName && chatName !== env.platformRef.chatName);
+    const needUpdateChat = Boolean(!isThread && chatName && chatName !== env.platformRef.chatName);
+    const needUpdateParentChat = Boolean(isThread && chatName && chatName !== env.platformRef.parentChatName);
     const needUpdateQuote = Boolean(env.quote && quoteSenderName && quoteSenderName !== env.quote.senderName);
 
-    if (!needUpdateSender && !needUpdateChat && !needUpdateQuote) return env;
+    if (!needUpdateSender && !needUpdateChat && !needUpdateParentChat && !needUpdateQuote) return env;
 
     return {
       ...env,
       ...(needUpdateSender ? { senderName } : {}),
-      ...(needUpdateChat ? { platformRef: { ...env.platformRef, chatName } } : {}),
+      ...(needUpdateChat || needUpdateParentChat
+        ? {
+            platformRef: {
+              ...env.platformRef,
+              ...(needUpdateChat ? { chatName } : {}),
+              ...(needUpdateParentChat ? { parentChatName: chatName } : {}),
+            },
+          }
+        : {}),
       ...(needUpdateQuote && env.quote ? { quote: { ...env.quote, senderName: quoteSenderName } } : {}),
     };
   };

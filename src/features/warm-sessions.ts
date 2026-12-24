@@ -60,13 +60,47 @@ export function parseSessionKey(key: string): { scope: 'group' | 'c2c'; peerId: 
   return { scope: m[1] as 'group' | 'c2c', peerId };
 }
 
-/** 读 model-prefs.json，列出已知的 QQ 会话（解析不出 scope 的跳过） */
-export function listKnownTargets(dataRoot: string): WarmTarget[] {
+/**
+ * 读取台账 `known-chats.jsonl` 中标记为 `isThread: true` 的会话集合（`scope:id`）。
+ * 临时楼中楼话题默认不占用启动预热（上限 12 个）配额，避免把主群挤出预热名单。
+ */
+export function loadKnownThreadKeys(dataRoot: string, stickerDir?: string): Set<string> {
+  const out = new Set<string>();
+  const candidates = [
+    ...(stickerDir ? [join(stickerDir, 'known-chats.jsonl')] : []),
+    join(dataRoot, '表情包', 'known-chats.jsonl'),
+    join(dataRoot, 'known-chats.jsonl'),
+  ];
+  for (const file of candidates) {
+    try {
+      const raw = readFileSync(file, 'utf8');
+      for (const line of raw.split('\n')) {
+        const t = line.trim();
+        if (!t) continue;
+        try {
+          const o = JSON.parse(t) as { scope?: string; id?: string; isThread?: boolean };
+          if (o?.isThread === true && (o.scope === 'group' || o.scope === 'c2c') && typeof o.id === 'string' && o.id.trim()) {
+            out.add(`${o.scope}:${o.id.trim()}`);
+          }
+        } catch { /* 坏行忽略 */ }
+      }
+      if (out.size > 0) break;
+    } catch { /* 文件不存在则试下一个候选 */ }
+  }
+  return out;
+}
+
+/** 读 model-prefs.json，列出已知的 QQ 会话（解析不出 scope 的跳过；默认排除 isThread 话题以免挤占预热配额） */
+export function listKnownTargets(
+  dataRoot: string,
+  opts?: { includeThreads?: boolean; stickerDir?: string },
+): WarmTarget[] {
   try {
     const raw = readFileSync(join(dataRoot, '.qqbot', 'model-prefs.json'), 'utf8');
     const prefs = JSON.parse(raw) as PrefsFile;
     const ids = prefs && prefs.sessionIds;
     if (!ids || typeof ids !== 'object') return [];
+    const threadKeys = opts?.includeThreads === true ? new Set<string>() : loadKnownThreadKeys(dataRoot, opts?.stickerDir);
     const out: WarmTarget[] = [];
     const seen = new Set<string>();
     for (const [key, sid] of Object.entries(ids)) {
@@ -74,6 +108,7 @@ export function listKnownTargets(dataRoot: string): WarmTarget[] {
       const p = parseSessionKey(key);
       if (!p) continue;
       const dedup = p.scope + ':' + p.peerId;
+      if (threadKeys.has(dedup)) continue;
       if (seen.has(dedup)) continue;
       seen.add(dedup);
       out.push({ scope: p.scope, peerId: p.peerId, sessionKey: String(key) });
@@ -93,16 +128,18 @@ export function listKnownTargets(dataRoot: string): WarmTarget[] {
  */
 export async function warmSessions(opts: {
   dataRoot: string;
+  stickerDir?: string;
+  includeThreads?: boolean;
   tag: string;
   maxSessions: number;
   logger?: Logger;
   getOrCreate: (scope: 'group' | 'c2c', peerId: string) => Promise<{ agentCtx?: unknown } | undefined>;
   register: (agentCtx: unknown, tag: string) => void;
 }): Promise<{ total: number; warmed: number; failed: number }> {
-  const { dataRoot, tag, maxSessions, logger, getOrCreate, register } = opts;
+  const { dataRoot, stickerDir, includeThreads, tag, maxSessions, logger, getOrCreate, register } = opts;
   const result = { total: 0, warmed: 0, failed: 0 };
   if (!tag) return result;
-  const all = listKnownTargets(dataRoot);
+  const all = listKnownTargets(dataRoot, { stickerDir, includeThreads });
   result.total = all.length;
   if (all.length === 0) return result;
   const limit = Math.max(0, Math.floor(maxSessions));

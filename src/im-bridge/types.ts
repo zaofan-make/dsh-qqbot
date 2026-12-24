@@ -35,6 +35,10 @@ export interface ImChatRefLike {
   id: string;
   type?: 'direct' | 'group' | 'channel' | 'thread' | string;
   name?: string;
+  /** 话题线程所属父群/父频道引用（DSH 0.4 Thread-as-Chat） */
+  parent?: ImChatRefLike;
+  /** 话题线程锚定的根消息平台 ID */
+  rootMessageId?: string;
 }
 
 export interface ImChatLike {
@@ -176,6 +180,11 @@ export interface ImCoreBotLike {
   /** 是否支持原地编辑消息或撤回分片（用于运行时能力探测） */
   editPayload?: (...args: unknown[]) => Promise<unknown>;
   deletePart?: (...args: unknown[]) => Promise<unknown>;
+  /** 话题线程打开能力（存在即表明该适配器支持 Thread-as-Chat） */
+  threadChat?: (parent: ImChatRefLike, rootMessageId: string) => ImChatRefLike | undefined;
+  /** 消息表情回应能力（存在即表明该适配器支持 reactions） */
+  addReaction?: (...args: unknown[]) => Promise<unknown>;
+  removeReaction?: (...args: unknown[]) => Promise<unknown>;
   /** cordis-plugin-im-core@5 真实发送签名 */
   send?: (
     target: { chat: ImChatRefLike; referrer?: unknown },
@@ -241,6 +250,19 @@ export interface ImButtonEventLike {
   readonly raw?: ImCoreButtonInteractionLike;
 }
 
+/** `dsh-im` 派发的 `im/reaction` 标准化表情回应事件（DSH 0.4.0+） */
+export interface ImReactionEventLike {
+  readonly id?: string;
+  readonly action: 'added' | 'removed';
+  readonly emoji: string;
+  readonly chat: ImChatLike;
+  readonly user: ImUserRefLike;
+  readonly bot?: ImCoreBotLike;
+  readonly message: ImMessageLike;
+  readonly session?: string;
+  readonly time?: number;
+}
+
 export interface ImMessageEventLike {
   readonly message: ImMessageLike;
   readonly source?: ImSourceConfigLike;
@@ -288,6 +310,8 @@ export interface ImServiceLike {
   chat?(key: string): ImChatLike | undefined;
   bot?(chat: string): ImCoreBotLike | undefined;
   members?(chat: string, cursor?: string, limit?: number, signal?: AbortSignal): Promise<ImMembersPageLike>;
+  /** DSH 0.4：基于父聊天与根消息打开/获取子话题聊天（不支持话题的平台返回 undefined） */
+  threadChat?(parent: string, rootMessage: string): Promise<ImChatLike | undefined>;
   status?(): { bots?: Array<{ id: string; platform: string; sid: string; status: number }> };
 }
 
@@ -385,6 +409,10 @@ export interface ChannelCapabilities {
   groupAdmin: boolean;
   recall: boolean;
   quoteTextNative: boolean;
+  /** 是否支持消息表情回应（im/reaction） */
+  reactions?: boolean;
+  /** 是否支持话题线程（Thread-as-Chat） */
+  threads?: boolean;
 }
 
 export interface InboundMediaItem {
@@ -408,7 +436,13 @@ export interface OfficialPlatformRef {
   chatName?: string;
   seq?: number;
   referrer?: unknown;
+  /** true = 话题线程聊天（DSH 0.4 Thread-as-Chat，仅 isolated 模式） */
+  isThread?: boolean;
   parentChatKey?: string;
+  /** 话题所属父群/父频道的裸平台 ID（用于权限/群规/名称/冷却继承） */
+  parentPeerId?: string;
+  /** 话题所属父群已解析名称（用于 `[当前会话]` 标注） */
+  parentChatName?: string;
   rootMessageKey?: string;
   via: 'dsh-im' | 'im-core';
   /** 由交互按钮回调触发时携带的按钮 ID 与动作类型 */
@@ -423,6 +457,14 @@ export interface InboundEnvelope {
   selfId: string;
   scope: ChatScope;
   peerId: string;
+  /** true = 话题线程子会话（仅 isolated 独立会话模式，下游按 parentPeerId 继承父群策略） */
+  isThread?: boolean;
+  /** 话题所属父群完整 chatKey（如 `lark:cli_xxx|oc_xxx`） */
+  parentChatKey?: string;
+  /** 话题所属父群裸 ID（如 `oc_xxx`） */
+  parentPeerId?: string;
+  /** 话题锚定根消息 key（如 `lark:cli_xxx|om_xxx`） */
+  rootMessageKey?: string;
   messageId: string;
   senderId: string;
   senderName?: string;

@@ -1183,6 +1183,11 @@ export interface ImQQBotConfig {
   };
   /** botplay 互动事件列表(运行时 live, 与 settings 同源) */
   botplayEvents: BotplayEventConfig[];
+  /**
+   * 官方 IM 表情回应快捷中断手势（默认 false，仅主人生效）：
+   * 开启后，主人在机器人当前活跃回合的消息上添加 ❌ / 🛑 / CROSSMARK 表情回应时，立即中断当前生成。
+   */
+  reactionStopGesture?: boolean;
 }
 
 const ConfigSchemaRaw: Schema<ImQQBotConfig> = Schema.object({
@@ -1321,6 +1326,7 @@ const ConfigSchemaRaw: Schema<ImQQBotConfig> = Schema.object({
   officialLabel: Schema.string().description('transport=official-im 时的官方机器人名称（展示用）'),
   officialImClaims: Schema.array(Schema.string()).default([]).description('通过官方 DSH IM 栈认领的机器人 satoriId 列表（如 lark:cli_xxx；默认空=关闭）'),
   officialImProvideSource: Schema.boolean().default(false).description('被认领的官方机器人处于受限模式时，是否补挂无 dispatch 的补充准入规则（默认关）'),
+  reactionStopGesture: Schema.boolean().default(false).description('官方 IM 表情回应中断手势(默认关): 开启后主人在当前活跃回合消息上点 ❌/🛑 可直接中断生成'),
 });
 
 /**

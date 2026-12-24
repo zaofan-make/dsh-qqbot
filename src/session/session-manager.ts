@@ -1734,8 +1734,28 @@ export class SessionManager {
       this.sessions.delete(key);
       existing = undefined;
     }
+    const applyThreadMeta = (rec: SessionRecord, rt: ReplyTarget | undefined): void => {
+      const pref = rt?.platformRef && typeof rt.platformRef === 'object'
+        ? (rt.platformRef as Record<string, unknown>)
+        : undefined;
+      if (!pref) return;
+      if (pref.isThread === true || pref.chatType === 'thread') {
+        rec.isThread = true;
+        if (typeof pref.parentPeerId === 'string' && pref.parentPeerId.trim()) {
+          rec.parentPeerId = pref.parentPeerId.trim();
+        }
+        if (typeof pref.parentChatKey === 'string' && pref.parentChatKey.trim()) {
+          rec.parentChatKey = pref.parentChatKey.trim();
+        }
+        if (typeof pref.rootMessageKey === 'string' && pref.rootMessageKey.trim()) {
+          rec.rootMessageKey = pref.rootMessageKey.trim();
+        }
+      }
+    };
+
     if (existing) {
       existing.replyTarget = replyTarget;
+      applyThreadMeta(existing, replyTarget);
       existing.lastActivity = Date.now();
       // 会话已存在且配置一致 → 指纹刷新为当前值(防止误判)
       try { this.modelResolver.setSessionCfg(key, { cwd: wantCwd }); } catch { /* ignore */ }
@@ -1920,6 +1940,7 @@ export class SessionManager {
       agentCtx: ownAgentCtx,
       channelToolsReady: (ownAgentCtx as unknown as { [k: symbol]: unknown } | undefined)?.[CTX_TOOLS_READY] === true,
     };
+    applyThreadMeta(record, replyTarget);
 
     // ★★ 4.2：**写回前先核对代次**（详见 entryEpoch 注释）。
     //   不一致 ⇒ 本次创建已过期：拆掉自己建的句柄，返回当前在册的那份（绝不覆盖）。
@@ -3755,13 +3776,25 @@ export class SessionManager {
         const sessionKeyForPrompt = String(
           recMemo?.sessionKey || (sidForPrompt ? this.sessionKeyOfSession(sidForPrompt) : '') || '',
         );
-        const sessionPromptEntry = sessionKeyForPrompt
+        let sessionPromptEntry = sessionKeyForPrompt
           ? getSessionPrompt(
               this.resolveDataRootSmart(),
               { appId: this.config.appId, ns },
               sessionKeyForPrompt,
             )
           : undefined;
+        // 话题线程子会话（isolated 模式）若自身未单独配群守则，自动继承父群的单会话守则
+        if ((!sessionPromptEntry || !sessionPromptEntry.enabled) && recMemo?.isThread && recMemo.parentPeerId) {
+          const parentPromptKey = this.sessionKey('group', recMemo.parentPeerId);
+          const parentEntry = getSessionPrompt(
+            this.resolveDataRootSmart(),
+            { appId: this.config.appId, ns },
+            parentPromptKey,
+          );
+          if (parentEntry && parentEntry.enabled) {
+            sessionPromptEntry = parentEntry;
+          }
+        }
         // ★ 2026-12-15 主人定（独立成块）：**追加模式**的单会话守则独立成块（照小传/智能压缩的写法），
         //   **只有覆盖模式**才替换群守则 body 里的全局守则。
         //   （composeRules 不再用于此处 —— 它会把 append 拼进全局守则 body，正是要拆掉的旧行为）
@@ -4362,6 +4395,23 @@ export class SessionManager {
               senderId: recMemo?.senderId,
             },
           );
+          if (recMemo?.isThread && info.kind === 'group') {
+            info.isThread = true;
+            if (recMemo.parentPeerId) {
+              info.parentPeerId = recMemo.parentPeerId;
+              const pref = recMemo.replyTarget?.platformRef as { parentChatName?: string } | undefined;
+              const parentCached = describeSessionKind(
+                dataRootOf(this.config),
+                kindBotId,
+                'group',
+                recMemo.parentPeerId,
+                undefined,
+                { platform: this.platform },
+              ).name;
+              const pName = String(pref?.parentChatName || parentCached || '').trim();
+              if (pName) info.parentName = pName;
+            }
+          }
           // 仅自研 QQ 群聊同步附带缓存的 bot_state（官方 QQ 账号无自研 appSecret，跳过 mediaApi）
           if (this.platform === 'qq' && (this.config as { transport?: string }).transport !== 'official-im' && info.kind === 'group') {
             const stateApi = this.mediaApi ?? this.groupAdmin;
@@ -4787,7 +4837,9 @@ export class SessionManager {
         const rawAllow = Array.isArray(acc.groupAllow) ? acc.groupAllow : [];
         const allow = rawAllow.map((x) => String(x ?? '').trim()).filter(Boolean);
         if (rawAllow.length === 0 || allow.includes('*')) return true;
-        return allow.includes(entry.peerId);
+        const pref = entry.replyTarget?.platformRef as { parentPeerId?: unknown } | undefined;
+        const parentPeerId = typeof pref?.parentPeerId === 'string' ? pref.parentPeerId.trim() : '';
+        return allow.includes(entry.peerId) || (Boolean(parentPeerId) && allow.includes(parentPeerId));
       }
       return true;
     };
