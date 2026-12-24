@@ -32,10 +32,16 @@ type PresetCardImpl = (
  *  实测 /preset 无参发卡失败/发到别的实例)。改为按 ns 注册表。 */
 const presetCardImpls = new Map<string, PresetCardImpl>();
 
-/** bootstrap 接线: 注入真实实现(按实例 ns) */
-export function setPresetCardImpl(ns: string, impl: PresetCardImpl | undefined): void {
-  if (impl) presetCardImpls.set(ns, impl);
-  else presetCardImpls.delete(ns);
+/** bootstrap / 官方 IM 桥接接线: 注入真实实现(按实例 ns)，返回精确反注册函数防热重载误清 */
+export function setPresetCardImpl(ns: string, impl: PresetCardImpl | undefined): () => void {
+  if (impl) {
+    presetCardImpls.set(ns, impl);
+    return () => {
+      if (presetCardImpls.get(ns) === impl) presetCardImpls.delete(ns);
+    };
+  }
+  presetCardImpls.delete(ns);
+  return () => {};
 }
 
 /** 命令层调用: 发预设选择卡片(带当前实例 ns) */
@@ -135,11 +141,11 @@ export class PresetSwitcherController {
     private readonly owners: () => string[] = () => [],
   ) {}
 
-  /** 点击者是否有权（名单为空 ⇒ 交给命令侧那套"去配置"提示，这里不额外拦） */
+  /** 点击者是否有权（白名单为空时 fail-closed 拒绝，与 model-switcher / commands/auth.ts 保持一致） */
   private clickerAllowed(ev: { group_member_openid?: string; user_openid?: string }): { ok: boolean; who: string } {
     const who = String(ev?.group_member_openid ?? ev?.user_openid ?? '').trim();
     const list = this.owners().map((x) => String(x ?? '').trim()).filter(Boolean);
-    if (list.length === 0) return { ok: true, who };
+    if (list.length === 0) return { ok: false, who };
     return { ok: !!who && list.includes(who), who };
   }
 

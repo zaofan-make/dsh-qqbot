@@ -29,6 +29,7 @@
  */
 import type { ReplyTarget } from '@tencent-connect/qqbot-nodejs';
 import { markTurnDispatched, healStuckTurn } from '../session/turn-activity.js';
+import { isUncertainNetworkError } from './ext-outbound.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { join } from 'node:path';
 import type { QQBotSender } from '../transport/outbound-buffer.js';
@@ -142,6 +143,8 @@ interface PendingGroup {
   onAbort?: () => void;
   /** 该批的问题项(后台档组装回执文案 / 超时回退要 question/header/intent) */
   items?: PendingItem[];
+  /** 建题时所属会话 ID 快照：后台提问若期间发生 /new 换档，迟到答案不污染继任新会话 */
+  originSessionId?: string;
   /**
    * 发起该批提问的会话记录(结构化类型, 后台档事后投递用)。
    * agent.inject = 回合内安全插入; agent.followup = 唤醒新回合。
@@ -631,6 +634,22 @@ export class QqUserQuestionsController {
   }
 
   /**
+   * 实时作答者权限校验（防 CWE-863 热撤权绕过）：
+   * - 对特殊授权题（approval intent）：每次结算（按钮 / `/答` / 裸文字）均实时复核当前 `adminOwners()`，
+   *   而非依赖发卡时的静态 `allowedIds` 快照；主人被热移除或白名单被清空时立即失效（fail-closed）；
+   * - 对普通非授权提问：沿用 `isAllowedDecider()`（完整保留抢答转移 `ownerId` 语义）。
+   */
+  private isDeciderAuthorized(item: PendingItem, senderId: string): boolean {
+    if (isApprovalIntent(item.intent)) {
+      const s = String(senderId ?? '').trim();
+      if (!s) return false;
+      const liveOwners = this.safeAdminOwners();
+      return liveOwners.includes(s);
+    }
+    return isAllowedDecider(item, senderId);
+  }
+
+  /**
    * 群成员昵称 → openid 解析器(2026-09-24 主人需求: 提问卡片支持"昵称匹配"指定收件人)。
    * 数据源 = 本地群成员台账 `{dataRoot}/表情包/group-members.jsonl`(在群里发过言/申请过入群的人);
    * 群聊之外、或台账里查不到 → 返回 undefined, 调用方按老逻辑回落(会话发起者)。
@@ -722,7 +741,10 @@ export class QqUserQuestionsController {
     const token = Math.random().toString(36).slice(2, 8);
     const peerKey = `${record.replyTarget.scope}:${record.replyTarget.targetId}`;
     const isC2C = record.replyTarget.scope === 'c2c';
-    const c2cPeer = String(record.replyTarget.targetId || record.senderId || '').trim();
+    // 飞书等官方 IM 私聊中 replyTarget.targetId 是聊天 ID（oc_xxx），真实用户 ID 是 record.senderId（ou_xxx）；
+    // QQ 私聊中两者相同。鉴权时优先取真实用户 ID，并兼容旧式 targetId 登记。
+    const c2cUser = String(record.senderId || record.replyTarget.targetId || '').trim();
+    const c2cTarget = String(record.replyTarget.targetId || '').trim();
 
     let owner = '';
     let allowedIds: Set<string> | undefined;
@@ -737,12 +759,17 @@ export class QqUserQuestionsController {
         this.logger.warn('[qq-questions] 收到 approval 授权题但未配置 groupAdmin.owners，为防越权审批已交回 Web 端（请在群聊/私聊分别发 /bot-me 获取 openid 填入白名单）');
         return next();
       }
-      if (isC2C && (!c2cPeer || !adminOwners.includes(c2cPeer))) {
+      // 若存在真实用户 ID（c2cUser），仅在 c2cUser 命中白名单时放行（防止白名单只含聊天 ID oc_xxx 时发出无法作答的死卡）；
+      // 仅当 senderId 缺失时才回落 c2cTarget 核对。
+      const c2cOwnerHit = c2cUser
+        ? adminOwners.includes(c2cUser)
+        : Boolean(c2cTarget && adminOwners.includes(c2cTarget));
+      if (isC2C && !c2cOwnerHit) {
         this.logger.warn('[qq-questions] 私聊对方不在 groupAdmin.owners 内（注意：私聊 user_openid 与群 member_openid 不同，可在私聊发 /bot-me 加入白名单），approval 授权题已交回 Web 端');
         return next();
       }
       allowedIds = new Set(adminOwners);
-      owner = isC2C ? c2cPeer : adminOwners[0]!;
+      owner = isC2C ? (c2cUser || c2cTarget || adminOwners[0]!) : adminOwners[0]!;
 
       // 可选档位 auto-session：仅当本回合由白名单主人参与（record.turnSenderId 在白名单内），且每题都是有效 approval，
       // 才自动回「本会话允许」（绝不回 Always allow 避免永久写盘；路人/后台唤醒一律安全降级回 blocking）。
@@ -788,6 +815,8 @@ export class QqUserQuestionsController {
     // 先注册 pending(防按钮回调/文字回复先于 Promise 建立到达)
     let resolver: (v: unknown) => void = () => undefined;
     const answer = new Promise<unknown>((resolve) => { resolver = resolve; });
+    const recSnap = record as unknown as { sessionId?: string; agent?: { session?: { id?: string } } };
+    const originSessionId = String(recSnap.sessionId ?? recSnap.agent?.session?.id ?? '').trim() || undefined;
     const group: PendingGroup = {
       qids: parsed.map((q) => q.qid),
       answers: new Map(),
@@ -797,6 +826,7 @@ export class QqUserQuestionsController {
       signal: req.signal,
       isAsync,
       record: record as unknown as PendingGroup['record'],
+      originSessionId,
     };
     if (req.signal) {
       group.onAbort = () => this.finishGroup(group, 'abort');
@@ -830,8 +860,14 @@ export class QqUserQuestionsController {
         anyDelivered = true;
         this.logger.info(`QQ question sent: qid=${item.qid} opts=${item.opts.length} (${item.index}/${item.total})${item.intent ? ` intent=${item.intent.kind}` : ''}`);
       } catch (err) {
+        if (isUncertainNetworkError(err)) {
+          // 投递结果不确定（原卡片可能已送达平台）：记为已投递，不再补发重复纯文本或交回 Web 制造双界面
+          anyDelivered = true;
+          this.logger.warn(`QQ question card delivery uncertain (keeping pending without text resend): qid=${item.qid} err=${err instanceof Error ? err.message : String(err)}`);
+          continue;
+        }
         this.logger.warn(`QQ question card failed: ${err instanceof Error ? err.message : String(err)}`);
-        // 卡片不可用 → 发纯文字选项清单; **保留 pending**(文字兜底能收答案)
+        // 卡片明确失败 → 发纯文字选项清单; **保留 pending**(文字兜底能收答案)
         try {
           await this.sender.sendMarkdown(record.replyTarget, promptOf(item, timeoutMs, false));
           anyDelivered = true;
@@ -871,11 +907,13 @@ export class QqUserQuestionsController {
    * @returns true = 消息已被提问逻辑消费(调用方不要再派发给 agent)
    */
   async handleInbound(
-    msg: { kind?: string; senderId?: string; content?: string; groupOpenid?: string },
+    msg: { kind?: string; peerId?: string; senderId?: string; content?: string; groupOpenid?: string },
     replyTarget: ReplyTarget,
   ): Promise<boolean> {
     const scope: 'c2c' | 'group' = msg.kind === 'group' ? 'group' : 'c2c';
-    const peerId = scope === 'group' ? (msg.groupOpenid ?? msg.senderId ?? '') : (msg.senderId ?? '');
+    const peerId = scope === 'group'
+      ? (msg.groupOpenid ?? msg.senderId ?? '')
+      : ((msg as { peerId?: string }).peerId ?? replyTarget.targetId ?? msg.senderId ?? '');
     const peerKey = `${scope}:${peerId}`;
     const text = String(msg.content ?? '').trim();
     if (text === '' || text.startsWith('/')) return false;
@@ -887,8 +925,8 @@ export class QqUserQuestionsController {
     const sender = String(msg.senderId ?? '');
     const { target, body } = selectTargetItem(items, text);
     if (!target || body === '') return false;
-    // 只认目标卡片有权作答的人(approval 仅认允许审批者; 普通题认 ownerId)
-    if (!isAllowedDecider(target, sender)) return false;
+    // 只认目标卡片有权作答的人(approval 实时复核当前主人白名单; 普通题认 ownerId)
+    if (!this.isDeciderAuthorized(target, sender)) return false;
 
     const parsedAnswer = parseQuestionAnswer(body, target);
     if (!parsedAnswer) return false;
@@ -933,8 +971,8 @@ export class QqUserQuestionsController {
     }
     if (!target) return { ok: false, msg: '当前没有待回答的提问。' };
 
-    // 只认目标卡片有权作答的人(approval 仅认主人白名单; 普通题认 ownerId)
-    if (!isAllowedDecider(target, sender)) {
+    // 只认目标卡片有权作答的人(approval 实时复核当前主人白名单; 普通题认 ownerId)
+    if (!this.isDeciderAuthorized(target, sender)) {
       return { ok: false, msg: isApprovalIntent(target.intent) ? '这项操作授权仅限主人审批哦~' : '这个问题不是问你的哦~' };
     }
 
@@ -1070,8 +1108,8 @@ export class QqUserQuestionsController {
       return false;
     }
 
-    // 防别人代答: approval 仅认主人白名单 allowedIds; 普通题认当前 ownerId（可能已被抢答改写）
-    if (!isAllowedDecider(item, presser)) {
+    // 防别人代答: approval 实时复核当前主人白名单; 普通题认当前 ownerId（可能已被抢答改写）
+    if (!this.isDeciderAuthorized(item, presser)) {
       onAckCode?.(4);
       const denyTip = isApprovalIntent(item.intent) ? '这项操作授权仅限主人审批哦~' : '这个问题不是问你的哦~';
       try { this.sender.sendMarkdown(replyTarget, denyTip).catch(() => undefined); } catch { /* ignore */ }
@@ -1183,6 +1221,18 @@ export class QqUserQuestionsController {
   private deliverAnswers(group: PendingGroup): void {
     const rec = group.record;
     if (!rec) return;
+    // 防换档串话：后台提问发问后若该聊天已切到新会话（sessionId 变化），放弃向继任新会话注入旧题答案
+    const curRec = rec as unknown as { sessionId?: string; agent?: { session?: { id?: string } } };
+    const curSessionId = String(curRec.sessionId ?? curRec.agent?.session?.id ?? '').trim();
+    if (group.originSessionId && curSessionId && curSessionId !== group.originSessionId) {
+      this.logger.info(
+        `[qq-questions] 跳过后台答案投递: 会话已切换 (${group.originSessionId.slice(0, 8)}… -> ${curSessionId.slice(0, 8)}…)`,
+      );
+      if (rec.replyTarget) {
+        void this.receipt(rec.replyTarget, 'ℹ️ 原提问所属会话已切换，本次回答未写入新会话。');
+      }
+      return;
+    }
     const qOf = (qid: string, i: number): string => {
       const it = (group.items ?? []).find((x) => x.qid === qid);
       return String(it?.header || it?.question || `问题${i + 1}`);
@@ -1296,9 +1346,15 @@ export class QqUserQuestionsController {
 // ── 按实例(ns)注册的提问控制器注册表 —— Web 提问浮层(settings-host 同源路由)经此读写 ──
 const questionControllers = new Map<string, QqUserQuestionsController>();
 
-export function registerQuestionController(ns: string, c: QqUserQuestionsController | undefined): void {
-  if (c) questionControllers.set(ns, c);
-  else questionControllers.delete(ns);
+export function registerQuestionController(ns: string, c: QqUserQuestionsController | undefined): () => void {
+  if (c) {
+    questionControllers.set(ns, c);
+    return () => {
+      if (questionControllers.get(ns) === c) questionControllers.delete(ns);
+    };
+  }
+  questionControllers.delete(ns);
+  return () => {};
 }
 
 /** 汇总所有实例的待办提问 */
