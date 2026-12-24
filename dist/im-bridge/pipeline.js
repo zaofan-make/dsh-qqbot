@@ -555,8 +555,23 @@ export function createOfficialImPipeline(opts) {
                     const receiptStore = getCommandReceiptStore(dataRootOf(config));
                     let finalReason = 'command:new';
                     let committedOk = false;
-                    const { reply, replayed } = await receiptStore.run(receiptKey, async () => {
-                        const newOut = await manager.startNewSession(env.scope, env.peerId, false, undefined, { replyTarget, senderId: env.senderId });
+                    const newTimeoutMs = Math.max(1000, Number(process.env.QQBOT_FORK_TIMEOUT_MS) || 25_000);
+                    const { reply, replayed, pending } = await receiptStore.run(receiptKey, async () => {
+                        let timer;
+                        const newOut = await Promise.race([
+                            manager.startNewSession(env.scope, env.peerId, false, undefined, { replyTarget, senderId: env.senderId }),
+                            new Promise((resolve) => {
+                                timer = setTimeout(() => resolve('timeout'), newTimeoutMs);
+                                timer.unref?.();
+                            }),
+                        ]).finally(() => {
+                            if (timer !== undefined)
+                                clearTimeout(timer);
+                        });
+                        if (newOut === 'timeout') {
+                            finalReason = 'command:new-timeout';
+                            return '开新会话等待超时（宿主可能卡住；若后台稍后完成仍可能生效，请稍候发 `/status` 确认或直接重试）。';
+                        }
                         if (newOut === 'failed') {
                             finalReason = 'command:new-failed';
                             return `❌ 开启新会话失败：${manager.lastCreateError || '请稍后重试'}`;
@@ -569,11 +584,14 @@ export function createOfficialImPipeline(opts) {
                         const nextSid = manager.getActiveSessionId(env.scope, env.peerId) ?? '';
                         return `已为当前${pLabel}${env.scope === 'c2c' ? '私聊' : '群聊'}开启全新会话${nextSid ? `（\`${nextSid}\`）` : ''}。\n其他群/私聊与官方会话均不受影响。`;
                     }, { shouldCommit: (text) => text.startsWith('已为当前') });
-                    if (committedOk || (replayed && reply.startsWith('已为当前'))) {
+                    if (committedOk || (replayed && !pending && reply.startsWith('已为当前'))) {
                         state.committed = true;
                     }
                     await sender.sendMarkdown(replyTarget, reply);
-                    outcome = { handled: true, reason: replayed ? 'command:new-replayed' : finalReason };
+                    outcome = {
+                        handled: true,
+                        reason: pending ? 'command:new-pending' : (replayed ? 'command:new-replayed' : finalReason),
+                    };
                     return;
                 }
                 // 9d. /stop / /bot-stop：中止当前生成回合（仅当回合活跃/在途时才调 cancel）

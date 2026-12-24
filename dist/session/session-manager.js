@@ -4801,6 +4801,8 @@ export class SessionManager {
     async remove(scope, peerId) {
         const key = this.sessionKey(scope, peerId);
         const prevSid = String(this.sessions.get(key)?.sessionId ?? this.currentSessionId(key) ?? '');
+        // 同步推进 sessionEpoch 与 lifecycleGate：确保在途 getOrCreate 恢复旧档时命中过期守卫，绝不覆盖新随机 ID
+        this.bumpEpoch(key);
         this.lifecycleGate.bumpResetGen(key, prevSid || undefined);
         // 重置时必须持久化一个全新的随机 sessionId：若仅 clearSessionId，下次入站会按默认公式
         // 重新派生出刚被退役的 prevSid，导致后续消息全部被 isSessionRetired 永久拒收！

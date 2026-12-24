@@ -115,7 +115,7 @@ export class CommandReceiptStore {
     key: string | undefined,
     exec: () => Promise<string> | string,
     opts?: { shouldCommit?: (reply: string) => boolean },
-  ): Promise<{ reply: string; replayed: boolean }> {
+  ): Promise<{ reply: string; replayed: boolean; pending?: boolean }> {
     const k = String(key ?? '').trim();
     if (!k) {
       return { reply: await exec(), replayed: false };
@@ -139,7 +139,7 @@ export class CommandReceiptStore {
         this.records.delete(k);
       } else if (existing.status === 'pending') {
         if (now - existing.startedAt < this.pendingCrashTimeoutMs) {
-          return { reply: '⏳ 该命令正在处理中，请稍候…', replayed: true };
+          return { reply: '⏳ 该命令正在处理中，请稍候…', replayed: true, pending: true };
         }
         // 超过 30 秒且无同进程 inflight：视为上次进程崩溃遗留，清除后允许安全重执行
         this.records.delete(k);

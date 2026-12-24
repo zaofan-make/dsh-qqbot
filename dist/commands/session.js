@@ -89,7 +89,7 @@ export function resetCommand({ manager, config }) {
                 // 状态清除与 sessionId 轮换在 manager.remove 头部同步完成；对异步 handle.dispose 设置上限，防宿主清理挂死导致命令无回执
                 let timer;
                 await Promise.race([
-                    manager.remove(scope, peerId),
+                    manager.remove(scope, peerId).catch(() => { }),
                     new Promise((resolve) => {
                         timer = setTimeout(resolve, RESET_DISPOSE_WAIT_MS);
                         timer.unref?.();

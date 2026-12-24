@@ -193,10 +193,11 @@ async function addToArchived(
   opts?: { stopActivity?: boolean },
 ): Promise<boolean> {
   // 优先走官方公开方法：直接交由宿主串行队列保证幂等、自动摘除置顶并派发 workspace/session-archived；
-  // 仅当旧会话归本插件自有（stopActivity !== false）时才传 stopActivity: true，绝不因群友 /new 强停外部 Web 会话活动。
+  // stopActivity 改为显式 opt-in（默认 false）：只有确认旧会话归本插件自有（非 adopted、非无记录跨账号兼容轮换）
+  // 才传 stopActivity: true，绝不因群友 /new 强停外部 Web 会话或其他账号的活动会话。
   if (typeof registry.archiveSession === 'function') {
     const hadBefore = hasReadableArchivedList(registry) ? readArchived(registry).includes(sessionId) : false;
-    const stopActivity = opts?.stopActivity !== false;
+    const stopActivity = opts?.stopActivity === true;
     await registry.archiveSession(sessionId, stopActivity ? { stopActivity: true } : {});
     return !hadBefore;
   }

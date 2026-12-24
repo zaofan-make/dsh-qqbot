@@ -41,6 +41,7 @@ export declare class CommandReceiptStore {
     }): Promise<{
         reply: string;
         replayed: boolean;
+        pending?: boolean;
     }>;
 }
 /** 按账号数据根目录获取（或创建）持久化的命令幂等回执存储单例 */

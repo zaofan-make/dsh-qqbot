@@ -82,7 +82,7 @@ describe('Phase 1 (2.0.2) 官方 IM 会话可靠性模式回归', () => {
       expect(rec3.adopted).toBe(false);
       expect(createMock).toHaveBeenCalledTimes(1);
 
-      // 3. /bot-reset (remove) 退役旧派生 ID 后会持久化新随机 ID，后续入站不会撞上已退役旧 ID 被永久拒收
+      // 3. /bot-reset (remove) 退役旧派生 ID 后持久化新随机 ID，并推进 sessionEpoch 使在途恢复失效
       const beforeResetSid = rec3.sessionId;
       await manager.remove('c2c', 'u1');
       expect(manager.isSessionRetired(beforeResetSid)).toBe(true);
@@ -91,6 +91,30 @@ describe('Phase 1 (2.0.2) 官方 IM 会话可靠性模式回归', () => {
       expect(rec4.sessionId).not.toBe(beforeResetSid);
       expect(manager.isSessionRetired(rec4.sessionId)).toBe(false);
       expect(manager.isSessionCurrent('c2c', 'u1', genAfterReset, rec4.sessionId)).toBe(true);
+
+      // 3b. 无内存记录的在途 getOrCreate 正在 await create/resume 时触发 remove() → 晚到的旧恢复必须被 sessionEpoch 丢弃，绝不覆写新档
+      let resolveSlowCreate!: (h: DshAgentHandle) => void;
+      const slowOldAgent = makeFakeAgent('slow-old');
+      const slowDispose = vi.fn(async () => {});
+      createMock.mockImplementationOnce(async ({ sessionId }: { sessionId: string }) => {
+        slowOldAgent.id = sessionId;
+        (slowOldAgent.session as unknown as { id: string }).id = sessionId;
+        return await new Promise<DshAgentHandle>((r) => { resolveSlowCreate = r; });
+      });
+      const inflightCreate = manager.getOrCreate('group', 'g-race', 'u1', { scope: 'group', targetId: 'g-race' });
+      await Promise.resolve();
+      await manager.remove('group', 'g-race');
+      resolveSlowCreate({ agent: slowOldAgent, dispose: slowDispose });
+      const recAfterRace = await inflightCreate;
+      expect(slowDispose).toHaveBeenCalledTimes(1);
+      // 旧恢复已被 sessionEpoch 拦截丢弃，绝不把已退役旧 ID 写回记录，而是自动切到新轮换的未退役会话
+      expect(manager.isSessionRetired(slowOldAgent.id)).toBe(true);
+      expect(recAfterRace.sessionId).not.toBe(slowOldAgent.id);
+      expect(manager.isSessionRetired(recAfterRace.sessionId)).toBe(false);
+      // 随后新消息复用该全新未退役会话也完全正常
+      const recFresh = await manager.getOrCreate('group', 'g-race', 'u1', { scope: 'group', targetId: 'g-race' });
+      expect(recFresh.sessionId).toBe(recAfterRace.sessionId);
+      expect(manager.isSessionRetired(recFresh.sessionId)).toBe(false);
 
       // 4. 插件卸载 disposeAll：对 adopted 记录绝不 cancel，对自有记录正常 cancel
       const sid2 = deriveSessionIdFromKey('qqbot:bot-adopt:group:g2');
@@ -362,6 +386,7 @@ describe('Phase 1 (2.0.2) 官方 IM 会话可靠性模式回归', () => {
       nowMs += 5_000;
       const rPending = await store3.run('bot|group:g1|new|ev_crash', async () => 'recovered');
       expect(rPending.replayed).toBe(true);
+      expect(rPending.pending).toBe(true);
       expect(rPending.reply).toContain('处理中');
 
       nowMs += 31_000;

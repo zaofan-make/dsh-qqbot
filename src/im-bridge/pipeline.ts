@@ -664,16 +664,30 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
           const receiptStore = getCommandReceiptStore(dataRootOf(config));
           let finalReason = 'command:new';
           let committedOk = false;
-          const { reply, replayed } = await receiptStore.run(
+          const newTimeoutMs = Math.max(1000, Number(process.env.QQBOT_FORK_TIMEOUT_MS) || 25_000);
+          const { reply, replayed, pending } = await receiptStore.run(
             receiptKey,
             async () => {
-              const newOut = await manager.startNewSession(
-                env.scope,
-                env.peerId,
-                false,
-                undefined,
-                { replyTarget, senderId: env.senderId },
-              );
+              let timer: ReturnType<typeof setTimeout> | undefined;
+              const newOut = await Promise.race([
+                manager.startNewSession(
+                  env.scope,
+                  env.peerId,
+                  false,
+                  undefined,
+                  { replyTarget, senderId: env.senderId },
+                ),
+                new Promise<'timeout'>((resolve) => {
+                  timer = setTimeout(() => resolve('timeout'), newTimeoutMs);
+                  timer.unref?.();
+                }),
+              ]).finally(() => {
+                if (timer !== undefined) clearTimeout(timer);
+              });
+              if (newOut === 'timeout') {
+                finalReason = 'command:new-timeout';
+                return '开新会话等待超时（宿主可能卡住；若后台稍后完成仍可能生效，请稍候发 `/status` 确认或直接重试）。';
+              }
               if (newOut === 'failed') {
                 finalReason = 'command:new-failed';
                 return `❌ 开启新会话失败：${manager.lastCreateError || '请稍后重试'}`;
@@ -688,11 +702,14 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
             },
             { shouldCommit: (text) => text.startsWith('已为当前') },
           );
-          if (committedOk || (replayed && reply.startsWith('已为当前'))) {
+          if (committedOk || (replayed && !pending && reply.startsWith('已为当前'))) {
             state.committed = true;
           }
           await sender.sendMarkdown(replyTarget, reply);
-          outcome = { handled: true, reason: replayed ? 'command:new-replayed' : finalReason };
+          outcome = {
+            handled: true,
+            reason: pending ? 'command:new-pending' : (replayed ? 'command:new-replayed' : finalReason),
+          };
           return;
         }
 

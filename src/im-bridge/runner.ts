@@ -430,6 +430,10 @@ export class ClaimedBotRuntime {
             }
           }
           result = await this.pipeline.dispatch(env, state);
+          // 崩溃遗留的未到期 pending 回执不能锁死 seenMessages，释放后才允许 30s 到期重投进入恢复分支
+          if (result.reason === 'command:new-pending') {
+            this.unmarkSeen(env.messageId);
+          }
         } catch (err) {
           // 仅在副作用确定未提交且非不确定投递错误时撤回去重；不确定投递视为可能已提交，保留去重防双发
           if (!state.committed && !isUncertainNetworkError(err)) {

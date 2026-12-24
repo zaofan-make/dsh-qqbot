@@ -662,6 +662,12 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
     catch (err) {
         logger.debug(`ensureGroupRules error: ${err instanceof Error ? err.message : String(err)}`);
     }
+    // ── 先校验重置代次再取出共享暂存队列：若在 getOrCreate/工具装配期间发生了 /new，直接拒收旧任务，
+    //    绝不把换档后新会话刚收到的静默摘要偷走丢弃 ──
+    if (currentPeerResetGen(_pendingDr, _pendingPeerKey) !== _genBeforeCreate) {
+        setInboundResult(false, 'session-reset');
+        return;
+    }
     // ── 取出先前静默未写入暂存（nothink 冷会话 / append 失败暂存；QQ 与官方 IM 共用，统一注入最终合并后的 agentBody） ──
     const _takenSilent = takePendingSilent(_pendingDr, _pendingPeerKey);
     if (_takenSilent.lines.length > 0) {
@@ -676,6 +682,12 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
             return;
         _silentSettled = true;
         restorePendingSilent(_pendingDr, _pendingPeerKey, _takenSilent.lines, _takenSilent.gen);
+    };
+    /** 仅当取出的暂存属于旧代次时结清丢弃；若仍属当前代次，交给 finally 归还，不丢新会话暂存 */
+    const _settleStalePendingSilent = () => {
+        if (_takenSilent.gen !== currentPeerResetGen(_pendingDr, _pendingPeerKey)) {
+            _commitPendingSilent();
+        }
     };
     const _lifecycleGenAfterCreate = typeof manager.getLifecycleGen === 'function'
         ? manager.getLifecycleGen(scope, peerId)
@@ -1288,7 +1300,7 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
                                     catch { /* 超时继续追加 */ }
                                 }
                                 if (_isStaleAfterReset()) {
-                                    _commitPendingSilent();
+                                    _settleStalePendingSilent();
                                     setInboundResult(false, 'session-reset');
                                     return;
                                 }
@@ -1524,7 +1536,7 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
                         catch { /* 超时/异常放弃写回 */ }
                     }
                     if (_isStaleAfterReset()) {
-                        _commitPendingSilent();
+                        _settleStalePendingSilent();
                         setInboundResult(false, 'session-reset');
                         return;
                     }
@@ -1631,7 +1643,7 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
                 record.turnSenderId = segOwnerOpenid;
             }
             if (_isStaleAfterReset()) {
-                _commitPendingSilent();
+                _settleStalePendingSilent();
                 setInboundResult(false, 'session-reset');
                 return;
             }
@@ -1677,7 +1689,7 @@ export async function handleInbound(rawMsg, manager, config, logger, state) {
             record.panelTurnAuthorized = panelAuth || (hasPanelLeaseLive() && (startByOwner || segmentHasRecentOwner(segMain)));
         }
         if (_isStaleAfterReset()) {
-            _commitPendingSilent();
+            _settleStalePendingSilent();
             setInboundResult(false, 'session-reset');
             return;
         }

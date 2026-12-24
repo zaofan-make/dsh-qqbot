@@ -104,12 +104,16 @@ it('DSH 0.4.0：archiveSessionDurably 与 unarchiveSession 优先调用官方公
   expect(await archiveSessionDurably(ctx, 's-old', logger)).toBe(false);
   expect(archived).toEqual(['s-old']);
 
-  // 2. 新会话归档 → 调用官方 archiveSession(id, { stopActivity: true })，不触碰内部 setState
+  // 2. 新会话归档（默认 opt-in stopActivity: false，不强停未知归属/外部会话；显式传 true 才带 stopActivity: true）
   expect(await archiveSessionDurably(ctx, 's-new', logger)).toBe(true);
-  expect(archiveSession).toHaveBeenLastCalledWith('s-new', { stopActivity: true });
+  expect(archiveSession).toHaveBeenLastCalledWith('s-new', {});
   expect(setState).not.toHaveBeenCalled();
 
-  // 2b. 借用自 Web 的旧会话归档（stopActivity: false）→ 绝不请求宿主强停外部 Web 活动
+  // 2b. 确认本插件自有会话显式传 stopActivity: true → 透传给宿主
+  expect(await archiveSessionDurably(ctx, 's-owned', logger, { stopActivity: true })).toBe(true);
+  expect(archiveSession).toHaveBeenLastCalledWith('s-owned', { stopActivity: true });
+
+  // 2c. 借用自 Web 的旧会话归档（stopActivity: false）→ 绝不请求宿主强停外部 Web 活动
   expect(await archiveSessionDurably(ctx, 's-web', logger, { stopActivity: false })).toBe(true);
   expect(archiveSession).toHaveBeenLastCalledWith('s-web', {});
 
@@ -133,7 +137,7 @@ it('DSH 0.4.0：archiveSessionDurably 与 unarchiveSession 优先调用官方公
       : undefined),
   } as never;
   expect(await archiveSessionDurably(errCtx, 's-ghost', logger)).toBe(false);
-  expect(errArchive).toHaveBeenCalledExactlyOnceWith('s-ghost', { stopActivity: true });
+  expect(errArchive).toHaveBeenCalledExactlyOnceWith('s-ghost', {});
   expect(setState).not.toHaveBeenCalled();
 });
 
