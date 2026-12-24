@@ -111,6 +111,8 @@ export interface OfficialImPipelineHandle {
   dispatch(env: InboundEnvelope, state: { committed: boolean }): Promise<{ handled: boolean; reason?: string }>;
   clearPendingSilent(peerKey: string): void;
   lookupUserName(userId: string): string | undefined;
+  rememberUserName(userId: string, name: string): void;
+  enrichEnvelope(env: InboundEnvelope): Promise<InboundEnvelope>;
   dispose(): void;
 }
 
@@ -1035,6 +1037,8 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
       clearSharedPendingSilent(dataRootOf(config), peerKey);
     },
     lookupUserName: (userId: string) => nameResolver.lookupUserName(userId),
+    rememberUserName: (userId: string, name: string) => { nameResolver.rememberUserName(userId, name); },
+    enrichEnvelope: (env: InboundEnvelope) => nameResolver.enrichEnvelope(env),
     dispose: () => {
       if (disposed) return;
       disposed = true;

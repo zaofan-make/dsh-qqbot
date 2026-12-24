@@ -277,6 +277,11 @@ export class BotplayController {
   private readonly memberNameApiCache = new Map<string, string>();
   /** 正在后台查的 key（防同一人并发重复查） */
   private readonly memberNameProbing = new Set<string>();
+  /** 可选外部跨平台用户名解析器（官方 IM 注入 OfficialNameResolver.lookupUserName，支持飞书/TG/Discord 等） */
+  private userNameResolver?: (target: ReplyTarget, openid: string) => string | undefined;
+  setUserNameResolver(fn: ((target: ReplyTarget, openid: string) => string | undefined) | undefined): void {
+    this.userNameResolver = fn;
+  }
   /** 官方 group-admin 客户端 getter（bootstrap 注入；没注入就跳过兜底） */
   private groupAdminGetter: (() => GroupAdminLike | undefined) | undefined;
   setGroupAdminGetter(fn: (() => GroupAdminLike | undefined) | undefined): void {
@@ -1057,6 +1062,13 @@ export class BotplayController {
    */
   memberName(target: ReplyTarget, presser: string): string {
     if (!presser) return '';
+    // ⓪ 外部注入的跨平台用户名解析器（官方 IM 的 OfficialNameResolver：已统一融合群名册、平台 API 与持久化缓存）
+    if (this.userNameResolver) {
+      try {
+        const resolved = String(this.userNameResolver(target, presser) ?? '').trim();
+        if (resolved && resolved !== presser) return resolved;
+      } catch { /* ignore */ }
+    }
     // ★ 2026-11-17 CodeRabbit：**台账（群昵称）优先，API 缓存（账号名）降级为兜底**。
     //   原来缓存排第一 —— 可它存的是 `getUserInfo` 返回的**账号名**，
     //   而台账里存的是**群昵称**（他在这个群的名片）。缓存一命中就直接返回账号名，

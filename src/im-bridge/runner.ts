@@ -437,6 +437,7 @@ export class ClaimedBotRuntime {
       () => dr,
     );
     this.botplayController.setKernel(opts.ctx);
+    this.botplayController.setUserNameResolver((_target, openid) => this.pipeline.lookupUserName(openid));
     this.botplayController.setCommandExecutor((cmdName, target, actorOpenid) =>
       runCardCommand(cmdName, target as ReplyTarget, actorOpenid));
     this.disposers.push(registerBotplayController(this.settingsNs, this.botplayController));
@@ -813,6 +814,9 @@ export class ClaimedBotRuntime {
 
     // 刷新路由上下文（不覆写 lastMessageKey），保证控制器回执/翻页卡片始终能找到目标 chatKey
     this.sender.rememberInboundContext(env, { updateLastMessage: false });
+    if (params.userName && params.userName.trim()) {
+      this.pipeline.rememberUserName(uid, params.userName.trim());
+    }
 
     const checkLivePermission = (): { ok: true } | { ok: false; reason: string } => {
       // 出队前同步复核账号访问策略（防排队期间热禁用聊天或收紧白名单后旧点击继续改设置/结算审批）
@@ -853,6 +857,10 @@ export class ClaimedBotRuntime {
               if (!permGate.ok) {
                 outcome = { handled: true, reason: permGate.reason };
                 return;
+              }
+              // 若点击人尚未命中名字缓存（如从未发过言的群友首次点卡），在 0ms Toast 回执之后按统一跨平台解析器补查真名
+              if (!this.pipeline.lookupUserName(uid)) {
+                try { await this.pipeline.enrichEnvelope(env); } catch { /* 查名失败不影响按钮执行 */ }
               }
               const interactionEvent = {
                 id: params.eventId || synthMsgId,
