@@ -29,6 +29,7 @@
  */
 import type { ReplyTarget } from '@tencent-connect/qqbot-nodejs';
 import { markTurnDispatched, healStuckTurn } from '../session/turn-activity.js';
+import { isUncertainNetworkError } from './ext-outbound.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { join } from 'node:path';
 import type { QQBotSender } from '../transport/outbound-buffer.js';
@@ -631,6 +632,22 @@ export class QqUserQuestionsController {
   }
 
   /**
+   * 实时作答者权限校验（防 CWE-863 热撤权绕过）：
+   * - 对特殊授权题（approval intent）：每次结算（按钮 / `/答` / 裸文字）均实时复核当前 `adminOwners()`，
+   *   而非依赖发卡时的静态 `allowedIds` 快照；主人被热移除或白名单被清空时立即失效（fail-closed）；
+   * - 对普通非授权提问：沿用 `isAllowedDecider()`（完整保留抢答转移 `ownerId` 语义）。
+   */
+  private isDeciderAuthorized(item: PendingItem, senderId: string): boolean {
+    if (isApprovalIntent(item.intent)) {
+      const s = String(senderId ?? '').trim();
+      if (!s) return false;
+      const liveOwners = this.safeAdminOwners();
+      return liveOwners.includes(s);
+    }
+    return isAllowedDecider(item, senderId);
+  }
+
+  /**
    * 群成员昵称 → openid 解析器(2026-09-24 主人需求: 提问卡片支持"昵称匹配"指定收件人)。
    * 数据源 = 本地群成员台账 `{dataRoot}/表情包/group-members.jsonl`(在群里发过言/申请过入群的人);
    * 群聊之外、或台账里查不到 → 返回 undefined, 调用方按老逻辑回落(会话发起者)。
@@ -740,8 +757,11 @@ export class QqUserQuestionsController {
         this.logger.warn('[qq-questions] 收到 approval 授权题但未配置 groupAdmin.owners，为防越权审批已交回 Web 端（请在群聊/私聊分别发 /bot-me 获取 openid 填入白名单）');
         return next();
       }
-      const c2cOwnerHit = Boolean(c2cUser && adminOwners.includes(c2cUser))
-        || Boolean(c2cTarget && adminOwners.includes(c2cTarget));
+      // 若存在真实用户 ID（c2cUser），仅在 c2cUser 命中白名单时放行（防止白名单只含聊天 ID oc_xxx 时发出无法作答的死卡）；
+      // 仅当 senderId 缺失时才回落 c2cTarget 核对。
+      const c2cOwnerHit = c2cUser
+        ? adminOwners.includes(c2cUser)
+        : Boolean(c2cTarget && adminOwners.includes(c2cTarget));
       if (isC2C && !c2cOwnerHit) {
         this.logger.warn('[qq-questions] 私聊对方不在 groupAdmin.owners 内（注意：私聊 user_openid 与群 member_openid 不同，可在私聊发 /bot-me 加入白名单），approval 授权题已交回 Web 端');
         return next();
@@ -835,8 +855,14 @@ export class QqUserQuestionsController {
         anyDelivered = true;
         this.logger.info(`QQ question sent: qid=${item.qid} opts=${item.opts.length} (${item.index}/${item.total})${item.intent ? ` intent=${item.intent.kind}` : ''}`);
       } catch (err) {
+        if (isUncertainNetworkError(err)) {
+          // 投递结果不确定（原卡片可能已送达平台）：记为已投递，不再补发重复纯文本或交回 Web 制造双界面
+          anyDelivered = true;
+          this.logger.warn(`QQ question card delivery uncertain (keeping pending without text resend): qid=${item.qid} err=${err instanceof Error ? err.message : String(err)}`);
+          continue;
+        }
         this.logger.warn(`QQ question card failed: ${err instanceof Error ? err.message : String(err)}`);
-        // 卡片不可用 → 发纯文字选项清单; **保留 pending**(文字兜底能收答案)
+        // 卡片明确失败 → 发纯文字选项清单; **保留 pending**(文字兜底能收答案)
         try {
           await this.sender.sendMarkdown(record.replyTarget, promptOf(item, timeoutMs, false));
           anyDelivered = true;
@@ -876,7 +902,7 @@ export class QqUserQuestionsController {
    * @returns true = 消息已被提问逻辑消费(调用方不要再派发给 agent)
    */
   async handleInbound(
-    msg: { kind?: string; senderId?: string; content?: string; groupOpenid?: string },
+    msg: { kind?: string; peerId?: string; senderId?: string; content?: string; groupOpenid?: string },
     replyTarget: ReplyTarget,
   ): Promise<boolean> {
     const scope: 'c2c' | 'group' = msg.kind === 'group' ? 'group' : 'c2c';
@@ -894,8 +920,8 @@ export class QqUserQuestionsController {
     const sender = String(msg.senderId ?? '');
     const { target, body } = selectTargetItem(items, text);
     if (!target || body === '') return false;
-    // 只认目标卡片有权作答的人(approval 仅认允许审批者; 普通题认 ownerId)
-    if (!isAllowedDecider(target, sender)) return false;
+    // 只认目标卡片有权作答的人(approval 实时复核当前主人白名单; 普通题认 ownerId)
+    if (!this.isDeciderAuthorized(target, sender)) return false;
 
     const parsedAnswer = parseQuestionAnswer(body, target);
     if (!parsedAnswer) return false;
@@ -940,8 +966,8 @@ export class QqUserQuestionsController {
     }
     if (!target) return { ok: false, msg: '当前没有待回答的提问。' };
 
-    // 只认目标卡片有权作答的人(approval 仅认主人白名单; 普通题认 ownerId)
-    if (!isAllowedDecider(target, sender)) {
+    // 只认目标卡片有权作答的人(approval 实时复核当前主人白名单; 普通题认 ownerId)
+    if (!this.isDeciderAuthorized(target, sender)) {
       return { ok: false, msg: isApprovalIntent(target.intent) ? '这项操作授权仅限主人审批哦~' : '这个问题不是问你的哦~' };
     }
 
@@ -1077,8 +1103,8 @@ export class QqUserQuestionsController {
       return false;
     }
 
-    // 防别人代答: approval 仅认主人白名单 allowedIds; 普通题认当前 ownerId（可能已被抢答改写）
-    if (!isAllowedDecider(item, presser)) {
+    // 防别人代答: approval 实时复核当前主人白名单; 普通题认当前 ownerId（可能已被抢答改写）
+    if (!this.isDeciderAuthorized(item, presser)) {
       onAckCode?.(4);
       const denyTip = isApprovalIntent(item.intent) ? '这项操作授权仅限主人审批哦~' : '这个问题不是问你的哦~';
       try { this.sender.sendMarkdown(replyTarget, denyTip).catch(() => undefined); } catch { /* ignore */ }
@@ -1303,9 +1329,15 @@ export class QqUserQuestionsController {
 // ── 按实例(ns)注册的提问控制器注册表 —— Web 提问浮层(settings-host 同源路由)经此读写 ──
 const questionControllers = new Map<string, QqUserQuestionsController>();
 
-export function registerQuestionController(ns: string, c: QqUserQuestionsController | undefined): void {
-  if (c) questionControllers.set(ns, c);
-  else questionControllers.delete(ns);
+export function registerQuestionController(ns: string, c: QqUserQuestionsController | undefined): () => void {
+  if (c) {
+    questionControllers.set(ns, c);
+    return () => {
+      if (questionControllers.get(ns) === c) questionControllers.delete(ns);
+    };
+  }
+  questionControllers.delete(ns);
+  return () => {};
 }
 
 /** 汇总所有实例的待办提问 */

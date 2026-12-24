@@ -141,11 +141,11 @@ export class PresetSwitcherController {
     private readonly owners: () => string[] = () => [],
   ) {}
 
-  /** 点击者是否有权（名单为空 ⇒ 交给命令侧那套"去配置"提示，这里不额外拦） */
+  /** 点击者是否有权（白名单为空时 fail-closed 拒绝，与 model-switcher / commands/auth.ts 保持一致） */
   private clickerAllowed(ev: { group_member_openid?: string; user_openid?: string }): { ok: boolean; who: string } {
     const who = String(ev?.group_member_openid ?? ev?.user_openid ?? '').trim();
     const list = this.owners().map((x) => String(x ?? '').trim()).filter(Boolean);
-    if (list.length === 0) return { ok: true, who };
+    if (list.length === 0) return { ok: false, who };
     return { ok: !!who && list.includes(who), who };
   }
 

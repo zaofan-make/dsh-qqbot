@@ -21,6 +21,7 @@
  */
 import type { ReplyTarget } from '@tencent-connect/qqbot-nodejs';
 import { diagWrite } from '../shared/diag.js';
+import { isUncertainNetworkError } from './ext-outbound.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import type { QQBotSender } from '../transport/outbound-buffer.js';
 import type { SessionManager } from '../session/index.js';
@@ -209,7 +210,12 @@ export class QqApprovalController {
         this.logger.info(`QQ approval requested (button): code=${code} tool=${tool}`);
       }
     } catch (err) {
-      // ② 按钮不可用(未开通/被拒) → 降级纯文本码
+      // 不确定投递错误（卡片可能已送达平台）：严禁补发纯文本或销毁 pending，保持与 PR #164 禁重发契约一致
+      if (isUncertainNetworkError(err)) {
+        this.logger.warn(`QQ approval card delivery uncertain (keeping pending without text resend): code=${code} err=${err instanceof Error ? err.message : String(err)}`);
+        return outcome;
+      }
+      // ② 按钮明确失败(未开通/被拒) → 降级纯文本码
       this.logger.warn(`QQ approval button failed, fallback text: ${err instanceof Error ? err.message : String(err)}`);
       try {
         const textPrompt = [
@@ -460,10 +466,16 @@ export function makeApprovalListener(handler?: ApprovalDispatch): (req: unknown,
 /** 按 ns 的 dispatch 注册表(2026-09-11: 原单例 setApprovalDispatch 废弃为按 ns 注册, 兼容旧调用) */
 const approvalDispatches = new Map<string, ApprovalDispatch>();
 
-/** bootstrap 注册实际处理器(按实例 ns; 传 undefined 可卸载) */
-export function setApprovalDispatch(ns: string, fn: ApprovalDispatch | undefined): void {
-  if (fn) approvalDispatches.set(ns, fn);
-  else approvalDispatches.delete(ns);
+/** bootstrap / 官方 IM 桥接注册实际处理器(按实例 ns; 返回条件反注册函数防热重载误清) */
+export function setApprovalDispatch(ns: string, fn: ApprovalDispatch | undefined): () => void {
+  if (fn) {
+    approvalDispatches.set(ns, fn);
+    return () => {
+      if (approvalDispatches.get(ns) === fn) approvalDispatches.delete(ns);
+    };
+  }
+  approvalDispatches.delete(ns);
+  return () => {};
 }
 
 /** 审批诊断落盘(排查 QQ 通道未接管): ~/.dsh/qq-approval-diag.log */
@@ -474,9 +486,15 @@ function diagApprov(line: string): void {
 // ── 按实例(ns)注册的审批控制器注册表 —— Web 审批浮层(settings-host 同源路由)经此读写 ──
 const approvalControllers = new Map<string, QqApprovalController>();
 
-export function registerApprovalController(ns: string, c: QqApprovalController | undefined): void {
-  if (c) approvalControllers.set(ns, c);
-  else approvalControllers.delete(ns);
+export function registerApprovalController(ns: string, c: QqApprovalController | undefined): () => void {
+  if (c) {
+    approvalControllers.set(ns, c);
+    return () => {
+      if (approvalControllers.get(ns) === c) approvalControllers.delete(ns);
+    };
+  }
+  approvalControllers.delete(ns);
+  return () => {};
 }
 
 /** 汇总所有实例的待办(web 浮层拉取) */

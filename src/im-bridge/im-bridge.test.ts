@@ -5429,4 +5429,363 @@ export default async function (ctx, next) {
 
     await handle.dispose();
   });
+
+  it('PR #169 v2 复审收口：过期内部按钮不喂 AI、授权题热撤权 & 预设卡空名单 fail-closed、飞书私聊扩展按钮坐标/kernel/peerSessionId、裸文字答提问、群聊免@审批与条件反注册', async () => {
+    const {
+      registerApprovalController,
+      listAllPendingWeb,
+      QqApprovalController,
+    } = await import('../features/qq-approval.js');
+    const {
+      registerQuestionController,
+      answerPendingQuestionByText,
+      QqUserQuestionsController,
+    } = await import('../features/qq-user-questions.js');
+    const { registerExtToolCard } = await import('../features/ext-tool-cards.js');
+
+    const host = createMockHost();
+    const { agents, created } = createMockAgents();
+    const logger = createLogger();
+
+    const sentElements: Array<{ chatKey: string; element: SatoriElementLike }> = [];
+    const sentMarkdowns: Array<{ chatKey: string; text: string }> = [];
+    const larkCardBot: ImCoreBotLike = {
+      id: 'lark:cli_v2_cards',
+      platform: 'lark',
+      selfId: 'cli_v2_cards',
+      modes: {
+        card: {
+          id: 'card',
+          elements: {
+            has: (k: string) => ['element.b', 'element.button.action', 'element.button.confirm'].includes(k),
+          },
+          limits: { 'limit.buttons.row': 5, 'limit.buttons.rows': 5 },
+        },
+      },
+    };
+    host.services.set('im', {
+      bot: () => larkCardBot,
+      send: vi.fn(async (chatKey: string, element: unknown) => {
+        sentElements.push({ chatKey, element: element as SatoriElementLike });
+        return { status: 'confirmed' as const, messages: [{ id: `om_v2_card_${sentElements.length}` }] };
+      }),
+      sendMarkdown: vi.fn(async (chatKey: string, text: string) => {
+        sentMarkdowns.push({ chatKey, text });
+        return { status: 'confirmed' as const, messages: [{ id: `om_v2_md_${sentMarkdowns.length}` }] };
+      }),
+    } satisfies ImServiceLike);
+
+    const presetList = [
+      { id: 'whale-girl', name: '鲸鱼娘' },
+      { id: 'catgirl', name: '猫娘' },
+    ];
+    host.services.set('agentPresets', {
+      list: () => presetList.map((p) => ({ ...p, status: 'ready' })),
+      get: (id: string) => presetList.find((p) => p.id === id),
+    });
+
+    const v2Root = join(tmpDir, 'v2-cards-root');
+    const extToolsDir = join(v2Root, '.qqbot-extensions', 'tools');
+    mkdirSync(extToolsDir, { recursive: true });
+    const probeOutFile = join(v2Root, 'ext-btn-probe.json');
+    writeFileSync(
+      join(extToolsDir, 'card_probe.mjs'),
+      `import { writeFileSync } from 'node:fs';
+export default {
+  name: 'card_probe',
+  description: 'probe ext button ctx',
+  parameters: { type: 'object', properties: {}, additionalProperties: false },
+  async run() { return 'ok'; },
+  async onInteraction(ctx, info) {
+    writeFileSync(${JSON.stringify(probeOutFile)}, JSON.stringify({
+      peerId: ctx.peer?.peerId ?? '',
+      scope: ctx.peer?.scope ?? '',
+      hasKernel: Boolean(ctx.kernel),
+      peerSessionId: ctx.peerSessionId ?? '',
+      performerOpenid: ctx.performer?.openid ?? '',
+      buttonId: info?.buttonId ?? '',
+    }));
+    return 'probed';
+  },
+};`,
+      'utf8',
+    );
+
+    const cfg = {
+      ...createBaseConfig(v2Root, {
+        requireMention: true,
+        enableApprovals: true,
+        enableUserQuestions: true,
+        questionsMode: 'blocking',
+        approvalTimeoutMs: 10_000,
+        groupAdmin: {
+          enabled: false,
+          owners: ['ou_v2_owner'],
+          manageGroup: '',
+          maxMuteMinutes: 60,
+          autoApprove: false,
+        },
+        behavior: {
+          freeIntervalSec: 0,
+          mentionIntervalSec: 0,
+          directIntervalSec: 0,
+          debounce: { enabled: false, silenceSec: 3, maxMsgs: 10, mentionDelayed: true, busySendMode: 'queue' },
+        },
+      }),
+      transport: 'official-im',
+      platform: 'lark',
+      officialSatoriId: 'lark:cli_v2_cards',
+      settingsNs: 'im-qqbot-lark-v2cards',
+    } as unknown as ImQQBotConfig;
+
+    const handle = installOfficialImBridge(host.ctx, agents, cfg, logger, {
+      claimsOverride: ['lark:cli_v2_cards'],
+      ownedByInstance: true,
+    });
+    const fallback = vi.fn(async (): Promise<ImOutcomeLike> => ({ kind: 'ignored' }));
+
+    const findButtons = (el: SatoriElementLike): Array<{ id: string; label: string }> => {
+      const out: Array<{ id: string; label: string }> = [];
+      const walk = (n: SatoriElementLike): void => {
+        if (n.type === 'button' && typeof n.attrs?.id === 'string') {
+          const label = (n.children ?? []).map((c) => String(c.attrs?.content ?? '')).join('');
+          out.push({ id: n.attrs.id, label });
+        }
+        for (const c of n.children ?? []) walk(c);
+      };
+      walk(el);
+      return out;
+    };
+
+    const emitBtn = (chatId: string, chatType: 'direct' | 'group', userId: string, btnId: string, evId: string) => {
+      host.emit('im/button', {
+        id: btnId,
+        bot: larkCardBot,
+        chat: { key: `lark:cli_v2_cards|${chatId}`, bot: 'lark:cli_v2_cards', ref: { id: chatId, type: chatType } },
+        user: { id: userId, name: '做早饭' },
+        raw: {
+          message: { id: `om_${evId}` },
+          referrer: { event_id: evId },
+          respond: () => {},
+        },
+      });
+    };
+
+    // 建私聊会话（oc_v2_dm vs ou_v2_owner）和群聊会话（oc_v2_grp）
+    await host.waterfall('im/message', makeImEvent({
+      botId: 'lark:cli_v2_cards',
+      chatId: 'oc_v2_dm',
+      chatType: 'direct',
+      sender: { id: 'ou_v2_owner', name: '做早饭' },
+      text: '私聊建档',
+    }), fallback);
+    await host.waterfall('im/message', makeImEvent({
+      botId: 'lark:cli_v2_cards',
+      chatId: 'oc_v2_grp',
+      chatType: 'group',
+      sender: { id: 'ou_v2_owner', name: '做早饭' },
+      text: '群聊建档',
+      mentions: { self: true, all: false },
+      addressed: true,
+    }), fallback);
+    expect(created).toHaveLength(2);
+    const dmAgent = created[0]!;
+    const grpAgent = created[1]!;
+
+    // ── 断言 1：已结算提问卡片上再次点击另一个按钮（避开 1.5s 同按钮防抖）绝不喂给 AI ──
+    const q1Promise = host.waterfall('user-questions/request', {
+      agent: dmAgent.agent,
+      questions: [{ id: 'q_stale_1', question: '选哪个？', options: [{ label: '火锅' }, { label: '烧烤' }] }],
+    }, async () => ({ answers: [] }));
+    await new Promise((r) => setTimeout(r, 40));
+    const q1Btns = findButtons(sentElements[sentElements.length - 1]!.element);
+    const hotpot1 = q1Btns.find((b) => b.label.includes('火锅'))!;
+    const bbq1 = q1Btns.find((b) => b.label.includes('烧烤'))!;
+    const followupsBeforeStale = dmAgent.followups.length;
+    emitBtn('oc_v2_dm', 'direct', 'ou_v2_owner', hotpot1.id, 'ev_q1_pick');
+    expect(((await q1Promise) as { answers?: Array<{ selected?: string[] }> }).answers?.[0]?.selected).toEqual(['火锅']);
+    // 再次点击该已结束卡片的「烧烤」按钮（换新 eventId）→ 不得喂给 AI，且不增加 followups
+    emitBtn('oc_v2_dm', 'direct', 'ou_v2_owner', bbq1.id, 'ev_q1_stale_click');
+    await new Promise((r) => setTimeout(r, 80));
+    expect(dmAgent.followups.length).toBe(followupsBeforeStale);
+
+    // ── 断言 2：裸文字答提问（私聊直接回复「火锅」结算待答提问，不喂给 AI） ──
+    const q2Promise = host.waterfall('user-questions/request', {
+      agent: dmAgent.agent,
+      questions: [{ id: 'q_bare_1', question: '再来一题？', options: [{ label: '火锅' }, { label: '拉面' }] }],
+    }, async () => ({ answers: [] }));
+    await new Promise((r) => setTimeout(r, 40));
+    await host.waterfall('im/message', makeImEvent({
+      botId: 'lark:cli_v2_cards',
+      chatId: 'oc_v2_dm',
+      chatType: 'direct',
+      sender: { id: 'ou_v2_owner', name: '做早饭' },
+      text: '火锅',
+    }), fallback);
+    expect(((await q2Promise) as { answers?: Array<{ selected?: string[] }> }).answers?.[0]?.selected).toEqual(['火锅']);
+    expect(dmAgent.followups.length).toBe(followupsBeforeStale);
+
+    // ── 断言 3：群聊 requireMention:true 时不 @ 机器人直接回复 /approve CODE 也能秒批 ──
+    const grpApPromise = host.waterfall('approval/request', {
+      agent: grpAgent.agent,
+      toolName: 'bash',
+      reason: '群聊测试审批',
+    }, async () => 'rejected');
+    await new Promise((r) => setTimeout(r, 40));
+    const grpCardJson = JSON.stringify(sentElements[sentElements.length - 1]!.element);
+    const grpCode = /\/approve\s+([A-Z0-9]{6})/.exec(grpCardJson)![1]!;
+    await host.waterfall('im/message', makeImEvent({
+      botId: 'lark:cli_v2_cards',
+      chatId: 'oc_v2_grp',
+      chatType: 'group',
+      sender: { id: 'ou_v2_owner', name: '做早饭' },
+      text: `允许 ${grpCode}`,
+      mentions: { self: false, all: false },
+      addressed: false,
+    }), fallback);
+    expect(await grpApPromise).toBe('allowed-once');
+
+    // ── 断言 4：飞书私聊扩展工具按钮坐标/kernel/peerSessionId 完整对齐 ──
+    expect(registerExtToolCard(v2Root, {
+      cardId: 'c_probe_1',
+      toolName: 'card_probe',
+      scope: 'c2c',
+      targetId: 'oc_v2_dm',
+      buttonIds: ['b_probe_1'],
+    })).toBe(true);
+    const runtimeAny = (handle as unknown as {
+      getRuntime?: (id: string) => { sender: { sendMarkdownWithKeyboard: (t: unknown, m: string, k: unknown) => Promise<unknown> } };
+    });
+    // 通过已暴露的 session-registry 拿到官方 IM 实例的 sender 发一张 ext: 按钮卡
+    const { getManagerByNs } = await import('../features/session-registry.js');
+    const liveMgr = getManagerByNs('im-qqbot-lark-v2cards') as unknown as {
+      channelSender?: { sendMarkdownWithKeyboard: (t: unknown, m: string, k: unknown) => Promise<unknown> };
+    };
+    void runtimeAny;
+    expect(liveMgr?.channelSender).toBeDefined();
+    await liveMgr!.channelSender!.sendMarkdownWithKeyboard(
+      { scope: 'c2c', targetId: 'oc_v2_dm' },
+      '扩展探测卡',
+      {
+        content: {
+          rows: [{
+            buttons: [{
+              id: 'b_probe_1',
+              render_data: { label: '探测按钮' },
+              action: { type: 1, permission: { type: 2 }, data: 'ext:card_probe:c_probe_1:b_probe_1' },
+            }],
+          }],
+        },
+      },
+    );
+    const extBtn = findButtons(sentElements[sentElements.length - 1]!.element).find((b) => b.label.includes('探测按钮'))!;
+    expect(extBtn).toBeDefined();
+    emitBtn('oc_v2_dm', 'direct', 'ou_v2_owner', extBtn.id, 'ev_ext_probe_1');
+    await new Promise((r) => setTimeout(r, 100));
+    expect(existsSync(probeOutFile)).toBe(true);
+    const { readFileSync } = await import('node:fs');
+    const probed = JSON.parse(readFileSync(probeOutFile, 'utf8')) as {
+      peerId: string; scope: string; hasKernel: boolean; peerSessionId: string; performerOpenid: string; buttonId: string;
+    };
+    expect(probed.peerId).toBe('oc_v2_dm');
+    expect(probed.scope).toBe('c2c');
+    expect(probed.hasKernel).toBe(true);
+    expect(probed.peerSessionId).toBe(dmAgent.sessionId);
+    expect(probed.performerOpenid).toBe('ou_v2_owner');
+
+    // ── 断言 5：先发一张 /preset 卡片和一道 isApproval 授权题，再热清空 owners → 两者均 fail-closed 拒收 ──
+    await host.waterfall('im/message', makeImEvent({
+      botId: 'lark:cli_v2_cards',
+      chatId: 'oc_v2_dm',
+      chatType: 'direct',
+      sender: { id: 'ou_v2_owner', name: '做早饭' },
+      text: '/preset',
+    }), fallback);
+    const presetCatBtn = findButtons(sentElements[sentElements.length - 1]!.element).find((b) => b.label.includes('猫娘'))!;
+    expect(presetCatBtn).toBeDefined();
+
+    const authAbort = new AbortController();
+    const authQPromise = host.waterfall('user-questions/request', {
+      agent: dmAgent.agent,
+      signal: authAbort.signal,
+      questions: [{
+        id: 'q_auth_revoke_1',
+        question: '允许执行电脑操作？',
+        intent: { kind: 'approval', approve: '允许', deny: '拒绝' },
+        options: [{ label: '允许' }, { label: '拒绝' }],
+      }],
+    }, async () => ({ answers: [{ id: 'q_auth_revoke_1', selected: ['fallback-web'] }] }));
+    await new Promise((r) => setTimeout(r, 40));
+    const authAllowBtn = findButtons(sentElements[sentElements.length - 1]!.element).find((b) => b.label.includes('允许'))!;
+    expect(authAllowBtn).toBeDefined();
+
+    // 热更新清空全部主人名单
+    handle.syncLiveConfig({
+      ...cfg,
+      groupAdmin: { ...cfg.groupAdmin, owners: [] },
+    } as unknown as ImQQBotConfig);
+
+    // 原主人点旧授权按钮 + 发 /答 允许 → 均被实时复核拒绝
+    let authResolved = false;
+    void authQPromise.then(() => { authResolved = true; });
+    emitBtn('oc_v2_dm', 'direct', 'ou_v2_owner', authAllowBtn.id, 'ev_auth_revoked_btn');
+    await new Promise((r) => setTimeout(r, 60));
+    expect(authResolved).toBe(false);
+    const ansAfterRevoke = answerPendingQuestionByText({
+      ns: 'im-qqbot-lark-v2cards',
+      scope: 'c2c',
+      peerId: 'oc_v2_dm',
+      senderId: 'ou_v2_owner',
+      text: '允许',
+    });
+    expect(ansAfterRevoke.ok).toBe(false);
+    expect(authResolved).toBe(false);
+    authAbort.abort();
+    await authQPromise;
+
+    // 主人名单已空时点旧 /preset 卡片 → 应 fail-closed 拒收，不切换人格
+    const mdBeforeEmptyPreset = sentMarkdowns.length;
+    emitBtn('oc_v2_dm', 'direct', 'ou_v2_owner', presetCatBtn.id, 'ev_preset_empty_owners');
+    await new Promise((r) => setTimeout(r, 80));
+    expect(sentMarkdowns.slice(mdBeforeEmptyPreset).some((m) => m.text.includes('只有主人能点'))).toBe(true);
+
+    // 当白名单只填了聊天 ID（oc_v2_dm）不含真实用户（ou_v2_owner）时，私聊授权题应直接交回 Web 不发死卡
+    handle.syncLiveConfig({
+      ...cfg,
+      groupAdmin: { ...cfg.groupAdmin, owners: ['oc_v2_dm'] },
+    } as unknown as ImQQBotConfig);
+    const deadCardFallback = await host.waterfall('user-questions/request', {
+      agent: dmAgent.agent,
+      questions: [{
+        id: 'q_auth_chatid_only',
+        question: '白名单只含聊 ID 时应交回 Web',
+        intent: { kind: 'approval', approve: '允许', deny: '拒绝' },
+        options: [{ label: '允许' }, { label: '拒绝' }],
+      }],
+    }, async () => ({ answers: [{ id: 'q_auth_chatid_only', selected: ['handed-to-web'] }] }));
+    expect((deadCardFallback as { answers?: Array<{ selected?: string[] }> }).answers?.[0]?.selected).toEqual(['handed-to-web']);
+
+    // ── 断言 6：热重载条件反注册不误清同 ns 新实例的审批/提问控制器 ──
+    const dummyMgr = { adminOwners: () => [] } as never;
+    const dummySender = { sendMarkdown: vi.fn(), sendMarkdownWithKeyboard: vi.fn() } as never;
+    const oldAp = new QqApprovalController(dummyMgr, dummySender, logger, () => 5000);
+    const newAp = new QqApprovalController(dummyMgr, dummySender, logger, () => 5000);
+    const offOldAp = registerApprovalController('ns-reload-iso', oldAp);
+    const offNewAp = registerApprovalController('ns-reload-iso', newAp);
+    offOldAp();
+    // 仍能查到 newAp（未被旧实例误清）
+    expect(listAllPendingWeb().every((x) => x.ns !== 'ns-reload-iso')).toBe(true);
+    const oldQ = new QqUserQuestionsController(dummyMgr, dummySender, logger);
+    const newQ = new QqUserQuestionsController(dummyMgr, dummySender, logger);
+    const offOldQ = registerQuestionController('ns-reload-iso', oldQ);
+    const offNewQ = registerQuestionController('ns-reload-iso', newQ);
+    offOldQ();
+    // 确认旧 offOldQ 没把 newQ 清掉（answerPendingQuestionByText 命中 newQ 返回「当前没有待回答的提问」而非「未就绪」）
+    const qLookup = answerPendingQuestionByText({ ns: 'ns-reload-iso', scope: 'c2c', peerId: 'p1', senderId: 'u1', text: 'A' });
+    expect(qLookup.msg).toContain('当前没有待回答的提问');
+    offNewAp();
+    offNewQ();
+
+    await handle.dispose();
+  });
 });

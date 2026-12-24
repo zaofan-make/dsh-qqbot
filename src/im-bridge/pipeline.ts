@@ -25,7 +25,8 @@ import { debounceLayer, injectSynthetic } from '../gateway/debounce.js';
 import { computeWakeBusy } from '../gateway/middleware-setup.js';
 import type { SessionManager } from '../session/index.js';
 import type { Logger, ReplyTarget } from '../types.js';
-import type { QqApprovalController } from '../features/qq-approval.js';
+import { parseApprovalCommand, type QqApprovalController } from '../features/qq-approval.js';
+import type { QqUserQuestionsController } from '../features/qq-user-questions.js';
 import { buildCommandList } from '../commands/index.js';
 import { loadExtensionCommands } from '../features/extension-store.js';
 import { publishCommandCatalog } from '../features/panel-manager.js';
@@ -101,6 +102,8 @@ export interface OfficialImPipelineOptions {
   getFallbackBot?: () => ImCoreBotLike | undefined;
   /** 可选：本官方 IM 实例的远程审批控制器，用于接管 `/approve` / `/deny` / `允许` / `拒绝` 文字兜底 */
   approvalController?: QqApprovalController;
+  /** 可选：惰性获取本官方 IM 实例的提问控制器，用于接管裸文字回答待答提问 */
+  getQuestionController?: () => QqUserQuestionsController | undefined;
 }
 
 export interface OfficialImPipelineHandle {
@@ -140,6 +143,7 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
     getIm,
     getFallbackBot,
     approvalController,
+    getQuestionController,
   } = opts;
 
   const pLabel = getOfficialPlatformProfile(platform).displayName;
@@ -498,6 +502,32 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
       activityMw,
       ledgerMw,
 
+      // 5.5 远程审批文字兜底（/approve CODE、/deny CODE、允许 CODE、拒绝 CODE）放在群聊 @ 门控之前：
+      //     仅匹配精确 6 位随机码绝不误伤群聊闲聊，避免 requireMention: true 群里主人回复「允许 ABC123」被 @ 门控静默丢弃
+      async (c, next) => {
+        if (approvalController) {
+          const textForApproval = stripLeadingMentions(String((c.message as { content?: string }).content ?? ''));
+          if (parseApprovalCommand(textForApproval)) {
+            sender.rememberInboundContext(env, { updateLastMessage: true });
+            const consumedApproval = await approvalController.handleInbound(
+              {
+                kind: env.scope,
+                senderId: env.senderId,
+                groupOpenid: env.scope === 'group' ? env.peerId : undefined,
+                content: textForApproval,
+              },
+              replyTarget,
+            );
+            if (consumedApproval) {
+              state.committed = true;
+              outcome = { handled: true, reason: 'approval:text' };
+              return;
+            }
+          }
+        }
+        await next();
+      },
+
       // 6. 官方 IM 群聊 @ 门控（保留 forceWake 豁免；过门控后才刷新 lastMessageKey）
       async (c, next) => {
         const st = c.state as {
@@ -543,21 +573,23 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
           }
         }
         sender.rememberInboundContext(env, { updateLastMessage: true });
-        // 6.5 远程审批文字兜底（/approve CODE、/deny CODE、允许 CODE、拒绝 CODE）优先于防抖与 AI 入站
-        if (approvalController) {
-          const textForApproval = stripLeadingMentions(String((c.message as { content?: string }).content ?? ''));
-          const consumedApproval = await approvalController.handleInbound(
+        // 6.5 待答提问裸文字兜底（如直接回复「火锅」/「A」/「1」）：优先于防抖与 AI 对话，结算后不惊动 AI
+        const questionCtrl = getQuestionController?.();
+        if (questionCtrl) {
+          const textForQuestion = stripLeadingMentions(String((c.message as { content?: string }).content ?? ''));
+          const consumedQuestion = await questionCtrl.handleInbound(
             {
               kind: env.scope,
+              peerId: env.peerId,
               senderId: env.senderId,
               groupOpenid: env.scope === 'group' ? env.peerId : undefined,
-              content: textForApproval,
+              content: textForQuestion,
             },
             replyTarget,
           );
-          if (consumedApproval) {
+          if (consumedQuestion) {
             state.committed = true;
-            outcome = { handled: true, reason: 'approval:text' };
+            outcome = { handled: true, reason: 'question:text' };
             return;
           }
         }

@@ -64,9 +64,9 @@
    - **🔴 硬约束（彻底避开重入死锁）**：严禁把 `flush() → handleInbound() → getOrCreate()` 或 `startNewSession() → getOrCreate({ forceNew: true })` 整条链塞进同一把非重入 `runKeyed` 锁，也绝不把慢速 `onWake` / 下载 / 评分包进锁内；
    - **正确切法**：`lifecycle-gate.ts` 仅锁定**会话生命周期状态变更的短临界区**（`create` / `resume` / `startNewSession` 内部提交 / `remove` / `dispose`），同时维护单调递增 `resetGen` 与 `retiredSessionIds` 集合；
    - `debounce.ts` 的 `flush()`、`interjectBatch()`、`inbound.ts` 与 `pending-silent.ts` 归还回调在慢速异步阶段**不持锁**，只在「取会话」与「最终写入收件箱 / 归还静默摘要」两个边界原子校验 `resetGen` 与 `!retired.has(sessionId)`（结构性消灭换档串场，零死锁风险）。
-2. **模式 6 — 副作用命令持久化幂等回执 + 慢平台 IO 串行核查**（新增 `src/commands/command-receipts.ts`，接入 `src/commands/session.ts`）
-   - 对 `/new`、`/bot-new`、`/stop`、`/reset` 按 `(botId, eventId)` 落盘 `{ status: 'pending' | 'done', reply, sessionId, createdAt }`，平台重试投递时直接重放已存 `reply`，杜绝重复开新档；
-   - **🔴 硬约束（防 `'pending'` 崩溃永久锁死）**：进程在 `'pending'` 态崩溃重启后，若超过 **30 秒**且未观察到新会话产生，允许失效重执行；
+2. **模式 6 — 副作用命令持久化幂等回执 + 慢平台 IO 串行核查**（新增 `src/commands/command-receipts.ts`，接入 `src/commands/session.ts` 与 `src/im-bridge/pipeline.ts`）
+   - 对 `/new`（含官方 IM 无参 `/new`）、`/bot-new`、`/bot-reset` 按 `(botId, eventId)` 落盘 `{ status: 'pending' | 'done', reply, sessionId, createdAt }`，平台重试投递时直接重放已存 `reply`，杜绝重复开新档（注：官方 IM 的 `/stop` 直接调 `agent.cancel()`、未接入持久化回执）；
+   - **🔴 硬约束（防 `'pending'` 崩溃永久锁死）**：进程在 `'pending'` 态崩溃重启后，若超过 **30 秒**自动删除残留 `pending` 允许重执行（跨重启检查是否已产生新会话的二次防重待 `2.1.0` 结合投递日志统一补齐）；
    - **核查说明**：官方 IM 路径 `src/im-bridge/runner.ts:86` **已具备 `this.peerChains` 按聊串行化**，不重复叠加第二层队列；仅顺手复核自研 QQ 路径的慢读取是否存在并发乱序。
 
 ### 🛑 分水岭发版：`@zaofan/dsh-qqbot@2.0.2`（`0.2.2`/`0.3.x` 最终兼容稳定版 · LTS）
