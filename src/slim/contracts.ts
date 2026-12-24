@@ -29,7 +29,7 @@ export const TOOL_CONTRACTS: Readonly<Record<string, ContractSpec>> = {
   ask_user_question: { paramKeys: ['questions'], required: ['questions'] },
   todo_write: { paramKeys: ['todos'], required: ['todos'] },
   subagent: { paramKeys: ['description', 'prompt'], required: ['description', 'prompt'], optional: ['name', 'provider', 'model', 'reasoning_effort'] },
-  send_message: { paramKeys: ['agent', 'message'], required: ['agent', 'message'] },
+  send_message: { paramKeys: ['target', 'message'], required: ['target', 'message'] },
   list_agents: { paramKeys: [], required: [] },
   schedule_create: { paramKeys: ['title', 'prompt', 'rrule', 'target'], required: ['title', 'prompt', 'rrule', 'target'] },
 };

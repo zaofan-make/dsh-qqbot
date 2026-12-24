@@ -154,7 +154,7 @@ export const TONE_CUTE: TonePack = {
     "send_message": {
       "description": "给子代理树里的小伙伴捎句话（忙着就下一步看，闲着就叫醒它~）。",
       "params": {
-        "agent": "目标代理名字（用 `list_agents` 查）。",
+        "target": "目标代理名字（用 `list_agents` 查）。",
         "message": "要捎过去的话。"
       }
     },

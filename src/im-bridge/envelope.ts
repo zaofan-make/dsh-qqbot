@@ -310,9 +310,7 @@ export function fromImMessageEvent(ev: ImMessageEventLike, botLabel?: string): I
 }
 
 /**
- * 兜底路径转换：纯 `cordis-plugin-im-core` 的 `Session` → `InboundEnvelope`
- * - 优先按 `cordis-plugin-im-core@5.0.2` 真实结构（`session.message` + `session.bot`）提取；
- * - 向下兼容旧版 Satori v3 扁平字段（`session.channelId` / `session.content`）。
+ * 兜底路径转换：纯 `cordis-plugin-im-core@5` 的 `Session`（`session.message` + `session.bot`）→ `InboundEnvelope`
  */
 export function fromSatoriSession(session: SatoriSessionLike, botLabel?: string): InboundEnvelope {
   const rawBotId = String(session.bot?.id ?? '').trim();
@@ -321,95 +319,37 @@ export function fromSatoriSession(session: SatoriSessionLike, botLabel?: string)
   const selfId = String(session.bot?.selfId ?? session.selfId ?? parsedBot.selfId ?? '').trim();
   const satoriId = normalizeSatoriBotId(rawBotId) || `${platform}:${selfId}`;
 
-  // ── 路径 A：`cordis-plugin-im-core@5` (`session.message`) ──
-  const v5 = session.message;
-  if (v5 && typeof v5 === 'object') {
-    const scope = mapImChatScope(v5.chat?.type);
-    const peerId = String(v5.chat?.id ?? '').trim();
-    const extracted = extractElements(v5.content, selfId);
-    const rawText = typeof v5.text === 'string' && v5.text.length > 0 ? v5.text : extracted.text;
-    const mentionsSelf = Boolean(v5.mentions?.self || extracted.mentionsSelf);
-    const mentionsAll = Boolean(v5.mentions?.all || extracted.mentionsAll);
-    const addressed = scope === 'c2c' || mentionsSelf;
-    const wasMentioned = addressed || mentionsAll;
-    const isSelfMessage = Boolean(v5.sender?.self === true || (selfId && v5.sender?.id === selfId));
+  const v5 = session.message && typeof session.message === 'object' ? session.message : undefined;
+  const scope = mapImChatScope(v5?.chat?.type);
+  const peerId = String(v5?.chat?.id ?? '').trim();
+  const extracted = extractElements(v5?.content, selfId);
+  const rawText = typeof v5?.text === 'string' && v5.text.length > 0 ? v5.text : extracted.text;
+  const mentionsSelf = Boolean(v5?.mentions?.self || extracted.mentionsSelf);
+  const mentionsAll = Boolean(v5?.mentions?.all || extracted.mentionsAll);
+  const addressed = scope === 'c2c' || mentionsSelf;
+  const wasMentioned = addressed || mentionsAll;
+  const isSelfMessage = Boolean(v5?.sender?.self === true || (selfId && v5?.sender?.id === selfId));
 
-    const v5Users = Array.isArray(v5.mentions?.users) ? v5.mentions.users : [];
-    const botHints = collectBotMentionHints(selfId, mentionsSelf, v5Users, v5.content, botLabel);
-    const stripped = addressed ? stripLeadingBotMention(rawText, botHints) : rawText.trim();
-    const command = parseSlashCommand(stripped);
-    const text = command
-      ? `/${command.name}${command.rawInput ? ` ${command.rawInput.trim()}` : ''}`.trim()
-      : stripped;
+  const v5Users = Array.isArray(v5?.mentions?.users) ? v5.mentions.users : [];
+  const botHints = collectBotMentionHints(selfId, mentionsSelf, v5Users, v5?.content, botLabel);
+  const stripped = addressed ? stripLeadingBotMention(rawText, botHints) : rawText.trim();
+  const command = parseSlashCommand(stripped);
+  const text = command
+    ? `/${command.name}${command.rawInput ? ` ${command.rawInput.trim()}` : ''}`.trim()
+    : stripped;
 
-    const quote: InboundQuote | undefined = v5.quote
-      ? {
-          ...(v5.quote.id ? { key: `${satoriId}|${v5.quote.id}` } : {}),
-          ...(v5.quote.sender?.id ? { senderId: v5.quote.sender.id } : {}),
-          ...(v5.quote.sender?.name ? { senderName: v5.quote.sender.name } : {}),
-          ...(typeof v5.quote.text === 'string' ? { text: v5.quote.text } : {}),
-        }
-      : undefined;
-
-    const rawMsgId = String(v5.id ?? '').trim();
-    const messageKey = rawMsgId ? `${satoriId}|${rawMsgId}` : `${satoriId}|${Date.now()}`;
-    const referrer = v5.referrer !== undefined ? v5.referrer : session.referrer;
-
-    return {
-      platform,
-      satoriId,
-      selfId,
-      scope,
-      peerId,
-      messageId: messageKey,
-      senderId: String(v5.sender?.id ?? ''),
-      ...(v5.sender?.name ? { senderName: v5.sender.name } : {}),
-      text,
-      rawText,
-      media: extracted.media,
-      ...(quote ? { quote } : {}),
-      wasMentioned,
-      addressed,
-      mentionsAll,
-      isSelfMessage,
-      ...(command ? { command } : {}),
-      timestamp: typeof v5.time === 'number' && Number.isFinite(v5.time)
-        ? v5.time
-        : (typeof session.timestamp === 'number' && Number.isFinite(session.timestamp) ? session.timestamp : Date.now()),
-      platformRef: {
-        chatKey: `${satoriId}|${peerId}`,
-        messageKey,
-        ...(v5.chat?.type ? { chatType: v5.chat.type } : {}),
-        ...(v5.chat?.name ? { chatName: v5.chat.name } : {}),
-        ...(referrer !== undefined ? { referrer } : {}),
-        via: 'im-core',
-      },
-      raw: session,
-    };
-  }
-
-  // ── 路径 B：兼容旧版 Satori v3 扁平结构 ──
-  const scope = mapImChatScope(session.isDirect ? 'direct' : (session.guildId ? 'group' : 'direct'), session.isDirect);
-  const peerId = String(session.channelId ?? session.guildId ?? session.userId ?? '').trim();
-
-  const extracted = extractElements(session.elements, selfId);
-  const rawText = typeof session.content === 'string' && session.content.length > 0 ? session.content : extracted.text;
-  const addressed = scope === 'c2c' || extracted.mentionsSelf;
-  const wasMentioned = addressed || extracted.mentionsAll;
-  const text = addressed ? stripLeadingBotMention(rawText, selfId ? [selfId] : []) : rawText.trim();
-  const command = parseSlashCommand(text);
-
-  const quote: InboundQuote | undefined = session.quote
+  const quote: InboundQuote | undefined = v5?.quote
     ? {
-        ...(session.quote.id ? { key: `${satoriId}|${session.quote.id}` } : {}),
-        ...(session.quote.user?.id ? { senderId: session.quote.user.id } : {}),
-        ...(session.quote.user?.name ? { senderName: session.quote.user.name } : {}),
-        ...(typeof session.quote.content === 'string' ? { text: session.quote.content } : {}),
+        ...(v5.quote.id ? { key: `${satoriId}|${v5.quote.id}` } : {}),
+        ...(v5.quote.sender?.id ? { senderId: v5.quote.sender.id } : {}),
+        ...(v5.quote.sender?.name ? { senderName: v5.quote.sender.name } : {}),
+        ...(typeof v5.quote.text === 'string' ? { text: v5.quote.text } : {}),
       }
     : undefined;
 
-  const rawMsgId = String(session.messageId ?? '');
+  const rawMsgId = String(v5?.id ?? '').trim();
   const messageKey = rawMsgId ? `${satoriId}|${rawMsgId}` : `${satoriId}|${Date.now()}`;
+  const referrer = v5?.referrer !== undefined ? v5.referrer : session.referrer;
 
   return {
     platform,
@@ -418,24 +358,26 @@ export function fromSatoriSession(session: SatoriSessionLike, botLabel?: string)
     scope,
     peerId,
     messageId: messageKey,
-    senderId: String(session.userId ?? session.author?.id ?? ''),
-    ...((session.author?.nick || session.author?.name || session.username)
-      ? { senderName: String(session.author?.nick || session.author?.name || session.username) }
-      : {}),
+    senderId: String(v5?.sender?.id ?? ''),
+    ...(v5?.sender?.name ? { senderName: v5.sender.name } : {}),
     text,
     rawText,
     media: extracted.media,
     ...(quote ? { quote } : {}),
     wasMentioned,
     addressed,
-    mentionsAll: extracted.mentionsAll,
+    mentionsAll,
+    isSelfMessage,
     ...(command ? { command } : {}),
-    timestamp: typeof session.timestamp === 'number' && Number.isFinite(session.timestamp) ? session.timestamp : Date.now(),
+    timestamp: typeof v5?.time === 'number' && Number.isFinite(v5.time)
+      ? v5.time
+      : (typeof session.timestamp === 'number' && Number.isFinite(session.timestamp) ? session.timestamp : Date.now()),
     platformRef: {
       chatKey: `${satoriId}|${peerId}`,
       messageKey,
-      chatType: scope === 'c2c' ? 'direct' : 'group',
-      ...(session.referrer !== undefined ? { referrer: session.referrer } : {}),
+      ...(v5?.chat?.type ? { chatType: v5.chat.type } : {}),
+      ...(v5?.chat?.name ? { chatName: v5.chat.name } : {}),
+      ...(referrer !== undefined ? { referrer } : {}),
       via: 'im-core',
     },
     raw: session,

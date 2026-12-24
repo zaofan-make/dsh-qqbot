@@ -154,7 +154,7 @@ export const TONE_QUEEN: TonePack = {
     "send_message": {
       "description": "向子代理树中指定代理下达讯息（运行中下步接收，空闲即刻唤醒）。",
       "params": {
-        "agent": "目标代理代号（见 `list_agents`）。",
+        "target": "目标代理代号（见 `list_agents`）。",
         "message": "指令或讯息正文。"
       }
     },

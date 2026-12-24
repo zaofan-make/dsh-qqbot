@@ -154,7 +154,7 @@ export const TONE_LAZY: TonePack = {
     "send_message": {
       "description": "给树里另一个代理捎个信儿，忙着等会看，闲着自己起来干。",
       "params": {
-        "agent": "代理名（`list_agents` 里看）。",
+        "target": "代理名（`list_agents` 里看）。",
         "message": "要传的话。"
       }
     },

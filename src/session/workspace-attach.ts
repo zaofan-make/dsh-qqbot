@@ -44,21 +44,15 @@ import { diagWrite } from '../shared/diag.js';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Logger } from '../types.js';
 
-/** workspaceRegistry service 的最小形状(宿主 dsh-workspace 提供) */
+/** workspaceRegistry service 的最小形状(宿主 dsh-workspace 提供，DSH 0.4.0+) */
 interface WorkspaceRegistryLike {
   create?: (path: string, title?: string) => Promise<{ attachSession?: (sessionId: string) => Promise<unknown> } | undefined>;
-  /** DSH 0.3+/0.4 公开接口：正式归档会话（串行持久化 + 自动摘除置顶 + 派发 workspace/session-archived） */
+  /** DSH 0.4+ 公开接口：正式归档会话（串行持久化 + 自动摘除置顶 + 派发 workspace/session-archived） */
   archiveSession?: (sessionId: string, options?: { stopActivity?: boolean }) => Promise<void>;
-  /** DSH 0.4 公开接口：正式反归档会话（串行持久化 + 派发 workspace/session-unarchiving） */
+  /** DSH 0.4+ 公开接口：正式反归档会话（串行持久化 + 派发 workspace/session-unarchiving） */
   unarchiveSession?: (sessionId: string) => Promise<void>;
   /** getter: 全局归档会话 id(按归档顺序) */
   archivedSessionIds?: readonly string[];
-  /** 内部状态(durable global state; 与 archivedSessionIds getter 同源，仅用于旧宿主兜底) */
-  state?: { initialized?: boolean; workspaceIds?: readonly string[]; archivedSessionIds?: readonly string[] };
-  /** 内部写入: 落盘 + 更新内存 state(宿主 setState，仅用于旧宿主兜底) */
-  setState?: (state: unknown) => Promise<void>;
-  /** 内部串行队列: 与宿主其它 registry 写操作排队, 防交错 */
-  enqueueOperation?: <T>(operation: () => Promise<T>) => Promise<T>;
 }
 
 const REGISTRY_SERVICE = 'workspaceRegistry';
@@ -90,47 +84,24 @@ function getRegistry(ctx: Context): WorkspaceRegistryLike | undefined {
 
 /** 是否能直接读到当前归档集合（区分“可读且未命中”与“最小桩未暴露集合”） */
 function hasReadableArchivedList(registry: WorkspaceRegistryLike): boolean {
-  return Array.isArray(registry.archivedSessionIds) || Array.isArray(registry.state?.archivedSessionIds);
+  return Array.isArray(registry.archivedSessionIds);
 }
 
-/** 读当前归档集合(getter 优先, 回落 state 字段) */
+/** 读当前归档集合 */
 function readArchived(registry: WorkspaceRegistryLike): string[] {
   const direct = registry.archivedSessionIds;
-  if (Array.isArray(direct)) return direct.map(String);
-  const raw = registry.state?.archivedSessionIds;
-  return Array.isArray(raw) ? raw.map(String) : [];
+  return Array.isArray(direct) ? direct.map(String) : [];
 }
 
-/** 真正把 id 从归档集合里摘掉(优先走 DSH 0.4 官方公开接口，老宿主回退内部写盘) */
+/** 真正把 id 从归档集合里摘掉（DSH 0.4.0+ 纯走官方公开 unarchiveSession，绝不触碰内部私有状态） */
 async function removeFromArchived(registry: WorkspaceRegistryLike, sessionId: string): Promise<boolean> {
-  // 优先走官方公开方法：直接交给宿主内部 enqueueOperation 串行队列处理，
-  // 避免队列外预检在并发归档/反归档交错时误跳过相反操作；宿主自身保证幂等。
-  if (typeof registry.unarchiveSession === 'function') {
-    const hadBefore = hasReadableArchivedList(registry) ? readArchived(registry).includes(sessionId) : true;
-    await registry.unarchiveSession(sessionId);
-    return hadBefore;
+  if (typeof registry.unarchiveSession !== 'function') {
+    diag(`unarchive-unsupported ${sessionId}: registry.unarchiveSession missing`);
+    return false;
   }
-  const write = async (): Promise<boolean> => {
-    const archived = readArchived(registry);
-    if (!archived.includes(sessionId)) return false;
-    const state = registry.state;
-    if (state === undefined) return false;
-    const next = { ...state, archivedSessionIds: archived.filter(id => id !== sessionId) };
-    if (typeof registry.setState === 'function') {
-      // 正常路径: 宿主 setState = 落盘 + 更新内存(会触发 controller 推 follow 'archived' 帧)
-      await registry.setState(next);
-      return true;
-    }
-    // 兜底: 直接写 domain global, 并同步内存 state(否则下一次 requireState 会把旧集合写回去)
-    const global = (registry as unknown as { global?: { set?: (value: unknown) => Promise<void> } }).global;
-    if (typeof global?.set !== 'function') return false;
-    await global.set(next);
-    (registry as { state?: unknown }).state = next;
-    return true;
-  };
-  return typeof registry.enqueueOperation === 'function'
-    ? await registry.enqueueOperation(write)
-    : await write();
+  const hadBefore = hasReadableArchivedList(registry) ? readArchived(registry).includes(sessionId) : true;
+  await registry.unarchiveSession(sessionId);
+  return hadBefore;
 }
 
 /**
@@ -184,44 +155,22 @@ export function workspaceAttachState(): {
 // ───────────────────────────────────────────────────────────────────────────
 
 /**
- * 把 id 加进归档集合（优先走 DSH 官方公开 archiveSession，老宿主回退内部写盘）。
- * 与 {@link removeFromArchived} 严格对称：同一个 registry 写入队列，不会和宿主 UI 的归档写交错。
+ * 把 id 加进归档集合（DSH 0.4.0+ 纯走官方公开 archiveSession，绝不触碰内部私有状态）。
+ * stopActivity 保持显式 opt-in（默认 false）：仅确认旧会话归本插件自有才传 stopActivity: true。
  */
 async function addToArchived(
   registry: WorkspaceRegistryLike,
   sessionId: string,
   opts?: { stopActivity?: boolean },
 ): Promise<boolean> {
-  // 优先走官方公开方法：直接交由宿主串行队列保证幂等、自动摘除置顶并派发 workspace/session-archived；
-  // stopActivity 改为显式 opt-in（默认 false）：只有确认旧会话归本插件自有（非 adopted、非无记录跨账号兼容轮换）
-  // 才传 stopActivity: true，绝不因群友 /new 强停外部 Web 会话或其他账号的活动会话。
-  if (typeof registry.archiveSession === 'function') {
-    const hadBefore = hasReadableArchivedList(registry) ? readArchived(registry).includes(sessionId) : false;
-    const stopActivity = opts?.stopActivity === true;
-    await registry.archiveSession(sessionId, stopActivity ? { stopActivity: true } : {});
-    return !hadBefore;
+  if (typeof registry.archiveSession !== 'function') {
+    diag(`archive-unsupported ${sessionId}: registry.archiveSession missing`);
+    return false;
   }
-  const write = async (): Promise<boolean> => {
-    const archived = readArchived(registry);
-    if (archived.includes(sessionId)) return false; // 幂等：已经在里面就当成功过
-    const state = registry.state;
-    if (state === undefined) return false;
-    const next = { ...state, archivedSessionIds: [...archived, sessionId] };
-    if (typeof registry.setState === 'function') {
-      // 正常路径: 宿主 setState = 落盘 + 更新内存(会触发 controller 推 follow 'archived' 帧)
-      await registry.setState(next);
-      return true;
-    }
-    // 兜底: 直接写 domain global, 并同步内存 state(否则下一次 requireState 会把旧集合写回去)
-    const global = (registry as unknown as { global?: { set?: (value: unknown) => Promise<void> } }).global;
-    if (typeof global?.set !== 'function') return false;
-    await global.set(next);
-    (registry as { state?: unknown }).state = next;
-    return true;
-  };
-  return typeof registry.enqueueOperation === 'function'
-    ? await registry.enqueueOperation(write)
-    : await write();
+  const hadBefore = hasReadableArchivedList(registry) ? readArchived(registry).includes(sessionId) : false;
+  const stopActivity = opts?.stopActivity === true;
+  await registry.archiveSession(sessionId, stopActivity ? { stopActivity: true } : {});
+  return !hadBefore;
 }
 
 /**
