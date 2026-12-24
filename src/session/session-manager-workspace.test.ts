@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { SessionManager } from './session-manager.js';
+import { archiveSessionDurably, unarchiveSession } from './workspace-attach.js';
 import type { DshAgentHandle, DshAgentRegistry } from './types.js';
 
 it.each(['new session', 'model switch'] as const)(
@@ -80,3 +81,63 @@ it.each(['new session', 'model switch'] as const)(
     }
   },
 );
+
+it('DSH 0.4.0：archiveSessionDurably 与 unarchiveSession 优先调用官方公开接口且保持幂等', async () => {
+  let archived = ['s-old'];
+  const setState = vi.fn(async () => {});
+  const archiveSession = vi.fn(async (id: string) => {
+    if (!archived.includes(id)) archived = [...archived, id];
+  });
+  const unarchiveSessionApi = vi.fn(async (id: string) => {
+    archived = archived.filter((x) => x !== id);
+  });
+  const registry = {
+    get archivedSessionIds() { return archived; },
+    archiveSession,
+    unarchiveSession: unarchiveSessionApi,
+    setState,
+  };
+  const ctx = { get: (name: string) => (name === 'workspaceRegistry' ? registry : undefined) } as never;
+  const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+
+  // 1. 已归档会话再次归档 → 幂等跳过，不触发写盘
+  expect(await archiveSessionDurably(ctx, 's-old', logger)).toBe(false);
+  expect(archiveSession).not.toHaveBeenCalled();
+
+  // 2. 新会话归档 → 调用官方 archiveSession(id, { stopActivity: true })，不触碰内部 setState
+  expect(await archiveSessionDurably(ctx, 's-new', logger)).toBe(true);
+  expect(archiveSession).toHaveBeenCalledExactlyOnceWith('s-new', { stopActivity: true });
+  expect(setState).not.toHaveBeenCalled();
+
+  // 3. 反归档 → 调用官方 unarchiveSession(id)，不触碰内部 setState
+  expect(await unarchiveSession(ctx, 's-new', logger)).toBe(true);
+  expect(unarchiveSessionApi).toHaveBeenCalledExactlyOnceWith('s-new');
+  expect(setState).not.toHaveBeenCalled();
+
+  // 4. 未归档会话再次反归档 → 幂等跳过
+  expect(await unarchiveSession(ctx, 's-new', logger)).toBe(false);
+  expect(unarchiveSessionApi).toHaveBeenCalledTimes(1);
+});
+
+it('DSH 0.2.2 / 0.3.x：缺少官方公开归档/反归档方法时回退内部 setState 兼容路径', async () => {
+  const state = { initialized: true, workspaceIds: ['w1'], archivedSessionIds: ['s-1'] };
+  const setState = vi.fn(async (next: typeof state) => {
+    state.archivedSessionIds = [...next.archivedSessionIds];
+  });
+  const enqueueOperation = vi.fn(async <T,>(op: () => Promise<T>) => await op());
+  const registry = {
+    get archivedSessionIds() { return state.archivedSessionIds; },
+    state,
+    setState,
+    enqueueOperation,
+  };
+  const ctx = { get: (name: string) => (name === 'workspaceRegistry' ? registry : undefined) } as never;
+  const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+
+  expect(await archiveSessionDurably(ctx, 's-2', logger)).toBe(true);
+  expect(state.archivedSessionIds).toEqual(['s-1', 's-2']);
+  expect(await unarchiveSession(ctx, 's-1', logger)).toBe(true);
+  expect(state.archivedSessionIds).toEqual(['s-2']);
+  expect(enqueueOperation).toHaveBeenCalledTimes(2);
+  expect(setState).toHaveBeenCalledTimes(2);
+});

@@ -5090,4 +5090,74 @@ export default async function (ctx, next) {
     expect(rawUncErr).toBeDefined();
     expect(isUncertainNetworkError(rawUncErr)).toBe(true);
   });
+
+  it('DSH 0.4.0 expandMarkdown 回归：buildOfficialMarkdownElement 与按钮卡片经单源 attrs.content 展开后无双份渲染且零残留 <markdown>', () => {
+    const sampleMd = '## 测试标题\n\n第一段 **加粗** 正文';
+    const mdNode = buildOfficialMarkdownElement(sampleMd);
+    expect(mdNode.type).toBe('markdown');
+    expect(mdNode.attrs?.content).toBe(sampleMd);
+    expect(mdNode.children).toEqual([{ type: 'text', attrs: { content: sampleMd }, children: [] }]);
+
+    // 模拟 DSH 0.4.0 packages/experimental/im/src/markdown.ts expandNode 逻辑：
+    // 遇到 <markdown> 时按 child.attrs.content 解析并整体替换该节点（绝不拼接 child.children）
+    const simulateV04Expand = (node: SatoriElementLike): SatoriElementLike => {
+      const outChildren: SatoriElementLike[] = [];
+      for (const child of node.children ?? []) {
+        if (child.type === 'markdown') {
+          const src = String(child.attrs?.content ?? '');
+          outChildren.push({ type: 'p', attrs: {}, children: [{ type: 'text', attrs: { content: src }, children: [] }] });
+        } else {
+          outChildren.push(simulateV04Expand(child));
+        }
+      }
+      return { ...node, children: outChildren };
+    };
+    const collectTexts = (node: SatoriElementLike): string[] => {
+      const out: string[] = [];
+      if (node.type === 'text' && typeof node.attrs?.content === 'string') out.push(node.attrs.content);
+      for (const c of node.children ?? []) out.push(...collectTexts(c));
+      return out;
+    };
+    const hasMarkdownTag = (node: SatoriElementLike): boolean =>
+      node.type === 'markdown' || (node.children ?? []).some(hasMarkdownTag);
+
+    // 1. 纯流式/消息根包裹 <markdown>
+    const expandedSingle = simulateV04Expand({ type: 'message', attrs: {}, children: [mdNode] });
+    expect(hasMarkdownTag(expandedSingle)).toBe(false);
+    expect(collectTexts(expandedSingle)).toEqual([sampleMd]);
+
+    // 2. 按钮卡片里的 <markdown> 节点同样只保留单份正文，展开后零 <markdown> 且按钮完整
+    const larkBot: ImCoreBotLike = {
+      id: 'lark:cli_md_v04',
+      platform: 'lark',
+      selfId: 'cli_md_v04',
+      modes: {
+        card: {
+          id: 'card',
+          elements: { has: (k: string) => ['element.b', 'element.button.action', 'element.button.confirm'].includes(k) },
+          limits: { 'limit.buttons.row': 5, 'limit.buttons.rows': 5 },
+        },
+      },
+    };
+    const larkChan = probeOfficialChannelInfo({
+      platform: 'lark',
+      satoriId: 'lark:cli_md_v04',
+      getFallbackBot: () => larkBot,
+    });
+    const card = buildOfficialButtonCardElement({
+      markdownText: sampleMd,
+      keyboard: { rows: [{ buttons: [{ id: 'b1', render_data: { label: '确认' }, action: { type: 2, data: '/ok', enter: true } }] }] },
+      channel: larkChan,
+      registry: new OfficialButtonRegistry(),
+      chatKey: 'lark:cli_md_v04|oc_md',
+      scope: 'group',
+      peerId: 'oc_md',
+    });
+    expect(card).not.toBeNull();
+    const expandedCard = simulateV04Expand(card!.element);
+    expect(hasMarkdownTag(expandedCard)).toBe(false);
+    // 正文只出现一次（绝不因 attrs.content + children 出现两次）
+    const bodyHits = collectTexts(expandedCard).filter((t) => t === sampleMd);
+    expect(bodyHits).toHaveLength(1);
+  });
 });

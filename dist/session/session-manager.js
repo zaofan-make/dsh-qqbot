@@ -1075,6 +1075,7 @@ export class SessionManager {
                                 return { status: 'superseded' };
                             }
                             try {
+                                // 保留 mode: 'create' 以兼容 DSH 0.3.0-rc.1~rc.3；0.3.0-rc.4 与 0.4.0 运行时仍接受该项（仅拒绝 'restore'），待 2.1.0 放弃旧版后再移除
                                 created = await this.agents.createFromData(childData, {
                                     mode: 'create',
                                     ...(route ? { agentOptions: this.toAgentOptions(route) } : {}),

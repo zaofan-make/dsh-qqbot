@@ -64,6 +64,10 @@ function getRegistry(ctx) {
 // ───────────────────────────────────────────────────────────────────────────
 // 反归档
 // ───────────────────────────────────────────────────────────────────────────
+/** 是否能直接读到当前归档集合（区分“可读且未命中”与“最小桩未暴露集合”） */
+function hasReadableArchivedList(registry) {
+    return Array.isArray(registry.archivedSessionIds) || Array.isArray(registry.state?.archivedSessionIds);
+}
 /** 读当前归档集合(getter 优先, 回落 state 字段) */
 function readArchived(registry) {
     const direct = registry.archivedSessionIds;
@@ -72,8 +76,15 @@ function readArchived(registry) {
     const raw = registry.state?.archivedSessionIds;
     return Array.isArray(raw) ? raw.map(String) : [];
 }
-/** 真正把 id 从归档集合里摘掉(串行 + 持久化) */
+/** 真正把 id 从归档集合里摘掉(优先走 DSH 0.4 官方公开接口，老宿主回退内部写盘) */
 async function removeFromArchived(registry, sessionId) {
+    // 优先走官方公开方法：内部自带 enqueueOperation 串行化并派发 workspace/session-unarchiving 事件
+    if (typeof registry.unarchiveSession === 'function') {
+        if (hasReadableArchivedList(registry) && !readArchived(registry).includes(sessionId))
+            return false;
+        await registry.unarchiveSession(sessionId);
+        return true;
+    }
     const write = async () => {
         const archived = readArchived(registry);
         if (!archived.includes(sessionId))
@@ -140,10 +151,18 @@ export function workspaceAttachState() {
 // 正向归档（开新档时把被取代的旧会话收进「已归档」）
 // ───────────────────────────────────────────────────────────────────────────
 /**
- * 把 id 加进归档集合（串行 + 持久化）。
+ * 把 id 加进归档集合（优先走 DSH 官方公开 archiveSession，老宿主回退内部写盘）。
  * 与 {@link removeFromArchived} 严格对称：同一个 registry 写入队列，不会和宿主 UI 的归档写交错。
  */
 async function addToArchived(registry, sessionId) {
+    // 优先走官方公开方法：自动串行化、从 pinnedSessionIds 摘除并派发 workspace/session-archived；
+    // 传 stopActivity: true 避免旧档刚被 /new 替换时因异步活动残留触发 WorkspaceActiveSessionError。
+    if (typeof registry.archiveSession === 'function') {
+        if (hasReadableArchivedList(registry) && readArchived(registry).includes(sessionId))
+            return false;
+        await registry.archiveSession(sessionId, { stopActivity: true });
+        return true;
+    }
     const write = async () => {
         const archived = readArchived(registry);
         if (archived.includes(sessionId))

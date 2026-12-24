@@ -79,9 +79,9 @@ export interface DshAgentRegistry {
         };
         setup?: AgentSetup;
     }): Promise<DshAgentHandle>;
-    /** DSH 0.3：基于已获取的 SessionData（如 data.fork() 产物）创建 agent */
-    createFromData?(data: unknown, options: {
-        mode: 'create' | 'restore';
+    /** DSH 0.3 / 0.4：基于已获取的 SessionData（如 data.fork() 产物）创建 agent（0.3.0-rc.4+ 可省略 mode，但仍兼容 mode:'create'） */
+    createFromData?(data: unknown, options?: {
+        mode?: 'create' | 'restore';
         agentOptions?: {
             provider?: string;
             model?: string;

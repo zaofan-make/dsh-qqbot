@@ -28,6 +28,28 @@ import {
   slimChoiceFile,
 } from '@zaofan/dsh-qqbot/slim-choice-store';
 
+/**
+ * 根据 workspaceRegistry 与会话 ID 集合反查工作区主目录路径。
+ * 兼容 DSH 0.4.0（WorkspaceEntity.sessionIds + defaultEnvironmentId + environments.mainDirectory）
+ * 与 DSH 0.2.2 / 0.3.x（record.sessionIds + record.path）。
+ */
+export function resolveWorkspacePathFromRegistry(reg, sidSet) {
+  if (!reg || typeof reg.list !== 'function' || !sidSet || !sidSet.size) return '';
+  const all = reg.list() || [];
+  const hit = all.find((w) => {
+    const ids = (w && Array.isArray(w.sessionIds) ? w.sessionIds : (w && w.record && w.record.sessionIds)) || [];
+    return ids.some((s) => sidSet.has(String(s)));
+  });
+  if (!hit) return '';
+  const envId = hit.defaultEnvironmentId || (hit.record && hit.record.defaultEnvironmentId);
+  if (envId && reg.environments && typeof reg.environments.mainDirectory === 'function') {
+    const mainDir = reg.environments.mainDirectory(envId);
+    if (mainDir) return String(mainDir);
+  }
+  if (hit.record && hit.record.path) return String(hit.record.path);
+  return '';
+}
+
 export const name = 'qqbot-settings';
 /**
  * 服务依赖(2026-09-10 排查修复): 只声明必备的 settings/webServer。
@@ -2552,12 +2574,8 @@ export function apply(ctx) {
             }
           }
           if (sidSet.size) {
-            const all = reg.list() || [];
-            const hit = all.find((w) => {
-              const ids = (w && w.record && w.record.sessionIds) || [];
-              return ids.some((s) => sidSet.has(String(s)));
-            });
-            if (hit && hit.record && hit.record.path) return String(hit.record.path);
+            const resolved = resolveWorkspacePathFromRegistry(reg, sidSet);
+            if (resolved) return resolved;
           }
         }
       }
