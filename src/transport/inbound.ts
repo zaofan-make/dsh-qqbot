@@ -1685,10 +1685,10 @@ export async function handleInbound(
     return;
   }
   // 提前拦截同会话已确认/正在派发的重复平台 messageId：绝不提前改写回合状态，也不吞掉新攒静默摘要（由 finally 归还）
-  // 按钮合成消息（btn:*）依赖进程内按钮注册表授权，重启后本应 fail-closed，不纳入跨重启投递日志
+  // 按钮合成消息（btn:*）与单回合面板配置（panelAuth）依赖瞬时授权/忙时隔离，重启后本应 fail-closed，不纳入跨重启投递日志
   const inboundMsgIdRaw = String(msg.messageId ?? '').trim();
-  const isEphemeralButtonMsg = inboundMsgIdRaw.startsWith('btn:');
-  const inboundJournal = !isEphemeralButtonMsg
+  const skipJournal = inboundMsgIdRaw.startsWith('btn:') || panelAuth;
+  const inboundJournal = !skipJournal
     && typeof (manager as { getDeliveryJournal?: () => DeliveryJournal }).getDeliveryJournal === 'function'
     ? (manager as { getDeliveryJournal: () => DeliveryJournal }).getDeliveryJournal()
     : undefined;

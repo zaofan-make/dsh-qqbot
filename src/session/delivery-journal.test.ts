@@ -884,5 +884,37 @@ describe('SessionManager + handleInbound 两阶段投递与崩溃恢复端到端
     const sumV3 = await hV3.manager.recoverPendingDeliveries();
     expect(sumV3.replayed).toBe(1);
     expect(recV3.replyTarget.msgId).toBe('LIVE_RT_KEEP');
+
+    // 7. v4 收口：仅含空白项的 allowlist（[' ']）必须拒绝（绝不误放大成 '*'），且 panelAuth 不落盘
+    resetDeliveryJournalCache();
+    const hV4 = makeHarness({
+      appId: 'app-v4',
+      useCordisGet: true,
+      access: { groupMode: 'allowlist', groupAllow: [' '], c2cMode: 'allowlist', c2cAllow: [''] },
+    });
+    const rPanel: { dispatched: boolean; reason?: string } = { dispatched: false };
+    await handleInbound({
+      kind: 'group', senderId: 'OWNER_1', senderName: '指令面板配置', content: 'guide',
+      messageId: '', timestamp: new Date().toISOString(), groupOpenid: 'G_V4', msgType: 0,
+    }, hV4.manager, hV4.config, silentLogger, {
+      qqInboundForceWake: true, qqInboundPanelAuthorized: true, qqInboundResult: rPanel,
+    });
+    expect(rPanel.dispatched).toBe(true);
+    expect(hV4.manager.getDeliveryJournal().listPending().filter((x) => x.peerId === 'G_V4')).toHaveLength(0);
+
+    const recV4 = hV4.manager.findByPeer('group', 'G_V4')!;
+    hV4.manager.getDeliveryJournal().recordIntent({
+      deliveryId: 'v4-whitespace-allow',
+      sessionKey: recV4.sessionKey,
+      sessionId: recV4.sessionId,
+      scope: 'group',
+      peerId: 'G_V4',
+      mode: 'followup',
+      text: '仅含空白项白名单不应放行',
+      createdAt: Date.now() - 2_000,
+    });
+    const sumV4 = await hV4.manager.recoverPendingDeliveries();
+    expect(sumV4.dropped).toBe(1);
+    expect(sumV4.replayed).toBe(0);
   });
 });

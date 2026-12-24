@@ -4774,17 +4774,19 @@ export class SessionManager {
       if (entry.scope === 'c2c') {
         if (acc.c2cMode === 'disabled') return false;
         if (acc.c2cMode === 'allowlist') {
-          const allow = Array.isArray(acc.c2cAllow) ? acc.c2cAllow.map((x) => String(x ?? '').trim()).filter(Boolean) : [];
-          // 与自研 QQ 实时管线（middleware-setup.ts）一致：空白名单等价 ['*']
-          if (allow.length === 0 || allow.includes('*')) return true;
+          const rawAllow = Array.isArray(acc.c2cAllow) ? acc.c2cAllow : [];
+          const allow = rawAllow.map((x) => String(x ?? '').trim()).filter(Boolean);
+          // 与自研 QQ 实时管线（middleware-setup.ts）一致：仅原始数组为空或显式包含 '*' 时全部放行，避免 [' '] 被误扩大
+          if (rawAllow.length === 0 || allow.includes('*')) return true;
           return allow.includes(entry.peerId) || (Boolean(entry.senderId) && allow.includes(String(entry.senderId)));
         }
         return true;
       }
       if (acc.groupMode === 'disabled') return false;
       if (acc.groupMode === 'allowlist') {
-        const allow = Array.isArray(acc.groupAllow) ? acc.groupAllow.map((x) => String(x ?? '').trim()).filter(Boolean) : [];
-        if (allow.length === 0 || allow.includes('*')) return true;
+        const rawAllow = Array.isArray(acc.groupAllow) ? acc.groupAllow : [];
+        const allow = rawAllow.map((x) => String(x ?? '').trim()).filter(Boolean);
+        if (rawAllow.length === 0 || allow.includes('*')) return true;
         return allow.includes(entry.peerId);
       }
       return true;
@@ -4956,7 +4958,7 @@ export class SessionManager {
         });
         const msg = withDeterministicMessageId(baseMsg as unknown as Record<string, unknown>, entry.messageId);
 
-        const hostBusy = record.turnDispatched === true || record.turnActive === true;
+        const hostBusy = record.turnDispatched === true;
         if (!hostBusy) {
           this.clearWebDirectTurn(record.sessionId);
           record.turnSenderId = entry.isHumanInbound === true && entry.senderId ? entry.senderId : undefined;
