@@ -1,3 +1,15 @@
+## 2.0.1 (2026-12-24)
+
+### 提问卡兼容 `deep-ptc`、普通 fork 对齐 DSH 0.3 规范、侧边栏排序恢复丝滑
+
+- **修复单选提问卡与 `deep-ptc` 决策镜像兼容（PR #166 / Fixes #165）**：
+  - `optionsKeyboard()` 按钮 `id` 改为极短纯字母数字串（`q_<token>_<idx>` / `qc_<token>`），彻底杜绝超长带冒号 `qid`（如 `dpt:card:task-confirm-3:3:0:decision`）在携带 `group_id` 时触发 QQ `rows.buttons.id无效`，同时完整保留群聊/私聊单选互斥变灰体验；
+  - `handleInteraction()` 对 `q:` 选项与 `qc:` 抢答回调改为从右切分（`lastIndexOf(':')`），完美兼容含任意数量冒号的 `qid`；
+  - `dpt:` 决策镜像题强制走 `blocking` 模式，不再在默认 `async` 下返回占位 `custom` 文案导致任务确认卡被立即误判为修订请求撤回（Web 端点击通过 `signal.abort()` 自动清理 pending）。
+- **普通 fork / `/new` 对齐 DSH 0.3 官方文档（兼容 `dsh-deep-ptc-mode#114`）**：移除 `SessionManager.forkToNewSession()` 四处普通分叉/新建分支中的多余 `parentSession`，避免无 `origin` 且 `delegationDepth=0` 的普通会话被外部插件误分类为子 Agent。
+- **侧边栏会话排序适配 DSH 0.3**：前端新增 `isManualOrderMode()` 护栏，在宿主原生「最近更新（`orderBy: 'updated'`）」模式下完全放手不插手，不再偷偷把用户切死成「手动排序」；在「手动排序（`orderBy: 'manual'`）」模式下改用 DSH 0.3 官方 `sessionController.list()` 读取 SQLite 与内存实时活动时间、用 `workspaceRegistry.pinnedSessionIds` 读取权威置顶列表，并同步写入 `application/x-dsh-session` 拖拽数据。
+
+---
 ## 2.0.0 (2026-12-23)
 
 ### 大版本里程碑：不止 QQ！一等接管 DSH 官方 IM（飞书 / Lark 首发），全套能力与交互卡片跨平台上岗
