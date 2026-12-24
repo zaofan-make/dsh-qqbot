@@ -34,8 +34,10 @@ import {
   DEFAULT_RECOVERY_MAX_AGE_MS,
   flushSessionDurably,
   getDeliveryJournal,
+  hasCordisServiceLookup,
   isMessageInsertedInSessionLog,
   withDeterministicMessageId,
+  type DeliveryJournalEntry,
   type RecoverySummary,
 } from './delivery-journal.js';
 
@@ -4711,34 +4713,38 @@ export class SessionManager {
   }
 
   /**
-   * Phase 2 投递落盘确认：调用 DSH 0.4 `ctx.sessions.flush(session)` 确认事件刷盘后标记 `delivered`。
-   * 若宿主未提供 `sessions.flush`（如轻量测试桩），直接完成结算；若刷盘失败/超时则保持 `pending`，
-   * 留待崩溃恢复期校验 `sessionPersistence` 或自然过期。
+   * Phase 2 投递落盘确认：调用 DSH 0.4 `ctx.get('sessions').flush(session)` 确认事件刷盘后标记 `delivered`。
+   * 仅当宿主不具备 Cordis `.get()` 容器（轻量单测桩）且缺失 `sessions.flush` 时直接完成结算；
+   * 真实宿主下 `flush` 未就绪/失败/超时则保持 `pending`，留待崩溃恢复期校验 `sessionPersistence` 或自然过期。
    */
   async confirmDelivery(record: SessionRecord, deliveryId: string): Promise<boolean> {
     const id = String(deliveryId ?? '').trim();
     if (!id) return false;
+    const targetSession = record.agent.session;
+    const targetSid = record.sessionId;
     const journal = this.getDeliveryJournal();
-    const res = await flushSessionDurably(this.ctx, record.agent.session);
-    if (res.ok || res.reason === 'unsupported') {
+    const res = await flushSessionDurably(this.ctx, targetSession);
+    const realHost = hasCordisServiceLookup(this.ctx);
+    if (res.ok || (res.reason === 'unsupported' && !realHost)) {
       journal.markDelivered(id, res.reason);
       return true;
     }
     this.logger.warn?.(
-      `[delivery-journal] sessions.flush 未确认落盘(暂保留 pending): deliveryId=${id} sid=${record.sessionId} reason=${res.reason}${res.error ? ` err=${res.error}` : ''}`,
+      `[delivery-journal] sessions.flush 未确认落盘(暂保留 pending): deliveryId=${id} sid=${targetSid} reason=${res.reason}${res.error ? ` err=${res.error}` : ''}`,
     );
     return false;
   }
 
   /**
-   * 启动恢复：扫描未决投递日志，在严格防诈尸 TTL（默认 2 分钟）与会话代次校验下，
-   * 对未进入宿主持久化日志 `agent/inbox/spliced` 的有效条目执行确定性重放。
+   * 启动恢复：扫描归属本实例的未决投递日志，在严格防诈尸 TTL（默认 2 分钟）、访问策略校验、
+   * 跨账号归属隔离与宿主持久化查重下，对未进入 `agent/inbox/spliced` 的有效条目执行确定性重放。
    */
   async recoverPendingDeliveries(opts?: {
     maxAgeMs?: number;
     maxTotal?: number;
     maxPerChat?: number;
     force?: boolean;
+    isAllowed?: (entry: DeliveryJournalEntry) => boolean;
   }): Promise<RecoverySummary> {
     const summary: RecoverySummary = { scanned: 0, replayed: 0, deduped: 0, expired: 0, dropped: 0, failed: 0 };
     if (this.disposed) return summary;
@@ -4746,12 +4752,45 @@ export class SessionManager {
     this.pendingDeliveryRecoveryRan = true;
 
     const journal = this.getDeliveryJournal();
+    if (!journal.ensureLoaded()) {
+      summary.failed += 1;
+      return summary;
+    }
+
     const maxAgeMs = Math.max(1_000, opts?.maxAgeMs ?? journal.recoveryMaxAgeMs ?? DEFAULT_RECOVERY_MAX_AGE_MS);
     const maxTotal = Math.max(1, opts?.maxTotal ?? 20);
     const maxPerChat = Math.max(1, opts?.maxPerChat ?? 5);
+    const realHost = hasCordisServiceLookup(this.ctx);
 
-    summary.expired += journal.pruneExpiredPending(maxAgeMs);
-    const candidates = journal.listPending();
+    // 跨账号归属守卫：共用 dataRoot 时绝不触碰、淘汰或重放其他账号的未决条目
+    const ownsEntry = (e: DeliveryJournalEntry): boolean => this.sessionKey(e.scope, e.peerId) === e.sessionKey;
+
+    const checkAccess = (entry: DeliveryJournalEntry): boolean => {
+      if (typeof opts?.isAllowed === 'function') {
+        try { return Boolean(opts.isAllowed(entry)); } catch { return false; }
+      }
+      const acc = this.config.access;
+      if (!acc) return true;
+      if (entry.scope === 'c2c') {
+        if (acc.c2cMode === 'disabled') return false;
+        if (acc.c2cMode === 'allowlist') {
+          const allow = Array.isArray(acc.c2cAllow) ? acc.c2cAllow.map((x) => String(x ?? '').trim()).filter(Boolean) : [];
+          if (allow.includes('*')) return true;
+          return allow.includes(entry.peerId) || (Boolean(entry.senderId) && allow.includes(String(entry.senderId)));
+        }
+        return true;
+      }
+      if (acc.groupMode === 'disabled') return false;
+      if (acc.groupMode === 'allowlist') {
+        const allow = Array.isArray(acc.groupAllow) ? acc.groupAllow.map((x) => String(x ?? '').trim()).filter(Boolean) : [];
+        if (allow.includes('*')) return true;
+        return allow.includes(entry.peerId);
+      }
+      return true;
+    };
+
+    summary.expired += journal.pruneExpiredPending(maxAgeMs, ownsEntry);
+    const candidates = journal.listPending().filter(ownsEntry);
     summary.scanned = candidates.length + summary.expired;
     if (candidates.length === 0) {
       if (summary.expired > 0) {
@@ -4765,6 +4804,7 @@ export class SessionManager {
 
     for (const entry of candidates) {
       if (this.disposed) break;
+      if (!ownsEntry(entry)) continue;
 
       if ((this.config as { outboundMode?: string }).outboundMode === 'nothink') {
         journal.markDropped(entry.deliveryId, 'outbound-nothink');
@@ -4772,7 +4812,7 @@ export class SessionManager {
         continue;
       }
 
-      if (Date.now() - entry.createdAt > maxAgeMs) {
+      if (journal.nowMs() - entry.createdAt > maxAgeMs) {
         journal.markDropped(entry.deliveryId, 'expired-ttl');
         summary.expired += 1;
         continue;
@@ -4780,6 +4820,12 @@ export class SessionManager {
 
       if (!entry.text.trim()) {
         journal.markDropped(entry.deliveryId, 'empty-text');
+        summary.dropped += 1;
+        continue;
+      }
+
+      if (!checkAccess(entry)) {
+        journal.markDropped(entry.deliveryId, 'access-revoked');
         summary.dropped += 1;
         continue;
       }
@@ -4797,38 +4843,46 @@ export class SessionManager {
         continue;
       }
 
-      // 先查宿主持久化日志：若崩溃前已落入 agent/inbox/spliced，则直接标记 delivered，绝不重复发送
-      const preCheck = await isMessageInsertedInSessionLog(this.ctx, entry.sessionId, entry.messageId);
-      if (preCheck.status === 'inserted') {
-        journal.markDelivered(entry.deliveryId, 'already-in-session-log');
+      // 与实时入站共享进程内投递占位，避免启动恢复与平台重推并发双发
+      if (!journal.claimActive(entry.deliveryId)) {
         summary.deduped += 1;
-        continue;
-      }
-      if (preCheck.status === 'error') {
-        // fail-closed：读取会话日志失败时绝不盲目重放造成重复回复
-        this.logger.warn?.(
-          `[delivery-journal] 跳过重放(sessionPersistence 读取异常): deliveryId=${entry.deliveryId} sid=${entry.sessionId} err=${preCheck.error ?? 'unknown'}`,
-        );
-        summary.failed += 1;
-        continue;
-      }
-
-      const chatCount = perChatReplayed.get(entry.sessionKey) ?? 0;
-      if (summary.replayed >= maxTotal || chatCount >= maxPerChat) {
-        journal.markDropped(entry.deliveryId, 'replay-cap-exceeded');
-        summary.dropped += 1;
         continue;
       }
 
       try {
-        const record = await this.getOrCreate(
-          entry.scope,
-          entry.peerId,
-          entry.senderId ?? '',
-          entry.replyTarget,
-        );
+        // 先查宿主持久化日志：若崩溃前已落入 agent/inbox/spliced，则直接标记 delivered，绝不重复发送
+        const preCheck = await isMessageInsertedInSessionLog(this.ctx, entry.sessionId, entry.messageId);
+        if (preCheck.status === 'inserted') {
+          journal.markDelivered(entry.deliveryId, 'already-in-session-log');
+          summary.deduped += 1;
+          continue;
+        }
+        if (preCheck.status === 'error' || (preCheck.status === 'unsupported' && realHost)) {
+          // fail-closed：读取会话日志失败或真实宿主 sessionPersistence 尚未就绪时保留 pending，绝不盲目重放
+          this.logger.warn?.(
+            `[delivery-journal] 跳过重放(sessionPersistence 不可用): deliveryId=${entry.deliveryId} sid=${entry.sessionId} status=${preCheck.status}${preCheck.error ? ` err=${preCheck.error}` : ''}`,
+          );
+          summary.failed += 1;
+          continue;
+        }
+
+        const chatCount = perChatReplayed.get(entry.sessionKey) ?? 0;
+        if (summary.replayed >= maxTotal || chatCount >= maxPerChat) {
+          journal.markDropped(entry.deliveryId, 'replay-cap-exceeded');
+          summary.dropped += 1;
+          continue;
+        }
+
+        // 若当前会话已在线活跃，先直接复用而不经 getOrCreate 提前覆写实时出站 replyTarget
+        const existingRec = this.sessions.get(entry.sessionKey);
+        const existingLive = existingRec && (!existingRec.adopted || this.agents.get(existingRec.sessionId) === existingRec.agent)
+          ? existingRec
+          : undefined;
+        const record = existingLive
+          ?? await this.getOrCreate(entry.scope, entry.peerId, entry.senderId ?? '', entry.replyTarget);
+
         if (this.disposed) break;
-        if (Date.now() - entry.createdAt > maxAgeMs) {
+        if (journal.nowMs() - entry.createdAt > maxAgeMs) {
           journal.markDropped(entry.deliveryId, 'expired-ttl');
           summary.expired += 1;
           continue;
@@ -4839,7 +4893,7 @@ export class SessionManager {
           continue;
         }
 
-        // 若复用到了进程内已在线的活 Agent，先 flush 再复核持久化日志，消除内存缓冲未刷盘的窗口
+        // 先 flush 再复核持久化日志，消除活跃 Agent 内存缓冲未刷盘的去重盲区
         const preFlush = await flushSessionDurably(this.ctx, record.agent.session);
         if (preFlush.ok) {
           const postCheck = await isMessageInsertedInSessionLog(this.ctx, entry.sessionId, entry.messageId);
@@ -4848,19 +4902,26 @@ export class SessionManager {
             summary.deduped += 1;
             continue;
           }
-          if (postCheck.status === 'error') {
+          if (postCheck.status === 'error' || (postCheck.status === 'unsupported' && realHost)) {
             this.logger.warn?.(
-              `[delivery-journal] 复核会话日志异常(放弃本次重放): deliveryId=${entry.deliveryId} err=${postCheck.error ?? 'unknown'}`,
+              `[delivery-journal] 复核会话日志不可用(放弃本次重放): deliveryId=${entry.deliveryId} status=${postCheck.status}${postCheck.error ? ` err=${postCheck.error}` : ''}`,
             );
             summary.failed += 1;
             continue;
           }
+        } else if (preFlush.reason !== 'unsupported' || realHost) {
+          // 明确 flush 失败/超时/无持久化监听器时 fail-closed，避免在活跃会话已收件但未落盘窗口重复派发
+          this.logger.warn?.(
+            `[delivery-journal] 恢复前 sessions.flush 未通过(fail-closed 保留 pending): deliveryId=${entry.deliveryId} reason=${preFlush.reason}${preFlush.error ? ` err=${preFlush.error}` : ''}`,
+          );
+          summary.failed += 1;
+          continue;
         }
 
-        // 最终同步提交守卫：防止 await flush/read 期间发生换档、重置、重复结算或卸载
+        // 最终同步提交守卫（最后一个 await 之后、调用 agent 之前，中间零 await）
+        if (this.disposed) break;
         if (
-          this.disposed
-          || this.sessions.get(entry.sessionKey) !== record
+          this.sessions.get(entry.sessionKey) !== record
           || record.sessionId !== entry.sessionId
           || this.isSessionRetired(entry.sessionId)
         ) {
@@ -4868,26 +4929,44 @@ export class SessionManager {
           summary.dropped += 1;
           continue;
         }
+        if ((this.config as { outboundMode?: string }).outboundMode === 'nothink') {
+          journal.markDropped(entry.deliveryId, 'outbound-nothink');
+          summary.dropped += 1;
+          continue;
+        }
+        if (!checkAccess(entry)) {
+          journal.markDropped(entry.deliveryId, 'access-revoked');
+          summary.dropped += 1;
+          continue;
+        }
+        if (journal.nowMs() - entry.createdAt > maxAgeMs) {
+          journal.markDropped(entry.deliveryId, 'expired-ttl');
+          summary.expired += 1;
+          continue;
+        }
         if (journal.isDelivered(entry.deliveryId)) {
           summary.deduped += 1;
           continue;
         }
 
-        const msg = withDeterministicMessageId({
-          role: 'user' as const,
-          content: [{ type: 'text' as const, text: entry.text }],
-          source: { kind: entry.sourceKind || 'user' },
-        }, entry.messageId);
+        const baseMsg = createUserMessage({
+          content: [{ type: 'text', text: entry.text }],
+          source: (entry.sourceKind && entry.sourceKind !== 'user' ? { kind: entry.sourceKind } : { kind: 'user' }) as never,
+        });
+        const msg = withDeterministicMessageId(baseMsg as unknown as Record<string, unknown>, entry.messageId);
 
         const hostBusy = record.turnDispatched === true;
         if (!hostBusy) {
           this.clearWebDirectTurn(record.sessionId);
           record.turnSenderId = entry.isHumanInbound === true && entry.senderId ? entry.senderId : undefined;
           record.panelTurnAuthorized = false;
+          record.turnOrigin = 'qq';
+          record.interjectLifted = false;
+          record.turnStartAt = Date.now();
+          if (existingLive) {
+            record.replyTarget = entry.replyTarget;
+          }
         }
-        record.turnOrigin = 'qq';
-        record.interjectLifted = false;
-        record.turnStartAt = Date.now();
         record.lastActivity = Date.now();
 
         const steerFn = (record.agent as unknown as { steer?: (m: unknown) => void }).steer;
@@ -4908,6 +4987,8 @@ export class SessionManager {
           `[delivery-journal] 启动恢复重放失败: deliveryId=${entry.deliveryId} key=${entry.sessionKey} err=${err instanceof Error ? err.message : String(err)}`,
         );
         summary.failed += 1;
+      } finally {
+        journal.releaseActive(entry.deliveryId);
       }
     }
 

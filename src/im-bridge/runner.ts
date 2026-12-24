@@ -618,10 +618,16 @@ export class ClaimedBotRuntime {
     if (messageKey) this.seenMessages.delete(messageKey);
   }
 
-  /** 启动就绪后触发本认领机器人的持久化投递日志恢复（非阻塞、幂等、2 分钟防诈尸 TTL） */
+  /** 启动就绪后触发本认领机器人的持久化投递日志恢复（非阻塞、幂等、2 分钟防诈尸 TTL、复核实时访问策略） */
   triggerPendingDeliveryRecovery(): void {
     if (this.disposed) return;
-    void this.manager.recoverPendingDeliveries().catch((err) => {
+    void this.manager.recoverPendingDeliveries({
+      isAllowed: (entry) => this.isAccessAllowed({
+        scope: entry.scope,
+        peerId: entry.peerId,
+        senderId: entry.senderId ?? '',
+      } as InboundEnvelope),
+    }).catch((err) => {
       this.logger.warn?.(
         `[im-bridge][delivery-journal] 启动恢复异常 (${this.satoriId}): ${err instanceof Error ? err.message : String(err)}`,
       );

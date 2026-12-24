@@ -1684,6 +1684,26 @@ export async function handleInbound(
     setInboundResult(false, isCurrentTurnOwnerOrPanel(record) ? 'busy' : 'busy-non-owner');
     return;
   }
+  // 提前拦截同会话已确认/正在派发的重复平台 messageId：绝不提前改写回合状态，也不吞掉新攒静默摘要（由 finally 归还）
+  const inboundMsgIdRaw = String(msg.messageId ?? '').trim();
+  const inboundJournal = typeof (manager as { getDeliveryJournal?: () => DeliveryJournal }).getDeliveryJournal === 'function'
+    ? (manager as { getDeliveryJournal: () => DeliveryJournal }).getDeliveryJournal()
+    : undefined;
+  if (inboundJournal && inboundMsgIdRaw) {
+    const earlyDeliveryId = `msg:${record.sessionId}:${inboundMsgIdRaw}`;
+    if (inboundJournal.isDelivered(earlyDeliveryId) || inboundJournal.isActiveOrFreshPending(earlyDeliveryId)) {
+      try { mwState.qqCooldownRollback?.restore(); } catch { /* ignore */ }
+      mwState.qqCooldownRollback = undefined;
+      setInboundResult(false, 'delivery-duplicate');
+      logger.debug(`[delivery-journal] 跳过重复入站消息(早退未改写回合态): deliveryId=${earlyDeliveryId}`);
+      return;
+    }
+  }
+  const prevTurnOrigin = record.turnOrigin;
+  const prevInterjectLifted = record.interjectLifted;
+  const prevTurnStartAt = record.turnStartAt;
+  const prevTurnSenderId = record.turnSenderId;
+  const prevPanelTurnAuthorized = record.panelTurnAuthorized;
   // 置回合活跃(消息聚合, 2026-09-07): followup 发出即算回合开始, debounce 见忙攒消息; turn/end 由 outbound 复位
   // ★ 2026-12-06（fork 移植）：走 markTurnActive，顺带记 turnActiveAt（超时自愈的依据）。
   //   ⚠️ 此处仅预占位 `turnActive`（不写 `turnSenderId`），真正绑定推迟到 `followup` 前一微秒，
@@ -1731,26 +1751,19 @@ export async function handleInbound(
       setInboundResult(false, isCurrentTurnOwnerOrPanel(record) ? 'busy' : 'busy-non-owner');
       return;
     }
-    if (segOwnerOpenid) {
-      // ★ 主人定：主人在场亲自插话进当前回合（inject）允许中途提权，便于多步回合中授权；
-      //   非主人插话及不进当前回合的静默旁观/低分拦截绝不改写 turnSenderId。
-      record.turnSenderId = segOwnerOpenid;
-    }
     if (_isStaleAfterReset()) {
       _settleStalePendingSilent();
       setInboundResult(false, 'session-reset');
       return;
     }
-    const injectMsgIdRaw = String(msg.messageId ?? '').trim();
-    const injectDeliveryId = injectMsgIdRaw
-      ? `msg:${record.sessionId}:${injectMsgIdRaw}`
+    const injectDeliveryId = inboundMsgIdRaw
+      ? `msg:${record.sessionId}:${inboundMsgIdRaw}`
       : `syn:${randomUUID()}`;
-    const injectJournal = typeof (manager as { getDeliveryJournal?: () => DeliveryJournal }).getDeliveryJournal === 'function'
-      ? (manager as { getDeliveryJournal: () => DeliveryJournal }).getDeliveryJournal()
-      : undefined;
     let injectPayload: unknown = message;
-    if (injectJournal) {
-      const intent = injectJournal.recordIntent({
+    let injectPersisted = false;
+    let injectClaimed = false;
+    if (inboundJournal) {
+      const intent = inboundJournal.recordIntent({
         deliveryId: injectDeliveryId,
         sessionKey: record.sessionKey,
         sessionId: record.sessionId,
@@ -1763,30 +1776,51 @@ export async function handleInbound(
         sourceKind: 'user',
         isHumanInbound,
       });
-      if (intent.alreadyDelivered) {
-        _commitPendingSilent();
+      if (intent.alreadyDelivered || intent.alreadyPending) {
+        // 绝不调 _commitPendingSilent()，交给 finally 归还本条之后新攒的静默摘要
+        try { mwState.qqCooldownRollback?.restore(); } catch { /* ignore */ }
+        mwState.qqCooldownRollback = undefined;
         setInboundResult(false, 'delivery-duplicate');
-        logger.debug(`[delivery-journal] 跳过已确认投递的重复插话: deliveryId=${injectDeliveryId}`);
+        logger.debug(`[delivery-journal] 跳过重复插话(${intent.alreadyDelivered ? 'delivered' : 'pending'}): deliveryId=${injectDeliveryId}`);
         return;
       }
+      injectClaimed = inboundJournal.claimActive(injectDeliveryId);
+      if (!injectClaimed) {
+        try { mwState.qqCooldownRollback?.restore(); } catch { /* ignore */ }
+        mwState.qqCooldownRollback = undefined;
+        setInboundResult(false, 'delivery-duplicate');
+        return;
+      }
+      injectPersisted = intent.persisted;
       injectPayload = withDeterministicMessageId(message as unknown as Record<string, unknown>, intent.entry.messageId);
     }
-    commitPendingMemo();
     try {
-      record.agent.inject(injectPayload);
-    } catch (err) {
-      try { injectJournal?.markDropped(injectDeliveryId, 'dispatch-threw'); } catch { /* ignore */ }
-      throw err;
-    }
-    _commitPendingSilent();
-    setInboundResult(true);
-    logger.debug(`→ inject sent(回合中): key=${scope}:${peerId}`);
-    // 插话分支提前 return，别漏掉群历史缓存清理：按本批快照已消费的 messageId 清理，保留下载期间新到达的消息。
-    if (scope === 'group') {
-      consumeGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId, consumedHistoryIds());
-    }
-    if (injectJournal && typeof (manager as { confirmDelivery?: (r: SessionRecord, id: string) => Promise<boolean> }).confirmDelivery === 'function') {
-      await (manager as { confirmDelivery: (r: SessionRecord, id: string) => Promise<boolean> }).confirmDelivery(record, injectDeliveryId);
+      if (segOwnerOpenid) {
+        // ★ 主人定：主人在场亲自插话进当前回合（inject）允许中途提权，便于多步回合中授权；
+        //   非主人插话及不进当前回合的静默旁观/低分拦截绝不改写 turnSenderId。
+        record.turnSenderId = segOwnerOpenid;
+      }
+      commitPendingMemo();
+      try {
+        record.agent.inject(injectPayload);
+      } catch (err) {
+        if (injectPersisted) {
+          try { inboundJournal?.markDropped(injectDeliveryId, 'dispatch-threw'); } catch { /* ignore */ }
+        }
+        throw err;
+      }
+      _commitPendingSilent();
+      setInboundResult(true);
+      logger.debug(`→ inject sent(回合中): key=${scope}:${peerId}`);
+      // 插话分支提前 return，别漏掉群历史缓存清理：按本批快照已消费的 messageId 清理，保留下载期间新到达的消息。
+      if (scope === 'group') {
+        consumeGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId, consumedHistoryIds());
+      }
+      if (injectPersisted && typeof (manager as { confirmDelivery?: (r: SessionRecord, id: string) => Promise<boolean> }).confirmDelivery === 'function') {
+        await (manager as { confirmDelivery: (r: SessionRecord, id: string) => Promise<boolean> }).confirmDelivery(record, injectDeliveryId);
+      }
+    } finally {
+      if (injectClaimed) inboundJournal?.releaseActive(injectDeliveryId);
     }
     return;
   }
@@ -1812,29 +1846,30 @@ export async function handleInbound(
     setInboundResult(false, isCurrentTurnOwnerOrPanel(record) ? 'busy' : 'busy-non-owner');
     return;
   }
-  if (!hostBusy) {
-    if (record.sessionId && typeof (manager as { clearWebDirectTurn?: (sid: string) => void }).clearWebDirectTurn === 'function') {
-      (manager as { clearWebDirectTurn: (sid: string) => void }).clearWebDirectTurn(String(record.sessionId));
-    }
-    record.turnSenderId = isHumanInbound ? String(msg.senderId ?? '') : undefined;
-    const startByOwner = isHumanInbound && ownersWhitelist.includes(String(msg.senderId ?? '').trim());
-    record.panelTurnAuthorized = panelAuth || (hasPanelLeaseLive() && (startByOwner || segmentHasRecentOwner(segMain)));
-  }
   if (_isStaleAfterReset()) {
     _settleStalePendingSilent();
     setInboundResult(false, 'session-reset');
     return;
   }
-  const followupMsgIdRaw = String(msg.messageId ?? '').trim();
-  const followupDeliveryId = followupMsgIdRaw
-    ? `msg:${record.sessionId}:${followupMsgIdRaw}`
+  const followupDeliveryId = inboundMsgIdRaw
+    ? `msg:${record.sessionId}:${inboundMsgIdRaw}`
     : `syn:${randomUUID()}`;
-  const followupJournal = typeof (manager as { getDeliveryJournal?: () => DeliveryJournal }).getDeliveryJournal === 'function'
-    ? (manager as { getDeliveryJournal: () => DeliveryJournal }).getDeliveryJournal()
-    : undefined;
   let followupPayload: unknown = message;
-  if (followupJournal) {
-    const intent = followupJournal.recordIntent({
+  let followupPersisted = false;
+  let followupClaimed = false;
+  const rollbackPreTurnState = (): void => {
+    if (!wasTurnActive && !hostBusy) {
+      record.turnActive = false;
+      record.turnActiveAt = undefined;
+      record.turnOrigin = prevTurnOrigin;
+      record.interjectLifted = prevInterjectLifted;
+      record.turnStartAt = prevTurnStartAt;
+      record.turnSenderId = prevTurnSenderId;
+      record.panelTurnAuthorized = prevPanelTurnAuthorized;
+    }
+  };
+  if (inboundJournal) {
+    const intent = inboundJournal.recordIntent({
       deliveryId: followupDeliveryId,
       sessionKey: record.sessionKey,
       sessionId: record.sessionId,
@@ -1847,40 +1882,59 @@ export async function handleInbound(
       sourceKind: 'user',
       isHumanInbound,
     });
-    if (intent.alreadyDelivered) {
-      if (!wasTurnActive && !hostBusy) {
-        record.turnActive = false;
-        record.turnActiveAt = undefined;
-      }
-      _commitPendingSilent();
+    if (intent.alreadyDelivered || intent.alreadyPending) {
+      rollbackPreTurnState();
+      // 绝不调 _commitPendingSilent()，交给 finally 归还本条之后新攒的静默摘要
+      try { mwState.qqCooldownRollback?.restore(); } catch { /* ignore */ }
+      mwState.qqCooldownRollback = undefined;
       setInboundResult(false, 'delivery-duplicate');
-      logger.debug(`[delivery-journal] 跳过已确认投递的重复消息: deliveryId=${followupDeliveryId}`);
+      logger.debug(`[delivery-journal] 跳过重复入站消息(${intent.alreadyDelivered ? 'delivered' : 'pending'}): deliveryId=${followupDeliveryId}`);
       return;
     }
+    followupClaimed = inboundJournal.claimActive(followupDeliveryId);
+    if (!followupClaimed) {
+      rollbackPreTurnState();
+      try { mwState.qqCooldownRollback?.restore(); } catch { /* ignore */ }
+      mwState.qqCooldownRollback = undefined;
+      setInboundResult(false, 'delivery-duplicate');
+      return;
+    }
+    followupPersisted = intent.persisted;
     followupPayload = withDeterministicMessageId(message as unknown as Record<string, unknown>, intent.entry.messageId);
   }
-  commitPendingMemo();
   try {
-    record.agent.followup(followupPayload);
-  } catch (err) {
-    if (!wasTurnActive && !hostBusy) {
-      record.turnActive = false;
-      record.turnActiveAt = undefined;
+    if (!hostBusy) {
+      if (record.sessionId && typeof (manager as { clearWebDirectTurn?: (sid: string) => void }).clearWebDirectTurn === 'function') {
+        (manager as { clearWebDirectTurn: (sid: string) => void }).clearWebDirectTurn(String(record.sessionId));
+      }
+      record.turnSenderId = isHumanInbound ? String(msg.senderId ?? '') : undefined;
+      const startByOwner = isHumanInbound && ownersWhitelist.includes(String(msg.senderId ?? '').trim());
+      record.panelTurnAuthorized = panelAuth || (hasPanelLeaseLive() && (startByOwner || segmentHasRecentOwner(segMain)));
     }
-    try { followupJournal?.markDropped(followupDeliveryId, 'dispatch-threw'); } catch { /* ignore */ }
-    throw err;
-  }
-  _commitPendingSilent();
-  markTurnDispatched(record, Date.now(), { refresh: !hostBusy });
-  setInboundResult(true);
-  logger.debug(`→ followup sent: key=${scope}:${peerId}`);
+    commitPendingMemo();
+    try {
+      record.agent.followup(followupPayload);
+    } catch (err) {
+      rollbackPreTurnState();
+      if (followupPersisted) {
+        try { inboundJournal?.markDropped(followupDeliveryId, 'dispatch-threw'); } catch { /* ignore */ }
+      }
+      throw err;
+    }
+    _commitPendingSilent();
+    markTurnDispatched(record, Date.now(), { refresh: !hostBusy });
+    setInboundResult(true);
+    logger.debug(`→ followup sent: key=${scope}:${peerId}`);
 
-  // 群消息回复后按本批已消费的快照 messageId 清理历史缓存（保留下载期间新到达的群消息，避免漏掉未点名消息）
-  if (scope === 'group') {
-    consumeGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId, consumedHistoryIds());
-  }
-  if (followupJournal && typeof (manager as { confirmDelivery?: (r: SessionRecord, id: string) => Promise<boolean> }).confirmDelivery === 'function') {
-    await (manager as { confirmDelivery: (r: SessionRecord, id: string) => Promise<boolean> }).confirmDelivery(record, followupDeliveryId);
+    // 群消息回复后按本批已消费的快照 messageId 清理历史缓存（保留下载期间新到达的群消息，避免漏掉未点名消息）
+    if (scope === 'group') {
+      consumeGroupHistory(config.appId, msg.groupOpenid ?? msg.senderId, consumedHistoryIds());
+    }
+    if (followupPersisted && typeof (manager as { confirmDelivery?: (r: SessionRecord, id: string) => Promise<boolean> }).confirmDelivery === 'function') {
+      await (manager as { confirmDelivery: (r: SessionRecord, id: string) => Promise<boolean> }).confirmDelivery(record, followupDeliveryId);
+    }
+  } finally {
+    if (followupClaimed) inboundJournal?.releaseActive(followupDeliveryId);
   }
   } finally {
     _restorePendingSilent();

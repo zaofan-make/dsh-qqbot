@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { appendFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -15,6 +15,7 @@ import {
 } from './delivery-journal.js';
 import { SessionManager } from './session-manager.js';
 import { handleInbound } from '../transport/inbound.js';
+import { enqueuePendingSilent, takePendingSilent } from '../features/pending-silent.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 
 const noop = () => {};
@@ -75,6 +76,7 @@ describe('delivery-journal 基础契约与持久化', () => {
         chatType: 'group',
         messageKey: 'lark:bot1|om_999',
         platform: 'lark',
+        via: 'ws',
         referrer: { secretToken: 'should-be-stripped', nested: { big: true } },
       } as never,
     }, 'c2c', 'fallback');
@@ -82,6 +84,7 @@ describe('delivery-journal 基础契约与持久化', () => {
     expect(rt.targetId).toBe('oc_123');
     expect(rt.msgId).toBe('om_999');
     expect((rt.platformRef as Record<string, unknown>)?.chatKey).toBe('lark:bot1|oc_123');
+    expect((rt.platformRef as Record<string, unknown>)?.via).toBe('ws');
     expect((rt.platformRef as Record<string, unknown>)?.referrer).toBeUndefined();
   });
 
@@ -129,6 +132,99 @@ describe('delivery-journal 基础契约与持久化', () => {
     const raw = readFileSync(filePath, 'utf8');
     expect(raw).not.toContain('broken');
     expect(raw.trim().split('\n')).toHaveLength(2);
+  });
+
+  it('无换行损坏残尾追加前自动补换行隔离；dropped 后重新接纳的 intent 重启后可恢复', () => {
+    const filePath = join(tmpDir, 'partial-tail.jsonl');
+    let now = 1_700_000_000_000;
+    // 写入无末尾 \n 的崩溃截断残尾
+    writeFileSync(filePath, '{"op":"intent","v":1,"entry":{"broken-no-newline"', 'utf8');
+
+    const j1 = new DeliveryJournal({ filePath, now: () => now });
+    const r1 = j1.recordIntent({
+      deliveryId: 'after-tail',
+      sessionKey: 'qqbot:app1:group:g1',
+      sessionId: 'sid-1',
+      scope: 'group',
+      peerId: 'g1',
+      mode: 'followup',
+      text: '残尾后追加的新消息',
+    });
+    expect(r1.persisted).toBe(true);
+    // 先 dropped 再重新接纳同一 deliveryId
+    j1.markDropped('after-tail', 'dispatch-threw');
+    const r2 = j1.recordIntent({
+      deliveryId: 'after-tail',
+      sessionKey: 'qqbot:app1:group:g1',
+      sessionId: 'sid-1',
+      scope: 'group',
+      peerId: 'g1',
+      mode: 'followup',
+      text: '重试接纳后的消息',
+    });
+    expect(r2.alreadyDelivered).toBe(false);
+    expect(r2.alreadyPending).toBe(false);
+    expect(r2.persisted).toBe(true);
+
+    // 重启重新加载：必须恢复出重新接纳的 intent，不被无换行残尾粘坏也不被旧 dropped 墓碑遮蔽
+    const j2 = new DeliveryJournal({ filePath, now: () => now });
+    const pending = j2.listPending();
+    expect(pending).toHaveLength(1);
+    expect(pending[0].deliveryId).toBe('after-tail');
+    expect(pending[0].text).toBe('重试接纳后的消息');
+
+    // 同键尚在未过期 pending 时再调用 recordIntent 必须返回 alreadyPending=true 阻止双发
+    const dupPending = j2.recordIntent({
+      deliveryId: 'after-tail',
+      sessionKey: 'qqbot:app1:group:g1',
+      sessionId: 'sid-1',
+      scope: 'group',
+      peerId: 'g1',
+      mode: 'followup',
+      text: '重试接纳后的消息',
+    });
+    expect(dupPending.alreadyPending).toBe(true);
+  });
+
+  it('读盘异常时保持未加载态且拒绝压实覆写，按增量行数触发压实', () => {
+    // 目录路径会触发 readFileSync EISDIR，模拟读盘失败
+    const dirAsFile = join(tmpDir, 'dir-not-file');
+    mkdirSync(dirAsFile);
+    const jErr = new DeliveryJournal({ filePath: dirAsFile });
+    expect(jErr.ensureLoaded()).toBe(false);
+    expect(jErr.isLoaded).toBe(false);
+    expect(jErr.hasLoadError).toBe(true);
+    const r = jErr.recordIntent({
+      deliveryId: 'fail-open',
+      sessionKey: 'k1',
+      sessionId: 's1',
+      scope: 'group',
+      peerId: 'g1',
+      mode: 'followup',
+      text: '读盘失败退化直发',
+    });
+    expect(r.persisted).toBe(false);
+    // 不应抛错也不应覆写
+    expect(() => jErr.compact()).not.toThrow();
+
+    // 验证 compactLineThreshold 按压实后的新增行数触发，而非总保留行数
+    const filePath = join(tmpDir, 'delta-compact.jsonl');
+    const jDelta = new DeliveryJournal({ filePath, compactLineThreshold: 20 });
+    const compactSpy = vi.spyOn(jDelta, 'compact');
+    for (let i = 0; i < 25; i += 1) {
+      jDelta.recordIntent({
+        deliveryId: `k-${i}`,
+        sessionKey: 'k1',
+        sessionId: 's1',
+        scope: 'group',
+        peerId: 'g1',
+        mode: 'followup',
+        text: `m-${i}`,
+      });
+      jDelta.markDelivered(`k-${i}`, 'flushed');
+    }
+    // 50 次追加，每 20 次压实 1 次 → 2 次压实（若按总行数会在 >=20 后每次都触发 30+ 次）
+    expect(compactSpy.mock.calls.length).toBeLessThanOrEqual(3);
   });
 
   it('防诈尸硬约束：超过 2 分钟（120s）或异常未来时间戳的未决条目必须过期丢弃', () => {
@@ -230,6 +326,37 @@ describe('DSH 0.4 sessions.flush 与 sessionPersistence 日志查重', () => {
     };
     expect(await isMessageInsertedInSessionLog(ctxIoErr, 'sid-1', 'qqbot-target'))
       .toEqual({ status: 'error', error: 'SQLITE_BUSY' });
+
+    // SQLite 损坏的 table not found 绝不能误判成 session-not-found
+    const ctxTableErr = {
+      sessionPersistence: { open: vi.fn(async () => { throw new Error('no such table: table not found'); }) },
+    };
+    expect(await isMessageInsertedInSessionLog(ctxTableErr, 'sid-1', 'qqbot-target'))
+      .toEqual({ status: 'error', error: 'no such table: table not found' });
+
+    // Cordis 标准 .get('sessions') / .get('sessionPersistence') 查找 + user/message data.message.id 兼容
+    const cordisFlush = vi.fn(async () => true);
+    const cordisClose = vi.fn(async () => {});
+    const cordisCtx = {
+      get: (name: string) => {
+        if (name === 'sessions') return { flush: cordisFlush };
+        if (name === 'sessionPersistence') {
+          return {
+            open: async () => ({
+              read: async () => ({
+                events: [{ type: 'user/message', data: { message: { id: 'qqbot-nested' } } }],
+              }),
+              close: cordisClose,
+            }),
+          };
+        }
+        return undefined;
+      },
+    };
+    expect(await flushSessionDurably(cordisCtx, { id: 's-cordis' })).toEqual({ ok: true, reason: 'flushed' });
+    expect(cordisFlush).toHaveBeenCalledTimes(1);
+    expect(await isMessageInsertedInSessionLog(cordisCtx, 'sid-1', 'qqbot-nested')).toEqual({ status: 'inserted' });
+    expect(cordisClose).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -247,14 +374,19 @@ describe('SessionManager + handleInbound 两阶段投递与崩溃恢复端到端
   });
 
   function makeHarness(opts: {
+    appId?: string;
     persistedEventsBySid?: Map<string, unknown[]>;
     persistenceError?: Error;
+    omitPersistence?: boolean;
+    useCordisGet?: boolean;
     flushResult?: boolean;
+    onFlush?: () => Promise<boolean> | boolean;
     outboundMode?: string;
+    access?: Record<string, unknown>;
     withSteer?: boolean;
   } = {}) {
     const persisted = opts.persistedEventsBySid ?? new Map<string, unknown[]>();
-    const flushSpy = vi.fn(async () => opts.flushResult ?? true);
+    const flushSpy = vi.fn(async () => (opts.onFlush ? await opts.onFlush() : (opts.flushResult ?? true)));
     const liveAgents = new Map<string, ReturnType<typeof makeAgent>>();
     const dispatchedFollowups: Array<{ sid: string; msg: Record<string, unknown> }> = [];
     const dispatchedSteers: Array<{ sid: string; msg: Record<string, unknown> }> = [];
@@ -289,22 +421,36 @@ describe('SessionManager + handleInbound 两阶段投递与崩溃恢复端到端
       return a;
     };
 
-    const ctx = {
-      sessions: { flush: flushSpy },
-      sessionPersistence: {
+    const sessionsSvc = { flush: flushSpy };
+    const persistenceSvc = opts.omitPersistence
+      ? undefined
+      : {
         open: vi.fn(async (sid: string) => {
           if (opts.persistenceError) throw opts.persistenceError;
           if (!persisted.has(sid)) {
-            throw Object.assign(new Error('not found'), { name: 'SessionPersistenceNotFoundError' });
+            throw Object.assign(new Error('session not found'), { name: 'SessionPersistenceNotFoundError' });
           }
           return {
             read: async () => ({ events: persisted.get(sid) ?? [] }),
             close: async () => {},
           };
         }),
-      },
-      on: () => () => {},
-    } as never;
+      };
+
+    const ctx = (opts.useCordisGet
+      ? {
+        get: (name: string) => {
+          if (name === 'sessions') return sessionsSvc;
+          if (name === 'sessionPersistence') return persistenceSvc;
+          return undefined;
+        },
+        on: () => () => {},
+      }
+      : {
+        sessions: sessionsSvc,
+        ...(persistenceSvc ? { sessionPersistence: persistenceSvc } : {}),
+        on: () => () => {},
+      }) as never;
 
     const agents = {
       get: (sid: string) => liveAgents.get(sid),
@@ -321,11 +467,12 @@ describe('SessionManager + handleInbound 两阶段投递与崩溃恢复端到端
     } as never;
 
     const config = {
-      appId: 'app-dj-1',
+      appId: opts.appId ?? 'app-dj-1',
       appSecret: 'sec',
       cwd: tmpDir,
       dataRoot: tmpDir,
       outboundMode: opts.outboundMode ?? 'full',
+      ...(opts.access ? { access: opts.access } : {}),
       groupAdmin: { owners: ['OWNER_1'] },
     } as never;
 
@@ -522,5 +669,168 @@ describe('SessionManager + handleInbound 两阶段投递与崩溃恢复端到端
     expect(sNoThink.dropped).toBe(1);
     expect(sNoThink.replayed).toBe(0);
     expect(hNoThink.dispatchedFollowups).toHaveLength(0);
+  });
+
+  it('v2 收口：重复消息早退归还新攒静默摘要、pending 态防双发、共用 dataRoot 跨账号隔离、访问撤销拦截与活会话 replyTarget/webTurnSilent 保护', async () => {
+    // 1. 重复消息早退绝不吞掉新攒 pending-silent，且 flush=false 留 pending 时重投也防双发
+    const hPend = makeHarness({ flushResult: false });
+    const r1: { dispatched: boolean; reason?: string } = { dispatched: false };
+    await handleInbound({
+      kind: 'group', senderId: 'U1', senderName: '群友1', content: '第一句',
+      messageId: 'pend-msg-1', timestamp: new Date().toISOString(), groupOpenid: 'G_P1', msgType: 0,
+    }, hPend.manager, hPend.config, silentLogger, { qqInboundForceWake: true, qqInboundResult: r1 });
+    expect(r1.dispatched).toBe(true);
+    expect(hPend.manager.getDeliveryJournal().listPending()).toHaveLength(1);
+
+    // 投递之后新攒一条静默摘要
+    enqueuePendingSilent(tmpDir, 'group:G_P1', '新到达的静默消息');
+    const rDup: { dispatched: boolean; reason?: string } = { dispatched: false };
+    await handleInbound({
+      kind: 'group', senderId: 'U1', senderName: '群友1', content: '第一句',
+      messageId: 'pend-msg-1', timestamp: new Date().toISOString(), groupOpenid: 'G_P1', msgType: 0,
+    }, hPend.manager, hPend.config, silentLogger, { qqInboundForceWake: true, qqInboundResult: rDup });
+    expect(rDup.dispatched).toBe(false);
+    expect(rDup.reason).toBe('delivery-duplicate');
+    expect(hPend.dispatchedFollowups).toHaveLength(1);
+    // 新攒的静默摘要必须被归还保留（没有被 _commitPendingSilent 误销毁）
+    const restored = takePendingSilent(tmpDir, 'group:G_P1');
+    expect(restored.lines.some((l) => l.includes('新到达的静默消息'))).toBe(true);
+
+    // 2. 共用 dataRoot 多账号隔离：A 账号（即使处于 nothink）绝不能误删 B 账号未决条目
+    resetDeliveryJournalCache();
+    const hB = makeHarness({ appId: 'app-B', useCordisGet: true });
+    const recB = await hB.manager.getOrCreate('group', 'G_SHARED', 'U1', { scope: 'group', targetId: 'G_SHARED' });
+    hB.manager.getDeliveryJournal().recordIntent({
+      deliveryId: 'acct-b-only',
+      sessionKey: recB.sessionKey,
+      sessionId: recB.sessionId,
+      scope: 'group',
+      peerId: 'G_SHARED',
+      mode: 'followup',
+      text: '属于账号 B 的未决消息',
+      createdAt: Date.now() - 5_000,
+    });
+
+    const hA = makeHarness({ appId: 'app-A', outboundMode: 'nothink', useCordisGet: true });
+    const sumA = await hA.manager.recoverPendingDeliveries();
+    expect(sumA.scanned).toBe(0);
+    expect(sumA.dropped).toBe(0);
+    // 账号 B 的条目必须原封不动，随后由 B 正常恢复
+    expect(hB.manager.getDeliveryJournal().listPending().map((x) => x.deliveryId)).toContain('acct-b-only');
+    const sumB = await hB.manager.recoverPendingDeliveries();
+    expect(sumB.replayed).toBe(1);
+
+    // 3. 真实 Cordis 宿主缺少 sessionPersistence（unsupported）必须 fail-closed 保留 pending
+    resetDeliveryJournalCache();
+    const hNoSvc = makeHarness({ appId: 'app-nosvc', useCordisGet: true, omitPersistence: true });
+    const recNS = await hNoSvc.manager.getOrCreate('group', 'G_NS', 'U1', { scope: 'group', targetId: 'G_NS' });
+    hNoSvc.manager.getDeliveryJournal().recordIntent({
+      deliveryId: 'nosvc-1',
+      sessionKey: recNS.sessionKey,
+      sessionId: recNS.sessionId,
+      scope: 'group',
+      peerId: 'G_NS',
+      mode: 'followup',
+      text: '服务未就绪不能盲目重放',
+      createdAt: Date.now() - 3_000,
+    });
+    const sumNS = await hNoSvc.manager.recoverPendingDeliveries();
+    expect(sumNS.failed).toBe(1);
+    expect(sumNS.replayed).toBe(0);
+    expect(hNoSvc.manager.getDeliveryJournal().listPending().map((x) => x.deliveryId)).toContain('nosvc-1');
+
+    // 4. 访问策略撤销后必须按 access-revoked 丢弃
+    resetDeliveryJournalCache();
+    const hRevoke = makeHarness({
+      appId: 'app-revoke',
+      useCordisGet: true,
+      access: { groupMode: 'allowlist', groupAllow: ['G_OTHER'], c2cMode: 'open', c2cAllow: [] },
+    });
+    const recRev = await hRevoke.manager.getOrCreate('group', 'G_BLOCKED', 'U1', { scope: 'group', targetId: 'G_BLOCKED' });
+    hRevoke.manager.getDeliveryJournal().recordIntent({
+      deliveryId: 'revoked-1',
+      sessionKey: recRev.sessionKey,
+      sessionId: recRev.sessionId,
+      scope: 'group',
+      peerId: 'G_BLOCKED',
+      mode: 'followup',
+      text: '已被移出白名单的群消息',
+      createdAt: Date.now() - 3_000,
+    });
+    const sumRev = await hRevoke.manager.recoverPendingDeliveries();
+    expect(sumRev.dropped).toBe(1);
+    expect(sumRev.replayed).toBe(0);
+
+    // 5. 活会话已有实时 replyTarget 且消息已落盘 → 复核去重绝不覆写实时 replyTarget；
+    //    活会话处于忙 Web 回合 → 重放不覆写 turnOrigin='qq'；
+    //    await preFlush 期间热切 nothink → 最终同步守卫拦截丢弃
+    resetDeliveryJournalCache();
+    const livePersisted = new Map<string, unknown[]>();
+    const hLive = makeHarness({ appId: 'app-live', useCordisGet: true, persistedEventsBySid: livePersisted });
+    const recLive = await hLive.manager.getOrCreate('group', 'G_LIVE', 'U1', {
+      scope: 'group', targetId: 'G_LIVE', msgId: 'LIVE_NEW_MSG_ID',
+    });
+    const entLive = hLive.manager.getDeliveryJournal().recordIntent({
+      deliveryId: 'live-dedup-1',
+      sessionKey: recLive.sessionKey,
+      sessionId: recLive.sessionId,
+      scope: 'group',
+      peerId: 'G_LIVE',
+      replyTarget: { scope: 'group', targetId: 'G_LIVE', msgId: 'OLD_CRASH_MSG_ID' },
+      mode: 'followup',
+      text: '已被实时链路写进日志的消息',
+      createdAt: Date.now() - 2_000,
+    }).entry;
+    livePersisted.set(recLive.sessionId, [
+      { type: 'agent/inbox/spliced', data: { inserted: [{ id: entLive.messageId }] } },
+    ]);
+    const sumLive = await hLive.manager.recoverPendingDeliveries();
+    expect(sumLive.deduped).toBe(1);
+    expect(recLive.replyTarget.msgId).toBe('LIVE_NEW_MSG_ID');
+
+    // 忙 Web 回合不覆写 turnOrigin
+    recLive.turnDispatched = true;
+    recLive.turnOrigin = undefined;
+    hLive.manager.getDeliveryJournal().recordIntent({
+      deliveryId: 'live-busy-web',
+      sessionKey: recLive.sessionKey,
+      sessionId: recLive.sessionId,
+      scope: 'group',
+      peerId: 'G_LIVE',
+      replyTarget: { scope: 'group', targetId: 'G_LIVE', msgId: 'OLD_MSG_2' },
+      mode: 'followup',
+      text: 'Web 忙回合期间到达的重放',
+      createdAt: Date.now() - 2_000,
+    });
+    const sumBusy = await hLive.manager.recoverPendingDeliveries({ force: true });
+    expect(sumBusy.replayed).toBe(1);
+    expect(recLive.turnOrigin).toBeUndefined();
+    expect(recLive.replyTarget.msgId).toBe('LIVE_NEW_MSG_ID');
+
+    // await preFlush 期间热切 nothink → 最终同步守卫拦截
+    let hotCfg: { outboundMode: string } | undefined;
+    const hHot = makeHarness({
+      appId: 'app-hot-nt',
+      useCordisGet: true,
+      onFlush: async () => {
+        if (hotCfg) hotCfg.outboundMode = 'nothink';
+        return true;
+      },
+    });
+    hotCfg = hHot.config as unknown as { outboundMode: string };
+    const recHot = await hHot.manager.getOrCreate('group', 'G_HOT', 'U1', { scope: 'group', targetId: 'G_HOT' });
+    hHot.manager.getDeliveryJournal().recordIntent({
+      deliveryId: 'hot-nt-1',
+      sessionKey: recHot.sessionKey,
+      sessionId: recHot.sessionId,
+      scope: 'group',
+      peerId: 'G_HOT',
+      mode: 'followup',
+      text: '热切 nothink 测试',
+      createdAt: Date.now() - 2_000,
+    });
+    const sumHot = await hHot.manager.recoverPendingDeliveries();
+    expect(sumHot.dropped).toBe(1);
+    expect(sumHot.replayed).toBe(0);
   });
 });

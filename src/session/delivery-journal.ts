@@ -9,17 +9,21 @@
  *   1. Phase 1（写意图）：调用 `agent.followup` / `agent.inject` 前同步追加 `intent` 到
  *      `<dataRoot>/.qqbot/delivery-journal.jsonl`，并生成确定性消息 ID：
  *      `qqbot-${sha256(sessionId|deliveryId).slice(0, 32)}`；
- *   2. Phase 2（确认落盘）：调用 `ctx.sessions.flush(agent.session)` 确认事件落盘后，
+ *      若本机磁盘瞬时故障导致追加失败，为保障聊天可用性优先不阻断实时派发，但绝不写入内存
+ *      `pending` 防止内存/磁盘分裂，并记告警诊断日志；
+ *   2. Phase 2（确认落盘）：调用 DSH 0.4 `ctx.get('sessions').flush(agent.session)` 确认事件落盘后，
  *      追加 `delivered` 结算记录；
- *   3. 启动恢复（防诈尸硬约束）：
- *      - 仅扫描未结算且创建时间在 `DEFAULT_RECOVERY_MAX_AGE_MS`（2 分钟）以内的条目；
- *      - 超时、会话已退役（`retiredSessionIds`）或已换档（`currentSessionId !== entry.sessionId`）一律直接丢弃；
- *      - 重放前通过 `ctx.sessionPersistence.open(sessionId, 'read')` 扫描 `agent/inbox/spliced`
+ *   3. 启动恢复（防诈尸与跨账号隔离硬约束）：
+ *      - 仅扫描归属本实例 `sessionKey`、未结算且创建时间在 `DEFAULT_RECOVERY_MAX_AGE_MS`（2 分钟）以内的条目；
+ *      - 超时、会话已退役（`retiredSessionIds`）、已换档（`currentSessionId !== entry.sessionId`）、
+ *        访问策略已撤销或 `outboundMode === 'nothink'` 一律直接丢弃；
+ *      - 重放前通过 `ctx.get('sessionPersistence').open(sessionId, 'read')` 扫描 `agent/inbox/spliced`
  *        （与 `user/message`）中是否已有同 `messageId`，若已落盘则标记 `delivered` 不重发；
- *      - 持久化读取异常时 fail-closed（绝不盲目重放造成重复回复）。
+ *      - 持久化服务未就绪（真实 Cordis 宿主下 `unsupported`）、读盘异常或活跃会话 `flush` 失败时
+ *        严格 fail-closed（保留 `pending`，绝不盲目重放造成重复回复）。
  */
 import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { rootOf } from '../shared/root-ctx.js';
 import { writeTextAtomic } from '../shared/debounced-json.js';
@@ -32,7 +36,7 @@ export interface DeliveryJournalEntry {
   deliveryId: string;
   /** 确定性宿主消息 ID：`qqbot-${sha256(sessionId|deliveryId).slice(0, 32)}` */
   messageId: string;
-  /** SessionManager 会话键（如 `group:<id>` / `c2c:<id>`） */
+  /** SessionManager 会话键（如 `qqbot:<appId>:group:<id>` / `im:<platform>:<selfId>:c2c:<id>`） */
   sessionKey: string;
   /** 目标宿主 sessionId */
   sessionId: string;
@@ -63,13 +67,21 @@ export interface DeliveryJournalOptions {
   settledRetentionMs?: number;
   /** 内存/落盘最大保留条目数（默认 500） */
   maxEntries?: number;
-  /** JSONL 行数达到阈值后触发自动原子压实（默认 200） */
+  /** 自上次压实后的新增追加行数达到阈值时触发自动原子压实（默认 200） */
   compactLineThreshold?: number;
   /** 单条持久化正文最大字符数（默认 32_768） */
   maxTextChars?: number;
   /** 可注入时钟（测试用） */
   now?: () => number;
   logger?: Logger;
+}
+
+export interface RecordIntentResult {
+  entry: DeliveryJournalEntry;
+  alreadyDelivered: boolean;
+  alreadyPending: boolean;
+  /** Phase 1 意图是否已成功写入磁盘（或纯内存模式） */
+  persisted: boolean;
 }
 
 export interface FlushSessionResult {
@@ -111,6 +123,35 @@ const MAX_FUTURE_SKEW_MS = 60_000;
 const DEFAULT_FLUSH_TIMEOUT_MS = 5_000;
 
 /**
+ * 优先按 Cordis 标准 `.get(name)` 从 root / ctx 查找宿主服务，缺失时回退顶层属性访问（兼容轻量单测桩）。
+ */
+function resolveHostService<T>(ctx: unknown, name: string): T | undefined {
+  const root = ctx ? rootOf(ctx as never) : undefined;
+  for (const target of [root, ctx]) {
+    if (!target || typeof target !== 'object') continue;
+    const getFn = (target as { get?: (key: string) => unknown }).get;
+    if (typeof getFn === 'function') {
+      try {
+        const svc = getFn.call(target, name);
+        if (svc !== undefined && svc !== null) return svc as T;
+      } catch { /* ignore */ }
+    }
+    try {
+      const direct = (target as Record<string, unknown>)[name];
+      if (direct !== undefined && direct !== null) return direct as T;
+    } catch { /* ignore */ }
+  }
+  return undefined;
+}
+
+/** 判断上下文是否具备 Cordis `.get()` 服务容器能力（用于区分真实 DSH 宿主与极简无服务单测桩） */
+export function hasCordisServiceLookup(ctx: unknown): boolean {
+  const root = ctx ? rootOf(ctx as never) : undefined;
+  return typeof (root as { get?: unknown } | undefined)?.get === 'function'
+    || typeof (ctx as { get?: unknown } | undefined)?.get === 'function';
+}
+
+/**
  * 计算确定性投递消息 ID（对齐 DSH 0.4 `@deepseek-ai/dsh-im` `deliveryMessageId`，使用 `qqbot-` 前缀避免冲突）。
  */
 export function deliveryMessageId(sessionId: string, deliveryId: string): string {
@@ -125,7 +166,8 @@ export function deliveryMessageId(sessionId: string, deliveryId: string): string
  * 构造保留确定性 `id` 的不可变用户消息对象。
  *
  * 注意：`@deepseek-ai/dsh-llm` 的 `createUserMessage()` 内部会用 `randomUUID()` 覆盖 `id`，
- * 因此两阶段投递必须直接保留确定性 `messageId`（与 `@deepseek-ai/dsh-im` `SessionStore.admit()` 同构）。
+ * 因此两阶段投递必须在 `createUserMessage()` 产物基础上保留确定性 `messageId`
+ * （与 `@deepseek-ai/dsh-im` `SessionStore.admit()` 同构）。
  */
 export function withDeterministicMessageId<T extends Record<string, unknown>>(message: T, messageId: string): T {
   const id = String(messageId ?? '').trim();
@@ -197,7 +239,7 @@ export function sanitizeReplyTarget(
     : undefined;
   if (pref) {
     const cleanPref: Record<string, string> = {};
-    for (const k of ['chatKey', 'chatType', 'messageKey', 'platform'] as const) {
+    for (const k of ['chatKey', 'chatType', 'messageKey', 'platform', 'via'] as const) {
       const v = typeof pref[k] === 'string' ? pref[k].trim() : '';
       if (v) cleanPref[k] = v;
     }
@@ -210,7 +252,7 @@ export function sanitizeReplyTarget(
 }
 
 /**
- * 调用 DSH 0.4 `ctx.sessions.flush(session)` 确认持久化监听器已把会话事件刷盘。
+ * 调用 DSH 0.4 `ctx.get('sessions').flush(session)` 确认持久化监听器已把会话事件刷盘。
  */
 export async function flushSessionDurably(
   ctx: unknown,
@@ -220,9 +262,7 @@ export async function flushSessionDurably(
   if (!session || typeof session !== 'object') {
     return { ok: false, reason: 'unsupported' };
   }
-  const root = ctx ? rootOf(ctx as never) : undefined;
-  const sessions = ((root as { sessions?: { flush?: (s: unknown) => Promise<boolean> } } | undefined)?.sessions)
-    ?? ((ctx as { sessions?: { flush?: (s: unknown) => Promise<boolean> } } | undefined)?.sessions);
+  const sessions = resolveHostService<{ flush?: (s: unknown) => Promise<boolean> }>(ctx, 'sessions');
   if (!sessions || typeof sessions.flush !== 'function') {
     return { ok: false, reason: 'unsupported' };
   }
@@ -263,15 +303,16 @@ function isNotFoundPersistenceError(err: unknown): boolean {
   const msg = String(e.message ?? '');
   if (name === 'SessionPersistenceNotFoundError') return true;
   if (code === 'ENOENT' || code === 'SESSION_PERSISTENCE_NOT_FOUND') return true;
-  return /not\s*found/i.test(msg);
+  return /\bsession\b.*\bnot\s*found\b/i.test(msg);
 }
 
 /**
- * 查询 DSH 0.4 `ctx.sessionPersistence` 持久化日志，判断目标 `messageId` 是否已写入
+ * 查询 DSH 0.4 `ctx.get('sessionPersistence')` 持久化日志，判断目标 `messageId` 是否已写入
  * `agent/inbox/spliced`（或 `user/message`）。
  *
  * - 已存在 → `inserted`（可安全跳过重放）
  * - 未找到 / 会话尚未落盘 → `not-found` / `session-not-found`（允许重放）
+ * - 服务缺失 → `unsupported`（真实 Cordis 宿主下调用方应 fail-closed）
  * - 磁盘或服务异常 → `error`（调用方必须 fail-closed，绝不盲目重放造成重复消息）
  */
 export async function isMessageInsertedInSessionLog(
@@ -283,23 +324,12 @@ export async function isMessageInsertedInSessionLog(
   const mid = String(messageId ?? '').trim();
   if (!sid || !mid) return { status: 'not-found' };
 
-  const root = ctx ? rootOf(ctx as never) : undefined;
-  const persistence = ((root as {
-    sessionPersistence?: {
-      open?: (id: string, access: 'read') => Promise<{
-        read: () => Promise<{ events?: unknown[] } | unknown[]>;
-        close: () => Promise<void> | void;
-      }>;
-    };
-  } | undefined)?.sessionPersistence)
-    ?? ((ctx as {
-      sessionPersistence?: {
-        open?: (id: string, access: 'read') => Promise<{
-          read: () => Promise<{ events?: unknown[] } | unknown[]>;
-          close: () => Promise<void> | void;
-        }>;
-      };
-    } | undefined)?.sessionPersistence);
+  const persistence = resolveHostService<{
+    open?: (id: string, access: 'read') => Promise<{
+      read: () => Promise<{ events?: unknown[] } | unknown[]>;
+      close: () => Promise<void> | void;
+    }>;
+  }>(ctx, 'sessionPersistence');
 
   if (!persistence || typeof persistence.open !== 'function') {
     return { status: 'unsupported' };
@@ -316,15 +346,20 @@ export async function isMessageInsertedInSessionLog(
         : []);
     for (const ev of events) {
       if (!ev || typeof ev !== 'object') continue;
-      const e = ev as { type?: unknown; data?: { id?: unknown; inserted?: unknown } };
+      const e = ev as {
+        type?: unknown;
+        data?: { id?: unknown; message?: { id?: unknown }; inserted?: unknown };
+      };
       if (e.type === 'agent/inbox/spliced' && Array.isArray(e.data?.inserted)) {
         for (const msg of e.data.inserted) {
           if (msg && typeof msg === 'object' && (msg as { id?: unknown }).id === mid) {
             return { status: 'inserted' };
           }
         }
-      } else if (e.type === 'user/message' && e.data?.id === mid) {
-        return { status: 'inserted' };
+      } else if (e.type === 'user/message') {
+        if (e.data?.id === mid || e.data?.message?.id === mid) {
+          return { status: 'inserted' };
+        }
       }
     }
     return { status: 'not-found' };
@@ -371,8 +406,12 @@ export class DeliveryJournal {
 
   private readonly pending = new Map<string, DeliveryJournalEntry>();
   private readonly settled = new Map<string, SettledRecord>();
+  /** 同进程实时入站与启动恢复共享的投递占位（防并发双发） */
+  private readonly activeClaims = new Set<string>();
   private loaded = false;
-  private lineCount = 0;
+  private loadFailed = false;
+  private needsLeadingNewline = false;
+  private appendsSinceCompact = 0;
 
   constructor(opts: DeliveryJournalOptions = {}) {
     this.filePath = String(opts.filePath ?? '').trim();
@@ -393,88 +432,153 @@ export class DeliveryJournal {
     return this.maxAgeMs;
   }
 
+  public get isLoaded(): boolean {
+    return this.loaded;
+  }
+
+  public get hasLoadError(): boolean {
+    return this.loadFailed;
+  }
+
+  /** 与日志内部一致的当前时钟（ms），供恢复链路统一判 TTL */
+  public nowMs(): number {
+    return this.now();
+  }
+
+  /** 尝试申请进程内同步投递占位（实时入站与启动恢复互斥） */
+  public claimActive(deliveryId: string): boolean {
+    const id = String(deliveryId ?? '').trim();
+    if (!id) return true;
+    if (this.activeClaims.has(id)) return false;
+    this.activeClaims.add(id);
+    return true;
+  }
+
+  /** 释放进程内投递占位 */
+  public releaseActive(deliveryId: string): void {
+    const id = String(deliveryId ?? '').trim();
+    if (id) this.activeClaims.delete(id);
+  }
+
   /** 强制重新从磁盘加载（主要用于测试模拟重启） */
-  public reload(): void {
+  public reload(): boolean {
     this.loaded = false;
+    this.loadFailed = false;
+    this.needsLeadingNewline = false;
     this.pending.clear();
     this.settled.clear();
-    this.lineCount = 0;
-    this.ensureLoaded();
+    this.appendsSinceCompact = 0;
+    return this.ensureLoaded();
   }
 
-  private ensureLoaded(): void {
-    if (this.loaded) return;
-    this.loaded = true;
-    if (!this.filePath || !existsSync(this.filePath)) return;
+  /** 确保日志已从磁盘成功加载；读盘失败时保持 `loaded = false` 并返回 `false`（绝不当作空日志覆盖原文件） */
+  public ensureLoaded(): boolean {
+    if (this.loaded) return true;
+    if (!this.filePath) {
+      this.loaded = true;
+      this.loadFailed = false;
+      return true;
+    }
+    let raw: string;
     try {
-      const raw = readFileSync(this.filePath, 'utf8');
-      const lines = raw.split(/\r?\n/);
-      let parsedLines = 0;
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        parsedLines += 1;
-        let rec: unknown;
-        try {
-          rec = JSON.parse(trimmed);
-        } catch {
-          // 容忍崩溃截断的半行尾数据
-          continue;
-        }
-        if (!rec || typeof rec !== 'object') continue;
-        const r = rec as Partial<JournalLineRecord>;
-        if (r.op === 'intent' && r.v === 1 && isValidJournalEntry(r.entry)) {
-          const id = r.entry.deliveryId;
-          // 已结算的旧条目不被重复的 intent 复活
-          if (!this.settled.has(id)) {
-            this.pending.set(id, {
-              ...r.entry,
-              replyTarget: sanitizeReplyTarget(r.entry.replyTarget, r.entry.scope, r.entry.peerId),
-              text: r.entry.text.length > this.maxTextChars
-                ? `${r.entry.text.slice(0, Math.max(0, this.maxTextChars - 16))}\n…(已截断)`
-                : r.entry.text,
-            });
-          }
-        } else if (
-          r.op === 'settle'
-          && r.v === 1
-          && typeof r.deliveryId === 'string'
-          && r.deliveryId.trim()
-          && (r.status === 'delivered' || r.status === 'dropped')
-          && typeof r.settledAt === 'number'
-          && Number.isFinite(r.settledAt)
-        ) {
-          this.pending.delete(r.deliveryId);
-          this.settled.set(r.deliveryId, {
-            status: r.status,
-            ...(typeof r.reason === 'string' && r.reason ? { reason: r.reason } : {}),
-            settledAt: r.settledAt,
+      raw = readFileSync(this.filePath, 'utf8');
+    } catch (err) {
+      const code = (err as { code?: unknown } | null | undefined)?.code;
+      if (code === 'ENOENT') {
+        this.loaded = true;
+        this.loadFailed = false;
+        this.needsLeadingNewline = false;
+        return true;
+      }
+      this.loaded = false;
+      this.loadFailed = true;
+      this.logger?.warn?.(`[delivery-journal] 读取日志失败(保留未加载态，拒绝压实覆写): ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+
+    this.pending.clear();
+    this.settled.clear();
+    // 崩溃截断的残尾通常没有末尾 \n；标记后在下次追加前先补 \n 隔离残尾
+    this.needsLeadingNewline = raw.length > 0 && !raw.endsWith('\n');
+    const lines = raw.split(/\r?\n/);
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let rec: unknown;
+      try {
+        rec = JSON.parse(trimmed);
+      } catch {
+        // 容忍崩溃截断的半行尾数据
+        continue;
+      }
+      if (!rec || typeof rec !== 'object') continue;
+      const r = rec as Partial<JournalLineRecord>;
+      if (r.op === 'intent' && r.v === 1 && isValidJournalEntry(r.entry)) {
+        const id = r.entry.deliveryId;
+        // 仅忽略已确认 delivered 的条目；先前被 dropped（如 dispatch-threw 后重投）的同键新 intent 必须恢复为 pending
+        if (this.settled.get(id)?.status !== 'delivered') {
+          this.settled.delete(id);
+          this.pending.set(id, {
+            ...r.entry,
+            replyTarget: sanitizeReplyTarget(r.entry.replyTarget, r.entry.scope, r.entry.peerId),
+            text: r.entry.text.length > this.maxTextChars
+              ? `${r.entry.text.slice(0, Math.max(0, this.maxTextChars - 16))}\n…(已截断)`
+              : r.entry.text,
           });
         }
+      } else if (
+        r.op === 'settle'
+        && r.v === 1
+        && typeof r.deliveryId === 'string'
+        && r.deliveryId.trim()
+        && (r.status === 'delivered' || r.status === 'dropped')
+        && typeof r.settledAt === 'number'
+        && Number.isFinite(r.settledAt)
+      ) {
+        this.pending.delete(r.deliveryId);
+        this.settled.set(r.deliveryId, {
+          status: r.status,
+          ...(typeof r.reason === 'string' && r.reason ? { reason: r.reason } : {}),
+          settledAt: r.settledAt,
+        });
       }
-      this.lineCount = parsedLines;
+    }
+    this.loaded = true;
+    this.loadFailed = false;
+    this.appendsSinceCompact = 0;
+    return true;
+  }
+
+  private appendLine(record: JournalLineRecord): boolean {
+    if (!this.filePath) return true;
+    try {
+      mkdirSync(dirname(this.filePath), { recursive: true });
+      const prefix = this.needsLeadingNewline ? '\n' : '';
+      appendFileSync(this.filePath, `${prefix}${JSON.stringify(record)}\n`, { encoding: 'utf8', mode: 0o600 });
+      this.needsLeadingNewline = false;
+      this.appendsSinceCompact += 1;
+      return true;
     } catch (err) {
-      this.logger?.warn?.(`[delivery-journal] 读取日志失败(已降级为空): ${err instanceof Error ? err.message : String(err)}`);
+      this.logger?.warn?.(`[delivery-journal] 追加写入失败: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
     }
   }
 
-  private appendLine(record: JournalLineRecord): void {
-    if (!this.filePath) return;
-    try {
-      mkdirSync(dirname(this.filePath), { recursive: true });
-      appendFileSync(this.filePath, `${JSON.stringify(record)}\n`, 'utf8');
-      this.lineCount += 1;
-      if (this.lineCount >= this.compactLineThreshold) {
-        this.compact();
-      }
-    } catch (err) {
-      this.logger?.warn?.(`[delivery-journal] 追加写入失败(已忽略): ${err instanceof Error ? err.message : String(err)}`);
+  private maybeCompact(): void {
+    if (this.appendsSinceCompact >= this.compactLineThreshold) {
+      this.compact();
     }
+  }
+
+  private isEntryFresh(entry: DeliveryJournalEntry, maxAgeMs: number = this.maxAgeMs): boolean {
+    const now = this.now();
+    const age = now - entry.createdAt;
+    return Number.isFinite(age) && age <= maxAgeMs && entry.createdAt <= now + MAX_FUTURE_SKEW_MS;
   }
 
   /** 判断某 deliveryId 是否已在有效保留期内确认投递成功 */
   public isDelivered(deliveryId: string): boolean {
-    this.ensureLoaded();
+    if (!this.ensureLoaded()) return false;
     const id = String(deliveryId ?? '').trim();
     if (!id) return false;
     const rec = this.settled.get(id);
@@ -482,8 +586,22 @@ export class DeliveryJournal {
     return this.now() - rec.settledAt <= this.settledRetentionMs;
   }
 
+  /** 判断某 deliveryId 当前是否正在进程内派发，或处于未过期的 pending 态（防 flush 超时/并发恢复双发） */
+  public isActiveOrFreshPending(deliveryId: string): boolean {
+    const id = String(deliveryId ?? '').trim();
+    if (!id) return false;
+    if (this.activeClaims.has(id)) return true;
+    if (!this.ensureLoaded()) return false;
+    const ent = this.pending.get(id);
+    if (!ent) return false;
+    return this.isEntryFresh(ent);
+  }
+
   /**
    * Phase 1：在调用 `agent.followup` / `agent.inject` 前同步落盘投递意图。
+   * - 已确认 `delivered` → `alreadyDelivered: true`
+   * - 同键仍在未过期 `pending` 或活跃占位中 → `alreadyPending: true`
+   * - 磁盘读取/追加异常 → `persisted: false`（不写入内存 `pending`，保持可用性优先退化直发）
    */
   public recordIntent(input: {
     deliveryId: string;
@@ -498,8 +616,7 @@ export class DeliveryJournal {
     sourceKind?: string;
     isHumanInbound?: boolean;
     createdAt?: number;
-  }): { entry: DeliveryJournalEntry; alreadyDelivered: boolean } {
-    this.ensureLoaded();
+  }): RecordIntentResult {
     const deliveryId = String(input.deliveryId ?? '').trim();
     const sessionId = String(input.sessionId ?? '').trim();
     const messageId = deliveryMessageId(sessionId, deliveryId);
@@ -527,11 +644,29 @@ export class DeliveryJournal {
       createdAt,
     };
 
-    if (this.isDelivered(deliveryId)) {
-      return { entry, alreadyDelivered: true };
+    if (this.activeClaims.has(deliveryId)) {
+      return { entry, alreadyDelivered: false, alreadyPending: true, persisted: true };
     }
 
-    // 超出最大挂起条目上限时淘汰最旧条目，防止内存无限增长
+    const loadedOk = this.ensureLoaded();
+    if (!loadedOk) {
+      return { entry, alreadyDelivered: false, alreadyPending: false, persisted: false };
+    }
+
+    if (this.isDelivered(deliveryId)) {
+      return { entry, alreadyDelivered: true, alreadyPending: false, persisted: true };
+    }
+
+    const existingPending = this.pending.get(deliveryId);
+    if (existingPending && this.isEntryFresh(existingPending)) {
+      return { entry: existingPending, alreadyDelivered: false, alreadyPending: true, persisted: true };
+    }
+
+    const persisted = this.appendLine({ op: 'intent', v: 1, entry });
+    if (!persisted) {
+      return { entry, alreadyDelivered: false, alreadyPending: false, persisted: false };
+    }
+
     if (!this.pending.has(deliveryId) && this.pending.size >= this.maxEntries) {
       const oldestKey = this.pending.keys().next().value;
       if (oldestKey !== undefined) this.pending.delete(oldestKey);
@@ -539,13 +674,13 @@ export class DeliveryJournal {
 
     this.settled.delete(deliveryId);
     this.pending.set(deliveryId, entry);
-    this.appendLine({ op: 'intent', v: 1, entry });
-    return { entry, alreadyDelivered: false };
+    this.maybeCompact();
+    return { entry, alreadyDelivered: false, alreadyPending: false, persisted: true };
   }
 
   /** Phase 2：确认消息已落入宿主持久化日志 */
   public markDelivered(deliveryId: string, reason?: string): void {
-    this.ensureLoaded();
+    if (!this.ensureLoaded()) return;
     const id = String(deliveryId ?? '').trim();
     if (!id) return;
     this.pending.delete(id);
@@ -559,11 +694,12 @@ export class DeliveryJournal {
       ...(reason ? { reason } : {}),
       settledAt,
     });
+    this.maybeCompact();
   }
 
   /** 将未决投递标记为丢弃（超时、会话换档/退役、同步派发失败等） */
   public markDropped(deliveryId: string, reason: string): void {
-    this.ensureLoaded();
+    if (!this.ensureLoaded()) return;
     const id = String(deliveryId ?? '').trim();
     if (!id) return;
     this.pending.delete(id);
@@ -577,11 +713,12 @@ export class DeliveryJournal {
       reason,
       settledAt,
     });
+    this.maybeCompact();
   }
 
   /** 会话换档/重置/退役时，立即丢弃该旧 `sessionId` 下所有未决投递 */
   public dropBySession(sessionId: string | undefined, reason = 'session-retired'): number {
-    this.ensureLoaded();
+    if (!this.ensureLoaded()) return 0;
     const sid = String(sessionId ?? '').trim();
     if (!sid) return 0;
     let dropped = 0;
@@ -594,15 +731,20 @@ export class DeliveryJournal {
     return dropped;
   }
 
-  /** 清理所有超过防诈尸 TTL（默认 2 分钟）或时间戳异常的未决条目 */
-  public pruneExpiredPending(maxAgeMs: number = this.maxAgeMs): number {
-    this.ensureLoaded();
-    const now = this.now();
+  /**
+   * 清理超过防诈尸 TTL（默认 2 分钟）或时间戳异常的未决条目；
+   * 传入 `filter` 时仅清理归属本实例的条目，避免共用 `dataRoot` 下误动其他账号的记录。
+   */
+  public pruneExpiredPending(
+    maxAgeMs: number = this.maxAgeMs,
+    filter?: (entry: DeliveryJournalEntry) => boolean,
+  ): number {
+    if (!this.ensureLoaded()) return 0;
     const limit = Math.max(1_000, maxAgeMs);
     let expired = 0;
     for (const [id, entry] of [...this.pending.entries()]) {
-      const age = now - entry.createdAt;
-      if (!Number.isFinite(age) || age > limit || entry.createdAt > now + MAX_FUTURE_SKEW_MS) {
+      if (filter && !filter(entry)) continue;
+      if (!this.isEntryFresh(entry, limit)) {
         this.markDropped(id, 'expired-ttl');
         expired += 1;
       }
@@ -612,13 +754,13 @@ export class DeliveryJournal {
 
   /** 返回当前全部未决条目（按 `createdAt` 升序） */
   public listPending(): DeliveryJournalEntry[] {
-    this.ensureLoaded();
+    if (!this.ensureLoaded()) return [];
     return [...this.pending.values()].sort((a, b) => a.createdAt - b.createdAt);
   }
 
-  /** 原子压实 JSONL 文件：剔除过期结算墓碑，控制体积与条目上限 */
+  /** 原子压实 JSONL 文件：剔除过期结算墓碑，控制体积与条目上限；读盘失败时拒绝压实以保护原文件 */
   public compact(): void {
-    this.ensureLoaded();
+    if (!this.ensureLoaded()) return;
     const now = this.now();
     for (const [id, rec] of [...this.settled.entries()]) {
       if (now - rec.settledAt > this.settledRetentionMs) {
@@ -637,7 +779,7 @@ export class DeliveryJournal {
     }
 
     if (!this.filePath) {
-      this.lineCount = this.pending.size + this.settled.size;
+      this.appendsSinceCompact = 0;
       return;
     }
 
@@ -657,7 +799,9 @@ export class DeliveryJournal {
         } satisfies JournalLineRecord));
       }
       writeTextAtomic(this.filePath, lines.length > 0 ? `${lines.join('\n')}\n` : '');
-      this.lineCount = lines.length;
+      try { chmodSync(this.filePath, 0o600); } catch { /* Windows/FS 忽略 */ }
+      this.needsLeadingNewline = false;
+      this.appendsSinceCompact = 0;
     } catch (err) {
       this.logger?.warn?.(`[delivery-journal] 原子压实失败(已忽略): ${err instanceof Error ? err.message : String(err)}`);
     }
