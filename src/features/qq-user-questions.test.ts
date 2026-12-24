@@ -430,9 +430,11 @@ describe('QqUserQuestionsController — intent 特殊提问适配', () => {
     expect(next).not.toHaveBeenCalled();
     expect(res.answers[0]!.selected).toEqual([]);
     expect(res.answers[0]!.custom).toContain('已发出提问卡片');
-    // 单题普通提问仍有抢答按钮（首行 qc:）
+    // 单题普通提问仍有抢答按钮（首行 id 为短安全串 qc_<token>，action.data 为 qc:<qid>:<token>）
     expect(sentCards).toHaveLength(1);
-    expect(String(sentCards[0]!.keyboard.content.rows[0]!.buttons[0]!.id)).toMatch(/^qc:/);
+    const claimBtn = sentCards[0]!.keyboard.content.rows[0]!.buttons[0]!;
+    expect(String(claimBtn.id)).toMatch(/^qc_[a-z0-9]+$/);
+    expect(String((claimBtn.action as { data: string }).data)).toMatch(/^qc:normal-q1:/);
 
     // 自由文本 /答 正常结算为 custom
     const ansRes = controller.answerByText({ scope: 'group', peerId: 'group-1', senderId: 'user-a', text: '去吃拉面吧' });
@@ -514,5 +516,84 @@ describe('QqUserQuestionsController — intent 特殊提问适配', () => {
     });
     // Edge 已批准，不应发送「已自动拒绝」通知
     expect(sentTexts.some((t) => t.text.includes('已自动拒绝'))).toBe(false);
+  });
+
+  it('Issue #165：带多冒号超长 qid（dpt:card:...）的单选卡 button.id 用短安全串并保留 group_id，点击按钮与抢答均正确结算', async () => {
+    const { agent, controller, sentCards, record } = makeEnv({
+      scope: 'c2c',
+      targetId: 'user-a',
+      senderId: 'user-a',
+      mode: 'async',
+    });
+    const dptQid = 'dpt:card:task-confirm-3:3:0:decision';
+    let resolved: unknown = null;
+    const promise = controller.request({
+      agent,
+      questions: [{
+        id: dptQid,
+        header: '任务确认',
+        question: '确认执行该任务吗？',
+        options: [{ label: '确认执行' }, { label: '取消' }],
+      }],
+    }, vi.fn()).then((v) => { resolved = v; return v; });
+    await vi.advanceTimersByTimeAsync(0);
+
+    // dpt: 镜像题在 questionsMode='async' 下也必须强制阻塞，绝不返回占位 custom 文案
+    expect(resolved).toBeNull();
+    expect(sentCards).toHaveLength(1);
+
+    const rows = sentCards[0]!.keyboard.content.rows;
+    // 第 0 行为抢答按钮，第 1~2 行为选项按钮
+    const claimBtn = rows[0]!.buttons[0]!;
+    const optBtn0 = rows[1]!.buttons[0]!;
+    expect(String(claimBtn.id)).toMatch(/^qc_[a-z0-9]+$/);
+    expect(String(optBtn0.id)).toMatch(/^q_[a-z0-9]+_0$/);
+    expect(String(optBtn0.id)).not.toContain(':');
+    expect(optBtn0.group_id).toBe('question');
+
+    // 抢答按钮（qc:<带冒号qid>:<token>）从右切分可正常命中
+    const claimData = String((claimBtn.action as { data: string }).data);
+    const claimHandled = await controller.handleInteraction({
+      data: { type: 11, resolved: { button_data: claimData } },
+      user_openid: 'user-b',
+    }, record.replyTarget);
+    expect(claimHandled).toBe(true);
+    expect(resolved).toBeNull();
+
+    // 选项按钮（q:<带冒号qid>:<token>:0）从右切分可正常结算，且只有抢答后的新 owner（user-b）可点
+    const optData = String((optBtn0.action as { data: string }).data);
+    const ackCodes: number[] = [];
+    const optHandled = await controller.handleInteraction({
+      data: { type: 11, resolved: { button_data: optData } },
+      user_openid: 'user-b',
+    }, record.replyTarget, (c) => ackCodes.push(c));
+    expect(optHandled).toBe(true);
+    expect(ackCodes).toEqual([0]);
+
+    const ans = await promise;
+    expect(ans).toEqual({
+      answers: [{ id: dptQid, selected: ['确认执行'] }],
+    });
+  });
+
+  it('Issue #165：dpt: 镜像题被 Web 端取消（signal.abort）时干净清理 pending 并结束等待', async () => {
+    const { agent, controller } = makeEnv({ mode: 'async' });
+    const ac = new AbortController();
+    const promise = controller.request({
+      agent,
+      signal: ac.signal,
+      questions: [{
+        id: 'dpt:card:plan-1:1:0:decision',
+        question: '确认方案？',
+        options: [{ label: '批准' }, { label: '退回' }],
+      }],
+    }, vi.fn());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(controller.listPendingForWeb()).toHaveLength(1);
+
+    ac.abort();
+    const ans = await promise;
+    expect(ans).toEqual({ answers: [{ id: 'dpt:card:plan-1:1:0:decision', selected: [] }] });
+    expect(controller.listPendingForWeb()).toHaveLength(0);
   });
 });

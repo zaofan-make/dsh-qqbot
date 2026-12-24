@@ -13405,25 +13405,47 @@ function ensureV2Css() {
 // ═══════════════════════════════════════════════════════════════════════════
 (function () {
   // ★ 加载即打印：F12 里若看不到这行 ⇒ 浏览器拿到的还是旧版 client.js（缓存/未重启）
-  try { console.log("[qqbot] 会话重排模块已加载 build=2026-10-05c"); } catch (e) {}
+  try { console.log("[qqbot] 会话重排模块已加载 build=2026-12-24a"); } catch (e) {}
   var LS_KEY = "dsh.workspace.view.v5";
   var FLAT_KEY = "__flat_session_order__";
   var HOT_MS = 10 * 60 * 1000;
   var lastSid = "";
   var lastAt = 0;
 
-  /** 只读【置顶集合】：DOM 里带 aria-label="已置顶" 的行的 sessionId（读不到返回空对象） */
-  function readPinnedFromDom() {
+  /**
+   * ★ 2026-12-24 护栏：仅当用户明确处于「手动排序（orderBy === "manual"）」时才插手；
+   *   在 DSH 0.3 原生的「最近更新（orderBy === "updated" / 未设置）」模式下绝对不插手、
+   *   绝不触发拖拽或改写 localStorage，以免把宿主原生自动上浮锁死成手动排序。
+   */
+  function isManualOrderMode() {
+    try {
+      if (typeof localStorage === "undefined") return false;
+      var raw = localStorage.getItem(LS_KEY);
+      if (!raw) return false;
+      var j = JSON.parse(raw);
+      return !!(j && typeof j === "object" && j.orderBy === "manual");
+    } catch (e) { return false; }
+  }
+
+  /** 读【置顶集合】：优先合并服务端 workspaceRegistry.pinnedSessionIds，并叠加 DOM 兜底 */
+  function readPinned(serverPinned) {
     var pinned = {};
+    if (Array.isArray(serverPinned)) {
+      for (var s = 0; s < serverPinned.length; s++) {
+        if (serverPinned[s]) pinned[String(serverPinned[s])] = true;
+      }
+    }
     try {
       var rows = document.querySelectorAll('[role="treeitem"][data-row-key]');
       for (var i = 0; i < rows.length; i++) {
         var key = rows[i].getAttribute("data-row-key") || "";
         var m = /^session:(.+)$/.exec(key);
         if (!m) continue;
-        if (rows[i].querySelector('[aria-label="已置顶"], .YDXeBa_pinIndicator')) pinned[m[1]] = true;
+        if (rows[i].querySelector('[aria-label="已置顶"], [aria-label="Pinned"], .YDXeBa_pinIndicator, [class*="pinIndicator"], [class*="pinnedAction"]')) {
+          pinned[m[1]] = true;
+        }
       }
-    } catch (e) { /* 读不到就当没有置顶 */ }
+    } catch (e) { /* 读不到就靠服务端集合 */ }
     return pinned;
   }
 
@@ -13453,7 +13475,7 @@ function ensureV2Css() {
   }
 
   /** 造一个原生拖拽事件。宿主侧【只认原生 HTML5 拖拽】：
-   *  dragstart(dataTransfer text/plain = sessionId) → dragover(上半="before") → drop → dragend */
+   *  dragstart(dataTransfer application/x-dsh-session + text/plain = sessionId) → dragover(上半="before") → drop → dragend */
   function fireDrag(type, el, y, sid) {
     if (!el) return;
     var dt = null;
@@ -13466,19 +13488,19 @@ function ensureV2Css() {
       try { Object.defineProperty(ev, "dataTransfer", { value: dt }); } catch (e2) {}
       try { Object.defineProperty(ev, "clientY", { value: y }); } catch (e2) {}
     }
-    if (sid && dt) { try { dt.effectAllowed = "move"; dt.setData("text/plain", sid); } catch (e) {} }
+    if (sid && dt) {
+      try { dt.effectAllowed = "copyMove"; } catch (e) {}
+      try { dt.setData("application/x-dsh-session", sid); } catch (e) {}
+      try { dt.setData("text/plain", sid); } catch (e) {}
+    }
     el.dispatchEvent(ev);
   }
 
-  /** ★★ 真正的重排：驱动侧边栏自己的拖拽，让【内存 store】更新 —— 这才会立刻重渲染 + 自动持久化。
-   *  ⚠️ 2026-10-05 关键认知：光写 localStorage 是【绝对没用的】。侧边栏顺序的唯一真源是内存
-   *     store（zustand），持久化是单向的（初始化读一次 + store 变化时往下写，没有 storage
-   *     事件监听）⇒ 我们 setItem 既不重渲染，又会在下一次任何 store action（折叠分组/换排序
-   *     方式/置顶）后被整份覆盖回去。所以必须走用户的真实入口：原生拖拽。
-   *  @returns true = 已处理完（动了 / 判定不该动）；false = 本次没法处理（调用方走兜底） */
-  function reorderByDom(sid, at) {
+  /** ★★ 真正的重排（仅在 orderBy === "manual" 手动排序模式下触发）：驱动侧边栏原生拖拽更新内存 store */
+  function reorderByDom(sid, at, serverPinned) {
+    if (!isManualOrderMode()) return true;
     if (typeof document === "undefined") return false;
-    var pinned = readPinnedFromDom();
+    var pinned = readPinned(serverPinned);
     if (pinned[sid]) { console.log("[qqbot] 目标是置顶会话，位置不动: " + sid); return true; }
     var rows = collectRows();
     if (!rows.length) return false;
@@ -13491,7 +13513,7 @@ function ensureV2Css() {
     // n = 从组头往下数的"热"会话；一碰到目标就停 ⇒ 目标已在热块内，绝不再把它往下挤
     var n = 0, k = 0;
     for (; k < group.length; k++) {
-      if (group[k].sid === sid) { return true }
+      if (group[k].sid === sid) { return true; }
       if (isHot(group[k].sid, at, pinned)) { n++; continue; }
       break;
     }
@@ -13538,33 +13560,28 @@ function ensureV2Css() {
     return null;
   }
 
-  function applyOrder(sid, at) {
-    if (reorderByDom(sid, at)) return;        // ★ 首选：原生拖拽，改内存 store（会立刻重渲染）
-    persistOnlyOrder(sid, at);                // 兜底：DOM 不可用时至少写持久层（刷新后才生效）
+  function applyOrder(sid, at, serverPinned) {
+    if (!isManualOrderMode()) return;         // ★ 最近更新模式下完全交给宿主原生排序
+    if (reorderByDom(sid, at, serverPinned)) return;
+    persistOnlyOrder(sid, at, serverPinned);  // 兜底：仅手动模式且 DOM 不可用时写持久层
   }
 
-  /** 兜底实现：只写 localStorage 持久层。⚠️ 不重渲染、且会被下一次 store action 覆盖，
-   *  仅在 DOM 拖拽不可用（列表未渲染等）时使用。 */
-  function persistOnlyOrder(sid, at) {
+  /** 兜底实现：仅在 orderBy === "manual" 且 DOM 不可用时写 localStorage 持久层，绝不擅自切改 orderBy。 */
+  function persistOnlyOrder(sid, at, serverPinned) {
     if (typeof localStorage === "undefined") return;
-    var pinned = readPinnedFromDom();          // 只有它是 DOM 来的
+    var pinned = readPinned(serverPinned);
     var raw = localStorage.getItem(LS_KEY);
     if (!raw) return;
     var j = null;
     try { j = JSON.parse(raw); } catch (e) { return; }
-    if (!j || typeof j !== "object" || !j.sessionOrderByAccount || typeof j.sessionOrderByAccount !== "object") return;
+    if (!j || typeof j !== "object" || j.orderBy !== "manual" || !j.sessionOrderByAccount || typeof j.sessionOrderByAccount !== "object") return;
 
     var now = Date.now();
     var changed = false;
     var wsOfSid = workspaceOfSession(sid);
-    // 全量按「最后活动时间」降序 —— 这正是 dsh 在 orderBy:"updated" 下的显示顺序，
-    // 所以拿它当初始值不会改变任何东西的视觉位置。
     var allIds = Object.keys(at).sort(function (a, b) { return (at[b] || 0) - (at[a] || 0); });
 
     var acc = j.sessionOrderByAccount;
-    // ★ 2026-10-05 修复：目标没出现在任何一组里 ⇒ 用户从没手动拖过排序
-    //   （这时 sessionOrderByAccount 甚至可能是 {}，一个键都没有 ⇒ 旧版直接跳过、什么都不做）。
-    //   先把「目标所属工作区」和「扁平」两个键立出来（空数组），交给下面的初始化分支。
     var sidInAny = Object.keys(acc).some(function (k) {
       return Array.isArray(acc[k]) && acc[k].indexOf(sid) >= 0;
     });
@@ -13578,10 +13595,6 @@ function ensureV2Css() {
       if (!Array.isArray(order)) return;
 
       if (order.indexOf(sid) < 0) {
-        // 目标不在这组里。两种情况：
-        //   ① 这组是【空的】且【确实归目标】（扁平键，或 DOM 里目标就在该工作区下）
-        //      ⇒ 用户从没手动排过 ⇒ 先按时间降序建起来，再走正常插入
-        //   ② 组里已经有别的会话 ⇒ 目标本来就不属于这组 ⇒ 跳过（绝不污染别的组）
         var belongs = (key === FLAT_KEY) || (wsOfSid !== null && key === wsOfSid);
         if (!belongs || order.length > 0 || !allIds.length) return;
         order = allIds.slice();
@@ -13605,8 +13618,7 @@ function ensureV2Css() {
       if (!same) { j.sessionOrderByAccount[key] = next; changed = true; }
     });
 
-    if (!changed) { return }
-    j.orderBy = "manual";
+    if (!changed) { return; }
     try {
       localStorage.setItem(LS_KEY, JSON.stringify(j));
       if (!localStorage.getItem(LS_KEY)) throw new Error("readback-empty");
@@ -13618,6 +13630,7 @@ function ensureV2Css() {
   }
 
   function onActive(sid) {
+    if (!isManualOrderMode()) return; // ★ 最近更新（默认）模式直接放手，零请求零干扰
     var now = Date.now();
     if (sid === lastSid && now - lastAt < 5000) return;
     lastSid = sid; lastAt = now;
@@ -13628,7 +13641,7 @@ function ensureV2Css() {
         var at = {};
         (d.sessions || []).forEach(function (x) { if (x && x.sessionId) at[x.sessionId] = x.at; });
 
-        applyOrder(sid, at);
+        applyOrder(sid, at, d.pinned);
       })
       .catch(function (e) { console.warn("[qqbot] 拉时间表失败:", e && e.message); });
   }
@@ -13657,6 +13670,7 @@ function ensureV2Css() {
   try {
     window.__qqbotReorderTest = function (sid) {
       try {
+        if (!isManualOrderMode()) return "当前为「最近更新」原生排序模式，插件已自动让位（不插手）";
         var target = sid ? String(sid) : "";
         if (!target) {
           var raw = localStorage.getItem(LS_KEY);
@@ -13674,12 +13688,13 @@ function ensureV2Css() {
     };
     window.__qqbotReorderDebug = function () {
       try {
-        var pinned = readPinnedFromDom();
+        var pinned = readPinned();
         var raw = localStorage.getItem(LS_KEY);
         var j = raw ? JSON.parse(raw) : null;
         var acc = j && j.sessionOrderByAccount ? j.sessionOrderByAccount : {};
         return {
-          orderBy: j && j.orderBy,
+          orderBy: (j && j.orderBy) || "updated",
+          pluginActive: isManualOrderMode(),
           accounts: Object.keys(acc),
           firstOrder: (Object.values(acc)[0] || []).slice(0, 10),
           pinned: Object.keys(pinned),

@@ -5102,44 +5102,76 @@ export function apply(ctx) {
     }), 'qqbot-settings: workspace/watch');
   }
 
-  // ── 辅助端点（前端收到 SSE 后调一次，拿"各会话最后活动时间"来算 n）──
-  //   ⚠️ 只在这条路径上扫磁盘，且有 5 秒缓存 ⇒ 不再有定时扫描
-  let wsSessionsCache = { at: 0, list: [] };
-  function wsScanSessions() {
+  // ── 辅助端点（前端处于「手动排序」模式且收到 SSE 后调一次，拿各会话最后活动时间与官方置顶集合）──
+  //   ★ 2026-12-24 升级：优先读取 DSH 0.3 官方 sessionController.list()（覆盖 SQLite 与内存实时会话）
+  //     与 workspaceRegistry.pinnedSessionIds（官方权威置顶列表），仅在无 sessionController 的老宿主回落扫盘 .jsonl。
+  let wsSessionsCache = { at: 0, list: [], pinned: [] };
+  async function wsListSessions() {
     const now = Date.now();
-    if (now - wsSessionsCache.at < 5000) return wsSessionsCache.list;
-    const out = [];
+    if (now - wsSessionsCache.at < 3000) return wsSessionsCache;
+    let list = [];
+    let pinned = [];
     try {
-      const home = process.env.USERPROFILE || process.env.HOME || '';
-      const root = home ? join(home, '.dsh', 'sessions') : '';
-      if (root && existsSync(root)) {
-        for (const wsDir of readdirSync(root)) {
-          const wsPath = join(root, wsDir);
-          let st1 = null;
-          try { st1 = statSync(wsPath); } catch { continue; }
-          if (!st1.isDirectory()) continue;
-          for (const sid of readdirSync(wsPath)) {
-            const sidPath = join(wsPath, sid);
-            let newest = 0;
-            try {
-              for (const fn of readdirSync(sidPath)) {
-                if (!/^session\.v\d+\.jsonl/.test(fn)) continue;
-                try { const st = statSync(join(sidPath, fn)); if (st.mtimeMs > newest) newest = st.mtimeMs; } catch { /* skip */ }
-              }
-            } catch { continue; }
-            if (newest > 0) out.push({ sessionId: sid, at: Math.round(newest) });
+      const reg = typeof ctx.get === 'function' ? ctx.get('workspaceRegistry') : null;
+      if (reg && Array.isArray(reg.pinnedSessionIds)) {
+        pinned = reg.pinnedSessionIds.map((x) => String(x)).filter(Boolean);
+      }
+    } catch { /* 读不到置顶列表时由前端 DOM 兜底 */ }
+    try {
+      const sc = typeof ctx.get === 'function' ? ctx.get('sessionController') : null;
+      if (sc && typeof sc.list === 'function') {
+        const ac = new AbortController();
+        const timer = setTimeout(() => { try { ac.abort(); } catch { /* ignore */ } }, 5000);
+        try {
+          const res = await sc.list({}, ac.signal);
+          const items = Array.isArray(res && res.items) ? res.items : [];
+          for (const it of items) {
+            const sid = it && it.sessionId ? String(it.sessionId) : '';
+            const upd = Number(it && it.updatedAt);
+            if (sid && Number.isFinite(upd) && upd > 0) {
+              list.push({ sessionId: sid, at: Math.round(upd) });
+            }
           }
+        } finally {
+          clearTimeout(timer);
         }
       }
-    } catch { /* 扫不动就空表 */ }
-    wsSessionsCache = { at: now, list: out };
-    return out;
+    } catch { /* 宿主接口失败则回落旧扫盘 */ }
+
+    // 旧版 DSH 0.2 回落：扫 ~/.dsh/sessions/**/session.v*.jsonl
+    if (list.length === 0) {
+      try {
+        const home = process.env.USERPROFILE || process.env.HOME || '';
+        const root = home ? join(home, '.dsh', 'sessions') : '';
+        if (root && existsSync(root)) {
+          for (const wsDir of readdirSync(root)) {
+            const wsPath = join(root, wsDir);
+            let st1 = null;
+            try { st1 = statSync(wsPath); } catch { continue; }
+            if (!st1.isDirectory()) continue;
+            for (const sid of readdirSync(wsPath)) {
+              const sidPath = join(wsPath, sid);
+              let newest = 0;
+              try {
+                for (const fn of readdirSync(sidPath)) {
+                  if (!/^session\.v\d+\.jsonl/.test(fn)) continue;
+                  try { const st = statSync(join(sidPath, fn)); if (st.mtimeMs > newest) newest = st.mtimeMs; } catch { /* skip */ }
+                }
+              } catch { continue; }
+              if (newest > 0) list.push({ sessionId: sid, at: Math.round(newest) });
+            }
+          }
+        }
+      } catch { /* 扫不动就空表 */ }
+    }
+    wsSessionsCache = { at: now, list, pinned };
+    return wsSessionsCache;
   }
 
   route(ctx, 'GET', '/api/qqbot-settings/workspace/sessions', async (req, res) => {
     try {
-      const list = wsScanSessions();
-      writeJson(res, 200, { ok: true, ready: list.length > 0, sessions: list, at: Date.now() });
+      const snap = await wsListSessions();
+      writeJson(res, 200, { ok: true, ready: snap.list.length > 0, sessions: snap.list, pinned: snap.pinned, at: Date.now() });
     } catch (e) {
       writeJson(res, 500, { ok: false, error: String((e && e.message) || e) });
     }
