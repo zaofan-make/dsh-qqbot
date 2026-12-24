@@ -1114,10 +1114,6 @@ export class QqUserQuestionsController {
           if (upd.cardHandle || upd.messageId) {
             item.cardRef = upd.cardHandle || upd.messageId;
           }
-          // 若在 await updateMarkdownCard 期间题目恰好结算/超时，补发一次终态定格确保按钮不会复活
-          if (item.group.settled && (item.group.settledReason === 'timeout' || item.group.settledReason === 'abort')) {
-            void this.freezeQuestionCard(item, item.group.settledReason).catch(() => undefined);
-          }
         } else {
           const sent = await this.sender.sendMarkdownWithKeyboard(
             reCardTarget,
@@ -1126,6 +1122,18 @@ export class QqUserQuestionsController {
           );
           const nextRef = extractCardRefFromSendResult(sent);
           if (nextRef) item.cardRef = nextRef;
+        }
+        // 若在 await 补发/更新期间题目恰好通过文字/Web 作答、超时或取消，补做一次无按钮终态定格确保按钮不会复活
+        if (item.cardRef) {
+          if (item.group.answers.has(item.qid)) {
+            const ans = item.group.answers.get(item.qid)!;
+            const shown = ans.custom !== undefined && ans.custom !== ''
+              ? ans.custom
+              : ans.selected.map((sel) => item.opts.find((o) => o.label === sel)?.displayLabel || sel).join(' / ');
+            void this.freezeQuestionCard(item, 'answered', shown).catch(() => undefined);
+          } else if (item.group.settled && (item.group.settledReason === 'timeout' || item.group.settledReason === 'abort')) {
+            void this.freezeQuestionCard(item, item.group.settledReason).catch(() => undefined);
+          }
         }
       } catch (err) {
         // 不再静默: 补发失败必须留痕(私聊主动消息受限时这里会响)

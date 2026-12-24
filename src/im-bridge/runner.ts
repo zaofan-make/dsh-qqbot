@@ -778,6 +778,10 @@ export class ClaimedBotRuntime {
       if (!this.isAccessAllowed(env)) {
         return { ok: false, reason: 'button-access-denied' };
       }
+      // 出队执行前复核按钮是否仍在注册表中（防止排队期间前一次原地翻页/终态编辑已吊销该旧页按钮；内部按钮与普通按钮统一生效）
+      if (!this.sender.buttonRegistry.get(rec.id)) {
+        return { ok: false, reason: 'button-revoked' };
+      }
       const liveOwners = new Set<string>([
         ...this.officialOwners,
         ...((this.botConfig.groupAdmin?.owners ?? []).map((x) => String(x ?? '').trim()).filter(Boolean)),
@@ -807,11 +811,6 @@ export class ClaimedBotRuntime {
               const permGate = checkLivePermission();
               if (!permGate.ok) {
                 outcome = { handled: true, reason: permGate.reason };
-                return;
-              }
-              // 出队执行前复核按钮是否仍在注册表中（防止排队期间前一次原地翻页/终态编辑已吊销该旧页按钮）
-              if (!this.sender.buttonRegistry.get(rec.id)) {
-                outcome = { handled: true, reason: 'button-revoked' };
                 return;
               }
               const interactionEvent = {

@@ -640,8 +640,12 @@ export class ModelSwitcherController {
         // 关键：编辑返回 uncertain 时确认卡可能已经送达平台，严禁转成普通失败去擅自执行默认 fork！
         // 保留待确认项等待用户从卡片选择（或重发 /model）。
         if (res.mode === 'uncertain') {
+          const uncMsg = '⚠️ 切换方式确认卡片状态未确认，请查看卡片并选择切换方式（或重新发 /model）';
           this.logger.warn?.(`[model-switcher] 切换方式确认卡片更新状态不确定，保留待确认项等待用户选择: ${res.error ?? ''}`);
-          return '⚠️ 切换方式确认卡片状态未确认，请查看卡片并选择切换方式（或重新发 /model）';
+          if (sendDirectResult) {
+            try { await this.sender.sendMarkdown(target, uncMsg); } catch { /* ignore */ }
+          }
+          return uncMsg;
         }
         if (!res.updated) {
           throw new Error(res.error || `卡片原地更新失败(${res.mode})`);

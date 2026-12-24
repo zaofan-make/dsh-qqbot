@@ -177,24 +177,31 @@ agent_preset: { type: 'string', description: '人设（agent 预设）：收**�
         try { if (Array.isArray(w?.record?.sessionIds) && w.record.sessionIds.includes(sidCheck)) return true; } catch { /* ignore */ }
         return false;
       };
-      if (me) {
-        const mine = list.find((w) => wsOwns(w, me));
+      const mine = me ? list.find((w) => wsOwns(w, me)) : null;
+      if (!wantWs && mine) {
+        workspaceId = String(mine.id ?? '');
+        wsPath = wsDirs(mine)[0] ?? String(mine.title ?? mine.record?.title ?? '');
+      } else {
         myCwd = mine ? (wsDirs(mine)[0] ?? '') : '';
-      }
-      const key = wantWs || myCwd;
-      if (key) {
-        const k = key.toLowerCase();
-        const kNorm = k.replace(/[\\/]+/g, '/').replace(/\/+$/, '');
-        const hit =
-          list.find((w) => wsDirs(w).some((d) => d.toLowerCase().replace(/[\\/]+/g, '/').replace(/\/+$/, '') === kNorm)) ??
-          list.find((w) => String(w?.title ?? w?.record?.title ?? '').trim().toLowerCase() === k) ??
-          list.find((w) => wsDirs(w).some((d) => d.toLowerCase().replace(/[\\/]+/g, '/').includes(kNorm))) ??
-          list.find((w) => String(w?.title ?? w?.record?.title ?? '').toLowerCase().includes(k));
-        if (hit) {
-          workspaceId = String(hit.id ?? '');
-          wsPath = wsDirs(hit)[0] ?? String(hit.title ?? hit.record?.title ?? '');
-        } else if (wantWs) {
-          out.push(`⚠ 没匹配到工作区「${wantWs}」，改用 cwd 直传（会落"未分组"，可能不是你要的）`);
+        const key = wantWs || myCwd;
+        if (key) {
+          const k = key.toLowerCase();
+          const kNorm = k.replace(/[\\/]+/g, '/').replace(/\/+$/, '');
+          const normDir = (d) => String(d ?? '').toLowerCase().replace(/[\\/]+/g, '/').replace(/\/+$/, '');
+          const mainDir = (w) => wsDirs(w)[0] ?? '';
+          const hit =
+            list.find((w) => normDir(mainDir(w)) === kNorm) ??
+            list.find((w) => wsDirs(w).some((d) => normDir(d) === kNorm)) ??
+            list.find((w) => String(w?.title ?? w?.record?.title ?? '').trim().toLowerCase() === k) ??
+            list.find((w) => normDir(mainDir(w)).includes(kNorm)) ??
+            list.find((w) => wsDirs(w).some((d) => normDir(d).includes(kNorm))) ??
+            list.find((w) => String(w?.title ?? w?.record?.title ?? '').toLowerCase().includes(k));
+          if (hit) {
+            workspaceId = String(hit.id ?? '');
+            wsPath = wsDirs(hit)[0] ?? String(hit.title ?? hit.record?.title ?? '');
+          } else if (wantWs) {
+            out.push(`⚠ 没匹配到工作区「${wantWs}」，改用 cwd 直传（会落"未分组"，可能不是你要的）`);
+          }
         }
       }
       out.push(`工作区: ${workspaceId ? wsPath + '  (id=' + workspaceId.slice(0, 8) + '…)' : '(未指定，继承宿主默认)'}`);

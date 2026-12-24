@@ -352,12 +352,12 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
     let handleId: string | undefined;
     if (trackedCards.has(ref)) {
       handleId = ref;
-    } else if (expectedChatKey && cardByScopedAlias.has(aliasKeyOf(expectedChatKey, ref))) {
-      handleId = cardByScopedAlias.get(aliasKeyOf(expectedChatKey, ref));
     } else if (normMsgRef && cardByMessageId.has(normMsgRef)) {
       handleId = cardByMessageId.get(normMsgRef);
     } else if (cardByMessageId.has(ref)) {
       handleId = cardByMessageId.get(ref);
+    } else if (expectedChatKey && cardByScopedAlias.has(aliasKeyOf(expectedChatKey, ref))) {
+      handleId = cardByScopedAlias.get(aliasKeyOf(expectedChatKey, ref));
     }
     if (!handleId) return undefined;
     const entry = trackedCards.get(handleId);

@@ -6277,6 +6277,7 @@ export default {
 
     // 5c. Telegram "message is not modified" 视为幂等成功，不降级发双卡
     const sentBeforeNotMod = sentElements.length;
+    const mdBeforeNotMod = sentMarkdowns.length;
     const origEditImpl = larkEditBot.edit.getMockImplementation();
     larkEditBot.edit.mockImplementationOnce(async () => {
       throw new Error('400 Bad Request: message is not modified');
@@ -6285,6 +6286,7 @@ export default {
     expect(notModRes.ok).toBe(true);
     expect(notModRes.mode).toBe('in-place');
     expect(sentElements.length).toBe(sentBeforeNotMod);
+    expect(sentMarkdowns.length).toBe(mdBeforeNotMod);
 
     // 5d. im-core published: 'unknown' 异常识别为 uncertain，严禁降级发新卡
     larkEditBot.edit.mockImplementationOnce(async () => {
@@ -6296,6 +6298,7 @@ export default {
     expect(pubUnknownRes.ok).toBe(false);
     expect(pubUnknownRes.mode).toBe('uncertain');
     expect(sentElements.length).toBe(sentBeforeNotMod);
+    expect(sentMarkdowns.length).toBe(mdBeforeNotMod);
 
     // 5e. 审批/提问被 signal.abort() 取消时，同样原地定格撤掉按钮
     const editsBeforeAbort = editedCards.length;

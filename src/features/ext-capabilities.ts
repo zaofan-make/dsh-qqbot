@@ -932,14 +932,12 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
       }
     }
     if (fallback === 'send') {
-      const sent = keyboard !== undefined && keyboard !== null
-        ? await sendCardInternal(t, keyboard, aliasId ? { cardId: aliasId } : undefined)
-        : { ok: await send('updateCard→markdown', () => deps.sender?.sendMarkdown ? deps.sender.sendMarkdown(deps.replyTarget, t) : Promise.reject(new Error('no sender'))) };
+      const sent = await sendCardInternal(t, keyboard, aliasId ? { cardId: aliasId } : undefined);
       return {
         ok: sent.ok,
         mode: sent.ok ? 'fallback-send' : 'failed',
-        ...('cardHandle' in sent && sent.cardHandle ? { cardHandle: sent.cardHandle } : {}),
-        ...('messageId' in sent && sent.messageId ? { messageId: sent.messageId } : {}),
+        ...(sent.cardHandle ? { cardHandle: sent.cardHandle } : {}),
+        ...(sent.messageId ? { messageId: sent.messageId } : {}),
       };
     }
     const mode: ExtUpdateCardResult['mode'] = deps.sender?.updateMarkdownCard ? 'not-found' : 'unsupported';
