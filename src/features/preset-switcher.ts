@@ -149,12 +149,13 @@ export class PresetSwitcherController {
     return { ok: !!who && list.includes(who), who };
   }
 
-  /** 发预设选择卡片(某页)。返回给人看的摘要文本(命令 handler 用)。 */
+  /** 发预设选择卡片(某页)。支持原地更新的平台翻页时直接改原卡，不支持的平台自动发新卡。 */
   async sendCard(
     target: Parameters<QQBotSender['sendMarkdownWithKeyboard']>[0],
     scope: 'group' | 'c2c',
     peerId: string,
     page = 0,
+    opts?: { updateCardRef?: string },
   ): Promise<string> {
     const list = await this.manager.listPresets();
     const available = list.filter((p) => !p.broken);
@@ -178,8 +179,16 @@ export class PresetSwitcherController {
       '对话历史保留, 即时生效。',
     ];
     const content = lines.join('\n');
+    const kb = presetKeyboard(safePage, available, current);
     try {
-      await this.sender.sendMarkdownWithKeyboard(target, content, presetKeyboard(safePage, available, current));
+      if (opts?.updateCardRef && this.sender.updateMarkdownCard && this.sender.supportsCardUpdate?.(target)) {
+        const res = await this.sender.updateMarkdownCard(opts.updateCardRef, target, content, kb, { fallback: 'send' });
+        if (res.updated) {
+          return `✅ 已更新人格切换卡片(第 ${safePage + 1}/${pages} 页)`;
+        }
+        return `⚠️ 卡片更新失败, 请直接 /preset <id> 切换`;
+      }
+      await this.sender.sendMarkdownWithKeyboard(target, content, kb);
       return `✅ 已发出人格切换卡片(第 ${safePage + 1}/${pages} 页)`;
     } catch (err) {
       this.logger.warn?.(`[preset-switcher] 卡片发送失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -195,6 +204,7 @@ export class PresetSwitcherController {
     peerId: string,
   ): Promise<boolean> {
     const e = event as {
+      message_id?: string;
       data?: { type?: number; resolved?: { button_data?: string } };
       group_member_openid?: string;
       user_openid?: string;
@@ -202,6 +212,8 @@ export class PresetSwitcherController {
     if (e?.data?.type !== 11) return false;
     const parsed = parsePresetButton(e.data.resolved?.button_data);
     if (parsed === null) return false;
+
+    const sourceCardRef = String(e.message_id || target?.msgId || '').trim() || undefined;
 
     // ★ 2026-10-30：切人格是管理动作，只认白名单点击者（与 model 卡同一口径）
     const gate = this.clickerAllowed(e);
@@ -216,15 +228,15 @@ export class PresetSwitcherController {
       const available = list.filter((p) => !p.broken);
       const pages = Math.max(1, Math.ceil(available.length / PER_PAGE));
 
-      // 翻页导航: 按钮 data 里 page 字段 = 当前页
+      // 翻页导航: 按钮 data 里 page 字段 = 当前页；支持原地更新的平台直接原地换页
       if (parsed === 'prev') {
         const cur = pageOfData(e.data.resolved?.button_data);
-        await this.sendCard(target, scope, peerId, Math.max(0, cur - 1));
+        await this.sendCard(target, scope, peerId, Math.max(0, cur - 1), { updateCardRef: sourceCardRef });
         return true;
       }
       if (parsed === 'next') {
         const cur = pageOfData(e.data.resolved?.button_data);
-        await this.sendCard(target, scope, peerId, Math.min(cur + 1, pages - 1));
+        await this.sendCard(target, scope, peerId, Math.min(cur + 1, pages - 1), { updateCardRef: sourceCardRef });
         return true;
       }
 
@@ -237,7 +249,22 @@ export class PresetSwitcherController {
       const r = await this.manager.switchPreset(scope, peerId, pick.id);
       if (r === 'ok') {
         const label = pick.name ? `${pick.name}(${pick.id})` : pick.id;
-        await this.sender.sendMarkdown(target, `✅ 已热切换人格为「${label}」，对话历史保留，即时生效！`);
+        const okText = `✅ 已热切换人格为「${label}」，对话历史保留，即时生效！`;
+        if (sourceCardRef && this.sender.updateMarkdownCard && this.sender.supportsCardUpdate?.(target)) {
+          const upd = await this.sender.updateMarkdownCard(
+            sourceCardRef,
+            target,
+            `### ✅ 人格已切换\n\n${okText}`,
+            undefined,
+            { fallback: 'send' },
+          );
+          // 原地更新未确认成功（如 uncertain 或降级发送亦失败）时，补发纯文本确认，确保用户能看到切换结果
+          if (!upd.updated) {
+            await this.sender.sendMarkdown(target, okText);
+          }
+        } else {
+          await this.sender.sendMarkdown(target, okText);
+        }
       } else {
         await this.sender.sendMarkdown(target, `⚠️ 切换「${pick.id}」失败(${r}), 可试 /new <id> 开新档`);
       }

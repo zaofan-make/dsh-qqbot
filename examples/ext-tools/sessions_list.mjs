@@ -124,17 +124,48 @@ export default {
     };
     sessions.sort((a, b) => timeOf(b) - timeOf(a));
 
-    // 归属：一个会话只归给它 cwd 最长的那个工作区（否则父目录 aiwork 会把子目录鲸鱼娘的会话全列走）
+    // 兼容 DSH 0.3 (p.path) 与 DSH 0.4 (reg.environments.mainDirectory(p.defaultEnvironmentId) + resources)
+    const projectDirs = (p) => {
+      const dirs = [];
+      try {
+        const envId = p?.defaultEnvironmentId ?? p?.record?.defaultEnvironmentId;
+        if (envId && typeof reg?.environments?.mainDirectory === 'function') {
+          const d = String(reg.environments.mainDirectory(envId) ?? '').trim();
+          if (d) dirs.push(d);
+        }
+        const envObj = envId && typeof reg?.environments?.get === 'function' ? reg.environments.get(envId) : null;
+        if (Array.isArray(envObj?.resources)) {
+          for (const r of envObj.resources) {
+            const d = String(r?.directory ?? r?.path ?? '').trim();
+            if (d && !dirs.includes(d)) dirs.push(d);
+          }
+        }
+      } catch { /* ignore */ }
+      const legacy = String(pick(p, ['path', 'directory', 'dir', 'cwd']) ?? '').trim();
+      if (legacy && !dirs.includes(legacy)) dirs.push(legacy);
+      return dirs;
+    };
+    const projectOwns = (p, sid) => {
+      if (!sid) return false;
+      try { if (typeof p?.accounts === 'function') return Boolean(p.accounts(sid)); } catch { /* ignore */ }
+      try { if (Array.isArray(p?.sessionIds) && p.sessionIds.includes(sid)) return true; } catch { /* ignore */ }
+      return false;
+    };
+
+    // 归属：优先走工作区显式归属（accounts/sessionIds，兼容 DSH 0.4），再按 cwd 最长目录匹配兜底
     const owners = new Map();
     for (const s of sessions) {
+      const sid = String(pick(s, ['id', 'sessionId', 'sid']) ?? '');
+      const ownedBy = sid ? projects.find((p) => projectOwns(p, sid)) : null;
+      if (ownedBy) { owners.set(s, ownedBy); continue; }
       const cwd = String(pick(s, ['cwd', 'workdir', 'directory', 'workingDirectory']) ?? '');
       if (!cwd) continue;
       let best = null;
       for (const p of projects) {
-        const pd = String(pick(p, ['path', 'directory', 'dir', 'cwd']) ?? '');
-        if (!pd) continue;
-        if (cwd === pd) { const hit = pd.length + 10000; if (!best || hit > best.len) best = { len: hit, p }; continue; }
-        if (cwd.startsWith(pd + '\\') || cwd.startsWith(pd + '/')) { const hit = pd.length; if (!best || hit > best.len) best = { len: hit, p }; }
+        for (const pd of projectDirs(p)) {
+          if (cwd === pd) { const hit = pd.length + 10000; if (!best || hit > best.len) best = { len: hit, p }; continue; }
+          if (cwd.startsWith(pd + '\\') || cwd.startsWith(pd + '/')) { const hit = pd.length; if (!best || hit > best.len) best = { len: hit, p }; }
+        }
       }
       if (best) owners.set(s, best.p);
     }
@@ -159,9 +190,10 @@ export default {
     // 有 workspaceRegistry 就按"目录 → 它的会话"分组；否则退化成一张平表
     if (projects.length) {
       for (const p of projects) {
-        const ptitle = String(pick(p, ['title', 'name']) ?? '(未命名)');
-        const pdir = String(pick(p, ['path', 'directory', 'dir', 'cwd']) ?? '');
-        if (filter && !(ptitle.toLowerCase().includes(filter) || pdir.toLowerCase().includes(filter))) continue;
+        const ptitle = String(pick(p, ['title', 'name']) ?? p?.record?.title ?? '(未命名)');
+        const pdirs = projectDirs(p);
+        const pdir = pdirs[0] ?? '';
+        if (filter && !(ptitle.toLowerCase().includes(filter) || pdirs.some((d) => d.toLowerCase().includes(filter)))) continue;
         const mine = sessions.filter((s) => owners.get(s) === p);
         lines.push(`${ptitle}${pdir ? '  (' + pdir + ')' : ''}   —— ${mine.length} 个会话`);
         if (!mine.length) lines.push('   · (这个工作区下没有可列的会话)');

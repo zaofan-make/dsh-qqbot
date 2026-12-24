@@ -414,8 +414,15 @@ function regWorkspaces(ctx) {
     try { rec = w.record || null; } catch { /* ignore */ }
     let ids = [];
     try { ids = Array.isArray(w.sessionIds) ? w.sessionIds.slice() : []; } catch { /* ignore */ }
-    const path = String(rec?.path ?? '');
-    const title = String(rec?.title ?? '') || path;
+    let path = '';
+    try {
+      const envId = w?.defaultEnvironmentId ?? rec?.defaultEnvironmentId;
+      if (envId && typeof reg?.environments?.mainDirectory === 'function') {
+        path = String(reg.environments.mainDirectory(envId) ?? '').trim();
+      }
+    } catch { /* ignore */ }
+    if (!path) path = String(w?.path ?? rec?.path ?? '');
+    const title = String(w?.title ?? rec?.title ?? '') || path;
     const live = ids.filter((id) => !arch.has(String(id)));
     out.push({ path, title, ids: live, archivedCount: ids.length - live.length });
   }

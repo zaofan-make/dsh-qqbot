@@ -413,9 +413,9 @@ export class ClaimedBotRuntime {
     this.extToolInteractionController = createExtToolInteractionController({
       dataRoot: dr,
       logger: this.logger,
-      makeCtx: ({ toolName, replyTarget, actor, scope, peerId, clickedBefore }) => {
+      makeCtx: ({ toolName, replyTarget, actor, scope, peerId, clickedBefore, cardId, messageId }) => {
         const owners = ownersProvider();
-        const rt = replyTarget as { scope?: string; targetId?: string } | undefined;
+        const rt = replyTarget as { scope?: string; targetId?: string; msgId?: string } | undefined;
         // 飞书等官方 IM 私聊中 interactionEvent.user_openid 是点击者 ou_xxx，而会话按聊天 ID oc_xxx 建档：
         // 统一以已验证的 replyTarget.scope / replyTarget.targetId 作为会话坐标，点击者身份仍保留 actor.openid。
         const effScope: 'group' | 'c2c' = rt?.scope === 'group'
@@ -423,6 +423,7 @@ export class ClaimedBotRuntime {
           : (rt?.scope === 'c2c' ? 'c2c' : (scope === 'group' ? 'group' : 'c2c'));
         const effPeerId = String(rt?.targetId || peerId || '').trim();
         const peerCtx = this.sender.getPeerContext(effPeerId);
+        const currentCardRef = String(messageId || rt?.msgId || '').trim() || undefined;
         const caps = makeExtCaps({
           dataRoot: dr,
           logger: this.logger,
@@ -431,6 +432,8 @@ export class ClaimedBotRuntime {
           settingsNs: this.settingsNs,
           sender: this.sender as never,
           replyTarget,
+          ...(currentCardRef ? { currentCardRef } : {}),
+          ...(cardId ? { currentCardId: cardId } : {}),
           scope: effScope,
           peerId: effPeerId,
           actorOpenid: actor.openid,
@@ -775,6 +778,10 @@ export class ClaimedBotRuntime {
       if (!this.isAccessAllowed(env)) {
         return { ok: false, reason: 'button-access-denied' };
       }
+      // 出队执行前复核按钮是否仍在注册表中（防止排队期间前一次原地翻页/终态编辑已吊销该旧页按钮；内部按钮与普通按钮统一生效）
+      if (!this.sender.buttonRegistry.get(rec.id)) {
+        return { ok: false, reason: 'button-revoked' };
+      }
       const liveOwners = new Set<string>([
         ...this.officialOwners,
         ...((this.botConfig.groupAdmin?.owners ?? []).map((x) => String(x ?? '').trim()).filter(Boolean)),
@@ -808,6 +815,7 @@ export class ClaimedBotRuntime {
               }
               const interactionEvent = {
                 id: params.eventId || synthMsgId,
+                ...(params.messageId ? { message_id: params.messageId } : {}),
                 type: 11,
                 data: { type: 11, resolved: { button_data: rec.actionData } },
                 ...(rec.scope === 'group'

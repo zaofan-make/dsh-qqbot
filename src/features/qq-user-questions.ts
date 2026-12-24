@@ -32,7 +32,7 @@ import { markTurnDispatched, healStuckTurn } from '../session/turn-activity.js';
 import { isUncertainNetworkError } from './ext-outbound.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { join } from 'node:path';
-import type { QQBotSender } from '../transport/outbound-buffer.js';
+import { extractCardRefFromSendResult, type QQBotSender } from '../transport/outbound-buffer.js';
 import type { SessionManager } from '../session/index.js';
 import type { InteractionAckCode } from '../api/group-admin.js';
 import type { Logger } from '../types.js';
@@ -126,6 +126,8 @@ interface PendingItem {
   index: number;
   /** 该批问题总数 */
   total: number;
+  /** 发卡成功后记录的原地更新句柄（支持 cardUpdate 的平台用于结算/超时定格撤按钮） */
+  cardRef?: string;
   deadlineAt: number;
 }
 
@@ -145,6 +147,8 @@ interface PendingGroup {
   items?: PendingItem[];
   /** 建题时所属会话 ID 快照：后台提问若期间发生 /new 换档，迟到答案不污染继任新会话 */
   originSessionId?: string;
+  /** 整组结算原因（用于迟到发卡返回后补做超时/取消定格） */
+  settledReason?: 'answered' | 'timeout' | 'abort' | 'dispose';
   /**
    * 发起该批提问的会话记录(结构化类型, 后台档事后投递用)。
    * agent.inject = 回合内安全插入; agent.followup = 唤醒新回合。
@@ -856,7 +860,21 @@ export class QqUserQuestionsController {
     let anyDelivered = false;
     for (const item of items) {
       try {
-        await this.sender.sendMarkdownWithKeyboard(record.replyTarget, promptOf(item, timeoutMs, true), optionsKeyboard(item, token, owner));
+        const sent = await this.sender.sendMarkdownWithKeyboard(record.replyTarget, promptOf(item, timeoutMs, true), optionsKeyboard(item, token, owner));
+        const cardRef = extractCardRefFromSendResult(sent);
+        if (cardRef) {
+          item.cardRef = cardRef;
+          // 迟到发卡兜底：若发卡期间该题已作答/超时/取消，立即补做无按钮终态定格
+          if (group.answers.has(item.qid)) {
+            const ans = group.answers.get(item.qid)!;
+            const shown = ans.custom !== undefined && ans.custom !== ''
+              ? ans.custom
+              : ans.selected.map((sel) => item.opts.find((o) => o.label === sel)?.displayLabel || sel).join(' / ');
+            void this.freezeQuestionCard(item, 'answered', shown).catch(() => undefined);
+          } else if (group.settled && (group.settledReason === 'timeout' || group.settledReason === 'abort')) {
+            void this.freezeQuestionCard(item, group.settledReason).catch(() => undefined);
+          }
+        }
         anyDelivered = true;
         this.logger.info(`QQ question sent: qid=${item.qid} opts=${item.opts.length} (${item.index}/${item.total})${item.intent ? ` intent=${item.intent.kind}` : ''}`);
       } catch (err) {
@@ -1077,14 +1095,46 @@ export class QqUserQuestionsController {
       //   限制/被拒; 而 sendMarkdownWithKeyboard 失败是直接抛、没有 sendMarkdown 那套降级链,
       //   外层又是空 catch → 表现就是"点抢答只回一句抢到了, 永远不发新卡"。
       //   改用发起提问时记录的 record.replyTarget(带 msgId, 被动回复通道)。
+      // 等待文本回执返回后必须复查该题仍未结算且仍在 pending，防止抢答更新覆盖已发生的超时/取消终态卡
+      if (item.group.settled || item.group.answers.has(item.qid) || !this.pending.has(`${claimQid}:${claimToken}`)) {
+        return true;
+      }
       const reCardTarget = item.group.record?.replyTarget ?? replyTarget;
       try {
-        const left = Math.max(5000, item.deadlineAt - Date.now());
-        await this.sender.sendMarkdownWithKeyboard(
-          reCardTarget,
-          promptOf(item, left, true),
-          optionsKeyboard(item, claimToken, item.ownerId),
-        );
+        const left = item.deadlineAt - Date.now();
+        if (left <= 0 || item.group.settled || item.group.answers.has(item.qid)) return true;
+        if (item.cardRef && this.sender.updateMarkdownCard && this.sender.supportsCardUpdate?.(reCardTarget)) {
+          const upd = await this.sender.updateMarkdownCard(
+            item.cardRef,
+            reCardTarget,
+            promptOf(item, left, true),
+            optionsKeyboard(item, claimToken, item.ownerId),
+            { fallback: 'send' },
+          );
+          if (upd.cardHandle || upd.messageId) {
+            item.cardRef = upd.cardHandle || upd.messageId;
+          }
+        } else {
+          const sent = await this.sender.sendMarkdownWithKeyboard(
+            reCardTarget,
+            promptOf(item, left, true),
+            optionsKeyboard(item, claimToken, item.ownerId),
+          );
+          const nextRef = extractCardRefFromSendResult(sent);
+          if (nextRef) item.cardRef = nextRef;
+        }
+        // 若在 await 补发/更新期间题目恰好通过文字/Web 作答、超时或取消，补做一次无按钮终态定格确保按钮不会复活
+        if (item.cardRef) {
+          if (item.group.answers.has(item.qid)) {
+            const ans = item.group.answers.get(item.qid)!;
+            const shown = ans.custom !== undefined && ans.custom !== ''
+              ? ans.custom
+              : ans.selected.map((sel) => item.opts.find((o) => o.label === sel)?.displayLabel || sel).join(' / ');
+            void this.freezeQuestionCard(item, 'answered', shown).catch(() => undefined);
+          } else if (item.group.settled && (item.group.settledReason === 'timeout' || item.group.settledReason === 'abort')) {
+            void this.freezeQuestionCard(item, item.group.settledReason).catch(() => undefined);
+          }
+        }
       } catch (err) {
         // 不再静默: 补发失败必须留痕(私聊主动消息受限时这里会响)
         this.logger.warn(`QQ question re-card failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -1121,9 +1171,58 @@ export class QqUserQuestionsController {
     const label = opt?.label ?? '';
     if (!label) return false;
     const shownLabel = opt?.displayLabel || label;
-    try { this.sender.sendMarkdown(replyTarget, `已选择：${shownLabel}`).catch(() => undefined); } catch { /* ignore */ }
-    this.settleAnswer(item, { selected: [label], by: presser });
+    // 先同步结算答案，再根据实际原地定格结果决定是否需要补发文本回执（明确失败/不支持时补发，uncertain 不重发卡片）
+    const freezePromise = this.settleAnswer(item, { selected: [label], by: presser }, shownLabel);
+    if (!freezePromise) {
+      try { this.sender.sendMarkdown(replyTarget, `已选择：${shownLabel}`).catch(() => undefined); } catch { /* ignore */ }
+    } else {
+      void freezePromise.then((res) => {
+        if (!res || (!res.updated && res.mode !== 'uncertain')) {
+          return this.sender.sendMarkdown(replyTarget, `已选择：${shownLabel}`);
+        }
+        return undefined;
+      }).catch(() => undefined);
+    }
     return true;
+  }
+
+  /** 将已作答、超时或取消的提问卡片原地定格为无按钮终态卡（仅支持 cardUpdate 的渠道触发） */
+  private freezeQuestionCard(
+    item: PendingItem,
+    status: 'answered' | 'timeout' | 'abort',
+    shownAnswer?: string,
+  ): Promise<{ updated: boolean; mode: string } | undefined> {
+    const rt = item.group.record?.replyTarget as ReplyTarget | undefined;
+    if (!item.cardRef || !rt || !this.sender.updateMarkdownCard || !this.sender.supportsCardUpdate?.(rt)) {
+      return Promise.resolve(undefined);
+    }
+    const title = item.header || item.question || '提问';
+    const md = status === 'answered'
+      ? [
+        `### ✅ ${title}`,
+        '',
+        item.question && item.question !== title ? item.question : '',
+        '',
+        `**已选择：** ${shownAnswer || '已提交'}`,
+      ].filter((line, idx, arr) => line !== '' || (idx > 0 && arr[idx - 1] !== '')).join('\n')
+      : status === 'abort'
+        ? [
+          `### ❎ ${title}（已取消）`,
+          '',
+          item.question && item.question !== title ? item.question : '',
+          '',
+          '关联任务已取消，提问按钮已关闭。',
+        ].filter((line, idx, arr) => line !== '' || (idx > 0 && arr[idx - 1] !== '')).join('\n')
+        : [
+          `### ⏱ ${title}（已超时）`,
+          '',
+          item.question && item.question !== title ? item.question : '',
+          '',
+          '该提问已超过等待时间，按钮已关闭。',
+        ].filter((line, idx, arr) => line !== '' || (idx > 0 && arr[idx - 1] !== '')).join('\n');
+    return this.sender
+      .updateMarkdownCard(item.cardRef, rt, md, undefined, { fallback: 'none' })
+      .catch(() => ({ updated: false, mode: 'failed' }));
   }
 
   /** 回执(QQ 直发, 失败不影响结算) */
@@ -1144,9 +1243,13 @@ export class QqUserQuestionsController {
   }
 
   /** 结算单个问题: 写进组, 该批全部答完 → 一次交回宿主（幂等：已结算过的题不覆盖） */
-  private settleAnswer(item: PendingItem, ans: { selected: string[]; custom?: string; by?: string }): void {
+  private settleAnswer(
+    item: PendingItem,
+    ans: { selected: string[]; custom?: string; by?: string },
+    shownAnswer?: string,
+  ): Promise<{ updated: boolean; mode: string } | undefined> | undefined {
     const group = item.group;
-    if (group.settled || group.answers.has(item.qid)) return;
+    if (group.settled || group.answers.has(item.qid)) return undefined;
     for (const [k, v] of this.pending) {
       if (v === item) {
         this.pending.delete(k);
@@ -1154,7 +1257,15 @@ export class QqUserQuestionsController {
       }
     }
     group.answers.set(item.qid, ans);
+    const displayAns = shownAnswer
+      || (ans.custom !== undefined && ans.custom !== ''
+        ? ans.custom
+        : ans.selected.map((sel) => item.opts.find((o) => o.label === sel)?.displayLabel || sel).join(' / '));
+    const rt = group.record?.replyTarget as ReplyTarget | undefined;
+    const willFreeze = Boolean(item.cardRef && rt && this.sender.updateMarkdownCard && this.sender.supportsCardUpdate?.(rt));
+    const freezePromise = willFreeze ? this.freezeQuestionCard(item, 'answered', displayAns) : undefined;
     if (group.answers.size >= group.qids.length) this.finishGroup(group, 'answered');
+    return freezePromise;
   }
 
   /**
@@ -1164,12 +1275,20 @@ export class QqUserQuestionsController {
   private finishGroup(group: PendingGroup, reason: 'answered' | 'timeout' | 'abort' | 'dispose' = 'answered'): void {
     if (group.settled) return;
     group.settled = true;
+    group.settledReason = reason;
     clearTimeout(group.timer);
     if (group.signal && group.onAbort) {
       try { group.signal.removeEventListener('abort', group.onAbort); } catch { /* ignore */ }
     }
     for (const [k, v] of [...this.pending]) {
       if (v.group === group) this.pending.delete(k);
+    }
+    if ((reason === 'timeout' || reason === 'abort') && group.items) {
+      for (const it of group.items) {
+        if (!group.answers.has(it.qid)) {
+          void this.freezeQuestionCard(it, reason).catch(() => undefined);
+        }
+      }
     }
     if (group.isAsync) {
       // 后台档: 宿主早就拿着占位答案往下走了 → 这里不再 resolve, 改成把真答案投递回会话

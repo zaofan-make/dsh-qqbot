@@ -6432,6 +6432,11 @@ getAll(scope) {
       2. `qq-user-questions.ts`：私聊授权审批题（`isApproval`）优先用 `record.senderId`（`ou_xxx`）核对 `groupAdmin.owners` 而非优先 `replyTarget.targetId`（`oc_xxx`），`handleInbound` 私聊 `peerId` 同样优先读 `msg.peerId ?? replyTarget.targetId`；
       3. `pipeline.ts`：在防抖前接入 `approvalController.handleInbound`，支持 `/approve CODE` / `/deny CODE` / `允许 CODE` / `拒绝 CODE` 文字兜底，并暴露 `lookupUserName` 供提问卡显示对方真实昵称；
       4. `runner.ts`：补齐 `syncLiveConfig` 对 `enableApprovals` / `approvalTimeoutMs` / `enableUserQuestions` / `questionsMode` / `intentQuestionsMode` 的热更新；在 `handleButtonClick` 中对 `actionType === 1` 回调按钮先构造标准 `type: 11` 交互事件依次路由给 6 套交互控制器，命中消费即止绝不把 `ps:` / `mdl:` / `eff:` / `msw:` / `ap:` / `q:` / `qc:` / `ext:` / `bpk:` 内部编码当普通聊天喂给 AI；`dispose()` 严格反注册全部按 `settingsNs` 隔离的句柄（含 `setPresetCardImpl` 条件反注册防热重载误清）。
+16. **跨平台卡片原地更新与扩展句柄托管（飞书/多平台免刷屏翻页 + 终态定格）**：
+    - **底层句柄托管（`src/im-bridge/sender.ts`）**：`OfficialImSender` 维护按实例隔离、LRU 上限 500 的卡片句柄表，发卡成功即捕获官方 `ImSendResult.handle`（完整 `MessageHandle` 含 `mode/parts/edits/state`）并签发短句柄 `ch_<8hex>`，同步建 `messageId` 与按 `${chatKey}\0${alias}` 作用域隔离的业务 `cardId` 别名索引，严格校验 `entry.chatKey === chatKey` 杜绝跨群篡改。
+    - **原地编辑与安全降级**：`updateMarkdownCard()` 探测 `channelInfo(chatKey).has('cardUpdate')` 与 `bot.edit`，调用 `bot.edit(handle, element, { strategy: 'in-place' })`；编辑明确成功后才 `commit()` 新页按钮并调用 `OfficialButtonRegistry.revokeIds()` 吊销上一页旧按钮；遇 `uncertain` 状态严禁降级发新卡防双卡；明确失败（如超过 `maxEdits`）或不支持编辑的平台在 `fallback: 'send'` 下自动降级发新卡并迁移所有业务别名。
+    - **内置 4 套卡片全覆盖**：`/preset`（翻页 + 切换定格）、`/model`（列表翻页 → 思考强度 → 换会话确认 → 终态全流程单卡流转）、远程审批卡（允许/拒绝/超时原地撤按钮定格）、提问卡（抢答更新 + 作答/超时原地撤按钮定格）；不支持 `cardUpdate` 的平台（如自研 QQ）自动零变更沿用旧路径。
+    - **扩展免记忆接口（`src/features/ext-capabilities.ts` + `ext-tool-interaction.ts`）**：新增 `env.sendCard(md, kb, { cardId })` 返回 `{ ok, cardHandle, messageId }`、`env.updateCard(cardRef, md, kb, { fallback })`（支持 `cardHandle` / `cardId` / `messageId`）以及点击回调专用 **`ctx.updateCurrentCard(md, kb)`**（自动按当前被点卡片消息 ID 或 `cardId` 原地刷新，默认 `fallback: 'send'`），且 `registerInteractionCard` + `markdownCard` 自动绑定别名实现老扩展零改造升级。
 
 ### 56.4 官方 IM 排障速查
 

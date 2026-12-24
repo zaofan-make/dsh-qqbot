@@ -83,12 +83,45 @@ export interface ExtSenderLike {
   sendText?: (target: unknown, text: string) => Promise<unknown>;
   sendMarkdown?: (target: unknown, content: string) => Promise<unknown>;
   sendMarkdownWithKeyboard?: (target: unknown, content: string, keyboard?: unknown) => Promise<unknown>;
+  updateMarkdownCard?: (
+    cardRef: string,
+    target: unknown,
+    content: string,
+    keyboard?: unknown,
+    opts?: { fallback?: 'send' | 'none'; cardId?: string },
+  ) => Promise<{
+    updated: boolean;
+    mode: string;
+    cardHandle?: string;
+    messageId?: string;
+    error?: string;
+  }>;
+  bindCardAlias?: (alias: string, cardRef: string, target?: unknown) => boolean;
+  supportsCardUpdate?: (target?: unknown) => boolean;
   sendMedia?: (target: unknown, kind: string, source: ExtMediaSource) => Promise<unknown>;
   /** 图文卡片（官方 msg_type=8）；没有就由 env.card 自动降级成 markdown */
   sendTuwenCard?: (target: unknown, card: {
     type: 'tuwen';
     content: { title: string; description: string; url: string; pic_url: string };
   }) => Promise<unknown>;
+}
+
+/** 扩展发卡返回句柄结果 */
+export interface ExtSendCardResult {
+  ok: boolean;
+  /** 不透明卡片句柄（可用于 `env.updateCard(cardHandle, ...)`） */
+  cardHandle?: string;
+  /** 平台消息 ID（若平台返回） */
+  messageId?: string;
+}
+
+/** 扩展原地更新卡片结果 */
+export interface ExtUpdateCardResult {
+  ok: boolean;
+  mode: 'in-place' | 'fallback-send' | 'unsupported' | 'not-found' | 'failed' | 'uncertain';
+  cardHandle?: string;
+  messageId?: string;
+  error?: string;
 }
 
 /** 官方 API 调用结果（与 GroupAdminClient.apiCall 同形） */
@@ -119,6 +152,9 @@ export interface ExtCapsDeps {
   /** 当前会话的发送器与目标（没有 = 发送类能力不可用） */
   sender?: ExtSenderLike;
   replyTarget?: unknown;
+  /** 按钮点击回调（onInteraction）场景下当前被点卡片的平台消息 ID / 业务 cardId，供 `updateCurrentCard` 零记忆直接原地改卡 */
+  currentCardRef?: string;
+  currentCardId?: string;
   /** 当前会话的 agent（appendSilent / appendWake / appendInterject 用） */
   agent?: {
     session?: unknown;
@@ -468,7 +504,35 @@ export interface ExtCapabilities {
   at(id: string): string;
   text(s: string): Promise<boolean>;
   markdown(s: string): Promise<boolean>;
-  markdownCard(s: string, keyboard?: unknown): Promise<boolean>;
+  markdownCard(s: string, keyboard?: unknown, opts?: { cardId?: string }): Promise<boolean>;
+  /**
+   * ★ 发送带按钮卡片并返回可追踪句柄 `{ ok, cardHandle, messageId }`（2026-12-24 新增）。
+   * - 可选传入 `{ cardId }` 将本次发出的卡片自动绑定为当前会话下的业务别名；
+   * - 后续随时可用 `env.updateCard(res.cardHandle, ...)` 或 `env.updateCard(cardId, ...)` 原地刷新该卡片。
+   */
+  sendCard(s: string, keyboard?: unknown, opts?: { cardId?: string }): Promise<ExtSendCardResult>;
+  /**
+   * ★ 原地更新已发送的卡片（支持 `cardUpdate` 的平台如飞书原地刷卡，不支持的平台如 QQ 按 `fallback` 自动降级）。
+   * @param cardRef 发卡返回的 `cardHandle`、业务 `cardId` 别名或平台 `messageId`
+   * @param s 新 Markdown 正文
+   * @param keyboard 新内联按钮（省略或传 `undefined`/`null` 时更新为无按钮终态卡片）
+   * @param opts `fallback: 'send'`（默认 `'none'`）在平台不支持或句柄失效时自动发新卡并迁移别名
+   */
+  updateCard(
+    cardRef: string,
+    s: string,
+    keyboard?: unknown,
+    opts?: { fallback?: 'send' | 'none'; cardId?: string },
+  ): Promise<ExtUpdateCardResult>;
+  /**
+   * ★ 在 `onInteraction(ctx, info)` 中零记忆直接更新「用户刚刚点击的那张卡片」（默认 `fallback: 'send'`）。
+   * 扩展无需自行保存任何 `message_id` 或 `cardHandle`：飞书等支持编辑的平台直接原地翻页/改状态，QQ 自动降级发新卡。
+   */
+  updateCurrentCard(
+    s: string,
+    keyboard?: unknown,
+    opts?: { fallback?: 'send' | 'none' },
+  ): Promise<ExtUpdateCardResult>;
   /**
    * 发**图文卡片**（官方 msg_type=8；2026-10-29 封装）。
    * `env.card({ title, description, url, pic_url })` —— title ≤50 / description ≤200 / url、pic_url 必 https ≤1024。
@@ -763,6 +827,124 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
     } catch { /* 观测失败绝不影响发送 */ }
   };
 
+  /** 本次上下文内最近一次 registerInteractionCard 登记的 cardId（发 markdownCard 时自动绑定别名，让老扩展也能免改造原地改卡） */
+  let lastRegisteredCardId = String(deps.currentCardId ?? '').trim();
+  /** 当前交互卡片句柄（若降级发新卡，自动切到新卡句柄便于单次回调内连续更新） */
+  let currentCardRefState = String(deps.currentCardRef ?? '').trim();
+  const extractCardMeta = (res: unknown): { cardHandle?: string; messageId?: string } => {
+    if (!res || typeof res !== 'object') return {};
+    const r = res as {
+      cardHandle?: unknown;
+      messageId?: unknown;
+      id?: unknown;
+      message?: { id?: unknown };
+      handle?: { parts?: readonly { id?: unknown }[]; ids?: readonly unknown[]; id?: unknown };
+    };
+    const cardHandle = typeof r.cardHandle === 'string' && r.cardHandle.trim() ? r.cardHandle.trim() : undefined;
+    let messageId: string | undefined;
+    for (const cand of [r.messageId, r.id, r.message?.id, r.handle?.parts?.[0]?.id, r.handle?.ids?.[0], r.handle?.id]) {
+      if (typeof cand === 'string' && cand.trim()) {
+        messageId = cand.trim();
+        break;
+      }
+    }
+    return { ...(cardHandle ? { cardHandle } : {}), ...(messageId ? { messageId } : {}) };
+  };
+  const sendCardInternal = async (
+    s: string,
+    keyboard?: unknown,
+    opts?: { cardId?: string },
+  ): Promise<ExtSendCardResult> => {
+    const t = String(s ?? '');
+    if (!t.trim()) {
+      noteDeliver('sendCard', false, new Error('empty content'));
+      return { ok: false };
+    }
+    const aliasToBind = String(opts?.cardId ?? lastRegisteredCardId ?? '').trim();
+    if (deps.sender?.sendMarkdownWithKeyboard) {
+      try {
+        const res = await deps.sender.sendMarkdownWithKeyboard(deps.replyTarget, t, keyboard);
+        noteDeliver('markdownCard', true);
+        const meta = extractCardMeta(res);
+        const ref = meta.cardHandle || meta.messageId;
+        if (aliasToBind && typeof deps.sender.bindCardAlias === 'function') {
+          if (!ref) {
+            noteDeliver('bindCardAlias', false, new Error(`no card handle/messageId returned for cardId=${aliasToBind}`));
+          } else {
+            try {
+              const bound = deps.sender.bindCardAlias(aliasToBind, ref, deps.replyTarget);
+              if (!bound) {
+                noteDeliver('bindCardAlias', false, new Error(`bindCardAlias returned false for cardId=${aliasToBind}`));
+              }
+            } catch (bindErr) {
+              noteDeliver('bindCardAlias', false, bindErr);
+            }
+          }
+        }
+        return { ok: true, ...meta };
+      } catch (err) {
+        noteDeliver('markdownCard', false, err);
+        warn('markdownCard', err);
+        return { ok: false };
+      }
+    }
+    if (deps.sender?.sendMarkdown) {
+      const ok = await send('markdownCard→markdown', () => deps.sender!.sendMarkdown!(deps.replyTarget, t));
+      return { ok };
+    }
+    noteDeliver('sendCard', false, new Error('no sender available'));
+    return { ok: false };
+  };
+  const updateCardInternal = async (
+    cardRef: string,
+    s: string,
+    keyboard?: unknown,
+    opts?: { fallback?: 'send' | 'none'; cardId?: string },
+  ): Promise<ExtUpdateCardResult> => {
+    const t = String(s ?? '');
+    if (!t.trim()) {
+      noteDeliver('updateCard', false, new Error('empty content'));
+      return { ok: false, mode: 'failed', error: 'empty content' };
+    }
+    const cleanRef = String(cardRef ?? '').trim();
+    const fallback = opts?.fallback ?? 'none';
+    const aliasId = String(opts?.cardId ?? '').trim() || undefined;
+
+    if (cleanRef && deps.sender?.updateMarkdownCard) {
+      try {
+        const res = await deps.sender.updateMarkdownCard(cleanRef, deps.replyTarget, t, keyboard, {
+          fallback,
+          ...(aliasId ? { cardId: aliasId } : {}),
+        });
+        const mode = (res.mode as ExtUpdateCardResult['mode']) || (res.updated ? 'in-place' : 'failed');
+        noteDeliver(`updateCard(${mode})`, Boolean(res.updated), res.updated ? undefined : res.error);
+        return {
+          ok: Boolean(res.updated),
+          mode,
+          ...(res.cardHandle ? { cardHandle: res.cardHandle } : {}),
+          ...(res.messageId ? { messageId: res.messageId } : {}),
+          ...(res.error ? { error: res.error } : {}),
+        };
+      } catch (err) {
+        noteDeliver('updateCard', false, err);
+        warn('updateCard', err);
+        return { ok: false, mode: 'failed', error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+    if (fallback === 'send') {
+      const sent = await sendCardInternal(t, keyboard, aliasId ? { cardId: aliasId } : undefined);
+      return {
+        ok: sent.ok,
+        mode: sent.ok ? 'fallback-send' : 'failed',
+        ...(sent.cardHandle ? { cardHandle: sent.cardHandle } : {}),
+        ...(sent.messageId ? { messageId: sent.messageId } : {}),
+      };
+    }
+    const mode: ExtUpdateCardResult['mode'] = deps.sender?.updateMarkdownCard ? 'not-found' : 'unsupported';
+    noteDeliver(`updateCard(${mode})`, false, mode);
+    return { ok: false, mode };
+  };
+
   /**
    * 找到**签发本能力包的实例**的 SessionManager（多实例下绝不借用别的实例）：
    *   · 显式有 settingsNs：**只认该命名空间**，未命中（实例已停用/卸载）直接返回 undefined，绝不回退；
@@ -1018,14 +1200,24 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
       if (!t.trim() || !deps.sender?.sendMarkdown) return Promise.resolve(false);
       return send('markdown', () => deps.sender!.sendMarkdown!(deps.replyTarget, t));
     },
-    markdownCard: (s: string, keyboard?: unknown) => {
-      const t = String(s ?? '');
-      if (!t.trim()) return Promise.resolve(false);
-      if (deps.sender?.sendMarkdownWithKeyboard) {
-        return send('markdownCard', () => deps.sender!.sendMarkdownWithKeyboard!(deps.replyTarget, t, keyboard));
+    markdownCard: async (s: string, keyboard?: unknown, opts?: { cardId?: string }) => {
+      const r = await sendCardInternal(s, keyboard, opts);
+      return r.ok;
+    },
+    sendCard: (s: string, keyboard?: unknown, opts?: { cardId?: string }) => sendCardInternal(s, keyboard, opts),
+    updateCard: (cardRef: string, s: string, keyboard?: unknown, opts?: { fallback?: 'send' | 'none'; cardId?: string }) =>
+      updateCardInternal(cardRef, s, keyboard, opts),
+    updateCurrentCard: async (s: string, keyboard?: unknown, opts?: { fallback?: 'send' | 'none' }) => {
+      const ref = String(currentCardRefState || deps.currentCardId || lastRegisteredCardId || '').trim();
+      const cardId = String(deps.currentCardId || lastRegisteredCardId || '').trim() || undefined;
+      const res = await updateCardInternal(ref, s, keyboard, {
+        fallback: opts?.fallback ?? 'send',
+        ...(cardId ? { cardId } : {}),
+      });
+      if (res.ok && (res.cardHandle || res.messageId)) {
+        currentCardRefState = res.cardHandle || res.messageId || currentCardRefState;
       }
-      if (deps.sender?.sendMarkdown) return send('markdownCard→markdown', () => deps.sender!.sendMarkdown!(deps.replyTarget, t));
-      return Promise.resolve(false);
+      return res;
     },
     card: async (payload: { title: string; description?: string; url: string; pic_url?: string }) => {
       const p = (payload && typeof payload === 'object' ? payload : {}) as { title?: unknown; description?: unknown; url?: unknown; pic_url?: unknown };
@@ -1240,6 +1432,7 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
         if (!cardId || buttonIds.length === 0) return false;
         const expireAt = Number(input?.expireAt);
         const ttlMs = Number.isFinite(expireAt) && expireAt > Date.now() ? expireAt - Date.now() : undefined;
+        lastRegisteredCardId = cardId;
         return registerExtToolCard(deps.dataRoot, {
           toolName: selfNow(),
           cardId,

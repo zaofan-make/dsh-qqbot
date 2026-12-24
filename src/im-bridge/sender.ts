@@ -12,11 +12,17 @@
  * - 兼容 `cordis-plugin-im-core@5`（`bot.send(target, content)`）与旧版 `bot.sendMessage` 回退；
  * - 流式发送自动包裹 `<markdown>` 元素并在 `close` 失败时兜底回退静态发送。
  */
+import { randomBytes } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { basename, extname, resolve as resolvePath } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { Logger, ReplyTarget } from '../types.js';
-import type { QQBotSender, StreamSessionLike } from '../transport/outbound-buffer.js';
+import type {
+  QQBotSender,
+  StreamSessionLike,
+  UpdateMarkdownCardOptions,
+  UpdateMarkdownCardResult,
+} from '../transport/outbound-buffer.js';
 import { isUncertainNetworkError, type OutboundDecorations } from '../features/ext-outbound.js';
 import { probeOfficialChannelInfo, type ChannelInfo } from '../features/channel-capabilities.js';
 import { buildOfficialButtonCardElement, OfficialButtonRegistry } from './buttons.js';
@@ -25,6 +31,7 @@ import {
   getOfficialPlatformProfile,
   type ChannelCapabilities,
   type ImCoreBotLike,
+  type ImMessageHandleLike,
   type ImSendOptionsLike,
   type ImSendResultLike,
   type ImServiceLike,
@@ -67,6 +74,19 @@ export interface OfficialImSender extends QQBotSender {
 const MAX_PEER_CTX = 500;
 const PEER_CTX_TTL_MS = 2 * 60 * 60_000;
 const MAX_QUOTED_KEYS = 500;
+const MAX_TRACKED_CARDS = 500;
+
+interface TrackedCardEntry {
+  cardHandle: string;
+  chatKey: string;
+  scope: 'group' | 'c2c';
+  peerId: string;
+  messageId?: string;
+  handle: ImMessageHandleLike;
+  buttonIds: string[];
+  aliases: Set<string>;
+  updatedAt: number;
+}
 
 const MAX_INLINE_FALLBACK_BYTES = 10 * 1024 * 1024;
 const EXT_TO_MIME: Readonly<Record<string, string>> = {
@@ -173,12 +193,22 @@ function isStrictQuoteError(errOrText: unknown, platform: string): boolean {
   return profile.quoteErrorPatterns.some((re) => re.test(msg));
 }
 
-function extractResultMessageId(res: ImSendResultLike | undefined): string | undefined {
+function extractResultMessageId(res: unknown): string | undefined {
   if (!res || typeof res !== 'object') return undefined;
-  return res.message?.key
-    ?? res.handle?.parts?.[0]?.id
-    ?? res.handle?.ids?.[0]
-    ?? res.handle?.id;
+  const r = res as Omit<ImSendResultLike, 'message'> & {
+    id?: string;
+    message?: { id?: string; key?: string };
+    parts?: readonly { id?: string }[];
+    ids?: readonly string[];
+  };
+  return r.handle?.parts?.[0]?.id
+    ?? r.message?.id
+    ?? r.message?.key
+    ?? r.handle?.ids?.[0]
+    ?? r.handle?.id
+    ?? r.parts?.[0]?.id
+    ?? r.ids?.[0]
+    ?? r.id;
 }
 
 export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialImSender {
@@ -186,6 +216,196 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
   const peerContexts = new Map<string, InboundPeerContext>();
   const quotedOnce = new Set<string>();
   const buttonRegistry = opts.buttonRegistry ?? new OfficialButtonRegistry();
+  // 按发送器实例隔离的已发卡片句柄表（LRU 上限 500；键为不透明短句柄 ch_<8hex>）
+  const trackedCards = new Map<string, TrackedCardEntry>();
+  const cardByMessageId = new Map<string, string>();
+  // 业务 cardId 别名按 `${chatKey}\0${alias}` 作用域隔离，杜绝跨群/跨私聊同名 cardId 互相篡改
+  const cardByScopedAlias = new Map<string, string>();
+  // 按 cardHandle 串行化原地编辑，防止并发响应乱序吊销当前可见页按钮或抢答覆盖终态
+  const cardEditChains = new Map<string, Promise<unknown>>();
+
+  const aliasKeyOf = (chatKey: string, alias: string): string => `${chatKey}\0${alias}`;
+  const normalizeMsgId = (raw?: string): string | undefined => {
+    const s = String(raw ?? '').trim();
+    if (!s) return undefined;
+    const prefix = `${satoriId}|`;
+    return s.startsWith(prefix) ? s.slice(prefix.length) : s;
+  };
+
+  const removeTrackedCard = (cardHandle: string): void => {
+    const entry = trackedCards.get(cardHandle);
+    if (!entry) return;
+    trackedCards.delete(cardHandle);
+    if (entry.messageId && cardByMessageId.get(entry.messageId) === cardHandle) {
+      cardByMessageId.delete(entry.messageId);
+    }
+    for (const sk of entry.aliases) {
+      if (cardByScopedAlias.get(sk) === cardHandle) {
+        cardByScopedAlias.delete(sk);
+      }
+    }
+  };
+
+  const extractHandleFromSendRes = (res: unknown): ImMessageHandleLike | undefined => {
+    if (!res || typeof res !== 'object') return undefined;
+    const r = res as { handle?: unknown; parts?: unknown; ids?: unknown; id?: unknown };
+    if (r.handle && typeof r.handle === 'object') {
+      return r.handle as ImMessageHandleLike;
+    }
+    if (Array.isArray(r.parts) || Array.isArray(r.ids)) {
+      return r as ImMessageHandleLike;
+    }
+    return undefined;
+  };
+
+  const trackSentCard = (
+    chatKey: string,
+    target: ReplyTarget,
+    sendRes: unknown,
+    buttonIds: readonly string[],
+  ): { cardHandle?: string; messageId?: string } => {
+    const handle = extractHandleFromSendRes(sendRes);
+    const messageId = normalizeMsgId(extractResultMessageId(sendRes));
+    if (!handle) {
+      return messageId ? { messageId } : {};
+    }
+    while (trackedCards.size >= MAX_TRACKED_CARDS) {
+      const oldest = trackedCards.keys().next().value;
+      if (oldest === undefined) break;
+      removeTrackedCard(oldest);
+    }
+    const cardHandle = `ch_${randomBytes(4).toString('hex')}`;
+    const entry: TrackedCardEntry = {
+      cardHandle,
+      chatKey,
+      scope: target.scope,
+      peerId: target.targetId,
+      ...(messageId ? { messageId } : {}),
+      handle,
+      buttonIds: [...buttonIds],
+      aliases: new Set(),
+      updatedAt: Date.now(),
+    };
+    trackedCards.set(cardHandle, entry);
+    if (messageId) {
+      cardByMessageId.set(messageId, cardHandle);
+    }
+    return { cardHandle, ...(messageId ? { messageId } : {}) };
+  };
+
+  const attachAliasToEntry = (entry: TrackedCardEntry, alias: string): void => {
+    const clean = String(alias ?? '').trim();
+    if (!clean) return;
+    const sk = aliasKeyOf(entry.chatKey, clean);
+    const prevHandle = cardByScopedAlias.get(sk);
+    if (prevHandle && prevHandle !== entry.cardHandle) {
+      trackedCards.get(prevHandle)?.aliases.delete(sk);
+    }
+    cardByScopedAlias.set(sk, entry.cardHandle);
+    entry.aliases.add(sk);
+  };
+
+  /**
+   * 编辑完成后安全重入 LRU 表并恢复消息 ID 与仍有效的别名索引（防止 await 期间被淘汰后索引分裂或突破容量上限）。
+   */
+  const reinsertTrackedEntry = (entry: TrackedCardEntry, updatedMsgId?: string, extraAlias?: string): void => {
+    const prevMsgId = entry.messageId;
+    if (updatedMsgId && updatedMsgId !== prevMsgId) {
+      if (prevMsgId && cardByMessageId.get(prevMsgId) === entry.cardHandle) {
+        cardByMessageId.delete(prevMsgId);
+      }
+      entry.messageId = updatedMsgId;
+    }
+    if (!trackedCards.has(entry.cardHandle)) {
+      while (trackedCards.size >= MAX_TRACKED_CARDS) {
+        const oldest = trackedCards.keys().next().value;
+        if (oldest === undefined) break;
+        removeTrackedCard(oldest);
+      }
+    } else {
+      trackedCards.delete(entry.cardHandle);
+    }
+    trackedCards.set(entry.cardHandle, entry);
+    // 恢复或更新 messageId 索引（若尚未被更新的卡片占用）
+    if (entry.messageId) {
+      const owner = cardByMessageId.get(entry.messageId);
+      if (!owner || owner === entry.cardHandle || !trackedCards.has(owner)) {
+        cardByMessageId.set(entry.messageId, entry.cardHandle);
+      }
+    }
+    // 恢复未被其他存活卡片抢占的原别名，剔除已被新卡接管的别名
+    for (const sk of [...entry.aliases]) {
+      const owner = cardByScopedAlias.get(sk);
+      if (!owner || owner === entry.cardHandle || !trackedCards.has(owner)) {
+        cardByScopedAlias.set(sk, entry.cardHandle);
+      } else {
+        entry.aliases.delete(sk);
+      }
+    }
+    if (extraAlias) attachAliasToEntry(entry, extraAlias);
+  };
+
+  const resolveTrackedCard = (cardRef: string, expectedChatKey?: string): TrackedCardEntry | undefined => {
+    const ref = String(cardRef ?? '').trim();
+    if (!ref) return undefined;
+    const normMsgRef = normalizeMsgId(ref);
+    let handleId: string | undefined;
+    if (trackedCards.has(ref)) {
+      handleId = ref;
+    } else if (normMsgRef && cardByMessageId.has(normMsgRef)) {
+      handleId = cardByMessageId.get(normMsgRef);
+    } else if (cardByMessageId.has(ref)) {
+      handleId = cardByMessageId.get(ref);
+    } else if (expectedChatKey && cardByScopedAlias.has(aliasKeyOf(expectedChatKey, ref))) {
+      handleId = cardByScopedAlias.get(aliasKeyOf(expectedChatKey, ref));
+    }
+    if (!handleId) return undefined;
+    const entry = trackedCards.get(handleId);
+    if (!entry) return undefined;
+    // 强校验会话归属，杜绝跨群/跨私聊篡改别会话卡片
+    if (expectedChatKey && entry.chatKey !== expectedChatKey) {
+      return undefined;
+    }
+    return entry;
+  };
+
+  const resolveEditableBot = (chatKey?: string): ImCoreBotLike | undefined => {
+    const im = getIm();
+    if (im && typeof im.bot === 'function') {
+      const candidateKey = chatKey || (() => {
+        for (const ctxEntry of peerContexts.values()) {
+          if (ctxEntry.chatKey) return ctxEntry.chatKey;
+        }
+        return undefined;
+      })();
+      if (candidateKey) {
+        try {
+          const b = im.bot(candidateKey);
+          if (b && typeof b.edit === 'function') return b;
+        } catch { /* bot 暂未挂载，继续兜底 */ }
+      }
+    }
+    const fb = getFallbackBot?.();
+    if (fb && typeof fb.edit === 'function') return fb;
+    return undefined;
+  };
+
+  const supportsCardUpdate = (target?: ReplyTarget): boolean => {
+    const chatKey = target ? resolveSendTarget(target, { allowImplicitQuote: false }).chatKey : undefined;
+    if (!channelInfo(chatKey).has('cardUpdate')) return false;
+    return Boolean(resolveEditableBot(chatKey));
+  };
+
+  const bindCardAlias = (alias: string, cardRef: string, target?: ReplyTarget): boolean => {
+    const cleanAlias = String(alias ?? '').trim();
+    const cleanRef = String(cardRef ?? '').trim();
+    if (!cleanAlias || !cleanRef) return false;
+    const expectedChatKey = target ? resolveSendTarget(target, { allowImplicitQuote: false }).chatKey : undefined;
+    const entry = resolveTrackedCard(cleanRef, expectedChatKey);
+    if (!entry) return false;
+    attachAliasToEntry(entry, cleanAlias);
+    return true;
+  };
 
   const channelInfo = (chatKey?: string): ChannelInfo => {
     // 若调用方未指定 chatKey，优先复用最近已知聊天的 chatKey 尝试命中 `im.bot(chatKey)`，
@@ -211,6 +431,9 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
   /** 判断是否为“投递结果不确定”错误（平台可能已发出去，严禁降级重发导致双发） */
   const isUncertainSendError = (err: unknown): boolean => {
     if (isUncertainNetworkError(err)) return true;
+    if (err && typeof err === 'object' && (err as { published?: unknown }).published === 'unknown') {
+      return true;
+    }
     const msg = err instanceof Error ? err.message : String(err ?? '');
     return /出站状态不确定|uncertain/i.test(msg);
   };
@@ -487,16 +710,39 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
       scope: target.scope,
       peerId: target.targetId,
     });
-    // 无有效按钮或当前渠道不支持内联按钮：直接按普通 Markdown 发送
+    // 无有效按钮或当前渠道不支持内联按钮：直接按普通 Markdown 发送，并托管返回句柄便于无按钮卡片也能按别名后续原地更新
     if (!built) {
       if (!text.trim()) return undefined;
-      return await callSendMarkdown(chatKey, chatType, channelId, text, sendOpts, implicitQuoteCandidate);
+      const plainRes = await callSendMarkdown(chatKey, chatType, channelId, text, sendOpts, implicitQuoteCandidate);
+      const trackedPlain = trackSentCard(chatKey, target, plainRes, []);
+      if (trackedPlain.cardHandle || trackedPlain.messageId) {
+        if (plainRes && typeof plainRes === 'object') {
+          return {
+            ...(plainRes as Record<string, unknown>),
+            ...(trackedPlain.cardHandle ? { cardHandle: trackedPlain.cardHandle } : {}),
+            ...(trackedPlain.messageId ? { messageId: trackedPlain.messageId } : {}),
+          };
+        }
+        return trackedPlain;
+      }
+      return plainRes;
     }
 
     try {
       const res = await callSendElement(chatKey, chatType, channelId, built.element, sendOpts, implicitQuoteCandidate);
       // 平台确认投递（含 confirmed/partial）后才正式提交按钮并执行容量淘汰
       buttonRegistry.commit(built.registeredIds);
+      const tracked = trackSentCard(chatKey, target, res, built.registeredIds);
+      if (tracked.cardHandle || tracked.messageId) {
+        if (res && typeof res === 'object') {
+          return {
+            ...(res as Record<string, unknown>),
+            ...(tracked.cardHandle ? { cardHandle: tracked.cardHandle } : {}),
+            ...(tracked.messageId ? { messageId: tracked.messageId } : {}),
+          };
+        }
+        return tracked;
+      }
       return res;
     } catch (err) {
       // 投递状态不确定时严禁重发（防双发），统一补齐公共不确定标记并转入独立 uncertain 区
@@ -514,6 +760,203 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
       logger.warn?.(`[im-bridge] 交互按钮卡片发送失败，已回退纯 Markdown (${chatKey}): ${errMsg}`);
       if (!text.trim()) throw err;
       return await callSendMarkdown(chatKey, chatType, channelId, text, sendOpts, implicitQuoteCandidate);
+    }
+  };
+
+  const updateMarkdownCard = async (
+    cardRef: string,
+    target: ReplyTarget,
+    content: string,
+    keyboard?: unknown,
+    opts?: UpdateMarkdownCardOptions,
+  ): Promise<UpdateMarkdownCardResult> => {
+    const text = String(content ?? '');
+    const fallback = opts?.fallback ?? 'none';
+    const { chatKey } = resolveSendTarget(target, { allowImplicitQuote: false });
+    const chan = channelInfo(chatKey);
+
+    const runFallbackSend = async (
+      prevAliases?: Iterable<string>,
+    ): Promise<UpdateMarkdownCardResult> => {
+      if (opts?.signal?.aborted) {
+        return { updated: false, mode: 'failed', error: 'aborted' };
+      }
+      try {
+        // 无论是否带按钮，均走统一的 sendMarkdownWithKeyboard 路径，确保无按钮降级消息同样托管句柄并完成别名迁移
+        const res = await sendMarkdownWithKeyboard(target, text, keyboard, opts?.signal);
+        const r = (res && typeof res === 'object' ? res : {}) as {
+          cardHandle?: string;
+          messageId?: string;
+        };
+        const nextHandle = typeof r.cardHandle === 'string' ? r.cardHandle : undefined;
+        const nextMsgId = typeof r.messageId === 'string' ? r.messageId : extractResultMessageId(res);
+        // 降级发新卡成功后，把原卡片的所有业务别名 + 本次指定的 cardId 自动迁移到新卡句柄
+        if (nextHandle) {
+          const nextEntry = trackedCards.get(nextHandle);
+          if (nextEntry) {
+            if (prevAliases) {
+              for (const sk of prevAliases) {
+                const sep = sk.indexOf('\0');
+                if (sep >= 0 && sk.slice(0, sep) === chatKey) {
+                  attachAliasToEntry(nextEntry, sk.slice(sep + 1));
+                }
+              }
+            }
+            if (opts?.cardId) attachAliasToEntry(nextEntry, opts.cardId);
+          }
+        }
+        return {
+          updated: true,
+          mode: 'fallback-send',
+          ...(nextHandle ? { cardHandle: nextHandle } : {}),
+          ...(nextMsgId ? { messageId: nextMsgId } : {}),
+        };
+      } catch (fbErr) {
+        const errMsg = fbErr instanceof Error ? fbErr.message : String(fbErr);
+        return {
+          updated: false,
+          mode: isUncertainSendError(fbErr) ? 'uncertain' : 'failed',
+          error: errMsg,
+        };
+      }
+    };
+
+    // 当调用方明确提供 cardRef（例如点击事件的 messageId）时，只按该精确引用查找，不静默回退到可重绑的 opts.cardId，
+    // 防止旧卡已淘汰而同名 cardId 已绑到另一张卡时错改他人卡片；仅当 cardRef 为空时才按 opts.cardId 解析。
+    const lookupRef = String(cardRef ?? '').trim() || String(opts?.cardId ?? '').trim();
+    const resolvedEntry = lookupRef ? resolveTrackedCard(lookupRef, chatKey) : undefined;
+
+    const editableBot = chan.has('cardUpdate') ? resolveEditableBot(chatKey) : undefined;
+    if (!editableBot || typeof editableBot.edit !== 'function') {
+      if (fallback === 'send') {
+        return await runFallbackSend(resolvedEntry ? [...resolvedEntry.aliases] : undefined);
+      }
+      return { updated: false, mode: 'unsupported', error: '当前渠道不支持原地更新卡片' };
+    }
+
+    if (!resolvedEntry) {
+      if (fallback === 'send') return await runFallbackSend();
+      return { updated: false, mode: 'not-found', error: '未找到可原地更新的卡片句柄（可能已过期或进程刚重启）' };
+    }
+
+    // 按 cardHandle 串行执行原地编辑与按钮结算，杜绝同卡并发编辑响应乱序吊销当前可见页按钮
+    const chainKey = resolvedEntry.cardHandle;
+    const prevChain = cardEditChains.get(chainKey) ?? Promise.resolve();
+    const runSingleEdit = async (): Promise<UpdateMarkdownCardResult> => {
+      const entry = resolvedEntry;
+      // 构造更新后的卡片元素：有有效 keyboard → 带新按钮的卡片（两阶段暂存）；无 keyboard → 无按钮终态 Markdown 卡片
+      let nextElement: SatoriElementLike;
+      let stagedIds: string[] = [];
+      if (keyboard !== undefined && keyboard !== null) {
+        const built = buildOfficialButtonCardElement({
+          markdownText: text,
+          keyboard,
+          channel: chan,
+          registry: buttonRegistry,
+          chatKey,
+          scope: target.scope,
+          peerId: target.targetId,
+        });
+        if (built) {
+          nextElement = built.element;
+          stagedIds = built.registeredIds;
+        } else {
+          nextElement = { type: 'message', attrs: {}, children: [buildOfficialMarkdownElement(text)] };
+        }
+      } else {
+        nextElement = { type: 'message', attrs: {}, children: [buildOfficialMarkdownElement(text)] };
+      }
+
+      // 与 ctx.im.send() 对齐：若宿主 dsh-im 提供 im.markdown.expand()，先展开 <markdown> 为标准 Satori 富文本元素再交给 bot.edit()
+      let editPayloadElement: SatoriElementLike = nextElement;
+      const imSvc = getIm();
+      if (imSvc?.markdown && typeof imSvc.markdown.expand === 'function') {
+        try {
+          const expanded = imSvc.markdown.expand(nextElement);
+          const contentEl = (expanded && typeof expanded === 'object' && 'content' in expanded && expanded.content)
+            ? expanded.content
+            : expanded;
+          if (contentEl && typeof contentEl === 'object') {
+            editPayloadElement = contentEl as SatoriElementLike;
+          }
+        } catch (expErr) {
+          logger.debug?.(`[im-bridge] im.markdown.expand 失败，回退原始元素: ${expErr instanceof Error ? expErr.message : String(expErr)}`);
+        }
+      }
+
+      try {
+        const editRes = await editableBot.edit!(entry.handle, editPayloadElement, {
+          strategy: 'in-place',
+          ...(opts?.signal ? { signal: opts.signal } : {}),
+        });
+        // 若 edit 返回结构化 status 且失败/不确定，同样走错误分支处理
+        if (editRes && typeof editRes === 'object' && 'status' in editRes) {
+          const st = (editRes as { status?: string; error?: string }).status;
+          if (st === 'uncertain') {
+            throw markUncertainError(new Error((editRes as { error?: string }).error || '卡片原地更新状态不确定'));
+          }
+          if (st === 'failed') {
+            throw new Error((editRes as { error?: string }).error || '卡片原地更新失败');
+          }
+        }
+        // 明确成功：提交新按钮、安全吊销上一页（含历次 uncertain）旧按钮、刷新最新 MessageHandle 与 LRU 索引
+        const prevButtonIds = entry.buttonIds;
+        if (stagedIds.length > 0) buttonRegistry.commit(stagedIds);
+        if (prevButtonIds.length > 0) buttonRegistry.revokeIds(prevButtonIds);
+        const updatedHandle = extractHandleFromSendRes(editRes);
+        if (updatedHandle) entry.handle = updatedHandle;
+        const updatedMsgId = normalizeMsgId(extractResultMessageId(editRes)) || entry.messageId;
+        entry.buttonIds = [...stagedIds];
+        entry.updatedAt = Date.now();
+        reinsertTrackedEntry(entry, updatedMsgId, opts?.cardId);
+        return {
+          updated: true,
+          mode: 'in-place',
+          cardHandle: entry.cardHandle,
+          ...(entry.messageId ? { messageId: entry.messageId } : {}),
+        };
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        // Telegram editMessageText 等平台在内容完全未变时返回 "message is not modified" → 视为幂等成功，不降级发双卡
+        if (/message is not modified/i.test(errMsg)) {
+          if (stagedIds.length > 0) buttonRegistry.abort(stagedIds);
+          entry.updatedAt = Date.now();
+          reinsertTrackedEntry(entry, entry.messageId, opts?.cardId);
+          return {
+            updated: true,
+            mode: 'in-place',
+            cardHandle: entry.cardHandle,
+            ...(entry.messageId ? { messageId: entry.messageId } : {}),
+          };
+        }
+        // 不确定投递错误：严禁降级发新卡（防双卡），保留旧按钮并将新按钮转入 uncertain 区，
+        // 同时把新按钮 ID 并入 entry.buttonIds，确保下一次明确替换成功时统一吊销全部历史按钮
+        if (isUncertainSendError(err)) {
+          if (stagedIds.length > 0) {
+            buttonRegistry.commitUncertain(stagedIds);
+            entry.buttonIds = Array.from(new Set([...entry.buttonIds, ...stagedIds]));
+          }
+          logger.warn?.(`[im-bridge] 卡片原地更新状态不确定，跳过降级重发 (${chatKey}): ${errMsg}`);
+          return { updated: false, mode: 'uncertain', error: errMsg };
+        }
+        // 明确失败（如超过 maxEdits 上限、卡片过期）：仅撤销本次暂存按钮，保留旧按钮完好
+        if (stagedIds.length > 0) buttonRegistry.abort(stagedIds);
+        logger.warn?.(`[im-bridge] 卡片原地更新失败 (${chatKey} ref=${cardRef}): ${errMsg}`);
+        if (fallback === 'send' && !opts?.signal?.aborted) {
+          return await runFallbackSend([...entry.aliases]);
+        }
+        return { updated: false, mode: 'failed', error: errMsg };
+      }
+    };
+
+    const nextTask = prevChain.catch(() => undefined).then(runSingleEdit);
+    cardEditChains.set(chainKey, nextTask);
+    try {
+      return await nextTask;
+    } finally {
+      if (cardEditChains.get(chainKey) === nextTask) {
+        cardEditChains.delete(chainKey);
+      }
     }
   };
 
@@ -637,6 +1080,9 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
     sendMarkdown,
     sendText,
     sendMarkdownWithKeyboard,
+    updateMarkdownCard,
+    bindCardAlias,
+    supportsCardUpdate,
     sendDecorated,
     sendMedia,
     openStream,
