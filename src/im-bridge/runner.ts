@@ -36,6 +36,13 @@ import {
 } from '../features/model-switcher.js';
 import { createExtToolInteractionController, type ExtToolInteractionController } from '../features/ext-tool-interaction.js';
 import { createCardCallbackController } from '../features/card-callback.js';
+import {
+  BotplayController,
+  registerBotplayController,
+  setBotplayCatalogImpl,
+  setBotplayTriggerImpl,
+} from '../features/botplay.js';
+import { readBotplayEvents } from '../features/botplay-store.js';
 import { makeExtCaps } from '../features/ext-capabilities.js';
 import { buildCommandList } from '../commands/index.js';
 import { configureStickerStore } from '../features/sticker-store.js';
@@ -84,7 +91,7 @@ export interface ClaimedBotRuntimeOptions {
 
 const MAX_SEEN_MSG_KEYS = 1000;
 /** 内部交互卡片控制器保留前缀（过期或已结算的回调绝不允许回落为普通聊天喂给 AI） */
-const INTERNAL_INTERACTION_PREFIX_RE = /^(?:ps|mdl|eff|msw|ap|q|qc|ext|bpk):/;
+const INTERNAL_INTERACTION_PREFIX_RE = /^(?:ps|mdl|eff|msw|ap|q|qc|ext|bpk|bp|bpc):/;
 /** 非 QQ 平台在自定义卡片按钮执行命令时同样屏蔽 QQ 专属命令 */
 const QQ_ONLY_CARD_COMMANDS = new Set(['panel', '指令面板']);
 
@@ -108,11 +115,13 @@ export class ClaimedBotRuntime {
   private readonly questionController: QqUserQuestionsController;
   private readonly presetSwitcher: PresetSwitcherController;
   private readonly modelSwitcher: ModelSwitcherController;
+  private readonly botplayController: BotplayController;
   private readonly extToolInteractionController: ExtToolInteractionController;
   private readonly cardCallbackController: ReturnType<typeof createCardCallbackController>;
   private readonly seenMessages = new Set<string>();
   private readonly peerChains = new Map<string, Promise<void>>();
   private readonly disposers: Array<() => void> = [];
+  private botplaySweeper: ReturnType<typeof setInterval> | undefined;
   private stopScheduler: (() => void) | undefined;
   private disposed = false;
 
@@ -410,6 +419,35 @@ export class ClaimedBotRuntime {
         runCardCommand(cmdName, target as ReplyTarget, actorOpenid, eventId),
       logger: this.logger,
     });
+
+    // ★ botplay 互动事件控制器（与自研 QQ 同源，按 settingsNs 独立注册 + 支持热重载条件反注册）
+    try {
+      const seededBotplay = readBotplayEvents(dr, () => (Array.isArray(this.botConfig.botplayEvents) ? this.botConfig.botplayEvents : []));
+      if (Array.isArray(seededBotplay) && seededBotplay.length > 0) {
+        this.botConfig.botplayEvents = seededBotplay;
+      }
+    } catch { /* ignore */ }
+    this.botplayController = new BotplayController(
+      this.manager,
+      this.sender as never,
+      this.logger,
+      () => readBotplayEvents(dr, () => (Array.isArray(this.botConfig.botplayEvents) ? this.botConfig.botplayEvents : [])),
+      ownersProvider,
+      () => stickerDir,
+      () => dr,
+    );
+    this.botplayController.setKernel(opts.ctx);
+    this.botplayController.setCommandExecutor((cmdName, target, actorOpenid) =>
+      runCardCommand(cmdName, target as ReplyTarget, actorOpenid));
+    this.disposers.push(registerBotplayController(this.settingsNs, this.botplayController));
+    this.disposers.push(setBotplayTriggerImpl(this.settingsNs, (target, eventId, triggererId) =>
+      this.botplayController.trigger(target, eventId, triggererId)));
+    this.disposers.push(setBotplayCatalogImpl(this.settingsNs, (target, page) =>
+      this.botplayController.sendCatalog(target, page)));
+    this.botplaySweeper = setInterval(() => {
+      try { this.botplayController.sweepExpired(); } catch { /* ignore */ }
+    }, 60_000);
+    this.botplaySweeper.unref?.();
     this.extToolInteractionController = createExtToolInteractionController({
       dataRoot: dr,
       logger: this.logger,
@@ -528,6 +566,9 @@ export class ClaimedBotRuntime {
       this.botConfig.intentQuestionsMode = live.intentQuestionsMode;
     }
     if (live.access) this.botConfig.access = live.access;
+    if (Array.isArray(live.botplayEvents) && live.botplayEvents.length > 0) {
+      this.botConfig.botplayEvents = live.botplayEvents;
+    }
     if (Array.isArray(live.groupAdmin?.owners)) {
       this.botConfig.groupAdmin = {
         ...this.botConfig.groupAdmin,
@@ -833,6 +874,7 @@ export class ClaimedBotRuntime {
               if (!consumed) consumed = await this.approvalController.handleInteraction(interactionEvent, replyTarget);
               if (!consumed) consumed = await this.questionController.handleInteraction(interactionEvent, replyTarget);
               if (!consumed) consumed = await this.extToolInteractionController.handleInteraction(interactionEvent, replyTarget);
+              if (!consumed) consumed = await this.botplayController.handleInteraction(interactionEvent, replyTarget);
               if (!consumed) consumed = await this.cardCallbackController.handleInteraction(interactionEvent, replyTarget);
               dispatchState.committed = true;
               if (consumed) {
@@ -896,6 +938,11 @@ export class ClaimedBotRuntime {
     this.stopScheduler = undefined;
     try { this.approvalController.dispose(); } catch { /* ignore */ }
     try { this.questionController.dispose(); } catch { /* ignore */ }
+    try { this.botplayController.clear(); } catch { /* ignore */ }
+    if (this.botplaySweeper) {
+      clearInterval(this.botplaySweeper);
+      this.botplaySweeper = undefined;
+    }
     try { this.pipeline.dispose(); } catch { /* ignore */ }
     try { flushStickerGate(); } catch { /* ignore */ }
     try { this.unbindStickerGate?.(); } catch { /* ignore */ }

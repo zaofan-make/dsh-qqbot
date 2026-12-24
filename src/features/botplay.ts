@@ -96,6 +96,19 @@ interface ActiveCard {
   extReply?: string;
   /** 自定义模块执行异常(诊断; 面板可见) */
   extError?: string;
+  /** 发卡成功后的原地编辑句柄或平台消息 ID（供支持原地更新的平台刷新卡片） */
+  cardRef?: string;
+}
+
+function extractBotplayCardRef(res: unknown): string | undefined {
+  if (!res || typeof res !== 'object') return undefined;
+  const r = res as { cardHandle?: unknown; messageId?: unknown; id?: unknown };
+  const handle = typeof r.cardHandle === 'string' && r.cardHandle.trim() ? r.cardHandle.trim() : '';
+  if (handle) return handle;
+  const mid = typeof r.messageId === 'string' && r.messageId.trim()
+    ? r.messageId.trim()
+    : (typeof r.id === 'string' && r.id.trim() ? r.id.trim() : '');
+  return mid || undefined;
 }
 
 export interface BotplayTriggerResult {
@@ -543,7 +556,12 @@ export class BotplayController {
           `⏱ 本卡片 ${expireSec} 秒内有效。`,
         ].join('\n');
     try {
-      await this.sender.sendMarkdownWithKeyboard(target, prompt, kb);
+      const sent = await this.sender.sendMarkdownWithKeyboard(target, prompt, kb);
+      const ref = extractBotplayCardRef(sent);
+      if (ref) {
+        const stored = this.cards.get(cardId);
+        if (stored) stored.cardRef = ref;
+      }
       this.logger.info(`[botplay] 发卡 ok event=${ev.id} card=${cardId} target=${target.scope}:${target.targetId} perm=${perm.type}${extFile ? ` ext=${extFile}` : ''}`);
       return { ok: true, msg: `已发出「${ev.name}」互动卡片 🎮` };
     } catch (err) {
@@ -742,13 +760,20 @@ export class BotplayController {
     return out.slice(0, 50); // QQ 键盘上限 5行×10列（每行10列时宽度极窄，建议每键仅填1字）
   }
 
-  /** 点击后按钮变了 ⇒ 重发卡片刷新(QQ 没有现成的"改卡片"接口, 重发是可靠做法) */
+  /** 点击后按钮变了 ⇒ 支持原地编辑的平台优先原地更新，否则重发刷新 */
   private async refreshCard(card: ActiveCard, content: string): Promise<void> {
     try {
       const kbPerm = card.target && card.target.scope === 'c2c' ? ({ type: 'all' } as typeof card.perm) : card.perm;
       const kb = botplayKeyboard(card.cardId, card.buttons, kbPerm, this.ownersGetter(), card.triggererId, card.buttonsPerRow);
-      const body = content.trim() || `## 🎮 ${card.eventName}`;
-      await this.sender.sendMarkdownWithKeyboard(card.target, body.replace(/\{name\}/g, card.eventName), kb);
+      const body = (content.trim() || `## 🎮 ${card.eventName}`).replace(/\{name\}/g, card.eventName);
+      if (card.cardRef && this.sender.updateMarkdownCard && this.sender.supportsCardUpdate?.(card.target)) {
+        const upd = await this.sender.updateMarkdownCard(card.cardRef, card.target, body, kb, { fallback: 'send' });
+        if (upd.cardHandle || upd.messageId) card.cardRef = upd.cardHandle || upd.messageId;
+      } else {
+        const sent = await this.sender.sendMarkdownWithKeyboard(card.target, body, kb);
+        const ref = extractBotplayCardRef(sent);
+        if (ref) card.cardRef = ref;
+      }
       this.logger.info(`[botplay] 卡片刷新 card=${card.cardId} event=${card.eventId}`);
     } catch (err) {
       this.logger.warn?.(`[botplay] 卡片刷新失败 card=${card.cardId}: ${err instanceof Error ? err.message : String(err)}`);
@@ -781,8 +806,8 @@ export class BotplayController {
     }
   }
 
-  /** 发送事件目录卡(/botplay 无参 或 目录卡翻页; 点事件名按钮 → handleInteraction 直接触发) */
-  async sendCatalog(target: ReplyTarget, page = 0): Promise<BotplayTriggerResult> {
+  /** 发送事件目录卡(/botplay 无参 或 目录卡翻页; 支持原地编辑的平台翻页优先原地更新) */
+  async sendCatalog(target: ReplyTarget, page = 0, opts?: { updateCardRef?: string }): Promise<BotplayTriggerResult> {
     const events = this.listEvents();
     if (events.length === 0) return { ok: false, msg: '🎮 还没有装配任何互动事件——到 dock「🎮 互动事件」装配保存后即可。' };
     const pages = catalogPages(events);
@@ -796,7 +821,12 @@ export class BotplayController {
       '点下方事件名直接触发 👇',
     ].join('\n');
     try {
-      await this.sender.sendMarkdownWithKeyboard(target, prompt, kb);
+      if (opts?.updateCardRef && this.sender.updateMarkdownCard && this.sender.supportsCardUpdate?.(target)) {
+        const res = await this.sender.updateMarkdownCard(opts.updateCardRef, target, prompt, kb, { fallback: 'send' });
+        if (!res.updated) return { ok: false, msg: `目录卡更新失败: ${res.error || res.mode}` };
+      } else {
+        await this.sender.sendMarkdownWithKeyboard(target, prompt, kb);
+      }
       this.logger.info(`[botplay] 目录卡 page=${safePage + 1}/${pages}(共${events.length}) target=${target.scope}:${target.targetId}`);
       return { ok: true, msg: '' }; // 目录卡已发, 不追加文本
     } catch (err) {
@@ -812,17 +842,19 @@ export class BotplayController {
    */
   async handleInteraction(event: unknown, replyTarget: ReplyTarget): Promise<boolean> {
     const e = event as {
+      message_id?: string;
       data?: { type?: number; resolved?: { button_data?: string } };
       group_member_openid?: string;
       user_openid?: string;
     };
     if (e?.data?.type !== 11) return false;
+    const clickCardRef = String(e.message_id ?? replyTarget.msgId ?? '').trim() || undefined;
     // 目录卡按钮(Phase2): bpc:<page>:<key> —— key=事件id直接触发 / prev|next 翻页
     const cat = parseCatalogButton(e.data.resolved?.button_data);
     if (cat) {
       const presserId = e.group_member_openid ?? e.user_openid ?? '';
-      if (cat.key === 'prev') { await this.sendCatalog(replyTarget, cat.page - 1); return true; }
-      if (cat.key === 'next') { await this.sendCatalog(replyTarget, cat.page + 1); return true; }
+      if (cat.key === 'prev') { await this.sendCatalog(replyTarget, cat.page - 1, { updateCardRef: clickCardRef }); return true; }
+      if (cat.key === 'next') { await this.sendCatalog(replyTarget, cat.page + 1, { updateCardRef: clickCardRef }); return true; }
       // 事件 id → 直接触发发卡(点击者本人为 triggerer, 权限由事件 perm 决定)
       const ev = this.findEvent(cat.key);
       if (!ev) { await this.safeReply(replyTarget, '该事件已被删除, 请刷新目录~', presserId); return true; }
@@ -1244,9 +1276,13 @@ export class BotplayController {
 // ── 按实例(ns)注册表 + 命令/触发共用入口(仿 outbound-mode-switch / qq-approval) ──
 const botplayControllers = new Map<string, BotplayController>();
 
-export function registerBotplayController(ns: string, c: BotplayController | undefined): void {
-  if (c) botplayControllers.set(ns, c);
-  else botplayControllers.delete(ns);
+export function registerBotplayController(ns: string, c: BotplayController | undefined): () => void {
+  if (c) {
+    botplayControllers.set(ns, c);
+    return () => { if (botplayControllers.get(ns) === c) botplayControllers.delete(ns); };
+  }
+  botplayControllers.delete(ns);
+  return () => {};
 }
 
 /** /botplay 命令触发入口: bootstrap 注册实现(带 sender/manager)。
@@ -1256,9 +1292,13 @@ type TriggerFn = (target: ReplyTarget, eventId: string, triggererId: string) => 
 
 const triggerImpls = new Map<string, TriggerFn>();
 
-export function setBotplayTriggerImpl(ns: string, fn: TriggerFn | undefined): void {
-  if (fn) triggerImpls.set(ns, fn);
-  else triggerImpls.delete(ns);
+export function setBotplayTriggerImpl(ns: string, fn: TriggerFn | undefined): () => void {
+  if (fn) {
+    triggerImpls.set(ns, fn);
+    return () => { if (triggerImpls.get(ns) === fn) triggerImpls.delete(ns); };
+  }
+  triggerImpls.delete(ns);
+  return () => {};
 }
 
 export async function triggerBotplay(ns: string, target: ReplyTarget, eventId: string, triggererId: string): Promise<BotplayTriggerResult> {
@@ -1276,9 +1316,13 @@ type CatalogFn = (target: ReplyTarget, page: number) => Promise<BotplayTriggerRe
 
 const catalogImpls = new Map<string, CatalogFn>();
 
-export function setBotplayCatalogImpl(ns: string, fn: CatalogFn | undefined): void {
-  if (fn) catalogImpls.set(ns, fn);
-  else catalogImpls.delete(ns);
+export function setBotplayCatalogImpl(ns: string, fn: CatalogFn | undefined): () => void {
+  if (fn) {
+    catalogImpls.set(ns, fn);
+    return () => { if (catalogImpls.get(ns) === fn) catalogImpls.delete(ns); };
+  }
+  catalogImpls.delete(ns);
+  return () => {};
 }
 
 export async function botplayCatalog(ns: string, target: ReplyTarget, page = 0): Promise<BotplayTriggerResult> {
