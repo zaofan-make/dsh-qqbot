@@ -38,17 +38,17 @@ export function resolveWorkspacePathFromRegistry(reg, sidSet) {
   const all = reg.list() || [];
   const hit = all.find((w) => {
     if (!w) return false;
-    // DSH 0.4.0：WorkspaceEntity.sessionIds 会过滤未进索引的会话，accounts() 才查完整持久化列表
+    // DSH 0.4.0：WorkspaceEntity.sessionIds 会过滤未进索引的会话，优先用 accounts() 查完整持久化列表
     if (typeof w.accounts === 'function') {
       for (const s of sidSet) {
         try {
           if (w.accounts(String(s))) return true;
-        } catch { /* ignore */ }
+        } catch { /* 异常时继续回退检查公开/持久化数组 */ }
       }
-      return false;
     }
-    const ids = (Array.isArray(w.sessionIds) ? w.sessionIds : (w.record && w.record.sessionIds)) || [];
-    return ids.some((s) => sidSet.has(String(s)));
+    if (Array.isArray(w.sessionIds) && w.sessionIds.some((s) => sidSet.has(String(s)))) return true;
+    const recordIds = w.record && Array.isArray(w.record.sessionIds) ? w.record.sessionIds : [];
+    return recordIds.some((s) => sidSet.has(String(s)));
   });
   if (!hit) return '';
   const envId = hit.defaultEnvironmentId || (hit.record && hit.record.defaultEnvironmentId);

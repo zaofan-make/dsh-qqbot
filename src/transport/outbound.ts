@@ -1405,27 +1405,19 @@ const by = Array.from(new Set([...(byArr.length > 0 ? byArr : []), "turn-once"])
     const failure = extractTurnError(event.reason);
     const disposedAbort = isDisposedTurnEnd(event.reason);
     if (disposedAbort && !silenced && !webSilentThisTurn) {
-      // 宿主重启/插件卸载打断本轮（区别于用户主动 /stop）：记录打点并做短超时非阻塞提示，绝不拖慢宿主关闭
+      // 宿主重启打断本轮（区别于用户主动 /stop）：记录打点并传入 1.5s 真实发送截止时间（排队超时自动跳过，绝不迟发或阻塞关闭）
       try { markTurnAborted(sessionId); } catch { /* ignore */ }
-      this.logger.warn(`im-qqbot: 回合因宿主重启/插件卸载中断 (disposed): sessionId=${sessionId} key=${_record.sessionKey}`);
+      this.logger.warn(`im-qqbot: 回合因宿主重启/释放中断 (disposed): sessionId=${sessionId} key=${_record.sessionKey}`);
       const errMode = effectiveErrorMode(this.config, 'turn', String(_record.scope));
       if (errMode !== 'silent') {
         const notice = '⚠️ 宿主正在重启或更新，本次回复已中断，稍后可重试~';
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const sendAttempt = this.send(_record, notice, 'sendDisposedTurnNotice', 'turn/end').catch(() => {});
-        void Promise.race([
-          sendAttempt,
-          new Promise<void>((resolve) => {
-            timer = setTimeout(resolve, 1500);
-            timer.unref?.();
-          }),
-        ]).finally(() => {
-          if (timer !== undefined) clearTimeout(timer);
+        void this.send(_record, notice, 'sendDisposedTurnNotice', 'turn/end', {
+          deadlineAtMs: Date.now() + 1500,
         });
       }
     }
     // 闸门静默导致的"取消"不是故障 —— 这个回合本来就不该出声（2026-09-14 主人要求）
-    if (failure !== undefined && !SILENT_TURN_ERROR_CODES.has(failure.code) && !silenced) {
+    if (!disposedAbort && failure !== undefined && !SILENT_TURN_ERROR_CODES.has(failure.code) && !silenced) {
       // ★ 2026-11-19 issue #73：报错文案策略化。
       //   原来错误原文原样进群：`⚠️ 本轮异常结束 \`INVALID_REQUEST\`: 400: {...JSON...}`
       //   —— 群友看着突兀、暴露内部错误码和上游响应结构，活跃群里还反复出现。
@@ -1516,8 +1508,15 @@ const by = Array.from(new Set([...(byArr.length > 0 ? byArr : []), "turn-once"])
   }
 
   /** 统一发送：逐条自适应目标(适配主动) + 富媒体感知分块；媒体指令([MEDIA:..]/[RECALL])被剔除，失败降级记录 */
-  private async send(_record: SessionRecord, text: string, tag: string, source: OutboundCtx['source']): Promise<void> {
+  private async send(
+    _record: SessionRecord,
+    text: string,
+    tag: string,
+    source: OutboundCtx['source'],
+    opts?: { deadlineAtMs?: number },
+  ): Promise<void> {
     try {
+      if (opts?.deadlineAtMs !== undefined && Date.now() > opts.deadlineAtMs) return;
       // ★★ 2026-11-05（主人定）：**web 回合静默**
       //   设置项 `webTurnSilent` 勾上后：不是由 QQ 入站触发的回合（`turnOrigin !== 'qq'`，
       //   即用户是在 DSH 的 web/桌面界面里打的字），它的**正文块不发到 QQ**。
@@ -1718,6 +1717,10 @@ const by = Array.from(new Set([...(byArr.length > 0 ? byArr : []), "turn-once"])
         await _flushMedia();
         return;
       }
+      const baseHook = this.outboundHookFor(_record, source);
+      const effectiveHook = opts?.deadlineAtMs !== undefined
+        ? { ...(baseHook ?? {}), deadlineAtMs: opts.deadlineAtMs }
+        : baseHook;
       await sendRichOutbound(
         this.bot,
         _record.replyTarget,
@@ -1730,7 +1733,7 @@ const by = Array.from(new Set([...(byArr.length > 0 ? byArr : []), "turn-once"])
         undefined,
         this.refLookupFor(_record),
         this.onSendErrorFor(_record),
-        this.outboundHookFor(_record, source),
+        effectiveHook,
       );
     } catch (err) {
       this.logger.error(`im-qqbot: ${tag} failed: ${err instanceof Error ? err.message : String(err)}`);

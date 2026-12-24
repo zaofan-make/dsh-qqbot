@@ -78,12 +78,12 @@ function readArchived(registry) {
 }
 /** 真正把 id 从归档集合里摘掉(优先走 DSH 0.4 官方公开接口，老宿主回退内部写盘) */
 async function removeFromArchived(registry, sessionId) {
-    // 优先走官方公开方法：内部自带 enqueueOperation 串行化并派发 workspace/session-unarchiving 事件
+    // 优先走官方公开方法：直接交给宿主内部 enqueueOperation 串行队列处理，
+    // 避免队列外预检在并发归档/反归档交错时误跳过相反操作；宿主自身保证幂等。
     if (typeof registry.unarchiveSession === 'function') {
-        if (hasReadableArchivedList(registry) && !readArchived(registry).includes(sessionId))
-            return false;
+        const hadBefore = hasReadableArchivedList(registry) ? readArchived(registry).includes(sessionId) : true;
         await registry.unarchiveSession(sessionId);
-        return true;
+        return hadBefore;
     }
     const write = async () => {
         const archived = readArchived(registry);
@@ -154,14 +154,14 @@ export function workspaceAttachState() {
  * 把 id 加进归档集合（优先走 DSH 官方公开 archiveSession，老宿主回退内部写盘）。
  * 与 {@link removeFromArchived} 严格对称：同一个 registry 写入队列，不会和宿主 UI 的归档写交错。
  */
-async function addToArchived(registry, sessionId) {
-    // 优先走官方公开方法：自动串行化、从 pinnedSessionIds 摘除并派发 workspace/session-archived；
-    // 传 stopActivity: true 避免旧档刚被 /new 替换时因异步活动残留触发 WorkspaceActiveSessionError。
+async function addToArchived(registry, sessionId, opts) {
+    // 优先走官方公开方法：直接交由宿主串行队列保证幂等、自动摘除置顶并派发 workspace/session-archived；
+    // 仅当旧会话归本插件自有（stopActivity !== false）时才传 stopActivity: true，绝不因群友 /new 强停外部 Web 会话活动。
     if (typeof registry.archiveSession === 'function') {
-        if (hasReadableArchivedList(registry) && readArchived(registry).includes(sessionId))
-            return false;
-        await registry.archiveSession(sessionId, { stopActivity: true });
-        return true;
+        const hadBefore = hasReadableArchivedList(registry) ? readArchived(registry).includes(sessionId) : false;
+        const stopActivity = opts?.stopActivity !== false;
+        await registry.archiveSession(sessionId, stopActivity ? { stopActivity: true } : {});
+        return !hadBefore;
     }
     const write = async () => {
         const archived = readArchived(registry);
@@ -202,7 +202,7 @@ async function addToArchived(registry, sessionId) {
  *
  * @returns true = 本次真的加进去了
  */
-export async function archiveSessionDurably(ctx, sessionId, logger) {
+export async function archiveSessionDurably(ctx, sessionId, logger, opts) {
     try {
         const registry = getRegistry(ctx);
         if (!registry) {
@@ -212,7 +212,7 @@ export async function archiveSessionDurably(ctx, sessionId, logger) {
         const id = String(sessionId);
         if (!id)
             return false;
-        const added = await addToArchived(registry, id);
+        const added = await addToArchived(registry, id, opts);
         if (added) {
             stats.archived += 1;
             stats.lastArchivedId = id;

@@ -87,9 +87,11 @@ function receiptKeyOf(
 ): string | undefined {
   const eventId = commandEventIdOf(cmdCtx);
   if (!eventId) return undefined;
-  const botTag = String(config.appId ?? config.settingsNs ?? 'default').trim() || 'default';
+  const botTag = String(config.appId || config.settingsNs || 'default').trim() || 'default';
   return `${botTag}|${scope}:${peerId}|${cmdName}|${eventId}`;
 }
+
+const RESET_DISPOSE_WAIT_MS = 5_000;
 
 /** /bot-reset /bot-clear — 重置当前会话 */
 export function resetCommand({ manager, config }: CommandDeps): SlashCommand {
@@ -101,7 +103,17 @@ export function resetCommand({ manager, config }: CommandDeps): SlashCommand {
       const key = receiptKeyOf(config, 'bot-reset', scope, peerId, cmdCtx);
       const store = getCommandReceiptStore(dataRootOf(config));
       const { reply } = await store.run(key, async () => {
-        await manager.remove(scope, peerId);
+        // 状态清除与 sessionId 轮换在 manager.remove 头部同步完成；对异步 handle.dispose 设置上限，防宿主清理挂死导致命令无回执
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          manager.remove(scope, peerId),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, RESET_DISPOSE_WAIT_MS);
+            timer.unref?.();
+          }),
+        ]).finally(() => {
+          if (timer !== undefined) clearTimeout(timer);
+        });
         return '会话已重置 ✓';
       });
       return reply;

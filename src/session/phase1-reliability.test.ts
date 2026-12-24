@@ -9,6 +9,7 @@ import { deriveSessionIdFromKey } from '../shared/utils.js';
 import { installOfficialImBridge } from '../im-bridge/hook.js';
 import { isDisposedTurnEnd } from '../transport/events.js';
 import { createOutboundHandler } from '../transport/outbound.js';
+import { sendRichOutbound } from '../transport/outbound-buffer.js';
 import { CommandReceiptStore, clearCommandReceiptStoresForTest } from '../commands/command-receipts.js';
 import { newCommand, resetCommand } from '../commands/session.js';
 
@@ -81,7 +82,17 @@ describe('Phase 1 (2.0.2) 官方 IM 会话可靠性模式回归', () => {
       expect(rec3.adopted).toBe(false);
       expect(createMock).toHaveBeenCalledTimes(1);
 
-      // 3. 插件卸载 disposeAll：对 adopted 记录绝不 cancel，对自有记录正常 cancel
+      // 3. /bot-reset (remove) 退役旧派生 ID 后会持久化新随机 ID，后续入站不会撞上已退役旧 ID 被永久拒收
+      const beforeResetSid = rec3.sessionId;
+      await manager.remove('c2c', 'u1');
+      expect(manager.isSessionRetired(beforeResetSid)).toBe(true);
+      const genAfterReset = manager.getLifecycleGen('c2c', 'u1');
+      const rec4 = await manager.getOrCreate('c2c', 'u1', 'u1', { scope: 'c2c', targetId: 'u1' });
+      expect(rec4.sessionId).not.toBe(beforeResetSid);
+      expect(manager.isSessionRetired(rec4.sessionId)).toBe(false);
+      expect(manager.isSessionCurrent('c2c', 'u1', genAfterReset, rec4.sessionId)).toBe(true);
+
+      // 4. 插件卸载 disposeAll：对 adopted 记录绝不 cancel，对自有记录正常 cancel
       const sid2 = deriveSessionIdFromKey('qqbot:bot-adopt:group:g2');
       const webGroup = makeFakeAgent(sid2);
       webLive = webGroup;
@@ -89,7 +100,7 @@ describe('Phase 1 (2.0.2) 官方 IM 会话可靠性模式回归', () => {
       expect(gRec.adopted).toBe(true);
       await manager.disposeAll();
       expect(webGroup.cancel).not.toHaveBeenCalled();
-      expect(rec3.agent.cancel).toHaveBeenCalledTimes(1);
+      expect(rec4.agent.cancel).toHaveBeenCalledTimes(1);
     } finally {
       vi.clearAllTimers();
       vi.useRealTimers();
@@ -113,36 +124,23 @@ describe('Phase 1 (2.0.2) 官方 IM 会话可靠性模式回归', () => {
     for (let i = 0; i < 60; i += 1) gate.retireSessionId(`old-${i}`);
     expect(gate.isRetired('s-1')).toBe(false);
     expect(gate.isRetired('old-59')).toBe(true);
-
-    // 短临界区按 key 串行化
-    const order: string[] = [];
-    await Promise.all([
-      gate.withMutationLock('k1', async () => {
-        order.push('a-start');
-        await new Promise((r) => setTimeout(r, 10));
-        order.push('a-end');
-      }),
-      gate.withMutationLock('k1', async () => {
-        order.push('b-start');
-        order.push('b-end');
-      }),
-    ]);
-    expect(order).toEqual(['a-start', 'a-end', 'b-start', 'b-end']);
   });
 
-  it('模式 3：StartupHoldGate 暂存启动期普通消息、超限淘汰、卸载清空，且 im/button 交互回调绝不被拦截', async () => {
-    // 1. 单元测试 StartupHoldGate 队列上限与 dispose 释放
+  it('模式 3：StartupHoldGate 按 bot 独立分桶暂存、卸载释放，且仅对本插件前缀按钮秒回 Toast（绝不劫持外部按钮）', async () => {
+    // 1. 单元测试 StartupHoldGate 按桶隔离容量与 dispose 释放
     const warnings: string[] = [];
     const gate = new StartupHoldGate({ maxQueued: 2, maxWaitMs: 5000, onWarn: (m) => warnings.push(m) });
     gate.hold();
-    const w1 = gate.waitForRelease();
-    const w2 = gate.waitForRelease();
-    const w3 = gate.waitForRelease();
-    expect(await w1).toBe('overflow');
+    const wA1 = gate.waitForRelease('botA');
+    const wA2 = gate.waitForRelease('botA');
+    const wB1 = gate.waitForRelease('botB');
+    const wA3 = gate.waitForRelease('botA'); // 仅挤掉 botA 最早一条，绝不影响 botB
+    expect(await wA1).toBe('overflow');
     expect(warnings.length).toBe(1);
     gate.dispose();
-    expect(await w2).toBe('disposed');
-    expect(await w3).toBe('disposed');
+    expect(await wA2).toBe('disposed');
+    expect(await wA3).toBe('disposed');
+    expect(await wB1).toBe('disposed');
 
     // 2. 端到端验证 im-bridge/hook.ts：loader.await() 未完成时 im/message 等待放行，im/button 秒回 Toast
     mkdirSync('.tmp', { recursive: true });
@@ -151,9 +149,11 @@ describe('Phase 1 (2.0.2) 官方 IM 会话可靠性模式回归', () => {
       let releaseLoader!: () => void;
       const loaderPromise = new Promise<void>((r) => { releaseLoader = r; });
       const listeners = new Map<string, Array<(...args: unknown[]) => unknown>>();
+      const sendMarkdownMock = vi.fn(async () => ({ status: 'confirmed' as const }));
       const rootCtx = {
         get: (name: string) => {
           if (name === 'loader') return { await: () => loaderPromise };
+          if (name === 'im') return { sendMarkdown: sendMarkdownMock };
           return undefined;
         },
         on: (ev: string, fn: (...args: unknown[]) => unknown) => {
@@ -190,10 +190,20 @@ describe('Phase 1 (2.0.2) 官方 IM 会话可靠性模式回归', () => {
         { ownedByInstance: true, claimsOverride: ['lark:cli_gate'], holdUntilLoaderSettled: true },
       );
 
-      // 按钮回调在启动 hold 期间立刻返回 Toast，绝不等待 loaderPromise
-      const respond = vi.fn();
+      // 非本插件前缀按钮在启动 hold 期间绝不触发 respond，严禁劫持其他插件的一次性回调通道
+      const foreignRespond = vi.fn();
       const btnListeners = listeners.get('im/button') ?? [];
       expect(btnListeners.length).toBeGreaterThan(0);
+      btnListeners[0]!({
+        id: 'official:other:btn',
+        chat: { key: 'lark:cli_gate|oc_1', bot: 'lark:cli_gate', ref: { id: 'oc_1', type: 'direct' } },
+        user: { id: 'ou_1', name: '张三' },
+        raw: { respond: foreignRespond },
+      });
+      expect(foreignRespond).not.toHaveBeenCalled();
+
+      // 本插件前缀按钮在启动 hold 期间立刻返回 Toast，绝不等待 loaderPromise
+      const respond = vi.fn();
       btnListeners[0]!({
         id: 'qqbot:btn:any',
         chat: { key: 'lark:cli_gate|oc_1', bot: 'lark:cli_gate', ref: { id: 'oc_1', type: 'direct' } },
@@ -204,26 +214,26 @@ describe('Phase 1 (2.0.2) 官方 IM 会话可靠性模式回归', () => {
         toast: { type: 'info', content: '机器人正在启动，请稍后再试' },
       });
 
-      // 普通消息在 loaderPromise 期间处于暂存，releaseLoader 后正常完成派发
+      // 普通消息在 loaderPromise 期间处于暂存，releaseLoader 后正常完成派发；
+      // 顺带验证官方 IM 无参 /new 重投同一 messageId 命中 CommandReceiptStore 只开一次新档
       const msgListeners = listeners.get('im/message') ?? [];
+      const replyNew = vi.fn(async () => ({ status: 'confirmed' }));
       let msgSettled = false;
-      const msgPromise = Promise.resolve(msgListeners[0]!(
-        {
-          message: {
-            key: 'lark:cli_gate|om_1',
-            seq: 1,
-            chat: { key: 'lark:cli_gate|oc_1', bot: 'lark:cli_gate', ref: { id: 'oc_1', type: 'direct' } },
-            sender: { id: 'ou_1', name: '张三', self: false },
-            text: '/ping',
-            addressed: true,
-            via: 'platform',
-            time: Date.now(),
-          },
-          reply: vi.fn(async () => ({ status: 'confirmed' })),
-          send: vi.fn(async () => ({ status: 'confirmed' })),
+      const newEvent = {
+        message: {
+          key: 'lark:cli_gate|om_new_dup',
+          seq: 1,
+          chat: { key: 'lark:cli_gate|oc_1', bot: 'lark:cli_gate', ref: { id: 'oc_1', type: 'direct' } },
+          sender: { id: 'ou_1', name: '张三', self: false },
+          text: '/new',
+          addressed: true,
+          via: 'platform',
+          time: Date.now(),
         },
-        async () => ({ kind: 'ignored' }),
-      )).then((res) => {
+        reply: replyNew,
+        send: replyNew,
+      };
+      const msgPromise = Promise.resolve(msgListeners[0]!(newEvent, async () => ({ kind: 'ignored' }))).then((res) => {
         msgSettled = true;
         return res;
       });
@@ -234,6 +244,13 @@ describe('Phase 1 (2.0.2) 官方 IM 会话可靠性模式回归', () => {
       const outcome = await msgPromise;
       expect(msgSettled).toBe(true);
       expect((outcome as { kind?: string })?.kind).toBe('handled');
+      const createsAfterFirst = (agents.create as ReturnType<typeof vi.fn>).mock.calls.length;
+      expect(createsAfterFirst).toBe(1);
+
+      // 重投同一 messageId 的无参 /new → 直接重放回执，绝不再次调用 agents.create
+      const outcome2 = await msgListeners[0]!(newEvent, async () => ({ kind: 'ignored' }));
+      expect((outcome2 as { kind?: string })?.kind).toBe('handled');
+      expect((agents.create as ReturnType<typeof vi.fn>).mock.calls.length).toBe(1);
 
       await bridge.dispose();
     } finally {
@@ -290,6 +307,24 @@ describe('Phase 1 (2.0.2) 官方 IM 会话可靠性模式回归', () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(sent.length).toBe(1);
     expect(sent[0]).toContain('宿主正在重启');
+
+    // 3. 真实 deadlineAtMs 约束：排队后已过截止时间的提示会被 sendRichOutbound 真正跳过，不再迟发
+    const beforeCount = sent.length;
+    await sendRichOutbound(
+      sender as never,
+      fakeRec.replyTarget,
+      '过期通知不应发出',
+      2000,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { enabled: false, deadlineAtMs: Date.now() - 10 },
+    );
+    expect(sent.length).toBe(beforeCount);
   });
 
   it('模式 6：CommandReceiptStore 持久化防重放、30 秒 pending 崩溃超时自动恢复、失败不锁定', async () => {
@@ -332,6 +367,13 @@ describe('Phase 1 (2.0.2) 官方 IM 会话可靠性模式回归', () => {
       nowMs += 31_000;
       const rRecovered = await store3.run('bot|group:g1|new|ev_crash', async () => '已开启新会话 ✓');
       expect(rRecovered).toEqual({ reply: '已开启新会话 ✓', replayed: false });
+
+      // 同步抛错防护：exec() 同步 throw 时绝不永久泄漏 rejected Promise 到 inflight，下次同键可正常重试
+      await expect(store1.run('bot|sync-err', () => {
+        throw new Error('sync boom');
+      })).rejects.toThrow('sync boom');
+      const rAfterSyncErr = await store1.run('bot|sync-err', () => 'recovered-ok');
+      expect(rAfterSyncErr).toEqual({ reply: 'recovered-ok', replayed: false });
 
       // 端到端接 commands/session.ts：同 msgId 重复投递 /bot-new 与 /bot-reset 只执行一次副作用
       const startNewSession = vi.fn(async () => 'forked' as const);

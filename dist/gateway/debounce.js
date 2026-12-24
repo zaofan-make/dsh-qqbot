@@ -909,8 +909,16 @@ onControl) {
                         if (curDownloads.length > 0)
                             state.downloadedFiles = curDownloads;
                     }
-                    if (isFlushStale())
+                    if (isFlushStale()) {
+                        // 丢弃过期群批次前撤销本批提前占用的冷却，避免未派发批次白白消耗 freeIntervalSec
+                        try {
+                            const rb = state.qqCooldownRollback;
+                            rb?.restore?.();
+                            state.qqCooldownRollback = undefined;
+                        }
+                        catch { /* ignore */ }
                         return;
+                    }
                     if (requeueSilentIfBusy())
                         return;
                     logger.debug(`[debounce] flush(group ${gid}) 窗口${entries.length}条/store${storeHist.length}条 → handleInbound`);

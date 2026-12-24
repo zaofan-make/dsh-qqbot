@@ -3,6 +3,7 @@ import { StartupHoldGate } from '../shared/startup-gate.js';
 import { setBotOnline } from '../features/session-registry.js';
 import { diagWrite } from '../shared/diag.js';
 import { fromImMessageEvent, fromSatoriSession, normalizeSatoriBotId, parseSatoriBotId } from './envelope.js';
+import { OfficialButtonRegistry } from './buttons.js';
 import { ClaimedBotRuntime } from './runner.js';
 /** 解析要认领的官方机器人 satoriId 列表（一等账号传入 claimsOverride 时严格独占，不再合并环境认领） */
 export function parseOfficialImClaims(config, env = process.env, claimsOverride, ownedByInstance = false) {
@@ -341,18 +342,26 @@ class RootImBridgeCoordinator {
         if (event.message.via === 'self' || event.message.sender?.self === true) {
             return { kind: 'ignored' };
         }
-        // 启动期 hold/release 闸门：等待宿主 Loader 完成插件/工具组装再放行普通消息（交互回调不走此处，绝不阻塞）
+        // 启动期 hold/release 闸门：按 botId 独立桶等待宿主 Loader 完成组装再放行普通消息（交互回调绝不阻塞）
+        let activeEntry = entry;
         if (this.startupGate.isHolding) {
-            const gate = await this.startupGate.waitForRelease();
-            if (gate !== 'released' || this.disposed) {
-                return { kind: 'ignored', reason: gate === 'overflow' ? 'startup-queue-overflow' : 'disposed' };
-            }
-            if (!this.runtimes.has(botId))
+            const gate = await this.startupGate.waitForRelease(botId);
+            if (this.disposed || gate === 'disposed') {
+                // 与函数入口 disposed 分支保持一致：让流给上游 next()，不吞掉消息
                 return await next();
+            }
+            if (gate === 'overflow') {
+                return { kind: 'ignored', reason: 'startup-queue-overflow' };
+            }
+            // 等待结束后重新读取最新 runtime，防止启动期间热重载替换后误派发给已销毁旧实例
+            const liveEntry = this.runtimes.get(botId);
+            if (!liveEntry)
+                return await next();
+            activeEntry = liveEntry;
         }
         try {
-            const envObj = fromImMessageEvent(event, entry.runtime.label);
-            const res = await entry.runtime.handleEnvelope(envObj);
+            const envObj = fromImMessageEvent(event, activeEntry.runtime.label);
+            const res = await activeEntry.runtime.handleEnvelope(envObj);
             if (!res.handled)
                 return await next();
             return { kind: 'handled', by: 'im-qqbot' };
@@ -374,6 +383,10 @@ class RootImBridgeCoordinator {
         const botId = normalizeSatoriBotId(rawBotId) || rawBotId;
         const entry = this.runtimes.get(botId);
         if (!entry)
+            return;
+        const buttonId = String(event.id);
+        // 严格隔离红线：非本插件前缀按钮绝不响应（含启动闸门期间，避免劫持宿主或其他插件的一次性回调通道）
+        if (!OfficialButtonRegistry.isOurs(buttonId))
             return;
         // 🔴 启动闸门豁免交互回调：飞书/TG/Discord 有 1.5s~3s 回调硬超时，严禁扣留排队，直接秒回 Toast
         if (this.startupGate.isHolding) {
@@ -426,6 +439,9 @@ class RootImBridgeCoordinator {
         const botId = normalizeSatoriBotId(rawBotId) || rawBotId;
         const entry = this.runtimes.get(botId);
         if (!entry)
+            return;
+        // 严格隔离红线：非本插件前缀按钮绝不响应
+        if (!OfficialButtonRegistry.isOurs(String(btn.id)))
             return;
         // 🔴 启动闸门豁免交互回调：直接秒回 Toast，绝不触发平台回调超时
         if (this.startupGate.isHolding) {

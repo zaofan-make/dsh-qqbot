@@ -8,7 +8,7 @@
  *    允许安全重试，绝不永久锁死命令；
  * 3. 无有效 `eventId` 的手工/Web 触发命令直接透传执行，不影响正常使用。
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 const DEFAULT_RETENTION_MS = 30 * 60_000;
 const DEFAULT_PENDING_CRASH_TIMEOUT_MS = 30_000;
@@ -71,17 +71,24 @@ export class CommandReceiptStore {
         }
         if (!this.filePath)
             return;
+        let tmp = '';
         try {
             mkdirSync(dirname(this.filePath), { recursive: true });
             const obj = {};
             for (const [k, v] of this.records.entries())
                 obj[k] = v;
-            const tmp = `${this.filePath}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
+            tmp = `${this.filePath}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
             writeFileSync(tmp, JSON.stringify(obj), 'utf8');
             renameSync(tmp, this.filePath);
         }
         catch {
-            // 持久化失败降级为内存去重，不阻断命令执行
+            // 持久化失败清理残留临时文件并降级为内存去重，不阻断命令执行
+            if (tmp) {
+                try {
+                    unlinkSync(tmp);
+                }
+                catch { /* ignore */ }
+            }
         }
     }
     /**
@@ -124,7 +131,11 @@ export class CommandReceiptStore {
         // 2. 写入 pending 回执并执行
         this.records.set(k, { status: 'pending', startedAt: now });
         this.pruneAndPersist();
-        const task = (async () => {
+        let task;
+        task = (async () => {
+            // 先让出一次微任务确保下方 this.inflight.set(k, task) 完成登记，
+            // 避免同步 exec() 抛错导致 catch/finally 早于 inflight.set 执行而永久泄漏已拒绝 Promise
+            await Promise.resolve();
             try {
                 const reply = await exec();
                 const commit = opts?.shouldCommit ? opts.shouldCommit(reply) : true;
@@ -148,7 +159,9 @@ export class CommandReceiptStore {
                 throw err;
             }
             finally {
-                this.inflight.delete(k);
+                if (this.inflight.get(k) === task) {
+                    this.inflight.delete(k);
+                }
             }
         })();
         this.inflight.set(k, task);

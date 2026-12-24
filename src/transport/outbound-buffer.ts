@@ -178,6 +178,8 @@ export interface OutboundExtHook {
   appendSilent?: (text: string) => unknown;
   /** 发送实例的表情包目录（按实例隔离每轮上限 perTurnMax 与库图判定，防止多账号回退到进程首个闸门） */
   stickerDataDir?: string;
+  /** 可选发送截止时间戳（epoch ms）：若在目标串行队列排队结束后已过期，直接跳过本次发送（用于重启中断短超时提示） */
+  deadlineAtMs?: number;
 }
 
 export async function sendRichOutbound(
@@ -227,8 +229,13 @@ extHook?: OutboundExtHook,
   peers.set(key, queued);
   await previous;
   try {
+    // 队列等待结束后校验截止时间：已过期的短超时提示（如重启中断通知）直接放弃，不阻塞后续回复也不迟发过期提示
+    if (extHook?.deadlineAtMs !== undefined && Date.now() > extHook.deadlineAtMs) return;
     // 连续两批消息之间沿用发送间隔
-    if (previous) await new Promise((resolve) => setTimeout(resolve, 500));
+    if (previous) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      if (extHook?.deadlineAtMs !== undefined && Date.now() > extHook.deadlineAtMs) return;
+    }
     await sendRichOutboundNow(
       bot, target, text, limit, cwd, logError, resolveTarget, chunkTarget, onBlockSent, refLookup, onSendError, extHook,
     );

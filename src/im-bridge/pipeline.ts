@@ -20,6 +20,7 @@ import { existsSync, statSync } from 'node:fs';
 import { extname, isAbsolute } from 'node:path';
 import type { ImQQBotConfig } from '../config.js';
 import { dataRootOf, stickerDirOf } from '../gateway/data-root.js';
+import { getCommandReceiptStore } from '../commands/command-receipts.js';
 import { debounceLayer, injectSynthetic } from '../gateway/debounce.js';
 import { computeWakeBusy } from '../gateway/middleware-setup.js';
 import type { SessionManager } from '../session/index.js';
@@ -654,32 +655,44 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
           return;
         }
 
-        // 9c. /new（无参）：为当前聊天开新会话，并清理冷会话暂存队列
+        // 9c. /new（无参）：为当前聊天开新会话，并接入命令幂等回执防平台 webhook 重投二次开档
         if (name === 'new' && !rawInput) {
-          const newOut = await manager.startNewSession(
-            env.scope,
-            env.peerId,
-            false,
-            undefined,
-            { replyTarget, senderId: env.senderId },
+          const eventId = String(env.messageId ?? '').trim();
+          const receiptKey = eventId
+            ? `${satoriId}|${env.scope}:${env.peerId}|new|${eventId}`
+            : undefined;
+          const receiptStore = getCommandReceiptStore(dataRootOf(config));
+          let finalReason = 'command:new';
+          let committedOk = false;
+          const { reply, replayed } = await receiptStore.run(
+            receiptKey,
+            async () => {
+              const newOut = await manager.startNewSession(
+                env.scope,
+                env.peerId,
+                false,
+                undefined,
+                { replyTarget, senderId: env.senderId },
+              );
+              if (newOut === 'failed') {
+                finalReason = 'command:new-failed';
+                return `❌ 开启新会话失败：${manager.lastCreateError || '请稍后重试'}`;
+              }
+              if (newOut === 'superseded') {
+                finalReason = 'command:new-superseded';
+                return '⚠️ 已有更新的会话重置请求正在执行，本次 `/new` 已被取代，请稍候查看 `/status`。';
+              }
+              committedOk = true;
+              const nextSid = manager.getActiveSessionId(env.scope, env.peerId) ?? '';
+              return `已为当前${pLabel}${env.scope === 'c2c' ? '私聊' : '群聊'}开启全新会话${nextSid ? `（\`${nextSid}\`）` : ''}。\n其他群/私聊与官方会话均不受影响。`;
+            },
+            { shouldCommit: (text) => text.startsWith('已为当前') },
           );
-          if (newOut === 'failed') {
-            await sender.sendMarkdown(replyTarget, `❌ 开启新会话失败：${manager.lastCreateError || '请稍后重试'}`);
-            outcome = { handled: true, reason: 'command:new-failed' };
-            return;
+          if (committedOk || (replayed && reply.startsWith('已为当前'))) {
+            state.committed = true;
           }
-          if (newOut === 'superseded') {
-            await sender.sendMarkdown(replyTarget, '⚠️ 已有更新的会话重置请求正在执行，本次 `/new` 已被取代，请稍候查看 `/status`。');
-            outcome = { handled: true, reason: 'command:new-superseded' };
-            return;
-          }
-          state.committed = true;
-          const nextSid = manager.getActiveSessionId(env.scope, env.peerId) ?? '';
-          await sender.sendMarkdown(
-            replyTarget,
-            `已为当前${pLabel}${env.scope === 'c2c' ? '私聊' : '群聊'}开启全新会话${nextSid ? `（\`${nextSid}\`）` : ''}。\n其他群/私聊与官方会话均不受影响。`,
-          );
-          outcome = { handled: true, reason: 'command:new' };
+          await sender.sendMarkdown(replyTarget, reply);
+          outcome = { handled: true, reason: replayed ? 'command:new-replayed' : finalReason };
           return;
         }
 

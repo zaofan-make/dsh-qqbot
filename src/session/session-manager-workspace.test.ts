@@ -100,23 +100,26 @@ it('DSH 0.4.0：archiveSessionDurably 与 unarchiveSession 优先调用官方公
   const ctx = { get: (name: string) => (name === 'workspaceRegistry' ? registry : undefined) } as never;
   const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
 
-  // 1. 已归档会话再次归档 → 幂等跳过，不触发写盘
+  // 1. 已归档会话再次归档 → 交由宿主串行队列幂等处理，返回 false 且不重复写入
   expect(await archiveSessionDurably(ctx, 's-old', logger)).toBe(false);
-  expect(archiveSession).not.toHaveBeenCalled();
+  expect(archived).toEqual(['s-old']);
 
   // 2. 新会话归档 → 调用官方 archiveSession(id, { stopActivity: true })，不触碰内部 setState
   expect(await archiveSessionDurably(ctx, 's-new', logger)).toBe(true);
-  expect(archiveSession).toHaveBeenCalledExactlyOnceWith('s-new', { stopActivity: true });
+  expect(archiveSession).toHaveBeenLastCalledWith('s-new', { stopActivity: true });
   expect(setState).not.toHaveBeenCalled();
+
+  // 2b. 借用自 Web 的旧会话归档（stopActivity: false）→ 绝不请求宿主强停外部 Web 活动
+  expect(await archiveSessionDurably(ctx, 's-web', logger, { stopActivity: false })).toBe(true);
+  expect(archiveSession).toHaveBeenLastCalledWith('s-web', {});
 
   // 3. 反归档 → 调用官方 unarchiveSession(id)，不触碰内部 setState
   expect(await unarchiveSession(ctx, 's-new', logger)).toBe(true);
-  expect(unarchiveSessionApi).toHaveBeenCalledExactlyOnceWith('s-new');
+  expect(unarchiveSessionApi).toHaveBeenLastCalledWith('s-new');
   expect(setState).not.toHaveBeenCalled();
 
-  // 4. 未归档会话再次反归档 → 幂等跳过
+  // 4. 未归档会话再次反归档 → 交由宿主幂等处理，返回 false
   expect(await unarchiveSession(ctx, 's-new', logger)).toBe(false);
-  expect(unarchiveSessionApi).toHaveBeenCalledTimes(1);
 
   // 5. 官方 archiveSession 对未落盘/未知会话抛 WorkspaceUnknownSessionError → fail-soft 返回 false 且不误调 setState
   const errArchive = vi.fn(async () => {

@@ -602,6 +602,7 @@ export class SessionManager {
         // QQ 侧 /bot-new 只会回「当前没有活跃会话, 无需开新」, 主人无路可走。
         // 现改为: 轮换 sessionId 直接另起新档(坏档文件原样保留在磁盘, 不删也不修)。
         if (!record) {
+            const prevSid = String(this.currentSessionId(key) ?? '');
             if (presetId) {
                 try {
                     this.modelResolver.setSessionPreset(key, presetId);
@@ -612,7 +613,7 @@ export class SessionManager {
             try {
                 await this.getOrCreate(scope, peerId, fallback?.senderId ?? '', replyTarget, { forceNew: true });
                 this.lastCreateError = '';
-                this.lifecycleGate.bumpResetGen(key);
+                this.lifecycleGate.bumpResetGen(key, prevSid || undefined);
                 try {
                     notifyPeerReset(this.resolveDataRootSmart(), `${scope}:${peerId}`);
                 }
@@ -974,6 +975,7 @@ export class SessionManager {
         /** 校验是否已失去清理权限（用于失败降级前同步阻断：既含已被替换/原地更新，也含更新分叉已在途） */
         const isSupersededForDispose = () => (this.sessionEpoch.get(key) !== myEpoch
             || isAlreadyReplaced());
+        const wasAdoptedAtForkStart = record.adopted === true;
         const degradeToDispose = async (reason) => {
             // ★ 2026-12-17（Gemini Major #1 + CodeRabbit）：删除/取消/释放之前**同步**校验所有权，
             //   避免异步 observeSession/data.fork/createFromData 失败时误杀已抢先提交的新会话！
@@ -983,11 +985,14 @@ export class SessionManager {
             }
             this.logger.warn(reason);
             this.sessions.delete(key);
-            try {
-                oldAgent.cancel({ kind: 'user' });
+            // 若旧记录是借用自 Web/外部的活 Agent，降级时仅摘除本地记录，绝不取消/释放外部会话
+            if (!wasAdoptedAtForkStart) {
+                try {
+                    oldAgent.cancel({ kind: 'user' });
+                }
+                catch { /* ignore */ }
+                await oldHandle.dispose().catch(() => { });
             }
-            catch { /* ignore */ }
-            await oldHandle.dispose().catch(() => { });
             // ★ 2026-12-06（CodeRabbit 第六轮 Minor）：await dispose 期间若已有新会话重建/换代，
             //   判定为 superseded，绝不把旧请求的偏好写进新会话。
             if (this.sessionEpoch.get(key) !== myEpoch || this.sessions.has(key) || this.currentSessionId(key) !== degradeTargetSid) {
@@ -1219,6 +1224,7 @@ export class SessionManager {
         // ★ 2026-11-15（CodeRabbit）：**在 await 之后、替换记录之前**读旧 id。
         const preForkSessionId = String(record.sessionId ?? '');
         const committedOldHandle = record.handle;
+        const committedOldWasAdopted = record.adopted === true;
         record.sessionId = childId;
         record.agent = created.agent;
         record.handle = created;
@@ -1247,9 +1253,12 @@ export class SessionManager {
         });
         // ★ 2026-11-15（群友提的补丁）：新档建好后，把**被取代的旧档**收进「已归档」，
         //   开关 `archiveOnNewSession` 默认开，关掉就恢复原行为。
+        //   若旧档是借用自 Web/外部的活 Agent，严禁传 stopActivity: true（避免群友 /new 强停外部 Web 会话活动）。
         const archiveRequested = Boolean(preForkSessionId && preForkSessionId !== childId && this.config.archiveOnNewSession !== false);
         if (archiveRequested) {
-            void archiveSessionDurably(this.ctx, preForkSessionId, this.logger);
+            void archiveSessionDurably(this.ctx, preForkSessionId, this.logger, {
+                stopActivity: !committedOldWasAdopted,
+            });
         }
         // ★ C4：不继承历史的新会话换代时，清掉属于旧会话的压缩登记与摘要残留
         if (!inheritedHistory && preForkSessionId) {
@@ -4791,8 +4800,15 @@ export class SessionManager {
     }
     async remove(scope, peerId) {
         const key = this.sessionKey(scope, peerId);
-        const prevSid = this.sessions.get(key)?.sessionId ?? this.modelResolver.getSessionId(key);
-        this.lifecycleGate.bumpResetGen(key, prevSid ? String(prevSid) : undefined);
+        const prevSid = String(this.sessions.get(key)?.sessionId ?? this.currentSessionId(key) ?? '');
+        this.lifecycleGate.bumpResetGen(key, prevSid || undefined);
+        // 重置时必须持久化一个全新的随机 sessionId：若仅 clearSessionId，下次入站会按默认公式
+        // 重新派生出刚被退役的 prevSid，导致后续消息全部被 isSessionRetired 永久拒收！
+        const nextFreshSid = SessionId(randomUUID());
+        try {
+            this.modelResolver.setSessionId(key, nextFreshSid);
+        }
+        catch { /* ignore */ }
         // 无论当前内存是否已有活跃会话，重置命令都应清理本会话的静默暂存与未派发防抖窗
         try {
             notifyPeerReset(this.resolveDataRootSmart(), `${scope}:${peerId}`);
@@ -4806,7 +4822,6 @@ export class SessionManager {
         if (!record)
             return;
         this.sessions.delete(key);
-        this.modelResolver.clearSessionId(key);
         try {
             const drRm = this.resolveDataRootSmart();
             if (drRm && record.sessionId)
@@ -4817,7 +4832,7 @@ export class SessionManager {
             record.agent.cancel({ kind: 'user' });
             await record.handle.dispose().catch(() => { });
         }
-        this.logger.info(`session removed: key=${key}${record.adopted ? ' (adopted detached)' : ''}`);
+        this.logger.info(`session removed: key=${key} next=${nextFreshSid}${record.adopted ? ' (adopted detached)' : ''}`);
     }
     async disposeAll() {
         // ★★ 4.2（第三版修正）：**先置拆卸标志**（在途流程据此提前退出，不再重挂）
