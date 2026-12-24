@@ -20,9 +20,11 @@ import type { ImQQBotConfig } from '../config.js';
 import type { Logger } from '../types.js';
 import type { DshAgentRegistry } from '../session/index.js';
 import { rootOf } from '../shared/root-ctx.js';
+import { StartupHoldGate } from '../shared/startup-gate.js';
 import { setBotOnline } from '../features/session-registry.js';
 import { diagWrite } from '../shared/diag.js';
 import { fromImMessageEvent, fromSatoriSession, normalizeSatoriBotId, parseSatoriBotId } from './envelope.js';
+import { OfficialButtonRegistry } from './buttons.js';
 import { ClaimedBotRuntime } from './runner.js';
 import type {
   DiscoveredOfficialBot,
@@ -45,6 +47,8 @@ export interface InstallOfficialImBridgeOptions {
   ownedByInstance?: boolean;
   /** 是否在官方 bot 为「仅主人」时自动补挂无 dispatch 的补充 source */
   provideSupplementalSource?: boolean;
+  /** 是否启用启动期 hold/release 闸门（等待 loader.await() 完成后放行普通入站消息，交互回调始终豁免秒回 Toast） */
+  holdUntilLoaderSettled?: boolean;
   /** 读取环境变量的源（测试可注入） */
   env?: NodeJS.ProcessEnv;
 }
@@ -209,11 +213,17 @@ class RootImBridgeCoordinator {
   private readonly runtimes = new Map<string, { runtime: ClaimedBotRuntime; ownerMemberId: number }>();
   private readonly supplementalSources = new Map<string, () => void>();
   private readonly disposers: Array<() => void> = [];
+  private readonly startupGate = new StartupHoldGate({
+    maxQueued: 50,
+    maxWaitMs: 15_000,
+    onWarn: (msg) => { this.logWarn(msg, this.primaryLogger()); },
+  });
   private offImMessage: (() => void) | undefined;
   private offConnectorObserve: (() => void) | undefined;
   private observedConnector: ImConnectorLike | undefined;
   private nextMemberId = 1;
   private hooksInstalled = false;
+  private startupHoldRequested = false;
   private disposed = false;
 
   constructor(private readonly root: RootLike) {}
@@ -388,9 +398,26 @@ class RootImBridgeCoordinator {
       return { kind: 'ignored' };
     }
 
+    // 启动期 hold/release 闸门：按 botId 独立桶等待宿主 Loader 完成组装再放行普通消息（交互回调绝不阻塞）
+    let activeEntry = entry;
+    if (this.startupGate.isHolding) {
+      const gate = await this.startupGate.waitForRelease(botId);
+      if (this.disposed || gate === 'disposed') {
+        // 与函数入口 disposed 分支保持一致：让流给上游 next()，不吞掉消息
+        return await next();
+      }
+      if (gate === 'overflow') {
+        return { kind: 'ignored', reason: 'startup-queue-overflow' };
+      }
+      // 等待结束后重新读取最新 runtime，防止启动期间热重载替换后误派发给已销毁旧实例
+      const liveEntry = this.runtimes.get(botId);
+      if (!liveEntry) return await next();
+      activeEntry = liveEntry;
+    }
+
     try {
-      const envObj = fromImMessageEvent(event, entry.runtime.label);
-      const res = await entry.runtime.handleEnvelope(envObj);
+      const envObj = fromImMessageEvent(event, activeEntry.runtime.label);
+      const res = await activeEntry.runtime.handleEnvelope(envObj);
       if (!res.handled) return await next();
       return { kind: 'handled', by: 'im-qqbot' };
     } catch (err) {
@@ -409,6 +436,16 @@ class RootImBridgeCoordinator {
     const botId = normalizeSatoriBotId(rawBotId) || rawBotId;
     const entry = this.runtimes.get(botId);
     if (!entry) return;
+    const buttonId = String(event.id);
+    // 严格隔离红线：非本插件前缀按钮绝不响应（含启动闸门期间，避免劫持宿主或其他插件的一次性回调通道）
+    if (!OfficialButtonRegistry.isOurs(buttonId)) return;
+    // 🔴 启动闸门豁免交互回调：飞书/TG/Discord 有 1.5s~3s 回调硬超时，严禁扣留排队，直接秒回 Toast
+    if (this.startupGate.isHolding) {
+      try {
+        void Promise.resolve(event.raw?.respond?.({ toast: { type: 'info', content: '机器人正在启动，请稍后再试' } })).catch(() => {});
+      } catch { /* ignore */ }
+      return;
+    }
     const refEventId = (() => {
       const r = event.raw?.referrer as { event_id?: unknown; header?: { event_id?: unknown }; token?: unknown } | undefined;
       const cand = r?.event_id ?? r?.header?.event_id ?? r?.token;
@@ -451,6 +488,15 @@ class RootImBridgeCoordinator {
     const botId = normalizeSatoriBotId(rawBotId) || rawBotId;
     const entry = this.runtimes.get(botId);
     if (!entry) return;
+    // 严格隔离红线：非本插件前缀按钮绝不响应
+    if (!OfficialButtonRegistry.isOurs(String(btn.id))) return;
+    // 🔴 启动闸门豁免交互回调：直接秒回 Toast，绝不触发平台回调超时
+    if (this.startupGate.isHolding) {
+      try {
+        void Promise.resolve(btn.respond?.({ toast: { type: 'info', content: '机器人正在启动，请稍后再试' } })).catch(() => {});
+      } catch { /* ignore */ }
+      return;
+    }
     const chatId = String(btn.chat?.id ?? btn.message?.chat?.id ?? '').trim();
     if (!chatId) return;
     const chatKey = `${botId}|${chatId}`;
@@ -535,13 +581,17 @@ class RootImBridgeCoordinator {
       if (typeof offCoreBtn === 'function') this.disposers.push(offCoreBtn);
     }
 
-    // 对齐 dsh-im 释放闸门：loader.await() 完成后、dsh-im 的 setTimeout(..., 0) 之前重新置顶！
+    // 对齐 dsh-im 释放闸门：loader.await() 完成后先 rePrepend 置顶；启用启动闸门时再于下一个宏任务放行暂存消息
     const loader = this.root.get?.('loader') as { await?: () => Promise<unknown> } | undefined;
     if (loader && typeof loader.await === 'function') {
-      void loader.await().then(
-        () => { this.rePrepend(); },
-        () => { this.rePrepend(); },
-      );
+      if (this.startupHoldRequested) {
+        this.startupGate.armWithLoader(loader, () => { this.rePrepend(); });
+      } else {
+        void loader.await().then(
+          () => { this.rePrepend(); },
+          () => { this.rePrepend(); },
+        );
+      }
     } else {
       const t = setTimeout(() => { this.rePrepend(); }, 0);
       t.unref?.();
@@ -559,6 +609,9 @@ class RootImBridgeCoordinator {
     const env = opts.env ?? process.env;
     const discoverOnly = String(env.DSH_QQBOT_IM_DISCOVER ?? '').trim() === '1';
     const rawClaims = parseOfficialImClaims(baseConfig, env, opts.claimsOverride, opts.ownedByInstance === true);
+    if (opts.holdUntilLoaderSettled === true) {
+      this.startupHoldRequested = true;
+    }
     const qqAppIds = new Set<string>(
       (opts.activeQqAppIds ?? (baseConfig.appId ? [baseConfig.appId] : []))
         .map((x) => String(x ?? '').trim())
@@ -710,6 +763,7 @@ class RootImBridgeCoordinator {
   public async disposeAll(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    this.startupGate.dispose();
     coordinatorsByRoot.delete(this.root as object);
     try { this.offImMessage?.(); } catch { /* ignore */ }
     this.offImMessage = undefined;

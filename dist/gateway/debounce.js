@@ -489,7 +489,9 @@ onControl) {
                     const effBusyMode = modeOverride?.mode === 'interject' || modeOverride?.mode === 'queue'
                         ? modeOverride.mode
                         : busySendModeOf(config);
-                    if (effBusyMode === 'interject' && !allSilentOnly && !w.silentRequeued && !peerFlushTail.has(key)) {
+                    const isBusyRecRetired = typeof manager.isSessionRetired === 'function'
+                        && manager.isSessionRetired(String(busyRec.sessionId ?? ''));
+                    if (effBusyMode === 'interject' && !allSilentOnly && !w.silentRequeued && !peerFlushTail.has(key) && !isBusyRecRetired) {
                         // ★ 2026-12-18 主人定：主人在场不限制插话 —— 面板租约回合也不再把含群友消息的批次挡在插话之外
                         //   （群友消息不升级回合归属，见下方「仅主人发言才升级 turnSenderId」）。
                         const _aggCfg = config.imageAggregate;
@@ -616,8 +618,23 @@ onControl) {
             : undefined;
         dbg(`flush key=${key} n=${entries.length} sorted-order=[${entries.map(e => JSON.stringify(String(e.msg.content ?? '').slice(0, 24))).join(',')}] hasMention=${hasMention}`);
         const genAtFlush = peerResetGen.get(key) ?? 0;
-        await runPeerFlushSerial(key, async () => {
+        const flushScope = kind === 'group' ? 'group' : 'c2c';
+        const flushPeerId = peerOfMessage(trigger.msg).peerId;
+        const lifecycleGenAtFlush = typeof manager.getLifecycleGen === 'function'
+            ? manager.getLifecycleGen(flushScope, flushPeerId)
+            : undefined;
+        const isFlushStale = () => {
             if (disposed || (peerResetGen.get(key) ?? 0) !== genAtFlush)
+                return true;
+            if (lifecycleGenAtFlush !== undefined && typeof manager.isSessionCurrent === 'function') {
+                if (!manager.isSessionCurrent(flushScope, flushPeerId, lifecycleGenAtFlush)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        await runPeerFlushSerial(key, async () => {
+            if (isFlushStale())
                 return;
             // ★ 2026-12-18（PR #155 复审）：全静默批次在取得执行权后、以及慢速附件下载完成后都复查回合忙态，
             //   若期间前序批次或 Web 直发启动了回合（turnActive / turnDispatched），将静默批次重新放回队头等待回合结束，
@@ -892,8 +909,16 @@ onControl) {
                         if (curDownloads.length > 0)
                             state.downloadedFiles = curDownloads;
                     }
-                    if (disposed || (peerResetGen.get(key) ?? 0) !== genAtFlush)
+                    if (isFlushStale()) {
+                        // 丢弃过期群批次前撤销本批提前占用的冷却，避免未派发批次白白消耗 freeIntervalSec
+                        try {
+                            const rb = state.qqCooldownRollback;
+                            rb?.restore?.();
+                            state.qqCooldownRollback = undefined;
+                        }
+                        catch { /* ignore */ }
                         return;
+                    }
                     if (requeueSilentIfBusy())
                         return;
                     logger.debug(`[debounce] flush(group ${gid}) 窗口${entries.length}条/store${storeHist.length}条 → handleInbound`);
@@ -933,7 +958,7 @@ onControl) {
                         if (disposed)
                             return;
                     }
-                    if (disposed || (peerResetGen.get(key) ?? 0) !== genAtFlush)
+                    if (isFlushStale())
                         return;
                     if (requeueSilentIfBusy())
                         return;

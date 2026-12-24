@@ -488,6 +488,7 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
           claimsOverride: [satoriId],
           ownedByInstance: true,
           activeQqAppIds: [],
+          holdUntilLoaderSettled: true,
         });
         gatewayDispose = async () => {
           const h = officialBridgeHandle;
@@ -665,6 +666,7 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
     try {
       installOfficialImBridge(ctx, agents, resolvedConfig, logger, {
         activeQqAppIds: [],
+        holdUntilLoaderSettled: true,
       });
     } catch (err) {
       logger.warn?.(`[im-bridge] 官方 IM 桥接初始化跳过: ${err instanceof Error ? err.message : String(err)}`);

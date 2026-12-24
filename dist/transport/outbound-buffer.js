@@ -76,9 +76,15 @@ extHook) {
     peers.set(key, queued);
     await previous;
     try {
+        // 队列等待结束后校验截止时间：已过期的短超时提示（如重启中断通知）直接放弃，不阻塞后续回复也不迟发过期提示
+        if (extHook?.deadlineAtMs !== undefined && Date.now() > extHook.deadlineAtMs)
+            return;
         // 连续两批消息之间沿用发送间隔
-        if (previous)
+        if (previous) {
             await new Promise((resolve) => setTimeout(resolve, 500));
+            if (extHook?.deadlineAtMs !== undefined && Date.now() > extHook.deadlineAtMs)
+                return;
+        }
         await sendRichOutboundNow(bot, target, text, limit, cwd, logError, resolveTarget, chunkTarget, onBlockSent, refLookup, onSendError, extHook);
     }
     finally {

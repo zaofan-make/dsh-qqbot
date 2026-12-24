@@ -22,6 +22,7 @@ import { resetTurnState, markTurnDispatched, TURN_STALE_MS } from './turn-activi
 import { normalizeOwnerList, resolveInterjectOwner, executeInterjectOnRecord, } from './interject-owner.js';
 import { WEB_DIRECT_ACTOR, normalizeOwners, sessionIdOf } from './web-direct.js';
 import { notifyPeerReset } from '../features/pending-silent.js';
+import { SessionLifecycleGate } from './lifecycle-gate.js';
 export { WEB_DIRECT_ACTOR };
 import { rootOf } from '../shared/root-ctx.js';
 import { managersOf } from '../features/session-registry.js';
@@ -217,6 +218,8 @@ export class SessionManager {
     logger;
     sessions = new Map();
     /** 每会话 key 的换代单调代次（用于识别 await dispose/create 期间是否已被并发重建或替换） */
+    /** 会话生命周期门闩（短临界区锁 + 单调 resetGen + 已退役 sessionId 集合，防换档并发串场与重入死锁） */
+    lifecycleGate = new SessionLifecycleGate();
     sessionEpoch = new Map();
     /** 每会话 key 的原地路由写入代次（用于给原地切换与在途分叉建立共同提交顺序，防止迟到分叉覆盖后来的原地切换） */
     routeEpoch = new Map();
@@ -351,6 +354,12 @@ export class SessionManager {
                 ? Number(min) * 60_000
                 : this.config.sessionIdleTimeout;
         }, (key, record) => {
+            if (record.adopted) {
+                // 借用自 Web/外部的活 Agent：闲置回收仅摘除本插件记录，绝不 cancel/dispose 外部正在查看的会话
+                this.logger.info(`detaching idle adopted session (preserving external agent): key=${key}`);
+                this.sessions.delete(key);
+                return;
+            }
             this.logger.info(`evicting idle session: key=${key}`);
             this.sessions.delete(key);
             record.agent.cancel({ kind: 'user' });
@@ -593,6 +602,7 @@ export class SessionManager {
         // QQ 侧 /bot-new 只会回「当前没有活跃会话, 无需开新」, 主人无路可走。
         // 现改为: 轮换 sessionId 直接另起新档(坏档文件原样保留在磁盘, 不删也不修)。
         if (!record) {
+            const prevSid = String(this.currentSessionId(key) ?? '');
             if (presetId) {
                 try {
                     this.modelResolver.setSessionPreset(key, presetId);
@@ -603,6 +613,7 @@ export class SessionManager {
             try {
                 await this.getOrCreate(scope, peerId, fallback?.senderId ?? '', replyTarget, { forceNew: true });
                 this.lastCreateError = '';
+                this.lifecycleGate.bumpResetGen(key, prevSid || undefined);
                 try {
                     notifyPeerReset(this.resolveDataRootSmart(), `${scope}:${peerId}`);
                 }
@@ -964,6 +975,7 @@ export class SessionManager {
         /** 校验是否已失去清理权限（用于失败降级前同步阻断：既含已被替换/原地更新，也含更新分叉已在途） */
         const isSupersededForDispose = () => (this.sessionEpoch.get(key) !== myEpoch
             || isAlreadyReplaced());
+        const wasAdoptedAtForkStart = record.adopted === true;
         const degradeToDispose = async (reason) => {
             // ★ 2026-12-17（Gemini Major #1 + CodeRabbit）：删除/取消/释放之前**同步**校验所有权，
             //   避免异步 observeSession/data.fork/createFromData 失败时误杀已抢先提交的新会话！
@@ -973,11 +985,14 @@ export class SessionManager {
             }
             this.logger.warn(reason);
             this.sessions.delete(key);
-            try {
-                oldAgent.cancel({ kind: 'user' });
+            // 若旧记录是借用自 Web/外部的活 Agent，降级时仅摘除本地记录，绝不取消/释放外部会话
+            if (!wasAdoptedAtForkStart) {
+                try {
+                    oldAgent.cancel({ kind: 'user' });
+                }
+                catch { /* ignore */ }
+                await oldHandle.dispose().catch(() => { });
             }
-            catch { /* ignore */ }
-            await oldHandle.dispose().catch(() => { });
             // ★ 2026-12-06（CodeRabbit 第六轮 Minor）：await dispose 期间若已有新会话重建/换代，
             //   判定为 superseded，绝不把旧请求的偏好写进新会话。
             if (this.sessionEpoch.get(key) !== myEpoch || this.sessions.has(key) || this.currentSessionId(key) !== degradeTargetSid) {
@@ -1075,6 +1090,7 @@ export class SessionManager {
                                 return { status: 'superseded' };
                             }
                             try {
+                                // 保留 mode: 'create' 以兼容 DSH 0.3.0-rc.1~rc.3；0.3.0-rc.4 与 0.4.0 运行时仍接受该项（仅拒绝 'restore'），待 2.1.0 放弃旧版后再移除
                                 created = await this.agents.createFromData(childData, {
                                     mode: 'create',
                                     ...(route ? { agentOptions: this.toAgentOptions(route) } : {}),
@@ -1208,11 +1224,15 @@ export class SessionManager {
         // ★ 2026-11-15（CodeRabbit）：**在 await 之后、替换记录之前**读旧 id。
         const preForkSessionId = String(record.sessionId ?? '');
         const committedOldHandle = record.handle;
+        const committedOldWasAdopted = record.adopted === true;
         record.sessionId = childId;
         record.agent = created.agent;
         record.handle = created;
+        record.adopted = false;
         record.agentPreset = composed.agentPreset;
         record.lastActivity = Date.now();
+        // 推进换档代次并退役旧 sessionId，彻底阻断旧会话迟到写入
+        this.lifecycleGate.bumpResetGen(key, preForkSessionId && preForkSessionId !== childId ? preForkSessionId : undefined);
         // ★ 复审修（反重力 Minor）：建档挪到身份校验通过、记录提交之后（被 superseded 的 fork 不留孤儿记录）
         if (slimPlan && composed.setup && !this.lockSlimSession(childId, slimPlan, composed.agentPreset ?? ''))
             this.rollbackSlim(created.agent);
@@ -1233,9 +1253,12 @@ export class SessionManager {
         });
         // ★ 2026-11-15（群友提的补丁）：新档建好后，把**被取代的旧档**收进「已归档」，
         //   开关 `archiveOnNewSession` 默认开，关掉就恢复原行为。
+        //   若旧档是借用自 Web/外部的活 Agent，严禁传 stopActivity: true（避免群友 /new 强停外部 Web 会话活动）。
         const archiveRequested = Boolean(preForkSessionId && preForkSessionId !== childId && this.config.archiveOnNewSession !== false);
         if (archiveRequested) {
-            void archiveSessionDurably(this.ctx, preForkSessionId, this.logger);
+            void archiveSessionDurably(this.ctx, preForkSessionId, this.logger, {
+                stopActivity: !committedOldWasAdopted,
+            });
         }
         // ★ C4：不继承历史的新会话换代时，清掉属于旧会话的压缩登记与摘要残留
         if (!inheritedHistory && preForkSessionId) {
@@ -1634,7 +1657,13 @@ export class SessionManager {
                 this.modelResolver.clearSessionCfg(key);
             }
         }
-        const existing = this.sessions.get(key);
+        let existing = this.sessions.get(key);
+        if (existing?.adopted && this.agents.get(existing.sessionId) !== existing.agent) {
+            // 被借用的外部/Web Agent 已被外部关闭或替换：丢弃僵尸记录，走下方干净恢复/重建
+            this.logger.info(`getOrCreate: adopted external agent no longer live, detaching stale record key=${key} sessionId=${existing.sessionId}`);
+            this.sessions.delete(key);
+            existing = undefined;
+        }
         if (existing) {
             existing.replyTarget = replyTarget;
             existing.lastActivity = Date.now();
@@ -1712,6 +1741,7 @@ export class SessionManager {
             };
         };
         const live = this.agents.get(sessionId);
+        const isAdopted = Boolean(live);
         if (live) {
             agent = live;
             this.logger.info(`reusing live agent: key=${key}`);
@@ -1824,6 +1854,7 @@ export class SessionManager {
             sessionId,
             agent,
             handle: handle ?? { agent, dispose: async () => { } },
+            adopted: isAdopted,
             replyTarget,
             scope,
             peerId,
@@ -4755,8 +4786,31 @@ export class SessionManager {
             return false;
         }
     }
+    /** 读取当前会话键的换档/重置代次（O(1) 同步无锁，供 inbound/debounce 乐观校验） */
+    getLifecycleGen(scope, peerId) {
+        return this.lifecycleGate.getResetGen(this.sessionKey(scope, peerId));
+    }
+    /** 判断某个 sessionId 是否已被换档/重置退役 */
+    isSessionRetired(sessionId) {
+        return this.lifecycleGate.isRetired(sessionId);
+    }
+    /** 乐观校验：确认自 expectedGen 以来未发生换档/重置且 sessionId 未退役 */
+    isSessionCurrent(scope, peerId, expectedGen, sessionId) {
+        return this.lifecycleGate.isCurrent(this.sessionKey(scope, peerId), expectedGen, sessionId);
+    }
     async remove(scope, peerId) {
         const key = this.sessionKey(scope, peerId);
+        const prevSid = String(this.sessions.get(key)?.sessionId ?? this.currentSessionId(key) ?? '');
+        // 同步推进 sessionEpoch 与 lifecycleGate：确保在途 getOrCreate 恢复旧档时命中过期守卫，绝不覆盖新随机 ID
+        this.bumpEpoch(key);
+        this.lifecycleGate.bumpResetGen(key, prevSid || undefined);
+        // 重置时必须持久化一个全新的随机 sessionId：若仅 clearSessionId，下次入站会按默认公式
+        // 重新派生出刚被退役的 prevSid，导致后续消息全部被 isSessionRetired 永久拒收！
+        const nextFreshSid = SessionId(randomUUID());
+        try {
+            this.modelResolver.setSessionId(key, nextFreshSid);
+        }
+        catch { /* ignore */ }
         // 无论当前内存是否已有活跃会话，重置命令都应清理本会话的静默暂存与未派发防抖窗
         try {
             notifyPeerReset(this.resolveDataRootSmart(), `${scope}:${peerId}`);
@@ -4770,16 +4824,17 @@ export class SessionManager {
         if (!record)
             return;
         this.sessions.delete(key);
-        this.modelResolver.clearSessionId(key);
         try {
             const drRm = this.resolveDataRootSmart();
             if (drRm && record.sessionId)
                 clearSessionCompactArtifacts(drRm, key, String(record.sessionId));
         }
         catch { /* ignore */ }
-        record.agent.cancel({ kind: 'user' });
-        await record.handle.dispose().catch(() => { });
-        this.logger.info(`session removed: key=${key}`);
+        if (!record.adopted) {
+            record.agent.cancel({ kind: 'user' });
+            await record.handle.dispose().catch(() => { });
+        }
+        this.logger.info(`session removed: key=${key} next=${nextFreshSid}${record.adopted ? ' (adopted detached)' : ''}`);
     }
     async disposeAll() {
         // ★★ 4.2（第三版修正）：**先置拆卸标志**（在途流程据此提前退出，不再重挂）
@@ -4798,15 +4853,17 @@ export class SessionManager {
         this.webDirectTurnSessions.clear();
         this.seenWebDirectMsgKeys.clear();
         this.busySendModeOverrides.clear();
+        this.lifecycleGate.clear();
         // ⚠️ **不要**复位 __rulesMounted —— 见 `disposed` 注释：复位会让在途入站重挂已拆实例的监听器。
         this.evictor.dispose();
         const records = [...this.sessions.values()];
         this.sessions.clear();
-        for (const record of records) {
+        const owned = records.filter((r) => !r.adopted);
+        for (const record of owned) {
             record.agent.cancel({ kind: 'user' });
         }
-        await Promise.allSettled(records.map((r) => r.handle.dispose()));
-        this.logger.info(`all sessions disposed (count=${records.length})`);
+        await Promise.allSettled(owned.map((r) => r.handle.dispose()));
+        this.logger.info(`all sessions disposed (count=${records.length}, owned=${owned.length}, adopted=${records.length - owned.length})`);
     }
     get size() {
         return this.sessions.size;

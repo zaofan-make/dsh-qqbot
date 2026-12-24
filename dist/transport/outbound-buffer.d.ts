@@ -125,6 +125,8 @@ export interface OutboundExtHook {
     appendSilent?: (text: string) => unknown;
     /** 发送实例的表情包目录（按实例隔离每轮上限 perTurnMax 与库图判定，防止多账号回退到进程首个闸门） */
     stickerDataDir?: string;
+    /** 可选发送截止时间戳（epoch ms）：若在目标串行队列排队结束后已过期，直接跳过本次发送（用于重启中断短超时提示） */
+    deadlineAtMs?: number;
 }
 export declare function sendRichOutbound(bot: QQBotSender, target: ReplyTarget, text: string, limit: number, cwd: string | undefined, logError?: (msg: string) => void, resolveTarget?: () => ReplyTarget, 
 /** 逐文本块目标(2026-09-10 主人定 passive 收尾): 传 (块序号i, 总块数total)=>ReplyTarget,

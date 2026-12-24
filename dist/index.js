@@ -506,6 +506,7 @@ export async function apply(ctx, config) {
                     claimsOverride: [satoriId],
                     ownedByInstance: true,
                     activeQqAppIds: [],
+                    holdUntilLoaderSettled: true,
                 });
                 gatewayDispose = async () => {
                     const h = officialBridgeHandle;
@@ -710,6 +711,7 @@ export async function apply(ctx, config) {
         try {
             installOfficialImBridge(ctx, agents, resolvedConfig, logger, {
                 activeQqAppIds: [],
+                holdUntilLoaderSettled: true,
             });
         }
         catch (err) {

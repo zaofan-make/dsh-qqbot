@@ -10,9 +10,13 @@ export interface RawSessionEvent {
     type: string;
     data: Record<string, unknown>;
 }
-/** turn/end 事件的 reason 结构（兼容 error/failure/顶层 message 三种形态） */
+/** turn/end 事件的 reason 结构（兼容 error/failure/顶层 message 与 aborted.reason.kind='disposed'） */
 export interface TurnEndReason {
     kind?: string;
+    reason?: {
+        kind?: string;
+        message?: string;
+    };
     error?: {
         message?: string;
         code?: string;
@@ -94,6 +98,11 @@ export type OutboundEvent = ChunkEvent | MessageEvent | ToolCallEvent | ToolResu
  * 未知类型或缺失关键字段时返回 undefined，由调用方直接跳过。
  */
 export declare function parseEvent(raw: RawSessionEvent): OutboundEvent | undefined;
+/**
+ * 判断 turn/end 是否由宿主重启或插件卸载中断（区别于用户主动 /stop 取消）。
+ * 对齐 DSH 官方 IM `activity.ts`：`reason.kind === 'aborted' && reason.reason?.kind === 'disposed'`。
+ */
+export declare function isDisposedTurnEnd(reason: TurnEndReason | undefined): boolean;
 /**
  * 从 turn/end reason 提取错误信息
  *

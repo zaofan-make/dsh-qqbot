@@ -62,11 +62,11 @@ export interface DshAgentRegistry {
     agentOptions?: { provider?: string; model?: string };
     setup?: AgentSetup;
   }): Promise<DshAgentHandle>;
-  /** DSH 0.3：基于已获取的 SessionData（如 data.fork() 产物）创建 agent */
+  /** DSH 0.3 / 0.4：基于已获取的 SessionData（如 data.fork() 产物）创建 agent（0.3.0-rc.4+ 可省略 mode，但仍兼容 mode:'create'） */
   createFromData?(
     data: unknown,
-    options: {
-      mode: 'create' | 'restore';
+    options?: {
+      mode?: 'create' | 'restore';
       agentOptions?: { provider?: string; model?: string };
       setup?: AgentSetup;
     },
@@ -172,6 +172,12 @@ export interface SessionRecord {
    * 回合结束（turn/end）时由 outbound 清零。
    */
   interjectSeq?: number;
+  /**
+   * true = 借用宿主/Web 端已在线的 Agent（未由本插件新建句柄）。
+   * 闲置回收与插件卸载时仅解绑本地记录，绝不 cancel/dispose 外部正在使用的会话；
+   * 下次复用前会核对 `agents.get(sessionId) === record.agent`，防止向已被 Web 端关闭的僵尸 Agent 投递。
+   */
+  adopted?: boolean;
   /** setup 收到的 agent ctx(工具自愈用；setup 竞态失败时可能缺) */
   agentCtx?: unknown;
   /** 通道工具是否已确认装载(自愈幂等标记) */

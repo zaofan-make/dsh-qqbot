@@ -430,6 +430,10 @@ export class ClaimedBotRuntime {
             }
           }
           result = await this.pipeline.dispatch(env, state);
+          // 崩溃遗留 pending 与外层超时提示均不锁死 seenMessages，释放后后续重投仍受 CommandReceiptStore 幂等保护
+          if (result.reason?.endsWith('-pending') || result.reason === 'command:new-timeout') {
+            this.unmarkSeen(env.messageId);
+          }
         } catch (err) {
           // 仅在副作用确定未提交且非不确定投递错误时撤回去重；不确定投递视为可能已提交，保留去重防双发
           if (!state.committed && !isUncertainNetworkError(err)) {

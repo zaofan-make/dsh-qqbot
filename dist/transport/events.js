@@ -78,6 +78,15 @@ export function parseEvent(raw) {
     }
 }
 /**
+ * 判断 turn/end 是否由宿主重启或插件卸载中断（区别于用户主动 /stop 取消）。
+ * 对齐 DSH 官方 IM `activity.ts`：`reason.kind === 'aborted' && reason.reason?.kind === 'disposed'`。
+ */
+export function isDisposedTurnEnd(reason) {
+    if (!reason)
+        return false;
+    return reason.kind === 'aborted' && reason.reason?.kind === 'disposed';
+}
+/**
  * 从 turn/end reason 提取错误信息
  *
  * 兼容三种形态：error（新格式）、failure（旧格式）、顶层 message/code（最旧格式）。

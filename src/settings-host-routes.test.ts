@@ -295,4 +295,74 @@ describe('QQBot settings host routes', () => {
     });
     expect(corruptMask.status).toBe(409);
   });
+
+  it('resolves workspace main directory across DSH 0.4.0 environments and legacy 0.2/0.3 record.path', async () => {
+    const { resolveWorkspacePathFromRegistry } = await import('../settings-host.js');
+
+    // DSH 0.4.0：WorkspaceEntity 公开 sessionIds + defaultEnvironmentId，无 record.path
+    const regV04 = {
+      list: () => [
+        { id: 'ws-1', sessionIds: ['sid-aaa', 'sid-bbb'], defaultEnvironmentId: 'env-1' },
+      ],
+      environments: {
+        mainDirectory: (envId: string) => (envId === 'env-1' ? 'D:\\work\\my-project-v4' : undefined),
+      },
+    };
+    expect(resolveWorkspacePathFromRegistry(regV04, new Set(['sid-bbb']))).toBe('D:\\work\\my-project-v4');
+
+    // DSH 0.4.0 过渡形态：defaultEnvironmentId 挂在 record 上
+    const regV04Record = {
+      list: () => [
+        { id: 'ws-2', record: { sessionIds: ['sid-ccc'], defaultEnvironmentId: 'env-2' } },
+      ],
+      environments: {
+        mainDirectory: (envId: string) => (envId === 'env-2' ? '/srv/ws-two' : undefined),
+      },
+    };
+    expect(resolveWorkspacePathFromRegistry(regV04Record, new Set(['sid-ccc']))).toBe('/srv/ws-two');
+
+    // DSH 0.4.0：WorkspaceEntity.accounts() 命中未进索引的磁盘会话（即使 sessionIds 返回 []）
+    const regV04Accounts = {
+      list: () => [
+        {
+          id: 'ws-acc',
+          sessionIds: [],
+          accounts: (sid: string) => sid === 'sid-unindexed',
+          defaultEnvironmentId: 'env-acc',
+        },
+      ],
+      environments: {
+        mainDirectory: (envId: string) => (envId === 'env-acc' ? 'D:\\work\\unindexed-ws' : undefined),
+      },
+    };
+    expect(resolveWorkspacePathFromRegistry(regV04Accounts, new Set(['sid-unindexed']))).toBe('D:\\work\\unindexed-ws');
+
+    // DSH 0.4.0：mainDirectory 对异常 envId 抛错时安全回退到 record.path
+    const regV04Throw = {
+      list: () => [
+        {
+          id: 'ws-throw',
+          sessionIds: ['sid-throw'],
+          defaultEnvironmentId: 'env-broken',
+          record: { path: 'D:\\fallback\\legacy-path' },
+        },
+      ],
+      environments: {
+        mainDirectory: () => { throw new Error('unknown env'); },
+      },
+    };
+    expect(resolveWorkspacePathFromRegistry(regV04Throw, new Set(['sid-throw']))).toBe('D:\\fallback\\legacy-path');
+
+    // DSH 0.2.2 / 0.3.x 旧宿主：record.sessionIds + record.path
+    const regLegacy = {
+      list: () => [
+        { id: 'ws-old', record: { sessionIds: ['sid-old'], path: 'D:\\legacy\\proj-a' } },
+      ],
+    };
+    expect(resolveWorkspacePathFromRegistry(regLegacy, new Set(['sid-old']))).toBe('D:\\legacy\\proj-a');
+
+    // 未命中或空输入返回空串
+    expect(resolveWorkspacePathFromRegistry(regV04, new Set(['sid-missing']))).toBe('');
+    expect(resolveWorkspacePathFromRegistry(null, new Set(['sid-aaa']))).toBe('');
+  });
 });

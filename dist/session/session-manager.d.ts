@@ -1,5 +1,6 @@
 import { type InterjectOptions } from './interject-owner.js';
 import { WEB_DIRECT_ACTOR } from './web-direct.js';
+import { SessionLifecycleGate } from './lifecycle-gate.js';
 export { WEB_DIRECT_ACTOR };
 /** 繁忙时新消息策略：queue = 排队等本回合结束（专注）；interject = 插进当前回合下一步（边聊边干） */
 export type BusySendMode = 'queue' | 'interject';
@@ -39,6 +40,8 @@ export declare class SessionManager {
     private readonly logger;
     private sessions;
     /** 每会话 key 的换代单调代次（用于识别 await dispose/create 期间是否已被并发重建或替换） */
+    /** 会话生命周期门闩（短临界区锁 + 单调 resetGen + 已退役 sessionId 集合，防换档并发串场与重入死锁） */
+    readonly lifecycleGate: SessionLifecycleGate;
     private readonly sessionEpoch;
     /** 每会话 key 的原地路由写入代次（用于给原地切换与在途分叉建立共同提交顺序，防止迟到分叉覆盖后来的原地切换） */
     private readonly routeEpoch;
@@ -575,6 +578,12 @@ export declare class SessionManager {
      *     才将当前回合 `turnSenderId` 绑定为对应主人 openid（不改动 `panelTurnAuthorized`）。
      */
     interjectToPeer(scope: ChatScope, peerId: string, text: string, sourceKind?: string, opts?: InterjectOptions): Promise<boolean>;
+    /** 读取当前会话键的换档/重置代次（O(1) 同步无锁，供 inbound/debounce 乐观校验） */
+    getLifecycleGen(scope: ChatScope, peerId: string): number;
+    /** 判断某个 sessionId 是否已被换档/重置退役 */
+    isSessionRetired(sessionId: string | undefined): boolean;
+    /** 乐观校验：确认自 expectedGen 以来未发生换档/重置且 sessionId 未退役 */
+    isSessionCurrent(scope: ChatScope, peerId: string, expectedGen: number, sessionId?: string): boolean;
     remove(scope: ChatScope, peerId: string): Promise<void>;
     disposeAll(): Promise<void>;
     get size(): number;

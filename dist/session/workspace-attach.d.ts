@@ -30,7 +30,9 @@ export declare function workspaceAttachState(): {
  *
  * @returns true = 本次真的加进去了
  */
-export declare function archiveSessionDurably(ctx: Context, sessionId: string, logger: Logger): Promise<boolean>;
+export declare function archiveSessionDurably(ctx: Context, sessionId: string, logger: Logger, opts?: {
+    stopActivity?: boolean;
+}): Promise<boolean>;
 /**
  * 会话可用性总入口: 挂到工作区 + 保证不在归档里(两者都幂等 + fail-soft)。
  * SessionManager.getOrCreate **创建/恢复**会话后调用, fire-and-forget 不阻塞主链。

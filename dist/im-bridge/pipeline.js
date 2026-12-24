@@ -1,6 +1,7 @@
 import { existsSync, statSync } from 'node:fs';
 import { extname, isAbsolute } from 'node:path';
 import { dataRootOf, stickerDirOf } from '../gateway/data-root.js';
+import { getCommandReceiptStore } from '../commands/command-receipts.js';
 import { debounceLayer, injectSynthetic } from '../gateway/debounce.js';
 import { computeWakeBusy } from '../gateway/middleware-setup.js';
 import { buildCommandList } from '../commands/index.js';
@@ -545,23 +546,58 @@ export function createOfficialImPipeline(opts) {
                     outcome = { handled: true, reason: 'command:status' };
                     return;
                 }
-                // 9c. /new（无参）：为当前聊天开新会话，并清理冷会话暂存队列
+                // 9c. /new（无参）：为当前聊天开新会话，并接入命令幂等回执防平台 webhook 重投二次开档
                 if (name === 'new' && !rawInput) {
-                    const newOut = await manager.startNewSession(env.scope, env.peerId, false, undefined, { replyTarget, senderId: env.senderId });
-                    if (newOut === 'failed') {
-                        await sender.sendMarkdown(replyTarget, `❌ 开启新会话失败：${manager.lastCreateError || '请稍后重试'}`);
-                        outcome = { handled: true, reason: 'command:new-failed' };
+                    const eventId = String(env.messageId ?? '').trim();
+                    const receiptKey = eventId
+                        ? `${satoriId}|${env.scope}:${env.peerId}|new|${eventId}`
+                        : undefined;
+                    const receiptStore = getCommandReceiptStore(dataRootOf(config));
+                    let finalReason = 'command:new';
+                    let committedOk = false;
+                    const newTimeoutMs = Math.max(1000, Number(process.env.QQBOT_FORK_TIMEOUT_MS) || 25_000);
+                    // 将超时赛跑放在 receiptStore.run 外层：超时只结束前台等待，后台任务继续持有 inflight，
+                    // 迟到成功后仍落盘 done 回执；此时 runner 放开 command:new-timeout 去重也绝不会二次开档
+                    const runPromise = receiptStore.run(receiptKey, async () => {
+                        const newOut = await manager.startNewSession(env.scope, env.peerId, false, undefined, { replyTarget, senderId: env.senderId });
+                        if (newOut === 'failed') {
+                            finalReason = 'command:new-failed';
+                            return `❌ 开启新会话失败：${manager.lastCreateError || '请稍后重试'}`;
+                        }
+                        if (newOut === 'superseded') {
+                            finalReason = 'command:new-superseded';
+                            return '⚠️ 已有更新的会话重置请求正在执行，本次 `/new` 已被取代，请稍候查看 `/status`。';
+                        }
+                        committedOk = true;
+                        const nextSid = manager.getActiveSessionId(env.scope, env.peerId) ?? '';
+                        return `已为当前${pLabel}${env.scope === 'c2c' ? '私聊' : '群聊'}开启全新会话${nextSid ? `（\`${nextSid}\`）` : ''}。\n其他群/私聊与官方会话均不受影响。`;
+                    }, { shouldCommit: (text) => text.startsWith('已为当前') });
+                    void runPromise.catch(() => { });
+                    let timer;
+                    const raced = await Promise.race([
+                        runPromise,
+                        new Promise((resolve) => {
+                            timer = setTimeout(() => resolve('timeout'), newTimeoutMs);
+                            timer.unref?.();
+                        }),
+                    ]).finally(() => {
+                        if (timer !== undefined)
+                            clearTimeout(timer);
+                    });
+                    if (raced === 'timeout') {
+                        await sender.sendMarkdown(replyTarget, '开新会话等待超时（宿主可能卡住；若后台稍后完成仍可能生效，请稍候发 `/status` 确认或直接重试）。');
+                        outcome = { handled: true, reason: 'command:new-timeout' };
                         return;
                     }
-                    if (newOut === 'superseded') {
-                        await sender.sendMarkdown(replyTarget, '⚠️ 已有更新的会话重置请求正在执行，本次 `/new` 已被取代，请稍候查看 `/status`。');
-                        outcome = { handled: true, reason: 'command:new-superseded' };
-                        return;
+                    const { reply, replayed, pending } = raced;
+                    if (committedOk || (replayed && !pending && reply.startsWith('已为当前'))) {
+                        state.committed = true;
                     }
-                    state.committed = true;
-                    const nextSid = manager.getActiveSessionId(env.scope, env.peerId) ?? '';
-                    await sender.sendMarkdown(replyTarget, `已为当前${pLabel}${env.scope === 'c2c' ? '私聊' : '群聊'}开启全新会话${nextSid ? `（\`${nextSid}\`）` : ''}。\n其他群/私聊与官方会话均不受影响。`);
-                    outcome = { handled: true, reason: 'command:new' };
+                    await sender.sendMarkdown(replyTarget, reply);
+                    outcome = {
+                        handled: true,
+                        reason: pending ? 'command:new-pending' : (replayed ? 'command:new-replayed' : finalReason),
+                    };
                     return;
                 }
                 // 9d. /stop / /bot-stop：中止当前生成回合（仅当回合活跃/在途时才调 cancel）
@@ -702,9 +738,13 @@ export function createOfficialImPipeline(opts) {
                     }
                     handlerArg.caps = capsForCmd;
                 }
+                let isCmdPending = false;
                 try {
                     const result = await cmd.handler(handlerArg);
-                    state.committed = true;
+                    isCmdPending = Boolean(handlerArg.state?.qqCommandPending);
+                    if (!isCmdPending) {
+                        state.committed = true;
+                    }
                     // 会话重置成功（startNewSession 返回 forked/rotated 或 manager.remove）已由 SessionManager 结构化触发 notifyPeerReset，
                     // 失败 / 找不到人格 / 超时 / 被取代均不会误清静默暂存与防抖窗口。
                     try {
@@ -725,7 +765,7 @@ export function createOfficialImPipeline(opts) {
                     }
                     catch { /* ignore */ }
                 }
-                outcome = { handled: true, reason: `command:${name}` };
+                outcome = { handled: true, reason: isCmdPending ? `command:${name}-pending` : `command:${name}` };
             },
             // 10. 冷却调度（群聊 freeIntervalSec/mentionIntervalSec + 私聊 directIntervalSec；带未回复自动回滚 qqCooldownRollback）
             async (c, next) => {
