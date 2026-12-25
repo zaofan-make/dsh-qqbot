@@ -68,6 +68,8 @@ export function compactLedgerLines(raw: string): string {
       if ((o.ts as number) >= ((next.ts as number) || 0)) next.ts = o.ts;
       if (typeof o.name === 'string' && o.name) next.name = o.name;
       if (typeof o.unionGroupId === 'string' && o.unionGroupId) next.unionGroupId = o.unionGroupId;
+      if (o.isThread === true) next.isThread = true;
+      if (typeof o.parentId === 'string' && o.parentId) next.parentId = o.parentId;
       if (typeof o.leftAt === 'number') {
         next.leftAt = o.leftAt;
       } else if (o.leftCleared === true || !isLifecycleOnly) {
@@ -143,6 +145,10 @@ export interface KnownChatLine {
   name?: string;
   /** 跨 AppID 同群标识（2026-11-16 官方新增 union_group_openid） */
   unionGroupId?: string;
+  /** true = 话题线程子聊天（DSH 0.4 Thread-as-Chat，默认不占启动预热配额） */
+  isThread?: boolean;
+  /** 话题所属父群/父频道 ID */
+  parentId?: string;
   /** 退群/删好友时间戳（GROUP_DEL_ROBOT / FRIEND_DEL）；收到新消息或 GROUP_ADD_ROBOT 时清除 */
   leftAt?: number;
   /** 显式清除 leftAt（重新入群） */
@@ -692,6 +698,8 @@ export function chatLedgerRecorder(dataDir: string) {
         senderId?: string;
         senderName?: string;
         groupOpenid?: string;
+        isThread?: boolean;
+        parentPeerId?: string;
         raw?: { union_group_openid?: string; author?: { avatar?: string } };
       };
       const now = Date.now();
@@ -703,6 +711,10 @@ export function chatLedgerRecorder(dataDir: string) {
       const avatar = typeof msg.raw?.author?.avatar === 'string' && msg.raw.author.avatar.trim()
         ? msg.raw.author.avatar.trim()
         : undefined;
+      const isThread = msg.isThread === true;
+      const parentId = isThread && typeof msg.parentPeerId === 'string' && msg.parentPeerId.trim()
+        ? msg.parentPeerId.trim()
+        : undefined;
       const gid = msg.groupOpenid || (msg.kind === 'group' ? msg.peerId : undefined);
       if (msg.kind === 'group' && gid) {
         appendLedger(dataDir, {
@@ -711,6 +723,8 @@ export function chatLedgerRecorder(dataDir: string) {
           id: gid,
           name: cleanChatName || cleanName,
           ...(unionGroupId ? { unionGroupId } : {}),
+          ...(isThread ? { isThread: true } : {}),
+          ...(parentId ? { parentId } : {}),
         });
         // 群成员兜底名单(官方成员列表未开放): 每个发言者都记, 禁言面板按群聚合可"选人"
         if (msg.senderId) {

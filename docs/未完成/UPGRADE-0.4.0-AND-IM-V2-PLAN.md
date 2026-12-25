@@ -159,8 +159,9 @@
 - [x] **跨平台卡片原地更新 + 扩展卡片 API + DSH 0.4.0 示例工作区适配（PR #170，`290b6ba4`）**：`OfficialImSender` LRU 卡片句柄托管、per-card 串行编辑、`/preset` / `/model` / 审批 / 提问 4 套卡片原地翻页与终态定格、`env.sendCard` / `env.updateCard` / `ctx.updateCurrentCard`，以及 `session_create` / `sessions_list` / `会话列表` 0.4.0 `WorkspaceEntity` v3 适配
 - [x] **`gain_qq_tools` 跨重启持久化 + 列表状态与参数提示（PR #171，`473be789`）** + **官方 IM `BotplayController` 全接线与跨平台点击人真名解析（`46501447` / `e04d2f05`）**
 - [x] **Phase 2 · PR-2.1-Clean（PR #172，`76e101b2`）**：声明 `engines.dsh: >=0.4.0-alpha.1`，清理 `0.2`/`0.3` 历史兼容层，并同步 `0.4.0-alpha.1` `send_message` 契约与工具快照
-- [x] **Phase 2 · PR-C2（两阶段持久化投递日志 `delivery-journal`）**：新增 `src/session/delivery-journal.ts`，接入 `inbound.ts` / `session-manager.ts` / `bootstrap.ts` / `im-bridge`，支持确定性 `qqbot-<sha256>` 消息 ID、`ctx.sessions.flush` 落盘确认、`sessionPersistence` `agent/inbox/spliced` 启动去重、2 分钟防诈尸 TTL 与 fail-closed 保护
-- [ ] **Phase 2 · PR-D（Thread-as-Chat + `im/reaction`）→ PR-E（`im/select` / `im/check` / 飞书 `<form>`）→ 发版 `@zaofan/dsh-qqbot@2.1.0`**（进行中）
+- [x] **Phase 2 · PR-C2（PR #173，`a85f0165`）**：两阶段持久化投递日志 `delivery-journal`（确定性 `qqbot-<sha256>` ID、Cordis `.get()` 服务查找、`ctx.sessions.flush`、`sessionPersistence` 查重、2 分钟防诈尸 TTL、跨账号隔离与访问策略校验）
+- [x] **Phase 2 · PR-D（Thread-as-Chat 话题线程 + `im/reaction` 表情回应）**：支持 `isolated` 话题会话与父群 4 链继承（准入/群规/贴纸禁群/冷却、父群成员与群名解析、`known-chats.jsonl` `isThread` 排除出预热配额、`[当前会话]` 话题标注 + `openThreadChat()`），以及 `im/reaction` 能力探测、安全过滤、扩展被动透传（`IM_REACTION`）与默认关闭的主人 ❌ 中断手势
+- [ ] **Phase 2 · PR-E（`im/select` / `im/check` / 飞书 `<form>` 多选提问卡 + 流式续写）→ 发版 `@zaofan/dsh-qqbot@2.1.0`**（进行中）
 
 ### 附：DSH `v0.4.0-alpha.1` 实机验证记录（2026-12-24）
 1. **自定义预设迁移**：清理旧预设里的 `isolate: { workflowEngine: true }` 及已退役的 `@deepseek-ai/dsh-workflow-ptc`、`@deepseek-ai/dsh-tool-workflow`、`@deepseek-ai/dsh-tool-ralph` 后全部恢复正常加载；

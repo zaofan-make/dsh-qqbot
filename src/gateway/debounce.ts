@@ -479,6 +479,40 @@ function interjectBatch(
   }
 }
 
+const cooldownTokens = new WeakMap<Map<string, number>, Map<string, number>>();
+let cooldownSeq = 0;
+
+/**
+ * 原子预占冷却时间戳并返回带归属令牌校验的回滚句柄：
+ * 当父群与多个子话题共享同一个冷却键时，仅当桶中该键仍属于本次预占（未被后续派发覆写）时，
+ * `restore()` 才会恢复旧值，避免话题 A 低分回滚把话题 B 刚写入的有效冷却一并抹除。
+ */
+export function reserveCooldownSlot(
+  bucket: Map<string, number>,
+  cooldownKey: string,
+  now: number = Date.now(),
+): { prev: number | undefined; restore: () => void } {
+  const prev = bucket.get(cooldownKey);
+  let tokens = cooldownTokens.get(bucket);
+  if (!tokens) {
+    tokens = new Map();
+    cooldownTokens.set(bucket, tokens);
+  }
+  const token = ++cooldownSeq;
+  bucket.set(cooldownKey, now);
+  tokens.set(cooldownKey, token);
+  return {
+    prev,
+    restore: () => {
+      const curTokens = cooldownTokens.get(bucket);
+      if (!curTokens || curTokens.get(cooldownKey) !== token) return;
+      curTokens.delete(cooldownKey);
+      if (prev === undefined) bucket.delete(cooldownKey);
+      else bucket.set(cooldownKey, prev);
+    },
+  };
+}
+
 /**
  * 构造延迟聚合中间件(与群冷却融合, 2026-09-05 终版)。
  * 插在群冷却中间件**之前**: 所有群消息(普通/@)与私聊先聚合进 per-peer 窗口;
@@ -736,19 +770,23 @@ export function debounceLayer(
 
     if (fKind === 'group' && !hasMention && !hasForceWake && !allSilentOnly) {
       // 群普通消息: 距上次普通派发不足 freeIntervalSec → 冷却中, 窗口保留继续攒
-      // （★ 被入站扩展 forceWake 的批次不走这里：定义就是"跳过冷却到没到"）
+      // （★ 被入站扩展 forceWake 的批次不走这里：定义就是"跳过冷却到没到"；话题线程继承父群冷却键）
       const gid = String(f0.msg.groupOpenid ?? f0.msg.senderId ?? '');
+      const f0Thread = f0.msg as { isThread?: boolean; parentPeerId?: string };
+      const groupCooldownKey = (f0Thread.isThread === true && typeof f0Thread.parentPeerId === 'string' && f0Thread.parentPeerId.trim())
+        ? f0Thread.parentPeerId.trim()
+        : gid;
       const freeSec = Math.max(0, num((config.behavior as { freeIntervalSec?: unknown })?.freeIntervalSec, 0));
-      if (gid && freeSec > 0) {
+      if (groupCooldownKey && freeSec > 0) {
         const nowMs = Date.now();
-        const lastAt = cooldownAt.get(gid) ?? 0;
+        const lastAt = cooldownAt.get(groupCooldownKey) ?? 0;
         const passedMs = nowMs - lastAt;
         if (passedMs < freeSec * 1000) {
           clearTimer(w);
           const retryMs = Math.max(500, freeSec * 1000 - passedMs);
           w.timer = setTimeout(() => void flush(key, w), retryMs);
           w.timer.unref?.();
-          dbg(`flush 冷却中 defer ${Math.round(retryMs / 1000)}s key=${key} n=${pre.length}`);
+          dbg(`flush 冷却中 defer ${Math.round(retryMs / 1000)}s key=${key} cdKey=${groupCooldownKey} n=${pre.length}`);
           return; // 窗口保留, 不派发
         }
       }
@@ -983,13 +1021,47 @@ export function debounceLayer(
             if (silentOnlyReason) state.qqInboundSilentOnlyReason = silentOnlyReason;
           }
           dbg(`  merged-order=[${merged.map(m => JSON.stringify(String(m.content ?? m.msg?.content ?? '').slice(0, 16))).join(',')}] cur=${JSON.stringify(String(cur.content ?? cur.msg?.content ?? '').slice(0, 16))} hasMention=${hasMention}`);
-          if (!hasMention && !allSilentOnly) {
-            const prev = cooldownAt.get(gid);
-            cooldownAt.set(gid, Date.now());
-            state.qqCooldownRollback = {
-              prev,
-              restore: () => { if (prev === undefined) cooldownAt.delete(gid); else cooldownAt.set(gid, prev); },
-            };
+          const trigThread = trigger.msg as { isThread?: boolean; parentPeerId?: string };
+          const groupCooldownKey = (trigThread.isThread === true && typeof trigThread.parentPeerId === 'string' && trigThread.parentPeerId.trim())
+            ? trigThread.parentPeerId.trim()
+            : gid;
+          if (!hasMention && !allSilentOnly && groupCooldownKey) {
+            // 取得串行执行权后复查共享冷却（与私聊分支一致），防止兄弟话题同毫秒排队越过父群 freeIntervalSec
+            const freeSecFlush = Math.max(0, num((config.behavior as { freeIntervalSec?: unknown })?.freeIntervalSec, 0));
+            if (!hasForceWake && freeSecFlush > 0) {
+              const nowMs = Date.now();
+              const lastAt = cooldownAt.get(groupCooldownKey) ?? 0;
+              const passedMs = nowMs - lastAt;
+              if (lastAt > 0 && passedMs < freeSecFlush * 1000) {
+                const retryMs = Math.max(500, freeSecFlush * 1000 - passedMs);
+                let targetW = windows.get(key);
+                if (!targetW) {
+                  targetW = {
+                    entries: [...entries],
+                    timer: null,
+                    quote: w.quote,
+                    quoteByMsg: w.quoteByMsg,
+                    turnDeferred: w.turnDeferred,
+                    ...(w.nameLookup ? { nameLookup: w.nameLookup } : {}),
+                    ...(flushPreDownloaded.size > 0 ? { preDownloadedByUrl: new Map(flushPreDownloaded) } : {}),
+                  };
+                  windows.set(key, targetW);
+                } else {
+                  targetW.entries = [...entries, ...targetW.entries];
+                  if (w.nameLookup && !targetW.nameLookup) targetW.nameLookup = w.nameLookup;
+                  if (flushPreDownloaded.size > 0) {
+                    if (!targetW.preDownloadedByUrl) targetW.preDownloadedByUrl = new Map();
+                    for (const [u, f] of flushPreDownloaded) if (!targetW.preDownloadedByUrl.has(u)) targetW.preDownloadedByUrl.set(u, f);
+                  }
+                }
+                clearTimer(targetW);
+                targetW.timer = setTimeout(() => void flush(key, targetW!), retryMs);
+                targetW.timer.unref?.();
+                dbg(`flush 串行区复查父群冷却 defer ${Math.round(retryMs / 1000)}s key=${key} cdKey=${groupCooldownKey} n=${entries.length}`);
+                return;
+              }
+            }
+            state.qqCooldownRollback = reserveCooldownSlot(cooldownAt, groupCooldownKey);
           }
           // ★ 2026-12-18（PR #155 复审）：按窗口各条消息的结构化附件逐条下载 file 附件（含早于 curMsg 的文件），
           //   不从历史正文抽 URL；当前消息的下载挂到 state.downloadedFiles，更早条目的已落盘路径按精确原 URL 关联回对应历史行；
@@ -1123,11 +1195,7 @@ export function debounceLayer(
                 targetW.timer.unref?.();
                 return;
               }
-              cooldownAt.set(c2cKey, nowMs);
-              c2cCooldownRollback = {
-                prev,
-                restore: () => { if (prev === undefined) cooldownAt.delete(c2cKey); else cooldownAt.set(c2cKey, prev); },
-              };
+              c2cCooldownRollback = reserveCooldownSlot(cooldownAt, c2cKey, nowMs);
             }
           }
           logger.debug(`[debounce] flush(c2c ${String(base.senderId ?? '')}) ${entries.length}条 → handleInbound`);

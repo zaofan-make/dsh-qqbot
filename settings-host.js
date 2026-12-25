@@ -1648,6 +1648,8 @@ export function apply(ctx) {
         id: o.id,
         name: typeof o.name === 'string' ? o.name : undefined,
         ...(typeof o.unionGroupId === 'string' && o.unionGroupId ? { unionGroupId: o.unionGroupId } : {}),
+        ...(o.isThread === true ? { isThread: true } : {}),
+        ...(typeof o.parentId === 'string' && o.parentId ? { parentId: o.parentId } : {}),
         ...(typeof o.leftAt === 'number' ? { leftAt: o.leftAt } : {}),
         ...(o.leftCleared === true ? { leftCleared: true } : {}),
         ...(typeof o.rejectAt === 'number' ? { rejectAt: o.rejectAt } : {}),
@@ -1667,6 +1669,8 @@ export function apply(ctx) {
           if (l.ts >= cur.lastSeen) { cur.lastSeen = l.ts; if (l.name) cur.name = l.name; }
         }
         if (l.unionGroupId) cur.unionGroupId = l.unionGroupId;
+        if (l.isThread === true) cur.isThread = true;
+        if (l.parentId) cur.parentId = l.parentId;
         if (l.leftAt !== undefined) {
           cur.leftAt = l.leftAt;
         } else if (l.leftCleared === true || !isLifecycleOnly) {

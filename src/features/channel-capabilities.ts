@@ -38,7 +38,9 @@ export type ChannelCapabilityKey =
   | 'mediaSend'
   | 'memberList'
   | 'groupAdmin'
-  | 'suggestPrompt';
+  | 'suggestPrompt'
+  | 'reactions'
+  | 'threads';
 
 /** 渠道能力布尔快照 */
 export interface ChannelCapabilitiesSnapshot {
@@ -74,6 +76,10 @@ export interface ChannelCapabilitiesSnapshot {
   groupAdmin: boolean;
   /** 是否支持私聊自动建议气泡（QQ 专属） */
   suggestPrompt: boolean;
+  /** 是否支持消息表情回应（im/reaction） */
+  reactions: boolean;
+  /** 是否支持话题线程（Thread-as-Chat） */
+  threads: boolean;
 }
 
 /** 渠道静态限额快照（来自适配器 `mode.limits` 运行时探测或平台已知规格） */
@@ -158,6 +164,8 @@ export function createQqChannelInfo(opts?: { groupAdminEnabled?: boolean }): Cha
       memberList: false,
       groupAdmin: opts?.groupAdminEnabled === true,
       suggestPrompt: true,
+      reactions: false,
+      threads: false,
     },
     limits: {
       buttonsPerRow: 5,
@@ -403,6 +411,14 @@ export function probeOfficialChannelInfo(opts: {
     (im && typeof im.members === 'function')
     || (bot && typeof bot.members === 'function'),
   );
+  const threads = Boolean(
+    (bot && typeof bot.threadChat === 'function')
+    || (!bot && (isLarkFamily || plat === 'telegram' || plat === 'discord')),
+  );
+  const reactions = Boolean(
+    (bot && (typeof bot.addReaction === 'function' || typeof bot.removeReaction === 'function'))
+    || isLarkFamily,
+  );
 
   return buildChannelInfo({
     platform: plat,
@@ -425,6 +441,8 @@ export function probeOfficialChannelInfo(opts: {
       memberList,
       groupAdmin: false,
       suggestPrompt: false,
+      reactions,
+      threads,
     },
     limits: {
       ...(buttonsPerRow !== undefined ? { buttonsPerRow } : {}),

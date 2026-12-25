@@ -51,6 +51,10 @@ export function markTurnDispatched(
 ): void {
   markTurnActive(record, now, opts);
   record.turnDispatched = true;
+  if (opts?.refresh !== false) {
+    record.turnSeq = (record.turnSeq ?? 0) + 1;
+    record.currentTurnMessageIds?.clear();
+  }
 }
 
 /**
@@ -91,6 +95,8 @@ export function resetTurnState(record: SessionRecord, opts?: { keepOrigin?: bool
   clearTurnActive(record);
   record.interjectSeq = 0;
   if (opts?.keepOrigin === true) return;
+  record.turnSeq = (record.turnSeq ?? 0) + 1;
+  record.currentTurnMessageIds?.clear();
   record.turnOrigin = undefined;
   record.interjectLifted = false;
   record.turnStartAt = undefined;

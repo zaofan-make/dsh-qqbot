@@ -28,8 +28,8 @@
  *   · `warmMaxSessions`（默认 **12**）—— 超出按「最近用过的优先」截断
  *   · 失败静默（单个会话出错不影响启动，也不影响其它会话）
  */
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync, statSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import type { Logger } from '../types.js';
 
 interface PrefsFile {
@@ -60,13 +60,93 @@ export function parseSessionKey(key: string): { scope: 'group' | 'c2c'; peerId: 
   return { scope: m[1] as 'group' | 'c2c', peerId };
 }
 
-/** 读 model-prefs.json，列出已知的 QQ 会话（解析不出 scope 的跳过） */
-export function listKnownTargets(dataRoot: string): WarmTarget[] {
+interface ThreadLedgerCacheEntry {
+  mtimeMs: number;
+  size: number;
+  parents: Map<string, string>;
+}
+
+const threadLedgerCache = new Map<string, ThreadLedgerCacheEntry>();
+const MAX_THREAD_LEDGER_CACHE = 64;
+
+/**
+ * 读取台账 `known-chats.jsonl` 中所有 `isThread: true` 会话的父群映射（`scope:id` → `parentId`，无父群时为空串）。
+ * - 按绝对路径与文件 `(mtimeMs, size)` 缓存，热路径零重复读盘；
+ * - 命中首个实际存在的候选台账即停止（即使该台账含 0 条话题，绝不穿透回落去读旧默认目录里的陈旧台账）。
+ */
+export function loadKnownThreadParents(dataRoot: string, stickerDir?: string): Map<string, string> {
+  const rawCandidates = [
+    ...(stickerDir ? [join(stickerDir, 'known-chats.jsonl')] : []),
+    ...(dataRoot ? [join(dataRoot, '表情包', 'known-chats.jsonl'), join(dataRoot, 'known-chats.jsonl')] : []),
+  ];
+  const seenFiles = new Set<string>();
+  const candidates: string[] = [];
+  for (const c of rawCandidates) {
+    const abs = resolve(c);
+    if (!seenFiles.has(abs)) {
+      seenFiles.add(abs);
+      candidates.push(abs);
+    }
+  }
+
+  for (const file of candidates) {
+    let st: { mtimeMs: number; size: number };
+    try {
+      st = statSync(file);
+    } catch {
+      continue; // 文件不存在或不可访问，继续下一个候选
+    }
+    const cached = threadLedgerCache.get(file);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return new Map(cached.parents);
+    }
+    try {
+      const raw = readFileSync(file, 'utf8');
+      const parents = new Map<string, string>();
+      for (const line of raw.split('\n')) {
+        const t = line.trim();
+        if (!t) continue;
+        try {
+          const o = JSON.parse(t) as { scope?: string; id?: string; isThread?: boolean; parentId?: string };
+          if (o?.isThread === true && (o.scope === 'group' || o.scope === 'c2c') && typeof o.id === 'string' && o.id.trim()) {
+            const k = `${o.scope}:${o.id.trim()}`;
+            const pid = typeof o.parentId === 'string' && o.parentId.trim() ? o.parentId.trim() : '';
+            if (pid) parents.set(k, pid);
+            else if (!parents.has(k)) parents.set(k, '');
+          }
+        } catch { /* 坏行忽略 */ }
+      }
+      if (threadLedgerCache.size >= MAX_THREAD_LEDGER_CACHE && !threadLedgerCache.has(file)) {
+        const oldest = threadLedgerCache.keys().next().value;
+        if (oldest !== undefined) threadLedgerCache.delete(oldest);
+      }
+      threadLedgerCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, parents });
+      // 首个有效台账已成功读取，立即返回（哪怕含 0 条话题也绝不穿透读旧默认目录）
+      return new Map(parents);
+    } catch { /* 读取失败试下一个候选 */ }
+  }
+  return new Map();
+}
+
+/**
+ * 读取台账 `known-chats.jsonl` 中标记为 `isThread: true` 的会话集合（`scope:id`）。
+ * 临时楼中楼话题默认不占用启动预热（上限 12 个）配额，避免把主群挤出预热名单。
+ */
+export function loadKnownThreadKeys(dataRoot: string, stickerDir?: string): Set<string> {
+  return new Set(loadKnownThreadParents(dataRoot, stickerDir).keys());
+}
+
+/** 读 model-prefs.json，列出已知的 QQ 会话（解析不出 scope 的跳过；默认排除 isThread 话题以免挤占预热配额） */
+export function listKnownTargets(
+  dataRoot: string,
+  opts?: { includeThreads?: boolean; stickerDir?: string },
+): WarmTarget[] {
   try {
     const raw = readFileSync(join(dataRoot, '.qqbot', 'model-prefs.json'), 'utf8');
     const prefs = JSON.parse(raw) as PrefsFile;
     const ids = prefs && prefs.sessionIds;
     if (!ids || typeof ids !== 'object') return [];
+    const threadKeys = opts?.includeThreads === true ? new Set<string>() : loadKnownThreadKeys(dataRoot, opts?.stickerDir);
     const out: WarmTarget[] = [];
     const seen = new Set<string>();
     for (const [key, sid] of Object.entries(ids)) {
@@ -74,6 +154,7 @@ export function listKnownTargets(dataRoot: string): WarmTarget[] {
       const p = parseSessionKey(key);
       if (!p) continue;
       const dedup = p.scope + ':' + p.peerId;
+      if (threadKeys.has(dedup)) continue;
       if (seen.has(dedup)) continue;
       seen.add(dedup);
       out.push({ scope: p.scope, peerId: p.peerId, sessionKey: String(key) });
@@ -93,16 +174,18 @@ export function listKnownTargets(dataRoot: string): WarmTarget[] {
  */
 export async function warmSessions(opts: {
   dataRoot: string;
+  stickerDir?: string;
+  includeThreads?: boolean;
   tag: string;
   maxSessions: number;
   logger?: Logger;
   getOrCreate: (scope: 'group' | 'c2c', peerId: string) => Promise<{ agentCtx?: unknown } | undefined>;
   register: (agentCtx: unknown, tag: string) => void;
 }): Promise<{ total: number; warmed: number; failed: number }> {
-  const { dataRoot, tag, maxSessions, logger, getOrCreate, register } = opts;
+  const { dataRoot, stickerDir, includeThreads, tag, maxSessions, logger, getOrCreate, register } = opts;
   const result = { total: 0, warmed: 0, failed: 0 };
   if (!tag) return result;
-  const all = listKnownTargets(dataRoot);
+  const all = listKnownTargets(dataRoot, { stickerDir, includeThreads });
   result.total = all.length;
   if (all.length === 0) return result;
   const limit = Math.max(0, Math.floor(maxSessions));

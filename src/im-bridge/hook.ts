@@ -34,6 +34,7 @@ import type {
   ImCoreBotLike,
   ImMessageEventLike,
   ImOutcomeLike,
+  ImReactionEventLike,
   ImServiceLike,
   SatoriSessionLike,
 } from './types.js';
@@ -457,6 +458,9 @@ class RootImBridgeCoordinator {
       chatKey: String(event.chat.key || `${botId}|${event.chat.ref?.id ?? ''}`),
       chatType: event.chat.ref?.type,
       chatName: event.chat.ref?.name,
+      parentChatKey: event.chat.parent,
+      parentPeerId: event.chat.ref?.parent?.id,
+      rootMessageKey: event.chat.rootMessage,
       userId: String(event.user?.id ?? ''),
       userName: event.user?.name,
       messageId: event.raw?.message?.id,
@@ -512,6 +516,7 @@ class RootImBridgeCoordinator {
       chatKey,
       chatType: btn.chat?.type ?? btn.message?.chat?.type,
       chatName: btn.chat?.name ?? btn.message?.chat?.name,
+      parentPeerId: btn.chat?.parent?.id ?? btn.message?.chat?.parent?.id,
       userId: String(btn.user?.id ?? ''),
       userName: btn.user?.name,
       messageId: btn.message?.id,
@@ -522,6 +527,26 @@ class RootImBridgeCoordinator {
       via: 'im-core',
       raw: session,
       respond: btn.respond,
+    });
+  };
+
+  /**
+   * 监听 `dsh-im` 的 `im/reaction` 表情回应事件：
+   * 仅接管已认领机器人，绝不干扰未认领的官方原生机器人。
+   */
+  private readonly onImReaction = (rawEvent: unknown): void => {
+    if (this.disposed || this.startupGate.isHolding) return;
+    const ev = rawEvent as ImReactionEventLike | undefined;
+    if (!ev || !ev.chat || !ev.user?.id || !ev.emoji) return;
+    const rawBotId = String(ev.chat.bot || ev.bot?.id || '').trim();
+    const botId = normalizeSatoriBotId(rawBotId) || rawBotId;
+    const entry = this.runtimes.get(botId);
+    if (!entry) return;
+    void entry.runtime.handleReaction(ev).catch((err) => {
+      this.logError(
+        `[im-bridge] 处理表情回应异常 (${botId}): ${err instanceof Error ? err.message : String(err)}`,
+        this.primaryLogger(),
+      );
     });
   };
 
@@ -580,6 +605,8 @@ class RootImBridgeCoordinator {
       if (typeof offImBtn === 'function') this.disposers.push(offImBtn);
       const offCoreBtn = this.root.on('interaction/button', this.onInteractionButton as (...args: unknown[]) => unknown);
       if (typeof offCoreBtn === 'function') this.disposers.push(offCoreBtn);
+      const offImReaction = this.root.on('im/reaction', this.onImReaction as (...args: unknown[]) => unknown);
+      if (typeof offImReaction === 'function') this.disposers.push(offImReaction);
     }
 
     const onLoaderSettled = (): void => {

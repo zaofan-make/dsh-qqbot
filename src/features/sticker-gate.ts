@@ -65,6 +65,8 @@ export function isStickerGateDenied(err: unknown): err is StickerGateDenied {
 export interface MediaGateCtx {
   /** group openid; 私聊(null/undefined)不闸 */
   groupId?: string;
+  /** 话题线程所属父群 ID（若存在，`bannedGroups` 自动继承父群配置） */
+  parentGroupId?: string;
   kind: MediaKind;
   /** 本地绝对路径(已 resolve); URL 发送不算 sticker, 不闸 */
   localPath?: string;
@@ -293,7 +295,8 @@ class StickerGate {
     if (gates.enabled !== true) return { allowed: true, isSticker: true };
     if (!ctx.groupId) return { allowed: true, isSticker: true };
 
-    if ((gates.bannedGroups ?? []).includes(ctx.groupId)) {
+    const banned = gates.bannedGroups ?? [];
+    if (banned.includes(ctx.groupId) || (Boolean(ctx.parentGroupId) && banned.includes(ctx.parentGroupId!))) {
       return { allowed: false, isSticker: true, reason: '此群已列入表情包禁发名单' };
     }
     if ((gates.activityMinMsgs ?? 0) > 0) {

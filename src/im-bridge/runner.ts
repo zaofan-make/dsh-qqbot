@@ -18,6 +18,7 @@ import type { Logger, ReplyTarget } from '../types.js';
 import { SessionManager, type DshAgentRegistry } from '../session/index.js';
 import { createOutboundHandler } from '../transport/outbound.js';
 import { dataRootOf, stickerDirOf } from '../gateway/data-root.js';
+import { loadKnownThreadParents } from '../features/warm-sessions.js';
 import { isUncertainNetworkError, registerOutboundOwner, unregisterOutboundOwner } from '../features/ext-outbound.js';
 import { registerSessionManager } from '../features/session-registry.js';
 import {
@@ -52,16 +53,24 @@ import { startScheduler } from '../features/scheduler.js';
 import { initContextlessStore } from '../features/contextless-store.js';
 import { initMsgHistory } from '../features/msg-history.js';
 import { clearImageAggregateHooks, initAggregateRegistry, noteOurAttachment, setImageAggregateHooks } from '../features/image-aggregate.js';
+import {
+  buildGatewayEventScope,
+  clearGatewayEventListeners,
+  dispatchGatewayEvent,
+  setActiveGatewayOwner,
+} from '../features/ext-gateway-events.js';
 import { removeChannelBridge, setChannelBridge } from '../channel-tools.js';
 import { rootOf } from '../shared/root-ctx.js';
 import { diagWrite } from '../shared/diag.js';
 import { createOfficialImSender, type OfficialImSender } from './sender.js';
 import { createOfficialImPipeline, type OfficialImPipelineHandle } from './pipeline.js';
+import { extractChatIdFromKey, mapImChatScope } from './envelope.js';
 import {
   formatOfficialDataSubdir,
   type ImButtonRespondPayloadLike,
   type ImConnectorDispatchLike,
   type ImCoreBotLike,
+  type ImReactionEventLike,
   type ImServiceLike,
   type InboundEnvelope,
 } from './types.js';
@@ -90,6 +99,43 @@ export interface ClaimedBotRuntimeOptions {
 }
 
 const MAX_SEEN_MSG_KEYS = 1000;
+const MAX_SEEN_REACTIONS = 1000;
+const REACTION_STOP_DEBOUNCE_MS = 3_000;
+const MAX_REACTION_DEBOUNCE_ENTRIES = 500;
+
+/** 识别用于「中断当前生成」的表情回应符号（兼容飞书枚举名与通用 Unicode 表情） */
+const STOP_REACTION_EMOJIS = new Set([
+  '❌', '✖', '✖️', '🛑', '🚫', '❎',
+  'crossmark', 'cross_mark', 'x', 'no', 'stop', 'stop_sign', 'octagonal_sign', 'forbidden', 'prohibited',
+]);
+
+export function isStopReactionEmoji(raw: string | undefined): boolean {
+  const s = String(raw ?? '').trim();
+  if (!s) return false;
+  return STOP_REACTION_EMOJIS.has(s) || STOP_REACTION_EMOJIS.has(s.toLowerCase());
+}
+
+/** 透传给扩展系统（`IM_REACTION` 网关事件）的标准化表情回应载荷 */
+export interface OfficialImReactionPayload {
+  action: 'added' | 'removed';
+  emoji: string;
+  platform: string;
+  satoriId: string;
+  scope: 'group' | 'c2c';
+  peerId: string;
+  isThread?: boolean;
+  parentPeerId?: string;
+  parentChatKey?: string;
+  rootMessageKey?: string;
+  chatKey: string;
+  userId: string;
+  userName?: string;
+  messageId: string;
+  messageKey: string;
+  sessionId?: string;
+  eventId?: string;
+  time: number;
+}
 /** 内部交互卡片控制器保留前缀（过期或已结算的回调绝不允许回落为普通聊天喂给 AI） */
 const INTERNAL_INTERACTION_PREFIX_RE = /^(?:ps|mdl|eff|msw|ap|q|qc|ext|bpk|bp|bpc):/;
 /** 非 QQ 平台在自定义卡片按钮执行命令时同样屏蔽 QQ 专属命令 */
@@ -119,6 +165,10 @@ export class ClaimedBotRuntime {
   private readonly extToolInteractionController: ExtToolInteractionController;
   private readonly cardCallbackController: ReturnType<typeof createCardCallbackController>;
   private readonly seenMessages = new Set<string>();
+  private readonly seenReactions = new Set<string>();
+  private readonly reactionStopDebounce = new Map<string, number>();
+  private readonly gwEventScope: { settingsNs: string; appId: string; dataRoot: string };
+  private readonly gwHookOwner: { at: number; nonce: string };
   private readonly peerChains = new Map<string, Promise<void>>();
   private readonly disposers: Array<() => void> = [];
   private botplaySweeper: ReturnType<typeof setInterval> | undefined;
@@ -234,6 +284,13 @@ export class ClaimedBotRuntime {
     const dr = dataRootOf(this.botConfig);
     const stickerDir = stickerDirOf(this.botConfig);
     this.dataRoot = dr;
+    this.gwEventScope = buildGatewayEventScope({
+      settingsNs: this.settingsNs,
+      appId: String(this.botConfig.appId ?? this.selfId),
+      dataRoot: dr,
+    });
+    this.gwHookOwner = { at: Date.now(), nonce: Math.random().toString(36).slice(2, 10) };
+    setActiveGatewayOwner(this.gwEventScope, this.gwHookOwner);
     const schedDir = join(dr, '.qqbot');
     try { configureStickerStore(stickerDir, this.logger, this.settingsNs); } catch { /* ignore */ }
     try {
@@ -285,6 +342,23 @@ export class ClaimedBotRuntime {
       platform: this.platform,
       getIm: this.getIm,
       getFallbackBot: opts.getFallbackBot,
+      dataRoot: dr,
+      stickerDir,
+      beginTurnMessageTrack: (peerId, scope) => {
+        const rec = this.manager?.findByPeer(scope, peerId);
+        if (!rec || rec.turnDispatched !== true) return undefined;
+        const capturedRec = rec;
+        const capturedSeq = rec.turnSeq ?? 0;
+        return (messageIds) => {
+          if (capturedRec.turnDispatched !== true || (capturedRec.turnSeq ?? 0) !== capturedSeq) return;
+          if (this.manager?.findByPeer(scope, peerId) !== capturedRec) return;
+          if (!capturedRec.currentTurnMessageIds) capturedRec.currentTurnMessageIds = new Set();
+          for (const mid of messageIds) {
+            if (capturedRec.currentTurnMessageIds.size >= 64) break;
+            if (mid) capturedRec.currentTurnMessageIds.add(mid);
+          }
+        };
+      },
       logger: this.logger,
     });
 
@@ -567,6 +641,7 @@ export class ClaimedBotRuntime {
       this.botConfig.intentQuestionsMode = live.intentQuestionsMode;
     }
     if (live.access) this.botConfig.access = live.access;
+    if (typeof live.reactionStopGesture === 'boolean') this.botConfig.reactionStopGesture = live.reactionStopGesture;
     if (Array.isArray(live.botplayEvents) && live.botplayEvents.length > 0) {
       this.botConfig.botplayEvents = live.botplayEvents;
     }
@@ -597,7 +672,8 @@ export class ClaimedBotRuntime {
     if (acc.groupMode === 'disabled') return false;
     if (acc.groupMode === 'allowlist') {
       const allow = Array.isArray(acc.groupAllow) ? acc.groupAllow.map((x) => String(x ?? '').trim()).filter(Boolean) : [];
-      return allow.includes(env.peerId);
+      const parentId = String(env.parentPeerId ?? env.platformRef?.parentPeerId ?? '').trim();
+      return allow.includes(env.peerId) || (Boolean(parentId) && allow.includes(parentId));
     }
     return true;
   }
@@ -618,20 +694,218 @@ export class ClaimedBotRuntime {
     if (messageKey) this.seenMessages.delete(messageKey);
   }
 
-  /** 启动就绪后触发本认领机器人的持久化投递日志恢复（非阻塞、幂等、2 分钟防诈尸 TTL、复核实时访问策略） */
+  /** 启动就绪后触发本认领机器人的持久化投递日志恢复（非阻塞、幂等、2 分钟防诈尸 TTL、复核实时访问策略含话题父群继承与台账兜底） */
   triggerPendingDeliveryRecovery(): void {
     if (this.disposed) return;
     void this.manager.recoverPendingDeliveries({
-      isAllowed: (entry) => this.isAccessAllowed({
-        scope: entry.scope,
-        peerId: entry.peerId,
-        senderId: entry.senderId ?? '',
-      } as InboundEnvelope),
+      isAllowed: (entry) => {
+        const pref = entry.replyTarget?.platformRef as { isThread?: unknown; parentPeerId?: unknown } | undefined;
+        const prefParent = typeof pref?.parentPeerId === 'string' && pref.parentPeerId.trim()
+          ? pref.parentPeerId.trim()
+          : undefined;
+        const ledgerParent = !prefParent && entry.scope === 'group'
+          ? (loadKnownThreadParents(this.dataRoot, stickerDirOf(this.botConfig)).get(`group:${entry.peerId}`) || undefined)
+          : undefined;
+        const parentPeerId = prefParent || ledgerParent;
+        const isThread = pref?.isThread === true || Boolean(ledgerParent);
+        return this.isAccessAllowed({
+          scope: entry.scope,
+          peerId: entry.peerId,
+          senderId: entry.senderId ?? '',
+          ...(isThread ? { isThread: true } : {}),
+          ...(parentPeerId ? { parentPeerId } : {}),
+        } as InboundEnvelope);
+      },
     }).catch((err) => {
       this.logger.warn?.(
         `[im-bridge][delivery-journal] 启动恢复异常 (${this.satoriId}): ${err instanceof Error ? err.message : String(err)}`,
       );
     });
+  }
+
+  private markReactionSeen(eventId: string | undefined): boolean {
+    const id = String(eventId ?? '').trim();
+    if (!id) return true;
+    if (this.seenReactions.has(id)) return false;
+    if (this.seenReactions.size >= MAX_SEEN_REACTIONS) {
+      const oldest = this.seenReactions.values().next().value;
+      if (oldest !== undefined) this.seenReactions.delete(oldest);
+    }
+    this.seenReactions.add(id);
+    return true;
+  }
+
+  /**
+   * 处理官方 IM 表情回应事件（`im/reaction`，DSH 0.4.0+）：
+   * 1. 过滤自身回应（`user.self === true` 或等于 `selfId`）与重复 eventId；
+   * 2. 强制通过 `isAccessAllowed`（含话题父群继承）；
+   * 3. 默认仅被动透传 `IM_REACTION` 到本实例扩展网关事件总线，绝不自动唤醒 AI（零 token 消耗）；
+   * 4. 仅在显式开启 `reactionStopGesture` 且同时满足「added + 中断表情 + 在册主人 + 目标消息属于当前活跃回合 + 3s 防抖」
+   *    时，执行快捷中断当前生成。
+   */
+  async handleReaction(ev: ImReactionEventLike): Promise<{ handled: boolean; reason: string }> {
+    if (this.disposed) return { handled: false, reason: 'disposed' };
+    if (!ev || (ev.action !== 'added' && ev.action !== 'removed') || !ev.emoji || !ev.user?.id) {
+      return { handled: false, reason: 'invalid' };
+    }
+    if (ev.user.self === true || (this.selfId && ev.user.id === this.selfId)) {
+      return { handled: false, reason: 'self-reaction' };
+    }
+    if (!this.markReactionSeen(ev.id)) {
+      return { handled: false, reason: 'duplicate' };
+    }
+
+    const rawChatType = String(ev.chat?.ref?.type ?? '').trim().toLowerCase();
+    const isThread = rawChatType === 'thread';
+    const scope = mapImChatScope(ev.chat?.ref?.type);
+    const peerId = String(ev.chat?.ref?.id ?? '').trim() || extractChatIdFromKey(ev.chat?.key) || '';
+    if (!peerId) return { handled: false, reason: 'missing-peer' };
+
+    const parentPeerId = isThread
+      ? (String(ev.chat?.ref?.parent?.id ?? '').trim() || extractChatIdFromKey(ev.chat?.parent))
+      : undefined;
+    const parentChatKey = isThread
+      ? (String(ev.chat?.parent ?? '').trim() || (parentPeerId ? `${this.satoriId}|${parentPeerId}` : undefined))
+      : undefined;
+    const rootMessageKey = isThread
+      ? (String(ev.chat?.rootMessage ?? '').trim()
+        || (ev.chat?.ref?.rootMessageId ? `${this.satoriId}|${String(ev.chat.ref.rootMessageId).trim()}` : undefined))
+      : undefined;
+
+    if (!this.isAccessAllowed({
+      scope,
+      peerId,
+      senderId: ev.user.id,
+      ...(isThread ? { isThread: true } : {}),
+      ...(parentPeerId ? { parentPeerId } : {}),
+    } as InboundEnvelope)) {
+      return { handled: false, reason: 'access-denied' };
+    }
+
+    const msgKey = String(ev.message?.key ?? '').trim();
+    const msgId = extractChatIdFromKey(msgKey) || msgKey;
+    const resolvedName = ev.user.name?.trim() || this.pipeline.lookupUserName(ev.user.id);
+    if (ev.user.name?.trim()) {
+      try { this.pipeline.rememberUserName(ev.user.id, ev.user.name.trim()); } catch { /* ignore */ }
+    }
+
+    const payload: OfficialImReactionPayload = {
+      action: ev.action,
+      emoji: ev.emoji,
+      platform: this.platform,
+      satoriId: this.satoriId,
+      scope,
+      peerId,
+      ...(isThread ? { isThread: true } : {}),
+      ...(parentPeerId ? { parentPeerId } : {}),
+      ...(parentChatKey ? { parentChatKey } : {}),
+      ...(rootMessageKey ? { rootMessageKey } : {}),
+      chatKey: String(ev.chat?.key || `${this.satoriId}|${peerId}`),
+      userId: ev.user.id,
+      ...(resolvedName ? { userName: resolvedName } : {}),
+      messageId: msgId,
+      messageKey: msgKey,
+      ...(ev.session ? { sessionId: ev.session } : {}),
+      ...(ev.id ? { eventId: ev.id } : {}),
+      time: typeof ev.time === 'number' && Number.isFinite(ev.time) ? ev.time : Date.now(),
+    };
+
+    // 默认被动透传给扩展事件总线（零 AI 唤醒、零 token 消耗）
+    try {
+      dispatchGatewayEvent(this.gwEventScope, 'IM_REACTION', payload, this.logger);
+    } catch (err) {
+      this.logger.warn?.(`[im-bridge][reaction] 扩展事件派发异常: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    // 可选主人快捷中断手势（默认关）：仅在 added + 中断表情 + 在册主人 + 命中当前活跃回合消息 + 3s 防抖时生效
+    if (
+      this.botConfig.reactionStopGesture === true
+      && ev.action === 'added'
+      && isStopReactionEmoji(ev.emoji)
+    ) {
+      const liveOwners = Array.from(new Set([
+        ...this.officialOwners,
+        ...((this.botConfig.groupAdmin?.owners ?? []).map((x) => String(x ?? '').trim()).filter(Boolean)),
+      ]));
+      if (liveOwners.length === 0 || !liveOwners.includes(ev.user.id)) {
+        return { handled: true, reason: 'reaction-passthrough' };
+      }
+
+      const record = this.manager.findByPeer(scope, peerId);
+      // 仅对宿主已真实发车的回合生效（排除尚未调用 followup 的 turnActive 入站预占位）
+      if (!record || record.turnDispatched !== true) {
+        return { handled: true, reason: 'reaction-passthrough' };
+      }
+
+      // 严格校验目标消息归属本会话当前活跃回合，防止误点上一回合或旧历史消息中断正在进行的任务
+      const msgChatKey = String(ev.message?.chat?.key ?? '').trim();
+      if (msgChatKey && msgChatKey !== payload.chatKey) {
+        return { handled: true, reason: 'reaction-passthrough' };
+      }
+      if (ev.session) {
+        if (ev.session !== record.sessionId) {
+          return { handled: true, reason: 'reaction-passthrough' };
+        }
+      } else {
+        const isBotMessage = ev.message?.via === 'self' || ev.message?.sender?.self === true;
+        if (!isBotMessage) {
+          return { handled: true, reason: 'reaction-passthrough' };
+        }
+      }
+      const turnMsgIds = record.currentTurnMessageIds;
+      const msgTime = typeof ev.message?.time === 'number' && Number.isFinite(ev.message.time)
+        ? ev.message.time
+        : undefined;
+      if (turnMsgIds && turnMsgIds.size > 0) {
+        // 本回合已登记外发消息 ID：必须精确命中本回合发出过的消息（彻底区分相邻回合）
+        const idMatched = (Boolean(msgId) && turnMsgIds.has(msgId))
+          || (Boolean(msgKey) && turnMsgIds.has(msgKey));
+        if (!idMatched) {
+          return { handled: true, reason: 'reaction-passthrough' };
+        }
+      } else {
+        // 本回合尚未收到外发消息 ID（如流式首帧尚未落盘）：必须具备有效 turnStartAt 且消息时间 >= turnStartAt（fail-closed，无提前宽限）
+        if (typeof record.turnStartAt !== 'number' || msgTime === undefined || msgTime < record.turnStartAt) {
+          return { handled: true, reason: 'reaction-passthrough' };
+        }
+      }
+
+      const now = Date.now();
+      const lastStop = this.reactionStopDebounce.get(record.sessionKey) ?? 0;
+      if (now - lastStop < REACTION_STOP_DEBOUNCE_MS) {
+        return { handled: true, reason: 'reaction-stop-debounced' };
+      }
+      if (this.reactionStopDebounce.size >= MAX_REACTION_DEBOUNCE_ENTRIES && !this.reactionStopDebounce.has(record.sessionKey)) {
+        const oldest = this.reactionStopDebounce.keys().next().value;
+        if (oldest !== undefined) this.reactionStopDebounce.delete(oldest);
+      }
+      this.reactionStopDebounce.set(record.sessionKey, now);
+
+      try {
+        record.agent.cancel({ kind: 'user' });
+        this.logger.info?.(`[im-bridge][reaction] 主人 ${ev.user.id} 通过 ${ev.emoji} 中断当前生成: key=${record.sessionKey}`);
+        const notifyTarget: ReplyTarget = {
+          scope,
+          targetId: peerId,
+          platformRef: {
+            chatKey: payload.chatKey,
+            messageKey: '',
+            chatType: ev.chat?.ref?.type || (scope === 'c2c' ? 'direct' : 'group'),
+            ...(isThread ? { isThread: true } : {}),
+            ...(parentChatKey ? { parentChatKey } : {}),
+            ...(parentPeerId ? { parentPeerId } : {}),
+            skipTurnTrack: true,
+            via: 'dsh-im',
+          } as unknown as Record<string, unknown>,
+        };
+        void this.sender.sendMarkdown(notifyTarget, '⏹️ 已通过表情回应请求中断当前生成').catch(() => {});
+        return { handled: true, reason: 'reaction-stop-triggered' };
+      } catch (err) {
+        this.logger.warn?.(`[im-bridge][reaction] 中断手势执行失败: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
+    return { handled: true, reason: 'reaction-passthrough' };
   }
 
   /** 处理一条已认领机器人的入站信封（按会话串行化）；`opts` 供内部调用方感知提交态与出队前权限复核 */
@@ -721,6 +995,9 @@ export class ClaimedBotRuntime {
     chatKey: string;
     chatType?: string;
     chatName?: string;
+    parentChatKey?: string;
+    parentPeerId?: string;
+    rootMessageKey?: string;
     userId: string;
     userName?: string;
     messageId?: string;
@@ -783,6 +1060,14 @@ export class ClaimedBotRuntime {
     const rec = verified.record;
     const now = params.time ?? Date.now();
     const synthMsgId = `btn:${params.eventId || `${now}:${rec.id}:${params.userId}`}`;
+    const isThreadBtn = String(params.chatType ?? '').trim().toLowerCase() === 'thread';
+    const btnParentPeerId = isThreadBtn
+      ? (String(params.parentPeerId ?? '').trim() || extractChatIdFromKey(params.parentChatKey))
+      : undefined;
+    const btnParentChatKey = isThreadBtn
+      ? (String(params.parentChatKey ?? '').trim() || (btnParentPeerId ? `${this.satoriId}|${btnParentPeerId}` : undefined))
+      : undefined;
+    const btnRootMessageKey = isThreadBtn && params.rootMessageKey ? String(params.rootMessageKey).trim() : undefined;
     // 仅在存在真实平台消息标识时写入 platformRef.messageKey；缺失时留空，绝不把 synthMsgId 传作平台引用 quote
     const realMessageKey = params.messageKey || (params.messageId ? `${this.satoriId}|${params.messageId}` : '');
     const env: InboundEnvelope = {
@@ -791,6 +1076,10 @@ export class ClaimedBotRuntime {
       selfId: this.selfId,
       scope: rec.scope,
       peerId: rec.peerId,
+      ...(isThreadBtn ? { isThread: true } : {}),
+      ...(btnParentChatKey ? { parentChatKey: btnParentChatKey } : {}),
+      ...(btnParentPeerId ? { parentPeerId: btnParentPeerId } : {}),
+      ...(btnRootMessageKey ? { rootMessageKey: btnRootMessageKey } : {}),
       messageId: synthMsgId,
       senderId: uid,
       ...(params.userName && params.userName.trim() ? { senderName: params.userName.trim() } : {}),
@@ -808,6 +1097,10 @@ export class ClaimedBotRuntime {
         ...(params.chatType ? { chatType: params.chatType } : {}),
         ...(params.chatName ? { chatName: params.chatName } : {}),
         ...(params.referrer !== undefined ? { referrer: params.referrer } : {}),
+        ...(isThreadBtn ? { isThread: true } : {}),
+        ...(btnParentChatKey ? { parentChatKey: btnParentChatKey } : {}),
+        ...(btnParentPeerId ? { parentPeerId: btnParentPeerId } : {}),
+        ...(btnRootMessageKey ? { rootMessageKey: btnRootMessageKey } : {}),
         via: params.via,
         buttonId: rec.id,
         buttonActionType: rec.actionType,
@@ -968,6 +1261,7 @@ export class ClaimedBotRuntime {
       this.botplaySweeper = undefined;
     }
     try { this.pipeline.dispose(); } catch { /* ignore */ }
+    try { clearGatewayEventListeners(this.gwEventScope, this.gwHookOwner); } catch { /* ignore */ }
     try { flushStickerGate(); } catch { /* ignore */ }
     try { this.unbindStickerGate?.(); } catch { /* ignore */ }
     this.unbindStickerGate = undefined;

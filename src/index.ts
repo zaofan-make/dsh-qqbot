@@ -448,17 +448,21 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
         const cfg = resolvedConfig as unknown as { warmSessionsOnStart?: boolean; warmMaxSessions?: number };
         if (cfg.warmSessionsOnStart === false) return;
         const reg = await import('./features/session-registry.js');
-        const mm0 = reg.getManagerByNs(ns) as unknown as { dataRoot?: string } | undefined;
+        const { stickerDirOf } = await import('./gateway/data-root.js');
+        const mm0 = reg.getManagerByNs(ns) as unknown as { dataRoot?: string; stickerDataDir?: string } | undefined;
         const dataRoot0 = String(
           mm0?.dataRoot
           || (resolvedConfig as unknown as { dataRoot?: string }).dataRoot
           || join(String((resolvedConfig as unknown as { cwd?: string }).cwd || process.cwd()), 'dshqqbot'),
         );
+        const rawStickerDir0 = String(mm0?.stickerDataDir || stickerDirOf(resolvedConfig) || '');
+        const stickerDir0 = rawStickerDir0.trim() ? rawStickerDir0 : undefined;
         const tag0 = mm0
           ? instanceTagOfManager(mm0 as never)
           : String((resolvedConfig as unknown as { preset?: string }).preset || '').trim();
         await warmSessions({
           dataRoot: dataRoot0,
+          ...(stickerDir0 ? { stickerDir: stickerDir0 } : {}),
           tag: tag0,
           maxSessions: Number(cfg.warmMaxSessions ?? 12),
           logger,

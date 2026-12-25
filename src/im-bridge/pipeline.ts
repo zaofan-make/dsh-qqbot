@@ -21,7 +21,7 @@ import { extname, isAbsolute } from 'node:path';
 import type { ImQQBotConfig } from '../config.js';
 import { dataRootOf, stickerDirOf } from '../gateway/data-root.js';
 import { getCommandReceiptStore } from '../commands/command-receipts.js';
-import { debounceLayer, injectSynthetic } from '../gateway/debounce.js';
+import { debounceLayer, injectSynthetic, reserveCooldownSlot } from '../gateway/debounce.js';
 import { computeWakeBusy } from '../gateway/middleware-setup.js';
 import type { SessionManager } from '../session/index.js';
 import type { Logger, ReplyTarget } from '../types.js';
@@ -396,8 +396,11 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
     // 同步把解析后的群名/对方姓名写入 session-kind 缓存，供 pre-step 注入 `[当前会话]` 上下文块
     // 与 session-manager.ts 读取口径保持一致：QQ 平台用裸 appId，其余平台用 `${platform}:${appId}`
     const kindBotId = platform === 'qq' ? String(config.appId ?? '') : `${platform}:${String(config.appId ?? '')}`;
-    if (env.scope === 'group' && env.platformRef.chatName) {
-      rememberGroupName(kindBotId, env.peerId, env.platformRef.chatName);
+    if (env.scope === 'group') {
+      if (env.platformRef.chatName) rememberGroupName(kindBotId, env.peerId, env.platformRef.chatName);
+      if (env.isThread && env.parentPeerId && env.platformRef.parentChatName) {
+        rememberGroupName(kindBotId, env.parentPeerId, env.platformRef.parentChatName);
+      }
     } else if (env.scope === 'c2c') {
       if (env.senderName && env.senderName !== env.senderId) {
         rememberUserName(kindBotId, env.peerId, env.senderName);
@@ -443,6 +446,8 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
         peerId: env.peerId,
         chatName: env.platformRef.chatName,
         groupOpenid: env.scope === 'group' ? env.peerId : undefined,
+        ...(env.isThread ? { isThread: true } : {}),
+        ...(env.parentPeerId ? { parentPeerId: env.parentPeerId } : {}),
         senderId: env.senderId,
         senderName: env.senderName,
         content: env.text,
@@ -977,14 +982,7 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
             outcome = { handled: true, reason: 'c2c-cooldown' };
             return;
           }
-          lastDispatchAt.set(c2cKey, now);
-          st.qqCooldownRollback = {
-            prev,
-            restore: () => {
-              if (prev === undefined) lastDispatchAt.delete(c2cKey);
-              else lastDispatchAt.set(c2cKey, prev);
-            },
-          };
+          st.qqCooldownRollback = reserveCooldownSlot(lastDispatchAt, c2cKey, now);
           await next();
           return;
         }
@@ -996,20 +994,15 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
           return;
         }
         const now = Date.now();
-        const prev = lastDispatchAt.get(env.peerId);
+        // 话题线程继承父群冷却配额，防止多话题并发绕过主群回复冷却
+        const cooldownKey = env.isThread && env.parentPeerId ? env.parentPeerId : env.peerId;
+        const prev = lastDispatchAt.get(cooldownKey);
         const last = prev ?? 0;
         if (now - last < intervalSec * 1000) {
           outcome = { handled: true, reason: 'group-cooldown' };
           return;
         }
-        lastDispatchAt.set(env.peerId, now);
-        st.qqCooldownRollback = {
-          prev,
-          restore: () => {
-            if (prev === undefined) lastDispatchAt.delete(env.peerId);
-            else lastDispatchAt.set(env.peerId, prev);
-          },
-        };
+        st.qqCooldownRollback = reserveCooldownSlot(lastDispatchAt, cooldownKey, now);
         if (!wasMentioned) st.batchDispatch = true;
         await next();
       },
