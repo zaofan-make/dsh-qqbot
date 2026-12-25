@@ -67,8 +67,11 @@ export interface OfficialImSenderOptions {
   dataRoot?: string;
   /** 可选表情包图库目录（传入后 `sendMedia` 同步执行 `StickerGate` 检查并继承父群 `bannedGroups`） */
   stickerDir?: string;
-  /** 可选外发消息确认回调：每当本发送器成功发出一条带 ID 的消息时通知上层绑定到当前活跃回合 */
-  onMessageSent?: (peerId: string, scope: 'group' | 'c2c', messageId: string) => void;
+  /** 可选回合消息追踪器：在发送进入异步链路前同步捕获当前会话与回合代次，回执到达后按代次安全登记全部消息分片 ID */
+  beginTurnMessageTrack?: (
+    peerId: string,
+    scope: 'group' | 'c2c',
+  ) => ((messageIds: readonly string[]) => void) | undefined;
   logger: Logger;
 }
 
@@ -253,15 +256,57 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
     return s.startsWith(prefix) ? s.slice(prefix.length) : s;
   };
 
-  const notifyMessageSent = (target: ReplyTarget, res: unknown): void => {
-    if (!opts.onMessageSent) return;
-    const rawId = extractResultMessageId(res);
-    if (!rawId) return;
-    const cleanId = normalizeMsgId(rawId);
-    try {
-      if (cleanId) opts.onMessageSent(target.targetId, target.scope, cleanId);
-      if (rawId !== cleanId) opts.onMessageSent(target.targetId, target.scope, rawId);
-    } catch { /* ignore */ }
+  const extractAllResultMessageIds = (res: unknown): string[] => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const addId = (raw: unknown): void => {
+      if (typeof raw !== 'string') return;
+      const trimmed = raw.trim();
+      if (!trimmed) return;
+      const clean = normalizeMsgId(trimmed);
+      if (clean && !seen.has(clean)) { seen.add(clean); out.push(clean); }
+      if (!seen.has(trimmed)) { seen.add(trimmed); out.push(trimmed); }
+    };
+    if (res && typeof res === 'object') {
+      const r = res as Omit<ImSendResultLike, 'message'> & {
+        id?: string;
+        message?: { id?: string; key?: string };
+        parts?: readonly { id?: string }[];
+        ids?: readonly string[];
+      };
+      if (Array.isArray(r.handle?.parts)) {
+        for (const p of r.handle.parts) addId(p?.id);
+      }
+      if (Array.isArray(r.handle?.ids)) {
+        for (const id of r.handle.ids) addId(id);
+      }
+      addId(r.handle?.id);
+      addId(r.message?.id);
+      addId(r.message?.key);
+      if (Array.isArray(r.parts)) {
+        for (const p of r.parts) addId(p?.id);
+      }
+      if (Array.isArray(r.ids)) {
+        for (const id of r.ids) addId(id);
+      }
+      addId(r.id);
+    }
+    return out;
+  };
+
+  /** 在异步发送发起前同步固定本回合归属，异步回执/流式 onOpen 到来时登记全部分片 ID */
+  const startTurnTrack = (target: ReplyTarget): ((res: unknown) => void) => {
+    const pref = target.platformRef as { skipTurnTrack?: boolean } | undefined;
+    if (!opts.beginTurnMessageTrack || pref?.skipTurnTrack === true) {
+      return () => {};
+    }
+    const commit = opts.beginTurnMessageTrack(target.targetId, target.scope);
+    if (!commit) return () => {};
+    return (res: unknown) => {
+      const ids = extractAllResultMessageIds(res);
+      if (ids.length === 0) return;
+      try { commit(ids); } catch { /* ignore */ }
+    };
   };
 
   const removeTrackedCard = (cardHandle: string): void => {
@@ -712,9 +757,10 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
   const sendMarkdown = async (target: ReplyTarget, content: string): Promise<unknown> => {
     const text = String(content ?? '');
     if (!text.trim()) return undefined;
+    const track = startTurnTrack(target);
     const { chatKey, chatType, sendOpts, channelId, implicitQuoteCandidate } = resolveSendTarget(target);
     const res = await callSendMarkdown(chatKey, chatType, channelId, text, sendOpts, implicitQuoteCandidate);
-    notifyMessageSent(target, res);
+    track(res);
     return res;
   };
 
@@ -746,6 +792,7 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
     signal?: AbortSignal,
   ): Promise<unknown> => {
     const text = String(content ?? '');
+    const track = startTurnTrack(target);
     const { chatKey, chatType, sendOpts, channelId, implicitQuoteCandidate } = resolveSendTarget(target);
     const chan = channelInfo(chatKey);
     const built = buildOfficialButtonCardElement({
@@ -761,7 +808,7 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
     if (!built) {
       if (!text.trim()) return undefined;
       const plainRes = await callSendMarkdown(chatKey, chatType, channelId, text, sendOpts, implicitQuoteCandidate);
-      notifyMessageSent(target, plainRes);
+      track(plainRes);
       const trackedPlain = trackSentCard(chatKey, target, plainRes, []);
       if (trackedPlain.cardHandle || trackedPlain.messageId) {
         if (plainRes && typeof plainRes === 'object') {
@@ -778,7 +825,7 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
 
     try {
       const res = await callSendElement(chatKey, chatType, channelId, built.element, sendOpts, implicitQuoteCandidate);
-      notifyMessageSent(target, res);
+      track(res);
       // 平台确认投递（含 confirmed/partial）后才正式提交按钮并执行容量淘汰
       buttonRegistry.commit(built.registeredIds);
       const tracked = trackSentCard(chatKey, target, res, built.registeredIds);
@@ -809,7 +856,7 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
       logger.warn?.(`[im-bridge] 交互按钮卡片发送失败，已回退纯 Markdown (${chatKey}): ${errMsg}`);
       if (!text.trim()) throw err;
       const fallbackRes = await callSendMarkdown(chatKey, chatType, channelId, text, sendOpts, implicitQuoteCandidate);
-      notifyMessageSent(target, fallbackRes);
+      track(fallbackRes);
       return fallbackRes;
     }
   };
@@ -1028,40 +1075,70 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
     kind: 'image' | 'video' | 'voice' | 'file',
     source: { url?: string; localPath?: string },
   ): Promise<{ id?: string }> => {
+    const track = startTurnTrack(target);
     const rawLocalPath = String(source.localPath ?? '').trim();
-    // 统一先将 file:// URL 还原为本地文件系统路径，防止绕过 StickerGate.isStickerPath 校验
+    const rawUrl = String(source.url ?? '').trim();
+    // 统一先将 source.localPath 或 source.url 中的 file:// URL 还原为本地路径，防止绕过 StickerGate 校验
+    const localSourceRaw = rawLocalPath || (/^file:\/\//i.test(rawUrl) ? rawUrl : '');
     const localPath = (() => {
-      if (!rawLocalPath) return '';
-      if (/^file:\/\//i.test(rawLocalPath)) {
-        try { return fileURLToPath(rawLocalPath); } catch { return rawLocalPath; }
+      if (!localSourceRaw) return '';
+      if (/^file:\/\//i.test(localSourceRaw)) {
+        try { return fileURLToPath(localSourceRaw); } catch { return localSourceRaw; }
       }
-      return rawLocalPath;
+      return localSourceRaw;
     })();
-    const url = String(source.url ?? '').trim();
-    // 表情包发送闸门：话题线程按三层兜底解析 parentGroupId（platformRef → 内存 peerContexts → 持久化 known-chats.jsonl）
+    const url = rawLocalPath || !(/^file:\/\//i.test(rawUrl)) ? rawUrl : '';
+
+    // 先解析真实投递目的地，按实际 chatKey/channelId 校验贴纸闸门，防止扩展传入错配的 target/parentPeerId 绕过父群禁发
+    const { chatKey, chatType, sendOpts, channelId, implicitQuoteCandidate } = resolveSendTarget(target, { allowImplicitQuote: true });
+    const destPeerId = String(channelId || target.targetId || '').trim();
+    const isGroupDestination = target.scope === 'group' || chatType === 'group' || chatType === 'thread';
+
     let stickerChecked = false;
     let stickerGroupId: string | undefined;
-    if (stickerDir && localPath && target.scope === 'group' && target.targetId) {
+    if (stickerDir && localPath && isGroupDestination && destPeerId) {
       const pref = target.platformRef as Partial<OfficialPlatformRef> | undefined;
-      const remembered = getPeerContext(target.targetId);
-      const fromRef = typeof pref?.parentPeerId === 'string' && pref.parentPeerId.trim()
+      const ledgerParents = loadKnownThreadParents(opts.dataRoot ?? '', stickerDir);
+      const trustedParentFromCtx = getPeerContext(destPeerId)?.parentPeerId;
+      const trustedParentFromLedger = ledgerParents.get(`group:${destPeerId}`) || undefined;
+      const trustedParentId = trustedParentFromCtx || trustedParentFromLedger || undefined;
+      const callerParentId = typeof pref?.parentPeerId === 'string' && pref.parentPeerId.trim()
         ? pref.parentPeerId.trim()
         : undefined;
-      const fromLedger = !fromRef && !remembered?.parentPeerId
-        ? (loadKnownThreadParents(opts.dataRoot ?? '', stickerDir).get(`group:${target.targetId}`) || undefined)
+      const declaredTargetId = target.targetId && target.targetId !== destPeerId ? target.targetId.trim() : undefined;
+      const declaredTargetParent = declaredTargetId
+        ? (getPeerContext(declaredTargetId)?.parentPeerId || ledgerParents.get(`group:${declaredTargetId}`) || undefined)
         : undefined;
-      const parentGroupId = fromRef || remembered?.parentPeerId || fromLedger || undefined;
-      stickerGroupId = target.targetId;
-      const verdict = getStickerGate(stickerDir, logger).checkMedia({
-        groupId: stickerGroupId,
-        ...(parentGroupId ? { parentGroupId } : {}),
+
+      // 主体以真实投递目的地 + 可信父群优先；若调用方额外声明的 target/parent 命中 bannedGroups 也一并拒绝（严格 fail-closed）
+      const gate = getStickerGate(stickerDir, logger);
+      stickerGroupId = destPeerId;
+      const primaryVerdict = gate.checkMedia({
+        groupId: destPeerId,
+        ...(trustedParentId ? { parentGroupId: trustedParentId } : {}),
         kind,
         localPath,
       });
-      if (!verdict.allowed) {
-        throw new StickerGateDenied(verdict.reason ?? '被表情包闸门拦截');
+      if (!primaryVerdict.allowed) {
+        throw new StickerGateDenied(primaryVerdict.reason ?? '被表情包闸门拦截');
       }
-      stickerChecked = verdict.isSticker;
+      const extraChecks: Array<{ groupId: string; parentGroupId?: string }> = [];
+      if (callerParentId && callerParentId !== trustedParentId) {
+        extraChecks.push({ groupId: destPeerId, parentGroupId: callerParentId });
+      }
+      if (declaredTargetId) {
+        extraChecks.push({
+          groupId: declaredTargetId,
+          ...(declaredTargetParent ? { parentGroupId: declaredTargetParent } : {}),
+        });
+      }
+      for (const extra of extraChecks) {
+        const ev = gate.checkMedia({ ...extra, kind, localPath });
+        if (!ev.allowed) {
+          throw new StickerGateDenied(ev.reason ?? '被表情包闸门拦截');
+        }
+      }
+      stickerChecked = primaryVerdict.isSticker;
     }
     // 本地文件 ≤10MB 异步内联为 `data:<mime>;base64,...`（不阻塞事件循环，直走 im-core 内存解码）；>10MB 回退 `file://`。
     const inlineDataUrl = localPath ? await toOfficialDataUrl(localPath) : undefined;
@@ -1081,7 +1158,6 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
         })();
 
     const element = buildOfficialMediaElement(kind, src, name);
-    const { chatKey, chatType, sendOpts, channelId, implicitQuoteCandidate } = resolveSendTarget(target, { allowImplicitQuote: true });
     let res: ImSendResultLike | undefined;
     try {
       res = await callSendElement(chatKey, chatType, channelId, element, sendOpts, implicitQuoteCandidate) as ImSendResultLike | undefined;
@@ -1093,7 +1169,7 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
     if (stickerChecked && stickerDir && stickerGroupId && localPath) {
       try { getStickerGate(stickerDir, logger).noteSent(stickerGroupId, localPath); } catch { /* ignore */ }
     }
-    notifyMessageSent(target, res);
+    track(res);
     const id = extractResultMessageId(res);
     return id ? { id } : {};
   };
@@ -1162,6 +1238,8 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
     let streamPromise: Promise<import('./types.js').ImMessageStreamLike | undefined> | undefined;
     let degraded = false;
     let streamOpened = false;
+    // 在流式会话建链前同步固定回合归属，首帧建好（onOpen）与收尾（close）均立即登记全部分片 ID
+    const track = startTurnTrack(target);
 
     const ensureStream = async () => {
       if (degraded) return undefined;
@@ -1172,7 +1250,10 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
           return undefined;
         }
         const { chatKey, sendOpts, implicitQuoteCandidate } = resolveSendTarget(target, { allowImplicitQuote: true });
-        streamPromise = im.stream(chatKey, sendOpts).then((st) => {
+        streamPromise = im.stream(chatKey, {
+          ...sendOpts,
+          onOpen: (handle) => { track({ handle }); },
+        }).then((st) => {
           streamOpened = true;
           if (implicitQuoteCandidate) markQuoted(implicitQuoteCandidate);
           return st;
@@ -1198,7 +1279,7 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
         if (st) {
           try {
             const closeRes = await st.close(buildOfficialMarkdownElement(latest));
-            notifyMessageSent(target, closeRes);
+            track(closeRes);
             return closeRes;
           } catch (err) {
             logger.warn?.(`[im-bridge] stream.close 失败 (${streamOpened ? '流式首帧已发出，不重复发静态整文' : '回退静态发送'}): ${err instanceof Error ? err.message : String(err)}`);

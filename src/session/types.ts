@@ -143,6 +143,8 @@ export interface SessionRecord {
   panelTurnAuthorized?: boolean;
   /** LLM 回合进行中标记: 入站预占位或出站事件期间=true, turn/end 复位 → debounce 见它忙就把新消息全攒着 */
   turnActive?: boolean;
+  /** 单调递增回合代次（每次新开回合、turn/end 或完整换代复位递增；自愈保活时保持不变，用于防止跨回合异步回执污染） */
+  turnSeq?: number;
   /** 本回合已向外部通道发出的机器人消息 ID 集合（含原始 key 与去前缀裸 ID），用于严格绑定表情中断手势 */
   currentTurnMessageIds?: Set<string>;
   /**

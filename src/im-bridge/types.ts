@@ -116,6 +116,8 @@ export interface ImSendOptionsLike {
   referrer?: unknown;
   session?: string;
   fitLimit?: boolean;
+  /** `ctx.im.stream` 原生首帧建好回调（DSH 0.4.0）：流式卡片一创建即吐出 handle */
+  onOpen?: (handle: ImMessageHandleLike) => void;
 }
 
 export interface ImMessageHandleLike {

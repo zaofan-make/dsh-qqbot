@@ -455,7 +455,8 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
           || (resolvedConfig as unknown as { dataRoot?: string }).dataRoot
           || join(String((resolvedConfig as unknown as { cwd?: string }).cwd || process.cwd()), 'dshqqbot'),
         );
-        const stickerDir0 = String(mm0?.stickerDataDir || stickerDirOf(resolvedConfig) || '').trim() || undefined;
+        const rawStickerDir0 = String(mm0?.stickerDataDir || stickerDirOf(resolvedConfig) || '');
+        const stickerDir0 = rawStickerDir0.trim() ? rawStickerDir0 : undefined;
         const tag0 = mm0
           ? instanceTagOfManager(mm0 as never)
           : String((resolvedConfig as unknown as { preset?: string }).preset || '').trim();

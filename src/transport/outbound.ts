@@ -979,8 +979,10 @@ const by = Array.from(new Set([...(byArr.length > 0 ? byArr : []), "turn-once"])
     // LLM 回合进行中(turnActive=true): debounce 见忙就把该会话新消息全攒着;
     // turn/end 复位 false → 攒的消息才批量入站。assistant/tool 事件=回合活跃。
     if (event.type === 'turn/end') {
-      // ★ 2026-12-06（fork 移植）：复位也走统一口径（顺带清 turnActiveAt）
+      // ★ 2026-12-06（fork 移植）：复位也走统一口径（顺带清 turnActiveAt）；仅在真实回合结束时推进代次并清本回合消息 ID
       clearTurnActive(record);
+      record.turnSeq = (record.turnSeq ?? 0) + 1;
+      record.currentTurnMessageIds?.clear();
       // ★ 2026-12-18：DSH Web 直发主人回合标记随回合结束一并撤销（与 session-manager 的 session/event 监听双保险）
       try { this.manager.clearWebDirectTurn?.(record.sessionId); } catch { /* ignore */ }
       // 插话计数随回合结束清零（2026-10-09）→ 下一回合的第一次插话又用完整提示

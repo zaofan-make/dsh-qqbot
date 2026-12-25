@@ -18,6 +18,7 @@ import { registerGatewayEventListener } from '../features/ext-gateway-events.js'
 import { reserveCooldownSlot } from '../gateway/debounce.js';
 import { SessionManager } from '../session/session-manager.js';
 import { getManagerByNs } from '../features/session-registry.js';
+import { healStuckTurn, markTurnDispatched, noteTurnProgress } from '../session/turn-activity.js';
 import { closeFileAsync } from '../shared/async-append.js';
 
 const noop = () => {};
@@ -887,12 +888,34 @@ describe('PR-D: 渠道能力探测与 im/reaction（安全过滤 + 扩展透传 
         { localPath: stickerFile },
       )).rejects.toBeInstanceOf(StickerGateDenied);
 
-      // file:// URL 形式路径 → 先 fileURLToPath 还原，照样命中 StickerGateDenied
+      // file:// URL 形式路径（分别通过 localPath 和 url 传入）→ 先 fileURLToPath 还原，照样命中 StickerGateDenied
       const fileUrl = pathToFileURL(stickerFile).href;
       await expect(sender.sendMedia(
         { scope: 'group', targetId: 'omt_dock_thread' },
         'image',
         { localPath: fileUrl },
+      )).rejects.toBeInstanceOf(StickerGateDenied);
+
+      await expect(sender.sendMedia(
+        { scope: 'group', targetId: 'omt_dock_thread' },
+        'image',
+        { url: fileUrl },
+      )).rejects.toBeInstanceOf(StickerGateDenied);
+
+      // 伪造目标/父群错配（扩展传虚假 targetId/parentPeerId 指向非禁群，但实际 chatKey 投递到禁发父群的子话题）→ 按真实目的地拦截
+      await expect(sender.sendMedia(
+        {
+          scope: 'group',
+          targetId: 'oc_allowed_decoy',
+          platformRef: {
+            chatKey: 'lark:cli_v2|omt_dock_thread',
+            chatType: 'thread',
+            isThread: true,
+            parentPeerId: 'oc_allowed_decoy_parent',
+          },
+        },
+        'image',
+        { localPath: stickerFile },
       )).rejects.toBeInstanceOf(StickerGateDenied);
 
       expect(sendSpy).not.toHaveBeenCalled();
@@ -1070,6 +1093,51 @@ describe('PR-D: 渠道能力探测与 im/reaction（安全过滤 + 扩展透传 
       // 对精确命中的本回合消息 ID 点 ❌ → 立即取消
       await emitReaction('om_turn_sent_1', Date.now() + 200);
       expect(cancelSpy).toHaveBeenCalledTimes(1);
+
+      // C. v3 回归：
+      //    1) 流式 openStream 首帧 onOpen 立即登记 ID（含多分片），生成中途点 ❌ 可精确命中；
+      //    2) healStuckTurn 自愈保活不清空当前回合 ID；
+      //    3) 异步发送跨 turnSeq 切回合后绝不污染新回合 currentTurnMessageIds。
+      let resolveDelayedSend: ((val: unknown) => void) | undefined;
+      const streamCalls: Array<{ onOpen?: (h: unknown) => void }> = [];
+      (im as Record<string, unknown>).stream = vi.fn(async (_chatKey: string, opts?: { onOpen?: (h: unknown) => void }) => {
+        streamCalls.push(opts ?? {});
+        opts?.onOpen?.({ parts: [{ id: 'om_stream_open_1' }, { id: 'om_stream_open_2' }] });
+        return {
+          update: () => {},
+          close: async () => ({ status: 'confirmed' as const, handle: { parts: [{ id: 'om_stream_close_3' }] } }),
+        };
+      });
+      const origSendMd = im.sendMarkdown;
+      im.sendMarkdown = vi.fn(() => new Promise((r) => { resolveDelayedSend = r; })) as never;
+
+      // 开启全新回合（turnSeq 递增、清空旧 ID）
+      markTurnDispatched(rec, Date.now(), { refresh: true });
+      expect(rec.currentTurnMessageIds?.size ?? 0).toBe(0);
+
+      // 发起一条慢异步发送（在回合切代前捕获 turnSeq）
+      const slowSendPromise = liveSender.sendMarkdown({ scope: 'group', targetId: 'oc_g1' }, '旧回合慢消息');
+
+      // 在慢发送回来前，流式卡片首帧 onOpen 登记全部分片 ID
+      const stream = liveSender.openStream!({ scope: 'group', targetId: 'oc_g1' });
+      await stream.update('流式首帧…');
+      expect(rec.currentTurnMessageIds?.has('om_stream_open_1')).toBe(true);
+      expect(rec.currentTurnMessageIds?.has('om_stream_open_2')).toBe(true);
+
+      // 卡死自愈（keepOrigin: true）后工具恢复进展，不得清空本回合已登记的流式首帧 ID
+      rec.turnActiveAt = Date.now() - 30 * 60_000;
+      rec.turnProgressAt = undefined;
+      expect(healStuckTurn(rec)).toBe(true);
+      noteTurnProgress(rec);
+      expect(rec.currentTurnMessageIds?.has('om_stream_open_1')).toBe(true);
+
+      // 开启下一全新回合（递增 turnSeq 并清空集合），此时旧回合的慢发送才回来 → 绝不污染新回合
+      markTurnDispatched(rec, Date.now(), { refresh: true });
+      expect(rec.currentTurnMessageIds?.size ?? 0).toBe(0);
+      resolveDelayedSend?.({ status: 'confirmed' as const, handle: { parts: [{ id: 'om_stale_from_prev_turn' }] } });
+      await slowSendPromise;
+      expect(rec.currentTurnMessageIds?.has('om_stale_from_prev_turn')).toBe(false);
+      im.sendMarkdown = origSendMd;
     } finally {
       await handle.dispose();
     }

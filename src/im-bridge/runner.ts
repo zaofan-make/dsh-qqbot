@@ -18,6 +18,7 @@ import type { Logger, ReplyTarget } from '../types.js';
 import { SessionManager, type DshAgentRegistry } from '../session/index.js';
 import { createOutboundHandler } from '../transport/outbound.js';
 import { dataRootOf, stickerDirOf } from '../gateway/data-root.js';
+import { loadKnownThreadParents } from '../features/warm-sessions.js';
 import { isUncertainNetworkError, registerOutboundOwner, unregisterOutboundOwner } from '../features/ext-outbound.js';
 import { registerSessionManager } from '../features/session-registry.js';
 import {
@@ -343,13 +344,20 @@ export class ClaimedBotRuntime {
       getFallbackBot: opts.getFallbackBot,
       dataRoot: dr,
       stickerDir,
-      onMessageSent: (peerId, scope, messageId) => {
+      beginTurnMessageTrack: (peerId, scope) => {
         const rec = this.manager?.findByPeer(scope, peerId);
-        if (!rec || rec.turnDispatched !== true) return;
-        if (!rec.currentTurnMessageIds) rec.currentTurnMessageIds = new Set();
-        if (rec.currentTurnMessageIds.size < 64) {
-          rec.currentTurnMessageIds.add(messageId);
-        }
+        if (!rec || rec.turnDispatched !== true) return undefined;
+        const capturedRec = rec;
+        const capturedSeq = rec.turnSeq ?? 0;
+        return (messageIds) => {
+          if (capturedRec.turnDispatched !== true || (capturedRec.turnSeq ?? 0) !== capturedSeq) return;
+          if (this.manager?.findByPeer(scope, peerId) !== capturedRec) return;
+          if (!capturedRec.currentTurnMessageIds) capturedRec.currentTurnMessageIds = new Set();
+          for (const mid of messageIds) {
+            if (capturedRec.currentTurnMessageIds.size >= 64) break;
+            if (mid) capturedRec.currentTurnMessageIds.add(mid);
+          }
+        };
       },
       logger: this.logger,
     });
@@ -686,20 +694,25 @@ export class ClaimedBotRuntime {
     if (messageKey) this.seenMessages.delete(messageKey);
   }
 
-  /** 启动就绪后触发本认领机器人的持久化投递日志恢复（非阻塞、幂等、2 分钟防诈尸 TTL、复核实时访问策略含话题父群继承） */
+  /** 启动就绪后触发本认领机器人的持久化投递日志恢复（非阻塞、幂等、2 分钟防诈尸 TTL、复核实时访问策略含话题父群继承与台账兜底） */
   triggerPendingDeliveryRecovery(): void {
     if (this.disposed) return;
     void this.manager.recoverPendingDeliveries({
       isAllowed: (entry) => {
         const pref = entry.replyTarget?.platformRef as { isThread?: unknown; parentPeerId?: unknown } | undefined;
-        const parentPeerId = typeof pref?.parentPeerId === 'string' && pref.parentPeerId.trim()
+        const prefParent = typeof pref?.parentPeerId === 'string' && pref.parentPeerId.trim()
           ? pref.parentPeerId.trim()
           : undefined;
+        const ledgerParent = !prefParent && entry.scope === 'group'
+          ? (loadKnownThreadParents(this.dataRoot, stickerDirOf(this.botConfig)).get(`group:${entry.peerId}`) || undefined)
+          : undefined;
+        const parentPeerId = prefParent || ledgerParent;
+        const isThread = pref?.isThread === true || Boolean(ledgerParent);
         return this.isAccessAllowed({
           scope: entry.scope,
           peerId: entry.peerId,
           senderId: entry.senderId ?? '',
-          ...(pref?.isThread === true ? { isThread: true } : {}),
+          ...(isThread ? { isThread: true } : {}),
           ...(parentPeerId ? { parentPeerId } : {}),
         } as InboundEnvelope);
       },
@@ -881,6 +894,7 @@ export class ClaimedBotRuntime {
             ...(isThread ? { isThread: true } : {}),
             ...(parentChatKey ? { parentChatKey } : {}),
             ...(parentPeerId ? { parentPeerId } : {}),
+            skipTurnTrack: true,
             via: 'dsh-im',
           } as unknown as Record<string, unknown>,
         };

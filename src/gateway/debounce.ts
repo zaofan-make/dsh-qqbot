@@ -1026,6 +1026,41 @@ export function debounceLayer(
             ? trigThread.parentPeerId.trim()
             : gid;
           if (!hasMention && !allSilentOnly && groupCooldownKey) {
+            // 取得串行执行权后复查共享冷却（与私聊分支一致），防止兄弟话题同毫秒排队越过父群 freeIntervalSec
+            const freeSecFlush = Math.max(0, num((config.behavior as { freeIntervalSec?: unknown })?.freeIntervalSec, 0));
+            if (!hasForceWake && freeSecFlush > 0) {
+              const nowMs = Date.now();
+              const lastAt = cooldownAt.get(groupCooldownKey) ?? 0;
+              const passedMs = nowMs - lastAt;
+              if (lastAt > 0 && passedMs < freeSecFlush * 1000) {
+                const retryMs = Math.max(500, freeSecFlush * 1000 - passedMs);
+                let targetW = windows.get(key);
+                if (!targetW) {
+                  targetW = {
+                    entries: [...entries],
+                    timer: null,
+                    quote: w.quote,
+                    quoteByMsg: w.quoteByMsg,
+                    turnDeferred: w.turnDeferred,
+                    ...(w.nameLookup ? { nameLookup: w.nameLookup } : {}),
+                    ...(flushPreDownloaded.size > 0 ? { preDownloadedByUrl: new Map(flushPreDownloaded) } : {}),
+                  };
+                  windows.set(key, targetW);
+                } else {
+                  targetW.entries = [...entries, ...targetW.entries];
+                  if (w.nameLookup && !targetW.nameLookup) targetW.nameLookup = w.nameLookup;
+                  if (flushPreDownloaded.size > 0) {
+                    if (!targetW.preDownloadedByUrl) targetW.preDownloadedByUrl = new Map();
+                    for (const [u, f] of flushPreDownloaded) if (!targetW.preDownloadedByUrl.has(u)) targetW.preDownloadedByUrl.set(u, f);
+                  }
+                }
+                clearTimer(targetW);
+                targetW.timer = setTimeout(() => void flush(key, targetW!), retryMs);
+                targetW.timer.unref?.();
+                dbg(`flush 串行区复查父群冷却 defer ${Math.round(retryMs / 1000)}s key=${key} cdKey=${groupCooldownKey} n=${entries.length}`);
+                return;
+              }
+            }
             state.qqCooldownRollback = reserveCooldownSlot(cooldownAt, groupCooldownKey);
           }
           // ★ 2026-12-18（PR #155 复审）：按窗口各条消息的结构化附件逐条下载 file 附件（含早于 curMsg 的文件），
