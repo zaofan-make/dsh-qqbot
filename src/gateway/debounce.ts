@@ -275,7 +275,9 @@ function interjectNoteFor(seq: number, sessionId?: string): string {
 }
 
 function shortSender(v: unknown): string {
-  const s = String(v ?? '').trim();
+  const s = escapeBodyQuotes(
+    String(v ?? '').replace(/[\r\n]+/g, ' ').replace(/\[/g, '［').replace(/\]/g, '］'),
+  ).trim();
   if (!s) return '群友';
   return s.length > 8 ? '…' + s.slice(-6) : s;
 }
@@ -444,8 +446,10 @@ export function mergeC2cDebounceEntries(
   };
   if (isMixedNudgeBatch) {
     delete merged.nudge;
-    merged.msgType = 0;
-    if ('messageType' in merged) merged.messageType = 0;
+    if (nudges[entries.length - 1] || merged.msgType === 104 || merged.messageType === 104) {
+      merged.msgType = 0;
+      if ('messageType' in merged) merged.messageType = 0;
+    }
     if (!String(merged.senderName ?? '').trim()) {
       for (let i = 0; i < entries.length; i += 1) {
         const candidateName = String(entries[i]?.msg.senderName ?? '').trim() || nudges[i]?.from.displayName || '';
