@@ -60,6 +60,9 @@ import { debounceLayer, injectSynthetic } from './debounce.js';
 import { faceTagResolver } from '../features/face-tags.js';
 import { peerOfMessage } from '../shared/peer-key.js';
 import { createPeerSerialGate } from './peer-serial-gate.js';
+import { buildGatewayEventScope, dispatchGatewayEvent } from '../features/ext-gateway-events.js';
+import { rememberUserName } from '../features/session-kind.js';
+import { extractQqNudge, type QqNudgeInfo } from '../shared/qq-nudge.js';
 
 /**
  * 算「本会话此刻还有没有活」（给 `onWake` 的扩展用，决定要不要切权限）。
@@ -339,6 +342,63 @@ export async function setupMiddlewares(
     },
   }));
 
+  // 3.5. QQ 官方「戳一戳（message_type=104 / nudge）」归一化、真名回填与扩展事件派发
+  //   位置在 messageFilter(去重) 与 accessPolicy(访问控制) 之后，确保重复投递或被拒访的戳一戳绝不泄漏给扩展；
+  //   同时早于 quoteRef / attributionLedger / mediaHistory / mentionGate，使全链路共享统一的 ctx.state.nudge
+  //   并在单聊场景下第一时间从 nudge.from.username / raw.author.username 回填发送者真名。
+  const gwEventScope = buildGatewayEventScope({
+    settingsNs: config.settingsNs,
+    appId: config.appId,
+    dataRoot: dataRootOf(config),
+  });
+  bot.use(async (mCtx: MiddlewareContext, next: () => Promise<void>) => {
+    const nudge = extractQqNudge(mCtx.message);
+    if (nudge) {
+      (mCtx.state as Record<string, unknown>).nudge = nudge;
+      const msgObj = mCtx.message as unknown as {
+        senderId?: string;
+        senderName?: string;
+        content?: string;
+        messageId?: string;
+        groupOpenid?: string;
+        timestamp?: string;
+        raw?: unknown;
+        nudge?: QqNudgeInfo;
+      };
+      msgObj.nudge = nudge;
+      if (!String(msgObj.senderName ?? '').trim() && nudge.from.displayName) {
+        msgObj.senderName = nudge.from.displayName;
+      }
+      if (nudge.scope === 'c2c' && nudge.from.displayName && msgObj.senderId) {
+        try {
+          rememberUserName(String(config.appId ?? '').trim() || 'default', String(msgObj.senderId), nudge.from.displayName);
+        } catch { /* ignore */ }
+      }
+      if (!String(msgObj.content ?? '').trim() && nudge.content) {
+        msgObj.content = nudge.content;
+      }
+      logger.info(
+        `[qq-nudge] 收到戳一戳 scope=${nudge.scope} from=${nudge.from.displayName || nudge.from.id} `
+        + `to=${nudge.to.displayName || nudge.to.id} targetsBot=${nudge.targetsBot} content="${nudge.content}"`,
+      );
+      dispatchGatewayEvent(
+        gwEventScope,
+        'QQ_NUDGE',
+        {
+          ...nudge,
+          messageId: String(msgObj.messageId ?? ''),
+          senderId: String(msgObj.senderId ?? ''),
+          ...(msgObj.groupOpenid ? { groupOpenid: String(msgObj.groupOpenid) } : {}),
+          timestamp: String(msgObj.timestamp ?? ''),
+          replyTarget: mCtx.replyTarget,
+          raw: msgObj.raw,
+        },
+        logger,
+      );
+    }
+    await next();
+  });
+
   // 3.9. 引用消息解析（记录每条消息 + 解析被引用原文）
   //   ⚠️ 2026-10-01 **前移**（原在第 11 步）: 群历史缓冲在第 4 步, 而它记 content 时要读
   //   `ctx.state.quote` —— 顺序反了的话这里永远是 undefined, 历史行里就永远没有 `[引]…[/引]`,
@@ -580,14 +640,35 @@ export async function setupMiddlewares(
   bot.use(mentionGate({
     requireMentionInGroup: config.requireMention,
     // ★ 2026-10-12：入站扩展的 `forceWake` 必须能**跳过 @ 门控**（"强唤醒优先"落到门控这一层）。
-    //   为什么用 resolveConfig：SDK 里 `dynamic?.requireMentionInGroup` 是**最高优先**的入参
-    //   （它被当成 resolvePolicy 的 explicit 参数，压过静态选项与 ctx.state.policy），
-    //   而没被 forceWake 时这里返回空对象 → 判定与原来**逐字一致**（零回归）。
-    //   语义：置了 forceWake ⇒ 这一条按"无需 @"放行（wasMentioned 仍如实为 false，不伪造 (@you)）。
-    resolveConfig: (ctx) => (ctx.state as { qqInboundForceWake?: unknown }).qqInboundForceWake === true
-      ? { requireMentionInGroup: false }
-      : {},
+    // ★ 2026-12-25：QQ 群全量模式（GROUP_MESSAGE_CREATE）下戳机器人（message_type=104 且 nudge.to.is_you=true）
+    //   不携带 mentions 数组与 <@appId>，同样应视为直接点名机器人放行（群友互戳 targetsBot=false 仍受 requireMention 约束）。
+    resolveConfig: (ctx) => {
+      if ((ctx.state as { qqInboundForceWake?: unknown }).qqInboundForceWake === true) {
+        return { requireMentionInGroup: false };
+      }
+      if ((ctx.state as { nudge?: QqNudgeInfo }).nudge?.targetsBot === true) {
+        return { requireMentionInGroup: false };
+      }
+      return {};
+    },
   }));
+
+  // 5.2 群聊戳机器人（targetsBot=true）统一补齐 ctx.state.mention.wasMentioned = true：
+  //     放在 mentionGate 之后、onDecide（5.5）之前，确保：
+  //     ① 群全量模式下戳机器人走 mentionIntervalSec 且豁免价值评分误拦；
+  //     ② 用户的 onDecide 扩展仍可按需覆盖（如 ctx.decide({ mention: 'ignore' })）。
+  bot.use(async (ctx: MiddlewareContext, next: () => Promise<void>) => {
+    const nudge = (ctx.state as { nudge?: QqNudgeInfo }).nudge;
+    if (nudge?.targetsBot === true && ctx.message.kind === 'group') {
+      const st = ctx.state as { mention?: { wasMentioned?: boolean; [k: string]: unknown } };
+      if (st.mention && typeof st.mention === 'object') {
+        st.mention.wasMentioned = true;
+      } else {
+        st.mention = { wasMentioned: true };
+      }
+    }
+    await next();
+  });
 
   // 5.5 用户「入站中间件」扩展点（第五套扩展，2026-10-12）—— ★晚挂点（默认导出 / onDecide）★
   //     早挂点（onInbound）挂在第 3.95 步（记群历史之前），装载/热重载与运行环境都在那里一次办好；
@@ -627,7 +708,7 @@ export async function setupMiddlewares(
       //   它直接复用这份结果，不再二次解析。否则两次调用间隔超过 1s 缓存过期，
       //   一旦重读失败就回退闭包（dryRun=false）⇒ 演练模式照样撤回。
       try { (ctx.state as Record<string, unknown> | undefined) ??= {} as Record<string, unknown>; (ctx.state as Record<string, unknown>).__autoRecall = ar; } catch { /* 只影响复用，不影响主链 */ }
-      if (m && ar?.enabled === true && m.messageId && m.groupOpenid) {
+      if (m && !(ctx.state as { nudge?: unknown }).nudge && ar?.enabled === true && m.messageId && m.groupOpenid) {
         const kws = (ar.keywords ?? []).map((k) => String(k).trim()).filter(Boolean);
         const lower = String(m.content ?? "").toLowerCase();
         const hit = kws.some((k) => lower.includes(k.toLowerCase()));

@@ -68,6 +68,7 @@ import {
   type ChannelInfo,
   type ChannelInfoOrProvider,
 } from './channel-capabilities.js';
+import type { QqNudgeInfo } from '../shared/qq-nudge.js';
 
 /** 媒体类型（与 sender.sendMedia 的 kind 对齐） */
 export type ExtMediaKind = 'image' | 'voice' | 'video' | 'file';
@@ -380,6 +381,8 @@ export interface ExtInboundCaps {
     isOwner: boolean;
     mentions: unknown[];
     quoted: { text: string; id?: string; fromSelf?: boolean } | undefined;
+    /** QQ 官方戳一戳信息（仅 `message_type=104` / `nudge` 消息有值） */
+    nudge: QqNudgeInfo | undefined;
     platform: { mentioned: boolean };
   };
   /** 该扩展自己的持久化（与禁言名单同一个文件） */

@@ -37,6 +37,7 @@ import type { SessionManager } from '../session/index.js';
 import type { InteractionAckCode } from '../api/group-admin.js';
 import type { Logger } from '../types.js';
 import { readGroupMembers } from './chat-ledger.js';
+import { extractQqNudge } from '../shared/qq-nudge.js';
 
 const BTN_PREFIX = 'q:';
 /** 抢答按钮前缀（claim）：点击后把回答权转移给点击者，全员可点 */
@@ -973,6 +974,7 @@ export class QqUserQuestionsController {
     msg: { kind?: string; peerId?: string; senderId?: string; content?: string; groupOpenid?: string },
     replyTarget: ReplyTarget,
   ): Promise<boolean> {
+    if (extractQqNudge(msg)) return false;
     const scope: 'c2c' | 'group' = msg.kind === 'group' ? 'group' : 'c2c';
     const peerId = scope === 'group'
       ? (msg.groupOpenid ?? msg.senderId ?? '')

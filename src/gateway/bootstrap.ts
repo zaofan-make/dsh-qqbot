@@ -20,6 +20,7 @@ import { createQqChannelInfo } from '../features/channel-capabilities.js';
 import type { ToolsRegistryLike } from '../transport/tool-presenter.js';
 import type { QQBotSender } from '../transport/outbound-buffer.js';
 import { buildUserAgent } from '../shared/index.js';
+import { extractQqNudge } from '../shared/qq-nudge.js';
 import type { ImQQBotConfig, BotplayEventConfig } from '../config.js';
 import type { Logger } from '../types.js';
 import { setupMiddlewares } from './middleware-setup.js';
@@ -457,7 +458,7 @@ export async function bootstrapGateway(
         ? (_st.__autoRecall as ReturnType<typeof resolveAutoRecall>)
         : resolveAutoRecall(config);
       const msgId = String(msg.messageId ?? '');
-      if (ar?.enabled === true && String((msg as { groupOpenid?: string }).groupOpenid ?? '') !== '' && msgId !== '') {
+      if (ar?.enabled === true && String((msg as { groupOpenid?: string }).groupOpenid ?? '') !== '' && msgId !== '' && !(_st as { nudge?: unknown } | undefined)?.nudge && !extractQqNudge(msg)) {
         const kws = (ar.keywords ?? []).map((k) => String(k).trim()).filter(Boolean);
         const kinds = (ar.kinds ?? []).map(String);
         const textLower = String((msg as { content?: string }).content ?? '').toLowerCase();

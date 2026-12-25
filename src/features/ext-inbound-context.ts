@@ -77,6 +77,7 @@ import {
   type ChannelInfoOrProvider,
 } from './channel-capabilities.js';
 import { replaceBotMention, type MentionLike } from '../shared/mention-clean.js';
+import { extractQqNudge, isNudgeTargetingBot, type QqNudgeInfo } from '../shared/qq-nudge.js';
 import {
   appendAudit,
   checkDestructiveAllowed,
@@ -352,6 +353,7 @@ function platformMentioned(ctx: MiddlewareContext, appId: string | undefined): b
       content?: unknown;
     };
     if (String(m?.rawEventType ?? '') === 'GROUP_AT_MESSAGE_CREATE') return true;
+    if (isNudgeTargetingBot(m)) return true;
     if (Array.isArray(m?.mentions) && m.mentions.some((x) => x?.is_you === true)) return true;
     return detectMentionInContent(String(m?.content ?? ''), appId);
   } catch {
@@ -946,6 +948,9 @@ export function inboundCapsOf(ctx: MiddlewareContext, s: ExtCtxSession): ExtInbo
       get isOwner() { return ownerOf(s, senderOf(ctx)); },
       get mentions() { return ((ctx.message as { mentions?: unknown }).mentions ?? []) as unknown[]; },
       get quoted() { return quotedOf(ctx); },
+      get nudge(): QqNudgeInfo | undefined {
+        return (ctx.state as { nudge?: QqNudgeInfo }).nudge ?? extractQqNudge(ctx.message);
+      },
       get platform() { return { mentioned: platformMentioned(ctx, s.env.appId) }; },
     },
     kv: {
@@ -993,6 +998,9 @@ function decorate(ctx: MiddlewareContext, s: ExtCtxSession): void {
   def(c, 'groupId', { get: () => String((ctx.message as { groupOpenid?: unknown }).groupOpenid ?? '') });
   def(c, 'mentions', { get: () => ((ctx.message as { mentions?: unknown }).mentions ?? []) });
   def(c, 'quoted', { get: () => callableWith(() => quotedOf(ctx)) });
+  def(c, 'nudge', {
+    get: () => (ctx.state as { nudge?: QqNudgeInfo }).nudge ?? extractQqNudge(ctx.message),
+  });
   def(c, 'platform', {
     get: () => callableWith(() => ({ mentioned: platformMentioned(ctx, s.env.appId) })),
   });

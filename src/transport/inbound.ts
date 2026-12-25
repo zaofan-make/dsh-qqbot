@@ -35,6 +35,7 @@ import { traceContextless } from '../features/contextless-store.js';
 import { applyInjectRules } from './inject-rules.js';
 import { inferMediaKind, mediaKindLabel } from './media-kind.js';
 import { cleanInboundText, replaceBotMention, mentionsOthers, type MentionLike } from '../shared/mention-clean.js';
+import { extractQqNudge, type QqNudgeInfo } from '../shared/qq-nudge.js';
 import { resolveMentionNames } from '../features/chat-ledger.js';
 import { MK, QUOTE_BEGIN_ALL, QUOTE_END_ALL, findFirstMarker, findLastMarker, escapeBlockMarkers, stripBlockMarkers } from './markers.js';
 import { dataRootOf, stickerDirOf } from '../gateway/data-root.js';
@@ -166,6 +167,8 @@ interface MiddlewareState {
   mention?: MentionState;
   /** 冷却派发标记：群内非@消息在冷却结束后被派发时由冷却中间件置 true（不打假 @you） */
   batchDispatch?: boolean;
+  /** 本防抖窗口内曾含被 @ 或戳机器人的消息（即便后面紧跟 ≥5 条普通消息也不得被评分截断丢失点名豁免） */
+  qqBatchHasMention?: boolean;
   /** 聚合投递标记(2026-09-07): 这批消息发生在 AI 上一轮回合进行中、由 debounce 攒到回合结束后
    *  统一入站 —— 时间上早于 AI 上一次回复, 不是对 AI 回复的回应。AI 读到要明白时间顺序。 */
   aggregated?: boolean;
@@ -1104,7 +1107,7 @@ export async function handleInbound(
         let aggScore: number | undefined;
         /** 2026-09-15 修回归 bug: 聚合窗口历史里任一条 @ 了她也算本轮被点名 ——
          *  原来豁免只看当前那条(mwState.mention), 历史里 @ 了而当前那条没 @ 时会被低估拦下。 */
-        let aggMentioned = false;
+        let aggMentioned = mwState.qqBatchHasMention === true;
         /** 加权明细（进日志，便于事后核对"这个分是怎么平均出来的"） */
         let aggParts: Array<{ n: string; s: number; r: number; w: number }> | undefined;
         // B) 预检提示: 图片消息附一句 —— ⚠️ **只在真·有信息量时才提示**(2026-09-13 主人定):
@@ -2057,7 +2060,22 @@ function assembleAgentBody(
     }
     ownerNickOf = (isGroup && cached?.nicks) ? (cached.nicks.get(String(msg.groupOpenid ?? '')) ?? '') : '';
   }
-  const userMessage = buildUserMessage(userContent, quotePart, msg.senderId, msg.senderName, isGroup, wasMentioned, msgRef, memberNickOf(msg), ownerOpenid, ownerNameOf, ownerNickOf);
+  const nudge = (state as { nudge?: QqNudgeInfo }).nudge ?? extractQqNudge(msg);
+  const effectiveSenderName = msg.senderName || nudge?.from.displayName;
+  const userMessage = buildUserMessage(
+    userContent,
+    quotePart,
+    msg.senderId,
+    effectiveSenderName,
+    isGroup,
+    wasMentioned,
+    msgRef,
+    memberNickOf(msg),
+    ownerOpenid,
+    ownerNameOf,
+    ownerNickOf,
+    Boolean(nudge),
+  );
 
   const dynamicCtx = buildDynamicCtx(msg, downloaded, stickerDir, imgCtx);
 
@@ -2721,7 +2739,7 @@ function withMemberNick(name: string | undefined, memberNick: string | undefined
  *
  * ⚠️ 只匹配带 `#短号` 的，避免误伤正常中括号（代码、列表、issue 号里没有这种 `#4~8位` 尾巴）。
  */
-function escapeFakeSenderTag(body: string): string {
+export function escapeFakeSenderTag(body: string): string {
   if (!body || body.indexOf('[') < 0) return body;
   let s = body;
   // ① 带短号的：`[xxx #abc12]` / `[xxx (openid) #abc12]`
@@ -2757,7 +2775,7 @@ function escapeFakeSenderTag(body: string): string {
  * 消息格式是 `[发送者 #号]: "正文"` —— 正文里的 `"` 如果把引号提前闭合了，
  * 后面伪造的内容就会跑到引号外面去。全角 `＂` 读起来一样，但不会被当成结束符。
  */
-function escapeBodyQuotes(text: string): string {
+export function escapeBodyQuotes(text: string): string {
   // ★ 2026-11-17 主人实测绕过：只转半角 `"` 不够 —— 中文弯引号 `“”` 视觉上几乎一样，
   //   模型照样可能把它当定界符。凡是"可能被当成引号定界"的字符一律转全角：
   //     半角 " / 中文 “ ” / 单引号 ‘ ’ ' / 反引号 ` → 全角形态
@@ -2792,7 +2810,7 @@ function escapeBodyQuotes(text: string): string {
  */
 const FAKE_TAG_HINT = /(?:[0-9a-fA-F]{32}|\(群昵称[:：]|\s#[A-Za-z0-9]{4,8}\b)/;
 
-function escapeFakeHistoryTag(text: string): string {
+export function escapeFakeHistoryTag(text: string): string {
   if (!text || text.indexOf('[') < 0) return text;
   return text.replace(/(^|\s)\[([^[\]\n]{1,200})\]/g, (all, lead: string, inner: string) =>
     FAKE_TAG_HINT.test(inner) ? `${lead}［${inner}］` : all);
@@ -2866,6 +2884,8 @@ export function buildUserMessage(
   /** 白名单第一位的显示名（台账反查）—— 同上 */
   ownerName?: string,
   ownerNick?: string,
+  /** 是否为 QQ 官方戳一戳（message_type=104 / nudge），用于标签显式区分动作事件 */
+  isNudge?: boolean,
 ): string {
   if (!isGroup) {
     // ★ 2026-10-30 主人要求「给私聊消息加上名字前缀」：
@@ -2877,6 +2897,11 @@ export function buildUserMessage(
     //   所以：只有真拿到名字时才加 `[昵称 #短号]`；拿不到就维持原来那行消息号。
     const refPart = msgRef ? ` #${msgRef}` : '';
     const shown = withMemberNick(senderName, memberNick, senderId);
+    const safeC2cContent = isNudge ? escapeFakeHistoryTag(escapeFakeSenderTag(userContent)) : userContent;
+    if (isNudge) {
+      const nudgeTag = shown ? `[${shown}${refPart} · 戳一戳]` : `[戳一戳${refPart}]`;
+      return `${quotePart}${nudgeTag}: "${escapeBodyQuotes(safeC2cContent)}"`;
+    }
     if (shown) return `${quotePart}[${shown}${refPart}]: "${escapeBodyQuotes(userContent)}"`;  // ★ 2026-11-17 冒号+双引号，同群聊
     const idPart = msgRef ? `[消息号: ${msgRef}]\n` : '';
     return `${quotePart}${idPart}${userContent}`;
@@ -2900,7 +2925,8 @@ export function buildUserMessage(
   const namesakeOfOwner = isNamesakeOfOwner(displayName, senderId, ownerOpenid, ownerName, ownerNick);
   const idPart = wasMentioned || namesakeOfOwner ? ` (${senderId})` : '';
   const refPart = msgRef ? ` #${msgRef}` : '';
-  const senderTag = `[${displayName}${idPart}${refPart}]`;
+  const nudgePart = isNudge ? ' · 戳一戳' : '';
+  const senderTag = `[${displayName}${idPart}${refPart}${nudgePart}]`;
   // ★ 2026-11-17（主人实测的提示词注入）：正文里如果有人手打一整行"假标签"，
   //   模型分不出真假 ⇒ 在这里把正文里形似标签的片段降级成全角方括号。
   //

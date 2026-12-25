@@ -16,6 +16,7 @@ import { replaceBotMention, type MentionLike } from '../shared/mention-clean.js'
 import { buildQuoteBlock, type ResolvedQuote } from '../transport/inbound.js';
 import { slimQuoteBlockOneLine } from '../transport/quote-text.js';
 import { resolveMentionNames } from '../features/chat-ledger.js';
+import { formatNudgeHistoryPrefix, isNudgeTargetingBot } from '../shared/qq-nudge.js';
 
 export interface MediaHistoryOptions {
   /** 每群保留的最大条数 */
@@ -82,7 +83,8 @@ export function foldMedia(
     nameLookup,
   );
   // 防用户正文手打 `[图片: im-media:#1.1]` / `[图片: satori:...]` 被历史本地化或图片聚合当成系统真实附件解析
-  const text = textRaw.replace(/\[图片:\s*((?:im-media:|satori:)[^\]]*)\]/gi, '［图片: $1］');
+  const textSafe = textRaw.replace(/\[图片:\s*((?:im-media:|satori:)[^\]]*)\]/gi, '［图片: $1］');
+  const text = formatNudgeHistoryPrefix(textSafe, msg);
   // 排版: 多行正文退 2 格(单行不缩进)
   if (text) parts.push(text.includes('\n') ? text.split('\n').map((l) => '  ' + l).join('\n') : text);
   for (const att of msg.attachments ?? []) {
@@ -135,6 +137,7 @@ function detectMentionInContent(content: string | undefined, appId: string | und
  */
 function detectWasMentioned(msg: FoldableMsg, appId: string | undefined): boolean {
   if (msg.rawEventType === 'GROUP_AT_MESSAGE_CREATE') return true;
+  if (isNudgeTargetingBot(msg)) return true;
   if (Array.isArray(msg.mentions) && msg.mentions.some((m) => m?.is_you === true)) return true;
   return detectMentionInContent(msg.content, appId);
 }

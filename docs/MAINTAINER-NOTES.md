@@ -6500,3 +6500,11 @@ getAll(scope) {
 - **话题首次自动从父会话 fork 上下文 + 飞书冗余根引用去重（`session-manager.ts` + `pipeline.ts` + `envelope.ts`）**：
   - `envelope.ts` 从 `chat.ref.parent.type` 透传 `parentScope`（区分父私聊 `c2c` 与父群 `group`）；新话题首次建档（`!opts?.forceNew && !hadPersistedMapping`）在 `getOrCreate` 失败回退 `create` 前优先经 `tryForkThreadFromParent` 对父会话只读 `flush → observeSession → latestCompletedPrefixBoundary → data.fork(无 parentSession) → createFromData`（不取消/不归档父会话，同步继承父会话独立 `/preset` 覆盖；父无完成回合或异常平滑回退空白新建，`/new` 的 `forceNew` 绝不重叉父档）；
   - `pipeline.ts` 针对飞书楼中楼每条发言自动附带 `parent_id = root_id` 的协议特性，仅对话题首条有效消息保留一次 `quote.key === rootMessageKey` 的 `[引]`，后续消息（含重启后 `manager.hasKnownSession` 为真的老话题）自动剥离重复根引用，而引用话题内其他不同消息（`quote.key !== rootMessageKey`）原样保留。
+
+### 58. QQ 官方「戳一戳（`message_type: 104` / `nudge`）」全链路接入（2026-12-25）
+- **官方契约**：QQ API v2 于 2026-12-24 在 `C2C_MESSAGE_CREATE`、`GROUP_AT_MESSAGE_CREATE` 与 `GROUP_MESSAGE_CREATE` 三个事件中正式新增 `message_type: 104` + `nudge: { from, to, action }`（Intent 沿用 `GROUP_AND_C2C_EVENT`，事件 `id` 支持被动回复）；当前无主动发戳 API，回复直接走被动回复 `msg_id`。
+- **核心模块 `src/shared/qq-nudge.ts`**：兼容 SDK 顶层与 `raw.nudge` 透传，精准区分 `targetsBot`（群全量模式看 `to.is_you === true`；单聊排除 `from.id === to.id` 自戳）与 `isSelfPoke`。
+- **关键链路收口**：
+  1. `middleware-setup.ts` Step 3.5（`messageFilter` 去重与 `accessPolicy` 鉴权之后）：归一化写入 `ctx.state.nudge` / `msg.nudge`，**从 `nudge.from.username` / `member_nickname` 回填单聊缺失的 `msg.senderName` 并写入 `rememberUserName`**，同时向实例级网关事件总线派发 `QQ_NUDGE`（供 `caps.onGatewayEvent('QQ_NUDGE', fn)` 订阅）；
+  2. `media-history.ts` + `middleware-setup.ts` Step 5/5.2 + `ext-inbound-context.ts`：群全量模式（`GROUP_MESSAGE_CREATE`）下戳机器人（`targetsBot === true`）统一判定为 `mentioned` / `wasMentioned = true`（不因无 `<@appId>` 被 `requireMention` 或价值评分误拦；群友互戳 `targetsBot === false` 仍保持非 @ 并记入群历史 `[戳一戳] ...`），同时开放 `ctx.nudge` 给 `onInbound`/`onDecide` 扩展；
+  3. `inbound.ts` + `debounce.ts`：单聊/群聊入站标签显式标注 `[昵称 #短号 · 戳一戳]: "..."`（继续完整保留冒号+双引号与假标签转义防自定义戳一戳后缀提示词注入），且跳过群关键词 `autoRecall`。
