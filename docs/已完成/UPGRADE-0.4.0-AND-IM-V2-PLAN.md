@@ -1,6 +1,6 @@
 # DSH `v0.4.0` 演进规划：2.0.2 兼容终版收官 → 2.1.0 全面转向 `0.4.0+`（v2 修订版）
 
-> 状态：**Phase 1（`2.0.2` 兼容终版 LTS）及过渡补丁（PR #169 / #170 / #171 + 官方 IM botplay & 点击人真名）已全部合入 `main`，正式开启 Phase 2（`2.1.0`）**（2026-12-24，基于 `deepseek-harness` `e018ed8b99` / `v0.4.0-alpha.1`、`@zaofan/dsh-qqbot@2.0.2` 实机全链路验证修订）。
+> 状态：**Phase 1（`2.0.2` 兼容终版 LTS）与 Phase 2（`2.1.0` DSH `0.4.0+` 新纪元）已全部完成并发布**（2026-12-25）。
 > 核心策略（主人拍板）：
 > 1. **先把「低成本且天然兼容旧版 DSH（`0.2.2` / `0.3.x`）」的高价值稳定性改造与 `0.4.0` 轻兼容全部做完**；
 > 2. **在遇到高兼容成本的节点直接暂停、封版发布 `2.0.2`（`0.2.2` / `0.3.x` 最终兼容稳定版 LTS）**，给留在旧版 DSH 的用户留下一份最稳、功能最全的收官版本；
@@ -161,7 +161,7 @@
 - [x] **Phase 2 · PR-2.1-Clean（PR #172，`76e101b2`）**：声明 `engines.dsh: >=0.4.0-alpha.1`，清理 `0.2`/`0.3` 历史兼容层，并同步 `0.4.0-alpha.1` `send_message` 契约与工具快照
 - [x] **Phase 2 · PR-C2（PR #173，`a85f0165`）**：两阶段持久化投递日志 `delivery-journal`（确定性 `qqbot-<sha256>` ID、Cordis `.get()` 服务查找、`ctx.sessions.flush`、`sessionPersistence` 查重、2 分钟防诈尸 TTL、跨账号隔离与访问策略校验）
 - [x] **Phase 2 · PR-D（PR #174，`9cb76d09` · Thread-as-Chat 话题线程 + `im/reaction` 表情回应）**：支持 `isolated` 话题会话与父群 4 链继承（准入/群规/贴纸禁群/防抖与管线父群冷却+令牌回滚、父群成员与群名解析、`known-chats.jsonl` `isThread` 缓存兜底与排除预热配额、`[当前会话]` 话题标注 + `openThreadChat()`），以及 `im/reaction` 能力探测、安全过滤、扩展被动透传（`IM_REACTION`）与默认关闭的主人 ❌ 中断手势（流式 `onOpen` + `turnSeq` 严格回合绑定）
-- [ ] **Phase 2 · PR-E（`im/select` / `im/check` / 飞书 `<form>` 多选提问卡 + 流式续写）→ 发版 `@zaofan/dsh-qqbot@2.1.0`**（进行中）
+- [x] **Phase 2 · PR-E（PR #175，`ea65993d` · `im/select` / `im/check` / 飞书 `<form>` 多选提问卡 + 流式续写底座 + 话题自动 fork 与冗余根引用去重）→ 正式发版 `@zaofan/dsh-qqbot@2.1.0`**
 
 ### 附：DSH `v0.4.0-alpha.1` 实机验证记录（2026-12-24）
 1. **自定义预设迁移**：清理旧预设里的 `isolate: { workflowEngine: true }` 及已退役的 `@deepseek-ai/dsh-workflow-ptc`、`@deepseek-ai/dsh-tool-workflow`、`@deepseek-ai/dsh-tool-ralph` 后全部恢复正常加载；

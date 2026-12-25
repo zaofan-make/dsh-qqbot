@@ -1,6 +1,6 @@
 {
   "name": "@zaofan/dsh-qqbot",
-  "version": "2.0.2",
+  "version": "2.1.0",
   "description": "Multi-platform IM channel plugin for deepseek-harness (dsh): QQ Bot + official IM takeover (Feishu/Lark & more) with meme library, memory, interactive cards, scheduler, and extensions",
   "type": "module",
   "main": "./entry.js",

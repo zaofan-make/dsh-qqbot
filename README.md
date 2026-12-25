@@ -1,6 +1,6 @@
 # @zaofan/dsh-qqbot
 
-[![License: AFL-3.0](https://img.shields.io/badge/License-AFL--3.0-blue.svg)](./LICENSE) ![Platform](https://img.shields.io/badge/platform-QQ%20%2B%20Feishu%2FLark%20(dsh)-blue) ![Version](https://img.shields.io/badge/version-2.0.0-brightgreen)
+[![License: AFL-3.0](https://img.shields.io/badge/License-AFL--3.0-blue.svg)](./LICENSE) ![Platform](https://img.shields.io/badge/platform-QQ%20%2B%20Feishu%2FLark%20(dsh)-blue) ![Version](https://img.shields.io/badge/version-2.1.0-brightgreen)
 
 基于 [deepseek-harness](https://github.com/deepseek-ai/deepseek-harness) (dsh) 的多平台 IM 机器人**增强插件**（QQ 官方 Bot 直连 + **v2.0.0 起支持一等接管 DSH 官方 IM 渠道：飞书/Lark 等**）：为每个群聊/私聊分配独立 dsh 会话，并提供表情包图库、小传记忆、好感度、富媒体与按钮交互卡片、智能价值评分、定时任务、多实例人格、可视化设置面板与完整扩展生态。
 
@@ -19,7 +19,7 @@ DSH 0.3.0 官方实验 IM 插件虽然能扫码连飞书，但所有群和私聊
 - **每群 / 每私聊独立会话 + 全管线满血上线**：自动按群与私聊拆出独立 DSH 会话；**防抖聚合、群冷却、`bge-small-zh` 价值评分、小传记忆、好感度/熟识度、表情包自动收藏与检索发送、图片聚合拼图、定时任务、悬浮球 Dock 聊天与全套扩展**原样全跑通
 - **紧凑媒体按需下载（不刷盘、不拖慢上下文）**：飞书收到的图/文件/音频不再盲目全量落盘占满硬盘，而是生成紧凑引用 `im-media:#seq.index`，AI 需要时再调 `download_im_media` 按需落盘（跨群隔离、50 MiB / 30s 超时守卫）
 - **真实姓名与中文群名解析**：统一的跨平台 `OfficialNameResolver` 转换口（支持飞书 `i18n_names.zh_cn` 中文群名、群成员/私聊真名与 `[当前会话]` 坐标注入，按账号隔离缓存、不污染发言台账）
-- **交互按钮卡片零改造直出 + 运行时渠道能力探测**：现有 QQ `ctx.setKeyboard(...)` 扩展（如情绪按钮、模型切换卡）**无需改代码**即可自动翻译为飞书原生按钮卡片并接管回调（0ms 原生 Toast + 权限/防抖/二次确认弹窗）；所有扩展点统一提供 `ctx.channel` / `env.channel` 运行时能力探测，方便同时适配 QQ、飞书乃至未来的 Telegram / Discord；更支持通过扩展直出飞书 **Card JSON 2.0** 炫酷交互卡片（彩色顶栏、双图宫格、折叠面板、表格、VChart 图表、原生表单与点击原地 `PATCH` 刷新）！
+- **交互按钮卡片零改造直出 + 运行时渠道能力探测 + 卡片原地更新与飞书原生表单（v2.1.0）**：现有 QQ `ctx.setKeyboard(...)` 扩展（如情绪按钮、模型切换卡）**无需改代码**即可自动翻译为飞书原生按钮卡片并接管回调（0ms 原生 Toast + 权限/防抖/二次确认弹窗）；`/preset`、`/model`、远程审批与提问卡支持在飞书等平台**同一张卡原地刷新与终态定格**，多选提问自动渲染**飞书原生复选框 + 自定义输入框 `<form>` 表单卡**；同时支持话题线程（Thread-as-Chat，首次开话题自动从父会话 fork 上下文并去重楼中楼冗余根引用）、`im/reaction` 表情回应扩展透传、两阶段持久化投递日志（2 分钟防诈尸恢复）与 `gain_qq_tools` 跨重启持久化！（注：**`v2.1.0+` 要求 DSH `>= 0.4.0-alpha.1`**；旧版 DSH `0.2.2`/`0.3.x` 请锁定安装 `@zaofan/dsh-qqbot@2.0.2`）
 - 👉 **如何安装官方隐藏实验 IM 插件并认领飞书机器人**：见下方 **[🔌 进阶：安装 DSH 官方隐藏实验 IM 插件（接入飞书 / Lark）](#official-im-install)**。
 
 **🧠 记得住每一个群友**
