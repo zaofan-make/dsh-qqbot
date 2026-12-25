@@ -41,6 +41,8 @@ import { readGroupMembers } from './chat-ledger.js';
 const BTN_PREFIX = 'q:';
 /** 抢答按钮前缀（claim）：点击后把回答权转移给点击者，全员可点 */
 const CLAIM_PREFIX = 'qc:';
+/** 飞书等支持 `<form>` 的官方 IM 多选提问表单提交前缀（一次提交所有勾选选项 + 可选自定义回答） */
+const FORM_PREFIX = 'qf:';
 /** 选项字母表(文字兜底按它映射) */
 const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
 /** QQ 卡片按钮上限: 2026-12-17 真机实测已放宽至最多 5 行 × 每行 10 个 = 50 个按钮（>5 列时按钮极窄，仅放单字母） */
@@ -354,9 +356,10 @@ export function optionsKeyboard(item: PendingItem, token: string, ownerId?: stri
   }
 
   // ── 抢答按钮（2026-09-30 主人定；intent 特殊提问禁用）────────────────────
+  let claimRow: { buttons: unknown[] } | undefined;
   if (hasClaim) {
     const claimLabel = '🙋 我来回答';
-    rows.unshift({
+    claimRow = {
       buttons: [{
         id: `qc_${token}`,
         render_data: { label: claimLabel, visited_label: claimLabel, style: 1 },
@@ -367,9 +370,48 @@ export function optionsKeyboard(item: PendingItem, token: string, ownerId?: stri
           unsupport_tips: '按钮不可用时, 直接发 /答 A (或 /答 你的回答)',
         },
       }],
-    });
+    };
+    rows.unshift(claimRow);
   }
-  return { content: { rows } };
+
+  // ── 官方 IM 原生 `<form>` 多选提问卡（飞书 Card 2.0 一次勾选提交；支持全部 26 项 A-Z，非表单平台自动忽略并回退 content.rows） ──
+  const officialForm = (item.multiSelect && !isApproval && shown.length > 0 && shown.length <= 26)
+    ? {
+        ...(claimRow ? { auxRows: [claimRow] } : {}),
+        form: {
+          name: `qform_${token}`,
+          fields: [
+            ...shown.map((opt, idx) => {
+              const letter = LETTERS[idx] ?? String(idx + 1);
+              const disp = String(opt.displayLabel ?? opt.label ?? '').trim();
+              return {
+                kind: 'checkbox' as const,
+                name: `opt_${idx}`,
+                label: `${letter}. ${disp}`.slice(0, 120),
+              };
+            }),
+            {
+              kind: 'text' as const,
+              name: 'custom',
+              placeholder: '补充说明或自定义回答（可选）',
+              maxLength: 300,
+            },
+          ],
+          submit: {
+            label: '✅ 提交选择',
+            theme: 'primary' as const,
+            actionData: `${FORM_PREFIX}${item.qid}:${token}`,
+            permission,
+            toast: '已收到提交',
+          },
+        },
+      }
+    : undefined;
+
+  return {
+    content: { rows },
+    ...(officialForm ? { officialForm } : {}),
+  };
 }
 
 /** 选项字母表(卡片正文用): `A. xxx` 一行一个, 列全 */
@@ -867,9 +909,12 @@ export class QqUserQuestionsController {
           // 迟到发卡兜底：若发卡期间该题已作答/超时/取消，立即补做无按钮终态定格
           if (group.answers.has(item.qid)) {
             const ans = group.answers.get(item.qid)!;
-            const shown = ans.custom !== undefined && ans.custom !== ''
-              ? ans.custom
-              : ans.selected.map((sel) => item.opts.find((o) => o.label === sel)?.displayLabel || sel).join(' / ');
+            const shownParts: string[] = [];
+            if (ans.selected.length > 0) {
+              shownParts.push(...ans.selected.map((sel) => item.opts.find((o) => o.label === sel)?.displayLabel || sel));
+            }
+            if (ans.custom !== undefined && ans.custom !== '') shownParts.push(ans.custom);
+            const shown = shownParts.join(' / ');
             void this.freezeQuestionCard(item, 'answered', shown).catch(() => undefined);
           } else if (group.settled && (group.settledReason === 'timeout' || group.settledReason === 'abort')) {
             void this.freezeQuestionCard(item, group.settledReason).catch(() => undefined);
@@ -1017,13 +1062,19 @@ export class QqUserQuestionsController {
     onAckCode?: (code: InteractionAckCode) => void,
   ): Promise<boolean> {
     const e = event as {
-      data?: { type?: number; resolved?: { button_data?: string } };
+      data?: {
+        type?: number;
+        resolved?: {
+          button_data?: string;
+          form_values?: Record<string, unknown>;
+        };
+      };
       group_member_openid?: string;
       user_openid?: string;
     };
     if (e?.data?.type !== 11) return false;
     const data = e.data.resolved?.button_data;
-    if (!data || (!data.startsWith(BTN_PREFIX) && !data.startsWith(CLAIM_PREFIX))) return false;
+    if (!data || (!data.startsWith(BTN_PREFIX) && !data.startsWith(CLAIM_PREFIX) && !data.startsWith(FORM_PREFIX))) return false;
 
     /** 点击者 openid（群聊看 group_member_openid，私聊看 user_openid） */
     const presser = e.group_member_openid ?? e.user_openid ?? '';
@@ -1138,6 +1189,74 @@ export class QqUserQuestionsController {
       } catch (err) {
         // 不再静默: 补发失败必须留痕(私聊主动消息受限时这里会响)
         this.logger.warn(`QQ question re-card failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      return true;
+    }
+
+    // ── 官方 IM `<form>` 多选表单提交分支（qf:<qid>:<token> + form_values） ──
+    if (data.startsWith(FORM_PREFIX)) {
+      const formRest = data.slice(FORM_PREFIX.length);
+      const lastColon = formRest.lastIndexOf(':');
+      if (lastColon <= 0 || lastColon >= formRest.length - 1) return false;
+      const formQid = formRest.slice(0, lastColon);
+      const formToken = formRest.slice(lastColon + 1);
+      const item = this.pending.get(`${formQid}:${formToken}`);
+      if (!item) {
+        onAckCode?.(3);
+        return false;
+      }
+      if (!this.isDeciderAuthorized(item, presser)) {
+        onAckCode?.(4);
+        const denyTip = isApprovalIntent(item.intent) ? '这项操作授权仅限主人审批哦~' : '这个问题不是问你的哦~';
+        try { this.sender.sendMarkdown(replyTarget, denyTip).catch(() => undefined); } catch { /* ignore */ }
+        return true;
+      }
+
+      const formValues = e.data?.resolved?.form_values;
+      const pickedLabels: string[] = [];
+      const pickedShown: string[] = [];
+      if (formValues && typeof formValues === 'object') {
+        for (let i = 0; i < item.opts.length; i += 1) {
+          const v = formValues[`opt_${i}`];
+          if (v === true || v === 'true' || v === 1 || v === '1') {
+            const opt = item.opts[i];
+            if (opt?.label) {
+              pickedLabels.push(opt.label);
+              pickedShown.push(opt.displayLabel || opt.label);
+            }
+          }
+        }
+      }
+      const customText = typeof formValues?.custom === 'string' ? formValues.custom.trim() : '';
+      if (pickedLabels.length === 0 && !customText) {
+        onAckCode?.(3);
+        try {
+          this.sender.sendMarkdown(replyTarget, '请至少勾选一个选项，或填写自定义回答后再点提交～').catch(() => undefined);
+        } catch { /* ignore */ }
+        return true;
+      }
+
+      onAckCode?.(0);
+      const shownParts = [...pickedShown, ...(customText ? [customText] : [])];
+      const shownSummary = shownParts.join(' / ');
+      const freezePromise = this.settleAnswer(
+        item,
+        {
+          selected: pickedLabels,
+          ...(customText ? { custom: customText } : {}),
+          by: presser,
+        },
+        shownSummary,
+      );
+      if (!freezePromise) {
+        try { this.sender.sendMarkdown(replyTarget, `已提交选择：${shownSummary}`).catch(() => undefined); } catch { /* ignore */ }
+      } else {
+        void freezePromise.then((res) => {
+          if (!res || (!res.updated && res.mode !== 'uncertain')) {
+            return this.sender.sendMarkdown(replyTarget, `已提交选择：${shownSummary}`);
+          }
+          return undefined;
+        }).catch(() => undefined);
       }
       return true;
     }
@@ -1360,9 +1479,12 @@ export class QqUserQuestionsController {
       const a = group.answers.get(qid);
       const shown = !a
         ? '超时未答'
-        : (a.custom !== undefined && a.custom !== ''
-          ? a.custom
-          : (a.selected.length > 0 ? a.selected.join(' / ') : '未选'));
+        : (() => {
+            const parts: string[] = [];
+            if (a.selected.length > 0) parts.push(a.selected.join(' / '));
+            if (a.custom !== undefined && a.custom !== '') parts.push(a.custom);
+            return parts.length > 0 ? parts.join(' / ') : '未选';
+          })();
       let byTag = '';
             if (a?.by) {
               if (a.by === 'web') byTag = '（Web 浮层作答）';

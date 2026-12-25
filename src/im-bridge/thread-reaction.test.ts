@@ -1142,4 +1142,269 @@ describe('PR-D: 渠道能力探测与 im/reaction（安全过滤 + 扩展透传 
       await handle.dispose();
     }
   });
+
+  it('话题优化回归：新话题首次建档自动从父私聊/父群 fork 上下文（不设 parentSession、不归档父会话）、/new forceNew 不重叉父档，且仅首条消息保留话题根引用', async () => {
+    const listeners = new Map<string, Array<(...args: unknown[]) => unknown>>();
+    const followupTextsBySession = new Map<string, string[]>();
+    const liveAgents = new Map<string, { id: string; ctx: Record<string, unknown>; session: { id: string; events: unknown[] }; cancel: ReturnType<typeof vi.fn>; followup: ReturnType<typeof vi.fn>; inject: ReturnType<typeof vi.fn>; whenIdle: () => Promise<void> }>();
+    const forkCalls: Array<{ parentId: string; childId: string; at: number; meta?: Record<string, unknown> }> = [];
+    const flushCalls: string[] = [];
+    const createdFromDataIds: string[] = [];
+    const createdFreshIds: string[] = [];
+
+    const makeAgent = (sid: string) => {
+      const followup = vi.fn((msg: unknown) => {
+        const text = typeof msg === 'string'
+          ? msg
+          : (typeof (msg as { content?: unknown })?.content === 'string'
+            ? String((msg as { content: string }).content)
+            : JSON.stringify(msg));
+        const arr = followupTextsBySession.get(sid) ?? [];
+        arr.push(text);
+        followupTextsBySession.set(sid, arr);
+      });
+      const agent = {
+        id: sid,
+        ctx: {},
+        session: { id: sid, events: [] },
+        cancel: vi.fn(),
+        followup,
+        inject: vi.fn(),
+        whenIdle: async () => {},
+      };
+      liveAgents.set(sid, agent);
+      return agent;
+    };
+
+    const im: Partial<ImServiceLike> = {
+      sendMarkdown: vi.fn(async () => ({ status: 'confirmed' as const })),
+      send: vi.fn(async () => ({ status: 'confirmed' as const })),
+      chat: () => undefined,
+      bot: () => ({}),
+    };
+    const sessionsService = {
+      flush: vi.fn(async (sess: { id?: string }) => {
+        if (sess?.id) flushCalls.push(sess.id);
+      }),
+    };
+    const sessionQuery = {
+      observeSession: vi.fn(async (parentId: string) => ({
+        events: [
+          { seq: 1, type: 'turn/start' },
+          { seq: 2, type: 'user/message' },
+          { seq: 3, type: 'turn/end' },
+        ],
+        persistedEventCount: 3,
+        data: {
+          persistedEventCount: 3,
+          fork: async (childId: string, opts: { at: number; meta?: Record<string, unknown> }) => {
+            forkCalls.push({ parentId, childId, at: opts.at, meta: opts.meta });
+            return { id: childId, forkedFrom: parentId, at: opts.at };
+          },
+        },
+        [Symbol.dispose]: () => {},
+      })),
+    };
+
+    const rootCtx = {
+      get: (name: string) => {
+        if (name === 'im') return im;
+        if (name === 'sessions') return sessionsService;
+        if (name === 'sessionQuery') return sessionQuery;
+        return undefined;
+      },
+      on: (ev: string, fn: (...args: unknown[]) => unknown) => {
+        const arr = listeners.get(ev) ?? [];
+        arr.push(fn);
+        listeners.set(ev, arr);
+        return () => {};
+      },
+      root: undefined as unknown,
+    };
+    rootCtx.root = rootCtx;
+
+    const agents = {
+      get: (sid: string) => liveAgents.get(sid),
+      resume: vi.fn(async ({ resumeSessionId }: { resumeSessionId: string }) => {
+        // 仅已建档的会话可 resume，首次出现的新会话抛 ENOENT
+        if (liveAgents.has(resumeSessionId)) {
+          return { agent: liveAgents.get(resumeSessionId)!, dispose: async () => {} };
+        }
+        throw new Error(`ENOENT: session ${resumeSessionId} not found`);
+      }),
+      create: vi.fn(async ({ sessionId }: { sessionId: string }) => {
+        createdFreshIds.push(sessionId);
+        return { agent: makeAgent(sessionId), dispose: async () => {} };
+      }),
+      createFromData: vi.fn(async (childData: { id: string }) => {
+        createdFromDataIds.push(childData.id);
+        return { agent: makeAgent(childData.id), dispose: async () => {} };
+      }),
+    } as never;
+
+    const handle = installOfficialImBridge(rootCtx as never, agents, {
+      appId: 'cli_tf_1',
+      appSecret: '',
+      cwd: tmpDir,
+      dataRoot: tmpDir,
+      settingsNs: 'im-lark-tf',
+      ownedByInstance: true,
+      outboundMode: 'adaptive',
+      requireMention: false,
+      behavior: {
+        freeIntervalSec: 0,
+        mentionIntervalSec: 0,
+        directIntervalSec: 0,
+        debounce: { enabled: false, maxWaitSec: 0, silenceSec: 0, maxMessages: 20, busyMode: 'queue' },
+      },
+      sticker: { gates: { enabled: false, bannedGroups: [] } },
+      groupAdmin: { enabled: false, owners: ['ou_owner_1'], manageGroup: '', maxMuteMinutes: 60, autoApprove: false },
+      botplayEvents: [],
+    } as never, silentLogger, {
+      claimsOverride: ['lark:cli_tf_1'],
+      ownedByInstance: true,
+    });
+
+    const emitMsg = async (msg: Record<string, unknown>) => {
+      for (const fn of [...(listeners.get('im/message') ?? [])]) {
+        await fn({
+          message: msg,
+          reply: async () => ({ status: 'confirmed' }),
+          send: async () => ({ status: 'confirmed' }),
+        }, async () => ({ kind: 'ignored' }));
+      }
+    };
+
+    try {
+      // 1. 先在父私聊（direct → c2c）发一条消息建立父会话
+      await emitMsg({
+        key: 'lark:cli_tf_1|om_dm_root',
+        seq: 1,
+        chat: {
+          key: 'lark:cli_tf_1|oc_dm_1',
+          bot: 'lark:cli_tf_1',
+          ref: { id: 'oc_dm_1', type: 'direct' },
+        },
+        sender: { id: 'ou_owner_1', name: '做早饭' },
+        content: { type: 'text', attrs: { content: '父私聊先聊一句' }, children: [] },
+        text: '父私聊先聊一句',
+        addressed: true,
+        time: Date.now(),
+      });
+
+      const mgr = getManagerByNs('im-lark-tf')!;
+      const parentRec = mgr.findByPeer('c2c', 'oc_dm_1');
+      expect(parentRec).toBeDefined();
+      const parentSid = String(parentRec!.sessionId);
+
+      // 2. 在父私聊的根消息上展开话题（飞书楼中楼：每条消息都带 parent_id=root_id → quote.key===rootMessageKey）
+      const threadChat = {
+        key: 'lark:cli_tf_1|oc_dm_1#om_dm_root',
+        bot: 'lark:cli_tf_1',
+        ref: {
+          id: 'oc_dm_1#om_dm_root',
+          type: 'thread',
+          parent: { id: 'oc_dm_1', type: 'direct' },
+          rootMessageId: 'om_dm_root',
+        },
+        parent: 'lark:cli_tf_1|oc_dm_1',
+        rootMessage: 'lark:cli_tf_1|om_dm_root',
+      };
+
+      // 第 1 条话题消息：首次建档应从父私聊会话 fork，且保留一次根引用 [引]
+      await emitMsg({
+        key: 'lark:cli_tf_1|om_th_1',
+        seq: 2,
+        chat: threadChat,
+        sender: { id: 'ou_owner_1', name: '做早饭' },
+        content: { type: 'text', attrs: { content: '话题第一句' }, children: [] },
+        text: '话题第一句',
+        quote: { key: 'lark:cli_tf_1|om_dm_root', text: '根消息原文内容', sender: { id: 'cli_tf_1', name: '鲸鱼' } },
+        addressed: true,
+        time: Date.now(),
+      });
+
+      const threadRec = mgr.findByPeer('group', 'oc_dm_1#om_dm_root');
+      expect(threadRec).toBeDefined();
+      const threadSid = String(threadRec!.sessionId);
+      expect(threadSid).not.toBe(parentSid);
+      // 必须调用过 flush(parent) + observeSession(parentSid) + data.fork(threadSid) + createFromData
+      expect(flushCalls).toContain(parentSid);
+      expect(forkCalls).toHaveLength(1);
+      expect(forkCalls[0]?.parentId).toBe(parentSid);
+      expect(forkCalls[0]?.childId).toBe(threadSid);
+      expect(forkCalls[0]?.at).toBe(3);
+      expect(forkCalls[0]?.meta?.parentSession).toBeUndefined();
+      expect(createdFromDataIds).toContain(threadSid);
+      // 父私聊会话丝毫不受影响（未取消、仍在线）
+      expect(parentRec!.agent.cancel).not.toHaveBeenCalled();
+      expect(mgr.findByPeer('c2c', 'oc_dm_1')?.sessionId).toBe(parentSid);
+
+      // 模拟第 1 回合完成，以便第 2、3 条消息作为独立新回合进入 followup
+      threadRec!.turnActive = false;
+      threadRec!.turnDispatched = false;
+
+      // 第 2 条话题消息：飞书仍带 quote=rootMessageKey → 自动剥离冗余 [引]
+      await emitMsg({
+        key: 'lark:cli_tf_1|om_th_2',
+        seq: 3,
+        chat: threadChat,
+        sender: { id: 'ou_owner_1', name: '做早饭' },
+        content: { type: 'text', attrs: { content: '话题第二句' }, children: [] },
+        text: '话题第二句',
+        quote: { key: 'lark:cli_tf_1|om_dm_root', text: '根消息原文内容', sender: { id: 'cli_tf_1', name: '鲸鱼' } },
+        addressed: true,
+        time: Date.now(),
+      });
+      threadRec!.turnActive = false;
+      threadRec!.turnDispatched = false;
+
+      // 第 3 条话题消息：真正引用话题内的另一条消息（quote.key !== rootMessageKey）→ 必须保留 [引]
+      await emitMsg({
+        key: 'lark:cli_tf_1|om_th_3',
+        seq: 4,
+        chat: threadChat,
+        sender: { id: 'ou_owner_1', name: '做早饭' },
+        content: { type: 'text', attrs: { content: '针对第一句的追问' }, children: [] },
+        text: '针对第一句的追问',
+        quote: { key: 'lark:cli_tf_1|om_th_1', text: '话题第一句', sender: { id: 'ou_owner_1', name: '做早饭' } },
+        addressed: true,
+        time: Date.now(),
+      });
+
+      const threadTexts = followupTextsBySession.get(threadSid) ?? [];
+      expect(threadTexts).toHaveLength(3);
+      expect(threadTexts[0]).toContain('[引]');
+      expect(threadTexts[0]).toContain('根消息原文内容');
+      expect(threadTexts[1]).not.toContain('[引]');
+      expect(threadTexts[1]).not.toContain('根消息原文内容');
+      expect(threadTexts[2]).toContain('[引]');
+      expect(threadTexts[2]).toContain('话题第一句');
+
+      // 3. 在话题内 forceNew（/new 或 /bot-reset 弃旧开新）：必须建全新空档，绝不重新 fork 父会话
+      await mgr.remove('group', 'oc_dm_1#om_dm_root');
+      const freshThreadRec = await mgr.getOrCreate(
+        'group',
+        'oc_dm_1#om_dm_root',
+        'ou_owner_1',
+        {
+          scope: 'group',
+          targetId: 'oc_dm_1#om_dm_root',
+          platformRef: {
+            chatKey: 'lark:cli_tf_1|oc_dm_1#om_dm_root',
+            chatType: 'thread',
+            isThread: true,
+            parentPeerId: 'oc_dm_1',
+            parentScope: 'c2c',
+            rootMessageKey: 'lark:cli_tf_1|om_dm_root',
+          },
+        },
+        { forceNew: true },
+      );
+      expect(forkCalls).toHaveLength(1);
+      expect(createdFreshIds).toContain(String(freshThreadRec.sessionId));
+    } finally {
+      await handle.dispose();
+    }
+  });
 });

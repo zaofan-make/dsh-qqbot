@@ -18,7 +18,11 @@ import { buildOfficialMarkdownElement, type SatoriElementLike } from './types.js
 
 /** 本插件签发的官方 IM 交互按钮统一前缀（非此前缀的按钮由宿主/其他插件自行处理，本桥接器绝不拦截） */
 export const OFFICIAL_BUTTON_ID_PREFIX = 'qqbot:btn:';
-/** 禁用态按钮的不可触发占位前缀（绝不写入注册表，杜绝伪造回调绕过 disabled: true） */
+/** 本插件签发的官方 IM 独立下拉/多选控件前缀（`im/select`） */
+export const OFFICIAL_SELECT_ID_PREFIX = 'qqbot:sel:';
+/** 本插件签发的官方 IM 独立复选框控件前缀（`im/check`） */
+export const OFFICIAL_CHECK_ID_PREFIX = 'qqbot:chk:';
+/** 禁用态控件的不可触发占位前缀（绝不写入注册表，杜绝伪造回调绕过 disabled: true） */
 const DISABLED_BUTTON_ID_PREFIX = 'qqbot:btn-disabled:';
 
 /** 按钮注册表默认最大容量与存活时长（24 小时） */
@@ -39,19 +43,27 @@ export interface OfficialButtonPermission {
   specifyUserIds?: string[];
 }
 
-/** 登记在内存中的按钮元数据（绑定到具体机器人与具体会话） */
+/** 登记在内存中的交互控件元数据（统一覆盖按钮 / 表单提交 / 独立 select / 独立 checkbox，绑定到具体机器人与会话） */
 export interface RegisteredOfficialButton {
   readonly id: string;
   readonly chatKey: string;
   readonly scope: ChatScope;
   readonly peerId: string;
-  /** 原始动作类型：1=回调型按钮，2=指令/发送文本型按钮 */
+  /** 控件类型（缺省 `'button'`） */
+  readonly controlKind?: 'button' | 'select' | 'check';
+  /** 控件逻辑名称（供 `im/select` / `im/check` 状态缓存与扩展读取） */
+  readonly controlName?: string;
+  /** 是否多选（`controlKind === 'select'`） */
+  readonly multiple?: boolean;
+  /** 是否为 `<form>` 提交按钮 */
+  readonly isFormSubmit?: boolean;
+  /** 原始动作类型：1=回调型控件，2=指令/发送文本型按钮 */
   readonly actionType: 1 | 2;
-  /** 按钮文案（展示给用户的标签） */
+  /** 按钮/控件文案（展示给用户的标签） */
   readonly label: string;
-  /** 点击后注入会话或透传的载荷文本 */
+  /** 点击/变更后注入会话或透传的载荷文本 */
   readonly actionData: string;
-  /** 点击后的原生 Toast 提示语（可选） */
+  /** 触发后的原生 Toast 提示语（可选） */
   readonly toast?: string;
   /** 权限约束 */
   readonly permission: OfficialButtonPermission;
@@ -82,7 +94,7 @@ export class OfficialButtonRegistry {
   /** 投递结果不确定（uncertain）的按钮独立有界存储，避免一次不确定发送淘汰其他已确认卡片的按钮 */
   private readonly uncertainRecords = new Map<string, RegisteredOfficialButton>();
   private readonly seenEventIds = new Map<string, number>();
-  private readonly recentClicks = new Map<string, { at: number; token: number }>();
+  private readonly recentClicks = new Map<string, { at: number; token: number; valueSignature?: string }>();
   private nextClickToken = 1;
   private readonly maxEntries: number;
   private readonly ttlMs: number;
@@ -97,16 +109,38 @@ export class OfficialButtonRegistry {
     return typeof buttonId === 'string' && buttonId.startsWith(OFFICIAL_BUTTON_ID_PREFIX);
   }
 
+  /** 判断 `im/select` 控件 ID 是否由本插件签发 */
+  public static isOurSelect(controlId: string): boolean {
+    return typeof controlId === 'string' && controlId.startsWith(OFFICIAL_SELECT_ID_PREFIX);
+  }
+
+  /** 判断 `im/check` 复选框 ID 是否由本插件签发 */
+  public static isOurCheck(controlId: string): boolean {
+    return typeof controlId === 'string' && controlId.startsWith(OFFICIAL_CHECK_ID_PREFIX);
+  }
+
+  /** 判断任意交互控件（按钮 / select / checkbox）是否由本插件签发 */
+  public static isOurControl(controlId: string): boolean {
+    return OfficialButtonRegistry.isOurs(controlId)
+      || OfficialButtonRegistry.isOurSelect(controlId)
+      || OfficialButtonRegistry.isOurCheck(controlId);
+  }
+
   /**
-   * 阶段 1（暂存）：为即将发送的卡片签发按钮 ID 并写入 `pending` 在途暂存区。
-   * 不会淘汰 `records` 中任何已投递卡片的按钮，且一直存活至发送结算（commit / commitUncertain / abort）。
+   * 阶段 1（暂存）：为即将发送的卡片签发控件 ID 并写入 `pending` 在途暂存区。
+   * 不会淘汰 `records` 中任何已投递卡片的控件，且一直存活至发送结算（commit / commitUncertain / abort）。
    */
   public stage(
     spec: Omit<RegisteredOfficialButton, 'id' | 'createdAt'>,
     now = Date.now(),
   ): RegisteredOfficialButton {
     const token = randomBytes(9).toString('base64url');
-    const id = `${OFFICIAL_BUTTON_ID_PREFIX}${token}`;
+    const prefix = spec.controlKind === 'select'
+      ? OFFICIAL_SELECT_ID_PREFIX
+      : spec.controlKind === 'check'
+        ? OFFICIAL_CHECK_ID_PREFIX
+        : OFFICIAL_BUTTON_ID_PREFIX;
+    const id = `${prefix}${token}`;
     const rec: RegisteredOfficialButton = {
       ...spec,
       id,
@@ -262,6 +296,7 @@ export class OfficialButtonRegistry {
     userId: string;
     messageId?: string;
     eventId?: string;
+    valueSignature?: string;
     owners: ReadonlySet<string>;
     now?: number;
   }): ButtonClickAuthResult {
@@ -300,10 +335,14 @@ export class OfficialButtonRegistry {
     }
 
     // 4. 短窗口双击防抖（1.5s 内全新点击事件带独立回调句柄：必须返回轻量 Toast 结束平台 3s 回调窗口）
+    //    对 `<form>` 提交按钮，仅当连续两次提交的表单值摘要完全相同时防抖，允许空表单提示后补勾立刻重提
     const clickKey = `${params.chatKey}|${params.messageId || ''}|${params.buttonId}|${params.userId}`;
     this.pruneRecentClicks(now);
     const prev = this.recentClicks.get(clickKey);
-    if (prev !== undefined && now - prev.at < CLICK_DEDUPE_WINDOW_MS) {
+    const isSameFormResubmit = !rec.isFormSubmit
+      || params.valueSignature === undefined
+      || prev?.valueSignature === params.valueSignature;
+    if (prev !== undefined && now - prev.at < CLICK_DEDUPE_WINDOW_MS && isSameFormResubmit) {
       if (params.eventId) this.markSeenEvent(params.eventId, now);
       return { ok: false, code: 'rate-limited', toast: '操作太快啦，请稍候' };
     }
@@ -318,7 +357,93 @@ export class OfficialButtonRegistry {
     // 校验通过：记录去重水位并返回元数据与带代次的撤销句柄
     if (params.eventId) this.markSeenEvent(params.eventId, now);
     const clickToken = this.nextClickToken++;
-    this.recentClicks.set(clickKey, { at: now, token: clickToken });
+    this.recentClicks.set(clickKey, {
+      at: now,
+      token: clickToken,
+      ...(rec.isFormSubmit && params.valueSignature !== undefined ? { valueSignature: params.valueSignature } : {}),
+    });
+    return {
+      ok: true,
+      record: rec,
+      clickKey,
+      clickToken,
+      ...(params.eventId ? { eventId: params.eventId } : {}),
+    };
+  }
+
+  /**
+   * 同步校验一次独立 `im/select` 或 `im/check` 控件事件：
+   * - 严守前缀与 `controlKind` 隔离；
+   * - 采用「仅对连续相同值防抖（1.5s）」策略：键按 `(chatKey, messageId, controlId, userId)` 固定，
+   *   新值到达立即顶替旧值，因此 1 秒内连勾多个复选框或快速 `true → false → true` / `A → B → A` 切回原值均放行，
+   *   杜绝客户端与服务端状态失步；事件级重复仍由 `eventId` 精确去重。
+   */
+  public verifyControlEvent(params: {
+    controlId: string;
+    kind: 'select' | 'check';
+    valueSignature: string;
+    chatKey: string;
+    userId: string;
+    messageId?: string;
+    eventId?: string;
+    owners: ReadonlySet<string>;
+    now?: number;
+  }): ButtonClickAuthResult {
+    const now = params.now ?? Date.now();
+    const isMatch = params.kind === 'select'
+      ? OfficialButtonRegistry.isOurSelect(params.controlId)
+      : OfficialButtonRegistry.isOurCheck(params.controlId);
+    if (!isMatch) {
+      return { ok: false, code: 'not-ours' };
+    }
+
+    if (params.eventId) {
+      this.pruneSeenEvents(now);
+      if (this.seenEventIds.has(params.eventId)) {
+        return { ok: false, code: 'duplicate-event' };
+      }
+    }
+
+    const rec = this.get(params.controlId, now);
+    if (!rec || rec.controlKind !== params.kind) {
+      if (params.eventId) this.markSeenEvent(params.eventId, now);
+      return {
+        ok: false,
+        code: 'expired',
+        toast: '该交互控件已过期（机器人可能刚重启），请重新触发',
+      };
+    }
+
+    if (rec.chatKey !== params.chatKey) {
+      if (params.eventId) this.markSeenEvent(params.eventId, now);
+      return {
+        ok: false,
+        code: 'wrong-chat',
+        toast: '该控件不属于当前会话',
+      };
+    }
+
+    const clickKey = `${params.chatKey}|${params.messageId || ''}|${params.controlId}|${params.userId}`;
+    this.pruneRecentClicks(now);
+    const prev = this.recentClicks.get(clickKey);
+    if (
+      prev !== undefined
+      && now - prev.at < CLICK_DEDUPE_WINDOW_MS
+      && prev.valueSignature === params.valueSignature
+    ) {
+      if (params.eventId) this.markSeenEvent(params.eventId, now);
+      return { ok: false, code: 'rate-limited', toast: '操作太快啦，请稍候' };
+    }
+
+    const permCheck = OfficialButtonRegistry.checkPermission(rec.permission, params.userId, params.owners);
+    if (!permCheck.ok) {
+      if (params.eventId) this.markSeenEvent(params.eventId, now);
+      return { ok: false, code: 'forbidden', toast: permCheck.toast };
+    }
+
+    if (params.eventId) this.markSeenEvent(params.eventId, now);
+    const clickToken = this.nextClickToken++;
+    this.recentClicks.set(clickKey, { at: now, token: clickToken, valueSignature: params.valueSignature });
     return {
       ok: true,
       record: rec,
@@ -381,6 +506,177 @@ export class OfficialButtonRegistry {
       if (now - entry.at >= CLICK_DEDUPE_WINDOW_MS) this.recentClicks.delete(k);
     }
   }
+}
+
+const MAX_CONTROL_STATE_SCOPES = 500;
+const MAX_CONTROLS_PER_SCOPE = 64;
+
+/**
+ * 独立 `im/select` / `im/check` 控件的服务端有界带 TTL 勾选态缓存：
+ * 按 `(chatKey, messageId, userId)` 隔离，供扩展在收到单个勾选/选择增量回调时同步读取整卡当前累积状态。
+ */
+export class OfficialControlStateStore {
+  private readonly scopes = new Map<string, { values: Record<string, boolean | string[]>; updatedAt: number }>();
+  private readonly maxScopes: number;
+  private readonly ttlMs: number;
+
+  constructor(opts?: { maxScopes?: number; ttlMs?: number }) {
+    this.maxScopes = Math.max(10, opts?.maxScopes ?? MAX_CONTROL_STATE_SCOPES);
+    this.ttlMs = Math.max(1000, opts?.ttlMs ?? DEFAULT_BUTTON_TTL_MS);
+  }
+
+  private scopeKey(chatKey: string, messageId: string | undefined, userId: string): string {
+    return `${chatKey}\0${messageId || '__chat__'}\0${userId}`;
+  }
+
+  private touch(key: string, now: number): Record<string, boolean | string[]> {
+    const existing = this.scopes.get(key);
+    if (existing && now - existing.updatedAt <= this.ttlMs) {
+      this.scopes.delete(key);
+      existing.updatedAt = now;
+      this.scopes.set(key, existing);
+      return existing.values;
+    }
+    if (existing) this.scopes.delete(key);
+    this.prune(now);
+    while (this.scopes.size >= this.maxScopes) {
+      const oldest = this.scopes.keys().next().value;
+      if (oldest === undefined) break;
+      this.scopes.delete(oldest);
+    }
+    const fresh: Record<string, boolean | string[]> = {};
+    this.scopes.set(key, { values: fresh, updatedAt: now });
+    return fresh;
+  }
+
+  private cloneValues(values: Record<string, boolean | string[]>): Record<string, boolean | string[]> {
+    const out: Record<string, boolean | string[]> = {};
+    for (const [k, v] of Object.entries(values)) {
+      out[k] = Array.isArray(v) ? [...v] : v;
+    }
+    return out;
+  }
+
+  public setSelect(
+    chatKey: string,
+    messageId: string | undefined,
+    userId: string,
+    controlName: string,
+    values: readonly string[],
+    now = Date.now(),
+  ): Record<string, boolean | string[]> {
+    const key = this.scopeKey(chatKey, messageId, userId);
+    const bag = this.touch(key, now);
+    if (Object.keys(bag).length < MAX_CONTROLS_PER_SCOPE || Object.prototype.hasOwnProperty.call(bag, controlName)) {
+      bag[controlName] = [...values];
+    }
+    return this.cloneValues(bag);
+  }
+
+  public setCheck(
+    chatKey: string,
+    messageId: string | undefined,
+    userId: string,
+    controlName: string,
+    checked: boolean,
+    now = Date.now(),
+  ): Record<string, boolean | string[]> {
+    const key = this.scopeKey(chatKey, messageId, userId);
+    const bag = this.touch(key, now);
+    if (Object.keys(bag).length < MAX_CONTROLS_PER_SCOPE || Object.prototype.hasOwnProperty.call(bag, controlName)) {
+      bag[controlName] = checked === true;
+    }
+    return this.cloneValues(bag);
+  }
+
+  public getSnapshot(
+    chatKey: string,
+    messageId: string | undefined,
+    userId: string,
+    now = Date.now(),
+  ): Record<string, boolean | string[]> {
+    const key = this.scopeKey(chatKey, messageId, userId);
+    const existing = this.scopes.get(key);
+    if (!existing) return {};
+    if (now - existing.updatedAt > this.ttlMs) {
+      this.scopes.delete(key);
+      return {};
+    }
+    return this.cloneValues(existing.values);
+  }
+
+  public clear(): void {
+    this.scopes.clear();
+  }
+
+  public get size(): number {
+    return this.scopes.size;
+  }
+
+  private prune(now: number): void {
+    for (const [k, v] of this.scopes.entries()) {
+      if (now - v.updatedAt > this.ttlMs) this.scopes.delete(k);
+    }
+  }
+}
+
+/** 跨平台卡片表单字段描述（用于飞书 Card 2.0 `<form>` 一次勾选提交） */
+export type OfficialCardFormFieldSpec =
+  | {
+      kind: 'checkbox';
+      name: string;
+      label: string;
+      checked?: boolean;
+      required?: boolean;
+      disabled?: boolean;
+    }
+  | {
+      kind: 'select';
+      name: string;
+      placeholder?: string;
+      multiple?: boolean;
+      required?: boolean;
+      disabled?: boolean;
+      options: Array<{ value: string; label: string; selected?: boolean }>;
+    }
+  | {
+      kind: 'text';
+      name: string;
+      label?: string;
+      placeholder?: string;
+      value?: string;
+      maxLength?: number;
+      required?: boolean;
+      disabled?: boolean;
+    };
+
+/** 跨平台卡片表单块（提交时由平台一次性回传 `event.values` / `action.form_value`） */
+export interface OfficialCardFormSpec {
+  name?: string;
+  fields: OfficialCardFormFieldSpec[];
+  submit: {
+    label: string;
+    actionData: string;
+    theme?: 'primary' | 'default' | 'danger';
+    permission?: { type?: number; specify_user_ids?: string[] };
+    toast?: string;
+    confirm?: boolean | { title?: string; text?: string };
+  };
+}
+
+/** 独立回调型控件描述（放于 `<form>` 外，每次选择/勾选直接发 `im/select` 或 `im/check`） */
+export interface OfficialCardStandaloneControlSpec {
+  kind: 'select' | 'checkbox';
+  name?: string;
+  label?: string;
+  placeholder?: string;
+  multiple?: boolean;
+  checked?: boolean;
+  options?: Array<{ value: string; label: string; selected?: boolean }>;
+  actionData: string;
+  permission?: { type?: number; specify_user_ids?: string[] };
+  toast?: string;
+  disabled?: boolean;
 }
 
 /** 单个待翻译按钮的宽松输入结构（同时兼容 QQ keyboard 与跨平台扩展字段） */
@@ -496,21 +792,70 @@ function parseButtonConfirm(raw: RawKeyboardButton, label: string): { title: str
   return undefined;
 }
 
-/** 按钮卡片构造结果 */
+/** 按钮与交互卡片构造结果 */
 export interface BuiltButtonCardResult {
   /** 可直接传给 `im.send(chatKey, element, opts)` 的 Satori `<message>` 元素树 */
   element: SatoriElementLike;
-  /** 本次在注册表中新登记的交互按钮 ID 列表（若发送失败需调用 `registry.rollback(registeredIds)`） */
+  /** 本次在注册表中新登记的交互控件 ID 列表（含按钮/表单提交/独立 select/checkbox；若发送失败需调用 `registry.abort(registeredIds)`） */
   registeredIds: string[];
-  /** 实际纳入卡片的按钮总数（含外链与交互按钮） */
+  /** 实际纳入卡片的交互控件与按钮总数 */
   buttonCount: number;
+  /** 是否使用了原生 `<form>` 渲染 */
+  usedForm?: boolean;
+}
+
+/** 解析通用权限对象（供按钮 / 表单提交 / 独立 select & checkbox 共用） */
+function parseRawPermission(perm?: { type?: unknown; specify_user_ids?: unknown }): OfficialButtonPermission {
+  const t = parseOptionalInt(perm?.type);
+  if (t === 0) {
+    const ids = Array.isArray(perm?.specify_user_ids)
+      ? perm!.specify_user_ids.map((x) => String(x ?? '').trim()).filter(Boolean)
+      : [];
+    return { type: 0, specifyUserIds: ids };
+  }
+  if (t === 1) return { type: 1 };
+  if (t === 3) return { type: 3 };
+  return { type: 2 };
+}
+
+/** 提取可选的官方 IM 原生 `<form>` 定义（`keyboard.officialForm` 或 `keyboard.form`） */
+function extractOfficialForm(keyboard: unknown): { form: OfficialCardFormSpec; auxRows?: RawKeyboardButton[][] } | undefined {
+  if (!keyboard || typeof keyboard !== 'object') return undefined;
+  const obj = keyboard as Record<string, unknown>;
+  const content = obj.content && typeof obj.content === 'object' ? (obj.content as Record<string, unknown>) : obj;
+  const officialFormRaw = obj.officialForm ?? content.officialForm;
+  if (officialFormRaw && typeof officialFormRaw === 'object') {
+    const ofo = officialFormRaw as { form?: unknown; auxRows?: unknown };
+    if (ofo.form && typeof ofo.form === 'object') {
+      const auxRows = Array.isArray(ofo.auxRows) ? extractRawRows({ rows: ofo.auxRows }) : undefined;
+      return { form: ofo.form as OfficialCardFormSpec, auxRows };
+    }
+  }
+  const directForm = obj.form ?? content.form;
+  if (directForm && typeof directForm === 'object') {
+    return { form: directForm as OfficialCardFormSpec };
+  }
+  return undefined;
+}
+
+/** 提取可选的独立回调型控件列表（`keyboard.controls` / `keyboard.content.controls`） */
+function extractStandaloneControls(keyboard: unknown): OfficialCardStandaloneControlSpec[] {
+  if (!keyboard || typeof keyboard !== 'object') return [];
+  const obj = keyboard as Record<string, unknown>;
+  const content = obj.content && typeof obj.content === 'object' ? (obj.content as Record<string, unknown>) : obj;
+  const raw = Array.isArray(obj.controls) ? obj.controls : (Array.isArray(content.controls) ? content.controls : []);
+  return raw.filter((c): c is OfficialCardStandaloneControlSpec => Boolean(c && typeof c === 'object'));
 }
 
 /**
- * 将 Markdown 正文 + QQ/跨平台 `keyboard` 对象翻译为标准 Satori 按钮卡片元素树。
+ * 将 Markdown 正文 + QQ/跨平台 `keyboard` 对象翻译为标准 Satori 按钮 / 表单 / 控件卡片元素树。
  *
- * - 若渠道不支持任何按钮，或 `keyboard` 中没有可渲染的有效按钮，返回 `null`（调用方应退回普通 `sendMarkdown`）；
- * - 自动按运行时探测到的 `channel.limits.buttonsPerRow` / `buttonRows` 折行与限额裁剪，防止触发平台硬限制报错。
+ * - 在支持 `cardForm` + `buttonCallback` 的平台（如飞书 Card 2.0）上：
+ *   · 若提供了 `officialForm` / `form`，优先渲染原生 `<form>`（复选框/下拉/输入框 + `<button type="submit">`），
+ *     并用 `auxRows`（如抢答按钮）替代普通回退按钮行，避免重复展示两套控件；
+ *   · 若提供了独立 `controls`，同步渲染 `<select id="qqbot:sel:...">` / `<input type="checkbox" id="qqbot:chk:...">`。
+ * - 在不支持 `cardForm` 的平台（如 Telegram / QQ / Discord）上自动忽略表单，优雅回退至 `content.rows` 普通按钮；
+ * - 若渠道不支持任何交互或没有任何有效控件，返回 `null`（调用方退回普通 `sendMarkdown`）。
  */
 export function buildOfficialButtonCardElement(params: {
   markdownText: string;
@@ -522,15 +867,103 @@ export function buildOfficialButtonCardElement(params: {
   peerId: string;
 }): BuiltButtonCardResult | null {
   const { channel, registry } = params;
-  if (!channel.has('inlineKeyboard')) return null;
-
-  const rawRows = extractRawRows(params.keyboard);
-  if (rawRows.length === 0) return null;
-
+  const canInlineKb = channel.has('inlineKeyboard');
   const canCallback = channel.has('buttonCallback');
   const canInputFill = channel.has('buttonInputFill');
   const canLink = channel.has('buttonLink');
   const canConfirm = channel.has('buttonConfirm');
+  const canForm = channel.has('cardForm') && canCallback;
+  if (!canInlineKb && !canForm) return null;
+
+  const formSpecWrap = canForm ? extractOfficialForm(params.keyboard) : undefined;
+  const standaloneSpecs = canForm ? extractStandaloneControls(params.keyboard) : [];
+
+  // 先预过滤并构造有效表单字段，确认真正可渲染后再丢弃回退按钮行（防空 select/无 label checkbox 导致整卡退化丢按钮）
+  const prebuiltFormFields: SatoriElementLike[] = [];
+  const hasSubmitSpec = Boolean(
+    formSpecWrap?.form?.submit
+    && String(formSpecWrap.form.submit.label ?? '').trim()
+    && String(formSpecWrap.form.submit.actionData ?? '').trim(),
+  );
+  if (formSpecWrap && hasSubmitSpec && Array.isArray(formSpecWrap.form.fields)) {
+    const seenNames = new Set<string>();
+    for (const f of formSpecWrap.form.fields.slice(0, 30)) {
+      if (!f || typeof f !== 'object') continue;
+      const fname = String(f.name ?? '').trim().slice(0, 64);
+      if (!fname || seenNames.has(fname)) continue;
+      if (f.kind === 'checkbox') {
+        const label = String(f.label ?? '').trim().slice(0, 120);
+        if (!label) continue;
+        seenNames.add(fname);
+        prebuiltFormFields.push({
+          type: 'input',
+          attrs: {
+            type: 'checkbox',
+            name: fname,
+            label,
+            ...(f.checked === true ? { value: true } : {}),
+            ...(f.required === true ? { required: true } : {}),
+            ...(f.disabled === true ? { disabled: true } : {}),
+          },
+          children: [],
+        });
+      } else if (f.kind === 'select') {
+        const opts = Array.isArray(f.options)
+          ? f.options
+              .map((o) => ({
+                value: String(o?.value ?? '').trim().slice(0, 80),
+                label: String(o?.label ?? o?.value ?? '').trim().slice(0, 80),
+                selected: o?.selected === true,
+              }))
+              .filter((o) => Boolean(o.value))
+          : [];
+        if (opts.length === 0) continue;
+        seenNames.add(fname);
+        prebuiltFormFields.push({
+          type: 'select',
+          attrs: {
+            name: fname,
+            ...(f.multiple === true ? { multiple: true } : {}),
+            ...(f.placeholder ? { placeholder: String(f.placeholder).trim().slice(0, 80) } : {}),
+            ...(f.required === true ? { required: true } : {}),
+            ...(f.disabled === true ? { disabled: true } : {}),
+          },
+          children: opts.map((o) => ({
+            type: 'option',
+            attrs: {
+              value: o.value,
+              ...(o.selected ? { selected: true } : {}),
+            },
+            children: [{ type: 'text', attrs: { content: o.label }, children: [] }],
+          })),
+        });
+      } else if (f.kind === 'text') {
+        seenNames.add(fname);
+        prebuiltFormFields.push({
+          type: 'input',
+          attrs: {
+            type: 'text',
+            name: fname,
+            ...(f.label ? { label: String(f.label).trim().slice(0, 80) } : {}),
+            ...(f.placeholder ? { placeholder: String(f.placeholder).trim().slice(0, 120) } : {}),
+            ...(typeof f.value === 'string' && f.value ? { value: f.value.slice(0, 300) } : {}),
+            ...(typeof f.maxLength === 'number' && f.maxLength > 0 ? { maxLength: Math.min(1000, Math.floor(f.maxLength)) } : {}),
+            ...(f.required === true ? { required: true } : {}),
+            ...(f.disabled === true ? { disabled: true } : {}),
+          },
+          children: [],
+        });
+      }
+    }
+  }
+  const hasValidFormSpec = hasSubmitSpec && prebuiltFormFields.length > 0;
+
+  // 仅当表单确有可渲染字段时才用 auxRows 替代普通回退按钮行；否则继续按 content.rows 渲染
+  const rawRows = hasValidFormSpec
+    ? (formSpecWrap?.auxRows ?? [])
+    : (canInlineKb ? extractRawRows(params.keyboard) : []);
+
+  if (rawRows.length === 0 && !hasValidFormSpec && standaloneSpecs.length === 0) return null;
 
   const maxPerRow = Math.max(1, Math.min(8, Math.floor(channel.limits.buttonsPerRow ?? 5)));
   const maxRows = Math.max(1, Math.min(10, Math.floor(channel.limits.buttonRows ?? 5)));
@@ -632,11 +1065,10 @@ export function buildOfficialButtonCardElement(params: {
     }
   }
 
-  if (finalRows.length === 0) return null;
-
   const registeredIds: string[] = [];
-  const buttonGroupElements: SatoriElementLike[] = [];
+  const interactiveElements: SatoriElementLike[] = [];
   let buttonCount = 0;
+  let usedForm = false;
 
   for (const row of finalRows) {
     const btnEls: SatoriElementLike[] = [];
@@ -679,6 +1111,7 @@ export function buildOfficialButtonCardElement(params: {
             chatKey: params.chatKey,
             scope: params.scope,
             peerId: params.peerId,
+            controlKind: 'button',
             actionType: item.actionType,
             label: item.label,
             actionData: item.actionData,
@@ -704,11 +1137,162 @@ export function buildOfficialButtonCardElement(params: {
       }
     }
     if (btnEls.length > 0) {
-      buttonGroupElements.push({
+      interactiveElements.push({
         type: 'button-group',
         attrs: {},
         children: btnEls,
       });
+    }
+  }
+
+  // ── 渲染原生 `<form>` 表单（飞书 Card 2.0：复选框/下拉/输入框 + 提交按钮一次提交）──
+  if (hasValidFormSpec && formSpecWrap) {
+    const form = formSpecWrap.form;
+    const formChildren: SatoriElementLike[] = [...prebuiltFormFields];
+    const submitLabel = String(form.submit.label).trim().slice(0, 64);
+    const submitActionData = String(form.submit.actionData).trim();
+    const submitPerm = parseRawPermission(form.submit.permission);
+    const submitTheme = form.submit.theme === 'danger' || form.submit.theme === 'default'
+      ? form.submit.theme
+      : 'primary';
+    const submitToast = typeof form.submit.toast === 'string' && form.submit.toast.trim()
+      ? form.submit.toast.trim().slice(0, 120)
+      : undefined;
+    const submitConfirm = canConfirm && form.submit.confirm
+      ? parseButtonConfirm({ confirm: form.submit.confirm }, submitLabel)
+      : undefined;
+    const submitRec = registry.stage({
+      chatKey: params.chatKey,
+      scope: params.scope,
+      peerId: params.peerId,
+      controlKind: 'button',
+      isFormSubmit: true,
+      actionType: 1,
+      label: submitLabel,
+      actionData: submitActionData,
+      ...(submitToast ? { toast: submitToast } : {}),
+      permission: submitPerm,
+    });
+    registeredIds.push(submitRec.id);
+    formChildren.push({
+      type: 'button-group',
+      attrs: {},
+      children: [{
+        type: 'button',
+        attrs: {
+          type: 'submit',
+          id: submitRec.id,
+          theme: submitTheme,
+          ...(submitConfirm ? { confirm: submitConfirm } : {}),
+        },
+        children: [{ type: 'text', attrs: { content: submitLabel }, children: [] }],
+      }],
+    });
+    const formName = String(form.name ?? '').trim().slice(0, 64) || 'qqbot_form';
+    interactiveElements.push({
+      type: 'form',
+      attrs: { name: formName },
+      children: formChildren,
+    });
+    buttonCount += 1;
+    usedForm = true;
+  }
+
+  // ── 渲染独立回调型控件（`<select id="qqbot:sel:...">` / `<input type="checkbox" id="qqbot:chk:...">`）──
+  for (let i = 0; i < Math.min(standaloneSpecs.length, 20); i += 1) {
+    const spec = standaloneSpecs[i]!;
+    const actionData = String(spec.actionData ?? '').trim();
+    if (!actionData) continue;
+    const perm = parseRawPermission(spec.permission);
+    const toast = typeof spec.toast === 'string' && spec.toast.trim() ? spec.toast.trim().slice(0, 120) : undefined;
+    const disabled = spec.disabled === true;
+    const controlName = String(spec.name ?? `ctrl_${i}`).trim().slice(0, 64) || `ctrl_${i}`;
+
+    if (spec.kind === 'select') {
+      const opts = Array.isArray(spec.options)
+        ? spec.options
+            .map((o) => ({
+              value: String(o?.value ?? '').trim().slice(0, 80),
+              label: String(o?.label ?? o?.value ?? '').trim().slice(0, 80),
+              selected: o?.selected === true,
+            }))
+            .filter((o) => Boolean(o.value))
+        : [];
+      if (opts.length === 0) continue;
+      let ctrlId: string;
+      if (disabled) {
+        ctrlId = `${DISABLED_BUTTON_ID_PREFIX}${randomBytes(6).toString('base64url')}`;
+      } else {
+        const rec = registry.stage({
+          chatKey: params.chatKey,
+          scope: params.scope,
+          peerId: params.peerId,
+          controlKind: 'select',
+          controlName,
+          multiple: spec.multiple === true,
+          actionType: 1,
+          label: String(spec.placeholder ?? spec.label ?? controlName).trim().slice(0, 64) || controlName,
+          actionData,
+          ...(toast ? { toast } : {}),
+          permission: perm,
+        });
+        registeredIds.push(rec.id);
+        ctrlId = rec.id;
+      }
+      interactiveElements.push({
+        type: 'select',
+        attrs: {
+          id: ctrlId,
+          name: controlName,
+          ...(spec.multiple === true ? { multiple: true } : {}),
+          ...(spec.placeholder ? { placeholder: String(spec.placeholder).trim().slice(0, 80) } : {}),
+          ...(disabled ? { disabled: true } : {}),
+        },
+        children: opts.map((o) => ({
+          type: 'option',
+          attrs: {
+            value: o.value,
+            ...(o.selected ? { selected: true } : {}),
+          },
+          children: [{ type: 'text', attrs: { content: o.label }, children: [] }],
+        })),
+      });
+      buttonCount += 1;
+    } else if (spec.kind === 'checkbox') {
+      const label = String(spec.label ?? '').trim().slice(0, 120);
+      if (!label) continue;
+      let ctrlId: string;
+      if (disabled) {
+        ctrlId = `${DISABLED_BUTTON_ID_PREFIX}${randomBytes(6).toString('base64url')}`;
+      } else {
+        const rec = registry.stage({
+          chatKey: params.chatKey,
+          scope: params.scope,
+          peerId: params.peerId,
+          controlKind: 'check',
+          controlName,
+          actionType: 1,
+          label,
+          actionData,
+          ...(toast ? { toast } : {}),
+          permission: perm,
+        });
+        registeredIds.push(rec.id);
+        ctrlId = rec.id;
+      }
+      interactiveElements.push({
+        type: 'input',
+        attrs: {
+          type: 'checkbox',
+          id: ctrlId,
+          name: controlName,
+          label,
+          ...(spec.checked === true ? { value: true } : {}),
+          ...(disabled ? { disabled: true } : {}),
+        },
+        children: [],
+      });
+      buttonCount += 1;
     }
   }
 
@@ -722,7 +1306,7 @@ export function buildOfficialButtonCardElement(params: {
   if (md.trim()) {
     children.push(buildOfficialMarkdownElement(md));
   }
-  children.push(...buttonGroupElements);
+  children.push(...interactiveElements);
 
   return {
     element: {
@@ -732,5 +1316,6 @@ export function buildOfficialButtonCardElement(params: {
     },
     registeredIds,
     buttonCount,
+    ...(usedForm ? { usedForm: true } : {}),
   };
 }

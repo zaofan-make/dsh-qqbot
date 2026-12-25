@@ -368,6 +368,7 @@ export function probeOfficialChannelInfo(opts: {
       buttonLink = true;
       buttonConfirm = true;
       buttonToast = true;
+      cardForm = true;
       cbButtonsPerRow = 5;
       cbButtonRows = 5;
     } else if (plat === 'qq') {

@@ -266,6 +266,9 @@ export function fromImMessageEvent(ev: ImMessageEventLike, botLabel?: string): I
     ? (String(msg.chat?.parent ?? '').trim() || (rawParentPeerId ? `${satoriId}|${rawParentPeerId}` : undefined))
     : undefined;
   const parentPeerId = isThread ? (rawParentPeerId || extractChatIdFromKey(parentChatKey)) : undefined;
+  const parentScope = isThread && msg.chat?.ref?.parent?.type
+    ? mapImChatScope(msg.chat.ref.parent.type)
+    : undefined;
   const parentChatName = isThread && typeof msg.chat?.ref?.parent?.name === 'string' && msg.chat.ref.parent.name.trim()
     ? msg.chat.ref.parent.name.trim()
     : undefined;
@@ -309,6 +312,7 @@ export function fromImMessageEvent(ev: ImMessageEventLike, botLabel?: string): I
     ...(isThread ? { isThread: true } : {}),
     ...(parentChatKey ? { parentChatKey } : {}),
     ...(parentPeerId ? { parentPeerId } : {}),
+    ...(parentScope ? { parentScope } : {}),
     ...(rootMessageKey ? { rootMessageKey } : {}),
     messageId: String(msg.key ?? ''),
     senderId: String(msg.sender?.id ?? ''),
@@ -333,6 +337,7 @@ export function fromImMessageEvent(ev: ImMessageEventLike, botLabel?: string): I
       ...(isThread ? { isThread: true } : {}),
       ...(parentChatKey ? { parentChatKey } : {}),
       ...(parentPeerId ? { parentPeerId } : {}),
+      ...(parentScope ? { parentScope } : {}),
       ...(parentChatName ? { parentChatName } : {}),
       ...(rootMessageKey ? { rootMessageKey } : {}),
       via: 'dsh-im',
@@ -356,6 +361,9 @@ export function fromSatoriSession(session: SatoriSessionLike, botLabel?: string)
   const scope = mapImChatScope(v5?.chat?.type);
   const peerId = String(v5?.chat?.id ?? '').trim();
   const parentPeerId = isThread ? (String(v5?.chat?.parent?.id ?? '').trim() || undefined) : undefined;
+  const parentScope = isThread && v5?.chat?.parent?.type
+    ? mapImChatScope(v5.chat.parent.type)
+    : undefined;
   const parentChatKey = isThread && parentPeerId ? `${satoriId}|${parentPeerId}` : undefined;
   const parentChatName = isThread && typeof v5?.chat?.parent?.name === 'string' && v5.chat.parent.name.trim()
     ? v5.chat.parent.name.trim()
@@ -401,6 +409,7 @@ export function fromSatoriSession(session: SatoriSessionLike, botLabel?: string)
     ...(isThread ? { isThread: true } : {}),
     ...(parentChatKey ? { parentChatKey } : {}),
     ...(parentPeerId ? { parentPeerId } : {}),
+    ...(parentScope ? { parentScope } : {}),
     ...(rootMessageKey ? { rootMessageKey } : {}),
     messageId: messageKey,
     senderId: String(v5?.sender?.id ?? ''),
@@ -426,6 +435,7 @@ export function fromSatoriSession(session: SatoriSessionLike, botLabel?: string)
       ...(isThread ? { isThread: true } : {}),
       ...(parentChatKey ? { parentChatKey } : {}),
       ...(parentPeerId ? { parentPeerId } : {}),
+      ...(parentScope ? { parentScope } : {}),
       ...(parentChatName ? { parentChatName } : {}),
       ...(rootMessageKey ? { rootMessageKey } : {}),
       via: 'im-core',

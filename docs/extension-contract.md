@@ -1354,6 +1354,13 @@ table.cards = table.cards.filter(c => !(c.toolName === TOOL && c.cardId === card
 - `data` 载荷包含：`action`（`'added' | 'removed'`）、`emoji`（如 `'THUMBSUP'` / `'❌'`）、`platform`、`satoriId`、`scope`、`peerId`、`chatKey`、`userId`、`userName?`、`messageId`、`messageKey`、`time`，若发生在话题线程中额外带 `isThread: true`、`parentPeerId`、`parentChatKey`、`rootMessageKey`。
 - 如需对特定表情主动插手，可在回调里按需调用 `caps.sendCard` / `caps.text` / `caps.appendWake`（自行做好节流与权限校验）。
 
+### 7.7 监听官方 IM 下拉与复选框事件：`IM_SELECT` / `IM_CHECK` 与 `<form>` 表单卡片（DSH 0.4.0+ · PR-E）
+
+在支持 `channel.has('cardForm')` 的官方 IM 平台（如飞书 Card 2.0），扩展发卡（`env.sendCard` / `ctx.setKeyboard`）除普通 `rows` 外，还支持两类增强声明：
+
+- **表单提交（`form` / `officialForm`）**：在卡片内声明 `fields`（`checkbox` 必填非空 `label`、`select` 必填非空 `options`、`text` 可选 `placeholder`）与 `submit` 按钮；用户勾选完点击一次提交后，平台将整张表单值一次回传：普通按钮在 `platformRef.formValues`，`ext:` 扩展卡片在 `onInteraction(ctx, info)` 的 `info.event.data.resolved.form_values`；若表单无有效可渲染字段或平台不支持 `cardForm`，自动回退至 `content.rows`；
+- **独立控件（`controls`）**：声明 `{ kind: 'select', name?, options: [...] (必填非空), multiple?, actionData }` 或 `{ kind: 'checkbox', name?, label: '...' (必填非空), checked?, actionData }`；用户每次变更直接触发 `IM_SELECT` 或 `IM_CHECK` 网关事件（通过 `caps.onGatewayEvent(['IM_SELECT', 'IM_CHECK'], fn)` 数组形式订阅，默认零 AI 唤醒），并仅对连续相同值做 1.5s 防抖（支持 1 秒内快速来回切换 `true → false → true`）。事件附带的 `data.stateSnapshot` 为服务端有界内存缓存（最多 500 作用域、24 小时 TTL，过期或淘汰后重新从空态累积，不可替代扩展自身持久化）：带消息标识时按 `(chatKey, messageId, userId)` 隔离累积，若平台事件同时缺少 `messageId` 与 `messageKey` 则退化为按单控件 ID（`ctrl:<controlId>`）隔离，**且均仅包含该用户已触发过的控件变更，不含卡片默认初始值**。
+
 ---
 
 ## 8. 底层通道：封装之外还能怎么走（每条都有真实例子）
@@ -1598,6 +1605,7 @@ LLM 该主动调用才做事        → tools/
 
 ## 10. 变更记录（契约相关）
 
+- **2026-12-25（PR-E · 官方 IM `im/select`、`im/check`、飞书 `<form>` 多选提问卡与流式续写底层能力）**：① `buildOfficialButtonCardElement` 新增 `officialForm` / `form`（`<form>` 复选框/下拉/输入框 + `<button type="submit">`）与独立 `controls`（`qqbot:sel:` / `qqbot:chk:`），无有效表单字段或非表单平台优雅回退 `content.rows`；② 新增 `IM_SELECT` / `IM_CHECK` 网关事件（零 AI 唤醒，附带最多 500 作用域 / 24h TTL 的 `stateSnapshot`——有消息标识时按 `(chatKey, messageId, userId)` 累积、缺省退化为单控件隔离——与连续同值 1.5s 防抖）；③ 多选提问卡（支持全部 26 项）在飞书优先渲染 `<form>` 一次勾选提交并原地定格，`async` 后台回执完整保留勾选项与补充文本；④ 新增 `StreamResumeStore` 并接入 `OfficialImSender.openStream`（底层 API 已就绪，普通认领机器人 AI 回复当前 `streaming: false`，待后续开启官方 IM 流式时接入）。
 - **2026-12-25（PR #174 · Thread-as-Chat 话题隔离与 `im/reaction` 表情回应）**：① `ctx.channel` / `env.channel` 新增能力位 `channel.has('reactions')` 与 `channel.has('threads')`；② 新增 `IM_REACTION` 网关事件（通过 `caps.onGatewayEvent('IM_REACTION', fn)` 订阅，默认纯被动零 AI 唤醒，携带 `action`/`emoji`/`userId`/`messageId` 及话题父群坐标）；③ 话题线程会话自动继承父群访问控制、群守则、贴纸禁群与群冷却，并在 `[当前会话]` 注入话题父群标注；`OfficialImSender` 新增 `openThreadChat(parentTarget, rootMessageId)` 封装 `ctx.im.threadChat()`。
 - **2026-12-24（PR #170 / #171 / #172 / #173 · 卡片原地更新、工具按需授权持久化、2.1.0 DSH 0.4.0+ 契约与投递日志）**：① 新增 `env.sendCard` / `env.updateCard` / 回调专用 `ctx.updateCurrentCard`（见 §7.5），在支持 `channel.has('cardUpdate')` 的平台原地翻页与终态定格，不支持的平台安全降级重发；② `gain_qq_tools` 领取/撤销状态跨重启持久化至 `~/.dsh/qqbot-settings/<profile>/ext-grants.json`（含多活作用域同步、`[已启用]`/`[待生效]` 列表与参数概要）；③ `2.1.0` 起最低宿主版本为 DSH `0.4.0-alpha.1`（示例工具 `session_create`/`sessions_list`/`会话列表` 适配 `WorkspaceEntity` v3 `environments.mainDirectory` 与 `w.accounts()`），并接入两阶段持久化投递日志 `delivery-journal`（2 分钟防诈尸 TTL）。
 - **2026-12-23（PR #164 · 官方 IM 交互按钮卡片与运行时渠道能力接口 `ctx.channel` / `env.channel`）**：① 所有扩展点（出站 `ctx.channel`、入站 `ctx.channel`、命令/工具/钩子统一能力包 `env.channel` / `caps.channel`）新增只读渠道信息与实时能力探测对象：支持按平台分支（`channel.platform` 如 `'qq'`/`'lark'`/`'telegram'`/`'discord'`、`channel.transport`、 `channel.isOfficialIm`）与按能力分支（`channel.has('buttonCallback' | 'buttonInputFill' | 'buttonConfirm' | 'buttonToast' | 'cardUpdate' | 'cardForm' | 'inlineKeyboard' | 'memberList' | ...)`、`channel.capabilities.buttonMode`、`channel.limits`）；官方 IM 通道在运行时直接读取已挂载 `im-core` 适配器的 `modes.elements` 与 `limits`，无需手工维护平台表，且**不覆盖**入站扩展既有的 `ctx.platform`；② 现有出站扩展通过 `ctx.setKeyboard(keyboard)` 挂载的 QQ 按钮对象在飞书等官方 IM 上自动翻译为原生卡片按钮（`action.type=0` 外链、`type=1/2` 服务端回调并自动合成入站消息唤醒 AI + 同步返回原生 Toast），并新增可选跨平台字段 `confirm: true | { title, text }`（飞书 Card 2.0 原生二次确认弹窗）与 `toast: string`（自定义点击轻提示，QQ 通道自动忽略零副作用）。

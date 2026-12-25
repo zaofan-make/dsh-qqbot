@@ -118,6 +118,8 @@ export interface ImSendOptionsLike {
   fitLimit?: boolean;
   /** `ctx.im.stream` 原生首帧建好回调（DSH 0.4.0）：流式卡片一创建即吐出 handle */
   onOpen?: (handle: ImMessageHandleLike) => void;
+  /** `ctx.im.stream` 跨重启原地续写句柄（DSH 0.4.0，仅 `edit` 策略流式模式有效；不兼容模式抛 invalid 时自动降级新流） */
+  resumeHandle?: ImMessageHandleLike;
 }
 
 export interface ImMessageHandleLike {
@@ -238,6 +240,36 @@ export interface ImCoreButtonInteractionLike {
   defer?: () => void;
 }
 
+/** `cordis-plugin-im-core@5` 原生下拉/多选选择器交互事件（`interaction/select`） */
+export interface ImCoreSelectInteractionLike {
+  id: string;
+  values: readonly string[];
+  data?: unknown;
+  chat?: ImChatRefLike;
+  user?: ImUserRefLike;
+  bot?: ImCoreBotLike;
+  message?: { id?: string; chat?: ImChatRefLike };
+  time?: number;
+  referrer?: unknown;
+  respond?: (reply: ImButtonRespondPayloadLike) => Promise<void> | void;
+  defer?: () => void;
+}
+
+/** `cordis-plugin-im-core@5` 原生复选框勾选交互事件（`interaction/check`） */
+export interface ImCoreCheckInteractionLike {
+  id: string;
+  checked: boolean;
+  data?: unknown;
+  chat?: ImChatRefLike;
+  user?: ImUserRefLike;
+  bot?: ImCoreBotLike;
+  message?: { id?: string; chat?: ImChatRefLike };
+  time?: number;
+  referrer?: unknown;
+  respond?: (reply: ImButtonRespondPayloadLike) => Promise<void> | void;
+  defer?: () => void;
+}
+
 /** `dsh-im` 派发的 `im/button` 标准化按钮点击事件 */
 export interface ImButtonEventLike {
   readonly id: string;
@@ -250,6 +282,44 @@ export interface ImButtonEventLike {
   readonly session?: string;
   readonly time?: number;
   readonly raw?: ImCoreButtonInteractionLike;
+}
+
+/** `dsh-im` 派发的 `im/select` 标准化下拉选择事件（DSH 0.4.0+） */
+export interface ImSelectEventLike {
+  readonly id: string;
+  readonly values: readonly string[];
+  readonly data?: unknown;
+  readonly chat: ImChatLike;
+  readonly user: ImUserRefLike;
+  readonly bot?: ImCoreBotLike;
+  readonly message?: ImMessageLike;
+  readonly session?: string;
+  readonly time?: number;
+  readonly raw?: ImCoreSelectInteractionLike;
+}
+
+/** `dsh-im` 派发的 `im/check` 标准化复选框勾选事件（DSH 0.4.0+） */
+export interface ImCheckEventLike {
+  readonly id: string;
+  readonly checked: boolean;
+  readonly data?: unknown;
+  readonly chat: ImChatLike;
+  readonly user: ImUserRefLike;
+  readonly bot?: ImCoreBotLike;
+  readonly message?: ImMessageLike;
+  readonly session?: string;
+  readonly time?: number;
+  readonly raw?: ImCoreCheckInteractionLike;
+}
+
+/** `dsh-im` `im/publish` 瀑布流观测上下文（只读诊断用） */
+export interface ImPublishContextLike {
+  readonly chat: string;
+  readonly chatInfo?: ImChatLike;
+  readonly options?: ImSendOptionsLike;
+  readonly content?: unknown;
+  readonly directives?: Record<string, unknown>;
+  readonly final?: boolean;
 }
 
 /** `dsh-im` 派发的 `im/reaction` 标准化表情回应事件（DSH 0.4.0+） */
@@ -377,11 +447,15 @@ export interface SatoriSessionLike {
   bot?: ImCoreBotLike;
   message?: ImCoreInboundMessageLike;
   button?: ImCoreButtonInteractionLike;
+  select?: ImCoreSelectInteractionLike;
+  check?: ImCoreCheckInteractionLike;
   event?: {
     id?: string;
     type?: string;
     timestamp?: number;
     button?: ImCoreButtonInteractionLike;
+    select?: ImCoreSelectInteractionLike;
+    check?: ImCoreCheckInteractionLike;
   };
   referrer?: unknown;
   timestamp?: number;
@@ -443,13 +517,16 @@ export interface OfficialPlatformRef {
   parentChatKey?: string;
   /** 话题所属父群/父频道的裸平台 ID（用于权限/群规/名称/冷却继承） */
   parentPeerId?: string;
+  /** 话题所属父聊天的 ChatScope（`c2c` 私聊或 `group` 群聊，用于首次开话题时精准查找父会话并 fork 上下文） */
+  parentScope?: ChatScope;
   /** 话题所属父群已解析名称（用于 `[当前会话]` 标注） */
   parentChatName?: string;
   rootMessageKey?: string;
   via: 'dsh-im' | 'im-core';
-  /** 由交互按钮回调触发时携带的按钮 ID 与动作类型 */
+  /** 由交互按钮回调触发时携带的按钮 ID、动作类型与表单提交值 */
   buttonId?: string;
   buttonActionType?: number;
+  formValues?: Record<string, string | boolean | string[]>;
 }
 
 /** 平台无关入站信封（P0 供官方 IM 桥接消费，P1 供双端共享业务管线） */
@@ -465,6 +542,8 @@ export interface InboundEnvelope {
   parentChatKey?: string;
   /** 话题所属父群裸 ID（如 `oc_xxx`） */
   parentPeerId?: string;
+  /** 话题所属父聊天的 ChatScope（`c2c` 私聊或 `group` 群聊） */
+  parentScope?: ChatScope;
   /** 话题锚定根消息 key（如 `lark:cli_xxx|om_xxx`） */
   rootMessageKey?: string;
   messageId: string;

@@ -27,7 +27,8 @@ import { isUncertainNetworkError, type OutboundDecorations } from '../features/e
 import { getStickerGate, StickerGateDenied } from '../features/sticker-gate.js';
 import { loadKnownThreadParents } from '../features/warm-sessions.js';
 import { probeOfficialChannelInfo, type ChannelInfo } from '../features/channel-capabilities.js';
-import { buildOfficialButtonCardElement, OfficialButtonRegistry } from './buttons.js';
+import { buildOfficialButtonCardElement, OfficialButtonRegistry, OfficialControlStateStore } from './buttons.js';
+import { StreamResumeStore } from './stream-resume-store.js';
 import {
   buildOfficialMarkdownElement,
   getOfficialPlatformProfile,
@@ -63,7 +64,11 @@ export interface OfficialImSenderOptions {
   getFallbackBot?: () => ImCoreBotLike | undefined;
   /** 可选外部注入的按钮注册表（未传时内部自动创建） */
   buttonRegistry?: OfficialButtonRegistry;
-  /** 可选实例数据根（用于 `known-chats.jsonl` 持久化话题父群兜底查找） */
+  /** 可选外部注入的独立控件状态缓存（未传时内部自动创建） */
+  controlStates?: OfficialControlStateStore;
+  /** 可选外部注入的流式续写句柄持久化存储（未传且存在 dataRoot 时内部自动创建） */
+  streamResumeStore?: StreamResumeStore;
+  /** 可选实例数据根（用于 `known-chats.jsonl` 持久化话题父群兜底查找与流式续写句柄落盘） */
   dataRoot?: string;
   /** 可选表情包图库目录（传入后 `sendMedia` 同步执行 `StickerGate` 检查并继承父群 `bannedGroups`） */
   stickerDir?: string;
@@ -86,6 +91,10 @@ export interface OfficialImSender extends QQBotSender {
   readonly capabilities: ChannelCapabilities;
   readonly satoriId: string;
   readonly buttonRegistry: OfficialButtonRegistry;
+  /** 独立 `im/select` / `im/check` 控件的服务端有界带 TTL 状态缓存 */
+  readonly controlStates: OfficialControlStateStore;
+  /** 跨重启流式续写句柄存储（仅配置了 `dataRoot` 或显式注入时可用） */
+  readonly streamResumeStore?: StreamResumeStore;
   /** 实时探测当前官方 IM 通道能力与平台限额（支持扩展按平台/能力分支） */
   channelInfo(chatKey?: string): ChannelInfo;
   /** DSH 0.4：封装 `ctx.im.threadChat(parentChatKey, rootMessageId)` 打开子话题聊天 */
@@ -240,6 +249,8 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
   const peerContexts = new Map<string, InboundPeerContext>();
   const quotedOnce = new Set<string>();
   const buttonRegistry = opts.buttonRegistry ?? new OfficialButtonRegistry();
+  const controlStates = opts.controlStates ?? new OfficialControlStateStore();
+  const streamResumeStore = opts.streamResumeStore ?? (opts.dataRoot ? new StreamResumeStore({ dataRoot: opts.dataRoot, satoriId }) : undefined);
   // 按发送器实例隔离的已发卡片句柄表（LRU 上限 500；键为不透明短句柄 ch_<8hex>）
   const trackedCards = new Map<string, TrackedCardEntry>();
   const cardByMessageId = new Map<string, string>();
@@ -1238,6 +1249,9 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
     let streamPromise: Promise<import('./types.js').ImMessageStreamLike | undefined> | undefined;
     let degraded = false;
     let streamOpened = false;
+    let openedChatKey: string | undefined;
+    // 每条流绑定唯一 streamId，防止旧流迟到收尾误删同聊天已开启的新流持久化句柄
+    const streamId = randomBytes(6).toString('hex');
     // 在流式会话建链前同步固定回合归属，首帧建好（onOpen）与收尾（close）均立即登记全部分片 ID
     const track = startTurnTrack(target);
 
@@ -1250,12 +1264,46 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
           return undefined;
         }
         const { chatKey, sendOpts, implicitQuoteCandidate } = resolveSendTarget(target, { allowImplicitQuote: true });
-        streamPromise = im.stream(chatKey, {
+        openedChatKey = chatKey;
+        const handleOpen = (handle: ImMessageHandleLike): void => {
+          track({ handle });
+          streamResumeStore?.recordOpen(chatKey, satoriId, handle, streamId);
+        };
+        // 同步内存预占待续写句柄（不提前删盘），防止同进程并发 openStream 重复领到同一旧句柄，同时保留二次崩溃恢复能力
+        const peeked = streamResumeStore?.claimForResume(chatKey, satoriId);
+        const resumeHandle = peeked?.handle;
+        let resumedInPlace = false;
+        // 统一经 Promise.resolve().then(...) 包裹，确保 im-core 同步抛出的 resumeHandle 校验错也能进入降级分支
+        const startFreshStream = () => Promise.resolve().then(() => im.stream!(chatKey, {
           ...sendOpts,
-          onOpen: (handle) => { track({ handle }); },
-        }).then((st) => {
+          onOpen: handleOpen,
+        }));
+        const attempt = resumeHandle
+          ? Promise.resolve().then(() => im.stream!(chatKey, {
+              ...sendOpts,
+              resumeHandle,
+              onOpen: handleOpen,
+            })).then((st) => {
+              resumedInPlace = true;
+              return st;
+            }).catch((resumeErr) => {
+              resumedInPlace = false;
+              // 目标模式明确拒绝旧句柄：清理该已失效的旧待续写记录，再无痛降级新建流
+              if (peeked) streamResumeStore?.clear(chatKey, peeked.streamId);
+              logger.debug?.(
+                `[im-bridge] openStream resumeHandle 不适用，已自动回退新建流 (${chatKey}): ${resumeErr instanceof Error ? resumeErr.message : String(resumeErr)}`,
+              );
+              return startFreshStream();
+            })
+          : startFreshStream();
+        streamPromise = attempt.then((st) => {
           streamOpened = true;
           if (implicitQuoteCandidate) markQuoted(implicitQuoteCandidate);
+          // 仅在真正命中续写（driver.open 被跳过）时以当前 streamId 接管登记该 resumeHandle
+          if (resumedInPlace && resumeHandle) {
+            track({ handle: resumeHandle });
+            streamResumeStore?.recordOpen(chatKey, satoriId, resumeHandle, streamId);
+          }
           return st;
         }).catch((err) => {
           degraded = true;
@@ -1274,7 +1322,10 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
         return undefined;
       },
       async complete(): Promise<unknown> {
-        if (!latest.trim()) return undefined;
+        if (!latest.trim()) {
+          if (openedChatKey) streamResumeStore?.clear(openedChatKey, streamId);
+          return undefined;
+        }
         const st = await ensureStream();
         if (st) {
           try {
@@ -1285,8 +1336,11 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
             logger.warn?.(`[im-bridge] stream.close 失败 (${streamOpened ? '流式首帧已发出，不重复发静态整文' : '回退静态发送'}): ${err instanceof Error ? err.message : String(err)}`);
             if (streamOpened) return undefined;
             return await sendMarkdown(target, latest);
+          } finally {
+            if (openedChatKey) streamResumeStore?.clear(openedChatKey, streamId);
           }
         }
+        if (openedChatKey) streamResumeStore?.clear(openedChatKey, streamId);
         return await sendMarkdown(target, latest);
       },
     };
@@ -1303,6 +1357,8 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
     capabilities,
     satoriId,
     buttonRegistry,
+    controlStates,
+    ...(streamResumeStore ? { streamResumeStore } : {}),
     channelInfo,
     openThreadChat,
     rememberInboundContext,
