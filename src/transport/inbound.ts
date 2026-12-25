@@ -35,6 +35,7 @@ import { traceContextless } from '../features/contextless-store.js';
 import { applyInjectRules } from './inject-rules.js';
 import { inferMediaKind, mediaKindLabel } from './media-kind.js';
 import { cleanInboundText, replaceBotMention, mentionsOthers, type MentionLike } from '../shared/mention-clean.js';
+import { extractQqNudge, type QqNudgeInfo } from '../shared/qq-nudge.js';
 import { resolveMentionNames } from '../features/chat-ledger.js';
 import { MK, QUOTE_BEGIN_ALL, QUOTE_END_ALL, findFirstMarker, findLastMarker, escapeBlockMarkers, stripBlockMarkers } from './markers.js';
 import { dataRootOf, stickerDirOf } from '../gateway/data-root.js';
@@ -2057,7 +2058,22 @@ function assembleAgentBody(
     }
     ownerNickOf = (isGroup && cached?.nicks) ? (cached.nicks.get(String(msg.groupOpenid ?? '')) ?? '') : '';
   }
-  const userMessage = buildUserMessage(userContent, quotePart, msg.senderId, msg.senderName, isGroup, wasMentioned, msgRef, memberNickOf(msg), ownerOpenid, ownerNameOf, ownerNickOf);
+  const nudge = (state as { nudge?: QqNudgeInfo }).nudge ?? extractQqNudge(msg);
+  const effectiveSenderName = msg.senderName || nudge?.from.displayName;
+  const userMessage = buildUserMessage(
+    userContent,
+    quotePart,
+    msg.senderId,
+    effectiveSenderName,
+    isGroup,
+    wasMentioned,
+    msgRef,
+    memberNickOf(msg),
+    ownerOpenid,
+    ownerNameOf,
+    ownerNickOf,
+    Boolean(nudge),
+  );
 
   const dynamicCtx = buildDynamicCtx(msg, downloaded, stickerDir, imgCtx);
 
@@ -2866,6 +2882,8 @@ export function buildUserMessage(
   /** 白名单第一位的显示名（台账反查）—— 同上 */
   ownerName?: string,
   ownerNick?: string,
+  /** 是否为 QQ 官方戳一戳（message_type=104 / nudge），用于标签显式区分动作事件 */
+  isNudge?: boolean,
 ): string {
   if (!isGroup) {
     // ★ 2026-10-30 主人要求「给私聊消息加上名字前缀」：
@@ -2877,6 +2895,11 @@ export function buildUserMessage(
     //   所以：只有真拿到名字时才加 `[昵称 #短号]`；拿不到就维持原来那行消息号。
     const refPart = msgRef ? ` #${msgRef}` : '';
     const shown = withMemberNick(senderName, memberNick, senderId);
+    const safeC2cContent = isNudge ? escapeFakeHistoryTag(escapeFakeSenderTag(userContent)) : userContent;
+    if (isNudge) {
+      const nudgeTag = shown ? `[${shown}${refPart} · 戳一戳]` : `[戳一戳${refPart}]`;
+      return `${quotePart}${nudgeTag}: "${escapeBodyQuotes(safeC2cContent)}"`;
+    }
     if (shown) return `${quotePart}[${shown}${refPart}]: "${escapeBodyQuotes(userContent)}"`;  // ★ 2026-11-17 冒号+双引号，同群聊
     const idPart = msgRef ? `[消息号: ${msgRef}]\n` : '';
     return `${quotePart}${idPart}${userContent}`;
@@ -2900,7 +2923,8 @@ export function buildUserMessage(
   const namesakeOfOwner = isNamesakeOfOwner(displayName, senderId, ownerOpenid, ownerName, ownerNick);
   const idPart = wasMentioned || namesakeOfOwner ? ` (${senderId})` : '';
   const refPart = msgRef ? ` #${msgRef}` : '';
-  const senderTag = `[${displayName}${idPart}${refPart}]`;
+  const nudgePart = isNudge ? ' · 戳一戳' : '';
+  const senderTag = `[${displayName}${idPart}${refPart}${nudgePart}]`;
   // ★ 2026-11-17（主人实测的提示词注入）：正文里如果有人手打一整行"假标签"，
   //   模型分不出真假 ⇒ 在这里把正文里形似标签的片段降级成全角方括号。
   //

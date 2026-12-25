@@ -44,6 +44,7 @@ import { onPeerReset } from '../features/pending-silent.js';
 import { applyInjectRules } from '../transport/inject-rules.js';
 import { appendFileSync } from 'node:fs';
 import { stripLeadingMentions } from '../shared/mention-clean.js';
+import { extractQqNudge } from '../shared/qq-nudge.js';
 import { peerOfMessage } from '../shared/peer-key.js';
 import { resolveMentionNames } from '../features/chat-ledger.js';
 import { join } from 'node:path';
@@ -388,7 +389,10 @@ function buildInterjectText(
         }
       } catch { quotePart = ''; }
     }
-    lines.push(`${quotePart}[${shortSender(m.senderName ?? m.senderId)}] ${body}${e.wasMentioned ? ' (@you)' : ''}`);
+    const nudge = extractQqNudge(m);
+    const senderLabel = shortSender(m.senderName ?? m.senderId);
+    const tag = nudge ? `[${senderLabel} · 戳一戳]` : `[${senderLabel}]`;
+    lines.push(`${quotePart}${tag} ${body}${e.wasMentioned ? ' (@you)' : ''}`);
   }
   if (lines.length === 0) return '';
   return `${note}\n${lines.join('\n')}`;
