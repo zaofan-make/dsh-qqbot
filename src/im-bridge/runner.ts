@@ -136,8 +136,78 @@ export interface OfficialImReactionPayload {
   eventId?: string;
   time: number;
 }
+/** 透传给扩展系统（`IM_SELECT` 网关事件）的标准化下拉/多选控件事件载荷 */
+export interface OfficialImSelectPayload {
+  controlId: string;
+  controlName: string;
+  actionData: string;
+  multiple: boolean;
+  values: string[];
+  /** 当前卡片/用户累积的控件状态快照 */
+  stateSnapshot: Record<string, boolean | string[]>;
+  platform: string;
+  satoriId: string;
+  scope: 'group' | 'c2c';
+  peerId: string;
+  isThread?: boolean;
+  parentPeerId?: string;
+  parentChatKey?: string;
+  rootMessageKey?: string;
+  chatKey: string;
+  userId: string;
+  userName?: string;
+  messageId?: string;
+  messageKey?: string;
+  eventId?: string;
+  time: number;
+}
+
+/** 透传给扩展系统（`IM_CHECK` 网关事件）的标准化复选框勾选事件载荷 */
+export interface OfficialImCheckPayload {
+  controlId: string;
+  controlName: string;
+  actionData: string;
+  checked: boolean;
+  /** 当前卡片/用户累积的控件状态快照 */
+  stateSnapshot: Record<string, boolean | string[]>;
+  platform: string;
+  satoriId: string;
+  scope: 'group' | 'c2c';
+  peerId: string;
+  isThread?: boolean;
+  parentPeerId?: string;
+  parentChatKey?: string;
+  rootMessageKey?: string;
+  chatKey: string;
+  userId: string;
+  userName?: string;
+  messageId?: string;
+  messageKey?: string;
+  eventId?: string;
+  time: number;
+}
+
+/** 规范化表单提交值（仅保留 string / boolean / string[]，防非法嵌套对象污染） */
+function sanitizeFormValues(
+  raw: Record<string, unknown> | undefined,
+): Record<string, string | boolean | string[]> | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const out: Record<string, string | boolean | string[]> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (!k || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    if (typeof v === 'string' || typeof v === 'boolean') {
+      out[k] = v;
+    } else if (typeof v === 'number' && Number.isFinite(v)) {
+      out[k] = String(v);
+    } else if (Array.isArray(v)) {
+      out[k] = v.filter((x): x is string => typeof x === 'string');
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /** 内部交互卡片控制器保留前缀（过期或已结算的回调绝不允许回落为普通聊天喂给 AI） */
-const INTERNAL_INTERACTION_PREFIX_RE = /^(?:ps|mdl|eff|msw|ap|q|qc|ext|bpk|bp|bpc):/;
+const INTERNAL_INTERACTION_PREFIX_RE = /^(?:ps|mdl|eff|msw|ap|q|qf|qc|ext|bpk|bp|bpc):/;
 /** 非 QQ 平台在自定义卡片按钮执行命令时同样屏蔽 QQ 专属命令 */
 const QQ_ONLY_CARD_COMMANDS = new Set(['panel', '指令面板']);
 
@@ -1004,6 +1074,7 @@ export class ClaimedBotRuntime {
     messageKey?: string;
     eventId?: string;
     time?: number;
+    values?: Record<string, unknown>;
     referrer?: unknown;
     via: 'dsh-im' | 'im-core';
     raw?: unknown;
@@ -1070,6 +1141,7 @@ export class ClaimedBotRuntime {
     const btnRootMessageKey = isThreadBtn && params.rootMessageKey ? String(params.rootMessageKey).trim() : undefined;
     // 仅在存在真实平台消息标识时写入 platformRef.messageKey；缺失时留空，绝不把 synthMsgId 传作平台引用 quote
     const realMessageKey = params.messageKey || (params.messageId ? `${this.satoriId}|${params.messageId}` : '');
+    const cleanFormValues = sanitizeFormValues(params.values);
     const env: InboundEnvelope = {
       platform: this.platform,
       satoriId: this.satoriId,
@@ -1104,6 +1176,7 @@ export class ClaimedBotRuntime {
         via: params.via,
         buttonId: rec.id,
         buttonActionType: rec.actionType,
+        ...(cleanFormValues ? { formValues: cleanFormValues } : {}),
       },
       raw: params.raw,
     };
@@ -1175,7 +1248,13 @@ export class ClaimedBotRuntime {
                 id: params.eventId || synthMsgId,
                 ...(params.messageId ? { message_id: params.messageId } : {}),
                 type: 11,
-                data: { type: 11, resolved: { button_data: rec.actionData } },
+                data: {
+                  type: 11,
+                  resolved: {
+                    button_data: rec.actionData,
+                    ...(cleanFormValues ? { form_values: cleanFormValues } : {}),
+                  },
+                },
                 ...(rec.scope === 'group'
                   ? { group_openid: rec.peerId, group_member_openid: uid }
                   : { user_openid: uid }),
@@ -1247,10 +1326,215 @@ export class ClaimedBotRuntime {
     return { handled: true, reason: 'button-dispatched', dispatchPromise };
   }
 
+  /**
+   * 处理独立 `im/select`（下拉单/多选）交互事件：
+   * - 同步完成前缀隔离、会话校验、按 `(controlId, userId, valueSignature)` 细粒度防抖、权限校验与访问控制；
+   * - 0ms 同步回执原生 Toast（稳落飞书 1.5s/3s 窗口）；
+   * - 更新服务端有界带 TTL 的 `controlStates` 并被动派发 `IM_SELECT` 扩展网关事件（零 AI 唤醒、零 Token）。
+   */
+  handleSelectEvent(params: {
+    controlId: string;
+    values: readonly string[];
+    chatKey: string;
+    chatType?: string;
+    parentChatKey?: string;
+    parentPeerId?: string;
+    rootMessageKey?: string;
+    userId: string;
+    userName?: string;
+    messageId?: string;
+    messageKey?: string;
+    eventId?: string;
+    time?: number;
+    respond?: (reply: ImButtonRespondPayloadLike) => Promise<void> | void;
+  }): { handled: boolean; reason: string; stateSnapshot?: Record<string, boolean | string[]> } {
+    return this.handleStandaloneControlEvent({ ...params, kind: 'select' });
+  }
+
+  /**
+   * 处理独立 `im/check`（复选框勾选）交互事件：
+   * - 细粒度按 `(controlId, userId, checked)` 防抖，支持 1 秒内连勾多个复选框零误拦；
+   * - 0ms 同步回执原生 Toast，更新 `controlStates` 并被动派发 `IM_CHECK` 扩展网关事件（零 AI 唤醒）。
+   */
+  handleCheckEvent(params: {
+    controlId: string;
+    checked: boolean;
+    chatKey: string;
+    chatType?: string;
+    parentChatKey?: string;
+    parentPeerId?: string;
+    rootMessageKey?: string;
+    userId: string;
+    userName?: string;
+    messageId?: string;
+    messageKey?: string;
+    eventId?: string;
+    time?: number;
+    respond?: (reply: ImButtonRespondPayloadLike) => Promise<void> | void;
+  }): { handled: boolean; reason: string; stateSnapshot?: Record<string, boolean | string[]> } {
+    return this.handleStandaloneControlEvent({ ...params, kind: 'check' });
+  }
+
+  private handleStandaloneControlEvent(params: (
+    | { kind: 'select'; values: readonly string[]; checked?: undefined }
+    | { kind: 'check'; checked: boolean; values?: undefined }
+  ) & {
+    controlId: string;
+    chatKey: string;
+    chatType?: string;
+    parentChatKey?: string;
+    parentPeerId?: string;
+    rootMessageKey?: string;
+    userId: string;
+    userName?: string;
+    messageId?: string;
+    messageKey?: string;
+    eventId?: string;
+    time?: number;
+    respond?: (reply: ImButtonRespondPayloadLike) => Promise<void> | void;
+  }): { handled: boolean; reason: string; stateSnapshot?: Record<string, boolean | string[]> } {
+    if (this.disposed) return { handled: false, reason: 'disposed' };
+    const isOurs = params.kind === 'select'
+      ? OfficialButtonRegistry.isOurSelect(params.controlId)
+      : OfficialButtonRegistry.isOurCheck(params.controlId);
+    if (!isOurs) return { handled: false, reason: 'not-ours' };
+
+    const replyToast = (type: 'info' | 'success' | 'warning' | 'error', content: string): void => {
+      if (typeof params.respond !== 'function' || !content) return;
+      try {
+        const p = params.respond({ toast: { type, content } });
+        if (p && typeof (p as Promise<unknown>).catch === 'function') {
+          void (p as Promise<unknown>).catch(() => {});
+        }
+      } catch { /* Toast 回执异常不影响主流程 */ }
+    };
+
+    const uid = String(params.userId ?? '').trim();
+    if (!uid) {
+      replyToast('warning', '无法识别操作者身份');
+      return { handled: true, reason: `${params.kind}-missing-user` };
+    }
+
+    const cleanValues = params.kind === 'select'
+      ? (Array.isArray(params.values) ? params.values.map((v) => String(v ?? '').trim()).filter(Boolean) : [])
+      : undefined;
+    const valueSignature = params.kind === 'select'
+      ? `sel:${[...(cleanValues ?? [])].sort().join('\0')}`
+      : `chk:${params.checked ? '1' : '0'}`;
+
+    const owners = new Set<string>([
+      ...this.officialOwners,
+      ...((this.botConfig.groupAdmin?.owners ?? []).map((x) => String(x ?? '').trim()).filter(Boolean)),
+    ]);
+
+    const verified = this.sender.buttonRegistry.verifyControlEvent({
+      controlId: params.controlId,
+      kind: params.kind,
+      valueSignature,
+      chatKey: params.chatKey,
+      userId: uid,
+      messageId: params.messageId,
+      eventId: params.eventId,
+      owners,
+    });
+
+    if (!verified.ok) {
+      if (verified.code === 'not-ours') return { handled: false, reason: 'not-ours' };
+      if (verified.code === 'duplicate-event') return { handled: true, reason: `${params.kind}-duplicate` };
+      if (verified.toast) {
+        replyToast(verified.code === 'forbidden' ? 'warning' : 'info', verified.toast);
+      }
+      return { handled: true, reason: `${params.kind}-${verified.code}` };
+    }
+
+    const rec = verified.record;
+    const isThread = String(params.chatType ?? '').trim().toLowerCase() === 'thread';
+    const parentPeerId = isThread
+      ? (String(params.parentPeerId ?? '').trim() || extractChatIdFromKey(params.parentChatKey))
+      : undefined;
+    const parentChatKey = isThread
+      ? (String(params.parentChatKey ?? '').trim() || (parentPeerId ? `${this.satoriId}|${parentPeerId}` : undefined))
+      : undefined;
+    const rootMessageKey = isThread && params.rootMessageKey ? String(params.rootMessageKey).trim() : undefined;
+
+    if (!this.isAccessAllowed({
+      scope: rec.scope,
+      peerId: rec.peerId,
+      senderId: uid,
+      ...(isThread ? { isThread: true } : {}),
+      ...(parentPeerId ? { parentPeerId } : {}),
+    } as InboundEnvelope)) {
+      this.sender.buttonRegistry.unmarkClick(verified.eventId, verified.clickKey, verified.clickToken);
+      replyToast('warning', '当前会话未开启交互权限');
+      return { handled: true, reason: `${params.kind}-access-denied` };
+    }
+
+    const now = typeof params.time === 'number' && Number.isFinite(params.time) ? params.time : Date.now();
+    const controlName = rec.controlName || rec.id;
+    const stateSnapshot = params.kind === 'select'
+      ? this.sender.controlStates.setSelect(params.chatKey, params.messageId, uid, controlName, cleanValues ?? [], now)
+      : this.sender.controlStates.setCheck(params.chatKey, params.messageId, uid, controlName, params.checked === true, now);
+
+    const okToast = rec.toast
+      || (params.kind === 'select'
+        ? '已更新选择'
+        : (params.checked ? `已勾选「${rec.label}」` : `已取消「${rec.label}」`));
+    replyToast('info', okToast);
+
+    const resolvedName = params.userName?.trim() || this.pipeline.lookupUserName(uid);
+    if (params.userName?.trim()) {
+      try { this.pipeline.rememberUserName(uid, params.userName.trim()); } catch { /* ignore */ }
+    }
+
+    const basePayload = {
+      controlId: rec.id,
+      controlName,
+      actionData: rec.actionData,
+      stateSnapshot,
+      platform: this.platform,
+      satoriId: this.satoriId,
+      scope: rec.scope,
+      peerId: rec.peerId,
+      ...(isThread ? { isThread: true } : {}),
+      ...(parentPeerId ? { parentPeerId } : {}),
+      ...(parentChatKey ? { parentChatKey } : {}),
+      ...(rootMessageKey ? { rootMessageKey } : {}),
+      chatKey: params.chatKey,
+      userId: uid,
+      ...(resolvedName ? { userName: resolvedName } : {}),
+      ...(params.messageId ? { messageId: params.messageId } : {}),
+      ...(params.messageKey ? { messageKey: params.messageKey } : {}),
+      ...(params.eventId ? { eventId: params.eventId } : {}),
+      time: now,
+    };
+
+    try {
+      if (params.kind === 'select') {
+        const payload: OfficialImSelectPayload = {
+          ...basePayload,
+          multiple: rec.multiple === true,
+          values: [...(cleanValues ?? [])],
+        };
+        dispatchGatewayEvent(this.gwEventScope, 'IM_SELECT', payload, this.logger);
+      } else {
+        const payload: OfficialImCheckPayload = {
+          ...basePayload,
+          checked: params.checked === true,
+        };
+        dispatchGatewayEvent(this.gwEventScope, 'IM_CHECK', payload, this.logger);
+      }
+    } catch (err) {
+      this.logger.warn?.(`[im-bridge][${params.kind}] 扩展事件派发异常: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    return { handled: true, reason: `${params.kind}-handled`, stateSnapshot };
+  }
+
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
     try { this.sender.buttonRegistry.clear(); } catch { /* ignore */ }
+    try { this.sender.controlStates.clear(); } catch { /* ignore */ }
     try { this.stopScheduler?.(); } catch { /* ignore */ }
     this.stopScheduler = undefined;
     try { this.approvalController.dispose(); } catch { /* ignore */ }

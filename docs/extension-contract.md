@@ -1354,6 +1354,13 @@ table.cards = table.cards.filter(c => !(c.toolName === TOOL && c.cardId === card
 - `data` 载荷包含：`action`（`'added' | 'removed'`）、`emoji`（如 `'THUMBSUP'` / `'❌'`）、`platform`、`satoriId`、`scope`、`peerId`、`chatKey`、`userId`、`userName?`、`messageId`、`messageKey`、`time`，若发生在话题线程中额外带 `isThread: true`、`parentPeerId`、`parentChatKey`、`rootMessageKey`。
 - 如需对特定表情主动插手，可在回调里按需调用 `caps.sendCard` / `caps.text` / `caps.appendWake`（自行做好节流与权限校验）。
 
+### 7.7 监听官方 IM 下拉与复选框事件：`IM_SELECT` / `IM_CHECK` 与 `<form>` 表单卡片（DSH 0.4.0+ · PR-E）
+
+在支持 `channel.has('cardForm')` 的官方 IM 平台（如飞书 Card 2.0），扩展发卡（`env.sendCard` / `ctx.setKeyboard`）除普通 `rows` 外，还支持两类增强声明：
+
+- **表单提交（`form` / `officialForm`）**：在卡片内声明 `fields`（`checkbox` / `select` / `text`）与 `submit` 按钮；用户勾选完点击一次提交后，平台将整张表单值一次回传至 `platformRef.formValues`（内部控制器收到 `data.resolved.form_values`）；非表单平台自动回退至 `content.rows`；
+- **独立控件（`controls`）**：声明 `{ kind: 'select' | 'checkbox', name, label?, options?, multiple?, actionData }`，用户每次变更直接触发 `IM_SELECT` 或 `IM_CHECK` 网关事件（通过 `caps.onGatewayEvent('IM_SELECT' | 'IM_CHECK', fn)` 订阅，默认零 AI 唤醒），附带服务端有界带 TTL 的整卡累积状态 `data.stateSnapshot` 及细粒度 `(controlId, userId, valueSignature)` 防抖。
+
 ---
 
 ## 8. 底层通道：封装之外还能怎么走（每条都有真实例子）
@@ -1598,6 +1605,7 @@ LLM 该主动调用才做事        → tools/
 
 ## 10. 变更记录（契约相关）
 
+- **2026-12-25（PR-E · 官方 IM `im/select`、`im/check`、飞书 `<form>` 多选提问卡与流式续写）**：① `buildOfficialButtonCardElement` 新增 `officialForm` / `form`（`<form>` 复选框/下拉/输入框 + `<button type="submit">`）与独立 `controls`（`qqbot:sel:` / `qqbot:chk:`），非表单平台优雅回退 `content.rows`；② 新增 `IM_SELECT` / `IM_CHECK` 网关事件（零 AI 唤醒，附带 `stateSnapshot` 累积态与按 `(controlId, userId, valueSignature)` 细粒度防抖）；③ 多选提问卡在飞书优先渲染 `<form>` 一次勾选提交并原地定格；④ 新增 `StreamResumeStore` 支持 `edit` 流式模式跨重启 `resumeHandle` 原地续写。
 - **2026-12-25（PR #174 · Thread-as-Chat 话题隔离与 `im/reaction` 表情回应）**：① `ctx.channel` / `env.channel` 新增能力位 `channel.has('reactions')` 与 `channel.has('threads')`；② 新增 `IM_REACTION` 网关事件（通过 `caps.onGatewayEvent('IM_REACTION', fn)` 订阅，默认纯被动零 AI 唤醒，携带 `action`/`emoji`/`userId`/`messageId` 及话题父群坐标）；③ 话题线程会话自动继承父群访问控制、群守则、贴纸禁群与群冷却，并在 `[当前会话]` 注入话题父群标注；`OfficialImSender` 新增 `openThreadChat(parentTarget, rootMessageId)` 封装 `ctx.im.threadChat()`。
 - **2026-12-24（PR #170 / #171 / #172 / #173 · 卡片原地更新、工具按需授权持久化、2.1.0 DSH 0.4.0+ 契约与投递日志）**：① 新增 `env.sendCard` / `env.updateCard` / 回调专用 `ctx.updateCurrentCard`（见 §7.5），在支持 `channel.has('cardUpdate')` 的平台原地翻页与终态定格，不支持的平台安全降级重发；② `gain_qq_tools` 领取/撤销状态跨重启持久化至 `~/.dsh/qqbot-settings/<profile>/ext-grants.json`（含多活作用域同步、`[已启用]`/`[待生效]` 列表与参数概要）；③ `2.1.0` 起最低宿主版本为 DSH `0.4.0-alpha.1`（示例工具 `session_create`/`sessions_list`/`会话列表` 适配 `WorkspaceEntity` v3 `environments.mainDirectory` 与 `w.accounts()`），并接入两阶段持久化投递日志 `delivery-journal`（2 分钟防诈尸 TTL）。
 - **2026-12-23（PR #164 · 官方 IM 交互按钮卡片与运行时渠道能力接口 `ctx.channel` / `env.channel`）**：① 所有扩展点（出站 `ctx.channel`、入站 `ctx.channel`、命令/工具/钩子统一能力包 `env.channel` / `caps.channel`）新增只读渠道信息与实时能力探测对象：支持按平台分支（`channel.platform` 如 `'qq'`/`'lark'`/`'telegram'`/`'discord'`、`channel.transport`、 `channel.isOfficialIm`）与按能力分支（`channel.has('buttonCallback' | 'buttonInputFill' | 'buttonConfirm' | 'buttonToast' | 'cardUpdate' | 'cardForm' | 'inlineKeyboard' | 'memberList' | ...)`、`channel.capabilities.buttonMode`、`channel.limits`）；官方 IM 通道在运行时直接读取已挂载 `im-core` 适配器的 `modes.elements` 与 `limits`，无需手工维护平台表，且**不覆盖**入站扩展既有的 `ctx.platform`；② 现有出站扩展通过 `ctx.setKeyboard(keyboard)` 挂载的 QQ 按钮对象在飞书等官方 IM 上自动翻译为原生卡片按钮（`action.type=0` 外链、`type=1/2` 服务端回调并自动合成入站消息唤醒 AI + 同步返回原生 Toast），并新增可选跨平台字段 `confirm: true | { title, text }`（飞书 Card 2.0 原生二次确认弹窗）与 `toast: string`（自定义点击轻提示，QQ 通道自动忽略零副作用）。

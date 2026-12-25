@@ -29,12 +29,15 @@ import { ClaimedBotRuntime } from './runner.js';
 import type {
   DiscoveredOfficialBot,
   ImButtonEventLike,
+  ImCheckEventLike,
   ImConnectorLike,
   ImConnectorStateLike,
   ImCoreBotLike,
   ImMessageEventLike,
   ImOutcomeLike,
+  ImPublishContextLike,
   ImReactionEventLike,
+  ImSelectEventLike,
   ImServiceLike,
   SatoriSessionLike,
 } from './types.js';
@@ -467,6 +470,7 @@ class RootImBridgeCoordinator {
       messageKey: event.message?.key,
       eventId: refEventId,
       time: event.time ?? event.raw?.time,
+      values: event.values ?? event.raw?.values,
       referrer: event.raw?.referrer,
       via: 'dsh-im',
       raw: event,
@@ -523,11 +527,213 @@ class RootImBridgeCoordinator {
       messageKey: btn.message?.id ? `${botId}|${btn.message.id}` : undefined,
       eventId: refEventId,
       time: btn.time ?? session.timestamp,
+      values: btn.values,
       referrer: btn.referrer ?? session.referrer,
       via: 'im-core',
       raw: session,
       respond: btn.respond,
     });
+  };
+
+  /** 处理 `dsh-im` 派发的 `im/select` 独立下拉/多选交互事件（严格前缀隔离 + 启动闸门豁免秒回 Toast） */
+  private readonly onImSelect = (event: ImSelectEventLike): void => {
+    if (this.disposed || !event?.id || !event?.chat) return;
+    if (event.user?.self === true) return;
+    const rawBotId = String(event.chat.bot ?? event.bot?.id ?? '').trim();
+    const botId = normalizeSatoriBotId(rawBotId) || rawBotId;
+    const entry = this.runtimes.get(botId);
+    if (!entry) return;
+    const controlId = String(event.id);
+    if (!OfficialButtonRegistry.isOurSelect(controlId)) return;
+    if (this.startupGate.isHolding) {
+      try {
+        void Promise.resolve(event.raw?.respond?.({ toast: { type: 'info', content: '机器人正在启动，请稍后再试' } })).catch(() => {});
+      } catch { /* ignore */ }
+      return;
+    }
+    const refEventId = (() => {
+      const r = event.raw?.referrer as { event_id?: unknown; header?: { event_id?: unknown }; token?: unknown } | undefined;
+      const cand = r?.event_id ?? r?.header?.event_id ?? r?.token;
+      return typeof cand === 'string' && cand.trim() ? cand.trim() : undefined;
+    })();
+    entry.runtime.handleSelectEvent({
+      controlId,
+      values: Array.isArray(event.values) ? event.values : [],
+      chatKey: String(event.chat.key || `${botId}|${event.chat.ref?.id ?? ''}`),
+      chatType: event.chat.ref?.type,
+      parentChatKey: event.chat.parent,
+      parentPeerId: event.chat.ref?.parent?.id,
+      rootMessageKey: event.chat.rootMessage,
+      userId: String(event.user?.id ?? ''),
+      userName: event.user?.name,
+      messageId: event.raw?.message?.id,
+      messageKey: event.message?.key,
+      eventId: refEventId,
+      time: event.time ?? event.raw?.time,
+      respond: event.raw?.respond,
+    });
+  };
+
+  /** 兜底处理纯 `im-core` 派发的 `interaction/select`（存在 `dsh-im` 时严格让流不绕过准入） */
+  private readonly onInteractionSelect = (session: SatoriSessionLike): void => {
+    if (this.disposed || !session || this.getIm()) return;
+    const sel = session.select ?? session.event?.select;
+    if (!sel?.id || sel.user?.self === true) return;
+    const rawBotId = String(
+      sel.bot?.id
+      || session.bot?.id
+      || (session.platform && session.selfId ? `${session.platform}:${session.selfId}` : ''),
+    ).trim();
+    const botId = normalizeSatoriBotId(rawBotId) || rawBotId;
+    const entry = this.runtimes.get(botId);
+    if (!entry) return;
+    if (!OfficialButtonRegistry.isOurSelect(String(sel.id))) return;
+    if (this.startupGate.isHolding) {
+      try {
+        void Promise.resolve(sel.respond?.({ toast: { type: 'info', content: '机器人正在启动，请稍后再试' } })).catch(() => {});
+      } catch { /* ignore */ }
+      return;
+    }
+    const chatId = String(sel.chat?.id ?? sel.message?.chat?.id ?? '').trim();
+    if (!chatId) return;
+    const refEventId = (() => {
+      if (typeof session.event?.id === 'string' && session.event.id.trim()) return session.event.id.trim();
+      const r = (sel.referrer ?? session.referrer) as { event_id?: unknown; header?: { event_id?: unknown }; token?: unknown } | undefined;
+      const cand = r?.event_id ?? r?.header?.event_id ?? r?.token;
+      return typeof cand === 'string' && cand.trim() ? cand.trim() : undefined;
+    })();
+    entry.runtime.handleSelectEvent({
+      controlId: String(sel.id),
+      values: Array.isArray(sel.values) ? sel.values : [],
+      chatKey: `${botId}|${chatId}`,
+      chatType: sel.chat?.type ?? sel.message?.chat?.type,
+      parentPeerId: sel.chat?.parent?.id ?? sel.message?.chat?.parent?.id,
+      userId: String(sel.user?.id ?? ''),
+      userName: sel.user?.name,
+      messageId: sel.message?.id,
+      messageKey: sel.message?.id ? `${botId}|${sel.message.id}` : undefined,
+      eventId: refEventId,
+      time: sel.time ?? session.timestamp,
+      respond: sel.respond,
+    });
+  };
+
+  /** 处理 `dsh-im` 派发的 `im/check` 独立复选框勾选交互事件 */
+  private readonly onImCheck = (event: ImCheckEventLike): void => {
+    if (this.disposed || !event?.id || !event?.chat) return;
+    if (event.user?.self === true) return;
+    const rawBotId = String(event.chat.bot ?? event.bot?.id ?? '').trim();
+    const botId = normalizeSatoriBotId(rawBotId) || rawBotId;
+    const entry = this.runtimes.get(botId);
+    if (!entry) return;
+    const controlId = String(event.id);
+    if (!OfficialButtonRegistry.isOurCheck(controlId)) return;
+    if (this.startupGate.isHolding) {
+      try {
+        void Promise.resolve(event.raw?.respond?.({ toast: { type: 'info', content: '机器人正在启动，请稍后再试' } })).catch(() => {});
+      } catch { /* ignore */ }
+      return;
+    }
+    const refEventId = (() => {
+      const r = event.raw?.referrer as { event_id?: unknown; header?: { event_id?: unknown }; token?: unknown } | undefined;
+      const cand = r?.event_id ?? r?.header?.event_id ?? r?.token;
+      return typeof cand === 'string' && cand.trim() ? cand.trim() : undefined;
+    })();
+    entry.runtime.handleCheckEvent({
+      controlId,
+      checked: event.checked === true,
+      chatKey: String(event.chat.key || `${botId}|${event.chat.ref?.id ?? ''}`),
+      chatType: event.chat.ref?.type,
+      parentChatKey: event.chat.parent,
+      parentPeerId: event.chat.ref?.parent?.id,
+      rootMessageKey: event.chat.rootMessage,
+      userId: String(event.user?.id ?? ''),
+      userName: event.user?.name,
+      messageId: event.raw?.message?.id,
+      messageKey: event.message?.key,
+      eventId: refEventId,
+      time: event.time ?? event.raw?.time,
+      respond: event.raw?.respond,
+    });
+  };
+
+  /** 兜底处理纯 `im-core` 派发的 `interaction/check`（存在 `dsh-im` 时严格让流不绕过准入） */
+  private readonly onInteractionCheck = (session: SatoriSessionLike): void => {
+    if (this.disposed || !session || this.getIm()) return;
+    const chk = session.check ?? session.event?.check;
+    if (!chk?.id || chk.user?.self === true) return;
+    const rawBotId = String(
+      chk.bot?.id
+      || session.bot?.id
+      || (session.platform && session.selfId ? `${session.platform}:${session.selfId}` : ''),
+    ).trim();
+    const botId = normalizeSatoriBotId(rawBotId) || rawBotId;
+    const entry = this.runtimes.get(botId);
+    if (!entry) return;
+    if (!OfficialButtonRegistry.isOurCheck(String(chk.id))) return;
+    if (this.startupGate.isHolding) {
+      try {
+        void Promise.resolve(chk.respond?.({ toast: { type: 'info', content: '机器人正在启动，请稍后再试' } })).catch(() => {});
+      } catch { /* ignore */ }
+      return;
+    }
+    const chatId = String(chk.chat?.id ?? chk.message?.chat?.id ?? '').trim();
+    if (!chatId) return;
+    const refEventId = (() => {
+      if (typeof session.event?.id === 'string' && session.event.id.trim()) return session.event.id.trim();
+      const r = (chk.referrer ?? session.referrer) as { event_id?: unknown; header?: { event_id?: unknown }; token?: unknown } | undefined;
+      const cand = r?.event_id ?? r?.header?.event_id ?? r?.token;
+      return typeof cand === 'string' && cand.trim() ? cand.trim() : undefined;
+    })();
+    entry.runtime.handleCheckEvent({
+      controlId: String(chk.id),
+      checked: chk.checked === true,
+      chatKey: `${botId}|${chatId}`,
+      chatType: chk.chat?.type ?? chk.message?.chat?.type,
+      parentPeerId: chk.chat?.parent?.id ?? chk.message?.chat?.parent?.id,
+      userId: String(chk.user?.id ?? ''),
+      userName: chk.user?.name,
+      messageId: chk.message?.id,
+      messageKey: chk.message?.id ? `${botId}|${chk.message.id}` : undefined,
+      eventId: refEventId,
+      time: chk.time ?? session.timestamp,
+      respond: chk.respond,
+    });
+  };
+
+  /**
+   * 只读观测 `dsh-im` 的 `im/publish` 瀑布流：
+   * 仅对已认领机器人记录降级/部分成功诊断日志，绝不修改 `publishCtx`，始终透传 `await next()` 结果。
+   */
+  private readonly onImPublish = async (
+    publishCtx: ImPublishContextLike,
+    next: () => Promise<unknown>,
+  ): Promise<unknown> => {
+    const result = typeof next === 'function' ? await next() : undefined;
+    if (this.disposed) return result;
+    try {
+      const chatKey = String(publishCtx?.chat ?? '').trim();
+      const rawBotId = String(
+        publishCtx?.chatInfo?.bot
+        || (chatKey.includes('|') ? chatKey.slice(0, chatKey.indexOf('|')) : ''),
+      ).trim();
+      const botId = normalizeSatoriBotId(rawBotId) || rawBotId;
+      if (!botId || !this.runtimes.has(botId)) return result;
+      const r = (result && typeof result === 'object' ? result : undefined) as {
+        status?: string;
+        error?: string;
+        report?: { degraded?: readonly unknown[]; dropped?: readonly unknown[]; moved?: readonly unknown[] };
+      } | undefined;
+      if (!r) return result;
+      const degradedCount = Array.isArray(r.report?.degraded) ? r.report!.degraded.length : 0;
+      const droppedCount = Array.isArray(r.report?.dropped) ? r.report!.dropped.length : 0;
+      if (r.status === 'partial' || degradedCount > 0 || droppedCount > 0) {
+        this.primaryLogger()?.debug?.(
+          `[im-bridge][publish] ${chatKey} status=${r.status ?? 'ok'} final=${publishCtx?.final !== false} degraded=${degradedCount} dropped=${droppedCount}${r.error ? ` err=${r.error}` : ''}`,
+        );
+      }
+    } catch { /* 诊断观测绝不影响发送主链 */ }
+    return result;
   };
 
   /**
@@ -605,8 +811,18 @@ class RootImBridgeCoordinator {
       if (typeof offImBtn === 'function') this.disposers.push(offImBtn);
       const offCoreBtn = this.root.on('interaction/button', this.onInteractionButton as (...args: unknown[]) => unknown);
       if (typeof offCoreBtn === 'function') this.disposers.push(offCoreBtn);
+      const offImSel = this.root.on('im/select', this.onImSelect as (...args: unknown[]) => unknown);
+      if (typeof offImSel === 'function') this.disposers.push(offImSel);
+      const offCoreSel = this.root.on('interaction/select', this.onInteractionSelect as (...args: unknown[]) => unknown);
+      if (typeof offCoreSel === 'function') this.disposers.push(offCoreSel);
+      const offImChk = this.root.on('im/check', this.onImCheck as (...args: unknown[]) => unknown);
+      if (typeof offImChk === 'function') this.disposers.push(offImChk);
+      const offCoreChk = this.root.on('interaction/check', this.onInteractionCheck as (...args: unknown[]) => unknown);
+      if (typeof offCoreChk === 'function') this.disposers.push(offCoreChk);
       const offImReaction = this.root.on('im/reaction', this.onImReaction as (...args: unknown[]) => unknown);
       if (typeof offImReaction === 'function') this.disposers.push(offImReaction);
+      const offImPublish = this.root.on('im/publish', this.onImPublish as (...args: unknown[]) => unknown);
+      if (typeof offImPublish === 'function') this.disposers.push(offImPublish);
     }
 
     const onLoaderSettled = (): void => {
