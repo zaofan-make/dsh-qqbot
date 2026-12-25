@@ -1,3 +1,17 @@
+## 2.1.1 (2026-12-25)
+
+### 接入 QQ 官方「戳一戳（`message_type=104` / `nudge`）」全链路与扩展事件（PR #176）
+
+- **零 SDK 改造完整解析 QQ 官方戳一戳（`src/shared/qq-nudge.ts`）**：
+  - 兼容单聊 `C2C_MESSAGE_CREATE`、群聊 `@` `GROUP_AT_MESSAGE_CREATE` 与群全量 `GROUP_MESSAGE_CREATE` 的 `message_type=104` / `raw.nudge` 契约，精准区分「戳机器人（`targetsBot`）」「群友互戳」「自戳（`isSelfPoke`）」；显式非 `104` 与空 `raw.nudge: {}` 严格屏蔽，返回的 `QqNudgeInfo`（含 `from` / `to`）深度冻结只读；
+  - **单聊自动回填发送者真名**：从 `nudge.from.username` 回填单聊缺失的 `senderName` 并仅对 `scope === 'c2c'` 写入昵称缓存，避免群 `member_openid` 污染；
+  - **群全量模式智能唤醒**：群内戳机器人统一视同被 `@`（穿透 `requireMention: true`、防抖群冷却及价值评分，且群防抖窗口内后跟 ≥5 条普通消息仍通过 `qqBatchHasMention` 保住点名豁免），群友互戳与自戳保持非 `@`；
+  - **防误伤与安全加固**：中间件与终端处理器双入口 `autoRecall` 均豁免戳一戳；待答提问卡（`QqUserQuestionsController.handleInbound`）跳过戳一戳避免误当自由文本答案；AI 上下文显式标注 `[昵称 #短号 · 戳一戳]: "..."` 并复用全套防提示词注入转义（含单聊防抖「先戳后说话 / 先说话后戳」混合批逐行标记且保留末条 `101/102` 合并转发类型，以及忙时插话正文与昵称结构符清洗）。
+- **扩展生态与文档对齐**：
+  - 入站扩展（`onInbound` / `onDecide`）开放只读 `ctx.nudge` 与 `ctx.caps.inbound.message.nudge`，早挂点 `ctx.platform.mentioned` 同步识别群戳机器人；
+  - 新增实例级网关事件 `QQ_NUDGE`（通过 `caps.onGatewayEvent('QQ_NUDGE', fn)` 订阅，在 `messageFilter` 去重与 `accessPolicy` 鉴权后派发）；同步更新 `docs/MAINTAINER-NOTES.md` 与 `docs/extension-contract.md`。
+
+---
 ## 2.1.0 (2026-12-25)
 
 ### 全面拥抱 DSH 0.4.0+：飞书原生 `<form>` 多选提问卡、跨平台卡片原地更新、话题自动 fork 与冗余引用去重、两阶段持久化投递日志、表情回应与 `gain_qq_tools` 跨重启持久化
