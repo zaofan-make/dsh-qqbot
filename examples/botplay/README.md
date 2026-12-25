@@ -40,6 +40,7 @@ Copy-Item .\checkin-stats.mjs "D:\你的数据根\.qqbot-extensions\botplay\"
 2. **别动不动重发整张卡**
    点「签到」只**记录 + 回一句**，不重发卡片（重发既刷屏、又可能撞 QQ 发卡限频）；
    名单在「结束」时统一公布就够。只有真要刷新按钮状态时才 `ctx.card().dirty = true`。
+   > 💡 **官方 IM 原地刷新（2.0.2+ / 2.1.0）**：在飞书等支持 `ctx.channel.has('cardUpdate')` 的官方 IM 平台上，botplay 已全量接线（支持点击人真实昵称解析），`ctx.card().dirty = true` 与目录翻页会自动**原地更新原卡片**而不刷屏重发；QQ 通道自动保持兼容回退。
 
 3. **状态按 `ctx.cardId` 分轮**
    同一模块被多张卡片实例共享（模块级变量只有一份）⇒ 用 `cardId` 做 key 存状态，

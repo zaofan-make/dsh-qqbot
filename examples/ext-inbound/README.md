@@ -125,6 +125,7 @@ export async function onWake(wake) {
 | `ctx.annihilate({ reason })` | **消灭**这条：不进群历史、不进上下文、不占群冷却。内部 = 让引擎不再 `next()` | 早挂点（晚挂点会被拒 + 告警） |
 | `ctx.rewrite({ text, reason })` | **替换文本**（改的是 `ctx.message.content`） | 早挂点（历史也是改后文本）；晚挂点只改"当前这条" |
 | `ctx.forceWake({ reason })` | **强制入站**：跳过 @ 门控、价值评分、群冷却等一切"值不值得回"的判断；**不伪造 @**（不会多出假的 `(@you)`） | 两个挂点都能调；要连"没 @ 也放行"必须用早挂点 |
+| `ctx.silentOnly({ reason })` | **静默入账不唤醒**（v1.15.8+）：照常走完媒体/引用/建档，最后静默写入会话上下文（绝不触发 AI 回合） | 两个挂点都能调 |
 | `ctx.decide({ mention: 'ignore' \| 'force', reason })` | **覆盖 @ 判定**：`ignore` = 这条不按被 @ 处理；`force` = 按被 @ 处理（会被当"点名"） | 晚挂点（早挂点会被拒 + 告警） |
 
 返回值：成功 `true`，被拒/参数不合法 `false`（并在日志里留一条 warn）。
@@ -149,6 +150,8 @@ export async function onWake(wake) {
 | `ctx.mentions` | SDK 的 mentions 数组原样 |
 | `ctx.quoted` | 被引原文：`{ text, id, fromSelf }`。`id` = 被引那条的发送者 openid（"回复某人再下令"用它）；`fromSelf` = 是不是她自己说的（**启发式**，靠"她最近一条发言"的文本比对，可能不准）。也可以写成 `ctx.quoted()` 拿一份快照 |
 | `ctx.platform` | `{ mentioned }`：**平台**认为这条 @ 了她吗（判据与 SDK `mentionGate` 一致：`rawEventType` / `mentions[].is_you` / 正文里的 `<@appId>`）。早挂点读不到 `ctx.state.mention`，要判 @ 就用它。也可以写成 `ctx.platform()` |
+| `ctx.channel` | 只读渠道能力对象（PR #164+/PR #174）：`platform`（`'qq'`/`'lark'`/`'telegram'` 等）、`transport`、`isOfficialIm`、`has('cardUpdate' \| 'reactions' \| 'threads' \| ...)`；**不覆盖**既有 `ctx.platform` |
+| `ctx.message.isThread` / `parentPeerId` | 官方 IM 话题线程（DSH 0.4.0+ · PR #174）：在楼中楼/Forum Topic 聊天中为 `true` 与父群 ID，普通群为 `undefined` |
 | `ctx.logger` | 插件 logger（`info/warn/error/debug`） |
 | `ctx.dataRoot` | 数据根路径（放自己的文件用） |
 | `ctx.kv.get(key)` / `ctx.kv.set(key, value)` | **每个扩展自己的持久化**（与禁言名单同一个文件）；`set(key, undefined)` = 删掉这个键 |

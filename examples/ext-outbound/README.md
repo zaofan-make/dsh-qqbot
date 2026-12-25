@@ -39,7 +39,8 @@ export function dispose() { /* 可选（v1.15.9+）：重载或停用前清理�
 | **`ctx.phase`** | `'send'` = 正文**发送前**；`'turnEnd'` = **回合真正结束** |
 | `ctx.rewrite(t)` / `ctx.annihilate(why)` | 改写 / 消灭本条出站 |
 | `ctx.transform(fn)` | 同步变换内容，返回一条、多条或 `null` / `[]` |
-| **`ctx.setKeyboard(kb)` / `ctx.setSuggestPrompt(items)`** | ★ v1.15.9 一等公民装饰槽位：挂载内联按钮或私聊快捷建议气泡后直接 `return next()`，由宿主在最终正文块合发（`ctx.decorations` 只读当前快照） |
+| **`ctx.setKeyboard(kb)` / `ctx.setSuggestPrompt(items)`** | ★ v1.15.9 一等公民装饰槽位：挂载内联按钮或私聊快捷建议气泡后直接 `return next()`，由宿主在最终正文块合发（`ctx.decorations` 只读当前快照）；在飞书等官方 IM 上 `setKeyboard` 会自动翻译为原生卡片按钮，支持可选 `confirm`（二次确认弹窗）与 `toast`（轻提示） |
+| **`ctx.channel`** | ★ PR #164+/PR #174 只读渠道能力对象：`platform`（`'qq'`/`'lark'`/`'telegram'` 等）、`transport`、`isOfficialIm`、`limits` 及 `has('buttonCallback' \| 'buttonInputFill' \| 'buttonConfirm' \| 'cardUpdate' \| 'cardForm' \| 'suggestPrompt' \| 'reactions' \| 'threads')` |
 | **`ctx.getConfig(defaults?)`** | ★ v1.15.9 读取本扩展设置页 JSON（与 `ext-panel` 文件名同口径，含原型污染防御） |
 | **`ctx.sessionModel`** | ★ v1.15.9 只读当前会话生效模型快照 `{ provider, model, effort? }` |
 | **`ctx.signal` / `ctx.deadlineMs`** | ★ v1.15.9 硬超时（默认 8s）中止信号与截止时间戳；超时后自动拦下迟到的改写与前台补发（不误杀已脱钩的 `ctx.background()`、不计熔断） |

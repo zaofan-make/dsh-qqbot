@@ -53,10 +53,12 @@
 
 | 工具 | 作用 | 关键点 |
 |---|---|---|
-| `session_create` | 建**子会话**并把初始任务投进去 | 可指定工作区与人设 —— 工作区名、人设的**显示名或 id** 都认（忽略大小写、唯一子串也认）。**2026-12-07 起可指定模型**：`action:"list_models"` 先列出服务商/模型/思考档位，再用 `provider` / `model` / `effort` 建会话 |
+| `session_create` | 建**子会话**并把初始任务投进去 | 可指定工作区与人设 —— 工作区名、人设的**显示名或 id** 都认（忽略大小写、唯一子串也认）。已适配 **DSH 0.4.0 `WorkspaceEntity` v3**（优先读 `environments.mainDirectory` 与 `w.accounts()`）。可指定模型：`action:"list_models"` 先列出服务商/模型/思考档位，再用 `provider` / `model` / `effort` 建会话 |
 | `session_send` | 往**任意会话**投消息（发送工具） | 照抄本插件的**入站模式**：忙时插话（`inject`）/ 空闲唤醒（`followup`）；首行带来源会话 id |
 | `session_watch` | 挂 / 摘「回合结束回灌」钩子 | 子会话跑完自动把末段正文送回来；`action:"list"` 看钩子名单 |
-| `sessions_list` | 列工作区与会话（只读） | 工作区按**子串**过滤（注意「A」也会命中「AB」） |
+| `sessions_list` | 列工作区与会话（只读） | 工作区按**子串**过滤（注意「A」也会命中「AB」）；已适配 DSH 0.4.0 工作区目录解析 |
+
+> 💡 **`gain_qq_tools` 跨重启持久化（PR #171）**：开启按需取用（`extMetaTool`）后，任意会话（含 Web / 子代理）领取或关闭的扩展工具会自动持久化至 `~/.dsh/qqbot-settings/<profile>/ext-grants.json`，重启后自动恢复，且 `list`/`search` 区分 `[已启用]` 与 `[待生效]`。
 
 **三条经验（都是踩出来的）**
 
@@ -82,14 +84,19 @@
    { action: { type: 1, permission: { type: 2 }, data: `ext:${你的工具名}:${cardId}:${buttonId}` } }
    ```
    `type: 1` 才是回调按钮（0=跳转、2=指令都不产生回调事件）。
-3. **导出 `onInteraction(ctx, info)`**：
+3. **导出 `onInteraction(ctx, info)`**（支持跨平台原地更新卡片 · PR #170）：
    ```js
    export default {
-     name: 'mytool', run(args, env) {…},
+     name: 'mytool',
+     async run(args, env) {
+       // env.channel.has('cardUpdate') 可探测当前渠道是否支持原地更新（如飞书）
+       // 推荐用 env.sendCard(md, keyboard, { cardId }) 发卡并自动托管句柄，支持后续 env.updateCard(...)
+     },
      async onInteraction(ctx, info) {
        // info: { cardId, buttonId, buttonLabel, clickedBefore, event }
-       // ctx.performer: { openid, name, isOwner }   ← 点击者身份
-       // ctx 与 run() 的 env 是同一套能力（emit/store/api/appendWake…）
+       // ctx.performer: { openid, name, isOwner }   ← 点击者身份（含官方 IM 真名解析）
+       // ctx.updateCurrentCard(nextMd, nextKb)      ← 飞书等平台原地刷新当前卡片，QQ 自动降级重发
+       // ctx 与 run() 的 env 是同一套能力（emit/sendCard/updateCard/store/api/appendWake/channel…）
        return '已处理 ✅';   // 非空字符串 = 发给点击者的回执
      },
    };

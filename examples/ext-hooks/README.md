@@ -44,18 +44,21 @@ export default async (env) => {};                 // ③ 裸函数默认导出�
 
 | 字段 | 说明 |
 |---|---|
-| `ctx` | 插件自己的 cordis Context（"遥控器"）：`ctx.on()` / `ctx.get()` / `ctx.webServer.register()` … |
+| `ctx` / `kernel` | 插件自己的 cordis Context（"遥控器"）：`ctx.on()` / `ctx.get()` / `ctx.webServer.register()` …（`env.kernel` 与 `env.ctx` 同引用） |
 | `logger` | 插件 logger（`info/warn/error/debug`）。建议日志前缀写 `[ext-hook:<名字>]` |
 | `dataRoot` | 数据根目录（= `.qqbot-extensions` 的父目录） |
 | `config` | 当前实例配置对象（只读用途；要改设置请走设置页） |
 | `registerDispose(fn)` | 注册清理函数（返回 Promise 也行）；与导出的 `dispose()` 一样在卸载时被调用，**逆序**执行 |
-| `pluginVersion` | 插件包版本号（如 `1.8.9`），可按版本做分支 |
+| `pluginVersion` | 插件包版本号（如 `2.1.0`），可按版本做分支 |
 | `hookFile` | 本钩子的绝对路径（调试/自报家门用） |
-| `caps` | 与 tools / commands **同一套**能力包：`markdown/image/media/api/store/at/appendWake/…` |
+| `channel` | 只读渠道能力对象（`channel.platform` / `channel.transport` / `channel.has('cardUpdate' \| 'reactions' \| 'threads' \| ...)`） |
+| `caps` | 与 tools / commands **同一套**能力包：`markdown/sendCard/updateCard/image/media/api/store/at/appendWake/onGatewayEvent/…` |
 | `store` | `caps.store` 快捷方式：`load()` / `save(obj)`，落 `{数据根}/.qqbot-extensions/hooks/data/<文件名>.json` |
 
 > `caps` 在"没有会话"的启动期天然拿不到发送/会话类能力（没有 `replyTarget`、没有 `agent`）——
-> 这类调用会安静地返回 `false`，不会抛错。启动期真正有用的是 `store` / `api` / `ctx`。
+> 这类调用会安静地返回 `false`，不会抛错。启动期真正有用的是 `store` / `api` / `ctx` / `caps.onGatewayEvent`。
+>
+> 💡 **监听官方 IM 表情回应（DSH 0.4.0+ · PR #174）**：启动钩子可通过 `const off = env.caps.onGatewayEvent('IM_REACTION', (_type, data) => { ... })` 被动监听已认领官方机器人的表情回应（零 AI 唤醒、零 Token，自动带 `action` / `emoji` / `userId` / `messageId` 及话题父群坐标），记得用 `env.registerDispose(off)` 退订。
 
 ## 两条硬纪律（插件侧保证的）
 
