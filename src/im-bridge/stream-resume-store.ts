@@ -8,13 +8,15 @@
  *    时消费弹出（一次性 `consume`），避免误复用到当前进程仍在运行或已关闭的流；
  * 4. 任何读写异常均 fail-soft，绝不阻塞主发送链。
  */
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { ImMessageHandleLike } from './types.js';
 
 const DEFAULT_TTL_MS = 10 * 60_000;
 const MAX_ENTRIES = 100;
+/** 每次进程启动生成一次的唯一启动标识（兼容容器固定 PID 1 重启场景，精准区分同进程在途句柄 vs 跨重启遗留句柄） */
+const PROCESS_BOOT_ID = randomBytes(8).toString('hex');
 
 interface PersistedStreamEntry {
   chatKey: string;
@@ -22,7 +24,9 @@ interface PersistedStreamEntry {
   streamId: string;
   handle: ImMessageHandleLike;
   openedAt: number;
-  /** 写入进程 ID（用于区分跨重启遗留句柄 vs 同进程仍在途句柄） */
+  /** 写入进程启动标识（优先用于区分跨重启遗留句柄 vs 同进程仍在途句柄） */
+  bootId?: string;
+  /** 写入进程 ID（诊断信息） */
   pid: number;
 }
 
@@ -60,9 +64,12 @@ export class StreamResumeStore {
   private readonly filePath: string;
   private readonly ttlMs: number;
   private readonly nowFn: () => number;
+  private readonly currentBootId: string;
   private readonly currentPid: number;
   /** 启动时从磁盘载入的「上个进程未关闭」可续写句柄（一次性消费） */
   private readonly resumable = new Map<string, PersistedStreamEntry>();
+  /** 本进程内已被并发 openStream 预占、正在等待 DSH 确认接管的待续写键（仅内存态，不提前删盘） */
+  private readonly claimedResumes = new Set<string>();
   /** 当前进程正在活跃中的流（落盘供崩溃后下一次启动恢复） */
   private readonly active = new Map<string, PersistedStreamEntry>();
   private loaded = false;
@@ -72,6 +79,7 @@ export class StreamResumeStore {
     satoriId?: string;
     ttlMs?: number;
     now?: () => number;
+    bootId?: string;
     pid?: number;
   }) {
     const fileName = (() => {
@@ -84,6 +92,7 @@ export class StreamResumeStore {
     this.filePath = join(opts.dataRoot, '.qqbot', fileName);
     this.ttlMs = Math.max(5_000, opts.ttlMs ?? DEFAULT_TTL_MS);
     this.nowFn = opts.now ?? (() => Date.now());
+    this.currentBootId = opts.bootId ?? PROCESS_BOOT_ID;
     this.currentPid = opts.pid ?? process.pid;
   }
 
@@ -104,14 +113,16 @@ export class StreamResumeStore {
         const clean = sanitizeHandle(entry.handle);
         if (!clean || typeof entry.chatKey !== 'string' || typeof entry.satoriId !== 'string') { dirty = true; continue; }
         const entryPid = typeof entry.pid === 'number' ? entry.pid : 0;
-        // 排除当前进程自身仍在途持有的句柄，仅将真正跨进程重启遗留的句柄纳入一次性待续写区
-        if (entryPid === this.currentPid) continue;
+        const entryBootId = typeof entry.bootId === 'string' && entry.bootId ? entry.bootId : undefined;
+        // 排除当前进程自身仍在途持有的句柄（优先比对进程唯一 bootId，兼容容器固定 PID 1 重启场景）
+        if (entryBootId ? entryBootId === this.currentBootId : entryPid === this.currentPid) continue;
         this.resumable.set(k, {
           chatKey: entry.chatKey,
           satoriId: entry.satoriId,
           streamId: typeof entry.streamId === 'string' && entry.streamId ? entry.streamId : `legacy_${entryPid}_${entry.openedAt}`,
           handle: clean,
           openedAt: entry.openedAt,
+          ...(entryBootId ? { bootId: entryBootId } : {}),
           pid: entryPid,
         });
       }
@@ -120,11 +131,11 @@ export class StreamResumeStore {
   }
 
   /**
-   * 仅查看某聊天的跨重启待续写句柄（不立即从磁盘删除，待 DSH 确认接管或明确回退后再由 `recordOpen`/`clear` 结算，
-   * 防止在接管确认前二次崩溃丢失恢复入口）。
+   * 仅查看某聊天的跨重启待续写句柄（不删除磁盘也不修改内存预占）。
    */
   public peek(chatKey: string, satoriId: string): { handle: ImMessageHandleLike; streamId: string } | undefined {
     this.ensureLoaded();
+    if (this.claimedResumes.has(chatKey)) return undefined;
     const entry = this.resumable.get(chatKey);
     if (!entry) return undefined;
     if (entry.satoriId !== satoriId) return undefined;
@@ -137,12 +148,24 @@ export class StreamResumeStore {
   }
 
   /**
+   * 同步内存预占某聊天的跨重启待续写句柄（不提前删盘，待 `recordOpen` 确认接管或 `clear` 明确回退后再交接/清理）：
+   * 既避免二次崩溃丢恢复入口，又防止同进程两个并发 `openStream` 同时拿到同一份 `resumeHandle` 互写覆盖。
+   */
+  public claimForResume(chatKey: string, satoriId: string): { handle: ImMessageHandleLike; streamId: string } | undefined {
+    const found = this.peek(chatKey, satoriId);
+    if (!found) return undefined;
+    this.claimedResumes.add(chatKey);
+    return found;
+  }
+
+  /**
    * 一次性弹出某聊天的跨重启待续写句柄（仅当未过期且归属同一 satoriId）。
    * 弹出后即刻移除，防止后续新回合再次误续写同一旧消息。
    */
   public consume(chatKey: string, satoriId: string): ImMessageHandleLike | undefined {
     const found = this.peek(chatKey, satoriId);
     if (!found) return undefined;
+    this.claimedResumes.delete(chatKey);
     this.resumable.delete(chatKey);
     this.flushToDisk();
     return found.handle;
@@ -153,7 +176,8 @@ export class StreamResumeStore {
     this.ensureLoaded();
     const clean = sanitizeHandle(handle);
     if (!clean) return false;
-    // 若存在同聊天旧的未消费待续写句柄，随新流确认开启/接管一并替换
+    // 若存在同聊天旧的未消费待续写句柄，随新流确认开启/接管一并替换并释放内存预占
+    this.claimedResumes.delete(chatKey);
     this.resumable.delete(chatKey);
     while (this.active.size >= MAX_ENTRIES && !this.active.has(chatKey)) {
       const oldest = this.active.keys().next().value;
@@ -164,9 +188,10 @@ export class StreamResumeStore {
     this.active.set(chatKey, {
       chatKey,
       satoriId,
-      streamId: streamId || `st_${this.currentPid}_${this.nowFn()}`,
+      streamId: streamId || `st_${this.currentBootId.slice(0, 6)}_${this.nowFn()}`,
       handle: clean,
       openedAt: this.nowFn(),
+      bootId: this.currentBootId,
       pid: this.currentPid,
     });
     this.flushToDisk();
@@ -188,6 +213,7 @@ export class StreamResumeStore {
     const res = this.resumable.get(chatKey);
     if (res && (!streamId || res.streamId === streamId)) {
       this.resumable.delete(chatKey);
+      this.claimedResumes.delete(chatKey);
       changed = true;
     }
     if (changed) this.flushToDisk();

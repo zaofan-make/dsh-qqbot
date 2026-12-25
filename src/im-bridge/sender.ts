@@ -1269,8 +1269,8 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
           track({ handle });
           streamResumeStore?.recordOpen(chatKey, satoriId, handle, streamId);
         };
-        // 先 peek 读取而不提前删盘，待 DSH 确认接管或明确回退后再交接/清理，消除二次崩溃丢恢复入口窗口
-        const peeked = streamResumeStore?.peek(chatKey, satoriId);
+        // 同步内存预占待续写句柄（不提前删盘），防止同进程并发 openStream 重复领到同一旧句柄，同时保留二次崩溃恢复能力
+        const peeked = streamResumeStore?.claimForResume(chatKey, satoriId);
         const resumeHandle = peeked?.handle;
         let resumedInPlace = false;
         // 统一经 Promise.resolve().then(...) 包裹，确保 im-core 同步抛出的 resumeHandle 校验错也能进入降级分支

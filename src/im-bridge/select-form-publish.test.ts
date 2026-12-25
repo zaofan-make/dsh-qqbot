@@ -773,8 +773,8 @@ describe('PR-E: 端到端飞书 <form> 多选提问卡、im/select & im/check、
       edits: 1,
     };
 
-    // 1. 进程 1（pid=1001）：开启流并在 onOpen 后意外崩溃（未调用 complete）
-    const store1 = new StreamResumeStore({ dataRoot: tmpDir, satoriId: 'telegram:tg_stream', pid: 1001 });
+    // 1. 进程 1（bootId='boot-1', pid=1，模拟容器 PID 1）：开启流并在 onOpen 后意外崩溃（未调用 complete）
+    const store1 = new StreamResumeStore({ dataRoot: tmpDir, satoriId: 'telegram:tg_stream', bootId: 'boot-1', pid: 1 });
     const im1: Partial<ImServiceLike> = {
       send: vi.fn(async () => ({ status: 'confirmed' as const })),
       sendMarkdown: vi.fn(async () => ({ status: 'confirmed' as const })),
@@ -793,20 +793,23 @@ describe('PR-E: 端到端飞书 <form> 多选提问卡、im/select & im/check、
     });
     const st1 = sender1.openStream({ scope: 'group', targetId: '-10088' });
     await st1.update('第一段未说完…');
-    // 不调用 st1.complete()，模拟进程 1001 崩溃！
+    // 不调用 st1.complete()，模拟进程 1 崩溃！
 
-    // 1b. 同进程另一实例（pid=1001）不得抢占仍在途的句柄
-    const samePidStore = new StreamResumeStore({ dataRoot: tmpDir, satoriId: 'telegram:tg_stream', pid: 1001 });
-    expect(samePidStore.peek('telegram:tg_stream|-10088', 'telegram:tg_stream')).toBeUndefined();
+    // 1b. 同进程（同 bootId='boot-1'）另一实例不得抢占仍在途的句柄
+    const sameBootStore = new StreamResumeStore({ dataRoot: tmpDir, satoriId: 'telegram:tg_stream', bootId: 'boot-1', pid: 1 });
+    expect(sameBootStore.peek('telegram:tg_stream|-10088', 'telegram:tg_stream')).toBeUndefined();
 
-    // 2. 进程 2（pid=2002，模拟真实重启）：自动消费遗留句柄并以 resumeHandle 续写，complete 后清盘
-    const store2 = new StreamResumeStore({ dataRoot: tmpDir, satoriId: 'telegram:tg_stream', pid: 2002 });
+    // 2. 进程 2（新 bootId='boot-2'，即便容器内 PID 仍为 1）：自动预占遗留句柄续写，且同进程并发第二个 openStream 不会拿到重复 resumeHandle
+    const store2 = new StreamResumeStore({ dataRoot: tmpDir, satoriId: 'telegram:tg_stream', bootId: 'boot-2', pid: 1 });
     const seenStreamOpts: Array<Record<string, unknown>> = [];
+    let releaseFirstStream!: () => void;
+    const firstStreamGate = new Promise<void>((r) => { releaseFirstStream = r; });
     const im2: Partial<ImServiceLike> = {
       send: vi.fn(async () => ({ status: 'confirmed' as const })),
       sendMarkdown: vi.fn(async () => ({ status: 'confirmed' as const })),
       stream: vi.fn(async (_chatKey, opts) => {
         seenStreamOpts.push({ ...(opts as Record<string, unknown>) });
+        if (seenStreamOpts.length === 1) await firstStreamGate;
         return { update: () => {}, close: async () => ({ status: 'confirmed' }) };
       }),
     };
@@ -819,18 +822,24 @@ describe('PR-E: 端到端飞书 <form> 多选提问卡、im/select & im/check、
       logger: silentLogger,
     });
     const st2 = sender2.openStream({ scope: 'group', targetId: '-10088' });
-    await st2.update('重启后续写完成！');
+    const st2Concurrent = sender2.openStream({ scope: 'group', targetId: '-10088' });
+    const p1 = st2.update('重启后续写完成！');
+    const p2 = st2Concurrent.update('并发第二条应新建流');
+    releaseFirstStream();
+    await Promise.all([p1, p2]);
     await st2.complete();
+    await st2Concurrent.complete();
 
-    expect(seenStreamOpts).toHaveLength(1);
+    expect(seenStreamOpts).toHaveLength(2);
     expect((seenStreamOpts[0]!.resumeHandle as ImMessageHandleLike | undefined)?.parts?.[0]?.id).toBe('msg_live_1');
+    expect(seenStreamOpts[1]!.resumeHandle).toBeUndefined();
 
-    // complete 清盘后，进程 3（pid=3003）再开流不应再携带旧 resumeHandle
-    const storeCheck = new StreamResumeStore({ dataRoot: tmpDir, satoriId: 'telegram:tg_stream', pid: 3003 });
+    // complete 清盘后，进程 3（bootId='boot-3'）再开流不应再携带旧 resumeHandle
+    const storeCheck = new StreamResumeStore({ dataRoot: tmpDir, satoriId: 'telegram:tg_stream', bootId: 'boot-3', pid: 1 });
     expect(storeCheck.resumableCount).toBe(0);
 
     // 3. 当目标模式同步抛错拒绝 resumeHandle（例如 im-core 同步校验 patch 模式抛 invalid）→ 自动降级新建流，且不被旧句柄覆盖
-    const storeFallback = new StreamResumeStore({ dataRoot: tmpDir, satoriId: 'lark:cli_patch', pid: 4001 });
+    const storeFallback = new StreamResumeStore({ dataRoot: tmpDir, satoriId: 'lark:cli_patch', bootId: 'boot-4a', pid: 1 });
     storeFallback.recordOpen('lark:cli_patch|oc_p1', 'lark:cli_patch', {
       bot: 'lark:cli_patch',
       target: { chat: { id: 'oc_p1', type: 'group' } },
@@ -857,7 +866,7 @@ describe('PR-E: 端到端飞书 <form> 多选提问卡、im/select & im/check、
         return Promise.resolve({ update: () => {}, close: async () => ({ status: 'confirmed' }) });
       }),
     };
-    const storePatchRestart = new StreamResumeStore({ dataRoot: tmpDir, satoriId: 'lark:cli_patch', pid: 4002 });
+    const storePatchRestart = new StreamResumeStore({ dataRoot: tmpDir, satoriId: 'lark:cli_patch', bootId: 'boot-4b', pid: 1 });
     const senderPatch = createOfficialImSender({
       satoriId: 'lark:cli_patch',
       platform: 'lark',
@@ -885,7 +894,7 @@ describe('PR-E: 端到端飞书 <form> 多选提问卡、im/select & im/check、
     await stPatchB.update('新流B首帧');
     await stPatchA.complete(); // 旧流 A 迟到收尾
 
-    const verifyB = new StreamResumeStore({ dataRoot: tmpDir, satoriId: 'lark:cli_patch', pid: 4003 });
+    const verifyB = new StreamResumeStore({ dataRoot: tmpDir, satoriId: 'lark:cli_patch', bootId: 'boot-4c', pid: 1 });
     expect(verifyB.consume('lark:cli_patch|oc_p1', 'lark:cli_patch')?.parts?.[0]?.id).toBe('om_stream_B');
   });
 });
