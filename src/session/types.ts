@@ -143,6 +143,8 @@ export interface SessionRecord {
   panelTurnAuthorized?: boolean;
   /** LLM 回合进行中标记: 入站预占位或出站事件期间=true, turn/end 复位 → debounce 见它忙就把新消息全攒着 */
   turnActive?: boolean;
+  /** 本回合已向外部通道发出的机器人消息 ID 集合（含原始 key 与去前缀裸 ID），用于严格绑定表情中断手势 */
+  currentTurnMessageIds?: Set<string>;
   /**
    * 宿主**已真正领到消息并启动/运行回合**（2026-12-06 · CodeRabbit 第九轮 Major）。
    *

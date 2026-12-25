@@ -15,7 +15,7 @@
 import { randomBytes } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { basename, extname, resolve as resolvePath } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { Logger, ReplyTarget } from '../types.js';
 import type {
   QQBotSender,
@@ -25,6 +25,7 @@ import type {
 } from '../transport/outbound-buffer.js';
 import { isUncertainNetworkError, type OutboundDecorations } from '../features/ext-outbound.js';
 import { getStickerGate, StickerGateDenied } from '../features/sticker-gate.js';
+import { loadKnownThreadParents } from '../features/warm-sessions.js';
 import { probeOfficialChannelInfo, type ChannelInfo } from '../features/channel-capabilities.js';
 import { buildOfficialButtonCardElement, OfficialButtonRegistry } from './buttons.js';
 import {
@@ -62,8 +63,12 @@ export interface OfficialImSenderOptions {
   getFallbackBot?: () => ImCoreBotLike | undefined;
   /** 可选外部注入的按钮注册表（未传时内部自动创建） */
   buttonRegistry?: OfficialButtonRegistry;
+  /** 可选实例数据根（用于 `known-chats.jsonl` 持久化话题父群兜底查找） */
+  dataRoot?: string;
   /** 可选表情包图库目录（传入后 `sendMedia` 同步执行 `StickerGate` 检查并继承父群 `bannedGroups`） */
   stickerDir?: string;
+  /** 可选外发消息确认回调：每当本发送器成功发出一条带 ID 的消息时通知上层绑定到当前活跃回合 */
+  onMessageSent?: (peerId: string, scope: 'group' | 'c2c', messageId: string) => void;
   logger: Logger;
 }
 
@@ -246,6 +251,17 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
     if (!s) return undefined;
     const prefix = `${satoriId}|`;
     return s.startsWith(prefix) ? s.slice(prefix.length) : s;
+  };
+
+  const notifyMessageSent = (target: ReplyTarget, res: unknown): void => {
+    if (!opts.onMessageSent) return;
+    const rawId = extractResultMessageId(res);
+    if (!rawId) return;
+    const cleanId = normalizeMsgId(rawId);
+    try {
+      if (cleanId) opts.onMessageSent(target.targetId, target.scope, cleanId);
+      if (rawId !== cleanId) opts.onMessageSent(target.targetId, target.scope, rawId);
+    } catch { /* ignore */ }
   };
 
   const removeTrackedCard = (cardHandle: string): void => {
@@ -697,7 +713,9 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
     const text = String(content ?? '');
     if (!text.trim()) return undefined;
     const { chatKey, chatType, sendOpts, channelId, implicitQuoteCandidate } = resolveSendTarget(target);
-    return await callSendMarkdown(chatKey, chatType, channelId, text, sendOpts, implicitQuoteCandidate);
+    const res = await callSendMarkdown(chatKey, chatType, channelId, text, sendOpts, implicitQuoteCandidate);
+    notifyMessageSent(target, res);
+    return res;
   };
 
   const sendText = async (target: ReplyTarget, content: string): Promise<unknown> => {
@@ -743,6 +761,7 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
     if (!built) {
       if (!text.trim()) return undefined;
       const plainRes = await callSendMarkdown(chatKey, chatType, channelId, text, sendOpts, implicitQuoteCandidate);
+      notifyMessageSent(target, plainRes);
       const trackedPlain = trackSentCard(chatKey, target, plainRes, []);
       if (trackedPlain.cardHandle || trackedPlain.messageId) {
         if (plainRes && typeof plainRes === 'object') {
@@ -759,6 +778,7 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
 
     try {
       const res = await callSendElement(chatKey, chatType, channelId, built.element, sendOpts, implicitQuoteCandidate);
+      notifyMessageSent(target, res);
       // 平台确认投递（含 confirmed/partial）后才正式提交按钮并执行容量淘汰
       buttonRegistry.commit(built.registeredIds);
       const tracked = trackSentCard(chatKey, target, res, built.registeredIds);
@@ -788,7 +808,9 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
       const errMsg = err instanceof Error ? err.message : String(err);
       logger.warn?.(`[im-bridge] 交互按钮卡片发送失败，已回退纯 Markdown (${chatKey}): ${errMsg}`);
       if (!text.trim()) throw err;
-      return await callSendMarkdown(chatKey, chatType, channelId, text, sendOpts, implicitQuoteCandidate);
+      const fallbackRes = await callSendMarkdown(chatKey, chatType, channelId, text, sendOpts, implicitQuoteCandidate);
+      notifyMessageSent(target, fallbackRes);
+      return fallbackRes;
     }
   };
 
@@ -1006,17 +1028,29 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
     kind: 'image' | 'video' | 'voice' | 'file',
     source: { url?: string; localPath?: string },
   ): Promise<{ id?: string }> => {
-    const localPath = String(source.localPath ?? '').trim();
+    const rawLocalPath = String(source.localPath ?? '').trim();
+    // 统一先将 file:// URL 还原为本地文件系统路径，防止绕过 StickerGate.isStickerPath 校验
+    const localPath = (() => {
+      if (!rawLocalPath) return '';
+      if (/^file:\/\//i.test(rawLocalPath)) {
+        try { return fileURLToPath(rawLocalPath); } catch { return rawLocalPath; }
+      }
+      return rawLocalPath;
+    })();
     const url = String(source.url ?? '').trim();
-    // 表情包发送闸门：话题线程同步透传 parentGroupId 继承父群 bannedGroups 禁发表情包策略
+    // 表情包发送闸门：话题线程按三层兜底解析 parentGroupId（platformRef → 内存 peerContexts → 持久化 known-chats.jsonl）
     let stickerChecked = false;
     let stickerGroupId: string | undefined;
     if (stickerDir && localPath && target.scope === 'group' && target.targetId) {
       const pref = target.platformRef as Partial<OfficialPlatformRef> | undefined;
       const remembered = getPeerContext(target.targetId);
-      const parentGroupId = (typeof pref?.parentPeerId === 'string' && pref.parentPeerId.trim()
+      const fromRef = typeof pref?.parentPeerId === 'string' && pref.parentPeerId.trim()
         ? pref.parentPeerId.trim()
-        : remembered?.parentPeerId) || undefined;
+        : undefined;
+      const fromLedger = !fromRef && !remembered?.parentPeerId
+        ? (loadKnownThreadParents(opts.dataRoot ?? '', stickerDir).get(`group:${target.targetId}`) || undefined)
+        : undefined;
+      const parentGroupId = fromRef || remembered?.parentPeerId || fromLedger || undefined;
       stickerGroupId = target.targetId;
       const verdict = getStickerGate(stickerDir, logger).checkMedia({
         groupId: stickerGroupId,
@@ -1059,6 +1093,7 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
     if (stickerChecked && stickerDir && stickerGroupId && localPath) {
       try { getStickerGate(stickerDir, logger).noteSent(stickerGroupId, localPath); } catch { /* ignore */ }
     }
+    notifyMessageSent(target, res);
     const id = extractResultMessageId(res);
     return id ? { id } : {};
   };
@@ -1071,7 +1106,11 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
       return { ok: false, error: '当前宿主 IM 服务不支持 threadChat()' };
     }
     const resolved = resolveSendTarget(parentTarget, { allowImplicitQuote: false });
-    if (resolved.chatType === 'thread') {
+    const pref = parentTarget.platformRef as { isThread?: boolean } | undefined;
+    if (parentTarget.scope === 'c2c' || resolved.chatType === 'direct') {
+      return { ok: false, error: '私聊会话不支持创建话题线程' };
+    }
+    if (resolved.chatType === 'thread' || pref?.isThread === true) {
       return { ok: false, error: '不支持在话题线程下嵌套创建子话题' };
     }
     try {
@@ -1081,6 +1120,23 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
       }
       const childId = String(child.ref?.id ?? '').trim()
         || (child.key.includes('|') ? child.key.slice(child.key.indexOf('|') + 1) : child.key);
+      const parentChatKeyStr = child.parent || resolved.chatKey;
+      const rootMsgKeyStr = child.rootMessage || (rootId.includes('|') ? rootId : `${satoriId}|${rootId}`);
+      if (childId) {
+        if (peerContexts.size >= MAX_PEER_CTX && !peerContexts.has(childId)) {
+          const oldest = peerContexts.keys().next().value;
+          if (oldest !== undefined) peerContexts.delete(oldest);
+        }
+        peerContexts.delete(childId);
+        peerContexts.set(childId, {
+          chatKey: child.key,
+          chatType: 'thread',
+          isThread: true,
+          parentPeerId: parentTarget.targetId,
+          parentChatKey: parentChatKeyStr,
+          updatedAt: Date.now(),
+        });
+      }
       const childTarget: ReplyTarget = {
         scope: 'group',
         targetId: childId,
@@ -1089,9 +1145,9 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
           messageKey: '',
           chatType: 'thread',
           isThread: true,
-          parentChatKey: child.parent || resolved.chatKey,
+          parentChatKey: parentChatKeyStr,
           parentPeerId: parentTarget.targetId,
-          rootMessageKey: child.rootMessage || (rootId.includes('|') ? rootId : `${satoriId}|${rootId}`),
+          rootMessageKey: rootMsgKeyStr,
           via: 'dsh-im',
         } as unknown as Record<string, unknown>,
       };
@@ -1141,7 +1197,9 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
         const st = await ensureStream();
         if (st) {
           try {
-            return await st.close(buildOfficialMarkdownElement(latest));
+            const closeRes = await st.close(buildOfficialMarkdownElement(latest));
+            notifyMessageSent(target, closeRes);
+            return closeRes;
           } catch (err) {
             logger.warn?.(`[im-bridge] stream.close 失败 (${streamOpened ? '流式首帧已发出，不重复发静态整文' : '回退静态发送'}): ${err instanceof Error ? err.message : String(err)}`);
             if (streamOpened) return undefined;

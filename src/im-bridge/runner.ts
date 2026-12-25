@@ -285,7 +285,7 @@ export class ClaimedBotRuntime {
     this.dataRoot = dr;
     this.gwEventScope = buildGatewayEventScope({
       settingsNs: this.settingsNs,
-      appId: this.selfId,
+      appId: String(this.botConfig.appId ?? this.selfId),
       dataRoot: dr,
     });
     this.gwHookOwner = { at: Date.now(), nonce: Math.random().toString(36).slice(2, 10) };
@@ -341,7 +341,16 @@ export class ClaimedBotRuntime {
       platform: this.platform,
       getIm: this.getIm,
       getFallbackBot: opts.getFallbackBot,
+      dataRoot: dr,
       stickerDir,
+      onMessageSent: (peerId, scope, messageId) => {
+        const rec = this.manager?.findByPeer(scope, peerId);
+        if (!rec || rec.turnDispatched !== true) return;
+        if (!rec.currentTurnMessageIds) rec.currentTurnMessageIds = new Set();
+        if (rec.currentTurnMessageIds.size < 64) {
+          rec.currentTurnMessageIds.add(messageId);
+        }
+      },
       logger: this.logger,
     });
 
@@ -810,11 +819,12 @@ export class ClaimedBotRuntime {
       }
 
       const record = this.manager.findByPeer(scope, peerId);
-      if (!record || (record.turnActive !== true && record.turnDispatched !== true)) {
+      // 仅对宿主已真实发车的回合生效（排除尚未调用 followup 的 turnActive 入站预占位）
+      if (!record || record.turnDispatched !== true) {
         return { handled: true, reason: 'reaction-passthrough' };
       }
 
-      // 严格校验目标消息归属本会话当前活跃回合，防止误点旧历史消息中断正在进行的任务
+      // 严格校验目标消息归属本会话当前活跃回合，防止误点上一回合或旧历史消息中断正在进行的任务
       const msgChatKey = String(ev.message?.chat?.key ?? '').trim();
       if (msgChatKey && msgChatKey !== payload.chatKey) {
         return { handled: true, reason: 'reaction-passthrough' };
@@ -829,11 +839,20 @@ export class ClaimedBotRuntime {
           return { handled: true, reason: 'reaction-passthrough' };
         }
       }
-      if (typeof record.turnStartAt === 'number') {
-        const msgTime = typeof ev.message?.time === 'number' && Number.isFinite(ev.message.time)
-          ? ev.message.time
-          : undefined;
-        if (msgTime === undefined || msgTime < record.turnStartAt - 5_000) {
+      const turnMsgIds = record.currentTurnMessageIds;
+      const msgTime = typeof ev.message?.time === 'number' && Number.isFinite(ev.message.time)
+        ? ev.message.time
+        : undefined;
+      if (turnMsgIds && turnMsgIds.size > 0) {
+        // 本回合已登记外发消息 ID：必须精确命中本回合发出过的消息（彻底区分相邻回合）
+        const idMatched = (Boolean(msgId) && turnMsgIds.has(msgId))
+          || (Boolean(msgKey) && turnMsgIds.has(msgKey));
+        if (!idMatched) {
+          return { handled: true, reason: 'reaction-passthrough' };
+        }
+      } else {
+        // 本回合尚未收到外发消息 ID（如流式首帧尚未落盘）：必须具备有效 turnStartAt 且消息时间 >= turnStartAt（fail-closed，无提前宽限）
+        if (typeof record.turnStartAt !== 'number' || msgTime === undefined || msgTime < record.turnStartAt) {
           return { handled: true, reason: 'reaction-passthrough' };
         }
       }
@@ -865,7 +884,7 @@ export class ClaimedBotRuntime {
             via: 'dsh-im',
           } as unknown as Record<string, unknown>,
         };
-        void this.sender.sendMarkdown(notifyTarget, '⏹️ 已通过表情回应中断当前生成').catch(() => {});
+        void this.sender.sendMarkdown(notifyTarget, '⏹️ 已通过表情回应请求中断当前生成').catch(() => {});
         return { handled: true, reason: 'reaction-stop-triggered' };
       } catch (err) {
         this.logger.warn?.(`[im-bridge][reaction] 中断手势执行失败: ${err instanceof Error ? err.message : String(err)}`);

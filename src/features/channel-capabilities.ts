@@ -417,10 +417,7 @@ export function probeOfficialChannelInfo(opts: {
   );
   const reactions = Boolean(
     (bot && (typeof bot.addReaction === 'function' || typeof bot.removeReaction === 'function'))
-    || isLarkFamily
-    || plat === 'telegram'
-    || plat === 'discord'
-    || plat === 'slack',
+    || isLarkFamily,
   );
 
   return buildChannelInfo({

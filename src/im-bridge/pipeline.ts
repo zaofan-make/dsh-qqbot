@@ -21,7 +21,7 @@ import { extname, isAbsolute } from 'node:path';
 import type { ImQQBotConfig } from '../config.js';
 import { dataRootOf, stickerDirOf } from '../gateway/data-root.js';
 import { getCommandReceiptStore } from '../commands/command-receipts.js';
-import { debounceLayer, injectSynthetic } from '../gateway/debounce.js';
+import { debounceLayer, injectSynthetic, reserveCooldownSlot } from '../gateway/debounce.js';
 import { computeWakeBusy } from '../gateway/middleware-setup.js';
 import type { SessionManager } from '../session/index.js';
 import type { Logger, ReplyTarget } from '../types.js';
@@ -982,14 +982,7 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
             outcome = { handled: true, reason: 'c2c-cooldown' };
             return;
           }
-          lastDispatchAt.set(c2cKey, now);
-          st.qqCooldownRollback = {
-            prev,
-            restore: () => {
-              if (prev === undefined) lastDispatchAt.delete(c2cKey);
-              else lastDispatchAt.set(c2cKey, prev);
-            },
-          };
+          st.qqCooldownRollback = reserveCooldownSlot(lastDispatchAt, c2cKey, now);
           await next();
           return;
         }
@@ -1009,14 +1002,7 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
           outcome = { handled: true, reason: 'group-cooldown' };
           return;
         }
-        lastDispatchAt.set(cooldownKey, now);
-        st.qqCooldownRollback = {
-          prev,
-          restore: () => {
-            if (prev === undefined) lastDispatchAt.delete(cooldownKey);
-            else lastDispatchAt.set(cooldownKey, prev);
-          },
-        };
+        st.qqCooldownRollback = reserveCooldownSlot(lastDispatchAt, cooldownKey, now);
         if (!wasMentioned) st.batchDispatch = true;
         await next();
       },

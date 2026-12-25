@@ -79,6 +79,7 @@ import { replaceImagePathsInSurface } from '../features/image-path-surface.js';
 // ★ 2026-11-26：pre-step 兜底把 QQ 图片 URL 换成本地路径（后台下载完的在回合开始那一刻生效）
 import { lookupImagePath } from '../features/image-path-cache.js';
 import { getSessionPrompt } from '../features/session-prompt-store.js';
+import { loadKnownThreadParents, parseSessionKey } from '../features/warm-sessions.js';
 
 /**
  * 分段压缩（2026-11-06）：**边界每次现算** —— 取"最后一条 assistant/message 之后"，
@@ -359,6 +360,20 @@ export class SessionManager {
   /** 本实例图库目录(多账号: 每实例数据根独立; config.sticker.dataDir 可覆盖) */
   public get stickerDataDir(): string {
     return stickerDirOf(this.config);
+  }
+
+  /** 从持久化台账 `known-chats.jsonl` 反查会话是否为楼中楼话题及其父群 ID（供 Web 恢复/无 platformRef 路径兜底） */
+  private lookupKnownThreadParent(scope: ChatScope, peerId: string): { isThread: boolean; parentPeerId?: string } {
+    if (scope !== 'group' || !peerId) return { isThread: false };
+    try {
+      const parents = loadKnownThreadParents(this.resolveDataRootSmart(), this.stickerDataDir);
+      const key = `group:${peerId}`;
+      if (!parents.has(key)) return { isThread: false };
+      const parentId = parents.get(key) || '';
+      return { isThread: true, ...(parentId ? { parentPeerId: parentId } : {}) };
+    } catch {
+      return { isThread: false };
+    }
   }
 
   /** 本实例定时任务目录(多账号: 每实例数据根独立) */
@@ -1738,8 +1753,7 @@ export class SessionManager {
       const pref = rt?.platformRef && typeof rt.platformRef === 'object'
         ? (rt.platformRef as Record<string, unknown>)
         : undefined;
-      if (!pref) return;
-      if (pref.isThread === true || pref.chatType === 'thread') {
+      if (pref && (pref.isThread === true || pref.chatType === 'thread')) {
         rec.isThread = true;
         if (typeof pref.parentPeerId === 'string' && pref.parentPeerId.trim()) {
           rec.parentPeerId = pref.parentPeerId.trim();
@@ -1749,6 +1763,16 @@ export class SessionManager {
         }
         if (typeof pref.rootMessageKey === 'string' && pref.rootMessageKey.trim()) {
           rec.rootMessageKey = pref.rootMessageKey.trim();
+        }
+      }
+      // Web 恢复或预热等缺少 platformRef 的路径：回退持久化台账补齐话题父群坐标
+      if (!rec.isThread || !rec.parentPeerId) {
+        const persisted = this.lookupKnownThreadParent(rec.scope, rec.peerId);
+        if (persisted.isThread) {
+          rec.isThread = true;
+          if (!rec.parentPeerId && persisted.parentPeerId) {
+            rec.parentPeerId = persisted.parentPeerId;
+          }
         }
       }
     };
@@ -3784,15 +3808,32 @@ export class SessionManager {
             )
           : undefined;
         // 话题线程子会话（isolated 模式）若自身未单独配群守则，自动继承父群的单会话守则
-        if ((!sessionPromptEntry || !sessionPromptEntry.enabled) && recMemo?.isThread && recMemo.parentPeerId) {
-          const parentPromptKey = this.sessionKey('group', recMemo.parentPeerId);
-          const parentEntry = getSessionPrompt(
-            this.resolveDataRootSmart(),
-            { appId: this.config.appId, ns },
-            parentPromptKey,
-          );
-          if (parentEntry && parentEntry.enabled) {
-            sessionPromptEntry = parentEntry;
+        // （含重启后 Web 直连恢复、recMemo 尚未建档或缺少 platformRef 的场景：兜底查 known-chats.jsonl）
+        if (!sessionPromptEntry || !sessionPromptEntry.enabled) {
+          let threadParentId = recMemo?.isThread ? recMemo.parentPeerId : undefined;
+          if (!threadParentId && sessionKeyForPrompt) {
+            const parsed = parseSessionKey(sessionKeyForPrompt);
+            if (parsed && parsed.scope === 'group') {
+              const persisted = this.lookupKnownThreadParent('group', parsed.peerId);
+              if (persisted.isThread && persisted.parentPeerId) {
+                threadParentId = persisted.parentPeerId;
+                if (recMemo) {
+                  recMemo.isThread = true;
+                  recMemo.parentPeerId = persisted.parentPeerId;
+                }
+              }
+            }
+          }
+          if (threadParentId) {
+            const parentPromptKey = this.sessionKey('group', threadParentId);
+            const parentEntry = getSessionPrompt(
+              this.resolveDataRootSmart(),
+              { appId: this.config.appId, ns },
+              parentPromptKey,
+            );
+            if (parentEntry && parentEntry.enabled) {
+              sessionPromptEntry = parentEntry;
+            }
           }
         }
         // ★ 2026-12-15 主人定（独立成块）：**追加模式**的单会话守则独立成块（照小传/智能压缩的写法），
@@ -4395,21 +4436,32 @@ export class SessionManager {
               senderId: recMemo?.senderId,
             },
           );
-          if (recMemo?.isThread && info.kind === 'group') {
-            info.isThread = true;
-            if (recMemo.parentPeerId) {
-              info.parentPeerId = recMemo.parentPeerId;
-              const pref = recMemo.replyTarget?.platformRef as { parentChatName?: string } | undefined;
-              const parentCached = describeSessionKind(
-                dataRootOf(this.config),
-                kindBotId,
-                'group',
-                recMemo.parentPeerId,
-                undefined,
-                { platform: this.platform },
-              ).name;
-              const pName = String(pref?.parentChatName || parentCached || '').trim();
-              if (pName) info.parentName = pName;
+          if (info.kind === 'group') {
+            let effIsThread = recMemo?.isThread === true;
+            let effParentPeerId = recMemo?.parentPeerId;
+            if (!effIsThread || !effParentPeerId) {
+              const persisted = this.lookupKnownThreadParent('group', _kindParts.peerId);
+              if (persisted.isThread) {
+                effIsThread = true;
+                if (!effParentPeerId && persisted.parentPeerId) effParentPeerId = persisted.parentPeerId;
+              }
+            }
+            if (effIsThread) {
+              info.isThread = true;
+              if (effParentPeerId) {
+                info.parentPeerId = effParentPeerId;
+                const pref = recMemo?.replyTarget?.platformRef as { parentChatName?: string } | undefined;
+                const parentCached = describeSessionKind(
+                  dataRootOf(this.config),
+                  kindBotId,
+                  'group',
+                  effParentPeerId,
+                  undefined,
+                  { platform: this.platform },
+                ).name;
+                const pName = String(pref?.parentChatName || parentCached || '').trim();
+                if (pName) info.parentName = pName;
+              }
             }
           }
           // 仅自研 QQ 群聊同步附带缓存的 bot_state（官方 QQ 账号无自研 appSecret，跳过 mediaApi）
@@ -4838,7 +4890,9 @@ export class SessionManager {
         const allow = rawAllow.map((x) => String(x ?? '').trim()).filter(Boolean);
         if (rawAllow.length === 0 || allow.includes('*')) return true;
         const pref = entry.replyTarget?.platformRef as { parentPeerId?: unknown } | undefined;
-        const parentPeerId = typeof pref?.parentPeerId === 'string' ? pref.parentPeerId.trim() : '';
+        const parentPeerId = (typeof pref?.parentPeerId === 'string' && pref.parentPeerId.trim()
+          ? pref.parentPeerId.trim()
+          : this.lookupKnownThreadParent('group', entry.peerId).parentPeerId) || '';
         return allow.includes(entry.peerId) || (Boolean(parentPeerId) && allow.includes(parentPeerId));
       }
       return true;

@@ -71,6 +71,7 @@ export function clearTurnActive(record: SessionRecord): void {
   record.turnProgressAt = undefined;
   record.turnSenderId = undefined;
   record.panelTurnAuthorized = false;
+  record.currentTurnMessageIds?.clear();
 }
 
 /**
