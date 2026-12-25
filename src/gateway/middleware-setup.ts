@@ -369,7 +369,7 @@ export async function setupMiddlewares(
       if (!String(msgObj.senderName ?? '').trim() && nudge.from.displayName) {
         msgObj.senderName = nudge.from.displayName;
       }
-      if (nudge.from.displayName && msgObj.senderId) {
+      if (nudge.scope === 'c2c' && nudge.from.displayName && msgObj.senderId) {
         try {
           rememberUserName(String(config.appId ?? '').trim() || 'default', String(msgObj.senderId), nudge.from.displayName);
         } catch { /* ignore */ }

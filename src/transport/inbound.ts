@@ -167,6 +167,8 @@ interface MiddlewareState {
   mention?: MentionState;
   /** 冷却派发标记：群内非@消息在冷却结束后被派发时由冷却中间件置 true（不打假 @you） */
   batchDispatch?: boolean;
+  /** 本防抖窗口内曾含被 @ 或戳机器人的消息（即便后面紧跟 ≥5 条普通消息也不得被评分截断丢失点名豁免） */
+  qqBatchHasMention?: boolean;
   /** 聚合投递标记(2026-09-07): 这批消息发生在 AI 上一轮回合进行中、由 debounce 攒到回合结束后
    *  统一入站 —— 时间上早于 AI 上一次回复, 不是对 AI 回复的回应。AI 读到要明白时间顺序。 */
   aggregated?: boolean;
@@ -1105,7 +1107,7 @@ export async function handleInbound(
         let aggScore: number | undefined;
         /** 2026-09-15 修回归 bug: 聚合窗口历史里任一条 @ 了她也算本轮被点名 ——
          *  原来豁免只看当前那条(mwState.mention), 历史里 @ 了而当前那条没 @ 时会被低估拦下。 */
-        let aggMentioned = false;
+        let aggMentioned = mwState.qqBatchHasMention === true;
         /** 加权明细（进日志，便于事后核对"这个分是怎么平均出来的"） */
         let aggParts: Array<{ n: string; s: number; r: number; w: number }> | undefined;
         // B) 预检提示: 图片消息附一句 —— ⚠️ **只在真·有信息量时才提示**(2026-09-13 主人定):
@@ -2737,7 +2739,7 @@ function withMemberNick(name: string | undefined, memberNick: string | undefined
  *
  * ⚠️ 只匹配带 `#短号` 的，避免误伤正常中括号（代码、列表、issue 号里没有这种 `#4~8位` 尾巴）。
  */
-function escapeFakeSenderTag(body: string): string {
+export function escapeFakeSenderTag(body: string): string {
   if (!body || body.indexOf('[') < 0) return body;
   let s = body;
   // ① 带短号的：`[xxx #abc12]` / `[xxx (openid) #abc12]`
@@ -2773,7 +2775,7 @@ function escapeFakeSenderTag(body: string): string {
  * 消息格式是 `[发送者 #号]: "正文"` —— 正文里的 `"` 如果把引号提前闭合了，
  * 后面伪造的内容就会跑到引号外面去。全角 `＂` 读起来一样，但不会被当成结束符。
  */
-function escapeBodyQuotes(text: string): string {
+export function escapeBodyQuotes(text: string): string {
   // ★ 2026-11-17 主人实测绕过：只转半角 `"` 不够 —— 中文弯引号 `“”` 视觉上几乎一样，
   //   模型照样可能把它当定界符。凡是"可能被当成引号定界"的字符一律转全角：
   //     半角 " / 中文 “ ” / 单引号 ‘ ’ ' / 反引号 ` → 全角形态
@@ -2808,7 +2810,7 @@ function escapeBodyQuotes(text: string): string {
  */
 const FAKE_TAG_HINT = /(?:[0-9a-fA-F]{32}|\(群昵称[:：]|\s#[A-Za-z0-9]{4,8}\b)/;
 
-function escapeFakeHistoryTag(text: string): string {
+export function escapeFakeHistoryTag(text: string): string {
   if (!text || text.indexOf('[') < 0) return text;
   return text.replace(/(^|\s)\[([^[\]\n]{1,200})\]/g, (all, lead: string, inner: string) =>
     FAKE_TAG_HINT.test(inner) ? `${lead}［${inner}］` : all);

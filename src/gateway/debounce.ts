@@ -32,7 +32,7 @@ import type { ImQQBotConfig } from '../config.js';
 import { dataRootOf , stickerDirOf} from './data-root.js';
 import type { SessionManager } from '../session/index.js';
 import type { Logger, RawAttachment } from '../types.js';
-import { handleInbound, buildQuotePart } from '../transport/inbound.js';
+import { handleInbound, buildQuotePart, escapeFakeSenderTag, escapeFakeHistoryTag, escapeBodyQuotes } from '../transport/inbound.js';
 import { downloadFileAttachments, type DownloadedFile } from '../transport/attachment.js';
 import { existsSync } from 'node:fs';
 import { resolveInterjectOwner } from '../session/interject-owner.js';
@@ -355,7 +355,7 @@ function attachmentNote(
  *   窗口里其实**已经按 messageId 存了每条的引用**（`w.quoteByMsg`，见 recordEntry），
  *   这里按 messageId 取出来，用与正常派发相同的 `buildQuotePart()` 拼在前面。
  */
-function buildInterjectText(
+export function buildInterjectText(
   entries: DebounceEntry[],
   note: string,
   quoteByMsg?: Map<string, unknown>,
@@ -392,10 +392,71 @@ function buildInterjectText(
     const nudge = extractQqNudge(m);
     const senderLabel = shortSender(m.senderName ?? m.senderId);
     const tag = nudge ? `[${senderLabel} · 戳一戳]` : `[${senderLabel}]`;
-    lines.push(`${quotePart}${tag} ${body}${e.wasMentioned ? ' (@you)' : ''}`);
+    if (nudge) {
+      const safeBody = escapeBodyQuotes(escapeFakeHistoryTag(escapeFakeSenderTag(body)));
+      lines.push(`${quotePart}${tag}: "${safeBody}"${e.wasMentioned ? ' (@you)' : ''}`);
+    } else {
+      lines.push(`${quotePart}${tag} ${body}${e.wasMentioned ? ' (@you)' : ''}`);
+    }
   }
   if (lines.length === 0) return '';
   return `${note}\n${lines.join('\n')}`;
+}
+
+/**
+ * 合并单聊（C2C）防抖窗口内的多条消息：
+ *  - 若整批均为普通消息或均为戳一戳，保留末条元数据（全戳一戳时由 inbound.ts 在外层标签打 `· 戳一戳`）；
+ *  - 若批内混有戳一戳与普通消息（「先戳后说话」或「先说话后戳」），仅给戳一戳行加 `[戳一戳] ` 前缀并转义假标签，
+ *    同时剥离合成消息上的 nudge/msgType=104，避免普通消息被整批误标为戳一戳或丢失戳一戳语义。
+ */
+export function mergeC2cDebounceEntries(
+  entries: DebounceEntry[],
+  fallbackMsg: Record<string, unknown>,
+): { merged: Record<string, unknown>; allAtts: unknown[]; base: Record<string, unknown> } {
+  const nudges = entries.map((e) => extractQqNudge(e.msg));
+  const nudgeCount = nudges.filter(Boolean).length;
+  const isMixedNudgeBatch = nudgeCount > 0 && nudgeCount < entries.length;
+
+  const textLines: string[] = [];
+  for (let i = 0; i < entries.length; i += 1) {
+    const raw = String(entries[i]?.msg.content ?? '').trim();
+    if (isMixedNudgeBatch && nudges[i]) {
+      const safe = escapeFakeHistoryTag(escapeFakeSenderTag(raw));
+      if (!safe) textLines.push('[戳一戳]');
+      else if (safe.startsWith('[戳一戳]')) textLines.push(safe);
+      else textLines.push(`[戳一戳] ${safe}`);
+    } else if (raw) {
+      textLines.push(raw);
+    }
+  }
+
+  const allAtts: unknown[] = [];
+  for (const e of entries) {
+    const a = (e.msg as { attachments?: unknown[] }).attachments;
+    if (Array.isArray(a) && a.length > 0) allAtts.push(...a);
+  }
+  const lastEntry = entries[entries.length - 1];
+  const base = (lastEntry?.msg ?? fallbackMsg) as Record<string, unknown>;
+  const merged: Record<string, unknown> = {
+    ...base,
+    content: textLines.join('\n'),
+    attachments: allAtts.length > 0 ? allAtts : undefined,
+  };
+  if (isMixedNudgeBatch) {
+    delete merged.nudge;
+    merged.msgType = 0;
+    if ('messageType' in merged) merged.messageType = 0;
+    if (!String(merged.senderName ?? '').trim()) {
+      for (let i = 0; i < entries.length; i += 1) {
+        const candidateName = String(entries[i]?.msg.senderName ?? '').trim() || nudges[i]?.from.displayName || '';
+        if (candidateName) {
+          merged.senderName = candidateName;
+          break;
+        }
+      }
+    }
+  }
+  return { merged, allAtts, base };
 }
 
 /**
@@ -1019,6 +1080,7 @@ export function debounceLayer(
           } else {
             state.batchDispatch = true;
           }
+          if (hasMention) state.qqBatchHasMention = true;
           if (hasForceWake) state.qqInboundForceWake = true;
           if (allSilentOnly) {
             state.qqInboundSilentOnly = true;
@@ -1122,22 +1184,8 @@ export function debounceLayer(
           logger.debug(`[debounce] flush(group ${gid}) 窗口${entries.length}条/store${storeHist.length}条 → handleInbound`);
           await handleInbound(curMsg, manager, config, logger, state);
         } else {
-          // 私聊: 无群历史缓冲, 窗口自缓冲 → 文本按序拼接 + 合并附件成一条合成消息
-          const textLines = entries
-            .map(e => String(e.msg.content ?? '').trim())
-            .filter(Boolean);
-          const allAtts: unknown[] = [];
-          for (const e of entries) {
-            const a = (e.msg as { attachments?: unknown[] }).attachments;
-            if (Array.isArray(a) && a.length > 0) allAtts.push(...a);
-          }
-          const lastEntry = entries[entries.length - 1];
-          const base = (lastEntry ?? trigger).msg;
-          const merged: Record<string, unknown> = {
-            ...base,
-            content: textLines.join('\n'),
-            attachments: allAtts.length > 0 ? allAtts : undefined,
-          };
+          // 私聊: 无群历史缓冲, 窗口自缓冲 → 文本按序拼接 + 合并附件成一条合成消息（含戳一戳混合批保护）
+          const { merged, allAtts, base } = mergeC2cDebounceEntries(entries, trigger.msg);
           // ★ 2026-12-18（PR #155 复审）：按窗口内实际存在需下载的 file 附件决定是否下载（覆盖全静默与「静默发文件 + 同窗关闭开关发说明」混合批次），
           //   下载无论成败均复查 disposed。
           let downloadedFiles: unknown[] | undefined;

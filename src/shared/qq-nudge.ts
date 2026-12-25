@@ -122,10 +122,22 @@ export function extractQqNudge(msg: unknown): QqNudgeInfo | undefined {
       ? m.messageType
       : (typeof raw?.message_type === 'number' ? raw.message_type : undefined));
 
+  // 显式非 104 的消息类型直接判定为非戳一戳（防止普通 0/103 消息携带空 raw.nudge: {} 误判）
+  if (msgType !== undefined && msgType !== 104) return undefined;
+
   const rawNudge = (direct && typeof direct === 'object' ? direct : undefined)
     ?? (raw?.nudge && typeof raw.nudge === 'object' ? raw.nudge : undefined);
 
-  if (msgType !== 104 && !rawNudge) return undefined;
+  if (msgType !== 104) {
+    if (!rawNudge) return undefined;
+    const rn = rawNudge as RawNudgeLike;
+    const hasValidField = Boolean(
+      (rn.from && typeof rn.from === 'object' && Object.keys(rn.from).length > 0)
+      || (rn.to && typeof rn.to === 'object' && Object.keys(rn.to).length > 0)
+      || nonEmptyStr(rn.action),
+    );
+    if (!hasValidField) return undefined;
+  }
 
   const n = (rawNudge ?? {}) as RawNudgeLike;
   const scope: 'c2c' | 'group' = (m.kind === 'group' || Boolean(nonEmptyStr(m.groupOpenid))) ? 'group' : 'c2c';
@@ -169,15 +181,17 @@ export function extractQqNudge(msg: unknown): QqNudgeInfo | undefined {
     else content = `${fromLabel}戳了戳${to.displayName || '群友'}`;
   }
 
-  return {
+  const frozenFrom = Object.freeze({ ...from });
+  const frozenTo = Object.freeze({ ...to });
+  return Object.freeze({
     scope,
-    from,
-    to,
+    from: frozenFrom,
+    to: frozenTo,
     action,
     content,
     targetsBot,
     isSelfPoke,
-  };
+  });
 }
 
 /** 快速判断入站消息是否为「戳机器人自己」的 QQ 戳一戳事件 */
@@ -190,8 +204,8 @@ export function isNudgeTargetingBot(msg: unknown): boolean {
 export function formatNudgeHistoryPrefix(text: string, msg: unknown): string {
   const n = extractQqNudge(msg);
   if (!n) return text;
-  const body = (text || n.content).trim();
-  if (!body) return `[戳一戳] ${n.content}`;
+  const body = String(text ?? '').trim();
+  if (!body) return '[戳一戳]';
   if (body.startsWith('[戳一戳]')) return body;
   return `[戳一戳] ${body}`;
 }
