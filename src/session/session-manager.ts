@@ -1669,6 +1669,236 @@ export class SessionManager {
     }
   }
 
+  /** 该聊天是否已有在册或已持久化映射过的会话（用于判定话题是否为首次建档，以及话题根引用去重） */
+  hasKnownSession(scope: ChatScope, peerId: string): boolean {
+    const key = this.sessionKey(scope, peerId);
+    if (this.sessions.has(key)) return true;
+    return Boolean(this.modelResolver.getSessionId(key));
+  }
+
+  /** 查找新话题对应的父聊天会话（严格只读，绝不跨账号、不打断/不归档父会话） */
+  private resolveThreadForkParent(
+    scope: ChatScope,
+    peerId: string,
+    replyTarget?: ReplyTarget,
+  ): { parentKey: string; parentSessionId: string; parentAgent?: DshAgent } | undefined {
+    const pref = replyTarget?.platformRef && typeof replyTarget.platformRef === 'object'
+      ? (replyTarget.platformRef as Record<string, unknown>)
+      : undefined;
+    const prefIsThread = Boolean(pref && (pref.isThread === true || pref.chatType === 'thread'));
+    let parentPeerId = pref && typeof pref.parentPeerId === 'string' && pref.parentPeerId.trim()
+      ? pref.parentPeerId.trim()
+      : undefined;
+    if (!parentPeerId) {
+      const persisted = this.lookupKnownThreadParent(scope, peerId);
+      if (persisted.isThread && persisted.parentPeerId) {
+        parentPeerId = persisted.parentPeerId;
+      }
+    }
+    if (!prefIsThread && !parentPeerId) return undefined;
+    if (!parentPeerId || parentPeerId === peerId) return undefined;
+
+    const explicitParentScope = pref?.parentScope === 'c2c' || pref?.parentScope === 'group'
+      ? (pref.parentScope as ChatScope)
+      : undefined;
+    const candidateScopes: ChatScope[] = explicitParentScope
+      ? [explicitParentScope]
+      : ['group', 'c2c'];
+
+    for (const candScope of candidateScopes) {
+      const candKey = this.sessionKey(candScope, parentPeerId);
+      const liveRec = this.sessions.get(candKey);
+      if (liveRec?.sessionId) {
+        return {
+          parentKey: candKey,
+          parentSessionId: String(liveRec.sessionId),
+          parentAgent: liveRec.agent,
+        };
+      }
+      const persistedSid = this.modelResolver.getSessionId(candKey);
+      if (persistedSid) {
+        return {
+          parentKey: candKey,
+          parentSessionId: persistedSid,
+          parentAgent: this.agents.get(persistedSid),
+        };
+      }
+      const detSid = this.currentSessionId(candKey);
+      const liveHostAgent = detSid ? this.agents.get(detSid) : undefined;
+      if (liveHostAgent) {
+        return {
+          parentKey: candKey,
+          parentSessionId: detSid,
+          parentAgent: liveHostAgent,
+        };
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * 首次为话题创建独立会话时，尝试从父聊天会话 fork 历史上下文（参考 `forkCurrentSession` 安全边界）：
+   * - 仅在父会话存在至少 1 个已落盘完成回合时分叉（`latestCompletedPrefixBoundary`）；
+   * - 省略 `parentSession`（避免被 `deep-ptc` 等插件误判成子 Agent）；
+   * - 全程严格只读父会话（绝不取消、释放或归档父会话）；
+   * - 任何异常、无历史或并发换代均平滑返回 `undefined` 交由上层回退普通新建。
+   */
+  private async tryForkThreadFromParent(params: {
+    targetKey: string;
+    childId: SessionId;
+    parent: { parentKey: string; parentSessionId: string; parentAgent?: DshAgent };
+    baseComposed: { agentPreset?: string; setup?: (agentCtx: Context) => void | Promise<void> };
+    route: ModelRoute | undefined;
+    slimPlan: Parameters<SessionManager['gateSetup']>[1];
+    captureSetup: (
+      baseSetup: ((agentCtx: Context) => void | Promise<void>) | undefined,
+      slim: Parameters<SessionManager['gateSetup']>[1],
+    ) => ((agentCtx: Context) => void | Promise<void>) | undefined;
+    resetLocalSetupCtx: () => void;
+    wantCwd: string;
+    entryEpoch: number;
+  }): Promise<{
+    handle: DshAgentHandle;
+    agentPreset?: string;
+    inheritedParentPreset?: string;
+  } | undefined> {
+    const {
+      targetKey,
+      childId,
+      parent,
+      baseComposed,
+      route,
+      slimPlan,
+      captureSetup,
+      resetLocalSetupCtx,
+      wantCwd,
+      entryEpoch,
+    } = params;
+    const isStale = () => this.disposed || (this.sessionEpoch.get(targetKey) ?? 0) !== entryEpoch;
+
+    const sessionQuery = (() => {
+      try {
+        return this.ctx.get('sessionQuery') as {
+          observeSession?: (
+            id: string,
+            options?: { projectionMode?: 'all' | 'none' },
+          ) => Promise<{
+            events?: readonly { seq?: number; type?: string; surfaceOp?: string }[];
+            persistedEventCount?: number;
+            data?: {
+              persistedEventCount?: number;
+              fork?: (cid: string, opts: { at: number; meta?: Record<string, unknown> }) => Promise<unknown>;
+            };
+            [Symbol.dispose]?: () => void;
+          }>;
+        } | undefined;
+      } catch {
+        return undefined;
+      }
+    })();
+    if (typeof sessionQuery?.observeSession !== 'function' || typeof this.agents.createFromData !== 'function') {
+      return undefined;
+    }
+
+    try {
+      // 若父会话在线且宿主支持 flush，先尽力刷盘确保刚回复完的最新一轮也被纳入分叉前缀
+      const flushable = this.getSessionsService() as unknown as { flush?: (s: unknown) => Promise<void> } | undefined;
+      if (parent.parentAgent && typeof flushable?.flush === 'function') {
+        await flushable.flush(parent.parentAgent.session).catch((err: unknown) => {
+          this.logger.debug?.(`thread-fork: flush(parent) 失败（继续 observe）: ${err instanceof Error ? err.message : String(err)}`);
+        });
+      }
+      if (isStale()) return undefined;
+
+      // 若父会话配置过独立 /preset 覆盖而本话题尚未配置覆盖，继承父会话人格
+      let forkComposed = baseComposed;
+      let inheritedParentPreset: string | undefined;
+      const ownPresetOverride = this.modelResolver.getSessionPreset(targetKey);
+      const parentPresetOverride = !ownPresetOverride ? this.modelResolver.getSessionPreset(parent.parentKey) : undefined;
+      if (parentPresetOverride && parentPresetOverride !== baseComposed.agentPreset) {
+        forkComposed = await this.composePreset(parentPresetOverride);
+        inheritedParentPreset = parentPresetOverride;
+        if (isStale()) return undefined;
+      }
+
+      const observed = await sessionQuery.observeSession(parent.parentSessionId, { projectionMode: 'none' });
+      try {
+        if (isStale()) return undefined;
+        const rawPersisted = Number.isFinite(observed.persistedEventCount)
+          ? observed.persistedEventCount
+          : (Number.isFinite(observed.data?.persistedEventCount) ? observed.data?.persistedEventCount : undefined);
+        const persistedCount = rawPersisted !== undefined ? Math.max(0, Math.floor(rawPersisted)) : undefined;
+        const persistedEvents = persistedCount !== undefined
+          ? observed.events?.slice(0, persistedCount)
+          : observed.events;
+        const boundary = latestCompletedPrefixBoundary(persistedEvents);
+        if (boundary === undefined || typeof observed.data?.fork !== 'function') {
+          this.logger.debug?.(
+            `thread-fork: 父会话尚无已完成回合或不支持 data.fork，回退空白新建: key=${targetKey} parent=${parent.parentSessionId}`,
+          );
+          return undefined;
+        }
+
+        const childData = await observed.data.fork(childId, {
+          at: boundary,
+          meta: {
+            cwd: wantCwd,
+            ...(forkComposed.agentPreset ? { agentPreset: forkComposed.agentPreset } : {}),
+          },
+        });
+        const disposeChildData = () => {
+          try {
+            const disposable = childData as { [Symbol.dispose]?: () => void; dispose?: () => void } | undefined;
+            if (typeof disposable?.[Symbol.dispose] === 'function') disposable[Symbol.dispose]!();
+            else disposable?.dispose?.();
+          } catch { /* ignore */ }
+        };
+        if (isStale()) {
+          disposeChildData();
+          return undefined;
+        }
+
+        let created: DshAgentHandle;
+        try {
+          resetLocalSetupCtx();
+          created = await this.agents.createFromData(childData, {
+            ...(route ? { agentOptions: this.toAgentOptions(route) } : {}),
+            ...(forkComposed.setup ? { setup: captureSetup(forkComposed.setup, slimPlan) } : {}),
+          });
+        } catch (createErr) {
+          disposeChildData();
+          throw createErr;
+        }
+
+        if (isStale()) {
+          try { created.agent.cancel({ kind: 'user' }); } catch { /* ignore */ }
+          try { await created.dispose(); } catch { /* ignore */ }
+          return undefined;
+        }
+
+        this.applyModelRoute(created.agent, route, 'fork-thread');
+        if (slimPlan && forkComposed.setup && !this.lockSlimSession(childId, slimPlan, forkComposed.agentPreset ?? '')) {
+          this.rollbackSlim(created.agent);
+        }
+        this.logger.info(
+          `created new thread session (forked from parent=${parent.parentSessionId} @ ${boundary}): key=${targetKey} sessionId=${childId} preset=${forkComposed.agentPreset ?? 'none'}`,
+        );
+        return {
+          handle: created,
+          agentPreset: forkComposed.agentPreset,
+          inheritedParentPreset,
+        };
+      } finally {
+        try { observed[Symbol.dispose]?.(); } catch { /* ignore */ }
+      }
+    } catch (err) {
+      this.logger.warn(
+        `thread-fork 失败（回退空白新建）: key=${targetKey} parent=${parent.parentSessionId} err=${err instanceof Error ? err.message : String(err)}`,
+      );
+      return undefined;
+    }
+  }
+
   /** 获取或恢复或创建会话（get → resume → create） */
   async getOrCreate(
     scope: ChatScope,
@@ -1811,6 +2041,7 @@ export class SessionManager {
     // ★ 2026-11-15：轮换前先把**旧 sessionId**记下来 —— 新档**建成功后**才归档它
     //   （CodeRabbit：原来在这里就归档，若后面 resume/create 全失败、startNewSession 返回 failed，
     //     旧档已经被藏起来了，而实际上没有任何新档取代它 ⇒ 得等创建成功再归档）
+    const hadPersistedMapping = Boolean(this.modelResolver.getSessionId(key));
     const preRotate = String(this.currentSessionId(key) ?? '');
     if (opts?.forceNew) {
       const rotated = SessionId(randomUUID());
@@ -1834,6 +2065,7 @@ export class SessionManager {
     let agent: DshAgent;
     let handle: DshAgentHandle | undefined;
     let agentPreset: string | undefined;
+    let inheritedParentPreset: string | undefined;
     let createdInWantCwd = false;
     // 每次 getOrCreate 调用私有的 setup ctx 捕获，避免并发建会话交错写坏实例级共享字段（CWE-362）
     let localSetupCtx: Context | undefined;
@@ -1891,54 +2123,93 @@ export class SessionManager {
         //   改为：① 先把 resume 错误 warn 出来；② create 撞 already exists 时轮换 sessionId 再试一次。
         const resumeMsg = resumeErr instanceof Error ? resumeErr.message : String(resumeErr);
         this.logger.warn(`resume 失败(改走 create): key=${key} sessionId=${sessionId} err=${resumeMsg}`);
-        try {
-          localSetupCtx = undefined;
-          const created = await this.agents.create({
-            sessionId,
-            meta: {
-              cwd: absCwdOf(this.config.cwd) || process.cwd(),
-              ...(agentPreset ? { agentPreset } : {}),
-            },
-            ...(route ? { agentOptions: this.toAgentOptions(route) } : {}),
-            ...(composed.setup ? { setup: captureSetup(composed.setup, slimPlan) } : {}),
-          });
-          agent = created.agent;
-          // ★ 2026-11-27：agentOptions 之外再显式写一次强度（新宿主按 agent.model.select 走每轮下发）
-          this.applyModelRoute(agent, route, 'create-effort');
-          handle = created;
+
+        // 新话题首次建档（非 /new forceNew 且此前从未落盘过本话题映射）优先从父聊天会话 fork 历史上下文
+        const threadForkParent = (!opts?.forceNew && !hadPersistedMapping)
+          ? this.resolveThreadForkParent(scope, peerId, replyTarget)
+          : undefined;
+        const forkedThread = threadForkParent
+          ? await this.tryForkThreadFromParent({
+              targetKey: key,
+              childId: sessionId,
+              parent: threadForkParent,
+              baseComposed: composed,
+              route,
+              slimPlan,
+              captureSetup,
+              resetLocalSetupCtx: () => { localSetupCtx = undefined; },
+              wantCwd,
+              entryEpoch,
+            })
+          : undefined;
+
+        if (forkedThread) {
+          agent = forkedThread.handle.agent;
+          handle = forkedThread.handle;
+          agentPreset = forkedThread.agentPreset;
+          inheritedParentPreset = forkedThread.inheritedParentPreset;
           createdInWantCwd = true;
-          this.logger.info(`created new session: key=${key} preset=${agentPreset ?? 'none'}`);
-          // 需求 A · POC：新建会话建档（开关开着才有意义）
-          if (slimPlan && composed.setup && !this.lockSlimSession(sessionId, slimPlan, composed.agentPreset ?? '')) this.rollbackSlim(created.agent);
-          // 记录配置指纹(create 用当前 cwd/preset; 下次配置变更据此弃旧开新)
-          try { this.modelResolver.setSessionCfg(key, { cwd: wantCwd }); } catch { /* ignore */ }
-        } catch (createErr) {
-          const createMsg = createErr instanceof Error ? createErr.message : String(createErr);
-          // create 撞上"该 id 已存在" → 轮换一个新 id 重试一次（旧档文件原样保留，消息不再丢）
-          if (!/already exists/i.test(createMsg)) throw createErr;
-          const rotated = SessionId(randomUUID());
-          this.logger.warn(`create 撞已存在 → 轮换 sessionId 重试: ${sessionId} → ${rotated}`);
-          // ★ 2026-12-17（CodeRabbit Major）：冲突轮换出的 ID 暂存在本次调用的局部变量 sessionId 中，
-          //   **禁止**在代次检查前写入 modelResolver.setSessionId —— 否则并发的延迟 fresh 切模型
-          //   已确认的新会话 ID F 会被过期恢复覆写丢失！代次检查通过后会在提交处统一发布。
-          sessionId = rotated;
-          localSetupCtx = undefined;
-          const created2 = await this.agents.create({
-            sessionId: rotated,
-            meta: {
-              cwd: absCwdOf(this.config.cwd) || process.cwd(),
-              ...(agentPreset ? { agentPreset } : {}),
-            },
-            ...(route ? { agentOptions: this.toAgentOptions(route) } : {}),
-            ...(composed.setup ? { setup: captureSetup(composed.setup, slimPlan) } : {}),
-          });
-          agent = created2.agent;
-          this.applyModelRoute(agent, route, 'create-effort');
-          handle = created2;
-          createdInWantCwd = true;
-          this.logger.info(`created new session(轮换后): key=${key} sessionId=${rotated} preset=${agentPreset ?? 'none'}`);
-          // 需求 A · POC：新建会话建档（轮换后的 id）
-          if (slimPlan && composed.setup && !this.lockSlimSession(rotated, slimPlan, composed.agentPreset ?? '')) this.rollbackSlim(created2.agent);
+        } else {
+          if (this.disposed) {
+            throw new Error(`getOrCreate: SessionManager 已卸载，拒绝创建会话 key=${key}`);
+          }
+          if ((this.sessionEpoch.get(key) ?? 0) !== entryEpoch) {
+            const latestRec = this.sessions.get(key);
+            if (latestRec && opts?.forceNew !== true) {
+              latestRec.replyTarget = replyTarget;
+              latestRec.lastActivity = Date.now();
+              return latestRec;
+            }
+          }
+          try {
+            localSetupCtx = undefined;
+            const created = await this.agents.create({
+              sessionId,
+              meta: {
+                cwd: absCwdOf(this.config.cwd) || process.cwd(),
+                ...(agentPreset ? { agentPreset } : {}),
+              },
+              ...(route ? { agentOptions: this.toAgentOptions(route) } : {}),
+              ...(composed.setup ? { setup: captureSetup(composed.setup, slimPlan) } : {}),
+            });
+            agent = created.agent;
+            // ★ 2026-11-27：agentOptions 之外再显式写一次强度（新宿主按 agent.model.select 走每轮下发）
+            this.applyModelRoute(agent, route, 'create-effort');
+            handle = created;
+            createdInWantCwd = true;
+            this.logger.info(`created new session: key=${key} preset=${agentPreset ?? 'none'}`);
+            // 需求 A · POC：新建会话建档（开关开着才有意义）
+            if (slimPlan && composed.setup && !this.lockSlimSession(sessionId, slimPlan, composed.agentPreset ?? '')) this.rollbackSlim(created.agent);
+            // 记录配置指纹(create 用当前 cwd/preset; 下次配置变更据此弃旧开新)
+            try { this.modelResolver.setSessionCfg(key, { cwd: wantCwd }); } catch { /* ignore */ }
+          } catch (createErr) {
+            const createMsg = createErr instanceof Error ? createErr.message : String(createErr);
+            // create 撞上"该 id 已存在" → 轮换一个新 id 重试一次（旧档文件原样保留，消息不再丢）
+            if (!/already exists/i.test(createMsg)) throw createErr;
+            const rotated = SessionId(randomUUID());
+            this.logger.warn(`create 撞已存在 → 轮换 sessionId 重试: ${sessionId} → ${rotated}`);
+            // ★ 2026-12-17（CodeRabbit Major）：冲突轮换出的 ID 暂存在本次调用的局部变量 sessionId 中，
+            //   **禁止**在代次检查前写入 modelResolver.setSessionId —— 否则并发的延迟 fresh 切模型
+            //   已确认的新会话 ID F 会被过期恢复覆写丢失！代次检查通过后会在提交处统一发布。
+            sessionId = rotated;
+            localSetupCtx = undefined;
+            const created2 = await this.agents.create({
+              sessionId: rotated,
+              meta: {
+                cwd: absCwdOf(this.config.cwd) || process.cwd(),
+                ...(agentPreset ? { agentPreset } : {}),
+              },
+              ...(route ? { agentOptions: this.toAgentOptions(route) } : {}),
+              ...(composed.setup ? { setup: captureSetup(composed.setup, slimPlan) } : {}),
+            });
+            agent = created2.agent;
+            this.applyModelRoute(agent, route, 'create-effort');
+            handle = created2;
+            createdInWantCwd = true;
+            this.logger.info(`created new session(轮换后): key=${key} sessionId=${rotated} preset=${agentPreset ?? 'none'}`);
+            // 需求 A · POC：新建会话建档（轮换后的 id）
+            if (slimPlan && composed.setup && !this.lockSlimSession(rotated, slimPlan, composed.agentPreset ?? '')) this.rollbackSlim(created2.agent);
+          }
         }
       }
     }
@@ -2061,6 +2332,9 @@ export class SessionManager {
     try {
       if (this.modelResolver.getSessionId(key) !== sessionId) {
         this.modelResolver.setSessionId(key, sessionId);
+      }
+      if (inheritedParentPreset && !this.modelResolver.getSessionPreset(key)) {
+        this.modelResolver.setSessionPreset(key, inheritedParentPreset);
       }
       // 仅在本次确按 wantCwd 新建了会话、或此前从未记录过 cwd 指纹时写入 wantCwd，
       // 避免给 resume 出来的旧目录会话错误盖上新 cwd 指纹。

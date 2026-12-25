@@ -517,6 +517,8 @@ export interface OfficialPlatformRef {
   parentChatKey?: string;
   /** 话题所属父群/父频道的裸平台 ID（用于权限/群规/名称/冷却继承） */
   parentPeerId?: string;
+  /** 话题所属父聊天的 ChatScope（`c2c` 私聊或 `group` 群聊，用于首次开话题时精准查找父会话并 fork 上下文） */
+  parentScope?: ChatScope;
   /** 话题所属父群已解析名称（用于 `[当前会话]` 标注） */
   parentChatName?: string;
   rootMessageKey?: string;
@@ -540,6 +542,8 @@ export interface InboundEnvelope {
   parentChatKey?: string;
   /** 话题所属父群裸 ID（如 `oc_xxx`） */
   parentPeerId?: string;
+  /** 话题所属父聊天的 ChatScope（`c2c` 私聊或 `group` 群聊） */
+  parentScope?: ChatScope;
   /** 话题锚定根消息 key（如 `lark:cli_xxx|om_xxx`） */
   rootMessageKey?: string;
   messageId: string;

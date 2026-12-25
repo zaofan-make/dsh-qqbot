@@ -60,6 +60,7 @@ import {
   formatPendingSilentLine,
 } from '../features/pending-silent.js';
 import { canReadOfficialMedia, materializeOfficialMedia } from './media.js';
+import { extractChatIdFromKey } from './envelope.js';
 import { createOfficialNameResolver } from './name-resolver.js';
 import { rememberGroupName, rememberUserName } from '../features/session-kind.js';
 import type { OfficialImSender } from './sender.js';
@@ -151,6 +152,8 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
   const pLabel = getOfficialPlatformProfile(platform).displayName;
   const cleanupFns: Array<() => void> = [];
   const lastDispatchAt = new Map<string, number>();
+  /** 话题根引用去重集合：飞书楼中楼每条发言都会自动附带 parent_id=root_id，仅首条保留 [引] 其余剥离（有界 500 条） */
+  const shownThreadRootQuotes = new Set<string>();
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const cmdList: any[] = [];
@@ -437,6 +440,26 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
     let stopReason: string | undefined;
     const origStrippedText = stripLeadingMentions(env.text);
 
+    // 飞书等平台的话题（楼中楼）每条普通消息都会自动附带 parent_id = root_id，
+    // 若不加过滤会导致每句话都重复挂出同一条根消息的 [引] 并挤爆 quote_view 缓存：
+    // - 话题首条有效消息保留一次根引用（帮 AI 锚定分叉点）；
+    // - 同一话题后续消息（含重启后已有会话的话题）若 quote 仍指向 rootMessageKey 则自动剥离；
+    // - 若引用了话题内其他不同消息（quote.key !== rootMessageKey），原样保留！
+    const quoteRefKey = env.quote?.key;
+    const isThreadRootQuote = Boolean(
+      env.isThread
+      && env.rootMessageKey
+      && quoteRefKey
+      && (quoteRefKey === env.rootMessageKey
+        || extractChatIdFromKey(quoteRefKey) === extractChatIdFromKey(env.rootMessageKey)),
+    );
+    const threadRootQuoteScopeKey = isThreadRootQuote ? `${sessionKey}|${env.rootMessageKey}` : '';
+    const suppressThreadRootQuote = isThreadRootQuote && (
+      shownThreadRootQuotes.has(threadRootQuoteScopeKey)
+      || manager.hasKnownSession(env.scope, env.peerId)
+    );
+    const effectiveQuote = suppressThreadRootQuote ? undefined : env.quote;
+
     const mCtx = {
       message: {
         rawEventType: env.scope === 'group'
@@ -467,12 +490,12 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
         mention: { wasMentioned: env.wasMentioned },
         // 只读按实例缓存查名：供 @昵称 替换与主人撞名检测兜底，绝不污染 group-members.jsonl 发言台账
         nameLookup: (id: string) => nameResolver.lookupUserName(id),
-        ...(env.quote ? {
+        ...(effectiveQuote ? {
           quote: {
-            refKey: env.quote.key,
-            text: env.quote.text,
-            senderId: env.quote.senderId,
-            senderName: env.quote.senderName,
+            refKey: effectiveQuote.key,
+            text: effectiveQuote.text,
+            senderId: effectiveQuote.senderId,
+            senderName: effectiveQuote.senderName,
           },
         } : {}),
         ...(downloadedFiles.length > 0 ? { downloadedFiles } : {}),
@@ -1020,6 +1043,13 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
     ];
 
     await runMiddlewareChain(chain, mCtx);
+    if (isThreadRootQuote && !suppressThreadRootQuote && state.committed) {
+      if (shownThreadRootQuotes.size >= 500 && !shownThreadRootQuotes.has(threadRootQuoteScopeKey)) {
+        const oldest = shownThreadRootQuotes.values().next().value;
+        if (oldest !== undefined) shownThreadRootQuotes.delete(oldest);
+      }
+      shownThreadRootQuotes.add(threadRootQuoteScopeKey);
+    }
     return outcome;
   };
 
@@ -1045,6 +1075,7 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
         try { fn(); } catch { /* ignore */ }
       }
       lastDispatchAt.clear();
+      shownThreadRootQuotes.clear();
     },
   };
 }
