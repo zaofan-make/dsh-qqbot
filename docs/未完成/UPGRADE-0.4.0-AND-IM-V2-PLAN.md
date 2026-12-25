@@ -160,7 +160,7 @@
 - [x] **`gain_qq_tools` 跨重启持久化 + 列表状态与参数提示（PR #171，`473be789`）** + **官方 IM `BotplayController` 全接线与跨平台点击人真名解析（`46501447` / `e04d2f05`）**
 - [x] **Phase 2 · PR-2.1-Clean（PR #172，`76e101b2`）**：声明 `engines.dsh: >=0.4.0-alpha.1`，清理 `0.2`/`0.3` 历史兼容层，并同步 `0.4.0-alpha.1` `send_message` 契约与工具快照
 - [x] **Phase 2 · PR-C2（PR #173，`a85f0165`）**：两阶段持久化投递日志 `delivery-journal`（确定性 `qqbot-<sha256>` ID、Cordis `.get()` 服务查找、`ctx.sessions.flush`、`sessionPersistence` 查重、2 分钟防诈尸 TTL、跨账号隔离与访问策略校验）
-- [x] **Phase 2 · PR-D（Thread-as-Chat 话题线程 + `im/reaction` 表情回应）**：支持 `isolated` 话题会话与父群 4 链继承（准入/群规/贴纸禁群/冷却、父群成员与群名解析、`known-chats.jsonl` `isThread` 排除出预热配额、`[当前会话]` 话题标注 + `openThreadChat()`），以及 `im/reaction` 能力探测、安全过滤、扩展被动透传（`IM_REACTION`）与默认关闭的主人 ❌ 中断手势
+- [x] **Phase 2 · PR-D（PR #174，`9cb76d09` · Thread-as-Chat 话题线程 + `im/reaction` 表情回应）**：支持 `isolated` 话题会话与父群 4 链继承（准入/群规/贴纸禁群/防抖与管线父群冷却+令牌回滚、父群成员与群名解析、`known-chats.jsonl` `isThread` 缓存兜底与排除预热配额、`[当前会话]` 话题标注 + `openThreadChat()`），以及 `im/reaction` 能力探测、安全过滤、扩展被动透传（`IM_REACTION`）与默认关闭的主人 ❌ 中断手势（流式 `onOpen` + `turnSeq` 严格回合绑定）
 - [ ] **Phase 2 · PR-E（`im/select` / `im/check` / 飞书 `<form>` 多选提问卡 + 流式续写）→ 发版 `@zaofan/dsh-qqbot@2.1.0`**（进行中）
 
 ### 附：DSH `v0.4.0-alpha.1` 实机验证记录（2026-12-24）

@@ -6461,3 +6461,34 @@ getAll(scope) {
 | 非 QQ 会话重启后 `gain_qq_tools` 已领工具消失或 `list` 标 `[待生效]` | 检查 `~/.dsh/qqbot-settings/<profile>/ext-grants.json` 是否存在且 JSON 结构完好（`{ version: 1, sessions: {...} }`），并确认对应 QQ 实例已勾选 `extMetaTool` |
 | 升级 DSH `0.4.0` 后官方 IM 报 `im_sessions: stored version 1 is not accepted by version 2` | 官方实验插件 schema 升级未带迁移；备份移走 `~/.dsh/storages/im_sessions.json` 后重启即可自动重建 v2（`im_connector.json` 机器人凭据不受影响） |
 | 升级 DSH `0.4.0` 后自定义预设全部标红 `workflow-ptc / tool-workflow / tool-ralph: never started` | 0.4.0 已移除 workflow/ralph 组件；清理 `cordis.patch.yml` 对应预设里的 `isolate: workflowEngine: true` 及这 3 个退役插件条目后重启 |
+
+---
+
+## §57 Phase 2（`2.1.0` · 仅支持 DSH `0.4.0+`）：兼容瘦身、两阶段投递日志与话题线程 / 表情回应（PR #172–#174，2026-12-25）
+
+> 自 `2.1.0` 起 `package.json` 明确声明 `engines.dsh: ">=0.4.0-alpha.1"`，停止兼容 `0.2.2` / `0.3.x`（旧宿主停留在 `v2.0.2` LTS）。以下均为 PR #172 / #173 / #174 多轮实核与复审沉淀的硬不变量，改相关模块前必读。
+
+### 57.1 0.2/0.3 历史兼容层清理与工具契约同步（PR #172，`76e101b2`）
+- **删除的旧壳**：`workspace-attach.ts` 移除 `registry.state` / `setState` / `global.set` 内部 hack（纯走 `unarchiveSession` / `archiveSession`）；`settings-host.js` 移除 `hit.record.path` 旧分支；`tool-visibility.ts` 移除 `0.2.2` `register(tool, { when })` 分支；`session-manager.ts` 移除 `0.2` 旧 fork/resume 兜底；`im-bridge/` 移除 Satori v3 旧字段。
+- **0.4.0 工具契约对齐**：同步更新 `src/slim/` 的宿主工具快照，适配 DSH `0.4.0` `send_message` 的 `target` 参数契约。
+
+### 57.2 两阶段持久化投递日志（`delivery-journal.ts`，PR #173，`a85f0165`）
+- **两阶段流程与确定性 ID**：入站真正派发 `followup` 前先写 JSONL `intent` 行（`<dataRoot>/.qqbot/delivery-journal.jsonl`，新建与压实均设 `0o600` 权限，按增量 `appendsSinceCompact` 压实而非每次入站全量重写）；派发时通过 `withDeterministicMessageId(createUserMessage(...), 'qqbot-' + sha256(sessionId|deliveryId).slice(0,32))` 固定消息 ID（注意：`createUserMessage()` 默认会生成随机 `randomUUID()` 覆盖传入的 `id`，必须在构造后显式覆写）；待 `ctx.sessions.flush(sessionId)` 确认刷盘后写 `settled: delivered`。
+- **5 条必守红线**：
+  1. **Cordis 服务查找必须走 `.get()`**：`resolveHostService()` 优先 `root?.get?.('sessions')` / `ctx?.get?.('sessions')`（及 `'sessionPersistence'`），切忌裸属性访问（未声明 `inject` 的作用域下会静默返回 `undefined`）；真实 Cordis 宿主下 `sessionPersistence` 缺失（`unsupported`）或活会话 `preFlush` 失败/超时必须 fail-closed 保留 `pending`，绝不盲目重放造成双发。
+  2. **2 分钟防诈尸 TTL 与崩溃残尾隔离**：重启恢复强制 `maxAgeMs = 120_000`（超 2 分钟标 `dropped` 绝不诈尸）；`ensureLoaded()` 区分 `ENOENT` 与真实读盘异常（读错保持 `loaded = false` 并禁止 `compact()` 覆写原盘），并检测无末尾 `\n` 的崩溃残尾自动设 `needsLeadingNewline`。
+  3. **多账号归属隔离 & 实时访问复核**：共用 `dataRoot` 下 `recoverPendingDeliveries()` 与 `pruneExpiredPending()` 顶部均先做 `ownsEntry`（`this.sessionKey(e.scope, e.peerId) === e.sessionKey`）过滤；恢复前及最终同步提交段复核实时访问策略（含话题父群继承）与 `outboundMode === 'nothink'`。
+  4. **禁止入账与重复早退保护**：指令面板配置回合（`panelTurnAuthorized`）与普通官方按钮不写入通用投递日志；`inbound.ts` 重复消息早退必须在改写回合态之前触发，且早退分支绝不可调用 `_commitPendingSilent()`（否则会吞掉新攒的静默摘要）。
+  5. **重放安全**：重启重放剥离图片 base64 与旧 `referrer`，绝不授予 `panelTurnAuthorized`，忙回合下不覆写 `turnOrigin` 保住 `webTurnSilent`。
+
+### 57.3 Thread-as-Chat 话题隔离（`isolated`）与 `im/reaction` 表情回应（PR #174，`9cb76d09`）
+- **话题仅支持 `isolated` 模式（不做 `parent` 共享模式）**：信封 `fromImMessageEvent` / `fromSatoriSession` 提取 `isThread`、`parentChatKey`、`parentPeerId`、`rootMessageKey`；`OfficialImSender.openThreadChat(parentTarget, rootMessageId)` 封装 `ctx.im.threadChat()`，明确拒绝私聊（`c2c` / `direct`）与嵌套子话题，创建成功后写入 `peerContexts`。
+- **4 条父群继承链与已踩坑定案**：
+  1. **防抖与管线父群冷却 + 令牌回滚**：`debounce.ts`（开启防抖为生产默认！）与 `pipeline.ts` 均以 `parentPeerId || gid` 为群冷却键；共享冷却桶全部经 `reserveCooldownSlot(bucket, key, now)` 预占并带单调 token 校验，话题 A 低分回滚绝不抹除话题 B 刚写入的父群冷却；且 `debounce.ts` 在进入 `runPeerFlushSerial` 取得执行权后二次复查 `cooldownAt.get(groupCooldownKey)`，命中冷却放回等待窗延后重试，消除兄弟话题同毫秒 TOCTOU。
+  2. **持久化台账三层兜底 & 防穿透**：`warm-sessions.ts` 提供按 `(mtimeMs, size)` 缓存的 `loadKnownThreadParents(dataRoot, stickerDir)`，**命中首个实际存在的 `known-chats.jsonl` 即返回**（含 0 条话题也绝不穿透读旧默认目录），默认将 `isThread: true` 排除出 12 个启动预热配额；`src/index.ts` `scheduleWarmup` 原样透传 `stickerDir`（不 `.trim()` 破坏带尾空格路径）；`SessionManager`（`applyThreadMeta` / `pre-step` 群守则与 `session-kind` / `recoverPendingDeliveries`）、`ClaimedBotRuntime.triggerPendingDeliveryRecovery` 与 `OfficialImSender.sendMedia` 统一走 `platformRef → peerContexts → known-chats.jsonl` 三层兜底，Web 恢复或 `peerContexts` 过期后仍完整继承父群守则与 `bannedGroups`。
+  3. **`sendMedia` 真实目的地贴纸闸门 & `file://` 规范化**：`sendMedia` 先将 `source.localPath` 或 `source.url` 中的 `file://` URL 经 `fileURLToPath` 还原为本地路径，再通过 `resolveSendTarget` 解析真实投递 `destPeerId`，按真实目的地查可信父群校验 `StickerGate` 并同步复核调用方额外声明的 `target`/`parentPeerId`（任一命中 `bannedGroups` 即拒，彻底封堵伪造目标与 `file://` 绕过）。
+  4. **父群成员与群名解析**：`OfficialNameResolver` 拉取 `im.members` / `getChat` 时统一用 `parentChatKey` / `parentPeerId`（绝不用子话题 `omt_xxx`）。
+- **`im/reaction` 安全过滤、被动透传与可选中断手势**：
+  - `ChannelCapabilities` 新增 `reactions` 与 `threads`（非飞书平台仅在探测到 `bot.addReaction`/`removeReaction` 时为 `true`）；`hook.ts` 仅接管已认领机器人，零干扰未认领机器人。
+  - 入口过滤自身回应（`user.self` / `selfId`）、`eventId` 去重、强制 `isAccessAllowed`（含话题父群继承），默认仅向 `gwEventScope`（`appId` 统一取 `botConfig.appId ?? selfId`）被动派发 `IM_REACTION` 扩展事件，**零 AI 唤醒、零 Token 消耗**。
+  - 可选 `reactionStopGesture`（默认 `false`）：仅在 `added` + 中断表情（`❌` / `CROSSMARK` / `🛑` 等）+ 在册主人 + `record.turnDispatched === true`（排除 `turnActive` 预占位）+ 3s 防抖时生效；通过 `SessionRecord.turnSeq` + `OfficialImSender` 的 `beginTurnMessageTrack`（发送前同步固定 `(rec, turnSeq)`，`openStream` 接入 DSH 0.4.0 原生 `onOpen(handle)` 首帧即登记，遍历 `handle.parts` / `handle.ids` 全部分片 ID）严格绑定本回合消息 ID，中断提示自身带 `skipTurnTrack: true`；`currentTurnMessageIds` 仅在 `turn/end`、完整 `resetTurnState` 与新回合 `markTurnDispatched(refresh: true)` 时递增 `turnSeq` 并清空，`healStuckTurn` 保活时不误清。

@@ -1338,6 +1338,22 @@ table.cards = table.cards.filter(c => !(c.toolName === TOOL && c.cardId === card
 
 再点第三次：因为查表未命中，插件 `return false`（不消费），**不会有任何反应** —— 这正是期望行为。
 
+### 7.5 跨平台卡片原地更新（飞书 / 多平台，PR #170+）
+
+在支持原地编辑卡片的官方 IM 平台（可通过 `env.channel.has('cardUpdate')` 判断，如飞书 Card 2.0），扩展无需反复发新消息刷屏：
+
+- **发卡并绑定别名**：`const res = await env.sendCard(markdown, keyboard, { cardId })` → 返回 `{ ok, cardHandle, messageId }`（`env.markdownCard` 在已登记 `cardId` 时也会自动绑定别名）；
+- **按句柄/别名/消息 ID 后台刷新**：`await env.updateCard(cardRef, nextMarkdown, nextKeyboard, { fallback: 'send' })`（`cardRef` 支持 `cardHandle` / `cardId` / `messageId`，仅同聊天内生效）；
+- **按钮回调内零记忆原地刷新**：在 `onInteraction(ctx, info)` 内直接调 `await ctx.updateCurrentCard(nextMarkdown, nextKeyboard)`，自动按被点击卡片的消息 ID 原地更新（不支持原地编辑的平台如 QQ 会按 `fallback: 'send'` 自动降级发新卡）。
+
+### 7.6 监听官方 IM 表情回应：`IM_REACTION`（DSH 0.4.0+ · PR #174）
+
+在 `hooks/*.mjs` 或具备统一能力包的扩展中，可通过 `caps.onGatewayEvent('IM_REACTION', (type, data) => ...)` 订阅官方 IM 的消息表情回应事件（先用 `caps.channel.has('reactions')` 探测渠道支持）：
+
+- 默认**纯被动透传、绝不自动唤醒 AI（零 Token 消耗）**；已自动过滤机器人自身回应、重复 `eventId` 与未通过访问控制的消息；
+- `data` 载荷包含：`action`（`'added' | 'removed'`）、`emoji`（如 `'THUMBSUP'` / `'❌'`）、`platform`、`satoriId`、`scope`、`peerId`、`chatKey`、`userId`、`userName?`、`messageId`、`messageKey`、`time`，若发生在话题线程中额外带 `isThread: true`、`parentPeerId`、`parentChatKey`、`rootMessageKey`。
+- 如需对特定表情主动插手，可在回调里按需调用 `caps.sendCard` / `caps.text` / `caps.appendWake`（自行做好节流与权限校验）。
+
 ---
 
 ## 8. 底层通道：封装之外还能怎么走（每条都有真实例子）
@@ -1582,6 +1598,8 @@ LLM 该主动调用才做事        → tools/
 
 ## 10. 变更记录（契约相关）
 
+- **2026-12-25（PR #174 · Thread-as-Chat 话题隔离与 `im/reaction` 表情回应）**：① `ctx.channel` / `env.channel` 新增能力位 `channel.has('reactions')` 与 `channel.has('threads')`；② 新增 `IM_REACTION` 网关事件（通过 `caps.onGatewayEvent('IM_REACTION', fn)` 订阅，默认纯被动零 AI 唤醒，携带 `action`/`emoji`/`userId`/`messageId` 及话题父群坐标）；③ 话题线程会话自动继承父群访问控制、群守则、贴纸禁群与群冷却，并在 `[当前会话]` 注入话题父群标注；`OfficialImSender` 新增 `openThreadChat(parentTarget, rootMessageId)` 封装 `ctx.im.threadChat()`。
+- **2026-12-24（PR #170 / #171 / #172 / #173 · 卡片原地更新、工具按需授权持久化、2.1.0 DSH 0.4.0+ 契约与投递日志）**：① 新增 `env.sendCard` / `env.updateCard` / 回调专用 `ctx.updateCurrentCard`（见 §7.5），在支持 `channel.has('cardUpdate')` 的平台原地翻页与终态定格，不支持的平台安全降级重发；② `gain_qq_tools` 领取/撤销状态跨重启持久化至 `~/.dsh/qqbot-settings/<profile>/ext-grants.json`（含多活作用域同步、`[已启用]`/`[待生效]` 列表与参数概要）；③ `2.1.0` 起最低宿主版本为 DSH `0.4.0-alpha.1`（示例工具 `session_create`/`sessions_list`/`会话列表` 适配 `WorkspaceEntity` v3 `environments.mainDirectory` 与 `w.accounts()`），并接入两阶段持久化投递日志 `delivery-journal`（2 分钟防诈尸 TTL）。
 - **2026-12-23（PR #164 · 官方 IM 交互按钮卡片与运行时渠道能力接口 `ctx.channel` / `env.channel`）**：① 所有扩展点（出站 `ctx.channel`、入站 `ctx.channel`、命令/工具/钩子统一能力包 `env.channel` / `caps.channel`）新增只读渠道信息与实时能力探测对象：支持按平台分支（`channel.platform` 如 `'qq'`/`'lark'`/`'telegram'`/`'discord'`、`channel.transport`、 `channel.isOfficialIm`）与按能力分支（`channel.has('buttonCallback' | 'buttonInputFill' | 'buttonConfirm' | 'buttonToast' | 'cardUpdate' | 'cardForm' | 'inlineKeyboard' | 'memberList' | ...)`、`channel.capabilities.buttonMode`、`channel.limits`）；官方 IM 通道在运行时直接读取已挂载 `im-core` 适配器的 `modes.elements` 与 `limits`，无需手工维护平台表，且**不覆盖**入站扩展既有的 `ctx.platform`；② 现有出站扩展通过 `ctx.setKeyboard(keyboard)` 挂载的 QQ 按钮对象在飞书等官方 IM 上自动翻译为原生卡片按钮（`action.type=0` 外链、`type=1/2` 服务端回调并自动合成入站消息唤醒 AI + 同步返回原生 Toast），并新增可选跨平台字段 `confirm: true | { title, text }`（飞书 Card 2.0 原生二次确认弹窗）与 `toast: string`（自定义点击轻提示，QQ 通道自动忽略零副作用）。
 - **2026-12-19（v1.15.9 · PR #157 · 出站扩展 v2 底座）**：① 新增一等公民出站装饰槽位 `ctx.setKeyboard(kb)` / `ctx.setSuggestPrompt(items)` 与只读 `ctx.decorations`（多扩展和平共存不需 `annihilate` 抢发，宿主 `sendDecorated` 在最终正文块合发并带被动优先降级与不确定网络错不重发）；② 支持可选 `export const order`（别名 `priority`，默认 `0`）稳定排序与 `export function dispose()` 先停派发、先清理后导入的生命周期（`.cjs` 与 CommonJS `.js` 同步清 `require.cache`，CJS 裸函数保留文件名，带 `dispose()` 或思考回调的退役扩展自动推进代次）；③ 补齐 `ctx.signal` / `ctx.deadlineMs`（8s 硬超时中止迟到改写与补发、不误杀已脱钩 `ctx.background()`、不计熔断）、`ctx.getConfig(defaults?)`（与 `ext-panel` 文件名同口径）、`ctx.sessionModel` 只读快照、`ctx.target.peerId` ↔ `targetId` 互通、以及 `ctx.silenced` 静默守卫（`webTurnSilent` / `gateSilenced` 仍放行 `turnEnd` 清理暂存但不耗被动配额）；④ `ext-panel`（按 `schema.secret: true` + 敏感键名）与 `ext-config`（按敏感键名）递归脱敏回显 `********`，写回自动核验保留原值并在配置缺失/损坏时 fail-closed 返回 409。
 - **2026-12-18（合成消息即时插话能力 + 可选主人身份）**：新增 `env.appendInterject(text, opts?)`、`env.caps.interjectTo(scope, peerId, text, opts?)`、出站扩展 `ctx.appendInterject(text, opts?)` 以及 `injectSynthetic(..., { interject: true, asOwner?, ownerOpenid? })`。采用 `agent.steer` → 忙时 `agent.inject` → 闲时 `agent.followup` 阶梯路由，使合成消息能在当前回合下一步立即生效；默认 fail-closed 不赋予主人身份，显式传 `{ asOwner: true, ownerOpenid? }` 且命中本实例主人白名单时可绑定当前回合 `turnSenderId`（`env.user.isOwner === true`，不改 `panelTurnAuthorized`）。
