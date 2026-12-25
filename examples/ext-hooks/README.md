@@ -58,7 +58,7 @@ export default async (env) => {};                 // ③ 裸函数默认导出�
 > `caps` 在"没有会话"的启动期天然拿不到发送/会话类能力（没有 `replyTarget`、没有 `agent`）——
 > 这类调用会安静地返回 `false`，不会抛错。启动期真正有用的是 `store` / `api` / `ctx` / `caps.onGatewayEvent`。
 >
-> 💡 **监听官方 IM 表情回应与卡片控件事件（DSH 0.4.0+ · PR #174 / PR-E）**：启动钩子可通过 `env.caps.onGatewayEvent('IM_REACTION' | 'IM_SELECT' | 'IM_CHECK', (_type, data) => { ... })` 被动监听已认领官方机器人的表情回应、下拉选择与复选框勾选（零 AI 唤醒、零 Token，其中 `IM_SELECT`/`IM_CHECK` 自动附带服务端累积的 `data.stateSnapshot`），记得用 `env.registerDispose(off)` 退订。
+> 💡 **监听官方 IM 表情回应与卡片控件事件（DSH 0.4.0+ · PR #174 / PR-E）**：启动钩子可通过 `const off = env.caps.onGatewayEvent(['IM_REACTION', 'IM_SELECT', 'IM_CHECK'], (_type, data) => { ... })` 被动监听已认领官方机器人的表情回应、下拉选择与复选框勾选（零 AI 唤醒、零 Token；`IM_SELECT`/`IM_CHECK` 附带按 `(chatKey, messageId, userId)` 从空态累积的 `data.stateSnapshot`），并用 `env.registerDispose(off)` 退订。
 
 ## 两条硬纪律（插件侧保证的）
 

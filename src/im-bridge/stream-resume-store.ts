@@ -19,9 +19,10 @@ const MAX_ENTRIES = 100;
 interface PersistedStreamEntry {
   chatKey: string;
   satoriId: string;
+  streamId: string;
   handle: ImMessageHandleLike;
   openedAt: number;
-  /** 写入进程 ID（用于区分重启前遗留句柄 vs 同进程在途句柄） */
+  /** 写入进程 ID（用于区分跨重启遗留句柄 vs 同进程仍在途句柄） */
   pid: number;
 }
 
@@ -102,13 +103,16 @@ export class StreamResumeStore {
         if (typeof entry.openedAt !== 'number' || now - entry.openedAt > this.ttlMs) { dirty = true; continue; }
         const clean = sanitizeHandle(entry.handle);
         if (!clean || typeof entry.chatKey !== 'string' || typeof entry.satoriId !== 'string') { dirty = true; continue; }
-        // 忽略与当前实例同 key 的陈旧项；其余跨进程遗留句柄转入一次性可续写区
+        const entryPid = typeof entry.pid === 'number' ? entry.pid : 0;
+        // 排除当前进程自身仍在途持有的句柄，仅将真正跨进程重启遗留的句柄纳入一次性待续写区
+        if (entryPid === this.currentPid) continue;
         this.resumable.set(k, {
           chatKey: entry.chatKey,
           satoriId: entry.satoriId,
+          streamId: typeof entry.streamId === 'string' && entry.streamId ? entry.streamId : `legacy_${entryPid}_${entry.openedAt}`,
           handle: clean,
           openedAt: entry.openedAt,
-          pid: typeof entry.pid === 'number' ? entry.pid : 0,
+          pid: entryPid,
         });
       }
       if (dirty) this.flushToDisk();
@@ -116,26 +120,40 @@ export class StreamResumeStore {
   }
 
   /**
+   * 仅查看某聊天的跨重启待续写句柄（不立即从磁盘删除，待 DSH 确认接管或明确回退后再由 `recordOpen`/`clear` 结算，
+   * 防止在接管确认前二次崩溃丢失恢复入口）。
+   */
+  public peek(chatKey: string, satoriId: string): { handle: ImMessageHandleLike; streamId: string } | undefined {
+    this.ensureLoaded();
+    const entry = this.resumable.get(chatKey);
+    if (!entry) return undefined;
+    if (entry.satoriId !== satoriId) return undefined;
+    if (this.nowFn() - entry.openedAt > this.ttlMs) {
+      this.resumable.delete(chatKey);
+      this.flushToDisk();
+      return undefined;
+    }
+    return { handle: entry.handle, streamId: entry.streamId };
+  }
+
+  /**
    * 一次性弹出某聊天的跨重启待续写句柄（仅当未过期且归属同一 satoriId）。
    * 弹出后即刻移除，防止后续新回合再次误续写同一旧消息。
    */
   public consume(chatKey: string, satoriId: string): ImMessageHandleLike | undefined {
-    this.ensureLoaded();
-    const entry = this.resumable.get(chatKey);
-    if (!entry) return undefined;
+    const found = this.peek(chatKey, satoriId);
+    if (!found) return undefined;
     this.resumable.delete(chatKey);
     this.flushToDisk();
-    if (entry.satoriId !== satoriId) return undefined;
-    if (this.nowFn() - entry.openedAt > this.ttlMs) return undefined;
-    return entry.handle;
+    return found.handle;
   }
 
-  /** 流首帧建好（`onOpen`）时登记活跃句柄并持久化 */
-  public recordOpen(chatKey: string, satoriId: string, handle: unknown): boolean {
+  /** 流首帧建好（`onOpen`）或确认续写接管时登记活跃句柄并持久化，绑定唯一 `streamId` 所有者 */
+  public recordOpen(chatKey: string, satoriId: string, handle: unknown, streamId?: string): boolean {
     this.ensureLoaded();
     const clean = sanitizeHandle(handle);
     if (!clean) return false;
-    // 若存在同聊天旧的未消费待续写句柄，随新流开启一并清理
+    // 若存在同聊天旧的未消费待续写句柄，随新流确认开启/接管一并替换
     this.resumable.delete(chatKey);
     while (this.active.size >= MAX_ENTRIES && !this.active.has(chatKey)) {
       const oldest = this.active.keys().next().value;
@@ -146,6 +164,7 @@ export class StreamResumeStore {
     this.active.set(chatKey, {
       chatKey,
       satoriId,
+      streamId: streamId || `st_${this.currentPid}_${this.nowFn()}`,
       handle: clean,
       openedAt: this.nowFn(),
       pid: this.currentPid,
@@ -154,10 +173,23 @@ export class StreamResumeStore {
     return true;
   }
 
-  /** 流正常结束（`close`）或中止（`abort`）时清除持久化记录 */
-  public clear(chatKey: string): void {
+  /**
+   * 流正常结束（`close`）或中止（`abort`）时清除持久化记录：
+   * 若传入 `streamId`，仅当磁盘/内存中的记录仍归属该流实例时才清除，避免迟到收尾的旧流误删同聊天新流的恢复记录。
+   */
+  public clear(chatKey: string, streamId?: string): void {
     this.ensureLoaded();
-    const changed = this.active.delete(chatKey) || this.resumable.delete(chatKey);
+    let changed = false;
+    const act = this.active.get(chatKey);
+    if (act && (!streamId || act.streamId === streamId)) {
+      this.active.delete(chatKey);
+      changed = true;
+    }
+    const res = this.resumable.get(chatKey);
+    if (res && (!streamId || res.streamId === streamId)) {
+      this.resumable.delete(chatKey);
+      changed = true;
+    }
     if (changed) this.flushToDisk();
   }
 

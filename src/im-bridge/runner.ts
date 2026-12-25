@@ -1106,12 +1106,23 @@ export class ClaimedBotRuntime {
       ...((this.botConfig.groupAdmin?.owners ?? []).map((x) => String(x ?? '').trim()).filter(Boolean)),
     ]);
 
+    const effectiveMsgId = String(params.messageId || extractChatIdFromKey(params.messageKey) || '').trim() || undefined;
+    const cleanFormValues = sanitizeFormValues(params.values);
+    const formValueSig = params.values !== undefined
+      ? (() => {
+          if (!cleanFormValues) return '__empty__';
+          const sorted = Object.keys(cleanFormValues).sort().map((k) => [k, cleanFormValues[k]]);
+          return JSON.stringify(sorted);
+        })()
+      : undefined;
+
     const verified = this.sender.buttonRegistry.verifyClick({
       buttonId: params.buttonId,
       chatKey: params.chatKey,
       userId: uid,
-      messageId: params.messageId,
+      messageId: effectiveMsgId,
       eventId: params.eventId,
+      ...(formValueSig !== undefined ? { valueSignature: formValueSig } : {}),
       owners,
     });
 
@@ -1140,8 +1151,7 @@ export class ClaimedBotRuntime {
       : undefined;
     const btnRootMessageKey = isThreadBtn && params.rootMessageKey ? String(params.rootMessageKey).trim() : undefined;
     // 仅在存在真实平台消息标识时写入 platformRef.messageKey；缺失时留空，绝不把 synthMsgId 传作平台引用 quote
-    const realMessageKey = params.messageKey || (params.messageId ? `${this.satoriId}|${params.messageId}` : '');
-    const cleanFormValues = sanitizeFormValues(params.values);
+    const realMessageKey = params.messageKey || (effectiveMsgId ? `${this.satoriId}|${effectiveMsgId}` : '');
     const env: InboundEnvelope = {
       platform: this.platform,
       satoriId: this.satoriId,
@@ -1246,7 +1256,7 @@ export class ClaimedBotRuntime {
               }
               const interactionEvent = {
                 id: params.eventId || synthMsgId,
-                ...(params.messageId ? { message_id: params.messageId } : {}),
+                ...(effectiveMsgId ? { message_id: effectiveMsgId } : {}),
                 type: 11,
                 data: {
                   type: 11,
@@ -1262,7 +1272,7 @@ export class ClaimedBotRuntime {
               const replyTarget: ReplyTarget = {
                 scope: rec.scope,
                 targetId: rec.peerId,
-                ...(params.messageId ? { msgId: params.messageId } : {}),
+                ...(effectiveMsgId ? { msgId: effectiveMsgId } : {}),
               };
               let consumed = false;
               consumed = await this.presetSwitcher.handleInteraction(interactionEvent, replyTarget, rec.scope, rec.peerId);
@@ -1427,13 +1437,14 @@ export class ClaimedBotRuntime {
       ...((this.botConfig.groupAdmin?.owners ?? []).map((x) => String(x ?? '').trim()).filter(Boolean)),
     ]);
 
+    const effectiveMsgId = String(params.messageId || extractChatIdFromKey(params.messageKey) || '').trim() || undefined;
     const verified = this.sender.buttonRegistry.verifyControlEvent({
       controlId: params.controlId,
       kind: params.kind,
       valueSignature,
       chatKey: params.chatKey,
       userId: uid,
-      messageId: params.messageId,
+      messageId: effectiveMsgId,
       eventId: params.eventId,
       owners,
     });
@@ -1471,9 +1482,11 @@ export class ClaimedBotRuntime {
 
     const now = typeof params.time === 'number' && Number.isFinite(params.time) ? params.time : Date.now();
     const controlName = rec.controlName || rec.id;
+    // 优先按真实消息 ID 隔离整卡快照；缺失消息 ID 时按控件自身 ID 独立隔离，绝不混入共享 '__chat__' 造成跨卡串台
+    const stateCardKey = effectiveMsgId || `ctrl:${rec.id}`;
     const stateSnapshot = params.kind === 'select'
-      ? this.sender.controlStates.setSelect(params.chatKey, params.messageId, uid, controlName, cleanValues ?? [], now)
-      : this.sender.controlStates.setCheck(params.chatKey, params.messageId, uid, controlName, params.checked === true, now);
+      ? this.sender.controlStates.setSelect(params.chatKey, stateCardKey, uid, controlName, cleanValues ?? [], now)
+      : this.sender.controlStates.setCheck(params.chatKey, stateCardKey, uid, controlName, params.checked === true, now);
 
     const okToast = rec.toast
       || (params.kind === 'select'
@@ -1502,7 +1515,7 @@ export class ClaimedBotRuntime {
       chatKey: params.chatKey,
       userId: uid,
       ...(resolvedName ? { userName: resolvedName } : {}),
-      ...(params.messageId ? { messageId: params.messageId } : {}),
+      ...(effectiveMsgId ? { messageId: effectiveMsgId } : {}),
       ...(params.messageKey ? { messageKey: params.messageKey } : {}),
       ...(params.eventId ? { eventId: params.eventId } : {}),
       time: now,

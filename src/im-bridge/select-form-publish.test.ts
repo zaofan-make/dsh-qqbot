@@ -159,6 +159,57 @@ describe('PR-E: 表单多选卡片、独立 select/check 控件与细粒度防�
     const tgChildren = tgBuilt!.element.children ?? [];
     expect(tgChildren.some((c) => typeof c !== 'string' && c.type === 'form')).toBe(false);
     expect(tgChildren.filter((c) => typeof c !== 'string' && c.type === 'button-group').length).toBeGreaterThanOrEqual(2);
+
+    // 3. v2 回归：若 form.fields 过滤后全为空（如空 options 的 select），绝不丢弃回退 content.rows
+    const fallbackReg = new OfficialButtonRegistry();
+    const fallbackBuilt = buildOfficialButtonCardElement({
+      markdownText: '表单字段全无效时回退普通按钮：',
+      keyboard: {
+        content: {
+          rows: [{ buttons: [{ render_data: { label: '兜底按钮' }, action: { type: 1, data: 'ok' } }] }],
+        },
+        officialForm: {
+          form: {
+            fields: [{ kind: 'select', name: 'emptySel', options: [] }],
+            submit: { label: '提交', actionData: 'qf:x:1' },
+          },
+        },
+      },
+      channel: makeLarkFormChannel(),
+      registry: fallbackReg,
+      chatKey: 'lark:cli_form|oc_g1',
+      scope: 'group',
+      peerId: 'oc_g1',
+    });
+    expect(fallbackBuilt).not.toBeNull();
+    expect(fallbackBuilt!.usedForm).toBeUndefined();
+    expect((fallbackBuilt!.element.children ?? []).some((c) => typeof c !== 'string' && c.type === 'button-group')).toBe(true);
+
+    // 4. v2 回归：25 个选项的多选题全部进入表单复选框（不再在第 20 项静默截断）
+    const manyItem = {
+      qid: 'q_25',
+      question: '25选多选',
+      opts: Array.from({ length: 25 }, (_, i) => ({ label: `项${i + 1}`, displayLabel: `项${i + 1}` })),
+      multiSelect: true,
+      claimable: false,
+      claimed: false,
+      peerKey: 'group:oc_g1',
+      ownerId: 'ou_owner_1',
+    } as never;
+    const kb25 = optionsKeyboard(manyItem, 't25', 'ou_owner_1');
+    const reg25 = new OfficialButtonRegistry();
+    const built25 = buildOfficialButtonCardElement({
+      markdownText: '25项：',
+      keyboard: kb25,
+      channel: makeLarkFormChannel(),
+      registry: reg25,
+      chatKey: 'lark:cli_form|oc_g1',
+      scope: 'group',
+      peerId: 'oc_g1',
+    });
+    const form25 = (built25!.element.children ?? []).find((c): c is SatoriElementLike => typeof c !== 'string' && c.type === 'form')!;
+    const cb25 = (form25.children ?? []).filter((c): c is SatoriElementLike => typeof c !== 'string' && c.type === 'input' && c.attrs?.type === 'checkbox');
+    expect(cb25).toHaveLength(25);
   });
 
   it('独立 select/checkbox 控件登记 + 按 (controlId, userId, valueSignature) 细粒度防抖 + 禁用控件不进注册表', () => {
@@ -228,7 +279,7 @@ describe('PR-E: 表单多选卡片、独立 select/check 控件与细粒度防�
     expect(sDup.ok).toBe(false);
     if (!sDup.ok) expect(sDup.code).toBe('duplicate-event');
 
-    // 复选框快速切换 true → false → true（不同状态）：均放行
+    // 复选框快速连续切换 true → false → true（200ms 内切回原值）：全部放行不失步！
     const c1 = reg.verifyControlEvent({
       controlId: chkId, kind: 'check', valueSignature: 'chk:1',
       chatKey: 'lark:cli_form|oc_g1', userId: 'ou_u1', eventId: 'cev1', owners, now: t0,
@@ -237,13 +288,25 @@ describe('PR-E: 表单多选卡片、独立 select/check 控件与细粒度防�
       controlId: chkId, kind: 'check', valueSignature: 'chk:0',
       chatKey: 'lark:cli_form|oc_g1', userId: 'ou_u1', eventId: 'cev2', owners, now: t0 + 100,
     });
+    const c3 = reg.verifyControlEvent({
+      controlId: chkId, kind: 'check', valueSignature: 'chk:1',
+      chatKey: 'lark:cli_form|oc_g1', userId: 'ou_u1', eventId: 'cev3', owners, now: t0 + 200,
+    });
     expect(c1.ok).toBe(true);
     expect(c2.ok).toBe(true);
+    expect(c3.ok).toBe(true);
+    // 紧接着再发相同 chk:1（连续重复值）→ 命中 rate-limited
+    const c4 = reg.verifyControlEvent({
+      controlId: chkId, kind: 'check', valueSignature: 'chk:1',
+      chatKey: 'lark:cli_form|oc_g1', userId: 'ou_u1', eventId: 'cev4', owners, now: t0 + 300,
+    });
+    expect(c4.ok).toBe(false);
+    if (!c4.ok) expect(c4.code).toBe('rate-limited');
 
     // 跨会话重放被拒绝
     const wrongChat = reg.verifyControlEvent({
-      controlId: chkId, kind: 'check', valueSignature: 'chk:1',
-      chatKey: 'lark:cli_form|oc_other', userId: 'ou_u1', eventId: 'cev3', owners, now: t0 + 2000,
+      controlId: chkId, kind: 'check', valueSignature: 'chk:0',
+      chatKey: 'lark:cli_form|oc_other', userId: 'ou_u1', eventId: 'cev5', owners, now: t0 + 2000,
     });
     expect(wrongChat.ok).toBe(false);
     if (!wrongChat.ok) expect(wrongChat.code).toBe('wrong-chat');
@@ -503,9 +566,7 @@ describe('PR-E: 端到端飞书 <form> 多选提问卡、im/select & im/check、
       await new Promise((r) => setTimeout(r, 40));
       expect(sentMarkdown.some((t) => t.includes('请至少勾选一个选项'))).toBe(true);
 
-      // 2b. 勾选第 1、3 项并附补充说明，一次提交结算整个多选提问！
-      // 注意：同 submitId 刚在 40ms 前触发过空提交，等待 0ms 不可行？我们在真实场景超过 1.5s，这里用新的 messageId 区分或直接跳过防抖？
-      // 模拟用户勾选后稍候（用不同 messageId=om_card_1_resubmit 不触发 1.5s 双击防抖）
+      // 2b. 在完全相同的 messageId（om_card_1）上 1.5s 内补勾第 1、3 项并附补充说明重提 → 表单值摘要不同，不被误拦，一次结算！
       const submitToast = vi.fn();
       for (const fn of [...(listeners.get('im/button') ?? [])]) {
         fn({
@@ -516,7 +577,7 @@ describe('PR-E: 端到端飞书 <form> 多选提问卡、im/select & im/check、
           raw: {
             id: submitId,
             referrer: { event_id: 'ev-form-ok' },
-            message: { id: 'om_card_1_resubmit' },
+            message: { id: 'om_card_1' },
             respond: submitToast,
           },
         } as ImButtonEventLike);
@@ -528,10 +589,82 @@ describe('PR-E: 端到端飞书 <form> 多选提问卡、im/select & im/check、
         selected: ['类型检查', '安全扫描'],
         custom: '加上构建校验',
       });
-      expect(submitToast).toHaveBeenCalledWith({ toast: { type: 'info', content: '已提交回答' } });
+      expect(submitToast).toHaveBeenCalledWith({ toast: { type: 'info', content: '已收到提交' } });
       // 原地定格更新卡片（撤除表单）
       await new Promise((r) => setTimeout(r, 30));
       expect(editedElements.length).toBeGreaterThanOrEqual(1);
+
+      // 2c. v2 P0 回归：默认 async 后台提问模式下同时勾选与填补充说明，deliverAnswers 注入给 AI 的正文必须同时保留两部分！
+      handle.syncLiveConfig({
+        appId: 'cli_pre_1',
+        appSecret: '',
+        cwd: tmpDir,
+        dataRoot: tmpDir,
+        settingsNs: 'im-lark-pre',
+        ownedByInstance: true,
+        outboundMode: 'adaptive',
+        requireMention: false,
+        enableUserQuestions: true,
+        questionsMode: 'async',
+        access: { c2cMode: 'open', c2cAllow: [], groupMode: 'open', groupAllow: [] },
+        behavior: {
+          freeIntervalSec: 0,
+          mentionIntervalSec: 0,
+          directIntervalSec: 0,
+          debounce: { enabled: false, maxWaitSec: 0, silenceSec: 0, maxMessages: 20, busyMode: 'queue' },
+        },
+        sticker: { gates: { enabled: false, bannedGroups: [] } },
+        groupAdmin: { enabled: false, owners: ['ou_owner_1'], manageGroup: '', maxMuteMinutes: 60, autoApprove: false },
+        botplayEvents: [],
+      } as never);
+
+      const injectedTexts: string[] = [];
+      const agentObj = liveAgent as { inject: ReturnType<typeof vi.fn>; followup: ReturnType<typeof vi.fn> };
+      const origInject = agentObj.inject;
+      agentObj.inject = vi.fn((m: unknown) => {
+        const blocks = (m as { content?: Array<{ text?: string }> })?.content ?? [];
+        injectedTexts.push(blocks.map((b) => b.text ?? '').join(''));
+      });
+      await (uqHandlers[0] as (req: unknown, next: () => Promise<unknown>) => Promise<unknown>)(
+        {
+          agent: liveAgent,
+          questions: [{
+            id: 'q_async_multi_1',
+            question: '后台混合提交测试',
+            multiSelect: true,
+            options: [{ label: '选项甲' }, { label: '选项乙' }],
+          }],
+        },
+        async () => ({ answers: [] }),
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      const asyncCardEl = sentElements[sentElements.length - 1]!;
+      const asyncForm = (asyncCardEl.children ?? []).find((c): c is SatoriElementLike => typeof c !== 'string' && c.type === 'form')!;
+      const asyncSubmitBtn = ((asyncForm.children ?? []).find(
+        (c): c is SatoriElementLike => typeof c !== 'string' && c.type === 'button-group',
+      )?.children?.[0]) as SatoriElementLike;
+      const asyncSubmitId = String(asyncSubmitBtn.attrs?.id ?? '');
+
+      for (const fn of [...(listeners.get('im/button') ?? [])]) {
+        fn({
+          id: asyncSubmitId,
+          values: { opt_0: true, opt_1: false, custom: '补充细节说明' },
+          chat: { key: 'lark:cli_pre_1|oc_g1', bot: 'lark:cli_pre_1', ref: { id: 'oc_g1', type: 'group' } },
+          user: { id: 'ou_owner_1', name: '主人' },
+          raw: {
+            id: asyncSubmitId,
+            referrer: { event_id: 'ev-async-mixed' },
+            message: { id: 'om_async_card' },
+            respond: vi.fn(),
+          },
+        } as ImButtonEventLike);
+      }
+      await new Promise((r) => setTimeout(r, 40));
+      expect(injectedTexts.length).toBeGreaterThanOrEqual(1);
+      const deliveredText = injectedTexts[injectedTexts.length - 1]!;
+      expect(deliveredText).toContain('选项甲');
+      expect(deliveredText).toContain('补充细节说明');
+      agentObj.inject = origInject;
 
       // 3. 独立 im/select & im/check 端到端：通过 sender 发带 controls 的卡 → 快速连点不同勾选/选择 → 同步 Toast + 状态累积 + 零 AI 唤醒
       const { getManagerByNs } = await import('../features/session-registry.js');
@@ -571,12 +704,14 @@ describe('PR-E: 端到端飞书 <form> 多选提问卡、im/select & im/check、
       const toastB = vi.fn();
       const toastSel = vi.fn();
       for (const fn of [...(listeners.get('im/check') ?? [])]) {
+        // 测试仅携带 message.key 而无 raw.message.id 时，runner 也能正确抽取出 om_ctrl 保持卡片快照隔离
         fn({
           id: chkAId,
           checked: true,
           chat: { key: 'lark:cli_pre_1|oc_g1', bot: 'lark:cli_pre_1', ref: { id: 'oc_g1', type: 'group' } },
           user: { id: 'ou_owner_1', name: '主人' },
-          raw: { id: chkAId, checked: true, message: { id: 'om_ctrl' }, referrer: { event_id: 'ce1' }, respond: toastA },
+          message: { key: 'lark:cli_pre_1|om_ctrl', seq: 1, chat: { key: 'lark:cli_pre_1|oc_g1', bot: 'lark:cli_pre_1', ref: { id: 'oc_g1', type: 'group' } }, sender: { id: 'cli_pre_1', self: true }, content: '', text: '' },
+          raw: { id: chkAId, checked: true, referrer: { event_id: 'ce1' }, respond: toastA },
         } as ImCheckEventLike);
         fn({
           id: chkBId,
@@ -638,7 +773,8 @@ describe('PR-E: 端到端飞书 <form> 多选提问卡、im/select & im/check、
       edits: 1,
     };
 
-    // 1. 进程 1：开启流并在 onOpen 后意外崩溃（未调用 complete）
+    // 1. 进程 1（pid=1001）：开启流并在 onOpen 后意外崩溃（未调用 complete）
+    const store1 = new StreamResumeStore({ dataRoot: tmpDir, satoriId: 'telegram:tg_stream', pid: 1001 });
     const im1: Partial<ImServiceLike> = {
       send: vi.fn(async () => ({ status: 'confirmed' as const })),
       sendMarkdown: vi.fn(async () => ({ status: 'confirmed' as const })),
@@ -652,13 +788,19 @@ describe('PR-E: 端到端飞书 <form> 多选提问卡、im/select & im/check、
       platform: 'telegram',
       getIm: () => im1 as ImServiceLike,
       dataRoot: tmpDir,
+      streamResumeStore: store1,
       logger: silentLogger,
     });
     const st1 = sender1.openStream({ scope: 'group', targetId: '-10088' });
     await st1.update('第一段未说完…');
-    // 不调用 st1.complete()，模拟进程崩溃！
+    // 不调用 st1.complete()，模拟进程 1001 崩溃！
 
-    // 2. 进程 2（全新 sender + 全新 StreamResumeStore）：自动消费遗留句柄并以 resumeHandle 续写，complete 后清盘
+    // 1b. 同进程另一实例（pid=1001）不得抢占仍在途的句柄
+    const samePidStore = new StreamResumeStore({ dataRoot: tmpDir, satoriId: 'telegram:tg_stream', pid: 1001 });
+    expect(samePidStore.peek('telegram:tg_stream|-10088', 'telegram:tg_stream')).toBeUndefined();
+
+    // 2. 进程 2（pid=2002，模拟真实重启）：自动消费遗留句柄并以 resumeHandle 续写，complete 后清盘
+    const store2 = new StreamResumeStore({ dataRoot: tmpDir, satoriId: 'telegram:tg_stream', pid: 2002 });
     const seenStreamOpts: Array<Record<string, unknown>> = [];
     const im2: Partial<ImServiceLike> = {
       send: vi.fn(async () => ({ status: 'confirmed' as const })),
@@ -673,6 +815,7 @@ describe('PR-E: 端到端飞书 <form> 多选提问卡、im/select & im/check、
       platform: 'telegram',
       getIm: () => im2 as ImServiceLike,
       dataRoot: tmpDir,
+      streamResumeStore: store2,
       logger: silentLogger,
     });
     const st2 = sender2.openStream({ scope: 'group', targetId: '-10088' });
@@ -682,18 +825,18 @@ describe('PR-E: 端到端飞书 <form> 多选提问卡、im/select & im/check、
     expect(seenStreamOpts).toHaveLength(1);
     expect((seenStreamOpts[0]!.resumeHandle as ImMessageHandleLike | undefined)?.parts?.[0]?.id).toBe('msg_live_1');
 
-    // complete 清盘后，进程 3 再开流不应再携带旧 resumeHandle
-    const storeCheck = new StreamResumeStore({ dataRoot: tmpDir, satoriId: 'telegram:tg_stream' });
+    // complete 清盘后，进程 3（pid=3003）再开流不应再携带旧 resumeHandle
+    const storeCheck = new StreamResumeStore({ dataRoot: tmpDir, satoriId: 'telegram:tg_stream', pid: 3003 });
     expect(storeCheck.resumableCount).toBe(0);
 
-    // 3. 当目标模式拒绝 resumeHandle（例如飞书 CardKit patch 模式抛 invalid）→ 自动降级新建流，且不被旧句柄覆盖
-    const storeFallback = new StreamResumeStore({ dataRoot: tmpDir, satoriId: 'lark:cli_patch' });
+    // 3. 当目标模式同步抛错拒绝 resumeHandle（例如 im-core 同步校验 patch 模式抛 invalid）→ 自动降级新建流，且不被旧句柄覆盖
+    const storeFallback = new StreamResumeStore({ dataRoot: tmpDir, satoriId: 'lark:cli_patch', pid: 4001 });
     storeFallback.recordOpen('lark:cli_patch|oc_p1', 'lark:cli_patch', {
       bot: 'lark:cli_patch',
       target: { chat: { id: 'oc_p1', type: 'group' } },
       mode: 'card',
       parts: [{ id: 'om_old_patch' }],
-    });
+    }, 'old_stream_1');
 
     const freshHandle: ImMessageHandleLike = {
       bot: 'lark:cli_patch',
@@ -705,26 +848,44 @@ describe('PR-E: 端到端飞书 <form> 多选提问卡、im/select & im/check、
     const imPatch: Partial<ImServiceLike> = {
       send: vi.fn(async () => ({ status: 'confirmed' as const })),
       sendMarkdown: vi.fn(async () => ({ status: 'confirmed' as const })),
-      stream: vi.fn(async (_chatKey, opts) => {
+      // 故意使用同步函数（非 async）抛错，验证 Promise.resolve().then(...) 能捕获同步异常并降级
+      stream: vi.fn((_chatKey, opts) => {
         const hasResume = Boolean(opts?.resumeHandle);
         callHistory.push({ hasResume });
-        if (hasResume) throw new Error('PlatformError(invalid): patch mode does not support resumeHandle');
+        if (hasResume) throw new Error('PlatformError(invalid): sync reject patch resumeHandle');
         opts?.onOpen?.(freshHandle);
-        return { update: () => {}, close: async () => ({ status: 'confirmed' }) };
+        return Promise.resolve({ update: () => {}, close: async () => ({ status: 'confirmed' }) });
       }),
     };
+    const storePatchRestart = new StreamResumeStore({ dataRoot: tmpDir, satoriId: 'lark:cli_patch', pid: 4002 });
     const senderPatch = createOfficialImSender({
       satoriId: 'lark:cli_patch',
       platform: 'lark',
       getIm: () => imPatch as ImServiceLike,
       dataRoot: tmpDir,
+      streamResumeStore: storePatchRestart,
       logger: silentLogger,
     });
-    const stPatch = senderPatch.openStream({ scope: 'group', targetId: 'oc_p1' });
-    await stPatch.update('新流首帧');
-    // 校验先试 resumeHandle 失败、立刻回退新建流，且磁盘上保留的是 freshHandle 而非被覆盖成 om_old_patch
+    const stPatchA = senderPatch.openStream({ scope: 'group', targetId: 'oc_p1' });
+    await stPatchA.update('新流A首帧');
     expect(callHistory).toEqual([{ hasResume: true }, { hasResume: false }]);
-    const verifyFresh = new StreamResumeStore({ dataRoot: tmpDir, satoriId: 'lark:cli_patch' });
-    expect(verifyFresh.consume('lark:cli_patch|oc_p1', 'lark:cli_patch')?.parts?.[0]?.id).toBe('om_fresh_patch');
+
+    // 4. 所有权隔离：同聊天连续开流 B 后旧流 A 才收尾，A 的 complete 绝不误删 B 的持久化句柄！
+    const handleB: ImMessageHandleLike = {
+      bot: 'lark:cli_patch',
+      target: { chat: { id: 'oc_p1', type: 'group' } },
+      mode: 'card',
+      parts: [{ id: 'om_stream_B' }],
+    };
+    (imPatch.stream as ReturnType<typeof vi.fn>).mockImplementationOnce((_chatKey: string, opts?: { onOpen?: (h: ImMessageHandleLike) => void }) => {
+      opts?.onOpen?.(handleB);
+      return Promise.resolve({ update: () => {}, close: async () => ({ status: 'confirmed' }) });
+    });
+    const stPatchB = senderPatch.openStream({ scope: 'group', targetId: 'oc_p1' });
+    await stPatchB.update('新流B首帧');
+    await stPatchA.complete(); // 旧流 A 迟到收尾
+
+    const verifyB = new StreamResumeStore({ dataRoot: tmpDir, satoriId: 'lark:cli_patch', pid: 4003 });
+    expect(verifyB.consume('lark:cli_patch|oc_p1', 'lark:cli_patch')?.parts?.[0]?.id).toBe('om_stream_B');
   });
 });

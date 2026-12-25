@@ -374,14 +374,14 @@ export function optionsKeyboard(item: PendingItem, token: string, ownerId?: stri
     rows.unshift(claimRow);
   }
 
-  // ── 官方 IM 原生 `<form>` 多选提问卡（飞书 Card 2.0 一次勾选提交，非表单平台自动忽略并回退 content.rows） ──
-  const officialForm = (item.multiSelect && !isApproval && shown.length > 0)
+  // ── 官方 IM 原生 `<form>` 多选提问卡（飞书 Card 2.0 一次勾选提交；支持全部 26 项 A-Z，非表单平台自动忽略并回退 content.rows） ──
+  const officialForm = (item.multiSelect && !isApproval && shown.length > 0 && shown.length <= 26)
     ? {
         ...(claimRow ? { auxRows: [claimRow] } : {}),
         form: {
           name: `qform_${token}`,
           fields: [
-            ...shown.slice(0, 20).map((opt, idx) => {
+            ...shown.map((opt, idx) => {
               const letter = LETTERS[idx] ?? String(idx + 1);
               const disp = String(opt.displayLabel ?? opt.label ?? '').trim();
               return {
@@ -402,7 +402,7 @@ export function optionsKeyboard(item: PendingItem, token: string, ownerId?: stri
             theme: 'primary' as const,
             actionData: `${FORM_PREFIX}${item.qid}:${token}`,
             permission,
-            toast: '已提交回答',
+            toast: '已收到提交',
           },
         },
       }
@@ -909,9 +909,12 @@ export class QqUserQuestionsController {
           // 迟到发卡兜底：若发卡期间该题已作答/超时/取消，立即补做无按钮终态定格
           if (group.answers.has(item.qid)) {
             const ans = group.answers.get(item.qid)!;
-            const shown = ans.custom !== undefined && ans.custom !== ''
-              ? ans.custom
-              : ans.selected.map((sel) => item.opts.find((o) => o.label === sel)?.displayLabel || sel).join(' / ');
+            const shownParts: string[] = [];
+            if (ans.selected.length > 0) {
+              shownParts.push(...ans.selected.map((sel) => item.opts.find((o) => o.label === sel)?.displayLabel || sel));
+            }
+            if (ans.custom !== undefined && ans.custom !== '') shownParts.push(ans.custom);
+            const shown = shownParts.join(' / ');
             void this.freezeQuestionCard(item, 'answered', shown).catch(() => undefined);
           } else if (group.settled && (group.settledReason === 'timeout' || group.settledReason === 'abort')) {
             void this.freezeQuestionCard(item, group.settledReason).catch(() => undefined);
@@ -1476,9 +1479,12 @@ export class QqUserQuestionsController {
       const a = group.answers.get(qid);
       const shown = !a
         ? '超时未答'
-        : (a.custom !== undefined && a.custom !== ''
-          ? a.custom
-          : (a.selected.length > 0 ? a.selected.join(' / ') : '未选'));
+        : (() => {
+            const parts: string[] = [];
+            if (a.selected.length > 0) parts.push(a.selected.join(' / '));
+            if (a.custom !== undefined && a.custom !== '') parts.push(a.custom);
+            return parts.length > 0 ? parts.join(' / ') : '未选';
+          })();
       let byTag = '';
             if (a?.by) {
               if (a.by === 'web') byTag = '（Web 浮层作答）';

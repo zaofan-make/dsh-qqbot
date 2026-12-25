@@ -1250,6 +1250,8 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
     let degraded = false;
     let streamOpened = false;
     let openedChatKey: string | undefined;
+    // 每条流绑定唯一 streamId，防止旧流迟到收尾误删同聊天已开启的新流持久化句柄
+    const streamId = randomBytes(6).toString('hex');
     // 在流式会话建链前同步固定回合归属，首帧建好（onOpen）与收尾（close）均立即登记全部分片 ID
     const track = startTurnTrack(target);
 
@@ -1265,25 +1267,29 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
         openedChatKey = chatKey;
         const handleOpen = (handle: ImMessageHandleLike): void => {
           track({ handle });
-          streamResumeStore?.recordOpen(chatKey, satoriId, handle);
+          streamResumeStore?.recordOpen(chatKey, satoriId, handle, streamId);
         };
-        const resumeHandle = streamResumeStore?.consume(chatKey, satoriId);
+        // 先 peek 读取而不提前删盘，待 DSH 确认接管或明确回退后再交接/清理，消除二次崩溃丢恢复入口窗口
+        const peeked = streamResumeStore?.peek(chatKey, satoriId);
+        const resumeHandle = peeked?.handle;
         let resumedInPlace = false;
-        const startFreshStream = () => im.stream!(chatKey, {
+        // 统一经 Promise.resolve().then(...) 包裹，确保 im-core 同步抛出的 resumeHandle 校验错也能进入降级分支
+        const startFreshStream = () => Promise.resolve().then(() => im.stream!(chatKey, {
           ...sendOpts,
           onOpen: handleOpen,
-        });
+        }));
         const attempt = resumeHandle
-          ? im.stream(chatKey, {
+          ? Promise.resolve().then(() => im.stream!(chatKey, {
               ...sendOpts,
               resumeHandle,
               onOpen: handleOpen,
-            }).then((st) => {
+            })).then((st) => {
               resumedInPlace = true;
               return st;
             }).catch((resumeErr) => {
               resumedInPlace = false;
-              // 仅 edit 策略流支持 resumeHandle；patch 模式或失效句柄抛错时立刻无痛降级为新建流
+              // 目标模式明确拒绝旧句柄：清理该已失效的旧待续写记录，再无痛降级新建流
+              if (peeked) streamResumeStore?.clear(chatKey, peeked.streamId);
               logger.debug?.(
                 `[im-bridge] openStream resumeHandle 不适用，已自动回退新建流 (${chatKey}): ${resumeErr instanceof Error ? resumeErr.message : String(resumeErr)}`,
               );
@@ -1293,10 +1299,10 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
         streamPromise = attempt.then((st) => {
           streamOpened = true;
           if (implicitQuoteCandidate) markQuoted(implicitQuoteCandidate);
-          // 仅在真正命中续写（driver.open 被跳过）时重新登记该 resumeHandle；若已回退新建流则由 handleOpen 登记新句柄
+          // 仅在真正命中续写（driver.open 被跳过）时以当前 streamId 接管登记该 resumeHandle
           if (resumedInPlace && resumeHandle) {
             track({ handle: resumeHandle });
-            streamResumeStore?.recordOpen(chatKey, satoriId, resumeHandle);
+            streamResumeStore?.recordOpen(chatKey, satoriId, resumeHandle, streamId);
           }
           return st;
         }).catch((err) => {
@@ -1317,7 +1323,7 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
       },
       async complete(): Promise<unknown> {
         if (!latest.trim()) {
-          if (openedChatKey) streamResumeStore?.clear(openedChatKey);
+          if (openedChatKey) streamResumeStore?.clear(openedChatKey, streamId);
           return undefined;
         }
         const st = await ensureStream();
@@ -1331,10 +1337,10 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
             if (streamOpened) return undefined;
             return await sendMarkdown(target, latest);
           } finally {
-            if (openedChatKey) streamResumeStore?.clear(openedChatKey);
+            if (openedChatKey) streamResumeStore?.clear(openedChatKey, streamId);
           }
         }
-        if (openedChatKey) streamResumeStore?.clear(openedChatKey);
+        if (openedChatKey) streamResumeStore?.clear(openedChatKey, streamId);
         return await sendMarkdown(target, latest);
       },
     };

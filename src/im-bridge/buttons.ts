@@ -94,7 +94,7 @@ export class OfficialButtonRegistry {
   /** 投递结果不确定（uncertain）的按钮独立有界存储，避免一次不确定发送淘汰其他已确认卡片的按钮 */
   private readonly uncertainRecords = new Map<string, RegisteredOfficialButton>();
   private readonly seenEventIds = new Map<string, number>();
-  private readonly recentClicks = new Map<string, { at: number; token: number }>();
+  private readonly recentClicks = new Map<string, { at: number; token: number; valueSignature?: string }>();
   private nextClickToken = 1;
   private readonly maxEntries: number;
   private readonly ttlMs: number;
@@ -296,6 +296,7 @@ export class OfficialButtonRegistry {
     userId: string;
     messageId?: string;
     eventId?: string;
+    valueSignature?: string;
     owners: ReadonlySet<string>;
     now?: number;
   }): ButtonClickAuthResult {
@@ -334,10 +335,14 @@ export class OfficialButtonRegistry {
     }
 
     // 4. 短窗口双击防抖（1.5s 内全新点击事件带独立回调句柄：必须返回轻量 Toast 结束平台 3s 回调窗口）
+    //    对 `<form>` 提交按钮，仅当连续两次提交的表单值摘要完全相同时防抖，允许空表单提示后补勾立刻重提
     const clickKey = `${params.chatKey}|${params.messageId || ''}|${params.buttonId}|${params.userId}`;
     this.pruneRecentClicks(now);
     const prev = this.recentClicks.get(clickKey);
-    if (prev !== undefined && now - prev.at < CLICK_DEDUPE_WINDOW_MS) {
+    const isSameFormResubmit = !rec.isFormSubmit
+      || params.valueSignature === undefined
+      || prev?.valueSignature === params.valueSignature;
+    if (prev !== undefined && now - prev.at < CLICK_DEDUPE_WINDOW_MS && isSameFormResubmit) {
       if (params.eventId) this.markSeenEvent(params.eventId, now);
       return { ok: false, code: 'rate-limited', toast: '操作太快啦，请稍候' };
     }
@@ -352,7 +357,11 @@ export class OfficialButtonRegistry {
     // 校验通过：记录去重水位并返回元数据与带代次的撤销句柄
     if (params.eventId) this.markSeenEvent(params.eventId, now);
     const clickToken = this.nextClickToken++;
-    this.recentClicks.set(clickKey, { at: now, token: clickToken });
+    this.recentClicks.set(clickKey, {
+      at: now,
+      token: clickToken,
+      ...(rec.isFormSubmit && params.valueSignature !== undefined ? { valueSignature: params.valueSignature } : {}),
+    });
     return {
       ok: true,
       record: rec,
@@ -365,8 +374,9 @@ export class OfficialButtonRegistry {
   /**
    * 同步校验一次独立 `im/select` 或 `im/check` 控件事件：
    * - 严守前缀与 `controlKind` 隔离；
-   * - 采用按 `(controlId, userId, valueSignature)` 细粒度防抖（1.5s），允许用户 1 秒内连续勾选多个不同选项
-   *   或切换不同勾选值而不触发「操作太快啦」误拦，仅对同选项/同状态的极短重复触发防抖。
+   * - 采用「仅对连续相同值防抖（1.5s）」策略：键按 `(chatKey, messageId, controlId, userId)` 固定，
+   *   新值到达立即顶替旧值，因此 1 秒内连勾多个复选框或快速 `true → false → true` / `A → B → A` 切回原值均放行，
+   *   杜绝客户端与服务端状态失步；事件级重复仍由 `eventId` 精确去重。
    */
   public verifyControlEvent(params: {
     controlId: string;
@@ -413,10 +423,14 @@ export class OfficialButtonRegistry {
       };
     }
 
-    const clickKey = `${params.chatKey}|${params.messageId || ''}|${params.controlId}|${params.userId}|${params.valueSignature}`;
+    const clickKey = `${params.chatKey}|${params.messageId || ''}|${params.controlId}|${params.userId}`;
     this.pruneRecentClicks(now);
     const prev = this.recentClicks.get(clickKey);
-    if (prev !== undefined && now - prev.at < CLICK_DEDUPE_WINDOW_MS) {
+    if (
+      prev !== undefined
+      && now - prev.at < CLICK_DEDUPE_WINDOW_MS
+      && prev.valueSignature === params.valueSignature
+    ) {
       if (params.eventId) this.markSeenEvent(params.eventId, now);
       return { ok: false, code: 'rate-limited', toast: '操作太快啦，请稍候' };
     }
@@ -429,7 +443,7 @@ export class OfficialButtonRegistry {
 
     if (params.eventId) this.markSeenEvent(params.eventId, now);
     const clickToken = this.nextClickToken++;
-    this.recentClicks.set(clickKey, { at: now, token: clickToken });
+    this.recentClicks.set(clickKey, { at: now, token: clickToken, valueSignature: params.valueSignature });
     return {
       ok: true,
       record: rec,
@@ -863,16 +877,88 @@ export function buildOfficialButtonCardElement(params: {
 
   const formSpecWrap = canForm ? extractOfficialForm(params.keyboard) : undefined;
   const standaloneSpecs = canForm ? extractStandaloneControls(params.keyboard) : [];
-  const hasValidFormSpec = Boolean(
-    formSpecWrap
-    && Array.isArray(formSpecWrap.form.fields)
-    && formSpecWrap.form.fields.length > 0
-    && formSpecWrap.form.submit
+
+  // 先预过滤并构造有效表单字段，确认真正可渲染后再丢弃回退按钮行（防空 select/无 label checkbox 导致整卡退化丢按钮）
+  const prebuiltFormFields: SatoriElementLike[] = [];
+  const hasSubmitSpec = Boolean(
+    formSpecWrap?.form?.submit
     && String(formSpecWrap.form.submit.label ?? '').trim()
     && String(formSpecWrap.form.submit.actionData ?? '').trim(),
   );
+  if (formSpecWrap && hasSubmitSpec && Array.isArray(formSpecWrap.form.fields)) {
+    const seenNames = new Set<string>();
+    for (const f of formSpecWrap.form.fields.slice(0, 30)) {
+      if (!f || typeof f !== 'object') continue;
+      const fname = String(f.name ?? '').trim().slice(0, 64);
+      if (!fname || seenNames.has(fname)) continue;
+      if (f.kind === 'checkbox') {
+        const label = String(f.label ?? '').trim().slice(0, 120);
+        if (!label) continue;
+        seenNames.add(fname);
+        prebuiltFormFields.push({
+          type: 'input',
+          attrs: {
+            type: 'checkbox',
+            name: fname,
+            label,
+            ...(f.checked === true ? { value: true } : {}),
+            ...(f.required === true ? { required: true } : {}),
+            ...(f.disabled === true ? { disabled: true } : {}),
+          },
+          children: [],
+        });
+      } else if (f.kind === 'select') {
+        const opts = Array.isArray(f.options)
+          ? f.options
+              .map((o) => ({
+                value: String(o?.value ?? '').trim().slice(0, 80),
+                label: String(o?.label ?? o?.value ?? '').trim().slice(0, 80),
+                selected: o?.selected === true,
+              }))
+              .filter((o) => Boolean(o.value))
+          : [];
+        if (opts.length === 0) continue;
+        seenNames.add(fname);
+        prebuiltFormFields.push({
+          type: 'select',
+          attrs: {
+            name: fname,
+            ...(f.multiple === true ? { multiple: true } : {}),
+            ...(f.placeholder ? { placeholder: String(f.placeholder).trim().slice(0, 80) } : {}),
+            ...(f.required === true ? { required: true } : {}),
+            ...(f.disabled === true ? { disabled: true } : {}),
+          },
+          children: opts.map((o) => ({
+            type: 'option',
+            attrs: {
+              value: o.value,
+              ...(o.selected ? { selected: true } : {}),
+            },
+            children: [{ type: 'text', attrs: { content: o.label }, children: [] }],
+          })),
+        });
+      } else if (f.kind === 'text') {
+        seenNames.add(fname);
+        prebuiltFormFields.push({
+          type: 'input',
+          attrs: {
+            type: 'text',
+            name: fname,
+            ...(f.label ? { label: String(f.label).trim().slice(0, 80) } : {}),
+            ...(f.placeholder ? { placeholder: String(f.placeholder).trim().slice(0, 120) } : {}),
+            ...(typeof f.value === 'string' && f.value ? { value: f.value.slice(0, 300) } : {}),
+            ...(typeof f.maxLength === 'number' && f.maxLength > 0 ? { maxLength: Math.min(1000, Math.floor(f.maxLength)) } : {}),
+            ...(f.required === true ? { required: true } : {}),
+            ...(f.disabled === true ? { disabled: true } : {}),
+          },
+          children: [],
+        });
+      }
+    }
+  }
+  const hasValidFormSpec = hasSubmitSpec && prebuiltFormFields.length > 0;
 
-  // 若启用了 officialForm：仅保留 auxRows（如抢答按钮），不重复渲染非表单回退按钮行；否则按普通按钮行渲染
+  // 仅当表单确有可渲染字段时才用 auxRows 替代普通回退按钮行；否则继续按 content.rows 渲染
   const rawRows = hasValidFormSpec
     ? (formSpecWrap?.auxRows ?? [])
     : (canInlineKb ? extractRawRows(params.keyboard) : []);
@@ -1062,124 +1148,54 @@ export function buildOfficialButtonCardElement(params: {
   // ── 渲染原生 `<form>` 表单（飞书 Card 2.0：复选框/下拉/输入框 + 提交按钮一次提交）──
   if (hasValidFormSpec && formSpecWrap) {
     const form = formSpecWrap.form;
-    const formChildren: SatoriElementLike[] = [];
-    const seenNames = new Set<string>();
-    for (const f of form.fields.slice(0, 30)) {
-      if (!f || typeof f !== 'object') continue;
-      const fname = String(f.name ?? '').trim().slice(0, 64);
-      if (!fname || seenNames.has(fname)) continue;
-      seenNames.add(fname);
-      if (f.kind === 'checkbox') {
-        const label = String(f.label ?? '').trim().slice(0, 120);
-        if (!label) continue;
-        formChildren.push({
-          type: 'input',
-          attrs: {
-            type: 'checkbox',
-            name: fname,
-            label,
-            ...(f.checked === true ? { value: true } : {}),
-            ...(f.required === true ? { required: true } : {}),
-            ...(f.disabled === true ? { disabled: true } : {}),
-          },
-          children: [],
-        });
-      } else if (f.kind === 'select') {
-        const opts = Array.isArray(f.options)
-          ? f.options
-              .map((o) => ({
-                value: String(o?.value ?? '').trim().slice(0, 80),
-                label: String(o?.label ?? o?.value ?? '').trim().slice(0, 80),
-                selected: o?.selected === true,
-              }))
-              .filter((o) => Boolean(o.value))
-          : [];
-        if (opts.length === 0) continue;
-        formChildren.push({
-          type: 'select',
-          attrs: {
-            name: fname,
-            ...(f.multiple === true ? { multiple: true } : {}),
-            ...(f.placeholder ? { placeholder: String(f.placeholder).trim().slice(0, 80) } : {}),
-            ...(f.required === true ? { required: true } : {}),
-            ...(f.disabled === true ? { disabled: true } : {}),
-          },
-          children: opts.map((o) => ({
-            type: 'option',
-            attrs: {
-              value: o.value,
-              ...(o.selected ? { selected: true } : {}),
-            },
-            children: [{ type: 'text', attrs: { content: o.label }, children: [] }],
-          })),
-        });
-      } else if (f.kind === 'text') {
-        formChildren.push({
-          type: 'input',
-          attrs: {
-            type: 'text',
-            name: fname,
-            ...(f.label ? { label: String(f.label).trim().slice(0, 80) } : {}),
-            ...(f.placeholder ? { placeholder: String(f.placeholder).trim().slice(0, 120) } : {}),
-            ...(typeof f.value === 'string' && f.value ? { value: f.value.slice(0, 300) } : {}),
-            ...(typeof f.maxLength === 'number' && f.maxLength > 0 ? { maxLength: Math.min(1000, Math.floor(f.maxLength)) } : {}),
-            ...(f.required === true ? { required: true } : {}),
-            ...(f.disabled === true ? { disabled: true } : {}),
-          },
-          children: [],
-        });
-      }
-    }
-
-    if (formChildren.length > 0) {
-      const submitLabel = String(form.submit.label).trim().slice(0, 64);
-      const submitActionData = String(form.submit.actionData).trim();
-      const submitPerm = parseRawPermission(form.submit.permission);
-      const submitTheme = form.submit.theme === 'danger' || form.submit.theme === 'default'
-        ? form.submit.theme
-        : 'primary';
-      const submitToast = typeof form.submit.toast === 'string' && form.submit.toast.trim()
-        ? form.submit.toast.trim().slice(0, 120)
-        : undefined;
-      const submitConfirm = canConfirm && form.submit.confirm
-        ? parseButtonConfirm({ confirm: form.submit.confirm }, submitLabel)
-        : undefined;
-      const submitRec = registry.stage({
-        chatKey: params.chatKey,
-        scope: params.scope,
-        peerId: params.peerId,
-        controlKind: 'button',
-        isFormSubmit: true,
-        actionType: 1,
-        label: submitLabel,
-        actionData: submitActionData,
-        ...(submitToast ? { toast: submitToast } : {}),
-        permission: submitPerm,
-      });
-      registeredIds.push(submitRec.id);
-      formChildren.push({
-        type: 'button-group',
-        attrs: {},
-        children: [{
-          type: 'button',
-          attrs: {
-            type: 'submit',
-            id: submitRec.id,
-            theme: submitTheme,
-            ...(submitConfirm ? { confirm: submitConfirm } : {}),
-          },
-          children: [{ type: 'text', attrs: { content: submitLabel }, children: [] }],
-        }],
-      });
-      const formName = String(form.name ?? '').trim().slice(0, 64) || 'qqbot_form';
-      interactiveElements.push({
-        type: 'form',
-        attrs: { name: formName },
-        children: formChildren,
-      });
-      buttonCount += 1;
-      usedForm = true;
-    }
+    const formChildren: SatoriElementLike[] = [...prebuiltFormFields];
+    const submitLabel = String(form.submit.label).trim().slice(0, 64);
+    const submitActionData = String(form.submit.actionData).trim();
+    const submitPerm = parseRawPermission(form.submit.permission);
+    const submitTheme = form.submit.theme === 'danger' || form.submit.theme === 'default'
+      ? form.submit.theme
+      : 'primary';
+    const submitToast = typeof form.submit.toast === 'string' && form.submit.toast.trim()
+      ? form.submit.toast.trim().slice(0, 120)
+      : undefined;
+    const submitConfirm = canConfirm && form.submit.confirm
+      ? parseButtonConfirm({ confirm: form.submit.confirm }, submitLabel)
+      : undefined;
+    const submitRec = registry.stage({
+      chatKey: params.chatKey,
+      scope: params.scope,
+      peerId: params.peerId,
+      controlKind: 'button',
+      isFormSubmit: true,
+      actionType: 1,
+      label: submitLabel,
+      actionData: submitActionData,
+      ...(submitToast ? { toast: submitToast } : {}),
+      permission: submitPerm,
+    });
+    registeredIds.push(submitRec.id);
+    formChildren.push({
+      type: 'button-group',
+      attrs: {},
+      children: [{
+        type: 'button',
+        attrs: {
+          type: 'submit',
+          id: submitRec.id,
+          theme: submitTheme,
+          ...(submitConfirm ? { confirm: submitConfirm } : {}),
+        },
+        children: [{ type: 'text', attrs: { content: submitLabel }, children: [] }],
+      }],
+    });
+    const formName = String(form.name ?? '').trim().slice(0, 64) || 'qqbot_form';
+    interactiveElements.push({
+      type: 'form',
+      attrs: { name: formName },
+      children: formChildren,
+    });
+    buttonCount += 1;
+    usedForm = true;
   }
 
   // ── 渲染独立回调型控件（`<select id="qqbot:sel:...">` / `<input type="checkbox" id="qqbot:chk:...">`）──
