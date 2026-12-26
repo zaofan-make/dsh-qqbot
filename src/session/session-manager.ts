@@ -469,6 +469,122 @@ export class SessionManager {
     // 2026-09-11 主人定: 被归档的 QQ 会话在**被消息触发时**自动拉回可见(见 workspace-attach.ts)。
     // 这里不装任何守卫/拦截/定时器 —— 纯触发式, 落点在 getOrCreate 的两条路径上:
     //   ① 命中已有活跃记录 → unarchiveSession(); ② 新建/恢复 → attachSessionToWorkspace()。
+
+    // ★ DSH 0.4.0-alpha.2：监听 workspace/session-stop({ sessionIds }) 与 workspace/session-deleted({ sessionIds })，
+    //   在永久删除会话或 stopActivity 归档时及时释放本插件持有的 AgentHandle（释放 session.lock / 写认领），
+    //   并在确认永久删除后轮换持久化 sessionId 映射与清理投递日志，避免 deleteSession 超时失败或下次入站复用已删 ID。
+    this.installWorkspaceLifecycleListeners();
+  }
+
+  private installWorkspaceLifecycleListeners(): void {
+    const hostCtx = rootOf(this.ctx) as unknown as {
+      on?: (event: string, fn: (...args: unknown[]) => unknown) => (() => void) | unknown;
+    } | undefined;
+    if (!hostCtx?.on) return;
+
+    const extractIds = (req: unknown): string[] => {
+      const r = req as { sessionIds?: unknown; sessionId?: unknown } | undefined;
+      const rawList = Array.isArray(r?.sessionIds)
+        ? r.sessionIds
+        : (r?.sessionId !== undefined && r?.sessionId !== null ? [r.sessionId] : []);
+      const out: string[] = [];
+      for (const item of rawList) {
+        const s = String(item ?? '').trim();
+        if (s && !out.includes(s)) out.push(s);
+      }
+      return out;
+    };
+
+    try {
+      const offStop = hostCtx.on('workspace/session-stop', async (req: unknown) => {
+        if (this.disposed) return;
+        const ids = extractIds(req);
+        if (ids.length === 0) return;
+        const idSet = new Set(ids);
+        const disposeTasks: Promise<unknown>[] = [];
+        for (const [key, record] of [...this.sessions.entries()]) {
+          const sid = String(record.sessionId ?? '');
+          if (!idSet.has(sid)) continue;
+          // 推进 epoch，防止在途 getOrCreate / fork 在删除写锁期间重新发布旧句柄
+          this.bumpEpoch(key);
+          this.sessions.delete(key);
+          this.webDirectTurnSessions.delete(sid);
+          this.clearTurnScopedBusyOverride(sid);
+          if (!record.adopted) {
+            try { record.agent.cancel({ kind: 'user' }); } catch { /* ignore */ }
+            disposeTasks.push(
+              Promise.resolve()
+                .then(() => record.handle.dispose())
+                .catch((err) => {
+                  this.logger.warn(`workspace/session-stop dispose failed: key=${key} sid=${sid} err=${err instanceof Error ? err.message : String(err)}`);
+                }),
+            );
+          }
+          this.logger.info(`workspace/session-stop released session: key=${key} sid=${sid}${record.adopted ? ' (adopted detached)' : ''}`);
+        }
+        if (disposeTasks.length > 0) {
+          await Promise.allSettled(disposeTasks);
+        }
+      });
+      if (typeof offStop === 'function') this.hostListenerDisposers.push(offStop as () => void);
+    } catch { /* 宿主未注册该事件时静默跳过 */ }
+
+    try {
+      const offDeleted = hostCtx.on('workspace/session-deleted', async (req: unknown) => {
+        if (this.disposed) return;
+        const ids = extractIds(req);
+        if (ids.length === 0) return;
+        const idSet = new Set(ids);
+
+        // 1. 兜底释放任何仍残留内存的句柄（若 session-stop 未能提前命中）
+        const disposeTasks: Promise<unknown>[] = [];
+        const touchedKeys = new Set<string>();
+        for (const [key, record] of [...this.sessions.entries()]) {
+          const sid = String(record.sessionId ?? '');
+          if (!idSet.has(sid)) continue;
+          touchedKeys.add(key);
+          this.bumpEpoch(key);
+          this.sessions.delete(key);
+          this.webDirectTurnSessions.delete(sid);
+          this.clearTurnScopedBusyOverride(sid);
+          if (!record.adopted) {
+            try { record.agent.cancel({ kind: 'user' }); } catch { /* ignore */ }
+            disposeTasks.push(Promise.resolve().then(() => record.handle.dispose()).catch(() => {}));
+          }
+        }
+        if (disposeTasks.length > 0) {
+          await Promise.allSettled(disposeTasks);
+        }
+
+        // 2. 清理本实例拥有的持久化映射、投递日志与会话侧缓存
+        const dr = this.resolveDataRootSmart();
+        for (const sid of ids) {
+          try { this.getDeliveryJournal().dropBySession(sid, 'session-deleted'); } catch { /* ignore */ }
+          const ownedKey = this.sessionKeyOfSession(sid);
+          const keysForSid = new Set<string>();
+          if (ownedKey) keysForSid.add(ownedKey);
+          for (const tk of touchedKeys) {
+            if (this.currentSessionId(tk) === sid || tk === ownedKey) keysForSid.add(tk);
+          }
+          for (const key of keysForSid) {
+            this.bumpEpoch(key);
+            this.lifecycleGate.bumpResetGen(key, sid);
+            // 与 remove() 同口径：轮换为全新随机 sessionId，防止下次入站重新派生已被删除/退役的确定性 ID
+            const nextFreshSid = SessionId(randomUUID());
+            try { this.modelResolver.setSessionId(key, nextFreshSid); } catch { /* ignore */ }
+            try { this.modelResolver.clearSessionCfg(key); } catch { /* ignore */ }
+            try { clearPendingMemo(key); } catch { /* ignore */ }
+            try { if (dr) clearSessionCompactArtifacts(dr, key, sid); } catch { /* ignore */ }
+            const parsed = SessionManager.parseAnySessionKey(key);
+            if (parsed) {
+              try { notifyPeerReset(dr, `${parsed.scope}:${parsed.peerId}`); } catch { /* ignore */ }
+            }
+            this.logger.info(`workspace/session-deleted rotated mapping: key=${key} deleted=${sid} next=${nextFreshSid}`);
+          }
+        }
+      });
+      if (typeof offDeleted === 'function') this.hostListenerDisposers.push(offDeleted as () => void);
+    } catch { /* ignore */ }
   }
 
   /**

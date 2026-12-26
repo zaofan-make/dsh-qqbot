@@ -2540,7 +2540,11 @@ export function apply(ctx) {
         try { ents = readdirSync(cur, { withFileTypes: true }); } catch { continue; }
         for (const f of ents) {
           const p = join(cur, f.name);
-          if (f.isDirectory()) { stack.push(p); continue; }
+          if (f.isDirectory()) {
+            if (f.name.includes('~deleting-')) continue;
+            stack.push(p);
+            continue;
+          }
           if (!/session.*\.jsonl\.zstd$/i.test(f.name)) continue;
           try {
             const txt = z.zstdDecompressSync(readFileSync(p)).toString('utf8');
@@ -2581,7 +2585,7 @@ export function apply(ctx) {
             let ents = [];
             try { ents = readdirSync(cur, { withFileTypes: true }); } catch { continue; }
             for (const f of ents) {
-              if (!f.isDirectory()) continue;
+              if (!f.isDirectory() || f.name.includes('~deleting-')) continue;
               // 会话子目录名就是 sessionId（UUID）
               if (/^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(f.name)) sidSet.add(f.name);
               stack.push(join(cur, f.name));
@@ -2638,8 +2642,9 @@ export function apply(ctx) {
               const cur = stack.pop();
               for (const f of readdirSync(cur, { withFileTypes: true })) {
                 const p = join(cur, f.name);
-                if (f.isDirectory()) stack.push(p);
-                else if (f.isFile() && f.name.endsWith('.zstd')) count += 1;
+                if (f.isDirectory()) {
+                  if (!f.name.includes('~deleting-')) stack.push(p);
+                } else if (f.isFile() && f.name.endsWith('.zstd')) count += 1;
               }
             }
           } catch { /* 目录读取失败忽略 */ }
@@ -5182,6 +5187,7 @@ export function apply(ctx) {
             try { st1 = statSync(wsPath); } catch { continue; }
             if (!st1.isDirectory()) continue;
             for (const sid of readdirSync(wsPath)) {
+              if (sid.includes('~deleting-')) continue;
               const sidPath = join(wsPath, sid);
               let newest = 0;
               try {

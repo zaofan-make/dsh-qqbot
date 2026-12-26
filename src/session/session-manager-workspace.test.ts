@@ -182,3 +182,113 @@ it('2.1.0 (DSH 0.4.0+)：缺少官方公开归档/反归档方法时 fail-soft �
   expect(setState).not.toHaveBeenCalled();
   expect(state.archivedSessionIds).toEqual(['s-1']);
 });
+
+it('DSH 0.4.0-alpha.2：workspace/session-stop({ sessionIds }) 及时释放自有 AgentHandle 并保留归档映射；workspace/session-deleted 轮换持久化映射与清理投递日志', async () => {
+  mkdirSync('.tmp', { recursive: true });
+  const root = mkdtempSync(resolve('.tmp/session-manager-alpha2-'));
+  const listeners = new Map<string, Array<(...args: unknown[]) => unknown>>();
+  const ctx = {
+    get: () => undefined,
+    on: (ev: string, fn: (...args: unknown[]) => unknown) => {
+      const list = listeners.get(ev) ?? [];
+      list.push(fn);
+      listeners.set(ev, list);
+      return () => {
+        const arr = listeners.get(ev);
+        if (!arr) return;
+        const idx = arr.indexOf(fn);
+        if (idx >= 0) arr.splice(idx, 1);
+      };
+    },
+  };
+  const emitParallel = async (ev: string, payload: unknown) => {
+    const fns = [...(listeners.get(ev) ?? [])];
+    await Promise.all(fns.map((fn) => Promise.resolve(fn(payload))));
+  };
+
+  const disposedIds: string[] = [];
+  const cancelledIds: string[] = [];
+  const makeHandle = (sessionId: string): DshAgentHandle => ({
+    agent: {
+      id: sessionId,
+      ctx: ctx as DshAgentHandle['agent']['ctx'],
+      session: { id: sessionId },
+      cancel: vi.fn(() => { cancelledIds.push(sessionId); }),
+      followup: vi.fn(),
+      whenIdle: async () => {},
+    },
+    dispose: vi.fn(async () => { disposedIds.push(sessionId); }),
+  });
+
+  const externalAgent = {
+    id: 'ext-adopted-sid',
+    ctx: ctx as DshAgentHandle['agent']['ctx'],
+    session: { id: 'ext-adopted-sid' },
+    cancel: vi.fn(() => { cancelledIds.push('ext-adopted-sid'); }),
+    followup: vi.fn(),
+    whenIdle: async () => {},
+  };
+
+  const agents: DshAgentRegistry = {
+    get: (id: string) => (id === 'ext-adopted-sid' ? externalAgent : undefined),
+    resume: async () => { throw new Error('No stored session'); },
+    create: vi.fn(async ({ sessionId }) => makeHandle(sessionId)),
+  };
+  const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+  type Args = ConstructorParameters<typeof SessionManager>;
+  const manager = new SessionManager(ctx as unknown as Args[0], agents, {
+    appId: 'app-a2', cwd: root, dataRoot: root, sessionIdleTimeout: 0,
+    provider: 'test', model: 'initial',
+  } as Args[2], logger);
+
+  try {
+    // 1. 创建自有会话 + 借用会话
+    const recOwned = await manager.getOrCreate('group', 'g1', 'u1', { scope: 'group', targetId: 'g1' });
+    const ownedSid = String(recOwned.sessionId);
+    const ownedKey = manager.sessionKey('group', 'g1');
+
+    // 2. 派发 DSH 0.4.0-alpha.2 的 workspace/session-stop({ sessionIds })
+    await emitParallel('workspace/session-stop', { sessionIds: [ownedSid, 'unrelated-sid'] });
+    expect(cancelledIds).toContain(ownedSid);
+    expect(disposedIds).toContain(ownedSid);
+    expect(manager.findByPeer('group', 'g1')).toBeUndefined();
+    // 归档/停止阶段不破坏映射，确保若是归档而非删除，后续入站仍可反归档恢复
+    expect(manager.currentSessionId(ownedKey)).toBe(ownedSid);
+
+    // 3. 在投递日志登记一条待恢复记录，然后派发 workspace/session-deleted({ sessionIds })
+    manager.getDeliveryJournal().recordIntent({
+      deliveryId: `msg:${ownedSid}:m1`,
+      sessionKey: ownedKey,
+      sessionId: ownedSid,
+      scope: 'group',
+      peerId: 'g1',
+      senderId: 'u1',
+      content: 'hi',
+      platform: 'qq',
+      replyTarget: { scope: 'group', targetId: 'g1' },
+    });
+    expect(manager.getDeliveryJournal().listPending().some((e) => e.sessionId === ownedSid)).toBe(true);
+
+    await emitParallel('workspace/session-deleted', { sessionIds: [ownedSid] });
+    // 永久删除后：投递日志已丢弃、映射已轮换为全新随机 ID，避免下次入站复用已删除会话
+    expect(manager.getDeliveryJournal().listPending().some((e) => e.sessionId === ownedSid)).toBe(false);
+    const rotatedSid = manager.currentSessionId(ownedKey);
+    expect(rotatedSid).not.toBe(ownedSid);
+    expect(rotatedSid).toMatch(/^[0-9a-f-]{36}$/i);
+
+    // 4. 借用自 Web 的 adopted 会话遇 session-stop：只摘除本插件记录，绝不 dispose 外部句柄
+    const adoptedKey = manager.sessionKey('c2c', 'u-adopted');
+    (manager as unknown as { modelResolver: { setSessionId: (k: string, s: string) => void } })
+      .modelResolver.setSessionId(adoptedKey, 'ext-adopted-sid');
+    const recAdopted = await manager.getOrCreate('c2c', 'u-adopted', 'u-adopted', { scope: 'c2c', targetId: 'u-adopted' });
+    expect(recAdopted.adopted).toBe(true);
+    await emitParallel('workspace/session-stop', { sessionIds: ['ext-adopted-sid'] });
+    expect(manager.findByPeer('c2c', 'u-adopted')).toBeUndefined();
+    expect(externalAgent.cancel).not.toHaveBeenCalled();
+  } finally {
+    await manager.disposeAll();
+    expect(listeners.get('workspace/session-stop')?.length ?? 0).toBe(0);
+    expect(listeners.get('workspace/session-deleted')?.length ?? 0).toBe(0);
+    rmSync(root, { recursive: true, force: true });
+  }
+});

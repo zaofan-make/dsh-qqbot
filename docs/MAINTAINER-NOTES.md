@@ -6508,3 +6508,13 @@ getAll(scope) {
   1. `middleware-setup.ts` Step 3.5（`messageFilter` 去重与 `accessPolicy` 鉴权之后）：归一化写入 `ctx.state.nudge` / `msg.nudge`，**从 `nudge.from.username` / `member_nickname` 回填单聊缺失的 `msg.senderName` 并写入 `rememberUserName`**，同时向实例级网关事件总线派发 `QQ_NUDGE`（供 `caps.onGatewayEvent('QQ_NUDGE', fn)` 订阅）；
   2. `media-history.ts` + `middleware-setup.ts` Step 5/5.2 + `ext-inbound-context.ts`：群全量模式（`GROUP_MESSAGE_CREATE`）下戳机器人（`targetsBot === true`）统一判定为 `mentioned` / `wasMentioned = true`（不因无 `<@appId>` 被 `requireMention` 或价值评分误拦；群友互戳 `targetsBot === false` 仍保持非 @ 并记入群历史 `[戳一戳] ...`），同时开放 `ctx.nudge` 给 `onInbound`/`onDecide` 扩展；
   3. `inbound.ts` + `debounce.ts`：单聊/群聊入站标签显式标注 `[昵称 #短号 · 戳一戳]: "..."`（继续完整保留冒号+双引号与假标签转义防自定义戳一戳后缀提示词注入），且跳过群关键词 `autoRecall`。
+
+### DSH v0.4.0-alpha.2 兼容核查与永久删除释放接入（2026-12-26）
+
+- **全量 14 篇升级指南核查结论**：
+  - `dsh-qqbot` 早已切至 `ctx.agents.create()`，未使用 `AgentLoop.create()`、`timer`（`std:timer`）、`session/search`、`workspaceFiles`、`forge`、`ptc executionMode`、`subagents.startActivation` 等变更面，`packages/experimental/im*` 与 `packages/interaction/*` 在 `alpha.1 → alpha.2` 间无代码变更；`package.json` 的 `engines.dsh: ">=0.4.0-alpha.1"` 直接兼容 `alpha.2`。
+- **实装 2 项 `alpha.2` 永久删除兼容加固**：
+  1. `src/session/session-manager.ts`（`installWorkspaceLifecycleListeners`）：在构造函数中于根 `ctx` 注册 `workspace/session-stop`（同时兼容 `alpha.2` `{ sessionIds }` 与 `alpha.1` `{ sessionId }`）与 `workspace/session-deleted` 监听器并纳入 `hostListenerDisposers`：
+     - `workspace/session-stop`：推进 `sessionEpoch`、摘除内存记录，并对自有（`!record.adopted`）会话执行 `cancel` + `await handle.dispose()`，避免 DSH `deleteSession()` 在 `reserveDeletion` 时因写锁未释放而抛出 `WorkspaceSessionReleaseTimeoutError`；保持持久化映射不删以兼容 `archiveSession({ stopActivity: true })`；
+     - `workspace/session-deleted`：丢弃该会话的 `deliveryJournal` 待恢复条目，并对本实例归属的 `sessionKey` 轮换全新随机 `sessionId`、清理配置指纹/压缩产物与挂起备忘，防止下次入站复用已删除会话 ID。
+  2. `settings-host.js`：4 处 `~/.dsh/sessions/` 扫盘路径统一跳过 `~deleting-` 删除残留目录（`DELETION_RESIDUE_INFIX`）。
