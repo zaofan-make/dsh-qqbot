@@ -1,3 +1,16 @@
+## 2.1.2 (2026-12-26)
+
+### 兼容 `dsh-v0.4.0-alpha.2` 永久删除会话契约与生命周期释放（PR #177）
+
+- **全量审计 `dsh-v0.4.0-alpha.2` 14 份升级指南并补齐永久删除会话生命周期（`src/session/session-manager.ts`）**：
+  - 监听 `workspace/session-stop({ sessionIds })`：同步推进 `sessionEpoch` 与 `lifecycleGate.bumpResetGen(key)`（不退役 `sessionId`），通过 `inflightCreates` 精准作废尚未入表的在途 `getOrCreate` 建档/恢复，及时对自有句柄执行 `cancel({ kind: 'user' })` + `handle.dispose()` 释放写锁，避免永久删除触发 `WorkspaceSessionReleaseTimeoutError`；同时保留持久化 `peer → sessionId` 映射，确保 `archiveSession({ stopActivity: true })` 归档停止后下次入站仍可反归档续接；
+  - 监听 `workspace/session-deleted({ sessionIds })`：在 `await handle.dispose()` 之前同步完成 `deliveryJournal.dropBySession`、`lifecycleGate.bumpResetGen(key, sid)` 与全新随机 UUID 映射轮换，彻底消除并发复活旧 ID 窗口；严格区分「历史归属」与「当前绑定」（仅在 `currentSessionId(key) === sid` 时轮换映射与重置 peer 状态，删除 `/new` 换档前的旧派生档绝不误伤后继会话）；
+  - **鲁棒性与多账号隔离增强**：`adopted` 外部借用会话仅摘除本插件记录不误杀外部 Agent；首次 `dispose()` 抛错的自有句柄暂存 `pendingDisposeHandles` 并在后续停止/删除/`disposeAll` 自动重试；`notifyPeerReset` / `onPeerReset` 新增可选 `accountScope`（`platform:appId`）隔离同进程共 `dataRoot` 双账号防抖窗口；`inbound.ts` 将 `_lifecycleGenAfterCreate` 采样前移至 `getOrCreate` 返回后紧挨 `_origAgent`，覆盖工具/守则装配等待窗口。
+- **Web 设置页跳过永久删除残留目录（`settings-host.js`）**：
+  - 在全部 5 处 `~/.dsh/sessions/` 扫描入口跳过包含 `~deleting-` 的删除态目录，避免设置页扫出幽灵工作区/会话，并修复 `readCwdFromSessionHeader` 不再将空结果写入 `_cwdHeaderCache`。
+- **回归验证与文档**：补齐 9 项 `alpha.2` 生命周期/并发/后继绑定/失败重试/多账号隔离回归断言并更新 `docs/MAINTAINER-NOTES.md`。
+
+---
 ## 2.1.1 (2026-12-25)
 
 ### 接入 QQ 官方「戳一戳（`message_type=104` / `nudge`）」全链路与扩展事件（PR #176）

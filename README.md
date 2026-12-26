@@ -1,6 +1,6 @@
 # @zaofan/dsh-qqbot
 
-[![License: AFL-3.0](https://img.shields.io/badge/License-AFL--3.0-blue.svg)](./LICENSE) ![Platform](https://img.shields.io/badge/platform-QQ%20%2B%20Feishu%2FLark%20(dsh)-blue) ![Version](https://img.shields.io/badge/version-2.1.1-brightgreen)
+[![License: AFL-3.0](https://img.shields.io/badge/License-AFL--3.0-blue.svg)](./LICENSE) ![Platform](https://img.shields.io/badge/platform-QQ%20%2B%20Feishu%2FLark%20(dsh)-blue) ![Version](https://img.shields.io/badge/version-2.1.2-brightgreen)
 
 基于 [deepseek-harness](https://github.com/deepseek-ai/deepseek-harness) (dsh) 的多平台 IM 机器人**增强插件**（QQ 官方 Bot 直连 + **v2.0.0 起支持一等接管 DSH 官方 IM 渠道：飞书/Lark 等**）：为每个群聊/私聊分配独立 dsh 会话，并提供表情包图库、小传记忆、好感度、富媒体与按钮交互卡片、智能价值评分、定时任务、多实例人格、可视化设置面板与完整扩展生态。
 
