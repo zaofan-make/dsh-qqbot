@@ -292,6 +292,78 @@ export class SessionManager {
   /** 启动期未决投递恢复幂等标记 */
   private pendingDeliveryRecoveryRan = false;
   private readonly sessionEpoch = new Map<string, number>();
+  /** 在途 getOrCreate 索引（sessionId → 正在创建/恢复该 ID 的 sessionKey 集合），供 session-stop/deleted 精准作废尚未入表的在途创建 */
+  private readonly inflightCreates = new Map<string, Set<string>>();
+  /** 上次 dispose() 抛错的残留自有句柄（sessionId → 句柄集合），供后续 session-stop / session-deleted / disposeAll 重试释放 */
+  private readonly pendingDisposeHandles = new Map<string, Set<{ cancel: () => void; dispose: () => Promise<unknown> }>>();
+
+  /** 当前实例的账号作用域标识（用于 notifyPeerReset / onPeerReset 同进程共 dataRoot 账号隔离） */
+  resetAccountScope(): string {
+    const appId = String((this.config as { appId?: string }).appId ?? '').trim();
+    return appId ? `${this.platform}:${appId}` : '';
+  }
+
+  private trackInflightCreate(sid: string, key: string): void {
+    if (!sid || !key) return;
+    let set = this.inflightCreates.get(sid);
+    if (!set) {
+      set = new Set<string>();
+      this.inflightCreates.set(sid, set);
+    }
+    set.add(key);
+  }
+
+  private untrackInflightCreate(sid: string, key: string): void {
+    const set = this.inflightCreates.get(sid);
+    if (!set) return;
+    set.delete(key);
+    if (set.size === 0) this.inflightCreates.delete(sid);
+  }
+
+  private scheduleOwnedDispose(
+    sid: string,
+    key: string,
+    record: SessionRecord,
+    reason: string,
+  ): Promise<unknown> {
+    const entry = {
+      cancel: () => {
+        try { record.agent.cancel({ kind: 'user' }); } catch { /* ignore */ }
+      },
+      dispose: () => Promise.resolve().then(() => record.handle.dispose()),
+    };
+    entry.cancel();
+    return entry.dispose().catch((err) => {
+      let set = this.pendingDisposeHandles.get(sid);
+      if (!set) {
+        set = new Set();
+        this.pendingDisposeHandles.set(sid, set);
+      }
+      set.add(entry);
+      this.logger.warn(`${reason} dispose failed (queued for retry): key=${key} sid=${sid} err=${err instanceof Error ? err.message : String(err)}`);
+    });
+  }
+
+  private retryPendingDisposes(sid: string, reason: string): Promise<unknown>[] {
+    const set = this.pendingDisposeHandles.get(sid);
+    if (!set || set.size === 0) return [];
+    const tasks: Promise<unknown>[] = [];
+    for (const entry of [...set]) {
+      entry.cancel();
+      tasks.push(
+        entry.dispose().then(
+          () => {
+            set.delete(entry);
+            if (set.size === 0) this.pendingDisposeHandles.delete(sid);
+          },
+          (err) => {
+            this.logger.warn(`${reason} retry dispose failed: sid=${sid} err=${err instanceof Error ? err.message : String(err)}`);
+          },
+        ),
+      );
+    }
+    return tasks;
+  }
   /** 每会话 key 的原地路由写入代次（用于给原地切换与在途分叉建立共同提交顺序，防止迟到分叉覆盖后来的原地切换） */
   private readonly routeEpoch = new Map<string, number>();
   private bumpEpoch(key: string): number {
@@ -483,10 +555,11 @@ export class SessionManager {
     if (!hostCtx?.on) return;
 
     const extractIds = (req: unknown): string[] => {
-      const r = req as { sessionIds?: unknown; sessionId?: unknown } | undefined;
-      const rawList = Array.isArray(r?.sessionIds)
-        ? r.sessionIds
-        : (r?.sessionId !== undefined && r?.sessionId !== null ? [r.sessionId] : []);
+      const r = req as { sessionIds?: unknown; deletedSessionIds?: unknown; sessionId?: unknown } | undefined;
+      const rawList: unknown[] = [];
+      if (Array.isArray(r?.sessionIds)) rawList.push(...r.sessionIds);
+      if (Array.isArray(r?.deletedSessionIds)) rawList.push(...r.deletedSessionIds);
+      if (r?.sessionId !== undefined && r?.sessionId !== null) rawList.push(r.sessionId);
       const out: string[] = [];
       for (const item of rawList) {
         const s = String(item ?? '').trim();
@@ -502,25 +575,43 @@ export class SessionManager {
         if (ids.length === 0) return;
         const idSet = new Set(ids);
         const disposeTasks: Promise<unknown>[] = [];
+        const bumpedKeys = new Set<string>();
         for (const [key, record] of [...this.sessions.entries()]) {
           const sid = String(record.sessionId ?? '');
           if (!idSet.has(sid)) continue;
           // 推进 epoch，防止在途 getOrCreate / fork 在删除写锁期间重新发布旧句柄
           this.bumpEpoch(key);
+          bumpedKeys.add(key);
           this.sessions.delete(key);
           this.webDirectTurnSessions.delete(sid);
           this.clearTurnScopedBusyOverride(sid);
           if (!record.adopted) {
-            try { record.agent.cancel({ kind: 'user' }); } catch { /* ignore */ }
-            disposeTasks.push(
-              Promise.resolve()
-                .then(() => record.handle.dispose())
-                .catch((err) => {
-                  this.logger.warn(`workspace/session-stop dispose failed: key=${key} sid=${sid} err=${err instanceof Error ? err.message : String(err)}`);
-                }),
-            );
+            disposeTasks.push(this.scheduleOwnedDispose(sid, key, record, 'workspace/session-stop'));
           }
           this.logger.info(`workspace/session-stop released session: key=${key} sid=${sid}${record.adopted ? ' (adopted detached)' : ''}`);
+        }
+        // 即使会话尚未写入 this.sessions（例如首次建档或闲置回收后正卡在 getOrCreate 的 resume/create await 中），
+        // 也通过在途跟踪表与持久化当前绑定推进 epoch（不触碰 lifecycleGate 也不改映射，保留可逆归档能力），
+        // 防止在途创建返回后抢占 session.lock 导致 deleteSession 超时；同时重试此前 dispose 失败的残留句柄。
+        for (const sid of ids) {
+          this.webDirectTurnSessions.delete(sid);
+          this.clearTurnScopedBusyOverride(sid);
+          disposeTasks.push(...this.retryPendingDisposes(sid, 'workspace/session-stop'));
+          const inflightKeys = this.inflightCreates.get(sid);
+          if (inflightKeys) {
+            for (const ik of inflightKeys) {
+              if (!bumpedKeys.has(ik)) {
+                this.bumpEpoch(ik);
+                bumpedKeys.add(ik);
+              }
+            }
+          }
+          const mappedKey = this.sessionKeyOfSession(sid);
+          // 仅当该 key 当前仍绑定到被停 sid 时才推进 epoch，避免归档/停止历史旧档时打断已换档的后继会话
+          if (mappedKey && !bumpedKeys.has(mappedKey) && this.currentSessionId(mappedKey) === sid) {
+            this.bumpEpoch(mappedKey);
+            bumpedKeys.add(mappedKey);
+          }
         }
         if (disposeTasks.length > 0) {
           await Promise.allSettled(disposeTasks);
@@ -536,37 +627,62 @@ export class SessionManager {
         if (ids.length === 0) return;
         const idSet = new Set(ids);
 
-        // 1. 兜底释放任何仍残留内存的句柄（若 session-stop 未能提前命中）
+        // 1. 同步摘除任何仍残留内存的句柄（若 session-stop 未能提前命中），先登记 dispose 任务但不急着 await
         const disposeTasks: Promise<unknown>[] = [];
-        const touchedKeys = new Set<string>();
+        const touchedBySid = new Map<string, Set<string>>();
         for (const [key, record] of [...this.sessions.entries()]) {
           const sid = String(record.sessionId ?? '');
           if (!idSet.has(sid)) continue;
-          touchedKeys.add(key);
+          let keySet = touchedBySid.get(sid);
+          if (!keySet) {
+            keySet = new Set<string>();
+            touchedBySid.set(sid, keySet);
+          }
+          keySet.add(key);
           this.bumpEpoch(key);
           this.sessions.delete(key);
           this.webDirectTurnSessions.delete(sid);
           this.clearTurnScopedBusyOverride(sid);
           if (!record.adopted) {
-            try { record.agent.cancel({ kind: 'user' }); } catch { /* ignore */ }
-            disposeTasks.push(Promise.resolve().then(() => record.handle.dispose()).catch(() => {}));
+            disposeTasks.push(this.scheduleOwnedDispose(sid, key, record, 'workspace/session-deleted'));
           }
-        }
-        if (disposeTasks.length > 0) {
-          await Promise.allSettled(disposeTasks);
         }
 
-        // 2. 清理本实例拥有的持久化映射、投递日志与会话侧缓存
+        // 2. 在 await 句柄释放之前同步完成映射轮换、代次退役与投递日志丢弃，
+        //    彻底消除「dispose 尚未结束时并发消息按旧 ID 复活已删会话」及「await 期间实例已销毁」的窗口。
+        //    同时严格区分「历史归属」与「当前绑定」：若用户已换档到后继会话 F 后再删旧派生档 D，
+        //    只清 D 自身的投递日志与压缩产物，绝不改写当前绑定 F 或重置 peer 级状态。
         const dr = this.resolveDataRootSmart();
+        const accountScope = this.resetAccountScope();
         for (const sid of ids) {
+          this.webDirectTurnSessions.delete(sid);
+          this.clearTurnScopedBusyOverride(sid);
+          disposeTasks.push(...this.retryPendingDisposes(sid, 'workspace/session-deleted'));
           try { this.getDeliveryJournal().dropBySession(sid, 'session-deleted'); } catch { /* ignore */ }
           const ownedKey = this.sessionKeyOfSession(sid);
-          const keysForSid = new Set<string>();
-          if (ownedKey) keysForSid.add(ownedKey);
-          for (const tk of touchedKeys) {
-            if (this.currentSessionId(tk) === sid || tk === ownedKey) keysForSid.add(tk);
+          if (ownedKey && dr) {
+            try { clearSessionCompactArtifacts(dr, ownedKey, sid); } catch { /* ignore */ }
           }
-          for (const key of keysForSid) {
+
+          const boundKeysForSid = new Set<string>();
+          if (ownedKey && this.currentSessionId(ownedKey) === sid) {
+            boundKeysForSid.add(ownedKey);
+          }
+          const memKeys = touchedBySid.get(sid);
+          if (memKeys) {
+            for (const tk of memKeys) {
+              const curSid = this.currentSessionId(tk);
+              if (!curSid || curSid === sid) boundKeysForSid.add(tk);
+            }
+          }
+          const inflightKeys = this.inflightCreates.get(sid);
+          if (inflightKeys) {
+            for (const ik of inflightKeys) {
+              if (this.currentSessionId(ik) === sid) boundKeysForSid.add(ik);
+            }
+          }
+
+          for (const key of boundKeysForSid) {
             this.bumpEpoch(key);
             this.lifecycleGate.bumpResetGen(key, sid);
             // 与 remove() 同口径：轮换为全新随机 sessionId，防止下次入站重新派生已被删除/退役的确定性 ID
@@ -577,14 +693,19 @@ export class SessionManager {
             try { if (dr) clearSessionCompactArtifacts(dr, key, sid); } catch { /* ignore */ }
             const parsed = SessionManager.parseAnySessionKey(key);
             if (parsed) {
-              try { notifyPeerReset(dr, `${parsed.scope}:${parsed.peerId}`); } catch { /* ignore */ }
+              try { notifyPeerReset(dr, `${parsed.scope}:${parsed.peerId}`, accountScope); } catch { /* ignore */ }
             }
             this.logger.info(`workspace/session-deleted rotated mapping: key=${key} deleted=${sid} next=${nextFreshSid}`);
           }
         }
+
+        // 3. 最后等待残留句柄释放完成
+        if (disposeTasks.length > 0) {
+          await Promise.allSettled(disposeTasks);
+        }
       });
       if (typeof offDeleted === 'function') this.hostListenerDisposers.push(offDeleted as () => void);
-    } catch { /* ignore */ }
+    } catch { /* 宿主未注册该事件时静默跳过 */ }
   }
 
   /**
@@ -872,7 +993,7 @@ export class SessionManager {
         if (prevSid) {
           try { this.getDeliveryJournal().dropBySession(prevSid, 'session-retired'); } catch { /* ignore */ }
         }
-        try { notifyPeerReset(this.resolveDataRootSmart(), `${scope}:${peerId}`); } catch { /* ignore */ }
+        try { notifyPeerReset(this.resolveDataRootSmart(), `${scope}:${peerId}`, this.resetAccountScope()); } catch { /* ignore */ }
         try { clearPendingMemo(key); } catch { /* ignore */ }
         this.logger.info(`startNewSession: 无活跃记录 → 已另起新档 key=${key}${presetId ? ` preset=${presetId}` : ''}`);
         return 'rotated';
@@ -918,7 +1039,7 @@ export class SessionManager {
         try { this.modelResolver.setOverride(key, forkResult.sessionId, route); } catch { /* ignore */ }
       }
     }
-    try { notifyPeerReset(this.resolveDataRootSmart(), `${scope}:${peerId}`); } catch { /* ignore */ }
+    try { notifyPeerReset(this.resolveDataRootSmart(), `${scope}:${peerId}`, this.resetAccountScope()); } catch { /* ignore */ }
     try { clearPendingMemo(key); } catch { /* ignore */ }
     return 'forked';
   }
@@ -2210,6 +2331,9 @@ export class SessionManager {
         this.applyModelRoute(agent, route, 'live-override');
       }
     } else {
+      const trackedInflightSids = new Set<string>([String(sessionId)]);
+      this.trackInflightCreate(String(sessionId), key);
+      try {
       // preset 只解析一次：resume/create 共用同一组合(会话覆盖 > config), 避免重复 resolve/mount 目录
       const composed = await this.composePreset(this.effectivePreset(key));
       const slimPlan = this.resolveSlimPlan(key);
@@ -2308,6 +2432,8 @@ export class SessionManager {
             //   **禁止**在代次检查前写入 modelResolver.setSessionId —— 否则并发的延迟 fresh 切模型
             //   已确认的新会话 ID F 会被过期恢复覆写丢失！代次检查通过后会在提交处统一发布。
             sessionId = rotated;
+            trackedInflightSids.add(String(rotated));
+            this.trackInflightCreate(String(rotated), key);
             localSetupCtx = undefined;
             const created2 = await this.agents.create({
               sessionId: rotated,
@@ -2326,6 +2452,11 @@ export class SessionManager {
             // 需求 A · POC：新建会话建档（轮换后的 id）
             if (slimPlan && composed.setup && !this.lockSlimSession(rotated, slimPlan, composed.agentPreset ?? '')) this.rollbackSlim(created2.agent);
           }
+        }
+      }
+      } finally {
+        for (const trackedSid of trackedInflightSids) {
+          this.untrackInflightCreate(trackedSid, key);
         }
       }
     }
@@ -2384,7 +2515,7 @@ export class SessionManager {
       if (this.modelResolver.getSessionId(key) === sessionId) {
         try {
           if (latestRec) this.modelResolver.setSessionId(key, latestRec.sessionId);
-          else this.modelResolver.clearSessionId(key);
+          else if (opts?.forceNew === true) this.modelResolver.clearSessionId(key);
         } catch { /* ignore */ }
       }
       // forceNew 被取代：**不能**返回旧档（用户会收到"开新成功"的回执，实际还在旧档）
@@ -5509,7 +5640,7 @@ export class SessionManager {
     const nextFreshSid = SessionId(randomUUID());
     try { this.modelResolver.setSessionId(key, nextFreshSid); } catch { /* ignore */ }
     // 无论当前内存是否已有活跃会话，重置命令都应清理本会话的静默暂存与未派发防抖窗
-    try { notifyPeerReset(this.resolveDataRootSmart(), `${scope}:${peerId}`); } catch { /* ignore */ }
+    try { notifyPeerReset(this.resolveDataRootSmart(), `${scope}:${peerId}`, this.resetAccountScope()); } catch { /* ignore */ }
     try { clearPendingMemo(key); } catch { /* ignore */ }
     const record = this.sessions.get(key);
     if (!record) return;
@@ -5547,7 +5678,12 @@ export class SessionManager {
     for (const record of owned) {
       record.agent.cancel({ kind: 'user' });
     }
-    await Promise.allSettled(owned.map((r) => r.handle.dispose()));
+    const retryTasks: Promise<unknown>[] = [];
+    for (const sid of [...this.pendingDisposeHandles.keys()]) {
+      retryTasks.push(...this.retryPendingDisposes(sid, 'disposeAll'));
+    }
+    this.inflightCreates.clear();
+    await Promise.allSettled([...owned.map((r) => r.handle.dispose()), ...retryTasks]);
     this.logger.info(`all sessions disposed (count=${records.length}, owned=${owned.length}, adopted=${records.length - owned.length})`);
   }
 

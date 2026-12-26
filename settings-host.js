@@ -2539,9 +2539,9 @@ export function apply(ctx) {
         let ents = [];
         try { ents = readdirSync(cur, { withFileTypes: true }); } catch { continue; }
         for (const f of ents) {
+          if (f.name.includes('~deleting-')) continue;
           const p = join(cur, f.name);
           if (f.isDirectory()) {
-            if (f.name.includes('~deleting-')) continue;
             stack.push(p);
             continue;
           }
@@ -2554,7 +2554,7 @@ export function apply(ctx) {
         }
       }
     }
-    _cwdHeaderCache.set(dirName, result);
+    if (result) _cwdHeaderCache.set(dirName, result);
     return result;
   }
 
@@ -2632,7 +2632,7 @@ export function apply(ctx) {
       const out = [];
       if (existsSync(sessionsRoot)) {
         for (const ent of readdirSync(sessionsRoot, { withFileTypes: true })) {
-          if (!ent.isDirectory()) continue;
+          if (!ent.isDirectory() || ent.name.includes('~deleting-')) continue;
           const dir = join(sessionsRoot, ent.name);
           let count = 0;
           try {
@@ -2641,9 +2641,10 @@ export function apply(ctx) {
             while (stack.length) {
               const cur = stack.pop();
               for (const f of readdirSync(cur, { withFileTypes: true })) {
+                if (f.name.includes('~deleting-')) continue;
                 const p = join(cur, f.name);
                 if (f.isDirectory()) {
-                  if (!f.name.includes('~deleting-')) stack.push(p);
+                  stack.push(p);
                 } else if (f.isFile() && f.name.endsWith('.zstd')) count += 1;
               }
             }
@@ -5182,6 +5183,7 @@ export function apply(ctx) {
         const root = home ? join(home, '.dsh', 'sessions') : '';
         if (root && existsSync(root)) {
           for (const wsDir of readdirSync(root)) {
+            if (wsDir.includes('~deleting-')) continue;
             const wsPath = join(root, wsDir);
             let st1 = null;
             try { st1 = statSync(wsPath); } catch { continue; }
