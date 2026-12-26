@@ -2576,8 +2576,7 @@ export class SessionManager {
         try {
           await (record.handle?.dispose?.() ?? Promise.resolve());
         } catch (err) {
-          this.enqueuePendingDispose(String(sessionId), agent, handle);
-          this.logger.warn(`getOrCreate disposed-manager cleanup failed (queued for retry): key=${key} sid=${sessionId} err=${err instanceof Error ? err.message : String(err)}`);
+          this.logger.warn(`getOrCreate disposed-manager cleanup failed (manager already disposed): key=${key} sid=${sessionId} err=${err instanceof Error ? err.message : String(err)}`);
         }
       }
       throw new Error(`getOrCreate: SessionManager 已卸载，拒绝发布会话 key=${key}`);
