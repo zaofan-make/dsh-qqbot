@@ -320,26 +320,34 @@ export class SessionManager {
     if (set.size === 0) this.inflightCreates.delete(sid);
   }
 
+  private enqueuePendingDispose(
+    sid: string,
+    agent: DshAgent,
+    handle: DshAgentHandle,
+  ): void {
+    if (!sid || !handle?.dispose) return;
+    let set = this.pendingDisposeHandles.get(sid);
+    if (!set) {
+      set = new Set();
+      this.pendingDisposeHandles.set(sid, set);
+    }
+    set.add({
+      cancel: () => {
+        try { agent.cancel({ kind: 'user' }); } catch { /* ignore */ }
+      },
+      dispose: () => Promise.resolve().then(() => handle.dispose()),
+    });
+  }
+
   private scheduleOwnedDispose(
     sid: string,
     key: string,
     record: SessionRecord,
     reason: string,
   ): Promise<unknown> {
-    const entry = {
-      cancel: () => {
-        try { record.agent.cancel({ kind: 'user' }); } catch { /* ignore */ }
-      },
-      dispose: () => Promise.resolve().then(() => record.handle.dispose()),
-    };
-    entry.cancel();
-    return entry.dispose().catch((err) => {
-      let set = this.pendingDisposeHandles.get(sid);
-      if (!set) {
-        set = new Set();
-        this.pendingDisposeHandles.set(sid, set);
-      }
-      set.add(entry);
+    try { record.agent.cancel({ kind: 'user' }); } catch { /* ignore */ }
+    return Promise.resolve().then(() => record.handle.dispose()).catch((err) => {
+      this.enqueuePendingDispose(sid, record.agent, record.handle);
       this.logger.warn(`${reason} dispose failed (queued for retry): key=${key} sid=${sid} err=${err instanceof Error ? err.message : String(err)}`);
     });
   }
@@ -579,8 +587,10 @@ export class SessionManager {
         for (const [key, record] of [...this.sessions.entries()]) {
           const sid = String(record.sessionId ?? '');
           if (!idSet.has(sid)) continue;
-          // 推进 epoch，防止在途 getOrCreate / fork 在删除写锁期间重新发布旧句柄
+          // 推进 epoch 与 lifecycleGate 代次（但不退役 sessionId，保留可逆归档后续接能力），
+          // 既防在途 getOrCreate 发布旧句柄，也阻断已取得旧 record、正等待 callWakeHooks 的入站向已释放 Agent 派发
           this.bumpEpoch(key);
+          this.lifecycleGate.bumpResetGen(key);
           bumpedKeys.add(key);
           this.sessions.delete(key);
           this.webDirectTurnSessions.delete(sid);
@@ -2498,7 +2508,12 @@ export class SessionManager {
       const safeToKill = handle !== undefined && agent !== curRec?.agent;
       if (safeToKill) {
         try { agent.cancel({ kind: 'user' }); } catch { /* 已结束 */ }
-        try { await (record.handle?.dispose?.() ?? Promise.resolve()); } catch { /* ignore */ }
+        try {
+          await (record.handle?.dispose?.() ?? Promise.resolve());
+        } catch (err) {
+          if (handle) this.enqueuePendingDispose(String(sessionId), agent, handle);
+          this.logger.warn(`getOrCreate stale dispose failed (queued for retry): key=${key} sid=${sessionId} err=${err instanceof Error ? err.message : String(err)}`);
+        }
       }
       // ★★ 4.2（第五版修正）：**映射修复必须在 forceNew 抛错之前** ——
       //   反例：普通调用 B 在 forceNew 调用 A 轮换出 ID 之后、A 创建之前读到该 ID；
@@ -2558,7 +2573,12 @@ export class SessionManager {
       } catch { /* ignore */ }
       if (handle !== undefined && !adoptedByLiveMgr) {
         try { agent.cancel({ kind: 'user' }); } catch { /* ignore */ }
-        try { await (record.handle?.dispose?.() ?? Promise.resolve()); } catch { /* ignore */ }
+        try {
+          await (record.handle?.dispose?.() ?? Promise.resolve());
+        } catch (err) {
+          this.enqueuePendingDispose(String(sessionId), agent, handle);
+          this.logger.warn(`getOrCreate disposed-manager cleanup failed (queued for retry): key=${key} sid=${sessionId} err=${err instanceof Error ? err.message : String(err)}`);
+        }
       }
       throw new Error(`getOrCreate: SessionManager 已卸载，拒绝发布会话 key=${key}`);
     }

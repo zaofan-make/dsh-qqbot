@@ -249,10 +249,14 @@ it('DSH 0.4.0-alpha.2：workspace/session-stop({ sessionIds }) 及时释放自�
     const ownedKey = manager.sessionKey('group', 'g1');
 
     // 2. 派发 DSH 0.4.0-alpha.2 的 workspace/session-stop({ sessionIds })
+    const genBeforeStop = manager.lifecycleGate.getResetGen(ownedKey);
     await emitParallel('workspace/session-stop', { sessionIds: [ownedSid, 'unrelated-sid'] });
     expect(cancelledIds).toContain(ownedSid);
     expect(disposedIds).toContain(ownedSid);
     expect(manager.findByPeer('group', 'g1')).toBeUndefined();
+    // 推进 lifecycleGate 代次阻断已持有旧记录的在途入站，但绝不退役 sessionId（确保可逆归档后续接）
+    expect(manager.lifecycleGate.getResetGen(ownedKey)).toBeGreaterThan(genBeforeStop);
+    expect(manager.lifecycleGate.isRetired(ownedSid)).toBe(false);
     // 归档/停止阶段不破坏映射，确保若是归档而非删除，后续入站仍可反归档恢复
     expect(manager.currentSessionId(ownedKey)).toBe(ownedSid);
 

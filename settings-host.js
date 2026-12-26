@@ -8332,7 +8332,7 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
     // 会话目录名可能是纯 uuid，也可能带 'session-' 前缀，两种都认
     const candidates = [id, 'session-' + id];
     for (const ws of wsDirs) {
-      if (!ws.startsWith('--')) continue;
+      if (!ws.startsWith('--') || ws.includes('~deleting-')) continue;
       const wsDir = join(root, ws);
       let subs = [];
       try { subs = readdirSync(wsDir); } catch { continue; }
