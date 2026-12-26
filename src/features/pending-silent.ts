@@ -15,10 +15,15 @@ import { resolve } from 'node:path';
 const MAX_LINES_PER_PEER = 20;
 const MAX_PEERS_PER_ROOT = 200;
 
+interface ResetListenerEntry {
+  fn: (peerKey: string) => void;
+  accountScope: string;
+}
+
 const queuesByKey = new Map<string, string[]>();
 const resetGenByKey = new Map<string, number>();
 const rootMinGenByRoot = new Map<string, number>();
-const resetListenersByRoot = new Map<string, Set<(peerKey: string) => void>>();
+const resetListenersByRoot = new Map<string, Set<ResetListenerEntry>>();
 let globalResetGen = 0;
 
 function normRoot(dataRoot: string | undefined): string {
@@ -134,30 +139,42 @@ export function clearPendingSilent(dataRoot: string | undefined, peerKey: string
   resetGenByKey.set(k, ++globalResetGen);
 }
 
-/** 结构化会话重置通知（由 SessionManager.startNewSession / remove 成功时调用）：清暂存 + 递增代次 + 通知防抖层清窗 */
-export function notifyPeerReset(dataRoot: string | undefined, peerKey: string): void {
+/** 结构化会话重置通知（由 SessionManager.startNewSession / remove / session-deleted 成功时调用）：清暂存 + 递增代次 + 通知防抖层清窗 */
+export function notifyPeerReset(
+  dataRoot: string | undefined,
+  peerKey: string,
+  accountScope?: string,
+): void {
   if (!peerKey) return;
   clearPendingSilent(dataRoot, peerKey);
   const root = normRoot(dataRoot);
+  const scope = String(accountScope ?? '').trim();
   const listeners = resetListenersByRoot.get(root);
   if (listeners) {
-    for (const fn of [...listeners]) {
-      try { fn(peerKey); } catch { /* ignore */ }
+    for (const entry of [...listeners]) {
+      // 同进程多账号共用 dataRoot 时按账号身份隔离防抖清窗；任一侧未提供 scope 时保持向后兼容
+      if (scope && entry.accountScope && scope !== entry.accountScope) continue;
+      try { entry.fn(peerKey); } catch { /* ignore */ }
     }
   }
 }
 
-/** 订阅某数据根的会话重置事件（供 debounceLayer 联动 clearPeer） */
-export function onPeerReset(dataRoot: string | undefined, fn: (peerKey: string) => void): () => void {
+/** 订阅某数据根的会话重置事件（供 debounceLayer 联动 clearPeer；可传入 accountScope 实现共 dataRoot 账号隔离） */
+export function onPeerReset(
+  dataRoot: string | undefined,
+  fn: (peerKey: string) => void,
+  accountScope?: string,
+): () => void {
   const root = normRoot(dataRoot);
   let set = resetListenersByRoot.get(root);
   if (!set) {
     set = new Set();
     resetListenersByRoot.set(root, set);
   }
-  set.add(fn);
+  const entry: ResetListenerEntry = { fn, accountScope: String(accountScope ?? '').trim() };
+  set.add(entry);
   return () => {
-    set?.delete(fn);
+    set?.delete(entry);
     if (set && set.size === 0) resetListenersByRoot.delete(root);
   };
 }

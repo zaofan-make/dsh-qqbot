@@ -2539,8 +2539,12 @@ export function apply(ctx) {
         let ents = [];
         try { ents = readdirSync(cur, { withFileTypes: true }); } catch { continue; }
         for (const f of ents) {
+          if (f.name.includes('~deleting-')) continue;
           const p = join(cur, f.name);
-          if (f.isDirectory()) { stack.push(p); continue; }
+          if (f.isDirectory()) {
+            stack.push(p);
+            continue;
+          }
           if (!/session.*\.jsonl\.zstd$/i.test(f.name)) continue;
           try {
             const txt = z.zstdDecompressSync(readFileSync(p)).toString('utf8');
@@ -2550,7 +2554,7 @@ export function apply(ctx) {
         }
       }
     }
-    _cwdHeaderCache.set(dirName, result);
+    if (result) _cwdHeaderCache.set(dirName, result);
     return result;
   }
 
@@ -2581,7 +2585,7 @@ export function apply(ctx) {
             let ents = [];
             try { ents = readdirSync(cur, { withFileTypes: true }); } catch { continue; }
             for (const f of ents) {
-              if (!f.isDirectory()) continue;
+              if (!f.isDirectory() || f.name.includes('~deleting-')) continue;
               // 会话子目录名就是 sessionId（UUID）
               if (/^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(f.name)) sidSet.add(f.name);
               stack.push(join(cur, f.name));
@@ -2628,7 +2632,7 @@ export function apply(ctx) {
       const out = [];
       if (existsSync(sessionsRoot)) {
         for (const ent of readdirSync(sessionsRoot, { withFileTypes: true })) {
-          if (!ent.isDirectory()) continue;
+          if (!ent.isDirectory() || ent.name.includes('~deleting-')) continue;
           const dir = join(sessionsRoot, ent.name);
           let count = 0;
           try {
@@ -2637,9 +2641,11 @@ export function apply(ctx) {
             while (stack.length) {
               const cur = stack.pop();
               for (const f of readdirSync(cur, { withFileTypes: true })) {
+                if (f.name.includes('~deleting-')) continue;
                 const p = join(cur, f.name);
-                if (f.isDirectory()) stack.push(p);
-                else if (f.isFile() && f.name.endsWith('.zstd')) count += 1;
+                if (f.isDirectory()) {
+                  stack.push(p);
+                } else if (f.isFile() && f.name.endsWith('.zstd')) count += 1;
               }
             }
           } catch { /* 目录读取失败忽略 */ }
@@ -5177,11 +5183,13 @@ export function apply(ctx) {
         const root = home ? join(home, '.dsh', 'sessions') : '';
         if (root && existsSync(root)) {
           for (const wsDir of readdirSync(root)) {
+            if (wsDir.includes('~deleting-')) continue;
             const wsPath = join(root, wsDir);
             let st1 = null;
             try { st1 = statSync(wsPath); } catch { continue; }
             if (!st1.isDirectory()) continue;
             for (const sid of readdirSync(wsPath)) {
+              if (sid.includes('~deleting-')) continue;
               const sidPath = join(wsPath, sid);
               let newest = 0;
               try {
@@ -8324,7 +8332,7 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
     // 会话目录名可能是纯 uuid，也可能带 'session-' 前缀，两种都认
     const candidates = [id, 'session-' + id];
     for (const ws of wsDirs) {
-      if (!ws.startsWith('--')) continue;
+      if (!ws.startsWith('--') || ws.includes('~deleting-')) continue;
       const wsDir = join(root, ws);
       let subs = [];
       try { subs = readdirSync(wsDir); } catch { continue; }

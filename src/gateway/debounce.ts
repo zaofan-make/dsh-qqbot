@@ -673,7 +673,10 @@ export function debounceLayer(
     }
   };
   onControl?.({ clearPeer: clearPeerWindow });
-  const offPeerReset = onPeerReset(dataRootOf(config), clearPeerWindow);
+  const resetScope = typeof manager?.resetAccountScope === 'function'
+    ? manager.resetAccountScope()
+    : (config.appId ? `qq:${String(config.appId).trim()}` : '');
+  const offPeerReset = onPeerReset(dataRootOf(config), clearPeerWindow, resetScope);
 
   function runPeerFlushSerial(key: string, task: () => Promise<void>): Promise<void> {
     const prev = peerFlushTail.get(key) ?? Promise.resolve();

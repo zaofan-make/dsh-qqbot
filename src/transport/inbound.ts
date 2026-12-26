@@ -782,6 +782,10 @@ export async function handleInbound(
     return;
   }
   const _origAgent = record.agent;
+  // 紧跟 getOrCreate 返回立刻采样 lifecycleGate 代次，覆盖下方 ensureChannelTools/Context/Rules 全部 await 窗口
+  const _lifecycleGenAfterCreate = typeof (manager as { getLifecycleGen?: (s: ChatScope, p: string) => number }).getLifecycleGen === 'function'
+    ? (manager as { getLifecycleGen: (s: ChatScope, p: string) => number }).getLifecycleGen(scope, peerId)
+    : undefined;
 
   // ── 工具自愈：setup 竞态漏装时补注册通道工具(幂等,几乎零开销) ──
   try {
@@ -802,9 +806,20 @@ export async function handleInbound(
     logger.debug(`ensureGroupRules error: ${err instanceof Error ? err.message : String(err)}`);
   }
 
-  // ── 先校验重置代次再取出共享暂存队列：若在 getOrCreate/工具装配期间发生了 /new，直接拒收旧任务，
-  //    绝不把换档后新会话刚收到的静默摘要偷走丢弃 ──
+  // ── 先校验重置/停止代次再取出共享暂存队列：若在 getOrCreate/工具装配期间发生了 /new 或 session-stop，
+  //    直接拒收旧任务，绝不把新会话暂存偷走，也绝不把消息派发给已被停止释放的旧 Agent ──
   if (currentPeerResetGen(_pendingDr, _pendingPeerKey) !== _genBeforeCreate) {
+    setInboundResult(false, 'session-reset');
+    return;
+  }
+  const _preGate = manager as {
+    isSessionCurrent?: (s: ChatScope, p: string, expectedGen: number, sid?: string) => boolean;
+  };
+  if (
+    _lifecycleGenAfterCreate !== undefined
+    && typeof _preGate.isSessionCurrent === 'function'
+    && !_preGate.isSessionCurrent(scope, peerId, _lifecycleGenAfterCreate, record.sessionId)
+  ) {
     setInboundResult(false, 'session-reset');
     return;
   }
@@ -828,9 +843,6 @@ export async function handleInbound(
       _commitPendingSilent();
     }
   };
-  const _lifecycleGenAfterCreate = typeof (manager as { getLifecycleGen?: (s: ChatScope, p: string) => number }).getLifecycleGen === 'function'
-    ? (manager as { getLifecycleGen: (s: ChatScope, p: string) => number }).getLifecycleGen(scope, peerId)
-    : undefined;
   const _isStaleAfterReset = (): boolean => {
     // /new 或 /bot-reset 无论发生在 getOrCreate 期间还是之后，都会推进 pending-silent 的 peerResetGen
     if (currentPeerResetGen(_pendingDr, _pendingPeerKey) !== _genBeforeCreate) return true;
