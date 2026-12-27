@@ -757,7 +757,12 @@ export async function httpsRequestViaProxy(
     });
   } catch (err) {
     if (prebuiltSocket && !prebuiltSocket.destroyed) prebuiltSocket.destroy();
-    throw new Error(sanitizeTelegramSecretText(err));
+    const wrapped = new Error(sanitizeTelegramSecretText(err));
+    // 仅在原错误确属请求发送前的建连/TLS 握手失败时保留可安全重试标记
+    if ((err as { beforeRequestSent?: boolean })?.beforeRequestSent === true) {
+      (wrapped as Error & { beforeRequestSent?: boolean }).beforeRequestSent = true;
+    }
+    throw wrapped;
   } finally {
     clearTimeout(deadlineTimer);
     signal?.removeEventListener('abort', onOuterAbort);

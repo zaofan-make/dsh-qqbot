@@ -314,10 +314,10 @@ class RootImBridgeCoordinator {
   }
 
   private wantSupplementalSourceFor(satoriId: string): boolean {
-    for (const m of this.members.values()) {
-      if (m.wantSupplementalSource && m.claims.has(satoriId)) return true;
-    }
-    return false;
+    const entry = this.runtimes.get(satoriId);
+    if (!entry) return false;
+    const owner = this.members.get(entry.ownerMemberId);
+    return Boolean(owner && owner.wantSupplementalSource && owner.claims.has(satoriId));
   }
 
   private anyWantSupplementalSource(): boolean {

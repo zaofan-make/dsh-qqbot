@@ -1,5 +1,6 @@
 import { describe, expect, it, afterEach } from 'vitest';
 import http from 'node:http';
+import net from 'node:net';
 import {
   BotApiCallbackStore,
   buildMultipartBody,
@@ -147,5 +148,66 @@ describe('Telegram Bot API (no api_id) utilities', () => {
       errorCode: 429,
       retryAfterSec: 7,
     });
+  });
+
+  it('TelegramBotApiClient transparently retries when proxy CONNECT handshake drops on attempt 1 (preserves beforeRequestSent across outer catch)', async () => {
+    const { port: apiPort } = await startMockHttpApi((req, _body, res) => {
+      if ((req.url || '').endsWith('/getMe')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result: { id: 1234567890, is_bot: true, username: 'recovered_after_jitter' } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    let connectCount = 0;
+    const proxyServer = net.createServer((clientSock) => {
+      connectCount += 1;
+      const attempt = connectCount;
+      let buf = '';
+      const onData = (chunk: Buffer) => {
+        buf += chunk.toString('utf8');
+        const idx = buf.indexOf('\r\n\r\n');
+        if (idx < 0) return;
+        clientSock.off('data', onData);
+        if (attempt === 1) {
+          // 模拟首次代理握手阶段断连（尚未向远端发出任何 HTTP 报文）
+          clientSock.destroy();
+          return;
+        }
+        const rest = Buffer.from(buf.slice(idx + 4), 'utf8');
+        const upstream = net.connect(apiPort, '127.0.0.1', () => {
+          clientSock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+          if (rest.length) upstream.write(rest);
+          clientSock.pipe(upstream);
+          upstream.pipe(clientSock);
+        });
+        upstream.on('error', () => clientSock.destroy());
+        clientSock.on('error', () => upstream.destroy());
+      };
+      clientSock.on('data', onData);
+    });
+    const proxyPort = await new Promise<number>((resolve, reject) => {
+      proxyServer.once('error', reject);
+      proxyServer.listen(0, '127.0.0.1', () => {
+        const addr = proxyServer.address();
+        if (!addr || typeof addr === 'string') return reject(new Error('invalid proxy address'));
+        resolve(addr.port);
+      });
+    });
+
+    try {
+      const client = new TelegramBotApiClient({
+        token: ['1234567890', 'FAKE_TEST_SECRET_VALUE_00001'].join(':'),
+        apiBase: `http://127.0.0.1:${apiPort}`,
+        proxy: `http://127.0.0.1:${proxyPort}`,
+      });
+      const me = await client.call<{ username: string }>('getMe', {}, { timeoutMs: 5000 });
+      expect(me.username).toBe('recovered_after_jitter');
+      expect(connectCount).toBe(2);
+    } finally {
+      await new Promise<void>((r) => proxyServer.close(() => r()));
+    }
   });
 });

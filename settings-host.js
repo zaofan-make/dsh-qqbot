@@ -1150,6 +1150,30 @@ export function apply(ctx) {
           merged.appId = tm[1];
         }
       }
+      // 跨账号唯一性校验：通用 /update 切换 officialSatoriId / Bot Token 时，阻止与其他已启用账号撞号
+      const nextEffSid = String(
+        (tgEnabledEff && typeof merged?.telegramHost?.botToken === 'string' && telegramSatoriIdOfToken(merged.telegramHost.botToken))
+        || merged?.officialSatoriId
+        || '',
+      ).trim().toLowerCase();
+      if (nextEffSid && merged?.disabled !== true) {
+        try {
+          const { bots: patchBots } = parsePatch();
+          for (const b of patchBots) {
+            const bNs = String(b.cfg?.settingsNs || b.id);
+            if (b.id === ns || bNs === ns) continue;
+            let bOwn = {};
+            try { bOwn = readOwnSettings(bNs) || {}; } catch { bOwn = {}; }
+            if (b.disabled || bOwn.disabled === true) continue;
+            const otherSid = effectiveOfficialSatoriIdFor(b, bOwn).toLowerCase();
+            if (otherSid && otherSid === nextEffSid) {
+              return writeJson(res, 409, {
+                error: `保存被拒：账号 ${b.id} 已绑定相同的官方机器人 ${nextEffSid}，同时启用会导致双连互踢，请先停用该账号或更换 Bot Token`,
+              });
+            }
+          }
+        } catch { /* ignore */ }
+      }
       const file = writeOwnSettings(ns, merged);
       // ★ 2026-10-28：extMetaTool 是「热开关」—— config 是启动快照，面板保存后不会自己变，
       //   所以这里写一份进程级标记（桥与插件同进程，globalThis 共享），插件下次扫描(≤15s)即可读到。
@@ -1258,8 +1282,8 @@ export function apply(ctx) {
       const cw = ownCw !== undefined ? ownCw : yamlScalar(cfg.cwd);
       if (dr) return dr;
       const baseCwd = absCwd(cw) || cw || process.cwd();
-      const transport = String(own.transport || yamlScalar(cfg.transport) || '').trim();
-      const satoriId = String(own.officialSatoriId || yamlScalar(cfg.officialSatoriId) || '').trim();
+      const satoriId = effectiveOfficialSatoriIdFor(b, own);
+      const transport = String(own.transport || yamlScalar(cfg.transport) || (satoriId ? 'official-im' : '')).trim();
       if (transport === 'official-im' || satoriId) {
         const plat = String(
           own.platform || yamlScalar(cfg.platform) || (satoriId.includes(':') ? satoriId.split(':')[0] : ''),
@@ -2331,7 +2355,14 @@ export function apply(ctx) {
         try {
           const p = ownSettingsPath(nsKey);
           if (snap.existed) writeFileSync(p, snap.raw, 'utf8');
-          else if (existsSync(p)) rmSync(p, { force: true });
+          else {
+            if (existsSync(p)) rmSync(p, { force: true });
+            // 若本次新建槽连带写出了新的写入者指纹，回滚时一并清除，防残留锁阻断其他 profile
+            if (!snap.writerExisted) {
+              const wp = nsWriterPath(nsKey);
+              if (existsSync(wp)) rmSync(wp, { force: true });
+            }
+          }
           try { ownSettingsCache.delete(ownCacheKeyOf(nsKey)); } catch { /* ignore */ }
         } catch { /* best-effort rollback */ }
       }
@@ -2339,13 +2370,15 @@ export function apply(ctx) {
     const changedEntries = [];
     for (const inst of instances) {
       if (inst.remove) continue;
-      const nsKey = String(inst.settingsNs || inst.id);
+      // 已有自定义 settingsNs 的条目优先沿用 patch 中的原 settingsNs，避免浏览器仅传 id 时写错槽位
+      const origForNs = bots.find((b) => b.id === String(inst.id));
+      const nsKey = String(inst.settingsNs || origForNs?.cfg?.settingsNs || inst.id);
       let snap = null;
       if (!ownSnapshots.has(nsKey)) {
         const p = ownSettingsPath(nsKey);
         if (existsSync(p)) {
           try {
-            snap = { existed: true, raw: readFileSync(p, 'utf8') };
+            snap = { existed: true, raw: readFileSync(p, 'utf8'), writerExisted: true };
           } catch (snapErr) {
             // 只有本次要写 Telegram 托管的事务槽才必须拿到快照（失败即中止，防误删原文件）；
             // 其余槽沿用基线语义：读不到快照不阻断整批（例如运营方原本仍能落盘的停用操作）。
@@ -2357,7 +2390,7 @@ export function apply(ctx) {
             snap = null;
           }
         } else {
-          snap = { existed: false, raw: '' };
+          snap = { existed: false, raw: '', writerExisted: existsSync(nsWriterPath(nsKey)) };
         }
       }
       const cur = readOwnSettings(nsKey);
@@ -2797,7 +2830,13 @@ export function apply(ctx) {
         const targetNs = settingsNsFor(nsStr);
         try {
           const own0 = readOwnSettings(targetNs);
-          savedProxy = String(own0?.telegramHost?.proxy || readRawTelegramHostFromConfig(ctx.settings, targetNs)?.proxy || '').trim();
+          const ownTg = own0 && own0.telegramHost && typeof own0.telegramHost === 'object' ? own0.telegramHost : null;
+          // 显式保存的空字符串 '' 代表用户已切换为直连，不可用 || 回退到旧宿主配置
+          if (ownTg && Object.prototype.hasOwnProperty.call(ownTg, 'proxy')) {
+            savedProxy = String(ownTg.proxy ?? '').trim();
+          } else {
+            savedProxy = String(readRawTelegramHostFromConfig(ctx.settings, targetNs)?.proxy ?? '').trim();
+          }
         } catch { /* ignore */ }
       }
       if (!proxyUrl && body?.useSaved === true) {
