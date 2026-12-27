@@ -1918,9 +1918,11 @@ export function apply(ctx) {
   function ysec(v) { const s = String(v ?? ''); return /^[A-Za-z0-9+/=_\-]+$/.test(s) ? s : yq(s) }
   /** 顶层块行判断(0 缩进以 "- " 开头) */
   function isTopLine(l) { return /^-\s/.test(l) }
+  /** 合法机器人实例 ID 前缀（主 im-qqbot* + 历史 im-tg* 均识别） */
+  const BOT_ID_RE = /^im-(?:qqbot|tg)(-|$)/;
   /** 块头是 im-qqbot（含历史 im-tg）实例? */
-  // ⚠️ 取值后必须 unq()：文件里可能是 `- id: '1'`（自动加过引号），带引号会让 /^im-qqbot/ 判不出来
-  function isBotHead(l) { const m = /^-\s*id:\s*(\S+)\s*$/.exec(l.trim()); return m ? /^im-(?:qqbot|tg)(-|$)/.test(unq(m[1])) : false }
+  // ⚠️ 取值后必须 unq()：文件里可能是 `- id: '1'`（自动加过引号），带引号会让 BOT_ID_RE 判不出来
+  function isBotHead(l) { const m = /^-\s*id:\s*(\S+)\s*$/.exec(l.trim()); return m ? BOT_ID_RE.test(unq(m[1])) : false }
   function botIdOf(headLine) { const m = /^-\s*id:\s*(\S+)\s*$/.exec(headLine.trim()); return m ? unq(m[1]) : '' }
 
   /** 解析 patch: 返回 {raw, bots:[{id,start,end,ins,cfg:{appId,appSecret,preset,cwd},disabled}], hasFile}
@@ -1964,7 +1966,7 @@ export function apply(ctx) {
           // 在 insert 列表内(行以空白开头或为列表项), 找 4 空格 "- id:"
           const c = lines[k];
           const m4 = /^\s{4}-\s*id:\s*(\S+)\s*$/.exec(c);
-          if (m4 && /^im-qqbot(-|$)/.test(unq(m4[1]))) { found = { line: k, id: unq(m4[1]) }; break; }
+          if (m4 && BOT_ID_RE.test(unq(m4[1]))) { found = { line: k, id: unq(m4[1]) }; break; }
           if (/^-\s/.test(c) && !/^\s/.test(c)) break; // 下一个顶层条目
           if (c.trim() !== '' && !/^\s/.test(c) && !/^-\s/.test(c)) break;
           k += 1;
