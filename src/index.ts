@@ -544,8 +544,10 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
       });
     });
   } catch { /* ignore */ }
+  let lastStartError = '';
   const tryStartGateway = async (): Promise<void> => {
     if (instanceDisposed || gatewayStarted) return;
+    lastStartError = '';
     const cur = resolvedConfig as unknown as Record<string, unknown>;
     if (cur.disabled === true) return;
     if (isOfficialImNow()) {
@@ -589,13 +591,17 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
         managedTgHandle = undefined;
         await tgH?.dispose?.().catch(() => {});
         gatewayStarted = false;
-        logger.warn?.(`实例 ${ns}: 官方 IM 实例启动失败: ${err instanceof Error ? err.message : String(err)}`);
+        lastStartError = err instanceof Error ? err.message : String(err);
+        logger.warn?.(`实例 ${ns}: 官方 IM 实例启动失败: ${lastStartError}`);
       }
       return;
     }
     const id = String(cur.appId ?? '');
     const sec = String(cur.appSecret ?? '');
-    if (!id || !sec) return;
+    if (!id || !sec) {
+      lastStartError = '缺少 appId 或 appSecret 凭据';
+      return;
+    }
     gatewayStarted = true;
     const unregisterQqId = registerActiveQqAppIds(ctx, [id], logger);
     try {
@@ -632,7 +638,8 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
     } catch (err) {
       try { unregisterQqId(); } catch { /* ignore */ }
       gatewayStarted = false;   // 失败则允许下次重试
-      logger.warn?.(`实例 ${ns}: 凭据热更新后启动网关失败: ${err instanceof Error ? err.message : String(err)}`);
+      lastStartError = err instanceof Error ? err.message : String(err);
+      logger.warn?.(`实例 ${ns}: 凭据热更新后启动网关失败: ${lastStartError}`);
     }
   };
   // 程序兜底(2026-09-30): 启动时按配置同步一次(否则不打开设置面板的进程永远不会启用兜底)
@@ -667,6 +674,56 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
       }).catch((e) => {
         logger.warn?.(`实例 ${ns}: 热更新回调异常: ${e instanceof Error ? e.message : String(e)}`);
       });
+      if (Array.isArray(waiters)) waiters.push(task);
+    });
+    // 手动触发单实例「立即连接 / 重连」（无需重启 DSH 宿主）：先拆旧再重读自有存储拉起
+    (ctx as unknown as {
+      on: (
+        ev: string,
+        fn: (targetNs?: string, waiters?: Array<Promise<{ ns: string; ok: boolean; started: boolean; error?: string }>>) => void,
+      ) => void;
+    }).on('qqbot/force-reconnect', (targetNs?: string, waiters?: Array<Promise<{ ns: string; ok: boolean; started: boolean; error?: string }>>) => {
+      if (targetNs && targetNs !== ns) return;
+      const task = (async (): Promise<{ ns: string; ok: boolean; started: boolean; error?: string }> => {
+        let out: { ns: string; ok: boolean; started: boolean; error?: string } = { ns, ok: false, started: false };
+        await runInLifecycle(async () => {
+          if (instanceDisposed) {
+            out = { ns, ok: false, started: false, error: '实例已卸载' };
+            return;
+          }
+          const next = readOwnSettings();
+          if (Object.keys(next).length) {
+            Object.assign(resolvedConfig as unknown as Record<string, unknown>, mergeDeep(resolvedConfig, next) as Record<string, unknown>);
+          }
+          if ((resolvedConfig as unknown as { disabled?: boolean }).disabled === true) {
+            if (gatewayStarted || gatewayDispose) {
+              try { await gatewayDispose?.(); } catch { /* ignore */ }
+              gatewayDispose = undefined;
+              gatewayStarted = false;
+            }
+            out = { ns, ok: false, started: false, error: '该账号当前已停用，请先勾选「启用」并保存' };
+            return;
+          }
+          logger.info(`实例 ${ns}: 收到手动连接/重连指令 → 先拆旧再拉起网关…`);
+          if (gatewayStarted || gatewayDispose) {
+            try { await gatewayDispose?.(); } catch (e) {
+              logger.warn?.(`实例 ${ns}: 手动重连拆旧网关失败（继续尝试重建）: ${e instanceof Error ? e.message : String(e)}`);
+            }
+            gatewayDispose = undefined;
+            gatewayStarted = false;
+          }
+          await tryStartGateway();
+          out = {
+            ns,
+            ok: gatewayStarted,
+            started: gatewayStarted,
+            ...(lastStartError ? { error: lastStartError } : {}),
+          };
+        }).catch((e) => {
+          out = { ns, ok: false, started: false, error: e instanceof Error ? e.message : String(e) };
+        });
+        return out;
+      })();
       if (Array.isArray(waiters)) waiters.push(task);
     });
   } catch { /* 事件系统不可用 → 退化为重启生效 */ }

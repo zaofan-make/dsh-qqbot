@@ -4021,6 +4021,7 @@ window.__ModuleLoader__.load({
       var [editContent, setEditContent] = useState('')
       var [editMsg, setEditMsg] = useState('')
       var [editBusy, setEditBusy] = useState(false)
+      var [reconnBusy, setReconnBusy] = useState({})
       var pollRef = React.useRef(null)
       var claimSeqRef = React.useRef(0)
       function load(quiet) {
@@ -4088,6 +4089,28 @@ window.__ModuleLoader__.load({
             return n
           })
         }
+      }
+      function reconnectInst(inst) {
+        if (!inst || !inst.id) return
+        var nsKey = inst.ns || inst.id
+        setReconnBusy(function (m) { var n = Object.assign({}, m); n[inst.id] = true; return n })
+        setMsg('🔌 正在连接 ' + inst.id + ' …')
+        fetch('api/qqbot-settings/accounts/reconnect', {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ ns: nsKey }),
+        }).then(function (r) { return r.json() }).then(function (d) {
+          setReconnBusy(function (m) { var n = Object.assign({}, m); delete n[inst.id]; return n })
+          if (d && d.ok) {
+            setMsg('✅ ' + (d.message || (inst.id + ' 已重新连接')))
+            setTimeout(function () { load(true) }, 1200)
+          } else {
+            setMsg('⚠️ ' + ((d && (d.error || d.message)) || (inst.id + ' 连接失败')))
+            setTimeout(function () { load(true) }, 800)
+          }
+        }).catch(function (e) {
+          setReconnBusy(function (m) { var n = Object.assign({}, m); delete n[inst.id]; return n })
+          setMsg('❌ 重连请求失败: ' + (e.message || String(e)))
+        })
       }
       function fetchTgEnv() {
         fetch('api/qqbot-settings/telegram/env').then(function (r) { return r.json() }).then(function (d) {
@@ -4438,6 +4461,15 @@ window.__ModuleLoader__.load({
               h('label', { style: { fontSize: 'var(--qqs-fs-md,13px)', whiteSpace: 'nowrap' } },
                 h('input', { className: 'qqs-cb', type: 'checkbox', checked: !it.disabled, onChange: function (e) { upd(i, { disabled: !e.target.checked }) } }), ' 启用'),
               h('span', { title: it.disabled ? '已停用' : (it.online ? '在线(绿点)' : '离线/未知(灰点)'), style: { width: 10, height: 10, borderRadius: '50%', display: 'inline-block', background: it.disabled ? '#adb5bd' : (it.online ? '#2f9e44' : '#ced4da'), boxShadow: it.online ? '0 0 0 3px rgba(47,158,68,.18)' : 'none', flex: '0 0 auto', marginLeft: 2 } }),
+              (!it._new && !it._bound && !it.disabled)
+                ? h('button', {
+                    className: 'qqs-btn',
+                    disabled: !!reconnBusy[it.id],
+                    title: '无需重启 DSH，立即重新连接该机器人实例',
+                    onClick: function () { reconnectInst(it) },
+                    style: { padding: '2px 8px', fontSize: 'var(--qqs-fs-xs,11px)' },
+                  }, reconnBusy[it.id] ? '⏳ 连接中…' : (it.online ? '🔄 重连' : '🔌 连接'))
+                : null,
               h('button', { className: 'qqs-btn', onClick: function () { removeInst(i) }, style: { marginLeft: 'auto' } }, '删除')),
             (folded ? null : h('div', { style: { marginTop: 4 } },
               isOffIm

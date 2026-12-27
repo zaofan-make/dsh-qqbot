@@ -2639,6 +2639,43 @@ export function apply(ctx) {
     } catch (e) { writeJson(res, 500, { error: String(e?.message ?? e) }); }
   });
 
+  // 单账号手动连接 / 重连（免重启 DSH：适用于代理后启动、网络恢复或临时重连）
+  route(ctx, 'POST', '/api/qqbot-settings/accounts/reconnect', async (req, res) => {
+    const body = await readJsonBody(req);
+    const nsStr = body && typeof body.ns === 'string' ? body.ns.trim() : '';
+    if (!nsStr) return writeJson(res, 400, { ok: false, error: '缺少账号 ns 参数' });
+    if (!isKnownNs(nsStr)) return writeJson(res, 404, { ok: false, error: `账号 ${nsStr} 不存在` });
+    try {
+      const waiters = [];
+      try { ctx.emit('qqbot/force-reconnect', nsStr, waiters); } catch { /* ignore */ }
+      if (!waiters.length) {
+        return writeJson(res, 200, {
+          ok: false,
+          notLoaded: true,
+          error: `实例 ${nsStr} 尚未被 DSH 宿主装载（新建实例首次需重启一次 DSH，之后随时可一键手动重连）`,
+        });
+      }
+      const timeoutToken = Symbol('timeout');
+      const settled = await Promise.race([
+        Promise.allSettled(waiters),
+        new Promise((r) => setTimeout(() => r(timeoutToken), 15_000)),
+      ]);
+      if (settled === timeoutToken) {
+        return writeJson(res, 200, { ok: false, error: `实例 ${nsStr} 连接超时（15s），仍在后台尝试中，请稍后刷新查看状态` });
+      }
+      const firstFulfilled = settled.find((x) => x.status === 'fulfilled');
+      const r0 = firstFulfilled ? firstFulfilled.value : { ok: false, error: '重连回调异常' };
+      return writeJson(res, 200, {
+        ok: Boolean(r0 && r0.ok),
+        started: Boolean(r0 && r0.started),
+        error: (r0 && r0.error) ? String(r0.error) : '',
+        message: r0 && r0.ok ? `实例 ${nsStr} 已重新连接` : ((r0 && r0.error) || `实例 ${nsStr} 连接失败`),
+      });
+    } catch (e) {
+      return writeJson(res, 500, { ok: false, error: String(e?.message ?? e) });
+    }
+  });
+
   // ── 官方 Telegram 组件环境探测 & 单实例代理连通性测试（目标写死 Telegram DC2 防 SSRF） ──
   route(ctx, 'GET', '/api/qqbot-settings/telegram/env', async (_req, res) => {
     try {

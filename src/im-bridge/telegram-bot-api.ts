@@ -982,7 +982,8 @@ export function createBotApiTelegramAdapterClass(
   } = imCore;
 
   return class BotApiTelegramAdapter extends Adapter {
-    public static readonly inject = ['satori', 'http'];
+    public static readonly inject = ['satori'];
+    public static readonly reusable = true;
 
     public username = '';
     private readonly api: TelegramBotApiClient;
@@ -997,6 +998,7 @@ export function createBotApiTelegramAdapterClass(
 
     constructor(ctx: Context, config: BotApiConfig) {
       super(ctx, config, { id: `telegram:${config.botId}`, platform: 'telegram', adapter: 'telegram-bot-api' });
+      this.selfId = String(config.botId);
       this.api = new TelegramBotApiClient({
         token: config.token,
         proxy: config.proxy,
