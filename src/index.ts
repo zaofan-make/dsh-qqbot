@@ -532,18 +532,6 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
     lifecycleChain = next.catch(() => {});
     return next;
   };
-  try {
-    (ctx as unknown as { on?: (ev: string, fn: () => void) => void }).on?.('dispose', () => {
-      instanceDisposed = true;
-      void runInLifecycle(async () => {
-        if (!gatewayDispose && !gatewayStarted) return;
-        const d = gatewayDispose;
-        gatewayDispose = undefined;
-        gatewayStarted = false;
-        try { await d?.(); } catch { /* ignore */ }
-      });
-    });
-  } catch { /* ignore */ }
   let lastStartError = '';
   // Telegram 托管接管失败（旧账号仍 lingering / 仍在摘除中）时的后台有限重试：
   // 旧连接补清完成后自动重新接管，不必等主人手动重连或重启宿主。
@@ -553,6 +541,19 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
     if (officialRetryTimer) { clearTimeout(officialRetryTimer); officialRetryTimer = undefined; }
     officialRetryCount = 0;
   };
+  try {
+    (ctx as unknown as { on?: (ev: string, fn: () => void) => void }).on?.('dispose', () => {
+      instanceDisposed = true;
+      clearOfficialRetry();
+      void runInLifecycle(async () => {
+        if (!gatewayDispose && !gatewayStarted) return;
+        const d = gatewayDispose;
+        gatewayDispose = undefined;
+        gatewayStarted = false;
+        try { await d?.(); } catch { /* ignore */ }
+      });
+    });
+  } catch { /* ignore */ }
   const scheduleOfficialRetry = (): void => {
     if (officialRetryTimer || instanceDisposed) return;
     const retryDelays = [2000, 4000, 8000, 15000, 30000];
@@ -577,7 +578,10 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
     if (instanceDisposed || gatewayStarted) return;
     lastStartError = '';
     const cur = resolvedConfig as unknown as Record<string, unknown>;
-    if (cur.disabled === true) return;
+    if (cur.disabled === true) {
+      clearOfficialRetry();
+      return;
+    }
     if (isOfficialImNow()) {
       const satoriId = resolveEffectiveOfficialSatoriId();
       const tgHost = cur.telegramHost as TelegramHostConfig | undefined;
@@ -694,6 +698,7 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
         //   ⇒ 表现成"改了 appSecret/preset 却永远不重连，非得重启宿主"（主人 2026-10-12 实测反馈：
         //   只有新建实例并保存那一次才会连上）。日志会明说走了哪条路，便于排查。
         if (gatewayStarted && connSnapshot() !== before) {
+          clearOfficialRetry();
           logger.info(`实例 ${ns}: 连接相关设置已变化 → 重建网关（先拆后建）`);
           try { await gatewayDispose?.(); } catch (e) {
             logger.warn?.(`实例 ${ns}: 拆旧网关失败（仍继续尝试新建，避免卡死）: ${e instanceof Error ? e.message : String(e)}`);
@@ -729,6 +734,7 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
             Object.assign(resolvedConfig as unknown as Record<string, unknown>, mergeDeep(resolvedConfig, next) as Record<string, unknown>);
           }
           if ((resolvedConfig as unknown as { disabled?: boolean }).disabled === true) {
+            clearOfficialRetry();
             if (gatewayStarted || gatewayDispose) {
               try { await gatewayDispose?.(); } catch { /* ignore */ }
               gatewayDispose = undefined;
@@ -737,6 +743,7 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
             out = { ns, ok: false, started: false, online: false, error: '该账号当前已停用，请先勾选「启用」并保存' };
             return;
           }
+          clearOfficialRetry();
           logger.info(`实例 ${ns}: 收到手动连接/重连指令 → 先拆旧再拉起网关…`);
           if (gatewayStarted || gatewayDispose) {
             try { await gatewayDispose?.(); } catch (e) {

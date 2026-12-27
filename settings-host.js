@@ -2833,8 +2833,7 @@ export function apply(ctx) {
         try { own = readOwnSettings(String(b.cfg?.settingsNs || b.id)) || {}; } catch { own = {}; }
         const disabled = !!b.disabled || own.disabled === true;
         const satoriId = effectiveOfficialSatoriIdFor(b, own);
-        const tgHosted = !!(own.telegramHost && typeof own.telegramHost === 'object' && own.telegramHost.enabled === true);
-        const transport = ((own.transport || b.cfg?.transport) === 'official-im' || tgHosted) ? 'official-im' : 'qq';
+        const transport = ((own.transport || b.cfg?.transport) === 'official-im' || !!satoriId) ? 'official-im' : 'qq';
         const appId = resolveQqAppIdForCollision(own.appId !== undefined && own.appId !== '' ? own.appId : b.cfg?.appId);
         if (transport === 'official-im' && satoriId) {
           claimedMap.set(satoriId, { ns: b.id, disabled });
@@ -2889,8 +2888,7 @@ export function apply(ctx) {
         try { own = readOwnSettings(String(b.cfg?.settingsNs || b.id)) || {}; } catch { own = {}; }
         const disabled = !!b.disabled || own.disabled === true;
         const curSid = effectiveOfficialSatoriIdFor(b, own);
-        const tgHosted = !!(own.telegramHost && typeof own.telegramHost === 'object' && own.telegramHost.enabled === true);
-        const transport = ((own.transport || b.cfg?.transport) === 'official-im' || tgHosted) ? 'official-im' : 'qq';
+        const transport = ((own.transport || b.cfg?.transport) === 'official-im' || !!curSid) ? 'official-im' : 'qq';
         const curAppId = resolveQqAppIdForCollision(own.appId !== undefined && own.appId !== '' ? own.appId : b.cfg?.appId);
         if (transport === 'official-im' && curSid === satoriId) {
           return writeJson(res, 409, { error: `该官方机器人已由账号 ${b.id} 认领${disabled ? '（当前已停用，可在账号页重新启用）' : ''}`, existingNs: b.id });
