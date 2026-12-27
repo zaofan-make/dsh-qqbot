@@ -270,7 +270,7 @@ async function readJsonBody(req) {
  * 找 `- id: <entryId>` 块的 `config:` 子树，逐行取标量，跳过 !!js 与嵌套子块；
  * secret 类字段按宿主 describe(redactSecrets) 的口径打码。
  */
-function readEntryConfigFromPatch(entryId) {
+function readEntryConfigFromPatch(entryId, opts) {
   try {
     if (!existsSync(PATCH_FILE)) return null;
     const lines = readFileSync(PATCH_FILE, 'utf8').split(/\r\n|\n/);
@@ -339,18 +339,85 @@ function readEntryConfigFromPatch(entryId) {
       return obj;
     };
     const parsed = parseBlock(ci + 1, block.length, cfgIndent + 2);
-    const redact = (o) => {
-      if (!o || typeof o !== 'object') return o;
-      for (const k of Object.keys(o)) {
-        if (/secret|token|password|_key$/i.test(k)) o[k] = '__REDACTED__';
-        else if (o[k] && typeof o[k] === 'object') redact(o[k]);
-      }
-      return o;
-    };
-    redact(parsed);
+    if (!opts || opts.redact !== false) {
+      const redact = (o) => {
+        if (!o || typeof o !== 'object') return o;
+        for (const k of Object.keys(o)) {
+          if (/secret|token|password|_key$/i.test(k)) o[k] = '__REDACTED__';
+          else if (o[k] && typeof o[k] === 'object') redact(o[k]);
+        }
+        return o;
+      };
+      redact(parsed);
+    }
     for (const [k, v] of Object.entries(parsed)) out[k] = v;
     return Object.keys(out).length ? out : null;
   } catch { return null; }
+}
+/** 仅服务端内部使用的未脱敏 telegramHost 嵌套配置读取（优先宿主 describe，回退 patch，绝不回传前端明文） */
+function readRawTelegramHostFromConfig(settings, ns) {
+  const target = ns || NS;
+  try {
+    const list = settings?.describe?.({ redactSecrets: false }) || [];
+    const hit = list.find((x) => x && x.ns === target);
+    if (hit?.value?.telegramHost && typeof hit.value.telegramHost === 'object') {
+      return hit.value.telegramHost;
+    }
+  } catch { /* fallback to patch */ }
+  try {
+    const raw = readEntryConfigFromPatch(target, { redact: false });
+    if (raw?.telegramHost && typeof raw.telegramHost === 'object') return raw.telegramHost;
+  } catch { /* ignore */ }
+  return undefined;
+}
+function isMaskedSecret(val) {
+  const s = String(val ?? '').trim();
+  return !s || s === SECRET_MASK || s === '__REDACTED__';
+}
+/** 仅在代理 URL 包含认证密码时将其掩码为 SECRET_MASK，无账密的本地代理（如 http://127.0.0.1:29290）原样返回便于编辑 */
+function maskProxyUrlForUi(raw) {
+  const s = String(raw ?? '').trim();
+  if (!s) return '';
+  try {
+    const u = new URL(s);
+    if (!u.password) return s;
+    const proto = u.protocol;
+    const user = u.username ? `${u.username}:${SECRET_MASK}@` : `:${SECRET_MASK}@`;
+    const host = u.hostname.includes(':') && !u.hostname.startsWith('[') ? `[${u.hostname}]` : u.hostname;
+    const port = u.port ? `:${u.port}` : '';
+    return `${proto}//${user}${host}${port}`;
+  } catch {
+    return s.includes('@') ? SECRET_MASK : s;
+  }
+}
+/** 保存/测试时，若入参代理密码为掩码且与原代理的协议/主机/端口/用户名一致，则回填服务端已存密码 */
+function restoreMaskedProxyUrl(incoming, prevRaw) {
+  const s = String(incoming ?? '').trim();
+  if (!s) return '';
+  if (s === SECRET_MASK || s === '__REDACTED__') return String(prevRaw ?? '').trim();
+  try {
+    const u = new URL(s);
+    let pass = '';
+    try { pass = decodeURIComponent(u.password); } catch { pass = u.password; }
+    if (pass === SECRET_MASK || pass === '__REDACTED__') {
+      const p = String(prevRaw ?? '').trim();
+      if (p) {
+        const pu = new URL(p);
+        if (
+          pu.protocol.toLowerCase() === u.protocol.toLowerCase()
+          && pu.hostname.toLowerCase() === u.hostname.toLowerCase()
+          && pu.port === u.port
+          && pu.username === u.username
+        ) {
+          return p;
+        }
+      }
+      // 无法匹配原代理时剥掉掩码密码，绝不把 '********' 当真实密码写盘
+      u.password = '';
+      return u.toString().replace(/\/$/, '');
+    }
+  } catch { /* keep as-is for downstream validator */ }
+  return s;
 }
 /** 读一个实例的配置视图；宿主 describe 拿不到时回落到 profile patch。 */
 function viewOf(settings, ns) {
@@ -842,6 +909,13 @@ export function apply(ctx) {
     if (value && typeof value === 'object' && value.appSecret) {
       value.appSecret = SECRET_MASK;
     }
+    if (value && typeof value === 'object' && value.telegramHost && typeof value.telegramHost === 'object') {
+      const th = { ...value.telegramHost };
+      if (th.botToken) th.botToken = SECRET_MASK;
+      if (th.apiHash) th.apiHash = SECRET_MASK;
+      if (th.proxy) th.proxy = maskProxyUrlForUi(th.proxy);
+      value.telegramHost = th;
+    }
     // 2026-10-11: 顺手把"这个槽是谁在写"告诉前端 —— 被**别的 profile**占用时设置页能一眼看到（判据同 writeOwnSettings）
     const w = readNsWriter(ns);
     const conflict = nsConflictOf(ns);
@@ -1039,7 +1113,12 @@ export function apply(ctx) {
     //    自有存储还让「用户不必手改任何配置文件」（可视化的初衷）。
     try {
       const cur = readOwnSettings(ns);
-      const merged = mergeDeepOne(cur, body.patch ?? {});
+      const patchIn = (body.patch && typeof body.patch === 'object') ? { ...body.patch } : {};
+      if (patchIn.telegramHost && typeof patchIn.telegramHost === 'object' && typeof patchIn.telegramHost.proxy === 'string') {
+        const prevProxy = cur?.telegramHost?.proxy || readRawTelegramHostFromConfig(ctx.settings, ns)?.proxy || '';
+        patchIn.telegramHost = { ...patchIn.telegramHost, proxy: restoreMaskedProxyUrl(patchIn.telegramHost.proxy, prevProxy) };
+      }
+      const merged = mergeDeepOne(cur, patchIn);
       const file = writeOwnSettings(ns, merged);
       // ★ 2026-10-28：extMetaTool 是「热开关」—— config 是启动快照，面板保存后不会自己变，
       //   所以这里写一份进程级标记（桥与插件同进程，globalThis 共享），插件下次扫描(≤15s)即可读到。
@@ -1063,6 +1142,13 @@ export function apply(ctx) {
       // ★ Batch 2.7⑥：同 /read —— 浅合并会把嵌套块冲掉（响应回给前端后，前端又拿它当"当前值"）
       const respValue = mergeDeepOne(base.value || {}, merged);
       if (respValue && typeof respValue === 'object' && respValue.appSecret) respValue.appSecret = SECRET_MASK;
+      if (respValue && typeof respValue === 'object' && respValue.telegramHost && typeof respValue.telegramHost === 'object') {
+        const th = { ...respValue.telegramHost };
+        if (th.botToken) th.botToken = SECRET_MASK;
+        if (th.apiHash) th.apiHash = SECRET_MASK;
+        if (th.proxy) th.proxy = maskProxyUrlForUi(th.proxy);
+        respValue.telegramHost = th;
+      }
       writeJson(res, 200, {
         value: respValue,
         revision: base.revision,
@@ -1814,9 +1900,9 @@ export function apply(ctx) {
   function ysec(v) { const s = String(v ?? ''); return /^[A-Za-z0-9+/=_\-]+$/.test(s) ? s : yq(s) }
   /** 顶层块行判断(0 缩进以 "- " 开头) */
   function isTopLine(l) { return /^-\s/.test(l) }
-  /** 块头是 im-qqbot 实例? */
+  /** 块头是 im-qqbot（含历史 im-tg）实例? */
   // ⚠️ 取值后必须 unq()：文件里可能是 `- id: '1'`（自动加过引号），带引号会让 /^im-qqbot/ 判不出来
-  function isBotHead(l) { const m = /^-\s*id:\s*(\S+)\s*$/.exec(l.trim()); return m ? /^im-qqbot(-|$)/.test(unq(m[1])) : false }
+  function isBotHead(l) { const m = /^-\s*id:\s*(\S+)\s*$/.exec(l.trim()); return m ? /^im-(?:qqbot|tg)(-|$)/.test(unq(m[1])) : false }
   function botIdOf(headLine) { const m = /^-\s*id:\s*(\S+)\s*$/.exec(headLine.trim()); return m ? unq(m[1]) : '' }
 
   /** 解析 patch: 返回 {raw, bots:[{id,start,end,ins,cfg:{appId,appSecret,preset,cwd},disabled}], hasFile}
@@ -2109,6 +2195,55 @@ export function apply(ctx) {
       let dataRoot = inst.dataRoot;
       if (dataRoot === undefined && orig?.cfg?.dataRoot) dataRoot = orig.cfg.dataRoot;
 
+      // 合并单实例 telegramHost 凭据（掩码/空值保留自有存储或未脱敏配置原值，绝不把 '********' 或 '__REDACTED__' 写盘）
+      const mergeTelegramHost = (nsKey, incoming, fallbackPrev) => {
+        if (!incoming || typeof incoming !== 'object') return undefined;
+        let prevTg = (fallbackPrev && typeof fallbackPrev === 'object') ? fallbackPrev : {};
+        try {
+          const own0 = readOwnSettings(nsKey);
+          if (own0 && own0.telegramHost && typeof own0.telegramHost === 'object') {
+            prevTg = { ...prevTg, ...own0.telegramHost };
+          }
+        } catch { /* ignore */ }
+        const enabled = incoming.enabled === true;
+        const rawMode = incoming.mode === 'bot-api' || incoming.mode === 'mtproto'
+          ? incoming.mode
+          : (prevTg.mode === 'bot-api' || prevTg.mode === 'mtproto' ? prevTg.mode : undefined);
+        let botToken = String(incoming.botToken ?? '').trim();
+        if (isMaskedSecret(botToken)) botToken = isMaskedSecret(prevTg.botToken) ? '' : String(prevTg.botToken).trim();
+        let apiHash = String(incoming.apiHash ?? '').trim();
+        if (isMaskedSecret(apiHash)) apiHash = isMaskedSecret(prevTg.apiHash) ? '' : String(prevTg.apiHash).trim();
+        const rawApiId = incoming.apiId !== undefined && String(incoming.apiId).trim() !== ''
+          ? Number(incoming.apiId)
+          : (prevTg.apiId !== undefined ? Number(prevTg.apiId) : undefined);
+        const apiId = Number.isInteger(rawApiId) && rawApiId > 0 ? rawApiId : undefined;
+        const mode = rawMode ?? (apiId !== undefined && apiHash ? 'mtproto' : 'bot-api');
+        const proxy = incoming.proxy !== undefined
+          ? restoreMaskedProxyUrl(incoming.proxy, prevTg.proxy)
+          : String(prevTg.proxy ?? '').trim();
+        const richMessages = (incoming.richMessages === 'auto' || incoming.richMessages === 'on' || incoming.richMessages === 'off')
+          ? incoming.richMessages
+          : ((prevTg.richMessages === 'on' || prevTg.richMessages === 'off') ? prevTg.richMessages : 'auto');
+        const linkPreview = incoming.linkPreview !== undefined ? !!incoming.linkPreview : !!prevTg.linkPreview;
+        const out = { enabled, mode, proxy, richMessages, linkPreview };
+        if (botToken) out.botToken = botToken;
+        if (apiId !== undefined) out.apiId = apiId;
+        if (apiHash) out.apiHash = apiHash;
+        if (prevTg.testMode !== undefined) out.testMode = !!prevTg.testMode;
+        return out;
+      };
+      const baseTgFromConfig = readRawTelegramHostFromConfig(ctx.settings, String(inst.settingsNs || inst.id));
+      const mergedTgHost = mergeTelegramHost(String(inst.settingsNs || inst.id), inst.telegramHost, baseTgFromConfig);
+      if (mergedTgHost?.enabled && mergedTgHost.botToken) {
+        const tm = /^(\d{5,20}):[A-Za-z0-9_-]{20,}$/.exec(mergedTgHost.botToken);
+        if (tm) {
+          inst.transport = 'official-im';
+          inst.platform = 'telegram';
+          inst.officialSatoriId = `telegram:${tm[1]}`;
+          inst.appId = tm[1];
+        }
+      }
+
       if (orig) {
         const kv = {};
         // ✅ 2026-09-24：已有账号的 appId/appSecret/preset/cwd 只写**自有存储**，不再写 patch。
@@ -2116,20 +2251,6 @@ export function apply(ctx) {
         //    实测把 im-qqbot-2 的凭据写进了 mcp-chrome、并给 im-qqbot-3 追加重复键。
         //    插件启动时自有存储会覆盖 patch 值，所以只写自有存储完全等效，且绝不会写歪。
         //    disabled 例外：它是宿主的 entry 属性、不在 config 里，必须继续写 patch。
-        const ownKv = {};
-        if (inst.transport !== undefined) ownKv.transport = String(inst.transport);
-        if (inst.platform !== undefined && String(inst.platform) !== '') ownKv.platform = String(inst.platform);
-        if (inst.officialSatoriId !== undefined && String(inst.officialSatoriId) !== '') ownKv.officialSatoriId = String(inst.officialSatoriId);
-        if (inst.officialLabel !== undefined) ownKv.officialLabel = String(inst.officialLabel);
-        if (inst.appId !== undefined) ownKv.appId = String(inst.appId);
-        if (secret) ownKv.appSecret = String(secret);
-        if (inst.preset !== undefined && String(inst.preset) !== '') ownKv.preset = String(inst.preset);
-        if (inst.cwd !== undefined && String(inst.cwd) !== '') ownKv.cwd = String(inst.cwd);
-        if (dataRoot !== undefined && String(dataRoot) !== '') ownKv.dataRoot = String(dataRoot);
-        try {
-          const nsKey = String(inst.settingsNs || inst.id);
-          writeOwnSettings(nsKey, Object.assign(readOwnSettings(nsKey), ownKv));
-        } catch { /* 自有存储失败 → 退化到写 patch（下面仍会处理 disabled） */ }
         if (inst.disabled !== undefined) kv.disabled = inst.disabled ? 'true' : 'false';
         // ★★ 4.4（第二版修正）：这里原来有**两行** push ——
         //   上面一行带 `if (Object.keys(kv).length)` 守卫，紧跟着又一行**无条件** push 同样的内容。
@@ -2160,31 +2281,102 @@ export function apply(ctx) {
     //    起因：`- insert:` 下挂多条目时块边界会跨到隔壁条目，曾把凭据写进 mcp-chrome、
     //    并给 im-qqbot-3 追加重复键；重复键会让宿主 YAML 解析抛错、dsh 完全起不来。
     out = dedupeYamlKeys(out);
-    // ✅ 2026-09-24 兜底②：把凭据同步写进插件自有存储。
-    //    插件启动时自有存储**覆盖** patch 的值，所以即便 patch 被写歪，机器人照样用正确凭据连上。
-    try {
-      for (const inst of instances) {
-        if (inst.remove) continue;
-        const nsKey = String(inst.settingsNs || inst.id);
-        const cur = readOwnSettings(nsKey);
-        let sec = String(inst.appSecret ?? '');
-        // 掩码/空 = 保留原值；原值只认自有存储（上面已保证自己这份是最新的），不再回看 patch。
-        if (!sec || sec === SECRET_MASK) sec = cur.appSecret ? String(cur.appSecret) : '';
-        if (inst.transport !== undefined) cur.transport = String(inst.transport);
-        if (inst.platform) cur.platform = String(inst.platform);
-        if (inst.officialSatoriId) cur.officialSatoriId = String(inst.officialSatoriId);
-        if (inst.officialLabel !== undefined) cur.officialLabel = String(inst.officialLabel);
-        if (inst.appId !== undefined) cur.appId = inst.appId;
-        if (sec) cur.appSecret = sec;
-        if (inst.preset) cur.preset = String(inst.preset);
-        if (inst.cwd) cur.cwd = String(inst.cwd);
-        if (inst.dataRoot) cur.dataRoot = String(inst.dataRoot);
-        if (inst.disabled !== undefined) cur.disabled = !!inst.disabled;
-        writeOwnSettings(nsKey, cur);
+    // ✅ 2026-09-24 兜底②：统一事务化写入所有实例的自有存储（先拍快照，任一 Telegram 托管写入或 patch 写入失败即全量回滚，杜绝半截落盘）。
+    const ownSnapshots = new Map();
+    const rollbackOwnSettings = () => {
+      for (const [nsKey, snap] of ownSnapshots.entries()) {
+        try {
+          const p = ownSettingsPath(nsKey);
+          if (snap.existed) writeFileSync(p, snap.raw, 'utf8');
+          else if (existsSync(p)) unlinkSync(p);
+          try { ownSettingsCache.delete(ownCacheKeyOf(nsKey)); } catch { /* ignore */ }
+        } catch { /* best-effort rollback */ }
       }
-    } catch { /* 自有存储失败不阻塞 patch 写入 */ }
-    writeFileSync(PATCH_FILE, quoteNumericIds(out), 'utf8');
-  patchCache = null;   // ★ Batch 3.5：写盘后失效（防 Windows 同毫秒同字节改写撞 mtimeMs:size 指纹）
+    };
+    const changedEntries = [];
+    for (const inst of instances) {
+      if (inst.remove) continue;
+      const nsKey = String(inst.settingsNs || inst.id);
+      if (!ownSnapshots.has(nsKey)) {
+        try {
+          const p = ownSettingsPath(nsKey);
+          ownSnapshots.set(nsKey, existsSync(p) ? { existed: true, raw: readFileSync(p, 'utf8') } : { existed: false, raw: '' });
+        } catch { ownSnapshots.set(nsKey, { existed: false, raw: '' }); }
+      }
+      const cur = readOwnSettings(nsKey);
+      let sec = String(inst.appSecret ?? '');
+      // 掩码/空 = 保留原值；原值只认自有存储（上面已保证自己这份是最新的），不再回看 patch。
+      if (!sec || sec === SECRET_MASK) sec = cur.appSecret ? String(cur.appSecret) : '';
+      if (inst.transport !== undefined) cur.transport = String(inst.transport);
+      if (inst.platform) cur.platform = String(inst.platform);
+      if (inst.officialSatoriId) cur.officialSatoriId = String(inst.officialSatoriId);
+      if (inst.officialLabel !== undefined) cur.officialLabel = String(inst.officialLabel);
+      if (inst.appId !== undefined) cur.appId = inst.appId;
+      if (sec) cur.appSecret = sec;
+      if (inst.telegramHost && typeof inst.telegramHost === 'object') {
+        const baseTg = readRawTelegramHostFromConfig(ctx.settings, nsKey);
+        const prevTg = {
+          ...(baseTg || {}),
+          ...((cur.telegramHost && typeof cur.telegramHost === 'object') ? cur.telegramHost : {}),
+        };
+        const thIn = inst.telegramHost;
+        let tok = String(thIn.botToken ?? '').trim();
+        if (isMaskedSecret(tok)) tok = isMaskedSecret(prevTg.botToken) ? '' : String(prevTg.botToken).trim();
+        let ah = String(thIn.apiHash ?? '').trim();
+        if (isMaskedSecret(ah)) ah = isMaskedSecret(prevTg.apiHash) ? '' : String(prevTg.apiHash).trim();
+        const rawAid = thIn.apiId !== undefined && String(thIn.apiId).trim() !== ''
+          ? Number(thIn.apiId)
+          : (prevTg.apiId !== undefined ? Number(prevTg.apiId) : undefined);
+        const aid = Number.isInteger(rawAid) && rawAid > 0 ? rawAid : undefined;
+        const rawMode = thIn.mode === 'bot-api' || thIn.mode === 'mtproto'
+          ? thIn.mode
+          : (prevTg.mode === 'bot-api' || prevTg.mode === 'mtproto' ? prevTg.mode : undefined);
+        const mode = rawMode ?? (aid !== undefined && ah ? 'mtproto' : 'bot-api');
+        const px = thIn.proxy !== undefined
+          ? restoreMaskedProxyUrl(thIn.proxy, prevTg.proxy)
+          : String(prevTg.proxy ?? '').trim();
+        const rm = (thIn.richMessages === 'auto' || thIn.richMessages === 'on' || thIn.richMessages === 'off')
+          ? thIn.richMessages
+          : ((prevTg.richMessages === 'on' || prevTg.richMessages === 'off') ? prevTg.richMessages : 'auto');
+        const nextTg = {
+          enabled: thIn.enabled === true,
+          mode,
+          proxy: px,
+          richMessages: rm,
+          linkPreview: thIn.linkPreview !== undefined ? !!thIn.linkPreview : !!prevTg.linkPreview,
+        };
+        if (tok) nextTg.botToken = tok;
+        if (aid !== undefined) nextTg.apiId = aid;
+        if (ah) nextTg.apiHash = ah;
+        if (prevTg.testMode !== undefined) nextTg.testMode = !!prevTg.testMode;
+        cur.telegramHost = nextTg;
+      }
+      if (inst.preset) cur.preset = String(inst.preset);
+      if (inst.cwd) cur.cwd = String(inst.cwd);
+      if (inst.dataRoot) cur.dataRoot = String(inst.dataRoot);
+      if (inst.disabled !== undefined) cur.disabled = !!inst.disabled;
+      try {
+        writeOwnSettings(nsKey, cur);
+        changedEntries.push({ nsKey, disabled: !!cur.disabled });
+      } catch (writeErr) {
+        if (inst.telegramHost && typeof inst.telegramHost === 'object') {
+          rollbackOwnSettings();
+          return { ok: false, error: `保存账号 ${nsKey} 的 Telegram 托管凭据失败: ${writeErr?.message ?? writeErr}` };
+        }
+      }
+    }
+    try {
+      writeFileSync(PATCH_FILE, quoteNumericIds(out), 'utf8');
+    } catch (patchErr) {
+      rollbackOwnSettings();
+      return { ok: false, error: `写入 ${PATCH_FILE} 失败: ${patchErr?.message ?? patchErr}` };
+    }
+    patchCache = null;   // ★ Batch 3.5：写盘后失效（防 Windows 同毫秒同字节改写撞 mtimeMs:size 指纹）
+    // 所有配置成功落盘后再通知运行中的实例热重载：停用实例先通知拆旧，启用实例后通知建新，避免同次保存切换接管撞锁
+    changedEntries.sort((a, b) => Number(b.disabled) - Number(a.disabled));
+    for (const item of changedEntries) {
+      try { ctx.emit('qqbot/settings-changed', item.nsKey); } catch { /* ignore */ }
+    }
     return { ok: true, file: PATCH_FILE, needRestart: true };
   }
 
@@ -2219,6 +2411,33 @@ export function apply(ctx) {
           const officialSatoriId = pickOwn('officialSatoriId');
           const platformMerged = pickOwn('platform') || (transportMerged === 'official-im' && officialSatoriId.includes(':') ? officialSatoriId.split(':')[0] : 'qq');
           const officialLabel = ownCfg.officialLabel !== undefined ? String(ownCfg.officialLabel) : String(b.cfg?.officialLabel ?? '');
+          const cfgTgHost = readRawTelegramHostFromConfig(ctx.settings, b.id);
+          const patchTgHost = (b.cfg?.telegramHost && typeof b.cfg.telegramHost === 'object') ? b.cfg.telegramHost : undefined;
+          const ownTgHost = (ownCfg.telegramHost && typeof ownCfg.telegramHost === 'object') ? ownCfg.telegramHost : undefined;
+          const rawTgHost = (cfgTgHost || patchTgHost || ownTgHost)
+            ? { ...(cfgTgHost || {}), ...(patchTgHost || {}), ...(ownTgHost || {}) }
+            : undefined;
+          const hasTgBotToken = Boolean(rawTgHost && !isMaskedSecret(rawTgHost.botToken));
+          const hasTgApiHash = Boolean(rawTgHost && !isMaskedSecret(rawTgHost.apiHash));
+          const tgMode = rawTgHost
+            ? (rawTgHost.mode === 'bot-api' || rawTgHost.mode === 'mtproto'
+              ? rawTgHost.mode
+              : (Number.isInteger(Number(rawTgHost.apiId)) && Number(rawTgHost.apiId) > 0 && hasTgApiHash ? 'mtproto' : 'bot-api'))
+            : 'bot-api';
+          const telegramHost = rawTgHost
+            ? {
+                enabled: rawTgHost.enabled === true,
+                mode: tgMode,
+                botToken: hasTgBotToken ? SECRET_MASK : '',
+                hasBotToken: hasTgBotToken,
+                apiId: rawTgHost.apiId ?? '',
+                apiHash: hasTgApiHash ? SECRET_MASK : '',
+                hasApiHash: hasTgApiHash,
+                proxy: maskProxyUrlForUi(rawTgHost.proxy),
+                richMessages: rawTgHost.richMessages === 'on' || rawTgHost.richMessages === 'off' ? rawTgHost.richMessages : 'auto',
+                linkPreview: !!rawTgHost.linkPreview,
+              }
+            : undefined;
           const officialSelfId = appIdMerged || (officialSatoriId.includes(':') ? officialSatoriId.slice(officialSatoriId.indexOf(':') + 1) : '');
           // 数据根与 dist 侧保持单一事实口径: QQ 未配 dataRoot → `{cwd}/dshqqbot`; 官方 IM 未配 dataRoot → `{cwd}/dshqqbot-im/<platform>-<selfId>`
           const droot = pickOwn('dataRoot') || b.cfg?.dataRoot
@@ -2232,6 +2451,7 @@ export function apply(ctx) {
             platform: platformMerged,
             officialSatoriId,
             officialLabel,
+            ...(telegramHost ? { telegramHost } : {}),
             appId: appIdMerged || (transportMerged === 'official-im' && officialSatoriId.includes(':') ? officialSatoriId.slice(officialSatoriId.indexOf(':') + 1) : ''),
             appSecret: hasSecretMerged ? SECRET_MASK : '', // 掩码回显(借鉴 panel: masked)
             hasSecret: hasSecretMerged,
@@ -2274,14 +2494,87 @@ export function apply(ctx) {
     const body = await readJsonBody(req);
     if (!body || !Array.isArray(body.instances)) return writeJson(res, 400, { error: 'instances 数组必填' });
     try {
-      // 校验启用中的自研 QQ 账号与启用中的官方 QQ 账号是否同 appId 碰撞（防止停用自研号认领后再重新勾选启用）
+      // 校验启用中的自研 QQ 账号与启用中的官方 QQ 账号是否同 appId 碰撞；同时校验 Telegram 托管凭据与官方 satoriId 唯一性
       const enabledQqByApp = new Map();
       const enabledOfficialQq = [];
+      const enabledOfficialSatoriIds = new Map();
       for (const inst of body.instances) {
-        if (!inst || inst.remove || inst.disabled) continue;
+        if (!inst || inst.remove) continue;
+        // 若启用了 telegramHost 托管，先按自有存储回填掩码后强校验凭据格式并同步 officialSatoriId
+        if (inst.telegramHost && typeof inst.telegramHost === 'object' && inst.telegramHost.enabled === true) {
+          let prevTg = {};
+          const rawCfgTg = readRawTelegramHostFromConfig(ctx.settings, String(inst.settingsNs || inst.id));
+          if (rawCfgTg) prevTg = { ...prevTg, ...rawCfgTg };
+          try {
+            const own0 = readOwnSettings(String(inst.settingsNs || inst.id));
+            if (own0 && own0.telegramHost && typeof own0.telegramHost === 'object') prevTg = { ...prevTg, ...own0.telegramHost };
+          } catch { /* ignore */ }
+          let tok = String(inst.telegramHost.botToken ?? '').trim();
+          if (isMaskedSecret(tok)) tok = isMaskedSecret(prevTg.botToken) ? '' : String(prevTg.botToken).trim();
+          let ah = String(inst.telegramHost.apiHash ?? '').trim();
+          if (isMaskedSecret(ah)) ah = isMaskedSecret(prevTg.apiHash) ? '' : String(prevTg.apiHash).trim();
+          const aid = inst.telegramHost.apiId !== undefined && String(inst.telegramHost.apiId).trim() !== ''
+            ? Number(inst.telegramHost.apiId)
+            : Number(prevTg.apiId);
+          const tgMode = inst.telegramHost.mode === 'bot-api' || inst.telegramHost.mode === 'mtproto'
+            ? inst.telegramHost.mode
+            : (prevTg.mode === 'bot-api' || prevTg.mode === 'mtproto'
+              ? prevTg.mode
+              : (Number.isInteger(aid) && aid > 0 && ah ? 'mtproto' : 'bot-api'));
+          inst.telegramHost.mode = tgMode;
+          const tm = /^(\d{5,20}):[A-Za-z0-9_-]{20,}$/.exec(tok);
+          if (!inst.disabled) {
+            if (!tm) {
+              return writeJson(res, 400, { error: `账号 ${inst.id || ''} 的 Telegram Bot Token 格式无效（应为 BotFather 签发的 <数字ID>:<密钥>）` });
+            }
+            if (tgMode === 'mtproto') {
+              if (!Number.isInteger(aid) || aid < 1) {
+                return writeJson(res, 400, { error: `账号 ${inst.id || ''} 的 Telegram MTProto api_id 必须为正整数（请在 my.telegram.org 申请，或切为免 api_id 的 Bot API 模式）` });
+              }
+              if (!ah) {
+                return writeJson(res, 400, { error: `账号 ${inst.id || ''} 缺少 Telegram MTProto api_hash（可切为免 api_id 的 Bot API 模式）` });
+              }
+            }
+            const rawProxy = restoreMaskedProxyUrl(inst.telegramHost.proxy, prevTg.proxy);
+            if (rawProxy) {
+              try {
+                const u = new URL(rawProxy);
+                const p = u.protocol.toLowerCase();
+                if (p !== 'http:' && p !== 'socks5:' && p !== 'socks5h:' && p !== 'socks:') {
+                  return writeJson(res, 400, { error: `账号 ${inst.id || ''} 的代理协议不支持 (${p})，仅支持 http:// 或 socks5://` });
+                }
+                if (!u.hostname) return writeJson(res, 400, { error: `账号 ${inst.id || ''} 的代理地址缺少主机名` });
+                if (u.port !== '') {
+                  const pn = Number(u.port);
+                  if (!Number.isInteger(pn) || pn < 1 || pn > 65535) {
+                    return writeJson(res, 400, { error: `账号 ${inst.id || ''} 的代理端口无效 (${u.port})，必须在 1~65535 之间` });
+                  }
+                }
+              } catch {
+                return writeJson(res, 400, { error: `账号 ${inst.id || ''} 的代理地址格式无效（示例：http://127.0.0.1:29290 或 socks5://127.0.0.1:1080）` });
+              }
+            }
+          }
+          inst.transport = 'official-im';
+          inst.platform = 'telegram';
+          if (tm) {
+            inst.officialSatoriId = `telegram:${tm[1]}`;
+            inst.appId = tm[1];
+          }
+        }
+        if (inst.disabled) continue;
         const isOff = inst.transport === 'official-im' || !!inst.officialSatoriId;
         if (isOff) {
-          const sid = String(inst.officialSatoriId || '').trim();
+          const sid = String(inst.officialSatoriId || '').trim().toLowerCase();
+          if (sid) {
+            const dup = enabledOfficialSatoriIds.get(sid);
+            if (dup && dup !== String(inst.id || '')) {
+              return writeJson(res, 409, {
+                error: `保存被拒：账号 ${dup} 与 ${inst.id} 绑定了相同的官方机器人 ${sid}，同时启用会导致双连互踢，请先停用其中一个`,
+              });
+            }
+            enabledOfficialSatoriIds.set(sid, String(inst.id || ''));
+          }
           const plat = String(inst.platform || (sid.includes(':') ? sid.split(':')[0] : '')).trim().toLowerCase();
           const selfId = sid.includes(':') ? sid.slice(sid.indexOf(':') + 1).trim() : String(inst.appId || '').trim();
           if (plat === 'qq' && selfId) enabledOfficialQq.push({ id: String(inst.id || ''), selfId });
@@ -2301,6 +2594,45 @@ export function apply(ctx) {
       const r = saveInstances(body.instances);
       writeJson(res, r.ok ? 200 : 400, r);
     } catch (e) { writeJson(res, 500, { error: String(e?.message ?? e) }); }
+  });
+
+  // ── 官方 Telegram 组件环境探测 & 单实例代理连通性测试（目标写死 Telegram DC2 防 SSRF） ──
+  route(ctx, 'GET', '/api/qqbot-settings/telegram/env', async (_req, res) => {
+    try {
+      const hostMod = await import('./dist/im-bridge/telegram-host.js');
+      const status = typeof hostMod.probeOfficialTelegramEnv === 'function'
+        ? hostMod.probeOfficialTelegramEnv()
+        : { installed: false, hasStore: false, hasAdapter: false, installCommand: '' };
+      writeJson(res, 200, { ok: true, ...status });
+    } catch (e) {
+      writeJson(res, 500, { ok: false, error: String(e?.message ?? e) });
+    }
+  });
+
+  route(ctx, 'POST', '/api/qqbot-settings/telegram/test-proxy', async (req, res) => {
+    const body = await readJsonBody(req);
+    try {
+      let proxyUrl = body && typeof body.proxy === 'string' ? body.proxy.trim() : '';
+      const nsStr = body && typeof body.ns === 'string' ? body.ns.trim() : '';
+      let savedProxy = '';
+      if (nsStr) {
+        try {
+          const own0 = readOwnSettings(nsStr);
+          savedProxy = String(own0?.telegramHost?.proxy || readRawTelegramHostFromConfig(ctx.settings, nsStr)?.proxy || '').trim();
+        } catch { /* ignore */ }
+      }
+      if (!proxyUrl && body?.useSaved === true) {
+        proxyUrl = savedProxy;
+      } else if (proxyUrl && savedProxy) {
+        proxyUrl = restoreMaskedProxyUrl(proxyUrl, savedProxy);
+      }
+      const proxyMod = await import('./dist/im-bridge/telegram-proxy.js');
+      const testMode = body && body.mode === 'bot-api' ? 'bot-api' : 'mtproto';
+      const result = await proxyMod.testTelegramProxy(proxyUrl, { timeoutMs: 6000, mode: testMode });
+      writeJson(res, 200, result);
+    } catch (e) {
+      writeJson(res, 500, { ok: false, error: String(e?.message ?? e) });
+    }
   });
 
   // ── 官方 IM 连接器机器人发现 & 一键认领为独立账号（DSH 0.3.x 兼容；0.2.x 返回空列表） ──

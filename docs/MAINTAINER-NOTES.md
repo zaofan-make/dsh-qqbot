@@ -6518,3 +6518,20 @@ getAll(scope) {
      - `workspace/session-stop`：推进 `sessionEpoch`、摘除内存记录，并对自有（`!record.adopted`）会话执行 `cancel` + `await handle.dispose()`，避免 DSH `deleteSession()` 在 `reserveDeletion` 时因写锁未释放而抛出 `WorkspaceSessionReleaseTimeoutError`；保持持久化映射不删以兼容 `archiveSession({ stopActivity: true })`；
      - `workspace/session-deleted`：丢弃该会话的 `deliveryJournal` 待恢复条目，并对本实例归属的 `sessionKey` 轮换全新随机 `sessionId`、清理配置指纹/压缩产物与挂起备忘，防止下次入站复用已删除会话 ID。
   2. `settings-host.js`：4 处 `~/.dsh/sessions/` 扫盘路径统一跳过 `~deleting-` 删除残留目录（`DELETION_RESIDUE_INFIX`）。
+
+### 59. DSH 官方 Telegram 双模式（Bot API 免 `api_id` + 官方 MTProto）与单实例代理接入（2026-12-27）
+- **定位与路线**：在 `transport: 'official-im'`（`platform: 'telegram'`）中新增可选 `telegramHost` 块，支持**双模式无缝切换**（统一挂入宿主 `root.bots` 为 `telegram:<botId>`，完整复用官方 `dsh-im` + `im-bridge` 全部能力）与**每实例独立 HTTP CONNECT / SOCKS5 代理**（无需全局 TUN）：
+  - **`mode: 'bot-api'`（默认推荐 · 免 `api_id` / `api_hash`）**：仅需 BotFather `botToken` 与宿主内置 `@deepseek-ai/cordis-plugin-im-core`（零额外包安装），解决国内申请 `my.telegram.org/apps` 频繁触发 `Too many attempts` 的痛点；支持原生 UTF-16 `entities` 富文本、流式原地编辑、内联按钮与 Toast 回调、卡片原地更新、论坛话题（`message_thread_id`）、表情回应（`message_reaction`）与 ≤20MB/50MB 媒体收发；
+  - **`mode: 'mtproto'`（官方 MTProto · 需 `api_id`/`api_hash`）**：按需动态加载 `@deepseek-ai/dsh-im-telegram-store` 与 `@deepseek-ai/cordis-plugin-im-adapter-telegram`（零硬依赖、零 Fork），支持最高 2GB 大文件。
+- **核心模块**：
+  1. `src/im-bridge/telegram-proxy.ts`：零第三方依赖的无状态 TCP 隧道与代理 HTTPS 客户端（支持 `http://`、`socks5://`、`socks5h://`、`socks://`，含 `decodeURIComponent` 凭据解码、HTTP CONNECT `[ipv6]:port` 与 16KB 响应头上限、`socket.pause()` + `socket.unshift(rest)` 粘包回推、SOCKS5 RFC 1928/1929 变长 `BND.ADDR` 与 IPv6 `::` 展开、独立总握手截止计时器与 `autoSelectFamilyAttemptTimeout: 1000`）；提供 `httpsRequestViaProxy()`（经隧道 + `tls.connect` 升级 TLS，报错自动脱敏 `bot<TOKEN>`）与 SSRF 安全的 `testTelegramProxy()`（仅探测写死的 `api.telegram.org:443` 或 Telegram DC2 `149.154.167.50:443`）。
+  2. `src/im-bridge/telegram-bot-api.ts`：动态继承宿主 `im-core` `Adapter` 的 Bot API 长轮询适配器（`getMe`、`deleteWebhook({ drop_pending_updates: false })`、`getUpdates` 长轮询与 409/429 退避、350ms 相册聚合、64 字节 `callback_data` 有界 LRU 映射、`/file/:fileId` 内部路由按需下载、`createEditDriver` 编辑流式与 `setMessageReaction`）。
+  3. `src/im-bridge/telegram-host.ts`：统一托管入口，通过 `package.json#exports` 优先 `import` 条件（纯 ESM）动态加载宿主 `im-core` 或官方 MTProto 包；维护根级 `telegram-store` 常驻单例、按 `satoriId` 串行的 `withSatoriLock` 与区分 `active` / `lingering` 的 `ManagedForkRecord`（防多账号误拆与热重载 `AUTH_KEY_DUPLICATED`）。
+  3. **`im-bridge` 通用补齐（`hook.ts` / `envelope.ts` / `types.ts` / `name-resolver.ts`）**：
+     - `hook.ts` 兼容 Satori 数值枚举状态 `Status`（`0..4`），并为所有被认领的独立 `satoriBots` 机器人（不经过 `imConnector`）自动通过 `im.sources.provide({ id: 'qqbot-claim:<satoriId>', bot: satoriId, chats: [], users: [], writable: true, store: 'all' })` 声明接管源；
+     - `envelope.ts` 支持 `bot.username` 剥离与 Telegram `/cmd@botusername` 精准归属校验（仅匹配本机器人，不误吞群内其他机器人的命令）；
+     - `types.ts` 为 `telegram`/`tg` 补充 MTProto `MESSAGE_ID_INVALID` / `REPLY_MESSAGE_ID_INVALID` 引用失效重试模式；`name-resolver.ts` 接入 `TELEGRAM_NAME_PROVIDER`（优先 `im.chat`，失败软回退 `bot.client.getUsers` / `getChat`）。
+  4. **配置与设置面板（`src/config.ts` / `src/index.ts` / `settings-host.js` / `client/qqbot-settings.js`）**：
+     - `connSnapshot()` 对 `appSecret` / `telegramHost.botToken` / `apiHash` / `proxy` 一律仅取 SHA-256 摘要，并串行化 `qqbot/settings-changed` 热重建；
+     - `settings-host.js` 对 `botToken` / `apiHash` 全程 `SECRET_MASK` 掩码回显与合并保护，保存时强校验凭据格式、同步 `officialSatoriId = telegram:<botId>` 并拦截跨实例重复绑定（HTTP 409），新增 `GET /api/qqbot-settings/telegram/env` 与 `POST /api/qqbot-settings/telegram/test-proxy`；
+     - 前端「账号管理」支持一键「✈️ 添加官方 Telegram 机器人」、单账号代理输入与行内「🔌 测试代理」连通性自测。

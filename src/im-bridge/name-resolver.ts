@@ -305,6 +305,51 @@ const LARK_NAME_PROVIDER: OfficialNameProvider = {
   },
 };
 
+/**
+ * Telegram 名称解析提供方（优先复用免费事件收割与 `im.chat` 缓存，
+ * 仅在未命中时通过官方 `TelegramBot.client` (`@mtcute/core`) 做带安全校验的轻量兜底，避免触发 FLOOD_WAIT）。
+ */
+const TELEGRAM_NAME_PROVIDER: OfficialNameProvider = {
+  async fetchChatName(ctx, chatId, scope) {
+    if (scope !== 'group') return undefined;
+    const fromGeneric = await probeGenericChatName(ctx, chatId, scope);
+    if (fromGeneric) return fromGeneric;
+    const client = (ctx.bot as unknown as {
+      client?: {
+        getChat?: (id: number) => Promise<{ displayName?: string; title?: string; username?: string } | null>;
+      };
+    } | undefined)?.client;
+    if (typeof client?.getChat === 'function' && /^-?[1-9]\d*$/.test(chatId)) {
+      const numId = Number(chatId);
+      if (Number.isSafeInteger(numId)) {
+        const res = await client.getChat(numId);
+        const name = sanitizeResolvedName(res?.displayName || res?.title || res?.username, chatId);
+        if (name) return name;
+      }
+    }
+    return undefined;
+  },
+  async fetchUserName(ctx, userId) {
+    const fromGeneric = await probeGenericUserName(ctx, userId);
+    if (fromGeneric) return fromGeneric;
+    const client = (ctx.bot as unknown as {
+      client?: {
+        getUsers?: (ids: number | number[]) => Promise<Array<{ displayName?: string; username?: string } | null> | { displayName?: string; username?: string } | null>;
+      };
+    } | undefined)?.client;
+    if (typeof client?.getUsers === 'function' && /^[1-9]\d*$/.test(userId)) {
+      const numId = Number(userId);
+      if (Number.isSafeInteger(numId)) {
+        const res = await client.getUsers(numId);
+        const u = Array.isArray(res) ? res[0] : res;
+        const name = sanitizeResolvedName(u?.displayName || u?.username, userId);
+        if (name) return name;
+      }
+    }
+    return undefined;
+  },
+};
+
 const GENERIC_STANDARD_PROVIDER: OfficialNameProvider = {
   fetchUserName: probeGenericUserName,
   fetchChatName: probeGenericChatName,
@@ -313,7 +358,8 @@ const GENERIC_STANDARD_PROVIDER: OfficialNameProvider = {
 const BUILTIN_PROVIDERS: Readonly<Record<string, OfficialNameProvider>> = {
   lark: LARK_NAME_PROVIDER,
   feishu: LARK_NAME_PROVIDER,
-  telegram: GENERIC_STANDARD_PROVIDER,
+  telegram: TELEGRAM_NAME_PROVIDER,
+  tg: TELEGRAM_NAME_PROVIDER,
   discord: GENERIC_STANDARD_PROVIDER,
   slack: GENERIC_STANDARD_PROVIDER,
   dingtalk: GENERIC_STANDARD_PROVIDER,

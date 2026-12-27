@@ -4,6 +4,7 @@
  * Cordis 插件入口。将 QQ 消息平台作为 dsh 的前端协议驱动。
  * 网关组装（中间件编排 + 事件 + 出站 + 生命周期）见 src/gateway/。
  */
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -32,7 +33,14 @@ import { loadAgentToolRegistryCtor } from './features/tool-visibility.js';
 import { flushAttitude } from './features/attitude.js';
 import { flushIntimacy } from './features/intimacy-ledger.js';
 import { flushAllStickerStores } from './features/sticker-store.js';
-import { installOfficialImBridge, registerActiveQqAppIds } from './im-bridge/index.js';
+import {
+  installOfficialImBridge,
+  mountManagedTelegramBot,
+  parseTelegramBotToken,
+  registerActiveQqAppIds,
+  type ManagedTelegramBotHandle,
+  type TelegramHostConfig,
+} from './im-bridge/index.js';
 
 // ⚠️ @deepseek-ai/dsh-settings 的"注册 Web 可视化设置"入口在 harness 各版本间有差异：
 //   - rc.2 及更早：模块顶层具名导出 installSettingsSection(ctx, ns, schema, entry, hooks)
@@ -291,8 +299,10 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
   //   新用户路径：装插件 → 打开 dsh → 设置页「QQ 机器人」→ 填 AppID/Secret 或点「扫码绑定」
   //   → 凭据写入 → 热更新 → 本次 apply 有凭据 → 自动连上。
   //   仍然**不自动弹二维码**（保持 2026-09-24 的死循环修复：扫码只在用户主动点击时发生）。
+  const bootTgHost = (config as { telegramHost?: TelegramHostConfig }).telegramHost;
+  const bootTgParsed = bootTgHost?.enabled ? parseTelegramBotToken(bootTgHost.botToken) : undefined;
   const isOfficialImBoot = String((config as { transport?: string }).transport ?? '') === 'official-im'
-    && !!String((config as { officialSatoriId?: string }).officialSatoriId ?? '').trim();
+    && (!!String((config as { officialSatoriId?: string }).officialSatoriId ?? '').trim() || Boolean(bootTgParsed));
   const hasCred = !!appId && !!appSecret;
   if (!hasCred && !isOfficialImBoot) {
     // ⚠️ 2026-09-24 主人要求：**启动时不再自动弹二维码**。
@@ -433,14 +443,49 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
    * ⇒ remount 永不触发。于是只剩下面这条自补的「保存即重连」路径。
    */
   const CONN_KEYS = ['transport', 'platform', 'officialSatoriId', 'appId', 'appSecret', 'preset', 'cwd', 'disabled', 'settingsNs', 'dataRoot'] as const;
+  const hashSecretField = (val: unknown): string => {
+    const s = String(val ?? '');
+    return s ? createHash('sha256').update(s).digest('hex').slice(0, 16) : '';
+  };
   const connSnapshot = (): string => {
     const cur = resolvedConfig as unknown as Record<string, unknown>;
-    return CONN_KEYS.map((k) => `${k}=${String(cur[k] ?? '')}`).join('\u0001');
+    const tg = (cur.telegramHost && typeof cur.telegramHost === 'object'
+      ? cur.telegramHost
+      : undefined) as TelegramHostConfig | undefined;
+    // 敏感字段（appSecret / botToken / apiHash / proxy）一律仅取 SHA-256 摘要，绝不将明文拼入快照
+    const basePart = CONN_KEYS.map((k) => {
+      if (k === 'appSecret') return `${k}=${hashSecretField(cur[k])}`;
+      return `${k}=${String(cur[k] ?? '')}`;
+    }).join('\u0001');
+    const tgPart = tg
+      ? [
+          `tg.en=${tg.enabled ? 1 : 0}`,
+          `tg.mode=${String(tg.mode ?? '')}`,
+          `tg.tok=${hashSecretField(tg.botToken)}`,
+          `tg.aid=${String(tg.apiId ?? '')}`,
+          `tg.ah=${hashSecretField(tg.apiHash)}`,
+          `tg.px=${hashSecretField(tg.proxy)}`,
+          `tg.rm=${String(tg.richMessages ?? 'auto')}`,
+          `tg.lp=${tg.linkPreview ? 1 : 0}`,
+          `tg.tm=${tg.testMode ? 1 : 0}`,
+        ].join('\u0001')
+      : '';
+    return `${basePart}\u0001${tgPart}`;
   };
   let officialBridgeHandle: ReturnType<typeof installOfficialImBridge> | undefined;
+  let managedTgHandle: ManagedTelegramBotHandle | undefined;
+  const resolveEffectiveOfficialSatoriId = (): string => {
+    const cur = resolvedConfig as unknown as { officialSatoriId?: string; telegramHost?: TelegramHostConfig };
+    const tg = cur.telegramHost;
+    if (tg?.enabled) {
+      const parsed = parseTelegramBotToken(tg.botToken);
+      if (parsed) return parsed.satoriId;
+    }
+    return String(cur.officialSatoriId ?? '').trim();
+  };
   const isOfficialImNow = (): boolean => {
-    const cur = resolvedConfig as unknown as { transport?: string; officialSatoriId?: string };
-    return String(cur.transport ?? '') === 'official-im' && !!String(cur.officialSatoriId ?? '').trim();
+    const cur = resolvedConfig as unknown as { transport?: string };
+    return String(cur.transport ?? '') === 'official-im' && !!resolveEffectiveOfficialSatoriId();
   };
   const scheduleWarmup = (): void => {
     void (async () => {
@@ -480,13 +525,47 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
       }
     })();
   };
+  let instanceDisposed = false;
+  let lifecycleChain: Promise<void> = Promise.resolve();
+  const runInLifecycle = (fn: () => Promise<void>): Promise<void> => {
+    const next = lifecycleChain.then(fn, fn);
+    lifecycleChain = next.catch(() => {});
+    return next;
+  };
+  try {
+    (ctx as unknown as { on?: (ev: string, fn: () => void) => void }).on?.('dispose', () => {
+      instanceDisposed = true;
+      void runInLifecycle(async () => {
+        if (!gatewayDispose && !gatewayStarted) return;
+        const d = gatewayDispose;
+        gatewayDispose = undefined;
+        gatewayStarted = false;
+        try { await d?.(); } catch { /* ignore */ }
+      });
+    });
+  } catch { /* ignore */ }
   const tryStartGateway = async (): Promise<void> => {
-    if (gatewayStarted) return;
+    if (instanceDisposed || gatewayStarted) return;
     const cur = resolvedConfig as unknown as Record<string, unknown>;
+    if (cur.disabled === true) return;
     if (isOfficialImNow()) {
-      const satoriId = String(cur.officialSatoriId ?? '').trim();
+      const satoriId = resolveEffectiveOfficialSatoriId();
+      const tgHost = cur.telegramHost as TelegramHostConfig | undefined;
       gatewayStarted = true;
       try {
+        if (tgHost?.enabled) {
+          // 同步对齐衍生出的 officialSatoriId 与 platform，确保换 Bot Token 后认领不漂移
+          cur.officialSatoriId = satoriId;
+          cur.platform = 'telegram';
+          managedTgHandle = await mountManagedTelegramBot(ctx, tgHost, logger);
+        }
+        if (instanceDisposed) {
+          const tgH = managedTgHandle;
+          managedTgHandle = undefined;
+          await tgH?.dispose?.().catch(() => {});
+          gatewayStarted = false;
+          return;
+        }
         logger.info(`实例 ${ns}: 以一等官方 IM 账号模式启动（${satoriId}）…`);
         officialBridgeHandle = installOfficialImBridge(ctx, agents, resolvedConfig, logger, {
           claimsOverride: [satoriId],
@@ -498,10 +577,17 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
           const h = officialBridgeHandle;
           officialBridgeHandle = undefined;
           await h?.dispose();
+          const tgH = managedTgHandle;
+          managedTgHandle = undefined;
+          // 严格等待官方 Telegram MTProto 断开并摘出 root.bots，防止热重连时双连互踢
+          await tgH?.dispose();
         };
         // ★ 启动预热本官方 IM 实例的最近已知会话（与 QQ 实例同口径，避免重启后宿主界面直发报「未找到当前 IM 会话」）
         scheduleWarmup();
       } catch (err) {
+        const tgH = managedTgHandle;
+        managedTgHandle = undefined;
+        await tgH?.dispose?.().catch(() => {});
         gatewayStarted = false;
         logger.warn?.(`实例 ${ns}: 官方 IM 实例启动失败: ${err instanceof Error ? err.message : String(err)}`);
       }
@@ -554,7 +640,8 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
   try {
     (ctx as unknown as { on: (ev: string, fn: (ns?: string) => void) => void }).on('qqbot/settings-changed', (changedNs?: string) => {
       if (changedNs && changedNs !== ns) return;
-      void (async () => {
+      void runInLifecycle(async () => {
+        if (instanceDisposed) return;
         const before = connSnapshot();
         const next = readOwnSettings();
         Object.assign(resolvedConfig as unknown as Record<string, unknown>, mergeDeep(resolvedConfig, next) as Record<string, unknown>);
@@ -575,7 +662,9 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
           try { officialBridgeHandle.syncLiveConfig(resolvedConfig); } catch { /* ignore */ }
         }
         await tryStartGateway();   // ← 若刚从"无凭据"变成"有凭据"，自动把网关拉起来
-      })();
+      }).catch((e) => {
+        logger.warn?.(`实例 ${ns}: 热更新回调异常: ${e instanceof Error ? e.message : String(e)}`);
+      });
     });
   } catch { /* 事件系统不可用 → 退化为重启生效 */ }
 
@@ -684,7 +773,7 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
     return;
   }
 
-  await tryStartGateway();
+  await runInLifecycle(tryStartGateway);
 }
 
 /** 把 settings 用户层合并进 live 运行时配置(原地字段替换; schema 解析值含默认, 可整体覆盖) */

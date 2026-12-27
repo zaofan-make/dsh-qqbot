@@ -597,13 +597,23 @@ const PLATFORM_PROFILES: Readonly<Record<string, OfficialPlatformProfile>> = {
     key: 'telegram',
     displayName: 'Telegram',
     voiceNativeExts: ['.ogg', '.opus', '.mp3', '.m4a'],
-    quoteErrorPatterns: [/message to (?:be )?repl(?:y|ied) not found/i, /reply message not found/i],
+    quoteErrorPatterns: [
+      /message to (?:be )?repl(?:y|ied) not found/i,
+      /reply message not found/i,
+      /\bMESSAGE_ID_INVALID\b/i,
+      /\bREPLY_MESSAGE_ID_INVALID\b/i,
+    ],
   },
   tg: {
     key: 'tg',
     displayName: 'Telegram',
     voiceNativeExts: ['.ogg', '.opus', '.mp3', '.m4a'],
-    quoteErrorPatterns: [/message to (?:be )?repl(?:y|ied) not found/i, /reply message not found/i],
+    quoteErrorPatterns: [
+      /message to (?:be )?repl(?:y|ied) not found/i,
+      /reply message not found/i,
+      /\bMESSAGE_ID_INVALID\b/i,
+      /\bREPLY_MESSAGE_ID_INVALID\b/i,
+    ],
   },
   discord: {
     key: 'discord',
