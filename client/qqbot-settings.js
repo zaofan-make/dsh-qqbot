@@ -4013,12 +4013,15 @@ window.__ModuleLoader__.load({
       var [collapsed, setCollapsed] = useState({})
       var [addMenu, setAddMenu] = useState(false)
       var [claimModal, setClaimModal] = useState(null) // {loading, hasImConnector, hasFile, bots, error, claimingId}
+      var [tgEnv, setTgEnv] = useState(null) // {installed, hasStore, hasAdapter, installCommand}
+      var [proxyTest, setProxyTest] = useState({}) // { [instId]: { busy, ok, latencyMs, proxyDisplay, target, error } }
       var [editP, setEditP] = useState(null)
       var [editFiles, setEditFiles] = useState([])
       var [editFile, setEditFile] = useState('')
       var [editContent, setEditContent] = useState('')
       var [editMsg, setEditMsg] = useState('')
       var [editBusy, setEditBusy] = useState(false)
+      var [reconnBusy, setReconnBusy] = useState({})
       var pollRef = React.useRef(null)
       var claimSeqRef = React.useRef(0)
       function load(quiet) {
@@ -4057,6 +4060,133 @@ window.__ModuleLoader__.load({
       }, [insts, presets])
       useEffect(function () { return function () { claimSeqRef.current += 1; if (pollRef.current) clearInterval(pollRef.current) } }, [])
       function upd(i, patch) { setInsts(function (list) { var n = list.slice(); n[i] = Object.assign({}, n[i], patch); return n }) }
+      var proxyTestSeqRef = React.useRef(0)
+      function updTgHost(i, patch) {
+        var clearedId = (patch && (Object.prototype.hasOwnProperty.call(patch, 'proxy') || Object.prototype.hasOwnProperty.call(patch, 'mode')) && insts && insts[i]) ? insts[i].id : null
+        setInsts(function (list) {
+          var n = list.slice()
+          var prev = n[i] || {}
+          var nextTg = Object.assign({ enabled: true, mode: 'bot-api', botToken: '', apiId: '', apiHash: '', proxy: '', richMessages: 'auto', linkPreview: false }, prev.telegramHost || {}, patch)
+          var nextItem = Object.assign({}, prev, { telegramHost: nextTg })
+          if (patch && typeof patch.botToken === 'string') {
+            var m = /^(\d{5,20}):[A-Za-z0-9_-]{20,}$/.exec(patch.botToken.trim())
+            if (m) {
+              nextItem.transport = 'official-im'
+              nextItem.platform = 'telegram'
+              nextItem.officialSatoriId = 'telegram:' + m[1]
+              nextItem.appId = m[1]
+            }
+          }
+          n[i] = nextItem
+          return n
+        })
+        if (clearedId) {
+          proxyTestSeqRef.current = proxyTestSeqRef.current + 1
+          setProxyTest(function (prev) {
+            if (!prev[clearedId]) return prev
+            var n = Object.assign({}, prev)
+            delete n[clearedId]
+            return n
+          })
+        }
+      }
+      function refreshOnlineStatesOnly() {
+        // 仅按账号 id 刷新在线圆点，绝不整表替换 insts 冲掉用户未保存草稿或新建账号
+        fetch(API_ACCOUNTS).then(function (r) { return r.json() }).then(function (a) {
+          if (!a || !Array.isArray(a.instances)) return
+          var byId = {}
+          a.instances.forEach(function (x) { if (x && x.id) byId[x.id] = !!x.online })
+          setInsts(function (prev) {
+            if (!Array.isArray(prev)) return prev
+            return prev.map(function (x) {
+              if (!x || !x.id || !Object.prototype.hasOwnProperty.call(byId, x.id)) return x
+              if (!!x.online === byId[x.id]) return x
+              return Object.assign({}, x, { online: byId[x.id] })
+            })
+          })
+        }).catch(function () {})
+      }
+      function reconnectInst(inst) {
+        if (!inst || !inst.id) return
+        var nsKey = inst.ns || inst.id
+        setReconnBusy(function (m) { var n = Object.assign({}, m); n[inst.id] = true; return n })
+        setMsg('🔌 正在连接 ' + inst.id + ' …')
+        fetch('api/qqbot-settings/accounts/reconnect', {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ ns: nsKey }),
+        }).then(function (r) { return r.json() }).then(function (d) {
+          setReconnBusy(function (m) { var n = Object.assign({}, m); delete n[inst.id]; return n })
+          if (d && d.ok) {
+            setMsg((d.pending ? '⏳ ' : '✅ ') + (d.message || (inst.id + ' 已触发重连')))
+            setTimeout(refreshOnlineStatesOnly, 1200)
+          } else {
+            setMsg('⚠️ ' + ((d && (d.error || d.message)) || (inst.id + ' 连接失败')))
+            setTimeout(refreshOnlineStatesOnly, 800)
+          }
+        }).catch(function (e) {
+          setReconnBusy(function (m) { var n = Object.assign({}, m); delete n[inst.id]; return n })
+          setMsg('❌ 重连请求失败: ' + (e.message || String(e)))
+        })
+      }
+      function fetchTgEnv() {
+        fetch('api/qqbot-settings/telegram/env').then(function (r) { return r.json() }).then(function (d) {
+          if (d && d.ok) setTgEnv(d)
+        }).catch(function () {})
+      }
+      function testTgProxy(inst) {
+        if (!inst || !inst.id) return
+        var id = inst.id
+        var proxyVal = (inst.telegramHost && inst.telegramHost.proxy) ? String(inst.telegramHost.proxy).trim() : ''
+        var modeVal = (inst.telegramHost && inst.telegramHost.mode === 'mtproto') ? 'mtproto' : 'bot-api'
+        var reqId = (proxyTestSeqRef.current = proxyTestSeqRef.current + 1)
+        setProxyTest(function (prev) { var n = Object.assign({}, prev); n[id] = { busy: true, reqId: reqId, proxy: proxyVal, mode: modeVal }; return n })
+        fetch('api/qqbot-settings/telegram/test-proxy', {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ proxy: proxyVal, mode: modeVal, ns: inst.ns || inst.id }),
+        }).then(function (r) { return r.json() }).then(function (d) {
+          setProxyTest(function (prev) {
+            var cur = prev[id]
+            if (!cur || cur.reqId !== reqId) return prev
+            var n = Object.assign({}, prev)
+            n[id] = Object.assign({ busy: false, reqId: reqId, proxy: proxyVal, mode: modeVal }, d || { ok: false, error: '无响应' })
+            return n
+          })
+        }).catch(function (e) {
+          setProxyTest(function (prev) {
+            var cur = prev[id]
+            if (!cur || cur.reqId !== reqId) return prev
+            var n = Object.assign({}, prev)
+            n[id] = { busy: false, reqId: reqId, proxy: proxyVal, mode: modeVal, ok: false, error: e.message || String(e) }
+            return n
+          })
+        })
+      }
+      function addTelegramBot() {
+        fetchTgEnv()
+        var base = 'im-qqbot-tg'
+        var used = new Set((insts || []).map(function (x) { return x.id }))
+        var n = 1
+        while (used.has(base + '-' + n)) n += 1
+        var newId = base + '-' + n
+        setInsts(function (list) {
+          return (list || []).concat([{
+            id: newId,
+            ns: newId,
+            transport: 'official-im',
+            platform: 'telegram',
+            officialSatoriId: '',
+            officialLabel: 'Telegram 机器人',
+            telegramHost: { enabled: true, mode: 'bot-api', botToken: '', apiId: '', apiHash: '', proxy: '', richMessages: 'auto', linkPreview: false },
+            appId: '',
+            appSecret: '',
+            preset: (presets && presets[0]) ? presets[0].id : '',
+            cwd: '',
+            disabled: false,
+            _new: true,
+          }])
+        })
+        setCollapsed(function (m) { var c = Object.assign({}, m); c[newId] = false; return c })
+      }
       function toggleCollapse(id) { setCollapsed(function (m) { var n = Object.assign({}, m); n[id] = !n[id]; return n }) }
       function addBlank() {
         var base = 'im-qqbot'
@@ -4114,14 +4244,29 @@ window.__ModuleLoader__.load({
               if (x.platform) item.platform = x.platform
               if (x.officialSatoriId) item.officialSatoriId = x.officialSatoriId
               if (x.officialLabel !== undefined) item.officialLabel = x.officialLabel
+              if (x.telegramHost && typeof x.telegramHost === 'object') {
+                item.telegramHost = {
+                  enabled: !!x.telegramHost.enabled,
+                  mode: x.telegramHost.mode === 'mtproto' ? 'mtproto' : 'bot-api',
+                  botToken: x.telegramHost.botToken || '',
+                  apiId: x.telegramHost.apiId !== undefined ? x.telegramHost.apiId : '',
+                  apiHash: x.telegramHost.apiHash || '',
+                  proxy: x.telegramHost.proxy || '',
+                  richMessages: x.telegramHost.richMessages || 'auto',
+                  linkPreview: !!x.telegramHost.linkPreview,
+                }
+              }
             }
             if (x.dataRoot) item.dataRoot = x.dataRoot
             return item
           }) }),
         }).then(function (r) { return r.json() }).then(function (d) {
           setBusy('')
-          if (d && d.error) setMsg('保存失败: ' + d.error)
-          else setMsg('已保存到 cordis.patch.yml ✓ —— 重启 dsh(web) 后生效')
+          if (d && d.error) {
+            setMsg('保存失败: ' + d.error)
+            return
+          }
+          setMsg('已保存到 cordis.patch.yml ✓ —— 重启 dsh(web) 后生效')
           load(true)
           if (props && typeof props.onAcctsChanged === 'function') props.onAcctsChanged()
         }).catch(function (e) { setBusy(''); setMsg('保存异常: ' + e.message) })
@@ -4318,22 +4463,87 @@ window.__ModuleLoader__.load({
           // 默认收起: 老账号折叠, 新建(_new/_bound)展开待填; 用户手动切换后以 collapsed 为准
           var folded = collapsed[it.id] !== undefined ? !!collapsed[it.id] : (!it._new && !it._bound)
           var isOffIm = it.transport === 'official-im'
+          var isTgAccount = isOffIm && (String(it.platform || '').toLowerCase() === 'telegram' || (it.telegramHost && it.telegramHost.enabled))
+          var tgH = it.telegramHost || null
+          var pTest = proxyTest[it.id] || null
           var offPlatTag = isOffIm ? formatOfficialPlatLabel(it.platform, false) : ''
           return h('div', { key: it.id, style: { border: '1px solid ' + (it.disabled ? '#ffa94d66' : (isOffIm ? '#74c0fc99' : '#00000026')), borderRadius: 10, padding: '8px 12px', margin: '8px 0', background: 'var(--qqs-card-hi,#fafafa)', color: 'var(--qqs-text,#1f2329)' } },
             h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
-              h('button', { className: 'qqs-btn', title: folded ? '展开设置' : '收起设置', onClick: function () { toggleCollapse(it.id) }, style: { padding: '1px 7px', fontSize: 'var(--qqs-fs-md,13px)', lineHeight: '16px', background: '#0000000d', borderColor: '#00000026' } }, folded ? '▸' : '▾'),
-              h('span', { style: { fontWeight: 800, color: isOffIm ? '#1971c2' : 'var(--qqs-text,#171a21)', cursor: 'pointer', userSelect: 'none' }, onClick: function () { toggleCollapse(it.id) } }, isOffIm ? ('🔗 官方 ' + offPlatTag) : (it._bound ? '📱 扫码绑定' : (it._new ? '🆕 新账号' : '🤖 账号'))),
+              h('button', { className: 'qqs-btn', title: folded ? '展开设置' : '收起设置', onClick: function () { if (folded && isTgAccount && !tgEnv) fetchTgEnv(); toggleCollapse(it.id) }, style: { padding: '1px 7px', fontSize: 'var(--qqs-fs-md,13px)', lineHeight: '16px', background: '#0000000d', borderColor: '#00000026' } }, folded ? '▸' : '▾'),
+              h('span', { style: { fontWeight: 800, color: isOffIm ? '#1971c2' : 'var(--qqs-text,#171a21)', cursor: 'pointer', userSelect: 'none' }, onClick: function () { if (folded && isTgAccount && !tgEnv) fetchTgEnv(); toggleCollapse(it.id) } }, isTgAccount ? '✈️ 官方 Telegram' : (isOffIm ? ('🔗 官方 ' + offPlatTag) : (it._bound ? '📱 扫码绑定' : (it._new ? '🆕 新账号' : '🤖 账号')))),
               h('input', { className: 'qqs-inp', style: Object.assign({ width: 170 }, st), value: it.id, disabled: !it._new && !it._bound, onChange: function (e) { upd(i, { id: e.target.value }) }, placeholder: '实例 id(如 im-qqbot-2)' }),
               isOffIm && it.officialLabel ? h('span', { style: { fontSize: 'var(--qqs-fs-xs,11px)', padding: '1px 7px', borderRadius: 8, background: '#e7f5ff', color: '#1971c2', border: '1px solid #a5d8ff' } }, it.officialLabel) : null,
+              isTgAccount && tgH && tgH.enabled && tgH.proxy ? h('span', { style: { fontSize: 'var(--qqs-fs-xs,11px)', padding: '1px 6px', borderRadius: 8, background: 'rgba(121,80,242,.12)', color: '#6741d9' } }, '🌐 代理') : null,
               h('label', { style: { fontSize: 'var(--qqs-fs-md,13px)', whiteSpace: 'nowrap' } },
                 h('input', { className: 'qqs-cb', type: 'checkbox', checked: !it.disabled, onChange: function (e) { upd(i, { disabled: !e.target.checked }) } }), ' 启用'),
               h('span', { title: it.disabled ? '已停用' : (it.online ? '在线(绿点)' : '离线/未知(灰点)'), style: { width: 10, height: 10, borderRadius: '50%', display: 'inline-block', background: it.disabled ? '#adb5bd' : (it.online ? '#2f9e44' : '#ced4da'), boxShadow: it.online ? '0 0 0 3px rgba(47,158,68,.18)' : 'none', flex: '0 0 auto', marginLeft: 2 } }),
+              (!it._new && !it._bound && !it.disabled)
+                ? h('button', {
+                    className: 'qqs-btn',
+                    disabled: !!reconnBusy[it.id],
+                    title: '无需重启 DSH，立即重新连接该机器人实例',
+                    onClick: function () { reconnectInst(it) },
+                    style: { padding: '2px 8px', fontSize: 'var(--qqs-fs-xs,11px)' },
+                  }, reconnBusy[it.id] ? '⏳ 连接中…' : (it.online ? '🔄 重连' : '🔌 连接'))
+                : null,
               h('button', { className: 'qqs-btn', onClick: function () { removeInst(i) }, style: { marginLeft: 'auto' } }, '删除')),
             (folded ? null : h('div', { style: { marginTop: 4 } },
               isOffIm
                 ? h('div', null,
-                    inputRow('官方连接器 ID (satoriId): ', h('input', { className: 'qqs-inp', style: Object.assign(V2({ width: '100%', maxWidth: 320 }, { width: 320 }), st, { opacity: 0.8 }), value: it.officialSatoriId || it.appId || '', disabled: true })),
-                    inputRow('显示名称(备注): ', h('input', { className: 'qqs-inp', style: Object.assign(V2({ width: '100%', maxWidth: 260 }, { width: 260 }), st), value: it.officialLabel || '', onChange: function (e) { upd(i, { officialLabel: e.target.value }) }, placeholder: '如 肥鱼(飞书)' })))
+                    inputRow('官方连接器 ID (satoriId): ', h('input', { className: 'qqs-inp', style: Object.assign(V2({ width: '100%', maxWidth: 320 }, { width: 320 }), st, { opacity: 0.8 }), value: it.officialSatoriId || it.appId || '', disabled: true, placeholder: isTgAccount ? '填入 Bot Token 后自动派生 telegram:<botId>' : '' })),
+                    inputRow('显示名称(备注): ', h('input', { className: 'qqs-inp', style: Object.assign(V2({ width: '100%', maxWidth: 260 }, { width: 260 }), st), value: it.officialLabel || '', onChange: function (e) { upd(i, { officialLabel: e.target.value }) }, placeholder: isTgAccount ? '如 爱吃早饭的蓝色大肥鱼' : '如 肥鱼(飞书)' })),
+                    isTgAccount
+                      ? (function () {
+                          var tgMode = (tgH && tgH.mode === 'mtproto') ? 'mtproto' : 'bot-api'
+                          var needMtprotoPkg = tgMode === 'mtproto' && tgEnv && !tgEnv.installed
+                          var readyLabel = tgMode === 'bot-api'
+                            ? (!tgEnv ? '检测环境中…' : (tgEnv.hasBotApiCore === true ? '✓ Bot API 免 api_id 就绪' : '⚠️ 缺少宿主 im-core'))
+                            : (tgEnv ? (tgEnv.installed ? '✓ 官方 MTProto 组件已就绪' : '⚠️ 尚未安装官方 MTProto 组件') : '')
+                          var readyColor = readyLabel.indexOf('⚠️') === 0 ? '#e03131' : (readyLabel.indexOf('✓') === 0 ? '#2b8a3e' : '#868e96')
+                          return h('div', { style: { margin: '6px 0', padding: '8px 10px', borderRadius: 8, border: '1px solid rgba(25,113,194,.25)', background: 'rgba(25,113,194,.04)' } },
+                            h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6, marginBottom: 6 } },
+                              h('label', { style: { fontSize: 'var(--qqs-fs-sm,12px)', fontWeight: 700 } },
+                                h('input', { className: 'qqs-cb', type: 'checkbox', checked: !!(tgH && tgH.enabled), onChange: function (e) { updTgHost(i, { enabled: e.target.checked }) } }),
+                                ' 由本插件托管 Telegram 适配器（接入官方 IM 栈 + 单实例代理）'),
+                              readyLabel ? h('span', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: readyColor } }, readyLabel) : null),
+                            needMtprotoPkg
+                              ? h('div', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: '#c92a2a', background: 'rgba(224,49,49,.08)', padding: '6px 8px', borderRadius: 6, marginBottom: 6, fontFamily: 'ui-monospace,Consolas,monospace', wordBreak: 'break-all' } },
+                                  'MTProto 模式需先在终端运行：' + (tgEnv.installCommand || 'dsh plugin --profile web install @deepseek-ai/dsh-im-telegram-store@alpha @deepseek-ai/cordis-plugin-im-adapter-telegram@next'))
+                              : null,
+                            (tgH && tgH.enabled)
+                              ? h('div', null,
+                                  inputRow('接入模式: ', h('select', { className: 'qqs-inp', style: Object.assign(V2({ width: '100%', maxWidth: 360 }, { width: 360 }), { padding: '4px 8px', boxSizing: 'border-box' }), value: tgMode, onChange: function (e) { updTgHost(i, { mode: e.target.value }) } },
+                                    h('option', { value: 'bot-api' }, '🚀 Bot API 模式（推荐 · 仅需 Bot Token，免 api_id）'),
+                                    h('option', { value: 'mtproto' }, '⚡ 官方 MTProto 模式（需 api_id/api_hash，支持 2GB 大文件）'))),
+                                  inputRow('Bot Token (@BotFather): ', h('input', { className: 'qqs-inp', type: 'password', style: Object.assign(V2({ width: '100%', maxWidth: 360 }, { width: 360 }), st), value: (tgH.botToken === SECRET_MASK || (!tgH.botToken && tgH.hasBotToken)) ? '' : (tgH.botToken || ''), onChange: function (e) { updTgHost(i, { botToken: e.target.value }) }, placeholder: (tgH.hasBotToken && !it._new) ? '已保存(留空=保留原值; 填新值=更换)' : '如 123456789:AAExample...' })),
+                                  tgMode === 'mtproto'
+                                    ? h('div', null,
+                                        inputRow('MTProto api_id (my.telegram.org): ', h('input', { className: 'qqs-inp', style: Object.assign(V2({ width: '100%', maxWidth: 200 }, { width: 200 }), st), value: tgH.apiId || '', onChange: function (e) { updTgHost(i, { apiId: e.target.value.replace(/[^\d]/g, '') }) }, placeholder: '正整数，如 12345678' })),
+                                        inputRow('MTProto api_hash (my.telegram.org): ', h('input', { className: 'qqs-inp', type: 'password', style: Object.assign(V2({ width: '100%', maxWidth: 340 }, { width: 340 }), st), value: (tgH.apiHash === SECRET_MASK || (!tgH.apiHash && tgH.hasApiHash)) ? '' : (tgH.apiHash || ''), onChange: function (e) { updTgHost(i, { apiHash: e.target.value }) }, placeholder: (tgH.hasApiHash && !it._new) ? '已保存(留空=保留原值; 填新值=更换)' : '32 位十六进制字符串' })))
+                                    : null,
+                                  inputRow('单实例代理 (HTTP / SOCKS5): ', h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', flex: 1 } },
+                                    h('input', { className: 'qqs-inp', style: Object.assign(V2({ width: '100%', maxWidth: 320 }, { width: 320 }), st), value: tgH.proxy || '', onChange: function (e) { updTgHost(i, { proxy: e.target.value }) }, placeholder: '如 http://127.0.0.1:29290 或 socks5://127.0.0.1:1080（留空直连/TUN）' }),
+                                    h('button', { type: 'button', className: 'qqs-btn', disabled: !!(pTest && pTest.busy), onClick: function () { testTgProxy(it) }, style: { fontSize: 'var(--qqs-fs-xs,12px)', padding: '4px 10px' } }, (pTest && pTest.busy) ? '测试中…' : '🔌 测试代理'))),
+                                  pTest && !pTest.busy && pTest.proxy === String(tgH.proxy || '').trim() && pTest.mode === tgMode
+                                    ? h('div', { style: { fontSize: 'var(--qqs-fs-xs,11px)', margin: '2px 0 6px', color: pTest.ok ? '#2b8a3e' : '#e03131' } },
+                                        pTest.ok
+                                          ? ('✅ ' + (pTest.proxyDisplay || '') + ' → ' + (tgMode === 'bot-api' ? 'Telegram Bot API' : 'Telegram DC2') + ' (' + (pTest.target || '') + ') 连通成功，耗时 ' + pTest.latencyMs + 'ms')
+                                          : ('❌ 连通失败：' + (pTest.error || '未知错误')))
+                                    : null,
+                                  h('div', { style: { display: 'flex', gap: 14, alignItems: 'center', flexWrap: 'wrap', marginTop: 4, fontSize: 'var(--qqs-fs-xs,12px)' } },
+                                    tgMode === 'mtproto'
+                                      ? h('label', null, '富文本消息: ',
+                                          h('select', { className: 'qqs-inp', style: { padding: '2px 6px', marginLeft: 4 }, value: tgH.richMessages || 'auto', onChange: function (e) { updTgHost(i, { richMessages: e.target.value }) } },
+                                            h('option', { value: 'auto' }, '自动 (推荐)'),
+                                            h('option', { value: 'on' }, '开启'),
+                                            h('option', { value: 'off' }, '关闭(纯文本)')))
+                                      : null,
+                                    h('label', null,
+                                      h('input', { className: 'qqs-cb', type: 'checkbox', checked: !!tgH.linkPreview, onChange: function (e) { updTgHost(i, { linkPreview: e.target.checked }) } }),
+                                      ' 显示链接预览')))
+                              : null)
+                        })()
+                      : null)
                 : h('div', null,
                     inputRow('AppID: ', h('input', { className: 'qqs-inp', style: Object.assign(V2({ width: '100%', maxWidth: 220 }, { width: 220 }), st), value: it.appId || '', onChange: function (e) { upd(i, { appId: e.target.value }) }, placeholder: '如 1234567890' })),
                     inputRow('AppSecret: ', h('input', { className: 'qqs-inp', type: 'password', style: Object.assign(V2({ width: '100%', maxWidth: 320 }, { width: 320 }), st), value: (it.appSecret === SECRET_MASK || (!it.appSecret && it.hasSecret)) ? '' : (it.appSecret || ''), onChange: function (e) { upd(i, { appSecret: e.target.value }) }, placeholder: (it.hasSecret && !it._new) ? '已保存(留空/掩码=保留原值; 填新值=更换)' : '扫码绑定会自动填; 也可手动填(两个都要填全才不弹码)' }))),
@@ -4371,7 +4581,12 @@ window.__ModuleLoader__.load({
                   h('span', { style: { fontSize: 'var(--qqs-fs-xl,20px)' } }, '🔗'),
                   h('span', null,
                     h('b', { style: { color: 'var(--qqs-text,#171a21)' } }, '认领官方 IM 机器人'),
-                    h('div', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: 'var(--qqs-text2,#777)' } }, '从 DSH 官方连接器一键接入飞书 / Telegram / Discord 等机器人'))))
+                    h('div', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: 'var(--qqs-text2,#777)' } }, '从 DSH 官方连接器一键接入飞书 / Telegram / Discord 等机器人'))),
+                h('button', { className: 'qqs-btn', style: { display: 'flex', alignItems: 'center', gap: 10, textAlign: 'left', padding: '8px 10px', justifyContent: 'flex-start', background: 'rgba(34,139,230,.08)', borderColor: '#4dabf799' }, onClick: function () { setAddMenu(false); addTelegramBot() } },
+                  h('span', { style: { fontSize: 'var(--qqs-fs-xl,20px)' } }, '✈️'),
+                  h('span', null,
+                    h('b', { style: { color: 'var(--qqs-text,#171a21)' } }, '添加官方 Telegram 机器人'),
+                    h('div', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: 'var(--qqs-text2,#777)' } }, '复用 DSH 官方适配器，支持单实例 HTTP/SOCKS5 代理'))))
             : null)),
         h('div', { style: { ...sectionTitle, marginTop: 16, display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } },
           '② Agent 预设(人格库)',

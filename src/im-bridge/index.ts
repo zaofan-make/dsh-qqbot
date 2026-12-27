@@ -8,3 +8,6 @@ export * from './pipeline.js';
 export * from './sender.js';
 export * from './runner.js';
 export * from './hook.js';
+export * from './telegram-proxy.js';
+export * from './telegram-bot-api.js';
+export * from './telegram-host.js';

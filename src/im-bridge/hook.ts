@@ -135,6 +135,24 @@ export function formatConnectorBotState(rawState: ImConnectorStateLike | string 
   return 'unknown';
 }
 
+/** 将 Satori / im-core 数字 Status 枚举或字符串状态归一化为统一可读文本 */
+function formatSatoriBotStatus(rawStatus: unknown): string {
+  if (typeof rawStatus === 'number') {
+    switch (rawStatus) {
+      case 0: return 'offline';
+      case 1: return 'online';
+      case 2: return 'connecting';
+      case 3: return 'disconnecting';
+      case 4: return 'reconnecting';
+      default: return `status(${rawStatus})`;
+    }
+  }
+  const s = String(rawStatus ?? '').trim();
+  if (!s) return 'online';
+  if (/^[0-4]$/.test(s)) return formatSatoriBotStatus(Number(s));
+  return s;
+}
+
 /** 枚举当前宿主中的官方 IM 机器人（优先 `imConnector`，回退 `root.bots`） */
 export function discoverOfficialBots(ctx: Context): DiscoveredOfficialBot[] {
   const root = getRoot(ctx);
@@ -182,6 +200,11 @@ export function discoverOfficialBots(ctx: Context): DiscoveredOfficialBot[] {
     const satoriId = normalizeSatoriBotId(rawId) || rawId;
     if (!satoriId || seen.has(satoriId)) continue;
     const { platform, selfId } = parseSatoriBotId(satoriId);
+    const botAny = b as unknown as {
+      user?: { name?: string };
+      username?: string;
+    };
+    const fallbackLabel = String(botAny?.user?.name || (botAny?.username ? `@${botAny.username}` : '')).trim();
     seen.add(satoriId);
     found.push({
       source: 'satoriBots',
@@ -189,8 +212,9 @@ export function discoverOfficialBots(ctx: Context): DiscoveredOfficialBot[] {
       satoriId,
       platform: String(b?.platform || platform),
       selfId: String(b?.selfId || selfId),
+      ...(fallbackLabel ? { label: fallbackLabel } : {}),
       enabled: true,
-      state: String(b?.status ?? 'online'),
+      state: formatSatoriBotStatus(b?.status),
       accessMode: 'unknown',
     });
   }
@@ -289,6 +313,13 @@ class RootImBridgeCoordinator {
     }
   }
 
+  private wantSupplementalSourceFor(satoriId: string): boolean {
+    const entry = this.runtimes.get(satoriId);
+    if (!entry) return false;
+    const owner = this.members.get(entry.ownerMemberId);
+    return Boolean(owner && owner.wantSupplementalSource && owner.claims.has(satoriId));
+  }
+
   private anyWantSupplementalSource(): boolean {
     for (const m of this.members.values()) {
       if (m.wantSupplementalSource) return true;
@@ -344,12 +375,47 @@ class RootImBridgeCoordinator {
     if (this.disposed) return;
     const im = this.getIm();
     const canProvide = Boolean(im?.sources && typeof im.sources.provide === 'function');
-    const want = this.anyWantSupplementalSource();
     const discovered = discoverOfficialBots(this.root as unknown as Context);
+
+    const existingExternalSourceBots = new Set<string>();
+    let canEnumerateSources = false;
+    try {
+      const srcObj = im?.sources as unknown as {
+        list?: () => Iterable<{ id?: string; bot?: string }>;
+        all?: () => Iterable<{ id?: string; bot?: string }>;
+        values?: () => Iterable<{ id?: string; bot?: string }>;
+      } | undefined;
+      const enumFn = srcObj?.list ?? srcObj?.all ?? srcObj?.values;
+      if (typeof enumFn === 'function') {
+        const iter = enumFn.call(srcObj);
+        if (iter) {
+          for (const s of iter) {
+            const id = String(s?.id ?? '');
+            const b = normalizeSatoriBotId(String(s?.bot ?? ''));
+            if (b && !id.startsWith('qqbot-claim:')) existingExternalSourceBots.add(b);
+          }
+          canEnumerateSources = true;
+        }
+      }
+    } catch {
+      canEnumerateSources = false;
+    }
 
     for (const satoriId of this.runtimes.keys()) {
       const botInfo = discovered.find((b) => b.satoriId === satoriId);
-      const shouldHave = want && canProvide && Boolean(botInfo && botInfo.enabled && botInfo.accessMode === 'restricted');
+      const wantThisBot = this.wantSupplementalSourceFor(satoriId);
+      // 两类官方机器人需由本插件补挂无 dispatch 的 im.sources 准入规则（严格按该 bot 所属成员开关判定，不跨成员扩权）：
+      // 1. imConnector 受限模式（restricted，受该 bot 成员的 officialImProvideSource 控制）；
+      // 2. 不经 imConnector 直接挂入 root.bots 的独立官方适配器（如 Telegram 适配器，source === 'satoriBots'）：
+      //    仅在可成功枚举宿主 im.sources 且确认不存在任何外部准入规则（或该 bot 所属成员显式开启 officialImProvideSource）时补挂；
+      //    若无法枚举 im.sources 则 fail-closed，避免盲目扩权覆盖管理员策略。
+      const hasExternalSource = !canEnumerateSources || existingExternalSourceBots.has(satoriId);
+      const shouldHave = canProvide && Boolean(
+        botInfo && botInfo.enabled && (
+          (botInfo.source === 'satoriBots' && (!hasExternalSource || wantThisBot))
+          || (wantThisBot && botInfo.accessMode === 'restricted')
+        ),
+      );
       const existingWithdraw = this.supplementalSources.get(satoriId);
 
       if (shouldHave && !existingWithdraw) {
@@ -365,7 +431,8 @@ class RootImBridgeCoordinator {
             store: 'all',
           });
           this.supplementalSources.set(satoriId, withdraw);
-          this.logInfo(`[im-bridge] 已为受限机器人 ${satoriId} 补挂无 dispatch 补充准入规则 (${sourceId})`, this.primaryLogger());
+          const why = botInfo?.source === 'satoriBots' ? '独立官方适配器机器人' : '受限机器人';
+          this.logInfo(`[im-bridge] 已为${why} ${satoriId} 补挂无 dispatch 补充准入规则 (${sourceId})`, this.primaryLogger());
         } catch (err) {
           this.logWarn(
             `[im-bridge] 补挂补充准入规则失败 (${satoriId}): ${err instanceof Error ? err.message : String(err)}`,
@@ -421,7 +488,12 @@ class RootImBridgeCoordinator {
     }
 
     try {
-      const envObj = fromImMessageEvent(event, activeEntry.runtime.label);
+      const liveBot = (Array.isArray(this.root.bots) ? this.root.bots : []).find((b) => {
+        const bid = normalizeSatoriBotId(String(b?.id || (b?.platform && b?.selfId ? `${b.platform}:${b.selfId}` : '')));
+        return bid === botId;
+      }) as { username?: string; user?: { name?: string } } | undefined;
+      const extraHints = [liveBot?.username, liveBot?.user?.name].filter((s): s is string => Boolean(s && s.trim()));
+      const envObj = fromImMessageEvent(event, activeEntry.runtime.label, extraHints);
       const res = await activeEntry.runtime.handleEnvelope(envObj);
       if (!res.handled) return await next();
       return { kind: 'handled', by: 'im-qqbot' };
@@ -783,6 +855,19 @@ class RootImBridgeCoordinator {
         }
       });
       if (typeof offSvc === 'function') this.disposers.push(offSvc);
+
+      // 监听 Satori 机器人上下线事件（覆盖不经 imConnector 直接挂入 root.bots 的官方 Telegram 等适配器）
+      const onBotLifecycle = (): void => {
+        if (this.disposed) return;
+        this.syncOnlineStates();
+        this.syncSupplementalSources();
+      };
+      for (const evt of ['bot-added', 'bot-removed', 'bot-status-updated', 'login-added', 'login-updated', 'login-removed']) {
+        try {
+          const offEvt = this.root.on(evt, onBotLifecycle);
+          if (typeof offEvt === 'function') this.disposers.push(offEvt);
+        } catch { /* ignore unsupported events */ }
+      }
 
       // 兜底挂载：纯 im-core 的 `message` 事件（派发期动态探测 dsh-im，存在即让流，零双份处理）
       const offSatori = this.root.on('message', (session: unknown) => {

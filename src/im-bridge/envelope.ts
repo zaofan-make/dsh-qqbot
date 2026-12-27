@@ -188,13 +188,19 @@ function findLeadingAtUser(node: SatoriElementLike | undefined): { id?: string; 
   return undefined;
 }
 
-/** 轻量斜杠命令解析兜底（当上游未给出 `message.command` 时使用） */
-export function parseSlashCommand(text: string): ImCommandLike | undefined {
+/** 轻量斜杠命令解析兜底（支持 Telegram `/cmd@botusername`；若带 `@目标` 且已知本机候选名，仅匹配本机才认领，不抢同群其他机器人命令） */
+export function parseSlashCommand(text: string, botHints?: readonly string[]): ImCommandLike | undefined {
   const s = String(text ?? '').trim();
   if (!s.startsWith('/')) return undefined;
-  const m = /^\/([a-zA-Z0-9][a-zA-Z0-9._-]{0,63})(?:\s+([\s\S]*))?$/.exec(s);
+  const m = /^\/([a-zA-Z0-9][a-zA-Z0-9._-]{0,63})(?:@([a-zA-Z0-9_]{2,64}))?(?:\s+([\s\S]*))?$/.exec(s);
   if (!m) return undefined;
-  return { name: m[1]!, rawInput: m[2] ?? '' };
+  const targetBot = m[2];
+  if (targetBot && botHints && botHints.length > 0) {
+    const lowTarget = targetBot.toLowerCase();
+    const matched = botHints.some((h) => String(h ?? '').trim().replace(/^@/, '').toLowerCase() === lowTarget);
+    if (!matched) return undefined;
+  }
+  return { name: m[1]!, rawInput: m[3] ?? '' };
 }
 
 /**
@@ -246,7 +252,11 @@ function collectBotMentionHints(
 }
 
 /** 主路径转换：`dsh-im` 的 `ImMessageEvent` → `InboundEnvelope` */
-export function fromImMessageEvent(ev: ImMessageEventLike, botLabel?: string): InboundEnvelope {
+export function fromImMessageEvent(
+  ev: ImMessageEventLike,
+  botLabel?: string,
+  extraBotHints?: readonly string[],
+): InboundEnvelope {
   const msg = ev.message;
   const rawSatoriId = String(msg.chat?.bot ?? ev.bot?.id ?? '').trim();
   const parsedBot = parseSatoriBotId(rawSatoriId);
@@ -288,8 +298,13 @@ export function fromImMessageEvent(ev: ImMessageEventLike, botLabel?: string): I
 
   const users = Array.isArray(msg.mentions?.users) ? msg.mentions.users : [];
   const botHints = collectBotMentionHints(selfId, mentionsSelf, users, msg.content, botLabel);
+  const botMeta = ev.bot as unknown as { username?: string; user?: { name?: string } } | undefined;
+  for (const h of [botMeta?.username, botMeta?.user?.name, ...(extraBotHints ?? [])]) {
+    const s = String(h ?? '').trim().replace(/^@/, '');
+    if (s && !botHints.includes(s)) botHints.push(s);
+  }
   const stripped = (mentionsSelf || addressed) ? stripLeadingBotMention(rawText, botHints) : rawText.trim();
-  const command = msg.command ?? parseSlashCommand(stripped);
+  const command = msg.command ?? parseSlashCommand(stripped, botHints);
   const text = command
     ? `/${command.name}${command.rawInput ? ` ${command.rawInput.trim()}` : ''}`.trim()
     : stripped;

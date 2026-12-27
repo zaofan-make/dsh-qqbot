@@ -909,10 +909,25 @@ export interface ImQQBotConfig {
   transport?: 'qq' | 'official-im';
   /** 通道平台标识：缺省 'qq'（自研 QQ SDK），官方 IM 实例设为 'lark' 等 */
   platform?: string;
-  /** transport='official-im' 时认领的官方机器人 satoriId（如 'lark:cli_abab8382cb381bcd'） */
+  /** transport='official-im' 时认领的官方机器人 satoriId（如 'lark:cli_xxx' / 'telegram:123456789'） */
   officialSatoriId?: string;
   /** transport='official-im' 时官方机器人显示名（如 '肥鱼'） */
   officialLabel?: string;
+  /**
+   * 由本插件按需托管的官方 Telegram 适配器配置（零 Fork 复用 `@deepseek-ai/cordis-plugin-im-adapter-telegram`
+   * 与 `@deepseek-ai/dsh-im-telegram-store`，支持单实例 HTTP CONNECT / SOCKS5 代理）。
+   */
+  telegramHost?: {
+    enabled?: boolean;
+    mode?: 'bot-api' | 'mtproto';
+    botToken?: string;
+    apiId?: number | string;
+    apiHash?: string;
+    proxy?: string;
+    richMessages?: 'auto' | 'on' | 'off';
+    linkPreview?: boolean;
+    testMode?: boolean;
+  };
   /** 要通过官方 DSH IM 栈（dsh-im / dsh-im-connector）认领的机器人 satoriId 列表（如 ['lark:cli_xxx']；也可设环境变量 DSH_QQBOT_CLAIM_IM） */
   officialImClaims?: string[];
   /** 当被认领的官方机器人处于「仅主人」受限模式时，是否自动向 ctx.im.sources 补挂无 dispatch 补充准入规则（默认 false） */
@@ -1322,8 +1337,19 @@ const ConfigSchemaRaw: Schema<ImQQBotConfig> = Schema.object({
   botplayEvents: Schema.array(botplayEventSchema).default(DEMO_BOTPLAY_EVENTS as never).description('botplay 互动事件(装配器编辑; /botplay 触发发卡)'),
   transport: Schema.union(['qq', 'official-im']).default('qq').description('通道传输模式（qq=自研 QQ SDK；official-im=官方 DSH IM 连接器一等账号）'),
   platform: Schema.string().description('通道平台标识（缺省 qq，官方 IM 实例为 lark 等）'),
-  officialSatoriId: Schema.string().description('transport=official-im 时绑定的官方机器人 satoriId（如 lark:cli_xxx）'),
+  officialSatoriId: Schema.string().description('transport=official-im 时绑定的官方机器人 satoriId（如 lark:cli_xxx 或 telegram:123456789）'),
   officialLabel: Schema.string().description('transport=official-im 时的官方机器人名称（展示用）'),
+  telegramHost: Schema.object({
+    enabled: Schema.boolean().default(false),
+    mode: Schema.union(['bot-api', 'mtproto']).default('bot-api'),
+    botToken: Schema.string(),
+    apiId: Schema.union([Schema.number(), Schema.string()]),
+    apiHash: Schema.string(),
+    proxy: Schema.string(),
+    richMessages: Schema.union(['auto', 'on', 'off']).default('auto'),
+    linkPreview: Schema.boolean().default(false),
+    testMode: Schema.boolean().default(false),
+  }).description('单实例 Telegram 适配器托管配置（支持 Bot API 免 api_id 与官方 MTProto 双模式及 HTTP/SOCKS5 代理）'),
   officialImClaims: Schema.array(Schema.string()).default([]).description('通过官方 DSH IM 栈认领的机器人 satoriId 列表（如 lark:cli_xxx；默认空=关闭）'),
   officialImProvideSource: Schema.boolean().default(false).description('被认领的官方机器人处于受限模式时，是否补挂无 dispatch 的补充准入规则（默认关）'),
   reactionStopGesture: Schema.boolean().default(false).description('官方 IM 表情回应中断手势(默认关): 开启后主人在当前活跃回合消息上点 ❌/🛑 可直接中断生成'),

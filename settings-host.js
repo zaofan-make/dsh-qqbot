@@ -11,6 +11,8 @@ import { createRequire } from 'node:module';   // 懒加载 zlib（zstd 是 Node
 import { spawn, execFile } from 'node:child_process';
 import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
+/** 合法机器人实例 ID 前缀（主 im-qqbot* + 历史 im-tg* 均识别；置于模块顶层避免首次 parsePatch TDZ） */
+const BOT_ID_RE = /^im-(?:qqbot|tg)(-|$)/;
 import { getStickerStore } from '@zaofan/dsh-qqbot/sticker-store';
 import { getScheduleStore, findScheduleStoreByNs } from '@zaofan/dsh-qqbot/schedule-store';
 import {
@@ -270,7 +272,7 @@ async function readJsonBody(req) {
  * 找 `- id: <entryId>` 块的 `config:` 子树，逐行取标量，跳过 !!js 与嵌套子块；
  * secret 类字段按宿主 describe(redactSecrets) 的口径打码。
  */
-function readEntryConfigFromPatch(entryId) {
+function readEntryConfigFromPatch(entryId, opts) {
   try {
     if (!existsSync(PATCH_FILE)) return null;
     const lines = readFileSync(PATCH_FILE, 'utf8').split(/\r\n|\n/);
@@ -339,18 +341,88 @@ function readEntryConfigFromPatch(entryId) {
       return obj;
     };
     const parsed = parseBlock(ci + 1, block.length, cfgIndent + 2);
-    const redact = (o) => {
-      if (!o || typeof o !== 'object') return o;
-      for (const k of Object.keys(o)) {
-        if (/secret|token|password|_key$/i.test(k)) o[k] = '__REDACTED__';
-        else if (o[k] && typeof o[k] === 'object') redact(o[k]);
-      }
-      return o;
-    };
-    redact(parsed);
+    if (!opts || opts.redact !== false) {
+      const redact = (o) => {
+        if (!o || typeof o !== 'object') return o;
+        for (const k of Object.keys(o)) {
+          if (/secret|token|password|_key$/i.test(k)) o[k] = '__REDACTED__';
+          else if (o[k] && typeof o[k] === 'object') redact(o[k]);
+        }
+        return o;
+      };
+      redact(parsed);
+    }
     for (const [k, v] of Object.entries(parsed)) out[k] = v;
     return Object.keys(out).length ? out : null;
   } catch { return null; }
+}
+/** 仅服务端内部使用的未脱敏 telegramHost 嵌套配置读取（优先宿主 describe，回退 patch，绝不回传前端明文） */
+function readRawTelegramHostFromConfig(settings, ns, fallbackEntryId) {
+  const target = ns || NS;
+  try {
+    const list = settings?.describe?.({ redactSecrets: false }) || [];
+    const hit = list.find((x) => x && x.ns === target);
+    if (hit?.value?.telegramHost && typeof hit.value.telegramHost === 'object') {
+      return hit.value.telegramHost;
+    }
+  } catch { /* fallback to patch */ }
+  const patchKeys = [target, ...(fallbackEntryId && fallbackEntryId !== target ? [String(fallbackEntryId)] : [])];
+  for (const pk of patchKeys) {
+    try {
+      const raw = readEntryConfigFromPatch(pk, { redact: false });
+      if (raw?.telegramHost && typeof raw.telegramHost === 'object') return raw.telegramHost;
+    } catch { /* ignore */ }
+  }
+  return undefined;
+}
+function isMaskedSecret(val) {
+  const s = String(val ?? '').trim();
+  return !s || s === SECRET_MASK || s === '__REDACTED__';
+}
+/** 仅在代理 URL 包含认证密码时将其掩码为 SECRET_MASK，无账密的本地代理（如 http://127.0.0.1:29290）原样返回便于编辑 */
+function maskProxyUrlForUi(raw) {
+  const s = String(raw ?? '').trim();
+  if (!s) return '';
+  try {
+    const u = new URL(s);
+    if (!u.password) return s;
+    const proto = u.protocol;
+    const user = u.username ? `${u.username}:${SECRET_MASK}@` : `:${SECRET_MASK}@`;
+    const host = u.hostname.includes(':') && !u.hostname.startsWith('[') ? `[${u.hostname}]` : u.hostname;
+    const port = u.port ? `:${u.port}` : '';
+    return `${proto}//${user}${host}${port}`;
+  } catch {
+    return s.includes('@') ? SECRET_MASK : s;
+  }
+}
+/** 保存/测试时，若入参代理密码为掩码且与原代理的协议/主机/端口/用户名一致，则回填服务端已存密码 */
+function restoreMaskedProxyUrl(incoming, prevRaw) {
+  const s = String(incoming ?? '').trim();
+  if (!s) return '';
+  if (s === SECRET_MASK || s === '__REDACTED__') return String(prevRaw ?? '').trim();
+  try {
+    const u = new URL(s);
+    let pass = '';
+    try { pass = decodeURIComponent(u.password); } catch { pass = u.password; }
+    if (pass === SECRET_MASK || pass === '__REDACTED__') {
+      const p = String(prevRaw ?? '').trim();
+      if (p) {
+        const pu = new URL(p);
+        if (
+          pu.protocol.toLowerCase() === u.protocol.toLowerCase()
+          && pu.hostname.toLowerCase() === u.hostname.toLowerCase()
+          && pu.port === u.port
+          && pu.username === u.username
+        ) {
+          return p;
+        }
+      }
+      // 无法匹配原代理时剥掉掩码密码，绝不把 '********' 当真实密码写盘
+      u.password = '';
+      return u.toString().replace(/\/$/, '');
+    }
+  } catch { /* keep as-is for downstream validator */ }
+  return s;
 }
 /** 读一个实例的配置视图；宿主 describe 拿不到时回落到 profile patch。 */
 function viewOf(settings, ns) {
@@ -589,7 +661,15 @@ function writeOwnSettings(ns, obj) {
   }
   try { mkdirSync(ownSettingsDir(ns), { recursive: true }); } catch { /* ignore */ }
   try { if (existsSync(p)) writeFileSync(p + '.bak-' + Date.now(), readFileSync(p)); } catch { /* 备份失败不阻塞 */ }
-  writeFileSync(p, JSON.stringify(obj, null, 2), 'utf8');
+  // 原子写盘（先写同目录临时文件再 rename 替换），避免部分写入失败破坏原文件
+  const tmpFile = `${p}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
+  try {
+    writeFileSync(tmpFile, JSON.stringify(obj, null, 2), 'utf8');
+    renameSync(tmpFile, p);
+  } catch (writeErr) {
+    try { if (existsSync(tmpFile)) rmSync(tmpFile, { force: true }); } catch { /* ignore */ }
+    throw writeErr;
+  }
   // ★ Batch 3.5：写盘后主动失效读取缓存 —— Windows 上同毫秒同字节的改写会让 `mtimeMs:size`
   //   指纹撞车（缓存以为没变，继续返回旧值），主动清掉最稳。
   try { ownSettingsCache.delete(ownCacheKeyOf(ns)); } catch { /* ignore */ }
@@ -842,6 +922,13 @@ export function apply(ctx) {
     if (value && typeof value === 'object' && value.appSecret) {
       value.appSecret = SECRET_MASK;
     }
+    if (value && typeof value === 'object' && value.telegramHost && typeof value.telegramHost === 'object') {
+      const th = { ...value.telegramHost };
+      if (th.botToken) th.botToken = SECRET_MASK;
+      if (th.apiHash) th.apiHash = SECRET_MASK;
+      if (th.proxy) th.proxy = maskProxyUrlForUi(th.proxy);
+      value.telegramHost = th;
+    }
     // 2026-10-11: 顺手把"这个槽是谁在写"告诉前端 —— 被**别的 profile**占用时设置页能一眼看到（判据同 writeOwnSettings）
     const w = readNsWriter(ns);
     const conflict = nsConflictOf(ns);
@@ -1039,7 +1126,55 @@ export function apply(ctx) {
     //    自有存储还让「用户不必手改任何配置文件」（可视化的初衷）。
     try {
       const cur = readOwnSettings(ns);
-      const merged = mergeDeepOne(cur, body.patch ?? {});
+      const patchIn = (body.patch && typeof body.patch === 'object') ? { ...body.patch } : {};
+      if (patchIn.telegramHost && typeof patchIn.telegramHost === 'object') {
+        const baseTg = readRawTelegramHostFromConfig(ctx.settings, ns) || {};
+        const prevTg = { ...baseTg, ...((cur?.telegramHost && typeof cur.telegramHost === 'object') ? cur.telegramHost : {}) };
+        const thIn = { ...patchIn.telegramHost };
+        if (typeof thIn.proxy === 'string') {
+          thIn.proxy = restoreMaskedProxyUrl(thIn.proxy, prevTg.proxy || '');
+        }
+        if (typeof thIn.botToken === 'string' && isMaskedSecret(thIn.botToken)) {
+          thIn.botToken = isMaskedSecret(prevTg.botToken) ? '' : String(prevTg.botToken || '').trim();
+        }
+        if (typeof thIn.apiHash === 'string' && isMaskedSecret(thIn.apiHash)) {
+          thIn.apiHash = isMaskedSecret(prevTg.apiHash) ? '' : String(prevTg.apiHash || '').trim();
+        }
+        patchIn.telegramHost = thIn;
+      }
+      const merged = mergeDeepOne(cur, patchIn);
+      const hostTgAfter = readRawTelegramHostFromConfig(ctx.settings, ns);
+      const tgEnabledEff = merged?.telegramHost?.enabled === true
+        || (merged?.telegramHost?.enabled === undefined && hostTgAfter?.enabled === true);
+      if (tgEnabledEff && typeof merged?.telegramHost?.botToken === 'string') {
+        const tm = /^(\d{5,20}):[A-Za-z0-9_-]{20,}$/.exec(merged.telegramHost.botToken.trim());
+        if (tm) {
+          merged.officialSatoriId = `telegram:${tm[1]}`;
+          merged.appId = tm[1];
+        }
+      }
+      // 跨账号唯一性校验：通用 /update 切换 officialSatoriId / Bot Token 或启用账号时，阻止与其他已启用账号撞号
+      try {
+        const { bots: patchBots } = parsePatch();
+        const selfB = patchBots.find((b) => b.id === ns || (yamlScalar(b.cfg?.settingsNs) || b.id) === ns) || null;
+        const selfDisabled = Boolean(selfB?.disabled || merged?.disabled === true);
+        const nextEffSid = effectiveOfficialSatoriIdFor(selfB, merged).toLowerCase();
+        if (nextEffSid && !selfDisabled) {
+          for (const b of patchBots) {
+            const bNs = yamlScalar(b.cfg?.settingsNs) || b.id;
+            if (b.id === ns || bNs === ns) continue;
+            let bOwn = {};
+            try { bOwn = readOwnSettings(bNs) || {}; } catch { bOwn = {}; }
+            if (b.disabled || bOwn.disabled === true) continue;
+            const otherSid = effectiveOfficialSatoriIdFor(b, bOwn).toLowerCase();
+            if (otherSid && otherSid === nextEffSid) {
+              return writeJson(res, 409, {
+                error: `保存被拒：账号 ${b.id} 已绑定相同的官方机器人 ${nextEffSid}，同时启用会导致双连互踢，请先停用该账号或更换 Bot Token`,
+              });
+            }
+          }
+        }
+      } catch { /* ignore */ }
       const file = writeOwnSettings(ns, merged);
       // ★ 2026-10-28：extMetaTool 是「热开关」—— config 是启动快照，面板保存后不会自己变，
       //   所以这里写一份进程级标记（桥与插件同进程，globalThis 共享），插件下次扫描(≤15s)即可读到。
@@ -1063,6 +1198,13 @@ export function apply(ctx) {
       // ★ Batch 2.7⑥：同 /read —— 浅合并会把嵌套块冲掉（响应回给前端后，前端又拿它当"当前值"）
       const respValue = mergeDeepOne(base.value || {}, merged);
       if (respValue && typeof respValue === 'object' && respValue.appSecret) respValue.appSecret = SECRET_MASK;
+      if (respValue && typeof respValue === 'object' && respValue.telegramHost && typeof respValue.telegramHost === 'object') {
+        const th = { ...respValue.telegramHost };
+        if (th.botToken) th.botToken = SECRET_MASK;
+        if (th.apiHash) th.apiHash = SECRET_MASK;
+        if (th.proxy) th.proxy = maskProxyUrlForUi(th.proxy);
+        respValue.telegramHost = th;
+      }
       writeJson(res, 200, {
         value: respValue,
         revision: base.revision,
@@ -1095,12 +1237,17 @@ export function apply(ctx) {
    */
   function yamlScalar(v) {
     let s = String(v == null ? '' : v).trim();
-    if (s.length >= 2) {
-      const q1 = s[0];
-      const q2 = s[s.length - 1];
-      if ((q1 === '"' && q2 === '"') || (q1 === "'" && q2 === "'")) s = s.slice(1, -1).trim();
+    if (!s) return '';
+    // 成对引号包裹时先剥离引号外可能附带的 YAML 行尾注释（保留引号内部 #）
+    if (s[0] === '"' || s[0] === "'") {
+      const q = s[0];
+      const m = q === '"'
+        ? /^"((?:\\.|[^"\\])*)"(?:\s+#.*)?$/.exec(s)
+        : /^'((?:''|[^'])*)'(?:\s+#.*)?$/.exec(s);
+      if (m) return (q === "'" ? m[1].replace(/''/g, "'") : m[1]).trim();
     }
-    return s;
+    // 非引号标量剥离 YAML 行尾注释（空白 + #）
+    return s.replace(/\s+#.*$/, '').trim();
   }
   /**
    * 与实例标识比较：`cfg.settingsNs` 和 `id` **都算**（2026-12-05 · CodeRabbit Major）。
@@ -1140,7 +1287,20 @@ export function apply(ctx) {
       const dr = ownDr !== undefined ? ownDr : yamlScalar(cfg.dataRoot);
       const cw = ownCw !== undefined ? ownCw : yamlScalar(cfg.cwd);
       if (dr) return dr;
-      return join(absCwd(cw) || cw || process.cwd(), 'dshqqbot');
+      const baseCwd = absCwd(cw) || cw || process.cwd();
+      const satoriId = effectiveOfficialSatoriIdFor(b, own);
+      const transport = String(own.transport || yamlScalar(cfg.transport) || (satoriId ? 'official-im' : '')).trim();
+      if (transport === 'official-im' || satoriId) {
+        const plat = String(
+          own.platform || yamlScalar(cfg.platform) || (satoriId.includes(':') ? satoriId.split(':')[0] : ''),
+        ).trim();
+        const selfId = satoriId.includes(':')
+          ? satoriId.slice(satoriId.indexOf(':') + 1).trim()
+          : String(own.appId ?? yamlScalar(cfg.appId) ?? '').trim();
+        const offRoot = defaultOfficialDataRootOf(baseCwd, plat, selfId);
+        if (offRoot) return offRoot;
+      }
+      return join(baseCwd, 'dshqqbot');
     } catch { /* ignore */ }
     return '';
   }
@@ -1814,9 +1974,9 @@ export function apply(ctx) {
   function ysec(v) { const s = String(v ?? ''); return /^[A-Za-z0-9+/=_\-]+$/.test(s) ? s : yq(s) }
   /** 顶层块行判断(0 缩进以 "- " 开头) */
   function isTopLine(l) { return /^-\s/.test(l) }
-  /** 块头是 im-qqbot 实例? */
-  // ⚠️ 取值后必须 unq()：文件里可能是 `- id: '1'`（自动加过引号），带引号会让 /^im-qqbot/ 判不出来
-  function isBotHead(l) { const m = /^-\s*id:\s*(\S+)\s*$/.exec(l.trim()); return m ? /^im-qqbot(-|$)/.test(unq(m[1])) : false }
+  /** 块头是 im-qqbot（含历史 im-tg）实例? */
+  // ⚠️ 取值后必须 unq()：文件里可能是 `- id: '1'`（自动加过引号），带引号会让 BOT_ID_RE 判不出来
+  function isBotHead(l) { const m = /^-\s*id:\s*(\S+)\s*$/.exec(l.trim()); return m ? BOT_ID_RE.test(unq(m[1])) : false }
   function botIdOf(headLine) { const m = /^-\s*id:\s*(\S+)\s*$/.exec(headLine.trim()); return m ? unq(m[1]) : '' }
 
   /** 解析 patch: 返回 {raw, bots:[{id,start,end,ins,cfg:{appId,appSecret,preset,cwd},disabled}], hasFile}
@@ -1852,41 +2012,39 @@ export function apply(ctx) {
         bots.push({ id, start, end: j, ins: false, cfg, disabled, headLine: start });
         i = j;
       } else if (isTopLine(t) && /^\s*-\s*insert:\s*$/.test(t)) {
-        // insert 形态: 找其下 4 空格 `- id: im-qqbot*`
+        // insert 形态: 扫描其下全部 4 空格 `- id: <botId>` 条目，并在下一个同级 `- id:` 处精确截断块边界（绝不吞并同 insert 下相邻的非机器人插件）
         const insStart = i;
         let k = i + 1;
-        let found = null;
-        while (k < lines.length && (lines[k].trim() === '' || /^\s/.test(lines[k]) && !/^-\s/.test(lines[k]) || /^\s{2,}/.test(lines[k]))) {
-          // 在 insert 列表内(行以空白开头或为列表项), 找 4 空格 "- id:"
+        while (k < lines.length && (lines[k].trim() === '' || (/^\s/.test(lines[k]) && !isTopLine(lines[k])))) {
           const c = lines[k];
           const m4 = /^\s{4}-\s*id:\s*(\S+)\s*$/.exec(c);
-          if (m4 && /^im-qqbot(-|$)/.test(unq(m4[1]))) { found = { line: k, id: unq(m4[1]) }; break; }
-          if (/^-\s/.test(c) && !/^\s/.test(c)) break; // 下一个顶层条目
-          if (c.trim() !== '' && !/^\s/.test(c) && !/^-\s/.test(c)) break;
+          if (m4 && BOT_ID_RE.test(unq(m4[1]))) {
+            const id = unq(m4[1]);
+            const headLine = k;
+            let j = k + 1;
+            const cfg = {};
+            let disabled = false;
+            let inCfg = false;
+            while (
+              j < lines.length
+              && (lines[j].trim() === '' || (/^\s{2,}/.test(lines[j]) && !isTopLine(lines[j]) && !/^\s{4}-\s*id:\s*/.test(lines[j])))
+            ) {
+              const lc = lines[j];
+              if (/^\s{6}config:\s*$/.test(lc)) inCfg = true;
+              else if (/^\s{6}disabled:\s*true\s*$/.test(lc)) disabled = true;
+              else if (inCfg && /^\s{8}(\S[^:]*):\s*(.*)$/.test(lc)) {
+                const km = /^\s{8}(\S[^:]*):\s*(.*)$/.exec(lc);
+                cfg[km[1]] = km[2].trim().replace(/^'|'$/g, '').replace(/''/g, "'");
+              }
+              j += 1;
+            }
+            bots.push({ id, start: insStart, end: j, ins: true, cfg, disabled, headLine });
+            k = j;
+            continue;
+          }
           k += 1;
         }
-        if (found) {
-          const id = found.id;
-          let j = found.line + 1;
-          const cfg = {};
-          let disabled = false;
-          let inCfg = false;
-          while (j < lines.length && (lines[j].trim() === '' || /^\s{2,}/.test(lines[j]) && !isTopLine(lines[j]))) {
-            const c = lines[j];
-            if (/^\s{6}config:\s*$/.test(c)) inCfg = true;
-            else if (/^\s{6}disabled:\s*true\s*$/.test(c)) disabled = true;
-            else if (inCfg && /^\s{8}(\S[^:]*):\s*(.*)$/.test(c)) {
-              const km = /^\s{8}(\S[^:]*):\s*(.*)$/.exec(c);
-              cfg[km[1]] = km[2].trim().replace(/^'|'$/g, '').replace(/''/g, "'");
-            }
-            if (isTopLine(lines[j])) break;
-            j += 1;
-          }
-          bots.push({ id, start: insStart, end: j, ins: true, cfg, disabled, headLine: found.line });
-          i = j;
-        } else {
-          i += 1;
-        }
+        i = k;
       } else {
         i += 1;
       }
@@ -2084,7 +2242,8 @@ export function apply(ctx) {
       const sameGroup = bots
         .filter((o) => o !== b && o.ins === b.ins && o.start === b.start && o.headLine > b.headLine)
         .sort((x, y) => x.headLine - y.headLine);
-      const nextHead = sameGroup.length ? sameGroup[0].headLine : b.end;
+      // 严守 b.end 上界，避免同 insert 块内两机器人之间夹着的非机器人插件被连带删除
+      const nextHead = sameGroup.length ? Math.min(sameGroup[0].headLine, b.end) : b.end;
       let tail = nextHead;
       while (tail > b.headLine + 1 && (lines[tail - 1] ?? '').trim() === '') tail -= 1;
       removals.push({ start: b.headLine, end: tail });
@@ -2092,6 +2251,12 @@ export function apply(ctx) {
     for (const inst of instances) {
       if (inst.remove) continue;
       const orig = bots.find((b) => b.id === String(inst.id));
+      const origNs = orig ? (yamlScalar(orig.cfg?.settingsNs) || String(orig.id)) : '';
+      // 新建账号统一与 renderBotBlock 保持一致，锁定槽名为实例 id，避免自定义 settingsNs 与宿主条目分歧或写串他槽
+      const resolvedNs = orig ? origNs : String(inst.id);
+      if (orig && inst.settingsNs !== undefined && String(inst.settingsNs).trim() && String(inst.settingsNs).trim() !== origNs) {
+        return { ok: false, error: `账号 ${inst.id} 不允许在批量保存中修改既有 settingsNs（当前为 ${origNs}）` };
+      }
       // 掩码/空 → 保留原 secret(仅当原值存在; 全新账号本就无原值则维持空)
       // ⚠️ 2026-10-25 修「什么都不改、再点一次保存，appSecret 就变回 cordis.patch.yml 里的旧值」：
       //   回填源必须是**插件自有存储**（{DSH_HOME}/qqbot-settings/<ns>.json，用户真正保存过的那份），
@@ -2102,12 +2267,61 @@ export function apply(ctx) {
       let secret = String(inst.appSecret ?? '');
       if (!secret || secret === SECRET_MASK) {
         let ownSecret = '';
-        try { ownSecret = String(readOwnSettings(String(inst.settingsNs || inst.id)).appSecret || ''); } catch { /* 读不到才走 patch 兜底 */ }
+        try { ownSecret = String(readOwnSettings(resolvedNs).appSecret || ''); } catch { /* 读不到才走 patch 兜底 */ }
         secret = ownSecret || (orig?.cfg?.appSecret ? String(orig.cfg.appSecret) : '');
       }
       // 前端不编辑 dataRoot → 保留原值(2026-09-09: 曾因保存覆盖丢失导致图库路径回退 cwd)
       let dataRoot = inst.dataRoot;
       if (dataRoot === undefined && orig?.cfg?.dataRoot) dataRoot = orig.cfg.dataRoot;
+
+      // 合并单实例 telegramHost 凭据（掩码/空值保留自有存储或未脱敏配置原值，绝不把 '********' 或 '__REDACTED__' 写盘）
+      const mergeTelegramHost = (nsKey, incoming, fallbackPrev) => {
+        if (!incoming || typeof incoming !== 'object') return undefined;
+        let prevTg = (fallbackPrev && typeof fallbackPrev === 'object') ? fallbackPrev : {};
+        try {
+          const own0 = readOwnSettings(nsKey);
+          if (own0 && own0.telegramHost && typeof own0.telegramHost === 'object') {
+            prevTg = { ...prevTg, ...own0.telegramHost };
+          }
+        } catch { /* ignore */ }
+        const enabled = incoming.enabled === true;
+        const rawMode = incoming.mode === 'bot-api' || incoming.mode === 'mtproto'
+          ? incoming.mode
+          : (prevTg.mode === 'bot-api' || prevTg.mode === 'mtproto' ? prevTg.mode : undefined);
+        let botToken = String(incoming.botToken ?? '').trim();
+        if (isMaskedSecret(botToken)) botToken = isMaskedSecret(prevTg.botToken) ? '' : String(prevTg.botToken).trim();
+        let apiHash = String(incoming.apiHash ?? '').trim();
+        if (isMaskedSecret(apiHash)) apiHash = isMaskedSecret(prevTg.apiHash) ? '' : String(prevTg.apiHash).trim();
+        const rawApiId = incoming.apiId !== undefined && String(incoming.apiId).trim() !== ''
+          ? Number(incoming.apiId)
+          : (prevTg.apiId !== undefined ? Number(prevTg.apiId) : undefined);
+        const apiId = Number.isInteger(rawApiId) && rawApiId > 0 ? rawApiId : undefined;
+        const mode = rawMode ?? (apiId !== undefined && apiHash ? 'mtproto' : 'bot-api');
+        const proxy = incoming.proxy !== undefined
+          ? restoreMaskedProxyUrl(incoming.proxy, prevTg.proxy)
+          : String(prevTg.proxy ?? '').trim();
+        const richMessages = (incoming.richMessages === 'auto' || incoming.richMessages === 'on' || incoming.richMessages === 'off')
+          ? incoming.richMessages
+          : ((prevTg.richMessages === 'on' || prevTg.richMessages === 'off') ? prevTg.richMessages : 'auto');
+        const linkPreview = incoming.linkPreview !== undefined ? !!incoming.linkPreview : !!prevTg.linkPreview;
+        const out = { enabled, mode, proxy, richMessages, linkPreview };
+        if (botToken) out.botToken = botToken;
+        if (apiId !== undefined) out.apiId = apiId;
+        if (apiHash) out.apiHash = apiHash;
+        if (prevTg.testMode !== undefined) out.testMode = !!prevTg.testMode;
+        return out;
+      };
+      const baseTgFromConfig = readRawTelegramHostFromConfig(ctx.settings, resolvedNs, String(inst.id));
+      const mergedTgHost = mergeTelegramHost(resolvedNs, inst.telegramHost, baseTgFromConfig);
+      if (mergedTgHost?.enabled && mergedTgHost.botToken) {
+        const tm = /^(\d{5,20}):[A-Za-z0-9_-]{20,}$/.exec(mergedTgHost.botToken);
+        if (tm) {
+          inst.transport = 'official-im';
+          inst.platform = 'telegram';
+          inst.officialSatoriId = `telegram:${tm[1]}`;
+          inst.appId = tm[1];
+        }
+      }
 
       if (orig) {
         const kv = {};
@@ -2116,20 +2330,6 @@ export function apply(ctx) {
         //    实测把 im-qqbot-2 的凭据写进了 mcp-chrome、并给 im-qqbot-3 追加重复键。
         //    插件启动时自有存储会覆盖 patch 值，所以只写自有存储完全等效，且绝不会写歪。
         //    disabled 例外：它是宿主的 entry 属性、不在 config 里，必须继续写 patch。
-        const ownKv = {};
-        if (inst.transport !== undefined) ownKv.transport = String(inst.transport);
-        if (inst.platform !== undefined && String(inst.platform) !== '') ownKv.platform = String(inst.platform);
-        if (inst.officialSatoriId !== undefined && String(inst.officialSatoriId) !== '') ownKv.officialSatoriId = String(inst.officialSatoriId);
-        if (inst.officialLabel !== undefined) ownKv.officialLabel = String(inst.officialLabel);
-        if (inst.appId !== undefined) ownKv.appId = String(inst.appId);
-        if (secret) ownKv.appSecret = String(secret);
-        if (inst.preset !== undefined && String(inst.preset) !== '') ownKv.preset = String(inst.preset);
-        if (inst.cwd !== undefined && String(inst.cwd) !== '') ownKv.cwd = String(inst.cwd);
-        if (dataRoot !== undefined && String(dataRoot) !== '') ownKv.dataRoot = String(dataRoot);
-        try {
-          const nsKey = String(inst.settingsNs || inst.id);
-          writeOwnSettings(nsKey, Object.assign(readOwnSettings(nsKey), ownKv));
-        } catch { /* 自有存储失败 → 退化到写 patch（下面仍会处理 disabled） */ }
         if (inst.disabled !== undefined) kv.disabled = inst.disabled ? 'true' : 'false';
         // ★★ 4.4（第二版修正）：这里原来有**两行** push ——
         //   上面一行带 `if (Object.keys(kv).length)` 守卫，紧跟着又一行**无条件** push 同样的内容。
@@ -2151,7 +2351,8 @@ export function apply(ctx) {
         fresh = reparsed.bots.find((b) => b.id === u.id) ?? null;
       } catch { fresh = null; }
       if (!fresh) continue;
-      updateKeysInBlock(lines, fresh.start, fresh.end, u.kv);
+      // 使用该条目自身的 headLine 作为更新起点，避免共享 - insert: 块时误改同组第一个条目的属性
+      updateKeysInBlock(lines, fresh.headLine ?? fresh.start, fresh.end, u.kv);
     }
     let out = lines.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd() + '\n';
     if (appends.length) out += (out.trimEnd() ? '\n' : '') + appends.join('\n') + '\n';
@@ -2160,32 +2361,153 @@ export function apply(ctx) {
     //    起因：`- insert:` 下挂多条目时块边界会跨到隔壁条目，曾把凭据写进 mcp-chrome、
     //    并给 im-qqbot-3 追加重复键；重复键会让宿主 YAML 解析抛错、dsh 完全起不来。
     out = dedupeYamlKeys(out);
-    // ✅ 2026-09-24 兜底②：把凭据同步写进插件自有存储。
-    //    插件启动时自有存储**覆盖** patch 的值，所以即便 patch 被写歪，机器人照样用正确凭据连上。
-    try {
-      for (const inst of instances) {
-        if (inst.remove) continue;
-        const nsKey = String(inst.settingsNs || inst.id);
-        const cur = readOwnSettings(nsKey);
-        let sec = String(inst.appSecret ?? '');
-        // 掩码/空 = 保留原值；原值只认自有存储（上面已保证自己这份是最新的），不再回看 patch。
-        if (!sec || sec === SECRET_MASK) sec = cur.appSecret ? String(cur.appSecret) : '';
-        if (inst.transport !== undefined) cur.transport = String(inst.transport);
-        if (inst.platform) cur.platform = String(inst.platform);
-        if (inst.officialSatoriId) cur.officialSatoriId = String(inst.officialSatoriId);
-        if (inst.officialLabel !== undefined) cur.officialLabel = String(inst.officialLabel);
-        if (inst.appId !== undefined) cur.appId = inst.appId;
-        if (sec) cur.appSecret = sec;
-        if (inst.preset) cur.preset = String(inst.preset);
-        if (inst.cwd) cur.cwd = String(inst.cwd);
-        if (inst.dataRoot) cur.dataRoot = String(inst.dataRoot);
-        if (inst.disabled !== undefined) cur.disabled = !!inst.disabled;
-        writeOwnSettings(nsKey, cur);
+    // ✅ 2026-09-24 兜底②：统一事务化写入所有实例的自有存储（仅对实际写成功的槽位登记快照，任一 Telegram 托管写入或 patch 写入失败即全量回滚，绝不触碰未写或被 NS_CONFLICT 拒绝的槽位）。
+    const ownSnapshots = new Map();
+    const rollbackOwnSettings = () => {
+      for (const [nsKey, snap] of ownSnapshots.entries()) {
+        try {
+          const p = ownSettingsPath(nsKey);
+          if (snap.existed) writeFileSync(p, snap.raw, 'utf8');
+          else {
+            if (existsSync(p)) rmSync(p, { force: true });
+            // 若本次新建槽连带写出了新的写入者指纹，回滚时一并清除，防残留锁阻断其他 profile
+            if (!snap.writerExisted) {
+              const wp = nsWriterPath(nsKey);
+              if (existsSync(wp)) rmSync(wp, { force: true });
+            }
+          }
+          try { ownSettingsCache.delete(ownCacheKeyOf(nsKey)); } catch { /* ignore */ }
+        } catch { /* best-effort rollback */ }
       }
-    } catch { /* 自有存储失败不阻塞 patch 写入 */ }
-    writeFileSync(PATCH_FILE, quoteNumericIds(out), 'utf8');
-  patchCache = null;   // ★ Batch 3.5：写盘后失效（防 Windows 同毫秒同字节改写撞 mtimeMs:size 指纹）
-    return { ok: true, file: PATCH_FILE, needRestart: true };
+    };
+    const changedEntries = [];
+    for (const inst of instances) {
+      if (inst.remove) continue;
+      // 已有自定义 settingsNs 的条目沿用 patch 中的原 settingsNs（统一 yamlScalar 去引号）；新建条目锁定为实例 id 与 renderBotBlock 保持一致
+      const origForNs = bots.find((b) => b.id === String(inst.id));
+      const nsKey = origForNs
+        ? (yamlScalar(origForNs.cfg?.settingsNs) || String(origForNs.id))
+        : String(inst.id);
+      let snap = null;
+      if (!ownSnapshots.has(nsKey)) {
+        const p = ownSettingsPath(nsKey);
+        if (existsSync(p)) {
+          try {
+            snap = { existed: true, raw: readFileSync(p, 'utf8'), writerExisted: true };
+          } catch (snapErr) {
+            // 只有本次要写 Telegram 托管的事务槽才必须拿到快照（失败即中止，防误删原文件）；
+            // 其余槽沿用基线语义：读不到快照不阻断整批（例如运营方原本仍能落盘的停用操作）。
+            const mustSnapshot = !!(inst.telegramHost && typeof inst.telegramHost === 'object');
+            if (mustSnapshot) {
+              rollbackOwnSettings();
+              return { ok: false, error: `读取账号 ${nsKey} 原有设置快照失败（已中止写入以保护原文件）: ${snapErr?.message ?? snapErr}` };
+            }
+            snap = null;
+          }
+        } else {
+          snap = { existed: false, raw: '', writerExisted: existsSync(nsWriterPath(nsKey)) };
+        }
+      }
+      const cur = readOwnSettings(nsKey);
+      let sec = String(inst.appSecret ?? '');
+      // 掩码/空 = 保留原值；原值只认自有存储（上面已保证自己这份是最新的），不再回看 patch。
+      if (!sec || sec === SECRET_MASK) sec = cur.appSecret ? String(cur.appSecret) : '';
+      if (inst.transport !== undefined) cur.transport = String(inst.transport);
+      if (inst.platform) cur.platform = String(inst.platform);
+      if (inst.officialSatoriId) cur.officialSatoriId = String(inst.officialSatoriId);
+      if (inst.officialLabel !== undefined) cur.officialLabel = String(inst.officialLabel);
+      if (inst.appId !== undefined) cur.appId = inst.appId;
+      if (sec) cur.appSecret = sec;
+      if (inst.telegramHost && typeof inst.telegramHost === 'object') {
+        const baseTg = readRawTelegramHostFromConfig(ctx.settings, nsKey);
+        const prevTg = {
+          ...(baseTg || {}),
+          ...((cur.telegramHost && typeof cur.telegramHost === 'object') ? cur.telegramHost : {}),
+        };
+        const thIn = inst.telegramHost;
+        let tok = String(thIn.botToken ?? '').trim();
+        if (isMaskedSecret(tok)) tok = isMaskedSecret(prevTg.botToken) ? '' : String(prevTg.botToken).trim();
+        let ah = String(thIn.apiHash ?? '').trim();
+        if (isMaskedSecret(ah)) ah = isMaskedSecret(prevTg.apiHash) ? '' : String(prevTg.apiHash).trim();
+        const rawAid = thIn.apiId !== undefined && String(thIn.apiId).trim() !== ''
+          ? Number(thIn.apiId)
+          : (prevTg.apiId !== undefined ? Number(prevTg.apiId) : undefined);
+        const aid = Number.isInteger(rawAid) && rawAid > 0 ? rawAid : undefined;
+        const rawMode = thIn.mode === 'bot-api' || thIn.mode === 'mtproto'
+          ? thIn.mode
+          : (prevTg.mode === 'bot-api' || prevTg.mode === 'mtproto' ? prevTg.mode : undefined);
+        const mode = rawMode ?? (aid !== undefined && ah ? 'mtproto' : 'bot-api');
+        const px = thIn.proxy !== undefined
+          ? restoreMaskedProxyUrl(thIn.proxy, prevTg.proxy)
+          : String(prevTg.proxy ?? '').trim();
+        const rm = (thIn.richMessages === 'auto' || thIn.richMessages === 'on' || thIn.richMessages === 'off')
+          ? thIn.richMessages
+          : ((prevTg.richMessages === 'on' || prevTg.richMessages === 'off') ? prevTg.richMessages : 'auto');
+        const nextTg = {
+          enabled: thIn.enabled === true,
+          mode,
+          proxy: px,
+          richMessages: rm,
+          linkPreview: thIn.linkPreview !== undefined ? !!thIn.linkPreview : !!prevTg.linkPreview,
+        };
+        if (tok) nextTg.botToken = tok;
+        if (aid !== undefined) nextTg.apiId = aid;
+        if (ah) nextTg.apiHash = ah;
+        if (prevTg.testMode !== undefined) nextTg.testMode = !!prevTg.testMode;
+        cur.telegramHost = nextTg;
+      }
+      if (inst.preset) cur.preset = String(inst.preset);
+      if (inst.cwd) cur.cwd = String(inst.cwd);
+      if (inst.dataRoot) cur.dataRoot = String(inst.dataRoot);
+      if (inst.disabled !== undefined) cur.disabled = !!inst.disabled;
+      try {
+        writeOwnSettings(nsKey, cur);
+        if (snap && !ownSnapshots.has(nsKey)) ownSnapshots.set(nsKey, snap);
+        changedEntries.push({ nsKey, disabled: !!cur.disabled });
+      } catch (writeErr) {
+        if (inst.telegramHost && typeof inst.telegramHost === 'object') {
+          rollbackOwnSettings();
+          return { ok: false, error: `保存账号 ${nsKey} 的 Telegram 托管凭据失败: ${writeErr?.message ?? writeErr}` };
+        }
+      }
+    }
+    try {
+      writeFileSync(PATCH_FILE, quoteNumericIds(out), 'utf8');
+    } catch (patchErr) {
+      rollbackOwnSettings();
+      return { ok: false, error: `写入 ${PATCH_FILE} 失败: ${patchErr?.message ?? patchErr}` };
+    }
+    patchCache = null;   // ★ Batch 3.5：写盘后失效（防 Windows 同毫秒同字节改写撞 mtimeMs:size 指纹）
+    return { ok: true, file: PATCH_FILE, needRestart: true, _changedEntries: changedEntries };
+  }
+
+  /** 按停用→等拆旧完成→启用的顺序通知各实例热重载；即使拆旧超过 5s，启用方也严格挂在拆旧完成之后触发，防抢跑撞锁 */
+  async function notifySettingsChangedOrdered(changedEntries) {
+    if (!Array.isArray(changedEntries) || !changedEntries.length) return;
+    const disabledList = changedEntries.filter((x) => x && x.disabled);
+    const enabledList = changedEntries.filter((x) => x && !x.disabled);
+    const emitEnabled = () => {
+      for (const item of enabledList) {
+        try { ctx.emit('qqbot/settings-changed', item.nsKey); } catch { /* ignore */ }
+      }
+    };
+    if (disabledList.length) {
+      const teardownWaiters = [];
+      for (const item of disabledList) {
+        try { ctx.emit('qqbot/settings-changed', item.nsKey, teardownWaiters); } catch { /* ignore */ }
+      }
+      if (teardownWaiters.length) {
+        const chained = Promise.allSettled(teardownWaiters).then(() => {
+          emitEnabled();
+        });
+        await Promise.race([
+          chained,
+          new Promise((r) => setTimeout(r, 5000)),
+        ]);
+        return;
+      }
+    }
+    emitEnabled();
   }
 
 
@@ -2204,7 +2526,8 @@ export function apply(ctx) {
           //   但回显原先只读 patch → 界面上填过的 cwd/preset 保存后就"变空"/"显示旧值"。
           //   **自有存储优先**（那是用户在设置页保存的最新值；patch 是历史旧值），与 /read 一致。
           let ownCfg = {};
-          try { ownCfg = readOwnSettings(String(b.cfg?.settingsNs || b.id)) || {}; } catch { ownCfg = {}; }
+          const acctNs = yamlScalar(b.cfg?.settingsNs) || String(b.id);
+          try { ownCfg = readOwnSettings(acctNs) || {}; } catch { ownCfg = {}; }
           const pickOwn = (k) => {
             const o = ownCfg[k];
             if (o !== undefined && o !== '') return o;
@@ -2216,9 +2539,36 @@ export function apply(ctx) {
           const appIdMerged = pickOwn('appId');
           const hasSecretMerged = !!pickOwn('appSecret');
           const transportMerged = pickOwn('transport') === 'official-im' ? 'official-im' : 'qq';
-          const officialSatoriId = pickOwn('officialSatoriId');
+          const officialSatoriId = effectiveOfficialSatoriIdFor(b, ownCfg);
           const platformMerged = pickOwn('platform') || (transportMerged === 'official-im' && officialSatoriId.includes(':') ? officialSatoriId.split(':')[0] : 'qq');
           const officialLabel = ownCfg.officialLabel !== undefined ? String(ownCfg.officialLabel) : String(b.cfg?.officialLabel ?? '');
+          const cfgTgHost = readRawTelegramHostFromConfig(ctx.settings, b.id);
+          const patchTgHost = (b.cfg?.telegramHost && typeof b.cfg.telegramHost === 'object') ? b.cfg.telegramHost : undefined;
+          const ownTgHost = (ownCfg.telegramHost && typeof ownCfg.telegramHost === 'object') ? ownCfg.telegramHost : undefined;
+          const rawTgHost = (cfgTgHost || patchTgHost || ownTgHost)
+            ? { ...(cfgTgHost || {}), ...(patchTgHost || {}), ...(ownTgHost || {}) }
+            : undefined;
+          const hasTgBotToken = Boolean(rawTgHost && !isMaskedSecret(rawTgHost.botToken));
+          const hasTgApiHash = Boolean(rawTgHost && !isMaskedSecret(rawTgHost.apiHash));
+          const tgMode = rawTgHost
+            ? (rawTgHost.mode === 'bot-api' || rawTgHost.mode === 'mtproto'
+              ? rawTgHost.mode
+              : (Number.isInteger(Number(rawTgHost.apiId)) && Number(rawTgHost.apiId) > 0 && hasTgApiHash ? 'mtproto' : 'bot-api'))
+            : 'bot-api';
+          const telegramHost = rawTgHost
+            ? {
+                enabled: rawTgHost.enabled === true,
+                mode: tgMode,
+                botToken: hasTgBotToken ? SECRET_MASK : '',
+                hasBotToken: hasTgBotToken,
+                apiId: rawTgHost.apiId ?? '',
+                apiHash: hasTgApiHash ? SECRET_MASK : '',
+                hasApiHash: hasTgApiHash,
+                proxy: maskProxyUrlForUi(rawTgHost.proxy),
+                richMessages: rawTgHost.richMessages === 'on' || rawTgHost.richMessages === 'off' ? rawTgHost.richMessages : 'auto',
+                linkPreview: !!rawTgHost.linkPreview,
+              }
+            : undefined;
           const officialSelfId = appIdMerged || (officialSatoriId.includes(':') ? officialSatoriId.slice(officialSatoriId.indexOf(':') + 1) : '');
           // 数据根与 dist 侧保持单一事实口径: QQ 未配 dataRoot → `{cwd}/dshqqbot`; 官方 IM 未配 dataRoot → `{cwd}/dshqqbot-im/<platform>-<selfId>`
           const droot = pickOwn('dataRoot') || b.cfg?.dataRoot
@@ -2232,6 +2582,7 @@ export function apply(ctx) {
             platform: platformMerged,
             officialSatoriId,
             officialLabel,
+            ...(telegramHost ? { telegramHost } : {}),
             appId: appIdMerged || (transportMerged === 'official-im' && officialSatoriId.includes(':') ? officialSatoriId.slice(officialSatoriId.indexOf(':') + 1) : ''),
             appSecret: hasSecretMerged ? SECRET_MASK : '', // 掩码回显(借鉴 panel: masked)
             hasSecret: hasSecretMerged,
@@ -2259,6 +2610,38 @@ export function apply(ctx) {
     const safeSelf = String(selfId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32) || 'bot';
     return join(cwd, 'dshqqbot-im', `${safePlat}-${safeSelf}`);
   }
+  /** Telegram Bot Token → 派生 satoriId（telegram:<botId>）；格式不符返回 '' */
+  function telegramSatoriIdOfToken(tok) {
+    const m = /^(\d{5,20}):[A-Za-z0-9_-]{20,}$/.exec(String(tok ?? '').trim());
+    return m ? `telegram:${m[1]}` : '';
+  }
+  /**
+   * 账号当前的有效官方身份：与运行时 src/index.ts resolveEffectiveOfficialSatoriId 同口径 ——
+   * Telegram 托管启用且 Token 合法时，以 Token 派生的 telegram:<botId> 为准（换 Token = 换 bot）；
+   * 否则回退已保存的 officialSatoriId（自有存储优先，patch 兜底）。
+   * 供 official-im/list、official-im/claim、/accounts、accounts/save 唯一性校验共用。
+   */
+  function effectiveOfficialSatoriIdFor(bot, ownIn) {
+    const cfg = (bot && bot.cfg) || {};
+    const cfgNs = yamlScalar(cfg.settingsNs) || yamlScalar(bot && bot.id) || '';
+    let own = ownIn;
+    if (!own) {
+      try { own = cfgNs ? (readOwnSettings(cfgNs) || {}) : {}; } catch { own = {}; }
+    }
+    let hostTg = null;
+    try { hostTg = cfgNs ? (readRawTelegramHostFromConfig(ctx.settings, cfgNs) || null) : null; } catch { hostTg = null; }
+    const tg = Object.assign(
+      {},
+      hostTg || {},
+      (cfg.telegramHost && typeof cfg.telegramHost === 'object') ? cfg.telegramHost : {},
+      (own && own.telegramHost && typeof own.telegramHost === 'object') ? own.telegramHost : {},
+    );
+    if (tg.enabled === true) {
+      const derived = telegramSatoriIdOfToken(tg.botToken);
+      if (derived) return derived;
+    }
+    return String((own && own.officialSatoriId) || yamlScalar(cfg.officialSatoriId) || '').trim();
+  }
   function resolveQqAppIdForCollision(raw) {
     const s = String(raw ?? '').trim();
     if (!s) return '';
@@ -2274,14 +2657,108 @@ export function apply(ctx) {
     const body = await readJsonBody(req);
     if (!body || !Array.isArray(body.instances)) return writeJson(res, 400, { error: 'instances 数组必填' });
     try {
-      // 校验启用中的自研 QQ 账号与启用中的官方 QQ 账号是否同 appId 碰撞（防止停用自研号认领后再重新勾选启用）
+      // 校验启用中的自研 QQ 账号与启用中的官方 QQ 账号是否同 appId 碰撞；同时校验 Telegram 托管凭据与官方 satoriId 唯一性
       const enabledQqByApp = new Map();
       const enabledOfficialQq = [];
+      const enabledOfficialSatoriIds = new Map();
+      const existingPatchBots = (() => { try { return parsePatch().bots || []; } catch { return []; } })();
       for (const inst of body.instances) {
-        if (!inst || inst.remove || inst.disabled) continue;
-        const isOff = inst.transport === 'official-im' || !!inst.officialSatoriId;
+        if (!inst || inst.remove) continue;
+        const origBot0 = existingPatchBots.find((b) => b.id === String(inst.id || '')) || null;
+        const origNs0 = origBot0 ? (yamlScalar(origBot0.cfg?.settingsNs) || String(origBot0.id)) : '';
+        if (origBot0 && inst.settingsNs !== undefined && String(inst.settingsNs).trim() && String(inst.settingsNs).trim() !== origNs0) {
+          return writeJson(res, 400, { error: `账号 ${inst.id || ''} 不允许修改既有 settingsNs（当前为 ${origNs0}）` });
+        }
+        const effectiveNs0 = origBot0 ? origNs0 : String(inst.id || '');
+        // 若启用了 telegramHost 托管，先按自有存储回填掩码后强校验凭据格式并同步 officialSatoriId
+        if (inst.telegramHost && typeof inst.telegramHost === 'object' && inst.telegramHost.enabled === true) {
+          let prevTg = {};
+          const rawCfgTg = readRawTelegramHostFromConfig(ctx.settings, effectiveNs0, String(inst.id || ''));
+          if (rawCfgTg) prevTg = { ...prevTg, ...rawCfgTg };
+          try {
+            const own0 = readOwnSettings(effectiveNs0);
+            if (own0 && own0.telegramHost && typeof own0.telegramHost === 'object') prevTg = { ...prevTg, ...own0.telegramHost };
+          } catch { /* ignore */ }
+          let tok = String(inst.telegramHost.botToken ?? '').trim();
+          if (isMaskedSecret(tok)) tok = isMaskedSecret(prevTg.botToken) ? '' : String(prevTg.botToken).trim();
+          let ah = String(inst.telegramHost.apiHash ?? '').trim();
+          if (isMaskedSecret(ah)) ah = isMaskedSecret(prevTg.apiHash) ? '' : String(prevTg.apiHash).trim();
+          const aid = inst.telegramHost.apiId !== undefined && String(inst.telegramHost.apiId).trim() !== ''
+            ? Number(inst.telegramHost.apiId)
+            : Number(prevTg.apiId);
+          const tgMode = inst.telegramHost.mode === 'bot-api' || inst.telegramHost.mode === 'mtproto'
+            ? inst.telegramHost.mode
+            : (prevTg.mode === 'bot-api' || prevTg.mode === 'mtproto'
+              ? prevTg.mode
+              : (Number.isInteger(aid) && aid > 0 && ah ? 'mtproto' : 'bot-api'));
+          inst.telegramHost.mode = tgMode;
+          const tm = /^(\d{5,20}):[A-Za-z0-9_-]{20,}$/.exec(tok);
+          if (!inst.disabled) {
+            if (!tm) {
+              return writeJson(res, 400, { error: `账号 ${inst.id || ''} 的 Telegram Bot Token 格式无效（应为 BotFather 签发的 <数字ID>:<密钥>）` });
+            }
+            if (tgMode === 'mtproto') {
+              if (!Number.isInteger(aid) || aid < 1) {
+                return writeJson(res, 400, { error: `账号 ${inst.id || ''} 的 Telegram MTProto api_id 必须为正整数（请在 my.telegram.org 申请，或切为免 api_id 的 Bot API 模式）` });
+              }
+              if (!ah) {
+                return writeJson(res, 400, { error: `账号 ${inst.id || ''} 缺少 Telegram MTProto api_hash（可切为免 api_id 的 Bot API 模式）` });
+              }
+            }
+            const rawProxy = restoreMaskedProxyUrl(inst.telegramHost.proxy, prevTg.proxy);
+            if (rawProxy) {
+              try {
+                const u = new URL(rawProxy);
+                const p = u.protocol.toLowerCase();
+                if (p !== 'http:' && p !== 'socks5:' && p !== 'socks5h:' && p !== 'socks:') {
+                  return writeJson(res, 400, { error: `账号 ${inst.id || ''} 的代理协议不支持 (${p})，仅支持 http:// 或 socks5://` });
+                }
+                if (!u.hostname) return writeJson(res, 400, { error: `账号 ${inst.id || ''} 的代理地址缺少主机名` });
+                if (u.port !== '') {
+                  const pn = Number(u.port);
+                  if (!Number.isInteger(pn) || pn < 1 || pn > 65535) {
+                    return writeJson(res, 400, { error: `账号 ${inst.id || ''} 的代理端口无效 (${u.port})，必须在 1~65535 之间` });
+                  }
+                }
+              } catch {
+                return writeJson(res, 400, { error: `账号 ${inst.id || ''} 的代理地址格式无效（示例：http://127.0.0.1:29290 或 socks5://127.0.0.1:1080）` });
+              }
+            }
+          }
+          inst.transport = 'official-im';
+          inst.platform = 'telegram';
+          if (tm) {
+            inst.officialSatoriId = `telegram:${tm[1]}`;
+            inst.appId = tm[1];
+          }
+        }
+        if (inst.disabled) continue;
+        // 按「本次提交值 → 自有设置 → 已有 patch 配置」优先级推导有效身份，防省略字段绕过重复官方 ID 校验
+        const patchCfg0 = (origBot0 && origBot0.cfg) || {};
+        let persistedOwn = {};
+        try { persistedOwn = readOwnSettings(effectiveNs0) || {}; } catch { persistedOwn = {}; }
+        // Telegram 托管启用时 Token 派生 ID 才是运行时真实身份（换 Token = 换 bot），优先于可能尚未同步的 officialSatoriId
+        let mergedTgForId = {};
+        try { mergedTgForId = readRawTelegramHostFromConfig(ctx.settings, effectiveNs0, String(inst.id || '')) || {}; } catch { mergedTgForId = {}; }
+        mergedTgForId = Object.assign({}, mergedTgForId,
+          (patchCfg0.telegramHost && typeof patchCfg0.telegramHost === 'object') ? patchCfg0.telegramHost : {},
+          (persistedOwn.telegramHost && typeof persistedOwn.telegramHost === 'object') ? persistedOwn.telegramHost : {},
+          (inst.telegramHost && typeof inst.telegramHost === 'object') ? inst.telegramHost : {});
+        const derivedTgSid = mergedTgForId.enabled === true ? telegramSatoriIdOfToken(mergedTgForId.botToken) : '';
+        const effTransport = inst.transport || persistedOwn.transport || yamlScalar(patchCfg0.transport) || (derivedTgSid ? 'official-im' : 'qq');
+        const effSatoriId = String(derivedTgSid || inst.officialSatoriId || persistedOwn.officialSatoriId || yamlScalar(patchCfg0.officialSatoriId) || '').trim();
+        const isOff = effTransport === 'official-im' || !!effSatoriId;
         if (isOff) {
-          const sid = String(inst.officialSatoriId || '').trim();
+          const sid = effSatoriId.toLowerCase();
+          if (sid) {
+            const dup = enabledOfficialSatoriIds.get(sid);
+            if (dup && dup !== String(inst.id || '')) {
+              return writeJson(res, 409, {
+                error: `保存被拒：账号 ${dup} 与 ${inst.id} 绑定了相同的官方机器人 ${sid}，同时启用会导致双连互踢，请先停用其中一个`,
+              });
+            }
+            enabledOfficialSatoriIds.set(sid, String(inst.id || ''));
+          }
           const plat = String(inst.platform || (sid.includes(':') ? sid.split(':')[0] : '')).trim().toLowerCase();
           const selfId = sid.includes(':') ? sid.slice(sid.indexOf(':') + 1).trim() : String(inst.appId || '').trim();
           if (plat === 'qq' && selfId) enabledOfficialQq.push({ id: String(inst.id || ''), selfId });
@@ -2299,8 +2776,102 @@ export function apply(ctx) {
         }
       }
       const r = saveInstances(body.instances);
-      writeJson(res, r.ok ? 200 : 400, r);
+      if (r.ok && r._changedEntries) {
+        try { await notifySettingsChangedOrdered(r._changedEntries); } catch { /* ignore */ }
+      }
+      const { _changedEntries: _omit, ...resp } = r;
+      writeJson(res, r.ok ? 200 : 400, resp);
     } catch (e) { writeJson(res, 500, { error: String(e?.message ?? e) }); }
+  });
+
+  // 单账号手动连接 / 重连（免重启 DSH：适用于代理后启动、网络恢复或临时重连）
+  route(ctx, 'POST', '/api/qqbot-settings/accounts/reconnect', async (req, res) => {
+    const body = await readJsonBody(req);
+    const nsStr = body && typeof body.ns === 'string' ? body.ns.trim() : '';
+    if (!nsStr) return writeJson(res, 400, { ok: false, error: '缺少账号 ns 参数' });
+    if (!isKnownNs(nsStr)) return writeJson(res, 404, { ok: false, error: `账号 ${nsStr} 不存在` });
+    const targetNs = settingsNsFor(nsStr);
+    try {
+      const waiters = [];
+      try { ctx.emit('qqbot/force-reconnect', targetNs, waiters); } catch { /* ignore */ }
+      if (!waiters.length) {
+        return writeJson(res, 200, {
+          ok: false,
+          notLoaded: true,
+          error: `实例 ${nsStr} 尚未被 DSH 宿主装载（新建实例首次需重启一次 DSH，之后随时可一键手动重连）`,
+        });
+      }
+      const timeoutToken = Symbol('timeout');
+      const settled = await Promise.race([
+        Promise.allSettled(waiters),
+        new Promise((r) => setTimeout(() => r(timeoutToken), 15_000)),
+      ]);
+      if (settled === timeoutToken) {
+        return writeJson(res, 200, { ok: false, error: `实例 ${nsStr} 连接超时（15s），仍在后台尝试中，请稍后刷新查看状态` });
+      }
+      const firstFulfilled = settled.find((x) => x.status === 'fulfilled');
+      const r0 = firstFulfilled ? firstFulfilled.value : { ok: false, error: '重连回调异常' };
+      const isOk = Boolean(r0 && r0.ok);
+      const isOnline = Boolean(r0 && r0.online);
+      return writeJson(res, 200, {
+        ok: isOk,
+        started: Boolean(r0 && r0.started),
+        online: isOnline,
+        pending: isOk && !isOnline,
+        error: (r0 && r0.error) ? String(r0.error) : '',
+        message: isOk
+          ? (isOnline ? `实例 ${nsStr} 已重新连接并上线` : `实例 ${nsStr} 已触发重连，正在后台建连中（请稍候观察状态灯）`)
+          : ((r0 && r0.error) || `实例 ${nsStr} 连接失败`),
+      });
+    } catch (e) {
+      return writeJson(res, 500, { ok: false, error: String(e?.message ?? e) });
+    }
+  });
+
+  // ── 官方 Telegram 组件环境探测 & 单实例代理连通性测试（目标写死 Telegram DC2 防 SSRF） ──
+  route(ctx, 'GET', '/api/qqbot-settings/telegram/env', async (_req, res) => {
+    try {
+      const hostMod = await import('./dist/im-bridge/telegram-host.js');
+      const status = typeof hostMod.probeOfficialTelegramEnv === 'function'
+        ? hostMod.probeOfficialTelegramEnv()
+        : { installed: false, hasStore: false, hasAdapter: false, installCommand: '' };
+      writeJson(res, 200, { ok: true, ...status });
+    } catch (e) {
+      writeJson(res, 500, { ok: false, error: String(e?.message ?? e) });
+    }
+  });
+
+  route(ctx, 'POST', '/api/qqbot-settings/telegram/test-proxy', async (req, res) => {
+    const body = await readJsonBody(req);
+    try {
+      let proxyUrl = body && typeof body.proxy === 'string' ? body.proxy.trim() : '';
+      const nsStr = body && typeof body.ns === 'string' ? body.ns.trim() : '';
+      let savedProxy = '';
+      if (nsStr && isKnownNs(nsStr)) {
+        const targetNs = settingsNsFor(nsStr);
+        try {
+          const own0 = readOwnSettings(targetNs);
+          const ownTg = own0 && own0.telegramHost && typeof own0.telegramHost === 'object' ? own0.telegramHost : null;
+          // 显式保存的空字符串 '' 代表用户已切换为直连，不可用 || 回退到旧宿主配置
+          if (ownTg && Object.prototype.hasOwnProperty.call(ownTg, 'proxy')) {
+            savedProxy = String(ownTg.proxy ?? '').trim();
+          } else {
+            savedProxy = String(readRawTelegramHostFromConfig(ctx.settings, targetNs)?.proxy ?? '').trim();
+          }
+        } catch { /* ignore */ }
+      }
+      if (!proxyUrl && body?.useSaved === true) {
+        proxyUrl = savedProxy;
+      } else if (proxyUrl && savedProxy) {
+        proxyUrl = restoreMaskedProxyUrl(proxyUrl, savedProxy);
+      }
+      const proxyMod = await import('./dist/im-bridge/telegram-proxy.js');
+      const testMode = body && body.mode === 'bot-api' ? 'bot-api' : 'mtproto';
+      const result = await proxyMod.testTelegramProxy(proxyUrl, { timeoutMs: 6000, mode: testMode });
+      writeJson(res, 200, result);
+    } catch (e) {
+      writeJson(res, 500, { ok: false, error: String(e?.message ?? e) });
+    }
   });
 
   // ── 官方 IM 连接器机器人发现 & 一键认领为独立账号（DSH 0.3.x 兼容；0.2.x 返回空列表） ──
@@ -2321,8 +2892,8 @@ export function apply(ctx) {
         let own = {};
         try { own = readOwnSettings(String(b.cfg?.settingsNs || b.id)) || {}; } catch { own = {}; }
         const disabled = !!b.disabled || own.disabled === true;
-        const transport = (own.transport || b.cfg?.transport) === 'official-im' ? 'official-im' : 'qq';
-        const satoriId = String(own.officialSatoriId || b.cfg?.officialSatoriId || '').trim();
+        const satoriId = effectiveOfficialSatoriIdFor(b, own);
+        const transport = ((own.transport || b.cfg?.transport) === 'official-im' || !!satoriId) ? 'official-im' : 'qq';
         const appId = resolveQqAppIdForCollision(own.appId !== undefined && own.appId !== '' ? own.appId : b.cfg?.appId);
         if (transport === 'official-im' && satoriId) {
           claimedMap.set(satoriId, { ns: b.id, disabled });
@@ -2376,8 +2947,8 @@ export function apply(ctx) {
         let own = {};
         try { own = readOwnSettings(String(b.cfg?.settingsNs || b.id)) || {}; } catch { own = {}; }
         const disabled = !!b.disabled || own.disabled === true;
-        const transport = (own.transport || b.cfg?.transport) === 'official-im' ? 'official-im' : 'qq';
-        const curSid = String(own.officialSatoriId || b.cfg?.officialSatoriId || '').trim();
+        const curSid = effectiveOfficialSatoriIdFor(b, own);
+        const transport = ((own.transport || b.cfg?.transport) === 'official-im' || !!curSid) ? 'official-im' : 'qq';
         const curAppId = resolveQqAppIdForCollision(own.appId !== undefined && own.appId !== '' ? own.appId : b.cfg?.appId);
         if (transport === 'official-im' && curSid === satoriId) {
           return writeJson(res, 409, { error: `该官方机器人已由账号 ${b.id} 认领${disabled ? '（当前已停用，可在账号页重新启用）' : ''}`, existingNs: b.id });
@@ -7067,27 +7638,42 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
     let bots = [];
     try { const parsed = parsePatch(); bots = (parsed && Array.isArray(parsed.bots)) ? parsed.bots : []; } catch { bots = []; }
 
-    // ①/② 找「属于这个工作区」的 bot（先按 cwd 精确匹配）
+    const mergedBotMeta = (b) => {
+      const cfg = (b && b.cfg) || {};
+      const key = yamlScalar(cfg.settingsNs) || yamlScalar(b && b.id) || '';
+      let own = {};
+      try { const o = key ? readOwnSettings(key) : null; if (o && typeof o === 'object') own = o; } catch { own = {}; }
+      const ownHas = (k) => Object.prototype.hasOwnProperty.call(own, k);
+      const cw = ownHas('cwd') ? String(own.cwd ?? '').trim() : yamlScalar(cfg.cwd);
+      const disabled = Boolean((b && b.disabled) || own.disabled === true);
+      const explicitDr = ownHas('dataRoot') ? String(own.dataRoot ?? '').trim() : yamlScalar(cfg.dataRoot);
+      return { cw, disabled, explicitDr };
+    };
+
+    // ①/② 找「属于这个工作区」的 bot（按合并自有存储后的 cwd 精确匹配，启用实例优先，统一复用 effectiveRootOf 兼容 official-im 隔离目录）
     if (hint) {
       const target = norm(hint);
-      for (const b of bots) {
-        const cfg = (b && b.cfg) || {};
-        const bcwd = norm(cfg.cwd);
+      const ordered = [
+        ...bots.filter((b) => !mergedBotMeta(b).disabled),
+        ...bots.filter((b) => mergedBotMeta(b).disabled),
+      ];
+      for (const b of ordered) {
+        const meta = mergedBotMeta(b);
+        const bcwd = norm(meta.cw);
         if (!bcwd || bcwd !== target) continue;
-        if (cfg.dataRoot) return { dataRoot: String(cfg.dataRoot), source: 'bot.dataRoot' };
-        return { dataRoot: join(absCwd(cfg.cwd) || String(cfg.cwd), 'dshqqbot'), source: 'bot.cwd' };
+        const dr = effectiveRootOf(b);
+        if (dr) return { dataRoot: dr, source: meta.explicitDr ? 'bot.dataRoot' : 'bot.cwd' };
       }
     }
 
     // ③ 传入的 cwd（该工作区没绑 bot 时，扩展目录仍在它自己的 dshqqbot 下）
     if (hint) return { dataRoot: join(absCwd(hint) || hint, 'dshqqbot'), source: 'workspace' };
 
-    // ④ 兜底：老的推断
+    // ④ 兜底：首个未禁用 bot 的有效数据根
     for (const b of bots) {
-      const cfg = (b && b.cfg) || {};
-      if (b && b.disabled) continue;
-      if (cfg.dataRoot) return { dataRoot: String(cfg.dataRoot), source: 'default.bot' };
-      if (cfg.cwd) return { dataRoot: join(String(cfg.cwd), 'dshqqbot'), source: 'default.bot' };
+      if (mergedBotMeta(b).disabled) continue;
+      const dr = effectiveRootOf(b);
+      if (dr) return { dataRoot: dr, source: 'default.bot' };
     }
     return { dataRoot: resolveContextlessDataRoot(), source: 'default' };
   }
