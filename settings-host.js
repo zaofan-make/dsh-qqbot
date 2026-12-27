@@ -1150,17 +1150,15 @@ export function apply(ctx) {
           merged.appId = tm[1];
         }
       }
-      // 跨账号唯一性校验：通用 /update 切换 officialSatoriId / Bot Token 时，阻止与其他已启用账号撞号
-      const nextEffSid = String(
-        (tgEnabledEff && typeof merged?.telegramHost?.botToken === 'string' && telegramSatoriIdOfToken(merged.telegramHost.botToken))
-        || merged?.officialSatoriId
-        || '',
-      ).trim().toLowerCase();
-      if (nextEffSid && merged?.disabled !== true) {
-        try {
-          const { bots: patchBots } = parsePatch();
+      // 跨账号唯一性校验：通用 /update 切换 officialSatoriId / Bot Token 或启用账号时，阻止与其他已启用账号撞号
+      try {
+        const { bots: patchBots } = parsePatch();
+        const selfB = patchBots.find((b) => b.id === ns || (yamlScalar(b.cfg?.settingsNs) || b.id) === ns) || null;
+        const selfDisabled = Boolean(selfB?.disabled || merged?.disabled === true);
+        const nextEffSid = effectiveOfficialSatoriIdFor(selfB, merged).toLowerCase();
+        if (nextEffSid && !selfDisabled) {
           for (const b of patchBots) {
-            const bNs = String(b.cfg?.settingsNs || b.id);
+            const bNs = yamlScalar(b.cfg?.settingsNs) || b.id;
             if (b.id === ns || bNs === ns) continue;
             let bOwn = {};
             try { bOwn = readOwnSettings(bNs) || {}; } catch { bOwn = {}; }
@@ -1172,8 +1170,8 @@ export function apply(ctx) {
               });
             }
           }
-        } catch { /* ignore */ }
-      }
+        }
+      } catch { /* ignore */ }
       const file = writeOwnSettings(ns, merged);
       // ★ 2026-10-28：extMetaTool 是「热开关」—— config 是启动快照，面板保存后不会自己变，
       //   所以这里写一份进程级标记（桥与插件同进程，globalThis 共享），插件下次扫描(≤15s)即可读到。
@@ -2236,7 +2234,8 @@ export function apply(ctx) {
       const sameGroup = bots
         .filter((o) => o !== b && o.ins === b.ins && o.start === b.start && o.headLine > b.headLine)
         .sort((x, y) => x.headLine - y.headLine);
-      const nextHead = sameGroup.length ? sameGroup[0].headLine : b.end;
+      // 严守 b.end 上界，避免同 insert 块内两机器人之间夹着的非机器人插件被连带删除
+      const nextHead = sameGroup.length ? Math.min(sameGroup[0].headLine, b.end) : b.end;
       let tail = nextHead;
       while (tail > b.headLine + 1 && (lines[tail - 1] ?? '').trim() === '') tail -= 1;
       removals.push({ start: b.headLine, end: tail });
@@ -2244,6 +2243,11 @@ export function apply(ctx) {
     for (const inst of instances) {
       if (inst.remove) continue;
       const orig = bots.find((b) => b.id === String(inst.id));
+      const origNs = orig ? (yamlScalar(orig.cfg?.settingsNs) || String(orig.id)) : '';
+      const resolvedNs = orig ? origNs : String(inst.settingsNs || inst.id);
+      if (orig && inst.settingsNs !== undefined && String(inst.settingsNs).trim() && String(inst.settingsNs).trim() !== origNs) {
+        return { ok: false, error: `账号 ${inst.id} 不允许在批量保存中修改既有 settingsNs（当前为 ${origNs}）` };
+      }
       // 掩码/空 → 保留原 secret(仅当原值存在; 全新账号本就无原值则维持空)
       // ⚠️ 2026-10-25 修「什么都不改、再点一次保存，appSecret 就变回 cordis.patch.yml 里的旧值」：
       //   回填源必须是**插件自有存储**（{DSH_HOME}/qqbot-settings/<ns>.json，用户真正保存过的那份），
@@ -2254,7 +2258,7 @@ export function apply(ctx) {
       let secret = String(inst.appSecret ?? '');
       if (!secret || secret === SECRET_MASK) {
         let ownSecret = '';
-        try { ownSecret = String(readOwnSettings(String(inst.settingsNs || inst.id)).appSecret || ''); } catch { /* 读不到才走 patch 兜底 */ }
+        try { ownSecret = String(readOwnSettings(resolvedNs).appSecret || ''); } catch { /* 读不到才走 patch 兜底 */ }
         secret = ownSecret || (orig?.cfg?.appSecret ? String(orig.cfg.appSecret) : '');
       }
       // 前端不编辑 dataRoot → 保留原值(2026-09-09: 曾因保存覆盖丢失导致图库路径回退 cwd)
@@ -2298,8 +2302,8 @@ export function apply(ctx) {
         if (prevTg.testMode !== undefined) out.testMode = !!prevTg.testMode;
         return out;
       };
-      const baseTgFromConfig = readRawTelegramHostFromConfig(ctx.settings, String(inst.settingsNs || inst.id));
-      const mergedTgHost = mergeTelegramHost(String(inst.settingsNs || inst.id), inst.telegramHost, baseTgFromConfig);
+      const baseTgFromConfig = readRawTelegramHostFromConfig(ctx.settings, resolvedNs);
+      const mergedTgHost = mergeTelegramHost(resolvedNs, inst.telegramHost, baseTgFromConfig);
       if (mergedTgHost?.enabled && mergedTgHost.botToken) {
         const tm = /^(\d{5,20}):[A-Za-z0-9_-]{20,}$/.exec(mergedTgHost.botToken);
         if (tm) {
@@ -2370,9 +2374,11 @@ export function apply(ctx) {
     const changedEntries = [];
     for (const inst of instances) {
       if (inst.remove) continue;
-      // 已有自定义 settingsNs 的条目优先沿用 patch 中的原 settingsNs，避免浏览器仅传 id 时写错槽位
+      // 已有自定义 settingsNs 的条目优先沿用 patch 中的原 settingsNs（统一 yamlScalar 去引号），避免浏览器仅传 id 时写错槽位
       const origForNs = bots.find((b) => b.id === String(inst.id));
-      const nsKey = String(inst.settingsNs || origForNs?.cfg?.settingsNs || inst.id);
+      const nsKey = origForNs
+        ? (yamlScalar(origForNs.cfg?.settingsNs) || String(origForNs.id))
+        : String(inst.settingsNs || inst.id);
       let snap = null;
       if (!ownSnapshots.has(nsKey)) {
         const p = ownSettingsPath(nsKey);
@@ -2607,12 +2613,13 @@ export function apply(ctx) {
    */
   function effectiveOfficialSatoriIdFor(bot, ownIn) {
     const cfg = (bot && bot.cfg) || {};
+    const cfgNs = yamlScalar(cfg.settingsNs) || yamlScalar(bot && bot.id) || '';
     let own = ownIn;
     if (!own) {
-      try { own = readOwnSettings(String(cfg.settingsNs || (bot && bot.id) || '')) || {}; } catch { own = {}; }
+      try { own = cfgNs ? (readOwnSettings(cfgNs) || {}) : {}; } catch { own = {}; }
     }
     let hostTg = null;
-    try { hostTg = readRawTelegramHostFromConfig(ctx.settings, String(cfg.settingsNs || (bot && bot.id) || '')) || null; } catch { hostTg = null; }
+    try { hostTg = cfgNs ? (readRawTelegramHostFromConfig(ctx.settings, cfgNs) || null) : null; } catch { hostTg = null; }
     const tg = Object.assign(
       {},
       hostTg || {},
@@ -2623,7 +2630,7 @@ export function apply(ctx) {
       const derived = telegramSatoriIdOfToken(tg.botToken);
       if (derived) return derived;
     }
-    return String((own && own.officialSatoriId) || cfg.officialSatoriId || '').trim();
+    return String((own && own.officialSatoriId) || yamlScalar(cfg.officialSatoriId) || '').trim();
   }
   function resolveQqAppIdForCollision(raw) {
     const s = String(raw ?? '').trim();
@@ -2644,15 +2651,22 @@ export function apply(ctx) {
       const enabledQqByApp = new Map();
       const enabledOfficialQq = [];
       const enabledOfficialSatoriIds = new Map();
+      const existingPatchBots = (() => { try { return parsePatch().bots || []; } catch { return []; } })();
       for (const inst of body.instances) {
         if (!inst || inst.remove) continue;
+        const origBot0 = existingPatchBots.find((b) => b.id === String(inst.id || '')) || null;
+        const origNs0 = origBot0 ? (yamlScalar(origBot0.cfg?.settingsNs) || String(origBot0.id)) : '';
+        if (origBot0 && inst.settingsNs !== undefined && String(inst.settingsNs).trim() && String(inst.settingsNs).trim() !== origNs0) {
+          return writeJson(res, 400, { error: `账号 ${inst.id || ''} 不允许修改既有 settingsNs（当前为 ${origNs0}）` });
+        }
+        const effectiveNs0 = origBot0 ? origNs0 : String(inst.settingsNs || inst.id || '');
         // 若启用了 telegramHost 托管，先按自有存储回填掩码后强校验凭据格式并同步 officialSatoriId
         if (inst.telegramHost && typeof inst.telegramHost === 'object' && inst.telegramHost.enabled === true) {
           let prevTg = {};
-          const rawCfgTg = readRawTelegramHostFromConfig(ctx.settings, String(inst.settingsNs || inst.id));
+          const rawCfgTg = readRawTelegramHostFromConfig(ctx.settings, effectiveNs0);
           if (rawCfgTg) prevTg = { ...prevTg, ...rawCfgTg };
           try {
-            const own0 = readOwnSettings(String(inst.settingsNs || inst.id));
+            const own0 = readOwnSettings(effectiveNs0);
             if (own0 && own0.telegramHost && typeof own0.telegramHost === 'object') prevTg = { ...prevTg, ...own0.telegramHost };
           } catch { /* ignore */ }
           let tok = String(inst.telegramHost.botToken ?? '').trim();
