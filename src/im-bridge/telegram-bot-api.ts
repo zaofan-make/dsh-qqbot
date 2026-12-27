@@ -1129,7 +1129,14 @@ export function createBotApiTelegramAdapterClass(
         }
       }
       const msg = sanitizeTelegramSecretText(error);
-      if (/timeout|超时|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ETIMEDOUT|socket hang up/i.test(msg)) {
+      // 代理隧道建连或 TLS 握手阶段失败时，尚未向 api.telegram.org 发出任何 HTTP 报文字节，
+      // 100% 未投递（published: 'no'），可交由 im-core 管道安全自动重试，避免代理偶发抖动导致消息报错
+      const beforeSent = Boolean((error as { beforeRequestSent?: boolean })?.beforeRequestSent)
+        || /TLS 握手失败|TLS 握手期间连接关闭|代理隧道连接失败|代理隧道超时|HTTP CONNECT 握手|SOCKS5|ECONNREFUSED|ENOTFOUND|EAI_AGAIN/i.test(msg);
+      if (beforeSent) {
+        return new PlatformError('retryable', msg, { published: 'no', cause: error });
+      }
+      if (/timeout|超时|ECONNRESET|ETIMEDOUT|socket hang up/i.test(msg)) {
         return new PlatformError('retryable', msg, { published: 'unknown', cause: error });
       }
       return new PlatformError('fatal', msg, { published: 'unknown', cause: error });

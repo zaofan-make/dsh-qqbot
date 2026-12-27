@@ -613,13 +613,24 @@ export async function httpsRequestViaProxy(
   }, timeoutMs);
   deadlineTimer.unref?.();
 
+  const markBeforeRequestSent = (e: unknown): Error => {
+    const err = e instanceof Error ? e : new Error(String(e));
+    (err as Error & { beforeRequestSent?: boolean }).beforeRequestSent = true;
+    return err;
+  };
+
   try {
     if (parsedProxy) {
-      const tunnelSocket = await connectSocketViaProxy(
-        parsedProxy,
-        { ipAddress: targetHost, port: targetPort },
-        { signal: ac.signal, handshakeTimeoutMs: Math.min(timeoutMs, 15_000) },
-      );
+      let tunnelSocket: net.Socket;
+      try {
+        tunnelSocket = await connectSocketViaProxy(
+          parsedProxy,
+          { ipAddress: targetHost, port: targetPort },
+          { signal: ac.signal, handshakeTimeoutMs: Math.min(timeoutMs, 15_000) },
+        );
+      } catch (tunnelErr) {
+        throw markBeforeRequestSent(tunnelErr);
+      }
       if (isHttps) {
         prebuiltSocket = await new Promise<tls.TLSSocket>((resolve, reject) => {
           let done = false;
@@ -635,7 +646,7 @@ export async function httpsRequestViaProxy(
             if (done) return;
             done = true;
             tlsSock.destroy();
-            reject(ac.signal.reason instanceof Error ? ac.signal.reason : new Error('TLS 握手已取消'));
+            reject(markBeforeRequestSent(ac.signal.reason instanceof Error ? ac.signal.reason : new Error('TLS 握手已取消')));
           };
           ac.signal.addEventListener('abort', onAbortTls, { once: true });
           const cleanupTls = (): void => {
@@ -655,13 +666,13 @@ export async function httpsRequestViaProxy(
             done = true;
             cleanupTls();
             tlsSock.destroy();
-            reject(new Error(`经代理 (${parsedProxy.safeDisplay}) 与 ${targetHost} TLS 握手失败: ${err.message}`));
+            reject(markBeforeRequestSent(new Error(`经代理 (${parsedProxy.safeDisplay}) 与 ${targetHost} TLS 握手失败: ${err.message}`)));
           };
           const onClose = (): void => {
             if (done) return;
             done = true;
             cleanupTls();
-            reject(new Error(`经代理 (${parsedProxy.safeDisplay}) 与 ${targetHost} TLS 握手期间连接关闭`));
+            reject(markBeforeRequestSent(new Error(`经代理 (${parsedProxy.safeDisplay}) 与 ${targetHost} TLS 握手期间连接关闭`)));
           };
           tlsSock.once('secureConnect', onSecure);
           tlsSock.once('error', onErr);
