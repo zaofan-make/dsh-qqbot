@@ -638,9 +638,11 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
   // 程序兜底(2026-09-30): 启动时按配置同步一次(否则不打开设置面板的进程永远不会启用兜底)
   setLexicalFallback(((resolvedConfig as unknown as { localModel?: { lexicalFallback?: boolean } }).localModel?.lexicalFallback) === true);
   try {
-    (ctx as unknown as { on: (ev: string, fn: (ns?: string) => void) => void }).on('qqbot/settings-changed', (changedNs?: string) => {
+    (ctx as unknown as {
+      on: (ev: string, fn: (ns?: string, waiters?: Promise<unknown>[]) => void) => void;
+    }).on('qqbot/settings-changed', (changedNs?: string, waiters?: Promise<unknown>[]) => {
       if (changedNs && changedNs !== ns) return;
-      void runInLifecycle(async () => {
+      const task = runInLifecycle(async () => {
         if (instanceDisposed) return;
         const before = connSnapshot();
         const next = readOwnSettings();
@@ -665,6 +667,7 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
       }).catch((e) => {
         logger.warn?.(`实例 ${ns}: 热更新回调异常: ${e instanceof Error ? e.message : String(e)}`);
       });
+      if (Array.isArray(waiters)) waiters.push(task);
     });
   } catch { /* 事件系统不可用 → 退化为重启生效 */ }
 

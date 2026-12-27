@@ -129,16 +129,17 @@ describe('Telegram official IM bridge adaptations', () => {
     const disposedIds: string[] = [];
     const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
 
-    const imService: ImServiceLike = {
+    const imService = {
       sources: {
-        provide(source) {
+        list: () => [],
+        provide(source: Record<string, unknown>) {
           provided.push(source);
           return () => disposedIds.push(String(source.id));
         },
       },
       send: vi.fn(),
       stream: vi.fn(),
-    };
+    } as unknown as ImServiceLike;
 
     const fakeRoot = {
       root: undefined as unknown,
@@ -212,6 +213,48 @@ describe('Telegram official IM bridge adaptations', () => {
     const imService = {
       sources: {
         list: () => [{ id: 'admin-restricted', bot: 'telegram:1234567890', chats: ['-100999'], users: [] }],
+        provide(source: Record<string, unknown>) {
+          provided.push(source);
+          return () => {};
+        },
+      },
+      send: vi.fn(),
+      stream: vi.fn(),
+    } as unknown as ImServiceLike;
+
+    const fakeRoot = {
+      root: undefined as unknown,
+      bots: [{ id: 'telegram:1234567890', platform: 'telegram', selfId: '1234567890', status: 1 }],
+      get(name: string) { return name === 'im' ? imService : undefined; },
+      on: () => () => {},
+    };
+    fakeRoot.root = fakeRoot;
+
+    const td = makeTempDir();
+    const handle = installOfficialImBridge(
+      fakeRoot as unknown as Context,
+      { create: vi.fn(), list: vi.fn(() => []) } as unknown as DshAgentRegistry,
+      {
+        appId: '1234567890',
+        appSecret: '',
+        transport: 'official-im',
+        platform: 'telegram',
+        officialSatoriId: 'telegram:1234567890',
+        cwd: td,
+        dataRoot: td,
+      } as never,
+      createLogger(),
+      { ownedByInstance: true, claimsOverride: ['telegram:1234567890'] },
+    );
+
+    expect(provided).toHaveLength(0);
+    await handle.dispose();
+  });
+
+  it('fails closed when im.sources cannot enumerate existing sources unless officialImProvideSource is true', async () => {
+    const provided: Array<Record<string, unknown>> = [];
+    const imService = {
+      sources: {
         provide(source: Record<string, unknown>) {
           provided.push(source);
           return () => {};

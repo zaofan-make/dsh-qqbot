@@ -1114,11 +1114,29 @@ export function apply(ctx) {
     try {
       const cur = readOwnSettings(ns);
       const patchIn = (body.patch && typeof body.patch === 'object') ? { ...body.patch } : {};
-      if (patchIn.telegramHost && typeof patchIn.telegramHost === 'object' && typeof patchIn.telegramHost.proxy === 'string') {
-        const prevProxy = cur?.telegramHost?.proxy || readRawTelegramHostFromConfig(ctx.settings, ns)?.proxy || '';
-        patchIn.telegramHost = { ...patchIn.telegramHost, proxy: restoreMaskedProxyUrl(patchIn.telegramHost.proxy, prevProxy) };
+      if (patchIn.telegramHost && typeof patchIn.telegramHost === 'object') {
+        const baseTg = readRawTelegramHostFromConfig(ctx.settings, ns) || {};
+        const prevTg = { ...baseTg, ...((cur?.telegramHost && typeof cur.telegramHost === 'object') ? cur.telegramHost : {}) };
+        const thIn = { ...patchIn.telegramHost };
+        if (typeof thIn.proxy === 'string') {
+          thIn.proxy = restoreMaskedProxyUrl(thIn.proxy, prevTg.proxy || '');
+        }
+        if (typeof thIn.botToken === 'string' && isMaskedSecret(thIn.botToken)) {
+          thIn.botToken = isMaskedSecret(prevTg.botToken) ? '' : String(prevTg.botToken || '').trim();
+        }
+        if (typeof thIn.apiHash === 'string' && isMaskedSecret(thIn.apiHash)) {
+          thIn.apiHash = isMaskedSecret(prevTg.apiHash) ? '' : String(prevTg.apiHash || '').trim();
+        }
+        patchIn.telegramHost = thIn;
       }
       const merged = mergeDeepOne(cur, patchIn);
+      if (merged?.telegramHost?.enabled === true && typeof merged.telegramHost.botToken === 'string') {
+        const tm = /^(\d{5,20}):[A-Za-z0-9_-]{20,}$/.exec(merged.telegramHost.botToken.trim());
+        if (tm) {
+          merged.officialSatoriId = `telegram:${tm[1]}`;
+          merged.appId = tm[1];
+        }
+      }
       const file = writeOwnSettings(ns, merged);
       // ★ 2026-10-28：extMetaTool 是「热开关」—— config 是启动快照，面板保存后不会自己变，
       //   所以这里写一份进程级标记（桥与插件同进程，globalThis 共享），插件下次扫描(≤15s)即可读到。
@@ -2281,14 +2299,14 @@ export function apply(ctx) {
     //    起因：`- insert:` 下挂多条目时块边界会跨到隔壁条目，曾把凭据写进 mcp-chrome、
     //    并给 im-qqbot-3 追加重复键；重复键会让宿主 YAML 解析抛错、dsh 完全起不来。
     out = dedupeYamlKeys(out);
-    // ✅ 2026-09-24 兜底②：统一事务化写入所有实例的自有存储（先拍快照，任一 Telegram 托管写入或 patch 写入失败即全量回滚，杜绝半截落盘）。
+    // ✅ 2026-09-24 兜底②：统一事务化写入所有实例的自有存储（仅对实际写成功的槽位登记快照，任一 Telegram 托管写入或 patch 写入失败即全量回滚，绝不触碰未写或被 NS_CONFLICT 拒绝的槽位）。
     const ownSnapshots = new Map();
     const rollbackOwnSettings = () => {
       for (const [nsKey, snap] of ownSnapshots.entries()) {
         try {
           const p = ownSettingsPath(nsKey);
           if (snap.existed) writeFileSync(p, snap.raw, 'utf8');
-          else if (existsSync(p)) unlinkSync(p);
+          else if (existsSync(p)) rmSync(p, { force: true });
           try { ownSettingsCache.delete(ownCacheKeyOf(nsKey)); } catch { /* ignore */ }
         } catch { /* best-effort rollback */ }
       }
@@ -2297,11 +2315,12 @@ export function apply(ctx) {
     for (const inst of instances) {
       if (inst.remove) continue;
       const nsKey = String(inst.settingsNs || inst.id);
+      let snap = null;
       if (!ownSnapshots.has(nsKey)) {
         try {
           const p = ownSettingsPath(nsKey);
-          ownSnapshots.set(nsKey, existsSync(p) ? { existed: true, raw: readFileSync(p, 'utf8') } : { existed: false, raw: '' });
-        } catch { ownSnapshots.set(nsKey, { existed: false, raw: '' }); }
+          snap = existsSync(p) ? { existed: true, raw: readFileSync(p, 'utf8') } : { existed: false, raw: '' };
+        } catch { snap = { existed: false, raw: '' }; }
       }
       const cur = readOwnSettings(nsKey);
       let sec = String(inst.appSecret ?? '');
@@ -2357,6 +2376,7 @@ export function apply(ctx) {
       if (inst.disabled !== undefined) cur.disabled = !!inst.disabled;
       try {
         writeOwnSettings(nsKey, cur);
+        if (snap && !ownSnapshots.has(nsKey)) ownSnapshots.set(nsKey, snap);
         changedEntries.push({ nsKey, disabled: !!cur.disabled });
       } catch (writeErr) {
         if (inst.telegramHost && typeof inst.telegramHost === 'object') {
@@ -2372,12 +2392,29 @@ export function apply(ctx) {
       return { ok: false, error: `写入 ${PATCH_FILE} 失败: ${patchErr?.message ?? patchErr}` };
     }
     patchCache = null;   // ★ Batch 3.5：写盘后失效（防 Windows 同毫秒同字节改写撞 mtimeMs:size 指纹）
-    // 所有配置成功落盘后再通知运行中的实例热重载：停用实例先通知拆旧，启用实例后通知建新，避免同次保存切换接管撞锁
-    changedEntries.sort((a, b) => Number(b.disabled) - Number(a.disabled));
-    for (const item of changedEntries) {
+    return { ok: true, file: PATCH_FILE, needRestart: true, _changedEntries: changedEntries };
+  }
+
+  /** 按停用→等拆旧完成→启用的顺序通知各实例热重载，避免同次保存停旧启新接管同 bot 时撞锁 */
+  async function notifySettingsChangedOrdered(changedEntries) {
+    if (!Array.isArray(changedEntries) || !changedEntries.length) return;
+    const disabledList = changedEntries.filter((x) => x && x.disabled);
+    const enabledList = changedEntries.filter((x) => x && !x.disabled);
+    if (disabledList.length) {
+      const teardownWaiters = [];
+      for (const item of disabledList) {
+        try { ctx.emit('qqbot/settings-changed', item.nsKey, teardownWaiters); } catch { /* ignore */ }
+      }
+      if (teardownWaiters.length) {
+        await Promise.race([
+          Promise.allSettled(teardownWaiters),
+          new Promise((r) => setTimeout(r, 5000)),
+        ]);
+      }
+    }
+    for (const item of enabledList) {
       try { ctx.emit('qqbot/settings-changed', item.nsKey); } catch { /* ignore */ }
     }
-    return { ok: true, file: PATCH_FILE, needRestart: true };
   }
 
 
@@ -2592,7 +2629,11 @@ export function apply(ctx) {
         }
       }
       const r = saveInstances(body.instances);
-      writeJson(res, r.ok ? 200 : 400, r);
+      if (r.ok && r._changedEntries) {
+        try { await notifySettingsChangedOrdered(r._changedEntries); } catch { /* ignore */ }
+      }
+      const { _changedEntries: _omit, ...resp } = r;
+      writeJson(res, r.ok ? 200 : 400, resp);
     } catch (e) { writeJson(res, 500, { error: String(e?.message ?? e) }); }
   });
 
@@ -2615,7 +2656,7 @@ export function apply(ctx) {
       let proxyUrl = body && typeof body.proxy === 'string' ? body.proxy.trim() : '';
       const nsStr = body && typeof body.ns === 'string' ? body.ns.trim() : '';
       let savedProxy = '';
-      if (nsStr) {
+      if (nsStr && isKnownNs(nsStr)) {
         try {
           const own0 = readOwnSettings(nsStr);
           savedProxy = String(own0?.telegramHost?.proxy || readRawTelegramHostFromConfig(ctx.settings, nsStr)?.proxy || '').trim();

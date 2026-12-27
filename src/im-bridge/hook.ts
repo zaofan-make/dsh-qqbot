@@ -378,21 +378,28 @@ class RootImBridgeCoordinator {
     const discovered = discoverOfficialBots(this.root as unknown as Context);
 
     const existingExternalSourceBots = new Set<string>();
+    let canEnumerateSources = false;
     try {
       const srcObj = im?.sources as unknown as {
         list?: () => Iterable<{ id?: string; bot?: string }>;
         all?: () => Iterable<{ id?: string; bot?: string }>;
         values?: () => Iterable<{ id?: string; bot?: string }>;
       } | undefined;
-      const iter = srcObj?.list?.() ?? srcObj?.all?.() ?? srcObj?.values?.();
-      if (iter) {
-        for (const s of iter) {
-          const id = String(s?.id ?? '');
-          const b = normalizeSatoriBotId(String(s?.bot ?? ''));
-          if (b && !id.startsWith('qqbot-claim:')) existingExternalSourceBots.add(b);
+      const enumFn = srcObj?.list ?? srcObj?.all ?? srcObj?.values;
+      if (typeof enumFn === 'function') {
+        const iter = enumFn.call(srcObj);
+        if (iter) {
+          for (const s of iter) {
+            const id = String(s?.id ?? '');
+            const b = normalizeSatoriBotId(String(s?.bot ?? ''));
+            if (b && !id.startsWith('qqbot-claim:')) existingExternalSourceBots.add(b);
+          }
+          canEnumerateSources = true;
         }
       }
-    } catch { /* ignore */ }
+    } catch {
+      canEnumerateSources = false;
+    }
 
     for (const satoriId of this.runtimes.keys()) {
       const botInfo = discovered.find((b) => b.satoriId === satoriId);
@@ -400,8 +407,9 @@ class RootImBridgeCoordinator {
       // 两类官方机器人需由本插件补挂无 dispatch 的 im.sources 准入规则（严格按该 bot 所属成员开关判定，不跨成员扩权）：
       // 1. imConnector 受限模式（restricted，受该 bot 成员的 officialImProvideSource 控制）；
       // 2. 不经 imConnector 直接挂入 root.bots 的独立官方适配器（如 Telegram 适配器，source === 'satoriBots'）：
-      //    仅在宿主 im.sources 尚未存在任何外部准入规则（或该 bot 所属成员显式开启 officialImProvideSource）时补挂。
-      const hasExternalSource = existingExternalSourceBots.has(satoriId);
+      //    仅在可成功枚举宿主 im.sources 且确认不存在任何外部准入规则（或该 bot 所属成员显式开启 officialImProvideSource）时补挂；
+      //    若无法枚举 im.sources 则 fail-closed，避免盲目扩权覆盖管理员策略。
+      const hasExternalSource = !canEnumerateSources || existingExternalSourceBots.has(satoriId);
       const shouldHave = canProvide && Boolean(
         botInfo && botInfo.enabled && (
           (botInfo.source === 'satoriBots' && (!hasExternalSource || wantThisBot))

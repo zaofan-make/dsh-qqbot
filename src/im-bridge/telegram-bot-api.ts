@@ -1025,11 +1025,16 @@ export function createBotApiTelegramAdapterClass(
           throw new PlatformError('not-found', `telegram-bot-api: file ${fileId} has no file_path`, { published: 'no' });
         }
         const bytes = await this.api.downloadFile(info.file_path, { timeoutMs: 30_000, signal: request.signal });
-        const headers: Record<string, string> = {};
-        const mime = request.query.get('mime');
-        const name = request.query.get('name');
-        if (mime) headers['content-type'] = mime;
-        if (name) headers['content-disposition'] = `attachment; filename*=UTF-8''${encodeURIComponent(name)}`;
+        const rawMime = (request.query.get('mime') || '').trim();
+        const safeMime = rawMime && !/^(?:text\/html|image\/svg\+xml|application\/xhtml\+xml|text\/javascript|application\/javascript)(?:\s*;|$)/i.test(rawMime)
+          ? rawMime
+          : 'application/octet-stream';
+        const rawName = (request.query.get('name') || '').trim() || 'file.bin';
+        const headers: Record<string, string> = {
+          'content-type': safeMime,
+          'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(rawName)}`,
+          'x-content-type-options': 'nosniff',
+        };
         return new Response(new Uint8Array(bytes), { headers });
       });
     }
@@ -1264,7 +1269,7 @@ export function createBotApiTelegramAdapterClass(
       try {
         await this.api.call('deleteMessage', { chat_id: chatId, message_id: messageId });
       } catch (err) {
-        if (err instanceof BotApiRpcError && /message to delete not found|message can't be deleted/i.test(err.description)) {
+        if (err instanceof BotApiRpcError && /message to delete not found/i.test(err.description)) {
           return;
         }
         throw err;
@@ -1557,10 +1562,45 @@ export function createBotApiTelegramAdapterClass(
       }
     }
 
+    private identityReady = false;
+    private webhookChecked = false;
+
+    private async ensureIdentity(signal: AbortSignal): Promise<void> {
+      const me = await this.api.call<TgUser>('getMe', {}, { timeoutMs: 15_000, signal });
+      this.username = String(me.username || '').trim();
+      this.user = {
+        id: String(me.id || this.selfId),
+        name: userDisplayName(me) || this.username || this.selfId,
+        isBot: true,
+      };
+      this.identityReady = true;
+      // 仅只读探测是否存在外部已配置的 Webhook（绝不静默 deleteWebhook 破坏外部正在使用的消费者）
+      if (!this.webhookChecked) {
+        this.webhookChecked = true;
+        try {
+          const wh = await this.api.call<{ url?: string }>('getWebhookInfo', {}, { timeoutMs: 10_000, signal });
+          if (wh?.url) {
+            let safeWh = '<webhook>';
+            try { safeWh = new URL(wh.url).origin; } catch { /* ignore */ }
+            logger.warn(
+              `[telegram-bot-api] ${this.id} 检测到 Telegram 远端已配置 Webhook (${safeWh})，与长轮询模式互斥且本插件不会自动删除它；如需改用长轮询请先手动调用 deleteWebhook`,
+            );
+          }
+        } catch { /* 探测失败不阻塞启动 */ }
+      }
+    }
+
     private async pollLoop(signal: AbortSignal): Promise<void> {
       let backoffMs = 1500;
+      const proxyLabel = this.config.proxy ? sanitizeProxyUrl(this.config.proxy) : '直连';
       while (!signal.aborted) {
         try {
+          if (!this.identityReady) {
+            await this.ensureIdentity(signal);
+            logger.info(
+              `[telegram-bot-api] 重连后已补齐身份 ${this.id} (@${this.username || this.selfId}，模式=Bot API 免 api_id，通路=${proxyLabel})`,
+            );
+          }
           const updates = await this.api.call<TgUpdate[]>(
             'getUpdates',
             {
@@ -1621,24 +1661,7 @@ export function createBotApiTelegramAdapterClass(
       this.pollController = ac;
       const proxyLabel = this.config.proxy ? sanitizeProxyUrl(this.config.proxy) : '直连';
       try {
-        const me = await this.api.call<TgUser>('getMe', {}, { timeoutMs: 15_000, signal: ac.signal });
-        this.username = String(me.username || '').trim();
-        this.user = {
-          id: String(me.id || this.selfId),
-          name: userDisplayName(me) || this.username || this.selfId,
-          isBot: true,
-        };
-        // 仅只读探测是否存在外部已配置的 Webhook（绝不静默 deleteWebhook 破坏外部正在使用的消费者）
-        try {
-          const wh = await this.api.call<{ url?: string }>('getWebhookInfo', {}, { timeoutMs: 10_000, signal: ac.signal });
-          if (wh?.url) {
-            let safeWh = '<webhook>';
-            try { safeWh = new URL(wh.url).origin; } catch { /* ignore */ }
-            logger.warn(
-              `[telegram-bot-api] ${this.id} 检测到 Telegram 远端已配置 Webhook (${safeWh})，与长轮询模式互斥且本插件不会自动删除它；如需改用长轮询请先手动调用 deleteWebhook`,
-            );
-          }
-        } catch { /* 探测失败不阻塞启动 */ }
+        await this.ensureIdentity(ac.signal);
         this.online();
         logger.info(
           `[telegram-bot-api] 已上线 ${this.id} (@${this.username || this.selfId}，模式=Bot API 免 api_id，通路=${proxyLabel})`,
@@ -1646,7 +1669,7 @@ export function createBotApiTelegramAdapterClass(
       } catch (err) {
         if (!ac.signal.aborted) {
           logger.warn(
-            `[telegram-bot-api] ${this.id} 初始连接 getMe 失败（将在后台继续重连）: ${sanitizeTelegramSecretText(err)}`,
+            `[telegram-bot-api] ${this.id} 初始连接 getMe 失败（将在后台继续重连并补齐身份）: ${sanitizeTelegramSecretText(err)}`,
           );
           this.status = Status.RECONNECT;
         }
