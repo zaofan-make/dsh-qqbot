@@ -146,6 +146,30 @@ export class TelegramBotApiClient {
     this.base = (opts.apiBase?.trim() || BOT_API_BASE).replace(/\/+$/, '');
   }
 
+  /**
+   * 仅在「尚未向远端发送任何 HTTP 报文字节」（代理建连 / TLS 握手失败，beforeRequestSent=true）时
+   * 自动重试最多 2 次，平滑吸收国内代理节点的偶发 TLS ECONNRESET 抖动且保证零双发风险。
+   */
+  private async requestWithHandshakeRetry(
+    reqOpts: Parameters<typeof httpsRequestViaProxy>[0],
+  ): Promise<Awaited<ReturnType<typeof httpsRequestViaProxy>>> {
+    const maxAttempts = 3;
+    let lastErr: unknown;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        return await httpsRequestViaProxy(reqOpts);
+      } catch (err) {
+        lastErr = err;
+        const canRetry = Boolean((err as { beforeRequestSent?: boolean })?.beforeRequestSent)
+          && !reqOpts.signal?.aborted
+          && attempt < maxAttempts;
+        if (!canRetry) throw err;
+        await waitAbortable(350 * attempt, reqOpts.signal);
+      }
+    }
+    throw lastErr;
+  }
+
   public async call<T = unknown>(
     method: string,
     params?: Record<string, unknown>,
@@ -153,7 +177,7 @@ export class TelegramBotApiClient {
   ): Promise<T> {
     const url = `${this.base}/bot${this.token}/${method}`;
     const body = JSON.stringify(params ?? {});
-    const res = await httpsRequestViaProxy({
+    const res = await this.requestWithHandshakeRetry({
       url,
       method: 'POST',
       headers: {
@@ -180,7 +204,7 @@ export class TelegramBotApiClient {
     }
     const url = `${this.base}/bot${this.token}/${method}`;
     const mp = buildMultipartBody(fields, file);
-    const res = await httpsRequestViaProxy({
+    const res = await this.requestWithHandshakeRetry({
       url,
       method: 'POST',
       headers: {
@@ -206,7 +230,7 @@ export class TelegramBotApiClient {
     }
     const encodedPath = clean.split('/').map((seg) => encodeURIComponent(seg)).join('/');
     const url = `${this.base}/file/bot${this.token}/${encodedPath}`;
-    const res = await httpsRequestViaProxy({
+    const res = await this.requestWithHandshakeRetry({
       url,
       method: 'GET',
       proxyUrl: this.proxy,

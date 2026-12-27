@@ -1140,7 +1140,10 @@ export function apply(ctx) {
         patchIn.telegramHost = thIn;
       }
       const merged = mergeDeepOne(cur, patchIn);
-      if (merged?.telegramHost?.enabled === true && typeof merged.telegramHost.botToken === 'string') {
+      const hostTgAfter = readRawTelegramHostFromConfig(ctx.settings, ns);
+      const tgEnabledEff = merged?.telegramHost?.enabled === true
+        || (merged?.telegramHost?.enabled === undefined && hostTgAfter?.enabled === true);
+      if (tgEnabledEff && typeof merged?.telegramHost?.botToken === 'string') {
         const tm = /^(\d{5,20}):[A-Za-z0-9_-]{20,}$/.exec(merged.telegramHost.botToken.trim());
         if (tm) {
           merged.officialSatoriId = `telegram:${tm[1]}`;
@@ -1254,7 +1257,20 @@ export function apply(ctx) {
       const dr = ownDr !== undefined ? ownDr : yamlScalar(cfg.dataRoot);
       const cw = ownCw !== undefined ? ownCw : yamlScalar(cfg.cwd);
       if (dr) return dr;
-      return join(absCwd(cw) || cw || process.cwd(), 'dshqqbot');
+      const baseCwd = absCwd(cw) || cw || process.cwd();
+      const transport = String(own.transport || yamlScalar(cfg.transport) || '').trim();
+      const satoriId = String(own.officialSatoriId || yamlScalar(cfg.officialSatoriId) || '').trim();
+      if (transport === 'official-im' || satoriId) {
+        const plat = String(
+          own.platform || yamlScalar(cfg.platform) || (satoriId.includes(':') ? satoriId.split(':')[0] : ''),
+        ).trim();
+        const selfId = satoriId.includes(':')
+          ? satoriId.slice(satoriId.indexOf(':') + 1).trim()
+          : String(own.appId ?? yamlScalar(cfg.appId) ?? '').trim();
+        const offRoot = defaultOfficialDataRootOf(baseCwd, plat, selfId);
+        if (offRoot) return offRoot;
+      }
+      return join(baseCwd, 'dshqqbot');
     } catch { /* ignore */ }
     return '';
   }
@@ -2298,7 +2314,8 @@ export function apply(ctx) {
         fresh = reparsed.bots.find((b) => b.id === u.id) ?? null;
       } catch { fresh = null; }
       if (!fresh) continue;
-      updateKeysInBlock(lines, fresh.start, fresh.end, u.kv);
+      // 使用该条目自身的 headLine 作为更新起点，避免共享 - insert: 块时误改同组第一个条目的属性
+      updateKeysInBlock(lines, fresh.headLine ?? fresh.start, fresh.end, u.kv);
     }
     let out = lines.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd() + '\n';
     if (appends.length) out += (out.trimEnd() ? '\n' : '') + appends.join('\n') + '\n';
@@ -2330,8 +2347,14 @@ export function apply(ctx) {
           try {
             snap = { existed: true, raw: readFileSync(p, 'utf8') };
           } catch (snapErr) {
-            rollbackOwnSettings();
-            return { ok: false, error: `读取账号 ${nsKey} 原有设置快照失败（已中止写入以保护原文件）: ${snapErr?.message ?? snapErr}` };
+            // 只有本次要写 Telegram 托管的事务槽才必须拿到快照（失败即中止，防误删原文件）；
+            // 其余槽沿用基线语义：读不到快照不阻断整批（例如运营方原本仍能落盘的停用操作）。
+            const mustSnapshot = !!(inst.telegramHost && typeof inst.telegramHost === 'object');
+            if (mustSnapshot) {
+              rollbackOwnSettings();
+              return { ok: false, error: `读取账号 ${nsKey} 原有设置快照失败（已中止写入以保护原文件）: ${snapErr?.message ?? snapErr}` };
+            }
+            snap = null;
           }
         } else {
           snap = { existed: false, raw: '' };
@@ -2467,7 +2490,7 @@ export function apply(ctx) {
           const appIdMerged = pickOwn('appId');
           const hasSecretMerged = !!pickOwn('appSecret');
           const transportMerged = pickOwn('transport') === 'official-im' ? 'official-im' : 'qq';
-          const officialSatoriId = pickOwn('officialSatoriId');
+          const officialSatoriId = effectiveOfficialSatoriIdFor(b, ownCfg);
           const platformMerged = pickOwn('platform') || (transportMerged === 'official-im' && officialSatoriId.includes(':') ? officialSatoriId.split(':')[0] : 'qq');
           const officialLabel = ownCfg.officialLabel !== undefined ? String(ownCfg.officialLabel) : String(b.cfg?.officialLabel ?? '');
           const cfgTgHost = readRawTelegramHostFromConfig(ctx.settings, b.id);
@@ -2537,6 +2560,37 @@ export function apply(ctx) {
     const safePlat = String(platform || '').replace(/[^a-z0-9]/gi, '').toLowerCase() || 'im';
     const safeSelf = String(selfId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32) || 'bot';
     return join(cwd, 'dshqqbot-im', `${safePlat}-${safeSelf}`);
+  }
+  /** Telegram Bot Token → 派生 satoriId（telegram:<botId>）；格式不符返回 '' */
+  function telegramSatoriIdOfToken(tok) {
+    const m = /^(\d{5,20}):[A-Za-z0-9_-]{20,}$/.exec(String(tok ?? '').trim());
+    return m ? `telegram:${m[1]}` : '';
+  }
+  /**
+   * 账号当前的有效官方身份：与运行时 src/index.ts resolveEffectiveOfficialSatoriId 同口径 ——
+   * Telegram 托管启用且 Token 合法时，以 Token 派生的 telegram:<botId> 为准（换 Token = 换 bot）；
+   * 否则回退已保存的 officialSatoriId（自有存储优先，patch 兜底）。
+   * 供 official-im/list、official-im/claim、/accounts、accounts/save 唯一性校验共用。
+   */
+  function effectiveOfficialSatoriIdFor(bot, ownIn) {
+    const cfg = (bot && bot.cfg) || {};
+    let own = ownIn;
+    if (!own) {
+      try { own = readOwnSettings(String(cfg.settingsNs || (bot && bot.id) || '')) || {}; } catch { own = {}; }
+    }
+    let hostTg = null;
+    try { hostTg = readRawTelegramHostFromConfig(ctx.settings, String(cfg.settingsNs || (bot && bot.id) || '')) || null; } catch { hostTg = null; }
+    const tg = Object.assign(
+      {},
+      hostTg || {},
+      (cfg.telegramHost && typeof cfg.telegramHost === 'object') ? cfg.telegramHost : {},
+      (own && own.telegramHost && typeof own.telegramHost === 'object') ? own.telegramHost : {},
+    );
+    if (tg.enabled === true) {
+      const derived = telegramSatoriIdOfToken(tg.botToken);
+      if (derived) return derived;
+    }
+    return String((own && own.officialSatoriId) || cfg.officialSatoriId || '').trim();
   }
   function resolveQqAppIdForCollision(raw) {
     const s = String(raw ?? '').trim();
@@ -2622,11 +2676,23 @@ export function apply(ctx) {
           }
         }
         if (inst.disabled) continue;
-        // 合并已有持久身份兜底：防省略 officialSatoriId / telegramHost 的部分提交绕过重复 ID 唯一性校验
+        // 按「本次提交值 → 自有设置 → 已有 patch 配置」优先级推导有效身份，防省略字段绕过重复官方 ID 校验
+        const existingPatchBot = (() => {
+          try { return (parsePatch().bots || []).find((b) => b.id === String(inst.id || '')) || null; } catch { return null; }
+        })();
+        const patchCfg0 = (existingPatchBot && existingPatchBot.cfg) || {};
         let persistedOwn = {};
-        try { persistedOwn = readOwnSettings(String(inst.settingsNs || inst.id)) || {}; } catch { persistedOwn = {}; }
-        const effTransport = inst.transport || persistedOwn.transport || 'qq';
-        const effSatoriId = String(inst.officialSatoriId || persistedOwn.officialSatoriId || '').trim();
+        try { persistedOwn = readOwnSettings(String(inst.settingsNs || patchCfg0.settingsNs || inst.id)) || {}; } catch { persistedOwn = {}; }
+        // Telegram 托管启用时 Token 派生 ID 才是运行时真实身份（换 Token = 换 bot），优先于可能尚未同步的 officialSatoriId
+        let mergedTgForId = {};
+        try { mergedTgForId = readRawTelegramHostFromConfig(ctx.settings, String(inst.settingsNs || patchCfg0.settingsNs || inst.id)) || {}; } catch { mergedTgForId = {}; }
+        mergedTgForId = Object.assign({}, mergedTgForId,
+          (patchCfg0.telegramHost && typeof patchCfg0.telegramHost === 'object') ? patchCfg0.telegramHost : {},
+          (persistedOwn.telegramHost && typeof persistedOwn.telegramHost === 'object') ? persistedOwn.telegramHost : {},
+          (inst.telegramHost && typeof inst.telegramHost === 'object') ? inst.telegramHost : {});
+        const derivedTgSid = mergedTgForId.enabled === true ? telegramSatoriIdOfToken(mergedTgForId.botToken) : '';
+        const effTransport = inst.transport || persistedOwn.transport || patchCfg0.transport || (derivedTgSid ? 'official-im' : 'qq');
+        const effSatoriId = String(derivedTgSid || inst.officialSatoriId || persistedOwn.officialSatoriId || patchCfg0.officialSatoriId || '').trim();
         const isOff = effTransport === 'official-im' || !!effSatoriId;
         if (isOff) {
           const sid = effSatoriId.toLowerCase();
@@ -2670,9 +2736,10 @@ export function apply(ctx) {
     const nsStr = body && typeof body.ns === 'string' ? body.ns.trim() : '';
     if (!nsStr) return writeJson(res, 400, { ok: false, error: '缺少账号 ns 参数' });
     if (!isKnownNs(nsStr)) return writeJson(res, 404, { ok: false, error: `账号 ${nsStr} 不存在` });
+    const targetNs = settingsNsFor(nsStr);
     try {
       const waiters = [];
-      try { ctx.emit('qqbot/force-reconnect', nsStr, waiters); } catch { /* ignore */ }
+      try { ctx.emit('qqbot/force-reconnect', targetNs, waiters); } catch { /* ignore */ }
       if (!waiters.length) {
         return writeJson(res, 200, {
           ok: false,
@@ -2690,11 +2757,17 @@ export function apply(ctx) {
       }
       const firstFulfilled = settled.find((x) => x.status === 'fulfilled');
       const r0 = firstFulfilled ? firstFulfilled.value : { ok: false, error: '重连回调异常' };
+      const isOk = Boolean(r0 && r0.ok);
+      const isOnline = Boolean(r0 && r0.online);
       return writeJson(res, 200, {
-        ok: Boolean(r0 && r0.ok),
+        ok: isOk,
         started: Boolean(r0 && r0.started),
+        online: isOnline,
+        pending: isOk && !isOnline,
         error: (r0 && r0.error) ? String(r0.error) : '',
-        message: r0 && r0.ok ? `实例 ${nsStr} 已重新连接` : ((r0 && r0.error) || `实例 ${nsStr} 连接失败`),
+        message: isOk
+          ? (isOnline ? `实例 ${nsStr} 已重新连接并上线` : `实例 ${nsStr} 已触发重连，正在后台建连中（请稍候观察状态灯）`)
+          : ((r0 && r0.error) || `实例 ${nsStr} 连接失败`),
       });
     } catch (e) {
       return writeJson(res, 500, { ok: false, error: String(e?.message ?? e) });
@@ -2721,9 +2794,10 @@ export function apply(ctx) {
       const nsStr = body && typeof body.ns === 'string' ? body.ns.trim() : '';
       let savedProxy = '';
       if (nsStr && isKnownNs(nsStr)) {
+        const targetNs = settingsNsFor(nsStr);
         try {
-          const own0 = readOwnSettings(nsStr);
-          savedProxy = String(own0?.telegramHost?.proxy || readRawTelegramHostFromConfig(ctx.settings, nsStr)?.proxy || '').trim();
+          const own0 = readOwnSettings(targetNs);
+          savedProxy = String(own0?.telegramHost?.proxy || readRawTelegramHostFromConfig(ctx.settings, targetNs)?.proxy || '').trim();
         } catch { /* ignore */ }
       }
       if (!proxyUrl && body?.useSaved === true) {
@@ -2758,8 +2832,9 @@ export function apply(ctx) {
         let own = {};
         try { own = readOwnSettings(String(b.cfg?.settingsNs || b.id)) || {}; } catch { own = {}; }
         const disabled = !!b.disabled || own.disabled === true;
-        const transport = (own.transport || b.cfg?.transport) === 'official-im' ? 'official-im' : 'qq';
-        const satoriId = String(own.officialSatoriId || b.cfg?.officialSatoriId || '').trim();
+        const satoriId = effectiveOfficialSatoriIdFor(b, own);
+        const tgHosted = !!(own.telegramHost && typeof own.telegramHost === 'object' && own.telegramHost.enabled === true);
+        const transport = ((own.transport || b.cfg?.transport) === 'official-im' || tgHosted) ? 'official-im' : 'qq';
         const appId = resolveQqAppIdForCollision(own.appId !== undefined && own.appId !== '' ? own.appId : b.cfg?.appId);
         if (transport === 'official-im' && satoriId) {
           claimedMap.set(satoriId, { ns: b.id, disabled });
@@ -2813,8 +2888,9 @@ export function apply(ctx) {
         let own = {};
         try { own = readOwnSettings(String(b.cfg?.settingsNs || b.id)) || {}; } catch { own = {}; }
         const disabled = !!b.disabled || own.disabled === true;
-        const transport = (own.transport || b.cfg?.transport) === 'official-im' ? 'official-im' : 'qq';
-        const curSid = String(own.officialSatoriId || b.cfg?.officialSatoriId || '').trim();
+        const curSid = effectiveOfficialSatoriIdFor(b, own);
+        const tgHosted = !!(own.telegramHost && typeof own.telegramHost === 'object' && own.telegramHost.enabled === true);
+        const transport = ((own.transport || b.cfg?.transport) === 'official-im' || tgHosted) ? 'official-im' : 'qq';
         const curAppId = resolveQqAppIdForCollision(own.appId !== undefined && own.appId !== '' ? own.appId : b.cfg?.appId);
         if (transport === 'official-im' && curSid === satoriId) {
           return writeJson(res, 409, { error: `该官方机器人已由账号 ${b.id} 认领${disabled ? '（当前已停用，可在账号页重新启用）' : ''}`, existingNs: b.id });
@@ -7504,27 +7580,42 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
     let bots = [];
     try { const parsed = parsePatch(); bots = (parsed && Array.isArray(parsed.bots)) ? parsed.bots : []; } catch { bots = []; }
 
-    // ①/② 找「属于这个工作区」的 bot（先按 cwd 精确匹配）
+    const mergedBotMeta = (b) => {
+      const cfg = (b && b.cfg) || {};
+      const key = yamlScalar(cfg.settingsNs) || yamlScalar(b && b.id) || '';
+      let own = {};
+      try { const o = key ? readOwnSettings(key) : null; if (o && typeof o === 'object') own = o; } catch { own = {}; }
+      const ownHas = (k) => Object.prototype.hasOwnProperty.call(own, k);
+      const cw = ownHas('cwd') ? String(own.cwd ?? '').trim() : yamlScalar(cfg.cwd);
+      const disabled = Boolean((b && b.disabled) || own.disabled === true);
+      const explicitDr = ownHas('dataRoot') ? String(own.dataRoot ?? '').trim() : yamlScalar(cfg.dataRoot);
+      return { cw, disabled, explicitDr };
+    };
+
+    // ①/② 找「属于这个工作区」的 bot（按合并自有存储后的 cwd 精确匹配，启用实例优先，统一复用 effectiveRootOf 兼容 official-im 隔离目录）
     if (hint) {
       const target = norm(hint);
-      for (const b of bots) {
-        const cfg = (b && b.cfg) || {};
-        const bcwd = norm(cfg.cwd);
+      const ordered = [
+        ...bots.filter((b) => !mergedBotMeta(b).disabled),
+        ...bots.filter((b) => mergedBotMeta(b).disabled),
+      ];
+      for (const b of ordered) {
+        const meta = mergedBotMeta(b);
+        const bcwd = norm(meta.cw);
         if (!bcwd || bcwd !== target) continue;
-        if (cfg.dataRoot) return { dataRoot: String(cfg.dataRoot), source: 'bot.dataRoot' };
-        return { dataRoot: join(absCwd(cfg.cwd) || String(cfg.cwd), 'dshqqbot'), source: 'bot.cwd' };
+        const dr = effectiveRootOf(b);
+        if (dr) return { dataRoot: dr, source: meta.explicitDr ? 'bot.dataRoot' : 'bot.cwd' };
       }
     }
 
     // ③ 传入的 cwd（该工作区没绑 bot 时，扩展目录仍在它自己的 dshqqbot 下）
     if (hint) return { dataRoot: join(absCwd(hint) || hint, 'dshqqbot'), source: 'workspace' };
 
-    // ④ 兜底：老的推断
+    // ④ 兜底：首个未禁用 bot 的有效数据根
     for (const b of bots) {
-      const cfg = (b && b.cfg) || {};
-      if (b && b.disabled) continue;
-      if (cfg.dataRoot) return { dataRoot: String(cfg.dataRoot), source: 'default.bot' };
-      if (cfg.cwd) return { dataRoot: join(String(cfg.cwd), 'dshqqbot'), source: 'default.bot' };
+      if (mergedBotMeta(b).disabled) continue;
+      const dr = effectiveRootOf(b);
+      if (dr) return { dataRoot: dr, source: 'default.bot' };
     }
     return { dataRoot: resolveContextlessDataRoot(), source: 'default' };
   }

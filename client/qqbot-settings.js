@@ -4090,6 +4090,22 @@ window.__ModuleLoader__.load({
           })
         }
       }
+      function refreshOnlineStatesOnly() {
+        // 仅按账号 id 刷新在线圆点，绝不整表替换 insts 冲掉用户未保存草稿或新建账号
+        fetch(API_ACCOUNTS).then(function (r) { return r.json() }).then(function (a) {
+          if (!a || !Array.isArray(a.instances)) return
+          var byId = {}
+          a.instances.forEach(function (x) { if (x && x.id) byId[x.id] = !!x.online })
+          setInsts(function (prev) {
+            if (!Array.isArray(prev)) return prev
+            return prev.map(function (x) {
+              if (!x || !x.id || !Object.prototype.hasOwnProperty.call(byId, x.id)) return x
+              if (!!x.online === byId[x.id]) return x
+              return Object.assign({}, x, { online: byId[x.id] })
+            })
+          })
+        }).catch(function () {})
+      }
       function reconnectInst(inst) {
         if (!inst || !inst.id) return
         var nsKey = inst.ns || inst.id
@@ -4101,11 +4117,11 @@ window.__ModuleLoader__.load({
         }).then(function (r) { return r.json() }).then(function (d) {
           setReconnBusy(function (m) { var n = Object.assign({}, m); delete n[inst.id]; return n })
           if (d && d.ok) {
-            setMsg('✅ ' + (d.message || (inst.id + ' 已重新连接')))
-            setTimeout(function () { load(true) }, 1200)
+            setMsg((d.pending ? '⏳ ' : '✅ ') + (d.message || (inst.id + ' 已触发重连')))
+            setTimeout(refreshOnlineStatesOnly, 1200)
           } else {
             setMsg('⚠️ ' + ((d && (d.error || d.message)) || (inst.id + ' 连接失败')))
-            setTimeout(function () { load(true) }, 800)
+            setTimeout(refreshOnlineStatesOnly, 800)
           }
         }).catch(function (e) {
           setReconnBusy(function (m) { var n = Object.assign({}, m); delete n[inst.id]; return n })

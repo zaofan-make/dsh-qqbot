@@ -545,6 +545,34 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
     });
   } catch { /* ignore */ }
   let lastStartError = '';
+  // Telegram 托管接管失败（旧账号仍 lingering / 仍在摘除中）时的后台有限重试：
+  // 旧连接补清完成后自动重新接管，不必等主人手动重连或重启宿主。
+  let officialRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  let officialRetryCount = 0;
+  const clearOfficialRetry = (): void => {
+    if (officialRetryTimer) { clearTimeout(officialRetryTimer); officialRetryTimer = undefined; }
+    officialRetryCount = 0;
+  };
+  const scheduleOfficialRetry = (): void => {
+    if (officialRetryTimer || instanceDisposed) return;
+    const retryDelays = [2000, 4000, 8000, 15000, 30000];
+    if (officialRetryCount >= retryDelays.length) {
+      logger.warn?.(`实例 ${ns}: 接管重试次数已用尽，请手动重连或重启宿主`);
+      return;
+    }
+    const delay = retryDelays[officialRetryCount];
+    officialRetryCount += 1;
+    officialRetryTimer = setTimeout(() => {
+      officialRetryTimer = undefined;
+      void runInLifecycle(async () => {
+        if (instanceDisposed) return;
+        if (gatewayStarted) { officialRetryCount = 0; return; }
+        logger.info(`实例 ${ns}: 重试接管 Telegram 托管（第 ${officialRetryCount} 次）…`);
+        await tryStartGateway();
+      });
+    }, delay);
+    try { (officialRetryTimer as unknown as { unref?: () => void }).unref?.(); } catch { /* ignore */ }
+  };
   const tryStartGateway = async (): Promise<void> => {
     if (instanceDisposed || gatewayStarted) return;
     lastStartError = '';
@@ -584,6 +612,7 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
           // 严格等待官方 Telegram MTProto 断开并摘出 root.bots，防止热重连时双连互踢
           await tgH?.dispose();
         };
+        clearOfficialRetry();
         // ★ 启动预热本官方 IM 实例的最近已知会话（与 QQ 实例同口径，避免重启后宿主界面直发报「未找到当前 IM 会话」）
         scheduleWarmup();
       } catch (err) {
@@ -593,6 +622,10 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
         gatewayStarted = false;
         lastStartError = err instanceof Error ? err.message : String(err);
         logger.warn?.(`实例 ${ns}: 官方 IM 实例启动失败: ${lastStartError}`);
+        // 旧账号卸载 lingering 时接管会被拒；等后台补清完成后自动重试接管（有限次数）
+        if (/已拒绝重复挂载|仍在退出中|已中止本次重挂载|已拒绝重复/.test(lastStartError)) {
+          scheduleOfficialRetry();
+        }
       }
       return;
     }
@@ -680,15 +713,15 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
     (ctx as unknown as {
       on: (
         ev: string,
-        fn: (targetNs?: string, waiters?: Array<Promise<{ ns: string; ok: boolean; started: boolean; error?: string }>>) => void,
+        fn: (targetNs?: string, waiters?: Array<Promise<{ ns: string; ok: boolean; started: boolean; online?: boolean; error?: string }>>) => void,
       ) => void;
-    }).on('qqbot/force-reconnect', (targetNs?: string, waiters?: Array<Promise<{ ns: string; ok: boolean; started: boolean; error?: string }>>) => {
+    }).on('qqbot/force-reconnect', (targetNs?: string, waiters?: Array<Promise<{ ns: string; ok: boolean; started: boolean; online?: boolean; error?: string }>>) => {
       if (targetNs && targetNs !== ns) return;
-      const task = (async (): Promise<{ ns: string; ok: boolean; started: boolean; error?: string }> => {
-        let out: { ns: string; ok: boolean; started: boolean; error?: string } = { ns, ok: false, started: false };
+      const task = (async (): Promise<{ ns: string; ok: boolean; started: boolean; online?: boolean; error?: string }> => {
+        let out: { ns: string; ok: boolean; started: boolean; online?: boolean; error?: string } = { ns, ok: false, started: false, online: false };
         await runInLifecycle(async () => {
           if (instanceDisposed) {
-            out = { ns, ok: false, started: false, error: '实例已卸载' };
+            out = { ns, ok: false, started: false, online: false, error: '实例已卸载' };
             return;
           }
           const next = readOwnSettings();
@@ -701,7 +734,7 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
               gatewayDispose = undefined;
               gatewayStarted = false;
             }
-            out = { ns, ok: false, started: false, error: '该账号当前已停用，请先勾选「启用」并保存' };
+            out = { ns, ok: false, started: false, online: false, error: '该账号当前已停用，请先勾选「启用」并保存' };
             return;
           }
           logger.info(`实例 ${ns}: 收到手动连接/重连指令 → 先拆旧再拉起网关…`);
@@ -713,14 +746,20 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
             gatewayStarted = false;
           }
           await tryStartGateway();
+          let onlineNow = false;
+          try {
+            const reg = await import('./features/session-registry.js');
+            onlineNow = typeof reg.isBotOnline === 'function' ? reg.isBotOnline(ns) : false;
+          } catch { onlineNow = false; }
           out = {
             ns,
             ok: gatewayStarted,
             started: gatewayStarted,
+            online: onlineNow,
             ...(lastStartError ? { error: lastStartError } : {}),
           };
         }).catch((e) => {
-          out = { ns, ok: false, started: false, error: e instanceof Error ? e.message : String(e) };
+          out = { ns, ok: false, started: false, online: false, error: e instanceof Error ? e.message : String(e) };
         });
         return out;
       })();
