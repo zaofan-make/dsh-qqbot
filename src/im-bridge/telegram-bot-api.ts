@@ -818,7 +818,7 @@ function buildTextMode(imCore: LoadedImCoreModule, cbStore: BotApiCallbackStore,
     .register('audio', mediaHandler('audio'))
     .register('file', mediaHandler('document'))
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    .register('button', (el: any, ctx: any) => [makeButtonNode(el, ctx)])
+    .register('button', (el: any, ctx: any) => [makeButtonNode(el, ctx)], { variants: ['action', 'link', 'inline'] })
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     .register('button-group', (el: any, ctx: any) => {
       const rowKey = ctx.stableId(el);
@@ -917,7 +917,16 @@ function buildTextMode(imCore: LoadedImCoreModule, cbStore: BotApiCallbackStore,
       }
       return drafts;
     },
-    serialize(draft: Draft): BotApiPayload {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    serialize(msg: { draft?: Draft; resolved?: Map<unknown, { key?: string; extra?: { data?: Buffer; filename?: string; mime?: string } }> } | Draft): BotApiPayload {
+      // im-core RenderEngine 传入 { draft, resolved }；同时兼容直接传 Draft 的单测调用
+      const isEnvelope = Boolean(msg && typeof msg === 'object' && 'draft' in msg && msg.draft);
+      const draft: Draft = isEnvelope
+        ? (msg as { draft: Draft }).draft
+        : (msg as Draft);
+      const resolvedMap = isEnvelope
+        ? (msg as { resolved?: Map<unknown, { key?: string; extra?: { data?: Buffer; filename?: string; mime?: string } }> }).resolved
+        : undefined;
       const kb: BotApiButton[][] | undefined = draft.keyboard?.map((row) =>
         row.map((btn) =>
           btn.url
@@ -926,33 +935,41 @@ function buildTextMode(imCore: LoadedImCoreModule, cbStore: BotApiCallbackStore,
         ),
       );
       if (draft.kind === 'media' && draft.media) {
-        // im-core prepare() 会把 ResourceRef 解析为 upload() 返回的 ResolvedResource（我们直接放 { data, url, filename, mime }）
-        const resolved = draft.media.ref as {
+        // im-core prepare() 会把 ResourceRef 解析为 upload() 返回的 { key, extra: { data, filename, mime } } 并存入 msg.resolved Map
+        const hit = resolvedMap?.get(draft.media.ref);
+        const extra = hit?.extra;
+        const refFallback = draft.media.ref as {
+          src?: string;
           id?: string;
           data?: Buffer;
           url?: string;
           filename?: string;
           mime?: string;
         } | undefined;
+        const dataBuf = extra?.data ?? refFallback?.data;
+        const urlVal = !dataBuf
+          ? (refFallback?.url || (typeof refFallback?.src === 'string' && /^https?:\/\//i.test(refFallback.src) ? refFallback.src : undefined))
+          : undefined;
+        const fileIdVal = !dataBuf && !urlVal ? (refFallback?.id) : undefined;
         return {
           kind: 'media',
           media: {
             kind: draft.media.mediaKind,
-            ...(resolved?.data ? { data: resolved.data } : {}),
-            ...(resolved?.url ? { url: resolved.url } : {}),
-            ...(resolved?.id && !resolved.data && !resolved.url ? { fileId: resolved.id } : {}),
-            filename: resolved?.filename || draft.media.filename,
-            mime: resolved?.mime || draft.media.mime,
+            ...(dataBuf ? { data: dataBuf } : {}),
+            ...(urlVal ? { url: urlVal } : {}),
+            ...(fileIdVal ? { fileId: fileIdVal } : {}),
+            filename: extra?.filename || draft.media.filename || refFallback?.filename,
+            mime: extra?.mime || draft.media.mime || refFallback?.mime,
           },
-          caption: draft.text,
-          captionEntities: draft.entities,
+          caption: draft.text ?? '',
+          captionEntities: Array.isArray(draft.entities) ? draft.entities : [],
           ...(kb && kb.length > 0 ? { keyboard: kb } : {}),
         };
       }
       return {
         kind: 'text',
-        text: draft.text,
-        entities: draft.entities,
+        text: draft.text ?? '',
+        entities: Array.isArray(draft.entities) ? draft.entities : [],
         ...(kb && kb.length > 0 ? { keyboard: kb } : {}),
       };
     },
@@ -1054,21 +1071,31 @@ export function createBotApiTelegramAdapterClass(
     }
 
     async upload(
-      ref: { url?: string; data?: Uint8Array | ArrayBuffer; filename?: string; mime?: string },
+      ref: { src?: string; url?: string; kind?: string; meta?: { name?: string; mime?: string }; filename?: string; mime?: string },
       _scope: string,
-      prepareCtx: { fetch: (r: unknown) => Promise<{ data: Uint8Array; filename?: string; mime?: string }> },
-    ): Promise<Record<string, unknown>> {
-      // 若为外部公网 HTTP URL 且非本地文件，也可直接先由 im-core fetch 成 Buffer 以支持本地代理稳定上传
-      const fetched = await prepareCtx.fetch(ref);
+      prepareCtx: {
+        fetch: (src: string, signal?: AbortSignal) => Promise<{ data: Uint8Array; name?: string; filename?: string; mime?: string }>;
+        signal?: AbortSignal;
+      },
+    ): Promise<{ key: string; extra: { data: Buffer; filename: string; mime?: string } }> {
+      // 对齐官方 im-core prepareCtx.fetch(ref.src, ctx.signal) 与 { key, extra } 返回契约
+      const src = String(ref.src || ref.url || '');
+      if (!src) {
+        throw new PlatformError('invalid', 'telegram-bot-api: resource ref is missing src', { published: 'no' });
+      }
+      const fetched = await prepareCtx.fetch(src, prepareCtx.signal);
       const buf = Buffer.from(fetched.data.buffer, fetched.data.byteOffset, fetched.data.byteLength);
+      if (!buf.length) {
+        throw new PlatformError('invalid', `telegram-bot-api: resource ${src} is empty`, { published: 'no' });
+      }
       if (buf.length > MAX_UPLOAD_BYTES) {
         throw new PlatformError('invalid', `telegram-bot-api: upload exceeds 50MB limit (${buf.length}B)`, { published: 'no' });
       }
+      const filename = ref.meta?.name || fetched.name || fetched.filename || ref.filename || 'file.bin';
+      const mime = ref.meta?.mime || fetched.mime || ref.mime;
       return {
-        id: `buf:${buf.length}:${Date.now()}`,
-        data: buf,
-        filename: fetched.filename || ref.filename || 'file.bin',
-        mime: fetched.mime || ref.mime,
+        key: `buf:${buf.length}:${Date.now()}`,
+        extra: { data: buf, filename, ...(mime ? { mime } : {}) },
       };
     }
 

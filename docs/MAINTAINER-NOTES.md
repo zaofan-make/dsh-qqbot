@@ -6466,7 +6466,7 @@ getAll(scope) {
 | 升级 DSH `0.4.0` 后自定义预设全部标红 `workflow-ptc / tool-workflow / tool-ralph: never started` | 0.4.0 已移除 workflow/ralph 组件；清理 `cordis.patch.yml` 对应预设里的 `isolate: workflowEngine: true` 及这 3 个退役插件条目后重启 |
 | `my.telegram.org/apps` 报 `Too many attempts` 申请不到 `api_id` | Telegram 账号默认使用 `mode: 'bot-api'`（免 `api_id`/`api_hash`），只需 BotFather Token + 单实例代理即可完整运行；仅需 2GB 超大文件时再切 `mtproto` |
 | Telegram Bot API 持续报 `409 Conflict` 或收不到消息 | 检查同 Token 是否在其他进程长轮询，或远端残留旧 Webhook（本插件仅只读 `getWebhookInfo()` 打警告，绝不自动 `deleteWebhook`）；同时核对 `im.sources.list()` 是否存在管理员受限源 |
-| Telegram 账号在设置页保存成功（`cordis.patch.yml` 已写入）但列表看不到 | 确认实例 ID 命中 `settings-host.js` 的 `isBotHead` 规则（`/^- id:\s*['"]?(im-(?:qqbot|tg)(?:$|[-_]))/`；前端新建默认前缀 `im-qqbot-tg`） |
+| Telegram 账号在设置页保存成功（`cordis.patch.yml` 已写入）但列表看不到 | 确认实例 ID 命中 `settings-host.js` 的 `BOT_ID_RE` 规则（支持 `im-qqbot*` 与历史 `im-tg*` 前缀；前端新建默认前缀 `im-qqbot-tg`） |
 | Telegram 代理测试失败或启动连不上 | 检查账号级代理协议（仅支持 `http://` / `socks5://` / `socks5h://` / `socks://`）与本地代理端口；Bot API 模式会走端到端 TLS 探测 `api.telegram.org:443`，MTProto 模式探测固定 DC2 `149.154.167.50:443` |
 
 ---

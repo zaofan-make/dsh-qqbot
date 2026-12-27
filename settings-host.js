@@ -11,6 +11,8 @@ import { createRequire } from 'node:module';   // 懒加载 zlib（zstd 是 Node
 import { spawn, execFile } from 'node:child_process';
 import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
+/** 合法机器人实例 ID 前缀（主 im-qqbot* + 历史 im-tg* 均识别；置于模块顶层避免首次 parsePatch TDZ） */
+const BOT_ID_RE = /^im-(?:qqbot|tg)(-|$)/;
 import { getStickerStore } from '@zaofan/dsh-qqbot/sticker-store';
 import { getScheduleStore, findScheduleStoreByNs } from '@zaofan/dsh-qqbot/schedule-store';
 import {
@@ -656,7 +658,15 @@ function writeOwnSettings(ns, obj) {
   }
   try { mkdirSync(ownSettingsDir(ns), { recursive: true }); } catch { /* ignore */ }
   try { if (existsSync(p)) writeFileSync(p + '.bak-' + Date.now(), readFileSync(p)); } catch { /* 备份失败不阻塞 */ }
-  writeFileSync(p, JSON.stringify(obj, null, 2), 'utf8');
+  // 原子写盘（先写同目录临时文件再 rename 替换），避免部分写入失败破坏原文件
+  const tmpFile = `${p}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
+  try {
+    writeFileSync(tmpFile, JSON.stringify(obj, null, 2), 'utf8');
+    renameSync(tmpFile, p);
+  } catch (writeErr) {
+    try { if (existsSync(tmpFile)) rmSync(tmpFile, { force: true }); } catch { /* ignore */ }
+    throw writeErr;
+  }
   // ★ Batch 3.5：写盘后主动失效读取缓存 —— Windows 上同毫秒同字节的改写会让 `mtimeMs:size`
   //   指纹撞车（缓存以为没变，继续返回旧值），主动清掉最稳。
   try { ownSettingsCache.delete(ownCacheKeyOf(ns)); } catch { /* ignore */ }
@@ -1918,8 +1928,6 @@ export function apply(ctx) {
   function ysec(v) { const s = String(v ?? ''); return /^[A-Za-z0-9+/=_\-]+$/.test(s) ? s : yq(s) }
   /** 顶层块行判断(0 缩进以 "- " 开头) */
   function isTopLine(l) { return /^-\s/.test(l) }
-  /** 合法机器人实例 ID 前缀（主 im-qqbot* + 历史 im-tg* 均识别） */
-  const BOT_ID_RE = /^im-(?:qqbot|tg)(-|$)/;
   /** 块头是 im-qqbot（含历史 im-tg）实例? */
   // ⚠️ 取值后必须 unq()：文件里可能是 `- id: '1'`（自动加过引号），带引号会让 BOT_ID_RE 判不出来
   function isBotHead(l) { const m = /^-\s*id:\s*(\S+)\s*$/.exec(l.trim()); return m ? BOT_ID_RE.test(unq(m[1])) : false }
@@ -1958,41 +1966,39 @@ export function apply(ctx) {
         bots.push({ id, start, end: j, ins: false, cfg, disabled, headLine: start });
         i = j;
       } else if (isTopLine(t) && /^\s*-\s*insert:\s*$/.test(t)) {
-        // insert 形态: 找其下 4 空格 `- id: im-qqbot*`
+        // insert 形态: 扫描其下全部 4 空格 `- id: <botId>` 条目，并在下一个同级 `- id:` 处精确截断块边界（绝不吞并同 insert 下相邻的非机器人插件）
         const insStart = i;
         let k = i + 1;
-        let found = null;
-        while (k < lines.length && (lines[k].trim() === '' || /^\s/.test(lines[k]) && !/^-\s/.test(lines[k]) || /^\s{2,}/.test(lines[k]))) {
-          // 在 insert 列表内(行以空白开头或为列表项), 找 4 空格 "- id:"
+        while (k < lines.length && (lines[k].trim() === '' || (/^\s/.test(lines[k]) && !isTopLine(lines[k])))) {
           const c = lines[k];
           const m4 = /^\s{4}-\s*id:\s*(\S+)\s*$/.exec(c);
-          if (m4 && BOT_ID_RE.test(unq(m4[1]))) { found = { line: k, id: unq(m4[1]) }; break; }
-          if (/^-\s/.test(c) && !/^\s/.test(c)) break; // 下一个顶层条目
-          if (c.trim() !== '' && !/^\s/.test(c) && !/^-\s/.test(c)) break;
+          if (m4 && BOT_ID_RE.test(unq(m4[1]))) {
+            const id = unq(m4[1]);
+            const headLine = k;
+            let j = k + 1;
+            const cfg = {};
+            let disabled = false;
+            let inCfg = false;
+            while (
+              j < lines.length
+              && (lines[j].trim() === '' || (/^\s{2,}/.test(lines[j]) && !isTopLine(lines[j]) && !/^\s{4}-\s*id:\s*/.test(lines[j])))
+            ) {
+              const lc = lines[j];
+              if (/^\s{6}config:\s*$/.test(lc)) inCfg = true;
+              else if (/^\s{6}disabled:\s*true\s*$/.test(lc)) disabled = true;
+              else if (inCfg && /^\s{8}(\S[^:]*):\s*(.*)$/.test(lc)) {
+                const km = /^\s{8}(\S[^:]*):\s*(.*)$/.exec(lc);
+                cfg[km[1]] = km[2].trim().replace(/^'|'$/g, '').replace(/''/g, "'");
+              }
+              j += 1;
+            }
+            bots.push({ id, start: insStart, end: j, ins: true, cfg, disabled, headLine });
+            k = j;
+            continue;
+          }
           k += 1;
         }
-        if (found) {
-          const id = found.id;
-          let j = found.line + 1;
-          const cfg = {};
-          let disabled = false;
-          let inCfg = false;
-          while (j < lines.length && (lines[j].trim() === '' || /^\s{2,}/.test(lines[j]) && !isTopLine(lines[j]))) {
-            const c = lines[j];
-            if (/^\s{6}config:\s*$/.test(c)) inCfg = true;
-            else if (/^\s{6}disabled:\s*true\s*$/.test(c)) disabled = true;
-            else if (inCfg && /^\s{8}(\S[^:]*):\s*(.*)$/.test(c)) {
-              const km = /^\s{8}(\S[^:]*):\s*(.*)$/.exec(c);
-              cfg[km[1]] = km[2].trim().replace(/^'|'$/g, '').replace(/''/g, "'");
-            }
-            if (isTopLine(lines[j])) break;
-            j += 1;
-          }
-          bots.push({ id, start: insStart, end: j, ins: true, cfg, disabled, headLine: found.line });
-          i = j;
-        } else {
-          i += 1;
-        }
+        i = k;
       } else {
         i += 1;
       }
@@ -2319,10 +2325,17 @@ export function apply(ctx) {
       const nsKey = String(inst.settingsNs || inst.id);
       let snap = null;
       if (!ownSnapshots.has(nsKey)) {
-        try {
-          const p = ownSettingsPath(nsKey);
-          snap = existsSync(p) ? { existed: true, raw: readFileSync(p, 'utf8') } : { existed: false, raw: '' };
-        } catch { snap = { existed: false, raw: '' }; }
+        const p = ownSettingsPath(nsKey);
+        if (existsSync(p)) {
+          try {
+            snap = { existed: true, raw: readFileSync(p, 'utf8') };
+          } catch (snapErr) {
+            rollbackOwnSettings();
+            return { ok: false, error: `读取账号 ${nsKey} 原有设置快照失败（已中止写入以保护原文件）: ${snapErr?.message ?? snapErr}` };
+          }
+        } else {
+          snap = { existed: false, raw: '' };
+        }
       }
       const cur = readOwnSettings(nsKey);
       let sec = String(inst.appSecret ?? '');
@@ -2397,26 +2410,33 @@ export function apply(ctx) {
     return { ok: true, file: PATCH_FILE, needRestart: true, _changedEntries: changedEntries };
   }
 
-  /** 按停用→等拆旧完成→启用的顺序通知各实例热重载，避免同次保存停旧启新接管同 bot 时撞锁 */
+  /** 按停用→等拆旧完成→启用的顺序通知各实例热重载；即使拆旧超过 5s，启用方也严格挂在拆旧完成之后触发，防抢跑撞锁 */
   async function notifySettingsChangedOrdered(changedEntries) {
     if (!Array.isArray(changedEntries) || !changedEntries.length) return;
     const disabledList = changedEntries.filter((x) => x && x.disabled);
     const enabledList = changedEntries.filter((x) => x && !x.disabled);
+    const emitEnabled = () => {
+      for (const item of enabledList) {
+        try { ctx.emit('qqbot/settings-changed', item.nsKey); } catch { /* ignore */ }
+      }
+    };
     if (disabledList.length) {
       const teardownWaiters = [];
       for (const item of disabledList) {
         try { ctx.emit('qqbot/settings-changed', item.nsKey, teardownWaiters); } catch { /* ignore */ }
       }
       if (teardownWaiters.length) {
+        const chained = Promise.allSettled(teardownWaiters).then(() => {
+          emitEnabled();
+        });
         await Promise.race([
-          Promise.allSettled(teardownWaiters),
+          chained,
           new Promise((r) => setTimeout(r, 5000)),
         ]);
+        return;
       }
     }
-    for (const item of enabledList) {
-      try { ctx.emit('qqbot/settings-changed', item.nsKey); } catch { /* ignore */ }
-    }
+    emitEnabled();
   }
 
 
@@ -2602,9 +2622,14 @@ export function apply(ctx) {
           }
         }
         if (inst.disabled) continue;
-        const isOff = inst.transport === 'official-im' || !!inst.officialSatoriId;
+        // 合并已有持久身份兜底：防省略 officialSatoriId / telegramHost 的部分提交绕过重复 ID 唯一性校验
+        let persistedOwn = {};
+        try { persistedOwn = readOwnSettings(String(inst.settingsNs || inst.id)) || {}; } catch { persistedOwn = {}; }
+        const effTransport = inst.transport || persistedOwn.transport || 'qq';
+        const effSatoriId = String(inst.officialSatoriId || persistedOwn.officialSatoriId || '').trim();
+        const isOff = effTransport === 'official-im' || !!effSatoriId;
         if (isOff) {
-          const sid = String(inst.officialSatoriId || '').trim().toLowerCase();
+          const sid = effSatoriId.toLowerCase();
           if (sid) {
             const dup = enabledOfficialSatoriIds.get(sid);
             if (dup && dup !== String(inst.id || '')) {
