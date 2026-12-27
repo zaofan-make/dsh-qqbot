@@ -1,3 +1,22 @@
+## 2.1.3 (2026-12-27)
+
+### 官方 Telegram 双模式接入（Bot API 免 `api_id` + 官方 MTProto）、单实例代理与账号手动重连（PR #178）
+
+- **官方 Telegram 双模式零侵入托管（`src/im-bridge/telegram-bot-api.ts` + `telegram-host.ts`）**：
+  - **`mode: 'bot-api'`（默认推荐 · 免 `api_id`/`api_hash`）**：仅需 `@BotFather` 签发的 `botToken` 与宿主内置 `@deepseek-ai/cordis-plugin-im-core` 即可零额外依赖上线（彻底解决国内访问 `my.telegram.org/apps` 触发 `Too many attempts` 无法申请 `api_id` 的痛点）；完整支持原生 UTF-16 `entities` 富文本、内联键盘与 Toast 回调、卡片原地刷新（`/preset`、`/model`、审批/提问/扩展卡片）、论坛话题（`message_thread_id`）、表情回应（`message_reaction`）、350ms 相册聚合（断开自动冲刷）与 `/file/:fileId` 安全媒体拉取（`nosniff` + `attachment` + 主动 MIME 降级）；仅只读 `getWebhookInfo()` 告警绝不静默删外部 Webhook，`pollLoop()` 支持启动 `getMe()` 超时自愈；
+  - **`mode: 'mtproto'`（官方 MTProto · 需 `api_id`/`api_hash`）**：按需纯 ESM 动态加载 `@deepseek-ai/dsh-im-telegram-store` 与 `@deepseek-ai/cordis-plugin-im-adapter-telegram`（零硬依赖、零 Fork），支持最高 2GB 大文件与根级 `telegram-store` 常驻单例；
+  - **统一接入 `im-bridge` 全管线**：自动按 `dshqqbot-im/telegram-<botId>` 隔离数据根，完整享有独立会话、表情包图库、小传记忆、好感度、价值评分、定时任务、防抖冷却、扩展生态与 `/cmd@botusername` 精准归属校验。
+- **单实例独立代理与抗抖动自动重试（`src/im-bridge/telegram-proxy.ts`）**：
+  - 零第三方依赖实现无状态 HTTP CONNECT 与 SOCKS5（`http://` / `socks5://` / `socks5h://` / `socks://`）隧道及代理 HTTPS 客户端，支持 IPv6、粘包 `unshift` 回推、凭据解码与报错 `bot<TOKEN>` 自动脱敏；
+  - 新增 SSRF 安全的单实例代理连通性测试接口（目标写死 `api.telegram.org:443` 端到端 TLS 或 Telegram DC2 `149.154.167.50:443`）；
+  - 代理建连与 TLS 握手阶段失败（尚未向远端发出任何 HTTP 报文字节）透传 `beforeRequestSent` 标记，底层自动安全重试最多 3 次并归类为 `published: 'no'`，平滑吸收国内代理偶发 `ECONNRESET` 抖动且零双发风险。
+- **Web 设置面板与生命周期增强（`settings-host.js` + `client/qqbot-settings.js` + `src/index.ts`）**：
+  - 账号管理页新增一键「✈️ 添加官方 Telegram 机器人」、双模式切换、单账号代理配置与行内「🔌 测试代理」自测；
+  - 所有已启用账号新增 **「🔌 连接 / 🔄 重连」** 按钮（`POST /api/qqbot-settings/accounts/reconnect`），免重启 DSH 现场重读配置重连并仅刷新在线圆点不冲未保存草稿；
+  - 修复「QQ 扩展功能」面板 `resolveDataRootForWorkspace()` / `effectiveRootOf()` 对官方 IM 账号的隔离数据根识别（统一对齐 `dshqqbot-im/<platform>-<selfId>`）；
+  - 补齐 `botToken`/`apiHash`/代理密码全程脱敏回显与回填、`writeOwnSettings()` 原子替换落盘与失败回滚、`notifySettingsChangedOrdered()` 停旧等拆完再启新与后台接管重试、以及多实例 `- insert:` 块边界精确更新与删除保护。
+
+---
 ## 2.1.2 (2026-12-26)
 
 ### 兼容 `dsh-v0.4.0-alpha.2` 永久删除会话契约与生命周期释放（PR #177）
