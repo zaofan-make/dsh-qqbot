@@ -15,6 +15,11 @@ import {
   type ImMessageEventLike,
   type ImServiceLike,
 } from './index.js';
+import {
+  ensureRootTelegramStore,
+  isCordisFiberDisposed,
+  mountCordisPlugin,
+} from './telegram-host.js';
 
 function createLogger(): Logger {
   return {
@@ -350,5 +355,222 @@ describe('Telegram official IM bridge adaptations', () => {
     expect(handle.satoriId).toBe('telegram:1234567890');
     expect(handle.proxyDisplay).toBe('http://127.0.0.1:29290');
     await handle.dispose();
+  });
+
+  it('mountCordisPlugin prefers Cordis 0.4.1+ ctx.use() and falls back to legacy ctx.plugin()', () => {
+    const useFn = vi.fn(() => ({ isDisposed: false }));
+    const pluginFn = vi.fn(() => ({ disposed: false }));
+    const fakePlugin = { name: 'demo' };
+
+    // 1. Both exist → prefers ctx.use()
+    const f1 = mountCordisPlugin({ use: useFn, plugin: pluginFn }, fakePlugin, { a: 1 }, 'missing');
+    expect(useFn).toHaveBeenCalledWith(fakePlugin, { a: 1 });
+    expect(pluginFn).not.toHaveBeenCalled();
+    expect(isCordisFiberDisposed(f1)).toBe(false);
+
+    // 2. Only legacy ctx.plugin() exists → falls back cleanly
+    const f2 = mountCordisPlugin({ plugin: pluginFn }, fakePlugin, { b: 2 }, 'missing');
+    expect(pluginFn).toHaveBeenCalledWith(fakePlugin, { b: 2 });
+    expect(isCordisFiberDisposed(f2)).toBe(false);
+
+    // 3. Neither exists → throws descriptive error
+    expect(() => mountCordisPlugin({}, fakePlugin, {}, 'no mount method')).toThrow('no mount method');
+
+    // 4. isCordisFiberDisposed recognizes both isDisposed (0.4.1+) and disposed (legacy)
+    expect(isCordisFiberDisposed({ isDisposed: true })).toBe(true);
+    expect(isCordisFiberDisposed({ disposed: true })).toBe(true);
+    expect(isCordisFiberDisposed(undefined)).toBe(false);
+  });
+
+  it('ensureRootTelegramStore uses ctx.use(), fast-fails on PromiseLike<Fiber> rejection and retries cleanly', async () => {
+    const logger = createLogger();
+    let storeSvc: unknown;
+    const failedDispose = vi.fn(async () => {});
+    let callCount = 0;
+
+    const fakeRoot = {
+      get: (name: string) => (name === 'telegram-store' ? storeSvc : undefined),
+      use: vi.fn(() => {
+        callCount += 1;
+        if (callCount === 1) {
+          // 第一次模拟 Cordis 0.4.1+ PromiseLike<Fiber> 启动抛错
+          return {
+            isDisposed: false,
+            dispose: failedDispose,
+            then: (_onFulfilled: unknown, onRejected?: (err: unknown) => unknown) =>
+              Promise.reject(new Error('store init boom')).then(undefined, onRejected),
+          };
+        }
+        // 第二次成功挂载并提供 telegram-store 服务
+        storeSvc = { ok: true };
+        return {
+          isDisposed: false,
+          dispose: vi.fn(async () => {}),
+          then: (onFulfilled?: (v: unknown) => unknown) => Promise.resolve(undefined).then(onFulfilled),
+        };
+      }),
+    };
+
+    const loadStore = vi.fn(async () => ({ name: 'fake-store' }));
+
+    // 第一次快速失败并清理残留 fiber + 释放锁
+    await expect(
+      ensureRootTelegramStore(fakeRoot as unknown as Context, loadStore, logger),
+    ).rejects.toThrow('store init boom');
+    expect(failedDispose).toHaveBeenCalledTimes(1);
+
+    // 第二次重试正常通过 ctx.use() 挂载成功
+    await ensureRootTelegramStore(fakeRoot as unknown as Context, loadStore, logger);
+    expect(fakeRoot.use).toHaveBeenCalledTimes(2);
+  });
+
+  it('ensureRootTelegramStore preserves resolved Fiber from plain Promise<Fiber>, blocks overlap while unsettled, and cleans up late resolution', async () => {
+    const logger = createLogger();
+    let storeSvc: unknown;
+    const resolvedDispose = vi.fn(async () => {});
+    let resolveLate!: (f: unknown) => void;
+    let callCount = 0;
+    const fakeRoot = {
+      get: (name: string) => (name === 'telegram-store' ? storeSvc : undefined),
+      // 首次返回尚未解析的普通 Promise<Fiber>（Promise 自身没有 dispose），且在超时后才解析
+      use: vi.fn(() => {
+        callCount += 1;
+        if (callCount === 1) return new Promise((resolve) => { resolveLate = resolve; });
+        storeSvc = { ok: true };
+        return { isDisposed: false, dispose: vi.fn(async () => {}) };
+      }),
+    };
+
+    await expect(
+      ensureRootTelegramStore(
+        fakeRoot as unknown as Context,
+        async () => ({ name: 'late-store' }),
+        logger,
+        { timeoutMs: 60, cleanupTimeoutMs: 50 },
+      ),
+    ).rejects.toThrow('超时未检测到 telegram-store');
+
+    // 原始 Promise<Fiber> 尚未解析前，二次重挂必须被 pendingCleanup 拦住（带可自动重试关键词）
+    await expect(
+      ensureRootTelegramStore(
+        fakeRoot as unknown as Context,
+        async () => ({ name: 'late-store' }),
+        logger,
+        { timeoutMs: 60, cleanupTimeoutMs: 40 },
+      ),
+    ).rejects.toThrow('已中止本次重挂载');
+    expect(fakeRoot.use).toHaveBeenCalledTimes(1);
+
+    // 超时清理之后 Promise 才解析出真正的 Fiber → 立刻补清该 Fiber，清理完成后自动允许重试成功
+    resolveLate({ isDisposed: false, dispose: resolvedDispose });
+    await vi.waitFor(() => expect(resolvedDispose).toHaveBeenCalledTimes(1));
+
+    await ensureRootTelegramStore(
+      fakeRoot as unknown as Context,
+      async () => ({ name: 'late-store' }),
+      logger,
+      { timeoutMs: 200, cleanupTimeoutMs: 100 },
+    );
+    expect(fakeRoot.use).toHaveBeenCalledTimes(2);
+  });
+
+  it('ensureRootTelegramStore bounds hanging dispose(), surfaces original timeout, blocks overlap, and recovers once cleaned', async () => {
+    const logger = createLogger();
+    let storeSvc: unknown;
+    let releaseDispose!: () => void;
+    let callCount = 0;
+
+    const fakeRoot = {
+      get: (name: string) => (name === 'telegram-store' ? storeSvc : undefined),
+      use: vi.fn(() => {
+        callCount += 1;
+        if (callCount === 1) {
+          return {
+            isDisposed: false,
+            dispose: () => new Promise<void>((resolve) => { releaseDispose = resolve; }),
+          };
+        }
+        storeSvc = { ok: true };
+        return { isDisposed: false, dispose: vi.fn(async () => {}) };
+      }),
+    };
+
+    // 1. 首次挂载超时且 dispose() 卡住：仍应在有限时间内抛出原超时错误，绝不死锁
+    const t0 = Date.now();
+    await expect(
+      ensureRootTelegramStore(
+        fakeRoot as unknown as Context,
+        async () => ({ name: 'hung-store' }),
+        logger,
+        { timeoutMs: 60, cleanupTimeoutMs: 60 },
+      ),
+    ).rejects.toThrow('超时未检测到 telegram-store');
+    expect(Date.now() - t0).toBeLessThan(1500);
+
+    // 2. 清理未结束前，即使旧挂载短暂注册过服务，也必须先等 pendingCleanup，不得误判为外部实例或并发双挂
+    storeSvc = { transientFromOldMount: true };
+    await expect(
+      ensureRootTelegramStore(
+        fakeRoot as unknown as Context,
+        async () => ({ name: 'hung-store' }),
+        logger,
+        { timeoutMs: 60, cleanupTimeoutMs: 40 },
+      ),
+    ).rejects.toThrow('清理尚未完成');
+    expect(fakeRoot.use).toHaveBeenCalledTimes(1);
+
+    // 3. 后台清理结束（旧短暂服务已撤掉）后，重试自动恢复成功
+    storeSvc = undefined;
+    releaseDispose();
+    await ensureRootTelegramStore(
+      fakeRoot as unknown as Context,
+      async () => ({ name: 'hung-store' }),
+      logger,
+      { timeoutMs: 200, cleanupTimeoutMs: 100 },
+    );
+    expect(fakeRoot.use).toHaveBeenCalledTimes(2);
+  });
+
+  it('ensureRootTelegramStore reports early-disposed fiber distinct from timeout', async () => {
+    const logger = createLogger();
+    const fakeRoot = {
+      get: () => undefined,
+      use: vi.fn(() => ({ isDisposed: true, dispose: vi.fn(async () => {}) })),
+    };
+
+    const t0 = Date.now();
+    await expect(
+      ensureRootTelegramStore(
+        fakeRoot as unknown as Context,
+        async () => ({ name: 'early-exit-store' }),
+        logger,
+        { timeoutMs: 4000, cleanupTimeoutMs: 100 },
+      ),
+    ).rejects.toThrow('提前退出/已释放');
+    expect(Date.now() - t0).toBeLessThan(1000);
+  });
+
+  it('ensureRootTelegramStore fast-fails even when ready Promise rejects with a falsy value', async () => {
+    const logger = createLogger();
+    const fakeRoot = {
+      get: () => undefined,
+      use: vi.fn(() => ({
+        isDisposed: false,
+        dispose: vi.fn(async () => {}),
+        then: (_onFulfilled: unknown, onRejected?: (err: unknown) => unknown) =>
+          Promise.reject('').then(undefined, onRejected),
+      })),
+    };
+
+    const t0 = Date.now();
+    await expect(
+      ensureRootTelegramStore(
+        fakeRoot as unknown as Context,
+        async () => ({ name: 'falsy-reject-store' }),
+        logger,
+        { timeoutMs: 4000, cleanupTimeoutMs: 100 },
+      ),
+    ).rejects.toThrow();
+    expect(Date.now() - t0).toBeLessThan(1500);
   });
 });
