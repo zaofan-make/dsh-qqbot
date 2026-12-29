@@ -92,6 +92,71 @@ import {
 import { downloadOfficialImMedia } from './im-bridge/media.js';
 import type { ImServiceLike } from './im-bridge/types.js';
 
+const RECALL_WINDOW_MS = 120_000;
+const RECALL_WINDOW_LABEL = '最近 2 分钟';
+const RECALL_SEARCH_DEFAULT_LIMIT = 20;
+const RECALL_SEARCH_MAX_LIMIT = 50;
+const RECALL_BATCH_MAX = 20;
+const RECALL_REF_TTL_MS = 5 * 60_000;
+const RECALL_REF_MAX_ENTRIES = 500;
+const RECALL_REF_PREFIX = 'rc_';
+
+type RecallCandidateRec = { me?: boolean; s: string; n: string; k: MsgKind; x: string; msgId: string };
+type RecallRefEntry = { dataRoot: string; gid: string; msgId: string; rec: RecallCandidateRec; expiresAt: number };
+/** 模块级共享候选引用表（跨单工具热重挂保持一致；每条严格绑定 dataRoot + gid） */
+const recallRefStore = new Map<string, RecallRefEntry>();
+
+function pruneRecallRefs(now: number): void {
+  for (const [k, v] of recallRefStore) {
+    if (now >= v.expiresAt) recallRefStore.delete(k);
+  }
+}
+
+function issueRecallRef(dataRoot: string, gid: string, rec: RecallCandidateRec): string {
+  const now = Date.now();
+  pruneRecallRefs(now);
+  let token = '';
+  do {
+    token = `${RECALL_REF_PREFIX}${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+  } while (recallRefStore.has(token));
+  recallRefStore.set(token, { dataRoot, gid, msgId: rec.msgId, rec, expiresAt: now + RECALL_REF_TTL_MS });
+  while (recallRefStore.size > RECALL_REF_MAX_ENTRIES) {
+    const oldest = recallRefStore.keys().next();
+    if (oldest.done) break;
+    recallRefStore.delete(oldest.value);
+  }
+  return token;
+}
+
+function resolveRecallRef(token: string, dataRoot: string, gid: string): RecallRefEntry | undefined {
+  const entry = recallRefStore.get(token);
+  if (!entry) return undefined;
+  if (Date.now() >= entry.expiresAt) {
+    recallRefStore.delete(token);
+    return undefined;
+  }
+  if (entry.dataRoot !== dataRoot || entry.gid !== gid) return undefined;
+  return entry;
+}
+
+/** 仅供单测清理模块级候选引用表 */
+export function _clearRecallRefsForTest(): void {
+  recallRefStore.clear();
+}
+
+function maskIdentity(id: string): string {
+  const s = String(id ?? '').trim();
+  if (!s) return '未知发送者';
+  return s.length <= 6 ? `…${s}` : `…${s.slice(-6)}`;
+}
+
+function formatSenderLabel(m: { s?: string; n?: string }): string {
+  const nick = String(m.n ?? '').trim();
+  const sid = String(m.s ?? '').trim();
+  if (nick && nick !== sid && !/^[0-9A-Za-z]{20,}$/u.test(nick)) return nick;
+  return maskIdentity(sid);
+}
+
 /** 诊断日志路径: 默认关闭; 需要排查时设环境变量 QQBOT_DIAG_FILE 指向日志文件 */
 const DIAG_FILE = process.env.QQBOT_DIAG_FILE || '';
 /** 大文件异步发送阈值: 本地文件 >= 5MB 时走后台任务(SDK 分片上传耗时, 避免阻塞 LLM 回合) */
@@ -2993,60 +3058,6 @@ export async function apply(
     },
   });
 
-  const RECALL_WINDOW_MS = 120_000;
-  const RECALL_WINDOW_LABEL = '最近 2 分钟';
-  const RECALL_SEARCH_DEFAULT_LIMIT = 20;
-  const RECALL_SEARCH_MAX_LIMIT = 50;
-  const RECALL_BATCH_MAX = 20;
-  const RECALL_REF_TTL_MS = 5 * 60_000;
-  const RECALL_REF_MAX_ENTRIES = 500;
-  const RECALL_REF_PREFIX = 'rc_';
-
-  type RecallCandidateRec = { me?: boolean; s: string; n: string; k: MsgKind; x: string; msgId: string };
-  type RecallRefEntry = { dataRoot: string; gid: string; msgId: string; rec: RecallCandidateRec; expiresAt: number };
-  const recallRefStore = new Map<string, RecallRefEntry>();
-
-  const pruneRecallRefs = (now: number): void => {
-    for (const [k, v] of recallRefStore) {
-      if (now >= v.expiresAt) recallRefStore.delete(k);
-    }
-  };
-  const issueRecallRef = (dataRoot: string, gid: string, rec: RecallCandidateRec): string => {
-    const now = Date.now();
-    pruneRecallRefs(now);
-    let token = '';
-    do {
-      token = `${RECALL_REF_PREFIX}${randomUUID().replace(/-/g, '').slice(0, 12)}`;
-    } while (recallRefStore.has(token));
-    recallRefStore.set(token, { dataRoot, gid, msgId: rec.msgId, rec, expiresAt: now + RECALL_REF_TTL_MS });
-    while (recallRefStore.size > RECALL_REF_MAX_ENTRIES) {
-      const oldest = recallRefStore.keys().next();
-      if (oldest.done) break;
-      recallRefStore.delete(oldest.value);
-    }
-    return token;
-  };
-  const resolveRecallRef = (token: string, dataRoot: string, gid: string): RecallRefEntry | undefined => {
-    const entry = recallRefStore.get(token);
-    if (!entry) return undefined;
-    if (Date.now() >= entry.expiresAt) {
-      recallRefStore.delete(token);
-      return undefined;
-    }
-    if (entry.dataRoot !== dataRoot || entry.gid !== gid) return undefined;
-    return entry;
-  };
-  const maskIdentity = (id: string): string => {
-    const s = String(id ?? '').trim();
-    if (!s) return '未知发送者';
-    return s.length <= 6 ? `…${s}` : `…${s.slice(-6)}`;
-  };
-  const formatSenderLabel = (m: { s?: string; n?: string }): string => {
-    const nick = String(m.n ?? '').trim();
-    if (nick && !/^[0-9A-Za-z]{20,}$/u.test(nick)) return nick;
-    return maskIdentity(m.s ?? '');
-  };
-
   /**
    * 撤回候选查询: 仅在最近 2 分钟（官方撤回窗口）本地消息台账里按关键词/类型检索候选消息（含机器人自己发的）。
    * 返回限本群、短期有效的候选引用 ref=rc_... 供 group_recall_batch 精确撤回，避免截断前缀冲突与敏感标识外泄。
@@ -3470,7 +3481,8 @@ export async function apply(
         return { ok: false, msg: `没有要撤的消息（仅查${RECALL_WINDOW_LABEL}窗口，或筛选条件未命中）` };
       }
 
-      const secs = Math.max(0, Math.round(Number(args.mute_seconds) || 0));
+      const rawSecs = Number(args.mute_seconds);
+      const secs = Number.isFinite(rawSecs) && rawSecs > 0 ? Math.min(30 * 86_400, Math.round(rawSecs)) : 0;
       const invalidRefNote = invalidRefs.length > 0 ? `\n已跳过失效/非本群引用: ${invalidRefs.join(', ')}` : '';
 
       // 2. 预览阶段（无副作用）
@@ -3535,8 +3547,9 @@ export async function apply(
         const senders = [...senderMap.entries()];
         if (senders.length > 0) {
           const pad = (n: number): string => String(n).padStart(2, '0');
-          const ex = new Date(Date.now() + secs * 1000);
-          const rfc = `${ex.getFullYear()}-${pad(ex.getMonth() + 1)}-${pad(ex.getDate())}T${pad(ex.getHours())}:${pad(ex.getMinutes())}:${pad(ex.getSeconds())}+08:00`;
+          // 固定换算北京时间 +08:00，避免非 UTC+8 宿主机本地时区导致禁言时间偏移
+          const ex = new Date(Date.now() + secs * 1000 + 8 * 3600_000);
+          const rfc = `${ex.getUTCFullYear()}-${pad(ex.getUTCMonth() + 1)}-${pad(ex.getUTCDate())}T${pad(ex.getUTCHours())}:${pad(ex.getUTCMinutes())}:${pad(ex.getUTCSeconds())}+08:00`;
           let mOk = 0;
           let mFail = 0;
           let mUnknown = 0;

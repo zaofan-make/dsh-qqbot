@@ -227,4 +227,44 @@ describe('A4: /api/qqbot-settings/dock-data?what=history', () => {
     expect(rErr.body.ok).toBe(false);
     expect(String(rErr.body.reason || '')).toContain('disk io failure');
   });
+
+  it('真实文件系统读盘失败（EISDIR）返回 ok:false 且不缓存 dirty 空结果，修复后立即可读', async () => {
+    const now = new Date(2026, 11, 29, 12, 0, 0, 0);
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+    const dr = join(root, 'dr-real-eisdir');
+    const day = localDayStr(now);
+    const peerDir = join(dr, '.qqbot', 'msg-history', liveMsgHistory.historyPeerDirName('group', 'eisdir'));
+    const badFileAsDir = join(peerDir, `${day}.jsonl`);
+    // 用同名目录模拟真实文件读盘失败（EISDIR）
+    mkdirSync(badFileAsDir, { recursive: true });
+
+    const rFail = await request(`/api/qqbot-settings/dock-data?what=history&scope=group&peer=eisdir&dataRoot=${encodeURIComponent(dr)}`);
+    expect(rFail.body.ok).toBe(false);
+    expect(rFail.body.messages).toEqual([]);
+
+    // 修复文件后再次查询：绝不能命中先前缓存的空数组
+    rmSync(badFileAsDir, { recursive: true, force: true });
+    writeFileSync(badFileAsDir, JSON.stringify({ id: 'recovered-1', s: 'u1', n: '修好', t: now.getTime() - 1000, k: 'text', x: '恢复正常' }) + '\n', 'utf8');
+
+    const rOk = await request(`/api/qqbot-settings/dock-data?what=history&scope=group&peer=eisdir&dataRoot=${encodeURIComponent(dr)}`);
+    expect(rOk.body.ok).toBe(true);
+    expect(rOk.body.messages.map((m: any) => m.id)).toEqual(['recovered-1']);
+  });
+
+  it('空旧目录 group/<peer> 不阻断继续回退到旧目录 <peer>', async () => {
+    const now = new Date(2026, 11, 29, 12, 0, 0, 0);
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+    const dr = join(root, 'dr-legacy-fallthrough');
+    // 现行目录 group_fall 不存在；旧目录 group/fall 为空；旧目录 fall 有记录
+    mkdirSync(join(dr, '.qqbot', 'msg-history', 'group', 'fall'), { recursive: true });
+    const legacyFlat = join(dr, '.qqbot', 'msg-history', 'fall');
+    mkdirSync(legacyFlat, { recursive: true });
+    writeFileSync(join(legacyFlat, '2026-12-29.jsonl'), JSON.stringify({ id: 'flat-1', s: 'u1', n: '旧平铺', t: now.getTime() - 1000, k: 'text', x: '平铺历史' }) + '\n', 'utf8');
+
+    const r = await request(`/api/qqbot-settings/dock-data?what=history&scope=group&peer=fall&dataRoot=${encodeURIComponent(dr)}`);
+    expect(r.body.ok).toBe(true);
+    expect(r.body.messages.map((m: any) => m.id)).toEqual(['flat-1']);
+  });
 });

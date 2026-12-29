@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { apply as applyChannelTools, removeChannelBridge, setChannelBridge } from './channel-tools.js';
+import { _clearRecallRefsForTest, apply as applyChannelTools, removeChannelBridge, setChannelBridge } from './channel-tools.js';
 import { appendMsgHistory, historyPeerDirName, initMsgHistory } from './features/msg-history.js';
 import { closeFileAsync, flushAll } from './shared/async-append.js';
 
@@ -340,5 +340,77 @@ describe('A3: group_msg_search 与 group_recall_batch 候选引用协同', () =>
     const expRes = await batchTool.execute({ msg_ids: [ref!] }, execCtx);
     expect(expRes.ok).toBe(false);
     expect(recallMessage).not.toHaveBeenCalled();
+  });
+
+  it('单工具热重挂（保留旧 group_msg_search、重挂新 group_recall_batch）后候选引用仍共享有效', async () => {
+    _clearRecallRefsForTest();
+    const now = Date.now();
+    const ID_REMOUNT = 'ROBOT1.0_REMOUNT_TARGET_001';
+    appendMsgHistory('group', GID, { id: ID_REMOUNT, s: USER_A, n: '甲', t: now - 5_000, k: 'text', x: '重挂验证消息' }, root);
+    await flushHistory();
+
+    // 模拟真实注册表重名拒绝行为：移除 group_recall_batch，保留已注册的 group_msg_search
+    const oldSearchTool = tools.get('group_msg_search')!;
+    tools.delete('group_recall_batch');
+    await applyChannelTools({
+      tools: {
+        register: (t: any) => {
+          if (tools.has(t.name)) throw new Error(`duplicate tool: ${t.name}`);
+          tools.set(t.name, t);
+          return () => {};
+        },
+      },
+      on: () => () => {},
+      effect: () => {},
+    } as any, { dataRoot: root, cwd: root, config: { dataRoot: root } as any });
+
+    const newBatchTool = tools.get('group_recall_batch')!;
+    expect(newBatchTool).toBeDefined();
+    expect(tools.get('group_msg_search')).toBe(oldSearchTool);
+
+    const sr = await oldSearchTool.execute({ keyword: '重挂验证' }, execCtx);
+    const ref = sr.msg.match(/ref=(rc_[0-9a-f]+)/)?.[1];
+    expect(ref).toBeTruthy();
+
+    const dryRes = await newBatchTool.execute({ msg_ids: [ref!], dry_run: true }, execCtx);
+    expect(dryRes.ok).toBe(true);
+    expect(dryRes.msg).toContain('重挂验证');
+  });
+
+  it('mute_seconds 超大整数按 30 天上限夹紧，禁言截止时间固定按 +08:00 换算且不泄露与 s 相同的外部昵称 ID', async () => {
+    // 固定到一个明确的 UTC 时间戳：2026-12-29T00:00:00Z → 北京时间 08:00:00+08:00
+    vi.setSystemTime(new Date('2026-12-29T00:00:00.000Z'));
+    const now = Date.now();
+    const EXT_ID = 'ou_1234567890_secret';
+    appendMsgHistory('group', GID, { id: 'msg-tz-1', s: USER_A, n: '阿甲', t: now - 5_000, k: 'text', x: '时区校验' }, root);
+    appendMsgHistory('group', GID, { id: 'msg-ext-1', s: EXT_ID, n: EXT_ID, t: now - 4_000, k: 'text', x: '外部ID脱敏' }, root);
+    await flushHistory();
+    // flushHistory 会重置 fake time，重新设回 2026-12-29T00:00:00.000Z
+    vi.setSystemTime(new Date('2026-12-29T00:00:00.000Z'));
+
+    const batchTool = tools.get('group_recall_batch')!;
+    const searchTool = tools.get('group_msg_search')!;
+
+    // 外部 ID 与 s 相同 → 必须脱敏
+    const sr = await searchTool.execute({ keyword: '外部ID脱敏' }, execCtx);
+    expect(sr.msg).not.toContain(EXT_ID);
+
+    // mute_seconds = 60 → 严格等于 2026-12-29T08:01:00+08:00（即使在 TZ=America/New_York 下也不偏移）
+    const p60 = batchTool.execute({ msg_ids: ['msg-tz-1'], mute_seconds: 60 }, execCtx);
+    await vi.runAllTimersAsync();
+    const r60 = await p60;
+    expect(r60.ok).toBe(true);
+    expect(setMemberMute).toHaveBeenCalledTimes(1);
+    expect(setMemberMute.mock.calls[0]?.[2]).toBe('2026-12-29T08:01:00+08:00');
+
+    // mute_seconds = 超大整数 999999999 → 夹紧到 30 天上限（2026-12-29 + 30d = 2027-01-28T08:00:00+08:00）
+    setMemberMute.mockClear();
+    vi.setSystemTime(new Date('2026-12-29T00:00:00.000Z'));
+    const pMax = batchTool.execute({ msg_ids: ['msg-tz-1'], mute_seconds: 999_999_999 }, execCtx);
+    await vi.runAllTimersAsync();
+    const rMax = await pMax;
+    expect(rMax.ok).toBe(true);
+    expect(setMemberMute).toHaveBeenCalledTimes(1);
+    expect(setMemberMute.mock.calls[0]?.[2]).toBe('2027-01-28T08:00:00+08:00');
   });
 });

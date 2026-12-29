@@ -7963,7 +7963,8 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
           const primaryDir = join(base, histMod.historyPeerDirName(scope, peerId));
           if (existsSync(primaryDir)) {
             // 原生 readMsgHistory 返回新→旧，且按 KEEP_DAYS（默认 7 天）窗口读取；先截取再反转为旧→新
-            const raw = histMod.readMsgHistory(scope, peerId, { limit }, dataRoot);
+            // strict: true 确保真实读盘失败（非 ENOENT）向上抛到 catch 返回 ok:false，且不污染热缓存
+            const raw = histMod.readMsgHistory(scope, peerId, { limit, strict: true }, dataRoot);
             const rows = (Array.isArray(raw) ? raw.slice(0, limit).reverse() : [])
               .map(sanitizeRow)
               .filter(Boolean);
@@ -7989,7 +7990,7 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
                 } catch { /* 坏行跳过 */ }
               }
             }
-            break;
+            if (rows.length > 0) break;
           }
           rows = rows.slice(-limit);
           return writeJson(res, 200, { ok: true, messages: rows });

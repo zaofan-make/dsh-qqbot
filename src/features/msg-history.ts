@@ -440,7 +440,8 @@ export function initMsgHistory(dataRoot: string): void {
 export function pruneOld(dataRoot?: string): void {
   const root = historyRootOf(dataRoot);
   if (!root) return;
-  const cutoffDay = shiftLocalDay(Date.now(), -KEEP_DAYS);
+  const nowPrune = Date.now();
+  const cutoffDay = [shiftLocalDay(nowPrune, -KEEP_DAYS), dayOf(nowPrune - KEEP_DAYS * 86_400_000)].sort()[0]!;
   let dirs: string[] = [];
   try {
     dirs = readdirSync(root);
@@ -752,9 +753,19 @@ export function appendMsgHistory(
     writeDownloadLinks(root, scope, peerId, { id: row.id, t: row.t, n: row.n, x: String(rec.x ?? '') });
     // ★ 增量更新当天缓存：否则"写一条 → 下次查询判定 mtime 变了 → 重扫 1000 行"，
     //   群消息密集时等于每次查询都重扫一遍，缓存就白加了。
-    // ★ 2026-11-15（CodeRabbit 抓到）：如果还没有缓存，**先载入一次**再增量加 ——
-    //   否则"刚接受的消息"要等落盘才对同进程查询可见，紧接着的 findSenderByQuote 会漏掉它。
-    const c = dayCache.get(fp) ?? (() => { readDayRows(fp, true); return dayCache.get(fp); })();
+    // ★ 2026-11-15（CodeRabbit 抓到）：如果还没有缓存，**先载入一次**再增量加；
+    //   若当天文件尚不存在（WriteStream 刚异步创建），则仅在此处显式建出空缓存，
+    //   避免 readDayRows 在 ENOENT/读盘错误时向 dayCache 写入污染性空条目。
+    let c = dayCache.get(fp);
+    if (!c) {
+      readDayRows(fp, true);
+      c = dayCache.get(fp);
+    }
+    if (!c) {
+      c = { key: 'dirty', rows: [], sorted: [], byNx: new Map(), byMd5: new Map() };
+      dayCache.set(fp, c);
+      evictDayCache(fp);
+    }
     if (c) {
       c.rows.unshift(row);
       // 增量维护双向前缀索引（不然下次查询判定 mtime 变了 → 重扫重建）
@@ -897,7 +908,8 @@ async function pruneOldAsync(dataRoot?: string): Promise<void> {
   pruningRoots.add(root);
   try {
     const fsp = await import('node:fs/promises');
-    const cutoff = shiftLocalDay(Date.now(), -KEEP_DAYS);
+    const nowAsync = Date.now();
+    const cutoff = [shiftLocalDay(nowAsync, -KEEP_DAYS), dayOf(nowAsync - KEEP_DAYS * 86_400_000)].sort()[0]!;
     let peerDirs: string[];
     try { peerDirs = await fsp.readdir(root); } catch { return; }
     for (const d of peerDirs) {
@@ -985,8 +997,9 @@ async function pruneOldAsync(dataRoot?: string): Promise<void> {
 /**
  * 读某一天的行（新→旧，最多 {@link MAX_READ_LINES} 行）。
  * `cacheable=true` 时把解析结果留在内存（只给"今天"用，见 {@link dayCache}）。
+ * `strict=true` 时，非 `ENOENT` 的真实读盘错误原样抛出（不缓存为 `dirty` 空数组）。
  */
-function readDayRows(file: string, cacheable: boolean): HistoryRec[] {
+function readDayRows(file: string, cacheable: boolean, strict = false): HistoryRec[] {
   if (cacheable) {
     const hit = dayCache.get(file);
     if (hit) {
@@ -996,7 +1009,9 @@ function readDayRows(file: string, cacheable: boolean): HistoryRec[] {
       try {
         const st = statSync(file);
         key = st.mtimeMs + ':' + st.size;
-      } catch {
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (strict && code !== 'ENOENT') throw err;
         return hit.rows;
       }
       if (hit.key === key) return hit.rows;
@@ -1006,16 +1021,14 @@ function readDayRows(file: string, cacheable: boolean): HistoryRec[] {
   let text = '';
   try {
     text = readFileSync(file, 'utf8');
-  } catch {
-    // ★ 2026-11-15（CodeRabbit 抓到）：文件还不存在时，cacheable 也要**建一个空缓存** ——
-    //   这样 append 拿到的就是同一份内存对象、能增量更新它；
-    //   否则"刚接受的那条消息"对同进程的紧随查询不可见（要等它落盘）。
-    if (cacheable && !dayCache.has(file)) {
-      dayCache.set(file, { key: 'dirty', rows: [], sorted: [], byNx: new Map(), byMd5: new Map() });
-      // ★ CodeRabbit 第二轮：首建空缓存也要走淘汰，否则新会话一条就加一个、能超 8 项
-      evictDayCache(file);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') {
+      return dayCache.get(file)?.rows ?? [];
     }
-    return dayCache.get(file)?.rows ?? [];
+    // 真实读盘异常（如 EISDIR/EACCES）绝不写入 dayCache 污染后续查询
+    if (strict) throw err;
+    return [];
   }
   const lines = text.split('\n');
   const rows: HistoryRec[] = [];
@@ -1072,6 +1085,8 @@ export interface HistoryQuery {
    * 归属查询只需要"最近的那条"，扫够就停，别为了找更老的去翻整周。
    */
   maxScan?: number;
+  /** true 时真实读盘失败（非 ENOENT）原样抛出，不伪装成空历史 */
+  strict?: boolean;
 }
 
 /** 读该会话的历史（**只碰它自己的目录**），新→旧 */
@@ -1086,11 +1101,12 @@ export function readMsgHistory(scope: 'group' | 'c2c', peerId: string, q: Histor
   const limit = Math.max(1, Math.min(200, q.limit ?? 20));
   const kw = String(q.keyword ?? '').trim().toLowerCase();
 
-  // 按本地日历日期从 now 所在日倒推到 from 所在日（含首尾），避免跨午夜与夏令时漏天
+  // 按本地日历日期从 now 所在日倒推到 from 所在日（含首尾）；
+  // 允许 KEEP_DAYS + 1（上限 9 个日历日），覆盖春季夏令时 23h 日长下 168h 横跨 9 天的场景
   const days: string[] = [];
   const curDay = localCalendarDateOf(now);
   const fromDay = localCalendarDateOf(from);
-  while (curDay.getTime() >= fromDay.getTime() && days.length <= KEEP_DAYS) {
+  while (curDay.getTime() >= fromDay.getTime() && days.length <= KEEP_DAYS + 1) {
     days.push(formatLocalDate(curDay));
     curDay.setDate(curDay.getDate() - 1);
   }
@@ -1105,7 +1121,7 @@ export function readMsgHistory(scope: 'group' | 'c2c', peerId: string, q: Histor
     const f = join(dir, `${day}.jsonl`);
     if (!existsSync(f) && !dayCache.has(f)) continue;
     // 最近两天走内存缓存（今天在追加、昨天可能被引用），更早的没必要占内存
-    const rows = readDayRows(f, day === todayStr || day === yesterdayStr);
+    const rows = readDayRows(f, day === todayStr || day === yesterdayStr, q.strict === true);
     // rows 已经是新→旧
     for (const r of rows) {
       if (out.length >= limit || scanned >= maxScan) break;
