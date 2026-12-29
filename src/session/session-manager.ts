@@ -763,32 +763,42 @@ export class SessionManager {
     return ['off', 'low', 'high', 'max'];
   }
 
+  /** 读取宿主 agent 当前实际生效的模型路由（优先 agent.model.current()，旧宿主回退 agent.options） */
+  private readAgentModelRoute(agent: DshAgent): ModelRoute | undefined {
+    try {
+      const m = (agent as unknown as { model?: { current?: () => unknown } }).model;
+      const cur = m && typeof m.current === 'function'
+        ? (m.current() as { provider?: string; model?: string; reasoningEffort?: string } | undefined)
+        : undefined;
+      if (cur?.provider && cur?.model) {
+        return {
+          provider: cur.provider,
+          model: cur.model,
+          ...(typeof cur.reasoningEffort === 'string' ? { effort: cur.reasoningEffort } : {}),
+        };
+      }
+    } catch { /* fail-soft */ }
+    try {
+      const o = (agent as unknown as { options?: { provider?: string; model?: string; reasoningEffort?: string } }).options;
+      if (o?.provider && o?.model) {
+        return {
+          provider: o.provider,
+          model: o.model,
+          ...(typeof o.reasoningEffort === 'string' ? { effort: o.reasoningEffort } : {}),
+        };
+      }
+    } catch { /* fail-soft */ }
+    return undefined;
+  }
+
   getEffectiveModel(scope: ChatScope, peerId: string): ModelRoute | undefined {
     const key = this.sessionKey(scope, peerId);
     const rec = this.sessions.get(key);
     // 2026-09-11: 优先读宿主 agent 实际生效模型 —— web 会话级模型设置会改宿主
-    // agent.options.provider/model(推理真用那个); 探测失败(fail-soft)回落配置链。
+    // agent.model.current() / agent.options(推理真用那个); 探测失败(fail-soft)回落配置链。
     if (rec?.agent) {
-      // ★ 2026-11-08：新宿主把当前选择放在 `agent.model.current()`（方法），
-      //   旧宿主才是 `agent.options.provider/model`。两边都读，否则会出现
-      //   "卡片显示旧 prefs / 实际宿主用的是另一个模型" 的错位。
-      try {
-        const m = (rec.agent as unknown as { model?: { current?: () => unknown } }).model;
-        const cur = m && typeof m.current === 'function'
-          ? (m.current() as { provider?: string; model?: string; reasoningEffort?: string } | undefined)
-          : undefined;
-        if (cur?.provider && cur?.model) {
-          return {
-            provider: cur.provider,
-            model: cur.model,
-            ...(typeof cur.reasoningEffort === 'string' ? { effort: cur.reasoningEffort } : {}),
-          };
-        }
-      } catch { /* fail-soft */ }
-      try {
-        const o = (rec.agent as unknown as { options?: { provider?: string; model?: string } }).options;
-        if (o?.provider && o?.model) return { provider: o.provider, model: o.model };
-      } catch { /* fail-soft */ }
+      const liveRoute = this.readAgentModelRoute(rec.agent);
+      if (liveRoute) return liveRoute;
     }
     // 2026-09-11: 模型偏好绑定会话 —— 取当前会话的 sessionId 查 override
     const sid = rec?.sessionId ?? this.currentSessionId(key);
@@ -2349,6 +2359,7 @@ export class SessionManager {
       const slimPlan = this.resolveSlimPlan(key);
       agentPreset = composed.agentPreset;
       try {
+        const hasExplicitOverride = this.modelResolver.hasOverride(key, sessionId);
         const resumeRoute = this.modelResolver.getResumeRoute(key, sessionId);
         const resumed = await this.agents.resume({
           resumeSessionId: sessionId,
@@ -2357,11 +2368,18 @@ export class SessionManager {
         });
         agent = resumed.agent;
         handle = resumed;
-        // ★ 2026-11-27：resume 沿用会话档案里记录的 header（那时还没写 reasoningEffort），
-        //   agentOptions 只对**新建**会话生效 ⇒ 已存在的会话恢复出来仍是 thinking:disabled。
-        //   这里显式再下发一次强度（实测：22:07–22:08 那批旧会话就是因此一直没有思考）。
-        this.applyModelRoute(agent, resumeRoute ?? route, 'resume-effort');
-        this.logger.info(`resumed session: key=${key} preset=${agentPreset ?? 'none'} route=${resumeRoute ? `${resumeRoute.provider}/${resumeRoute.model}` : 'session-own'}`);
+        // ★ 2026-12-29 修：与 live 分支保持一致——仅当 QQ 侧显式写过会话级 override，
+        //   或宿主恢复后拿不到任何有效模型（空/旧档案兜底）时才调用 applyModelRoute。
+        //   禁止在无 override 时用全局默认模型（agentDefaultModel，会随其他 Web 会话切模型变动）
+        //   覆盖已有会话档案中持久化保存的原模型！
+        const restoredModel = this.readAgentModelRoute(agent);
+        if (hasExplicitOverride) {
+          this.applyModelRoute(agent, resumeRoute ?? route, 'resume-override');
+        } else if (!restoredModel) {
+          this.applyModelRoute(agent, resumeRoute ?? route, 'resume-fallback');
+        }
+        const effectiveResumed = this.readAgentModelRoute(agent) ?? resumeRoute;
+        this.logger.info(`resumed session: key=${key} preset=${agentPreset ?? 'none'} route=${effectiveResumed ? `${effectiveResumed.provider}/${effectiveResumed.model}` : 'session-own'}`);
         // 更新配置指纹(会话已存在且配置一致 → 指纹刷新为当前值)
         try { this.modelResolver.setSessionCfg(key, { cwd: wantCwd }); } catch { /* ignore */ }
       } catch (resumeErr) {
