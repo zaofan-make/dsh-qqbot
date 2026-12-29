@@ -55,11 +55,10 @@ import { builtinMountGen, bumpBuiltinMountGen } from './shared/mount-gen.js';
 export { builtinMountGen, bumpBuiltinMountGen };
 import { makeExtCaps } from './features/ext-capabilities.js';
 import { createQqChannelInfo, probeOfficialChannelInfo, type ChannelInfo } from './features/channel-capabilities.js';
-import { readDisabledKeys } from './features/ext-packs.js';
 import { verifyHuman, groupRegistryPath, type PanelRecord } from './api/group-admin.js';
 import { buildPanelGuidePrompt, getCommandCatalog, isValidPanelListResult } from './features/panel-manager.js';
 import { readGroupMembers } from './features/chat-ledger.js';
-import type { MsgKind } from './features/msg-recent.js';
+import type { MsgKind } from './features/msg-history.js';
 import { readMsgHistory, latestMsgHistory, historyDebug, latestGroupId } from './features/msg-history.js';
 import * as broadcastQueue from './features/broadcast.js';
 import { wakeSessionAgent, safeAppendUserMessage } from './features/group-hub.js';
@@ -68,7 +67,17 @@ import { managersOf, findManagerByPeer, findManagerBySessionId } from './feature
 import { botplayExtStatus as botplayExtStatusOf, reloadBotplayExt as reloadBotplayExtOf } from './features/botplay.js';
 import { handleInbound } from './transport/inbound.js';
 import { getQuote } from './features/quote-cache.js';
-import { appendMemoLine, deleteMemo, listMemos, readMemo } from './features/people-memo.js';
+import {
+  appendMemoLine,
+  bindMemoAlias,
+  deleteMemo,
+  listMemos,
+  lookupLedgerNames,
+  readMemo,
+  resolveMemoKey,
+  USER_ID_LIKE_RE,
+} from './features/people-memo.js';
+import { stickerDirOf } from './gateway/data-root.js';
 import {
   loadQunCookie, saveQunCookie, qunLoginStart, qunLoginPoll, qunLoginPending,
   qunGroups, qunResolveGc, qunMembers, qunKick,
@@ -3594,11 +3603,12 @@ export async function apply(
 
 const peopleMemoTool = defineTool({
     name: 'people_memo',
-    description: '群友小传: 记一行/查看/删除。当群友说出自己的喜好/经历/身份等"旁人能复述的事实"时, 顺手记一条(同一人一天最多 3 条); 想归到八栏就带前缀, 如"喜好：最近在玩XX"(不带前缀则进记事区); 只写事实, 不写评价与猜测',
+    description: '群友小传: 记一行/查看/删除/续接绑定。当群友说出自己的喜好/经历/身份等"旁人能复述的事实"时, 顺手记一条(同一人一天最多 3 条); 想归到八栏就带前缀, 如"喜好：最近在玩XX"(不带前缀则进记事区); 只写事实, 不写评价与猜测。换 appId 后自动按昵称续接旧小传，对方改名时可用 bind 把新 openid 绑到旧小传 key',
     parameters: {
-      who: { type: 'string', required: true, description: '群友昵称或 openid' },
+      who: { type: 'string', required: true, description: '群友昵称或 openid（也可填"主人"）' },
       line: { type: 'string', description: '要记的一行; 不传=只看' },
       del: { type: 'boolean', description: 'true=删掉这个人的小传' },
+      bind: { type: 'string', description: '可选：把 who 对应的新 openid 绑定到已有老小传的文件 key（换 appId 且对方改名时手动续接）' },
     },
     output: {
       schema: {
@@ -3609,35 +3619,123 @@ const peopleMemoTool = defineTool({
     },
     async execute(args, exec) {
       try {
-        const a = args as { who?: string; line?: string; del?: boolean };
+        const a = args as { who?: string; line?: string; del?: boolean; bind?: string };
         const s = findSessionRec(channelOf(exec as never), exec as never);
-        const mgr = s?.ch?.manager as unknown as { dataRoot?: string } | undefined;
+        const mgr = s?.ch?.manager as unknown as {
+          dataRoot?: string;
+          config?: ImQQBotConfig & { transport?: string; platform?: string; officialSatoriId?: string };
+        } | undefined;
         const rec = s?.rec as unknown as { scope?: string; peerId?: string } | undefined;
         const dataRoot = String(mgr?.dataRoot || '');
         if (!dataRoot) return { ok: false, msg: '未找到当前会话的数据根' };
-        // who → 平台用户 ID（兼容 QQ 32位 hex、飞书 ou_/oc_/on_、Telegram/Discord 数字 ID、Slack U/C 前缀）: 非 ID 才按昵称查群成员表
-        let key = String(a.who || '').trim();
-        const looksLikeUserId = /^(?:[0-9A-Fa-f]{16,}|(?:ou|on|oc|u|c|tg|dc)_[0-9A-Za-z_-]{4,}|\d{5,24})$/i.test(key);
-        if (!looksLikeUserId && rec?.scope === 'group' && rec.peerId) {
+        const stickerDir = mgr?.config ? stickerDirOf(mgr.config) : join(dataRoot, '表情包');
+        const owners = Array.isArray(mgr?.config?.groupAdmin?.owners)
+          ? (mgr!.config!.groupAdmin!.owners as unknown[]).map((x) => String(x ?? '').trim()).filter(Boolean)
+          : [];
+        const allowAutoBind = mgr?.config?.transport !== 'official-im'
+          || mgr?.config?.platform === 'qq'
+          || String(mgr?.config?.officialSatoriId ?? '').startsWith('qq:');
+
+        // who → 平台用户 ID（兼容 QQ 32位 hex、飞书 ou_/oc_/on_、TG/DC 数字 ID、Slack U/C 前缀）:
+        // 非 ID 才按昵称查群成员表，同时保留原始昵称 nameHint 供换 appId 后回查老小传
+        const rawWho = String(a.who || '').trim();
+        let key = rawWho;
+        const looksLikeUserId = USER_ID_LIKE_RE.test(key);
+        /** 是否已解析为明确平台主体 ID（含非正则形态的群成员 mid / 私聊 peerId / 主人 ID / 显式 ID） */
+        let isPlatformSubject = looksLikeUserId;
+        let nameHint: string | undefined = looksLikeUserId ? undefined : rawWho;
+        let isOwner = looksLikeUserId && owners.length === 1 && owners.includes(key);
+        const hasBind = typeof a.bind === 'string' && a.bind.trim() !== '';
+        const strictMatchOnly = a.del === true || hasBind;
+
+        if (!looksLikeUserId && rawWho === '主人') {
+          if (owners.length > 1) {
+            return {
+              ok: false,
+              msg: `当前配置了多位主人，请指定具体主人 ID：${owners.join(', ')}`,
+            };
+          }
+          isOwner = true;
+          if (owners[0]) {
+            key = owners[0];
+            isPlatformSubject = true;
+          }
+        } else if (!looksLikeUserId && rec?.scope === 'group' && rec.peerId) {
           try {
-            const dataDir = join(dataRoot, '表情包');
-            const mems = readGroupMembers(dataDir, rec.peerId) || [];
-            const hit = mems.find((m) => m && m.name === key) || mems.find((m) => m && typeof m.name === 'string' && m.name.includes(key));
-            if (hit && hit.mid) key = hit.mid;
+            const mems = readGroupMembers(stickerDir, rec.peerId) || [];
+            const exact = mems.find((m) => m && m.name === key);
+            let hit = exact;
+            if (!hit && !strictMatchOnly) {
+              const partials = mems.filter((m) => m && typeof m.name === 'string' && m.name.includes(key));
+              const uniqMids = new Set(partials.map((m) => m.mid).filter(Boolean));
+              if (uniqMids.size === 1) hit = partials[0];
+            }
+            if (hit && hit.mid) {
+              key = hit.mid;
+              isPlatformSubject = true;
+              if (hit.name) nameHint = hit.name;
+              if (owners.length === 1 && owners.includes(key)) isOwner = true;
+            }
           } catch { /* 用昵称兜底当 key */ }
+        } else if (!looksLikeUserId && rec?.scope === 'c2c' && rec.peerId) {
+          // 私聊中若 who 正好匹配当前私聊对象的台账昵称，关联到其 peerId（避免新建裸昵称文件导致后续召回不到）
+          try {
+            const peerNames = lookupLedgerNames(dataRoot, rec.peerId, stickerDir);
+            if (peerNames.some((n) => n.trim().toLowerCase() === rawWho.toLowerCase())) {
+              key = rec.peerId;
+              isPlatformSubject = true;
+              if (owners.length === 1 && owners.includes(key)) isOwner = true;
+            }
+          } catch { /* ignore */ }
+        }
+        // 非 QQ 平台对平台主体 ID 严格隔离（不按昵称跨平台读写 QQ 小传），显式昵称查询仍允许按昵称查找
+        const allowNameFallback = isPlatformSubject ? allowAutoBind : true;
+
+        const groupId = rec?.scope === 'group' && rec.peerId ? rec.peerId : undefined;
+        let bindPrefix = '';
+        if (hasBind) {
+          const br = bindMemoAlias(dataRoot, key, a.bind!.trim());
+          if (!br.ok || (!a.line && !a.del)) return { ok: br.ok, msg: br.msg };
+          bindPrefix = `${br.msg}；`;
         }
         if (a.del) {
-          const r = deleteMemo(dataRoot, key);
-          return { ok: r.ok, msg: r.ok ? '好, 已经把 ' + a.who + ' 那份小传删掉了, 以后也不记他' : r.msg };
+          const r = deleteMemo(dataRoot, key, { name: nameHint, stickerDir, groupId, isOwner, allowNameFallback });
+          return {
+            ok: r.ok,
+            msg: bindPrefix + (r.ok && r.deleted !== false ? '好, 已经把 ' + a.who + ' 那份小传删掉了, 以后也不记他' : r.msg),
+          };
         }
         if (a.line) {
-          const r = appendMemoLine(dataRoot, key, a.line, { name: a.who, force: false });
-          return { ok: r.ok, msg: r.ok ? '记下了: ' + a.line.slice(0, 60) : r.msg };
+          const r = appendMemoLine(dataRoot, key, a.line, {
+            name: nameHint || a.who,
+            force: false,
+            stickerDir,
+            groupId,
+            isOwner,
+            autoBind: allowAutoBind,
+            allowNameFallback,
+          });
+          return { ok: r.ok, msg: bindPrefix + (r.ok ? '记下了: ' + a.line.slice(0, 60) : r.msg) };
         }
-        const cur = readMemo(dataRoot, key);
-        if (cur) return { ok: true, msg: cur.slice(0, 1200) };
-        const all = listMemos(dataRoot);
-        return { ok: true, msg: '还没有 ' + a.who + ' 的小传。现有 ' + all.length + ' 份: ' + all.slice(0, 8).map((x) => x.key).join(', ') };
+        const resolved = resolveMemoKey(dataRoot, key, {
+          name: nameHint,
+          stickerDir,
+          groupId,
+          autoBind: allowAutoBind,
+          allowNameFallback,
+          isOwner,
+        });
+        if (resolved.exists) {
+          const cur = readMemo(dataRoot, resolved.resolvedKey, { stickerDir });
+          if (cur) return { ok: true, msg: cur.slice(0, 1200) };
+        }
+        if (resolved.ambiguous && resolved.ambiguous.length > 1) {
+          const desc = resolved.ambiguous.map((x) => x.title ? `${x.key} (${x.title})` : x.key).join(', ');
+          return { ok: true, msg: `找到多份名为 ${a.who} 的小传，请用具体 key 查看或用 bind 绑定：${desc}` };
+        }
+        const all = listMemos(dataRoot, { stickerDir });
+        const summary = all.slice(0, 15).map((x) => x.title ? `${x.key} (${x.title})` : x.key).join(', ');
+        return { ok: true, msg: '还没有 ' + a.who + ' 的小传。现有 ' + all.length + ' 份: ' + summary };
       } catch (e) {
         return { ok: false, msg: e instanceof Error ? e.message : String(e) };
       }
@@ -4814,7 +4912,6 @@ export async function askAiToConfigurePanels(
 }
 
 /** 每个 agentCtx 已注册的上下文工具 disposer（WeakMap：多会话互不影响） */
-const ctxToolDisposers = new WeakMap<object, Array<() => void>>();
 /** 三个上下文工具定义（在 apply() 里赋值 —— 那里才拿得到 defineTool 的产物） */
 var contextMemoTool = defineTool({
 name: 'context_memo',
@@ -5279,9 +5376,6 @@ var qunAdminTool = defineTool({
  *   session-manager 在 pre-step 里拼好 → 塞进来；index.ts 注册的 systemPrompt.context 只负责读。
  *   ⚠️ 注册必须发生在**主插件的 ctx** 上（见 index.ts 小传那段）—— 注册在 agentCtx 上会随 agent 重建丢失。
  */
-let ctxSmartTextPending = '';
-export function setCtxSmartText(t: string): void { ctxSmartTextPending = String(t || ''); if (ctxSmartTextPending) console.log('[spctx-set] 已塞入 ' + ctxSmartTextPending.length + ' 字'); }
-export function getCtxSmartText(): string { if (!ctxSmartTextPending) console.log('[spctx-get] 读时为空'); return ctxSmartTextPending; }
 let CTX_TOOLS_REF: unknown[] = [];
 /** 惰性取三件套（首次调用时求值，那时定义已就绪） */
 function ctxToolsRef(): unknown[] {
@@ -5348,90 +5442,6 @@ export function setCtxEnv(agentCtx: unknown, env: { dataRoot?: string; sessionKe
   } catch { /* ignore */ }
 }
 
-/**
- * ⚠️ 2026-11-26：**已废弃**（全仓无调用点）。qq_group_admin 现在只经
- * `syncChannelScopedTools` 注册，可见性由那里的 `toolVisible` 判定。
- * 若将来要复活本函数，必须补上同样的 toolVisible 判定，否则 issue #94 的洞会重新打开。
- */
-export function syncContextTools(agentCtx: unknown, shouldHave: boolean, env?: { dataRoot?: string; sessionKey?: string }, reminderText?: string): void {
-  void reminderText;   // 保留签名（提示文本改由主 ctx 的 systemPrompt.context 提供，见 index.ts）
-  if (!agentCtx || typeof agentCtx !== 'object') return;
-  const ctxObj = agentCtx as { tools?: { register?: (t: unknown) => unknown } };
-  const key = agentCtx as object;
-  try {
-    // ① 先记会话坐标（每次 pre-step 都刷新；这是工具执行时唯一的可靠来源）
-    //   ⚠️ 只要 dataRoot 就够了：pre-step 里 sessionKey 经常为空（实测 sk= 空），
-    //     但群管理工具只要数据目录；备忘类工具由 resolveCtxMemoEnv 自己要求 sessionKey 非空。
-    if (env && env.dataRoot) {
-      ctxEnvMap.set(key, { dataRoot: String(env.dataRoot), sessionKey: String(env.sessionKey ?? '') });
-    }
-    const cur = ctxToolDisposers.get(key);
-    // ⚠️ 2026-10-02：不能靠"缓存里已注册"就跳过 —— agent/ctx 一变，实际工具表就作废了，
-    //   而缓存还记着"注册过" ⇒ 永久挂不上（实测：工具表里没有 context_*，但日志显示 syncTools 在跑）。
-    //   改为每次都"先注销旧、再重新注册"，幂等刷新，代价极小。
-    if (cur) {
-      for (const d of cur) { try { d(); } catch { /* ignore */ } }
-      ctxToolDisposers.delete(key);
-    }
-    const reg = ctxObj.tools?.register;
-    if (typeof reg !== 'function') return;
-    const ds: Array<() => void> = [];
-    // ① 三个上下文工具：只在「无上下文·智能判断」开启时挂
-    if (shouldHave) {
-      for (const t of ctxToolsRef()) {
-        try {
-          const d = reg.call(ctxObj.tools, t);
-          if (typeof d === 'function') ds.push(d as () => void);
-        } catch { /* 单个工具注册失败不影响其他 */ }
-      }
-    }
-    // ② QQ 群管理工具：QQ 通道的会话都挂。
-    //   注：syncContextTools 本来就**只在 QQ 会话**里被调用（web/终端会话不经过这里），
-    //   所以不存在"污染其它会话"的问题。2026-10-02 曾误加"只挂私聊"限制，主人指出多余，已撤销。
-    for (const t of qunAdminRef()) {
-      try {
-        const d = reg.call(ctxObj.tools, t);
-        if (typeof d === 'function') ds.push(d as () => void);
-      } catch { /* ignore */ }
-    }
-    if (ds.length) ctxToolDisposers.set(key, ds);
-    traceToolReg(`[ctxtool-reg] shouldHave=${shouldHave} 挂载=${ds.length} 件 dataRoot=${String(env?.dataRoot ?? '')} sk=${String(env?.sessionKey ?? '')}`);
-  } catch (e) {
-    // fail-soft：工具挂载失败绝不影响会话；但必须留下证据
-    traceToolReg('[ctxtool-reg] 异常: ' + String((e as Error)?.message ?? e).slice(0, 160));
-  }
-}
-
-// ══════════════════════════════════════════════════════════════════════════
-// 2026-10-09 架构微调（主人定）：**注册不动 + 按会话实时剪枝可见性**
-// ══════════════════════════════════════════════════════════════════════════
-// 旧做法是 pre-step 每步都 `syncContextTools()`：内部"先注销、再重新注册"，
-// 于是**每一步都动一次工具表** → 宿主每步都发"工具已更新 · 移除/新增"（还进上下文，纯烧 token），
-// 多会话并存时更是"你挂我卸"来回抖。
-//
-// 主人的判断是对的：不该用"注册/注销"表达"这个会话要不要有"，而该
-// **注册只做一次，可见性按会话实时剪枝** —— 宿主正好提供了这个接口：
-// `ctx.tools.restrict({ allow | deny })`，**per-scope**（只作用于调用方那一个 agent 作用域），
-// 且"只过滤**继承**来的工具（全局层+祖先层），不动该作用域自己注册的"。
-//
-// 于是现在的分工：
-//   · {@link ensureContextToolsGlobal} —— 全局注册一次（永不注销），幂等；
-//   · {@link restrictContextTools}   —— 每个会话每次 pre-step 声明"我要不要看得到那三个"，
-//                                      状态没变就一根手指都不动（不产生任何变更通知）。
-// =========================================================================
-
-/** 三个上下文工具的名字（restrict 用；必须与 ctxToolsRef() 里的 name 完全一致） */
-/** 需要"按会话剪枝"的工具名（restrict 用）。
- *  ⚠️ 2026-10-10：`qq_group_admin` 也在这里 —— 它跟 context_* 一样是**QQ 通道专属**，
- *  全局注册后若不在非 QQ 会话里 deny 掉，会白占每个会话的 token（主人要求剪枝覆盖非 QQ 会话）。 */
-const CTX_TOOL_NAMES = ['context_memo', 'context_compact', 'context_drop', 'qq_group_admin'] as const;
-
-/**
- * 把"三个上下文工具 + QQ 群管理工具"**全局注册一次、永不注销**。
- *
- * 幂等靠 globalThis 记句柄：跨热刷（模块重新 import）依然有效，避免热刷后重复注册被宿主判重名。
- * ⚠️ 可见性不在这里决定 —— 交给 {@link restrictContextTools} 按会话剪枝。
- */
 /**
  * 把 `expose: 'all'` 的扩展工具注册到**插件根作用域**（2026-10-10 主人要的"暴露给全部会话"）。
  *
@@ -6197,7 +6207,7 @@ export function ensureExtToolsGlobal(globalCtx: unknown): void {
     extGlobalScanInflight = null;
     extGlobalScanStartedAt = 0;
   }
-  const minGap = extToolIndex.size === 0 ? 1000 : 15000;
+  const minGap = !extGlobalScanCompleted ? 1000 : 15000;
   if (nowMs - lastExtGlobAt < minGap) return;
   lastExtGlobAt = nowMs;
   extGlobDiag('pass-throttle');
@@ -6237,6 +6247,7 @@ export function ensureExtToolsGlobal(globalCtx: unknown): void {
       //   以前第 ① 步读的是 `managersOf()[0]`（通常是三号 standard），它一关就 return false，
       //   把 gain 整个摘掉 ⇒ 二号明明还开着，非 QQ 会话却没入口了。
       //   现在：遍历**所有实例**，任一勾选即 true（文件优先，config 兜底）。
+      const optInByRoot = new Map<string, boolean>();
       const metaOn = (() => {
         let anyOn = false;
         try {
@@ -6244,14 +6255,16 @@ export function ensureExtToolsGlobal(globalCtx: unknown): void {
             const mm = m as unknown as { dataRoot?: string; cwd?: string; config?: { extMetaTool?: boolean; dataRoot?: string; cwd?: string } };
             let dr = String(mm.dataRoot ?? '').trim();
             if (!dr) { try { dr = dataRootOf(mm.config as never); } catch { dr = ''; } }
+            let instOn: boolean | undefined;
             if (dr) {
               try {
                 const o = JSON.parse(readFileSync(join(dr, '.qqbot', 'ext-meta-tool.json'), 'utf8')) as { on?: unknown };
-                if (o?.on === true) anyOn = true;
-                continue;   // 该实例有明确文件设置，按文件算
+                if (typeof o?.on === 'boolean') instOn = o.on;
               } catch { /* 没文件，看 config */ }
             }
-            if (mm.config?.extMetaTool === true) anyOn = true;
+            if (instOn === undefined) instOn = mm.config?.extMetaTool === true;
+            if (dr && (!optInByRoot.has(dr) || instOn)) optInByRoot.set(dr, instOn);
+            if (instOn) anyOn = true;
           }
         } catch { /* ignore */ }
         // 进程级热标记：只在"刚保存为开"时补一票（绝不能因为它是 false 就否定别的实例）
@@ -6289,19 +6302,27 @@ export function ensureExtToolsGlobal(globalCtx: unknown): void {
       // ── 阶段 1：先写入局部 nextIndex，所有异步扫盘完成后再原子替换 extToolIndex（消除半空窗口）──
       const nextIndex = new Map<string, ExtToolEntry>();
       for (const inst of insts) {
-        const optIn = (() => {
+        let optIn = optInByRoot.get(inst.dataRoot);
+        if (optIn === undefined) {
           try {
-            const o = JSON.parse(readFileSync(join(inst.dataRoot, '.qqbot', 'ext-meta-tool.json'), 'utf8')) as { on?: unknown };
-            if (typeof o?.on === 'boolean') return o.on;
-          } catch { /* 没文件 → 看 config */ }
-          try {
-            for (const m of managersOf()) {
-              const mm = m as unknown as { dataRoot?: string; config?: { extMetaTool?: boolean } };
-              if (String(mm.dataRoot ?? '') === inst.dataRoot && mm.config?.extMetaTool === true) return true;
-            }
+            const mp = join(inst.dataRoot, '.qqbot', 'ext-meta-tool.json');
+            const o = existsSync(mp) ? (JSON.parse(readFileSync(mp, 'utf8')) as { on?: unknown }) : undefined;
+            if (typeof o?.on === 'boolean') optIn = o.on;
           } catch { /* ignore */ }
-          return false;
-        })();
+          if (optIn === undefined) {
+            try {
+              for (const m of managersOf()) {
+                const mm = m as unknown as { dataRoot?: string; config?: { extMetaTool?: boolean } };
+                if (String(mm.dataRoot ?? '').trim() === inst.dataRoot) {
+                  optIn = mm.config?.extMetaTool === true;
+                  break;
+                }
+              }
+            } catch { /* ignore */ }
+          }
+          optIn = optIn === true;
+          optInByRoot.set(inst.dataRoot, optIn);
+        }
         if (!optIn) { extGlobDiag('SKIP not-opted-in: ' + inst.tag); continue; }
         let loadRes: BoundedLoadResult;
         try {
@@ -6341,27 +6362,34 @@ export function ensureExtToolsGlobal(globalCtx: unknown): void {
       //   用途：① 非 QQ 会话的 gain_qq_tools 读它来"看见能领什么"并现场注册；
       //         ② 重启后即使扫描还没跑，也能从文件读出名单。
       //   注意：注册行为与它无关（注册早已改成 per-agent，见 applyExtToolVisibility）。
+      const lastToolsSigMap = ((globalThis as unknown as { __qqbotExtToolsSig?: Map<string, string> }).__qqbotExtToolsSig ??= new Map());
       for (const inst of insts) {
         if (!inst || !inst.dataRoot) continue;
         try {
           const f = join(inst.dataRoot, '.qqbot', 'ext-tools-index.json');
           const mine = [...extToolIndex.values()].filter((e) => e.tag === inst.tag);
+          const toolsArr = mine.map((e) => ({
+            full: e.full,
+            tag: e.tag,
+            baseName: e.baseName,
+            description: String(e.description || '').slice(0, 200),
+            dataRoot: (e.inst as { dataRoot?: string } | undefined)?.dataRoot,
+            cwd: (e.inst as { cwd?: string } | undefined)?.cwd,
+          }));
+          const contentSig = JSON.stringify({ instance: inst.tag, dataRoot: inst.dataRoot, tools: toolsArr });
+          if (lastToolsSigMap.get(f) === contentSig && existsSync(f)) {
+            continue;
+          }
           const payload = {
             updatedAt: new Date().toISOString(),
             instance: inst.tag,
             dataRoot: inst.dataRoot,
             note: "expose:'all' 扩展工具清单（本实例；供 gain_qq_tools 查询与现场注册）",
-            tools: mine.map((e) => ({
-              full: e.full,
-              tag: e.tag,
-              baseName: e.baseName,
-              description: String(e.description || '').slice(0, 200),
-              dataRoot: (e.inst as { dataRoot?: string } | undefined)?.dataRoot,
-              cwd: (e.inst as { cwd?: string } | undefined)?.cwd,
-            })),
+            tools: toolsArr,
           };
           mkdirSync(dirname(f), { recursive: true });
           writeFileSync(f, JSON.stringify(payload, null, 2), 'utf8');
+          lastToolsSigMap.set(f, contentSig);
           extGlobDiag('清单已落盘: ' + f + ' (' + payload.tools.length + ' 件, ' + inst.tag + ')');
         } catch (e) {
           extGlobDiag('清单落盘失败(' + inst.tag + '): ' + ((e instanceof Error ? e.message : String(e)) || '').slice(0, 120));
@@ -6446,72 +6474,6 @@ export const _gainToolsTestHooks = {
   loadExtensionToolsBounded,
   preservePrevInstanceIndex,
 };
-
-/**
- * ⚠️ 2026-11-26：**已废弃**（全仓无调用点）。理由同 syncContextTools ——
- * 它内部 `for (const t of [...ctxToolsRef(), ...qunAdminRef()])` 是无条件注册，
- * 复活前必须先接 toolVisible。
- */
-export function ensureContextToolsGlobal(globalCtx: unknown): void {
-    // 2026-10-21 修（trace 实证）：restrict 报 "names unknown global tools" => 我们注册的层不是「全局层」。
-    //   cordis 的 ctx.root 才是根作用域；拿不到就退回传入值（行为不变）。
-    const rootOfGlobal = rootOf(globalCtx) as unknown;   // issue #64
-    if (rootOfGlobal !== globalCtx) traceToolReg('[ctxtool-reg] 用 root ctx 注册（不同于传入的 ctx）');
-  try {
-    if (!globalCtx || typeof globalCtx !== 'object') return;
-    // ⚠️ 2026-10-09 修（实测抓到）：apply 的注入列表是 `["settings","webServer"]`，**没有 `tools`** ⇒
-    //   直接读 `ctx.tools` 会被宿主拒（`cannot get property "tools" without inject`），异常被 catch 吞掉，
-    //   表现就是"全局注册压根没发生"（trace 里只有别的报错、没有"全局注册 N 件"）。
-    //   正解：**用 cordis 的运行时取服务 `ctx.get('tools')`**（不需要 inject 声明）——
-    //   本插件别处也是这个姿势（见 ext-capabilities 给扩展工具的 kernel 文档：`ctx.get('tools')`）。
-    const ctxObj = rootOfGlobal as unknown as {
-      tools?: { register?: (t: unknown) => unknown };
-      get?: (name: string) => unknown;
-    };
-    let toolsObj: { register?: (t: unknown) => unknown } | undefined;
-    try { toolsObj = ctxObj.tools; } catch { /* 未声明 inject 时会抛 —— 忽略，下面改走 get */ }
-    if (!toolsObj || typeof toolsObj.register !== 'function') {
-      try { toolsObj = ctxObj.get?.('tools') as { register?: (t: unknown) => unknown } | undefined; } catch { /* ignore */ }
-    }
-    const reg = toolsObj?.register;
-    if (!toolsObj || typeof reg !== 'function') {
-      traceToolReg('[ctxtool-reg] 全局注册跳过: 拿不到 tools 服务（ctx.tools 被拒 且 ctx.get("tools") 为空）');
-      return;
-    }
-    const g = globalThis as unknown as { __qqbotCtxToolsGlobal?: Array<() => void> };
-    if (Array.isArray(g.__qqbotCtxToolsGlobal) && g.__qqbotCtxToolsGlobal.length > 0) return;
-    const ds: Array<() => void> = [];
-    for (const t of [...ctxToolsRef(), ...qunAdminRef()]) {
-      try {
-        const d = reg.call(toolsObj, t);
-        if (typeof d === 'function') ds.push(d as () => void);
-      } catch { /* 单个失败不影响其它 */ }
-    }
-    g.__qqbotCtxToolsGlobal = ds;
-    traceToolReg(`[ctxtool-reg] 全局注册 ${ds.length} 件（永不注销；可见性改由 per-scope restrict 控制）`);
-  } catch (e) {
-    traceToolReg('[ctxtool-reg] 全局注册异常: ' + String((e as Error)?.message ?? e).slice(0, 160));
-  }
-}
-
-/** 每个 agent 作用域当前的可见性状态（幂等用：状态没变就不动） */
-const ctxRestrictState = new WeakMap<object, { shouldHave: boolean; dispose?: () => void }>();
-
-/** 释放 restriction 的唯一正确姿势（2026-10-21，抄 dsh-computer-use/internal/schema-visibility.mjs）：
- *  cordis 的 `ctx.effect(fn)` 返回的是**函数**（`Disposable<T> = () => T`），
- *  对函数调 `.dispose?.()` 会**静默变成空操作** —— 限制挂上去、再也没摘下来。
- *  所以函数优先，`.dispose()` 只作兼容。
- */
-function liftRestriction(disposable: unknown): void {
-  if (typeof disposable === 'function') {
-    try { (disposable as () => void)(); } catch { /* ignore */ }
-    return;
-  }
-  const d = disposable as { dispose?: () => void } | undefined;
-  if (d && typeof d.dispose === 'function') {
-    try { d.dispose(); } catch { /* ignore */ }
-  }
-}
 
 /**
  * 从 agent 现算「当前模型服务商」—— 给扩展工具的 `env.provider` 用。
@@ -6669,118 +6631,5 @@ export function syncChannelScopedTools(
     );
   } catch (e) {
     traceToolReg('[scoped-tool] 异常: ' + String((e as Error)?.message ?? e).slice(0, 160));
-  }
-}
-
-// ★ Batch 2.8②：每个 agentCtx 各自持有自己的剪枝 disposer。
-//   原来是模块级单槽 `__extRestrictDispose` —— 多会话共用一个变量，
-//   会话 B 一调用就把会话 A 的 dispose 掉，A 的「已停用扩展剪枝」随即失效，
-//   而 A 自己毫不知情（下次再调才会重建）。改 WeakMap：ctx 被回收时条目自动消失。
-const extRestrictDispose = new WeakMap<object, () => void>();
-
-/**
- * ⚠️⚠️ 2026-12-08 审查结论（Batch 2.8②）：**本函数目前没有任何调用点**。
- *   `git log -S` 追到引入它的 04ae54a（1.10.27 插件市场）→ 到 HEAD 为止，每个版本都只有
- *   这一处 `export function` 定义，**从来没有被调过**。所谓"停用扩展的剪枝不生效"，
- *   真根因是**压根没接上**，不是下面那个 `require`（`require` 只是"接了也会炸"的第二层）。
- *   下面这些修法（静态 import / WeakMap 分桶）都是**为将来接线准备好的正确形态**，
- *   ≠ "剪枝已生效"。要真正接上还差一步：`ExtensionToolDef` 不带源文件绝对路径
- *   （extension-store.ts 里 `abs` 只是局部变量，没进 def），得先把它暴露出来，
- *   才能在注册工具处构造 `"toolName\u0000absPath"` 数组。
- */
-export function applyExtDisabledRestrict(agentCtx: unknown, dataRoot: string, extToolNames: string[]): void {
-  try {
-    const ctxObj = agentCtx && typeof agentCtx === 'object' ? (agentCtx as object) : null;
-    // 只撤掉**这个 ctx** 上一次的剪枝（换开关后不叠加；先删表再隔离执行 prev，防止旧 disposer 抛错阻断新 deny）
-    if (ctxObj) {
-      const prev = extRestrictDispose.get(ctxObj);
-      if (prev) {
-        extRestrictDispose.delete(ctxObj);
-        try { prev(); } catch { /* ignore */ }
-      }
-    }
-    if (!agentCtx || !dataRoot || extToolNames.length === 0) return;
-
-    const toolsObj = toolsOfScope(agentCtx);
-    const restrict = toolsObj?.restrict as ((o: { deny: string[] }) => unknown) | undefined;
-    if (typeof restrict !== 'function') return;
-
-    // 读「已停用」集合，与每个扩展工具的真实路径比对，得出要 deny 的名字
-    // ★ Batch 2.8②：原来这里是 `require('../features/ext-packs.js')` ——
-    //   ① ESM 模块里没有 require ⇒ 必抛 ReferenceError；
-    //   ② 路径还多了一层 `../`（从 src/channel-tools.ts 出发应指向 `./features/`）。
-    //   两个错叠在一起，又被下面的 catch 吞掉 ⇒ disabled 恒为空 ⇒ **剪枝永远不生效**，
-    //   停用扩展后工具照样挂着。改顶部静态 import。
-    let disabled = new Set<string>();
-    try {
-      disabled = readDisabledKeys(dataRoot);
-    } catch { /* 拿不到就当全启用 */ }
-    if (disabled.size === 0) return;
-
-    // extToolNames 里我们放的是 "toolName\u0000absPath"
-    const deny: string[] = [];
-    const norm = (v: string) => String(v).split('\\').join('/').replace(/\/+$/, '');
-    const root = norm(dataRoot);
-    for (const entry of extToolNames) {
-      const [name, abs] = entry.split('\u0000');
-      if (!name || !abs) continue;
-      const rel = norm(abs);
-      const key = rel.indexOf(root + '/') === 0 ? rel.slice(root.length + 1) : rel;
-      if (disabled.has(key)) deny.push(name);
-    }
-    if (deny.length === 0) return;
-
-    const d = restrict.call(toolsObj, { deny });
-    let dispose: (() => void) | undefined;
-    if (typeof d === 'function') dispose = d as () => void;
-    else if (d && typeof (d as { dispose?: unknown }).dispose === 'function') {
-      const dd = d as { dispose: () => void };
-      dispose = () => { dd.dispose(); };
-    }
-    if (dispose && ctxObj) extRestrictDispose.set(ctxObj, dispose);
-  } catch { /* 剪枝失败不影响主流程：工具会多留一个，但不是致命错 */ }
-}
-
-export function restrictContextTools(agentCtx: unknown, shouldHave: boolean, env?: { dataRoot?: string; sessionKey?: string }): void {
-  try {
-    if (!agentCtx || typeof agentCtx !== 'object') return;
-    const key = agentCtx as object;
-    // 会话坐标每次都刷新（工具执行时靠它定位数据根/会话）
-    if (env && env.dataRoot) {
-      ctxEnvMap.set(key, { dataRoot: String(env.dataRoot), sessionKey: String(env.sessionKey ?? '') });
-    }
-    const st = ctxRestrictState.get(key);
-    if (st && st.shouldHave === shouldHave) return;   // ← 状态一致：不动（这是"不抖"的关键）
-    if (st?.dispose) liftRestriction(st.dispose);
-
-    let dispose: (() => void) | undefined;
-    if (!shouldHave) {
-      const toolsObj = toolsOfScope(agentCtx);
-      const restrict = toolsObj?.restrict;
-      if (typeof restrict !== 'function') {
-        traceToolReg('[ctxtool-reg] 剪枝失败: 拿不到 tools.restrict（ctx.tools 与 ctx.get("tools") 都取不到）');
-        ctxRestrictState.set(key, { shouldHave });
-        return;
-      }
-      try {
-        const d = restrict.call(toolsObj, { deny: [...CTX_TOOL_NAMES] });
-        if (typeof d === 'function') dispose = d as () => void;
-        else if (d && typeof (d as { dispose?: unknown }).dispose === 'function') {
-          const dd = d as { dispose: () => void };
-          dispose = () => { dd.dispose(); };
-        }
-        traceToolReg('[ctxtool-reg] 剪枝已挂 deny=' + CTX_TOOL_NAMES.join(',') + ' 返回形态=' + (typeof d));
-      } catch (e) {
-        traceToolReg('[ctxtool-reg] restrict 抛错: ' + String((e as Error)?.message ?? e).slice(0, 160));
-      }
-    }
-
-    ctxRestrictState.set(key, dispose ? { shouldHave, dispose } : { shouldHave });
-    traceToolReg(
-      `[ctxtool-reg] ${shouldHave ? '放开(本会话继承全局三个工具)' : '剪枝(本会话看不到三个工具)'}`
-      + ` dispose=${dispose ? '有' : '无'} dataRoot=${String(env?.dataRoot ?? '')} sk=${String(env?.sessionKey ?? '')}`,
-    );
-  } catch (e) {
-    traceToolReg('[ctxtool-reg] 剪枝异常: ' + String((e as Error)?.message ?? e).slice(0, 160));
   }
 }

@@ -108,6 +108,8 @@ export interface EmbedderStatus {
 export interface LocalEmbedder {
   /** 强制重置加载状态（失败退避 / 已加载实例都清掉），下次用到时重新加载 */
   reset?: () => void;
+  /** 单调递增的重置代次（每次 reset() 自增，供上层段落向量缓存联动失效） */
+  generation?: () => number;
   readonly modelDir: string;
   /** 当前状态(不触发加载) */
   status(): EmbedderStatus;
@@ -277,9 +279,16 @@ export function createLocalEmbedder(opts: { modelDir?: string; logger?: Logger; 
     logger?.info('[im-qqbot] 智能回复：已重置本地小模型状态，下次使用会重新加载');
   }
 
+  // 热路径查询向量短 LRU 缓存（消除单条消息内 scorer / recallLines / four-source 重复 3~5 次 ONNX 推理）
+  const QUERY_CACHE_MAX = 64;
+  const queryVecCache = new Map<string, number[]>();
+  const clearQueryCache = (): void => { queryVecCache.clear(); };
+  const resetWithCache = (): void => { clearQueryCache(); reset(); };
+
   const embedder: LocalEmbedder = {
     modelDir,
-    reset,
+    reset: resetWithCache,
+    generation: () => gen,
     status(): EmbedderStatus {
       const assets = checkModelAssets(modelDir);
       if (lexical && isLexAllowed()) return { available: true, modelDir, dims, loadMs, mode: 'lexical', reason: '程序兜底(字符 n-gram; 仅字面相似)' };
@@ -310,7 +319,34 @@ export function createLocalEmbedder(opts: { modelDir?: string; logger?: Logger; 
       if (lexical && isLexAllowed()) return 'lexical';
       return 'pending';
     },
-    embedQuery: (text) => run([text], true).then((r) => r?.[0]),
+    async embedQuery(text: string): Promise<number[] | undefined> {
+      const genBefore = gen;
+      const modeBefore = embedder.currentMode();
+      if (modeBefore !== 'pending') {
+        const ck = `${modeBefore}\0${text}`;
+        const hit = queryVecCache.get(ck);
+        if (hit) {
+          queryVecCache.delete(ck);
+          queryVecCache.set(ck, hit);
+          return hit;
+        }
+      }
+      const res = await run([text], true);
+      if (genBefore !== gen) return undefined;
+      const vec = res?.[0];
+      const modeAfter = embedder.currentMode();
+      if (vec && modeAfter !== 'pending') {
+        if (modeBefore === 'lexical' && modeAfter === 'model') queryVecCache.clear();
+        const ck = `${modeAfter}\0${text}`;
+        queryVecCache.delete(ck);
+        queryVecCache.set(ck, vec);
+        if (queryVecCache.size > QUERY_CACHE_MAX) {
+          const oldest = queryVecCache.keys().next().value;
+          if (oldest !== undefined) queryVecCache.delete(oldest);
+        }
+      }
+      return vec;
+    },
     embedPassages: (texts) => run(texts, false),
     warmup(): void {
       if (opts.enabled === false) return;

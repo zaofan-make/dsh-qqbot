@@ -18,7 +18,7 @@
  *     避免写盘瞬间被 kill 留下半截 JSON);
  *   - load 解析失败不再静默吞掉: 损坏文件改名 .corrupt-<ts> 保留取证, 空偏好继续。
  */
-import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, copyFileSync, unlinkSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, copyFileSync, unlinkSync, statSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { resolve, dirname } from 'node:path';
 import { homedir } from 'node:os';
@@ -102,6 +102,24 @@ export class PrefsStore {
   private readonly writtenOverrides = new Set<string>();
   /** 损坏文件只备份一次（避免每次写入都产出新备份） */
   private corruptedBackedUp = false;
+  /** 存在尚未成功落盘的内存改动（写盘失败后为 true，仅在 renameSync 成功后清零） */
+  private dirty = false;
+  /** 最近一次 load()/write() 观测到的共享文件 stat 指纹（防止其他写者改盘后本实例误短路） */
+  private lastDiskSig = '';
+
+  private diskSig(): string {
+    try {
+      const st = statSync(this.prefsPath);
+      return `${st.mtimeMs}:${st.size}:${st.ctimeMs}:${st.ino}`;
+    } catch {
+      return '';
+    }
+  }
+
+  private isDiskUnchanged(): boolean {
+    if (this.dirty || !this.lastDiskSig) return false;
+    return this.diskSig() === this.lastDiskSig;
+  }
 
   /**
    * @param debugLog 调试日志回调
@@ -382,6 +400,7 @@ export class PrefsStore {
   }
 
   setSessionId(sessionKey: string, sessionId: string): void {
+    if (this.isDiskUnchanged() && this.sessionIds.get(sessionKey) === sessionId && !this.deleted.sessionIds.has(sessionKey)) return;
     this.sessionIds.set(sessionKey, sessionId);
     this.deleted.sessionIds.delete(sessionKey);
     this.write();
@@ -404,6 +423,14 @@ export class PrefsStore {
   }
 
   setSessionCfg(sessionKey: string, cfg: SessionCfgFingerprint): void {
+    const cur = this.sessionCfg.get(sessionKey);
+    if (
+      this.isDiskUnchanged()
+      && cur
+      && cur.cwd === cfg.cwd
+      && cur.preset === cfg.preset
+      && !this.deleted.sessionCfg.has(sessionKey)
+    ) return;
     this.sessionCfg.set(sessionKey, cfg);
     this.deleted.sessionCfg.delete(sessionKey);
     this.write();
@@ -427,6 +454,7 @@ export class PrefsStore {
   }
 
   setSessionPreset(sessionKey: string, preset: string): void {
+    if (this.isDiskUnchanged() && this.sessionPresets.get(sessionKey) === preset && !this.deleted.sessionPresets.has(sessionKey)) return;
     this.sessionPresets.set(sessionKey, preset);
     this.deleted.sessionPresets.delete(sessionKey);
     this.write();
@@ -485,6 +513,7 @@ export class PrefsStore {
           if (typeof preset === 'string' && preset) this.sessionPresets.set(key, preset);
         }
       }
+      this.lastDiskSig = this.diskSig();
     } catch (err) {
       // 2026-09-06 (PR #41): 解析失败不静默 —— 损坏文件改名 .corrupt-<ts> 保留取证, 空偏好继续。
       // 旧行为只在 debug 时打一行日志然后以空偏好继续, 坏文件会被下次 write 覆盖, 无法事后排查。
@@ -623,11 +652,13 @@ export class PrefsStore {
   }
 
   private write(): void {
+    this.dirty = true;
     try {
       this.prune();   // 防无限膨胀
       mkdirSync(dirname(this.prefsPath), { recursive: true });
       // ★ 2026-10-31（同步上游 e49dadf）：写前**重读磁盘并合并** —— 这个文件是多写者共享的
       //   （同进程多实例 / 跨进程多 profile），旧逻辑拿内存全量覆盖 ⇒ 别人的映射被抹掉。
+      //   ⚠️ 本次合并必须使用完整墓碑集合，不能提前裁掉刚由 prune() 产出的墓碑。
       const data = this.mergeDisk(this.readDiskState());
       // 原子写：同目录临时文件 + rename（同分区原子，崩溃不留半份文件）。
       // ⚠️ tmp 名**必须带 pid + 随机后缀**：固定名时两个进程会写同一个 tmp，
@@ -636,6 +667,16 @@ export class PrefsStore {
       try {
         writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
         renameSync(tmpPath, this.prefsPath);
+        this.dirty = false;
+        this.lastDiskSig = this.diskSig();
+        // 仅在合并写盘成功后回收超限墓碑，避免未落盘前误丢过滤依据
+        for (const tomb of Object.values(this.deleted)) {
+          while (tomb.size > 600) {
+            const oldest = tomb.keys().next().value;
+            if (oldest === undefined) break;
+            tomb.delete(oldest);
+          }
+        }
       } catch (err) {
         try { unlinkSync(tmpPath); } catch { /* 可能不存在 */ }
         throw err;

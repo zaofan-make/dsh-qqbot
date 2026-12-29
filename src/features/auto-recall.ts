@@ -32,48 +32,41 @@ export interface AutoRecallCfg {
  * ★★ 4.3：**必须按文件分桶（Map）** —— 原来是**单槽** `let cache`，
  *   多账号时 A 读一次、B 读一次会互相顶掉 ⇒ 命中率 0%（等于每次调用都读盘 + parse）。
  */
-const cache = new Map<string, { at: number; value: AutoRecallCfg | undefined }>();
+const cache = new Map<string, { at: number; file: string; value: AutoRecallCfg | undefined }>();
 
 const TTL_MS = 1000;
+
+function nsCacheKeyOf(cfg: unknown): string {
+  const c = cfg as { settingsNs?: string; ns?: string } | undefined;
+  return `${resolveProfileName()}\0${String(c?.settingsNs || c?.ns || 'im-qqbot').trim()}`;
+}
 
 /** 设置文件路径：与 settings 落盘位置一致（`~/.dsh/qqbot-settings/<profile>/<ns>.json`） */
 function settingsFileOf(cfg: unknown): string {
   const c = cfg as { settingsNs?: string; ns?: string } | undefined;
-  // ★★ 4.3：**不要硬编码 profile** —— 原来写死 `DSH_PROFILE || 'web'`，
-  //   而 `settings-host.js` / `index.ts` 走的是 `resolveProfileName()`（DSH_PROFILE → 代码位置 → 扫描）。
-  //   两边不一致时这里会读到**别的 profile** 的设置（面板改了不生效 / 用了别人机器的规则）。
   const prof = resolveProfileName();
   const ns0 = String(c?.settingsNs || c?.ns || 'im-qqbot').trim();
-  // 与写入方同口径：新路径优先 → 老路径兜底（老数据不丢）
   const paths = nsPathsOf(dshHomePath(), ns0, prof);
   if (existsSync(paths.file)) return paths.file;
   if (existsSync(paths.legacyFile)) return paths.legacyFile;
-  return paths.file;   // 都不存在 → 返回新路径（读失败走闭包兜底）
-  // ★★ 2026-11-14（CodeRabbit 抓到）：默认命名空间必须与**写入方**一致。
-  //   src/index.ts:172/213 的默认是 'im-qqbot'（主账号），这里我照抄旧代码写成了
-  //   'im-qqbot-2' ⇒ 主实例（settingsNs 未设置）会去读**别人的** im-qqbot-2.json：
-  //   读不到 → 回退闭包（面板设置不生效）；读得到 → 直接用另一台机器人的撤回/禁言规则。
-
+  return paths.file;
 }
 
 /**
  * 解析自动撤回配置：**磁盘（面板值）优先 → 闭包兜底**。
- *
- * 注意：磁盘读失败（文件不存在 / JSON 坏）时退回闭包值，这是**故意**的 ——
- * 读不到盘不该让自动撤回整体失效。这与"实例归属解析必须 fail-closed"是两回事：
- * 这里兜的是同一实例内的两份配置副本，不是另一个实例的状态。
  */
 export function resolveAutoRecall(cfg: unknown): AutoRecallCfg | undefined {
   const closure = (cfg as { groupAdmin?: { autoRecall?: AutoRecallCfg } } | undefined)
     ?.groupAdmin?.autoRecall;
 
-  const file = settingsFileOf(cfg);
+  const ck = nsCacheKeyOf(cfg);
   const now = Date.now();
-  const hit = cache.get(file);
+  const hit = cache.get(ck);
   if (hit && now - hit.at < TTL_MS) {
     return hit.value ?? closure;
   }
 
+  const file = settingsFileOf(cfg);
   let disk: AutoRecallCfg | undefined;
   try {
     const j = JSON.parse(readFileSync(file, 'utf8')) as {
@@ -83,20 +76,18 @@ export function resolveAutoRecall(cfg: unknown): AutoRecallCfg | undefined {
   } catch {
     disk = undefined;
   }
-  cache.set(file, { at: now, value: disk });
+  cache.set(ck, { at: now, file, value: disk });
   return disk ?? closure;
 }
 
 /**
  * ★★ 4.3（第二版修正）：按文件路径**立刻失效**缓存。
- *
- * 为什么需要：`recall_keywords` 写完设置文件后，本模块的 1s TTL 缓存里可能还是旧值 ——
- * 工具描述写着"改完 live 生效"，实际最多要等 1 秒，且如果同一 tick 内被读会读到旧规则。
- * 传多个路径（新 + 老）是因为读取时会按"新优先、老兜底"选，两个键都得清。
  */
 export function invalidateAutoRecallCache(...files: string[]): void {
-  for (const f of files) {
-    if (f) cache.delete(f);
+  const targets = new Set(files.filter(Boolean));
+  if (targets.size === 0) return;
+  for (const [k, v] of cache) {
+    if (targets.has(v.file) || targets.has(k)) cache.delete(k);
   }
 }
 

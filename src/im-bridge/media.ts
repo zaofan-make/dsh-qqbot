@@ -247,9 +247,16 @@ export function rememberScopedImImagePath(
       }) + '\n',
       'utf8',
     );
-    imImageIndexCache.delete(file);
-    if (statSync(file).size > IM_IMAGE_INDEX_COMPACT_BYTES) {
+    const st = statSync(file);
+    if (st.size > IM_IMAGE_INDEX_COMPACT_BYTES) {
       compactImImageIndex(file);
+    } else {
+      // 原地更新内存缓存并同步新 sig，避免下次 miss 时整份 512KB JSONL 同步重解析
+      const hit = imImageIndexCache.get(file);
+      if (hit) {
+        hit.map.set(key, { p: lp, ...(sid ? { sid } : {}), ...(sdir ? { sdir } : {}) });
+        hit.sig = `${st.mtimeMs}:${st.size}`;
+      }
     }
   } catch { /* ignore */ }
 }
@@ -523,7 +530,9 @@ export async function materializeOfficialMedia(
           });
           const res = await Promise.race([readPromise, timeoutPromise]);
           if (res?.data && res.data.byteLength > 0) {
-            buf = Buffer.from(res.data);
+            buf = Buffer.isBuffer(res.data)
+              ? res.data
+              : Buffer.from(res.data.buffer, res.data.byteOffset, res.data.byteLength);
             if (res.mime) mime = res.mime;
           } else if (res?.skipped) {
             logger.debug?.(`[im-bridge][media] 跳过下载 ${chatKey} #${seq}.${idx}: ${res.skipped}`);
@@ -923,7 +932,9 @@ export async function downloadOfficialImMedia(
           };
         }
 
-        const buf = Buffer.from(res.data);
+        const buf = Buffer.isBuffer(res.data)
+          ? res.data
+          : Buffer.from(res.data.buffer, res.data.byteOffset, res.data.byteLength);
         const sniffed = sniffImageExtAndMime(buf);
         // 沿用 10 MiB 图片自动聚合上限：>10 MiB 但 <=50 MiB 的大图仍允许按需落盘返回，但不登记进自动图片索引
         const isVerifiedImage = Boolean(sniffed) && buf.length <= MAX_IMAGE_BYTES;

@@ -13,7 +13,7 @@
  *   · 但"本进程显式清空档位"必须压住磁盘旧值（不能反向复活）。
  */
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PrefsStore } from './prefs-store.js';
@@ -209,5 +209,46 @@ describe('墓碑指纹 — 只压「本进程删掉的那一份」（CodeRabbit 
     const store = freshStoreWith({});
     store.setOverride(KEY, { provider: 'p', model: 'm', effort: '   ' });
     expect(readFile().overrides[KEY]).toEqual({ provider: 'p', model: 'm' });
+  });
+});
+
+describe('热路径写盘防重（同值短路不重写 model-prefs.json）', () => {
+  it('磁盘未变时 setSessionId / setSessionCfg / setSessionPreset 写入相同值不触发重写；其他写者改盘后允许写回', () => {
+    dir = mkdtempSync(join(tmpdir(), 'qbprefs-'));
+    file = join(dir, 'model-prefs.json');
+    writeFileSync(file, JSON.stringify({
+      overrides: {},
+      sessionIds: { [PEER]: 'sid1' },
+      sessionCfg: { [PEER]: { cwd: '/w1', preset: 'p1' } },
+      sessionPresets: { [PEER]: 'p1' },
+    }, null, 2), 'utf8');
+    const oldTime = new Date(2020, 0, 1);
+    utimesSync(file, oldTime, oldTime);
+    const beforeMtime = statSync(file).mtimeMs;
+
+    const store = new PrefsStore(undefined, dir);
+    store.setSessionId(PEER, 'sid1');
+    store.setSessionCfg(PEER, { cwd: '/w1', preset: 'p1' });
+    store.setSessionPreset(PEER, 'p1');
+    expect(statSync(file).mtimeMs).toBe(beforeMtime);
+
+    // 另一个写者把磁盘改成了 p2 ⇒ 本实例再显式设 p1 绝不误短路，必须写回 p1
+    const other = new PrefsStore(undefined, dir);
+    other.setSessionPreset(PEER, 'p2');
+    expect((JSON.parse(readFileSync(file, 'utf8')) as { sessionPresets: Record<string, string> }).sessionPresets[PEER]).toBe('p2');
+
+    store.setSessionPreset(PEER, 'p1');
+    expect((JSON.parse(readFileSync(file, 'utf8')) as { sessionPresets: Record<string, string> }).sessionPresets[PEER]).toBe('p1');
+  });
+
+  it('超过 1000 条淘汰产生 >600 墓碑时，本次 mergeDisk 仍完整过滤旧记录不复活', () => {
+    const sessionIds: Record<string, string> = {};
+    for (let i = 0; i < 1001; i += 1) sessionIds[`k${i}`] = `v${i}`;
+    const store = freshStoreWith({}, sessionIds);
+    store.setSessionId('k_new', 'v_new');
+    const diskIds = (JSON.parse(readFileSync(file, 'utf8')) as { sessionIds: Record<string, string> }).sessionIds;
+    expect(Object.keys(diskIds).length).toBeLessThanOrEqual(300);
+    expect(diskIds.k0).toBeUndefined();
+    expect(diskIds.k_new).toBe('v_new');
   });
 });

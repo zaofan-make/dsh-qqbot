@@ -697,21 +697,6 @@ function mergeDeepOne(cur, patch) {
   return out;
 }
 
-/**
- * 判断一个值是不是"密钥被掩码污染"（issue #21 的兜底）。
- * 真实 QQ 机器人 secret 是 32 位字母数字；'********' 只有 8 个星号。
- * 用于落盘前拦截与启动自检告警，避免把坏值当真值用。
- */
-function looksMaskedSecret(v) {
-  if (typeof v !== 'string') return false;
-  const t = v.trim();
-  if (!t) return false;
-  if (t === SECRET_MASK) return true;
-  if (/^\*+$/.test(t)) return true;                 // 全是星号
-  if (/^[\u2022\u25cf\u25cb\uFF0A\uFF03]+$/.test(t)) return true; // 各种圆点/星号占位
-  return false;
-}
-
 /** 按 (条目, **所属映射**, 键名) 去掉重复键，保留**最后一次**出现（YAML 语义）。
  *  2026-09-24 兜底：写 patch 前必跑。重复键会让宿主的 YAML 严格解析直接抛错
  *  （YAMLException: duplicated mapping key）→ dsh 完全启动不了。
@@ -3095,10 +3080,11 @@ export function apply(ctx) {
     } catch { _zlibLazy = null; }
     return _zlibLazy;
   }
-  const _cwdHeaderCache = new Map();              // dirName → cwd（结果稳定，缓存不过期）
+  const _cwdHeaderCache = new Map();              // dirName → { cwd, at }（负缓存 60s，防反复全目录解压）
   function readCwdFromSessionHeader(dirName) {
     if (!dirName) return '';
-    if (_cwdHeaderCache.has(dirName)) return _cwdHeaderCache.get(dirName);
+    const hit = _cwdHeaderCache.get(dirName);
+    if (hit && (hit.cwd || Date.now() - hit.at < 60000)) return hit.cwd;
     let result = '';
     const z = getZlibSync();
     if (z) {
@@ -3125,7 +3111,11 @@ export function apply(ctx) {
         }
       }
     }
-    if (result) _cwdHeaderCache.set(dirName, result);
+    _cwdHeaderCache.set(dirName, { cwd: result, at: Date.now() });
+    if (_cwdHeaderCache.size > 256) {
+      const oldest = _cwdHeaderCache.keys().next().value;
+      if (oldest !== undefined) _cwdHeaderCache.delete(oldest);
+    }
     return result;
   }
 
@@ -3197,17 +3187,23 @@ export function apply(ctx) {
       return '/' + decoded.join('/');
     } catch { return ''; }
   }
+  let _workspacesCache = null;
   route(ctx, 'GET', '/api/qqbot-settings/workspaces', async (_req, res) => {
     try {
+      if (_workspacesCache && Date.now() - _workspacesCache.at < 5000) {
+        return writeJson(res, 200, { workspaces: _workspacesCache.workspaces });
+      }
       const sessionsRoot = join(homedir(), '.dsh', 'sessions');
+      const reg = (typeof ctx.get === 'function') ? ctx.get('workspaceRegistry') : null;
       const out = [];
       if (existsSync(sessionsRoot)) {
         for (const ent of readdirSync(sessionsRoot, { withFileTypes: true })) {
           if (!ent.isDirectory() || ent.name.includes('~deleting-')) continue;
           const dir = join(sessionsRoot, ent.name);
           let count = 0;
+          const sidSet = new Set();
           try {
-            // 会话文件(.zstd)在 workspace 目录的深层子目录里, 需递归统计
+            // 单遍遍历同时统计 .zstd 数量并收集 UUID 会话目录，避免 decodeSessionDirName 二次递归扫盘
             const stack = [dir];
             while (stack.length) {
               const cur = stack.pop();
@@ -3215,16 +3211,22 @@ export function apply(ctx) {
                 if (f.name.includes('~deleting-')) continue;
                 const p = join(cur, f.name);
                 if (f.isDirectory()) {
+                  if (/^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(f.name)) sidSet.add(f.name);
                   stack.push(p);
                 } else if (f.isFile() && f.name.endsWith('.zstd')) count += 1;
               }
             }
           } catch { /* 目录读取失败忽略 */ }
-          const path = decodeSessionDirName(ent.name);
+          let path = '';
+          if (reg && typeof reg.list === 'function' && sidSet.size) {
+            try { path = resolveWorkspacePathFromRegistry(reg, sidSet) || ''; } catch { path = ''; }
+          }
+          if (!path) path = decodeSessionDirName(ent.name);
           out.push({ dir: ent.name, path: path || ent.name, count });
         }
       }
       out.sort((a, b) => b.count - a.count);
+      _workspacesCache = { at: Date.now(), workspaces: out };
       writeJson(res, 200, { workspaces: out });
     } catch (e) { writeJson(res, 500, { error: String(e?.message ?? e) }); }
   });
@@ -3642,126 +3644,6 @@ export function apply(ctx) {
     writeFileSync(PATCH_FILE, text, 'utf8');
   patchCache = null;   // ★ Batch 3.5：写盘后失效（防 Windows 同毫秒同字节改写撞 mtimeMs:size 指纹）
     return { ok: true, backup: bak, newId, from: 'document' };
-  }
-
-  /** YAML 标量序列化。forceQuote=true 时强制加引号（保留原字段的字符串类型 —— 例如 appId
-   *  的 schema 是 string，裸写数字会被 YAML 解析成 number → 宿主 schema 校验失败）。 */
-  function yScalar(v, forceQuote) {
-    if (v === null || v === undefined) return "''";
-    if (typeof v === 'boolean') return String(v);
-    const s = String(v);
-    if (typeof v === 'number' && !forceQuote) return s;       // 真正的数字字段（historyLimit 等）保持数字
-    if (forceQuote) return "'" + s.replace(/'/g, "''") + "'";
-    if (typeof v === 'string') {
-      if (s === '' || /[:#'"\[\]{}&*!|>%@`,]/.test(s) || /^\s|\s$/.test(s) || /^(true|false|null|~|-?\d)/i.test(s)) {
-        return "'" + s.replace(/'/g, "''") + "'";
-      }
-    }
-    return s;
-  }
-  /** 把值序列化成"一行 YAML"（数组走流式，避免多行插入）。keepType 提示按原字段类型保真。 */
-  function yValue(v, keepQuoted, origWasArray) {
-    if (Array.isArray(v)) {
-      if (!v.length) return '[]';
-      return '[' + v.map((it) => yScalar(it, typeof it === 'string')).join(', ') + ']';
-    }
-    if (v === '' || v === null || v === undefined) {
-      // ⚠️ 空值必须看原字段类型：原本是数组的（owners）写成 `''` 会让宿主 schema 校验失败
-      return origWasArray ? '[]' : "''";
-    }
-    return yScalar(v, keepQuoted || typeof v === 'string');
-  }
-
-  /**
-   * 把一批字段合并进 profile patch 里某个 entry 的 `config`（dsh 0.1.7 路径，2026-09-24）。
-   *
-   * 为什么需要：0.1.7 的 `settings.update()` 只接受 **schema 里声明为 volatile** 的字段
-   * （源码：`const form = volatileForm(schema); if (!form) throw new Error('Plugin entry "x" has no volatile fields')`），
-   * 本插件用自定义 config、没有 schemastery schema → 保存必被拒。这里改为直接改 profile patch：
-   * **已存在的字段就地替换值**；patch 里没有的字段记入 `missing` 返回给前端（不擅自新增结构）。
-   * 支持一层嵌套对象。写前自动备份，换行逐行保真。
-   */
-  function mergeEntryConfigInPatch(entryId, patch) {
-    try {
-      if (!existsSync(PATCH_FILE)) return { ok: false, error: 'profile patch 不存在' };
-      if (!patch || typeof patch !== 'object') return { ok: false, error: 'patch 必须是对象' };
-      const raw = readFileSync(PATCH_FILE, 'utf8');
-      const parts = raw.split(/(\r\n|\n)/);
-      const lineTexts = [];
-      const eols = [];
-      for (let i = 0; i < parts.length; i++) {
-        if (i % 2 === 0) lineTexts.push(parts[i]);
-        else eols.push(parts[i]);
-      }
-      const esc = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const headRe = new RegExp('^\\s*-\\s*id:\\s*[\'"]?' + esc(entryId) + '[\'"]?\\s*$');
-      const start = lineTexts.findIndex((l) => headRe.test(l));
-      if (start < 0) return { ok: false, error: '在 profile patch 里找不到 entry ' + entryId };
-      const headIndent = (lineTexts[start].match(/^\s*/) || [''])[0].length;
-      let end = lineTexts.length;
-      for (let i = start + 1; i < lineTexts.length; i++) {
-        const ind = (lineTexts[i].match(/^\s*/) || [''])[0].length;
-        if (/- /.test(lineTexts[i]) && ind <= headIndent) { end = i; break; }
-      }
-      let ci = -1;
-      for (let i = start + 1; i < end; i++) {
-        if (/^\s*config:\s*$/.test(lineTexts[i])) { ci = i; break; }
-      }
-      if (ci < 0) return { ok: false, error: 'entry ' + entryId + ' 在 profile patch 里没有 config: 段' };
-      const cfgIndent = (lineTexts[ci].match(/^\s*/) || [''])[0].length;
-      const keyIndent = cfgIndent + 2;
-      let cEnd = ci + 1;
-      for (let i = ci + 1; i < end; i++) {
-        if (lineTexts[i].trim() && ((lineTexts[i].match(/^\s*/) || [''])[0]).length <= cfgIndent) break;
-        cEnd = i + 1;
-      }
-      const missing = [];
-      const setKey = (key, value, from, to, indent) => {
-        // ⚠️ 脱敏占位符绝不写回（2026-09-24 实测事故）：设置页读到的是 viewOf 打码过的
-        //    `__REDACTED__`，若原样写入就会把真密钥覆盖掉。这个值一律视为"未修改"。
-        if (value === '__REDACTED__') return true;
-        if (value === SECRET_MASK) return true;   // ★ issue #21：回显掩码不算修改
-        const re = new RegExp('^\\s{' + indent + '}' + esc(key) + ':\\s*(.*)$');
-        for (let i = from; i < to; i++) {
-          if (!re.test(lineTexts[i])) continue;
-          if (value && typeof value === 'object' && !Array.isArray(value)) {
-            let subEnd = i + 1;
-            for (let j = i + 1; j < to; j++) {
-              if (lineTexts[j].trim() && ((lineTexts[j].match(/^\s*/) || [''])[0]).length <= indent) break;
-              subEnd = j + 1;
-            }
-            for (const [k, v] of Object.entries(value)) {
-              if (v === undefined) continue;
-              if (!setKey(k, v, i + 1, subEnd, indent + 2)) missing.push(key + '.' + k);
-            }
-            return true;
-          }
-          // 按**原字段类型**保真写入（引号风格 / 数组 / 空值），避免写坏宿主 schema：
-          // 实测踩坑：appId 裸写数字 → "expected string"；owners 空值写成 '' → "expected array"
-          const origRaw = String(lineTexts[i] || '');
-          const origVal = ((origRaw.match(/:\s*(.*)$/) || [])[1] || '').trim();
-          const origWasArray = origVal === '[]' || origVal.startsWith('- ');
-          const keepQuoted = /^['"]/.test(origVal);
-          lineTexts[i] = ' '.repeat(indent) + key + ': ' + yValue(value, keepQuoted, origWasArray);
-          return true;
-        }
-        return false;
-      };
-      for (const [k, v] of Object.entries(patch)) {
-        if (v === undefined) continue;
-        if (!setKey(k, v, ci + 1, cEnd, keyIndent)) missing.push(k);
-      }
-      let out = '';
-      for (let i = 0; i < lineTexts.length; i++) {
-        out += lineTexts[i];
-        if (i < eols.length) out += eols[i];
-      }
-      const bak = PATCH_FILE + '.bak-cfg-' + Date.now();
-      try { writeFileSync(bak, raw, 'utf8'); } catch { /* 备份失败不阻塞 */ }
-      writeFileSync(PATCH_FILE, quoteNumericIds(out), 'utf8');
-  patchCache = null;   // ★ Batch 3.5：写盘后失效（防 Windows 同毫秒同字节改写撞 mtimeMs:size 指纹）
-      return { ok: true, backup: bak, missing };
-    } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
   }
 
   /** 写回人设正文（只替换那段块标量，写前自动备份整个 patch）。
@@ -4288,7 +4170,7 @@ export function apply(ctx) {
     writeJson(res, 200, { items, total: items.length });
   });
 
-  // 缩略图: /api/qqbot-settings/sticker-img?id=xxx (id 由 store 内部解析路径, 不外接路径)
+  // 缩略图: /api/qqbot-settings/sticker-img?id=xxx (id 由 store 内部解析路径, 不外接路径; 流式输出避免并发卡事件循环)
   route(ctx, 'GET', '/api/qqbot-settings/sticker-img', async (req, res) => {
     const u = new URL(req.url ?? '/', 'http://x');
     const id = u.searchParams.get('id') || '';
@@ -4296,10 +4178,29 @@ export function apply(ctx) {
     const meta = store.get(id);
     if (!meta) return writeJson(res, 404, { error: 'not found' });
     const p = store.pathOf(id);
-    const buf = readFileSync(p);
+    try {
+      await access(p, fsConstants.R_OK);
+    } catch (e) {
+      const code = (e && e.code === 'ENOENT') ? 404 : 403;
+      return writeJson(res, code, { error: code === 404 ? 'not found' : 'unreadable' });
+    }
+    if (res.destroyed || res.writableEnded) return;
     const ext = extname(p).replace('.', '').toLowerCase();
-    res.writeHead(200, { 'content-type': MIME[ext] ?? 'application/octet-stream', 'cache-control': 'private, max-age=3600' });
-    res.end(buf);
+    const rs = createReadStream(p);
+    res.on('close', () => { try { rs.destroy(); } catch { /* ignore */ } });
+    rs.once('open', () => {
+      if (res.destroyed || res.writableEnded) { try { rs.destroy(); } catch { /* ignore */ } return; }
+      res.writeHead(200, { 'content-type': MIME[ext] ?? 'application/octet-stream', 'cache-control': 'private, max-age=3600' });
+      rs.pipe(res);
+    });
+    rs.on('error', (e) => {
+      if (!res.headersSent) {
+        const code = (e && e.code === 'ENOENT') ? 404 : (e && e.code === 'EACCES' ? 403 : 500);
+        writeJson(res, code, { error: 'read failed' });
+      } else {
+        try { res.destroy(); } catch { /* ignore */ }
+      }
+    });
   });
 
   // 批量: {op:'promote'|'trash'|'restore'|'tag', ids:[], tags?:string[], desc?:string}
@@ -4584,16 +4485,14 @@ export function apply(ctx) {
       const u = new URL(req.url ?? '/', 'http://x');
       const sessionId = (u.searchParams.get('sessionId') || '').trim();
       if (!sessionId) return writeJson(res, 400, { error: 'sessionId 必填' });
+      // 先查 15s 缓存再做 parsePatch / nsBot，避免每次命中缓存还反复深拷贝整个 patch
+      const cache = (globalThis.__qqsLookupCache = globalThis.__qqsLookupCache || new Map());
+      const cached = cache.get(sessionId);
+      if (cached && Date.now() - cached.at < 15000) return writeJson(res, 200, cached.data);
+
       const { bots } = parsePatch();
       const botByNs = new Map();
       for (const bot of bots) {
-        // ⚠️ 2026-09-28：appId/cwd 可能只在【自有存储】里（2026-09-24 起的保存策略），
-        //   合并后再判断，否则这类账号会被误跳过。
-        // ⚠️ 2026-10-28 修（"未命中 QQ 会话"的根因）：
-        //   patch.yml 里早就没有 cwd 了（只写自有存储），光 mergeOwnIntoCfg 还差一步 ——
-        //   数据根 = dataRoot > `{cwd}/dshqqbot`，不是 cwd 本身；照 cwd 拼 .qqbot / 表情包
-        //   会落到工作目录根上（文件不存在 → 快路 A/B 全空 → 永远未命中）。
-        //   nsBot 已经按这个规则算好数据根（bot.cwd），直接复用它。
         const merged = nsBot(bot.id);
         if (bot.disabled || !merged) continue;
         botByNs.set(bot.id, merged);
@@ -4601,7 +4500,6 @@ export function apply(ctx) {
       const hits = [];
       const seen = new Set();
       // 按实例台账补昵称(dataRoot/表情包/known-chats.jsonl)
-      // ⚠️ 2026-10-28：加 30s 缓存 —— 每次 lookup 都重新扫台账是"判断命中慢"的另一半原因。
       const nameOf = (ns, scope, peerId) => {
         const bot = botByNs.get(ns);
         if (!bot) return '';
@@ -4609,28 +4507,26 @@ export function apply(ctx) {
         const ck = ns + '|' + scope + '|' + peerId;
         const hitN = nc.get(ck);
         if (hitN && Date.now() - hitN.at < 30000) return hitN.name;
+        const putName = (name) => {
+          nc.set(ck, { at: Date.now(), name });
+          if (nc.size > 500) {
+            const oldest = nc.keys().next().value;
+            if (oldest !== undefined) nc.delete(oldest);
+          }
+          return name;
+        };
         try {
           const cwd = bot.cwd;   // nsBot.cwd = 数据根（不是工作目录）
-          // ★ 2026-11-05（issue #39 问题 2 后半）：
-          //   原来只读 known-chats 台账 —— 它对 **group** 记的是「最近发言人昵称」，
-          //   于是面板顶栏把群显示成某个成员的名字。群名应该以 **groups.json 注册表**为准
-          //   （与设置面板群列表同一个数据源）。台账只用来兜底 c2c / 注册表里没名字的群。
           if (scope === 'group') {
             try {
               const reg = readGroupsJson(cwd);
               const g = reg && reg[peerId];
               const gn = g && (g.name || g.groupName);
-              if (gn && String(gn).trim()) {
-                const name = String(gn).trim();
-                nc.set(ck, { at: Date.now(), name });
-                return name;
-              }
+              if (gn && String(gn).trim()) return putName(String(gn).trim());
             } catch { /* 没有注册表 → 走台账兜底 */ }
           }
           const ld = chatLedgerNames(join(cwd, '表情包')).get(scope + ':' + peerId);
-          const name = (ld && ld.name) || '';
-          nc.set(ck, { at: Date.now(), name });
-          return name;
+          return putName((ld && ld.name) || '');
         } catch { return '' }
       };
       const pushHit = (ns, scope, peerId, name, via) => {
@@ -4639,14 +4535,6 @@ export function apply(ctx) {
         seen.add(key);
         hits.push({ ns, scope, peerId, name, via });
       };
-      // ★ 2026-10-28（主人反馈"判断命中要两三秒、悬浮球显隐太慢"）：
-      //   ① 结果缓存 15s（front 端 5s 轮一次，命中缓存基本零延迟）；
-      //   ② 快路优先：prefs(单文件 JSON) → derive(台账/群注册表) → **最后**才 session-registry
-      //      （那个 `await import('./dist/...')` 冷启动要几百 ms 到数秒，是主要慢因）；
-      //      快路命中就直接返回，不再等它。
-      const cache = (globalThis.__qqsLookupCache = globalThis.__qqsLookupCache || new Map());
-      const cached = cache.get(sessionId);
-      if (cached && Date.now() - cached.at < 15000) return writeJson(res, 200, cached.data);
 
       // ① 快路 A：反查持久偏好（{dataRoot}/.qqbot/model-prefs.json 的 sessionKey → 最新 sessionId）
       //   覆盖"宿主刚启动、会话记录还没恢复"以及"fork/新建后 sessionId 是 randomUUID、derive 推不出"。
@@ -5647,20 +5535,7 @@ export function apply(ctx) {
   // ★ 全部走模块级单例 WS_HUB —— 跨 bot 实例共享（见文件顶部说明）
   const wsWatchers = WS_HUB.watchers;
 
-  // ★ 测试端点 1：手动触发一次广播（不用等 QQ 消息，专供调试）
-  route(ctx, 'POST', '/api/qqbot-settings/workspace/test-reorder', async (req, res) => {
-    try {
-      let body = {};
-      try { body = await readJsonBody(req); } catch { body = {}; }
-      const sid = body && typeof body.sessionId === 'string' ? body.sessionId : '';
-      wsBroadcast(sid);
-      writeJson(res, 200, { ok: true, watchers: wsWatchers.size, pushed: sid || '(空: 让前端自己挑一个)' });
-    } catch (e) {
-      writeJson(res, 500, { ok: false, error: String((e && e.message) || e) });
-    }
-  });
-
-  // ★ 测试端点 2：一眼看出「有没有浏览器在订阅、最后推了什么」
+  // ★ 测试端点：一眼看出「有没有浏览器在订阅、最后推了什么」
   route(ctx, 'GET', '/api/qqbot-settings/workspace/debug', async (req, res) => {
     try {
       writeJson(res, 200, { ok: true, watchers: WS_HUB.watchers.size, lastBroadcastAt: WS_HUB.last.at, lastSessionId: WS_HUB.last.sessionId, now: Date.now() });
@@ -6290,25 +6165,39 @@ export function apply(ctx) {
     const i = parts.lastIndexOf('lib');
     return i > 0 ? parts.slice(0, i).join(s) : dirname(p);
   }
-  function chatLedgerIndex(dir) {
+  function chatLedgerEntry(dir) {
     const file = join(dir, CHAT_LEDGER_NAME);
     let key = 'missing';
     try { const st = statSync(file); key = st.mtimeMs + ':' + st.size; } catch (e) { /* 台账还没建 */ }
     const hit = chatLedgerCache.get(file);
-    if (hit && hit.key === key) return hit.index;
+    if (hit && hit.key === key) return hit;
     const index = new Map();
+    const byUrl = new Map();
     try {
       for (const line of readFileSync(file, 'utf8').split('\n')) {
         const s = line.trim();
         if (!s) continue;
         try {
           const o = JSON.parse(s);
-          if (o && o.id && o.url) index.set(String(o.id), String(o.url)); // 后出现的覆盖 = 最新链接
+          if (o && o.id && o.url) {
+            const idStr = String(o.id);
+            const urlStr = String(o.url);
+            index.set(idStr, urlStr); // 后出现的覆盖 = 最新链接
+            byUrl.set(urlStr, idStr);
+          }
         } catch (e) { /* 坏行跳过 */ }
       }
     } catch (e) { /* 没有台账文件 */ }
-    chatLedgerCache.set(file, { key, index });
-    return index;
+    const entry = { key, index, byUrl };
+    chatLedgerCache.set(file, entry);
+    if (chatLedgerCache.size > 32) {
+      const oldest = chatLedgerCache.keys().next().value;
+      if (oldest !== undefined) chatLedgerCache.delete(oldest);
+    }
+    return entry;
+  }
+  function chatLedgerIndex(dir) {
+    return chatLedgerEntry(dir).index;
   }
   // 图片文件路径 → 台账里的 QQ 链接(查不到返回 '')
   function chatLedgerImageUrl(imgPath) {
@@ -6318,8 +6207,7 @@ export function apply(ctx) {
       return chatLedgerIndex(chatLedgerDirOf(imgPath)).get(id) || '';
     } catch (e) { return ''; }
   }
-  // 反向: QQ 链接 → { id, dir } —— 历史消息里那条链接以前被我们收进过图库, 现在还能对上号,
-  //   就说明**本地有这张图** → 前端可以改走本地(sticker-img / raw-media), 不必依赖会过期的 rkey。
+  // 反向: QQ 链接 → { id, dir }（O(1) 反查）
   function chatLedgerDirs() {
     const dirs = new Set();
     for (const k of chatLedgerCache.keys()) dirs.add(dirname(k));
@@ -6330,8 +6218,8 @@ export function apply(ctx) {
     const u = String(url || '');
     if (!/^https?:\/\//i.test(u)) return null;
     for (const dir of chatLedgerDirs()) {
-      const idx = chatLedgerIndex(dir);
-      for (const [id, link] of idx) if (link === u) return { id, dir };
+      const id = chatLedgerEntry(dir).byUrl.get(u);
+      if (id) return { id, dir };
     }
     return null;
   }
@@ -7082,33 +6970,6 @@ export function apply(ctx) {
     }
   });
 
-  // 面板文件选择器后端(小文件 base64 版): dock 旧客户端/小文件用, 落 dock-uploads。
-  route(ctx, 'POST', '/api/qqbot-settings/chat/upload', async (req, res) => {
-    const body = await readJsonBody(req);
-    if (!body || typeof body !== 'object') return writeJson(res, 400, { error: 'bad body' });
-    const bot = nsBot(String(body.ns || '').trim() || undefined);
-    if (!bot || !bot.cwd) return writeJson(res, 400, { error: '找不到该账号实例(请先在账号页配置 appId/appSecret)' });
-    const data = String(body.data || '');
-    const m = data.match(/^data:([^;]+);base64,(.*)$/s) || data.match(/^base64:(.*)$/s);
-    const b64 = m ? (m[2] || '') : data;
-    if (!b64) return writeJson(res, 400, { error: 'data(base64) 必填' });
-    let ext = String(body.ext || '').replace(/[^a-z0-9]/gi, '').toLowerCase();
-    if (!ext) ext = 'bin';
-    if (ext.length > 6) return writeJson(res, 400, { error: '扩展名不合法' });
-    try {
-      const buf = Buffer.from(b64, 'base64');
-      if (buf.length <= 0) return writeJson(res, 200, { ok: false, msg: '空文件' });
-      const dir = join(bot.cwd, '.qqbot', 'dock-uploads');
-      mkdirSync(dir, { recursive: true });
-      const name = 'up' + Date.now() + '-' + Math.floor(Math.random() * 1e6) + '.' + ext;
-      const target = join(dir, name);
-      writeFileSync(target, buf);
-      writeJson(res, 200, { ok: true, path: target });
-    } catch (e) {
-      writeJson(res, 500, { error: String((e && e.message) || e) });
-    }
-  });
-
   // 面板文件选择器后端(大文件流式版): dock 📎 选中的任意大小文件直接以 octet-stream body 上传,
   // 流式写盘(不占内存上限 readJsonBody 的 8MB), 落 cwd/.qqbot/dock-uploads → client 插 [MEDIA:kind|path]。
   // 参数走 query: ns(账号实例), ext(扩展名); body = 原始文件字节。
@@ -7420,57 +7281,63 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
     return true;
   }
 
-  // 入群申请红点汇总(悬浮球 dock 用): 遍历所有已配置实例, 返回各实例待审申请数(计数不上报明细)
+  // 入群申请红点汇总(悬浮球 dock 用): 先查 30s 缓存再读盘，缓存未命中时限流并发拉取
   route(ctx, 'GET', '/api/qqbot-settings/group/join-summary', async (_req, res) => {
     try {
       const { bots } = parsePatch();
+      const cache = (globalThis.__qqsJoinSummaryCache = globalThis.__qqsJoinSummaryCache || new Map());
       const out = [];
       for (const bot of bots) {
-        // ⚠️ 2026-09-28：凭据可能只在【自有存储】里（2026-09-24 起的保存策略），合并后再判断。
         bot.cfg = mergeOwnIntoCfg(bot.cfg || {}, bot.cfg?.settingsNs || bot.id);
         if (bot.disabled || !bot.cfg?.appId || !bot.cfg?.appSecret) continue;
         try {
           const ns = bot.id;
-          // ★ 2026-10-28（主人定）：这一条要同时满足三件事 —— 准确、快、和面板一致。
-          //   ① 数据根用 cfg.dataRoot（cwd 只是工作区，join-pending/groups 都在 <cwd>/<数据根> 下）；
-          //   ② 群集合与面板 accounts 同源：registry(groups.json) + pending + 表情包台账(known-chats)；
-          //   ③ 结果进 **30 秒内存缓存**：球每 10s 轮一次基本全部命中，只有过期那次才真去打官方接口
-          //      （6 个群串行调用很慢，这正是"打开面板才有、球上迟迟不亮"的另一半原因）。
+          const hit = cache.get(ns);
+          if (hit && Date.now() - hit.at < 30000) {
+            out.push({ ns, pending: hit.pending });
+            continue;
+          }
           const root = String(bot.cfg.dataRoot || '').trim() || String(bot.cwd || '');
           const reg = readGroupsJson(root);
           const pendM = readPendingJson(root);
           const gids = new Set([...Object.keys(reg), ...Object.keys(pendM)]);
           try {
             const st = getStickerStore(join(root, '表情包'));
-            const rawKnown = readFileSync(join(st.dataDir, 'known-chats.jsonl'), 'utf8');
-            for (const ln of rawKnown.split(String.fromCharCode(10))) {
-              const t = ln.trim(); if (!t) continue;
-              try {
-                const o = JSON.parse(t);
-                if (o && o.scope === 'group' && typeof o.id === 'string' && o.id) gids.add(o.id);
-              } catch { /* 坏行跳过 */ }
+            for (const o of knownChatsLinesOf(st.dataDir)) {
+              if (o && o.scope === 'group' && typeof o.id === 'string' && o.id) gids.add(o.id);
             }
           } catch { /* 无台账 */ }
-          const cache = (globalThis.__qqsJoinSummaryCache = globalThis.__qqsJoinSummaryCache || new Map());
-          const hit = cache.get(ns);
           let pending = 0;
-          if (hit && Date.now() - hit.at < 30000) {
-            pending = hit.pending;
-          } else {
-            try {
-              const gc = await groupClientOf(ns);
-              if (gc) {
-                for (const gid of gids) {
-                  if (!gid) continue;
+          try {
+            const gc = await groupClientOf(ns);
+            if (gc) {
+              const nowMs = Date.now();
+              const liveGids = [...gids].filter((gid) => {
+                if (!gid) return false;
+                const dk = `${ns || 'default'}:${gid}`;
+                const deadAt = DEAD_GROUP_CACHE.get(dk);
+                if (!deadAt || nowMs - deadAt >= 24 * 3600_000) return true;
+                const regLast = reg[gid] && typeof reg[gid].lastAt === 'number' ? reg[gid].lastAt : 0;
+                if (regLast > deadAt) {
+                  DEAD_GROUP_CACHE.delete(dk);
+                  return true;
+                }
+                return false;
+              });
+              const CONC = 5;
+              for (let i = 0; i < liveGids.length; i += CONC) {
+                const slice = liveGids.slice(i, i + CONC);
+                const results = await Promise.all(slice.map(async (gid) => {
                   try {
                     const r = await gc.client.listJoinRequests(gid);
-                    if (r.ok && Array.isArray(r.data?.list)) pending += r.data.list.length;
-                  } catch { /* 单群失败不阻断 */ }
-                }
+                    return (r.ok && Array.isArray(r.data?.list)) ? r.data.list.length : 0;
+                  } catch { return 0; }
+                }));
+                for (const n of results) pending += n;
               }
-            } catch { /* 实例异常按 0 处理 */ }
-            cache.set(ns, { at: Date.now(), pending });
-          }
+            }
+          } catch { /* 实例异常按 0 处理 */ }
+          cache.set(ns, { at: Date.now(), pending });
           out.push({ ns, pending });
         } catch { /* 实例失败跳过 */ }
       }
@@ -7555,7 +7422,8 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
   // ═══════════════════════════════════════════════════════════════════════════
   const EXT_KINDS = ['tools', 'commands', 'botplay', 'hooks', 'inbound', 'outbound'];
 
-  /** 扫一个 kind 目录，返回文件清单（只扫根下直接子文件，与宿主扫描口径一致） */
+  const _extScanMetaCache = new Map();
+  /** 扫一个 kind 目录，返回文件清单（只扫根下直接子文件，与宿主扫描口径一致；按 mtime:size 缓存设置页探测） */
   function scanExtKind(dir, dataRoot) {
     const out = [];
     let names = [];
@@ -7566,19 +7434,27 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
       let st = null;
       try { st = statSync(full); } catch { continue; }
       if (!st.isFile()) continue;
-      // 读文件，看有没有声明「设置页」（约定：文件里出现 qqbotSettingsPage 或 export const settingsPage）
-      // ★ 2026-11-30 去掉 `.slice(0, 4096)`（CodeRabbit #104）：`readFileSync` 本来就已读全文，
-      //   截断只是让"声明写在文件后半"的扩展在**列表里不显示 ⚙ 按钮**，而点进去（读全文）其实是有的
-      //   —— 两处口径不一致，比"多一次正则匹配"糟得多。
-      //   代价：正则可能在**注释**里命中 ⇒ 列表显示有设置页、点开却为空（fail-open 方向，可接受）。
+      const sig = `${st.mtimeMs}:${st.size}`;
+      const cached = _extScanMetaCache.get(full);
       let hasSettings = false;
       let title = '';
-      try {
-        const text = readFileSync(full, 'utf8');
-        hasSettings = /qqbotSettingsPage|export\s+const\s+settingsPage/.test(text);
-        const m = /qqbotSettingsPage[\s\S]{0,200}?title\s*:\s*['"]([^'"]+)['"]/.exec(text);
-        if (m) title = m[1];
-      } catch { /* 读不了就当没有 */ }
+      if (cached && cached.sig === sig) {
+        hasSettings = cached.hasSettings;
+        title = cached.title;
+      } else {
+        try {
+          const text = readFileSync(full, 'utf8');
+          hasSettings = /qqbotSettingsPage|export\s+const\s+settingsPage/.test(text);
+          const m = /qqbotSettingsPage[\s\S]{0,200}?title\s*:\s*['"]([^'"]+)['"]/.exec(text);
+          if (m) title = m[1];
+          // 仅在源码读取成功后写入缓存；EACCES 等瞬时读取失败不缓存，确保下次扫描可恢复
+          _extScanMetaCache.set(full, { sig, hasSettings, title });
+          if (_extScanMetaCache.size > 256) {
+            const oldest = _extScanMetaCache.keys().next().value;
+            if (oldest !== undefined) _extScanMetaCache.delete(oldest);
+          }
+        } catch { /* 读不了就当没有，不缓存失败状态 */ }
+      }
       out.push({
         __abs: full,   // 真实绝对路径，供 extensions 接口标 disabled
         name,
@@ -9209,29 +9085,6 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
     } finally {
       clearTimeout(t);
     }
-  }
-
-  /** 取 GitHub API JSON */
-  async function fetchJson(url, timeoutMs) {
-    const txt = await fetchText(url, timeoutMs);
-    return JSON.parse(txt);
-  }
-
-  /** 递归列出一个仓库子目录下的所有文件（GitHub contents API） */
-  async function listRepoFiles(repo, dir, apiBase) {
-    const out = [];
-    const base = apiBase || 'https://api.github.com';
-    async function walk(d, depth) {
-      if (depth > 6) return;
-      const items = await fetchJson(base + '/repos/' + repo + '/contents/' + encodeURI(d));
-      if (!Array.isArray(items)) return;
-      for (const it of items) {
-        if (it.type === 'file' && it.download_url) out.push({ path: it.path, url: it.download_url, size: it.size || 0 });
-        else if (it.type === 'dir') await walk(it.path, depth + 1);
-      }
-    }
-    await walk(dir, 0);
-    return out;
   }
 
   /**

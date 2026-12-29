@@ -149,45 +149,6 @@ window.__ModuleLoader__.load({
         h('div', { style: { fontSize: 34, marginBottom: 8, opacity: .5 } }, props.icon || '🕳'),
         h('div', { style: { fontSize: T.fsSm } }, props.text || '暂无数据'))
     }
-    // ★ P1-2：设置页统一错误/空态/骨架屏组件（与 dock 版 stateBox 共用 .qqs-state / .qqs-skel；供 P2 设置页各子页错误态接入复用）
-    function StateBox(props) {
-      var kind = (props && props.kind) || 'empty'
-      var M = {
-        network: ['📡', '连不上本机服务', '检查 DSH 是否还在运行'],
-        auth: ['🔒', '登录状态已失效', '刷新页面后重试'],
-        server: ['⚠️', '服务出错了' + (props && props.status ? '（' + props.status + '）' : ''), '可以复制详情反馈给作者'],
-        noTarget: ['🎯', '还没选聊天对象', '在上方下拉框里选一个群或私聊'],
-      }
-      if (!QQS_V2) {
-        if (kind === 'loading') return h('div', { style: { padding: '24px 0', textAlign: 'center', color: T.text3, fontSize: T.fsSm } }, (props && props.v1Text) || '加载中…')
-        var fb = M[kind] || [(props && props.icon) || '📭', (props && (props.v1Text || props.title)) || '暂无数据', '']
-        return h(Empty, { icon: fb[0], text: fb[1] })
-      }
-      if (kind === 'loading') {
-        return h('div', { className: 'qqs-skel', 'data-kind': 'loading' }, h('i'), h('i'), h('i'))
-      }
-      var m = M[kind] || [(props && props.icon) || '📭', (props && props.title) || '这里还没有内容', (props && props.sub) || '']
-      var acts = []
-      if ((kind === 'network' || kind === 'server') && props && props.onRetry) {
-        acts.push(h(SButton, { key: 'retry', variant: 'primary', size: 'sm', onClick: props.onRetry }, '重试'))
-      }
-      if (kind === 'auth') {
-        acts.push(h(SButton, { key: 'reload', variant: 'primary', size: 'sm', onClick: function () { try { window.location.reload() } catch (e) {} } }, '刷新页面'))
-      }
-      if (kind === 'server' && props && props.detail) {
-        acts.push(h(SButton, { key: 'copy', size: 'sm', onClick: function () {
-          try { if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(String(props.detail)) } catch (e) {}
-        } }, '复制详情'))
-      }
-      if (props && props.action) {
-        acts.push(h(SButton, { key: 'act', variant: 'primary', size: 'sm', onClick: props.action.onClick }, props.action.label))
-      }
-      return h('div', { className: 'qqs-state', 'data-kind': kind },
-        h('div', { className: 'qqs-state-ic' }, m[0]),
-        h('div', { className: 'qqs-state-t' }, m[1]),
-        m[2] ? h('div', { className: 'qqs-state-s' }, m[2]) : null,
-        acts.length ? h('div', { className: 'qqs-state-act' }, acts) : null)
-    }
     // 简易表格: cols=[{key,title,width?,render?}], rows=[]; 空态走 Empty (深色适配)
     function DataTable(props) {
       var cols = props.cols || []
@@ -948,19 +909,24 @@ window.__ModuleLoader__.load({
               || el.classList.contains('qqs-ext-cards')
               || el.classList.contains('dk-tab')
           }
-          document.addEventListener('wheel', function (e) {
+          function bindHorizWheel(el) {
+            if (!el || el.__qqsWheelBound) return
+            el.__qqsWheelBound = true
+            el.addEventListener('wheel', function (e) {
+              if (el.scrollWidth > el.clientWidth + 1 && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+                el.scrollLeft += e.deltaY
+                e.preventDefault()
+              }
+            }, { passive: false })
+          }
+          // 仅在指针落到横向页签条时按需挂载局部 wheel 监听，避免在 document 挂非 passive 监听阻塞全站合成器滚动
+          document.addEventListener('pointerover', function (e) {
             var el = e.target
             while (el) {
-              if (isScrollBar(el)) {
-                if (el.scrollWidth > el.clientWidth + 1 && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
-                  el.scrollLeft += e.deltaY
-                  e.preventDefault()
-                }
-                return
-              }
+              if (isScrollBar(el)) { bindHorizWheel(el); return }
               el = el.parentNode
             }
-          }, { passive: false })
+          }, { passive: true })
 
           // ★ 鼠标按住拖拽（桌面端最直觉的滑动方式）。
           //   dock 页签是字符串拼的 HTML、拿不到 ref，所以用**全局事件委托**：
@@ -1585,54 +1551,6 @@ window.__ModuleLoader__.load({
           }),
           q2 ? h('span', { onClick: function () { setQ2('') }, style: { fontSize: 'var(--qqs-fs-sm,12px)', color: T.text3, cursor: 'pointer' } }, '清空') : null,
           h('span', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: T.text3, whiteSpace: 'nowrap' } }, '程序算的相似度 · 本地即时')))
-
-      // ── 扩展 UI 卡片（2026-10-26）─────────────────────────────────────────
-      //   扩展在 {dataRoot}/.qqbot-extensions/ui/<id>/ 放 card.html / card.css / card.js，
-      //   这里拉过来用 **Shadow DOM** 挂到设置页底部。扫描与安全校验见 src/features/ext-ui.ts。
-      //   用 Shadow DOM 的两个理由：
-      //     ① 扩展写的 CSS 不会污染这个 535KB 单文件里的任何样式（一条全局 button{} 就能改全站）
-      //     ② 扩展脚本报错只白自己那张卡，不整页崩
-      var EXT_UI_LIST = 'api/qqbot-settings/ext-ui/list'
-      var EXT_UI_FILE = 'api/qqbot-settings/ext-ui/file?f='
-      // ★ 2026-10-27 删：extUiText 只被 mountExtUiCards 用过（已删），成死代码。
-      function extUiApi(extId) {
-        return {
-          extId: extId,
-          // 扩展自己的只读/只写接口走 /api/ext/<id>/…（由扩展自己注册，本插件不代管）
-          api: function (p, opts) {
-            return fetch('api/ext/' + encodeURIComponent(extId) + String(p || ''),
-              Object.assign({ headers: { 'Content-Type': 'application/json' } }, opts || {}))
-              .then(function (r) { return r.json() })
-              .catch(function () { return null })
-          },
-          toast: function (m) { try { window.alert(String(m)) } catch (e) { /* ignore */ } },
-        }
-      }
-      function injectExtUiCss() {
-        if (document.getElementById('qqs-ext-css')) return
-        var s = document.createElement('style')
-        s.id = 'qqs-ext-css'
-        // 横向滑动：抄 .dk-tab 那套已在机器上跑熟的写法（overflow-x + 惯性 + 隐藏滚动条）。
-        // ★ flex:0 0 auto 是关键 —— 少了这句卡片会被 flex 压成一条缝，这是最常见的坑。
-        // scroll-snap 让"滑一下正好停在卡片边缘"，不会卡在半张卡中间。
-        s.textContent = ''
-          + '.qqs-ext-cards{display:flex;gap:10px;overflow-x:auto;overflow-y:hidden;'
-          + '-webkit-overflow-scrolling:touch;scrollbar-width:none;'
-          + 'scroll-snap-type:x proximity;padding:2px 0 6px}'
-          + '.qqs-ext-cards::-webkit-scrollbar{display:none}'
-          + '.qqs-ext-card{flex:0 0 auto;scroll-snap-align:start;min-width:220px;max-width:320px}'
-          // 顶部页签条：内置四页 + 扩展页签，扩展多了横向滑动（2026-10-26）
-          + '.qqs-top-tabs{scrollbar-width:none}'
-          + '.qqs-top-tabs::-webkit-scrollbar{display:none}'
-          // 扩展整页视图：让卡片在页内能撑开（卡片自身宽度由 :host 决定）
-          + '.qqs-ext-page-card{display:block}'
-        document.head.appendChild(s)
-      }
-      // ★ 2026-10-27 删：这是第一版「把扩展卡片内嵌在设置页内容区」的实现。
-      //   后来改成顶栏页签（ExtCardPage + Shadow DOM），两套并存会导致
-      //   同一张卡在设置页出现两次；而且这里用的还是闭包内那个旧 extUiApi
-      //   （没有 getConfig/setConfig）→ 卡片报 'qqbotExt.getConfig is not a function'。
-      //   统一走顶栏页签后删掉。
 
       if (QQS_V2) {
         var sval = smode === 'sem' ? q2 : q
@@ -3791,8 +3709,9 @@ window.__ModuleLoader__.load({
         setTab(saved === 'gallery' || saved === 'timers' || saved === 'accounts' || saved === 'visibility' || saved === 'panels' || saved === 'extpanel' ? saved : 'settings')
         loadHomeAccts()
       }, [])
-      // 角标按当前账号
+      // 角标按当前账号（等账号列表就绪后再拉，避免挂载首帧与 loadHomeAccts 完成后各发一遍）
       useEffect(function () {
+        if (!accts) return
         var ac = currentAcct()
         var alive = true
         var ddq = ac && ac.dataDir ? '&dataDir=' + encodeURIComponent(ac.dataDir) : ''
@@ -5715,8 +5634,11 @@ function ensureV2Css() {
         })
       }
       refreshBadge()
-      // ★ P1-3：统一迁入 qqsTicker（30s 常驻；页面不可见暂停）
-      qqsTicker.add('dock:badge', 30000, refreshBadge)
+      // ★ P1-3：统一迁入 qqsTicker（30s 常驻；面板关闭且外层 wrap 在非 QQ 会话隐藏时跳过轮询）
+      qqsTicker.add('dock:badge', 30000, function () {
+        if (!open && wrap && wrap.style.display === 'none') return
+        return refreshBadge()
+      })
       try {
         window.__qqsDockCleanup = function () {
           try { closePanel() } catch (e) {}
@@ -11274,17 +11196,25 @@ function ensureV2Css() {
           //   一旦被 cancel，`box.innerHTML = html` 后的新容器 scrollTop 就停在 0 = **最旧那条** ✗
           //   现在只看**真实滚动方向**：scrollTop 变小 = 用户主动往上翻 ⇒ 才停手。
           //   其他一律继续贴底，等于恢复"打开/刷新默认停在最新"的老行为。
+          if (box.__stickCleanup) {
+            try { box.__stickCleanup() } catch (e) {}
+            box.__stickCleanup = null
+          }
           var lastTop = box.scrollTop
           var userScrolledUp = false
+          var disposedStick = false
+          var rafId = 0
+          var timers = []
+          var onStickScroll = function () {
+            var t = box.scrollTop
+            if (t < lastTop - 6) userScrolledUp = true   // 往上翻 → 停手，别跟他抢
+            else if (t + 6 >= box.scrollHeight - box.clientHeight) userScrolledUp = false  // 又回到底部 → 恢复跟随
+            lastTop = t
+          }
           try {
-            box.addEventListener('scroll', function () {
-              var t = box.scrollTop
-              if (t < lastTop - 6) userScrolledUp = true   // 往上翻 → 停手，别跟他抢
-              else if (t + 6 >= box.scrollHeight - box.clientHeight) userScrolledUp = false  // 又回到底部 → 恢复跟随
-              lastTop = t
-            }, { passive: true })
+            box.addEventListener('scroll', onStickScroll, { passive: true })
           } catch (e) { /* 老浏览器忽略 */ }
-          var stickBottom = function () { if (!userScrolledUp) box.scrollTop = box.scrollHeight }
+          var stickBottom = function () { if (!disposedStick && !userScrolledUp) box.scrollTop = box.scrollHeight }
           box.scrollTop = box.scrollHeight
           // ① 图片加载完成 → 贴底
           try {
@@ -11295,36 +11225,32 @@ function ensureV2Css() {
               imgs[ii].addEventListener('error', stickBottom, { once: true })
             }
           } catch (e) { /* ignore */ }
-          // ② 内容高度变化 → 贴底
-          // 2026-10-04 四次修复（主人实测"刷新后打开 dock 还是停在 9/21 最旧处"）：
-          //   上一版用 ResizeObserver 观测 `box`（#dk-chat-box）—— **错的**：
-          //   box 的高度是 CSS 写死的（height:min(36vh,300px)），图片撑高的是**内容**不是**容器**，
-          //   所以回调**永远不会触发**，一旦 1.2s 的定时补贴过去就再没人贴底 ✗
-          //   现在改为 **rAF 轮询 box.scrollHeight**（内容高度的直接度量）：
-          //   只要它在变（图片/字体/视频陆续撑开），就一直贴底；5 秒后自动停。
-          //   期间用户若真的往上翻（userScrolledUp）立刻停手。
+          // ② 内容高度变化 → 贴底（5 秒后停，重复渲染时先取消上一轮 rAF，避免叠加多个 60fps 回流循环）
           try {
-            (function () {
-              var t0 = Date.now()
-              var lastH = box.scrollHeight
-              var tick = function () {
-                if (userScrolledUp) return
-                var h = box.scrollHeight
-                if (h !== lastH) {
-                  lastH = h
-                  box.scrollTop = box.scrollHeight
-                }
-                if (Date.now() - t0 < 5000) requestAnimationFrame(tick)
+            var t0 = Date.now()
+            var lastH = box.scrollHeight
+            var tick = function () {
+              if (disposedStick || userScrolledUp) return
+              var h = box.scrollHeight
+              if (h !== lastH) {
+                lastH = h
+                box.scrollTop = box.scrollHeight
               }
-              requestAnimationFrame(tick)
-            })()
+              if (Date.now() - t0 < 5000) rafId = requestAnimationFrame(tick)
+            }
+            rafId = requestAnimationFrame(tick)
           } catch (e) { /* 没有 rAF 的环境忽略（下面还有定时补贴兜底） */ }
-          // ③ 保底定时补贴（覆盖没有 rAF 的环境）
-          setTimeout(stickBottom, 80)
-          setTimeout(stickBottom, 240)
-          setTimeout(stickBottom, 600)
-          setTimeout(stickBottom, 1200)
-          setTimeout(stickBottom, 2500)
+          // ③ 保底定时补贴（可随重渲染统一取消）
+          ;[80, 240, 600, 1200, 2500].forEach(function (ms) {
+            timers.push(setTimeout(stickBottom, ms))
+          })
+          box.__stickCleanup = function () {
+            disposedStick = true
+            try { box.removeEventListener('scroll', onStickScroll) } catch (e) {}
+            if (rafId) { try { cancelAnimationFrame(rafId) } catch (e) {} rafId = 0 }
+            timers.forEach(function (id) { try { clearTimeout(id) } catch (e) {} })
+            timers.length = 0
+          }
         }
         else if (anchorInfo && typeof anchorInfo.keepTop === 'number') {
           box.scrollTop = Math.min(Math.max(0, anchorInfo.keepTop), Math.max(0, box.scrollHeight - box.clientHeight))
@@ -11513,9 +11439,14 @@ function ensureV2Css() {
           }
         }, hold)
       }
+      var _lbKeyHandler = null
       function closeLightbox() {
         var ov = document.getElementById('qqs-lightbox')
         if (ov) ov.remove()
+        if (_lbKeyHandler) {
+          try { window.removeEventListener('keydown', _lbKeyHandler) } catch (e) {}
+          _lbKeyHandler = null
+        }
       }
       function openLightbox(url) {
         closeLightbox()
@@ -11526,7 +11457,8 @@ function ensureV2Css() {
         ov.onclick = closeLightbox
         var x = ov.querySelector('.lb-x')
         if (x) x.onclick = function (e) { e.stopPropagation(); closeLightbox() }
-        window.addEventListener('keydown', function h(e) { if (e.key === 'Escape') { closeLightbox(); window.removeEventListener('keydown', h) } })
+        _lbKeyHandler = function (e) { if (e.key === 'Escape') closeLightbox() }
+        window.addEventListener('keydown', _lbKeyHandler)
       }
       function chatUrls(text) {
         var out = []
@@ -12959,41 +12891,6 @@ function ensureV2Css() {
      * 插件市场（2026-10-24）
      * 索引来自 GitHub 仓库 zaofan-make/dsh-qqbot-plugins 的 index.json
      */
-    /** 市场专用样式（2026-10-24）：内联 style 管不了 ::placeholder 和主题变量，只能插 CSS */
-    /**
-     * 判断当前是深色还是浅色主题。
-     *
-     * 为什么不用 CSS 变量：DSH 的 --dsw-alias-* 变量名没法确认，
-     * 猜错时 fallback 会在深色模式下变成黑字（2026-10-24 主人实测踩到）。
-     * 直接量一下背景亮度最可靠。
-     */
-    function qqsIsDarkTheme() {
-      try {
-        var el = document.body || document.documentElement
-        var bg = ''
-        // 往上找一个有不透明背景的祖先，body 有时是透明的
-        var node = el
-        for (var i = 0; i < 6 && node; i++) {
-          var cs = window.getComputedStyle(node)
-          var c2 = cs.backgroundColor || ''
-          var m0 = c2.match(/rgba?\(\s*(\d+)[,\s]+(\d+)[,\s]+(\d+)(?:[,\s/]+([\d.]+))?/)
-          if (m0 && (m0[4] === undefined || parseFloat(m0[4]) > 0.5)) { bg = c2; break }
-          node = node.parentElement
-        }
-        var m = String(bg).match(/(\d+)[,\s]+(\d+)[,\s]+(\d+)/)
-        if (m) {
-          var r = +m[1], g = +m[2], b = +m[3]
-          // 相对亮度（sRGB 近似）
-          var lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255
-          if (r + g + b > 24) return lum < 0.5
-        }
-      } catch (e) {}
-      try {
-        return !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches)
-      } catch (e) {}
-      return false
-    }
-
     /**
      * 市场样式（2026-10-24 整体重写，不再叠补丁）
      *
@@ -13861,10 +13758,20 @@ function ensureV2Css() {
       .catch(function (e) { console.warn("[qqbot] 拉时间表失败:", e && e.message); });
   }
 
+  var _wsEs = null;
+  var _wsRetryTimer = null;
   function connect() {
     if (typeof EventSource === "undefined") return;
+    if (!isManualOrderMode()) {
+      // 默认"最近更新"排序下不占常驻 SSE 与心跳，仅监听模式切换后再按需连接
+      if (_wsRetryTimer) { clearTimeout(_wsRetryTimer); _wsRetryTimer = null; }
+      if (_wsEs) { try { _wsEs.close(); } catch (e) {} _wsEs = null; }
+      return;
+    }
+    if (_wsEs || _wsRetryTimer) return;
     var es;
     try { es = new EventSource("api/qqbot-settings/workspace/watch"); } catch (e) { console.warn("[qqbot] EventSource 构造失败:", e); return; }
+    _wsEs = es;
     es.onopen = function () { console.log("[qqbot] workspace/watch 已连接（SSE）"); };
     es.onmessage = function (ev) {
       try {
@@ -13875,9 +13782,15 @@ function ensureV2Css() {
     es.onerror = function () {
       console.warn("[qqbot] workspace/watch 断开，5 秒后重连");
       try { es.close(); } catch (e) {}
-      setTimeout(connect, 5000);
+      if (_wsEs === es) _wsEs = null;
+      if (!_wsRetryTimer && isManualOrderMode()) {
+        _wsRetryTimer = setTimeout(function () { _wsRetryTimer = null; connect(); }, 5000);
+      }
     };
   }
+  try { window.addEventListener("storage", function () { connect(); }); } catch (e) {}
+  // 同标签页切「手动排序」时 storage 事件不会触发：轻量轮询检查状态变化（不打断 5s 重连退避）
+  try { setInterval(function () { if (!document.hidden && (!isManualOrderMode() || !_wsRetryTimer)) connect(); }, 3000); } catch (e) {}
   // ★ 手动测试钩子（F12 里可直接调，不用等 QQ 消息）：
   //     window.__qqbotReorderTest()            → 自己挑一个"最近有活动的非置顶会话"来排
   //     window.__qqbotReorderTest("<sessionId>") → 指定会话

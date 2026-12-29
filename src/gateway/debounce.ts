@@ -256,7 +256,19 @@ const INTERJECT_NOTES = [
 const ABORTED_TTL_MS = 5 * 60 * 1000;
 const abortedAt = new Map<string, number>();
 export function markTurnAborted(sessionId: string): void {
-  try { const k = String(sessionId || ''); if (k) abortedAt.set(k, Date.now()); } catch { /* ignore */ }
+  try {
+    const k = String(sessionId || '');
+    if (!k) return;
+    const now = Date.now();
+    // 刷新插入顺序，确保重复中止的会话位于队尾（按最近中止时间保鲜）
+    abortedAt.delete(k);
+    abortedAt.set(k, now);
+    if (abortedAt.size > 128) {
+      for (const [sid, ts] of abortedAt) {
+        if (now - ts > ABORTED_TTL_MS) abortedAt.delete(sid);
+      }
+    }
+  } catch { /* ignore */ }
 }
 function turnAbortedRecently(sessionId: string | undefined): boolean {
   const k = String(sessionId || '');

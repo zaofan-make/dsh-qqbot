@@ -16,9 +16,10 @@
  * 注入：每轮经 systemPrompt.context 进 **system 侧**（与群友小传同款姿势），不占 user 历史预算、
  *       也不参与压缩 —— 所以压缩后 AI 依然看得到自己的全部要点。
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+import { writeTextAtomic } from '../shared/debounced-json.js';
 
 /** 单条备忘 */
 export interface MemoItem {
@@ -55,13 +56,25 @@ function load(file: string): MemoItem[] {
   return loadSafe(file).items;
 }
 
+const memoFileCache = new Map<string, { sig: string; items: MemoItem[] }>();
+
 /**
  * 读文件并**带上"读成功没有"的标志**（CodeRabbit：注入侧要区分「读到空」和「读失败」——
  * 前者是用户清空了备忘，后者不能当成清空去作废现有备忘）。
+ * 按 `mtimeMs:size` 缓存，避免 `pre-step` 每一步同步重读并逐行 `JSON.parse`。
  */
 function loadSafe(file: string): { items: MemoItem[]; ok: boolean } {
   try {
-    if (!existsSync(file)) return { items: [], ok: true };   // 从没写过 = 空备忘，不算失败
+    if (!existsSync(file)) {
+      memoFileCache.delete(file);
+      return { items: [], ok: true };   // 从没写过 = 空备忘，不算失败
+    }
+    const st = statSync(file);
+    const sig = `${st.mtimeMs}:${st.size}`;
+    const hit = memoFileCache.get(file);
+    if (hit && hit.sig === sig) {
+      return { items: hit.items.map((x) => ({ ...x })), ok: true };
+    }
     const out: MemoItem[] = [];
     for (const line of readFileSync(file, 'utf8').split('\n')) {
       const s = line.trim();
@@ -73,7 +86,12 @@ function loadSafe(file: string): { items: MemoItem[]; ok: boolean } {
         }
       } catch { /* 坏行跳过 */ }
     }
-    return { items: out, ok: true };
+    memoFileCache.set(file, { sig, items: out });
+    if (memoFileCache.size > 64) {
+      const oldest = memoFileCache.keys().next().value;
+      if (oldest !== undefined) memoFileCache.delete(oldest);
+    }
+    return { items: out.map((x) => ({ ...x })), ok: true };
   } catch {
     return { items: [], ok: false };   // EACCES 之类：读取失败，别当成"已清空"
   }
@@ -83,9 +101,8 @@ function loadSafe(file: string): { items: MemoItem[]; ok: boolean } {
 function save(file: string, items: MemoItem[]): void {
   try {
     mkdirSync(join(file, '..'), { recursive: true });
-    const tmp = file + '.tmp-' + Date.now();
-    writeFileSync(tmp, items.map((x) => JSON.stringify(x)).join('\n') + (items.length ? '\n' : ''), 'utf8');
-    renameSync(tmp, file);
+    writeTextAtomic(file, items.map((x) => JSON.stringify(x)).join('\n') + (items.length ? '\n' : ''));
+    memoFileCache.delete(file);
   } catch { /* 落盘失败不影响主链 */ }
 }
 

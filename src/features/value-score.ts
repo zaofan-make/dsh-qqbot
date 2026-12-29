@@ -108,6 +108,8 @@ export function createValueScorer(opts: {
   let inited = false;
   /** 已加载样例文件的 mtime(0=文件不存在, 用内置默认) —— 变化时自动重载: 改样例无需重启/无需改代码 */
   let loadedMtime = -1;
+  let lastMtimeCheckAt = 0;
+  const MTIME_CHECK_INTERVAL_MS = 5_000;
   /** ★ M6：已加载样例向量所属的嵌入模式 —— model ↔ lexical 切换时必须重算 vecs，防 512 维跨空间点积 */
   let loadedMode: 'model' | 'lexical' | 'pending' = 'pending';
 
@@ -116,20 +118,28 @@ export function createValueScorer(opts: {
   }
 
   async function init(): Promise<boolean> {
-    const mt = samplesMtime();
-    const curMode = embedder.currentMode();
-    if (inited && mt === loadedMtime && loadedMode !== 'pending' && curMode === loadedMode) return true;
     if (initing) return initing;
+    const curMode = embedder.currentMode();
+    const now = Date.now();
+    if (inited && loadedMode !== 'pending' && curMode === loadedMode && now - lastMtimeCheckAt < MTIME_CHECK_INTERVAL_MS) {
+      return true;
+    }
+    const mt = samplesMtime();
+    lastMtimeCheckAt = now;
+    if (inited && mt === loadedMtime && loadedMode !== 'pending' && curMode === loadedMode) return true;
     initing = (async (): Promise<boolean> => {
       try {
-        samples = loadValueSamples(opts.dataRoot);
-        if (samples.length === 0) return false;
+        const nextSamples = loadValueSamples(opts.dataRoot);
+        if (nextSamples.length === 0) return false;
         // mention 归一化: 剥掉 `@bot`/`<@openid>` 再嵌入 —— 否则"这条 @ 了她"会淹掉语义(见 stripMentionForScore)
-        sampleTexts = samples.map((s) => stripMentionForScore(s.m) || s.m);
-        const v = await embedder.embedPassages(sampleTexts);
-        if (!v || v.length !== samples.length) return false;
+        const nextTexts = nextSamples.map((s) => stripMentionForScore(s.m) || s.m);
+        const v = await embedder.embedPassages(nextTexts);
+        if (!v || v.length !== nextSamples.length) return false;
         const afterMode = embedder.currentMode();
         if (afterMode === 'pending') return false;
+        // 原子提交同一快照，防止重载在途或失败时暴露新标签配旧向量
+        samples = nextSamples;
+        sampleTexts = nextTexts;
         vecs = v;
         inited = true;
         loadedMtime = mt;

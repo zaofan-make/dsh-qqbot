@@ -104,6 +104,14 @@ function noteClicked(cardId: string, buttonId: string, openid: string): boolean 
   if (!set) {
     set = new Set<string>();
     clickedMemory.set(key, set);
+    if (clickedMemory.size > 512) {
+      const oldest = clickedMemory.keys().next().value;
+      if (oldest !== undefined) clickedMemory.delete(oldest);
+    }
+  } else {
+    // 触碰提升 LRU
+    clickedMemory.delete(key);
+    clickedMemory.set(key, set);
   }
   set.add(openid);
   // 防御：单按钮最多记 5000 人（正常远达不到）

@@ -160,26 +160,6 @@ const outboundSends = new WeakMap<QQBotSender, Map<string, Promise<void>>>();
  * 注意: [RECALL] 撤回动作不消耗计数, 固定用传入 target。
  */
 /**
- * 这一段里有没有 LaTeX 公式（`$…$` / `$$…$$`）。
- *
- * ★ 2026-11-20 主人实测（本条注释曾写反，已纠正）：
- *   **只有走 markdown 通道（msg_type=2）才渲染 LaTeX**；
- *   纯文本通道（msg_type=0）会把它原样显示成源码。
- *   ⇒ 这个函数现在的用途是"**必须保住 markdown 通道**"的判据，
- *     真正兜底在 `gateway/bootstrap.ts` 的 `hasMarkdownSyntax`（含 hasLatexPair）。
- *
- * 判据故意收得比较紧：
- *   · 必须成对出现 `$` … `$`（允许跨行）
- *   · 中间至少有一个非空白字符
- *   · 上限 4000 字符，防止把"$ 在开头、$ 在结尾"的超长正文误判
- */
-const LATEX_RE = /\$\$[\s\S]{1,4000}?\$\$/;
-
-export function hasLatexFormula(text: string): boolean {
-  return LATEX_RE.test(text);
-}
-
-/**
  * 出站扩展的 hook 参数。
  *
  * ★ 2026-11-29：从 `sendRichOutbound` 的内联匿名类型抽出来（子代理复审 🟡-7）。
@@ -1205,8 +1185,5 @@ export class OutboundBuffer {
     this.pendingRecalls = [];
     this.mediaDepth = 0;
     this.mediaClose = ']';
-    this.inMedia = false;
-    this.mediaBuf = '';
-    this.pendingTail = '';
   }
 }

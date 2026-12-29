@@ -225,7 +225,8 @@ export async function setupMiddlewares(
     const g = globalThis as unknown as { __qqbotReloaders?: Map<string, () => Promise<string>> };
     g.__qqbotReloaders ||= new Map();
     const dr = (manager as unknown as { dataRoot?: string }).dataRoot || '';
-    g.__qqbotReloaders.set(dr, () => manager.reloadAllChannelTools());
+    const reloaderFn = () => manager.reloadAllChannelTools();
+    g.__qqbotReloaders.set(dr, reloaderFn);
     // ★ 2026-10-27：把 manager 本身也登记 —— 设置面板的扩展 UI 卡片要「往当前会话
     //   静默注入一条消息（不唤醒 AI）」，那就得能按 peer 找到该会话的 agent。
     //   settings-host 是旁路桥、拿不到 manager，只能从这里取。
@@ -234,6 +235,13 @@ export async function setupMiddlewares(
       gm.__qqbotManagers ||= new Map();
       gm.__qqbotManagers.set(dr, manager);
     } catch { /* ignore */ }
+    onDispose?.(() => {
+      try {
+        if (g.__qqbotReloaders?.get(dr) === reloaderFn) g.__qqbotReloaders.delete(dr);
+        const gm = globalThis as unknown as { __qqbotManagers?: Map<string, unknown> };
+        if (gm.__qqbotManagers?.get(dr) === manager) gm.__qqbotManagers.delete(dr);
+      } catch { /* ignore */ }
+    });
   } catch { /* 挂不上不影响主流程 */ }
 
   // 0. 用户扩展命令(P4.1): 加载插件包外扩展目录的命令, 并入下方 cmdList/slash,
@@ -713,6 +721,7 @@ export async function setupMiddlewares(
         const lower = String(m.content ?? "").toLowerCase();
         const hit = kws.some((k) => lower.includes(k.toLowerCase()));
         if (hit) {
+          try { (ctx.state as Record<string, unknown>).__autoRecalled = true; } catch { /* ignore */ }
           const ga = manager.groupAdmin;
           if (ar.dryRun !== true && ga) {
             void ga.recallMessage(String(m.groupOpenid), String(m.messageId), "group").catch(() => undefined);

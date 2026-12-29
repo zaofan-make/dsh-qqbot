@@ -411,6 +411,7 @@ export class DeliveryJournal {
   private readonly activeClaims = new Set<string>();
   private loaded = false;
   private loadFailed = false;
+  private dirEnsured = false;
   private needsLeadingNewline = false;
   private appendsSinceCompact = 0;
 
@@ -555,19 +556,31 @@ export class DeliveryJournal {
 
   private appendLine(record: JournalLineRecord): boolean {
     if (!this.filePath) return true;
-    try {
-      mkdirSync(dirname(this.filePath), { recursive: true });
-      const prefix = this.needsLeadingNewline ? '\n' : '';
-      appendFileSync(this.filePath, `${prefix}${JSON.stringify(record)}\n`, { encoding: 'utf8', mode: 0o600 });
-      this.needsLeadingNewline = false;
-      this.appendsSinceCompact += 1;
-      return true;
-    } catch (err) {
-      // 追加失败可能已写出部分字节无末尾换行；强制下次追加前先补换行隔离潜在残尾
-      this.needsLeadingNewline = true;
-      this.logger?.warn?.(`[delivery-journal] 追加写入失败: ${err instanceof Error ? err.message : String(err)}`);
-      return false;
+    const line = JSON.stringify(record);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        if (!this.dirEnsured) {
+          mkdirSync(dirname(this.filePath), { recursive: true });
+          this.dirEnsured = true;
+        }
+        const prefix = this.needsLeadingNewline ? '\n' : '';
+        appendFileSync(this.filePath, `${prefix}${line}\n`, { encoding: 'utf8', mode: 0o600 });
+        this.needsLeadingNewline = false;
+        this.appendsSinceCompact += 1;
+        return true;
+      } catch (err) {
+        const isEnoent = (err as NodeJS.ErrnoException)?.code === 'ENOENT';
+        if (isEnoent) {
+          this.dirEnsured = false;
+          if (attempt === 0) continue; // 目录消失时当场重建并重试本次追加
+        }
+        // 追加失败可能已写出部分字节无末尾换行；强制下次追加前先补换行隔离潜在残尾
+        this.needsLeadingNewline = true;
+        this.logger?.warn?.(`[delivery-journal] 追加写入失败: ${err instanceof Error ? err.message : String(err)}`);
+        return false;
+      }
     }
+    return false;
   }
 
   private maybeCompact(): void {

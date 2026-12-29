@@ -35,7 +35,6 @@ import { rememberUserName, prefetchUserName, prefetchGroupName } from '../featur
 import { startJoinRequestPolling } from '../features/poll-join-requests.js';
 import { configureScheduleStore, getScheduleStore } from '../features/schedule-store.js';
 import { initContextlessStore, traceContextless, describeStorePath } from '../features/contextless-store.js';
-import { rememberInbound, rememberSelf } from '../features/msg-recent.js';
 import { initMsgHistory, appendMsgHistory } from '../features/msg-history.js';
 import { setChannelBridge } from '../channel-tools.js';
 import { QqApprovalController, setApprovalDispatch, makeApprovalListener, registerApprovalController } from '../features/qq-approval.js';
@@ -391,9 +390,8 @@ export async function bootstrapGateway(
   bot.on('message', async (mCtx: MiddlewareContext) => {
     const msg = mCtx.message;
 
-    // 2026-10-20 主人需求: 先判消息类型 + 记进「最近 2 分钟」内存缓冲（不落盘）
+    // 2026-10-20 主人需求: 先判消息类型（供自动撤回按附件类型匹配）
     let inKind: 'text' | 'image' | 'voice' | 'video' | 'file' = 'text';
-    let inText = '';
     try {
       const anyMsg = msg as { content?: string; attachments?: Array<{ content_type?: string; type?: string }> };
       const atts = anyMsg.attachments ?? [];
@@ -404,17 +402,6 @@ export async function bootstrapGateway(
           : atts.some((a) => /audio|voice|silk/i.test(ct(a))) ? 'voice'
             : atts.some((a) => /video/i.test(ct(a))) ? 'video'
               : 'file';
-      inText = inKind === 'text' ? String(anyMsg.content ?? '') : `[${inKind}]`;
-      const rScope: 'group' | 'c2c' = String((msg as { groupOpenid?: string }).groupOpenid ?? '') !== '' ? 'group' : 'c2c';
-      const rPeer = rScope === 'group' ? (msg.groupOpenid ?? msg.senderId ?? '') : (msg.senderId ?? '');
-      rememberInbound(rScope, String(rPeer ?? ''), {
-        msgId: String(msg.messageId ?? ''),
-        senderId: String(msg.senderId ?? ''),
-        senderName: String((msg as { senderName?: string }).senderName ?? msg.senderId ?? ''),
-        at: Date.now(),
-        text: inText,
-        kind: inKind,
-      });
       // ★ 2026-11-21（issue #79）：会话类型标注要用的名字 —— 入站时顺手记下 + 后台预取（不阻塞）
       //   群聊：GET /v2/groups/{openid}/info → group_name（30 QPM，失败/无权限就留空）
       //   私聊：先把消息自带 senderName 记下，再用 GET /v2/users/{openid}/info 补
@@ -424,7 +411,8 @@ export async function bootstrapGateway(
         //   `groupAdmin.enabled=false` 时那个 getter 恒为 undefined ⇒ 群名永远取不到；
         //   `mediaApi` 是用 appId/appSecret 现建的轻量客户端（见 SessionManager.mediaApi 注释），永远可用。
         const ga = manager.groupAdmin ?? manager.mediaApi;
-        const pid = String(rPeer ?? '');
+        const rScope = msg.groupOpenid ? 'group' : 'c2c';
+        const pid = String(rScope === 'group' ? (msg.groupOpenid ?? '') : (msg.senderId ?? ''));
         const botId = String((config as { appId?: string }).appId ?? '');
         if (rScope === 'c2c') {
           if (nm) rememberUserName(botId, pid, nm);
@@ -433,7 +421,7 @@ export async function bootstrapGateway(
           prefetchGroupName(ga, botId, pid);
         }
       } catch { /* 名字只是锦上添花，失败不影响入站 */ }
-    } catch { /* 缓冲失败不影响主流程 */ }
+    } catch { /* 预处理失败不影响主流程 */ }
 
     // 自动撤回（2026-10-20 主人定）: 命中关键词/附件类型 → **立刻撤回**（不等 AI）。
     // ★ 位置说明: 这里已经是**中间件链 + 入站扩展全部跑完之后**，所以 mode='drop' 只决定
@@ -458,7 +446,8 @@ export async function bootstrapGateway(
         ? (_st.__autoRecall as ReturnType<typeof resolveAutoRecall>)
         : resolveAutoRecall(config);
       const msgId = String(msg.messageId ?? '');
-      if (ar?.enabled === true && String((msg as { groupOpenid?: string }).groupOpenid ?? '') !== '' && msgId !== '' && !(_st as { nudge?: unknown } | undefined)?.nudge && !extractQqNudge(msg)) {
+      const alreadyRecalled = _st?.__autoRecalled === true;
+      if (!alreadyRecalled && ar?.enabled === true && String((msg as { groupOpenid?: string }).groupOpenid ?? '') !== '' && msgId !== '' && !(_st as { nudge?: unknown } | undefined)?.nudge && !extractQqNudge(msg)) {
         const kws = (ar.keywords ?? []).map((k) => String(k).trim()).filter(Boolean);
         const kinds = (ar.kinds ?? []).map(String);
         const textLower = String((msg as { content?: string }).content ?? '').toLowerCase();
@@ -553,11 +542,8 @@ export async function bootstrapGateway(
     if (!arr) { arr = []; sentByPeer.set(k, arr); }
     arr.unshift({ target, id }); // 最新在前
     if (arr.length > HISTORY_LIMIT) arr.length = HISTORY_LIMIT;
-    // 2026-10-20 主人需求: 机器人自己发的消息也进 msg-recent 缓冲,
-    // 这样「自动撤回/按关键词搜索消息」也能覆盖自己发的。
     try {
       const sc: 'group' | 'c2c' = String(target.scope ?? 'group') === 'c2c' ? 'c2c' : 'group';
-      rememberSelf(sc, String(target.targetId ?? ''), { msgId: id, text, kind: kind ?? 'text' });
       appendMsgHistory(sc, String(target.targetId ?? ''), { id, s: 'self', n: '机器人', t: Date.now(), k: kind ?? 'text', x: text ?? '', me: true }, dataRootOf(config));
     } catch { /* 记不了不影响发送 */ }
   };
@@ -1217,17 +1203,13 @@ export async function bootstrapGateway(
   // ⚠️ 2026-09-11 多实例修复: dispatch 不再走模块级单例(会被多实例覆盖) —— 直接把本实例的
   //    处理逻辑作为 handler 传入 makeApprovalListener(闭包捕获本实例 manager/controller)。
   const myApprovalHandler = ((request: unknown, next: () => Promise<string>) => {
-    const diagA = (line: string) => { try { (globalThis as Record<string, unknown>).qqApprovalDiag = ((globalThis as Record<string, unknown>).qqApprovalDiag || []); ((globalThis as Record<string, unknown>).qqApprovalDiag as string[]).push('[' + new Date().toISOString() + '] ' + line); } catch { /* 忽略 */ } };
-    diagA('dispatch enter enable=' + config.enableApprovals);
-    if (!config.enableApprovals) { diagA('dispatch next: disabled'); return next(); }
+    if (!config.enableApprovals) return next();
     const reqAgent = (request as { agent?: unknown }).agent;
     const rec = reqAgent ? manager.findByAgent(reqAgent as never) : undefined;
-    diagA('dispatch find=' + (rec ? 'hit(' + rec.scope + ')' : 'miss'));
     if (!reqAgent || !rec) return next(); // 非本 bot agent → 放行给 GUI/ACP
-    diagA('dispatch -> request()');
     return approvalController!.request(request as never, next as never);
   }) as never;
-  setApprovalDispatch(myNs, myApprovalHandler as never);
+  const offApprovalDispatch = setApprovalDispatch(myNs, myApprovalHandler as never);
   // 挂到宿主根 ctx(与 Web GUI 审批转发器同层)并 prepend 插链首 —— 保证本 bot 的审批先被 QQ 通道接管
     // issue #64: cordis ≥ 4.0.0-rc.12 移除了 ctx.root，读它**直接抛错**（`|| ctx` 兜底救不了）。
     // 这里原来抛在 WebSocket 建立**之前** ⇒ 网关完全起不来（Bot ready 从不打印、online=false）。
@@ -1434,7 +1416,7 @@ export async function bootstrapGateway(
   // 预设切换卡片(2026-09-10): /preset 无参发按钮卡, 点击热切人格(仿 botplay 翻页)
   const presetSwitcher = new PresetSwitcherController(manager, sender, logger, () =>
     (Array.isArray(config.groupAdmin?.owners) ? config.groupAdmin!.owners!.map(String) : []));
-  setPresetCardImpl(myNs, (target, scope, peerId, page) => presetSwitcher.sendCard(target, scope, peerId, page ?? 0));
+  const offPresetCardImpl = setPresetCardImpl(myNs, (target, scope, peerId, page) => presetSwitcher.sendCard(target, scope, peerId, page ?? 0));
   // 2026-10-30：模型切换卡片（/model、/bot-model 无参或参数不是已存在的模型时发）
   const modelSwitcher = new ModelSwitcherController(manager, sender, logger, () =>
     (Array.isArray(config.groupAdmin?.owners) ? config.groupAdmin!.owners!.map(String) : []));
@@ -1826,6 +1808,8 @@ export async function bootstrapGateway(
         registerBotplayController(myNs, undefined);
         setBotplayTriggerImpl(myNs, undefined);
         setBotplayCatalogImpl(myNs, undefined);
+        offApprovalDispatch();
+        offPresetCardImpl();
         offModelCardImpl();
         offEffortPickerImpl();
         offSessionSwitchPickerImpl();

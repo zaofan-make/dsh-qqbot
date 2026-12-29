@@ -572,8 +572,6 @@ export class GroupAdminClient {
         };
       }
     }
-    // 理论不可达（循环内必有 return）；保底给个明确错误
-    return { ok: false, err: { code: 'RETRY_EXHAUSTED', human: '鉴权失败，已重试一次' } };
   }
 
   /**

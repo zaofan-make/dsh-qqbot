@@ -27,25 +27,6 @@ export class IdleEvictor {
     this.applyTimer();
   }
 
-  /**
-   * 热更新回收时间（2026-12-08 · CodeRabbit Major）。
-   *
-   * 面板把 30 改成 0（关掉）或反过来时，`index.ts` 只更新了 resolvedConfig、
-   * **不会重建网关** ⇒ 回收器还在按旧值跑。这里提供入口让调用方就地改。
-   * 0 = 不起定时器（永久关闭）。
-   */
-  setTimeoutMs(next: number): void {
-    const v = Number(next);
-    if (!Number.isFinite(v)) return;
-    this.timeoutMs = Math.max(0, v);
-    this.applyTimer();
-  }
-
-  /** 当前生效的回收时间（ms，0=关闭）；给面板/日志用 */
-  currentTimeoutMs(): number {
-    return this.timeoutMs;
-  }
-
   private applyTimer(): void {
     // ★ 2026-12-08：**总是起定时器**（每分钟空转一次，开销可忽略）。
     //   以前是 `if (timeoutMs > 0)` 才起 —— 那样"启动时关着、面板后来打开"就永远不会启动，

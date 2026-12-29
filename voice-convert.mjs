@@ -6,13 +6,11 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const lamejs = require('lamejs-fixed'); // CJS 加载(1.2.2 fixed 版, 修官方 1.2.1 循环引用 bug)
 
-const SILK_HEAD_RE = /^#!SILK/i;
-
 /** 是否 SILK 语音(头 "#!SILK", 允许 QQ 前导字节) */
 export function isSilk(buf) {
   try {
     const u = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
-    return u.subarray(0, 24).toString('latin1').indexOf('#!SILK') >= 0;
+    return Buffer.from(u.buffer, u.byteOffset, Math.min(24, u.byteLength)).toString('latin1').indexOf('#!SILK') >= 0;
   } catch { return false; }
 }
 

@@ -234,11 +234,38 @@ export function appendLedger(dataDir: string, line: KnownChatLine): void {
   } catch { /* 台账失败不影响主链 */ }
 }
 
+/** 群成员台账内存待写覆盖层：保证 WriteStream 尚未刷盘前首次查询不会建出遗漏新成员的冷索引 */
+const pendingMemberOverlay = new Map<string, Map<string, string>>();
+const PENDING_MEMBER_OVERLAY_MAX = 2000;
+
 /** 由 dsh-qqbot 侧写入一条"群成员发言"(中间件); host 侧读聚合出可禁言名单 */
 export function appendGroupMember(dataDir: string, line: KnownGroupMember): void {
   try {
-    appendLine(groupMembersPath(dataDir), JSON.stringify(line));
-    noteLedgerAppend(groupMembersPath(dataDir));
+    const file = groupMembersPath(dataDir);
+    appendLine(file, JSON.stringify(line));
+    noteLedgerAppend(file);
+    if (line.gid && line.mid && line.name) {
+      const gmKey = `${line.gid}\u0000${line.mid}`;
+      let ov = pendingMemberOverlay.get(file);
+      if (!ov) {
+        ov = new Map();
+        pendingMemberOverlay.set(file, ov);
+      }
+      ov.delete(gmKey);
+      ov.set(gmKey, line.name);
+      while (ov.size > PENDING_MEMBER_OVERLAY_MAX) {
+        const oldest = ov.keys().next().value;
+        if (oldest === undefined) break;
+        ov.delete(oldest);
+      }
+      // 增量维护内存姓名索引，避免每条消息后 lookupGroupMemberName 因 mtime 变化重读整份 JSONL
+      const hit = memberNameCache.get(file);
+      if (hit) {
+        hit.index.set(gmKey, line.name);
+        hit.gen = appendGenOf(file);
+        hit.key = 'dirty';
+      }
+    }
   } catch { /* 台账失败不影响主链 */ }
 }
 
@@ -532,6 +559,10 @@ function enqueueDrainMemberRemovals(p: string, nextDelayMs = 250): Promise<void>
           if (hit) {
             for (const dk of deleteKeys) hit.index.delete(dk);
           }
+          const ov = pendingMemberOverlay.get(p);
+          if (ov) {
+            for (const dk of deleteKeys) ov.delete(dk);
+          }
         }
       } catch (err) {
         // ENOENT 视为文件尚不存在（已无目标记录）；其他 IO 错则保留待删并排期重试
@@ -625,14 +656,16 @@ export function removeGroupMember(dataDir: string, gid: string, mid: string): vo
       writeFileSync(p, kept.join('\n').replace(/\n{2,}/g, '\n').trimEnd() + (kept.length ? '\n' : ''), 'utf8');
       // ★ 评审 Minor：删除后**同步失效索引缓存** —— 否则 `appendGroupMember` 增量写进来的
       //   旧昵称还会被 dirty 新鲜期保住，查到一个已经退群的人。
+      const gmKey = `${gid}\u0000${mid}`;
       const hit = memberNameCache.get(p);
-      if (hit) hit.index.delete(`${gid}\u0000${mid}`);
+      if (hit) hit.index.delete(gmKey);
+      pendingMemberOverlay.get(p)?.delete(gmKey);
     }
   } catch { /* 忽略 */ }
 }
 
-/** (台账文件 → gid+mid → 昵称) 索引缓存（按 mtime/size 失效，避免每条消息重读整个文件） */
-const memberNameCache = new Map<string, { key: string; index: Map<string, string> }>();
+/** (台账文件 → gid+mid → 昵称) 索引缓存（支持 appendGroupMember 增量保鲜，避免活跃群每条消息重读整份文件） */
+const memberNameCache = new Map<string, { key: string; gen?: number; index: Map<string, string> }>();
 
 /** mid → 昵称（查群成员台账；查不到返回 undefined） */
 export function lookupGroupMemberName(dataDir: string, gid: string, mid: string): string | undefined {
@@ -640,25 +673,35 @@ export function lookupGroupMemberName(dataDir: string, gid: string, mid: string)
   const m = String(mid || '');
   if (!g || !m) return undefined;
   const file = groupMembersPath(dataDir);
-  let key = 'missing';
-  try {
-    const st = statSync(file);
-    key = `${st.mtimeMs}:${st.size}`;
-  } catch { /* 还没有台账 */ }
+  const curGen = appendGenOf(file);
   const hit = memberNameCache.get(file);
   let index: Map<string, string>;
-  if (hit && hit.key === key) {
+  if (hit && hit.key === 'dirty' && hit.gen === curGen) {
     index = hit.index;
   } else {
-    index = new Map<string, string>();
+    let key = 'missing';
     try {
-      // ★ Batch 3.6：limit=0（不限量）—— 索引必须覆盖台账里**所有**成员，
-      //   原来走默认 300 截断，多群冷成员查不到昵称。
-      for (const r of readGroupMembers(dataDir, undefined, 0)) {
-        if (r.gid && r.mid && r.name) index.set(`${r.gid}\u0000${r.mid}`, r.name);
+      const st = statSync(file);
+      key = `${st.mtimeMs}:${st.size}`;
+    } catch { /* 还没有台账 */ }
+    if (hit && hit.key === key && hit.gen === curGen) {
+      index = hit.index;
+    } else {
+      index = new Map<string, string>();
+      try {
+        // ★ Batch 3.6：limit=0（不限量）—— 索引必须覆盖台账里**所有**成员，
+        //   原来走默认 300 截断，多群冷成员查不到昵称。
+        for (const r of readGroupMembers(dataDir, undefined, 0)) {
+          if (r.gid && r.mid && r.name) index.set(`${r.gid}\u0000${r.mid}`, r.name);
+        }
+      } catch { /* 台账读不出就当空 */ }
+      // 合并尚未刷盘的待写覆盖层（防冷启动先 append u1、刷盘前查、再 append u2 导致 u1 永久缺失）
+      const pending = pendingMemberOverlay.get(file);
+      if (pending) {
+        for (const [k, v] of pending) index.set(k, v);
       }
-    } catch { /* 台账读不出就当空 */ }
-    memberNameCache.set(file, { key, index });
+      memberNameCache.set(file, { key, gen: curGen, index });
+    }
   }
   return index.get(`${g}\u0000${m}`);
 }

@@ -122,33 +122,96 @@ function normalizeMute(raw: unknown): ExtMute | null {
   }
 }
 
+const extStateCache = new Map<string, { sig: string; mutes: ExtMute[]; kv: Record<string, unknown> }>();
+
+/** 迭代式 JSON 深拷贝：避免 structuredClone / 递归深拷贝在超深合法嵌套对象（如 2000 层）上栈溢出 */
+function cloneJsonRecord(src: Record<string, unknown>): Record<string, unknown> {
+  const root: Record<string, unknown> = {};
+  const stack: Array<{ from: Record<string, unknown> | unknown[]; to: Record<string, unknown> | unknown[] }> = [
+    { from: src, to: root },
+  ];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if (Array.isArray(cur.from)) {
+      const dst = cur.to as unknown[];
+      for (let i = 0; i < cur.from.length; i += 1) {
+        const v = cur.from[i];
+        if (v !== null && typeof v === 'object') {
+          const next = Array.isArray(v) ? [] : {};
+          dst[i] = next;
+          stack.push({ from: v as Record<string, unknown> | unknown[], to: next });
+        } else {
+          dst[i] = v;
+        }
+      }
+    } else {
+      const dst = cur.to as Record<string, unknown>;
+      for (const [k, v] of Object.entries(cur.from)) {
+        if (v !== null && typeof v === 'object') {
+          const next = Array.isArray(v) ? [] : {};
+          Object.defineProperty(dst, k, { value: next, enumerable: true, writable: true, configurable: true });
+          stack.push({ from: v as Record<string, unknown> | unknown[], to: next });
+        } else {
+          Object.defineProperty(dst, k, { value: v, enumerable: true, writable: true, configurable: true });
+        }
+      }
+    }
+  }
+  return root;
+}
+
 /**
  * 读状态文件。**永不抛出**：
  *   · 目录/文件不存在 → 空状态；
  *   · JSON 坏了 / 形状不对 → 空状态（别让一个坏文件把插件搞崩）；
+ *   · 按 `mtimeMs:size` 缓存解析结果，避免每条入站消息同步 `readFileSync` + `JSON.parse`；
  *   · 读的时候**惰性清理**过期名单项，并把清理结果写回（写不回去也不影响本次返回值）。
  */
 export function readExtState(dataRoot: string, file: string): ExtStateFile {
-  let raw: unknown;
+  const p = extStatePath(dataRoot, file);
+  let list: ExtMute[];
+  let kv: Record<string, unknown>;
   try {
-    const p = extStatePath(dataRoot, file);
-    if (!existsSync(p)) return emptyState();
-    raw = JSON.parse(readFileSync(p, 'utf8'));
+    if (!existsSync(p)) {
+      extStateCache.delete(p);
+      return emptyState();
+    }
+    const st = statSync(p);
+    const sig = `${st.mtimeMs}:${st.size}`;
+    const hit = extStateCache.get(p);
+    if (hit && hit.sig === sig) {
+      list = hit.mutes;
+      kv = hit.kv;
+    } else {
+      const raw = JSON.parse(readFileSync(p, 'utf8')) as unknown;
+      const o = (raw ?? {}) as { mutes?: unknown; kv?: unknown };
+      list = Array.isArray(o.mutes) ? o.mutes.map(normalizeMute).filter((m): m is ExtMute => m !== null) : [];
+      kv = o.kv && typeof o.kv === 'object' && !Array.isArray(o.kv)
+        ? (o.kv as Record<string, unknown>)
+        : {};
+      extStateCache.set(p, { sig, mutes: list, kv });
+      if (extStateCache.size > 64) {
+        const oldest = extStateCache.keys().next().value;
+        if (oldest !== undefined) extStateCache.delete(oldest);
+      }
+    }
   } catch {
     return emptyState();
   }
-  const o = (raw ?? {}) as { mutes?: unknown; kv?: unknown };
-  const list = Array.isArray(o.mutes) ? o.mutes.map(normalizeMute).filter((m): m is ExtMute => m !== null) : [];
   const now = Date.now();
   const kept = list.filter((m) => alive(m, now));
-  const kv = o.kv && typeof o.kv === 'object' && !Array.isArray(o.kv)
-    ? (o.kv as Record<string, unknown>)
-    : {};
   if (kept.length !== list.length) {
     // 惰性清理：过期项落盘时顺手删掉（失败就算了，下次读还会再清一遍）
     try { writeExtState(dataRoot, file, { mutes: kept, kv }); } catch { /* ignore */ }
   }
-  return { mutes: kept, kv };
+  // 返回深拷贝（含嵌套 KV 对象），防止调用方修改污染缓存；隔离异常确保 readExtState 永不抛出
+  let kvCopy: Record<string, unknown>;
+  try {
+    kvCopy = cloneJsonRecord(kv);
+  } catch {
+    kvCopy = {};
+  }
+  return { mutes: kept.map((m) => ({ ...m })), kv: kvCopy };
 }
 
 /** 写状态文件；返回是否写成功（**永不抛出**） */
@@ -159,6 +222,7 @@ export function writeExtState(dataRoot: string, file: string, st: ExtStateFile):
     const p = extStatePath(dataRoot, file);
     mkdirSync(inboundStateDir(dataRoot), { recursive: true });
     writeFileSync(p, JSON.stringify({ mutes: st.mutes ?? [], kv: st.kv ?? {} }, null, 2), 'utf8');
+    extStateCache.delete(p);
     return true;
   } catch {
     return false;

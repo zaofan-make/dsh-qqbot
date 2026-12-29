@@ -16,11 +16,12 @@
  */
 
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import type { MsgKind } from './msg-recent.js';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { join, sep } from 'node:path';
 import { md5sInText, normQuoteText } from '../shared/quote-match.js';
 import { appendLine, closeFile, ensureDir, forgetDirTree, hasActiveStream } from '../shared/async-append.js';
+
+export type MsgKind = 'text' | 'image' | 'voice' | 'video' | 'file' | 'mixed' | 'other';
 
 /** 默认保留天数（主人定：7 天） */
 export const KEEP_DAYS = 7;
@@ -648,12 +649,15 @@ export function appendMsgHistory(
         }
       }
       c.key = 'dirty';
+      // 触碰提升 LRU 顺序
+      dayCache.delete(fp);
+      dayCache.set(fp, c);
     }
   } catch {
     return;
   }
   writeTick = (writeTick + 1) % 200;
-  if (writeTick === 0) pruneOld(dataRoot);
+  if (writeTick === 0) void pruneOldAsync(dataRoot);
 }
 
 /**
@@ -731,14 +735,107 @@ export function findSenderByQuote(
 }
 
 /**
- * 把 dayCache 控制在 8 项以内，并保住 `keep` 对应的文件。
- * ★ 2026-11-15（CodeRabbit 第二轮）：原来只有"成功读文件"那条路径会淘汰，
- *   "首建空缓存"的路径不会 —— 每来一个新会话就多一项，能突破上限。
+ * 把 dayCache 控制在 64 项以内（LRU：最近访问的会移到 Map 末尾），保住 `keep` 对应的文件。
+ * （原上限 8 + FIFO 在活跃群/私聊 > 8 时会每条消息互相淘汰并同步重读整天 JSONL）
  */
+const DAY_CACHE_MAX = 64;
 function evictDayCache(keep: string): void {
   for (const k of [...dayCache.keys()]) {
-    if (dayCache.size <= 8) break;
+    if (dayCache.size <= DAY_CACHE_MAX) break;
     if (k !== keep) dayCache.delete(k);
+  }
+}
+
+const pruningRoots = new Set<string>();
+
+/** 异步化旧历史目录清理，避免每 200 条消息在热路径同步递归 readdirSync + statSync，并保留过期会话目录及 downloadlink 清理 */
+async function pruneOldAsync(dataRoot?: string): Promise<void> {
+  const root = historyRootOf(dataRoot);
+  if (!root || pruningRoots.has(root)) return;
+  pruningRoots.add(root);
+  try {
+    const fsp = await import('node:fs/promises');
+    const cutoff = dayOf(Date.now() - KEEP_DAYS * 86400000);
+    let peerDirs: string[];
+    try { peerDirs = await fsp.readdir(root); } catch { return; }
+    for (const d of peerDirs) {
+      if (d.startsWith('_pruning_')) {
+        // 清理上次进程意外中断遗留的隔离目录
+        try { await fsp.rm(join(root, d), { recursive: true, force: true }); } catch { /* ignore */ }
+        continue;
+      }
+      if (d.startsWith('_')) continue;
+      const pdir = join(root, d);
+      try {
+        const st = await fsp.stat(pdir);
+        if (!st.isDirectory()) continue;
+      } catch { continue; }
+      let files: string[];
+      try { files = await fsp.readdir(pdir); } catch { continue; }
+      let alive = 0;
+      for (const f of files) {
+        if (!/^\d{4}-\d{2}-\d{2}\.jsonl$/u.test(f)) continue;
+        if (f.slice(0, 10) < cutoff) {
+          const full = join(pdir, f);
+          if (hasActiveStream(full) || dayCache.has(full)) {
+            alive += 1;
+            continue;
+          }
+          try {
+            closeFile(full);
+            await fsp.rm(full, { force: true });
+          } catch { /* ignore */ }
+        } else {
+          alive += 1;
+        }
+      }
+      if (alive === 0) {
+        // ★ 原子隔离：同步复核 + 同步重命名到隔离目录 + 同步失效原路径状态（期间无 await），
+        //   彻底阻断异步 rm 期间并发 appendMsgHistory 写入待删目录；随后再异步删除隔离目录。
+        const dirPrefix = pdir.endsWith('\\') || pdir.endsWith('/') ? pdir : pdir + sep;
+        let stillActive = hasActiveStream(join(pdir, `${dayOf(Date.now())}.jsonl`));
+        if (!stillActive) {
+          for (const k of dayCache.keys()) {
+            if (k === pdir || k.startsWith(dirPrefix)) { stillActive = true; break; }
+          }
+        }
+        if (!stillActive) {
+          try {
+            for (const f of readdirSync(pdir)) {
+              if (/^\d{4}-\d{2}-\d{2}\.jsonl$/u.test(f)) {
+                const full = join(pdir, f);
+                if (f.slice(0, 10) >= cutoff || hasActiveStream(full) || dayCache.has(full)) {
+                  stillActive = true;
+                  break;
+                }
+              }
+            }
+          } catch {
+            stillActive = true;
+          }
+        }
+        if (!stillActive) {
+          const quarantine = join(root, `_pruning_${Date.now()}_${Math.random().toString(36).slice(2, 8)}_${d}`);
+          let quarantined = false;
+          try {
+            renameSync(pdir, quarantine);
+            quarantined = true;
+            forgetDirTree(pdir);
+            for (const k of [...dayCache.keys()]) {
+              if (k === pdir || k.startsWith(dirPrefix)) dayCache.delete(k);
+            }
+            const base = pdir.split(/[\\/]/).pop() ?? '';
+            const us = base.indexOf('_');
+            if (us > 0) marked.delete(root + '|' + base.slice(0, us) + ':' + base.slice(us + 1));
+          } catch { /* 并发冲突/占用时放弃本次删除，不影响新写入 */ }
+          if (quarantined) {
+            try { await fsp.rm(quarantine, { recursive: true, force: true }); } catch { /* ignore */ }
+          }
+        }
+      }
+    }
+  } catch { /* ignore */ } finally {
+    pruningRoots.delete(root);
   }
 }
 

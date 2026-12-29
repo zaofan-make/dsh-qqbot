@@ -759,17 +759,7 @@ function parseOptionalInt(raw: unknown): number | undefined {
 
 /** 解析按钮权限字段，缺省（含 undefined / null / 空串）为 `type: 2`（所有人可点） */
 function parseButtonPermission(raw: RawKeyboardButton): OfficialButtonPermission {
-  const perm = raw.action?.permission;
-  const t = parseOptionalInt(perm?.type);
-  if (t === 0) {
-    const ids = Array.isArray(perm?.specify_user_ids)
-      ? perm!.specify_user_ids.map((x) => String(x ?? '').trim()).filter(Boolean)
-      : [];
-    return { type: 0, specifyUserIds: ids };
-  }
-  if (t === 1) return { type: 1 };
-  if (t === 3) return { type: 3 };
-  return { type: 2 };
+  return parseRawPermission(raw.action?.permission);
 }
 
 /** 解析可选的原生二次确认弹窗配置（支持布尔 `true` 或 `{ title, text }`） */

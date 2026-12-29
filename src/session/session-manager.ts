@@ -58,6 +58,7 @@ export interface BusySendModeOverride {
   setAt: number;
 }
 import { rootOf } from '../shared/root-ctx.js';
+import { diagEnabled, diagWrite } from '../shared/diag.js';
 import { managersOf } from '../features/session-registry.js';
 import { absCwdOf } from '../util/abs-path.js';
 import { describeExtCommandReload, describeExtInboundReload, describeExtOutboundReload, reloadExtCommands, reloadExtInbound, reloadExtOutbound } from '../features/ext-reload.js';
@@ -209,7 +210,6 @@ import { appendFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { archiveSessionDurably, attachSessionToWorkspaceWithRetry, unarchiveSession } from './workspace-attach.js';
-import { diagEnabled } from '../shared/diag.js';
 
 /** 通道工具注册诊断: 默认关闭; 设环境变量 QQBOT_DIAG_FILE 启用 */
 const SM_DIAG_FILE = process.env.QQBOT_DIAG_FILE || '';
@@ -2242,7 +2242,7 @@ export class SessionManager {
           rec.rootMessageKey = pref.rootMessageKey.trim();
         }
       }
-      // Web 恢复或预热等缺少 platformRef 的路径：回退持久化台账补齐话题父群坐标
+      // Web 恢复或预热等缺少 platformRef 的路径：回退持久化台账补齐话题父群坐标（loadKnownThreadParents 已按 mtime:size 缓存）
       if (!rec.isThread || !rec.parentPeerId) {
         const persisted = this.lookupKnownThreadParent(rec.scope, rec.peerId);
         if (persisted.isThread) {
@@ -4440,7 +4440,16 @@ export class SessionManager {
                 const t = String(mm.content?.[0]?.text ?? '');
                 if (t && !/^<(system-reminder|system)/.test(t)) { q = t.slice(0, 200); break; }
               }
-              const r = await recallLines(dataRootOf(this.config), ownerId, q, undefined, 2);
+              const cfgIm = this.config as ImQQBotConfig & { transport?: string; platform?: string; officialSatoriId?: string };
+              const allowAutoBind = cfgIm.transport !== 'official-im'
+                || cfgIm.platform === 'qq'
+                || String(cfgIm.officialSatoriId ?? '').startsWith('qq:');
+              const r = await recallLines(dataRootOf(this.config), ownerId, q, undefined, 2, {
+                stickerDir: stickerDirOf(this.config),
+                autoBind: allowAutoBind,
+                allowNameFallback: allowAutoBind,
+                isOwner: owners.length === 1,
+              });
               if (r.lines.length > 0) {
                 memoPick = { name: '主人', lines: r.lines.map((l) => l.replace(/^-\s*/, '')) };
               }
@@ -4742,14 +4751,7 @@ export class SessionManager {
             if (marked > 0) {
               const sidNow = sidDirect || '?';
               this.logger?.info?.(`[web-direct] 已给 ${marked} 条界面直发消息加"主人直发"标记 (session=${sidNow})`);
-              // 落盘一份，便于主人肉眼确认（日志窗口里不一定看得到）
-              try {
-                const { appendFileSync, mkdirSync } = await import('node:fs');
-                const dir = join(dataRootOf(this.config), '.qqbot');
-                mkdirSync(dir, { recursive: true });
-                appendFileSync(join(dir, 'web-direct.log'), `${new Date().toISOString()} 已加标记 n=${marked} session=${sidNow}
-`, 'utf8');
-              } catch { /* ignore */ }
+              diagWrite('web-direct', `已加标记 n=${marked} session=${sidNow}`);
             }
           } catch { /* 改写失败不影响主链 */ }
         }
@@ -5105,11 +5107,27 @@ export class SessionManager {
     } catch { return []; }
   }
 
+  /** 共享 sessionId 时择优：优先正在运行回合的记录（防非回合预热中途劫持输出），同状态再取 lastActivity 最新 */
+  private static isBetterSessionMatch(cand: SessionRecord, best: SessionRecord | undefined): boolean {
+    if (!best) return true;
+    const candBusy = (cand as { turnDispatched?: boolean; turnActive?: boolean }).turnDispatched === true
+      || (cand as { turnActive?: boolean }).turnActive === true;
+    const bestBusy = (best as { turnDispatched?: boolean; turnActive?: boolean }).turnDispatched === true
+      || (best as { turnActive?: boolean }).turnActive === true;
+    if (candBusy !== bestBusy) return candBusy;
+    return (cand.lastActivity ?? 0) >= (best.lastActivity ?? 0);
+  }
+
   findBySessionId(sessionId: string): SessionRecord | undefined {
+    // 若多条 record 共享同一个 sessionId（如换 appId 迁移/预热残留），优先返回活跃回合或最近活跃的一条，避免回复路由到旧群
+    let best: SessionRecord | undefined;
     for (const record of this.sessions.values()) {
-      if (record.sessionId === sessionId) return record;
+      if (record.sessionId !== sessionId) continue;
+      if (SessionManager.isBetterSessionMatch(record, best)) {
+        best = record;
+      }
     }
-    return undefined;
+    return best;
   }
 
   /** 查宿主全局 agent registry(进程内存活 agent, 含 web/hub 等非 QQ 会话): 跨会话唤醒兜底 */
@@ -5195,33 +5213,47 @@ export class SessionManager {
   }
 
   findByAgent(agent: DshAgent): SessionRecord | undefined {
-    try {
-      const _aid = String((agent as unknown as { id?: unknown })?.id ?? '-');
-      const _sid = String((agent as unknown as { session?: { id?: unknown } })?.session?.id ?? '-');
-      const _recs = [...this.sessions.values()].map((r) => String(r.sessionKey) + '|sid=' + String(r.sessionId) + '|aid=' + String((r.agent as unknown as { id?: unknown })?.id ?? '-') + '|rsid=' + String((r.agent as unknown as { session?: { id?: unknown } })?.session?.id ?? '-'));
-      const _hit = [...this.sessions.values()].filter((r) => r.agent === agent).length;
-      traceContextless('[fba-diag] aid=' + _aid + ' sid=' + _sid + ' 记录数=' + this.sessions.size + ' 引用命中=' + _hit + ' 记录明细=' + _recs.join(' ; '));
-    } catch (e) { /* ignore */ }
-    for (const record of this.sessions.values()) {
-      if (record.agent === agent) return record;
+    if (diagEnabled()) {
+      try {
+        const _aid = String((agent as unknown as { id?: unknown })?.id ?? '-');
+        const _sid = String((agent as unknown as { session?: { id?: unknown } })?.session?.id ?? '-');
+        const _recs = [...this.sessions.values()].map((r) => String(r.sessionKey) + '|sid=' + String(r.sessionId) + '|aid=' + String((r.agent as unknown as { id?: unknown })?.id ?? '-') + '|rsid=' + String((r.agent as unknown as { session?: { id?: unknown } })?.session?.id ?? '-'));
+        const _hit = [...this.sessions.values()].filter((r) => r.agent === agent).length;
+        traceContextless('[fba-diag] aid=' + _aid + ' sid=' + _sid + ' 记录数=' + this.sessions.size + ' 引用命中=' + _hit + ' 记录明细=' + _recs.join(' ; '));
+      } catch (e) { /* ignore */ }
     }
+    let bestRef: SessionRecord | undefined;
+    for (const record of this.sessions.values()) {
+      if (record.agent === agent) {
+        if (SessionManager.isBetterSessionMatch(record, bestRef)) bestRef = record;
+      }
+    }
+    if (bestRef) return bestRef;
     // 兜底: 宿主可能给工具传入同会话的另一个 agent 实例(热更新/多实例后引用不一致), 但 id 稳定
     const aid = (agent as { id?: unknown } | undefined)?.id;
     if (aid !== undefined) {
+      let bestId: SessionRecord | undefined;
       for (const record of this.sessions.values()) {
-        if (record.agent.id === aid) return record;
+        if (record.agent.id === aid) {
+          if (SessionManager.isBetterSessionMatch(record, bestId)) bestId = record;
+        }
       }
+      if (bestId) return bestId;
     }
     // ★ 2026-10-01 第三层兜底：按 session.id 匹配。
     //   实测（3099 隔离环境）工具执行时拿到的 agent，引用与 id 都与记录里的对不上
     //   （宿主可能传的是"同会话的另一个 agent 实例"），但 session.id 是稳定的。
     const sid = String((agent as { session?: { id?: unknown } } | undefined)?.session?.id ?? '');
     if (sid) {
+      let bestSid: SessionRecord | undefined;
       for (const record of this.sessions.values()) {
-        if (String(record.sessionId) === sid) return record;
-        const rsid = String((record.agent as unknown as { session?: { id?: unknown } })?.session?.id ?? '');
-        if (rsid && rsid === sid) return record;
+        const matchDirect = String(record.sessionId) === sid;
+        const rsid = matchDirect ? '' : String((record.agent as unknown as { session?: { id?: unknown } })?.session?.id ?? '');
+        if (matchDirect || (rsid && rsid === sid)) {
+          if (SessionManager.isBetterSessionMatch(record, bestSid)) bestSid = record;
+        }
       }
+      if (bestSid) return bestSid;
     }
     return undefined;
   }
