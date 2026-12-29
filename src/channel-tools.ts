@@ -92,6 +92,80 @@ import {
 import { downloadOfficialImMedia } from './im-bridge/media.js';
 import type { ImServiceLike } from './im-bridge/types.js';
 
+const RECALL_WINDOW_MS = 120_000;
+const RECALL_WINDOW_LABEL = '最近 2 分钟';
+const RECALL_SEARCH_DEFAULT_LIMIT = 20;
+const RECALL_SEARCH_MAX_LIMIT = 50;
+const RECALL_BATCH_MAX = 20;
+const RECALL_REF_TTL_MS = 5 * 60_000;
+const RECALL_REF_MAX_ENTRIES = 500;
+const RECALL_REF_PREFIX = 'rc_';
+
+type RecallCandidateRec = { me?: boolean; s: string; n: string; k: MsgKind; x: string; msgId: string };
+type RecallRefEntry = { dataRoot: string; gid: string; msgId: string; rec: RecallCandidateRec; expiresAt: number };
+const RECALL_REF_STORE_KEY = Symbol.for('im-qqbot.recallRefStore');
+/** 进程级共享候选引用表（跨单工具热重挂与 ?hot= 热刷保持一致；每条严格绑定 dataRoot + gid） */
+const recallRefStore: Map<string, RecallRefEntry> = (() => {
+  const g = globalThis as unknown as Record<symbol, Map<string, RecallRefEntry> | undefined>;
+  let m = g[RECALL_REF_STORE_KEY];
+  if (!m) {
+    m = new Map<string, RecallRefEntry>();
+    g[RECALL_REF_STORE_KEY] = m;
+  }
+  return m;
+})();
+
+function pruneRecallRefs(now: number): void {
+  for (const [k, v] of recallRefStore) {
+    if (now >= v.expiresAt) recallRefStore.delete(k);
+  }
+}
+
+function issueRecallRef(dataRoot: string, gid: string, rec: RecallCandidateRec): string {
+  const now = Date.now();
+  pruneRecallRefs(now);
+  let token = '';
+  do {
+    token = `${RECALL_REF_PREFIX}${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+  } while (recallRefStore.has(token));
+  recallRefStore.set(token, { dataRoot, gid, msgId: rec.msgId, rec, expiresAt: now + RECALL_REF_TTL_MS });
+  while (recallRefStore.size > RECALL_REF_MAX_ENTRIES) {
+    const oldest = recallRefStore.keys().next();
+    if (oldest.done) break;
+    recallRefStore.delete(oldest.value);
+  }
+  return token;
+}
+
+function resolveRecallRef(token: string, dataRoot: string, gid: string): RecallRefEntry | undefined {
+  const entry = recallRefStore.get(token);
+  if (!entry) return undefined;
+  if (Date.now() >= entry.expiresAt) {
+    recallRefStore.delete(token);
+    return undefined;
+  }
+  if (entry.dataRoot !== dataRoot || entry.gid !== gid) return undefined;
+  return entry;
+}
+
+/** 仅供单测清理模块级候选引用表 */
+export function _clearRecallRefsForTest(): void {
+  recallRefStore.clear();
+}
+
+function maskIdentity(id: string): string {
+  const s = String(id ?? '').trim();
+  if (!s) return '未知发送者';
+  return s.length <= 6 ? `…${s}` : `…${s.slice(-6)}`;
+}
+
+function formatSenderLabel(m: { s?: string; n?: string }): string {
+  const nick = String(m.n ?? '').trim();
+  const sid = String(m.s ?? '').trim();
+  if (nick && nick !== sid && !/^[0-9A-Za-z]{20,}$/u.test(nick)) return nick;
+  return maskIdentity(sid);
+}
+
 /** 诊断日志路径: 默认关闭; 需要排查时设环境变量 QQBOT_DIAG_FILE 指向日志文件 */
 const DIAG_FILE = process.env.QQBOT_DIAG_FILE || '';
 /** 大文件异步发送阈值: 本地文件 >= 5MB 时走后台任务(SDK 分片上传耗时, 避免阻塞 LLM 回合) */
@@ -2994,19 +3068,19 @@ export async function apply(
   });
 
   /**
-   * 消息搜索（2026-10-20 主人需求）: 在「最近 2 分钟消息缓冲」里搜消息（**包含机器人自己发的**）。
-   * 返回的 msg_id 可直接喂给 group_recall_batch。
+   * 撤回候选查询: 仅在最近 2 分钟（官方撤回窗口）本地消息台账里按关键词/类型检索候选消息（含机器人自己发的）。
+   * 返回限本群、短期有效的候选引用 ref=rc_... 供 group_recall_batch 精确撤回，避免截断前缀冲突与敏感标识外泄。
    */
   const msgSearchTool = defineTool({
     name: 'group_msg_search',
-    description: '群管理(读): 在最近 2 分钟的消息缓冲里按关键词/类型搜消息（**含机器人自己发的**），返回 msg_id 供 group_recall_batch 批量撤回。'
-      + '\n缓冲不落盘、重启清空，只覆盖最近 2 分钟（官方撤回窗口）。',
+    description: `群管理(读): 撤回候选查询——仅检索${RECALL_WINDOW_LABEL}（官方撤回窗口）内本群台账消息（**含机器人自己发的**），返回本群短期候选引用 ref 供 group_recall_batch 批量撤回。`
+      + `\n默认返回 ${RECALL_SEARCH_DEFAULT_LIMIT} 条，上限 ${RECALL_SEARCH_MAX_LIMIT} 条；如需查更早历史请使用独立只读历史查询，不混入撤回。请勿将内部身份或完整消息标识发到群中。`,
     parameters: {
       gid: { type: 'string', description: '目标群 openid(**可选**：不填=当前会话所在的群；只有要操作别的群(机器人也是那个群的管理员)时才传)' },
       keyword: { type: 'string', description: '关键词(子串匹配正文; 不填=不筛)' },
       kind: { type: 'string', enum: ['text', 'image', 'voice', 'video', 'file'], description: '消息类型筛选(可选)' },
       from_self: { type: 'boolean', description: 'true=只搜机器人自己发的; false=只搜别人发的; 不填=都搜' },
-      limit: { type: 'integer', description: '最多返回条数(默认 20, 上限 50)' },
+      limit: { type: 'integer', description: `最多返回条数(默认 ${RECALL_SEARCH_DEFAULT_LIMIT}, 上限 ${RECALL_SEARCH_MAX_LIMIT})` },
     },
     output: {
       schema: {
@@ -3021,17 +3095,29 @@ export async function apply(
       const ctxRoot = await resolveCtxDataRoot(exec);
       const gid = String(args.gid ?? '').trim() || ga.gid || latestGroupId(ctxRoot);
       if (!gid) return { ok: false, msg: '当前不是群会话且未指定 gid' };
+      const rawLimit = Number(args.limit);
+      const limit = Number.isFinite(rawLimit) && rawLimit > 0
+        ? Math.min(RECALL_SEARCH_MAX_LIMIT, Math.trunc(rawLimit))
+        : RECALL_SEARCH_DEFAULT_LIMIT;
       const list = readMsgHistory('group', gid, {
+        withinMs: RECALL_WINDOW_MS,
         keyword: args.keyword ? String(args.keyword) : undefined,
         kind: (args.kind ? String(args.kind) : undefined) as MsgKind | undefined,
         fromSelf: typeof args.from_self === 'boolean' ? args.from_self : undefined,
-        limit: Number(args.limit) || 20,
+        limit,
       }, ctxRoot);
-      if (list.length === 0) return { ok: true, msg: '台账里没有命中的消息（默认只查最近 2 小时）。' + historyDebug('group', gid, ctxRoot) };
-      const lines = list.map((m, i) => `${i + 1}. ${m.me ? '🤖' : '👤'}${m.n || m.s} [${m.k ?? 'text'}] ${m.x || '(无正文)'}｜id=${String(m.id).slice(0, 16)}…｜${new Date(m.t).toLocaleTimeString('zh-CN')}`);
+      if (list.length === 0) {
+        return { ok: true, msg: `台账里没有命中的可撤回消息（仅查${RECALL_WINDOW_LABEL}窗口）。` + historyDebug('group', gid, ctxRoot) };
+      }
+      const rootKey = ctxRoot ?? '';
+      const lines = list.map((m, i) => {
+        const ref = issueRecallRef(rootKey, gid, { me: m.me, s: m.s, n: m.n, k: m.k, x: m.x, msgId: m.id });
+        const snippet = (m.x || '(无正文)').slice(0, 80);
+        return `${i + 1}. ${m.me ? '🤖' : '👤'}${formatSenderLabel(m)} [${m.k ?? 'text'}] ${snippet}｜ref=${ref}｜${new Date(m.t).toLocaleTimeString('zh-CN')}`;
+      });
       return {
         ok: true,
-        msg: `命中 ${list.length} 条（默认最近 2 小时）:\n${lines.join('\n')}\n→ 用 group_recall_batch 传 msg_ids 批量撤回（也可以直接给它 keyword/kind 让它自己挑）`,
+        msg: `命中 ${list.length} 条可撤回候选（${RECALL_WINDOW_LABEL}，默认 ${RECALL_SEARCH_DEFAULT_LIMIT} 上限 ${RECALL_SEARCH_MAX_LIMIT}）:\n${lines.join('\n')}\n→ 用 group_recall_batch 传 msg_ids:[ref] 批量撤回（ref 仅限本群短期有效；也可以直接给它 keyword/kind 让它自己挑）`,
       };
     },
   });
@@ -3298,15 +3384,15 @@ export async function apply(
   const recallBatchTool = defineTool({
     name: 'group_recall_batch',
     description: '群管理(写,危险): 批量撤回消息 + 可选批量禁言发送者。'
-      + '\n① msg_ids 直接给要撤的 id 列表; 或 ② 留空并给 keyword/kind，让它从 2 分钟缓冲里自己挑(最多 20 条)。'
-      + '\nmute_seconds>0 → 对涉及的**普通成员**批量禁言(机器人自己发的会跳过)。'
+      + '\n① msg_ids 直接给 group_msg_search 返回的候选引用 ref(rc_...) 或完整 message_id 列表; 或 ② 留空并给 keyword/kind，让它从最近 2 分钟台账里自己挑(最多 20 条; 两者皆空将拒绝执行)。'
+      + '\nmute_seconds>0 → 仅对**撤回成功**消息对应的**普通成员**批量禁言(撤回失败/未知、机器人及未知作者均跳过)。'
       + '\ndry_run=true 只回显要撤哪些、不执行。仅主人明确要求时调用。',
     parameters: {
       gid: { type: 'string', description: '目标群 openid(**可选**：不填=当前会话所在的群；只有要操作别的群(机器人也是那个群的管理员)时才传)' },
-      msg_ids: { type: 'array', items: { type: 'string' }, description: '要撤的 message_id 列表(可空: 空则按 keyword/kind 从缓冲挑)' },
+      msg_ids: { type: 'array', items: { type: 'string' }, description: '要撤的候选引用(rc_...)或完整 message_id 列表(可空: 空则按 keyword/kind 从最近 2 分钟台账挑)' },
       keyword: { type: 'string', description: '按关键词挑(与 msg_ids 二选一)' },
       kind: { type: 'string', enum: ['text', 'image', 'voice', 'video', 'file'], description: '按类型挑(可选)' },
-      mute_seconds: { type: 'integer', description: '同时禁言发送者的秒数(0/不填=不禁言)' },
+      mute_seconds: { type: 'integer', description: '同时禁言撤回成功消息发送者的秒数(0/不填=不禁言)' },
       dry_run: { type: 'boolean', description: 'true=只列出、不执行' },
     },
     output: {
@@ -3322,63 +3408,200 @@ export async function apply(
       const ctxRoot = await resolveCtxDataRoot(exec);
       const gid = String(args.gid ?? '').trim() || ga.gid || latestGroupId(ctxRoot);
       if (!gid) return { ok: false, msg: '当前不是群会话且未指定 gid' };
-      const brief = (m: { me?: boolean; s: string; n: string; k?: MsgKind; x?: string }): string =>
-        `${m.me ? '🤖' : '👤'}${m.n || m.s} [${m.k ?? 'text'}] ${(m.x ?? '').slice(0, 24)}`;
 
-      let ids = (Array.isArray(args.msg_ids) ? args.msg_ids : []).map((v) => String(v).trim()).filter(Boolean);
-      let picked: { me?: boolean; s: string; n: string; k: MsgKind; x: string; msgId: string }[] = [];
-      if (ids.length === 0) {
-        picked = readMsgHistory('group', gid, {
-          keyword: args.keyword ? String(args.keyword) : undefined,
-          kind: (args.kind ? String(args.kind) : undefined) as MsgKind | undefined,
-          limit: 20,
-        }, ctxRoot).map((r) => ({ me: r.me, s: r.s, n: r.n, k: r.k, x: r.x, msgId: r.id }));
-        ids = picked.map((p) => p.msgId);
-      } else {
-        const all = readMsgHistory('group', gid, { withinMs: 120_000, limit: 200 }, ctxRoot).map((r) => ({ me: r.me, s: r.s, n: r.n, k: r.k, x: r.x, msgId: r.id }));
-        picked = all.filter((p) => ids.includes(p.msgId));
-      }
-      ids = ids.slice(0, 20);
-      if (ids.length === 0) return { ok: false, msg: '没有要撤的消息（台账只查最近 2 分钟窗口，或关键词没命中）' };
+      type RecallCandidate = { msgId: string; rec?: RecallCandidateRec };
 
-      if (args.dry_run === true) {
-        return {
-          ok: true,
-          msg: `[dry-run] 将撤回 ${ids.length} 条:\n${picked.slice(0, 20).map((p, i) => `${i + 1}. ${brief(p)}`).join('\n') || ids.join('\n')}`
-            + (Number(args.mute_seconds) > 0 ? `\n并禁言涉及成员 ${Number(args.mute_seconds)} 秒` : ''),
-        };
-      }
+      const brief = (c: RecallCandidate): string => {
+        const tail = `…${c.msgId.slice(-6)}`;
+        if (!c.rec) return `👤未知发送者 [未知] (${tail})`;
+        return `${c.rec.me ? '🤖' : '👤'}${formatSenderLabel(c.rec)} [${c.rec.k ?? 'text'}] ${(c.rec.x ?? '').slice(0, 24) || '(无正文)'} (${tail})`;
+      };
 
-      let ok = 0;
-      const errs: string[] = [];
-      for (const id of ids) {
-        const r = await ga.client.recallMessage(gid, id, 'group');
-        if (r.ok) ok++;
-        else errs.push(`…${id.slice(-6)}: ${r.err.human}`);
-        await new Promise((res) => setTimeout(res, 80));
-      }
-
-      let muteNote = '';
-      const secs = Math.max(0, Math.round(Number(args.mute_seconds) || 0));
-      if (secs > 0 && picked.length > 0) {
-        const senders = [...new Set(picked.filter((p) => !p.me && /^[0-9A-Za-z]{32}$/u.test(p.s)).map((p) => p.s))].slice(0, 20);
-        if (senders.length > 0) {
-          const pad = (n: number): string => String(n).padStart(2, '0');
-          const ex = new Date(Date.now() + secs * 1000);
-          const rfc = `${ex.getFullYear()}-${pad(ex.getMonth() + 1)}-${pad(ex.getDate())}T${pad(ex.getHours())}:${pad(ex.getMinutes())}:${pad(ex.getSeconds())}+08:00`;
-          let mOk = 0;
-          for (const sid of senders) {
-            const mr = await ga.client.setMemberMute(gid, sid, rfc);
-            if (mr.ok) mOk++;
-            await new Promise((res) => setTimeout(res, 120));
+      // 1. 选人阶段（只生成一份候选，供 dry_run 与实际执行共用）
+      const rootKey = ctxRoot ?? '';
+      const rawExplicit = (Array.isArray(args.msg_ids) ? args.msg_ids : [])
+        .map((v) => String(v ?? '').trim())
+        .filter(Boolean);
+      const resolvedExplicit: Array<{ msgId: string; refRec?: RecallCandidateRec }> = [];
+      const seenExplicit = new Set<string>();
+      const invalidRefs: string[] = [];
+      for (const item of rawExplicit) {
+        if (item.startsWith(RECALL_REF_PREFIX)) {
+          const hit = resolveRecallRef(item, rootKey, gid);
+          if (!hit) {
+            invalidRefs.push(item);
+            continue;
           }
-          muteNote = `\n禁言: ${mOk}/${senders.length} 人成功(${secs} 秒)`;
+          if (seenExplicit.has(hit.msgId)) continue;
+          seenExplicit.add(hit.msgId);
+          resolvedExplicit.push({ msgId: hit.msgId, refRec: hit.rec });
+        } else {
+          if (seenExplicit.has(item)) continue;
+          seenExplicit.add(item);
+          resolvedExplicit.push({ msgId: item });
+        }
+        if (resolvedExplicit.length >= RECALL_BATCH_MAX) break;
+      }
+
+      const candidates: RecallCandidate[] = [];
+      if (rawExplicit.length > 0) {
+        if (resolvedExplicit.length === 0) {
+          return {
+            ok: false,
+            msg: `候选引用已失效或不属于当前群（${invalidRefs.join(', ')}），请重新调用 group_msg_search 获取`,
+          };
+        }
+        // 先截断至 20 再关联同群本地台账作者，避免第 21+ 条产生任何副作用
+        const recent = readMsgHistory('group', gid, { withinMs: RECALL_WINDOW_MS, limit: 200 }, ctxRoot);
+        const byId = new Map<string, RecallCandidateRec>();
+        for (const r of recent) {
+          if (!byId.has(r.id)) {
+            byId.set(r.id, { me: r.me, s: r.s, n: r.n, k: r.k, x: r.x, msgId: r.id });
+          }
+        }
+        for (const entry of resolvedExplicit) {
+          candidates.push({ msgId: entry.msgId, rec: byId.get(entry.msgId) ?? entry.refRec });
+        }
+      } else {
+        const kw = String(args.keyword ?? '').trim();
+        const kind = String(args.kind ?? '').trim();
+        if (!kw && !kind) {
+          return { ok: false, msg: '未提供 msg_ids 且缺少有效的 keyword 或 kind 筛选条件，已拒绝执行（不默认全选）' };
+        }
+        const matched = readMsgHistory('group', gid, {
+          withinMs: RECALL_WINDOW_MS,
+          keyword: kw || undefined,
+          kind: (kind || undefined) as MsgKind | undefined,
+          limit: RECALL_BATCH_MAX * 2,
+        }, ctxRoot);
+        const seen = new Set<string>();
+        for (const r of matched) {
+          if (seen.has(r.id)) continue;
+          seen.add(r.id);
+          candidates.push({
+            msgId: r.id,
+            rec: { me: r.me, s: r.s, n: r.n, k: r.k, x: r.x, msgId: r.id },
+          });
+          if (candidates.length >= RECALL_BATCH_MAX) break;
         }
       }
 
-      const head = `✅ 撤回 ${ok}/${ids.length} 条`;
-      const failNote = errs.length ? `\n失败:\n${errs.slice(0, 5).join('\n')}` : '';
-      return { ok: ok > 0, msg: `${head}${muteNote}${failNote}` };
+      if (candidates.length === 0) {
+        return { ok: false, msg: `没有要撤的消息（仅查${RECALL_WINDOW_LABEL}窗口，或筛选条件未命中）` };
+      }
+
+      const rawSecs = Number(args.mute_seconds);
+      const secs = Number.isFinite(rawSecs) && rawSecs > 0 ? Math.min(30 * 86_400, Math.round(rawSecs)) : 0;
+      const invalidRefNote = invalidRefs.length > 0 ? `\n已跳过失效/非本群引用: ${invalidRefs.join(', ')}` : '';
+
+      // 2. 预览阶段（无副作用）
+      if (args.dry_run === true) {
+        const eligible = new Set(
+          candidates
+            .filter((c) => c.rec && !c.rec.me && /^[0-9A-Za-z]{32}$/u.test(c.rec.s))
+            .map((c) => c.rec!.s),
+        );
+        const mutePreview = secs > 0
+          ? `\n禁言预览: 仅在撤回成功时联动禁言对应普通成员 ${secs} 秒（当前候选可禁言 ${eligible.size} 人；失败/未知、机器人及未知作者不禁言）`
+          : '';
+        return {
+          ok: true,
+          msg: `[dry-run] 候选撤回 ${candidates.length} 条:\n${candidates.map((c, i) => `${i + 1}. ${brief(c)}`).join('\n')}${mutePreview}${invalidRefNote}`,
+        };
+      }
+
+      // 3. 执行阶段（逐 ID 记录 ok / fail / unknown）
+      type RecallOutcome = { msgId: string; status: 'ok' | 'fail' | 'unknown'; reason?: string; rec?: RecallCandidateRec };
+      const recallResults: RecallOutcome[] = [];
+      for (let i = 0; i < candidates.length; i++) {
+        const c = candidates[i]!;
+        try {
+          const r = await ga.client.recallMessage(gid, c.msgId, 'group');
+          if (r && r.ok === true) {
+            recallResults.push({ msgId: c.msgId, status: 'ok', rec: c.rec });
+          } else if (r && r.ok === false) {
+            recallResults.push({ msgId: c.msgId, status: 'fail', reason: r.err?.human || '撤回失败', rec: c.rec });
+          } else {
+            recallResults.push({ msgId: c.msgId, status: 'unknown', reason: '平台返回状态未知', rec: c.rec });
+          }
+        } catch (e) {
+          recallResults.push({
+            msgId: c.msgId,
+            status: 'unknown',
+            reason: e instanceof Error ? e.message : String(e),
+            rec: c.rec,
+          });
+        }
+        if (i + 1 < candidates.length) {
+          await new Promise((res) => setTimeout(res, 80));
+        }
+      }
+
+      const okList = recallResults.filter((r) => r.status === 'ok');
+      const failList = recallResults.filter((r) => r.status === 'fail');
+      const unknownList = recallResults.filter((r) => r.status === 'unknown');
+
+      // 4. 联动禁言（仅对 r.ok === true 的消息提取合法非机器人作者并去重）
+      let muteNote = '';
+      if (secs > 0) {
+        const senderMap = new Map<string, string>(); // openid -> safe display label
+        for (const item of okList) {
+          const rec = item.rec;
+          if (!rec || rec.me || !/^[0-9A-Za-z]{32}$/u.test(rec.s)) continue;
+          if (!senderMap.has(rec.s)) {
+            senderMap.set(rec.s, formatSenderLabel(rec));
+          }
+          if (senderMap.size >= RECALL_BATCH_MAX) break;
+        }
+        const senders = [...senderMap.entries()];
+        if (senders.length > 0) {
+          const pad = (n: number): string => String(n).padStart(2, '0');
+          // 固定换算北京时间 +08:00，避免非 UTC+8 宿主机本地时区导致禁言时间偏移
+          const ex = new Date(Date.now() + secs * 1000 + 8 * 3600_000);
+          const rfc = `${ex.getUTCFullYear()}-${pad(ex.getUTCMonth() + 1)}-${pad(ex.getUTCDate())}T${pad(ex.getUTCHours())}:${pad(ex.getUTCMinutes())}:${pad(ex.getUTCSeconds())}+08:00`;
+          let mOk = 0;
+          let mFail = 0;
+          let mUnknown = 0;
+          const mDetails: string[] = [];
+          for (let i = 0; i < senders.length; i++) {
+            const [sid, label] = senders[i]!;
+            try {
+              const mr = await ga.client.setMemberMute(gid, sid, rfc);
+              if (mr && mr.ok === true) {
+                mOk++;
+              } else if (mr && mr.ok === false) {
+                mFail++;
+                mDetails.push(`${label}: 失败(${mr.err?.human || '禁言失败'})`);
+              } else {
+                mUnknown++;
+                mDetails.push(`${label}: 未知(平台返回状态未知)`);
+              }
+            } catch (e) {
+              mUnknown++;
+              mDetails.push(`${label}: 未知(${e instanceof Error ? e.message : String(e)})`);
+            }
+            if (i + 1 < senders.length) {
+              await new Promise((res) => setTimeout(res, 120));
+            }
+          }
+          const mHead = `禁言(${secs} 秒): 成功 ${mOk}/${senders.length} 人`
+            + (mFail || mUnknown ? `（失败 ${mFail} / 未知 ${mUnknown}）` : '');
+          muteNote = `\n${mHead}${mDetails.length ? `\n  ${mDetails.slice(0, 10).join('\n  ')}` : ''}`;
+        } else {
+          muteNote = '\n禁言: 未执行（无符合条件的撤回成功普通成员）';
+        }
+      }
+
+      const head = okList.length > 0
+        ? `✅ 撤回: 成功 ${okList.length}/${candidates.length} 条${failList.length || unknownList.length ? `（失败 ${failList.length} / 未知 ${unknownList.length}）` : ''}`
+        : `❌ 撤回: 成功 0/${candidates.length} 条（失败 ${failList.length} / 未知 ${unknownList.length}）`;
+      const itemLines = recallResults.map((r) => {
+        const tail = `…${r.msgId.slice(-6)}`;
+        if (r.status === 'ok') return `${tail}: 成功`;
+        if (r.status === 'fail') return `${tail}: 失败(${r.reason || '未知原因'})`;
+        return `${tail}: 未知(${r.reason || '状态不明'})`;
+      });
+      return { ok: okList.length > 0, msg: `${head}${muteNote}${invalidRefNote}\n明细:\n${itemLines.join('\n')}` };
     },
   });
 

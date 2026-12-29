@@ -7943,27 +7943,60 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
 
       if (what === 'history') {
         if (!peerId) return writeJson(res, 200, { ok: false, reason: '需要 peer 参数', messages: [] });
-        // 消息历史落在 {dataRoot}/.qqbot/msg-history/<scope>/<peerId>/*.jsonl
-        const base = join(dataRoot, '.qqbot', 'msg-history');
-        const dirs = [join(base, scope, peerId), join(base, peerId)];
-        let rows = [];
-        for (const d of dirs) {
-          if (!existsSync(d)) continue;
-          let files = [];
-          try { files = readdirSync(d).filter((f) => f.endsWith('.jsonl')).sort(); } catch { continue; }
-          for (const f of files.slice(-3)) {                 // 最近 3 天的文件足够拼出 limit 条
-            try {
-              const txt = readFileSync(join(d, f), 'utf8');
+        try {
+          // 现行消息历史落在 {dataRoot}/.qqbot/msg-history/<scope>_<safeId(peerId)>/*.jsonl
+          const base = join(dataRoot, '.qqbot', 'msg-history');
+          const baseAbs = resolve(base);
+          const histMod = await import('./dist/features/msg-history.js');
+          if (typeof histMod.historyPeerDirName !== 'function' || typeof histMod.readMsgHistory !== 'function') {
+            return writeJson(res, 200, { ok: false, reason: '历史模块接口不可用', messages: [] });
+          }
+          const sanitizeRow = (r) => {
+            if (!r || typeof r !== 'object') return null;
+            const out = {};
+            for (const [k, v] of Object.entries(r)) {
+              if (k === '_nx') continue;
+              out[k] = v;
+            }
+            return out;
+          };
+          const primaryDir = join(base, histMod.historyPeerDirName(scope, peerId));
+          if (existsSync(primaryDir)) {
+            // 原生 readMsgHistory 返回新→旧，且按 KEEP_DAYS（默认 7 天）窗口读取；先截取再反转为旧→新
+            // strict: true 确保真实读盘失败（非 ENOENT）向上抛到 catch 返回 ok:false，且不污染热缓存
+            const raw = histMod.readMsgHistory(scope, peerId, { limit, strict: true }, dataRoot);
+            const rows = (Array.isArray(raw) ? raw.slice(0, limit).reverse() : [])
+              .map(sanitizeRow)
+              .filter(Boolean);
+            return writeJson(res, 200, { ok: true, messages: rows });
+          }
+          // 仅在现行目录不存在时按原隔离规则兼容旧结构（scope/peerId → peerId），不跨实例、不混拼
+          const keepDays = Math.max(1, Number(histMod.KEEP_DAYS) || 7);
+          const safeLegacyPeer = !/[\\/]/u.test(peerId) && peerId !== '.' && peerId !== '..';
+          const legacyDirs = safeLegacyPeer ? [join(base, scope, peerId), join(base, peerId)] : [];
+          let rows = [];
+          for (const d of legacyDirs) {
+            const dAbs = resolve(d);
+            if (!dAbs.startsWith(baseAbs + sep)) continue;
+            if (!existsSync(dAbs)) continue;
+            const files = readdirSync(dAbs).filter((f) => f.endsWith('.jsonl')).sort();
+            for (const f of files.slice(-keepDays)) {
+              const txt = readFileSync(join(dAbs, f), 'utf8');
               for (const line of txt.split('\n')) {
                 if (!line.trim()) continue;
-                try { rows.push(JSON.parse(line)); } catch { /* 坏行跳过 */ }
+                try {
+                  const parsed = sanitizeRow(JSON.parse(line));
+                  if (parsed) rows.push(parsed);
+                } catch { /* 坏行跳过 */ }
               }
-            } catch { /* ignore */ }
+            }
+            if (rows.length > 0) break;
           }
-          if (rows.length) break;
+          rows = rows.slice(-limit);
+          return writeJson(res, 200, { ok: true, messages: rows });
+        } catch (e) {
+          return writeJson(res, 200, { ok: false, reason: e instanceof Error ? e.message : String(e), messages: [] });
         }
-        rows = rows.slice(-limit);
-        return writeJson(res, 200, { ok: true, messages: rows });
       }
 
       // ★ 2026-10-27（主人要求）：取当前会话「AI 最后一个正文块」。
