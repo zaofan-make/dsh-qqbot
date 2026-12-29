@@ -1,0 +1,344 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { apply as applyChannelTools, removeChannelBridge, setChannelBridge } from './channel-tools.js';
+import { appendMsgHistory, historyPeerDirName, initMsgHistory } from './features/msg-history.js';
+import { closeFileAsync, flushAll } from './shared/async-append.js';
+
+const GID = 'GROUP_RECALL_BATCH_TEST_0001';
+const USER_A = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'; // 32 chars
+const USER_B = 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB'; // 32 chars
+const USER_C = 'CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC'; // 32 chars
+const USER_21 = 'DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD'; // 32 chars
+
+interface ToolLike {
+  name: string;
+  description: string;
+  execute: (args: Record<string, unknown>, exec: Record<string, unknown>) => Promise<{ ok: boolean; msg: string }>;
+}
+
+describe('A1: group_recall_batch 批量撤回与联动禁言', () => {
+  let root: string;
+  let recallMessage: ReturnType<typeof vi.fn>;
+  let setMemberMute: ReturnType<typeof vi.fn>;
+  let mockManager: any;
+  let tools: Map<string, ToolLike>;
+  let execCtx: Record<string, unknown>;
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 11, 29, 14, 0, 0, 0));
+    root = mkdtempSync(join(tmpdir(), 'qb-recall-a1-'));
+    initMsgHistory(root);
+
+    recallMessage = vi.fn(async () => ({ ok: true }));
+    setMemberMute = vi.fn(async () => ({ ok: true }));
+
+    const fakeAgent = { id: 'agent-a1', session: { id: 'sess-a1' } };
+    mockManager = {
+      groupAdmin: {
+        recallMessage,
+        setMemberMute,
+      },
+      manageGroup: GID,
+      config: { dataRoot: root },
+      findByAgent: (a: unknown) => (a === fakeAgent ? { peerId: GID, replyTarget: { scope: 'group', targetId: GID } } : undefined),
+    };
+    setChannelBridge({ manager: mockManager } as any);
+
+    tools = new Map();
+    await applyChannelTools({
+      tools: { register: (t: any) => { tools.set(t.name, t); return () => {}; } },
+      on: () => () => {},
+      effect: () => {},
+    } as any, { dataRoot: root, cwd: root, config: { dataRoot: root } as any });
+
+    execCtx = { agent: fakeAgent };
+  });
+
+  afterEach(async () => {
+    removeChannelBridge(mockManager);
+    vi.useRealTimers();
+    flushAll();
+    const todayFile = join(root, '.qqbot', 'msg-history', historyPeerDirName('group', GID), '2026-12-29.jsonl');
+    await closeFileAsync(todayFile);
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  async function flushHistory() {
+    const todayFile = join(root, '.qqbot', 'msg-history', historyPeerDirName('group', GID), '2026-12-29.jsonl');
+    vi.useRealTimers();
+    await closeFileAsync(todayFile);
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 11, 29, 14, 0, 0, 0));
+  }
+
+  async function runBatch(args: Record<string, unknown>) {
+    await flushHistory();
+    const tool = tools.get('group_recall_batch');
+    expect(tool).toBeDefined();
+    const p = tool!.execute(args, execCtx);
+    await vi.runAllTimersAsync();
+    return p;
+  }
+
+  it('基线复现：同关键词 10s/50s/3h 三条消息且全部撤回失败 → 3h 不入选、0 次禁言、不显示绿色成功标记', async () => {
+    const now = Date.now();
+    appendMsgHistory('group', GID, { id: 'msg-c', s: USER_C, n: '阿丙', t: now - 3 * 3600_000, k: 'text', x: '违规广告三条' }, root);
+    appendMsgHistory('group', GID, { id: 'msg-b', s: USER_A, n: '阿甲', t: now - 50_000, k: 'text', x: '违规广告二条' }, root);
+    appendMsgHistory('group', GID, { id: 'msg-a', s: USER_A, n: '阿甲', t: now - 10_000, k: 'text', x: '违规广告一条' }, root);
+
+    recallMessage.mockResolvedValue({ ok: false, err: { human: '超出撤回时限' } });
+
+    const res = await runBatch({ keyword: '违规广告', mute_seconds: 60 });
+    expect(res.ok).toBe(false);
+    expect(res.msg).not.toContain('✅');
+    expect(recallMessage).toHaveBeenCalledTimes(2);
+    expect(recallMessage.mock.calls.map((c) => c[1])).toEqual(['msg-a', 'msg-b']);
+    expect(setMemberMute).toHaveBeenCalledTimes(0);
+    expect(res.msg).not.toContain(USER_A);
+    expect(res.msg).not.toContain(USER_C);
+  });
+
+  it('A 撤回成功、B 撤回失败（不同作者）→ 仅禁言 A，不禁言 B', async () => {
+    const now = Date.now();
+    appendMsgHistory('group', GID, { id: 'msg-ok-a', s: USER_A, n: '阿甲', t: now - 10_000, k: 'text', x: '刷屏词' }, root);
+    appendMsgHistory('group', GID, { id: 'msg-fail-b', s: USER_B, n: '阿乙', t: now - 20_000, k: 'text', x: '刷屏词' }, root);
+
+    recallMessage.mockImplementation(async (_gid: string, id: string) =>
+      id === 'msg-ok-a' ? { ok: true } : { ok: false, err: { human: '权限不足' } },
+    );
+
+    const res = await runBatch({ keyword: '刷屏词', mute_seconds: 60 });
+    expect(res.ok).toBe(true);
+    expect(setMemberMute).toHaveBeenCalledTimes(1);
+    expect(setMemberMute.mock.calls[0]?.[1]).toBe(USER_A);
+    expect(res.msg).not.toContain(USER_A);
+    expect(res.msg).not.toContain(USER_B);
+  });
+
+  it('同作者两条都撤回成功 → 只禁言 1 次', async () => {
+    const now = Date.now();
+    appendMsgHistory('group', GID, { id: 'msg-same-1', s: USER_A, n: '阿甲', t: now - 10_000, k: 'text', x: '刷屏同人' }, root);
+    appendMsgHistory('group', GID, { id: 'msg-same-2', s: USER_A, n: '阿甲', t: now - 15_000, k: 'text', x: '刷屏同人' }, root);
+
+    const res = await runBatch({ keyword: '刷屏同人', mute_seconds: 120 });
+    expect(res.ok).toBe(true);
+    expect(recallMessage).toHaveBeenCalledTimes(2);
+    expect(setMemberMute).toHaveBeenCalledTimes(1);
+    expect(setMemberMute.mock.calls[0]?.[1]).toBe(USER_A);
+  });
+
+  it('显式 msg_ids：去重保序，超 20 条先截断再关联作者，第 21 条及其作者零副作用', async () => {
+    const now = Date.now();
+    const ids: string[] = [];
+    for (let i = 1; i <= 20; i++) {
+      const id = `msg-exp-${i}`;
+      appendMsgHistory('group', GID, { id, s: USER_A, n: '阿甲', t: now - i * 1000, k: 'text', x: `内容${i}` }, root);
+      ids.push(id);
+    }
+    appendMsgHistory('group', GID, { id: 'msg-exp-21', s: USER_21, n: '第二十一', t: now - 25_000, k: 'text', x: '第21条' }, root);
+    // 插入重复项 + 空白项 + 第 21 条
+    const rawIds = ['  ', ids[0]!, ids[0]!, ...ids.slice(1), 'msg-exp-21'];
+
+    const res = await runBatch({ msg_ids: rawIds, mute_seconds: 60 });
+    expect(res.ok).toBe(true);
+    expect(recallMessage).toHaveBeenCalledTimes(20);
+    expect(recallMessage.mock.calls.map((c) => c[1])).not.toContain('msg-exp-21');
+    expect(setMemberMute).toHaveBeenCalledTimes(1);
+    expect(setMemberMute.mock.calls[0]?.[1]).toBe(USER_A);
+    expect(setMemberMute.mock.calls.map((c) => c[1])).not.toContain(USER_21);
+  });
+
+  it('空 msg_ids 且无有效 keyword/kind → 拒绝执行，不默认全选', async () => {
+    const now = Date.now();
+    appendMsgHistory('group', GID, { id: 'msg-normal', s: USER_A, n: '阿甲', t: now - 5_000, k: 'text', x: '正常聊天' }, root);
+
+    const res = await runBatch({ msg_ids: [], keyword: '   ' });
+    expect(res.ok).toBe(false);
+    expect(recallMessage).not.toHaveBeenCalled();
+    expect(setMemberMute).not.toHaveBeenCalled();
+  });
+
+  it('显式 msg_id 查无本地作者 / 机器人自身 / 非法作者 → 绝不联动禁言', async () => {
+    const now = Date.now();
+    appendMsgHistory('group', GID, { id: 'msg-bot', s: USER_A, n: '本喵', t: now - 5_000, k: 'text', x: '机器人发的', me: true }, root);
+    appendMsgHistory('group', GID, { id: 'msg-bad-sender', s: 'short_bad_id', n: '异常', t: now - 6_000, k: 'text', x: '异常ID' }, root);
+
+    const res = await runBatch({
+      msg_ids: ['msg-unknown-not-in-ledger', 'msg-bot', 'msg-bad-sender'],
+      mute_seconds: 60,
+    });
+    expect(res.ok).toBe(true);
+    expect(recallMessage).toHaveBeenCalledTimes(3);
+    expect(setMemberMute).not.toHaveBeenCalled();
+  });
+
+  it('recallMessage 抛异常 → 记为未知/非成功，绝不联动禁言', async () => {
+    const now = Date.now();
+    appendMsgHistory('group', GID, { id: 'msg-throw', s: USER_A, n: '阿甲', t: now - 5_000, k: 'text', x: '网络异常' }, root);
+
+    recallMessage.mockRejectedValueOnce(new Error('network timeout'));
+
+    const res = await runBatch({ msg_ids: ['msg-throw'], mute_seconds: 60 });
+    expect(res.ok).toBe(false);
+    expect(res.msg).not.toContain('✅');
+    expect(res.msg).toContain('未知');
+    expect(setMemberMute).not.toHaveBeenCalled();
+  });
+
+  it('dry_run 预览：无任何副作用，标明仅撤回成功才禁言，且不泄露完整身份 ID', async () => {
+    const now = Date.now();
+    appendMsgHistory('group', GID, { id: 'msg-dry-1', s: USER_A, n: '', t: now - 5_000, k: 'text', x: '预览内容' }, root);
+
+    const res = await runBatch({ keyword: '预览内容', mute_seconds: 60, dry_run: true });
+    expect(res.ok).toBe(true);
+    expect(recallMessage).not.toHaveBeenCalled();
+    expect(setMemberMute).not.toHaveBeenCalled();
+    expect(res.msg).toContain('仅');
+    expect(res.msg).toContain('成功');
+    expect(res.msg).not.toContain(USER_A);
+  });
+});
+
+describe('A3: group_msg_search 与 group_recall_batch 候选引用协同', () => {
+  let root: string;
+  let recallMessage: ReturnType<typeof vi.fn>;
+  let setMemberMute: ReturnType<typeof vi.fn>;
+  let mockManager: any;
+  let tools: Map<string, ToolLike>;
+  let execCtx: Record<string, unknown>;
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 11, 29, 15, 0, 0, 0));
+    root = mkdtempSync(join(tmpdir(), 'qb-search-a3-'));
+    initMsgHistory(root);
+
+    recallMessage = vi.fn(async () => ({ ok: true }));
+    setMemberMute = vi.fn(async () => ({ ok: true }));
+
+    const fakeAgent = { id: 'agent-a3', session: { id: 'sess-a3' } };
+    mockManager = {
+      groupAdmin: { recallMessage, setMemberMute },
+      manageGroup: GID,
+      config: { dataRoot: root },
+      findByAgent: (a: unknown) => (a === fakeAgent ? { peerId: GID, replyTarget: { scope: 'group', targetId: GID } } : undefined),
+    };
+    setChannelBridge({ manager: mockManager } as any);
+
+    tools = new Map();
+    await applyChannelTools({
+      tools: { register: (t: any) => { tools.set(t.name, t); return () => {}; } },
+      on: () => () => {},
+      effect: () => {},
+    } as any, { dataRoot: root, cwd: root, config: { dataRoot: root } as any });
+
+    execCtx = { agent: fakeAgent };
+  });
+
+  afterEach(async () => {
+    removeChannelBridge(mockManager);
+    vi.useRealTimers();
+    flushAll();
+    const todayFile = join(root, '.qqbot', 'msg-history', historyPeerDirName('group', GID), '2026-12-29.jsonl');
+    await closeFileAsync(todayFile);
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  async function flushHistory(gid = GID) {
+    const todayFile = join(root, '.qqbot', 'msg-history', historyPeerDirName('group', gid), '2026-12-29.jsonl');
+    vi.useRealTimers();
+    await closeFileAsync(todayFile);
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 11, 29, 15, 0, 0, 0));
+  }
+
+  it('两个 ID 前 16 字相同：group_msg_search 返回独立候选引用，选中第二条仅撤回第二条且不泄露完整 ID/openid', async () => {
+    const now = Date.now();
+    const ID_1 = 'ROBOT1.0_PREFIX1_AAA111';
+    const ID_2 = 'ROBOT1.0_PREFIX1_BBB222';
+    expect(ID_1.slice(0, 16)).toBe(ID_2.slice(0, 16));
+
+    appendMsgHistory('group', GID, { id: ID_1, s: USER_A, n: '', t: now - 30_000, k: 'text', x: '第一条同前缀' }, root);
+    appendMsgHistory('group', GID, { id: ID_2, s: USER_B, n: '', t: now - 10_000, k: 'text', x: '第二条同前缀' }, root);
+    await flushHistory();
+
+    const searchTool = tools.get('group_msg_search')!;
+    const batchTool = tools.get('group_recall_batch')!;
+
+    expect(searchTool.description).not.toContain('不落盘');
+    expect(searchTool.description).not.toContain('重启清空');
+
+    const sr = await searchTool.execute({ keyword: '同前缀' }, execCtx);
+    expect(sr.ok).toBe(true);
+    expect(sr.msg).toContain('2 分钟');
+    expect(sr.msg).not.toContain('2 小时');
+    expect(sr.msg).not.toContain(ID_1);
+    expect(sr.msg).not.toContain(ID_2);
+    expect(sr.msg).not.toContain(USER_A);
+    expect(sr.msg).not.toContain(USER_B);
+
+    const refs = [...sr.msg.matchAll(/ref=(rc_[0-9a-f]+)/g)].map((m) => m[1]!);
+    expect(refs).toHaveLength(2);
+    expect(refs[0]).not.toBe(refs[1]);
+
+    // 列表按新→旧：refs[0] 对应 ID_2（10s 前），refs[1] 对应 ID_1（30s 前）
+    const p = batchTool.execute({ msg_ids: [refs[1]!] }, execCtx);
+    await vi.runAllTimersAsync();
+    const br = await p;
+    expect(br.ok).toBe(true);
+    expect(recallMessage).toHaveBeenCalledTimes(1);
+    expect(recallMessage).toHaveBeenCalledWith(GID, ID_1, 'group');
+  });
+
+  it('3 小时旧消息不入选，空结果/默认 20/上限 50 严格一致', async () => {
+    const now = Date.now();
+    appendMsgHistory('group', GID, { id: 'msg-old-3h', s: USER_A, n: '旧人', t: now - 3 * 3600_000, k: 'text', x: '三小时前秘密' }, root);
+    await flushHistory();
+
+    const searchTool = tools.get('group_msg_search')!;
+    const emptyRes = await searchTool.execute({ keyword: '三小时前秘密' }, execCtx);
+    expect(emptyRes.ok).toBe(true);
+    expect(emptyRes.msg).toContain('2 分钟');
+    expect(emptyRes.msg).not.toContain('2 小时');
+    expect(emptyRes.msg).not.toContain('三小时前秘密');
+
+    // 写入 55 条 2 分钟内消息，验证默认 20、上限 50
+    for (let i = 1; i <= 55; i++) {
+      appendMsgHistory('group', GID, { id: `msg-lim-${i}`, s: USER_A, n: '刷屏者', t: now - (60 - i) * 1000, k: 'text', x: `批量测试${i}` }, root);
+    }
+    await flushHistory();
+
+    const defRes = await searchTool.execute({ keyword: '批量测试' }, execCtx);
+    expect([...defRes.msg.matchAll(/ref=rc_/g)]).toHaveLength(20);
+
+    const capRes = await searchTool.execute({ keyword: '批量测试', limit: 99 }, execCtx);
+    expect([...capRes.msg.matchAll(/ref=rc_/g)]).toHaveLength(50);
+  });
+
+  it('跨群与过期的候选引用在 group_recall_batch 中被拒绝，不触发撤回', async () => {
+    const now = Date.now();
+    appendMsgHistory('group', GID, { id: 'msg-scoped', s: USER_A, n: '甲', t: now - 5_000, k: 'text', x: '本群限定' }, root);
+    await flushHistory();
+
+    const searchTool = tools.get('group_msg_search')!;
+    const batchTool = tools.get('group_recall_batch')!;
+
+    const sr = await searchTool.execute({ keyword: '本群限定' }, execCtx);
+    const ref = sr.msg.match(/ref=(rc_[0-9a-f]+)/)?.[1];
+    expect(ref).toBeTruthy();
+
+    // 1. 跨群使用该 ref → 拒绝且零调用
+    const crossRes = await batchTool.execute({ gid: 'OTHER_GROUP_999', msg_ids: [ref!] }, execCtx);
+    expect(crossRes.ok).toBe(false);
+    expect(recallMessage).not.toHaveBeenCalled();
+
+    // 2. 过期后使用该 ref → 拒绝且零调用
+    vi.advanceTimersByTime(6 * 60_000);
+    const expRes = await batchTool.execute({ msg_ids: [ref!] }, execCtx);
+    expect(expRes.ok).toBe(false);
+    expect(recallMessage).not.toHaveBeenCalled();
+  });
+});

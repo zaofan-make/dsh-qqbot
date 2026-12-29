@@ -17,7 +17,7 @@
 
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { join, sep } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { md5sInText, normQuoteText } from '../shared/quote-match.js';
 import { appendLine, closeFile, ensureDir, forgetDirTree, hasActiveStream } from '../shared/async-append.js';
 
@@ -80,6 +80,50 @@ const LINKED = new Map<string, string>();
 const LINK_DIR = 'downloadlink';
 /** 链接文件保留天数（主人定：7 天，与台账一致） */
 const LINK_KEEP_DAYS = 7;
+/** 链接序号与清理节流缓存上限（避免长期运行无界增长） */
+const LINK_SEQ_CACHE_MAX = 256;
+const LINK_PRUNE_CACHE_MAX = 256;
+const LINK_PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const LINK_CREATE_MAX_ATTEMPTS = 8;
+/** 规范化目录 + 本地日期 → 下一个待分配序号 */
+const linkSeqCache = new Map<string, number>();
+/** 规范化目录 → 上次过期清理状态（首次/跨日/超间隔才扫盘） */
+const linkPruneState = new Map<string, { day: string; at: number }>();
+
+function setBoundedMap<K, V>(map: Map<K, V>, key: K, val: V, max: number): void {
+  map.delete(key);
+  map.set(key, val);
+  while (map.size > max) {
+    const oldest = map.keys().next();
+    if (oldest.done) break;
+    map.delete(oldest.value);
+  }
+}
+
+function forgetLinkDirTree(peerDir: string): void {
+  const normPeer = resolve(peerDir);
+  const linkDir = resolve(join(peerDir, LINK_DIR));
+  const prefix = normPeer.endsWith(sep) ? normPeer : normPeer + sep;
+  for (const k of [...linkSeqCache.keys()]) {
+    const idx = k.lastIndexOf('|');
+    const dirPart = idx >= 0 ? k.slice(0, idx) : k;
+    if (dirPart === linkDir || dirPart.startsWith(prefix)) linkSeqCache.delete(k);
+  }
+  for (const k of [...linkPruneState.keys()]) {
+    if (k === linkDir || k.startsWith(prefix)) linkPruneState.delete(k);
+  }
+}
+
+function scanNextLinkSeq(dir: string, day: string): number {
+  let seq = 1;
+  try {
+    for (const f of readdirSync(dir)) {
+      const m = /^(\d{4}-\d{2}-\d{2})-(\d{3,})\.txt$/.exec(f);
+      if (m && m[1] === day) seq = Math.max(seq, Number(m[2]) + 1);
+    }
+  } catch { /* 目录读不到就从 1 开始 */ }
+  return seq;
+}
 
 /** 从文本里抽出所有 http(s) 链接（去重、保序） */
 export function extractUrls(text: string): string[] {
@@ -136,12 +180,10 @@ function clipKeepUrls(text: string, max = TEXT_MAX): string {
  *   1000+ 行的 jsonl 再逐行 JSON.parse，实测 22~28ms —— 一次引用跑两次就 50ms。
  *   把"今天这个文件解析后的行"放内存，命中时零 IO、零解析。
  *
- * 只缓存**今天**：昨天以前的消息不会再追加，但仍然按天换文件，
- *   缓存它们只会白占内存；查老消息走原路径（慢一点无所谓，那种查询很少）。
- * 只留最近 {@link CACHE_ROWS} 条：正文匹配永远是从新往旧找，老的两千条根本轮不到。
- * 内存估算：500 条 × 约 600 字节 ≈ **300KB/群**，且跨天自动失效。
+ * 上限与冷读口径一致（{@link MAX_READ_LINES} = 5000 条有效记录）：
+ *   增量追加超限时同步从尾部淘汰旧行并维护 byNx / byMd5 / sorted 引用一致性，
+ *   避免活跃群内存无限增长以及冷热查询行为不一致；磁盘文件本身完整保留 7 天不截断。
  */
-const CACHE_ROWS = 500;
 /**
  * 文件路径 → { key, rows: 新→旧, sorted: 按归一化正文排序的索引 }
  *
@@ -155,7 +197,7 @@ const CACHE_ROWS = 500;
  *
  * [1]: https://www.nihardaily.com/posts/autocomplete-in-node-a-14-gb-trie-loses-to-a-08-mb-table
  */
-const dayCache = new Map<string, {
+type DayCacheEntry = {
   key: string;
   rows: HistoryRec[];
   /** 归一化正文的去重排序数组（方向一：查"以 query 开头"的记录） */
@@ -164,7 +206,42 @@ const dayCache = new Map<string, {
   byNx: Map<string, HistoryRec[]>;
   /** 图片内容 MD5 → 记录（引用纯图时 O(1) 直接定位，不用扫行） */
   byMd5: Map<string, HistoryRec[]>;
-}>();
+};
+
+const dayCache = new Map<string, DayCacheEntry>();
+
+/** 从单日热缓存的倒排索引中按对象引用移除被淘汰的旧行（仅最后一条消失时删键与 sorted 项） */
+function removeRowFromDayIndex(c: DayCacheEntry, evicted: HistoryRec): void {
+  for (const md of Array.isArray(evicted.f) ? evicted.f : []) {
+    const k = String(md).toLowerCase();
+    if (!k) continue;
+    const ml = c.byMd5.get(k);
+    if (!ml) continue;
+    let idx: number;
+    while ((idx = ml.indexOf(evicted)) >= 0) ml.splice(idx, 1);
+    if (ml.length === 0) c.byMd5.delete(k);
+  }
+  const nx = (evicted as HistoryRec & { _nx?: string })._nx ?? normQuoteText(evicted.x);
+  if (!nx) return;
+  const list = c.byNx.get(nx);
+  if (!list) return;
+  let idx: number;
+  while ((idx = list.indexOf(evicted)) >= 0) list.splice(idx, 1);
+  if (list.length === 0) {
+    c.byNx.delete(nx);
+    let lo = 0;
+    let hi = c.sorted.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      const v = c.sorted[mid];
+      if (v !== undefined && v < nx) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo < c.sorted.length && c.sorted[lo] === nx) {
+      c.sorted.splice(lo, 1);
+    }
+  }
+}
 
 /**
  * 给一天的行建"双向前缀匹配"索引（2026-11-14，按官方深度检索的结论选的方案）。
@@ -302,10 +379,26 @@ function historyRootOf(dataRoot?: string): string {
 }
 const pad = (n: number): string => String(n).padStart(2, '0');
 
+/** 本地日历零点 Date（不受跨午夜或夏令时 23h/25h 日长影响） */
+function localCalendarDateOf(ts: number): Date {
+  const d = new Date(ts);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate());
+}
+
+function formatLocalDate(d: Date): string {
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
 /** 本地日期 YYYY-MM-DD（不能用 toISOString，那是 UTC 会错日） */
 function dayOf(ts: number): string {
-  const d = new Date(ts);
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  return formatLocalDate(new Date(ts));
+}
+
+/** 按本地日历加减天，返回 YYYY-MM-DD */
+function shiftLocalDay(ts: number, deltaDays: number): string {
+  const d = localCalendarDateOf(ts);
+  d.setDate(d.getDate() + deltaDays);
+  return formatLocalDate(d);
 }
 
 function safeId(id: string): string {
@@ -347,8 +440,7 @@ export function initMsgHistory(dataRoot: string): void {
 export function pruneOld(dataRoot?: string): void {
   const root = historyRootOf(dataRoot);
   if (!root) return;
-  const cutoff = Date.now() - KEEP_DAYS * 24 * 60 * 60 * 1000;
-  const cutoffDay = dayOf(cutoff);
+  const cutoffDay = shiftLocalDay(Date.now(), -KEEP_DAYS);
   let dirs: string[] = [];
   try {
     dirs = readdirSync(root);
@@ -395,6 +487,7 @@ export function pruneOld(dataRoot?: string): void {
         //   否则 `ensureDir` 一直以为目录还在，后续 append 直接失败且**静默重复**，
         //   那个群从此写不进历史（直到重启）。
         forgetDirTree(dir);
+        forgetLinkDirTree(dir);
         for (const day of [...dayCache.keys()]) {
           if (day.startsWith(dir)) dayCache.delete(day);
         }
@@ -506,38 +599,73 @@ function writeDownloadLinks(root: string, scope: 'group' | 'c2c', peerId: string
   }
   try {
     const dir = join(dirOf(root, scope, peerId), LINK_DIR);
+    const normDir = resolve(dir);
     ensureDir(dir);
     const day = dayOf(rec.t);
-    let seq = 1;
-    try {
-      for (const f of readdirSync(dir)) {
-        const m = /^(\d{4}-\d{2}-\d{2})-(\d{3,})\.txt$/.exec(f);
-        if (m && m[1] === day) seq = Math.max(seq, Number(m[2]) + 1);
-      }
-    } catch { /* 目录读不到就从 1 开始 */ }
-    const name = day + '-' + String(seq).padStart(3, '0') + '.txt';
+    const seqKey = `${normDir}|${day}`;
+    let seq = linkSeqCache.get(seqKey);
+    if (seq === undefined) {
+      seq = scanNextLinkSeq(dir, day);
+    }
     const head = [
       '# ' + new Date(rec.t).toISOString() + '  发送者=' + (rec.n || '未知') + '  链接数=' + urls.length,
       '# 一行一个 URL，# 开头为注释（wget -i 可直接使用）',
     ];
-    const fp = join(dir, name);
-    writeFileSync(fp, head.concat(urls).join(String.fromCharCode(10)) + String.fromCharCode(10), 'utf8');
+    const txtBody = head.concat(urls).join(String.fromCharCode(10)) + String.fromCharCode(10);
+    let createdName = '';
+    let createdFp = '';
+    for (let attempt = 0; attempt < LINK_CREATE_MAX_ATTEMPTS; attempt++) {
+      const name = day + '-' + String(seq).padStart(3, '0') + '.txt';
+      const fp = join(dir, name);
+      try {
+        // 独占创建：避免外部抢占或缓存滞后时覆盖已有链接清单
+        writeFileSync(fp, txtBody, { encoding: 'utf8', flag: 'wx' });
+        createdName = name;
+        createdFp = fp;
+        setBoundedMap(linkSeqCache, seqKey, seq + 1, LINK_SEQ_CACHE_MAX);
+        break;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === 'EEXIST') {
+          seq = Math.max(seq + 1, scanNextLinkSeq(dir, day));
+          setBoundedMap(linkSeqCache, seqKey, seq, LINK_SEQ_CACHE_MAX);
+          continue;
+        }
+        if (code === 'ENOENT') {
+          // downloadlink 目录在进程外被删掉：失效缓存并重建目录后重试
+          forgetDirTree(dir);
+          mkdirSync(dir, { recursive: true });
+          ensureDir(dir);
+          linkSeqCache.delete(seqKey);
+          linkPruneState.delete(normDir);
+          seq = scanNextLinkSeq(dir, day);
+          continue;
+        }
+        // 非冲突错误绝不回退覆盖已有文件
+        return undefined;
+      }
+    }
+    if (!createdFp) return undefined;
     // ★ 2026-11-23（主人要求）：**再生成一个跨平台下载脚本** —— 模型只需执行
     //   `node "<同名>-dl.mjs"`（Windows / Linux / macOS 通用），不用读 txt、不用抄 URL。
     let script = false;
     try {
-      writeFileSync(join(dir, name.replace(/\.txt$/, '-dl.mjs')), DOWNLOAD_SCRIPT, 'utf8');
+      writeFileSync(join(dir, createdName.replace(/\.txt$/, '-dl.mjs')), DOWNLOAD_SCRIPT, 'utf8');
       script = true;
     } catch { /* 脚本写失败不影响 txt，但要如实告诉调用方 */ }
-    pruneDownloadLinks(dir, rec.t);
+    const prevPrune = linkPruneState.get(normDir);
+    if (!prevPrune || prevPrune.day !== day || Math.abs(rec.t - prevPrune.at) >= LINK_PRUNE_INTERVAL_MS) {
+      pruneDownloadLinks(dir, rec.t);
+      setBoundedMap(linkPruneState, normDir, { day, at: rec.t }, LINK_PRUNE_CACHE_MAX);
+    }
     if (id) {
-      LINKED.set(String(root ?? "") + "|" + id, fp);
+      LINKED.set(String(root ?? "") + "|" + id, createdFp);
       if (LINKED.size > 2000) {
         const first = LINKED.keys().next();
         if (!first.done) LINKED.delete(first.value);
       }
     }
-    return { fp, script };
+    return { fp: createdFp, script };
   } catch { /* 落盘失败不影响台账 */ }
   return undefined;
 }
@@ -557,22 +685,32 @@ export function exportLinksForMessage(
   return writeDownloadLinks(root, scope, peerId, rec);
 }
 
-/** 删掉 LINK_KEEP_DAYS 天前的链接文件（按文件名日期前缀判断） */
+/** 删掉 LINK_KEEP_DAYS 天前的链接文件（单次扫目录完成过期文件与孤儿脚本清理） */
 function pruneDownloadLinks(dir: string, now: number): void {
-  const cutoff = dayOf(now - LINK_KEEP_DAYS * 86400000);
+  const cutoff = shiftLocalDay(now, -LINK_KEEP_DAYS);
   try {
-    for (const f of readdirSync(dir)) {
+    const entries = readdirSync(dir);
+    const aliveTxt = new Set<string>();
+    const deletedScripts = new Set<string>();
+    for (const f of entries) {
       const m = /^(\d{4}-\d{2}-\d{2})-(\d{3,})\.txt$/.exec(f);
-      if (!m || String(m[1]) >= cutoff) continue;
+      if (!m) continue;
+      if (String(m[1]) >= cutoff) {
+        aliveTxt.add(f);
+        continue;
+      }
       try { rmSync(join(dir, f), { force: true }); } catch { /* ignore */ }
       // ★ CodeRabbit：配套的 -dl.mjs 一起删，否则脚本会无限累积
-      try { rmSync(join(dir, f.replace(/\.txt$/, '-dl.mjs')), { force: true }); } catch { /* ignore */ }
+      const sName = f.replace(/\.txt$/, '-dl.mjs');
+      try { rmSync(join(dir, sName), { force: true }); } catch { /* ignore */ }
+      deletedScripts.add(sName);
     }
-    // 清掉「txt 已不在」的孤儿脚本
-    for (const f of readdirSync(dir)) {
+    // 清掉「txt 已不在」的过期孤儿脚本（复用同一次 readdirSync 结果，不二次扫目录）
+    for (const f of entries) {
+      if (deletedScripts.has(f)) continue;
       const m = /^(\d{4}-\d{2}-\d{2})-(\d{3,})-dl\.mjs$/.exec(f);
       if (!m || String(m[1]) >= cutoff) continue;
-      if (!existsSync(join(dir, f.replace(/-dl\.mjs$/, '.txt')))) {
+      if (!aliveTxt.has(f.replace(/-dl\.mjs$/, '.txt'))) {
         try { rmSync(join(dir, f), { force: true }); } catch { /* ignore */ }
       }
     }
@@ -598,7 +736,7 @@ export function appendMsgHistory(
     k: (rec.k ?? 'text') as MsgKind,
     x: clipKeepUrls(String(rec.x ?? ''), TEXT_MAX),
     ...(rec.me ? { me: true } : {}),
-    ...(rec.f && rec.f.length ? { f: rec.f.map((v) => String(v).toLowerCase()).filter(Boolean).slice(0, 4) } : {}),
+    ...(rec.f && rec.f.length ? { f: [...new Set(rec.f.map((v) => String(v).toLowerCase()).filter(Boolean))].slice(0, 4) } : {}),
   };
   try {
     const dir = dirOf(root, scope, peerId);
@@ -619,9 +757,7 @@ export function appendMsgHistory(
     const c = dayCache.get(fp) ?? (() => { readDayRows(fp, true); return dayCache.get(fp); })();
     if (c) {
       c.rows.unshift(row);
-      // ⚠️ 不再按 CACHE_ROWS 截断：截断时 byNx/byMd5/sorted 里会残留已不在 rows 中的记录
-      //   （CodeRabbit 指出）。行数由 MAX_READ_LINES 兜底。
-      // 增量维护双向前缀索引（不然下次查询判定 mtime 变了 → 重扫 500 行重建）
+      // 增量维护双向前缀索引（不然下次查询判定 mtime 变了 → 重扫重建）
       for (const md of Array.isArray(row.f) ? row.f : []) {
         const k = String(md).toLowerCase();
         if (!k) continue;
@@ -647,6 +783,12 @@ export function appendMsgHistory(
           }
           c.sorted.splice(lo, 0, nx);
         }
+      }
+      // 热缓存封顶 MAX_READ_LINES（5000 条有效记录）：从尾部淘汰旧行并按引用同步清理倒排索引
+      while (c.rows.length > MAX_READ_LINES) {
+        const evicted = c.rows.pop();
+        if (!evicted) break;
+        removeRowFromDayIndex(c, evicted);
       }
       c.key = 'dirty';
       // 触碰提升 LRU 顺序
@@ -690,9 +832,9 @@ export function findSenderByQuote(
   if (mds.length) {
     const now0 = Date.now();
     const dir0 = dirOf(root, scope, peerId);
-    for (const day of [dayOf(now0), dayOf(now0 - 86400000)]) {
+    for (const day of [shiftLocalDay(now0, 0), shiftLocalDay(now0, -1)]) {
       const file = join(dir0, `${day}.jsonl`);
-      if (!existsSync(file)) continue;
+      if (!existsSync(file) && !dayCache.has(file)) continue;
       let rows: HistoryRec[];
       try {
         rows = readDayRows(file, true);
@@ -717,9 +859,9 @@ export function findSenderByQuote(
   const now = Date.now();
   const dir = dirOf(root, scope, peerId);
   // 只看最近两天：引用目标几乎不会是更早的（群里一天上千条，两天足够）
-  for (const day of [dayOf(now), dayOf(now - 86400000)]) {
+  for (const day of [shiftLocalDay(now, 0), shiftLocalDay(now, -1)]) {
     const file = join(dir, `${day}.jsonl`);
-    if (!existsSync(file)) continue;
+    if (!existsSync(file) && !dayCache.has(file)) continue;
     let rows: HistoryRec[];
     try {
       rows = readDayRows(file, true);
@@ -755,7 +897,7 @@ async function pruneOldAsync(dataRoot?: string): Promise<void> {
   pruningRoots.add(root);
   try {
     const fsp = await import('node:fs/promises');
-    const cutoff = dayOf(Date.now() - KEEP_DAYS * 86400000);
+    const cutoff = shiftLocalDay(Date.now(), -KEEP_DAYS);
     let peerDirs: string[];
     try { peerDirs = await fsp.readdir(root); } catch { return; }
     for (const d of peerDirs) {
@@ -821,6 +963,7 @@ async function pruneOldAsync(dataRoot?: string): Promise<void> {
             renameSync(pdir, quarantine);
             quarantined = true;
             forgetDirTree(pdir);
+            forgetLinkDirTree(pdir);
             for (const k of [...dayCache.keys()]) {
               if (k === pdir || k.startsWith(dirPrefix)) dayCache.delete(k);
             }
@@ -875,9 +1018,9 @@ function readDayRows(file: string, cacheable: boolean): HistoryRec[] {
     return dayCache.get(file)?.rows ?? [];
   }
   const lines = text.split('\n');
-  const start = Math.max(0, lines.length - MAX_READ_LINES);
   const rows: HistoryRec[] = [];
-  for (let i = lines.length - 1; i >= start; i--) {
+  // 倒序数有效记录（凑满 MAX_READ_LINES 即停），空尾行与坏行不占用有效名额
+  for (let i = lines.length - 1; i >= 0 && rows.length < MAX_READ_LINES; i--) {
     const line = lines[i];
     if (!line) continue;
     try {
@@ -943,21 +1086,26 @@ export function readMsgHistory(scope: 'group' | 'c2c', peerId: string, q: Histor
   const limit = Math.max(1, Math.min(200, q.limit ?? 20));
   const kw = String(q.keyword ?? '').trim().toLowerCase();
 
-  // 只读窗口覆盖到的日期文件（新→旧）
+  // 按本地日历日期从 now 所在日倒推到 from 所在日（含首尾），避免跨午夜与夏令时漏天
   const days: string[] = [];
-  for (let d = new Date(now); d.getTime() >= from && days.length <= KEEP_DAYS; d = new Date(d.getTime() - 24 * 60 * 60 * 1000)) {
-    days.push(`${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`);
+  const curDay = localCalendarDateOf(now);
+  const fromDay = localCalendarDateOf(from);
+  while (curDay.getTime() >= fromDay.getTime() && days.length <= KEEP_DAYS) {
+    days.push(formatLocalDate(curDay));
+    curDay.setDate(curDay.getDate() - 1);
   }
 
+  const todayStr = shiftLocalDay(now, 0);
+  const yesterdayStr = shiftLocalDay(now, -1);
   const out: HistoryRec[] = [];
   const maxScan = Number(q.maxScan ?? 0) > 0 ? Number(q.maxScan) : Number.POSITIVE_INFINITY;
   let scanned = 0;
   for (const day of days) {
     if (out.length >= limit || scanned >= maxScan) break;
     const f = join(dir, `${day}.jsonl`);
-    if (!existsSync(f)) continue;
+    if (!existsSync(f) && !dayCache.has(f)) continue;
     // 最近两天走内存缓存（今天在追加、昨天可能被引用），更早的没必要占内存
-    const rows = readDayRows(f, day === dayOf(now) || day === dayOf(now - 86400000));
+    const rows = readDayRows(f, day === todayStr || day === yesterdayStr);
     // rows 已经是新→旧
     for (const r of rows) {
       if (out.length >= limit || scanned >= maxScan) break;
@@ -1020,4 +1168,41 @@ export function latestGroupId(dataRoot?: string): string {
     }
   } catch { /* ignore */ }
   return best;
+}
+
+/** 仅供单测/诊断观测单日热缓存规模与索引引用一致性（只读不改状态） */
+export function _inspectDayCacheForTest(
+  scope: 'group' | 'c2c',
+  peerId: string,
+  day: string,
+  dataRoot?: string,
+): { rowsLen: number; sortedLen: number; byNxSize: number; byMd5Size: number; danglingRefCount: number; rowIds: string[] } | undefined {
+  const root = historyRootOf(dataRoot);
+  if (!root || !peerId) return undefined;
+  const fp = join(dirOf(root, scope, peerId), `${day}.jsonl`);
+  const c = dayCache.get(fp);
+  if (!c) return undefined;
+  const liveSet = new Set<HistoryRec>(c.rows);
+  let danglingRefCount = 0;
+  for (const list of c.byNx.values()) {
+    for (const r of list) if (!liveSet.has(r)) danglingRefCount += 1;
+  }
+  for (const list of c.byMd5.values()) {
+    for (const r of list) if (!liveSet.has(r)) danglingRefCount += 1;
+  }
+  return {
+    rowsLen: c.rows.length,
+    sortedLen: c.sorted.length,
+    byNxSize: c.byNx.size,
+    byMd5Size: c.byMd5.size,
+    danglingRefCount,
+    rowIds: c.rows.map((r) => r.id),
+  };
+}
+
+/** 仅供单测模拟重启冷读：清掉指定会话某日的进程内热缓存 */
+export function _evictDayCacheForTest(scope: 'group' | 'c2c', peerId: string, day: string, dataRoot?: string): void {
+  const root = historyRootOf(dataRoot);
+  if (!root || !peerId) return;
+  dayCache.delete(join(dirOf(root, scope, peerId), `${day}.jsonl`));
 }
