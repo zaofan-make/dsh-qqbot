@@ -168,8 +168,8 @@ export function readExtState(dataRoot: string, file: string): ExtStateFile {
     // 惰性清理：过期项落盘时顺手删掉（失败就算了，下次读还会再清一遍）
     try { writeExtState(dataRoot, file, { mutes: kept, kv }); } catch { /* ignore */ }
   }
-  // 返回浅拷贝，防止调用方修改污染缓存
-  return { mutes: kept.map((m) => ({ ...m })), kv: { ...kv } };
+  // 返回深拷贝（含嵌套 KV 对象），防止调用方修改污染缓存
+  return { mutes: kept.map((m) => ({ ...m })), kv: structuredClone(kv) };
 }
 
 /** 写状态文件；返回是否写成功（**永不抛出**） */

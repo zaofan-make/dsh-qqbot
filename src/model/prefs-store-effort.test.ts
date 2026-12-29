@@ -230,4 +230,15 @@ describe('热路径写盘防重（同值短路不重写 model-prefs.json）', ()
     expect(statSync(file).mtimeMs).toBeGreaterThan(beforeMtime);
     expect(store.getSessionPreset(PEER)).toBe('p2');
   });
+
+  it('超过 1000 条淘汰产生 >600 墓碑时，本次 mergeDisk 仍完整过滤旧记录不复活', () => {
+    const sessionIds: Record<string, string> = {};
+    for (let i = 0; i < 1001; i += 1) sessionIds[`k${i}`] = `v${i}`;
+    const store = freshStoreWith({}, sessionIds);
+    store.setSessionId('k_new', 'v_new');
+    const diskIds = (JSON.parse(readFileSync(file, 'utf8')) as { sessionIds: Record<string, string> }).sessionIds;
+    expect(Object.keys(diskIds).length).toBeLessThanOrEqual(300);
+    expect(diskIds.k0).toBeUndefined();
+    expect(diskIds.k_new).toBe('v_new');
+  });
 });

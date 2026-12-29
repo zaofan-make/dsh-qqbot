@@ -2,7 +2,7 @@
  * 杂项命令：/ping /version /stop
  */
 import type { SlashCommand } from '@tencent-connect/qqbot-nodejs';
-import { PLUGIN_VERSION } from '../shared/utils.js';
+import { PLUGIN_VERSION_RAW } from '../shared/utils.js';
 import type { CommandDeps } from './types.js';
 
 /** /bot-ping — 测试当前 dsh 与 QQ 连接的网络延迟(对齐上游 0.5.0) */
@@ -44,7 +44,7 @@ export function versionCommand({ manager }: CommandDeps): SlashCommand {
     handler: () => {
       const current = manager.getEffectiveModel('c2c', '');
       const modelInfo = current ? `${current.provider}/${current.model}` : '宿主默认';
-      return `dsh-qqbot v${PLUGIN_VERSION || 'unknown'} | model: ${modelInfo}`;
+      return `dsh-qqbot v${PLUGIN_VERSION_RAW || 'unknown'} | model: ${modelInfo}`;
     },
   };
 }

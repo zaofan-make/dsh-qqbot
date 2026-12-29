@@ -34,12 +34,15 @@ export function dshHomePath(...segments: string[]): string {
 /** 插件包名（从 package.json 读取，随发布名自动对齐） */
 const PLUGIN_NAME = readPluginName();
 
+/** package.json 原始版本号（读取失败或缺失时为空串，与真实 `"0.0.0"` 区分） */
+export const PLUGIN_VERSION_RAW = readPluginVersionRaw();
+
 /**
- * 插件版本号（从 package.json 读取）。
+ * 插件版本号（从 package.json 读取；缺失时回退 `'0.0.0'` 供 User-Agent 等场景使用）。
  * 2026-10-12 起对外暴露：供**启动钩子**（features/ext-hooks.ts 的 `env.pluginVersion`）等扩展点读取
  * —— 扩展作者可以按版本做分支，而不是去猜包路径、自己读 package.json。
  */
-export const PLUGIN_VERSION = readPluginVersion();
+export const PLUGIN_VERSION = PLUGIN_VERSION_RAW || '0.0.0';
 
 function readPluginName(): string {
   try {
@@ -50,13 +53,13 @@ function readPluginName(): string {
   }
 }
 
-function readPluginVersion(): string {
+function readPluginVersionRaw(): string {
   try {
     const pkgPath = resolve(PLUGIN_ROOT, 'package.json');
-    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { version?: string };
-    return pkg.version ?? '0.0.0';
+    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { version?: unknown };
+    return typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '';
   } catch {
-    return '0.0.0';
+    return '';
   }
 }
 

@@ -17,7 +17,7 @@
 
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { md5sInText, normQuoteText } from '../shared/quote-match.js';
 import { appendLine, closeFile, ensureDir, forgetDirTree, hasActiveStream } from '../shared/async-append.js';
 
@@ -746,7 +746,7 @@ function evictDayCache(keep: string): void {
   }
 }
 
-/** 异步化旧历史目录清理，避免每 200 条消息在热路径同步递归 readdirSync + statSync */
+/** 异步化旧历史目录清理，避免每 200 条消息在热路径同步递归 readdirSync + statSync，并保留过期会话目录及 downloadlink 清理 */
 async function pruneOldAsync(dataRoot?: string): Promise<void> {
   try {
     const fsp = await import('node:fs/promises');
@@ -758,14 +758,61 @@ async function pruneOldAsync(dataRoot?: string): Promise<void> {
     for (const d of peerDirs) {
       if (d.startsWith('_')) continue;
       const pdir = join(root, d);
+      try {
+        const st = await fsp.stat(pdir);
+        if (!st.isDirectory()) continue;
+      } catch { continue; }
       let files: string[];
       try { files = await fsp.readdir(pdir); } catch { continue; }
+      let alive = 0;
       for (const f of files) {
-        if (!/^\d{4}-\d{2}-\d{2}\.jsonl$/.test(f)) continue;
+        if (!/^\d{4}-\d{2}-\d{2}\.jsonl$/u.test(f)) continue;
         if (f.slice(0, 10) < cutoff) {
           const full = join(pdir, f);
-          dayCache.delete(full);
-          try { await fsp.unlink(full); } catch { /* ignore */ }
+          if (hasActiveStream(full) || dayCache.has(full)) {
+            alive += 1;
+            continue;
+          }
+          try {
+            closeFile(full);
+            await fsp.rm(full, { force: true });
+          } catch { /* ignore */ }
+        } else {
+          alive += 1;
+        }
+      }
+      if (alive === 0) {
+        // 异步期间可能新开了该会话的写入流或缓存，先复核再删整个目录（连同 downloadlink 与下载脚本）
+        const dirPrefix = pdir.endsWith('\\') || pdir.endsWith('/') ? pdir : pdir + sep;
+        let stillActive = false;
+        for (const k of dayCache.keys()) {
+          if (k === pdir || k.startsWith(dirPrefix)) { stillActive = true; break; }
+        }
+        if (!stillActive) {
+          try {
+            const recheck = await fsp.readdir(pdir);
+            for (const f of recheck) {
+              if (/^\d{4}-\d{2}-\d{2}\.jsonl$/u.test(f)) {
+                const full = join(pdir, f);
+                if (f.slice(0, 10) >= cutoff || hasActiveStream(full) || dayCache.has(full)) {
+                  stillActive = true;
+                  break;
+                }
+              }
+            }
+          } catch { /* ignore */ }
+        }
+        if (!stillActive) {
+          try {
+            forgetDirTree(pdir);
+            for (const k of [...dayCache.keys()]) {
+              if (k === pdir || k.startsWith(dirPrefix)) dayCache.delete(k);
+            }
+            const base = pdir.split(/[\\/]/).pop() ?? '';
+            const us = base.indexOf('_');
+            if (us > 0) marked.delete(root + '|' + base.slice(0, us) + ':' + base.slice(us + 1));
+            await fsp.rm(pdir, { recursive: true, force: true });
+          } catch { /* ignore */ }
         }
       }
     }

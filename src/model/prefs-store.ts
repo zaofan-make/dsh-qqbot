@@ -102,6 +102,8 @@ export class PrefsStore {
   private readonly writtenOverrides = new Set<string>();
   /** 损坏文件只备份一次（避免每次写入都产出新备份） */
   private corruptedBackedUp = false;
+  /** 存在尚未成功落盘的内存改动（写盘失败后为 true，仅在 renameSync 成功后清零） */
+  private dirty = false;
 
   /**
    * @param debugLog 调试日志回调
@@ -382,7 +384,7 @@ export class PrefsStore {
   }
 
   setSessionId(sessionKey: string, sessionId: string): void {
-    if (this.sessionIds.get(sessionKey) === sessionId && !this.deleted.sessionIds.has(sessionKey)) return;
+    if (!this.dirty && this.sessionIds.get(sessionKey) === sessionId && !this.deleted.sessionIds.has(sessionKey)) return;
     this.sessionIds.set(sessionKey, sessionId);
     this.deleted.sessionIds.delete(sessionKey);
     this.write();
@@ -407,7 +409,8 @@ export class PrefsStore {
   setSessionCfg(sessionKey: string, cfg: SessionCfgFingerprint): void {
     const cur = this.sessionCfg.get(sessionKey);
     if (
-      cur
+      !this.dirty
+      && cur
       && cur.cwd === cfg.cwd
       && cur.preset === cfg.preset
       && !this.deleted.sessionCfg.has(sessionKey)
@@ -435,7 +438,7 @@ export class PrefsStore {
   }
 
   setSessionPreset(sessionKey: string, preset: string): void {
-    if (this.sessionPresets.get(sessionKey) === preset && !this.deleted.sessionPresets.has(sessionKey)) return;
+    if (!this.dirty && this.sessionPresets.get(sessionKey) === preset && !this.deleted.sessionPresets.has(sessionKey)) return;
     this.sessionPresets.set(sessionKey, preset);
     this.deleted.sessionPresets.delete(sessionKey);
     this.write();
@@ -632,19 +635,13 @@ export class PrefsStore {
   }
 
   private write(): void {
+    this.dirty = true;
     try {
       this.prune();   // 防无限膨胀
-      // 墓碑表同样设上限，防止长运行进程随淘汰无限增长
-      for (const tomb of Object.values(this.deleted)) {
-        while (tomb.size > 600) {
-          const oldest = tomb.keys().next().value;
-          if (oldest === undefined) break;
-          tomb.delete(oldest);
-        }
-      }
       mkdirSync(dirname(this.prefsPath), { recursive: true });
       // ★ 2026-10-31（同步上游 e49dadf）：写前**重读磁盘并合并** —— 这个文件是多写者共享的
       //   （同进程多实例 / 跨进程多 profile），旧逻辑拿内存全量覆盖 ⇒ 别人的映射被抹掉。
+      //   ⚠️ 本次合并必须使用完整墓碑集合，不能提前裁掉刚由 prune() 产出的墓碑。
       const data = this.mergeDisk(this.readDiskState());
       // 原子写：同目录临时文件 + rename（同分区原子，崩溃不留半份文件）。
       // ⚠️ tmp 名**必须带 pid + 随机后缀**：固定名时两个进程会写同一个 tmp，
@@ -653,6 +650,15 @@ export class PrefsStore {
       try {
         writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
         renameSync(tmpPath, this.prefsPath);
+        this.dirty = false;
+        // 仅在合并写盘成功后回收超限墓碑，避免未落盘前误丢过滤依据
+        for (const tomb of Object.values(this.deleted)) {
+          while (tomb.size > 600) {
+            const oldest = tomb.keys().next().value;
+            if (oldest === undefined) break;
+            tomb.delete(oldest);
+          }
+        }
       } catch (err) {
         try { unlinkSync(tmpPath); } catch { /* 可能不存在 */ }
         throw err;

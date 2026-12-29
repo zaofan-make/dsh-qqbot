@@ -234,18 +234,37 @@ export function appendLedger(dataDir: string, line: KnownChatLine): void {
   } catch { /* 台账失败不影响主链 */ }
 }
 
+/** 群成员台账内存待写覆盖层：保证 WriteStream 尚未刷盘前首次查询不会建出遗漏新成员的冷索引 */
+const pendingMemberOverlay = new Map<string, Map<string, string>>();
+const PENDING_MEMBER_OVERLAY_MAX = 2000;
+
 /** 由 dsh-qqbot 侧写入一条"群成员发言"(中间件); host 侧读聚合出可禁言名单 */
 export function appendGroupMember(dataDir: string, line: KnownGroupMember): void {
   try {
     const file = groupMembersPath(dataDir);
     appendLine(file, JSON.stringify(line));
     noteLedgerAppend(file);
-    // 增量维护内存姓名索引，避免每条消息后 lookupGroupMemberName 因 mtime 变化重读整份 JSONL
-    const hit = memberNameCache.get(file);
-    if (hit) {
-      if (line.gid && line.mid && line.name) hit.index.set(`${line.gid}\u0000${line.mid}`, line.name);
-      hit.gen = appendGenOf(file);
-      hit.key = 'dirty';
+    if (line.gid && line.mid && line.name) {
+      const gmKey = `${line.gid}\u0000${line.mid}`;
+      let ov = pendingMemberOverlay.get(file);
+      if (!ov) {
+        ov = new Map();
+        pendingMemberOverlay.set(file, ov);
+      }
+      ov.delete(gmKey);
+      ov.set(gmKey, line.name);
+      while (ov.size > PENDING_MEMBER_OVERLAY_MAX) {
+        const oldest = ov.keys().next().value;
+        if (oldest === undefined) break;
+        ov.delete(oldest);
+      }
+      // 增量维护内存姓名索引，避免每条消息后 lookupGroupMemberName 因 mtime 变化重读整份 JSONL
+      const hit = memberNameCache.get(file);
+      if (hit) {
+        hit.index.set(gmKey, line.name);
+        hit.gen = appendGenOf(file);
+        hit.key = 'dirty';
+      }
     }
   } catch { /* 台账失败不影响主链 */ }
 }
@@ -633,8 +652,10 @@ export function removeGroupMember(dataDir: string, gid: string, mid: string): vo
       writeFileSync(p, kept.join('\n').replace(/\n{2,}/g, '\n').trimEnd() + (kept.length ? '\n' : ''), 'utf8');
       // ★ 评审 Minor：删除后**同步失效索引缓存** —— 否则 `appendGroupMember` 增量写进来的
       //   旧昵称还会被 dirty 新鲜期保住，查到一个已经退群的人。
+      const gmKey = `${gid}\u0000${mid}`;
       const hit = memberNameCache.get(p);
-      if (hit) hit.index.delete(`${gid}\u0000${mid}`);
+      if (hit) hit.index.delete(gmKey);
+      pendingMemberOverlay.get(p)?.delete(gmKey);
     }
   } catch { /* 忽略 */ }
 }
@@ -659,7 +680,7 @@ export function lookupGroupMemberName(dataDir: string, gid: string, mid: string)
       const st = statSync(file);
       key = `${st.mtimeMs}:${st.size}`;
     } catch { /* 还没有台账 */ }
-    if (hit && hit.key === key) {
+    if (hit && hit.key === key && hit.gen === curGen) {
       index = hit.index;
     } else {
       index = new Map<string, string>();
@@ -670,6 +691,11 @@ export function lookupGroupMemberName(dataDir: string, gid: string, mid: string)
           if (r.gid && r.mid && r.name) index.set(`${r.gid}\u0000${r.mid}`, r.name);
         }
       } catch { /* 台账读不出就当空 */ }
+      // 合并尚未刷盘的待写覆盖层（防冷启动先 append u1、刷盘前查、再 append u2 导致 u1 永久缺失）
+      const pending = pendingMemberOverlay.get(file);
+      if (pending) {
+        for (const [k, v] of pending) index.set(k, v);
+      }
       memberNameCache.set(file, { key, gen: curGen, index });
     }
   }

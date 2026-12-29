@@ -108,6 +108,8 @@ export interface EmbedderStatus {
 export interface LocalEmbedder {
   /** 强制重置加载状态（失败退避 / 已加载实例都清掉），下次用到时重新加载 */
   reset?: () => void;
+  /** 单调递增的重置代次（每次 reset() 自增，供上层段落向量缓存联动失效） */
+  generation?: () => number;
   readonly modelDir: string;
   /** 当前状态(不触发加载) */
   status(): EmbedderStatus;
@@ -286,6 +288,7 @@ export function createLocalEmbedder(opts: { modelDir?: string; logger?: Logger; 
   const embedder: LocalEmbedder = {
     modelDir,
     reset: resetWithCache,
+    generation: () => gen,
     status(): EmbedderStatus {
       const assets = checkModelAssets(modelDir);
       if (lexical && isLexAllowed()) return { available: true, modelDir, dims, loadMs, mode: 'lexical', reason: '程序兜底(字符 n-gram; 仅字面相似)' };

@@ -284,4 +284,85 @@ describe('小传：跨 appId 自动续接、别名表与防分裂', () => {
     expect(resolveMemoKey(root, 'con.1').resolvedKey).toBe('unknown');
     expect(resolveMemoKey(root, '_ALIASES').resolvedKey).toBe('unknown');
   });
+
+  it('CR 回归：__proto__ 别名持久化、非列表自述无损合并、多跳别名清理、跨平台隔离、30s 冷却内同群实时防串绑与多字节截断', async () => {
+    const root = freshRoot();
+    const idA = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+    const idB = 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB';
+    const idC = 'CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC';
+    const pDir = join(root, '.qqbot', 'people');
+    mkdirSync(pDir, { recursive: true });
+
+    // 1) __proto__ 别名必须真实落盘并可解析
+    appendMemoLine(root, idA, '喜好：猫', { name: '阿明', force: true });
+    expect(bindMemoAlias(root, '__proto__', idA).ok).toBe(true);
+    expect(resolveMemoKey(root, '__proto__').resolvedKey).toBe(idA);
+
+    // 2) 非列表正文（仅 ## 原始自述 + 普通段落）在 bind 合并时无损保留
+    writeFileSync(join(pDir, `${idB}.md`), '# 新马甲\n\n普通说明段落\n\n## 原始自述\n我是原文自述。\n', 'utf8');
+    expect(bindMemoAlias(root, idB, idA).ok).toBe(true);
+    const mergedA = readMemo(root, idA) ?? '';
+    expect(mergedA).toContain('普通说明段落');
+    expect(mergedA).toContain('我是原文自述。');
+    expect(existsSync(join(pDir, `${idB}.md`))).toBe(false);
+
+    // 3) 跨平台非 QQ 用户 ID（autoBind=false）绝不读取或写入同名 QQ 小传
+    const larkRead = resolveMemoKey(root, 'ou_12345678', { name: '阿明', autoBind: false });
+    expect(larkRead.exists).toBe(false);
+    const larkWrite = appendMemoLine(root, 'ou_12345678', '经历：飞书用户', { name: '阿明', autoBind: false, force: true });
+    expect(larkWrite.resolvedKey).toBe('ou_12345678');
+    expect(readMemo(root, idA)).not.toContain('飞书用户');
+
+    // 4) 多跳别名（先手工构造 C→B→A）删除 A 时 C 和 B 全部清干净
+    writeFileSync(join(pDir, '_aliases.json'), JSON.stringify({ version: 1, aliases: { [idB]: idA, [idC]: idB } }), 'utf8');
+    expect(deleteMemo(root, idA).ok).toBe(true);
+    const afterDel = readMemoAliases(root);
+    expect(afterDel[idB]).toBeUndefined();
+    expect(afterDel[idC]).toBeUndefined();
+
+    // 5) 30s 冷却期内先缓存旧群，再绑定 B 到新群，紧接着同群同名 C 到达必须被拦截
+    const oldId = '10101010101010101010101010101010';
+    const newB = '20202020202020202020202020202020';
+    const newC = '30303030303030303030303030303030';
+    const stickerDir = join(root, '表情包');
+    mkdirSync(stickerDir, { recursive: true });
+    writeFileSync(join(stickerDir, 'group-members.jsonl'), `${JSON.stringify({ ts: 1, gid: 'G_OLD', mid: oldId, name: '小红' })}\n`, 'utf8');
+    appendMemoLine(root, oldId, '喜好：草莓', { name: '小红', stickerDir, groupId: 'G_OLD', force: true });
+    // 预热非空台账缓存
+    listMemos(root, { stickerDir });
+    const rb = resolveMemoKey(root, newB, { name: '小红', stickerDir, groupId: 'G_NEW_TTL', autoBind: true });
+    expect(rb.resolvedKey).toBe(oldId);
+    const rc = resolveMemoKey(root, newC, { name: '小红', stickerDir, groupId: 'G_NEW_TTL', autoBind: true });
+    expect(rc.exists).toBe(false);
+
+    // 6) 60 个 emoji 昵称按 UTF-8 字节预算截断，不会抛 ENAMETOOLONG
+    const emojiKey = '🐱'.repeat(60);
+    const emojiRes = appendMemoLine(root, emojiKey, '喜好：小鱼干', { name: '猫猫', force: true });
+    expect(emojiRes.ok).toBe(true);
+    expect(Buffer.byteLength(emojiRes.resolvedKey ?? '', 'utf8')).toBeLessThanOrEqual(120);
+
+    // 7) 段落向量缓存按嵌入器实例隔离
+    const embId = '40404040404040404040404040404040';
+    appendMemoLine(root, embId, '喜好：猫', { name: '测试员', force: true });
+    appendMemoLine(root, embId, '经历：狗', { name: '测试员', force: true });
+    appendMemoLine(root, embId, '雷区：雨', { name: '测试员', force: true });
+    const emb1 = {
+      modelDir: '/m1',
+      available: () => true,
+      currentMode: () => 'model' as const,
+      embedQuery: async () => [1, 0],
+      embedPassages: async (ts: string[]) => ts.map((t) => (t.includes('狗') ? [1, 0] : [0, 1])),
+    };
+    const emb2 = {
+      modelDir: '/m2',
+      available: () => true,
+      currentMode: () => 'model' as const,
+      embedQuery: async () => [1, 0],
+      embedPassages: async (ts: string[]) => ts.map((t) => (t.includes('猫') ? [1, 0] : [0, 1])),
+    };
+    const rEmb1 = await recallLines(root, embId, '查', emb1, 1);
+    const rEmb2 = await recallLines(root, embId, '查', emb2, 1);
+    expect(rEmb1.lines[0]).toContain('狗');
+    expect(rEmb2.lines[0]).toContain('猫');
+  });
 });

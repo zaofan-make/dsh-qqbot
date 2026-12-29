@@ -63,4 +63,13 @@ describe('Batch 3.6：群成员昵称索引', () => {
     expect(lookupGroupMemberName(dir, 'g1', 'u1')).toBe('新名');
     expect(lookupGroupMemberName(dir, 'g1', 'u2')).toBe('新人');
   });
+
+  it('冷启动顺序（先 append u1 → 刷盘前首次查询 → 再 append u2）不会永久丢失 u1', () => {
+    const dir = freshDir();
+    appendGroupMember(dir, { ts: Date.now(), gid: 'g1', mid: 'u1', name: '早到君' });
+    expect(lookupGroupMemberName(dir, 'g1', 'u1')).toBe('早到君');
+    appendGroupMember(dir, { ts: Date.now() + 1, gid: 'g1', mid: 'u2', name: '后到君' });
+    expect(lookupGroupMemberName(dir, 'g1', 'u1')).toBe('早到君');
+    expect(lookupGroupMemberName(dir, 'g1', 'u2')).toBe('后到君');
+  });
 });

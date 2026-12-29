@@ -4178,12 +4178,29 @@ export function apply(ctx) {
     const meta = store.get(id);
     if (!meta) return writeJson(res, 404, { error: 'not found' });
     const p = store.pathOf(id);
-    if (!existsSync(p)) return writeJson(res, 404, { error: 'not found' });
+    try {
+      await access(p, fsConstants.R_OK);
+    } catch (e) {
+      const code = (e && e.code === 'ENOENT') ? 404 : 403;
+      return writeJson(res, code, { error: code === 404 ? 'not found' : 'unreadable' });
+    }
+    if (res.destroyed || res.writableEnded) return;
     const ext = extname(p).replace('.', '').toLowerCase();
-    res.writeHead(200, { 'content-type': MIME[ext] ?? 'application/octet-stream', 'cache-control': 'private, max-age=3600' });
     const rs = createReadStream(p);
-    rs.on('error', () => { if (!res.writableEnded) res.end(); });
-    rs.pipe(res);
+    res.on('close', () => { try { rs.destroy(); } catch { /* ignore */ } });
+    rs.once('open', () => {
+      if (res.destroyed || res.writableEnded) { try { rs.destroy(); } catch { /* ignore */ } return; }
+      res.writeHead(200, { 'content-type': MIME[ext] ?? 'application/octet-stream', 'cache-control': 'private, max-age=3600' });
+      rs.pipe(res);
+    });
+    rs.on('error', (e) => {
+      if (!res.headersSent) {
+        const code = (e && e.code === 'ENOENT') ? 404 : (e && e.code === 'EACCES' ? 403 : 500);
+        writeJson(res, code, { error: 'read failed' });
+      } else {
+        try { res.destroy(); } catch { /* ignore */ }
+      }
+    });
   });
 
   // 批量: {op:'promote'|'trash'|'restore'|'tag', ids:[], tags?:string[], desc?:string}

@@ -3647,7 +3647,13 @@ const peopleMemoTool = defineTool({
         const strictMatchOnly = a.del === true || hasBind;
 
         if (!looksLikeUserId && rawWho === '主人') {
-          isOwner = owners.length <= 1;
+          if (owners.length > 1) {
+            return {
+              ok: false,
+              msg: `当前配置了多位主人，请指定具体主人 ID：${owners.join(', ')}`,
+            };
+          }
+          isOwner = true;
           if (owners[0]) key = owners[0];
         } else if (!looksLikeUserId && rec?.scope === 'group' && rec.peerId) {
           try {

@@ -260,15 +260,12 @@ export function markTurnAborted(sessionId: string): void {
     const k = String(sessionId || '');
     if (!k) return;
     const now = Date.now();
+    // 刷新插入顺序，确保重复中止的会话位于队尾（按最近中止时间保鲜）
+    abortedAt.delete(k);
     abortedAt.set(k, now);
     if (abortedAt.size > 128) {
       for (const [sid, ts] of abortedAt) {
         if (now - ts > ABORTED_TTL_MS) abortedAt.delete(sid);
-      }
-      while (abortedAt.size > 256) {
-        const oldest = abortedAt.keys().next().value;
-        if (oldest === undefined) break;
-        abortedAt.delete(oldest);
       }
     }
   } catch { /* ignore */ }
