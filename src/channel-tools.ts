@@ -103,8 +103,17 @@ const RECALL_REF_PREFIX = 'rc_';
 
 type RecallCandidateRec = { me?: boolean; s: string; n: string; k: MsgKind; x: string; msgId: string };
 type RecallRefEntry = { dataRoot: string; gid: string; msgId: string; rec: RecallCandidateRec; expiresAt: number };
-/** 模块级共享候选引用表（跨单工具热重挂保持一致；每条严格绑定 dataRoot + gid） */
-const recallRefStore = new Map<string, RecallRefEntry>();
+const RECALL_REF_STORE_KEY = Symbol.for('im-qqbot.recallRefStore');
+/** 进程级共享候选引用表（跨单工具热重挂与 ?hot= 热刷保持一致；每条严格绑定 dataRoot + gid） */
+const recallRefStore: Map<string, RecallRefEntry> = (() => {
+  const g = globalThis as unknown as Record<symbol, Map<string, RecallRefEntry> | undefined>;
+  let m = g[RECALL_REF_STORE_KEY];
+  if (!m) {
+    m = new Map<string, RecallRefEntry>();
+    g[RECALL_REF_STORE_KEY] = m;
+  }
+  return m;
+})();
 
 function pruneRecallRefs(now: number): void {
   for (const [k, v] of recallRefStore) {

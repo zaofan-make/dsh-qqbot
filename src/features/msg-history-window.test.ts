@@ -161,17 +161,25 @@ describe('A2: msg-history 跨午夜与日历日期窗口查询', () => {
   });
 
   it('春季夏令时 168h 周窗口横跨 9 个日历日时不漏最老一天（2026-03-09 00:30 查 2026-03-01 23:45）', () => {
-    // 在 America/New_York 下 2026-03-09 00:30 EDT 倒推 7*24h = 2026-03-01 23:30 EST（共跨 9 个日历日）
-    const now = new Date(2026, 2, 9, 0, 30, 0, 0);
-    vi.setSystemTime(now);
-    const tOldestInWindow = now.getTime() - (7 * 24 * 60 * 60 * 1000 - 15 * 60 * 1000); // 窗口内，距今 167h45m
-    const oldestDay = localDayStr(new Date(tOldestInWindow));
+    const prevTz = process.env.TZ;
+    process.env.TZ = 'America/New_York';
+    try {
+      // 在 America/New_York 下 2026-03-09 00:30 EDT 倒推 7*24h = 2026-03-01 23:30 EST（共跨 9 个日历日）
+      const now = new Date(2026, 2, 9, 0, 30, 0, 0);
+      vi.setSystemTime(now);
+      const tOldestInWindow = now.getTime() - (7 * 24 * 60 * 60 * 1000 - 15 * 60 * 1000); // 窗口内，距今 167h45m
+      const oldestDay = localDayStr(new Date(tOldestInWindow));
+      expect(oldestDay).toBe('2026-03-01');
 
-    writeDayJsonl(root, 'group', 'g-dst-week', oldestDay, [
-      { id: 'm-dst-9th-day', s: 'u1', n: '九日', t: tOldestInWindow, k: 'text', x: '夏令时第9日历日记录' },
-    ]);
+      writeDayJsonl(root, 'group', 'g-dst-week', oldestDay, [
+        { id: 'm-dst-9th-day', s: 'u1', n: '九日', t: tOldestInWindow, k: 'text', x: '夏令时第9日历日记录' },
+      ]);
 
-    const list = readMsgHistory('group', 'g-dst-week', {}, root);
-    expect(list.map((r) => r.id)).toEqual(['m-dst-9th-day']);
+      const list = readMsgHistory('group', 'g-dst-week', {}, root);
+      expect(list.map((r) => r.id)).toEqual(['m-dst-9th-day']);
+    } finally {
+      if (prevTz === undefined) delete process.env.TZ;
+      else process.env.TZ = prevTz;
+    }
   });
 });

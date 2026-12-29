@@ -754,17 +754,22 @@ export function appendMsgHistory(
     // ★ 增量更新当天缓存：否则"写一条 → 下次查询判定 mtime 变了 → 重扫 1000 行"，
     //   群消息密集时等于每次查询都重扫一遍，缓存就白加了。
     // ★ 2026-11-15（CodeRabbit 抓到）：如果还没有缓存，**先载入一次**再增量加；
-    //   若当天文件尚不存在（WriteStream 刚异步创建），则仅在此处显式建出空缓存，
-    //   避免 readDayRows 在 ENOENT/读盘错误时向 dayCache 写入污染性空条目。
+    //   仅当确认文件尚未落盘（strict 读返回 ENOENT 空结果）时才建空缓存；
+    //   若已有文件因 EACCES 等真实读盘错误加载失败，绝不建残缺 dirty 缓存掩盖磁盘旧记录。
     let c = dayCache.get(fp);
     if (!c) {
-      readDayRows(fp, true);
-      c = dayCache.get(fp);
-    }
-    if (!c) {
-      c = { key: 'dirty', rows: [], sorted: [], byNx: new Map(), byMd5: new Map() };
-      dayCache.set(fp, c);
-      evictDayCache(fp);
+      let loadFailed = false;
+      try {
+        readDayRows(fp, true, true);
+        c = dayCache.get(fp);
+      } catch {
+        loadFailed = true;
+      }
+      if (!c && !loadFailed) {
+        c = { key: 'dirty', rows: [], sorted: [], byNx: new Map(), byMd5: new Map() };
+        dayCache.set(fp, c);
+        evictDayCache(fp);
+      }
     }
     if (c) {
       c.rows.unshift(row);
@@ -1094,7 +1099,22 @@ export function readMsgHistory(scope: 'group' | 'c2c', peerId: string, q: Histor
   const root = historyRootOf(dataRoot);
   if (!root || !peerId) return [];
   const dir = dirOf(root, scope, peerId);
-  if (!existsSync(dir)) return [];
+  if (q.strict) {
+    let st;
+    try {
+      st = statSync(dir);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return [];
+      throw err;
+    }
+    if (!st.isDirectory()) {
+      const err = new Error(`ENOTDIR: not a directory, scandir '${dir}'`) as NodeJS.ErrnoException;
+      err.code = 'ENOTDIR';
+      throw err;
+    }
+  } else if (!existsSync(dir)) {
+    return [];
+  }
   const now = Date.now();
   const within = q.withinMs ?? KEEP_DAYS * 24 * 60 * 60 * 1000;
   const from = now - within;
@@ -1119,7 +1139,7 @@ export function readMsgHistory(scope: 'group' | 'c2c', peerId: string, q: Histor
   for (const day of days) {
     if (out.length >= limit || scanned >= maxScan) break;
     const f = join(dir, `${day}.jsonl`);
-    if (!existsSync(f) && !dayCache.has(f)) continue;
+    if (!q.strict && !existsSync(f) && !dayCache.has(f)) continue;
     // 最近两天走内存缓存（今天在追加、昨天可能被引用），更早的没必要占内存
     const rows = readDayRows(f, day === todayStr || day === yesterdayStr, q.strict === true);
     // rows 已经是新→旧

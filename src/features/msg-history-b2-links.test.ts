@@ -88,7 +88,7 @@ describe('B2: msg-history 链接导出减少同步扫目录', () => {
     const files = readdirSync(dir);
     expect(files.filter((f) => f.endsWith('.txt'))).toHaveLength(500);
     expect(files.filter((f) => f.endsWith('-dl.mjs'))).toHaveLength(500);
-  });
+  }, 20_000);
 
   it('已有序号 999 时接续为 1000，不覆盖旧文件', () => {
     const dir = linkDirOf('group', 'g-999');

@@ -267,4 +267,19 @@ describe('A4: /api/qqbot-settings/dock-data?what=history', () => {
     expect(r.body.ok).toBe(true);
     expect(r.body.messages.map((m: any) => m.id)).toEqual(['flat-1']);
   });
+
+  it('会话目录被替换为普通文件（ENOTDIR）时 strict 模式返回 ok:false，不伪装成空历史', async () => {
+    const now = new Date(2026, 11, 29, 12, 0, 0, 0);
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+    const dr = join(root, 'dr-enotdir');
+    const histRoot = join(dr, '.qqbot', 'msg-history');
+    mkdirSync(histRoot, { recursive: true });
+    // 把会话目录 group_notdir 建成普通文件，触发 ENOTDIR
+    writeFileSync(join(histRoot, liveMsgHistory.historyPeerDirName('group', 'notdir')), 'not a dir', 'utf8');
+
+    const r = await request(`/api/qqbot-settings/dock-data?what=history&scope=group&peer=notdir&dataRoot=${encodeURIComponent(dr)}`);
+    expect(r.body.ok).toBe(false);
+    expect(r.body.messages).toEqual([]);
+  });
 });
