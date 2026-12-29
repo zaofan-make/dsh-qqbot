@@ -305,20 +305,41 @@ describe('小传：跨 appId 自动续接、别名表与防分裂', () => {
     expect(bindMemoAlias(root, '__proto__', idA).ok).toBe(true);
     expect(resolveMemoKey(root, '__proto__').resolvedKey).toBe(idA);
 
-    // 2) 非列表正文（仅 ## 原始自述 + 普通段落）在 bind 合并时无损保留
-    writeFileSync(join(pDir, `${idB}.md`), '# 新马甲\n\n普通说明段落\n\n## 原始自述\n我是原文自述。\n', 'utf8');
+    // 2) 非列表正文（仅 ## 原始自述 + 普通段落）在 bind 合并时无损保留，且按完整块去重（"我喜欢猫" 不被 "我喜欢猫头鹰" 吞掉）
+    writeFileSync(join(pDir, `${idA}.md`), '# 阿明\n\n我喜欢猫头鹰\n\n- 喜好与雷区：猫\n', 'utf8');
+    writeFileSync(join(pDir, `${idB}.md`), '# 新马甲\n\n我喜欢猫\n\n## 原始自述\n我是原文自述。\n', 'utf8');
     expect(bindMemoAlias(root, idB, idA).ok).toBe(true);
     const mergedA = readMemo(root, idA) ?? '';
-    expect(mergedA).toContain('普通说明段落');
+    expect(mergedA).toContain('我喜欢猫头鹰');
+    expect(mergedA).toContain('\n我喜欢猫\n');
     expect(mergedA).toContain('我是原文自述。');
     expect(existsSync(join(pDir, `${idB}.md`))).toBe(false);
 
-    // 3) 跨平台非 QQ 用户 ID（autoBind=false）绝不读取或写入同名 QQ 小传
-    const larkRead = resolveMemoKey(root, 'ou_12345678', { name: '阿明', autoBind: false });
-    expect(larkRead.exists).toBe(false);
-    const larkWrite = appendMemoLine(root, 'ou_12345678', '经历：飞书用户', { name: '阿明', autoBind: false, force: true });
+    // 3) 跨平台非 QQ 主体（allowNameFallback=false）无论 ID 外形（ou_xxx / 1234567 / @alice:matrix.org）绝不读写同名 QQ 小传
+    for (const foreignId of ['ou_12345678', '1234567', '@alice:matrix.org']) {
+      const rForeign = resolveMemoKey(root, foreignId, { name: '阿明', autoBind: false, allowNameFallback: false });
+      expect(rForeign.exists).toBe(false);
+    }
+    const larkWrite = appendMemoLine(root, 'ou_12345678', '经历：飞书用户', {
+      name: '阿明',
+      autoBind: false,
+      allowNameFallback: false,
+      force: true,
+    });
     expect(larkWrite.resolvedKey).toBe('ou_12345678');
     expect(readMemo(root, idA)).not.toContain('飞书用户');
+
+    // 3b) QQ 侧 deleteMemo（allowNameFallback 默认 true）凭未绑定新 QQ ID + 唯一昵称可命中并真正删除旧小传（deleted=true）
+    const qqOldDel = '71717171717171717171717171717171';
+    const qqNewDel = '81818181818181818181818181818181';
+    appendMemoLine(root, qqOldDel, '喜好：可删测试', { name: '可删君', force: true });
+    const delQq = deleteMemo(root, qqNewDel, { name: '可删君', allowNameFallback: true });
+    expect(delQq.ok).toBe(true);
+    expect(delQq.deleted).toBe(true);
+    expect(existsSync(join(pDir, `${qqOldDel}.md`))).toBe(false);
+    // 不存在的小传返回 deleted=false，防工具层误报已删除
+    const delMiss = deleteMemo(root, qqNewDel, { name: '不存在的人' });
+    expect(delMiss.deleted).toBe(false);
 
     // 4) 多跳别名（先手工构造 C→B→A）删除 A 时 C 和 B 全部清干净
     writeFileSync(join(pDir, '_aliases.json'), JSON.stringify({ version: 1, aliases: { [idB]: idA, [idC]: idB } }), 'utf8');

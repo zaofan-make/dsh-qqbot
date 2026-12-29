@@ -41,6 +41,12 @@ export interface MemoResolveOptions {
   groupId?: string;
   /** 唯一命中老小传且当前 key 是平台用户 ID 时，是否自动写入 `_aliases.json` 持久化绑定 */
   autoBind?: boolean;
+  /**
+   * 精确 ID 与别名均未命中时，是否允许回退按昵称/主人标记跨 ID 匹配老小传（默认 true）。
+   * 非 QQ 官方 IM（如飞书/TG/Matrix）传入平台主体 ID 时必须显式传 false，禁止跨平台读写同名 QQ 小传；
+   * 独立于 autoBind，确保 QQ 侧 deleteMemo 仍可按昵称回查未绑定的旧小传。
+   */
+  allowNameFallback?: boolean;
   /** 当前主体是否为主人（多候选或查"主人"时优先匹配带`（主人）`标记的小传） */
   isOwner?: boolean;
 }
@@ -326,9 +332,22 @@ function mergeMemoFileInto(srcPath: string, dstPath: string): number {
   }
   flushExtra();
 
-  const existingSet = new Set(dstText.split(/\r?\n/).map((l) => l.trim()));
+  const dstNorm = dstText.replace(/\r\n/g, '\n');
+  const existingSet = new Set(dstNorm.split('\n').map((l) => l.trim()));
+  const dstBlocks = new Set(dstNorm.split(/\n{2,}/).map((b) => b.trim()).filter(Boolean));
+  const dstSelfIntroIdx = dstNorm.search(/^##\s*原始自述/m);
+  if (dstSelfIntroIdx >= 0) {
+    dstBlocks.add(dstNorm.slice(dstSelfIntroIdx).trim());
+  }
   const freshBullets = singleBullets.filter((b) => !existingSet.has(b));
-  const freshExtras = extraBlocks.filter((blk) => !dstText.includes(blk));
+  // 按完整正文块（块级边界）去重，绝不用 dstText.includes(blk) 子串去重（防"我喜欢猫"被"我喜欢猫头鹰"吞掉）
+  const freshExtras = extraBlocks.filter((blk) => {
+    const normBlk = blk.replace(/\r\n/g, '\n').trim();
+    if (!normBlk) return false;
+    if (dstBlocks.has(normBlk)) return false;
+    if (!normBlk.includes('\n') && existingSet.has(normBlk)) return false;
+    return true;
+  });
   if (freshBullets.length === 0 && freshExtras.length === 0) return 0;
 
   let next = dstText;
@@ -818,9 +837,9 @@ export function resolveMemoKey(
     return { resolvedKey: sk, matchedBy: 'exact', exists: true };
   }
 
-  // 非 QQ 平台（如飞书/Telegram/Discord，调用方显式传 autoBind=false）传入平台用户 ID 时，
-  // 禁止按昵称/主人标记自动跨 ID 续接到其他平台同名小传（保留精确 ID、显式绑定与显式昵称查询）。
-  if (isUserIdLike(rawInput) && opts.autoBind === false) {
+  // 非 QQ 平台（如飞书/TG/Matrix，调用方显式传 allowNameFallback=false）按平台主体 ID 查询时，
+  // 禁止回退按昵称/主人标记跨 ID 续接到其他平台同名小传（不依赖 ID 正则外形，精确 ID 与显式别名仍正常命中）。
+  if (opts.allowNameFallback === false) {
     return { resolvedKey: sk, matchedBy: 'none', exists: false };
   }
 
@@ -1043,7 +1062,15 @@ export function appendMemoLine(
   dataRoot: string,
   key: string,
   line: string,
-  opts: { name?: string; force?: boolean; stickerDir?: string; groupId?: string; isOwner?: boolean; autoBind?: boolean } = {},
+  opts: {
+    name?: string;
+    force?: boolean;
+    stickerDir?: string;
+    groupId?: string;
+    isOwner?: boolean;
+    autoBind?: boolean;
+    allowNameFallback?: boolean;
+  } = {},
 ): { ok: boolean; msg: string; resolvedKey?: string } {
   const text = String(line || '').trim().slice(0, 300);
   if (!text) return { ok: false, msg: '内容是空的' };
@@ -1053,6 +1080,7 @@ export function appendMemoLine(
     stickerDir: opts.stickerDir,
     groupId: opts.groupId,
     autoBind: opts.autoBind ?? true,
+    allowNameFallback: opts.allowNameFallback,
     isOwner: opts.isOwner,
   });
   if (!res.exists && res.ambiguous && res.ambiguous.length > 1) {
@@ -1236,19 +1264,19 @@ export function deleteMemo(
   dataRoot: string,
   key: string,
   opts?: Omit<MemoResolveOptions, 'autoBind'>,
-): { ok: boolean; msg: string } {
+): { ok: boolean; deleted?: boolean; msg: string } {
   try {
     const res = resolveMemoKey(dataRoot, key, { ...opts, autoBind: false });
     if (!res.exists) {
       if (res.ambiguous && res.ambiguous.length > 1) {
         const desc = res.ambiguous.map((m) => m.title ? `${m.key} (${m.title})` : m.key).join(', ');
-        return { ok: false, msg: `找到多份同名小传，请用具体 key 删除：${desc}` };
+        return { ok: false, deleted: false, msg: `找到多份同名小传，请用具体 key 删除：${desc}` };
       }
-      return { ok: true, msg: '本来就没有记过这个人' };
+      return { ok: true, deleted: false, msg: '本来就没有记过这个人' };
     }
     const target = res.resolvedKey;
     const p = memoPathOf(dataRoot, target);
-    if (!existsSync(p)) return { ok: true, msg: '本来就没有记过这个人' };
+    if (!existsSync(p)) return { ok: true, deleted: false, msg: '本来就没有记过这个人' };
     rmSync(p);
     invalidateMdCache(dataRoot);
     // 清理指向被删小传的所有单跳及多跳别名（先在未修改映射上算齐待删键，再统一删除）
@@ -1271,9 +1299,9 @@ export function deleteMemo(
       for (const k of toDelete) delete aliases[k];
       try { writeMemoAliases(dataRoot, aliases); } catch { /* ignore */ }
     }
-    return { ok: true, msg: '已删掉' };
+    return { ok: true, deleted: true, msg: '已删掉' };
   } catch (e) {
-    return { ok: false, msg: `删除失败: ${e instanceof Error ? e.message : String(e)}` };
+    return { ok: false, deleted: false, msg: `删除失败: ${e instanceof Error ? e.message : String(e)}` };
   }
 }
 

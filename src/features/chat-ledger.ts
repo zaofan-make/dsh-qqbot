@@ -559,6 +559,10 @@ function enqueueDrainMemberRemovals(p: string, nextDelayMs = 250): Promise<void>
           if (hit) {
             for (const dk of deleteKeys) hit.index.delete(dk);
           }
+          const ov = pendingMemberOverlay.get(p);
+          if (ov) {
+            for (const dk of deleteKeys) ov.delete(dk);
+          }
         }
       } catch (err) {
         // ENOENT 视为文件尚不存在（已无目标记录）；其他 IO 错则保留待删并排期重试

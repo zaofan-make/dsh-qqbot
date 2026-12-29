@@ -124,6 +124,42 @@ function normalizeMute(raw: unknown): ExtMute | null {
 
 const extStateCache = new Map<string, { sig: string; mutes: ExtMute[]; kv: Record<string, unknown> }>();
 
+/** 迭代式 JSON 深拷贝：避免 structuredClone / 递归深拷贝在超深合法嵌套对象（如 2000 层）上栈溢出 */
+function cloneJsonRecord(src: Record<string, unknown>): Record<string, unknown> {
+  const root: Record<string, unknown> = {};
+  const stack: Array<{ from: Record<string, unknown> | unknown[]; to: Record<string, unknown> | unknown[] }> = [
+    { from: src, to: root },
+  ];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if (Array.isArray(cur.from)) {
+      const dst = cur.to as unknown[];
+      for (let i = 0; i < cur.from.length; i += 1) {
+        const v = cur.from[i];
+        if (v !== null && typeof v === 'object') {
+          const next = Array.isArray(v) ? [] : {};
+          dst[i] = next;
+          stack.push({ from: v as Record<string, unknown> | unknown[], to: next });
+        } else {
+          dst[i] = v;
+        }
+      }
+    } else {
+      const dst = cur.to as Record<string, unknown>;
+      for (const [k, v] of Object.entries(cur.from)) {
+        if (v !== null && typeof v === 'object') {
+          const next = Array.isArray(v) ? [] : {};
+          dst[k] = next;
+          stack.push({ from: v as Record<string, unknown> | unknown[], to: next });
+        } else {
+          dst[k] = v;
+        }
+      }
+    }
+  }
+  return root;
+}
+
 /**
  * 读状态文件。**永不抛出**：
  *   · 目录/文件不存在 → 空状态；
@@ -168,8 +204,14 @@ export function readExtState(dataRoot: string, file: string): ExtStateFile {
     // 惰性清理：过期项落盘时顺手删掉（失败就算了，下次读还会再清一遍）
     try { writeExtState(dataRoot, file, { mutes: kept, kv }); } catch { /* ignore */ }
   }
-  // 返回深拷贝（含嵌套 KV 对象），防止调用方修改污染缓存
-  return { mutes: kept.map((m) => ({ ...m })), kv: structuredClone(kv) };
+  // 返回深拷贝（含嵌套 KV 对象），防止调用方修改污染缓存；隔离异常确保 readExtState 永不抛出
+  let kvCopy: Record<string, unknown>;
+  try {
+    kvCopy = cloneJsonRecord(kv);
+  } catch {
+    kvCopy = {};
+  }
+  return { mutes: kept.map((m) => ({ ...m })), kv: kvCopy };
 }
 
 /** 写状态文件；返回是否写成功（**永不抛出**） */

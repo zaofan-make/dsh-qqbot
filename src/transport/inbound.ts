@@ -1171,6 +1171,7 @@ export async function handleInbound(
                 stickerDir: stickerDirOf(config),
                 groupId: scope === 'group' ? peerId : undefined,
                 autoBind: allowAutoBind,
+                allowNameFallback: allowAutoBind,
                 isOwner: ownerList.length === 1 && ownerList.includes(uid),
               });
               if (r.lines.length > 0) {

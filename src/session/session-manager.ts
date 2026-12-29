@@ -4447,6 +4447,7 @@ export class SessionManager {
               const r = await recallLines(dataRootOf(this.config), ownerId, q, undefined, 2, {
                 stickerDir: stickerDirOf(this.config),
                 autoBind: allowAutoBind,
+                allowNameFallback: allowAutoBind,
                 isOwner: owners.length === 1,
               });
               if (r.lines.length > 0) {

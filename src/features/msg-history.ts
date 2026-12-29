@@ -16,7 +16,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, sep } from 'node:path';
 import { md5sInText, normQuoteText } from '../shared/quote-match.js';
 import { appendLine, closeFile, ensureDir, forgetDirTree, hasActiveStream } from '../shared/async-append.js';
@@ -756,6 +756,11 @@ async function pruneOldAsync(dataRoot?: string): Promise<void> {
     let peerDirs: string[];
     try { peerDirs = await fsp.readdir(root); } catch { return; }
     for (const d of peerDirs) {
+      if (d.startsWith('_pruning_')) {
+        // 清理上次进程意外中断遗留的隔离目录
+        try { await fsp.rm(join(root, d), { recursive: true, force: true }); } catch { /* ignore */ }
+        continue;
+      }
       if (d.startsWith('_')) continue;
       const pdir = join(root, d);
       try {
@@ -782,7 +787,8 @@ async function pruneOldAsync(dataRoot?: string): Promise<void> {
         }
       }
       if (alive === 0) {
-        // 异步期间可能新开了该会话的写入流或缓存，先复核再删整个目录（连同 downloadlink 与下载脚本）
+        // ★ 原子隔离：同步复核 + 同步重命名到隔离目录 + 同步失效原路径状态（期间无 await），
+        //   彻底阻断异步 rm 期间并发 appendMsgHistory 写入待删目录；随后再异步删除隔离目录。
         const dirPrefix = pdir.endsWith('\\') || pdir.endsWith('/') ? pdir : pdir + sep;
         let stillActive = false;
         for (const k of dayCache.keys()) {
@@ -790,8 +796,7 @@ async function pruneOldAsync(dataRoot?: string): Promise<void> {
         }
         if (!stillActive) {
           try {
-            const recheck = await fsp.readdir(pdir);
-            for (const f of recheck) {
+            for (const f of readdirSync(pdir)) {
               if (/^\d{4}-\d{2}-\d{2}\.jsonl$/u.test(f)) {
                 const full = join(pdir, f);
                 if (f.slice(0, 10) >= cutoff || hasActiveStream(full) || dayCache.has(full)) {
@@ -800,10 +805,16 @@ async function pruneOldAsync(dataRoot?: string): Promise<void> {
                 }
               }
             }
-          } catch { /* ignore */ }
+          } catch {
+            stillActive = true;
+          }
         }
         if (!stillActive) {
+          const quarantine = join(root, `_pruning_${Date.now()}_${Math.random().toString(36).slice(2, 8)}_${d}`);
+          let quarantined = false;
           try {
+            renameSync(pdir, quarantine);
+            quarantined = true;
             forgetDirTree(pdir);
             for (const k of [...dayCache.keys()]) {
               if (k === pdir || k.startsWith(dirPrefix)) dayCache.delete(k);
@@ -811,8 +822,10 @@ async function pruneOldAsync(dataRoot?: string): Promise<void> {
             const base = pdir.split(/[\\/]/).pop() ?? '';
             const us = base.indexOf('_');
             if (us > 0) marked.delete(root + '|' + base.slice(0, us) + ':' + base.slice(us + 1));
-            await fsp.rm(pdir, { recursive: true, force: true });
-          } catch { /* ignore */ }
+          } catch { /* 并发冲突/占用时放弃本次删除，不影响新写入 */ }
+          if (quarantined) {
+            try { await fsp.rm(quarantine, { recursive: true, force: true }); } catch { /* ignore */ }
+          }
         }
       }
     }

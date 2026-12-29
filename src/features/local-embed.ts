@@ -332,9 +332,10 @@ export function createLocalEmbedder(opts: { modelDir?: string; logger?: Logger; 
         }
       }
       const res = await run([text], true);
+      if (genBefore !== gen) return undefined;
       const vec = res?.[0];
       const modeAfter = embedder.currentMode();
-      if (vec && genBefore === gen && modeAfter !== 'pending') {
+      if (vec && modeAfter !== 'pending') {
         if (modeBefore === 'lexical' && modeAfter === 'model') queryVecCache.clear();
         const ck = `${modeAfter}\0${text}`;
         queryVecCache.delete(ck);

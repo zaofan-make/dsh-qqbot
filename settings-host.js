@@ -7447,12 +7447,13 @@ const WHY_MAP = { busy: '目标会话回合活跃,已等待至回合结束仍超
           hasSettings = /qqbotSettingsPage|export\s+const\s+settingsPage/.test(text);
           const m = /qqbotSettingsPage[\s\S]{0,200}?title\s*:\s*['"]([^'"]+)['"]/.exec(text);
           if (m) title = m[1];
-        } catch { /* 读不了就当没有 */ }
-        _extScanMetaCache.set(full, { sig, hasSettings, title });
-        if (_extScanMetaCache.size > 256) {
-          const oldest = _extScanMetaCache.keys().next().value;
-          if (oldest !== undefined) _extScanMetaCache.delete(oldest);
-        }
+          // 仅在源码读取成功后写入缓存；EACCES 等瞬时读取失败不缓存，确保下次扫描可恢复
+          _extScanMetaCache.set(full, { sig, hasSettings, title });
+          if (_extScanMetaCache.size > 256) {
+            const oldest = _extScanMetaCache.keys().next().value;
+            if (oldest !== undefined) _extScanMetaCache.delete(oldest);
+          }
+        } catch { /* 读不了就当没有，不缓存失败状态 */ }
       }
       out.push({
         __abs: full,   // 真实绝对路径，供 extensions 接口标 disabled

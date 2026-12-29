@@ -3641,6 +3641,8 @@ const peopleMemoTool = defineTool({
         const rawWho = String(a.who || '').trim();
         let key = rawWho;
         const looksLikeUserId = USER_ID_LIKE_RE.test(key);
+        /** 是否已解析为明确平台主体 ID（含非正则形态的群成员 mid / 私聊 peerId / 主人 ID / 显式 ID） */
+        let isPlatformSubject = looksLikeUserId;
         let nameHint: string | undefined = looksLikeUserId ? undefined : rawWho;
         let isOwner = looksLikeUserId && owners.length === 1 && owners.includes(key);
         const hasBind = typeof a.bind === 'string' && a.bind.trim() !== '';
@@ -3654,7 +3656,10 @@ const peopleMemoTool = defineTool({
             };
           }
           isOwner = true;
-          if (owners[0]) key = owners[0];
+          if (owners[0]) {
+            key = owners[0];
+            isPlatformSubject = true;
+          }
         } else if (!looksLikeUserId && rec?.scope === 'group' && rec.peerId) {
           try {
             const mems = readGroupMembers(stickerDir, rec.peerId) || [];
@@ -3667,6 +3672,7 @@ const peopleMemoTool = defineTool({
             }
             if (hit && hit.mid) {
               key = hit.mid;
+              isPlatformSubject = true;
               if (hit.name) nameHint = hit.name;
               if (owners.length === 1 && owners.includes(key)) isOwner = true;
             }
@@ -3677,10 +3683,13 @@ const peopleMemoTool = defineTool({
             const peerNames = lookupLedgerNames(dataRoot, rec.peerId, stickerDir);
             if (peerNames.some((n) => n.trim().toLowerCase() === rawWho.toLowerCase())) {
               key = rec.peerId;
+              isPlatformSubject = true;
               if (owners.length === 1 && owners.includes(key)) isOwner = true;
             }
           } catch { /* ignore */ }
         }
+        // 非 QQ 平台对平台主体 ID 严格隔离（不按昵称跨平台读写 QQ 小传），显式昵称查询仍允许按昵称查找
+        const allowNameFallback = isPlatformSubject ? allowAutoBind : true;
 
         const groupId = rec?.scope === 'group' && rec.peerId ? rec.peerId : undefined;
         let bindPrefix = '';
@@ -3690,8 +3699,11 @@ const peopleMemoTool = defineTool({
           bindPrefix = `${br.msg}；`;
         }
         if (a.del) {
-          const r = deleteMemo(dataRoot, key, { name: nameHint, stickerDir, groupId, isOwner });
-          return { ok: r.ok, msg: bindPrefix + (r.ok ? '好, 已经把 ' + a.who + ' 那份小传删掉了, 以后也不记他' : r.msg) };
+          const r = deleteMemo(dataRoot, key, { name: nameHint, stickerDir, groupId, isOwner, allowNameFallback });
+          return {
+            ok: r.ok,
+            msg: bindPrefix + (r.ok && r.deleted !== false ? '好, 已经把 ' + a.who + ' 那份小传删掉了, 以后也不记他' : r.msg),
+          };
         }
         if (a.line) {
           const r = appendMemoLine(dataRoot, key, a.line, {
@@ -3701,6 +3713,7 @@ const peopleMemoTool = defineTool({
             groupId,
             isOwner,
             autoBind: allowAutoBind,
+            allowNameFallback,
           });
           return { ok: r.ok, msg: bindPrefix + (r.ok ? '记下了: ' + a.line.slice(0, 60) : r.msg) };
         }
@@ -3709,6 +3722,7 @@ const peopleMemoTool = defineTool({
           stickerDir,
           groupId,
           autoBind: allowAutoBind,
+          allowNameFallback,
           isOwner,
         });
         if (resolved.exists) {
