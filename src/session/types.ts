@@ -87,11 +87,23 @@ export type ModelSwitchModeUsed =
   | 'degraded'
   | 'confirm-needed';
 
+/** `/preset` 热切换结果 */
+export type PresetSwitchResult =
+  | 'ok'
+  | 'no-session'
+  | 'no-preset'
+  | 'locked'
+  | 'recompose-failed';
+
 /** agent-presets 服务接口（可选，部署中可能没有） */
 export interface AgentPresetsLike {
   readonly defaultId: string;
   resolve(id?: string): Promise<{ id: string }>;
   mount(agentCtx: Context, id?: string): Promise<unknown>;
+  /** DSH 0.4.1+ 新增：按会话锁定规则串行切换预设并返回解析后的 presetId */
+  select?(agent: unknown, id: string): Promise<string | unknown>;
+  /** DSH 0.4.0 及更早版本的旧接口（0.4.1 已移除，保留仅作向下兼容兜底） */
+  recompose?(agentCtx: Context, id: string): Promise<unknown>;
 }
 
 /** preset 组合结果 */

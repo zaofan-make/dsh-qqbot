@@ -1,6 +1,6 @@
 /**
  * 预设切换卡片(2026-09-10): /preset 无参时发一张带按钮的卡片,
- * 每个可选人格一个按钮, 点击即热切换(宿主 agentPresets.recompose)。
+ * 每个可选人格一个按钮, 点击即热切换(宿主 agentPresets.select / recompose)。
  *
  * 交互设计仿 botplay 目录卡翻页(参考 features/botplay.ts catalogKeyboard):
  *   - 每行 2 个按钮, 最多 4 行 = 8 个/页, 第 5 行留翻页导航(◀上一页/下一页▶);
@@ -265,8 +265,13 @@ export class PresetSwitcherController {
         } else {
           await this.sender.sendMarkdown(target, okText);
         }
+      } else if (r === 'locked') {
+        await this.sender.sendMarkdown(
+          target,
+          `⚠️ 当前会话已开始对话，宿主已锁定人格不可原地热切；请发 \`/new ${pick.id}\` 以「${pick.name || pick.id}」开新会话！`,
+        );
       } else {
-        await this.sender.sendMarkdown(target, `⚠️ 切换「${pick.id}」失败(${r}), 可试 /new <id> 开新档`);
+        await this.sender.sendMarkdown(target, `⚠️ 切换「${pick.id}」失败(${r}), 可试 /new ${pick.id} 开新档`);
       }
       return true;
     } catch (err) {

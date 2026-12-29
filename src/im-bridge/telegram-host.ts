@@ -383,18 +383,62 @@ async function withSatoriLock<T>(satoriId: string, fn: () => Promise<T>): Promis
   }
 }
 
+export type CordisFiberLike = {
+  dispose?: () => Promise<void> | void;
+  ready?: Promise<unknown>;
+  then?: PromiseLike<unknown>['then'];
+  state?: number | string;
+  /** Cordis 0.4.1+ 标准释放标记 */
+  isDisposed?: boolean;
+  /** 旧版 Cordis / 测试 mock 兜底标记 */
+  disposed?: boolean;
+};
+
+/** 兼容 Cordis 0.4.1+ `fiber.isDisposed` 与旧版 `fiber.disposed` */
+export function isCordisFiberDisposed(fork: CordisFiberLike | undefined): boolean {
+  return Boolean(fork?.isDisposed || fork?.disposed);
+}
+
+/** 优先使用 Cordis 0.4.1+ `ctx.use()`，旧版宿主回退 `ctx.plugin()` */
+export function mountCordisPlugin(
+  targetCtx: unknown,
+  plugin: unknown,
+  config: unknown,
+  missingMsg: string,
+): CordisFiberLike | undefined {
+  const anyCtx = targetCtx as {
+    use?: (p: unknown, cfg?: unknown) => CordisFiberLike | undefined;
+    plugin?: (p: unknown, cfg?: unknown) => CordisFiberLike | undefined;
+  };
+  if (typeof anyCtx?.use === 'function') {
+    return anyCtx.use(plugin, config);
+  }
+  if (typeof anyCtx?.plugin === 'function') {
+    return anyCtx.plugin(plugin, config);
+  }
+  throw new Error(missingMsg);
+}
+
+function fiberReadyThenable(fork: CordisFiberLike | undefined): PromiseLike<unknown> | undefined {
+  if (!fork) return undefined;
+  if (typeof fork.ready?.then === 'function') return fork.ready;
+  if (typeof fork.then === 'function') return fork as PromiseLike<unknown>;
+  return undefined;
+}
+
 /**
  * 根级常驻单例挂载官方 `im-telegram-store`（不随单账号卸载而拆，防多 TG 实例并发双挂）。
  * 必须在首个 await 之前同步抢占 Symbol 锁。
  */
-async function ensureRootTelegramStore(
+export async function ensureRootTelegramStore(
   root: Context,
   loadStorePlugin: () => Promise<unknown>,
   logger: Logger,
 ): Promise<void> {
   const rootAny = root as unknown as {
     get?: (name: string) => unknown;
-    plugin?: (plugin: unknown, config?: unknown) => unknown;
+    use?: (plugin: unknown, config?: unknown) => CordisFiberLike | undefined;
+    plugin?: (plugin: unknown, config?: unknown) => CordisFiberLike | undefined;
     once?: (event: string, fn: (...args: unknown[]) => void) => (() => void) | unknown;
   };
   const st = getRootStoreState(root as unknown as object);
@@ -409,26 +453,40 @@ async function ensureRootTelegramStore(
 
   let ready!: Promise<void>;
   ready = (async () => {
+    let storeFork: CordisFiberLike | undefined;
     try {
       const storePlugin = await loadStorePlugin();
       if (rootAny.get?.('telegram-store')) {
         st.external = true;
         return;
       }
-      if (typeof rootAny.plugin !== 'function') {
-        throw new Error('宿主根上下文缺少 plugin() 方法，无法挂载 telegram-store');
+      storeFork = mountCordisPlugin(
+        rootAny,
+        storePlugin,
+        {},
+        '宿主根上下文缺少 use() / plugin() 方法，无法挂载 telegram-store',
+      );
+      let storeInitErr: unknown;
+      const storeThenable = fiberReadyThenable(storeFork);
+      if (storeThenable) {
+        Promise.resolve(storeThenable).catch((err) => {
+          storeInitErr = err;
+        });
       }
-      rootAny.plugin(storePlugin, {});
       // 等待 telegram-store 服务就绪（通常在几毫秒内完成 domain 打开）
       const deadline = Date.now() + 8000;
-      while (!rootAny.get?.('telegram-store') && Date.now() < deadline) {
+      while (!rootAny.get?.('telegram-store') && !storeInitErr && !isCordisFiberDisposed(storeFork) && Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 40));
       }
       if (!rootAny.get?.('telegram-store')) {
+        if (storeInitErr) {
+          throw storeInitErr instanceof Error ? storeInitErr : new Error(String(storeInitErr));
+        }
         throw new Error('挂载官方 @deepseek-ai/dsh-im-telegram-store 后超时未检测到 telegram-store 服务');
       }
       logger.info('[telegram-host] 已在宿主根作用域按需挂载官方 telegram-store 常驻单例');
     } catch (err) {
+      try { await storeFork?.dispose?.(); } catch { /* ignore */ }
       // 挂载失败清空锁，允许后续重试
       if (st.readyPromise === ready) st.readyPromise = undefined;
       throw err;
@@ -645,30 +703,33 @@ export async function mountManagedTelegramBot(
     }
 
     // 4. 在当前账号上下文中挂载适配器子纤维（随账号热重载/卸载自动断开），并等待初始化完成以捕获启动异常
-    const ctxAny = ctx as unknown as {
-      plugin?: (plugin: unknown, config?: unknown) => {
-        dispose?: () => Promise<void> | void;
-        ready?: Promise<unknown>;
-        state?: number | string;
-        disposed?: boolean;
-      } | undefined;
-    };
-    if (typeof ctxAny.plugin !== 'function') {
-      throw new Error('当前上下文不支持 plugin() 挂载 Telegram 适配器');
-    }
-
-    const fork = ctxAny.plugin(AdapterCtor, adapterConfig);
-    if (fork && typeof (fork as { ready?: { then?: unknown } }).ready?.then === 'function') {
+    const fork = mountCordisPlugin(
+      ctx,
+      AdapterCtor,
+      adapterConfig,
+      '当前上下文不支持 use() / plugin() 挂载 Telegram 适配器',
+    );
+    const waitDeadline = Date.now() + 5000;
+    const forkReady = fiberReadyThenable(fork);
+    if (forkReady) {
+      let waitTimer: ReturnType<typeof setTimeout> | undefined;
       try {
-        await fork.ready;
+        await Promise.race([
+          Promise.resolve(forkReady),
+          new Promise<void>((resolve) => {
+            waitTimer = setTimeout(resolve, Math.max(0, waitDeadline - Date.now()));
+            waitTimer.unref?.();
+          }),
+        ]);
       } catch (err) {
         initError = initError ?? err;
+      } finally {
+        if (waitTimer) clearTimeout(waitTimer);
       }
     }
     // 轮询短暂窗口等待异步 fiber 构造适配器并注册到 root.bots（保留在 satoriId 锁内防止并发双挂）
     if (!initError && !constructed && !hasLiveBotWithSatoriId(root, satoriId)) {
-      const waitDeadline = Date.now() + 5000;
-      while (!initError && !constructed && !hasLiveBotWithSatoriId(root, satoriId) && !fork?.disposed && Date.now() < waitDeadline) {
+      while (!initError && !constructed && !hasLiveBotWithSatoriId(root, satoriId) && !isCordisFiberDisposed(fork) && Date.now() < waitDeadline) {
         await new Promise((r) => setTimeout(r, 40));
       }
     }
@@ -676,7 +737,7 @@ export async function mountManagedTelegramBot(
       try { await fork?.dispose?.(); } catch { /* ignore */ }
       throw initError instanceof Error ? initError : new Error(String(initError));
     }
-    if (fork?.disposed || (!constructed && !hasLiveBotWithSatoriId(root, satoriId))) {
+    if (isCordisFiberDisposed(fork) || (!constructed && !hasLiveBotWithSatoriId(root, satoriId))) {
       try { await fork?.dispose?.(); } catch { /* ignore */ }
       throw new Error(`挂载官方 Telegram 适配器 ${satoriId} 初始化失败或超时未注册到宿主`);
     }

@@ -1078,50 +1078,84 @@ export class SessionManager {
   }
 
   /**
-   * 热切换预设(2026-09-10 主人确认: 设置页就是这么热切的):
-   * 直接调宿主 agentPresets.recompose(agent.ctx, id) —— 重绑 agent 的 scope 父级
-   * 到目标 preset 的 standing mount, 立即生效、不丢会话历史、不 fork。
-   * 这是宿主「账号和预设」设置页同款通道(实测语气即变)。
-   * @returns 'ok' | 'no-session' | 'no-preset' | 'recompose-failed'
+   * 识别宿主 `agentPresets.select()` 抛出的 RemoteError（按 `code` 结构化区分，不用 `instanceof`）。
    */
-  async switchPreset(scope: ChatScope, peerId: string, presetId: string): Promise<string> {
+  private classifyPresetSwitchError(err: unknown): 'locked' | 'no-preset' | 'recompose-failed' {
+    const readCode = (v: unknown): string =>
+      v && typeof v === 'object' && typeof (v as { code?: unknown }).code === 'string'
+        ? String((v as { code: string }).code)
+        : '';
+    const code = readCode(err) || readCode((err as { cause?: unknown } | null)?.cause);
+    if (code === 'agent-preset/locked') return 'locked';
+    if (code === 'agent-preset/not-found') return 'no-preset';
+    const msg = err instanceof Error ? err.message : String(err ?? '');
+    if (/\bagent-preset\/locked\b/i.test(msg)) return 'locked';
+    if (/\bagent-preset\/not-found\b/i.test(msg)) return 'no-preset';
+    return 'recompose-failed';
+  }
+
+  /**
+   * 切换当前会话预设：
+   *   - DSH 0.4.1+：优先调 `agentPresets.select(agent, id)`（串行校验锁定态并自动写 `agent-preset/selected`；
+   *     会话已有回合在跑或已在已记录预设下启动过时抛出 `agent-preset/locked` → 返回 `'locked'`）；
+   *   - DSH 0.4.0 及更早版本：向下兼容回退 `agentPresets.recompose(agent.ctx, id)`。
+   * @returns 'ok' | 'no-session' | 'no-preset' | 'locked' | 'recompose-failed'
+   */
+  async switchPreset(
+    scope: ChatScope,
+    peerId: string,
+    presetId: string,
+  ): Promise<'ok' | 'no-session' | 'no-preset' | 'locked' | 'recompose-failed'> {
     const key = this.sessionKey(scope, peerId);
     const record = this.sessions.get(key);
     if (!record) return 'no-session';
     if (!(await this.hasPreset(presetId))) return 'no-preset';
 
-    const agentCtx = (record.agent as { ctx?: Context } | undefined)?.ctx;
+    const agent = record.agent;
+    const agentCtx = (agent as { ctx?: Context } | undefined)?.ctx;
     if (!agentCtx) return 'recompose-failed';
 
     try {
       const presets = this.ctx.get('agentPresets') as {
-        recompose?: (agentCtx: Context, id: string) => Promise<unknown>;
+        select?: (targetAgent: unknown, id: string) => Promise<unknown>;
+        recompose?: (targetAgentCtx: Context, id: string) => Promise<unknown>;
       } | undefined;
-      if (!presets || typeof presets.recompose !== 'function') {
-        this.logger.warn(`switchPreset: 宿主未提供 agentPresets.recompose, 回退 fork 通道`);
+      let appliedPresetId = presetId;
+      let channelUsed: 'select' | 'recompose';
+      if (presets && typeof presets.select === 'function') {
+        channelUsed = 'select';
+        const selected = await presets.select(agent, presetId);
+        if (typeof selected === 'string' && selected.trim()) {
+          appliedPresetId = selected.trim();
+        }
+      } else if (presets && typeof presets.recompose === 'function') {
+        channelUsed = 'recompose';
+        await presets.recompose(agentCtx, presetId);
+      } else {
+        this.logger.warn(`switchPreset: 宿主未提供 agentPresets.select / recompose, 回退新会话通道`);
         return 'recompose-failed';
       }
-      await presets.recompose(agentCtx, presetId);
-      // ★ 复审修（CodeRabbit Major）：recompose 之后必须刷新 slim ——
+      // ★ 复审修（CodeRabbit Major）：切换预设后必须刷新 slim ——
       //   own 层不受新预设 restrict 过滤：不拆旧包装会绕过「新预设禁用 read」；
       //   不重新包则从「禁 read」切回「允许 read」也不生效。
-      //   （顺序：先 prev() 摘旧的 → 再按新 getAll() 重包；recompose 抛错就走不到这）
+      //   （顺序：先 prev() 摘旧的 → 再按新 getAll() 重包；切换抛错就走不到这）
       this.refreshToolSlim(agentCtx);
       // ★ 复审修：热切预设后同步更新该 session 快照里的 presetId（历史随机会话恢复时按它还原预设）
       try {
         const plan = this.slimPlans.get(agentCtx as object);
         const sid = String(record.sessionId ?? '');
-        if (plan && sid) this.lockSlimSession(sid, plan, presetId);
+        if (plan && sid) this.lockSlimSession(sid, plan, appliedPresetId);
       } catch { /* ignore */ }
       // 记录会话 preset 覆盖(重启后恢复同人格; 与 /new 一致)
-      try { this.modelResolver.setSessionPreset(key, presetId); } catch { /* ignore */ }
+      try { this.modelResolver.setSessionPreset(key, appliedPresetId); } catch { /* ignore */ }
       // 更新 record 上的 agentPreset 展示字段(会话状态/日志用)
-      record.agentPreset = presetId;
-      this.logger.info(`switchPreset ok: key=${key} → preset=${presetId} (host recompose, 热切不丢历史)`);
+      record.agentPreset = appliedPresetId;
+      this.logger.info(`switchPreset ok: key=${key} → preset=${appliedPresetId} (host ${channelUsed}, 热切不丢历史)`);
       return 'ok';
     } catch (err) {
-      this.logger.warn(`switchPreset failed: key=${key} err=${err instanceof Error ? err.message : String(err)}`);
-      return 'recompose-failed';
+      const reason = this.classifyPresetSwitchError(err);
+      this.logger.warn(`switchPreset failed(${reason}): key=${key} err=${err instanceof Error ? err.message : String(err)}`);
+      return reason;
     }
   }
 

@@ -15,6 +15,11 @@ import {
   type ImMessageEventLike,
   type ImServiceLike,
 } from './index.js';
+import {
+  ensureRootTelegramStore,
+  isCordisFiberDisposed,
+  mountCordisPlugin,
+} from './telegram-host.js';
 
 function createLogger(): Logger {
   return {
@@ -350,5 +355,72 @@ describe('Telegram official IM bridge adaptations', () => {
     expect(handle.satoriId).toBe('telegram:1234567890');
     expect(handle.proxyDisplay).toBe('http://127.0.0.1:29290');
     await handle.dispose();
+  });
+
+  it('mountCordisPlugin prefers Cordis 0.4.1+ ctx.use() and falls back to legacy ctx.plugin()', () => {
+    const useFn = vi.fn(() => ({ isDisposed: false }));
+    const pluginFn = vi.fn(() => ({ disposed: false }));
+    const fakePlugin = { name: 'demo' };
+
+    // 1. Both exist → prefers ctx.use()
+    const f1 = mountCordisPlugin({ use: useFn, plugin: pluginFn }, fakePlugin, { a: 1 }, 'missing');
+    expect(useFn).toHaveBeenCalledWith(fakePlugin, { a: 1 });
+    expect(pluginFn).not.toHaveBeenCalled();
+    expect(isCordisFiberDisposed(f1)).toBe(false);
+
+    // 2. Only legacy ctx.plugin() exists → falls back cleanly
+    const f2 = mountCordisPlugin({ plugin: pluginFn }, fakePlugin, { b: 2 }, 'missing');
+    expect(pluginFn).toHaveBeenCalledWith(fakePlugin, { b: 2 });
+    expect(isCordisFiberDisposed(f2)).toBe(false);
+
+    // 3. Neither exists → throws descriptive error
+    expect(() => mountCordisPlugin({}, fakePlugin, {}, 'no mount method')).toThrow('no mount method');
+
+    // 4. isCordisFiberDisposed recognizes both isDisposed (0.4.1+) and disposed (legacy)
+    expect(isCordisFiberDisposed({ isDisposed: true })).toBe(true);
+    expect(isCordisFiberDisposed({ disposed: true })).toBe(true);
+    expect(isCordisFiberDisposed(undefined)).toBe(false);
+  });
+
+  it('ensureRootTelegramStore uses ctx.use(), fast-fails on PromiseLike<Fiber> rejection and retries cleanly', async () => {
+    const logger = createLogger();
+    let storeSvc: unknown;
+    const failedDispose = vi.fn(async () => {});
+    let callCount = 0;
+
+    const fakeRoot = {
+      get: (name: string) => (name === 'telegram-store' ? storeSvc : undefined),
+      use: vi.fn(() => {
+        callCount += 1;
+        if (callCount === 1) {
+          // 第一次模拟 Cordis 0.4.1+ PromiseLike<Fiber> 启动抛错
+          return {
+            isDisposed: false,
+            dispose: failedDispose,
+            then: (_onFulfilled: unknown, onRejected?: (err: unknown) => unknown) =>
+              Promise.reject(new Error('store init boom')).then(undefined, onRejected),
+          };
+        }
+        // 第二次成功挂载并提供 telegram-store 服务
+        storeSvc = { ok: true };
+        return {
+          isDisposed: false,
+          dispose: vi.fn(async () => {}),
+          then: (onFulfilled?: (v: unknown) => unknown) => Promise.resolve(undefined).then(onFulfilled),
+        };
+      }),
+    };
+
+    const loadStore = vi.fn(async () => ({ name: 'fake-store' }));
+
+    // 第一次快速失败并清理残留 fiber + 释放锁
+    await expect(
+      ensureRootTelegramStore(fakeRoot as unknown as Context, loadStore, logger),
+    ).rejects.toThrow('store init boom');
+    expect(failedDispose).toHaveBeenCalledTimes(1);
+
+    // 第二次重试正常通过 ctx.use() 挂载成功
+    await ensureRootTelegramStore(fakeRoot as unknown as Context, loadStore, logger);
+    expect(fakeRoot.use).toHaveBeenCalledTimes(2);
   });
 });
