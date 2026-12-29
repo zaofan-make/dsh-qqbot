@@ -6546,3 +6546,50 @@ getAll(scope) {
      - **事务回滚与凭据脱敏红线**：`saveInstances()` 回滚使用已导入的 `rmSync(p, { force: true })`（切忌未导入的 `unlinkSync`），且**仅对实际 `writeOwnSettings()` 成功的槽位登记回滚快照**，避免 `NS_CONFLICT` 拒绝时误碰其他 profile 的槽位；`/accounts`、`/read`、`/update` 对 `botToken`/`apiHash` 掩码回显且对含账号密码的 `proxy` 通过 `maskProxyUrlForUi()` 脱敏、保存时按同协议/主机/端口/用户名 via `restoreMaskedProxyUrl()` 精确回填；`/telegram/test-proxy` 仅对 `isKnownNs(ns)` 读取已存代理；`richMessages` 完整保留显式 `'auto'`/`'on'`/`'off'`；
      - **实例 ID 与前端交互**：前端「账号管理」支持一键「✈️ 添加官方 Telegram 机器人」（新实例 ID 前缀 `im-qqbot-tg`，服务端 `isBotHead` 同时兼容 `im-qqbot*` 与历史 `im-tg*`）、双模式选择、单账号代理输入与基于 `useRef` 防竞态的行内「🔌 测试代理」；保存失败保留未提交草稿不丢表单。
      - **密钥卫生红线**：所有单元测试、文档与审核包中**严禁出现真实 BotFather Token 或真实 Bot ID**，一律使用合成占位（如 `1234567890` + 拼接假串），防止触发 GitHub Secret Scanning 告警。
+
+### 60. 全仓热路径性能优化、死代码清理、群友小传跨 `appId` 自动续接与共享会话路由修复（PR #179，v2.1.4，2026-12-29）
+
+1. **群友小传跨 `appId` 自动续接、防串人与无损合并（`src/features/people-memo.ts` + `src/channel-tools.ts` + `src/transport/inbound.ts` + `src/session/session-manager.ts`）**：
+   - **背景与痛点**：QQ Bot 封禁换新 `appId` 后，同一群友的 `user_openid` 与群 `group_openid` 会整体变更，旧 `<old_openid>.md` 无法被新 `openid` 命中，导致群友小传自动注入失效；此外旧版 `safeKey` 用 `/[^0-9A-Za-z_-]/g` 会把纯中文昵称全部清空成 `unknown`，导致多人撞进 `unknown.md`。
+   - **核心原理与分层解析顺序**：
+     - 引入 `{dataRoot}/.qqbot/people/_aliases.json` 持久化别名表（`Object.create(null)` 无原型防 `constructor`/`__proto__` 污染，最大 16 跳防环）；
+     - `resolveMemoKey` 严格按 **① `_aliases.json` 轻缓存直击 → ② `<safeKey>.md` 精确直击 → ③ `# 标题` + 4 份历史台账（`group-members.jsonl` / `known-chats.jsonl` / `affinity.json` / `attitude.json`）唯一反查 → ④ 单主人 `（主人）` 兜底** 的顺序解析；**Step 1/2 命中后绝不触碰目录扫描（尤其 Windows 下严禁在热路径调用 `readdirSync` 的 `canonicalizeDiskKey`）与台账文件**；
+     - 拆分三层缓存：`.md` 标题缓存（单次 `statSync` + 5s `dirSig` 短路）、30s 冷却历史台账缓存（空指纹 `0:0#0:0#0:0#0:0` 不受冷却阻塞，首次建档立即可见）、派生 `DataRootNameIndex` 缓存，外加按嵌入器对象 `WeakMap` 身份 + `modelDir` + `generation()` 隔离的 64 条 ONNX passage 向量 LRU 缓存。
+   - **实操踩坑与防线（CodeRabbit 3 轮 + Gemini 复审实锤）**：
+     - **平台隔离绝不依赖正则外形，且与 `autoBind` 解耦**：新增独立选项 `allowNameFallback`；非 QQ 官方 IM（飞书 / Telegram / Matrix，ID 可能是 `1234567`、`@alice:matrix.org`、`ou_xxx`）对平台主体 ID 显式传 `allowNameFallback: false`，杜绝跨平台读写同名 QQ 小传；同时 QQ 侧 `deleteMemo` 仍保留合法昵称回查并返回 `deleted?: boolean` 防止工具层对未命中文件误报「已删除」；
+     - **30s 台账冷却期同群二次串绑防线**：单靠折叠旧台账别名群集合不够——若先缓存旧群，再绑定 B 到新群 `G`，30s 内同群同名新人 C 到达时台账缓存还没更新。必须：① `boundGroupsOverlay` 同步登记本次进程内已绑定的 `(targetKey, groupId)`；② 无论 `autoBind` 真假（包括 `deleteMemo`），凡平台 ID 走昵称/主人匹配前都通过 `hasSameGroupConflictFresh()` 绕过 30s 冷却实时复核同群占用；
+     - **`USER_ID_LIKE_RE` 严禁带 `/i` 且 Slack ID 须含数字**：旧正则 `/[UC][0-9A-Z]{8,}/i` 会把 `Chocolate` / `Community` / `Cinderella` 等普通英文昵称误杀为平台 ID；改为大小写敏感且 `[UC](?=[0-9A-Z]*\d)[0-9A-Z]{8,}`；
+     - **`safeKey` 须按 UTF-8 字节预算截断**：64 个 4 字节 Emoji 加 `.md` 与原子写临时后缀在 Linux/macOS 会触发 `ENAMETOOLONG`，统一按 `<= 120` UTF-8 字节且不拆代理对截断，并拦截大小写 `_aliases` 与 Windows 保留名（含 `con.1`/`nul.txt`）；
+     - **`bindMemoAlias` 无损合并与提交顺序**：① 合并必须保留非列表正文（普通段落、多行列表续行、`## 原始自述`），且源/目标两侧统一按空行（`\n{2,}`）切分完整块判重（**严禁 `.includes(blk)` 子串去重**，否则「我喜欢猫」会被「我喜欢猫头鹰」误吞；且统一块边界才能保证写别名失败后重试幂等不重复追加）；② **必须先合并 → 再原子提交 `writeMemoAliases`（用 `createEmptyAliasMap()` 保 `__proto__`）→ 最后才 `rmSync(srcPath)`**，失败绝不丢源文件；③ `deleteMemo` 清理多跳别名（`C→B→A`）须先在未修改映射上算齐 `toDelete` 再统一删除；
+     - **多主人 `who="主人"` 护栏**：`channel-tools.ts` 检测到 `owners.length > 1` 且 `who === "主人"` 时直接拒绝并列出候选主人 ID，绝不默认取 `owners[0]` 误删第一位主人小传；同时统一改用 `stickerDirOf(mgr.config)` 对齐全仓目录口径。
+
+2. **多群共享 `sessionId` 出站路由修复（`src/session/session-manager.ts`）**：
+   - **故障根因**：换号迁移后 `model-prefs.json` 中若新旧两个群都指向同一 `sessionId`，启动预热 `warm-sessions` 会按文件顺序把旧群先放进 `this.sessions` Map；普通出站走 `findBySessionId()` 遍历返回首条命中 ⇒ 回复被发到旧群（新群看似「变哑巴」，而自带 `replyTarget` 的斜杠命令正常）。
+   - **治本方案与踩坑**：新增 `SessionManager.isBetterSessionMatch(cand, best)`，在 `findBySessionId()` 与 `findByAgent()` 中**优先锁定正在运行回合的记录（`turnDispatched === true || turnActive === true`）**，防止共享 `sessionId` 下非回合 `getOrCreate`/预热刷新 `lastActivity` 中途劫持正在输出的回合；同状态再取 `lastActivity` 最新记录，彻底防止旧群劫持新群。
+
+3. **核心热路径 I/O、嵌入推理与内存治理（全仓 Batch 1）**：
+   - **`src/model/prefs-store.ts`（防每条消息重写 `model-prefs.json`）**：
+     - 3 个热路径 setter（`setSessionId` / `setSessionCfg` / `setSessionPreset`）增加同值短路；**两个必守红线**：① 必须维护 `dirty` 标志（写失败为 `true`，仅 `renameSync` 成功后清零），避免首次落盘失败后再设同值永不重试；② 必须校验 `lastDiskSig`（`${mtimeMs}:${size}:${ctimeMs}:${ino}`）与磁盘一致才短路，防止多实例并发改盘后本实例误短路覆盖失败；
+     - `deleted.*` 墓碑上限 600 的裁剪**必须放在 `mergeDisk()` + `renameSync()` 成功之后**，绝不能在写前合并之前截断（否则单次 `prune()` 产出 >600 墓碑时会让刚淘汰的旧记录从磁盘复活）。
+   - **`src/features/local-embed.ts` & `src/features/value-score.ts`**：
+     - `embedQuery()` 增加 64 条 LRU `queryVecCache`（按 `${mode}\0${text}` 隔离），并在 `await run()` 恢复后严格比对 `genBefore !== gen`（重置则直接丢弃过期向量不返回也不入缓存）；对外暴露 `generation()` 供上层向量缓存联动失效；
+     - `value-score.ts` 的 `init()` 把 `if (initing) return initing;` 提至首行，并在异步 `embedPassages` 完成后原子提交 `samples`/`sampleTexts`/`vecs`/`loadedMtime`/`loadedMode`，消除重载期间「新标签配旧向量」竞态。
+   - **`src/features/chat-ledger.ts` & `src/shared/async-append.ts`**：
+     - `appendGen` 改用模块级单调递增 `++nextAppendGen`，避免淘汰键后从 `1` 重新计数与缓存旧 `gen` 撞号；
+     - `appendGroupMember()` 维护有界 `pendingMemberOverlay` 并增量更新 `memberNameCache`——**关键踩坑**：必须用覆盖层兜底冷启动顺序（先 `append u1` 未刷盘 → 首次查建空索引 → 再 `append u2` 标 `dirty` 会永久丢失 `u1`），且**同步 `removeGroupMember` 与异步 `enqueueDrainMemberRemovals` 两条删人路径都必须同步清掉 `pendingMemberOverlay`**。
+   - **`src/features/msg-history.ts`**：`dayCache` 上限从 8 提至 64（LRU 触碰更新）；每 200 条触发的过期清理改为异步 `pruneOldAsync`（带 `pruningRoots` 防重入锁），删除过期会话目录前用**同步复核（含当日活跃写流检查）→ 同步 `renameSync` 到 `_pruning_*` 隔离目录 → 同步失效 `forgetDirTree`/`dayCache`/`marked` → 再异步 `fsp.rm` 隔离目录**的原子隔离步骤，彻底阻断异步删目录期间并发新消息落入待删目录。
+   - **`src/features/ext-inbound-state.ts` & `context-memo.ts` & `auto-recall.ts` & `delivery-journal.ts` & `channel-tools.ts`**：
+     - `readExtState()` 增加 64 条 `mtime:size` 缓存，返回 `kv` 使用**迭代式 `cloneJsonRecord` + `Object.defineProperty`**（既隔离嵌套对象、保留 `__proto__` 自有键，又防止 2000 层合法深层 JSON 触发 `structuredClone` 栈溢出，并包 `try/catch` 保永不抛出）；
+     - `delivery-journal.ts` 缓存 `dirEnsured`，遇 `ENOENT` 当场重建目录并重试本次追加（不丢当次投递意图）；
+     - `channel-tools.ts` 修复 `ensureExtToolsGlobal` 1s 空转热循环（首扫后退避 15s）、去重 `ext-meta-tool.json` 读取（注意真实字段名是 `on` 而非 `globalExpose`）并在内容签名未变时跳过重写 `ext-tools-index.json`；
+     - `bootstrap.ts` / `middleware-setup.ts` / `outbound.ts` / `debounce.ts` / `im-bridge/media.ts`：清除全局数组/Map 泄漏与 `dispose` 监听器残留，`abortedAt` 仅清超期条目且按最近中止保鲜，`imImageIndexCache` 原地更新 + 零拷贝 `Buffer.from(buf, byteOffset, byteLength)`，`silent`/`nothink` 模式的 `turn/end` 补齐 `endReasoningTurn(sid, sawText)`。
+
+4. **Web 设置面板与 `settings-host.js` 性能与流生命周期（Batch 2）**：
+   - **`client/qqbot-settings.js`**：修复 `renderChatList` 的 `scroll`/`rAF`/`setTimeout` 累积与 `openLightbox` `keydown` 泄漏；全局非被动 `wheel` 改为懒加载逐元素绑定；`dock:badge` 30s 轮询检查实际隐藏的外层 `wrap.style.display === 'none'`（而非 `ball`）；`/workspace/watch` SSE 改为仅手动排序模式按需建连，同时加 `_wsRetryTimer` 去重 + 3s 前台状态巡检（因同标签页改 `localStorage` 不触发 `storage` 事件，且 `connect()` 遇 `_wsRetryTimer` 直接返回不打断 5s 退避）。
+   - **`settings-host.js`**：`/sticker-img` 改流式传输——先 `await access(p, R_OK)` 再在 `rs.once('open')` 写 `200` 响应头，挂 `res.on('close', () => rs.destroy())` 放 FD，流错误按 `!res.headersSent` 区分返错或 `res.destroy()`；`/workspaces` 合并单遍扫描 + 5s 缓存；`/session-lookup` 与 `/group/join-summary` 缓存提前至 I/O 前并复用 `knownChatsLinesOf(st.dataDir)` + 24h `DEAD_GROUP_CACHE` + 并发限 5；`chatLedgerOfUrl` 补 O(1) 反向索引；`scanExtKind` 的 `_extScanMetaCache` 仅在 `readFileSync` 成功后缓存（不缓存 `EACCES` 失败态）。
+
+5. **已核实死代码清理与兼容守卫（Batch 3）**：
+   - 删除 4 个死文件：`src/features/msg-recent.ts`（`MsgKind` 迁至 `msg-history.ts`）、`src/setup.ts`、`screenshots.json`、`scripts/ui-codemod-fontsize.mjs`；
+   - 移除 `src/channel-tools.ts` 废弃上下文工具注册、`settings-host.js` / `client/qqbot-settings.js` 死路由与死组件、`package.json` 重复 `peerDependencies`，修复 `voice-convert.mjs` 的 `Uint8Array` `latin1` 解码；`src/shared/utils.ts` 拆分 `PLUGIN_VERSION_RAW` 与 `PLUGIN_VERSION`，保证 `/version` 在 `package.json` 异常时仍保留 `unknown` 回退而真实 `0.0.0` 如实显示。
+   - **排障备忘（`applyThreadMeta` 切勿按 `platform !== 'qq'` 跳过 `lookupKnownThreadParent`）**：`SessionManager` 在部分测试或官方 IM 恢复场景下未传 `platform` 默认落为 `'qq'`，而 `loadKnownThreadParents()` 本身已具备 `(mtimeMs, size)` 缓存，保持无条件回退台账即可兼顾兼容与性能。
+
