@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { presetSwitchCommand } from '../commands/session.js';
 import { PresetSwitcherController } from '../features/preset-switcher.js';
+import { readSlimBinding, slimSessionFile } from '../slim/session-store.js';
 import { SessionManager } from './session-manager.js';
 import type { DshAgentHandle, DshAgentRegistry } from './types.js';
 
@@ -45,7 +46,11 @@ describe('DSH 0.4.1+ agentPresets.select 兼容与锁定态提示', () => {
     return dir;
   }
 
-  function createManagerWithPresets(root: string, presetsSvc: Record<string, unknown>) {
+  function createManagerWithPresets(
+    root: string,
+    presetsSvc: Record<string, unknown>,
+    extraCfg: Record<string, unknown> = {},
+  ) {
     const ctx = {
       get: (name: string) => (name === 'agentPresets' ? presetsSvc : undefined),
     };
@@ -53,8 +58,9 @@ describe('DSH 0.4.1+ agentPresets.select 兼容与锁定态提示', () => {
     const agents: DshAgentRegistry = {
       get: () => undefined,
       resume: vi.fn(async () => { throw new Error('no existing session'); }),
-      create: vi.fn(async () => {
+      create: vi.fn(async ({ setup }) => {
         createdAgent = makeAgent('sess-preset-1', ctx);
+        if (typeof setup === 'function') await setup(createdAgent.agent.ctx);
         return createdAgent.handle;
       }),
     };
@@ -63,13 +69,13 @@ describe('DSH 0.4.1+ agentPresets.select 兼容与锁定态提示', () => {
     const manager = new SessionManager(
       ctx as Args[0],
       agents,
-      { appId: 'bot1', cwd: root, dataRoot: root, sessionIdleTimeout: 0 } as Args[2],
+      { appId: 'bot1', cwd: root, dataRoot: root, sessionIdleTimeout: 0, ...extraCfg } as Args[2],
       logger,
     );
     return { manager, getAgent: () => createdAgent?.agent, logger };
   }
 
-  it('优先调用 DSH 0.4.1+ agentPresets.select(agent, id) 并采纳返回的规范预设 ID', async () => {
+  it('优先调用 DSH 0.4.1+ agentPresets.select(agent, id) 并采纳返回的规范预设 ID（含持久化与 slim 快照）', async () => {
     const root = mkTempRoot('preset-select-ok');
     const select = vi.fn(async () => 'whale-canonical');
     const recompose = vi.fn(async () => {});
@@ -85,7 +91,9 @@ describe('DSH 0.4.1+ agentPresets.select 兼容与锁定态提示', () => {
       recompose,
     };
 
-    const { manager, getAgent } = createManagerWithPresets(root, presetsSvc);
+    const { manager, getAgent } = createManagerWithPresets(root, presetsSvc, {
+      toolSlim: { enabled: true, tone: 'minimal', toneScope: 'guidance', injectBaseTone: true },
+    });
     try {
       await manager.getOrCreate('group', 'g1', 'u1', { scope: 'group', targetId: 'g1' });
       const res = await manager.switchPreset('group', 'g1', 'whale');
@@ -94,6 +102,69 @@ describe('DSH 0.4.1+ agentPresets.select 兼容与锁定态提示', () => {
       expect(select).toHaveBeenCalledWith(getAgent(), 'whale');
       expect(recompose).not.toHaveBeenCalled();
       expect(manager.getEffectivePreset('group', 'g1')).toBe('whale-canonical');
+
+      // 直接核验持久化 modelResolver 覆盖值（不依赖 record.agentPreset 短路）
+      const key = 'qqbot:bot1:group:g1';
+      const persistedPreset = (
+        manager as unknown as { modelResolver: { getSessionPreset: (k: string) => string | undefined } }
+      ).modelResolver.getSessionPreset(key);
+      expect(persistedPreset).toBe('whale-canonical');
+
+      // 直接核验 slim 快照文件中的 presetId 同步更新为规范 ID
+      const sessions = (manager as unknown as { sessions: Map<string, { sessionId: string }> }).sessions;
+      const realSessionId = sessions.get(key)!.sessionId;
+      const slimSnap = readSlimBinding(slimSessionFile(root, { appId: 'bot1' }), realSessionId);
+      expect(slimSnap.status).toBe('found');
+      if (slimSnap.status === 'found') {
+        expect(slimSnap.binding.presetId).toBe('whale-canonical');
+      }
+    } finally {
+      await manager.disposeAll();
+    }
+  });
+
+  it('switchPreset 等待期间若并发 /new 重建了会话，放弃写回旧预设', async () => {
+    const root = mkTempRoot('preset-select-stale');
+    let releaseSelect!: (v: string) => void;
+    const select = vi.fn(() => new Promise<string>((resolve) => { releaseSelect = resolve; }));
+    const presetsSvc = {
+      defaultId: 'default',
+      list: async () => [
+        { id: 'default', name: '默认' },
+        { id: 'whale', name: '鲸鱼娘' },
+        { id: 'cat', name: '猫娘' },
+      ],
+      resolve: async (id?: string) => ({ id: id || 'default' }),
+      mount: async () => {},
+      select,
+    };
+
+    const { manager } = createManagerWithPresets(root, presetsSvc);
+    try {
+      await manager.getOrCreate('group', 'g1', 'u1', { scope: 'group', targetId: 'g1' });
+      const key = 'qqbot:bot1:group:g1';
+
+      const pendingSwitch = manager.switchPreset('group', 'g1', 'whale');
+      // 等待 switchPreset 进入 await presets.select(...)
+      await vi.waitFor(() => expect(select).toHaveBeenCalledTimes(1));
+
+      // 模拟并发 /new cat 原地更新同一 record 为新会话与新预设
+      const sessions = (manager as unknown as { sessions: Map<string, { sessionId: string; agent: unknown; agentPreset?: string }> }).sessions;
+      const rec = sessions.get(key)!;
+      rec.sessionId = 'sess-new-2';
+      rec.agent = makeAgent('sess-new-2', {}).agent;
+      rec.agentPreset = 'cat';
+      (manager as unknown as { modelResolver: { setSessionPreset: (k: string, p: string) => void } })
+        .modelResolver.setSessionPreset(key, 'cat');
+
+      releaseSelect('whale');
+      expect(await pendingSwitch).toBe('recompose-failed');
+      // 新会话预设与持久化记录均未被旧 switchPreset 覆写
+      expect(rec.agentPreset).toBe('cat');
+      const persisted = (
+        manager as unknown as { modelResolver: { getSessionPreset: (k: string) => string | undefined } }
+      ).modelResolver.getSessionPreset(key);
+      expect(persisted).toBe('cat');
     } finally {
       await manager.disposeAll();
     }
