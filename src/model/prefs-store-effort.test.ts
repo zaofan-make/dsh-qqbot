@@ -13,7 +13,7 @@
  *   · 但"本进程显式清空档位"必须压住磁盘旧值（不能反向复活）。
  */
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PrefsStore } from './prefs-store.js';
@@ -209,5 +209,25 @@ describe('墓碑指纹 — 只压「本进程删掉的那一份」（CodeRabbit 
     const store = freshStoreWith({});
     store.setOverride(KEY, { provider: 'p', model: 'm', effort: '   ' });
     expect(readFile().overrides[KEY]).toEqual({ provider: 'p', model: 'm' });
+  });
+});
+
+describe('热路径写盘防重（同值短路不重写 model-prefs.json）', () => {
+  it('setSessionId / setSessionCfg / setSessionPreset 写入相同值时不触发磁盘重写', () => {
+    const store = freshStoreWith({}, { [PEER]: 'sid1' }, { [PEER]: { cwd: '/w1', preset: 'p1' } });
+    store.setSessionPreset(PEER, 'p1');
+    const oldTime = new Date(2020, 0, 1);
+    utimesSync(file, oldTime, oldTime);
+    const beforeMtime = statSync(file).mtimeMs;
+
+    store.setSessionId(PEER, 'sid1');
+    store.setSessionCfg(PEER, { cwd: '/w1', preset: 'p1' });
+    store.setSessionPreset(PEER, 'p1');
+    expect(statSync(file).mtimeMs).toBe(beforeMtime);
+
+    // 真正变化时必须立即落盘
+    store.setSessionPreset(PEER, 'p2');
+    expect(statSync(file).mtimeMs).toBeGreaterThan(beforeMtime);
+    expect(store.getSessionPreset(PEER)).toBe('p2');
   });
 });

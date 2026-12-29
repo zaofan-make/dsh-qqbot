@@ -121,8 +121,7 @@
     "@deepseek-ai/dsh-session": "*",
     "@deepseek-ai/dsh-settings": "*",
     "@deepseek-ai/dsh-tools": "*",
-    "@deepseek-ai/schemastery": "^3.18.4",
-    "@tencent-connect/qqbot-connector": "1.2.0"
+    "@deepseek-ai/schemastery": "^3.18.4"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/cordis": {

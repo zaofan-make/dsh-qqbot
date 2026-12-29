@@ -30,7 +30,6 @@
  *   内容不会丢 —— 下次真人消息唤醒时，插件的 `[历史]` 段会把它拼进正文；
  *   或者走 `agent.inject()`（回合内安全排队，不唤醒）。
  */
-import type { Context } from '@deepseek-ai/cordis';
 import type { Logger } from '../types.js';
 
 /** 会话对象上我们只依赖这几个只读字段（全部 duck-typing + fail-soft） */
@@ -143,14 +142,4 @@ export function skipSilentAppend(agent: unknown, logger: Logger | undefined, tag
     logger?.debug?.(`[${tag}] 跳过静默 append：该会话人设尚未落盘（surface 首节点不是 system/message），硬写会报废会话日志`);
   } catch { /* 日志失败忽略 */ }
   return true;
-}
-
-/** 供诊断端点使用：汇报一次守卫判定结果（不写盘、不打扰） */
-export function surfaceGuardState(): { rule: string } {
-  return { rule: 'silent append requires surface.nodes[0].type === "system/message"' };
-}
-
-/** 供调用方判断宿主是否提供了 ctx（预留：将来若需要按 ctx 取会话日志，可在此扩展） */
-export function surfaceGuardAvailable(_ctx?: Context): boolean {
-  return typeof canSilentlyAppend === 'function';
 }

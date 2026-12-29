@@ -13,7 +13,7 @@ import { describe, expect, it } from 'vitest';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { groupMembersPath, lookupGroupMemberName, readGroupMembers } from './chat-ledger.js';
+import { appendGroupMember, groupMembersPath, lookupGroupMemberName, readGroupMembers } from './chat-ledger.js';
 
 function freshDir(): string {
   return mkdtempSync(join(tmpdir(), 'chat-ledger-'));
@@ -51,5 +51,16 @@ describe('Batch 3.6：群成员昵称索引', () => {
     expect(readGroupMembers(dir).length).toBe(300);
     expect(readGroupMembers(dir, 'g1', 0).length).toBe(350);
     expect(readGroupMembers(dir, 'g1').length).toBe(300);
+  });
+
+  it('appendGroupMember 增量更新昵称缓存，新成员和改名立即可查', () => {
+    const dir = freshDir();
+    writeMembers(dir, [{ gid: 'g1', mid: 'u1', name: '旧名' }]);
+    expect(lookupGroupMemberName(dir, 'g1', 'u1')).toBe('旧名');
+
+    appendGroupMember(dir, { ts: Date.now(), gid: 'g1', mid: 'u1', name: '新名' });
+    appendGroupMember(dir, { ts: Date.now() + 1, gid: 'g1', mid: 'u2', name: '新人' });
+    expect(lookupGroupMemberName(dir, 'g1', 'u1')).toBe('新名');
+    expect(lookupGroupMemberName(dir, 'g1', 'u2')).toBe('新人');
   });
 });

@@ -122,33 +122,54 @@ function normalizeMute(raw: unknown): ExtMute | null {
   }
 }
 
+const extStateCache = new Map<string, { sig: string; mutes: ExtMute[]; kv: Record<string, unknown> }>();
+
 /**
  * 读状态文件。**永不抛出**：
  *   · 目录/文件不存在 → 空状态；
  *   · JSON 坏了 / 形状不对 → 空状态（别让一个坏文件把插件搞崩）；
+ *   · 按 `mtimeMs:size` 缓存解析结果，避免每条入站消息同步 `readFileSync` + `JSON.parse`；
  *   · 读的时候**惰性清理**过期名单项，并把清理结果写回（写不回去也不影响本次返回值）。
  */
 export function readExtState(dataRoot: string, file: string): ExtStateFile {
-  let raw: unknown;
+  const p = extStatePath(dataRoot, file);
+  let list: ExtMute[];
+  let kv: Record<string, unknown>;
   try {
-    const p = extStatePath(dataRoot, file);
-    if (!existsSync(p)) return emptyState();
-    raw = JSON.parse(readFileSync(p, 'utf8'));
+    if (!existsSync(p)) {
+      extStateCache.delete(p);
+      return emptyState();
+    }
+    const st = statSync(p);
+    const sig = `${st.mtimeMs}:${st.size}`;
+    const hit = extStateCache.get(p);
+    if (hit && hit.sig === sig) {
+      list = hit.mutes;
+      kv = hit.kv;
+    } else {
+      const raw = JSON.parse(readFileSync(p, 'utf8')) as unknown;
+      const o = (raw ?? {}) as { mutes?: unknown; kv?: unknown };
+      list = Array.isArray(o.mutes) ? o.mutes.map(normalizeMute).filter((m): m is ExtMute => m !== null) : [];
+      kv = o.kv && typeof o.kv === 'object' && !Array.isArray(o.kv)
+        ? (o.kv as Record<string, unknown>)
+        : {};
+      extStateCache.set(p, { sig, mutes: list, kv });
+      if (extStateCache.size > 64) {
+        const oldest = extStateCache.keys().next().value;
+        if (oldest !== undefined) extStateCache.delete(oldest);
+      }
+    }
   } catch {
     return emptyState();
   }
-  const o = (raw ?? {}) as { mutes?: unknown; kv?: unknown };
-  const list = Array.isArray(o.mutes) ? o.mutes.map(normalizeMute).filter((m): m is ExtMute => m !== null) : [];
   const now = Date.now();
   const kept = list.filter((m) => alive(m, now));
-  const kv = o.kv && typeof o.kv === 'object' && !Array.isArray(o.kv)
-    ? (o.kv as Record<string, unknown>)
-    : {};
   if (kept.length !== list.length) {
     // 惰性清理：过期项落盘时顺手删掉（失败就算了，下次读还会再清一遍）
     try { writeExtState(dataRoot, file, { mutes: kept, kv }); } catch { /* ignore */ }
   }
-  return { mutes: kept, kv };
+  // 返回浅拷贝，防止调用方修改污染缓存
+  return { mutes: kept.map((m) => ({ ...m })), kv: { ...kv } };
 }
 
 /** 写状态文件；返回是否写成功（**永不抛出**） */
@@ -159,6 +180,7 @@ export function writeExtState(dataRoot: string, file: string, st: ExtStateFile):
     const p = extStatePath(dataRoot, file);
     mkdirSync(inboundStateDir(dataRoot), { recursive: true });
     writeFileSync(p, JSON.stringify({ mutes: st.mutes ?? [], kv: st.kv ?? {} }, null, 2), 'utf8');
+    extStateCache.delete(p);
     return true;
   } catch {
     return false;

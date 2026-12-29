@@ -237,8 +237,16 @@ export function appendLedger(dataDir: string, line: KnownChatLine): void {
 /** 由 dsh-qqbot 侧写入一条"群成员发言"(中间件); host 侧读聚合出可禁言名单 */
 export function appendGroupMember(dataDir: string, line: KnownGroupMember): void {
   try {
-    appendLine(groupMembersPath(dataDir), JSON.stringify(line));
-    noteLedgerAppend(groupMembersPath(dataDir));
+    const file = groupMembersPath(dataDir);
+    appendLine(file, JSON.stringify(line));
+    noteLedgerAppend(file);
+    // 增量维护内存姓名索引，避免每条消息后 lookupGroupMemberName 因 mtime 变化重读整份 JSONL
+    const hit = memberNameCache.get(file);
+    if (hit) {
+      if (line.gid && line.mid && line.name) hit.index.set(`${line.gid}\u0000${line.mid}`, line.name);
+      hit.gen = appendGenOf(file);
+      hit.key = 'dirty';
+    }
   } catch { /* 台账失败不影响主链 */ }
 }
 
@@ -631,8 +639,8 @@ export function removeGroupMember(dataDir: string, gid: string, mid: string): vo
   } catch { /* 忽略 */ }
 }
 
-/** (台账文件 → gid+mid → 昵称) 索引缓存（按 mtime/size 失效，避免每条消息重读整个文件） */
-const memberNameCache = new Map<string, { key: string; index: Map<string, string> }>();
+/** (台账文件 → gid+mid → 昵称) 索引缓存（支持 appendGroupMember 增量保鲜，避免活跃群每条消息重读整份文件） */
+const memberNameCache = new Map<string, { key: string; gen?: number; index: Map<string, string> }>();
 
 /** mid → 昵称（查群成员台账；查不到返回 undefined） */
 export function lookupGroupMemberName(dataDir: string, gid: string, mid: string): string | undefined {
@@ -640,25 +648,30 @@ export function lookupGroupMemberName(dataDir: string, gid: string, mid: string)
   const m = String(mid || '');
   if (!g || !m) return undefined;
   const file = groupMembersPath(dataDir);
-  let key = 'missing';
-  try {
-    const st = statSync(file);
-    key = `${st.mtimeMs}:${st.size}`;
-  } catch { /* 还没有台账 */ }
+  const curGen = appendGenOf(file);
   const hit = memberNameCache.get(file);
   let index: Map<string, string>;
-  if (hit && hit.key === key) {
+  if (hit && hit.key === 'dirty' && hit.gen === curGen) {
     index = hit.index;
   } else {
-    index = new Map<string, string>();
+    let key = 'missing';
     try {
-      // ★ Batch 3.6：limit=0（不限量）—— 索引必须覆盖台账里**所有**成员，
-      //   原来走默认 300 截断，多群冷成员查不到昵称。
-      for (const r of readGroupMembers(dataDir, undefined, 0)) {
-        if (r.gid && r.mid && r.name) index.set(`${r.gid}\u0000${r.mid}`, r.name);
-      }
-    } catch { /* 台账读不出就当空 */ }
-    memberNameCache.set(file, { key, index });
+      const st = statSync(file);
+      key = `${st.mtimeMs}:${st.size}`;
+    } catch { /* 还没有台账 */ }
+    if (hit && hit.key === key) {
+      index = hit.index;
+    } else {
+      index = new Map<string, string>();
+      try {
+        // ★ Batch 3.6：limit=0（不限量）—— 索引必须覆盖台账里**所有**成员，
+        //   原来走默认 300 截断，多群冷成员查不到昵称。
+        for (const r of readGroupMembers(dataDir, undefined, 0)) {
+          if (r.gid && r.mid && r.name) index.set(`${r.gid}\u0000${r.mid}`, r.name);
+        }
+      } catch { /* 台账读不出就当空 */ }
+      memberNameCache.set(file, { key, gen: curGen, index });
+    }
   }
   return index.get(`${g}\u0000${m}`);
 }

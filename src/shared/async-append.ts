@@ -184,6 +184,12 @@ export function appendLine(file: string, line: string): void {
   try {
     s.write(text.endsWith(NL) ? text : text + NL);
     appendGen.set(file, (appendGen.get(file) ?? 0) + 1);
+    if (appendGen.size > 512) {
+      for (const k of appendGen.keys()) {
+        if (appendGen.size <= 384) break;
+        if (!streams.has(k) && !closingStreams.has(k)) appendGen.delete(k);
+      }
+    }
     touchIdle(file);
   } catch {
     streams.delete(file);

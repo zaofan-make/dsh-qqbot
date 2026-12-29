@@ -18,9 +18,10 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { MsgKind } from './msg-recent.js';
 import { md5sInText, normQuoteText } from '../shared/quote-match.js';
 import { appendLine, closeFile, ensureDir, forgetDirTree, hasActiveStream } from '../shared/async-append.js';
+
+export type MsgKind = 'text' | 'image' | 'voice' | 'video' | 'file' | 'mixed' | 'other';
 
 /** 默认保留天数（主人定：7 天） */
 export const KEEP_DAYS = 7;
@@ -648,12 +649,15 @@ export function appendMsgHistory(
         }
       }
       c.key = 'dirty';
+      // 触碰提升 LRU 顺序
+      dayCache.delete(fp);
+      dayCache.set(fp, c);
     }
   } catch {
     return;
   }
   writeTick = (writeTick + 1) % 200;
-  if (writeTick === 0) pruneOld(dataRoot);
+  if (writeTick === 0) void pruneOldAsync(dataRoot);
 }
 
 /**
@@ -731,15 +735,41 @@ export function findSenderByQuote(
 }
 
 /**
- * 把 dayCache 控制在 8 项以内，并保住 `keep` 对应的文件。
- * ★ 2026-11-15（CodeRabbit 第二轮）：原来只有"成功读文件"那条路径会淘汰，
- *   "首建空缓存"的路径不会 —— 每来一个新会话就多一项，能突破上限。
+ * 把 dayCache 控制在 64 项以内（LRU：最近访问的会移到 Map 末尾），保住 `keep` 对应的文件。
+ * （原上限 8 + FIFO 在活跃群/私聊 > 8 时会每条消息互相淘汰并同步重读整天 JSONL）
  */
+const DAY_CACHE_MAX = 64;
 function evictDayCache(keep: string): void {
   for (const k of [...dayCache.keys()]) {
-    if (dayCache.size <= 8) break;
+    if (dayCache.size <= DAY_CACHE_MAX) break;
     if (k !== keep) dayCache.delete(k);
   }
+}
+
+/** 异步化旧历史目录清理，避免每 200 条消息在热路径同步递归 readdirSync + statSync */
+async function pruneOldAsync(dataRoot?: string): Promise<void> {
+  try {
+    const fsp = await import('node:fs/promises');
+    const root = historyRootOf(dataRoot);
+    if (!root) return;
+    const cutoff = dayOf(Date.now() - KEEP_DAYS * 86400000);
+    let peerDirs: string[];
+    try { peerDirs = await fsp.readdir(root); } catch { return; }
+    for (const d of peerDirs) {
+      if (d.startsWith('_')) continue;
+      const pdir = join(root, d);
+      let files: string[];
+      try { files = await fsp.readdir(pdir); } catch { continue; }
+      for (const f of files) {
+        if (!/^\d{4}-\d{2}-\d{2}\.jsonl$/.test(f)) continue;
+        if (f.slice(0, 10) < cutoff) {
+          const full = join(pdir, f);
+          dayCache.delete(full);
+          try { await fsp.unlink(full); } catch { /* ignore */ }
+        }
+      }
+    }
+  } catch { /* ignore */ }
 }
 
 /**

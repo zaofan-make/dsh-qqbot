@@ -1028,6 +1028,12 @@ const by = Array.from(new Set([...(byArr.length > 0 ? byArr : []), "turn-once"])
         silentBuf.cancel();
         this.buffers.delete(session.header.id);
       }
+      if (event.type === 'turn/end') {
+        try { endReasoningTurn(session.header.id, this.streamSawText.has(session.header.id)); } catch { /* ignore */ }
+        this.streamAttempt.delete(session.header.id);
+        this.streamSawText.delete(session.header.id);
+        this.streamSkipped.delete(session.header.id);
+      }
       return;
     }
 

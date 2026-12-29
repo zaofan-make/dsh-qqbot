@@ -6,31 +6,788 @@
  *   · 八栏: 身份 / 本事 / 经历 / 成就 / 喜好与雷区 / 价值观 / 与该 AI 的关系 / 对该 AI 的期望
  *   · **只写旁人也复述得出来的事实** + 一句"她当时怎么接的"; 不写评价、不猜测
  *   · 原文留档: 摘要之上不动, 摘要改味了能对回来
- *   · 写入节流: 同一人**一天最多一条**(她顺手记, 不是台账)
+ *   · 写入节流: 同一人**一天最多 3 条**(她顺手记, 不是台账)
  *   · 遗忘: 不删原文; 30 天没有新事件就沉底归档(归档不影响行为, 可按名字翻出)
  *   · 删除入口: 一句"别记人家" → 删整段 + 回执
+ *   · 跨 appId 续接（2026-12-29）：QQ 开放平台换 appId 后所有用户 openid 会整体变化，
+ *     通过 `_aliases.json` 持久化映射 + `# 标题` / 历史台账（group-members / known-chats /
+ *     affinity / attitude）唯一昵称回查自动续接老小传，不改旧文件名、不分裂重复文件。
  */
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { writeTextAtomic } from '../shared/debounced-json.js';
 
 /** 归档阈值(天): 小传最后修改超过这么久 → 沉底(仍在文件里, 只是不再优先召回) */
 export const MEMO_ARCHIVE_DAYS = 30;
+
+const ALIAS_FILE_NAME = '_aliases.json';
+const CASE_INSENSITIVE_FS = process.platform === 'win32' || process.platform === 'darwin';
+const WIN_RESERVED_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+/** 历史台账重建最小冷却（避免活跃群每条消息同步重扫整份 group-members.jsonl） */
+const LEDGER_CACHE_TTL_MS = 30_000;
+
+/**
+ * 看起来像平台用户 ID（QQ 32位 hex、飞书 ou_/on_/oc_、TG/DC 8~24位数字 ID、Slack U/C 开头 ID 等），
+ * 不当作人类昵称去跨文件匹配。纯 5~7 位短数字（如昵称 `37927`）不误判为平台 ID。
+ */
+export const USER_ID_LIKE_RE = /^(?:[0-9A-Fa-f]{16,}|(?:ou|on|oc|u|c|tg|dc)_[0-9A-Za-z_-]{4,}|[UC][0-9A-Z]{8,}|\d{8,24})$/i;
+
+export interface MemoResolveOptions {
+  /** 发言人当前昵称或查询名（用于跨 appId 回查老小传） */
+  name?: string;
+  /** 表情包/台账目录（默认 `{dataRoot}/表情包`） */
+  stickerDir?: string;
+  /** 当前所在群的 group_openid（用于防同群同名撞人：同一 gid 下不同 openid 必为不同真人） */
+  groupId?: string;
+  /** 唯一命中老小传且当前 key 是平台用户 ID 时，是否自动写入 `_aliases.json` 持久化绑定 */
+  autoBind?: boolean;
+  /** 当前主体是否为主人（多候选或查"主人"时优先匹配带`（主人）`标记的小传） */
+  isOwner?: boolean;
+}
+
+export interface MemoResolveResult {
+  /** 解析出的主文件 key（不含 `.md`） */
+  resolvedKey: string;
+  /** 命中来源 */
+  matchedBy: 'exact' | 'alias' | 'name' | 'owner' | 'none';
+  /** 是否命中已有小传文件 */
+  exists: boolean;
+  /** 仅在多个非 unknown 老小传同名冲突时返回，供工具层提示人工/AI 绑定 */
+  ambiguous?: Array<{ key: string; title?: string }>;
+}
 
 export function peopleDirOf(dataRoot: string): string {
   return join(dataRoot, '.qqbot', 'people');
 }
 
-/** 文件名安全化(uid 一般是 hex, 但仍防穿越) */
+export function aliasFileOf(dataRoot: string): string {
+  return join(peopleDirOf(dataRoot), ALIAS_FILE_NAME);
+}
+
+/**
+ * 文件名安全化：保留 ASCII ID 与中文/常见 Unicode 昵称，禁止路径穿越、Windows 保留名（含 `con.1`）与半个代理对截断。
+ * （2026-12-29 修：旧版 `/[^0-9A-Za-z_-]/g` 会把纯中文昵称整段清空成 `unknown`，导致多人撞进 `unknown.md`）
+ */
 function safeKey(key: string): string {
-  return String(key || '').replace(/[^0-9A-Za-z_-]/g, '').slice(0, 64) || 'unknown';
+  const base = String(key || '')
+    .trim()
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\x00-\x1f\x7f<>:"/\\|?*]+/g, '')
+    .replace(/\s+/g, '_');
+  const sliced = Array.from(base).slice(0, 64).join('');
+  const cleaned = sliced.replace(/^\.+|\.+$/g, '');
+  if (!cleaned || cleaned.toLowerCase() === '_aliases' || WIN_RESERVED_RE.test(cleaned)) return 'unknown';
+  return cleaned;
+}
+
+function stripMdExt(key: string): string {
+  return String(key || '').trim().replace(/\.md$/i, '');
+}
+
+function keysEqual(a: string, b: string): boolean {
+  return CASE_INSENSITIVE_FS ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
 export function memoPathOf(dataRoot: string, key: string): string {
   return join(peopleDirOf(dataRoot), `${safeKey(key)}.md`);
 }
 
-export function readMemo(dataRoot: string, key: string): string | undefined {
-  const p = memoPathOf(dataRoot, key);
+/** 在大小写不敏感文件系统上把 key 对齐到磁盘实际文件名大小写，避免别名残留与计数分裂 */
+function canonicalizeDiskKey(dataRoot: string, key: string): string {
+  const sk = safeKey(key);
+  if (!CASE_INSENSITIVE_FS || !sk || sk === 'unknown') return sk;
+  const dir = peopleDirOf(dataRoot);
+  try {
+    const targetLower = `${sk.toLowerCase()}.md`;
+    for (const f of readdirSync(dir)) {
+      if (f.toLowerCase() === targetLower) return f.slice(0, -3);
+    }
+  } catch { /* ignore */ }
+  return sk;
+}
+
+function isUserIdLike(s: string): boolean {
+  return USER_ID_LIKE_RE.test(String(s || '').trim());
+}
+
+function normalizeName(s: string): string {
+  return String(s || '').normalize('NFC').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function stripParenNote(s: string): string {
+  return String(s || '').replace(/[（(][^）()]{1,24}[）)]\s*$/, '').trim();
+}
+
+function hasOwnerMark(s: string): boolean {
+  return /[（(]\s*主人\s*[）)]/.test(String(s || ''));
+}
+
+function extractHeaderTitle(text: string): string | undefined {
+  for (const raw of String(text || '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (line.startsWith('# ')) {
+      const t = line.slice(2).trim();
+      return t || undefined;
+    }
+    break;
+  }
+  return undefined;
+}
+
+function statSig(p: string): string {
+  try {
+    const st = statSync(p);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return '0:0';
+  }
+}
+
+// ─────────── 别名映射 `_aliases.json`（独立轻缓存，热路径零扫盘） ───────────
+
+interface AliasFileData {
+  version: number;
+  aliases: Record<string, string>;
+}
+
+interface AliasCacheEntry {
+  sig: string;
+  aliases: Record<string, string>;
+}
+
+const aliasCache = new Map<string, AliasCacheEntry>();
+
+function createEmptyAliasMap(): Record<string, string> {
+  return Object.create(null) as Record<string, string>;
+}
+
+function hasOwn(obj: Record<string, string>, k: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, k);
+}
+
+function lookupAliasDirect(aliases: Record<string, string>, key: string): string | undefined {
+  if (hasOwn(aliases, key)) {
+    const v = aliases[key];
+    return typeof v === 'string' ? v : undefined;
+  }
+  if (CASE_INSENSITIVE_FS) {
+    const lower = key.toLowerCase();
+    for (const k of Object.keys(aliases)) {
+      if (k.toLowerCase() === lower) {
+        const v = aliases[k];
+        return typeof v === 'string' ? v : undefined;
+      }
+    }
+  }
+  return undefined;
+}
+
+export function readMemoAliases(dataRoot: string): Record<string, string> {
+  const p = aliasFileOf(dataRoot);
+  const out = createEmptyAliasMap();
+  try {
+    if (!existsSync(p)) return out;
+    const raw = JSON.parse(readFileSync(p, 'utf8')) as Partial<AliasFileData> | Record<string, unknown>;
+    const src = (raw && typeof raw === 'object' && 'aliases' in raw && raw.aliases && typeof raw.aliases === 'object')
+      ? (raw.aliases as Record<string, unknown>)
+      : (raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {});
+    for (const [k, v] of Object.entries(src)) {
+      if (k === 'version') continue;
+      if (typeof v !== 'string') continue;
+      const sk = safeKey(stripMdExt(k));
+      const sv = safeKey(stripMdExt(v));
+      if (sk && sv && sk !== 'unknown' && sv !== 'unknown' && !keysEqual(sk, sv)) {
+        out[sk] = sv;
+      }
+    }
+    return out;
+  } catch {
+    return out;
+  }
+}
+
+function readMemoAliasesCached(dataRoot: string): Record<string, string> {
+  const p = aliasFileOf(dataRoot);
+  const sig = statSig(p);
+  const cached = aliasCache.get(dataRoot);
+  if (cached && cached.sig === sig) return cached.aliases;
+  const aliases = readMemoAliases(dataRoot);
+  aliasCache.set(dataRoot, { sig, aliases });
+  if (aliasCache.size > 32) {
+    const oldest = aliasCache.keys().next().value;
+    if (oldest) aliasCache.delete(oldest);
+  }
+  return aliases;
+}
+
+function writeMemoAliases(dataRoot: string, aliases: Record<string, string>): void {
+  const dir = peopleDirOf(dataRoot);
+  mkdirSync(dir, { recursive: true });
+  const plain: Record<string, string> = {};
+  for (const k of Object.keys(aliases)) {
+    const v = aliases[k];
+    if (typeof v === 'string' && v) plain[k] = v;
+  }
+  const payload: AliasFileData = { version: 1, aliases: plain };
+  writeTextAtomic(aliasFileOf(dataRoot), `${JSON.stringify(payload, null, 2)}\n`);
+  aliasCache.delete(dataRoot);
+}
+
+function followAlias(aliases: Record<string, string>, startKey: string): string | undefined {
+  let cur = startKey;
+  const visited = new Set<string>([CASE_INSENSITIVE_FS ? cur.toLowerCase() : cur]);
+  for (let hop = 0; hop < 16; hop += 1) {
+    const next = lookupAliasDirect(aliases, cur);
+    if (!next) break;
+    const norm = CASE_INSENSITIVE_FS ? next.toLowerCase() : next;
+    if (visited.has(norm)) break;
+    visited.add(norm);
+    cur = next;
+  }
+  return keysEqual(cur, startKey) ? undefined : cur;
+}
+
+/** 将源小传里的有效条目标记安全合并进目标小传（仅在手动 bind 且 `<src>.md` 已存在时调用） */
+function mergeMemoFileInto(srcPath: string, dstPath: string): number {
+  const srcText = readFileSync(srcPath, 'utf8');
+  const dstText = readFileSync(dstPath, 'utf8');
+  const bullets = srcText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.startsWith('- ') && !/^>\s/.test(l));
+  if (bullets.length === 0) return 0;
+  const existingSet = new Set(dstText.split(/\r?\n/).map((l) => l.trim()));
+  const fresh = bullets.filter((b) => !existingSet.has(b));
+  if (fresh.length === 0) return 0;
+
+  let next = dstText;
+  const anchor = next.indexOf('\n## 原始自述');
+  const block = fresh.join('\n');
+  if (anchor > 0) {
+    next = `${next.slice(0, anchor)}\n${block}${next.slice(anchor)}`;
+  } else {
+    next = `${next.replace(/\s*$/, '')}\n${block}\n`;
+  }
+  writeTextAtomic(dstPath, next);
+  return fresh.length;
+}
+
+/**
+ * 将新平台 ID（如换 appId 后的新 openid）绑定到已有老小传的主 key。
+ * 自动剥离 `.md` 后缀、穿透别名链、防自环；若 `<src>.md` 已存在，先将其有效条目合并进目标小传再清理旧文件，避免内容被静默掩盖。
+ */
+export function bindMemoAlias(
+  dataRoot: string,
+  aliasKey: string,
+  targetKey: string,
+): { ok: boolean; msg: string; target?: string; mergedLines?: number } {
+  const src = safeKey(stripMdExt(aliasKey));
+  const rawTarget = safeKey(stripMdExt(targetKey));
+  if (!src || src === 'unknown') return { ok: false, msg: '源 ID 无效，无法绑定' };
+  if (!rawTarget || rawTarget === 'unknown') return { ok: false, msg: '目标小传 key 无效，无法绑定' };
+  const aliases = readMemoAliases(dataRoot);
+  const resolvedTarget = followAlias(aliases, rawTarget) ?? rawTarget;
+  const targetPath = memoPathOf(dataRoot, resolvedTarget);
+  if (!existsSync(targetPath)) {
+    return { ok: false, msg: `目标小传 ${resolvedTarget} 不存在` };
+  }
+  const canonicalTarget = canonicalizeDiskKey(dataRoot, resolvedTarget);
+  if (keysEqual(src, canonicalTarget)) {
+    return { ok: true, msg: '已经是同一份小传，无需绑定', target: canonicalTarget };
+  }
+
+  try {
+    let mergedLines = 0;
+    const srcPath = memoPathOf(dataRoot, src);
+    if (existsSync(srcPath)) {
+      mergedLines = mergeMemoFileInto(srcPath, memoPathOf(dataRoot, canonicalTarget));
+      rmSync(srcPath, { force: true });
+      mdMetaCache.delete(dataRoot);
+    }
+
+    // 清理同 key 的旧大小写变体，并折叠所有指向 src 的上游别名到 canonicalTarget
+    for (const k of Object.keys(aliases)) {
+      const v = aliases[k];
+      if (keysEqual(k, src) || keysEqual(k, canonicalTarget)) {
+        delete aliases[k];
+      } else if (typeof v === 'string' && (keysEqual(v, src) || keysEqual(v, canonicalTarget))) {
+        aliases[k] = canonicalTarget;
+      }
+    }
+    aliases[src] = canonicalTarget;
+    writeMemoAliases(dataRoot, aliases);
+    const mergeNote = mergedLines > 0 ? `（已合并原有 ${mergedLines} 条记录）` : '';
+    return { ok: true, msg: `已将 ${src} 续接到小传 ${canonicalTarget}${mergeNote}`, target: canonicalTarget, mergedLines };
+  } catch (e) {
+    return { ok: false, msg: `写入别名表失败: ${e instanceof Error ? e.message : String(e)}` };
+  }
+}
+
+// ─────────── 分层缓存：.md 标题缓存 + 冷却节流的历史台账缓存 ───────────
+
+interface RawMdMeta {
+  key: string;
+  rawTitle?: string;
+  ownerMarked: boolean;
+  mtime: number;
+  bytes: number;
+}
+
+interface MdMetaCacheEntry {
+  fingerprint: string;
+  entries: RawMdMeta[];
+}
+
+interface LedgerCacheEntry {
+  sig: string;
+  loadedAt: number;
+  ledgerNamesByKey: Map<string, string[]>;
+  groupsByKey: Map<string, Set<string>>;
+}
+
+interface MemoMetaEntry {
+  key: string;
+  title?: string;
+  /** 归一化后的全部已知名称（来自 `# 标题` 与历史台账） */
+  normNames: Set<string>;
+  ownerMarked: boolean;
+  mtime: number;
+  bytes: number;
+}
+
+interface DataRootNameIndex {
+  memos: MemoMetaEntry[];
+  /** 历史台账中任意 openid → 全部曾用名（按时间正序，末尾为最新昵称） */
+  ledgerNamesByKey: Map<string, string[]>;
+  /** 折叠别名后的有效群集合：target → target 与所有已绑 alias 出现过的 group_openid 并集 */
+  effectiveGroupsByKey: Map<string, Set<string>>;
+}
+
+const mdMetaCache = new Map<string, MdMetaCacheEntry & { dirSig: string; checkedAt: number }>();
+const ledgerCache = new Map<string, LedgerCacheEntry>();
+const derivedIndexCache = new Map<string, {
+  mdRef: RawMdMeta[];
+  ledgerRef: LedgerCacheEntry;
+  aliasRef: Record<string, string>;
+  index: DataRootNameIndex;
+}>();
+const memoPassageVecCache = new Map<string, number[][]>();
+const MD_DIR_CHECK_TTL_MS = 5_000;
+const PASSAGE_VEC_CACHE_MAX = 64;
+
+function invalidateMdCache(dataRoot: string): void {
+  mdMetaCache.delete(dataRoot);
+  const prefix = `${dataRoot}\0`;
+  for (const k of derivedIndexCache.keys()) {
+    if (k.startsWith(prefix)) derivedIndexCache.delete(k);
+  }
+}
+
+/** 仅供测试在同毫秒内篡改台账后强制刷新台账缓存 */
+export function resetMemoCachesForTest(dataRoot?: string): void {
+  if (!dataRoot) {
+    aliasCache.clear();
+    mdMetaCache.clear();
+    ledgerCache.clear();
+    derivedIndexCache.clear();
+    memoPassageVecCache.clear();
+    return;
+  }
+  aliasCache.delete(dataRoot);
+  mdMetaCache.delete(dataRoot);
+  const prefix = `${dataRoot}\0`;
+  for (const k of ledgerCache.keys()) {
+    if (k.startsWith(prefix)) ledgerCache.delete(k);
+  }
+  for (const k of derivedIndexCache.keys()) {
+    if (k.startsWith(prefix)) derivedIndexCache.delete(k);
+  }
+}
+
+function addLedgerName(map: Map<string, Set<string>>, rawId: unknown, rawName: unknown): void {
+  const id = safeKey(String(rawId ?? ''));
+  const name = String(rawName ?? '').trim();
+  if (!id || id === 'unknown' || !name || keysEqual(name, id) || isUserIdLike(name)) return;
+  let set = map.get(id);
+  if (!set) {
+    set = new Set<string>();
+    map.set(id, set);
+  }
+  // 先删后加，保持插入顺序末尾为最新昵称
+  set.delete(name);
+  set.add(name);
+}
+
+function loadMdMetaList(dataRoot: string): RawMdMeta[] {
+  const pDir = peopleDirOf(dataRoot);
+  const now = Date.now();
+  const dirSig = statSig(pDir);
+  const cached = mdMetaCache.get(dataRoot);
+  // 若目录本身 mtime 未变且在 5s 短冷却内，直接复用（避免无小传群友每条消息 statSync 全目录）
+  if (cached && cached.dirSig === dirSig && now - cached.checkedAt < MD_DIR_CHECK_TTL_MS) {
+    return cached.entries;
+  }
+  let mdFiles: string[] = [];
+  try {
+    mdFiles = readdirSync(pDir).filter((f) => f.endsWith('.md')).sort();
+  } catch {
+    return [];
+  }
+  if (mdFiles.length === 0) {
+    mdMetaCache.set(dataRoot, { fingerprint: '', entries: [], dirSig, checkedAt: now });
+    return [];
+  }
+
+  // 每个 .md 只 statSync 一次，复用结果同时生成指纹与元信息
+  const stats: Array<{ file: string; key: string; path: string; mtime: number; bytes: number }> = [];
+  const sigParts: string[] = [];
+  for (const f of mdFiles) {
+    const p = join(pDir, f);
+    try {
+      const st = statSync(p);
+      stats.push({ file: f, key: f.slice(0, -3), path: p, mtime: st.mtimeMs, bytes: st.size });
+      sigParts.push(`${f}=${st.mtimeMs}:${st.size}`);
+    } catch { /* skip disappeared */ }
+  }
+  const fingerprint = sigParts.join('|');
+  if (cached && cached.fingerprint === fingerprint) {
+    cached.dirSig = dirSig;
+    cached.checkedAt = now;
+    return cached.entries;
+  }
+
+  const entries: RawMdMeta[] = [];
+  for (const item of stats) {
+    try {
+      const text = readFileSync(item.path, 'utf8');
+      const rawTitle = extractHeaderTitle(text);
+      entries.push({
+        key: item.key,
+        rawTitle,
+        ownerMarked: hasOwnerMark(rawTitle ?? ''),
+        mtime: item.mtime,
+        bytes: item.bytes,
+      });
+    } catch { /* skip unreadable */ }
+  }
+  entries.sort((a, b) => b.mtime - a.mtime);
+
+  mdMetaCache.set(dataRoot, { fingerprint, entries, dirSig, checkedAt: now });
+  if (mdMetaCache.size > 16) {
+    const oldest = mdMetaCache.keys().next().value;
+    if (oldest) mdMetaCache.delete(oldest);
+  }
+  return entries;
+}
+
+const EMPTY_LEDGER_SIG = '0:0#0:0#0:0#0:0';
+
+function loadLedgerCache(dataRoot: string, stickerDir?: string): LedgerCacheEntry {
+  const sDir = stickerDir || join(dataRoot, '表情包');
+  const cacheKey = `${dataRoot}\0${sDir}`;
+  const now = Date.now();
+  const cached = ledgerCache.get(cacheKey);
+  // 冷却期内直接复用已有非空台账，避免活跃群每条消息触发同步读盘与全量 JSONL 解析；
+  // 若此前台账文件尚不存在（空指纹），仍允许立刻感知首次建档。
+  if (cached && cached.sig !== EMPTY_LEDGER_SIG && now - cached.loadedAt < LEDGER_CACHE_TTL_MS) return cached;
+
+  const gmPath = join(sDir, 'group-members.jsonl');
+  const kcPath = join(sDir, 'known-chats.jsonl');
+  const affPath = join(dataRoot, '.qqbot', 'affinity.json');
+  const attPath = join(dataRoot, '.qqbot', 'attitude.json');
+  const sig = [statSig(gmPath), statSig(kcPath), statSig(affPath), statSig(attPath)].join('#');
+  if (cached && cached.sig === sig) {
+    cached.loadedAt = now;
+    return cached;
+  }
+
+  const ledgerSets = new Map<string, Set<string>>();
+  const groupsByKey = new Map<string, Set<string>>();
+
+  // 1) group-members.jsonl: { gid, mid, name }
+  try {
+    if (existsSync(gmPath)) {
+      for (const line of readFileSync(gmPath, 'utf8').split(/\r?\n/)) {
+        const t = line.trim();
+        if (!t) continue;
+        try {
+          const o = JSON.parse(t) as { gid?: unknown; mid?: unknown; name?: unknown };
+          addLedgerName(ledgerSets, o.mid, o.name);
+          const mid = safeKey(String(o.mid ?? ''));
+          const gid = String(o.gid ?? '').trim();
+          if (mid && mid !== 'unknown' && gid) {
+            let gs = groupsByKey.get(mid);
+            if (!gs) {
+              gs = new Set<string>();
+              groupsByKey.set(mid, gs);
+            }
+            gs.add(gid);
+          }
+        } catch { /* skip bad line */ }
+      }
+    }
+  } catch { /* ignore */ }
+
+  // 2) known-chats.jsonl: { scope: 'c2c', id, name }
+  try {
+    if (existsSync(kcPath)) {
+      for (const line of readFileSync(kcPath, 'utf8').split(/\r?\n/)) {
+        const t = line.trim();
+        if (!t) continue;
+        try {
+          const o = JSON.parse(t) as { scope?: unknown; id?: unknown; name?: unknown };
+          if (o.scope === 'c2c') addLedgerName(ledgerSets, o.id, o.name);
+        } catch { /* skip bad line */ }
+      }
+    }
+  } catch { /* ignore */ }
+
+  // 3) affinity.json & attitude.json: map['person:<id>'].name
+  for (const fp of [affPath, attPath]) {
+    try {
+      if (!existsSync(fp)) continue;
+      const j = JSON.parse(readFileSync(fp, 'utf8')) as { map?: Record<string, { name?: unknown }> };
+      const m = j?.map;
+      if (!m || typeof m !== 'object') continue;
+      for (const [k, v] of Object.entries(m)) {
+        if (k.startsWith('person:') && v && typeof v === 'object') {
+          addLedgerName(ledgerSets, k.slice(7), v.name);
+        }
+      }
+    } catch { /* ignore */ }
+  }
+
+  const ledgerNamesByKey = new Map<string, string[]>();
+  for (const [k, set] of ledgerSets) ledgerNamesByKey.set(k, [...set]);
+
+  const entry: LedgerCacheEntry = { sig, loadedAt: now, ledgerNamesByKey, groupsByKey };
+  ledgerCache.set(cacheKey, entry);
+  if (ledgerCache.size > 16) {
+    const oldest = ledgerCache.keys().next().value;
+    if (oldest) ledgerCache.delete(oldest);
+  }
+  return entry;
+}
+
+function getLedgerEntry<T>(map: Map<string, T>, key: string): T | undefined {
+  const direct = map.get(key);
+  if (direct !== undefined) return direct;
+  if (CASE_INSENSITIVE_FS) {
+    const lower = key.toLowerCase();
+    for (const [k, v] of map) {
+      if (k.toLowerCase() === lower) return v;
+    }
+  }
+  return undefined;
+}
+
+function loadNameIndex(dataRoot: string, stickerDir?: string): DataRootNameIndex {
+  const mdList = loadMdMetaList(dataRoot);
+  // 没有任何 .md 小传时直接短路，完全不读 4 份台账文件
+  if (mdList.length === 0) {
+    return {
+      memos: [],
+      ledgerNamesByKey: new Map(),
+      effectiveGroupsByKey: new Map(),
+    };
+  }
+
+  const ledger = loadLedgerCache(dataRoot, stickerDir);
+  const aliases = readMemoAliasesCached(dataRoot);
+  const derivedKey = `${dataRoot}\0${stickerDir || join(dataRoot, '表情包')}`;
+  const dCached = derivedIndexCache.get(derivedKey);
+  if (dCached && dCached.mdRef === mdList && dCached.ledgerRef === ledger && dCached.aliasRef === aliases) {
+    return dCached.index;
+  }
+
+  // 折叠已绑定别名的群集合到目标小传，防止已续接同群内第二位同名新人误绑同一老小传
+  const effectiveGroupsByKey = new Map<string, Set<string>>();
+  for (const [k, gs] of ledger.groupsByKey) {
+    effectiveGroupsByKey.set(k, new Set(gs));
+  }
+  for (const aliasKey of Object.keys(aliases)) {
+    const target = followAlias(aliases, aliasKey);
+    if (!target) continue;
+    const aliasGroups = getLedgerEntry(ledger.groupsByKey, aliasKey);
+    if (!aliasGroups || aliasGroups.size === 0) continue;
+    let dst = getLedgerEntry(effectiveGroupsByKey, target);
+    if (!dst) {
+      dst = new Set<string>();
+      effectiveGroupsByKey.set(target, dst);
+    }
+    for (const g of aliasGroups) dst.add(g);
+  }
+
+  const memos: MemoMetaEntry[] = mdList.map((m) => {
+    const ledgerNames = getLedgerEntry(ledger.ledgerNamesByKey, m.key) ?? [];
+    const latestLedgerName = ledgerNames.length > 0 ? ledgerNames[ledgerNames.length - 1] : undefined;
+    const humanTitle = (m.rawTitle && !keysEqual(m.rawTitle, m.key) && !isUserIdLike(m.rawTitle))
+      ? m.rawTitle
+      : latestLedgerName;
+
+    const normNames = new Set<string>();
+    const pushName = (n?: string): void => {
+      if (!n) return;
+      const trimmed = n.trim();
+      if (!trimmed || keysEqual(trimmed, m.key) || isUserIdLike(trimmed)) return;
+      normNames.add(normalizeName(trimmed));
+      const stripped = stripParenNote(trimmed);
+      if (stripped && stripped !== trimmed && !isUserIdLike(stripped)) {
+        normNames.add(normalizeName(stripped));
+      }
+    };
+    pushName(m.rawTitle);
+    for (const ln of ledgerNames) pushName(ln);
+
+    return {
+      key: m.key,
+      title: humanTitle,
+      normNames,
+      ownerMarked: m.ownerMarked,
+      mtime: m.mtime,
+      bytes: m.bytes,
+    };
+  });
+
+  const builtIndex: DataRootNameIndex = {
+    memos,
+    ledgerNamesByKey: ledger.ledgerNamesByKey,
+    effectiveGroupsByKey,
+  };
+  derivedIndexCache.set(derivedKey, { mdRef: mdList, ledgerRef: ledger, aliasRef: aliases, index: builtIndex });
+  if (derivedIndexCache.size > 16) {
+    const oldest = derivedIndexCache.keys().next().value;
+    if (oldest) derivedIndexCache.delete(oldest);
+  }
+  return builtIndex;
+}
+
+/** 供工具层查询历史台账里某 ID（如私聊 peerId）的已知昵称 */
+export function lookupLedgerNames(dataRoot: string, key: string, stickerDir?: string): string[] {
+  const sk = safeKey(key);
+  if (!sk || sk === 'unknown') return [];
+  const ledger = loadLedgerCache(dataRoot, stickerDir);
+  return getLedgerEntry(ledger.ledgerNamesByKey, sk) ?? [];
+}
+
+/**
+ * 解析目标小传的主文件 key：
+ *   1) `_aliases.json`（独立轻缓存，零扫盘）优先命中 → 保证手动 `bind` 立即生效、热路径零台账解析
+ *   2) `<safeKey>.md` 精确存在 → 零扫盘直接命中
+ *   3) 仅在未命中时，结合 `opts.name` / 非 ID 查询词 / 历史台账反查到的昵称，在现有小传中精确唯一匹配；
+ *      若唯一命中非 `unknown` 老小传且 `autoBind=true` 且当前 key 是平台用户 ID，自动持久化到 `_aliases.json`。
+ */
+export function resolveMemoKey(
+  dataRoot: string,
+  key: string,
+  opts: MemoResolveOptions = {},
+): MemoResolveResult {
+  const rawInput = stripMdExt(key);
+  const sk = safeKey(rawInput);
+
+  // 1) 别名表优先（轻缓存，不触碰目录与台账）
+  if (sk && sk !== 'unknown') {
+    const aliases = readMemoAliasesCached(dataRoot);
+    const aliased = followAlias(aliases, sk);
+    if (aliased && existsSync(memoPathOf(dataRoot, aliased))) {
+      return { resolvedKey: canonicalizeDiskKey(dataRoot, aliased), matchedBy: 'alias', exists: true };
+    }
+  }
+
+  // 2) 直接命中（不触碰台账）
+  if (sk && sk !== 'unknown' && existsSync(memoPathOf(dataRoot, sk))) {
+    return { resolvedKey: canonicalizeDiskKey(dataRoot, sk), matchedBy: 'exact', exists: true };
+  }
+
+  const idx = loadNameIndex(dataRoot, opts.stickerDir);
+
+  // 3) 收集候选名字（调用方传入名 > 非 ID 查询词 > 历史台账里该 ID 对应的最新→旧昵称）
+  const candidateNames: string[] = [];
+  const pushCandidate = (n?: string): void => {
+    const t = String(n || '').trim();
+    if (!t || isUserIdLike(t)) return;
+    if (!candidateNames.includes(t)) candidateNames.push(t);
+    const stripped = stripParenNote(t);
+    if (stripped && stripped !== t && !isUserIdLike(stripped) && !candidateNames.includes(stripped)) {
+      candidateNames.push(stripped);
+    }
+  };
+  pushCandidate(opts.name);
+  if (rawInput && !isUserIdLike(rawInput)) pushCandidate(rawInput);
+  const myLedgerNames = getLedgerEntry(idx.ledgerNamesByKey, sk) ?? [];
+  for (let i = myLedgerNames.length - 1; i >= 0; i -= 1) pushCandidate(myLedgerNames[i]);
+
+  const maybeAutoBind = (targetKey: string): void => {
+    if (!opts.autoBind) return;
+    if (!isUserIdLike(rawInput)) return;
+    if (!sk || sk === 'unknown' || targetKey === 'unknown' || keysEqual(sk, targetKey)) return;
+    try { bindMemoAlias(dataRoot, sk, targetKey); } catch { /* ignore */ }
+  };
+
+  const isSameGroupDifferentPerson = (candidateMemoKey: string): boolean => {
+    if (!isUserIdLike(rawInput) || !isUserIdLike(candidateMemoKey)) return false;
+    if (keysEqual(sk, candidateMemoKey)) return false;
+    const candGroups = getLedgerEntry(idx.effectiveGroupsByKey, candidateMemoKey);
+    if (!candGroups || candGroups.size === 0) return false;
+    const curGid = String(opts.groupId || '').trim();
+    if (curGid && candGroups.has(curGid)) return true;
+    const myGroups = getLedgerEntry(idx.effectiveGroupsByKey, sk);
+    if (myGroups) {
+      for (const g of myGroups) {
+        if (candGroups.has(g)) return true;
+      }
+    }
+    return false;
+  };
+
+  for (const cand of candidateNames) {
+    const qNorm = normalizeName(cand);
+    if (!qNorm) continue;
+    let hits = idx.memos.filter((m) => m.normNames.has(qNorm) && !isSameGroupDifferentPerson(m.key));
+    if (hits.length === 0) continue;
+    // 若同时命中了真实 ID 小传与历史遗留 `unknown.md`，优先真实 ID 小传，不被 `unknown.md` 干扰成歧义
+    const realHits = hits.filter((m) => m.key !== 'unknown');
+    if (realHits.length > 0) hits = realHits;
+    if (hits.length > 1 && opts.isOwner) {
+      const ownerHits = hits.filter((m) => m.ownerMarked);
+      if (ownerHits.length === 1) hits = ownerHits;
+    }
+    if (hits.length === 1) {
+      const target = hits[0]!.key;
+      maybeAutoBind(target);
+      return { resolvedKey: target, matchedBy: 'name', exists: true };
+    }
+    return {
+      resolvedKey: sk,
+      matchedBy: 'none',
+      exists: false,
+      ambiguous: hits.map((m) => ({ key: m.key, title: m.title })),
+    };
+  }
+
+  // 4) 主人特权兜底（如直接查 "主人" 或单主人配置下只有新 ownerId、老小传带 `（主人）` 标记）
+  if (opts.isOwner || rawInput === '主人') {
+    const ownerHits = idx.memos.filter((m) => m.ownerMarked && m.key !== 'unknown' && !isSameGroupDifferentPerson(m.key));
+    if (ownerHits.length === 1) {
+      const target = ownerHits[0]!.key;
+      maybeAutoBind(target);
+      return { resolvedKey: target, matchedBy: 'owner', exists: true };
+    }
+  }
+
+  // 5) 兼容直接传入 'unknown' 且确实存在 unknown.md
+  if (sk === 'unknown' && rawInput === 'unknown' && existsSync(memoPathOf(dataRoot, 'unknown'))) {
+    return { resolvedKey: 'unknown', matchedBy: 'exact', exists: true };
+  }
+
+  return { resolvedKey: sk, matchedBy: 'none', exists: false };
+}
+
+export function readMemo(dataRoot: string, key: string, opts?: MemoResolveOptions): string | undefined {
+  const res = resolveMemoKey(dataRoot, key, opts);
+  if (!res.exists) return undefined;
+  const p = memoPathOf(dataRoot, res.resolvedKey);
   try {
     return existsSync(p) ? readFileSync(p, 'utf8') : undefined;
   } catch {
@@ -38,24 +795,23 @@ export function readMemo(dataRoot: string, key: string): string | undefined {
   }
 }
 
-/** 列出全部小传(按最后修改时间新→旧) */
-export function listMemos(dataRoot: string): Array<{ key: string; path: string; bytes: number; mtime: number; archived: boolean }> {
+/** 列出全部小传(按最后修改时间新→旧)，附带从 `# 标题` / 历史台账解析出的可读昵称 */
+export function listMemos(
+  dataRoot: string,
+  opts?: { stickerDir?: string },
+): Array<{ key: string; title?: string; path: string; bytes: number; mtime: number; archived: boolean }> {
   const dir = peopleDirOf(dataRoot);
   try {
-    return readdirSync(dir)
-      .filter((f) => f.endsWith('.md'))
-      .map((f) => {
-        const p = join(dir, f);
-        const st = statSync(p);
-        return {
-          key: f.replace(/\.md$/, ''),
-          path: p,
-          bytes: st.size,
-          mtime: st.mtimeMs,
-          archived: Date.now() - st.mtimeMs > MEMO_ARCHIVE_DAYS * 86400_000,
-        };
-      })
-      .sort((a, b) => b.mtime - a.mtime);
+    const idx = loadNameIndex(dataRoot, opts?.stickerDir);
+    const now = Date.now();
+    return idx.memos.map((m) => ({
+      key: m.key,
+      title: m.title,
+      path: join(dir, `${m.key}.md`),
+      bytes: m.bytes,
+      mtime: m.mtime,
+      archived: now - m.mtime > MEMO_ARCHIVE_DAYS * 86400_000,
+    }));
   } catch {
     return [];
   }
@@ -67,10 +823,15 @@ const MAX_PER_DAY = 3;
 /** 今天的写入计数（内存；重启清零 → 最坏一天多记几条，观察期可接受） */
 const writeCount = new Map<string, { day: string; n: number }>();
 
+function countKey(key: string): string {
+  const s = String(key || '').trim();
+  return CASE_INSENSITIVE_FS ? s.toLowerCase() : s;
+}
+
 /** 今天已经记了几条（含栏位条目） */
 export function countWroteToday(key: string, now = Date.now()): number {
   const day = new Date(now).toDateString();
-  const hit = writeCount.get(key);
+  const hit = writeCount.get(countKey(key));
   return hit && hit.day === day ? hit.n : 0;
 }
 
@@ -81,8 +842,9 @@ export function wroteToday(_dataRoot: string, key: string, now = Date.now()): bo
 
 function bumpWriteCount(key: string, now = Date.now()): void {
   const day = new Date(now).toDateString();
-  const hit = writeCount.get(key);
-  writeCount.set(key, hit && hit.day === day ? { day, n: hit.n + 1 } : { day, n: 1 });
+  const k = countKey(key);
+  const hit = writeCount.get(k);
+  writeCount.set(k, hit && hit.day === day ? { day, n: hit.n + 1 } : { day, n: 1 });
 }
 
 /** 八栏映射：`line` 以栏名开头（"喜好：最近在玩 XX"）→ 归到该栏；否则进「## 记事」 */
@@ -113,30 +875,64 @@ function splitSection(line: string): { section?: string; body: string } {
  *   · 带栏目前缀（"喜好：…"）→ 归到八栏（该栏已有一行 → 行尾用"；"并进去，保持"每栏一行"的摘要形态）
  *   · 不带前缀 → 进「## 记事」区（带日期，现状不变）
  * 节流：**同一人一天最多 3 条**（2026-09-14 放宽；原为 1 条，"只记一条怎么记得完"）。
+ * 跨 appId 防分裂（2026-12-29）：写入前先解析别名/老小传主 key，命中则续写到同一份老小传，落盘走原子替换。
  */
 export function appendMemoLine(
   dataRoot: string,
   key: string,
   line: string,
-  opts: { name?: string; force?: boolean } = {},
-): { ok: boolean; msg: string } {
+  opts: { name?: string; force?: boolean; stickerDir?: string; groupId?: string; isOwner?: boolean; autoBind?: boolean } = {},
+): { ok: boolean; msg: string; resolvedKey?: string } {
   const text = String(line || '').trim().slice(0, 300);
   if (!text) return { ok: false, msg: '内容是空的' };
-  const n = countWroteToday(key);
+
+  const res = resolveMemoKey(dataRoot, key, {
+    name: opts.name,
+    stickerDir: opts.stickerDir,
+    groupId: opts.groupId,
+    autoBind: opts.autoBind ?? true,
+    isOwner: opts.isOwner,
+  });
+  if (!res.exists && res.ambiguous && res.ambiguous.length > 1) {
+    const desc = res.ambiguous.map((m) => m.title ? `${m.key} (${m.title})` : m.key).join(', ');
+    return { ok: false, msg: `找到多份同名小传，请先用具体 key 或 bind 指定要续接哪一份：${desc}` };
+  }
+  const canonicalKey = res.resolvedKey;
+
+  const n = countWroteToday(canonicalKey);
   if (!opts.force && n >= MAX_PER_DAY) {
     return { ok: false, msg: `这个人今天已经记过 ${n} 条了(一天最多 ${MAX_PER_DAY} 条, 明天再说)` };
   }
   const dir = peopleDirOf(dataRoot);
-  const p = memoPathOf(dataRoot, key);
+  const p = memoPathOf(dataRoot, canonicalKey);
   const today = new Date();
   const stamp = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
   const { section, body } = splitSection(text);
+
+  // 尽量用最新的人类可读昵称作为 `# 标题`，避免新建或留存 `# <32位openid>`
+  let displayName = (opts.name && !isUserIdLike(opts.name)) ? opts.name.trim() : '';
+  if (!displayName) {
+    const names1 = lookupLedgerNames(dataRoot, key, opts.stickerDir);
+    const names2 = keysEqual(safeKey(key), canonicalKey) ? [] : lookupLedgerNames(dataRoot, canonicalKey, opts.stickerDir);
+    displayName = (names1.length > 0 ? names1[names1.length - 1] : undefined)
+      ?? (names2.length > 0 ? names2[names2.length - 1] : undefined)
+      ?? '';
+  }
+
   try {
     mkdirSync(dir, { recursive: true });
     let cur = existsSync(p) ? readFileSync(p, 'utf8') : undefined;
     const created = cur === undefined;
     if (cur === undefined) {
-      cur = `# ${opts.name || key}\n\n> 小传（八栏：身份/本事/经历/成就/喜好与雷区/价值观/与该 AI 的关系/对该 AI 的期望）\n> 只写旁人也复述得出来的事实 + AI 当时怎么接的；不写评价与猜测。原文留档不动。\n\n## 记事\n`;
+      cur = `# ${displayName || opts.name || canonicalKey}\n\n> 小传（八栏：身份/本事/经历/成就/喜好与雷区/价值观/与该 AI 的关系/对该 AI 的期望）\n> 只写旁人也复述得出来的事实 + AI 当时怎么接的；不写评价与猜测。原文留档不动。\n\n## 记事\n`;
+    } else if (displayName) {
+      // 若老文件标题还是裸 openid（`# <canonicalKey>`），顺手升级为可读昵称
+      const lines0 = cur.split('\n');
+      const head0 = lines0[0]?.trim() ?? '';
+      if (head0.startsWith('# ') && keysEqual(head0.slice(2).trim(), canonicalKey)) {
+        lines0[0] = `# ${displayName}`;
+        cur = lines0.join('\n');
+      }
     }
 
     if (section) {
@@ -147,24 +943,28 @@ export function appendMemoLine(
       if (idx >= 0) {
         // 行尾原有的句号/分号先去干净再并 —— 否则会出现"。；"这种双标点（实测踩到）
         lines[idx] = `${lines[idx]!.replace(/[\s。；;，,、]+$/, '')}；${body}`;
-        writeFileSync(p, lines.join('\n'), 'utf8');
+        writeTextAtomic(p, lines.join('\n'));
       } else {
         const insert = `- ${section}：${body}`;
         const anchor = cur.indexOf('\n## 记事');
-        if (anchor > 0) writeFileSync(p, `${cur.slice(0, anchor)}\n${insert}${cur.slice(anchor)}`, 'utf8');
-        else writeFileSync(p, `${cur.replace(/\s*$/, '')}\n${insert}\n`, 'utf8');
+        if (anchor > 0) writeTextAtomic(p, `${cur.slice(0, anchor)}\n${insert}${cur.slice(anchor)}`);
+        else writeTextAtomic(p, `${cur.replace(/\s*$/, '')}\n${insert}\n`);
       }
-      bumpWriteCount(key);
-      return { ok: true, msg: (created ? '已新建小传，' : '') + `已记进「${section}」栏` };
+      bumpWriteCount(canonicalKey);
+      if (!keysEqual(canonicalKey, key)) bumpWriteCount(key);
+      invalidateMdCache(dataRoot);
+      return { ok: true, msg: (created ? '已新建小传，' : '') + `已记进「${section}」栏`, resolvedKey: canonicalKey };
     }
 
     // ② 无栏目 → 记事区（带日期），插到「## 原始自述」之前
     const bullet = `- ${stamp} ${text}`;
     const idx2 = cur.indexOf('\n## 原始自述');
-    if (idx2 > 0) writeFileSync(p, `${cur.slice(0, idx2)}\n${bullet}${cur.slice(idx2)}`, 'utf8');
-    else writeFileSync(p, `${cur.replace(/\s*$/, '')}\n${bullet}\n`, 'utf8');
-    bumpWriteCount(key);
-    return { ok: true, msg: created ? '已新建小传并记下这条' : '已记下' };
+    if (idx2 > 0) writeTextAtomic(p, `${cur.slice(0, idx2)}\n${bullet}${cur.slice(idx2)}`);
+    else writeTextAtomic(p, `${cur.replace(/\s*$/, '')}\n${bullet}\n`);
+    bumpWriteCount(canonicalKey);
+    if (!keysEqual(canonicalKey, key)) bumpWriteCount(key);
+    invalidateMdCache(dataRoot);
+    return { ok: true, msg: created ? '已新建小传并记下这条' : '已记下', resolvedKey: canonicalKey };
   } catch (e) {
     return { ok: false, msg: `写入失败: ${e instanceof Error ? e.message : String(e)}` };
   }
@@ -173,31 +973,72 @@ export function appendMemoLine(
 /**
  * 取该小传里最适合注入的 1~2 行: 有嵌入器就按"与当前消息最相关"排, 没有就取最近两条。
  * 若整份小传已归档(30 天没更新) → 不注入(沉底)。
+ * 支持通过 `opts`（`name` / `stickerDir` / `groupId` / `autoBind` / `isOwner`）在换 appId 后自动续接老小传。
  */
 export async function recallLines(
   dataRoot: string,
   key: string,
   query: string,
-  embed?: { available(): boolean; embedQuery(t: string): Promise<number[] | undefined>; embedPassages(t: string[]): Promise<number[][] | undefined> },
+  embed?: {
+    available(): boolean;
+    currentMode?: () => 'model' | 'lexical' | 'pending';
+    embedQuery(t: string): Promise<number[] | undefined>;
+    embedPassages(t: string[]): Promise<number[][] | undefined>;
+  },
   topN = 2,
-): Promise<{ lines: string[]; archived: boolean }> {
-  const text = readMemo(dataRoot, key);
-  if (!text) return { lines: [], archived: false };
+  opts?: MemoResolveOptions,
+): Promise<{ lines: string[]; archived: boolean; resolvedKey?: string }> {
+  const res = resolveMemoKey(dataRoot, key, opts);
+  if (!res.exists) return { lines: [], archived: false };
+  const p = memoPathOf(dataRoot, res.resolvedKey);
+  let text: string | undefined;
+  let fileSig = '';
   let archived = false;
   try {
-    archived = Date.now() - statSync(memoPathOf(dataRoot, key)).mtimeMs > MEMO_ARCHIVE_DAYS * 86400_000;
-  } catch { /* 读不到当未归档 */ }
+    if (existsSync(p)) {
+      const st = statSync(p);
+      fileSig = `${st.mtimeMs}:${st.size}`;
+      archived = Date.now() - st.mtimeMs > MEMO_ARCHIVE_DAYS * 86400_000;
+      text = readFileSync(p, 'utf8');
+    }
+  } catch {
+    text = undefined;
+  }
+  if (!text) return { lines: [], archived: false };
   const lines = text
     .split('\n')
     .map((l) => l.trim())
     .filter((l) => l.startsWith('- ') && !/^>\s/.test(l) && !/^-\s*\d+\./.test(l));
-  if (lines.length === 0) return { lines: [], archived };
-  if (archived) return { lines: [], archived }; // 沉底: 不参与注入(可按名字显式翻出)
-  if (lines.length <= topN || !embed || !embed.available()) return { lines: lines.slice(-topN), archived };
+  if (lines.length === 0) return { lines: [], archived, resolvedKey: res.resolvedKey };
+  if (archived) return { lines: [], archived, resolvedKey: res.resolvedKey }; // 沉底: 不参与注入(可按名字显式翻出)
+  if (lines.length <= topN || !embed || !embed.available()) {
+    return { lines: lines.slice(-topN), archived, resolvedKey: res.resolvedKey };
+  }
   try {
     const qv = await embed.embedQuery(String(query || '').slice(0, 200));
-    const vv = await embed.embedPassages(lines.map((l) => l.replace(/^-\s*/, '')));
-    if (!qv || !vv) return { lines: lines.slice(-topN), archived };
+    if (!qv) return { lines: lines.slice(-topN), archived, resolvedKey: res.resolvedKey };
+    const mode = typeof embed.currentMode === 'function' ? embed.currentMode() : 'unknown';
+    const vecCacheKey = (fileSig && mode !== 'pending') ? `${p}\0${fileSig}\0${mode}` : '';
+    let vv = vecCacheKey ? memoPassageVecCache.get(vecCacheKey) : undefined;
+    if (vv && vv.length === lines.length) {
+      memoPassageVecCache.delete(vecCacheKey);
+      memoPassageVecCache.set(vecCacheKey, vv);
+    } else {
+      vv = await embed.embedPassages(lines.map((l) => l.replace(/^-\s*/, '')));
+      if (vv && vecCacheKey) {
+        const modeAfter = typeof embed.currentMode === 'function' ? embed.currentMode() : mode;
+        if (modeAfter !== 'pending') {
+          const finalKey = `${p}\0${fileSig}\0${modeAfter}`;
+          memoPassageVecCache.delete(finalKey);
+          memoPassageVecCache.set(finalKey, vv);
+          if (memoPassageVecCache.size > PASSAGE_VEC_CACHE_MAX) {
+            const oldest = memoPassageVecCache.keys().next().value;
+            if (oldest !== undefined) memoPassageVecCache.delete(oldest);
+          }
+        }
+      }
+    }
+    if (!vv) return { lines: lines.slice(-topN), archived, resolvedKey: res.resolvedKey };
     const dot = (a: number[], b: number[]): number => {
       let s = 0;
       const n = Math.min(a.length, b.length);
@@ -206,18 +1047,52 @@ export async function recallLines(
     };
     const scored = lines.map((l, i) => ({ l, s: dot(qv, vv[i] ?? []) }));
     scored.sort((a, b) => b.s - a.s);
-    return { lines: scored.slice(0, topN).map((x) => x.l), archived };
+    return { lines: scored.slice(0, topN).map((x) => x.l), archived, resolvedKey: res.resolvedKey };
   } catch {
-    return { lines: lines.slice(-topN), archived };
+    return { lines: lines.slice(-topN), archived, resolvedKey: res.resolvedKey };
   }
 }
 
-/** 删掉整段小传(群里一句"别记人家" → 立刻执行 + 回执) */
-export function deleteMemo(dataRoot: string, key: string): { ok: boolean; msg: string } {
+/** 删掉整段小传(群里一句"别记人家" → 立刻执行 + 回执)，同步清理指向它的单跳/多跳别名条目 */
+export function deleteMemo(
+  dataRoot: string,
+  key: string,
+  opts?: Omit<MemoResolveOptions, 'autoBind'>,
+): { ok: boolean; msg: string } {
   try {
-    const p = memoPathOf(dataRoot, key);
+    const res = resolveMemoKey(dataRoot, key, { ...opts, autoBind: false });
+    if (!res.exists) {
+      if (res.ambiguous && res.ambiguous.length > 1) {
+        const desc = res.ambiguous.map((m) => m.title ? `${m.key} (${m.title})` : m.key).join(', ');
+        return { ok: false, msg: `找到多份同名小传，请用具体 key 删除：${desc}` };
+      }
+      return { ok: true, msg: '本来就没有记过这个人' };
+    }
+    const target = res.resolvedKey;
+    const p = memoPathOf(dataRoot, target);
     if (!existsSync(p)) return { ok: true, msg: '本来就没有记过这个人' };
     rmSync(p);
+    invalidateMdCache(dataRoot);
+    // 清理指向被删小传的所有单跳及多跳别名（大小写不敏感 FS 对齐）
+    const aliases = readMemoAliases(dataRoot);
+    const sk = safeKey(stripMdExt(key));
+    let changed = false;
+    for (const k of Object.keys(aliases)) {
+      const v = aliases[k];
+      const finalTarget = followAlias(aliases, k);
+      if (
+        keysEqual(k, sk)
+        || keysEqual(k, target)
+        || (typeof v === 'string' && keysEqual(v, target))
+        || (typeof finalTarget === 'string' && keysEqual(finalTarget, target))
+      ) {
+        delete aliases[k];
+        changed = true;
+      }
+    }
+    if (changed) {
+      try { writeMemoAliases(dataRoot, aliases); } catch { /* ignore */ }
+    }
     return { ok: true, msg: '已删掉' };
   } catch (e) {
     return { ok: false, msg: `删除失败: ${e instanceof Error ? e.message : String(e)}` };
@@ -225,29 +1100,9 @@ export function deleteMemo(dataRoot: string, key: string): { ok: boolean; msg: s
 }
 
 // ─────────── 运行时上下文贡献（2026-09-13 主人定：与 auto-memory 同款姿势） ───────────
-// dsh 的 systemPrompt.context() 是"每次组装都求值"的动态贡献, 挂在历史尾部(user-role 快照),
-// 而 **system prompt 本体保持字节级稳定 → 前缀缓存不被打穿**。这里只放"本轮要注入的那一行"，
-// 由 inbound 算好后暂存，短 TTL(90s) 内被读取一次即用，过期自动丢弃，避免污染后续轮次。
-/**
- * ⚠️ 2026-11-10 修（主人实测：**别的群的小传串到了本群**）：
- * 原来是**模块级单个变量** —— 入站 A 群算好 `setPendingMemo(text)`，
- * 而任何会话的 pre-step 都会 `takePendingMemoText()` 拿走它。
- * 两个群同时有消息时，A 群的小传就会被 B 群的回合吃走：
- *   ① B 群看到的是**别人**的小传（"这个群根本没这个人"）；
- *   ② A 群自己反而拿不到（表现为"小传注入失效"）。
- * 现在按 **sessionKey**（`qqbot:<appId>:<scope>:<peerId>`）分开存，各取各的。
- */
 const pendingMemoMap = new Map<string, { name: string; lines: string[]; at: number }>();
 const PENDING_TTL_MS = 90_000;
 
-/**
- * inbound 算好"候选小传行"后调用（按会话 key 暂存，90 秒内有效）。
- *
- * ★ 2026-11-10 主人指正：**不能把拼好的整段文本拿来判重** ——
- *   前 40 字符里基本只有 `[人家记得的 昵称:` 和第一条，后面换行了也判不出来，
- *   于是"之后新想起来的条目永远被去重掉"。
- *   所以这里只存**原始行数组 + 昵称**，由 pre-step 逐行判"这一条在不在上下文里"。
- */
 export function setPendingMemo(key: string, name: string, lines: string[]): void {
   const k = String(key || '');
   if (!k) return;

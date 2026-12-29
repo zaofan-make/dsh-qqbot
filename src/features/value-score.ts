@@ -108,6 +108,8 @@ export function createValueScorer(opts: {
   let inited = false;
   /** 已加载样例文件的 mtime(0=文件不存在, 用内置默认) —— 变化时自动重载: 改样例无需重启/无需改代码 */
   let loadedMtime = -1;
+  let lastMtimeCheckAt = 0;
+  const MTIME_CHECK_INTERVAL_MS = 5_000;
   /** ★ M6：已加载样例向量所属的嵌入模式 —— model ↔ lexical 切换时必须重算 vecs，防 512 维跨空间点积 */
   let loadedMode: 'model' | 'lexical' | 'pending' = 'pending';
 
@@ -116,8 +118,13 @@ export function createValueScorer(opts: {
   }
 
   async function init(): Promise<boolean> {
-    const mt = samplesMtime();
     const curMode = embedder.currentMode();
+    const now = Date.now();
+    if (inited && loadedMode !== 'pending' && curMode === loadedMode && now - lastMtimeCheckAt < MTIME_CHECK_INTERVAL_MS) {
+      return true;
+    }
+    const mt = samplesMtime();
+    lastMtimeCheckAt = now;
     if (inited && mt === loadedMtime && loadedMode !== 'pending' && curMode === loadedMode) return true;
     if (initing) return initing;
     initing = (async (): Promise<boolean> => {

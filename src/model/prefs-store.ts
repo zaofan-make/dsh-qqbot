@@ -382,6 +382,7 @@ export class PrefsStore {
   }
 
   setSessionId(sessionKey: string, sessionId: string): void {
+    if (this.sessionIds.get(sessionKey) === sessionId && !this.deleted.sessionIds.has(sessionKey)) return;
     this.sessionIds.set(sessionKey, sessionId);
     this.deleted.sessionIds.delete(sessionKey);
     this.write();
@@ -404,6 +405,13 @@ export class PrefsStore {
   }
 
   setSessionCfg(sessionKey: string, cfg: SessionCfgFingerprint): void {
+    const cur = this.sessionCfg.get(sessionKey);
+    if (
+      cur
+      && cur.cwd === cfg.cwd
+      && cur.preset === cfg.preset
+      && !this.deleted.sessionCfg.has(sessionKey)
+    ) return;
     this.sessionCfg.set(sessionKey, cfg);
     this.deleted.sessionCfg.delete(sessionKey);
     this.write();
@@ -427,6 +435,7 @@ export class PrefsStore {
   }
 
   setSessionPreset(sessionKey: string, preset: string): void {
+    if (this.sessionPresets.get(sessionKey) === preset && !this.deleted.sessionPresets.has(sessionKey)) return;
     this.sessionPresets.set(sessionKey, preset);
     this.deleted.sessionPresets.delete(sessionKey);
     this.write();
@@ -625,6 +634,14 @@ export class PrefsStore {
   private write(): void {
     try {
       this.prune();   // 防无限膨胀
+      // 墓碑表同样设上限，防止长运行进程随淘汰无限增长
+      for (const tomb of Object.values(this.deleted)) {
+        while (tomb.size > 600) {
+          const oldest = tomb.keys().next().value;
+          if (oldest === undefined) break;
+          tomb.delete(oldest);
+        }
+      }
       mkdirSync(dirname(this.prefsPath), { recursive: true });
       // ★ 2026-10-31（同步上游 e49dadf）：写前**重读磁盘并合并** —— 这个文件是多写者共享的
       //   （同进程多实例 / 跨进程多 profile），旧逻辑拿内存全量覆盖 ⇒ 别人的映射被抹掉。

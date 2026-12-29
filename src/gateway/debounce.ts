@@ -256,7 +256,22 @@ const INTERJECT_NOTES = [
 const ABORTED_TTL_MS = 5 * 60 * 1000;
 const abortedAt = new Map<string, number>();
 export function markTurnAborted(sessionId: string): void {
-  try { const k = String(sessionId || ''); if (k) abortedAt.set(k, Date.now()); } catch { /* ignore */ }
+  try {
+    const k = String(sessionId || '');
+    if (!k) return;
+    const now = Date.now();
+    abortedAt.set(k, now);
+    if (abortedAt.size > 128) {
+      for (const [sid, ts] of abortedAt) {
+        if (now - ts > ABORTED_TTL_MS) abortedAt.delete(sid);
+      }
+      while (abortedAt.size > 256) {
+        const oldest = abortedAt.keys().next().value;
+        if (oldest === undefined) break;
+        abortedAt.delete(oldest);
+      }
+    }
+  } catch { /* ignore */ }
 }
 function turnAbortedRecently(sessionId: string | undefined): boolean {
   const k = String(sessionId || '');

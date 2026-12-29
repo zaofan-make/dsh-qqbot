@@ -16,7 +16,7 @@ import { peerOfMessage, type PeerKeySource } from '../shared/peer-key.js';
 import { exportLinksForMessage, extractUrls } from '../features/msg-history.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { isAbsolute, join as joinPath, relative as relativePath, resolve as resolvePath } from 'node:path';
 import type { SessionManager, SessionRecord } from '../session/index.js';
 import {
@@ -697,7 +697,7 @@ export async function handleInbound(
         const hit = detectSelfDisclosure(c.text);
         if (!hit) continue;
         const personKey = `person:${c.senderId}`;
-        if (countWroteToday(personKey) > 0) continue;   // 这人今天已经记过 → 不唠叨
+        if (countWroteToday(c.senderId) > 0 || countWroteToday(personKey) > 0) continue;   // 这人今天已经记过 → 不唠叨
         // 只有"她在意的人"才提醒（主人 2026-09-14 定）：
         //   "每个人都提醒记录会不会太耗费 token…限制只有好感度高了才提醒，其余靠模型自觉，这样才真实"。
         //   口径 = 好感度占其**范围**的比例 ≥ 20%（即"亲近"档；范围随熟识度变，陌生人 ±1 所以更容易达标）。
@@ -1032,14 +1032,19 @@ export async function handleInbound(
             // ★ 评审 Minor：**先看预检字节**（同一条消息、同一个 URL）—— 比 readFileSync 还快，
             //   也省掉一次重复 SHA-1。没有再走"图库本地路径 → 下载"。
             let buf: Buffer | undefined;
+            let preSha1: string | undefined;
             if (prefetchedImage && prefetchedImage.url === firstImg) {
               buf = prefetchedImage.buf;
+              preSha1 = prefetchedImage.sha1;
             }
             if (!buf || buf.length === 0) {
-              // 收藏中间件已经把图落盘了 → 直接读盘算哈希, 省掉重复下载(2026-09-13)
+              // 收藏中间件已经把图落盘了 → 异步读盘算哈希, 省掉重复下载且不阻塞事件循环
               const localP = resolveImageLocalPath(firstImg, stickerDirOf(config), _imgCtx);
               if (localP) {
-                try { buf = readFileSync(localP); } catch { buf = undefined; }
+                try {
+                  const { readFile } = await import('node:fs/promises');
+                  buf = await readFile(localP);
+                } catch { buf = undefined; }
               }
             }
             if (
@@ -1050,7 +1055,7 @@ export async function handleInbound(
               buf = await fetchImageBuffer(firstImg);
             }
             if (buf && buf.length > 0) {
-              const id = createHash('sha1').update(buf).digest('hex').slice(0, 12);
+              const id = preSha1 || createHash('sha1').update(buf).digest('hex').slice(0, 12);
               let hit = store.get(id) as unknown as { id?: string; tags?: string[]; desc?: string } | undefined;
               // 逐字节不同但"看起来一样"(QQ 重压缩/改尺寸/转格式)? → 用**感知哈希**dHash 再查一次
               // ⚠️ 2026-09-13 主人定: 相似匹配**只看正式库(library)** ——
@@ -1154,7 +1159,20 @@ export async function handleInbound(
                 modelDir: typeof lmCfg?.modelDir === 'string' ? lmCfg.modelDir : undefined,
                 logger,
               });
-              const r = await recallLines(dataRootOf(config), uid, plain || scText || '', embedder, 2);
+              const ownerList = Array.isArray(config.groupAdmin?.owners)
+                ? config.groupAdmin!.owners!.map((x) => String(x ?? '').trim()).filter(Boolean)
+                : [];
+              const cfgIm = config as ImQQBotConfig & { transport?: string; platform?: string; officialSatoriId?: string };
+              const isOfficialIm = cfgIm.transport === 'official-im' || !!(msg as { platformRef?: unknown }).platformRef;
+              const isOfficialQq = cfgIm.platform === 'qq' || String(cfgIm.officialSatoriId ?? '').startsWith('qq:');
+              const allowAutoBind = !isOfficialIm || isOfficialQq;
+              const r = await recallLines(dataRootOf(config), uid, plain || scText || '', embedder, 2, {
+                name: msg.senderName,
+                stickerDir: stickerDirOf(config),
+                groupId: scope === 'group' ? peerId : undefined,
+                autoBind: allowAutoBind,
+                isOwner: ownerList.length === 1 && ownerList.includes(uid),
+              });
               if (r.lines.length > 0) {
                 // 只存原始行 + 昵称；拼接与"逐行判重"都交给 pre-step（2026-11-10）
                 const memoName = msg.senderName || '他';
