@@ -320,6 +320,7 @@ export function createLocalEmbedder(opts: { modelDir?: string; logger?: Logger; 
       return 'pending';
     },
     async embedQuery(text: string): Promise<number[] | undefined> {
+      const genBefore = gen;
       const modeBefore = embedder.currentMode();
       if (modeBefore !== 'pending') {
         const ck = `${modeBefore}\0${text}`;
@@ -333,7 +334,7 @@ export function createLocalEmbedder(opts: { modelDir?: string; logger?: Logger; 
       const res = await run([text], true);
       const vec = res?.[0];
       const modeAfter = embedder.currentMode();
-      if (vec && modeAfter !== 'pending') {
+      if (vec && genBefore === gen && modeAfter !== 'pending') {
         if (modeBefore === 'lexical' && modeAfter === 'model') queryVecCache.clear();
         const ck = `${modeAfter}\0${text}`;
         queryVecCache.delete(ck);

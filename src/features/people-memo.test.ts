@@ -283,6 +283,13 @@ describe('小传：跨 appId 自动续接、别名表与防分裂', () => {
     // Windows 保留名（含 con.1）与大小写 _ALIASES 不会写出非法文件名
     expect(resolveMemoKey(root, 'con.1').resolvedKey).toBe('unknown');
     expect(resolveMemoKey(root, '_ALIASES').resolvedKey).toBe('unknown');
+
+    // 英文普通昵称（Chocolate / Cinderella / Community）不被 Slack ID 正则误杀为平台 ID
+    const engOld = '50505050505050505050505050505050';
+    const engNew = '60606060606060606060606060606060';
+    appendMemoLine(root, engOld, '喜好：甜食', { name: 'Chocolate', force: true });
+    expect(resolveMemoKey(root, engNew, { name: 'Chocolate', autoBind: true }).resolvedKey).toBe(engOld);
+    expect(resolveMemoKey(root, 'Chocolate').resolvedKey).toBe(engOld);
   });
 
   it('CR 回归：__proto__ 别名持久化、非列表自述无损合并、多跳别名清理、跨平台隔离、30s 冷却内同群实时防串绑与多字节截断', async () => {

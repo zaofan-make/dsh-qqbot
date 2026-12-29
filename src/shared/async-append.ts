@@ -151,6 +151,9 @@ export function closeFile(file: string): void {
   } catch { /* ignore */ }
 }
 
+/** 全局单调递增的追加代次，避免 appendGen 淘汰后重新从 1 计数与缓存里残留的旧 gen 撞号 */
+let nextAppendGen = 0;
+
 /** 追加一行（自动补换行、自动建目录）。出错只丢这一条，不抛。 */
 export function appendLine(file: string, line: string): void {
   const text = String(line ?? '');
@@ -183,7 +186,7 @@ export function appendLine(file: string, line: string): void {
   }
   try {
     s.write(text.endsWith(NL) ? text : text + NL);
-    appendGen.set(file, (appendGen.get(file) ?? 0) + 1);
+    appendGen.set(file, ++nextAppendGen);
     if (appendGen.size > 512) {
       for (const k of appendGen.keys()) {
         if (appendGen.size <= 384) break;

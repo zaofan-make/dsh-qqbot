@@ -1055,7 +1055,7 @@ export async function handleInbound(
               buf = await fetchImageBuffer(firstImg);
             }
             if (buf && buf.length > 0) {
-              const id = preSha1 || createHash('sha1').update(buf).digest('hex').slice(0, 12);
+              const id = (preSha1 ? preSha1.slice(0, 12) : '') || createHash('sha1').update(buf).digest('hex').slice(0, 12);
               let hit = store.get(id) as unknown as { id?: string; tags?: string[]; desc?: string } | undefined;
               // 逐字节不同但"看起来一样"(QQ 重压缩/改尺寸/转格式)? → 用**感知哈希**dHash 再查一次
               // ⚠️ 2026-09-13 主人定: 相似匹配**只看正式库(library)** ——

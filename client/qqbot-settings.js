@@ -13759,14 +13759,17 @@ function ensureV2Css() {
   }
 
   var _wsEs = null;
+  var _wsRetryTimer = null;
   function connect() {
     if (typeof EventSource === "undefined") return;
     if (!isManualOrderMode()) {
       // 默认"最近更新"排序下不占常驻 SSE 与心跳，仅监听模式切换后再按需连接
+      if (_wsRetryTimer) { clearTimeout(_wsRetryTimer); _wsRetryTimer = null; }
       if (_wsEs) { try { _wsEs.close(); } catch (e) {} _wsEs = null; }
       return;
     }
     if (_wsEs) return;
+    if (_wsRetryTimer) { clearTimeout(_wsRetryTimer); _wsRetryTimer = null; }
     var es;
     try { es = new EventSource("api/qqbot-settings/workspace/watch"); } catch (e) { console.warn("[qqbot] EventSource 构造失败:", e); return; }
     _wsEs = es;
@@ -13781,10 +13784,14 @@ function ensureV2Css() {
       console.warn("[qqbot] workspace/watch 断开，5 秒后重连");
       try { es.close(); } catch (e) {}
       if (_wsEs === es) _wsEs = null;
-      setTimeout(connect, 5000);
+      if (!_wsRetryTimer && isManualOrderMode()) {
+        _wsRetryTimer = setTimeout(function () { _wsRetryTimer = null; connect(); }, 5000);
+      }
     };
   }
   try { window.addEventListener("storage", function () { connect(); }); } catch (e) {}
+  // 同标签页切「手动排序」时 storage 事件不会触发：轻量轮询检查状态变化（无变化时零请求）
+  try { setInterval(function () { if (!document.hidden) connect(); }, 3000); } catch (e) {}
   // ★ 手动测试钩子（F12 里可直接调，不用等 QQ 消息）：
   //     window.__qqbotReorderTest()            → 自己挑一个"最近有活动的非置顶会话"来排
   //     window.__qqbotReorderTest("<sessionId>") → 指定会话

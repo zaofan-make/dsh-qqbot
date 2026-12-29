@@ -6288,7 +6288,14 @@ export function ensureExtToolsGlobal(globalCtx: unknown): void {
       // ── 阶段 1：先写入局部 nextIndex，所有异步扫盘完成后再原子替换 extToolIndex（消除半空窗口）──
       const nextIndex = new Map<string, ExtToolEntry>();
       for (const inst of insts) {
-        const optIn = optInByRoot.get(inst.dataRoot) === true;
+        let optIn = optInByRoot.get(inst.dataRoot);
+        if (optIn === undefined) {
+          try {
+            const mp = join(inst.dataRoot, '.qqbot', 'ext-meta-tool.json');
+            optIn = existsSync(mp) && JSON.parse(readFileSync(mp, 'utf8'))?.globalExpose === true;
+          } catch { optIn = false; }
+          optInByRoot.set(inst.dataRoot, optIn);
+        }
         if (!optIn) { extGlobDiag('SKIP not-opted-in: ' + inst.tag); continue; }
         let loadRes: BoundedLoadResult;
         try {

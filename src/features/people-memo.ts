@@ -30,7 +30,7 @@ const LEDGER_CACHE_TTL_MS = 30_000;
  * 看起来像平台用户 ID（QQ 32位 hex、飞书 ou_/on_/oc_、TG/DC 8~24位数字 ID、Slack U/C 开头 ID 等），
  * 不当作人类昵称去跨文件匹配。纯 5~7 位短数字（如昵称 `37927`）不误判为平台 ID。
  */
-export const USER_ID_LIKE_RE = /^(?:[0-9A-Fa-f]{16,}|(?:ou|on|oc|u|c|tg|dc)_[0-9A-Za-z_-]{4,}|[UC][0-9A-Z]{8,}|\d{8,24})$/i;
+export const USER_ID_LIKE_RE = /^(?:[0-9A-Fa-f]{16,}|(?:ou|on|oc|u|c|tg|dc)_[0-9A-Za-z_-]{4,}|[UC](?=[0-9A-Z]*\d)[0-9A-Z]{8,}|\d{8,24})$/;
 
 export interface MemoResolveOptions {
   /** 发言人当前昵称或查询名（用于跨 appId 回查老小传） */
@@ -804,18 +804,18 @@ export function resolveMemoKey(
   const rawInput = stripMdExt(key);
   const sk = safeKey(rawInput);
 
-  // 1) 别名表优先（轻缓存，不触碰目录与台账）
+  // 1) 别名表优先（轻缓存，零目录扫描、零台账解析）
   if (sk && sk !== 'unknown') {
     const aliases = readMemoAliasesCached(dataRoot);
     const aliased = followAlias(aliases, sk);
     if (aliased && existsSync(memoPathOf(dataRoot, aliased))) {
-      return { resolvedKey: canonicalizeDiskKey(dataRoot, aliased), matchedBy: 'alias', exists: true };
+      return { resolvedKey: aliased, matchedBy: 'alias', exists: true };
     }
   }
 
-  // 2) 直接命中（不触碰台账）
+  // 2) 直接命中（零目录扫描、零台账解析）
   if (sk && sk !== 'unknown' && existsSync(memoPathOf(dataRoot, sk))) {
-    return { resolvedKey: canonicalizeDiskKey(dataRoot, sk), matchedBy: 'exact', exists: true };
+    return { resolvedKey: sk, matchedBy: 'exact', exists: true };
   }
 
   // 非 QQ 平台（如飞书/Telegram/Discord，调用方显式传 autoBind=false）传入平台用户 ID 时，
