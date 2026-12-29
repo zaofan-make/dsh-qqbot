@@ -13790,8 +13790,8 @@ function ensureV2Css() {
     };
   }
   try { window.addEventListener("storage", function () { connect(); }); } catch (e) {}
-  // 同标签页切「手动排序」时 storage 事件不会触发：轻量轮询检查状态变化（无变化时零请求）
-  try { setInterval(function () { if (!document.hidden) connect(); }, 3000); } catch (e) {}
+  // 同标签页切「手动排序」时 storage 事件不会触发：轻量轮询检查状态变化（不打断 5s 重连退避）
+  try { setInterval(function () { if (!document.hidden && (!isManualOrderMode() || !_wsRetryTimer)) connect(); }, 3000); } catch (e) {}
   // ★ 手动测试钩子（F12 里可直接调，不用等 QQ 消息）：
   //     window.__qqbotReorderTest()            → 自己挑一个"最近有活动的非置顶会话"来排
   //     window.__qqbotReorderTest("<sessionId>") → 指定会话

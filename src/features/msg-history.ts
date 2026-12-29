@@ -746,12 +746,15 @@ function evictDayCache(keep: string): void {
   }
 }
 
+const pruningRoots = new Set<string>();
+
 /** 异步化旧历史目录清理，避免每 200 条消息在热路径同步递归 readdirSync + statSync，并保留过期会话目录及 downloadlink 清理 */
 async function pruneOldAsync(dataRoot?: string): Promise<void> {
+  const root = historyRootOf(dataRoot);
+  if (!root || pruningRoots.has(root)) return;
+  pruningRoots.add(root);
   try {
     const fsp = await import('node:fs/promises');
-    const root = historyRootOf(dataRoot);
-    if (!root) return;
     const cutoff = dayOf(Date.now() - KEEP_DAYS * 86400000);
     let peerDirs: string[];
     try { peerDirs = await fsp.readdir(root); } catch { return; }
@@ -790,9 +793,11 @@ async function pruneOldAsync(dataRoot?: string): Promise<void> {
         // ★ 原子隔离：同步复核 + 同步重命名到隔离目录 + 同步失效原路径状态（期间无 await），
         //   彻底阻断异步 rm 期间并发 appendMsgHistory 写入待删目录；随后再异步删除隔离目录。
         const dirPrefix = pdir.endsWith('\\') || pdir.endsWith('/') ? pdir : pdir + sep;
-        let stillActive = false;
-        for (const k of dayCache.keys()) {
-          if (k === pdir || k.startsWith(dirPrefix)) { stillActive = true; break; }
+        let stillActive = hasActiveStream(join(pdir, `${dayOf(Date.now())}.jsonl`));
+        if (!stillActive) {
+          for (const k of dayCache.keys()) {
+            if (k === pdir || k.startsWith(dirPrefix)) { stillActive = true; break; }
+          }
         }
         if (!stillActive) {
           try {
@@ -829,7 +834,9 @@ async function pruneOldAsync(dataRoot?: string): Promise<void> {
         }
       }
     }
-  } catch { /* ignore */ }
+  } catch { /* ignore */ } finally {
+    pruningRoots.delete(root);
+  }
 }
 
 /**

@@ -110,7 +110,7 @@ export class PrefsStore {
   private diskSig(): string {
     try {
       const st = statSync(this.prefsPath);
-      return `${st.mtimeMs}:${st.size}:${st.ctimeMs}`;
+      return `${st.mtimeMs}:${st.size}:${st.ctimeMs}:${st.ino}`;
     } catch {
       return '';
     }

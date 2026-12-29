@@ -6306,8 +6306,21 @@ export function ensureExtToolsGlobal(globalCtx: unknown): void {
         if (optIn === undefined) {
           try {
             const mp = join(inst.dataRoot, '.qqbot', 'ext-meta-tool.json');
-            optIn = existsSync(mp) && JSON.parse(readFileSync(mp, 'utf8'))?.globalExpose === true;
-          } catch { optIn = false; }
+            const o = existsSync(mp) ? (JSON.parse(readFileSync(mp, 'utf8')) as { on?: unknown }) : undefined;
+            if (typeof o?.on === 'boolean') optIn = o.on;
+          } catch { /* ignore */ }
+          if (optIn === undefined) {
+            try {
+              for (const m of managersOf()) {
+                const mm = m as unknown as { dataRoot?: string; config?: { extMetaTool?: boolean } };
+                if (String(mm.dataRoot ?? '').trim() === inst.dataRoot) {
+                  optIn = mm.config?.extMetaTool === true;
+                  break;
+                }
+              }
+            } catch { /* ignore */ }
+          }
+          optIn = optIn === true;
           optInByRoot.set(inst.dataRoot, optIn);
         }
         if (!optIn) { extGlobDiag('SKIP not-opted-in: ' + inst.tag); continue; }
