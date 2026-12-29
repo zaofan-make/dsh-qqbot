@@ -6618,4 +6618,13 @@ getAll(scope) {
    - **B2（链接导出）**：引入有界缓存 `linkSeqCache`（按 `resolve(dir)|day` 缓存下一序号，上限 256）与 `writeFileSync(..., { flag: 'wx' })` 独占创建：遇 `EEXIST` 有界重扫递增校准、遇 `ENOENT` 失效 `forgetDirTree` 并重建目录重试、非冲突错误绝不覆盖已有文件；过期清理按 `linkPruneState`（首次 / 跨日 / 超 6 小时）节流并合并为**单次 `readdirSync`** 同时清过期 `.txt` 与孤儿 `-dl.mjs`（同日 500 条链接消息由 1,500 次同步扫盘降至 **2 次**）；`pruneOld`/`pruneOldAsync` 删除会话目录时联动 `forgetLinkDirTree`。
    - **B1（热缓存封顶与冷热一致）**：`appendMsgHistory` 增量追加超 `MAX_READ_LINES`（5000）时从尾部 `pop()` 淘汰旧行，由 `removeRowFromDayIndex()` 按对象引用精确摘除 `byMd5` / `byNx` 中对应行，仅最后一条消失才删键并从 `sorted` 二分移除（同文/同图新行零误伤、零悬空引用，磁盘 7 天文件不截断）；冷读 `readDayRows` 改为倒序按有效记录数满 5000 即停（消除尾换行只读 4999 条与坏行占名额问题）；`readMsgHistory` 与 `findSenderByQuote` 放行 `!existsSync(f) && dayCache.has(f)`，保证未落盘新消息立即可见。
 
+### 62. 重启恢复 QQ 会话时尊重会话自身模型，阻断全局默认模型串台覆写（PR #181，v2.1.6，2026-12-29）
+
+- **现象与根因**：在 DSH Web 端任意其他会话切换模型时，宿主 `dsh-api-session-controller` 会同步调用 `agentDefaultModel.saveSelection(selected)` 更新全局默认模型。重启 `dsh` 后，`SessionManager.getOrCreate()` 的 `resume` 分支（`src/session/session-manager.ts`）在调用 `agents.resume()` 之后原本无条件执行 `this.applyModelRoute(agent, resumeRoute ?? route, 'resume-effort')`；对于未在 `model-prefs.json` 写入 QQ `/bot-model` 显式 override 的会话，`getResumeRoute()` 会一路兜底读取全局 `agentDefaultModel.currentSelection()`，导致 `agent.model.select()` 直接覆盖宿主刚从会话历史（`projections.modelSelection`）恢复出的原模型，并向会话追加一条错误的 `model/selection` 事件。
+- **修复方案与宿主契约边界**：
+  - 抽取 `readAgentModelRoute(agent)` 统一优先读取 `agent.model.current()`、旧宿主回退 `agent.options`（同时复用于 `getEffectiveModel()` 并保留旧宿主 `reasoningEffort`）；
+  - `resume` 分支与 `live` 分支对齐：仅在 `this.modelResolver.hasOverride(key, sessionId)` 为真时执行 `applyModelRoute(..., 'resume-override')`，或在恢复后 `readAgentModelRoute(agent)` 为空（空档/旧宿主未带模型）时执行 `resume-fallback` 兜底；
+  - **为什么无 override 且 `restoredModel` 存在时不强行补 `reasoningEffort`**：核对 DSH 0.4.0 `@deepseek-ai/dsh-agent` 源码可知，`selectionOfHeader` 在使用适配器默认思考档位（`adapterDefaults?.reasoningEffort === true`）时本身就将 `recordedSelection.reasoningEffort` 存为 `undefined`；若插件在 `resume` 时对 `effort === undefined` 强调 `select()` 补固定档位，反而会破坏宿主默认思考策略并在每次重启写入多余 `model/selection`。
+
+
 
