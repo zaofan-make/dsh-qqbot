@@ -6593,3 +6593,29 @@ getAll(scope) {
    - 移除 `src/channel-tools.ts` 废弃上下文工具注册、`settings-host.js` / `client/qqbot-settings.js` 死路由与死组件、`package.json` 重复 `peerDependencies`，修复 `voice-convert.mjs` 的 `Uint8Array` `latin1` 解码；`src/shared/utils.ts` 拆分 `PLUGIN_VERSION_RAW` 与 `PLUGIN_VERSION`，保证 `/version` 在 `package.json` 异常时仍保留 `unknown` 回退而真实 `0.0.0` 如实显示。
    - **排障备忘（`applyThreadMeta` 切勿按 `platform !== 'qq'` 跳过 `lookupKnownThreadParent`）**：`SessionManager` 在部分测试或官方 IM 恢复场景下未传 `platform` 默认落为 `'qq'`，而 `loadKnownThreadParents()` 本身已具备 `(mtimeMs, size)` 缓存，保持无条件回退台账即可兼顾兼容与性能。
 
+### 61. 群管理批量撤回与禁言防误伤、跨午夜/夏令时历史查询、Dock 历史读取与链接/热缓存治理（PR #180，v2.1.5，2026-12-29）
+
+1. **批量撤回与联动禁言安全重构 + 候选引用机制（A1 + A3，`src/channel-tools.ts`）**：
+   - **原缺陷**：① `group_recall_batch` 关键词分支漏传 `withinMs: 120_000` 导致选中 3 小时前旧消息；② 空 `msg_ids` 且无 `keyword`/`kind` 时默认全选；③ 显式 `msg_ids` 在截断至 20 之前就计算 `picked`，第 21+ 条对应作者仍可能被禁言；④ 禁言名单直接取自 `picked` 而非撤回成功项（全失败仍禁言且显示 `✅`）；⑤ `group_msg_search` 描述 2 分钟、输出写 2 小时、实际查 7 天，且返回 16 字符截断 ID 无法区分同前缀消息并可能暴露原始 openid。
+   - **设计原理与关键踩坑**：
+     - 统一常量 `RECALL_WINDOW_MS = 120_000`、`RECALL_SEARCH_DEFAULT_LIMIT = 20`、`RECALL_SEARCH_MAX_LIMIT = 50`、`RECALL_BATCH_MAX = 20`；
+     - **选人 / 预览 / 执行严格分离**：单次请求只生成一份候选；显式 `msg_ids` 去空、去重、保序、**先截断 20 再关联同群台账作者**；执行逐条记录 `ok` / `fail` / `unknown`（异常捕获记 `unknown`），仅 `r.ok === true` 的合法 32 位非机器人发送者进入去重禁言名单；0 成功不展示 `✅`；
+     - **进程级共享短期候选引用（`rc_...`）**：`group_msg_search` 不再暴露原始 `msg_id` 或完整 `openid`，改发绑定 `(dataRoot, gid)`、5 分钟 TTL、上限 500 条的短期不透明引用 `ref=rc_...`，由 `group_recall_batch` 精确解析（失效或跨群直接拒执、绝不按截断前缀猜 ID）；
+     - **踩坑 1（单工具热重挂 + `?hot=` 热刷）**：引用表最初放在 `apply()` 局部变量（后移至模块顶层），但开关单个工具或 `hotReloadChannelTools` 以 `?hot=` 动态导入新模块实例时，旧 `group_msg_search` 与新 `group_recall_batch` 会各自持有不同 `Map`。必须挂在 `globalThis[Symbol.for('im-qqbot.recallRefStore')]` 上，与同文件 disposer 存储保持同款跨实例共享模式；
+     - **踩坑 2（非 UTC+8 宿主机禁言时区错位与 `Infinity` 边界）**：`ex.getFullYear()/getHours()` 拼 `+08:00` 在非东八区机器上会偏移数小时；统一改用 `new Date(Date.now() + secs * 1000 + 8 * 3600_000)` + `getUTC*` 固定换算 `+08:00`，并对 `mute_seconds` 校验 `Number.isFinite` 与 30 天上限（`30 * 86_400`）；`formatSenderLabel` 同步拦截 `nick === sid` 避免外部平台 ID（如 `ou_xxx`）透出。
+
+2. **跨午夜 / 跨月 / 跨年 / 夏令时本地日历步进（A2，`src/features/msg-history.ts`）**：
+   - **原缺陷**：`readMsgHistory` 与 `findSenderByQuote` 按 `d.getTime() - 86_400_000` 递减日期，在 `00:00:30` 查 2 分钟窗口时第一步就跳过昨日文件；在春季夏令时（23 小时日长）`00:30` 回溯 168h 时更是横跨 9 个本地日历日（如 `America/New_York` `2026-03-09 00:30 EDT` → `2026-03-01 23:30 EST`），8 天上限会漏掉最老一天。
+   - **方案与踩坑**：改用 `localCalendarDateOf` + `setDate(d.getDate() - 1)` 按本地日历步进，循环上限放宽至 `KEEP_DAYS + 1`（覆盖 9 个日历日）；`pruneOld`/`pruneOldAsync` 的过期截止日同步取 `[shiftLocalDay(now, -KEEP_DAYS), dayOf(now - KEEP_DAYS * 86_400_000)].sort()[0]`，避免夏令时凌晨把仍在 168h 窗口内的最老文件提前清掉；单测在 `try/finally` 中显式设置 `process.env.TZ = 'America/New_York'` 并断言 `oldestDay === '2026-03-01'` 确保不退化。
+
+3. **Dock 扩展历史接口对齐与严格读盘错误穿透（A4，`settings-host.js` + `src/features/msg-history.ts`）**：
+   - **原缺陷**：`/api/qqbot-settings/dock-data?what=history` 仍按旧目录 `<scope>/<peerId>` 与 `<peerId>` 查找，对现行 `<scope>_<safeId(peerId)>` 目录一律返回空数组；且 `readDayRows` 会吞掉真实读盘异常并缓存为 `dirty` 空数组。
+   - **方案与踩坑**：
+     - 现行目录存在时调用 `readMsgHistory(scope, peerId, { limit, strict: true }, dataRoot)`，先 `.slice(0, limit)` 再 `.reverse()` 输出旧→新，投影剥离内部字段 `_nx`；仅当现行目录不存在时，按带路径穿越防护（`resolve(d).startsWith(baseAbs + sep)`）的旧目录列表顺序回退，且仅在 `rows.length > 0` 时 `break`（空旧目录 `group/<peer>` 不阻断后续 `<peer>` 回退）；
+     - **`strict` 模式三大避坑**：① `readDayRows` 遇 `ENOENT` 不再往 `dayCache` 塞 `dirty` 空缓存，遇非 `ENOENT` 真实读错（`EISDIR`/`EACCES`/`ENOTDIR`）绝不写缓存且在 `strict: true` 原样抛出；② Windows NTFS 下对「把目录替成普通文件后拼子路径」的 `readFileSync` 会报 `ENOENT` 而非 Linux 的 `ENOTDIR`，因此 `readMsgHistory` 在 `strict: true` 下必须前置 `statSync(dir)` 校验 `!st.isDirectory()` 显式抛 `ENOTDIR`，并在循环中跳过 `existsSync(f)` 门禁直达 `readDayRows`；③ `appendMsgHistory` 冷启未落盘路径须改用 `try { readDayRows(fp, true, true) } catch { loadFailed = true }`，仅在确认 `ENOENT`（`!loadFailed`）时建 `dirty` 空缓存，避免只写权限文件读失败后建出残缺 `dirty` 缓存永久掩盖磁盘旧记录。
+
+4. **高频链接导出去平方扫盘 & 单日热缓存 5000 条封顶（B2 + B1，`src/features/msg-history.ts`）**：
+   - **B2（链接导出）**：引入有界缓存 `linkSeqCache`（按 `resolve(dir)|day` 缓存下一序号，上限 256）与 `writeFileSync(..., { flag: 'wx' })` 独占创建：遇 `EEXIST` 有界重扫递增校准、遇 `ENOENT` 失效 `forgetDirTree` 并重建目录重试、非冲突错误绝不覆盖已有文件；过期清理按 `linkPruneState`（首次 / 跨日 / 超 6 小时）节流并合并为**单次 `readdirSync`** 同时清过期 `.txt` 与孤儿 `-dl.mjs`（同日 500 条链接消息由 1,500 次同步扫盘降至 **2 次**）；`pruneOld`/`pruneOldAsync` 删除会话目录时联动 `forgetLinkDirTree`。
+   - **B1（热缓存封顶与冷热一致）**：`appendMsgHistory` 增量追加超 `MAX_READ_LINES`（5000）时从尾部 `pop()` 淘汰旧行，由 `removeRowFromDayIndex()` 按对象引用精确摘除 `byMd5` / `byNx` 中对应行，仅最后一条消失才删键并从 `sorted` 二分移除（同文/同图新行零误伤、零悬空引用，磁盘 7 天文件不截断）；冷读 `readDayRows` 改为倒序按有效记录数满 5000 即停（消除尾换行只读 4999 条与坏行占名额问题）；`readMsgHistory` 与 `findSenderByQuote` 放行 `!existsSync(f) && dayCache.has(f)`，保证未落盘新消息立即可见。
+
+
