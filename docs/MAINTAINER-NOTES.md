@@ -6626,5 +6626,23 @@ getAll(scope) {
   - `resume` 分支与 `live` 分支对齐：仅在 `this.modelResolver.hasOverride(key, sessionId)` 为真时执行 `applyModelRoute(..., 'resume-override')`，或在恢复后 `readAgentModelRoute(agent)` 为空（空档/旧宿主未带模型）时执行 `resume-fallback` 兜底；
   - **为什么无 override 且 `restoredModel` 存在时不强行补 `reasoningEffort`**：核对 DSH 0.4.0 `@deepseek-ai/dsh-agent` 源码可知，`selectionOfHeader` 在使用适配器默认思考档位（`adapterDefaults?.reasoningEffort === true`）时本身就将 `recordedSelection.reasoningEffort` 存为 `undefined`；若插件在 `resume` 时对 `effort === undefined` 强调 `select()` 补固定档位，反而会破坏宿主默认思考策略并在每次重启写入多余 `model/selection`。
 
+### 63. 全面适配 DSH `v0.4.1-alpha.1`：`agentPresets.select` 与 Cordis 0.4.1 `ctx.use()` / `fiber.isDisposed`（PR #182，v2.1.7，2026-12-30）
+
+1. **宿主破坏性更新审计结果（17 份 `docs/upgrade-guide/v0.4.1-alpha.1/*`）**：
+   - `dsh-qqbot` 实际命中 **2 项**：① `ctx.agentPresets.recompose(agent.ctx, id)` 被移除，改为 `ctx.agentPresets.select(agent, id)`；② Cordis 上游升级，弃用 `ctx.plugin()` → `ctx.use()`、`fiber.uid`/`disposed` → `fiber.id`/`fiber.isDisposed`，且 `ctx.use()` 返回 `Fiber & PromiseLike<Fiber>`（`wrapped = Object.create(fiber)` + `wrapped.then = () => fiber.await().then(...)`）。
+   - 其余 15 项（`CordisError` → `FiberError`、`fiber.signal`、`ctx.bail()`/`serial()`、`deepseekAccount`、`writeText`/`writeBytes`、`IWorkspaces`、`SOURCE_DISPOSAL_FAILED` 等）经全仓核查均未触及；`package.json` 的 `engines.dsh: ">=0.4.0-alpha.1"` 因 DSH `app-boot` 预发布版本参与匹配，无需改动。
+
+2. **预设切换兼容 `agentPresets.select(agent, id)` 与并发态治理（`src/session/types.ts`、`src/session/session-manager.ts`、`src/commands/session.ts`、`src/features/preset-switcher.ts`）**：
+   - `switchPreset()` 优先调用 `presets.select(agent, presetId)`（同时采纳返回值 `string` 或 `{ id }` 作为规范 `appliedPresetId` 同步写入 `record.agentPreset`、`modelResolver.setSessionPreset` 和 `lockSlimSession`），旧版 0.4.0 宿主平滑回退 `presets.recompose(agentCtx, presetId)`（仅 `recompose` 分支强制要求 `agent.ctx`）；
+   - 按 DSH `RemoteError` 契约**结构化读取 `err.code` / `err.cause?.code`**（绝不用 `instanceof`），区分 `'locked'`（`agent-preset/locked`：已有回合在跑或已在已记录预设下开过回合）与 `'no-preset'`（`agent-preset/not-found`），消费端对 `'locked'` 明确提示使用 `/new <id>`；
+   - **并发 `/new` 写回保护**：在 `await hasPreset(presetId)` 之后重取当前 `record` 并快照 `origAgent` / `origSessionId`，`await select/recompose` 返回后校验 `sessions.get(key) === record && record.agent === origAgent && record.sessionId === origSessionId`，不匹配则放弃写回并返回独立状态 `'stale'`（不污染新会话）；`refreshToolSlim(agentCtx)` 补独立 `try/catch` 隔离，避免宿主 `select` 已成功后因 slim 异常造成状态分裂。
+
+3. **Telegram 托管器兼容 Cordis 0.4.1 生命周期与防死锁清理（`src/im-bridge/telegram-host.ts`、`src/index.ts`）**：
+   - 新增 `mountCordisPlugin()`（优先 `ctx.use()`、旧版回退 `ctx.plugin()`）、`isCordisFiberDisposed()`（兼容 `isDisposed || disposed`）、`extractCordisFiber()` 与有界清理 `disposeFiberHandlesBounded(handles, timeoutMs)`（按引用及 `dispose` 函数双去重，避免 `Object.create(fiber)` 包装与原 `fiber` 重复释放）；
+   - **关键踩坑 1（Cordis 4.x `fiber.dispose()` 挂起死锁）**：Cordis `fiber.dispose()` 内部 `while (this.inertia) await this.inertia` 会等待卡死的初始化；在 `ensureRootTelegramStore` 与 `mountManagedTelegramBot` 的失败清理路径上若无上限 `await fork.dispose()`，会永久吞掉初始化超时、锁死 `st.readyPromise` 或 `withSatoriLock(satoriId)`。改为有界等待（2s），未完成时登记到 `st.pendingCleanup` / `pendingBotCleanups` 后台继续收敛并立刻释放外层锁抛出原错；
+   - **关键踩坑 2（`pendingCleanup` 顺序、循环重读、未解析 Promise 与就绪超时区分）**：① `ensureRootTelegramStore` 必须在检查 `root.get('telegram-store')` **之前**用共享期限 `while (st.pendingCleanup)` 循环等待清理结束（防旧卡死挂载短暂注册被误判为 `st.external = true`，以及防迟到补清替换清理链被漏等）；② 挂载返回普通 `Promise<Fiber>` 且超时时尚未解析时，必须将「等待 Promise 解析 → 清理迟到 Fiber」一并纳入 `pendingCleanup`（并用 `storeLateCleanupTracked` / `forkLateCleanupTracked` 隔离微任务交错与链循环）；③ `mountManagedTelegramBot` 的 `Promise.race` 显式区分 `'settled'` 与 `'timeout'`，超时必设 `initFailed = true` 进入清理，绝不因 `constructed=true` 误放行；④ `src/index.ts` 扩展自动重试正则覆盖 `清理尚未完成|已拒绝并发重挂`，并统一错误文案带 `已中止本次重挂载`，使旧清理完成后账号自动恢复上线。
+
+
+
 
 
