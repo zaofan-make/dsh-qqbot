@@ -158,7 +158,7 @@ describe('DSH 0.4.1+ agentPresets.select 兼容与锁定态提示', () => {
         .modelResolver.setSessionPreset(key, 'cat');
 
       releaseSelect('whale');
-      expect(await pendingSwitch).toBe('recompose-failed');
+      expect(await pendingSwitch).toBe('stale');
       // 新会话预设与持久化记录均未被旧 switchPreset 覆写
       expect(rec.agentPreset).toBe('cat');
       const persisted = (

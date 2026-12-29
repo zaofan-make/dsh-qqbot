@@ -93,6 +93,7 @@ export type PresetSwitchResult =
   | 'no-session'
   | 'no-preset'
   | 'locked'
+  | 'stale'
   | 'recompose-failed';
 
 /** agent-presets 服务接口（可选，部署中可能没有） */

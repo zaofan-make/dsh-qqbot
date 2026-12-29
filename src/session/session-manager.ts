@@ -1098,14 +1098,15 @@ export class SessionManager {
    * 切换当前会话预设：
    *   - DSH 0.4.1+：优先调 `agentPresets.select(agent, id)`（串行校验锁定态并自动写 `agent-preset/selected`；
    *     会话已有回合在跑或已在已记录预设下启动过时抛出 `agent-preset/locked` → 返回 `'locked'`）；
-   *   - DSH 0.4.0 及更早版本：向下兼容回退 `agentPresets.recompose(agent.ctx, id)`。
-   * @returns 'ok' | 'no-session' | 'no-preset' | 'locked' | 'recompose-failed'
+   *   - DSH 0.4.0 及更早版本：向下兼容回退 `agentPresets.recompose(agent.ctx, id)`；
+   *   - 等待期间若当前会话已被 `/new` 等操作替换，返回 `'stale'` 且绝不写回旧预设。
+   * @returns 'ok' | 'no-session' | 'no-preset' | 'locked' | 'stale' | 'recompose-failed'
    */
   async switchPreset(
     scope: ChatScope,
     peerId: string,
     presetId: string,
-  ): Promise<'ok' | 'no-session' | 'no-preset' | 'locked' | 'recompose-failed'> {
+  ): Promise<'ok' | 'no-session' | 'no-preset' | 'locked' | 'stale' | 'recompose-failed'> {
     const key = this.sessionKey(scope, peerId);
     if (!this.sessions.has(key)) return 'no-session';
     if (!(await this.hasPreset(presetId))) return 'no-preset';
@@ -1144,7 +1145,7 @@ export class SessionManager {
       // 并发防写回：等待 select/recompose 期间若用户执行了 /new 换代，绝不把旧切换写回新会话
       if (this.sessions.get(key) !== record || record.agent !== origAgent || record.sessionId !== origSessionId) {
         this.logger.warn(`switchPreset stale(after-apply): key=${key} 会话已在切换期间重建，放弃写回旧预设`);
-        return 'recompose-failed';
+        return 'stale';
       }
       // ★ 复审修（CodeRabbit Major）：切换预设后必须刷新 slim ——
       //   own 层不受新预设 restrict 过滤：不拆旧包装会绕过「新预设禁用 read」；

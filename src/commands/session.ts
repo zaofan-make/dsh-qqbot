@@ -268,6 +268,9 @@ export function presetSwitchCommand({ manager, config }: CommandDeps): SlashComm
       if (r === 'locked') {
         return `⚠️ 当前会话已开始对话，宿主已锁定人格不可原地热切；请发 \`/new ${hit.id}\` 以「${hit.name || hit.id}」开新会话！`;
       }
+      if (r === 'stale') {
+        return 'ℹ️ 切换期间当前会话已更替（如触发了 /new），已放弃旧会话人格写回，不影响新会话当前人格。';
+      }
       return `⚠️ 热切换失败（宿主预设切换接口不可用或失败），可发 \`/new ${hit.id}\` 开新档`;
     },
   };

@@ -621,8 +621,8 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
         gatewayStarted = false;
         lastStartError = err instanceof Error ? err.message : String(err);
         logger.warn?.(`实例 ${ns}: 官方 IM 实例启动失败: ${lastStartError}`);
-        // 旧账号卸载 lingering 时接管会被拒；等后台补清完成后自动重试接管（有限次数）
-        if (/已拒绝重复挂载|仍在退出中|已中止本次重挂载|已拒绝重复/.test(lastStartError)) {
+        // 旧账号卸载 lingering 或上次失败清理未收敛时接管会被拒；等后台补清完成后自动重试接管（有限次数）
+        if (/已拒绝重复挂载|仍在退出中|已中止本次重挂载|已拒绝重复|清理尚未完成|已拒绝并发重挂/.test(lastStartError)) {
           scheduleOfficialRetry();
         }
       }

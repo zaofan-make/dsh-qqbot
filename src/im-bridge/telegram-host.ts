@@ -521,21 +521,23 @@ export async function ensureRootTelegramStore(
     once?: (event: string, fn: (...args: unknown[]) => void) => (() => void) | unknown;
   };
   const st = getRootStoreState(root as unknown as object);
-  // 必须在检查 root.get('telegram-store') 之前先处理上次失败残留的 pendingCleanup：
+  // 必须在检查 root.get('telegram-store') 之前先处理上次失败残留的 pendingCleanup（循环重读防迟到链替换）：
   // 防止旧卡死挂载刚刚完成注册的瞬间被误判为外部常驻实例，紧接着又被后台 dispose() 拆掉。
-  if (st.pendingCleanup) {
+  const cleanDeadline = Date.now() + cleanupTimeoutMs;
+  while (st.pendingCleanup) {
+    const pending = st.pendingCleanup;
     let cleanTimer: ReturnType<typeof setTimeout> | undefined;
     const cleanDone = await Promise.race([
-      st.pendingCleanup.then(() => true),
+      pending.then(() => true),
       new Promise<boolean>((resolve) => {
-        cleanTimer = setTimeout(() => resolve(false), Math.max(0, cleanupTimeoutMs));
+        cleanTimer = setTimeout(() => resolve(false), Math.max(0, cleanDeadline - Date.now()));
         cleanTimer.unref?.();
       }),
     ]).finally(() => {
       if (cleanTimer) clearTimeout(cleanTimer);
     });
     if (!cleanDone) {
-      throw new Error('上一次 telegram-store 挂载失败后的清理尚未完成，已拒绝并发重挂，请稍后重试');
+      throw new Error('已中止本次重挂载：上一次 telegram-store 挂载失败后的清理尚未完成，请稍后重试');
     }
   }
   if (rootAny.get?.('telegram-store')) {
@@ -552,6 +554,9 @@ export async function ensureRootTelegramStore(
     let rawFork: CordisFiberLike | undefined;
     let resolvedFork: CordisFiberLike | undefined;
     let cancelled = false;
+    let storeThenableSettled = true;
+    let storeLateCleanupTracked = false;
+    let storeLateCleanupPromise: Promise<void> | undefined;
     try {
       const storePlugin = await loadStorePlugin();
       if (rootAny.get?.('telegram-store')) {
@@ -568,23 +573,29 @@ export async function ensureRootTelegramStore(
       let storeInitErr: unknown;
       const storeThenable = fiberReadyThenable(rawFork);
       if (storeThenable) {
-        Promise.resolve(storeThenable).then(
-          (val) => {
+        storeThenableSettled = false;
+        storeLateCleanupPromise = Promise.resolve(storeThenable).then(
+          async (val) => {
+            storeThenableSettled = true;
             const rf = extractCordisFiber(val);
             if (rf) {
               resolvedFork = rf;
               if (cancelled && typeof rf.dispose === 'function' && rf.dispose !== rawFork?.dispose) {
                 // Promise 在失败/超时清理之后才解析出尚未清理的 Fiber：立刻补清
                 const late = disposeFiberHandlesBounded([rf], cleanupTimeoutMs);
-                const prevCleanup = st.pendingCleanup;
-                const combined = (prevCleanup ? prevCleanup.then(() => late.done) : late.done).finally(() => {
-                  if (st.pendingCleanup === combined) st.pendingCleanup = undefined;
-                });
-                st.pendingCleanup = combined;
+                if (!storeLateCleanupTracked) {
+                  const prevCleanup = st.pendingCleanup;
+                  const combined = (prevCleanup ? prevCleanup.then(() => late.done) : late.done).finally(() => {
+                    if (st.pendingCleanup === combined) st.pendingCleanup = undefined;
+                  });
+                  st.pendingCleanup = combined;
+                }
+                await late.done;
               }
             }
           },
           (err) => {
+            storeThenableSettled = true;
             storeInitFailed = true;
             storeInitErr = err;
           },
@@ -616,10 +627,15 @@ export async function ensureRootTelegramStore(
       cancelled = true;
       const { settled, done } = disposeFiberHandlesBounded([resolvedFork, rawFork], cleanupTimeoutMs);
       const finished = await settled;
-      if (!finished) {
-        // 清理未在期限内完成：挂上后台 pendingCleanup，阻止清理完成前并发重挂，同时释放 readyPromise 避免死锁
+      // 若 dispose() 未在期限内结束，或原始 Promise<Fiber> 仍未解析（未来可能迟到吐出 Fiber），
+      // 一并纳入 st.pendingCleanup，确保真正清理完成前阻止同一 store 并发重挂。
+      if (!finished || !storeThenableSettled) {
+        storeLateCleanupTracked = !storeThenableSettled && Boolean(storeLateCleanupPromise);
+        const pendingWork = storeLateCleanupTracked
+          ? Promise.all([done, storeLateCleanupPromise!]).then(() => undefined)
+          : done;
         const prevCleanup = st.pendingCleanup;
-        const tracked = (prevCleanup ? prevCleanup.then(() => done) : done).finally(() => {
+        const tracked = (prevCleanup ? prevCleanup.then(() => pendingWork) : pendingWork).finally(() => {
           if (st.pendingCleanup === tracked) st.pendingCleanup = undefined;
         });
         st.pendingCleanup = tracked;
@@ -691,20 +707,21 @@ export async function mountManagedTelegramBot(
 
   return await withSatoriLock(satoriId, async () => {
     const pendingCleanups = getPendingBotCleanups(root as unknown as object);
-    const pendingCleanup = pendingCleanups.get(satoriId);
-    if (pendingCleanup) {
+    const botCleanDeadline = Date.now() + 500;
+    while (pendingCleanups.get(satoriId)) {
+      const pendingCleanup = pendingCleanups.get(satoriId)!;
       let cleanTimer: ReturnType<typeof setTimeout> | undefined;
       const cleanDone = await Promise.race([
         pendingCleanup.then(() => true),
         new Promise<boolean>((resolve) => {
-          cleanTimer = setTimeout(() => resolve(false), 500);
+          cleanTimer = setTimeout(() => resolve(false), Math.max(0, botCleanDeadline - Date.now()));
           cleanTimer.unref?.();
         }),
       ]).finally(() => {
         if (cleanTimer) clearTimeout(cleanTimer);
       });
-      if (!cleanDone && pendingCleanups.get(satoriId)) {
-        throw new Error(`上一次托管实例 ${satoriId} 的失败清理尚未完成，已拒绝并发重挂，请稍后重试`);
+      if (!cleanDone) {
+        throw new Error(`已中止本次重挂载：上一次托管实例 ${satoriId} 的失败清理尚未完成，请稍后重试`);
       }
     }
 
@@ -869,34 +886,52 @@ export async function mountManagedTelegramBot(
     );
     let resolvedFork: CordisFiberLike | undefined;
     let mountAborted = false;
+    let forkReadySettled = true;
+    let forkLateCleanupTracked = false;
+    let forkLateCleanupPromise: Promise<void> | undefined;
     const activeFork = (): CordisFiberLike | undefined => resolvedFork ?? rawFork;
     const waitDeadline = Date.now() + 5000;
     const forkReady = fiberReadyThenable(rawFork);
     if (forkReady) {
-      const readyPromise = Promise.resolve(forkReady).then((val) => {
-        const rf = extractCordisFiber(val);
-        if (rf) {
-          resolvedFork = rf;
-          if (mountAborted && typeof rf.dispose === 'function' && rf.dispose !== rawFork?.dispose) {
-            // Promise 在失败/超时清理之后才解析出尚未清理的 Fiber：立刻补清并登记后台清理
-            const late = disposeFiberHandlesBounded([rf], 2000);
-            trackPendingBotCleanup(root as unknown as object, satoriId, late.done);
+      forkReadySettled = false;
+      const readyPromise = Promise.resolve(forkReady).then(
+        async (val) => {
+          forkReadySettled = true;
+          const rf = extractCordisFiber(val);
+          if (rf) {
+            resolvedFork = rf;
+            if (mountAborted && typeof rf.dispose === 'function' && rf.dispose !== rawFork?.dispose) {
+              // Promise 在失败/超时清理之后才解析出尚未清理的 Fiber：立刻补清并登记后台清理
+              const late = disposeFiberHandlesBounded([rf], 2000);
+              if (!forkLateCleanupTracked) {
+                trackPendingBotCleanup(root as unknown as object, satoriId, late.done);
+              }
+              await late.done;
+            }
           }
-        }
-      });
+        },
+        (err) => {
+          forkReadySettled = true;
+          if (!initFailed) {
+            initFailed = true;
+            initError = err;
+          }
+        },
+      );
+      forkLateCleanupPromise = readyPromise;
       let waitTimer: ReturnType<typeof setTimeout> | undefined;
       try {
-        await Promise.race([
-          readyPromise,
-          new Promise<void>((resolve) => {
-            waitTimer = setTimeout(resolve, Math.max(0, waitDeadline - Date.now()));
+        const outcome = await Promise.race([
+          readyPromise.then(() => 'settled' as const),
+          new Promise<'timeout'>((resolve) => {
+            waitTimer = setTimeout(() => resolve('timeout'), Math.max(0, waitDeadline - Date.now()));
             waitTimer.unref?.();
           }),
         ]);
-      } catch (err) {
-        if (!initFailed) {
+        // 明确区分「就绪 Promise 真正完成」与「等待超时」：超时绝不能仅凭 constructed=true 放行
+        if (outcome === 'timeout' && !forkReadySettled && !initFailed) {
           initFailed = true;
-          initError = err;
+          initError = new Error(`挂载官方 Telegram 适配器 ${satoriId} 等待就绪超时`);
         }
       } finally {
         if (waitTimer) clearTimeout(waitTimer);
@@ -908,20 +943,24 @@ export async function mountManagedTelegramBot(
         await new Promise((r) => setTimeout(r, 40));
       }
     }
-    if (initFailed) {
+    const finalizeFailedMount = async (): Promise<void> => {
       mountAborted = true;
       const { settled, done } = disposeFiberHandlesBounded([resolvedFork, rawFork], 2000);
-      if (!(await settled)) {
-        trackPendingBotCleanup(root as unknown as object, satoriId, done);
+      const finished = await settled;
+      if (!finished || !forkReadySettled) {
+        forkLateCleanupTracked = !forkReadySettled && Boolean(forkLateCleanupPromise);
+        const pendingWork = forkLateCleanupTracked
+          ? Promise.all([done, forkLateCleanupPromise!]).then(() => undefined)
+          : done;
+        trackPendingBotCleanup(root as unknown as object, satoriId, pendingWork);
       }
+    };
+    if (initFailed) {
+      await finalizeFailedMount();
       throw initError instanceof Error ? initError : new Error(String(initError || `挂载官方 Telegram 适配器 ${satoriId} 失败`));
     }
     if (isCordisFiberDisposed(activeFork()) || (!constructed && !hasLiveBotWithSatoriId(root, satoriId))) {
-      mountAborted = true;
-      const { settled, done } = disposeFiberHandlesBounded([resolvedFork, rawFork], 2000);
-      if (!(await settled)) {
-        trackPendingBotCleanup(root as unknown as object, satoriId, done);
-      }
+      await finalizeFailedMount();
       throw new Error(`挂载官方 Telegram 适配器 ${satoriId} 初始化失败或超时未注册到宿主`);
     }
 

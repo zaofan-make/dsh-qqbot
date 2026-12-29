@@ -270,6 +270,11 @@ export class PresetSwitcherController {
           target,
           `⚠️ 当前会话已开始对话，宿主已锁定人格不可原地热切；请发 \`/new ${pick.id}\` 以「${pick.name || pick.id}」开新会话！`,
         );
+      } else if (r === 'stale') {
+        await this.sender.sendMarkdown(
+          target,
+          'ℹ️ 切换期间当前会话已更替（如触发了 /new），已放弃旧会话人格写回，不影响新会话当前人格。',
+        );
       } else {
         await this.sender.sendMarkdown(target, `⚠️ 切换「${pick.id}」失败(${r}), 可试 /new ${pick.id} 开新档`);
       }

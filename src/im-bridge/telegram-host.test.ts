@@ -424,14 +424,21 @@ describe('Telegram official IM bridge adaptations', () => {
     expect(fakeRoot.use).toHaveBeenCalledTimes(2);
   });
 
-  it('ensureRootTelegramStore preserves resolved Fiber from plain Promise<Fiber> and cleans up late resolution', async () => {
+  it('ensureRootTelegramStore preserves resolved Fiber from plain Promise<Fiber>, blocks overlap while unsettled, and cleans up late resolution', async () => {
     const logger = createLogger();
+    let storeSvc: unknown;
     const resolvedDispose = vi.fn(async () => {});
     let resolveLate!: (f: unknown) => void;
+    let callCount = 0;
     const fakeRoot = {
-      get: () => undefined,
-      // 返回普通 Promise<Fiber>（Promise 自身没有 dispose），且在超时后才解析
-      use: vi.fn(() => new Promise((resolve) => { resolveLate = resolve; })),
+      get: (name: string) => (name === 'telegram-store' ? storeSvc : undefined),
+      // 首次返回尚未解析的普通 Promise<Fiber>（Promise 自身没有 dispose），且在超时后才解析
+      use: vi.fn(() => {
+        callCount += 1;
+        if (callCount === 1) return new Promise((resolve) => { resolveLate = resolve; });
+        storeSvc = { ok: true };
+        return { isDisposed: false, dispose: vi.fn(async () => {}) };
+      }),
     };
 
     await expect(
@@ -443,9 +450,28 @@ describe('Telegram official IM bridge adaptations', () => {
       ),
     ).rejects.toThrow('超时未检测到 telegram-store');
 
-    // 超时清理之后 Promise 才解析出真正的 Fiber → 必须立刻补清该 Fiber
+    // 原始 Promise<Fiber> 尚未解析前，二次重挂必须被 pendingCleanup 拦住（带可自动重试关键词）
+    await expect(
+      ensureRootTelegramStore(
+        fakeRoot as unknown as Context,
+        async () => ({ name: 'late-store' }),
+        logger,
+        { timeoutMs: 60, cleanupTimeoutMs: 40 },
+      ),
+    ).rejects.toThrow('已中止本次重挂载');
+    expect(fakeRoot.use).toHaveBeenCalledTimes(1);
+
+    // 超时清理之后 Promise 才解析出真正的 Fiber → 立刻补清该 Fiber，清理完成后自动允许重试成功
     resolveLate({ isDisposed: false, dispose: resolvedDispose });
     await vi.waitFor(() => expect(resolvedDispose).toHaveBeenCalledTimes(1));
+
+    await ensureRootTelegramStore(
+      fakeRoot as unknown as Context,
+      async () => ({ name: 'late-store' }),
+      logger,
+      { timeoutMs: 200, cleanupTimeoutMs: 100 },
+    );
+    expect(fakeRoot.use).toHaveBeenCalledTimes(2);
   });
 
   it('ensureRootTelegramStore bounds hanging dispose(), surfaces original timeout, blocks overlap, and recovers once cleaned', async () => {
