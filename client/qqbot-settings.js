@@ -5634,9 +5634,9 @@ function ensureV2Css() {
         })
       }
       refreshBadge()
-      // ★ P1-3：统一迁入 qqsTicker（30s 常驻；页面不可见或浮球在非 QQ 会话隐藏时跳过轮询）
+      // ★ P1-3：统一迁入 qqsTicker（30s 常驻；面板关闭且外层 wrap 在非 QQ 会话隐藏时跳过轮询）
       qqsTicker.add('dock:badge', 30000, function () {
-        if (!open && ball && ball.style.display === 'none') return
+        if (!open && wrap && wrap.style.display === 'none') return
         return refreshBadge()
       })
       try {
@@ -13768,8 +13768,7 @@ function ensureV2Css() {
       if (_wsEs) { try { _wsEs.close(); } catch (e) {} _wsEs = null; }
       return;
     }
-    if (_wsEs) return;
-    if (_wsRetryTimer) { clearTimeout(_wsRetryTimer); _wsRetryTimer = null; }
+    if (_wsEs || _wsRetryTimer) return;
     var es;
     try { es = new EventSource("api/qqbot-settings/workspace/watch"); } catch (e) { console.warn("[qqbot] EventSource 构造失败:", e); return; }
     _wsEs = es;

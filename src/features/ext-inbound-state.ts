@@ -149,10 +149,10 @@ function cloneJsonRecord(src: Record<string, unknown>): Record<string, unknown> 
       for (const [k, v] of Object.entries(cur.from)) {
         if (v !== null && typeof v === 'object') {
           const next = Array.isArray(v) ? [] : {};
-          dst[k] = next;
+          Object.defineProperty(dst, k, { value: next, enumerable: true, writable: true, configurable: true });
           stack.push({ from: v as Record<string, unknown> | unknown[], to: next });
         } else {
-          dst[k] = v;
+          Object.defineProperty(dst, k, { value: v, enumerable: true, writable: true, configurable: true });
         }
       }
     }

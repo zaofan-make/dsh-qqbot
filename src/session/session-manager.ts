@@ -5107,12 +5107,23 @@ export class SessionManager {
     } catch { return []; }
   }
 
+  /** 共享 sessionId 时择优：优先正在运行回合的记录（防非回合预热中途劫持输出），同状态再取 lastActivity 最新 */
+  private static isBetterSessionMatch(cand: SessionRecord, best: SessionRecord | undefined): boolean {
+    if (!best) return true;
+    const candBusy = (cand as { turnDispatched?: boolean; turnActive?: boolean }).turnDispatched === true
+      || (cand as { turnActive?: boolean }).turnActive === true;
+    const bestBusy = (best as { turnDispatched?: boolean; turnActive?: boolean }).turnDispatched === true
+      || (best as { turnActive?: boolean }).turnActive === true;
+    if (candBusy !== bestBusy) return candBusy;
+    return (cand.lastActivity ?? 0) >= (best.lastActivity ?? 0);
+  }
+
   findBySessionId(sessionId: string): SessionRecord | undefined {
-    // 若多条 record 共享同一个 sessionId（如换 appId 迁移/预热残留），优先返回最近活跃的一条，避免回复路由到旧群
+    // 若多条 record 共享同一个 sessionId（如换 appId 迁移/预热残留），优先返回活跃回合或最近活跃的一条，避免回复路由到旧群
     let best: SessionRecord | undefined;
     for (const record of this.sessions.values()) {
       if (record.sessionId !== sessionId) continue;
-      if (!best || (record.lastActivity ?? 0) >= (best.lastActivity ?? 0)) {
+      if (SessionManager.isBetterSessionMatch(record, best)) {
         best = record;
       }
     }
@@ -5214,7 +5225,7 @@ export class SessionManager {
     let bestRef: SessionRecord | undefined;
     for (const record of this.sessions.values()) {
       if (record.agent === agent) {
-        if (!bestRef || (record.lastActivity ?? 0) >= (bestRef.lastActivity ?? 0)) bestRef = record;
+        if (SessionManager.isBetterSessionMatch(record, bestRef)) bestRef = record;
       }
     }
     if (bestRef) return bestRef;
@@ -5224,7 +5235,7 @@ export class SessionManager {
       let bestId: SessionRecord | undefined;
       for (const record of this.sessions.values()) {
         if (record.agent.id === aid) {
-          if (!bestId || (record.lastActivity ?? 0) >= (bestId.lastActivity ?? 0)) bestId = record;
+          if (SessionManager.isBetterSessionMatch(record, bestId)) bestId = record;
         }
       }
       if (bestId) return bestId;
@@ -5239,7 +5250,7 @@ export class SessionManager {
         const matchDirect = String(record.sessionId) === sid;
         const rsid = matchDirect ? '' : String((record.agent as unknown as { session?: { id?: unknown } })?.session?.id ?? '');
         if (matchDirect || (rsid && rsid === sid)) {
-          if (!bestSid || (record.lastActivity ?? 0) >= (bestSid.lastActivity ?? 0)) bestSid = record;
+          if (SessionManager.isBetterSessionMatch(record, bestSid)) bestSid = record;
         }
       }
       if (bestSid) return bestSid;

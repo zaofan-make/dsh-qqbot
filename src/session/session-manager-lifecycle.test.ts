@@ -70,6 +70,12 @@ it('findBySessionId / findByAgent prefer the record with highest lastActivity wh
 
     expect(manager.findBySessionId('sid-shared')?.peerId).toBe('NEW_GROUP');
     expect(manager.findByAgent(sharedAgent)?.peerId).toBe('NEW_GROUP');
+
+    // 当 OLD_GROUP 正处于活跃回合中，即使 NEW_GROUP 因非回合预热刷新了更高的 lastActivity，也必须锁定活跃回合
+    (oldRec as { turnDispatched?: boolean }).turnDispatched = true;
+    newRec.lastActivity = 9999;
+    expect(manager.findBySessionId('sid-shared')?.peerId).toBe('OLD_GROUP');
+    expect(manager.findByAgent(sharedAgent)?.peerId).toBe('OLD_GROUP');
   } finally {
     await manager.disposeAll();
     rmSync(root, { recursive: true, force: true });

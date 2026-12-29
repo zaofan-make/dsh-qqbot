@@ -362,6 +362,10 @@ describe('小传：跨 appId 自动续接、别名表与防分裂', () => {
     expect(rb.resolvedKey).toBe(oldId);
     const rc = resolveMemoKey(root, newC, { name: '小红', stickerDir, groupId: 'G_NEW_TTL', autoBind: true });
     expect(rc.exists).toBe(false);
+    // 即使在 30s 冷却期内走 deleteMemo（autoBind=false），同群不同 ID 也必须实时复核拦截，绝不误删原小传
+    const delConflict = deleteMemo(root, newC, { name: '小红', stickerDir, groupId: 'G_NEW_TTL', allowNameFallback: true });
+    expect(delConflict.deleted).toBe(false);
+    expect(existsSync(join(pDir, `${oldId}.md`))).toBe(true);
 
     // 6) 60 个 emoji 昵称按 UTF-8 字节预算截断，不会抛 ENAMETOOLONG
     const emojiKey = '🐱'.repeat(60);

@@ -312,6 +312,11 @@ function mergeMemoFileInto(srcPath: string, dstPath: string): number {
       flushExtra();
       continue;
     }
+    // 统一按空行切分非「原始自述」正文块，与 dstBlocks 的 \n{2,} 边界完全一致（保证写别名失败后重试幂等不重复追加）
+    if (trimmed === '') {
+      flushExtra();
+      continue;
+    }
     if (trimmed.startsWith('- ') && !/^>\s/.test(trimmed)) {
       // 检查是否紧跟缩进续行（如多行列表项）
       let end = i;
@@ -893,16 +898,14 @@ export function resolveMemoKey(
     return false;
   };
 
-  const maybeAutoBind = (targetKey: string): boolean => {
-    if (!opts.autoBind) return true;
-    if (!isUserIdLike(rawInput)) return true;
-    if (!sk || sk === 'unknown' || targetKey === 'unknown' || keysEqual(sk, targetKey)) return true;
-    if (hasSameGroupConflictFresh(targetKey)) return false;
+  const maybeAutoBind = (targetKey: string): void => {
+    if (!opts.autoBind) return;
+    if (!isUserIdLike(rawInput)) return;
+    if (!sk || sk === 'unknown' || targetKey === 'unknown' || keysEqual(sk, targetKey)) return;
     try {
       const res = bindMemoAlias(dataRoot, sk, targetKey);
       if (res.ok) recordBoundGroup(dataRoot, res.target ?? targetKey, opts.groupId);
     } catch { /* ignore */ }
-    return true;
   };
 
   const isSameGroupDifferentPerson = (candidateMemoKey: string): boolean => {
@@ -935,7 +938,9 @@ export function resolveMemoKey(
     }
     if (hits.length === 1) {
       const target = hits[0]!.key;
-      if (!maybeAutoBind(target)) continue;
+      // 实时复核同群冲突与是否持久化别名解耦：即使 autoBind=false（如 deleteMemo），也拒绝同群不同 ID 命中
+      if (hasSameGroupConflictFresh(target)) continue;
+      maybeAutoBind(target);
       return { resolvedKey: target, matchedBy: 'name', exists: true };
     }
     return {
@@ -951,7 +956,8 @@ export function resolveMemoKey(
     const ownerHits = idx.memos.filter((m) => m.ownerMarked && m.key !== 'unknown' && !isSameGroupDifferentPerson(m.key));
     if (ownerHits.length === 1) {
       const target = ownerHits[0]!.key;
-      if (maybeAutoBind(target)) {
+      if (!hasSameGroupConflictFresh(target)) {
+        maybeAutoBind(target);
         return { resolvedKey: target, matchedBy: 'owner', exists: true };
       }
     }
