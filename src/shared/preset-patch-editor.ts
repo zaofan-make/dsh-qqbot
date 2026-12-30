@@ -15,6 +15,20 @@
  *    - 安全删除自定义预设（精确定界，若外层 `- insert:` 仅剩本条目则一并清理空容器，绝不误删相邻条目）。
  */
 
+import yaml from 'js-yaml';
+
+/**
+ * 只读 YAML 校验 Schema：兼容 Cordis `!!js`（含 `!!js/function`、`!!js/regexp`、`!!js/undefined`），
+ * 绝不执行任何 JS 代码，仅用于写盘前做完整的 YAML 语法与锚点/别名引用（`&anchor` / `*alias`）校验。
+ */
+const CORDIS_VERIFY_SCHEMA = yaml.DEFAULT_SCHEMA.extend([
+  ...(['scalar', 'sequence', 'mapping'] as const).flatMap((kind) =>
+    ['tag:yaml.org,2002:js', 'tag:yaml.org,2002:js/function', 'tag:yaml.org,2002:js/regexp', 'tag:yaml.org,2002:js/undefined'].map(
+      (tag) => new yaml.Type(tag, { kind, construct: (data: unknown) => data }),
+    ),
+  ),
+]);
+
 export interface BrokenDiagnosticItem {
   readonly entryId: string;
   readonly moduleName: string;
@@ -815,7 +829,10 @@ export function listPatchPresetIds(rawPatch: string): Set<string> {
   return out;
 }
 
-/** 校验 patch 写盘前后结构完整性：确保除 `allowedRemovedOuterIds` 外没有丢失任何既有外层条目（兼容任意键顺序） */
+/** 校验 patch 写盘前后结构完整性：
+ *  1. 除 `allowedRemovedOuterIds` 外不得丢失任何既有外层条目（兼容任意键顺序）；
+ *  2. 经 `js-yaml`（含 Cordis `!!js` 只读 Schema）完整校验语法、顶层数组结构以及 YAML 锚点/别名引用完整性，
+ *     严禁写入含未定义别名（如删除 `&shared` 后残留 `*shared`）或非法缩进的损坏配置。 */
 export function validatePatchIntegrity(
   before: string,
   after: string,
@@ -869,6 +886,56 @@ export function validatePatchIntegrity(
   if (lost.length > 0) {
     return { ok: false, reason: `意外丢失 ${lost.length} 个既有条目（${lost.slice(0, 3).join(', ')}）` };
   }
+
+  // 真实 YAML 语法 + 锚点/别名引用校验（动态容忍原文件已有的自定义 !tag 与历史重复键，绝不放过任何未定义别名或语法错误）
+  if (a.trim()) {
+    const tryParse = (
+      txt: string,
+      schema: yaml.Schema,
+      allowDupKeys: boolean,
+    ): { ok: true; value: unknown } | { ok: false; reason: string } => {
+      try {
+        const value = yaml.load(txt, { schema, json: allowDupKeys });
+        return { ok: true, value };
+      } catch (err) {
+        const e = err as { reason?: string; message?: string };
+        return { ok: false, reason: String(e?.reason || e?.message || err) };
+      }
+    };
+
+    let verifySchema = CORDIS_VERIFY_SCHEMA;
+    let allowDupKeys = false;
+    const extraTags = new Set<string>();
+    for (let step = 0; step < 8; step += 1) {
+      const probe = tryParse(before, verifySchema, allowDupKeys);
+      if (probe.ok) break;
+      if (!allowDupKeys && /duplicated mapping key/i.test(probe.reason)) {
+        allowDupKeys = true;
+        continue;
+      }
+      const tagMatch = /^unknown tag !<([^>]+)>$/i.exec(probe.reason.trim());
+      if (tagMatch && !extraTags.has(tagMatch[1]!)) {
+        const tagName = tagMatch[1]!;
+        extraTags.add(tagName);
+        verifySchema = verifySchema.extend(
+          (['scalar', 'sequence', 'mapping'] as const).map(
+            (kind) => new yaml.Type(tagName, { kind, construct: (data: unknown) => data }),
+          ),
+        );
+        continue;
+      }
+      break;
+    }
+
+    const afterCheck = tryParse(a, verifySchema, allowDupKeys);
+    if (!afterCheck.ok) {
+      return { ok: false, reason: `YAML 语法或锚点引用校验失败：${afterCheck.reason}` };
+    }
+    if (afterCheck.value !== undefined && afterCheck.value !== null && !Array.isArray(afterCheck.value)) {
+      return { ok: false, reason: '新内容顶层不是合法 YAML 数组' };
+    }
+  }
+
   return { ok: true };
 }
 

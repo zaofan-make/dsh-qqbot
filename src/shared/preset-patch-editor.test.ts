@@ -1301,4 +1301,56 @@ describe('preset-patch-editor 精确预设解析与行级保真编辑', () => {
     const parsed = yaml.load(res.nextText!) as any[];
     expect(parsed[0].insert[0].config.plugins).toEqual([]);
   });
+
+  // ── CodeRabbit R6 回归测试：YAML 锚点/别名引用完整性守卫（&shared / *shared） ──
+
+  it('删除或同步会破坏共享 YAML 锚点引用（留下未定义别名 *shared）时，写盘守卫明确拒绝', () => {
+    const patchWithSharedAnchor = [
+      '- insert:',
+      '    - id: preset-anchor-ref',
+      "      name: '@deepseek-ai/dsh-agent-preset'",
+      '      config:',
+      '        id: anchor-ref',
+      '        name: AnchorRef',
+      '        plugins:',
+      '          - id: a',
+      "            name: '@deepseek-ai/a'",
+      '            config: &shared {}',
+      '          - id: b',
+      "            name: '@acme/b'",
+      '            config: *shared',
+      '',
+    ].join('\n');
+    const offDoc = "- id: tool-web\n  name: '@deepseek-ai/dsh-tool-web'\n";
+
+    // 1. 删除定义 &shared 的 a，会留下悬空 *shared → 必须拒绝
+    const delA = deletePresetPluginsInPatch(patchWithSharedAnchor, 'anchor-ref', ['a']);
+    expect(delA.ok).toBe(false);
+    expect(delA.error).toContain('unidentified alias');
+
+    // 2. 同步到不含 a 的官方模式且保留第三方 b（带 *shared）→ 必须拒绝（dryRun 与正式写盘一致）
+    const syncKeepDry = syncPresetToolsWithDocInPatch(patchWithSharedAnchor, 'anchor-ref', offDoc, {
+      keepCustomPlugins: true,
+      dryRun: true,
+    });
+    expect(syncKeepDry.ok).toBe(false);
+    expect(syncKeepDry.error).toContain('unidentified alias');
+
+    const syncKeep = syncPresetToolsWithDocInPatch(patchWithSharedAnchor, 'anchor-ref', offDoc, {
+      keepCustomPlugins: true,
+      dryRun: false,
+    });
+    expect(syncKeep.ok).toBe(false);
+
+    // 3. 若改为不保留第三方（b 与 a 一并移除）或 b 不再引用 *shared → 均应成功且产出合法 YAML
+    const syncDrop = syncPresetToolsWithDocInPatch(patchWithSharedAnchor, 'anchor-ref', offDoc, {
+      keepCustomPlugins: false,
+    });
+    expect(syncDrop.ok).toBe(true);
+    expect(syncDrop.nextText).toContain('tool-web');
+
+    const patchNoAlias = patchWithSharedAnchor.replace('config: *shared', 'config: {}');
+    expect(deletePresetPluginsInPatch(patchNoAlias, 'anchor-ref', ['a']).ok).toBe(true);
+    expect(syncPresetToolsWithDocInPatch(patchNoAlias, 'anchor-ref', offDoc, { keepCustomPlugins: true }).ok).toBe(true);
+  });
 });
