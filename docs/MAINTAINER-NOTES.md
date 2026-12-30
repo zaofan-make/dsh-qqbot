@@ -6670,3 +6670,28 @@ getAll(scope) {
 
 
 
+
+
+### 65. `/preset` 单会话记录式（`pendingPresets` 独立持久化）、群聊 `@其他机器人 /cmd` 隔离、多机器人归属区分与跨会话 `steer` 唤醒（PR #185，v2.1.9，2026-12-30）
+
+1. **`/preset` 单会话记录式与 `pendingPresets` / `sessionPresets` 严格分离（`src/model/prefs-store.ts`、`src/model/model-resolver.ts`、`src/session/session-manager.ts`、`src/commands/session.ts`、`src/features/preset-switcher.ts`、`src/commands/status.ts`）**：
+   - **架构踩坑与隔离原则**：DSH `0.4.1+` 对已开始对话的会话调 `agentPresets.select()` 会抛 `agent-preset/locked`。最初如果把锁定态预约直接写入 `sessionPresets`，空闲回收或重启后 `getOrCreate → agents.resume()` 恢复**旧会话**时会误把预约预设提前挂到旧会话上并覆写 `agentPreset`。
+   - **正式实现**：在 `model-prefs.json` 新增独立可选表 `pendingPresets?: Record<string, string>`（向后完全兼容旧文件），并配套 `writtenPendingPresets`（仿 `writtenOverrides` 写者隔离模式，避免多实例共享 `model-prefs.json` 时另一实例的旧加载快照通过无关 `setSessionId()` 复活已消费/已清除的预约）与 `write(): boolean` / `setPendingPreset(): boolean` / `clearPendingPreset(): boolean` 真实落盘结果返回（消除写盘静默吞错假成功，且 `clearPendingPreset` 在存在未提交墓碑或磁盘未确认时强制重试 `write()`）：
+     - `switchPreset()`：热切成功（`'ok'`）写 `sessionPresets` 并清 `pendingPresets`；锁定态 / 无热切接口写 `pendingPresets`（不碰 `sessionPresets` 与运行中 `record.agentPreset` / `slim` 快照），写盘成功返 `'deferred'`（若选中与当前运行相同的人格则取消已有预约并校验清除返回值）；无活跃内存记录按 `hasPersistedSession(key)` 区分休眠旧档（`'deferred'`）与全新未建档（`'recorded'`）；
+     - `getEffectivePreset()` / `getPendingPreset()`：借用宿主活 Agent（`record.adopted === true` 且 `record.agentPreset === undefined`）时不把 `pendingPresets` 冒充为当前生效预设，同时保留 `nextPreset` 展示；
+     - **消费时机**：`getOrCreate → resume` 严禁读取或清除 `pendingPresets`（沿用 `slimBindingOf(sid)?.presetId || effectivePreset(key)`）；仅在显式新建会话（`startNewSession` / `forkCurrentSession(inherit=false)` / `getOrCreate` 落入 `tryForkThreadFromParent` 或 `agents.create`）且 `composePreset` 真实解析出非空 `agentPreset` 后才晋升至 `sessionPresets`，且提交时校验当前 `pendingPreset` 仍等于本次消费值（防止清掉 `create` 期间并发写入的新 `/preset` 预约）。
+
+2. **群聊 `@其他机器人 /cmd` 斜杠指令隔离（`src/shared/mention-clean.ts`、`src/gateway/middleware-setup.ts`、`src/gateway/debounce.ts`、`src/im-bridge/{types,envelope,pipeline}.ts`）**：
+   - 统一提取纯函数 `extractSlashCommandTextForSelf(input)`，覆盖 QQ 中间件 `knownCmdName`（Step 4 历史跳过）、`debounceLayer`（Step 6.6 聚合与 nothink 放行）、自建命令分发（Step 8）以及官方 IM 信封转换（`fromImMessageEvent` / `fromSatoriSession`）与共享管线（`pipeline.ts` Step 4/8/9）：
+     - 群聊带行首 `<@openid>` / `@名称` 时仅 `targetedSelf === true` 才放行；
+     - 裸 `/cmd`（含参数里带 `@群友` 如 `/mute <@user>`）无条件放行；
+     - Telegram `/cmd@targetBot` 仅匹配 `selfHints`（含 `bot.username` / `selfId` / `botLabel`）才放行，且在 `fromImMessageEvent` 中对群聊 `upstreamCommand` 无条件复核正文（防回复本机消息 `addressed=true` 同时发 `/cmd@other_bot` 绕过），`pipeline.ts` 在 `selfCmdText === null` 时禁止回退 `env.command`。
+   - **安全踩坑（ReDoS，CWE-1333）**：纯文本 `@名称 /cmd` 初版正则 `/^(?:@[^\s/]+[\s,，:：]+)+(?=\/)/` 因字符类重叠在 `'@a,'.repeat(25) + 'x'` 上触发指数回溯。已替换为 O(n) 单次线性 `while` 扫描，同时允许相邻原生提及（如 Satori 拼出的 `@cat_bot@other /status`）无缝续扫，并补齐 ReDoS 线性耗时单测。
+
+3. **多机器人群聊台账、精准回声过滤与归属区分（`src/shared/bot-attribution.ts`、`src/gateway/{bootstrap,middleware-setup,debounce}.ts`、`src/features/{msg-history,chat-ledger}.ts`、`src/middleware/{attribution,media-history}.ts`、`src/transport/inbound.ts`、`src/channel-tools.ts`）**：
+   - `bootstrap.ts` 持有实例级有界 `createSelfEchoTracker(200)` 在 `pushSent` 登记本机出站 `messageId`；`middleware-setup.ts` 保留 `messageFilter({ skipSelfEcho: false })` 以放行同群其他机器人，紧随 Step 2.1 按 `isSelfEchoId(mid)` 精准拦截自身回声并顺手学习本机 `selfSenderIds`（配合 `me === true` 与 `config.appId` 兜底，防 WS 回声抢跑 HTTP 响应与非 `pushSent` 直返命令回声漏滤）；
+   - `msg-history.ts` 新增 `bot?: boolean`（`appendMsgHistory` 在 `!rec.me && rec.bot` 时落盘），`bootstrap.ts` 记自己出站为 `n: '你', me: true`；`findSenderByQuote` 经 `formatHistoryQuoteSender` 统一把本机回填为「你」（兼容历史磁盘里旧的 `n: '机器人', me: true`），把其他机器人回填为 `其他机器人:名字#短码` 并传 `maxLen = 32`（逐码点安全截断中间昵称，防下游 `buildQuoteBlock` `.slice(0, 32)` 切掉末位短码）；`formatOtherBotLabel` 仅当 `其他机器人:` 前缀已带当前 `senderId` 完整短码后缀时复用，防同名机器人撞前缀跳过短码；
+   - `[历史]`、`[当前]`、`(插话)` 与 `group_msg_search` 统一采用上述归属标签；`group_recall_batch` 预览与执行阶段均排除 `rec.bot === true` 不触发禁言；`chatLedgerRecorder` 跳过机器人写入 `group-members.jsonl`，且不拿其他机器人昵称覆盖群名。
+
+4. **跨会话唤醒升级宿主原生 `agent.steer()`（`src/features/group-hub.ts`、`examples/ext-tools/session_send.mjs`）**：
+   - `wakeSessionAgent`（`deliverWakeMessage`）与 `session_send`（`mode='wake'`）优先调用 `agent.steer(msg)`（`target='next-step', wakeup=true`），忙回合直接下个 step 边界插话、空闲立刻唤醒；`steer` 异常时 `group-hub.ts` 异步捕获回落 `followup`，`session_send.mjs` 空闲路径 `steer → followup → inject` 三级兜底无漏链。
