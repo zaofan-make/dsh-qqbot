@@ -6695,3 +6695,31 @@ getAll(scope) {
 
 4. **跨会话唤醒升级宿主原生 `agent.steer()`（`src/features/group-hub.ts`、`examples/ext-tools/session_send.mjs`）**：
    - `wakeSessionAgent`（`deliverWakeMessage`）与 `session_send`（`mode='wake'`）优先调用 `agent.steer(msg)`（`target='next-step', wakeup=true`），忙回合直接下个 step 边界插话、空闲立刻唤醒；`steer` 异常时 `group-hub.ts` 异步捕获回落 `followup`，`session_send.mjs` 空闲路径 `steer → followup → inject` 三级兜底无漏链。
+
+---
+
+### 66. 插话 `@bot` 清洗、入站扩展 `sender`/异步归属隔离、QQ 多行斜杠命令、`ctx.peer` 对齐与 `caps.importFresh` / `fileName` 透传（2026-12-31 · PR #186 · v2.1.10）
+
+1. **忙时 `(插话)` 与窗口批历史回退路径漏调 `replaceBotMention()`（`src/gateway/debounce.ts`、`src/shared/mention-clean.ts`）**：
+   - **根因**：`inbound.ts` 与 `media-history.ts` 均先调 `replaceBotMention()` 再调 `resolveMentionNames()`，唯独 `debounce.ts` 的 `buildInterjectText`（以及 `hist` 里 `m.content == null` 的窗口回退分支）跳过第一步，把原始 `<@botOpenid>` 直接送入 `resolveMentionNames`；因机器人自身不在 `group-members.jsonl` 中，被兜底截断为 `@${id.slice(0, 6)}`（线上实测 `@253100`、`@49C7A1`）。
+   - **防误伤边界（CodeRabbit R1 #10）**：在 `replaceBotMention` 的单提及兜底中增加 `explicitlyNotYou` 检查（`mentions.some(m => m && m.is_you === false && (!m.id || m.id === onlyId))`），避免晚挂点 `decide({ mention: 'force' })` 强置 `wasMentioned = true` 时把只 `@群友` 的 `<@otherOpenid>` 误替成 `@bot`。
+
+2. **入站扩展 `sender` 错传底层 SDK `ctx.bot`（`src/gateway/middleware-setup.ts`）**：
+   - **根因**：`extRunOpts` 传 `sender: ctx?.bot`（底层 SDK `QQBot` 实例，单对象参数 `sendMedia(opts)`），而 `makeExtCaps` 调用的是 3 参 `QQBotSender.sendMedia(target, kind, source)`，导致入站扩展调 `caps.file / image / voice / video / media` 100% 抛出 `uploadMedia: one of url/fileData/buffer/localPath is required`，且丢失图文卡片、StickerGate 与被动→主动降级。
+   - **修法**：与命令侧同口径改为 `sender: ((manager as unknown as { sender?: unknown }).sender ?? ctx?.bot)`。
+
+3. **QQ 斜杠命令不支持多行参数 & 命令侧 `ctx.peer` 恒为 `undefined`（`src/gateway/middleware-setup.ts`、`src/im-bridge/pipeline.ts`）**：
+   - `middleware-setup.ts` 原斜杠命令正则 `/^(\S+)(?:\s+(.*))?$/` 中 `.` 不匹配 `\n`，导致多行命令直接落空；改为 `/^(\S+)(?:\s+([\s\S]*))?$/` 与 `pipeline.ts` 对齐，且提及剥离正则改用 `/<@!?[^>]+>[ \t]*/g` 保留内部换行，`args` 统一 `.split(/\s+/).filter(Boolean)`。
+   - `middleware-setup.ts` 原 `handlerArg.peer` 误读 `capsForCmd.scope / peerId`（`makeExtCaps` 返回的是嵌套 `capsForCmd.peer.{scope, peerId}`），且后续平铺循环见到对象非 `undefined` 跳过覆盖，导致所有 QQ 命令拿到 `{ scope: undefined, peerId: undefined }`。已修正为优先读 `c?.peer?.scope` / `c?.peer?.peerId`，同时在 `ext-inbound-context.ts` 的 `buildInboundCaps` 中统一官方 IM 私聊优先取 `mc?.peerId || mc?.senderId` 消除与命令侧的私聊会话 ID 分叉。
+
+4. **入站扩展异步回调归属隔离与早/晚挂点能力包复用（`src/features/ext-inbound-context.ts`、`src/features/ext-inbound.ts`）**：
+   - **根因**：同一条消息的所有入站扩展共用一份挂在 `ctx` 上的 `caps`，`selfName` 动态读取共享 `s.current`；当下游扩展（如 `nai-image`）保存 `ctx` 给后台轮询使用、上游扩展（如 `bili-card-url`）从 `await next()` 返回并执行 `s.current = prevCur` 后，下游的异步 `caps.file` / `caps.store` / `kv` / `reply` 全部串台署名到上游扩展。
+   - **修法**：新增 `bindExtensionContext(ctx, s, ext)` 返回轻量 `Proxy` 视图：
+     - 将 `caps`、`selfName`、`kv`、`reply`、`muteUser`/`unmuteUser`/`isMuted`/`mutedUsers` 以及剩余 6 个入站动作（`annihilate`/`rewrite`/`forceWake`/`silentOnly`/`decide`/`silentInto`）连同 `caps.inbound.*` 全部绑定到固定扩展归属 `fixedCur`，且 `replyFor` 继续经由 `audit(s, entry, curOverride)` 落盘以保留完整审计字段；
+     - 在 `s.boundCapsByKey` 上按 `ext.path || ext.file` 缓存惰性 `boundCaps`，使同一扩展在 `onInbound` 与 `onDecide` 间共享 `registerInteractionCard` 的 `lastRegisteredCardId` 等状态，并通过 `deps` getter 动态委托 `s.env.sender / replyTarget / agent` 避免跨挂点锁死 `undefined`；
+     - 进入 `bindExtensionContext` 时立即快照当前网关代次 `getActiveGatewayOwner(gwScope)` 并经 `hasGatewayOwner / gatewayOwner` 透传给 `makeExtCaps`，防止网关热重建后旧上下文惰性首次读取 `ctx.caps` 捕获新代次而绕过撤销检查。
+
+5. **`caps.file({ fileName })` 透传与 `caps.importFresh()` 子模块热刷新（`src/features/ext-capabilities.ts`、`src/features/extension-store.ts`、`src/features/ext-tool-interaction.ts`、`src/channel-tools.ts`、`src/gateway/bootstrap.ts`、`src/im-bridge/{sender,runner,pipeline}.ts`、`src/transport/outbound-buffer.ts`、`docs/extension-contract.md`）**：
+   - `ExtMediaSource` / `QQBotSender.sendMedia` / `OfficialImSender.sendMedia` 支持可选 `fileName`，在 `bootstrap.ts` 与 `im-bridge/sender.ts` 统一经 `basename(raw.replace(/\\/g, '/')).replace(/[\r\n\0]/g, '').trim()` 清洗并过滤 `.` / `..` 后透传给 `bot.sendFile(t, srcOpt, { fileName })` 与 `buildOfficialMediaElement`。
+   - `makeExtCaps` 新增 `importFresh(modulePath)`：支持相对路径（按各入口透传的 `extFilePath` / `__absPath` / `absPath` 基准解析，覆盖命令、入站、钩子、工具执行与两条按钮回调）、绝对路径与 `file://` URL，拒绝非 `file:` 协议与非 `.mjs/.js/.cjs` 文件；`.cjs` 仅对 `req.resolve` 捕获异常以防模块初始化抛错后二次执行；CommonJS `.js` 在 `import()` 前顺手清理 `require.cache` 并配合 `statSync(..., { bigint: true })` 的 `${mtimeNs}_${size}` 缓存版本号（已补充原生 Node 子进程回归探针验证）；全流程异常统一 `noteDeliver('importFresh', false, err)` 留痕后原样重抛，并在 `docs/extension-contract.md` 注明嵌套静态依赖不刷新与适用入口边界。
+
