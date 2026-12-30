@@ -1002,12 +1002,12 @@ export class SessionManager {
     // 现改为: 轮换 sessionId 直接另起新档(坏档文件原样保留在磁盘, 不删也不修)。
     if (!record) {
       const prevSid = String(this.currentSessionId(key) ?? '');
-      if (presetId) {
-        try { this.modelResolver.setSessionPreset(key, presetId); } catch { /* ignore */ }
-      }
       const replyTarget: ReplyTarget = fallback?.replyTarget ?? { scope, targetId: peerId };
       try {
-        await this.getOrCreate(scope, peerId, fallback?.senderId ?? '', replyTarget, { forceNew: true });
+        await this.getOrCreate(scope, peerId, fallback?.senderId ?? '', replyTarget, {
+          forceNew: true,
+          ...(presetId ? { presetOverride: presetId } : {}),
+        });
         this.lastCreateError = '';
         this.lifecycleGate.bumpResetGen(key, prevSid || undefined);
         if (prevSid) {
@@ -1064,32 +1064,46 @@ export class SessionManager {
     return 'forked';
   }
 
-  /** 当前会话生效 preset: 会话覆盖(/new 指定) > config.preset */
+  /** 本会话是否存在持久化记录（休眠旧会话在磁盘上，区别于从未建档的全新对话） */
+  private hasPersistedSession(key: string): boolean {
+    return Boolean(this.modelResolver.getSessionId(key) || this.modelResolver.getSessionCfg(key));
+  }
+
+  /** 当前会话生效 preset: 会话覆盖(/new 指定) > config.preset（绝不读取 pendingPresets，防旧会话 resume 误挂待生效预设） */
   private effectivePreset(key: string): string | undefined {
     const override = this.modelResolver.getSessionPreset(key);
     return override || this.config.preset;
   }
 
-  /** 当前会话实际生效的人格(展示用): 会话记录 agentPreset(已挂载) > effectivePreset */
+  /** 当前会话实际生效的人格(展示用): 活跃会话仅认运行态 agentPreset（借用活 Agent 未知时不拿待生效预设充数）；仅全新未建档对话回落 pendingPreset */
   getEffectivePreset(scope: ChatScope, peerId: string): string | undefined {
     const key = this.sessionKey(scope, peerId);
     const record = this.sessions.get(key);
-    return record?.agentPreset || this.effectivePreset(key);
+    if (record) {
+      if (record.agentPreset) return record.agentPreset;
+      // 借用宿主活 Agent 且未知其 preset 时返回 undefined，避免拿 pendingPreset 或旧覆盖值误当当前运行人格
+      return record.adopted === true ? undefined : this.effectivePreset(key);
+    }
+    if (!this.hasPersistedSession(key)) {
+      return this.modelResolver.getPendingPreset(key) || this.effectivePreset(key);
+    }
+    return this.effectivePreset(key);
   }
 
   /** 本会话在 model-prefs.json 中显式记录的人格覆盖（与模型偏好同文件持久化） */
   getRecordedPreset(scope: ChatScope, peerId: string): string | undefined {
-    return this.modelResolver.getSessionPreset(this.sessionKey(scope, peerId));
+    const key = this.sessionKey(scope, peerId);
+    return this.modelResolver.getPendingPreset(key) || this.modelResolver.getSessionPreset(key);
   }
 
-  /** 已预约、待下次开新会话（/new 或 /bot-new）切换的人格（仅当与当前运行会话人格不同时返回） */
+  /** 已预约、待下次开新会话（/new 或 /bot-new）切换的人格（独立于 sessionPresets；兼容借用活 Agent 无 agentPreset 的情况） */
   getPendingPreset(scope: ChatScope, peerId: string): string | undefined {
     const key = this.sessionKey(scope, peerId);
+    const pending = this.modelResolver.getPendingPreset(key);
+    if (!pending) return undefined;
     const record = this.sessions.get(key);
-    const saved = this.modelResolver.getSessionPreset(key);
-    if (!saved) return undefined;
-    if (record?.agentPreset && record.agentPreset !== saved) return saved;
-    return undefined;
+    if (record?.agentPreset && record.agentPreset === pending) return undefined;
+    return pending;
   }
 
   /**
@@ -1132,20 +1146,22 @@ export class SessionManager {
     const origSessionId = initialRecord?.sessionId;
     if (!(await this.hasPreset(presetId))) return 'no-preset';
 
-    // 无活跃会话：记录到本会话 model-prefs.json，下次开会话自动启用（先校验 epoch 未被并发建会话/重置打断）
+    // 无活跃会话：写入独立 pendingPresets（仅下次新建会话消费，不污染休眠旧会话的 resume）；先校验 epoch 未被并发打断
     if (!initialRecord) {
       if ((this.sessionEpoch.get(key) ?? 0) !== startEpoch || this.sessions.has(key)) {
         this.logger.warn(`switchPreset stale(no-session-race): key=${key} 校验期间会话已创建或更替，放弃写入`);
         return 'stale';
       }
-      try {
-        this.modelResolver.setSessionPreset(key, presetId);
-      } catch (err) {
-        this.logger.warn(`switchPreset record failed: key=${key} err=${err instanceof Error ? err.message : String(err)}`);
+      const persisted = (() => {
+        try { return this.modelResolver.setPendingPreset(key, presetId); } catch { return false; }
+      })();
+      if (!persisted) {
+        this.logger.warn(`switchPreset record failed(write): key=${key} preset=${presetId}`);
         return 'recompose-failed';
       }
-      this.logger.info(`switchPreset recorded(no-session): key=${key} → nextSessionPreset=${presetId}`);
-      return 'recorded';
+      const hasDormant = this.hasPersistedSession(key);
+      this.logger.info(`switchPreset ${hasDormant ? 'deferred(dormant-session)' : 'recorded(no-session)'}: key=${key} → nextSessionPreset=${presetId}`);
+      return hasDormant ? 'deferred' : 'recorded';
     }
 
     // 解析当前记录：区分「借用记录空闲回收后复用同一 agent + sessionId 重建」与「真正换代为新会话」
@@ -1184,13 +1200,18 @@ export class SessionManager {
         channelUsed = 'recompose';
         await presets.recompose(agentCtx, presetId);
       } else {
-        // 宿主提供预设目录但未暴露原地热切接口 → 同样记录到本会话偏好，供下次开新会话启用
+        // 宿主提供预设目录但未暴露原地热切接口 → 写入独立 pendingPresets，供下次开新会话启用（绝不覆写运行会话预设）
         const activeRecord = resolveActiveSameSession();
         if (!activeRecord) return 'stale';
-        try {
-          this.modelResolver.setSessionPreset(key, presetId);
-        } catch (err) {
-          this.logger.warn(`switchPreset defer-save failed: key=${key} err=${err instanceof Error ? err.message : String(err)}`);
+        if (activeRecord.agentPreset && activeRecord.agentPreset === presetId) {
+          try { this.modelResolver.clearPendingPreset(key); } catch { /* ignore */ }
+          return 'ok';
+        }
+        const persisted = (() => {
+          try { return this.modelResolver.setPendingPreset(key, presetId); } catch { return false; }
+        })();
+        if (!persisted) {
+          this.logger.warn(`switchPreset defer-save failed(write): key=${key} preset=${presetId}`);
           return 'recompose-failed';
         }
         this.logger.info(`switchPreset deferred(no-hot-api): key=${key} → nextSessionPreset=${presetId}`);
@@ -1216,8 +1237,11 @@ export class SessionManager {
           if (plan && sid) this.lockSlimSession(sid, plan, appliedPresetId);
         } catch { /* ignore */ }
       }
-      // 记录会话 preset 覆盖(重启后恢复同人格; 与 /new 一致)
-      try { this.modelResolver.setSessionPreset(key, appliedPresetId); } catch { /* ignore */ }
+      // 记录会话 preset 覆盖(重启后恢复同人格; 与 /new 一致)，并清除可能残留的旧预约
+      try {
+        this.modelResolver.setSessionPreset(key, appliedPresetId);
+        this.modelResolver.clearPendingPreset(key);
+      } catch { /* ignore */ }
       // 更新当前活跃记录上的 agentPreset 展示字段(会话状态/日志用)
       activeRecord.agentPreset = appliedPresetId;
       this.logger.info(`switchPreset ok: key=${key} → preset=${appliedPresetId} (host ${channelUsed}, 热切不丢历史)`);
@@ -1231,12 +1255,17 @@ export class SessionManager {
       const reason = this.classifyPresetSwitchError(err);
       if (reason === 'locked') {
         // DSH 0.4.1+ 已开始对话的会话锁定人格不可原地热切：
-        // 保持当前运行会话的 agentPreset 与 slim 快照不变，把目标人格记入本会话 model-prefs.json，
-        // 下次发 /new 或 /bot-new 开新会话时自动生效！
-        try {
-          this.modelResolver.setSessionPreset(key, presetId);
-        } catch (saveErr) {
-          this.logger.warn(`switchPreset locked-save failed: key=${key} err=${saveErr instanceof Error ? saveErr.message : String(saveErr)}`);
+        // 保持当前运行会话的 agentPreset、sessionPresets 与 slim 快照不变，把目标人格记入独立的 pendingPresets，
+        // 仅在下次发 /new 或 /bot-new 开新会话时消费生效（空闲回收/重启 resume 旧会话绝不误挂）！
+        if (activeRecord.agentPreset && activeRecord.agentPreset === presetId) {
+          try { this.modelResolver.clearPendingPreset(key); } catch { /* ignore */ }
+          return 'ok';
+        }
+        const persisted = (() => {
+          try { return this.modelResolver.setPendingPreset(key, presetId); } catch { return false; }
+        })();
+        if (!persisted) {
+          this.logger.warn(`switchPreset locked-save failed(write): key=${key} preset=${presetId}`);
           return 'locked';
         }
         this.logger.info(`switchPreset deferred(locked): key=${key} → nextSessionPreset=${presetId} (active=${activeRecord.agentPreset ?? 'none'})`);
@@ -1508,15 +1537,27 @@ export class SessionManager {
         this.bumpEpoch(key);
         this.modelResolver.setSessionId(key, childId);
         finalSid = childId;
-      }
-      if (presetOverride) {
-        try { this.modelResolver.setSessionPreset(key, presetOverride); } catch { /* ignore */ }
+        if (promotedPreset) {
+          try {
+            this.modelResolver.setSessionPreset(key, promotedPreset);
+            this.modelResolver.clearPendingPreset(key);
+          } catch { /* ignore */ }
+        }
+      } else if (presetOverride) {
+        try {
+          this.modelResolver.setSessionPreset(key, presetOverride);
+          this.modelResolver.clearPendingPreset(key);
+        } catch { /* ignore */ }
       }
       return { status: 'degraded', sessionId: finalSid };
     };
 
     const sessionsService = this.getSessionsService();
-    const composed = await this.composePreset(presetOverride ?? this.effectivePreset(key));
+    // 仅在「全新会话（inherit=false）」或显式传入 presetOverride 时消费 pendingPreset；
+    // 继承历史切模型（inherit=true 且未指定 presetOverride）沿用当前会话 preset，不动待生效预约。
+    const pendingPreset = (!inherit && !presetOverride) ? this.modelResolver.getPendingPreset(key) : undefined;
+    const promotedPreset = presetOverride ?? pendingPreset;
+    const composed = await this.composePreset(promotedPreset ?? this.effectivePreset(key));
     if (isAlreadyReplaced()) {
       this.logger.warn(`fork 在 composePreset 期间已被并发替换，提前放弃: key=${key}`);
       return { status: 'superseded' };
@@ -1679,10 +1720,13 @@ export class SessionManager {
 
     this.bumpEpoch(key);
     this.modelResolver.setSessionId(key, childId);
-    // ★ 2026-12-06（CodeRabbit 第九轮 Minor）：显式人格偏好必须与新会话记录同步提交，
+    // ★ 2026-12-06（CodeRabbit 第九轮 Minor）：显式人格偏好或消费的 pendingPreset 必须与新会话记录同步提交，
     //   避免提交 record 后再经微任务落盘导致并发无参 /new 读到旧人格。
-    if (presetOverride) {
-      try { this.modelResolver.setSessionPreset(key, presetOverride); } catch { /* ignore */ }
+    if (promotedPreset) {
+      try {
+        this.modelResolver.setSessionPreset(key, composed.agentPreset || promotedPreset);
+        this.modelResolver.clearPendingPreset(key);
+      } catch { /* ignore */ }
     }
 
     // ★ 2026-11-15（CodeRabbit）：**在 await 之后、替换记录之前**读旧 id。
@@ -2286,7 +2330,7 @@ export class SessionManager {
     peerId: string,
     senderId: string,
     replyTarget: ReplyTarget,
-    opts?: { forceNew?: boolean },
+    opts?: { forceNew?: boolean; presetOverride?: string },
   ): Promise<SessionRecord> {
     const key = this.sessionKey(scope, peerId);
     /**
@@ -2448,6 +2492,7 @@ export class SessionManager {
     let agentPreset: string | undefined;
     let inheritedParentPreset: string | undefined;
     let createdInWantCwd = false;
+    let consumedNewSessionPreset: string | undefined;
     // 每次 getOrCreate 调用私有的 setup ctx 捕获，避免并发建会话交错写坏实例级共享字段（CWE-362）
     let localSetupCtx: Context | undefined;
     const captureSetup = (
@@ -2478,11 +2523,15 @@ export class SessionManager {
       const trackedInflightSids = new Set<string>([String(sessionId)]);
       this.trackInflightCreate(String(sessionId), key);
       try {
-      // preset 只解析一次：resume/create 共用同一组合(会话覆盖 > config), 避免重复 resolve/mount 目录
-      const composed = await this.composePreset(this.effectivePreset(key));
+      // resume 严格沿用该会话自身预设（slim 建档快照 > sessionPresets > config.preset），绝不提前挂载 pendingPresets
+      const resumePresetArg = this.slimBindingOf(sessionId)?.presetId || this.effectivePreset(key);
+      const composed = await this.composePreset(resumePresetArg);
       const slimPlan = this.resolveSlimPlan(key);
       agentPreset = composed.agentPreset;
       try {
+        if (opts?.forceNew) {
+          throw new Error('forceNew: skip resume and create fresh session');
+        }
         const hasExplicitOverride = this.modelResolver.hasOverride(key, sessionId);
         const resumeRoute = this.modelResolver.getResumeRoute(key, sessionId);
         const resumed = await this.agents.resume({
@@ -2554,6 +2603,15 @@ export class SessionManager {
             }
           }
           try {
+            // 新建会话（全新首条 / forceNew / resume 坏档回退）才消费 presetOverride 或 pendingPreset
+            const newSessionPresetArg = opts?.presetOverride ?? this.modelResolver.getPendingPreset(key);
+            const createComposed = newSessionPresetArg && newSessionPresetArg !== composed.agentPreset
+              ? await this.composePreset(newSessionPresetArg)
+              : composed;
+            agentPreset = createComposed.agentPreset;
+            if (newSessionPresetArg) {
+              consumedNewSessionPreset = createComposed.agentPreset || newSessionPresetArg;
+            }
             localSetupCtx = undefined;
             const created = await this.agents.create({
               sessionId,
@@ -2562,7 +2620,7 @@ export class SessionManager {
                 ...(agentPreset ? { agentPreset } : {}),
               },
               ...(route ? { agentOptions: this.toAgentOptions(route) } : {}),
-              ...(composed.setup ? { setup: captureSetup(composed.setup, slimPlan) } : {}),
+              ...(createComposed.setup ? { setup: captureSetup(createComposed.setup, slimPlan) } : {}),
             });
             agent = created.agent;
             // ★ 2026-11-27：agentOptions 之外再显式写一次强度（新宿主按 agent.model.select 走每轮下发）
@@ -2571,7 +2629,7 @@ export class SessionManager {
             createdInWantCwd = true;
             this.logger.info(`created new session: key=${key} preset=${agentPreset ?? 'none'}`);
             // 需求 A · POC：新建会话建档（开关开着才有意义）
-            if (slimPlan && composed.setup && !this.lockSlimSession(sessionId, slimPlan, composed.agentPreset ?? '')) this.rollbackSlim(created.agent);
+            if (slimPlan && createComposed.setup && !this.lockSlimSession(sessionId, slimPlan, createComposed.agentPreset ?? '')) this.rollbackSlim(created.agent);
             // 记录配置指纹(create 用当前 cwd/preset; 下次配置变更据此弃旧开新)
             try { this.modelResolver.setSessionCfg(key, { cwd: wantCwd }); } catch { /* ignore */ }
           } catch (createErr) {
@@ -2586,6 +2644,14 @@ export class SessionManager {
             sessionId = rotated;
             trackedInflightSids.add(String(rotated));
             this.trackInflightCreate(String(rotated), key);
+            const retryPresetArg = opts?.presetOverride ?? this.modelResolver.getPendingPreset(key);
+            const retryComposed = retryPresetArg && retryPresetArg !== composed.agentPreset
+              ? await this.composePreset(retryPresetArg)
+              : composed;
+            agentPreset = retryComposed.agentPreset;
+            if (retryPresetArg) {
+              consumedNewSessionPreset = retryComposed.agentPreset || retryPresetArg;
+            }
             localSetupCtx = undefined;
             const created2 = await this.agents.create({
               sessionId: rotated,
@@ -2594,7 +2660,7 @@ export class SessionManager {
                 ...(agentPreset ? { agentPreset } : {}),
               },
               ...(route ? { agentOptions: this.toAgentOptions(route) } : {}),
-              ...(composed.setup ? { setup: captureSetup(composed.setup, slimPlan) } : {}),
+              ...(retryComposed.setup ? { setup: captureSetup(retryComposed.setup, slimPlan) } : {}),
             });
             agent = created2.agent;
             this.applyModelRoute(agent, route, 'create-effort');
@@ -2602,7 +2668,7 @@ export class SessionManager {
             createdInWantCwd = true;
             this.logger.info(`created new session(轮换后): key=${key} sessionId=${rotated} preset=${agentPreset ?? 'none'}`);
             // 需求 A · POC：新建会话建档（轮换后的 id）
-            if (slimPlan && composed.setup && !this.lockSlimSession(rotated, slimPlan, composed.agentPreset ?? '')) this.rollbackSlim(created2.agent);
+            if (slimPlan && retryComposed.setup && !this.lockSlimSession(rotated, slimPlan, retryComposed.agentPreset ?? '')) this.rollbackSlim(created2.agent);
           }
         }
       }
@@ -2741,7 +2807,10 @@ export class SessionManager {
       if (this.modelResolver.getSessionId(key) !== sessionId) {
         this.modelResolver.setSessionId(key, sessionId);
       }
-      if (inheritedParentPreset && !this.modelResolver.getSessionPreset(key)) {
+      if (consumedNewSessionPreset && createdInWantCwd) {
+        this.modelResolver.setSessionPreset(key, consumedNewSessionPreset);
+        this.modelResolver.clearPendingPreset(key);
+      } else if (inheritedParentPreset && !this.modelResolver.getSessionPreset(key)) {
         this.modelResolver.setSessionPreset(key, inheritedParentPreset);
       }
       // 仅在本次确按 wantCwd 新建了会话、或此前从未记录过 cwd 指纹时写入 wantCwd，

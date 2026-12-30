@@ -129,7 +129,10 @@ export default {
         catch (e) {
           errs.push('steer→' + String(e?.message ?? e).slice(0, 80));
           if (busy) await doInject('steer 失败 → 回落插话');
-          else await doFollow('steer 失败 → 回落 followup 唤醒');
+          else {
+            try { await doFollow('steer 失败 → 回落 followup 唤醒'); }
+            catch (e2) { errs.push('followup→' + String(e2?.message ?? e2).slice(0, 80)); await doInject('followup 失败 → 回落插话'); }
+          }
         }
       } else if (busy) {
         await doInject('忙 → 插话，不排下一回合');

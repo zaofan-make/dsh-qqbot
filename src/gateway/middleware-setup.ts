@@ -25,6 +25,7 @@ import {
 import type { ImQQBotConfig } from '../config.js';
 import { dataRootOf, stickerDirOf } from './data-root.js';
 import { extractSlashCommandTextForSelf, type MentionLike } from '../shared/mention-clean.js';
+import { isMessageFromBot } from '../shared/bot-attribution.js';
 import type { SessionManager } from '../session/index.js';
 import type { Logger } from '../types.js';
 import { buildCommandList } from '../commands/index.js';
@@ -350,17 +351,28 @@ export async function setupMiddlewares(
   // 2. 消息过滤：消息去重（skipSelfEcho:false 保留同群其他机器人发言，避免一刀切过滤 senderIsBot）
   bot.use(messageFilter({ skipSelfEcho: false }));
 
-  // 2.1 本实例精确自身回声过滤：仅丢弃命中本实例 pushSent 出站 messageId 的回声，放行同群其他机器人
-  if (typeof isSelfEchoId === 'function') {
-    bot.use(async (mCtx: MiddlewareContext, next: () => Promise<void>) => {
-      const mid = String((mCtx.message as { messageId?: string } | undefined)?.messageId ?? '').trim();
-      if (mid && isSelfEchoId(mid)) {
-        if (typeof mCtx.stop === 'function') mCtx.stop('self-echo:sent-id');
-        return;
-      }
-      await next();
-    });
-  }
+  // 2.1 本实例精确自身回声过滤：
+  //   - 主路径：命中本实例 pushSent 出站 messageId 的回声直接拦截，并顺手学习本机 senderId；
+  //   - 兜底：若事件自带 me===true，或标记为机器人且 senderId 命中已学习本机 senderId / appId，
+  //     同样拦截（覆盖 WS 回声抢跑 HTTP 响应与非 pushSent 的 SDK 直返命令回复，且绝不误杀同群其他机器人）。
+  const selfSenderIds = new Set<string>();
+  const appIdHint = String(config.appId ?? '').trim();
+  if (appIdHint) selfSenderIds.add(appIdHint);
+  bot.use(async (mCtx: MiddlewareContext, next: () => Promise<void>) => {
+    const m = mCtx.message as { messageId?: string; senderId?: string; me?: boolean } | undefined;
+    const mid = String(m?.messageId ?? '').trim();
+    const sid = String(m?.senderId ?? '').trim();
+    if (mid && typeof isSelfEchoId === 'function' && isSelfEchoId(mid)) {
+      if (sid && selfSenderIds.size < 32) selfSenderIds.add(sid);
+      if (typeof mCtx.stop === 'function') mCtx.stop('self-echo:sent-id');
+      return;
+    }
+    if (m?.me === true || (sid && isMessageFromBot(m) && selfSenderIds.has(sid))) {
+      if (typeof mCtx.stop === 'function') mCtx.stop('self-echo:sender-id');
+      return;
+    }
+    await next();
+  });
 
   // 3. 访问控制（白名单/开放/禁用）
   bot.use(accessPolicy({

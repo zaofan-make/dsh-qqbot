@@ -174,6 +174,7 @@ export interface MergedWindowItem {
 export function mergeWindowWithStore(storeHist: HistoryEntry[], entries: DebounceEntry[]): MergedWindowItem[] {
   const merged: MergedWindowItem[] = storeHist.map(h => {
     const ext = h as { mentioned?: boolean; me?: boolean; isBot?: boolean; bot?: boolean };
+    const isSelfH = ext.me === true || h.senderId === 'self';
     return {
       messageId: h.messageId,
       ts: h.timestamp || 0,
@@ -183,8 +184,8 @@ export function mergeWindowWithStore(storeHist: HistoryEntry[], entries: Debounc
       // 2026-09-15 修: store 条目上的[@过bot]标记要接过来(media-history 写入的 mentioned),
       //   否则只有[当前还在窗口里]的那条能靠 entries 循环补上, store 来源的会丢。
       wasMentioned: ext.mentioned === true,
-      ...(ext.me === true || h.senderId === 'self' ? { me: true } : {}),
-      ...(!ext.me && (ext.isBot === true || ext.bot === true) ? { isBot: true } : {}),
+      ...(isSelfH ? { me: true } : {}),
+      ...(!isSelfH && (ext.isBot === true || ext.bot === true) ? { isBot: true } : {}),
     };
   });
   for (const e of entries) {

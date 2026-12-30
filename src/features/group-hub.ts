@@ -281,23 +281,31 @@ export async function isHubPeerOf(
 }
 
 type WakeableAgent = {
-  steer?: (m: unknown) => void;
-  followup?: (m: unknown) => void;
+  steer?: (m: unknown) => unknown;
+  followup?: (m: unknown) => unknown;
 };
 
 /**
  * 优先走宿主原生 `agent.steer(msg)`（`target='next-step', wakeup=true`）：
  * - 目标空闲时立刻开回合唤醒；
  * - 目标正在跑长回合大步骤时，直接在下一个 step 边界插话消费，不再卡在下一回合排队区。
- * 旧宿主无 `steer` 时平滑回退 `followup`。
+ * 旧宿主无 `steer` 或 `steer` 异常时平滑回退 `followup`。
  */
-function deliverWakeMessage(a: WakeableAgent, msg: unknown): 'steer' | 'followup' | null {
+async function deliverWakeMessage(
+  a: WakeableAgent,
+  msg: unknown,
+  logger?: Logger,
+): Promise<'steer' | 'followup' | null> {
   if (typeof a.steer === 'function') {
-    a.steer(msg);
-    return 'steer';
+    try {
+      await Promise.resolve(a.steer(msg));
+      return 'steer';
+    } catch (err) {
+      logger?.warn?.(`[group-hub] agent.steer 失败，回落 followup: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
   if (typeof a.followup === 'function') {
-    a.followup(msg);
+    await Promise.resolve(a.followup(msg));
     return 'followup';
   }
   return null;
@@ -341,7 +349,7 @@ export async function wakeSessionAgent(
       //   而非预置的 `turnActive` —— 防止在 inbound.ts 的 `await callWakeHooks` 窗口抢跑时误继承主人身份。
       const hostBusy = rec.turnDispatched === true;
       if (!hostBusy) rec.turnSenderId = undefined; // 后台轮询/系统唤醒不赋予主人身份
-      const via = deliverWakeMessage(a, msg);
+      const via = await deliverWakeMessage(a, msg, logger);
       if (!via) return 'no-followup';
       markTurnDispatched(rec as never, Date.now(), { refresh: !hostBusy });
       logger.info(`[group-hub] 唤醒 agent(${sessionId.slice(0, 8)}…, via=${via}) ok`);
@@ -351,7 +359,7 @@ export async function wakeSessionAgent(
     const host = manager.findHostAgent(sessionId);
     if (host) {
       const a = host.agent as WakeableAgent;
-      const via = deliverWakeMessage(a, msg);
+      const via = await deliverWakeMessage(a, msg, logger);
       if (!via) return 'no-followup';
       logger.info(`[group-hub] 唤醒宿主 agent(${sessionId.slice(0, 8)}…, via=${via}) ok`);
       return 'ok';
@@ -361,7 +369,7 @@ export async function wakeSessionAgent(
     const resumed = await manager.resumeHostAgent(sessionId);
     if (resumed) {
       const a = resumed.agent as WakeableAgent;
-      const via = deliverWakeMessage(a, msg);
+      const via = await deliverWakeMessage(a, msg, logger);
       if (!via) return 'no-followup';
       logger.info(`[group-hub] resume+唤醒 agent(${sessionId.slice(0, 8)}…, via=${via}) ok`);
       return 'ok';

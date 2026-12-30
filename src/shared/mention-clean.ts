@@ -167,11 +167,33 @@ export function extractSlashCommandTextForSelf(input: SlashCommandMentionContext
     cmdText = raw.slice(leadingAngleMatch[0].length).trim();
     if (!cmdText.startsWith('/')) return null;
   } else if (raw.startsWith('@')) {
-    // 行首有纯文本 `@名称 /cmd`：群聊里仅当明确 @ 了本机才生效
-    const mPlain = /^(?:@[^\s/]+[\s,，:：]+)+(?=\/)/.exec(raw);
-    if (!mPlain) return null;
+    // 行首有纯文本 `@名称 /cmd`：单次 O(n) 线性扫描（避免正则字符类重叠导致 ReDoS），
+    // 仅允许连续的 `@名称` + 分隔符（空白/逗号/冒号）紧接 `/cmd`，且群聊里仅当明确 @ 了本机才生效。
+    let pos = 0;
+    const n = raw.length;
+    let sawPlainMention = false;
+    while (pos < n && raw.charCodeAt(pos) === 64 /* @ */) {
+      let i = pos + 1;
+      while (i < n) {
+        const ch = raw[i]!;
+        if (ch === '/' || ch === '@' || ch === ',' || ch === '，' || ch === ':' || ch === '：' || /\s/.test(ch)) break;
+        i += 1;
+      }
+      if (i === pos + 1) return null; // 孤立 `@` 无名称
+      let j = i;
+      while (j < n) {
+        const ch = raw[j]!;
+        if (ch === ',' || ch === '，' || ch === ':' || ch === '：' || /\s/.test(ch)) j += 1;
+        else break;
+      }
+      if (j === i) return null; // 名称后必须有分隔符
+      sawPlainMention = true;
+      pos = j;
+      if (pos < n && raw[pos] === '/') break;
+    }
+    if (!sawPlainMention || pos >= n || raw[pos] !== '/') return null;
     if (!targetedSelf) return null;
-    cmdText = raw.slice(mPlain[0].length).trim();
+    cmdText = raw.slice(pos).trim();
     if (!cmdText.startsWith('/')) return null;
   } else if (!raw.startsWith('/')) {
     return null;

@@ -701,11 +701,13 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
         const selfCmdText = extractOfficialSelfCmdText(c);
         const cleaned = selfCmdText ? selfCmdText.replace(/<@!?[^>]+>\s*/g, '').trim() : '';
         const wasRewritten = rawText !== origStrippedText;
-        const cmdNameFromEnv = !wasRewritten && env.command?.name ? String(env.command.name).trim().toLowerCase() : '';
+        // 群聊中若 extractOfficialSelfCmdText 已判定命令不属于本机（如 /cmd@other_bot 或 @other /cmd），严禁回退 env.command
+        const allowEnvFallback = !wasRewritten && (env.scope !== 'group' || selfCmdText !== null);
+        const cmdNameFromEnv = allowEnvFallback && env.command?.name ? String(env.command.name).trim().toLowerCase() : '';
         const match = cleaned.startsWith('/') ? /^(\S+)(?:\s+([\s\S]*))?$/.exec(cleaned.slice(1)) : null;
         const name = (match ? String(match[1]).toLowerCase() : '') || cmdNameFromEnv;
         const rawInput = (match ? String(match[2] ?? '').trim() : '')
-          || (!wasRewritten ? String(env.command?.rawInput ?? '').trim() : '');
+          || (allowEnvFallback ? String(env.command?.rawInput ?? '').trim() : '');
 
         if (!name) {
           await next();
@@ -746,11 +748,18 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
             `- 状态：${st.active ? '活跃' : '未建档（发普通消息即可开启）'}`,
             ...(st.sessionId ? [`- Session ID：\`${st.sessionId}\``] : []),
             ...(st.provider || st.model ? [`- 模型：${st.provider ?? '(默认)'}/${st.model ?? '(默认)'}`] : []),
-            ...(st.preset
-              ? [`- 预设：${st.preset}${st.nextPreset ? `（下次新会话：${st.nextPreset}）` : ''}`]
-              : (manager.getRecordedPreset(env.scope, env.peerId)
-                ? [`- 预设：${manager.getRecordedPreset(env.scope, env.peerId)}（已记录，开会话生效）`]
-                : [])),
+            ...(() => {
+              if (st.preset) {
+                return [`- 预设：${st.preset}${st.nextPreset ? `（下次新会话：${st.nextPreset}）` : ''}`];
+              }
+              if (st.nextPreset) {
+                return [st.active
+                  ? `- 预设：宿主当前（下次新会话：${st.nextPreset}）`
+                  : `- 预设：${st.nextPreset}（已记录，开会话生效）`];
+              }
+              const recPreset = !st.active ? manager.getRecordedPreset(env.scope, env.peerId) : undefined;
+              return recPreset ? [`- 预设：${recPreset}（已记录，开会话生效）`] : [];
+            })(),
             ...(typeof st.messageCount === 'number' ? [`- 历史事件数：${st.messageCount}`] : []),
           ];
           await sender.sendMarkdown(replyTarget, lines.join('\n'));

@@ -161,9 +161,9 @@ describe('群聊 @其他机器人 /cmd 隔离与 @自己 / 裸命令放行', () 
     } as never, '猫猫', ['cat_bot']);
     expect(envBare.command).toEqual({ name: 'preset', rawInput: '' });
 
-    // Satori 兜底路径同样校验 /cmd@other_bot
+    // Satori 兜底路径：bot.username 与显示名 botLabel 不同时，本机 /cmd@username 仍正确解析，其他机器人拒绝
     const satoriOther = fromSatoriSession({
-      bot: { id: 'telegram:111', platform: 'telegram', selfId: '111' },
+      bot: { id: 'telegram:111', platform: 'telegram', selfId: '111', username: 'cat_bot' },
       message: {
         id: 'm2',
         chat: { id: 'g1', type: 'group' },
@@ -171,7 +171,44 @@ describe('群聊 @其他机器人 /cmd 隔离与 @自己 / 裸命令放行', () 
         text: '/preset@whale_bot',
         mentions: { self: false, all: false },
       },
-    } as never, 'cat_bot');
+    } as never, '猫猫');
     expect(satoriOther.command).toBeUndefined();
+
+    const satoriSelfUsername = fromSatoriSession({
+      bot: { id: 'telegram:111', platform: 'telegram', selfId: '111', username: 'cat_bot' },
+      message: {
+        id: 'm3',
+        chat: { id: 'g1', type: 'group' },
+        sender: { id: 'u1', name: '早饭' },
+        text: '/status@cat_bot',
+        mentions: { self: true, all: false },
+      },
+    } as never, '猫猫');
+    expect(satoriSelfUsername.command).toEqual({ name: 'status', rawInput: '' });
+
+    // 群聊回复本机消息（addressed=true）同时发 `/preset@whale_bot` 且上游已剥离 command.name 后缀时，仍必须拦截
+    const envReplyOtherSuffix = fromImMessageEvent({
+      ...baseEv,
+      message: {
+        ...baseEv.message,
+        content: { type: 'text', attrs: { content: '/preset@whale_bot' }, children: [] },
+        text: '/preset@whale_bot',
+        addressed: true,
+        mentions: { self: false, all: false, users: [] },
+        command: { name: 'preset', rawInput: '' },
+      },
+    } as never, '猫猫', ['cat_bot']);
+    expect(envReplyOtherSuffix.command).toBeUndefined();
+  });
+
+  it('纯文本 @ 扫描无指数回溯（防 ReDoS）', () => {
+    const t0 = Date.now();
+    const evil = '@a,'.repeat(100) + 'x';
+    expect(extractSlashCommandTextForSelf({
+      content: evil,
+      isGroup: true,
+      wasMentioned: true,
+    })).toBeNull();
+    expect(Date.now() - t0).toBeLessThan(100);
   });
 });

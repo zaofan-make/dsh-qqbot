@@ -8,7 +8,7 @@ import {
   isMessageFromBot,
 } from './bot-attribution.js';
 import { appendMsgHistory, findSenderByQuote, initMsgHistory, readMsgHistory } from '../features/msg-history.js';
-import { buildUserMessage } from '../transport/inbound.js';
+import { buildQuoteBlock, buildUserMessage } from '../transport/inbound.js';
 import { buildInterjectText, mergeWindowWithStore } from '../gateway/debounce.js';
 import { chatLedgerRecorder, groupMembersPath, ledgerPath, readGroupMembers, readLedger } from '../features/chat-ledger.js';
 import { closeFileAsync, flushAll } from './async-append.js';
@@ -40,12 +40,33 @@ describe('多机器人消息历史台账、回声过滤与归属区分', () => {
     expect(tracker.has('m-19')).toBe(true);
   });
 
-  it('同名其他机器人按 senderId 短码彻底区分，不与本机或其他机器人混用标签', () => {
+  it('同名其他机器人按 senderId 短码彻底区分（含原始昵称带「其他机器人:」前缀与超长昵称引用不截断短码）', () => {
     const a = formatOtherBotLabel('鲸鱼娘', 'AAAA1111BBBB2222CCCC3333DDD111111');
     const b = formatOtherBotLabel('鲸鱼娘', 'AAAA1111BBBB2222CCCC3333DDD222222');
     expect(a).toBe('其他机器人:鲸鱼娘#111111');
     expect(b).toBe('其他机器人:鲸鱼娘#222222');
     expect(a).not.toBe(b);
+
+    // 原始昵称以「其他机器人:」开头但未带当前 senderId 短码时，绝不跳过短码
+    const prefA = formatOtherBotLabel('其他机器人:鲸鱼', 'BOT_OPENID_111111');
+    const prefB = formatOtherBotLabel('其他机器人:鲸鱼', 'BOT_OPENID_222222');
+    expect(prefA).toBe('其他机器人:鲸鱼#111111');
+    expect(prefB).toBe('其他机器人:鲸鱼#222222');
+    expect(prefA).not.toBe(prefB);
+    // 已含完整短码的幂等复用
+    expect(formatOtherBotLabel(prefA, 'BOT_OPENID_111111')).toBe(prefA);
+
+    // 超长昵称经 formatHistoryQuoteSender + buildQuoteBlock（32 字限制）后仍保留完整 6 位短码
+    const qLong1 = formatHistoryQuoteSender({ s: 'BOT_OPENID_ABCDE1', n: 'abcdefghijklmnopqrst', bot: true });
+    const qLong2 = formatHistoryQuoteSender({ s: 'BOT_OPENID_ABCDE2', n: 'abcdefghijklmnopqrst', bot: true });
+    expect((qLong1.senderName ?? '').length).toBeLessThanOrEqual(32);
+    expect(qLong1.senderName).toContain('#ABCDE1');
+    expect(qLong2.senderName).toContain('#ABCDE2');
+    const blk1 = buildQuoteBlock({ text: '测试引用', senderName: qLong1.senderName, senderId: qLong1.senderId }, '');
+    const blk2 = buildQuoteBlock({ text: '测试引用', senderName: qLong2.senderName, senderId: qLong2.senderId }, '');
+    expect(blk1).toContain('#ABCDE1]');
+    expect(blk2).toContain('#ABCDE2]');
+    expect(blk1).not.toBe(blk2);
 
     expect(formatHistoryQuoteSender({ s: 'self', n: '机器人', me: true })).toEqual({
       senderName: '你',

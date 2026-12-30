@@ -50,18 +50,34 @@ describe('DSH 0.4.1+ agentPresets.select 兼容与锁定态提示', () => {
     root: string,
     presetsSvc: Record<string, unknown>,
     extraCfg: Record<string, unknown> = {},
+    opts?: {
+      withSessionsService?: boolean;
+      liveAgent?: DshAgentHandle['agent'];
+      onResume?: (args: { resumeSessionId: string; setup?: (ctx: unknown) => Promise<void> | void }) => Promise<DshAgentHandle>;
+    },
   ) {
     const ctx = {
-      get: (name: string) => (name === 'agentPresets' ? presetsSvc : undefined),
+      get: (name: string) => {
+        if (name === 'agentPresets') return presetsSvc;
+        if (name === 'sessions' && opts?.withSessionsService) return { fork: vi.fn() };
+        return undefined;
+      },
     };
-    let createdAgent: ReturnType<typeof makeAgent> | undefined;
+    const createdAgents: Array<{ sessionId: string; agentPreset?: string; agent: ReturnType<typeof makeAgent>['agent'] }> = [];
+    let seq = 0;
     const agents: DshAgentRegistry = {
-      get: () => undefined,
-      resume: vi.fn(async () => { throw new Error('no existing session'); }),
-      create: vi.fn(async ({ setup }) => {
-        createdAgent = makeAgent('sess-preset-1', ctx);
-        if (typeof setup === 'function') await setup(createdAgent.agent.ctx);
-        return createdAgent.handle;
+      get: () => opts?.liveAgent,
+      resume: vi.fn(async (args) => {
+        if (opts?.onResume) return opts.onResume(args);
+        throw new Error('no existing session');
+      }),
+      create: vi.fn(async ({ sessionId, meta, setup }) => {
+        seq += 1;
+        const sid = sessionId || `sess-preset-${seq}`;
+        const built = makeAgent(sid, ctx);
+        if (typeof setup === 'function') await setup(built.agent.ctx);
+        createdAgents.push({ sessionId: sid, agentPreset: meta?.agentPreset, agent: built.agent });
+        return built.handle;
       }),
     };
     const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
@@ -72,7 +88,13 @@ describe('DSH 0.4.1+ agentPresets.select 兼容与锁定态提示', () => {
       { appId: 'bot1', cwd: root, dataRoot: root, sessionIdleTimeout: 0, ...extraCfg } as Args[2],
       logger,
     );
-    return { manager, getAgent: () => createdAgent?.agent, logger };
+    return {
+      manager,
+      agents,
+      createdAgents,
+      getAgent: () => createdAgents[createdAgents.length - 1]?.agent,
+      logger,
+    };
   }
 
   it('优先调用 DSH 0.4.1+ agentPresets.select(agent, id) 并采纳返回的规范预设 ID（含持久化与 slim 快照）', async () => {
@@ -239,13 +261,14 @@ describe('DSH 0.4.1+ agentPresets.select 兼容与锁定态提示', () => {
     }
   });
 
-  it('agentPresets.select 抛 agent-preset/locked 时返回 deferred：保持当前会话预设不变，并记录到 model-prefs.json 供下次开新会话生效', async () => {
+  it('agentPresets.select 抛 agent-preset/locked 时返回 deferred：保持当前会话预设不变，空闲 resume 不提前挂载，仅在 /new 建新会话时消费生效', async () => {
     const root = mkTempRoot('preset-select-locked');
     const lockedErr = Object.assign(new Error('This session has already started'), {
       isDSHRemoteError: true,
       code: 'agent-preset/locked',
     });
     const select = vi.fn(async () => { throw lockedErr; });
+    const mount = vi.fn(async () => {});
     const presetsSvc = {
       defaultId: 'default',
       list: async () => [
@@ -254,34 +277,108 @@ describe('DSH 0.4.1+ agentPresets.select 兼容与锁定态提示', () => {
         { id: 'cat', name: '猫娘' },
       ],
       resolve: async (id?: string) => ({ id: id || 'default' }),
-      mount: async () => {},
+      mount,
       select,
     };
 
-    const { manager } = createManagerWithPresets(root, presetsSvc);
+    let resumedCount = 0;
+    const { manager, createdAgents } = createManagerWithPresets(root, presetsSvc, {}, {
+      withSessionsService: true,
+      onResume: async ({ resumeSessionId, setup }) => {
+        // 仅在首次已建档后的恢复模拟磁盘已有旧会话
+        if (createdAgents.length === 0) throw new Error('no existing session');
+        resumedCount += 1;
+        const built = makeAgent(resumeSessionId, { get: (n: string) => (n === 'agentPresets' ? presetsSvc : undefined) });
+        if (typeof setup === 'function') await setup(built.agent.ctx);
+        return built.handle;
+      },
+    });
     try {
       await manager.getOrCreate('group', 'g1', 'u1', { scope: 'group', targetId: 'g1' });
       expect(manager.getEffectivePreset('group', 'g1')).toBe('default');
+      expect(createdAgents).toHaveLength(1);
 
       const res = await manager.switchPreset('group', 'g1', 'whale');
       expect(res).toBe('deferred');
       // 当前正在运行的会话仍保持 default，不被误改
       expect(manager.getEffectivePreset('group', 'g1')).toBe('default');
-      // 但已写入本会话偏好，并体现在 pendingPreset 与 getStatus().nextPreset 中
-      expect(manager.getRecordedPreset('group', 'g1')).toBe('whale');
       expect(manager.getPendingPreset('group', 'g1')).toBe('whale');
       expect(manager.getStatus('group', 'g1').nextPreset).toBe('whale');
 
-      // 嵌套 cause 中的 code 也应被准确识别为 locked → deferred 并更新记录
+      // 模拟空闲回收：从内存摘除活跃记录后再来消息触发 resume → 必须沿用旧会话 default，绝不把 pending whale 挂到旧会话！
+      const sessionsMap = (manager as unknown as { sessions: Map<string, unknown> }).sessions;
+      const key = 'qqbot:bot1:group:g1';
+      sessionsMap.delete(key);
+      mount.mockClear();
+      await manager.getOrCreate('group', 'g1', 'u1', { scope: 'group', targetId: 'g1' });
+      expect(resumedCount).toBe(1);
+      expect(mount).toHaveBeenCalledWith(expect.anything(), 'default');
+      expect(manager.getEffectivePreset('group', 'g1')).toBe('default');
+      expect(manager.getPendingPreset('group', 'g1')).toBe('whale');
+
+      // 嵌套 cause 中的 code 也应被准确识别为 locked → deferred 并更新待生效记录为 cat
       select.mockRejectedValueOnce(new Error('wrapped', { cause: { code: 'agent-preset/locked' } }));
       expect(await manager.switchPreset('group', 'g1', 'cat')).toBe('deferred');
       expect(manager.getPendingPreset('group', 'g1')).toBe('cat');
 
-      // 下次调用 startNewSession（无参 /new 或 /bot-new）时自动采用已记录的 cat
+      // 下次调用 startNewSession（无参 /new 或 /bot-new）真正新建 Agent，并挂载 cat
+      mount.mockClear();
       const startRes = await manager.startNewSession('group', 'g1', false);
-      expect(['forked', 'rotated']).toContain(startRes);
+      expect(startRes).toBe('forked');
+      expect(createdAgents).toHaveLength(2);
+      expect(createdAgents[1]?.agentPreset).toBe('cat');
+      expect(mount).toHaveBeenCalledWith(expect.anything(), 'cat');
+      expect(manager.getStatus('group', 'g1').active).toBe(true);
+      expect(manager.getStatus('group', 'g1').preset).toBe('cat');
       expect(manager.getEffectivePreset('group', 'g1')).toBe('cat');
       expect(manager.getPendingPreset('group', 'g1')).toBeUndefined();
+    } finally {
+      await manager.disposeAll();
+    }
+  });
+
+  it('借用宿主活 Agent（无 agentPreset）时 deferred 仍保留待生效预设，且不把它冒充为当前预设', async () => {
+    const root = mkTempRoot('preset-adopted-pending');
+    const lockedErr = Object.assign(new Error('This session has already started'), { code: 'agent-preset/locked' });
+    const presetsSvc = {
+      defaultId: 'default',
+      list: async () => [
+        { id: 'default', name: '默认' },
+        { id: 'whale', name: '鲸鱼娘' },
+      ],
+      resolve: async (id?: string) => ({ id: id || 'default' }),
+      mount: async () => {},
+      select: vi.fn(async () => { throw lockedErr; }),
+    };
+    const adopted = makeAgent('sess-adopted-1', { get: (n: string) => (n === 'agentPresets' ? presetsSvc : undefined) });
+    const { manager } = createManagerWithPresets(root, presetsSvc, {}, { liveAgent: adopted.agent });
+    try {
+      await manager.getOrCreate('group', 'g-adopt', 'u1', { scope: 'group', targetId: 'g-adopt' });
+      expect(await manager.switchPreset('group', 'g-adopt', 'whale')).toBe('deferred');
+      // 借用活 Agent 未知当前预设 → 不应把待生效 whale 错标成当前预设
+      expect(manager.getEffectivePreset('group', 'g-adopt')).toBeUndefined();
+      expect(manager.getPendingPreset('group', 'g-adopt')).toBe('whale');
+      expect(manager.getStatus('group', 'g-adopt').nextPreset).toBe('whale');
+    } finally {
+      await manager.disposeAll();
+    }
+  });
+
+  it('model-prefs.json 写盘失败时 switchPreset 绝不伪报 recorded/deferred 成功', async () => {
+    const { writeFileSync } = await import('node:fs');
+    const root = mkTempRoot('preset-write-fail');
+    // 把 .qqbot 占位成普通文件，强制触发 PrefsStore.write() 失败
+    writeFileSync(resolve(root, '.qqbot'), 'not-a-dir', 'utf8');
+    const presetsSvc = {
+      defaultId: 'default',
+      list: async () => [{ id: 'whale', name: '鲸鱼娘' }],
+      resolve: async (id?: string) => ({ id: id || 'default' }),
+      mount: async () => {},
+      select: vi.fn(async () => { throw Object.assign(new Error('locked'), { code: 'agent-preset/locked' }); }),
+    };
+    const { manager } = createManagerWithPresets(root, presetsSvc);
+    try {
+      expect(await manager.switchPreset('group', 'g-ro', 'whale')).toBe('recompose-failed');
     } finally {
       await manager.disposeAll();
     }

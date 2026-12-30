@@ -60,6 +60,8 @@ interface PrefsFile {
   sessionCfg?: Record<string, SessionCfgFingerprint>;
   /** sessionKey → 该会话的 preset 覆盖(/new <preset> 指定, 重启后按此恢复) */
   sessionPresets?: Record<string, string>;
+  /** sessionKey → 预约给「下次新建会话」的待生效 preset（锁定态 /preset 写入，resume 旧会话绝不读取） */
+  pendingPresets?: Record<string, string>;
 }
 
 export class PrefsStore {
@@ -71,6 +73,8 @@ export class PrefsStore {
   private sessionCfg = new Map<string, SessionCfgFingerprint>();
   /** per-peer 会话 preset 覆盖（内存态, /new <preset> 用） */
   private sessionPresets = new Map<string, string>();
+  /** per-peer 待生效 preset（内存态, /preset 在锁定会话或无活跃会话时预约，仅下次新建会话消费） */
+  private pendingPresets = new Map<string, string>();
   /** 隔离偏好文件路径 */
   private readonly prefsPath: string;
   private readonly debugLog?: DebugFn;
@@ -89,6 +93,7 @@ export class PrefsStore {
     sessionIds: new Map<string, string>(),
     sessionCfg: new Map<string, string>(),
     sessionPresets: new Map<string, string>(),
+    pendingPresets: new Map<string, string>(),
   };
   /**
    * 本进程**显式写过**的 override key（issue #120）。
@@ -258,6 +263,7 @@ export class PrefsStore {
     evict(this.sessionIds, this.deleted.sessionIds, (v) => PrefsStore.fpOf(v));
     evict(this.sessionCfg, this.deleted.sessionCfg, (v) => PrefsStore.fpOf(v));
     evict(this.sessionPresets, this.deleted.sessionPresets, (v) => PrefsStore.fpOf(v));
+    evict(this.pendingPresets, this.deleted.pendingPresets, (v) => PrefsStore.fpOf(v));
   }
 
   // ── Override 操作 ──
@@ -453,11 +459,11 @@ export class PrefsStore {
     return this.sessionPresets.get(sessionKey);
   }
 
-  setSessionPreset(sessionKey: string, preset: string): void {
-    if (this.isDiskUnchanged() && this.sessionPresets.get(sessionKey) === preset && !this.deleted.sessionPresets.has(sessionKey)) return;
+  setSessionPreset(sessionKey: string, preset: string): boolean {
+    if (this.isDiskUnchanged() && this.sessionPresets.get(sessionKey) === preset && !this.deleted.sessionPresets.has(sessionKey)) return true;
     this.sessionPresets.set(sessionKey, preset);
     this.deleted.sessionPresets.delete(sessionKey);
-    this.write();
+    return this.write();
   }
 
   clearSessionPreset(sessionKey: string): boolean {
@@ -468,6 +474,29 @@ export class PrefsStore {
       this.write();
     }
     return deleted;
+  }
+
+  // ── 下次新会话待生效 preset（/preset 记录式，与当前会话运行 preset 严格分离） ──
+
+  getPendingPreset(sessionKey: string): string | undefined {
+    return this.pendingPresets.get(sessionKey);
+  }
+
+  setPendingPreset(sessionKey: string, preset: string): boolean {
+    if (this.isDiskUnchanged() && this.pendingPresets.get(sessionKey) === preset && !this.deleted.pendingPresets.has(sessionKey)) return true;
+    this.pendingPresets.set(sessionKey, preset);
+    this.deleted.pendingPresets.delete(sessionKey);
+    return this.write();
+  }
+
+  clearPendingPreset(sessionKey: string): boolean {
+    const old = this.pendingPresets.get(sessionKey);
+    const deleted = this.pendingPresets.delete(sessionKey);
+    if (deleted) {
+      this.deleted.pendingPresets.set(sessionKey, PrefsStore.fpOf(old));
+      return this.write();
+    }
+    return true;
   }
 
   // ── 私有方法 ──
@@ -511,6 +540,11 @@ export class PrefsStore {
       if (data.sessionPresets && typeof data.sessionPresets === 'object') {
         for (const [key, preset] of Object.entries(data.sessionPresets)) {
           if (typeof preset === 'string' && preset) this.sessionPresets.set(key, preset);
+        }
+      }
+      if (data.pendingPresets && typeof data.pendingPresets === 'object') {
+        for (const [key, preset] of Object.entries(data.pendingPresets)) {
+          if (typeof preset === 'string' && preset) this.pendingPresets.set(key, preset);
         }
       }
       this.lastDiskSig = this.diskSig();
@@ -594,11 +628,13 @@ export class PrefsStore {
     };
     const cfg = pick(this.sessionCfg, disk?.sessionCfg, this.deleted.sessionCfg);
     const pre = pick(this.sessionPresets, disk?.sessionPresets, this.deleted.sessionPresets);
+    const pend = pick(this.pendingPresets, disk?.pendingPresets, this.deleted.pendingPresets);
     return {
       overrides: this.mergeOverrides(disk?.overrides),
       sessionIds: pick(this.sessionIds, disk?.sessionIds, this.deleted.sessionIds),
       ...(Object.keys(cfg).length > 0 ? { sessionCfg: cfg } : {}),
       ...(Object.keys(pre).length > 0 ? { sessionPresets: pre } : {}),
+      ...(Object.keys(pend).length > 0 ? { pendingPresets: pend } : {}),
     };
   }
 
@@ -651,7 +687,7 @@ export class PrefsStore {
     return out;
   }
 
-  private write(): void {
+  private write(): boolean {
     this.dirty = true;
     try {
       this.prune();   // 防无限膨胀
@@ -677,6 +713,7 @@ export class PrefsStore {
             tomb.delete(oldest);
           }
         }
+        return true;
       } catch (err) {
         try { unlinkSync(tmpPath); } catch { /* 可能不存在 */ }
         throw err;
@@ -686,6 +723,7 @@ export class PrefsStore {
       // 旧版只 debugLog（默认关）⇒ 写失败完全不可见。升级为可见告警。
       this.onError?.(msg);
       this.debugLog?.(msg);
+      return false;
     }
   }
 }

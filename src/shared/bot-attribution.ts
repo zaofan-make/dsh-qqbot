@@ -41,29 +41,59 @@ export function shortBotId(senderId: string | undefined | null): string {
   return s.length > 6 ? s.slice(-6) : s;
 }
 
-/** 构造「其他机器人」的唯一展示标签：`其他机器人:名字#短码`（同名机器人不串台） */
+/** 按 UTF-16 长度上限安全截断字符串（绝不拆断代理对） */
+function clipUtf16Safe(text: string, maxUnits: number): string {
+  if (maxUnits <= 0) return '';
+  if (text.length <= maxUnits) return text;
+  let out = '';
+  for (const ch of text) {
+    if (out.length + ch.length > maxUnits) break;
+    out += ch;
+  }
+  return out;
+}
+
+/** 构造「其他机器人」的唯一展示标签：`其他机器人:名字#短码`（同名机器人不串台；可选 maxLen 仅截断中间昵称，完整保留前缀与 `#短码`） */
 export function formatOtherBotLabel(
   senderName: string | undefined | null,
   senderId: string | undefined | null,
+  maxLen?: number,
 ): string {
   const sid = String(senderId ?? '').trim();
   const short = shortBotId(sid);
+  const suffix = short ? `#${short}` : '';
+  const prefix = '其他机器人:';
   const cleanName = cleanInboundText(senderName)
     .replace(/[\r\n]+/g, ' ')
     .replace(/\[/g, '［')
     .replace(/\]/g, '］')
     .trim();
-  const hasRealName = Boolean(cleanName && cleanName !== sid && !/^其他机器人(?::|$)/.test(cleanName));
-  if (hasRealName) {
-    return short ? `其他机器人:${cleanName}#${short}` : `其他机器人:${cleanName}`;
+
+  // 若原始昵称本身以「其他机器人:」开头：仅当已自带当前 senderId 的完整短码后缀时才复用，否则剥离前缀后按当前 senderId 重建
+  let body = cleanName;
+  if (body.startsWith(prefix)) {
+    if (!short || body.endsWith(suffix)) {
+      body = body.slice(prefix.length, suffix && body.endsWith(suffix) ? body.length - suffix.length : body.length).trim();
+    } else {
+      body = body.slice(prefix.length).trim();
+    }
+  } else if (body === '其他机器人') {
+    body = '';
   }
-  if (/^其他机器人(?::|$)/.test(cleanName)) {
-    return cleanName;
+
+  const hasRealName = Boolean(body && body !== sid);
+  let namePart = hasRealName ? body : '';
+  if (typeof maxLen === 'number' && Number.isFinite(maxLen) && maxLen > 0) {
+    const budget = Math.max(0, Math.floor(maxLen) - prefix.length - suffix.length);
+    if (namePart.length > budget) {
+      namePart = clipUtf16Safe(namePart, budget);
+    }
   }
-  return short ? `其他机器人:#${short}` : '其他机器人';
+  if (namePart) return `${prefix}${namePart}${suffix}`;
+  return suffix ? `${prefix}${suffix}` : '其他机器人';
 }
 
-/** 历史台账引用归属回填的统一格式化（自己→「你」；其他机器人→「其他机器人:名字#短码」；群友→原样） */
+/** 历史台账引用归属回填的统一格式化（自己→「你」；其他机器人→「其他机器人:名字#短码」且预留 32 码元防下游截断短码；群友→原样） */
 export function formatHistoryQuoteSender(rec: {
   s?: string;
   n?: string;
@@ -74,7 +104,7 @@ export function formatHistoryQuoteSender(rec: {
     return { senderName: '你', senderId: 'self', me: true };
   }
   if (rec.bot === true) {
-    return { senderName: formatOtherBotLabel(rec.n, rec.s), senderId: rec.s, bot: true };
+    return { senderName: formatOtherBotLabel(rec.n, rec.s, 32), senderId: rec.s, bot: true };
   }
   return { senderName: rec.n, senderId: rec.s };
 }
