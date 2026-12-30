@@ -6642,6 +6642,30 @@ getAll(scope) {
    - **关键踩坑 1（Cordis 4.x `fiber.dispose()` 挂起死锁）**：Cordis `fiber.dispose()` 内部 `while (this.inertia) await this.inertia` 会等待卡死的初始化；在 `ensureRootTelegramStore` 与 `mountManagedTelegramBot` 的失败清理路径上若无上限 `await fork.dispose()`，会永久吞掉初始化超时、锁死 `st.readyPromise` 或 `withSatoriLock(satoriId)`。改为有界等待（2s），未完成时登记到 `st.pendingCleanup` / `pendingBotCleanups` 后台继续收敛并立刻释放外层锁抛出原错；
    - **关键踩坑 2（`pendingCleanup` 顺序、循环重读、未解析 Promise 与就绪超时区分）**：① `ensureRootTelegramStore` 必须在检查 `root.get('telegram-store')` **之前**用共享期限 `while (st.pendingCleanup)` 循环等待清理结束（防旧卡死挂载短暂注册被误判为 `st.external = true`，以及防迟到补清替换清理链被漏等）；② 挂载返回普通 `Promise<Fiber>` 且超时时尚未解析时，必须将「等待 Promise 解析 → 清理迟到 Fiber」一并纳入 `pendingCleanup`（并用 `storeLateCleanupTracked` / `forkLateCleanupTracked` 隔离微任务交错与链循环）；③ `mountManagedTelegramBot` 的 `Promise.race` 显式区分 `'settled'` 与 `'timeout'`，超时必设 `initFailed = true` 进入清理，绝不因 `constructed=true` 误放行；④ `src/index.ts` 扩展自动重试正则覆盖 `清理尚未完成|已拒绝并发重挂`，并统一错误文案带 `已中止本次重挂载`，使旧清理完成后账号自动恢复上线。
 
+### 64. 精确预设编辑器（失效诊断、行级保真工具编辑、官方同步与安全删预设）及 `switchPreset` 并发收口（PR #184，v2.1.8，2026-12-30）
+
+1. **核心模块与行级保真设计（`src/shared/preset-patch-editor.ts`，34 项单测 `preset-patch-editor.test.ts`）**：
+   - **严禁全文件 YAML 序列化重排**：`cordis.patch.yml` 含大量 Cordis `!!js` 条件表达式、用户注释、CRLF/LF 混排及其他插件配置；全量编辑必须采用行级精确切片 + 缩进/换行符保真，并在落盘前经 `validatePatchIntegrity()` 校验。
+   - **真实 `js-yaml` 只读完整性守卫（`CORDIS_VERIFY_SCHEMA`）**：`validatePatchIntegrity` 同时执行 ① 外层条目 ID 不丢失核验（兼容首行不是 `- id:` 的任意键序），② 复用运行时依赖 `js-yaml` 注册只读 `!!js` / `!!js/function` / `!!js/regexp` / `!!js/undefined` 类型（绝不执行 JS，且最多 8 步动态容忍原文件已有的自定义 `!tag` 与历史 `duplicated mapping key`），完整校验 YAML 语法、顶层数组结构与锚点/别名引用（`&shared` / `*shared`），从根源阻断悬空别名或非法缩进写入共享 patch。
+   - **YAML 块标量与边界踩坑总结**：
+     - `blockScalarKeyIndent`（以及 `settings-host.js` 的 `quoteNumericIds`）必须区分 `- key: |-`（基线为 `leadingSpaces + dashPrefix.length`，绝不能用 `- ` 缩进，否则同条目兄弟属性 `id:` / `name:` / `disabled:` 会被整段吞掉）与 `key: |-` / `- |-`，同时支持 `!!js |` 标签前缀与 `[+-][1-9]?` / `[1-9][+-]?` 指示符；
+     - `plugins:` 与分组 `config:` 均须支持 0 缩进合法 YAML 序列（`ci < keyIndent || (ci === keyIndent && !/^\s*-\s+/.test(l))`）、行内空数组 `[]`（写子项前经 `stripInlineEmptyArray` 剥离 `[]`，顶层删空时经 `setInlineEmptyArray` 写回 `[]` 且保留 `&anchor`/`!!tag`）、以及仅含 YAML 锚点/标签的块序列头（`config: &tools` / `config: !!seq`）；
+     - **不透明分组 `config` 判定红线**：必须严格限定 `entry.group && entry.configInlineNonEmpty`（**绝不能对普通非分组插件的 `config: {}` / `config: { timeout: 5000 }` 触发**），且对分组头后实际内容不是 `- ` 块列表的跨行 flow 数组（如 `config: &tools\n  [{ ... }]`）同样判为不透明，在 `toggle`/`delete`/`add-from`/`sync-official` 四处一致拒绝，防止绕过 `persona` 保护；
+     - **多行 `disabled`**：记录 `[disabledLine, disabledEndLine)` 完整范围（含 `disabled: !!js |\n  expr`），停用/启用整体替换或删除；首行 `- disabled:` 删除时将 `- ` 列表标记下传至下一直接属性行；
+     - **任意深度嵌套分组**：`addPresetPluginsFromDocInPatch` 沿来源祖先链向上寻找目标最近既有祖先并树形合并 `MissingShellNode`，顶层桶键用 `Symbol('root')` 防与名为 `__ROOT__` 的分组碰撞，同 `at` 插入块严格按 `depth` 从深到浅、顶层（`depth = 0`）最后排列；`syncPresetToolsWithDocInPatch` 采用递归裁剪 `renderPrunedSubtree` + `renderOfficialNode` 完整保留多层第三方叶子（如 `outer/inner/custom`）与中间分组 `disabled`/`isolate`；跨文档身份比对绝不把无 `id` 位置号 `#0`/`#1` 当身份（无 `id` 叶子按模块名，无 `id` 分组按子项内容签名 `anonGroupSig`）；
+     - **诊断匹配与删除定界**：`findDiagFor` 优先完整 `path + moduleName`，裸 `id` 仅在唯一且无模块名冲突时回退（防止同名不同模块误删健康工具）；`deleteCustomPresetInPatch` 识别 `- insert:` 同级 `after:`/`before:` 边界并用 `trimTrailingSiblingComments` 保护下一顶层块注释。
+
+2. **服务端管理路由与安全落盘（`settings-host.js`）**：
+   - `listPresets()` 透传宿主 `agentPresets.list()` 的 `broken`、`brokenCount`、`builtIn`、`inPatch`、`description`、`isDefault`；新增 7 个受同源信任栅栏保护的路由：`/presets/inspect`、`/presets/source-rows`、`/presets/tools/toggle`（强制校验 `typeof disabled === 'boolean'`）、`/presets/tools/delete`（支持 `pruneBroken: true`）、`/presets/tools/add-from`、`/presets/tools/sync-official`（支持 `dryRun` Diff 预览）、`/presets/delete`（拒绝内置预设，检测账号占用与 `ap.defaultId` 返 409 二次确认）；
+   - 所有写路由均把全部异步宿主调用（`list`/`compositionInventory`/`readDocument`）前置到 `readFileSync(PATCH_FILE)` 之前，读→改→原子 `renameSync` 全程同步无 TOCTOU；`writePresetPatchAtomically` 保留原 `PATCH_FILE` 权限（缺省 `0o600`），`.bak` 收紧至 `(origMode & 0o600) || 0o600` 并在备份失败时返回 `backup: ''`；`quoteNumericIds` 升级为块标量感知，不再改写 `persona` 正文里的 `- id: 123`。
+
+3. **Web 面板精确预设编辑器状态机（`client/qqbot-settings.js`）**：
+   - 预设列表刷新拆为独立 `refreshPresetsOnly()`（绝不调 `load(true)` 冲掉未保存账号表单草稿），且 `presetListTimersRef` 与 `inspectTimersRef` 双池分离（打开/关闭/删除编辑器仅清诊断计时器，不取消复制/新建/删除后的列表 HMR 刷新）；
+   - 任意工具写盘成功后立刻置 `inspectStale = true` 锁住行内按钮并立即拉取 `fetchInspect` 刷新索引（防止误点过期 `#0`/`#1` 位置路径），同时关闭可能打开的同步预览面板；`syncPreviewBusy` 与 `syncApplyBusy` 拆锁，并配合 `activeEditIdRef` + 序列号 Ref 严格隔离跨预设异步回调。
+
+4. **`switchPreset` 并发收口（PR #183 遗留 3 处 Minor，`src/session/session-manager.ts`）**：
+   - 在 `await hasPreset` 之前即快照 `origAgent` 与 `origSessionId`；通过 `resolveActiveSameSession()` 统一校验 `before-apply` / `after-apply` / `on-error` 三处，既支持借用记录空闲回收后重建但仍指向同一会话时正确写回，又保证换代后旧 `select()` 报错返回 `'stale'` 而非误报 `'recompose-failed'`。
+
 
 
 
