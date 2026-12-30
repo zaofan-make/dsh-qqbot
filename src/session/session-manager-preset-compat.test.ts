@@ -170,6 +170,75 @@ describe('DSH 0.4.1+ agentPresets.select 兼容与锁定态提示', () => {
     }
   });
 
+  it('hasPreset 等待期间换代返回 stale；借用记录重建仍指向同 agent/sessionId 时正常成功；换代后旧 select 报错也返回 stale', async () => {
+    const root = mkTempRoot('preset-select-stale-edges');
+    let releaseList!: () => void;
+    let blockList = false;
+    let rejectSelect!: (e: unknown) => void;
+    let selectMode: 'ok' | 'reject' = 'ok';
+    const select = vi.fn(() => {
+      if (selectMode === 'reject') {
+        return new Promise<string>((_res, rej) => { rejectSelect = rej; });
+      }
+      return Promise.resolve('whale');
+    });
+    const presetsSvc = {
+      defaultId: 'default',
+      list: async () => {
+        if (blockList) {
+          await new Promise<void>((r) => { releaseList = r; });
+        }
+        return [
+          { id: 'default', name: '默认' },
+          { id: 'whale', name: '鲸鱼娘' },
+        ];
+      },
+      resolve: async (id?: string) => ({ id: id || 'default' }),
+      mount: async () => {},
+      select,
+    };
+
+    const { manager } = createManagerWithPresets(root, presetsSvc);
+    try {
+      await manager.getOrCreate('group', 'g1', 'u1', { scope: 'group', targetId: 'g1' });
+      const key = 'qqbot:bot1:group:g1';
+      const sessions = (manager as unknown as { sessions: Map<string, { sessionId: string; agent: unknown; agentPreset?: string }> }).sessions;
+
+      // 1. 借用记录对象被重建，但仍指向同一 agent 与 sessionId → 仍视为同一会话并更新新记录
+      const oldRec = sessions.get(key)!;
+      const clonedRec = { ...oldRec };
+      select.mockImplementationOnce(async () => {
+        sessions.set(key, clonedRec);
+        return 'whale';
+      });
+      expect(await manager.switchPreset('group', 'g1', 'whale')).toBe('ok');
+      expect(clonedRec.agentPreset).toBe('whale');
+
+      // 2. hasPreset 等待期间会话被 /new 换代 → 返回 stale 且不调用 select
+      select.mockClear();
+      blockList = true;
+      const p1 = manager.switchPreset('group', 'g1', 'default');
+      await vi.waitFor(() => expect(releaseList).toBeTypeOf('function'));
+      clonedRec.sessionId = 'sess-after-new';
+      clonedRec.agent = makeAgent('sess-after-new', {}).agent;
+      blockList = false;
+      releaseList();
+      expect(await p1).toBe('stale');
+      expect(select).not.toHaveBeenCalled();
+
+      // 3. select 等待期间会话换代，随后旧 select 抛 agent-preset/locked → 返回 stale 而非误报新会话 locked
+      selectMode = 'reject';
+      const p2 = manager.switchPreset('group', 'g1', 'default');
+      await vi.waitFor(() => expect(rejectSelect).toBeTypeOf('function'));
+      clonedRec.sessionId = 'sess-after-new-2';
+      clonedRec.agent = makeAgent('sess-after-new-2', {}).agent;
+      rejectSelect(Object.assign(new Error('locked'), { code: 'agent-preset/locked' }));
+      expect(await p2).toBe('stale');
+    } finally {
+      await manager.disposeAll();
+    }
+  });
+
   it('agentPresets.select 抛 agent-preset/locked 时返回 locked 且不覆写当前预设', async () => {
     const root = mkTempRoot('preset-select-locked');
     const lockedErr = Object.assign(new Error('This session has already started'), {

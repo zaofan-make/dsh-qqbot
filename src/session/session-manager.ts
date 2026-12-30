@@ -1108,13 +1108,25 @@ export class SessionManager {
     presetId: string,
   ): Promise<'ok' | 'no-session' | 'no-preset' | 'locked' | 'stale' | 'recompose-failed'> {
     const key = this.sessionKey(scope, peerId);
-    if (!this.sessions.has(key)) return 'no-session';
+    // 在 await hasPreset 之前保存完整会话快照（record + agent + sessionId），防止等待期间 /new 替换后误写新会话
+    const initialRecord = this.sessions.get(key);
+    if (!initialRecord) return 'no-session';
+    const origAgent = initialRecord.agent;
+    const origSessionId = initialRecord.sessionId;
     if (!(await this.hasPreset(presetId))) return 'no-preset';
-    // 在 await hasPreset 之后重新取当前 record 并快照 agent / sessionId，避免期间被 /new 或回收替换
-    const record = this.sessions.get(key);
-    if (!record) return 'no-session';
-    const origAgent = record.agent;
-    const origSessionId = record.sessionId;
+
+    // 解析当前记录：区分「借用记录空闲回收后复用同一 agent + sessionId 重建」与「真正换代为新会话」
+    const resolveActiveSameSession = (): SessionRecord | null => {
+      const cur = this.sessions.get(key);
+      if (!cur) return null;
+      if (cur.agent !== origAgent || cur.sessionId !== origSessionId) return null;
+      return cur;
+    };
+    if (!resolveActiveSameSession()) {
+      this.logger.warn(`switchPreset stale(before-apply): key=${key} 会话已在校验期间更替，放弃切换`);
+      return 'stale';
+    }
+
     const agent = origAgent;
     const agentCtx = (agent as { ctx?: Context } | undefined)?.ctx;
 
@@ -1142,8 +1154,10 @@ export class SessionManager {
         this.logger.warn(`switchPreset: 宿主未提供 agentPresets.select / recompose, 回退新会话通道`);
         return 'recompose-failed';
       }
-      // 并发防写回：等待 select/recompose 期间若用户执行了 /new 换代，绝不把旧切换写回新会话
-      if (this.sessions.get(key) !== record || record.agent !== origAgent || record.sessionId !== origSessionId) {
+      // 并发防写回：等待 select/recompose 期间若会话已真正换代（agent 或 sessionId 改变），放弃写回；
+      // 若仅是借用记录重建且仍指向同一 agent + sessionId，则同步更新新记录状态。
+      const activeRecord = resolveActiveSameSession();
+      if (!activeRecord) {
         this.logger.warn(`switchPreset stale(after-apply): key=${key} 会话已在切换期间重建，放弃写回旧预设`);
         return 'stale';
       }
@@ -1162,11 +1176,15 @@ export class SessionManager {
       }
       // 记录会话 preset 覆盖(重启后恢复同人格; 与 /new 一致)
       try { this.modelResolver.setSessionPreset(key, appliedPresetId); } catch { /* ignore */ }
-      // 更新 record 上的 agentPreset 展示字段(会话状态/日志用)
-      record.agentPreset = appliedPresetId;
+      // 更新当前活跃记录上的 agentPreset 展示字段(会话状态/日志用)
+      activeRecord.agentPreset = appliedPresetId;
       this.logger.info(`switchPreset ok: key=${key} → preset=${appliedPresetId} (host ${channelUsed}, 热切不丢历史)`);
       return 'ok';
     } catch (err) {
+      if (!resolveActiveSameSession()) {
+        this.logger.warn(`switchPreset stale(on-error): key=${key} 会话已在切换期间重建，忽略旧会话宿主错误`);
+        return 'stale';
+      }
       const reason = this.classifyPresetSwitchError(err);
       this.logger.warn(`switchPreset failed(${reason}): key=${key} err=${err instanceof Error ? err.message : String(err)}`);
       return reason;

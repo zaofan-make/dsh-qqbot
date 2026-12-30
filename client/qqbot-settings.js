@@ -3935,14 +3935,54 @@ window.__ModuleLoader__.load({
       var [tgEnv, setTgEnv] = useState(null) // {installed, hasStore, hasAdapter, installCommand}
       var [proxyTest, setProxyTest] = useState({}) // { [instId]: { busy, ok, latencyMs, proxyDisplay, target, error } }
       var [editP, setEditP] = useState(null)
+      var [editTab, setEditTab] = useState('tools') // 'tools' | 'persona'
       var [editFiles, setEditFiles] = useState([])
       var [editFile, setEditFile] = useState('')
       var [editContent, setEditContent] = useState('')
       var [editMsg, setEditMsg] = useState('')
       var [editBusy, setEditBusy] = useState(false)
+      var [inspectData, setInspectData] = useState(null)
+      var [inspectLoading, setInspectLoading] = useState(false)
+      var [inspectStale, setInspectStale] = useState(false)
+      var [inspectFilter, setInspectFilter] = useState('all') // 'all' | 'failed' | 'disabled'
+      var [inspectQuery, setInspectQuery] = useState('')
+      var [toolPanel, setToolPanel] = useState('') // '' | 'sync' | 'add'
+      var [syncSrc, setSyncSrc] = useState('')
+      var [syncKeepCustom, setSyncKeepCustom] = useState(true)
+      var [syncDiff, setSyncDiff] = useState(null)
+      var [syncPreviewBusy, setSyncPreviewBusy] = useState(false)
+      var [syncApplyBusy, setSyncApplyBusy] = useState(false)
+      var [addSrc, setAddSrc] = useState('')
+      var [addRows, setAddRows] = useState([])
+      var [addLoading, setAddLoading] = useState(false)
+      var [addPicked, setAddPicked] = useState({})
+      var [delPresetModal, setDelPresetModal] = useState(null) // { preset, inUseBy, error, busy }
       var [reconnBusy, setReconnBusy] = useState({})
       var pollRef = React.useRef(null)
       var claimSeqRef = React.useRef(0)
+      var inspectSeqRef = React.useRef(0)
+      var syncSeqRef = React.useRef(0)
+      var addSrcSeqRef = React.useRef(0)
+      var activeEditIdRef = React.useRef('')
+      var activeEditTabRef = React.useRef('tools')
+      var presetListTimersRef = React.useRef([])
+      var inspectTimersRef = React.useRef([])
+      function clearPresetListTimers() {
+        var arr = presetListTimersRef.current
+        if (!arr || !arr.length) return
+        arr.forEach(function (t) { clearTimeout(t) })
+        presetListTimersRef.current = []
+      }
+      function clearInspectTimers() {
+        var arr = inspectTimersRef.current
+        if (!arr || !arr.length) return
+        arr.forEach(function (t) { clearTimeout(t) })
+        inspectTimersRef.current = []
+      }
+      function clearPresetTimers() {
+        clearPresetListTimers()
+        clearInspectTimers()
+      }
       function load(quiet) {
         Promise.all([
           fetch(API_ACCOUNTS).then(function (r) { return r.json() }).catch(function () { return {} }),
@@ -3977,7 +4017,7 @@ window.__ModuleLoader__.load({
         })
         if (changed) setInsts(next)
       }, [insts, presets])
-      useEffect(function () { return function () { claimSeqRef.current += 1; if (pollRef.current) clearInterval(pollRef.current) } }, [])
+      useEffect(function () { return function () { activeEditIdRef.current = ''; claimSeqRef.current += 1; inspectSeqRef.current += 1; syncSeqRef.current += 1; addSrcSeqRef.current += 1; clearPresetTimers(); if (pollRef.current) clearInterval(pollRef.current) } }, [])
       function upd(i, patch) { setInsts(function (list) { var n = list.slice(); n[i] = Object.assign({}, n[i], patch); return n }) }
       var proxyTestSeqRef = React.useRef(0)
       function updTgHost(i, patch) {
@@ -4315,9 +4355,8 @@ window.__ModuleLoader__.load({
           if (d && d.error) { setMsg('复制失败: ' + d.error); return }
           setMsg('✅ 新预设已生成: ' + d.newId + (copy.fromStandard ? ' (复制自标准模式)' : '') + '。稍等片刻即可在列表看到；要改人设点「人格」。')
           setCopy(null); setCopyId(''); setCopyName('')
-          load(true)
-          // dsh 0.1.7：预设写在 profile patch 里，由宿主 HMR 重载后才出现在列表中 → 稍后再拉一次
-          setTimeout(function () { load(true) }, 1200)
+          // 只刷新预设列表，绝不调 load(true) 冲掉页面上其它账号尚未保存的表单草稿
+          refreshPresetsLater('')
         }).catch(function (e) { setBusy(''); setMsg('复制异常: ' + e.message) })
       }
       function openPreset(id) {
@@ -4325,44 +4364,288 @@ window.__ModuleLoader__.load({
           .then(function (r) { return r.json() }).then(function (d) { if (d && d.ok) setMsg('已在本机打开文件夹'); else if (d && d.error) setMsg(d.error) })
           .catch(function (e) { setMsg('打开失败: ' + e.message) })
       }
-      // ── 人格编辑器(2026-09-07): 展开/改写预设人格文件(仅带QQ工具标记的副本可写, host 端二次校验) ──
-      function loadEditFile(id, name) {
+      // ── 精确预设编辑器（工具集检查 / 剔除失效 / 同步官方 / 添加工具 / 人格正文 / 删除自定义预设） ──
+      function refreshPresetsOnly() {
+        fetch(API_PRESETS).then(function (r) { return r.json() }).then(function (p) {
+          if (p && Array.isArray(p.presets)) {
+            setPresets(p.presets)
+            if (p.root) setRoot(p.root)
+          }
+        }).catch(function () {})
+      }
+      function refreshPresetsLater(targetId) {
+        // 列表刷新与编辑器诊断刷新分池管理：打开/关闭编辑器仅清理诊断刷新，不取消复制/新建/删除后的列表刷新
+        clearPresetListTimers()
+        refreshPresetsOnly()
+        var lt1 = setTimeout(refreshPresetsOnly, 900)
+        var lt2 = setTimeout(refreshPresetsOnly, 2200)
+        presetListTimersRef.current = [lt1, lt2]
+        if (targetId) {
+          clearInspectTimers()
+          // 写盘后立刻拉取一次最新工具索引（避免旧位置路径 #0/#1 悬空），随后再在 900ms/2200ms 拉宿主 HMR 诊断
+          if (activeEditIdRef.current === targetId) fetchInspect(targetId, false)
+          var it1 = setTimeout(function () {
+            if (activeEditIdRef.current === targetId) fetchInspect(targetId, true)
+          }, 900)
+          var it2 = setTimeout(function () {
+            if (activeEditIdRef.current === targetId) fetchInspect(targetId, true)
+          }, 2200)
+          inspectTimersRef.current = [it1, it2]
+        }
+      }
+      function fetchInspect(id, quiet) {
+        var seq = ++inspectSeqRef.current
+        if (!quiet) setInspectLoading(true)
+        fetch(API_PRESETS + '/inspect?id=' + encodeURIComponent(id))
+          .then(function (r) { return r.json() })
+          .then(function (d) {
+            if (seq !== inspectSeqRef.current || activeEditIdRef.current !== id) return
+            setInspectLoading(false)
+            if (d && d.error) {
+              setInspectData(null)
+              setInspectStale(false)
+              if (!quiet) setEditMsg('工具检查失败: ' + d.error)
+              return
+            }
+            setInspectData(d)
+            setInspectStale(false)
+            setEditP(function (prev) {
+              return prev && prev.id === id
+                ? Object.assign({}, prev, { writable: !!d.editable, broken: d.broken, inPatch: !!d.inPatch, builtIn: !!d.builtIn })
+                : prev
+            })
+            var srcs = Array.isArray(d.sourcePresets) ? d.sourcePresets : []
+            if (srcs.length > 0) {
+              setSyncSrc(function (cur) { return cur && srcs.some(function (s) { return s.id === cur }) ? cur : srcs[0].id })
+              setAddSrc(function (cur) { return cur && srcs.some(function (s) { return s.id === cur }) ? cur : srcs[0].id })
+            }
+          })
+          .catch(function (e) {
+            if (seq !== inspectSeqRef.current || activeEditIdRef.current !== id) return
+            setInspectLoading(false)
+            if (!quiet) setEditMsg('工具检查异常: ' + e.message + '（请点右上角「刷新诊断」后再操作）')
+          })
+      }
+      function loadEditFile(id, name, quietOnTools) {
         fetch(API_PRESETS + '/file?id=' + encodeURIComponent(id) + '&name=' + encodeURIComponent(name))
           .then(function (r) { return r.json() }).then(function (d) {
-            if (d && typeof d.content === 'string') { setEditContent(d.content); setEditMsg('') }
-            else { setEditContent(''); setEditMsg('读取失败: ' + ((d && d.error) || '未知')) }
-          }).catch(function (e) { setEditMsg('读取异常: ' + e.message) })
+            if (activeEditIdRef.current !== id) return
+            var showMsg = !quietOnTools || activeEditTabRef.current === 'persona'
+            if (d && typeof d.content === 'string') { setEditContent(d.content); if (showMsg) setEditMsg('') }
+            else { setEditContent(''); if (showMsg) setEditMsg('读取失败: ' + ((d && d.error) || '未知')) }
+          }).catch(function (e) { if (activeEditIdRef.current === id && (!quietOnTools || activeEditTabRef.current === 'persona')) setEditMsg('读取异常: ' + e.message) })
       }
-      function openPresetEditor(p) {
-        setEditP(p); setEditFiles([]); setEditFile(''); setEditContent(''); setEditMsg('')
+      function loadPersonaTab(p, quietOnTools) {
+        setEditFiles([]); setEditFile(''); setEditContent('')
         fetch(API_PRESETS + '/files?id=' + encodeURIComponent(p.id))
           .then(function (r) { return r.json() }).then(function (d) {
+            if (activeEditIdRef.current !== p.id) return
+            var showMsg = !quietOnTools || activeEditTabRef.current === 'persona'
             if (d && Array.isArray(d.files)) {
-              setEditP(function (prev) { return prev ? Object.assign({}, prev, { writable: !!d.writable }) : prev })
+              setEditP(function (prev) { return prev && prev.id === p.id ? Object.assign({}, prev, { writable: !!d.writable }) : prev })
               setEditFiles(d.files)
               var def = d.files[0] ? d.files[0].name : ''
               setEditFile(def)
-              if (def) loadEditFile(p.id, def)
-              else setEditMsg('该预设没有可编辑文本文件')
-            } else setEditMsg('读取失败: ' + ((d && d.error) || '未知'))
-          }).catch(function (e) { setEditMsg('读取异常: ' + e.message) })
+              if (def) loadEditFile(p.id, def, quietOnTools)
+              else if (showMsg) setEditMsg('该预设没有可编辑人设正文文件')
+            } else if (showMsg) setEditMsg((d && d.error) || '该预设没有内联人设段落')
+          }).catch(function (e) { if (activeEditIdRef.current === p.id && (!quietOnTools || activeEditTabRef.current === 'persona')) setEditMsg('读取异常: ' + e.message) })
+      }
+      function openPresetEditor(p, defaultTab) {
+        if (editBusy || syncApplyBusy) return
+        clearInspectTimers()
+        activeEditIdRef.current = p ? p.id : ''
+        inspectSeqRef.current += 1; syncSeqRef.current += 1; addSrcSeqRef.current += 1
+        var tab = defaultTab || (p.source === 'dir' ? 'persona' : 'tools')
+        activeEditTabRef.current = tab
+        setEditP(p); setEditTab(tab); setEditFiles([]); setEditFile(''); setEditContent(''); setEditMsg('')
+        setInspectData(null); setInspectLoading(false); setInspectStale(false); setInspectFilter('all'); setInspectQuery(''); setToolPanel(''); setSyncSrc(''); setSyncDiff(null); setSyncPreviewBusy(false); setAddSrc(''); setAddLoading(false); setAddRows([]); setAddPicked({})
+        if (p.source !== 'dir') fetchInspect(p.id, false)
+        loadPersonaTab(p, tab === 'tools')
+      }
+      function closePresetEditor() {
+        if (editBusy || syncApplyBusy) return
+        clearInspectTimers()
+        activeEditIdRef.current = ''
+        inspectSeqRef.current += 1; syncSeqRef.current += 1; addSrcSeqRef.current += 1
+        setEditP(null); setInspectLoading(false); setInspectStale(false); setSyncPreviewBusy(false); setAddLoading(false); setSyncSrc(''); setAddSrc(''); setToolPanel(''); setSyncDiff(null)
       }
       function pickEditFile(name) {
         setEditFile(name); setEditContent(''); setEditMsg('')
         if (editP) loadEditFile(editP.id, name)
       }
       function saveEditFile() {
-        if (!editP || editBusy) return
+        if (!editP || editBusy || syncApplyBusy) return
+        var targetId = editP.id
         setEditBusy(true); setEditMsg('')
         fetch(API_PRESETS + '/file', {
           method: 'PUT', headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ id: editP.id, name: editFile, content: editContent }),
+          body: JSON.stringify({ id: targetId, name: editFile, content: editContent }),
         }).then(function (r) { return r.json() }).then(function (d) {
           setEditBusy(false)
-          if (d && d.ok) setEditMsg('✅ 已保存 ' + d.name + ' —— 新会话生效')
+          if (activeEditIdRef.current !== targetId) return
+          if (d && d.ok) setEditMsg('✅ 已保存 ' + d.name + ' —— 热重载生效（新会话生效）')
           else setEditMsg('保存失败: ' + ((d && d.error) || '未知'))
-        }).catch(function (e) { setEditBusy(false); setEditMsg('保存异常: ' + e.message) })
+        }).catch(function (e) { setEditBusy(false); if (activeEditIdRef.current === targetId) setEditMsg('保存异常: ' + e.message) })
       }
+      function toggleToolRow(row) {
+        if (!editP || editBusy || syncApplyBusy || inspectStale) return
+        var targetId = editP.id
+        var nextDisabled = row.disabledState !== 'disabled'
+        setEditBusy(true); setEditMsg('')
+        fetch(API_PRESETS + '/tools/toggle', {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ id: targetId, path: row.path, disabled: nextDisabled }),
+        }).then(function (r) { return r.json() }).then(function (d) {
+          setEditBusy(false)
+          if (activeEditIdRef.current !== targetId) { if (d && d.ok) refreshPresetsLater(''); return }
+          if (d && d.ok) {
+            setInspectStale(true)
+            setToolPanel(''); setSyncDiff(null)
+            setEditMsg((nextDisabled ? '⚪ 已停用 ' : '🟢 已启用 ') + row.id + '（已自动备份，正在刷新列表并等待宿主热重载…）')
+            refreshPresetsLater(targetId)
+          } else setEditMsg('切换失败: ' + ((d && d.error) || '未知'))
+        }).catch(function (e) { setEditBusy(false); if (activeEditIdRef.current === targetId) setEditMsg('切换异常: ' + e.message) })
+      }
+      function deleteToolRows(paths, opts) {
+        if (!editP || editBusy || syncApplyBusy || inspectStale) return
+        var targetId = editP.id
+        var pruneBroken = !!(opts && opts.pruneBroken)
+        var confirmMsg = pruneBroken
+          ? '确认一键剔除预设「' + editP.name + '」里所有失效工具？\n（人设正文与正常工具 100% 保留，修改前会自动备份 cordis.patch.yml）'
+          : '确认从预设「' + editP.name + '」中永久删除条目「' + paths.join('、') + '」？\n（修改前会自动备份 cordis.patch.yml）'
+        if (typeof window !== 'undefined' && typeof window.confirm === 'function' && !window.confirm(confirmMsg)) return
+        setEditBusy(true); setEditMsg('')
+        fetch(API_PRESETS + '/tools/delete', {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(pruneBroken ? { id: targetId, pruneBroken: true } : { id: targetId, paths: paths }),
+        }).then(function (r) { return r.json() }).then(function (d) {
+          setEditBusy(false)
+          if (activeEditIdRef.current !== targetId) { if (d && d.ok) refreshPresetsLater(''); return }
+          if (d && d.ok) {
+            var cnt = Array.isArray(d.removedPaths) ? d.removedPaths.length : 0
+            if (cnt > 0) { setInspectStale(true); setToolPanel(''); setSyncDiff(null) }
+            setEditMsg(cnt > 0 ? ('✅ 已剔除 ' + cnt + ' 项：' + d.removedPaths.join('、') + '（正在刷新列表并等待宿主热重载…）') : (d.note || '未发生变更'))
+            refreshPresetsLater(targetId)
+          } else setEditMsg('删除失败: ' + ((d && d.error) || '未知'))
+        }).catch(function (e) { setEditBusy(false); if (activeEditIdRef.current === targetId) setEditMsg('删除异常: ' + e.message) })
+      }
+      function previewOfficialSync(targetId, sourceId, keepCustom) {
+        if (!targetId || !sourceId || syncApplyBusy) return
+        var seq = ++syncSeqRef.current
+        setSyncPreviewBusy(true); setSyncDiff(null)
+        fetch(API_PRESETS + '/tools/sync-official', {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ id: targetId, sourceId: sourceId, keepCustomPlugins: keepCustom, dryRun: true }),
+        }).then(function (r) { return r.json() }).then(function (d) {
+          if (seq !== syncSeqRef.current || activeEditIdRef.current !== targetId) return
+          setSyncPreviewBusy(false)
+          if (d && d.ok && d.diff) setSyncDiff(d.diff)
+          else setEditMsg('对比预览失败: ' + ((d && d.error) || '未知'))
+        }).catch(function (e) {
+          if (seq !== syncSeqRef.current || activeEditIdRef.current !== targetId) return
+          setSyncPreviewBusy(false); setEditMsg('对比预览异常: ' + e.message)
+        })
+      }
+      function applyOfficialSync() {
+        if (!editP || !syncSrc || syncApplyBusy || syncPreviewBusy || editBusy || inspectStale) return
+        var targetId = editP.id
+        var srcUsed = syncSrc
+        syncSeqRef.current += 1
+        setSyncPreviewBusy(false); setSyncApplyBusy(true); setEditMsg('')
+        fetch(API_PRESETS + '/tools/sync-official', {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ id: targetId, sourceId: srcUsed, keepCustomPlugins: syncKeepCustom, dryRun: false }),
+        }).then(function (r) { return r.json() }).then(function (d) {
+          setSyncApplyBusy(false)
+          if (activeEditIdRef.current !== targetId) { if (d && d.ok) refreshPresetsLater(''); return }
+          if (d && d.ok) {
+            var addN = (d.diff && d.diff.added ? d.diff.added.length : 0)
+            var remN = (d.diff && d.diff.removed ? d.diff.removed.length : 0)
+            setInspectStale(true)
+            setEditMsg('✅ 已同步「' + srcUsed + '」工具集（+' + addN + ' / -' + remN + '，原人设已完整保留），正在刷新列表并等待宿主热重载…')
+            setToolPanel(''); setSyncDiff(null)
+            refreshPresetsLater(targetId)
+          } else setEditMsg('同步失败: ' + ((d && d.error) || '未知'))
+        }).catch(function (e) { setSyncApplyBusy(false); if (activeEditIdRef.current === targetId) setEditMsg('同步异常: ' + e.message) })
+      }
+      function loadAddSourceRows(sourceId) {
+        if (!sourceId) return
+        var targetId = activeEditIdRef.current
+        var seq = ++addSrcSeqRef.current
+        setAddLoading(true); setAddRows([]); setAddPicked({})
+        fetch(API_PRESETS + '/source-rows?id=' + encodeURIComponent(sourceId))
+          .then(function (r) { return r.json() }).then(function (d) {
+            if (seq !== addSrcSeqRef.current || activeEditIdRef.current !== targetId) return
+            setAddLoading(false)
+            if (d && Array.isArray(d.rows)) setAddRows(d.rows)
+            else setEditMsg('读取源模式失败: ' + ((d && d.error) || '未知'))
+          }).catch(function (e) {
+            if (seq !== addSrcSeqRef.current || activeEditIdRef.current !== targetId) return
+            setAddLoading(false); setEditMsg('读取源模式异常: ' + e.message)
+          })
+      }
+      function applyAddFromSource() {
+        if (!editP || !addSrc || editBusy || syncApplyBusy || inspectStale) return
+        var targetId = editP.id
+        var srcUsed = addSrc
+        var chosen = Object.keys(addPicked).filter(function (k) { return addPicked[k] })
+        if (chosen.length === 0) { setEditMsg('请先勾选至少一个工具'); return }
+        setEditBusy(true); setEditMsg('')
+        fetch(API_PRESETS + '/tools/add-from', {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ id: targetId, sourceId: srcUsed, paths: chosen }),
+        }).then(function (r) { return r.json() }).then(function (d) {
+          setEditBusy(false)
+          if (activeEditIdRef.current !== targetId) { if (d && d.ok) refreshPresetsLater(''); return }
+          if (d && d.ok) {
+            var addedN = Array.isArray(d.addedPaths) ? d.addedPaths.length : 0
+            if (addedN > 0) setInspectStale(true)
+            setEditMsg('✅ 已从「' + srcUsed + '」加入 ' + addedN + ' 项工具（正在刷新列表并等待宿主热重载…）')
+            setToolPanel(''); setAddPicked({})
+            refreshPresetsLater(targetId)
+          } else setEditMsg('添加工具失败: ' + ((d && d.error) || '未知'))
+        }).catch(function (e) { setEditBusy(false); if (activeEditIdRef.current === targetId) setEditMsg('添加工具异常: ' + e.message) })
+      }
+      function requestDeletePreset(p) {
+        setDelPresetModal({ preset: p, inUseBy: [], error: '', busy: false })
+      }
+      function confirmDeletePreset(force) {
+        if (!delPresetModal || delPresetModal.busy) return
+        var p = delPresetModal.preset
+        setDelPresetModal(function (prev) { return prev ? Object.assign({}, prev, { busy: true, error: '' }) : prev })
+        fetch(API_PRESETS + '/delete', {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ id: p.id, force: !!force }),
+        }).then(function (r) { return r.json().then(function (d) { return { status: r.status, data: d } }) }).then(function (res) {
+          var d = res.data || {}
+          if (res.status === 409 && d.needConfirm) {
+            setDelPresetModal(function (prev) { return prev ? Object.assign({}, prev, { busy: false, inUseBy: d.inUseBy || [], error: d.error || '有账号正在使用此预设' }) : prev })
+            return
+          }
+          if (!d.ok) {
+            setDelPresetModal(function (prev) { return prev ? Object.assign({}, prev, { busy: false, error: d.error || '删除失败' }) : prev })
+            return
+          }
+          setDelPresetModal(null)
+          if (editP && editP.id === p.id) {
+            clearInspectTimers()
+            activeEditIdRef.current = ''
+            inspectSeqRef.current += 1; syncSeqRef.current += 1; addSrcSeqRef.current += 1
+            setEditP(null); setInspectStale(false); setSyncPreviewBusy(false); setToolPanel(''); setSyncDiff(null)
+          }
+          setMsg('✅ 已删除自定义预设「' + p.name + ' (' + p.id + ')」（已自动备份 cordis.patch.yml，等待热重载…）')
+          refreshPresetsLater('')
+        }).catch(function (e) {
+          setDelPresetModal(function (prev) { return prev ? Object.assign({}, prev, { busy: false, error: '删除异常: ' + e.message }) : prev })
+        })
+      }
+      useEffect(function () {
+        if (toolPanel === 'sync' && editP && syncSrc && !syncApplyBusy) previewOfficialSync(editP.id, syncSrc, syncKeepCustom)
+      }, [toolPanel, editP && editP.id, syncSrc, syncKeepCustom])
+      useEffect(function () {
+        if (toolPanel === 'add' && addSrc) loadAddSourceRows(addSrc)
+      }, [toolPanel, addSrc])
       var st = { width: '100%', padding: '5px 8px', boxSizing: 'border-box' }
       return h('div', { style: { maxWidth: 860, background: 'var(--qqs-card,#fff)', border: '1px solid var(--qqs-border,#e2e5ea)', borderRadius: 12, padding: '14px 16px', color: 'var(--qqs-text,#1f2329)' } },
         h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 } },
@@ -4377,7 +4660,7 @@ window.__ModuleLoader__.load({
           // QQ 工具由机器人会话自动挂载(2026-09-06) → 预设全列可选, 不再限定"带QQ工具"标记
           var usable = presets.slice()
           var selInvalid = it.preset && !usable.some(function (p) { return p.id === it.preset })
-          var opts = usable.map(function (p) { return { id: p.id, label: p.name + ' (' + p.id + ')' } })
+          var opts = usable.map(function (p) { return { id: p.id, label: (p.broken ? '⚠️ [失效] ' : '') + p.name + ' (' + p.id + ')' } })
           if (selInvalid) opts.unshift({ id: it.preset, label: '⚠️ ' + it.preset + '(预设不存在, 请重选)' })
           // 默认收起: 老账号折叠, 新建(_new/_bound)展开待填; 用户手动切换后以 collapsed 为准
           var folded = collapsed[it.id] !== undefined ? !!collapsed[it.id] : (!it._new && !it._bound)
@@ -4512,17 +4795,75 @@ window.__ModuleLoader__.load({
           h('button', { className: 'qqs-btn', style: { fontSize: 'var(--qqs-fs-sm,12px)', padding: '2px 10px', borderColor: '#2b8a3e99', color: 'var(--qqs-text,#171a21)' }, onClick: function () { setCopy({ fromStandard: true, sourceId: 'standard' }); setCopyId(''); setCopyName('') } }, '➕ 从标准模式新建(带QQ工具)')),
         h('p', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: 'var(--qqs-text2,#888)' } }, PRESET_HINT),
         h('p', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: 'var(--qqs-text,#364fc7)', background: 'var(--qqs-preset-bg,#edf2ff)', borderRadius: 6, padding: '6px 10px' } }, '💡 QQ 工具(send_media/发图等)现在由机器人会话自动挂载(2026-09-06 起), 不再依赖预设是否带标记——任意预设都能在 QQ 用; 「从标准模式新建」的副本仍会自带标记供识别。'),
-        h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill,minmax(190px,1fr))', gap: 10, margin: '8px 0' } },
+        h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill,minmax(225px,1fr))', gap: 10, margin: '8px 0' } },
           presets.map(function (p) {
-            return h('div', { key: p.id, style: { border: '1px solid var(--qqs-preset-border,#c7dbff)', borderRadius: 10, padding: '10px 12px', background: 'var(--qqs-preset-bg,#eef4ff)' } },
-              h('div', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
+            var isBroken = !!p.broken
+            var brokenPreview = isBroken ? String(p.broken).split(/\r?\n/).slice(0, 2).join('\n') : ''
+            return h('div', {
+              key: p.id,
+              title: isBroken ? ('加载失败诊断：\n' + p.broken) : (p.description || ''),
+              style: {
+                border: isBroken ? '1.5px solid #e03131' : '1px solid var(--qqs-preset-border,#c7dbff)',
+                borderRadius: 10,
+                padding: '10px 12px',
+                background: isBroken ? 'rgba(224,49,49,.06)' : 'var(--qqs-preset-bg,#eef4ff)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 4,
+              },
+            },
+              h('div', { style: { display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' } },
                 h('span', { style: { fontWeight: 800, color: 'var(--qqs-text,#171a21)' } }, p.name),
-                h('span', { style: { fontSize: 'var(--qqs-fs-xs,10px)', padding: '1px 6px', borderRadius: 8, color: '#fff', background: p.hasChannelTools ? '#2b8a3e' : '#5b9dff' } }, p.hasChannelTools ? 'QQ工具' : '会话自动挂载')),
-              h('div', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: 'var(--qqs-text2,#666)', margin: '4px 0' } }, 'id=' + p.id),
-              h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
-                h('button', { className: 'qqs-btn', style: { padding: '2px 10px', fontSize: 'var(--qqs-fs-sm,12px)' }, onClick: function () { setCopy({ sourceId: p.id }); setCopyId(''); setCopyName('') } }, '复制'),
-                h('button', { className: 'qqs-btn', style: { padding: '2px 10px', fontSize: 'var(--qqs-fs-sm,12px)', borderColor: '#1971c299' }, onClick: function () { openPresetEditor(p) } }, '✏️ 人格'),
-                h('button', { className: 'qqs-btn', style: { padding: '2px 10px', fontSize: 'var(--qqs-fs-sm,12px)' }, onClick: function () { openPreset(p.id) } }, '📂 打开文件夹')))
+                isBroken
+                  ? h('span', { style: { fontSize: 'var(--qqs-fs-xs,10px)', padding: '1px 6px', borderRadius: 8, color: '#fff', background: '#e03131', fontWeight: 700 } }, '加载失败' + (p.brokenCount > 0 ? ' (' + p.brokenCount + ')' : ''))
+                  : null,
+                h('span', {
+                  style: {
+                    fontSize: 'var(--qqs-fs-xs,10px)',
+                    padding: '1px 6px',
+                    borderRadius: 8,
+                    color: p.builtIn ? 'var(--qqs-text2,#555)' : '#fff',
+                    background: p.builtIn ? 'rgba(134,142,150,.18)' : '#5b9dff',
+                  },
+                }, p.builtIn ? '内置' : (p.inPatch ? '自定义' : (p.hasChannelTools ? 'QQ工具' : '会话自动挂载'))),
+                p.isDefault ? h('span', { style: { fontSize: 'var(--qqs-fs-xs,10px)', padding: '1px 6px', borderRadius: 8, color: '#2b8a3e', background: 'rgba(43,138,62,.14)', fontWeight: 700 } }, '默认') : null),
+              h('div', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: 'var(--qqs-text2,#666)', fontFamily: 'ui-monospace,Consolas,monospace' } }, 'id=' + p.id),
+              isBroken
+                ? h('div', {
+                    style: {
+                      fontSize: 'var(--qqs-fs-xs,11px)',
+                      color: '#c92a2a',
+                      background: 'rgba(224,49,49,.09)',
+                      border: '1px solid rgba(224,49,49,.25)',
+                      borderRadius: 6,
+                      padding: '4px 6px',
+                      whiteSpace: 'pre-wrap',
+                      wordBreak: 'break-all',
+                      lineHeight: 1.35,
+                      maxHeight: 54,
+                      overflow: 'hidden',
+                    },
+                  }, brokenPreview)
+                : null,
+              h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 'auto', paddingTop: 4 } },
+                h('button', {
+                  className: 'qqs-btn',
+                  style: {
+                    padding: '2px 9px',
+                    fontSize: 'var(--qqs-fs-sm,12px)',
+                    borderColor: isBroken ? '#e0313199' : '#1971c299',
+                    color: isBroken ? '#c92a2a' : undefined,
+                    fontWeight: isBroken ? 700 : undefined,
+                  },
+                  onClick: function () { openPresetEditor(p, p.source === 'dir' ? 'persona' : 'tools') },
+                }, isBroken ? '🔧 修复 / 工具' : (p.builtIn ? '👁️ 查看工具' : '🔧 工具 / 人格')),
+                h('button', { className: 'qqs-btn', style: { padding: '2px 9px', fontSize: 'var(--qqs-fs-sm,12px)' }, onClick: function () { setCopy({ sourceId: p.id }); setCopyId(''); setCopyName('') } }, '复制'),
+                p.inPatch
+                  ? h('button', { className: 'qqs-btn', style: { padding: '2px 9px', fontSize: 'var(--qqs-fs-sm,12px)', borderColor: '#e0313166', color: '#e03131' }, onClick: function () { requestDeletePreset(p) } }, '🗑️ 删除')
+                  : null,
+                p.source === 'dir'
+                  ? h('button', { className: 'qqs-btn', style: { padding: '2px 9px', fontSize: 'var(--qqs-fs-sm,12px)' }, onClick: function () { openPreset(p.id) } }, '📂 文件夹')
+                  : null))
           })),
         claimModal ? h('div', { style: { position: 'fixed', inset: 0, background: V2('var(--qqs-overlay,#0009)', '#000c'), zIndex: 1001, display: 'flex', alignItems: 'center', justifyContent: 'center' }, onClick: function () { if (!claimModal.claimingId) closeClaimModal() } },
           h('div', { className: 'qqs-modal', style: { background: V2('var(--qqs-panel)', '#22252e'), color: V2('var(--qqs-text)', '#e8e8e8'), borderRadius: 12, padding: 14, maxWidth: 620, width: '94%', maxHeight: '85vh', overflowY: 'auto' }, onClick: function (e) { e.stopPropagation() } },
@@ -4577,23 +4918,289 @@ window.__ModuleLoader__.load({
             h('div', { className: 'qqs-modal-foot', style: { textAlign: 'right', marginTop: 10 } },
               h('button', { className: 'qqs-btn', onClick: function () { if (!busy) setCopy(null) }, style: { marginRight: 8 } }, '取消'),
               h('button', { className: 'qqs-btn', onClick: doCopy, disabled: busy === 'copy' }, '生成新预设')))) : null,
-        editP ? h('div', { style: { position: 'fixed', inset: 0, background: V2('var(--qqs-overlay,#0009)', '#000c'), zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center' }, onClick: function () { if (!editBusy) setEditP(null) } },
-          h('div', { className: 'qqs-modal', style: { background: V2('var(--qqs-panel)', '#1f232b'), color: V2('var(--qqs-text)', '#e8e8e8'), borderRadius: 12, padding: 14, maxWidth: 760, width: '94%', maxHeight: '88vh', display: 'flex', flexDirection: 'column' }, onClick: function (e) { e.stopPropagation() } },
+        delPresetModal ? h('div', { style: { position: 'fixed', inset: 0, background: V2('var(--qqs-overlay,#0009)', '#000c'), zIndex: 1002, display: 'flex', alignItems: 'center', justifyContent: 'center' }, onClick: function () { if (!delPresetModal.busy) setDelPresetModal(null) } },
+          h('div', { className: 'qqs-modal', style: { background: V2('var(--qqs-panel)', '#22252e'), color: V2('var(--qqs-text)', '#e8e8e8'), borderRadius: 12, padding: 14, maxWidth: 480, width: '92%' }, onClick: function (e) { e.stopPropagation() } },
             QQS_V2 ? h('div', { className: 'qqs-modal-head' },
-              h('h3', { style: { margin: 0 } }, '✏️ 人格编辑器 — ' + editP.name + ' (' + editP.id + ')'),
-              h('button', { type: 'button', className: 'qqs-modal-x', onClick: function () { if (!editBusy) setEditP(null) }, 'aria-label': '关闭' }, '✕'))
-              : h('h3', { style: { marginTop: 0 } }, '✏️ 人格编辑器 — ' + editP.name + ' (' + editP.id + ')'),
-            h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', margin: '2px 0 6px', flexWrap: 'wrap' } },
-              h('label', { style: { fontSize: 'var(--qqs-fs-md,13px)' } }, '文件: '),
-              h('select', { className: 'qqs-inp', style: { padding: '4px 8px', color: 'var(--qqs-text,#1f2329)', maxWidth: 360 }, value: editFile, onChange: function (e) { pickEditFile(e.target.value) } },
-                editFiles.map(function (fl) { return h('option', { key: fl.name, value: fl.name }, fl.name + ' (' + Math.max(1, Math.ceil(fl.size / 1024)) + 'KB)') })),
-              h('span', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: editP.writable === false ? V2('var(--qqs-warn)', '#ffa94d') : V2('var(--qqs-success)', '#7fd8a8') } }, editP.writable === false ? '🔒 只读(内置预设, 请先复制一份再改)' : (editP.writable ? '✅ 可编辑(你的副本)' : '⏳ 读取权限中…'))),
-            h('p', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: V2('var(--qqs-text3)', '#9fb0c9'), margin: '2px 0 6px' } }, '提示: agent.cordis.yml 里 persona 插件 config.text 就是人设正文; 直接整文件编辑, 保存后新会话生效。'),
-            h('textarea', { className: 'qqs-inp', style: { width: '100%', boxSizing: 'border-box', flex: 1, minHeight: 300, fontFamily: 'ui-monospace,Consolas,monospace', fontSize: 'var(--qqs-fs-sm,12px)', lineHeight: 1.5, color: 'var(--qqs-text,#1f2329)', whiteSpace: 'pre', resize: 'vertical', background: V2('var(--qqs-input, var(--qqs-card-solid, #fff))', '#fff') }, value: editContent, readOnly: editP.writable === false, spellCheck: false, onChange: function (e) { setEditContent(e.target.value) } }),
-            (editMsg ? h('p', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: V2('var(--qqs-warn)', '#ffa94d'), margin: '4px 0' } }, editMsg) : null),
-            h('div', { className: 'qqs-modal-foot', style: { textAlign: 'right', marginTop: 8 } },
-              h('button', { className: 'qqs-btn', onClick: function () { if (!editBusy) setEditP(null) }, style: { marginRight: 8 } }, '关闭'),
-              (editP.writable === false ? null : h('button', { className: 'qqs-btn', onClick: saveEditFile, disabled: editBusy || editP.writable === undefined, style: { borderColor: '#2f9e4499', color: 'var(--qqs-text,#171a21)' } }, editBusy ? '保存中…' : '💾 保存')))))
+              h('h3', { style: { margin: 0, color: '#e03131' } }, '🗑️ 删除自定义预设'),
+              h('button', { type: 'button', className: 'qqs-modal-x', onClick: function () { if (!delPresetModal.busy) setDelPresetModal(null) }, 'aria-label': '关闭' }, '✕'))
+              : h('h3', { style: { marginTop: 0, color: '#e03131' } }, '🗑️ 删除自定义预设'),
+            h('p', { style: { fontSize: 'var(--qqs-fs-md,13px)', lineHeight: 1.55, margin: '8px 0' } },
+              '确定从 ', h('code', null, 'cordis.patch.yml'), ' 中删除自定义预设「', h('b', null, delPresetModal.preset.name + ' (' + delPresetModal.preset.id + ')'), '」吗？删除前会自动备份 .bak 文件，不会影响其他账号或预设。'),
+            delPresetModal.error
+              ? h('div', { style: { padding: '8px 10px', borderRadius: 8, background: 'rgba(224,49,49,.12)', border: '1px solid rgba(224,49,49,.35)', color: '#e03131', fontSize: 'var(--qqs-fs-sm,12px)', marginBottom: 10, lineHeight: 1.5 } }, '⚠️ ' + delPresetModal.error)
+              : null,
+            h('div', { className: 'qqs-modal-foot', style: { textAlign: 'right', marginTop: 10 } },
+              h('button', { className: 'qqs-btn', disabled: delPresetModal.busy, onClick: function () { setDelPresetModal(null) }, style: { marginRight: 8 } }, '取消'),
+              (delPresetModal.inUseBy && delPresetModal.inUseBy.length > 0
+                ? h('button', { className: 'qqs-btn', disabled: delPresetModal.busy, onClick: function () { confirmDeletePreset(true) }, style: { borderColor: '#e03131', background: '#e03131', color: '#fff', fontWeight: 700 } }, delPresetModal.busy ? '删除中…' : '仍要强制删除')
+                : h('button', { className: 'qqs-btn', disabled: delPresetModal.busy, onClick: function () { confirmDeletePreset(false) }, style: { borderColor: '#e03131', color: '#e03131', fontWeight: 700 } }, delPresetModal.busy ? '删除中…' : '确认删除'))))) : null,
+        editP ? (function () {
+          var statusMeta = {
+            active: { label: '正常', bg: 'rgba(43,138,62,.14)', fg: '#2b8a3e', icon: '🟢' },
+            failed: { label: '失效', bg: 'rgba(224,49,49,.16)', fg: '#e03131', icon: '🔴' },
+            disabled: { label: '已停用', bg: 'rgba(134,142,150,.18)', fg: '#868e96', icon: '⚪' },
+            conditional: { label: '条件开关', bg: 'rgba(230,119,0,.15)', fg: '#d9480f', icon: '🟡' },
+            pending: { label: '等待依赖', bg: 'rgba(240,140,0,.16)', fg: '#e67700', icon: '⏳' },
+            unknown: { label: '未挂载', bg: 'rgba(134,142,150,.14)', fg: '#868e96', icon: '⚫' },
+          }
+          var rowsAll = (inspectData && Array.isArray(inspectData.rows)) ? inspectData.rows : []
+          var qLow = String(inspectQuery || '').trim().toLowerCase()
+          var brokenLeafCount = rowsAll.filter(function (r) { return !r.group && r.canDelete && (r.status === 'failed' || (r.status === 'pending' && !!r.error)) }).length
+          var existingPathMap = {}
+          var existingIdMap = {}
+          rowsAll.forEach(function (r) { existingPathMap[r.path] = true; if (r.id) existingIdMap[r.id] = true })
+          var filteredRows = rowsAll.filter(function (r) {
+            if (inspectFilter === 'failed' && r.status !== 'failed' && !(r.status === 'pending' && !!r.error)) return false
+            if (inspectFilter === 'disabled' && r.status !== 'disabled' && r.disabledState !== 'disabled') return false
+            if (qLow) {
+              var hay = (r.id + ' ' + r.moduleName + ' ' + (r.error || '') + ' ' + (r.condition || '')).toLowerCase()
+              if (hay.indexOf(qLow) < 0) return false
+            }
+            return true
+          })
+          // 当筛选「全部」且有失效条目时，将失效条目置顶方便一眼定位（分组结构在无失效或搜索时保持原序）
+          var failedBannerRows = rowsAll.filter(function (r) { return !r.group && (r.status === 'failed' || (r.status === 'pending' && !!r.error)) })
+          var srcPresets = (inspectData && Array.isArray(inspectData.sourcePresets)) ? inspectData.sourcePresets : []
+          var stats = (inspectData && inspectData.stats) || { total: 0, active: 0, failed: 0, disabled: 0, conditional: 0, pending: 0 }
+          var canEditTools = !!(inspectData && inspectData.editable)
+          var toolsLocked = editBusy || syncApplyBusy || inspectStale
+          var addPickedCount = Object.keys(addPicked).filter(function (k) { return addPicked[k] }).length
+          return h('div', { style: { position: 'fixed', inset: 0, background: V2('var(--qqs-overlay,#0009)', '#000c'), zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center' }, onClick: closePresetEditor },
+            h('div', { className: 'qqs-modal', style: { background: V2('var(--qqs-panel)', '#1f232b'), color: V2('var(--qqs-text)', '#e8e8e8'), borderRadius: 12, padding: 14, maxWidth: 880, width: '96%', maxHeight: '90vh', display: 'flex', flexDirection: 'column' }, onClick: function (e) { e.stopPropagation() } },
+              QQS_V2 ? h('div', { className: 'qqs-modal-head' },
+                h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+                  h('h3', { style: { margin: 0 } }, '🔧 精确预设编辑器 — ' + editP.name + ' (' + editP.id + ')'),
+                  editP.broken ? h('span', { style: { fontSize: 'var(--qqs-fs-xs,11px)', padding: '2px 8px', borderRadius: 8, background: '#e03131', color: '#fff', fontWeight: 700 } }, '加载失败') : null,
+                  editP.builtIn ? h('span', { style: { fontSize: 'var(--qqs-fs-xs,11px)', padding: '2px 8px', borderRadius: 8, background: 'rgba(134,142,150,.22)', color: 'var(--qqs-text2,#aaa)' } }, '内置只读') : null),
+                h('button', { type: 'button', className: 'qqs-modal-x', disabled: editBusy || syncApplyBusy, onClick: closePresetEditor, 'aria-label': '关闭' }, '✕'))
+                : h('h3', { style: { marginTop: 0 } }, '🔧 精确预设编辑器 — ' + editP.name + ' (' + editP.id + ')'),
+              // 双 Tab 切换栏
+              h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', margin: '8px 0 10px', flexWrap: 'wrap', borderBottom: '1px solid var(--qqs-border,#3a4152)', paddingBottom: 8 } },
+                editP.source !== 'dir'
+                  ? h('button', {
+                      className: 'qqs-btn',
+                      onClick: function () { activeEditTabRef.current = 'tools'; setEditTab('tools') },
+                      style: editTab === 'tools' ? { background: 'var(--qqs-primary-bg,#7c6cf01a)', borderColor: '#7c6cf0', color: 'var(--qqs-primary-fg,#6b5ae6)', fontWeight: 700 } : {},
+                    }, '🔧 工具集与组成' + (stats.total > 0 ? ' (' + stats.total + ')' : '') + (brokenLeafCount > 0 ? ' · 🔴' + brokenLeafCount : ''))
+                  : null,
+                h('button', {
+                  className: 'qqs-btn',
+                  onClick: function () { activeEditTabRef.current = 'persona'; setEditTab('persona') },
+                  style: editTab === 'persona' ? { background: 'var(--qqs-primary-bg,#7c6cf01a)', borderColor: '#7c6cf0', color: 'var(--qqs-primary-fg,#6b5ae6)', fontWeight: 700 } : {},
+                }, '📝 人格正文'),
+                h('div', { style: { flex: 1 } }),
+                editTab === 'tools' && editP.source !== 'dir'
+                  ? h('button', { className: 'qqs-btn', disabled: inspectLoading || editBusy || syncApplyBusy, onClick: function () { fetchInspect(editP.id, false) }, style: { padding: '3px 10px', fontSize: 'var(--qqs-fs-sm,12px)' } }, inspectLoading ? '刷新中…' : '🔄 刷新诊断')
+                  : null),
+
+              editTab === 'tools'
+                ? h('div', { style: { flex: 1, minHeight: 0, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 8, paddingRight: 2 } },
+                    inspectLoading && !inspectData
+                      ? h('p', { style: { textAlign: 'center', padding: '24px 0', color: 'var(--qqs-text2,#888)' } }, '⏳ 正在向宿主读取工具集与加载诊断…')
+                      : null,
+                    inspectData ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+                      // 统计与一键操作工具栏
+                      h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', padding: '8px 10px', borderRadius: 10, background: 'var(--qqs-toolbar,rgba(128,128,128,.08))', border: '1px solid var(--qqs-border,#3a4152)' } },
+                        h('span', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: 'var(--qqs-text2,#888)' } },
+                          '共 ' + stats.total + ' 项 · 🟢 ' + stats.active + ' 正常' + (stats.failed > 0 ? ' · 🔴 ' + stats.failed + ' 失效' : '') + (stats.pending > 0 ? ' · ⏳ ' + stats.pending + ' 待依赖' : '') + (stats.disabled > 0 ? ' · ⚪ ' + stats.disabled + ' 停用' : '') + (stats.conditional > 0 ? ' · 🟡 ' + stats.conditional + ' 条件' : '')),
+                        h('div', { style: { flex: 1 } }),
+                        canEditTools && brokenLeafCount > 0
+                          ? h('button', {
+                              className: 'qqs-btn',
+                              disabled: toolsLocked,
+                              onClick: function () { deleteToolRows([], { pruneBroken: true }) },
+                              style: { borderColor: '#e03131', background: '#e03131', color: '#fff', fontWeight: 700, padding: '4px 10px', fontSize: 'var(--qqs-fs-sm,12px)' },
+                            }, '🧹 一键剔除失效工具 (' + brokenLeafCount + ')')
+                          : null,
+                        canEditTools && srcPresets.length > 0
+                          ? h('button', {
+                              className: 'qqs-btn',
+                              disabled: toolsLocked,
+                              onClick: function () { setToolPanel(toolPanel === 'sync' ? '' : 'sync') },
+                              style: { borderColor: '#1971c2', color: toolPanel === 'sync' ? '#fff' : '#1971c2', background: toolPanel === 'sync' ? '#1971c2' : undefined, fontWeight: 700, padding: '4px 10px', fontSize: 'var(--qqs-fs-sm,12px)' },
+                            }, '🔄 同步官方模式工具集')
+                          : null,
+                        canEditTools && srcPresets.length > 0
+                          ? h('button', {
+                              className: 'qqs-btn',
+                              disabled: toolsLocked,
+                              onClick: function () { setToolPanel(toolPanel === 'add' ? '' : 'add') },
+                              style: { borderColor: '#2b8a3e', color: toolPanel === 'add' ? '#fff' : '#2b8a3e', background: toolPanel === 'add' ? '#2b8a3e' : undefined, padding: '4px 10px', fontSize: 'var(--qqs-fs-sm,12px)' },
+                            }, '➕ 从官方添加工具')
+                          : null),
+
+                      inspectStale
+                        ? h('div', { style: { padding: '6px 10px', borderRadius: 8, background: 'rgba(240,140,0,.12)', border: '1px solid rgba(240,140,0,.35)', fontSize: 'var(--qqs-fs-xs,11px)', color: '#d9480f' } },
+                            '⏳ 工具列表已修改，正在重新拉取最新条目索引，完成后自动解锁行内操作…')
+                        : null,
+
+                      // 只读提示（内置预设）
+                      !canEditTools
+                        ? h('div', { style: { padding: '7px 10px', borderRadius: 8, background: 'rgba(25,113,194,.10)', border: '1px solid rgba(25,113,194,.3)', fontSize: 'var(--qqs-fs-sm,12px)', color: 'var(--qqs-text,#1f2329)' } },
+                            '🔒 当前为宿主内置只读预设，可查看全部工具组成；如需删改或同步工具，请先点卡片上的「复制」生成自定义预设后再编辑。')
+                        : null,
+
+                      // 失效诊断高亮区（对应官方红字报错）
+                      inspectData.broken
+                        ? h('div', { style: { padding: '8px 10px', borderRadius: 8, background: 'rgba(224,49,49,.09)', border: '1px solid rgba(224,49,49,.35)', color: '#c92a2a', fontSize: 'var(--qqs-fs-sm,12px)' } },
+                            h('div', { style: { fontWeight: 700, marginBottom: 4 } }, '🔴 宿主加载失败诊断（共 ' + Math.max(failedBannerRows.length, 1) + ' 项异常）：'),
+                            h('pre', { style: { margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-all', fontFamily: 'ui-monospace,Consolas,monospace', fontSize: 'var(--qqs-fs-xs,11px)', lineHeight: 1.45 } }, inspectData.broken))
+                        : null,
+
+                      // 面板 A：一键同步官方模式工具集（带 Diff 预览）
+                      toolPanel === 'sync' && canEditTools
+                        ? h('div', { style: { padding: '10px 12px', borderRadius: 10, border: '1.5px solid #1971c288', background: 'rgba(25,113,194,.06)', display: 'flex', flexDirection: 'column', gap: 8 } },
+                            h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+                              h('b', { style: { fontSize: 'var(--qqs-fs-md,13px)' } }, '🔄 同步官方模式工具集'),
+                              h('select', { className: 'qqs-inp', disabled: syncApplyBusy, value: syncSrc, onChange: function (e) { setSyncSrc(e.target.value) }, style: { padding: '4px 8px' } },
+                                srcPresets.map(function (sp) {
+                                  return h('option', { key: sp.id, value: sp.id }, (sp.builtIn ? '[官方] ' : '[自定义] ') + sp.name + ' (' + sp.id + ')')
+                                })),
+                              h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 'var(--qqs-fs-sm,12px)', cursor: syncApplyBusy ? 'default' : 'pointer' } },
+                                h('input', { type: 'checkbox', className: 'qqs-cb', disabled: syncApplyBusy, checked: syncKeepCustom, onChange: function (e) { setSyncKeepCustom(e.target.checked) } }),
+                                '保留非官方第三方插件')),
+                            h('div', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: '#2b8a3e' } }, '✅ 同步时会自动 100% 保留你原本的预设 ID、显示名与「persona 人设正文」，只把工具集骨架更新为当前 DSH 版本的最新官方模式。'),
+                            syncPreviewBusy && !syncDiff
+                              ? h('div', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: 'var(--qqs-text2,#888)' } }, '⏳ 正在计算差异预览…')
+                              : (syncDiff
+                                  ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6, fontSize: 'var(--qqs-fs-xs,11px)', background: 'var(--qqs-card,#fff)', border: '1px solid var(--qqs-border,#d0d5dd)', borderRadius: 8, padding: '8px 10px' } },
+                                      h('div', { style: { fontWeight: 700 } },
+                                        '变更预览：',
+                                        h('span', { style: { color: '#2b8a3e', marginRight: 8 } }, '+ 新增 ' + syncDiff.added.length + ' 项'),
+                                        h('span', { style: { color: '#e03131', marginRight: 8 } }, '- 移除 ' + syncDiff.removed.length + ' 项'),
+                                        h('span', { style: { color: 'var(--qqs-text2,#666)', marginRight: 8 } }, '= 保留 ' + syncDiff.kept.length + ' 项'),
+                                        syncDiff.keptCustom && syncDiff.keptCustom.length > 0 ? h('span', { style: { color: '#6741d9' } }, '🧩 保留自定义 ' + syncDiff.keptCustom.length + ' 项') : null),
+                                      syncDiff.removed.length > 0
+                                        ? h('div', { style: { color: '#c92a2a' } }, '将移除：' + syncDiff.removed.map(function (x) { return x.id }).join('、'))
+                                        : null,
+                                      syncDiff.added.length > 0
+                                        ? h('div', { style: { color: '#2b8a3e' } }, '将新增：' + syncDiff.added.map(function (x) { return x.id }).join('、'))
+                                        : null,
+                                      syncDiff.keptCustom && syncDiff.keptCustom.length > 0
+                                        ? h('div', { style: { color: '#6741d9' } }, '保留第三方：' + syncDiff.keptCustom.map(function (x) { return x.id }).join('、'))
+                                        : null)
+                                  : null),
+                            h('div', { style: { display: 'flex', gap: 8, justifyContent: 'flex-end' } },
+                              h('button', { className: 'qqs-btn', disabled: syncApplyBusy, onClick: function () { setToolPanel(''); setSyncDiff(null) } }, '取消'),
+                              h('button', { className: 'qqs-btn', disabled: syncApplyBusy || syncPreviewBusy || editBusy || inspectStale || !syncDiff, onClick: applyOfficialSync, style: { borderColor: '#1971c2', background: '#1971c2', color: '#fff', fontWeight: 700 } }, syncApplyBusy ? '同步中…' : '✅ 确认同步并热重载')))
+                        : null,
+
+                      // 面板 B：从官方模式按需添加单个/多个工具
+                      toolPanel === 'add' && canEditTools
+                        ? h('div', { style: { padding: '10px 12px', borderRadius: 10, border: '1.5px solid #2b8a3e88', background: 'rgba(43,138,62,.05)', display: 'flex', flexDirection: 'column', gap: 8 } },
+                            h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+                              h('b', { style: { fontSize: 'var(--qqs-fs-md,13px)' } }, '➕ 从其他模式挑选工具加入当前预设'),
+                              h('select', { className: 'qqs-inp', disabled: editBusy || syncApplyBusy, value: addSrc, onChange: function (e) { setAddSrc(e.target.value) }, style: { padding: '4px 8px' } },
+                                srcPresets.map(function (sp) {
+                                  return h('option', { key: sp.id, value: sp.id }, (sp.builtIn ? '[官方] ' : '[自定义] ') + sp.name + ' (' + sp.id + ')')
+                                }))),
+                            addLoading
+                              ? h('div', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: 'var(--qqs-text2,#888)' } }, '⏳ 正在读取源模式工具列表…')
+                              : h('div', { style: { maxHeight: 200, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 4, background: 'var(--qqs-card,#fff)', border: '1px solid var(--qqs-border,#d0d5dd)', borderRadius: 8, padding: 6 } },
+                                  addRows.filter(function (r) { return !r.isPersona }).map(function (r) {
+                                    var exists = !!(existingPathMap[r.path] || (r.id && existingIdMap[r.id]))
+                                    return h('label', {
+                                      key: r.path,
+                                      style: {
+                                        display: 'flex', alignItems: 'center', gap: 8, padding: '3px 6px', borderRadius: 6,
+                                        paddingLeft: 6 + (r.depth * 18),
+                                        opacity: exists ? 0.55 : 1,
+                                        cursor: exists ? 'default' : 'pointer',
+                                        fontSize: 'var(--qqs-fs-sm,12px)',
+                                      },
+                                    },
+                                      h('input', {
+                                        type: 'checkbox',
+                                        className: 'qqs-cb',
+                                        disabled: exists || editBusy || syncApplyBusy,
+                                        checked: !!addPicked[r.path],
+                                        onChange: function (e) {
+                                          var ck = e.target.checked
+                                          setAddPicked(function (prev) { var n = Object.assign({}, prev); n[r.path] = ck; return n })
+                                        },
+                                      }),
+                                      h('b', { style: { fontFamily: 'ui-monospace,Consolas,monospace' } }, (r.group ? '📦 ' : '') + r.id),
+                                      h('span', { style: { color: 'var(--qqs-text2,#777)', fontFamily: 'ui-monospace,Consolas,monospace', fontSize: 'var(--qqs-fs-xs,11px)' } }, r.moduleName),
+                                      exists ? h('span', { style: { marginLeft: 'auto', fontSize: 'var(--qqs-fs-xs,10px)', color: '#868e96' } }, '已有') : null)
+                                  })),
+                            h('div', { style: { display: 'flex', gap: 8, justifyContent: 'flex-end' } },
+                              h('button', { className: 'qqs-btn', disabled: editBusy || syncApplyBusy, onClick: function () { setToolPanel(''); setAddPicked({}) } }, '取消'),
+                              h('button', { className: 'qqs-btn', disabled: toolsLocked || addPickedCount === 0, onClick: applyAddFromSource, style: { borderColor: '#2b8a3e', background: '#2b8a3e', color: '#fff', fontWeight: 700 } }, editBusy ? '添加中…' : '➕ 加入选中 (' + addPickedCount + ')')))
+                        : null,
+
+                      // 筛选与搜索条
+                      h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' } },
+                        h('button', { className: 'qqs-btn', onClick: function () { setInspectFilter('all') }, style: Object.assign({ padding: '2px 9px', fontSize: 'var(--qqs-fs-xs,11px)' }, inspectFilter === 'all' ? { borderColor: '#7c6cf0', color: '#6b5ae6', fontWeight: 700 } : {}) }, '全部 (' + rowsAll.length + ')'),
+                        h('button', { className: 'qqs-btn', onClick: function () { setInspectFilter('failed') }, style: Object.assign({ padding: '2px 9px', fontSize: 'var(--qqs-fs-xs,11px)' }, inspectFilter === 'failed' ? { borderColor: '#e03131', color: '#e03131', fontWeight: 700 } : {}) }, '仅失效 (' + failedBannerRows.length + ')'),
+                        h('button', { className: 'qqs-btn', onClick: function () { setInspectFilter('disabled') }, style: Object.assign({ padding: '2px 9px', fontSize: 'var(--qqs-fs-xs,11px)' }, inspectFilter === 'disabled' ? { borderColor: '#868e96', fontWeight: 700 } : {}) }, '已停用 (' + stats.disabled + ')'),
+                        h('input', { className: 'qqs-inp', value: inspectQuery, onChange: function (e) { setInspectQuery(e.target.value) }, placeholder: '搜索工具 id / 包名 / 报错…', style: { flex: 1, minWidth: 160, padding: '3px 8px', fontSize: 'var(--qqs-fs-xs,11px)' } })),
+
+                      // 逐条工具清单
+                      h('div', { style: { display: 'flex', flexDirection: 'column', gap: 5 } },
+                        filteredRows.length === 0
+                          ? h('div', { style: { textAlign: 'center', padding: '18px 0', color: 'var(--qqs-text2,#888)', fontSize: 'var(--qqs-fs-sm,12px)' } }, '没有匹配的工具条目')
+                          : filteredRows.map(function (row) {
+                              var sm = statusMeta[row.status] || statusMeta.unknown
+                              var isFail = row.status === 'failed' || (row.status === 'pending' && !!row.error)
+                              return h('div', {
+                                key: row.path,
+                                style: {
+                                  display: 'flex',
+                                  flexDirection: 'column',
+                                  gap: 3,
+                                  padding: '6px 10px',
+                                  marginLeft: row.depth * 18,
+                                  borderRadius: 8,
+                                  border: isFail ? '1px solid rgba(224,49,49,.45)' : '1px solid var(--qqs-border-light,#e2e5ea)',
+                                  borderLeft: isFail ? '3.5px solid #e03131' : (row.group ? '3.5px solid #7c6cf0' : undefined),
+                                  background: isFail ? 'rgba(224,49,49,.06)' : (row.group ? 'rgba(124,108,240,.05)' : 'var(--qqs-card-hi,rgba(128,128,128,.04))'),
+                                },
+                              },
+                                h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+                                  h('span', { style: { fontSize: 'var(--qqs-fs-xs,10px)', padding: '1px 6px', borderRadius: 8, background: sm.bg, color: sm.fg, fontWeight: 700, whiteSpace: 'nowrap' } }, sm.icon + ' ' + sm.label),
+                                  h('span', { style: { fontWeight: 700, fontFamily: 'ui-monospace,Consolas,monospace', fontSize: 'var(--qqs-fs-sm,12px)' } }, (row.group ? '📦 ' : '') + row.id),
+                                  h('span', { style: { fontFamily: 'ui-monospace,Consolas,monospace', fontSize: 'var(--qqs-fs-xs,11px)', color: 'var(--qqs-text2,#777)', wordBreak: 'break-all' } }, row.moduleName),
+                                  row.isPersona ? h('span', { style: { fontSize: 'var(--qqs-fs-xs,10px)', padding: '1px 6px', borderRadius: 8, background: 'rgba(124,108,240,.14)', color: '#6b5ae6', fontWeight: 700 } }, '人设保护') : null,
+                                  h('div', { style: { flex: 1 } }),
+                                  row.canToggle
+                                    ? h('button', {
+                                        className: 'qqs-btn',
+                                        disabled: toolsLocked,
+                                        onClick: function () { toggleToolRow(row) },
+                                        style: { padding: '1px 8px', fontSize: 'var(--qqs-fs-xs,11px)' },
+                                      }, row.disabledState === 'disabled' ? '启用' : (row.disabledState === 'conditional' ? '强制停用' : '停用'))
+                                    : null,
+                                  row.canDelete
+                                    ? h('button', {
+                                        className: 'qqs-btn',
+                                        disabled: toolsLocked,
+                                        onClick: function () { deleteToolRows([row.path]) },
+                                        style: { padding: '1px 8px', fontSize: 'var(--qqs-fs-xs,11px)', borderColor: '#e0313166', color: '#e03131' },
+                                      }, '🗑️ 删除')
+                                    : null),
+                                row.condition
+                                  ? h('div', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: '#d9480f', fontFamily: 'ui-monospace,Consolas,monospace', paddingLeft: 4 } }, '条件禁用: !!js ' + row.condition)
+                                  : null,
+                                row.error
+                                  ? h('div', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: '#c92a2a', fontFamily: 'ui-monospace,Consolas,monospace', paddingLeft: 4, whiteSpace: 'pre-wrap', wordBreak: 'break-all' } }, '报错: ' + row.error)
+                                  : null)
+                            }))) : null)
+                : h('div', { style: { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' } },
+                    h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', margin: '2px 0 6px', flexWrap: 'wrap' } },
+                      h('label', { style: { fontSize: 'var(--qqs-fs-md,13px)' } }, '文件: '),
+                      h('select', { className: 'qqs-inp', style: { padding: '4px 8px', color: 'var(--qqs-text,#1f2329)', maxWidth: 360 }, value: editFile, onChange: function (e) { pickEditFile(e.target.value) } },
+                        editFiles.map(function (fl) { return h('option', { key: fl.name, value: fl.name }, fl.name + ' (' + Math.max(1, Math.ceil(fl.size / 1024)) + 'KB)') })),
+                      h('span', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: editP.writable === false ? V2('var(--qqs-warn)', '#ffa94d') : V2('var(--qqs-success)', '#7fd8a8') } }, editP.writable === false ? '🔒 只读(内置预设, 请先复制一份再改)' : (editP.writable ? '✅ 可编辑(你的副本)' : '⏳ 读取权限中…'))),
+                    h('p', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: V2('var(--qqs-text3)', '#9fb0c9'), margin: '2px 0 6px' } }, '提示: 这里直接编辑该预设的 persona 人设正文；保存前自动备份 cordis.patch.yml，热重载生效。'),
+                    h('textarea', { className: 'qqs-inp', style: { width: '100%', boxSizing: 'border-box', flex: 1, minHeight: 300, fontFamily: 'ui-monospace,Consolas,monospace', fontSize: 'var(--qqs-fs-sm,12px)', lineHeight: 1.5, color: 'var(--qqs-text,#1f2329)', whiteSpace: 'pre', resize: 'vertical', background: V2('var(--qqs-input, var(--qqs-card-solid, #fff))', '#fff') }, value: editContent, readOnly: editP.writable === false, spellCheck: false, onChange: function (e) { setEditContent(e.target.value) } })),
+
+              (editMsg ? h('p', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: editMsg.indexOf('✅') === 0 || editMsg.indexOf('🟢') === 0 ? '#2b8a3e' : V2('var(--qqs-warn)', '#ffa94d'), margin: '6px 0 2px', fontWeight: 600 } }, editMsg) : null),
+              h('div', { className: 'qqs-modal-foot', style: { textAlign: 'right', marginTop: 8 } },
+                h('button', { className: 'qqs-btn', disabled: editBusy || syncApplyBusy, onClick: closePresetEditor, style: { marginRight: 8 } }, '关闭'),
+                (editTab === 'persona' && editP.writable !== false
+                  ? h('button', { className: 'qqs-btn', onClick: saveEditFile, disabled: editBusy || syncApplyBusy || editP.writable === undefined, style: { borderColor: '#2f9e4499', color: 'var(--qqs-text,#171a21)' } }, editBusy ? '保存中…' : '💾 保存人设')
+                  : null))))
+        })()
         : null,
         bind ? h('div', { style: { position: 'fixed', inset: 0, background: V2('var(--qqs-overlay,#0009)', '#000c'), zIndex: 999, display: 'flex', alignItems: 'center', justifyContent: 'center' } },
           h('div', { className: 'qqs-modal', style: { background: V2('var(--qqs-panel)', '#22252e'), color: V2('var(--qqs-text)', '#e8e8e8'), borderRadius: 12, padding: 14, maxWidth: 620, width: '94%' }, onClick: function (e) { e.stopPropagation() } },
