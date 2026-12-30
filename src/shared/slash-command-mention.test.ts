@@ -201,7 +201,7 @@ describe('群聊 @其他机器人 /cmd 隔离与 @自己 / 裸命令放行', () 
     expect(envReplyOtherSuffix.command).toBeUndefined();
   });
 
-  it('纯文本 @ 扫描无指数回溯（防 ReDoS）', () => {
+  it('纯文本 @ 扫描无指数回溯（防 ReDoS），且支持相邻原生提及 @a@b /cmd', () => {
     const t0 = Date.now();
     const evil = '@a,'.repeat(100) + 'x';
     expect(extractSlashCommandTextForSelf({
@@ -210,5 +210,17 @@ describe('群聊 @其他机器人 /cmd 隔离与 @自己 / 裸命令放行', () 
       wasMentioned: true,
     })).toBeNull();
     expect(Date.now() - t0).toBeLessThan(100);
+
+    // Satori 相邻 <at> 拼出的 `@cat_bot@other /status` 在 @ 含自己时正常解析，未 @ 自己时仍拒绝
+    expect(extractSlashCommandTextForSelf({
+      content: '@cat_bot@other /status',
+      isGroup: true,
+      wasMentioned: true,
+    })).toBe('/status');
+    expect(extractSlashCommandTextForSelf({
+      content: '@botA@botB /status',
+      isGroup: true,
+      wasMentioned: false,
+    })).toBeNull();
   });
 });

@@ -180,13 +180,19 @@ export function extractSlashCommandTextForSelf(input: SlashCommandMentionContext
         i += 1;
       }
       if (i === pos + 1) return null; // 孤立 `@` 无名称
+      // 允许相邻原生提及（如 Satori 拼出的 `@cat_bot@other /status`）直接继续扫描下一个 `@`
+      if (i < n && raw.charCodeAt(i) === 64 /* @ */) {
+        sawPlainMention = true;
+        pos = i;
+        continue;
+      }
       let j = i;
       while (j < n) {
         const ch = raw[j]!;
         if (ch === ',' || ch === '，' || ch === ':' || ch === '：' || /\s/.test(ch)) j += 1;
         else break;
       }
-      if (j === i) return null; // 名称后必须有分隔符
+      if (j === i) return null; // 名称后必须有分隔符（或紧接下一个 @）
       sawPlainMention = true;
       pos = j;
       if (pos < n && raw[pos] === '/') break;

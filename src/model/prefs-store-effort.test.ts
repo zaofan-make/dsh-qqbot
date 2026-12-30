@@ -241,6 +241,25 @@ describe('热路径写盘防重（同值短路不重写 model-prefs.json）', ()
     expect((JSON.parse(readFileSync(file, 'utf8')) as { sessionPresets: Record<string, string> }).sessionPresets[PEER]).toBe('p1');
   });
 
+  it('pendingPresets 多实例写者隔离：另一实例的无关写入绝不复活已被消费/清除的预约', () => {
+    dir = mkdtempSync(join(tmpdir(), 'qbprefs-pend-'));
+    file = join(dir, 'model-prefs.json');
+    const instA = new PrefsStore(undefined, dir);
+    expect(instA.setPendingPreset(PEER, 'whale')).toBe(true);
+
+    // 实例 B 在清除前加载了包含 whale 的旧快照
+    const instB = new PrefsStore(undefined, dir);
+    expect(instB.getPendingPreset(PEER)).toBe('whale');
+
+    // 实例 A 消费并清除预约
+    expect(instA.clearPendingPreset(PEER)).toBe(true);
+    expect((JSON.parse(readFileSync(file, 'utf8')) as { pendingPresets?: Record<string, string> }).pendingPresets).toBeUndefined();
+
+    // 实例 B 仅调用无关的 setSessionId，绝不能把旧快照里的 whale 重新写回磁盘
+    instB.setSessionId('qqbot:other:group:g2', 'sid-other');
+    expect((JSON.parse(readFileSync(file, 'utf8')) as { pendingPresets?: Record<string, string> }).pendingPresets).toBeUndefined();
+  });
+
   it('超过 1000 条淘汰产生 >600 墓碑时，本次 mergeDisk 仍完整过滤旧记录不复活', () => {
     const sessionIds: Record<string, string> = {};
     for (let i = 0; i < 1001; i += 1) sessionIds[`k${i}`] = `v${i}`;

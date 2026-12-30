@@ -755,10 +755,10 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
               if (st.nextPreset) {
                 return [st.active
                   ? `- 预设：宿主当前（下次新会话：${st.nextPreset}）`
-                  : `- 预设：${st.nextPreset}（已记录，开会话生效）`];
+                  : `- 预设：${st.nextPreset}（下次新会话生效，请使用 \`/new\`）`];
               }
               const recPreset = !st.active ? manager.getRecordedPreset(env.scope, env.peerId) : undefined;
-              return recPreset ? [`- 预设：${recPreset}（已记录，开会话生效）`] : [];
+              return recPreset ? [`- 预设：${recPreset}（下次新会话生效，请使用 \`/new\`）`] : [];
             })(),
             ...(typeof st.messageCount === 'number' ? [`- 历史事件数：${st.messageCount}`] : []),
           ];

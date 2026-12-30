@@ -105,6 +105,8 @@ export class PrefsStore {
    *     允许从磁盘同 key 补回 `effort`（跨进程写到一半、手工改文件等）。
    */
   private readonly writtenOverrides = new Set<string>();
+  /** 本进程显式写过的 pendingPresets key（防止多实例共享文件时，另一实例的旧加载快照复活已被本实例消费/清除的预约） */
+  private readonly writtenPendingPresets = new Set<string>();
   /** 损坏文件只备份一次（避免每次写入都产出新备份） */
   private corruptedBackedUp = false;
   /** 存在尚未成功落盘的内存改动（写盘失败后为 true，仅在 renameSync 成功后清零） */
@@ -257,6 +259,7 @@ export class PrefsStore {
         m.delete(oldest);
         tomb.set(oldest, fp(val));
         if (m === this.overrides) this.writtenOverrides.delete(oldest);
+        if (m === this.pendingPresets) this.writtenPendingPresets.delete(oldest);
       }
     };
     evict(this.overrides, this.deleted.overrides, (v) => PrefsStore.fpOfRoute(v));
@@ -483,8 +486,15 @@ export class PrefsStore {
   }
 
   setPendingPreset(sessionKey: string, preset: string): boolean {
-    if (this.isDiskUnchanged() && this.pendingPresets.get(sessionKey) === preset && !this.deleted.pendingPresets.has(sessionKey)) return true;
+    if (
+      this.isDiskUnchanged()
+      && this.pendingPresets.get(sessionKey) === preset
+      && !this.deleted.pendingPresets.has(sessionKey)
+    ) {
+      return true;
+    }
     this.pendingPresets.set(sessionKey, preset);
+    this.writtenPendingPresets.add(sessionKey);
     this.deleted.pendingPresets.delete(sessionKey);
     return this.write();
   }
@@ -492,8 +502,13 @@ export class PrefsStore {
   clearPendingPreset(sessionKey: string): boolean {
     const old = this.pendingPresets.get(sessionKey);
     const deleted = this.pendingPresets.delete(sessionKey);
+    this.writtenPendingPresets.delete(sessionKey);
     if (deleted) {
       this.deleted.pendingPresets.set(sessionKey, PrefsStore.fpOf(old));
+      return this.write();
+    }
+    // 此前清除曾写盘失败（仍有未落盘墓碑或磁盘状态未确认）时，必须重试落盘而非直接短路返回 true
+    if (this.deleted.pendingPresets.has(sessionKey) || !this.isDiskUnchanged()) {
       return this.write();
     }
     return true;
@@ -628,7 +643,25 @@ export class PrefsStore {
     };
     const cfg = pick(this.sessionCfg, disk?.sessionCfg, this.deleted.sessionCfg);
     const pre = pick(this.sessionPresets, disk?.sessionPresets, this.deleted.sessionPresets);
-    const pend = pick(this.pendingPresets, disk?.pendingPresets, this.deleted.pendingPresets);
+    // pendingPresets 采用写者隔离合并：仅本实例显式写过的键覆盖磁盘；
+    // 仅从 load() 读入的快照不覆盖磁盘已完成的删除，避免其他实例无关写入复活已消费预约。
+    const pend: Record<string, string> = {};
+    if (disk?.pendingPresets && typeof disk.pendingPresets === 'object') {
+      for (const [key, value] of Object.entries(disk.pendingPresets)) {
+        if (typeof value !== 'string' || !value) continue;
+        if (this.writtenPendingPresets.has(key)) continue;
+        const dead = this.deleted.pendingPresets.get(key);
+        if (dead !== undefined) {
+          if (PrefsStore.fpOf(value) === dead) continue;
+          this.deleted.pendingPresets.delete(key);
+        }
+        pend[key] = value;
+      }
+    }
+    for (const key of this.writtenPendingPresets) {
+      const v = this.pendingPresets.get(key);
+      if (typeof v === 'string' && v) pend[key] = v;
+    }
     return {
       overrides: this.mergeOverrides(disk?.overrides),
       sessionIds: pick(this.sessionIds, disk?.sessionIds, this.deleted.sessionIds),
