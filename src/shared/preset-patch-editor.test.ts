@@ -1097,4 +1097,117 @@ describe('preset-patch-editor 精确预设解析与行级保真编辑', () => {
     expect(drop.diff?.removed.map((x) => x.moduleName)).toEqual(['my-third']);
     expect(drop.nextText).not.toContain('my-third');
   });
+
+  // ── CodeRabbit R4 回归测试：锚点/标签块序列、非空行内 config 一致拒绝、无 ID 分组不误合并 ──
+
+  it('config 带 YAML 锚点（&tools）或标签（!!seq）的块序列正常解析子项：保护 persona 并同步保留第三方插件', () => {
+    const makePatch = (cfgHeader: string) => [
+      '- insert:',
+      '    - id: preset-anch',
+      "      name: '@deepseek-ai/dsh-agent-preset'",
+      '      config:',
+      '        id: anch-p',
+      '        name: AnchP',
+      '        plugins:',
+      '          - id: g',
+      '            name: cordis:group',
+      '            group: true',
+      `            config: ${cfgHeader}`,
+      '              - id: persona',
+      "                name: '@deepseek-ai/dsh-persona'",
+      '                config:',
+      '                  prefix: 锚点组内人设',
+      '              - id: my-custom',
+      "                name: '@acme/tool'",
+      '              - id: old-tool',
+      "                name: '@deepseek-ai/dsh-old'",
+      '',
+    ].join('\n');
+
+    const offDoc = "- id: tool-web\n  name: '@deepseek-ai/dsh-tool-web'\n";
+
+    for (const hdr of ['&tools', '!!seq', '&tools !!seq # 带注释']) {
+      const patch = makePatch(hdr);
+      // 1. 删除含 persona 的分组必须被拒绝
+      const del = deletePresetPluginsInPatch(patch, 'anch-p', ['g']);
+      expect(del.ok).toBe(false);
+      // 2. 停用含 persona 的分组也必须被拒绝
+      const tog = togglePresetPluginInPatch(patch, 'anch-p', 'g', true);
+      expect(tog.ok).toBe(false);
+      // 3. 同步官方工具集必须完整保留 persona 和第三方 @acme/tool，并移除旧官方 old-tool
+      const synced = syncPresetToolsWithDocInPatch(patch, 'anch-p', offDoc, { keepCustomPlugins: true });
+      expect(synced.ok).toBe(true);
+      expect(synced.diff?.personaPreserved).toBe(true);
+      expect(synced.diff?.keptCustom.map((x) => x.id)).toEqual(['my-custom']);
+      expect(synced.nextText).toContain('锚点组内人设');
+      expect(synced.nextText).toContain('@acme/tool');
+      expect(synced.nextText).not.toContain('@deepseek-ai/dsh-old');
+    }
+  });
+
+  it('非空行内数组 config 分组的删除、停用、同步与添加全部一致拒绝，不绕过 persona 保护', () => {
+    const patch = [
+      '- insert:',
+      '    - id: preset-opq',
+      "      name: '@deepseek-ai/dsh-agent-preset'",
+      '      config:',
+      '        id: opq-p',
+      '        name: OpqP',
+      '        plugins:',
+      '          - id: g',
+      '            name: cordis:group',
+      '            group: true',
+      "            config: [{ id: persona, name: '@deepseek-ai/dsh-persona' }, { id: c1, name: '@acme/tool' }]",
+      '',
+    ].join('\n');
+    const offDoc = "- id: tool-web\n  name: '@deepseek-ai/dsh-tool-web'\n";
+
+    const view = buildPresetInspectionView({ presetId: 'opq-p', patchRaw: patch });
+    expect(view.rows.find((r) => r.id === 'g')).toMatchObject({ canToggle: false, canDelete: false });
+    expect(deletePresetPluginsInPatch(patch, 'opq-p', ['g']).ok).toBe(false);
+    expect(togglePresetPluginInPatch(patch, 'opq-p', 'g', true).ok).toBe(false);
+    expect(syncPresetToolsWithDocInPatch(patch, 'opq-p', offDoc).ok).toBe(false);
+  });
+
+  it('同时添加两个内容不同的无 ID 分组（#0 与 #1）时绝不因 cordis:group 模块名相同而跳过第二个', () => {
+    const emptyTarget = [
+      '- insert:',
+      '    - id: preset-ag',
+      "      name: '@deepseek-ai/dsh-agent-preset'",
+      '      config:',
+      '        id: ag-p',
+      '        name: AgP',
+      '        plugins: []',
+      '',
+    ].join('\n');
+    const srcDoc = [
+      '- name: cordis:group',
+      '  group: true',
+      '  config:',
+      '    - id: tool-a',
+      "      name: '@deepseek-ai/dsh-a'",
+      '- name: cordis:group',
+      '  group: true',
+      '  config:',
+      '    - id: tool-b',
+      "      name: '@deepseek-ai/dsh-b'",
+      '',
+    ].join('\n');
+
+    const res = addPresetPluginsFromDocInPatch(emptyTarget, 'ag-p', srcDoc, ['#0', '#1']);
+    expect(res.ok).toBe(true);
+    expect(res.addedPaths).toEqual(['#0', '#1']);
+    expect(res.skippedPaths).toEqual([]);
+    const parsed = yaml.load(res.nextText!) as any[];
+    const plugins = parsed[0].insert[0].config.plugins;
+    expect(plugins).toHaveLength(2);
+    expect(plugins[0].config[0].id).toBe('tool-a');
+    expect(plugins[1].config[0].id).toBe('tool-b');
+
+    // 重复添加相同内容的无 ID 分组仍会被精准跳重
+    const dup = addPresetPluginsFromDocInPatch(res.nextText!, 'ag-p', srcDoc, ['#0']);
+    expect(dup.ok).toBe(true);
+    expect(dup.changed).toBe(false);
+    expect(dup.skippedPaths).toEqual(['#0']);
+  });
 });

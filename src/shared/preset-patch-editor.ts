@@ -236,9 +236,24 @@ function blockScalarKeyIndent(line: string): number {
   return -1;
 }
 
-/** 将行内空数组 `plugins: []` / `config: []` 剥离为块序列头 `plugins:` / `config:`（保留缩进与尾注释） */
+/** 判断 `config:` / `plugins:` 行尾是否属于合法的块序列头（空、仅注释、或 YAML 锚点 `&a` / 标签 `!!seq` + 可选注释） */
+function isBlockSeqHeaderTail(valRawTrimmed: string): boolean {
+  if (!valRawTrimmed) return true;
+  return /^(?:(?:&[^\s,[\]{}#]+|!(?:<[^>]+>|[^\s,[\]{}#]*))(?:\s+(?:&[^\s,[\]{}#]+|!(?:<[^>]+>|[^\s,[\]{}#]*)))*)?(?:\s*#.*)?$/.test(valRawTrimmed);
+}
+
+/** 递归检测条目或其子孙分组是否存在无法在线展开的非空行内 `config` */
+function hasOpaqueGroupConfig(entry: PresetPluginEntry): boolean {
+  if (entry.configInlineNonEmpty) return true;
+  return entry.children.some((c) => hasOpaqueGroupConfig(c));
+}
+
+/** 将行内空数组 `plugins: []` / `config: &a []` 剥离为块序列头 `plugins:` / `config: &a`（保留缩进、锚点/标签与尾注释） */
 function stripInlineEmptyArray(line: string): string {
-  return line.replace(/^(\s*(?:-\s+)?[A-Za-z0-9_.-]+:)\s*\[\s*\](\s*(?:#.*)?)$/, '$1$2');
+  return line.replace(
+    /^(\s*(?:-\s+)?[A-Za-z0-9_.-]+:(?:\s+(?:&[^\s,[\]{}#]+|!(?:<[^>]+>|[^\s,[\]{}#]*)))*)\s*\[\s*\](\s*(?:#.*)?)$/,
+    '$1$2',
+  );
 }
 
 /** 将空序列头 `plugins:` 改写为合法空数组 `plugins: []`（保留缩进与尾注释） */
@@ -406,8 +421,9 @@ export function parsePluginEntriesFromLines(
           configLine = i;
           configKeyIndent = i === head ? listIndent + 2 : ind;
           const vt = valRaw.trim();
-          configInlineEmpty = /^\[\s*\](?:\s+#.*)?$/.test(vt);
-          configInlineNonEmpty = Boolean(vt && !vt.startsWith('#') && !configInlineEmpty);
+          configInlineEmpty = /^(?:(?:&[^\s,[\]{}#]+|!(?:<[^>]+>|[^\s,[\]{}#]*))\s+)*\[\s*\](?:\s*#.*)?$/.test(vt);
+          // 仅含 YAML 锚点（&tools）或标签（!!seq）的 config 仍属于块序列头，必须继续解析子项
+          configInlineNonEmpty = Boolean(vt && !isBlockSeqHeaderTail(vt) && !configInlineEmpty);
         }
       }
 
@@ -600,11 +616,15 @@ export function locatePresetBlockInPatch(lines: readonly string[], presetId: str
       } else if (cfgIndent >= 0 && ind === cfgIndent + 2 && !/^\s*-\s+/.test(line)) {
         const idm = /^\s*id:\s*(.*)$/.exec(line);
         if (idm) cfgId = parseYamlScalar(idm[1]!);
-        const pm = /^(\s*)plugins:\s*(\[\s*\])?(?:\s*#.*)?$/.exec(line);
+        const pm = /^(\s*)plugins:\s*(.*)$/.exec(line);
         if (pm) {
-          pluginsLine = i;
-          pluginsIndent = pm[1]!.length;
-          pluginsInlineEmpty = Boolean(pm[2]);
+          const pTail = (pm[2] ?? '').trim();
+          const pInlineEmpty = /^(?:(?:&[^\s,[\]{}#]+|!(?:<[^>]+>|[^\s,[\]{}#]*))\s+)*\[\s*\](?:\s*#.*)?$/.test(pTail);
+          if (pInlineEmpty || isBlockSeqHeaderTail(pTail)) {
+            pluginsLine = i;
+            pluginsIndent = pm[1]!.length;
+            pluginsInlineEmpty = pInlineEmpty;
+          }
         }
       }
 
@@ -1019,6 +1039,7 @@ export function buildPresetInspectionView(params: {
     }
 
     const protectsPersona = containsPersonaEntry(entry);
+    const opaqueGroup = hasOpaqueGroupConfig(entry);
     rows.push({
       path: entry.path,
       id: entry.id || entry.path,
@@ -1032,8 +1053,8 @@ export function buildPresetInspectionView(params: {
       status,
       ...(error ? { error } : {}),
       ...(inv?.fiberState !== undefined ? { fiberState: inv.fiberState } : {}),
-      canToggle: editable && !protectsPersona,
-      canDelete: editable && !protectsPersona,
+      canToggle: editable && !protectsPersona && !opaqueGroup,
+      canDelete: editable && !protectsPersona && !opaqueGroup,
     });
 
     const childParentDisabled = parentDisabled || entry.disabledState === 'disabled';
@@ -1102,6 +1123,9 @@ export function togglePresetPluginInPatch(
   if (!target) return { ok: false, error: `在预设 ${presetId} 中找不到条目 ${targetPath}` };
   if (containsPersonaEntry(target)) {
     return { ok: false, error: '为保护人设正文，不允许停用 persona 条目或其所在分组' };
+  }
+  if (hasOpaqueGroupConfig(target)) {
+    return { ok: false, error: `分组 ${target.path} 的 config 使用了暂不支持在线展开的行内格式，拒绝切换停用状态（防止影响内含人设）` };
   }
 
   const nextLines = lines.slice();
@@ -1230,6 +1254,12 @@ export function deletePresetPluginsInPatch(
         if (!allowPersona && containsPersonaEntry(e)) {
           return { blocked: '为保护人设正文，默认禁止删除 persona 条目或包含 persona 的分组', allRemoved: false };
         }
+        if (hasOpaqueGroupConfig(e)) {
+          return {
+            blocked: `分组 ${e.path} 的 config 使用了暂不支持在线展开的行内格式，拒绝删除（防止误删内含人设或插件）`,
+            allRemoved: false,
+          };
+        }
         toDelete.push(e);
         removedPaths.push(e.path);
         removedHere += 1;
@@ -1328,26 +1358,52 @@ export function addPresetPluginsFromDocInPatch(
   const targetEntries = parsePluginEntriesFromLines(lines, blk.pluginsLine + 1, blk.pluginsEnd, blk.listIndent);
   const targetAll = flattenEntries(targetEntries);
   const hasPositionalSeg = (p: string): boolean => /(?:^|\/)#\d+(?:$|\/)/.test(p);
+  // 为无 id 分组生成基于子项内容的稳定签名（避免把两个不同内容的无 id cordis:group 误合并）
+  const anonGroupSig = (e: PresetPluginEntry): string => {
+    if (e.children.length === 0) return '';
+    const childSigs = e.children
+      .map((c) => (c.group ? (c.id || anonGroupSig(c) || c.name) : (c.id || c.name)))
+      .filter(Boolean)
+      .sort();
+    return childSigs.length > 0 ? `group:${e.name || 'cordis:group'}[${childSigs.join(',')}]` : '';
+  };
   const existingPaths = new Set<string>();
   const existingIds = new Set<string>();
-  const existingAnonModules = new Set<string>();
+  const existingAnonLeafModules = new Set<string>();
+  const existingAnonGroupSigs = new Set<string>();
   const targetGroupsByPath = new Map<string, PresetPluginEntry>();
   for (const e of targetAll) {
     if (!hasPositionalSeg(e.path)) existingPaths.add(e.path);
-    if (e.id) existingIds.add(e.id);
-    else if (e.name) existingAnonModules.add(e.name);
+    if (e.id) {
+      existingIds.add(e.id);
+    } else if (e.group) {
+      const sig = anonGroupSig(e);
+      if (sig) existingAnonGroupSigs.add(sig);
+    } else if (e.name) {
+      existingAnonLeafModules.add(e.name);
+    }
     if (e.group && !hasPositionalSeg(e.path)) {
       targetGroupsByPath.set(e.path, e);
     }
   }
   const alreadyExistsInTarget = (e: PresetPluginEntry): boolean => {
     if (e.id) return existingIds.has(e.id) || (!hasPositionalSeg(e.path) && existingPaths.has(e.path));
-    return Boolean(e.name && existingAnonModules.has(e.name));
+    if (e.group) {
+      const sig = anonGroupSig(e);
+      return Boolean(sig && existingAnonGroupSigs.has(sig));
+    }
+    return Boolean(e.name && existingAnonLeafModules.has(e.name));
   };
   const markAddedInTarget = (e: PresetPluginEntry): void => {
     if (!hasPositionalSeg(e.path)) existingPaths.add(e.path);
-    if (e.id) existingIds.add(e.id);
-    else if (e.name) existingAnonModules.add(e.name);
+    if (e.id) {
+      existingIds.add(e.id);
+    } else if (e.group) {
+      const sig = anonGroupSig(e);
+      if (sig) existingAnonGroupSigs.add(sig);
+    } else if (e.name) {
+      existingAnonLeafModules.add(e.name);
+    }
   };
 
   const src = parsePresetDocumentEntries(sourceDocYaml);
@@ -1603,6 +1659,13 @@ export function syncPresetToolsWithDocInPatch(
   if (blk.pluginsLine < 0) return { ok: false, error: `预设 ${targetPresetId} 缺少 plugins 段落` };
 
   const curEntries = parsePluginEntriesFromLines(lines, blk.pluginsLine + 1, blk.pluginsEnd, blk.listIndent);
+  const opaqueInCur = curEntries.find((e) => hasOpaqueGroupConfig(e));
+  if (opaqueInCur) {
+    return {
+      ok: false,
+      error: `分组 ${opaqueInCur.path} 的 config 使用了暂不支持在线展开的行内格式，为防止同步丢失内含人设或自定义插件，请先展开为块列表再同步`,
+    };
+  }
   const off = parsePresetDocumentEntries(officialDocYaml);
   if (off.entries.length === 0) return { ok: false, error: '官方预设文档中未解析到任何插件条目' };
 
