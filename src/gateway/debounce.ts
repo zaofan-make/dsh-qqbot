@@ -43,7 +43,8 @@ import { aggKeyOf, pushAggImage } from '../features/image-aggregate.js';
 import { onPeerReset } from '../features/pending-silent.js';
 import { applyInjectRules } from '../transport/inject-rules.js';
 import { appendFileSync } from 'node:fs';
-import { stripLeadingMentions } from '../shared/mention-clean.js';
+import { extractSlashCommandTextForSelf, stripLeadingMentions, type MentionLike } from '../shared/mention-clean.js';
+import { formatOtherBotLabel, isMessageFromBot } from '../shared/bot-attribution.js';
 import { extractQqNudge } from '../shared/qq-nudge.js';
 import { peerOfMessage } from '../shared/peer-key.js';
 import { resolveMentionNames } from '../features/chat-ledger.js';
@@ -151,6 +152,8 @@ export interface MergedWindowItem {
   senderId?: string;
   senderName?: string;
   wasMentioned?: boolean;
+  me?: boolean;
+  isBot?: boolean;
 }
 
 /**
@@ -169,18 +172,26 @@ export interface MergedWindowItem {
  * 真 @ 时两个来源同源同值（都是平台信号）⇒ 改成"以窗口为准"没有任何回归。
  */
 export function mergeWindowWithStore(storeHist: HistoryEntry[], entries: DebounceEntry[]): MergedWindowItem[] {
-  const merged: MergedWindowItem[] = storeHist.map(h => ({
-    messageId: h.messageId,
-    ts: h.timestamp || 0,
-    content: h.content,
-    senderId: h.senderId,
-    senderName: h.senderName,
-    // 2026-09-15 修: store 条目上的[@过bot]标记要接过来(media-history 写入的 mentioned),
-    //   否则只有[当前还在窗口里]的那条能靠 entries 循环补上, store 来源的会丢。
-    wasMentioned: (h as { mentioned?: boolean }).mentioned === true,
-  }));
+  const merged: MergedWindowItem[] = storeHist.map(h => {
+    const ext = h as { mentioned?: boolean; me?: boolean; isBot?: boolean; bot?: boolean };
+    const isSelfH = ext.me === true || h.senderId === 'self';
+    return {
+      messageId: h.messageId,
+      ts: h.timestamp || 0,
+      content: h.content,
+      senderId: h.senderId,
+      senderName: h.senderName,
+      // 2026-09-15 修: store 条目上的[@过bot]标记要接过来(media-history 写入的 mentioned),
+      //   否则只有[当前还在窗口里]的那条能靠 entries 循环补上, store 来源的会丢。
+      wasMentioned: ext.mentioned === true,
+      ...(isSelfH ? { me: true } : {}),
+      ...(!isSelfH && (ext.isBot === true || ext.bot === true) ? { isBot: true } : {}),
+    };
+  });
   for (const e of entries) {
     const id = String(e.msg.messageId ?? '');
+    const isSelfEntry = e.msg.me === true || String(e.msg.senderId ?? '') === 'self';
+    const isOtherBotEntry = !isSelfEntry && isMessageFromBot(e.msg);
     // ⚠️ 空 messageId(合成消息, 如 /资源 求助)不参与去重 —— 否则同一窗口里的第二条会被当"重复"吞掉
     const hit = id ? merged.find(m => m.messageId === id) : undefined;
     if (hit) {
@@ -188,6 +199,8 @@ export function mergeWindowWithStore(storeHist: HistoryEntry[], entries: Debounc
       //   窗口条目 = 链上实时判定（mentionGate 之后、可能已被 .qqbot-extensions/inbound/*.mjs 改写）；
       //   store 条目 = 链第 4 步的原始平台信号。分歧只可能出现在"被入站扩展压掉 @ 判定"的那种。
       hit.wasMentioned = e.wasMentioned === true;
+      if (isSelfEntry) { hit.me = true; hit.isBot = false; }
+      else if (isOtherBotEntry) hit.isBot = true;
       // ⚠️ 2026-09-10 去重(主人实测: "图片链接重复两次, 那不是又回原来的长上下文咯?"):
       //   store 条目只带 foldMedia 折叠文本(`[图片: url]` / `[语音: url]`), **窗口条目才带
       //   原始 content + attachments**。命中时若不给 hit 补 msg, current 就会取 store 版本,
@@ -199,6 +212,8 @@ export function mergeWindowWithStore(storeHist: HistoryEntry[], entries: Debounc
         messageId: id, ts: e.ts, msg: e.msg, wasMentioned: e.wasMentioned,
         // 从 msg 提上来: 合成消息(如 /资源 求助)的 senderName 只在 msg 里, 不带上历史行会渲染成 []
         senderId: String(e.msg.senderId ?? ''), senderName: String(e.msg.senderName ?? ''),
+        ...(isSelfEntry ? { me: true } : {}),
+        ...(isOtherBotEntry ? { isBot: true } : {}),
       });
     }
   }
@@ -404,7 +419,13 @@ export function buildInterjectText(
       } catch { quotePart = ''; }
     }
     const nudge = extractQqNudge(m);
-    const senderLabel = shortSender(m.senderName ?? m.senderId);
+    const isSelfInterject = (m as { me?: boolean }).me === true || String(m.senderId ?? '') === 'self';
+    const isOtherBotInterject = !isSelfInterject && isMessageFromBot(m);
+    const senderLabel = isSelfInterject
+      ? '你'
+      : (isOtherBotInterject
+        ? formatOtherBotLabel(String(m.senderName ?? ''), String(m.senderId ?? ''))
+        : shortSender(m.senderName ?? m.senderId));
     const tag = nudge ? `[${senderLabel} · 戳一戳]` : `[${senderLabel}]`;
     if (nudge) {
       const safeBody = escapeBodyQuotes(escapeFakeHistoryTag(escapeFakeSenderTag(body)));
@@ -1058,7 +1079,7 @@ export function debounceLayer(
           const cur = (lastMid ? merged.find((m) => String(m.messageId) === lastMid) : undefined) ?? merged[merged.length - 1];
           if (!cur) return;
 
-          const hist: Array<HistoryEntry & { mentioned?: boolean }> = merged
+          const hist: Array<HistoryEntry & { mentioned?: boolean; me?: boolean; isBot?: boolean }> = merged
             .filter(m => m !== cur)
             .map(m => {
               const baseContent = m.content ?? String(m.msg?.content ?? '');
@@ -1069,6 +1090,8 @@ export function debounceLayer(
                 timestamp: m.ts,
                 messageId: m.messageId,
                 ...(m.wasMentioned ? { mentioned: true } : {}),
+                ...(m.me ? { me: true } : {}),
+                ...(m.isBot ? { isBot: true } : {}),
               };
             });
 
@@ -1410,6 +1433,28 @@ export function debounceLayer(
     } catch { /* ignore */ }
   });
 
+  const isSelfSlashCmd = (ctx: MiddlewareContext, m: Record<string, unknown>): boolean => {
+    const st = ctx.state as {
+      mention?: { wasMentioned?: boolean };
+      commandMentionsSelf?: boolean;
+      botHints?: readonly string[];
+    } | undefined;
+    const wm = typeof st?.commandMentionsSelf === 'boolean'
+      ? st.commandMentionsSelf
+      : (typeof st?.mention?.wasMentioned === 'boolean' ? st.mention.wasMentioned : undefined);
+    const hints = Array.isArray(st?.botHints)
+      ? st.botHints
+      : (config.appId ? [config.appId] : undefined);
+    return extractSlashCommandTextForSelf({
+      content: String(m.content ?? ''),
+      isGroup: String(m.kind ?? '') === 'group',
+      wasMentioned: wm,
+      mentions: Array.isArray(m.mentions) ? (m.mentions as MentionLike[]) : undefined,
+      rawEventType: typeof m.rawEventType === 'string' ? m.rawEventType : undefined,
+      selfHints: hints,
+    }) !== null;
+  };
+
   return async (ctx: MiddlewareContext, next: () => Promise<void>): Promise<void> => {
     // 完全不思考(nothink, 2026-09-07 主人定): QQ 入站不唤醒 LLM, 但消息要照常进入上下文。
     // 这里直接交 handleInbound —— 它的 nothink 分支会把组装好的 user/message append 进会话
@@ -1418,10 +1463,8 @@ export function debounceLayer(
     if (outMode === 'nothink') {
       const nm = ctx.message as unknown as Record<string, unknown>;
       const kind0 = String(nm.kind ?? '');
-      // ★ 2026-10-31（issue #36）：先剥行首 @ 再判 `/`（群里 @bot 后正文以 <@id> 开头）
-      const content0 = stripLeadingMentions(String(nm.content ?? ''));
-      // 斜杠命令(/outmode 等)放行 → 走下方 slash 层(逃生通道: 主人可随时唤醒 nothink)
-      if (content0.startsWith('/')) return next();
+      // 面向本机（或无 @ 广播）的斜杠命令放行 → 走下方 slash 层；群聊 `@其他机器人 /cmd` 不按本机命令放行
+      if (isSelfSlashCmd(ctx, nm)) return next();
       if (kind0 === 'group' || kind0 === 'c2c') {
         try {
           await handleInbound(nm, manager, config, logger, ctx.state);
@@ -1440,10 +1483,9 @@ export function debounceLayer(
     const kind = String(msg.kind ?? '');
     if (kind !== 'group' && kind !== 'c2c') return next();
 
-    // 斜杠命令不聚合: 保 /approve、/bot-stop、/help 等即时响应
-    // ★ 2026-10-31（issue #36）：先剥行首 @ 再判（否则 "@bot /stop" 会被当普通消息聚合）
+    // 面向本机（或无 @ 广播）的斜杠命令不聚合: 保 /approve、/bot-stop、/help 等即时响应；`@其他机器人 /cmd` 不放行
+    if (isSelfSlashCmd(ctx, msg)) return next();
     const content = stripLeadingMentions(String(msg.content ?? ''));
-    if (content.startsWith('/')) return next();
 
     const wasMentioned =
       (ctx.state as { mention?: { wasMentioned?: boolean } })?.mention?.wasMentioned === true;

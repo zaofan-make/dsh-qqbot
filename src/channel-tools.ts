@@ -22,6 +22,7 @@ import {
 } from './features/tool-visibility.js';
 import type { ImQQBotConfig, ToolScope, DockTabCap } from './config.js';
 import { rootOf } from './shared/root-ctx.js';
+import { formatOtherBotLabel } from './shared/bot-attribution.js';
 import { uploadMarkdownImage, listMarkdownImages, deleteMarkdownImage } from './features/md-media.js';
 import { setMaterialTargetFactory } from './features/md-media-rewrite.js';
 import type { Context } from '@deepseek-ai/cordis';
@@ -101,7 +102,7 @@ const RECALL_REF_TTL_MS = 5 * 60_000;
 const RECALL_REF_MAX_ENTRIES = 500;
 const RECALL_REF_PREFIX = 'rc_';
 
-type RecallCandidateRec = { me?: boolean; s: string; n: string; k: MsgKind; x: string; msgId: string };
+type RecallCandidateRec = { me?: boolean; bot?: boolean; s: string; n: string; k: MsgKind; x: string; msgId: string };
 type RecallRefEntry = { dataRoot: string; gid: string; msgId: string; rec: RecallCandidateRec; expiresAt: number };
 const RECALL_REF_STORE_KEY = Symbol.for('im-qqbot.recallRefStore');
 /** 进程级共享候选引用表（跨单工具热重挂与 ?hot= 热刷保持一致；每条严格绑定 dataRoot + gid） */
@@ -159,7 +160,9 @@ function maskIdentity(id: string): string {
   return s.length <= 6 ? `…${s}` : `…${s.slice(-6)}`;
 }
 
-function formatSenderLabel(m: { s?: string; n?: string }): string {
+function formatSenderLabel(m: { s?: string; n?: string; me?: boolean; bot?: boolean }): string {
+  if (m.me === true || m.s === 'self') return '你';
+  if (m.bot === true) return formatOtherBotLabel(m.n, m.s);
   const nick = String(m.n ?? '').trim();
   const sid = String(m.s ?? '').trim();
   if (nick && nick !== sid && !/^[0-9A-Za-z]{20,}$/u.test(nick)) return nick;
@@ -3111,9 +3114,9 @@ export async function apply(
       }
       const rootKey = ctxRoot ?? '';
       const lines = list.map((m, i) => {
-        const ref = issueRecallRef(rootKey, gid, { me: m.me, s: m.s, n: m.n, k: m.k, x: m.x, msgId: m.id });
+        const ref = issueRecallRef(rootKey, gid, { me: m.me, bot: m.bot, s: m.s, n: m.n, k: m.k, x: m.x, msgId: m.id });
         const snippet = (m.x || '(无正文)').slice(0, 80);
-        return `${i + 1}. ${m.me ? '🤖' : '👤'}${formatSenderLabel(m)} [${m.k ?? 'text'}] ${snippet}｜ref=${ref}｜${new Date(m.t).toLocaleTimeString('zh-CN')}`;
+        return `${i + 1}. ${m.me || m.bot ? '🤖' : '👤'}${formatSenderLabel(m)} [${m.k ?? 'text'}] ${snippet}｜ref=${ref}｜${new Date(m.t).toLocaleTimeString('zh-CN')}`;
       });
       return {
         ok: true,
@@ -3414,7 +3417,7 @@ export async function apply(
       const brief = (c: RecallCandidate): string => {
         const tail = `…${c.msgId.slice(-6)}`;
         if (!c.rec) return `👤未知发送者 [未知] (${tail})`;
-        return `${c.rec.me ? '🤖' : '👤'}${formatSenderLabel(c.rec)} [${c.rec.k ?? 'text'}] ${(c.rec.x ?? '').slice(0, 24) || '(无正文)'} (${tail})`;
+        return `${c.rec.me || c.rec.bot ? '🤖' : '👤'}${formatSenderLabel(c.rec)} [${c.rec.k ?? 'text'}] ${(c.rec.x ?? '').slice(0, 24) || '(无正文)'} (${tail})`;
       };
 
       // 1. 选人阶段（只生成一份候选，供 dry_run 与实际执行共用）
@@ -3456,7 +3459,7 @@ export async function apply(
         const byId = new Map<string, RecallCandidateRec>();
         for (const r of recent) {
           if (!byId.has(r.id)) {
-            byId.set(r.id, { me: r.me, s: r.s, n: r.n, k: r.k, x: r.x, msgId: r.id });
+            byId.set(r.id, { me: r.me, bot: r.bot, s: r.s, n: r.n, k: r.k, x: r.x, msgId: r.id });
           }
         }
         for (const entry of resolvedExplicit) {
@@ -3480,7 +3483,7 @@ export async function apply(
           seen.add(r.id);
           candidates.push({
             msgId: r.id,
-            rec: { me: r.me, s: r.s, n: r.n, k: r.k, x: r.x, msgId: r.id },
+            rec: { me: r.me, bot: r.bot, s: r.s, n: r.n, k: r.k, x: r.x, msgId: r.id },
           });
           if (candidates.length >= RECALL_BATCH_MAX) break;
         }
@@ -3498,7 +3501,7 @@ export async function apply(
       if (args.dry_run === true) {
         const eligible = new Set(
           candidates
-            .filter((c) => c.rec && !c.rec.me && /^[0-9A-Za-z]{32}$/u.test(c.rec.s))
+            .filter((c) => c.rec && !c.rec.me && !c.rec.bot && /^[0-9A-Za-z]{32}$/u.test(c.rec.s))
             .map((c) => c.rec!.s),
         );
         const mutePreview = secs > 0
@@ -3547,7 +3550,7 @@ export async function apply(
         const senderMap = new Map<string, string>(); // openid -> safe display label
         for (const item of okList) {
           const rec = item.rec;
-          if (!rec || rec.me || !/^[0-9A-Za-z]{32}$/u.test(rec.s)) continue;
+          if (!rec || rec.me || rec.bot || !/^[0-9A-Za-z]{32}$/u.test(rec.s)) continue;
           if (!senderMap.has(rec.s)) {
             senderMap.set(rec.s, formatSenderLabel(rec));
           }

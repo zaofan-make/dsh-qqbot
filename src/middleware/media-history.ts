@@ -17,6 +17,7 @@ import { buildQuoteBlock, type ResolvedQuote } from '../transport/inbound.js';
 import { slimQuoteBlockOneLine } from '../transport/quote-text.js';
 import { resolveMentionNames } from '../features/chat-ledger.js';
 import { formatNudgeHistoryPrefix, isNudgeTargetingBot } from '../shared/qq-nudge.js';
+import { isMessageFromBot } from '../shared/bot-attribution.js';
 
 export interface MediaHistoryOptions {
   /** 每群保留的最大条数 */
@@ -171,7 +172,9 @@ export function mediaHistoryBuffer(options: MediaHistoryOptions): Middleware {
     const nameLookup = typeof (ctx.state as { nameLookup?: unknown }).nameLookup === 'function'
       ? (ctx.state as { nameLookup: (id: string) => string | undefined }).nameLookup
       : undefined;
-    const entry: HistoryEntry & { mentioned?: boolean } = {
+    const isSelfMsg = (ctx.message as { me?: boolean }).me === true;
+    const isOtherBot = !isSelfMsg && isMessageFromBot(ctx.message);
+    const entry: HistoryEntry & { mentioned?: boolean; me?: boolean; isBot?: boolean } = {
       senderId: ctx.message.senderId,
       senderName: ctx.message.senderName,
       content: foldMedia(raw, (ctx.state as { quote?: ResolvedQuote }).quote, stickerDir,
@@ -179,6 +182,8 @@ export function mediaHistoryBuffer(options: MediaHistoryOptions): Middleware {
       timestamp: Date.parse(ctx.message.timestamp) || Date.now(),
       messageId: ctx.message.messageId,
       ...(wasMentioned ? { mentioned: true } : {}),
+      ...(isSelfMsg ? { me: true } : {}),
+      ...(isOtherBot ? { isBot: true } : {}),
     };
     try {
       await store.append(key, entry, limit);

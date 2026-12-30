@@ -13,6 +13,7 @@ import { captureSegment } from '../features/segment-ledger.js';
 // ★ 2026-11-30：唤醒前挂点（`onWake` / phase='wakeStart'）—— 与出站 `turnEnd` 对称的第三阶段
 import { runWakeHooks, type WakeOrigin } from '../features/ext-inbound.js';
 import { peerOfMessage, type PeerKeySource } from '../shared/peer-key.js';
+import { formatOtherBotLabel, isMessageFromBot } from '../shared/bot-attribution.js';
 import { exportLinksForMessage, extractUrls } from '../features/msg-history.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { createHash, randomUUID } from 'node:crypto';
@@ -2093,6 +2094,7 @@ function assembleAgentBody(
   }
   const nudge = (state as { nudge?: QqNudgeInfo }).nudge ?? extractQqNudge(msg);
   const effectiveSenderName = msg.senderName || nudge?.from.displayName;
+  const isOtherBot = (msg as { me?: boolean }).me !== true && isMessageFromBot(msg);
   const userMessage = buildUserMessage(
     userContent,
     quotePart,
@@ -2106,6 +2108,7 @@ function assembleAgentBody(
     ownerNameOf,
     ownerNickOf,
     Boolean(nudge),
+    isOtherBot,
   );
 
   const dynamicCtx = buildDynamicCtx(msg, downloaded, stickerDir, imgCtx);
@@ -2917,6 +2920,8 @@ export function buildUserMessage(
   ownerNick?: string,
   /** 是否为 QQ 官方戳一戳（message_type=104 / nudge），用于标签显式区分动作事件 */
   isNudge?: boolean,
+  /** 是否为同群其他机器人（非本机），群聊标签统一标为 `其他机器人:名字#短码` 防与本机或同名机器人串台 */
+  isOtherBot?: boolean,
 ): string {
   if (!isGroup) {
     // ★ 2026-10-30 主人要求「给私聊消息加上名字前缀」：
@@ -2939,11 +2944,8 @@ export function buildUserMessage(
   }
 
   const mentionTag = wasMentioned ? ' (@you)' : '';
-  const displayName = withMemberNick(senderName, memberNick, senderId, shortSenderId(senderId));
-  // 省 token(2026-09-12 定, 2026-09-15 主人复查"没 @ 的只显示昵称呢?"):
-  //   和**群历史行**一个口径 —— 没被 @ 的消息只给昵称, 32 位 openid 只在"被 @ 了"(要回 @ 他/认人)时才给。
-  //   ⚠️ 短消息号 `#ref` **两边都留**: 那是引用标记([rf:xxxx] 靠它), 也是 id_lookup 反查 openid 的入口 ——
-  //     去掉它引用功能/认人工具就都废了 (主人 2026-09-15 特别强调)。
+  const rawDisplayName = withMemberNick(senderName, memberNick, senderId, shortSenderId(senderId));
+  const displayName = isOtherBot ? formatOtherBotLabel(rawDisplayName, senderId) : rawDisplayName;
   // 省 token(2026-09-12 定, 2026-09-15 主人复查"没 @ 的只显示昵称呢?"):
   //   和**群历史行**一个口径 —— 没被 @ 的消息只给昵称, 32 位 openid 只在"被 @ 了"(要回 @ 他/认人)时才给。
   //   ⚠️ 短消息号 `#ref` **两边都留**: 那是引用标记([rf:xxxx] 靠它), 也是 id_lookup 反查 openid 的入口 ——
@@ -2953,7 +2955,7 @@ export function buildUserMessage(
   //   起因：群友把昵称改成"做早饭"，标签就变成 `[做早饭 #号]`，模型没法分辨真假。
   //   这里**不改 displayName**（名字照旧显示），只是把 openid 补在后面 ——
   //   真主人本来就没 @ 我的消息也不带 id，和它一对比就露馅了。
-  const namesakeOfOwner = isNamesakeOfOwner(displayName, senderId, ownerOpenid, ownerName, ownerNick);
+  const namesakeOfOwner = !isOtherBot && isNamesakeOfOwner(rawDisplayName, senderId, ownerOpenid, ownerName, ownerNick);
   const idPart = wasMentioned || namesakeOfOwner ? ` (${senderId})` : '';
   const refPart = msgRef ? ` #${msgRef}` : '';
   const nudgePart = isNudge ? ' · 戳一戳' : '';
@@ -3071,13 +3073,20 @@ function buildAgentBody(
   }
 
   const historyLines = history.map(h => {
-    const name = h.senderName ?? shortSenderId(h.senderId);
+    const ext = h as { mentioned?: boolean; me?: boolean; isBot?: boolean; bot?: boolean };
+    const isSelfHist = ext.me === true || h.senderId === 'self';
+    const isOtherBotHist = !isSelfHist && (ext.isBot === true || ext.bot === true);
+    const baseName = h.senderName ?? shortSenderId(h.senderId);
+    const name = isSelfHist
+      ? '你'
+      : (isOtherBotHist ? formatOtherBotLabel(h.senderName, h.senderId) : baseName);
     // 2026-09-12 token 瘦身(主人定): 历史行默认**只给昵称**; 只有"当时 @ 过 bot 的那条"带 openid ——
     // 32 位 openid 每行占 20+ token, limit=20 时每轮白烧 ~640; 要 id 时用 session_list / 台账反查。
-    const mentioned = (h as { mentioned?: boolean }).mentioned === true;
+    const mentioned = ext.mentioned === true;
     // ★ 2026-11-17：历史行也要做撞名检测（当前消息做了、历史没做 ⇒ 只改历史就能冒充）。
     //   规则同当前消息：名字撞了主人但 openid 不是 ⇒ 额外附上 openid；其余一律不带（省 token）。
-    const namesake = isNamesakeOfOwner(String(name ?? ''), String(h.senderId ?? ''), ownerOpenid, ownerName, ownerNick);
+    const namesake = !isSelfHist && !isOtherBotHist
+      && isNamesakeOfOwner(String(baseName ?? ''), String(h.senderId ?? ''), ownerOpenid, ownerName, ownerNick);
     // 排版: 多行 content 退 2 格 —— 让"一条消息"视觉成块
     // ★ 2026-11-17：历史行格式是 `[昵称] 内容`，正文里手打 `[做早饭] xxx` 就能冒充 —— 转义掉
     const raw = escapeFakeHistoryTag(String(h.content ?? ''));
@@ -3085,7 +3094,7 @@ function buildAgentBody(
     // ★ 2026-11-17：历史行也用冒号分隔（同当前消息，结构优于转义）
     // ★ 2026-11-17 双引号包裹（同当前消息）
     const qc = escapeBodyQuotes(c);
-    return (mentioned || namesake) && h.senderId ? `[${name} (${h.senderId})]: "${qc}"` : `[${name}]: "${qc}"`;
+    return !isSelfHist && (mentioned || namesake) && h.senderId ? `[${name} (${h.senderId})]: "${qc}"` : `[${name}]: "${qc}"`;
   });
 
   return [

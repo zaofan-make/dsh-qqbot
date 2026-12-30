@@ -5,6 +5,7 @@
  * - `fromSatoriSession(session)`: 兜底路径（兼容 `cordis-plugin-im-core@5` 的 `session.message` 与旧 Satori v3）
  */
 import type { ChatScope } from '../types.js';
+import { extractSlashCommandTextForSelf } from '../shared/mention-clean.js';
 import type {
   ImCommandLike,
   ImMessageEventLike,
@@ -295,6 +296,7 @@ export function fromImMessageEvent(
   const mentionsAll = Boolean(msg.mentions?.all || extracted.mentionsAll);
   const wasMentioned = Boolean(addressed || mentionsSelf || mentionsAll);
   const isSelfMessage = Boolean(msg.via === 'self' || msg.sender?.self === true);
+  const senderIsBot = Boolean(!isSelfMessage && (msg.sender?.isBot === true || msg.sender?.bot === true));
 
   const users = Array.isArray(msg.mentions?.users) ? msg.mentions.users : [];
   const botHints = collectBotMentionHints(selfId, mentionsSelf, users, msg.content, botLabel);
@@ -304,7 +306,35 @@ export function fromImMessageEvent(
     if (s && !botHints.includes(s)) botHints.push(s);
   }
   const stripped = (mentionsSelf || addressed) ? stripLeadingBotMention(rawText, botHints) : rawText.trim();
-  const command = msg.command ?? parseSlashCommand(stripped, botHints);
+  // 群聊下无论是否 addressed/mentionsSelf（例如回复本机消息时写了 `/preset@other_bot`），
+  // 只要正文含指向其他机器人的命令后缀或行首 @其他机器人，就一律拒收上游命令与本地解析
+  const groupSelfCmd = scope === 'group' && rawText.trim()
+    ? extractSlashCommandTextForSelf({
+        content: stripped,
+        isGroup: true,
+        wasMentioned: Boolean(mentionsSelf || addressed),
+        selfHints: botHints,
+      })
+    : undefined;
+  const upstreamCommand = (() => {
+    if (!msg.command) return undefined;
+    if (scope === 'group') {
+      const mAt = /^([^@\s]+)@([^\s]+)$/.exec(String(msg.command.name ?? '').trim());
+      if (mAt) {
+        const target = mAt[2]!.toLowerCase();
+        const matched = botHints.some((h) => String(h ?? '').trim().replace(/^@/, '').toLowerCase() === target);
+        if (!matched) return undefined;
+        return { name: mAt[1]!, rawInput: msg.command.rawInput };
+      }
+      if (rawText.trim() && groupSelfCmd === null) {
+        return undefined;
+      }
+    }
+    return msg.command;
+  })();
+  const command = upstreamCommand ?? (scope === 'group' && rawText.trim() && groupSelfCmd === null
+    ? undefined
+    : parseSlashCommand(stripped, botHints));
   const text = command
     ? `/${command.name}${command.rawInput ? ` ${command.rawInput.trim()}` : ''}`.trim()
     : stripped;
@@ -337,9 +367,12 @@ export function fromImMessageEvent(
     media: extracted.media,
     ...(quote ? { quote } : {}),
     wasMentioned,
+    mentionsSelf,
+    ...(botHints.length > 0 ? { botHints } : {}),
     addressed,
     mentionsAll,
     isSelfMessage,
+    ...(senderIsBot ? { senderIsBot: true } : {}),
     ...(command ? { command } : {}),
     timestamp: typeof msg.time === 'number' && Number.isFinite(msg.time) ? msg.time : Date.now(),
     platformRef: {
@@ -393,11 +426,27 @@ export function fromSatoriSession(session: SatoriSessionLike, botLabel?: string)
   const addressed = scope === 'c2c' || mentionsSelf;
   const wasMentioned = addressed || mentionsAll;
   const isSelfMessage = Boolean(v5?.sender?.self === true || (selfId && v5?.sender?.id === selfId));
+  const legacyAuthor = session.author as { isBot?: boolean; bot?: boolean } | undefined;
+  const legacyUser = (session as unknown as { user?: { isBot?: boolean; bot?: boolean } }).user;
+  const senderIsBot = Boolean(
+    !isSelfMessage
+    && (v5?.sender?.isBot === true
+      || v5?.sender?.bot === true
+      || legacyAuthor?.isBot === true
+      || legacyAuthor?.bot === true
+      || legacyUser?.isBot === true
+      || legacyUser?.bot === true),
+  );
 
   const v5Users = Array.isArray(v5?.mentions?.users) ? v5.mentions.users : [];
   const botHints = collectBotMentionHints(selfId, mentionsSelf, v5Users, v5?.content, botLabel);
+  const satoriBotMeta = session.bot as unknown as { username?: string; name?: string; user?: { name?: string; username?: string } } | undefined;
+  for (const h of [satoriBotMeta?.username, satoriBotMeta?.name, satoriBotMeta?.user?.username, satoriBotMeta?.user?.name]) {
+    const s = String(h ?? '').trim().replace(/^@/, '');
+    if (s && !botHints.includes(s)) botHints.push(s);
+  }
   const stripped = addressed ? stripLeadingBotMention(rawText, botHints) : rawText.trim();
-  const command = parseSlashCommand(stripped);
+  const command = parseSlashCommand(stripped, botHints);
   const text = command
     ? `/${command.name}${command.rawInput ? ` ${command.rawInput.trim()}` : ''}`.trim()
     : stripped;
@@ -434,9 +483,12 @@ export function fromSatoriSession(session: SatoriSessionLike, botLabel?: string)
     media: extracted.media,
     ...(quote ? { quote } : {}),
     wasMentioned,
+    mentionsSelf,
+    ...(botHints.length > 0 ? { botHints } : {}),
     addressed,
     mentionsAll,
     isSelfMessage,
+    ...(senderIsBot ? { senderIsBot: true } : {}),
     ...(command ? { command } : {}),
     timestamp: typeof v5?.time === 'number' && Number.isFinite(v5.time)
       ? v5.time

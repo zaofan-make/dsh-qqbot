@@ -24,7 +24,8 @@ import {
 } from '@tencent-connect/qqbot-nodejs';
 import type { ImQQBotConfig } from '../config.js';
 import { dataRootOf, stickerDirOf } from './data-root.js';
-import { stripLeadingMentions } from '../shared/mention-clean.js';
+import { extractSlashCommandTextForSelf, type MentionLike } from '../shared/mention-clean.js';
+import { isMessageFromBot } from '../shared/bot-attribution.js';
 import type { SessionManager } from '../session/index.js';
 import type { Logger } from '../types.js';
 import { buildCommandList } from '../commands/index.js';
@@ -215,6 +216,8 @@ export async function setupMiddlewares(
    *   `debounceLayer` 的窗口 timer / INJECTORS 条目都是实例级的，热重建不清就会残留。
    */
   onDispose?: (fn: () => void) => void,
+  /** 按本实例出站 messageId 精准判定自身回声（过滤自己回声但不误伤同群其他机器人） */
+  isSelfEchoId?: (msgId: string) => boolean,
 ): Promise<{ isNoWakeConsumerReady: () => boolean }> {
   // ★ 2026-10-24：把「整体热重载」挂到 globalThis，供 settings-host.js（面板后端）借用。
   //   面板的启停开关要立即生效就得调 manager.reloadAllChannelTools()，
@@ -278,12 +281,27 @@ export async function setupMiddlewares(
   // 注册给热重载入口：工具热刷时顺带重扫扩展命令（解耦见 features/ext-reload.ts）
   // ★ 2026-10-27：按本实例的 dataRoot 注册（多实例各存各的，不再互相覆盖）
   registerExtCommandReloader(dataRootOf(config), rebuildCommandTable);
-  /** 斜杠开头且命中真实命令(含 stop/bot-stop)→ 返回命令名小写; 未知命令/纯文本 → null(放行) */
-  const knownCmdName = (content: string | undefined): string | null => {
-    // ★ 2026-10-31（issue #36）：**先剥行首 @ 标记再判 `/`**。
-    //   群里 @ 机器人时 content 是 `<@bot> /preset`，原来先判 startsWith('/')
-    //   ⇒ 永远判不出命令（被当成普通聊天交给 AI）。
-    const t = stripLeadingMentions(content);
+  /** 提取面向本机（或无 @ 广播）的斜杠命令正文；群聊中 `@其他机器人 /cmd` 返回 null */
+  const extractSelfCmdText = (ctx: MiddlewareContext): string | null => {
+    const m = (ctx.message ?? {}) as {
+      kind?: string;
+      content?: string;
+      mentions?: MentionLike[];
+      rawEventType?: string;
+    };
+    const stMention = (ctx.state as { mention?: { wasMentioned?: boolean } } | undefined)?.mention;
+    return extractSlashCommandTextForSelf({
+      content: m.content,
+      isGroup: m.kind === 'group',
+      wasMentioned: typeof stMention?.wasMentioned === 'boolean' ? stMention.wasMentioned : undefined,
+      mentions: m.mentions,
+      rawEventType: m.rawEventType,
+      selfHints: config.appId ? [config.appId] : undefined,
+    });
+  };
+  /** 斜杠开头、面向本机且命中真实命令(含 stop/bot-stop)→ 返回命令名小写; @其他机器人/未知命令/纯文本 → null(放行) */
+  const knownCmdName = (ctx: MiddlewareContext): string | null => {
+    const t = extractSelfCmdText(ctx);
     if (!t || !t.startsWith('/')) return null;
     const cleaned = t.replace(/<@!?[^>]+>\s*/g, '').trim();
     if (!cleaned.startsWith('/')) return null;
@@ -330,8 +348,31 @@ export async function setupMiddlewares(
     await inboundGate.run(key, () => next());
   });
 
-  // 2. 消息过滤：bot 回声 + 消息去重
+  // 2. 消息过滤：消息去重（skipSelfEcho:false 保留同群其他机器人发言，避免一刀切过滤 senderIsBot）
   bot.use(messageFilter({ skipSelfEcho: false }));
+
+  // 2.1 本实例精确自身回声过滤：
+  //   - 主路径：命中本实例 pushSent 出站 messageId 的回声直接拦截，并顺手学习本机 senderId；
+  //   - 兜底：若事件自带 me===true，或标记为机器人且 senderId 命中已学习本机 senderId / appId，
+  //     同样拦截（覆盖 WS 回声抢跑 HTTP 响应与非 pushSent 的 SDK 直返命令回复，且绝不误杀同群其他机器人）。
+  const selfSenderIds = new Set<string>();
+  const appIdHint = String(config.appId ?? '').trim();
+  if (appIdHint) selfSenderIds.add(appIdHint);
+  bot.use(async (mCtx: MiddlewareContext, next: () => Promise<void>) => {
+    const m = mCtx.message as { messageId?: string; senderId?: string; me?: boolean } | undefined;
+    const mid = String(m?.messageId ?? '').trim();
+    const sid = String(m?.senderId ?? '').trim();
+    if (mid && typeof isSelfEchoId === 'function' && isSelfEchoId(mid)) {
+      if (sid && selfSenderIds.size < 32) selfSenderIds.add(sid);
+      if (typeof mCtx.stop === 'function') mCtx.stop('self-echo:sent-id');
+      return;
+    }
+    if (m?.me === true || (sid && isMessageFromBot(m) && selfSenderIds.has(sid))) {
+      if (typeof mCtx.stop === 'function') mCtx.stop('self-echo:sender-id');
+      return;
+    }
+    await next();
+  });
 
   // 3. 访问控制（白名单/开放/禁用）
   bot.use(accessPolicy({
@@ -623,8 +664,8 @@ export async function setupMiddlewares(
       if (ctx.message.kind !== 'group' || !gid) return undefined;
       return historyGroupKey(config.appId, gid);
     },
-    // 斜杠命令不入 AI 历史(命令由下方命令层执行, 无需当聊天喂给 AI)
-    skipWhen: (ctx) => knownCmdName((ctx.message as { content?: string }).content) !== null,
+    // 斜杠命令不入 AI 历史(命令由下方命令层执行, 无需当聊天喂给 AI；@其他机器人的命令不按本机命令跳过)
+    skipWhen: (ctx) => knownCmdName(ctx) !== null,
     // 2026-09-15: 本中间件在 mentionGate **之前**, 读不到 ctx.state.mention(那正是 mentionGate 赋的值)
     //   → 改由本中间件自己判定"这条 @ 了她", appId 用于内容兜底扫描 <@{appId}>。见 media-history.ts。
     appId: config.appId,
@@ -769,8 +810,8 @@ export async function setupMiddlewares(
     //   现在私聊也走这套：热刷即时生效，且 handlerArg 带齐 caps（SDK 那层只兜底 autoHelp 的 /help）。
     const kind0 = String(ctx.message?.kind ?? '');
     if (kind0 !== 'group' && kind0 !== 'c2c') return next();
-    // ★ 2026-10-31（issue #36）：先剥行首 @ 再判 `/`（群里 @bot 后正文以 <@id> 开头）
-    const content = stripLeadingMentions(String(ctx.message?.content ?? ''));
+    // 群聊 `@其他机器人 /cmd` 不生效；`@自己 /cmd` 或无 `@` 裸 `/cmd` 正常生效
+    const content = extractSelfCmdText(ctx);
     if (!content || !content.startsWith('/')) return next();
     const cleaned = content.replace(/<@!?[^>]+>\s*/g, '').trim();
     if (!cleaned.startsWith('/')) return next();

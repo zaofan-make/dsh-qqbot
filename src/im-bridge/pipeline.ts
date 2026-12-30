@@ -51,7 +51,7 @@ import { chatLedgerRecorder } from '../features/chat-ledger.js';
 import { attributionLedger, historyRecorder } from '../middleware/attribution.js';
 import { mediaHistoryBuffer } from '../middleware/media-history.js';
 import { handleInbound } from '../transport/inbound.js';
-import { stripLeadingMentions } from '../shared/mention-clean.js';
+import { extractSlashCommandTextForSelf, stripLeadingMentions } from '../shared/mention-clean.js';
 import { peerOfMessage } from '../shared/peer-key.js';
 import {
   clearPendingSilent as clearSharedPendingSilent,
@@ -200,16 +200,28 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
     return r;
   };
 
-  const knownCmdName = (content: string | undefined): string | null => {
-    const t = stripLeadingMentions(content);
+  const extractOfficialSelfCmdText = (c: MiddlewareContext): string | null => {
+    const m = (c.message ?? {}) as { kind?: string; content?: string };
+    const st = c.state as { commandMentionsSelf?: boolean; mention?: { wasMentioned?: boolean }; botHints?: readonly string[] } | undefined;
+    const wm = typeof st?.commandMentionsSelf === 'boolean'
+      ? st.commandMentionsSelf
+      : (typeof st?.mention?.wasMentioned === 'boolean' ? st.mention.wasMentioned : undefined);
+    return extractSlashCommandTextForSelf({
+      content: m.content,
+      isGroup: m.kind === 'group',
+      wasMentioned: wm,
+      selfHints: Array.isArray(st?.botHints) ? st.botHints : [satoriId, label],
+    });
+  };
+
+  const knownCmdName = (c: MiddlewareContext): string | null => {
+    const t = extractOfficialSelfCmdText(c);
     if (!t || !t.startsWith('/')) return null;
     const cleaned = t.replace(/<@!?[^>]+>\s*/g, '').trim();
     if (!cleaned.startsWith('/')) return null;
     const m = /^(\S+)/.exec(cleaned.slice(1));
     if (!m) return null;
-    const rawName = String(m[1]).toLowerCase();
-    // 兼容 Telegram `/cmd@bot_username` 格式：剥离 @bot 后缀再匹配命令表
-    const name = rawName.replace(/@[^@\s]+$/, '');
+    const name = String(m[1]).toLowerCase();
     if (name === 'stop' || name === 'bot-stop' || name === 'im-send-file' || name === 'help' || name === 'status' || name === 'new') {
       return name;
     }
@@ -282,7 +294,7 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
       if (p.scope !== 'group' || !p.peerId) return undefined;
       return historyGroupKey(config.appId, p.peerId);
     },
-    skipWhen: (c) => knownCmdName((c.message as { content?: string }).content) !== null,
+    skipWhen: (c) => knownCmdName(c) !== null,
     appId: config.appId,
     stickerDir: stickerDirOf(config),
   });
@@ -473,6 +485,7 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
         ...(env.parentPeerId ? { parentPeerId: env.parentPeerId } : {}),
         senderId: env.senderId,
         senderName: env.senderName,
+        ...(env.senderIsBot ? { senderIsBot: true } : {}),
         content: env.text,
         messageId: env.messageId,
         timestamp: new Date(env.timestamp || Date.now()).toISOString(),
@@ -488,6 +501,9 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
       state: {
         // 从 Step 1 就初始化 mention，确保 onInbound 扩展（Step 3）与 mediaHistoryMw（Step 4）都能准确读到 @ 状态
         mention: { wasMentioned: env.wasMentioned },
+        // 命令级归属判定：仅认明确 @ 本机或私聊（不含 @all），供 debounce 与斜杠命令层隔离 `@其他机器人 /cmd`
+        commandMentionsSelf: env.scope !== 'group' || Boolean(env.mentionsSelf ?? (env.addressed || (env.wasMentioned && !env.mentionsAll))),
+        botHints: Array.isArray(env.botHints) && env.botHints.length > 0 ? env.botHints : [env.selfId, label].filter(Boolean),
         // 只读按实例缓存查名：供 @昵称 替换与主人撞名检测兜底，绝不污染 group-members.jsonl 发言台账
         nameLookup: (id: string) => nameResolver.lookupUserName(id),
         ...(effectiveQuote ? {
@@ -643,8 +659,7 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
       //    （静默暂存由 shared features/pending-silent.ts 在 handleInbound 内统一接管，天然免疫群防抖覆盖与 /new 换档回流）
       async (c, next) => {
         const outMode = config.outboundMode || 'adaptive';
-        const content0 = stripLeadingMentions(String((c.message as { content?: string }).content ?? ''));
-        const isCmd = content0.startsWith('/');
+        const isCmd = extractOfficialSelfCmdText(c) !== null;
 
         if (outMode === 'nothink' && !isCmd) {
           let passedThrough = false;
@@ -683,15 +698,16 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
       // 9. 统一斜杠命令分发（优先于群冷却；内置 + 扩展命令全通，跳过 QQ 专属 /panel）
       async (c, next) => {
         const rawText = stripLeadingMentions(String((c.message as { content?: string }).content ?? ''));
-        const cleaned = rawText.replace(/<@!?[^>]+>\s*/g, '').trim();
+        const selfCmdText = extractOfficialSelfCmdText(c);
+        const cleaned = selfCmdText ? selfCmdText.replace(/<@!?[^>]+>\s*/g, '').trim() : '';
         const wasRewritten = rawText !== origStrippedText;
-        const cmdNameFromEnv = !wasRewritten && env.command?.name ? String(env.command.name).trim().toLowerCase() : '';
+        // 群聊中若 extractOfficialSelfCmdText 已判定命令不属于本机（如 /cmd@other_bot 或 @other /cmd），严禁回退 env.command
+        const allowEnvFallback = !wasRewritten && (env.scope !== 'group' || selfCmdText !== null);
+        const cmdNameFromEnv = allowEnvFallback && env.command?.name ? String(env.command.name).trim().toLowerCase() : '';
         const match = cleaned.startsWith('/') ? /^(\S+)(?:\s+([\s\S]*))?$/.exec(cleaned.slice(1)) : null;
-        const rawName = (match ? String(match[1]).toLowerCase() : '') || cmdNameFromEnv;
-        // 兼容 Telegram `/cmd@bot_username` 格式
-        const name = rawName.replace(/@[^@\s]+$/, '');
+        const name = (match ? String(match[1]).toLowerCase() : '') || cmdNameFromEnv;
         const rawInput = (match ? String(match[2] ?? '').trim() : '')
-          || (!wasRewritten ? String(env.command?.rawInput ?? '').trim() : '');
+          || (allowEnvFallback ? String(env.command?.rawInput ?? '').trim() : '');
 
         if (!name) {
           await next();
@@ -732,7 +748,18 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
             `- 状态：${st.active ? '活跃' : '未建档（发普通消息即可开启）'}`,
             ...(st.sessionId ? [`- Session ID：\`${st.sessionId}\``] : []),
             ...(st.provider || st.model ? [`- 模型：${st.provider ?? '(默认)'}/${st.model ?? '(默认)'}`] : []),
-            ...(st.preset ? [`- 预设：${st.preset}`] : []),
+            ...(() => {
+              if (st.preset) {
+                return [`- 预设：${st.preset}${st.nextPreset ? `（下次新会话：${st.nextPreset}）` : ''}`];
+              }
+              if (st.nextPreset) {
+                return [st.active
+                  ? `- 预设：宿主当前（下次新会话：${st.nextPreset}）`
+                  : `- 预设：${st.nextPreset}（下次新会话生效，请使用 \`/new\`）`];
+              }
+              const recPreset = !st.active ? manager.getRecordedPreset(env.scope, env.peerId) : undefined;
+              return recPreset ? [`- 预设：${recPreset}（下次新会话生效，请使用 \`/new\`）`] : [];
+            })(),
             ...(typeof st.messageCount === 'number' ? [`- 历史事件数：${st.messageCount}`] : []),
           ];
           await sender.sendMarkdown(replyTarget, lines.join('\n'));
@@ -773,7 +800,8 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
               }
               committedOk = true;
               const nextSid = manager.getActiveSessionId(env.scope, env.peerId) ?? '';
-              return `已为当前${pLabel}${env.scope === 'c2c' ? '私聊' : '群聊'}开启全新会话${nextSid ? `（\`${nextSid}\`）` : ''}。\n其他群/私聊与官方会话均不受影响。`;
+              const nextPreset = manager.getEffectivePreset(env.scope, env.peerId);
+              return `已为当前${pLabel}${env.scope === 'c2c' ? '私聊' : '群聊'}开启全新会话${nextSid ? `（\`${nextSid}\`）` : ''}${nextPreset ? `，当前人格：${nextPreset}` : ''}。\n其他群/私聊与官方会话均不受影响。`;
             },
             { shouldCommit: (text) => text.startsWith('已为当前') },
           );

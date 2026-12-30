@@ -54,6 +54,8 @@ export interface ImUserRefLike {
   id: string;
   name?: string;
   self?: boolean;
+  isBot?: boolean;
+  bot?: boolean;
 }
 
 export interface ImCommandLike {
@@ -556,10 +558,16 @@ export interface InboundEnvelope {
   media: InboundMediaItem[];
   quote?: InboundQuote;
   wasMentioned: boolean;
+  /** true = 明确 @ 了本机器人（不含仅 @all）；用于区分 `@其他机器人 /cmd` 与 `@自己 /cmd` */
+  mentionsSelf?: boolean;
+  /** 本机器人的候选称呼/ID/用户名（供斜杠命令 `/cmd@bot` 归属核验） */
+  botHints?: readonly string[];
   addressed: boolean;
   mentionsAll: boolean;
   /** true = 机器人自身发出的回声事件（via==='self' 或 sender.self===true），入站必须直接忽略防自回循环 */
   isSelfMessage?: boolean;
+  /** true = 发送者是同群其他机器人（非本机），供历史台账与群聊标签区分 */
+  senderIsBot?: boolean;
   command?: ImCommandLike;
   timestamp: number;
   platformRef: OfficialPlatformRef;

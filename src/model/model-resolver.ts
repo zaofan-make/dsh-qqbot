@@ -165,14 +165,29 @@ export class ModelResolver {
     return this.prefs.getSessionPreset(sessionKey);
   }
 
-  /** 记会话 preset 覆盖 */
-  setSessionPreset(sessionKey: string, preset: string): void {
-    this.prefs.setSessionPreset(sessionKey, preset);
+  /** 记会话 preset 覆盖（返回是否成功写盘） */
+  setSessionPreset(sessionKey: string, preset: string): boolean {
+    return this.prefs.setSessionPreset(sessionKey, preset);
   }
 
   /** 清会话 preset 覆盖 */
   clearSessionPreset(sessionKey: string): void {
     this.prefs.clearSessionPreset(sessionKey);
+  }
+
+  /** 读待生效 preset（/preset 锁定或无会话预约，仅下次新建会话消费） */
+  getPendingPreset(sessionKey: string): string | undefined {
+    return this.prefs.getPendingPreset(sessionKey);
+  }
+
+  /** 记待生效 preset（返回是否成功写盘） */
+  setPendingPreset(sessionKey: string, preset: string): boolean {
+    return this.prefs.setPendingPreset(sessionKey, preset);
+  }
+
+  /** 清待生效 preset（返回是否成功写盘） */
+  clearPendingPreset(sessionKey: string): boolean {
+    return this.prefs.clearPendingPreset(sessionKey);
   }
 
   /**

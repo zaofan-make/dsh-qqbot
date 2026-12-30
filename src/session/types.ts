@@ -87,9 +87,11 @@ export type ModelSwitchModeUsed =
   | 'degraded'
   | 'confirm-needed';
 
-/** `/preset` 热切换结果 */
+/** `/preset` 切换/记录结果 */
 export type PresetSwitchResult =
   | 'ok'
+  | 'deferred'
+  | 'recorded'
   | 'no-session'
   | 'no-preset'
   | 'locked'
@@ -238,6 +240,8 @@ export interface SessionStatus {
   provider?: string;
   model?: string;
   preset?: string;
+  /** 已记录到本会话偏好、待下次开新会话（/new 或 /bot-new）生效的人格 */
+  nextPreset?: string;
   lastActivity?: number;
   messageCount?: number;
 }
