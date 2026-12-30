@@ -914,4 +914,187 @@ describe('preset-patch-editor 精确预设解析与行级保真编辑', () => {
     const view = buildPresetInspectionView({ presetId: 'nest3', patchRaw: res.nextText! });
     expect(view.rows.find((r) => r.path === 'outer/inner/custom')?.status).toBe('disabled');
   });
+
+  // ── CodeRabbit R3 5 处边界回归测试（含真实 js-yaml 解析校验） ──
+
+  it('诊断匹配不忽略模块名冲突：健康 g1/foo 与失效顶层 foo 模块名不同时绝不误标 g1/foo', () => {
+    const patch = [
+      '- insert:',
+      '    - id: preset-diag',
+      "      name: '@deepseek-ai/dsh-agent-preset'",
+      '      config:',
+      '        id: diag-dup',
+      '        name: DiagDup',
+      '        plugins:',
+      '          - id: g1',
+      '            name: cordis:group',
+      '            group: true',
+      '            config:',
+      '              - id: foo',
+      "                name: '@deepseek-ai/dsh-foo-in-g1'",
+      '          - id: foo',
+      "            name: '@deepseek-ai/dsh-foo-top'",
+      '',
+    ].join('\n');
+    const view = buildPresetInspectionView({
+      presetId: 'diag-dup',
+      broken: 'foo (@deepseek-ai/dsh-foo-top): never started',
+      patchRaw: patch,
+      inventoryRows: [
+        { entryId: 'g1/foo', moduleName: '@deepseek-ai/dsh-foo-in-g1', enabled: true, fiberState: 2 },
+      ],
+    });
+    expect(view.rows.find((r) => r.path === 'foo')?.status).toBe('failed');
+    expect(view.rows.find((r) => r.path === 'g1/foo')?.status).toBe('active');
+    expect(view.rows.find((r) => r.path === 'g1/foo')?.error).toBeUndefined();
+    expect(view.stats.failed).toBe(1);
+  });
+
+  it('切换多行 disabled: !!js | 时整体替换和删除多行值并产出合法 YAML', () => {
+    const patch = [
+      '- insert:',
+      '    - id: preset-mld',
+      "      name: '@deepseek-ai/dsh-agent-preset'",
+      '      config:',
+      '        id: mld',
+      '        name: MultiLineDisabled',
+      '        plugins:',
+      '          - id: tool-cond',
+      "            name: '@deepseek-ai/dsh-tool-cond'",
+      '            disabled: !!js |',
+      "              process.platform === 'win32'",
+      '          - disabled: !!js |',
+      "              process.platform !== 'win32'",
+      '            id: tool-cond-head',
+      "            name: '@deepseek-ai/dsh-tool-cond-head'",
+      '',
+    ].join('\n');
+
+    // 1. 普通属性位多行 disabled → 强制停用 → 再启用
+    const d1 = togglePresetPluginInPatch(patch, 'mld', 'tool-cond', true);
+    expect(d1.ok).toBe(true);
+    const d1WithoutHeadJs = d1.nextText!.replace(/!!js \|/g, '|');
+    const parsedD1 = yaml.load(d1WithoutHeadJs) as any[];
+    expect(parsedD1[0].insert[0].config.plugins[0].disabled).toBe(true);
+
+    const e1 = togglePresetPluginInPatch(d1.nextText!, 'mld', 'tool-cond', false);
+    expect(e1.ok).toBe(true);
+    const parsedE1 = yaml.load(e1.nextText!.replace(/!!js \|/g, '|')) as any[];
+    expect(parsedE1[0].insert[0].config.plugins[0].disabled).toBeUndefined();
+
+    // 2. 直接对原始多行 !!js | 执行启用（删除整段多行 disabled）
+    const eDirect = togglePresetPluginInPatch(patch, 'mld', 'tool-cond', false);
+    expect(eDirect.ok).toBe(true);
+    const parsedED = yaml.load(eDirect.nextText!.replace(/!!js \|/g, '|')) as any[];
+    expect(parsedED[0].insert[0].config.plugins[0].disabled).toBeUndefined();
+
+    // 3. 首行 `- disabled: !!js |` → 强制停用 → 再启用（继承 `- ` 列表标记）
+    const d2 = togglePresetPluginInPatch(eDirect.nextText!, 'mld', 'tool-cond-head', true);
+    expect(d2.ok).toBe(true);
+    const parsedD2 = yaml.load(d2.nextText!) as any[];
+    expect(parsedD2[0].insert[0].config.plugins[1].disabled).toBe(true);
+    const e2 = togglePresetPluginInPatch(d2.nextText!, 'mld', 'tool-cond-head', false);
+    expect(e2.ok).toBe(true);
+    const parsedE2 = yaml.load(e2.nextText!) as any[];
+    expect(parsedE2[0].insert[0].config.plugins[1].id).toBe('tool-cond-head');
+    expect(parsedE2[0].insert[0].config.plugins[1].disabled).toBeUndefined();
+  });
+
+  it('目标分组 config 为非空行内数组时明确拒绝追加，防止破坏 YAML', () => {
+    const patchInlineArr = [
+      '- insert:',
+      '    - id: preset-inline',
+      "      name: '@deepseek-ai/dsh-agent-preset'",
+      '      config:',
+      '        id: inline-g',
+      '        name: InlineG',
+      '        plugins:',
+      '          - id: g',
+      '            name: cordis:group',
+      '            group: true',
+      "            config: [{ id: old, name: '@deepseek-ai/old' }]",
+      '',
+    ].join('\n');
+    const srcDoc = [
+      '- id: g',
+      '  name: cordis:group',
+      '  group: true',
+      '  config:',
+      '    - id: added',
+      "      name: '@deepseek-ai/added'",
+      '',
+    ].join('\n');
+    const res = addPresetPluginsFromDocInPatch(patchInlineArr, 'inline-g', srcDoc, ['g/added']);
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain('非空行内数组');
+  });
+
+  it('顶层哨兵不与名为 __ROOT__ 的合法分组碰撞', () => {
+    const patchRootGrp = [
+      '- insert:',
+      '    - id: preset-rootgrp',
+      "      name: '@deepseek-ai/dsh-agent-preset'",
+      '      config:',
+      '        id: rootgrp',
+      '        name: RootGrp',
+      '        plugins:',
+      '          - id: __ROOT__',
+      '            name: cordis:group',
+      '            group: true',
+      '            config:',
+      '              - id: old',
+      "                name: '@deepseek-ai/old'",
+      '',
+    ].join('\n');
+    const srcDoc = [
+      '- id: top',
+      "  name: '@deepseek-ai/top'",
+      '- id: __ROOT__',
+      '  name: cordis:group',
+      '  group: true',
+      '  config:',
+      '    - id: child',
+      "      name: '@deepseek-ai/child'",
+      '',
+    ].join('\n');
+    const res = addPresetPluginsFromDocInPatch(patchRootGrp, 'rootgrp', srcDoc, ['top', '__ROOT__/child']);
+    expect(res.ok).toBe(true);
+    const parsed = yaml.load(res.nextText!) as any[];
+    const plugins = parsed[0].insert[0].config.plugins;
+    expect(plugins.map((x: any) => x.id)).toEqual(['__ROOT__', 'top']);
+    expect(plugins[0].config.map((x: any) => x.id)).toEqual(['old', 'child']);
+  });
+
+  it('同步官方工具集时，无 id 的第三方插件不因位置路径 #1 碰撞而被静默删除', () => {
+    const targetPatch = [
+      '- insert:',
+      '    - id: preset-anon',
+      "      name: '@deepseek-ai/dsh-agent-preset'",
+      '      config:',
+      '        id: anon-p',
+      '        name: AnonP',
+      '        plugins:',
+      '          - id: persona',
+      "            name: '@deepseek-ai/dsh-persona'",
+      '          - name: my-third',
+      '',
+    ].join('\n');
+    const sourceDoc = [
+      '- id: persona',
+      "  name: '@deepseek-ai/dsh-persona'",
+      "- name: '@deepseek-ai/other'",
+      '',
+    ].join('\n');
+
+    const keep = syncPresetToolsWithDocInPatch(targetPatch, 'anon-p', sourceDoc, { keepCustomPlugins: true });
+    expect(keep.ok).toBe(true);
+    expect(keep.diff?.keptCustom.map((x) => x.moduleName)).toEqual(['my-third']);
+    expect(keep.nextText).toContain('my-third');
+    expect(keep.nextText).toContain('@deepseek-ai/other');
+
+    const drop = syncPresetToolsWithDocInPatch(targetPatch, 'anon-p', sourceDoc, { keepCustomPlugins: false });
+    expect(drop.ok).toBe(true);
+    expect(drop.diff?.removed.map((x) => x.moduleName)).toEqual(['my-third']);
+    expect(drop.nextText).not.toContain('my-third');
+  });
 });

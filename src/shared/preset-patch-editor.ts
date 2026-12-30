@@ -36,6 +36,8 @@ export interface PresetPluginEntry {
   readonly group: boolean;
   readonly disabledRaw?: string;
   readonly disabledLine?: number;
+  /** `disabled:` 属性的结束行（exclusive，支持多行 `!!js |` 块标量或续行值） */
+  readonly disabledEndLine?: number;
   readonly disabledState: 'enabled' | 'disabled' | 'conditional';
   readonly condition?: string;
   readonly parentGroupId?: string;
@@ -48,10 +50,11 @@ export interface PresetPluginEntry {
   readonly endLine: number;
   /** 条目紧邻下一兄弟条目/容器边界之前的原始结束行（exclusive） */
   readonly rawEndLine: number;
-  /** `group: true` 时的 `config:` 行号、紧凑结束边界（不含后续兄弟属性如 `isolate:`）、是否为行内空数组及子列表缩进 */
+  /** `group: true` 时的 `config:` 行号、紧凑结束边界（不含后续兄弟属性如 `isolate:`）、行内空/非空标记与子列表缩进 */
   readonly configLine?: number;
   readonly configEnd?: number;
   readonly configInlineEmpty?: boolean;
+  readonly configInlineNonEmpty?: boolean;
   readonly childListIndent?: number;
   readonly children: readonly PresetPluginEntry[];
 }
@@ -221,14 +224,14 @@ export function parseYamlScalar(raw: string): string {
   return (commentIdx >= 0 ? s.slice(0, commentIdx) : s).trim();
 }
 
-/** 检测当前行是否开启了一个 YAML 块标量（`|`、`|-`、`>|+`、`|2-`、`- |-` 等），返回块标量基准缩进或 -1 */
+/** 检测当前行是否开启了一个 YAML 块标量（`|`、`|-`、`>|+`、`|2-`、`!!js |`、`- |-` 等），返回块标量基准缩进或 -1 */
 function blockScalarKeyIndent(line: string): number {
   if (isBlankOrComment(line)) return -1;
-  // `- key: |-`：基准缩进为 key 本身（含 `- ` 前缀长度），避免吞掉同条目兄弟属性（ind = headIndent + 2）
-  const mListKey = /^(\s*)(-\s+)[A-Za-z0-9_.-]+:\s*[|>](?:[+-][1-9]?|[1-9][+-]?)?(?:\s+#.*)?$/.exec(line);
+  // `- key: [!!tag] |-`：基准缩进为 key 本身（含 `- ` 前缀长度），避免吞掉同条目兄弟属性（ind = headIndent + 2）
+  const mListKey = /^(\s*)(-\s+)[A-Za-z0-9_.-]+:\s*(?:![^\s]+\s+)?[|>](?:[+-][1-9]?|[1-9][+-]?)?(?:\s+#.*)?$/.exec(line);
   if (mListKey) return mListKey[1]!.length + mListKey[2]!.length;
-  // `key: |-` 或裸列表块标量 `- |-`：基准缩进为行首缩进
-  const mPlain = /^(\s*)(?:[A-Za-z0-9_.-]+:|-\s+)\s*[|>](?:[+-][1-9]?|[1-9][+-]?)?(?:\s+#.*)?$/.exec(line);
+  // `key: [!!tag] |-` 或裸列表块标量 `- [!!tag] |-`：基准缩进为行首缩进
+  const mPlain = /^(\s*)(?:[A-Za-z0-9_.-]+:|-\s+)\s*(?:![^\s]+\s+)?[|>](?:[+-][1-9]?|[1-9][+-]?)?(?:\s+#.*)?$/.exec(line);
   if (mPlain) return mPlain[1]!.length;
   return -1;
 }
@@ -351,9 +354,11 @@ export function parsePluginEntriesFromLines(
     let group = false;
     let disabledRaw: string | undefined;
     let disabledLine: number | undefined;
+    let disabledEndLine: number | undefined;
     let configLine: number | undefined;
     let configKeyIndent = -1;
     let configInlineEmpty = false;
+    let configInlineNonEmpty = false;
     let innerScalarIndent = -1;
 
     for (let i = head; i < end; i += 1) {
@@ -382,10 +387,27 @@ export function parsePluginEntriesFromLines(
         else if (key === 'disabled') {
           disabledRaw = valRaw.trim();
           disabledLine = i;
+          // 精确记录多行 disabled 值范围（如 `disabled: !!js |\n  expr` 或跨行标量）
+          const propIndent = i === head ? listIndent + 2 : ind;
+          const isBlockScalarDisabled = blockScalarKeyIndent(line) >= 0;
+          let lastValLine = i;
+          for (let j = i + 1; j < end; j += 1) {
+            const jl = lines[j]!;
+            if (jl.trim() === '') continue;
+            if (!isBlockScalarDisabled && /^\s*#/.test(jl)) break;
+            if (indentOf(jl) > propIndent) {
+              lastValLine = j;
+              continue;
+            }
+            break;
+          }
+          disabledEndLine = lastValLine + 1;
         } else if (key === 'config') {
           configLine = i;
           configKeyIndent = i === head ? listIndent + 2 : ind;
-          configInlineEmpty = /^\[\s*\](?:\s+#.*)?$/.test(valRaw.trim());
+          const vt = valRaw.trim();
+          configInlineEmpty = /^\[\s*\](?:\s+#.*)?$/.test(vt);
+          configInlineNonEmpty = Boolean(vt && !vt.startsWith('#') && !configInlineEmpty);
         }
       }
 
@@ -395,13 +417,20 @@ export function parsePluginEntriesFromLines(
 
     let disabledState: 'enabled' | 'disabled' | 'conditional' = 'enabled';
     let condition: string | undefined;
-    if (disabledRaw !== undefined && disabledRaw !== '') {
-      const jsMatch = /^!!js\s+(.+)$/.exec(disabledRaw);
-      if (jsMatch) {
+    if (disabledLine !== undefined) {
+      const multiBody = disabledEndLine !== undefined && disabledEndLine > disabledLine + 1
+        ? lines.slice(disabledLine + 1, disabledEndLine).map((l) => l.trim()).filter(Boolean).join(' ')
+        : '';
+      const rawVal = disabledRaw ?? '';
+      if (rawVal === '!!js' || /^!!js\s+[|>](?:[+-][1-9]?|[1-9][+-]?)?(?:\s+#.*)?$/.test(rawVal)) {
         disabledState = 'conditional';
-        condition = jsMatch[1]!.trim();
-      } else {
-        const clean = parseYamlScalar(disabledRaw).toLowerCase();
+        condition = multiBody || rawVal;
+      } else if (/^!!js\s+(.+)$/.test(rawVal)) {
+        disabledState = 'conditional';
+        const firstPart = /^!!js\s+(.+)$/.exec(rawVal)![1]!.trim();
+        condition = multiBody ? `${firstPart} ${multiBody}` : firstPart;
+      } else if (rawVal !== '' || multiBody !== '') {
+        const clean = parseYamlScalar(multiBody ? `${rawVal} ${multiBody}`.trim() : rawVal).toLowerCase();
         if (clean === 'true') disabledState = 'disabled';
         else if (clean === 'false') disabledState = 'enabled';
         else disabledState = 'conditional';
@@ -415,7 +444,7 @@ export function parsePluginEntriesFromLines(
     let childListIndent: number | undefined;
     let configEnd: number | undefined;
     if (group && configLine !== undefined) {
-      if (configInlineEmpty) {
+      if (configInlineEmpty || configInlineNonEmpty) {
         configEnd = configLine + 1;
       } else {
         // 查找 config: 块结束边界与第一个子 `- ` 项缩进（支持 0 缩进序列 `config:\n- id:` 并追踪块标量）
@@ -450,7 +479,7 @@ export function parsePluginEntriesFromLines(
       id,
       name,
       group,
-      ...(disabledRaw !== undefined ? { disabledRaw, disabledLine } : {}),
+      ...(disabledLine !== undefined ? { disabledRaw: disabledRaw ?? '', disabledLine, disabledEndLine } : {}),
       disabledState,
       ...(condition !== undefined ? { condition } : {}),
       ...(parentGroupId !== undefined ? { parentGroupId } : {}),
@@ -459,7 +488,14 @@ export function parsePluginEntriesFromLines(
       startLine: head,
       endLine: end,
       rawEndLine: rawEnd,
-      ...(configLine !== undefined ? { configLine, configEnd, ...(configInlineEmpty ? { configInlineEmpty: true } : {}) } : {}),
+      ...(configLine !== undefined
+        ? {
+            configLine,
+            configEnd,
+            ...(configInlineEmpty ? { configInlineEmpty: true } : {}),
+            ...(configInlineNonEmpty ? { configInlineNonEmpty: true } : {}),
+          }
+        : {}),
       ...(childListIndent !== undefined ? { childListIndent } : {}),
       children,
     });
@@ -871,30 +907,67 @@ export function buildPresetInspectionView(params: {
 
   const editable = inPatch && !builtIn;
 
-  // 构建诊断匹配索引（支持 entryId、group/child、entryId+moduleName、moduleName 兜底）
+  // 构建诊断匹配索引：优先完整 path + 模块名；裸 ID 回退仅在唯一且无明确模块名冲突时启用
+  const allEntries = flattenEntries(sourceEntries);
+  const idCountMap = new Map<string, number>();
+  for (const e of allEntries) {
+    if (e.id) idCountMap.set(e.id, (idCountMap.get(e.id) ?? 0) + 1);
+  }
+  const hasModuleConflict = (d: BrokenDiagnosticItem, entry: PresetPluginEntry): boolean => (
+    Boolean(entry.name && d.moduleName && d.moduleName !== entry.name)
+  );
   const usedDiagIdx = new Set<number>();
   const findDiagFor = (entry: PresetPluginEntry): BrokenDiagnosticItem | undefined => {
+    // 1. 精确完整路径 + 模块名
     for (let i = 0; i < diag.items.length; i += 1) {
       const d = diag.items[i]!;
-      const idHit = d.entryId === entry.path || (entry.id && d.entryId === entry.id);
-      const modHit = entry.name && d.moduleName === entry.name;
-      if (idHit && modHit) {
+      if (d.entryId === entry.path && entry.name && d.moduleName === entry.name) {
         usedDiagIdx.add(i);
         return d;
       }
     }
+    // 2. 精确完整路径（不得存在明确模块名冲突）
     for (let i = 0; i < diag.items.length; i += 1) {
       const d = diag.items[i]!;
-      if (d.entryId === entry.path || (entry.id && d.entryId === entry.id)) {
+      if (d.entryId === entry.path && !hasModuleConflict(d, entry)) {
         usedDiagIdx.add(i);
         return d;
       }
     }
+    // 3. 裸 ID + 模块名一致（仅当不存在另一个以该 entryId 为精确路径且模块兼容的条目）
+    if (entry.id) {
+      for (let i = 0; i < diag.items.length; i += 1) {
+        const d = diag.items[i]!;
+        if (d.entryId === entry.id && entry.name && d.moduleName === entry.name) {
+          const betterExactOwner = d.entryId !== entry.path
+            && allEntries.some((o) => o !== entry && o.path === d.entryId && !hasModuleConflict(d, o));
+          if (betterExactOwner) continue;
+          usedDiagIdx.add(i);
+          return d;
+        }
+      }
+      // 4. 唯一裸 ID 回退（同预设内无重名 id 且不存在明确模块名冲突）
+      if (idCountMap.get(entry.id) === 1) {
+        for (let i = 0; i < diag.items.length; i += 1) {
+          const d = diag.items[i]!;
+          if (d.entryId === entry.id && !hasModuleConflict(d, entry)) {
+            usedDiagIdx.add(i);
+            return d;
+          }
+        }
+      }
+    }
+    // 5. 仅按模块名兜底（要求诊断未指向其他明确条目，且尚未被消费）
     if (entry.name) {
       for (let i = 0; i < diag.items.length; i += 1) {
         if (usedDiagIdx.has(i)) continue;
         const d = diag.items[i]!;
-        if (d.moduleName === entry.name) {
+        if (d.moduleName !== entry.name) continue;
+        const belongsToOther = Boolean(
+          d.entryId && allEntries.some((o) => o !== entry && (o.path === d.entryId || o.id === d.entryId)),
+        );
+        if (belongsToOther) continue;
+        if (!entry.id || !d.entryId || d.entryId === entry.id || d.entryId === entry.path) {
           usedDiagIdx.add(i);
           return d;
         }
@@ -1041,10 +1114,13 @@ export function togglePresetPluginInPatch(
       if (target.disabledState === 'disabled') {
         return { ok: true, nextText: rawPatch, changed: false };
       }
-      // 若 disabled 位于列表项首行（`- disabled: false`），必须保留 `- ` 列表标记
-      nextLines[target.disabledLine] = target.disabledLine === target.startLine
-        ? `${itemPad}- disabled: true`
-        : `${propPad}disabled: true`;
+      // 整体替换 disabled 的完整多行值范围（如 `disabled: !!js |\n  expr`），首行保留 `- ` 列表标记
+      const dStart = target.disabledLine;
+      const dCount = Math.max(1, (target.disabledEndLine ?? (dStart + 1)) - dStart);
+      const repLine = dStart === target.startLine ? `${itemPad}- disabled: true` : `${propPad}disabled: true`;
+      const repEol = nextEols[dStart] ?? defaultEol;
+      nextLines.splice(dStart, dCount, repLine);
+      nextEols.splice(dStart, dCount, repEol);
     } else {
       // 插在 name: 行之后（跳过块标量正文；若首行开启块标量则插在块标量结束之后）
       let insertAfter = target.startLine;
@@ -1082,10 +1158,13 @@ export function togglePresetPluginInPatch(
     if (target.disabledLine === undefined) {
       return { ok: true, nextText: rawPatch, changed: false };
     }
-    if (target.disabledLine === target.startLine) {
-      // 首行是 `- disabled: ...`：找到下一条直接属性行继承 `- ` 列表标记，避免破坏数组结构
+    const dStart = target.disabledLine;
+    const dEnd = Math.max(dStart + 1, target.disabledEndLine ?? (dStart + 1));
+    const dCount = dEnd - dStart;
+    if (dStart === target.startLine) {
+      // 首行是 `- disabled: ...`（可能跨多行）：找到其后的下一条直接属性行继承 `- ` 列表标记
       let nextPropIdx = -1;
-      for (let i = target.startLine + 1; i < target.endLine; i += 1) {
+      for (let i = dEnd; i < target.endLine; i += 1) {
         const l = nextLines[i]!;
         if (isBlankOrComment(l)) continue;
         if (indentOf(l) === target.indent + 2) {
@@ -1095,15 +1174,17 @@ export function togglePresetPluginInPatch(
       }
       if (nextPropIdx >= 0) {
         nextLines[nextPropIdx] = `${itemPad}- ${nextLines[nextPropIdx]!.trimStart()}`;
-        nextLines.splice(target.disabledLine, 1);
-        nextEols.splice(target.disabledLine, 1);
+        nextLines.splice(dStart, dCount);
+        nextEols.splice(dStart, dCount);
       } else {
-        // 极端单键条目 `- disabled: true`：改写为 `- disabled: false` 保持数组合法
-        nextLines[target.disabledLine] = `${itemPad}- disabled: false`;
+        // 极端单键条目 `- disabled: ...`：整体改写为 `- disabled: false` 保持数组合法
+        const repEol = nextEols[dStart] ?? defaultEol;
+        nextLines.splice(dStart, dCount, `${itemPad}- disabled: false`);
+        nextEols.splice(dStart, dCount, repEol);
       }
     } else {
-      nextLines.splice(target.disabledLine, 1);
-      nextEols.splice(target.disabledLine, 1);
+      nextLines.splice(dStart, dCount);
+      nextEols.splice(dStart, dCount);
     }
   }
 
@@ -1246,16 +1327,28 @@ export function addPresetPluginsFromDocInPatch(
 
   const targetEntries = parsePluginEntriesFromLines(lines, blk.pluginsLine + 1, blk.pluginsEnd, blk.listIndent);
   const targetAll = flattenEntries(targetEntries);
+  const hasPositionalSeg = (p: string): boolean => /(?:^|\/)#\d+(?:$|\/)/.test(p);
   const existingPaths = new Set<string>();
   const existingIds = new Set<string>();
+  const existingAnonModules = new Set<string>();
   const targetGroupsByPath = new Map<string, PresetPluginEntry>();
   for (const e of targetAll) {
-    existingPaths.add(e.path);
+    if (!hasPositionalSeg(e.path)) existingPaths.add(e.path);
     if (e.id) existingIds.add(e.id);
-    if (e.group) {
+    else if (e.name) existingAnonModules.add(e.name);
+    if (e.group && !hasPositionalSeg(e.path)) {
       targetGroupsByPath.set(e.path, e);
     }
   }
+  const alreadyExistsInTarget = (e: PresetPluginEntry): boolean => {
+    if (e.id) return existingIds.has(e.id) || (!hasPositionalSeg(e.path) && existingPaths.has(e.path));
+    return Boolean(e.name && existingAnonModules.has(e.name));
+  };
+  const markAddedInTarget = (e: PresetPluginEntry): void => {
+    if (!hasPositionalSeg(e.path)) existingPaths.add(e.path);
+    if (e.id) existingIds.add(e.id);
+    else if (e.name) existingAnonModules.add(e.name);
+  };
 
   const src = parsePresetDocumentEntries(sourceDocYaml);
   const srcAll = flattenEntries(src.entries);
@@ -1273,7 +1366,7 @@ export function addPresetPluginsFromDocInPatch(
   const willAddGroupPaths = new Set<string>();
   for (const p of wantList) {
     const found = resolveTargetEntries(srcAll, p)[0];
-    if (found && found.group && !existingPaths.has(found.path) && !(found.id && existingIds.has(found.id))) {
+    if (found && found.group && !alreadyExistsInTarget(found)) {
       willAddGroupPaths.add(found.path);
     }
   }
@@ -1298,10 +1391,10 @@ export function addPresetPluginsFromDocInPatch(
     readonly missingShells: Map<string, MissingShellNode>;
   }
 
-  const ROOT_KEY = '__ROOT__';
-  const buckets = new Map<string, AnchorBucket>();
+  const ROOT_KEY = Symbol('root');
+  const buckets = new Map<string | symbol, AnchorBucket>();
   const ensureBucket = (anchorGroup: PresetPluginEntry | null): AnchorBucket => {
-    const key = anchorGroup ? anchorGroup.path : ROOT_KEY;
+    const key: string | symbol = anchorGroup ? anchorGroup.path : ROOT_KEY;
     let b = buckets.get(key);
     if (!b) {
       b = { anchorGroup, directEntries: [], missingShells: new Map() };
@@ -1316,7 +1409,7 @@ export function addPresetPluginsFromDocInPatch(
       skippedPaths.push(p);
       continue;
     }
-    if (existingPaths.has(found.path) || (found.id && existingIds.has(found.id))) {
+    if (alreadyExistsInTarget(found)) {
       skippedPaths.push(found.path);
       continue;
     }
@@ -1325,7 +1418,7 @@ export function addPresetPluginsFromDocInPatch(
       continue;
     }
 
-    // 沿来源祖先链向上寻找目标中最近的既有祖先分组（可写 config:）
+    // 沿来源祖先链向上寻找目标中最近的既有祖先分组（必须是可追加的块列表或空 `config: []`）
     let anchorGroup: PresetPluginEntry | null = null;
     const missingChain: PresetPluginEntry[] = []; // 由浅到深（不含 anchorGroup）
     let brokenChain = false;
@@ -1333,6 +1426,12 @@ export function addPresetPluginsFromDocInPatch(
     while (ancPath) {
       const tGrp = targetGroupsByPath.get(ancPath);
       if (tGrp) {
+        if (tGrp.configInlineNonEmpty) {
+          return {
+            ok: false,
+            error: `分组 ${tGrp.path} 的 config 使用了暂不支持在线追加的非空行内数组格式，请先展开为块列表再添加工具`,
+          };
+        }
         if (tGrp.configLine !== undefined) {
           anchorGroup = tGrp;
           break;
@@ -1342,7 +1441,7 @@ export function addPresetPluginsFromDocInPatch(
         break;
       }
       const sGrp = srcGroupByPath.get(ancPath);
-      if (!sGrp || sGrp.configLine === undefined) {
+      if (!sGrp || sGrp.configLine === undefined || sGrp.configInlineNonEmpty) {
         brokenChain = true;
         break;
       }
@@ -1373,11 +1472,9 @@ export function addPresetPluginsFromDocInPatch(
     }
 
     addedPaths.push(found.path);
-    existingPaths.add(found.path);
-    if (found.id) existingIds.add(found.id);
+    markAddedInTarget(found);
     for (const c of flattenEntries(found.children)) {
-      existingPaths.add(c.path);
-      if (c.id) existingIds.add(c.id);
+      markAddedInTarget(c);
     }
   }
 
@@ -1514,30 +1611,56 @@ export function syncPresetToolsWithDocInPatch(
   const offFlat = flattenEntries(off.entries);
   const offFlatLeaf = offFlat.filter((e) => !e.group);
 
+  // 跨文档稳定身份索引：绝不把无 id 条目的位置路径（#0/#1）当作跨文档身份
+  const hasPositionalSegment = (p: string): boolean => /(?:^|\/)#\d+(?:$|\/)/.test(p);
+
   const curGroupsByPath = new Map<string, PresetPluginEntry>();
   for (const e of curFlat) {
-    if (e.group) curGroupsByPath.set(e.path, e);
+    if (e.group && !hasPositionalSegment(e.path)) curGroupsByPath.set(e.path, e);
   }
   const offGroupsByPath = new Map<string, PresetPluginEntry>();
   for (const e of offFlat) {
-    if (e.group) offGroupsByPath.set(e.path, e);
+    if (e.group && !hasPositionalSegment(e.path)) offGroupsByPath.set(e.path, e);
   }
 
   // 递归查找原预设中的 persona（支持顶层或任意深度分组内）
   const curPersona = curFlatLeaf.find((e) => isPersonaEntry(e));
   const offHasPersona = offFlatLeaf.some((e) => isPersonaEntry(e));
 
-  const offIds = new Set(offFlatLeaf.map((e) => e.id).filter(Boolean));
-  const offPaths = new Set(offFlatLeaf.map((e) => e.path));
-  const curIds = new Set(curFlatLeaf.map((e) => e.id).filter(Boolean));
-  const curPaths = new Set(curFlatLeaf.map((e) => e.path));
+  const buildCrossDocIndex = (leaves: readonly PresetPluginEntry[]) => {
+    const namedPaths = new Set<string>();
+    const namedIds = new Set<string>();
+    const anonymousModules = new Set<string>();
+    for (const e of leaves) {
+      if (e.id) {
+        namedIds.add(e.id);
+        if (!hasPositionalSegment(e.path)) namedPaths.add(e.path);
+      } else if (e.name) {
+        anonymousModules.add(e.name);
+      }
+    }
+    return { namedPaths, namedIds, anonymousModules };
+  };
+  const matchesCrossDocIndex = (
+    e: PresetPluginEntry,
+    idx: { namedPaths: ReadonlySet<string>; namedIds: ReadonlySet<string>; anonymousModules: ReadonlySet<string> },
+  ): boolean => {
+    if (e.id) {
+      return idx.namedIds.has(e.id) || (!hasPositionalSegment(e.path) && idx.namedPaths.has(e.path));
+    }
+    // 无 id 条目仅按模块名匹配，无法确定相同时返回 false（保证第三方条目不被位置号误吞）
+    return Boolean(e.name && idx.anonymousModules.has(e.name));
+  };
+
+  const offIdx = buildCrossDocIndex(offFlatLeaf);
+  const curIdx = buildCrossDocIndex(curFlatLeaf);
 
   // 按叶子条目筛选需要保留的第三方插件（保留完整嵌套祖先链，不展平）
   const keptCustomLeafPaths = new Set<string>();
   const keptCustomList: PresetPluginEntry[] = [];
   if (keepCustomPlugins) {
     for (const leaf of curFlatLeaf) {
-      if (isCustomThirdPartyLeaf(leaf) && !offPaths.has(leaf.path) && !(leaf.id && offIds.has(leaf.id))) {
+      if (isCustomThirdPartyLeaf(leaf) && !matchesCrossDocIndex(leaf, offIdx)) {
         keptCustomLeafPaths.add(leaf.path);
         keptCustomList.push(leaf);
       }
@@ -1546,17 +1669,17 @@ export function syncPresetToolsWithDocInPatch(
 
   const added = offFlatLeaf
     .filter((e) => !isPersonaEntry(e))
-    .filter((e) => !curPaths.has(e.path) && !(e.id && curIds.has(e.id)))
+    .filter((e) => !matchesCrossDocIndex(e, curIdx))
     .map((e) => ({ path: e.path, id: e.id || e.path, moduleName: e.name }));
 
   const removed = curFlatLeaf
     .filter((e) => !isPersonaEntry(e))
-    .filter((e) => !keptCustomLeafPaths.has(e.path) && !offPaths.has(e.path) && !(e.id && offIds.has(e.id)))
+    .filter((e) => !keptCustomLeafPaths.has(e.path) && !matchesCrossDocIndex(e, offIdx))
     .map((e) => ({ path: e.path, id: e.id || e.path, moduleName: e.name }));
 
   const kept = offFlatLeaf
     .filter((e) => !isPersonaEntry(e))
-    .filter((e) => curPaths.has(e.path) || (e.id && curIds.has(e.id)))
+    .filter((e) => matchesCrossDocIndex(e, curIdx))
     .map((e) => ({ path: e.path, id: e.id || e.path, moduleName: e.name }));
 
   const keptCustom = keptCustomList.map((e) => ({ path: e.path, id: e.id || e.path, moduleName: e.name }));
@@ -1601,7 +1724,7 @@ export function syncPresetToolsWithDocInPatch(
         modified: true,
       };
     }
-    if (!oe.group || oe.configLine === undefined) {
+    if (!oe.group || oe.configLine === undefined || oe.configInlineNonEmpty) {
       return {
         lines: reindentLines(off.lines.slice(oe.startLine, oe.endLine), oe.indent, targetIndent),
         modified: false,
