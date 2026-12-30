@@ -3965,12 +3965,23 @@ window.__ModuleLoader__.load({
       var addSrcSeqRef = React.useRef(0)
       var activeEditIdRef = React.useRef('')
       var activeEditTabRef = React.useRef('tools')
-      var presetTimersRef = React.useRef([])
-      function clearPresetTimers() {
-        var arr = presetTimersRef.current
+      var presetListTimersRef = React.useRef([])
+      var inspectTimersRef = React.useRef([])
+      function clearPresetListTimers() {
+        var arr = presetListTimersRef.current
         if (!arr || !arr.length) return
         arr.forEach(function (t) { clearTimeout(t) })
-        presetTimersRef.current = []
+        presetListTimersRef.current = []
+      }
+      function clearInspectTimers() {
+        var arr = inspectTimersRef.current
+        if (!arr || !arr.length) return
+        arr.forEach(function (t) { clearTimeout(t) })
+        inspectTimersRef.current = []
+      }
+      function clearPresetTimers() {
+        clearPresetListTimers()
+        clearInspectTimers()
       }
       function load(quiet) {
         Promise.all([
@@ -4363,19 +4374,24 @@ window.__ModuleLoader__.load({
         }).catch(function () {})
       }
       function refreshPresetsLater(targetId) {
-        clearPresetTimers()
+        // 列表刷新与编辑器诊断刷新分池管理：打开/关闭编辑器仅清理诊断刷新，不取消复制/新建/删除后的列表刷新
+        clearPresetListTimers()
         refreshPresetsOnly()
-        // 写盘后立刻拉取一次最新工具索引（避免旧位置路径 #0/#1 悬空），随后再在 900ms/2200ms 拉宿主 HMR 诊断
-        if (targetId && activeEditIdRef.current === targetId) fetchInspect(targetId, false)
-        var t1 = setTimeout(function () {
-          refreshPresetsOnly()
-          if (targetId && activeEditIdRef.current === targetId) fetchInspect(targetId, true)
-        }, 900)
-        var t2 = setTimeout(function () {
-          refreshPresetsOnly()
-          if (targetId && activeEditIdRef.current === targetId) fetchInspect(targetId, true)
-        }, 2200)
-        presetTimersRef.current = [t1, t2]
+        var lt1 = setTimeout(refreshPresetsOnly, 900)
+        var lt2 = setTimeout(refreshPresetsOnly, 2200)
+        presetListTimersRef.current = [lt1, lt2]
+        if (targetId) {
+          clearInspectTimers()
+          // 写盘后立刻拉取一次最新工具索引（避免旧位置路径 #0/#1 悬空），随后再在 900ms/2200ms 拉宿主 HMR 诊断
+          if (activeEditIdRef.current === targetId) fetchInspect(targetId, false)
+          var it1 = setTimeout(function () {
+            if (activeEditIdRef.current === targetId) fetchInspect(targetId, true)
+          }, 900)
+          var it2 = setTimeout(function () {
+            if (activeEditIdRef.current === targetId) fetchInspect(targetId, true)
+          }, 2200)
+          inspectTimersRef.current = [it1, it2]
+        }
       }
       function fetchInspect(id, quiet) {
         var seq = ++inspectSeqRef.current
@@ -4437,7 +4453,7 @@ window.__ModuleLoader__.load({
       }
       function openPresetEditor(p, defaultTab) {
         if (editBusy || syncApplyBusy) return
-        clearPresetTimers()
+        clearInspectTimers()
         activeEditIdRef.current = p ? p.id : ''
         inspectSeqRef.current += 1; syncSeqRef.current += 1; addSrcSeqRef.current += 1
         var tab = defaultTab || (p.source === 'dir' ? 'persona' : 'tools')
@@ -4449,7 +4465,7 @@ window.__ModuleLoader__.load({
       }
       function closePresetEditor() {
         if (editBusy || syncApplyBusy) return
-        clearPresetTimers()
+        clearInspectTimers()
         activeEditIdRef.current = ''
         inspectSeqRef.current += 1; syncSeqRef.current += 1; addSrcSeqRef.current += 1
         setEditP(null); setInspectLoading(false); setInspectStale(false); setSyncPreviewBusy(false); setAddLoading(false); setSyncSrc(''); setAddSrc(''); setToolPanel(''); setSyncDiff(null)
@@ -4613,6 +4629,7 @@ window.__ModuleLoader__.load({
           }
           setDelPresetModal(null)
           if (editP && editP.id === p.id) {
+            clearInspectTimers()
             activeEditIdRef.current = ''
             inspectSeqRef.current += 1; syncSeqRef.current += 1; addSrcSeqRef.current += 1
             setEditP(null); setInspectStale(false); setSyncPreviewBusy(false); setToolPanel(''); setSyncDiff(null)

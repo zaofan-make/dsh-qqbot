@@ -1195,10 +1195,40 @@ export function deletePresetPluginsInPatch(
   return { ok: true, nextText, changed: nextText !== rawPatch, removedPaths };
 }
 
+/** 用原始分组外壳包裹已重缩进的子行（保留分组属性与 config 后的尾随属性如 isolate，并剥离行内 `config: []`） */
+function wrapGroupShellWithChildLines(
+  srcLines: readonly string[],
+  groupEntry: PresetPluginEntry,
+  childLines: readonly string[],
+  targetGroupIndent: number,
+): string[] {
+  if (groupEntry.configLine === undefined) {
+    return reindentLines(srcLines.slice(groupEntry.startLine, groupEntry.endLine), groupEntry.indent, targetGroupIndent);
+  }
+  const header = reindentLines(
+    srcLines.slice(groupEntry.startLine, groupEntry.configLine + 1),
+    groupEntry.indent,
+    targetGroupIndent,
+  );
+  if (childLines.length > 0 && header.length > 0) {
+    header[header.length - 1] = stripInlineEmptyArray(header[header.length - 1]!);
+  }
+  const out = [...header, ...childLines];
+  if (groupEntry.configEnd !== undefined && groupEntry.configEnd < groupEntry.endLine) {
+    out.push(...reindentLines(
+      srcLines.slice(groupEntry.configEnd, groupEntry.endLine),
+      groupEntry.indent,
+      targetGroupIndent,
+    ));
+  }
+  return out;
+}
+
 /**
  * 从官方预设文档（`readDocument(sourceId).content`）按条目路径精确挑出工具，追加到目标自定义预设。
  * - 自动跳过目标预设已存在的同 path / 同 id 条目；
- * - 若挑选的是分组内子项，目标已有同名分组时插入该分组内，否则自动带上最小分组外壳（保留 `isolate`）。
+ * - 若挑选的是任意深度嵌套分组子项，沿来源祖先链构造缺失的最小分组外壳（保留各层 `disabled` / `isolate`），
+ *   并接回到目标中最近的既有祖先分组下；同位置插入严格按深度从深到浅、顶层最后排列，确保产出合法 YAML。
  */
 export function addPresetPluginsFromDocInPatch(
   rawPatch: string,
@@ -1224,7 +1254,6 @@ export function addPresetPluginsFromDocInPatch(
     if (e.id) existingIds.add(e.id);
     if (e.group) {
       targetGroupsByPath.set(e.path, e);
-      if (e.id && !targetGroupsByPath.has(e.id)) targetGroupsByPath.set(e.id, e);
     }
   }
 
@@ -1234,15 +1263,11 @@ export function addPresetPluginsFromDocInPatch(
   for (const e of srcAll) {
     if (e.group) {
       srcGroupByPath.set(e.path, e);
-      if (e.id && !srcGroupByPath.has(e.id)) srcGroupByPath.set(e.id, e);
     }
   }
 
   const addedPaths: string[] = [];
   const skippedPaths: string[] = [];
-  const topBlocksToAppend: string[][] = [];
-  const groupInserts = new Map<string, { group: PresetPluginEntry; blocks: string[][] }>();
-  const newGroupShells = new Map<string, { group: PresetPluginEntry; children: PresetPluginEntry[] }>();
 
   // 预判定哪些父分组「本次实际会被整体添加」（目标已存在的父分组不会拦截其新子项）
   const willAddGroupPaths = new Set<string>();
@@ -1252,6 +1277,38 @@ export function addPresetPluginsFromDocInPatch(
       willAddGroupPaths.add(found.path);
     }
   }
+
+  const hasAddedAncestor = (entry: PresetPluginEntry): boolean => {
+    let cur = entry.parentGroupId;
+    while (cur) {
+      if (willAddGroupPaths.has(cur)) return true;
+      cur = srcGroupByPath.get(cur)?.parentGroupId;
+    }
+    return false;
+  };
+
+  interface MissingShellNode {
+    readonly srcGroup: PresetPluginEntry;
+    readonly directEntries: PresetPluginEntry[];
+    readonly childShells: Map<string, MissingShellNode>;
+  }
+  interface AnchorBucket {
+    readonly anchorGroup: PresetPluginEntry | null; // null = 顶层 plugins:
+    readonly directEntries: PresetPluginEntry[];
+    readonly missingShells: Map<string, MissingShellNode>;
+  }
+
+  const ROOT_KEY = '__ROOT__';
+  const buckets = new Map<string, AnchorBucket>();
+  const ensureBucket = (anchorGroup: PresetPluginEntry | null): AnchorBucket => {
+    const key = anchorGroup ? anchorGroup.path : ROOT_KEY;
+    let b = buckets.get(key);
+    if (!b) {
+      b = { anchorGroup, directEntries: [], missingShells: new Map() };
+      buckets.set(key, b);
+    }
+    return b;
+  };
 
   for (const p of wantList) {
     const found = resolveTargetEntries(srcAll, p)[0];
@@ -1263,90 +1320,135 @@ export function addPresetPluginsFromDocInPatch(
       skippedPaths.push(found.path);
       continue;
     }
-    // 仅当父分组本次实际被整体添加时，跳过其重复子项
-    if (found.parentGroupId && willAddGroupPaths.has(found.parentGroupId)) {
+    // 若任意祖先分组本次已被整体添加，跳过重复子项
+    if (hasAddedAncestor(found)) {
       continue;
     }
 
-    if (!found.parentGroupId) {
-      const slice = src.lines.slice(found.startLine, found.endLine);
-      topBlocksToAppend.push(reindentLines(slice, found.indent, blk.listIndent));
-      addedPaths.push(found.path);
-      existingPaths.add(found.path);
-      if (found.id) existingIds.add(found.id);
-      for (const c of flattenEntries(found.children)) {
-        existingPaths.add(c.path);
-        if (c.id) existingIds.add(c.id);
-      }
-    } else {
-      const tGroup = targetGroupsByPath.get(found.parentGroupId);
-      if (tGroup && tGroup.configLine !== undefined) {
-        const dstIndent = tGroup.childListIndent ?? (tGroup.indent + 4);
-        const slice = src.lines.slice(found.startLine, found.endLine);
-        const slot = groupInserts.get(tGroup.path) ?? { group: tGroup, blocks: [] };
-        slot.blocks.push(reindentLines(slice, found.indent, dstIndent));
-        groupInserts.set(tGroup.path, slot);
-        addedPaths.push(found.path);
-        existingPaths.add(found.path);
-        if (found.id) existingIds.add(found.id);
-      } else {
-        const srcGroup = srcGroupByPath.get(found.parentGroupId);
-        if (!srcGroup || srcGroup.configLine === undefined) {
-          skippedPaths.push(found.path);
-          continue;
+    // 沿来源祖先链向上寻找目标中最近的既有祖先分组（可写 config:）
+    let anchorGroup: PresetPluginEntry | null = null;
+    const missingChain: PresetPluginEntry[] = []; // 由浅到深（不含 anchorGroup）
+    let brokenChain = false;
+    let ancPath = found.parentGroupId;
+    while (ancPath) {
+      const tGrp = targetGroupsByPath.get(ancPath);
+      if (tGrp) {
+        if (tGrp.configLine !== undefined) {
+          anchorGroup = tGrp;
+          break;
         }
-        const slot = newGroupShells.get(srcGroup.path) ?? { group: srcGroup, children: [] };
-        slot.children.push(found);
-        newGroupShells.set(srcGroup.path, slot);
-        addedPaths.push(found.path);
-        existingPaths.add(found.path);
-        if (found.id) existingIds.add(found.id);
+        // 目标已有同路径分组但缺少 config: 段，拒绝重复创建同名分组
+        brokenChain = true;
+        break;
       }
+      const sGrp = srcGroupByPath.get(ancPath);
+      if (!sGrp || sGrp.configLine === undefined) {
+        brokenChain = true;
+        break;
+      }
+      missingChain.unshift(sGrp);
+      ancPath = sGrp.parentGroupId;
     }
-  }
+    if (brokenChain) {
+      skippedPaths.push(found.path);
+      continue;
+    }
 
-  // 为目标不存在的分组构造最小分组外壳（保留原分组的 isolate / group / name 及 config 后的尾随属性）
-  for (const { group: srcGroup, children } of newGroupShells.values()) {
-    topBlocksToAppend.push(buildMinimalGroupBlock(src.lines, srcGroup, children, blk.listIndent));
+    const bucket = ensureBucket(anchorGroup);
+    if (missingChain.length === 0) {
+      bucket.directEntries.push(found);
+    } else {
+      let shellMap = bucket.missingShells;
+      let node!: MissingShellNode;
+      for (const sGrp of missingChain) {
+        let next = shellMap.get(sGrp.path);
+        if (!next) {
+          next = { srcGroup: sGrp, directEntries: [], childShells: new Map() };
+          shellMap.set(sGrp.path, next);
+        }
+        node = next;
+        shellMap = next.childShells;
+      }
+      node.directEntries.push(found);
+    }
+
+    addedPaths.push(found.path);
+    existingPaths.add(found.path);
+    if (found.id) existingIds.add(found.id);
+    for (const c of flattenEntries(found.children)) {
+      existingPaths.add(c.path);
+      if (c.id) existingIds.add(c.id);
+    }
   }
 
   if (addedPaths.length === 0) {
     return { ok: true, nextText: rawPatch, changed: false, addedPaths, skippedPaths };
   }
 
-  // 构造插入操作：同位置（如末项恰好是分组且同时添加该分组子项与顶层工具）合并为「分组子项在前、顶层工具在后」
-  const byPos = new Map<number, { groupLines: string[]; topLines: string[] }>();
-  const ensurePos = (at: number) => {
-    let slot = byPos.get(at);
-    if (!slot) {
-      slot = { groupLines: [], topLines: [] };
-      byPos.set(at, slot);
+  const renderMissingShell = (node: MissingShellNode, targetIndent: number): string[] => {
+    const childIndent = targetIndent + 4;
+    const childLines: string[] = [];
+    for (const e of node.directEntries) {
+      childLines.push(...reindentLines(src.lines.slice(e.startLine, e.endLine), e.indent, childIndent));
     }
-    return slot;
+    for (const sub of node.childShells.values()) {
+      childLines.push(...renderMissingShell(sub, childIndent));
+    }
+    return wrapGroupShellWithChildLines(src.lines, node.srcGroup, childLines, targetIndent);
   };
-  const inlineEmptyConfigLinesToStrip = new Set<number>();
-  for (const { group: tGroup, blocks } of groupInserts.values()) {
-    if (tGroup.configInlineEmpty && tGroup.configLine !== undefined) {
-      inlineEmptyConfigLinesToStrip.add(tGroup.configLine);
-    }
-    // 插入分组的 configEnd 边界（而非整个分组的 endLine，防插入到尾随 isolate 等兄弟属性之后）
-    const groupInsertAt = tGroup.configEnd ?? tGroup.endLine;
-    const slot = ensurePos(groupInsertAt);
-    for (const b of blocks) slot.groupLines.push(...b);
+
+  // 为每个锚点生成带目标深度的插入块；同位置严格按 depth 从深到浅、顶层（depth=0）最后排列
+  interface PlannedChunk {
+    readonly at: number;
+    readonly depth: number;
+    readonly seq: number;
+    readonly lines: string[];
   }
-  if (topBlocksToAppend.length > 0) {
-    // 插在 plugins 块最后一个条目之后（紧跟紧凑末尾）
-    const insertAt = targetEntries.length > 0
-      ? targetEntries[targetEntries.length - 1]!.endLine
-      : blk.pluginsLine + 1;
-    const slot = ensurePos(insertAt);
-    for (const b of topBlocksToAppend) slot.topLines.push(...b);
+  const planned: PlannedChunk[] = [];
+  let seq = 0;
+  let hasRootInsert = false;
+  const inlineEmptyConfigLinesToStrip = new Set<number>();
+
+  for (const bucket of buckets.values()) {
+    const dstIndent = bucket.anchorGroup
+      ? (bucket.anchorGroup.childListIndent ?? (bucket.anchorGroup.indent + 4))
+      : blk.listIndent;
+    const chunkLines: string[] = [];
+    for (const e of bucket.directEntries) {
+      chunkLines.push(...reindentLines(src.lines.slice(e.startLine, e.endLine), e.indent, dstIndent));
+    }
+    for (const sh of bucket.missingShells.values()) {
+      chunkLines.push(...renderMissingShell(sh, dstIndent));
+    }
+    if (chunkLines.length === 0) continue;
+
+    if (bucket.anchorGroup) {
+      if (bucket.anchorGroup.configInlineEmpty && bucket.anchorGroup.configLine !== undefined) {
+        inlineEmptyConfigLinesToStrip.add(bucket.anchorGroup.configLine);
+      }
+      const at = bucket.anchorGroup.configEnd ?? bucket.anchorGroup.endLine;
+      const depth = bucket.anchorGroup.path.split('/').length;
+      planned.push({ at, depth, seq: seq++, lines: chunkLines });
+    } else {
+      hasRootInsert = true;
+      const at = targetEntries.length > 0
+        ? targetEntries[targetEntries.length - 1]!.endLine
+        : blk.pluginsLine + 1;
+      planned.push({ at, depth: 0, seq: seq++, lines: chunkLines });
+    }
+  }
+
+  const byPos = new Map<number, PlannedChunk[]>();
+  for (const ch of planned) {
+    const arr = byPos.get(ch.at) ?? [];
+    arr.push(ch);
+    byPos.set(ch.at, arr);
   }
 
   const nextLines = lines.slice();
   const nextEols = eols.slice();
   // 在插入子项前剥离行内空数组 `[]`，确保生成合法块序列 YAML
-  if (blk.pluginsInlineEmpty && topBlocksToAppend.length > 0) {
+  if (blk.pluginsInlineEmpty && hasRootInsert) {
     nextLines[blk.pluginsLine] = stripInlineEmptyArray(nextLines[blk.pluginsLine]!);
   }
   for (const cfgLine of inlineEmptyConfigLinesToStrip) {
@@ -1354,8 +1456,13 @@ export function addPresetPluginsFromDocInPatch(
   }
 
   const insertions = [...byPos.entries()]
-    .map(([at, slot]) => ({ at, lines: [...slot.groupLines, ...slot.topLines] }))
+    .map(([at, chunks]) => {
+      // 同位置先输出深层分组子项，再输出浅层分组子项，最后输出顶层条目（depth=0）
+      chunks.sort((a, b) => (b.depth - a.depth) || (a.seq - b.seq));
+      return { at, lines: chunks.flatMap((c) => c.lines) };
+    })
     .sort((a, b) => b.at - a.at);
+
   for (const ins of insertions) {
     while (nextEols.length < ins.at) nextEols.push(defaultEol);
     const eol = nextEols[Math.max(0, ins.at - 1)] ?? defaultEol;
@@ -1378,43 +1485,10 @@ function isCustomThirdPartyLeaf(entry: PresetPluginEntry): boolean {
   return !entry.name.startsWith('@deepseek-ai/') && entry.name !== 'cordis:group';
 }
 
-/** 用原始分组外壳包裹指定子条目（保留分组属性与 config 后的尾随属性如 isolate，并剥离行内 `config: []`） */
-function buildMinimalGroupBlock(
-  srcLines: readonly string[],
-  groupEntry: PresetPluginEntry,
-  keptChildren: readonly PresetPluginEntry[],
-  targetGroupIndent: number,
-): string[] {
-  if (groupEntry.configLine === undefined) {
-    return reindentLines(srcLines.slice(groupEntry.startLine, groupEntry.endLine), groupEntry.indent, targetGroupIndent);
-  }
-  const header = reindentLines(
-    srcLines.slice(groupEntry.startLine, groupEntry.configLine + 1),
-    groupEntry.indent,
-    targetGroupIndent,
-  );
-  if (keptChildren.length > 0 && header.length > 0) {
-    header[header.length - 1] = stripInlineEmptyArray(header[header.length - 1]!);
-  }
-  const childTargetIndent = targetGroupIndent + 4;
-  const out = [...header];
-  for (const c of keptChildren) {
-    out.push(...reindentLines(srcLines.slice(c.startLine, c.endLine), c.indent, childTargetIndent));
-  }
-  if (groupEntry.configEnd !== undefined && groupEntry.configEnd < groupEntry.endLine) {
-    out.push(...reindentLines(
-      srcLines.slice(groupEntry.configEnd, groupEntry.endLine),
-      groupEntry.indent,
-      targetGroupIndent,
-    ));
-  }
-  return out;
-}
-
 /**
  * 一键将目标自定义预设的工具集同步为当前 DSH 版本某个官方模式的工具集：
- * - 100% 保留目标预设的 `id` / `name` / `description` 与原有 `persona` 人设正文块（支持顶层及分组内 persona）；
- * - 可选 `keepCustomPlugins`（默认 `true`）按叶子条目递归保留非 `@deepseek-ai/*` 第三方自定义插件（混合分组也会拆分保留其第三方叶子与分组配置）；
+ * - 100% 保留目标预设的 `id` / `name` / `description` 与原有 `persona` 人设正文块（支持顶层及任意嵌套分组内 persona）；
+ * - 可选 `keepCustomPlugins`（默认 `true`）按叶子条目递归裁剪并完整保留任意深度祖先分组链（及其 `disabled`/`isolate` 配置）；
  * - 支持 `dryRun: true` 复用正式生成结果计算精确 `changed` 与 Diff 预览，仅跳过写盘。
  */
 export function syncPresetToolsWithDocInPatch(
@@ -1440,38 +1514,32 @@ export function syncPresetToolsWithDocInPatch(
   const offFlat = flattenEntries(off.entries);
   const offFlatLeaf = offFlat.filter((e) => !e.group);
 
-  // 递归查找原预设中的 persona（支持顶层或分组内）
+  const curGroupsByPath = new Map<string, PresetPluginEntry>();
+  for (const e of curFlat) {
+    if (e.group) curGroupsByPath.set(e.path, e);
+  }
+  const offGroupsByPath = new Map<string, PresetPluginEntry>();
+  for (const e of offFlat) {
+    if (e.group) offGroupsByPath.set(e.path, e);
+  }
+
+  // 递归查找原预设中的 persona（支持顶层或任意深度分组内）
   const curPersona = curFlatLeaf.find((e) => isPersonaEntry(e));
-  const curPersonaParentGroup = curPersona?.parentGroupId
-    ? curEntries.find((e) => e.group && (e.id === curPersona.parentGroupId || e.path === curPersona.parentGroupId))
-    : undefined;
+  const offHasPersona = offFlatLeaf.some((e) => isPersonaEntry(e));
 
   const offIds = new Set(offFlatLeaf.map((e) => e.id).filter(Boolean));
   const offPaths = new Set(offFlatLeaf.map((e) => e.path));
   const curIds = new Set(curFlatLeaf.map((e) => e.id).filter(Boolean));
   const curPaths = new Set(curFlatLeaf.map((e) => e.path));
 
-  // 按叶子条目递归筛选需要保留的第三方插件（支持顶层与混合分组内叶子）
-  const keptTopCustomLeaves: PresetPluginEntry[] = [];
-  const keptGroupCustomLeaves = new Map<string, { group: PresetPluginEntry; children: PresetPluginEntry[] }>();
-  const customKeptPaths = new Set<string>();
-
+  // 按叶子条目筛选需要保留的第三方插件（保留完整嵌套祖先链，不展平）
+  const keptCustomLeafPaths = new Set<string>();
+  const keptCustomList: PresetPluginEntry[] = [];
   if (keepCustomPlugins) {
-    for (const e of curEntries) {
-      if (!e.group) {
-        if (isCustomThirdPartyLeaf(e) && !offPaths.has(e.path) && !(e.id && offIds.has(e.id))) {
-          keptTopCustomLeaves.push(e);
-          customKeptPaths.add(e.path);
-        }
-      } else {
-        const customChildren = flattenEntries(e.children).filter(
-          (c) => isCustomThirdPartyLeaf(c) && !offPaths.has(c.path) && !(c.id && offIds.has(c.id)),
-        );
-        if (customChildren.length > 0) {
-          const gid = e.id || e.path;
-          keptGroupCustomLeaves.set(gid, { group: e, children: customChildren });
-          for (const c of customChildren) customKeptPaths.add(c.path);
-        }
+    for (const leaf of curFlatLeaf) {
+      if (isCustomThirdPartyLeaf(leaf) && !offPaths.has(leaf.path) && !(leaf.id && offIds.has(leaf.id))) {
+        keptCustomLeafPaths.add(leaf.path);
+        keptCustomList.push(leaf);
       }
     }
   }
@@ -1483,7 +1551,7 @@ export function syncPresetToolsWithDocInPatch(
 
   const removed = curFlatLeaf
     .filter((e) => !isPersonaEntry(e))
-    .filter((e) => !customKeptPaths.has(e.path) && !offPaths.has(e.path) && !(e.id && offIds.has(e.id)))
+    .filter((e) => !keptCustomLeafPaths.has(e.path) && !offPaths.has(e.path) && !(e.id && offIds.has(e.id)))
     .map((e) => ({ path: e.path, id: e.id || e.path, moduleName: e.name }));
 
   const kept = offFlatLeaf
@@ -1491,10 +1559,6 @@ export function syncPresetToolsWithDocInPatch(
     .filter((e) => curPaths.has(e.path) || (e.id && curIds.has(e.id)))
     .map((e) => ({ path: e.path, id: e.id || e.path, moduleName: e.name }));
 
-  const keptCustomList: PresetPluginEntry[] = [
-    ...keptTopCustomLeaves,
-    ...[...keptGroupCustomLeaves.values()].flatMap((g) => g.children),
-  ];
   const keptCustom = keptCustomList.map((e) => ({ path: e.path, id: e.id || e.path, moduleName: e.name }));
 
   const diff: SyncOfficialDiff = {
@@ -1505,87 +1569,128 @@ export function syncPresetToolsWithDocInPatch(
     personaPreserved: Boolean(curPersona),
   };
 
-  // 组装新的 plugins 块正文（无论 dryRun 与否都走同一套生成逻辑，确保 changed 100% 精确一致）
-  const newBodyLines: string[] = [];
+  // 递归裁剪原预设子树：只保留 allowedLeafPaths 中的叶子，同时完整保留所有仍含目标叶子的祖先分组及其属性
+  const emittedLeafPaths = new Set<string>();
+  const renderPrunedSubtree = (
+    curEntry: PresetPluginEntry,
+    allowedLeafPaths: ReadonlySet<string>,
+    targetIndent: number,
+  ): string[] => {
+    if (!curEntry.group) {
+      if (!allowedLeafPaths.has(curEntry.path) || emittedLeafPaths.has(curEntry.path)) return [];
+      emittedLeafPaths.add(curEntry.path);
+      return reindentLines(lines.slice(curEntry.startLine, curEntry.endLine), curEntry.indent, targetIndent);
+    }
+    const childIndent = targetIndent + 4;
+    const childLines: string[] = [];
+    for (const c of curEntry.children) {
+      childLines.push(...renderPrunedSubtree(c, allowedLeafPaths, childIndent));
+    }
+    if (childLines.length === 0) return [];
+    return wrapGroupShellWithChildLines(lines, curEntry, childLines, targetIndent);
+  };
+
+  // 递归渲染官方条目树：在任意深度替换 persona，并将同路径既有分组下未在官方出现的新分支（第三方叶子/人设分支）原样并入
   let personaPlaced = false;
-  const mergedCustomGroupIds = new Set<string>();
-
-  const offHasPersona = offFlatLeaf.some((e) => isPersonaEntry(e));
-  const curPersonaParentGid = curPersonaParentGroup ? (curPersonaParentGroup.id || curPersonaParentGroup.path) : '';
-
-  for (const oe of off.entries) {
+  const renderOfficialNode = (oe: PresetPluginEntry, targetIndent: number): { lines: string[]; modified: boolean } => {
     if (isPersonaEntry(oe) && curPersona) {
-      newBodyLines.push(...reindentLines(lines.slice(curPersona.startLine, curPersona.endLine), curPersona.indent, blk.listIndent));
       personaPlaced = true;
-      continue;
+      emittedLeafPaths.add(curPersona.path);
+      return {
+        lines: reindentLines(lines.slice(curPersona.startLine, curPersona.endLine), curPersona.indent, targetIndent),
+        modified: true,
+      };
+    }
+    if (!oe.group || oe.configLine === undefined) {
+      return {
+        lines: reindentLines(off.lines.slice(oe.startLine, oe.endLine), oe.indent, targetIndent),
+        modified: false,
+      };
     }
 
-    if (oe.group) {
-      const oeGid = oe.id || oe.path;
-      const extraCustom = keptGroupCustomLeaves.get(oeGid);
-      const offChildPersona = oe.children.find((c) => isPersonaEntry(c));
-      const injectPersonaIntoMatchingGroup = Boolean(
-        !offHasPersona && !personaPlaced && curPersona && curPersonaParentGid && oeGid === curPersonaParentGid,
-      );
-      const needsRewriteGroup = Boolean((offChildPersona && curPersona) || extraCustom || injectPersonaIntoMatchingGroup);
+    const childIndent = targetIndent + 4;
+    let modified = false;
+    const childLines: string[] = [];
+    const curMatchGroup = curGroupsByPath.get(oe.path);
 
-      if (needsRewriteGroup && oe.configLine !== undefined) {
-        const header = reindentLines(off.lines.slice(oe.startLine, oe.configLine + 1), oe.indent, blk.listIndent);
-        if (oe.configInlineEmpty && header.length > 0) {
-          header[header.length - 1] = stripInlineEmptyArray(header[header.length - 1]!);
-        }
-        const childTargetIndent = blk.listIndent + 4;
-        const groupOut = [...header];
-        if (injectPersonaIntoMatchingGroup && curPersona) {
-          groupOut.push(...reindentLines(lines.slice(curPersona.startLine, curPersona.endLine), curPersona.indent, childTargetIndent));
-          personaPlaced = true;
-        }
-        for (const oc of oe.children) {
-          if (isPersonaEntry(oc) && curPersona) {
-            groupOut.push(...reindentLines(lines.slice(curPersona.startLine, curPersona.endLine), curPersona.indent, childTargetIndent));
-            personaPlaced = true;
-          } else {
-            groupOut.push(...reindentLines(off.lines.slice(oc.startLine, oc.endLine), oc.indent, childTargetIndent));
+    for (const oc of oe.children) {
+      const sub = renderOfficialNode(oc, childIndent);
+      childLines.push(...sub.lines);
+      if (sub.modified) modified = true;
+    }
+
+    if (curMatchGroup) {
+      const extraAllowed = new Set<string>(keptCustomLeafPaths);
+      const canInjectPersonaHere = !offHasPersona && !personaPlaced && Boolean(curPersona);
+      if (canInjectPersonaHere && curPersona) extraAllowed.add(curPersona.path);
+
+      if (extraAllowed.size > 0) {
+        const extraPersonaFirst: string[] = [];
+        const extraRest: string[] = [];
+        for (const cc of curMatchGroup.children) {
+          // 同路径子分组已由上面递归的 renderOfficialNode 处理
+          if (cc.group && offGroupsByPath.has(cc.path)) continue;
+          const hadPersonaBefore = Boolean(curPersona && emittedLeafPaths.has(curPersona.path));
+          const extra = renderPrunedSubtree(cc, extraAllowed, childIndent);
+          if (extra.length > 0) {
+            const emittedPersonaNow = Boolean(curPersona && !hadPersonaBefore && emittedLeafPaths.has(curPersona.path));
+            if (emittedPersonaNow) {
+              personaPlaced = true;
+              extraPersonaFirst.push(...extra);
+            } else {
+              extraRest.push(...extra);
+            }
+            modified = true;
           }
         }
-        if (extraCustom) {
-          mergedCustomGroupIds.add(oeGid);
-          for (const cc of extraCustom.children) {
-            groupOut.push(...reindentLines(lines.slice(cc.startLine, cc.endLine), cc.indent, childTargetIndent));
-          }
-        }
-        if (oe.configEnd !== undefined && oe.configEnd < oe.endLine) {
-          groupOut.push(...reindentLines(off.lines.slice(oe.configEnd, oe.endLine), oe.indent, blk.listIndent));
-        }
-        newBodyLines.push(...groupOut);
-        continue;
+        if (extraPersonaFirst.length > 0) childLines.unshift(...extraPersonaFirst);
+        if (extraRest.length > 0) childLines.push(...extraRest);
       }
     }
 
-    const slice = off.lines.slice(oe.startLine, oe.endLine);
-    newBodyLines.push(...reindentLines(slice, oe.indent, blk.listIndent));
+    if (!modified) {
+      return {
+        lines: reindentLines(off.lines.slice(oe.startLine, oe.endLine), oe.indent, targetIndent),
+        modified: false,
+      };
+    }
+    return {
+      lines: wrapGroupShellWithChildLines(off.lines, oe, childLines, targetIndent),
+      modified: true,
+    };
+  };
+
+  // 组装新的 plugins 块正文（无论 dryRun 与否都走同一套生成逻辑，确保 changed 100% 精确一致）
+  const newBodyLines: string[] = [];
+  for (const oe of off.entries) {
+    newBodyLines.push(...renderOfficialNode(oe, blk.listIndent).lines);
   }
 
-  // 若所选官方模式（如 chat）不含 persona，则前置保留原预设人设（分组内人设连同必要分组外壳保留）
+  // 若所选官方模式（如 chat）不含 persona，且未并入已有官方分组，则前置保留原预设人设（含完整祖先分组链与同组未并入第三方插件）
   if (curPersona && !personaPlaced) {
-    if (curPersonaParentGroup) {
-      const pGid = curPersonaParentGroup.id || curPersonaParentGroup.path;
-      const extraCustomSameGroup = !mergedCustomGroupIds.has(pGid) ? keptGroupCustomLeaves.get(pGid) : undefined;
-      const childrenToWrap = extraCustomSameGroup ? [curPersona, ...extraCustomSameGroup.children] : [curPersona];
-      if (extraCustomSameGroup) mergedCustomGroupIds.add(pGid);
-      newBodyLines.unshift(...buildMinimalGroupBlock(lines, curPersonaParentGroup, childrenToWrap, blk.listIndent));
-    } else {
+    const personaAllow = new Set<string>([curPersona.path, ...keptCustomLeafPaths]);
+    const curPersonaTop = curEntries.find((e) => containsPersonaEntry(e));
+    if (curPersonaTop) {
+      // 仅对包含 persona 的顶层分支，如果该分支本身不在官方分组中，连同其祖先链一起前置保留
+      const allowHere = offGroupsByPath.has(curPersonaTop.path) ? new Set<string>([curPersona.path]) : personaAllow;
+      const pLines = renderPrunedSubtree(curPersonaTop, allowHere, blk.listIndent);
+      if (pLines.length > 0) {
+        newBodyLines.unshift(...pLines);
+        personaPlaced = true;
+      }
+    }
+    if (!personaPlaced) {
+      emittedLeafPaths.add(curPersona.path);
       newBodyLines.unshift(...reindentLines(lines.slice(curPersona.startLine, curPersona.endLine), curPersona.indent, blk.listIndent));
     }
   }
 
-  // 追加顶层第三方插件与未并入官方分组的分组第三方插件
-  for (const ce of keptTopCustomLeaves) {
-    newBodyLines.push(...reindentLines(lines.slice(ce.startLine, ce.endLine), ce.indent, blk.listIndent));
-  }
-  for (const [gid, item] of keptGroupCustomLeaves.entries()) {
-    if (mergedCustomGroupIds.has(gid)) continue;
-    newBodyLines.push(...buildMinimalGroupBlock(lines, item.group, item.children, blk.listIndent));
+  // 追加尚未并入任何官方分组的第三方插件（按完整递归祖先分组链保留每一层的 disabled/isolate 配置）
+  if (keptCustomLeafPaths.size > 0) {
+    for (const ce of curEntries) {
+      const extra = renderPrunedSubtree(ce, keptCustomLeafPaths, blk.listIndent);
+      if (extra.length > 0) newBodyLines.push(...extra);
+    }
   }
 
   const replaceStart = blk.pluginsLine + 1;

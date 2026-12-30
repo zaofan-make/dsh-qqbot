@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import yaml from 'js-yaml';
 import {
   addPresetPluginsFromDocInPatch,
   buildPresetInspectionView,
@@ -730,5 +731,187 @@ describe('preset-patch-editor 精确预设解析与行级保真编辑', () => {
     expect(addBoth.ok).toBe(true);
     expect(addBoth.addedPaths).toEqual(['delegation/tool-subagent-v2']);
     expect(addBoth.nextText).toContain('tool-subagent-v2');
+  });
+
+  // ── CodeRabbit R2 嵌套分组（深度 >= 2）专项回归测试（含真实 js-yaml 解析校验） ──
+
+  it('同位置同时添加浅层 g/outer-new 与深层 g/h/inner-new（任意选择顺序）均产出合法 YAML', () => {
+    const targetPatch = [
+      '- insert:',
+      '    - id: preset-nest1',
+      "      name: '@deepseek-ai/dsh-agent-preset'",
+      '      config:',
+      '        id: nest1',
+      '        name: Nest1',
+      '        plugins:',
+      '          - id: g',
+      '            name: cordis:group',
+      '            group: true',
+      '            config:',
+      '              - id: h',
+      '                name: cordis:group',
+      '                group: true',
+      '                config:',
+      '                  - id: old',
+      "                    name: '@deepseek-ai/dsh-old'",
+      '',
+    ].join('\n');
+
+    const srcDoc = [
+      '- id: g',
+      '  name: cordis:group',
+      '  group: true',
+      '  config:',
+      '    - id: outer-new',
+      "      name: '@deepseek-ai/dsh-outer-new'",
+      '    - id: h',
+      '      name: cordis:group',
+      '      group: true',
+      '      config:',
+      '        - id: inner-new',
+      "          name: '@deepseek-ai/dsh-inner-new'",
+      '- id: top-new',
+      "  name: '@deepseek-ai/dsh-top-new'",
+      '',
+    ].join('\n');
+
+    // 先选浅层/顶层、再选深层（最容易触发同位置深度倒序 bug 的顺序）
+    const res = addPresetPluginsFromDocInPatch(targetPatch, 'nest1', srcDoc, [
+      'top-new',
+      'g/outer-new',
+      'g/h/inner-new',
+    ]);
+    expect(res.ok).toBe(true);
+    expect(res.addedPaths).toEqual(['top-new', 'g/outer-new', 'g/h/inner-new']);
+    // 必须被真实 js-yaml 完整解析无报错
+    const parsed = yaml.load(res.nextText!) as any[];
+    const plugins = parsed[0].insert[0].config.plugins;
+    expect(plugins.map((x: any) => x.id)).toEqual(['g', 'top-new']);
+    expect(plugins[0].config.map((x: any) => x.id)).toEqual(['h', 'outer-new']);
+    expect(plugins[0].config[0].config.map((x: any) => x.id)).toEqual(['old', 'inner-new']);
+  });
+
+  it('缺失中间嵌套分组外壳时，沿来源祖先链接回目标最近的既有祖先分组并继承停用/隔离配置', () => {
+    const targetPatch = [
+      '- insert:',
+      '    - id: preset-nest2',
+      "      name: '@deepseek-ai/dsh-agent-preset'",
+      '      config:',
+      '        id: nest2',
+      '        name: Nest2',
+      '        plugins:',
+      '          - id: g',
+      '            name: cordis:group',
+      '            group: true',
+      '            disabled: true',
+      '            config: []',
+      '            isolate:',
+      '              gRealm: true',
+      '',
+    ].join('\n');
+
+    const srcDoc = [
+      '- id: g',
+      '  name: cordis:group',
+      '  group: true',
+      '  config:',
+      '    - id: h',
+      '      name: cordis:group',
+      '      group: true',
+      '      isolate:',
+      '        hRealm: true',
+      '      config:',
+      '        - id: new-a',
+      "          name: '@deepseek-ai/dsh-new-a'",
+      '        - id: new-b',
+      "          name: '@deepseek-ai/dsh-new-b'",
+      '',
+    ].join('\n');
+
+    const res = addPresetPluginsFromDocInPatch(targetPatch, 'nest2', srcDoc, ['g/h/new-a', 'g/h/new-b']);
+    expect(res.ok).toBe(true);
+    const parsed = yaml.load(res.nextText!) as any[];
+    const plugins = parsed[0].insert[0].config.plugins;
+    // 顶层只有 g（h 接回了 g 下，绝未逃逸到顶层）
+    expect(plugins).toHaveLength(1);
+    expect(plugins[0].id).toBe('g');
+    expect(plugins[0].disabled).toBe(true);
+    expect(plugins[0].isolate).toEqual({ gRealm: true });
+    // g 下只有一个合并后的 h 外壳，内含 new-a 与 new-b 且保留 hRealm
+    expect(plugins[0].config).toHaveLength(1);
+    expect(plugins[0].config[0].id).toBe('h');
+    expect(plugins[0].config[0].isolate).toEqual({ hRealm: true });
+    expect(plugins[0].config[0].config.map((x: any) => x.id)).toEqual(['new-a', 'new-b']);
+    // 视图中 g/h/new-a 继承父级 g 的 disabled 状态
+    const view = buildPresetInspectionView({ presetId: 'nest2', patchRaw: res.nextText! });
+    expect(view.rows.find((r) => r.path === 'g/h/new-a')?.status).toBe('disabled');
+  });
+
+  it('同步官方工具集保留多层嵌套第三方叶子（outer/inner/custom）时，完整保留中间分组的 disabled 与 isolate', () => {
+    const targetPatch = [
+      '- insert:',
+      '    - id: preset-nest3',
+      "      name: '@deepseek-ai/dsh-agent-preset'",
+      '      config:',
+      '        id: nest3',
+      '        name: Nest3',
+      '        plugins:',
+      '          - id: persona',
+      "            name: '@deepseek-ai/dsh-persona'",
+      '            config:',
+      '              prefix: 嵌套同步人设',
+      '          - id: outer',
+      '            name: cordis:group',
+      '            group: true',
+      '            isolate:',
+      '              outerRealm: true',
+      '            config:',
+      '              - id: old-drop',
+      "                name: '@deepseek-ai/dsh-old-drop'",
+      '              - id: inner',
+      '                name: cordis:group',
+      '                group: true',
+      '                disabled: true',
+      '                isolate:',
+      '                  innerRealm: true',
+      '                config:',
+      '                  - id: custom',
+      "                    name: '@acme/tool'",
+      '                  - id: inner-old-drop',
+      "                    name: '@deepseek-ai/dsh-inner-drop'",
+      '',
+    ].join('\n');
+
+    const officialDoc = [
+      '- id: persona',
+      "  name: '@deepseek-ai/dsh-persona'",
+      '  config:',
+      '    prefix: Official',
+      '- id: tool-web',
+      "  name: '@deepseek-ai/dsh-tool-web'",
+      '',
+    ].join('\n');
+
+    const res = syncPresetToolsWithDocInPatch(targetPatch, 'nest3', officialDoc, {
+      keepCustomPlugins: true,
+      dryRun: false,
+    });
+    expect(res.ok).toBe(true);
+    expect(res.diff?.keptCustom.map((x) => x.path)).toEqual(['outer/inner/custom']);
+
+    const parsed = yaml.load(res.nextText!) as any[];
+    const plugins = parsed[0].insert[0].config.plugins;
+    const outer = plugins.find((x: any) => x.id === 'outer');
+    expect(outer).toBeDefined();
+    expect(outer.isolate).toEqual({ outerRealm: true });
+    expect(outer.config).toHaveLength(1);
+    const inner = outer.config[0];
+    expect(inner.id).toBe('inner');
+    expect(inner.disabled).toBe(true);
+    expect(inner.isolate).toEqual({ innerRealm: true });
+    expect(inner.config.map((x: any) => x.id)).toEqual(['custom']);
+    // 同步后检查视图中 outer/inner/custom 仍继承 inner 的 disabled 状态且路径一致
+    const view = buildPresetInspectionView({ presetId: 'nest3', patchRaw: res.nextText! });
+    expect(view.rows.find((r) => r.path === 'outer/inner/custom')?.status).toBe('disabled');
   });
 });
