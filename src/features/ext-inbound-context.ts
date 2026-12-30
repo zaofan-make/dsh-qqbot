@@ -424,8 +424,15 @@ function quotedOf(ctx: MiddlewareContext): { text: string; fromSelf: boolean; id
 // ══════════════════════════════════════════════════════════════
 
 /** 消灭：只置标记 —— 真正"不往下走"由运行器的 next 包装执行（置位后再调 next() 也无效） */
-function annihilate(ctx: MiddlewareContext, s: ExtCtxSession, opts?: { reason?: string; ownerAck?: boolean }): boolean {
+function annihilate(
+  ctx: MiddlewareContext,
+  s: ExtCtxSession,
+  opts?: { reason?: string; ownerAck?: boolean },
+  curOverride?: { file: string; name: string; path?: string },
+): boolean {
   try {
+    const cur = curOverride ?? s.current;
+    const extKey = (cur?.path || cur?.file) ?? '';
     const reason = typeof opts?.reason === 'string' ? opts.reason : undefined;
     /**
      * ★ 2026-10-14 新增：**`ownerAck`**（主人定："那就把主人的消息也消灭"）。
@@ -442,8 +449,8 @@ function annihilate(ctx: MiddlewareContext, s: ExtCtxSession, opts?: { reason?: 
     const ownerAck = opts?.ownerAck === true;
     // ① 挂点检查：晚挂点已经记过群历史了，"消灭=不进历史"在那一步做不到
     if (s.phase !== 'inbound') {
-      warn(s, 'annihilate 只在早挂点 onInbound 有效（晚挂点 already 记过群历史；想拦掉这条就直接不调 next()）');
-      audit(s, { action: 'annihilate', reason, result: 'refused-late-hook' });
+      warn(s, 'annihilate 只在早挂点 onInbound 有效（晚挂点 already 记过群历史；想拦掉这条就直接不调 next()）', curOverride);
+      audit(s, { action: 'annihilate', reason, result: 'refused-late-hook' }, curOverride);
       s.annihilateRefused = { reason: 'annihilate 只在早挂点 onInbound 有效' };
       return false;
     }
@@ -451,41 +458,46 @@ function annihilate(ctx: MiddlewareContext, s: ExtCtxSession, opts?: { reason?: 
     const sender = senderOf(ctx);
     const senderIsOwner = ownerOf(s, sender);
     if (senderIsOwner && !ownerAck) {
-      warn(s, `拒绝消灭：发送者 ${sender} 在主人口令白名单里（白名单最高优先，本条照常放行）`);
-      audit(s, { action: 'annihilate', target: sender, reason, result: 'refused-owner' });
+      warn(s, `拒绝消灭：发送者 ${sender} 在主人口令白名单里（白名单最高优先，本条照常放行）`, curOverride);
+      audit(s, { action: 'annihilate', target: sender, reason, result: 'refused-owner' }, curOverride);
       s.annihilateRefused = { reason: '发送者是主人（白名单最高优先）' };
       return false;
     }
     if (senderIsOwner && ownerAck) {
       warn(s, 'ownerAck 生效：主人的消息被消灭（' + (reason ?? '未给原因')
-        + '）—— 扩展已声明「内容已另行处置」');
+        + '）—— 扩展已声明「内容已另行处置」', curOverride);
     }
     // ③ 熔断
-    const gate = checkDestructiveAllowed((s.current?.path || s.current?.file) ?? '');
+    const gate = checkDestructiveAllowed(extKey);
     if (!gate.ok) {
-      warn(s, `熔断中，annihilate 被拒（${gate.reason}）—— 本条消息照常放行`);
-      audit(s, { action: 'annihilate', target: sender, reason, result: 'refused-breaker' });
+      warn(s, `熔断中，annihilate 被拒（${gate.reason}）—— 本条消息照常放行`, curOverride);
+      audit(s, { action: 'annihilate', target: sender, reason, result: 'refused-breaker' }, curOverride);
       s.annihilateRefused = { reason: `熔断：${gate.reason}` };
       return false;
     }
     s.annihilate = reason ? { reason } : {};
-    bumpDestructive(s);
-    noteDestructive((s.current?.path || s.current?.file) ?? '');
-    audit(s, { action: 'annihilate', target: sender, reason, text: textOf(ctx), result: ownerAck ? 'ok-owner-ack' : 'ok' });
+    bumpDestructive(s, curOverride);
+    noteDestructive(extKey);
+    audit(s, { action: 'annihilate', target: sender, reason, text: textOf(ctx), result: ownerAck ? 'ok-owner-ack' : 'ok' }, curOverride);
     return true;
   } catch (err) {
-    warn(s, `annihilate 异常(已忽略): ${err instanceof Error ? err.message : String(err)}`);
+    warn(s, `annihilate 异常(已忽略): ${err instanceof Error ? err.message : String(err)}`, curOverride);
     return false;
   }
 }
 
 /** 改写文本：直接改 `ctx.message.content`（早挂点在记历史之前 ⇒ 群历史里也是改后的文本） */
-function rewrite(ctx: MiddlewareContext, s: ExtCtxSession, opts?: { text?: string; reason?: string }): boolean {
+function rewrite(
+  ctx: MiddlewareContext,
+  s: ExtCtxSession,
+  opts?: { text?: string; reason?: string },
+  curOverride?: { file: string; name: string; path?: string },
+): boolean {
   try {
     const raw = opts?.text;
     if (typeof raw !== 'string') {
-      warn(s, 'rewrite 需要 { text: "改写后的文本" }（收到非字符串，已忽略）');
-      audit(s, { action: 'rewrite', result: 'refused-invalid' });
+      warn(s, 'rewrite 需要 { text: "改写后的文本" }（收到非字符串，已忽略）', curOverride);
+      audit(s, { action: 'rewrite', result: 'refused-invalid' }, curOverride);
       return false;
     }
     const before = textOf(ctx);
@@ -497,14 +509,14 @@ function rewrite(ctx: MiddlewareContext, s: ExtCtxSession, opts?: { text?: strin
       reason: typeof opts?.reason === 'string' ? opts.reason : undefined,
       text: `→ ${raw}`,
       result: s.phase === 'inbound' ? 'ok' : 'ok-late-hook(群历史里仍是原文)',
-    });
+    }, curOverride);
     // 改写前后都记一笔（debug 级）：排查"到底改没改"最直接
     try {
-      s.env.logger?.debug?.(`[ext-inbound:${who(s)}] rewrite: "${before.slice(0, 30)}" → "${raw.slice(0, 30)}"`);
+      s.env.logger?.debug?.(`[ext-inbound:${who(s, curOverride)}] rewrite: "${before.slice(0, 30)}" → "${raw.slice(0, 30)}"`);
     } catch { /* ignore */ }
     return true;
   } catch (err) {
-    warn(s, `rewrite 异常(已忽略): ${err instanceof Error ? err.message : String(err)}`);
+    warn(s, `rewrite 异常(已忽略): ${err instanceof Error ? err.message : String(err)}`, curOverride);
     return false;
   }
 }
@@ -588,16 +600,23 @@ function resolveAgentOf(ctx: MiddlewareContext, s: ExtCtxSession): unknown {
  * ⚠️ 白名单：**主人（owners）的消息允许被 `silentInto`**（内容仍进上下文，不存在"被吞"的风险），
  *    但要**落审计**、并**计入熔断**（见文件头 ① 的说明）。这条不受 `annihilate` 的白名单限制。
  */
-function silentInto(ctx: MiddlewareContext, s: ExtCtxSession, arg?: unknown): boolean {
+function silentInto(
+  ctx: MiddlewareContext,
+  s: ExtCtxSession,
+  arg?: unknown,
+  curOverride?: { file: string; name: string; path?: string },
+): boolean {
   let body = '';
   let reason: string | undefined;
   try {
+    const cur = curOverride ?? s.current;
+    const extKey = (cur?.path || cur?.file) ?? '';
     // ① 参数归一化（形状不合法直接拒：绝不把未知对象 String() 之后塞进上下文）
     const parsed = parseSilentArg(ctx, s, arg);
     if (parsed === null) {
       warn(s, 'silentInto 只认 ctx.silentInto() / ctx.silentInto("文本") / ctx.silentInto({ text, reason })；' +
-        '收到别的形状，本次不注入');
-      audit(s, { action: 'silentInto', target: senderOf(ctx), result: 'refused-invalid' });
+        '收到别的形状，本次不注入', curOverride);
+      audit(s, { action: 'silentInto', target: senderOf(ctx), result: 'refused-invalid' }, curOverride);
       return false;
     }
     body = parsed.text.trim();
@@ -605,23 +624,23 @@ function silentInto(ctx: MiddlewareContext, s: ExtCtxSession, arg?: unknown): bo
 
     // ② 空文本不注入（别往上下文里塞空消息）
     if (!body) {
-      warn(s, 'silentInto 拿到空文本（这条没有正文，或者你传了空白）⇒ 不注入');
-      audit(s, { action: 'silentInto', target: senderOf(ctx), reason, result: 'refused-empty' });
+      warn(s, 'silentInto 拿到空文本（这条没有正文，或者你传了空白）⇒ 不注入', curOverride);
+      audit(s, { action: 'silentInto', target: senderOf(ctx), reason, result: 'refused-empty' }, curOverride);
       return false;
     }
 
     // ③ 幂等：同一条消息只注入一次（早/晚挂点共用一份会话 ⇒ 跨挂点也只塞一次）
     if (s.silentInto?.injected) {
-      audit(s, { action: 'silentInto', target: senderOf(ctx), reason, text: body, result: 'ok-duplicate' });
+      audit(s, { action: 'silentInto', target: senderOf(ctx), reason, text: body, result: 'ok-duplicate' }, curOverride);
       return true;   // 内容是**在**上下文里的（先前那次已成功），所以这里算成功
     }
 
     // ④ 熔断：silentInto 计入"破坏性动作"（它同样能大规模改变会话内容），超阈值与 annihilate 一起停
-    const gate = checkDestructiveAllowed((s.current?.path || s.current?.file) ?? '');
+    const gate = checkDestructiveAllowed(extKey);
     if (!gate.ok) {
       warn(s, `熔断中，silentInto 被拒（${gate.reason}）—— 没注入成功；` +
-        '要稳妥请自己判返回值（`if (!ctx.silentInto()) return next()`）');
-      audit(s, { action: 'silentInto', target: senderOf(ctx), reason, text: body, result: 'refused-breaker' });
+        '要稳妥请自己判返回值（`if (!ctx.silentInto()) return next()`）', curOverride);
+      audit(s, { action: 'silentInto', target: senderOf(ctx), reason, text: body, result: 'refused-breaker' }, curOverride);
       return false;
     }
 
@@ -634,7 +653,7 @@ function silentInto(ctx: MiddlewareContext, s: ExtCtxSession, arg?: unknown): bo
         'silentInto 拿不到宿主 agent（该会话还没建立？）或它没有 inject() ⇒ 本条没进上下文。' +
         '注意：这里**不会**替你放行这条消息 —— 若你接着 return 且不调 next()，它就真的既不进上下文也不进历史了',
       );
-      audit(s, { action: 'silentInto', target: senderOf(ctx), reason, text: body, result: 'failed-no-agent' });
+      audit(s, { action: 'silentInto', target: senderOf(ctx), reason, text: body, result: 'failed-no-agent' }, curOverride);
       return false;
     }
 
@@ -645,21 +664,26 @@ function silentInto(ctx: MiddlewareContext, s: ExtCtxSession, arg?: unknown): bo
     (inject as (m: unknown) => void).call(agent, msg);
 
     s.silentInto = { injected: true, result: 'ok', chars: body.length };
-    bumpDestructive(s);                    // 熔断统计认它（与 annihilate/muteUser 同一本账）
-    noteDestructive((s.current?.path || s.current?.file) ?? '');
-    audit(s, { action: 'silentInto', target: senderOf(ctx), reason, text: body, result: 'ok' });
+    bumpDestructive(s, curOverride);                    // 熔断统计认它（与 annihilate/muteUser 同一本账）
+    noteDestructive(extKey);
+    audit(s, { action: 'silentInto', target: senderOf(ctx), reason, text: body, result: 'ok' }, curOverride);
     return true;
   } catch (err) {
-    warn(s, `silentInto 注入失败(已忽略, 未抛到链上): ${err instanceof Error ? err.message : String(err)}`);
+    warn(s, `silentInto 注入失败(已忽略, 未抛到链上): ${err instanceof Error ? err.message : String(err)}`, curOverride);
     try {
-      audit(s, { action: 'silentInto', target: senderOf(ctx), reason, text: body, result: 'failed-inject' });
+      audit(s, { action: 'silentInto', target: senderOf(ctx), reason, text: body, result: 'failed-inject' }, curOverride);
     } catch { /* audit 自身永不抛，这里只是保险 */ }
     return false;
   }
 }
 
 /** 强制入站：写 `ctx.state.qqInboundForceWake` —— 门控/评分/冷却三处都认这个标记 */
-function forceWake(ctx: MiddlewareContext, s: ExtCtxSession, opts?: { reason?: string }): boolean {
+function forceWake(
+  ctx: MiddlewareContext,
+  s: ExtCtxSession,
+  opts?: { reason?: string },
+  curOverride?: { file: string; name: string; path?: string },
+): boolean {
   try {
     const reason = typeof opts?.reason === 'string' ? opts.reason : undefined;
     const st = ctx.state as Record<string, unknown>;
@@ -672,10 +696,10 @@ function forceWake(ctx: MiddlewareContext, s: ExtCtxSession, opts?: { reason?: s
       reason,
       text: textOf(ctx),
       result: s.phase === 'inbound' ? 'ok' : 'ok-late-hook(门控已过，只免评分/冷却)',
-    });
+    }, curOverride);
     return true;
   } catch (err) {
-    warn(s, `forceWake 异常(已忽略): ${err instanceof Error ? err.message : String(err)}`);
+    warn(s, `forceWake 异常(已忽略): ${err instanceof Error ? err.message : String(err)}`, curOverride);
     return false;
   }
 }
@@ -685,7 +709,12 @@ function forceWake(ctx: MiddlewareContext, s: ExtCtxSession, opts?: { reason?: s
  *   与 `silentInto` 的区别：扩展照常调 `next()`，让下游完成图片下载/多模态组包/引用解析/会话创建，
  *   最后在 `handleInbound` 静默追加进上下文、不唤醒 LLM（支持纯图、多图、主人消息、未建档会话）。
  */
-function silentOnly(ctx: MiddlewareContext, s: ExtCtxSession, opts?: { reason?: string }): boolean {
+function silentOnly(
+  ctx: MiddlewareContext,
+  s: ExtCtxSession,
+  opts?: { reason?: string },
+  curOverride?: { file: string; name: string; path?: string },
+): boolean {
   try {
     const reason = typeof opts?.reason === 'string' ? opts.reason : undefined;
     const st = ctx.state as Record<string, unknown>;
@@ -698,27 +727,32 @@ function silentOnly(ctx: MiddlewareContext, s: ExtCtxSession, opts?: { reason?: 
       reason,
       text: textOf(ctx),
       result: 'ok',
-    });
+    }, curOverride);
     return true;
   } catch (err) {
-    warn(s, `silentOnly 异常(已忽略): ${err instanceof Error ? err.message : String(err)}`);
+    warn(s, `silentOnly 异常(已忽略): ${err instanceof Error ? err.message : String(err)}`, curOverride);
     return false;
   }
 }
 
 /** 覆盖 @ 判定（晚挂点专用：`ctx.state.mention` 是 mentionGate 刚写的） */
-function decide(ctx: MiddlewareContext, s: ExtCtxSession, opts?: { mention?: string; reason?: string }): boolean {
+function decide(
+  ctx: MiddlewareContext,
+  s: ExtCtxSession,
+  opts?: { mention?: string; reason?: string },
+  curOverride?: { file: string; name: string; path?: string },
+): boolean {
   try {
     const mode = opts?.mention === 'force' ? 'force' : opts?.mention === 'ignore' ? 'ignore' : undefined;
     const reason = typeof opts?.reason === 'string' ? opts.reason : undefined;
     if (!mode) {
-      warn(s, "decide 需要 { mention: 'ignore' | 'force' }（收到别的值，已忽略）");
-      audit(s, { action: 'decide', reason, result: 'refused-invalid' });
+      warn(s, "decide 需要 { mention: 'ignore' | 'force' }（收到别的值，已忽略）", curOverride);
+      audit(s, { action: 'decide', reason, result: 'refused-invalid' }, curOverride);
       return false;
     }
     if (s.phase !== 'decide') {
-      warn(s, 'decide 只在晚挂点 onDecide 有效（早挂点在 mentionGate 之前，ctx.state.mention 还没写出来）');
-      audit(s, { action: 'decide', reason, result: 'refused-early-hook' });
+      warn(s, 'decide 只在晚挂点 onDecide 有效（早挂点在 mentionGate 之前，ctx.state.mention 还没写出来）', curOverride);
+      audit(s, { action: 'decide', reason, result: 'refused-early-hook' }, curOverride);
       return false;
     }
     const st = ctx.state as { mention?: { wasMentioned?: boolean } | undefined };
@@ -732,10 +766,10 @@ function decide(ctx: MiddlewareContext, s: ExtCtxSession, opts?: { mention?: str
       reason,
       text: `mention=${mode}`,
       result: 'ok',
-    });
+    }, curOverride);
     return true;
   } catch (err) {
-    warn(s, `decide 异常(已忽略): ${err instanceof Error ? err.message : String(err)}`);
+    warn(s, `decide 异常(已忽略): ${err instanceof Error ? err.message : String(err)}`, curOverride);
     return false;
   }
 }
@@ -980,12 +1014,12 @@ export function inboundCapsOf(
   fixed?: { file: string; name: string; path?: string },
 ): ExtInboundCaps {
   return {
-    annihilate: (o) => annihilate(ctx, s, o),
-    rewrite: (o) => rewrite(ctx, s, o),
-    forceWake: (o) => forceWake(ctx, s, o),
-    silentOnly: (o) => silentOnly(ctx, s, o),
-    decide: (o) => decide(ctx, s, o),
-    silentInto: (t) => silentInto(ctx, s, t),
+    annihilate: (o) => annihilate(ctx, s, o, fixed),
+    rewrite: (o) => rewrite(ctx, s, o, fixed),
+    forceWake: (o) => forceWake(ctx, s, o, fixed),
+    silentOnly: (o) => silentOnly(ctx, s, o, fixed),
+    decide: (o) => decide(ctx, s, o, fixed),
+    silentInto: (t) => silentInto(ctx, s, t, fixed),
     reply: (t) => replyFor(ctx, s, fixed, t),
     get sessionId() { return sessionIdOf(ctx, s); },
     muteUser: (o) => muteUser(ctx, s, o, fixed),
@@ -1230,6 +1264,12 @@ export function bindExtensionContext(
     }
     return cached;
   };
+  const boundAnnihilate = (opts?: { reason?: string; ownerAck?: boolean }) => annihilate(ctx, s, opts, fixedCur);
+  const boundRewrite = (opts?: { text?: string; reason?: string }) => rewrite(ctx, s, opts, fixedCur);
+  const boundForceWake = (opts?: { reason?: string }) => forceWake(ctx, s, opts, fixedCur);
+  const boundSilentOnly = (opts?: { reason?: string }) => silentOnly(ctx, s, opts, fixedCur);
+  const boundDecide = (opts?: { mention?: string; reason?: string }) => decide(ctx, s, opts, fixedCur);
+  const boundSilentInto = (arg?: unknown) => silentInto(ctx, s, arg, fixedCur);
   const boundKv = {
     get: (key: string) => kvGetFor(s, fixedCur.file, key),
     set: (key: string, value: unknown) => kvSetFor(s, fixedCur.file, key, value),
@@ -1245,6 +1285,12 @@ export function bindExtensionContext(
     get(target, prop) {
       if (prop === 'caps') return getBoundCaps();
       if (prop === 'selfName') return fixedName;
+      if (prop === 'annihilate') return boundAnnihilate;
+      if (prop === 'rewrite') return boundRewrite;
+      if (prop === 'forceWake') return boundForceWake;
+      if (prop === 'silentOnly') return boundSilentOnly;
+      if (prop === 'decide') return boundDecide;
+      if (prop === 'silentInto') return boundSilentInto;
       if (prop === 'kv') return boundKv;
       if (prop === 'reply') return boundReply;
       if (prop === 'muteUser') return boundMuteUser;

@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
 import { buildInterjectText } from '../gateway/debounce.js';
 import { makeExtCaps } from './ext-capabilities.js';
@@ -452,6 +454,25 @@ describe('caps.importFresh 与 caps.file({ fileName })', () => {
     utimesSync(cjsJs, new Date(Date.now() + 8000), new Date(Date.now() + 8000));
     const j2 = await caps.importFresh<{ default?: { ver: number }; ver?: number }>('../tools/lib/cjs-pkg/mod.js');
     expect(j2.ver ?? j2.default?.ver).toBe(200);
+
+    // 原生 Node 子进程实测 CommonJS .js 缓存刷新（避免被 Vitest 转译层掩盖）
+    const distCapsPath = fileURLToPath(new URL('../../dist/features/ext-capabilities.js', import.meta.url));
+    if (existsSync(distCapsPath)) {
+      const probeJs = join(cjsPkgDir, 'native_probe.js');
+      writeFileSync(probeJs, 'module.exports = { ver: 100 };\n', 'utf8');
+      const script = [
+        `import { writeFileSync, utimesSync } from 'node:fs';`,
+        `import { makeExtCaps } from ${JSON.stringify(pathToFileURL(distCapsPath).href)};`,
+        `const caps = makeExtCaps({ dataRoot: ${JSON.stringify(dataRoot)}, extFilePath: ${JSON.stringify(entryFile)} });`,
+        `const a = await caps.importFresh('../tools/lib/cjs-pkg/native_probe.js');`,
+        `writeFileSync(${JSON.stringify(probeJs)}, 'module.exports = { ver: 200 };\\n', 'utf8');`,
+        `const t = new Date(Date.now() + 10000); utimesSync(${JSON.stringify(probeJs)}, t, t);`,
+        `const b = await caps.importFresh('../tools/lib/cjs-pkg/native_probe.js');`,
+        `console.log(JSON.stringify({ first: a.ver ?? a.default?.ver, second: b.ver ?? b.default?.ver }));`,
+      ].join('\n');
+      const stdout = execFileSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8' }).trim();
+      expect(JSON.parse(stdout)).toEqual({ first: 100, second: 200 });
+    }
 
     // CR#3: 失败路径写入 ext-deliver.log
     const deliverLog = readFileSync(join(dataRoot, '.qqbot', 'ext-deliver.log'), 'utf8');
