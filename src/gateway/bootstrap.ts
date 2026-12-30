@@ -21,6 +21,7 @@ import type { ToolsRegistryLike } from '../transport/tool-presenter.js';
 import type { QQBotSender } from '../transport/outbound-buffer.js';
 import { buildUserAgent } from '../shared/index.js';
 import { extractQqNudge } from '../shared/qq-nudge.js';
+import { createSelfEchoTracker } from '../shared/bot-attribution.js';
 import type { ImQQBotConfig, BotplayEventConfig } from '../config.js';
 import type { Logger } from '../types.js';
 import { setupMiddlewares } from './middleware-setup.js';
@@ -303,9 +304,19 @@ export async function bootstrapGateway(
   //   不能走 `hooks.onDisposer` —— 那是**单槽赋值**（index.ts: `onDisposer: (d) => { gatewayDispose = d }`），
   //   下面 `ctx.effect` 里真正的 `hooks.onDisposer(dispose)` 会把它立刻覆盖掉，
   //   而热重建只调最后保存的那个函数 ⇒ debounce 的 INJECTORS / 窗口 timer 永远清不掉。
-  const mwHandle = await setupMiddlewares(bot, config, manager, logger, ctx, (fn) => {
-    trackListener(fn);
-  });
+  // 本实例出站消息 ID 追踪器：供中间件精准过滤自身回声，同时不误伤同群其他机器人
+  const selfEcho = createSelfEchoTracker(200);
+  const mwHandle = await setupMiddlewares(
+    bot,
+    config,
+    manager,
+    logger,
+    ctx,
+    (fn) => {
+      trackListener(fn);
+    },
+    (msgId) => selfEcho.has(msgId),
+  );
   // 2026-10-20: 消息历史台账（落盘、按会话一个文件）
   initMsgHistory(dataRootOf(config));
 
@@ -537,6 +548,7 @@ export async function bootstrapGateway(
     kind?: 'text' | 'image' | 'voice' | 'video' | 'file',
   ): void => {
     if (!id) return;
+    selfEcho.remember(id);
     const k = keyOf(target);
     let arr = sentByPeer.get(k);
     if (!arr) { arr = []; sentByPeer.set(k, arr); }
@@ -544,7 +556,7 @@ export async function bootstrapGateway(
     if (arr.length > HISTORY_LIMIT) arr.length = HISTORY_LIMIT;
     try {
       const sc: 'group' | 'c2c' = String(target.scope ?? 'group') === 'c2c' ? 'c2c' : 'group';
-      appendMsgHistory(sc, String(target.targetId ?? ''), { id, s: 'self', n: '机器人', t: Date.now(), k: kind ?? 'text', x: text ?? '', me: true }, dataRootOf(config));
+      appendMsgHistory(sc, String(target.targetId ?? ''), { id, s: 'self', n: '你', t: Date.now(), k: kind ?? 'text', x: text ?? '', me: true }, dataRootOf(config));
     } catch { /* 记不了不影响发送 */ }
   };
   const doRecall = async (target: ReplyTarget, index: number): Promise<boolean> => {

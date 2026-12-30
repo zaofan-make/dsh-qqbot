@@ -161,6 +161,10 @@ export class PresetSwitcherController {
     const available = list.filter((p) => !p.broken);
     if (available.length === 0) return '宿主暂未提供 agent preset(或未挂载 agentPresets 服务)';
     const current = this.manager.getEffectivePreset(scope, peerId);
+    const pendingNext = typeof this.manager.getPendingPreset === 'function'
+      ? this.manager.getPendingPreset(scope, peerId)
+      : undefined;
+    const highlightId = pendingNext ?? current;
 
     const pages = Math.max(1, Math.ceil(available.length / PER_PAGE));
     const safePage = Math.min(Math.max(0, page), pages - 1);
@@ -168,18 +172,24 @@ export class PresetSwitcherController {
     const shown = available.slice(start, start + PER_PAGE);
 
     const lines = [
-      '### 🧬 热切换人格',
+      '### 🧬 切换人格',
       '',
-      `**当前:** ${current ?? '宿主默认'}`,
+      `**当前生效:** ${current ?? '宿主默认'}`,
+      ...(pendingNext ? [`**下次新会话:** ${pendingNext}（发 \`/new\` 或 \`/bot-new\` 生效）`] : []),
       '',
-      ...shown.map((p) => `- ${p.name || p.id}${p.id === current ? ' ⭐' : ''}`),
+      ...shown.map((p) => {
+        const tag = p.id === current
+          ? ' ⭐'
+          : (p.id === pendingNext ? ' 📌(下次新会话)' : '');
+        return `- ${p.name || p.id}${tag}`;
+      }),
       '',
-      pages > 1 ? `第 ${safePage + 1}/${pages} 页 · 点按钮立即切换(共 ${available.length} 个)` : `点按钮立即切换(共 ${available.length} 个)`,
+      pages > 1 ? `第 ${safePage + 1}/${pages} 页 · 点按钮切换或记录(共 ${available.length} 个)` : `点按钮切换或记录(共 ${available.length} 个)`,
       '',
-      '对话历史保留, 即时生效。',
+      '空会话即时热切；已开始的会话自动记录到本会话偏好，下次发 `/new` 或 `/bot-new` 生效。',
     ];
     const content = lines.join('\n');
-    const kb = presetKeyboard(safePage, available, current);
+    const kb = presetKeyboard(safePage, available, highlightId);
     try {
       if (opts?.updateCardRef && this.sender.updateMarkdownCard && this.sender.supportsCardUpdate?.(target)) {
         const res = await this.sender.updateMarkdownCard(opts.updateCardRef, target, content, kb, { fallback: 'send' });
@@ -247,24 +257,39 @@ export class PresetSwitcherController {
         return true;
       }
       const r = await this.manager.switchPreset(scope, peerId, pick.id);
-      if (r === 'ok') {
-        const label = pick.name ? `${pick.name}(${pick.id})` : pick.id;
-        const okText = `✅ 已热切换人格为「${label}」，对话历史保留，即时生效！`;
+      const label = pick.name ? `${pick.name}(${pick.id})` : pick.id;
+      const sendOrUpdateResult = async (cardTitle: string, text: string) => {
         if (sourceCardRef && this.sender.updateMarkdownCard && this.sender.supportsCardUpdate?.(target)) {
           const upd = await this.sender.updateMarkdownCard(
             sourceCardRef,
             target,
-            `### ✅ 人格已切换\n\n${okText}`,
+            `${cardTitle}\n\n${text}`,
             undefined,
             { fallback: 'send' },
           );
           // 原地更新未确认成功（如 uncertain 或降级发送亦失败）时，补发纯文本确认，确保用户能看到切换结果
           if (!upd.updated) {
-            await this.sender.sendMarkdown(target, okText);
+            await this.sender.sendMarkdown(target, text);
           }
         } else {
-          await this.sender.sendMarkdown(target, okText);
+          await this.sender.sendMarkdown(target, text);
         }
+      };
+      if (r === 'ok') {
+        await sendOrUpdateResult(
+          '### ✅ 人格已切换',
+          `✅ 已热切换人格为「${label}」，对话历史保留，即时生效！`,
+        );
+      } else if (r === 'deferred') {
+        await sendOrUpdateResult(
+          '### 📌 已记录下次新会话人格',
+          `📌 当前会话已开始对话（宿主已锁定不可原地热切），已为本会话记录预设「${label}」，下次发 \`/new\` 或 \`/bot-new\` 开新会话时自动生效！`,
+        );
+      } else if (r === 'recorded') {
+        await sendOrUpdateResult(
+          '### ✅ 已记录本会话人格',
+          `✅ 已为本会话记录预设「${label}」，下次开会话（发消息或 \`/new\`）时自动生效！`,
+        );
       } else if (r === 'locked') {
         await this.sender.sendMarkdown(
           target,

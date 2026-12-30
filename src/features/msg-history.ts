@@ -19,6 +19,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { md5sInText, normQuoteText } from '../shared/quote-match.js';
+import { formatHistoryQuoteSender } from '../shared/bot-attribution.js';
 import { appendLine, closeFile, ensureDir, forgetDirTree, hasActiveStream } from '../shared/async-append.js';
 
 export type MsgKind = 'text' | 'image' | 'voice' | 'video' | 'file' | 'mixed' | 'other';
@@ -344,6 +345,8 @@ export interface HistoryRec {
   x: string;
   /** 是否机器人自己发的 */
   me?: boolean;
+  /** 是否同群其他机器人发的（与本机 me=true 区分；禁言候选自动跳过） */
+  bot?: boolean;
   /**
    * ★ 2026-11-14：图片内容指纹（QQ 图片文件名就是内容 MD5，通常 1 个）。
    *
@@ -737,6 +740,7 @@ export function appendMsgHistory(
     k: (rec.k ?? 'text') as MsgKind,
     x: clipKeepUrls(String(rec.x ?? ''), TEXT_MAX),
     ...(rec.me ? { me: true } : {}),
+    ...(!rec.me && rec.bot ? { bot: true } : {}),
     ...(rec.f && rec.f.length ? { f: [...new Set(rec.f.map((v) => String(v).toLowerCase()).filter(Boolean))].slice(0, 4) } : {}),
   };
   try {
@@ -835,7 +839,7 @@ export function findSenderByQuote(
   text: string | undefined,
   imageMd5s?: string[],
   dataRoot?: string,
-): { senderName?: string; senderId?: string } | undefined {
+): { senderName?: string; senderId?: string; me?: boolean; bot?: boolean } | undefined {
   const root = historyRootOf(dataRoot);
   if (!root || !peerId) return undefined;
 
@@ -865,7 +869,7 @@ export function findSenderByQuote(
         if (list) hits.push(...list);
       }
       const r = newestOf(hits);
-      if (r && (r.s || r.n)) return { senderName: r.n, senderId: r.s };
+      if (r && (r.s || r.n)) return formatHistoryQuoteSender(r);
     }
   }
 
@@ -887,7 +891,7 @@ export function findSenderByQuote(
     const c = dayCache.get(file);
     const idx = c ? { sorted: c.sorted, byNx: c.byNx } : buildIndex(rows);
     const hit = newestOf(collectPrefixMatches(idx, q));
-    if (hit && (hit.s || hit.n)) return { senderName: hit.n, senderId: hit.s };
+    if (hit && (hit.s || hit.n)) return formatHistoryQuoteSender(hit);
   }
   return undefined;
 }

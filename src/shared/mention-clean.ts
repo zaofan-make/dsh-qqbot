@@ -101,3 +101,97 @@ export function mentionsOthers(mentions: MentionLike[] | null | undefined, wasMe
   if (!Array.isArray(mentions) || mentions.length === 0) return false;
   return mentions.some((m) => m && m.is_you !== true);
 }
+
+export interface SlashCommandMentionContext {
+  /** 消息正文（可能带行首 `<@openid>` / `@名称` 或 Telegram `/cmd@bot` 后缀） */
+  content: string | undefined | null;
+  /** 是否为群聊（私聊不存在其他机器人，恒视为针对本机） */
+  isGroup: boolean;
+  /**
+   * 明确已知的「本条是否 @ 了本机器人」判定（如 `mentionGate` 后的 `ctx.state.mention.wasMentioned`
+   * 或官方 IM 的 `mentionsSelf || addressed`）。
+   * 传 `undefined` 时按 `rawEventType` / `mentions.is_you` / 行首 `<@selfHint>` 自动推导。
+   */
+  wasMentioned?: boolean;
+  /** QQ mentions 数组（`wasMentioned` 未显式给出时用于兜底识别 `is_you`） */
+  mentions?: readonly MentionLike[] | null;
+  /** QQ rawEventType（`wasMentioned` 未显式给出时，`GROUP_AT_MESSAGE_CREATE` 视为已 @ 本机） */
+  rawEventType?: string;
+  /** 本机标识候选（QQ `appId`、官方 IM `selfId` / `botUsername` / `botLabel` 等） */
+  selfHints?: readonly (string | undefined | null)[];
+}
+
+/**
+ * 提取「面向本机器人（或无 @ 广播）的斜杠命令」文本（标准化为 `/cmd ...`）；
+ * 若群聊中命令前带有 @ 其他机器人/群友（如 `<@otherId> /preset`、`@小鲸 /status`），
+ * 或带有指向其他机器人的 `/cmd@other_bot` 后缀，则返回 `null`（本机不执行该斜杠指令）。
+ *
+ * 规则：
+ * 1. 私聊（`isGroup = false`）：始终视为面向本机，允许执行；
+ * 2. 群聊带行首 @ 标记（`<@openid> /cmd` 或 `@昵称 /cmd`）：
+ *    - @ 了本机 → 剥除行首 @，允许执行；
+ *    - 未 @ 本机（@ 了其他机器人/群友）→ 返回 `null`，不生效；
+ * 3. 群聊无行首 @（裸 `/cmd` 或 `/cmd <@someone>` 参数内带 @）：
+ *    - 若命令名带 `@targetBot` 后缀（Telegram 风格 `/cmd@bot_username`），且目标不匹配本机 → 返回 `null`；
+ *    - 否则允许执行（所有机器人照常响应无 @ 的斜杠指令）。
+ */
+export function extractSlashCommandTextForSelf(input: SlashCommandMentionContext): string | null {
+  const raw = cleanInboundText(input.content).trim();
+  if (!raw) return null;
+
+  const selfSet = new Set<string>();
+  if (Array.isArray(input.selfHints)) {
+    for (const h of input.selfHints) {
+      const norm = String(h ?? '').trim().replace(/^@/, '').toLowerCase();
+      if (norm) selfSet.add(norm);
+    }
+  }
+
+  const leadingAngleMatch = /^(?:<@!?[^>\s]+>\s*)+/.exec(raw);
+  const leadingAngleIds = leadingAngleMatch
+    ? [...leadingAngleMatch[0].matchAll(/<@!?([^>\s]+)>/g)].map((m) => String(m[1] ?? '').trim().toLowerCase())
+    : [];
+
+  const targetedSelf = !input.isGroup
+    || (typeof input.wasMentioned === 'boolean'
+      ? input.wasMentioned
+      : (input.rawEventType === 'GROUP_AT_MESSAGE_CREATE'
+        || (Array.isArray(input.mentions) && input.mentions.some((m) => m?.is_you === true))
+        || (selfSet.size > 0 && leadingAngleIds.some((id) => selfSet.has(id)))));
+
+  let cmdText = raw;
+
+  if (leadingAngleMatch) {
+    // 行首有 `<@openid>` / `<@!openid>`：群聊里仅当 @ 了本机才生效
+    if (!targetedSelf) return null;
+    cmdText = raw.slice(leadingAngleMatch[0].length).trim();
+    if (!cmdText.startsWith('/')) return null;
+  } else if (raw.startsWith('@')) {
+    // 行首有纯文本 `@名称 /cmd`：群聊里仅当明确 @ 了本机才生效
+    const mPlain = /^(?:@[^\s/]+[\s,，:：]+)+(?=\/)/.exec(raw);
+    if (!mPlain) return null;
+    if (!targetedSelf) return null;
+    cmdText = raw.slice(mPlain[0].length).trim();
+    if (!cmdText.startsWith('/')) return null;
+  } else if (!raw.startsWith('/')) {
+    return null;
+  }
+
+  // 校验 Telegram 风格 `/cmd@targetBot` 后缀（仅作用于命令名本身，不影响参数中的 @）
+  const mTarget = /^\/([^\s@]+)@([^\s]+)(?:\s+([\s\S]*))?$/.exec(cmdText);
+  if (mTarget) {
+    const cmdName = mTarget[1]!;
+    const targetBot = mTarget[2]!.trim().toLowerCase();
+    const rest = mTarget[3] ?? '';
+    if (input.isGroup && targetBot) {
+      if (selfSet.size > 0) {
+        if (!selfSet.has(targetBot)) return null;
+      } else if (!targetedSelf) {
+        return null;
+      }
+    }
+    cmdText = rest ? `/${cmdName} ${rest}` : `/${cmdName}`;
+  }
+
+  return cmdText.startsWith('/') ? cmdText : null;
+}

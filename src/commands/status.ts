@@ -19,7 +19,7 @@ export function statusCommand({ manager }: CommandDeps): SlashCommand {
         '📊 会话状态',
         `会话: ${status.sessionId ? status.sessionId.slice(0, 8) : '—'}`,
         `模型: ${modelInfo}`,
-        `Preset: ${status.preset ?? '无'}`,
+        `Preset: ${status.preset ?? '无'}${status.nextPreset ? `（下次新会话: ${status.nextPreset}）` : ''}`,
         `消息数: ${status.messageCount ?? 0}`,
         `最后活动: ${formatRelativeTime(status.lastActivity)}`,
       ].join('\n');

@@ -35,6 +35,7 @@ import { appendMsgHistory, findSenderByQuote } from '../features/msg-history.js'
 import { c2cNameFromStickerDir } from '../features/c2c-name.js';
 import { md5OfFilename } from '../shared/quote-match.js';
 import { peerOfMessage } from '../shared/peer-key.js';
+import { isMessageFromBot } from '../shared/bot-attribution.js';
 
 /**
  * 把一条入站消息归类成历史台账要的 `{k, x, f}`。
@@ -179,6 +180,8 @@ export function historyRecorder(config: ImQQBotConfig, logger: Logger) {
         const h = classifyForHistory(msg);
         const rawSenderId = String(msg.senderId ?? '').trim();
         const rawSenderName = String(msg.senderName ?? '').trim();
+        const isSelf = msg.me === true;
+        const isOtherBot = !isSelf && isMessageFromBot(msg);
         // 裸 ID 占位名（senderName === senderId）不算已补全昵称，仍回退私聊台账；优先使用自定义 stickerDir
         const validSenderName = rawSenderName && rawSenderName !== rawSenderId ? rawSenderName : '';
         appendMsgHistory(kind as 'group' | 'c2c', peerId, {
@@ -193,7 +196,8 @@ export function historyRecorder(config: ImQQBotConfig, logger: Logger) {
           k: h.k,
           x: h.x,
           ...(h.f.length ? { f: h.f } : {}),
-          ...(msg.me ? { me: true } : {}),
+          ...(isSelf ? { me: true } : {}),
+          ...(isOtherBot ? { bot: true } : {}),
         }, dataRootOf(config));
 
         // ── 分段台账（2026-11-17，CodeRabbit Major 修正）──

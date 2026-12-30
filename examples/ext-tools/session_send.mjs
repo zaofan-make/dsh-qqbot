@@ -18,7 +18,7 @@
  *   ① 先拿 live agent（`agents.get` → 没有就 `agents.resume({resumeSessionId})`）
  *   ② 投递后自检：看该 agent 的 inbox 队列长度有没有变化，如实回报
  */
-export const __TOOL_VERSION__ = 'send-v8-20261012-忙插话/闲唤醒';
+export const __TOOL_VERSION__ = 'send-v9-20261230-steer插话唤醒';
 
 export const isInjectableMessage = (m) => {
   if (!m || typeof m !== 'object' || Array.isArray(m)) return false;
@@ -112,16 +112,25 @@ export default {
     }
     if (!agent) return { ok: false, msg: `投递失败（${short(targetId)}…）：目标不是 live 且 resume 没成功\n` + out.join('\n') };
 
-    // ② 忙闲 → 选通道（照抄插件"忙时插话、空闲唤醒"）
+    // ② 忙闲 → 选通道：mode='wake' 优先用宿主原生 agent.steer(msg)（next-step + wakeup=true，
+    //    空闲立刻唤醒、忙时下个 step 边界插话，彻底消灭 isBusy + inject 忙闲竞态）；无 steer 再回退 inject/followup
     const busy = isBusy(agent);
     const before = queueLen(agent);
     let via = ''; const errs = [];
+    const doSteer = async (why) => { await agent.steer(msg); via = `agent.steer（${why}）`; };
     const doInject = async (why) => { await agent.inject(msg); via = `agent.inject（${why}）`; };
     const doFollow = async (why) => { await agent.followup(msg); via = `agent.followup（${why}）`; };
 
     try {
       if (mode === 'append') {
         await doInject('不唤醒·插话通道');
+      } else if (typeof agent.steer === 'function') {
+        try { await doSteer(busy ? '忙 → 原生插话，不排下一回合' : '空闲 → 原生插话唤醒'); }
+        catch (e) {
+          errs.push('steer→' + String(e?.message ?? e).slice(0, 80));
+          if (busy) await doInject('steer 失败 → 回落插话');
+          else await doFollow('steer 失败 → 回落 followup 唤醒');
+        }
       } else if (busy) {
         await doInject('忙 → 插话，不排下一回合');
       } else {

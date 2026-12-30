@@ -148,8 +148,14 @@ export function newCommand({ manager, config }: CommandDeps): SlashCommand {
           const r = await forkWithTimeout(manager.startNewSession(scope, peerId, false, undefined, { replyTarget: target, senderId: triggererId }));
           if (r === 'timeout') return '开新会话等待超时（宿主可能卡住；若后台稍后完成仍可能生效，请稍候发 /status 确认或直接重试）';
           if (r === 'superseded') return '⚠️ 本次开新会话已被更新的切换操作取代，未生效（请以最新会话为准）';
-          if (r === 'forked') return '已开启新会话 ✓(旧会话已存档)';
-          if (r === 'rotated') return '已开启新会话 ✓(原会话档无法加载或不存在, 已直接另起新档; 坏档文件保留在磁盘)';
+          if (r === 'forked') {
+            const usedPreset = manager.getEffectivePreset(scope, peerId);
+            return `已开启新会话 ✓(旧会话已存档${usedPreset ? `，当前人格: ${usedPreset}` : ''})`;
+          }
+          if (r === 'rotated') {
+            const usedPreset = manager.getEffectivePreset(scope, peerId);
+            return `已开启新会话 ✓(原会话档无法加载或不存在, 已直接另起新档${usedPreset ? `，当前人格: ${usedPreset}` : ''}; 坏档文件保留在磁盘)`;
+          }
           return '开新会话失败: ' + (manager.lastCreateError || '请稍后再试(可先聊一句再试 /bot-new)');
         },
         // 仅提交明确成功的新建回执；超时/失败/被取代不落盘 done，允许用户立刻重试
@@ -186,8 +192,14 @@ export function newPresetCommand({ manager, config, logger }: CommandDeps): Slas
             const r = await forkWithTimeout(manager.startNewSession(scope, peerId, false, undefined, { replyTarget: target, senderId: triggererId }));
             if (r === 'timeout') return '开新会话等待超时（宿主可能卡住；若后台稍后完成仍可能生效，请稍候发 /status 确认或直接重试）';
             if (r === 'superseded') return '⚠️ 本次开新会话已被更新的切换操作取代，未生效（请以最新会话为准）';
-            if (r === 'forked') return '已开启新会话 ✓(使用当前默认人格)';
-            if (r === 'rotated') return '已开启新会话 ✓(原会话档无法加载或不存在, 已直接另起新档)';
+            if (r === 'forked') {
+              const usedPreset = manager.getEffectivePreset(scope, peerId);
+              return `已开启新会话 ✓(${usedPreset ? `当前人格: ${usedPreset}` : '使用当前默认人格'})`;
+            }
+            if (r === 'rotated') {
+              const usedPreset = manager.getEffectivePreset(scope, peerId);
+              return `已开启新会话 ✓(原会话档无法加载或不存在, 已直接另起新档${usedPreset ? `，当前人格: ${usedPreset}` : ''})`;
+            }
             return '开新会话失败: ' + (manager.lastCreateError || '请稍后再试');
           },
           { shouldCommit: (text) => text.startsWith('已开启新会话') },
@@ -233,11 +245,11 @@ export function newPresetCommand({ manager, config, logger }: CommandDeps): Slas
   };
 }
 
-/** /preset <id> — 热切换当前会话的人格(preset), 不丢对话历史(2026-09-10) */
+/** /preset <id> — 切换/记录当前会话的人格(preset)（空会话即时热切；已开始会话记录到本会话偏好，下次开新会话生效） */
 export function presetSwitchCommand({ manager, config }: CommandDeps): SlashCommand {
   return {
     name: 'preset',
-    description: '热切换当前会话人格: /preset <id>(不丢对话历史, 即时生效); /presets 查看可选',
+    description: '切换/记录当前会话人格: /preset <id>（空会话热切，已开始会话下次 /new 生效）；/presets 查看可选',
     usage: '/preset <id>',
     handler: async (cmdCtx) => {
       const { scope, peerId } = scopePeerOf(cmdCtx);
@@ -246,7 +258,7 @@ export function presetSwitchCommand({ manager, config }: CommandDeps): SlashComm
       //   命令参数一律先剥掉 @ 标记再匹配。
       const args = stripMentions(String((cmdCtx.command?.raw ?? '').trim()));
       if (!args) {
-        // 无参 → 发人格切换按钮卡片(点按钮热切; 仿 /botplay 目录卡翻页)
+        // 无参 → 发人格切换按钮卡片(点按钮切换/记录; 仿 /botplay 目录卡翻页)
         const { target } = targetOf(cmdCtx);
         if (!target.targetId) return '无法定位当前会话, 请稍后再试~';
         const ns = (String(config.settingsNs ?? '').trim() || 'im-qqbot');
@@ -261,8 +273,15 @@ export function presetSwitchCommand({ manager, config }: CommandDeps): SlashComm
         }
         return lines.join('\n');
       }
+      const label = hit.name ? `${hit.id}(${hit.name})` : hit.id;
       const r = await manager.switchPreset(scope, peerId, hit.id);
-      if (r === 'ok') return `✅ 已热切换人格为「${hit.id}」${hit.name ? `(${hit.name})` : ''}，对话历史保留，即时生效！`;
+      if (r === 'ok') return `✅ 已热切换人格为「${label}」，对话历史保留，即时生效！`;
+      if (r === 'deferred') {
+        return `📌 当前会话已开始对话（宿主已锁定不可原地热切），已为本会话记录预设「${label}」，下次发 \`/new\` 或 \`/bot-new\` 开新会话时自动生效！`;
+      }
+      if (r === 'recorded') {
+        return `✅ 已为本会话记录预设「${label}」，下次开会话（发消息或 \`/new\`）时自动生效！`;
+      }
       if (r === 'no-session') return '当前没有活跃会话, 请先聊一句再切换';
       if (r === 'no-preset') return `人格「${hit.id}」不可用`;
       if (r === 'locked') {
@@ -271,7 +290,7 @@ export function presetSwitchCommand({ manager, config }: CommandDeps): SlashComm
       if (r === 'stale') {
         return 'ℹ️ 切换期间当前会话已更替（如触发了 /new），已放弃旧会话人格写回，不影响新会话当前人格。';
       }
-      return `⚠️ 热切换失败（宿主预设切换接口不可用或失败），可发 \`/new ${hit.id}\` 开新档`;
+      return `⚠️ 切换失败（宿主预设切换接口不可用或失败），可发 \`/new ${hit.id}\` 开新档`;
     },
   };
 }
@@ -280,15 +299,15 @@ export function presetSwitchCommand({ manager, config }: CommandDeps): SlashComm
 export function presetsCommand({ manager }: CommandDeps): SlashCommand {
   return {
     name: 'presets',
-    description: '列出可用人格(preset), 配合 /preset <id> 热切换 / /new <id> 开新档',
+    description: '列出可用人格(preset), 配合 /preset <id> 切换或记录 / /new <id> 立即开新档',
     handler: async () => {
       const list = await manager.listPresets();
       if (list.length === 0) return '宿主暂未提供 agent preset(或未挂载 agentPresets 服务)';
-      const lines = ['### 🧬 可用人格(preset)', '', '发 `/preset <id>` 热切换(不丢历史); `/new <id>` 以该人格开新会话:'];
+      const lines = ['### 🧬 可用人格(preset)', '', '发 `/preset <id>` 切换或记录本会话预设（空会话即时热切；已开始会话下次 `/new` 生效）；`/new <id>` 立即以该人格开新会话:'];
       for (const p of list) {
         lines.push(`- **${p.id}**${p.name ? ` ${p.name}` : ''}${p.broken ? ' ⚠️损坏' : ''}`);
       }
-      lines.push('', '提示: /preset=当前会话即时换人格(上下文保留); /new 不带参=用默认人格开新档');
+      lines.push('', '提示: `/preset` 写入本会话偏好(与模型偏好一致); `/new` 不带参按本会话已记录人格开新档');
       return lines.join('\n');
     },
   };

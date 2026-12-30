@@ -239,7 +239,7 @@ describe('DSH 0.4.1+ agentPresets.select 兼容与锁定态提示', () => {
     }
   });
 
-  it('agentPresets.select 抛 agent-preset/locked 时返回 locked 且不覆写当前预设', async () => {
+  it('agentPresets.select 抛 agent-preset/locked 时返回 deferred：保持当前会话预设不变，并记录到 model-prefs.json 供下次开新会话生效', async () => {
     const root = mkTempRoot('preset-select-locked');
     const lockedErr = Object.assign(new Error('This session has already started'), {
       isDSHRemoteError: true,
@@ -251,6 +251,7 @@ describe('DSH 0.4.1+ agentPresets.select 兼容与锁定态提示', () => {
       list: async () => [
         { id: 'default', name: '默认' },
         { id: 'whale', name: '鲸鱼娘' },
+        { id: 'cat', name: '猫娘' },
       ],
       resolve: async (id?: string) => ({ id: id || 'default' }),
       mount: async () => {},
@@ -263,12 +264,53 @@ describe('DSH 0.4.1+ agentPresets.select 兼容与锁定态提示', () => {
       expect(manager.getEffectivePreset('group', 'g1')).toBe('default');
 
       const res = await manager.switchPreset('group', 'g1', 'whale');
-      expect(res).toBe('locked');
+      expect(res).toBe('deferred');
+      // 当前正在运行的会话仍保持 default，不被误改
       expect(manager.getEffectivePreset('group', 'g1')).toBe('default');
+      // 但已写入本会话偏好，并体现在 pendingPreset 与 getStatus().nextPreset 中
+      expect(manager.getRecordedPreset('group', 'g1')).toBe('whale');
+      expect(manager.getPendingPreset('group', 'g1')).toBe('whale');
+      expect(manager.getStatus('group', 'g1').nextPreset).toBe('whale');
 
-      // 嵌套 cause 中的 code 也应被准确识别为 locked
+      // 嵌套 cause 中的 code 也应被准确识别为 locked → deferred 并更新记录
       select.mockRejectedValueOnce(new Error('wrapped', { cause: { code: 'agent-preset/locked' } }));
-      expect(await manager.switchPreset('group', 'g1', 'whale')).toBe('locked');
+      expect(await manager.switchPreset('group', 'g1', 'cat')).toBe('deferred');
+      expect(manager.getPendingPreset('group', 'g1')).toBe('cat');
+
+      // 下次调用 startNewSession（无参 /new 或 /bot-new）时自动采用已记录的 cat
+      const startRes = await manager.startNewSession('group', 'g1', false);
+      expect(['forked', 'rotated']).toContain(startRes);
+      expect(manager.getEffectivePreset('group', 'g1')).toBe('cat');
+      expect(manager.getPendingPreset('group', 'g1')).toBeUndefined();
+    } finally {
+      await manager.disposeAll();
+    }
+  });
+
+  it('无活跃会话时 switchPreset 直接记录到 model-prefs.json（返回 recorded），下次开会话自动启用', async () => {
+    const root = mkTempRoot('preset-record-no-session');
+    const presetsSvc = {
+      defaultId: 'default',
+      list: async () => [
+        { id: 'default', name: '默认' },
+        { id: 'whale', name: '鲸鱼娘' },
+      ],
+      resolve: async (id?: string) => ({ id: id || 'default' }),
+      mount: async () => {},
+      select: vi.fn(async () => 'whale'),
+    };
+
+    const { manager } = createManagerWithPresets(root, presetsSvc);
+    try {
+      const res = await manager.switchPreset('group', 'g-new', 'whale');
+      expect(res).toBe('recorded');
+      expect(manager.getRecordedPreset('group', 'g-new')).toBe('whale');
+      expect(manager.getEffectivePreset('group', 'g-new')).toBe('whale');
+
+      // 随后首次开会话自动按 whale 挂载
+      await manager.getOrCreate('group', 'g-new', 'u1', { scope: 'group', targetId: 'g-new' });
+      expect(manager.getEffectivePreset('group', 'g-new')).toBe('whale');
+      expect(manager.getPendingPreset('group', 'g-new')).toBeUndefined();
     } finally {
       await manager.disposeAll();
     }
@@ -324,14 +366,18 @@ describe('DSH 0.4.1+ agentPresets.select 兼容与锁定态提示', () => {
     }
   });
 
-  it('/preset 命令与按钮卡片在收到 locked 时返回明确的 /new <id> 引导', async () => {
+  it('/preset 命令与按钮卡片在收到 deferred / recorded 时给出清晰的记录式提示，卡片展示待生效预设', async () => {
     const fakeManager = {
-      listPresets: vi.fn(async () => [{ id: 'whale', name: '鲸鱼娘' }]),
-      switchPreset: vi.fn(async () => 'locked' as const),
+      listPresets: vi.fn(async () => [
+        { id: 'default', name: '默认' },
+        { id: 'whale', name: '鲸鱼娘' },
+      ]),
+      switchPreset: vi.fn(async () => 'deferred' as const),
       getEffectivePreset: vi.fn(() => 'default'),
+      getPendingPreset: vi.fn(() => 'whale'),
     };
 
-    // 1. /preset 命令
+    // 1. /preset 命令（deferred）
     const cmd = presetSwitchCommand({
       manager: fakeManager as never,
       config: { settingsNs: 'im-qqbot' } as never,
@@ -344,22 +390,31 @@ describe('DSH 0.4.1+ agentPresets.select 兼容与锁定态提示', () => {
       command: { name: 'preset', raw: 'whale' },
       raw: { id: 'm1' },
     } as never);
-    expect(String(reply)).toContain('已开始对话');
-    expect(String(reply)).toContain('/new whale');
+    expect(String(reply)).toContain('已为本会话记录预设');
+    expect(String(reply)).toContain('/new');
 
-    // 2. PresetSwitcherController 按钮点击
+    // 2. PresetSwitcherController 发卡展示当前生效与下次新会话预设
     const sendMarkdown = vi.fn(async () => {});
+    const sendMarkdownWithKeyboard = vi.fn(async () => {});
     const ctrl = new PresetSwitcherController(
       fakeManager as never,
-      { sendMarkdown } as never,
+      { sendMarkdown, sendMarkdownWithKeyboard } as never,
       { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
       () => ['u1'],
     );
+    await ctrl.sendCard({ scope: 'group', targetId: 'g1' } as never, 'group', 'g1', 0);
+    expect(sendMarkdownWithKeyboard).toHaveBeenCalledTimes(1);
+    const cardMd = String((sendMarkdownWithKeyboard.mock.calls[0] as unknown[])[1]);
+    expect(cardMd).toContain('当前生效');
+    expect(cardMd).toContain('下次新会话');
+    expect(cardMd).toContain('whale');
+
+    // 3. PresetSwitcherController 按钮点击（deferred）
     const handled = await ctrl.handleInteraction(
       {
         message_id: 'card-1',
         group_member_openid: 'u1',
-        data: { type: 11, resolved: { button_data: 'ps:0:0' } },
+        data: { type: 11, resolved: { button_data: 'ps:0:1' } },
       },
       { scope: 'group', targetId: 'g1', msgId: 'card-1' } as never,
       'group',
@@ -368,7 +423,7 @@ describe('DSH 0.4.1+ agentPresets.select 兼容与锁定态提示', () => {
     expect(handled).toBe(true);
     expect(sendMarkdown).toHaveBeenCalledTimes(1);
     const sentText = String((sendMarkdown.mock.calls[0] as unknown[])[1]);
-    expect(sentText).toContain('已开始对话');
-    expect(sentText).toContain('/new whale');
+    expect(sentText).toContain('已为本会话记录预设');
+    expect(sentText).toContain('/new');
   });
 });

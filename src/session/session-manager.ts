@@ -1077,6 +1077,21 @@ export class SessionManager {
     return record?.agentPreset || this.effectivePreset(key);
   }
 
+  /** 本会话在 model-prefs.json 中显式记录的人格覆盖（与模型偏好同文件持久化） */
+  getRecordedPreset(scope: ChatScope, peerId: string): string | undefined {
+    return this.modelResolver.getSessionPreset(this.sessionKey(scope, peerId));
+  }
+
+  /** 已预约、待下次开新会话（/new 或 /bot-new）切换的人格（仅当与当前运行会话人格不同时返回） */
+  getPendingPreset(scope: ChatScope, peerId: string): string | undefined {
+    const key = this.sessionKey(scope, peerId);
+    const record = this.sessions.get(key);
+    const saved = this.modelResolver.getSessionPreset(key);
+    if (!saved) return undefined;
+    if (record?.agentPreset && record.agentPreset !== saved) return saved;
+    return undefined;
+  }
+
   /**
    * 识别宿主 `agentPresets.select()` 抛出的 RemoteError（按 `code` 结构化区分，不用 `instanceof`）。
    */
@@ -1095,25 +1110,43 @@ export class SessionManager {
   }
 
   /**
-   * 切换当前会话预设：
-   *   - DSH 0.4.1+：优先调 `agentPresets.select(agent, id)`（串行校验锁定态并自动写 `agent-preset/selected`；
-   *     会话已有回合在跑或已在已记录预设下启动过时抛出 `agent-preset/locked` → 返回 `'locked'`）；
+   * 切换/记录当前会话预设：
+   *   - DSH 0.4.1+：优先调 `agentPresets.select(agent, id)`（空会话原地热切并持久化，返回 `'ok'`）；
+   *     若当前会话已开始对话触发 `agent-preset/locked`，不破坏当前运行会话，改为写入本会话 `model-prefs.json`
+   *     的 `sessionPresets` 记录，下次开新会话（`/new`、`/bot-new`、`/bot-reset`）自动启用，返回 `'deferred'`；
+   *   - 当前尚无活跃会话时：校验预设有效后同样写入本会话 `model-prefs.json`，下次开会话自动启用，返回 `'recorded'`；
    *   - DSH 0.4.0 及更早版本：向下兼容回退 `agentPresets.recompose(agent.ctx, id)`；
    *   - 等待期间若当前会话已被 `/new` 等操作替换，返回 `'stale'` 且绝不写回旧预设。
-   * @returns 'ok' | 'no-session' | 'no-preset' | 'locked' | 'stale' | 'recompose-failed'
+   * @returns 'ok' | 'deferred' | 'recorded' | 'no-session' | 'no-preset' | 'locked' | 'stale' | 'recompose-failed'
    */
   async switchPreset(
     scope: ChatScope,
     peerId: string,
     presetId: string,
-  ): Promise<'ok' | 'no-session' | 'no-preset' | 'locked' | 'stale' | 'recompose-failed'> {
+  ): Promise<'ok' | 'deferred' | 'recorded' | 'no-session' | 'no-preset' | 'locked' | 'stale' | 'recompose-failed'> {
     const key = this.sessionKey(scope, peerId);
-    // 在 await hasPreset 之前保存完整会话快照（record + agent + sessionId），防止等待期间 /new 替换后误写新会话
+    // 在 await hasPreset 之前保存完整会话快照（record + agent + sessionId + epoch），防止等待期间 /new 替换后误写新会话
     const initialRecord = this.sessions.get(key);
-    if (!initialRecord) return 'no-session';
-    const origAgent = initialRecord.agent;
-    const origSessionId = initialRecord.sessionId;
+    const startEpoch = this.sessionEpoch.get(key) ?? 0;
+    const origAgent = initialRecord?.agent;
+    const origSessionId = initialRecord?.sessionId;
     if (!(await this.hasPreset(presetId))) return 'no-preset';
+
+    // 无活跃会话：记录到本会话 model-prefs.json，下次开会话自动启用（先校验 epoch 未被并发建会话/重置打断）
+    if (!initialRecord) {
+      if ((this.sessionEpoch.get(key) ?? 0) !== startEpoch || this.sessions.has(key)) {
+        this.logger.warn(`switchPreset stale(no-session-race): key=${key} 校验期间会话已创建或更替，放弃写入`);
+        return 'stale';
+      }
+      try {
+        this.modelResolver.setSessionPreset(key, presetId);
+      } catch (err) {
+        this.logger.warn(`switchPreset record failed: key=${key} err=${err instanceof Error ? err.message : String(err)}`);
+        return 'recompose-failed';
+      }
+      this.logger.info(`switchPreset recorded(no-session): key=${key} → nextSessionPreset=${presetId}`);
+      return 'recorded';
+    }
 
     // 解析当前记录：区分「借用记录空闲回收后复用同一 agent + sessionId 重建」与「真正换代为新会话」
     const resolveActiveSameSession = (): SessionRecord | null => {
@@ -1127,7 +1160,7 @@ export class SessionManager {
       return 'stale';
     }
 
-    const agent = origAgent;
+    const agent = origAgent!;
     const agentCtx = (agent as { ctx?: Context } | undefined)?.ctx;
 
     try {
@@ -1151,8 +1184,17 @@ export class SessionManager {
         channelUsed = 'recompose';
         await presets.recompose(agentCtx, presetId);
       } else {
-        this.logger.warn(`switchPreset: 宿主未提供 agentPresets.select / recompose, 回退新会话通道`);
-        return 'recompose-failed';
+        // 宿主提供预设目录但未暴露原地热切接口 → 同样记录到本会话偏好，供下次开新会话启用
+        const activeRecord = resolveActiveSameSession();
+        if (!activeRecord) return 'stale';
+        try {
+          this.modelResolver.setSessionPreset(key, presetId);
+        } catch (err) {
+          this.logger.warn(`switchPreset defer-save failed: key=${key} err=${err instanceof Error ? err.message : String(err)}`);
+          return 'recompose-failed';
+        }
+        this.logger.info(`switchPreset deferred(no-hot-api): key=${key} → nextSessionPreset=${presetId}`);
+        return 'deferred';
       }
       // 并发防写回：等待 select/recompose 期间若会话已真正换代（agent 或 sessionId 改变），放弃写回；
       // 若仅是借用记录重建且仍指向同一 agent + sessionId，则同步更新新记录状态。
@@ -1181,11 +1223,25 @@ export class SessionManager {
       this.logger.info(`switchPreset ok: key=${key} → preset=${appliedPresetId} (host ${channelUsed}, 热切不丢历史)`);
       return 'ok';
     } catch (err) {
-      if (!resolveActiveSameSession()) {
+      const activeRecord = resolveActiveSameSession();
+      if (!activeRecord) {
         this.logger.warn(`switchPreset stale(on-error): key=${key} 会话已在切换期间重建，忽略旧会话宿主错误`);
         return 'stale';
       }
       const reason = this.classifyPresetSwitchError(err);
+      if (reason === 'locked') {
+        // DSH 0.4.1+ 已开始对话的会话锁定人格不可原地热切：
+        // 保持当前运行会话的 agentPreset 与 slim 快照不变，把目标人格记入本会话 model-prefs.json，
+        // 下次发 /new 或 /bot-new 开新会话时自动生效！
+        try {
+          this.modelResolver.setSessionPreset(key, presetId);
+        } catch (saveErr) {
+          this.logger.warn(`switchPreset locked-save failed: key=${key} err=${saveErr instanceof Error ? saveErr.message : String(saveErr)}`);
+          return 'locked';
+        }
+        this.logger.info(`switchPreset deferred(locked): key=${key} → nextSessionPreset=${presetId} (active=${activeRecord.agentPreset ?? 'none'})`);
+        return 'deferred';
+      }
       this.logger.warn(`switchPreset failed(${reason}): key=${key} err=${err instanceof Error ? err.message : String(err)}`);
       return reason;
     }
@@ -1706,6 +1762,7 @@ export class SessionManager {
   getStatus(scope: ChatScope, peerId: string): SessionStatus {
     const record = this.getSessionRecord(scope, peerId);
     const route = this.getEffectiveModel(scope, peerId);
+    const nextPreset = this.getPendingPreset(scope, peerId);
 
     return {
       active: !!record,
@@ -1713,6 +1770,7 @@ export class SessionManager {
       provider: route?.provider,
       model: route?.model,
       preset: record?.agentPreset,
+      ...(nextPreset ? { nextPreset } : {}),
       lastActivity: record?.lastActivity,
       messageCount: this.countMessages(record),
     };

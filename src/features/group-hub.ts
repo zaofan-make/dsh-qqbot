@@ -280,9 +280,32 @@ export async function isHubPeerOf(
   return false;
 }
 
+type WakeableAgent = {
+  steer?: (m: unknown) => void;
+  followup?: (m: unknown) => void;
+};
+
 /**
- * 唤醒指定会话的 LLM: 把 text 作为"用户消息" followup 给该会话的 agent,
- * AI 开回合即可主动处理。可用于 hub 轮询唤醒, 也可跨会话发送+唤醒(工具用)。
+ * 优先走宿主原生 `agent.steer(msg)`（`target='next-step', wakeup=true`）：
+ * - 目标空闲时立刻开回合唤醒；
+ * - 目标正在跑长回合大步骤时，直接在下一个 step 边界插话消费，不再卡在下一回合排队区。
+ * 旧宿主无 `steer` 时平滑回退 `followup`。
+ */
+function deliverWakeMessage(a: WakeableAgent, msg: unknown): 'steer' | 'followup' | null {
+  if (typeof a.steer === 'function') {
+    a.steer(msg);
+    return 'steer';
+  }
+  if (typeof a.followup === 'function') {
+    a.followup(msg);
+    return 'followup';
+  }
+  return null;
+}
+
+/**
+ * 唤醒指定会话的 LLM: 把 text 作为"用户消息"经 `steer`（忙时插话、空闲唤醒；旧宿主回退 `followup`）投递给该会话的 agent,
+ * AI 即可在下一个 step 边界（或立刻开回合）主动处理。可用于 hub 轮询唤醒, 也可跨会话发送+唤醒(工具用)。
  * @returns 'ok' | 'no-session' | 'no-followup' | 'fail'
  */
 export async function wakeSessionAgent(
@@ -302,12 +325,12 @@ export async function wakeSessionAgent(
     } catch {
       return 'no-followup';
     }
-    // ① 本插件会话表(QQ 会话): 走完整语义(lastInboundAt/turnActive + followup)
+    // ① 本插件会话表(QQ 会话): 走完整语义(lastInboundAt/turnActive + steer/followup)
     const rec = manager.findBySessionId(sessionId);
     if (rec) {
-      const a = rec.agent as { followup?: (m: unknown) => void };
-      if (typeof a.followup !== 'function') return 'no-followup';
-      // 与 QQ 入站唤醒同语义(inbound.ts L203-206): 置回合活跃(消息聚合见忙攒消息) + followup 唤醒
+      const a = rec.agent as WakeableAgent;
+      if (typeof a.steer !== 'function' && typeof a.followup !== 'function') return 'no-followup';
+      // 与 QQ 入站唤醒同语义(inbound.ts L203-206): 置回合活跃 + steer 插话/唤醒
       rec.lastInboundAt = Date.now();
       // ★ 2026-12-06（CodeRabbit 第六轮 Minor）：先做卡死自愈；若本就处于忙碌回合，
       //   传 `{ refresh: false }` 不刷新 turnActiveAt，避免后台反复唤醒把卡死会话的自愈无限推迟。
@@ -318,28 +341,29 @@ export async function wakeSessionAgent(
       //   而非预置的 `turnActive` —— 防止在 inbound.ts 的 `await callWakeHooks` 窗口抢跑时误继承主人身份。
       const hostBusy = rec.turnDispatched === true;
       if (!hostBusy) rec.turnSenderId = undefined; // 后台轮询/系统唤醒不赋予主人身份
-      a.followup(msg);
+      const via = deliverWakeMessage(a, msg);
+      if (!via) return 'no-followup';
       markTurnDispatched(rec as never, Date.now(), { refresh: !hostBusy });
-      logger.info(`[group-hub] 唤醒 agent(${sessionId.slice(0, 8)}…) ok`);
+      logger.info(`[group-hub] 唤醒 agent(${sessionId.slice(0, 8)}…, via=${via}) ok`);
       return 'ok';
     }
-    // ② 宿主全局 registry(web/hub 等非 QQ 会话): 进程内活 agent → 直接 followup
+    // ② 宿主全局 registry(web/hub 等非 QQ 会话): 进程内活 agent → 优先 steer 插话/唤醒
     const host = manager.findHostAgent(sessionId);
     if (host) {
-      const a = host.agent as { followup?: (m: unknown) => void };
-      if (typeof a.followup !== 'function') return 'no-followup';
-      a.followup(msg);
-      logger.info(`[group-hub] 唤醒宿主 agent(${sessionId.slice(0, 8)}…) ok`);
+      const a = host.agent as WakeableAgent;
+      const via = deliverWakeMessage(a, msg);
+      if (!via) return 'no-followup';
+      logger.info(`[group-hub] 唤醒宿主 agent(${sessionId.slice(0, 8)}…, via=${via}) ok`);
       return 'ok';
     }
-    // ③ 宿主持久化恢复(重启后唤起): 会话持久化在宿主, resume 拉回内存再 followup
+    // ③ 宿主持久化恢复(重启后唤起): 会话持久化在宿主, resume 拉回内存再 steer/followup
     //    —— 与入站 getOrCreate 的 resume 路径同源: 重启后第一条消息就是这么唤起对话的
     const resumed = await manager.resumeHostAgent(sessionId);
     if (resumed) {
-      const a = resumed.agent as { followup?: (m: unknown) => void };
-      if (typeof a.followup !== 'function') return 'no-followup';
-      a.followup(msg);
-      logger.info(`[group-hub] resume+唤醒 agent(${sessionId.slice(0, 8)}…) ok`);
+      const a = resumed.agent as WakeableAgent;
+      const via = deliverWakeMessage(a, msg);
+      if (!via) return 'no-followup';
+      logger.info(`[group-hub] resume+唤醒 agent(${sessionId.slice(0, 8)}…, via=${via}) ok`);
       return 'ok';
     }
     logger.warn?.(`[group-hub] 会话未找到且无法恢复(唤醒): ${sessionId.slice(0, 8)}…`);

@@ -137,6 +137,7 @@ function noteLedgerAppend(file: string): void {
 }
 import type { MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
 import { cleanInboundText } from '../shared/mention-clean.js';
+import { isMessageFromBot } from '../shared/bot-attribution.js';
 
 export interface KnownChatLine {
   ts: number;
@@ -758,19 +759,23 @@ export function chatLedgerRecorder(dataDir: string) {
       const parentId = isThread && typeof msg.parentPeerId === 'string' && msg.parentPeerId.trim()
         ? msg.parentPeerId.trim()
         : undefined;
+      const fromBot = (msg as { me?: boolean }).me === true || isMessageFromBot(msg);
       const gid = msg.groupOpenid || (msg.kind === 'group' ? msg.peerId : undefined);
       if (msg.kind === 'group' && gid) {
-        appendLedger(dataDir, {
-          ts: now,
-          scope: 'group',
-          id: gid,
-          name: cleanChatName || cleanName,
-          ...(unionGroupId ? { unionGroupId } : {}),
-          ...(isThread ? { isThread: true } : {}),
-          ...(parentId ? { parentId } : {}),
-        });
-        // 群成员兜底名单(官方成员列表未开放): 每个发言者都记, 禁言面板按群聚合可"选人"
-        if (msg.senderId) {
+        // 群里其他机器人的发言不污染群名（仅当有真实群名时登记群本身），也不记入群成员禁言台账
+        if (!fromBot || cleanChatName || unionGroupId) {
+          appendLedger(dataDir, {
+            ts: now,
+            scope: 'group',
+            id: gid,
+            name: fromBot ? cleanChatName : (cleanChatName || cleanName),
+            ...(unionGroupId ? { unionGroupId } : {}),
+            ...(isThread ? { isThread: true } : {}),
+            ...(parentId ? { parentId } : {}),
+          });
+        }
+        // 群成员兜底名单(官方成员列表未开放): 每个普通发言者都记, 跳过机器人防混入禁言名单
+        if (msg.senderId && !fromBot) {
           appendGroupMember(dataDir, {
             ts: now,
             gid,
@@ -779,7 +784,7 @@ export function chatLedgerRecorder(dataDir: string) {
             ...(avatar ? { avatar } : {}),
           });
         }
-      } else if ((msg.kind === 'c2c' || msg.kind === 'direct') && (msg.peerId || msg.senderId)) {
+      } else if ((msg.kind === 'c2c' || msg.kind === 'direct') && (msg.peerId || msg.senderId) && !fromBot) {
         appendLedger(dataDir, { ts: now, scope: 'c2c', id: msg.peerId || msg.senderId!, name: cleanName || cleanChatName });
       }
     } catch { /* 记录失败不影响主链 */ }
