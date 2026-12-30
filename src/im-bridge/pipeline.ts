@@ -17,7 +17,7 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
 import { existsSync, statSync } from 'node:fs';
-import { extname, isAbsolute } from 'node:path';
+import { extname, isAbsolute, join } from 'node:path';
 import type { ImQQBotConfig } from '../config.js';
 import { dataRootOf, stickerDirOf } from '../gateway/data-root.js';
 import { getCommandReceiptStore } from '../commands/command-receipts.js';
@@ -271,7 +271,7 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
   const botFacade = {
     sendText: async (target: ReplyTarget, text: string) => sender.sendMarkdown(target, text),
     sendMarkdown: async (target: ReplyTarget, text: string) => sender.sendMarkdown(target, text),
-    sendMedia: async (target: ReplyTarget, kind: 'image' | 'voice' | 'video' | 'file', source: { url?: string; localPath?: string }) =>
+    sendMedia: async (target: ReplyTarget, kind: 'image' | 'voice' | 'video' | 'file', source: { url?: string; localPath?: string; fileName?: string }) =>
       sender.sendMedia(target, kind, source),
   };
 
@@ -912,6 +912,9 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
 
         const parsed = { name, args: rawInput ? rawInput.split(/\s+/) : [], raw: rawInput };
         (c.state as Record<string, unknown>).command = parsed;
+        const cMeta = cmd as unknown as { __absPath?: string; __file?: string };
+        const cmdFilePath = cMeta.__absPath
+          || (cMeta.__file ? (isAbsolute(cMeta.__file) ? cMeta.__file : join(dataRootOf(config), '.qqbot-extensions', 'commands', cMeta.__file)) : undefined);
         const owners = Array.isArray(config.groupAdmin?.owners) ? config.groupAdmin!.owners!.map(String) : [];
         const rec = manager.findByPeer(env.scope, env.peerId);
         let capsForCmd: Record<string, unknown> | undefined;
@@ -933,6 +936,7 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
             actorOpenid: env.senderId,
             selfName: name,
             kind: 'commands',
+            ...(cmdFilePath ? { extFilePath: cmdFilePath } : {}),
             kernel: pluginCtx,
             // 为官方 IM 自定义命令注入实时渠道能力探测
             channel: () => sender.channelInfo(env.platformRef.chatKey),

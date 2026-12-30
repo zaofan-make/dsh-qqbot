@@ -9,6 +9,7 @@
  * 中间件负责过滤与上下文富化；最终消息统一由 bot.on('message') 处理转发。
  */
 import type { QQBot, MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
+import { isAbsolute, join } from 'node:path';
 import { resolveAutoRecall } from '../features/auto-recall.js';
 import {
   errorHandler,
@@ -510,7 +511,9 @@ export async function setupMiddlewares(
     owners: (config.groupAdmin?.owners ?? []).map(String),
     appId: config.appId,
     // ── 以下为统一能力包与 silentInto 的输入 ──
-    sender: ctx?.bot,
+    // 与命令侧同口径：优先传插件包装的真 QQBotSender（支持 3 参 sendMedia、图文卡片、表情包闸门、被动→主动降级），
+    // 不可再直接传底层 SDK 的 ctx.bot（其 sendMedia 为单对象签名，会导致 caps.file/image/voice/video 全部报错）。
+    sender: ((manager as unknown as { sender?: unknown }).sender ?? ctx?.bot),
     replyTarget: ctx?.replyTarget,
     appSecret: config.appSecret,
     settingsNs: config.settingsNs,   // ★ 本实例 ns（入站扩展读写群守则要用，否则串到默认实例）
@@ -813,10 +816,10 @@ export async function setupMiddlewares(
     // 群聊 `@其他机器人 /cmd` 不生效；`@自己 /cmd` 或无 `@` 裸 `/cmd` 正常生效
     const content = extractSelfCmdText(ctx);
     if (!content || !content.startsWith('/')) return next();
-    const cleaned = content.replace(/<@!?[^>]+>\s*/g, '').trim();
+    const cleaned = content.replace(/<@!?[^>]+>[ \t]*/g, '').trim();
     if (!cleaned.startsWith('/')) return next();
     const body = cleaned.slice(1);
-    const m = /^(\S+)(?:\s+(.*))?$/.exec(body);
+    const m = /^(\S+)(?:\s+([\s\S]*))?$/.exec(body);
     if (!m) return next();
     const name = String(m[1]).toLowerCase();
     if (name === 'stop' || name === 'bot-stop') {
@@ -859,7 +862,7 @@ export async function setupMiddlewares(
       }
     }
 
-    const parsed = { name, args: m[2] ? String(m[2]).split(/\s+/) : [], raw: m[2] ?? '' };
+    const parsed = { name, args: m[2] ? String(m[2]).split(/\s+/).filter(Boolean) : [], raw: m[2] ?? '' };
     if (ctx.state) ctx.state.command = parsed;
     // ★ 2026-10-06 统一能力包（见 features/ext-capabilities.ts）：
     //   自定义命令以前**能力面最窄**（只有一个消息 ctx），现在补上「发消息 / 官方 API /
@@ -933,6 +936,12 @@ export async function setupMiddlewares(
             : undefined,
           selfName: name,
           kind: 'commands',
+          ...((() => {
+            const cMeta = cmd as unknown as { __absPath?: string; __file?: string };
+            const abs = cMeta.__absPath
+              || (cMeta.__file ? (isAbsolute(cMeta.__file) ? cMeta.__file : join(dataRootOf(config), '.qqbot-extensions', 'commands', cMeta.__file)) : '');
+            return abs ? { extFilePath: abs } : {};
+          })()),
           // ★ 内核句柄（遥控器）：与扩展工具对齐 —— 命令也能 ctx.get/ctx.on/ctx.tools.register
           kernel: pluginCtx,
           // 当前渠道信息（自研 QQ 通道，供命令扩展按平台/能力分支）
@@ -958,9 +967,19 @@ export async function setupMiddlewares(
     //   命令侧原本只有顶层 `caps.actorOpenid` 这类字段 —— 对不上，作者照文档写必然拿到 undefined。
     //   （这里不新增私有别名，只把文档承诺的那两个对象补出来；旧字段照旧保留。）
     {
-      const c = capsForCmd as { actorOpenid?: string; scope?: string; peerId?: string; owners?: string[] } | undefined;
+      const c = capsForCmd as {
+        actorOpenid?: string;
+        peer?: { scope?: string; peerId?: string };
+        scope?: string;
+        peerId?: string;
+        owners?: string[];
+      } | undefined;
       const who = c?.actorOpenid ? String(c.actorOpenid) : '';
       const ownerList = Array.isArray(c?.owners) ? c!.owners!.map(String) : [];
+      // makeExtCaps 返回的是嵌套的 c.peer.{scope, peerId}（顶层并无 scope/peerId）；
+      // 此前误读 c.scope / c.peerId 导致命令侧 ctx.peer 恒为 { scope: undefined, peerId: undefined }。
+      const peerScope = c?.peer?.scope ?? c?.scope;
+      const peerIdVal = c?.peer?.peerId ?? c?.peerId;
       handlerArg.user = {
         openid: who || undefined,
         name: (ctx as { senderName?: string; message?: { senderName?: string } })?.senderName
@@ -968,8 +987,8 @@ export async function setupMiddlewares(
         isOwner: Boolean(who && ownerList.includes(who)),
       };
       handlerArg.peer = {
-        scope: c?.scope,
-        peerId: c?.peerId,
+        scope: peerScope || undefined,
+        peerId: peerIdVal || undefined,
       };
       // 作者生态里还有一批按顶层名字找身份的写法（isOwnerContext 的候选列表），一并给到；
       // 值同源，不引入新语义。

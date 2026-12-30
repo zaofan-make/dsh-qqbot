@@ -1060,6 +1060,9 @@ export async function bootstrapGateway(
         : source.localPath
           ? { localPath: source.localPath }
           : {};
+      const fileName = typeof source.fileName === 'string' && source.fileName.trim()
+        ? source.fileName.trim()
+        : undefined;
       /**
        * ★ 2026-11-07（主人问"caps.file 没有优先被动再主动吗"）：确实没有。
        *   文本走 `sendMarkdown` 有"被动被拒 → 去掉 msgId 转主动"的降级，
@@ -1072,7 +1075,7 @@ export async function bootstrapGateway(
         if (kind === 'image') return bot.sendImage(t, srcOpt);
         if (kind === 'video') return bot.sendVideo(t, srcOpt);
         if (kind === 'voice') return bot.sendVoice(t, srcOpt);
-        return bot.sendFile(t, srcOpt);
+        return bot.sendFile(t, srcOpt, fileName ? { fileName } : undefined);
       };
       let out: { message?: { id?: string } } | undefined;
       try {

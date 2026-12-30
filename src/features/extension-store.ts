@@ -132,6 +132,7 @@ export async function loadExtensionCommands(cwd: string | undefined, logger: Log
       const mod = await import(url);
       const cmd = normalizeModule(mod, f, logger);
       if (cmd) {
+        (cmd as unknown as { __absPath?: string }).__absPath = abs;
         out.push(cmd);
         logger.info(`[ext] 已加载扩展命令: ${f} → /${Array.isArray(cmd.name) ? cmd.name.join('|') : cmd.name}`);
       }

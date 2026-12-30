@@ -215,6 +215,7 @@ export interface ExtCtxSession {
 }
 
 const SESSIONS = new WeakMap<object, ExtCtxSession>();
+const DECORATED_CAP_KEYS = new WeakMap<object, Set<string>>();
 
 /**
  * 记一次破坏性动作（按**当前扩展路径**分开记）。
@@ -261,6 +262,8 @@ export function ensureExtSession(
     if (env.appId && !s.env.appId) s.env.appId = env.appId;
     if (!s.env.owners.length && env.owners.length) s.env.owners = env.owners;
     if (env.resolveAgent && !s.env.resolveAgent) s.env.resolveAgent = env.resolveAgent;
+    if (env.sender && !s.env.sender) s.env.sender = env.sender;
+    if (env.replyTarget && !s.env.replyTarget) s.env.replyTarget = env.replyTarget;
   }
   return s;
 }
@@ -814,26 +817,34 @@ function mutedUsers(_ctx: MiddlewareContext, s: ExtCtxSession): ExtMuteView[] {
 }
 
 /** kv 读（只读，不写审计） */
-function kvGet(_ctx: MiddlewareContext, s: ExtCtxSession, key: string): unknown {
+function kvGetFor(s: ExtCtxSession, file: string, key: string): unknown {
   try {
     if (!rootOk(s)) return undefined;
-    return readExtState(s.env.dataRoot, s.current?.file ?? '(unknown)').kv[String(key)];
+    return readExtState(s.env.dataRoot, file || '(unknown)').kv[String(key)];
   } catch {
     return undefined;
   }
 }
 
 /** kv 写；`value === undefined` 等价删除该键（JSON 里会消失） */
-function kvSet(_ctx: MiddlewareContext, s: ExtCtxSession, key: string, value: unknown): boolean {
+function kvSetFor(s: ExtCtxSession, file: string, key: string, value: unknown): boolean {
   try {
     if (!rootOk(s)) return false;
-    const file = s.current?.file ?? '(unknown)';
-    const st = readExtState(s.env.dataRoot, file);
+    const f = file || '(unknown)';
+    const st = readExtState(s.env.dataRoot, f);
     st.kv[String(key)] = value;
-    return writeExtState(s.env.dataRoot, file, st);
+    return writeExtState(s.env.dataRoot, f, st);
   } catch {
     return false;
   }
+}
+
+function kvGet(_ctx: MiddlewareContext, s: ExtCtxSession, key: string): unknown {
+  return kvGetFor(s, s.current?.file ?? '(unknown)', key);
+}
+
+function kvSet(_ctx: MiddlewareContext, s: ExtCtxSession, key: string, value: unknown): boolean {
+  return kvSetFor(s, s.current?.file ?? '(unknown)', key, value);
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -869,23 +880,42 @@ function def(target: object, key: string, desc: PropertyDescriptor): void {
  *   ② **审计**：每次回话都记 `action: 'reply'`（署名哪个扩展），出事查得到；
  *   ③ **不唤醒 AI、不进会话历史**：它只是"替插件说了一句"，模型不会以为自己说过。
  */
-async function reply(_ctx: MiddlewareContext, s: ExtCtxSession, text?: unknown): Promise<boolean> {
+async function replyFor(
+  _ctx: MiddlewareContext,
+  s: ExtCtxSession,
+  curOverride: { file: string; name: string; path?: string } | undefined,
+  text?: unknown,
+): Promise<boolean> {
   const t = typeof text === 'string' ? text : String((text as { text?: unknown } | undefined)?.text ?? '');
   if (!t.trim()) return false;
   const sender = s.env.sender as { sendMarkdown?: (target: unknown, text: string) => Promise<unknown> } | undefined;
   const target = s.env.replyTarget;
+  const actorName = curOverride?.name || curOverride?.file || who(s);
   if (!sender || typeof sender.sendMarkdown !== 'function' || !target) {
     warnOnce(s, 'reply-no-sender', 'ctx.reply 不可用：运行环境没给 sender/replyTarget（嵌入方未接线），本条已忽略');
     return false;
   }
   try {
     await sender.sendMarkdown(target, t.slice(0, 2000));
-    audit(s, { action: 'reply', reason: t.slice(0, 80) } as never);
+    try {
+      if (rootOk(s)) {
+        appendAudit(s.env.dataRoot, {
+          file: curOverride?.file ?? s.current?.file,
+          name: curOverride?.name ?? s.current?.name,
+          action: 'reply',
+          reason: t.slice(0, 80),
+        } as never);
+      }
+    } catch { /* ignore */ }
     return true;
   } catch (err) {
-    warn(s, `ctx.reply 发送失败: ${err instanceof Error ? err.message : String(err)}`);
+    try { s.env.logger?.warn?.(`[ext-inbound:${actorName}] ctx.reply 发送失败: ${err instanceof Error ? err.message : String(err)}`); } catch { /* ignore */ }
     return false;
   }
+}
+
+async function reply(ctx: MiddlewareContext, s: ExtCtxSession, text?: unknown): Promise<boolean> {
+  return replyFor(ctx, s, undefined, text);
 }
 
 /** 当前这条消息所属的 DSH 会话 id（入站 ctx 以前拿不到，只能从出站链的 header 里找） */
@@ -1040,41 +1070,17 @@ function decorate(ctx: MiddlewareContext, s: ExtCtxSession): void {
   //    其余能力都平铺在 ctx 上（`ctx.markdown` / `ctx.appendSilent` / `ctx.store` …）。
   // ══════════════════════════════════════════════════════════════════════════
   try {
-    const mc = ctx.message as { kind?: string; groupOpenid?: string; senderId?: string; senderName?: string };
-    const isGroup = mc?.kind === 'group';
-    const caps = makeExtCaps({
-      // ★★ 2026-11-14（CodeRabbit 抓到我修漏了）：makeExtCaps 内部 selfNow() 读的是 **deps.selfName**，
-      //   而我只给返回的 caps 挂了 getter —— 内部 storePath() 依然拿 'ext' ⇒ 所有入站扩展
-      //   还是写同一个 inbound/data/ext.json。这里必须把 getter 传进 deps。
-      get selfName(): string { return who(s); },
-      dataRoot: s.env.dataRoot,
-      logger: s.env.logger,
-      appId: s.env.appId,
-      appSecret: s.env.appSecret,
-      settingsNs: s.env.settingsNs,
-      owners: s.env.owners,
-      sender: s.env.sender as never,
-      replyTarget: s.env.replyTarget,
-      agent: (s.env.resolveAgent ? s.env.resolveAgent(ctx) : undefined) as never,
-      scope: isGroup ? 'group' : 'c2c',
-      peerId: String((isGroup ? mc?.groupOpenid : mc?.senderId) ?? ''),
-      actorOpenid: senderOf(ctx),
-      actorName: String(mc?.senderName ?? ''),
-      apiCall: s.env.apiCall as never,
-      // ★★ 2026-11-14 修（审查发现）：selfName **不能在这里固化**。
-      //   decorate() 在 ensureExtSession 里执行，而归属(s.current)要到 enterExtension
-      //   (第 232 行) 才设置 —— 固化的话每条消息都是 (匿名扩展)，所有入站扩展
-      //   的 ctx.store 会落到同一个文件互相覆盖。改成下面循环之后用 getter 挂。
-      kind: 'inbound',
-      kernel: s.env.kernel,
-      channel: s.env.channel,
-      inbound: inboundCapsOf(ctx, s),   // ★ 入站操控这一组也进包
-    });
+    const caps = buildInboundCaps(ctx, s);
     def(c, 'caps', { value: caps });   // 命名空间：ctx.caps.text(...) 等
+    const capKeys = new Set<string>();
     for (const [k, v] of Object.entries(caps)) {
       if (v === undefined) continue;
-      if (!(k in c) || c[k] === undefined) def(c, k, { value: v });
+      if (!(k in c) || c[k] === undefined) {
+        def(c, k, { value: v });
+        if (k !== 'text') capKeys.add(k);
+      }
     }
+    DECORATED_CAP_KEYS.set(ctx as unknown as object, capKeys);
     // ★★ 2026-11-14：selfName 单独挂成 getter（每次读按当前扩展求值，不能被 value 固化）
     try {
       const selfGet = (): string => who(s);
@@ -1105,4 +1111,97 @@ function decorate(ctx: MiddlewareContext, s: ExtCtxSession): void {
       destructive: s.destructiveCount,
     }),
   });
+}
+
+function buildInboundCaps(
+  ctx: MiddlewareContext,
+  s: ExtCtxSession,
+  fixed?: { file: string; name: string; path?: string },
+) {
+  const mc = ctx.message as { kind?: string; groupOpenid?: string; senderId?: string; senderName?: string };
+  const isGroup = mc?.kind === 'group';
+  const fixedName = fixed ? (fixed.name || fixed.file || '(匿名扩展)') : undefined;
+  const caps = makeExtCaps({
+    // ★★ 2026-11-14（CodeRabbit）：未绑定单个扩展时用 getter 读取 s.current；
+    //   绑定单个扩展（bindExtensionContext）时固化为该扩展专属署名，避免异步回调/定时器
+    //   事后调用 ctx.caps.file / ctx.caps.store 时因洋葱链恢复 s.current 而串台到别的扩展。
+    ...(fixedName !== undefined
+      ? { selfName: fixedName, ...(fixed?.path ? { extFilePath: fixed.path } : {}) }
+      : {
+          get selfName(): string { return who(s); },
+          get extFilePath(): string | undefined { return s.current?.path; },
+        }),
+    dataRoot: s.env.dataRoot,
+    logger: s.env.logger,
+    appId: s.env.appId,
+    appSecret: s.env.appSecret,
+    settingsNs: s.env.settingsNs,
+    owners: s.env.owners,
+    sender: s.env.sender as never,
+    replyTarget: s.env.replyTarget,
+    agent: (s.env.resolveAgent ? s.env.resolveAgent(ctx) : undefined) as never,
+    scope: isGroup ? 'group' : 'c2c',
+    peerId: String((isGroup ? mc?.groupOpenid : mc?.senderId) ?? ''),
+    actorOpenid: senderOf(ctx),
+    actorName: String(mc?.senderName ?? ''),
+    apiCall: s.env.apiCall as never,
+    kind: 'inbound',
+    kernel: s.env.kernel,
+    channel: s.env.channel,
+    inbound: inboundCapsOf(ctx, s),   // ★ 入站操控这一组也进包
+  });
+  if (fixedName !== undefined) {
+    try {
+      Object.defineProperty(caps, 'selfName', { value: fixedName, enumerable: true, configurable: true });
+    } catch { /* ignore */ }
+  }
+  return caps;
+}
+
+/**
+ * 为单个入站扩展构造轻量专属 `ctx` 视图：
+ * - 固化 `caps` / `selfName` / `kv` / `reply`（以及平铺的 cap 成员）到该扩展自身，
+ *   防止扩展把 `ctx` 保存给异步后台任务/定时器事后调用时，`s.current` 已切回上游扩展而串台；
+ * - 惰性构造 `boundCaps`，未命中分支直接 `return next()` 的消息零额外开销；
+ * - 对 `ctx.state` / `ctx.message` / 自定义属性的写入与同步动作（`rewrite`/`annihilate` 等）
+ *   全部直接透传到底层 `ctx`，保持与洋葱中间件链 100% 兼容。
+ */
+export function bindExtensionContext(
+  ctx: MiddlewareContext,
+  s: ExtCtxSession,
+  ext: { file: string; name: string; path?: string },
+): MiddlewareContext {
+  const fixedCur = { file: ext.file, name: ext.name, ...(ext.path ? { path: ext.path } : {}) };
+  const fixedName = fixedCur.name || fixedCur.file || '(匿名扩展)';
+  const capKeys = DECORATED_CAP_KEYS.get(ctx as unknown as object);
+  let boundCaps: ReturnType<typeof makeExtCaps> | undefined;
+  const getBoundCaps = () => {
+    if (!boundCaps) {
+      boundCaps = buildInboundCaps(ctx, s, fixedCur);
+    }
+    return boundCaps;
+  };
+  const boundKv = {
+    get: (key: string) => kvGetFor(s, fixedCur.file, key),
+    set: (key: string, value: unknown) => kvSetFor(s, fixedCur.file, key, value),
+  };
+  const boundReply = (text?: unknown) => replyFor(ctx, s, fixedCur, text);
+
+  const proxy = new Proxy(ctx as unknown as Record<PropertyKey, unknown>, {
+    get(target, prop) {
+      if (prop === 'caps') return getBoundCaps();
+      if (prop === 'selfName') return fixedName;
+      if (prop === 'kv') return boundKv;
+      if (prop === 'reply') return boundReply;
+      if (typeof prop === 'string' && prop !== 'text' && capKeys?.has(prop)) {
+        return (getBoundCaps() as unknown as Record<string, unknown>)[prop];
+      }
+      return Reflect.get(target, prop, target);
+    },
+    set(target, prop, value) {
+      return Reflect.set(target, prop, value, target);
+    },
+  }) as unknown as MiddlewareContext;
+  SESSIONS.set(proxy as unknown as object, s);
+  return proxy;
 }

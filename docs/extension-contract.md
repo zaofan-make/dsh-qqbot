@@ -1020,6 +1020,18 @@ export async function onInbound(ctx, next) {
 5. **早挂点 `onInbound` 改写正文会拦断斜杠命令 + SDK 字段是驼峰 `messageScene.ext`**：
    - `onInbound` 位于斜杠命令解析**之前**。如果用 `ctx.rewrite` 在消息开头拼前缀（如菜单开关提示），务必先剥掉 `<@!...>` 并判断 `startsWith('/')` 跳过斜杠命令，否则 `/开关监听 关`、`/tools-reload` 等命令会被改写成普通文本而失效。
    - SDK 解码后的消息对象上场景扩展字段是驼峰 `ctx.message.messageScene?.ext`（不是蛇形 `message_scene.ext`），读扩展标记（如私聊菜单开关 `<switch_id>=1`）时优先读 `messageScene?.ext`。
+6. **把共享逻辑拆到 `lib/*.mjs` 时，静态 `import` 不会随 `/tools-reload` 刷新（用 `caps.importFresh()`）**：
+   - `/tools-reload` 只对各扩展目录的入口文件（`commands/*.mjs`、`inbound/*.mjs`、`tools/*.mjs` 等）追加 `?v=<mtime>`；入口里顶层静态 `import ... from '../tools/lib/foo.mjs'` 会被 Node ESM 模块缓存锁死，改完子模块后热重载依然在跑旧代码。
+   - **推荐写法**：用统一能力包提供的 `await caps.importFresh('../tools/lib/foo.mjs')` 按文件最新 `mtime + size` 动态加载子模块（相对路径自动以当前扩展脚本所在目录为基准，同时支持绝对路径、`file://` URL 和 `.cjs` 清缓存）：
+     ```js
+     const { runHandler } = await ctx.caps.importFresh('../tools/lib/my_handler.mjs');
+     ```
+7. **发文件优先走 `caps.file({ localPath, fileName })`，避免手写 `/v2/.../files` 漏 `file_name`**：
+   - `caps.file` 走插件包装的 `QQBotSender`（自带被动→主动降级与文件名保留），且支持显式传 `{ localPath, fileName }` 或 `{ url, fileName }` 自定义附件显示名（QQ 与飞书/Telegram 等官方 IM 均生效）。
+   - 如果确实需要用 `caps.api('/v2/groups/<gid>/files', { method: 'POST', body })` 直传二进制 `file_data`，**务必在请求体里显式带上 `file_name: path.basename(file)`**，否则 QQ 客户端会把附件显示成「未命名」。
+8. **斜杠命令原生支持多行参数（`ctx.command.raw` / `ctx.rawArgs` 原样保留换行）**：
+   - 如 `/生图\n第一行\n第二行` 会直接命中 `commands/` 里的 `/生图` 命令，无需为了支持换行把斜杠命令硬迁到 `inbound/`；`ctx.command.raw` 与 `ctx.rawArgs` 保留完整多行文本，`ctx.command.args` 按空白切分。
+   - 命令侧与入站侧统一提供 `ctx.peer = { scope, peerId }`、`ctx.user = { openid, name, isOwner }` 与同款 `QQBotSender`；入站扩展把 `ctx` 留给异步后台任务/定时器事后调用 `ctx.caps.*` / `ctx.kv` / `ctx.reply` 时，归属署名也会锁定在当前扩展自身，不会串台到其他入站扩展。
 
 ---
 

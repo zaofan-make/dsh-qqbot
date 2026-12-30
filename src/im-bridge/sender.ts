@@ -1084,7 +1084,7 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
   const sendMedia = async (
     target: ReplyTarget,
     kind: 'image' | 'video' | 'voice' | 'file',
-    source: { url?: string; localPath?: string },
+    source: { url?: string; localPath?: string; fileName?: string },
   ): Promise<{ id?: string }> => {
     const track = startTurnTrack(target);
     const rawLocalPath = String(source.localPath ?? '').trim();
@@ -1156,7 +1156,10 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
     const src = inlineDataUrl ?? (localPath ? toOfficialFileUrl(localPath) : url);
     if (!src) throw new Error('[im-bridge] sendMedia 需要 localPath 或 url');
 
-    const name = localPath
+    const explicitName = typeof source.fileName === 'string' && source.fileName.trim()
+      ? source.fileName.trim()
+      : undefined;
+    const name = explicitName || (localPath
       ? basename(localPath)
       : (() => {
           try {
@@ -1166,7 +1169,7 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
           } catch {
             return undefined;
           }
-        })();
+        })());
 
     const element = buildOfficialMediaElement(kind, src, name);
     let res: ImSendResultLike | undefined;

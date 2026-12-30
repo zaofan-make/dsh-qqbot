@@ -41,8 +41,10 @@
 import { getPrevSegment, peekPendingSegment, type SegmentItem, type SegmentSnapshot } from './segment-ledger.js';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { registerExtToolCard } from './ext-tool-cards.js';
-import { dirname, join, resolve as resolvePath } from 'node:path';
+import { dirname, extname, join, resolve as resolvePath } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import type { Logger } from '../types.js';
 import { canSilentlyAppend } from '../session/surface-guard.js';
@@ -73,10 +75,11 @@ import type { QqNudgeInfo } from '../shared/qq-nudge.js';
 /** 媒体类型（与 sender.sendMedia 的 kind 对齐） */
 export type ExtMediaKind = 'image' | 'voice' | 'video' | 'file';
 
-/** 媒体源：URL 或本机绝对路径（二选一） */
+/** 媒体源：URL 或本机绝对路径（二选一）；file 类型可选显式指定附件显示名 `fileName` */
 export interface ExtMediaSource {
   url?: string;
   localPath?: string;
+  fileName?: string;
 }
 
 /** 宿主 sender 里我们用到的子集（全部 duck-typing + 缺失即降级） */
@@ -227,6 +230,8 @@ export interface ExtCapsDeps {
     /** 可选，同时拉黑（⚠️ 官方文档 2026-11-16 已删该字段，服务端还认、随时可能失效） */
     blacklist?: boolean;
   }) => Promise<{ ok: boolean; msg: string }>;
+  /** 当前扩展所在脚本的绝对路径（可选，供 `caps.importFresh()` 解析相对子模块路径） */
+  extFilePath?: string;
   /** 扩展名（store 文件名 / 日志前缀） */
   selfName?: string;
   // ── 2026-10-25：按 docs/extension-contract.md §2 承诺补齐的命名空间 ──
@@ -708,6 +713,15 @@ export interface ExtCapabilities {
    * 平铺在 ctx 上的同款动作（ctx.annihilate 等）与这里是**同一份实现**，不是两套。
    */
   inbound?: ExtInboundCaps;
+  /**
+   * 按文件最新 `mtime` + `size` 动态加载本地 JS/ESM 子模块，绕过 Node 模块缓存。
+   * 解决 `/tools-reload` 仅刷新入口文件、静态 `import` 的 `lib/*.mjs` 不生效的问题。
+   *
+   * - 相对路径优先相对于当前扩展文件目录（缺省回退 `{dataRoot}/.qqbot-extensions` → `process.cwd()`）；
+   * - 支持绝对路径与 `file://` URL；
+   * - 仅允许加载本地 `.mjs` / `.js` / `.cjs` 文件；`.cjs` 会同时清理 `require.cache`。
+   */
+  importFresh<T = Record<string, unknown>>(modulePath: string): Promise<T>;
   /**
    * 触发宿主自重启（等价于内置的 `/bot-restart`）。
    *
@@ -2082,6 +2096,45 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
     //    2026-10-12 主人定：这一组也要进能力包 —— 契约是「一套包、五套扩展」，
     //    不能只写公共部分、把入站那一块留在包外面。
     ...(deps.inbound ? { inbound: deps.inbound } : {}),
+
+    // ── 动态热加载本地子模块（解决 tools/lib 等共享模块静态 import 不随热重载刷新的问题）──
+    importFresh: async <T = Record<string, unknown>>(modulePath: string): Promise<T> => {
+      const raw = String(modulePath ?? '').trim();
+      if (!raw) throw new Error('[ext-caps] importFresh 需要非空本地模块路径');
+      let targetPath = raw;
+      if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw) && !/^[a-zA-Z]:[\\/]/.test(raw)) {
+        if (!raw.toLowerCase().startsWith('file://')) {
+          throw new Error(`[ext-caps] importFresh 仅支持本地文件路径或 file:// URL: ${raw}`);
+        }
+        targetPath = fileURLToPath(raw);
+      } else {
+        const baseDir = deps.extFilePath
+          ? dirname(deps.extFilePath)
+          : (deps.dataRoot ? join(deps.dataRoot, '.qqbot-extensions') : process.cwd());
+        targetPath = resolvePath(baseDir, raw);
+      }
+      const ext = extname(targetPath).toLowerCase();
+      if (ext !== '.mjs' && ext !== '.js' && ext !== '.cjs') {
+        throw new Error(`[ext-caps] importFresh 仅支持 .mjs / .js / .cjs 文件: ${targetPath}`);
+      }
+      const st = statSync(targetPath);
+      if (!st.isFile()) {
+        throw new Error(`[ext-caps] importFresh 目标不是普通文件: ${targetPath}`);
+      }
+      if (ext === '.cjs') {
+        const req = createRequire(import.meta.url);
+        try {
+          const resolved = req.resolve(targetPath);
+          delete req.cache[resolved];
+          return req(resolved) as T;
+        } catch {
+          delete req.cache[targetPath];
+          return req(targetPath) as T;
+        }
+      }
+      const ver = `${Math.floor(st.mtimeMs)}_${st.size}`;
+      return await import(`${pathToFileURL(targetPath).href}?v=${ver}`) as T;
+    },
 
     // ── 宿主自重启（复用内置 /bot-restart 的实现，别自己 spawn）──────
     restart: (opts?: { requireOwner?: boolean; delayMs?: number }): boolean => {
