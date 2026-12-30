@@ -48,8 +48,10 @@ export interface PresetPluginEntry {
   readonly endLine: number;
   /** 条目紧邻下一兄弟条目/容器边界之前的原始结束行（exclusive） */
   readonly rawEndLine: number;
-  /** `group: true` 时的 `config:` 行号与子列表缩进 */
+  /** `group: true` 时的 `config:` 行号、紧凑结束边界（不含后续兄弟属性如 `isolate:`）、是否为行内空数组及子列表缩进 */
   readonly configLine?: number;
+  readonly configEnd?: number;
+  readonly configInlineEmpty?: boolean;
   readonly childListIndent?: number;
   readonly children: readonly PresetPluginEntry[];
 }
@@ -61,13 +63,15 @@ export interface LocatedPresetBlock {
   readonly headIndent: number;
   /** 本预设块紧凑结束行（exclusive，不含后续兄弟条目及注释） */
   readonly end: number;
-  /** 若外层位于 `- insert:` 内，记录该 `- insert:` 容器边界 */
+  /** 若外层位于 `- insert:` 内，记录该 `- insert:` 容器边界与子列表边界（不含同级 `after:`/`before:`） */
   readonly insertHead?: number;
   readonly insertIndent?: number;
   readonly insertEnd?: number;
+  readonly insertListEnd?: number;
   readonly configIndent: number;
   readonly pluginsLine: number;
   readonly pluginsIndent: number;
+  readonly pluginsInlineEmpty?: boolean;
   readonly listIndent: number;
   readonly pluginsEnd: number;
 }
@@ -217,13 +221,27 @@ export function parseYamlScalar(raw: string): string {
   return (commentIdx >= 0 ? s.slice(0, commentIdx) : s).trim();
 }
 
-/** 检测当前行是否开启了一个 YAML 块标量（`|`、`|-`、`>|+` 等），返回该键的缩进值或 -1 */
+/** 检测当前行是否开启了一个 YAML 块标量（`|`、`|-`、`>|+`、`|2-`、`- |-` 等），返回块标量基准缩进或 -1 */
 function blockScalarKeyIndent(line: string): number {
   if (isBlankOrComment(line)) return -1;
-  // 匹配 `key: |-` 或 `- key: |`（排除引号内或普通行内值）
-  const m = /^(\s*)(?:-\s+)?[A-Za-z0-9_.-]+:\s*[|>][+-]?\d*(?:\s+#.*)?$/.exec(line);
-  if (!m) return -1;
-  return m[1]!.length;
+  // `- key: |-`：基准缩进为 key 本身（含 `- ` 前缀长度），避免吞掉同条目兄弟属性（ind = headIndent + 2）
+  const mListKey = /^(\s*)(-\s+)[A-Za-z0-9_.-]+:\s*[|>](?:[+-][1-9]?|[1-9][+-]?)?(?:\s+#.*)?$/.exec(line);
+  if (mListKey) return mListKey[1]!.length + mListKey[2]!.length;
+  // `key: |-` 或裸列表块标量 `- |-`：基准缩进为行首缩进
+  const mPlain = /^(\s*)(?:[A-Za-z0-9_.-]+:|-\s+)\s*[|>](?:[+-][1-9]?|[1-9][+-]?)?(?:\s+#.*)?$/.exec(line);
+  if (mPlain) return mPlain[1]!.length;
+  return -1;
+}
+
+/** 将行内空数组 `plugins: []` / `config: []` 剥离为块序列头 `plugins:` / `config:`（保留缩进与尾注释） */
+function stripInlineEmptyArray(line: string): string {
+  return line.replace(/^(\s*(?:-\s+)?[A-Za-z0-9_.-]+:)\s*\[\s*\](\s*(?:#.*)?)$/, '$1$2');
+}
+
+/** 将空序列头 `plugins:` 改写为合法空数组 `plugins: []`（保留缩进与尾注释） */
+function setInlineEmptyArray(line: string): string {
+  if (/^\s*(?:-\s+)?[A-Za-z0-9_.-]+:\s*\[\s*\](?:\s*#.*)?$/.test(line)) return line;
+  return line.replace(/^(\s*(?:-\s+)?[A-Za-z0-9_.-]+:)(\s*(?:#.*)?)$/, '$1 []$2');
 }
 
 /**
@@ -335,6 +353,7 @@ export function parsePluginEntriesFromLines(
     let disabledLine: number | undefined;
     let configLine: number | undefined;
     let configKeyIndent = -1;
+    let configInlineEmpty = false;
     let innerScalarIndent = -1;
 
     for (let i = head; i < end; i += 1) {
@@ -365,7 +384,8 @@ export function parsePluginEntriesFromLines(
           disabledLine = i;
         } else if (key === 'config') {
           configLine = i;
-          configKeyIndent = ind;
+          configKeyIndent = i === head ? listIndent + 2 : ind;
+          configInlineEmpty = /^\[\s*\](?:\s+#.*)?$/.test(valRaw.trim());
         }
       }
 
@@ -393,23 +413,36 @@ export function parsePluginEntriesFromLines(
 
     let children: PresetPluginEntry[] = [];
     let childListIndent: number | undefined;
+    let configEnd: number | undefined;
     if (group && configLine !== undefined) {
-      // 查找 config: 块结束边界与第一个子 `- ` 项缩进
-      let cfgEnd = end;
-      for (let i = configLine + 1; i < end; i += 1) {
-        const l = lines[i]!;
-        if (isBlankOrComment(l)) continue;
-        const ci = indentOf(l);
-        if (ci <= configKeyIndent) {
-          cfgEnd = i;
-          break;
+      if (configInlineEmpty) {
+        configEnd = configLine + 1;
+      } else {
+        // 查找 config: 块结束边界与第一个子 `- ` 项缩进（支持 0 缩进序列 `config:\n- id:` 并追踪块标量）
+        let cfgEnd = end;
+        let cfgScalar = -1;
+        for (let i = configLine + 1; i < end; i += 1) {
+          const l = lines[i]!;
+          if (cfgScalar >= 0) {
+            if (l.trim() === '' || indentOf(l) > cfgScalar) continue;
+            cfgScalar = -1;
+          }
+          if (isBlankOrComment(l)) continue;
+          const ci = indentOf(l);
+          if (ci < configKeyIndent || (ci === configKeyIndent && !/^\s*-\s+/.test(l))) {
+            cfgEnd = i;
+            break;
+          }
+          if (childListIndent === undefined && /^\s*-\s+/.test(l)) {
+            childListIndent = ci;
+          }
+          const bsi = blockScalarKeyIndent(l);
+          if (bsi >= 0) cfgScalar = bsi;
         }
-        if (childListIndent === undefined && /^\s*-\s+/.test(l)) {
-          childListIndent = ci;
+        configEnd = trimTrailingSiblingComments(lines, configLine, cfgEnd, configKeyIndent);
+        if (childListIndent !== undefined) {
+          children = parsePluginEntriesFromLines(lines, configLine + 1, cfgEnd, childListIndent, path);
         }
-      }
-      if (childListIndent !== undefined) {
-        children = parsePluginEntriesFromLines(lines, configLine + 1, cfgEnd, childListIndent, segId);
       }
     }
 
@@ -426,7 +459,7 @@ export function parsePluginEntriesFromLines(
       startLine: head,
       endLine: end,
       rawEndLine: rawEnd,
-      ...(configLine !== undefined ? { configLine } : {}),
+      ...(configLine !== undefined ? { configLine, configEnd, ...(configInlineEmpty ? { configInlineEmpty: true } : {}) } : {}),
       ...(childListIndent !== undefined ? { childListIndent } : {}),
       children,
     });
@@ -443,16 +476,18 @@ export function parsePresetDocumentEntries(docYaml: string): {
 } {
   const { lines } = splitLinesWithEol(docYaml);
   let listIndent = -1;
+  let firstListLine = 0;
   for (let i = 0; i < lines.length; i += 1) {
     const l = lines[i]!;
     if (isBlankOrComment(l)) continue;
     if (/^\s*-\s+/.test(l)) {
       listIndent = indentOf(l);
+      firstListLine = i;
       break;
     }
   }
   if (listIndent < 0) return { lines, listIndent: 0, entries: [] };
-  const entries = parsePluginEntriesFromLines(lines, 0, lines.length, listIndent);
+  const entries = parsePluginEntriesFromLines(lines, firstListLine, lines.length, listIndent);
   return { lines, listIndent, entries };
 }
 
@@ -483,24 +518,24 @@ export function locatePresetBlockInPatch(lines: readonly string[], presetId: str
     if (bsi >= 0) scalarIndent = bsi;
   }
 
-  // 辅助：检查单个候选条目块 `[head, rawEnd)` 是否对应 `targetId`
+  // 辅助：检查单个候选条目块 `[head, rawEnd)` 是否对应 `targetId`（不依赖首行必须是 `- id:`）
   const inspectCandidate = (
     head: number,
     rawEnd: number,
     headIndent: number,
-    insertMeta?: { head: number; indent: number; end: number },
+    insertMeta?: { head: number; indent: number; end: number; listEnd: number },
   ): LocatedPresetBlock | null => {
     const end = trimTrailingSiblingComments(lines, head, rawEnd, headIndent);
-    const headIdMatch = /^\s*-\s+id:\s*(.*)$/.exec(lines[head]!);
-    const outerId = headIdMatch ? parseYamlScalar(headIdMatch[1]!) : '';
+    let outerId = '';
     let entryName = '';
     let cfgIndent = -1;
     let cfgId = '';
     let pluginsLine = -1;
     let pluginsIndent = -1;
+    let pluginsInlineEmpty = false;
     let innerScalar = -1;
 
-    for (let i = head + 1; i < end; i += 1) {
+    for (let i = head; i < end; i += 1) {
       const line = lines[i]!;
       if (innerScalar >= 0) {
         if (line.trim() === '' || indentOf(line) > innerScalar) continue;
@@ -509,7 +544,18 @@ export function locatePresetBlockInPatch(lines: readonly string[], presetId: str
       if (isBlankOrComment(line)) continue;
       const ind = indentOf(line);
 
-      if (ind === headIndent + 2 && !/^\s*-\s+/.test(line)) {
+      if (i === head) {
+        const hm = /^\s*-\s+([A-Za-z0-9_.-]+):\s*(.*)$/.exec(line);
+        if (hm) {
+          const hk = hm[1]!;
+          const hv = hm[2] ?? '';
+          if (hk === 'id') outerId = parseYamlScalar(hv);
+          else if (hk === 'name') entryName = parseYamlScalar(hv);
+          else if (hk === 'config' && /^\s*(?:#.*)?$/.test(hv)) cfgIndent = headIndent + 2;
+        }
+      } else if (ind === headIndent + 2 && !/^\s*-\s+/.test(line)) {
+        const idm = /^\s*id:\s*(.*)$/.exec(line);
+        if (idm && !outerId) outerId = parseYamlScalar(idm[1]!);
         const nm = /^\s*name:\s*(.*)$/.exec(line);
         if (nm) entryName = parseYamlScalar(nm[1]!);
         const cm = /^(\s*)config:\s*(?:#.*)?$/.exec(line);
@@ -518,10 +564,11 @@ export function locatePresetBlockInPatch(lines: readonly string[], presetId: str
       } else if (cfgIndent >= 0 && ind === cfgIndent + 2 && !/^\s*-\s+/.test(line)) {
         const idm = /^\s*id:\s*(.*)$/.exec(line);
         if (idm) cfgId = parseYamlScalar(idm[1]!);
-        const pm = /^(\s*)plugins:\s*(?:#.*)?$/.exec(line);
+        const pm = /^(\s*)plugins:\s*(\[\s*\])?(?:\s*#.*)?$/.exec(line);
         if (pm) {
           pluginsLine = i;
           pluginsIndent = pm[1]!.length;
+          pluginsInlineEmpty = Boolean(pm[2]);
         }
       }
 
@@ -537,27 +584,33 @@ export function locatePresetBlockInPatch(lines: readonly string[], presetId: str
     let pluginsEnd = end;
     let listIndent = pluginsIndent >= 0 ? pluginsIndent + 2 : headIndent + 6;
     if (pluginsLine >= 0) {
-      let foundListIndent = -1;
-      let pScalar = -1;
-      for (let i = pluginsLine + 1; i < end; i += 1) {
-        const l = lines[i]!;
-        if (pScalar >= 0) {
-          if (l.trim() === '' || indentOf(l) > pScalar) continue;
-          pScalar = -1;
+      if (pluginsInlineEmpty) {
+        pluginsEnd = pluginsLine + 1;
+      } else {
+        let foundListIndent = -1;
+        let pScalar = -1;
+        for (let i = pluginsLine + 1; i < end; i += 1) {
+          const l = lines[i]!;
+          if (pScalar >= 0) {
+            if (l.trim() === '' || indentOf(l) > pScalar) continue;
+            pScalar = -1;
+          }
+          if (isBlankOrComment(l)) continue;
+          const ci = indentOf(l);
+          // 允许与 plugins: 同缩进的 0 缩进合法 YAML 序列（plugins:\n- id:）
+          if (ci < pluginsIndent || (ci === pluginsIndent && !/^\s*-\s+/.test(l))) {
+            pluginsEnd = i;
+            break;
+          }
+          if (foundListIndent < 0 && /^\s*-\s+/.test(l)) {
+            foundListIndent = ci;
+          }
+          const bsi = blockScalarKeyIndent(l);
+          if (bsi >= 0) pScalar = bsi;
         }
-        if (isBlankOrComment(l)) continue;
-        const ci = indentOf(l);
-        if (ci <= pluginsIndent) {
-          pluginsEnd = i;
-          break;
-        }
-        if (foundListIndent < 0 && /^\s*-\s+/.test(l)) {
-          foundListIndent = ci;
-        }
-        const bsi = blockScalarKeyIndent(l);
-        if (bsi >= 0) pScalar = bsi;
+        pluginsEnd = trimTrailingSiblingComments(lines, pluginsLine, pluginsEnd, pluginsIndent);
+        if (foundListIndent >= 0) listIndent = foundListIndent;
       }
-      if (foundListIndent >= 0) listIndent = foundListIndent;
     }
 
     return {
@@ -566,10 +619,18 @@ export function locatePresetBlockInPatch(lines: readonly string[], presetId: str
       head,
       headIndent,
       end,
-      ...(insertMeta ? { insertHead: insertMeta.head, insertIndent: insertMeta.indent, insertEnd: insertMeta.end } : {}),
+      ...(insertMeta
+        ? {
+            insertHead: insertMeta.head,
+            insertIndent: insertMeta.indent,
+            insertEnd: insertMeta.end,
+            insertListEnd: insertMeta.listEnd,
+          }
+        : {}),
       configIndent: cfgIndent >= 0 ? cfgIndent : headIndent + 2,
       pluginsLine,
       pluginsIndent,
+      ...(pluginsInlineEmpty ? { pluginsInlineEmpty: true } : {}),
       listIndent,
       pluginsEnd,
     };
@@ -580,8 +641,10 @@ export function locatePresetBlockInPatch(lines: readonly string[], presetId: str
       const hit = inspectCandidate(tb.head, tb.end, indentOf(lines[tb.head]!));
       if (hit) return hit;
     } else {
-      // 扫描 `- insert:` 内部所有直接子条目
+      // 扫描 `- insert:` 内部所有直接子条目；遇到同级兄弟键（如 `after:`/`before:`）即结束子列表范围
+      const insertIndent = indentOf(lines[tb.head]!);
       let childIndent = -1;
+      let insertListEnd = tb.end;
       const childHeads: number[] = [];
       let sInd = -1;
       for (let i = tb.head + 1; i < tb.end; i += 1) {
@@ -592,6 +655,10 @@ export function locatePresetBlockInPatch(lines: readonly string[], presetId: str
         }
         if (isBlankOrComment(line)) continue;
         const ind = indentOf(line);
+        if (ind <= insertIndent + 2 && !/^\s*-\s+/.test(line)) {
+          insertListEnd = i;
+          break;
+        }
         if (childIndent < 0 && /^\s*-\s+/.test(line)) childIndent = ind;
         if (childIndent >= 0 && ind === childIndent && /^\s*-\s+/.test(line)) {
           childHeads.push(i);
@@ -601,11 +668,12 @@ export function locatePresetBlockInPatch(lines: readonly string[], presetId: str
       }
       for (let ci = 0; ci < childHeads.length; ci += 1) {
         const ch = childHeads[ci]!;
-        const cEnd = ci + 1 < childHeads.length ? childHeads[ci + 1]! : tb.end;
+        const cEnd = ci + 1 < childHeads.length ? childHeads[ci + 1]! : insertListEnd;
         const hit = inspectCandidate(ch, cEnd, childIndent, {
           head: tb.head,
-          indent: indentOf(lines[tb.head]!),
+          indent: insertIndent,
           end: tb.end,
+          listEnd: insertListEnd,
         });
         if (hit) return hit;
       }
@@ -614,15 +682,26 @@ export function locatePresetBlockInPatch(lines: readonly string[], presetId: str
   return null;
 }
 
-/** 列出 `cordis.patch.yml` 中所有自定义预设的 `config.id` 集合 */
+/** 列出 `cordis.patch.yml` 中所有自定义预设的 `config.id` 集合（不依赖 YAML 键顺序） */
 export function listPatchPresetIds(rawPatch: string): Set<string> {
   const out = new Set<string>();
   if (!rawPatch) return out;
   const { lines } = splitLinesWithEol(rawPatch);
   let scalarIndent = -1;
-  let inPreset = false;
-  let presetHeadIndent = -1;
+  let itemHeadIndent = -1;
+  let itemName = '';
   let cfgIndent = -1;
+  let cfgId = '';
+
+  const flush = (): void => {
+    if (itemName === '@deepseek-ai/dsh-agent-preset' && cfgId) {
+      out.add(cfgId);
+    }
+    itemHeadIndent = -1;
+    itemName = '';
+    cfgIndent = -1;
+    cfgId = '';
+  };
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]!;
@@ -632,36 +711,37 @@ export function listPatchPresetIds(rawPatch: string): Set<string> {
     }
     if (isBlankOrComment(line)) continue;
     const ind = indentOf(line);
-    if (inPreset && ind <= presetHeadIndent) {
-      inPreset = false;
-      presetHeadIndent = -1;
-      cfgIndent = -1;
+
+    if (itemHeadIndent >= 0 && ind <= itemHeadIndent) {
+      flush();
     }
-    if (/^\s*-\s+id:\s*/.test(line) && ind <= 4) {
-      inPreset = false;
-      presetHeadIndent = ind;
-      cfgIndent = -1;
-    } else if (presetHeadIndent >= 0 && ind === presetHeadIndent + 2) {
+    if (ind <= 4 && /^\s*-\s+(?!insert:\s*(?:#.*)?$)/.test(line)) {
+      if (itemHeadIndent >= 0) flush();
+      itemHeadIndent = ind;
+      // 兼容首行直接写 `- name: '@deepseek-ai/dsh-agent-preset'` 或 `- config:`
+      const headNm = /^\s*-\s+name:\s*(.*)$/.exec(line);
+      if (headNm) itemName = parseYamlScalar(headNm[1]!);
+      const headCm = /^(\s*)-\s+config:\s*(?:#.*)?$/.exec(line);
+      if (headCm) cfgIndent = headCm[1]!.length + 2;
+    } else if (itemHeadIndent >= 0 && ind === itemHeadIndent + 2 && !/^\s*-\s+/.test(line)) {
       const nm = /^\s*name:\s*(.*)$/.exec(line);
-      if (nm && parseYamlScalar(nm[1]!) === '@deepseek-ai/dsh-agent-preset') {
-        inPreset = true;
-      }
+      if (nm) itemName = parseYamlScalar(nm[1]!);
       const cm = /^(\s*)config:\s*(?:#.*)?$/.exec(line);
-      if (cm && inPreset) cfgIndent = cm[1]!.length;
-    } else if (inPreset && cfgIndent >= 0 && ind === cfgIndent + 2) {
+      if (cm) cfgIndent = cm[1]!.length;
+      else cfgIndent = -1;
+    } else if (itemHeadIndent >= 0 && cfgIndent >= 0 && ind === cfgIndent + 2 && !/^\s*-\s+/.test(line)) {
       const idm = /^\s*id:\s*(.*)$/.exec(line);
-      if (idm) {
-        const pid = parseYamlScalar(idm[1]!);
-        if (pid) out.add(pid);
-      }
+      if (idm) cfgId = parseYamlScalar(idm[1]!);
     }
+
     const bsi = blockScalarKeyIndent(line);
     if (bsi >= 0) scalarIndent = bsi;
   }
+  flush();
   return out;
 }
 
-/** 校验 patch 写盘前后结构完整性：确保除 `allowedRemovedOuterIds` 外没有丢失任何既有外层 `- id:` 条目 */
+/** 校验 patch 写盘前后结构完整性：确保除 `allowedRemovedOuterIds` 外没有丢失任何既有外层条目（兼容任意键顺序） */
 export function validatePatchIntegrity(
   before: string,
   after: string,
@@ -671,6 +751,7 @@ export function validatePatchIntegrity(
     const ids = new Set<string>();
     const { lines } = splitLinesWithEol(txt);
     let scalarIndent = -1;
+    let itemHeadIndent = -1;
     for (const line of lines) {
       if (scalarIndent >= 0) {
         if (line.trim() === '' || indentOf(line) > scalarIndent) continue;
@@ -678,8 +759,18 @@ export function validatePatchIntegrity(
       }
       if (isBlankOrComment(line)) continue;
       const ind = indentOf(line);
-      if (ind <= 4) {
+      if (itemHeadIndent >= 0 && ind <= itemHeadIndent) {
+        itemHeadIndent = -1;
+      }
+      if (ind <= 4 && /^\s*-\s+(?!insert:\s*(?:#.*)?$)/.test(line)) {
+        itemHeadIndent = ind;
         const m = /^\s*-\s+id:\s*(.*)$/.exec(line);
+        if (m) {
+          const id = parseYamlScalar(m[1]!);
+          if (id) ids.add(id);
+        }
+      } else if (itemHeadIndent >= 0 && ind === itemHeadIndent + 2 && !/^\s*-\s+/.test(line)) {
+        const m = /^\s*id:\s*(.*)$/.exec(line);
         if (m) {
           const id = parseYamlScalar(m[1]!);
           if (id) ids.add(id);
@@ -697,7 +788,7 @@ export function validatePatchIntegrity(
   }
   const beforeIds = collectOuterIds(before);
   const afterIds = collectOuterIds(a);
-  if (afterIds.size > 0 && !/^\s*-\s*(?:id:|insert:)/m.test(a)) {
+  if (afterIds.size > 0 && !/^\s*-\s+/m.test(a)) {
     return { ok: false, reason: '新内容不是合法的顶层 YAML 数组' };
   }
   const lost = [...beforeIds].filter((id) => !afterIds.has(id) && !allowedRemovedOuterIds.has(id));
@@ -719,13 +810,27 @@ function reindentLines(rawLines: readonly string[], fromIndent: number, targetIn
   });
 }
 
-/** 将 `PresetPluginEntry[]` 拍平（含分组外壳及其子项） */
+/** 判断单条条目是否为 persona 人设条目 */
+function isPersonaEntry(entry: PresetPluginEntry): boolean {
+  return !entry.group && (entry.id === 'persona' || entry.name === '@deepseek-ai/dsh-persona');
+}
+
+/** 递归判断条目自身或其子孙是否包含 persona（保护整棵人设子树不被误删/误停用） */
+function containsPersonaEntry(entry: PresetPluginEntry): boolean {
+  if (isPersonaEntry(entry)) return true;
+  return entry.children.some((c) => containsPersonaEntry(c));
+}
+
+/** 递归收集所有条目（含任意层嵌套分组外壳及其子项） */
 function flattenEntries(entries: readonly PresetPluginEntry[]): PresetPluginEntry[] {
   const out: PresetPluginEntry[] = [];
-  for (const e of entries) {
-    out.push(e);
-    for (const c of e.children) out.push(c);
-  }
+  const walk = (list: readonly PresetPluginEntry[]): void => {
+    for (const e of list) {
+      out.push(e);
+      if (e.children.length > 0) walk(e.children);
+    }
+  };
+  walk(entries);
   return out;
 }
 
@@ -840,6 +945,7 @@ export function buildPresetInspectionView(params: {
       status = 'active';
     }
 
+    const protectsPersona = containsPersonaEntry(entry);
     rows.push({
       path: entry.path,
       id: entry.id || entry.path,
@@ -853,8 +959,8 @@ export function buildPresetInspectionView(params: {
       status,
       ...(error ? { error } : {}),
       ...(inv?.fiberState !== undefined ? { fiberState: inv.fiberState } : {}),
-      canToggle: editable && !isPersona,
-      canDelete: editable && !isPersona,
+      canToggle: editable && !protectsPersona,
+      canDelete: editable && !protectsPersona,
     });
 
     const childParentDisabled = parentDisabled || entry.disabledState === 'disabled';
@@ -898,6 +1004,14 @@ export function buildPresetInspectionView(params: {
   };
 }
 
+/** 精确 path 优先查找目标条目；仅当目标不含 `/` 且未命中任何精确 path 时回退按 id 匹配 */
+function resolveTargetEntries(flat: readonly PresetPluginEntry[], target: string): PresetPluginEntry[] {
+  const exact = flat.filter((e) => e.path === target);
+  if (exact.length > 0) return exact;
+  if (target.includes('/')) return [];
+  return flat.filter((e) => Boolean(e.id) && e.id === target);
+}
+
 /** 精确切换指定工具/分组的 `disabled` 状态（`disable=true` 写入 `disabled: true`；`disable=false` 移除 `disabled:` 行） */
 export function togglePresetPluginInPatch(
   rawPatch: string,
@@ -911,14 +1025,15 @@ export function togglePresetPluginInPatch(
   if (blk.pluginsLine < 0) return { ok: false, error: `预设 ${presetId} 缺少 plugins 段落` };
 
   const entries = parsePluginEntriesFromLines(lines, blk.pluginsLine + 1, blk.pluginsEnd, blk.listIndent);
-  const target = flattenEntries(entries).find((e) => e.path === targetPath || e.id === targetPath);
+  const target = resolveTargetEntries(flattenEntries(entries), targetPath)[0];
   if (!target) return { ok: false, error: `在预设 ${presetId} 中找不到条目 ${targetPath}` };
-  if (!target.group && (target.id === 'persona' || target.name === '@deepseek-ai/dsh-persona')) {
-    return { ok: false, error: '为保护人设正文，不允许停用 persona 条目' };
+  if (containsPersonaEntry(target)) {
+    return { ok: false, error: '为保护人设正文，不允许停用 persona 条目或其所在分组' };
   }
 
   const nextLines = lines.slice();
   const nextEols = eols.slice();
+  const itemPad = ' '.repeat(target.indent);
   const propPad = ' '.repeat(target.indent + 2);
 
   if (disable) {
@@ -926,18 +1041,37 @@ export function togglePresetPluginInPatch(
       if (target.disabledState === 'disabled') {
         return { ok: true, nextText: rawPatch, changed: false };
       }
-      nextLines[target.disabledLine] = `${propPad}disabled: true`;
+      // 若 disabled 位于列表项首行（`- disabled: false`），必须保留 `- ` 列表标记
+      nextLines[target.disabledLine] = target.disabledLine === target.startLine
+        ? `${itemPad}- disabled: true`
+        : `${propPad}disabled: true`;
     } else {
-      // 插在 name: 行之后（找不到则插在条目首行之后）
+      // 插在 name: 行之后（跳过块标量正文；若首行开启块标量则插在块标量结束之后）
       let insertAfter = target.startLine;
+      let scalarInd = -1;
       for (let i = target.startLine; i < target.endLine; i += 1) {
-        if (i === target.startLine && /^\s*-\s+name:/.test(nextLines[i]!)) {
+        const l = nextLines[i]!;
+        if (scalarInd >= 0) {
+          if (l.trim() === '' || indentOf(l) > scalarInd) continue;
+          scalarInd = -1;
+        }
+        if (i === target.startLine && /^\s*-\s+name:/.test(l)) {
           insertAfter = i;
           break;
         }
-        if (i > target.startLine && indentOf(nextLines[i]!) === target.indent + 2 && /^\s*name:/.test(nextLines[i]!)) {
+        if (i > target.startLine && indentOf(l) === target.indent + 2 && /^\s*name:/.test(l)) {
           insertAfter = i;
           break;
+        }
+        const bsi = blockScalarKeyIndent(l);
+        if (bsi >= 0) scalarInd = bsi;
+      }
+      const afterBsi = blockScalarKeyIndent(nextLines[insertAfter]!);
+      if (afterBsi >= 0) {
+        for (let j = insertAfter + 1; j < target.endLine; j += 1) {
+          const jl = nextLines[j]!;
+          if (jl.trim() === '' || indentOf(jl) > afterBsi) insertAfter = j;
+          else break;
         }
       }
       const lineEol = nextEols[insertAfter] ?? defaultEol;
@@ -948,8 +1082,29 @@ export function togglePresetPluginInPatch(
     if (target.disabledLine === undefined) {
       return { ok: true, nextText: rawPatch, changed: false };
     }
-    nextLines.splice(target.disabledLine, 1);
-    nextEols.splice(target.disabledLine, 1);
+    if (target.disabledLine === target.startLine) {
+      // 首行是 `- disabled: ...`：找到下一条直接属性行继承 `- ` 列表标记，避免破坏数组结构
+      let nextPropIdx = -1;
+      for (let i = target.startLine + 1; i < target.endLine; i += 1) {
+        const l = nextLines[i]!;
+        if (isBlankOrComment(l)) continue;
+        if (indentOf(l) === target.indent + 2) {
+          nextPropIdx = i;
+          break;
+        }
+      }
+      if (nextPropIdx >= 0) {
+        nextLines[nextPropIdx] = `${itemPad}- ${nextLines[nextPropIdx]!.trimStart()}`;
+        nextLines.splice(target.disabledLine, 1);
+        nextEols.splice(target.disabledLine, 1);
+      } else {
+        // 极端单键条目 `- disabled: true`：改写为 `- disabled: false` 保持数组合法
+        nextLines[target.disabledLine] = `${itemPad}- disabled: false`;
+      }
+    } else {
+      nextLines.splice(target.disabledLine, 1);
+      nextEols.splice(target.disabledLine, 1);
+    }
   }
 
   const nextText = joinLinesWithEol(nextLines, nextEols);
@@ -965,8 +1120,8 @@ export function deletePresetPluginsInPatch(
   targetPaths: readonly string[],
   opts?: { allowPersona?: boolean },
 ): PatchEditResult {
-  const want = new Set(targetPaths.map((s) => String(s ?? '').trim()).filter(Boolean));
-  if (want.size === 0) return { ok: false, error: '未指定要删除的工具条目' };
+  const wantList = targetPaths.map((s) => String(s ?? '').trim()).filter(Boolean);
+  if (wantList.length === 0) return { ok: false, error: '未指定要删除的工具条目' };
 
   const { lines, eols } = splitLinesWithEol(rawPatch);
   const blk = locatePresetBlockInPatch(lines, presetId);
@@ -974,39 +1129,48 @@ export function deletePresetPluginsInPatch(
   if (blk.pluginsLine < 0) return { ok: false, error: `预设 ${presetId} 缺少 plugins 段落` };
 
   const entries = parsePluginEntriesFromLines(lines, blk.pluginsLine + 1, blk.pluginsEnd, blk.listIndent);
+  const flatEntries = flattenEntries(entries);
+  // 精确 path 优先解析目标集合，防止顶层 `foo` 与分组内 `g1/foo` 同名时误删子项
+  const matchedPaths = new Set<string>();
+  for (const t of wantList) {
+    for (const hit of resolveTargetEntries(flatEntries, t)) {
+      matchedPaths.add(hit.path);
+    }
+  }
   const allowPersona = opts?.allowPersona === true;
 
   const toDelete: PresetPluginEntry[] = [];
   const removedPaths: string[] = [];
 
-  for (const e of entries) {
-    const matchTop = want.has(e.path) || (e.id && want.has(e.id));
-    if (matchTop) {
-      const isPersona = !e.group && (e.id === 'persona' || e.name === '@deepseek-ai/dsh-persona');
-      if (isPersona && !allowPersona) {
-        return { ok: false, error: '为保护人设正文，默认禁止删除 persona 条目' };
+  const collectDeletes = (list: readonly PresetPluginEntry[]): { blocked?: string; allRemoved: boolean } => {
+    let removedHere = 0;
+    for (const e of list) {
+      if (matchedPaths.has(e.path)) {
+        if (!allowPersona && containsPersonaEntry(e)) {
+          return { blocked: '为保护人设正文，默认禁止删除 persona 条目或包含 persona 的分组', allRemoved: false };
+        }
+        toDelete.push(e);
+        removedPaths.push(e.path);
+        removedHere += 1;
+        continue;
       }
-      toDelete.push(e);
-      removedPaths.push(e.path);
-      continue;
-    }
-    if (e.group && e.children.length > 0) {
-      const matchedChildren = e.children.filter((c) => want.has(c.path) || (c.id && want.has(c.id)));
-      if (matchedChildren.length > 0) {
-        if (matchedChildren.length === e.children.length) {
-          // 组内全部子项均被删除 → 连同空分组外壳一并清理
+      if (e.group && e.children.length > 0) {
+        const beforeLen = toDelete.length;
+        const sub = collectDeletes(e.children);
+        if (sub.blocked) return sub;
+        if (sub.allRemoved) {
+          // 组内全部子项均被删除 → 撤回零散子项并连同空分组外壳一并清理
+          toDelete.splice(beforeLen);
           toDelete.push(e);
-          removedPaths.push(...matchedChildren.map((c) => c.path));
-        } else {
-          for (const c of matchedChildren) {
-            toDelete.push(c);
-            removedPaths.push(c.path);
-          }
+          removedHere += 1;
         }
       }
     }
-  }
+    return { allRemoved: list.length > 0 && removedHere === list.length };
+  };
 
+  const scan = collectDeletes(entries);
+  if (scan.blocked) return { ok: false, error: scan.blocked };
   if (toDelete.length === 0) {
     return { ok: false, error: '在预设中未匹配到要删除的工具条目' };
   }
@@ -1019,6 +1183,10 @@ export function deletePresetPluginsInPatch(
     const count = item.endLine - item.startLine;
     nextLines.splice(item.startLine, count);
     nextEols.splice(item.startLine, count);
+  }
+  // 若顶层插件已全部删空，将 `plugins:` 改写为合法空数组 `plugins: []`（避免 YAML 解析为 null）
+  if (scan.allRemoved && blk.pluginsLine >= 0 && blk.pluginsLine < nextLines.length) {
+    nextLines[blk.pluginsLine] = setInlineEmptyArray(nextLines[blk.pluginsLine]!);
   }
 
   const nextText = joinLinesWithEol(nextLines, nextEols);
@@ -1047,35 +1215,46 @@ export function addPresetPluginsFromDocInPatch(
   if (blk.pluginsLine < 0) return { ok: false, error: `预设 ${targetPresetId} 缺少 plugins 段落` };
 
   const targetEntries = parsePluginEntriesFromLines(lines, blk.pluginsLine + 1, blk.pluginsEnd, blk.listIndent);
+  const targetAll = flattenEntries(targetEntries);
   const existingPaths = new Set<string>();
   const existingIds = new Set<string>();
-  const targetGroupsById = new Map<string, PresetPluginEntry>();
-  for (const e of targetEntries) {
+  const targetGroupsByPath = new Map<string, PresetPluginEntry>();
+  for (const e of targetAll) {
     existingPaths.add(e.path);
     if (e.id) existingIds.add(e.id);
-    if (e.group && e.id) targetGroupsById.set(e.id, e);
-    for (const c of e.children) {
-      existingPaths.add(c.path);
-      if (c.id) existingIds.add(c.id);
+    if (e.group) {
+      targetGroupsByPath.set(e.path, e);
+      if (e.id && !targetGroupsByPath.has(e.id)) targetGroupsByPath.set(e.id, e);
     }
   }
 
   const src = parsePresetDocumentEntries(sourceDocYaml);
   const srcAll = flattenEntries(src.entries);
-  const srcGroupById = new Map<string, PresetPluginEntry>();
-  for (const e of src.entries) {
-    if (e.group && e.id) srcGroupById.set(e.id, e);
+  const srcGroupByPath = new Map<string, PresetPluginEntry>();
+  for (const e of srcAll) {
+    if (e.group) {
+      srcGroupByPath.set(e.path, e);
+      if (e.id && !srcGroupByPath.has(e.id)) srcGroupByPath.set(e.id, e);
+    }
   }
 
   const addedPaths: string[] = [];
   const skippedPaths: string[] = [];
   const topBlocksToAppend: string[][] = [];
-  const groupInserts = new Map<string, string[][]>(); // targetGroupId -> child line blocks
-  const newGroupShells = new Map<string, PresetPluginEntry[]>(); // srcGroupId -> selected children
+  const groupInserts = new Map<string, { group: PresetPluginEntry; blocks: string[][] }>();
+  const newGroupShells = new Map<string, { group: PresetPluginEntry; children: PresetPluginEntry[] }>();
 
-  const wantSet = new Set(wantList);
+  // 预判定哪些父分组「本次实际会被整体添加」（目标已存在的父分组不会拦截其新子项）
+  const willAddGroupPaths = new Set<string>();
   for (const p of wantList) {
-    const found = srcAll.find((e) => e.path === p || (e.id && e.id === p));
+    const found = resolveTargetEntries(srcAll, p)[0];
+    if (found && found.group && !existingPaths.has(found.path) && !(found.id && existingIds.has(found.id))) {
+      willAddGroupPaths.add(found.path);
+    }
+  }
+
+  for (const p of wantList) {
+    const found = resolveTargetEntries(srcAll, p)[0];
     if (!found) {
       skippedPaths.push(p);
       continue;
@@ -1084,8 +1263,8 @@ export function addPresetPluginsFromDocInPatch(
       skippedPaths.push(found.path);
       continue;
     }
-    // 若用户同时勾选了父分组和其子项，以父分组整体为准避免重复
-    if (found.parentGroupId && wantSet.has(found.parentGroupId)) {
+    // 仅当父分组本次实际被整体添加时，跳过其重复子项
+    if (found.parentGroupId && willAddGroupPaths.has(found.parentGroupId)) {
       continue;
     }
 
@@ -1095,69 +1274,88 @@ export function addPresetPluginsFromDocInPatch(
       addedPaths.push(found.path);
       existingPaths.add(found.path);
       if (found.id) existingIds.add(found.id);
-      for (const c of found.children) {
+      for (const c of flattenEntries(found.children)) {
         existingPaths.add(c.path);
         if (c.id) existingIds.add(c.id);
       }
     } else {
-      const tGroup = targetGroupsById.get(found.parentGroupId);
+      const tGroup = targetGroupsByPath.get(found.parentGroupId);
       if (tGroup && tGroup.configLine !== undefined) {
         const dstIndent = tGroup.childListIndent ?? (tGroup.indent + 4);
         const slice = src.lines.slice(found.startLine, found.endLine);
-        const arr = groupInserts.get(found.parentGroupId) ?? [];
-        arr.push(reindentLines(slice, found.indent, dstIndent));
-        groupInserts.set(found.parentGroupId, arr);
+        const slot = groupInserts.get(tGroup.path) ?? { group: tGroup, blocks: [] };
+        slot.blocks.push(reindentLines(slice, found.indent, dstIndent));
+        groupInserts.set(tGroup.path, slot);
+        addedPaths.push(found.path);
+        existingPaths.add(found.path);
+        if (found.id) existingIds.add(found.id);
       } else {
-        const arr = newGroupShells.get(found.parentGroupId) ?? [];
-        arr.push(found);
-        newGroupShells.set(found.parentGroupId, arr);
+        const srcGroup = srcGroupByPath.get(found.parentGroupId);
+        if (!srcGroup || srcGroup.configLine === undefined) {
+          skippedPaths.push(found.path);
+          continue;
+        }
+        const slot = newGroupShells.get(srcGroup.path) ?? { group: srcGroup, children: [] };
+        slot.children.push(found);
+        newGroupShells.set(srcGroup.path, slot);
+        addedPaths.push(found.path);
+        existingPaths.add(found.path);
+        if (found.id) existingIds.add(found.id);
       }
-      addedPaths.push(found.path);
-      existingPaths.add(found.path);
-      if (found.id) existingIds.add(found.id);
     }
   }
 
-  // 为目标不存在的分组构造最小分组外壳（保留原分组的 isolate / group / name）
-  for (const [gid, children] of newGroupShells.entries()) {
-    const srcGroup = srcGroupById.get(gid);
-    if (!srcGroup || srcGroup.configLine === undefined) continue;
-    const headerLines = src.lines.slice(srcGroup.startLine, srcGroup.configLine + 1);
-    const reindentedHeader = reindentLines(headerLines, srcGroup.indent, blk.listIndent);
-    const childDstIndent = blk.listIndent + 4;
-    const combined = [...reindentedHeader];
-    for (const c of children) {
-      const cSlice = src.lines.slice(c.startLine, c.endLine);
-      combined.push(...reindentLines(cSlice, c.indent, childDstIndent));
-    }
-    topBlocksToAppend.push(combined);
+  // 为目标不存在的分组构造最小分组外壳（保留原分组的 isolate / group / name 及 config 后的尾随属性）
+  for (const { group: srcGroup, children } of newGroupShells.values()) {
+    topBlocksToAppend.push(buildMinimalGroupBlock(src.lines, srcGroup, children, blk.listIndent));
   }
 
   if (addedPaths.length === 0) {
     return { ok: true, nextText: rawPatch, changed: false, addedPaths, skippedPaths };
   }
 
-  // 构造按行号倒序的插入操作，避免索引偏移
-  const insertions: Array<{ at: number; lines: string[] }> = [];
-  for (const [gid, childBlocks] of groupInserts.entries()) {
-    const tGroup = targetGroupsById.get(gid)!;
-    const flat: string[] = [];
-    for (const b of childBlocks) flat.push(...b);
-    insertions.push({ at: tGroup.endLine, lines: flat });
+  // 构造插入操作：同位置（如末项恰好是分组且同时添加该分组子项与顶层工具）合并为「分组子项在前、顶层工具在后」
+  const byPos = new Map<number, { groupLines: string[]; topLines: string[] }>();
+  const ensurePos = (at: number) => {
+    let slot = byPos.get(at);
+    if (!slot) {
+      slot = { groupLines: [], topLines: [] };
+      byPos.set(at, slot);
+    }
+    return slot;
+  };
+  const inlineEmptyConfigLinesToStrip = new Set<number>();
+  for (const { group: tGroup, blocks } of groupInserts.values()) {
+    if (tGroup.configInlineEmpty && tGroup.configLine !== undefined) {
+      inlineEmptyConfigLinesToStrip.add(tGroup.configLine);
+    }
+    // 插入分组的 configEnd 边界（而非整个分组的 endLine，防插入到尾随 isolate 等兄弟属性之后）
+    const groupInsertAt = tGroup.configEnd ?? tGroup.endLine;
+    const slot = ensurePos(groupInsertAt);
+    for (const b of blocks) slot.groupLines.push(...b);
   }
   if (topBlocksToAppend.length > 0) {
     // 插在 plugins 块最后一个条目之后（紧跟紧凑末尾）
     const insertAt = targetEntries.length > 0
       ? targetEntries[targetEntries.length - 1]!.endLine
       : blk.pluginsLine + 1;
-    const flat: string[] = [];
-    for (const b of topBlocksToAppend) flat.push(...b);
-    insertions.push({ at: insertAt, lines: flat });
+    const slot = ensurePos(insertAt);
+    for (const b of topBlocksToAppend) slot.topLines.push(...b);
   }
 
-  insertions.sort((a, b) => b.at - a.at);
   const nextLines = lines.slice();
   const nextEols = eols.slice();
+  // 在插入子项前剥离行内空数组 `[]`，确保生成合法块序列 YAML
+  if (blk.pluginsInlineEmpty && topBlocksToAppend.length > 0) {
+    nextLines[blk.pluginsLine] = stripInlineEmptyArray(nextLines[blk.pluginsLine]!);
+  }
+  for (const cfgLine of inlineEmptyConfigLinesToStrip) {
+    nextLines[cfgLine] = stripInlineEmptyArray(nextLines[cfgLine]!);
+  }
+
+  const insertions = [...byPos.entries()]
+    .map(([at, slot]) => ({ at, lines: [...slot.groupLines, ...slot.topLines] }))
+    .sort((a, b) => b.at - a.at);
   for (const ins of insertions) {
     while (nextEols.length < ins.at) nextEols.push(defaultEol);
     const eol = nextEols[Math.max(0, ins.at - 1)] ?? defaultEol;
@@ -1169,24 +1367,55 @@ export function addPresetPluginsFromDocInPatch(
   const nextText = joinLinesWithEol(nextLines, nextEols);
   const guard = validatePatchIntegrity(rawPatch, nextText);
   if (!guard.ok) return { ok: false, error: `写盘守卫拒绝：${guard.reason}` };
-  return { ok: true, nextText, changed: true, addedPaths, skippedPaths };
+  return { ok: true, nextText, changed: nextText !== rawPatch, addedPaths, skippedPaths };
 }
 
-/** 判断条目是否为非官方第三方自定义插件（用于同步官方工具集时可选保留） */
-function isCustomThirdPartyEntry(entry: PresetPluginEntry): boolean {
-  if (entry.group) {
-    return entry.children.length > 0 && entry.children.every((c) => isCustomThirdPartyEntry(c));
-  }
-  if (entry.id === 'persona' || entry.name === '@deepseek-ai/dsh-persona') return false;
+/** 判断单个叶子条目是否为非官方第三方自定义插件（用于同步官方工具集时按叶子条目精确保留） */
+function isCustomThirdPartyLeaf(entry: PresetPluginEntry): boolean {
+  if (entry.group) return false;
+  if (isPersonaEntry(entry)) return false;
   if (!entry.name) return false;
   return !entry.name.startsWith('@deepseek-ai/') && entry.name !== 'cordis:group';
 }
 
+/** 用原始分组外壳包裹指定子条目（保留分组属性与 config 后的尾随属性如 isolate，并剥离行内 `config: []`） */
+function buildMinimalGroupBlock(
+  srcLines: readonly string[],
+  groupEntry: PresetPluginEntry,
+  keptChildren: readonly PresetPluginEntry[],
+  targetGroupIndent: number,
+): string[] {
+  if (groupEntry.configLine === undefined) {
+    return reindentLines(srcLines.slice(groupEntry.startLine, groupEntry.endLine), groupEntry.indent, targetGroupIndent);
+  }
+  const header = reindentLines(
+    srcLines.slice(groupEntry.startLine, groupEntry.configLine + 1),
+    groupEntry.indent,
+    targetGroupIndent,
+  );
+  if (keptChildren.length > 0 && header.length > 0) {
+    header[header.length - 1] = stripInlineEmptyArray(header[header.length - 1]!);
+  }
+  const childTargetIndent = targetGroupIndent + 4;
+  const out = [...header];
+  for (const c of keptChildren) {
+    out.push(...reindentLines(srcLines.slice(c.startLine, c.endLine), c.indent, childTargetIndent));
+  }
+  if (groupEntry.configEnd !== undefined && groupEntry.configEnd < groupEntry.endLine) {
+    out.push(...reindentLines(
+      srcLines.slice(groupEntry.configEnd, groupEntry.endLine),
+      groupEntry.indent,
+      targetGroupIndent,
+    ));
+  }
+  return out;
+}
+
 /**
  * 一键将目标自定义预设的工具集同步为当前 DSH 版本某个官方模式的工具集：
- * - 100% 保留目标预设的 `id` / `name` / `description` 与原有 `persona` 人设正文块；
- * - 可选 `keepCustomPlugins`（默认 `true`）保留非 `@deepseek-ai/*` 第三方自定义插件；
- * - 支持 `dryRun: true` 仅返回精确 Diff 预览不写盘。
+ * - 100% 保留目标预设的 `id` / `name` / `description` 与原有 `persona` 人设正文块（支持顶层及分组内 persona）；
+ * - 可选 `keepCustomPlugins`（默认 `true`）按叶子条目递归保留非 `@deepseek-ai/*` 第三方自定义插件（混合分组也会拆分保留其第三方叶子与分组配置）；
+ * - 支持 `dryRun: true` 复用正式生成结果计算精确 `changed` 与 Diff 预览，仅跳过写盘。
  */
 export function syncPresetToolsWithDocInPatch(
   rawPatch: string,
@@ -1206,38 +1435,67 @@ export function syncPresetToolsWithDocInPatch(
   const off = parsePresetDocumentEntries(officialDocYaml);
   if (off.entries.length === 0) return { ok: false, error: '官方预设文档中未解析到任何插件条目' };
 
-  const curPersona = curEntries.find((e) => !e.group && (e.id === 'persona' || e.name === '@deepseek-ai/dsh-persona'));
-  const offFlatLeaf = flattenEntries(off.entries).filter((e) => !e.group);
-  const curFlatLeaf = flattenEntries(curEntries).filter((e) => !e.group);
+  const curFlat = flattenEntries(curEntries);
+  const curFlatLeaf = curFlat.filter((e) => !e.group);
+  const offFlat = flattenEntries(off.entries);
+  const offFlatLeaf = offFlat.filter((e) => !e.group);
+
+  // 递归查找原预设中的 persona（支持顶层或分组内）
+  const curPersona = curFlatLeaf.find((e) => isPersonaEntry(e));
+  const curPersonaParentGroup = curPersona?.parentGroupId
+    ? curEntries.find((e) => e.group && (e.id === curPersona.parentGroupId || e.path === curPersona.parentGroupId))
+    : undefined;
 
   const offIds = new Set(offFlatLeaf.map((e) => e.id).filter(Boolean));
   const offPaths = new Set(offFlatLeaf.map((e) => e.path));
   const curIds = new Set(curFlatLeaf.map((e) => e.id).filter(Boolean));
   const curPaths = new Set(curFlatLeaf.map((e) => e.path));
 
-  const customToKeep: PresetPluginEntry[] = keepCustomPlugins
-    ? curEntries.filter((e) => isCustomThirdPartyEntry(e) && !offPaths.has(e.path) && !(e.id && offIds.has(e.id)))
-    : [];
-  const customKeptPaths = new Set(flattenEntries(customToKeep).map((e) => e.path));
+  // 按叶子条目递归筛选需要保留的第三方插件（支持顶层与混合分组内叶子）
+  const keptTopCustomLeaves: PresetPluginEntry[] = [];
+  const keptGroupCustomLeaves = new Map<string, { group: PresetPluginEntry; children: PresetPluginEntry[] }>();
+  const customKeptPaths = new Set<string>();
+
+  if (keepCustomPlugins) {
+    for (const e of curEntries) {
+      if (!e.group) {
+        if (isCustomThirdPartyLeaf(e) && !offPaths.has(e.path) && !(e.id && offIds.has(e.id))) {
+          keptTopCustomLeaves.push(e);
+          customKeptPaths.add(e.path);
+        }
+      } else {
+        const customChildren = flattenEntries(e.children).filter(
+          (c) => isCustomThirdPartyLeaf(c) && !offPaths.has(c.path) && !(c.id && offIds.has(c.id)),
+        );
+        if (customChildren.length > 0) {
+          const gid = e.id || e.path;
+          keptGroupCustomLeaves.set(gid, { group: e, children: customChildren });
+          for (const c of customChildren) customKeptPaths.add(c.path);
+        }
+      }
+    }
+  }
 
   const added = offFlatLeaf
-    .filter((e) => e.id !== 'persona' && e.name !== '@deepseek-ai/dsh-persona')
+    .filter((e) => !isPersonaEntry(e))
     .filter((e) => !curPaths.has(e.path) && !(e.id && curIds.has(e.id)))
     .map((e) => ({ path: e.path, id: e.id || e.path, moduleName: e.name }));
 
   const removed = curFlatLeaf
-    .filter((e) => e.id !== 'persona' && e.name !== '@deepseek-ai/dsh-persona')
+    .filter((e) => !isPersonaEntry(e))
     .filter((e) => !customKeptPaths.has(e.path) && !offPaths.has(e.path) && !(e.id && offIds.has(e.id)))
     .map((e) => ({ path: e.path, id: e.id || e.path, moduleName: e.name }));
 
   const kept = offFlatLeaf
-    .filter((e) => e.id !== 'persona' && e.name !== '@deepseek-ai/dsh-persona')
+    .filter((e) => !isPersonaEntry(e))
     .filter((e) => curPaths.has(e.path) || (e.id && curIds.has(e.id)))
     .map((e) => ({ path: e.path, id: e.id || e.path, moduleName: e.name }));
 
-  const keptCustom = flattenEntries(customToKeep)
-    .filter((e) => !e.group)
-    .map((e) => ({ path: e.path, id: e.id || e.path, moduleName: e.name }));
+  const keptCustomList: PresetPluginEntry[] = [
+    ...keptTopCustomLeaves,
+    ...[...keptGroupCustomLeaves.values()].flatMap((g) => g.children),
+  ];
+  const keptCustom = keptCustomList.map((e) => ({ path: e.path, id: e.id || e.path, moduleName: e.name }));
 
   const diff: SyncOfficialDiff = {
     added,
@@ -1247,32 +1505,87 @@ export function syncPresetToolsWithDocInPatch(
     personaPreserved: Boolean(curPersona),
   };
 
-  if (dryRun) {
-    return { ok: true, changed: added.length > 0 || removed.length > 0, diff };
-  }
-
-  // 组装新的 plugins 块正文（精确保留原 persona 行与自定义插件行）
+  // 组装新的 plugins 块正文（无论 dryRun 与否都走同一套生成逻辑，确保 changed 100% 精确一致）
   const newBodyLines: string[] = [];
   let personaPlaced = false;
+  const mergedCustomGroupIds = new Set<string>();
+
+  const offHasPersona = offFlatLeaf.some((e) => isPersonaEntry(e));
+  const curPersonaParentGid = curPersonaParentGroup ? (curPersonaParentGroup.id || curPersonaParentGroup.path) : '';
 
   for (const oe of off.entries) {
-    const isOffPersona = !oe.group && (oe.id === 'persona' || oe.name === '@deepseek-ai/dsh-persona');
-    if (isOffPersona && curPersona) {
-      newBodyLines.push(...lines.slice(curPersona.startLine, curPersona.endLine));
+    if (isPersonaEntry(oe) && curPersona) {
+      newBodyLines.push(...reindentLines(lines.slice(curPersona.startLine, curPersona.endLine), curPersona.indent, blk.listIndent));
       personaPlaced = true;
+      continue;
+    }
+
+    if (oe.group) {
+      const oeGid = oe.id || oe.path;
+      const extraCustom = keptGroupCustomLeaves.get(oeGid);
+      const offChildPersona = oe.children.find((c) => isPersonaEntry(c));
+      const injectPersonaIntoMatchingGroup = Boolean(
+        !offHasPersona && !personaPlaced && curPersona && curPersonaParentGid && oeGid === curPersonaParentGid,
+      );
+      const needsRewriteGroup = Boolean((offChildPersona && curPersona) || extraCustom || injectPersonaIntoMatchingGroup);
+
+      if (needsRewriteGroup && oe.configLine !== undefined) {
+        const header = reindentLines(off.lines.slice(oe.startLine, oe.configLine + 1), oe.indent, blk.listIndent);
+        if (oe.configInlineEmpty && header.length > 0) {
+          header[header.length - 1] = stripInlineEmptyArray(header[header.length - 1]!);
+        }
+        const childTargetIndent = blk.listIndent + 4;
+        const groupOut = [...header];
+        if (injectPersonaIntoMatchingGroup && curPersona) {
+          groupOut.push(...reindentLines(lines.slice(curPersona.startLine, curPersona.endLine), curPersona.indent, childTargetIndent));
+          personaPlaced = true;
+        }
+        for (const oc of oe.children) {
+          if (isPersonaEntry(oc) && curPersona) {
+            groupOut.push(...reindentLines(lines.slice(curPersona.startLine, curPersona.endLine), curPersona.indent, childTargetIndent));
+            personaPlaced = true;
+          } else {
+            groupOut.push(...reindentLines(off.lines.slice(oc.startLine, oc.endLine), oc.indent, childTargetIndent));
+          }
+        }
+        if (extraCustom) {
+          mergedCustomGroupIds.add(oeGid);
+          for (const cc of extraCustom.children) {
+            groupOut.push(...reindentLines(lines.slice(cc.startLine, cc.endLine), cc.indent, childTargetIndent));
+          }
+        }
+        if (oe.configEnd !== undefined && oe.configEnd < oe.endLine) {
+          groupOut.push(...reindentLines(off.lines.slice(oe.configEnd, oe.endLine), oe.indent, blk.listIndent));
+        }
+        newBodyLines.push(...groupOut);
+        continue;
+      }
+    }
+
+    const slice = off.lines.slice(oe.startLine, oe.endLine);
+    newBodyLines.push(...reindentLines(slice, oe.indent, blk.listIndent));
+  }
+
+  // 若所选官方模式（如 chat）不含 persona，则前置保留原预设人设（分组内人设连同必要分组外壳保留）
+  if (curPersona && !personaPlaced) {
+    if (curPersonaParentGroup) {
+      const pGid = curPersonaParentGroup.id || curPersonaParentGroup.path;
+      const extraCustomSameGroup = !mergedCustomGroupIds.has(pGid) ? keptGroupCustomLeaves.get(pGid) : undefined;
+      const childrenToWrap = extraCustomSameGroup ? [curPersona, ...extraCustomSameGroup.children] : [curPersona];
+      if (extraCustomSameGroup) mergedCustomGroupIds.add(pGid);
+      newBodyLines.unshift(...buildMinimalGroupBlock(lines, curPersonaParentGroup, childrenToWrap, blk.listIndent));
     } else {
-      const slice = off.lines.slice(oe.startLine, oe.endLine);
-      newBodyLines.push(...reindentLines(slice, oe.indent, blk.listIndent));
+      newBodyLines.unshift(...reindentLines(lines.slice(curPersona.startLine, curPersona.endLine), curPersona.indent, blk.listIndent));
     }
   }
 
-  // 若所选官方模式（如 chat）本身不含 persona，则把原预设人设前置保留在最前面
-  if (curPersona && !personaPlaced) {
-    newBodyLines.unshift(...lines.slice(curPersona.startLine, curPersona.endLine));
+  // 追加顶层第三方插件与未并入官方分组的分组第三方插件
+  for (const ce of keptTopCustomLeaves) {
+    newBodyLines.push(...reindentLines(lines.slice(ce.startLine, ce.endLine), ce.indent, blk.listIndent));
   }
-
-  for (const ce of customToKeep) {
-    newBodyLines.push(...lines.slice(ce.startLine, ce.endLine));
+  for (const [gid, item] of keptGroupCustomLeaves.entries()) {
+    if (mergedCustomGroupIds.has(gid)) continue;
+    newBodyLines.push(...buildMinimalGroupBlock(lines, item.group, item.children, blk.listIndent));
   }
 
   const replaceStart = blk.pluginsLine + 1;
@@ -1281,6 +1594,9 @@ export function syncPresetToolsWithDocInPatch(
 
   const nextLines = lines.slice();
   const nextEols = eols.slice();
+  if (blk.pluginsInlineEmpty && newBodyLines.length > 0) {
+    nextLines[blk.pluginsLine] = stripInlineEmptyArray(nextLines[blk.pluginsLine]!);
+  }
   while (nextEols.length < replaceStart) nextEols.push(eol);
   nextLines.splice(replaceStart, replaceEnd - replaceStart, ...newBodyLines);
   nextEols.splice(replaceStart, replaceEnd - replaceStart, ...newBodyLines.map(() => eol));
@@ -1288,7 +1604,11 @@ export function syncPresetToolsWithDocInPatch(
   const nextText = joinLinesWithEol(nextLines, nextEols);
   const guard = validatePatchIntegrity(rawPatch, nextText);
   if (!guard.ok) return { ok: false, error: `写盘守卫拒绝：${guard.reason}`, diff };
-  return { ok: true, nextText, changed: nextText !== rawPatch, diff };
+  const changed = nextText !== rawPatch;
+  if (dryRun) {
+    return { ok: true, changed, diff };
+  }
+  return { ok: true, nextText, changed, diff };
 }
 
 /**
@@ -1306,9 +1626,10 @@ export function deleteCustomPresetInPatch(rawPatch: string, presetId: string): P
   let delEnd = blk.end;
 
   if (blk.insertHead !== undefined && blk.insertEnd !== undefined) {
-    // 检查该 `- insert:` 内除了本预设块之外是否还有其他实际内容
+    // 仅扫描 `- insert:` 列表区间（排除同级 `after:`/`before:`），检查除本预设外是否还有其他条目
+    const listScanEnd = blk.insertListEnd ?? blk.insertEnd;
     let hasOtherEntries = false;
-    for (let i = blk.insertHead + 1; i < blk.insertEnd; i += 1) {
+    for (let i = blk.insertHead + 1; i < listScanEnd; i += 1) {
       if (i >= blk.head && i < blk.end) continue;
       if (!isBlankOrComment(lines[i]!)) {
         hasOtherEntries = true;
@@ -1317,7 +1638,8 @@ export function deleteCustomPresetInPatch(rawPatch: string, presetId: string): P
     }
     if (!hasOtherEntries) {
       delStart = blk.insertHead;
-      delEnd = blk.insertEnd;
+      // 回退保留紧贴下一个顶层块的注释（绝不吞掉下一个顶层块的 `# ── ...` 分隔注释）
+      delEnd = trimTrailingSiblingComments(lines, blk.insertHead, blk.insertEnd, blk.insertIndent ?? 0);
       // 如果紧贴 `- insert:` 上一行是自动生成的 `# ── ... ──` 分隔注释，顺手清理避免孤儿注释
       if (delStart > 0 && /^#\s*──/.test(lines[delStart - 1]!)) {
         delStart -= 1;

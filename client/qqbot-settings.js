@@ -3943,13 +3943,15 @@ window.__ModuleLoader__.load({
       var [editBusy, setEditBusy] = useState(false)
       var [inspectData, setInspectData] = useState(null)
       var [inspectLoading, setInspectLoading] = useState(false)
+      var [inspectStale, setInspectStale] = useState(false)
       var [inspectFilter, setInspectFilter] = useState('all') // 'all' | 'failed' | 'disabled'
       var [inspectQuery, setInspectQuery] = useState('')
       var [toolPanel, setToolPanel] = useState('') // '' | 'sync' | 'add'
       var [syncSrc, setSyncSrc] = useState('')
       var [syncKeepCustom, setSyncKeepCustom] = useState(true)
       var [syncDiff, setSyncDiff] = useState(null)
-      var [syncBusy, setSyncBusy] = useState(false)
+      var [syncPreviewBusy, setSyncPreviewBusy] = useState(false)
+      var [syncApplyBusy, setSyncApplyBusy] = useState(false)
       var [addSrc, setAddSrc] = useState('')
       var [addRows, setAddRows] = useState([])
       var [addLoading, setAddLoading] = useState(false)
@@ -3961,6 +3963,8 @@ window.__ModuleLoader__.load({
       var inspectSeqRef = React.useRef(0)
       var syncSeqRef = React.useRef(0)
       var addSrcSeqRef = React.useRef(0)
+      var activeEditIdRef = React.useRef('')
+      var activeEditTabRef = React.useRef('tools')
       var presetTimersRef = React.useRef([])
       function clearPresetTimers() {
         var arr = presetTimersRef.current
@@ -4002,7 +4006,7 @@ window.__ModuleLoader__.load({
         })
         if (changed) setInsts(next)
       }, [insts, presets])
-      useEffect(function () { return function () { claimSeqRef.current += 1; inspectSeqRef.current += 1; syncSeqRef.current += 1; addSrcSeqRef.current += 1; clearPresetTimers(); if (pollRef.current) clearInterval(pollRef.current) } }, [])
+      useEffect(function () { return function () { activeEditIdRef.current = ''; claimSeqRef.current += 1; inspectSeqRef.current += 1; syncSeqRef.current += 1; addSrcSeqRef.current += 1; clearPresetTimers(); if (pollRef.current) clearInterval(pollRef.current) } }, [])
       function upd(i, patch) { setInsts(function (list) { var n = list.slice(); n[i] = Object.assign({}, n[i], patch); return n }) }
       var proxyTestSeqRef = React.useRef(0)
       function updTgHost(i, patch) {
@@ -4340,9 +4344,8 @@ window.__ModuleLoader__.load({
           if (d && d.error) { setMsg('复制失败: ' + d.error); return }
           setMsg('✅ 新预设已生成: ' + d.newId + (copy.fromStandard ? ' (复制自标准模式)' : '') + '。稍等片刻即可在列表看到；要改人设点「人格」。')
           setCopy(null); setCopyId(''); setCopyName('')
-          load(true)
-          // dsh 0.1.7：预设写在 profile patch 里，由宿主 HMR 重载后才出现在列表中 → 稍后再拉一次
-          setTimeout(function () { load(true) }, 1200)
+          // 只刷新预设列表，绝不调 load(true) 冲掉页面上其它账号尚未保存的表单草稿
+          refreshPresetsLater('')
         }).catch(function (e) { setBusy(''); setMsg('复制异常: ' + e.message) })
       }
       function openPreset(id) {
@@ -4351,11 +4354,27 @@ window.__ModuleLoader__.load({
           .catch(function (e) { setMsg('打开失败: ' + e.message) })
       }
       // ── 精确预设编辑器（工具集检查 / 剔除失效 / 同步官方 / 添加工具 / 人格正文 / 删除自定义预设） ──
+      function refreshPresetsOnly() {
+        fetch(API_PRESETS).then(function (r) { return r.json() }).then(function (p) {
+          if (p && Array.isArray(p.presets)) {
+            setPresets(p.presets)
+            if (p.root) setRoot(p.root)
+          }
+        }).catch(function () {})
+      }
       function refreshPresetsLater(targetId) {
         clearPresetTimers()
-        load(true)
-        var t1 = setTimeout(function () { load(true); if (targetId) fetchInspect(targetId, true) }, 900)
-        var t2 = setTimeout(function () { load(true); if (targetId) fetchInspect(targetId, true) }, 2200)
+        refreshPresetsOnly()
+        // 写盘后立刻拉取一次最新工具索引（避免旧位置路径 #0/#1 悬空），随后再在 900ms/2200ms 拉宿主 HMR 诊断
+        if (targetId && activeEditIdRef.current === targetId) fetchInspect(targetId, false)
+        var t1 = setTimeout(function () {
+          refreshPresetsOnly()
+          if (targetId && activeEditIdRef.current === targetId) fetchInspect(targetId, true)
+        }, 900)
+        var t2 = setTimeout(function () {
+          refreshPresetsOnly()
+          if (targetId && activeEditIdRef.current === targetId) fetchInspect(targetId, true)
+        }, 2200)
         presetTimersRef.current = [t1, t2]
       }
       function fetchInspect(id, quiet) {
@@ -4364,14 +4383,16 @@ window.__ModuleLoader__.load({
         fetch(API_PRESETS + '/inspect?id=' + encodeURIComponent(id))
           .then(function (r) { return r.json() })
           .then(function (d) {
-            if (seq !== inspectSeqRef.current) return
+            if (seq !== inspectSeqRef.current || activeEditIdRef.current !== id) return
             setInspectLoading(false)
             if (d && d.error) {
               setInspectData(null)
+              setInspectStale(false)
               if (!quiet) setEditMsg('工具检查失败: ' + d.error)
               return
             }
             setInspectData(d)
+            setInspectStale(false)
             setEditP(function (prev) {
               return prev && prev.id === id
                 ? Object.assign({}, prev, { writable: !!d.editable, broken: d.broken, inPatch: !!d.inPatch, builtIn: !!d.builtIn })
@@ -4384,80 +4405,95 @@ window.__ModuleLoader__.load({
             }
           })
           .catch(function (e) {
-            if (seq !== inspectSeqRef.current) return
+            if (seq !== inspectSeqRef.current || activeEditIdRef.current !== id) return
             setInspectLoading(false)
-            if (!quiet) setEditMsg('工具检查异常: ' + e.message)
+            if (!quiet) setEditMsg('工具检查异常: ' + e.message + '（请点右上角「刷新诊断」后再操作）')
           })
       }
-      function loadEditFile(id, name) {
+      function loadEditFile(id, name, quietOnTools) {
         fetch(API_PRESETS + '/file?id=' + encodeURIComponent(id) + '&name=' + encodeURIComponent(name))
           .then(function (r) { return r.json() }).then(function (d) {
-            if (d && typeof d.content === 'string') { setEditContent(d.content); setEditMsg('') }
-            else { setEditContent(''); setEditMsg('读取失败: ' + ((d && d.error) || '未知')) }
-          }).catch(function (e) { setEditMsg('读取异常: ' + e.message) })
+            if (activeEditIdRef.current !== id) return
+            var showMsg = !quietOnTools || activeEditTabRef.current === 'persona'
+            if (d && typeof d.content === 'string') { setEditContent(d.content); if (showMsg) setEditMsg('') }
+            else { setEditContent(''); if (showMsg) setEditMsg('读取失败: ' + ((d && d.error) || '未知')) }
+          }).catch(function (e) { if (activeEditIdRef.current === id && (!quietOnTools || activeEditTabRef.current === 'persona')) setEditMsg('读取异常: ' + e.message) })
       }
-      function loadPersonaTab(p) {
+      function loadPersonaTab(p, quietOnTools) {
         setEditFiles([]); setEditFile(''); setEditContent('')
         fetch(API_PRESETS + '/files?id=' + encodeURIComponent(p.id))
           .then(function (r) { return r.json() }).then(function (d) {
+            if (activeEditIdRef.current !== p.id) return
+            var showMsg = !quietOnTools || activeEditTabRef.current === 'persona'
             if (d && Array.isArray(d.files)) {
               setEditP(function (prev) { return prev && prev.id === p.id ? Object.assign({}, prev, { writable: !!d.writable }) : prev })
               setEditFiles(d.files)
               var def = d.files[0] ? d.files[0].name : ''
               setEditFile(def)
-              if (def) loadEditFile(p.id, def)
-              else setEditMsg('该预设没有可编辑人设正文文件')
-            } else setEditMsg((d && d.error) || '该预设没有内联人设段落')
-          }).catch(function (e) { setEditMsg('读取异常: ' + e.message) })
+              if (def) loadEditFile(p.id, def, quietOnTools)
+              else if (showMsg) setEditMsg('该预设没有可编辑人设正文文件')
+            } else if (showMsg) setEditMsg((d && d.error) || '该预设没有内联人设段落')
+          }).catch(function (e) { if (activeEditIdRef.current === p.id && (!quietOnTools || activeEditTabRef.current === 'persona')) setEditMsg('读取异常: ' + e.message) })
       }
       function openPresetEditor(p, defaultTab) {
+        if (editBusy || syncApplyBusy) return
         clearPresetTimers()
+        activeEditIdRef.current = p ? p.id : ''
         inspectSeqRef.current += 1; syncSeqRef.current += 1; addSrcSeqRef.current += 1
         var tab = defaultTab || (p.source === 'dir' ? 'persona' : 'tools')
+        activeEditTabRef.current = tab
         setEditP(p); setEditTab(tab); setEditFiles([]); setEditFile(''); setEditContent(''); setEditMsg('')
-        setInspectData(null); setInspectFilter('all'); setInspectQuery(''); setToolPanel(''); setSyncDiff(null); setAddRows([]); setAddPicked({})
+        setInspectData(null); setInspectLoading(false); setInspectStale(false); setInspectFilter('all'); setInspectQuery(''); setToolPanel(''); setSyncSrc(''); setSyncDiff(null); setSyncPreviewBusy(false); setAddSrc(''); setAddLoading(false); setAddRows([]); setAddPicked({})
         if (p.source !== 'dir') fetchInspect(p.id, false)
-        loadPersonaTab(p)
+        loadPersonaTab(p, tab === 'tools')
       }
       function closePresetEditor() {
-        if (editBusy || syncBusy) return
+        if (editBusy || syncApplyBusy) return
         clearPresetTimers()
+        activeEditIdRef.current = ''
         inspectSeqRef.current += 1; syncSeqRef.current += 1; addSrcSeqRef.current += 1
-        setEditP(null); setToolPanel(''); setSyncDiff(null)
+        setEditP(null); setInspectLoading(false); setInspectStale(false); setSyncPreviewBusy(false); setAddLoading(false); setSyncSrc(''); setAddSrc(''); setToolPanel(''); setSyncDiff(null)
       }
       function pickEditFile(name) {
         setEditFile(name); setEditContent(''); setEditMsg('')
         if (editP) loadEditFile(editP.id, name)
       }
       function saveEditFile() {
-        if (!editP || editBusy) return
+        if (!editP || editBusy || syncApplyBusy) return
+        var targetId = editP.id
         setEditBusy(true); setEditMsg('')
         fetch(API_PRESETS + '/file', {
           method: 'PUT', headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ id: editP.id, name: editFile, content: editContent }),
+          body: JSON.stringify({ id: targetId, name: editFile, content: editContent }),
         }).then(function (r) { return r.json() }).then(function (d) {
           setEditBusy(false)
+          if (activeEditIdRef.current !== targetId) return
           if (d && d.ok) setEditMsg('✅ 已保存 ' + d.name + ' —— 热重载生效（新会话生效）')
           else setEditMsg('保存失败: ' + ((d && d.error) || '未知'))
-        }).catch(function (e) { setEditBusy(false); setEditMsg('保存异常: ' + e.message) })
+        }).catch(function (e) { setEditBusy(false); if (activeEditIdRef.current === targetId) setEditMsg('保存异常: ' + e.message) })
       }
       function toggleToolRow(row) {
-        if (!editP || editBusy) return
+        if (!editP || editBusy || syncApplyBusy || inspectStale) return
+        var targetId = editP.id
         var nextDisabled = row.disabledState !== 'disabled'
         setEditBusy(true); setEditMsg('')
         fetch(API_PRESETS + '/tools/toggle', {
           method: 'POST', headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ id: editP.id, path: row.path, disabled: nextDisabled }),
+          body: JSON.stringify({ id: targetId, path: row.path, disabled: nextDisabled }),
         }).then(function (r) { return r.json() }).then(function (d) {
           setEditBusy(false)
+          if (activeEditIdRef.current !== targetId) { if (d && d.ok) refreshPresetsLater(''); return }
           if (d && d.ok) {
-            setEditMsg((nextDisabled ? '⚪ 已停用 ' : '🟢 已启用 ') + row.id + '（已自动备份，等待宿主热重载…）')
-            refreshPresetsLater(editP.id)
+            setInspectStale(true)
+            setToolPanel(''); setSyncDiff(null)
+            setEditMsg((nextDisabled ? '⚪ 已停用 ' : '🟢 已启用 ') + row.id + '（已自动备份，正在刷新列表并等待宿主热重载…）')
+            refreshPresetsLater(targetId)
           } else setEditMsg('切换失败: ' + ((d && d.error) || '未知'))
-        }).catch(function (e) { setEditBusy(false); setEditMsg('切换异常: ' + e.message) })
+        }).catch(function (e) { setEditBusy(false); if (activeEditIdRef.current === targetId) setEditMsg('切换异常: ' + e.message) })
       }
       function deleteToolRows(paths, opts) {
-        if (!editP || editBusy) return
+        if (!editP || editBusy || syncApplyBusy || inspectStale) return
+        var targetId = editP.id
         var pruneBroken = !!(opts && opts.pruneBroken)
         var confirmMsg = pruneBroken
           ? '确认一键剔除预设「' + editP.name + '」里所有失效工具？\n（人设正文与正常工具 100% 保留，修改前会自动备份 cordis.patch.yml）'
@@ -4466,82 +4502,94 @@ window.__ModuleLoader__.load({
         setEditBusy(true); setEditMsg('')
         fetch(API_PRESETS + '/tools/delete', {
           method: 'POST', headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(pruneBroken ? { id: editP.id, pruneBroken: true } : { id: editP.id, paths: paths }),
+          body: JSON.stringify(pruneBroken ? { id: targetId, pruneBroken: true } : { id: targetId, paths: paths }),
         }).then(function (r) { return r.json() }).then(function (d) {
           setEditBusy(false)
+          if (activeEditIdRef.current !== targetId) { if (d && d.ok) refreshPresetsLater(''); return }
           if (d && d.ok) {
             var cnt = Array.isArray(d.removedPaths) ? d.removedPaths.length : 0
-            setEditMsg(cnt > 0 ? ('✅ 已剔除 ' + cnt + ' 项：' + d.removedPaths.join('、') + '（等待宿主热重载…）') : (d.note || '未发生变更'))
-            refreshPresetsLater(editP.id)
+            if (cnt > 0) { setInspectStale(true); setToolPanel(''); setSyncDiff(null) }
+            setEditMsg(cnt > 0 ? ('✅ 已剔除 ' + cnt + ' 项：' + d.removedPaths.join('、') + '（正在刷新列表并等待宿主热重载…）') : (d.note || '未发生变更'))
+            refreshPresetsLater(targetId)
           } else setEditMsg('删除失败: ' + ((d && d.error) || '未知'))
-        }).catch(function (e) { setEditBusy(false); setEditMsg('删除异常: ' + e.message) })
+        }).catch(function (e) { setEditBusy(false); if (activeEditIdRef.current === targetId) setEditMsg('删除异常: ' + e.message) })
       }
       function previewOfficialSync(targetId, sourceId, keepCustom) {
-        if (!targetId || !sourceId) return
+        if (!targetId || !sourceId || syncApplyBusy) return
         var seq = ++syncSeqRef.current
-        setSyncBusy(true); setSyncDiff(null)
+        setSyncPreviewBusy(true); setSyncDiff(null)
         fetch(API_PRESETS + '/tools/sync-official', {
           method: 'POST', headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ id: targetId, sourceId: sourceId, keepCustomPlugins: keepCustom, dryRun: true }),
         }).then(function (r) { return r.json() }).then(function (d) {
-          if (seq !== syncSeqRef.current) return
-          setSyncBusy(false)
+          if (seq !== syncSeqRef.current || activeEditIdRef.current !== targetId) return
+          setSyncPreviewBusy(false)
           if (d && d.ok && d.diff) setSyncDiff(d.diff)
           else setEditMsg('对比预览失败: ' + ((d && d.error) || '未知'))
         }).catch(function (e) {
-          if (seq !== syncSeqRef.current) return
-          setSyncBusy(false); setEditMsg('对比预览异常: ' + e.message)
+          if (seq !== syncSeqRef.current || activeEditIdRef.current !== targetId) return
+          setSyncPreviewBusy(false); setEditMsg('对比预览异常: ' + e.message)
         })
       }
       function applyOfficialSync() {
-        if (!editP || !syncSrc || syncBusy || editBusy) return
-        setSyncBusy(true); setEditMsg('')
+        if (!editP || !syncSrc || syncApplyBusy || syncPreviewBusy || editBusy || inspectStale) return
+        var targetId = editP.id
+        var srcUsed = syncSrc
+        syncSeqRef.current += 1
+        setSyncPreviewBusy(false); setSyncApplyBusy(true); setEditMsg('')
         fetch(API_PRESETS + '/tools/sync-official', {
           method: 'POST', headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ id: editP.id, sourceId: syncSrc, keepCustomPlugins: syncKeepCustom, dryRun: false }),
+          body: JSON.stringify({ id: targetId, sourceId: srcUsed, keepCustomPlugins: syncKeepCustom, dryRun: false }),
         }).then(function (r) { return r.json() }).then(function (d) {
-          setSyncBusy(false)
+          setSyncApplyBusy(false)
+          if (activeEditIdRef.current !== targetId) { if (d && d.ok) refreshPresetsLater(''); return }
           if (d && d.ok) {
             var addN = (d.diff && d.diff.added ? d.diff.added.length : 0)
             var remN = (d.diff && d.diff.removed ? d.diff.removed.length : 0)
-            setEditMsg('✅ 已同步「' + syncSrc + '」工具集（+' + addN + ' / -' + remN + '，原人设已完整保留），等待宿主热重载…')
+            setInspectStale(true)
+            setEditMsg('✅ 已同步「' + srcUsed + '」工具集（+' + addN + ' / -' + remN + '，原人设已完整保留），正在刷新列表并等待宿主热重载…')
             setToolPanel(''); setSyncDiff(null)
-            refreshPresetsLater(editP.id)
+            refreshPresetsLater(targetId)
           } else setEditMsg('同步失败: ' + ((d && d.error) || '未知'))
-        }).catch(function (e) { setSyncBusy(false); setEditMsg('同步异常: ' + e.message) })
+        }).catch(function (e) { setSyncApplyBusy(false); if (activeEditIdRef.current === targetId) setEditMsg('同步异常: ' + e.message) })
       }
       function loadAddSourceRows(sourceId) {
         if (!sourceId) return
+        var targetId = activeEditIdRef.current
         var seq = ++addSrcSeqRef.current
         setAddLoading(true); setAddRows([]); setAddPicked({})
         fetch(API_PRESETS + '/source-rows?id=' + encodeURIComponent(sourceId))
           .then(function (r) { return r.json() }).then(function (d) {
-            if (seq !== addSrcSeqRef.current) return
+            if (seq !== addSrcSeqRef.current || activeEditIdRef.current !== targetId) return
             setAddLoading(false)
             if (d && Array.isArray(d.rows)) setAddRows(d.rows)
             else setEditMsg('读取源模式失败: ' + ((d && d.error) || '未知'))
           }).catch(function (e) {
-            if (seq !== addSrcSeqRef.current) return
+            if (seq !== addSrcSeqRef.current || activeEditIdRef.current !== targetId) return
             setAddLoading(false); setEditMsg('读取源模式异常: ' + e.message)
           })
       }
       function applyAddFromSource() {
-        if (!editP || !addSrc || editBusy) return
+        if (!editP || !addSrc || editBusy || syncApplyBusy || inspectStale) return
+        var targetId = editP.id
+        var srcUsed = addSrc
         var chosen = Object.keys(addPicked).filter(function (k) { return addPicked[k] })
         if (chosen.length === 0) { setEditMsg('请先勾选至少一个工具'); return }
         setEditBusy(true); setEditMsg('')
         fetch(API_PRESETS + '/tools/add-from', {
           method: 'POST', headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ id: editP.id, sourceId: addSrc, paths: chosen }),
+          body: JSON.stringify({ id: targetId, sourceId: srcUsed, paths: chosen }),
         }).then(function (r) { return r.json() }).then(function (d) {
           setEditBusy(false)
+          if (activeEditIdRef.current !== targetId) { if (d && d.ok) refreshPresetsLater(''); return }
           if (d && d.ok) {
             var addedN = Array.isArray(d.addedPaths) ? d.addedPaths.length : 0
-            setEditMsg('✅ 已从「' + addSrc + '」加入 ' + addedN + ' 项工具（等待宿主热重载…）')
+            if (addedN > 0) setInspectStale(true)
+            setEditMsg('✅ 已从「' + srcUsed + '」加入 ' + addedN + ' 项工具（正在刷新列表并等待宿主热重载…）')
             setToolPanel(''); setAddPicked({})
-            refreshPresetsLater(editP.id)
+            refreshPresetsLater(targetId)
           } else setEditMsg('添加工具失败: ' + ((d && d.error) || '未知'))
-        }).catch(function (e) { setEditBusy(false); setEditMsg('添加工具异常: ' + e.message) })
+        }).catch(function (e) { setEditBusy(false); if (activeEditIdRef.current === targetId) setEditMsg('添加工具异常: ' + e.message) })
       }
       function requestDeletePreset(p) {
         setDelPresetModal({ preset: p, inUseBy: [], error: '', busy: false })
@@ -4564,7 +4612,11 @@ window.__ModuleLoader__.load({
             return
           }
           setDelPresetModal(null)
-          if (editP && editP.id === p.id) setEditP(null)
+          if (editP && editP.id === p.id) {
+            activeEditIdRef.current = ''
+            inspectSeqRef.current += 1; syncSeqRef.current += 1; addSrcSeqRef.current += 1
+            setEditP(null); setInspectStale(false); setSyncPreviewBusy(false); setToolPanel(''); setSyncDiff(null)
+          }
           setMsg('✅ 已删除自定义预设「' + p.name + ' (' + p.id + ')」（已自动备份 cordis.patch.yml，等待热重载…）')
           refreshPresetsLater('')
         }).catch(function (e) {
@@ -4572,7 +4624,7 @@ window.__ModuleLoader__.load({
         })
       }
       useEffect(function () {
-        if (toolPanel === 'sync' && editP && syncSrc) previewOfficialSync(editP.id, syncSrc, syncKeepCustom)
+        if (toolPanel === 'sync' && editP && syncSrc && !syncApplyBusy) previewOfficialSync(editP.id, syncSrc, syncKeepCustom)
       }, [toolPanel, editP && editP.id, syncSrc, syncKeepCustom])
       useEffect(function () {
         if (toolPanel === 'add' && addSrc) loadAddSourceRows(addSrc)
@@ -4894,6 +4946,7 @@ window.__ModuleLoader__.load({
           var srcPresets = (inspectData && Array.isArray(inspectData.sourcePresets)) ? inspectData.sourcePresets : []
           var stats = (inspectData && inspectData.stats) || { total: 0, active: 0, failed: 0, disabled: 0, conditional: 0, pending: 0 }
           var canEditTools = !!(inspectData && inspectData.editable)
+          var toolsLocked = editBusy || syncApplyBusy || inspectStale
           var addPickedCount = Object.keys(addPicked).filter(function (k) { return addPicked[k] }).length
           return h('div', { style: { position: 'fixed', inset: 0, background: V2('var(--qqs-overlay,#0009)', '#000c'), zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center' }, onClick: closePresetEditor },
             h('div', { className: 'qqs-modal', style: { background: V2('var(--qqs-panel)', '#1f232b'), color: V2('var(--qqs-text)', '#e8e8e8'), borderRadius: 12, padding: 14, maxWidth: 880, width: '96%', maxHeight: '90vh', display: 'flex', flexDirection: 'column' }, onClick: function (e) { e.stopPropagation() } },
@@ -4902,25 +4955,25 @@ window.__ModuleLoader__.load({
                   h('h3', { style: { margin: 0 } }, '🔧 精确预设编辑器 — ' + editP.name + ' (' + editP.id + ')'),
                   editP.broken ? h('span', { style: { fontSize: 'var(--qqs-fs-xs,11px)', padding: '2px 8px', borderRadius: 8, background: '#e03131', color: '#fff', fontWeight: 700 } }, '加载失败') : null,
                   editP.builtIn ? h('span', { style: { fontSize: 'var(--qqs-fs-xs,11px)', padding: '2px 8px', borderRadius: 8, background: 'rgba(134,142,150,.22)', color: 'var(--qqs-text2,#aaa)' } }, '内置只读') : null),
-                h('button', { type: 'button', className: 'qqs-modal-x', onClick: closePresetEditor, 'aria-label': '关闭' }, '✕'))
+                h('button', { type: 'button', className: 'qqs-modal-x', disabled: editBusy || syncApplyBusy, onClick: closePresetEditor, 'aria-label': '关闭' }, '✕'))
                 : h('h3', { style: { marginTop: 0 } }, '🔧 精确预设编辑器 — ' + editP.name + ' (' + editP.id + ')'),
               // 双 Tab 切换栏
               h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', margin: '8px 0 10px', flexWrap: 'wrap', borderBottom: '1px solid var(--qqs-border,#3a4152)', paddingBottom: 8 } },
                 editP.source !== 'dir'
                   ? h('button', {
                       className: 'qqs-btn',
-                      onClick: function () { setEditTab('tools') },
+                      onClick: function () { activeEditTabRef.current = 'tools'; setEditTab('tools') },
                       style: editTab === 'tools' ? { background: 'var(--qqs-primary-bg,#7c6cf01a)', borderColor: '#7c6cf0', color: 'var(--qqs-primary-fg,#6b5ae6)', fontWeight: 700 } : {},
                     }, '🔧 工具集与组成' + (stats.total > 0 ? ' (' + stats.total + ')' : '') + (brokenLeafCount > 0 ? ' · 🔴' + brokenLeafCount : ''))
                   : null,
                 h('button', {
                   className: 'qqs-btn',
-                  onClick: function () { setEditTab('persona') },
+                  onClick: function () { activeEditTabRef.current = 'persona'; setEditTab('persona') },
                   style: editTab === 'persona' ? { background: 'var(--qqs-primary-bg,#7c6cf01a)', borderColor: '#7c6cf0', color: 'var(--qqs-primary-fg,#6b5ae6)', fontWeight: 700 } : {},
                 }, '📝 人格正文'),
                 h('div', { style: { flex: 1 } }),
                 editTab === 'tools' && editP.source !== 'dir'
-                  ? h('button', { className: 'qqs-btn', disabled: inspectLoading, onClick: function () { fetchInspect(editP.id, false) }, style: { padding: '3px 10px', fontSize: 'var(--qqs-fs-sm,12px)' } }, inspectLoading ? '刷新中…' : '🔄 刷新诊断')
+                  ? h('button', { className: 'qqs-btn', disabled: inspectLoading || editBusy || syncApplyBusy, onClick: function () { fetchInspect(editP.id, false) }, style: { padding: '3px 10px', fontSize: 'var(--qqs-fs-sm,12px)' } }, inspectLoading ? '刷新中…' : '🔄 刷新诊断')
                   : null),
 
               editTab === 'tools'
@@ -4937,7 +4990,7 @@ window.__ModuleLoader__.load({
                         canEditTools && brokenLeafCount > 0
                           ? h('button', {
                               className: 'qqs-btn',
-                              disabled: editBusy || syncBusy,
+                              disabled: toolsLocked,
                               onClick: function () { deleteToolRows([], { pruneBroken: true }) },
                               style: { borderColor: '#e03131', background: '#e03131', color: '#fff', fontWeight: 700, padding: '4px 10px', fontSize: 'var(--qqs-fs-sm,12px)' },
                             }, '🧹 一键剔除失效工具 (' + brokenLeafCount + ')')
@@ -4945,7 +4998,7 @@ window.__ModuleLoader__.load({
                         canEditTools && srcPresets.length > 0
                           ? h('button', {
                               className: 'qqs-btn',
-                              disabled: editBusy || syncBusy,
+                              disabled: toolsLocked,
                               onClick: function () { setToolPanel(toolPanel === 'sync' ? '' : 'sync') },
                               style: { borderColor: '#1971c2', color: toolPanel === 'sync' ? '#fff' : '#1971c2', background: toolPanel === 'sync' ? '#1971c2' : undefined, fontWeight: 700, padding: '4px 10px', fontSize: 'var(--qqs-fs-sm,12px)' },
                             }, '🔄 同步官方模式工具集')
@@ -4953,11 +5006,16 @@ window.__ModuleLoader__.load({
                         canEditTools && srcPresets.length > 0
                           ? h('button', {
                               className: 'qqs-btn',
-                              disabled: editBusy || syncBusy,
+                              disabled: toolsLocked,
                               onClick: function () { setToolPanel(toolPanel === 'add' ? '' : 'add') },
                               style: { borderColor: '#2b8a3e', color: toolPanel === 'add' ? '#fff' : '#2b8a3e', background: toolPanel === 'add' ? '#2b8a3e' : undefined, padding: '4px 10px', fontSize: 'var(--qqs-fs-sm,12px)' },
                             }, '➕ 从官方添加工具')
                           : null),
+
+                      inspectStale
+                        ? h('div', { style: { padding: '6px 10px', borderRadius: 8, background: 'rgba(240,140,0,.12)', border: '1px solid rgba(240,140,0,.35)', fontSize: 'var(--qqs-fs-xs,11px)', color: '#d9480f' } },
+                            '⏳ 工具列表已修改，正在重新拉取最新条目索引，完成后自动解锁行内操作…')
+                        : null,
 
                       // 只读提示（内置预设）
                       !canEditTools
@@ -4977,15 +5035,15 @@ window.__ModuleLoader__.load({
                         ? h('div', { style: { padding: '10px 12px', borderRadius: 10, border: '1.5px solid #1971c288', background: 'rgba(25,113,194,.06)', display: 'flex', flexDirection: 'column', gap: 8 } },
                             h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
                               h('b', { style: { fontSize: 'var(--qqs-fs-md,13px)' } }, '🔄 同步官方模式工具集'),
-                              h('select', { className: 'qqs-inp', value: syncSrc, onChange: function (e) { setSyncSrc(e.target.value) }, style: { padding: '4px 8px' } },
+                              h('select', { className: 'qqs-inp', disabled: syncApplyBusy, value: syncSrc, onChange: function (e) { setSyncSrc(e.target.value) }, style: { padding: '4px 8px' } },
                                 srcPresets.map(function (sp) {
                                   return h('option', { key: sp.id, value: sp.id }, (sp.builtIn ? '[官方] ' : '[自定义] ') + sp.name + ' (' + sp.id + ')')
                                 })),
-                              h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 'var(--qqs-fs-sm,12px)', cursor: 'pointer' } },
-                                h('input', { type: 'checkbox', className: 'qqs-cb', checked: syncKeepCustom, onChange: function (e) { setSyncKeepCustom(e.target.checked) } }),
+                              h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 'var(--qqs-fs-sm,12px)', cursor: syncApplyBusy ? 'default' : 'pointer' } },
+                                h('input', { type: 'checkbox', className: 'qqs-cb', disabled: syncApplyBusy, checked: syncKeepCustom, onChange: function (e) { setSyncKeepCustom(e.target.checked) } }),
                                 '保留非官方第三方插件')),
                             h('div', { style: { fontSize: 'var(--qqs-fs-xs,11px)', color: '#2b8a3e' } }, '✅ 同步时会自动 100% 保留你原本的预设 ID、显示名与「persona 人设正文」，只把工具集骨架更新为当前 DSH 版本的最新官方模式。'),
-                            syncBusy && !syncDiff
+                            syncPreviewBusy && !syncDiff
                               ? h('div', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: 'var(--qqs-text2,#888)' } }, '⏳ 正在计算差异预览…')
                               : (syncDiff
                                   ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6, fontSize: 'var(--qqs-fs-xs,11px)', background: 'var(--qqs-card,#fff)', border: '1px solid var(--qqs-border,#d0d5dd)', borderRadius: 8, padding: '8px 10px' } },
@@ -5006,8 +5064,8 @@ window.__ModuleLoader__.load({
                                         : null)
                                   : null),
                             h('div', { style: { display: 'flex', gap: 8, justifyContent: 'flex-end' } },
-                              h('button', { className: 'qqs-btn', disabled: syncBusy, onClick: function () { setToolPanel(''); setSyncDiff(null) } }, '取消'),
-                              h('button', { className: 'qqs-btn', disabled: syncBusy || !syncDiff, onClick: applyOfficialSync, style: { borderColor: '#1971c2', background: '#1971c2', color: '#fff', fontWeight: 700 } }, syncBusy ? '同步中…' : '✅ 确认同步并热重载')))
+                              h('button', { className: 'qqs-btn', disabled: syncApplyBusy, onClick: function () { setToolPanel(''); setSyncDiff(null) } }, '取消'),
+                              h('button', { className: 'qqs-btn', disabled: syncApplyBusy || syncPreviewBusy || editBusy || inspectStale || !syncDiff, onClick: applyOfficialSync, style: { borderColor: '#1971c2', background: '#1971c2', color: '#fff', fontWeight: 700 } }, syncApplyBusy ? '同步中…' : '✅ 确认同步并热重载')))
                         : null,
 
                       // 面板 B：从官方模式按需添加单个/多个工具
@@ -5015,7 +5073,7 @@ window.__ModuleLoader__.load({
                         ? h('div', { style: { padding: '10px 12px', borderRadius: 10, border: '1.5px solid #2b8a3e88', background: 'rgba(43,138,62,.05)', display: 'flex', flexDirection: 'column', gap: 8 } },
                             h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
                               h('b', { style: { fontSize: 'var(--qqs-fs-md,13px)' } }, '➕ 从其他模式挑选工具加入当前预设'),
-                              h('select', { className: 'qqs-inp', value: addSrc, onChange: function (e) { setAddSrc(e.target.value) }, style: { padding: '4px 8px' } },
+                              h('select', { className: 'qqs-inp', disabled: editBusy || syncApplyBusy, value: addSrc, onChange: function (e) { setAddSrc(e.target.value) }, style: { padding: '4px 8px' } },
                                 srcPresets.map(function (sp) {
                                   return h('option', { key: sp.id, value: sp.id }, (sp.builtIn ? '[官方] ' : '[自定义] ') + sp.name + ' (' + sp.id + ')')
                                 }))),
@@ -5037,7 +5095,7 @@ window.__ModuleLoader__.load({
                                       h('input', {
                                         type: 'checkbox',
                                         className: 'qqs-cb',
-                                        disabled: exists,
+                                        disabled: exists || editBusy || syncApplyBusy,
                                         checked: !!addPicked[r.path],
                                         onChange: function (e) {
                                           var ck = e.target.checked
@@ -5049,8 +5107,8 @@ window.__ModuleLoader__.load({
                                       exists ? h('span', { style: { marginLeft: 'auto', fontSize: 'var(--qqs-fs-xs,10px)', color: '#868e96' } }, '已有') : null)
                                   })),
                             h('div', { style: { display: 'flex', gap: 8, justifyContent: 'flex-end' } },
-                              h('button', { className: 'qqs-btn', disabled: editBusy, onClick: function () { setToolPanel(''); setAddPicked({}) } }, '取消'),
-                              h('button', { className: 'qqs-btn', disabled: editBusy || addPickedCount === 0, onClick: applyAddFromSource, style: { borderColor: '#2b8a3e', background: '#2b8a3e', color: '#fff', fontWeight: 700 } }, editBusy ? '添加中…' : '➕ 加入选中 (' + addPickedCount + ')')))
+                              h('button', { className: 'qqs-btn', disabled: editBusy || syncApplyBusy, onClick: function () { setToolPanel(''); setAddPicked({}) } }, '取消'),
+                              h('button', { className: 'qqs-btn', disabled: toolsLocked || addPickedCount === 0, onClick: applyAddFromSource, style: { borderColor: '#2b8a3e', background: '#2b8a3e', color: '#fff', fontWeight: 700 } }, editBusy ? '添加中…' : '➕ 加入选中 (' + addPickedCount + ')')))
                         : null,
 
                       // 筛选与搜索条
@@ -5090,15 +5148,15 @@ window.__ModuleLoader__.load({
                                   row.canToggle
                                     ? h('button', {
                                         className: 'qqs-btn',
-                                        disabled: editBusy || syncBusy,
+                                        disabled: toolsLocked,
                                         onClick: function () { toggleToolRow(row) },
                                         style: { padding: '1px 8px', fontSize: 'var(--qqs-fs-xs,11px)' },
-                                      }, row.disabledState === 'disabled' ? '启用' : (row.disabledState === 'conditional' ? '停用' : '停用'))
+                                      }, row.disabledState === 'disabled' ? '启用' : (row.disabledState === 'conditional' ? '强制停用' : '停用'))
                                     : null,
                                   row.canDelete
                                     ? h('button', {
                                         className: 'qqs-btn',
-                                        disabled: editBusy || syncBusy,
+                                        disabled: toolsLocked,
                                         onClick: function () { deleteToolRows([row.path]) },
                                         style: { padding: '1px 8px', fontSize: 'var(--qqs-fs-xs,11px)', borderColor: '#e0313166', color: '#e03131' },
                                       }, '🗑️ 删除')
@@ -5121,9 +5179,9 @@ window.__ModuleLoader__.load({
 
               (editMsg ? h('p', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: editMsg.indexOf('✅') === 0 || editMsg.indexOf('🟢') === 0 ? '#2b8a3e' : V2('var(--qqs-warn)', '#ffa94d'), margin: '6px 0 2px', fontWeight: 600 } }, editMsg) : null),
               h('div', { className: 'qqs-modal-foot', style: { textAlign: 'right', marginTop: 8 } },
-                h('button', { className: 'qqs-btn', onClick: closePresetEditor, style: { marginRight: 8 } }, '关闭'),
+                h('button', { className: 'qqs-btn', disabled: editBusy || syncApplyBusy, onClick: closePresetEditor, style: { marginRight: 8 } }, '关闭'),
                 (editTab === 'persona' && editP.writable !== false
-                  ? h('button', { className: 'qqs-btn', onClick: saveEditFile, disabled: editBusy || editP.writable === undefined, style: { borderColor: '#2f9e4499', color: 'var(--qqs-text,#171a21)' } }, editBusy ? '保存中…' : '💾 保存人设')
+                  ? h('button', { className: 'qqs-btn', onClick: saveEditFile, disabled: editBusy || syncApplyBusy || editP.writable === undefined, style: { borderColor: '#2f9e4499', color: 'var(--qqs-text,#171a21)' } }, editBusy ? '保存中…' : '💾 保存人设')
                   : null))))
         })()
         : null,

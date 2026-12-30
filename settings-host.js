@@ -3,7 +3,7 @@
  * ②表情包图库管理 API(列表/缩略图/批量/导入), 与 dsh-qqbot 共享同进程 store 单例。
  * 仅 web profile 装配; 同源 fence 抄 modsearch。
  */
-import { readFileSync, writeFileSync, appendFileSync, rmSync, mkdirSync, existsSync, readdirSync, statSync, cpSync, renameSync, createReadStream, createWriteStream, constants as fsConstants } from 'node:fs';
+import { readFileSync, writeFileSync, appendFileSync, rmSync, mkdirSync, existsSync, readdirSync, statSync, chmodSync, cpSync, renameSync, createReadStream, createWriteStream, constants as fsConstants } from 'node:fs';
 import { access } from 'node:fs/promises';
 import { basename, extname, join, resolve, dirname, normalize, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -1952,7 +1952,37 @@ export function apply(ctx) {
    */
   function quoteNumericIds(text) {
     try {
-      return String(text ?? '').replace(/^(\s*-\s*id:\s*)([0-9]+)(\s*)$/gm, (_m, a, b, c) => `${a}'${b}'${c}`);
+      const raw = String(text ?? '');
+      // 必须感知 YAML 块标量（| / |- / > / >- 等），绝不能改写 persona 正文里的 `- id: 123` 示例行
+      const parts = raw.split(/(\r?\n)/);
+      let blockScalarIndent = -1;
+      for (let i = 0; i < parts.length; i += 2) {
+        const line = parts[i];
+        const trimmed = line.trim();
+        if (blockScalarIndent >= 0) {
+          if (trimmed === '') continue;
+          const indent = line.length - line.trimStart().length;
+          if (indent > blockScalarIndent) continue;
+          blockScalarIndent = -1;
+        }
+        if (trimmed === '' || trimmed.startsWith('#')) continue;
+        const indent = line.length - line.trimStart().length;
+        // 检测开启块标量的键或列表项：`- key: |-` 基线为 key 本身（含 `- ` 前缀），`key: |-` 与 `- |-` 基线为行首缩进
+        const mListKey = /^(\s*)(-\s+)[^#\s][^:]*:\s*[|>](?:[+-][1-9]?|[1-9][+-]?)?(?:\s+#.*)?$/.exec(line);
+        if (mListKey) {
+          blockScalarIndent = mListKey[1].length + mListKey[2].length;
+          continue;
+        }
+        if (
+          /^\s*[^#\s][^:]*:\s*[|>](?:[+-][1-9]?|[1-9][+-]?)?(?:\s+#.*)?$/.test(line)
+          || /^\s*-\s+[|>](?:[+-][1-9]?|[1-9][+-]?)?(?:\s+#.*)?$/.test(line)
+        ) {
+          blockScalarIndent = indent;
+          continue;
+        }
+        parts[i] = line.replace(/^(\s*-\s*id:\s*)([0-9]+)(\s*)$/, (_m, a, b, c) => `${a}'${b}'${c}`);
+      }
+      return parts.join('');
     } catch { return text; }
   }
   /** appSecret 裸写规则: 纯安全字符直接裸, 否则单引号 */
@@ -3317,21 +3347,33 @@ export function apply(ctx) {
     }
     return id;
   }
-  /** 备份 + 原子写回 cordis.patch.yml（统一过 quoteNumericIds 与 patchCache 失效） */
+  /** 备份 + 原子写回 cordis.patch.yml（统一过 quoteNumericIds、保留收紧权限与 patchCache 失效） */
   function writePresetPatchAtomically(rawBefore, nextText, tag) {
     const safeNext = quoteNumericIds(nextText);
+    let origMode = 0o600;
+    try {
+      const st = statSync(PATCH_FILE);
+      if (typeof st.mode === 'number') origMode = st.mode & 0o777;
+    } catch { /* 原文件不存在时默认仅本用户可读写 0o600，避免 umask 0022 泄露 appSecret */ }
+    const bakMode = (origMode & 0o600) || 0o600;
     const bak = PATCH_FILE + `.bak-${tag}-` + Date.now();
-    try { writeFileSync(bak, rawBefore, 'utf8'); } catch { /* 备份失败不阻塞 */ }
+    let backupPath = '';
+    try {
+      writeFileSync(bak, rawBefore, { encoding: 'utf8', mode: bakMode });
+      try { chmodSync(bak, bakMode); } catch { /* Windows 等平台忽略 */ }
+      backupPath = bak;
+    } catch { /* 备份失败不阻塞 */ }
     const tmp = PATCH_FILE + `.tmp-${process.pid}-` + Date.now() + '-' + Math.random().toString(36).slice(2, 7);
     try {
-      writeFileSync(tmp, safeNext, 'utf8');
+      writeFileSync(tmp, safeNext, { encoding: 'utf8', mode: origMode });
+      try { chmodSync(tmp, origMode); } catch { /* Windows 等平台忽略 */ }
       renameSync(tmp, PATCH_FILE);
     } catch (err) {
       try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
       throw err;
     }
     patchCache = null;
-    return { backup: bak };
+    return { backup: backupPath };
   }
   /** 检查哪些已配置账号正在使用指定 presetId（合并 patch 与自有存储） */
   function findAccountsUsingPreset(rawPatch, presetId) {
@@ -4018,7 +4060,8 @@ export function apply(ctx) {
     const body = await readJsonBody(req);
     const id = String(body?.id ?? '').trim();
     const targetPath = String(body?.path ?? '').trim();
-    const disabled = Boolean(body?.disabled);
+    if (typeof body?.disabled !== 'boolean') return writeJson(res, 400, { error: '缺少布尔参数 disabled' });
+    const disabled = body.disabled;
     if (!ID_RE.test(id)) return writeJson(res, 400, { error: '非法的预设 id' });
     if (!targetPath) return writeJson(res, 400, { error: '缺少工具条目 path' });
     if (!existsSync(PATCH_FILE)) return writeJson(res, 404, { error: 'profile cordis.patch.yml 不存在' });
@@ -4180,6 +4223,9 @@ export function apply(ctx) {
         return writeJson(res, 403, { error: `预设 ${id} 属于宿主内置预设（不在 cordis.patch.yml 中），不可删除` });
       }
       const inUseBy = findAccountsUsingPreset(raw, id);
+      if (ap.defaultId && String(ap.defaultId) === id) {
+        inUseBy.unshift('DSH 全局默认预设');
+      }
       if (inUseBy.length > 0 && !force) {
         return writeJson(res, 409, {
           error: `以下账号正在使用预设「${id}」：${inUseBy.join('、')}。请先改绑账号预设，或确认强制删除。`,

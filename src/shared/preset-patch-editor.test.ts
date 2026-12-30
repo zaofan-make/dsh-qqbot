@@ -311,4 +311,424 @@ describe('preset-patch-editor 精确预设解析与行级保真编辑', () => {
       'delegation/tool-subagent-v2',
     ]);
   });
+
+  // ── PR #184 CodeRabbit R1 回归测试（全部 8 处 core 边界场景） ──
+
+  it('向 config 后带有 isolate 的分组添加子项时，精准插入到 config 块内、isolate 之前', () => {
+    const patchWithTrailingIsolate = [
+      '- insert:',
+      '    - id: preset-g1',
+      "      name: '@deepseek-ai/dsh-agent-preset'",
+      '      config:',
+      '        id: g1',
+      '        name: G1',
+      '        plugins:',
+      '          - id: persona',
+      "            name: '@deepseek-ai/dsh-persona'",
+      '            config:',
+      '              prefix: hi',
+      '          - id: delegation',
+      '            name: cordis:group',
+      '            group: true',
+      '            config:',
+      '              - id: tool-subagent',
+      "                name: '@deepseek-ai/dsh-tool-subagent'",
+      '            isolate:',
+      '              subagent: true',
+      '',
+    ].join('\n');
+
+    const res = addPresetPluginsFromDocInPatch(patchWithTrailingIsolate, 'g1', OFFICIAL_PTC_DOC, [
+      'delegation/tool-subagent-v2',
+    ]);
+    expect(res.ok).toBe(true);
+    expect(res.addedPaths).toEqual(['delegation/tool-subagent-v2']);
+    const text = res.nextText!;
+    // 新子项必须出现在 isolate: 之前，且缩进归属 delegation/config 下
+    expect(text.indexOf('tool-subagent-v2')).toBeGreaterThan(-1);
+    expect(text.indexOf('tool-subagent-v2')).toBeLessThan(text.indexOf('isolate:'));
+    const view = buildPresetInspectionView({ presetId: 'g1', patchRaw: text });
+    expect(view.rows.some((r) => r.path === 'delegation/tool-subagent-v2' && r.parentGroupId === 'delegation')).toBe(true);
+  });
+
+  it('末项恰好是分组且同时添加该分组子项和顶层工具时，子项先入组、顶层工具跟在分组后', () => {
+    const patchEndingWithGroup = [
+      '- insert:',
+      '    - id: preset-g2',
+      "      name: '@deepseek-ai/dsh-agent-preset'",
+      '      config:',
+      '        id: g2',
+      '        name: G2',
+      '        plugins:',
+      '          - id: persona',
+      "            name: '@deepseek-ai/dsh-persona'",
+      '          - id: delegation',
+      '            name: cordis:group',
+      '            group: true',
+      '            config:',
+      '              - id: tool-subagent',
+      "                name: '@deepseek-ai/dsh-tool-subagent'",
+      '',
+    ].join('\n');
+
+    const res = addPresetPluginsFromDocInPatch(patchEndingWithGroup, 'g2', OFFICIAL_PTC_DOC, [
+      'tool-computer-use',
+      'delegation/tool-subagent-v2',
+    ]);
+    expect(res.ok).toBe(true);
+    const view = buildPresetInspectionView({ presetId: 'g2', patchRaw: res.nextText! });
+    // tool-subagent-v2 在 delegation 组内，tool-computer-use 是顶层条目（depth=0）
+    expect(view.rows.find((r) => r.id === 'tool-subagent-v2')).toMatchObject({
+      parentGroupId: 'delegation',
+      depth: 1,
+    });
+    expect(view.rows.find((r) => r.id === 'tool-computer-use')).toMatchObject({
+      depth: 0,
+    });
+    expect(view.rows.find((r) => r.id === 'tool-computer-use')?.parentGroupId).toBeUndefined();
+  });
+
+  it('包含 persona 的分组禁止被直接删除或停用（UI 标志与写盘函数双重保护）', () => {
+    const patchWithGroupedPersona = [
+      '- insert:',
+      '    - id: preset-gp',
+      "      name: '@deepseek-ai/dsh-agent-preset'",
+      '      config:',
+      '        id: gp',
+      '        name: GP',
+      '        plugins:',
+      '          - id: core-group',
+      '            name: cordis:group',
+      '            group: true',
+      '            config:',
+      '              - id: persona',
+      "                name: '@deepseek-ai/dsh-persona'",
+      '                config:',
+      '                  prefix: 组内人设',
+      '              - id: tool-web',
+      "                name: '@deepseek-ai/dsh-tool-web'",
+      '',
+    ].join('\n');
+
+    const view = buildPresetInspectionView({ presetId: 'gp', patchRaw: patchWithGroupedPersona });
+    expect(view.rows.find((r) => r.id === 'core-group')).toMatchObject({
+      canDelete: false,
+      canToggle: false,
+    });
+    expect(deletePresetPluginsInPatch(patchWithGroupedPersona, 'gp', ['core-group']).ok).toBe(false);
+    expect(deletePresetPluginsInPatch(patchWithGroupedPersona, 'gp', ['core-group/persona']).ok).toBe(false);
+    expect(togglePresetPluginInPatch(patchWithGroupedPersona, 'gp', 'core-group', true).ok).toBe(false);
+    // 同组内普通工具仍可正常删除
+    const delOther = deletePresetPluginsInPatch(patchWithGroupedPersona, 'gp', ['core-group/tool-web']);
+    expect(delOther.ok).toBe(true);
+    expect(delOther.nextText).toContain('组内人设');
+    expect(delOther.nextText).not.toContain('tool-web');
+  });
+
+  it('disabled 位于列表项首行（- disabled: ...）时，启停均保留合法的 YAML 列表项标记', () => {
+    const patchFirstLineDisabled = [
+      '- insert:',
+      '    - id: preset-d1',
+      "      name: '@deepseek-ai/dsh-agent-preset'",
+      '      config:',
+      '        id: d1',
+      '        name: D1',
+      '        plugins:',
+      '          - id: persona',
+      "            name: '@deepseek-ai/dsh-persona'",
+      '          - disabled: false',
+      '            id: tool-a',
+      "            name: '@deepseek-ai/dsh-tool-a'",
+      '',
+    ].join('\n');
+
+    const rDisable = togglePresetPluginInPatch(patchFirstLineDisabled, 'd1', 'tool-a', true);
+    expect(rDisable.ok).toBe(true);
+    expect(rDisable.nextText).toContain('          - disabled: true\n            id: tool-a\n');
+
+    const rEnable = togglePresetPluginInPatch(rDisable.nextText!, 'd1', 'tool-a', false);
+    expect(rEnable.ok).toBe(true);
+    expect(rEnable.nextText).toContain("          - id: tool-a\n            name: '@deepseek-ai/dsh-tool-a'\n");
+    const view = buildPresetInspectionView({ presetId: 'd1', patchRaw: rEnable.nextText! });
+    expect(view.rows.find((r) => r.id === 'tool-a')?.disabledState).toBe('enabled');
+  });
+
+  it('同步官方工具集时：分组内 persona、混合分组第三方插件均精准保留，且 dryRun 精确反映 disabled 差异', () => {
+    const patchMixed = [
+      '- insert:',
+      '    - id: preset-mix',
+      "      name: '@deepseek-ai/dsh-agent-preset'",
+      '      config:',
+      '        id: mix',
+      '        name: Mix',
+      '        plugins:',
+      '          - id: persona-wrap',
+      '            name: cordis:group',
+      '            group: true',
+      '            config:',
+      '              - id: persona',
+      "                name: '@deepseek-ai/dsh-persona'",
+      '                config:',
+      '                  prefix: 嵌套猫猫人设',
+      '          - id: delegation',
+      '            name: cordis:group',
+      '            group: true',
+      '            config:',
+      '              - id: tool-subagent',
+      "                name: '@deepseek-ai/dsh-tool-subagent'",
+      '                disabled: true',
+      '              - id: my-sub-custom',
+      "                name: '@acme/sub-helper'",
+      '          - id: custom-mix-group',
+      '            name: cordis:group',
+      '            group: true',
+      '            config:',
+      '              - id: old-official',
+      "                name: '@deepseek-ai/dsh-old-tool'",
+      '              - id: my-grp-plugin',
+      "                name: '@acme/grp-plugin'",
+      '            isolate:',
+      '              customRealm: true',
+      '',
+    ].join('\n');
+
+    const res = syncPresetToolsWithDocInPatch(patchMixed, 'mix', OFFICIAL_PTC_DOC, {
+      keepCustomPlugins: true,
+      dryRun: false,
+    });
+    expect(res.ok).toBe(true);
+    expect(res.diff?.personaPreserved).toBe(true);
+    expect(res.diff?.keptCustom.map((x) => x.id)).toEqual(['my-sub-custom', 'my-grp-plugin']);
+    // 嵌套人设被完整保留，官方人设未覆盖
+    expect(res.nextText).toContain('嵌套猫猫人设');
+    expect(res.nextText).not.toContain('Official Agent');
+    // delegation 里的第三方叶子并入官方 delegation 分组，非官方分组只留第三方叶子+isolate，踢掉旧官方插件
+    expect(res.nextText).toContain('@acme/sub-helper');
+    expect(res.nextText).toContain('@acme/grp-plugin');
+    expect(res.nextText).toContain('customRealm: true');
+    expect(res.nextText).not.toContain('@deepseek-ai/dsh-old-tool');
+
+    // dryRun 精度测试：当仅有一个同名工具的 disabled: true 被同步恢复，added/removed 都为空但 changed 必须为 true
+    const sameToolsDisabledPatch = [
+      '- insert:',
+      '    - id: preset-same',
+      "      name: '@deepseek-ai/dsh-agent-preset'",
+      '      config:',
+      '        id: same',
+      '        name: Same',
+      '        plugins:',
+      '          - id: tool-web',
+      "            name: '@deepseek-ai/dsh-tool-web'",
+      '            disabled: true',
+      '',
+    ].join('\n');
+    const simpleOfficial = "- id: tool-web\n  name: '@deepseek-ai/dsh-tool-web'\n";
+    const dry = syncPresetToolsWithDocInPatch(sameToolsDisabledPatch, 'same', simpleOfficial, { dryRun: true });
+    expect(dry.ok).toBe(true);
+    expect(dry.diff?.added).toHaveLength(0);
+    expect(dry.diff?.removed).toHaveLength(0);
+    expect(dry.changed).toBe(true);
+  });
+
+  it('listPatchPresetIds 不受 YAML 键顺序（name 在 config 之后）影响', () => {
+    const patchReversedKeys = [
+      '- insert:',
+      '    - id: preset-rev',
+      '      config:',
+      '        id: rev-order',
+      '        name: 反序键预设',
+      '        plugins:',
+      '          - id: persona',
+      "            name: '@deepseek-ai/dsh-persona'",
+      "      name: '@deepseek-ai/dsh-agent-preset'",
+      '',
+    ].join('\n');
+    expect([...listPatchPresetIds(patchReversedKeys)]).toEqual(['rev-order']);
+  });
+
+  // ── Gemini 独立复审 6 处边界回归测试 ──
+
+  it('首行不是 - id:（如 - name: 开头）的预设可正常定位、编辑与删除，validatePatchIntegrity 兼容任意键序', () => {
+    const patchNameFirst = [
+      '- insert:',
+      "    - name: '@deepseek-ai/dsh-agent-preset'",
+      '      id: preset-nf',
+      '      config:',
+      '        id: nf',
+      '        name: NameFirst',
+      '        plugins:',
+      '          - id: persona',
+      "            name: '@deepseek-ai/dsh-persona'",
+      '          - id: tool-x',
+      "            name: '@deepseek-ai/dsh-tool-x'",
+      '',
+    ].join('\n');
+    expect([...listPatchPresetIds(patchNameFirst)]).toEqual(['nf']);
+    const toggled = togglePresetPluginInPatch(patchNameFirst, 'nf', 'tool-x', true);
+    expect(toggled.ok).toBe(true);
+    expect(toggled.nextText).toContain('disabled: true');
+    const deleted = deleteCustomPresetInPatch(toggled.nextText!, 'nf');
+    expect(deleted.ok).toBe(true);
+    expect(deleted.nextText).not.toContain('preset-nf');
+  });
+
+  it('行内空数组 plugins: [] 与 config: [] 添加/同步时剥离 []，删光顶层插件时写回 plugins: []', () => {
+    const patchEmptyArrays = [
+      '- insert:',
+      '    - id: preset-empty',
+      "      name: '@deepseek-ai/dsh-agent-preset'",
+      '      config:',
+      '        id: empty-p',
+      '        name: EmptyP',
+      '        plugins: []',
+      '',
+    ].join('\n');
+    const added = addPresetPluginsFromDocInPatch(patchEmptyArrays, 'empty-p', OFFICIAL_PTC_DOC, ['tool-fs']);
+    expect(added.ok).toBe(true);
+    expect(added.nextText).not.toContain('plugins: []');
+    expect(added.nextText).toContain('        plugins:\n          - id: tool-fs');
+    const emptied = deletePresetPluginsInPatch(added.nextText!, 'empty-p', ['tool-fs']);
+    expect(emptied.ok).toBe(true);
+    expect(emptied.nextText).toContain('plugins: []');
+
+    const patchEmptyGroupCfg = [
+      '- insert:',
+      '    - id: preset-eg',
+      "      name: '@deepseek-ai/dsh-agent-preset'",
+      '      config:',
+      '        id: eg',
+      '        name: EG',
+      '        plugins:',
+      '          - id: delegation',
+      '            name: cordis:group',
+      '            group: true',
+      '            config: []',
+      '            isolate:',
+      '              sub: true',
+      '',
+    ].join('\n');
+    const addedChild = addPresetPluginsFromDocInPatch(patchEmptyGroupCfg, 'eg', OFFICIAL_PTC_DOC, ['delegation/tool-subagent-v2']);
+    expect(addedChild.ok).toBe(true);
+    expect(addedChild.nextText).not.toContain('config: []');
+    expect(addedChild.nextText!.indexOf('tool-subagent-v2')).toBeLessThan(addedChild.nextText!.indexOf('isolate:'));
+  });
+
+  it('首行块标量 - note: |- 不吞掉同条目兄弟属性，且 0 缩进 YAML 序列正常解析', () => {
+    const patchZeroIndentAndDashScalar = [
+      '- insert:',
+      '    - id: preset-z',
+      "      name: '@deepseek-ai/dsh-agent-preset'",
+      '      config:',
+      '        id: zero-p',
+      '        name: ZeroP',
+      '        plugins:',
+      '        - note: |-',
+      '            多行备注',
+      '          id: tool-note',
+      "          name: '@deepseek-ai/dsh-tool-note'",
+      '        - id: grp0',
+      '          name: cordis:group',
+      '          group: true',
+      '          config:',
+      '          - id: child0',
+      "            name: '@deepseek-ai/dsh-child0'",
+      '',
+    ].join('\n');
+    const view = buildPresetInspectionView({ presetId: 'zero-p', patchRaw: patchZeroIndentAndDashScalar });
+    expect(view.rows.some((r) => r.id === 'tool-note')).toBe(true);
+    expect(view.rows.some((r) => r.path === 'grp0/child0')).toBe(true);
+    // 给首行是块标量的条目停用时，disabled: true 不得插进块标量正文里
+    const t = togglePresetPluginInPatch(patchZeroIndentAndDashScalar, 'zero-p', 'tool-note', true);
+    expect(t.ok).toBe(true);
+    expect(t.nextText).toContain("          name: '@deepseek-ai/dsh-tool-note'\n          disabled: true\n");
+  });
+
+  it('删除带 after: 属性的 - insert: 预设时绝不误伤 after: 或下一个顶层块的注释', () => {
+    const patchWithAfterAndComment = [
+      '# ── 预设 A ──',
+      '- insert:',
+      '    - id: preset-solo-after',
+      "      name: '@deepseek-ai/dsh-agent-preset'",
+      '      config:',
+      '        id: solo-after',
+      '        name: SoloAfter',
+      '        plugins:',
+      '          - id: tool-a',
+      "            name: '@deepseek-ai/dsh-tool-a'",
+      '  after: base-slot',
+      '',
+      '# ── 下一个顶层账号（注释必须保留）──',
+      '- id: im-qqbot-keep',
+      '  name: "@zaofan/dsh-qqbot"',
+      '',
+    ].join('\n');
+    const delSolo = deleteCustomPresetInPatch(patchWithAfterAndComment, 'solo-after');
+    expect(delSolo.ok).toBe(true);
+    expect(delSolo.nextText).not.toContain('preset-solo-after');
+    expect(delSolo.nextText).not.toContain('after: base-slot');
+    expect(delSolo.nextText).toContain('# ── 下一个顶层账号（注释必须保留）──');
+    expect(delSolo.nextText).toContain('- id: im-qqbot-keep');
+
+    const patchMultiWithAfter = [
+      '- insert:',
+      '    - id: other-first',
+      "      name: '@example/first'",
+      '    - id: preset-tail-after',
+      "      name: '@deepseek-ai/dsh-agent-preset'",
+      '      config:',
+      '        id: tail-after',
+      '        name: TailAfter',
+      '        plugins:',
+      '          - id: tool-a',
+      "            name: '@deepseek-ai/dsh-tool-a'",
+      '  after: base-slot',
+      '',
+    ].join('\n');
+    const delTail = deleteCustomPresetInPatch(patchMultiWithAfter, 'tail-after');
+    expect(delTail.ok).toBe(true);
+    expect(delTail.nextText).not.toContain('preset-tail-after');
+    expect(delTail.nextText).toContain('- id: other-first');
+    expect(delTail.nextText).toContain('  after: base-slot');
+  });
+
+  it('跨分组同名 id 精确 path 优先（删/切顶层 foo 绝不误伤 g1/foo），且同时传已存在分组和其新子项不会丢子项', () => {
+    const patchSameId = [
+      '- insert:',
+      '    - id: preset-dup',
+      "      name: '@deepseek-ai/dsh-agent-preset'",
+      '      config:',
+      '        id: dup',
+      '        name: Dup',
+      '        plugins:',
+      '          - id: g1',
+      '            name: cordis:group',
+      '            group: true',
+      '            config:',
+      '              - id: foo',
+      "                name: '@deepseek-ai/dsh-foo-in-g1'",
+      '          - id: foo',
+      "            name: '@deepseek-ai/dsh-foo-top'",
+      '',
+    ].join('\n');
+    const t = togglePresetPluginInPatch(patchSameId, 'dup', 'foo', true);
+    expect(t.ok).toBe(true);
+    const vAfterToggle = buildPresetInspectionView({ presetId: 'dup', patchRaw: t.nextText! });
+    expect(vAfterToggle.rows.find((r) => r.path === 'foo')?.disabledState).toBe('disabled');
+    expect(vAfterToggle.rows.find((r) => r.path === 'g1/foo')?.disabledState).toBe('enabled');
+
+    const d = deletePresetPluginsInPatch(patchSameId, 'dup', ['foo']);
+    expect(d.ok).toBe(true);
+    expect(d.removedPaths).toEqual(['foo']);
+    expect(d.nextText).toContain('@deepseek-ai/dsh-foo-in-g1');
+    expect(d.nextText).not.toContain('@deepseek-ai/dsh-foo-top');
+
+    // 目标已有 delegation 分组时，同时传 ['delegation', 'delegation/tool-subagent-v2'] 仍应成功加入子项
+    const addBoth = addPresetPluginsFromDocInPatch(SAMPLE_PATCH, 'myptcwhale', OFFICIAL_PTC_DOC, [
+      'delegation',
+      'delegation/tool-subagent-v2',
+    ]);
+    expect(addBoth.ok).toBe(true);
+    expect(addBoth.addedPaths).toEqual(['delegation/tool-subagent-v2']);
+    expect(addBoth.nextText).toContain('tool-subagent-v2');
+  });
 });
