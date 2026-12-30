@@ -3299,19 +3299,100 @@ export function apply(ctx) {
     } catch { /* ignore */ }
     try { return (ctx && ctx.agentPresets) || null; } catch { return null; }
   }
+  async function presetPatchMod() {
+    return import('./dist/shared/preset-patch-editor.js');
+  }
+  const BUILTIN_PRESET_LABELS = {
+    ptc: '智能体模式',
+    standard: '传统模式',
+    chat: '聊天模式',
+    minimal: '极简模式',
+  };
+  function presetDisplayNameOf(p) {
+    const id = String((p && p.id) || '');
+    const rawName = p && typeof p.name === 'string' ? p.name.trim() : '';
+    if (rawName) return rawName;
+    if (Object.prototype.hasOwnProperty.call(BUILTIN_PRESET_LABELS, id)) {
+      return BUILTIN_PRESET_LABELS[id];
+    }
+    return id;
+  }
+  /** 备份 + 原子写回 cordis.patch.yml（统一过 quoteNumericIds 与 patchCache 失效） */
+  function writePresetPatchAtomically(rawBefore, nextText, tag) {
+    const safeNext = quoteNumericIds(nextText);
+    const bak = PATCH_FILE + `.bak-${tag}-` + Date.now();
+    try { writeFileSync(bak, rawBefore, 'utf8'); } catch { /* 备份失败不阻塞 */ }
+    const tmp = PATCH_FILE + `.tmp-${process.pid}-` + Date.now() + '-' + Math.random().toString(36).slice(2, 7);
+    try {
+      writeFileSync(tmp, safeNext, 'utf8');
+      renameSync(tmp, PATCH_FILE);
+    } catch (err) {
+      try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
+      throw err;
+    }
+    patchCache = null;
+    return { backup: bak };
+  }
+  /** 检查哪些已配置账号正在使用指定 presetId（合并 patch 与自有存储） */
+  function findAccountsUsingPreset(rawPatch, presetId) {
+    const using = [];
+    try {
+      const parsed = parsePatch(rawPatch);
+      const bots = Array.isArray(parsed?.bots) ? parsed.bots : [];
+      for (const b of bots) {
+        const resolvedNs = String(yamlScalar(b?.cfg?.settingsNs || '') || b?.id || '').trim();
+        let own = {};
+        try { own = readOwnSettings(resolvedNs) || {}; } catch { own = {}; }
+        const curPreset = String(
+          (own.preset !== undefined && own.preset !== '' ? own.preset : yamlScalar(b?.cfg?.preset || '')) || '',
+        ).trim();
+        if (curPreset && curPreset === presetId) {
+          using.push(String(b.id || resolvedNs));
+        }
+      }
+    } catch { /* ignore */ }
+    return using;
+  }
+
   async function listPresets() {
     const ap = getAgentPresets();
     if (ap && typeof ap.list === 'function') {
       try {
         const arr = await ap.list();
         if (Array.isArray(arr) && arr.length) {
+          let patchIds = new Set();
+          let parseDiagFn = null;
+          try {
+            const mod = await presetPatchMod();
+            parseDiagFn = mod.parseBrokenDiagnostics;
+            if (existsSync(PATCH_FILE)) {
+              patchIds = mod.listPatchPresetIds(readFileSync(PATCH_FILE, 'utf8'));
+            }
+          } catch { /* 容错：加载编辑器模块失败时降级仅返回基本字段 */ }
+          const defaultId = typeof ap.defaultId === 'string' ? ap.defaultId : '';
           return arr
-            .map((p) => ({
-              id: String((p && p.id) || ''),
-              name: String((p && (p.name || p.id)) || ''),
-              description: String((p && p.description) || ''),
-              source: 'registry',
-            }))
+            .map((p) => {
+              const id = String((p && p.id) || '');
+              const broken = p && typeof p.broken === 'string' && p.broken.trim() ? p.broken.trim() : '';
+              const diag = broken && parseDiagFn ? parseDiagFn(broken) : { items: [], general: [] };
+              const inPatch = patchIds.has(id);
+              const builtIn = !inPatch;
+              return {
+                id,
+                name: presetDisplayNameOf(p),
+                description: String((p && p.description) || ''),
+                source: 'registry',
+                isDefault: Boolean(defaultId && id === defaultId),
+                inPatch,
+                builtIn,
+                editable: inPatch,
+                ...(broken ? {
+                  broken,
+                  brokenCount: diag.items.length || diag.general.length || 1,
+                  brokenItems: diag.items,
+                } : { brokenCount: 0, brokenItems: [] }),
+              };
+            })
             .filter((p) => p.id);
         }
       } catch { /* registry 不可用 → 回落旧目录 */ }
@@ -3323,6 +3404,11 @@ export function apply(ctx) {
       source: 'dir',
       mtime: p.mtime,
       hasChannelTools: p.hasChannelTools,
+      inPatch: false,
+      builtIn: false,
+      editable: !!p.hasChannelTools,
+      brokenCount: 0,
+      brokenItems: [],
     }));
   }
   /**
@@ -3828,6 +3914,286 @@ export function apply(ctx) {
     if (!existsSync(p) || !resolve(p).startsWith(resolve(dir) + sep)) return writeJson(res, 404, { error: '文件不存在' });
     try { writeJson(res, 200, { id, name, content: readFileSync(p, 'utf8') }); }
     catch (e) { writeJson(res, 500, { error: String(e?.message ?? e) }); }
+  });
+
+  // ── 精确预设编辑器 API（DSH 0.1.7+ / 0.4.1+ 声明式预设）：
+  //    ① /presets/inspect：逐条查看工具与分组、实时纤维状态、失效诊断原因，及可同步的官方模式列表；
+  //    ② /presets/source-rows：查看某个官方/源模式的所有工具项（供「从官方添加工具」多选）；
+  //    ③ /presets/tools/toggle：精确停用/启用单条工具或分组；
+  //    ④ /presets/tools/delete：精确删除指定工具/分组，或 pruneBroken=true 一键剔除全部失效工具；
+  //    ⑤ /presets/tools/add-from：从指定官方模式按条挑选工具补入目标自定义预设；
+  //    ⑥ /presets/tools/sync-official：dryRun Diff 预览 / 一键同步官方指定模式工具集（保留原人设与可选第三方插件）；
+  //    ⑦ /presets/delete：安全删除自定义预设（内置只读禁止删除，有账号在用时返回 409 要求二次确认）。
+  route(ctx, 'GET', '/api/qqbot-settings/presets/inspect', async (req, res) => {
+    const ap = getAgentPresets();
+    if (!ap || typeof ap.list !== 'function') {
+      return writeJson(res, 501, { error: '当前 DSH 版本未提供声明式 agentPresets 服务，不支持精确工具集检查' });
+    }
+    const q = new URL(req.url, 'http://x').searchParams;
+    const id = String(q.get('id') || '').trim();
+    if (!ID_RE.test(id)) return writeJson(res, 400, { error: '非法的预设 id' });
+    try {
+      const mod = await presetPatchMod();
+      const [allList, invList] = await Promise.all([
+        ap.list().catch(() => []),
+        typeof ap.compositionInventory === 'function' ? ap.compositionInventory().catch(() => []) : Promise.resolve([]),
+      ]);
+      const arr = Array.isArray(allList) ? allList : [];
+      const meta = arr.find((x) => x && x.id === id) || null;
+      const invEntry = Array.isArray(invList) ? invList.find((x) => x && x.id === id) : null;
+      let docYaml = '';
+      if (typeof ap.readDocument === 'function') {
+        try {
+          const doc = await ap.readDocument(id);
+          docYaml = String((doc && doc.content) || '');
+        } catch { /* ignore */ }
+      }
+      const patchRaw = existsSync(PATCH_FILE) ? readFileSync(PATCH_FILE, 'utf8') : '';
+      const patchIds = mod.listPatchPresetIds(patchRaw);
+      const inPatch = patchIds.has(id);
+      const builtIn = !inPatch;
+      if (!meta && !inPatch && !docYaml) {
+        return writeJson(res, 404, { error: `找不到预设 ${id}` });
+      }
+      const broken = (meta && typeof meta.broken === 'string' && meta.broken.trim())
+        ? meta.broken.trim()
+        : (invEntry && typeof invEntry.broken === 'string' && invEntry.broken.trim() ? invEntry.broken.trim() : undefined);
+      const defaultId = typeof ap.defaultId === 'string' ? ap.defaultId : '';
+      const view = mod.buildPresetInspectionView({
+        presetId: id,
+        name: meta ? presetDisplayNameOf(meta) : presetDisplayNameOf({ id }),
+        description: String((meta && meta.description) || ''),
+        broken,
+        isDefault: Boolean(defaultId && id === defaultId),
+        builtIn,
+        patchRaw,
+        docYaml,
+        inventoryRows: Array.isArray(invEntry?.rows) ? invEntry.rows : [],
+      });
+      // 可作为「同步/添加来源」的官方与健康预设列表（内置优先、排除已失效项）
+      const sourcePresets = arr
+        .filter((x) => x && x.id && x.id !== id && !x.broken)
+        .map((x) => ({
+          id: String(x.id),
+          name: presetDisplayNameOf(x),
+          description: String(x.description || ''),
+          builtIn: !patchIds.has(String(x.id)),
+          isDefault: Boolean(defaultId && x.id === defaultId),
+        }))
+        .sort((a, b) => Number(b.builtIn) - Number(a.builtIn) || Number(b.isDefault) - Number(a.isDefault) || a.id.localeCompare(b.id));
+      writeJson(res, 200, { ...view, sourcePresets });
+    } catch (e) {
+      writeJson(res, 500, { error: String((e && e.message) || e) });
+    }
+  });
+
+  route(ctx, 'GET', '/api/qqbot-settings/presets/source-rows', async (req, res) => {
+    const ap = getAgentPresets();
+    if (!ap || typeof ap.readDocument !== 'function') {
+      return writeJson(res, 501, { error: '宿主未提供 agentPresets.readDocument，无法读取源模式工具列表' });
+    }
+    const q = new URL(req.url, 'http://x').searchParams;
+    const sourceId = String(q.get('id') || '').trim();
+    if (!ID_RE.test(sourceId)) return writeJson(res, 400, { error: '非法的源预设 id' });
+    try {
+      const mod = await presetPatchMod();
+      const doc = await ap.readDocument(sourceId);
+      const docYaml = String((doc && doc.content) || '');
+      const view = mod.buildPresetInspectionView({
+        presetId: sourceId,
+        name: presetDisplayNameOf({ id: sourceId, name: doc?.name }),
+        description: String(doc?.description || ''),
+        builtIn: true,
+        docYaml,
+      });
+      writeJson(res, 200, { id: sourceId, name: view.name, rows: view.rows });
+    } catch (e) {
+      writeJson(res, 500, { error: '读取源预设失败：' + String((e && e.message) || e) });
+    }
+  });
+
+  route(ctx, 'POST', '/api/qqbot-settings/presets/tools/toggle', async (req, res) => {
+    const ap = getAgentPresets();
+    if (!ap) return writeJson(res, 501, { error: '当前 DSH 版本不支持声明式预设工具编辑' });
+    const body = await readJsonBody(req);
+    const id = String(body?.id ?? '').trim();
+    const targetPath = String(body?.path ?? '').trim();
+    const disabled = Boolean(body?.disabled);
+    if (!ID_RE.test(id)) return writeJson(res, 400, { error: '非法的预设 id' });
+    if (!targetPath) return writeJson(res, 400, { error: '缺少工具条目 path' });
+    if (!existsSync(PATCH_FILE)) return writeJson(res, 404, { error: 'profile cordis.patch.yml 不存在' });
+    try {
+      const mod = await presetPatchMod();
+      const raw = readFileSync(PATCH_FILE, 'utf8');
+      const r = mod.togglePresetPluginInPatch(raw, id, targetPath, disabled);
+      if (!r.ok) return writeJson(res, 400, { error: r.error || '切换失败' });
+      let backup = '';
+      if (r.changed && typeof r.nextText === 'string') {
+        backup = writePresetPatchAtomically(raw, r.nextText, 'preset-toggle').backup;
+      }
+      writeJson(res, 200, { ok: true, id, path: targetPath, disabled, changed: !!r.changed, backup });
+    } catch (e) {
+      writeJson(res, 500, { error: String((e && e.message) || e) });
+    }
+  });
+
+  route(ctx, 'POST', '/api/qqbot-settings/presets/tools/delete', async (req, res) => {
+    const ap = getAgentPresets();
+    if (!ap) return writeJson(res, 501, { error: '当前 DSH 版本不支持声明式预设工具编辑' });
+    const body = await readJsonBody(req);
+    const id = String(body?.id ?? '').trim();
+    const pruneBroken = body?.pruneBroken === true;
+    if (!ID_RE.test(id)) return writeJson(res, 400, { error: '非法的预设 id' });
+    if (!existsSync(PATCH_FILE)) return writeJson(res, 404, { error: 'profile cordis.patch.yml 不存在' });
+    try {
+      const mod = await presetPatchMod();
+      // 先完成所有异步查询（如 pruneBroken 时拉最新诊断），再同步读盘→改写→原子落盘，避免 TOCTOU 竞态
+      let liveBroken = '';
+      let liveInvRows = [];
+      if (pruneBroken) {
+        const [allList, invList] = await Promise.all([
+          typeof ap.list === 'function' ? ap.list().catch(() => []) : Promise.resolve([]),
+          typeof ap.compositionInventory === 'function' ? ap.compositionInventory().catch(() => []) : Promise.resolve([]),
+        ]);
+        const meta = Array.isArray(allList) ? allList.find((x) => x && x.id === id) : null;
+        const inv = Array.isArray(invList) ? invList.find((x) => x && x.id === id) : null;
+        liveBroken = String((meta && meta.broken) || (inv && inv.broken) || '').trim();
+        liveInvRows = Array.isArray(inv?.rows) ? inv.rows : [];
+      }
+
+      const raw = readFileSync(PATCH_FILE, 'utf8');
+      let targetPaths = Array.isArray(body?.paths)
+        ? body.paths.map((x) => String(x ?? '').trim()).filter(Boolean)
+        : [];
+      if (pruneBroken) {
+        const view = mod.buildPresetInspectionView({
+          presetId: id,
+          broken: liveBroken || undefined,
+          patchRaw: raw,
+          inventoryRows: liveInvRows,
+        });
+        targetPaths = view.rows
+          .filter((r) => !r.group && r.canDelete && (r.status === 'failed' || (r.status === 'pending' && !!r.error)))
+          .map((r) => r.path);
+        if (targetPaths.length === 0) {
+          return writeJson(res, 200, { ok: true, id, changed: false, removedPaths: [], note: '当前预设没有可剔除的失效工具' });
+        }
+      }
+      if (targetPaths.length === 0) return writeJson(res, 400, { error: '未指定要删除的工具条目' });
+      const r = mod.deletePresetPluginsInPatch(raw, id, targetPaths);
+      if (!r.ok) return writeJson(res, 400, { error: r.error || '删除工具失败' });
+      let backup = '';
+      if (r.changed && typeof r.nextText === 'string') {
+        backup = writePresetPatchAtomically(raw, r.nextText, 'preset-deltools').backup;
+      }
+      writeJson(res, 200, { ok: true, id, changed: !!r.changed, removedPaths: r.removedPaths || [], backup });
+    } catch (e) {
+      writeJson(res, 500, { error: String((e && e.message) || e) });
+    }
+  });
+
+  route(ctx, 'POST', '/api/qqbot-settings/presets/tools/add-from', async (req, res) => {
+    const ap = getAgentPresets();
+    if (!ap || typeof ap.readDocument !== 'function') {
+      return writeJson(res, 501, { error: '宿主未提供 agentPresets.readDocument，无法从其他模式添加工具' });
+    }
+    const body = await readJsonBody(req);
+    const id = String(body?.id ?? '').trim();
+    const sourceId = String(body?.sourceId ?? '').trim();
+    const paths = Array.isArray(body?.paths) ? body.paths.map((x) => String(x ?? '').trim()).filter(Boolean) : [];
+    if (!ID_RE.test(id) || !ID_RE.test(sourceId)) return writeJson(res, 400, { error: '非法的预设 id' });
+    if (paths.length === 0) return writeJson(res, 400, { error: '请至少选择一个要添加的工具' });
+    if (!existsSync(PATCH_FILE)) return writeJson(res, 404, { error: 'profile cordis.patch.yml 不存在' });
+    try {
+      const mod = await presetPatchMod();
+      const doc = await ap.readDocument(sourceId);
+      const docYaml = String((doc && doc.content) || '');
+      if (!docYaml.trim()) return writeJson(res, 404, { error: `源预设 ${sourceId} 的组成为空` });
+      const raw = readFileSync(PATCH_FILE, 'utf8');
+      const r = mod.addPresetPluginsFromDocInPatch(raw, id, docYaml, paths);
+      if (!r.ok) return writeJson(res, 400, { error: r.error || '添加工具失败' });
+      let backup = '';
+      if (r.changed && typeof r.nextText === 'string') {
+        backup = writePresetPatchAtomically(raw, r.nextText, 'preset-addtools').backup;
+      }
+      writeJson(res, 200, {
+        ok: true,
+        id,
+        sourceId,
+        changed: !!r.changed,
+        addedPaths: r.addedPaths || [],
+        skippedPaths: r.skippedPaths || [],
+        backup,
+      });
+    } catch (e) {
+      writeJson(res, 500, { error: String((e && e.message) || e) });
+    }
+  });
+
+  route(ctx, 'POST', '/api/qqbot-settings/presets/tools/sync-official', async (req, res) => {
+    const ap = getAgentPresets();
+    if (!ap || typeof ap.readDocument !== 'function') {
+      return writeJson(res, 501, { error: '宿主未提供 agentPresets.readDocument，无法同步官方模式工具集' });
+    }
+    const body = await readJsonBody(req);
+    const id = String(body?.id ?? '').trim();
+    const sourceId = String(body?.sourceId ?? '').trim();
+    const keepCustomPlugins = body?.keepCustomPlugins !== false;
+    const dryRun = body?.dryRun === true;
+    if (!ID_RE.test(id) || !ID_RE.test(sourceId)) return writeJson(res, 400, { error: '非法的预设 id' });
+    if (id === sourceId) return writeJson(res, 400, { error: '源预设不能与当前预设相同' });
+    if (!existsSync(PATCH_FILE)) return writeJson(res, 404, { error: 'profile cordis.patch.yml 不存在' });
+    try {
+      const mod = await presetPatchMod();
+      const doc = await ap.readDocument(sourceId);
+      const docYaml = String((doc && doc.content) || '');
+      if (!docYaml.trim()) return writeJson(res, 404, { error: `官方源预设 ${sourceId} 的组成为空` });
+      const raw = readFileSync(PATCH_FILE, 'utf8');
+      const r = mod.syncPresetToolsWithDocInPatch(raw, id, docYaml, { keepCustomPlugins, dryRun });
+      if (!r.ok) return writeJson(res, 400, { error: r.error || '同步失败' });
+      if (dryRun) {
+        return writeJson(res, 200, { ok: true, dryRun: true, id, sourceId, changed: !!r.changed, diff: r.diff });
+      }
+      let backup = '';
+      if (r.changed && typeof r.nextText === 'string') {
+        backup = writePresetPatchAtomically(raw, r.nextText, 'preset-sync').backup;
+      }
+      writeJson(res, 200, { ok: true, id, sourceId, changed: !!r.changed, diff: r.diff, backup });
+    } catch (e) {
+      writeJson(res, 500, { error: String((e && e.message) || e) });
+    }
+  });
+
+  route(ctx, 'POST', '/api/qqbot-settings/presets/delete', async (req, res) => {
+    const ap = getAgentPresets();
+    if (!ap) return writeJson(res, 501, { error: '当前 DSH 版本不支持在线删除声明式预设' });
+    const body = await readJsonBody(req);
+    const id = String(body?.id ?? '').trim();
+    const force = body?.force === true;
+    if (!ID_RE.test(id)) return writeJson(res, 400, { error: '非法的预设 id' });
+    if (!existsSync(PATCH_FILE)) return writeJson(res, 404, { error: 'profile cordis.patch.yml 不存在' });
+    try {
+      const mod = await presetPatchMod();
+      const raw = readFileSync(PATCH_FILE, 'utf8');
+      const patchIds = mod.listPatchPresetIds(raw);
+      if (!patchIds.has(id)) {
+        return writeJson(res, 403, { error: `预设 ${id} 属于宿主内置预设（不在 cordis.patch.yml 中），不可删除` });
+      }
+      const inUseBy = findAccountsUsingPreset(raw, id);
+      if (inUseBy.length > 0 && !force) {
+        return writeJson(res, 409, {
+          error: `以下账号正在使用预设「${id}」：${inUseBy.join('、')}。请先改绑账号预设，或确认强制删除。`,
+          inUseBy,
+          needConfirm: true,
+        });
+      }
+      const r = mod.deleteCustomPresetInPatch(raw, id);
+      if (!r.ok) return writeJson(res, 400, { error: r.error || '删除预设失败' });
+      const { backup } = writePresetPatchAtomically(raw, r.nextText, 'preset-delete');
+      writeJson(res, 200, { ok: true, deletedId: id, inUseBy, backup });
+    } catch (e) {
+      writeJson(res, 500, { error: String((e && e.message) || e) });
+    }
   });
 
   // ── QQ 菜单/指令面板管理: 经 GroupAdminClient 转发官方接口(v2/menu、v2/panels CRUD+target)。
