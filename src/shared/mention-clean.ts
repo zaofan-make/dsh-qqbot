@@ -75,10 +75,19 @@ export function replaceBotMention(
     return out;
   }
 
-  // ② 无 mentions 元数据 + wasMentioned + 恰好 1 个 @ 标记 → 兜底替换
+  // ② 无 is_you:true 元数据 + wasMentioned + 恰好 1 个 @ 标记 → 兜底替换；
+  //    但若 mentions 已明确把该被提及 ID 标成 is_you:false（例如只 @ 群友，晚挂点
+  //    decide({ mention: 'force' }) 强置 wasMentioned），严禁把群友误替换成 @bot。
   if (wasMentioned) {
     const all = [...text.matchAll(/<@!?([A-Za-z0-9]+)>/g)];
-    if (all.length === 1) return text.replace(/<@!?[A-Za-z0-9]+>/g, '@bot');
+    if (all.length === 1) {
+      const onlyId = all[0]![1]!;
+      const explicitlyNotYou = Array.isArray(mentions)
+        && mentions.some((m) => m && m.is_you === false && (!m.id || m.id === onlyId));
+      if (!explicitlyNotYou) {
+        return text.replace(/<@!?[A-Za-z0-9]+>/g, '@bot');
+      }
+    }
   }
 
   return text;

@@ -43,7 +43,7 @@ import { aggKeyOf, pushAggImage } from '../features/image-aggregate.js';
 import { onPeerReset } from '../features/pending-silent.js';
 import { applyInjectRules } from '../transport/inject-rules.js';
 import { appendFileSync } from 'node:fs';
-import { extractSlashCommandTextForSelf, stripLeadingMentions, type MentionLike } from '../shared/mention-clean.js';
+import { extractSlashCommandTextForSelf, replaceBotMention, stripLeadingMentions, type MentionLike } from '../shared/mention-clean.js';
 import { formatOtherBotLabel, isMessageFromBot } from '../shared/bot-attribution.js';
 import { extractQqNudge } from '../shared/qq-nudge.js';
 import { peerOfMessage } from '../shared/peer-key.js';
@@ -398,10 +398,17 @@ export function buildInterjectText(
       kind?: unknown; groupOpenid?: unknown;
       content?: unknown; senderName?: unknown; senderId?: unknown;
       attachments?: unknown; messageId?: unknown; platformRef?: { chatKey?: string };
+      mentions?: MentionLike[];
     };
     const chatKey = String(m.platformRef?.chatKey ?? '').trim() || undefined;
     const atts = attachmentNote(m.attachments, e.processed, { dataRoot, chatKey, stickerDir });
-    const rawContent = String(m.content ?? '').trim();
+    // 先把 @自己 的 32 位 openid 清洗成 `@bot`（与 inbound.ts / media-history.ts 同口径），
+    // 避免落入下方 resolveMentionNames 后因机器人不在群成员台账而被兜底截成 `@前6位`。
+    const rawContent = replaceBotMention(
+      String(m.content ?? '').trim(),
+      Array.isArray(m.mentions) ? m.mentions : undefined,
+      e.wasMentioned,
+    );
     const gid = m.kind === 'group' ? String(m.groupOpenid ?? '').trim() : '';
     const resolvedContent = gid ? resolveMentionNames(rawContent, stickerDir, gid, nameLookup) : rawContent;
     const body = [resolvedContent, atts].filter(Boolean).join(' ') || '(无文字内容)';
@@ -1082,7 +1089,18 @@ export function debounceLayer(
           const hist: Array<HistoryEntry & { mentioned?: boolean; me?: boolean; isBot?: boolean }> = merged
             .filter(m => m !== cur)
             .map(m => {
-              const baseContent = m.content ?? String(m.msg?.content ?? '');
+              const baseContent = m.content != null
+                ? m.content
+                : resolveMentionNames(
+                  replaceBotMention(
+                    String(m.msg?.content ?? ''),
+                    Array.isArray(m.msg?.mentions) ? (m.msg.mentions as MentionLike[]) : undefined,
+                    m.wasMentioned,
+                  ),
+                  stickerDirOf(config),
+                  gid,
+                  w.nameLookup,
+                );
               return {
                 senderId: m.senderId ?? '',
                 senderName: m.senderName,

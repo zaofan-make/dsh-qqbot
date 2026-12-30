@@ -132,11 +132,11 @@ export interface QQBotSender {
     content: { title: string; description: string; url: string; pic_url: string };
   }): Promise<unknown>;
   openStream(target: ReplyTarget): StreamSessionLike;
-  /** 发送富媒体(图片/语音/视频/文件)；url/localPath 二选一；返回新消息 id(若可得) */
+  /** 发送富媒体(图片/语音/视频/文件)；url/localPath 二选一；file 可选指定 fileName；返回新消息 id(若可得) */
   sendMedia(
     target: ReplyTarget,
     kind: 'image' | 'video' | 'voice' | 'file',
-    source: { url?: string; localPath?: string },
+    source: { url?: string; localPath?: string; fileName?: string },
   ): Promise<{ id?: string }>;
   /** 撤本 bot 最近发给该 peer 的消息；成功返回 true */
   recallLast(target: ReplyTarget): Promise<boolean>;

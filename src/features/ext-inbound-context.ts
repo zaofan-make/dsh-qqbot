@@ -72,6 +72,7 @@ import { lastBotReplyOf } from './bot-reply-memo.js';
 // ★ 统一能力包（2026-10-12 主人定「能力面对齐」）：入站扩展与另外四套共用同一份能力实现，
 //   见 `decorate()` 里那段「★★ 能力面对齐 ★★」；别再给入站侧另造一套平行 API。
 import { makeExtCaps, type ExtInboundCaps } from './ext-capabilities.js';
+import { buildGatewayEventScope, getActiveGatewayOwner } from './ext-gateway-events.js';
 import {
   resolveChannelInfo,
   type ChannelInfoOrProvider,
@@ -212,17 +213,24 @@ export interface ExtCtxSession {
   noted: Set<string>;
   /** 已告警过的提示（一次性，防刷屏） */
   warned: Set<string>;
+  /** 按扩展路径缓存的绑定能力包：让同一扩展在 onInbound 与 onDecide 间复用状态（如 lastRegisteredCardId），同时隔离不同扩展 */
+  boundCapsByKey?: Map<string, ReturnType<typeof makeExtCaps>>;
 }
 
 const SESSIONS = new WeakMap<object, ExtCtxSession>();
+const DECORATED_CAP_KEYS = new WeakMap<object, Set<string>>();
 
 /**
  * 记一次破坏性动作（按**当前扩展路径**分开记）。
  * 熔断的增量判定必须用 {@link destructiveCountOf} 按同一路径读，
  * 否则 A 的 `await next()` 会把下游 B 的动作算成自己的。
  */
-export function bumpDestructive(s: ExtCtxSession): void {
-  const k = (s.current?.path || s.current?.file) ?? "";
+export function bumpDestructive(
+  s: ExtCtxSession,
+  curOverride?: { file: string; name: string; path?: string },
+): void {
+  const cur = curOverride ?? s.current;
+  const k = (cur?.path || cur?.file) ?? "";
   s.destructiveByPath.set(k, (s.destructiveByPath.get(k) ?? 0) + 1);
   s.destructiveCount += 1;
 }
@@ -261,6 +269,8 @@ export function ensureExtSession(
     if (env.appId && !s.env.appId) s.env.appId = env.appId;
     if (!s.env.owners.length && env.owners.length) s.env.owners = env.owners;
     if (env.resolveAgent && !s.env.resolveAgent) s.env.resolveAgent = env.resolveAgent;
+    if (env.sender && !s.env.sender) s.env.sender = env.sender;
+    if (env.replyTarget && !s.env.replyTarget) s.env.replyTarget = env.replyTarget;
   }
   return s;
 }
@@ -294,13 +304,14 @@ export function enterExtension(
 // ══════════════════════════════════════════════════════════════
 
 /** 扩展展示名（日志/审计署名）：没有 current 时兜一个匿名 */
-function who(s: ExtCtxSession): string {
-  return s.current?.name || s.current?.file || '(匿名扩展)';
+function who(s: ExtCtxSession, curOverride?: { file: string; name: string; path?: string }): string {
+  const cur = curOverride ?? s.current;
+  return cur?.name || cur?.file || '(匿名扩展)';
 }
 
 /** 告警（带扩展名；日志接口缺 warn 时静默） */
-function warn(s: ExtCtxSession, msg: string): void {
-  try { s.env.logger?.warn?.(`[ext-inbound:${who(s)}] ${msg}`); } catch { /* ignore */ }
+function warn(s: ExtCtxSession, msg: string, curOverride?: { file: string; name: string; path?: string }): void {
+  try { s.env.logger?.warn?.(`[ext-inbound:${who(s, curOverride)}] ${msg}`); } catch { /* ignore */ }
 }
 
 /** 同一句提示只告警一次（群消息多，别刷屏；改文件热重载后自然重置） */
@@ -321,11 +332,16 @@ function rootOk(s: ExtCtxSession): boolean {
   return false;
 }
 
-/** 写审计（署名当前扩展；**永不抛出**） */
-function audit(s: ExtCtxSession, entry: Parameters<typeof appendAudit>[1]): void {
+/** 写审计（署名当前扩展或固定覆盖归属；**永不抛出**） */
+function audit(
+  s: ExtCtxSession,
+  entry: Parameters<typeof appendAudit>[1],
+  curOverride?: { file: string; name: string; path?: string },
+): void {
   try {
     if (!rootOk(s)) return;
-    appendAudit(s.env.dataRoot, { file: s.current?.file, name: s.current?.name, ...entry });
+    const cur = curOverride ?? s.current;
+    appendAudit(s.env.dataRoot, { file: cur?.file, name: cur?.name, ...entry });
   } catch { /* ignore */ }
 }
 
@@ -408,8 +424,15 @@ function quotedOf(ctx: MiddlewareContext): { text: string; fromSelf: boolean; id
 // ══════════════════════════════════════════════════════════════
 
 /** 消灭：只置标记 —— 真正"不往下走"由运行器的 next 包装执行（置位后再调 next() 也无效） */
-function annihilate(ctx: MiddlewareContext, s: ExtCtxSession, opts?: { reason?: string; ownerAck?: boolean }): boolean {
+function annihilate(
+  ctx: MiddlewareContext,
+  s: ExtCtxSession,
+  opts?: { reason?: string; ownerAck?: boolean },
+  curOverride?: { file: string; name: string; path?: string },
+): boolean {
   try {
+    const cur = curOverride ?? s.current;
+    const extKey = (cur?.path || cur?.file) ?? '';
     const reason = typeof opts?.reason === 'string' ? opts.reason : undefined;
     /**
      * ★ 2026-10-14 新增：**`ownerAck`**（主人定："那就把主人的消息也消灭"）。
@@ -426,8 +449,8 @@ function annihilate(ctx: MiddlewareContext, s: ExtCtxSession, opts?: { reason?: 
     const ownerAck = opts?.ownerAck === true;
     // ① 挂点检查：晚挂点已经记过群历史了，"消灭=不进历史"在那一步做不到
     if (s.phase !== 'inbound') {
-      warn(s, 'annihilate 只在早挂点 onInbound 有效（晚挂点 already 记过群历史；想拦掉这条就直接不调 next()）');
-      audit(s, { action: 'annihilate', reason, result: 'refused-late-hook' });
+      warn(s, 'annihilate 只在早挂点 onInbound 有效（晚挂点 already 记过群历史；想拦掉这条就直接不调 next()）', curOverride);
+      audit(s, { action: 'annihilate', reason, result: 'refused-late-hook' }, curOverride);
       s.annihilateRefused = { reason: 'annihilate 只在早挂点 onInbound 有效' };
       return false;
     }
@@ -435,41 +458,46 @@ function annihilate(ctx: MiddlewareContext, s: ExtCtxSession, opts?: { reason?: 
     const sender = senderOf(ctx);
     const senderIsOwner = ownerOf(s, sender);
     if (senderIsOwner && !ownerAck) {
-      warn(s, `拒绝消灭：发送者 ${sender} 在主人口令白名单里（白名单最高优先，本条照常放行）`);
-      audit(s, { action: 'annihilate', target: sender, reason, result: 'refused-owner' });
+      warn(s, `拒绝消灭：发送者 ${sender} 在主人口令白名单里（白名单最高优先，本条照常放行）`, curOverride);
+      audit(s, { action: 'annihilate', target: sender, reason, result: 'refused-owner' }, curOverride);
       s.annihilateRefused = { reason: '发送者是主人（白名单最高优先）' };
       return false;
     }
     if (senderIsOwner && ownerAck) {
       warn(s, 'ownerAck 生效：主人的消息被消灭（' + (reason ?? '未给原因')
-        + '）—— 扩展已声明「内容已另行处置」');
+        + '）—— 扩展已声明「内容已另行处置」', curOverride);
     }
     // ③ 熔断
-    const gate = checkDestructiveAllowed((s.current?.path || s.current?.file) ?? '');
+    const gate = checkDestructiveAllowed(extKey);
     if (!gate.ok) {
-      warn(s, `熔断中，annihilate 被拒（${gate.reason}）—— 本条消息照常放行`);
-      audit(s, { action: 'annihilate', target: sender, reason, result: 'refused-breaker' });
+      warn(s, `熔断中，annihilate 被拒（${gate.reason}）—— 本条消息照常放行`, curOverride);
+      audit(s, { action: 'annihilate', target: sender, reason, result: 'refused-breaker' }, curOverride);
       s.annihilateRefused = { reason: `熔断：${gate.reason}` };
       return false;
     }
     s.annihilate = reason ? { reason } : {};
-    bumpDestructive(s);
-    noteDestructive((s.current?.path || s.current?.file) ?? '');
-    audit(s, { action: 'annihilate', target: sender, reason, text: textOf(ctx), result: ownerAck ? 'ok-owner-ack' : 'ok' });
+    bumpDestructive(s, curOverride);
+    noteDestructive(extKey);
+    audit(s, { action: 'annihilate', target: sender, reason, text: textOf(ctx), result: ownerAck ? 'ok-owner-ack' : 'ok' }, curOverride);
     return true;
   } catch (err) {
-    warn(s, `annihilate 异常(已忽略): ${err instanceof Error ? err.message : String(err)}`);
+    warn(s, `annihilate 异常(已忽略): ${err instanceof Error ? err.message : String(err)}`, curOverride);
     return false;
   }
 }
 
 /** 改写文本：直接改 `ctx.message.content`（早挂点在记历史之前 ⇒ 群历史里也是改后的文本） */
-function rewrite(ctx: MiddlewareContext, s: ExtCtxSession, opts?: { text?: string; reason?: string }): boolean {
+function rewrite(
+  ctx: MiddlewareContext,
+  s: ExtCtxSession,
+  opts?: { text?: string; reason?: string },
+  curOverride?: { file: string; name: string; path?: string },
+): boolean {
   try {
     const raw = opts?.text;
     if (typeof raw !== 'string') {
-      warn(s, 'rewrite 需要 { text: "改写后的文本" }（收到非字符串，已忽略）');
-      audit(s, { action: 'rewrite', result: 'refused-invalid' });
+      warn(s, 'rewrite 需要 { text: "改写后的文本" }（收到非字符串，已忽略）', curOverride);
+      audit(s, { action: 'rewrite', result: 'refused-invalid' }, curOverride);
       return false;
     }
     const before = textOf(ctx);
@@ -481,14 +509,14 @@ function rewrite(ctx: MiddlewareContext, s: ExtCtxSession, opts?: { text?: strin
       reason: typeof opts?.reason === 'string' ? opts.reason : undefined,
       text: `→ ${raw}`,
       result: s.phase === 'inbound' ? 'ok' : 'ok-late-hook(群历史里仍是原文)',
-    });
+    }, curOverride);
     // 改写前后都记一笔（debug 级）：排查"到底改没改"最直接
     try {
-      s.env.logger?.debug?.(`[ext-inbound:${who(s)}] rewrite: "${before.slice(0, 30)}" → "${raw.slice(0, 30)}"`);
+      s.env.logger?.debug?.(`[ext-inbound:${who(s, curOverride)}] rewrite: "${before.slice(0, 30)}" → "${raw.slice(0, 30)}"`);
     } catch { /* ignore */ }
     return true;
   } catch (err) {
-    warn(s, `rewrite 异常(已忽略): ${err instanceof Error ? err.message : String(err)}`);
+    warn(s, `rewrite 异常(已忽略): ${err instanceof Error ? err.message : String(err)}`, curOverride);
     return false;
   }
 }
@@ -572,16 +600,23 @@ function resolveAgentOf(ctx: MiddlewareContext, s: ExtCtxSession): unknown {
  * ⚠️ 白名单：**主人（owners）的消息允许被 `silentInto`**（内容仍进上下文，不存在"被吞"的风险），
  *    但要**落审计**、并**计入熔断**（见文件头 ① 的说明）。这条不受 `annihilate` 的白名单限制。
  */
-function silentInto(ctx: MiddlewareContext, s: ExtCtxSession, arg?: unknown): boolean {
+function silentInto(
+  ctx: MiddlewareContext,
+  s: ExtCtxSession,
+  arg?: unknown,
+  curOverride?: { file: string; name: string; path?: string },
+): boolean {
   let body = '';
   let reason: string | undefined;
   try {
+    const cur = curOverride ?? s.current;
+    const extKey = (cur?.path || cur?.file) ?? '';
     // ① 参数归一化（形状不合法直接拒：绝不把未知对象 String() 之后塞进上下文）
     const parsed = parseSilentArg(ctx, s, arg);
     if (parsed === null) {
       warn(s, 'silentInto 只认 ctx.silentInto() / ctx.silentInto("文本") / ctx.silentInto({ text, reason })；' +
-        '收到别的形状，本次不注入');
-      audit(s, { action: 'silentInto', target: senderOf(ctx), result: 'refused-invalid' });
+        '收到别的形状，本次不注入', curOverride);
+      audit(s, { action: 'silentInto', target: senderOf(ctx), result: 'refused-invalid' }, curOverride);
       return false;
     }
     body = parsed.text.trim();
@@ -589,23 +624,23 @@ function silentInto(ctx: MiddlewareContext, s: ExtCtxSession, arg?: unknown): bo
 
     // ② 空文本不注入（别往上下文里塞空消息）
     if (!body) {
-      warn(s, 'silentInto 拿到空文本（这条没有正文，或者你传了空白）⇒ 不注入');
-      audit(s, { action: 'silentInto', target: senderOf(ctx), reason, result: 'refused-empty' });
+      warn(s, 'silentInto 拿到空文本（这条没有正文，或者你传了空白）⇒ 不注入', curOverride);
+      audit(s, { action: 'silentInto', target: senderOf(ctx), reason, result: 'refused-empty' }, curOverride);
       return false;
     }
 
     // ③ 幂等：同一条消息只注入一次（早/晚挂点共用一份会话 ⇒ 跨挂点也只塞一次）
     if (s.silentInto?.injected) {
-      audit(s, { action: 'silentInto', target: senderOf(ctx), reason, text: body, result: 'ok-duplicate' });
+      audit(s, { action: 'silentInto', target: senderOf(ctx), reason, text: body, result: 'ok-duplicate' }, curOverride);
       return true;   // 内容是**在**上下文里的（先前那次已成功），所以这里算成功
     }
 
     // ④ 熔断：silentInto 计入"破坏性动作"（它同样能大规模改变会话内容），超阈值与 annihilate 一起停
-    const gate = checkDestructiveAllowed((s.current?.path || s.current?.file) ?? '');
+    const gate = checkDestructiveAllowed(extKey);
     if (!gate.ok) {
       warn(s, `熔断中，silentInto 被拒（${gate.reason}）—— 没注入成功；` +
-        '要稳妥请自己判返回值（`if (!ctx.silentInto()) return next()`）');
-      audit(s, { action: 'silentInto', target: senderOf(ctx), reason, text: body, result: 'refused-breaker' });
+        '要稳妥请自己判返回值（`if (!ctx.silentInto()) return next()`）', curOverride);
+      audit(s, { action: 'silentInto', target: senderOf(ctx), reason, text: body, result: 'refused-breaker' }, curOverride);
       return false;
     }
 
@@ -618,7 +653,7 @@ function silentInto(ctx: MiddlewareContext, s: ExtCtxSession, arg?: unknown): bo
         'silentInto 拿不到宿主 agent（该会话还没建立？）或它没有 inject() ⇒ 本条没进上下文。' +
         '注意：这里**不会**替你放行这条消息 —— 若你接着 return 且不调 next()，它就真的既不进上下文也不进历史了',
       );
-      audit(s, { action: 'silentInto', target: senderOf(ctx), reason, text: body, result: 'failed-no-agent' });
+      audit(s, { action: 'silentInto', target: senderOf(ctx), reason, text: body, result: 'failed-no-agent' }, curOverride);
       return false;
     }
 
@@ -629,21 +664,26 @@ function silentInto(ctx: MiddlewareContext, s: ExtCtxSession, arg?: unknown): bo
     (inject as (m: unknown) => void).call(agent, msg);
 
     s.silentInto = { injected: true, result: 'ok', chars: body.length };
-    bumpDestructive(s);                    // 熔断统计认它（与 annihilate/muteUser 同一本账）
-    noteDestructive((s.current?.path || s.current?.file) ?? '');
-    audit(s, { action: 'silentInto', target: senderOf(ctx), reason, text: body, result: 'ok' });
+    bumpDestructive(s, curOverride);                    // 熔断统计认它（与 annihilate/muteUser 同一本账）
+    noteDestructive(extKey);
+    audit(s, { action: 'silentInto', target: senderOf(ctx), reason, text: body, result: 'ok' }, curOverride);
     return true;
   } catch (err) {
-    warn(s, `silentInto 注入失败(已忽略, 未抛到链上): ${err instanceof Error ? err.message : String(err)}`);
+    warn(s, `silentInto 注入失败(已忽略, 未抛到链上): ${err instanceof Error ? err.message : String(err)}`, curOverride);
     try {
-      audit(s, { action: 'silentInto', target: senderOf(ctx), reason, text: body, result: 'failed-inject' });
+      audit(s, { action: 'silentInto', target: senderOf(ctx), reason, text: body, result: 'failed-inject' }, curOverride);
     } catch { /* audit 自身永不抛，这里只是保险 */ }
     return false;
   }
 }
 
 /** 强制入站：写 `ctx.state.qqInboundForceWake` —— 门控/评分/冷却三处都认这个标记 */
-function forceWake(ctx: MiddlewareContext, s: ExtCtxSession, opts?: { reason?: string }): boolean {
+function forceWake(
+  ctx: MiddlewareContext,
+  s: ExtCtxSession,
+  opts?: { reason?: string },
+  curOverride?: { file: string; name: string; path?: string },
+): boolean {
   try {
     const reason = typeof opts?.reason === 'string' ? opts.reason : undefined;
     const st = ctx.state as Record<string, unknown>;
@@ -656,10 +696,10 @@ function forceWake(ctx: MiddlewareContext, s: ExtCtxSession, opts?: { reason?: s
       reason,
       text: textOf(ctx),
       result: s.phase === 'inbound' ? 'ok' : 'ok-late-hook(门控已过，只免评分/冷却)',
-    });
+    }, curOverride);
     return true;
   } catch (err) {
-    warn(s, `forceWake 异常(已忽略): ${err instanceof Error ? err.message : String(err)}`);
+    warn(s, `forceWake 异常(已忽略): ${err instanceof Error ? err.message : String(err)}`, curOverride);
     return false;
   }
 }
@@ -669,7 +709,12 @@ function forceWake(ctx: MiddlewareContext, s: ExtCtxSession, opts?: { reason?: s
  *   与 `silentInto` 的区别：扩展照常调 `next()`，让下游完成图片下载/多模态组包/引用解析/会话创建，
  *   最后在 `handleInbound` 静默追加进上下文、不唤醒 LLM（支持纯图、多图、主人消息、未建档会话）。
  */
-function silentOnly(ctx: MiddlewareContext, s: ExtCtxSession, opts?: { reason?: string }): boolean {
+function silentOnly(
+  ctx: MiddlewareContext,
+  s: ExtCtxSession,
+  opts?: { reason?: string },
+  curOverride?: { file: string; name: string; path?: string },
+): boolean {
   try {
     const reason = typeof opts?.reason === 'string' ? opts.reason : undefined;
     const st = ctx.state as Record<string, unknown>;
@@ -682,27 +727,32 @@ function silentOnly(ctx: MiddlewareContext, s: ExtCtxSession, opts?: { reason?: 
       reason,
       text: textOf(ctx),
       result: 'ok',
-    });
+    }, curOverride);
     return true;
   } catch (err) {
-    warn(s, `silentOnly 异常(已忽略): ${err instanceof Error ? err.message : String(err)}`);
+    warn(s, `silentOnly 异常(已忽略): ${err instanceof Error ? err.message : String(err)}`, curOverride);
     return false;
   }
 }
 
 /** 覆盖 @ 判定（晚挂点专用：`ctx.state.mention` 是 mentionGate 刚写的） */
-function decide(ctx: MiddlewareContext, s: ExtCtxSession, opts?: { mention?: string; reason?: string }): boolean {
+function decide(
+  ctx: MiddlewareContext,
+  s: ExtCtxSession,
+  opts?: { mention?: string; reason?: string },
+  curOverride?: { file: string; name: string; path?: string },
+): boolean {
   try {
     const mode = opts?.mention === 'force' ? 'force' : opts?.mention === 'ignore' ? 'ignore' : undefined;
     const reason = typeof opts?.reason === 'string' ? opts.reason : undefined;
     if (!mode) {
-      warn(s, "decide 需要 { mention: 'ignore' | 'force' }（收到别的值，已忽略）");
-      audit(s, { action: 'decide', reason, result: 'refused-invalid' });
+      warn(s, "decide 需要 { mention: 'ignore' | 'force' }（收到别的值，已忽略）", curOverride);
+      audit(s, { action: 'decide', reason, result: 'refused-invalid' }, curOverride);
       return false;
     }
     if (s.phase !== 'decide') {
-      warn(s, 'decide 只在晚挂点 onDecide 有效（早挂点在 mentionGate 之前，ctx.state.mention 还没写出来）');
-      audit(s, { action: 'decide', reason, result: 'refused-early-hook' });
+      warn(s, 'decide 只在晚挂点 onDecide 有效（早挂点在 mentionGate 之前，ctx.state.mention 还没写出来）', curOverride);
+      audit(s, { action: 'decide', reason, result: 'refused-early-hook' }, curOverride);
       return false;
     }
     const st = ctx.state as { mention?: { wasMentioned?: boolean } | undefined };
@@ -716,10 +766,10 @@ function decide(ctx: MiddlewareContext, s: ExtCtxSession, opts?: { mention?: str
       reason,
       text: `mention=${mode}`,
       result: 'ok',
-    });
+    }, curOverride);
     return true;
   } catch (err) {
-    warn(s, `decide 异常(已忽略): ${err instanceof Error ? err.message : String(err)}`);
+    warn(s, `decide 异常(已忽略): ${err instanceof Error ? err.message : String(err)}`, curOverride);
     return false;
   }
 }
@@ -729,111 +779,137 @@ function muteUser(
   ctx: MiddlewareContext,
   s: ExtCtxSession,
   opts?: { id?: string; minutes?: number; reason?: string; by?: string },
+  curOverride?: { file: string; name: string; path?: string },
 ): ExtMute | false {
   try {
+    const cur = curOverride ?? s.current;
+    const extKey = (cur?.path || cur?.file) ?? '';
+    const extFile = cur?.file ?? '(unknown)';
     const id = String(opts?.id ?? senderOf(ctx) ?? '').trim();
     const reason = typeof opts?.reason === 'string' ? opts.reason : undefined;
     if (!id) {
-      warn(s, 'muteUser 需要 { id }（缺省 = 当前发送者；这条两个都没拿到，已忽略）');
-      audit(s, { action: 'muteUser', reason, result: 'refused-invalid' });
+      warn(s, 'muteUser 需要 { id }（缺省 = 当前发送者；这条两个都没拿到，已忽略）', curOverride);
+      audit(s, { action: 'muteUser', reason, result: 'refused-invalid' }, curOverride);
       return false;
     }
     if (ownerOf(s, id)) {
-      warn(s, `拒绝禁言：${id} 在主人口令白名单里（白名单最高优先）`);
-      audit(s, { action: 'muteUser', target: id, reason, result: 'refused-owner' });
+      warn(s, `拒绝禁言：${id} 在主人口令白名单里（白名单最高优先）`, curOverride);
+      audit(s, { action: 'muteUser', target: id, reason, result: 'refused-owner' }, curOverride);
       return false;
     }
-    const gate = checkDestructiveAllowed((s.current?.path || s.current?.file) ?? '');
+    const gate = checkDestructiveAllowed(extKey);
     if (!gate.ok) {
-      warn(s, `熔断中，muteUser 被拒（${gate.reason}）`);
-      audit(s, { action: 'muteUser', target: id, reason, result: 'refused-breaker' });
+      warn(s, `熔断中，muteUser 被拒（${gate.reason}）`, curOverride);
+      audit(s, { action: 'muteUser', target: id, reason, result: 'refused-breaker' }, curOverride);
       return false;
     }
     if (!rootOk(s)) return false;
     const minutes = Number(opts?.minutes);
-    const entry = stateMuteUser(s.env.dataRoot, s.current?.file ?? '(unknown)', {
+    const entry = stateMuteUser(s.env.dataRoot, extFile, {
       id,
       minutes: Number.isFinite(minutes) ? minutes : 0,
       ...(reason ? { reason } : {}),
-      by: typeof opts?.by === 'string' && opts.by ? opts.by : who(s),
+      by: typeof opts?.by === 'string' && opts.by ? opts.by : who(s, curOverride),
     });
     if (!entry) {
-      warn(s, `muteUser 写名单失败（数据根不可写？）: ${id}`);
-      audit(s, { action: 'muteUser', target: id, reason, result: 'failed-write' });
+      warn(s, `muteUser 写名单失败（数据根不可写？）: ${id}`, curOverride);
+      audit(s, { action: 'muteUser', target: id, reason, result: 'failed-write' }, curOverride);
       return false;
     }
-    bumpDestructive(s);
-    noteDestructive((s.current?.path || s.current?.file) ?? '');
+    bumpDestructive(s, curOverride);
+    noteDestructive(extKey);
     audit(s, {
       action: 'muteUser',
       target: id,
       reason,
       text: entry.until === 0 ? '永久' : `至 ${new Date(entry.until).toISOString()}`,
       result: 'ok',
-    });
+    }, curOverride);
     return entry;
   } catch (err) {
-    warn(s, `muteUser 异常(已忽略): ${err instanceof Error ? err.message : String(err)}`);
+    warn(s, `muteUser 异常(已忽略): ${err instanceof Error ? err.message : String(err)}`, curOverride);
     return false;
   }
 }
 
 /** 解禁（可撤销通道） */
-function unmuteUser(ctx: MiddlewareContext, s: ExtCtxSession, opts?: { id?: string }): boolean {
+function unmuteUser(
+  ctx: MiddlewareContext,
+  s: ExtCtxSession,
+  opts?: { id?: string },
+  curOverride?: { file: string; name: string; path?: string },
+): boolean {
   try {
     const id = String(opts?.id ?? senderOf(ctx) ?? '').trim();
     if (!id || !rootOk(s)) return false;
-    const ok = stateUnmuteUser(s.env.dataRoot, s.current?.file ?? '(unknown)', id);
-    audit(s, { action: 'unmuteUser', target: id, result: ok ? 'ok' : 'not-found' });
+    const ok = stateUnmuteUser(s.env.dataRoot, (curOverride ?? s.current)?.file ?? '(unknown)', id);
+    audit(s, { action: 'unmuteUser', target: id, result: ok ? 'ok' : 'not-found' }, curOverride);
     return ok;
   } catch (err) {
-    warn(s, `unmuteUser 异常(已忽略): ${err instanceof Error ? err.message : String(err)}`);
+    warn(s, `unmuteUser 异常(已忽略): ${err instanceof Error ? err.message : String(err)}`, curOverride);
     return false;
   }
 }
 
 /** 查一条是否被禁言（只读，不写审计） */
-function isMuted(ctx: MiddlewareContext, s: ExtCtxSession, id?: string): ExtMuteView | null {
+function isMuted(
+  ctx: MiddlewareContext,
+  s: ExtCtxSession,
+  id?: string,
+  curOverride?: { file: string; name: string; path?: string },
+): ExtMuteView | null {
   try {
     const key = String(id ?? senderOf(ctx) ?? '').trim();
     if (!key || !rootOk(s)) return null;
-    return stateIsMuted(s.env.dataRoot, s.current?.file ?? '(unknown)', key);
+    return stateIsMuted(s.env.dataRoot, (curOverride ?? s.current)?.file ?? '(unknown)', key);
   } catch {
     return null;
   }
 }
 
 /** 读整份名单（只读，不写审计） */
-function mutedUsers(_ctx: MiddlewareContext, s: ExtCtxSession): ExtMuteView[] {
+function mutedUsers(
+  _ctx: MiddlewareContext,
+  s: ExtCtxSession,
+  curOverride?: { file: string; name: string; path?: string },
+): ExtMuteView[] {
   try {
     if (!rootOk(s)) return [];
-    return stateMutedUsers(s.env.dataRoot, s.current?.file ?? '(unknown)');
+    return stateMutedUsers(s.env.dataRoot, (curOverride ?? s.current)?.file ?? '(unknown)');
   } catch {
     return [];
   }
 }
 
 /** kv 读（只读，不写审计） */
-function kvGet(_ctx: MiddlewareContext, s: ExtCtxSession, key: string): unknown {
+function kvGetFor(s: ExtCtxSession, file: string, key: string): unknown {
   try {
     if (!rootOk(s)) return undefined;
-    return readExtState(s.env.dataRoot, s.current?.file ?? '(unknown)').kv[String(key)];
+    return readExtState(s.env.dataRoot, file || '(unknown)').kv[String(key)];
   } catch {
     return undefined;
   }
 }
 
 /** kv 写；`value === undefined` 等价删除该键（JSON 里会消失） */
-function kvSet(_ctx: MiddlewareContext, s: ExtCtxSession, key: string, value: unknown): boolean {
+function kvSetFor(s: ExtCtxSession, file: string, key: string, value: unknown): boolean {
   try {
     if (!rootOk(s)) return false;
-    const file = s.current?.file ?? '(unknown)';
-    const st = readExtState(s.env.dataRoot, file);
+    const f = file || '(unknown)';
+    const st = readExtState(s.env.dataRoot, f);
     st.kv[String(key)] = value;
-    return writeExtState(s.env.dataRoot, file, st);
+    return writeExtState(s.env.dataRoot, f, st);
   } catch {
     return false;
   }
+}
+
+function kvGet(_ctx: MiddlewareContext, s: ExtCtxSession, key: string): unknown {
+  return kvGetFor(s, s.current?.file ?? '(unknown)', key);
+}
+
+function kvSet(_ctx: MiddlewareContext, s: ExtCtxSession, key: string, value: unknown): boolean {
+  return kvSetFor(s, s.current?.file ?? '(unknown)', key, value);
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -869,7 +945,12 @@ function def(target: object, key: string, desc: PropertyDescriptor): void {
  *   ② **审计**：每次回话都记 `action: 'reply'`（署名哪个扩展），出事查得到；
  *   ③ **不唤醒 AI、不进会话历史**：它只是"替插件说了一句"，模型不会以为自己说过。
  */
-async function reply(_ctx: MiddlewareContext, s: ExtCtxSession, text?: unknown): Promise<boolean> {
+async function replyFor(
+  _ctx: MiddlewareContext,
+  s: ExtCtxSession,
+  curOverride: { file: string; name: string; path?: string } | undefined,
+  text?: unknown,
+): Promise<boolean> {
   const t = typeof text === 'string' ? text : String((text as { text?: unknown } | undefined)?.text ?? '');
   if (!t.trim()) return false;
   const sender = s.env.sender as { sendMarkdown?: (target: unknown, text: string) => Promise<unknown> } | undefined;
@@ -880,12 +961,16 @@ async function reply(_ctx: MiddlewareContext, s: ExtCtxSession, text?: unknown):
   }
   try {
     await sender.sendMarkdown(target, t.slice(0, 2000));
-    audit(s, { action: 'reply', reason: t.slice(0, 80) } as never);
+    audit(s, { action: 'reply', reason: t.slice(0, 80) } as never, curOverride);
     return true;
   } catch (err) {
-    warn(s, `ctx.reply 发送失败: ${err instanceof Error ? err.message : String(err)}`);
+    warn(s, `ctx.reply 发送失败: ${err instanceof Error ? err.message : String(err)}`, curOverride);
     return false;
   }
+}
+
+async function reply(ctx: MiddlewareContext, s: ExtCtxSession, text?: unknown): Promise<boolean> {
+  return replyFor(ctx, s, undefined, text);
 }
 
 /** 当前这条消息所属的 DSH 会话 id（入站 ctx 以前拿不到，只能从出站链的 header 里找） */
@@ -923,22 +1008,26 @@ function switchPermissionPresetOf(
   };
 }
 
-export function inboundCapsOf(ctx: MiddlewareContext, s: ExtCtxSession): ExtInboundCaps {
+export function inboundCapsOf(
+  ctx: MiddlewareContext,
+  s: ExtCtxSession,
+  fixed?: { file: string; name: string; path?: string },
+): ExtInboundCaps {
   return {
-    annihilate: (o) => annihilate(ctx, s, o),
-    rewrite: (o) => rewrite(ctx, s, o),
-    forceWake: (o) => forceWake(ctx, s, o),
-    silentOnly: (o) => silentOnly(ctx, s, o),
-    decide: (o) => decide(ctx, s, o),
-    silentInto: (t) => silentInto(ctx, s, t),
-    reply: (t) => reply(ctx, s, t),
+    annihilate: (o) => annihilate(ctx, s, o, fixed),
+    rewrite: (o) => rewrite(ctx, s, o, fixed),
+    forceWake: (o) => forceWake(ctx, s, o, fixed),
+    silentOnly: (o) => silentOnly(ctx, s, o, fixed),
+    decide: (o) => decide(ctx, s, o, fixed),
+    silentInto: (t) => silentInto(ctx, s, t, fixed),
+    reply: (t) => replyFor(ctx, s, fixed, t),
     get sessionId() { return sessionIdOf(ctx, s); },
-    muteUser: (o) => muteUser(ctx, s, o),
-    unmuteUser: (o) => unmuteUser(ctx, s, o),
+    muteUser: (o) => muteUser(ctx, s, o, fixed),
+    unmuteUser: (o) => unmuteUser(ctx, s, o, fixed),
     // ★ 2026-11-30：切当前会话权限档（与 /perm 同款底层）
     switchPermissionPreset: (preset) => switchPermissionPresetOf(s)(preset),
-    isMuted: (id) => isMuted(ctx, s, id),
-    mutedUsers: () => mutedUsers(ctx, s),
+    isMuted: (id) => isMuted(ctx, s, id, fixed),
+    mutedUsers: () => mutedUsers(ctx, s, fixed),
     message: {
       get text() { return textOf(ctx); },
       get sender() { return senderOf(ctx); },
@@ -954,8 +1043,8 @@ export function inboundCapsOf(ctx: MiddlewareContext, s: ExtCtxSession): ExtInbo
       get platform() { return { mentioned: platformMentioned(ctx, s.env.appId) }; },
     },
     kv: {
-      get: (key) => kvGet(ctx, s, key),
-      set: (key, value) => kvSet(ctx, s, key, value),
+      get: (key) => (fixed ? kvGetFor(s, fixed.file, key) : kvGet(ctx, s, key)),
+      set: (key, value) => (fixed ? kvSetFor(s, fixed.file, key, value) : kvSet(ctx, s, key, value)),
     },
   };
 }
@@ -1040,41 +1129,17 @@ function decorate(ctx: MiddlewareContext, s: ExtCtxSession): void {
   //    其余能力都平铺在 ctx 上（`ctx.markdown` / `ctx.appendSilent` / `ctx.store` …）。
   // ══════════════════════════════════════════════════════════════════════════
   try {
-    const mc = ctx.message as { kind?: string; groupOpenid?: string; senderId?: string; senderName?: string };
-    const isGroup = mc?.kind === 'group';
-    const caps = makeExtCaps({
-      // ★★ 2026-11-14（CodeRabbit 抓到我修漏了）：makeExtCaps 内部 selfNow() 读的是 **deps.selfName**，
-      //   而我只给返回的 caps 挂了 getter —— 内部 storePath() 依然拿 'ext' ⇒ 所有入站扩展
-      //   还是写同一个 inbound/data/ext.json。这里必须把 getter 传进 deps。
-      get selfName(): string { return who(s); },
-      dataRoot: s.env.dataRoot,
-      logger: s.env.logger,
-      appId: s.env.appId,
-      appSecret: s.env.appSecret,
-      settingsNs: s.env.settingsNs,
-      owners: s.env.owners,
-      sender: s.env.sender as never,
-      replyTarget: s.env.replyTarget,
-      agent: (s.env.resolveAgent ? s.env.resolveAgent(ctx) : undefined) as never,
-      scope: isGroup ? 'group' : 'c2c',
-      peerId: String((isGroup ? mc?.groupOpenid : mc?.senderId) ?? ''),
-      actorOpenid: senderOf(ctx),
-      actorName: String(mc?.senderName ?? ''),
-      apiCall: s.env.apiCall as never,
-      // ★★ 2026-11-14 修（审查发现）：selfName **不能在这里固化**。
-      //   decorate() 在 ensureExtSession 里执行，而归属(s.current)要到 enterExtension
-      //   (第 232 行) 才设置 —— 固化的话每条消息都是 (匿名扩展)，所有入站扩展
-      //   的 ctx.store 会落到同一个文件互相覆盖。改成下面循环之后用 getter 挂。
-      kind: 'inbound',
-      kernel: s.env.kernel,
-      channel: s.env.channel,
-      inbound: inboundCapsOf(ctx, s),   // ★ 入站操控这一组也进包
-    });
+    const caps = buildInboundCaps(ctx, s);
     def(c, 'caps', { value: caps });   // 命名空间：ctx.caps.text(...) 等
+    const capKeys = new Set<string>();
     for (const [k, v] of Object.entries(caps)) {
       if (v === undefined) continue;
-      if (!(k in c) || c[k] === undefined) def(c, k, { value: v });
+      if (!(k in c) || c[k] === undefined) {
+        def(c, k, { value: v });
+        if (k !== 'text') capKeys.add(k);
+      }
     }
+    DECORATED_CAP_KEYS.set(ctx as unknown as object, capKeys);
     // ★★ 2026-11-14：selfName 单独挂成 getter（每次读按当前扩展求值，不能被 value 固化）
     try {
       const selfGet = (): string => who(s);
@@ -1105,4 +1170,142 @@ function decorate(ctx: MiddlewareContext, s: ExtCtxSession): void {
       destructive: s.destructiveCount,
     }),
   });
+}
+
+function buildInboundCaps(
+  ctx: MiddlewareContext,
+  s: ExtCtxSession,
+  fixed?: { file: string; name: string; path?: string },
+  capturedGw?: { captured: boolean; owner: unknown },
+) {
+  const mc = ctx.message as {
+    kind?: string;
+    peerId?: string;
+    groupOpenid?: string;
+    senderId?: string;
+    senderName?: string;
+  };
+  const isGroup = mc?.kind === 'group';
+  // 与 im-bridge/pipeline.ts 同口径：官方 IM 私聊若会话 ID（peerId）与发送者 ID（senderId）不同，优先用会话 ID，
+  // 确保 ctx.peer.peerId 与 ctx.pendingSegment() 查询到当前会话记录而非发送者 ID。
+  const resolvedPeerId = String((isGroup ? (mc?.groupOpenid || mc?.peerId) : (mc?.peerId || mc?.senderId)) ?? '');
+  const fixedName = fixed ? (fixed.name || fixed.file || '(匿名扩展)') : undefined;
+  const caps = makeExtCaps({
+    // ★★ 2026-11-14（CodeRabbit）：未绑定单个扩展时用 getter 读取 s.current；
+    //   绑定单个扩展（bindExtensionContext）时固化为该扩展专属署名，避免异步回调/定时器
+    //   事后调用 ctx.caps.file / ctx.caps.store 时因洋葱链恢复 s.current 而串台到别的扩展。
+    ...(fixedName !== undefined
+      ? { selfName: fixedName, ...(fixed?.path ? { extFilePath: fixed.path } : {}) }
+      : {
+          get selfName(): string { return who(s); },
+          get extFilePath(): string | undefined { return s.current?.path; },
+        }),
+    ...(capturedGw?.captured ? { hasGatewayOwner: true, gatewayOwner: capturedGw.owner } : {}),
+    get dataRoot(): string { return s.env.dataRoot; },
+    logger: s.env.logger,
+    get appId(): string | undefined { return s.env.appId; },
+    appSecret: s.env.appSecret,
+    settingsNs: s.env.settingsNs,
+    get owners(): string[] { return s.env.owners; },
+    // 早/晚挂点共享同一 boundCaps 时，s.env.sender / replyTarget / resolveAgent 可能在晚挂点补齐 → 动态委托避免锁死 undefined
+    get sender() { return s.env.sender as never; },
+    get replyTarget() { return s.env.replyTarget; },
+    get agent() { return (s.env.resolveAgent ? s.env.resolveAgent(ctx) : undefined) as never; },
+    scope: isGroup ? 'group' : 'c2c',
+    peerId: resolvedPeerId,
+    actorOpenid: senderOf(ctx),
+    actorName: String(mc?.senderName ?? ''),
+    apiCall: s.env.apiCall as never,
+    kind: 'inbound',
+    kernel: s.env.kernel,
+    channel: s.env.channel,
+    inbound: inboundCapsOf(ctx, s, fixed),   // ★ 入站操控这一组也进包（同步固定归属）
+  });
+  if (fixedName !== undefined) {
+    try {
+      Object.defineProperty(caps, 'selfName', { value: fixedName, enumerable: true, configurable: true });
+    } catch { /* ignore */ }
+  }
+  return caps;
+}
+
+/**
+ * 为单个入站扩展构造轻量专属 `ctx` 视图：
+ * - 固化 `caps` / `selfName` / `kv` / `reply` / `muteUser` / `unmuteUser` / `isMuted` / `mutedUsers`
+ *   （以及 `caps.inbound.*` 与平铺 cap 成员）到该扩展自身，防止异步后台任务/定时器事后调用时串台；
+ * - 按「消息会话 + 扩展路径」在 `s.boundCapsByKey` 复用能力包，确保同一扩展在早/晚挂点间保留
+ *   `registerInteractionCard` 等内部状态（如 `lastRegisteredCardId`），同时不同扩展严格隔离；
+ * - 进入扩展时立即捕获当前网关代次 owner，惰性首次构建能力包时沿用该代次，防止网关热重建后绕过撤销检查；
+ * - 对 `ctx.state` / `ctx.message` / 自定义属性的写入与同步动作全部透传到底层 `ctx`。
+ */
+export function bindExtensionContext(
+  ctx: MiddlewareContext,
+  s: ExtCtxSession,
+  ext: { file: string; name: string; path?: string },
+): MiddlewareContext {
+  const fixedCur = { file: ext.file, name: ext.name, ...(ext.path ? { path: ext.path } : {}) };
+  const fixedName = fixedCur.name || fixedCur.file || '(匿名扩展)';
+  const cacheKey = fixedCur.path || fixedCur.file;
+  const capKeys = DECORATED_CAP_KEYS.get(ctx as unknown as object);
+  // 进入扩展时立即捕获网关代次，避免异步延迟首次读取 ctx.caps 时捕获到热重建后的新网关 owner
+  const gwScope = buildGatewayEventScope({
+    settingsNs: s.env.settingsNs,
+    appId: s.env.appId,
+    dataRoot: s.env.dataRoot,
+  });
+  const capturedGw = { captured: true, owner: getActiveGatewayOwner(gwScope) };
+
+  const getBoundCaps = () => {
+    if (!s.boundCapsByKey) s.boundCapsByKey = new Map();
+    let cached = s.boundCapsByKey.get(cacheKey);
+    if (!cached) {
+      cached = buildInboundCaps(ctx, s, fixedCur, capturedGw);
+      s.boundCapsByKey.set(cacheKey, cached);
+    }
+    return cached;
+  };
+  const boundAnnihilate = (opts?: { reason?: string; ownerAck?: boolean }) => annihilate(ctx, s, opts, fixedCur);
+  const boundRewrite = (opts?: { text?: string; reason?: string }) => rewrite(ctx, s, opts, fixedCur);
+  const boundForceWake = (opts?: { reason?: string }) => forceWake(ctx, s, opts, fixedCur);
+  const boundSilentOnly = (opts?: { reason?: string }) => silentOnly(ctx, s, opts, fixedCur);
+  const boundDecide = (opts?: { mention?: string; reason?: string }) => decide(ctx, s, opts, fixedCur);
+  const boundSilentInto = (arg?: unknown) => silentInto(ctx, s, arg, fixedCur);
+  const boundKv = {
+    get: (key: string) => kvGetFor(s, fixedCur.file, key),
+    set: (key: string, value: unknown) => kvSetFor(s, fixedCur.file, key, value),
+  };
+  const boundReply = (text?: unknown) => replyFor(ctx, s, fixedCur, text);
+  const boundMuteUser = (opts?: { id?: string; minutes?: number; reason?: string; by?: string }) =>
+    muteUser(ctx, s, opts, fixedCur);
+  const boundUnmuteUser = (opts?: { id?: string }) => unmuteUser(ctx, s, opts, fixedCur);
+  const boundIsMuted = (id?: string) => isMuted(ctx, s, id, fixedCur);
+  const boundMutedUsers = () => mutedUsers(ctx, s, fixedCur);
+
+  const proxy = new Proxy(ctx as unknown as Record<PropertyKey, unknown>, {
+    get(target, prop) {
+      if (prop === 'caps') return getBoundCaps();
+      if (prop === 'selfName') return fixedName;
+      if (prop === 'annihilate') return boundAnnihilate;
+      if (prop === 'rewrite') return boundRewrite;
+      if (prop === 'forceWake') return boundForceWake;
+      if (prop === 'silentOnly') return boundSilentOnly;
+      if (prop === 'decide') return boundDecide;
+      if (prop === 'silentInto') return boundSilentInto;
+      if (prop === 'kv') return boundKv;
+      if (prop === 'reply') return boundReply;
+      if (prop === 'muteUser') return boundMuteUser;
+      if (prop === 'unmuteUser') return boundUnmuteUser;
+      if (prop === 'isMuted') return boundIsMuted;
+      if (prop === 'mutedUsers') return boundMutedUsers;
+      if (typeof prop === 'string' && prop !== 'text' && capKeys?.has(prop)) {
+        return (getBoundCaps() as unknown as Record<string, unknown>)[prop];
+      }
+      return Reflect.get(target, prop, target);
+    },
+    set(target, prop, value) {
+      return Reflect.set(target, prop, value, target);
+    },
+  }) as unknown as MiddlewareContext;
+  SESSIONS.set(proxy as unknown as object, s);
+  return proxy;
 }

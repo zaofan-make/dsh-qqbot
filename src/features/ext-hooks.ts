@@ -414,6 +414,7 @@ export async function runStartupHooks(opts: RunStartupHooksOptions): Promise<Hoo
         kernel: opts.ctx,
         selfName: f,
         kind: 'hooks',
+        extFilePath: abs,
         // ── 2026-10-13：钩子也要能“自报家门 + 自己开口” ─────────────────
         //   凭证：钩子要发消息/换 token 时不该再让用户手填一份（与 bot 实例同一份）。
         //   owners：钩子判断“这条要不要送给主人”时要看。

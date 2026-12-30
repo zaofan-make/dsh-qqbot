@@ -4685,6 +4685,7 @@ const toolDefs: Array<{ name: string; tool: unknown; scope: ToolScope }> = [
                   : undefined,
                 selfName: def.name,
                 kind: 'tools',
+                ...(def.absPath ? { extFilePath: def.absPath } : {}),
                 // ★ 内核句柄：把插件的 cordis ctx 原样交给扩展（"遥控器"）
                 kernel: ctx,
               });

@@ -108,6 +108,7 @@ import type { Logger } from '../types.js';
 import { EXT_INBOUND_SUBDIR } from './extension-store.js';
 import { registerExtInboundReloader } from './ext-reload.js';
 import {
+  bindExtensionContext,
   enterExtension,
   ensureExtSession,
   sessionOf,
@@ -678,8 +679,9 @@ export async function runEarlyInboundExtensions(
     const prevCur = s.current;
     const prevPhase = s.phase;
     const before = destructiveCountOf(s, ext.path || ext.file);   // ★ 按路径取基线
+    const extCtx = bindExtensionContext(ctx, s, ext);
     try {
-      await hook(ctx, innerNext);
+      await hook(extCtx, innerNext);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (onward) {
@@ -752,8 +754,9 @@ export async function runInboundExtensions(
     const prevCur = s.current;
     const prevPhase = s.phase;
     const before = destructiveCountOf(s, ext.path || ext.file);   // ★ 按路径取基线
+    const extCtx = bindExtensionContext(ctx, s, ext);
     try {
-      await ext.middleware(ctx, innerNext);
+      await ext.middleware(extCtx, innerNext);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (onward) {

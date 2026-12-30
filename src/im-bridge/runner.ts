@@ -596,7 +596,7 @@ export class ClaimedBotRuntime {
     this.extToolInteractionController = createExtToolInteractionController({
       dataRoot: dr,
       logger: this.logger,
-      makeCtx: ({ toolName, replyTarget, actor, scope, peerId, clickedBefore, cardId, messageId }) => {
+      makeCtx: ({ toolName, replyTarget, actor, scope, peerId, clickedBefore, cardId, messageId, extFilePath }) => {
         const owners = ownersProvider();
         const rt = replyTarget as { scope?: string; targetId?: string; msgId?: string } | undefined;
         // 飞书等官方 IM 私聊中 interactionEvent.user_openid 是点击者 ou_xxx，而会话按聊天 ID oc_xxx 建档：
@@ -617,6 +617,7 @@ export class ClaimedBotRuntime {
           replyTarget,
           ...(currentCardRef ? { currentCardRef } : {}),
           ...(cardId ? { currentCardId: cardId } : {}),
+          ...(extFilePath ? { extFilePath } : {}),
           scope: effScope,
           peerId: effPeerId,
           actorOpenid: actor.openid,
