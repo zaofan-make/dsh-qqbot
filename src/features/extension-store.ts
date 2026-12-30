@@ -170,6 +170,8 @@ export function extensionToolsDir(cwd: string | undefined): string {
 /** 归一化后的扩展工具定义 */
 export interface ExtensionToolDef {
   file: string;
+  /** 源文件绝对路径（含扩展包内的工具脚本），供 `caps.importFresh()` 解析相对子模块 */
+  absPath?: string;
   name: string;
   description: string;
   /**
@@ -339,6 +341,7 @@ export async function loadExtensionTools(
         //   name/description/schema，这四样没变 ⇒ "未变化，跳过重复注册" ⇒ 新模块永远进不来。
         //   带出 mtime 后，签名能感知"实现变了"，热刷才真的热。
         def.mtime = Math.floor(statSync(abs).mtimeMs);
+        def.absPath = abs;
         out.push(def);
         logger.info(`[ext-tool] 已加载扩展工具: ${f} → ${def.name} (m=${def.mtime})`);
       }

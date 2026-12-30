@@ -1089,7 +1089,7 @@ export function debounceLayer(
           const hist: Array<HistoryEntry & { mentioned?: boolean; me?: boolean; isBot?: boolean }> = merged
             .filter(m => m !== cur)
             .map(m => {
-              const baseContent = m.content !== undefined
+              const baseContent = m.content != null
                 ? m.content
                 : resolveMentionNames(
                   replaceBotMention(

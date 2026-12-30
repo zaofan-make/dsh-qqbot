@@ -699,7 +699,7 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
       async (c, next) => {
         const rawText = stripLeadingMentions(String((c.message as { content?: string }).content ?? ''));
         const selfCmdText = extractOfficialSelfCmdText(c);
-        const cleaned = selfCmdText ? selfCmdText.replace(/<@!?[^>]+>\s*/g, '').trim() : '';
+        const cleaned = selfCmdText ? selfCmdText.replace(/<@!?[^>]+>[ \t]*/g, '').trim() : '';
         const wasRewritten = rawText !== origStrippedText;
         // 群聊中若 extractOfficialSelfCmdText 已判定命令不属于本机（如 /cmd@other_bot 或 @other /cmd），严禁回退 env.command
         const allowEnvFallback = !wasRewritten && (env.scope !== 'group' || selfCmdText !== null);
@@ -910,7 +910,7 @@ export function createOfficialImPipeline(opts: OfficialImPipelineOptions): Offic
           }
         }
 
-        const parsed = { name, args: rawInput ? rawInput.split(/\s+/) : [], raw: rawInput };
+        const parsed = { name, args: rawInput ? rawInput.split(/\s+/).filter(Boolean) : [], raw: rawInput };
         (c.state as Record<string, unknown>).command = parsed;
         const cMeta = cmd as unknown as { __absPath?: string; __file?: string };
         const cmdFilePath = cMeta.__absPath

@@ -5,6 +5,12 @@ import { join } from 'node:path';
 import type { MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
 import { buildInterjectText } from '../gateway/debounce.js';
 import { makeExtCaps } from './ext-capabilities.js';
+import {
+  buildGatewayEventScope,
+  clearGatewayEventListeners,
+  dispatchGatewayEvent,
+  setActiveGatewayOwner,
+} from './ext-gateway-events.js';
 import { runEarlyInboundExtensions, runInboundExtensions, type InboundExtension } from './ext-inbound.js';
 import { setupMiddlewares } from '../gateway/middleware-setup.js';
 import type { ImQQBotConfig } from '../config.js';
@@ -104,6 +110,30 @@ describe('buildInterjectText @bot 清洗（不再截成 @前6位）', () => {
     expect(out).toContain('[小明] @bot @小红 一起看 (@you)');
     expect(out).not.toContain('@253100');
   });
+
+  it('CR#10: mentions 明确标记 is_you:false 且扩展强置 wasMentioned 时，不把群友误替换成 @bot', () => {
+    const out = buildInterjectText(
+      [{
+        msg: {
+          kind: 'group',
+          groupOpenid: 'G_SYNTH_1',
+          senderId: 'U_SYNTH_4',
+          senderName: '小华',
+          content: `<@${OTHER_ID}> hello`,
+          mentions: [{ id: OTHER_ID, is_you: false }],
+        },
+        ts: 1700000000003,
+        wasMentioned: true, // 例如晚挂点 decide({ mention: 'force' })
+      }],
+      '(插话)',
+      undefined,
+      '',
+      undefined,
+      (id) => (id === OTHER_ID ? '小红' : undefined),
+    );
+    expect(out).toContain('[小华] @小红 hello (@you)');
+    expect(out).not.toContain('@bot');
+  });
 });
 
 describe('入站扩展异步回调 selfName / caps / store / kv / reply 归属隔离', () => {
@@ -196,9 +226,132 @@ describe('入站扩展异步回调 selfName / caps / store / kv / reply 归属�
 
     const replyFn = savedCtx!.reply as (text: string) => Promise<boolean>;
     expect(await replyFn('完成')).toBe(true);
+
+    // CR#7: caps.inbound.kv 与 caps.inbound.reply 异步归属同样固定在 nai-image
+    const inbCaps = (savedCtx!.caps as {
+      inbound: {
+        kv: { set: (k: string, v: unknown) => boolean; get: (k: string) => unknown };
+        reply: (t: string) => Promise<boolean>;
+      };
+    }).inbound;
+    expect(inbCaps.kv.set('nsKey', 'nsVal')).toBe(true);
+    expect(inbCaps.kv.get('nsKey')).toBe('nsVal');
+    expect(await inbCaps.reply('命名空间回复')).toBe(true);
+
     const auditLog = readFileSync(join(dataRoot, '.qqbot-extensions', 'inbound', '.state', 'audit.jsonl'), 'utf8');
     expect(auditLog).toContain('"name":"nai-image"');
     expect(auditLog).not.toContain('"name":"bili-card-url"');
+    // 确认 bili-card-url 的 kv 状态文件没有被误写
+    expect(() => readFileSync(join(dataRoot, '.qqbot-extensions', 'inbound', '.state', '01-bili.mjs.json'), 'utf8')).toThrow();
+  });
+
+  it('CR#8 & CR#2: 同一扩展在早/晚挂点共享 boundCaps 状态，且官方 IM 私聊 ctx.peer.peerId 优先取会话 peerId', async () => {
+    const dataRoot = makeTempDir('qqbot-ext-reuse-');
+    const bindCardAlias = vi.fn(() => true);
+    const sendMarkdownWithKeyboard = vi.fn(async () => ({ cardHandle: 'handle-1', messageId: 'msg-1' }));
+    let seenPeer: { scope: string; peerId: string } | undefined;
+
+    const ext: InboundExtension = {
+      file: '01-card.mjs',
+      name: 'card-ext',
+      path: join(dataRoot, '.qqbot-extensions', 'inbound', '01-card.mjs'),
+      onInbound: async (c, next) => {
+        const caps = (c as unknown as {
+          caps: {
+            peer: { scope: string; peerId: string };
+            registerInteractionCard: (i: { cardId: string; buttonIds: string[] }) => boolean;
+          };
+        }).caps;
+        seenPeer = caps.peer;
+        caps.registerInteractionCard({ cardId: 'card-abc', buttonIds: ['ok'] });
+        await next();
+      },
+      middleware: async (c, next) => {
+        const caps = (c as unknown as {
+          caps: { markdownCard: (s: string, kb?: unknown) => Promise<boolean> };
+        }).caps;
+        await caps.markdownCard('hello card', { content: { rows: [] } });
+        await next();
+      },
+    };
+
+    const rawCtx = {
+      message: {
+        kind: 'c2c',
+        peerId: 'oc_chat_dm_1',
+        senderId: 'ou_sender_1',
+        content: 'dm test',
+      },
+      replyTarget: { scope: 'c2c', targetId: 'oc_chat_dm_1' },
+      state: {},
+    } as unknown as MiddlewareContext;
+
+    const envOpts = {
+      dataRoot,
+      owners: [],
+      sender: { sendMarkdownWithKeyboard, bindCardAlias },
+      replyTarget: rawCtx.replyTarget,
+    };
+
+    await runEarlyInboundExtensions([ext], rawCtx, async () => {}, silentLogger, envOpts);
+    await runInboundExtensions([ext], rawCtx, async () => {}, silentLogger, envOpts);
+
+    expect(seenPeer).toEqual({ scope: 'c2c', peerId: 'oc_chat_dm_1' });
+    expect(bindCardAlias).toHaveBeenCalledWith('card-abc', 'handle-1', rawCtx.replyTarget);
+  });
+
+  it('CR#9: 网关热重建后，旧扩展上下文惰性首次读取 ctx.caps 仍沿用旧代次，无法向新网关订阅事件', async () => {
+    const dataRoot = makeTempDir('qqbot-ext-gw-gen-');
+    const settingsNs = 'im-qqbot-gw-test';
+    const appId = '1000000099';
+    const gwScope = buildGatewayEventScope({ settingsNs, appId, dataRoot });
+    const owner1 = Symbol('gw-owner-1');
+    const owner2 = Symbol('gw-owner-2');
+    setActiveGatewayOwner(gwScope, owner1);
+    let savedCtx: Record<string, unknown> | undefined;
+
+    const ext: InboundExtension = {
+      file: '01-lazy.mjs',
+      name: 'lazy-ext',
+      path: join(dataRoot, '.qqbot-extensions', 'inbound', '01-lazy.mjs'),
+      middleware: async (_c, next) => { await next(); },
+      onInbound: async (c, next) => {
+        // 故意不提前访问 c.caps，留待网关重建后首次惰性读取
+        savedCtx = c as unknown as Record<string, unknown>;
+        await next();
+      },
+    };
+
+    const rawCtx = {
+      message: { kind: 'group', groupOpenid: 'G_GW_1', senderId: 'U_GW_1', content: 'hi' },
+      state: {},
+    } as unknown as MiddlewareContext;
+
+    try {
+      await runEarlyInboundExtensions([ext], rawCtx, async () => {}, silentLogger, {
+        dataRoot,
+        owners: [],
+        appId,
+        settingsNs,
+      });
+
+      // 模拟网关热重建：卸载旧 owner1，切换到新 owner2
+      clearGatewayEventListeners(gwScope, owner1);
+      setActiveGatewayOwner(gwScope, owner2);
+      try {
+        const received: unknown[] = [];
+        const caps = savedCtx!.caps as {
+          onGatewayEvent: (t: string, h: (ev: string, d: unknown) => void) => () => void;
+        };
+        caps.onGatewayEvent('TEST_EVENT', (_t, d) => received.push(d));
+        dispatchGatewayEvent(gwScope, 'TEST_EVENT', { ping: 1 });
+        expect(received).toHaveLength(0);
+      } finally {
+        clearGatewayEventListeners(gwScope, owner2);
+      }
+    } finally {
+      clearGatewayEventListeners(gwScope, owner1);
+    }
   });
 
   it('晚挂点 onDecide 同样为每个扩展隔离异步 selfName 与 store', async () => {
@@ -274,9 +427,35 @@ describe('caps.importFresh 与 caps.file({ fileName })', () => {
     const c2 = await caps.importFresh<{ ver: number }>('../tools/lib/worker_helper.cjs');
     expect(c2.ver).toBe(20);
 
-    // 安全边界校验
+    // 安全边界校验 + CR#3 失败留痕到 ext-deliver.log
     await expect(caps.importFresh('https://example.com/a.mjs')).rejects.toThrow(/仅支持本地文件路径/);
     await expect(caps.importFresh('../tools/lib/readme.txt')).rejects.toThrow(/仅支持 \.mjs \/ \.js \/ \.cjs/);
+
+    // CR#5: .cjs 初始化抛错只执行一次，不二次触发副作用
+    const g = globalThis as Record<string, unknown>;
+    g.__cjsFailCount = 0;
+    const failCjs = join(libDir, 'fail_once.cjs');
+    writeFileSync(failCjs, 'globalThis.__cjsFailCount = (globalThis.__cjsFailCount || 0) + 1; throw new Error("boom-cjs");\n', 'utf8');
+    await expect(caps.importFresh('../tools/lib/fail_once.cjs')).rejects.toThrow('boom-cjs');
+    expect(g.__cjsFailCount).toBe(1);
+    delete g.__cjsFailCount;
+
+    // CR#6: CommonJS 目录下的 .js 同样清除 require.cache 并拿到更新后的导出
+    const cjsPkgDir = join(libDir, 'cjs-pkg');
+    mkdirSync(cjsPkgDir, { recursive: true });
+    writeFileSync(join(cjsPkgDir, 'package.json'), '{"type":"commonjs"}\n', 'utf8');
+    const cjsJs = join(cjsPkgDir, 'mod.js');
+    writeFileSync(cjsJs, 'module.exports = { ver: 100 };\n', 'utf8');
+    const j1 = await caps.importFresh<{ default?: { ver: number }; ver?: number }>('../tools/lib/cjs-pkg/mod.js');
+    expect(j1.ver ?? j1.default?.ver).toBe(100);
+    writeFileSync(cjsJs, 'module.exports = { ver: 200 };\n', 'utf8');
+    utimesSync(cjsJs, new Date(Date.now() + 8000), new Date(Date.now() + 8000));
+    const j2 = await caps.importFresh<{ default?: { ver: number }; ver?: number }>('../tools/lib/cjs-pkg/mod.js');
+    expect(j2.ver ?? j2.default?.ver).toBe(200);
+
+    // CR#3: 失败路径写入 ext-deliver.log
+    const deliverLog = readFileSync(join(dataRoot, '.qqbot', 'ext-deliver.log'), 'utf8');
+    expect(deliverLog).toContain('demo importFresh ok=false');
   });
 
   it('caps.file 透传自定义 fileName 与裸字符串路径', async () => {

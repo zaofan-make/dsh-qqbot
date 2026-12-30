@@ -1156,8 +1156,11 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
     const src = inlineDataUrl ?? (localPath ? toOfficialFileUrl(localPath) : url);
     if (!src) throw new Error('[im-bridge] sendMedia 需要 localPath 或 url');
 
-    const explicitName = typeof source.fileName === 'string' && source.fileName.trim()
-      ? source.fileName.trim()
+    const rawExplicitName = typeof source.fileName === 'string'
+      ? basename(source.fileName.replace(/\\/g, '/')).replace(/[\r\n\0]/g, '').trim()
+      : '';
+    const explicitName = rawExplicitName && rawExplicitName !== '.' && rawExplicitName !== '..'
+      ? rawExplicitName
       : undefined;
     const name = explicitName || (localPath
       ? basename(localPath)

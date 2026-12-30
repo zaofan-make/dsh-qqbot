@@ -82,6 +82,7 @@ export interface ExtToolInteractionDeps {
     clickedBefore: boolean;
     cardId?: string;
     messageId?: string;
+    extFilePath?: string;
   }) => Record<string, unknown>;
   /** 回执（发给点击者；发不出去不影响 ack 与消费判定） */
   sendReceipt: (replyTarget: unknown, text: string) => Promise<void>;
@@ -153,15 +154,20 @@ export function createExtToolInteractionController(deps: ExtToolInteractionDeps)
       //    于是「一条斜杠命令独立完成 启动→翻页→收尾」不必再额外搭一个 tools/ 模块。
       let mod: Awaited<ReturnType<typeof loadExtensionTools>>[number] | undefined;
       let handler: ((ctx: never, info: never) => unknown) | undefined;
+      let extFilePath: string | undefined;
       try {
         const defs = await loadExtensionTools(dataRoot, logger);
         mod = defs.find((d) => d.name === toolName);
         handler = mod?.onInteraction;
+        if (typeof handler === 'function') extFilePath = mod?.absPath;
         dlog(`[tool] 工具数=${defs.length} 找到=${!!mod} 有钩子=${typeof mod?.onInteraction === 'function'}`);
         if (typeof handler !== 'function') {
           const cmds = await loadExtensionCommands(dataRoot, logger);
           const hitCmd = cmds.find((x) => (Array.isArray(x.name) ? x.name : [x.name]).map(String).includes(toolName));
           handler = (hitCmd as { onInteraction?: typeof handler } | undefined)?.onInteraction;
+          if (typeof handler === 'function') {
+            extFilePath = (hitCmd as { __absPath?: string } | undefined)?.__absPath;
+          }
           dlog(`[cmd] 命令数=${cmds.length} 命中=${!!hitCmd} 有钩子=${typeof handler === 'function'} 名字=${cmds.map((c) => (Array.isArray(c.name) ? c.name.join('/') : String(c.name))).join(',')}`);
         }
       } catch (err) {
@@ -200,6 +206,7 @@ export function createExtToolInteractionController(deps: ExtToolInteractionDeps)
           clickedBefore,
           cardId,
           ...(messageId ? { messageId } : {}),
+          ...(extFilePath ? { extFilePath } : {}),
         });
       } catch (err) {
         logger.warn(`[ext-tool-btn] 组 ctx 失败: ${err instanceof Error ? err.message : String(err)}`);

@@ -1022,10 +1022,11 @@ export async function onInbound(ctx, next) {
    - SDK 解码后的消息对象上场景扩展字段是驼峰 `ctx.message.messageScene?.ext`（不是蛇形 `message_scene.ext`），读扩展标记（如私聊菜单开关 `<switch_id>=1`）时优先读 `messageScene?.ext`。
 6. **把共享逻辑拆到 `lib/*.mjs` 时，静态 `import` 不会随 `/tools-reload` 刷新（用 `caps.importFresh()`）**：
    - `/tools-reload` 只对各扩展目录的入口文件（`commands/*.mjs`、`inbound/*.mjs`、`tools/*.mjs` 等）追加 `?v=<mtime>`；入口里顶层静态 `import ... from '../tools/lib/foo.mjs'` 会被 Node ESM 模块缓存锁死，改完子模块后热重载依然在跑旧代码。
-   - **推荐写法**：用统一能力包提供的 `await caps.importFresh('../tools/lib/foo.mjs')` 按文件最新 `mtime + size` 动态加载子模块（相对路径自动以当前扩展脚本所在目录为基准，同时支持绝对路径、`file://` URL 和 `.cjs` 清缓存）：
+   - **推荐写法**：用统一能力包提供的 `await caps.importFresh('../tools/lib/foo.mjs')` 按文件最新 `mtime + size` 动态加载子模块（相对路径自动以当前扩展脚本所在目录为基准，同时支持绝对路径、`file://` URL 和 `.cjs` / CommonJS `.js` 清缓存）：
      ```js
      const { runHandler } = await ctx.caps.importFresh('../tools/lib/my_handler.mjs');
      ```
+   - **注意限制**：`importFresh` 只会刷新**直接加载的那个文件**；如果该文件内部又用静态 `import` 引入了更深层的子模块，修改嵌套依赖不会自动令缓存失效（即便外层文件也更新，嵌套静态依赖仍可能继续命中旧缓存）。需要同样支持热刷新的深层子模块也应通过 `importFresh` 动态加载。
 7. **发文件优先走 `caps.file({ localPath, fileName })`，避免手写 `/v2/.../files` 漏 `file_name`**：
    - `caps.file` 走插件包装的 `QQBotSender`（自带被动→主动降级与文件名保留），且支持显式传 `{ localPath, fileName }` 或 `{ url, fileName }` 自定义附件显示名（QQ 与飞书/Telegram 等官方 IM 均生效）。
    - 如果确实需要用 `caps.api('/v2/groups/<gid>/files', { method: 'POST', body })` 直传二进制 `file_data`，**务必在请求体里显式带上 `file_name: path.basename(file)`**，否则 QQ 客户端会把附件显示成「未命名」。

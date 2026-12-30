@@ -6,7 +6,7 @@
  */
 import type { Context } from '@deepseek-ai/cordis';
 import { rootOf } from '../shared/root-ctx.js';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { QQBot, type ReplyTarget } from '@tencent-connect/qqbot-nodejs';
 import { FULL_INTENTS } from '@tencent-connect/qqbot-nodejs/protocol';
 import type { MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
@@ -1060,9 +1060,10 @@ export async function bootstrapGateway(
         : source.localPath
           ? { localPath: source.localPath }
           : {};
-      const fileName = typeof source.fileName === 'string' && source.fileName.trim()
-        ? source.fileName.trim()
-        : undefined;
+      const rawFileName = typeof source.fileName === 'string'
+        ? basename(source.fileName.replace(/\\/g, '/')).replace(/[\r\n\0]/g, '').trim()
+        : '';
+      const fileName = rawFileName && rawFileName !== '.' && rawFileName !== '..' ? rawFileName : undefined;
       /**
        * ★ 2026-11-07（主人问"caps.file 没有优先被动再主动吗"）：确实没有。
        *   文本走 `sendMarkdown` 有"被动被拒 → 去掉 msgId 转主动"的降级，
@@ -1540,7 +1541,7 @@ export async function bootstrapGateway(
   extToolInteractionController = createExtToolInteractionController({
     dataRoot: dataRootOf(config),
     logger,
-    makeCtx: ({ toolName, replyTarget, actor, scope, peerId, clickedBefore, cardId, messageId }) => {
+    makeCtx: ({ toolName, replyTarget, actor, scope, peerId, clickedBefore, cardId, messageId, extFilePath }) => {
       const owners = Array.isArray(config.groupAdmin?.owners) ? config.groupAdmin.owners.map(String) : [];
       const caps = makeExtCaps({
         dataRoot: dataRootOf(config),
@@ -1552,6 +1553,7 @@ export async function bootstrapGateway(
         replyTarget,
         ...(messageId ? { currentCardRef: messageId } : {}),
         ...(cardId ? { currentCardId: cardId } : {}),
+        ...(extFilePath ? { extFilePath } : {}),
         scope,
         peerId,
         actorOpenid: actor.openid,

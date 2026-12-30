@@ -232,6 +232,12 @@ export interface ExtCapsDeps {
   }) => Promise<{ ok: boolean; msg: string }>;
   /** 当前扩展所在脚本的绝对路径（可选，供 `caps.importFresh()` 解析相对子模块路径） */
   extFilePath?: string;
+  /**
+   * 可选预捕获的网关代次 owner 快照（供惰性构建的入站能力包在首次访问 `ctx.caps` 时沿用进入扩展时的原代次，
+   * 防止网关热重建后旧上下文惰性首次读取 `ctx.caps` 捕获到新代次而绕过撤销检查）。
+   */
+  hasGatewayOwner?: boolean;
+  gatewayOwner?: unknown;
   /** 扩展名（store 文件名 / 日志前缀） */
   selfName?: string;
   // ── 2026-10-25：按 docs/extension-contract.md §2 承诺补齐的命名空间 ──
@@ -789,7 +795,7 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
     appId,
     dataRoot: deps.dataRoot,
   });
-  const issuedGatewayOwner = getActiveGatewayOwner(issuedGwScope);
+  const issuedGatewayOwner = deps.hasGatewayOwner ? deps.gatewayOwner : getActiveGatewayOwner(issuedGwScope);
   /**
    * 主人判定：**优先采用调用方按「当前发言人」算好的结果**（2026-12-06 CodeRabbit Major）。
    *
@@ -2099,41 +2105,52 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
 
     // ── 动态热加载本地子模块（解决 tools/lib 等共享模块静态 import 不随热重载刷新的问题）──
     importFresh: async <T = Record<string, unknown>>(modulePath: string): Promise<T> => {
-      const raw = String(modulePath ?? '').trim();
-      if (!raw) throw new Error('[ext-caps] importFresh 需要非空本地模块路径');
-      let targetPath = raw;
-      if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw) && !/^[a-zA-Z]:[\\/]/.test(raw)) {
-        if (!raw.toLowerCase().startsWith('file://')) {
-          throw new Error(`[ext-caps] importFresh 仅支持本地文件路径或 file:// URL: ${raw}`);
+      try {
+        const raw = String(modulePath ?? '').trim();
+        if (!raw) throw new Error('[ext-caps] importFresh 需要非空本地模块路径');
+        let targetPath = raw;
+        if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw) && !/^[a-zA-Z]:[\\/]/.test(raw)) {
+          if (!raw.toLowerCase().startsWith('file://')) {
+            throw new Error(`[ext-caps] importFresh 仅支持本地文件路径或 file:// URL: ${raw}`);
+          }
+          targetPath = fileURLToPath(raw);
+        } else {
+          const baseDir = deps.extFilePath
+            ? dirname(deps.extFilePath)
+            : (deps.dataRoot ? join(deps.dataRoot, '.qqbot-extensions') : process.cwd());
+          targetPath = resolvePath(baseDir, raw);
         }
-        targetPath = fileURLToPath(raw);
-      } else {
-        const baseDir = deps.extFilePath
-          ? dirname(deps.extFilePath)
-          : (deps.dataRoot ? join(deps.dataRoot, '.qqbot-extensions') : process.cwd());
-        targetPath = resolvePath(baseDir, raw);
-      }
-      const ext = extname(targetPath).toLowerCase();
-      if (ext !== '.mjs' && ext !== '.js' && ext !== '.cjs') {
-        throw new Error(`[ext-caps] importFresh 仅支持 .mjs / .js / .cjs 文件: ${targetPath}`);
-      }
-      const st = statSync(targetPath);
-      if (!st.isFile()) {
-        throw new Error(`[ext-caps] importFresh 目标不是普通文件: ${targetPath}`);
-      }
-      if (ext === '.cjs') {
-        const req = createRequire(import.meta.url);
-        try {
-          const resolved = req.resolve(targetPath);
+        const ext = extname(targetPath).toLowerCase();
+        if (ext !== '.mjs' && ext !== '.js' && ext !== '.cjs') {
+          throw new Error(`[ext-caps] importFresh 仅支持 .mjs / .js / .cjs 文件: ${targetPath}`);
+        }
+        const st = statSync(targetPath, { bigint: true });
+        if (!st.isFile()) {
+          throw new Error(`[ext-caps] importFresh 目标不是普通文件: ${targetPath}`);
+        }
+        if (ext === '.cjs') {
+          const req = createRequire(import.meta.url);
+          let resolved = targetPath;
+          try { resolved = req.resolve(targetPath); } catch { /* 保留原路径交由 req 报准确错误 */ }
           delete req.cache[resolved];
+          if (resolved !== targetPath) delete req.cache[targetPath];
           return req(resolved) as T;
-        } catch {
-          delete req.cache[targetPath];
-          return req(targetPath) as T;
         }
+        if (ext === '.js') {
+          // 若目录未声明 "type": "module"，Node 会按 CommonJS 加载 .js，
+          // 仅变更动态 import URL 无法刷新 require.cache；先清理缓存（对真 ESM .js 为无害空操作）。
+          try {
+            const req = createRequire(import.meta.url);
+            const resolved = req.resolve(targetPath);
+            delete req.cache[resolved];
+          } catch { /* ESM 或尚未进入 CJS 缓存，忽略 */ }
+        }
+        const ver = `${st.mtimeNs}_${st.size}`;
+        return await import(`${pathToFileURL(targetPath).href}?v=${ver}`) as T;
+      } catch (err) {
+        noteDeliver('importFresh', false, err);
+        throw err;
       }
-      const ver = `${Math.floor(st.mtimeMs)}_${st.size}`;
-      return await import(`${pathToFileURL(targetPath).href}?v=${ver}`) as T;
     },
 
     // ── 宿主自重启（复用内置 /bot-restart 的实现，别自己 spawn）──────
