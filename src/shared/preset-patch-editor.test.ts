@@ -1210,4 +1210,95 @@ describe('preset-patch-editor 精确预设解析与行级保真编辑', () => {
     expect(dup.changed).toBe(false);
     expect(dup.skippedPaths).toEqual(['#0']);
   });
+
+  // ── CodeRabbit R5 回归测试：普通插件行内 config 可编辑、多行 flow 数组分组拒编、带锚点 plugins 删空保留锚点 ──
+
+  it('普通非分组插件含行内 config: {} 或 config: { timeout: 5000 } 时仍可正常启停、删除与同步', () => {
+    const patch = [
+      '- insert:',
+      '    - id: preset-leafcfg',
+      "      name: '@deepseek-ai/dsh-agent-preset'",
+      '      config:',
+      '        id: leafcfg',
+      '        name: LeafCfg',
+      '        plugins:',
+      '          - id: persona',
+      "            name: '@deepseek-ai/dsh-persona'",
+      '            config: { prefix: hi }',
+      '          - id: tool-a',
+      "            name: '@deepseek-ai/dsh-tool-a'",
+      '            config: { timeout: 5000 }',
+      '          - id: custom-b',
+      "            name: '@acme/custom-b'",
+      '            config: {}',
+      '',
+    ].join('\n');
+    const offDoc = "- id: tool-web\n  name: '@deepseek-ai/dsh-tool-web'\n";
+
+    const view = buildPresetInspectionView({ presetId: 'leafcfg', patchRaw: patch });
+    expect(view.rows.find((r) => r.id === 'tool-a')).toMatchObject({ canToggle: true, canDelete: true });
+    expect(view.rows.find((r) => r.id === 'custom-b')).toMatchObject({ canToggle: true, canDelete: true });
+
+    const tog = togglePresetPluginInPatch(patch, 'leafcfg', 'tool-a', true);
+    expect(tog.ok).toBe(true);
+    const del = deletePresetPluginsInPatch(patch, 'leafcfg', ['tool-a']);
+    expect(del.ok).toBe(true);
+    const synced = syncPresetToolsWithDocInPatch(patch, 'leafcfg', offDoc, { keepCustomPlugins: true });
+    expect(synced.ok).toBe(true);
+    expect(synced.nextText).toContain('prefix: hi');
+    expect(synced.nextText).toContain('@acme/custom-b');
+  });
+
+  it('分组 config: &tools 后接跨行 flow 数组时被判为不透明并一致拒绝添加、删除、停用与同步', () => {
+    const patch = [
+      '- insert:',
+      '    - id: preset-mflow',
+      "      name: '@deepseek-ai/dsh-agent-preset'",
+      '      config:',
+      '        id: mflow',
+      '        name: MultiFlow',
+      '        plugins:',
+      '          - id: g',
+      '            name: cordis:group',
+      '            group: true',
+      '            config: &tools',
+      "              [{ id: persona, name: '@deepseek-ai/dsh-persona', config: { prefix: keep-me } },",
+      "               { id: custom, name: '@acme/tool' }]",
+      '',
+    ].join('\n');
+    const srcDoc = [
+      '- id: g',
+      '  name: cordis:group',
+      '  group: true',
+      '  config:',
+      '    - id: added',
+      "      name: '@deepseek-ai/added'",
+      '',
+    ].join('\n');
+
+    expect(addPresetPluginsFromDocInPatch(patch, 'mflow', srcDoc, ['g/added']).ok).toBe(false);
+    expect(deletePresetPluginsInPatch(patch, 'mflow', ['g']).ok).toBe(false);
+    expect(togglePresetPluginInPatch(patch, 'mflow', 'g', true).ok).toBe(false);
+    expect(syncPresetToolsWithDocInPatch(patch, 'mflow', srcDoc).ok).toBe(false);
+  });
+
+  it('带锚点的 plugins: &tools 删空全部插件后保留锚点并写回合法空数组 []', () => {
+    const patch = [
+      '- insert:',
+      '    - id: preset-panch',
+      "      name: '@deepseek-ai/dsh-agent-preset'",
+      '      config:',
+      '        id: panch',
+      '        name: PAnch',
+      '        plugins: &tools',
+      '          - id: tool-only',
+      "            name: '@deepseek-ai/dsh-tool-only'",
+      '',
+    ].join('\n');
+    const res = deletePresetPluginsInPatch(patch, 'panch', ['tool-only']);
+    expect(res.ok).toBe(true);
+    expect(res.nextText).toContain('        plugins: &tools []');
+    const parsed = yaml.load(res.nextText!) as any[];
+    expect(parsed[0].insert[0].config.plugins).toEqual([]);
+  });
 });

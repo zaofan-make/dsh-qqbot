@@ -242,9 +242,9 @@ function isBlockSeqHeaderTail(valRawTrimmed: string): boolean {
   return /^(?:(?:&[^\s,[\]{}#]+|!(?:<[^>]+>|[^\s,[\]{}#]*))(?:\s+(?:&[^\s,[\]{}#]+|!(?:<[^>]+>|[^\s,[\]{}#]*)))*)?(?:\s*#.*)?$/.test(valRawTrimmed);
 }
 
-/** 递归检测条目或其子孙分组是否存在无法在线展开的非空行内 `config` */
+/** 递归检测分组条目或其子孙分组是否存在无法在线展开的非块序列 `config`（普通非分组插件的 `config: {}` 不算） */
 function hasOpaqueGroupConfig(entry: PresetPluginEntry): boolean {
-  if (entry.configInlineNonEmpty) return true;
+  if (entry.group && entry.configInlineNonEmpty) return true;
   return entry.children.some((c) => hasOpaqueGroupConfig(c));
 }
 
@@ -256,10 +256,15 @@ function stripInlineEmptyArray(line: string): string {
   );
 }
 
-/** 将空序列头 `plugins:` 改写为合法空数组 `plugins: []`（保留缩进与尾注释） */
+/** 将空序列头 `plugins:` / `plugins: &tools` 改写为合法空数组 `plugins: []` / `plugins: &tools []`（保留缩进、锚点/标签与尾注释） */
 function setInlineEmptyArray(line: string): string {
-  if (/^\s*(?:-\s+)?[A-Za-z0-9_.-]+:\s*\[\s*\](?:\s*#.*)?$/.test(line)) return line;
-  return line.replace(/^(\s*(?:-\s+)?[A-Za-z0-9_.-]+:)(\s*(?:#.*)?)$/, '$1 []$2');
+  if (/^\s*(?:-\s+)?[A-Za-z0-9_.-]+:(?:\s+(?:&[^\s,[\]{}#]+|!(?:<[^>]+>|[^\s,[\]{}#]*)))*\s*\[\s*\](?:\s*#.*)?$/.test(line)) {
+    return line;
+  }
+  return line.replace(
+    /^(\s*(?:-\s+)?[A-Za-z0-9_.-]+:(?:\s+(?:&[^\s,[\]{}#]+|!(?:<[^>]+>|[^\s,[\]{}#]*)))*)(\s*(?:#.*)?)$/,
+    '$1 []$2',
+  );
 }
 
 /**
@@ -459,11 +464,12 @@ export function parsePluginEntriesFromLines(
     let children: PresetPluginEntry[] = [];
     let childListIndent: number | undefined;
     let configEnd: number | undefined;
+    let opaqueGroupConfig = group && configInlineNonEmpty;
     if (group && configLine !== undefined) {
-      if (configInlineEmpty || configInlineNonEmpty) {
+      if (configInlineEmpty || opaqueGroupConfig) {
         configEnd = configLine + 1;
       } else {
-        // 查找 config: 块结束边界与第一个子 `- ` 项缩进（支持 0 缩进序列 `config:\n- id:` 并追踪块标量）
+        // 查找 config: 块结束边界与第一个子 `- ` 项缩进（支持 0 缩进序列 `config:\n- id:` 并检测多行 flow 数组等非块序列）
         let cfgEnd = end;
         let cfgScalar = -1;
         for (let i = configLine + 1; i < end; i += 1) {
@@ -478,14 +484,20 @@ export function parsePluginEntriesFromLines(
             cfgEnd = i;
             break;
           }
-          if (childListIndent === undefined && /^\s*-\s+/.test(l)) {
-            childListIndent = ci;
+          if (childListIndent === undefined) {
+            if (/^\s*-\s+/.test(l)) {
+              childListIndent = ci;
+            } else {
+              // 首条有效内容不是块列表项（如跨行 flow 数组 `[{ ... }]`、映射或别名）→ 标记为不透明配置拒绝编辑
+              opaqueGroupConfig = true;
+              break;
+            }
           }
           const bsi = blockScalarKeyIndent(l);
           if (bsi >= 0) cfgScalar = bsi;
         }
         configEnd = trimTrailingSiblingComments(lines, configLine, cfgEnd, configKeyIndent);
-        if (childListIndent !== undefined) {
+        if (!opaqueGroupConfig && childListIndent !== undefined) {
           children = parsePluginEntriesFromLines(lines, configLine + 1, cfgEnd, childListIndent, path);
         }
       }
@@ -508,8 +520,8 @@ export function parsePluginEntriesFromLines(
         ? {
             configLine,
             configEnd,
-            ...(configInlineEmpty ? { configInlineEmpty: true } : {}),
-            ...(configInlineNonEmpty ? { configInlineNonEmpty: true } : {}),
+            ...(group && configInlineEmpty ? { configInlineEmpty: true } : {}),
+            ...(opaqueGroupConfig ? { configInlineNonEmpty: true } : {}),
           }
         : {}),
       ...(childListIndent !== undefined ? { childListIndent } : {}),
@@ -658,8 +670,14 @@ export function locatePresetBlockInPatch(lines: readonly string[], presetId: str
             pluginsEnd = i;
             break;
           }
-          if (foundListIndent < 0 && /^\s*-\s+/.test(l)) {
-            foundListIndent = ci;
+          if (foundListIndent < 0) {
+            if (/^\s*-\s+/.test(l)) {
+              foundListIndent = ci;
+            } else {
+              // plugins: 下的实际值不是块列表（如跨行 flow 数组 `[{ ... }]`），视为不可编辑
+              pluginsLine = -1;
+              break;
+            }
           }
           const bsi = blockScalarKeyIndent(l);
           if (bsi >= 0) pScalar = bsi;
