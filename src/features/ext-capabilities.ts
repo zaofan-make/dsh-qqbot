@@ -1215,7 +1215,14 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
     text: (s: string) => {
       const t = String(s ?? '');
       // ⚠️ 用 trim 判"空"，但发出去的仍是原文（不裁剪内容语义）
-      if (!t.trim() || !deps.sender?.sendText) return Promise.resolve(false);
+      if (!t.trim()) {
+        noteDeliver('text', false, 'empty');
+        return Promise.resolve(false);
+      }
+      if (!deps.sender?.sendText) {
+        noteDeliver('text', false, 'missing sender.sendText');
+        return Promise.resolve(false);
+      }
       return send('text', () => deps.sender!.sendText!(deps.replyTarget, t));
     },
     markdown: (s: string) => {

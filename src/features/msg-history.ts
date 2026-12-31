@@ -1078,6 +1078,8 @@ export interface HistoryQuery {
   kind?: MsgKind;
   /** true=只机器人自己发的；false=只别人发的；不填=都算 */
   fromSelf?: boolean;
+  /** 可选：对机器人自己发的消息（me=true）单独收紧的回溯窗口（ms），先滤后截断 */
+  selfWithinMs?: number;
   /** 只看某个发送者 */
   senderId?: string;
   /**
@@ -1152,6 +1154,7 @@ export function readMsgHistory(scope: 'group' | 'c2c', peerId: string, q: Histor
       scanned += 1;
       if (Number(r.t) < from) continue;
       if (q.fromSelf !== undefined && Boolean(r.me) !== q.fromSelf) continue;
+      if (q.selfWithinMs !== undefined && Boolean(r.me) && now - Number(r.t) > q.selfWithinMs) continue;
       if (q.senderId && r.s !== q.senderId) continue;
       if (q.kind && (r.k ?? 'text') !== q.kind) continue;
       if (kw && !String(r.x ?? '').toLowerCase().includes(kw)) continue;
@@ -1171,10 +1174,59 @@ export function readMsgHistory(scope: 'group' | 'c2c', peerId: string, q: Histor
 export function latestMsgHistory(
   scope: 'group' | 'c2c',
   peerId: string,
-  opts: { senderId?: string; withinMs?: number; kind?: MsgKind } = {},
+  opts: { senderId?: string; withinMs?: number; selfWithinMs?: number; kind?: MsgKind } = {},
   dataRoot?: string,
 ): HistoryRec | undefined {
   return readMsgHistory(scope, peerId, { ...opts, limit: 1 }, dataRoot)[0];
+}
+
+/**
+ * 按完整 message_id 集合在 7 天保留期台账内精确反查记录（不受 readMsgHistory 的 200 条上限截断）。
+ * 找到全部目标 ID 后立即早停；供群撤回/批量撤回精确关联作者与发送时间戳。
+ */
+export function findMsgHistoryByIds(
+  scope: 'group' | 'c2c',
+  peerId: string,
+  ids: Iterable<string>,
+  dataRoot?: string,
+): Map<string, HistoryRec> {
+  const found = new Map<string, HistoryRec>();
+  const want = new Set<string>();
+  for (const id of ids) {
+    const s = String(id ?? '').trim();
+    if (s) want.add(s);
+  }
+  if (want.size === 0 || !peerId) return found;
+  const root = historyRootOf(dataRoot);
+  if (!root) return found;
+  const dir = dirOf(root, scope, peerId);
+  if (!existsSync(dir)) return found;
+
+  const now = Date.now();
+  const from = now - KEEP_DAYS * 24 * 60 * 60 * 1000;
+  const days: string[] = [];
+  const curDay = localCalendarDateOf(now);
+  const fromDay = localCalendarDateOf(from);
+  while (curDay.getTime() >= fromDay.getTime() && days.length <= KEEP_DAYS + 1) {
+    days.push(formatLocalDate(curDay));
+    curDay.setDate(curDay.getDate() - 1);
+  }
+  const todayStr = shiftLocalDay(now, 0);
+  const yesterdayStr = shiftLocalDay(now, -1);
+
+  for (const day of days) {
+    if (found.size >= want.size) break;
+    const f = join(dir, `${day}.jsonl`);
+    if (!existsSync(f) && !dayCache.has(f)) continue;
+    const rows = readDayRows(f, day === todayStr || day === yesterdayStr, false);
+    for (const r of rows) {
+      if (want.has(r.id) && !found.has(r.id)) {
+        found.set(r.id, r);
+        if (found.size >= want.size) break;
+      }
+    }
+  }
+  return found;
 }
 
 /** 诊断：会话目录 + 今天文件行数 */

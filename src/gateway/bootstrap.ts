@@ -851,6 +851,42 @@ export async function bootstrapGateway(
         throw err;
       }
     },
+    // 纯文本发送通道（不解析 Markdown、不触发本地图片上传，但统一脱敏本地图片路径，保留主动 c2c sendWakeup 降级且不确定网络错不补发）
+    sendText: async (target, content) => {
+      const rawText = String(content ?? '');
+      const safeText = markdownImagesToPlainPlaceholder(rawText);
+      const tryC2cWakeup = async (actTarget: typeof target, prevErr: unknown) => {
+        if (actTarget.scope !== 'c2c' || isUncertainNetworkError(prevErr)) throw prevErr;
+        try {
+          const rw = (await bot.sendWakeup(actTarget, safeText)) as { id?: string } | undefined;
+          pushSent(actTarget, rw?.id, safeText);
+          logger.warn(`纯文本主动发送被拒, 已降级 is_wakeup 召回通道: ${prevErr instanceof Error ? prevErr.message : String(prevErr)}`);
+          return rw;
+        } catch (errW) {
+          logger.error(`纯文本主动推送与 is_wakeup 均失败: text=${prevErr instanceof Error ? prevErr.message : String(prevErr)} / wakeup=${errW instanceof Error ? errW.message : String(errW)}`);
+          throw errW;
+        }
+      };
+      try {
+        const resp = (await bot.sendText(target, safeText)) as { id?: string } | undefined;
+        pushSent(target, resp?.id, safeText);
+        return resp;
+      } catch (err) {
+        if (isUncertainNetworkError(err)) throw err;
+        maybeDowngradeAutoHighQuota(target, err instanceof Error ? err.message : String(err));
+        if (target.msgId || target.eventId) {
+          const { msgId: _m, eventId: _e, ...proactive } = target;
+          try {
+            const resp2 = (await bot.sendText(proactive, safeText)) as { id?: string } | undefined;
+            pushSent(proactive, resp2?.id, safeText);
+            return resp2;
+          } catch (err2) {
+            return await tryC2cWakeup(proactive, err2);
+          }
+        }
+        return await tryC2cWakeup(target, err);
+      }
+    },
     // 官方 20261021：图文卡片 msg_type=8（群聊/单聊都支持）
     // ⚠️ 2026-10-29 实测踩坑：SDK 的 bot.send() 只白名单了
     //   msg_id/msg_type/content/markdown/ark/embed/media/keyboard/messageReference/**extra**

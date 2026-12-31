@@ -57,9 +57,33 @@ window.__ModuleLoader__.load({
       if (plat === 'qq') return 'qqbot:' + id
       return 'im:' + plat + ':' + id
     }
-    // 宿主 pluginNavigation 服务（apply 里取一次）；只有带 openBundle 方法才算可用
+    // 宿主 pluginNavigation 与 layout 服务（apply 里取一次）；缺失时静默降级
     var _qqsPluginNav = null
+    var _qqsClientCtx = null
+    var _qqsLayout = null
     function qqsPluginNav() { return (_qqsPluginNav && typeof _qqsPluginNav.openBundle === 'function') ? _qqsPluginNav : null }
+    function openOfficialImSettingsPage(closeHostSettings, preferPanel) {
+      var lay = (_qqsClientCtx && _qqsClientCtx.get && _qqsClientCtx.get('layout')) || _qqsLayout || null
+      var nav = qqsPluginNav()
+      if (preferPanel && lay && typeof lay.selectPanel === 'function') {
+        try {
+          lay.selectPanel('im-bots')
+          try { if (typeof closeHostSettings === 'function') closeHostSettings() } catch (eClose) {}
+          return 'panel'
+        } catch (e2) {}
+      }
+      if (nav) {
+        try { nav.openBundle('@deepseek-ai/dsh-im-bundle'); return 'bundle' } catch (e3) {}
+      }
+      if (lay && typeof lay.selectPanel === 'function') {
+        try {
+          lay.selectPanel('im-bots')
+          try { if (typeof closeHostSettings === 'function') closeHostSettings() } catch (eClose2) {}
+          return 'panel'
+        } catch (e5) {}
+      }
+      return ''
+    }
     // ★ P1-3 统一定时器调度器：所有常驻/页签轮询共用一个 1s 主心跳；
     //   页面不可见时全部暂停，切回前台立即补跑；上一轮 Promise 未 settle 则跳过本轮防堆积。
     var qqsTicker = (function () {
@@ -3960,6 +3984,13 @@ window.__ModuleLoader__.load({
       var [reconnBusy, setReconnBusy] = useState({})
       var pollRef = React.useRef(null)
       var claimSeqRef = React.useRef(0)
+      var claimPollTimerRef = React.useRef(null)
+      function clearClaimPollTimer() {
+        if (claimPollTimerRef.current) {
+          clearTimeout(claimPollTimerRef.current)
+          claimPollTimerRef.current = null
+        }
+      }
       var inspectSeqRef = React.useRef(0)
       var syncSeqRef = React.useRef(0)
       var addSrcSeqRef = React.useRef(0)
@@ -4017,7 +4048,7 @@ window.__ModuleLoader__.load({
         })
         if (changed) setInsts(next)
       }, [insts, presets])
-      useEffect(function () { return function () { activeEditIdRef.current = ''; claimSeqRef.current += 1; inspectSeqRef.current += 1; syncSeqRef.current += 1; addSrcSeqRef.current += 1; clearPresetTimers(); if (pollRef.current) clearInterval(pollRef.current) } }, [])
+      useEffect(function () { return function () { activeEditIdRef.current = ''; claimSeqRef.current += 1; clearClaimPollTimer(); inspectSeqRef.current += 1; syncSeqRef.current += 1; addSrcSeqRef.current += 1; clearPresetTimers(); if (pollRef.current) clearInterval(pollRef.current) } }, [])
       function upd(i, patch) { setInsts(function (list) { var n = list.slice(); n[i] = Object.assign({}, n[i], patch); return n }) }
       var proxyTestSeqRef = React.useRef(0)
       function updTgHost(i, patch) {
@@ -4271,23 +4302,196 @@ window.__ModuleLoader__.load({
       // ── 认领官方 IM 连接器机器人（飞书 / Telegram / Discord 等全平台通用） ──
       var officialPlatLabel = function (p) { return formatOfficialPlatLabel(p, true) }
       function closeClaimModal() {
+        clearClaimPollTimer()
         claimSeqRef.current += 1
         setClaimModal(null)
       }
+      function scheduleClaimInstallPoll(seq, failCount) {
+        clearClaimPollTimer()
+        var curFails = failCount || 0
+        claimPollTimerRef.current = setTimeout(function () {
+          claimPollTimerRef.current = null
+          if (seq !== claimSeqRef.current) return
+          fetch('api/qqbot-settings/official-im/list').then(function (r) { return r.json() }).then(function (d) {
+            if (seq !== claimSeqRef.current) return
+            if (d && d.ok) {
+              setClaimModal(function (prev) {
+                if (!prev) return prev
+                var finishedWithoutBundle = !d.installing && !d.bundleInstalled
+                var lastFailed = !d.installing && !!d.lastInstall && d.lastInstall.ok === false
+                return Object.assign({}, prev, {
+                  loading: false,
+                  hasImConnector: !!d.hasImConnector,
+                  hasFile: d.hasFile !== false,
+                  bundleInstalled: !!d.bundleInstalled,
+                  bundleVersion: d.bundleVersion || '',
+                  profileName: d.profileName || '',
+                  installCommand: d.installCommand || '',
+                  installing: !!d.installing,
+                  bots: d.bots || [],
+                  error: lastFailed
+                    ? '安装失败：' + (d.lastInstall.error || '未知错误') + (d.lastInstall.installCommand ? '（也可手动运行：' + d.lastInstall.installCommand + '）' : '')
+                    : (finishedWithoutBundle
+                        ? '安装未确认成功，未检测到官方 IM 组件，请重试' + (d.installCommand ? '（也可手动运行：' + d.installCommand + '）' : '')
+                        : ''),
+                  installMsg: d.installing
+                    ? (prev.installMsg || '后台正在安装官方 IM 组件，完成后会自动刷新状态…')
+                    : (d.bundleInstalled && !d.hasImConnector && !lastFailed
+                        ? '✅ 官方 IM 组件已安装' + (d.bundleVersion ? ' (v' + d.bundleVersion + ')' : '') + '，重启 dsh web 后生效。'
+                        : ''),
+                })
+              })
+              if (d.installing) scheduleClaimInstallPoll(seq, 0)
+            } else {
+              var nextFails = curFails + 1
+              if (nextFails >= 5) {
+                setClaimModal(function (prev) {
+                  if (!prev) return prev
+                  return Object.assign({}, prev, {
+                    installing: false,
+                    installMsg: '',
+                    error: ((d && d.error) || '读取安装状态连续失败') + '，已停止自动轮询，请点击「🔄 重新扫描」查看最新状态。',
+                  })
+                })
+              } else {
+                setClaimModal(function (prev) {
+                  if (!prev) return prev
+                  return Object.assign({}, prev, {
+                    error: ((d && d.error) || '读取安装状态失败') + '（第 ' + nextFails + '/5 次重试中…）',
+                  })
+                })
+                scheduleClaimInstallPoll(seq, nextFails)
+              }
+            }
+          }).catch(function (e) {
+            if (seq !== claimSeqRef.current) return
+            var nextFails = curFails + 1
+            if (nextFails >= 5) {
+              setClaimModal(function (prev) {
+                if (!prev) return prev
+                return Object.assign({}, prev, {
+                  installing: false,
+                  installMsg: '',
+                  error: '连接后端刷新安装状态连续失败（' + (e && e.message ? e.message : '网络错误') + '），已停止自动轮询，请稍后点「🔄 重新扫描」。',
+                })
+              })
+            } else {
+              setClaimModal(function (prev) {
+                if (!prev) return prev
+                return Object.assign({}, prev, {
+                  error: '读取安装状态失败（' + (e && e.message ? e.message : '网络错误') + '，第 ' + nextFails + '/5 次重试中…）',
+                })
+              })
+              scheduleClaimInstallPoll(seq, nextFails)
+            }
+          })
+        }, 2000)
+      }
       function openClaimModal() {
+        clearClaimPollTimer()
         var seq = ++claimSeqRef.current
-        setClaimModal({ loading: true, hasImConnector: false, hasFile: true, bots: [], error: '', claimingId: '' })
+        setClaimModal({
+          loading: true, hasImConnector: false, hasFile: true,
+          bundleInstalled: false, bundleVersion: '', profileName: '', installCommand: '',
+          installing: false, installMsg: '', bots: [], error: '', claimingId: '',
+        })
         fetch('api/qqbot-settings/official-im/list').then(function (r) { return r.json() }).then(function (d) {
           if (seq !== claimSeqRef.current) return
           if (d && d.ok) {
-            setClaimModal({ loading: false, hasImConnector: !!d.hasImConnector, hasFile: d.hasFile !== false, bots: d.bots || [], error: '', claimingId: '' })
+            setClaimModal({
+              loading: false,
+              hasImConnector: !!d.hasImConnector,
+              hasFile: d.hasFile !== false,
+              bundleInstalled: !!d.bundleInstalled,
+              bundleVersion: d.bundleVersion || '',
+              profileName: d.profileName || '',
+              installCommand: d.installCommand || '',
+              installing: !!d.installing,
+              installMsg: d.installing ? '后台正在安装官方 IM 组件，完成后会自动刷新状态…' : '',
+              bots: d.bots || [],
+              error: '',
+              claimingId: '',
+            })
+            if (d.installing) scheduleClaimInstallPoll(seq)
           } else {
-            setClaimModal({ loading: false, hasImConnector: false, hasFile: true, bots: [], error: (d && d.error) || '读取失败', claimingId: '' })
+            setClaimModal({
+              loading: false, hasImConnector: false, hasFile: true,
+              bundleInstalled: false, bundleVersion: '', profileName: '', installCommand: '',
+              installing: false, installMsg: '', bots: [], error: (d && d.error) || '读取失败', claimingId: '',
+            })
           }
         }).catch(function (e) {
           if (seq !== claimSeqRef.current) return
-          setClaimModal({ loading: false, hasImConnector: false, hasFile: true, bots: [], error: e.message || String(e), claimingId: '' })
+          setClaimModal({
+            loading: false, hasImConnector: false, hasFile: true,
+            bundleInstalled: false, bundleVersion: '', profileName: '', installCommand: '',
+            installing: false, installMsg: '', bots: [], error: e.message || String(e), claimingId: '',
+          })
         })
+      }
+      function doInstallOfficialImBundle() {
+        clearClaimPollTimer()
+        var seq = claimSeqRef.current
+        setClaimModal(function (prev) {
+          return prev ? Object.assign({}, prev, { installing: true, error: '', installMsg: '正在安装官方 IM 组件 (@deepseek-ai/dsh-im-bundle)，首次下载可能需要 15~60 秒…' }) : prev
+        })
+        fetch('api/qqbot-settings/official-im/install-bundle', {
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+        }).then(function (r) { return r.json() }).then(function (d) {
+          if (seq !== claimSeqRef.current) return
+          if (d && d.ok && d.installed === true) {
+            setClaimModal(function (prev) {
+              return prev ? Object.assign({}, prev, {
+                installing: false,
+                bundleInstalled: true,
+                bundleVersion: d.bundleVersion || prev.bundleVersion || '',
+                error: '',
+                installMsg: '✅ 官方 IM 组件安装完成' + (d.bundleVersion ? ' (v' + d.bundleVersion + ')' : '') + '！请重启 dsh web 使官方 IM 连接器生效，随后即可点「前往官方 IM 设置页」配置机器人并回来认领。',
+              }) : prev
+            })
+          } else {
+            var outTail = (d && d.output) ? String(d.output).trim().slice(-240) : ''
+            setClaimModal(function (prev) {
+              return prev ? Object.assign({}, prev, {
+                installing: false,
+                bundleInstalled: !!(d && d.installed === true),
+                installMsg: '',
+                error: ((d && d.error) || '安装未确认成功')
+                  + (outTail ? '｜日志尾部：' + outTail : '')
+                  + (d && d.installCommand ? '（也可在终端手动运行：' + d.installCommand + '）' : ''),
+              }) : prev
+            })
+          }
+        }).catch(function (e) {
+          if (seq !== claimSeqRef.current) return
+          setClaimModal(function (prev) {
+            return prev ? Object.assign({}, prev, { installing: false, installMsg: '', error: '安装请求失败：' + (e.message || String(e)) }) : prev
+          })
+        })
+      }
+      function doOpenOfficialImSettings() {
+        if (!claimModal) return
+        if (!claimModal.hasImConnector && !claimModal.bundleInstalled) {
+          setClaimModal(function (prev) {
+            return prev ? Object.assign({}, prev, {
+              error: '尚未安装官方 IM 组件。请先点击「📦 一键安装官方 IM 组件」并重启 dsh web，随后再前往官方 IM 设置页。',
+            }) : prev
+          })
+          return
+        }
+        var preferPanel = !!claimModal.hasImConnector
+        var mode = openOfficialImSettingsPage(props && props.close, preferPanel)
+        if (mode) {
+          closeClaimModal()
+        } else {
+          setClaimModal(function (prev) {
+            return prev ? Object.assign({}, prev, {
+              error: prev && prev.hasImConnector
+                ? '当前宿主界面未暴露直接跳转接口，请在 DSH 左侧导航「远程连接 / IM 机器人」或「插件管理 → 官方 IM」里打开。'
+                : '官方 IM 连接器尚未运行。请先重启 dsh web 使已安装的官方 IM 组件生效后再点击跳转。',
+            }) : prev
+          })
+        }
       }
       function doClaimOfficial(bot) {
         if (!bot || !bot.satoriId) return
@@ -4873,14 +5077,43 @@ window.__ModuleLoader__.load({
               : h('h3', { style: { marginTop: 0 } }, '🔗 认领官方 IM 连接器机器人'),
             h('p', { style: { fontSize: 'var(--qqs-fs-sm,12px)', color: V2('var(--qqs-text2)', '#cfd3dc'), margin: '6px 0 10px', lineHeight: 1.5 } },
               '自动扫描 DSH 官方 IM 连接器中已配置的机器人（如飞书、Telegram、Discord 等）。认领后会自动在账号列表生成一个独立账号，接管消息并提供每群/每私聊独立会话、自动出站、表情包、定时任务与悬浮球管理（原官方连接器密钥无需重填）。'),
-            claimModal.error ? h('div', { style: { padding: '6px 10px', borderRadius: 8, background: 'rgba(224,49,49,.12)', color: '#e03131', fontSize: 'var(--qqs-fs-sm,12px)', marginBottom: 8 } }, '⚠️ ' + claimModal.error) : null,
+            !claimModal.loading ? h('div', { style: { border: '1px solid var(--qqs-border,#d0d7de)', borderRadius: 10, padding: '10px 12px', marginBottom: 10, background: 'var(--qqs-card-hi,rgba(128,128,128,.06))', display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 } },
+              h('div', { style: { fontSize: 'var(--qqs-fs-sm,12px)', lineHeight: 1.5 } },
+                h('b', null, '官方 IM 组件状态：'),
+                claimModal.hasImConnector
+                  ? h('span', { style: { color: '#2f9e44', fontWeight: 700 } }, '🟢 已安装并运行' + (claimModal.bundleVersion ? ' (v' + claimModal.bundleVersion + ')' : ''))
+                  : (claimModal.bundleInstalled
+                      ? h('span', { style: { color: '#d9480f', fontWeight: 700 } }, '🟡 已安装' + (claimModal.bundleVersion ? ' (v' + claimModal.bundleVersion + ')' : '') + '，重启 dsh web 或在插件管理中启用后生效')
+                      : h('span', { style: { color: '#868e96', fontWeight: 700 } }, '⚪ 未安装（@deepseek-ai/dsh-im-bundle）'))),
+              h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
+                h('button', {
+                  type: 'button',
+                  className: 'qqs-btn',
+                  disabled: !!claimModal.installing || !!claimModal.claimingId,
+                  style: claimModal.bundleInstalled
+                    ? { fontSize: 'var(--qqs-fs-sm,12px)' }
+                    : { fontSize: 'var(--qqs-fs-sm,12px)', borderColor: '#1971c2', background: '#1971c2', color: '#fff', fontWeight: 700 },
+                  onClick: doInstallOfficialImBundle,
+                }, claimModal.installing ? '⏳ 安装中…' : (claimModal.bundleInstalled ? '📦 更新/重装官方 IM 组件' : '📦 一键安装官方 IM 组件')),
+                h('button', {
+                  type: 'button',
+                  className: 'qqs-btn',
+                  disabled: !!claimModal.installing || !!claimModal.claimingId,
+                  style: { fontSize: 'var(--qqs-fs-sm,12px)', borderColor: '#1971c2', color: '#1971c2', fontWeight: 700 },
+                  onClick: doOpenOfficialImSettings,
+                  title: '直接跳转到 DSH 官方 IM 机器人/插件设置页（即使侧栏未默认显示也可直达）',
+                }, '⚙️ 前往官方 IM 设置页'))) : null,
+            claimModal.installMsg ? h('div', { style: { padding: '8px 10px', borderRadius: 8, background: 'rgba(47,158,68,.12)', border: '1px solid rgba(47,158,68,.3)', color: '#2b8a3e', fontSize: 'var(--qqs-fs-sm,12px)', marginBottom: 8, lineHeight: 1.5 } }, claimModal.installMsg) : null,
+            claimModal.error ? h('div', { style: { padding: '6px 10px', borderRadius: 8, background: 'rgba(224,49,49,.12)', color: '#e03131', fontSize: 'var(--qqs-fs-sm,12px)', marginBottom: 8, lineHeight: 1.5 } }, '⚠️ ' + claimModal.error) : null,
             claimModal.loading
               ? h('p', { style: { textAlign: 'center', padding: '18px 0' } }, '⏳ 正在扫描官方 IM 连接器…')
               : (claimModal.bots.length === 0
                   ? h('div', { style: { border: '1px dashed var(--qqs-border,#ccc)', borderRadius: 10, padding: '16px 14px', textAlign: 'center', fontSize: 'var(--qqs-fs-sm,12px)', color: V2('var(--qqs-text2)', '#aaa'), lineHeight: 1.6 } },
                       claimModal.hasImConnector
-                        ? '当前 DSH 官方 IM 连接器里还没有已配置的机器人。请先在 DSH 左侧「远程连接 / IM 机器人」里添加机器人，再回来点「重新扫描」。'
-                        : '未检测到 DSH 官方 IM 连接器服务（需要 DSH 0.3.x 并安装官方 IM 插件；DSH 0.2.x 用户请继续使用上方扫码或手动添加 QQ 账号）。')
+                        ? '当前 DSH 官方 IM 连接器里还没有已配置的机器人。请点上方「⚙️ 前往官方 IM 设置页」添加机器人，再回来点「🔄 重新扫描」。'
+                        : (claimModal.bundleInstalled
+                            ? '已检测到官方 IM 组件安装包，但连接器服务尚未运行。请重启 dsh web（或点上方「⚙️ 前往官方 IM 设置页」确认启用）后再回来扫描。'
+                            : '未检测到 DSH 官方 IM 连接器服务。可点上方「📦 一键安装官方 IM 组件」安装，安装后重启 dsh web 即可使用。'))
                   : h('div', { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
                       claimModal.bots.map(function (b) {
                         var isRunning = String(b.state || '').indexOf('running') === 0
@@ -4905,7 +5138,7 @@ window.__ModuleLoader__.load({
                                   : h('button', { className: 'qqs-btn', disabled: !!claimModal.claimingId || !claimModal.hasFile, style: { borderColor: '#1971c2', color: '#1971c2', fontWeight: 700 }, onClick: function () { doClaimOfficial(b) } }, busyThis ? '认领中…' : '🔗 认领并创建账号'))))
                       }))),
             h('div', { className: 'qqs-modal-foot', style: { textAlign: 'right', marginTop: 12 } },
-              h('button', { className: 'qqs-btn', onClick: openClaimModal, disabled: !!claimModal.claimingId, style: { marginRight: 8 } }, '🔄 重新扫描'),
+              h('button', { className: 'qqs-btn', onClick: openClaimModal, disabled: !!claimModal.claimingId || !!claimModal.installing, style: { marginRight: 8 } }, '🔄 重新扫描'),
               h('button', { className: 'qqs-btn', onClick: function () { if (!claimModal.claimingId) closeClaimModal() } }, '关闭')))) : null,
         copy ? h('div', { style: { position: 'fixed', inset: 0, background: V2('var(--qqs-overlay,#0009)', '#000c'), zIndex: 999, display: 'flex', alignItems: 'center', justifyContent: 'center' }, onClick: function () { if (!busy) setCopy(null) } },
           h('div', { className: 'qqs-modal', style: { background: V2('var(--qqs-panel)', '#22252e'), color: V2('var(--qqs-text)', '#e8e8e8'), borderRadius: 12, padding: 14, maxWidth: 460, width: '92%' }, onClick: function (e) { e.stopPropagation() } },
@@ -13909,8 +14142,12 @@ function ensureV2Css() {
         }
       }
       ensureCss()
-      // 入口 B 用：宿主 pluginNavigation（dsh-experimental-client-ui-voice-input 同款用法），拿不到就静默降级
-      safe('plugin navigation', function () { _qqsPluginNav = (ctx && ctx.get && ctx.get('pluginNavigation')) || null })
+      // 入口 B 与官方 IM 跳转用：宿主 pluginNavigation / layout，拿不到就静默降级
+      safe('plugin navigation', function () {
+        _qqsClientCtx = ctx || null
+        _qqsPluginNav = (ctx && ctx.get && ctx.get('pluginNavigation')) || null
+        _qqsLayout = (ctx && ctx.get && ctx.get('layout')) || (ctx && ctx.layout) || null
+      })
       var slots = ctx.slots
       if (!slots) { console.warn('[qqbot-settings] slots unavailable'); return }
       safe('settings section', function () {
