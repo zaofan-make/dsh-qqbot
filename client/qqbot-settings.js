@@ -4316,6 +4316,7 @@ window.__ModuleLoader__.load({
             if (d && d.ok) {
               setClaimModal(function (prev) {
                 if (!prev) return prev
+                var finishedWithoutBundle = !d.installing && !d.bundleInstalled
                 return Object.assign({}, prev, {
                   loading: false,
                   hasImConnector: !!d.hasImConnector,
@@ -4326,14 +4327,25 @@ window.__ModuleLoader__.load({
                   installCommand: d.installCommand || '',
                   installing: !!d.installing,
                   bots: d.bots || [],
+                  error: finishedWithoutBundle
+                    ? '安装未确认成功，未检测到官方 IM 组件，请重试' + (d.installCommand ? '（也可手动运行：' + d.installCommand + '）' : '')
+                    : '',
                   installMsg: d.installing
                     ? (prev.installMsg || '后台正在安装官方 IM 组件，完成后会自动刷新状态…')
                     : (d.bundleInstalled && !d.hasImConnector
                         ? '✅ 官方 IM 组件已安装' + (d.bundleVersion ? ' (v' + d.bundleVersion + ')' : '') + '，重启 dsh web 后生效。'
-                        : prev.installMsg),
+                        : ''),
                 })
               })
               if (d.installing) scheduleClaimInstallPoll(seq)
+            } else {
+              setClaimModal(function (prev) {
+                if (!prev) return prev
+                return Object.assign({}, prev, {
+                  error: ((d && d.error) || '读取安装状态失败') + '（将继续自动重试…）',
+                })
+              })
+              scheduleClaimInstallPoll(seq)
             }
           }).catch(function () {
             if (seq === claimSeqRef.current) scheduleClaimInstallPoll(seq)

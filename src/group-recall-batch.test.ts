@@ -441,6 +441,12 @@ describe('A3: group_msg_search 与 group_recall_batch 候选引用协同', () =>
     expect(adminSrAll.msg).toContain('三十秒前自己发的');
     expect(adminSrAll.msg).not.toContain('三分钟前自己发的');
 
+    // 管理员显式 from_self=true + within_minutes=0：实际查询 2 分钟且文案不误报「全部 7 天台账」
+    const adminSrSelfOnly = await searchTool.execute({ from_self: true, within_minutes: 0 }, execCtx);
+    expect(adminSrSelfOnly.ok).toBe(true);
+    expect(adminSrSelfOnly.msg).toContain('最近 2 分钟');
+    expect(adminSrSelfOnly.msg).not.toContain('全部 7 天台账');
+
     const adminSr = await searchTool.execute({ keyword: '三十分钟前', within_minutes: 60 }, execCtx);
     expect(adminSr.ok).toBe(true);
     expect(adminSr.msg).toContain('三十分钟前的广告');

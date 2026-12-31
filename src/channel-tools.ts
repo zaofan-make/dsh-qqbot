@@ -3190,6 +3190,9 @@ export async function apply(
       const effectiveWithinMs = effectiveFromSelf === true
         ? Math.min(win.withinMs ?? RECALL_WINDOW_MS, RECALL_WINDOW_MS)
         : win.withinMs;
+      const effectiveLabel = effectiveFromSelf === true
+        ? (win.restrictedSelfOnly ? win.label : '最近 2 分钟（机器人自己的消息仅限 2 分钟内撤回）')
+        : win.label;
       const list = readMsgHistory('group', gid, {
         withinMs: effectiveWithinMs,
         selfWithinMs: RECALL_WINDOW_MS,
@@ -3199,7 +3202,7 @@ export async function apply(
         limit,
       }, ctxRoot);
       if (list.length === 0) {
-        return { ok: true, msg: `台账里没有命中的可撤回消息（仅查${win.label}窗口）。` + historyDebug('group', gid, ctxRoot) };
+        return { ok: true, msg: `台账里没有命中的可撤回消息（仅查${effectiveLabel}窗口）。` + historyDebug('group', gid, ctxRoot) };
       }
       const rootKey = ctxRoot ?? '';
       const lines = list.map((m, i) => {
@@ -3209,7 +3212,7 @@ export async function apply(
       });
       return {
         ok: true,
-        msg: `命中 ${list.length} 条可撤回候选（${win.label}，默认 ${RECALL_SEARCH_DEFAULT_LIMIT} 上限 ${RECALL_SEARCH_MAX_LIMIT}）:\n${lines.join('\n')}\n→ 用 group_recall_batch 传 msg_ids:[ref] 批量撤回（ref 仅限本群短期有效；也可以直接给它 keyword/kind 让它自己挑）`,
+        msg: `命中 ${list.length} 条可撤回候选（${effectiveLabel}，默认 ${RECALL_SEARCH_DEFAULT_LIMIT} 上限 ${RECALL_SEARCH_MAX_LIMIT}）:\n${lines.join('\n')}\n→ 用 group_recall_batch 传 msg_ids:[ref] 批量撤回（ref 仅限本群短期有效；也可以直接给它 keyword/kind 让它自己挑）`,
       };
     },
   });

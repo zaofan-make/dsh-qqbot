@@ -561,24 +561,24 @@ npx @deepseek-ai/dsh plugin --profile web add @zaofan/dsh-qqbot
 
 > 想把**飞书 / Lark**（以及未来 DSH 官方支持的 Telegram / Discord 等渠道）接入本插件，享受每群独立会话、表情包、小传、好感度、交互卡片和扩展生态？只需 **4 步**！
 
-**第 1 步：手动安装官方隐藏的实验性 IM 插件**
+**第 1 步：安装与当前 DSH 同版本的官方 IM 套件**
 
-DSH 官方的 `IM 机器人` 套件（`@deepseek-ai/dsh-im-bundle`）目前处于 **0.3.0-rc 实验阶段**，默认**隐藏在插件市场之外**（且 npm 默认 `latest` 标签仍是较旧的 `0.2.x`，必须带上 `@next` 安装与 DSH 0.3.0-rc 配套的版本）：
+DSH 官方的 `IM 机器人` 套件（`@deepseek-ai/dsh-im-bundle`）默认不显示在侧栏中。推荐直接在 **QQBot 设置页 → 账号与预设 → 认领官方 IM 连接器机器人 → 「📦 一键安装官方 IM 组件」** 自动匹配当前 DSH 宿主精确版本安装；也可在终端手动指定与当前 DSH 同版本号安装（避免跨频道装错版本）：
 
 ```powershell
-# 装到 web profile（如已把 dsh 加入 PATH）
-dsh plugin --profile web add @deepseek-ai/dsh-im-bundle@next
+# 装到 web profile（将 <当前DSH版本> 替换为本机版本，例如 0.4.1-alpha.1 或 0.4.0-rc.2）
+dsh plugin --profile web add @deepseek-ai/dsh-im-bundle@<当前DSH版本>
 
 # 若提示找不到 dsh 命令，改用 npx：
-npx @deepseek-ai/dsh plugin --profile web add @deepseek-ai/dsh-im-bundle@next
+npx @deepseek-ai/dsh plugin --profile web add @deepseek-ai/dsh-im-bundle@<当前DSH版本>
 ```
 
-> 💡 可选：如果你想顺便让 AI 拥有飞书云文档 / 多维表格 / `lark-cli` 等官方工具能力，也可以再装一个官方配套包：`dsh plugin --profile web add @deepseek-ai/dsh-feishu@next`。
+> 💡 可选：如果你想顺便让 AI 拥有飞书云文档 / 多维表格 / `lark-cli` 等官方工具能力，也可以装同版本的官方配套包：`dsh plugin --profile web add @deepseek-ai/dsh-feishu@<当前DSH版本>`。
 
 **第 2 步：在 DSH Web 启用「IM 机器人」插件**
 
 1. 重启 `dsh web`；
-2. 点击左侧导航栏 **「插件」** → 找到 **「IM 机器人 (`@deepseek-ai/dsh-im-bundle`)」**（版本应为 `v0.3.0-rc.x`）；
+2. 点击左侧导航栏 **「插件」** → 找到 **「IM 机器人 (`@deepseek-ai/dsh-im-bundle`)」**（版本应与当前 DSH 宿主一致），或在 QQBot 认领弹窗直接点击 **「⚙️ 前往官方 IM 设置页」**；
 3. 确认右上角启用开关为**打开**状态。
 
 **第 3 步：在官方「机器人」页扫码创建飞书机器人**
