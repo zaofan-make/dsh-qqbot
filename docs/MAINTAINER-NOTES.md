@@ -6723,3 +6723,21 @@ getAll(scope) {
    - `ExtMediaSource` / `QQBotSender.sendMedia` / `OfficialImSender.sendMedia` 支持可选 `fileName`，在 `bootstrap.ts` 与 `im-bridge/sender.ts` 统一经 `basename(raw.replace(/\\/g, '/')).replace(/[\r\n\0]/g, '').trim()` 清洗并过滤 `.` / `..` 后透传给 `bot.sendFile(t, srcOpt, { fileName })` 与 `buildOfficialMediaElement`。
    - `makeExtCaps` 新增 `importFresh(modulePath)`：支持相对路径（按各入口透传的 `extFilePath` / `__absPath` / `absPath` 基准解析，覆盖命令、入站、钩子、工具执行与两条按钮回调）、绝对路径与 `file://` URL，拒绝非 `file:` 协议与非 `.mjs/.js/.cjs` 文件；`.cjs` 仅对 `req.resolve` 捕获异常以防模块初始化抛错后二次执行；CommonJS `.js` 在 `import()` 前顺手清理 `require.cache` 并配合 `statSync(..., { bigint: true })` 的 `${mtimeNs}_${size}` 缓存版本号（已补充原生 Node 子进程回归探针验证）；全流程异常统一 `noteDeliver('importFresh', false, err)` 留痕后原样重抛，并在 `docs/extension-contract.md` 注明嵌套静态依赖不刷新与适用入口边界。
 
+---
+
+### 67. 角色感知撤回窗口、真纯文本 `sendText` 通道与账号页官方 IM 一键安装/跳转（2026-12-31 · PR #188 · v2.1.11）
+
+1. **群撤回/检索按机器人角色区分时间窗与全量台账 ID 反查（`src/channel-tools.ts`、`src/features/msg-history.ts`）**：
+   - `resolveBotRecallRole` 经 `peekBotState / getBotState` 识别 `admin` / `owner` / `member` / `unknown`；管理员撤回群成员消息不再硬限 2 分钟（默认 10 分钟，`within_minutes` 支持 `1..10080` 或 `0` 查全部 7 天台账），但机器人自身消息经 `HistoryQuery.selfWithinMs` 在 `limit` 截断前过滤，始终遵守 2 分钟上限；`group_msg_search` 在 `from_self: true` 时同步收紧查询窗口与提示文案。
+   - 非管理员（`member`）收窄为仅可撤回自己 2 分钟内消息且禁用禁言；显式传 `msg_id` / `msg_ids` 改用新增的 `findMsgHistoryByIds` 扫描全量 7 天台账（无 200/500 行截断），本地未记录时 fail-closed 拒绝。
+
+2. **`QQBotSender.sendText` 真纯文本通道与 `caps.text()` 修复（`src/gateway/bootstrap.ts`、`src/features/ext-capabilities.ts`）**：
+   - 根因：原 `QQBotSender` 缺少 `sendText`，导致入站扩展调用 `caps.text()` 静默返回 `false` 且无投递日志。
+   - 修法：在 `bootstrap.ts` 补齐 `sendText(target, content)`，入口统一走 `markdownImagesToPlainPlaceholder` 清理本地图片路径（保留普通 Markdown 字面值不调 `toPlainText`），保留被动→主动重试、`maybeDowngradeAutoHighQuota` 配额更新及主动私聊 `c2c` `bot.sendWakeup` 降级，遇到 `isUncertainNetworkError` 绝不补发；`caps.text()` 严格绑定 `sender.sendText` 并在空正文/缺能力时 `noteDeliver` 留痕。
+
+3. **账号设置页「认领官方 IM」一键安装与直达设置页（`settings-host.js`、`client/qqbot-settings.js`、`README.md`）**：
+   - 新增 `POST /api/qqbot-settings/official-im/install-bundle`（模块顶层单飞锁 + `officialImLastInstall` 状态追踪）与扩展 `GET /official-im/list` 返回 `bundleInstalled` / `bundleVersion` / `hostVersion` / `installing` / `lastInstall`。
+   - `detectDshHostVersion` 先 `realpathSync(process.argv[1])` 解析符号链接并仅认核心宿主包（`@deepseek-ai/dsh` / `dsh-cli` / `dsh-web` / `dsh-core` / `dsh-agent`）的精确 semver，按 `@deepseek-ai/dsh-im-bundle@<hostVersion>` 严格白名单安装并校验装入版本一致（无法确定版本/profile 时 HTTP 400 拒绝盲装）；Windows 下先用 `where.exe dsh` 判断命令存在性，缺失时自动回退 `npx --yes @deepseek-ai/dsh`。
+   - 前端弹窗新增组件状态条、「一键安装/更新官方 IM 组件」与「前往官方 IM 设置页」（`layout.selectPanel('im-bots')` 成功后再关设置窗 / `pluginNavigation.openBundle`），并支持后台安装中轮询、旧版重装失败识别与连续 5 次失败熔断。
+
+
