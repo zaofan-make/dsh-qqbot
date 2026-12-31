@@ -2889,7 +2889,93 @@ export function apply(ctx) {
     }
   });
 
-  // ── 官方 IM 连接器机器人发现 & 一键认领为独立账号（DSH 0.3.x 兼容；0.2.x 返回空列表） ──
+  // ── 官方 IM 连接器机器人发现 & 一键认领为独立账号（DSH 0.3.x+ 兼容；0.2.x 返回空列表） ──
+  const OFFICIAL_IM_BUNDLE_NAME = '@deepseek-ai/dsh-im-bundle';
+  const PROFILE_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
+  const SAFE_SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+  let officialImInstallInFlight = null;
+
+  function inspectOfficialImBundle() {
+    const rawProf = basename(PROFILE_ROOT || '') || 'web';
+    const profileName = PROFILE_NAME_RE.test(rawProf) ? rawProf : 'web';
+    let bundleInstalled = false;
+    let bundleVersion = '';
+    let dshIsAlpha = false;
+    try {
+      const modPkgPath = join(PROFILE_ROOT, 'node_modules', '@deepseek-ai', 'dsh-im-bundle', 'package.json');
+      if (existsSync(modPkgPath)) {
+        bundleInstalled = true;
+        const mj = JSON.parse(readFileSync(modPkgPath, 'utf8'));
+        if (mj && mj.version) bundleVersion = String(mj.version);
+      }
+    } catch { /* ignore */ }
+    try {
+      const profPkgPath = join(PROFILE_ROOT, 'package.json');
+      if (existsSync(profPkgPath)) {
+        const pj = JSON.parse(readFileSync(profPkgPath, 'utf8'));
+        const deps = (pj && pj.dependencies && typeof pj.dependencies === 'object') ? pj.dependencies : {};
+        const bundles = Array.isArray(pj?.dsh?.profile?.bundles) ? pj.dsh.profile.bundles : [];
+        if (deps[OFFICIAL_IM_BUNDLE_NAME] || bundles.includes(OFFICIAL_IM_BUNDLE_NAME)) {
+          bundleInstalled = true;
+          if (!bundleVersion && deps[OFFICIAL_IM_BUNDLE_NAME]) {
+            bundleVersion = String(deps[OFFICIAL_IM_BUNDLE_NAME]);
+          }
+        }
+        // 根据宿主已有 @deepseek-ai/dsh-* 依赖判断是否为 alpha 频道，避免跨频道装错版本
+        for (const [k, v] of Object.entries(deps)) {
+          if (k.startsWith('@deepseek-ai/dsh-') && /-alpha\b/i.test(String(v || ''))) {
+            dshIsAlpha = true;
+            break;
+          }
+        }
+      }
+    } catch { /* ignore */ }
+    if (!dshIsAlpha) {
+      try {
+        const agentPkgPath = join(PROFILE_ROOT, 'node_modules', '@deepseek-ai', 'dsh-agent', 'package.json');
+        if (existsSync(agentPkgPath)) {
+          const aj = JSON.parse(readFileSync(agentPkgPath, 'utf8'));
+          if (/-alpha\b/i.test(String(aj?.version || ''))) dshIsAlpha = true;
+        }
+      } catch { /* ignore */ }
+    }
+    const pkgSpec = dshIsAlpha ? `${OFFICIAL_IM_BUNDLE_NAME}@alpha` : OFFICIAL_IM_BUNDLE_NAME;
+    const installCommand = `dsh plugin --profile ${profileName} add ${pkgSpec}`;
+    return {
+      bundleInstalled,
+      bundleVersion: SAFE_SEMVER_RE.test(bundleVersion.replace(/^[~^]/, '')) ? bundleVersion.replace(/^[~^]/, '') : bundleVersion,
+      profileName,
+      pkgSpec,
+      installCommand,
+    };
+  }
+
+  function runDshPluginAdd(profileName, pkgSpec) {
+    return new Promise((resolveRun) => {
+      const safeProfile = PROFILE_NAME_RE.test(profileName) ? profileName : 'web';
+      const allowedSpecs = new Set([OFFICIAL_IM_BUNDLE_NAME, `${OFFICIAL_IM_BUNDLE_NAME}@alpha`]);
+      const safeSpec = allowedSpecs.has(pkgSpec) ? pkgSpec : OFFICIAL_IM_BUNDLE_NAME;
+      const isWin = process.platform === 'win32';
+      const cmd = isWin ? (process.env.ComSpec || 'cmd.exe') : 'dsh';
+      const args = isWin
+        ? ['/d', '/c', 'dsh', 'plugin', '--profile', safeProfile, 'add', safeSpec]
+        : ['plugin', '--profile', safeProfile, 'add', safeSpec];
+      execFile(cmd, args, {
+        windowsHide: true,
+        timeout: 180_000,
+        maxBuffer: 2 * 1024 * 1024,
+      }, (err, stdout, stderr) => {
+        const combined = `${String(stdout || '')}\n${String(stderr || '')}`.trim();
+        const tail = combined.length > 1200 ? combined.slice(-1200) : combined;
+        if (err) {
+          resolveRun({ ok: false, error: String(err.message || err), output: tail });
+        } else {
+          resolveRun({ ok: true, output: tail });
+        }
+      });
+    });
+  }
+
   route(ctx, 'GET', '/api/qqbot-settings/official-im/list', async (_req, res) => {
     try {
       const hookMod = await import('./dist/im-bridge/hook.js');
@@ -2899,6 +2985,7 @@ export function apply(ctx) {
         : [];
       const rootCtx = typeof rootMod.rootOf === 'function' ? rootMod.rootOf(ctx) : ctx;
       const hasImConnector = !!(rootCtx && typeof rootCtx.get === 'function' && rootCtx.get('imConnector'));
+      const bundleInfo = inspectOfficialImBundle();
       const { bots: patchBots, hasFile } = parsePatch();
       // 建立「已认领 satoriId → ns」与「已启用自研 QQ appId → ns」反查表（解析 __FROM_ENV__ / process.env.*）
       const claimedMap = new Map();
@@ -2938,9 +3025,66 @@ export function apply(ctx) {
           qqCollisionNs,
         };
       });
-      writeJson(res, 200, { ok: true, hasFile, hasImConnector, bots: items });
+      writeJson(res, 200, {
+        ok: true,
+        hasFile,
+        hasImConnector,
+        bundleInstalled: bundleInfo.bundleInstalled,
+        bundleVersion: bundleInfo.bundleVersion,
+        profileName: bundleInfo.profileName,
+        installCommand: bundleInfo.installCommand,
+        installing: !!officialImInstallInFlight,
+        bots: items,
+      });
     } catch (e) {
       writeJson(res, 500, { error: String(e?.message ?? e) });
+    }
+  });
+
+  route(ctx, 'POST', '/api/qqbot-settings/official-im/install-bundle', async (_req, res) => {
+    try {
+      if (officialImInstallInFlight) {
+        const r = await officialImInstallInFlight;
+        return writeJson(res, r.ok ? 200 : 500, r);
+      }
+      const before = inspectOfficialImBundle();
+      officialImInstallInFlight = (async () => {
+        let run = await runDshPluginAdd(before.profileName, before.pkgSpec);
+        if (!run.ok && before.pkgSpec !== OFFICIAL_IM_BUNDLE_NAME) {
+          // alpha 频道若拉取失败，回退默认频道再试一次
+          const fallbackRun = await runDshPluginAdd(before.profileName, OFFICIAL_IM_BUNDLE_NAME);
+          if (fallbackRun.ok) run = fallbackRun;
+        }
+        const after = inspectOfficialImBundle();
+        if (!run.ok) {
+          return {
+            ok: false,
+            installed: after.bundleInstalled,
+            bundleVersion: after.bundleVersion,
+            installCommand: after.installCommand,
+            error: run.error || '安装官方 IM 组件失败',
+            output: run.output || '',
+          };
+        }
+        return {
+          ok: true,
+          installed: after.bundleInstalled,
+          bundleVersion: after.bundleVersion,
+          profileName: after.profileName,
+          installCommand: after.installCommand,
+          needRestart: true,
+          output: run.output || '',
+        };
+      })();
+      try {
+        const out = await officialImInstallInFlight;
+        writeJson(res, out.ok ? 200 : 500, out);
+      } finally {
+        officialImInstallInFlight = null;
+      }
+    } catch (e) {
+      officialImInstallInFlight = null;
+      writeJson(res, 500, { ok: false, error: String(e?.message ?? e) });
     }
   });
 

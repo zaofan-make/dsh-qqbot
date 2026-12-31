@@ -1215,8 +1215,12 @@ export function makeExtCaps(deps: ExtCapsDeps): ExtCapabilities {
     text: (s: string) => {
       const t = String(s ?? '');
       // ⚠️ 用 trim 判"空"，但发出去的仍是原文（不裁剪内容语义）
-      if (!t.trim() || !deps.sender?.sendText) return Promise.resolve(false);
-      return send('text', () => deps.sender!.sendText!(deps.replyTarget, t));
+      if (!t.trim()) return Promise.resolve(false);
+      // 部分发送器（如 QQBotSender / 入站扩展侧）仅实现 sendMarkdown、未单设 sendText；
+      // 缺 sendText 时自动回退 sendMarkdown，避免 caps.text() 静默返回 false 吞消息。
+      const fn = deps.sender?.sendText ?? deps.sender?.sendMarkdown;
+      if (!fn) return Promise.resolve(false);
+      return send('text', () => fn.call(deps.sender, deps.replyTarget, t));
     },
     markdown: (s: string) => {
       const t = String(s ?? '');

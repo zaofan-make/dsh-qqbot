@@ -413,4 +413,74 @@ describe('A3: group_msg_search 与 group_recall_batch 候选引用协同', () =>
     expect(setMemberMute).toHaveBeenCalledTimes(1);
     expect(setMemberMute.mock.calls[0]?.[2]).toBe('2027-01-28T08:00:00+08:00');
   });
+
+  it('管理员撤回群成员消息不受 2 分钟限制（支持 within_minutes 与 0=7天），非管理员仅限自己 2 分钟内消息', async () => {
+    const now = Date.now();
+    // 30 分钟前普通成员消息（管理员可撤，非管理员不可撤）
+    appendMsgHistory('group', GID, { id: 'msg-old-member-30m', s: USER_A, n: '老群友', t: now - 30 * 60_000, k: 'text', x: '三十分钟前的广告' }, root);
+    // 3 分钟前机器人自己消息（非管理员超 2 分钟不可撤）
+    appendMsgHistory('group', GID, { id: 'msg-old-self-3m', s: 'BOT_SELF', n: '机器人', t: now - 3 * 60_000, k: 'text', x: '三分钟前自己发的', me: true, bot: true }, root);
+    // 30 秒前机器人自己消息（非管理员可撤）
+    appendMsgHistory('group', GID, { id: 'msg-fresh-self-30s', s: 'BOT_SELF', n: '机器人', t: now - 30_000, k: 'text', x: '三十秒前自己发的', me: true, bot: true }, root);
+    // 30 秒前普通成员消息（非管理员不可撤）
+    appendMsgHistory('group', GID, { id: 'msg-fresh-member-30s', s: USER_A, n: '新群友', t: now - 30_000, k: 'text', x: '三十秒前群友发的' }, root);
+    await flushHistory();
+
+    const searchTool = tools.get('group_msg_search')!;
+    const batchTool = tools.get('group_recall_batch')!;
+    const recallTool = tools.get('group_recall')!;
+
+    // 1. 模拟管理员角色：within_minutes=60 可搜到并撤回 30 分钟前的群成员消息
+    let currentRole: 'admin' | 'member' = 'admin';
+    mockManager.groupAdmin.peekBotState = () => ({ member_role: currentRole });
+
+    const adminSr = await searchTool.execute({ keyword: '三十分钟前', within_minutes: 60 }, execCtx);
+    expect(adminSr.ok).toBe(true);
+    expect(adminSr.msg).toContain('三十分钟前的广告');
+    const oldRef = adminSr.msg.match(/ref=(rc_[0-9a-f]+)/)?.[1];
+    expect(oldRef).toBeTruthy();
+
+    const pAdminBatch = batchTool.execute({ msg_ids: [oldRef!] }, execCtx);
+    await vi.runAllTimersAsync();
+    const adminBatchRes = await pAdminBatch;
+    expect(adminBatchRes.ok).toBe(true);
+    expect(recallMessage).toHaveBeenCalledWith(GID, 'msg-old-member-30m', 'group');
+
+    // 管理员 group_recall 按 member + within_minutes=0 也能撤回 30 分钟前消息
+    recallMessage.mockClear();
+    const adminSingleRes = await recallTool.execute({ member: USER_A, within_minutes: 0 }, execCtx);
+    expect(adminSingleRes.ok).toBe(true);
+
+    // 2. 切换为非管理员（member）：只能搜/撤自己 2 分钟内消息，拒绝他人与超 2 分钟消息
+    currentRole = 'member';
+    recallMessage.mockClear();
+
+    const memberSrOther = await searchTool.execute({ from_self: false }, execCtx);
+    expect(memberSrOther.ok).toBe(true);
+    expect(memberSrOther.msg).toContain('不是群管理员');
+
+    const memberSrSelf = await searchTool.execute({ within_minutes: 60 }, execCtx);
+    expect(memberSrSelf.ok).toBe(true);
+    expect(memberSrSelf.msg).toContain('三十秒前自己发的');
+    expect(memberSrSelf.msg).not.toContain('三分钟前自己发的');
+    expect(memberSrSelf.msg).not.toContain('三十秒前群友发的');
+
+    // 非管理员调用 group_recall 传 member 撤他人 → 拒绝
+    const memberRecallOther = await recallTool.execute({ member: USER_A }, execCtx);
+    expect(memberRecallOther.ok).toBe(false);
+    expect(memberRecallOther.msg).toContain('不是群管理员');
+    expect(recallMessage).not.toHaveBeenCalled();
+
+    // 非管理员批量撤回显式传入他人消息与超时自己消息 → 全跳过并拒绝；传入 30 秒前自己消息 → 放行
+    const pMemberBatch = batchTool.execute({
+      msg_ids: ['msg-fresh-member-30s', 'msg-old-self-3m', 'msg-fresh-self-30s'],
+      mute_seconds: 60,
+    }, execCtx);
+    await vi.runAllTimersAsync();
+    const memberBatchRes = await pMemberBatch;
+    expect(memberBatchRes.ok).toBe(true);
+    expect(recallMessage).toHaveBeenCalledTimes(1);
+    expect(recallMessage).toHaveBeenCalledWith(GID, 'msg-fresh-self-30s', 'group');
+    expect(memberBatchRes.msg).toContain('已跳过非管理员不可撤回项');
+  });
 });

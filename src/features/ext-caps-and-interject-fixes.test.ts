@@ -659,4 +659,28 @@ describe('middleware-setup: 多行斜杠命令、命令 ctx.peer、入站 sender
     delete g.__mlTestCapture;
     delete g.__inbFileCapture;
   });
+
+  it('caps.text() 在 sender 仅有 sendMarkdown 无 sendText 时自动回退 sendMarkdown', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'qqbot-cap-text-'));
+    try {
+      const sendMarkdown = vi.fn(async () => ({ id: 'm1' }));
+      const target = { scope: 'group', targetId: 'G_TEXT_FALLBACK' };
+      const caps = makeExtCaps({
+        dataRoot: dir,
+        appId: 'APP_TEST',
+        appSecret: 'SECRET_TEST',
+        scope: 'group',
+        peerId: 'G_TEXT_FALLBACK',
+        sender: { sendMarkdown } as any,
+        replyTarget: target,
+      });
+
+      const ok = await caps.text('出图完成：seed=12345');
+      expect(ok).toBe(true);
+      expect(sendMarkdown).toHaveBeenCalledTimes(1);
+      expect(sendMarkdown).toHaveBeenCalledWith(target, '出图完成：seed=12345');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

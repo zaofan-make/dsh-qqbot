@@ -94,7 +94,8 @@ import { downloadOfficialImMedia } from './im-bridge/media.js';
 import type { ImServiceLike } from './im-bridge/types.js';
 
 const RECALL_WINDOW_MS = 120_000;
-const RECALL_WINDOW_LABEL = '最近 2 分钟';
+const RECALL_ADMIN_DEFAULT_MINUTES = 10;
+const RECALL_ADMIN_MAX_MINUTES = 7 * 24 * 60;
 const RECALL_SEARCH_DEFAULT_LIMIT = 20;
 const RECALL_SEARCH_MAX_LIMIT = 50;
 const RECALL_BATCH_MAX = 20;
@@ -102,7 +103,61 @@ const RECALL_REF_TTL_MS = 5 * 60_000;
 const RECALL_REF_MAX_ENTRIES = 500;
 const RECALL_REF_PREFIX = 'rc_';
 
-type RecallCandidateRec = { me?: boolean; bot?: boolean; s: string; n: string; k: MsgKind; x: string; msgId: string };
+type RecallCandidateRec = { me?: boolean; bot?: boolean; s: string; n: string; k: MsgKind; x: string; msgId: string; t?: number };
+type BotRecallRole = 'admin' | 'member' | 'unknown';
+
+async function resolveBotRecallRole(
+  client: {
+    peekBotState?: (gid: string) => { member_role?: string } | undefined;
+    getBotState?: (gid: string) => Promise<{ ok: boolean; data?: { member_role?: string } }>;
+  },
+  gid: string,
+): Promise<BotRecallRole> {
+  try {
+    const cached = client.peekBotState?.(gid);
+    let role = String(cached?.member_role ?? '').trim().toLowerCase();
+    if (!role && typeof client.getBotState === 'function') {
+      const res = await client.getBotState(gid);
+      if (res?.ok && res.data?.member_role) {
+        role = String(res.data.member_role).trim().toLowerCase();
+      }
+    }
+    if (role === 'admin' || role === 'owner') return 'admin';
+    if (role === 'member') return 'member';
+  } catch { /* 查状态失败时交由平台 API 裁决 */ }
+  return 'unknown';
+}
+
+function resolveRecallWindow(
+  role: BotRecallRole,
+  rawWithinMinutes: unknown,
+): { withinMs: number | undefined; label: string; restrictedSelfOnly: boolean } {
+  if (role === 'member') {
+    return {
+      withinMs: RECALL_WINDOW_MS,
+      label: '最近 2 分钟（非管理员仅可撤回自己 2 分钟内消息）',
+      restrictedSelfOnly: true,
+    };
+  }
+  if (rawWithinMinutes !== undefined && rawWithinMinutes !== null && String(rawWithinMinutes).trim() !== '') {
+    const n = Number(rawWithinMinutes);
+    if (Number.isFinite(n) && n === 0) {
+      return { withinMs: undefined, label: '全部 7 天台账', restrictedSelfOnly: false };
+    }
+    if (Number.isFinite(n) && n > 0) {
+      const mins = Math.min(RECALL_ADMIN_MAX_MINUTES, Math.max(1, Math.trunc(n)));
+      return { withinMs: mins * 60_000, label: `最近 ${mins} 分钟`, restrictedSelfOnly: false };
+    }
+  }
+  if (role === 'admin') {
+    return {
+      withinMs: RECALL_ADMIN_DEFAULT_MINUTES * 60_000,
+      label: `最近 ${RECALL_ADMIN_DEFAULT_MINUTES} 分钟`,
+      restrictedSelfOnly: false,
+    };
+  }
+  return { withinMs: RECALL_WINDOW_MS, label: '最近 2 分钟', restrictedSelfOnly: false };
+}
 type RecallRefEntry = { dataRoot: string; gid: string; msgId: string; rec: RecallCandidateRec; expiresAt: number };
 const RECALL_REF_STORE_KEY = Symbol.for('im-qqbot.recallRefStore');
 /** 进程级共享候选引用表（跨单工具热重挂与 ?hot= 热刷保持一致；每条严格绑定 dataRoot + gid） */
@@ -3020,20 +3075,21 @@ export async function apply(
   });
 
   /**
-   * 撤回群消息（2026-10-20 主人需求）: 官方允许**群管理员撤回普通成员的消息**（窗口 2 分钟）。
-   * msgId 来源 = 入站时记进 msg-recent 的内存缓冲（bootstrap），这里按「成员 / 最近一条」取。
-   * 不新增落盘台账；缓冲只保留最近 2 分钟（容量上限 50 条），重启即清空。
+   * 撤回群消息（2026-10-20 主人需求；2026-12-31 区分管理员与普通成员规则）：
+   *   - 群管理员/群主：撤回普通群成员消息**无 2 分钟限制**（可查 7 天本地台账，默认最近 10 分钟，支持 within_minutes）；
+   *   - 非管理员（普通成员）：仅可撤回**机器人自己**在 **2 分钟内**发送的消息。
    */
   const groupRecallTool = defineTool({
     name: 'group_recall',
-    description: '群管理(写,危险): 撤回群消息(机器人是群管理员时可撤**普通成员**的消息; 官方窗口 2 分钟)。'
-      + '\nmember=按成员 openid 撤其最近一条; 不传 member=撤群里最近一条; 也可直接给 msg_id。'
-      + '\nmsgId 来自入站内存缓冲(只记最近 2 分钟/50 条, 重启清空)。仅主人明确要求时调用。'
-      + '\n示例: {member:"<openid>"} / {msg_id:"ROBOT1.0_xxx"}',
+    description: '群管理(写,危险): 撤回群消息。'
+      + '\n权限规则: 机器人是**群管理员**时可撤普通群成员的消息且**无 2 分钟限制**（撤机器人自己的消息仍限 2 分钟）；**非管理员**仅能撤回机器人**自己 2 分钟内**的消息。'
+      + '\nmember=按成员 openid 撤其最近一条; 不传 member=撤群里最近一条; 也可直接给 msg_id; within_minutes 可指定管理员回溯分钟数（默认 10, 0=查全部 7 天台账）。仅主人明确要求时调用。'
+      + '\n示例: {member:"<openid>"} / {member:"<openid>", within_minutes:60} / {msg_id:"ROBOT1.0_xxx"}',
     parameters: {
       gid: { type: 'string', description: '目标群 openid(**可选**：不填=当前会话所在的群；只有要操作别的群(机器人也是那个群的管理员)时才传)' },
-      member: { type: 'string', description: '成员 openid(可选): 撤该成员最近一条' },
+      member: { type: 'string', description: '成员 openid(可选): 撤该成员最近一条（仅管理员可用）' },
       msg_id: { type: 'string', description: '直接指定 message_id(可选, 优先于 member)' },
+      within_minutes: { type: 'integer', description: `管理员回溯分钟数(可选: 管理员默认 ${RECALL_ADMIN_DEFAULT_MINUTES}, 最大 ${RECALL_ADMIN_MAX_MINUTES}=7天, 0=全部 7 天台账; 非管理员固定 2 分钟)` },
     },
     output: {
       schema: {
@@ -3048,21 +3104,38 @@ export async function apply(
       const ctxRoot = await resolveCtxDataRoot(exec);
       const gid = String(args.gid ?? '').trim() || ga.gid || latestGroupId(ctxRoot);
       if (!gid) return { ok: false, msg: '当前不是群会话且未指定 gid, 无法确定目标群' };
+      const role = await resolveBotRecallRole(ga.client, gid);
+      const win = resolveRecallWindow(role, args.within_minutes);
       let msgId = String(args.msg_id ?? '').trim();
       let who = '';
       if (msgId === '') {
         const member = String(args.member ?? '').trim();
-        const rec = latestMsgHistory('group', gid, { senderId: member || undefined, withinMs: 120_000 }, ctxRoot);
+        if (win.restrictedSelfOnly && member) {
+          return { ok: false, msg: '当前机器人不是群管理员，只能撤回机器人自己 2 分钟内发送的消息，无法撤回其他群成员消息' };
+        }
+        const rec = win.restrictedSelfOnly
+          ? readMsgHistory('group', gid, { fromSelf: true, withinMs: RECALL_WINDOW_MS, limit: 1 }, ctxRoot)[0]
+          : latestMsgHistory('group', gid, { senderId: member || undefined, withinMs: win.withinMs }, ctxRoot);
         if (!rec) {
           return {
             ok: false,
-            msg: member
-              ? '没找到该成员 2 分钟内的消息（msgId 只存在内存缓冲里，重启会清空；也可能超时了）'
-              : '群里 2 分钟内没有记录到可撤回的消息',
+            msg: win.restrictedSelfOnly
+              ? '没找到机器人自己 2 分钟内发送的可撤回消息（非管理员只能撤回自己 2 分钟内的消息）'
+              : member
+                ? `没找到该成员在${win.label}内的消息（管理员可传更大的 within_minutes 或 0 查全部 7 天台账）`
+                : `群里在${win.label}内没有记录到可撤回的消息`,
           };
         }
         msgId = rec.id;
         who = rec.n || rec.s;
+      } else if (win.restrictedSelfOnly) {
+        const known = readMsgHistory('group', gid, { limit: 200 }, ctxRoot).find((r) => r.id === msgId);
+        if (known && !known.me) {
+          return { ok: false, msg: '当前机器人不是群管理员，只能撤回机器人自己发送的消息' };
+        }
+        if (known && Date.now() - known.t > RECALL_WINDOW_MS) {
+          return { ok: false, msg: '当前机器人不是群管理员，仅可撤回 2 分钟内自己发送的消息' };
+        }
       }
       const r = await ga.client.recallMessage(gid, msgId, 'group');
       if (!r.ok) return { ok: false, msg: r.err.human };
@@ -3071,18 +3144,21 @@ export async function apply(
   });
 
   /**
-   * 撤回候选查询: 仅在最近 2 分钟（官方撤回窗口）本地消息台账里按关键词/类型检索候选消息（含机器人自己发的）。
+   * 撤回候选查询: 管理员可按 within_minutes 检索最多 7 天本地台账（默认 10 分钟）；
+   * 非管理员自动收窄为「仅机器人自己 + 最近 2 分钟」。
    * 返回限本群、短期有效的候选引用 ref=rc_... 供 group_recall_batch 精确撤回，避免截断前缀冲突与敏感标识外泄。
    */
   const msgSearchTool = defineTool({
     name: 'group_msg_search',
-    description: `群管理(读): 撤回候选查询——仅检索${RECALL_WINDOW_LABEL}（官方撤回窗口）内本群台账消息（**含机器人自己发的**），返回本群短期候选引用 ref 供 group_recall_batch 批量撤回。`
-      + `\n默认返回 ${RECALL_SEARCH_DEFAULT_LIMIT} 条，上限 ${RECALL_SEARCH_MAX_LIMIT} 条；如需查更早历史请使用独立只读历史查询，不混入撤回。请勿将内部身份或完整消息标识发到群中。`,
+    description: '群管理(读): 撤回候选查询——检索本群台账消息（**含机器人自己发的**），返回本群短期候选引用 ref 供 group_recall_batch 批量撤回。'
+      + `\n权限规则: 机器人是**群管理员**时撤回普通成员消息**无 2 分钟限制**（默认查最近 ${RECALL_ADMIN_DEFAULT_MINUTES} 分钟，可用 within_minutes 扩到最多 7 天或传 0 查全部 7 天）；**非管理员**仅可检索并撤回**机器人自己 2 分钟内**的消息。`
+      + `\n默认返回 ${RECALL_SEARCH_DEFAULT_LIMIT} 条，上限 ${RECALL_SEARCH_MAX_LIMIT} 条。请勿将内部身份或完整消息标识发到群中。`,
     parameters: {
       gid: { type: 'string', description: '目标群 openid(**可选**：不填=当前会话所在的群；只有要操作别的群(机器人也是那个群的管理员)时才传)' },
       keyword: { type: 'string', description: '关键词(子串匹配正文; 不填=不筛)' },
       kind: { type: 'string', enum: ['text', 'image', 'voice', 'video', 'file'], description: '消息类型筛选(可选)' },
-      from_self: { type: 'boolean', description: 'true=只搜机器人自己发的; false=只搜别人发的; 不填=都搜' },
+      from_self: { type: 'boolean', description: 'true=只搜机器人自己发的; false=只搜别人发的; 不填=都搜（非管理员自动固定为 true）' },
+      within_minutes: { type: 'integer', description: `回溯分钟数(可选: 管理员默认 ${RECALL_ADMIN_DEFAULT_MINUTES}, 最大 ${RECALL_ADMIN_MAX_MINUTES}=7天, 0=全部 7 天台账; 非管理员固定 2 分钟)` },
       limit: { type: 'integer', description: `最多返回条数(默认 ${RECALL_SEARCH_DEFAULT_LIMIT}, 上限 ${RECALL_SEARCH_MAX_LIMIT})` },
     },
     output: {
@@ -3098,29 +3174,34 @@ export async function apply(
       const ctxRoot = await resolveCtxDataRoot(exec);
       const gid = String(args.gid ?? '').trim() || ga.gid || latestGroupId(ctxRoot);
       if (!gid) return { ok: false, msg: '当前不是群会话且未指定 gid' };
+      const role = await resolveBotRecallRole(ga.client, gid);
+      const win = resolveRecallWindow(role, args.within_minutes);
+      if (win.restrictedSelfOnly && args.from_self === false) {
+        return { ok: true, msg: '当前机器人不是群管理员，只能撤回机器人自己 2 分钟内发送的消息，无法检索其他成员的可撤回消息。' };
+      }
       const rawLimit = Number(args.limit);
       const limit = Number.isFinite(rawLimit) && rawLimit > 0
         ? Math.min(RECALL_SEARCH_MAX_LIMIT, Math.trunc(rawLimit))
         : RECALL_SEARCH_DEFAULT_LIMIT;
       const list = readMsgHistory('group', gid, {
-        withinMs: RECALL_WINDOW_MS,
+        withinMs: win.withinMs,
         keyword: args.keyword ? String(args.keyword) : undefined,
         kind: (args.kind ? String(args.kind) : undefined) as MsgKind | undefined,
-        fromSelf: typeof args.from_self === 'boolean' ? args.from_self : undefined,
+        fromSelf: win.restrictedSelfOnly ? true : (typeof args.from_self === 'boolean' ? args.from_self : undefined),
         limit,
       }, ctxRoot);
       if (list.length === 0) {
-        return { ok: true, msg: `台账里没有命中的可撤回消息（仅查${RECALL_WINDOW_LABEL}窗口）。` + historyDebug('group', gid, ctxRoot) };
+        return { ok: true, msg: `台账里没有命中的可撤回消息（仅查${win.label}窗口）。` + historyDebug('group', gid, ctxRoot) };
       }
       const rootKey = ctxRoot ?? '';
       const lines = list.map((m, i) => {
-        const ref = issueRecallRef(rootKey, gid, { me: m.me, bot: m.bot, s: m.s, n: m.n, k: m.k, x: m.x, msgId: m.id });
+        const ref = issueRecallRef(rootKey, gid, { me: m.me, bot: m.bot, s: m.s, n: m.n, k: m.k, x: m.x, msgId: m.id, t: m.t });
         const snippet = (m.x || '(无正文)').slice(0, 80);
         return `${i + 1}. ${m.me || m.bot ? '🤖' : '👤'}${formatSenderLabel(m)} [${m.k ?? 'text'}] ${snippet}｜ref=${ref}｜${new Date(m.t).toLocaleTimeString('zh-CN')}`;
       });
       return {
         ok: true,
-        msg: `命中 ${list.length} 条可撤回候选（${RECALL_WINDOW_LABEL}，默认 ${RECALL_SEARCH_DEFAULT_LIMIT} 上限 ${RECALL_SEARCH_MAX_LIMIT}）:\n${lines.join('\n')}\n→ 用 group_recall_batch 传 msg_ids:[ref] 批量撤回（ref 仅限本群短期有效；也可以直接给它 keyword/kind 让它自己挑）`,
+        msg: `命中 ${list.length} 条可撤回候选（${win.label}，默认 ${RECALL_SEARCH_DEFAULT_LIMIT} 上限 ${RECALL_SEARCH_MAX_LIMIT}）:\n${lines.join('\n')}\n→ 用 group_recall_batch 传 msg_ids:[ref] 批量撤回（ref 仅限本群短期有效；也可以直接给它 keyword/kind 让它自己挑）`,
       };
     },
   });
@@ -3387,15 +3468,17 @@ export async function apply(
   const recallBatchTool = defineTool({
     name: 'group_recall_batch',
     description: '群管理(写,危险): 批量撤回消息 + 可选批量禁言发送者。'
-      + '\n① msg_ids 直接给 group_msg_search 返回的候选引用 ref(rc_...) 或完整 message_id 列表; 或 ② 留空并给 keyword/kind，让它从最近 2 分钟台账里自己挑(最多 20 条; 两者皆空将拒绝执行)。'
+      + `\n权限规则: 机器人是**群管理员**时撤回普通成员消息**无 2 分钟限制**（按 keyword/kind 挑时默认查最近 ${RECALL_ADMIN_DEFAULT_MINUTES} 分钟，可用 within_minutes 扩到 7 天或 0=全部 7 天）；**非管理员**仅可撤回**机器人自己 2 分钟内**的消息且不可禁言。`
+      + '\n① msg_ids 直接给 group_msg_search 返回的候选引用 ref(rc_...) 或完整 message_id 列表; 或 ② 留空并给 keyword/kind 自动筛选(最多 20 条; 两者皆空将拒绝执行)。'
       + '\nmute_seconds>0 → 仅对**撤回成功**消息对应的**普通成员**批量禁言(撤回失败/未知、机器人及未知作者均跳过)。'
       + '\ndry_run=true 只回显要撤哪些、不执行。仅主人明确要求时调用。',
     parameters: {
       gid: { type: 'string', description: '目标群 openid(**可选**：不填=当前会话所在的群；只有要操作别的群(机器人也是那个群的管理员)时才传)' },
-      msg_ids: { type: 'array', items: { type: 'string' }, description: '要撤的候选引用(rc_...)或完整 message_id 列表(可空: 空则按 keyword/kind 从最近 2 分钟台账挑)' },
+      msg_ids: { type: 'array', items: { type: 'string' }, description: '要撤的候选引用(rc_...)或完整 message_id 列表(可空: 空则按 keyword/kind 从台账挑)' },
       keyword: { type: 'string', description: '按关键词挑(与 msg_ids 二选一)' },
       kind: { type: 'string', enum: ['text', 'image', 'voice', 'video', 'file'], description: '按类型挑(可选)' },
-      mute_seconds: { type: 'integer', description: '同时禁言撤回成功消息发送者的秒数(0/不填=不禁言)' },
+      within_minutes: { type: 'integer', description: `按 keyword/kind 挑时的回溯分钟数(可选: 管理员默认 ${RECALL_ADMIN_DEFAULT_MINUTES}, 最大 ${RECALL_ADMIN_MAX_MINUTES}=7天, 0=全部 7 天台账; 非管理员固定 2 分钟)` },
+      mute_seconds: { type: 'integer', description: '同时禁言撤回成功消息发送者的秒数(0/不填=不禁言; 非管理员不支持)' },
       dry_run: { type: 'boolean', description: 'true=只列出、不执行' },
     },
     output: {
@@ -3411,6 +3494,8 @@ export async function apply(
       const ctxRoot = await resolveCtxDataRoot(exec);
       const gid = String(args.gid ?? '').trim() || ga.gid || latestGroupId(ctxRoot);
       if (!gid) return { ok: false, msg: '当前不是群会话且未指定 gid' };
+      const role = await resolveBotRecallRole(ga.client, gid);
+      const win = resolveRecallWindow(role, args.within_minutes);
 
       type RecallCandidate = { msgId: string; rec?: RecallCandidateRec };
 
@@ -3447,6 +3532,7 @@ export async function apply(
       }
 
       const candidates: RecallCandidate[] = [];
+      const skippedByMemberRule: string[] = [];
       if (rawExplicit.length > 0) {
         if (resolvedExplicit.length === 0) {
           return {
@@ -3454,16 +3540,28 @@ export async function apply(
             msg: `候选引用已失效或不属于当前群（${invalidRefs.join(', ')}），请重新调用 group_msg_search 获取`,
           };
         }
-        // 先截断至 20 再关联同群本地台账作者，避免第 21+ 条产生任何副作用
-        const recent = readMsgHistory('group', gid, { withinMs: RECALL_WINDOW_MS, limit: 200 }, ctxRoot);
+        // 先截断至 20 再关联同群本地台账作者（查全量 7 天台账，既支持管理员撤回更早消息时关联作者，也能让非管理员准确识别超 2 分钟旧消息）
+        const recent = readMsgHistory('group', gid, { limit: 500 }, ctxRoot);
         const byId = new Map<string, RecallCandidateRec>();
         for (const r of recent) {
           if (!byId.has(r.id)) {
-            byId.set(r.id, { me: r.me, bot: r.bot, s: r.s, n: r.n, k: r.k, x: r.x, msgId: r.id });
+            byId.set(r.id, { me: r.me, bot: r.bot, s: r.s, n: r.n, k: r.k, x: r.x, msgId: r.id, t: r.t });
           }
         }
+        const now = Date.now();
         for (const entry of resolvedExplicit) {
-          candidates.push({ msgId: entry.msgId, rec: byId.get(entry.msgId) ?? entry.refRec });
+          const rec = byId.get(entry.msgId) ?? entry.refRec;
+          if (win.restrictedSelfOnly && rec) {
+            if (!rec.me) {
+              skippedByMemberRule.push(`…${entry.msgId.slice(-6)}(非机器人自己)`);
+              continue;
+            }
+            if (typeof rec.t === 'number' && now - rec.t > RECALL_WINDOW_MS) {
+              skippedByMemberRule.push(`…${entry.msgId.slice(-6)}(超2分钟)`);
+              continue;
+            }
+          }
+          candidates.push({ msgId: entry.msgId, rec });
         }
       } else {
         const kw = String(args.keyword ?? '').trim();
@@ -3472,9 +3570,10 @@ export async function apply(
           return { ok: false, msg: '未提供 msg_ids 且缺少有效的 keyword 或 kind 筛选条件，已拒绝执行（不默认全选）' };
         }
         const matched = readMsgHistory('group', gid, {
-          withinMs: RECALL_WINDOW_MS,
+          withinMs: win.withinMs,
           keyword: kw || undefined,
           kind: (kind || undefined) as MsgKind | undefined,
+          fromSelf: win.restrictedSelfOnly ? true : undefined,
           limit: RECALL_BATCH_MAX * 2,
         }, ctxRoot);
         const seen = new Set<string>();
@@ -3483,19 +3582,30 @@ export async function apply(
           seen.add(r.id);
           candidates.push({
             msgId: r.id,
-            rec: { me: r.me, bot: r.bot, s: r.s, n: r.n, k: r.k, x: r.x, msgId: r.id },
+            rec: { me: r.me, bot: r.bot, s: r.s, n: r.n, k: r.k, x: r.x, msgId: r.id, t: r.t },
           });
           if (candidates.length >= RECALL_BATCH_MAX) break;
         }
       }
 
       if (candidates.length === 0) {
-        return { ok: false, msg: `没有要撤的消息（仅查${RECALL_WINDOW_LABEL}窗口，或筛选条件未命中）` };
+        if (skippedByMemberRule.length > 0) {
+          return {
+            ok: false,
+            msg: `非管理员仅可撤回机器人自己 2 分钟内的消息，已跳过: ${skippedByMemberRule.join(', ')}`,
+          };
+        }
+        return { ok: false, msg: `没有要撤的消息（仅查${win.label}窗口，或筛选条件未命中）` };
       }
 
       const rawSecs = Number(args.mute_seconds);
-      const secs = Number.isFinite(rawSecs) && rawSecs > 0 ? Math.min(30 * 86_400, Math.round(rawSecs)) : 0;
-      const invalidRefNote = invalidRefs.length > 0 ? `\n已跳过失效/非本群引用: ${invalidRefs.join(', ')}` : '';
+      const secs = !win.restrictedSelfOnly && Number.isFinite(rawSecs) && rawSecs > 0
+        ? Math.min(30 * 86_400, Math.round(rawSecs))
+        : 0;
+      const invalidRefNote = [
+        invalidRefs.length > 0 ? `\n已跳过失效/非本群引用: ${invalidRefs.join(', ')}` : '',
+        skippedByMemberRule.length > 0 ? `\n已跳过非管理员不可撤回项: ${skippedByMemberRule.join(', ')}` : '',
+      ].join('');
 
       // 2. 预览阶段（无副作用）
       if (args.dry_run === true) {
