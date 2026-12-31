@@ -113,21 +113,23 @@ export class AntigravityAdapter extends LlmAdapter {
   }
 
   override imageRequestPricing(_provider: string, model: string): LlmImageRequestPricing | undefined {
-    const canReadImages = this.imageInput()
     return {
-      priceImages: (images: readonly ImageBlock[]): readonly LlmImageRequestPrice[] => images.map((block) => {
-        const ref = block.attachment
-        if (block.offloaded === true) {
-          return { visualTokens: 0, text: formatImagePlaceholder(ref.attachmentId, true) }
-        }
-        if (!canReadImages) {
-          return { visualTokens: 0, text: formatUnavailableImagePlaceholder(ref.attachmentId) }
-        }
-        return {
-          visualTokens: estimateVisualTokens(model, ref.width, ref.height),
-          text: '',
-        }
-      }),
+      priceImages: (images: readonly ImageBlock[]): readonly LlmImageRequestPrice[] => {
+        const canReadImages = this.imageInput()
+        return images.map((block) => {
+          const ref = block.attachment
+          if (block.offloaded === true) {
+            return { visualTokens: 0, text: formatImagePlaceholder(ref.attachmentId, true) }
+          }
+          if (!canReadImages) {
+            return { visualTokens: 0, text: formatUnavailableImagePlaceholder(ref.attachmentId) }
+          }
+          return {
+            visualTokens: estimateVisualTokens(model, ref.width, ref.height),
+            text: '',
+          }
+        })
+      },
     }
   }
 

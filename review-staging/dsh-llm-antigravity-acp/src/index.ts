@@ -352,6 +352,13 @@ export function apply(ctx: Context, config: Config): void {
         // Root registry may not be mounted yet or currently evaluating; keep fallback.
       }
     }
+    const unwrapAgent = (payload: unknown): object | undefined => {
+      if (payload === null || typeof payload !== 'object') return undefined
+      const wrapped = (payload as { agent?: unknown }).agent
+      if (wrapped !== null && typeof wrapped === 'object') return wrapped
+      if ('session' in payload || 'model' in payload) return payload
+      return undefined
+    }
     const mirrorTool = createNativeMirrorTool((callId, args, signal, sessionId) => runtime.executeNativeMirrorTool(callId, args, signal, sessionId))
     const mirrorRegistry = createNativeMirrorRegistry(
       config.provider,
@@ -374,22 +381,23 @@ export function apply(ctx: Context, config: Config): void {
       const toolsEvents = toolsCtx as unknown as {
         on?: (event: string, listener: (...args: unknown[]) => void) => () => void
       }
-      const offCreated = toolsEvents.on?.('agent/created', (agent) => {
-        if (agent !== null && typeof agent === 'object') {
+      const offCreated = toolsEvents.on?.('agent/created', (payload) => {
+        const agent = unwrapAgent(payload)
+        if (agent !== undefined) {
           liveAgents.add(agent)
           probeScopePtc(agent)
         }
       })
       if (typeof offCreated === 'function') yield offCreated
-      const offDisposed = toolsEvents.on?.('agent/disposed', (agent) => {
-        if (agent !== null && typeof agent === 'object') {
+      const offDisposed = toolsEvents.on?.('agent/disposed', (payload) => {
+        const agent = unwrapAgent(payload)
+        if (agent !== undefined) {
           liveAgents.delete(agent)
           ptcScopes.delete(agent)
         }
       })
       if (typeof offDisposed === 'function') yield offDisposed
       const offToolsChange = toolsEvents.on?.('tools/change', () => {
-        ptcScopes = new WeakMap<object, boolean>()
         for (const agent of liveAgents) probeScopePtc(agent)
       })
       if (typeof offToolsChange === 'function') yield offToolsChange

@@ -101,21 +101,23 @@ export class AntigravityAdapter extends LlmAdapter {
         };
     }
     imageRequestPricing(_provider, model) {
-        const canReadImages = this.imageInput();
         return {
-            priceImages: (images) => images.map((block) => {
-                const ref = block.attachment;
-                if (block.offloaded === true) {
-                    return { visualTokens: 0, text: formatImagePlaceholder(ref.attachmentId, true) };
-                }
-                if (!canReadImages) {
-                    return { visualTokens: 0, text: formatUnavailableImagePlaceholder(ref.attachmentId) };
-                }
-                return {
-                    visualTokens: estimateVisualTokens(model, ref.width, ref.height),
-                    text: '',
-                };
-            }),
+            priceImages: (images) => {
+                const canReadImages = this.imageInput();
+                return images.map((block) => {
+                    const ref = block.attachment;
+                    if (block.offloaded === true) {
+                        return { visualTokens: 0, text: formatImagePlaceholder(ref.attachmentId, true) };
+                    }
+                    if (!canReadImages) {
+                        return { visualTokens: 0, text: formatUnavailableImagePlaceholder(ref.attachmentId) };
+                    }
+                    return {
+                        visualTokens: estimateVisualTokens(model, ref.width, ref.height),
+                        text: '',
+                    };
+                });
+            },
         };
     }
     stream(options) {

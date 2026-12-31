@@ -36,6 +36,8 @@ function createMockAcpHarness(handlers) {
   const prompts = []
   const cancels = []
   const closes = []
+  const newSessions = []
+  const loadSessions = []
   let nextSession = 1
 
   const spawnAcp = () => {
@@ -61,6 +63,7 @@ function createMockAcpHarness(handlers) {
           send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } })
         } else if (msg.method === 'session/new') {
           const sessionId = `acp-${nextSession++}`
+          newSessions.push(sessionId)
           send({
             jsonrpc: '2.0',
             id: msg.id,
@@ -75,6 +78,28 @@ function createMockAcpHarness(handlers) {
               },
             },
           })
+        } else if (msg.method === 'session/load') {
+          loadSessions.push(msg.params.sessionId)
+          const resolve = (result) => send({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: result ?? {
+              sessionId: msg.params.sessionId,
+              models: {
+                availableModels: [
+                  { modelId: 'gemini-4-neon-high', name: 'Gemini Neon High' },
+                  { modelId: 'claude-sonnet-4-6-high', name: 'Claude Sonnet 4.6 High' },
+                ],
+                currentModelId: 'gemini-4-neon-high',
+              },
+            },
+          })
+          const reject = (code, message) => send({ jsonrpc: '2.0', id: msg.id, error: { code, message } })
+          if (handlers.onLoadSession) {
+            handlers.onLoadSession({ sessionId: msg.params.sessionId, resolve, reject })
+          } else {
+            resolve()
+          }
         } else if (msg.method === 'session/set_model' || msg.method === 'session/set_config_option') {
           send({ jsonrpc: '2.0', id: msg.id, result: {} })
         } else if (msg.method === 'session/cancel') {
@@ -108,7 +133,7 @@ function createMockAcpHarness(handlers) {
     }
   }
 
-  return { spawnAcp, prompts, cancels, closes }
+  return { spawnAcp, prompts, cancels, closes, newSessions, loadSessions }
 }
 
 function makeRuntime(harness, extra = {}) {
@@ -140,8 +165,8 @@ function makeRuntime(harness, extra = {}) {
       if (argv.includes('--version')) return { code: 0, stdout: '1.6.1\n', stderr: '' }
       return { code: 0, stdout: '', stderr: '' }
     },
-    readImage: async () => undefined,
-    canReadImages: () => true,
+    readImage: extra.readImage ?? (async () => undefined),
+    canReadImages: extra.canReadImages ?? (() => true),
     onModelsChanged: () => {},
     log: { info: () => {}, warn: () => {} },
   })
@@ -256,20 +281,22 @@ test('createNativeMirrorRegistry hides agy_native in PTC scopes while preserving
   assert.deepEqual(registry.getAll(ptcAgent), [tool])
 })
 
-test('apply() probes PTC root outside getAll() via agent/created and tools/change without re-entering ctx.tools', () => {
+test('apply() probes PTC root outside getAll() via agent/created and tools/change without re-entering ctx.tools', async () => {
   const listeners = new Map()
   const cleanups = []
   let includedRegistry
   let insideGetAll = false
   let hasRunCode = true
 
+  const probedScopes = []
   const mockTools = {
     include(reg) {
       includedRegistry = reg
       return () => { includedRegistry = undefined }
     },
-    get(name) {
+    get(name, scope) {
       assert.equal(insideGetAll, false, 'must never call ctx.tools.get() re-entrantly inside getAll()')
+      probedScopes.push(scope)
       return name === 'run_code' && hasRunCode ? { name: 'run_code' } : undefined
     },
   }
@@ -333,11 +360,15 @@ test('apply() probes PTC root outside getAll() via agent/created and tools/chang
   })
 
   assert.ok(includedRegistry, 'mirror registry should be included')
-  const agent = { model: { current: () => ({ provider: 'antigravity' }) } }
-  emit('agent/created', agent)
+  // Custom PTC preset without `agentPreset === 'ptc'`, delivered in DSH 0.4's `{ agent, source }` payload
+  const agent = {
+    model: { current: () => ({ provider: 'antigravity' }) },
+    session: { header: { agentPreset: 'custom-code-mode' } },
+  }
+  emit('agent/created', { agent, source: 'startup' })
 
   insideGetAll = true
-  assert.deepEqual(includedRegistry.getAll(agent), [], 'hidden when agent root has run_code')
+  assert.deepEqual(includedRegistry.getAll(agent), [], 'hidden when agent root has run_code (unwrapped from { agent } payload)')
   insideGetAll = false
 
   // Preset switches to standard root -> tools/change refreshes cached PTC state
@@ -346,6 +377,18 @@ test('apply() probes PTC root outside getAll() via agent/created and tools/chang
   insideGetAll = true
   assert.equal(includedRegistry.getAll(agent).length, 1, 're-exposed when root switches away from PTC')
   insideGetAll = false
+
+  // Disposing with a distinct `{ agent }` wrapper must remove the tracked agent so no leak or re-probe occurs
+  emit('agent/disposed', { agent })
+  const countBefore = probedScopes.length
+  emit('tools/change')
+  assert.equal(probedScopes.length, countBefore, 'disposed agent must not be retained or re-probed on tools/change')
+
+  // Verify workspace/session-stop & workspace/session-deleted listeners are wired and accept { sessionIds }
+  assert.ok(listeners.get('workspace/session-stop')?.size >= 1, 'workspace/session-stop listener should be registered')
+  assert.ok(listeners.get('workspace/session-deleted')?.size >= 1, 'workspace/session-deleted listener should be registered')
+  for (const fn of listeners.get('workspace/session-stop') ?? []) await fn({ sessionIds: ['sess-wired'] })
+  for (const fn of listeners.get('workspace/session-deleted') ?? []) await fn({ sessionIds: ['sess-wired'] })
 
   // Cleanup
   for (const fn of cleanups) {
@@ -387,8 +430,15 @@ test('AntigravityAdapter.imageRequestPricing prices Gemini, Claude, offloaded, u
   assert.ok(claudePrices[1].visualTokens > 1000 && claudePrices[1].visualTokens <= 1600)
   assert.equal(claudePrices[2].visualTokens, 1600)
 
-  // When attachments service is unavailable, retained images price as unavailable placeholder text
+  // Cached pricing instance must observe live attachment capability changes
   canRead = false
+  assert.deepEqual(geminiPricing.priceImages([
+    { type: 'image', attachment: { attachmentId: 'img-live-toggle', width: 1024, height: 768 } },
+  ]), [
+    { visualTokens: 0, text: formatUnavailableImagePlaceholder('img-live-toggle') },
+  ])
+
+  // When attachments service is unavailable, retained images price as unavailable placeholder text
   const unavailablePricing = adapter.imageRequestPricing('antigravity', 'gemini-4-neon')
   assert.deepEqual(unavailablePricing.priceImages([
     { type: 'image', attachment: { attachmentId: 'img-u1', width: 1024, height: 768 } },
@@ -458,10 +508,131 @@ test('stopSessions releases live ACP workers, preserves persistence on stop, for
   await runtime.stopSessions(['sess-del-2'], false)
   const outcome = await nextP
   assert.ok(outcome.caught, 'deleting an active session must abort its live turn')
+  assert.equal(outcome.caught.code, 'ABORTED', 'stopping/deleting an active turn must emit non-retryable ABORTED')
+  const retryPolicy = new AntigravityAdapter(runtime, 'Antigravity', () => true).providerRetryPolicy('antigravity')
+  assert.equal(retryPolicy.retryableCodes.includes('ABORTED'), false, 'ABORTED must not be retryable')
   assert.equal(runtime.status().liveSessions, 0)
   assert.equal(runtime.status().activeTurns, 0)
   assert.ok(harness.cancels.includes('acp-2'))
   assert.ok(harness.closes.includes('acp-2'))
+})
+
+test('stopSessions(keepPersisted=true) during active turn, in-flight session/load, async readImage, and auxiliary purpose preserves persisted mapping without resurrecting ACP sessions', async () => {
+  let pendingPromptResolve
+  let pendingLoadResolve
+  let releaseImageRead
+  const harness = createMockAcpHarness({
+    onLoadSession: ({ resolve }) => {
+      pendingLoadResolve = resolve
+    },
+    onPrompt: ({ prompt, update, resolve }) => {
+      const text = prompt.map(b => b.text ?? '').join('')
+      if (text.includes('HANG')) {
+        pendingPromptResolve = resolve
+        return
+      }
+      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } })
+      resolve({ stopReason: 'end_turn' })
+    },
+    onCancel: () => {
+      pendingPromptResolve?.({ stopReason: 'cancelled' })
+      pendingPromptResolve = undefined
+    },
+  })
+  const runtime = makeRuntime(harness, {
+    canReadImages: () => true,
+    readImage: async () => new Promise((resolve) => {
+      releaseImageRead = () => resolve({ data: 'AA==', mimeType: 'image/png' })
+    }),
+  })
+  const indexPath = join(runtime.testHome, 'session-index.json')
+
+  const waitUntil = async (cond, label, timeoutMs = 5_000) => {
+    const deadline = Date.now() + timeoutMs
+    while (!cond()) {
+      if (Date.now() > deadline) throw new Error(`Timed out waiting for ${label}`)
+      await new Promise(r => setTimeout(r, 15))
+    }
+  }
+
+  // Case A: Active turn stopped with keepPersisted=true -> ABORTED + persisted mapping preserved
+  for await (const _chunk of runtime.stream({
+    sessionId: 'sess-archive-active',
+    model: 'gemini-4-neon',
+    messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'init' }] }],
+  })) { /* establish persisted mapping */ }
+  assert.ok(readFileSync(indexPath, 'utf8').includes('sess-archive-active'))
+
+  const activeHang = runtime.stream({
+    sessionId: 'sess-archive-active',
+    model: 'gemini-4-neon',
+    messages: [
+      { id: 'u1', role: 'user', content: [{ type: 'text', text: 'init' }] },
+      { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity' }, content: [{ type: 'text', text: 'ok' }] },
+      { id: 'u2', role: 'user', content: [{ type: 'text', text: 'HANG' }] },
+    ],
+  })[Symbol.asyncIterator]()
+  const activeOutcomeP = activeHang.next().catch(err => ({ caught: err }))
+  await waitUntil(() => harness.prompts.length >= 2, 'active HANG prompt')
+  await runtime.stopSessions(['sess-archive-active'], true)
+  const activeOutcome = await activeOutcomeP
+  assert.equal(activeOutcome.caught?.code, 'ABORTED', 'stopping an active turn must surface ABORTED')
+  assert.ok(readFileSync(indexPath, 'utf8').includes('sess-archive-active'), 'keepPersisted=true must survive pump() catch')
+
+  // Case B: Auxiliary purpose (e.g. title) finishing must NOT wipe MAIN_PURPOSE persistence
+  for await (const _chunk of runtime.stream({
+    sessionId: 'sess-archive-active',
+    purpose: 'title',
+    model: 'gemini-4-neon',
+    messages: [{ id: 't1', role: 'user', content: [{ type: 'text', text: 'summarize title' }] }],
+  })) { /* consume */ }
+  assert.ok(readFileSync(indexPath, 'utf8').includes('sess-archive-active'), 'auxiliary purpose cleanup must not forget main persistence')
+
+  // Case C: In-flight session/load interrupted by stopSessions(keepPersisted=true)
+  // Must close loadedId, NOT fall back to session/new, keep persisted mapping, and end with ABORTED
+  const newCountBeforeLoad = harness.newSessions.length
+  const loadIter = runtime.stream({
+    sessionId: 'sess-archive-active',
+    model: 'gemini-4-neon',
+    messages: [
+      { id: 'u1', role: 'user', content: [{ type: 'text', text: 'init' }] },
+      { id: 'u3', role: 'user', content: [{ type: 'text', text: 'resume' }] },
+    ],
+  })[Symbol.asyncIterator]()
+  const loadOutcomeP = loadIter.next().catch(err => ({ caught: err }))
+  await waitUntil(() => Boolean(pendingLoadResolve), 'in-flight session/load')
+  await runtime.stopSessions(['sess-archive-active'], true)
+  pendingLoadResolve()
+  pendingLoadResolve = undefined
+  const loadOutcome = await loadOutcomeP
+  assert.equal(loadOutcome.caught?.code, 'ABORTED', 'stopped session/load must propagate ABORTED')
+  assert.equal(harness.newSessions.length, newCountBeforeLoad, 'stopped session/load must not fall back to session/new')
+  assert.ok(readFileSync(indexPath, 'utf8').includes('sess-archive-active'), 'stopped session/load must keep persisted mapping')
+
+  // Case D: stopSessions(keepPersisted=true) during async readImage before startPrompt
+  // Must yield aborted cleanly and NEVER send session/prompt with undefined sessionId
+  const promptsBeforeImg = harness.prompts.length
+  const imgChunks = []
+  const imgRun = (async () => {
+    for await (const chunk of runtime.stream({
+      sessionId: 'sess-img-stop',
+      model: 'gemini-4-neon',
+      messages: [{
+        id: 'u-img',
+        role: 'user',
+        content: [{ type: 'image', attachment: { attachmentId: 'att-hang', width: 128, height: 128 } }],
+      }],
+    })) {
+      imgChunks.push(chunk)
+    }
+  })()
+  await waitUntil(() => Boolean(releaseImageRead), 'async readImage')
+  await runtime.stopSessions(['sess-img-stop'], true)
+  releaseImageRead()
+  releaseImageRead = undefined
+  await imgRun
+  assert.equal(harness.prompts.length, promptsBeforeImg, 'stopped request during readImage must never call session/prompt')
+  assert.equal(imgChunks.at(-1)?.reason?.kind, 'aborted')
 })
 
 // 6. renderFullToolContracts deterministic lexicographic ordering

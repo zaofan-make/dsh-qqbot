@@ -322,6 +322,16 @@ export function apply(ctx, config) {
                 // Root registry may not be mounted yet or currently evaluating; keep fallback.
             }
         };
+        const unwrapAgent = (payload) => {
+            if (payload === null || typeof payload !== 'object')
+                return undefined;
+            const wrapped = payload.agent;
+            if (wrapped !== null && typeof wrapped === 'object')
+                return wrapped;
+            if ('session' in payload || 'model' in payload)
+                return payload;
+            return undefined;
+        };
         const mirrorTool = createNativeMirrorTool((callId, args, signal, sessionId) => runtime.executeNativeMirrorTool(callId, args, signal, sessionId));
         const mirrorRegistry = createNativeMirrorRegistry(config.provider, mirrorTool, () => runtime.engineMode() === 'native' && runtime.mirrorNativeSteps(), scope => ptcScopes.get(scope));
         toolsCtx.effect(function* () {
@@ -338,16 +348,18 @@ export function apply(ctx, config) {
                 }
             }
             const toolsEvents = toolsCtx;
-            const offCreated = toolsEvents.on?.('agent/created', (agent) => {
-                if (agent !== null && typeof agent === 'object') {
+            const offCreated = toolsEvents.on?.('agent/created', (payload) => {
+                const agent = unwrapAgent(payload);
+                if (agent !== undefined) {
                     liveAgents.add(agent);
                     probeScopePtc(agent);
                 }
             });
             if (typeof offCreated === 'function')
                 yield offCreated;
-            const offDisposed = toolsEvents.on?.('agent/disposed', (agent) => {
-                if (agent !== null && typeof agent === 'object') {
+            const offDisposed = toolsEvents.on?.('agent/disposed', (payload) => {
+                const agent = unwrapAgent(payload);
+                if (agent !== undefined) {
                     liveAgents.delete(agent);
                     ptcScopes.delete(agent);
                 }
@@ -355,7 +367,6 @@ export function apply(ctx, config) {
             if (typeof offDisposed === 'function')
                 yield offDisposed;
             const offToolsChange = toolsEvents.on?.('tools/change', () => {
-                ptcScopes = new WeakMap();
                 for (const agent of liveAgents)
                     probeScopePtc(agent);
             });
