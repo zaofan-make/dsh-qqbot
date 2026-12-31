@@ -78,6 +78,8 @@ reviews:
     enabled: true
     drafts: false
     auto_incremental_review: true
+    base_branches:
+      - "review/acp-0414-base"
 
 chat:
   auto_reply: true
