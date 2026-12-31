@@ -3,7 +3,7 @@
  * ②表情包图库管理 API(列表/缩略图/批量/导入), 与 dsh-qqbot 共享同进程 store 单例。
  * 仅 web profile 装配; 同源 fence 抄 modsearch。
  */
-import { readFileSync, writeFileSync, appendFileSync, rmSync, mkdirSync, existsSync, readdirSync, statSync, chmodSync, cpSync, renameSync, createReadStream, createWriteStream, constants as fsConstants } from 'node:fs';
+import { readFileSync, writeFileSync, appendFileSync, rmSync, mkdirSync, existsSync, readdirSync, statSync, chmodSync, cpSync, renameSync, realpathSync, createReadStream, createWriteStream, constants as fsConstants } from 'node:fs';
 import { access } from 'node:fs/promises';
 import { basename, extname, join, resolve, dirname, normalize, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -2910,9 +2910,13 @@ export function apply(ctx) {
   }
 
   function detectDshHostVersion() {
-    // ① 最权威：从当前正在运行的 DSH 主进程入口脚本向上查核心宿主包的 package.json 精确 version
+    // ① 最权威：从当前正在运行的 DSH 主进程入口脚本（先解析符号链接）向上查核心宿主包的 package.json 精确 version
     try {
-      let cur = process.argv[1] ? dirname(resolve(process.argv[1])) : '';
+      let entryPath = '';
+      if (process.argv[1]) {
+        try { entryPath = realpathSync(process.argv[1]); } catch { entryPath = resolve(process.argv[1]); }
+      }
+      let cur = entryPath ? dirname(entryPath) : '';
       for (let i = 0; i < 8 && cur; i++) {
         const p = join(cur, 'package.json');
         if (existsSync(p)) {

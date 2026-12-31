@@ -873,6 +873,7 @@ export async function bootstrapGateway(
         return resp;
       } catch (err) {
         if (isUncertainNetworkError(err)) throw err;
+        maybeDowngradeAutoHighQuota(target, err instanceof Error ? err.message : String(err));
         if (target.msgId || target.eventId) {
           const { msgId: _m, eventId: _e, ...proactive } = target;
           try {
