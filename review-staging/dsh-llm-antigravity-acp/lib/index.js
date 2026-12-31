@@ -254,7 +254,10 @@ export function apply(ctx, config) {
         const offAdapter = ctx.llm.registerAdapter([config.provider], adapter);
         if (typeof offAdapter === 'function')
             yield offAdapter;
-        const offSessionEvent = ctx.on?.('session/event', (session, event) => {
+        const eventsCtx = ctx;
+        const offSessionEvent = eventsCtx.on?.('session/event', (sessionArg, eventArg) => {
+            const session = sessionArg;
+            const event = eventArg;
             const sessionId = (typeof session?.header?.id === 'string' && session.header.id.length > 0)
                 ? session.header.id
                 : (typeof session?.id === 'string' && session.id.length > 0 ? session.id : '');
@@ -277,14 +280,92 @@ export function apply(ctx, config) {
         });
         if (typeof offSessionEvent === 'function')
             yield offSessionEvent;
+        const extractSessionIds = (payload) => {
+            if (payload === null || typeof payload !== 'object')
+                return [];
+            const record = payload;
+            if (Array.isArray(record.sessionIds)) {
+                return record.sessionIds.filter((id) => typeof id === 'string' && id.length > 0);
+            }
+            if (typeof record.sessionId === 'string' && record.sessionId.length > 0)
+                return [record.sessionId];
+            return [];
+        };
+        const offSessionStop = eventsCtx.on?.('workspace/session-stop', (payload) => {
+            const ids = extractSessionIds(payload);
+            if (ids.length > 0)
+                return runtime.stopSessions(ids, true);
+        });
+        if (typeof offSessionStop === 'function')
+            yield offSessionStop;
+        const offSessionDeleted = eventsCtx.on?.('workspace/session-deleted', (payload) => {
+            const ids = extractSessionIds(payload);
+            if (ids.length > 0)
+                return runtime.stopSessions(ids, false);
+        });
+        if (typeof offSessionDeleted === 'function')
+            yield offSessionDeleted;
     }, 'antigravity-acp: runtime');
     ctx.inject(['tools'], (toolsCtx) => {
         const tools = toolsCtx.get('tools');
         if (typeof tools?.include !== 'function')
             return;
+        let ptcScopes = new WeakMap();
+        const liveAgents = new Set();
+        const probeScopePtc = (scope) => {
+            if (typeof tools.get !== 'function')
+                return;
+            try {
+                ptcScopes.set(scope, tools.get('run_code', scope) !== undefined);
+            }
+            catch {
+                // Root registry may not be mounted yet or currently evaluating; keep fallback.
+            }
+        };
         const mirrorTool = createNativeMirrorTool((callId, args, signal, sessionId) => runtime.executeNativeMirrorTool(callId, args, signal, sessionId));
-        const mirrorRegistry = createNativeMirrorRegistry(config.provider, mirrorTool, () => runtime.engineMode() === 'native' && runtime.mirrorNativeSteps());
-        toolsCtx.effect(() => tools.include(mirrorRegistry), 'antigravity-acp: native mirror tool');
+        const mirrorRegistry = createNativeMirrorRegistry(config.provider, mirrorTool, () => runtime.engineMode() === 'native' && runtime.mirrorNativeSteps(), scope => ptcScopes.get(scope));
+        toolsCtx.effect(function* () {
+            const offInclude = tools.include(mirrorRegistry);
+            if (typeof offInclude === 'function')
+                yield offInclude;
+            const agents = toolsCtx.get('agents');
+            if (typeof agents?.list === 'function') {
+                for (const agent of agents.list()) {
+                    if (agent !== null && typeof agent === 'object') {
+                        liveAgents.add(agent);
+                        probeScopePtc(agent);
+                    }
+                }
+            }
+            const toolsEvents = toolsCtx;
+            const offCreated = toolsEvents.on?.('agent/created', (agent) => {
+                if (agent !== null && typeof agent === 'object') {
+                    liveAgents.add(agent);
+                    probeScopePtc(agent);
+                }
+            });
+            if (typeof offCreated === 'function')
+                yield offCreated;
+            const offDisposed = toolsEvents.on?.('agent/disposed', (agent) => {
+                if (agent !== null && typeof agent === 'object') {
+                    liveAgents.delete(agent);
+                    ptcScopes.delete(agent);
+                }
+            });
+            if (typeof offDisposed === 'function')
+                yield offDisposed;
+            const offToolsChange = toolsEvents.on?.('tools/change', () => {
+                ptcScopes = new WeakMap();
+                for (const agent of liveAgents)
+                    probeScopePtc(agent);
+            });
+            if (typeof offToolsChange === 'function')
+                yield offToolsChange;
+            yield () => {
+                liveAgents.clear();
+                ptcScopes = new WeakMap();
+            };
+        }, 'antigravity-acp: native mirror tool');
     });
     ctx.inject(['settings'], (settingsCtx) => {
         const settings = settingsCtx.get('settings');

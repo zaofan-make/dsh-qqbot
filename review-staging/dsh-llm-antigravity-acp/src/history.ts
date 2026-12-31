@@ -383,8 +383,9 @@ export function textOf(content: readonly ContentBlock[]): string {
  */
 export function renderFullToolContracts(tools: readonly ToolSchema[] | undefined, maxEagerBytes: number): string {
   if (tools === undefined || tools.length === 0) return ''
+  const ordered = [...tools].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
   const sections: string[] = []
-  for (const tool of tools) {
+  for (const tool of ordered) {
     if (tool.deferLoading === true) continue
     const inputSchema = tool.parameters.type === undefined ? { type: 'object', ...tool.parameters } : tool.parameters
     const wireBytes = Buffer.byteLength(JSON.stringify({ name: tool.name, description: tool.description, inputSchema }), 'utf8')
@@ -571,6 +572,16 @@ function parseMirroredToolArguments(raw: string): { tool: string; detail?: strin
   return { tool: 'builtin' }
 }
 
+/** Format the text placeholder used when an image is represented as text in history/offload. */
+export function formatImagePlaceholder(attachmentId: string, offloaded = false): string {
+  return `[image ${attachmentId}${offloaded ? ' (offloaded)' : ''}]`
+}
+
+/** Format the text placeholder emitted when an image attachment cannot be read. */
+export function formatUnavailableImagePlaceholder(attachmentId: string): string {
+  return `[image ${attachmentId} unavailable]`
+}
+
 function renderBlocks(content: readonly ContentBlock[]): string {
   const parts: string[] = []
   for (const block of content) {
@@ -579,7 +590,7 @@ function renderBlocks(content: readonly ContentBlock[]): string {
         parts.push(block.text)
         break
       case 'image':
-        parts.push(`[image ${block.attachment.attachmentId}${block.offloaded === true ? ' (offloaded)' : ''}]`)
+        parts.push(formatImagePlaceholder(block.attachment.attachmentId, block.offloaded === true))
         break
       case 'file':
         parts.push(`[file ${block.attachment.attachmentId}]`)
@@ -611,7 +622,7 @@ export async function promptBlocks(content: readonly ContentBlock[], resolveImag
     } else if (block.type === 'image' && block.offloaded !== true) {
       const image = await resolveImage(block)
       if (image !== undefined) blocks.push({ type: 'image', data: image.data, mimeType: image.mimeType })
-      else blocks.push({ type: 'text', text: `[image ${block.attachment.attachmentId} unavailable]` })
+      else blocks.push({ type: 'text', text: formatUnavailableImagePlaceholder(block.attachment.attachmentId) })
     } else {
       const text = renderBlocks([block])
       if (text.length > 0) blocks.push({ type: 'text', text })

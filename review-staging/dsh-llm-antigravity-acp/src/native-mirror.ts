@@ -220,18 +220,30 @@ function scopeMatchesProvider(scope: unknown, provider: string): boolean {
   return modelApi.current()?.provider === provider
 }
 
+function scopeIsPtc(scope: unknown, resolveScopePtc?: (scope: object) => boolean | undefined): boolean {
+  if (scope === undefined || scope === null || typeof scope !== 'object') return false
+  const resolved = resolveScopePtc?.(scope)
+  if (resolved !== undefined) return resolved
+  const header = (scope as { session?: { header?: { agentPreset?: unknown } } }).session?.header
+  return header?.agentPreset === 'ptc'
+}
+
 /**
  * Create a scoped tool source for `ctx.tools.include()` that exposes
  * {@link NATIVE_MIRROR_TOOL_NAME} only to Agents routed to `provider` (and to
- * unscoped UI replay/presentation lookups).
+ * unscoped UI replay/presentation lookups), while hiding it from PTC scopes so
+ * `tools.agy_native` is never emitted into `tools:sdk` prompts.
  * @param provider - configured provider id (e.g. `'antigravity'`).
  * @param tool - mirror tool definition.
+ * @param isEnabled - live toggle guard for scoped agent views.
+ * @param resolveScopePtc - optional cached PTC-root detector populated outside `ctx.tools` reads.
  * @returns a live `ToolSource` suitable for `ctx.tools.include()`.
  */
 export function createNativeMirrorRegistry(
   provider: string,
   tool: MirrorToolDefinition,
   isEnabled: () => boolean = () => true,
+  resolveScopePtc?: (scope: object) => boolean | undefined,
 ): ScopedMirrorToolRegistry {
   return {
     get(name: string, scope?: unknown): MirrorToolDefinition | undefined {
@@ -242,8 +254,12 @@ export function createNativeMirrorRegistry(
     },
     getAll(scope?: unknown): readonly MirrorToolDefinition[] {
       // DSH `ToolsService.get(name)` builds its unscoped global view via `getAll(undefined)`
-      // for UI replay presenters; scoped model/agent views filter strictly by provider + toggle.
-      if (scope !== undefined && scope !== null && !isEnabled()) return []
+      // for UI replay presenters; scoped model/agent views filter strictly by provider + toggle,
+      // and hide from PTC scopes so `agy_native` never leaks into `tools:sdk` bindings.
+      if (scope !== undefined && scope !== null) {
+        if (!isEnabled()) return []
+        if (scopeIsPtc(scope, resolveScopePtc)) return []
+      }
       return scopeMatchesProvider(scope, provider) ? [tool] : []
     },
   }

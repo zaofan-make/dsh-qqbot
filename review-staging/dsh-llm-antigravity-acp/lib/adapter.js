@@ -6,6 +6,33 @@
  */
 import { LlmAdapter, resolveRetryPolicy } from '@deepseek-ai/dsh-llm';
 import { EFFORT_NAMES, nearestEffort } from "./catalog.js";
+import { formatImagePlaceholder, formatUnavailableImagePlaceholder } from "./history.js";
+const CLAUDE_IMAGE_MAX_EDGE = 1_568;
+const CLAUDE_IMAGE_TOKENS_PER_PIXEL_DIVISOR = 750;
+const CLAUDE_IMAGE_MAX_TOKENS = 1_600;
+const GEMINI_SMALL_IMAGE_MAX_EDGE = 384;
+const GEMINI_TILE_EDGE = 768;
+const GEMINI_TOKENS_PER_TILE = 258;
+const GEMINI_FALLBACK_IMAGE_TOKENS = 4 * GEMINI_TOKENS_PER_TILE;
+function estimateVisualTokens(model, width, height) {
+    const validDims = typeof width === 'number' && typeof height === 'number'
+        && Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0;
+    if (/claude/i.test(model)) {
+        if (!validDims)
+            return CLAUDE_IMAGE_MAX_TOKENS;
+        const longEdge = Math.max(width, height);
+        const scale = longEdge > CLAUDE_IMAGE_MAX_EDGE ? CLAUDE_IMAGE_MAX_EDGE / longEdge : 1;
+        const scaledW = width * scale;
+        const scaledH = height * scale;
+        return Math.min(CLAUDE_IMAGE_MAX_TOKENS, Math.max(1, Math.ceil((scaledW * scaledH) / CLAUDE_IMAGE_TOKENS_PER_PIXEL_DIVISOR)));
+    }
+    if (!validDims)
+        return GEMINI_FALLBACK_IMAGE_TOKENS;
+    if (width <= GEMINI_SMALL_IMAGE_MAX_EDGE && height <= GEMINI_SMALL_IMAGE_MAX_EDGE) {
+        return GEMINI_TOKENS_PER_TILE;
+    }
+    return Math.ceil(width / GEMINI_TILE_EDGE) * Math.ceil(height / GEMINI_TILE_EDGE) * GEMINI_TOKENS_PER_TILE;
+}
 /** Only a guarded session rebuild is retryable; an ordinary INVALID_REQUEST is not. */
 const RETRYABLE_CODES = ['EMPTY_RESPONSE', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT', 'DEGRADED_ROUTE', 'ACP_SESSION_REBUILD'];
 const ANTIGRAVITY_RETRY_POLICY = resolveRetryPolicy({
@@ -71,6 +98,24 @@ export class AntigravityAdapter extends LlmAdapter {
             } : {},
             systemPromptUpdate: 'in-history',
             toolUpdate: 'in-history',
+        };
+    }
+    imageRequestPricing(_provider, model) {
+        const canReadImages = this.imageInput();
+        return {
+            priceImages: (images) => images.map((block) => {
+                const ref = block.attachment;
+                if (block.offloaded === true) {
+                    return { visualTokens: 0, text: formatImagePlaceholder(ref.attachmentId, true) };
+                }
+                if (!canReadImages) {
+                    return { visualTokens: 0, text: formatUnavailableImagePlaceholder(ref.attachmentId) };
+                }
+                return {
+                    visualTokens: estimateVisualTokens(model, ref.width, ref.height),
+                    text: '',
+                };
+            }),
         };
     }
     stream(options) {

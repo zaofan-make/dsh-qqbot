@@ -11,6 +11,7 @@ const FAILURE_LABELS = {
     TIMEOUT: '超时',
     TRANSPORT: '连接中断',
     SERVER: '服务端错误',
+    CONTENT_REFUSED: '内容被拒绝',
     REFUSAL: '请求被拒绝',
     MAX_SESSIONS: '并发已满',
     UNKNOWN_MODEL: '模型不可用',

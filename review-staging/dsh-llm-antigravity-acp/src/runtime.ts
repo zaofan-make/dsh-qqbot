@@ -2183,6 +2183,36 @@ export class AntigravityRuntime implements AccountAdmin {
     }
   }
 
+  /**
+   * Release live ACP conversations and workers owned by stopped or deleted DSH
+   * sessions (called from `workspace/session-stop` and `workspace/session-deleted`).
+   * Keeps persisted `session-index.json` mappings when `keepPersisted` is true
+   * (archive/stop) and removes them when false (permanent deletion).
+   * @param sessionIds - DSH session ids to stop or delete.
+   * @param keepPersisted - true to keep persisted session mappings for later unarchive.
+   */
+  async stopSessions(sessionIds: readonly string[], keepPersisted = true): Promise<void> {
+    const idSet = new Set(sessionIds.filter(id => id.length > 0))
+    if (idSet.size === 0) return
+    if (!keepPersisted) {
+      for (const id of idSet) this.sessions.forget(id)
+    }
+    const matching: Conversation[] = []
+    for (const conv of this.conversations.values()) {
+      if (conv.dshSessionId !== undefined && idSet.has(conv.dshSessionId)) matching.push(conv)
+    }
+    for (const conv of matching) {
+      if (keepPersisted && conv.turn === undefined && !conv.opening) {
+        this.persistConversation(conv)
+      }
+      conv.promptGen++
+      this.dropTurn(conv, keepPersisted ? 'The session was stopped.' : 'The session was deleted.', keepPersisted)
+      this.conversations.delete(conv.key)
+      this.turnBudgets.delete(conv)
+      await this.resetSession(conv, keepPersisted)
+    }
+  }
+
   private clearSteerTimer(conv: Conversation): void {
     if (conv.steerTimer !== undefined) {
       clearTimeout(conv.steerTimer)
@@ -2490,8 +2520,8 @@ export class AntigravityRuntime implements AccountAdmin {
           }
           return
         } catch (error) {
-          // Bad requests are not account failures, even if a field name mentions quota.
-          if (error instanceof LlmError && (error.code === 'INVALID_REQUEST' || error.code === 'ACP_SESSION_REBUILD')) throw error
+          // Bad requests and content safety refusals are not account failures, even if text mentions quota.
+          if (error instanceof LlmError && (error.code === 'INVALID_REQUEST' || error.code === 'ACP_SESSION_REBUILD' || error.code === 'CONTENT_REFUSED')) throw error
           if (error instanceof InterruptedNativeAction) {
             if (failureCode(error.failure) === 'INVALID_REQUEST') {
               throw LlmError.fromFailure({
@@ -3244,7 +3274,13 @@ export class AntigravityRuntime implements AccountAdmin {
         mcpServers: mount.mcpServers,
         _meta: { antigravity: { systemPrompt: { append: mount.systemAppend } } },
       }, mount.listener, 60_000)
-      conv.sessionId = result.sessionId || persisted.acpSessionId
+      const loadedId = result.sessionId || persisted.acpSessionId
+      if (this.conversations.get(conv.key) !== conv) {
+        void proc.closeSession(loadedId)
+        detachBridge(conv, tenant => this.releaseTenant(tenant))
+        throw new LlmError(labeled('TRANSPORT', 'The session was stopped while opening.'), 'TRANSPORT')
+      }
+      conv.sessionId = loadedId
       conv.process = proc
       conv.engineMode = engineMode
       conv.promptCloak = promptCloak
@@ -3643,6 +3679,11 @@ export class AntigravityRuntime implements AccountAdmin {
         mcpServers: mount.mcpServers,
         _meta: { antigravity: { systemPrompt: { append: mount.systemAppend } } },
       }, mount.listener, 120_000)
+      if (this.conversations.get(conv.key) !== conv) {
+        void proc.closeSession(result.sessionId)
+        detachBridge(conv, tenant => this.releaseTenant(tenant))
+        throw new LlmError(labeled('TRANSPORT', 'The session was stopped while opening.'), 'TRANSPORT')
+      }
       conv.sessionId = result.sessionId
       conv.process = proc
       conv.engineMode = engineMode
@@ -4599,7 +4640,7 @@ export class AntigravityRuntime implements AccountAdmin {
   }
 
   /** Abandon the live turn and end any in-flight step with a retryable `TRANSPORT` failure. */
-  private dropTurn(conv: Conversation, reason: string): void {
+  private dropTurn(conv: Conversation, reason: string, keepPersisted = false): void {
     this.clearSteerState(conv, reason)
     conv.backgroundSubagentActive = false
     const turn = conv.turn
@@ -4614,7 +4655,7 @@ export class AntigravityRuntime implements AccountAdmin {
     conv.turn = undefined
     conv.dirty = true
     conv.reportedToolCalls.clear()
-    this.sessions.forget(conv.dshSessionId)
+    if (!keepPersisted) this.sessions.forget(conv.dshSessionId)
   }
 
   private isIdle(conv: Conversation): boolean {
@@ -5967,6 +6008,9 @@ export function mapError(error: unknown): Error {
   if (error instanceof JsonRpcClosedError) return new LlmError(labeled('TRANSPORT', `Antigravity ACP link closed: ${message}`), 'TRANSPORT', { cause: error })
   if (/\bINVALID_ARGUMENT\b|\bInvalidArgument,\s*HTTP 400\b/i.test(message)) {
     return new LlmError(labeled('INVALID_REQUEST', message), 'INVALID_REQUEST', { cause: error })
+  }
+  if (/the response was blocked by content safety filters/i.test(message)) {
+    return new LlmError(labeled('CONTENT_REFUSED', message), 'CONTENT_REFUSED', { cause: error })
   }
   if (/VALIDATION_REQUIRED|verify your account/i.test(message)) {
     return new LlmError(`${message} Open Settings → Antigravity and use "Verify" on the account card to finish Google account verification.`, 'AUTH', { cause: error })

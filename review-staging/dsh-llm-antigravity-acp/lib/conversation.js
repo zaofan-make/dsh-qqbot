@@ -65,6 +65,8 @@ const AUTH_NOTICE_PATTERNS = [
  */
 const QUOTA_NOTICE_PHRASES = [
     'individual quota reached',
+    'third-party quota reached',
+    'third party quota reached',
     'quota exceeded',
     'quota limit',
     'quota reached',
@@ -83,9 +85,16 @@ const QUOTA_NOTICE_PHRASES = [
     'insufficient credits',
 ];
 /** Personal or window exhaustion inside an otherwise generic 429 notice. */
-const QUOTA_WINDOW_SEMANTIC = /individual quota|quota (?:reached|limit|exceeded)|weekly limit|(?:five|5)[- ]?hour limit|upgrade your subscription|exceeded your|resets?\s+(?:in|after|at|on)\b/i;
-/** Unmarked prose that is exactly agy's individual-quota sentence, optionally followed by a reset clause. */
-const UNMARKED_QUOTA_HEAD = 'individual quota reached. please upgrade your subscription to increase your limits.';
+const QUOTA_WINDOW_SEMANTIC = /individual quota|third[- ]party quota|quota (?:reached|limit|exceeded)|weekly limit|(?:five|5)[- ]?hour limit|upgrade your subscription|exceeded your|resets?\s+(?:in|after|at|on)\b/i;
+/** Unmarked prose that is exactly agy's quota exhaustion sentence, optionally followed by a reset clause. */
+const UNMARKED_QUOTA_HEADS = [
+    'individual quota reached. please upgrade your subscription to increase your limits.',
+    'third-party quota reached. please switch to gemini models or upgrade your subscription to increase your limit.',
+    'third-party quota reached. please switch to gemini models or upgrade your subscription to increase your limits.',
+];
+/** Terminal safety-filter refusal notice emitted by agy 1.6.7+. */
+const CONTENT_SAFETY_HEAD = 'the response was blocked by content safety filters';
+const CONTENT_SAFETY_MESSAGE = 'The response was blocked by content safety filters.';
 /**
  * @param message - provider error, possibly wrapped in an RPC or HTTP diagnostic.
  * @returns whether the provider named the account's model capacity, not server load.
@@ -184,25 +193,28 @@ function classifyMarkedAuth(raw, body, final) {
     return undefined;
 }
 /**
- * The unmarked individual-quota sentence is `QUOTA` only when the stream has ended.
- * Any other sentence that merely mentions the words is model text.
+ * Unmarked quota-exhaustion sentences are `QUOTA` only when the stream has ended.
+ * Any other sentence that merely mentions or continues quoting the words is model text.
  */
 function classifyUnmarkedQuota(raw, text, final) {
     if (raw.includes('⚠') || text.length === 0)
         return undefined;
-    if (text.startsWith(UNMARKED_QUOTA_HEAD)) {
-        const tail = text.slice(UNMARKED_QUOTA_HEAD.length).trimStart();
-        const exact = tail.length === 0 || /^resets\b/.test(tail);
-        if (exact) {
-            return final ? { kind: 'error', code: 'QUOTA', message: raw.trim() } : { kind: 'hold' };
+    let prefix = false;
+    for (const head of UNMARKED_QUOTA_HEADS) {
+        if (text.startsWith(head)) {
+            const tail = text.slice(head.length).trimStart();
+            const exact = tail.length === 0 || /^resets?\b/.test(tail);
+            if (exact) {
+                return final ? { kind: 'error', code: 'QUOTA', message: raw.trim() } : { kind: 'hold' };
+            }
+            if (!final && ('resets'.startsWith(tail.trim()) || 'reset'.startsWith(tail.trim())))
+                return { kind: 'hold' };
+            return undefined;
         }
-        if (!final && 'resets'.startsWith(tail.trim()))
-            return { kind: 'hold' };
-        return undefined;
+        if (!final && head.startsWith(text))
+            prefix = true;
     }
-    if (!final && UNMARKED_QUOTA_HEAD.startsWith(text))
-        return { kind: 'hold' };
-    return undefined;
+    return prefix ? { kind: 'hold' } : undefined;
 }
 function matchTerminalNotice(raw, text, head, code, message, final) {
     const full = `${head}.`;
@@ -306,6 +318,9 @@ export function classifyAgentNotice(raw, final = false) {
     const traffic = matchTerminalNotice(normalized, text, HIGH_TRAFFIC_HEAD, 'RATE_LIMIT', HIGH_TRAFFIC_MESSAGE, final);
     if (traffic !== undefined)
         return traffic;
+    const safety = matchTerminalNotice(normalized, text, CONTENT_SAFETY_HEAD, 'CONTENT_REFUSED', CONTENT_SAFETY_MESSAGE, final);
+    if (safety !== undefined)
+        return safety;
     const unmarkedQuota = classifyUnmarkedQuota(normalized, text, final);
     if (unmarkedQuota !== undefined)
         return unmarkedQuota;
