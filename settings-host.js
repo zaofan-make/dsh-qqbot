@@ -15,9 +15,18 @@ import { createHash } from 'node:crypto';
 const BOT_ID_RE = /^im-(?:qqbot|tg)(-|$)/;
 /** 官方 IM 组件包名与进程级单飞安装锁（模块顶层共享，防止多实例并发触发 dsh plugin add） */
 const OFFICIAL_IM_BUNDLE_NAME = '@deepseek-ai/dsh-im-bundle';
+const HOST_CORE_PKG_NAMES = [
+  '@deepseek-ai/dsh',
+  '@deepseek-ai/dsh-cli',
+  '@deepseek-ai/dsh-web',
+  '@deepseek-ai/dsh-core',
+  '@deepseek-ai/dsh-agent',
+];
+const HOST_CORE_PKG_SET = new Set(HOST_CORE_PKG_NAMES);
 const PROFILE_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const SAFE_SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 let officialImInstallInFlight = null;
+let officialImLastInstall = null;
 import { getStickerStore } from '@zaofan/dsh-qqbot/sticker-store';
 import { getScheduleStore, findScheduleStoreByNs } from '@zaofan/dsh-qqbot/schedule-store';
 import {
@@ -2895,82 +2904,21 @@ export function apply(ctx) {
   });
 
   // ── 官方 IM 连接器机器人发现 & 一键认领为独立账号（DSH 0.3.x+ 兼容；0.2.x 返回空列表） ──
-  function normalizeExactSemver(raw) {
-    const cleaned = String(raw || '').trim().replace(/^[~^=]/, '');
-    return SAFE_SEMVER_RE.test(cleaned) ? cleaned : '';
+  function parseExactSemver(raw) {
+    const s = String(raw || '').trim();
+    return SAFE_SEMVER_RE.test(s) ? s : '';
   }
 
   function detectDshHostVersion() {
-    const profPkgPath = join(PROFILE_ROOT, 'package.json');
-    // ① 优先读 profile node_modules 里的 @deepseek-ai/dsh-agent / 核心官方包版本
-    const preferredPkgs = [
-      '@deepseek-ai/dsh-agent',
-      '@deepseek-ai/dsh-core',
-      '@deepseek-ai/dsh-web',
-      '@deepseek-ai/dsh-mcp-client',
-      '@deepseek-ai/dsh-feishu',
-    ];
-    for (const name of preferredPkgs) {
-      try {
-        const parts = name.split('/');
-        const p = join(PROFILE_ROOT, 'node_modules', ...parts, 'package.json');
-        if (existsSync(p)) {
-          const v = normalizeExactSemver(JSON.parse(readFileSync(p, 'utf8'))?.version);
-          if (v) return v;
-        }
-      } catch { /* ignore */ }
-    }
-    if (existsSync(profPkgPath)) {
-      try {
-        const req = createRequire(profPkgPath);
-        for (const name of preferredPkgs) {
-          try {
-            const resolved = req.resolve(`${name}/package.json`);
-            if (resolved && existsSync(resolved)) {
-              const v = normalizeExactSemver(JSON.parse(readFileSync(resolved, 'utf8'))?.version);
-              if (v) return v;
-            }
-          } catch { /* ignore */ }
-        }
-      } catch { /* ignore */ }
-    }
-    // ② 次优先：扫 profile/node_modules/@deepseek-ai/dsh-*（排除 dsh-im-bundle 本身）
-    try {
-      const scopeDir = join(PROFILE_ROOT, 'node_modules', '@deepseek-ai');
-      if (existsSync(scopeDir)) {
-        for (const entry of readdirSync(scopeDir)) {
-          if (!entry.startsWith('dsh-') || entry === 'dsh-im-bundle') continue;
-          try {
-            const p = join(scopeDir, entry, 'package.json');
-            if (existsSync(p)) {
-              const v = normalizeExactSemver(JSON.parse(readFileSync(p, 'utf8'))?.version);
-              if (v) return v;
-            }
-          } catch { /* ignore */ }
-        }
-      }
-    } catch { /* ignore */ }
-    // ③ 次优先：读 profile/package.json 中非 dsh-im-bundle 的 @deepseek-ai/dsh-* 精确依赖版本
-    try {
-      if (existsSync(profPkgPath)) {
-        const pj = JSON.parse(readFileSync(profPkgPath, 'utf8'));
-        const deps = (pj && pj.dependencies && typeof pj.dependencies === 'object') ? pj.dependencies : {};
-        for (const [k, rawV] of Object.entries(deps)) {
-          if (!k.startsWith('@deepseek-ai/dsh-') || k === OFFICIAL_IM_BUNDLE_NAME) continue;
-          const v = normalizeExactSemver(rawV);
-          if (v) return v;
-        }
-      }
-    } catch { /* ignore */ }
-    // ④ 兜底：从当前运行的 DSH 主进程脚本向上查 package.json（@deepseek-ai/dsh*）
+    // ① 最权威：从当前正在运行的 DSH 主进程入口脚本向上查核心宿主包的 package.json 精确 version
     try {
       let cur = process.argv[1] ? dirname(resolve(process.argv[1])) : '';
-      for (let i = 0; i < 6 && cur; i++) {
+      for (let i = 0; i < 8 && cur; i++) {
         const p = join(cur, 'package.json');
         if (existsSync(p)) {
           const j = JSON.parse(readFileSync(p, 'utf8'));
-          if (typeof j?.name === 'string' && /^@deepseek-ai\/dsh(?:-|$)/.test(j.name)) {
-            const v = normalizeExactSemver(j.version);
+          if (typeof j?.name === 'string' && HOST_CORE_PKG_SET.has(j.name)) {
+            const v = parseExactSemver(j.version);
             if (v) return v;
           }
         }
@@ -2979,6 +2927,31 @@ export function apply(ctx) {
         cur = parent;
       }
     } catch { /* ignore */ }
+    // ② 次优先：仅从当前 profile 实际已安装的核心宿主包 package.json 读取精确 version（绝不用任意组件或 ^/~ 依赖范围下限替代）
+    for (const name of HOST_CORE_PKG_NAMES) {
+      try {
+        const p = join(PROFILE_ROOT, 'node_modules', ...name.split('/'), 'package.json');
+        if (existsSync(p)) {
+          const v = parseExactSemver(JSON.parse(readFileSync(p, 'utf8'))?.version);
+          if (v) return v;
+        }
+      } catch { /* ignore */ }
+    }
+    const profPkgPath = join(PROFILE_ROOT, 'package.json');
+    if (existsSync(profPkgPath)) {
+      try {
+        const req = createRequire(profPkgPath);
+        for (const name of HOST_CORE_PKG_NAMES) {
+          try {
+            const resolved = req.resolve(`${name}/package.json`);
+            if (resolved && existsSync(resolved)) {
+              const v = parseExactSemver(JSON.parse(readFileSync(resolved, 'utf8'))?.version);
+              if (v) return v;
+            }
+          } catch { /* ignore */ }
+        }
+      } catch { /* ignore */ }
+    }
     return '';
   }
 
@@ -3018,9 +2991,6 @@ export function apply(ctx) {
         const bundles = Array.isArray(pj?.dsh?.profile?.bundles) ? pj.dsh.profile.bundles : [];
         if (deps[OFFICIAL_IM_BUNDLE_NAME] || bundles.includes(OFFICIAL_IM_BUNDLE_NAME)) {
           bundleDeclared = true;
-          if (!bundleVersion && deps[OFFICIAL_IM_BUNDLE_NAME]) {
-            bundleVersion = String(deps[OFFICIAL_IM_BUNDLE_NAME]);
-          }
         }
       }
     } catch { /* ignore */ }
@@ -3029,7 +2999,7 @@ export function apply(ctx) {
     return {
       bundleInstalled,
       bundleDeclared,
-      bundleVersion: normalizeExactSemver(bundleVersion) || bundleVersion,
+      bundleVersion: parseExactSemver(bundleVersion) || bundleVersion,
       hostVersion,
       profileName,
       pkgSpec,
@@ -3060,7 +3030,7 @@ export function apply(ctx) {
     if (!profileName || !PROFILE_NAME_RE.test(profileName)) {
       return { ok: false, error: '无法确定当前 DSH profile 名称，请确认在有效 profile 下运行或手动在终端安装', output: '' };
     }
-    const safeVersion = normalizeExactSemver(hostVersion);
+    const safeVersion = parseExactSemver(hostVersion);
     if (!safeVersion) {
       return { ok: false, error: '无法确定当前 DSH 宿主版本，为避免装入不兼容频道的 bundle 已拒绝自动安装，请手动安装与当前 DSH 同版本的 @deepseek-ai/dsh-im-bundle', output: '' };
     }
@@ -3152,9 +3122,11 @@ export function apply(ctx) {
         bundleInstalled: bundleInfo.bundleInstalled,
         bundleDeclared: bundleInfo.bundleDeclared,
         bundleVersion: bundleInfo.bundleVersion,
+        hostVersion: bundleInfo.hostVersion,
         profileName: bundleInfo.profileName,
         installCommand: bundleInfo.installCommand,
         installing: !!officialImInstallInFlight,
+        lastInstall: officialImLastInstall,
         bots: items,
       });
     } catch (e) {
@@ -3184,6 +3156,7 @@ export function apply(ctx) {
           error: '无法确定当前 DSH 宿主版本，为避免跨频道装错 bundle 版本已拒绝自动安装；请在终端手动运行 dsh plugin --profile ' + before.profileName + ' add @deepseek-ai/dsh-im-bundle@<当前DSH版本>',
         });
       }
+      officialImLastInstall = null;
       const task = (async () => {
         const run = await runDshPluginAdd(before.profileName, before.hostVersion);
         const after = inspectOfficialImBundle();
@@ -3216,11 +3189,27 @@ export function apply(ctx) {
         };
       })();
       officialImInstallInFlight = task;
-      task.finally(() => {
+      try {
+        const out = await task;
+        officialImLastInstall = {
+          ok: !!out.ok,
+          error: out.error || '',
+          installCommand: out.installCommand || before.installCommand || '',
+          at: Date.now(),
+        };
+        writeJson(res, out.ok ? 200 : 500, out);
+      } catch (taskErr) {
+        const msg = String(taskErr?.message ?? taskErr);
+        officialImLastInstall = {
+          ok: false,
+          error: msg,
+          installCommand: before.installCommand || '',
+          at: Date.now(),
+        };
+        writeJson(res, 500, { ok: false, error: msg, installCommand: before.installCommand || '' });
+      } finally {
         if (officialImInstallInFlight === task) officialImInstallInFlight = null;
-      });
-      const out = await task;
-      writeJson(res, out.ok ? 200 : 500, out);
+      }
     } catch (e) {
       writeJson(res, 500, { ok: false, error: String(e?.message ?? e) });
     }

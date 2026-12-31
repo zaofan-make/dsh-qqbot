@@ -859,7 +859,7 @@ export async function bootstrapGateway(
         if (actTarget.scope !== 'c2c' || isUncertainNetworkError(prevErr)) throw prevErr;
         try {
           const rw = (await bot.sendWakeup(actTarget, safeText)) as { id?: string } | undefined;
-          pushSent(actTarget, rw?.id, rawText);
+          pushSent(actTarget, rw?.id, safeText);
           logger.warn(`纯文本主动发送被拒, 已降级 is_wakeup 召回通道: ${prevErr instanceof Error ? prevErr.message : String(prevErr)}`);
           return rw;
         } catch (errW) {
@@ -869,7 +869,7 @@ export async function bootstrapGateway(
       };
       try {
         const resp = (await bot.sendText(target, safeText)) as { id?: string } | undefined;
-        pushSent(target, resp?.id, rawText);
+        pushSent(target, resp?.id, safeText);
         return resp;
       } catch (err) {
         if (isUncertainNetworkError(err)) throw err;
@@ -877,7 +877,7 @@ export async function bootstrapGateway(
           const { msgId: _m, eventId: _e, ...proactive } = target;
           try {
             const resp2 = (await bot.sendText(proactive, safeText)) as { id?: string } | undefined;
-            pushSent(proactive, resp2?.id, rawText);
+            pushSent(proactive, resp2?.id, safeText);
             return resp2;
           } catch (err2) {
             return await tryC2cWakeup(proactive, err2);

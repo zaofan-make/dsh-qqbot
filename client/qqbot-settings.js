@@ -4306,8 +4306,9 @@ window.__ModuleLoader__.load({
         claimSeqRef.current += 1
         setClaimModal(null)
       }
-      function scheduleClaimInstallPoll(seq) {
+      function scheduleClaimInstallPoll(seq, failCount) {
         clearClaimPollTimer()
+        var curFails = failCount || 0
         claimPollTimerRef.current = setTimeout(function () {
           claimPollTimerRef.current = null
           if (seq !== claimSeqRef.current) return
@@ -4317,6 +4318,7 @@ window.__ModuleLoader__.load({
               setClaimModal(function (prev) {
                 if (!prev) return prev
                 var finishedWithoutBundle = !d.installing && !d.bundleInstalled
+                var lastFailed = !d.installing && !!d.lastInstall && d.lastInstall.ok === false
                 return Object.assign({}, prev, {
                   loading: false,
                   hasImConnector: !!d.hasImConnector,
@@ -4327,28 +4329,61 @@ window.__ModuleLoader__.load({
                   installCommand: d.installCommand || '',
                   installing: !!d.installing,
                   bots: d.bots || [],
-                  error: finishedWithoutBundle
-                    ? '安装未确认成功，未检测到官方 IM 组件，请重试' + (d.installCommand ? '（也可手动运行：' + d.installCommand + '）' : '')
-                    : '',
+                  error: lastFailed
+                    ? '安装失败：' + (d.lastInstall.error || '未知错误') + (d.lastInstall.installCommand ? '（也可手动运行：' + d.lastInstall.installCommand + '）' : '')
+                    : (finishedWithoutBundle
+                        ? '安装未确认成功，未检测到官方 IM 组件，请重试' + (d.installCommand ? '（也可手动运行：' + d.installCommand + '）' : '')
+                        : ''),
                   installMsg: d.installing
                     ? (prev.installMsg || '后台正在安装官方 IM 组件，完成后会自动刷新状态…')
-                    : (d.bundleInstalled && !d.hasImConnector
+                    : (d.bundleInstalled && !d.hasImConnector && !lastFailed
                         ? '✅ 官方 IM 组件已安装' + (d.bundleVersion ? ' (v' + d.bundleVersion + ')' : '') + '，重启 dsh web 后生效。'
                         : ''),
                 })
               })
-              if (d.installing) scheduleClaimInstallPoll(seq)
+              if (d.installing) scheduleClaimInstallPoll(seq, 0)
+            } else {
+              var nextFails = curFails + 1
+              if (nextFails >= 5) {
+                setClaimModal(function (prev) {
+                  if (!prev) return prev
+                  return Object.assign({}, prev, {
+                    installing: false,
+                    installMsg: '',
+                    error: ((d && d.error) || '读取安装状态连续失败') + '，已停止自动轮询，请点击「🔄 重新扫描」查看最新状态。',
+                  })
+                })
+              } else {
+                setClaimModal(function (prev) {
+                  if (!prev) return prev
+                  return Object.assign({}, prev, {
+                    error: ((d && d.error) || '读取安装状态失败') + '（第 ' + nextFails + '/5 次重试中…）',
+                  })
+                })
+                scheduleClaimInstallPoll(seq, nextFails)
+              }
+            }
+          }).catch(function (e) {
+            if (seq !== claimSeqRef.current) return
+            var nextFails = curFails + 1
+            if (nextFails >= 5) {
+              setClaimModal(function (prev) {
+                if (!prev) return prev
+                return Object.assign({}, prev, {
+                  installing: false,
+                  installMsg: '',
+                  error: '连接后端刷新安装状态连续失败（' + (e && e.message ? e.message : '网络错误') + '），已停止自动轮询，请稍后点「🔄 重新扫描」。',
+                })
+              })
             } else {
               setClaimModal(function (prev) {
                 if (!prev) return prev
                 return Object.assign({}, prev, {
-                  error: ((d && d.error) || '读取安装状态失败') + '（将继续自动重试…）',
+                  error: '读取安装状态失败（' + (e && e.message ? e.message : '网络错误') + '，第 ' + nextFails + '/5 次重试中…）',
                 })
               })
-              scheduleClaimInstallPoll(seq)
+              scheduleClaimInstallPoll(seq, nextFails)
             }
-          }).catch(function () {
-            if (seq === claimSeqRef.current) scheduleClaimInstallPoll(seq)
           })
         }, 2000)
       }

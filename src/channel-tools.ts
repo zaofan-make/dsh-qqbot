@@ -3191,7 +3191,9 @@ export async function apply(
         ? Math.min(win.withinMs ?? RECALL_WINDOW_MS, RECALL_WINDOW_MS)
         : win.withinMs;
       const effectiveLabel = effectiveFromSelf === true
-        ? (win.restrictedSelfOnly ? win.label : '最近 2 分钟（机器人自己的消息仅限 2 分钟内撤回）')
+        && !win.restrictedSelfOnly
+        && (win.withinMs === undefined || win.withinMs >= RECALL_WINDOW_MS)
+        ? '最近 2 分钟（机器人自己的消息仅限 2 分钟内撤回）'
         : win.label;
       const list = readMsgHistory('group', gid, {
         withinMs: effectiveWithinMs,
