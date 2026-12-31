@@ -60,7 +60,7 @@ import { verifyHuman, groupRegistryPath, type PanelRecord } from './api/group-ad
 import { buildPanelGuidePrompt, getCommandCatalog, isValidPanelListResult } from './features/panel-manager.js';
 import { readGroupMembers } from './features/chat-ledger.js';
 import type { MsgKind } from './features/msg-history.js';
-import { readMsgHistory, latestMsgHistory, historyDebug, latestGroupId } from './features/msg-history.js';
+import { readMsgHistory, latestMsgHistory, findMsgHistoryByIds, historyDebug, latestGroupId } from './features/msg-history.js';
 import * as broadcastQueue from './features/broadcast.js';
 import { wakeSessionAgent, safeAppendUserMessage } from './features/group-hub.js';
 import { managersOf, findManagerByPeer, findManagerBySessionId } from './features/session-registry.js';
@@ -139,17 +139,17 @@ function resolveRecallWindow(
       restrictedSelfOnly: true,
     };
   }
-  if (rawWithinMinutes !== undefined && rawWithinMinutes !== null && String(rawWithinMinutes).trim() !== '') {
-    const n = Number(rawWithinMinutes);
-    if (Number.isFinite(n) && n === 0) {
-      return { withinMs: undefined, label: '全部 7 天台账', restrictedSelfOnly: false };
-    }
-    if (Number.isFinite(n) && n > 0) {
-      const mins = Math.min(RECALL_ADMIN_MAX_MINUTES, Math.max(1, Math.trunc(n)));
-      return { withinMs: mins * 60_000, label: `最近 ${mins} 分钟`, restrictedSelfOnly: false };
-    }
-  }
   if (role === 'admin') {
+    if (typeof rawWithinMinutes === 'number' || (typeof rawWithinMinutes === 'string' && rawWithinMinutes.trim() !== '')) {
+      const n = Number(rawWithinMinutes);
+      if (Number.isFinite(n) && n === 0) {
+        return { withinMs: undefined, label: '全部 7 天台账', restrictedSelfOnly: false };
+      }
+      if (Number.isFinite(n) && n > 0) {
+        const mins = Math.min(RECALL_ADMIN_MAX_MINUTES, Math.max(1, Math.trunc(n)));
+        return { withinMs: mins * 60_000, label: `最近 ${mins} 分钟`, restrictedSelfOnly: false };
+      }
+    }
     return {
       withinMs: RECALL_ADMIN_DEFAULT_MINUTES * 60_000,
       label: `最近 ${RECALL_ADMIN_DEFAULT_MINUTES} 分钟`,
@@ -3115,7 +3115,7 @@ export async function apply(
         }
         const rec = win.restrictedSelfOnly
           ? readMsgHistory('group', gid, { fromSelf: true, withinMs: RECALL_WINDOW_MS, limit: 1 }, ctxRoot)[0]
-          : latestMsgHistory('group', gid, { senderId: member || undefined, withinMs: win.withinMs }, ctxRoot);
+          : latestMsgHistory('group', gid, { senderId: member || undefined, withinMs: win.withinMs, selfWithinMs: RECALL_WINDOW_MS }, ctxRoot);
         if (!rec) {
           return {
             ok: false,
@@ -3129,11 +3129,14 @@ export async function apply(
         msgId = rec.id;
         who = rec.n || rec.s;
       } else if (win.restrictedSelfOnly) {
-        const known = readMsgHistory('group', gid, { limit: 200 }, ctxRoot).find((r) => r.id === msgId);
-        if (known && !known.me) {
+        const known = findMsgHistoryByIds('group', gid, [msgId], ctxRoot).get(msgId);
+        if (!known) {
+          return { ok: false, msg: '当前机器人不是群管理员，无法在本地 7 天台账中确认该消息归属与发送时间，已拒绝撤回（仅可撤回机器人自己 2 分钟内的消息）' };
+        }
+        if (!known.me) {
           return { ok: false, msg: '当前机器人不是群管理员，只能撤回机器人自己发送的消息' };
         }
-        if (known && Date.now() - known.t > RECALL_WINDOW_MS) {
+        if (Date.now() - known.t > RECALL_WINDOW_MS) {
           return { ok: false, msg: '当前机器人不是群管理员，仅可撤回 2 分钟内自己发送的消息' };
         }
       }
@@ -3183,11 +3186,16 @@ export async function apply(
       const limit = Number.isFinite(rawLimit) && rawLimit > 0
         ? Math.min(RECALL_SEARCH_MAX_LIMIT, Math.trunc(rawLimit))
         : RECALL_SEARCH_DEFAULT_LIMIT;
+      const effectiveFromSelf = win.restrictedSelfOnly ? true : (typeof args.from_self === 'boolean' ? args.from_self : undefined);
+      const effectiveWithinMs = effectiveFromSelf === true
+        ? Math.min(win.withinMs ?? RECALL_WINDOW_MS, RECALL_WINDOW_MS)
+        : win.withinMs;
       const list = readMsgHistory('group', gid, {
-        withinMs: win.withinMs,
+        withinMs: effectiveWithinMs,
+        selfWithinMs: RECALL_WINDOW_MS,
         keyword: args.keyword ? String(args.keyword) : undefined,
         kind: (args.kind ? String(args.kind) : undefined) as MsgKind | undefined,
-        fromSelf: win.restrictedSelfOnly ? true : (typeof args.from_self === 'boolean' ? args.from_self : undefined),
+        fromSelf: effectiveFromSelf,
         limit,
       }, ctxRoot);
       if (list.length === 0) {
@@ -3540,23 +3548,25 @@ export async function apply(
             msg: `候选引用已失效或不属于当前群（${invalidRefs.join(', ')}），请重新调用 group_msg_search 获取`,
           };
         }
-        // 先截断至 20 再关联同群本地台账作者（查全量 7 天台账，既支持管理员撤回更早消息时关联作者，也能让非管理员准确识别超 2 分钟旧消息）
-        const recent = readMsgHistory('group', gid, { limit: 500 }, ctxRoot);
+        // 先截断至 20 再按精确 ID 查全量 7 天台账（无 200/500 行截断），既支持管理员关联作者，也能让非管理员准确校验归属与 2 分钟窗口
+        const foundById = findMsgHistoryByIds('group', gid, resolvedExplicit.map((e) => e.msgId), ctxRoot);
         const byId = new Map<string, RecallCandidateRec>();
-        for (const r of recent) {
-          if (!byId.has(r.id)) {
-            byId.set(r.id, { me: r.me, bot: r.bot, s: r.s, n: r.n, k: r.k, x: r.x, msgId: r.id, t: r.t });
-          }
+        for (const [id, r] of foundById) {
+          byId.set(id, { me: r.me, bot: r.bot, s: r.s, n: r.n, k: r.k, x: r.x, msgId: r.id, t: r.t });
         }
         const now = Date.now();
         for (const entry of resolvedExplicit) {
           const rec = byId.get(entry.msgId) ?? entry.refRec;
-          if (win.restrictedSelfOnly && rec) {
+          if (win.restrictedSelfOnly) {
+            if (!rec) {
+              skippedByMemberRule.push(`…${entry.msgId.slice(-6)}(台账未记录，无法验证归属)`);
+              continue;
+            }
             if (!rec.me) {
               skippedByMemberRule.push(`…${entry.msgId.slice(-6)}(非机器人自己)`);
               continue;
             }
-            if (typeof rec.t === 'number' && now - rec.t > RECALL_WINDOW_MS) {
+            if (typeof rec.t !== 'number' || now - rec.t > RECALL_WINDOW_MS) {
               skippedByMemberRule.push(`…${entry.msgId.slice(-6)}(超2分钟)`);
               continue;
             }
@@ -3571,6 +3581,7 @@ export async function apply(
         }
         const matched = readMsgHistory('group', gid, {
           withinMs: win.withinMs,
+          selfWithinMs: RECALL_WINDOW_MS,
           keyword: kw || undefined,
           kind: (kind || undefined) as MsgKind | undefined,
           fromSelf: win.restrictedSelfOnly ? true : undefined,

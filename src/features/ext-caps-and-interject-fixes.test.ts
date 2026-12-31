@@ -660,25 +660,48 @@ describe('middleware-setup: 多行斜杠命令、命令 ctx.peer、入站 sender
     delete g.__inbFileCapture;
   });
 
-  it('caps.text() 在 sender 仅有 sendMarkdown 无 sendText 时自动回退 sendMarkdown', async () => {
+  it('caps.text() 严格走 sender.sendText 纯文本发送，缺失 sendText 或空正文时返回 false 并记入 ext-deliver.log', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'qqbot-cap-text-'));
     try {
+      const sendText = vi.fn(async () => ({ id: 't1' }));
       const sendMarkdown = vi.fn(async () => ({ id: 'm1' }));
-      const target = { scope: 'group', targetId: 'G_TEXT_FALLBACK' };
-      const caps = makeExtCaps({
+      const target = { scope: 'group', targetId: 'G_TEXT_PLAIN' };
+      const capsWithText = makeExtCaps({
         dataRoot: dir,
         appId: 'APP_TEST',
         appSecret: 'SECRET_TEST',
         scope: 'group',
-        peerId: 'G_TEXT_FALLBACK',
-        sender: { sendMarkdown } as any,
+        peerId: 'G_TEXT_PLAIN',
+        sender: { sendText, sendMarkdown } as any,
         replyTarget: target,
       });
 
-      const ok = await caps.text('出图完成：seed=12345');
-      expect(ok).toBe(true);
-      expect(sendMarkdown).toHaveBeenCalledTimes(1);
-      expect(sendMarkdown).toHaveBeenCalledWith(target, '出图完成：seed=12345');
+      expect(await capsWithText.text('出图完成：seed=12345 **raw**')).toBe(true);
+      expect(sendText).toHaveBeenCalledTimes(1);
+      expect(sendText).toHaveBeenCalledWith(target, '出图完成：seed=12345 **raw**');
+      expect(sendMarkdown).not.toHaveBeenCalled();
+
+      // 空文本返回 false 且留痕
+      expect(await capsWithText.text('   ')).toBe(false);
+
+      // 仅有 sendMarkdown 无 sendText 时绝不隐式降级为 Markdown，返回 false 且留痕
+      const capsNoText = makeExtCaps({
+        dataRoot: dir,
+        appId: 'APP_TEST',
+        appSecret: 'SECRET_TEST',
+        scope: 'group',
+        peerId: 'G_TEXT_PLAIN',
+        sender: { sendMarkdown } as any,
+        replyTarget: target,
+      });
+      expect(await capsNoText.text('纯文本')).toBe(false);
+      expect(sendMarkdown).not.toHaveBeenCalled();
+
+      const logPath = join(dir, '.qqbot', 'ext-deliver.log');
+      expect(existsSync(logPath)).toBe(true);
+      const logContent = readFileSync(logPath, 'utf8');
+      expect(logContent).toContain('text');
+      expect(logContent).toContain('missing sender.sendText');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -851,6 +851,23 @@ export async function bootstrapGateway(
         throw err;
       }
     },
+    // 纯文本发送通道（不解析 Markdown、不触发本地图片上传，供 caps.text() 与纯文本回退保持严格纯文本语义）
+    sendText: async (target, content) => {
+      const rawText = String(content ?? '');
+      try {
+        const resp = (await bot.sendText(target, rawText)) as { id?: string } | undefined;
+        pushSent(target, resp?.id, rawText);
+        return resp;
+      } catch (err) {
+        if (target.msgId || target.eventId) {
+          const { msgId: _m, eventId: _e, ...proactive } = target;
+          const resp2 = (await bot.sendText(proactive, rawText)) as { id?: string } | undefined;
+          pushSent(proactive, resp2?.id, rawText);
+          return resp2;
+        }
+        throw err;
+      }
+    },
     // 官方 20261021：图文卡片 msg_type=8（群聊/单聊都支持）
     // ⚠️ 2026-10-29 实测踩坑：SDK 的 bot.send() 只白名单了
     //   msg_id/msg_type/content/markdown/ark/embed/media/keyboard/messageReference/**extra**
