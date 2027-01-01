@@ -8,7 +8,7 @@
 
 **English** | **[简体中文](./README.md)** | 📖 **[User Guide (ZH)](./docs/USER-GUIDE.md)** | 🧩 **[Extension Contract](./docs/extension-contract.md)** | 🔒 **[Security](./SECURITY.md)** | 🤝 **[Contributing](./CONTRIBUTING.md)**
 
-An actively maintained **multi-platform IM gateway, session orchestrator, and extensible bot runtime plugin** for [DeepSeek Harness (`dsh`)](https://github.com/deepseek-ai/deepseek-harness), built strictly on **official Bot APIs** (Tencent QQ Official Bot Open Platform API + DSH Official IM Connector for **Feishu / Lark** and **Telegram**).
+An actively maintained **multi-platform IM gateway, session orchestrator, and extensible bot runtime plugin** for [DeepSeek Harness (`dsh`)](https://github.com/deepseek-ai/deepseek-harness), connecting bots via **official Bot APIs** (Tencent QQ Official Bot Open Platform API + DSH Official IM Connector for **Feishu / Lark** and **Telegram**).
 
 > **Independent Maintenance Note:** Originally forked from `tencent-connect/dsh-qqbot`, `@zaofan/dsh-qqbot` has been independently developed and released through **v2.1.11** (180+ PRs, 130+ Vitest test files, and standalone npm distribution). Install `@zaofan/dsh-qqbot` directly — upgrading the upstream package will overwrite these features.
 
@@ -19,7 +19,7 @@ An actively maintained **multi-platform IM gateway, session orchestrator, and ex
 Most IM bot wrappers simply pipe chat messages into a single LLM call. `@zaofan/dsh-qqbot` focuses on **production reliability, token efficiency, multi-platform abstraction, and extensibility** for long-running AI agents inside real group chats and DMs:
 
 ### 1. Multi-Platform Official Bot API Gateway (QQ + Feishu/Lark + Telegram)
-- **Official APIs only**: Connects via Tencent's official QQ Bot Open Platform SDK (`AppID` + `AppSecret`, zero personal account protocol reverse-engineering) and seamlessly claims bots configured in DSH's official IM connector (`@deepseek-ai/dsh-im-bundle`) for Feishu/Lark and Telegram.
+- **Official Bot messaging channels**: Connects via Tencent's official QQ Bot Open Platform SDK (`AppID` + `AppSecret`, zero personal-account messaging protocol reverse-engineering) and seamlessly claims bots configured in DSH's official IM connector (`@deepseek-ai/dsh-im-bundle`) for Feishu/Lark and Telegram (the independent, opt-in legacy `qq_group_admin` web helper is scoped separately below).
 - **Per-chat & per-thread session isolation**: Deterministic session routing maps every group, direct message, and Feishu topic thread (`Thread-as-Chat`) to its own persistent `dsh` agent session with idle eviction and restart recovery.
 - **Multi-bot & multi-instance support**: Run multiple independent bots/personas in one host with isolated credentials, data directories, stickers, schedules, and multi-bot attribution (preventing echo loops and cross-bot slash command collisions).
 
