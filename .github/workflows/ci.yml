@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build, Package Check & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Syntax check host & client JS
+        run: |
+          node --check settings-host.js
+          node --check client/qqbot-settings.js
+
+      - name: TypeScript build & package check
+        run: npm run prepublishOnly
+
+      - name: Run offline unit & integration tests
+        run: >-
+          npx vitest run
+          --exclude src/slim/host-tools-drift.test.ts
+          --exclude src/features/classify-accuracy.test.ts
+          --exclude src/features/four-source.test.ts
+          --exclude src/session/phase1-reliability.test.ts
+          --exclude src/session/session-manager-fork.test.ts

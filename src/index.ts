@@ -1157,7 +1157,8 @@ async function registerSettingsSection(
 /** 旧版 @deepseek-ai/dsh-settings 具名导出(运行时动态探测, 避免静态导入拖垮启动) */
 async function legacyRegister(ctx: Context, ns: string, schema: unknown, entry: unknown, hooks: unknown, logger: Logger): Promise<boolean> {
   try {
-    const mod = (await import('@deepseek-ai/dsh-settings')) as {
+    const legacyPkg: string = '@deepseek-ai/dsh-settings';
+    const mod = (await import(legacyPkg)) as {
       installSettingsSection?: (...args: unknown[]) => unknown;
       settingsNamespace?: (value: string) => unknown;
     };
