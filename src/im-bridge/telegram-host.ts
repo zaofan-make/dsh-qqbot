@@ -715,8 +715,16 @@ export async function mountManagedTelegramBot(
 
   const root = rootOf(ctx);
   const { botId, satoriId, token } = parsedToken;
+  const abortSig = opts?.signal;
+  const throwIfAborted = (): void => {
+    if (abortSig?.aborted) {
+      throw new Error(`挂载官方 Telegram 适配器 ${satoriId} 已中止`);
+    }
+  };
+  throwIfAborted();
 
   return await withSatoriLock(satoriId, async () => {
+    throwIfAborted();
     const pendingCleanups = getPendingBotCleanups(root as unknown as object);
     const botCleanDeadline = Date.now() + 500;
     while (pendingCleanups.get(satoriId)) {
@@ -889,6 +897,8 @@ export async function mountManagedTelegramBot(
     }
 
     // 4. 在当前账号上下文中挂载适配器子纤维（随账号热重载/卸载自动断开），并等待初始化完成以捕获启动异常
+    // 异步模块加载 / telegram-store 等待期间若已收到中止信号，直接退出绝不产生挂载副作用
+    throwIfAborted();
     const rawFork = mountCordisPlugin(
       ctx,
       AdapterCtor,
@@ -905,7 +915,6 @@ export async function mountManagedTelegramBot(
     const parsedMountTimeout = rawMountTimeout === undefined ? 12_000 : Number(rawMountTimeout);
     const mountTimeoutMs = Number.isFinite(parsedMountTimeout) ? Math.max(500, parsedMountTimeout) : 12_000;
     const waitDeadline = Date.now() + mountTimeoutMs;
-    const abortSig = opts?.signal;
     const forkReady = fiberReadyThenable(rawFork);
     if (forkReady) {
       forkReadySettled = false;
@@ -952,8 +961,9 @@ export async function mountManagedTelegramBot(
           }));
         }
         const outcome = await Promise.race(racers);
-        // 明确区分「就绪 Promise 真正完成」、「外部中止」与「等待超时」：超时/中止绝不能仅凭 constructed=true 放行
-        if (outcome === 'aborted' && !forkReadySettled && !initFailed) {
+        // 明确区分「就绪 Promise 真正完成」、「外部中止」与「等待超时」：
+        // 只要外部已中止，即使 ready 恰好刚 settle 也必须走失败清理，不得带着过期配置返回成功句柄
+        if ((outcome === 'aborted' || abortSig?.aborted) && !initFailed) {
           initFailed = true;
           initError = new Error(`挂载官方 Telegram 适配器 ${satoriId} 已中止`);
         } else if (outcome === 'timeout' && !forkReadySettled && !initFailed) {
@@ -970,10 +980,10 @@ export async function mountManagedTelegramBot(
       while (!initFailed && !constructed && !hasLiveBotWithSatoriId(root, satoriId) && !isCordisFiberDisposed(activeFork()) && !abortSig?.aborted && Date.now() < waitDeadline) {
         await new Promise((r) => setTimeout(r, 40));
       }
-      if (!initFailed && abortSig?.aborted && !constructed && !hasLiveBotWithSatoriId(root, satoriId)) {
-        initFailed = true;
-        initError = new Error(`挂载官方 Telegram 适配器 ${satoriId} 已中止`);
-      }
+    }
+    if (!initFailed && abortSig?.aborted) {
+      initFailed = true;
+      initError = new Error(`挂载官方 Telegram 适配器 ${satoriId} 已中止`);
     }
     const finalizeFailedMount = async (): Promise<void> => {
       mountAborted = true;

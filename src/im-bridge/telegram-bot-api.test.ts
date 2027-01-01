@@ -372,11 +372,11 @@ describe('Telegram Bot API (no api_id) utilities', () => {
       }
       if ((req.url || '').endsWith('/getUpdates')) {
         const t = setTimeout(() => {
-          if (res.writableEnded) return;
+          if (res.writableEnded || res.destroyed) return;
           res.writeHead(200, { 'content-type': 'application/json' });
           res.end(JSON.stringify({ ok: true, result: [] }));
         }, 500);
-        req.on('close', () => clearTimeout(t));
+        res.once('close', () => clearTimeout(t));
         return;
       }
       res.writeHead(404);
@@ -454,6 +454,7 @@ describe('Telegram Bot API (no api_id) utilities', () => {
     let mode: '409' | '401' | 'ok' = '409';
     let getMeCount = 0;
     let getUpdatesCount = 0;
+    let okUpdatesResponses = 0;
     const { port } = await startMockHttpApi((req, _body, res) => {
       if ((req.url || '').endsWith('/getMe')) {
         getMeCount += 1;
@@ -479,11 +480,12 @@ describe('Telegram Bot API (no api_id) utilities', () => {
           return;
         }
         const t = setTimeout(() => {
-          if (res.writableEnded) return;
+          if (res.writableEnded || res.destroyed) return;
+          okUpdatesResponses += 1;
           res.writeHead(200, { 'content-type': 'application/json' });
           res.end(JSON.stringify({ ok: true, result: [] }));
-        }, 300);
-        req.on('close', () => clearTimeout(t));
+        }, 60);
+        res.once('close', () => clearTimeout(t));
         return;
       }
       res.writeHead(404);
@@ -547,26 +549,27 @@ describe('Telegram Bot API (no api_id) utilities', () => {
     });
 
     try {
-      // 1. Online via getMe -> immediate 409 switches to RECONNECT and does NOT flap back to ONLINE
+      // 1. Online via getMe -> 409 switches to RECONNECT and stays [1, 4] across the retry cycle (getUpdatesCount >= 2)
       await bot.connect();
-      await vi.waitFor(() => expect(bot.status).toBe(4), { timeout: 2000 });
+      await vi.waitFor(() => expect(getUpdatesCount).toBeGreaterThanOrEqual(2), { timeout: 8000 });
+      expect(bot.status).toBe(4);
       expect(statusHistory).toEqual([1, 4]);
-      expect(getUpdatesCount).toBeGreaterThanOrEqual(1);
 
       // 2. Repeated connect() with 401 token invalidates immediately to OFFLINE without stale ONLINE stomp
       mode = '401';
       await bot.connect();
       expect(bot.status).toBe(0);
 
-      // 3. Reconnect with valid mode recovers cleanly via fresh getMe
+      // 3. Reconnect with valid mode recovers cleanly via fresh getMe and completes at least one getUpdates poll
       mode = 'ok';
       const beforeMe = getMeCount;
       await bot.connect();
       expect(bot.status).toBe(1);
       expect(getMeCount).toBeGreaterThan(beforeMe);
+      await vi.waitFor(() => expect(okUpdatesResponses).toBeGreaterThanOrEqual(1), { timeout: 2000 });
     } finally {
       await bot.disconnect();
       expect(bot.status).toBe(0);
     }
-  });
+  }, 15_000);
 });
