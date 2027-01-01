@@ -14,6 +14,27 @@ An actively maintained **multi-platform IM gateway, session orchestrator, and ex
 
 ---
 
+## Live Preview (Telegram Bot API Mode)
+
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="./docs/assets/telegram-poll-card.jpg" alt="Interactive inline-button poll card in Telegram" width="240" /><br />
+      <sub><b>Interactive Inline-Button Card</b><br />Extension poll card rendered natively with inline buttons</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="./docs/assets/telegram-poll-result.jpg" alt="Live poll settlement and tally in Telegram" width="240" /><br />
+      <sub><b>Live Callback &amp; Tally Settlement</b><br />Real-time vote tracking &amp; AI-driven summary</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="./docs/assets/telegram-media-reply.jpg" alt="Quoted media and sticker reply in Telegram" width="240" /><br />
+      <sub><b>Local Sticker &amp; Quoted Reply</b><br />Multipart image delivery from local sticker library</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
 ## Why `@zaofan/dsh-qqbot`
 
 Most IM bot wrappers simply pipe chat messages into a single LLM call. `@zaofan/dsh-qqbot` focuses on **production reliability, token efficiency, multi-platform abstraction, and extensibility** for long-running AI agents inside real group chats and DMs:

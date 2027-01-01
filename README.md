@@ -8,7 +8,7 @@
 
 **[English](./README_EN.md)** | **简体中文** | 📖 **[User Guide / 用户手册](./docs/USER-GUIDE.md)** | 🔒 **[Security](./SECURITY.md)** | 🤝 **[Contributing](./CONTRIBUTING.md)**
 
-> **In brief (English):** An actively maintained, multi-platform IM gateway & agent runtime plugin for [DeepSeek Harness (dsh)](https://github.com/deepseek-ai/deepseek-harness), built exclusively on **official Bot APIs** (Tencent QQ Official Bot API + DSH Official IM Connector for Feishu/Lark & Telegram). It provides per-chat isolated agent sessions, rate-limit & quota fallbacks, a two-phase delivery journal, interactive cards, a Web control panel, and a hot-reloadable extension SDK. → [Read full English README](./README_EN.md).
+> **In brief (English):** An actively maintained, multi-platform IM gateway & agent runtime plugin for [DeepSeek Harness (dsh)](https://github.com/deepseek-ai/deepseek-harness), connecting bots via **official Bot APIs** (Tencent QQ Official Bot API + DSH Official IM Connector for Feishu/Lark & Telegram). It provides per-chat isolated agent sessions, rate-limit & quota fallbacks, a two-phase delivery journal, interactive cards, a Web control panel, and a hot-reloadable extension SDK. → [Read full English README](./README_EN.md).
 
 基于 [deepseek-harness](https://github.com/deepseek-ai/deepseek-harness) (dsh) 的多平台 IM 机器人**增强插件**（QQ 官方 Bot API 直连 + **v2.0.0 起一等接管 DSH 官方 IM 渠道：飞书/Lark、Telegram 等**）：为每个群聊/私聊分配独立 dsh 会话，并提供限流与配额降级、两阶段投递日志、富媒体与按钮交互卡片、智能价值评分、表情包图库、小传记忆、好感度、定时任务、多实例人格、可视化设置面板与完整扩展生态。
 
@@ -25,6 +25,23 @@ DSH 0.3.0 官方实验 IM 插件虽然能扫码连飞书，但所有群和私聊
 - **真实姓名与中文群名解析**：统一的跨平台 `OfficialNameResolver` 转换口（支持飞书 `i18n_names.zh_cn` 中文群名、群成员/私聊真名与 `[当前会话]` 坐标注入，按账号隔离缓存、不污染发言台账）
 - **交互按钮卡片零改造直出 + 运行时渠道能力探测 + 卡片原地更新与飞书原生表单（v2.1.0）**：现有 QQ `ctx.setKeyboard(...)` 扩展（如情绪按钮、模型切换卡）**无需改代码**即可自动翻译为飞书原生按钮卡片并接管回调（0ms 原生 Toast + 权限/防抖/二次确认弹窗）；`/preset`、`/model`、远程审批与提问卡支持在飞书等平台**同一张卡原地刷新与终态定格**，多选提问自动渲染**飞书原生复选框 + 自定义输入框 `<form>` 表单卡**；同时支持话题线程（Thread-as-Chat，首次开话题自动从父会话 fork 上下文并去重楼中楼冗余根引用）、`im/reaction` 表情回应扩展透传、两阶段持久化投递日志（2 分钟防诈尸恢复）与 `gain_qq_tools` 跨重启持久化！（注：**`v2.1.0+` 要求 DSH `>= 0.4.0-alpha.1`**；旧版 DSH `0.2.2`/`0.3.x` 请锁定安装 `@zaofan/dsh-qqbot@2.0.2`）
 - 👉 **如何安装官方隐藏实验 IM 插件并认领飞书机器人**：见下方 **[🔌 进阶：安装 DSH 官方隐藏实验 IM 插件（接入飞书 / Lark）](#official-im-install)**。
+
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="./docs/assets/telegram-poll-card.jpg" alt="Telegram 交互式按钮投票卡片" width="220" /><br />
+      <sub><b>Telegram 交互按钮投票卡</b></sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="./docs/assets/telegram-poll-result.jpg" alt="Telegram 投票实时结算" width="220" /><br />
+      <sub><b>实时回调计票与 AI 结算</b></sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="./docs/assets/telegram-media-reply.jpg" alt="Telegram 引用回复与表情包发图" width="220" /><br />
+      <sub><b>本地表情包直传与引用回复</b></sub>
+    </td>
+  </tr>
+</table>
 
 **🧠 记得住每一个群友**
 聊几句她就会给你建一份**小传**（身份 / 本事 / 经历 / 成就 / 喜好与雷区 / 价值观 / 和她的关系 / 对你的期望），
