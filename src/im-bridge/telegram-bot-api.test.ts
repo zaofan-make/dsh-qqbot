@@ -1,14 +1,16 @@
-import { describe, expect, it, afterEach } from 'vitest';
+import { describe, expect, it, afterEach, vi } from 'vitest';
 import http from 'node:http';
 import net from 'node:net';
 import {
   BotApiCallbackStore,
   buildMultipartBody,
+  createBotApiTelegramAdapterClass,
   splitFormattedEntities,
   TelegramBotApiClient,
   sanitizeTelegramSecretText,
   resolveTelegramHostMode,
   type BotApiEntity,
+  type LoadedImCoreModule,
 } from './index.js';
 
 const servers: http.Server[] = [];
@@ -210,4 +212,364 @@ describe('Telegram Bot API (no api_id) utilities', () => {
       await new Promise<void>((r) => proxyServer.close(() => r()));
     }
   });
+
+  it('passes (kind, src, meta) to ctx.resource and sends uploaded image via sendPhoto multipart (regression for Invalid URL: image)', async () => {
+    let receivedMultipart = Buffer.alloc(0);
+    const { port } = await startMockHttpApi((req, body, res) => {
+      if ((req.url || '').endsWith('/sendPhoto')) {
+        receivedMultipart = body;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result: { message_id: 108, date: 1700000100 } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    class FakeElementRegistry {
+      handlers = new Map<string, (el: unknown, ctx: unknown) => unknown>();
+      register(tag: string, fn: (el: unknown, ctx: unknown) => unknown) {
+        this.handlers.set(tag, fn);
+        return this;
+      }
+      fallback() { return this; }
+    }
+    class FakeAdapter {
+      id: string;
+      platform: string;
+      selfId = '';
+      status = 0;
+      user: unknown;
+      constructor(public ctx: unknown, public config: unknown, init: { id: string; platform: string }) {
+        this.id = init.id;
+        this.platform = init.platform;
+      }
+      defineInternalRoute() {}
+      online() { this.status = 1; }
+      offline() { this.status = 0; }
+    }
+    class FakePlatformError extends Error {
+      constructor(public kind: string, msg: string) { super(msg); }
+    }
+    const fakeImCore = {
+      Adapter: FakeAdapter,
+      PlatformError: FakePlatformError,
+      StreamLimitError: class extends Error {},
+      Status: { OFFLINE: 0, ONLINE: 1, CONNECT: 2, DISCONNECT: 3, RECONNECT: 4 },
+      ElementRegistry: FakeElementRegistry,
+      defineMode: () => (spec: unknown) => spec,
+      coreFallbacks: {},
+      createEditDriver: () => ({}),
+      createThreadChat: () => ({}),
+      parentChatOf: (c: unknown) => c,
+      isThreadChat: () => false,
+      h: () => ({}),
+      normalize: () => [],
+      isPhrasingContainer: () => false,
+    } as unknown as LoadedImCoreModule;
+
+    const AdapterCtor = createBotApiTelegramAdapterClass(fakeImCore, {
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+      debug: vi.fn(),
+    });
+    const bot = new AdapterCtor({} as never, {
+      token: ['1234567890', 'FAKE_TEST_SECRET_VALUE_00001'].join(':'),
+      botId: '1234567890',
+      apiBase: `http://127.0.0.1:${port}`,
+    });
+
+    const textMode = bot.modes.text as {
+      elements: FakeElementRegistry;
+      assemble: (nodes: unknown[]) => unknown[];
+      serialize: (msg: { draft: unknown; resolved: Map<unknown, unknown> }) => unknown;
+    };
+    const imgHandler = textMode.elements.handlers.get('img')!;
+    const resourceCalls: Array<[unknown, unknown, unknown]> = [];
+    const dropped: unknown[] = [];
+    const renderCtx = {
+      resource: (kind: unknown, src: unknown, meta: unknown) => {
+        resourceCalls.push([kind, src, meta]);
+        return { kind, src, meta };
+      },
+      stableId: () => 'p0',
+      ancestors: [],
+      report: { dropped, moved: [] },
+    };
+
+    const dataSrc = 'data:image/jpeg;base64,/9j/4AAQSkZJRg==';
+    const nodes = imgHandler(
+      { type: 'img', attrs: { src: dataSrc, name: 'sticker.jpg', mime: 'image/jpeg', width: 320 } },
+      renderCtx,
+    ) as Array<{ kind: string; mediaKind: string; ref: { kind: string; src: string; meta: Record<string, unknown> } }>;
+
+    expect(resourceCalls).toEqual([
+      ['image', dataSrc, { name: 'sticker.jpg', mime: 'image/jpeg', width: 320 }],
+    ]);
+    expect(nodes).toHaveLength(1);
+    expect(nodes[0]!.ref.src).toBe(dataSrc);
+
+    // Missing src is dropped cleanly instead of passing empty/wrong args to ctx.resource
+    expect(imgHandler({ type: 'img', attrs: { src: '   ' } }, renderCtx)).toEqual([]);
+    expect(dropped).toHaveLength(1);
+
+    // Empty-string fallback (src='' falls back to url, name='' falls back to title) & non-positive numeric attrs are omitted
+    resourceCalls.length = 0;
+    const fallbackNodes = imgHandler(
+      {
+        type: 'img',
+        attrs: { src: '', url: 'https://example.com/a.jpg', name: '  ', title: 'fallback.jpg', mime: '', type: 'image/jpeg', width: '', height: null, duration: -5 },
+      },
+      renderCtx,
+    ) as Array<{ ref: { kind: string; src: string; meta: unknown } }>;
+    expect(fallbackNodes).toHaveLength(1);
+    expect(resourceCalls).toEqual([
+      ['image', 'https://example.com/a.jpg', { name: 'fallback.jpg', mime: 'image/jpeg' }],
+    ]);
+
+    // Full upload -> serialize -> sendPayload multipart flow
+    const fetchSpy = vi.fn(async (src: string) => {
+      expect(src).toBe(dataSrc);
+      return { data: new Uint8Array(Buffer.from('JPEG-STICKER-BYTES')), name: 'sticker.jpg', mime: 'image/jpeg' };
+    });
+    const uploaded = await bot.upload(nodes[0]!.ref, 'account', { fetch: fetchSpy });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(uploaded.cacheable).toBe(false);
+
+    const drafts = textMode.assemble(nodes);
+    const resolved = new Map<unknown, unknown>([[nodes[0]!.ref, uploaded]]);
+    const payload = textMode.serialize({ draft: drafts[0]!, resolved });
+    const sent = await bot.sendPayload(
+      payload,
+      { chat: { id: '8142351508', type: 'private' } },
+      { index: 0, options: {} },
+    );
+    expect(sent.id).toBe('108');
+    const mpStr = receivedMultipart.toString('utf8');
+    expect(mpStr).toContain('name="photo"; filename="sticker.jpg"');
+    expect(mpStr).toContain('JPEG-STICKER-BYTES');
+  });
+
+  it('connect() returns within connectWaitMs when cold-start getMe is slow and auto-recovers to ONLINE in background', async () => {
+    let getMeCount = 0;
+    let releaseGetMe!: () => void;
+    const getMeGate = new Promise<void>((resolve) => { releaseGetMe = resolve; });
+    const { port } = await startMockHttpApi((req, _body, res) => {
+      if ((req.url || '').endsWith('/getMe')) {
+        getMeCount += 1;
+        void getMeGate.then(() => {
+          if (res.writableEnded || res.destroyed) return;
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, result: { id: 1234567890, is_bot: true, username: 'cold_start_bot' } }));
+        });
+        return;
+      }
+      if ((req.url || '').endsWith('/getWebhookInfo')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result: { url: '' } }));
+        return;
+      }
+      if ((req.url || '').endsWith('/getUpdates')) {
+        const t = setTimeout(() => {
+          if (res.writableEnded || res.destroyed) return;
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, result: [] }));
+        }, 500);
+        res.once('close', () => clearTimeout(t));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    class FakeElementRegistry {
+      register() { return this; }
+      fallback() { return this; }
+    }
+    class FakeAdapter {
+      id: string;
+      platform: string;
+      selfId = '';
+      status = 2; // Status.CONNECT
+      user: unknown;
+      constructor(public ctx: unknown, public config: unknown, init: { id: string; platform: string }) {
+        this.id = init.id;
+        this.platform = init.platform;
+      }
+      defineInternalRoute() {}
+      online() { this.status = 1; }
+      offline() { this.status = 0; }
+    }
+    const fakeImCore = {
+      Adapter: FakeAdapter,
+      PlatformError: class extends Error {},
+      StreamLimitError: class extends Error {},
+      Status: { OFFLINE: 0, ONLINE: 1, CONNECT: 2, DISCONNECT: 3, RECONNECT: 4 },
+      ElementRegistry: FakeElementRegistry,
+      defineMode: () => (spec: unknown) => spec,
+      coreFallbacks: {},
+      createEditDriver: () => ({}),
+      createThreadChat: () => ({}),
+      parentChatOf: (c: unknown) => c,
+      isThreadChat: () => false,
+      h: () => ({}),
+      normalize: () => [],
+      isPhrasingContainer: () => false,
+    } as unknown as LoadedImCoreModule;
+
+    const AdapterCtor = createBotApiTelegramAdapterClass(fakeImCore, {
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+      debug: vi.fn(),
+    });
+    const bot = new AdapterCtor({} as never, {
+      token: ['1234567890', 'FAKE_TEST_SECRET_VALUE_00001'].join(':'),
+      botId: '1234567890',
+      apiBase: `http://127.0.0.1:${port}`,
+      connectWaitMs: 30,
+    });
+
+    try {
+      await bot.connect();
+      // Deterministic gate: connect() returned BEFORE getMe resolved (still CONNECT, not ONLINE)
+      expect(bot.status).toBe(2);
+      releaseGetMe();
+
+      // Background pollLoop finishes getMe and transitions bot to ONLINE automatically
+      await vi.waitFor(() => {
+        expect(bot.status).toBe(1);
+        expect(bot.username).toBe('cold_start_bot');
+      }, { timeout: 2000 });
+      expect(getMeCount).toBe(1);
+    } finally {
+      releaseGetMe();
+      await bot.disconnect();
+      expect(bot.status).toBe(0);
+    }
+  });
+
+  it('does not flap back to ONLINE on 409 conflicts, handles 401 fast-offline, and serializes repeated connect()', async () => {
+    let mode: '409' | '401' | 'ok' = '409';
+    let getMeCount = 0;
+    let getUpdatesCount = 0;
+    let okUpdatesResponses = 0;
+    const { port } = await startMockHttpApi((req, _body, res) => {
+      if ((req.url || '').endsWith('/getMe')) {
+        getMeCount += 1;
+        if (mode === '401') {
+          res.writeHead(401, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error_code: 401, description: 'Unauthorized' }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result: { id: 1234567890, is_bot: true, username: 'stable_bot' } }));
+        return;
+      }
+      if ((req.url || '').endsWith('/getWebhookInfo')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result: { url: '' } }));
+        return;
+      }
+      if ((req.url || '').endsWith('/getUpdates')) {
+        getUpdatesCount += 1;
+        if (mode === '409') {
+          res.writeHead(409, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error_code: 409, description: 'Conflict: terminated by other getUpdates' }));
+          return;
+        }
+        const t = setTimeout(() => {
+          if (res.writableEnded || res.destroyed) return;
+          okUpdatesResponses += 1;
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, result: [] }));
+        }, 60);
+        res.once('close', () => clearTimeout(t));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    class FakeElementRegistry {
+      register() { return this; }
+      fallback() { return this; }
+    }
+    const statusHistory: number[] = [];
+    class FakeAdapter {
+      id: string;
+      platform: string;
+      selfId = '';
+      _status = 2;
+      user: unknown;
+      constructor(public ctx: unknown, public config: unknown, init: { id: string; platform: string }) {
+        this.id = init.id;
+        this.platform = init.platform;
+      }
+      get status() { return this._status; }
+      set status(v: number) {
+        if (v !== this._status) {
+          this._status = v;
+          statusHistory.push(v);
+        }
+      }
+      defineInternalRoute() {}
+      online() { this.status = 1; }
+      offline() { this.status = 0; }
+    }
+    const fakeImCore = {
+      Adapter: FakeAdapter,
+      PlatformError: class extends Error {},
+      StreamLimitError: class extends Error {},
+      Status: { OFFLINE: 0, ONLINE: 1, CONNECT: 2, DISCONNECT: 3, RECONNECT: 4 },
+      ElementRegistry: FakeElementRegistry,
+      defineMode: () => (spec: unknown) => spec,
+      coreFallbacks: {},
+      createEditDriver: () => ({}),
+      createThreadChat: () => ({}),
+      parentChatOf: (c: unknown) => c,
+      isThreadChat: () => false,
+      h: () => ({}),
+      normalize: () => [],
+      isPhrasingContainer: () => false,
+    } as unknown as LoadedImCoreModule;
+
+    const AdapterCtor = createBotApiTelegramAdapterClass(fakeImCore, {
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+      debug: vi.fn(),
+    });
+    const bot = new AdapterCtor({} as never, {
+      token: ['1234567890', 'FAKE_TEST_SECRET_VALUE_00001'].join(':'),
+      botId: '1234567890',
+      apiBase: `http://127.0.0.1:${port}`,
+      connectWaitMs: 1000,
+    });
+
+    try {
+      // 1. Online via getMe -> 409 switches to RECONNECT and stays [1, 4] across the retry cycle (getUpdatesCount >= 2)
+      await bot.connect();
+      await vi.waitFor(() => expect(getUpdatesCount).toBeGreaterThanOrEqual(2), { timeout: 8000 });
+      expect(bot.status).toBe(4);
+      expect(statusHistory).toEqual([1, 4]);
+
+      // 2. Repeated connect() with 401 token invalidates immediately to OFFLINE without stale ONLINE stomp
+      mode = '401';
+      await bot.connect();
+      expect(bot.status).toBe(0);
+
+      // 3. Reconnect with valid mode recovers cleanly via fresh getMe and completes at least one getUpdates poll
+      mode = 'ok';
+      const beforeMe = getMeCount;
+      await bot.connect();
+      expect(bot.status).toBe(1);
+      expect(getMeCount).toBeGreaterThan(beforeMe);
+      await vi.waitFor(() => expect(okUpdatesResponses).toBeGreaterThanOrEqual(1), { timeout: 2000 });
+    } finally {
+      await bot.disconnect();
+      expect(bot.status).toBe(0);
+    }
+  }, 15_000);
 });
