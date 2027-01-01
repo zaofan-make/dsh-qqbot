@@ -1,0 +1,39 @@
+name: Bug Report / 问题反馈
+description: Report a bug or unexpected behavior in @zaofan/dsh-qqbot
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: input
+    id: versions
+    attributes:
+      label: Versions / 版本信息
+      description: "@zaofan/dsh-qqbot version, dsh version, Node.js version, and OS"
+      placeholder: "@zaofan/dsh-qqbot 2.1.11 / dsh 0.4.1-alpha.1 / Node 22 / Windows 11"
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform / 渠道
+      options:
+        - QQ Official Bot
+        - Feishu / Lark (Official IM Connector)
+        - Telegram (Official IM Connector / Hosted)
+        - Web Settings Panel / Preset Editor
+        - Extensions SDK (commands / tools / inbound / outbound / hooks)
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Description & Steps to Reproduce / 问题描述与复现步骤
+      description: What happened, what you expected, and how to reproduce it.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs (Redacted) / 脱敏日志
+      description: Please remove any AppSecret, tokens, or private cookies before pasting.
+      render: text

@@ -1,0 +1,47 @@
+# Contributing to `@zaofan/dsh-qqbot`
+
+Thank you for your interest in contributing! Bug reports, regression tests, documentation improvements, and pull requests are all welcome.
+
+## Prerequisites
+
+- **Node.js** `>= 20` (tested on Node 22+)
+- **pnpm** `>= 9` (`lockfileVersion: 9.0`)
+
+## Local Setup
+
+```bash
+git clone https://github.com/zaofan-make/dsh-qqbot.git
+cd dsh-qqbot
+pnpm install
+```
+
+## Build, Lint & Test
+
+```bash
+# TypeScript build + single-package integrity validation
+npm run prepublishOnly
+
+# Syntax check standalone host & client JS bundles
+node --check settings-host.js
+node --check client/qqbot-settings.js
+
+# Run test suite (Vitest)
+npm test
+
+# Run targeted test files
+npx vitest run src/group-recall-batch.test.ts src/features/ext-caps-and-interject-fixes.test.ts
+```
+
+> **Note on local-environment tests:** Most test files (125+ suites) run completely offline with zero external dependencies. A small subset (`host-tools-drift.test.ts`, `classify-accuracy.test.ts`, `four-source.test.ts`) additionally verifies live host snapshots or local ONNX embedding models when present on the developer machine.
+
+## Pull Request Guidelines
+
+1. **Branch from `main`** and keep each PR focused on a single feature or bug fix.
+2. **Do not commit build artifacts (`dist/`)** or real credentials/tokens/chat logs in PRs; always use synthetic placeholders in tests.
+3. **Add regression tests** for bug fixes and edge cases (especially concurrency, authorization boundaries, and multi-platform routing).
+4. **Ensure CI checks pass**: TypeScript compilation (`npm run build`), package check (`npm run check:package`), JS syntax checks, and the offline Vitest suite must all be green.
+5. **Update documentation** when changing public configuration options or extension APIs (`README.md`, `README_EN.md`, `docs/extension-contract.md`, `CHANGELOG.md`).
+
+## Reporting Bugs & Requesting Features
+
+Please use the GitHub Issue templates under **Issues → New issue** so maintainers have the exact `@zaofan/dsh-qqbot` version, `dsh` version, platform, and reproduction logs.

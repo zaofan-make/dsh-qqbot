@@ -1,14 +1,18 @@
 # @zaofan/dsh-qqbot
 
-[![License: AFL-3.0](https://img.shields.io/badge/License-AFL--3.0-blue.svg)](./LICENSE) ![Platform](https://img.shields.io/badge/platform-QQ%20%2B%20Feishu%2FLark%20%2B%20Telegram%20(dsh)-blue) ![Version](https://img.shields.io/badge/version-2.1.11-brightgreen)
+[![CI](https://github.com/zaofan-make/dsh-qqbot/actions/workflows/ci.yml/badge.svg)](https://github.com/zaofan-make/dsh-qqbot/actions/workflows/ci.yml)
+[![npm version](https://img.shields.io/npm/v/%40zaofan%2Fdsh-qqbot?color=brightgreen)](https://www.npmjs.com/package/@zaofan/dsh-qqbot)
+[![npm downloads](https://img.shields.io/npm/dw/%40zaofan%2Fdsh-qqbot?label=npm%20downloads)](https://www.npmjs.com/package/@zaofan/dsh-qqbot)
+[![GitHub stars](https://img.shields.io/github/stars/zaofan-make/dsh-qqbot?style=flat)](https://github.com/zaofan-make/dsh-qqbot/stargazers)
+[![License: AFL-3.0](https://img.shields.io/badge/License-AFL--3.0-blue.svg)](./LICENSE)
 
-基于 [deepseek-harness](https://github.com/deepseek-ai/deepseek-harness) (dsh) 的多平台 IM 机器人**增强插件**（QQ 官方 Bot 直连 + **v2.0.0 起支持一等接管 DSH 官方 IM 渠道：飞书/Lark 等**）：为每个群聊/私聊分配独立 dsh 会话，并提供表情包图库、小传记忆、好感度、富媒体与按钮交互卡片、智能价值评分、定时任务、多实例人格、可视化设置面板与完整扩展生态。
+**[English](./README_EN.md)** | **简体中文** | 📖 **[User Guide / 用户手册](./docs/USER-GUIDE.md)** | 🔒 **[Security](./SECURITY.md)** | 🤝 **[Contributing](./CONTRIBUTING.md)**
 
-📦 仓库: [zaofan-make/dsh-qqbot](https://github.com/zaofan-make/dsh-qqbot)（fork 自 [tencent-connect/dsh-qqbot](https://github.com/tencent-connect/dsh-qqbot)；改动都在这一侧，升级/重装上游会被冲掉）
+> **In brief (English):** An actively maintained, multi-platform IM gateway & agent runtime plugin for [DeepSeek Harness (dsh)](https://github.com/deepseek-ai/deepseek-harness), built exclusively on **official Bot APIs** (Tencent QQ Official Bot API + DSH Official IM Connector for Feishu/Lark & Telegram). It provides per-chat isolated agent sessions, rate-limit & quota fallbacks, a two-phase delivery journal, interactive cards, a Web control panel, and a hot-reloadable extension SDK. → [Read full English README](./README_EN.md).
 
-> ⭐ **用得顺手的话，麻烦点一下右上角的 Star** —— 它是这个项目"有人在用"的唯一可见信号，也是继续更新的动力。
+基于 [deepseek-harness](https://github.com/deepseek-ai/deepseek-harness) (dsh) 的多平台 IM 机器人**增强插件**（QQ 官方 Bot API 直连 + **v2.0.0 起一等接管 DSH 官方 IM 渠道：飞书/Lark、Telegram 等**）：为每个群聊/私聊分配独立 dsh 会话，并提供限流与配额降级、两阶段投递日志、富媒体与按钮交互卡片、智能价值评分、表情包图库、小传记忆、好感度、定时任务、多实例人格、可视化设置面板与完整扩展生态。
 
-中文 | [English](./README_EN.md) ｜ 📖 **[用户手册](./docs/USER-GUIDE.md)**（配置项 / 内置命令 / 自定义扩展 / 群管理 / 智能回复 / 架构…）
+📦 独立维护仓库与 npm 包：[zaofan-make/dsh-qqbot](https://github.com/zaofan-make/dsh-qqbot) · [`@zaofan/dsh-qqbot`](https://www.npmjs.com/package/@zaofan/dsh-qqbot)（早期 fork 自 [tencent-connect/dsh-qqbot](https://github.com/tencent-connect/dsh-qqbot)，现已独立演进至 `v2.1.11`，请直接安装 `@zaofan/dsh-qqbot`）
 ## 🐋 她能帮你……
 
 **一句话**：把 dsh 的 **QQ & 飞书/Lark** 机器人养成"活鱼"——每个群/私聊独立会话、会存表情包、会挑图回你、会发交互按钮卡片、到点自己开口、记得住谁跟它亲疏远近，一台电脑还能同时养好几条性格不同的鲸鱼。
