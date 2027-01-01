@@ -731,11 +731,32 @@ function buildTextMode(imCore: LoadedImCoreModule, cbStore: BotApiCallbackStore,
     return out;
   };
 
+  const pickNonEmpty = (...values: unknown[]): string | undefined => {
+    for (const v of values) {
+      if (v === undefined || v === null) continue;
+      const s = String(v).trim();
+      if (s) return s;
+    }
+    return undefined;
+  };
+  const parsePositiveNumber = (v: unknown): number | undefined => {
+    if (v === undefined || v === null) return undefined;
+    if (typeof v === 'string' && !v.trim()) return undefined;
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? n : undefined;
+  };
+  const resourceKindOf = (mediaKind: MediaDraftNode['mediaKind']): 'image' | 'video' | 'audio' | 'file' => {
+    if (mediaKind === 'photo') return 'image';
+    if (mediaKind === 'video') return 'video';
+    if (mediaKind === 'audio' || mediaKind === 'voice') return 'audio';
+    return 'file';
+  };
+
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const mediaHandler = (mediaKind: MediaDraftNode['mediaKind']) => (el: any, ctx: any): ModeNode[] => {
     // 对齐 @deepseek-ai/cordis-plugin-im-core 契约：ctx.resource(kind, src, meta)
-    const resKind = el.type === 'img' ? 'image' : el.type;
-    const src = String(el.attrs?.src ?? el.attrs?.url ?? '').trim();
+    const resKind = resourceKindOf(mediaKind);
+    const src = pickNonEmpty(el.attrs?.src, el.attrs?.url);
     if (!src) {
       ctx.report?.dropped?.push({ tag: el.type, reason: 'missing-src', path: ctx.stableId(el) });
       return [];
@@ -747,18 +768,18 @@ function buildTextMode(imCore: LoadedImCoreModule, cbStore: BotApiCallbackStore,
       width?: number;
       height?: number;
     } = {};
-    const rawName = el.attrs?.name ?? el.attrs?.title;
-    if (rawName !== undefined && String(rawName).trim()) meta.name = String(rawName).trim();
-    const rawMime = el.attrs?.mime ?? el.attrs?.type;
-    if (rawMime !== undefined && String(rawMime).trim()) meta.mime = String(rawMime).trim();
-    const durationNum = el.attrs?.duration !== undefined ? Number(el.attrs.duration) : NaN;
-    if (Number.isFinite(durationNum)) meta.duration = durationNum;
-    const widthNum = el.attrs?.width !== undefined ? Number(el.attrs.width) : NaN;
-    if (Number.isFinite(widthNum)) meta.width = widthNum;
-    const heightNum = el.attrs?.height !== undefined ? Number(el.attrs.height) : NaN;
-    if (Number.isFinite(heightNum)) meta.height = heightNum;
+    const name = pickNonEmpty(el.attrs?.name, el.attrs?.title);
+    if (name !== undefined) meta.name = name;
+    const mime = pickNonEmpty(el.attrs?.mime, el.attrs?.type);
+    if (mime !== undefined) meta.mime = mime;
+    const duration = parsePositiveNumber(el.attrs?.duration);
+    if (duration !== undefined) meta.duration = duration;
+    const width = parsePositiveNumber(el.attrs?.width);
+    if (width !== undefined) meta.width = width;
+    const height = parsePositiveNumber(el.attrs?.height);
+    if (height !== undefined) meta.height = height;
 
-    const ref = ctx.resource(resKind, src, meta);
+    const ref = ctx.resource(resKind, src, Object.keys(meta).length > 0 ? meta : undefined);
     const parent = ctx.ancestors?.[ctx.ancestors.length - 1];
     if (parent && isPhrasingContainer(parent.type)) {
       ctx.report?.moved?.push({ tag: el.type, reason: 'telegram-media-split', path: ctx.stableId(el) });
@@ -1063,6 +1084,7 @@ export function createBotApiTelegramAdapterClass(
     private pollPromise: Promise<void> | undefined;
     private albumTimers = new Map<string, { messages: TgMessage[]; timer: ReturnType<typeof setTimeout> }>();
     private offset = 0;
+    private uploadSeq = 0;
 
     constructor(ctx: Context, config: BotApiConfig) {
       super(ctx, config, { id: `telegram:${config.botId}`, platform: 'telegram', adapter: 'telegram-bot-api' });
@@ -1145,7 +1167,7 @@ export function createBotApiTelegramAdapterClass(
       const filename = ref.meta?.name || fetched.name || fetched.filename || ref.filename || 'file.bin';
       const mime = ref.meta?.mime || fetched.mime || ref.mime;
       return {
-        key: `buf:${buf.length}:${Date.now()}`,
+        key: `buf:${++this.uploadSeq}:${buf.length}`,
         // 本地 Buffer 仅用于本次 multipart 直传，避免跨消息驻留在 MemoryResourceCache 导致大文件内存堆积
         cacheable: false,
         extra: { data: buf, filename, ...(mime ? { mime } : {}) },
@@ -1653,26 +1675,33 @@ export function createBotApiTelegramAdapterClass(
 
     private identityReady = false;
     private webhookChecked = false;
+    private webhookChecking = false;
     private hasLoggedOnline = false;
 
     private checkWebhookOnceInBackground(signal: AbortSignal): void {
-      if (this.webhookChecked) return;
-      this.webhookChecked = true;
+      if (this.webhookChecked || this.webhookChecking) return;
+      this.webhookChecking = true;
       // 仅只读探测是否存在外部已配置的 Webhook（绝不静默 deleteWebhook，且不阻塞上线或长轮询）
       void this.api.call<{ url?: string }>('getWebhookInfo', {}, { timeoutMs: 10_000, signal })
         .then((wh) => {
-          if (signal.aborted || !wh?.url) return;
+          if (signal.aborted || this.pollController?.signal !== signal) return;
+          this.webhookChecked = true;
+          if (!wh?.url) return;
           let safeWh = '<webhook>';
           try { safeWh = new URL(wh.url).origin; } catch { /* ignore */ }
           logger.warn(
             `[telegram-bot-api] ${this.id} 检测到 Telegram 远端已配置 Webhook (${safeWh})，与长轮询模式互斥且本插件不会自动删除它；如需改用长轮询请先手动调用 deleteWebhook`,
           );
         })
-        .catch(() => { /* 探测失败不阻塞启动 */ });
+        .catch(() => { /* 探测失败不阻塞启动，下次上线后可再探测一次 */ })
+        .finally(() => {
+          this.webhookChecking = false;
+        });
     }
 
     private async ensureIdentity(signal: AbortSignal): Promise<void> {
       const me = await this.api.call<TgUser>('getMe', {}, { timeoutMs: 15_000, signal });
+      if (signal.aborted || this.pollController?.signal !== signal) return;
       this.username = String(me.username || '').trim();
       this.user = {
         id: String(me.id || this.selfId),
@@ -1692,12 +1721,13 @@ export function createBotApiTelegramAdapterClass(
         notifiedFirst = true;
         onFirstAttemptDone?.();
       };
+      const isCurrent = (): boolean => !signal.aborted && this.pollController?.signal === signal;
       try {
-        while (!signal.aborted) {
+        while (isCurrent()) {
           try {
             if (!this.identityReady) {
               await this.ensureIdentity(signal);
-              if (signal.aborted) break;
+              if (!isCurrent()) break;
               if (this.status !== Status.ONLINE) this.online();
               if (!this.hasLoggedOnline) {
                 this.hasLoggedOnline = true;
@@ -1711,7 +1741,7 @@ export function createBotApiTelegramAdapterClass(
               }
               notifyFirst();
             } else {
-              if (this.status !== Status.ONLINE) this.online();
+              // 注意：绝不在此处未验连通性就提前调用 this.online()，避免 409 / 断网期间 RECONNECT ↔ ONLINE 无限震荡
               notifyFirst();
             }
             const updates = await this.api.call<TgUpdate[]>(
@@ -1723,10 +1753,12 @@ export function createBotApiTelegramAdapterClass(
               },
               { timeoutMs: 40_000, signal },
             );
+            if (!isCurrent()) break;
             backoffMs = 1500;
             if (this.status !== Status.ONLINE) this.online();
             if (Array.isArray(updates)) {
               for (const upd of updates) {
+                if (!isCurrent()) break;
                 if (typeof upd.update_id === 'number' && upd.update_id >= this.offset) {
                   this.offset = upd.update_id + 1;
                 }
@@ -1741,7 +1773,7 @@ export function createBotApiTelegramAdapterClass(
               }
             }
           } catch (err) {
-            if (signal.aborted) break;
+            if (!isCurrent()) break;
             let waitMs = backoffMs;
             if (err instanceof BotApiRpcError) {
               if (err.errorCode === 409) {
@@ -1758,16 +1790,24 @@ export function createBotApiTelegramAdapterClass(
                 notifyFirst();
                 break;
               } else {
-                logger.warn(`[telegram-bot-api] ${this.id} 长轮询失败: ${err.description}`);
+                const safeDesc = sanitizeTelegramSecretText(err.description);
+                logger.warn(
+                  !this.identityReady
+                    ? `[telegram-bot-api] ${this.id} 初始连接 getMe 失败: ${safeDesc}`
+                    : `[telegram-bot-api] ${this.id} 长轮询失败: ${safeDesc}`,
+                );
               }
             } else if (!this.identityReady) {
               logger.warn(
                 `[telegram-bot-api] ${this.id} 初始连接 getMe 失败（将在后台继续重连并补齐身份）: ${sanitizeTelegramSecretText(err)}`,
               );
             } else {
+              // 普通网络/代理中断后重置 identityReady，网络恢复时可通过 ~200ms 的 getMe 立刻切回 ONLINE 而不必干等 25s getUpdates；
+              // 409/429 保持 identityReady=true，严格等 getUpdates 真正成功再翻 ONLINE，杜绝假上线震荡。
+              this.identityReady = false;
               logger.warn(`[telegram-bot-api] ${this.id} 长轮询网络异常: ${sanitizeTelegramSecretText(err)}`);
             }
-            if (this.status === Status.ONLINE || this.status === Status.CONNECT) {
+            if (isCurrent() && this.status !== Status.RECONNECT) {
               this.status = Status.RECONNECT;
             }
             notifyFirst();
@@ -1781,18 +1821,30 @@ export function createBotApiTelegramAdapterClass(
     }
 
     async connect(): Promise<void> {
-      if (this.pollController && !this.pollController.signal.aborted) {
-        this.pollController.abort(new Error('reconnect'));
-      }
+      const prevController = this.pollController;
+      const prevPoll = this.pollPromise;
       const ac = new AbortController();
       this.pollController = ac;
+      this.identityReady = false;
+      if (prevController && !prevController.signal.aborted) {
+        prevController.abort(new Error('reconnect'));
+      }
+      if (prevPoll) {
+        // 有界等待上一条轮询协程收尾，防止新旧 getUpdates 短暂重叠触发 409
+        await Promise.race([prevPoll.catch(() => {}), waitAbortable(500, ac.signal)]);
+      }
+      if (this.pollController !== ac || ac.signal.aborted) return;
+
       let resolveFirst!: () => void;
       const firstAttempt = new Promise<void>((resolve) => { resolveFirst = resolve; });
-      this.pollPromise = this.pollLoop(ac.signal, resolveFirst);
+      const currentPoll = this.pollLoop(ac.signal, resolveFirst);
+      this.pollPromise = currentPoll;
 
       // 快速路径等待首次 getMe（默认 1.5s），避免冷启动代理抖动阻塞 Cordis fiber 就绪导致挂载超时卸载；
       // 超时后绝不中断 ac.signal，由后台 pollLoop 继续完成 getMe 并自动翻为 ONLINE。
-      const waitMs = Math.max(0, Number(this.config.connectWaitMs ?? 1500));
+      const rawWait = this.config.connectWaitMs;
+      const parsedWait = rawWait === undefined ? 1500 : Number(rawWait);
+      const waitMs = Number.isFinite(parsedWait) ? Math.max(0, parsedWait) : 1500;
       if (waitMs <= 0) return;
       let timer: ReturnType<typeof setTimeout> | undefined;
       const onAbort = (): void => { resolveFirst(); };

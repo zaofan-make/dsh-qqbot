@@ -314,6 +314,20 @@ describe('Telegram Bot API (no api_id) utilities', () => {
     expect(imgHandler({ type: 'img', attrs: { src: '   ' } }, renderCtx)).toEqual([]);
     expect(dropped).toHaveLength(1);
 
+    // Empty-string fallback (src='' falls back to url, name='' falls back to title) & non-positive numeric attrs are omitted
+    resourceCalls.length = 0;
+    const fallbackNodes = imgHandler(
+      {
+        type: 'img',
+        attrs: { src: '', url: 'https://example.com/a.jpg', name: '  ', title: 'fallback.jpg', mime: '', type: 'image/jpeg', width: '', height: null, duration: -5 },
+      },
+      renderCtx,
+    ) as Array<{ ref: { kind: string; src: string; meta: unknown } }>;
+    expect(fallbackNodes).toHaveLength(1);
+    expect(resourceCalls).toEqual([
+      ['image', 'https://example.com/a.jpg', { name: 'fallback.jpg', mime: 'image/jpeg' }],
+    ]);
+
     // Full upload -> serialize -> sendPayload multipart flow
     const fetchSpy = vi.fn(async (src: string) => {
       expect(src).toBe(dataSrc);
@@ -339,13 +353,16 @@ describe('Telegram Bot API (no api_id) utilities', () => {
 
   it('connect() returns within connectWaitMs when cold-start getMe is slow and auto-recovers to ONLINE in background', async () => {
     let getMeCount = 0;
+    let releaseGetMe!: () => void;
+    const getMeGate = new Promise<void>((resolve) => { releaseGetMe = resolve; });
     const { port } = await startMockHttpApi((req, _body, res) => {
       if ((req.url || '').endsWith('/getMe')) {
         getMeCount += 1;
-        setTimeout(() => {
+        void getMeGate.then(() => {
+          if (res.writableEnded || res.destroyed) return;
           res.writeHead(200, { 'content-type': 'application/json' });
           res.end(JSON.stringify({ ok: true, result: { id: 1234567890, is_bot: true, username: 'cold_start_bot' } }));
-        }, 180);
+        });
         return;
       }
       if ((req.url || '').endsWith('/getWebhookInfo')) {
@@ -354,8 +371,8 @@ describe('Telegram Bot API (no api_id) utilities', () => {
         return;
       }
       if ((req.url || '').endsWith('/getUpdates')) {
-        // Hold long-poll open slightly so disconnect() tests aborting cleanly
         const t = setTimeout(() => {
+          if (res.writableEnded) return;
           res.writeHead(200, { 'content-type': 'application/json' });
           res.end(JSON.stringify({ ok: true, result: [] }));
         }, 500);
@@ -411,14 +428,14 @@ describe('Telegram Bot API (no api_id) utilities', () => {
       token: ['1234567890', 'FAKE_TEST_SECRET_VALUE_00001'].join(':'),
       botId: '1234567890',
       apiBase: `http://127.0.0.1:${port}`,
-      connectWaitMs: 40,
+      connectWaitMs: 30,
     });
 
     try {
-      const t0 = Date.now();
       await bot.connect();
-      // Must NOT block Cordis mount on slow getMe
-      expect(Date.now() - t0).toBeLessThan(160);
+      // Deterministic gate: connect() returned BEFORE getMe resolved (still CONNECT, not ONLINE)
+      expect(bot.status).toBe(2);
+      releaseGetMe();
 
       // Background pollLoop finishes getMe and transitions bot to ONLINE automatically
       await vi.waitFor(() => {
@@ -426,6 +443,127 @@ describe('Telegram Bot API (no api_id) utilities', () => {
         expect(bot.username).toBe('cold_start_bot');
       }, { timeout: 2000 });
       expect(getMeCount).toBe(1);
+    } finally {
+      releaseGetMe();
+      await bot.disconnect();
+      expect(bot.status).toBe(0);
+    }
+  });
+
+  it('does not flap back to ONLINE on 409 conflicts, handles 401 fast-offline, and serializes repeated connect()', async () => {
+    let mode: '409' | '401' | 'ok' = '409';
+    let getMeCount = 0;
+    let getUpdatesCount = 0;
+    const { port } = await startMockHttpApi((req, _body, res) => {
+      if ((req.url || '').endsWith('/getMe')) {
+        getMeCount += 1;
+        if (mode === '401') {
+          res.writeHead(401, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error_code: 401, description: 'Unauthorized' }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result: { id: 1234567890, is_bot: true, username: 'stable_bot' } }));
+        return;
+      }
+      if ((req.url || '').endsWith('/getWebhookInfo')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result: { url: '' } }));
+        return;
+      }
+      if ((req.url || '').endsWith('/getUpdates')) {
+        getUpdatesCount += 1;
+        if (mode === '409') {
+          res.writeHead(409, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error_code: 409, description: 'Conflict: terminated by other getUpdates' }));
+          return;
+        }
+        const t = setTimeout(() => {
+          if (res.writableEnded) return;
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, result: [] }));
+        }, 300);
+        req.on('close', () => clearTimeout(t));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    class FakeElementRegistry {
+      register() { return this; }
+      fallback() { return this; }
+    }
+    const statusHistory: number[] = [];
+    class FakeAdapter {
+      id: string;
+      platform: string;
+      selfId = '';
+      _status = 2;
+      user: unknown;
+      constructor(public ctx: unknown, public config: unknown, init: { id: string; platform: string }) {
+        this.id = init.id;
+        this.platform = init.platform;
+      }
+      get status() { return this._status; }
+      set status(v: number) {
+        if (v !== this._status) {
+          this._status = v;
+          statusHistory.push(v);
+        }
+      }
+      defineInternalRoute() {}
+      online() { this.status = 1; }
+      offline() { this.status = 0; }
+    }
+    const fakeImCore = {
+      Adapter: FakeAdapter,
+      PlatformError: class extends Error {},
+      StreamLimitError: class extends Error {},
+      Status: { OFFLINE: 0, ONLINE: 1, CONNECT: 2, DISCONNECT: 3, RECONNECT: 4 },
+      ElementRegistry: FakeElementRegistry,
+      defineMode: () => (spec: unknown) => spec,
+      coreFallbacks: {},
+      createEditDriver: () => ({}),
+      createThreadChat: () => ({}),
+      parentChatOf: (c: unknown) => c,
+      isThreadChat: () => false,
+      h: () => ({}),
+      normalize: () => [],
+      isPhrasingContainer: () => false,
+    } as unknown as LoadedImCoreModule;
+
+    const AdapterCtor = createBotApiTelegramAdapterClass(fakeImCore, {
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+      debug: vi.fn(),
+    });
+    const bot = new AdapterCtor({} as never, {
+      token: ['1234567890', 'FAKE_TEST_SECRET_VALUE_00001'].join(':'),
+      botId: '1234567890',
+      apiBase: `http://127.0.0.1:${port}`,
+      connectWaitMs: 1000,
+    });
+
+    try {
+      // 1. Online via getMe -> immediate 409 switches to RECONNECT and does NOT flap back to ONLINE
+      await bot.connect();
+      await vi.waitFor(() => expect(bot.status).toBe(4), { timeout: 2000 });
+      expect(statusHistory).toEqual([1, 4]);
+      expect(getUpdatesCount).toBeGreaterThanOrEqual(1);
+
+      // 2. Repeated connect() with 401 token invalidates immediately to OFFLINE without stale ONLINE stomp
+      mode = '401';
+      await bot.connect();
+      expect(bot.status).toBe(0);
+
+      // 3. Reconnect with valid mode recovers cleanly via fresh getMe
+      mode = 'ok';
+      const beforeMe = getMeCount;
+      await bot.connect();
+      expect(bot.status).toBe(1);
+      expect(getMeCount).toBeGreaterThan(beforeMe);
     } finally {
       await bot.disconnect();
       expect(bot.status).toBe(0);

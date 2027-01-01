@@ -688,7 +688,7 @@ export async function mountManagedTelegramBot(
   ctx: Context,
   hostCfg: TelegramHostConfig,
   logger: Logger,
-  opts?: { mountTimeoutMs?: number },
+  opts?: { mountTimeoutMs?: number; signal?: AbortSignal },
 ): Promise<ManagedTelegramBotHandle> {
   const parsedToken = parseTelegramBotToken(hostCfg.botToken);
   if (!parsedToken) {
@@ -901,8 +901,11 @@ export async function mountManagedTelegramBot(
     let forkLateCleanupTracked = false;
     let forkLateCleanupPromise: Promise<void> | undefined;
     const activeFork = (): CordisFiberLike | undefined => resolvedFork ?? rawFork;
-    const mountTimeoutMs = Math.max(500, Number(opts?.mountTimeoutMs ?? 12_000));
+    const rawMountTimeout = opts?.mountTimeoutMs;
+    const parsedMountTimeout = rawMountTimeout === undefined ? 12_000 : Number(rawMountTimeout);
+    const mountTimeoutMs = Number.isFinite(parsedMountTimeout) ? Math.max(500, parsedMountTimeout) : 12_000;
     const waitDeadline = Date.now() + mountTimeoutMs;
+    const abortSig = opts?.signal;
     const forkReady = fiberReadyThenable(rawFork);
     if (forkReady) {
       forkReadySettled = false;
@@ -932,27 +935,44 @@ export async function mountManagedTelegramBot(
       );
       forkLateCleanupPromise = readyPromise;
       let waitTimer: ReturnType<typeof setTimeout> | undefined;
+      let onAbort: (() => void) | undefined;
       try {
-        const outcome = await Promise.race([
+        const racers: Array<Promise<'settled' | 'timeout' | 'aborted'>> = [
           readyPromise.then(() => 'settled' as const),
           new Promise<'timeout'>((resolve) => {
             waitTimer = setTimeout(() => resolve('timeout'), Math.max(0, waitDeadline - Date.now()));
             waitTimer.unref?.();
           }),
-        ]);
-        // 明确区分「就绪 Promise 真正完成」与「等待超时」：超时绝不能仅凭 constructed=true 放行
-        if (outcome === 'timeout' && !forkReadySettled && !initFailed) {
+        ];
+        if (abortSig) {
+          racers.push(new Promise<'aborted'>((resolve) => {
+            if (abortSig.aborted) { resolve('aborted'); return; }
+            onAbort = () => resolve('aborted');
+            abortSig.addEventListener('abort', onAbort, { once: true });
+          }));
+        }
+        const outcome = await Promise.race(racers);
+        // 明确区分「就绪 Promise 真正完成」、「外部中止」与「等待超时」：超时/中止绝不能仅凭 constructed=true 放行
+        if (outcome === 'aborted' && !forkReadySettled && !initFailed) {
+          initFailed = true;
+          initError = new Error(`挂载官方 Telegram 适配器 ${satoriId} 已中止`);
+        } else if (outcome === 'timeout' && !forkReadySettled && !initFailed) {
           initFailed = true;
           initError = new Error(`挂载官方 Telegram 适配器 ${satoriId} 等待就绪超时`);
         }
       } finally {
         if (waitTimer) clearTimeout(waitTimer);
+        if (abortSig && onAbort) abortSig.removeEventListener('abort', onAbort);
       }
     }
     // 轮询短暂窗口等待异步 fiber 构造适配器并注册到 root.bots（保留在 satoriId 锁内防止并发双挂）
     if (!initFailed && !constructed && !hasLiveBotWithSatoriId(root, satoriId)) {
-      while (!initFailed && !constructed && !hasLiveBotWithSatoriId(root, satoriId) && !isCordisFiberDisposed(activeFork()) && Date.now() < waitDeadline) {
+      while (!initFailed && !constructed && !hasLiveBotWithSatoriId(root, satoriId) && !isCordisFiberDisposed(activeFork()) && !abortSig?.aborted && Date.now() < waitDeadline) {
         await new Promise((r) => setTimeout(r, 40));
+      }
+      if (!initFailed && abortSig?.aborted && !constructed && !hasLiveBotWithSatoriId(root, satoriId)) {
+        initFailed = true;
+        initError = new Error(`挂载官方 Telegram 适配器 ${satoriId} 已中止`);
       }
     }
     const finalizeFailedMount = async (): Promise<void> => {
