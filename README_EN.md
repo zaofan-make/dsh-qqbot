@@ -54,7 +54,7 @@ Most IM bot wrappers simply pipe chat messages into a single LLM call. `@zaofan/
 | **Resource Footprint** | Lightweight Node.js HTTP/WebSocket; runs on low-spec VPS or Android/Termux | Heavy resident client/emulator required |
 | **Platform Limits** | Explicitly respects official quotas, rate limits, and permission scopes | Unpredictable breakage on protocol updates |
 
-> **Platform limitations & optional web admin note**: Official QQ Bot APIs enforce passive-reply quotas, 2-minute recall windows for non-admin/bot-authored messages, and platform content moderation. `@zaofan/dsh-qqbot` surfaces these constraints transparently via structured fallbacks, delivery diagnostics (`ext-deliver.log`), and role-aware tool guards. Separately, the repository also retains an **opt-in legacy web group-admin helper (`qq_group_admin`)** for QQ-number lookup/management; it is disabled unless explicitly signed in via QR, in which case its session cookie is stored locally in `{dataRoot}/qun-cookie.json` and shared between the Web panel and that tool.
+> **Platform limitations & optional web admin note**: Official QQ Bot APIs enforce passive-reply quotas, 2-minute recall windows for non-admin/bot-authored messages, and platform content moderation. `@zaofan/dsh-qqbot` surfaces these constraints transparently via structured fallbacks, delivery diagnostics (`ext-deliver.log`), and role-aware tool guards. Separately, the repository retains an **opt-in legacy web group-admin helper (`qq_group_admin`)** for QQ-number lookup/management; it stays inactive unless explicitly invoked via `login` (which can authorize automatically when a local QQ desktop login session is active, or via QR scan), storing its session cookie locally in `{dataRoot}/qun-cookie.json` shared between the Web panel and that tool.
 
 ---
 
@@ -75,9 +75,9 @@ npx @deepseek-ai/dsh plugin --profile web add @zaofan/dsh-qqbot@2.1.11
 Restart `dsh web` after installing. Open **Settings → QQ Bot (`im-qqbot`)** to configure your QQ AppID/AppSecret.
 
 To attach **Feishu/Lark or Telegram** via the official DSH IM connector for the first time:
-1. Open **Accounts → Claim Official IM Bot** and click **Install Official IM Bundle** (installs the exact `@deepseek-ai/dsh-im-bundle@<host-version>` matching your `dsh` host), then restart `dsh web` and ensure the plugin is enabled.
-2. Click **Open Official IM Settings** to create/enable your Feishu/Lark or Telegram bot.
-3. Return to **Claim Official IM Bot**, rescan, and click **Claim** to give it an isolated per-chat session workspace (restart `dsh web` to activate). Full step-by-step walkthrough: [Official IM Guide (ZH)](./README.md#official-im-install).
+1. Open **Accounts & Presets (`账号与预设`) → `+` menu → Claim Official IM Bot (`认领官方 IM 机器人`)** and click **Install Official IM Bundle (`一键安装官方 IM 组件`)** (installs the exact `@deepseek-ai/dsh-im-bundle@<host-version>` matching your `dsh` host), then restart `dsh web` and ensure the plugin is enabled.
+2. Click **Open Official IM Settings (`前往官方 IM 设置页`)** to create/enable your Feishu/Lark or Telegram bot.
+3. Return to **Claim Official IM Bot (`认领官方 IM 机器人`)**, rescan, and click **Claim** to give it an isolated per-chat session workspace (restart `dsh web` to activate). Full step-by-step walkthrough: [Official IM Guide (ZH)](./README.md#official-im-install).
 
 ### Option 2: Build & Pack from Source
 

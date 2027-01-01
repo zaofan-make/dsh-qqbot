@@ -25,14 +25,22 @@ npm run prepublishOnly
 node --check settings-host.js
 node --check client/qqbot-settings.js
 
-# Run test suite (Vitest)
-npm test
+# Run the CI offline test suite (125 files, zero external dependencies)
+npx vitest run \
+  --exclude src/slim/host-tools-drift.test.ts \
+  --exclude src/features/classify-accuracy.test.ts \
+  --exclude src/features/four-source.test.ts \
+  --exclude src/session/phase1-reliability.test.ts \
+  --exclude src/session/session-manager-fork.test.ts
 
 # Run targeted test files
 npx vitest run src/group-recall-batch.test.ts src/features/ext-caps-and-interject-fixes.test.ts
+
+# Run the full local test suite (includes live-host/model/legacy-mock suites)
+npm test
 ```
 
-> **Note on local-environment tests:** Most test files (125+ suites) run completely offline with zero external dependencies. A small subset (`host-tools-drift.test.ts`, `classify-accuracy.test.ts`, `four-source.test.ts`) additionally verifies live host snapshots or local ONNX embedding models when present on the developer machine.
+> **Note on test suites:** The 125-file offline command above mirrors `.github/workflows/ci.yml` and runs with zero external dependencies. `npm test` additionally includes environment-dependent suites (`host-tools-drift.test.ts`, `classify-accuracy.test.ts`, `four-source.test.ts`) and two legacy session suites (`phase1-reliability.test.ts`, `session-manager-fork.test.ts`) currently excluded from CI.
 
 ## Pull Request Guidelines
 
