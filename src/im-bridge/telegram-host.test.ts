@@ -357,6 +357,36 @@ describe('Telegram official IM bridge adaptations', () => {
     await handle.dispose();
   });
 
+  it('mountManagedTelegramBot reads root.get("satori").bots without throwing when direct root.bots getter throws', async () => {
+    const logger = createLogger();
+    const fakeRoot = {
+      root: undefined as unknown,
+      get bots() {
+        throw new Error('cannot get property "bots" without inject');
+      },
+      get(name: string) {
+        if (name === 'satori') {
+          return { bots: [{ id: 'telegram:1234567890', platform: 'telegram', selfId: '1234567890' }] };
+        }
+        return undefined;
+      },
+    };
+    fakeRoot.root = fakeRoot;
+
+    const handle = await mountManagedTelegramBot(
+      fakeRoot as unknown as Context,
+      {
+        enabled: true,
+        botToken: ['1234567890', 'FAKE_TEST_SECRET_VALUE_00001'].join(':'),
+        mode: 'bot-api',
+      },
+      logger,
+    );
+    expect(handle.reusedExternal).toBe(true);
+    expect(handle.satoriId).toBe('telegram:1234567890');
+    await handle.dispose();
+  });
+
   it('mountCordisPlugin prefers Cordis 0.4.1+ ctx.use() and falls back to legacy ctx.plugin()', () => {
     const useFn = vi.fn(() => ({ isDisposed: false }));
     const pluginFn = vi.fn(() => ({ disposed: false }));

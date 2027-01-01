@@ -530,9 +530,11 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
   let lastStartError = '';
   // Telegram 托管接管失败（旧账号仍 lingering / 仍在摘除中）时的后台有限重试：
   // 旧连接补清完成后自动重新接管，不必等主人手动重连或重启宿主。
+  let officialStartTimer: ReturnType<typeof setTimeout> | undefined;
   let officialRetryTimer: ReturnType<typeof setTimeout> | undefined;
   let officialRetryCount = 0;
   const clearOfficialRetry = (): void => {
+    if (officialStartTimer) { clearTimeout(officialStartTimer); officialStartTimer = undefined; }
     if (officialRetryTimer) { clearTimeout(officialRetryTimer); officialRetryTimer = undefined; }
     officialRetryCount = 0;
   };
@@ -551,7 +553,7 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
   } catch { /* ignore */ }
   const scheduleOfficialRetry = (): void => {
     if (officialRetryTimer || instanceDisposed) return;
-    const retryDelays = [2000, 4000, 8000, 15000, 30000];
+    const retryDelays = [2000, 4000, 8000, 15000, 30000, 30000];
     if (officialRetryCount >= retryDelays.length) {
       logger.warn?.(`实例 ${ns}: 接管重试次数已用尽，请手动重连或重启宿主`);
       return;
@@ -570,6 +572,7 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
     try { (officialRetryTimer as unknown as { unref?: () => void }).unref?.(); } catch { /* ignore */ }
   };
   const tryStartGateway = async (): Promise<void> => {
+    if (officialStartTimer) { clearTimeout(officialStartTimer); officialStartTimer = undefined; }
     if (instanceDisposed || gatewayStarted) return;
     lastStartError = '';
     const cur = resolvedConfig as unknown as Record<string, unknown>;
@@ -621,8 +624,10 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
         gatewayStarted = false;
         lastStartError = err instanceof Error ? err.message : String(err);
         logger.warn?.(`实例 ${ns}: 官方 IM 实例启动失败: ${lastStartError}`);
-        // 旧账号卸载 lingering 或上次失败清理未收敛时接管会被拒；等后台补清完成后自动重试接管（有限次数）
-        if (/已拒绝重复挂载|仍在退出中|已中止本次重挂载|已拒绝重复|清理尚未完成|已拒绝并发重挂/.test(lastStartError)) {
+        // 冷启动时 @deepseek-ai/dsh-im-bundle（satori 服务）尚未激活、代理尚未就绪、或旧账号清理未收敛时，
+        // 自动按退避节奏重试接管；仅对确定性的配置/缺包错误跳过重试，避免重启 DSH 后停在离线态。
+        const isFatalConfigError = /Bot Token 格式无效|api_id 无效|api_hash 不能为空|代理地址|不支持的代理协议|代理端口无效|未检测到官方 Telegram 组件|未检测到宿主 @deepseek-ai\/cordis-plugin-im-core|缺少导出/.test(lastStartError);
+        if (!isFatalConfigError) {
           scheduleOfficialRetry();
         }
       }
@@ -857,6 +862,18 @@ export async function apply(ctx: Context, config: ImQQBotConfig): Promise<void> 
   //   此时已注册 settings-changed 监听：用户填好凭据保存后会自动启动网关（无需重启）。
   if (!hasCred && !isOfficialImNow()) {
     logger.info(`实例 ${ns}: 暂无凭据 —— 设置面板已就绪，填好凭据保存后会自动连接（无需重启）。`);
+    return;
+  }
+
+  if (isOfficialImNow()) {
+    // 一等官方 IM 账号（尤其是托管 Telegram 适配器）延后到 apply() 返回后挂载，
+    // 避免 @zaofan/dsh-qqbot 排在 @deepseek-ai/dsh-im-bundle 之前时阻塞 Cordis 激活导致 satori 未就绪而超时。
+    officialStartTimer = setTimeout(() => {
+      officialStartTimer = undefined;
+      if (instanceDisposed) return;
+      void runInLifecycle(tryStartGateway);
+    }, 0);
+    try { (officialStartTimer as unknown as { unref?: () => void }).unref?.(); } catch { /* ignore */ }
     return;
   }
 

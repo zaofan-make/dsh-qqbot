@@ -652,7 +652,17 @@ export async function ensureRootTelegramStore(
 
 /** 检测 `root.bots` 中是否已存在同 `satoriId` 的在线/挂起机器人（防同 Token 双连互踢） */
 function hasLiveBotWithSatoriId(root: Context, satoriId: string): boolean {
-  const bots = (root as unknown as { bots?: Array<{ id?: string; platform?: string; selfId?: string }> }).bots;
+  let bots: Array<{ id?: string; platform?: string; selfId?: string }> | undefined;
+  try {
+    const satoriSvc = (root as unknown as {
+      get?: (name: string) => { bots?: Array<{ id?: string; platform?: string; selfId?: string }> } | undefined;
+    }).get?.('satori');
+    bots = Array.isArray(satoriSvc?.bots)
+      ? satoriSvc.bots
+      : (root as unknown as { bots?: Array<{ id?: string; platform?: string; selfId?: string }> }).bots;
+  } catch {
+    return false;
+  }
   if (!Array.isArray(bots)) return false;
   const want = satoriId.trim().toLowerCase();
   return bots.some((b) => {
@@ -678,6 +688,7 @@ export async function mountManagedTelegramBot(
   ctx: Context,
   hostCfg: TelegramHostConfig,
   logger: Logger,
+  opts?: { mountTimeoutMs?: number },
 ): Promise<ManagedTelegramBotHandle> {
   const parsedToken = parseTelegramBotToken(hostCfg.botToken);
   if (!parsedToken) {
@@ -890,7 +901,8 @@ export async function mountManagedTelegramBot(
     let forkLateCleanupTracked = false;
     let forkLateCleanupPromise: Promise<void> | undefined;
     const activeFork = (): CordisFiberLike | undefined => resolvedFork ?? rawFork;
-    const waitDeadline = Date.now() + 5000;
+    const mountTimeoutMs = Math.max(500, Number(opts?.mountTimeoutMs ?? 12_000));
+    const waitDeadline = Date.now() + mountTimeoutMs;
     const forkReady = fiberReadyThenable(rawFork);
     if (forkReady) {
       forkReadySettled = false;
