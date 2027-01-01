@@ -10,7 +10,7 @@
 
 An actively maintained **multi-platform IM gateway, session orchestrator, and extensible bot runtime plugin** for [DeepSeek Harness (`dsh`)](https://github.com/deepseek-ai/deepseek-harness), connecting bots via **official Bot APIs** (Tencent QQ Official Bot Open Platform API + DSH Official IM Connector for **Feishu / Lark** and **Telegram**).
 
-> **Independent Maintenance Note:** Originally forked from `tencent-connect/dsh-qqbot`, `@zaofan/dsh-qqbot` has been independently developed and released through **v2.1.11** (180+ PRs, 130+ Vitest test files, and standalone npm distribution). Install `@zaofan/dsh-qqbot` directly — upgrading the upstream package will overwrite these features.
+> **Independent Maintenance Note:** Originally forked from `tencent-connect/dsh-qqbot`, `@zaofan/dsh-qqbot` has been independently developed and released through **v2.1.12** (190+ PRs, 130+ Vitest test files, and standalone npm distribution). Install `@zaofan/dsh-qqbot` directly — upgrading the upstream package will overwrite these features.
 
 ---
 
@@ -66,10 +66,10 @@ Most IM bot wrappers simply pipe chat messages into a single LLM call. `@zaofan/
 
 ```bash
 # Pin the latest exact version to bypass pnpm's minimumReleaseAge window
-dsh plugin --profile web add @zaofan/dsh-qqbot@2.1.11
+dsh plugin --profile web add @zaofan/dsh-qqbot@2.1.12
 
 # Or via npx if `dsh` is not in PATH
-npx @deepseek-ai/dsh plugin --profile web add @zaofan/dsh-qqbot@2.1.11
+npx @deepseek-ai/dsh plugin --profile web add @zaofan/dsh-qqbot@2.1.12
 ```
 
 Restart `dsh web` after installing. Open **Settings → QQ Bot (`im-qqbot`)** to configure your QQ AppID/AppSecret.
