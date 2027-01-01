@@ -34,7 +34,7 @@ npm test                                    # Run full Vitest suite
 
 ## Engineering Invariants
 
-1. **Never commit `dist/` in feature PRs** — `dist/` is built during `prepublishOnly` / CI.
+1. **Keep `dist/` out of feature PR diffs** — although legacy `dist/` files remain tracked in git history, feature/doc PRs should only touch source/test/doc files; CI and `prepublishOnly` build and validate `dist/` cleanly via `npm run prepublishOnly`.
 2. **Never commit secrets or real user IDs** — use synthetic placeholders in all tests and fixtures.
 3. **Preserve strict fail-closed security boundaries** — role checks on group moderation/recall, path-traversal guards on file/history routes, `markdownImagesToPlainPlaceholder` path sanitization on plain-text outbound, and no blind retries on `isUncertainNetworkError`.
 4. **Keep `settings-host.js` and `client/qqbot-settings.js` syntax-clean** — run `node --check` on both after any edit.

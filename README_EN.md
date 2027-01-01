@@ -24,7 +24,7 @@ Most IM bot wrappers simply pipe chat messages into a single LLM call. `@zaofan/
 - **Multi-bot & multi-instance support**: Run multiple independent bots/personas in one host with isolated credentials, data directories, stickers, schedules, and multi-bot attribution (preventing echo loops and cross-bot slash command collisions).
 
 ### 2. Delivery Reliability, Rate Limiting & Quota Protection
-- **Two-phase delivery journal (`src/session/delivery-journal.ts`)**: Persists inbound delivery intent before dispatch and reconciles on restart, preventing lost messages and duplicate replays.
+- **Two-phase delivery journal (`src/session/delivery-journal.ts`)**: Persists inbound delivery intent before dispatch and reconciles recent pending entries on restart (default 2-minute replay window so stale messages are discarded rather than replayed unexpectedly; disk write failures degrade gracefully without blocking live dispatch).
 - **Adaptive outbound & quota fallback**: Automatically prefers passive reply anchors (`msg_id` / `event_id`), degrades cleanly to proactive or `is_wakeup` channels on quota rejection, blocks retries on uncertain network errors to prevent duplicates, and chunks long Markdown replies safely around code blocks and tables.
 - **Role-aware group moderation**: Uses official QQ Bot moderation APIs (`mute`, `recall`, `removeMembers`, join-request approval) with strict admin vs. member time-window enforcement and fail-closed verification against local history.
 
@@ -50,11 +50,11 @@ Most IM bot wrappers simply pipe chat messages into a single LLM call. `@zaofan/
 | Aspect | `@zaofan/dsh-qqbot` (Official Bot API) | Unofficial Protocol Bridges |
 |---|---|---|
 | **Authentication** | Official `AppID` / `AppSecret` (or official DSH IM connector) | Personal account QR login & keep-alive |
-| **Compliance & Account Safety** | Uses documented official endpoints only; never touches personal accounts | Violates platform ToS; risk of account bans |
+| **Compliance & Account Safety** | Core messaging, cards, moderation, and official kick/mute/recall use documented official Bot APIs only | Violates platform ToS; risk of account bans |
 | **Resource Footprint** | Lightweight Node.js HTTP/WebSocket; runs on low-spec VPS or Android/Termux | Heavy resident client/emulator required |
 | **Platform Limits** | Explicitly respects official quotas, rate limits, and permission scopes | Unpredictable breakage on protocol updates |
 
-> **Platform limitations & transparency**: Official QQ Bot APIs enforce passive-reply quotas, 2-minute recall windows for non-admin/bot-authored messages, and platform content moderation. `@zaofan/dsh-qqbot` surfaces these constraints transparently via structured fallbacks, delivery diagnostics (`ext-deliver.log`), and role-aware tool guards rather than attempting to bypass platform restrictions.
+> **Platform limitations & optional web admin note**: Official QQ Bot APIs enforce passive-reply quotas, 2-minute recall windows for non-admin/bot-authored messages, and platform content moderation. `@zaofan/dsh-qqbot` surfaces these constraints transparently via structured fallbacks, delivery diagnostics (`ext-deliver.log`), and role-aware tool guards. Separately, the repository also retains an **opt-in legacy web group-admin helper (`qq_group_admin`)** for QQ-number lookup/management; it is disabled unless explicitly signed in via QR, in which case its session cookie is stored locally in `{dataRoot}/qun-cookie.json` and shared between the Web panel and that tool.
 
 ---
 
@@ -72,7 +72,12 @@ dsh plugin --profile web add @zaofan/dsh-qqbot@2.1.11
 npx @deepseek-ai/dsh plugin --profile web add @zaofan/dsh-qqbot@2.1.11
 ```
 
-Restart `dsh web` after installing. Open **Settings → QQ Bot (`im-qqbot`)** to configure your QQ AppID/AppSecret or click **Accounts → Claim Official IM Bot** to attach Feishu/Lark or Telegram bots from `@deepseek-ai/dsh-im-bundle`.
+Restart `dsh web` after installing. Open **Settings → QQ Bot (`im-qqbot`)** to configure your QQ AppID/AppSecret.
+
+To attach **Feishu/Lark or Telegram** via the official DSH IM connector for the first time:
+1. Open **Accounts → Claim Official IM Bot** and click **Install Official IM Bundle** (installs the exact `@deepseek-ai/dsh-im-bundle@<host-version>` matching your `dsh` host), then restart `dsh web` and ensure the plugin is enabled.
+2. Click **Open Official IM Settings** to create/enable your Feishu/Lark or Telegram bot.
+3. Return to **Claim Official IM Bot**, rescan, and click **Claim** to give it an isolated per-chat session workspace (restart `dsh web` to activate). Full step-by-step walkthrough: [Official IM Guide (ZH)](./README.md#official-im-install).
 
 ### Option 2: Build & Pack from Source
 

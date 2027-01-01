@@ -4,7 +4,7 @@ Thank you for your interest in contributing! Bug reports, regression tests, docu
 
 ## Prerequisites
 
-- **Node.js** `>= 20` (tested on Node 22+)
+- **Node.js** `^20.19.0 || >= 22.12.0` (matches Vite 8 / Vitest 4 toolchain requirements; CI runs on Node 22)
 - **pnpm** `>= 9` (`lockfileVersion: 9.0`)
 
 ## Local Setup
