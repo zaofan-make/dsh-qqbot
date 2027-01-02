@@ -86,4 +86,11 @@ describe('stripOutboundArtifacts — 开关与边界', () => {
     const s = '  前后都有空格  ';
     expect(stripOutboundArtifacts(s, ON)).toBe(s);
   });
+
+  it('无条件剥离 DeepSeek 反引号思考块与 XML 思考块（即使两个开关都关）', () => {
+    expect(stripOutboundArtifacts('`think`内部推理内容`/think`\n正式回答', undefined)).toBe('正式回答');
+    expect(stripOutboundArtifacts('<think>思考步骤</think>\n你好', {})).toBe('你好');
+    expect(stripOutboundArtifacts('前半<thinking>草稿</thinking>后半', undefined)).toBe('前半后半');
+    expect(stripOutboundArtifacts('`think`纯思考`/think`', undefined)).toBe('');
+  });
 });

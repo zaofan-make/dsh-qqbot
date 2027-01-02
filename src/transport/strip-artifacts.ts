@@ -36,6 +36,17 @@ const TIME_HEAD_WHOLE_LINE_RE = /^[ \t]*(?:\[\d{4}-\d{2}-\d{2}[^\]\n]{0,16}?\d{1
 /** 表情占位符：`【表情: 微笑】` / `【表情：狂笑】` */
 const FACE_PLACEHOLDER_RE = /【表情[:：]\s*[^】]{1,24}】/g;
 
+/**
+ * 内部思考/推理泄漏块（无条件剥离，仅匹配成对完整块避免误伤正常提及）：
+ * - DeepSeek 反引号思考块：`` `think`...`/think` ``
+ * - XML 思考块：`<think>...</think>` / `<thinking>...</thinking>`
+ */
+const LEAKED_THINK_BLOCKS: readonly RegExp[] = [
+  /`think`[\s\S]*?`\/think`/gi,
+  /<think\b[^>]*>[\s\S]*?<\/think>/gi,
+  /<thinking\b[^>]*>[\s\S]*?<\/thinking>/gi,
+];
+
 export interface StripArtifactsConfig {
   stripTimeHead?: boolean;
   stripFacePlaceholder?: boolean;
@@ -53,6 +64,11 @@ export interface StripArtifactsConfig {
 export function stripOutboundArtifacts(text: string, cfg: StripArtifactsConfig | undefined): string {
   let out = String(text ?? '');
   if (!out) return out;
+
+  // 始终剥离成对泄漏的内部思考标签（DeepSeek 反引号 `think`...`/think` 及 <think>/<thinking>）
+  for (const re of LEAKED_THINK_BLOCKS) {
+    out = out.replace(re, '');
+  }
 
   if (cfg?.stripTimeHead === true) {
     // 顺序要紧：先吃"独占一行"的（连换行），再去掉"行首但后面还有正文"的。

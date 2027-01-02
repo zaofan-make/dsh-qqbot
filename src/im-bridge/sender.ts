@@ -13,6 +13,7 @@
  * - 流式发送自动包裹 `<markdown>` 元素并在 `close` 失败时兜底回退静态发送。
  */
 import { randomBytes } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { basename, extname, resolve as resolvePath } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -163,6 +164,35 @@ export async function toOfficialDataUrl(localPath: string): Promise<string | und
   } catch {
     return undefined;
   }
+}
+
+/**
+ * 官方 IM 通道（飞书 Card 2.0 / Telegram sendPhoto+caption 等）原生支持 Markdown 图文混排：
+ * `im-markdown` 会把 `![alt](src)` 转为标准 Satori `<img src="...">` 并由平台适配器自动上传。
+ * 但 `im-core` 资源解析器只认 `file://` / `http(s)://` / `data:`，不认 Windows 裸盘符 `D:\...`；
+ * 这里把 Markdown 中真实存在的本地绝对路径规范写为 `file://` URL，开箱即享图文同发。
+ */
+const OFFICIAL_MD_IMG_RE = /!\[((?:\\.|[^\\\[\]]|\[(?:\\.|[^\\\[\]])*\])*)\]\(\s*(?:<([^>\n]+)>|((?:[^()\s"\n<>]|\([^()"\n]*\))+(?:[ \t\u00a0]+(?:[^()\s"\n<>]|\([^()"\n]*\))+)*))([ \t]+"[^"\n]*")?\s*\)/g;
+
+export function rewriteLocalMarkdownImagesToFileUrls(
+  text: string,
+  fileExists: (p: string) => boolean = existsSync,
+): string {
+  const src = String(text ?? '');
+  if (!src || src.indexOf('![') < 0) return src;
+  return src.replace(OFFICIAL_MD_IMG_RE, (full, alt: string, angleSrc?: string, bareSrc?: string, title?: string) => {
+    const rawTarget = String(angleSrc ?? bareSrc ?? '').trim();
+    if (!rawTarget || /^(https?:|file:|data:|qqbot-media:)/i.test(rawTarget)) return full;
+    if (!/^(?:[A-Za-z]:[\\/]|\/)/.test(rawTarget)) return full;
+    try {
+      const abs = resolvePath(rawTarget);
+      if (!fileExists(abs)) return full;
+      const href = pathToFileURL(abs).href;
+      return `![${alt}](${href}${title ?? ''})`;
+    } catch {
+      return full;
+    }
+  });
 }
 
 /** 构造平台无关 Satori 媒体 `<message>` 元素（普通对象，原生通过 `@deepseek-ai/satori-element` `isElement` 校验） */
@@ -766,7 +796,7 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
   };
 
   const sendMarkdown = async (target: ReplyTarget, content: string): Promise<unknown> => {
-    const text = String(content ?? '');
+    const text = rewriteLocalMarkdownImagesToFileUrls(String(content ?? ''));
     if (!text.trim()) return undefined;
     const track = startTurnTrack(target);
     const { chatKey, chatType, sendOpts, channelId, implicitQuoteCandidate } = resolveSendTarget(target);
@@ -802,7 +832,7 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
     keyboard: unknown,
     signal?: AbortSignal,
   ): Promise<unknown> => {
-    const text = String(content ?? '');
+    const text = rewriteLocalMarkdownImagesToFileUrls(String(content ?? ''));
     const track = startTurnTrack(target);
     const { chatKey, chatType, sendOpts, channelId, implicitQuoteCandidate } = resolveSendTarget(target);
     const chan = channelInfo(chatKey);

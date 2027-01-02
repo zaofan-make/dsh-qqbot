@@ -71,6 +71,10 @@ import { registerMemStats } from '../features/mem-stats.js';
 import { imagePathCacheSize } from '../features/image-path-cache.js';
 import { buildCommandList } from '../commands/index.js';
 import { SettingsReader } from '../model/settings-reader.js';
+import { PersistentIngressDedupe, ingressDedupePath } from './ingress-dedupe.js';
+import { PassiveMsgIdGuard } from '../transport/passive-msgid.js';
+import { PersistentRefIndexStore, refIndexStorePath } from '../features/ref-index-store.js';
+import { validateRemoteMediaUrl } from '../util/ssrf-guard.js';
 
 /** 从 interaction 事件推出"回复目标"(回执发到按钮所在群/私聊)。scope 由事件 chat_type/scene 推断 */
 function replyTargetOfInteraction(
@@ -306,6 +310,16 @@ export async function bootstrapGateway(
   //   而热重建只调最后保存的那个函数 ⇒ debounce 的 INJECTORS / 窗口 timer 永远清不掉。
   // 本实例出站消息 ID 追踪器：供中间件精准过滤自身回声，同时不误伤同群其他机器人
   const selfEcho = createSelfEchoTracker(200);
+  // 跨重启 24h 入站去重 + 被动 msg_id 60 分钟守卫/拉黑/智能借用 + 持久化引用索引（ext_info.ref_idx）
+  const drPath = dataRootOf(config);
+  const ingressDedupe = new PersistentIngressDedupe({ filePath: ingressDedupePath(drPath) });
+  const passiveGuard = new PassiveMsgIdGuard();
+  const refIndexStore = new PersistentRefIndexStore({ filePath: refIndexStorePath(drPath) });
+  trackListener(() => {
+    ingressDedupe.dispose();
+    refIndexStore.dispose();
+    passiveGuard.clear();
+  });
   const mwHandle = await setupMiddlewares(
     bot,
     config,
@@ -316,6 +330,7 @@ export async function bootstrapGateway(
       trackListener(fn);
     },
     (msgId) => selfEcho.has(msgId),
+    { ingressDedupe, passiveGuard, refIndexStore },
   );
   // 2026-10-20: 消息历史台账（落盘、按会话一个文件）
   initMsgHistory(dataRootOf(config));
@@ -546,7 +561,19 @@ export async function bootstrapGateway(
     id: string | undefined,
     text?: string,
     kind?: 'text' | 'image' | 'voice' | 'video' | 'file',
+    resp?: unknown,
   ): void => {
+    if (resp) {
+      try {
+        refIndexStore.recordOutgoing({
+          resp,
+          content: text,
+          scope: String(target.scope ?? 'group'),
+          targetId: String(target.targetId ?? ''),
+          botAppId: config.appId,
+        });
+      } catch { /* 引用索引落盘失败不影响发送 */ }
+    }
     if (!id) return;
     selfEcho.remember(id);
     const k = keyOf(target);
@@ -717,7 +744,9 @@ export async function bootstrapGateway(
   };
 
   const sender: QQBotSender = {
-    sendMarkdown: async (target, content) => {
+    sendMarkdown: async (rawTarget, content) => {
+      // 统一经过被动 msg_id 守卫：已拉黑或超 60 分钟的死锚点剥离；纯主动无锚点时智能借用 60 分钟内最新有效入站 msg_id
+      const target = passiveGuard.resolveTarget(rawTarget, { allowBorrow: true });
       // ★ 2026-12-06（审计 1.3）：`rawText` 必须提到 try 外面 —— catch 里的整条降级链
       //   （转主动 / 被动纯文本 / 主动纯文本）都要用**本地图已重写**的版本。
       let rawText = String(content || '');
@@ -753,7 +782,7 @@ export async function bootstrapGateway(
             : { target, msgType: 0 as const, content: markdownImagesToPlainPlaceholder(rawText), messageReference: { message_id: refId } };
           try {
             const resp = (await bot.send(refBody as never)) as { id?: string } | undefined;
-            pushSent(target, resp?.id, rawText);
+            pushSent(target, resp?.id, rawText, 'text', resp);
             return resp;
           } catch (refErr) {
             logger.warn(`引用消息发送失败, 降级为普通发送: ${refErr instanceof Error ? refErr.message : String(refErr)}`);
@@ -764,14 +793,14 @@ export async function bootstrapGateway(
         if (!hasMarkdownSyntax(rawText)) {
           // ★ 图片一律折成占位（见 markdownImagesToPlainPlaceholder 注释）：这是"上传失败后路径漏进群"的主出口
           const respT = (await bot.sendText(target, markdownImagesToPlainPlaceholder(rawText))) as { id?: string } | undefined;
-          pushSent(target, respT?.id, rawText);
+          pushSent(target, respT?.id, rawText, 'text', respT);
           return respT;
         }
         // ★ 2026-12-06（审查 M1b）：md 出口也要剥**残余的** `[MEDIA:image|路径]` ——
         //   同一段里只要还有别的 markdown 语法就会走这条路，裸标记会被卡片当字面量显示出来。
         //   只剥标记、**不动** `![说明](qqbot-media://…)`（那是上传成功的、要真显示成图）。
         const resp = (await bot.sendMarkdown(target, stripMediaImageMarkers(rawText))) as { id?: string } | undefined;
-        pushSent(target, resp?.id, rawText);
+        pushSent(target, resp?.id, rawText, 'text', resp);
         return resp;
       } catch (err) {
         const firstErr = err instanceof Error ? err.message : String(err);
@@ -782,7 +811,8 @@ export async function bootstrapGateway(
           `[${new Date().toISOString()}] sendMarkdown 失败: scope=${target.scope} target=${String(target.targetId ?? '').slice(0, 12)}… msgId=${target.msgId ? `…${String(target.msgId).slice(-8)}` : '(无)'} eventId=${target.eventId ? `…${String(target.eventId).slice(-8)}` : '(无)'} err=${firstErr}`,
         );
 
-        // ── ① 被动回复锚点(msgId / eventId) 被拒 → 去掉锚点转主动重试 ────────
+        // ── ① 被动回复锚点(msgId / eventId) 被拒 → 标记死锚点拉黑并去掉锚点转主动重试 ────────
+        passiveGuard.noteSendError(target.msgId, err);
         maybeDowngradeAutoHighQuota(target, firstErr);
         let plainTarget: typeof target = target;
         if (target.msgId || target.eventId) {
@@ -794,7 +824,7 @@ export async function bootstrapGateway(
             try {
               const act = { scope: target.scope, targetId: target.targetId } as typeof target;
               const r0 = (await bot.sendMarkdown(act, stripMediaImageMarkers(rawText))) as { id?: string } | undefined;
-              pushSent(act, r0?.id, rawText);
+              pushSent(act, r0?.id, rawText, 'text', r0);
               logger.warn(`被动回复被拒(锚点失效) → 已去掉锚点转主动发送成功: ${firstErr}`);
               diagWrite('qqbot-send-diag', `[${new Date().toISOString()}] 已降级为主动发送成功 target=${String(target.targetId ?? '').slice(0, 12)}…`);
               return r0;
@@ -807,7 +837,7 @@ export async function bootstrapGateway(
                 const passivePlain = toPlainText(markdownImagesToPlainPlaceholder(rawText));
                 if (passivePlain) {
                   const rp = (await bot.sendText(target, passivePlain)) as { id?: string } | undefined;
-                  pushSent(target, rp?.id, rawText);
+                  pushSent(target, rp?.id, rawText, 'text', rp);
                   logger.warn(`markdown 双通道被拒 → 已用被动纯文本发送成功: ${firstErr}`);
                   diagWrite('qqbot-send-diag', `[${new Date().toISOString()}] 被动纯文本兜底成功 target=${String(target.targetId ?? '').slice(0, 12)}…`);
                   return rp;
@@ -828,14 +858,14 @@ export async function bootstrapGateway(
           if (plain) {
             try {
               const r2 = (await bot.sendText(plainTarget, plain)) as { id?: string } | undefined;
-              pushSent(plainTarget, r2?.id, rawText);
+              pushSent(plainTarget, r2?.id, rawText, 'text', r2);
               logger.warn(`主动推送 markdown 被拒, 已降级纯文本发送: ${firstErr}`);
               return r2;
             } catch (err2) {
               if (plainTarget.scope === 'c2c') {
                 try {
                   const r3 = (await bot.sendWakeup(plainTarget, plain)) as { id?: string } | undefined;
-                  pushSent(plainTarget, r3?.id, rawText);
+                  pushSent(plainTarget, r3?.id, rawText, 'text', r3);
                   logger.warn(`主动纯文本被拒, 已降级 is_wakeup 召回通道: ${err2 instanceof Error ? err2.message : String(err2)}`);
                   return r3;
                 } catch (err3) {
@@ -852,14 +882,15 @@ export async function bootstrapGateway(
       }
     },
     // 纯文本发送通道（不解析 Markdown、不触发本地图片上传，但统一脱敏本地图片路径，保留主动 c2c sendWakeup 降级且不确定网络错不补发）
-    sendText: async (target, content) => {
+    sendText: async (rawTarget, content) => {
+      const target = passiveGuard.resolveTarget(rawTarget, { allowBorrow: true });
       const rawText = String(content ?? '');
       const safeText = markdownImagesToPlainPlaceholder(rawText);
       const tryC2cWakeup = async (actTarget: typeof target, prevErr: unknown) => {
         if (actTarget.scope !== 'c2c' || isUncertainNetworkError(prevErr)) throw prevErr;
         try {
           const rw = (await bot.sendWakeup(actTarget, safeText)) as { id?: string } | undefined;
-          pushSent(actTarget, rw?.id, safeText);
+          pushSent(actTarget, rw?.id, safeText, 'text', rw);
           logger.warn(`纯文本主动发送被拒, 已降级 is_wakeup 召回通道: ${prevErr instanceof Error ? prevErr.message : String(prevErr)}`);
           return rw;
         } catch (errW) {
@@ -869,16 +900,17 @@ export async function bootstrapGateway(
       };
       try {
         const resp = (await bot.sendText(target, safeText)) as { id?: string } | undefined;
-        pushSent(target, resp?.id, safeText);
+        pushSent(target, resp?.id, safeText, 'text', resp);
         return resp;
       } catch (err) {
         if (isUncertainNetworkError(err)) throw err;
+        passiveGuard.noteSendError(target.msgId, err);
         maybeDowngradeAutoHighQuota(target, err instanceof Error ? err.message : String(err));
         if (target.msgId || target.eventId) {
           const { msgId: _m, eventId: _e, ...proactive } = target;
           try {
             const resp2 = (await bot.sendText(proactive, safeText)) as { id?: string } | undefined;
-            pushSent(proactive, resp2?.id, safeText);
+            pushSent(proactive, resp2?.id, safeText, 'text', resp2);
             return resp2;
           } catch (err2) {
             return await tryC2cWakeup(proactive, err2);
@@ -894,7 +926,7 @@ export async function bootstrapGateway(
     //   正解：走 extra 透传（SDK 里 ）。
     sendTuwenCard: async (target, card) => {
       const resp = (await bot.send({ target, msgType: 8, extra: { card } } as never)) as { id?: string } | undefined;
-      pushSent(target, resp?.id);
+      pushSent(target, resp?.id, undefined, 'text', resp);
       return resp;
     },
     sendMarkdownWithKeyboard: async (target, content, keyboard) => {
@@ -903,10 +935,11 @@ export async function bootstrapGateway(
       const resp = (await bot.send(
         { target, msgType: 2, markdown: { content }, keyboard: keyboard as never },
       )) as { id?: string } | undefined;
-      pushSent(target, resp?.id);
+      pushSent(target, resp?.id, content, 'text', resp);
       return resp;
     },
-    sendDecorated: async (target, content, decorations, signal) => {
+    sendDecorated: async (rawTarget, content, decorations, signal) => {
+      const target = passiveGuard.resolveTarget(rawTarget, { allowBorrow: true });
       // ★ 2026-12-19：一等公民出站装饰发送（keyboard + suggest_prompt）。
       //   · 复用 rewriteLocalMarkdownImages() 预处理扩展 rewrite() 新增的本地 Markdown 图片；
       //   · suggest_prompt 仅单聊(c2c)有效并防呆归一化（≤3 条、≤20 码点、非空去重）；群聊自动剥离；
@@ -974,7 +1007,7 @@ export async function bootstrapGateway(
               ...(messageReference && tg === target ? { messageReference } : {}),
             };
         const resp = (await bot.send(body as never)) as { id?: string } | undefined;
-        pushSent(tg, resp?.id, rawText);
+        pushSent(tg, resp?.id, rawText, 'text', resp);
         return resp;
       };
 
@@ -986,6 +1019,7 @@ export async function bootstrapGateway(
         if (isUncertainNetworkError(err1)) throw err1;
         if (signal?.aborted) return undefined;
         const firstErr = err1 instanceof Error ? err1.message : String(err1);
+        passiveGuard.noteSendError(target.msgId, err1);
         maybeDowngradeAutoHighQuota(target, firstErr);
         logger.warn(`带装饰出站失败(${wantMd ? 'md' : 'text'}): ${firstErr}`);
         diagWrite(
@@ -1074,12 +1108,17 @@ export async function bootstrapGateway(
           const out = await session.complete();
           capture(out);
           // ★ 只登记一次；没有 id 就当没发过（不改动栈）
-          if (streamMsgId) pushSent(target, streamMsgId, '');
+          if (streamMsgId) pushSent(target, streamMsgId, '', 'text', out);
           return out;
         },
       };
     },
-    sendMedia: async (target, kind, source) => {
+    sendMedia: async (rawTarget, kind, source) => {
+      // ── 远程 URL SSRF 安全校验（阻止模型输出的内网/元数据链接触达本机服务） ──
+      if (source.url) {
+        await validateRemoteMediaUrl(source.url);
+      }
+      const target = passiveGuard.resolveTarget(rawTarget, { allowBorrow: true });
       // ── P1 表情包闸门(唯一咽喉, [MEDIA]标记 与 send_media 工具都汇于此) ──
       // 只对"库内图片的主动发送"生效; URL/非库路径/语音视频文件放行。
       let gateHit = false;
@@ -1108,46 +1147,79 @@ export async function bootstrapGateway(
        *   扩展的 `caps.image/voice/video/file/media` 全汇到这里 ⇒ 在这里补一次降级，全覆盖。
        */
       let usedTarget = target;
+      let sentKind: 'image' | 'video' | 'voice' | 'file' = kind;
       const doSend = (t: typeof target) => {
         if (kind === 'image') return bot.sendImage(t, srcOpt);
         if (kind === 'video') return bot.sendVideo(t, srcOpt);
         if (kind === 'voice') return bot.sendVoice(t, srcOpt);
         return bot.sendFile(t, srcOpt, fileName ? { fileName } : undefined);
       };
+      const tryVoiceToFileFallback = async (fallbackTarget: typeof target, voiceErr: unknown) => {
+        if (kind !== 'voice' || isUncertainNetworkError(voiceErr)) return undefined;
+        const fallbackName = fileName
+          || (source.localPath ? basename(source.localPath.replace(/\\/g, '/')) : undefined)
+          || 'voice-audio.mp3';
+        logger.warn?.(`语音发送失败 → 自动降级为文件发送 (${fallbackName}): ${voiceErr instanceof Error ? voiceErr.message : String(voiceErr)}`);
+        const fileResp = await bot.sendFile(fallbackTarget, srcOpt, { fileName: fallbackName });
+        usedTarget = fallbackTarget;
+        sentKind = 'file';
+        diagWrite('qqbot-send-diag', `[${new Date().toISOString()}] sendMedia(voice) 降级 sendFile 成功 target=${String(fallbackTarget.targetId ?? '').slice(0, 12)}… file=${fallbackName}`);
+        return fileResp;
+      };
       let out: { message?: { id?: string } } | undefined;
       try {
         out = await doSend(target);
       } catch (err) {
         const firstErr = err instanceof Error ? err.message : String(err);
-        // 表情包闸门是"我们自己不放"，重试没意义
-        if (err instanceof StickerGateDenied) throw err;
+        // 表情包闸门是"我们自己不放"，不确定网络错误禁重试防双发
+        if (err instanceof StickerGateDenied || isUncertainNetworkError(err)) throw err;
+        passiveGuard.noteSendError(target.msgId, err);
         maybeDowngradeAutoHighQuota(target, firstErr);
         // ★ 2026-12-08（CodeRabbit Outside diff）：**两种锚点都不存在**才算"本来就是主动"。
         //   交互回执（提问卡/扩展按钮）只有 `eventId`：被平台拒了也得走去锚点重试那条路，
         //   否则这里直接 throw —— 回执永远送不到，而且宿主侧只留一行"主动失败"，看不出来。
         if (!target.msgId && !target.eventId) {
-          // 本来就是主动：失败必须留痕（原来这里直接抛，宿主零痕迹）
-          logger.warn?.(`媒体(主动)发送失败 kind=${kind}: ${firstErr}`);
-          diagWrite('qqbot-send-diag', `[${new Date().toISOString()}] sendMedia(${kind}) 主动失败 target=${String(target.targetId ?? '').slice(0, 12)}… err=${firstErr}`);
-          throw err;
-        }
-        const act = { scope: target.scope, targetId: target.targetId } as typeof target;
-        logger.warn?.(`媒体被动发送失败 → 去掉锚点转主动重试: ${firstErr}`);
-        try {
-          out = await doSend(act);
-          usedTarget = act;
-          diagWrite('qqbot-send-diag', `[${new Date().toISOString()}] sendMedia(${kind}) 被动失败→转主动成功 target=${String(target.targetId ?? '').slice(0, 12)}…`);
-        } catch (err2) {
-          // ★ 2026-11-07（另一个窗口实测挖到）：这第二跳原来**没有 try/catch** ——
-          //   主动也失败时异常直接往上抛，没 warn、没 diag，扩展只拿到一个 false，宿主零痕迹。
-          const secondErr = err2 instanceof Error ? err2.message : String(err2);
-          logger.error?.(`媒体被动+主动都失败 kind=${kind}: 被动=${firstErr} / 主动=${secondErr}`);
-          diagWrite('qqbot-send-diag', `[${new Date().toISOString()}] sendMedia(${kind}) 被动+主动都失败 target=${String(target.targetId ?? '').slice(0, 12)}… 被动err=${firstErr} | 主动err=${secondErr}`);
-          throw err2;
+          // 语音主动失败 → 尝试降级发文件（格式/时长超限时仍可送达音频）
+          try {
+            const fb = await tryVoiceToFileFallback(target, err);
+            if (fb !== undefined) out = fb;
+          } catch (fbErr) {
+            logger.warn?.(`语音降级文件发送也失败: ${fbErr instanceof Error ? fbErr.message : String(fbErr)}`);
+          }
+          if (!out) {
+            // 本来就是主动：失败必须留痕（原来这里直接抛，宿主零痕迹）
+            logger.warn?.(`媒体(主动)发送失败 kind=${kind}: ${firstErr}`);
+            diagWrite('qqbot-send-diag', `[${new Date().toISOString()}] sendMedia(${kind}) 主动失败 target=${String(target.targetId ?? '').slice(0, 12)}… err=${firstErr}`);
+            throw err;
+          }
+        } else {
+          const act = { scope: target.scope, targetId: target.targetId } as typeof target;
+          logger.warn?.(`媒体被动发送失败 → 去掉锚点转主动重试: ${firstErr}`);
+          try {
+            out = await doSend(act);
+            usedTarget = act;
+            diagWrite('qqbot-send-diag', `[${new Date().toISOString()}] sendMedia(${kind}) 被动失败→转主动成功 target=${String(target.targetId ?? '').slice(0, 12)}…`);
+          } catch (err2) {
+            // 语音主动重试仍失败 → 兜底降级发文件
+            try {
+              const fb = await tryVoiceToFileFallback(act, err2);
+              if (fb !== undefined) out = fb;
+            } catch (fbErr) {
+              logger.warn?.(`语音被动+主动后降级文件仍失败: ${fbErr instanceof Error ? fbErr.message : String(fbErr)}`);
+            }
+            if (!out) {
+              // ★ 2026-11-07（另一个窗口实测挖到）：这第二跳原来**没有 try/catch** ——
+              //   主动也失败时异常直接往上抛，没 warn、没 diag，扩展只拿到一个 false，宿主零痕迹。
+              const secondErr = err2 instanceof Error ? err2.message : String(err2);
+              logger.error?.(`媒体被动+主动都失败 kind=${kind}: 被动=${firstErr} / 主动=${secondErr}`);
+              diagWrite('qqbot-send-diag', `[${new Date().toISOString()}] sendMedia(${kind}) 被动+主动都失败 target=${String(target.targetId ?? '').slice(0, 12)}… 被动err=${firstErr} | 主动err=${secondErr}`);
+              throw err2;
+            }
+          }
         }
       }
       const id = out?.message?.id;
-      pushSent(usedTarget, id);
+      pushSent(usedTarget, id, undefined, sentKind, out);
       // 发送成功后才记录(失败不占预算/去重); 库内图且群内才算表情包发送
       if (gateHit && id !== undefined && source.localPath) {
         try {

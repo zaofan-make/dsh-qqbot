@@ -169,4 +169,29 @@ describe('StreamingWriter', () => {
 
     expect(session.complete).toHaveBeenCalledTimes(1);
   });
+
+  it('前半段流式成功、末尾 update 重试后仍失败时，unsentTail 只返回未送达尾巴', async () => {
+    let calls = 0;
+    const session: StreamSessionLike = {
+      update: vi.fn().mockImplementation(async () => {
+        calls += 1;
+        if (calls >= 2) throw new Error('rate limited');
+      }),
+      complete: vi.fn().mockResolvedValue(undefined),
+    };
+    const bot = createBot(() => session);
+    const writer = new StreamingWriter({ bot, target, logger: createLogger(), throttleMs: 200 });
+
+    writer.append('前半段已送达');
+    await vi.advanceTimersByTimeAsync(200);
+    expect(writer.unsentTail).toBe('');
+
+    writer.append('，后半段未送达');
+    const finishP = writer.finish();
+    await vi.advanceTimersByTimeAsync(500);
+    await finishP;
+
+    expect(writer.shouldFallback).toBe(false);
+    expect(writer.unsentTail).toBe('，后半段未送达');
+  });
 });

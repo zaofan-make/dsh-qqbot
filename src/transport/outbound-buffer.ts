@@ -1132,28 +1132,54 @@ export class OutboundBuffer {
               { source: 'assistant/message', ...(this.extCaps ?? {}) }, // ★ CodeRabbit #87：与 send() 路径一致
             );
           }
-        } else if (this.mediaSegments.length > 0) {
-          // ★ 4.1（第三版修正）：流式已经把**正文**发出去了，这里只补**媒体段** ——
-          //   `sendRichOutbound` 只解析 `[MEDIA:...]` 并调 `sendMedia()`，正文不会再发一遍。
-          const mediaText = this.mediaSegments.join('\n');
-          this.mediaSegments.length = 0;
-          try {
-            await sendRichOutbound(
-              this.bot,
-              this.record.replyTarget,
-              mediaText,
-              this.limit,
-              this.cwd,
-              (m) => this.logger.error(m),
-              this.resolveTarget,
-              this.chunkTarget,
-              this.onBlockSent,
-              this.refLookup,
-              this.onSendError,   // ★ 4.1（第三版修正）：降级路径也要能通知内容违规
-              { source: 'assistant/message', ...(this.extCaps ?? {}) },
-            );
-          } catch (err) {
-            this.logger.error(`im-qqbot: 流式后补发媒体失败: ${err instanceof Error ? err.message : String(err)}`);
+        } else {
+          // 流式断尾兜底：若前面已有分片成功但末尾 update 失败，只静态补发未送达的尾巴文本，既不丢尾也不重发前文
+          const rawTail = this.writer?.unsentTail ?? '';
+          const tailToSend = rawTail ? (this.stripFn ? this.stripFn(rawTail) : rawTail).trim() : '';
+          if (tailToSend) {
+            try {
+              this.logger.warn(`im-qqbot: 流式末尾未完整送达，静态补发尾巴 (${tailToSend.length} 字符)`);
+              await sendRichOutbound(
+                this.bot,
+                this.record.replyTarget,
+                tailToSend,
+                this.limit,
+                this.cwd,
+                (m) => this.logger.error(m),
+                this.resolveTarget,
+                this.chunkTarget,
+                this.onBlockSent,
+                this.refLookup,
+                this.onSendError,
+                { source: 'assistant/message', ...(this.extCaps ?? {}) },
+              );
+            } catch (err) {
+              this.logger.error(`im-qqbot: 流式断尾补发失败: ${err instanceof Error ? err.message : String(err)}`);
+            }
+          }
+          if (this.mediaSegments.length > 0) {
+            // ★ 4.1（第三版修正）：流式已经把**正文**发出去了，这里只补**媒体段** ——
+            //   `sendRichOutbound` 只解析 `[MEDIA:...]` 并调 `sendMedia()`，正文不会再发一遍。
+            const mediaText = this.mediaSegments.join('\n');
+            this.mediaSegments.length = 0;
+            try {
+              await sendRichOutbound(
+                this.bot,
+                this.record.replyTarget,
+                mediaText,
+                this.limit,
+                this.cwd,
+                (m) => this.logger.error(m),
+                this.resolveTarget,
+                this.chunkTarget,
+                this.onBlockSent,
+                this.refLookup,
+                this.onSendError,   // ★ 4.1（第三版修正）：降级路径也要能通知内容违规
+                { source: 'assistant/message', ...(this.extCaps ?? {}) },
+              );
+            } catch (err) {
+              this.logger.error(`im-qqbot: 流式后补发媒体失败: ${err instanceof Error ? err.message : String(err)}`);
+            }
           }
         }
 

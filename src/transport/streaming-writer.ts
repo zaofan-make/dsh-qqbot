@@ -29,6 +29,8 @@ export interface StreamingWriterDeps {
 
 export class StreamingWriter {
   private fullText = '';
+  /** 最近一次被平台成功接收的流式全文快照（用于断流时精确计算未送达尾巴，只补发尾巴不重发前文） */
+  private lastSentText = '';
   private session: StreamSessionLike | null = null;
   private sentChunkCount = 0;
   private failed = false;
@@ -47,6 +49,19 @@ export class StreamingWriter {
   /** 累积全文（降级静态发送时使用） */
   public get text(): string {
     return this.fullText;
+  }
+
+  /**
+   * 断流对账：已成功发出部分流式分片、但最终 update 失败时，返回尚未送达的尾巴文本；
+   * 若已全部送达（或从未发出任何分片应走完整静态降级），返回空串。
+   */
+  public get unsentTail(): string {
+    if (this.sentChunkCount === 0 || !this.fullText) return '';
+    if (this.lastSentText === this.fullText) return '';
+    if (this.lastSentText && this.fullText.startsWith(this.lastSentText)) {
+      return this.fullText.slice(this.lastSentText.length).trim();
+    }
+    return '';
   }
 
   /** 追加增量文本，节流（throttle）后 update 全量 */
@@ -140,14 +155,16 @@ export class StreamingWriter {
       }
     }
 
+    const snap = this.fullText;
     try {
-      await this.session.update(this.fullText);
+      await this.session.update(snap);
+      this.lastSentText = snap;
       this.sentChunkCount++;
     } catch (err) {
       // ★★ 2026-11-14 修（审查发现）：**最后一次 update 失败会让句尾永久丢失** ——
       //   update 抛错只 warn 不重试，而 shouldFallback 只看 sentChunkCount === 0，
       //   前面成功过一次就不再降级 ⇒ 后半句谁也收不到。
-      //   这里先重试一次（网络抖动/频控大多是一次性的），仍失败则大声告警。
+      //   这里先重试一次（网络抖动/频控大多是一次性的），仍失败则由上层通过 unsentTail 只补发未送达尾巴。
       this.deps.logger.warn(
         `im-qqbot: stream update failed (retrying once): ${err instanceof Error ? err.message : String(err)}`,
       );
@@ -156,11 +173,13 @@ export class StreamingWriter {
         // ★ 2026-11-14（CodeRabbit）：等待期间可能已被 abort —— 不重查就会在
         //   abort 之后把全文再 update 一次，把 abort 排队的 complete() 覆盖掉。
         if (this.aborted) return;
-        await this.session.update(this.fullText);
+        const retrySnap = this.fullText;
+        await this.session.update(retrySnap);
+        this.lastSentText = retrySnap;
         this.sentChunkCount++;
       } catch (err2) {
         this.deps.logger.warn(
-          `im-qqbot: stream update FAILED after retry —— 本次流式末尾可能缺内容: ${err2 instanceof Error ? err2.message : String(err2)}`,
+          `im-qqbot: stream update FAILED after retry —— 将在收尾阶段通过 unsentTail 补发未送达末尾: ${err2 instanceof Error ? err2.message : String(err2)}`,
         );
       }
     }
