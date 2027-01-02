@@ -89,6 +89,8 @@ interface DebounceEntry {
    */
   silentOnly?: boolean;
   silentOnlyReason?: string;
+  /** 上游持久化入站去重认领句柄：入窗后在真正派发完成时 commit，窗口丢弃/重置/异常时 release */
+  ingressClaim?: { commit: () => void; release: () => void };
 }
 
 interface DebounceWindow {
@@ -704,11 +706,18 @@ export function debounceLayer(
   /** 已清理：在途的 `flush()` 醒来后直接退出，不再往旧 manager 派发 */
   let disposed = false;
 
+  const settleClaims = (list: readonly DebounceEntry[], action: 'commit' | 'release'): void => {
+    for (const ent of list) {
+      try { ent.ingressClaim?.[action]?.(); } catch { /* ignore */ }
+    }
+  };
+
   const clearPeerWindow = (k: string): void => {
     peerResetGen.set(k, (peerResetGen.get(k) ?? 0) + 1);
     const existing = windows.get(k);
     if (existing) {
       clearTimer(existing);
+      settleClaims(existing.entries, 'release');
       windows.delete(k);
     }
   };
@@ -954,6 +963,8 @@ export function debounceLayer(
       return false;
     };
     await runPeerFlushSerial(key, async () => {
+      let claimsHandled = false;
+      try {
       if (isFlushStale()) return;
       // ★ 2026-12-18（PR #155 复审）：全静默批次在取得执行权后、以及慢速附件下载完成后都复查回合忙态，
       //   若期间前序批次或 Web 直发启动了回合（turnActive / turnDispatched），将静默批次重新放回队头等待回合结束，
@@ -1047,6 +1058,7 @@ export function debounceLayer(
         clearTimer(targetW);
         targetW.timer = setTimeout(() => void flush(key, targetW!), 800);
         targetW.timer.unref?.();
+        claimsHandled = true;
         return true;
       };
       if (requeueSilentIfBusy()) return;
@@ -1064,6 +1076,7 @@ export function debounceLayer(
         clearTimer(pendingSilentW);
         pendingSilentW.timer = setTimeout(() => void flush(key, pendingSilentW), 800);
         pendingSilentW.timer.unref?.();
+        claimsHandled = true;
         return;
       }
       try {
@@ -1184,6 +1197,7 @@ export function debounceLayer(
                 targetW.timer = setTimeout(() => void flush(key, targetW!), retryMs);
                 targetW.timer.unref?.();
                 dbg(`flush 串行区复查父群冷却 defer ${Math.round(retryMs / 1000)}s key=${key} cdKey=${groupCooldownKey} n=${entries.length}`);
+                claimsHandled = true;
                 return;
               }
             }
@@ -1243,6 +1257,8 @@ export function debounceLayer(
           if (requeueSilentIfBusy()) return;
           logger.debug(`[debounce] flush(group ${gid}) 窗口${entries.length}条/store${storeHist.length}条 → handleInbound`);
           await handleInbound(curMsg, manager, config, logger, state);
+          settleClaims(entries, 'commit');
+          claimsHandled = true;
         } else {
           // 私聊: 无群历史缓冲, 窗口自缓冲 → 文本按序拼接 + 合并附件成一条合成消息（含戳一戳混合批保护）
           const { merged, allAtts, base } = mergeC2cDebounceEntries(entries, trigger.msg);
@@ -1305,6 +1321,7 @@ export function debounceLayer(
                 clearTimer(targetW);
                 targetW.timer = setTimeout(() => void flush(key, targetW!), retryMs);
                 targetW.timer.unref?.();
+                claimsHandled = true;
                 return;
               }
               c2cCooldownRollback = reserveCooldownSlot(cooldownAt, c2cKey, nowMs);
@@ -1321,9 +1338,14 @@ export function debounceLayer(
             ...(silentOnlyReason ? { qqInboundSilentOnlyReason: silentOnlyReason } : {}),
             ...(w.nameLookup ? { nameLookup: w.nameLookup } : {}),
           });
+          settleClaims(entries, 'commit');
+          claimsHandled = true;
         }
       } catch (err) {
         logger.error(`[debounce] flush 失败: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      } finally {
+        if (!claimsHandled) settleClaims(entries, 'release');
       }
     });
   }
@@ -1446,7 +1468,10 @@ export function debounceLayer(
     // ② 清掉所有窗口的 timer（`unref` 只保证不吊住进程，到期照样会调旧 flush）
     try { offPeerReset(); } catch { /* ignore */ }
     try {
-      for (const w of windows.values()) clearTimer(w);
+      for (const w of windows.values()) {
+        clearTimer(w);
+        settleClaims(w.entries, 'release');
+      }
       windows.clear();
     } catch { /* ignore */ }
   });
@@ -1596,6 +1621,10 @@ export function debounceLayer(
       if (e && e.ts > maxTs) maxTs = e.ts;
     }
     const isNewer = ts >= maxTs;
+    const incomingClaim = (ctx.state as {
+      __ingressClaim?: { commit: () => void; release: () => void; take?: () => void };
+    } | undefined)?.__ingressClaim;
+    incomingClaim?.take?.();
     w.entries.push({
       msg: { ...msg }, wasMentioned, ts,
       // 2026-10-07: 插话只有文本通道 → 把中间件处理结果(语音转写)一起存着, 拼插话文本时用
@@ -1606,6 +1635,7 @@ export function debounceLayer(
       silentOnlyReason: typeof (ctx.state as { qqInboundSilentOnlyReason?: unknown } | undefined)?.qqInboundSilentOnlyReason === 'string'
         ? (ctx.state as { qqInboundSilentOnlyReason: string }).qqInboundSilentOnlyReason
         : undefined,
+      ...(incomingClaim ? { ingressClaim: { commit: incomingClaim.commit, release: incomingClaim.release } } : {}),
     });
     // 若上游（如官方 IM 媒体落盘器）已在 state.downloadedFiles 中完成非图片文件落盘，注入窗口缓存供 flush 直接复用
     const preDl = (ctx.state as { downloadedFiles?: DownloadedFile[] } | undefined)?.downloadedFiles;

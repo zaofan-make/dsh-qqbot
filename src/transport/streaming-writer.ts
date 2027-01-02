@@ -52,16 +52,26 @@ export class StreamingWriter {
   }
 
   /**
-   * 断流对账：已成功发出部分流式分片、但最终 update 失败时，返回尚未送达的尾巴文本；
-   * 若已全部送达（或从未发出任何分片应走完整静态降级），返回空串。
+   * 断流对账：已成功发出部分流式分片、但末尾 update 或 complete 失败时，返回尚未送达的尾巴文本；
+   * 若已中止、已全部送达（或从未发出任何分片应走完整静态降级），返回空串。
    */
   public get unsentTail(): string {
-    if (this.sentChunkCount === 0 || !this.fullText) return '';
+    if (this.aborted || this.sentChunkCount === 0 || !this.fullText) return '';
     if (this.lastSentText === this.fullText) return '';
     if (this.lastSentText && this.fullText.startsWith(this.lastSentText)) {
       return this.fullText.slice(this.lastSentText.length).trim();
     }
     return '';
+  }
+
+  /** `unsentTail` 在原文中是否恰好位于行首（供上层清洗时决定是否应用行首规则，避免误删句中 `[HH:MM]`） */
+  public get unsentTailStartsAtLineHead(): boolean {
+    if (!this.lastSentText) return true;
+    const rawTail = this.fullText.startsWith(this.lastSentText)
+      ? this.fullText.slice(this.lastSentText.length)
+      : '';
+    const leadingWs = /^[\s]*/.exec(rawTail)?.[0] ?? '';
+    return this.lastSentText.endsWith('\n') || leadingWs.includes('\n');
   }
 
   /** 追加增量文本，节流（throttle）后 update 全量 */
@@ -96,7 +106,17 @@ export class StreamingWriter {
     // 只要 session 存在就 complete（关闭流式消息，无论是否降级）
     if (this.session) {
       try {
-        await this.session.complete();
+        const res = await this.session.complete();
+        // 若适配器在 complete() 回执中确认了 DONE 帧交付的全文（如 QQ SDK 1.1.0），同步对账状态避免重复补尾
+        const rObj = res && typeof res === 'object' ? (res as { deliveredText?: unknown }) : undefined;
+        if (typeof rObj?.deliveredText === 'string') {
+          if (rObj.deliveredText.length >= this.lastSentText.length) {
+            this.lastSentText = rObj.deliveredText;
+          }
+          if (rObj.deliveredText.length > 0 && this.sentChunkCount === 0) {
+            this.sentChunkCount += 1;
+          }
+        }
       } catch (err) {
         this.deps.logger.error(
           `im-qqbot: stream complete failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -155,11 +175,32 @@ export class StreamingWriter {
       }
     }
 
+    const applyUpdateResult = (attempted: string, res: unknown): void => {
+      const rObj = res && typeof res === 'object'
+        ? (res as { delivered?: unknown; deliveredText?: unknown })
+        : undefined;
+      if (typeof rObj?.deliveredText === 'string') {
+        if (rObj.deliveredText.length > this.lastSentText.length) {
+          this.lastSentText = rObj.deliveredText;
+          this.sentChunkCount += 1;
+        } else if (rObj.delivered === true && this.sentChunkCount === 0 && rObj.deliveredText.length > 0) {
+          this.lastSentText = rObj.deliveredText;
+          this.sentChunkCount += 1;
+        }
+        return;
+      }
+      if (rObj?.delivered === false) {
+        // SDK 节流窗口内仅本地缓存、未实际发网：不推进 lastSentText 与 sentChunkCount
+        return;
+      }
+      this.lastSentText = attempted;
+      this.sentChunkCount += 1;
+    };
+
     const snap = this.fullText;
     try {
-      await this.session.update(snap);
-      this.lastSentText = snap;
-      this.sentChunkCount++;
+      const res = await this.session.update(snap);
+      applyUpdateResult(snap, res);
     } catch (err) {
       // ★★ 2026-11-14 修（审查发现）：**最后一次 update 失败会让句尾永久丢失** ——
       //   update 抛错只 warn 不重试，而 shouldFallback 只看 sentChunkCount === 0，
@@ -174,9 +215,8 @@ export class StreamingWriter {
         //   abort 之后把全文再 update 一次，把 abort 排队的 complete() 覆盖掉。
         if (this.aborted) return;
         const retrySnap = this.fullText;
-        await this.session.update(retrySnap);
-        this.lastSentText = retrySnap;
-        this.sentChunkCount++;
+        const res2 = await this.session.update(retrySnap);
+        applyUpdateResult(retrySnap, res2);
       } catch (err2) {
         this.deps.logger.warn(
           `im-qqbot: stream update FAILED after retry —— 将在收尾阶段通过 unsentTail 补发未送达末尾: ${err2 instanceof Error ? err2.message : String(err2)}`,

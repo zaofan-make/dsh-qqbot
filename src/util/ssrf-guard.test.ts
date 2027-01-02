@@ -11,20 +11,33 @@ describe('ssrf-guard', () => {
     expect(isReservedAddr('169.254.169.254')).toBe(true);
     expect(isReservedAddr('100.64.0.1')).toBe(true);
     expect(isReservedAddr('::1')).toBe(true);
+    expect(isReservedAddr('0:0:0:0:0:0:0:1')).toBe(true);
     expect(isReservedAddr('fe80::1')).toBe(true);
+    expect(isReservedAddr('fe80::1%eth0')).toBe(true);
+    expect(isReservedAddr('fe81::1')).toBe(true);
+    expect(isReservedAddr('fe8f::1')).toBe(true);
+    expect(isReservedAddr('febf::1')).toBe(true);
+    expect(isReservedAddr('fec0::1')).toBe(false);
     expect(isReservedAddr('fd12:3456::1')).toBe(true);
     expect(isReservedAddr('::ffff:127.0.0.1')).toBe(true);
     expect(isReservedAddr('::ffff:7f00:1')).toBe(true);
+    expect(isReservedAddr('::7f00:1')).toBe(true);
+    expect(isReservedAddr('64:ff9b::127.0.0.1')).toBe(true);
+    expect(isReservedAddr('2002:7f00:1::')).toBe(true);
+    expect(isReservedAddr('198.18.0.1')).toBe(true);
 
     expect(isReservedAddr('8.8.8.8')).toBe(false);
     expect(isReservedAddr('172.32.0.1')).toBe(false);
     expect(isReservedAddr('2606:4700:4700::1111')).toBe(false);
   });
 
-  it('拦截内网 IP、localhost、非 http(s) 协议以及解析到私网的域名', async () => {
+  it('拦截内网 IP、localhost、末尾点号 localhost.、fe81::1、非 http(s) 协议以及解析到私网的域名', async () => {
     await expect(validateRemoteMediaUrl('http://127.0.0.1:8080/secret.png')).rejects.toThrow(/SSRF/);
     await expect(validateRemoteMediaUrl('http://169.254.169.254/latest/meta-data/')).rejects.toThrow(/SSRF/);
     await expect(validateRemoteMediaUrl('http://localhost:3000/a.png')).rejects.toThrow(/SSRF/);
+    await expect(validateRemoteMediaUrl('http://localhost./a.png')).rejects.toThrow(/SSRF/);
+    await expect(validateRemoteMediaUrl('http://[fe81::1]/a.png')).rejects.toThrow(/SSRF/);
+    await expect(validateRemoteMediaUrl('http://[::7f00:1]/a.png')).rejects.toThrow(/SSRF/);
     await expect(validateRemoteMediaUrl('file:///etc/passwd')).rejects.toThrow(/仅允许 http\/https/);
     await expect(
       validateRemoteMediaUrl('https://evil.example.test/a.png', {

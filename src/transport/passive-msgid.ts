@@ -50,6 +50,11 @@ export function parseInboundTimestampMs(timestamp: number | string | undefined):
   if (typeof timestamp === 'string') {
     const trimmed = timestamp.trim();
     if (!trimmed) return undefined;
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const n = Number(trimmed);
+      if (!Number.isFinite(n) || n <= 0) return undefined;
+      return n < 1e12 ? n * 1000 : n;
+    }
     const ms = Date.parse(trimmed);
     return Number.isFinite(ms) ? ms : undefined;
   }
@@ -66,8 +71,8 @@ export function isMsgIdRejectedError(err: unknown): boolean {
   const code = String(rec?.bizCode ?? rec?.code ?? '');
   const combined = `${code} ${msg}`;
 
-  // QQ 明确被动回复超限 / msg_id 过期或无效码
-  if (/(?:40034005|40054005|304023|304103|22009)\b/.test(combined)) {
+  // QQ 明确被动回复超限 / msg_id 过期或无效码（严格左右非数字边界，避免误匹配 122009 等）
+  if (/(?<!\d)(?:40034005|40054005|304023|304103|22009)(?!\d)/.test(combined)) {
     return true;
   }
   // 文本包含 msg_id 且明确说明失效/过期/非法/无权限
@@ -115,12 +120,30 @@ export class PassiveMsgIdGuard {
     // 防止客户端时钟严重偏差（未来超过 5 分钟则按本地时间算）
     const firstSeenAt = parsed !== undefined && parsed <= now + 5 * 60_000 ? parsed : now;
 
-    if (!this.messages.has(id)) {
+    let cand = this.messages.get(id);
+    if (!cand) {
       this.evictMessagesIfNeeded();
-      this.messages.set(id, { firstSeenAt, invalid: false, borrowCount: 0 });
+      cand = { firstSeenAt, invalid: false, borrowCount: 0 };
+      this.messages.set(id, cand);
+    }
+
+    // 仅当候选锚点本身仍有效且未超 60 分钟窗口，才考虑更新会话最新锚点；
+    // 防止迟到的过期/较旧/已拉黑旧消息把当前仍然有效的新锚点覆盖掉。
+    if (cand.invalid || now - cand.firstSeenAt > this.ttlMs) {
+      return;
     }
 
     const pKey = peerKeyOf(scope, tid);
+    const prevId = this.latestByPeer.get(pKey);
+    const prevRec = prevId ? this.messages.get(prevId) : undefined;
+    const prevBorrowable = !!prevRec
+      && !prevRec.invalid
+      && now - prevRec.firstSeenAt <= this.ttlMs
+      && prevRec.borrowCount < this.maxBorrowUses;
+    if (prevBorrowable && cand.firstSeenAt < prevRec.firstSeenAt) {
+      return;
+    }
+
     this.latestByPeer.delete(pKey);
     this.latestByPeer.set(pKey, id);
     if (this.latestByPeer.size > this.maxTrackedPeers) {

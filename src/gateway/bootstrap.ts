@@ -311,10 +311,12 @@ export async function bootstrapGateway(
   // 本实例出站消息 ID 追踪器：供中间件精准过滤自身回声，同时不误伤同群其他机器人
   const selfEcho = createSelfEchoTracker(200);
   // 跨重启 24h 入站去重 + 被动 msg_id 60 分钟守卫/拉黑/智能借用 + 持久化引用索引（ext_info.ref_idx）
+  // 按 appId（兜底 settingsNs）隔离文件路径，避免多账号共用 dataRoot 时互相覆写
   const drPath = dataRootOf(config);
-  const ingressDedupe = new PersistentIngressDedupe({ filePath: ingressDedupePath(drPath) });
+  const accountStorageKey = String(config.appId ?? '').trim() || myNs;
+  const ingressDedupe = new PersistentIngressDedupe({ filePath: ingressDedupePath(drPath, accountStorageKey) });
   const passiveGuard = new PassiveMsgIdGuard();
-  const refIndexStore = new PersistentRefIndexStore({ filePath: refIndexStorePath(drPath) });
+  const refIndexStore = new PersistentRefIndexStore({ filePath: refIndexStorePath(drPath, accountStorageKey) });
   trackListener(() => {
     ingressDedupe.dispose();
     refIndexStore.dispose();
@@ -565,9 +567,10 @@ export async function bootstrapGateway(
   ): void => {
     if (resp) {
       try {
+        const refContent = text || (kind && kind !== 'text' ? `[${kind}]` : '');
         refIndexStore.recordOutgoing({
           resp,
-          content: text,
+          content: refContent,
           scope: String(target.scope ?? 'group'),
           targetId: String(target.targetId ?? ''),
           botAppId: config.appId,
@@ -1093,23 +1096,40 @@ export async function bootstrapGateway(
         ...(target.eventId ? { eventId: target.eventId } : {}),
       });
       let streamMsgId: string | undefined;
+      let lastAttemptedText = '';
       const capture = (out: unknown): void => {
         const o = out as { message?: { id?: string }; id?: string } | undefined;
         const id = o?.message?.id ?? o?.id;
         if (id) streamMsgId = id;
+        const sdkId = (session as unknown as { streamMsgId?: unknown }).streamMsgId;
+        if (!streamMsgId && typeof sdkId === 'string' && sdkId) streamMsgId = sdkId;
+      };
+      const readSdkConfirmedText = (): string | undefined => {
+        const raw = (session as unknown as { lastSentText?: unknown }).lastSentText;
+        return typeof raw === 'string' ? raw : undefined;
       };
       return {
         update: async (text: string) => {
+          lastAttemptedText = text;
           const out = await session.update(text);
           capture(out);
+          const confirmed = readSdkConfirmedText();
+          if (confirmed !== undefined) {
+            return {
+              delivered: confirmed === text && text.length > 0,
+              deliveredText: confirmed,
+              raw: out,
+            };
+          }
           return out;
         },
         complete: async () => {
           const out = await session.complete();
           capture(out);
-          // ★ 只登记一次；没有 id 就当没发过（不改动栈）
-          if (streamMsgId) pushSent(target, streamMsgId, '', 'text', out);
-          return out;
+          const confirmed = readSdkConfirmedText() ?? lastAttemptedText;
+          // ★ 只登记一次；传入实际送达的流式正文，避免引用该消息时退化为 [empty message]
+          if (streamMsgId) pushSent(target, streamMsgId, confirmed, 'text', out);
+          return { deliveredText: confirmed, raw: out };
         },
       };
     },
@@ -1118,18 +1138,19 @@ export async function bootstrapGateway(
       if (source.url) {
         await validateRemoteMediaUrl(source.url);
       }
-      const target = passiveGuard.resolveTarget(rawTarget, { allowBorrow: true });
       // ── P1 表情包闸门(唯一咽喉, [MEDIA]标记 与 send_media 工具都汇于此) ──
+      // 必须在 passiveGuard.resolveTarget 借用之前检查，避免被闸门拦截的图白耗 borrowCount
       // 只对"库内图片的主动发送"生效; URL/非库路径/语音视频文件放行。
       let gateHit = false;
       if (kind === 'image' && source.localPath) {
-        const groupId = target.scope === 'group' ? target.targetId : undefined;
+        const groupId = rawTarget.scope === 'group' ? rawTarget.targetId : undefined;
         const verdict = stickerGate.checkMedia({ groupId, kind, localPath: source.localPath });
         if (!verdict.allowed) {
           throw new StickerGateDenied(verdict.reason ?? '被闸门拦截');
         }
         gateHit = verdict.isSticker && !!groupId;
       }
+      const target = passiveGuard.resolveTarget(rawTarget, { allowBorrow: true });
       const srcOpt = source.url
         ? { url: source.url }
         : source.localPath
@@ -1184,6 +1205,8 @@ export async function bootstrapGateway(
             const fb = await tryVoiceToFileFallback(target, err);
             if (fb !== undefined) out = fb;
           } catch (fbErr) {
+            // 若降级发文件遭遇超时/断网等不确定投递错误，必须向上传播该错误阻止上层误重试导致文件双发
+            if (isUncertainNetworkError(fbErr)) throw fbErr;
             logger.warn?.(`语音降级文件发送也失败: ${fbErr instanceof Error ? fbErr.message : String(fbErr)}`);
           }
           if (!out) {
@@ -1205,6 +1228,7 @@ export async function bootstrapGateway(
               const fb = await tryVoiceToFileFallback(act, err2);
               if (fb !== undefined) out = fb;
             } catch (fbErr) {
+              if (isUncertainNetworkError(fbErr)) throw fbErr;
               logger.warn?.(`语音被动+主动后降级文件仍失败: ${fbErr instanceof Error ? fbErr.message : String(fbErr)}`);
             }
             if (!out) {

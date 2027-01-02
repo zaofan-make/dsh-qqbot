@@ -48,9 +48,37 @@ describe('PersistentRefIndexStore', () => {
     s2.dispose();
   });
 
-  it('响应不含 ext_info.ref_idx 时安静返回 false 不写入脏记录', () => {
+  it('响应不含 ext_info.ref_idx 时安静返回 false 不写入脏记录，非法数字时间戳不抛 RangeError', () => {
     const s = new PersistentRefIndexStore({ debounceMs: 0 });
     expect(s.recordOutgoing({ resp: { id: 'm1' }, scope: 'c2c', targetId: 'u1' })).toBe(false);
     expect(s.size).toBe(0);
+    expect(s.recordOutgoing({
+      resp: { id: 'm2', timestamp: Number.NaN, ext_info: { ref_idx: 'REF_NAN' } },
+      scope: 'c2c',
+      targetId: 'u1',
+    })).toBe(true);
+    expect(s.get('REF_NAN')?.timestamp).toBeTruthy();
+  });
+
+  it('首次写盘失败保留 dirty 状态，目录恢复后再次 flush 成功落盘，且按 accountKey 隔离路径', async () => {
+    const { existsSync, unlinkSync, writeFileSync } = await import('node:fs');
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-refidx-dirty-'));
+    dirs.push(dir);
+    const blocker = join(dir, 'sub');
+    writeFileSync(blocker, 'block dir', 'utf8'); // 同名文件阻止 mkdirSync 创建子目录
+    const fp = join(blocker, 'ref-index.json');
+
+    const store = new PersistentRefIndexStore({ filePath: fp, debounceMs: 60_000 });
+    store.set('REF1', { messageId: 'm1', senderId: 'u1', content: 'hi', timestamp: '2027-01-02T00:00:00Z' });
+    store.flush(); // 首次失败
+    expect(existsSync(fp)).toBe(false);
+
+    unlinkSync(blocker); // 解除阻塞后再 flush，dirty 仍为 true 应成功落盘
+    store.flush();
+    expect(existsSync(fp)).toBe(true);
+    store.dispose();
+
+    const { refIndexStorePath } = await import('./ref-index-store.js');
+    expect(refIndexStorePath(dir, 'appA')).not.toBe(refIndexStorePath(dir, 'appB'));
   });
 });

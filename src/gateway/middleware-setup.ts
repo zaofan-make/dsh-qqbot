@@ -415,6 +415,15 @@ export async function setupMiddlewares(
       } | undefined;
       const mid = String(m?.messageId ?? '').trim();
 
+      const recordPassive = (): void => {
+        if (!extras?.passiveGuard || !mid) return;
+        // 严格限定 group / c2c 场景，避免频道等其他事件污染 c2c 被动锚点
+        if (m?.kind !== 'group' && m?.kind !== 'c2c') return;
+        const sc = m.kind;
+        const tid = sc === 'group' ? String(m.groupOpenid ?? '').trim() : String(m.senderId ?? '').trim();
+        if (tid) extras.passiveGuard.observeInbound(sc, tid, mid, m.timestamp);
+      };
+
       if (extras?.ingressDedupe && mid) {
         const claim = extras.ingressDedupe.claim(mid);
         if (!claim.claimed) {
@@ -422,26 +431,25 @@ export async function setupMiddlewares(
           if (typeof mCtx.stop === 'function') mCtx.stop(`ingress-dedupe:${claim.reason}`);
           return;
         }
+        // 支持下游防抖聚合窗口接管去重生命周期：入窗未派发时不提前 commit，派发成功才 commit、窗口丢弃/异常则 release
+        let handedOff = false;
+        (mCtx.state as Record<string, unknown>).__ingressClaim = {
+          commit: claim.commit,
+          release: claim.release,
+          take: () => { handedOff = true; },
+        };
         try {
-          if (extras?.passiveGuard) {
-            const sc = m?.kind === 'group' ? 'group' : 'c2c';
-            const tid = sc === 'group' ? String(m?.groupOpenid ?? '').trim() : String(m?.senderId ?? '').trim();
-            if (tid) extras.passiveGuard.observeInbound(sc, tid, mid, m?.timestamp);
-          }
+          recordPassive();
           await next();
-          claim.commit();
+          if (!handedOff) claim.commit();
         } catch (err) {
-          claim.release();
+          if (!handedOff) claim.release();
           throw err;
         }
         return;
       }
 
-      if (extras?.passiveGuard && mid) {
-        const sc = m?.kind === 'group' ? 'group' : 'c2c';
-        const tid = sc === 'group' ? String(m?.groupOpenid ?? '').trim() : String(m?.senderId ?? '').trim();
-        if (tid) extras.passiveGuard.observeInbound(sc, tid, mid, m?.timestamp);
-      }
+      recordPassive();
       await next();
     });
   }

@@ -7,7 +7,7 @@
  *   用户换设备或在重启后引用机器人发过的消息时，依然能准确还原原始内容与 messageId；
  * - 内存 Map 同步读取（零阻塞中间件）+ 防抖原子落盘到 `{dataRoot}/.qqbot/ref-index.json`。
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { RefEntry, RefIndexStore } from '@tencent-connect/qqbot-nodejs';
 
@@ -27,8 +27,13 @@ interface StoredRefFile {
   entries: Array<[string, RefEntry]>;
 }
 
-export function refIndexStorePath(dataRoot: string): string {
-  return join(dataRoot, '.qqbot', 'ref-index.json');
+function safeAccountSuffix(accountKey: string | undefined): string {
+  const clean = String(accountKey ?? '').trim().replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '');
+  return clean ? `-${clean.slice(0, 64)}` : '';
+}
+
+export function refIndexStorePath(dataRoot: string, accountKey?: string): string {
+  return join(dataRoot, '.qqbot', `ref-index${safeAccountSuffix(accountKey)}.json`);
 }
 
 export class PersistentRefIndexStore implements RefIndexStore {
@@ -103,7 +108,7 @@ export class PersistentRefIndexStore implements RefIndexStore {
     if (!refIdx || !messageId) return false;
 
     const tsRaw = msgObj?.timestamp ?? r?.timestamp;
-    const timestamp = typeof tsRaw === 'number'
+    const timestamp = typeof tsRaw === 'number' && Number.isFinite(tsRaw) && tsRaw > 0
       ? new Date(tsRaw < 1e12 ? tsRaw * 1000 : tsRaw).toISOString()
       : (typeof tsRaw === 'string' && tsRaw.trim() ? tsRaw : new Date().toISOString());
 
@@ -130,18 +135,19 @@ export class PersistentRefIndexStore implements RefIndexStore {
       this.flushTimer = undefined;
     }
     if (!this.dirty || !this.filePath) return;
-    this.dirty = false;
+    const tmp = `${this.filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
     try {
       mkdirSync(dirname(this.filePath), { recursive: true });
       const payload: StoredRefFile = {
         version: 1,
         entries: Array.from(this.map.entries()),
       };
-      const tmp = `${this.filePath}.tmp`;
       writeFileSync(tmp, JSON.stringify(payload), 'utf8');
       renameSync(tmp, this.filePath);
+      this.dirty = false;
     } catch {
-      // 落盘失败不阻断正常消息处理
+      // 落盘失败保留 dirty=true，目录恢复后下次 flush/dispose 仍可重试；并尽力清理临时文件
+      try { if (existsSync(tmp)) unlinkSync(tmp); } catch { /* ignore */ }
     }
   }
 

@@ -8,7 +8,7 @@
  *   · 处理中途抛异常 → release() 允许平台重推时重试；
  *   · 磁盘不可读写时 fail-open（宁可放行，绝不丢用户消息）。
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 export const DEFAULT_INGRESS_DEDUPE_TTL_MS = 24 * 60 * 60_000;
@@ -33,8 +33,13 @@ interface StoredDedupeFile {
   entries: Array<[string, number]>;
 }
 
-export function ingressDedupePath(dataRoot: string): string {
-  return join(dataRoot, '.qqbot', 'ingress-dedupe.json');
+function safeAccountSuffix(accountKey: string | undefined): string {
+  const clean = String(accountKey ?? '').trim().replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '');
+  return clean ? `-${clean.slice(0, 64)}` : '';
+}
+
+export function ingressDedupePath(dataRoot: string, accountKey?: string): string {
+  return join(dataRoot, '.qqbot', `ingress-dedupe${safeAccountSuffix(accountKey)}.json`);
 }
 
 export class PersistentIngressDedupe {
@@ -111,8 +116,8 @@ export class PersistentIngressDedupe {
       this.flushTimer = undefined;
     }
     if (!this.dirty || !this.filePath) return;
-    this.dirty = false;
     this.pruneExpired(this.nowFn());
+    const tmp = `${this.filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
 
     try {
       mkdirSync(dirname(this.filePath), { recursive: true });
@@ -120,11 +125,12 @@ export class PersistentIngressDedupe {
         version: 1,
         entries: Array.from(this.committed.entries()),
       };
-      const tmp = `${this.filePath}.tmp`;
       writeFileSync(tmp, JSON.stringify(payload), 'utf8');
       renameSync(tmp, this.filePath);
+      this.dirty = false;
     } catch {
-      // fail-open：落盘失败绝不影响入站处理
+      // fail-open：落盘失败保留 dirty=true，目录恢复后下次 flush/dispose 可继续落盘，并尽力清理临时文件
+      try { if (existsSync(tmp)) unlinkSync(tmp); } catch { /* ignore */ }
     }
   }
 

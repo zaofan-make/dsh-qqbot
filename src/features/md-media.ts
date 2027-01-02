@@ -20,7 +20,7 @@
  * 限制：单张 ≤10MB；png/jpeg/gif/webp；单机器人最多 100 张；图片滑动过期 90 天（每次被引用顺延）。
  */
 import { createHash } from 'node:crypto';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync, statSync } from 'node:fs';
 
 export interface MdMediaTarget {
   /** 带 token 的官方 API 调用（GroupAdminClient.apiCall 同款签名） */
@@ -167,6 +167,15 @@ export async function uploadMarkdownImage(
 ): Promise<MdMediaResult> {
   if (!filePath) return { ok: false, msg: '没给图片路径' };
   if (!existsSync(filePath)) return { ok: false, msg: '文件不存在: ' + filePath };
+  // 读取字节前先用 statSync 拦截目录与超大非图片文件，防止百兆/GB 文件整块读入堆内存 OOM
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile()) return { ok: false, msg: '不是普通文件: ' + filePath };
+    if (st.size === 0) return { ok: false, msg: '空文件' };
+    if (st.size > MAX_BYTES) return { ok: false, msg: '超过 10MB 上限（' + st.size + ' 字节）' };
+  } catch (e) {
+    return { ok: false, msg: '读取状态失败: ' + (e instanceof Error ? e.message : String(e)) };
+  }
   let buf: Buffer;
   try {
     buf = readFileSync(filePath);

@@ -13,7 +13,7 @@
  * - 流式发送自动包裹 `<markdown>` 元素并在 `close` 失败时兜底回退静态发送。
  */
 import { randomBytes } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { basename, extname, resolve as resolvePath } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -173,26 +173,59 @@ export async function toOfficialDataUrl(localPath: string): Promise<string | und
  * 这里把 Markdown 中真实存在的本地绝对路径规范写为 `file://` URL，开箱即享图文同发。
  */
 const OFFICIAL_MD_IMG_RE = /!\[((?:\\.|[^\\\[\]]|\[(?:\\.|[^\\\[\]])*\])*)\]\(\s*(?:<([^>\n]+)>|((?:[^()\s"\n<>]|\([^()"\n]*\))+(?:[ \t\u00a0]+(?:[^()\s"\n<>]|\([^()"\n]*\))+)*))([ \t]+"[^"\n]*")?\s*\)/g;
+const OFFICIAL_MD_CODE_RE = /(^|\r?\n)([ \t]*)(`{3,}|~{3,})[^\r\n]*\r?\n[\s\S]*?(?:\r?\n\2\3[ \t]*(?=\r?\n|$)|$)|(`+)[^\r\n]*?\4/g;
+
+function isExistingRegularFile(p: string): boolean {
+  try {
+    return statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
 
 export function rewriteLocalMarkdownImagesToFileUrls(
   text: string,
-  fileExists: (p: string) => boolean = existsSync,
+  fileExists: (p: string) => boolean = isExistingRegularFile,
 ): string {
   const src = String(text ?? '');
   if (!src || src.indexOf('![') < 0) return src;
-  return src.replace(OFFICIAL_MD_IMG_RE, (full, alt: string, angleSrc?: string, bareSrc?: string, title?: string) => {
-    const rawTarget = String(angleSrc ?? bareSrc ?? '').trim();
-    if (!rawTarget || /^(https?:|file:|data:|qqbot-media:)/i.test(rawTarget)) return full;
-    if (!/^(?:[A-Za-z]:[\\/]|\/)/.test(rawTarget)) return full;
-    try {
-      const abs = resolvePath(rawTarget);
-      if (!fileExists(abs)) return full;
-      const href = pathToFileURL(abs).href;
-      return `![${alt}](${href}${title ?? ''})`;
-    } catch {
-      return full;
-    }
+
+  // 先掩码围栏代码块与行内代码，避免改写 Markdown 代码示例里的本地路径
+  const held: string[] = [];
+  const masked = src.replace(OFFICIAL_MD_CODE_RE, (m) => {
+    const idx = held.length;
+    held.push(m);
+    return `\uE001IMC${idx}\uE002`;
   });
+
+  let rewritten = masked.replace(
+    OFFICIAL_MD_IMG_RE,
+    (full, alt: string, angleSrc?: string, bareSrc?: string, title?: string, offset?: number, whole?: string) => {
+      // 跳过被反斜杠转义的 `\![alt](path)`（前面连续奇数个反斜杠）
+      if (typeof offset === 'number' && typeof whole === 'string') {
+        let bs = 0;
+        for (let i = offset - 1; i >= 0 && whole[i] === '\\'; i -= 1) bs += 1;
+        if (bs % 2 === 1) return full;
+      }
+      const rawTarget = String(angleSrc ?? bareSrc ?? '').trim();
+      if (!rawTarget || /^(https?:|file:|data:|qqbot-media:)/i.test(rawTarget)) return full;
+      if (!/^(?:[A-Za-z]:[\\/]|\/)/.test(rawTarget)) return full;
+      try {
+        const abs = resolvePath(rawTarget);
+        if (!fileExists(abs)) return full;
+        // 编码路径中的圆括号，防止 `file:///.../a)b.png` 截断 Markdown 图片语法
+        const href = pathToFileURL(abs).href.replace(/\(/g, '%28').replace(/\)/g, '%29');
+        return `![${alt}](${href}${title ?? ''})`;
+      } catch {
+        return full;
+      }
+    },
+  );
+
+  for (let i = held.length - 1; i >= 0; i -= 1) {
+    rewritten = rewritten.replace(`\uE001IMC${i}\uE002`, () => held[i]!);
+  }
+  return rewritten;
 }
 
 /** 构造平台无关 Satori 媒体 `<message>` 元素（普通对象，原生通过 `@deepseek-ai/satori-element` `isElement` 校验） */

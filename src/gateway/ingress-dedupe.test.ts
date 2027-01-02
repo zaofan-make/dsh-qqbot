@@ -69,4 +69,28 @@ describe('PersistentIngressDedupe', () => {
     expect(dedupe.claim('msg-ok').claimed).toBe(true);
     dedupe.dispose();
   });
+
+  it('首次写盘失败后保留 dirty 状态，恢复目录再 flush 成功落盘，且按 accountKey 隔离路径', async () => {
+    const { existsSync, unlinkSync } = await import('node:fs');
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-dedupe-dirty-'));
+    dirs.push(dir);
+    const blocker = join(dir, 'sub');
+    writeFileSync(blocker, 'block dir', 'utf8');
+    const fp = join(blocker, 'ingress-dedupe.json');
+
+    const dedupe = new PersistentIngressDedupe({ filePath: fp, debounceMs: 60_000 });
+    const c = dedupe.claim('msg-dirty');
+    expect(c.claimed).toBe(true);
+    if (c.claimed) c.commit();
+    dedupe.flush();
+    expect(existsSync(fp)).toBe(false);
+
+    unlinkSync(blocker);
+    dedupe.flush();
+    expect(existsSync(fp)).toBe(true);
+    dedupe.dispose();
+
+    const { ingressDedupePath } = await import('./ingress-dedupe.js');
+    expect(ingressDedupePath(dir, 'appA')).not.toBe(ingressDedupePath(dir, 'appB'));
+  });
 });

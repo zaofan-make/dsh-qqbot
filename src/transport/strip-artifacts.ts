@@ -37,15 +37,56 @@ const TIME_HEAD_WHOLE_LINE_RE = /^[ \t]*(?:\[\d{4}-\d{2}-\d{2}[^\]\n]{0,16}?\d{1
 const FACE_PLACEHOLDER_RE = /【表情[:：]\s*[^】]{1,24}】/g;
 
 /**
- * 内部思考/推理泄漏块（无条件剥离，仅匹配成对完整块避免误伤正常提及）：
- * - DeepSeek 反引号思考块：`` `think`...`/think` ``
- * - XML 思考块：`<think>...</think>` / `<thinking>...</thinking>`
+ * 内部思考/推理泄漏块（无条件剥离，仅匹配成对完整块并保护 Markdown 代码块/行内代码）：
+ * - DeepSeek 反引号思考块：`` `think`...`/think` ``（仅在围栏代码块/多反引号代码外生效）
+ * - XML 思考块：`<think>...</think>` / `<thinking>...</thinking>`（在围栏代码块与所有行内代码外生效）
  */
-const LEAKED_THINK_BLOCKS: readonly RegExp[] = [
-  /`think`[\s\S]*?`\/think`/gi,
+const BACKTICK_THINK_RE = /`think`[\s\S]*?`\/think`/gi;
+const XML_THINK_BLOCKS: readonly RegExp[] = [
   /<think\b[^>]*>[\s\S]*?<\/think>/gi,
   /<thinking\b[^>]*>[\s\S]*?<\/thinking>/gi,
 ];
+
+/** 匹配围栏代码块（```...``` 或 ~~~...~~~）与多反引号行内代码（``...``） */
+const FENCED_OR_MULTI_CODE_RE = /(^|\r?\n)([ \t]*)(`{3,}|~{3,})[^\r\n]*\r?\n[\s\S]*?(?:\r?\n\2\3[ \t]*(?=\r?\n|$)|$)|(`{2,})[\s\S]*?\4/g;
+/** 匹配单反引号行内代码（`...`，不跨行） */
+const SINGLE_INLINE_CODE_RE = /`[^`\r\n]+`/g;
+
+function stripLeakedThinkBlocks(input: string): string {
+  if (
+    !/`think`/i.test(input)
+    && !/<think\b/i.test(input)
+    && !/<thinking\b/i.test(input)
+  ) {
+    return input;
+  }
+
+  const held: string[] = [];
+  const mask = (m: string): string => {
+    const idx = held.length;
+    held.push(m);
+    return `\uE001THK${idx}\uE002`;
+  };
+
+  // 阶段 1：先保护围栏代码块与多反引号行内代码，再剥离 DeepSeek 裸 `think`...`/think`
+  // （避免把 `think` 当单反引号行内代码误保护掉）
+  let out = input.replace(FENCED_OR_MULTI_CODE_RE, (m) => mask(m));
+  out = out.replace(BACKTICK_THINK_RE, '');
+
+  // 阶段 2：再保护单反引号行内代码（如 ``用 `<think>` 开始，用 `</think>` 结束。``），再剥离 XML 思考块
+  if (/<think\b/i.test(out) || /<thinking\b/i.test(out)) {
+    out = out.replace(SINGLE_INLINE_CODE_RE, (m) => mask(m));
+    for (const re of XML_THINK_BLOCKS) {
+      out = out.replace(re, '');
+    }
+  }
+
+  // 逆序还原占位符（防嵌套索引依赖）
+  for (let i = held.length - 1; i >= 0; i -= 1) {
+    out = out.replace(`\uE001THK${i}\uE002`, () => held[i]!);
+  }
+  return out;
+}
 
 export interface StripArtifactsConfig {
   stripTimeHead?: boolean;
@@ -65,10 +106,8 @@ export function stripOutboundArtifacts(text: string, cfg: StripArtifactsConfig |
   let out = String(text ?? '');
   if (!out) return out;
 
-  // 始终剥离成对泄漏的内部思考标签（DeepSeek 反引号 `think`...`/think` 及 <think>/<thinking>）
-  for (const re of LEAKED_THINK_BLOCKS) {
-    out = out.replace(re, '');
-  }
+  // 始终剥离成对泄漏的内部思考标签（保护 Markdown 围栏代码块与行内代码中的正常示例）
+  out = stripLeakedThinkBlocks(out);
 
   if (cfg?.stripTimeHead === true) {
     // 顺序要紧：先吃"独占一行"的（连换行），再去掉"行首但后面还有正文"的。

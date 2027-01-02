@@ -61,10 +61,25 @@ describe('PassiveMsgIdGuard', () => {
     expect(res.msgId).toBeUndefined();
   });
 
-  it('isMsgIdRejectedError 仅命中明确 msg_id / 被动超限错误，不误杀内容审核或网络错', () => {
+  it('isMsgIdRejectedError 仅命中明确 msg_id / 被动超限错误，不误杀内容审核、网络错或含 122009 的文本', () => {
     expect(isMsgIdRejectedError(new Error('HTTP 400: msg_id is expired'))).toBe(true);
     expect(isMsgIdRejectedError(new Error('code 304023: 被动回复次数超限'))).toBe(true);
+    expect(isMsgIdRejectedError(new Error('code 22009: invalid'))).toBe(true);
+    expect(isMsgIdRejectedError(new Error('trace 122009 content error'))).toBe(false);
     expect(isMsgIdRejectedError(new Error('content audit rejected'))).toBe(false);
     expect(isMsgIdRejectedError(new Error('ETIMEDOUT socket hang up'))).toBe(false);
+  });
+
+  it('迟到的过期或更旧消息不会覆盖当前有效锚点，且正确解析纯数字字符串时间戳', () => {
+    const now = 1_700_000_000_000;
+    const guard = new PassiveMsgIdGuard({ now: () => now });
+    // 先收到较新的 mNew（纯数字秒级字符串时间戳）
+    guard.observeInbound('group', 'g1', 'mNew', String(Math.floor(now / 1000)));
+    // 后收到 2 小时前已过期的 mExpired，以及 10 分钟前的较旧 mOlder
+    guard.observeInbound('group', 'g1', 'mExpired', now - 2 * PASSIVE_REPLY_WINDOW_MS);
+    guard.observeInbound('group', 'g1', 'mOlder', now - 10 * 60_000);
+
+    const borrowed = guard.resolveTarget({ scope: 'group', targetId: 'g1' }, { allowBorrow: true });
+    expect(borrowed.msgId).toBe('mNew');
   });
 });

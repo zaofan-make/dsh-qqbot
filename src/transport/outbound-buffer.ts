@@ -1133,9 +1133,17 @@ export class OutboundBuffer {
             );
           }
         } else {
-          // 流式断尾兜底：若前面已有分片成功但末尾 update 失败，只静态补发未送达的尾巴文本，既不丢尾也不重发前文
+          // 流式断尾兜底：若前面已有分片成功但末尾 update/complete 失败，只静态补发未送达的尾巴文本，既不丢尾也不重发前文
           const rawTail = this.writer?.unsentTail ?? '';
-          const tailToSend = rawTail ? (this.stripFn ? this.stripFn(rawTail) : rawTail).trim() : '';
+          const tailToSend = (() => {
+            if (!rawTail) return '';
+            if (!this.stripFn) return rawTail.trim();
+            // 保留原文行首上下文：若尾文切分点处于句中，临时加零宽不可见前缀防 stripTimeHead 误删句中 [HH:MM]
+            if (this.writer && !this.writer.unsentTailStartsAtLineHead) {
+              return this.stripFn(`\u2060${rawTail}`).replace(/^\u2060/, '').trim();
+            }
+            return this.stripFn(rawTail).trim();
+          })();
           if (tailToSend) {
             try {
               this.logger.warn(`im-qqbot: 流式末尾未完整送达，静态补发尾巴 (${tailToSend.length} 字符)`);
