@@ -65,6 +65,9 @@ import { createPeerSerialGate } from './peer-serial-gate.js';
 import { buildGatewayEventScope, dispatchGatewayEvent } from '../features/ext-gateway-events.js';
 import { rememberUserName } from '../features/session-kind.js';
 import { extractQqNudge, type QqNudgeInfo } from '../shared/qq-nudge.js';
+import type { PersistentIngressDedupe } from './ingress-dedupe.js';
+import type { PassiveMsgIdGuard } from '../transport/passive-msgid.js';
+import type { PersistentRefIndexStore } from '../features/ref-index-store.js';
 
 /**
  * 算「本会话此刻还有没有活」（给 `onWake` 的扩展用，决定要不要切权限）。
@@ -219,6 +222,12 @@ export async function setupMiddlewares(
   onDispose?: (fn: () => void) => void,
   /** 按本实例出站 messageId 精准判定自身回声（过滤自己回声但不误伤同群其他机器人） */
   isSelfEchoId?: (msgId: string) => boolean,
+  /** 可选增强组件：24h 持久化入站去重 / 被动 msg_id 守卫 / 持久化引用索引 */
+  extras?: {
+    ingressDedupe?: PersistentIngressDedupe;
+    passiveGuard?: PassiveMsgIdGuard;
+    refIndexStore?: PersistentRefIndexStore;
+  },
 ): Promise<{ isNoWakeConsumerReady: () => boolean }> {
   // ★ 2026-10-24：把「整体热重载」挂到 globalThis，供 settings-host.js（面板后端）借用。
   //   面板的启停开关要立即生效就得调 manager.reloadAllChannelTools()，
@@ -392,6 +401,65 @@ export async function setupMiddlewares(
     },
   }));
 
+  // 3.1 跨重启持久化入站去重（24h TTL，防 QQ 重推 / 重启重放重复触发 AI）
+  //     两阶段 claim → commit / release：异常抛错自动 release 允许重推重试；
+  //     紧随其后登记被动 msg_id 到达时间与会话最新入站锚点（60 分钟智能借用 & 失效拉黑）。
+  if (extras?.ingressDedupe || extras?.passiveGuard) {
+    bot.use(async (mCtx: MiddlewareContext, next: () => Promise<void>) => {
+      const m = mCtx.message as {
+        messageId?: string;
+        kind?: string;
+        groupOpenid?: string;
+        senderId?: string;
+        timestamp?: string | number;
+      } | undefined;
+      const mid = String(m?.messageId ?? '').trim();
+
+      const recordPassive = (): void => {
+        if (!extras?.passiveGuard || !mid) return;
+        // 严格限定 group / c2c 场景，避免频道等其他事件污染 c2c 被动锚点
+        if (m?.kind !== 'group' && m?.kind !== 'c2c') return;
+        const sc = m.kind;
+        const tid = sc === 'group' ? String(m.groupOpenid ?? '').trim() : String(m.senderId ?? '').trim();
+        if (tid) extras.passiveGuard.observeInbound(sc, tid, mid, m.timestamp);
+      };
+
+      if (extras?.ingressDedupe && mid) {
+        const claim = extras.ingressDedupe.claim(mid);
+        if (!claim.claimed) {
+          logger.debug?.(`[ingress-dedupe] 跳过重复入站消息 msgId=${mid} reason=${claim.reason}`);
+          if (typeof mCtx.stop === 'function') mCtx.stop(`ingress-dedupe:${claim.reason}`);
+          return;
+        }
+        // 支持下游防抖聚合窗口接管去重生命周期：入窗未派发时不提前 commit，派发成功才 commit、窗口丢弃/异常则 release
+        let handedOff = false;
+        (mCtx.state as Record<string, unknown>).__ingressClaim = {
+          commit: claim.commit,
+          release: claim.release,
+          take: () => { handedOff = true; },
+        };
+        try {
+          recordPassive();
+          await next();
+          if (!handedOff) {
+            if ((mCtx.state as { __ingressRetryableFailure?: boolean }).__ingressRetryableFailure === true) {
+              claim.release();
+            } else {
+              claim.commit();
+            }
+          }
+        } catch (err) {
+          if (!handedOff) claim.release();
+          throw err;
+        }
+        return;
+      }
+
+      recordPassive();
+      await next();
+    });
+  }
+
   // 3.5. QQ 官方「戳一戳（message_type=104 / nudge）」归一化、真名回填与扩展事件派发
   //   位置在 messageFilter(去重) 与 accessPolicy(访问控制) 之后，确保重复投递或被拒访的戳一戳绝不泄漏给扩展；
   //   同时早于 quoteRef / attributionLedger / mediaHistory / mentionGate，使全链路共享统一的 ctx.state.nudge
@@ -454,7 +522,7 @@ export async function setupMiddlewares(
   //   `ctx.state.quote` —— 顺序反了的话这里永远是 undefined, 历史行里就永远没有 `[引]…[/引]`,
   //   聚合打包给 AI 时"他引用了什么"整段丢失(主人实测: 当前消息有、历史里没有)。
   bot.use(quoteRef({
-    maxSize: 500,
+    ...(extras?.refIndexStore ? { store: extras.refIndexStore } : { maxSize: 500 }),
     preferMsgElements: true,
   }));
 

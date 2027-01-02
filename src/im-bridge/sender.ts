@@ -13,6 +13,7 @@
  * - 流式发送自动包裹 `<markdown>` 元素并在 `close` 失败时兜底回退静态发送。
  */
 import { randomBytes } from 'node:crypto';
+import { statSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { basename, extname, resolve as resolvePath } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -26,6 +27,7 @@ import type {
 import { isUncertainNetworkError, type OutboundDecorations } from '../features/ext-outbound.js';
 import { getStickerGate, StickerGateDenied } from '../features/sticker-gate.js';
 import { loadKnownThreadParents } from '../features/warm-sessions.js';
+import { maskMarkdownFencedBlocks } from '../transport/strip-artifacts.js';
 import { probeOfficialChannelInfo, type ChannelInfo } from '../features/channel-capabilities.js';
 import { buildOfficialButtonCardElement, OfficialButtonRegistry, OfficialControlStateStore } from './buttons.js';
 import { StreamResumeStore } from './stream-resume-store.js';
@@ -163,6 +165,69 @@ export async function toOfficialDataUrl(localPath: string): Promise<string | und
   } catch {
     return undefined;
   }
+}
+
+/**
+ * 官方 IM 通道（飞书 Card 2.0 / Telegram sendPhoto+caption 等）原生支持 Markdown 图文混排：
+ * `im-markdown` 会把 `![alt](src)` 转为标准 Satori `<img src="...">` 并由平台适配器自动上传。
+ * 但 `im-core` 资源解析器只认 `file://` / `http(s)://` / `data:`，不认 Windows 裸盘符 `D:\...`；
+ * 这里把 Markdown 中真实存在的本地绝对路径规范写为 `file://` URL，开箱即享图文同发。
+ */
+const OFFICIAL_MD_IMG_RE = /!\[((?:\\.|[^\\\[\]]|\[(?:\\.|[^\\\[\]])*\])*)\]\(\s*(?:<([^>\n]+)>|((?:[^()\s"\n<>]|\([^()"\n]*\))+(?:[ \t\u00a0]+(?:[^()\s"\n<>]|\([^()"\n]*\))+)*))([ \t]+"[^"\n]*")?\s*\)/g;
+const OFFICIAL_INLINE_CODE_RE = /(`+)[^\r\n]*?\1/g;
+
+function isExistingRegularFile(p: string): boolean {
+  try {
+    return statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export function rewriteLocalMarkdownImagesToFileUrls(
+  text: string,
+  fileExists: (p: string) => boolean = isExistingRegularFile,
+): string {
+  const src = String(text ?? '');
+  if (!src || src.indexOf('![') < 0) return src;
+
+  // 先按 CommonMark 规则掩码围栏代码块（支持闭合围栏长于开启围栏及缩进差异），再掩码行内代码
+  const fenced = maskMarkdownFencedBlocks(src, '\uE001IMF');
+  const held: string[] = [];
+  const masked = fenced.text.replace(OFFICIAL_INLINE_CODE_RE, (m) => {
+    const idx = held.length;
+    held.push(m);
+    return `\uE001IMC${idx}\uE002`;
+  });
+
+  let rewritten = masked.replace(
+    OFFICIAL_MD_IMG_RE,
+    (full, alt: string, angleSrc?: string, bareSrc?: string, title?: string, offset?: number, whole?: string) => {
+      // 跳过被反斜杠转义的 `\![alt](path)`（前面连续奇数个反斜杠）
+      if (typeof offset === 'number' && typeof whole === 'string') {
+        let bs = 0;
+        for (let i = offset - 1; i >= 0 && whole[i] === '\\'; i -= 1) bs += 1;
+        if (bs % 2 === 1) return full;
+      }
+      const rawTarget = String(angleSrc ?? bareSrc ?? '').trim();
+      if (!rawTarget || /^(https?:|file:|data:|qqbot-media:)/i.test(rawTarget)) return full;
+      if (!/^(?:[A-Za-z]:[\\/]|\/)/.test(rawTarget)) return full;
+      try {
+        const abs = resolvePath(rawTarget);
+        if (!fileExists(abs)) return full;
+        // 编码路径中的圆括号，防止 `file:///.../a)b.png` 截断 Markdown 图片语法
+        const href = pathToFileURL(abs).href.replace(/\(/g, '%28').replace(/\)/g, '%29');
+        return `![${alt}](${href}${title ?? ''})`;
+      } catch {
+        return full;
+      }
+    },
+  );
+
+  for (let i = held.length - 1; i >= 0; i -= 1) {
+    rewritten = rewritten.replace(`\uE001IMC${i}\uE002`, () => held[i]!);
+  }
+  return fenced.restore(rewritten);
 }
 
 /** 构造平台无关 Satori 媒体 `<message>` 元素（普通对象，原生通过 `@deepseek-ai/satori-element` `isElement` 校验） */
@@ -766,7 +831,7 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
   };
 
   const sendMarkdown = async (target: ReplyTarget, content: string): Promise<unknown> => {
-    const text = String(content ?? '');
+    const text = rewriteLocalMarkdownImagesToFileUrls(String(content ?? ''));
     if (!text.trim()) return undefined;
     const track = startTurnTrack(target);
     const { chatKey, chatType, sendOpts, channelId, implicitQuoteCandidate } = resolveSendTarget(target);
@@ -802,7 +867,7 @@ export function createOfficialImSender(opts: OfficialImSenderOptions): OfficialI
     keyboard: unknown,
     signal?: AbortSignal,
   ): Promise<unknown> => {
-    const text = String(content ?? '');
+    const text = rewriteLocalMarkdownImagesToFileUrls(String(content ?? ''));
     const track = startTurnTrack(target);
     const { chatKey, chatType, sendOpts, channelId, implicitQuoteCandidate } = resolveSendTarget(target);
     const chan = channelInfo(chatKey);

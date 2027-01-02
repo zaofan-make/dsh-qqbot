@@ -20,7 +20,7 @@
  * 限制：单张 ≤10MB；png/jpeg/gif/webp；单机器人最多 100 张；图片滑动过期 90 天（每次被引用顺延）。
  */
 import { createHash } from 'node:crypto';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync, statSync } from 'node:fs';
 
 export interface MdMediaTarget {
   /** 带 token 的官方 API 调用（GroupAdminClient.apiCall 同款签名） */
@@ -50,6 +50,41 @@ const SUPPORTED: Record<string, string> = {
   gif: 'image/gif',
   webp: 'image/webp',
 };
+const MIME_TO_CANONICAL_EXT: Readonly<Record<string, string>> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpeg',
+  'image/gif': 'gif',
+  'image/webp': 'webp',
+};
+
+/** 通过文件魔数（magic bytes）探测真实图片 MIME，防止假后缀图片被 QQ 平台拒收 */
+export function detectMarkdownImageMime(buf: Buffer): string | null {
+  if (
+    buf.length >= 8
+    && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47
+    && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a
+  ) {
+    return 'image/png';
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (
+    buf.length >= 6
+    && buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38
+    && (buf[4] === 0x37 || buf[4] === 0x39) && buf[5] === 0x61
+  ) {
+    return 'image/gif';
+  }
+  if (
+    buf.length >= 12
+    && buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46
+    && buf[8] === 0x57 && buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+  return null;
+}
 
 function extOf(p: string): string {
   const m = /\.([A-Za-z0-9]+)$/.exec(p);
@@ -132,10 +167,15 @@ export async function uploadMarkdownImage(
 ): Promise<MdMediaResult> {
   if (!filePath) return { ok: false, msg: '没给图片路径' };
   if (!existsSync(filePath)) return { ok: false, msg: '文件不存在: ' + filePath };
-  const ext = extOf(filePath);
-  const contentType = SUPPORTED[ext];
-  if (!contentType) return { ok: false, msg: '只支持 png/jpeg/gif/webp，当前扩展名: ' + (ext || '(无)') };
-
+  // 读取字节前先用 statSync 拦截目录与超大非图片文件，防止百兆/GB 文件整块读入堆内存 OOM
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile()) return { ok: false, msg: '不是普通文件: ' + filePath };
+    if (st.size === 0) return { ok: false, msg: '空文件' };
+    if (st.size > MAX_BYTES) return { ok: false, msg: '超过 10MB 上限（' + st.size + ' 字节）' };
+  } catch (e) {
+    return { ok: false, msg: '读取状态失败: ' + (e instanceof Error ? e.message : String(e)) };
+  }
   let buf: Buffer;
   try {
     buf = readFileSync(filePath);
@@ -144,6 +184,15 @@ export async function uploadMarkdownImage(
   }
   if (buf.length === 0) return { ok: false, msg: '空文件' };
   if (buf.length > MAX_BYTES) return { ok: false, msg: '超过 10MB 上限（' + buf.length + ' 字节）' };
+
+  // 优先用文件魔数确定真实 MIME 与匹配后缀，避免"后缀 .png 实际是 JPEG/WebP"导致 QQ 校验失败
+  const sniffedMime = detectMarkdownImageMime(buf);
+  const extRaw = extOf(filePath);
+  const contentType = sniffedMime ?? SUPPORTED[extRaw];
+  if (!contentType) return { ok: false, msg: '只支持 png/jpeg/gif/webp，当前扩展名: ' + (extRaw || '(无)') };
+  const ext = sniffedMime && SUPPORTED[extRaw] !== sniffedMime
+    ? (MIME_TO_CANONICAL_EXT[sniffedMime] ?? extRaw)
+    : (extRaw || MIME_TO_CANONICAL_EXT[contentType] || 'png');
 
   const sha256 = createHash('sha256').update(buf).digest('hex');
   // 文件名带内容指纹：同名 = 同图，list 命中即精确

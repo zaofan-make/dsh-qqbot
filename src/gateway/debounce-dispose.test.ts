@@ -9,7 +9,7 @@
  *
  * 这个测试专门盯"登记有没有发生" —— 只要有人把它挪回 return 之后，这里立刻红。
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { debounceLayer, __injectorCountForTest } from './debounce.js';
 
 /** 最小 config：只要能构造出层就行（本测试不跑中间件） */
@@ -82,5 +82,98 @@ describe('4.2 debounceLayer 清理登记', () => {
     expect(() => debounceLayer(createConfig(), createManager(), logger, new Map())).not.toThrow();
     // 注入器照常登记（只是没人清 —— 这是旧行为，由网关 dispose 兜底不了，但至少不崩）
     expect(__injectorCountForTest()).toBe(before + 1);
+  });
+
+  it('忙回合插话成功（interject）时调用 ingressClaim.commit() 落盘去重', async () => {
+    vi.useFakeTimers();
+    const disposers: Array<() => void> = [];
+    try {
+      const inject = vi.fn().mockReturnValue(true);
+      const busyRec = {
+        sessionId: 's-busy',
+        turnActive: true,
+        turnStartedAt: Date.now(),
+        agent: { inject },
+      };
+      const manager = {
+        findByPeer: vi.fn().mockReturnValue(busyRec),
+      } as never;
+      const cfg = {
+        appId: 'test-app',
+        appSecret: 'test-secret',
+        cwd: process.cwd(),
+        behavior: {
+          debounce: { enabled: true, silenceSec: 1, maxMsgs: 1, busySendMode: 'interject' },
+        },
+      } as never;
+      const mw = debounceLayer(cfg, manager, logger, new Map(), (fn) => disposers.push(fn));
+
+      const claim = { take: vi.fn(), commit: vi.fn(), release: vi.fn() };
+      await mw(
+        {
+          message: {
+            kind: 'c2c',
+            messageId: 'm-interject-1',
+            senderId: 'user-1',
+            content: '插话测试',
+            timestamp: new Date().toISOString(),
+          },
+          state: { __ingressClaim: claim },
+        } as never,
+        async () => {},
+      );
+      await vi.advanceTimersByTimeAsync(100);
+
+      expect(claim.take).toHaveBeenCalledTimes(1);
+      expect(inject).toHaveBeenCalledTimes(1);
+      expect(claim.commit).toHaveBeenCalledTimes(1);
+      expect(claim.release).not.toHaveBeenCalled();
+    } finally {
+      for (const d of disposers) d();
+      vi.useRealTimers();
+    }
+  });
+
+  it('handleInbound 因 getOrCreate 失败产生可重试错误时，释放 ingressClaim 而非 commit', async () => {
+    vi.useFakeTimers();
+    const disposers: Array<() => void> = [];
+    try {
+      const manager = {
+        findByPeer: vi.fn().mockReturnValue(undefined),
+        getOrCreate: vi.fn().mockRejectedValue(new Error('transient session init failure')),
+      } as never;
+      const cfg = {
+        appId: 'test-app',
+        appSecret: 'test-secret',
+        cwd: process.cwd(),
+        behavior: {
+          debounce: { enabled: true, silenceSec: 1, maxMsgs: 1 },
+        },
+      } as never;
+      const mw = debounceLayer(cfg, manager, logger, new Map(), (fn) => disposers.push(fn));
+
+      const claim = { take: vi.fn(), commit: vi.fn(), release: vi.fn() };
+      await mw(
+        {
+          message: {
+            kind: 'c2c',
+            messageId: 'm-retry-1',
+            senderId: 'user-2',
+            content: '重试测试',
+            timestamp: new Date().toISOString(),
+          },
+          state: { __ingressClaim: claim },
+        } as never,
+        async () => {},
+      );
+      await vi.advanceTimersByTimeAsync(100);
+
+      expect(claim.take).toHaveBeenCalledTimes(1);
+      expect(claim.release).toHaveBeenCalledTimes(1);
+      expect(claim.commit).not.toHaveBeenCalled();
+    } finally {
+      for (const d of disposers) d();
+      vi.useRealTimers();
+    }
   });
 });

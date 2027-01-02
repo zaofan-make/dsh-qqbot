@@ -86,4 +86,38 @@ describe('stripOutboundArtifacts — 开关与边界', () => {
     const s = '  前后都有空格  ';
     expect(stripOutboundArtifacts(s, ON)).toBe(s);
   });
+
+  it('无条件剥离 DeepSeek 反引号思考块与 XML 思考块（同时保护行内代码与围栏代码块中的正常示例）', () => {
+    expect(stripOutboundArtifacts('`think`内部推理内容`/think`\n正式回答', undefined)).toBe('正式回答');
+    expect(stripOutboundArtifacts('<think>思考步骤</think>\n你好', {})).toBe('你好');
+    expect(stripOutboundArtifacts('前半<thinking>草稿</thinking>后半', undefined)).toBe('前半后半');
+    expect(stripOutboundArtifacts('`think`纯思考`/think`', undefined)).toBe('');
+    // 保护行内代码中的正常 XML 标签说明（CodeRabbit #12）
+    const inlineDoc = '用 `<think>` 开始，用 `</think>` 结束。';
+    expect(stripOutboundArtifacts(inlineDoc, undefined)).toBe(inlineDoc);
+    // 保护围栏代码块中的 XML 与反引号思考示例
+    const fencedDoc = '示例：\n```xml\n<think>示例内容</think>\n`think`反引号示例`/think`\n```';
+    expect(stripOutboundArtifacts(fencedDoc, undefined)).toBe(fencedDoc);
+  });
+
+  it('CommonMark 围栏代码块：闭合围栏更长或缩进不同时准确闭合，后续漏网 <think> 照常剥离', () => {
+    const input = [
+      '示例：',
+      '  ~~~xml',
+      '<think>块内保留</think>',
+      '~~~~',
+      '<think>块外漏网草稿</think>正式结论',
+    ].join('\n');
+    expect(stripOutboundArtifacts(input, undefined)).toBe([
+      '示例：',
+      '  ~~~xml',
+      '<think>块内保留</think>',
+      '~~~~',
+      '正式结论',
+    ].join('\n'));
+
+    // 反引号信息串含反引号时不构成合法围栏，普通行内代码外侧的 <think> 仍应剥离
+    const inlineWithThreeTicks = '```foo`bar\n<think>应剥离</think>正文';
+    expect(stripOutboundArtifacts(inlineWithThreeTicks, undefined)).toBe('```foo`bar\n正文');
+  });
 });

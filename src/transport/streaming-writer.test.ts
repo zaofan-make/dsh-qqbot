@@ -169,4 +169,130 @@ describe('StreamingWriter', () => {
 
     expect(session.complete).toHaveBeenCalledTimes(1);
   });
+
+  it('前半段流式成功、末尾 update 重试后仍失败时，unsentTail 只返回未送达尾巴', async () => {
+    let calls = 0;
+    const session: StreamSessionLike = {
+      update: vi.fn().mockImplementation(async () => {
+        calls += 1;
+        if (calls >= 2) throw new Error('rate limited');
+      }),
+      complete: vi.fn().mockResolvedValue(undefined),
+    };
+    const bot = createBot(() => session);
+    const writer = new StreamingWriter({ bot, target, logger: createLogger(), throttleMs: 200 });
+
+    writer.append('前半段已送达');
+    await vi.advanceTimersByTimeAsync(200);
+    expect(writer.unsentTail).toBe('');
+
+    writer.append('，后半段未送达');
+    const finishP = writer.finish();
+    await vi.advanceTimersByTimeAsync(500);
+    await finishP;
+
+    expect(writer.shouldFallback).toBe(false);
+    expect(writer.unsentTail).toBe('，后半段未送达');
+    expect(writer.unsentTailStartsAtLineHead).toBe(false);
+  });
+
+  it('末尾 update 失败但 complete() 成功交付 DONE 全文时，unsentTail 为空不重复补尾', async () => {
+    let calls = 0;
+    const session: StreamSessionLike = {
+      update: vi.fn().mockImplementation(async (txt: string) => {
+        calls += 1;
+        if (calls >= 2) throw new Error('rate limited');
+        return { delivered: true, deliveredText: txt };
+      }),
+      complete: vi.fn().mockResolvedValue({ deliveredText: '前半段，完整收尾' }),
+    };
+    const bot = createBot(() => session);
+    const writer = new StreamingWriter({ bot, target, logger: createLogger(), throttleMs: 200 });
+
+    writer.append('前半段');
+    await vi.advanceTimersByTimeAsync(200);
+    writer.append('，完整收尾');
+    const finishP = writer.finish();
+    await vi.advanceTimersByTimeAsync(500);
+    await finishP;
+
+    expect(writer.shouldFallback).toBe(false);
+    expect(writer.unsentTail).toBe('');
+  });
+
+  it('SDK 节流窗内仅缓存（delivered: false）随后 complete() 失败时，unsentTail 暴露未送达尾文', async () => {
+    let calls = 0;
+    const session: StreamSessionLike = {
+      update: vi.fn().mockImplementation(async (txt: string) => {
+        calls += 1;
+        if (calls === 1) return { delivered: true, deliveredText: txt };
+        return { delivered: false, deliveredText: '前半段\n' };
+      }),
+      complete: vi.fn().mockRejectedValue(new Error('network error')),
+    };
+    const bot = createBot(() => session);
+    const writer = new StreamingWriter({ bot, target, logger: createLogger(), throttleMs: 200 });
+
+    writer.append('前半段\n');
+    await vi.advanceTimersByTimeAsync(200);
+    writer.append('后半段正文');
+    await writer.finish();
+
+    expect(writer.shouldFallback).toBe(false);
+    expect(writer.unsentTail).toBe('后半段正文');
+    expect(writer.unsentTailStartsAtLineHead).toBe(true);
+  });
+
+  it('complete() 失败但后台已由 getConfirmedText() 确认送达全文时，unsentTail 为空不重复补尾', async () => {
+    let calls = 0;
+    let confirmed = '';
+    const session: StreamSessionLike = {
+      update: vi.fn().mockImplementation(async (txt: string) => {
+        calls += 1;
+        if (calls === 1) {
+          confirmed = txt;
+          return { delivered: true, deliveredText: txt };
+        }
+        return { delivered: false, deliveredText: confirmed };
+      }),
+      complete: vi.fn().mockImplementation(async () => {
+        // 模拟 SDK 在 DONE 失败前的后台 flush 已成功把全文送达
+        confirmed = '前半段，已由后台送达';
+        throw new Error('done frame timeout');
+      }),
+      getConfirmedText: () => confirmed,
+    };
+    const bot = createBot(() => session);
+    const writer = new StreamingWriter({ bot, target, logger: createLogger(), throttleMs: 200 });
+
+    writer.append('前半段');
+    await vi.advanceTimersByTimeAsync(200);
+    writer.append('，已由后台送达');
+    await writer.finish();
+
+    expect(writer.shouldFallback).toBe(false);
+    expect(writer.unsentTail).toBe('');
+  });
+
+  it('abort() 后 unsentTail 返回空串，避免已中止流误补尾', async () => {
+    let calls = 0;
+    const session: StreamSessionLike = {
+      update: vi.fn().mockImplementation(async (txt: string) => {
+        calls += 1;
+        if (calls === 1) return { delivered: true, deliveredText: txt };
+        return { delivered: false, deliveredText: '前半段' };
+      }),
+      complete: vi.fn().mockResolvedValue(undefined),
+    };
+    const bot = createBot(() => session);
+    const writer = new StreamingWriter({ bot, target, logger: createLogger(), throttleMs: 200 });
+
+    writer.append('前半段');
+    await vi.advanceTimersByTimeAsync(200);
+    writer.append('后半段');
+    writer.abort();
+    await vi.runAllTimersAsync();
+
+    expect(writer.unsentTail).toBe('');
+  });
 });
