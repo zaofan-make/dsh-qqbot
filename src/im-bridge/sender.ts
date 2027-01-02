@@ -27,6 +27,7 @@ import type {
 import { isUncertainNetworkError, type OutboundDecorations } from '../features/ext-outbound.js';
 import { getStickerGate, StickerGateDenied } from '../features/sticker-gate.js';
 import { loadKnownThreadParents } from '../features/warm-sessions.js';
+import { maskMarkdownFencedBlocks } from '../transport/strip-artifacts.js';
 import { probeOfficialChannelInfo, type ChannelInfo } from '../features/channel-capabilities.js';
 import { buildOfficialButtonCardElement, OfficialButtonRegistry, OfficialControlStateStore } from './buttons.js';
 import { StreamResumeStore } from './stream-resume-store.js';
@@ -173,7 +174,7 @@ export async function toOfficialDataUrl(localPath: string): Promise<string | und
  * 这里把 Markdown 中真实存在的本地绝对路径规范写为 `file://` URL，开箱即享图文同发。
  */
 const OFFICIAL_MD_IMG_RE = /!\[((?:\\.|[^\\\[\]]|\[(?:\\.|[^\\\[\]])*\])*)\]\(\s*(?:<([^>\n]+)>|((?:[^()\s"\n<>]|\([^()"\n]*\))+(?:[ \t\u00a0]+(?:[^()\s"\n<>]|\([^()"\n]*\))+)*))([ \t]+"[^"\n]*")?\s*\)/g;
-const OFFICIAL_MD_CODE_RE = /(^|\r?\n)([ \t]*)(`{3,}|~{3,})[^\r\n]*\r?\n[\s\S]*?(?:\r?\n\2\3[ \t]*(?=\r?\n|$)|$)|(`+)[^\r\n]*?\4/g;
+const OFFICIAL_INLINE_CODE_RE = /(`+)[^\r\n]*?\1/g;
 
 function isExistingRegularFile(p: string): boolean {
   try {
@@ -190,9 +191,10 @@ export function rewriteLocalMarkdownImagesToFileUrls(
   const src = String(text ?? '');
   if (!src || src.indexOf('![') < 0) return src;
 
-  // 先掩码围栏代码块与行内代码，避免改写 Markdown 代码示例里的本地路径
+  // 先按 CommonMark 规则掩码围栏代码块（支持闭合围栏长于开启围栏及缩进差异），再掩码行内代码
+  const fenced = maskMarkdownFencedBlocks(src, '\uE001IMF');
   const held: string[] = [];
-  const masked = src.replace(OFFICIAL_MD_CODE_RE, (m) => {
+  const masked = fenced.text.replace(OFFICIAL_INLINE_CODE_RE, (m) => {
     const idx = held.length;
     held.push(m);
     return `\uE001IMC${idx}\uE002`;
@@ -225,7 +227,7 @@ export function rewriteLocalMarkdownImagesToFileUrls(
   for (let i = held.length - 1; i >= 0; i -= 1) {
     rewritten = rewritten.replace(`\uE001IMC${i}\uE002`, () => held[i]!);
   }
-  return rewritten;
+  return fenced.restore(rewritten);
 }
 
 /** 构造平台无关 Satori 媒体 `<message>` 元素（普通对象，原生通过 `@deepseek-ai/satori-element` `isElement` 校验） */

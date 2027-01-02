@@ -11,6 +11,7 @@
  */
 import type { Logger, ReplyTarget } from '../types.js';
 import type { QQBotSender, StreamSessionLike } from './outbound-buffer.js';
+import { openMarkdownFenceAtEnd } from './strip-artifacts.js';
 
 export interface StreamingWriterDeps {
   bot: QQBotSender;
@@ -74,6 +75,11 @@ export class StreamingWriter {
     return this.lastSentText.endsWith('\n') || leadingWs.includes('\n');
   }
 
+  /** 若已送达前缀停在未闭合的 Markdown 围栏代码块内，返回对应的开启围栏标记（供尾文清洗保护代码示例） */
+  public get unsentTailOpenFence(): string | null {
+    return openMarkdownFenceAtEnd(this.lastSentText);
+  }
+
   /** 追加增量文本，节流（throttle）后 update 全量 */
   public append(delta: string): void {
     if (this.finished) return;
@@ -118,6 +124,18 @@ export class StreamingWriter {
           }
         }
       } catch (err) {
+        // 即使 DONE 帧失败，也要同步此前后台 flush 已经实际确认送达的文本快照，避免重复补发已送达尾文
+        try {
+          const confirmed = this.session.getConfirmedText?.();
+          if (typeof confirmed === 'string') {
+            if (confirmed.length > this.lastSentText.length) {
+              this.lastSentText = confirmed;
+            }
+            if (confirmed.length > 0 && this.sentChunkCount === 0) {
+              this.sentChunkCount += 1;
+            }
+          }
+        } catch { /* ignore */ }
         this.deps.logger.error(
           `im-qqbot: stream complete failed: ${err instanceof Error ? err.message : String(err)}`,
         );

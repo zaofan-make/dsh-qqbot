@@ -849,6 +849,7 @@ export function debounceLayer(
                 }
               } catch { /* ignore */ }
               clearTimer(w);
+              settleClaims(pre, 'commit');
               windows.delete(key);
               // 与正常派发同款: 清群历史缓存 —— 免得这批消息这轮插过、下轮又被当 [历史] 打包一遍
               if (fKind === 'group') {
@@ -1257,7 +1258,11 @@ export function debounceLayer(
           if (requeueSilentIfBusy()) return;
           logger.debug(`[debounce] flush(group ${gid}) 窗口${entries.length}条/store${storeHist.length}条 → handleInbound`);
           await handleInbound(curMsg, manager, config, logger, state);
-          settleClaims(entries, 'commit');
+          if ((state as { __ingressRetryableFailure?: boolean }).__ingressRetryableFailure === true) {
+            settleClaims(entries, 'release');
+          } else {
+            settleClaims(entries, 'commit');
+          }
           claimsHandled = true;
         } else {
           // 私聊: 无群历史缓冲, 窗口自缓冲 → 文本按序拼接 + 合并附件成一条合成消息（含戳一戳混合批保护）
@@ -1328,7 +1333,7 @@ export function debounceLayer(
             }
           }
           logger.debug(`[debounce] flush(c2c ${String(base.senderId ?? '')}) ${entries.length}条 → handleInbound`);
-          await handleInbound(merged, manager, config, logger, {
+          const c2cState: Record<string, unknown> = {
             aggregated: w.turnDeferred === true,
             ...(c2cQuote ? { quote: c2cQuote } : {}),
             ...(downloadedFiles ? { downloadedFiles } : {}),
@@ -1337,8 +1342,13 @@ export function debounceLayer(
             ...(allSilentOnly ? { qqInboundSilentOnly: true } : {}),
             ...(silentOnlyReason ? { qqInboundSilentOnlyReason: silentOnlyReason } : {}),
             ...(w.nameLookup ? { nameLookup: w.nameLookup } : {}),
-          });
-          settleClaims(entries, 'commit');
+          };
+          await handleInbound(merged, manager, config, logger, c2cState);
+          if (c2cState.__ingressRetryableFailure === true) {
+            settleClaims(entries, 'release');
+          } else {
+            settleClaims(entries, 'commit');
+          }
           claimsHandled = true;
         }
       } catch (err) {
@@ -1578,9 +1588,9 @@ export function debounceLayer(
       w = { entries: [], timer: null };
       windows.set(key, w);
     }
-    // 防御: 窗口保留等冷却期间可能持续进消息 → 超上限丢最老(只留最近 100 条)
+    // 防御: 窗口保留等冷却期间可能持续进消息 → 超上限丢最老(只留最近 100 条)并释放被丢弃条目的去重认领
     if (w.entries.length >= 100) {
-      w.entries.splice(0, w.entries.length - 80);
+      settleClaims(w.entries.splice(0, w.entries.length - 80), 'release');
     }
     const ts = msgTs(msg);
     const arrivedAt = Date.now();

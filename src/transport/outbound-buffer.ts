@@ -29,6 +29,8 @@ const STREAM_THROTTLE_MS = 200;
 export interface StreamSessionLike {
   update(content: string): Promise<unknown>;
   complete(): Promise<unknown>;
+  /** 可选：读取底层 SDK 截至当前已确认送达平台的全文快照（用于 complete 失败时对账，避免重复补发） */
+  getConfirmedText?(): string | undefined;
 }
 
 /** 卡片原地更新选项（支持编辑的平台如飞书原地刷卡，不支持的平台如 QQ 按 fallback 自动降级） */
@@ -1138,7 +1140,15 @@ export class OutboundBuffer {
           const tailToSend = (() => {
             if (!rawTail) return '';
             if (!this.stripFn) return rawTail.trim();
-            // 保留原文行首上下文：若尾文切分点处于句中，临时加零宽不可见前缀防 stripTimeHead 误删句中 [HH:MM]
+            // 1) 若已送达前缀停在未闭合围栏代码块内，临时补回开启围栏再清洗，防止误删代码块内的 <think> 示例
+            const openFence = this.writer?.unsentTailOpenFence ?? null;
+            if (openFence) {
+              const prefix = `${openFence}\n`;
+              const cleaned = this.stripFn(`${prefix}${rawTail}`);
+              const restored = cleaned.startsWith(prefix) ? cleaned.slice(prefix.length) : cleaned;
+              return restored.trim();
+            }
+            // 2) 若尾文切分点处于句中，临时加零宽不可见前缀防 stripTimeHead 误删句中 [HH:MM]
             if (this.writer && !this.writer.unsentTailStartsAtLineHead) {
               return this.stripFn(`\u2060${rawTail}`).replace(/^\u2060/, '').trim();
             }

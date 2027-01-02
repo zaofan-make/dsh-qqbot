@@ -47,10 +47,116 @@ const XML_THINK_BLOCKS: readonly RegExp[] = [
   /<thinking\b[^>]*>[\s\S]*?<\/thinking>/gi,
 ];
 
-/** 匹配围栏代码块（```...``` 或 ~~~...~~~）与多反引号行内代码（``...``） */
-const FENCED_OR_MULTI_CODE_RE = /(^|\r?\n)([ \t]*)(`{3,}|~{3,})[^\r\n]*\r?\n[\s\S]*?(?:\r?\n\2\3[ \t]*(?=\r?\n|$)|$)|(`{2,})[\s\S]*?\4/g;
+/** 匹配多反引号行内代码（``...``） */
+const MULTI_INLINE_CODE_RE = /(`{2,})[\s\S]*?\1/g;
 /** 匹配单反引号行内代码（`...`，不跨行） */
 const SINGLE_INLINE_CODE_RE = /`[^`\r\n]+`/g;
+
+const OPEN_FENCE_RE = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/;
+const CLOSE_FENCE_RE = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/;
+
+/**
+ * CommonMark 规则扫描围栏代码块（支持闭合围栏长度 >= 开启围栏长度、0-3 空格缩进互异，O(N) 零回溯）。
+ * 返回掩码后的文本与还原函数，供 strip-artifacts 与 im-bridge 共用。
+ */
+export function maskMarkdownFencedBlocks(
+  input: string,
+  placeholderPrefix = '\uE001FNC',
+): { text: string; restore: (s: string) => string } {
+  const lines = input.match(/[^\r\n]*(?:\r?\n|$)/g);
+  if (!lines || lines.length === 0) return { text: input, restore: (s) => s };
+  // match 末尾总会多一个空串，移除之
+  if (lines[lines.length - 1] === '') lines.pop();
+
+  const out: string[] = [];
+  const held: string[] = [];
+  let inFence = false;
+  let fenceChar = '';
+  let fenceLen = 0;
+  let fenceBuf: string[] = [];
+
+  for (const rawLine of lines) {
+    const lineNoNl = rawLine.replace(/\r?\n$/, '');
+    if (!inFence) {
+      const m = OPEN_FENCE_RE.exec(lineNoNl);
+      if (m) {
+        const marker = m[1]!;
+        const info = m[2] ?? '';
+        // CommonMark: 反引号围栏的 info 字符串不能含反引号
+        if (!(marker[0] === '`' && info.includes('`'))) {
+          inFence = true;
+          fenceChar = marker[0]!;
+          fenceLen = marker.length;
+          fenceBuf = [rawLine];
+          continue;
+        }
+      }
+      out.push(rawLine);
+    } else {
+      fenceBuf.push(rawLine);
+      const cm = CLOSE_FENCE_RE.exec(lineNoNl);
+      if (cm && cm[1]![0] === fenceChar && cm[1]!.length >= fenceLen) {
+        const idx = held.length;
+        held.push(fenceBuf.join(''));
+        out.push(`${placeholderPrefix}${idx}\uE002`);
+        inFence = false;
+        fenceChar = '';
+        fenceLen = 0;
+        fenceBuf = [];
+      }
+    }
+  }
+  if (inFence && fenceBuf.length > 0) {
+    const idx = held.length;
+    held.push(fenceBuf.join(''));
+    out.push(`${placeholderPrefix}${idx}\uE002`);
+  }
+
+  return {
+    text: out.join(''),
+    restore: (s: string) => {
+      let res = s;
+      for (let i = held.length - 1; i >= 0; i -= 1) {
+        res = res.replace(`${placeholderPrefix}${i}\uE002`, () => held[i]!);
+      }
+      return res;
+    },
+  };
+}
+
+/**
+ * 检查一段前缀文本末尾是否仍处于未闭合的 CommonMark 围栏代码块内；
+ * 若在，返回用于恢复上下文的开启围栏标记（如 ```` ``` ```` 或 `~~~~`），否则返回 null。
+ */
+export function openMarkdownFenceAtEnd(prefix: string): string | null {
+  if (!prefix || (!prefix.includes('```') && !prefix.includes('~~~'))) return null;
+  const lines = prefix.split(/\r?\n/);
+  let inFence = false;
+  let fenceChar = '';
+  let fenceLen = 0;
+  for (const line of lines) {
+    if (!inFence) {
+      const m = OPEN_FENCE_RE.exec(line);
+      if (m) {
+        const marker = m[1]!;
+        const info = m[2] ?? '';
+        if (!(marker[0] === '`' && info.includes('`'))) {
+          inFence = true;
+          fenceChar = marker[0]!;
+          fenceLen = marker.length;
+        }
+      }
+    } else {
+      const cm = CLOSE_FENCE_RE.exec(line);
+      if (cm && cm[1]![0] === fenceChar && cm[1]!.length >= fenceLen) {
+        inFence = false;
+        fenceChar = '';
+        fenceLen = 0;
+      }
+    }
+  }
+  return inFence ? fenceChar.repeat(fenceLen) : null;
+}
 
 function stripLeakedThinkBlocks(input: string): string {
   if (
@@ -68,9 +174,9 @@ function stripLeakedThinkBlocks(input: string): string {
     return `\uE001THK${idx}\uE002`;
   };
 
-  // 阶段 1：先保护围栏代码块与多反引号行内代码，再剥离 DeepSeek 裸 `think`...`/think`
-  // （避免把 `think` 当单反引号行内代码误保护掉）
-  let out = input.replace(FENCED_OR_MULTI_CODE_RE, (m) => mask(m));
+  // 阶段 1：先按 CommonMark 规则保护围栏代码块，再保护多反引号行内代码，再剥离 DeepSeek 裸 `think`...`/think`
+  const fenced = maskMarkdownFencedBlocks(input, '\uE001THF');
+  let out = fenced.text.replace(MULTI_INLINE_CODE_RE, (m) => mask(m));
   out = out.replace(BACKTICK_THINK_RE, '');
 
   // 阶段 2：再保护单反引号行内代码（如 ``用 `<think>` 开始，用 `</think>` 结束。``），再剥离 XML 思考块
@@ -81,11 +187,10 @@ function stripLeakedThinkBlocks(input: string): string {
     }
   }
 
-  // 逆序还原占位符（防嵌套索引依赖）
   for (let i = held.length - 1; i >= 0; i -= 1) {
     out = out.replace(`\uE001THK${i}\uE002`, () => held[i]!);
   }
-  return out;
+  return fenced.restore(out);
 }
 
 export interface StripArtifactsConfig {

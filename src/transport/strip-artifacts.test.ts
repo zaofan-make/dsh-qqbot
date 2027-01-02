@@ -99,4 +99,25 @@ describe('stripOutboundArtifacts — 开关与边界', () => {
     const fencedDoc = '示例：\n```xml\n<think>示例内容</think>\n`think`反引号示例`/think`\n```';
     expect(stripOutboundArtifacts(fencedDoc, undefined)).toBe(fencedDoc);
   });
+
+  it('CommonMark 围栏代码块：闭合围栏更长或缩进不同时准确闭合，后续漏网 <think> 照常剥离', () => {
+    const input = [
+      '示例：',
+      '  ~~~xml',
+      '<think>块内保留</think>',
+      '~~~~',
+      '<think>块外漏网草稿</think>正式结论',
+    ].join('\n');
+    expect(stripOutboundArtifacts(input, undefined)).toBe([
+      '示例：',
+      '  ~~~xml',
+      '<think>块内保留</think>',
+      '~~~~',
+      '正式结论',
+    ].join('\n'));
+
+    // 反引号信息串含反引号时不构成合法围栏，普通行内代码外侧的 <think> 仍应剥离
+    const inlineWithThreeTicks = '```foo`bar\n<think>应剥离</think>正文';
+    expect(stripOutboundArtifacts(inlineWithThreeTicks, undefined)).toBe('```foo`bar\n正文');
+  });
 });

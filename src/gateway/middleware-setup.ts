@@ -441,7 +441,13 @@ export async function setupMiddlewares(
         try {
           recordPassive();
           await next();
-          if (!handedOff) claim.commit();
+          if (!handedOff) {
+            if ((mCtx.state as { __ingressRetryableFailure?: boolean }).__ingressRetryableFailure === true) {
+              claim.release();
+            } else {
+              claim.commit();
+            }
+          }
         } catch (err) {
           if (!handedOff) claim.release();
           throw err;

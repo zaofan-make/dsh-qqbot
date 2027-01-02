@@ -243,6 +243,37 @@ describe('StreamingWriter', () => {
     expect(writer.unsentTailStartsAtLineHead).toBe(true);
   });
 
+  it('complete() 失败但后台已由 getConfirmedText() 确认送达全文时，unsentTail 为空不重复补尾', async () => {
+    let calls = 0;
+    let confirmed = '';
+    const session: StreamSessionLike = {
+      update: vi.fn().mockImplementation(async (txt: string) => {
+        calls += 1;
+        if (calls === 1) {
+          confirmed = txt;
+          return { delivered: true, deliveredText: txt };
+        }
+        return { delivered: false, deliveredText: confirmed };
+      }),
+      complete: vi.fn().mockImplementation(async () => {
+        // 模拟 SDK 在 DONE 失败前的后台 flush 已成功把全文送达
+        confirmed = '前半段，已由后台送达';
+        throw new Error('done frame timeout');
+      }),
+      getConfirmedText: () => confirmed,
+    };
+    const bot = createBot(() => session);
+    const writer = new StreamingWriter({ bot, target, logger: createLogger(), throttleMs: 200 });
+
+    writer.append('前半段');
+    await vi.advanceTimersByTimeAsync(200);
+    writer.append('，已由后台送达');
+    await writer.finish();
+
+    expect(writer.shouldFallback).toBe(false);
+    expect(writer.unsentTail).toBe('');
+  });
+
   it('abort() 后 unsentTail 返回空串，避免已中止流误补尾', async () => {
     let calls = 0;
     const session: StreamSessionLike = {

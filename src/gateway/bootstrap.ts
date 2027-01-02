@@ -1131,6 +1131,7 @@ export async function bootstrapGateway(
           if (streamMsgId) pushSent(target, streamMsgId, confirmed, 'text', out);
           return { deliveredText: confirmed, raw: out };
         },
+        getConfirmedText: () => readSdkConfirmedText(),
       };
     },
     sendMedia: async (rawTarget, kind, source) => {

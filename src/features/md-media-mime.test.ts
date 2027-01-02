@@ -118,4 +118,20 @@ describe('rewriteLocalMarkdownImagesToFileUrls（飞书/TG 官方 IM Markdown �
     expect(out).toContain('转义示例：\\![转义](D:\\pics\\cover.png)');
     expect(out).toContain('```md\n![围栏示例](D:\\pics\\cover.png)\n```');
   });
+
+  it('CommonMark 更长闭合围栏与缩进差异不会导致块后图片被误跳过', () => {
+    const input = [
+      '  ```md',
+      '![块内示例](D:\\pics\\cover.png)',
+      '````',
+      '![块后真实图片](D:\\pics\\cover.png)',
+    ].join('\n');
+
+    const out = rewriteLocalMarkdownImagesToFileUrls(
+      input,
+      (p) => p.toLowerCase().endsWith('cover.png'),
+    );
+    expect(out).toContain('  ```md\n![块内示例](D:\\pics\\cover.png)\n````');
+    expect(out).toContain('![块后真实图片](file:///');
+  });
 });

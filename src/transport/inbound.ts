@@ -780,6 +780,10 @@ export async function handleInbound(
       return;
     }
     setInboundResult(false, errMsg);
+    // 正常模式下会话创建失败且未暂存：标记为可重试失败，通知上游持久化去重释放认领（不误标为已处理）
+    if (state && typeof state === 'object') {
+      (state as Record<string, unknown>).__ingressRetryableFailure = true;
+    }
     return;
   }
   const _origAgent = record.agent;
