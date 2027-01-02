@@ -166,4 +166,41 @@ describe('OutboundBuffer', () => {
     expect(bot.sendMarkdown).toHaveBeenCalledTimes(1);
     expect(bot.sendMarkdown).toHaveBeenCalledWith(c2cTarget, '<think>块内示例</think>\n```\n正式尾巴');
   });
+
+  it('流式断尾落在未闭合围栏块内句中时，同时保留块内 [12:34] 与 <think> 示例', async () => {
+    let calls = 0;
+    const prefix = '示例：\n```xml\nlog ';
+    const session: StreamSessionLike = {
+      update: vi.fn().mockImplementation(async (txt: string) => {
+        calls += 1;
+        if (calls === 1) return { delivered: true, deliveredText: txt };
+        return { delivered: false, deliveredText: prefix };
+      }),
+      complete: vi.fn().mockRejectedValue(new Error('stream done failed')),
+    };
+    const bot = createBot(() => session);
+    const stripSpy = vi.fn((t: string) => stripOutboundArtifacts(t, { stripTimeHead: true }));
+    const buffer = new OutboundBuffer(
+      createRecord(c2cTarget),
+      bot,
+      4500,
+      createLogger(),
+      true,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      stripSpy,
+    );
+
+    buffer.append(prefix);
+    await vi.advanceTimersByTimeAsync(200);
+    buffer.append('[12:34] <think>块内示例</think>\n```\n<think>漏网草稿</think>正式尾巴');
+    await buffer.flush();
+
+    expect(stripSpy).toHaveBeenCalledTimes(1);
+    expect(bot.sendMarkdown).toHaveBeenCalledTimes(1);
+    expect(bot.sendMarkdown).toHaveBeenCalledWith(c2cTarget, '[12:34] <think>块内示例</think>\n```\n正式尾巴');
+  });
 });

@@ -1140,16 +1140,18 @@ export class OutboundBuffer {
           const tailToSend = (() => {
             if (!rawTail) return '';
             if (!this.stripFn) return rawTail.trim();
-            // 1) 若已送达前缀停在未闭合围栏代码块内，临时补回开启围栏再清洗，防止误删代码块内的 <think> 示例
+            // 1) 若已送达前缀停在未闭合围栏代码块内，临时补回开启围栏再清洗，防止误删代码块内的 <think> 示例；
+            //    若切分点同时在块内句中（未换行），追加零宽前缀一并防止 stripTimeHead 误删句中 [HH:MM]
             const openFence = this.writer?.unsentTailOpenFence ?? null;
+            const midLine = this.writer ? !this.writer.unsentTailStartsAtLineHead : false;
             if (openFence) {
-              const prefix = `${openFence}\n`;
+              const prefix = midLine ? `${openFence}\n\u2060` : `${openFence}\n`;
               const cleaned = this.stripFn(`${prefix}${rawTail}`);
               const restored = cleaned.startsWith(prefix) ? cleaned.slice(prefix.length) : cleaned;
               return restored.trim();
             }
             // 2) 若尾文切分点处于句中，临时加零宽不可见前缀防 stripTimeHead 误删句中 [HH:MM]
-            if (this.writer && !this.writer.unsentTailStartsAtLineHead) {
+            if (midLine) {
               return this.stripFn(`\u2060${rawTail}`).replace(/^\u2060/, '').trim();
             }
             return this.stripFn(rawTail).trim();
